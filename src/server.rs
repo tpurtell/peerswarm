@@ -357,7 +357,7 @@ fn collect_pass(
             }
         }
         if health.pane_alive {
-            if let Ok((ansi, plain, w, h, captured_at)) = tmux::capture_pane_ansi(&health.tmux_target, 140) {
+            if let Ok((ansi, plain, w, h, captured_at)) = tmux::capture_pane_ansi_for_workspace(ws, &health.tmux_target, 140) {
                 let hash = hash_str(&ansi);
                 let _ = conn.execute(
                     "INSERT INTO pane_snapshots (peer_id, ansi_content, plain_content, width, height, content_hash, updated_at)

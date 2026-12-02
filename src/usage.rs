@@ -1892,7 +1892,7 @@ pub(crate) fn probe_peer_usage_locked(
 
     // First try passive status-bar scrape (zero keystrokes)
     let captured_at = Utc::now(); // just before the capture, never after it
-    let initial_screen = tmux::capture_pane(&health.tmux_target, 0).unwrap_or_default();
+    let initial_screen = tmux::capture_pane_for_workspace(ws, &health.tmux_target, 0).unwrap_or_default();
     if peer_cfg.cli == "agy" {
         if let Some(paid) = agy_footer_credits(&initial_screen, captured_at) {
             if let Err(err) = record_footer_credits(conn, peer_id, &account_id, &paid) { // the quota check still runs
@@ -1914,7 +1914,7 @@ pub(crate) fn probe_peer_usage_locked(
     if !force && (!usage_read_status_ok(&peer_cfg.cli, &health.status, &initial_screen) || main.is_none()) {
         return Ok(None);
     }
-    if peer_cfg.cli == "codex" && force && !tmux::ensure_codex_main_view(&health.tmux_target) {
+    if peer_cfg.cli == "codex" && force && !tmux::ensure_codex_main_view_for_workspace(ws, &health.tmux_target) {
         return Ok(None);
     }
 
@@ -1925,7 +1925,7 @@ pub(crate) fn probe_peer_usage_locked(
     };
 
     // Copy mode, a dead pane or a different process: type nothing (a forced check too).
-    let Some(pane) = tmux::pane_ready_for_keys(&health.tmux_target) else { return Ok(None); };
+    let Some(pane) = tmux::pane_ready_for_keys_for_workspace(ws, &health.tmux_target) else { return Ok(None); };
     if health.pane_pid != Some(pane.pid) { return Ok(None); }
     let mut agy_attempt = None;
     if peer_cfg.cli == "agy" { // with or without a helper in sight: agy can hide its rows
@@ -2030,7 +2030,7 @@ pub fn refresh_peer_budget(ws: &Workspace, conn: &Connection, peer_id: &str) -> 
     let health = tmux::probe_peer_health(ws, conn, peer_id)?;
     if !health.pane_alive { return Ok(Unavailable); }
     // Visible screen only: never treat old scrollback /usage as a new reading.
-    let before = tmux::capture_pane(&health.tmux_target, 0)?;
+    let before = tmux::capture_pane_for_workspace(ws, &health.tmux_target, 0)?;
     if !usage_read_status_ok(&peer.cli, &health.status, &before) { return Ok(Busy); }
     let Some(main) = tmux::usage_read_screen(&peer.cli, &before) else { return Ok(Busy); };
     let account_id = crate::accounts::active_account_id(conn, peer_id)?;
@@ -2041,7 +2041,7 @@ pub fn refresh_peer_budget(ws: &Workspace, conn: &Connection, peer_id: &str) -> 
     }
     // Confirm the prompt just before the command; a human can still type
     // directly in tmux, so do not try to cancel/edit unfamiliar screens.
-    let Some(pane) = tmux::pane_ready_for_keys(&health.tmux_target) else { return Ok(Busy); };
+    let Some(pane) = tmux::pane_ready_for_keys_for_workspace(ws, &health.tmux_target) else { return Ok(Busy); };
     if health.pane_pid != Some(pane.pid) { return Ok(ScreenChanged); }
     if !still_the_same_later(&peer.cli, &pane, &main)? { return Ok(ScreenChanged); }
     let mut attempts = vec![save_attempt_time(conn, cooldown_key)?];
@@ -2159,7 +2159,7 @@ pub fn peer_ready_for_usage_probe(ws: &Workspace, conn: &Connection, peer_id: &s
     if !health.pane_alive {
         return Ok(false);
     }
-    let screen = tmux::capture_pane(&health.tmux_target, 0).unwrap_or_default();
+    let screen = tmux::capture_pane_for_workspace(ws, &health.tmux_target, 0).unwrap_or_default();
     if peer_cfg.cli == "codex" && tmux::is_codex_subagent_view(&screen) {
         return Ok(false);
     }

@@ -883,12 +883,119 @@ pub(crate) fn find_exact_session(session_name: &str) -> Result<Option<TmuxSessio
     Ok(sessions.into_iter().find(|s| s.session_name == session_name))
 }
 
-/// List every pane across every session and window on the tmux server with NO `-t` filter.
-pub(crate) fn list_all_panes() -> Result<Vec<TmuxPane>> {
-    let fmt = format!(
+/// Stable 16-hex-char workspace identity derived from the canonicalized `repo_root`.
+/// Included in `@peerswarm_target` and `@peerswarm_managed_target` (`<ws_id>|<tmux_target>`)
+/// so two workspaces sharing a session/peer name on the same tmux server cannot authorize
+/// reads, input, or teardown against each other's panes (#145 I9).
+pub(crate) fn workspace_tag_id(ws: &Workspace) -> String {
+    use sha2::{Digest, Sha256};
+    let canon = ws
+        .repo_root
+        .canonicalize()
+        .unwrap_or_else(|_| ws.repo_root.clone());
+    let hex = format!("{:x}", Sha256::digest(canon.to_string_lossy().as_bytes()));
+    hex[..16].to_string()
+}
+
+/// Workspace-scoped ownership tag (`<ws_id>|<tmux_target>`) stored in `@peerswarm_target` and
+/// `@peerswarm_managed_target`. Contains only tmux-format-safe characters (no `,`, `{`, `}`, `#`).
+pub fn scoped_target_tag(ws: &Workspace, target: &str) -> String {
+    format!("{}|{target}", workspace_tag_id(ws))
+}
+
+fn tag_matches_target(tag: &str, target: &str) -> bool {
+    tag == target
+        || tag
+            .split_once('|')
+            .is_some_and(|(ws_id, t)| !ws_id.is_empty() && t == target)
+}
+
+fn tag_belongs_to_other_workspace(tag: &str, ws_id: &str) -> bool {
+    tag.split_once('|')
+        .is_some_and(|(other_ws, _)| !other_ws.is_empty() && other_ws != ws_id)
+}
+
+fn pane_format_string() -> String {
+    format!(
         "#{{pane_id}}{s}#{{session_id}}{s}#{{session_name}}{s}#{{window_id}}{s}#{{window_index}}{s}#{{window_name}}{s}#{{pane_index}}{s}#{{pane_dead}}{s}#{{pane_pid}}{s}#{{pane_in_mode}}{s}#{{pane_width}}{s}#{{pane_height}}{s}#{{{PEERSWARM_TARGET_OPT}}}{s}#{{{PEERSWARM_MANAGED_OPT}}}{s}#{{pane_start_command}}",
         s = TMUX_FIELD_SEP
-    );
+    )
+}
+
+fn parse_tmux_pane_line(line: &str) -> Option<TmuxPane> {
+    if line.is_empty() {
+        return None;
+    }
+    let fields: Vec<&str> = line.splitn(15, TMUX_FIELD_SEP).collect();
+    if fields.len() != 15 {
+        return None;
+    }
+    let pane_id = fields[0];
+    let session_id = fields[1];
+    let window_id = fields[3];
+    if !is_tmux_pane_id(pane_id) || !is_tmux_session_id(session_id) || !is_tmux_window_id(window_id) {
+        return None;
+    }
+    let (Ok(window_index), Ok(pane_index), Ok(pid), Ok(width), Ok(height)) = (
+        fields[4].parse::<i64>(),
+        fields[6].parse::<i64>(),
+        fields[8].parse::<i64>(),
+        fields[10].parse::<i64>(),
+        fields[11].parse::<i64>(),
+    ) else {
+        return None;
+    };
+    Some(TmuxPane {
+        pane_id: pane_id.to_string(),
+        session_id: session_id.to_string(),
+        session_name: fields[2].to_string(),
+        window_id: window_id.to_string(),
+        window_index,
+        window_name: fields[5].to_string(),
+        pane_index,
+        dead: fields[7] == "1",
+        pid,
+        in_mode: fields[9] == "1",
+        width,
+        height,
+        owner_tag: fields[12].to_string(),
+        managed_tag: fields[13].to_string(),
+        start_command: fields[14].to_string(),
+    })
+}
+
+/// Direct O(1) lookup for a pinned `%pane_id` without scanning every session/window on the server
+/// (#145 I2). Requires the returned `#{pane_id}` to match `pane_id` exactly so tmux can never fall
+/// back silently to another pane.
+fn query_exact_pane_by_id(pane_id: &str) -> Result<ExactPaneLookup> {
+    if !is_tmux_pane_id(pane_id) {
+        return Ok(ExactPaneLookup::NotFound);
+    }
+    let fmt = pane_format_string();
+    let out = tmux_cmd(&["display-message", "-p", "-t", pane_id, &fmt])?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        if tmux_target_gone_stderr(&stderr) {
+            return Ok(ExactPaneLookup::NotFound);
+        }
+        bail!("tmux display-message for pane {pane_id} failed: {}", stderr.trim());
+    }
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let Some(line) = stdout.lines().next() else {
+        return Ok(ExactPaneLookup::NotFound);
+    };
+    let Some(pane) = parse_tmux_pane_line(line) else {
+        return Ok(ExactPaneLookup::NotFound);
+    };
+    if pane.pane_id != pane_id {
+        return Ok(ExactPaneLookup::NotFound);
+    }
+    Ok(ExactPaneLookup::Found(pane))
+}
+
+/// List every pane across every session and window on the tmux server with NO `-t` filter.
+pub(crate) fn list_all_panes() -> Result<Vec<TmuxPane>> {
+    let fmt = pane_format_string();
     let out = tmux_cmd(&["list-panes", "-a", "-F", &fmt])?;
     if !out.status.success() {
         let stderr = String::from_utf8_lossy(&out.stderr);
@@ -897,48 +1004,10 @@ pub(crate) fn list_all_panes() -> Result<Vec<TmuxPane>> {
         }
         bail!("tmux list-panes -a failed: {}", stderr.trim());
     }
-    let mut panes = Vec::new();
-    for line in String::from_utf8_lossy(&out.stdout).lines() {
-        if line.is_empty() {
-            continue;
-        }
-        let fields: Vec<&str> = line.splitn(15, TMUX_FIELD_SEP).collect();
-        if fields.len() != 15 {
-            continue;
-        }
-        let pane_id = fields[0];
-        let session_id = fields[1];
-        let window_id = fields[3];
-        if !is_tmux_pane_id(pane_id) || !is_tmux_session_id(session_id) || !is_tmux_window_id(window_id) {
-            continue;
-        }
-        let (Ok(window_index), Ok(pane_index), Ok(pid), Ok(width), Ok(height)) = (
-            fields[4].parse::<i64>(),
-            fields[6].parse::<i64>(),
-            fields[8].parse::<i64>(),
-            fields[10].parse::<i64>(),
-            fields[11].parse::<i64>(),
-        ) else {
-            continue;
-        };
-        panes.push(TmuxPane {
-            pane_id: pane_id.to_string(),
-            session_id: session_id.to_string(),
-            session_name: fields[2].to_string(),
-            window_id: window_id.to_string(),
-            window_index,
-            window_name: fields[5].to_string(),
-            pane_index,
-            dead: fields[7] == "1",
-            pid,
-            in_mode: fields[9] == "1",
-            width,
-            height,
-            owner_tag: fields[12].to_string(),
-            managed_tag: fields[13].to_string(),
-            start_command: fields[14].to_string(),
-        });
-    }
+    let panes = String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter_map(parse_tmux_pane_line)
+        .collect();
     Ok(panes)
 }
 
@@ -956,29 +1025,92 @@ fn describe_ambiguous_panes(target: &str, panes: &[&TmuxPane]) -> String {
 }
 
 /// Resolve a PeerSwarm tmux target (`%pane_id`, `session:window`, `session:window.pane`, or
-/// `session`) to ONE exact pane by enumerating `list-panes -a` and comparing names strictly in
-/// Rust. Never relies on tmux's `-t` prefix/substring or active-window fallback.
-///
-/// Fails closed:
-/// - Missing session or window -> `NotFound` (never falls back to another window or longer name).
-/// - Pane tagged with a different `@peerswarm_target` -> ignored.
-/// - Container marked managed (`@peerswarm_managed_target == target`) whose tagged pane is gone ->
-///   `NotFound` (never hijacks an untagged user window/pane left in the session/window).
-/// - Multiple distinct matching panes without a unique `@peerswarm_target == target` owner -> `Ambiguous`.
+/// `session`) to ONE exact pane.
+/// - Pinned `%pane_id` targets query that pane directly (`query_exact_pane_by_id`) without scanning
+///   the entire server (#145 I2), verifying the returned `#{pane_id}` matches exactly.
+/// - Name targets enumerate `list-panes -a` and compare names strictly in Rust.
+/// - Fails closed on missing, foreign-tagged, marked-container untagged fallback (#145 I4), or
+///   ambiguous panes.
 pub(crate) fn resolve_exact_pane(target: &str) -> Result<ExactPaneLookup> {
+    resolve_exact_pane_inner(target, None)
+}
+
+fn pane_declared_workspace_roots(pane: &TmuxPane) -> Vec<String> {
+    let mut found = Vec::new();
+    if let Some(inv) = parse_saved_launcher_invocation(&pane.start_command) {
+        if let Some(root) = inv.env.get("PEERSWARM_ROOT") {
+            if !root.is_empty() {
+                found.push(root.clone());
+            }
+        }
+    }
+    #[cfg(target_os = "linux")]
+    if !pane.dead && pane.pid > 0 {
+        for p in process_tree(pane.pid) {
+            if let Ok(raw) = std::fs::read(format!("/proc/{}/environ", p.pid)) {
+                for slice in raw.split(|&b| b == 0) {
+                    if let Ok(entry) = std::str::from_utf8(slice) {
+                        if let Some(val) = entry.strip_prefix("PEERSWARM_ROOT=") {
+                            if !val.is_empty() && !found.iter().any(|r| r == val) {
+                                found.push(val.to_string());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    found
+}
+
+/// Workspace-scoped variant of `resolve_exact_pane` (#145 I9). Rejects panes owned or managed by
+/// another workspace sharing the same session/window name on the same tmux server, including
+/// legacy unscoped (`@peerswarm_target == target`) or untagged panes whose `PEERSWARM_ROOT`
+/// belongs to another workspace.
+pub(crate) fn resolve_exact_pane_for_workspace(ws: &Workspace, target: &str) -> Result<ExactPaneLookup> {
+    let scoped = scoped_target_tag(ws, target);
+    let lookup = resolve_exact_pane_inner(target, Some(&scoped))?;
+    let ExactPaneLookup::Found(pane) = lookup else {
+        return Ok(lookup);
+    };
+    if is_tmux_pane_id(target) {
+        return Ok(ExactPaneLookup::Found(pane));
+    }
+    if pane.owner_tag == scoped {
+        return Ok(ExactPaneLookup::Found(pane));
+    }
+    if !pane.managed_tag.is_empty() && pane.managed_tag != scoped && pane.managed_tag != target {
+        return Ok(ExactPaneLookup::NotFound);
+    }
+    let expected_roots = workspace_root_variants(ws);
+    let declared_roots = pane_declared_workspace_roots(&pane);
+    let root_matches = declared_roots
+        .iter()
+        .any(|r| expected_roots.iter().any(|exp| exp == r));
+    if pane.owner_tag == target {
+        // Legacy pre-workspace tag: require matching PEERSWARM_ROOT proof so another workspace
+        // cannot read, nudge, or send terminal input to it.
+        if !root_matches {
+            return Ok(ExactPaneLookup::NotFound);
+        }
+    } else if !declared_roots.is_empty() && !root_matches {
+        // Sole untagged pane explicitly launched for a different workspace.
+        return Ok(ExactPaneLookup::NotFound);
+    }
+    Ok(ExactPaneLookup::Found(pane))
+}
+
+fn resolve_exact_pane_inner(target: &str, expected_scoped_tag: Option<&str>) -> Result<ExactPaneLookup> {
     if target.is_empty() || target.trim().is_empty() {
         return Ok(ExactPaneLookup::NotFound);
     }
-    let panes = list_all_panes()?;
 
-    // 1. Direct immutable pane ID (`%N`): resolve by pane identity (a window linked into multiple
-    //    sessions causes `list-panes -a` to emit multiple rows for the exact same `%pane_id`).
+    // 1. Direct immutable pane ID (`%N`): O(1) query directly on `%N` (no full-server scan, #145 I2).
     if is_tmux_pane_id(target) {
-        return Ok(match panes.into_iter().find(|p| p.pane_id == target) {
-            Some(pane) => ExactPaneLookup::Found(pane),
-            None => ExactPaneLookup::NotFound,
-        });
+        return query_exact_pane_by_id(target);
     }
+
+    let panes = list_all_panes()?;
 
     // 2. `windows` layout target (`session:window` or `session:window.pane_index`)
     if let Some((sess, win_spec)) = target.split_once(':') {
@@ -1008,7 +1140,7 @@ pub(crate) fn resolve_exact_pane(target: &str) -> Result<ExactPaneLookup> {
                 }
             }
         }
-        return Ok(select_exact_pane_from_candidates(target, &candidates));
+        return Ok(select_exact_pane_from_candidates(target, expected_scoped_tag, &candidates));
     }
 
     // 3. `sessions` layout target (`session`)
@@ -1016,7 +1148,7 @@ pub(crate) fn resolve_exact_pane(target: &str) -> Result<ExactPaneLookup> {
         .iter()
         .filter(|p| p.session_name == target)
         .collect();
-    Ok(select_exact_pane_from_candidates(target, &candidates))
+    Ok(select_exact_pane_from_candidates(target, expected_scoped_tag, &candidates))
 }
 
 fn dedup_panes_by_id<'a>(panes: Vec<&'a TmuxPane>) -> Vec<&'a TmuxPane> {
@@ -1030,25 +1162,44 @@ fn dedup_panes_by_id<'a>(panes: Vec<&'a TmuxPane>) -> Vec<&'a TmuxPane> {
     out
 }
 
-fn select_exact_pane_from_candidates(target: &str, candidates: &[&TmuxPane]) -> ExactPaneLookup {
-    // Reject panes explicitly owned by a different PeerSwarm target, and deduplicate by `%pane_id`
-    // so linked windows appearing in multiple rows represent one physical pane.
-    let eligible: Vec<&TmuxPane> = dedup_panes_by_id(
-        candidates
-            .iter()
-            .copied()
-            .filter(|p| p.owner_tag.is_empty() || p.owner_tag == target)
-            .collect(),
-    );
-    if eligible.is_empty() {
+fn select_exact_pane_from_candidates(
+    target: &str,
+    expected_scoped_tag: Option<&str>,
+    candidates: &[&TmuxPane],
+) -> ExactPaneLookup {
+    let unique: Vec<&TmuxPane> = dedup_panes_by_id(candidates.to_vec());
+    if unique.is_empty() {
         return ExactPaneLookup::NotFound;
     }
 
-    let owned: Vec<&TmuxPane> = eligible
-        .iter()
-        .copied()
-        .filter(|p| p.owner_tag == target)
-        .collect();
+    // 1. Prefer panes explicitly owned by the requested workspace-scoped tag (or matching target tag
+    //    when called from target-only utilities without a Workspace).
+    let owned: Vec<&TmuxPane> = match expected_scoped_tag {
+        Some(scoped) => {
+            let ws_owned: Vec<&TmuxPane> = unique
+                .iter()
+                .copied()
+                .filter(|p| p.owner_tag == scoped)
+                .collect();
+            if !ws_owned.is_empty() {
+                ws_owned
+            } else {
+                // Backward-compatible pre-workspace legacy tag (`@peerswarm_target == target` with no `|`).
+                // Never matches a pane carrying another workspace's `<other_ws>|target` tag, and
+                // destructive operations STILL enforce full workspace-root proof (#145 I9).
+                unique
+                    .iter()
+                    .copied()
+                    .filter(|p| p.owner_tag == target)
+                    .collect()
+            }
+        }
+        None => unique
+            .iter()
+            .copied()
+            .filter(|p| tag_matches_target(&p.owner_tag, target))
+            .collect(),
+    };
     if owned.len() == 1 {
         return ExactPaneLookup::Found(owned[0].clone());
     }
@@ -1056,19 +1207,22 @@ fn select_exact_pane_from_candidates(target: &str, candidates: &[&TmuxPane]) -> 
         return ExactPaneLookup::Ambiguous(describe_ambiguous_panes(target, &owned));
     }
 
-    // No pane carries `@peerswarm_target == target`. If the enclosing window/session is already
-    // marked managed for `target`, the coordinator pane is gone — do NOT fall back to an untagged
-    // user window/pane remaining in the container.
-    if eligible.iter().any(|p| p.managed_tag == target) {
+    // 2. No pane carries a matching `@peerswarm_target`. Reject fallback to an untagged pane in ANY
+    //    marked or foreign-owned container — even if the marker names a different target or another
+    //    workspace (e.g. session A renamed to missing session B with an extra user pane, #145 I4/I9).
+    if unique
+        .iter()
+        .any(|p| !p.managed_tag.is_empty() || !p.owner_tag.is_empty())
+    {
         return ExactPaneLookup::NotFound;
     }
 
-    // Untagged pre-upgrade or test-created container: only uniquely addressable when one pane exists.
-    // Destructive actions additionally require positive ownership proof before signaling/respawning/killing.
-    if eligible.len() == 1 {
-        ExactPaneLookup::Found(eligible[0].clone())
+    // 3. Completely untagged pre-upgrade or test-created container: uniquely addressable only when
+    //    exactly one pane exists. Destructive actions still require positive ownership proof (#145 I5).
+    if unique.len() == 1 {
+        ExactPaneLookup::Found(unique[0].clone())
     } else {
-        ExactPaneLookup::Ambiguous(describe_ambiguous_panes(target, &eligible))
+        ExactPaneLookup::Ambiguous(describe_ambiguous_panes(target, &unique))
     }
 }
 
@@ -1169,10 +1323,19 @@ fn split_shell_words(input: &str) -> Vec<String> {
     words
 }
 
-/// Split a shell script into top-level statements separated by unquoted `;`, `&&`, `||`, or `\n`,
-/// then tokenize each statement with `split_shell_words`.
-fn parse_shell_statements(script: &str) -> Vec<Vec<String>> {
-    let mut raw_stmts = Vec::new();
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ShellSep {
+    Semicolon,
+    AndAnd,
+}
+
+/// Strictly split a legacy launcher shell script into statements joined ONLY by `;` or `&&`
+/// (matching `render_shell_command` and `ensure_dashboard_window`). Rejects unsupported shell
+/// constructs (pipes `|`, `||`, background `&`, subshells `( )`, command substitution `` ` `` / `$(`,
+/// redirections `<` / `>`, unbalanced quotes) so an unowned shell pipeline or multi-command line
+/// cannot spoof legacy ownership (#145 I5).
+fn parse_strict_launcher_statements(script: &str) -> Option<Vec<(Vec<String>, Option<ShellSep>)>> {
+    let mut raw_stmts: Vec<(String, Option<ShellSep>)> = Vec::new();
     let mut cur = String::new();
     let mut in_single = false;
     let mut in_double = false;
@@ -1186,9 +1349,10 @@ fn parse_shell_statements(script: &str) -> Vec<Vec<String>> {
         } else if in_double {
             if c == '\\' {
                 cur.push(c);
-                if let Some(next) = chars.next() {
-                    cur.push(next);
-                }
+                let next = chars.next()?;
+                cur.push(next);
+            } else if c == '`' || (c == '$' && chars.peek() == Some(&'(')) {
+                return None;
             } else {
                 if c == '"' {
                     in_double = false;
@@ -1207,85 +1371,166 @@ fn parse_shell_statements(script: &str) -> Vec<Vec<String>> {
                 }
                 '\\' => {
                     cur.push(c);
-                    if let Some(next) = chars.next() {
-                        cur.push(next);
-                    }
+                    let next = chars.next()?;
+                    cur.push(next);
                 }
                 ';' | '\n' => {
                     let s = std::mem::take(&mut cur);
                     if !s.trim().is_empty() {
-                        raw_stmts.push(s);
+                        raw_stmts.push((s, Some(ShellSep::Semicolon)));
                     }
                 }
-                '&' if chars.peek() == Some(&'&') => {
+                '&' => {
+                    if chars.peek() != Some(&'&') {
+                        return None; // backgrounding `&` unsupported
+                    }
                     chars.next();
                     let s = std::mem::take(&mut cur);
-                    if !s.trim().is_empty() {
-                        raw_stmts.push(s);
+                    if s.trim().is_empty() {
+                        return None;
                     }
+                    raw_stmts.push((s, Some(ShellSep::AndAnd)));
                 }
-                '|' if chars.peek() == Some(&'|') => {
-                    chars.next();
-                    let s = std::mem::take(&mut cur);
-                    if !s.trim().is_empty() {
-                        raw_stmts.push(s);
-                    }
-                }
+                '|' | '(' | ')' | '`' | '<' | '>' => return None,
+                '$' if chars.peek() == Some(&'(') => return None,
                 other => cur.push(other),
             }
         }
     }
-    if !cur.trim().is_empty() {
-        raw_stmts.push(cur);
+    if in_single || in_double {
+        return None;
     }
-    raw_stmts
-        .into_iter()
-        .map(|s| split_shell_words(&s))
-        .filter(|w| !w.is_empty())
-        .collect()
+    if !cur.trim().is_empty() {
+        raw_stmts.push((cur, None));
+    }
+    if raw_stmts.is_empty() {
+        return None;
+    }
+    let mut out = Vec::with_capacity(raw_stmts.len());
+    for (s, sep) in raw_stmts {
+        let words = split_shell_words(&s);
+        if words.is_empty() {
+            return None;
+        }
+        out.push((words, sep));
+    }
+    Some(out)
 }
 
-/// Unwrap tmux's saved `#{pane_start_command}` (including PeerSwarm's `bash -lc '...'` wrapper)
-/// into parsed shell statements, handling nested single-quote escapes (`'\''`) and paths with spaces.
-fn parse_saved_launcher_statements(raw_start_command: &str) -> Vec<Vec<String>> {
+fn is_shell_ident(name: &str) -> bool {
+    let mut chars = name.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    (first.is_ascii_alphabetic() || first == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+#[derive(Debug, Clone)]
+struct ParsedLauncherInvocation {
+    env: std::collections::HashMap<String, String>,
+    argv: Vec<String>,
+}
+
+/// Parse a saved tmux `#{pane_start_command}` strictly as a known PeerSwarm launcher form:
+/// optional `bash -lc '...'` wrapper containing zero or more `export` / `unset` / `cd <dir>`
+/// setup statements followed by ONE final launcher invocation (`[exec] [env] [K=V ...] <cmd>`).
+/// Returns the effective environment ON THAT FINAL INVOCATION and its final command argv,
+/// rejecting unrelated preceding commands, `unset` of required vars, `env -i`/`env -u`, or
+/// unsupported shell forms (#145 I5).
+fn parse_saved_launcher_invocation(raw_start_command: &str) -> Option<ParsedLauncherInvocation> {
     let unquoted = unquote_tmux_start_command(raw_start_command);
     if unquoted.is_empty() {
-        return Vec::new();
+        return None;
     }
     let outer = split_shell_words(&unquoted);
-    if outer.len() >= 3 {
+    let inner_script = if outer.len() == 3 {
         let base = Path::new(&outer[0])
             .file_name()
             .and_then(|s| s.to_str())
             .unwrap_or(&outer[0]);
         if matches!(base, "bash" | "sh") && matches!(outer[1].as_str(), "-c" | "-lc" | "-cl") {
-            return parse_shell_statements(&outer[2]);
-        }
-    }
-    parse_shell_statements(&unquoted)
-}
-
-fn statements_env_value(stmts: &[Vec<String>], key: &str) -> Option<String> {
-    let prefix = format!("{key}=");
-    let mut found = None;
-    for stmt in stmts {
-        if stmt.first().map(String::as_str) == Some("export") {
-            for arg in &stmt[1..] {
-                if let Some(v) = arg.strip_prefix(&prefix) {
-                    found = Some(v.to_string());
-                }
-            }
+            outer[2].as_str()
         } else {
-            for arg in stmt {
-                if let Some(v) = arg.strip_prefix(&prefix) {
-                    found = Some(v.to_string());
-                } else if arg != "env" {
-                    break;
+            unquoted.as_str()
+        }
+    } else {
+        unquoted.as_str()
+    };
+
+    let stmts = parse_strict_launcher_statements(inner_script)?;
+    let (final_stmt, final_sep) = stmts.last()?;
+    if final_sep.is_some() {
+        return None;
+    }
+
+    let mut env = std::collections::HashMap::<String, String>::new();
+    for (stmt, sep) in &stmts[..stmts.len() - 1] {
+        match stmt.first().map(String::as_str) {
+            Some("export") if *sep == Some(ShellSep::Semicolon) => {
+                if stmt.len() < 2 {
+                    return None;
+                }
+                for arg in &stmt[1..] {
+                    let Some((k, v)) = arg.split_once('=') else {
+                        return None;
+                    };
+                    if !is_shell_ident(k) {
+                        return None;
+                    }
+                    env.insert(k.to_string(), v.to_string());
                 }
             }
+            Some("unset") if *sep == Some(ShellSep::Semicolon) => {
+                if stmt.len() < 2 {
+                    return None;
+                }
+                for arg in &stmt[1..] {
+                    if !is_shell_ident(arg) {
+                        return None;
+                    }
+                    env.remove(arg);
+                }
+            }
+            Some("cd") if stmt.len() == 2 => {
+                // Allowed only as `cd <worktree> && exec ...` (or `;`).
+            }
+            _ => return None, // Reject any other preceding command!
         }
     }
-    found
+
+    // Parse inline env/exec prefix ONLY on the final launcher invocation itself.
+    let mut idx = 0usize;
+    while idx < final_stmt.len() {
+        let tok = final_stmt[idx].as_str();
+        if tok == "exec" {
+            idx += 1;
+            continue;
+        }
+        if tok == "env" {
+            idx += 1;
+            // Reject `env -i`, `env -u ...`, or any flags that clear/alter inherited env.
+            if final_stmt.get(idx).is_some_and(|next| next.starts_with('-')) {
+                return None;
+            }
+            continue;
+        }
+        if let Some((k, v)) = tok.split_once('=') {
+            if is_shell_ident(k) {
+                env.insert(k.to_string(), v.to_string());
+                idx += 1;
+                continue;
+            }
+        }
+        break;
+    }
+    if idx >= final_stmt.len() {
+        return None;
+    }
+    Some(ParsedLauncherInvocation {
+        env,
+        argv: final_stmt[idx..].to_vec(),
+    })
 }
 
 fn workspace_root_variants(ws: &Workspace) -> Vec<String> {
@@ -1471,17 +1716,21 @@ fn proc_cmdline_args(pid: i64) -> Option<Vec<String>> {
     }
 }
 
-/// Positive ownership proof for a peer pane. Tagged panes (`@peerswarm_target == target`) pass
-/// immediately. Legacy untagged panes MUST prove BOTH `(PEERSWARM_ROOT, PEERSWARM_PEER)` AND the
-/// configured coordinator executable (either in the unquoted/parsed `pane_start_command` or in a
-/// live process of the pane's process tree), rejecting unrelated shells or child tools even if
-/// they inherited PeerSwarm env vars.
+/// Positive ownership proof for a peer pane.
+/// - Workspace-scoped tagged panes (`@peerswarm_target == "<ws_id>|<target>"`) pass immediately (#145 I9).
+/// - Panes tagged for a DIFFERENT workspace or target are rejected immediately.
+/// - Untagged or pre-workspace legacy-tagged (`@peerswarm_target == "<target>"`) panes MUST prove
+///   BOTH `(PEERSWARM_ROOT, PEERSWARM_PEER)` AND the configured coordinator executable on the matched
+///   launcher invocation (`parse_saved_launcher_invocation`, #145 I5) or in a live process of the
+///   pane's process tree, rejecting unrelated shells, earlier-statement env spoofing, or foreign workspaces.
 fn peer_pane_has_ownership_proof(ws: &Workspace, peer_id: &str, pane: &TmuxPane) -> bool {
     let target = ws.tmux_target_for(peer_id);
-    if pane.owner_tag == target {
+    let scoped = scoped_target_tag(ws, &target);
+    if pane.owner_tag == scoped {
         return true;
     }
-    if !pane.owner_tag.is_empty() {
+    // Reject any pane explicitly tagged for another workspace or another target.
+    if !pane.owner_tag.is_empty() && pane.owner_tag != target {
         return false;
     }
     let Some(peer_cfg) = ws.config.peers.get(peer_id) else {
@@ -1494,14 +1743,17 @@ fn peer_pane_has_ownership_proof(ws: &Workspace, peer_id: &str, pane: &TmuxPane)
     let roots = workspace_root_variants(ws);
     let peer_vals = [peer_id.to_string()];
 
-    // 1. Saved `pane_start_command` proof (works for alive AND dead legacy panes, including spaces).
-    let stmts = parse_saved_launcher_statements(&pane.start_command);
-    if statements_env_value(&stmts, "PEERSWARM_PEER").as_deref() == Some(peer_id)
-        && statements_env_value(&stmts, "PEERSWARM_ROOT")
-            .is_some_and(|r| roots.iter().any(|allowed| allowed == &r))
-        && stmts.iter().any(|s| argv_matches_peer_executable(s, &expected_exes))
-    {
-        return true;
+    // 1. Saved `pane_start_command` proof on the matched launcher invocation (#145 I5).
+    if let Some(inv) = parse_saved_launcher_invocation(&pane.start_command) {
+        if inv.env.get("PEERSWARM_PEER").map(String::as_str) == Some(peer_id)
+            && inv
+                .env
+                .get("PEERSWARM_ROOT")
+                .is_some_and(|r| roots.iter().any(|allowed| allowed == r))
+            && argv_matches_peer_executable(&inv.argv, &expected_exes)
+        {
+            return true;
+        }
     }
 
     // 2. Live process tree proof: a live process must have BOTH matching env vars AND expected exe.
@@ -1526,26 +1778,30 @@ fn verify_peer_pane_ownership(ws: &Workspace, peer_id: &str, pane: &TmuxPane, ac
     }
     let target = ws.tmux_target_for(peer_id);
     bail!(
-        "refusing to {action} {peer_id}: pane {} in tmux target '{target}' lacks {PEERSWARM_TARGET_OPT} tag and verified PeerSwarm ownership proof (PEERSWARM_ROOT/PEERSWARM_PEER + coordinator executable)",
+        "refusing to {action} {peer_id}: pane {} in tmux target '{target}' lacks workspace-scoped {PEERSWARM_TARGET_OPT} tag and verified PeerSwarm ownership proof (PEERSWARM_ROOT/PEERSWARM_PEER + coordinator executable)",
         pane.pane_id
     )
 }
 
 fn dashboard_pane_has_ownership_proof(ws: &Workspace, pane: &TmuxPane) -> bool {
     let target = ws.dashboard_tmux_target();
-    if pane.owner_tag == target {
+    let scoped = scoped_target_tag(ws, &target);
+    if pane.owner_tag == scoped {
         return true;
     }
-    if !pane.owner_tag.is_empty() {
+    if !pane.owner_tag.is_empty() && pane.owner_tag != target {
         return false;
     }
     let roots = workspace_root_variants(ws);
-    let stmts = parse_saved_launcher_statements(&pane.start_command);
-    if statements_env_value(&stmts, "PEERSWARM_ROOT")
-        .is_some_and(|r| roots.iter().any(|allowed| allowed == &r))
-        && stmts.iter().any(|s| is_peerswarm_serve_argv(s))
-    {
-        return true;
+    if let Some(inv) = parse_saved_launcher_invocation(&pane.start_command) {
+        if inv
+            .env
+            .get("PEERSWARM_ROOT")
+            .is_some_and(|r| roots.iter().any(|allowed| allowed == r))
+            && is_peerswarm_serve_argv(&inv.argv)
+        {
+            return true;
+        }
     }
     if !pane.dead && pane.pid > 0 {
         for p in process_tree(pane.pid) {
@@ -1560,9 +1816,9 @@ fn dashboard_pane_has_ownership_proof(ws: &Workspace, pane: &TmuxPane) -> bool {
 }
 
 /// Positive ownership check for killing an entire session (`--kill-session`) when `resolve_exact_pane`
-/// returned `NotFound`. Refuses to kill an unrelated session by name alone: requires either a
-/// matching `@peerswarm_managed_target` / `@peerswarm_target` tag or a verified owned pane inside
-/// that exact `$session_id`.
+/// returned `NotFound`. Refuses to kill an unrelated or foreign-workspace session by name alone:
+/// requires either a workspace-scoped `@peerswarm_managed_target` / `@peerswarm_target` tag for
+/// THIS workspace or a verified owned pane inside that exact `$session_id` (#145 I9).
 fn session_has_ownership_proof(
     ws: &Workspace,
     session_id: &str,
@@ -1575,13 +1831,22 @@ fn session_has_ownership_proof(
     if panes.is_empty() {
         return Ok(false);
     }
+    let ws_id = workspace_tag_id(ws);
+    // Never kill a session that carries any pane or container tag belonging to a DIFFERENT workspace.
+    if panes.iter().any(|p| {
+        tag_belongs_to_other_workspace(&p.owner_tag, &ws_id)
+            || tag_belongs_to_other_workspace(&p.managed_tag, &ws_id)
+    }) {
+        return Ok(false);
+    }
     match peer_id {
         Some(id) => {
             let target = ws.tmux_target_for(id);
+            let scoped = scoped_target_tag(ws, &target);
             let is_windows_layout = ws.tmux_session_for(id).1.is_some();
             if panes
                 .iter()
-                .any(|p| p.managed_tag == target || p.owner_tag == target || peer_pane_has_ownership_proof(ws, id, p))
+                .any(|p| p.managed_tag == scoped || p.owner_tag == scoped || peer_pane_has_ownership_proof(ws, id, p))
             {
                 return Ok(true);
             }
@@ -1589,14 +1854,16 @@ fn session_has_ownership_proof(
                 // In `windows` layout, all peers and the dashboard share one session; verify the
                 // session belongs to THIS workspace (another peer or dashboard window is owned).
                 let dash_target = ws.dashboard_tmux_target();
+                let dash_scoped = scoped_target_tag(ws, &dash_target);
                 let owned_by_ws = panes.iter().any(|p| {
-                    p.managed_tag == dash_target
-                        || p.owner_tag == dash_target
+                    p.managed_tag == dash_scoped
+                        || p.owner_tag == dash_scoped
                         || dashboard_pane_has_ownership_proof(ws, p)
                         || ws.config.peers.keys().any(|other| {
                             let ot = ws.tmux_target_for(other);
-                            p.managed_tag == ot
-                                || p.owner_tag == ot
+                            let oscoped = scoped_target_tag(ws, &ot);
+                            p.managed_tag == oscoped
+                                || p.owner_tag == oscoped
                                 || peer_pane_has_ownership_proof(ws, other, p)
                         })
                 });
@@ -1607,10 +1874,11 @@ fn session_has_ownership_proof(
         None => {
             // Dashboard session check (or shared session in `windows` layout).
             let dash_target = ws.dashboard_tmux_target();
+            let dash_scoped = scoped_target_tag(ws, &dash_target);
             let is_windows_layout = ws.dashboard_tmux_session().1.is_some();
             if panes.iter().any(|p| {
-                p.managed_tag == dash_target
-                    || p.owner_tag == dash_target
+                p.managed_tag == dash_scoped
+                    || p.owner_tag == dash_scoped
                     || dashboard_pane_has_ownership_proof(ws, p)
             }) {
                 return Ok(true);
@@ -1619,8 +1887,9 @@ fn session_has_ownership_proof(
                 let owned_by_ws = panes.iter().any(|p| {
                     ws.config.peers.keys().any(|other| {
                         let ot = ws.tmux_target_for(other);
-                        p.managed_tag == ot
-                            || p.owner_tag == ot
+                        let oscoped = scoped_target_tag(ws, &ot);
+                        p.managed_tag == oscoped
+                            || p.owner_tag == oscoped
                             || peer_pane_has_ownership_proof(ws, other, p)
                     })
                 });
@@ -1631,21 +1900,58 @@ fn session_has_ownership_proof(
     }
 }
 
-/// Explicitly adopt a verified legacy (pre-upgrade, untagged) coordinator pane by writing both
-/// `@peerswarm_target` (pane-level) and `@peerswarm_managed_target` (container-level).
-/// Returns `Ok(true)` if the pane was already tagged or verified and newly tagged, `Ok(false)` if
-/// the target does not exist, and `Err` if ambiguous, unverified, or tagging fails.
+/// Guard before creating a new window inside an existing tmux session: refuse to inject a window
+/// into (or overwrite `@peerswarm_managed_target` on) a session that belongs to a different
+/// workspace (or, in `sessions` layout, another target) (#145 I9).
+fn verify_session_available_for_workspace(
+    ws: &Workspace,
+    session_id: &str,
+    expected_scoped_tag: &str,
+    is_windows_layout: bool,
+    label: &str,
+) -> Result<()> {
+    let ws_id = workspace_tag_id(ws);
+    let panes: Vec<TmuxPane> = list_all_panes()?
+        .into_iter()
+        .filter(|p| p.session_id == session_id)
+        .collect();
+    for p in &panes {
+        if tag_belongs_to_other_workspace(&p.owner_tag, &ws_id)
+            || tag_belongs_to_other_workspace(&p.managed_tag, &ws_id)
+        {
+            bail!(
+                "refusing to launch {label}: tmux session {session_id} belongs to another workspace"
+            );
+        }
+        if !is_windows_layout {
+            if (!p.owner_tag.is_empty() && p.owner_tag != expected_scoped_tag)
+                || (!p.managed_tag.is_empty() && p.managed_tag != expected_scoped_tag)
+            {
+                bail!(
+                    "refusing to launch {label}: tmux session {session_id} is owned/managed by another target"
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Explicitly adopt a verified legacy (pre-upgrade, untagged or pre-workspace-tagged) coordinator
+/// pane by writing workspace-scoped `@peerswarm_target` and `@peerswarm_managed_target`.
+/// Returns `Ok(true)` if the pane was already scoped-tagged or verified and newly tagged,
+/// `Ok(false)` if the target does not exist, and `Err` if ambiguous, unverified, or tagging fails.
 pub fn adopt_legacy_peer_pane(ws: &Workspace, peer_id: &str) -> Result<bool> {
     if !ws.config.peers.contains_key(peer_id) {
         bail!("unknown peer '{peer_id}'");
     }
     let target = ws.tmux_target_for(peer_id);
+    let scoped = scoped_target_tag(ws, &target);
     let (_sess, win) = ws.tmux_session_for(peer_id);
-    match resolve_exact_pane(&target)? {
+    match resolve_exact_pane_for_workspace(ws, &target)? {
         ExactPaneLookup::NotFound => Ok(false),
         ExactPaneLookup::Ambiguous(msg) => bail!("refusing to adopt {peer_id}: {msg}"),
         ExactPaneLookup::Found(pane) => {
-            if pane.owner_tag == target && pane.managed_tag == target {
+            if pane.owner_tag == scoped && pane.managed_tag == scoped {
                 return Ok(true);
             }
             verify_peer_pane_ownership(ws, peer_id, &pane, "adopt")?;
@@ -1654,7 +1960,7 @@ pub fn adopt_legacy_peer_pane(ws: &Workspace, peer_id: &str) -> Result<bool> {
                 &pane.pane_id,
                 &pane.session_id,
                 &pane.window_id,
-                &target,
+                &scoped,
                 win.is_none(),
                 prior,
             )?;
@@ -1665,6 +1971,14 @@ pub fn adopt_legacy_peer_pane(ws: &Workspace, peer_id: &str) -> Result<bool> {
 
 pub(crate) fn require_exact_pane(target: &str) -> Result<TmuxPane> {
     match resolve_exact_pane(target)? {
+        ExactPaneLookup::Found(pane) => Ok(pane),
+        ExactPaneLookup::NotFound => bail!("tmux target '{target}' not found"),
+        ExactPaneLookup::Ambiguous(msg) => bail!("{msg}"),
+    }
+}
+
+pub(crate) fn require_exact_pane_for_workspace(ws: &Workspace, target: &str) -> Result<TmuxPane> {
+    match resolve_exact_pane_for_workspace(ws, target)? {
         ExactPaneLookup::Found(pane) => Ok(pane),
         ExactPaneLookup::NotFound => bail!("tmux target '{target}' not found"),
         ExactPaneLookup::Ambiguous(msg) => bail!("{msg}"),
@@ -2240,6 +2554,7 @@ pub fn launch_peers(
             &plan.argv,
         );
 
+        let scoped_tag = scoped_target_tag(ws, &plan.tmux_target);
         let existing_session = find_exact_session(&sess_name)?;
         let launched_pane_id = if existing_session.is_none() {
             create_exact_session(
@@ -2247,14 +2562,14 @@ pub fn launch_peers(
                 win_name.as_deref(),
                 &plan.worktree,
                 &shell_cmd,
-                &plan.tmux_target,
+                &scoped_tag,
                 ws.config.tmux.remain_on_exit,
                 &plan.peer_id,
             )?
             .pane_id
         } else {
             let sess = existing_session.unwrap();
-            match resolve_exact_pane(&plan.tmux_target)? {
+            match resolve_exact_pane_for_workspace(ws, &plan.tmux_target)? {
                 ExactPaneLookup::Found(pane) => {
                     verify_peer_pane_ownership(ws, &plan.peer_id, &pane, "launch/manage")?;
                     if pane.dead {
@@ -2262,7 +2577,7 @@ pub fn launch_peers(
                             &pane,
                             &plan.worktree,
                             &shell_cmd,
-                            &plan.tmux_target,
+                            &scoped_tag,
                             win_name.is_none(),
                             ws.config.tmux.remain_on_exit,
                             &plan.peer_id,
@@ -2271,13 +2586,13 @@ pub fn launch_peers(
                     } else {
                         // Adopt verified pre-upgrade/legacy live coordinator panes so later
                         // extra windows or closed panes cannot cause mis-targeting.
-                        if pane.owner_tag != plan.tmux_target || pane.managed_tag != plan.tmux_target {
+                        if pane.owner_tag != scoped_tag || pane.managed_tag != scoped_tag {
                             let prior = (!pane.owner_tag.is_empty()).then_some(pane.owner_tag.as_str());
                             tag_managed_pane(
                                 &pane.pane_id,
                                 &pane.session_id,
                                 &pane.window_id,
-                                &plan.tmux_target,
+                                &scoped_tag,
                                 win_name.is_none(),
                                 prior,
                             )?;
@@ -2289,16 +2604,25 @@ pub fn launch_peers(
                         continue;
                     }
                 }
-                ExactPaneLookup::NotFound => create_exact_window(
-                    &sess.session_id,
-                    win_name.as_deref(),
-                    &plan.worktree,
-                    &shell_cmd,
-                    &plan.tmux_target,
-                    ws.config.tmux.remain_on_exit,
-                    &plan.peer_id,
-                )?
-                .pane_id,
+                ExactPaneLookup::NotFound => {
+                    verify_session_available_for_workspace(
+                        ws,
+                        &sess.session_id,
+                        &scoped_tag,
+                        win_name.is_some(),
+                        &plan.peer_id,
+                    )?;
+                    create_exact_window(
+                        &sess.session_id,
+                        win_name.as_deref(),
+                        &plan.worktree,
+                        &shell_cmd,
+                        &scoped_tag,
+                        ws.config.tmux.remain_on_exit,
+                        &plan.peer_id,
+                    )?
+                    .pane_id
+                }
                 ExactPaneLookup::Ambiguous(msg) => {
                     bail!("refusing to launch {}: {msg}", plan.peer_id);
                 }
@@ -2471,9 +2795,92 @@ pub fn wait_until_pane_ready(target: &str, cli: &str, timeout_secs: u64) -> bool
     false
 }
 
-fn terminate_pane_pid(peer_cfg: &PeerConfig, pid: i64, force_kill: bool, for_restart: bool) {
-    if pid <= 0 {
-        return;
+/// Exact pane ID + live PID + `/proc/<pid>/stat` start ticks captured at ownership verification
+/// so teardown revalidates both pane identity and process start time before signaling (#145 I6).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct VerifiedPaneProcess {
+    pane_id: String,
+    pid: i64,
+    start_ticks: i64,
+}
+
+fn capture_verified_pane_process(pane: &TmuxPane) -> Option<VerifiedPaneProcess> {
+    if pane.dead || pane.pid <= 0 {
+        return None;
+    }
+    let start_ticks = read_proc_stat(pane.pid)?.start_ticks;
+    // Confirm the pane still holds this exact PID after reading `/proc` so start_ticks matches the pane's process.
+    if pane_info(&pane.pane_id) != Some((false, pane.pid)) {
+        return None;
+    }
+    Some(VerifiedPaneProcess {
+        pane_id: pane.pane_id.clone(),
+        pid: pane.pid,
+        start_ticks,
+    })
+}
+
+/// Signal a single process pinned by `(pid, start_ticks)`. On Linux, opens a kernel `pidfd`,
+/// re-verifies `/proc/<pid>/stat` start ticks against the pinned handle, and delivers the signal via
+/// `pidfd_send_signal` so PID reuse between lookup and kill can never hit an unrelated process (#145 I6).
+fn signal_verified_pid(pid: i64, expected_start_ticks: i64, sig: libc::c_int) -> bool {
+    if pid <= 0 || expected_start_ticks <= 0 {
+        return false;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid as libc::pid_t, 0 as libc::c_uint) };
+        if fd >= 0 {
+            let fd = fd as libc::c_int;
+            let still_same = read_proc_stat(pid).is_some_and(|s| s.start_ticks == expected_start_ticks);
+            let sent = if still_same {
+                let rc = unsafe {
+                    libc::syscall(
+                        libc::SYS_pidfd_send_signal,
+                        fd,
+                        sig,
+                        std::ptr::null::<libc::c_void>(),
+                        0 as libc::c_uint,
+                    )
+                };
+                rc == 0
+            } else {
+                false
+            };
+            unsafe {
+                libc::close(fd);
+            }
+            return sent;
+        }
+        // Fallback only if pidfd_open is unsupported (`ENOSYS`) — never bypass start-ticks verification.
+        let err = std::io::Error::last_os_error();
+        if err.raw_os_error() != Some(libc::ENOSYS) {
+            return false;
+        }
+    }
+    if read_proc_stat(pid).is_none_or(|s| s.start_ticks != expected_start_ticks) {
+        return false;
+    }
+    unsafe { libc::kill(pid as libc::pid_t, sig) == 0 }
+}
+
+/// Revalidate both exact `%pane_id` -> `pid` and process `start_ticks` right before enumerating
+/// and signaling the pane's process tree (#145 I6). Returns `true` if the verified root process
+/// matched and signaling ran, `false` if the pane or process changed (signaling nothing).
+fn terminate_verified_pane_process(
+    peer_cfg: &PeerConfig,
+    proc_ref: &VerifiedPaneProcess,
+    force_kill: bool,
+    for_restart: bool,
+) -> bool {
+    if proc_ref.pid <= 0 || proc_ref.start_ticks <= 0 {
+        return false;
+    }
+    if pane_info(&proc_ref.pane_id) != Some((false, proc_ref.pid)) {
+        return false;
+    }
+    if read_proc_stat(proc_ref.pid).is_none_or(|s| s.start_ticks != proc_ref.start_ticks) {
+        return false;
     }
     let use_sigkill = force_kill
         || peer_cfg
@@ -2487,13 +2894,67 @@ fn terminate_pane_pid(peer_cfg: &PeerConfig, pid: i64, force_kill: bool, for_res
     } else {
         libc::SIGTERM
     };
-    // Signal direct children and process group so neither Claude nor Codex lingers on interactive prompts
-    for p in process_tree(pid).into_iter().rev() {
-        unsafe {
-            libc::kill(p.pid as libc::pid_t, sig);
-        }
+    let tree = process_tree(proc_ref.pid);
+    // Re-confirm root identity after walking /proc before delivering any signal.
+    if pane_info(&proc_ref.pane_id) != Some((false, proc_ref.pid))
+        || read_proc_stat(proc_ref.pid).is_none_or(|s| s.start_ticks != proc_ref.start_ticks)
+    {
+        return false;
+    }
+    for p in tree.into_iter().rev() {
+        let expected_ticks = if p.pid == proc_ref.pid {
+            proc_ref.start_ticks
+        } else {
+            p.start_ticks
+        };
+        let _ = signal_verified_pid(p.pid, expected_ticks, sig);
     }
     thread::sleep(Duration::from_millis(if use_sigkill { 200 } else { 500 }));
+    true
+}
+
+/// Cross-process lifecycle lock coordinating intentional `stop_peers` teardown with
+/// `check_and_recover_crashed_peers` watchdog recovery (#145 I7). Unlocks explicitly on `Drop`.
+struct PeerLifecycleGuard(std::fs::File);
+
+impl Drop for PeerLifecycleGuard {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
+fn open_lifecycle_lock_file(ws: &Workspace) -> Result<std::fs::File> {
+    let dir = ws.state_dir.join("work/peer-input-locks");
+    std::fs::create_dir_all(&dir)?;
+    let path = dir.join("watchdog-lifecycle.lock");
+    Ok(std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(path)?)
+}
+
+fn try_peer_lifecycle_lock(ws: &Workspace) -> Result<Option<PeerLifecycleGuard>> {
+    let file = open_lifecycle_lock_file(ws)?;
+    match file.try_lock() {
+        Ok(()) => Ok(Some(PeerLifecycleGuard(file))),
+        Err(std::fs::TryLockError::WouldBlock) => Ok(None),
+        Err(std::fs::TryLockError::Error(e)) => Err(e.into()),
+    }
+}
+
+fn acquire_peer_lifecycle_lock(ws: &Workspace, timeout: Duration) -> Result<PeerLifecycleGuard> {
+    let started = std::time::Instant::now();
+    loop {
+        if let Some(guard) = try_peer_lifecycle_lock(ws)? {
+            return Ok(guard);
+        }
+        if started.elapsed() >= timeout {
+            bail!("timed out waiting for peer lifecycle lock (watchdog recovery in progress)");
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -2567,24 +3028,26 @@ pub fn restart_peers(
                 .unwrap_or(peer_cfg.cli == "claude");
 
         let (_sess, win_name) = ws.tmux_session_for(&peer_id);
-        match resolve_exact_pane(&target)? {
+        let scoped_tag = scoped_target_tag(ws, &target);
+        match resolve_exact_pane_for_workspace(ws, &target)? {
             ExactPaneLookup::Found(pane) => {
                 verify_peer_pane_ownership(ws, &peer_id, &pane, "restart")?;
-                // Adopt/persist ownership tags BEFORE terminating the live process so a legacy
-                // pane verified via its live process tree remains recognized after death.
-                if pane.owner_tag != target || pane.managed_tag != target {
+                let verified_proc = capture_verified_pane_process(&pane);
+                // Adopt/persist workspace-scoped ownership tags BEFORE terminating the live process
+                // so a legacy pane verified via its live process tree remains recognized after death.
+                if pane.owner_tag != scoped_tag || pane.managed_tag != scoped_tag {
                     let prior = (!pane.owner_tag.is_empty()).then_some(pane.owner_tag.as_str());
                     tag_managed_pane(
                         &pane.pane_id,
                         &pane.session_id,
                         &pane.window_id,
-                        &target,
+                        &scoped_tag,
                         win_name.is_none(),
                         prior,
                     )?;
                 }
-                if !pane.dead {
-                    terminate_pane_pid(peer_cfg, pane.pid, force_kill, true);
+                if let Some(proc_ref) = verified_proc.as_ref() {
+                    terminate_verified_pane_process(peer_cfg, proc_ref, force_kill, true);
                 }
             }
             ExactPaneLookup::NotFound => {}
@@ -2706,6 +3169,7 @@ pub fn restart_peers(
 
 fn spawn_or_respawn_peer(ws: &Workspace, plan: &LaunchPlan, shell_cmd: &str) -> Result<String> {
     let (sess_name, win_name) = ws.tmux_session_for(&plan.peer_id);
+    let scoped_tag = scoped_target_tag(ws, &plan.tmux_target);
     let existing_session = find_exact_session(&sess_name)?;
 
     if existing_session.is_none() {
@@ -2714,7 +3178,7 @@ fn spawn_or_respawn_peer(ws: &Workspace, plan: &LaunchPlan, shell_cmd: &str) -> 
             win_name.as_deref(),
             &plan.worktree,
             shell_cmd,
-            &plan.tmux_target,
+            &scoped_tag,
             ws.config.tmux.remain_on_exit,
             &plan.peer_id,
         )?
@@ -2722,30 +3186,39 @@ fn spawn_or_respawn_peer(ws: &Workspace, plan: &LaunchPlan, shell_cmd: &str) -> 
     }
 
     let sess = existing_session.unwrap();
-    match resolve_exact_pane(&plan.tmux_target)? {
+    match resolve_exact_pane_for_workspace(ws, &plan.tmux_target)? {
         ExactPaneLookup::Found(pane) => {
             verify_peer_pane_ownership(ws, &plan.peer_id, &pane, "respawn")?;
             respawn_exact_pane(
                 &pane,
                 &plan.worktree,
                 shell_cmd,
-                &plan.tmux_target,
+                &scoped_tag,
                 win_name.is_none(),
                 ws.config.tmux.remain_on_exit,
                 &plan.peer_id,
             )?;
             Ok(pane.pane_id)
         }
-        ExactPaneLookup::NotFound => Ok(create_exact_window(
-            &sess.session_id,
-            win_name.as_deref(),
-            &plan.worktree,
-            shell_cmd,
-            &plan.tmux_target,
-            ws.config.tmux.remain_on_exit,
-            &plan.peer_id,
-        )?
-        .pane_id),
+        ExactPaneLookup::NotFound => {
+            verify_session_available_for_workspace(
+                ws,
+                &sess.session_id,
+                &scoped_tag,
+                win_name.is_some(),
+                &plan.peer_id,
+            )?;
+            Ok(create_exact_window(
+                &sess.session_id,
+                win_name.as_deref(),
+                &plan.worktree,
+                shell_cmd,
+                &scoped_tag,
+                ws.config.tmux.remain_on_exit,
+                &plan.peer_id,
+            )?
+            .pane_id)
+        }
         ExactPaneLookup::Ambiguous(msg) => {
             bail!("refusing to respawn {}: {msg}", plan.peer_id)
         }
@@ -2759,6 +3232,11 @@ pub fn check_and_recover_crashed_peers(ws: &Workspace, conn: &Connection) -> Res
     if !ws.config.watchdog.auto_restart || !tmux_available() {
         return Ok(Vec::new());
     }
+    // Coordinate with intentional `stop_peers` teardown (#145 I7): if a stop is actively in flight,
+    // skip this tick so watchdog never races session teardown and resurrects stopping peers.
+    let Some(_lifecycle_guard) = try_peer_lifecycle_lock(ws)? else {
+        return Ok(Vec::new());
+    };
     let mut recovered = Vec::new();
     let now = chrono::Utc::now();
     let window_start = (now - chrono::Duration::seconds(ws.config.watchdog.restart_window_secs as i64))
@@ -2775,7 +3253,7 @@ pub fn check_and_recover_crashed_peers(ws: &Workspace, conn: &Connection) -> Res
             .tmux_target
             .clone()
             .unwrap_or_else(|| ws.tmux_target_for(peer_id));
-        match resolve_exact_pane(&target) {
+        match resolve_exact_pane_for_workspace(ws, &target) {
             Ok(ExactPaneLookup::Found(pane)) if !pane.dead => continue,
             Ok(ExactPaneLookup::Found(dead_pane)) => {
                 if let Err(err) = verify_peer_pane_ownership(ws, peer_id, &dead_pane, "auto-recover") {
@@ -3017,8 +3495,9 @@ pub(crate) fn relaunch_peer_with_active_account_guarded(
         .get(peer_id)
         .ok_or_else(|| anyhow::anyhow!("unknown peer '{peer_id}'"))?;
     let target = ws.tmux_target_for(peer_id);
+    let scoped_tag = scoped_target_tag(ws, &target);
     let (_sess, win) = ws.tmux_session_for(peer_id);
-    let pane = match resolve_exact_pane(&target)? {
+    let pane = match resolve_exact_pane_for_workspace(ws, &target)? {
         ExactPaneLookup::Found(pane) => {
             if let Err(err) = verify_peer_pane_ownership(ws, peer_id, &pane, "relaunch") {
                 if expected_screen.is_some() {
@@ -3064,7 +3543,7 @@ pub(crate) fn relaunch_peer_with_active_account_guarded(
         &pane,
         &plan.worktree,
         &shell_cmd,
-        &target,
+        &scoped_tag,
         win.is_none(),
         ws.config.tmux.remain_on_exit,
         &format!("{peer_id} while switching to {active_acc_id}"),
@@ -3096,22 +3575,23 @@ pub fn ensure_dashboard_window(ws: &Workspace) -> Result<()> {
     }
     let (sess, win) = ws.dashboard_tmux_session();
     let target = ws.dashboard_tmux_target();
-    let dead_pane = match resolve_exact_pane(&target)? {
+    let scoped_tag = scoped_target_tag(ws, &target);
+    let dead_pane = match resolve_exact_pane_for_workspace(ws, &target)? {
         ExactPaneLookup::Found(pane) => {
             if !dashboard_pane_has_ownership_proof(ws, &pane) {
                 bail!(
-                    "refusing to manage dashboard tmux target '{target}': pane {} lacks {PEERSWARM_TARGET_OPT} tag and verified PeerSwarm dashboard ownership proof",
+                    "refusing to manage dashboard tmux target '{target}': pane {} lacks workspace-scoped {PEERSWARM_TARGET_OPT} tag and verified PeerSwarm dashboard ownership proof",
                     pane.pane_id
                 );
             }
             if !pane.dead {
-                if pane.owner_tag != target || pane.managed_tag != target {
+                if pane.owner_tag != scoped_tag || pane.managed_tag != scoped_tag {
                     let prior = (!pane.owner_tag.is_empty()).then_some(pane.owner_tag.as_str());
                     tag_managed_pane(
                         &pane.pane_id,
                         &pane.session_id,
                         &pane.window_id,
-                        &target,
+                        &scoped_tag,
                         win.is_none(),
                         prior,
                     )?;
@@ -3157,18 +3637,25 @@ pub fn ensure_dashboard_window(ws: &Workspace) -> Result<()> {
             &pane,
             &workdir,
             &shell_cmd,
-            &target,
+            &scoped_tag,
             win.is_none(),
             ws.config.tmux.remain_on_exit,
             "dashboard",
         )?;
     } else if let Some(existing_sess) = find_exact_session(&sess)? {
+        verify_session_available_for_workspace(
+            ws,
+            &existing_sess.session_id,
+            &scoped_tag,
+            win.is_some(),
+            "dashboard",
+        )?;
         let _ = create_exact_window(
             &existing_sess.session_id,
             win.as_deref(),
             &workdir,
             &shell_cmd,
-            &target,
+            &scoped_tag,
             ws.config.tmux.remain_on_exit,
             "dashboard",
         )?;
@@ -3178,7 +3665,7 @@ pub fn ensure_dashboard_window(ws: &Workspace) -> Result<()> {
             win.as_deref(),
             &workdir,
             &shell_cmd,
-            &target,
+            &scoped_tag,
             ws.config.tmux.remain_on_exit,
             "dashboard",
         )?;
@@ -3193,7 +3680,7 @@ pub fn stop_peers(
     kill_session: bool,
     force_kill: bool,
 ) -> Result<Vec<String>> {
-    let ids: Vec<String> = match peer_filter {
+    let requested_ids: Vec<String> = match peer_filter {
         Some(id) => {
             if !ws.config.peers.contains_key(id) {
                 bail!("unknown peer '{}'", id);
@@ -3202,13 +3689,43 @@ pub fn stop_peers(
         }
         None => ws.config.peers.keys().cloned().collect(),
     };
-    let mut stopped = Vec::new();
-    for id in ids {
-        let target = ws.tmux_target_for(&id);
-        let (sess, _win) = ws.tmux_session_for(&id);
-        let exact_pane = match resolve_exact_pane(&target)? {
+
+    // Coordinate teardown with watchdog crash recovery (#145 I7) so a concurrent collector tick
+    // cannot resurrect peers while a stop or shared-session teardown is in progress.
+    let _lifecycle_guard = acquire_peer_lifecycle_lock(ws, Duration::from_secs(15))?;
+
+    // Expand the affected peer set when `--kill-session` tears down a shared session (e.g.
+    // `windows` layout, where all peers share one tmux session), so every peer whose window will
+    // be destroyed is marked `desired_state='stopped'` atomically BEFORE killing the session (#145 I7).
+    let mut ids = requested_ids.clone();
+    if kill_session {
+        let killed_sessions: std::collections::HashSet<String> = requested_ids
+            .iter()
+            .map(|id| ws.tmux_session_for(id).0)
+            .collect();
+        for other in ws.config.peers.keys() {
+            if !ids.contains(other) && killed_sessions.contains(&ws.tmux_session_for(other).0) {
+                ids.push(other.clone());
+            }
+        }
+    }
+
+    struct PlannedPeerStop {
+        id: String,
+        target: String,
+        exact_pane: Option<TmuxPane>,
+        verified_proc: Option<VerifiedPaneProcess>,
+        exact_session: Option<TmuxSession>,
+    }
+
+    // 1. Validate EVERY affected peer's exact pane, ownership, and session BEFORE mutating DB or killing anything.
+    let mut plans = Vec::with_capacity(ids.len());
+    for id in &ids {
+        let target = ws.tmux_target_for(id);
+        let (sess, _win) = ws.tmux_session_for(id);
+        let exact_pane = match resolve_exact_pane_for_workspace(ws, &target)? {
             ExactPaneLookup::Found(pane) => {
-                verify_peer_pane_ownership(ws, &id, &pane, "stop")?;
+                verify_peer_pane_ownership(ws, id, &pane, "stop")?;
                 Some(pane)
             }
             ExactPaneLookup::NotFound => None,
@@ -3216,11 +3733,12 @@ pub fn stop_peers(
                 bail!("refusing to stop {id}: {msg}");
             }
         };
+        let verified_proc = exact_pane.as_ref().and_then(capture_verified_pane_process);
         let exact_session = if kill_session {
             match find_exact_session(&sess)? {
                 Some(s) => {
                     if exact_pane.is_some()
-                        || session_has_ownership_proof(ws, &s.session_id, Some(&id))?
+                        || session_has_ownership_proof(ws, &s.session_id, Some(id))?
                     {
                         Some(s)
                     } else {
@@ -3232,38 +3750,25 @@ pub fn stop_peers(
         } else {
             None
         };
-
-        // Mark ONLY desired_state='stopped' before teardown so watchdog never races an
-        // intentional stop, while leaving observed `status`/`pane_pid` untouched if teardown fails.
-        conn.execute(
-            "UPDATE peers SET desired_state = 'stopped' WHERE id = ?1",
-            params![id],
-        )?;
-        if let (Some(peer_cfg), Some(pane)) = (ws.config.peers.get(&id), exact_pane.as_ref()) {
-            if !pane.dead {
-                terminate_pane_pid(peer_cfg, pane.pid, force_kill, false);
-            }
-        }
-        if let Some(s) = exact_session {
-            kill_exact_session(&s.session_id, &id)?;
-        } else if let Some(pane) = exact_pane {
-            kill_exact_pane(&pane.pane_id, &id)?;
-        }
-        conn.execute(
-            "UPDATE peers SET status = 'dead', pane_pid = NULL, waiter_pid = NULL WHERE id = ?1",
-            params![id],
-        )?;
-        log_event(conn, "peer.stop", &id, &format!("Stopped tmux target {target}"), None)?;
-        stopped.push(id);
+        plans.push(PlannedPeerStop {
+            id: id.clone(),
+            target,
+            exact_pane,
+            verified_proc,
+            exact_session,
+        });
     }
+
+    // Also pre-validate dashboard ownership when stopping the full swarm (`peer_filter.is_none()`).
+    let mut planned_dash: Option<(Option<TmuxPane>, Option<TmuxSession>)> = None;
     if peer_filter.is_none() {
         let (dsess, _dwin) = ws.dashboard_tmux_session();
         let dtarget = ws.dashboard_tmux_target();
-        let dash_pane = match resolve_exact_pane(&dtarget)? {
+        let dash_pane = match resolve_exact_pane_for_workspace(ws, &dtarget)? {
             ExactPaneLookup::Found(pane) => {
                 if !dashboard_pane_has_ownership_proof(ws, &pane) {
                     bail!(
-                        "refusing to stop dashboard tmux target '{dtarget}': pane {} lacks {PEERSWARM_TARGET_OPT} tag and verified PeerSwarm dashboard ownership proof",
+                        "refusing to stop dashboard tmux target '{dtarget}': pane {} lacks workspace-scoped {PEERSWARM_TARGET_OPT} tag and verified PeerSwarm dashboard ownership proof",
                         pane.pane_id
                     );
                 }
@@ -3274,28 +3779,130 @@ pub fn stop_peers(
                 bail!("refusing to stop dashboard tmux target '{dtarget}': {msg}");
             }
         };
-        if kill_session {
-            if let Some(s) = find_exact_session(&dsess)? {
-                if dash_pane.is_some()
-                    || session_has_ownership_proof(ws, &s.session_id, None)?
-                {
-                    kill_exact_session(&s.session_id, "dashboard")?;
+        let dash_session = if kill_session {
+            match find_exact_session(&dsess)? {
+                Some(s) => {
+                    if dash_pane.is_some()
+                        || session_has_ownership_proof(ws, &s.session_id, None)?
+                    {
+                        Some(s)
+                    } else {
+                        None
+                    }
                 }
+                None => None,
+            }
+        } else {
+            None
+        };
+        planned_dash = Some((dash_pane, dash_session));
+    }
+
+    // 2. Mark ALL affected peers `desired_state='stopped'` in ONE atomic transaction BEFORE
+    //    signaling or killing any pane/session (#145 I7). Leaves `status`/`pane_pid` untouched if
+    //    teardown fails.
+    {
+        let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
+        for plan in &plans {
+            tx.execute(
+                "UPDATE peers SET desired_state = 'stopped' WHERE id = ?1",
+                params![plan.id],
+            )?;
+        }
+        tx.commit()?;
+    }
+
+    // 3. Revalidate and terminate each verified live process (#145 I6), then kill panes/sessions.
+    for plan in &plans {
+        if let (Some(peer_cfg), Some(proc_ref)) =
+            (ws.config.peers.get(&plan.id), plan.verified_proc.as_ref())
+        {
+            terminate_verified_pane_process(peer_cfg, proc_ref, force_kill, false);
+        }
+    }
+    let mut killed_session_ids = std::collections::HashSet::new();
+    for plan in &plans {
+        if let Some(s) = &plan.exact_session {
+            if killed_session_ids.insert(s.session_id.clone()) {
+                kill_exact_session(&s.session_id, &plan.id)?;
+            }
+        } else if let Some(pane) = &plan.exact_pane {
+            kill_exact_pane(&pane.pane_id, &plan.id)?;
+        }
+    }
+    if let Some((dash_pane, dash_session)) = planned_dash {
+        if let Some(s) = dash_session {
+            if killed_session_ids.insert(s.session_id.clone()) {
+                kill_exact_session(&s.session_id, "dashboard")?;
             }
         } else if let Some(pane) = dash_pane {
             kill_exact_pane(&pane.pane_id, "dashboard")?;
         }
     }
+
+    // 4. Record dead status and audit events for all stopped peers atomically.
+    let mut stopped = Vec::with_capacity(plans.len());
+    {
+        let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
+        for plan in &plans {
+            tx.execute(
+                "UPDATE peers SET status = 'dead', pane_pid = NULL, waiter_pid = NULL WHERE id = ?1",
+                params![plan.id],
+            )?;
+            log_event(
+                &tx,
+                "peer.stop",
+                &plan.id,
+                &format!("Stopped tmux target {}", plan.target),
+                None,
+            )?;
+            stopped.push(plan.id.clone());
+        }
+        tx.commit()?;
+    }
     Ok(stopped)
+}
+
+/// Exact tmux command and qualified target for attaching/switching to a resolved pane (#145 I1).
+/// Qualifies linked windows as `$session_id:@window_id` so switching never lands in a different
+/// session that happens to link the same `@window_id`.
+fn attach_command_for_pane(pane: &TmuxPane, inside_tmux: bool) -> (&'static str, String) {
+    if inside_tmux {
+        ("switch-client", format!("{}:{}", pane.session_id, pane.window_id))
+    } else {
+        ("attach-session", pane.session_id.clone())
+    }
+}
+
+/// Select the resolved window inside its exact `$session_id` (qualified `$session_id:@window_id`
+/// so a window linked into multiple sessions only changes active window in the verified session)
+/// and select its exact `%pane_id` (#145 I1).
+fn select_exact_pane_in_session(pane: &TmuxPane) -> Result<()> {
+    let qualified_window = format!("{}:{}", pane.session_id, pane.window_id);
+    let w_out = tmux_cmd(&["select-window", "-t", &qualified_window])?;
+    if !w_out.status.success() {
+        bail!(
+            "tmux select-window -t {qualified_window} failed: {}",
+            String::from_utf8_lossy(&w_out.stderr).trim()
+        );
+    }
+    let p_out = tmux_cmd(&["select-pane", "-t", &pane.pane_id])?;
+    if !p_out.status.success() {
+        bail!(
+            "tmux select-pane -t {} failed: {}",
+            pane.pane_id,
+            String::from_utf8_lossy(&p_out.stderr).trim()
+        );
+    }
+    Ok(())
 }
 
 pub fn attach_peer(ws: &Workspace, peer_id: Option<&str>) -> Result<()> {
     let target_peer = peer_id.unwrap_or(&ws.config.project.master);
     let target = ws.tmux_target_for(target_peer);
-    let pane = require_exact_pane(&target)
+    let pane = require_exact_pane_for_workspace(ws, &target)
         .with_context(|| format!("cannot attach to {target_peer} (is the swarm launched?)"))?;
-    let _ = tmux_cmd(&["select-window", "-t", &pane.window_id]);
-    let _ = tmux_cmd(&["select-pane", "-t", &pane.pane_id]);
+    let _ = select_exact_pane_in_session(&pane);
     let inside_tmux = if is_test_tmux_isolation_active() {
         false
     } else {
@@ -3303,13 +3910,9 @@ pub fn attach_peer(ws: &Workspace, peer_id: Option<&str>) -> Result<()> {
             .map(|v| !v.trim().is_empty())
             .unwrap_or(false)
     };
-    let (subcmd, exact_id) = if inside_tmux {
-        ("switch-client", pane.window_id.as_str())
-    } else {
-        ("attach-session", pane.session_id.as_str())
-    };
+    let (subcmd, exact_id) = attach_command_for_pane(&pane, inside_tmux);
     let status = build_tmux_command()?
-        .args([subcmd, "-t", exact_id])
+        .args([subcmd, "-t", &exact_id])
         .status()
         .with_context(|| format!("failed running tmux {subcmd}"))?;
     if !status.success() {
@@ -3392,17 +3995,12 @@ fn capture_pane_by_id(pane_id: &str, lines: usize) -> Result<String> {
 
 pub fn capture_pane(target: &str, lines: usize) -> Result<String> {
     let pane = require_exact_pane(target)?;
-    let start = format!("-{lines}");
-    let out = tmux_cmd(&["capture-pane", "-p", "-J", "-t", &pane.pane_id, "-S", &start])?;
-    if !out.status.success() {
-        bail!(
-            "tmux capture-pane failed for {} ({}): {}",
-            target,
-            pane.pane_id,
-            String::from_utf8_lossy(&out.stderr).trim()
-        );
-    }
-    Ok(strip_ansi(&String::from_utf8_lossy(&out.stdout)))
+    capture_pane_by_id(&pane.pane_id, lines)
+}
+
+pub fn capture_pane_for_workspace(ws: &Workspace, target: &str, lines: usize) -> Result<String> {
+    let pane = require_exact_pane_for_workspace(ws, target)?;
+    capture_pane_by_id(&pane.pane_id, lines)
 }
 
 /// Capture read-only live terminal screen preserving ANSI color escape sequences (`-e`)
@@ -3410,13 +4008,30 @@ pub fn capture_pane(target: &str, lines: usize) -> Result<String> {
 /// captured, after the size is known. It can't be later than the capture, so an old value can't look new.
 pub fn capture_pane_ansi(target: &str, lines: usize) -> Result<(String, String, i64, i64, chrono::DateTime<chrono::Utc>)> {
     let pane = require_exact_pane(target)?;
+    capture_pane_ansi_resolved(&pane, target, lines)
+}
+
+pub(crate) fn capture_pane_ansi_for_workspace(
+    ws: &Workspace,
+    target: &str,
+    lines: usize,
+) -> Result<(String, String, i64, i64, chrono::DateTime<chrono::Utc>)> {
+    let pane = require_exact_pane_for_workspace(ws, target)?;
+    capture_pane_ansi_resolved(&pane, target, lines)
+}
+
+fn capture_pane_ansi_resolved(
+    pane: &TmuxPane,
+    target_label: &str,
+    lines: usize,
+) -> Result<(String, String, i64, i64, chrono::DateTime<chrono::Utc>)> {
     let start = format!("-{lines}");
     let captured_at = chrono::Utc::now();
     let out = tmux_cmd(&["capture-pane", "-e", "-p", "-t", &pane.pane_id, "-S", &start])?;
     if !out.status.success() {
         bail!(
             "tmux capture-pane -e failed for {} ({}): {}",
-            target,
+            target_label,
             pane.pane_id,
             String::from_utf8_lossy(&out.stderr).trim()
         );
@@ -3436,12 +4051,18 @@ pub(crate) struct PaneProcess {
 
 /// None if the pane is missing, ambiguous, dead or in copy mode (where keys go to tmux,
 /// not to the CLI), or if tmux does not give a full answer.
+#[cfg(test)]
 pub(crate) fn pane_ready_for_keys(target: &str) -> Option<PaneProcess> {
     live_pane(target).and_then(|(pane, in_mode)| (!in_mode).then_some(pane))
 }
 
+pub(crate) fn pane_ready_for_keys_for_workspace(ws: &Workspace, target: &str) -> Option<PaneProcess> {
+    live_pane_for_workspace(ws, target).and_then(|(pane, in_mode)| (!in_mode).then_some(pane))
+}
+
 /// The pane, and whether it's in copy mode. Only for finding its process: before sending keys, use `pane_ready_for_keys`.
 /// None if the pane is missing, ambiguous or dead, or if tmux does not give a full answer.
+#[cfg(test)]
 pub(crate) fn live_pane(target: &str) -> Option<(PaneProcess, bool)> {
     let ExactPaneLookup::Found(pane) = resolve_exact_pane(target).ok()? else {
         return None;
@@ -3453,6 +4074,38 @@ pub(crate) fn live_pane(target: &str) -> Option<(PaneProcess, bool)> {
         },
         pane.in_mode,
     ))
+}
+
+pub(crate) fn live_pane_for_workspace(ws: &Workspace, target: &str) -> Option<(PaneProcess, bool)> {
+    let ExactPaneLookup::Found(pane) = resolve_exact_pane_for_workspace(ws, target).ok()? else {
+        return None;
+    };
+    (!pane.dead).then_some((
+        PaneProcess {
+            id: pane.pane_id,
+            pid: pane.pid,
+        },
+        pane.in_mode,
+    ))
+}
+
+/// Direct O(1) tmux check verifying the pinned `%pane_id` is still alive with the exact expected
+/// `pane_pid` (allowing copy mode, for forced nudges and forced Codex navigation, #145 I8).
+fn pane_matches_live_pid(pane: &PaneProcess) -> bool {
+    if !is_tmux_pane_id(&pane.id) || pane.pid <= 0 {
+        return false;
+    }
+    let Ok(out) = tmux_cmd(&[
+        "display-message",
+        "-p",
+        "-t",
+        pane.id.as_str(),
+        "#{pane_dead} #{pane_pid} #{pane_id}",
+    ]) else {
+        return false;
+    };
+    out.status.success()
+        && String::from_utf8_lossy(&out.stdout).trim() == format!("0 {} {}", pane.pid, pane.id)
 }
 
 /// The pane's state and its visible screen, read by tmux in one call. None if
@@ -3553,15 +4206,29 @@ pub(crate) enum AgyEscape { Sent, Moved, Working }
 /// and agy can start to work or change before it reads the key. `Working` and
 /// `Moved` sent nothing. On an error it is not known, so never send another.
 pub(crate) fn close_agy_usage_screen(pane: &PaneProcess, heading: usize, keys: usize, prompt: usize) -> Result<AgyEscape> {
+    close_agy_usage_screen_with_guard(pane, &[], heading, keys, prompt)
+}
+
+/// Same as `close_agy_usage_screen`, plus caller-supplied tmux format conditions (such as expected
+/// session, window, and ownership tags from `terminal.rs`, #145 I3) evaluated atomically inside
+/// the SAME `if-shell -F` command that sends Escape.
+pub(crate) fn close_agy_usage_screen_with_guard(
+    pane: &PaneProcess,
+    extra_conditions: &[String],
+    heading: usize,
+    keys: usize,
+    prompt: usize,
+) -> Result<AgyEscape> {
     let no_work = format!("#{{&&:#{{==:#{{C/ri:^({AGY_WORK})}},0}},#{{e|<:#{{C/ri:{AGY_WORK}|{AGY_WORK_BELOW}}},{heading}}}}}");
     let no_work = format!("#{{&&:#{{==:#{{C/ri:{AGY_WORK_ROW}}},0}},{no_work}}}");
     let refused = format!("display-message -p -t {} 'idle {no_work}'", pane.id);
-    let said = send_escape_if(pane, &[
-        no_work,
-        format!("#{{==:#{{C/r:{AGY_USAGE_HEADING}}},{heading}}}"),
-        format!("#{{==:#{{C/r:{AGY_USAGE_KEYS}}},{keys}}}"),
-        format!("#{{==:#{{C/r:{AGY_EMPTY_PROMPT}}},{prompt}}}"),
-    ], &refused)?;
+    let mut conds: Vec<String> = Vec::with_capacity(extra_conditions.len() + 4);
+    conds.extend(extra_conditions.iter().cloned());
+    conds.push(no_work);
+    conds.push(format!("#{{==:#{{C/r:{AGY_USAGE_HEADING}}},{heading}}}"));
+    conds.push(format!("#{{==:#{{C/r:{AGY_USAGE_KEYS}}},{keys}}}"));
+    conds.push(format!("#{{==:#{{C/r:{AGY_EMPTY_PROMPT}}},{prompt}}}"));
+    let said = send_escape_if(pane, &conds, &refused)?;
     Ok(match said.as_str() { "sent" => AgyEscape::Sent, "idle 1" => AgyEscape::Moved, _ => AgyEscape::Working })
 }
 
@@ -3652,13 +4319,34 @@ pub fn is_codex_subagent_view(raw_screen: &str) -> bool {
 /// If a Codex pane is currently viewing a read-only child sub-agent, step back to `Main`
 /// via Alt+arrow agent-switching keys before sending a prompt/nudge.
 /// Returns `true` if the pane is now on an interactive prompt (not a disabled sub-agent view).
-/// Forced nudges and forced usage checks use this path (resolving the exact pane first).
+/// Forced nudges and forced usage checks use this path (resolving the exact pane first and
+/// enforcing live `%pane_id` + `pane_pid` before every Alt+arrow key, #145 I8).
 pub fn ensure_codex_main_view(target: &str) -> bool {
     let Ok(pane) = require_exact_pane(target) else {
         return false;
     };
-    let pane_id = pane.pane_id.as_str();
-    leave_codex_subagent_view_by_id(pane_id, target, || require_exact_pane(pane_id).is_ok())
+    if pane.dead {
+        return false;
+    }
+    let proc_ref = PaneProcess {
+        id: pane.pane_id.clone(),
+        pid: pane.pid,
+    };
+    leave_codex_subagent_view_by_id(&proc_ref.id, target, || pane_matches_live_pid(&proc_ref))
+}
+
+pub(crate) fn ensure_codex_main_view_for_workspace(ws: &Workspace, target: &str) -> bool {
+    let Ok(pane) = require_exact_pane_for_workspace(ws, target) else {
+        return false;
+    };
+    if pane.dead {
+        return false;
+    }
+    let proc_ref = PaneProcess {
+        id: pane.pane_id.clone(),
+        pid: pane.pid,
+    };
+    leave_codex_subagent_view_by_id(&proc_ref.id, target, || pane_matches_live_pid(&proc_ref))
 }
 
 /// `pane_id` MUST already be a verified exact `%pane_id`. `may_press` is checked just before each
@@ -3703,15 +4391,26 @@ fn leave_codex_subagent_view_by_id(pane_id: &str, target_label: &str, may_press:
     false
 }
 
+/// Per-key safety guard for `type_line_in_pane` (#145 I8, #149): keeps `force`'s screen-policy
+/// override strictly separate from the live `%pane_id` + `pane_pid` identity guard so forced
+/// nudges still refuse typing/Enter if the pane respawns during the settle delay.
+#[derive(Clone, Copy)]
+enum TypeGuard<'a> {
+    None,
+    PanePidOnly(&'a PaneProcess),
+    NormalNudge { cli: &'a str, pane: &'a PaneProcess },
+}
+
 /// Types `text` and Enter. The usage check uses this for its own command, so
 /// it never looks for agy's usage screen. Crash recovery uses it too: see
 /// `send_tmux_line_outside_usage_screen`.
 pub fn send_tmux_line(target: &str, text: &str) -> Result<()> {
     let pane = require_exact_pane(target)?;
-    type_line_in_pane(&pane.pane_id, target, text, false, None).map(|_| ())
+    type_line_in_pane(&pane.pane_id, target, text, false, TypeGuard::None).map(|_| ())
 }
 
 const NUDGE_REFUSED: &str = "the peer's screen changed or isn't safe to type into, so nothing was typed";
+const PANE_CHANGED_BEFORE_TEXT: &str = "peer tmux pane changed before nudge could be sent";
 
 /// Enter wasn't pressed, so these nudges don't count as sent. Nothing is retyped or cleared.
 const NO_ENTER: &str = "an approval or question opened, or the pane changed, after the text was typed. Enter was not pressed, so the nudge was not sent. Check the whole screen first.";
@@ -3719,32 +4418,34 @@ const NO_SECOND_ENTER: &str = "an approval or question opened, or the pane chang
 const AGY_USAGE_NO_ENTER: &str = "agy's usage screen opened after the text was typed, so Enter was not pressed. Close the screen and check the text.";
 const AGY_USAGE_NO_SECOND_ENTER: &str = "agy's usage screen opened and the text may not be sent, so Enter was not pressed again. Close the screen and check the text.";
 
-/// `send_tmux_line` for forced nudges, launch and managed restart. A normal
-/// nudge adds its own check just before the text: see `nudge_text_refused`.
-/// For agy, it looks before the text, before Enter and before the second
-/// Enter. Some is the reason it stopped. It never presses Escape. If the
-/// screen cannot be read, it types as before. Looking and typing are separate
-/// tmux commands, so the screen can still change in between.
+/// `send_tmux_line` for launch and managed restart (forced nudges pass `TypeGuard::PanePidOnly`
+/// directly via `type_line_in_pane`). For agy, it looks before the text, before Enter and before
+/// the second Enter. Some is the reason it stopped. It never presses Escape. If the screen cannot
+/// be read, it types as before. Looking and typing are separate tmux commands, so the screen can
+/// still change in between.
 ///
 /// Crash recovery does not use it. A resumed agy can show chat that quotes the
 /// usage screen before its prompt box is drawn. Refusing that unclear screen
 /// could stop the recovery prompt. It types only into a new process.
 pub(crate) fn send_tmux_line_outside_usage_screen(cli: &str, target: &str, text: &str) -> Result<Option<&'static str>> {
     let pane = require_exact_pane(target)?;
-    type_line_in_pane(&pane.pane_id, target, text, cli == "agy", None)
+    type_line_in_pane(&pane.pane_id, target, text, cli == "agy", TypeGuard::None)
 }
 
 /// `pane_id` MUST already be a verified exact `%pane_id` (resolved BEFORE any check so nothing —
 /// including another `require_exact_pane` — can come between a check and its key).
-/// `nudge` is for normal nudges only: the CLI, and the pane and process that the health check saw.
-/// For agy, `usage_open()` runs BEFORE the shared `screen_if_ready_for_keys` check, which is always
-/// last immediately before the text and immediately before each Enter.
+/// `guard` enforces:
+/// - `TypeGuard::NormalNudge`: atomic `screen_if_ready_for_keys` (pane ID + PID + not copy mode +
+///   screen safety) immediately before literal text and before each Enter.
+/// - `TypeGuard::PanePidOnly`: live `%pane_id` + `pane_pid` check (allowing copy mode and forced
+///   screen override) immediately before literal text and before each Enter (#145 I8).
+/// For agy, `usage_open()` runs BEFORE the guard check, which is always last right before the key.
 fn type_line_in_pane(
     pane_id: &str,
     target_label: &str,
     text: &str,
     avoid_agy_usage: bool,
-    nudge: Option<(&str, &PaneProcess)>,
+    guard: TypeGuard<'_>,
 ) -> Result<Option<&'static str>> {
     if !is_tmux_pane_id(pane_id) {
         bail!("invalid tmux pane id '{pane_id}'");
@@ -3757,13 +4458,26 @@ fn type_line_in_pane(
     // Scale settle delay with text length so Ratatui/Ink TUIs (especially Codex on long prompts)
     // finish flushing the pasted buffer before Enter arrives instead of swallowing Enter.
     let single_line = text.replace('\r', "").replace('\n', " ");
-    let enter_refused = || matches!(nudge, Some(("agy" | "claude" | "codex", pane))
-        if !matches!(screen_if_ready_for_keys(pane), Ok(Some(screen)) if !approval_or_question_shown(&screen)));
-    if let Some((cli, pane)) = nudge {
-        match screen_if_ready_for_keys(pane) {
+    let enter_refused = || match guard {
+        TypeGuard::NormalNudge { cli: "agy" | "claude" | "codex", pane } => {
+            !matches!(screen_if_ready_for_keys(pane), Ok(Some(screen)) if !approval_or_question_shown(&screen))
+        }
+        TypeGuard::NormalNudge { pane, .. } | TypeGuard::PanePidOnly(pane) => {
+            !pane_matches_live_pid(pane)
+        }
+        TypeGuard::None => false,
+    };
+    match guard {
+        TypeGuard::NormalNudge { cli, pane } => match screen_if_ready_for_keys(pane) {
             Ok(Some(screen)) if !nudge_text_refused(cli, &screen) => {}
             _ => return Ok(Some(NUDGE_REFUSED)),
+        },
+        TypeGuard::PanePidOnly(pane) => {
+            if !pane_matches_live_pid(pane) {
+                return Ok(Some(PANE_CHANGED_BEFORE_TEXT));
+            }
         }
+        TypeGuard::None => {}
     }
     let out = tmux_cmd(&["send-keys", "-t", pane_id, "-l", &single_line])?;
     if !out.status.success() {
@@ -4379,7 +5093,7 @@ pub(crate) fn probe_peer_health_and_screen(ws: &Workspace, conn: &Connection, pe
     let mut screen_read = None;
     let mut proven_dead = false;
     let (pane_alive, pane_pid, child_count, mut status, mut diagnostic, mut status_evidence) =
-        match resolve_exact_pane(&target) {
+        match resolve_exact_pane_for_workspace(ws, &target) {
             Ok(ExactPaneLookup::Found(pane)) => {
                 if pane.dead {
                     proven_dead = true;
@@ -5159,7 +5873,7 @@ pub(crate) fn idle_for_nudge(ws: &Workspace, health: &PeerHealth) -> bool {
             && health.status == "busy"
             && health.oldest_unacked_age_secs.unwrap_or(0) < ws.config.health.max_unacked_age_secs
             && matches!(
-                resolve_exact_pane(&health.tmux_target),
+                resolve_exact_pane_for_workspace(ws, &health.tmux_target),
                 Ok(ExactPaneLookup::Found(pane))
                     if !pane.dead
                         && health.pane_pid.is_none_or(|pid| pane.pid == pid)
@@ -5260,7 +5974,7 @@ pub fn maybe_nudge_peer(
     // Find ONE exact pane ONCE before any nudge checks or keystrokes (#145).
     // Both normal and forced nudges require the exact pane to still be alive with the process
     // that the health check saw; normal nudges additionally refuse copy mode (#149).
-    let exact_pane = match resolve_exact_pane(&health.tmux_target)? {
+    let exact_pane = match resolve_exact_pane_for_workspace(ws, &health.tmux_target)? {
         ExactPaneLookup::Found(pane) => pane,
         ExactPaneLookup::NotFound if !force => return refused(NUDGE_REFUSED),
         ExactPaneLookup::NotFound => bail!("tmux target '{}' not found", health.tmux_target),
@@ -5268,7 +5982,7 @@ pub fn maybe_nudge_peer(
     };
     if exact_pane.dead || health.pane_pid != Some(exact_pane.pid) {
         let reason = if force {
-            "peer tmux pane changed before nudge could be sent"
+            PANE_CHANGED_BEFORE_TEXT
         } else {
             NUDGE_REFUSED
         };
@@ -5281,11 +5995,18 @@ pub fn maybe_nudge_peer(
         id: exact_pane.pane_id.clone(),
         pid: exact_pane.pid,
     };
-    let nudge = (!force).then_some(&pane_proc);
-    let main_view = match nudge {
-        Some(pane) if health.cli == "codex" => !codex_subagent_view_proven(pane)
-            || leave_codex_subagent_view_by_id(&pane.id, &health.tmux_target, || codex_subagent_view_proven(pane)),
-        _ => health.cli != "codex" || ensure_codex_main_view(&pane_proc.id),
+    let main_view = if health.cli != "codex" {
+        true
+    } else if !force {
+        !codex_subagent_view_proven(&pane_proc)
+            || leave_codex_subagent_view_by_id(&pane_proc.id, &health.tmux_target, || {
+                codex_subagent_view_proven(&pane_proc)
+            })
+    } else {
+        // Forced Codex navigation keeps live `%pane_id` + `pane_pid` enforcement before every Alt+arrow (#145 I8).
+        leave_codex_subagent_view_by_id(&pane_proc.id, &health.tmux_target, || {
+            pane_matches_live_pid(&pane_proc)
+        })
     };
     if !main_view {
         return Ok(NudgeOutcome {
@@ -5298,12 +6019,20 @@ pub fn maybe_nudge_peer(
     let text = message
         .map(str::to_string)
         .unwrap_or_else(|| default_nudge_text(peer_id, health.unacked_count.max(1)));
+    let guard = if force {
+        TypeGuard::PanePidOnly(&pane_proc)
+    } else {
+        TypeGuard::NormalNudge {
+            cli: health.cli.as_str(),
+            pane: &pane_proc,
+        }
+    };
     let refused = type_line_in_pane(
         &pane_proc.id,
         &health.tmux_target,
         &text,
         health.cli == "agy",
-        nudge.map(|pane| (health.cli.as_str(), pane)),
+        guard,
     )?;
     if let Some(reason) = refused {
         if !force && [NO_ENTER, NO_SECOND_ENTER, AGY_USAGE_NO_ENTER, AGY_USAGE_NO_SECOND_ENTER].contains(&reason) {
@@ -5747,7 +6476,8 @@ mod tests {
                 ]).unwrap();
                 assert!(created_out.status.success());
                 let created = parse_created_pane(&created_out.stdout, "guarded-relaunch").unwrap();
-                tag_managed_pane(&created.pane_id, &created.session_id, &created.window_id, &target, true, None).unwrap();
+                let scoped = scoped_target_tag(&ws, &target);
+                tag_managed_pane(&created.pane_id, &created.session_id, &created.window_id, &scoped, true, None).unwrap();
                 thread::sleep(Duration::from_millis(500));
                 let seen = capture_pane(&target, 0).unwrap();
                 assert!(seen.contains(above), "{seen}");
@@ -6118,5 +6848,252 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn review546_i1_i2_i4_i5_i6_hardening() {
+        // --- [I5] Strict legacy launcher statement & env validation ---
+        let valid = parse_saved_launcher_invocation(
+            "bash -lc 'export PEERSWARM_ROOT=\"/repo/a\"; export PEERSWARM_PEER=codex; unset CLAUDECODE; cd \"/repo/a\" && exec \"/usr/local/bin/codex\" --yolo'",
+        )
+        .expect("standard PeerSwarm launcher form must parse");
+        assert_eq!(valid.env.get("PEERSWARM_ROOT").map(String::as_str), Some("/repo/a"));
+        assert_eq!(valid.env.get("PEERSWARM_PEER").map(String::as_str), Some("codex"));
+        assert_eq!(valid.argv.first().map(String::as_str), Some("/usr/local/bin/codex"));
+
+        // Earlier-statement inline env assignment MUST NOT authorize a later command!
+        assert!(
+            parse_saved_launcher_invocation(
+                "bash -lc 'PEERSWARM_ROOT=/repo/a PEERSWARM_PEER=codex true; exec /usr/local/bin/codex'"
+            )
+            .is_none(),
+            "earlier unrelated statement must be rejected"
+        );
+        // Pipes, OR-chains, subshells, command substitution, redirections must be rejected!
+        for bad in [
+            "bash -lc 'export PEERSWARM_ROOT=/repo; echo hi | exec codex'",
+            "bash -lc 'export PEERSWARM_ROOT=/repo; false || exec codex'",
+            "bash -lc '(export PEERSWARM_ROOT=/repo); exec codex'",
+            "bash -lc 'export PEERSWARM_ROOT=$(pwd); exec codex'",
+            "bash -lc 'export PEERSWARM_ROOT=/repo; exec codex > /tmp/x'",
+            "bash -lc 'export PEERSWARM_ROOT=/repo; sleep 1; exec codex'",
+        ] {
+            assert!(
+                parse_saved_launcher_invocation(bad).is_none(),
+                "unsupported multi-statement or compound form must be rejected: {bad}"
+            );
+        }
+        // `unset` clears prior exported env vars; `env -i` and `env -u` are rejected outright!
+        let unset_inv = parse_saved_launcher_invocation(
+            "bash -lc 'export PEERSWARM_ROOT=/repo; export PEERSWARM_PEER=codex; unset PEERSWARM_ROOT; exec codex'",
+        )
+        .unwrap();
+        assert!(!unset_inv.env.contains_key("PEERSWARM_ROOT"), "unset must clear PEERSWARM_ROOT");
+        assert!(
+            parse_saved_launcher_invocation(
+                "bash -lc 'export PEERSWARM_ROOT=/repo; export PEERSWARM_PEER=codex; exec env -i codex'"
+            )
+            .is_none(),
+            "env -i must be rejected"
+        );
+        assert!(
+            parse_saved_launcher_invocation(
+                "bash -lc 'export PEERSWARM_ROOT=/repo; export PEERSWARM_PEER=codex; exec env -u PEERSWARM_PEER codex'"
+            )
+            .is_none(),
+            "env -u must be rejected"
+        );
+
+        // --- Private tmux server tests for [I1], [I2], [I4], [I6] ---
+        let mut guard = ScopedTestTmuxSocket::new().unwrap();
+        guard.preflight_start_scratch_server("r546-sentinel").unwrap();
+        let sock = guard.socket_path().to_path_buf();
+        let tmp = tempfile::tempdir().unwrap();
+        let run_raw = |args: &[&str]| {
+            Command::new("tmux")
+                .env_remove("TMUX")
+                .env_remove("TMUX_TMPDIR")
+                .arg("-S")
+                .arg(&sock)
+                .args(args)
+                .output()
+                .unwrap()
+        };
+
+        // --- [I1] Linked window in two sessions qualifies select-window + switch-client with $session_id:@window_id ---
+        guard.track_session("i1-a");
+        guard.track_session("i1-b");
+        let a_out = run_raw(&[
+            "new-session",
+            "-d",
+            "-P",
+            "-F",
+            "#{session_id}\x1f#{window_id}\x1f#{pane_id}",
+            "-s",
+            "i1-a",
+            "-n",
+            "shared",
+            "sleep 60",
+        ]);
+        assert!(a_out.status.success());
+        let a_created = parse_created_pane(&a_out.stdout, "i1-a").unwrap();
+        let a_other_out = run_raw(&["new-window", "-P", "-F", "#{window_id}", "-t", "=i1-a", "-n", "other-a", "sleep 60"]);
+        assert!(a_other_out.status.success());
+        let a_other_win = String::from_utf8_lossy(&a_other_out.stdout).trim().to_string();
+        assert!(run_raw(&["select-window", "-t", &format!("{}:{}", a_created.session_id, a_other_win)]).status.success());
+
+        let b_out = run_raw(&[
+            "new-session",
+            "-d",
+            "-P",
+            "-F",
+            "#{session_id}\x1f#{window_id}",
+            "-s",
+            "i1-b",
+            "-n",
+            "other-b",
+            "sleep 60",
+        ]);
+        assert!(b_out.status.success());
+        let b_stdout = String::from_utf8_lossy(&b_out.stdout);
+        let (b_sess_id, b_other_win) = b_stdout.trim().split_once('\x1f').unwrap();
+        // Link i1-a's `shared` window into `i1-b` too, while keeping `other-b` active in `i1-b`!
+        assert!(run_raw(&["link-window", "-d", "-s", &a_created.window_id, "-t", "=i1-b"]).status.success());
+        assert!(run_raw(&["select-window", "-t", &format!("{b_sess_id}:{b_other_win}")]).status.success());
+
+        let ExactPaneLookup::Found(a_pane) = resolve_exact_pane("i1-a:shared").unwrap() else {
+            panic!("expected i1-a:shared to resolve");
+        };
+        assert_eq!(a_pane.session_id, a_created.session_id);
+        assert_eq!(
+            attach_command_for_pane(&a_pane, true),
+            ("switch-client", format!("{}:{}", a_created.session_id, a_created.window_id)),
+            "inside tmux must switch-client to qualified $session_id:@window_id"
+        );
+        assert_eq!(
+            attach_command_for_pane(&a_pane, false),
+            ("attach-session", a_created.session_id.clone()),
+            "outside tmux must attach-session to $session_id"
+        );
+        select_exact_pane_in_session(&a_pane).unwrap();
+        let active_a = String::from_utf8_lossy(
+            &run_raw(&["display-message", "-p", "-t", &a_created.session_id, "#{window_id}"]).stdout,
+        )
+        .trim()
+        .to_string();
+        let active_b = String::from_utf8_lossy(
+            &run_raw(&["display-message", "-p", "-t", b_sess_id, "#{window_id}"]).stdout,
+        )
+        .trim()
+        .to_string();
+        assert_eq!(active_a, a_created.window_id, "i1-a must select its linked shared window");
+        assert_eq!(active_b, b_other_win, "i1-b active window must remain untouched");
+
+        // --- [I2] Direct %pane_id query does NOT scan the server via list-panes -a ---
+        let list_count_file = tmp.path().join("list_panes_hits");
+        assert!(run_raw(&[
+            "set-hook",
+            "-g",
+            "after-list-panes",
+            &format!("run-shell 'echo x >> {}'", shell_quote(&list_count_file.display().to_string())),
+        ])
+        .status
+        .success());
+        let found_by_id = resolve_exact_pane(&a_created.pane_id).unwrap();
+        assert!(matches!(found_by_id, ExactPaneLookup::Found(ref p) if p.pane_id == a_created.pane_id));
+        assert!(pane_info(&a_created.pane_id).is_some());
+        assert!(matches!(resolve_exact_pane("%999999").unwrap(), ExactPaneLookup::NotFound));
+        let hits_after_id = std::fs::read_to_string(&list_count_file).unwrap_or_default().lines().count();
+        assert_eq!(
+            hits_after_id, 0,
+            "direct %pane_id lookups must use display-message instead of full-server list-panes -a"
+        );
+        // Contrast: name lookup still uses list-panes -a
+        assert!(matches!(resolve_exact_pane("i1-a:shared").unwrap(), ExactPaneLookup::Found(_)));
+        let hits_after_name = std::fs::read_to_string(&list_count_file).unwrap_or_default().lines().count();
+        assert!(hits_after_name >= 1, "name lookup should still enumerate list-panes -a");
+        assert!(run_raw(&["set-hook", "-gu", "after-list-panes"]).status.success());
+
+        // --- [I4] Foreign-marked session renamed to missing peer name NEVER exposes untagged extra pane ---
+        guard.track_session("i4-orig");
+        guard.track_session("i4-renamed");
+        let i4_out = run_raw(&[
+            "new-session",
+            "-d",
+            "-P",
+            "-F",
+            "#{session_id}\x1f#{window_id}\x1f#{pane_id}",
+            "-s",
+            "i4-orig",
+            "sleep 60",
+        ]);
+        assert!(i4_out.status.success());
+        let i4_pane = parse_created_pane(&i4_out.stdout, "i4-orig").unwrap();
+        assert!(run_raw(&["set-option", "-p", "-t", &i4_pane.pane_id, PEERSWARM_TARGET_OPT, "ws1|i4-orig"]).status.success());
+        assert!(run_raw(&["set-option", "-t", &i4_pane.session_id, PEERSWARM_MANAGED_OPT, "ws1|i4-orig"]).status.success());
+        assert!(run_raw(&["new-window", "-t", &i4_pane.session_id, "-n", "extra-untagged", "sleep 60"]).status.success());
+        assert!(run_raw(&["rename-session", "-t", &i4_pane.session_id, "i4-renamed"]).status.success());
+        assert!(
+            matches!(resolve_exact_pane("i4-renamed").unwrap(), ExactPaneLookup::NotFound),
+            "untagged extra pane inside a foreign-marked session must NEVER match another target"
+        );
+
+        // --- [I6] PID-reuse / changed-start-ticks refusal in terminate_verified_pane_process ---
+        guard.track_session("i6-proc");
+        let i6_out = run_raw(&[
+            "new-session",
+            "-d",
+            "-P",
+            "-F",
+            "#{session_id}\x1f#{window_id}\x1f#{pane_id}",
+            "-s",
+            "i6-proc",
+            "exec sleep 60",
+        ]);
+        assert!(i6_out.status.success());
+        let i6_created = parse_created_pane(&i6_out.stdout, "i6-proc").unwrap();
+        assert!(run_raw(&["set-window-option", "-t", &i6_created.window_id, "remain-on-exit", "on"]).status.success());
+        thread::sleep(Duration::from_millis(150));
+        let ExactPaneLookup::Found(i6_pane) = resolve_exact_pane(&i6_created.pane_id).unwrap() else {
+            panic!("expected i6 pane");
+        };
+        let verified = capture_verified_pane_process(&i6_pane).expect("must capture verified pid + start_ticks");
+        let dummy_cfg: PeerConfig = toml::from_str(
+            "cli = \"codex\"\nvendor = \"openai\"\nexecutable = \"sleep\"\nmodel = \"test\"\nstop_signal = \"SIGKILL\"\n",
+        )
+        .unwrap();
+        // 1. Tampered start_ticks (simulating PID reuse) -> must refuse and leave process alive!
+        let reused_ref = VerifiedPaneProcess {
+            pane_id: verified.pane_id.clone(),
+            pid: verified.pid,
+            start_ticks: verified.start_ticks + 1,
+        };
+        assert!(
+            !terminate_verified_pane_process(&dummy_cfg, &reused_ref, true, true),
+            "changed start_ticks must refuse signaling"
+        );
+        assert_eq!(pane_info(&verified.pane_id), Some((false, verified.pid)), "live process must survive start_ticks mismatch");
+
+        // 2. Respawn pane to a new PID -> stale VerifiedPaneProcess must refuse and leave new process alive!
+        assert!(run_raw(&["respawn-pane", "-k", "-t", &verified.pane_id, "exec sleep 60"]).status.success());
+        thread::sleep(Duration::from_millis(150));
+        let (dead_after_respawn, new_pid) = pane_info(&verified.pane_id).unwrap();
+        assert!(!dead_after_respawn && new_pid != verified.pid);
+        assert!(
+            !terminate_verified_pane_process(&dummy_cfg, &verified, true, true),
+            "stale VerifiedPaneProcess after respawn must refuse signaling"
+        );
+        assert_eq!(pane_info(&verified.pane_id), Some((false, new_pid)), "respawned process must survive stale termination");
+
+        // 3. Matching fresh VerifiedPaneProcess -> signals and terminates cleanly!
+        let ExactPaneLookup::Found(i6_pane2) = resolve_exact_pane(&i6_created.pane_id).unwrap() else {
+            panic!("expected fresh i6 pane");
+        };
+        let fresh_verified = capture_verified_pane_process(&i6_pane2).expect("must capture fresh start_ticks");
+        assert!(terminate_verified_pane_process(&dummy_cfg, &fresh_verified, true, true));
+        assert!(
+            matches!(pane_info(&fresh_verified.pane_id), Some((true, _)) | None),
+            "verified matching process must be terminated"
+        );
     }
 }

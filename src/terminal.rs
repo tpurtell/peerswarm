@@ -261,24 +261,66 @@ pub(crate) fn log_expired_controls(ws: &Workspace, conn: &Connection) {
 // The pane and its screen
 // ---------------------------------------------------------------------------
 
-/// One exact pane and process. The process ID can be used again later, so its start time counts too.
+/// One exact pane, process, and resolved target identity. The process ID can be used again later,
+/// so its start time counts too; session/window/ownership tags are re-checked atomically in tmux
+/// before sending any input (#145 I3).
 #[derive(Clone, PartialEq, Eq)]
 struct LivePane {
     id: String,
     pid: i64,
     start_ticks: i64,
+    session_name: String,
+    window_name: Option<String>,
+    owner_tag: String,
+    managed_tag: String,
+}
+
+fn tmux_format_literal_safe(s: &str) -> bool {
+    !s.chars()
+        .any(|c| matches!(c, ',' | '{' | '}' | '#' | '\'' | '"' | '\n' | '\r' | ';'))
 }
 
 impl LivePane {
     /// What the page gets instead: the same only for this peer, pane and process, on this server.
     fn opaque(&self, peer: &str) -> String {
-        run_hash(&["pane", peer, &self.id, &self.pid.to_string(), &self.start_ticks.to_string()])
+        run_hash(&[
+            "pane",
+            peer,
+            &self.id,
+            &self.pid.to_string(),
+            &self.start_ticks.to_string(),
+            &self.session_name,
+            self.window_name.as_deref().unwrap_or(""),
+            &self.owner_tag,
+            &self.managed_tag,
+        ])
     }
     fn has_draft(&self, d: &Draft) -> bool {
         self.id == d.pane && self.pid == d.pid && self.start_ticks == d.start_ticks
     }
     fn same_process(&self) -> bool {
         read_proc_stat(self.pid).is_some_and(|s| s.start_ticks == self.start_ticks)
+    }
+    /// Atomic tmux format conditions verifying that this `%pane_id` still belongs to the exact
+    /// resolved session, window (if `windows` layout), and ownership/managed tags (#145 I3).
+    fn target_guard_conditions(&self) -> Option<Vec<String>> {
+        if !tmux_format_literal_safe(&self.session_name)
+            || self.window_name.as_deref().is_some_and(|w| !tmux_format_literal_safe(w))
+            || !tmux_format_literal_safe(&self.owner_tag)
+            || !tmux_format_literal_safe(&self.managed_tag)
+        {
+            return None;
+        }
+        let mut conds = vec![
+            format!("#{{==:#{{pane_id}},{}}}", self.id),
+            format!("#{{==:#{{session_name}},{}}}", self.session_name),
+            format!("#{{==:#{{@peerswarm_target}},{}}}", self.owner_tag),
+            format!("#{{==:#{{@peerswarm_managed_target}},{}}}", self.managed_tag),
+        ];
+        if let Some(win) = &self.window_name {
+            conds.push(format!("#{{==:#{{window_name}},{win}}}"));
+        }
+        Some(conds)
     }
 }
 
@@ -290,12 +332,13 @@ fn internal(what: &'static str) -> AuthError {
     AuthError::new(500, "internal_error", what)
 }
 
-/// The peer's one pane, resolved by `#145`'s exact session/window/ownership-tag finder.
+/// The peer's one pane, resolved by `#145`'s workspace-scoped exact session/window/ownership-tag finder.
 /// Never relies on tmux's prefix/active-window fallback, ignores foreign-tagged panes, refuses
-/// untagged user panes left behind in a managed container, and fails closed on ambiguity.
+/// untagged user panes left behind in any marked container (#145 I4/I9), and fails closed on ambiguity.
 fn find_pane(ws: &Workspace, peer: &str) -> std::result::Result<LivePane, AuthError> {
     let target = ws.tmux_target_for(peer);
-    let pane = match tmux::resolve_exact_pane(&target) {
+    let (expected_session, expected_window) = ws.tmux_session_for(peer);
+    let pane = match tmux::resolve_exact_pane_for_workspace(ws, &target) {
         Ok(tmux::ExactPaneLookup::Found(pane)) => pane,
         Ok(tmux::ExactPaneLookup::NotFound) => {
             return Err(conflict("no_pane", format!("{peer}'s terminal isn't running.")));
@@ -309,7 +352,15 @@ fn find_pane(ws: &Workspace, peer: &str) -> std::result::Result<LivePane, AuthEr
         Err(_) => return Err(internal("tmux could not be started")),
     };
     let start_ticks = read_proc_stat(pane.pid).map_or(0, |s| s.start_ticks);
-    Ok(LivePane { id: pane.pane_id, pid: pane.pid, start_ticks })
+    Ok(LivePane {
+        id: pane.pane_id,
+        pid: pane.pid,
+        start_ticks,
+        session_name: expected_session,
+        window_name: expected_window,
+        owner_tag: pane.owner_tag,
+        managed_tag: pane.managed_tag,
+    })
 }
 
 struct Look {
@@ -328,18 +379,31 @@ struct Look {
 }
 
 /// The pane's state and its exact visible rows, from one tmux call, so they always match. None if
-/// the pane or process changed, or tmux didn't give a full answer.
+/// the pane, target identity, or process changed, or tmux didn't give a full answer.
 fn look(pane: &LivePane, peer: &str) -> Result<Option<Look>> {
     let out = tmux::tmux_cmd(&[
         "display-message", "-p", "-t", &pane.id,
-        "#{pane_id} #{pane_pid} #{pane_dead} #{pane_synchronized} #{pane_input_off} #{pane_width} #{pane_height} #{cursor_x} #{cursor_y} #{cursor_flag} #{pane_in_mode} #{pane_mode}",
+        "#{pane_id} #{pane_pid} #{pane_dead} #{pane_synchronized} #{pane_input_off} #{pane_width} #{pane_height} #{cursor_x} #{cursor_y} #{cursor_flag} #{pane_in_mode} #{pane_mode}\x1f#{session_name}\x1f#{window_name}\x1f#{@peerswarm_target}\x1f#{@peerswarm_managed_target}",
         ";", "capture-pane", "-e", "-p", "-N", "-t", &pane.id,
     ])?;
     if !out.status.success() {
         return Ok(None);
     }
     let text = String::from_utf8_lossy(&out.stdout);
-    let Some((state, ansi)) = text.split_once('\n') else { return Ok(None) };
+    let Some((header, ansi)) = text.split_once('\n') else { return Ok(None) };
+    let hdr_parts: Vec<&str> = header.splitn(5, '\x1f').collect();
+    if hdr_parts.len() != 5 {
+        return Ok(None);
+    }
+    let (state, sess_name, win_name, owner_tag, managed_tag) =
+        (hdr_parts[0], hdr_parts[1], hdr_parts[2], hdr_parts[3], hdr_parts[4]);
+    if sess_name != pane.session_name
+        || pane.window_name.as_deref().is_some_and(|w| w != win_name)
+        || owner_tag != pane.owner_tag
+        || managed_tag != pane.managed_tag
+    {
+        return Ok(None);
+    }
     let f: Vec<&str> = state.split(' ').collect();
     if f.len() < 11 || f[0] != pane.id || f[1] != pane.pid.to_string() {
         return Ok(None);
@@ -500,12 +564,20 @@ enum Pressed {
     Unknown,
 }
 
-/// One tmux command checks the pane and process, then runs `commands`. Nothing can come between.
+/// One tmux command checks the pane, target session/window/ownership tags (#145 I3), and process,
+/// then runs `commands`. Nothing can come between.
 /// `commands` has only fixed words, `send_command`'s names and hex, and a pane ID that `find_pane` checked.
 fn press(pane: &LivePane, commands: &str, in_copy_mode: bool) -> Pressed {
     if !tmux::is_tmux_pane_id(&pane.id) || !pane.same_process() {
         return Pressed::Refused("changed");
     }
+    let Some(target_conds) = pane.target_guard_conditions() else {
+        return Pressed::Refused("changed");
+    };
+    let identity = target_conds
+        .into_iter()
+        .reduce(|a, b| format!("#{{&&:{a},{b}}}"))
+        .expect("non-empty target conditions");
     let mode = if in_copy_mode {
         "#{||:#{==:#{pane_mode},copy-mode},#{==:#{pane_mode},view-mode}}"
     } else {
@@ -513,11 +585,14 @@ fn press(pane: &LivePane, commands: &str, in_copy_mode: bool) -> Pressed {
     };
     #[cfg(test)]
     TEST_BEFORE_PRESS.with(|f| f.borrow().iter().for_each(|f| f()));
-    let ready = format!("#{{&&:{mode},#{{==:#{{pane_dead}} #{{pane_pid}},0 {}}}}}", pane.pid);
+    let ready = format!(
+        "#{{&&:{identity},#{{&&:{mode},#{{==:#{{pane_dead}} #{{pane_pid}},0 {}}}}}}}",
+        pane.pid
+    );
     let out = tmux::tmux_cmd(&[
         "if-shell", "-F", "-t", &pane.id, &ready,
         &format!("{commands} ; display-message -p sent"),
-        &format!("display-message -p -t {} 'refused #{{pane_dead}} #{{pane_pid}} #{{pane_in_mode}}'", pane.id),
+        &format!("display-message -p -t {} 'refused #{{pane_dead}} #{{pane_pid}} #{{pane_in_mode}} {identity}'", pane.id),
     ]);
     #[cfg(test)]
     if TEST_LOSE_RESULT.with(std::cell::Cell::get) {
@@ -530,8 +605,8 @@ fn press(pane: &LivePane, commands: &str, in_copy_mode: bool) -> Pressed {
     let said = String::from_utf8_lossy(&out.stdout);
     match said.trim().split(' ').collect::<Vec<_>>()[..] {
         ["sent"] => Pressed::Sent,
-        ["refused", "0", pid, "1"] if pid == pane.pid.to_string() && !in_copy_mode => Pressed::Refused("copy_mode"),
-        ["refused", "0", pid, _] if pid == pane.pid.to_string() => Pressed::Refused("not_ready"),
+        ["refused", "0", pid, "1", "1"] if pid == pane.pid.to_string() && !in_copy_mode => Pressed::Refused("copy_mode"),
+        ["refused", "0", pid, _, "1"] if pid == pane.pid.to_string() => Pressed::Refused("not_ready"),
         ["refused", ..] => Pressed::Refused("changed"),
         _ => Pressed::Unknown,
     }
@@ -985,8 +1060,18 @@ fn run_step(pane: &LivePane, action: StepAction, height: u16) -> Pressed {
             if !pane.same_process() || [heading, keys, prompt].iter().any(|row| *row >= height as usize) {
                 return Pressed::Refused("changed");
             }
+            let Some(target_conds) = pane.target_guard_conditions() else {
+                return Pressed::Refused("changed");
+            };
             // An option counts rows from 0, like `Screen::rows`. This function counts from 1.
-            match tmux::close_agy_usage_screen(&PaneProcess { id: pane.id.clone(), pid: pane.pid }, heading + 1, keys + 1, prompt + 1) {
+            // Target session/window/ownership conditions run inside the SAME `if-shell -F` command (#145 I3).
+            match tmux::close_agy_usage_screen_with_guard(
+                &PaneProcess { id: pane.id.clone(), pid: pane.pid },
+                &target_conds,
+                heading + 1,
+                keys + 1,
+                prompt + 1,
+            ) {
                 Ok(tmux::AgyEscape::Sent) => Pressed::Sent,
                 Ok(_) => Pressed::Refused("changed"),
                 Err(_) => Pressed::Unknown,

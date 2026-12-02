@@ -254,7 +254,7 @@ fn switch_account_impl(
         if !health.pane_alive || health.waiter_alive || !matches!(health.status.as_str(), "idle" | "quota_exhausted") {
             return Ok(None);
         }
-        let Ok(screen) = tmux::capture_pane(&health.tmux_target, 0) else { return Ok(None); };
+        let Ok(screen) = tmux::capture_pane_for_workspace(ws, &health.tmux_target, 0) else { return Ok(None); };
         let screen_status = tmux::classify_screen(&peer_cfg.cli, &screen).0;
         if !matches!(screen_status, "idle" | "quota_exhausted")
             || !tmux::no_work_to_interrupt_proven(conn, peer_id, &peer_cfg.cli, &screen).unwrap_or(false) {
