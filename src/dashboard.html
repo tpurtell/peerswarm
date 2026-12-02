@@ -1168,7 +1168,7 @@
   <div class="sheet full" role="dialog" aria-modal="true" aria-labelledby="peerSheetTitle">
     <div class="sheet-h"><h2 id="peerSheetTitle">Coordinator</h2><button class="iconbtn" data-act="close-sheet" aria-label="Close"><svg class="ic"><use href="#i-x"/></svg></button></div>
     <div class="peertabs" id="peerTabs" role="tablist"></div>
-    <div id="peerModeBar" style="flex:none;padding:8px 12px;background:var(--surf);border-bottom:1px solid var(--line)"></div>
+    <div id="peerModeBar" style="flex:none;padding:8px 12px;background:var(--surf);border-bottom:1px solid var(--line)"><div class="segbar" id="peerSegbar" role="tablist" style="position:static;margin:0"></div></div>
     <div class="sheet-b" id="peerBody"><div class="cols" id="peerHead"></div><div class="cols" id="peerOverview"></div><div class="cols" id="peerSession" hidden>
       <div class="sessbar"><label class="sr" for="sessSearch">Search this session</label>
         <input class="field" id="sessSearch" type="search" enterkeyhint="search" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="Search this session…" />
@@ -2586,14 +2586,17 @@ function renderNow() {
 // milestone (closed: a release). Jobs are not among them: they have the line under the eight. A chip for what it is and what happened, then one sentence. The sentence is asked for only for a row that is on screen and has none, and shown as soon as it comes.
 const DONE_MARK = { good: '✓', crit: '!', neutral: '–', info: '+', hold: '‖' };   // info: a new item; hold: an item that became blocked
 const DONE_SAID = { created: 'new', blocked: 'blocked', done: 'done', cancelled: 'cancelled', merged: 'landed', rejected: 'rejected', closed: 'released' };
-const DONE = { sig: '', open: new Set(), asked: new Map(), off: new Set(), lines: new Map() };   // asked: key -> times asked; off: keys the server will not write; lines: sentences this page was handed directly
+// asked, off and lines are kept per change (key|status|time, as the server's own hash is), so a thing that changes again starts clean.
+// asked: times asked; off: the server will not write this one; lines: sentences this page was handed directly. open is per thing.
+const DONE = { sig: '', open: new Set(), asked: new Map(), off: new Set(), lines: new Map() };
 function doneRows() { return cap('completions') && Array.isArray(SNAP?.completions) ? SNAP.completions.slice(0, 8) : []; }
 function doneView(c) {
   const tone = DONE_MARK[c.tone] ? c.tone : 'neutral', release = c.type === 'milestone';
   const said = DONE_SAID[c.status] || String(c.status || '');
-  const line = typeof c.line === 'string' && c.line.trim() ? c.line.trim() : (DONE.lines.get(String(c.key)) || '');
-  return { key: String(c.key), type: String(c.type), id: c.id, tone, mark: release ? '★' : DONE_MARK[tone], said, line, text: line || String(c.title || ''), title: String(c.title || ''),
-    what: release ? String(c.title || 'milestone') : `${c.type} #${c.id}`, wait: !line && !DONE.off.has(String(c.key)), at: c.at, peer: c.peer || '' };
+  const ck = `${c.key}|${c.status}|${c.at}`;
+  const line = typeof c.line === 'string' && c.line.trim() ? c.line.trim() : (DONE.lines.get(ck) || '');
+  return { key: String(c.key), ck, type: String(c.type), id: c.id, tone, mark: release ? '★' : DONE_MARK[tone], said, line, text: line || String(c.title || ''), title: String(c.title || ''),
+    what: release ? String(c.title || 'milestone') : `${c.type} #${c.id}`, wait: !line && !DONE.off.has(ck), at: c.at, peer: c.peer || '' };
 }
 function doneRowHtml(v) {
   const open = DONE.open.has(v.key), what = v.what;
@@ -2602,7 +2605,7 @@ function doneRowHtml(v) {
   return `<div class="tk-row${open ? ' open' : ''}" role="listitem" data-key="${esc(v.key)}">
     <span class="tc-hit" role="button" tabindex="0" ${go} aria-label="Open ${esc(what)}, ${esc(v.said)}"><span class="tc ${v.tone === 'neutral' ? '' : v.tone}"><u aria-hidden="true">${v.mark}</u><span class="tc-n">${esc(what)}</span></span></span>
     <button class="tk-main" data-act="tk-open" data-key="${esc(v.key)}" aria-expanded="${open}">
-      <span class="sr">${esc(what)}, ${esc(v.said)}, ${agoWords(v.at)}: </span><span class="tk-text${v.wait ? ' wait' : ''}"><span class="tk-in">${esc(v.text)}</span><span class="tk-more">${esc(more)}</span></span>
+      <span class="sr tk-sr">${esc(what)}, ${esc(v.said)}, ${agoWords(v.at)}: </span><span class="tk-text${v.wait ? ' wait' : ''}"><span class="tk-in">${esc(v.text)}</span><span class="tk-more">${esc(more)}</span></span>
       <span class="tk-age" aria-hidden="true">${ago(v.at)}</span></button>
   </div>`;
 }
@@ -2613,15 +2616,17 @@ function renderDone() {
   card.hidden = !rows.length && !jobs;
   if (!rows.length) { DONE.sig = ''; box.innerHTML = jobs ? `<div class="card-h" style="padding-bottom:10px"><div class="card-t" id="doneTitle">Just finished</div></div>` : ''; TICKER.set([]); return; }
   for (const k of [...DONE.open]) if (!rows.some(v => v.key === k)) DONE.open.delete(k);
-  for (const k of [...DONE.asked.keys()]) if (!rows.some(v => v.key === k)) { DONE.asked.delete(k); DONE.off.delete(k); DONE.lines.delete(k); }
-  const sig = rows.map(v => `${v.key}|${v.tone}|${v.said}|${DONE.open.has(v.key) ? 1 : 0}`).join(',');
+  for (const m of [DONE.asked, DONE.off, DONE.lines]) for (const k of [...m.keys()]) if (!rows.some(v => v.ck === k)) m.delete(k);   // changes no longer shown
+  const sig = rows.map(v => `${v.ck}|${v.tone}|${DONE.open.has(v.key) ? 1 : 0}`).join(',');
   if (sig !== DONE.sig || !box.querySelector('.tk-row')) {        // a row came, went or was unfolded: draw the list, and the tickers start over
     DONE.sig = sig;
     box.innerHTML = `<div class="card-h"><div class="card-t" id="doneTitle">Just finished</div></div><div class="list" role="list" id="doneList" style="margin-top:10px">${rows.map(doneRowHtml).join('')}</div>`;
     TICKER.set([...box.querySelectorAll('.tk-row')].map(r => DONE.open.has(r.dataset.key) ? null : r.querySelector('.tk-text')));
   } else {                                                           // the same rows: only a sentence or an age changed, so nothing is rebuilt and nothing jumps
     box.querySelectorAll('.tk-row').forEach((r, i) => {
-      const v = rows[i], t = r.querySelector('.tk-text'), inn = r.querySelector('.tk-in'), age = r.querySelector('.tk-age'), more = r.querySelector('.tk-more');
+      const v = rows[i], t = r.querySelector('.tk-text'), inn = r.querySelector('.tk-in'), age = r.querySelector('.tk-age'), more = r.querySelector('.tk-more'), sr = r.querySelector('.tk-sr');
+      const aloud = `${v.what}, ${v.said}, ${agoWords(v.at)}: `;
+      if (sr.textContent !== aloud) sr.textContent = aloud;
       const m = doneMore(v);
       if (more.textContent !== m) more.textContent = m;
       if (age.textContent !== ago(v.at)) age.textContent = ago(v.at);
@@ -2637,43 +2642,37 @@ function doneActive() { return UI.tab === 'now' && !document.hidden; }
 // and sends it with the next snapshot; an answer that already has it is shown straight away.
 function doneAskLines(rows) {
   if (!doneActive() || AUTH.locked || MODE === 'replay') return;
-  for (const v of rows) if (!v.line && !DONE.asked.has(v.key)) doneAskLine(v.key);
+  for (const v of rows) if (!v.line && !DONE.asked.has(v.ck)) doneAskLine(v.key, v.ck);
 }
 const DONE_RETRY_MS = [6000, 15000];   // if the stream did not bring it: ask again, twice at most
-async function doneAskLine(key) {
-  const n = (DONE.asked.get(key) || 0) + 1;
-  DONE.asked.set(key, n);
+async function doneAskLine(key, ck) {
+  const n = (DONE.asked.get(ck) || 0) + 1;
+  DONE.asked.set(ck, n);
   let state = 'pending';
   try {
     const r = await api('/api/summary?kind=completion&id=' + encodeURIComponent(key));
     if (r.status === 200) {
       const d = await r.json();
-      if (d && typeof d.summary === 'string' && d.summary.trim()) { state = 'ready'; DONE.lines.set(key, d.summary.trim()); if (UI.tab === 'now') renderDone(); }
-      else if (d && d.pending === false) state = 'off';
-    } else if (r.status !== 202) state = 'off';
+      if (d && typeof d.summary === 'string' && d.summary.trim()) { state = 'ready'; DONE.lines.set(ck, d.summary.trim()); if (UI.tab === 'now') renderDone(); }
+      else if (d && d.pending === false) state = 'off';                 // summaries are off
+    } else if (r.status === 404) state = 'off';                         // this thing has no row any more
+    // 202: being written. Anything else (locked, a server error) says nothing about the sentence: it is asked for again.
   } catch { state = 'pending'; }
-  if (state === 'off') { DONE.off.add(key); if (UI.tab === 'now') renderDone(); return; }
+  if (state === 'off') { DONE.off.add(ck); if (UI.tab === 'now') renderDone(); return; }
   if (state === 'pending' && n <= DONE_RETRY_MS.length) setTimeout(() => {
-    const v = doneRows().map(doneView).find(x => x.key === key);
-    if (!v || v.line || DONE.asked.get(key) !== n) return;
-    if (doneActive()) doneAskLine(key); else DONE.asked.delete(key);   // not looking: ask afresh when the page is back
+    const v = doneRows().map(doneView).find(x => x.ck === ck);
+    if (!v || v.line || DONE.asked.get(ck) !== n) return;
+    if (doneActive() && !AUTH.locked) doneAskLine(key, ck); else DONE.asked.delete(ck);   // not looking, or locked: ask afresh when the page is back
   }, DONE_RETRY_MS[n - 1]);
 }
 // The jobs line, under the eight rows: the last 30 job events (launched, passed, failed, cancelled), newest first, as
-// pairs of an item tag and a job tag. It comes straight from the snapshot's jobs: no sentence, no summary request.
+// pairs of an item tag and a job tag. The server sends them as `job_events`: no sentence, no summary request.
 // It rolls the whole time; with reduced motion it stays still and can be scrolled sideways by hand.
 const JOB_EV = { launched: ['info', '▸'], passed: ['good', '✓'], failed: ['crit', '!'], cancelled: ['', '–'] };
 const JOBLINE = { html: null, fit: false };
-function jobEvents(jobs, cap = 30) {
-  const ev = [];
-  for (const j of jobs || []) {
-    const base = { job: j.id, name: String(j.name || ''), item: j.item_id == null ? null : j.item_id };
-    if (j.started_at) ev.push({ ...base, kind: 'launched', at: j.started_at });
-    const end = j.status === 'succeeded' ? 'passed' : j.status === 'failed' ? 'failed' : j.status === 'stopped' ? 'cancelled' : '';
-    if (end && j.finished_at) ev.push({ ...base, kind: end, at: j.finished_at });
-  }
-  const rank = (e) => (e.kind === 'launched' ? 0 : 1);   // at the same second a job's end is newer than its launch
-  return ev.sort((a, b) => (ms(b.at) || 0) - (ms(a.at) || 0) || b.job - a.job || rank(b) - rank(a)).slice(0, cap);
+function jobEvents() { // as sent: newest first, already cut to 30. Anything this page has no chip for is left out.
+  const list = cap('job_events') && Array.isArray(SNAP?.job_events) ? SNAP.job_events : [];
+  return list.filter(e => e && JOB_EV[e.kind]).slice(0, 30).map(e => ({ job: e.job, name: String(e.name || ''), item: e.item == null ? null : e.item, kind: e.kind, at: e.at }));
 }
 function jobLineHtml(ev, calm) {
   const copy = ev.map(e => {
@@ -2685,7 +2684,7 @@ function jobLineHtml(ev, calm) {
 }
 function renderJobLine() {
   const el = $('jobLine'); if (!el) return 0;
-  const ev = jobEvents(SNAP?.jobs), calm = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+  const ev = jobEvents(), calm = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
   el.hidden = !ev.length;
   const html = ev.length ? jobLineHtml(ev, calm) : '';
   if (JOBLINE.html !== html) { JOBLINE.html = html; JOBLINE.fit = false; el.innerHTML = html; el.classList.toggle('calm', calm); }
@@ -2711,8 +2710,9 @@ function makeTicker(env) {
     for (const t of timers) env.clearTimeout(t);
     timers.clear();
     if (raf) { env.caf(raf); raf = 0; }
-    for (const r of rows) r.state = 'idle';
+    for (const r of rows) { r.state = 'idle'; r.holdTimer = 0; }
   }
+  function unhold(r) { if (r.holdTimer) { env.clearTimeout(r.holdTimer); timers.delete(r.holdTimer); r.holdTimer = 0; } }
   function home() { for (const r of rows) if (r.el) r.el.scrollLeft = 0; }
   function take(i) {                                   // row i's turn
     if (!running) return;
@@ -2736,7 +2736,11 @@ function makeTicker(env) {
       if (k < 1) return;
       if (r.state === 'roll') {                        // at its end: the next row starts now; this one waits, then goes back
         r.state = 'hold';
-        later(() => { Object.assign(r, { state: 'back', t0: null, from: r.el.scrollLeft, to: 0, dur: Math.max(300, r.el.scrollLeft / BACK * 1000) }); kick(); }, HOLD);
+        r.holdTimer = later(() => {
+          r.holdTimer = 0;
+          if (r.state !== 'hold') return;              // its sentence changed meanwhile: it is not waiting at its end any more
+          Object.assign(r, { state: 'back', t0: null, from: r.el.scrollLeft, to: 0, dur: Math.max(300, r.el.scrollLeft / BACK * 1000) }); kick();
+        }, HOLD);
         take((i + 1) % rows.length);
       } else {
         r.state = 'idle';
@@ -2754,12 +2758,19 @@ function makeTicker(env) {
     later(() => take(0), TURN);
   }
   return {
-    set(els) { halt(); rows = els.map(el => ({ el, state: 'idle' })); },                      // null: a row that is unfolded and never rolls
-    changed(i) { const r = rows[i]; if (!r || !r.el) return; const was = r.state; r.state = 'idle'; r.el.scrollLeft = 0; if (running && was === 'roll') take((i + 1) % rows.length); },
+    set(els) { halt(); rows = els.map(el => ({ el, state: 'idle', holdTimer: 0 })); },                      // null: a row that is unfolded and never rolls
+    changed(i) {                                                                               // row i has a new sentence: it goes back to its start, whatever it was doing
+      const r = rows[i]; if (!r || !r.el) return;
+      const was = r.state;
+      unhold(r); r.state = 'idle'; r.el.scrollLeft = 0;
+      if (!running) return;
+      if (waiting === i) { waiting = -1; take(i); }                                            // its next turn was waiting for it to get home: it is home now
+      else if (was === 'roll') take((i + 1) % rows.length);                                    // it was mid-turn: the turn passes on
+    },
     sync() { if (running && (env.calm() || !env.active())) { halt(); home(); } else begin(); },
     hold(ms) { halt(); heldUntil = env.now() + ms; begin(); },                               // a finger is on the list: stop where it is, and start over a little later
     restart() { halt(); home(); begin(); },
-    state() { return { running, rows: rows.map(r => r.state), waiting }; },
+    state() { return { running, rows: rows.map(r => r.state), waiting, timers: timers.size, frame: !!raf }; },
   };
 }
 const TICKER = makeTicker({
@@ -4532,9 +4543,11 @@ function renderPeer() {
   const seg = UI.peerSeg, sess = seg === 'session';
   const counts = { work: d.items.length, jobs: d.jobsRunning.length + d.held.length + d.waiting.length,
     reviews: d.reviewsToDo.length + d.reviewsAuthored.length + d.merges.length, mail: p.unacked_count || 0 };
-  put('peerModeBar', `<div class="segbar" role="tablist" aria-label="Sections for ${esc(id)}" style="position:static;margin:0">${PEER_SEGS.map(([k, label]) =>
-    `<button class="segbtn" role="tab" aria-selected="${seg === k}" data-act="peer-seg" data-seg="${k}">${label}${counts[k] ? `<span class="ct">${counts[k]}</span>` : ''}</button>`).join('')}</div>`);
-  segbarFit($('peerModeBar').firstElementChild, 'peer', seg);
+  // The bar itself is never rebuilt, only its buttons: how far it is scrolled sideways on a phone survives a count change and a coordinator switch.
+  $('peerSegbar').setAttribute('aria-label', `Sections for ${id}`);
+  put('peerSegbar', PEER_SEGS.map(([k, label]) =>
+    `<button class="segbtn" role="tab" aria-selected="${seg === k}" data-act="peer-seg" data-seg="${k}">${label}${counts[k] ? `<span class="ct">${counts[k]}</span>` : ''}</button>`).join(''));
+  segbarFit($('peerSegbar'), 'peer', seg);
   put('peerHead', `<section class="card hero" style="--pc:${col}">
     <div class="hero-top"><h3><i></i>${esc(id.toUpperCase())}</h3>${statusPill(p)}${p.role === 'master' ? tag('master', 'info') : ''}<span class="spacer"></span><span class="t3">heartbeat ${agoWords(p.last_heartbeat_at)}</span></div>
     <div class="meta nowrap"><span class="clamp1" style="min-width:0">${esc(p.model)}${b && b.accounts && b.accounts.length > 1 ? ' · ' + esc(b.active_account_id) : ''}</span><span style="flex:1;min-width:40px">${meter(rem, wl.wk.state === 'undated' ? 'var(--tx3)' : quotaColor(rem, col), act.ideal_weekly_remaining_pct, true)}</span><b class="num" style="color:var(--tx);flex:none">${wl.said}</b></div>
@@ -9702,6 +9715,7 @@ async function unlocked() { // called after a token is saved or a passkey login 
   const g = AUTH.gen; if (AUTH.locking) return;
   AUTH.locked = false; AUTH.lockAll = false; AUTH.forbidden = null;
   FULL_TRIED.clear();   // a truncated row opened while locked was refused; let it fetch now
+  DONE.asked.clear(); DONE.off.clear();   // and so were ticker sentences asked for while locked: ask again
   renderLock(); updateAuthBar();
   HTML_CACHE.lockBar = HTML_CACHE.chatBar = null;
   await refreshSnapshot();
@@ -10068,7 +10082,7 @@ const ACT = {
   },
   peer(d) { if ($('chatSheet').classList.contains('open') && SHEETS[SHEETS.length - 1] === 'chatSheet') hideSheet('chatSheet'); openPeer(d.id); },
   'peer-seg'(d) {
-    if (!PEER_OPEN || !PEER_SEGS.some(([k]) => k === d.seg)) return;
+    if (!PEER_OPEN || d.seg === UI.peerSeg || !PEER_SEGS.some(([k]) => k === d.seg)) return;   // the tab already showing: nothing to do, and Session is not reopened
     setPeerSeg(d.seg);
     history.replaceState(history.state, '', peerHash(PEER_OPEN));
     renderPeer();

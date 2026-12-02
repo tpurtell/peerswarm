@@ -30,7 +30,7 @@ const DATA = {
 };
 function makeApp(stored = {}) {
   const html = {}, log = [], els = {};
-  const el = (id) => (els[id] ||= { id, hidden: false, scrollTop: 77, dataset: {}, textContent: '', firstElementChild: { bar: true } });
+  const el = (id) => (els[id] ||= { id, hidden: false, scrollTop: 77, dataset: {}, textContent: '', attrs: {}, setAttribute(k, v) { this.attrs[k] = v; } });
   const ctx = {
     html, log,
     UI: { tab: 'swarm', peerSeg: 'work', ...stored }, TABS: ['now', 'swarm', 'work', 'hw', 'budget'],
@@ -45,7 +45,7 @@ function makeApp(stored = {}) {
     sessStop: () => log.push(['sessStop']), sessOpen: (id, opts) => log.push(['sessOpen', id, opts && opts.around]),
     sessKey: (id) => 'sess:' + id, paintFollow: (k) => log.push(['follow', k]),
     restoreStreams: () => {}, typingIn: () => false, toast: (t) => log.push(['toast', t]),
-    segbarFit: (bar, name, chosen) => log.push(['fit', name, chosen]),
+    segbarFit: (bar, name, chosen) => log.push(['fit', name, chosen, bar && bar.id]),
     setTab: () => {}, focusBudget: () => {}, openChat: () => {}, focusAsk: () => {}, openSettingsAt: () => {}, openStatusEvidence: () => {}, openTerminalLink: () => {}, openGhInbound: () => {}, openItem: () => {}, cap: () => true,
     peerOf: (id) => (DATA[id] ? { id, model: 'model-' + id, cli: 'cli', vendor: 'v', tmux_target: 'ps:' + id, restart_count: 1, nudge_count: 2, unacked_count: DATA[id].unacked, last_heartbeat_at: 'hb' } : null),
     peerData: (id) => { const d = DATA[id]; return { budget: { peer_id: id }, items: d.items, subsRunning: d.subs, subsDone: [], jobsRunning: d.jobs, jobsDone: d.done, held: d.held, waiting: d.waiting,
@@ -62,7 +62,7 @@ function makeApp(stored = {}) {
   vm.runInContext(code, ctx);
   return ctx;
 }
-const tabs = (c) => [...c.html.peerModeBar.matchAll(/<button class="segbtn" role="tab" aria-selected="(true|false)" data-act="peer-seg" data-seg="(\w+)">([^<]*)(?:<span class="ct">(\d+)<\/span>)?<\/button>/g)]
+const tabs = (c) => [...c.html.peerSegbar.matchAll(/<button class="segbtn" role="tab" aria-selected="(true|false)" data-act="peer-seg" data-seg="(\w+)">([^<]*)(?:<span class="ct">(\d+)<\/span>)?<\/button>/g)]
   .map(m => ({ seg: m[2], label: m[3], on: m[1] === 'true', n: m[4] ? Number(m[4]) : 0 }));
 const last = (c, kind) => c.log.filter(l => l[0] === kind).at(-1);
 
@@ -72,12 +72,15 @@ const last = (c, kind) => c.log.filter(l => l[0] === kind).at(-1);
   c.app.openPeer('claude');
   assert.equal(c.app.open(), 'claude');
   assert.deepEqual(last(c, 'sheet'), ['sheet', '#peer/claude'], 'the first tab needs nothing extra in the link');
-  assert.match(c.html.peerModeBar, /^<div class="segbar" role="tablist" aria-label="Sections for claude"/, 'the same bar as Swarm, Work and Hardware');
+  assert.match(page, /<div id="peerModeBar"[^>]*><div class="segbar" id="peerSegbar" role="tablist" style="position:static;margin:0"><\/div><\/div>/, 'the same bar as Swarm, Work and Hardware, there from the start');
+  assert.equal(c.$('peerSegbar').attrs['aria-label'], 'Sections for claude');
+  assert.equal(c.html.peerModeBar, undefined, 'the bar is never rebuilt, only its buttons: its sideways scroll survives a count change or a coordinator switch (review #595)');
+  assert.match(c.html.peerSegbar, /^<button class="segbtn"/);
   assert.deepEqual(tabs(c), [
     { seg: 'work', label: 'Work', on: true, n: 2 }, { seg: 'jobs', label: 'Jobs', on: false, n: 3 }, { seg: 'reviews', label: 'Reviews', on: false, n: 3 },
     { seg: 'mail', label: 'Mail', on: false, n: 3 }, { seg: 'session', label: 'Session', on: false, n: 0 }, { seg: 'account', label: 'Account', on: false, n: 0 },
   ]);
-  assert.deepEqual(last(c, 'fit'), ['fit', 'peer', 'work'], 'the chosen tab is brought into view, with the edge fade when more is off screen');
+  assert.deepEqual(last(c, 'fit'), ['fit', 'peer', 'work', 'peerSegbar'], 'the chosen tab is brought into view, with the edge fade when more is off screen');
   assert.equal(c.html.peerTabs.match(/class="peertab"/g).length, 3, 'the coordinator tabs above are unchanged');
   assert.ok(c.html.peerHead.includes('Message (2)') && c.html.peerHead.includes('data-act="peer-console"') && c.html.peerHead.includes('98% left'), 'name, quota and the two buttons stay on top');
   assert.ok(!c.html.peerHead.includes('what it is doing'), 'the long sentence is not in the header any more');
@@ -140,6 +143,9 @@ const last = (c, kind) => c.log.filter(l => l[0] === kind).at(-1);
   assert.ok(again.html.peerOverview.includes('<review CR1/>'));
   assert.match(page, /if \(!PEER_SEGS\.some\(\(\[k\]\) => k === UI\.peerSeg\)\) UI\.peerSeg = 'work';/, 'a stored tab this page does not have falls back to Work');
 
+  const n = c.log.length;
+  c.app.ACT['peer-seg']({ seg: 'jobs' });                  // the tab already showing
+  assert.equal(c.log.length, n, 'tapping the tab that is showing does nothing');
   c.app.ACT['peer-seg']({ seg: 'nonsense' });
   assert.equal(c.UI.peerSeg, 'jobs', 'an unknown tab is ignored');
 }
@@ -156,6 +162,9 @@ const last = (c, kind) => c.log.filter(l => l[0] === kind).at(-1);
   assert.equal(c.$('peerOverview').hidden, true); assert.equal(c.$('peerSession').hidden, false);
   assert.equal(c.$('peerBody').dataset.stream, 'sess:claude');
   assert.equal(tabs(c).find(t => t.on).seg, 'session', 'the tab row stays, so the way back is one tap');
+  const opens = c.log.filter(l => l[0] === 'sessOpen').length;
+  c.app.ACT['peer-seg']({ seg: 'session' });
+  assert.equal(c.log.filter(l => l[0] === 'sessOpen').length, opens, 'tapping Session again does not reopen its stream');
 
   const stops = c.log.filter(l => l[0] === 'sessStop').length;
   c.app.openPeer('agy');

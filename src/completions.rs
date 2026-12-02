@@ -4,7 +4,8 @@
 //! - an item: created, became blocked, or was marked done or cancelled;
 //! - a merge: landed or was rejected. Once it has, it stands in for its item's earlier row;
 //! - a milestone: closed, which is a release.
-//! Jobs are not here: the page lists job events on a line of its own, from the snapshot's jobs, with no AI.
+//! Jobs have no rows here. `job_events` is the plain list for the line under the rows: the last job launches and
+//! endings, with no sentence.
 //!
 //! Each row may carry one AI sentence (`line`), written once per change on demand through
 //! `/api/summary?kind=completion&id=<key>` and stored in `llm_summaries` as `completion` / `<key>`.
@@ -24,6 +25,8 @@ const LINE_KEEP_DAYS: i64 = 7;
 const ITEM_MERGE_WINDOW_SECS: i64 = 600;
 /// How far back item status changes are looked for, in events.
 const ITEM_EVENT_WINDOW: i64 = 5000;
+/// Events on the jobs line.
+pub const JOB_EVENTS: usize = 30;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct Completion {
@@ -151,16 +154,18 @@ fn item_changes(conn: &Connection, only: Option<i64>, limit: usize) -> Result<BT
     Ok(latest)
 }
 
-fn item_row(conn: &Connection, id: i64, c: Change) -> Result<Option<Completion>> {
-    let Some((title, kind, priority, body)) = conn
-        .query_row("SELECT title, kind, priority, body FROM items WHERE id = ?1", params![id], |r| {
-            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?))
-        })
-        .optional()?
-    else {
+/// `for_prompt`: also load what only the prompt needs. The list on the page never does.
+fn item_row(conn: &Connection, id: i64, c: Change, for_prompt: bool) -> Result<Option<Completion>> {
+    let Some(title) = conn.query_row("SELECT title FROM items WHERE id = ?1", params![id], |r| r.get::<_, String>(0)).optional()? else {
         return Ok(None);
     };
-    let detail = format!("Kind: {kind}\nPriority: {priority}\nDescription: {body}");
+    let detail = if for_prompt {
+        conn.query_row("SELECT kind, priority, body FROM items WHERE id = ?1", params![id], |r| {
+            Ok(format!("Kind: {}\nPriority: {}\nDescription: {}", r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?))
+        })?
+    } else {
+        String::new()
+    };
     Ok(Some(Completion {
         key: format!("item:{id}"),
         kind: "item".into(),
@@ -213,7 +218,7 @@ fn merges(conn: &Connection, only: Option<i64>, limit: usize) -> Result<Vec<Comp
 }
 
 /// A milestone that was closed: a release. `updated_at` is set when it closes.
-fn milestones(conn: &Connection, only: Option<i64>, limit: usize) -> Result<Vec<Completion>> {
+fn milestones(conn: &Connection, only: Option<i64>, limit: usize, for_prompt: bool) -> Result<Vec<Completion>> {
     let mut stmt = conn.prepare(
         "SELECT id, title, description, updated_at FROM milestones WHERE status = 'closed' AND (?1 IS NULL OR id = ?1)
          ORDER BY updated_at DESC, id DESC LIMIT ?2",
@@ -222,9 +227,14 @@ fn milestones(conn: &Connection, only: Option<i64>, limit: usize) -> Result<Vec<
         stmt.query_map(params![only, limit as i64], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?.flatten().collect();
     let mut out = Vec::new();
     for (id, title, description, at) in found {
-        let mut stmt = conn.prepare("SELECT title FROM items WHERE milestone_id = ?1 AND status = 'done' ORDER BY updated_at DESC LIMIT 12")?;
-        let shipped: Vec<String> = stmt.query_map(params![id], |r| r.get(0))?.flatten().collect();
-        let count: i64 = conn.query_row("SELECT COUNT(*) FROM items WHERE milestone_id = ?1 AND status = 'done'", params![id], |r| r.get(0))?;
+        let detail = if for_prompt {
+            let mut stmt = conn.prepare("SELECT title FROM items WHERE milestone_id = ?1 AND status = 'done' ORDER BY updated_at DESC LIMIT 12")?;
+            let shipped: Vec<String> = stmt.query_map(params![id], |r| r.get(0))?.flatten().collect();
+            let count: i64 = conn.query_row("SELECT COUNT(*) FROM items WHERE milestone_id = ?1 AND status = 'done'", params![id], |r| r.get(0))?;
+            format!("Description: {description}\nItems done in it: {count}\nSome of them:\n- {}", shipped.join("\n- "))
+        } else {
+            String::new()
+        };
         out.push(Completion {
             key: format!("milestone:{id}"),
             kind: "milestone".into(),
@@ -237,7 +247,7 @@ fn milestones(conn: &Connection, only: Option<i64>, limit: usize) -> Result<Vec<
             item_id: None,
             line: None,
             line_at: None,
-            detail: format!("Description: {description}\nItems done in it: {count}\nSome of them:\n- {}", shipped.join("\n- ")),
+            detail,
         });
     }
     Ok(out)
@@ -267,17 +277,17 @@ fn attach_lines(conn: &Connection, rows: &mut [Completion]) {
 pub fn recent(conn: &Connection, limit: usize) -> Result<Vec<Completion>> {
     let mut all = Vec::new();
     for (id, c) in item_changes(conn, None, limit * 2)? {
-        all.extend(item_row(conn, id, c)?);
+        all.extend(item_row(conn, id, c, false)?);
     }
     all.extend(merges(conn, None, limit)?);
-    all.extend(milestones(conn, None, limit)?);
+    all.extend(milestones(conn, None, limit, false)?);
     all.sort_by(|a, b| when(&b.at).cmp(&when(&a.at)).then_with(|| b.key.cmp(&a.key)));
     all.truncate(limit);
     attach_lines(conn, &mut all);
     Ok(all)
 }
 
-/// One row by key, or `None` when the key is malformed or unknown, or the thing has no row (an item whose merge
+/// One row by key, with what its prompt needs, or `None` when the key is malformed or unknown, or the thing has no row (an item whose merge
 /// stands in for it, a merge still in the queue, an open milestone).
 pub fn lookup(conn: &Connection, key: &str) -> Result<Option<Completion>> {
     let Some((kind, raw)) = key.split_once(':') else {
@@ -288,15 +298,58 @@ pub fn lookup(conn: &Connection, key: &str) -> Result<Option<Completion>> {
     };
     let mut found: Vec<Completion> = match kind {
         "item" => match item_changes(conn, Some(id), 1)?.remove(&id) {
-            Some(c) => item_row(conn, id, c)?.into_iter().collect(),
+            Some(c) => item_row(conn, id, c, true)?.into_iter().collect(),
             None => Vec::new(),
         },
         "merge" => merges(conn, Some(id), 1)?,
-        "milestone" => milestones(conn, Some(id), 1)?,
+        "milestone" => milestones(conn, Some(id), 1, true)?,
         _ => Vec::new(),
     };
     attach_lines(conn, &mut found);
     Ok(found.pop())
+}
+
+/// One event on the jobs line: a job was launched, or it ended.
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub struct JobEvent {
+    pub job: i64,
+    pub name: String,
+    pub item: Option<i64>,
+    /// launched | passed | failed | cancelled
+    pub kind: &'static str,
+    pub at: String,
+}
+
+/// The last `limit` job launches and endings, newest first. Each half is read in its own time order, so a job that
+/// ran for days still shows when it ends. At the same second a job's end comes before its own launch.
+pub fn job_events(conn: &Connection, limit: usize) -> Result<Vec<JobEvent>> {
+    let mut all = Vec::new();
+    let mut stmt = conn.prepare("SELECT id, name, item_id, started_at FROM jobs WHERE started_at != '' ORDER BY started_at DESC, id DESC LIMIT ?1")?;
+    for r in stmt.query_map(params![limit as i64], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, Option<i64>>(2)?, r.get::<_, String>(3)?)))? {
+        let (job, name, item, at) = r?;
+        all.push(JobEvent { job, name, item, kind: "launched", at });
+    }
+    let mut stmt = conn.prepare(
+        "SELECT id, name, item_id, status, finished_at FROM jobs
+         WHERE status IN ('succeeded', 'failed', 'stopped') AND finished_at IS NOT NULL AND finished_at != ''
+         ORDER BY finished_at DESC, id DESC LIMIT ?1",
+    )?;
+    let ended = stmt.query_map(params![limit as i64], |r| {
+        Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, Option<i64>>(2)?, r.get::<_, String>(3)?, r.get::<_, String>(4)?))
+    })?;
+    for r in ended {
+        let (job, name, item, status, at) = r?;
+        let kind = match status.as_str() {
+            "succeeded" => "passed",
+            "failed" => "failed",
+            _ => "cancelled",
+        };
+        all.push(JobEvent { job, name, item, kind, at });
+    }
+    let rank = |e: &JobEvent| u8::from(e.kind != "launched");
+    all.sort_by(|a, b| when(&b.at).cmp(&when(&a.at)).then_with(|| b.job.cmp(&a.job)).then_with(|| rank(b).cmp(&rank(a))));
+    all.truncate(limit);
+    Ok(all)
 }
 
 /// Whether the item's own comments help the sentence: they do when it was blocked or closed.
@@ -431,7 +484,10 @@ mod tests {
         assert_eq!(seen, [("created", "info"), ("merged", "good"), ("blocked", "hold"), ("rejected", "crit"), ("closed", "good"), ("done", "good"), ("cancelled", "neutral")]);
         assert_eq!(row(&rows, "item:1").peer.as_deref(), Some("codex"), "who created it");
         assert_eq!(row(&rows, "merge:7").title, "Change 7");
-        assert!(row(&rows, "milestone:1").detail.contains("Items done in it: 1") && row(&rows, "milestone:1").detail.contains("Triage tests"));
+        assert!(rows.iter().all(|c| c.detail.is_empty()), "the list loads nothing that only a prompt needs");
+        let m = lookup(&conn, "milestone:1").unwrap().unwrap();
+        assert!(m.detail.contains("Items done in it: 1") && m.detail.contains("Triage tests"), "asked for by key, it does");
+        assert!(lookup(&conn, "item:2").unwrap().unwrap().detail.contains("Description: Why it exists"));
         let json = serde_json::to_value(row(&rows, "item:2")).unwrap();
         assert_eq!((json["type"].as_str(), json["id"].as_i64(), json["status"].as_str()), (Some("item"), Some(2), Some("blocked")));
         assert!(json.get("detail").is_none(), "prompt-only fields stay on the server");
@@ -452,6 +508,48 @@ mod tests {
         assert_eq!((after[0].status.as_str(), after[0].at.as_str()), ("created", "2026-12-02T01:00:00Z"));
         assert_eq!(after[0].source_hash(), before[0].source_hash(), "a job ending asks for no new sentence");
         assert!(lookup(&conn, "job:2").unwrap().is_none() && lookup(&conn, "job:4").unwrap().is_none());
+    }
+
+    fn job_at(conn: &Connection, id: i64, item_id: Option<i64>, status: &str, started: &str, finished: Option<&str>) {
+        conn.execute(
+            "INSERT INTO jobs (id, name, unit_name, item_id, workdir, command, log_path, exit_file, status, started_at, finished_at)
+             VALUES (?1, ?2, ?3, ?4, '/w', 'true', '', '', ?5, ?6, ?7)",
+            params![id, format!("job-{id}"), format!("unit-{id}"), item_id, status, started, finished],
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn job_events_are_launches_and_endings_newest_first_capped_and_never_miss_a_long_job() {
+        let (_t, conn) = open();
+        assert!(job_events(&conn, JOB_EVENTS).unwrap().is_empty());
+        item(&conn, 190, "Dashboard home", "in_progress", OLD);
+        job_at(&conn, 1, Some(190), "succeeded", "2026-12-02T01:00:00Z", Some("2026-12-02T01:30:00Z"));
+        job_at(&conn, 2, Some(190), "failed", "2026-12-02T01:10:00Z", Some("2026-12-02T01:20:00Z"));
+        job_at(&conn, 3, None, "stopped", "2026-12-02T01:40:00Z", Some("2026-12-02T01:50:00Z"));
+        job_at(&conn, 4, Some(190), "running", "2026-12-02T01:45:00Z", None);
+        job_at(&conn, 6, Some(190), "failed", "2026-12-02T02:00:00Z", Some("2026-12-02T02:00:00Z"));
+        let seen: Vec<String> = job_events(&conn, JOB_EVENTS).unwrap().iter().map(|e| format!("{}:{}", e.job, e.kind)).collect();
+        assert_eq!(seen, ["6:failed", "6:launched", "3:cancelled", "4:launched", "3:launched", "1:passed", "2:failed", "2:launched", "1:launched"]);
+        let ev = job_events(&conn, JOB_EVENTS).unwrap();
+        assert_eq!((ev[2].item, ev[2].name.as_str(), ev[2].at.as_str()), (None, "job-3", "2026-12-02T01:50:00Z"), "a job with no item");
+        assert_eq!(ev[0].item, Some(190));
+        let json = serde_json::to_value(&ev[0]).unwrap();
+        assert_eq!(json, serde_json::json!({ "job": 6, "name": "job-6", "item": 190, "kind": "failed", "at": "2026-12-02T02:00:00Z" }));
+
+        // 150 newer jobs, then job 1 from long ago... a job launched before all of them ends last
+        job_at(&conn, 7, Some(190), "running", "2026-12-01T00:00:00Z", None);
+        for i in 0..150 {
+            let (h, m) = (3 + i / 60, i % 60);
+            job_at(&conn, 100 + i, None, "succeeded", &format!("2026-12-02T{h:02}:{m:02}:00Z"), Some(&format!("2026-12-02T{h:02}:{m:02}:30Z")));
+        }
+        conn.execute("UPDATE jobs SET status = 'succeeded', finished_at = '2026-12-02T09:00:00Z' WHERE id = 7", []).unwrap();
+        let ev = job_events(&conn, JOB_EVENTS).unwrap();
+        assert_eq!(ev.len(), JOB_EVENTS, "strictly the last 30 events");
+        assert_eq!((ev[0].job, ev[0].kind), (7, "passed"), "its end is the newest event, however old the job is");
+        assert_eq!((ev[1].job, ev[1].kind, ev[2].job, ev[2].kind), (249, "passed", 249, "launched"));
+        assert_eq!((ev[29].job, ev[29].kind), (235, "passed"));
+        assert!(recent(&conn, LIMIT).unwrap().iter().all(|c| c.kind != "job"), "and none of it is a row above the line");
     }
 
     #[test]
