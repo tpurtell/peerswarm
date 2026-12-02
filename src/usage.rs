@@ -274,6 +274,7 @@ pub struct UtilityAreaUsage {
     pub input_tokens: i64,
     pub cache_read_tokens: i64,
     pub output_tokens: i64,
+    pub cache_hit_pct: Option<f64>,
     pub cost_usd: f64,
     pub share_pct: f64,
 }
@@ -283,7 +284,13 @@ pub struct UtilityUsageReport {
     pub window_hours: u64,
     pub total_calls: i64,
     pub total_tokens: i64,
+    pub total_input_tokens: i64,
+    pub total_cache_read_tokens: i64,
+    pub total_output_tokens: i64,
+    pub overall_cache_hit_pct: Option<f64>,
     pub total_cost_usd: f64,
+    pub openrouter_deepseek_cost_usd: f64,
+    pub official_deepseek_cost_usd: f64,
     pub has_unmetered_history: bool,
     pub areas: Vec<UtilityAreaUsage>,
 }
@@ -5861,6 +5868,44 @@ pub fn refresh_standby_account_budget(
     })
 }
 
+fn is_bare_official_deepseek_model(model: &str) -> bool {
+    let m = model.trim().to_ascii_lowercase();
+    m.starts_with("deepseek") && !m.contains('/')
+}
+
+fn detect_ocr_run_openrouter_config(run_dir: &Path) -> (Option<bool>, Option<String>) {
+    let cfg_path = run_dir.join("ocr-home").join("config.json");
+    let Ok(raw) = std::fs::read_to_string(&cfg_path) else {
+        return (None, None);
+    };
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) else {
+        return (None, None);
+    };
+    let has_or_provider = v
+        .get("provider")
+        .and_then(|x| x.as_str())
+        .map(|s| s.eq_ignore_ascii_case("openrouter"))
+        .unwrap_or(false)
+        || v.get("providers")
+            .and_then(|p| p.get("openrouter"))
+            .is_some();
+    if has_or_provider {
+        let url = v
+            .get("providers")
+            .and_then(|p| p.get("openrouter"))
+            .and_then(|o| o.get("url"))
+            .and_then(|u| u.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        return (Some(true), url);
+    }
+    if v.get("llm").is_some() {
+        return (Some(false), None);
+    }
+    (None, None)
+}
+
 /// Ingest exact per-request model/token/cache usage from one OCR run directory's session JSONL(s)
 /// into `llm_utility_usage` (deduplicated by `ref_id = "ocr:<session>:<uuid>"`).
 pub fn ingest_ocr_run_dir_usage(
@@ -5873,6 +5918,7 @@ pub fn ingest_ocr_run_dir_usage(
     if !sessions_root.is_dir() {
         return Ok(0);
     }
+    let (dir_uses_openrouter, dir_or_url) = detect_ocr_run_openrouter_config(run_dir);
     let mut jsonl_files = Vec::new();
     if let Ok(entries) = std::fs::read_dir(&sessions_root) {
         for ent in entries.flatten() {
@@ -5954,7 +6000,28 @@ pub fn ingest_ocr_run_dir_usage(
             let cost_usd = u
                 .get("cost")
                 .and_then(|x| x.as_f64())
-                .filter(|c| c.is_finite() && *c >= 0.0 && *c <= 1000.0);
+                .filter(|c| c.is_finite() && *c > 0.0 && *c <= 1000.0)
+                .or_else(|| {
+                    u.get("cost_details")
+                        .and_then(|d| d.get("upstream_inference_cost"))
+                        .and_then(|x| x.as_f64())
+                        .filter(|c| c.is_finite() && *c > 0.0 && *c <= 1000.0)
+                });
+            let effective_api_base: &str = if is_bare_official_deepseek_model(model) {
+                "https://api.deepseek.com/v1"
+            } else if dir_uses_openrouter == Some(false) {
+                if !crate::ocr::is_openrouter_api(api_base) {
+                    api_base
+                } else if model.to_ascii_lowercase().contains("deepseek") {
+                    "https://api.deepseek.com/v1"
+                } else {
+                    "direct"
+                }
+            } else if let Some(ref url) = dir_or_url {
+                url.as_str()
+            } else {
+                api_base
+            };
             let session_id = v
                 .get("sessionId")
                 .and_then(|x| x.as_str())
@@ -5982,7 +6049,7 @@ pub fn ingest_ocr_run_dir_usage(
                 "ocr",
                 "ocr_review",
                 "ocr",
-                api_base,
+                effective_api_base,
                 model,
                 &call_usage,
                 true,
@@ -6143,50 +6210,89 @@ pub fn poll_openrouter_hourly_snapshot(ws: &Workspace, conn: &Connection, force:
     Ok(true)
 }
 
-/// Build the 24h broad-area breakdown for internal DeepSeek utility uses (`source = 'utility'`).
-/// Blends historical `summarizer_calls` rows prior to the earliest `llm_utility_usage` row so the
-/// utility pie chart is populated immediately on rollout.
+/// Build the 24h broad-area breakdown for DeepSeek usage (internal utility calls plus any DeepSeek
+/// OCR fallback runs), splitting spend between OpenRouter DeepSeek and official DeepSeek API
+/// (calculated from listed rates). Blends historical `summarizer_calls` rows prior to the earliest
+/// metered utility row so the pie chart is populated immediately on rollout.
 pub fn compute_utility_usage_report(conn: &Connection, window_hours: u64) -> Result<UtilityUsageReport> {
     let since = (Utc::now() - ChronoDuration::hours(window_hours.max(1) as i64))
         .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
     let mut by_area: BTreeMap<String, UtilityAreaUsage> = BTreeMap::new();
+    let mut cache_write_by_area: BTreeMap<String, i64> = BTreeMap::new();
     let mut earliest_metered: Option<String> = None;
+    let mut openrouter_deepseek_cost_usd = 0.0f64;
+    let mut official_deepseek_cost_usd = 0.0f64;
 
     if let Ok(mut stmt) = conn.prepare(
-        "SELECT area, COUNT(*), COALESCE(SUM(input_tokens), 0), COALESCE(SUM(cache_read_tokens), 0),
-                COALESCE(SUM(output_tokens), 0), COALESCE(SUM(cost_usd), 0.0), MIN(created_at)
+        "SELECT source, area, model, via_openrouter,
+                COALESCE(input_tokens, 0),
+                COALESCE(cache_read_tokens, 0),
+                COALESCE(cache_write_tokens, 0),
+                COALESCE(output_tokens, 0),
+                COALESCE(cost_usd, 0.0),
+                created_at
          FROM llm_utility_usage
-         WHERE source = 'utility' AND created_at >= ?1
-         GROUP BY area",
+         WHERE (source = 'utility' OR LOWER(model) LIKE '%deepseek%')
+           AND created_at >= ?1",
     ) {
         if let Ok(rows) = stmt.query_map(params![since], |r| {
             Ok((
                 r.get::<_, String>(0)?,
-                r.get::<_, i64>(1)?,
-                r.get::<_, i64>(2)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
                 r.get::<_, i64>(3)?,
                 r.get::<_, i64>(4)?,
-                r.get::<_, f64>(5)?,
-                r.get::<_, Option<String>>(6)?,
+                r.get::<_, i64>(5)?,
+                r.get::<_, i64>(6)?,
+                r.get::<_, i64>(7)?,
+                r.get::<_, f64>(8)?,
+                r.get::<_, Option<String>>(9)?,
             ))
         }) {
             for row in rows.flatten() {
-                let (area, calls, inp, cr, out, cost, min_ts) = row;
-                if let Some(ts) = min_ts {
-                    if earliest_metered.as_deref().map(|e| ts.as_str() < e).unwrap_or(true) {
-                        earliest_metered = Some(ts);
+                let (source, area, model, via_or, inp, cr, cw, out, stored_cost, created_at) = row;
+                if source == "utility" {
+                    if let Some(ts) = created_at {
+                        if earliest_metered.as_deref().map(|e| ts.as_str() < e).unwrap_or(true) {
+                            earliest_metered = Some(ts);
+                        }
                     }
                 }
-                let entry = by_area.entry(area.clone()).or_insert_with(|| UtilityAreaUsage {
-                    label: crate::summarizer::utility_area_label(&area).to_string(),
-                    area,
+                let is_official = via_or == 0 || is_bare_official_deepseek_model(&model);
+                let is_deepseek = model.to_ascii_lowercase().contains("deepseek");
+                let listed_cost = token_cost_usd("deepseek", &model, None, inp, cr, cw, out);
+                let eff_cost = if is_official {
+                    listed_cost
+                } else if stored_cost > 0.0 {
+                    stored_cost
+                } else if inp + cr + cw + out > 0 {
+                    listed_cost
+                } else {
+                    0.0
+                };
+                if is_deepseek {
+                    if is_official {
+                        official_deepseek_cost_usd += eff_cost;
+                    } else {
+                        openrouter_deepseek_cost_usd += eff_cost;
+                    }
+                }
+                let eff_area = if source == "ocr" {
+                    "ocr_fallback".to_string()
+                } else {
+                    area
+                };
+                let entry = by_area.entry(eff_area.clone()).or_insert_with(|| UtilityAreaUsage {
+                    label: crate::summarizer::utility_area_label(&eff_area).to_string(),
+                    area: eff_area.clone(),
                     ..Default::default()
                 });
-                entry.calls += calls;
+                entry.calls += 1;
                 entry.input_tokens += inp;
                 entry.cache_read_tokens += cr;
                 entry.output_tokens += out;
-                entry.cost_usd += cost;
+                entry.cost_usd += eff_cost;
+                *cache_write_by_area.entry(eff_area).or_insert(0) += cw;
             }
         }
     }
@@ -6228,16 +6334,29 @@ pub fn compute_utility_usage_report(conn: &Connection, window_hours: u64) -> Res
 
     let mut areas: Vec<UtilityAreaUsage> = by_area.into_values().collect();
     let total_calls: i64 = areas.iter().map(|a| a.calls).sum();
-    let total_tokens: i64 = areas
-        .iter()
-        .map(|a| a.input_tokens + a.cache_read_tokens + a.output_tokens)
-        .sum();
+    let total_input_tokens: i64 = areas.iter().map(|a| a.input_tokens).sum();
+    let total_cache_read_tokens: i64 = areas.iter().map(|a| a.cache_read_tokens).sum();
+    let total_cache_write_tokens: i64 = cache_write_by_area.values().sum();
+    let total_output_tokens: i64 = areas.iter().map(|a| a.output_tokens).sum();
+    let total_tokens: i64 = total_input_tokens + total_cache_read_tokens + total_output_tokens;
     let total_cost_usd: f64 = areas.iter().map(|a| a.cost_usd).sum();
+    let tot_denom = total_input_tokens + total_cache_read_tokens + total_cache_write_tokens;
+    let overall_cache_hit_pct = if tot_denom > 0 {
+        Some((((total_cache_read_tokens as f64 / tot_denom as f64) * 1000.0).round()) / 10.0)
+    } else {
+        None
+    };
 
     // Share by cost when fully metered with non-zero cost, else by call count so unmetered history stays honest.
     let share_by_cost = !has_unmetered_history && total_cost_usd > 0.0;
     for a in &mut areas {
-        a.cost_usd = (a.cost_usd * 10000.0).round() / 10000.0;
+        let cw = cache_write_by_area.get(&a.area).copied().unwrap_or(0);
+        let denom = a.input_tokens + a.cache_read_tokens + cw;
+        a.cache_hit_pct = if denom > 0 {
+            Some((((a.cache_read_tokens as f64 / denom as f64) * 1000.0).round()) / 10.0)
+        } else {
+            None
+        };
         let raw_share = if share_by_cost {
             (a.cost_usd / total_cost_usd) * 100.0
         } else if total_calls > 0 {
@@ -6245,6 +6364,7 @@ pub fn compute_utility_usage_report(conn: &Connection, window_hours: u64) -> Res
         } else {
             0.0
         };
+        a.cost_usd = (a.cost_usd * 10000.0).round() / 10000.0;
         a.share_pct = (raw_share * 10.0).round() / 10.0;
     }
     areas.sort_by(|a, b| {
@@ -6259,7 +6379,13 @@ pub fn compute_utility_usage_report(conn: &Connection, window_hours: u64) -> Res
         window_hours,
         total_calls,
         total_tokens,
+        total_input_tokens,
+        total_cache_read_tokens,
+        total_output_tokens,
+        overall_cache_hit_pct,
         total_cost_usd: (total_cost_usd * 10000.0).round() / 10000.0,
+        openrouter_deepseek_cost_usd: (openrouter_deepseek_cost_usd * 10000.0).round() / 10000.0,
+        official_deepseek_cost_usd: (official_deepseek_cost_usd * 10000.0).round() / 10000.0,
         has_unmetered_history,
         areas,
     })
@@ -6316,68 +6442,96 @@ pub fn compute_openrouter_usage_report(conn: &Connection, window_hours: u64) -> 
         }
     }
 
+    let mut by_model: BTreeMap<String, OpenRouterModelUsage> = BTreeMap::new();
+    let mut by_hour: BTreeMap<String, OpenRouterHourlyBucket> = BTreeMap::new();
+
     if let Ok(mut stmt) = conn.prepare(
         "SELECT model,
-                GROUP_CONCAT(DISTINCT source),
-                COUNT(*),
-                COALESCE(SUM(input_tokens), 0),
-                COALESCE(SUM(cache_read_tokens), 0),
-                COALESCE(SUM(cache_write_tokens), 0),
-                COALESCE(SUM(output_tokens), 0),
-                COALESCE(SUM(cost_usd), 0.0)
+                source,
+                COALESCE(input_tokens, 0),
+                COALESCE(cache_read_tokens, 0),
+                COALESCE(cache_write_tokens, 0),
+                COALESCE(output_tokens, 0),
+                COALESCE(cost_usd, 0.0),
+                substr(created_at, 1, 13) || ':00:00Z' AS hr
          FROM llm_utility_usage
-         WHERE via_openrouter = 1 AND created_at >= ?1
-         GROUP BY model",
+         WHERE via_openrouter = 1 AND created_at >= ?1",
     ) {
         if let Ok(rows) = stmt.query_map(params![since], |r| {
             Ok((
                 r.get::<_, String>(0)?,
-                r.get::<_, Option<String>>(1)?,
+                r.get::<_, String>(1)?,
                 r.get::<_, i64>(2)?,
                 r.get::<_, i64>(3)?,
                 r.get::<_, i64>(4)?,
                 r.get::<_, i64>(5)?,
-                r.get::<_, i64>(6)?,
-                r.get::<_, f64>(7)?,
+                r.get::<_, f64>(6)?,
+                r.get::<_, String>(7)?,
             ))
         }) {
             for row in rows.flatten() {
-                let (model, src_csv, calls, inp, cr, cw, out, cost) = row;
-                let denom = inp + cr + cw;
-                let cache_hit_pct = if denom > 0 {
-                    Some((((cr as f64 / denom as f64) * 1000.0).round()) / 10.0)
+                let (model, source, inp, cr, cw, out, stored_cost, hr) = row;
+                // Bare non-slash DeepSeek aliases (e.g. `deepseek-flash`) belong to the direct
+                // official DeepSeek API fallback, never OpenRouter.
+                if is_bare_official_deepseek_model(&model) {
+                    continue;
+                }
+                let eff_cost = if stored_cost > 0.0 {
+                    stored_cost
+                } else if inp + cr + cw + out > 0 {
+                    token_cost_usd("openrouter", &model, None, inp, cr, cw, out)
                 } else {
-                    None
+                    0.0
                 };
-                let mut sources: Vec<String> = src_csv
-                    .unwrap_or_default()
-                    .split(',')
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_string)
-                    .collect();
-                sources.sort();
-                sources.dedup();
-                rep.total_24h_calls += calls;
+                rep.total_24h_calls += 1;
                 rep.total_24h_input_tokens += inp;
                 rep.total_24h_cache_read_tokens += cr;
                 rep.total_24h_cache_write_tokens += cw;
                 rep.total_24h_output_tokens += out;
-                rep.total_24h_cost_usd += cost;
-                rep.models.push(OpenRouterModelUsage {
+                rep.total_24h_cost_usd += eff_cost;
+
+                let m_entry = by_model.entry(model.clone()).or_insert_with(|| OpenRouterModelUsage {
                     model,
-                    sources,
-                    calls,
-                    input_tokens: inp,
-                    cache_read_tokens: cr,
-                    cache_write_tokens: cw,
-                    output_tokens: out,
-                    cache_hit_pct,
-                    cost_usd: (cost * 10000.0).round() / 10000.0,
+                    ..Default::default()
                 });
+                let src_trim = source.trim();
+                if !src_trim.is_empty() && !m_entry.sources.iter().any(|s| s == src_trim) {
+                    m_entry.sources.push(src_trim.to_string());
+                }
+                m_entry.calls += 1;
+                m_entry.input_tokens += inp;
+                m_entry.cache_read_tokens += cr;
+                m_entry.cache_write_tokens += cw;
+                m_entry.output_tokens += out;
+                m_entry.cost_usd += eff_cost;
+
+                let h_entry = by_hour.entry(hr.clone()).or_insert_with(|| OpenRouterHourlyBucket {
+                    hour: hr,
+                    ..Default::default()
+                });
+                h_entry.calls += 1;
+                h_entry.input_tokens += inp;
+                h_entry.cache_read_tokens += cr;
+                h_entry.output_tokens += out;
+                h_entry.cost_usd += eff_cost;
             }
         }
     }
+
+    rep.models = by_model
+        .into_values()
+        .map(|mut m| {
+            m.sources.sort();
+            let denom = m.input_tokens + m.cache_read_tokens + m.cache_write_tokens;
+            m.cache_hit_pct = if denom > 0 {
+                Some((((m.cache_read_tokens as f64 / denom as f64) * 1000.0).round()) / 10.0)
+            } else {
+                None
+            };
+            m.cost_usd = (m.cost_usd * 10000.0).round() / 10000.0;
+            m
+        })
+        .collect();
     rep.models.sort_by(|a, b| {
         b.cost_usd
             .partial_cmp(&a.cost_usd)
@@ -6395,31 +6549,13 @@ pub fn compute_openrouter_usage_report(conn: &Connection, window_hours: u64) -> 
         );
     }
 
-    if let Ok(mut stmt) = conn.prepare(
-        "SELECT substr(created_at, 1, 13) || ':00:00Z' AS hr,
-                COUNT(*),
-                COALESCE(SUM(input_tokens), 0),
-                COALESCE(SUM(cache_read_tokens), 0),
-                COALESCE(SUM(output_tokens), 0),
-                COALESCE(SUM(cost_usd), 0.0)
-         FROM llm_utility_usage
-         WHERE via_openrouter = 1 AND created_at >= ?1
-         GROUP BY hr
-         ORDER BY hr ASC",
-    ) {
-        if let Ok(rows) = stmt.query_map(params![since], |r| {
-            Ok(OpenRouterHourlyBucket {
-                hour: r.get(0)?,
-                calls: r.get(1)?,
-                input_tokens: r.get(2)?,
-                cache_read_tokens: r.get(3)?,
-                output_tokens: r.get(4)?,
-                cost_usd: ((r.get::<_, f64>(5)? * 10000.0).round()) / 10000.0,
-            })
-        }) {
-            rep.hourly = rows.flatten().collect();
-        }
-    }
+    rep.hourly = by_hour
+        .into_values()
+        .map(|mut h| {
+            h.cost_usd = (h.cost_usd * 10000.0).round() / 10000.0;
+            h
+        })
+        .collect();
 
     Ok(rep)
 }
@@ -11021,7 +11157,9 @@ esc to cancel           Gemini 4 Neon · high · 1 subagent(s) · AI Credits: 12
             params![t_old],
         ).unwrap();
 
-        // 2. Metered DeepSeek utility calls via OpenRouter (with cache hit + explicit OR cost)
+        // 2. Metered DeepSeek utility calls via OpenRouter:
+        //    - One with explicit OR cost
+        //    - One BYOK row with cost_usd = 0.0 (must fall back to listed DeepSeek rates!)
         let u1 = crate::summarizer::ChatCallUsage {
             input_tokens: 1_000,
             cache_read_tokens: 9_000,
@@ -11035,6 +11173,19 @@ esc to cancel           Gemini 4 Neon · high · 1 subagent(s) · AI Credits: 12
             "https://openrouter.ai/api/v1", "deepseek/deepseek-v4.1-flash-1017",
             &u1, true, None, Some(&t_now),
         ).unwrap();
+        let u2_byok = crate::summarizer::ChatCallUsage {
+            input_tokens: 100_000,
+            cache_read_tokens: 0,
+            cache_write_tokens: 0,
+            output_tokens: 10_000,
+            cost_usd: Some(0.0),
+            generation_id: None,
+        };
+        crate::summarizer::record_utility_usage(
+            &conn, "utility", "mail_chat", "mail",
+            "https://openrouter.ai/api/v1", "deepseek/deepseek-v4.1-flash-1017",
+            &u2_byok, true, None, Some(&t_now),
+        ).unwrap();
 
         // 3. Synthetic OCR run dir with BOTH OpenRouter-inclusive and Anthropic-disjoint lines
         let run_dir = tmp.path().join("ocr-run-1");
@@ -11046,21 +11197,48 @@ esc to cancel           Gemini 4 Neon · high · 1 subagent(s) · AI Credits: 12
         );
         std::fs::write(sess_dir.join("s1.jsonl"), jsonl).unwrap();
 
+        // 4. Synthetic OCR direct official DeepSeek fallback run dir (config.json has only `llm`,
+        //    model is bare `deepseek-flash`). Even if caller passes OpenRouter api_base (like
+        //    `sync_ocr_openrouter_usage` does), it MUST be classified as official DeepSeek,
+        //    excluded from OpenRouter models, and counted in `official_deepseek_cost_usd` + `ocr_fallback`.
+        let fb_dir = tmp.path().join("ocr-run-fallback");
+        let fb_sess = fb_dir.join("ocr-home/sessions/repo");
+        std::fs::create_dir_all(&fb_sess).unwrap();
+        std::fs::write(fb_dir.join("ocr-home/config.json"), "{\"llm\":{\"timeout_sec\":300}}").unwrap();
+        let fb_jsonl = format!(
+            "{{\"model\":\"deepseek-flash\",\"sessionId\":\"s2\",\"uuid\":\"u3\",\"timestamp\":\"{t_now}\",\"usage\":{{\"prompt_tokens\":1000000,\"cache_read_tokens\":500000,\"cache_write_tokens\":0,\"completion_tokens\":100000}}}}\n"
+        );
+        std::fs::write(fb_sess.join("s2.jsonl"), fb_jsonl).unwrap();
+
         assert_eq!(ingest_ocr_run_dir_usage(&conn, &run_dir, "https://openrouter.ai/api/v1", "openai/gpt-6.2-sol").unwrap(), 2);
         // Repeat ingest must be idempotent (deduplicated by ref_id)!
         let _ = ingest_ocr_run_dir_usage(&conn, &run_dir, "https://openrouter.ai/api/v1", "openai/gpt-6.2-sol").unwrap();
+        assert_eq!(ingest_ocr_run_dir_usage(&conn, &fb_dir, "https://openrouter.ai/api/v1", "openrouter/unknown").unwrap(), 1);
 
         let rep = compute_budget_report(&ws, &conn).unwrap();
         assert_eq!(rep.standby_probe_interval_secs, 21600);
-        // Utility pie includes historical mail_chat + status_pulse + metered followups
-        assert_eq!(rep.utility_usage.total_calls, 3);
+        // Utility pie includes historical mail_chat + status_pulse + metered followups + metered mail_chat + ocr_fallback
+        assert_eq!(rep.utility_usage.total_calls, 5);
         assert!(rep.utility_usage.has_unmetered_history);
-        assert!(rep.utility_usage.areas.iter().any(|a| a.area == "followups" && a.calls == 1));
-        assert!(rep.utility_usage.areas.iter().any(|a| a.area == "mail_chat" && a.calls == 1));
+        let follow = rep.utility_usage.areas.iter().find(|a| a.area == "followups").unwrap();
+        assert_eq!(follow.calls, 1);
+        assert_eq!(follow.cache_hit_pct, Some(90.0));
+        assert!(rep.utility_usage.areas.iter().any(|a| a.area == "mail_chat" && a.calls == 2));
         assert!(rep.utility_usage.areas.iter().any(|a| a.area == "status_pulse" && a.calls == 1));
+        let ocr_fb = rep.utility_usage.areas.iter().find(|a| a.area == "ocr_fallback").unwrap();
+        assert_eq!(ocr_fb.calls, 1);
+        assert_eq!(ocr_fb.cache_hit_pct, Some(50.0));
+        // OR DeepSeek cost = 0.0006 + listed(100k in * 0.28 + 10k out * 0.42 = 0.0322) = 0.0328
+        assert!((rep.utility_usage.openrouter_deepseek_cost_usd - 0.0328).abs() < 0.0005, "or ds cost={}", rep.utility_usage.openrouter_deepseek_cost_usd);
+        // Official DeepSeek listed-rate spend = 500k in * 0.28 + 500k cache * 0.028 + 100k out * 0.42 = 0.1960
+        assert!((rep.utility_usage.official_deepseek_cost_usd - 0.1960).abs() < 0.0005, "off ds cost={}", rep.utility_usage.official_deepseek_cost_usd);
 
-        // OpenRouter 24h table has all 3 models (deepseek utility + gpt-6.2-sol OCR + claude-sonnet-5.5 OCR), deduped to exactly 3 calls!
-        assert_eq!(rep.openrouter_usage.total_24h_calls, 3, "repeat OCR ingest must deduplicate: {:?}", rep.openrouter_usage);
+        // OpenRouter 24h table has ONLY the 3 OpenRouter models (NO bare `deepseek-flash`!), deduped to 4 calls!
+        assert_eq!(rep.openrouter_usage.total_24h_calls, 4, "repeat OCR ingest must deduplicate & exclude official fallback: {:?}", rep.openrouter_usage);
+        assert!(!rep.openrouter_usage.models.iter().any(|m| m.model == "deepseek-flash"), "official deepseek-flash must not leak into OpenRouter table");
+        let ds_or = rep.openrouter_usage.models.iter().find(|m| m.model == "deepseek/deepseek-v4.1-flash-1017").unwrap();
+        assert_eq!(ds_or.calls, 2);
+        assert!((ds_or.cost_usd - 0.0328).abs() < 0.0005, "BYOK 0-cost row must compute listed-rate cost: {:?}", ds_or);
         let sol = rep.openrouter_usage.models.iter().find(|m| m.model == "openai/gpt-6.2-sol").unwrap();
         assert_eq!(sol.input_tokens, 2000); // 10000 - 8000 cached
         assert_eq!(sol.cache_read_tokens, 8000);

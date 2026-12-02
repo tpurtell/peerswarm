@@ -1759,6 +1759,23 @@ function putKeep(id, html) { // put() for a list of messages: a redraw keeps how
   }
   return changed;
 }
+function putKeepScroll(id, html) { // put() that preserves horizontal scrollLeft on .tbl-scroll containers across live redraws
+  if (HTML_CACHE[id] === html) { delete PENDING_HTML[id]; return false; }
+  const el = $(id); if (!el) return false;
+  const saved = Array.from(el.querySelectorAll('.tbl-scroll')).map(b => b.scrollLeft);
+  const changed = put(id, html);
+  if (changed && saved.some(x => x > 0)) {
+    const next = el.querySelectorAll('.tbl-scroll');
+    for (let i = 0; i < Math.min(saved.length, next.length); i++) {
+      if (saved[i] > 0) next[i].scrollLeft = saved[i];
+    }
+  }
+  return changed;
+}
+function patchSlot(root, sel, html) {
+  const node = root.querySelector(sel);
+  if (node && node.innerHTML !== html) node.innerHTML = html;
+}
 function flushPendingHtml() {
   for (const id of Object.keys(PENDING_HTML)) {
     const el = $(id);
@@ -4097,6 +4114,7 @@ const UTIL_COLORS = {
   screen_check: '#7c3aed',
   questions: '#db2777',
   followups: '#0891b2',
+  ocr_fallback: '#ea580c',
   other: '#64748b',
 };
 function fmtTinyUsd(v) {
@@ -4110,43 +4128,76 @@ function renderUtilityUsage(u) {
   const el = $('budgetUtilityCard'); if (!el) return;
   const areas = (u && Array.isArray(u.areas)) ? u.areas : [];
   if (!areas.length) {
-    put('budgetUtilityCard', `<div class="card"><div class="card-h"><div class="card-t">Internal DeepSeek utility (24 h)</div></div><div class="card-b"><div class="t3">No internal DeepSeek utility calls recorded in the last 24 h.</div></div></div>`);
+    HTML_CACHE._utilSig = null;
+    put('budgetUtilityCard', `<div class="card"><div class="card-h"><div class="card-t">DeepSeek usage (24 h)</div></div><div class="card-b"><div class="t3">No DeepSeek calls recorded in the last 24 h.</div></div></div>`);
     return;
   }
   const r = 52, cx = 70, cy = 70, circ = 2 * Math.PI * r;
   let offset = 0;
+  const palette = ['#2563eb', '#d97706', '#059669', '#7c3aed', '#db2777', '#0891b2', '#ea580c', '#64748b'];
   const slices = areas.map((a, idx) => {
     const pctVal = Math.max(0, Number(a.share_pct || 0));
     const dash = (pctVal / 100) * circ;
-    const col = UTIL_COLORS[a.area] || ['#2563eb', '#d97706', '#059669', '#7c3aed', '#db2777', '#0891b2', '#64748b'][idx % 7];
+    const col = UTIL_COLORS[a.area] || palette[idx % palette.length];
     const seg = `<circle cx="${cx}" cy="${cy}" r="${r}" fill="none" stroke="${col}" stroke-width="20" stroke-dasharray="${dash.toFixed(2)} ${(circ - dash).toFixed(2)}" stroke-dashoffset="${(-offset).toFixed(2)}"><title>${esc(a.label)}: ${pctVal.toFixed(1)}% (${a.calls} calls)</title></circle>`;
     offset += dash;
     return seg;
   }).join('');
-  const centerTop = u.total_cost_usd > 0 ? fmtTinyUsd(u.total_cost_usd) : `${Number(u.total_calls || 0).toLocaleString()}`;
-  const centerSub = u.total_cost_usd > 0 ? `${Number(u.total_calls || 0).toLocaleString()} calls` : 'calls (24 h)';
-  const rows = areas.map((a, idx) => {
-    const col = UTIL_COLORS[a.area] || ['#2563eb', '#d97706', '#059669', '#7c3aed', '#db2777', '#0891b2', '#64748b'][idx % 7];
+  const orCost = Number(u.openrouter_deepseek_cost_usd || 0);
+  const offCost = Number(u.official_deepseek_cost_usd || 0);
+  const totCost = Number(u.total_cost_usd || (orCost + offCost));
+  const centerTop = totCost > 0 ? fmtTinyUsd(totCost) : `${Number(u.total_calls || 0).toLocaleString()}`;
+  const centerSub = totCost > 0 ? `${Number(u.total_calls || 0).toLocaleString()} calls` : 'calls (24 h)';
+  const rowsHtml = areas.map((a, idx) => {
+    const col = UTIL_COLORS[a.area] || palette[idx % palette.length];
     const totTok = (a.input_tokens || 0) + (a.cache_read_tokens || 0) + (a.output_tokens || 0);
-    const tokCell = totTok > 0 ? `${fmtTok(a.input_tokens || 0)} / ${fmtTok(a.cache_read_tokens || 0)} / ${fmtTok(a.output_tokens || 0)}` : '–';
-    const costCell = a.cost_usd > 0 ? fmtTinyUsd(a.cost_usd) : '–';
-    return `<tr><td><i class="util-dot" style="background:${col}"></i><b style="color:var(--tx)">${esc(a.label)}</b></td><td class="num">${Number(a.calls || 0).toLocaleString()}</td><td class="num">${tokCell}</td><td class="num">${costCell}</td><td class="num"><b>${Number(a.share_pct || 0).toFixed(1)}%</b></td></tr>`;
+    const inCell = totTok > 0 ? fmtTok(a.input_tokens || 0) : '–';
+    const crCell = totTok > 0 ? fmtTok(a.cache_read_tokens || 0) : '–';
+    const hitCell = a.cache_hit_pct != null ? `${Number(a.cache_hit_pct).toFixed(0)}%` : '–';
+    const outCell = totTok > 0 ? fmtTok(a.output_tokens || 0) : '–';
+    return `<tr><td><i class="util-dot" style="background:${col}"></i><b style="color:var(--tx)">${esc(a.label)}</b></td><td class="num"><b>${Number(a.share_pct || 0).toFixed(1)}%</b></td><td class="num">${inCell}</td><td class="num">${crCell}</td><td class="num">${hitCell}</td><td class="num">${outCell}</td><td class="num">${Number(a.calls || 0).toLocaleString()}</td></tr>`;
   }).join('');
-  const histNote = u.has_unmetered_history ? ' · share by call count while 24 h token metering fills in' : '';
-  put('budgetUtilityCard', `<div class="card">
-    <div class="card-h"><div class="card-t">Internal DeepSeek utility (24 h)</div><span class="spacer"></span><span class="t3 num">${Number(u.total_calls || 0).toLocaleString()} calls${u.total_tokens > 0 ? ` · ${fmtTok(u.total_tokens)} tok` : ''}${u.total_cost_usd > 0 ? ` · ${fmtTinyUsd(u.total_cost_usd)}` : ''}</span></div>
+  const totHit = u.overall_cache_hit_pct != null ? `${Number(u.overall_cache_hit_pct).toFixed(0)}%` : '–';
+  const hasTotTok = (u.total_tokens || 0) > 0;
+  const footHtml = `<tr><td>Total (${areas.length} area${areas.length === 1 ? '' : 's'})</td><td class="num">100%</td><td class="num">${hasTotTok ? fmtTok(u.total_input_tokens || 0) : '–'}</td><td class="num">${hasTotTok ? fmtTok(u.total_cache_read_tokens || 0) : '–'}</td><td class="num">${totHit}</td><td class="num">${hasTotTok ? fmtTok(u.total_output_tokens || 0) : '–'}</td><td class="num">${Number(u.total_calls || 0).toLocaleString()}</td></tr>`;
+  const hdrHtml = `${totCost > 0 ? fmtTinyUsd(totCost) : `${Number(u.total_calls || 0).toLocaleString()} calls`}${u.total_tokens > 0 ? ` · ${fmtTok(u.total_tokens)} tok` : ''}`;
+  const subHtml = `OpenRouter DeepSeek <b style="color:var(--tx)">${esc(fmtTinyUsd(orCost))}</b> · Official DeepSeek <b style="color:var(--tx)">${esc(fmtTinyUsd(offCost))}</b> (listed rates)`;
+  const pieHtml = `<svg viewBox="0 0 140 140" role="img"><circle cx="${cx}" cy="${cy}" r="${r}" fill="none" stroke="var(--surf2)" stroke-width="20"/>${slices}</svg><div class="util-pie-c"><b>${esc(centerTop)}</b><span>${esc(centerSub)}</span></div>`;
+  const histHtml = u.has_unmetered_history ? esc('Share by call count while 24 h token metering fills in') : '';
+  const sig = [hdrHtml, subHtml, pieHtml, rowsHtml, footHtml, histHtml].join('\0');
+  const live = el.querySelector('.util-card-live');
+  if (live && HTML_CACHE._utilSig === sig) return;
+  HTML_CACHE._utilSig = sig;
+  if (live) {
+    const sc = live.querySelector('.tbl-scroll');
+    const sl = sc ? sc.scrollLeft : 0;
+    patchSlot(live, '.util-hdr-meta', hdrHtml);
+    patchSlot(live, '.util-sub', subHtml);
+    patchSlot(live, '.util-pie', pieHtml);
+    patchSlot(live, 'tbody', rowsHtml);
+    patchSlot(live, 'tfoot', footHtml);
+    const hn = live.querySelector('.util-hist');
+    if (hn) {
+      if (hn.innerHTML !== histHtml) hn.innerHTML = histHtml;
+      hn.style.display = histHtml ? '' : 'none';
+    }
+    if (sc && sl > 0 && sc.scrollLeft !== sl) sc.scrollLeft = sl;
+    HTML_CACHE.budgetUtilityCard = null;
+    return;
+  }
+  putKeepScroll('budgetUtilityCard', `<div class="card util-card-live">
+    <div class="card-h"><div class="card-t">DeepSeek usage (24 h)</div><span class="spacer"></span><span class="t3 num util-hdr-meta">${hdrHtml}</span></div>
     <div class="card-b">
+      <div class="t3 num util-sub" style="margin-bottom:10px;font-size:12.5px">${subHtml}</div>
       <div class="util-wrap">
-        <div class="util-pie" aria-label="Internal DeepSeek utility usage breakdown">
-          <svg viewBox="0 0 140 140" role="img"><circle cx="${cx}" cy="${cy}" r="${r}" fill="none" stroke="var(--surf2)" stroke-width="20"/>${slices}</svg>
-          <div class="util-pie-c"><b>${esc(centerTop)}</b><span>${esc(centerSub)}</span></div>
-        </div>
-        <div class="util-tbl-wrap">
+        <div class="util-pie" aria-label="DeepSeek usage breakdown">${pieHtml}</div>
+        <div class="util-tbl-wrap tbl-scroll">
           <table class="or-tbl">
-            <thead><tr><th>Area</th><th class="num">Calls</th><th class="num">In / Cache / Out</th><th class="num">Est. Cost</th><th class="num">Share</th></tr></thead>
-            <tbody>${rows}</tbody>
+            <thead><tr><th>Area</th><th class="num">Share</th><th class="num">Input</th><th class="num">Cache Read</th><th class="num">Cache Hit</th><th class="num">Output</th><th class="num">Calls</th></tr></thead>
+            <tbody>${rowsHtml}</tbody>
+            <tfoot>${footHtml}</tfoot>
           </table>
-          ${histNote ? `<div class="t3" style="margin-top:6px;font-size:12px">${esc(histNote.slice(3))}</div>` : ''}
+          <div class="t3 util-hist" style="margin-top:6px;font-size:12px${histHtml ? '' : ';display:none'}">${histHtml}</div>
         </div>
       </div>
     </div>
@@ -4160,26 +4211,50 @@ function renderOpenRouterUsage(or) {
   if (or && typeof or.key_usage_daily_usd === 'number' && or.key_usage_daily_usd > 0) metaBits.push(`direct ${fmtTinyUsd(or.key_usage_daily_usd)}`);
   if (or && typeof or.credits_remaining_usd === 'number') metaBits.push(`credits ${fmtTinyUsd(or.credits_remaining_usd)} left`);
   if (or && or.snapshot_at) metaBits.push(`polled ${agoWords(or.snapshot_at)}`);
-  const metaHtml = metaBits.length ? `<div class="t3 num" style="margin-bottom:8px;font-size:12.5px">${esc(metaBits.join(' · '))}</div>` : '';
+  const metaText = metaBits.length ? esc(metaBits.join(' · ')) : '';
   if (!models.length) {
+    HTML_CACHE._orSig = null;
+    const metaHtml = metaText ? `<div class="t3 num" style="margin-bottom:8px;font-size:12.5px">${metaText}</div>` : '';
     put('budgetOpenRouterCard', `<div class="card"><div class="card-h"><div class="card-t">OpenRouter models (24 h)</div></div><div class="card-b">${metaHtml}<div class="t3">No metered OpenRouter model calls recorded in the last 24 h yet.</div></div></div>`);
     return;
   }
-  const rows = models.map(m => {
+  const rowsHtml = models.map(m => {
     const srcTag = (m.sources && m.sources.length) ? ` <span class="t3" style="font-size:11.5px">${esc(m.sources.join('+'))}</span>` : '';
     const hit = m.cache_hit_pct != null ? `${Number(m.cache_hit_pct).toFixed(0)}%` : '–';
-    return `<tr><td><b style="color:var(--tx)">${esc(m.model)}</b>${srcTag}</td><td class="num">${Number(m.calls || 0).toLocaleString()}</td><td class="num">${fmtTok(m.input_tokens || 0)}</td><td class="num">${fmtTok(m.cache_read_tokens || 0)}</td><td class="num">${hit}</td><td class="num">${fmtTok(m.output_tokens || 0)}</td><td class="num"><b>${fmtTinyUsd(m.cost_usd)}</b></td></tr>`;
+    return `<tr><td><b style="color:var(--tx)">${esc(m.model)}</b>${srcTag}</td><td class="num"><b>${fmtTinyUsd(m.cost_usd)}</b></td><td class="num">${fmtTok(m.input_tokens || 0)}</td><td class="num">${fmtTok(m.cache_read_tokens || 0)}</td><td class="num">${hit}</td><td class="num">${fmtTok(m.output_tokens || 0)}</td><td class="num">${Number(m.calls || 0).toLocaleString()}</td></tr>`;
   }).join('');
   const totHit = or.overall_cache_hit_pct != null ? `${Number(or.overall_cache_hit_pct).toFixed(0)}%` : '–';
   const hrsCount = Array.isArray(or.hourly) ? or.hourly.length : 0;
-  put('budgetOpenRouterCard', `<div class="card">
-    <div class="card-h"><div class="card-t">OpenRouter models (24 h)</div><span class="spacer"></span><span class="t3 num">${fmtTinyUsd(or.total_24h_cost_usd)}${hrsCount ? ` · ${hrsCount} active h` : ''}</span></div>
-    <div class="card-b">${metaHtml}
-      <div style="overflow-x:auto">
+  const hdrHtml = `${fmtTinyUsd(or.total_24h_cost_usd)}${hrsCount ? ` · ${hrsCount} active h` : ''}`;
+  const footHtml = `<tr><td>Total (${models.length} model${models.length === 1 ? '' : 's'})</td><td class="num">${fmtTinyUsd(or.total_24h_cost_usd)}</td><td class="num">${fmtTok(or.total_24h_input_tokens || 0)}</td><td class="num">${fmtTok(or.total_24h_cache_read_tokens || 0)}</td><td class="num">${totHit}</td><td class="num">${fmtTok(or.total_24h_output_tokens || 0)}</td><td class="num">${Number(or.total_24h_calls || 0).toLocaleString()}</td></tr>`;
+  const sig = [hdrHtml, metaText, rowsHtml, footHtml].join('\0');
+  const live = el.querySelector('.or-card-live');
+  if (live && HTML_CACHE._orSig === sig) return;
+  HTML_CACHE._orSig = sig;
+  if (live) {
+    const sc = live.querySelector('.tbl-scroll');
+    const sl = sc ? sc.scrollLeft : 0;
+    patchSlot(live, '.or-hdr-meta', hdrHtml);
+    const mn = live.querySelector('.or-meta');
+    if (mn) {
+      if (mn.innerHTML !== metaText) mn.innerHTML = metaText;
+      mn.style.display = metaText ? '' : 'none';
+    }
+    patchSlot(live, 'tbody', rowsHtml);
+    patchSlot(live, 'tfoot', footHtml);
+    if (sc && sl > 0 && sc.scrollLeft !== sl) sc.scrollLeft = sl;
+    HTML_CACHE.budgetOpenRouterCard = null;
+    return;
+  }
+  putKeepScroll('budgetOpenRouterCard', `<div class="card or-card-live">
+    <div class="card-h"><div class="card-t">OpenRouter models (24 h)</div><span class="spacer"></span><span class="t3 num or-hdr-meta">${hdrHtml}</span></div>
+    <div class="card-b">
+      <div class="t3 num or-meta" style="margin-bottom:8px;font-size:12.5px${metaText ? '' : ';display:none'}">${metaText}</div>
+      <div class="tbl-scroll" style="overflow-x:auto">
         <table class="or-tbl">
-          <thead><tr><th>Model</th><th class="num">Calls</th><th class="num">Input</th><th class="num">Cache Read</th><th class="num">Cache Hit</th><th class="num">Output</th><th class="num">24 h Cost</th></tr></thead>
-          <tbody>${rows}</tbody>
-          <tfoot><tr><td>Total (${models.length} model${models.length === 1 ? '' : 's'})</td><td class="num">${Number(or.total_24h_calls || 0).toLocaleString()}</td><td class="num">${fmtTok(or.total_24h_input_tokens || 0)}</td><td class="num">${fmtTok(or.total_24h_cache_read_tokens || 0)}</td><td class="num">${totHit}</td><td class="num">${fmtTok(or.total_24h_output_tokens || 0)}</td><td class="num">${fmtTinyUsd(or.total_24h_cost_usd)}</td></tr></tfoot>
+          <thead><tr><th>Model</th><th class="num">24 h Cost</th><th class="num">Input</th><th class="num">Cache Read</th><th class="num">Cache Hit</th><th class="num">Output</th><th class="num">Calls</th></tr></thead>
+          <tbody>${rowsHtml}</tbody>
+          <tfoot>${footHtml}</tfoot>
         </table>
       </div>
     </div>

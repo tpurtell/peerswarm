@@ -1366,6 +1366,7 @@ pub fn utility_area_label(area: &str) -> &'static str {
         "screen_check" => "Screen Checks",
         "questions" => "Quick Questions",
         "followups" => "Dep Follow-ups",
+        "ocr_fallback" => "OCR Fallback",
         "ocr_review" => "OCR Reviews",
         _ => "Other",
     }
@@ -1404,17 +1405,18 @@ pub fn extract_chat_usage_from_value(outer: &serde_json::Value) -> ChatCallUsage
             .or_else(|| u.get("prompt_tokens_details").and_then(|d| d.get("cache_write_tokens")))
     }));
     let input_tokens = raw_prompt.saturating_sub(raw_cached);
-    let cost_usd = usage
+    let direct_cost = usage
+        .and_then(|u| u.get("cost"))
+        .and_then(|c| c.as_f64())
+        .filter(|c| c.is_finite() && *c > 0.0 && *c <= 1000.0);
+    let upstream_cost = usage
         .and_then(|u| {
-            u.get("cost")
+            u.get("cost_details")
+                .and_then(|d| d.get("upstream_inference_cost"))
                 .and_then(|c| c.as_f64())
-                .or_else(|| {
-                    u.get("cost_details")
-                        .and_then(|d| d.get("upstream_inference_cost"))
-                        .and_then(|c| c.as_f64())
-                })
         })
-        .filter(|c| c.is_finite() && *c >= 0.0 && *c <= 1000.0);
+        .filter(|c| c.is_finite() && *c > 0.0 && *c <= 1000.0);
+    let cost_usd = direct_cost.or(upstream_cost);
     let generation_id = outer
         .get("id")
         .and_then(|v| v.as_str())
