@@ -747,6 +747,13 @@ fn judge(
     if entry.feed != "issues" || entry.kind != "pr" || entry.state.as_deref() != Some("closed") {
         return Ok(Verdict::Drop);
     }
+    // Exact receipts take precedence, including retired/consumed receipts.
+    // Legacy landing evidence cannot re-acknowledge an exact operation.
+    if conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM gh_pr_receipts WHERE repo=?1 COLLATE NOCASE AND number=?2)",
+        params![entry.repo, entry.number], |r| r.get::<_, bool>(0))? {
+        return Ok(Verdict::Drop);
+    }
     // `closed_at` equalled `updated_at` when the observation of this revision was saved.
     let closed_at = &entry.updated_at;
     if !landing_times(&entry.created_at, &observation.merged_at, closed_at, &entry.updated_at) {

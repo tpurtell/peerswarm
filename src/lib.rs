@@ -13,6 +13,7 @@ pub mod db;
 pub mod gc;
 pub mod github;
 pub mod github_intake;
+mod github_pr_proof;
 pub mod jobs;
 pub mod mail;
 pub mod merge;
@@ -2641,6 +2642,49 @@ pub fn run(cli: Cli) -> Result<i32> {
                             rep.milestones_imported, rep.issues_imported, rep.prs_imported
                         );
                     }
+                }
+                GhCmd::RecordPrOperation { repo, number, item, merge, receipt_file } => {
+                    if item.is_none() && merge.is_none() && receipt_file.is_none() {
+                        anyhow::bail!("provide --item, --merge or --receipt-file");
+                    }
+                    // An explicit local association and causal operation proof
+                    // are independent. A link conflict cannot suppress a valid
+                    // receipt, and an invalid receipt cannot undo a saved link.
+                    let parsed=receipt_file.map(|path|github_intake::read_receipt_file(&path));
+                    let link_result=(item.is_some()||merge.is_some()).then(|| {
+                        let expected=parsed.as_ref().and_then(|r|r.as_ref().ok()).map(|r|&r.expected);
+                        github_intake::record_pr_link_parts(&conn,&ws.config.github,&repo,number,item,merge,expected)
+                    });
+                    let receipt_result=parsed.map(|r|r.and_then(|receipt|github_intake::record_pr_receipt(&conn,&ws.config.github,&repo,number,&receipt)));
+                    let part_status=|part:&Option<Result<()>>| match part {None=>"not_requested",Some(Ok(()))=>"saved",Some(Err(_))=>"failed"};
+                    let part_error=|part:&Option<Result<()>>|part.as_ref().and_then(|r|r.as_ref().err()).map(ToString::to_string);
+                    let (merge_link_status,item_link_status,merge_link_error,item_link_error,link_error)=match &link_result {
+                        None=>("not_requested","not_requested",None,None,None),
+                        Some(Ok(parts))=>(part_status(&parts.merge),if parts.item_skipped.is_some(){"skipped"}else{part_status(&parts.item)},
+                            part_error(&parts.merge),parts.item_skipped.map(str::to_owned).or_else(||part_error(&parts.item)),
+                            part_error(&parts.merge).or_else(||part_error(&parts.item))),
+                        Some(Err(e))=>(if merge.is_some(){"failed"}else{"not_requested"},if item.is_some(){"failed"}else{"not_requested"},
+                            merge.map(|_|e.to_string()),item.map(|_|e.to_string()),Some(e.to_string())),
+                    };
+                    let link_status=if link_error.is_some(){"failed"}else if merge_link_status=="saved"||item_link_status=="saved"{"saved"}else{"not_requested"};
+                    let receipt_status=match &receipt_result {
+                        None=>"not_requested",Some(Ok(github_intake::ReceiptStatus::Pending))=>"pending",
+                        Some(Ok(github_intake::ReceiptStatus::Applied))=>"applied",
+                        Some(Ok(github_intake::ReceiptStatus::Retired))=>"retired",Some(Err(_))=>"failed",
+                    };
+                    let receipt_error=receipt_result.as_ref().and_then(|r|r.as_ref().err()).map(ToString::to_string);
+                    if json_mode {
+                        println!("{}",serde_json::json!({"repo":repo,"number":number,"link_status":link_status,
+                            "merge_link_status":merge_link_status,"item_link_status":item_link_status,
+                            "merge_link_error":merge_link_error,"item_link_error":item_link_error,
+                            "receipt_status":receipt_status,"link_error":link_error,"receipt_error":receipt_error,
+                            "receipt_recorded":matches!(receipt_status,"pending"|"applied")}));
+                    } else {
+                        println!("Local PR evidence {repo} #{number}: merge link {merge_link_status}; item link {item_link_status}; receipt {receipt_status}");
+                        if let Some(e)=link_error {eprintln!("link: {e}");}
+                        if let Some(e)=receipt_error {eprintln!("receipt: {e}");}
+                    }
+                    if link_status=="failed" || matches!(receipt_status,"failed"|"retired") {return Ok(1);}
                 }
                 GhCmd::PrCreate {
                     item,

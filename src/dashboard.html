@@ -5766,7 +5766,7 @@ async function ghFetchThread(row, offset) { // -> { thread, entries (oldest firs
   const r = await api(`/api/github-intake/thread?repo=${encodeURIComponent(row.repo)}&number=${encodeURIComponent(row.number)}&limit=100&offset=${offset || 0}`); if (!r.ok) throw ghHttp(r);
   const d = await r.json();
   return { thread: d.thread || {}, entries: (d.entries || []).slice().reverse(), through: d.through, more: !!d.more,
-    workItem: d.work_item && typeof d.work_item === 'object' && d.work_item.id != null ? d.work_item : null, canCreate: d.can_create_work_item === true };
+    workItem: d.work_item && typeof d.work_item === 'object' && d.work_item.id != null ? d.work_item : null, canCreate: d.can_create_work_item === true, canLink: d.can_link_work_item === true || (d.can_link_work_item == null && d.can_create_work_item === true), workCandidates: Array.isArray(d.work_item_candidates) ? d.work_item_candidates : [] };
 }
 function ghPostSeen(row, through) { // "seen up to what was shown": never anything that arrived after it was fetched
   return row.entry_id != null ? operatorPost('/api/operator/github-intake/read', { id: row.entry_id, revision: through }, { quiet: true })
@@ -5788,7 +5788,7 @@ function ghRowHtml(t) {
       <div class="meta nowrap">${t.unread ? '<i title="New activity" style="width:8px;height:8px;border-radius:50%;background:var(--accent);flex:none"></i>' : ''}${tag(ghWhere(t))}<span class="mono clamp1" style="min-width:0">${esc(t.repo || '')}</span><span class="spacer"></span><span style="flex:none">${ago(t.latest_at)}</span></div>
       <div class="t1 clamp2" style="font-size:15px">${esc(ghTitle(t))}</div>
       ${t.preview ? `<div class="t2 clamp2">${esc(t.preview)}</div>` : ''}
-      <div class="meta">${who}${th ? `<span>${Number(t.entry_count) || 0} ${t.entry_count === 1 ? 'entry' : 'entries'}</span>` : ''}${t.state ? tag(t.state) : th ? tag('state unknown') : ''}${ghProposal(t.proposal)}${t.work_item_id != null && cap('github.intake.work_items') ? tag('item #' + (Number(t.work_item_id) || 0)) : ''}</div></div>${CHEV}</div>`;
+      <div class="meta">${who}${th ? `<span>${Number(t.entry_count) || 0} ${t.entry_count === 1 ? 'entry' : 'entries'}</span>` : ''}${t.state ? tag(t.state) : th ? tag('state unknown') : ''}${ghProposal(t.proposal)}${cap('github.intake.work_items') ? t.work_item_conflict ? tag('choose work item') : t.work_item_id != null ? tag('item #' + (Number(t.work_item_id) || 0)) : '' : ''}</div></div>${CHEV}</div>`;
 }
 // What the list is showing, in words that claim no more than the filter does: a role filter means "someone with that
 // role has activity here", not "started by".
@@ -6078,13 +6078,13 @@ function ghWiClean(s) { // GitHub's title as it is shown here and copied on requ
   return String(s || '').replace(/[\u200e\u200f\u061c\u202a-\u202e\u2066-\u2069]/g, '').replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]+/g, ' ').trim();
 }
 function ghWiPeers() { return (SNAP.peers || []).map(p => p.id).filter(id => typeof id === 'string' && id); }
-function ghWiItems(w) { // the swarm's own items, for "Link existing": those still in work first, then the newest
+function ghWiItems(w, d) { // the swarm's own items, for "Link existing": those still in work first, then the newest
   const q = String(w.q || '').trim().toLowerCase().replace(/^#/, ''), live = (x) => x.status !== 'done' && x.status !== 'closed' && x.status !== 'cancelled';
-  return (SNAP.items || []).filter(x => !q || String(x.id) === q || String(x.id).startsWith(q) && /^\d+$/.test(q) || String(x.title || '').toLowerCase().includes(q))
+  return (d && d.thread.work_item_conflict ? d.workCandidates || [] : SNAP.items || []).filter(x => !q || String(x.id) === q || String(x.id).startsWith(q) && /^\d+$/.test(q) || String(x.title || '').toLowerCase().includes(q))
     .sort((a, b) => (live(b) - live(a)) || (Number(b.id) - Number(a.id)));
 }
-function ghWiCandidates(w) {
-  const all = ghWiItems(w), shown = all.slice(0, 8);
+function ghWiCandidates(w, d) {
+  const all = ghWiItems(w, d), shown = all.slice(0, 8);
   if (!shown.length) return `<div class="empty">${(SNAP.items || []).length ? 'No work item matches that.' : 'There are no work items yet.'}</div>`;
   return shown.map(x => `<button class="ghwi-row" data-act="gh-wi" data-k="pick" data-id="${esc(x.id)}"><span class="mono">#${esc(x.id)}</span><span class="clamp2" style="flex:1;min-width:0">${esc(x.title || '')}</span>${stPill('item', x.status)}</button>`).join('')
     + (all.length > shown.length ? `<div class="t3" style="padding:8px 12px">${all.length - shown.length} more. Type a number or part of a title to narrow the list.</div>` : '');
@@ -6105,6 +6105,7 @@ function ghWorkItemHtml(d) {
   const note = w.note ? `<div class="t2" role="status">${esc(w.note)}</div>` : '';
   const err = w.err ? `<div class="banner crit" style="border-radius:10px" role="alert">${esc(w.err)}</div>` : '';
   const u = w.unsure;
+  const draft = w.conflictDraft ? `<div class="ghwi-src"><span class="t3">Earlier draft (not saved)</span><div class="t2" style="white-space:pre-wrap">${esc(w.conflictDraft.title + (w.conflictDraft.body ? '\n\n' + w.conflictDraft.body : ''))}</div><div class="ghf-r"><button class="btn sm" data-act="copy" data-text="${esc(w.conflictDraft.title + '\n\n' + w.conflictDraft.body)}">Copy draft</button><button class="btn sm" data-act="gh-wi" data-k="discard-draft">Discard draft</button></div></div>` : '';
   // Save is one button with three faces: at rest; out (saving, or reading the thread again), when nothing can be pressed;
   // and waiting for a read of the thread, when the only thing offered is that read.
   const saveBtn = (label) => w.busy ? `<button class="btn primary" data-act="gh-wi" data-k="save" disabled>${w.phase === 'reading' ? 'Reading the thread…' : w.phase === 'checking' ? 'Checking…' : 'Saving…'}</button>`
@@ -6117,7 +6118,7 @@ function ghWorkItemHtml(d) {
         <button class="btn sm" data-act="copy" data-text="${esc(w.title.trim() + (w.body.trim() ? '\n\n' + w.body.trim() : ''))}">Copy the title and notes</button>`}</div>`;
   if (it) return `<section class="card ghwi" data-wi-state="item"><div class="meta"><span>Work item</span>${tag('item #' + it.id)}${it.status ? stPill('item', it.status) : ''}${it.priority ? tag(it.priority) : ''}${it.owner_peer ? pn(it.owner_peer) : ''}</div>
       <div class="t1">${esc(it.title || '')}</div>${note}${u ? '<div class="t3" role="status">Comparing it with what you entered…</div>' : ''}
-      ${w.kept ? `${entered()}<div class="ghf-r"><button class="btn sm" data-act="gh-wi" data-k="discard">Discard what I entered</button></div>` : ''}
+      ${w.kept ? `${entered()}<div class="ghf-r"><button class="btn sm" data-act="gh-wi" data-k="discard">Discard what I entered</button></div>` : ''}${draft}
       <div class="ghf-r"><button class="btn sm" data-act="gh-wi" data-k="open">Open work item #${esc(it.id)}</button></div></section>`;
   if (u) { // a save whose result is not known. Nothing can be saved again until a read of the thread has worked.
     const why = `It is not known whether this was saved: ${esc(u.why)}.`;
@@ -6129,8 +6130,12 @@ function ghWorkItemHtml(d) {
       ${u.state === 'none' ? '<div class="t3">The first save may still go through. If you save again and it does, the thread keeps whichever reached the server first: it never gets two work items.</div>' : ''}
       <div class="ghf-r"><button class="btn${u.state === 'none' ? '' : ' primary'}" data-act="gh-wi" data-k="check"${w.busy || u.state === 'checking' ? ' disabled' : ''}>${w.busy || u.state === 'checking' ? 'Checking…' : 'Check again'}</button>${u.state === 'none' && !w.busy ? '<button class="btn" data-act="gh-wi" data-k="again">Review and save again</button>' : ''}</div></section>`;
   }
-  if (!d.canCreate) return `<div class="t3" data-wi-state="none">No work item can be made from this yet: only comments are in the cache, not the issue or pull request itself.</div>${note}`;
+  const conflict = t.work_item_conflict ? `<div class="banner" style="border-radius:10px" role="status">This thread has more than one local work item (${(t.work_item_candidates || []).map(id => '#' + Number(id)).join(', ')}). Choose the one it belongs to.</div>` : '';
+  if (!d.canCreate && !d.canLink) return `<div class="t3" data-wi-state="none">No work item can be made from this yet: only comments are in the cache, not the issue or pull request itself.</div>${note}`;
   const sel = (k, label, opts) => `<label class="ghwi-f"><span class="t3">${label}</span><select class="ghsel" data-wi="${k}">${opts.map(([v, l]) => `<option value="${esc(v)}"${w[k] === v ? ' selected' : ''}>${esc(l)}</option>`).join('')}</select></label>`;
+  if (!d.canCreate && w.mode === 'create') {
+    return `<section class="card ghwi" data-wi-state="conflict-draft">${conflict}${entered()}${err}${note}<div class="ghf-r"><button class="btn sm" data-act="gh-wi" data-k="link">Choose an item</button></div></section>`;
+  }
   if (w.mode === 'create' && w.step === 'review') {
     const title = w.title.trim();
     return `<section class="card ghwi" data-wi-state="create-review"><div class="t1">Check before saving</div>
@@ -6150,36 +6155,37 @@ function ghWorkItemHtml(d) {
       <div class="ghf-r"><button class="btn primary" data-act="gh-wi" data-k="review">Review</button><button class="btn" data-act="gh-wi" data-k="cancel">Cancel</button></div></section>`;
   }
   if (w.mode === 'link' && w.step === 'review') {
-    const x = (SNAP.items || []).find(y => String(y.id) === String(w.item));
-    return `<section class="card ghwi" data-wi-state="link-review"><div class="t1">Check before linking</div>
+    const x = (d.thread.work_item_conflict ? d.workCandidates || [] : SNAP.items || []).find(y => String(y.id) === String(w.item));
+    return `<section class="card ghwi" data-wi-state="link-review">${conflict}${draft}<div class="t1">Check before linking</div>
       <dl class="ghwi-dl"><dt>Thread</dt><dd>${esc(ghWhere(t))} · ${esc(t.repo || '')}</dd><dt>Work item</dt><dd>${x ? `<span class="mono">#${esc(x.id)}</span> ${esc(x.title || '')} ${stPill('item', x.status)}` : `<span class="mono">#${esc(w.item)}</span>`}</dd></dl>
       <div class="t3">Linking records that this thread belongs to that work item. The item’s own text is not changed, and nothing is sent to GitHub.</div>${w.again ? '<div class="banner" style="border-radius:10px">An earlier save of this may still go through. If it does, the thread keeps whichever reaches the server first.</div>' : ''}${err}
       <div class="ghf-r">${saveBtn('Link to item #' + esc(w.item))}<button class="btn" data-act="gh-wi" data-k="back"${w.busy ? ' disabled' : ''}>Back</button></div></section>`;
   }
-  if (w.mode === 'link') return `<section class="card ghwi" data-wi-state="link"><div class="t1">Link ${esc(ghShort(t))} to a work item</div>
+  if (w.mode === 'link') return `<section class="card ghwi" data-wi-state="link">${conflict}${draft}<div class="t1">Link ${esc(ghShort(t))} to a work item</div>
       <label class="ghwi-f"><span class="t3">Find a work item by its number or title</span><input class="field" data-wi="q" type="search" autocomplete="off" autocapitalize="off" spellcheck="false" enterkeyhint="search" value="${esc(w.q)}" placeholder="Number or title"></label>
-      <div class="list ghwi-list" id="ghWiList">${ghWiCandidates(w)}</div>
+      <div class="list ghwi-list" id="ghWiList">${ghWiCandidates(w, d)}</div>
       <div class="t3">These are the swarm’s own item numbers. A GitHub number is not an item number.</div>${err}
       <div class="ghf-r"><button class="btn" data-act="gh-wi" data-k="cancel">Cancel</button></div></section>`;
-  return `<section class="ghwi plain" data-wi-state="offer"><div class="ghf-r"><button class="btn sm" data-act="gh-wi" data-k="create">Create work item</button><button class="btn sm" data-act="gh-wi" data-k="link">Link existing</button></div>${err}${note}
+  return `<section class="ghwi plain" data-wi-state="offer">${conflict}${draft}<div class="ghf-r">${d.canCreate ? '<button class="btn sm" data-act="gh-wi" data-k="create">Create work item</button>' : ''}${d.canLink ? '<button class="btn sm" data-act="gh-wi" data-k="link">Link existing</button>' : ''}</div>${err}${note}
     <div class="t3">A local work item for this thread. Nothing is sent to GitHub, and nothing is made until you have checked it and saved.</div></section>`;
 }
 function ghWiAct(k, id) {
   const doc = DOC, d = doc && doc.gh === 'thread' ? doc.ghData : null; if (!d || !docLive(doc) || !ghWiOn(d)) return;
   const w = ghWi(d);
+  if (k === 'discard-draft') { w.conflictDraft = null; ghRepaint(doc, d); return; }
   if (k === 'open') { if (d.workItem) openRef('item', d.workItem.id); return; }
   if (k === 'discard') { if (!w.kept) return; Object.assign(w, { title: '', body: '', q: '', item: null, kept: false, mode: '', step: 'edit', note: '' }); ghRepaint(doc, d); return; }
   if (k === 'check') { ghWiRecheck(d.thread); return; }
   if (k === 'reread') { ghWiReread(d.thread); return; }
-  if (w.busy || d.workItem || !d.canCreate) return;        // one save at a time; nothing more to make or link once there is an item
+  if (w.busy || d.workItem || (!d.canCreate && !d.canLink)) return;        // one save at a time; nothing more to make or link once there is an item
   if (w.unsure && !(k === 'again' && w.unsure.state === 'none')) return;   // not known whether the last save went through: only a check, until one has worked and found nothing
   let focus = '';
   if (k === 'again') { Object.assign(w, { unsure: null, again: true, step: 'review', err: '' }); ghRepaint(doc, d); const b = $('modalView').querySelector('.ghwi [data-k="save"]'); if (b) b.focus({ preventScroll: true }); return; }
-  if (k === 'create' || k === 'link') { Object.assign(w, { mode: k, step: 'edit', err: '', note: '' }); focus = k === 'create' ? '[data-wi="title"]' : '[data-wi="q"]'; }
+  if (k === 'create' || k === 'link') { if (k === 'create' ? !d.canCreate : !d.canLink) return; if (k === 'link' && w.mode === 'create' && !d.canCreate && (w.title || w.body)) w.conflictDraft = { title: w.title, body: w.body }; Object.assign(w, { mode: k, step: 'edit', err: '', note: '' }); focus = k === 'create' ? '[data-wi="title"]' : '[data-wi="q"]'; }
   else if (k === 'cancel') Object.assign(w, { mode: '', step: 'edit', err: '' });           // what was typed is kept for the next time
   else if (k === 'use-title') { if (w.mode !== 'create' || w.step !== 'edit' || d.thread.kind === 'thread') return; w.title = [...ghWiClean(d.thread.title)].slice(0, 240).join(''); focus = '[data-wi="title"]'; }
   else if (k === 'review') { if (w.mode !== 'create' || w.step !== 'edit') return; w.err = ghWiCheck(w); if (w.err) focus = '[data-wi="title"]'; else { w.step = 'review'; focus = '[data-k="save"]'; } }
-  else if (k === 'pick') { if (w.mode !== 'link' || w.step !== 'edit') return; const x = (SNAP.items || []).find(y => String(y.id) === String(id)); if (!x) return; Object.assign(w, { item: x.id, step: 'review', err: '' }); focus = '[data-k="save"]'; }
+  else if (k === 'pick') { if (w.mode !== 'link' || w.step !== 'edit') return; const x = (d.thread.work_item_conflict ? d.workCandidates || [] : SNAP.items || []).find(y => String(y.id) === String(id)); if (!x) return; Object.assign(w, { item: x.id, step: 'review', err: '' }); focus = '[data-k="save"]'; }
   else if (k === 'back') { if (w.step !== 'review') return; Object.assign(w, { step: 'edit', err: '' }); focus = w.mode === 'create' ? '[data-wi="title"]' : '[data-wi="q"]'; }
   else if (k === 'save') { ghWiSave(doc, d); return; }
   else return;
@@ -6195,7 +6201,7 @@ function ghWiPaint(key) { // drawn where the thread is on screen; when it is not
   if (doc) ghRepaint(doc, doc.ghData);
 }
 function ghWiGot(row, it) { // the thread has this item: on its row, and on whichever sheet shows it
-  row.work_item_id = it.id;
+  row.work_item_id = it.id; row.work_item_conflict = false; row.work_item_candidates = [];
   const doc = ghWiShown(row.key); if (doc) doc.ghData.workItem = it;
   if (ghTabOn()) put('inboundBox', ghListHtml());
 }
@@ -6207,7 +6213,7 @@ function ghWiRead(row, d) { // called by every read of a thread that worked, bef
 }
 async function ghWiSave(doc, d) {
   const w = ghWi(d), t = d.thread, key = t.key;
-  if (w.busy || w.unsure || w.needRead || w.step !== 'review' || d.workItem || !d.canCreate) return;
+  if (w.busy || w.unsure || w.needRead || w.step !== 'review' || d.workItem || (w.mode === 'create' ? !d.canCreate : !d.canLink)) return;
   if (d.through == null) { Object.assign(w, { err: 'This thread’s place in its history was not read, so there is nothing to save against. What you entered is kept.', needRead: true, changed: false }); ghWiPaint(key); return; }
   if (w.mode === 'create') { const bad = ghWiCheck(w); if (bad) { Object.assign(w, { err: bad, step: 'edit' }); ghWiPaint(key); return; } }
   else if (w.mode !== 'link' || !(Number(w.item) > 0)) return;
@@ -6321,7 +6327,7 @@ const ghWiInput = (e) => { // the work-item form: what is typed or chosen is kep
   const w = ghWi(d), k = el.dataset.wi;
   if (w.busy || w.unsure || !['title', 'body', 'kind', 'priority', 'owner', 'q'].includes(k) || w[k] === String(el.value)) return;
   w[k] = String(el.value);
-  if (k === 'q') { const box = $('ghWiList'); if (box) box.innerHTML = ghWiCandidates(w); }
+  if (k === 'q') { const box = $('ghWiList'); if (box) box.innerHTML = ghWiCandidates(w, d); }
 };
 document.addEventListener('input', ghWiInput); document.addEventListener('change', ghWiInput);
 function ghRepaint(doc, d, bars) { // bars: only the two control bars change, so the text being read is left alone
@@ -6354,7 +6360,7 @@ async function ghThreadLoad(doc, row, have) { // have: an answer for this thread
   if (!got) { Object.assign(d, { partial: false, failed: `This could not be loaded (${err}). It was not marked as read.` }); ghRepaint(doc, d); return null; }
   const unread = !!row.unread;
   Object.assign(row, got.thread, { key: row.key });         // the row in the list is this same object
-  Object.assign(d, { entries: got.entries, through: got.through, more: got.more, partial: false, failed: '', workItem: got.workItem || null, canCreate: got.canCreate === true });
+  Object.assign(d, { entries: got.entries, through: got.through, more: got.more, partial: false, failed: '', workItem: got.workItem || null, canCreate: got.canCreate === true, canLink: got.canLink === true, workCandidates: got.workCandidates || [] });
   ghWiRead(row, d);                                         // a work-item save that was waiting for a read of this thread: this is that read, made before its form is drawn
   d.fresh = new Set(d.entries.filter(x => x.entry && x.entry.unread).map(x => x.entry.id));
   d.seen = d.fresh.size || unread || row.unread ? '' : 'none';
