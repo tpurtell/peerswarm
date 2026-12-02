@@ -484,7 +484,8 @@ mod tests {
         assert_eq!(seen, [("created", "info"), ("merged", "good"), ("blocked", "hold"), ("rejected", "crit"), ("closed", "good"), ("done", "good"), ("cancelled", "neutral")]);
         assert_eq!(row(&rows, "item:1").peer.as_deref(), Some("codex"), "who created it");
         assert_eq!(row(&rows, "merge:7").title, "Change 7");
-        assert!(rows.iter().all(|c| c.detail.is_empty()), "the list loads nothing that only a prompt needs");
+        assert!(rows.iter().filter(|c| c.kind != "merge").all(|c| c.detail.is_empty()),
+            "the list runs no extra query for what only a prompt needs (a merge's comes with its own row)");
         let m = lookup(&conn, "milestone:1").unwrap().unwrap();
         assert!(m.detail.contains("Items done in it: 1") && m.detail.contains("Triage tests"), "asked for by key, it does");
         assert!(lookup(&conn, "item:2").unwrap().unwrap().detail.contains("Description: Why it exists"));
