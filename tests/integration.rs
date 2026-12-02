@@ -32768,8 +32768,16 @@ fn test_tmux_review497_stop_split_legacy_adoption_item145() {
         tmux_guard.track_session(s);
     }
 
+    // Use only a test-private home and empty noninteractive Bash startup file.
+    // Keep the supported three-word launcher representation for the pure parser.
+    let mock_home = root.join("mock-home");
+    std::fs::create_dir(&mock_home).unwrap();
+    let mock_profile = mock_home.join("empty-bash-env");
+    std::fs::write(&mock_profile, "").unwrap();
     let run_raw = |args: &[&str]| {
         Command::new("tmux")
+            .env("HOME", &mock_home)
+            .env("BASH_ENV", &mock_profile)
             .env_remove("TMUX")
             .env_remove("TMUX_TMPDIR")
             .arg("-S")
@@ -32778,6 +32786,9 @@ fn test_tmux_review497_stop_split_legacy_adoption_item145() {
             .output()
             .unwrap()
     };
+
+    assert!(run_raw(&["set-environment", "-g", "HOME", mock_home.to_str().unwrap()]).status.success());
+    assert!(run_raw(&["set-environment", "-g", "BASH_ENV", mock_profile.to_str().unwrap()]).status.success());
 
     let fake_cli = root.join("fake-peer.sh");
     std::fs::write(
@@ -32959,7 +32970,7 @@ yolo = true
     //      exported (e.g. an inherited child tool) MUST STILL BE REJECTED because executable does not match!
     let root_q = tmux::shell_quote(&ws.repo_root.display().to_string());
     let env_only_cmd = format!(
-        "bash --noprofile --norc -c {}",
+        "bash -c {}",
         tmux::shell_quote(&format!("export PEERSWARM_ROOT={root_q}; export PEERSWARM_PEER=codex; exec sleep 60"))
     );
     let env_only_out = run_raw(&["new-session", "-d", "-P", "-F", "#{pane_id}:#{pane_pid}", "-s", &codex_sess, &env_only_cmd]);
@@ -32980,7 +32991,7 @@ yolo = true
     //     `launch_peers` skips relaunch AND adopts/tags it so closing it later never lets a remaining shell be hijacked!
     let exe_q = tmux::shell_quote(&fake_cli.display().to_string());
     let legacy_cmd = format!(
-        "bash --noprofile --norc -c {}",
+        "bash -c {}",
         tmux::shell_quote(&format!("export PEERSWARM_ROOT={root_q}; export PEERSWARM_PEER=codex; exec {exe_q}"))
     );
     let leg_out = run_raw(&["new-session", "-d", "-P", "-F", "#{window_id}:#{pane_id}:#{pane_pid}", "-s", &codex_sess, &legacy_cmd]);
@@ -33070,7 +33081,7 @@ yolo = true
         std::fs::set_permissions(&fake_serve_script, std::fs::Permissions::from_mode(0o755)).unwrap();
     }
     let fake_dash_cmd = format!(
-        "bash --noprofile --norc -c {}",
+        "bash -c {}",
         tmux::shell_quote(&format!(
             "export PEERSWARM_ROOT={root_q}; exec {} serve --bind 127.0.0.1 --port 18947",
             tmux::shell_quote(&fake_serve_script.display().to_string())
@@ -33169,7 +33180,7 @@ yolo = true
     let sp_inner = format!(
         "export PEERSWARM_ROOT={sp_root_q}; export PEERSWARM_PEER=codex; exec {sp_exe_q}"
     );
-    let sp_outer = format!("bash --noprofile --norc -c {}", tmux::shell_quote(&sp_inner));
+    let sp_outer = format!("bash -c {}", tmux::shell_quote(&sp_inner));
     assert!(run_raw(&["set-option", "-g", "remain-on-exit", "on"]).status.success());
     let sp_out = run_raw(&["new-session", "-d", "-P", "-F", "#{window_id}:#{pane_id}", "-s", &spaced_sess, &sp_outer]);
     assert!(sp_out.status.success());
@@ -33195,7 +33206,7 @@ yolo = true
 
 /// Ordinary overlap workflow (#145 + #144 + #149) using isolated fake peers.
 #[test]
-fn test_tmux_exact_overlap_catchup_timer_and_codex_alt_arrows_item145() {
+fn test_tmux_ordinary_catchup_timer_and_codex_alt_arrows_item145() {
     let mut peer = nudge_peer("agy", 50, "fixed", &at_bottom(50, &agy_task_screen()), "");
     peer.ws.config.health.auto_nudge_on_mail = true;
     waiting_mail(&peer);
