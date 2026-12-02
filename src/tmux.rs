@@ -1971,6 +1971,30 @@ fn verify_peer_pane_ownership(ws: &Workspace, peer_id: &str, pane: &TmuxPane, ac
     )
 }
 
+/// What the workspace lookup's `NotFound` means for a peer or dashboard target (#145, review #497). That lookup finds only
+/// panes this workspace can prove it owns. If the target (`session`, or `session:window`) still holds a pane
+/// with no ownership tag, outside any managed container, and not declared by another workspace's
+/// `PEERSWARM_ROOT`, the target is occupied by something unverified. Callers that would report the peer
+/// as absent refuse instead. Panes in a managed container, or owned or declared by another workspace,
+/// still count as absent. Returns that pane's id. A tmux error is an `Err`, so callers fail closed.
+fn unverified_target_occupant(ws: &Workspace, target: &str) -> Result<Option<String>> {
+    let (session, window) = match target.split_once(':') {
+        Some((s, w)) => (s, Some(w)),
+        None => (target, None),
+    };
+    let ours = workspace_root_variants(ws);
+    Ok(list_all_panes()?
+        .into_iter()
+        .find(|p| {
+            p.session_name == session
+                && window.is_none_or(|w| p.window_name == w)
+                && p.owner_tag.is_empty()
+                && p.managed_tag.is_empty()
+                && pane_declared_workspace_roots(p).iter().all(|root| ours.contains(root))
+        })
+        .map(|p| p.pane_id))
+}
+
 fn dashboard_pane_has_ownership_proof(ws: &Workspace, pane: &TmuxPane) -> bool {
     let target = ws.dashboard_tmux_target();
     let scoped = scoped_target_tag(ws, &target);
@@ -2063,7 +2087,12 @@ pub fn adopt_legacy_peer_pane(ws: &Workspace, peer_id: &str) -> Result<bool> {
     let scoped = scoped_target_tag(ws, &target);
     let (_sess, win) = ws.tmux_session_for(peer_id);
     match resolve_exact_pane_for_workspace(ws, &target)? {
-        ExactPaneLookup::NotFound => Ok(false),
+        ExactPaneLookup::NotFound => match unverified_target_occupant(ws, &target)? {
+            Some(pane_id) => bail!(
+                "refusing to adopt {peer_id}: pane {pane_id} in tmux target '{target}' has no verified PeerSwarm ownership"
+            ),
+            None => Ok(false),
+        },
         ExactPaneLookup::Ambiguous(msg) => bail!("refusing to adopt {peer_id}: {msg}"),
         ExactPaneLookup::Found(pane) => {
             if pane.owner_tag == scoped && pane.managed_tag == scoped {
@@ -3908,7 +3937,15 @@ pub(crate) fn relaunch_peer_with_active_account_guarded(
             }
             pane
         }
-        ExactPaneLookup::NotFound => return Ok(false),
+        ExactPaneLookup::NotFound => {
+            // Absent only if nothing unverified holds the target. As for an unverified pane
+            // above, the automatic (evidence) path declines and an explicit relaunch refuses.
+            let Some(pane_id) = unverified_target_occupant(ws, &target)? else { return Ok(false) };
+            if evidence.is_some() {
+                return Ok(false);
+            }
+            bail!("refusing to relaunch {peer_id}: pane {pane_id} in tmux target '{target}' has no verified PeerSwarm ownership");
+        }
         ExactPaneLookup::Ambiguous(msg) => {
             if evidence.is_some() {
                 return Ok(false);
@@ -4151,7 +4188,16 @@ pub fn stop_peers(
                 verify_peer_pane_ownership(ws, id, &pane, "stop")?;
                 Some(pane)
             }
-            ExactPaneLookup::NotFound => None,
+            ExactPaneLookup::NotFound => {
+                // Without --kill-session, a stop of a target that something unverified still holds
+                // would report the peer stopped and mark it so. Refuse before any change instead.
+                if !kill_session {
+                    if let Some(pane_id) = unverified_target_occupant(ws, &target)? {
+                        bail!("refusing to stop {id}: pane {pane_id} in tmux target '{target}' has no verified PeerSwarm ownership");
+                    }
+                }
+                None
+            }
             ExactPaneLookup::Ambiguous(msg) => {
                 bail!("refusing to stop {id}: {msg}");
             }
@@ -4182,7 +4228,15 @@ pub fn stop_peers(
                 }
                 Some(pane)
             }
-            ExactPaneLookup::NotFound => None,
+            ExactPaneLookup::NotFound => {
+                // The same as for a peer above.
+                if !kill_session {
+                    if let Some(pane_id) = unverified_target_occupant(ws, &dtarget)? {
+                        bail!("refusing to stop dashboard tmux target '{dtarget}': pane {pane_id} has no verified PeerSwarm dashboard ownership");
+                    }
+                }
+                None
+            }
             ExactPaneLookup::Ambiguous(msg) => {
                 bail!("refusing to stop dashboard tmux target '{dtarget}': {msg}");
             }
