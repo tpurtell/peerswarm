@@ -1213,3 +1213,20 @@ fn automatic_usage_checks_wait_for_control_to_end() {
     check();
     assert_eq!(f.sent(), "/usage\n", "it runs again afterwards");
 }
+
+#[test]
+fn managed_pane_tags_disambiguate_and_fail_closed_when_coord_pane_closes() {
+    let mut f = fx();
+    let pane = f.start("claude", RECORD);
+    let target = f.ws.tmux_target_for("claude");
+    let sess_id = f.tmux(&["display-message", "-p", "-t", &pane.id, "#{session_id}"]);
+    f.tmux(&["set-option", "-p", "-t", &pane.id, "@peerswarm_target", &target]);
+    f.tmux(&["set-option", "-t", &sess_id, "@peerswarm_managed_target", &target]);
+    // Extra selected user window in the managed session still resolves ONLY the tagged coordinator pane.
+    let extra_win = f.tmux(&["new-window", "-P", "-F", "#{window_id}", "-t", &sess_id, "-n", "extra", "sleep 60"]);
+    f.tmux(&["select-window", "-t", &extra_win]);
+    assert_eq!(find_pane(&f.ws, "claude").unwrap().id, pane.id);
+    // Once the tagged coordinator pane closes, the remaining untagged user window must NOT be exposed.
+    f.tmux(&["kill-pane", "-t", &pane.id]);
+    assert_eq!(find_pane(&f.ws, "claude").err().unwrap().code, "no_pane");
+}

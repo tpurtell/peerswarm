@@ -290,33 +290,26 @@ fn internal(what: &'static str) -> AuthError {
     AuthError::new(500, "internal_error", what)
 }
 
-fn is_pane_id(id: &str) -> bool {
-    id.strip_prefix('%').is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
-}
-
-/// The peer's one pane, by exact session and window name. tmux's own name lookup can pick another
-/// peer's pane (item #145), so this lists every pane and compares the names itself. If there is
-/// more than one, it can't tell which is the peer's, so it refuses.
+/// The peer's one pane, resolved by `#145`'s exact session/window/ownership-tag finder.
+/// Never relies on tmux's prefix/active-window fallback, ignores foreign-tagged panes, refuses
+/// untagged user panes left behind in a managed container, and fails closed on ambiguity.
 fn find_pane(ws: &Workspace, peer: &str) -> std::result::Result<LivePane, AuthError> {
-    let (session, window) = ws.tmux_session_for(peer);
-    let out = tmux::tmux_cmd(&["list-panes", "-a", "-F", "#{pane_id}\x1f#{pane_pid}\x1f#{session_name}\x1f#{window_name}"])
-        .map_err(|_| internal("tmux could not be started"))?;
-    let text = String::from_utf8_lossy(&out.stdout);
-    let mut found: Vec<(String, i64)> = Vec::new();
-    for line in text.lines() {
-        let [id, pid, s, w] = line.splitn(4, '\x1f').collect::<Vec<_>>()[..] else { continue };
-        let Ok(pid) = pid.parse::<i64>() else { continue };
-        if is_pane_id(id) && s == session && window.as_deref().is_none_or(|name| name == w) && !found.iter().any(|f| f.0 == id) {
-            found.push((id.to_string(), pid));
+    let target = ws.tmux_target_for(peer);
+    let pane = match tmux::resolve_exact_pane(&target) {
+        Ok(tmux::ExactPaneLookup::Found(pane)) => pane,
+        Ok(tmux::ExactPaneLookup::NotFound) => {
+            return Err(conflict("no_pane", format!("{peer}'s terminal isn't running.")));
         }
-    }
-    let (id, pid) = match found.len() {
-        0 => return Err(conflict("no_pane", format!("{peer}'s terminal isn't running."))),
-        1 => found.remove(0),
-        _ => return Err(conflict("unclear_pane", format!("{peer} has more than one tmux window or pane, so PeerSwarm can't tell which one to show."))),
+        Ok(tmux::ExactPaneLookup::Ambiguous(_)) => {
+            return Err(conflict(
+                "unclear_pane",
+                format!("{peer} has more than one tmux window or pane, so PeerSwarm can't tell which one to show."),
+            ));
+        }
+        Err(_) => return Err(internal("tmux could not be started")),
     };
-    let start_ticks = read_proc_stat(pid).map_or(0, |s| s.start_ticks);
-    Ok(LivePane { id, pid, start_ticks })
+    let start_ticks = read_proc_stat(pane.pid).map_or(0, |s| s.start_ticks);
+    Ok(LivePane { id: pane.pane_id, pid: pane.pid, start_ticks })
 }
 
 struct Look {
@@ -510,7 +503,7 @@ enum Pressed {
 /// One tmux command checks the pane and process, then runs `commands`. Nothing can come between.
 /// `commands` has only fixed words, `send_command`'s names and hex, and a pane ID that `find_pane` checked.
 fn press(pane: &LivePane, commands: &str, in_copy_mode: bool) -> Pressed {
-    if !is_pane_id(&pane.id) || !pane.same_process() {
+    if !tmux::is_tmux_pane_id(&pane.id) || !pane.same_process() {
         return Pressed::Refused("changed");
     }
     let mode = if in_copy_mode {

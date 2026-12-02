@@ -2795,6 +2795,9 @@ pub fn probe_standby_account(
             "/dev/null",
             "new-session",
             "-d",
+            "-P",
+            "-F",
+            "#{pane_id}",
             "-x",
             "90",
             "-y",
@@ -2808,6 +2811,10 @@ pub fn probe_standby_account(
         let stderr = String::from_utf8_lossy(&spawn_out.stderr).trim().to_string();
         anyhow::bail!("failed to spawn standby tmux session: {stderr}");
     }
+    let standby_pane = String::from_utf8_lossy(&spawn_out.stdout).trim().to_string();
+    if !tmux::is_tmux_pane_id(&standby_pane) {
+        anyhow::bail!("standby tmux new-session returned unexpected pane id '{standby_pane}'");
+    }
 
     // 1. Wait for interactive prompt (max 18s).
     let start = std::time::Instant::now();
@@ -2815,7 +2822,7 @@ pub fn probe_standby_account(
     let mut trust_acked = false;
     while start.elapsed() < Duration::from_secs(18) {
         thread::sleep(Duration::from_millis(350));
-        let cap = run_standby_tmux(&socket, &["capture-pane", "-p", "-t", "standby"])?;
+        let cap = run_standby_tmux(&socket, &["capture-pane", "-p", "-t", &standby_pane])?;
         if !cap.status.success() {
             return Ok(StandbyProbeOutcome {
                 peer_id: peer_id.to_string(),
@@ -2844,7 +2851,7 @@ pub fn probe_standby_account(
             });
         }
         if !trust_acked && standby_screen_has_trust_dialog(&screen) {
-            let _ = run_standby_tmux(&socket, &["send-keys", "-t", "standby", "Enter"]);
+            let _ = run_standby_tmux(&socket, &["send-keys", "-t", &standby_pane, "Enter"]);
             trust_acked = true;
             continue;
         }
@@ -2873,9 +2880,9 @@ pub fn probe_standby_account(
     } else {
         "/usage"
     };
-    let _ = run_standby_tmux(&socket, &["send-keys", "-t", "standby", "-l", usage_cmd])?;
+    let _ = run_standby_tmux(&socket, &["send-keys", "-t", &standby_pane, "-l", usage_cmd])?;
     thread::sleep(Duration::from_millis(250));
-    let _ = run_standby_tmux(&socket, &["send-keys", "-t", "standby", "Enter"])?;
+    let _ = run_standby_tmux(&socket, &["send-keys", "-t", &standby_pane, "Enter"])?;
 
     // 3. Poll for parsed reading (max 12s).
     let read_start = std::time::Instant::now();
@@ -2886,7 +2893,7 @@ pub fn probe_standby_account(
     while read_start.elapsed() < Duration::from_secs(12) {
         thread::sleep(Duration::from_millis(400));
         let captured_at = Utc::now();
-        let cap = run_standby_tmux(&socket, &["capture-pane", "-p", "-t", "standby"])?;
+        let cap = run_standby_tmux(&socket, &["capture-pane", "-p", "-t", &standby_pane])?;
         if !cap.status.success() {
             break;
         }
