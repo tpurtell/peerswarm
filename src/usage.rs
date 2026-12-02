@@ -1620,7 +1620,7 @@ enum UsageCommand {
 fn run_usage_command(
     ws: &Workspace, conn: &Connection, peer_id: &str, cli: &str, pane: &PaneProcess, cmd: &str, before: &str, must_be_idle: bool,
 ) -> Result<UsageCommand> {
-    match tmux::send_usage_line_guarded(pane, peer_id, cmd)? {
+    match tmux::send_usage_line_guarded(pane, peer_id, cli, cmd, before, must_be_idle)? {
         tmux::UsageLineOutcome::Sent => {}
         tmux::UsageLineOutcome::NoText => return Ok(UsageCommand::NoTextSent),
         tmux::UsageLineOutcome::Incomplete => return Ok(UsageCommand::ScreenChanged),
