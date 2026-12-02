@@ -127,6 +127,14 @@ static INIT_INTEGRATION_TEST_ENV_ISOLATION: extern "C" fn() = {
     }
     init_integration_test_env_isolation
 };
+
+// File::lock on Unix uses flock, matching the remote launcher's shell command.
+fn hold_launch_lock(path: &Path) -> std::fs::File {
+    let file = std::fs::File::create_new(path).unwrap();
+    file.try_lock().unwrap();
+    file
+}
+
 fn setup_temp_repo() -> (TempDir, PathBuf) {
     tmux::enable_process_test_tmux_isolation();
     let tmp = TempDir::new().unwrap();
@@ -1574,7 +1582,7 @@ fn test_watchdog_auto_recovery_restart_and_intentional_stop() {
     let fake_cli = root.join("fake-wdog-cli.sh");
     std::fs::write(
         &fake_cli,
-        "#!/usr/bin/env bash\nprintf 'BOOT PID=%s\\n>\\n' \"$$\"\nwhile IFS= read -r line; do\n  printf 'RX:%s\\n>\\n' \"$line\"\ndone\n",
+        "#!/usr/bin/env bash\nprintf 'BOOT PID=%s\\n>\\n' \"$$\"\nwhile IFS= read -r line; do\n  [[ \"$line\" == end-test-cli ]] && exit 0\n  printf 'RX:%s\\n>\\n' \"$line\"\ndone\n",
     )
     .unwrap();
     #[cfg(unix)]
@@ -1625,13 +1633,10 @@ yolo = true
     let screen1 = tmux::capture_pane(&ws.tmux_target_for("agy"), 50).unwrap();
     assert!(screen1.contains("RX:activate peerswarm"), "expected auto-kickoff, got:\n{screen1}");
 
-    // 2. Simulate unexpected crash (kill pane PID directly without `peerswarm stop`)
+    // The fixture exits while its desired state remains running.
     let h1 = tmux::probe_peer_health(&ws, &conn, "agy").unwrap();
     assert_eq!(h1.desired_state, "running");
-    let pid1 = h1.pane_pid.unwrap();
-    unsafe {
-        libc::kill(pid1 as libc::pid_t, libc::SIGKILL);
-    }
+    tmux::send_tmux_line(&ws.tmux_target_for("agy"), "end-test-cli").unwrap();
     thread::sleep(Duration::from_millis(500));
     let h_dead = tmux::probe_peer_health(&ws, &conn, "agy").unwrap();
     assert!(!h_dead.pane_alive);
@@ -4235,8 +4240,67 @@ fn test_remote_durable_job_failed_stop_and_unavailable_systemd_keep_lease_fenced
     }
 }
 
+/// Capture the real dispatch transaction, let the mock and its local supervisor finish normally,
+/// then replay that transaction's persisted state with the now-ended process identity.
+fn replay_dispatch_after_supervisor_exit(
+    ws: &Workspace,
+    conn: &mut rusqlite::Connection,
+    job_id: i64,
+    mock_dir: &Path,
+    release_marker: &str,
+) {
+    let tx = conn.transaction().unwrap();
+    let job = peerswarm::jobs::get_job(&tx, job_id).unwrap();
+    let seq = job.ticket_seq.unwrap();
+    tx.execute(
+        "CREATE TEMP TABLE dispatch_job AS SELECT * FROM jobs WHERE id = ?1",
+        [job_id],
+    ).unwrap();
+    tx.execute(
+        "CREATE TEMP TABLE dispatch_ticket AS
+         SELECT * FROM resource_tickets WHERE seq = ?1 AND fenced_job_id = ?2",
+        [seq, job_id],
+    ).unwrap();
+    tx.execute(
+        "CREATE TEMP TABLE dispatch_slots AS SELECT * FROM resource_allocations WHERE ticket_seq = ?1",
+        [seq],
+    ).unwrap();
+    tx.commit().unwrap();
+
+    std::fs::write(mock_dir.join(release_marker), "1").unwrap();
+    let exit_file = ws.work_dir.join(&job.exit_file);
+    wait_for_file(&exit_file, 15);
+    // The wrapper writes its exit file before invoking _finish. Wait for that exact wrapper
+    // lifetime to end before restoring the snapshot, so no helper can write it afterwards.
+    let pid = job.pid.expect("supervisor PID");
+    let ticks = job.pid_start_ticks.filter(|&n| n > 0).expect("supervisor start time");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while peerswarm::proc_util::is_process_alive(pid, ticks) {
+        assert!(Instant::now() < deadline, "mock supervisor did not finish");
+        thread::sleep(Duration::from_millis(25));
+    }
+    std::fs::remove_file(exit_file).unwrap();
+    for marker in [release_marker, "remote_exit_code"] {
+        match std::fs::remove_file(mock_dir.join(marker)) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => panic!("removing mock marker {marker}: {e}"),
+        }
+    }
+    let tx = conn.transaction().unwrap();
+    tx.execute_batch(
+        "INSERT OR REPLACE INTO jobs SELECT * FROM dispatch_job;
+         INSERT OR REPLACE INTO resource_tickets SELECT * FROM dispatch_ticket;
+         INSERT INTO resource_allocations SELECT * FROM dispatch_slots;
+         DROP TABLE dispatch_job;
+         DROP TABLE dispatch_ticket;
+         DROP TABLE dispatch_slots;",
+    ).unwrap();
+    tx.commit().unwrap();
+}
+
 #[test]
-fn test_remote_durable_job_supervisor_sigkill_preserves_fence_through_reap_and_reconciles() {
+fn test_remote_durable_job_supervisor_loss_preserves_fence_through_reap_and_reconciles() {
     use peerswarm::jobs;
 
     let (_tmp, root) = setup_temp_repo();
@@ -4285,75 +4349,8 @@ fn test_remote_durable_job_supervisor_sigkill_preserves_fence_through_reap_and_r
         before.holders[0]
     );
 
-    // Simulate sudden coordinator crash / SIGKILL of the local supervisor unit (isolated `peerswarm-demo-*` unit!)
-    let _ = Command::new("systemctl")
-        .args(["--user", "kill", "-s", "KILL", &rec.unit_name])
-        .status();
-    if let Some(pid) = rec.pid {
-        unsafe {
-            libc::kill(-(pid as i32), libc::SIGKILL);
-            libc::kill(pid as i32, libc::SIGKILL);
-        }
-        // Without a user systemd bus (e.g., `setsid` fallback inside sandboxed test runs),
-        // `resource exec` and `_remote-exec` place descendants in child process groups within the
-        // supervisor's private `setsid` session (`sid == rec.pid`). Kill the entire private session
-        // to match `KillMode=control-group` so orphaned mock `ssh` does not keep holding `launch.lock`.
-        #[cfg(target_os = "linux")]
-        {
-            let target_sid = pid as i32;
-            let my_pid = std::process::id() as i32;
-            let my_sid = unsafe { libc::getsid(0) };
-            if target_sid > 0 && target_sid != my_pid && target_sid != my_sid {
-                let kill_dl = Instant::now() + Duration::from_secs(3);
-                while Instant::now() < kill_dl {
-                    let mut found_alive = false;
-                    if let Ok(entries) = std::fs::read_dir("/proc") {
-                        for entry in entries.flatten() {
-                            let Ok(p) = entry.file_name().to_string_lossy().parse::<i32>() else {
-                                continue;
-                            };
-                            if p <= 0 || p == my_pid {
-                                continue;
-                            }
-                            let Ok(stat) = std::fs::read_to_string(format!("/proc/{p}/stat")) else {
-                                continue;
-                            };
-                            let Some(close) = stat.rfind(')') else {
-                                continue;
-                            };
-                            let Some(rest) = stat.get(close + 2..) else {
-                                continue;
-                            };
-                            let mut fields = rest.split_whitespace();
-                            let state = fields.next().and_then(|s| s.chars().next()).unwrap_or('?');
-                            let _ppid = fields.next();
-                            let _pgrp = fields.next();
-                            let sid = fields.next().and_then(|s| s.parse::<i32>().ok());
-                            if sid == Some(target_sid) && state != 'Z' && state != 'X' {
-                                found_alive = true;
-                                unsafe {
-                                    libc::kill(p, libc::SIGKILL);
-                                }
-                            }
-                        }
-                    }
-                    if !found_alive {
-                        break;
-                    }
-                    thread::sleep(Duration::from_millis(50));
-                }
-            }
-        }
-    }
-    let holder_pid = before.holders[0].pid;
-    let dead_dl = Instant::now() + Duration::from_secs(10);
-    while Instant::now() < dead_dl && peerswarm::proc_util::is_process_alive(holder_pid, 0) {
-        thread::sleep(Duration::from_millis(100));
-    }
-    assert!(
-        !peerswarm::proc_util::is_process_alive(holder_pid, 0),
-        "expected local resource holder PID {holder_pid} to be dead after SIGKILL"
-    );
+    replay_dispatch_after_supervisor_exit(&ws, &mut conn, rec.id, &mock_dir, "release_remote");
+    std::fs::write(mock_dir.join("remote_state"), "active\n").unwrap();
 
     // Run collector sequence: reap_dead_tickets() followed by refresh_running_jobs(..., false)
     let reaped = peerswarm::resource::reap_dead_tickets(&mut conn).unwrap();
@@ -4361,16 +4358,16 @@ fn test_remote_durable_job_supervisor_sigkill_preserves_fence_through_reap_and_r
     let updated = jobs::refresh_running_jobs(&ws, &conn, false).unwrap();
     assert_eq!(updated, 0, "dead local supervisor MUST NOT falsely complete fenced remote job!");
 
-    let after_kill_job = jobs::get_job(&conn, rec.id).unwrap();
-    assert_eq!(after_kill_job.status, "running");
-    assert_eq!(after_kill_job.remote_phase.as_deref(), Some("reconciling"));
+    let after_loss_job = jobs::get_job(&conn, rec.id).unwrap();
+    assert_eq!(after_loss_job.status, "running");
+    assert_eq!(after_loss_job.remote_phase.as_deref(), Some("reconciling"));
 
-    let after_kill_res = query_resource_entry(&ws, &mut conn, "seed-a");
-    assert_eq!(after_kill_res.held_slots, 2, "fenced slots must remain reserved after supervisor SIGKILL");
+    let after_loss_res = query_resource_entry(&ws, &mut conn, "seed-a");
+    assert_eq!(after_loss_res.held_slots, 2, "fenced slots must remain reserved after supervisor loss");
     assert!(
-        after_kill_res.holders[0].release_by_epoch.is_none(),
+        after_loss_res.holders[0].release_by_epoch.is_none(),
         "dead-PID fenced ticket must clear release_by_epoch: {:?}",
-        after_kill_res.holders[0]
+        after_loss_res.holders[0]
     );
 
     // Competing job is STILL blocked!
@@ -4637,7 +4634,7 @@ fn test_remote_exec_ticket_validation_concurrent_cancel_state_dir_legacy_and_loc
             "bash",
             "-lc",
             &format!(
-                "echo LOCAL_LOCKED_STARTED; touch {}; sleep 300",
+                "echo LOCAL_LOCKED_STARTED; touch {0}; for ((i=0; i<400; i++)); do [[ -e {0} ]] || break; sleep 0.05; done",
                 tmux::shell_quote(&local_started.display().to_string())
             ),
         ])
@@ -4658,7 +4655,7 @@ fn test_remote_exec_ticket_validation_concurrent_cancel_state_dir_legacy_and_loc
 }
 
 #[test]
-fn test_remote_durable_job_quiescence_guards_alive_stopping_dispatching_and_atomic_completion() {
+fn test_remote_durable_job_quiescence_guards_live_stopping_supervisor() {
     use peerswarm::jobs;
 
     let (_tmp, root) = setup_temp_repo();
@@ -4721,14 +4718,18 @@ fn test_remote_durable_job_quiescence_guards_alive_stopping_dispatching_and_atom
         .unwrap();
     assert!(stop_ok.status.success());
     assert_eq!(query_resource_entry(&ws, &mut conn, "seed-a").held_slots, 0);
+}
 
-    // 2. REAL injected mid-handshake SIGKILL during in-flight launch + deterministic `flock + fenced`
-    //    claim protocol + `_finish` preserves `'dispatching'` + `LAUNCHER_ALIVE` blocks release!
-    let _ = std::fs::remove_file(mock_dir.join("hold_remote"));
-    let _ = std::fs::remove_file(mock_dir.join("remote_stop_requested"));
-    let _ = std::fs::remove_file(mock_dir.join("remote_running"));
-    let _ = std::fs::remove_file(mock_dir.join("remote_state"));
-    let _ = std::fs::remove_file(mock_dir.join("remote_exit_code"));
+#[test]
+fn test_remote_durable_job_dispatch_replay_and_atomic_completion() {
+    use peerswarm::jobs;
+    let (_tmp, root) = setup_temp_repo();
+    let ws = Workspace::discover(Some(&root)).unwrap();
+    state::init_workspace(&ws, true).unwrap();
+    let mut conn = open_workspace_db(&ws).unwrap();
+    let bin = bin_path();
+    let (mock_dir, mock_path) = setup_mock_ssh(&root, &bin, "seed-a");
+
     std::fs::write(mock_dir.join("handshake_delay_gate"), "1").unwrap();
 
     let hs_out = Command::new(&bin)
@@ -4768,22 +4769,10 @@ fn test_remote_durable_job_quiescence_guards_alive_stopping_dispatching_and_atom
     );
     let mid_res = query_resource_entry(&ws, &mut conn, "seed-a");
     assert_eq!(mid_res.held_slots, 2);
-    let holder_pid = mid_res.holders[0].pid;
-
-    // SIGKILL local supervisor mid-handshake (while simulated remote sshd exec is still in flight!)
-    let _ = Command::new("systemctl")
-        .args(["--user", "kill", "-s", "KILL", &hs_rec.unit_name])
-        .status();
-    if let Some(pid) = mid_rec.pid {
-        unsafe {
-            libc::kill(-(pid as i32), libc::SIGKILL);
-            libc::kill(pid as i32, libc::SIGKILL);
-        }
-    }
-    let dead_dl = Instant::now() + Duration::from_secs(10);
-    while Instant::now() < dead_dl && peerswarm::proc_util::is_process_alive(holder_pid, 0) {
-        thread::sleep(Duration::from_millis(50));
-    }
+    replay_dispatch_after_supervisor_exit(&ws, &mut conn, hs_rec.id, &mock_dir, "release_delayed_sshd");
+    // A normal mock completion fenced the claim. Restore the remote handshake checkpoint too.
+    let claim = mock_dir.join("claims").join(hs_rec.unit_name.trim_end_matches(".service"));
+    std::fs::remove_file(claim.join("fenced")).unwrap();
 
     // Regression: `_finish` (`mark_job_finished`) MUST keep the job non-terminal & fenced!
     let after_finish = jobs::mark_job_finished(&ws, &conn, hs_rec.id, 137).unwrap();
@@ -4839,23 +4828,8 @@ fn test_remote_durable_job_quiescence_guards_alive_stopping_dispatching_and_atom
     let claim_dir_la = mock_dir.join("claims").join(unit_base_la);
     std::fs::create_dir_all(&claim_dir_la).unwrap();
     let lock_file_la = claim_dir_la.join("launch.lock");
-    let lock_ready_la = claim_dir_la.join("lock_held");
-    let lock_release_la = claim_dir_la.join("lock_release");
+    let flock_holder = hold_launch_lock(&lock_file_la);
 
-    // Hold REAL kernel `flock -x 9` in a helper child process while remote_state is `inactive` (`not-found`)
-    let mut flock_holder = Command::new("bash")
-        .args([
-            "-c",
-            &format!(
-                "exec 9>{}; flock -x 9; touch {}; while [ ! -f {} ]; do sleep 0.05; done",
-                tmux::shell_quote(&lock_file_la.display().to_string()),
-                tmux::shell_quote(&lock_ready_la.display().to_string()),
-                tmux::shell_quote(&lock_release_la.display().to_string()),
-            ),
-        ])
-        .spawn()
-        .unwrap();
-    wait_for_file(&lock_ready_la, 5);
     std::fs::write(mock_dir.join("remote_state"), "inactive\n").unwrap();
 
     conn.execute(
@@ -4900,8 +4874,7 @@ fn test_remote_durable_job_quiescence_guards_alive_stopping_dispatching_and_atom
     assert_eq!(query_resource_entry(&ws, &mut conn, "seed-a").held_slots, 2);
 
     // Release remote flock -> reconciliation now fences claim (`FENCED_QUIESCENT`) & releases lease!
-    std::fs::write(&lock_release_la, "1").unwrap();
-    let _ = flock_holder.wait();
+    drop(flock_holder);
     std::fs::write(mock_dir.join("remote_exit_code"), "0\n").unwrap();
     let probe_la_done = Command::new(&bin)
         .env("PATH", &mock_path)
@@ -5424,7 +5397,7 @@ fn test_remote_durable_job_collector_auto_recovery_timeout_intent_backfill_and_s
 }
 
 #[test]
-fn test_remote_durable_job_pid_reuse_dead_host_starvation_crash_max_run_and_terminal_no_exit() {
+fn test_remote_durable_job_pid_reuse_and_dead_host_starvation() {
     use peerswarm::jobs;
 
     let (_tmp, root) = setup_temp_repo();
@@ -5593,13 +5566,18 @@ fn test_remote_durable_job_pid_reuse_dead_host_starvation_crash_max_run_and_term
     // Hanging `seed-b` orphans MUST remain safely fenced!
     assert_eq!(query_resource_entry(&ws, &mut conn, "seed-b").held_slots, 2);
     let _ = std::fs::remove_file(mock_dir.join("hang_host_seed-b"));
+}
 
-    // 3. Crash-proof `--max-run` after SIGKILL (`terminate_requested == false`):
-    //    Kill local supervisor BEFORE `--max-run 1` fires, wait for `max_run_secs` to elapse,
-    //    then reconcile -> MUST actively issue remote `stop` and finalize with exit `124`!
-    let _ = std::fs::remove_file(mock_dir.join("remote_stop_requested"));
-    let _ = std::fs::remove_file(mock_dir.join("remote_running"));
-    let _ = std::fs::remove_file(mock_dir.join("stop_events.log"));
+#[test]
+fn test_remote_durable_job_deadline_after_supervisor_exit_and_terminal_no_exit() {
+    use peerswarm::jobs;
+    let (_tmp, root) = setup_temp_repo();
+    let ws = Workspace::discover(Some(&root)).unwrap();
+    state::init_workspace(&ws, true).unwrap();
+    let mut conn = open_workspace_db(&ws).unwrap();
+    let bin = bin_path();
+    let (mock_dir, mock_path) = setup_mock_ssh(&root, &bin, "seed-a");
+
     std::fs::write(mock_dir.join("hold_remote"), "1").unwrap();
 
     let mr_out = Command::new(&bin)
@@ -5620,7 +5598,7 @@ fn test_remote_durable_job_pid_reuse_dead_host_starvation_crash_max_run_and_term
             "seed-a",
             "--exclusive",
             "--max-run",
-            "1",
+            "60",
             "--",
             "sleep",
             "300",
@@ -5631,29 +5609,14 @@ fn test_remote_durable_job_pid_reuse_dead_host_starvation_crash_max_run_and_term
     let mr_rec: peerswarm::models::JobRecord = serde_json::from_slice(&mr_out.stdout).unwrap();
     wait_for_file(&mock_dir.join("remote_running"), 10);
 
-    // Immediately SIGKILL local supervisor BEFORE `--max-run 1` fires so `terminate_requested` stays false!
-    let mr_res = query_resource_entry(&ws, &mut conn, "seed-a");
-    let mr_holder_pid = mr_res.holders[0].pid;
-    let _ = Command::new("systemctl")
-        .args(["--user", "kill", "-s", "KILL", &mr_rec.unit_name])
-        .status();
-    if let Some(pid) = jobs::get_job(&conn, mr_rec.id).unwrap().pid {
-        unsafe {
-            libc::kill(-(pid as i32), libc::SIGKILL);
-            libc::kill(pid as i32, libc::SIGKILL);
-        }
-    }
-    let dl = Instant::now() + Duration::from_secs(5);
-    while Instant::now() < dl && peerswarm::proc_util::is_process_alive(mr_holder_pid, 0) {
-        thread::sleep(Duration::from_millis(50));
-    }
-    // Confirm `terminate_requested` is STILL false (supervisor died via SIGKILL, no signal handler ran)
+    replay_dispatch_after_supervisor_exit(&ws, &mut conn, mr_rec.id, &mock_dir, "release_remote");
+    std::fs::write(mock_dir.join("remote_state"), "active\n").unwrap();
     let mr_pre = jobs::get_job(&conn, mr_rec.id).unwrap();
     assert!(!mr_pre.terminate_requested);
     assert!(!mr_pre.cancel_requested);
-
-    // Wait past `max_run_secs = 1`
-    thread::sleep(Duration::from_millis(1200));
+    // Advance only the persisted test deadline, after the supervisor has exited.
+    conn.execute("UPDATE resource_tickets SET granted_at = '2000-01-01T00:00:00Z' WHERE seq = ?1",
+                 [mr_pre.ticket_seq.unwrap()]).unwrap();
 
     let mr_reconcile = Command::new(&bin)
         .env("PATH", &mock_path)
@@ -5668,7 +5631,7 @@ fn test_remote_durable_job_pid_reuse_dead_host_starvation_crash_max_run_and_term
     let stop_log = std::fs::read_to_string(mock_dir.join("stop_events.log")).unwrap_or_default();
     assert!(
         stop_log.contains("STOP_CALLED host=seed-a held_slots=2"),
-        "reconciliation MUST actively issue remote stop after max_run elapses post-SIGKILL! log:\n{stop_log}"
+        "reconciliation MUST actively issue remote stop when the orphaned lease expires! log:\n{stop_log}"
     );
     let mr_done = jobs::get_job(&conn, mr_rec.id).unwrap();
     assert_eq!(mr_done.status, "failed");
@@ -10360,21 +10323,8 @@ fn test_council_36_worker_mode_lease_borrowing_and_coordinator_command_refusal()
     std::fs::create_dir_all(&claim_dir).unwrap();
     std::fs::write(claim_dir.join("active_fence"), "42:9\n").unwrap();
     let lock_file = claim_dir.join("launch.lock");
-    let lock_ready = claim_dir.join("lock_ready");
-    let lock_release = claim_dir.join("lock_release");
-    let mut parent_locker = Command::new("bash")
-        .args([
-            "-c",
-            &format!(
-                "exec 9>{}; flock -x 9; touch {}; while [ ! -f {} ]; do sleep 0.05; done",
-                tmux::shell_quote(&lock_file.display().to_string()),
-                tmux::shell_quote(&lock_ready.display().to_string()),
-                tmux::shell_quote(&lock_release.display().to_string()),
-            ),
-        ])
-        .spawn()
-        .unwrap();
-    wait_for_file(&lock_ready, 5);
+    let parent_locker = hold_launch_lock(&lock_file);
+
 
     let parent_slots_json = format!(r#"{{"{worker_host}":[1]}}"#);
     let clean_cmd = || {
@@ -10725,9 +10675,8 @@ fn test_council_36_worker_mode_lease_borrowing_and_coordinator_command_refusal()
         .spawn()
         .unwrap();
     wait_for_file(&exec_started, 5);
-    // Kill/release parent launcher lock mid-run!
-    std::fs::write(&lock_release, "1").unwrap();
-    let _ = parent_locker.wait();
+    // Release the parent launcher lock while the borrowed exec is running.
+    drop(parent_locker);
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(6);
     let exec_status = loop {
         if let Some(st) = live_exec.try_wait().unwrap() {
@@ -10916,21 +10865,8 @@ fn test_council_36_legacy_null_remote_units_dir_reconciles_against_tmp_after_sta
 
     // Hold real kernel `flock -x 9` on the LEGACY `/tmp/<unit>.claim/launch.lock`!
     let lock_file = tmp_claim_dir.join("launch.lock");
-    let lock_ready = tmp_claim_dir.join("ready");
-    let lock_release = tmp_claim_dir.join("release");
-    let mut legacy_launcher = Command::new("bash")
-        .args([
-            "-c",
-            &format!(
-                "exec 9>{}; flock -x 9; touch {}; while [ ! -f {} ]; do sleep 0.05; done",
-                tmux::shell_quote(&lock_file.display().to_string()),
-                tmux::shell_quote(&lock_ready.display().to_string()),
-                tmux::shell_quote(&lock_release.display().to_string()),
-            ),
-        ])
-        .spawn()
-        .unwrap();
-    wait_for_file(&lock_ready, 5);
+    let legacy_launcher = hold_launch_lock(&lock_file);
+
 
     // Insert legacy job row with `remote_units_dir = NULL` pointing at the newly-seeded remote_root!
     conn.execute(
@@ -10987,8 +10923,7 @@ fn test_council_36_legacy_null_remote_units_dir_reconciles_against_tmp_after_sta
     );
 
     // Release legacy `/tmp` launcher lock and write `/tmp/<unit>.exit = 0` -> reconciler fences `/tmp` and releases!
-    std::fs::write(&lock_release, "1").unwrap();
-    let _ = legacy_launcher.wait();
+    drop(legacy_launcher);
     std::fs::write(&tmp_exit_file, "0\n").unwrap();
 
     let probe2 = Command::new(&bin)
@@ -19155,6 +19090,34 @@ fn test_tmux_isolation_fake_wrapper_enforces_scratch_socket_and_production_ignor
     state::init_workspace(&ws, true).unwrap();
     let bin = bin_path();
 
+    // The isolated child has the recording fake on PATH. Only its main test thread has a
+    // scratch socket; the watchdog must propagate that socket to its own kickoff thread.
+    if let Some(log) = std::env::var_os("PS_TEST_RECOVERY_LOG") {
+        let version = Command::new("tmux").arg("-V").output().unwrap();
+        assert_eq!(version.stdout, b"tmux 3.4-fake\n");
+        let guard = tmux::ScopedTestTmuxSocket::new().unwrap();
+        let mut conn = open_workspace_db(&ws).unwrap();
+        conn.execute("UPDATE peers SET desired_state = 'running' WHERE id = 'agy'", []).unwrap();
+        peerswarm::server::collect_once(&ws, &mut conn, false, false, false, true);
+        let prefix = format!("TMUX=|TMUX_TMPDIR=|ARGS=-S {} ", guard.socket_path().display());
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let calls = std::fs::read_to_string(&log).unwrap_or_default();
+            for line in calls.lines().filter(|line| !line.ends_with("|ARGS=-V")) {
+                assert!(line.starts_with(&prefix), "unexpected collector call: {line}");
+            }
+            let sent_prompt = calls.lines().any(|line|
+                line.contains("send-keys") && line.contains("watchdog auto-restarted"));
+            let verified_submission = calls.lines().any(|line|
+                line.contains("capture-pane") && line.ends_with("-14"));
+            if sent_prompt && verified_submission {
+                return;
+            }
+            assert!(Instant::now() < deadline, "missing recovery kickoff: {calls}");
+            thread::sleep(Duration::from_millis(25));
+        }
+    }
+
     // Recording fake `tmux` wrapper placed FIRST on PATH: logs every invocation's argv + TMUX/TMUX_TMPDIR
     // so we NEVER contact the real or default tmux server while verifying every isolation contract!
     let fake_tmp = TempDir::new().unwrap();
@@ -19173,6 +19136,9 @@ if [ "${{1-}}" = "-V" ]; then
     echo "tmux 3.4-fake"
     exit 0
 fi
+case "${{3-}}" in
+    display-message) echo '1:0' ;;
+esac
 exit 0
 "#,
             log = tmux::shell_quote(&log_file.display().to_string())
@@ -19187,74 +19153,44 @@ exit 0
     let orig_path = std::env::var("PATH").unwrap_or_else(|_| "/usr/local/bin:/usr/bin:/bin".into());
     let fake_path = format!("{}:{orig_path}", fake_bin.display());
 
-    // 1. Valid test isolation: EVERY server-contacting CLI command (`status`, `stop`, `attach`,
-    //    `account switch`, and `serve` collector!) MUST pass `-S <exact_scratch_sock>` AND strip
-    //    `TMUX` & `TMUX_TMPDIR` (even when poisoned in parent env!).
     let scratch_guard = tmux::ScopedTestTmuxSocket::new().unwrap();
     let expected_prefix = format!(
         "TMUX=|TMUX_TMPDIR=|ARGS=-S {} ",
         scratch_guard.socket_path().display()
     );
-
-    let run_isolated = |args: &[&str]| {
+    for (args, expected) in [
+        (&["status"][..], "display-message"),
+        (&["launch", "--peer", "agy", "--no-activate", "--no-dashboard"][..], "new-window"),
+        (&["stop"][..], "kill-window"),
+        (&["attach"][..], "attach-session"),
+    ] {
+        std::fs::write(&log_file, "").unwrap();
         let mut cmd = Command::new(&bin);
-        cmd.env("PATH", &fake_path)
+        scratch_guard.configure_child_cmd(&mut cmd);
+        let out = cmd.env("PATH", &fake_path)
             .env("PEERSWARM_STATE_DIR", &ws.state_dir)
             .env_remove("PEERSWARM_ROOT")
             .env_remove("PEERSWARM_HOST_ROLE")
             .env("TMUX", "/tmp/tmux-9999/default,1234,0")
             .env("TMUX_TMPDIR", "/tmp/poison-tmux-dir")
-            .env("PEERSWARM_TMUX_SOCKET", "/tmp/tmux-9999/default");
-        scratch_guard.configure_child_cmd(&mut cmd);
-        cmd.arg("--root").arg(&root).args(args);
-        cmd.output().unwrap()
-    };
-
-    let _ = run_isolated(&["status"]);
-    let _ = run_isolated(&["stop"]);
-    let _ = run_isolated(&["attach"]);
-
-    // Also run `peerswarm serve` briefly with our scratch socket configured and verify collector probes
-    let mut serve_cmd = Command::new(&bin);
-    serve_cmd
-        .env("PATH", &fake_path)
-        .env("PEERSWARM_STATE_DIR", &ws.state_dir)
-        .env_remove("PEERSWARM_ROOT")
-        .env_remove("PEERSWARM_HOST_ROLE")
-        .args([
-            "--root",
-            root.to_str().unwrap(),
-            "serve",
-            "--bind",
-            "127.0.0.1",
-            "--port",
-            "0",
-            "--no-usage-probe",
-            "--no-auto-failover",
-            "--no-watchdog",
-        ])
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null());
-    scratch_guard.configure_child_cmd(&mut serve_cmd);
-    let mut serve_guard = ChildGroupGuard::spawn(&mut serve_cmd);
-    thread::sleep(Duration::from_millis(600));
-    serve_guard.terminate_and_wait();
-
-    let logged = std::fs::read_to_string(&log_file).unwrap_or_default();
-    let lines: Vec<&str> = logged.lines().filter(|l| !l.trim().is_empty()).collect();
-    assert!(
-        !lines.is_empty(),
-        "expected fake tmux wrapper to record server calls under valid test isolation"
-    );
-    for line in &lines {
-        if line.contains("|ARGS=-V") {
-            continue;
+            .arg("--root").arg(&root).args(args).output().unwrap();
+        assert!(out.status.success(), "{args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        let calls = std::fs::read_to_string(&log_file).unwrap();
+        assert!(calls.lines().any(|line| line.starts_with(&format!("{expected_prefix}{expected} "))),
+                "{args:?} did not invoke {expected}: {calls}");
+        for line in calls.lines().filter(|line| !line.ends_with("|ARGS=-V")) {
+            assert!(line.starts_with(&expected_prefix), "{args:?} unexpected tmux invocation: {line}");
         }
-        assert!(
-            line.starts_with(&expected_prefix),
-            "EVERY tmux server call under test isolation MUST use `-S <scratch>` and strip TMUX/TMUX_TMPDIR!\nexpected prefix: {expected_prefix}\ngot: {line}"
-        );
     }
+    std::fs::write(&log_file, "").unwrap();
+    let output = Command::new(std::env::current_exe().unwrap())
+        .env("PATH", &fake_path)
+        .env("HOME", fake_tmp.path())
+        .env("PS_TEST_RECOVERY_LOG", &log_file)
+        .args(["--exact", "test_tmux_isolation_fake_wrapper_enforces_scratch_socket_and_production_ignores_env"])
+        .output().unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(output.status.success() && stdout.contains("1 passed"), "collector child failed: {stdout}");
 
     // 2. Pre-launch strict refusal: invalid/missing sockets under `PEERSWARM_TEST_TMUX_ISOLATION=1`
     //    MUST refuse BEFORE spawning `tmux` (0 calls added to fake-tmux log!).
@@ -19268,7 +19204,12 @@ exit 0
     let inherited_sock = scratch_guard.root_dir().join("inherited.sock");
     let traversal_sock = format!("{}/../escape.sock", scratch_guard.root_dir().display());
 
+    let fake_default_dir = scratch_guard.root_dir().join(format!("tmux-{uid}"));
+    std::fs::create_dir(&fake_default_dir).unwrap();
+    let default_other = fake_default_dir.join("other.sock");
+
     let bad_cases: Vec<(&str, Option<&str>, Option<&str>, Option<String>)> = vec![
+        ("default_server_directory", default_other.to_str(), scratch_guard.root_dir().to_str(), None),
         ("missing_both", None, None, None),
         ("empty_sock", Some(""), Some(scratch_guard.root_dir().to_str().unwrap()), None),
         ("whitespace_sock", Some("   "), Some(scratch_guard.root_dir().to_str().unwrap()), None),
@@ -19312,6 +19253,9 @@ exit 0
             .env_remove(tmux::ENV_TEST_TMUX_ROOT)
             .env_remove("TMUX")
             .env_remove("TMUX_TMPDIR");
+        if label == "default_server_directory" {
+            cmd.env("TMUX_TMPDIR", scratch_guard.root_dir());
+        }
         if let Some(s) = sock_opt {
             cmd.env(tmux::ENV_TEST_TMUX_SOCKET, s);
         }

@@ -212,20 +212,26 @@ pub fn validate_test_tmux_socket(socket_path: &Path, allowed_root: &Path) -> Res
             allowed_root.display()
         )
     })?;
-    if !canon_root.is_dir() {
-        bail!(
-            "test tmux root '{}' is not a directory",
-            canon_root.display()
-        );
+    // Both the guard's short-path fallback and explicitly configured TMPDIR are supported.
+    let temp_bases: Vec<_> = [PathBuf::from("/tmp"), PathBuf::from("/var/tmp"), std::env::temp_dir()]
+        .iter()
+        .filter_map(|base| base.canonicalize().ok())
+        .collect();
+    let root_meta = std::fs::symlink_metadata(allowed_root)?;
+    let home = std::env::var_os("HOME").and_then(|dir| PathBuf::from(dir).canonicalize().ok());
+    if !root_meta.is_dir()
+        || temp_bases.contains(&canon_root)
+        || !temp_bases.iter().any(|base| canon_root.starts_with(base))
+        || home.as_ref() == Some(&canon_root)
+    {
+        bail!("test tmux root must be a dedicated directory below a temp directory");
     }
-    // Reject overly broad shared system temp roots as `allowed_root`
-    for forbidden in ["/", "/tmp", "/var/tmp"] {
-        let fp = Path::new(forbidden);
-        if canon_root == fp || fp.canonicalize().map(|c| c == canon_root).unwrap_or(false) {
-            bail!(
-                "refusing shared system directory '{}' as test tmux root",
-                canon_root.display()
-            );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        // SAFETY: geteuid takes no arguments and has no failure mode.
+        if root_meta.uid() != unsafe { libc::geteuid() } || root_meta.mode() & 0o7777 != 0o700 {
+            bail!("test tmux root must be owned by the current user and have mode 0700");
         }
     }
 
@@ -259,17 +265,41 @@ pub fn validate_test_tmux_socket(socket_path: &Path, allowed_root: &Path) -> Res
             canon_root.display()
         );
     }
-    if let Ok(meta) = std::fs::symlink_metadata(socket_path) {
-        if meta.file_type().is_symlink() {
-            bail!(
-                "refusing symlinked test tmux socket '{}'",
-                socket_path.display()
-            );
+    let socket_meta: Option<std::fs::Metadata> = match std::fs::symlink_metadata(socket_path) {
+        Ok(meta) => {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::{FileTypeExt, MetadataExt};
+                if !meta.file_type().is_socket() || meta.uid() != root_meta.uid() || meta.nlink() != 1 {
+                    bail!("existing test tmux endpoint must be an owned, single-link Unix socket");
+                }
+                Some(meta)
+            }
+            #[cfg(not(unix))]
+            bail!("cannot verify existing test tmux socket ownership on this platform");
         }
-    }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(e).context("cannot inspect test tmux socket"),
+    };
 
     let resolved = canon_parent.join(file_name);
-    for def_dir in default_tmux_socket_dirs() {
+    let default_dirs = default_tmux_socket_dirs();
+    let inherited = inherited_tmux_socket_path();
+    #[cfg(unix)]
+    if let Some(meta) = socket_meta {
+        use std::os::unix::fs::MetadataExt;
+        for known in default_dirs.iter().map(|dir| dir.join("default")).chain(inherited.iter().cloned()) {
+            match known.metadata() {
+                Ok(other) if (other.dev(), other.ino()) == (meta.dev(), meta.ino()) => {
+                    bail!("test tmux socket matches an existing tmux endpoint");
+                }
+                Ok(_) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e).context("cannot inspect known tmux endpoint"),
+            }
+        }
+    }
+    for def_dir in default_dirs {
         if canon_root == def_dir
             || canon_root.starts_with(&def_dir)
             || canon_parent == def_dir
@@ -283,7 +313,7 @@ pub fn validate_test_tmux_socket(socket_path: &Path, allowed_root: &Path) -> Res
             );
         }
     }
-    if let Some(inh) = inherited_tmux_socket_path() {
+    if let Some(inh) = inherited {
         let inh_canon = inh.canonicalize().unwrap_or_else(|_| inh.clone());
         if resolved == inh || resolved == inh_canon {
             bail!(
@@ -4183,6 +4213,12 @@ mod tests {
         let tmp = tempfile::TempDir::new().unwrap();
         let root = tmp.path().canonicalize().unwrap();
 
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+
         // Valid private scratch socket inside temp dir
         let valid_sock = root.join("ps-scratch.sock");
         assert_eq!(
@@ -4213,6 +4249,21 @@ mod tests {
             assert!(validate_test_tmux_socket(&def, &root).is_err());
             let def_other = PathBuf::from(format!("/tmp/tmux-{uid}/other.sock"));
             assert!(validate_test_tmux_socket(&def_other, &root).is_err());
+
+            use std::os::unix::{fs::PermissionsExt, net::UnixListener};
+            let _listener = UnixListener::bind(&valid_sock).unwrap();
+            assert_eq!(validate_test_tmux_socket(&valid_sock, &root).unwrap(), valid_sock);
+            // Metadata-only check on two names for the test's own, unconnected endpoint.
+            let second_name = root.join("second.sock");
+            std::fs::hard_link(&valid_sock, &second_name).unwrap();
+            assert!(validate_test_tmux_socket(&second_name, &root).is_err());
+            let regular = root.join("regular");
+            std::fs::write(&regular, b"").unwrap();
+            assert!(validate_test_tmux_socket(&regular, &root).is_err());
+            let shared = root.join("shared");
+            std::fs::create_dir(&shared).unwrap();
+            std::fs::set_permissions(&shared, std::fs::Permissions::from_mode(0o755)).unwrap();
+            assert!(validate_test_tmux_socket(&shared.join("test.sock"), &shared).is_err());
 
             // Symlinked socket inside scratch root must be refused
             let sym = root.join("link.sock");
