@@ -9129,7 +9129,9 @@ async function purgeLocalData() { // nothing readable may stay on a device that 
 let LOCK_TOLD = 0;
 function authRequired(whole) {
   qaClearAll();
-  AUTH.gen++;
+  // A refused background read while already signed out is not a new auth lifecycle boundary.
+  // In particular, it must not invalidate a legitimate sign-in still in progress.
+  if (AUTH.session) AUTH.gen++;
   const hadSession = AUTH.session || AUTH.everSession;   // also when the status read of a refused automatic sign-in has already said so
   AUTH.session = false; AUTH.everSession = false;
   sessStop();

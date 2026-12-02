@@ -49,7 +49,7 @@ const requestOptions = (x) => x; const creationOptions = (x) => x; const credent
 const fmtSecs = (s) => s + ' s';
 `;
 const EXPORT = `
-return { AUTH, PK, DRAFTS, authResultCurrent, applySessionInfo, passkeyRemove, ensureSession, signInPress, saveOperatorToken, lockAll, loadAuthStatus, api, operatorPost, passkeyLogin, passkeyRegister, prefetchLogin, prefetchRegister,
+return { AUTH, PK, DRAFTS, authResultCurrent, authRequired, applySessionInfo, passkeyRemove, ensureSession, signInPress, saveOperatorToken, lockAll, loadAuthStatus, api, operatorPost, passkeyLogin, passkeyRegister, prefetchLogin, prefetchRegister,
   signedOutWhy, tokenForRequests, isUnlocked, updateAuthBar, savedEpoch, tokenState, PUSH, refreshPushButton, togglePushNotifications, lockNote: () => LOCK_NOTE, card: () => signedOutWhy(), setSnap: (v) => { SNAP = v; } };`;
 function pageSource() {
   return [STUBS, cut('let SW_REG = null;', 'function applySessionInfo('), "const PK = { login: null, loginAt: 0, reg: null, regAt: 0, list: null, busy: false, armed: null };", cut('const PUSH = {', 'async function pushRegistered('), ...FUNCS.map(fn), EXPORT].join('\n');
@@ -679,6 +679,46 @@ await test('own passkey sign-out clears drafts and a subsequent ordinary token s
   const next = await reopened(t); await next.typeTokenAndPress();
   yes(next.signedIn(), 'the normal next token sign-in works');
   eq(next.page.DRAFTS, {}, 'no draft from the previous sign-in');
+});
+
+await test('the ordinary token sign-in completes when a background read is refused while signed out', async () => {
+  const t = new Browser(new Server()).tab(); await t.page.loadAuthStatus();
+  const g = t.page.AUTH.gen;
+  const h = t.hold('answer', 'POST', '/api/operator/session');
+  const signIn = t.typeTokenAndPress(); await h.seen;
+  try {
+    const background = await t.page.api('/api/snapshot');
+    eq(background.status, 401, 'the background read has no session yet');
+    yes(t.page.authResultCurrent(g), 'the signed-out state still owns the pending sign-in');
+  } finally { h.release(); }
+  await signIn;
+  eq([t.signedIn(), t.page.isUnlocked(), t.page.savedEpoch(), t.ui.unlocked], [true, true, 0, 1], 'ordinary token sign-in completes');
+});
+
+await test('the ordinary passkey sign-in completes when a background read is refused while signed out', async () => {
+  const s = new Server(), t = await passkeyDevice(s, SOURCE);
+  const g = t.page.AUTH.gen;
+  const h = t.hold('answer', 'POST', '/api/auth/passkey/login/verify');
+  const signIn = t.page.passkeyLogin(); await h.seen;
+  try {
+    const background = await t.page.api('/api/snapshot');
+    eq(background.status, 401, 'the background read has no session yet');
+    yes(t.page.authResultCurrent(g), 'the signed-out state still owns the pending sign-in');
+  } finally { h.release(); }
+  await signIn;
+  eq([t.signedIn(), t.page.isUnlocked(), t.page.savedEpoch(), t.ui.unlocked], [true, true, 0, 1], 'ordinary passkey sign-in completes');
+});
+
+await test('only an actual client session invalidation ends its current auth generation', async () => {
+  const t = new Browser(new Server()).tab();
+  const initial = t.page.AUTH.gen;
+  t.page.authRequired(false);
+  eq(t.page.AUTH.gen, initial, 'a passive signed-out refusal is not a lifecycle boundary');
+  await t.page.loadAuthStatus(); await t.typeTokenAndPress();
+  const signedIn = t.page.AUTH.gen;
+  yes(t.page.isUnlocked(), 'normal signed-in client state');
+  t.page.authRequired(false);
+  eq([t.page.AUTH.gen, t.page.isUnlocked(), t.page.authResultCurrent(signedIn)], [signedIn + 1, false, false], 'actual invalidation ends this session generation');
 });
 
 console.log(results.join('\n'));
