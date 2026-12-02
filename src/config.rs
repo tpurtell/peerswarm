@@ -1352,6 +1352,10 @@ pub struct ResourcesConfig {
     pub pools: BTreeMap<String, ResourcePoolDef>,
     /// Optional legacy env var compatibility prefix (e.g. "CUTEAFD_HW" exports CUTEAFD_HW_LOCKS_HELD)
     pub compat_env_prefix: Option<String>,
+    /// Registered server-lock runners permitted when `server_fence_enforced = true` on a lock
+    /// (empty defaults to built-in `["golden-run"]`; Item #111).
+    #[serde(default)]
+    pub registered_runners: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1381,6 +1385,16 @@ pub struct ResourceDef {
     /// Optional memory PSI `some avg10` threshold (default: 5.0) when `pressure_check = true`.
     #[serde(default)]
     pub max_mem_psi_avg10: Option<f64>,
+    /// Optional explicit server-capable classification for Item #111 teardown fencing.
+    /// When omitted, defaults to `true` for v1 server locks (`gpu0`, `gpu1`, `sparks`, `rhea`,
+    /// `moa`, `maxq`) and `false` for CPU/build locks (`build`, `maxq-build`, `cpu-gate`,
+    /// `kakapo`, `cassowary`, and other custom locks).
+    #[serde(default)]
+    pub server_capable: Option<bool>,
+    /// Per-lock enforcement gate for Item #111 registered-runner requirement.
+    /// DEFAULT OFF (`false`) for all locks until Point 2 workflow conversion and rollout approval.
+    #[serde(default)]
+    pub server_fence_enforced: bool,
 }
 
 fn default_one() -> usize {
@@ -1852,11 +1866,23 @@ impl Workspace {
             if clean.is_empty() {
                 continue;
             }
-            if !self.config.resources.definitions.is_empty()
-                && !self.config.resources.definitions.contains_key(&clean)
+            if !self.config.resources.definitions.contains_key(&clean)
                 && !self.config.resources.order.contains(&clean)
+                && !(self.config.resources.definitions.is_empty()
+                    && crate::server_fence_schema::is_builtin_lock(&clean))
             {
-                bail!("unknown resource '{}' (check [resources] in {})", clean, CONFIG_FILENAME);
+                if self.config.resources.pools.contains_key(&clean) {
+                    bail!(
+                        "'{}' is a resource pool, not a lock; use `peerswarm resource pick --pool {}` to select a member lock",
+                        clean,
+                        clean
+                    );
+                }
+                bail!(
+                    "unknown resource '{}' (define it under [resources.definitions] in {}; unknown lock names are refused under v26)",
+                    clean,
+                    CONFIG_FILENAME
+                );
             }
             if !unique.contains(&clean) {
                 unique.push(clean);
@@ -2032,6 +2058,18 @@ fn validate_config(cfg: &Config) -> Result<()> {
                     bin
                 );
             }
+        }
+    }
+    for (name, def) in &cfg.resources.definitions {
+        let sc = def
+            .server_capable
+            .unwrap_or_else(|| crate::server_fence_schema::default_is_server_capable(name));
+        if def.server_fence_enforced && !sc {
+            bail!(
+                "[resources.definitions.{}] sets server_fence_enforced = true on non-server-capable lock '{}' (set server_capable = true or leave server_fence_enforced = false)",
+                name,
+                name
+            );
         }
     }
     Ok(())
