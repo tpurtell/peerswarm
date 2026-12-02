@@ -905,7 +905,7 @@ pub fn run(cli: Cli) -> Result<i32> {
                 }
                 PeerCmd::Capture { peer, lines } => {
                     let target = ws.tmux_target_for(&peer);
-                    let text = tmux::capture_pane(&target, lines)?;
+                    let text = tmux::capture_pane_for_workspace(&ws, &target, lines)?;
                     if json_mode {
                         println!("{}", serde_json::json!({"peer": peer, "target": target, "screen": text}));
                     } else {

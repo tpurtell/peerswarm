@@ -1213,3 +1213,130 @@ fn automatic_usage_checks_wait_for_control_to_end() {
     check();
     assert_eq!(f.sent(), "/usage\n", "it runs again afterwards");
 }
+
+#[test]
+fn managed_pane_tags_disambiguate_and_fail_closed_when_coord_pane_closes() {
+    let mut f = fx();
+    let pane = f.start("claude", RECORD);
+    let target = f.ws.tmux_target_for("claude");
+    let scoped = tmux::scoped_target_tag(&f.ws, &target);
+    let sess_id = f.tmux(&["display-message", "-p", "-t", &pane.id, "#{session_id}"]);
+    f.tmux(&["set-option", "-p", "-t", &pane.id, "@peerswarm_target", &scoped]);
+    f.tmux(&["set-option", "-t", &sess_id, "@peerswarm_managed_target", &scoped]);
+    // Extra selected user window in the managed session still resolves ONLY the tagged coordinator pane.
+    let extra_win = f.tmux(&["new-window", "-P", "-F", "#{window_id}", "-t", &sess_id, "-n", "extra", "sleep 60"]);
+    f.tmux(&["select-window", "-t", &extra_win]);
+    assert_eq!(find_pane(&f.ws, "claude").unwrap().id, pane.id);
+    // Once the tagged coordinator pane closes, the remaining untagged user window must NOT be exposed.
+    f.tmux(&["kill-pane", "-t", &pane.id]);
+    assert_eq!(find_pane(&f.ws, "claude").err().unwrap().code, "no_pane");
+}
+
+#[test]
+fn r3_i3_renamed_or_moved_pane_refuses_look_press_and_agy_escape() {
+    // 1. Sessions layout: rename session after resolving LivePane -> look, press, and CloseAgyUsage refuse!
+    let mut f = fx();
+    let usage_screen = "Usage\n\n\n\nPress Esc to close\nType your message or @path/to/file\n";
+    let pane = f.show("agy", usage_screen);
+    let sess_id = f.tmux(&["display-message", "-p", "-t", &pane.id, "#{session_id}"]);
+    let renamed = format!("{}-moved", f.ws.tmux_target_for("agy"));
+    f.scratch.track_session(&renamed);
+    f.tmux(&["rename-session", "-t", &sess_id, &renamed]);
+
+    assert!(look(&pane, "agy").unwrap().is_none(), "look must refuse a renamed/moved pane");
+    assert!(
+        matches!(
+            press(&pane, &send_command(&pane, &Send::Bytes(b"SHOULD_NOT_SEND".to_vec())), false),
+            Pressed::Refused("changed")
+        ),
+        "press must fail closed atomically when session was renamed"
+    );
+    let close_res = run_step(
+        &pane,
+        StepAction::CloseAgyUsage { heading: 0, keys: 4, prompt: 5 },
+        50,
+    );
+    assert!(
+        matches!(close_res, Pressed::Refused("changed")),
+        "CloseAgyUsage must refuse Escape atomically after session rename"
+    );
+    assert_eq!(f.got(), b"", "renamed pane must receive zero bytes");
+
+    // 2. Windows layout: rename window after resolving LivePane -> press refuses!
+    let mut fw = fx();
+    fw.ws.config.tmux.layout = "windows".into();
+    let (sess, win) = fw.ws.tmux_session_for("claude");
+    let win = win.expect("windows layout must have window name");
+    fw.scratch.track_session(&sess);
+    std::fs::write(fw.path("keys"), "").unwrap();
+    let run = format!("cd '{}'; {RECORD}", fw.tmp.path().display());
+    fw.tmux(&["new-session", "-d", "-x", "80", "-y", "50", "-s", &sess, "-n", &win, &run]);
+    sleep(ms(500));
+    let w_pane = find_pane(&fw.ws, "claude").unwrap();
+    let win_id = fw.tmux(&["display-message", "-p", "-t", &w_pane.id, "#{window_id}"]);
+    fw.tmux(&["rename-window", "-t", &win_id, "other-win"]);
+    assert!(
+        matches!(
+            press(&w_pane, &send_command(&w_pane, &Send::Bytes(b"NO_WIN_SEND".to_vec())), false),
+            Pressed::Refused("changed")
+        ),
+        "windows layout press must fail closed atomically when window was renamed"
+    );
+    assert_eq!(fw.got(), b"", "renamed window pane must receive zero bytes");
+}
+
+#[test]
+fn r3_i4_foreign_marked_session_with_untagged_extra_pane_never_matches_missing_peer() {
+    let mut f = fx();
+    // Create a managed session owned by `codex`, add an untagged user pane/window, then rename it
+    // to `claude`'s session name while `claude` itself is absent.
+    let codex_pane = f.start("codex", RECORD);
+    let codex_target = f.ws.tmux_target_for("codex");
+    let codex_scoped = tmux::scoped_target_tag(&f.ws, &codex_target);
+    let sess_id = f.tmux(&["display-message", "-p", "-t", &codex_pane.id, "#{session_id}"]);
+    f.tmux(&["set-option", "-p", "-t", &codex_pane.id, "@peerswarm_target", &codex_scoped]);
+    f.tmux(&["set-option", "-t", &sess_id, "@peerswarm_managed_target", &codex_scoped]);
+    f.tmux(&["new-window", "-t", &sess_id, "-n", "user-shell", "sleep 60"]);
+
+    let claude_sess = f.ws.tmux_target_for("claude");
+    f.scratch.track_session(&claude_sess);
+    f.tmux(&["rename-session", "-t", &sess_id, &claude_sess]);
+
+    assert_eq!(
+        find_pane(&f.ws, "claude").err().unwrap().code,
+        "no_pane",
+        "extra untagged pane in a foreign-marked session must never be exposed for missing claude"
+    );
+}
+
+#[test]
+fn r4_i4_session_name_with_comma_and_special_chars_remains_controllable() {
+    let mut f = fx();
+    // Explicit session_name containing comma `,`, brace `}`, and hash `#` (all valid tmux session chars).
+    f.ws.config.tmux.session_name = Some("team,one}x#2".into());
+    let pane = f.start("claude", RECORD);
+    assert!(pane.session_name.contains(','), "expected comma in session name: {}", pane.session_name);
+    assert!(look(&pane, "claude").unwrap().is_some(), "look must succeed with comma/special chars");
+    assert!(
+        matches!(
+            press(&pane, &send_command(&pane, &Send::Bytes(b"OK_COMMA".to_vec())), false),
+            Pressed::Sent
+        ),
+        "press must succeed for valid tmux session name containing comma/braces/hash"
+    );
+    assert_eq!(f.got_after(0, 8), b"OK_COMMA");
+
+    // Once renamed away, the same guard must still fail closed!
+    let sess_id = f.tmux(&["display-message", "-p", "-t", &pane.id, "#{session_id}"]);
+    let moved = "team,other}x#2";
+    f.scratch.track_session(moved);
+    f.tmux(&["rename-session", "-t", &sess_id, moved]);
+    assert!(
+        matches!(
+            press(&pane, &send_command(&pane, &Send::Bytes(b"NOPE".to_vec())), false),
+            Pressed::Refused("changed")
+        ),
+        "renamed comma-session pane must still fail closed as changed"
+    );
+    assert_eq!(f.got(), b"OK_COMMA");
+}
