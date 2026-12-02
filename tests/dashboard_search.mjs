@@ -10,7 +10,8 @@ const el = (id) => {
   if (!elements.has(id)) elements.set(id, { textContent: '', value: '', placeholder: '', focus() {} });
   return elements.get(id);
 };
-let paneEnumerations = 0;
+let paneEnumerations = 0, timerId = 0;
+const timers = new Map(), openedItems = [];
 const t = '2026-01-02T10:00:00Z';
 const ctx = {
   SNAP: {
@@ -30,10 +31,11 @@ const ctx = {
   sorted: (_list, rows) => rows.slice(), sortChip: () => '', pvar: () => '#fff', tag: (s) => s, pn: (s) => s, CHEV: '',
   api: (url) => { calls.push(url); return new Promise((resolve, reject) => { resolve.reject = reject; deferred.push(resolve); }); },
   toast: (message) => toasts.push(message),
-  URLSearchParams, clearTimeout() {}, window: {},
+  URLSearchParams, setTimeout: (fn, delay) => { const id = ++timerId; timers.set(id, { fn, delay }); return id; },
+  clearTimeout: id => timers.delete(id), window: {}, openItem: id => openedItems.push(id),
 };
 vm.createContext(ctx);
-vm.runInContext('let SEARCH_T = 0;\n' + page.slice(a, b) + '\nObject.assign(globalThis, { SEARCH, openSearch, openSessionSearch, runSearch });', ctx);
+vm.runInContext('let SEARCH_T = 0;\n' + page.slice(a, b) + '\nObject.assign(globalThis, { SEARCH, openSearch, openSessionSearch, searchInputChanged, runSearch });', ctx);
 // Execute the real scope/button actions and contextual fallback entry points.
 const action = (key) => {
   const match = page.match(new RegExp('^\\s*' + key + '\\(([^)]*)\\)\\s*\\{([^}]+)\\}', 'm'));
@@ -42,6 +44,15 @@ const action = (key) => {
 };
 const scope = action("'search-scope'"), sessionButton = action("'sess-search'");
 const generalButton = action('search');
+ctx.ACT = { 'item-page': action("'item-page'") };
+const hStart = page.indexOf('  hit(d) {'), hEnd = page.indexOf('\n  },\n};', hStart);
+assert.ok(hStart >= 0 && hEnd > hStart);
+const hitAction = vm.runInContext('(function(d) {' + page.slice(hStart + '  hit(d) {'.length, hEnd) + '})', ctx);
+const fireTimer = () => {
+  assert.equal(timers.size, 1);
+  const [id, timer] = [...timers][0]; timers.delete(id); timer.fn();
+};
+
 vm.runInContext(page.slice(page.indexOf('function openThread(tid)'), page.indexOf('function openRef(type, id)')), ctx);
 const ids = () => [...ctx.SEARCH.hits].map(h => h.nav.id).sort((a, b) => String(a).localeCompare(String(b)));
 const types = () => [...ctx.SEARCH.hits].map(h => h.type);
@@ -72,7 +83,7 @@ for (const q of ['12', '#12', 'item #12', 'Item 012']) {
   ctx.openSearch(q, 'all');
   assert.deepEqual(ids(), [12]);
   assert.deepEqual(types(), ['item']);
-  assert.deepEqual({ ...ctx.SEARCH.hits[0].nav }, { act: 'item', id: 12 });
+  assert.deepEqual({ ...ctx.SEARCH.hits[0].nav }, { act: 'item-page', id: 12 });
   assert.ok(rendered.get('searchResults').includes('#12 Example project'));
 }
 ctx.openSearch('7');
@@ -86,18 +97,28 @@ ctx.openSearch('12', 'all');
 ctx.SNAP.capabilities.push('item.detail');
 const oldItem = { id: 103, owner_peer: 'agy', title: 'Archived project', body: 'Earlier work summary', updated_at: t };
 const itemReply = (item) => ({ ok: true, status: 200, json: async () => item });
-ctx.openSearch('#103', 'all');
+// Typing prefixes does not fetch expensive detail until the longer debounce settles.
+for (const q of ['1', '10', '103']) {
+  ctx.searchInputChanged(q);
+  assert.equal(timers.size, 1);
+  assert.equal([...timers.values()][0].delay, 500);
+  assert.equal(calls.length, 0);
+}
+fireTimer();
 assert.equal(calls.pop(), '/api/item?id=103');
 assert.equal(ctx.SEARCH.busy, true);
 deferred.shift()(itemReply(oldItem)); await flush();
 assert.deepEqual(ids(), [103]);
-assert.equal(ctx.SEARCH.hits[0].nav.act, 'item');
+assert.equal(ctx.SEARCH.hits[0].nav.act, 'item-page');
+hitAction({ i: 0 });
+assert.deepEqual(openedItems, [103], 'the actual hit dispatcher opens the full item page');
 assert.ok(rendered.get('searchResults').includes('#103 Archived project'));
 assert.equal(ctx.SEARCH.busy, false);
 scope({ peer: 'codex' });
 assert.equal(calls.pop(), '/api/item?id=103');
 deferred.shift()(itemReply(oldItem)); await flush();
 assert.deepEqual(ids(), []);
+assert.equal(ctx.SEARCH.note, 'Item #103 belongs to a different peer.');
 assert.equal(ctx.SEARCH.busy, false);
 ctx.openSearch('#103', 'agy');
 assert.equal(calls.pop(), '/api/item?id=103');
@@ -111,6 +132,7 @@ deferred.shift()({ ok: false, status: 404 }); await flush();
 assert.deepEqual(ids(), []);
 assert.equal(ctx.SEARCH.busy, false);
 assert.ok(rendered.get('searchResults').includes('No match.'));
+assert.equal(ctx.SEARCH.note, 'No item #104.');
 ctx.openSearch('105', 'all');
 assert.equal(calls.pop(), '/api/item?id=105');
 deferred.shift()({ ok: false, status: 500 }); await flush();
@@ -126,6 +148,22 @@ deferred.shift()(itemReply(oldItem)); await flush();
 assert.deepEqual(ids(), [12]);
 assert.equal(rendered.get('searchResults'), currentItemHtml);
 assert.equal(ctx.SEARCH.busy, false);
+// A stale ordinary miss cannot replace the newer result or note.
+ctx.openSearch('104', 'all'); calls.pop();
+ctx.openSearch('12');
+const latestHtml = rendered.get('searchResults'), latestNote = ctx.SEARCH.note;
+deferred.shift()({ ok: false, status: 404 }); await flush();
+assert.equal(ctx.SEARCH.note, latestNote);
+assert.equal(rendered.get('searchResults'), latestHtml);
+// An explicit search (Enter) consumes the pending input debounce instead of sending twice.
+ctx.searchInputChanged('103');
+assert.equal(timers.size, 1);
+const explicit = ctx.runSearch(false);
+assert.equal(timers.size, 0);
+assert.equal(calls.pop(), '/api/item?id=103');
+deferred.shift()(itemReply(oldItem)); await explicit;
+assert.deepEqual(ids(), [103]);
+assert.equal(calls.length, 0);
 ctx.SNAP.capabilities = ['search', 'session'];
 ctx.openSearch('#103');
 assert.deepEqual(ids(), []);
