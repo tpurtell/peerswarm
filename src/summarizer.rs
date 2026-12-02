@@ -1992,13 +1992,16 @@ Rules:
 const SYS_COMPLETION_PROMPT: &str = r#"You write one ticker line for a phone dashboard about the latest change to one thing (a work item, a merge or a milestone) in a multi-agent engineering swarm.
 Return ONLY valid JSON: {"short_title":"...","summary":"..."}
 Rules:
-- summary: exactly one plain sentence, at most 90 characters, with the outcome in the first few words.
-- If it succeeded: say what it delivers, proves or unblocks. If it failed or was rejected: say what went wrong and what it holds up. If it was stopped or cancelled: say why, when known.
-- If it is a new work item: say what it is for. It has no outcome yet, so do not invent one.
-- If a work item became blocked: say what it is waiting on.
-- If a milestone closed: that is a release. Say what shipped.
-- Do not repeat the kind, the number or the status word; a chip beside the line already shows them. No markdown, no quotes.
-- short_title: 2-4 plain words naming the subject."#;
+- summary: one line in two parts, "Title: detail". Example: "Mail unread fix: chat read marks now count for mail sent to you".
+- Title: 2 to 5 plain words that name the piece of work clearly, as a person would call it. Then a colon and one space.
+- Detail: a short sentence fragment with the concrete thing to know. No full stop at the end.
+- The whole line is at most 100 characters. Use exactly one ": ", between the title and the detail.
+- Detail if it succeeded: what it delivers, proves or unblocks. If a merge landed: what landed. If it failed or was rejected: what went wrong and what it holds up. If it was stopped or cancelled: why, when known.
+- Detail if it is a new work item: what it is for. It has no outcome yet, so do not invent one.
+- Detail if a work item became blocked: what it is waiting on.
+- Detail if a milestone closed: that is a release. What shipped.
+- Do not repeat the kind, the number or the status word, in the title or the detail; a chip beside the line already shows them. No markdown, no quotes.
+- short_title: the same title as in the summary, without the colon."#;
 
 fn path_has_operator_uploads_component(path: &Path) -> bool {
     path.components().any(|c| match c {
@@ -4298,6 +4301,23 @@ mod tests {
     }
 
     #[test]
+    fn ticker_line_rules_ask_for_a_short_title_then_a_fragment() {
+        let p = SYS_COMPLETION_PROMPT;
+        for rule in ["\"Title: detail\"", "Title: 2 to 5 plain words", "a colon and one space", "No full stop at the end", "at most 100 characters",
+            "exactly one \": \"", "new work item: what it is for", "became blocked: what it is waiting on", "milestone closed: that is a release. What shipped",
+            "If a merge landed: what landed", "Do not repeat the kind, the number or the status word", "Mail unread fix: chat read marks now count for mail sent to you"] {
+            assert!(p.contains(rule), "the ticker rules no longer say: {rule}");
+        }
+        assert!(!p.contains("exactly one plain sentence"), "the one-sentence rule is gone");
+        // The reply is still the JSON every summary uses, so nothing else about parsing or storing changes.
+        assert!(p.contains(r#"Return ONLY valid JSON: {"short_title":"...","summary":"..."}"#));
+        let parsed = parse_llm_json_response_v2(
+            r#"{"choices":[{"message":{"content":"{\"short_title\":\"Mail unread fix\",\"summary\":\"Mail unread fix: chat read marks now count for mail sent to you\"}"}}]}"#,
+        ).unwrap();
+        assert_eq!(parsed.summary, "Mail unread fix: chat read marks now count for mail sent to you");
+    }
+
+    #[test]
     fn ticker_line_is_off_when_the_summarizer_is_off() {
         let (_tmp, ws, conn) = temp_workspace();
         moved_item(&conn, 1, "done", "2026-12-02T02:00:00Z");
@@ -5434,8 +5454,8 @@ mod tests {
             "Summarize what coordinator 'TAG000", "Summarize the operator<->TAG000",
             "Summarize review #", "Summarize merge #", "Condense this work item", "Condense this subagent", "Summarize the operator<->claude chat",
             "Summarize this mail thread", "Condense this peer mail", "Summarize this engineering artifact", "Active WIP items",
-            "Write the ticker line for this merge", "Write the ticker line for this item that just finished",
-            "Write the ticker line for this new work item", "Write the ticker line for this milestone"] {
+            "no full stop, for this merge that just finished", "no full stop, for this item that just finished",
+            "no full stop, for this new work item", "no full stop, for this milestone"] {
             assert!(requests.iter().any(|r| r.contains(start)), "no request: {start}");
         }
         let (mut missing, mut leaked) = (Vec::new(), Vec::new());

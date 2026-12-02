@@ -34,6 +34,13 @@ const tickerCode = cut('// ---------- NOW: just finished ----------', 'const TIC
 }
 
 // ---- a fake list: enough of the DOM for renderDone ----
+const unesc = (h) => h.replace(/<[^>]+>/g, '').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"').replace(/&#39;/g, "'").replace(/&amp;/g, '&');
+function inner(html) { // an element whose markup can be set, and whose text is that markup without its tags
+  const el = { html };
+  Object.defineProperty(el, 'innerHTML', { get() { return el.html; }, set(v) { el.html = v; } });
+  Object.defineProperty(el, 'textContent', { get() { return unesc(el.html); }, set(v) { el.html = esc(v); } });
+  return el;
+}
 function fakeCard() {
   const card = { hidden: true, builds: 0, rows: [], _html: '' };
   Object.defineProperty(card, 'innerHTML', {
@@ -44,7 +51,7 @@ function fakeCard() {
         const text = { cls: new Set(/class="tk-text wait"/.test(m[3]) ? ['wait'] : []), scrollLeft: 0, scrollWidth: 300, clientWidth: 200 };
         text.classList = { toggle: (c, on) => { if (on) text.cls.add(c); else text.cls.delete(c); }, contains: (c) => text.cls.has(c) };
         const parts = { '.tk-text': text,
-          '.tk-in': { textContent: /<span class="tk-in">([\s\S]*?)<\/span>/.exec(m[3])[1] },
+          '.tk-in': inner(/<span class="tk-in">([\s\S]*?)<\/span>/.exec(m[3])[1]),
           '.tk-more': { textContent: /<span class="tk-more">([\s\S]*?)<\/span>/.exec(m[3])[1] },
           '.tk-age': { textContent: /<span class="tk-age"[^>]*>([\s\S]*?)<\/span>/.exec(m[3])[1] },
           '.tk-sr': { textContent: /<span class="sr tk-sr">([\s\S]*?)<\/span>/.exec(m[3])[1] } };
@@ -107,7 +114,7 @@ function makeApp(over = {}) {
     ...over,
   };
   vm.createContext(ctx);
-  vm.runInContext(tickerCode + '\nthis.app = { doneRows, doneView, doneRowHtml, renderDone, doneAskLine, makeTicker, DONE, jobEvents, jobLineHtml, jobListHtml, renderJobLine, JOBLINE, doneToggle, JOBS_KEY };', ctx);
+  vm.runInContext(tickerCode + '\nthis.app = { doneRows, doneView, doneRowHtml, renderDone, doneAskLine, makeTicker, DONE, doneLineHtml, jobEvents, jobLineHtml, jobListHtml, renderJobLine, JOBLINE, doneToggle, JOBS_KEY };', ctx);
   return ctx;
 }
 const row = (type, id, status, tone, extra = {}) => ({ key: `${type}:${id}`, type, id, status, tone, title: `${type} ${id} title`, at: `t${id}`, peer: 'codex', line: null, ...extra });
@@ -746,6 +753,37 @@ const line = (overflow) => ({ scrollLeft: 0, scrollWidth: 200 + overflow, client
   k.document.activeElement = other;
   k.SNAP = snap([e(15, 'launched', '03:00'), e(14, 'launched', '02:50')]); k.app.renderDone();
   assert.equal(k.document.activeElement, other, 'focus elsewhere on the page is never taken');
+}
+
+// ---- 10. "Title: detail" lines (item #210): the title is set stronger, and nothing else about the line changes ----
+{
+  const c = makeApp();
+  const html = (r) => c.app.doneLineHtml(c.app.doneView(r));
+  assert.equal(html(row('item', 1, 'done', 'good', { line: 'Mail unread fix: chat read marks now count for mail sent to you' })),
+    '<b class="tk-t">Mail unread fix</b>: chat read marks now count for mail sent to you');
+  assert.equal(html(row('item', 1, 'done', 'good', { line: 'A line with no colon at all' })), 'A line with no colon at all', 'no colon: plain text');
+  assert.equal(html(row('item', 1, 'done', 'good', { line: 'Odd:no space after it' })), 'Odd:no space after it');
+  assert.equal(html(row('item', 1, 'done', 'good', { line: ': starts with it' })), ': starts with it');
+  const far = 'This sentence runs on for quite a long while before it ever gets to: a colon';
+  assert.equal(html(row('item', 1, 'done', 'good', { line: far })), far, 'a colon far into the line is not a title');
+  assert.equal(html(row('item', 1, 'created', 'info', { title: 'ERNIE 5.5 Flash: wire the cache' })), 'ERNIE 5.5 Flash: wire the cache', "no line yet: the item's own name is shown plain, colon or not");
+  assert.equal(html(row('item', 1, 'done', 'good', { line: 'Two: colons: here' })), '<b class="tk-t">Two</b>: colons: here', 'only the first one splits');
+  assert.equal(html(row('item', 1, 'done', 'good', { line: '<img src=x>: "><script>x</script>' })), '<b class="tk-t">&lt;img src=x&gt;</b>: &quot;&gt;&lt;script&gt;x&lt;/script&gt;', 'both parts are escaped');
+  assert.match(page, /\.tk-t \{ font-weight: 650; \}/);
+
+  // drawn in the row, and patched in place when it arrives later
+  c.SNAP.completions = [row('item', 3, 'done', 'good', { line: 'Kernel port: landed and unblocks the bench' }), row('item', 2, 'created', 'info')];
+  c.app.renderDone();
+  assert.ok(c.card.rows[0].html.includes('<span class="tk-in"><b class="tk-t">Kernel port</b>: landed and unblocks the bench</span>'));
+  assert.equal(c.card.rows[0].parts['.tk-in'].textContent, 'Kernel port: landed and unblocks the bench', 'the text itself is unchanged');
+  assert.equal(c.card.rows[1].parts['.tk-in'].innerHTML, 'item 2 title');
+  c.SNAP = { capabilities: ['completions', 'job_events'], job_events: [], completions: [c.SNAP.completions[0], row('item', 2, 'created', 'info', { line: 'Jobs list: unfolds the jobs line into rows' })] };
+  c.app.renderDone();
+  assert.equal(c.card.builds, 1, 'still patched in place');
+  assert.equal(c.card.rows[1].parts['.tk-in'].innerHTML, '<b class="tk-t">Jobs list</b>: unfolds the jobs line into rows');
+  assert.deepEqual(c.calls.changed, [1]);
+  c.app.renderDone();
+  assert.deepEqual(c.calls.changed, [1], 'the same line is not written again');
 }
 
 console.log('dashboard_home_ticker: ok');

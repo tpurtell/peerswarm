@@ -25,6 +25,8 @@ const LINE_KEEP_DAYS: i64 = 7;
 const ITEM_MERGE_WINDOW_SECS: i64 = 600;
 /// How far back item status changes are looked for, in events.
 const ITEM_EVENT_WINDOW: i64 = 5000;
+/// The format of a ticker line. v2: "Title: detail" (a short work title, then a fragment). v1 was one sentence.
+const LINE_FORMAT: &str = "v2";
 /// Events on the jobs line.
 pub const JOB_EVENTS: usize = 30;
 
@@ -52,9 +54,10 @@ pub struct Completion {
 }
 
 impl Completion {
-    /// One sentence per change: the hash moves when the thing changes again.
+    /// One line per change: the hash moves when the thing changes again. It also carries the line's format, so lines
+    /// written in an older format stop matching and are written again when the page next asks.
     pub fn source_hash(&self) -> String {
-        content_hash(&format!("completion|{}|{}|{}", self.key, self.status, self.at))
+        content_hash(&format!("completion|{LINE_FORMAT}|{}|{}|{}", self.key, self.status, self.at))
     }
 }
 
@@ -365,12 +368,17 @@ pub fn prompt(
     shorten: &dyn Fn(&str, usize) -> String,
 ) -> String {
     let what = match (c.kind.as_str(), c.status.as_str()) {
-        ("item", "created") => "this new work item. It was just created and has no outcome yet: say what it is for.".to_string(),
-        ("item", "blocked") => "this work item, which just became blocked: say what it is waiting on.".to_string(),
-        ("milestone", _) => "this milestone, which was just closed. That is a release: say what shipped.".to_string(),
+        ("item", "created") => "this new work item. It was just created and has no outcome yet: the detail says what it is for.".to_string(),
+        ("item", "blocked") => "this work item, which just became blocked: the detail says what it is waiting on.".to_string(),
+        ("milestone", _) => "this milestone, which was just closed. That is a release: the detail says what shipped.".to_string(),
+        ("merge", "merged") => "this merge that just finished: the detail says what landed.\nHow it ended: merged".to_string(),
         (kind, status) => format!("this {kind} that just finished.\nHow it ended: {status}"),
     };
-    let mut p = format!("Write the ticker line for {what}\nName: {}\n{}", scrub(&c.title), shorten(&c.detail, 700));
+    let mut p = format!(
+        "Write the ticker line, as a 2 to 5 word title, a colon, then a short fragment with no full stop, for {what}\nName: {}\n{}",
+        scrub(&c.title),
+        shorten(&c.detail, 700)
+    );
     if !comments.is_empty() {
         p.push_str("\nLatest comments:\n");
         p.push_str(&comments.join("\n"));
@@ -643,6 +651,19 @@ mod tests {
         assert!(c.line_at.is_some());
         assert_eq!(recent(&conn, LIMIT).unwrap()[0].line, c.line);
 
+        // a line written before the "Title: detail" format has the old hash: it is not shown, so it gets written again
+        let old_format = content_hash(&format!("completion|{}|{}|{}", c.key, c.status, c.at));
+        assert_ne!(old_format, c.source_hash());
+        assert_eq!(c.source_hash(), content_hash(&format!("completion|v2|{}|{}|{}", c.key, c.status, c.at)));
+        crate::summarizer::upsert_summary(&conn, "completion", "item:40", &old_format, "Kernel port", "An old one-sentence line.", "m").unwrap();
+        assert!(lookup(&conn, "item:40").unwrap().unwrap().line.is_none(), "an old-format line stops matching");
+        assert!(recent(&conn, LIMIT).unwrap()[0].line.is_none());
+        crate::summarizer::upsert_summary(&conn, "completion", "item:40", &c.source_hash(), "Kernel port", "Kernel port: landed and unblocks the bench", "m").unwrap();
+        assert_eq!(lookup(&conn, "item:40").unwrap().unwrap().line.as_deref(), Some("Kernel port: landed and unblocks the bench"));
+        // other kinds of summary are not touched by the format change
+        crate::summarizer::upsert_summary(&conn, "item", "40", "h", "t", "an ordinary item summary", "m").unwrap();
+        assert_eq!(crate::summarizer::get_summary(&conn, "item", "40").unwrap().unwrap().source_hash, "h");
+
         moved(&conn, 40, "blocked", "2026-12-02T05:00:00Z");
         let again = lookup(&conn, "item:40").unwrap().unwrap();
         assert_ne!(again.source_hash(), c.source_hash());
@@ -699,20 +720,24 @@ mod tests {
         item(&conn, 50, "Rotate sk-live-abc", "open", "2026-12-02T01:00:00Z");
         assert!(!wants_comments(&lookup(&conn, "item:50").unwrap().unwrap()));
         let p = ask("item:50");
-        assert!(p.contains("new work item") && p.contains("say what it is for") && p.contains("Name: Rotate [redacted]") && p.contains("Description: Why it exists"), "{p}");
+        assert!(p.contains("new work item") && p.contains("the detail says what it is for") && p.contains("Name: Rotate [redacted]") && p.contains("Description: Why it exists"), "{p}");
+        assert!(p.starts_with("Write the ticker line, as a 2 to 5 word title, a colon, then a short fragment with no full stop, for this new work item."), "{p}");
         assert!(!p.contains("How it ended") && !p.contains("sk-live-abc"), "{p}");
 
         moved(&conn, 50, "blocked", "2026-12-02T02:00:00Z");
         assert!(wants_comments(&lookup(&conn, "item:50").unwrap().unwrap()));
         let p = ask("item:50");
-        assert!(p.contains("just became blocked: say what it is waiting on") && p.contains("agy: waiting on K2"), "{p}");
+        assert!(p.contains("just became blocked: the detail says what it is waiting on") && p.contains("agy: waiting on K2"), "{p}");
 
         moved(&conn, 50, "done", "2026-12-02T04:00:00Z");
         assert!(ask("item:50").contains("this item that just finished.\nHow it ended: done"));
         merge(&conn, 3, None, "rejected", "2026-12-02T04:00:00Z");
         assert!(ask("merge:3").contains("this merge that just finished.\nHow it ended: rejected"));
+        merge(&conn, 4, None, "merged", "2026-12-02T04:00:00Z");
+        let p = ask("merge:4");
+        assert!(p.contains("this merge that just finished: the detail says what landed.\nHow it ended: merged") && p.contains("a 2 to 5 word title, a colon"), "{p}");
         conn.execute("INSERT INTO milestones (id, title, description, status, created_at, updated_at) VALUES (1, 'v8', 'KV formats', 'closed', ?1, ?1)", [OLD]).unwrap();
         let p = ask("milestone:1");
-        assert!(p.contains("That is a release: say what shipped") && p.contains("Name: v8") && p.contains("Description: KV formats"), "{p}");
+        assert!(p.contains("That is a release: the detail says what shipped") && p.contains("Name: v8") && p.contains("Description: KV formats"), "{p}");
     }
 }
