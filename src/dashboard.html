@@ -186,6 +186,9 @@
   .msc .tag { flex: none; }
   .mscs.rv { grid-template-columns: repeat(auto-fit, minmax(96px, 1fr)); padding-top: 4px; }
   .mscs.rv .msc { padding: 6px 10px; }
+  /* Work > Reviews: keep the order chip opposite the OCR switches; let the header wrap on narrow screens. */
+  .rv-head { flex-wrap: wrap; }
+  .rv-head .sw-stack { margin-left: auto; }
   /* Work > Reviews: the green checks, and the rounds inside an open piece of work */
   .pill.shipped::before { display: none; }
   .rw-rounds { border: 1px solid var(--line); border-radius: 12px; }
@@ -1623,7 +1626,7 @@ const SORTS = { // list -> { title, opts: [[id, label, arrow, compare, how a scr
     ['oldest', 'Oldest', '↑', byNum(j => j.id, 1), 'oldest first'],
     ['longest', 'Longest', '↓', byNum(jobSpan), 'longest running first'],
     ['name', 'Name', 'A–Z', byAll(byStr(j => j.name), byNum(j => j.id)), 'by name']] },
-  reviews: { title: 'Order of reviews', opts: [
+  reviews: { title: 'Order of review work', opts: [
     ['pending', 'Pending first', '', byAll(byNum(REVIEW_RANK, 1), byNum(at(r => r.updated_at))), 'waiting on a reviewer first, then most recently updated'],
     ['updated', 'Updated', '↓', byNum(at(r => r.updated_at)), 'most recently updated first'],
     ['findings', 'Most findings', '↓', byAll(byNum(r => (r.blockers_count || 0) * 10000 + (r.important_count || 0) * 100 + (r.nits_count || 0)), byNum(r => r.id)), 'most blockers first'],
@@ -3217,7 +3220,7 @@ function reviewFocus(to) { // puts the keyboard on a control of the Reviews list
   const box = $('reviewsBox'); if (!box || !to) return;
   const row = (k) => { const e = [...box.querySelectorAll('[data-xk]')].find(x => x.dataset.xk === k); return e ? e.querySelector(':scope > .xp-h') : null; };
   const el = (to[0] === 'row' || to[0] === 'xp' ? row(to[1]) : to[0] === 'more' ? box.querySelector('[data-act="more-reviews"]') : to[0] === 'rw' ? [...box.querySelectorAll('[data-act="rw"]')].find(e => e.dataset.k === to[1])
-    : to[0] === 'rv-view' ? box.querySelector(`.msc[data-v="${CSS.escape(to[1])}"]`) : null) || box.querySelector('.msc[aria-pressed="true"]');
+    : to[0] === 'sort' ? box.querySelector('.sortchip[data-list="reviews"]') : to[0] === 'rv-view' ? box.querySelector(`.msc[data-v="${CSS.escape(to[1])}"]`) : null) || box.querySelector('.msc[aria-pressed="true"]');
   if (el) el.focus({ preventScroll: true });
 }
 function reviewWorkRow(w, capped) {
@@ -3241,7 +3244,10 @@ function reviewWorkListHtml() {
   const sets = { unfinished: works.filter(w => !w.done), done: works.filter(w => w.done), all: works };
   if (!sets[RV_VIEW]) RV_VIEW = 'unfinished';
   const cmp = sortOpt('reviews')[3];
-  const list = sets[RV_VIEW].map((w, i) => [w, i]).sort((a, b) => (cmp ? cmp(a[0].p, b[0].p) : 0) || a[1] - b[1]).map(x => x[0]);
+  // Sort the visible work, not its individual rounds. Equal review sort keys use the review number,
+  // then the unique work key, so snapshot ordering changes cannot shuffle otherwise equal rows.
+  const keyOrder = byStr(w => w.key);
+  const list = sets[RV_VIEW].slice().sort((a, b) => (cmp ? cmp(a.p, b.p) : 0) || b.p.id - a.p.id || keyOrder(a, b));
   const rows = list.slice(0, RV_SHOWN[RV_VIEW] || 40), pin = PIN.rw != null && !rows.some(w => w.key === PIN.rw) ? list.find(w => w.key === PIN.rw) : null;
   if (pin) rows.push(pin);
   const left = list.length - rows.length, n = Math.min(40, left);
@@ -3249,7 +3255,6 @@ function reviewWorkListHtml() {
   const none = RV_VIEW === 'unfinished' ? 'No work is unfinished here.' : RV_VIEW === 'done' ? 'No finished work has a review here.' : 'No reviews, and no item in review.';
   return `<div class="mscs rv" role="group" aria-label="Which work is listed">${btn('unfinished', 'Unfinished')}${btn('done', 'Done')}${btn('all', 'All')}</div>
       ${capped ? `<div class="card-b t3" style="padding-top:0">This page has only the newest ${RV_CAP} reviews. Older rounds, and work whose reviews are all older, may be missing.</div>` : ''}
-      <div class="chips sortrow">${sortChip('reviews')}</div>
       <div class="list" style="border-top:1px solid var(--line)">${rows.map(w => reviewWorkRow(w, capped)).join('') || `<div class="empty">${none}</div>`}${left > 0 ? `<button class="btn ghost" data-act="more-reviews">Show ${n} more${left > n ? ` (${left} left)` : ''}</button>` : ''}</div>`;
 }
 function renderWork() {
@@ -3333,10 +3338,10 @@ function renderWork() {
         ocrNotes.push(tag(`${cd.vendor} cooldown ${fmtSecs(cd.remaining_secs)}`, 'p1'));
       }
     }
-    // A redraw keeps the keyboard on the view button, "Show more" or the row it was on.
+    // A redraw keeps the keyboard on the order chip, view button, "Show more" or the row it was on.
     const fa = document.activeElement, rbox = $('reviewsBox'), fd = fa && fa.dataset && rbox && rbox.contains(fa) ? fa.dataset : null;
-    const fk = !fd ? null : fd.act === 'rv-view' ? ['rv-view', fd.v] : fd.act === 'more-reviews' ? ['more', ''] : fd.act === 'rw' ? ['rw', fd.k] : fd.act === 'xp' && fa.parentElement && fa.parentElement.dataset.xk ? ['xp', fa.parentElement.dataset.xk] : null;
-    const drawn = put('reviewsBox', `<div class="card-h"${fbConfigured ? ' style="align-items:flex-start"' : ''}><div class="card-t">Reviews</div><span class="spacer"></span>${ocrSwitches}</div>
+    const fk = !fd ? null : fd.act === 'sort' && fd.list === 'reviews' ? ['sort', ''] : fd.act === 'rv-view' ? ['rv-view', fd.v] : fd.act === 'more-reviews' ? ['more', ''] : fd.act === 'rw' ? ['rw', fd.k] : fd.act === 'xp' && fa.parentElement && fa.parentElement.dataset.xk ? ['xp', fa.parentElement.dataset.xk] : null;
+    const drawn = put('reviewsBox', `<div class="card-h rv-head"${fbConfigured ? ' style="align-items:flex-start"' : ''}><div class="card-t">Reviews</div>${sortChip('reviews')}<span class="spacer"></span>${ocrSwitches}</div>
       ${ocrNotes.length ? `<div class="card-b meta" style="padding-bottom:8px">${ocrNotes.join('')}</div>` : ''}
       ${reviewWorkListHtml()}`);
     if (drawn && fk) reviewFocus(fk);

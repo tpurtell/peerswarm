@@ -11,15 +11,16 @@ assert.ok(a >= 0 && b > a, 'the Reviews code is where this test expects it');
 const esc = (s) => String(s ?? '').replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
 const ctx = {
   SNAP: null, X: new Set(), PIN: { rw: null }, CI1: {}, CHEV: '', esc,
-  MERGE_OPEN: (m) => !['merged', 'rejected', 'cancelled'].includes(m.status),
-  REVIEW_RANK: (r) => (r.status === 'pending' || r.status === 'in_progress' ? 0 : r.status === 'changes_requested' ? 1 : 2),
+  LS: { get: (_k, d) => d }, ms: (t) => Date.parse(t) || 0,
   st: (k, s) => ['neu', s === 'merged' ? 'landed' : String(s).replace(/_/g, ' ')], stPill: (k, s) => `<pill>${s}</pill>`,
   agoWords: () => '2h ago', ago: () => '2h', smNorm: () => null, getSummary: () => null, fmtRefs: (s) => esc(s),
   chip: (k, id) => `<chip ${k} ${id}>`, chips: (k, ids) => ids.map(id => `<chip ${k} ${id}>`).join(''),
-  reviewRow: (r) => `<review ${r.id}>`, sortOpt: () => [0, 0, 0, (x, y) => y.id - x.id], sortChip: () => '<sort>',
+  reviewRow: (r) => `<review ${r.id}>`,
   String, Array, Object, Map, Set, Math,
 };
-vm.runInNewContext(page.slice(a, b) + '\nObject.assign(globalThis, { reviewWorks, reviewWorkListHtml, reviewFocusAfterMore, hasLabel, setView: (v) => { RV_VIEW = v; }, RV_SHOWN });', ctx);
+const sortStart = page.indexOf('const byNum ='), sortEnd = page.indexOf('function setSort(', sortStart);
+assert.ok(sortStart >= 0 && sortEnd > sortStart, 'real shared list sort definitions');
+vm.runInNewContext(page.slice(sortStart, sortEnd) + '\n' + page.slice(a, b) + '\nObject.assign(globalThis, { reviewWorks, reviewWorkListHtml, reviewFocusAfterMore, hasLabel, setView: (v) => { RV_VIEW = v; }, setOrder: (v) => { SORT.reviews = v; }, sortOpt, RV_SHOWN });', ctx);
 
 const same = (x, y, m = 'the same values') => assert.equal(JSON.stringify(x), JSON.stringify(y), m);   // arrays made inside the vm are compared by value
 const item = (id, status, o = {}) => ({ id, title: 'Example item ' + id, status, labels: '', updated_at: '2026-01-02T10:00:00Z', ...o });
@@ -256,6 +257,40 @@ same(ctx.reviewFocusAfterMore(['a', 'b', 'z'], ['a', 'b', 'z'], true), ['more', 
 same(ctx.reviewFocusAfterMore(['a', 'b'], ['a', 'b'], false), ['row', 'b'], 'no new row and no button: the last row');
 same(ctx.reviewFocusAfterMore([], [], false), ['view', ''], 'nothing listed: the view button, never nothing');
 
+// 8a. The actual shared order options sort only the filtered top-level work, never its rounds.
+{
+  const rows = [
+    item(1, 'review'), item(2, 'review'), item(3, 'review'), item(4, 'done'),
+    item(5, 'review', { updated_at: '2026-01-02T08:00:00Z' }),
+  ];
+  const reviews = [
+    rev(10, { item_id: 1, status: 'pending', updated_at: '2026-01-02T09:00:00Z' }),
+    rev(20, { item_id: 2, status: 'changes_requested', blockers_count: 2, updated_at: '2026-01-02T11:00:00Z' }),
+    rev(30, { item_id: 3, important_count: 1, updated_at: '2026-01-02T10:00:00Z' }),
+    rev(40, { item_id: 4, updated_at: '2026-01-02T12:00:00Z' }),
+  ];
+  s = load(rows, reviews);
+  for (const [order, ids] of [
+    ['pending', [1, 2, 3, 5]], ['updated', [2, 3, 1, 5]], ['findings', [2, 3, 1, 5]],
+    ['newest', [3, 2, 1, 5]], ['oldest', [5, 1, 2, 3]],
+  ]) {
+    ctx.setOrder(order);
+    same(rowKeys(html('unfinished')), ids.map(i => 'item:' + i), order + ': sorted unfinished work');
+    same(rowKeys(html('done')), ['item:4'], order + ': the Done filter is unchanged');
+    assert.equal(count(html('all'), 'all'), 5, 'the sort does not change counts');
+  }
+  ctx.setOrder('unknown-option');
+  assert.equal(ctx.sortOpt('reviews')[0], 'pending', 'unknown saved option falls back to Pending first');
+  same(rowKeys(html('unfinished')), ['item:1', 'item:2', 'item:3', 'item:5'], 'default order unchanged');
+  // Ties for no-review rows have a unique deterministic work key, even if snapshots arrive in a different order.
+  const tied = [item(12, 'review'), item(10, 'review'), item(11, 'review')];
+  for (const snapshotRows of [tied, tied.slice().reverse()]) {
+    load(snapshotRows, []);
+    same(rowKeys(html('unfinished')), ['item:10', 'item:11', 'item:12'], 'equal sort values use numeric work keys');
+  }
+  ctx.setOrder('pending');
+}
+
 // 9. The whole page (#536): a fresh page opens Reviews on Unfinished, and the real buttons change the view and show more.
 {
   const els = new Map(), listeners = [], storage = new Map();
@@ -265,9 +300,10 @@ same(ctx.reviewFocusAfterMore([], [], false), ['view', ''], 'nothing listed: the
   const $ = (id) => { if (!els.has(id)) els.set(id, el(id)); return els.get(id); };
   const snap = { project: 'example', hostname: 'example', integration_branch: 'dev', master: 'agy', server_time: '2026-01-02T10:00:00Z', capabilities: [], peers: [{ id: 'agy', vendor: 'google', role: 'master', status: 'idle' }],
     milestones: [], items: [...Array.from({ length: 95 }, (_, i) => item(200 + i, 'review', { kind: 'feature', priority: 'p1' })), item(1, 'done', { kind: 'feature', priority: 'p1' })], reviews: [rev(9, { item_id: 1 })], merges: [], jobs: [], subagents: [], mail: [], events: [], artifacts: [], operator_asks: [], resources: [], hosts: [],
-    budget: { cluster: {}, peers: [], recommendations: [] }, summaries: {} };
+    budget: { cluster: {}, peers: [], recommendations: [] }, summaries: {},
+    ocr: { configured: true, enabled: true, fallback_configured: true, fallback_enabled: true, binary_found: true, key_configured: true } };
   const body = el('body');
-  const win = { document: { body, documentElement: el('html'), activeElement: body, hidden: false, getElementById: $, querySelector: () => null, querySelectorAll: () => [], createElement: () => el(),
+  const win = { innerWidth: 390, innerHeight: 844, document: { body, documentElement: el('html'), activeElement: body, hidden: false, getElementById: $, querySelector: () => null, querySelectorAll: () => [], createElement: () => el(),
       addEventListener: (t, f) => { if (t === 'click') listeners.push(f); }, removeEventListener() {} },
     location: { hash: '#work/reviews', search: '', pathname: '/', origin: 'http://localhost:7788' }, history: { state: null, replaceState() {}, pushState() {} },
     localStorage: { getItem: (k) => (storage.has(k) ? storage.get(k) : null), setItem: (k, v) => { storage.set(k, String(v)); }, removeItem: (k) => { storage.delete(k); } },
@@ -299,6 +335,32 @@ same(ctx.reviewFocusAfterMore([], [], false), ['view', ''], 'nothing listed: the
   same(now(), { pressed: 'unfinished', rows: 80, more: 'Show 15 more', counts: '95/1/96' }, 'a live update keeps the view and the rows shown');
   assert.equal(saved(), before, 'choosing a view and Show more save nothing, under any key');
   for (const [k, v] of storage) assert.ok(!/RV_VIEW|RV_SHOWN|unfinished|"rw:/.test(k + ' ' + v), 'nothing of the view is saved under ' + k);
+
+  // The header now offers the ordinary sort chip opposite the switches, not in an extra list row.
+  const header = box.innerHTML.slice(0, box.innerHTML.indexOf('<div class="mscs rv"'));
+  assert.ok(/class="card-h rv-head"/.test(header), 'responsive Reviews header');
+  assert.ok(header.indexOf('data-act="sort" data-list="reviews"') >= 0, 'the chip is in the top-level header');
+  assert.ok(header.indexOf('data-list="reviews"') < header.indexOf('data-act="ocr-toggle"'), 'the order is opposite the OCR switches');
+  assert.ok(header.includes('data-act="ocr-fallback-toggle"'), 'both switches remain');
+  assert.equal((box.innerHTML.match(/data-act="sort" data-list="reviews"/g) || []).length, 1, 'no duplicate below the filters');
+  assert.ok(header.includes('Pending first'), 'the fresh page names its default order');
+  const menu = $('sortMenu');
+  menu.querySelector = () => el(); menu.offsetWidth = 210; menu.offsetHeight = 200;
+  assert.equal(press({ act: 'sort', list: 'reviews' }), true);
+  assert.equal(menu.hidden, false, 'the existing order menu opens');
+  for (const opt of ['pending', 'updated', 'findings', 'newest', 'oldest'])
+    assert.ok(menu.innerHTML.includes(`data-opt="${opt}"`), 'menu option ' + opt);
+  assert.ok(menu.innerHTML.includes('aria-checked="true" data-act="sort-pick" data-list="reviews" data-opt="pending"'), 'the default is selected');
+  const stateBeforeSort = now();
+  assert.equal(press({ act: 'sort-pick', list: 'reviews', opt: 'updated' }), true);
+  assert.equal(menu.hidden, true, 'choosing an order closes the menu');
+  assert.equal(JSON.parse(storage.get('ps_sort')).reviews, 'updated', 'ordinary per-list persisted preference');
+  same(now(), stateBeforeSort, 'choosing an order leaves the active filter, counts and number shown intact');
+  assert.ok(box.innerHTML.includes('Order: most recently updated first.'), 'chip names the selected order');
+  win.applySnapshot({ ...snap, items: snap.items.map(i => ({ ...i, updated_at: '2026-01-02T12:00:00Z' })) });
+  assert.ok(box.innerHTML.includes('Order: most recently updated first.'), 'the order survives a redraw');
+  assert.equal(JSON.parse(storage.get('ps_sort')).reviews, 'updated', 'the preference stays saved');
+
 }
 
 console.log('Dashboard reviews checks passed');
