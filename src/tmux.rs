@@ -649,7 +649,7 @@ impl ScopedTestTmuxSocket {
     /// touching the default tmux server.
     pub fn preflight_start_scratch_server(&mut self, sentinel_session: &str) -> Result<()> {
         let validated = validate_test_tmux_socket(&self.socket_path, &self.owned_dir)?;
-        let out = Command::new("tmux")
+        let out = tmux_command()
             .env_remove("TMUX")
             .env_remove("TMUX_TMPDIR")
             .args([
@@ -728,7 +728,7 @@ impl Drop for ScopedTestTmuxSocket {
         // 1. Clean up every tracked session created by this test on our verified scratch socket
         for sess in &self.tracked_sessions {
             let exact_sess = format!("={sess}");
-            let _ = Command::new("tmux")
+            let _ = tmux_command()
                 .env_remove("TMUX")
                 .env_remove("TMUX_TMPDIR")
                 .args(["-S", sock_str, "kill-session", "-t", &exact_sess])
@@ -738,7 +738,7 @@ impl Drop for ScopedTestTmuxSocket {
         //    `socket_path` did not exist before `new()`), stop the scratch server cleanly.
         let mut cleanup_ok = true;
         if validated.exists() {
-            match Command::new("tmux")
+            match tmux_command()
                 .env_remove("TMUX")
                 .env_remove("TMUX_TMPDIR")
                 .args(["-S", sock_str, "kill-server"])
@@ -774,8 +774,23 @@ impl Drop for ScopedTestTmuxSocket {
     }
 }
 
-fn build_tmux_command() -> Result<Command> {
+/// Every PeerSwarm tmux client starts here. tmux writes control characters, such as the `0x1f` field separator of the
+/// pane lookup, as `_` to a client whose first set `LC_ALL`/`LC_CTYPE`/`LANG` doesn't name UTF-8 (an `env_clear`'d
+/// child, a bare systemd unit), and then no pane is found (#195). Such a caller's tmux gets `LC_ALL=C.UTF-8`. A UTF-8
+/// caller's environment, which a server this starts gives its sessions, is left as it is. (`tmux -u` would also work,
+/// but the test sandbox's tmux wrapper accepts only `-S` first.)
+pub(crate) fn tmux_command() -> Command {
     let mut cmd = Command::new("tmux");
+    let locale = ["LC_ALL", "LC_CTYPE", "LANG"].iter().find_map(|k| std::env::var_os(k).filter(|v| !v.is_empty()));
+    let locale = locale.map(|v| v.to_string_lossy().to_ascii_uppercase()).unwrap_or_default();
+    if !locale.contains("UTF-8") && !locale.contains("UTF8") {
+        cmd.env("LC_ALL", "C.UTF-8");
+    }
+    cmd
+}
+
+fn build_tmux_command() -> Result<Command> {
+    let mut cmd = tmux_command();
     if let Some(sock) = resolve_active_test_tmux_socket()? {
         cmd.env_remove("TMUX")
             .env_remove("TMUX_TMPDIR")
@@ -793,7 +808,7 @@ pub(crate) fn tmux_cmd(args: &[&str]) -> Result<std::process::Output> {
 }
 
 pub fn tmux_available() -> bool {
-    Command::new("tmux")
+    tmux_command()
         .arg("-V")
         .output()
         .map(|o| o.status.success())
