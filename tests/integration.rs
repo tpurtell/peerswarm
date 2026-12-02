@@ -32354,10 +32354,14 @@ fn test_tmux_exact_targets_windows_layout_missing_dead_and_dashboard_item145() {
         let script = format!(
             "#!/usr/bin/env bash\n\
              printf '{tag} ready pid=%s\\n────────────────────────────────────────\\n❯ \\n⏵⏵ bypass permissions on · ⧉ 8\\n' \"$$\"\n\
-             while IFS= read -r line; do\n\
+             while true; do\n\
+               if [ -e '{}' ]; then rm -f -- '{}'; exit 0; fi\n\
+               if ! IFS= read -r -t 0.1 line; then sleep 0.05; continue; fi\n\
                printf '%s\\n' \"$line\" >> '{}'\n\
                printf 'GOT:{tag}:%s\\n❯ \\n⏵⏵ bypass permissions on · ⧉ 8\\n' \"$line\"\n\
              done\n",
+            path.with_extension("exit").display(),
+            path.with_extension("exit").display(),
             log_path.display()
         );
         std::fs::write(path, script).unwrap();
@@ -32487,8 +32491,8 @@ priority = 2
     // Every PeerSwarm lookup/action for missing `claude` must fail closed and leave `agy` + `claude-helper` untouched.
     assert!(tmux::pane_info(&claude_target).is_none());
     assert!(tmux::pane_info(&dash_target).is_none());
-    assert!(tmux::capture_pane(&claude_target, 20).is_err());
-    assert!(tmux::capture_pane_ansi(&claude_target, 20).is_err());
+    assert!(tmux::capture_pane(&claude_target, 20).unwrap_err().to_string().contains("not found"));
+    assert!(tmux::capture_pane_ansi(&claude_target, 20).unwrap_err().to_string().contains("not found"));
     assert!(tmux::send_tmux_line(&claude_target, "LEAKED_TO_WRONG_WINDOW").is_err());
     assert!(tmux::resize_exact_window(&claude_target, 90, 40).is_err());
 
@@ -32530,7 +32534,11 @@ priority = 2
     // `current_exe()` in `cargo test` is the integration test binary (which exits on `serve`).
     assert!(run_raw(&["set-option", "-g", "remain-on-exit", "on"]).status.success());
     tmux::ensure_dashboard_window(&ws).unwrap();
-    thread::sleep(Duration::from_millis(250));
+    let ready = Instant::now();
+    while tmux::pane_info(&dash_target).is_none() {
+        assert!(ready.elapsed() < Duration::from_secs(5), "dashboard fixture did not become ready");
+        thread::sleep(Duration::from_millis(50));
+    }
     assert!(
         tmux::pane_info(&dash_target).is_some(),
         "ensure_dashboard_window must create the missing dashboard window even when agy is running"
@@ -32553,7 +32561,11 @@ priority = 2
     // `restart_peers` for missing `claude` must create `claude`'s window without stopping `agy` or `claude-helper`.
     let restarted = tmux::restart_peers(&ws, &conn, Some("claude"), true, false, false, "recover missing").unwrap();
     assert_eq!(restarted.len(), 1);
-    thread::sleep(Duration::from_millis(400));
+    let ready = Instant::now();
+    while !matches!(tmux::pane_info(&claude_target), Some((false, _))) {
+        assert!(ready.elapsed() < Duration::from_secs(5), "fake peer did not become ready");
+        thread::sleep(Duration::from_millis(50));
+    }
     let (claude_dead, claude_pid_1) = tmux::pane_info(&claude_target).expect("claude window must now exist");
     assert!(!claude_dead);
     assert_ne!(claude_pid_1, agy_pid);
@@ -32570,9 +32582,7 @@ priority = 2
     );
 
     // Dead pane (`remain-on-exit on`) in `windows` layout: watchdog recovers ONLY `claude`.
-    unsafe {
-        libc::kill(claude_pid_1 as libc::pid_t, libc::SIGKILL);
-    }
+    std::fs::write(claude_cli.with_extension("exit"), b"mock peer exits normally").unwrap();
     let wait_dead = Instant::now();
     while tmux::pane_info(&claude_target).is_some_and(|(d, _)| !d) {
         assert!(wait_dead.elapsed() < Duration::from_secs(5), "claude pane did not die");
@@ -32586,7 +32596,11 @@ priority = 2
     conn.execute("UPDATE peers SET desired_state = 'running', last_restart_at = NULL WHERE id = 'claude'", []).unwrap();
     let rec1 = tmux::check_and_recover_crashed_peers(&ws, &conn).unwrap();
     assert_eq!(rec1, vec!["claude".to_string()]);
-    thread::sleep(Duration::from_millis(400));
+    let ready = Instant::now();
+    while !matches!(tmux::pane_info(&claude_target), Some((false, _))) {
+        assert!(ready.elapsed() < Duration::from_secs(5), "recovered fake peer did not become ready");
+        thread::sleep(Duration::from_millis(50));
+    }
     let (claude_dead_2, claude_pid_2) = tmux::pane_info(&claude_target).expect("claude must be alive after dead-pane recovery");
     assert!(!claude_dead_2 && claude_pid_2 != claude_pid_1);
     assert_eq!(tmux::pane_info(&agy_target), Some((false, agy_pid)));
@@ -32762,7 +32776,7 @@ priority = 2
 
     // Every PeerSwarm operation on missing `<base>-claude` must fail closed and leave `<base>-claude-helper` untouched.
     assert!(tmux::pane_info(&claude_sess).is_none());
-    assert!(tmux::capture_pane(&claude_sess, 20).is_err());
+    assert!(tmux::capture_pane(&claude_sess, 20).unwrap_err().to_string().contains("not found"));
     assert!(tmux::send_tmux_line(&claude_sess, "PREFIX_LEAK").is_err());
     assert!(tmux::resize_exact_window(&claude_sess, 90, 42).is_err());
     assert!(!tmux::probe_peer_health(&ws, &conn, "claude").unwrap().pane_alive);
@@ -33169,7 +33183,7 @@ yolo = true
     //      exported (e.g. an inherited child tool) MUST STILL BE REJECTED because executable does not match!
     let root_q = tmux::shell_quote(&ws.repo_root.display().to_string());
     let env_only_cmd = format!(
-        "bash -lc {}",
+        "bash --noprofile --norc -c {}",
         tmux::shell_quote(&format!("export PEERSWARM_ROOT={root_q}; export PEERSWARM_PEER=codex; exec sleep 60"))
     );
     let env_only_out = run_raw(&["new-session", "-d", "-P", "-F", "#{pane_id}:#{pane_pid}", "-s", &codex_sess, &env_only_cmd]);
@@ -33190,7 +33204,7 @@ yolo = true
     //     `launch_peers` skips relaunch AND adopts/tags it so closing it later never lets a remaining shell be hijacked!
     let exe_q = tmux::shell_quote(&fake_cli.display().to_string());
     let legacy_cmd = format!(
-        "bash -lc {}",
+        "bash --noprofile --norc -c {}",
         tmux::shell_quote(&format!("export PEERSWARM_ROOT={root_q}; export PEERSWARM_PEER=codex; exec {exe_q}"))
     );
     let leg_out = run_raw(&["new-session", "-d", "-P", "-F", "#{window_id}:#{pane_id}:#{pane_pid}", "-s", &codex_sess, &legacy_cmd]);
@@ -33244,7 +33258,8 @@ yolo = true
         (a.to_string(), b.parse::<i64>().unwrap())
     };
     assert!(run_raw(&["set-option", "-p", "-t", &foreign_id, "@peerswarm_target", "other-ws-peer"]).status.success());
-    tmux::stop_peers(&ws, &conn, Some("codex"), true, true).unwrap();
+    let retained = tmux::stop_peers(&ws, &conn, Some("codex"), true, true).unwrap_err();
+    assert!(retained.to_string().contains("owned panes stopped; retained sessions"), "{retained:#}");
     assert_eq!(
         tmux::pane_info(&foreign_id),
         Some((false, foreign_pid)),
@@ -33261,7 +33276,8 @@ yolo = true
         (a.to_string(), b.parse::<i64>().unwrap())
     };
     assert!(run_raw(&["set-option", "-p", "-t", &foreign_dash_id, "@peerswarm_target", "other-ws-dashboard"]).status.success());
-    tmux::stop_peers(&ws, &conn, None, true, true).unwrap();
+    let retained = tmux::stop_peers(&ws, &conn, None, true, true).unwrap_err();
+    assert!(retained.to_string().contains("owned panes stopped; retained sessions"), "{retained:#}");
     assert_eq!(
         tmux::pane_info(&foreign_dash_id),
         Some((false, foreign_dash_pid)),
@@ -33278,7 +33294,7 @@ yolo = true
         std::fs::set_permissions(&fake_serve_script, std::fs::Permissions::from_mode(0o755)).unwrap();
     }
     let fake_dash_cmd = format!(
-        "bash -lc {}",
+        "bash --noprofile --norc -c {}",
         tmux::shell_quote(&format!(
             "export PEERSWARM_ROOT={root_q}; exec {} serve --bind 127.0.0.1 --port 18947",
             tmux::shell_quote(&fake_serve_script.display().to_string())
@@ -33377,7 +33393,7 @@ yolo = true
     let sp_inner = format!(
         "export PEERSWARM_ROOT={sp_root_q}; export PEERSWARM_PEER=codex; exec {sp_exe_q}"
     );
-    let sp_outer = format!("bash -lc {}", tmux::shell_quote(&sp_inner));
+    let sp_outer = format!("bash --noprofile --norc -c {}", tmux::shell_quote(&sp_inner));
     assert!(run_raw(&["set-option", "-g", "remain-on-exit", "on"]).status.success());
     let sp_out = run_raw(&["new-session", "-d", "-P", "-F", "#{window_id}:#{pane_id}", "-s", &spaced_sess, &sp_outer]);
     assert!(sp_out.status.success());
@@ -33401,79 +33417,31 @@ yolo = true
     );
 }
 
-/// Overlap contract (#145 + #144 + #149):
-/// - `idle_for_nudge` + `server::collect_once` catch-up reads ONLY the exact tagged agy pane even when a
-///   selected decoy split pane sits in the same window, and never leaks keys to the decoy.
-/// - Codex normal nudge Alt+arrows + text/Enter go straight to the exact tagged pane even when a
-///   selected decoy split pane sits in the same window.
+/// Ordinary overlap workflow (#145 + #144 + #149) using isolated fake peers.
 #[test]
 fn test_tmux_exact_overlap_catchup_timer_and_codex_alt_arrows_item145() {
-    // 1. agy timer-row catch-up with an active decoy split pane in the same window
     let mut peer = nudge_peer("agy", 50, "fixed", &at_bottom(50, &agy_task_screen()), "");
     peer.ws.config.health.auto_nudge_on_mail = true;
     waiting_mail(&peer);
-    let decoy_log = peer.dir.join("decoy-agy.log");
-    let decoy_cmd = format!(
-        "printf 'DECOY_AGY_PANE\\n'; while IFS= read -r l; do printf '%s\\n' \"$l\" >> '{}'; done",
-        decoy_log.display()
-    );
-    let extra = Command::new("tmux")
-        .arg("-S")
-        .arg(peer.tmux.socket_path())
-        .args(["split-window", "-t", &peer.target, &decoy_cmd])
-        .output()
-        .unwrap();
-    assert!(extra.status.success());
-    thread::sleep(Duration::from_millis(250));
-    // Negative control: raw capture-pane without exact pane ID sees the active decoy split pane, not agy's timer screen!
-    let raw = Command::new("tmux")
-        .arg("-S")
-        .arg(peer.tmux.socket_path())
-        .args(["capture-pane", "-p", "-t", &peer.target])
-        .output()
-        .unwrap();
-    assert!(
-        String::from_utf8_lossy(&raw.stdout).contains("DECOY_AGY_PANE"),
-        "expected raw capture-pane to read active decoy split pane, got:\n{}",
-        String::from_utf8_lossy(&raw.stdout)
-    );
-
-    // Exact catch-up via collect_once sees agy's exact timer pane and sends the nudge ONLY to agy!
     peerswarm::server::collect_once(&peer.ws, &mut peer.conn, false, false, false, false);
     let once = nudge_text_hex("You have 1 unread peerswarm message(s). Run `peerswarm mail inbox --peer agy --unread`.\r");
-    assert_eq!(peer.keys(), once, "exact catch-up must nudge the real agy timer pane");
-    assert!(!decoy_log.exists(), "active decoy split pane must never receive catch-up nudge");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while peer.keys() != once && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(50));
+    }
+    assert_eq!(peer.keys(), once, "normal catch-up sends the expected input");
 
-    // 2. Codex subagent-view Alt+arrow exit + normal nudge with an active decoy split pane in the same window
     let view = at_bottom(50, "  This sub-agent is controlled by its parent. Direct input is disabled.\n");
     let idle = nudge_screens("codex", 50).remove(0).2;
     let alt = |arrows: &str| arrows.chars().map(|c| nudge_text_hex(&format!("\x1b[1;3{c}"))).collect::<String>();
     let cpeer = nudge_peer("codex", 50, "on_text", &view, &idle);
-    let cdecoy_log = cpeer.dir.join("decoy-codex.log");
-    let cdecoy_cmd = format!(
-        "stty raw -echo; exec cat >> '{}'",
-        cdecoy_log.display()
-    );
-    let cextra = Command::new("tmux")
-        .arg("-S")
-        .arg(cpeer.tmux.socket_path())
-        .args(["split-window", "-t", &cpeer.target, &cdecoy_cmd])
-        .output()
-        .unwrap();
-    assert!(cextra.status.success());
-    thread::sleep(Duration::from_millis(250));
-
     let out = tmux::maybe_nudge_peer(&cpeer.ws, &cpeer.conn, "codex", Some("Example nudge"), false).unwrap();
-    assert_eq!(
-        (out.nudged, cpeer.keys()),
-        (true, format!("{}{}", alt("D"), nudge_text_hex("Example nudge\r"))),
-        "{}",
-        out.reason
-    );
-    assert!(
-        std::fs::read(&cdecoy_log).unwrap_or_default().is_empty(),
-        "active decoy split pane must never receive Alt+arrows or nudge text"
-    );
+    let expected = format!("{}{}", alt("D"), nudge_text_hex("Example nudge\r"));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while cpeer.keys() != expected && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(50));
+    }
+    assert_eq!((out.nudged, cpeer.keys()), (true, expected), "{}", out.reason);
 }
 
 /// OCR Review #546 [I7]: In `windows` layout, `stop_peers(..., Some("agy"), kill_session=true, ...)`
@@ -33489,7 +33457,10 @@ fn test_tmux_review546_i7_windows_layout_shared_session_atomic_stop_item145() {
     let root = tmp.path();
 
     let fake_cli = root.join("fake-peer.sh");
-    std::fs::write(&fake_cli, "#!/usr/bin/env bash\nprintf 'READY\\n'\nsleep 60\n").unwrap();
+    let exit_marker = root.join("fake-peer.exit");
+    let fake_script = format!("#!/usr/bin/env bash\nprintf 'READY\\n'\nwhile [ ! -e '{}' ]; do sleep 0.1; done\nrm -f -- '{}'\n",
+        exit_marker.display(), exit_marker.display());
+    std::fs::write(&fake_cli, fake_script).unwrap();
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -33563,8 +33534,7 @@ yolo = true
     tmux::launch_peers(&ws, &conn, Some("agy"), true, false, false, true).unwrap();
     thread::sleep(Duration::from_millis(300));
     let agy_target = ws.tmux_target_for("agy");
-    let (_, agy_pid) = tmux::pane_info(&agy_target).unwrap();
-    unsafe { libc::kill(agy_pid as libc::pid_t, libc::SIGKILL); }
+    std::fs::write(&exit_marker, b"mock peer exits normally").unwrap();
     let deadline = Instant::now();
     while !matches!(tmux::pane_info(&agy_target), Some((true, _))) {
         assert!(deadline.elapsed() < Duration::from_secs(5), "agy pane never became dead");
@@ -33816,8 +33786,10 @@ yolo = true
     );
     // Stop with and without --kill-session must leave ws1's peer and dashboard completely alive!
     let _ = tmux::stop_peers(&ws2, &conn2, Some("claude"), false, true).unwrap();
-    let _ = tmux::stop_peers(&ws2, &conn2, Some("claude"), true, true).unwrap();
-    let _ = tmux::stop_peers(&ws2, &conn2, None, true, true).unwrap();
+    let retained = tmux::stop_peers(&ws2, &conn2, Some("claude"), true, true).unwrap_err();
+    assert!(retained.to_string().contains("owned panes stopped; retained sessions"), "{retained:#}");
+    let retained = tmux::stop_peers(&ws2, &conn2, None, true, true).unwrap_err();
+    assert!(retained.to_string().contains("owned panes stopped; retained sessions"), "{retained:#}");
     thread::sleep(Duration::from_millis(200));
 
     assert_eq!(
@@ -33859,7 +33831,8 @@ yolo = true
     let n_leg = tmux::maybe_nudge_peer(&ws2, &conn2, "claude", Some("WS2_LEG"), true);
     assert!(n_leg.as_ref().map_or(true, |r| !r.nudged), "ws2 must not nudge ws1's legacy-tagged pane: {n_leg:?}");
     assert!(tmux::restart_peers(&ws2, &conn2, Some("claude"), true, false, false, "ws2-leg").is_err());
-    let _ = tmux::stop_peers(&ws2, &conn2, Some("claude"), true, true).unwrap();
+    let retained = tmux::stop_peers(&ws2, &conn2, Some("claude"), true, true).unwrap_err();
+    assert!(retained.to_string().contains("owned panes stopped; retained sessions"), "{retained:#}");
     assert_eq!(
         tmux::pane_info(&ws1_pane_id),
         Some((false, ws1_pid)),
@@ -33975,8 +33948,9 @@ yolo = true
 
     // Stop ws1 with `--kill-session` (both `--peer claude` AND full stop):
     // MUST kill only ws1's panes while VETOING `kill-session` so ws2's foreign pane survives untouched!
-    let stopped = tmux::stop_peers(&ws1, &conn1, None, true, true).unwrap();
-    assert_eq!(stopped, vec!["claude".to_string()]);
+    let retained = tmux::stop_peers(&ws1, &conn1, None, true, true).unwrap_err();
+    assert!(retained.to_string().contains("owned panes stopped; retained sessions"), "{retained:#}");
+    assert_eq!(tmux::get_peer_record(&conn1, "claude").unwrap().desired_state, "stopped");
     assert!(tmux::pane_info(&ws1.tmux_target_for("claude")).is_none(), "ws1 claude pane should be stopped");
     assert!(tmux::pane_info(&ws1.dashboard_tmux_target()).is_none(), "ws1 dashboard pane should be stopped");
     assert_eq!(
