@@ -141,7 +141,7 @@ fn reminders_are_saved_before_they_are_sent() {
         set_due(&l.peer.conn, "claude", -10);
         assert_eq!(l.see(&a, 2), 0);
         assert_eq!(l.see(gone, 1) + l.see(&a, 2), 1);
-        assert_eq!(db::get_meta(&l.peer.conn, "version").as_deref(), Some("23"));
+        assert_eq!(db::get_meta(&l.peer.conn, "version").as_deref(), Some(db::SCHEMA_VERSION));
         for p in l.pushes.lock().unwrap().iter() {
             assert_eq!((p.title.as_str(), p.body.as_str(), p.url.as_str(), p.tag.as_str(), p.ask_id),
                 ("PeerSwarm: Claude needs you", "Open PeerSwarm to see what's waiting.", "/?inbox=1#terminal/claude", "peerswarm-asking-claude", None));

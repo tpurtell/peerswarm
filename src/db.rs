@@ -1271,7 +1271,7 @@ mod forward_only_guard_tests {
         let tmp = tempfile::tempdir().unwrap();
         let path = tmp.path().join("triggerless_v23.db");
         {
-            let conn = open_db(&path).unwrap();
+            let conn = open_db_for_version(&path, "23").unwrap();
             conn.execute(
                 "INSERT INTO items (title, created_at, updated_at) VALUES ('live-v23-row', '2026-12-02T00:00:00Z', '2026-12-02T00:00:00Z')",
                 [],
@@ -1395,9 +1395,9 @@ mod forward_only_guard_tests {
             .unwrap();
             // Inject a failure on the version bump to verify rollback atomicity.
             conn.execute_batch(
-                "CREATE TRIGGER fail_version_bump BEFORE INSERT ON schema_meta
-                 WHEN NEW.key = 'version' AND NEW.value = '23'
-                 BEGIN SELECT RAISE(ABORT, 'injected migration failure'); END;",
+                &format!("CREATE TRIGGER fail_version_bump BEFORE INSERT ON schema_meta
+                 WHEN NEW.key = 'version' AND NEW.value = '{SCHEMA_VERSION}'
+                 BEGIN SELECT RAISE(ABORT, 'injected migration failure'); END;"),
             )
             .unwrap();
         }
@@ -1413,7 +1413,7 @@ mod forward_only_guard_tests {
             raw.execute_batch("DROP TRIGGER fail_version_bump;").unwrap();
         }
 
-        // Now open_db migrates cleanly v22 -> v23.
+        // Now open_db migrates cleanly v22 -> this version.
         let conn = open_db(&path).unwrap();
         assert_eq!(get_meta(&conn, "version").as_deref(), Some(SCHEMA_VERSION));
         assert!(object_exists(&conn, "table", "budget_notice_state"));
@@ -1446,7 +1446,7 @@ mod forward_only_guard_tests {
 
         let err = open_db(&path).unwrap_err().to_string();
         assert!(
-            err.contains("database schema v99 is newer than this peerswarm binary (v23)")
+            err.contains(&format!("database schema v99 is newer than this peerswarm binary (v{SCHEMA_VERSION})"))
                 && err.contains("forward-only DB"),
             "unexpected higher-version error: {err}"
         );
