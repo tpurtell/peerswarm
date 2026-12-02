@@ -490,6 +490,7 @@ fn asked(conn: &Connection) -> Result<Vec<(i64, String)>> {
 
 /// Save one question's time and ID hash together, unless the ID was already saved. Only one of
 /// several copies can do this, even with several servers, or after a restart.
+// N questions in 3 hours cost O(N²) here, which is fine: one person asks, at most 2 at once, so N is a few hundred (tens of KB).
 fn reserve_question(conn: &Connection, hash: &str, now: i64) -> Result<Reserved> {
     let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
     let mut all = asked(&tx)?;
