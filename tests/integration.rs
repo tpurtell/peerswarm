@@ -30429,9 +30429,6 @@ impl UsageServer {
             .args(["serve", "--bind", "127.0.0.1", "--port", "0", "--no-watchdog", "--no-usage-probe", "--no-auto-failover", "--no-gh-watch"])
             .current_dir(&peer.ws.repo_root).env_clear()
             .env("PATH", std::env::var("PATH").unwrap()).env("HOME", &home).env("TMPDIR", std::env::temp_dir())
-            // A UTF-8 locale, as a real server has. Without one, tmux writes the 0x1f field separator that PeerSwarm's
-            // pane lookup uses since #145 as "_", and the server can find no pane.
-            .env("LANG", "C.UTF-8")
             .envs(tmux::test_tmux_isolation_job_env())
             .stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::piped())
             .spawn().unwrap();
@@ -30709,6 +30706,24 @@ fn test_refresh_changes_nothing_when_the_lock_wait_runs_out() {
     assert_eq!(saved_usage(&peer.conn), before);
     assert!(other.wait().unwrap().success());
     assert_eq!(saved_usage(&peer.conn), before);
+}
+
+/// #195: tmux writes control characters as `_` to a client with no UTF-8 locale, and the `0x1f` field separator of
+/// PeerSwarm's pane lookup is one. A peerswarm run with no `LANG` or `LC_*` (an `env_clear`'d child, a bare systemd unit)
+/// must still find its pane on the scratch server.
+#[test]
+fn test_pane_lookup_finds_the_pane_without_a_locale() {
+    let peer = start_claude_refresh_peer();
+    let home = peer.dir.join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    let out = Command::new(bin_path()).arg("--root").arg(&peer.ws.repo_root).args(["--json", "peer", "capture", "--peer", "claude"])
+        .current_dir(&peer.ws.repo_root).env_clear()
+        .env("PATH", std::env::var("PATH").unwrap()).env("HOME", &home).env("TMPDIR", std::env::temp_dir())
+        .envs(tmux::test_tmux_isolation_job_env())
+        .output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let shown: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert!(shown["screen"].as_str().unwrap().contains("bypass permissions on"), "{shown}");
 }
 
 /// When a later part of the save fails, the real endpoint gives the same result as before, and nothing is changed.

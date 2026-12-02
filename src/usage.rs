@@ -2481,7 +2481,7 @@ struct StandbyScratchGuard {
 
 impl Drop for StandbyScratchGuard {
     fn drop(&mut self) {
-        let _ = std::process::Command::new("tmux")
+        let _ = crate::tmux::tmux_command()
             .arg("-S")
             .arg(&self.socket)
             .arg("kill-server")
@@ -2501,7 +2501,7 @@ impl Drop for StandbyScratchGuard {
 }
 
 fn run_standby_tmux(socket: &Path, args: &[&str]) -> Result<std::process::Output> {
-    std::process::Command::new("tmux")
+    crate::tmux::tmux_command()
         .arg("-S")
         .arg(socket)
         .args(args)
