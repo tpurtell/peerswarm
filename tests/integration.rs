@@ -128,6 +128,27 @@ static INIT_INTEGRATION_TEST_ENV_ISOLATION: extern "C" fn() = {
     init_integration_test_env_isolation
 };
 
+/// Gives a pane that a test made itself the ownership a PeerSwarm launch writes for `peer` (#145, as
+/// `create_exact_session` / `create_exact_window` do in src/tmux.rs): the workspace-scoped tag of the peer's target
+/// in the pane's `@peerswarm_target`, and in `@peerswarm_managed_target` on its session (`sessions` layout) or its
+/// window (`windows` layout). Only on the scratch server at `socket`.
+fn tag_as_launched(socket: &Path, ws: &Workspace, peer: &str, pane_id: &str) {
+    let run = |args: &[&str]| {
+        let out = Command::new("tmux").env_remove("TMUX").env_remove("TMUX_TMPDIR").arg("-S").arg(socket).args(args).output().unwrap();
+        assert!(out.status.success(), "{args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+    let tag = tmux::scoped_target_tag(ws, &ws.tmux_target_for(peer));
+    let ids = run(&["display-message", "-p", "-t", pane_id, "#{session_id} #{window_id}"]);
+    let (session_id, window_id) = ids.split_once(' ').unwrap();
+    run(&["set-option", "-p", "-t", pane_id, "@peerswarm_target", &tag]);
+    if ws.tmux_session_for(peer).1.is_none() {
+        run(&["set-option", "-t", session_id, "@peerswarm_managed_target", &tag]);
+    } else {
+        run(&["set-option", "-w", "-t", window_id, "@peerswarm_managed_target", &tag]);
+    }
+}
+
 // File::lock on Unix uses flock, matching the remote launcher's shell command.
 fn hold_launch_lock(path: &Path) -> std::fs::File {
     let file = std::fs::File::create_new(path).unwrap();
@@ -14627,12 +14648,15 @@ fn test_budget_refresh_guarded_fake_cli() {
     let (session, window) = ws.tmux_session_for("codex");
     scratch.track_session(&session);
     let script = root.join("fake-status.sh");
+    // The terminal echoes what is typed at the cursor, so the cursor goes back to the prompt line after the footer, as
+    // in the real CLI: the usage check presses Enter only once its command shows on the prompt line (#145).
     std::fs::write(&script, r#"#!/bin/bash
 n=0
-prompt() { printf '› \nGPT-6.2-Sol high · /tmp/fixture · Context 99%% left · weekly 67%% left · 0 out · Main [default]\n'; }
+prompt() { printf '› \e7\nGPT-6.2-Sol high · /tmp/fixture · Context 99%% left · weekly 67%% left · 0 out · Main [default]\n\e8'; }
 printf 'You have reached your weekly limit.\n'
 prompt
 while IFS= read -r line; do
+    printf '\033[J'
     if [[ "$line" == /status ]]; then
         n=$((n+1))
         if [[ "$n" == 1 ]]; then
@@ -14645,9 +14669,11 @@ while IFS= read -r line; do
 done
 "#).unwrap();
     let mut launch = Command::new("tmux");
-    launch.arg("-S").arg(scratch.socket_path()).args(["new-session", "-d", "-s", &session]);
+    launch.arg("-S").arg(scratch.socket_path()).args(["new-session", "-d", "-P", "-F", "#{pane_id}", "-s", &session]);
     if let Some(window) = &window { launch.args(["-n", window]); }
-    assert!(launch.arg(format!("bash {}", script.display())).status().unwrap().success());
+    let launched = launch.arg(format!("bash {}", script.display())).output().unwrap();
+    assert!(launched.status.success());
+    tag_as_launched(scratch.socket_path(), &ws, "codex", String::from_utf8_lossy(&launched.stdout).trim());
     thread::sleep(Duration::from_millis(300));
     let target = ws.tmux_target_for("codex");
     let input = |keys: &[&str]| {
@@ -14691,8 +14717,9 @@ done
 // Item #131: usage checks while helpers run
 // ---------------------------------------------------------------------------
 
-/// A fake coordinator CLI. It never talks to a provider. It draws the screens it is given, writes every byte it
-/// receives to keys.log (in hex), and keeps a "helper" running that adds to helper.log. An Escape while its usage
+/// A fake coordinator CLI. It never talks to a provider. It draws the screens it is given, shows what is typed on
+/// their prompt line as the real CLIs do (#145: the usage check presses Enter only once its command shows there),
+/// writes every byte it receives to keys.log (in hex), and keeps a "helper" running that adds to helper.log. An Escape while its usage
 /// screen is not open is treated as stopping its work: it is written to outside.log and ends the helper.
 const FAKE_USAGE_CLI: &str = r#"#!/usr/bin/env python3
 import os, select, sys, time, tty
@@ -14703,7 +14730,18 @@ def add(name, text):
     with open(os.path.join(d, name), "a") as f: f.write(text)
 mode = read("mode").strip()
 tty.setraw(0)
+def at_prompt(text):
+    # Like the real CLIs: what is typed shows on the last prompt line, in place of what was there.
+    if not typed: return text
+    lines = text.split("\n")
+    for i in range(len(lines) - 1, -1, -1):
+        rest = lines[i].lstrip()
+        if rest[:1] in ("❯", "›", ">"):
+            lines[i] = lines[i][:len(lines[i]) - len(rest)] + rest[0] + " " + typed
+            break
+    return "\n".join(lines)
 def draw(text):
+    text = at_prompt(text)
     text = text.replace("{t}", str(int(time.time() * 5) % 60)).replace("{slow}", str(int(time.time() / 2)))
     os.write(1, ("\x1b[2J\x1b[3J\x1b[H" + text.rstrip("\n").replace("\n", "\r\n")).encode())
 state, typed, helper, changed = "idle", "", True, time.time()
@@ -19116,20 +19154,35 @@ fn test_tmux_isolation_fake_wrapper_enforces_scratch_socket_and_production_ignor
         let version = Command::new("tmux").arg("-V").output().unwrap();
         assert_eq!(version.stdout, b"tmux 3.4-fake\n");
         let guard = tmux::ScopedTestTmuxSocket::new().unwrap();
+        // Since #145 the watchdog respawns only a dead pane it owns, then types only into the exact new live
+        // process. So the fake shows agy's pane, tagged for this child's own workspace, dead until it is respawned,
+        // and then live with this process's PID, which the kickoff only reads.
+        std::env::set_var("PS_TEST_FIXTURE_PANE", "recover");
+        std::env::set_var("PS_TEST_FIXTURE_PID", std::process::id().to_string());
+        std::env::set_var("PS_TEST_FIXTURE_STATE", Path::new(&log).with_file_name("respawned"));
+        std::env::set_var("PS_TEST_FIXTURE_TAG", tmux::scoped_target_tag(&ws, "ps-test-demo:agy"));
+        // The kickoff first waits up to ready_timeout_secs for an idle screen, which the fake never shows: use the
+        // shortest wait.
+        let mut ws = ws;
+        ws.config.watchdog.ready_timeout_secs = 5;
         let mut conn = open_workspace_db(&ws).unwrap();
         conn.execute("UPDATE peers SET desired_state = 'running' WHERE id = 'agy'", []).unwrap();
         peerswarm::server::collect_once(&ws, &mut conn, false, false, false, true);
         let prefix = format!("TMUX=|TMUX_TMPDIR=|ARGS=-S {} ", guard.socket_path().display());
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = Instant::now() + Duration::from_secs(20);
+        // Since #145 typed text goes as hex bytes in a `send-keys -H` inside a guarded `if-shell`, and the check after
+        // Enter is a `capture-pane ... -S -14` with its identity check in the same tmux call.
+        let phrase: Vec<String> = "watchdog auto-restarted".bytes().map(|b| format!("{b:02x}")).collect();
+        let phrase = phrase.join(" ");
         loop {
             let calls = std::fs::read_to_string(&log).unwrap_or_default();
             for line in calls.lines().filter(|line| !line.ends_with("|ARGS=-V")) {
                 assert!(line.starts_with(&prefix), "unexpected collector call: {line}");
             }
-            let sent_prompt = calls.lines().any(|line|
-                line.contains("send-keys") && line.contains("watchdog auto-restarted"));
-            let verified_submission = calls.lines().any(|line|
-                line.contains("capture-pane") && line.ends_with("-14"));
+            let commands = || calls.lines().filter_map(|line| line.strip_prefix(&prefix)).flat_map(|cmds| cmds.split(" ; "));
+            let sent_prompt = calls.lines().filter_map(|line| line.strip_prefix(&prefix))
+                .any(|cmds| cmds.starts_with("if-shell ") && cmds.contains(" send-keys -t %0 -H ") && cmds.contains(&phrase));
+            let verified_submission = commands().any(|cmd| cmd.starts_with("capture-pane ") && cmd.ends_with("-S -14"));
             if sent_prompt && verified_submission {
                 return;
             }
@@ -19152,6 +19205,14 @@ fn test_tmux_isolation_fake_wrapper_enforces_scratch_socket_and_production_ignor
             r#"#!/bin/sh
 LOG={log}
 printf 'TMUX=%s|TMUX_TMPDIR=%s|ARGS=%s\n' "${{TMUX-}}" "${{TMUX_TMPDIR-}}" "$*" >> "$LOG"
+tag='{scoped}'
+if [ -n "${{PS_TEST_FIXTURE_TAG-}}" ]; then tag=$PS_TEST_FIXTURE_TAG; fi
+pid=${{PS_TEST_FIXTURE_PID:-4242}}
+pane=${{PS_TEST_FIXTURE_PANE-}}
+if [ "$pane" = recover ]; then
+    # Crash recovery: dead until the guarded respawn, then live.
+    if [ -e "$PS_TEST_FIXTURE_STATE" ]; then pane=respawned; else pane=dead; fi
+fi
 # Handle -V cleanly if ever checked
 if [ "${{1-}}" = "-V" ]; then
     echo "tmux 3.4-fake"
@@ -19163,18 +19224,36 @@ for arg in "$@"; do
         exit 0
     fi
     if [ "$arg" = "list-panes" ]; then
-        if [ "${{PS_TEST_FIXTURE_PANE-}}" = "dead" ]; then
+        if [ "$pane" = "dead" ]; then
             # Ordinary retained-pane cleanup: no running process to signal.
-            printf '%%0\037$0\037ps-test-demo\037@0\0370\037agy\0370\0371\0370\0370\03780\03724\037{scoped}\037{scoped}\037bash -lc agy\n'
+            printf '%%0\037$0\037ps-test-demo\037@0\0370\037agy\0370\0371\0370\0370\03780\03724\037%s\037%s\037bash -lc agy\n' "$tag" "$tag"
         else
-            printf '%%0\037$0\037ps-test-demo\037@0\0370\037agy\0370\0370\0374242\0370\03780\03724\037{scoped}\037{scoped}\037bash -lc agy\n'
+            printf '%%0\037$0\037ps-test-demo\037@0\0370\037agy\0370\0370\037%s\0370\03780\03724\037%s\037%s\037bash -lc agy\n' "$pid" "$tag" "$tag"
         fi
         exit 0
     fi
 done
 case "${{3-}}" in
-    display-message) echo '1:0' ;;
-    if-shell) if [ "${{PS_TEST_FIXTURE_PANE-}}" = "dead" ]; then echo '__PS_OK__'; fi ;;
+    display-message)
+        for fmt; do :; done
+        if [ "$pane" = respawned ]; then
+            case "$fmt" in
+                *pane_start_command*)
+                    printf '%%0\037$0\037ps-test-demo\037@0\0370\037agy\0370\0370\037%s\0370\03780\03724\037%s\037%s\037bash -lc agy\n' "$pid" "$tag" "$tag"
+                    exit 0 ;;
+                '#{{pane_dead}}'*)
+                    printf '0\037%s\037%%0\037ps-test-demo\037agy\037%s\037%s\n' "$pid" "$tag" "$tag"
+                    exit 0 ;;
+            esac
+        fi
+        echo '1:0' ;;
+    if-shell)
+        if [ "$pane" = dead ]; then
+            if [ "${{PS_TEST_FIXTURE_PANE-}}" = recover ]; then : > "$PS_TEST_FIXTURE_STATE"; fi
+            echo '__PS_OK__'
+        elif [ "$pane" = respawned ]; then
+            echo '__PS_OK__'
+        fi ;;
 esac
 exit 0
 "#,
@@ -19196,6 +19275,10 @@ exit 0
         "TMUX=|TMUX_TMPDIR=|ARGS=-S {} ",
         scratch_guard.socket_path().display()
     );
+    // `status` reads a live pane's screen only if the pane's process is running (#145 R4 I5: its start time is checked
+    // first), so its pane's process is this test's own, which `status` only reads. Since #145 one tmux call can hold
+    // several commands (`capture-pane ... ; display-message ...`, `select-window ... ; attach-session ...`), so the
+    // expected command may be any of them.
     for (args, expected) in [
         (&["status"][..], "display-message"),
         (&["launch", "--peer", "agy", "--no-activate", "--no-dashboard"][..], "list-panes"),
@@ -19207,6 +19290,7 @@ exit 0
         scratch_guard.configure_child_cmd(&mut cmd);
         let out = cmd.env("PATH", &fake_path)
             .env("PS_TEST_FIXTURE_PANE", if args[0] == "stop" { "dead" } else { "live" })
+            .env("PS_TEST_FIXTURE_PID", if args[0] == "status" { std::process::id().to_string() } else { "4242".to_string() })
             .env("PEERSWARM_STATE_DIR", &ws.state_dir)
             .env_remove("PEERSWARM_ROOT")
             .env_remove("PEERSWARM_HOST_ROLE")
@@ -19215,7 +19299,8 @@ exit 0
             .arg("--root").arg(&root).args(args).output().unwrap();
         assert!(out.status.success(), "{args:?}: {}", String::from_utf8_lossy(&out.stderr));
         let calls = std::fs::read_to_string(&log_file).unwrap();
-        assert!(calls.lines().any(|line| line.starts_with(&format!("{expected_prefix}{expected} "))),
+        assert!(calls.lines().any(|line| line.strip_prefix(&expected_prefix)
+                    .is_some_and(|cmds| cmds.split(" ; ").any(|cmd| cmd.starts_with(&format!("{expected} "))))),
                 "{args:?} did not invoke {expected}: {calls}");
         if args[0] == "launch" {
             assert!(!calls.lines().any(|line| line.starts_with(&format!("{expected_prefix}new-window "))),
@@ -30331,6 +30416,9 @@ impl UsageServer {
             .args(["serve", "--bind", "127.0.0.1", "--port", "0", "--no-watchdog", "--no-usage-probe", "--no-auto-failover", "--no-gh-watch"])
             .current_dir(&peer.ws.repo_root).env_clear()
             .env("PATH", std::env::var("PATH").unwrap()).env("HOME", &home).env("TMPDIR", std::env::temp_dir())
+            // A UTF-8 locale, as a real server has. Without one, tmux writes the 0x1f field separator that PeerSwarm's
+            // pane lookup uses since #145 as "_", and the server can find no pane.
+            .env("LANG", "C.UTF-8")
             .envs(tmux::test_tmux_isolation_job_env())
             .stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::piped())
             .spawn().unwrap();
@@ -32867,11 +32955,13 @@ priority = 2
     assert!(!tmux::relaunch_peer_with_active_account(&ws, &conn, "claude").unwrap());
     assert_eq!(tmux::pane_info(&extra_pane_id), Some((false, extra_pid)));
 
-    // Restarting recreates a NEW coordinator window without touching `extra`!
-    tmux::restart_peers(&ws, &conn, Some("claude"), true, false, false, "recreate missing coord win").unwrap();
+    // Restarting refuses to create a coordinator window in a session that now holds only the untagged `extra`
+    // window, and leaves `extra` untouched. Since #145 (0e224a7, "Require positive session ownership") a new
+    // coordinator pane goes into an existing session only when every pane there carries this target's exact tag.
+    let refused = tmux::restart_peers(&ws, &conn, Some("claude"), true, false, false, "recreate missing coord win").unwrap_err();
+    assert!(format!("{refused:#}").contains("does not have positive ownership proof"), "{refused:#}");
     thread::sleep(Duration::from_millis(350));
-    let (_, claude_pid_4) = tmux::pane_info(&claude_sess).expect("recreated coordinator window must exist");
-    assert_ne!(claude_pid_4, extra_pid);
+    assert!(tmux::pane_info(&claude_sess).is_none(), "no coordinator window may be created next to the untagged `extra`");
     assert_eq!(tmux::pane_info(&extra_pane_id), Some((false, extra_pid)));
 
     // --- Part D: Untagged pre-upgrade `sessions` layout with 2 windows -> AMBIGUOUS fail closed ---

@@ -398,7 +398,12 @@ fn only_a_signed_in_browser_gets_alerts_or_marks_them_seen() {
         std::fs::create_dir(&codex_dir).unwrap();
         std::fs::write(codex_dir.join("screen"), "Example").unwrap();
         let (session, window) = l.peer.ws.tmux_session_for("codex");
-        l.peer.tmux(&["new-window", "-d", "-t", &format!("{session}:"), "-n", &window.unwrap(), &format!("exec python3 '{}/cli.py' '{}'", l.peer.dir.display(), codex_dir.display())]);
+        let out = Command::new("tmux").arg("-S").arg(l.peer.tmux.socket_path())
+            .args(["new-window", "-d", "-P", "-F", "#{pane_id}", "-t", &format!("{session}:"), "-n", &window.unwrap(), &format!("exec python3 '{}/cli.py' '{}'", l.peer.dir.display(), codex_dir.display())])
+            .output().unwrap();
+        assert!(out.status.success());
+        // Started the way a launch starts it, so it is codex's own pane (#145).
+        tag_as_launched(l.peer.tmux.socket_path(), &l.peer.ws, "codex", String::from_utf8_lossy(&out.stdout).trim());
         let codex = l.peer.ws.tmux_target_for("codex");
         until("codex didn't start", 10, || codex_dir.join("ready.log").exists());
         show_text(&codex_dir, &codex, "Example codex command\nPermission required\nPress enter to confirm");

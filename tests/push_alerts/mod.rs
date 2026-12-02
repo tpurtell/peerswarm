@@ -492,16 +492,18 @@ impl Prompts {
                     self.peer.tmux(&["rename-session", "-t", "example-hidden", &session]);
                 }
                 ('S', Some('?')) => {
-                    // The session disappears after the pane is found, so reading its screen fails.
+                    // The session disappears after the pane is found, so reading its screen fails. The pane is found
+                    // with list-panes. Since #145 the screen is captured first and then checked with display-message in
+                    // the same tmux command, so the rename has to come after list-panes, not after display-message.
                     let (session, _) = self.peer.ws.tmux_session_for("claude");
-                    self.peer.tmux(&["set-hook", "-g", "after-display-message", &format!("rename-session -t '{session}' example-hidden")]);
+                    self.peer.tmux(&["set-hook", "-g", "after-list-panes", &format!("rename-session -t '{session}' example-hidden")]);
                     let health = tmux::probe_peer_health(&self.peer.ws, &self.peer.conn, "claude").unwrap();
                     assert!(health.pane_alive && health.status != "asking", "the pane must be found, but not its screen: {}", health.status);
                     self.peer.tmux(&["rename-session", "-t", "example-hidden", &session]);
                     self.server();
                     let status = tmux::get_peer_record(&self.peer.conn, "claude").unwrap().status;
                     assert_eq!(status, "starting", "the server must find the pane, but not its screen");
-                    self.peer.tmux(&["set-hook", "-gu", "after-display-message"]);
+                    self.peer.tmux(&["set-hook", "-gu", "after-list-panes"]);
                     self.peer.tmux(&["rename-session", "-t", "example-hidden", &session]);
                 }
                 ('S', Some('e')) => {
@@ -523,6 +525,10 @@ impl Prompts {
                         assert!(start.elapsed() < Duration::from_secs(10), "the other process never showed its prompt");
                         thread::sleep(Duration::from_millis(20));
                     }
+                    // It takes claude's place in claude's own window, as a new process in the same pane would. That
+                    // pane keeps claude's pane tag, so this one carries it too (#145).
+                    let tag = tmux::scoped_target_tag(&self.peer.ws, &self.peer.target);
+                    self.peer.tmux(&["set-option", "-p", "-t", "example-other", "@peerswarm_target", &tag]);
                     let before = tmux::pane_info(&self.peer.target).unwrap();
                     self.peer.tmux(&["set-hook", "-g", "after-display-message", &format!(
                         "set-hook -gu after-display-message ; swap-pane -s example-other -t '{}'", self.peer.target)]);
@@ -555,10 +561,13 @@ impl Prompts {
                             thread::sleep(Duration::from_millis(20));
                         }
                         self.server();
-                        let mut again = vec!["new-session", "-d", "-x", "100", "-y", "30", "-s", &session];
+                        let mut again = vec!["new-session", "-d", "-P", "-F", "#{pane_id}", "-x", "100", "-y", "30", "-s", &session];
                         if let Some(window) = &window { again.extend(["-n", window]); }
                         again.push(&cli);
-                        self.peer.tmux(&again);
+                        let out = Command::new("tmux").arg("-S").arg(self.peer.tmux.socket_path()).args(&again).output().unwrap();
+                        assert!(out.status.success(), "{again:?}");
+                        // A new session, so it is started and owned the way a launch does it (#145).
+                        tag_as_launched(self.peer.tmux.socket_path(), &self.peer.ws, "claude", String::from_utf8_lossy(&out.stdout).trim());
                     }
                 }
                 ('S', Some('r')) => self.peer.conn = open_workspace_db(&self.peer.ws).unwrap(),
