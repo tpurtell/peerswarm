@@ -9249,6 +9249,93 @@ fn test_review38_security_hardening_rate_limits_sse_revoke_atomic_keys_push_and_
 }
 
 #[test]
+fn test_failover_notice_waits_for_writer_and_rolls_back() {
+    use peerswarm::{accounts::AccountSwitchOutcome, usage};
+    use rusqlite::{Transaction, TransactionBehavior};
+    use std::cell::RefCell;
+    use std::sync::mpsc::{channel, Receiver, Sender};
+
+    // SQLite's busy callback accepts a function pointer. A thread-local,
+    // one-shot handshake lets the test release the writer only once the
+    // real notice transaction reaches lock contention, without timing sleeps.
+    thread_local! {
+        static BUSY: RefCell<Option<(Sender<()>, Receiver<()>)>> = const { RefCell::new(None) };
+    }
+    let (_tmp, root) = setup_temp_repo();
+    let cfg = std::fs::read_to_string(root.join("peerswarm.toml")).unwrap();
+    std::fs::write(root.join("peerswarm.toml"), format!(
+        "{cfg}\n[[peers.claude.accounts]]\nid = \"tpurtell\"\nplan_usd = 200\n\n[[peers.claude.accounts]]\nid = \"vimoin\"\nplan_usd = 200\n"
+    )).unwrap();
+    let ws = Workspace::discover(Some(&root)).unwrap();
+    state::init_workspace(&ws, true).unwrap();
+    let writer = open_workspace_db(&ws).unwrap();
+    let reader = open_workspace_db(&ws).unwrap();
+    let sw = AccountSwitchOutcome {
+        peer_id: "claude".into(),
+        from_account: "tpurtell".into(),
+        to_account: "vimoin".into(),
+        relaunched: false,
+        probed: false,
+        reason: "fixture".into(),
+    };
+    let tx = Transaction::new_unchecked(&writer, TransactionBehavior::Immediate).unwrap();
+    peerswarm::db::set_meta(&tx, "test.failover_notice_writer", "committed").unwrap();
+    let (busy_tx, busy_rx) = channel();
+    let (release_tx, release_rx) = channel();
+    let forward = sw.clone();
+    let worker = thread::spawn(move || {
+        BUSY.with(|slot| *slot.borrow_mut() = Some((busy_tx, release_rx)));
+        reader.busy_handler(Some(|_| {
+            BUSY.with(|slot| {
+                let Some((seen, release)) = slot.borrow_mut().take() else { return false; };
+                seen.send(()).is_ok() && release.recv_timeout(Duration::from_secs(5)).is_ok()
+            })
+        })).unwrap();
+        usage::emit_failover_notice(&ws, &reader, &forward)
+    });
+    let contended = busy_rx.recv_timeout(Duration::from_secs(5));
+    tx.commit().unwrap();
+    let _ = release_tx.send(());
+    let outcome = worker.join().unwrap();
+    assert!(contended.is_ok(), "notice did not wait for the writer: {outcome:?}");
+    let notice = outcome.unwrap().unwrap();
+    assert_eq!(notice.transition, "failover");
+
+    let saved_state = || writer.query_row(
+        "SELECT last_active_account, primary_account FROM budget_notice_state
+         WHERE peer_id = 'claude' AND account_id = '__peer__'", [],
+        |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+    ).unwrap();
+    let notice_count = || writer.query_row(
+        "SELECT COUNT(*) FROM operator_notices", [], |r| r.get::<_, i64>(0),
+    ).unwrap();
+    assert_eq!(saved_state(), ("vimoin".into(), "tpurtell".into()));
+    assert_eq!(notice_count(), 1);
+
+    // If saving a notice fails after its state update, the state must also
+    // roll back, and the connection must be usable for another transaction.
+    writer.execute_batch(
+        "CREATE TRIGGER reject_test_notice BEFORE INSERT ON operator_notices
+         BEGIN SELECT RAISE(ABORT, 'fixture notice failure'); END;"
+    ).unwrap();
+    let ws = Workspace::discover(Some(&root)).unwrap();
+    let back = AccountSwitchOutcome {
+        from_account: sw.to_account.clone(),
+        to_account: sw.from_account.clone(),
+        ..sw
+    };
+    assert!(usage::emit_failover_notice(&ws, &writer, &back).is_err());
+    assert!(writer.is_autocommit());
+    assert_eq!(saved_state(), ("vimoin".into(), "tpurtell".into()));
+    assert_eq!(notice_count(), 1);
+    writer.execute_batch("DROP TRIGGER reject_test_notice").unwrap();
+    let notice = usage::emit_failover_notice(&ws, &writer, &back).unwrap().unwrap();
+    assert_eq!(notice.transition, "failover_return");
+    assert_eq!(saved_state(), ("tpurtell".into(), "tpurtell".into()));
+    assert_eq!(notice_count(), 2);
+}
+
+#[test]
 fn test_budget_notices_hysteresis_transitions_and_read_dismissal() {
     use chrono::{Duration as ChronoDuration, Utc};
     use peerswarm::{accounts, push, server, usage};
