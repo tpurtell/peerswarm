@@ -20,8 +20,8 @@ Drop `peerswarm` into your repository as a git submodule, configure `peerswarm.t
 Phone-first PWA served by `peerswarm serve` (shown here with live data from the [CuteAFD](https://github.com/tpurtell/cuteafd) swarm it was built for): a Now tab with the swarm constellation and "needs you" items, tap-a-coordinator views, compact boards, and readable console mirrors. On the desktop the same tabs become a side rail, with a permanent Needs-you column.
 
 <p align="center">
-  <img src="docs/screenshots/phone-now.png" width="19%" alt="Now tab on a phone: swarm constellation, coordinator captions, host rack chips">
-  <img src="docs/screenshots/phone-coordinator.png" width="19%" alt="Coordinator sheet: current work, budget, message and console actions">
+  <img src="docs/screenshots/phone-now.png" width="19%" alt="Now tab on a phone: Just finished, eight one-line tickers for new items, landed merges and releases, with the jobs line under them">
+  <img src="docs/screenshots/phone-coordinator.png" width="19%" alt="Coordinator sheet: tabs for Work, Jobs, Reviews, Mail, Session and Account, with message and console actions">
   <img src="docs/screenshots/phone-work.png" width="19%" alt="Work board: milestone progress and compact item cards">
   <img src="docs/screenshots/phone-budget.png" width="19%" alt="Budget: weekly allowance left per vendor, pace, hours left at the current rate, and Codex credits on the same line">
   <img src="docs/screenshots/phone-consoles.png" width="19%" alt="Console mirror in Reader mode">
@@ -46,7 +46,7 @@ Every board item has its own page: its status, what it waits on and blocks, its 
   <img src="docs/screenshots/phone-github-entry.png" width="19%" alt="GitHub Inbound entry: an owner comment shown as outside text, with Mark as read and Propose applying to swarm">
 </p>
 <p align="center">
-  <img src="docs/screenshots/desktop-now.png" width="98%" alt="Desktop Now view with side rail and Needs-you column">
+  <img src="docs/screenshots/desktop-now.png" width="98%" alt="Desktop Now view: Pulse, Just finished and the jobs line, with the Needs-you column at the right">
 </p>
 
 ## Layout Inside Your Project
