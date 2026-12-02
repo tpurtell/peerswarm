@@ -61,19 +61,41 @@ function makeApp(over = {}) {
   const calls = { api: [], set: [], changed: [], sync: 0 };
   const card = fakeCard(), cardEl = { hidden: true };
   // the jobs line: its label button and its list are there once the line has been drawn
-  const jlLabel = { attrs: {}, setAttribute(k, v) { this.attrs[k] = v; } }, jlList = { hidden: true, html: '', builds: 0 };
+  // Its strip is the rolling part; a tag is found again by its event (in the list) or its id (on the strip), as the page asks for it.
+  const doc = { hidden: false, addEventListener() {}, activeElement: null };
+  const jlList = { hidden: true, html: '', builds: 0 };
   Object.defineProperty(jlList, 'innerHTML', { get() { return jlList.html; }, set(v) { jlList.html = v; jlList.builds++; } });
-  const jl = { hidden: true, html: null, cls: new Set(), style: {}, label: jlLabel, list: jlList,
-    querySelector: (sel) => (!jl.html ? null : sel === '.jl-h' ? jlLabel : sel === '.jl-list' ? jlList : null) };
-  Object.defineProperty(jl, 'innerHTML', { get() { return jl.html; }, set(v) { jl.html = v; jl.builds = (jl.builds || 0) + 1; jlLabel.attrs = { 'aria-expanded': 'false' }; jlList.html = ''; jlList.hidden = true; } });
+  const strip = { attrs: {}, btns: [], setAttribute(k, v) { this.attrs[k] = v; }, removeAttribute(k) { delete this.attrs[k]; }, querySelectorAll: () => strip.btns };
+  const jl = { hidden: true, html: null, cls: new Set(), style: {}, list: jlList, strip, focused: [] };
+  const part = (extra) => ({ _in: jl, id: '', dataset: {}, closest: () => null, focus() { doc.activeElement = this; jl.focused.push(this.id || `${this.dataset.type}:${this.dataset.ev || this.dataset.id}`); }, ...extra });
+  const jlLabel = part({ id: 'jobLineTitle', attrs: {}, setAttribute(k, v) { this.attrs[k] = v; } });
+  jl.label = jlLabel;
+  jl.tag = (type, where, key) => part({ dataset: where === 'list' ? { type, ev: key } : { type, id: key }, closest: (sel) => (where === 'list' && sel === '.jl-list' ? jlList : null) });
+  jl.contains = (x) => !!x && x._in === jl;
+  jl.querySelector = (sel) => {
+    if (!jl.html) return null;
+    if (sel === '.jl-h') return jlLabel;
+    if (sel === '.jl-list') return jlList;
+    if (sel === '.jl-view') return strip;
+    let m = /^\.jl-list \[data-type="(\w+)"\]\[data-ev="([^"]+)"\]$/.exec(sel);
+    if (m) return new RegExp(`data-type="${m[1]}" data-id="[^"]*" data-ev="${m[2]}"`).test(jlList.html) ? jl.tag(m[1], 'list', m[2]) : null;
+    m = /^\.jl-copy:not\(\[inert\]\) \[data-type="(\w+)"\]\[data-id="([^"]+)"\]$/.exec(sel);
+    if (m) return jl.html.includes(`data-type="${m[1]}" data-id="${m[2]}"`) ? jl.tag(m[1], 'strip', m[2]) : null;
+    return null;
+  };
+  Object.defineProperty(jl, 'innerHTML', { get() { return jl.html; }, set(v) {
+    jl.html = v; jl.builds = (jl.builds || 0) + 1; jlLabel.attrs = { 'aria-expanded': 'false' }; jlList.html = ''; jlList.hidden = true; strip.attrs = {};
+    strip.btns = Array.from({ length: (v.split('aria-hidden="true" inert')[0].match(/role="button"/g) || []).length }, () => ({ tabIndex: 0 }));
+    if (doc.activeElement && doc.activeElement._in === jl) doc.activeElement = null;   // the old control is gone with the old markup
+  } });
   jl.classList = { toggle: (c, on) => { if (on) jl.cls.add(c); else jl.cls.delete(c); }, contains: (c) => jl.cls.has(c) };
   const ctx = {
-    esc, card, cardEl, jl, calls, timers, calm: false, CHEV: '<chev/>',
+    esc, card, cardEl, jl, calls, timers, calm: false, CHEV: '<chev/>', CSS: { escape: (v) => String(v) },
     window: { matchMedia: () => ({ matches: ctx.calm }) },
     ms: (iso) => { const t = Date.parse(iso); return Number.isNaN(t) ? null : t; }, clock: (iso) => `at ${iso}`, clearTimeout: () => {},
     SNAP: { capabilities: ['completions', 'job_events'], completions: [], job_events: [] },
     UI: { tab: 'now' }, AUTH: { locked: false }, MODE: 'live',
-    document: { hidden: false, addEventListener() {} },
+    document: doc,
     cap: (n) => ctx.SNAP.capabilities.includes(n),
     $: (id) => ({ doneCard: cardEl, doneBox: card, jobLine: jl }[id] || null),
     ago: (iso) => `<${iso}>`, agoWords: (iso) => `<${iso}> ago`,
@@ -649,7 +671,7 @@ const line = (overflow) => ({ scrollLeft: 0, scrollWidth: 200 + overflow, client
   const html = c.app.jobLineHtml([e(1, 'passed', 'x')], false);
   assert.match(html, /^<button class="jl-h" id="jobLineTitle" data-act="jl-open" aria-expanded="false" aria-controls="jobList">/);
   assert.match(html, /<div class="jl-list" id="jobList" role="list" aria-labelledby="jobLineTitle" hidden><\/div>$/);
-  assert.match(page, /<div id="jobLine" data-act="jl-open" hidden><\/div>/, 'a tap on the line that is not on a tag toggles it');
+  assert.match(html, /<div class="jl-view" data-act="jl-open">/, 'a tap on the rolling strip that is not on a tag toggles it');
   assert.match(page, /#jobLine\.open \.jl-track \{ animation-play-state: paused; \}|#jobLine\.open \.jl-track[^{]*\{ animation-play-state: paused; \}|, #jobLine\.open \.jl-track \{ animation-play-state: paused; \}/, 'the line stops rolling while its list is open');
   const acts = cut("  'tk-open'(d) {", "  'peer-console'(d)");
   assert.ok(acts.includes("'tk-open'(d) { doneToggle(d.key);") && acts.includes("'jl-open'() { doneToggle(JOBS_KEY); const b = $('jobLineTitle'); if (b) b.focus("), 'both go through the same toggle, and the keyboard stays on the control');
@@ -659,6 +681,71 @@ const line = (overflow) => ({ scrollLeft: 0, scrollWidth: 200 + overflow, client
   assert.equal((page.match(/^\s*\.jl\s*\{/gm) || []).length, 1, 'only the JSON viewer styles .jl');
   assert.match(page, /\.jl \{ padding-left: 14px; overflow-wrap: anywhere; \}/);
   assert.ok(!/\.jl[.:][a-z]/.test(page.slice(0, page.indexOf('<script>'))), 'no .jl.state or .jl:hover rule is left for the jobs line');
+}
+
+// ---- 9. Review #651: the open list is not a control, the status is never squeezed out, and the keyboard is looked after ----
+{
+  const e = (job, kind, at, item = 190, name = `gate-${job}`) => ({ job, name, item, kind, at });
+  const events = [e(9, 'failed', '02:00'), e(9, 'launched', '01:50'), e(8, 'passed', '01:40', null), e(7, 'cancelled', '01:30', 191)];
+  const snap = (job_events) => ({ capabilities: ['completions', 'job_events'], completions: [], job_events });
+
+  // (3) a tap on a row's status, time or empty space does nothing: only the label and the strip fold the list
+  const c = makeApp();
+  c.SNAP = snap(events); c.app.renderDone(); c.app.doneToggle(c.app.JOBS_KEY);
+  assert.match(page, /<div id="jobLine" hidden><\/div>/, 'the line as a whole is not a control any more');
+  const acts = (h) => [...h.matchAll(/data-act="([\w-]+)"/g)].map(m => m[1]);
+  assert.ok(c.jl.list.html.length > 0 && acts(c.jl.list.html).every(a => a === 'ref'), 'inside the list only the tags do anything, and what they do is open their item or job');
+  assert.equal(acts(c.jl.list.html).length, 7, '4 job tags and 3 item tags');
+  const shell = c.jl.html.replace(/<div class="jl-copy"[\s\S]*?<\/div>(?=<div class="jl-copy"|<\/div><\/div>)/g, '');
+  assert.deepEqual(acts(shell), ['jl-open', 'jl-open'], 'the toggle is on the JOBS button and on the strip, nowhere else');
+  assert.ok(!/<div class="jl-list"[^>]*data-act/.test(c.jl.html), 'the list has no action of its own to bubble to');
+  for (const part of ['jl-said', 'jl-when', 'jl-none', 'jl-row']) assert.ok(!new RegExp(`class="${part}"[^>]*data-act`).test(c.jl.list.html), `${part} is not a control`);
+
+  // (4) on a narrow card the job name is the part that gives way
+  assert.match(page, /\.jl-said \{ flex: none; [^}]*white-space: nowrap; \}/, 'what happened keeps its full width');
+  assert.match(page, /\.jl-when \{ flex: none; margin-left: auto; [^}]*white-space: nowrap;/, 'so does the time');
+  assert.match(page, /\.jl-row \.jl-job \{ flex: 0 1 auto; min-width: 0; white-space: normal; overflow-wrap: anywhere;/, 'a long job name shrinks and wraps');
+  assert.ok(!/\.jl-said \{[^}]*(flex: 1|min-width: 0|overflow: hidden)/.test(page), 'the status can no longer shrink to nothing');
+
+  // (2) while the list is open the strip's copies of the same tags are out of the tab order, and back when it folds
+  assert.equal(c.jl.strip.btns.length, 7);
+  assert.ok(c.jl.strip.btns.every(b => b.tabIndex === -1), 'not reachable by Tab while the list shows the same events');
+  assert.equal(c.jl.strip.attrs['aria-hidden'], 'true', 'and not read out twice');
+  c.app.doneToggle(c.app.JOBS_KEY);
+  assert.ok(c.jl.strip.btns.every(b => b.tabIndex === 0)); assert.equal('aria-hidden' in c.jl.strip.attrs, false, 'restored when the list folds');
+  c.app.doneToggle(c.app.JOBS_KEY);
+  c.SNAP = snap([e(10, 'launched', '02:10'), ...events]); c.app.renderDone();   // redrawn while open
+  assert.ok(c.jl.strip.btns.length === 9 && c.jl.strip.btns.every(b => b.tabIndex === -1), 'still out of the tab order after a redraw');
+
+  // (1) a live update redraws the line: the keyboard goes back to the control it was on
+  const k = makeApp();
+  k.SNAP = snap(events); k.app.renderDone(); k.app.doneToggle(k.app.JOBS_KEY);
+  k.document.activeElement = k.jl.label;                                // on the JOBS button
+  k.SNAP = snap([e(10, 'launched', '02:10'), ...events]); k.app.renderDone();
+  assert.equal(k.document.activeElement, k.jl.label, 'the JOBS button keeps the keyboard across a redraw');
+  assert.equal(k.jl.label.attrs['aria-expanded'], 'true');
+
+  k.document.activeElement = k.jl.tag('job', 'list', '9:failed');        // on an event's job tag in the list
+  k.SNAP = snap([e(11, 'launched', '02:20'), e(10, 'launched', '02:10'), ...events]); k.app.renderDone();
+  assert.deepEqual([k.document.activeElement.dataset.type, k.document.activeElement.dataset.ev], ['job', '9:failed'], 'the same event tag, though it moved down the list');
+  k.document.activeElement = k.jl.tag('item', 'list', '7:cancelled');    // an item tag: found again by its own event, not by another row for the same item
+  k.SNAP = snap([e(12, 'passed', '02:30', 191), e(11, 'launched', '02:20'), ...events]); k.app.renderDone();
+  assert.deepEqual([k.document.activeElement.dataset.type, k.document.activeElement.dataset.ev], ['item', '7:cancelled']);
+  k.SNAP = snap([e(13, 'passed', '02:40'), e(12, 'passed', '02:30', 191)]); k.app.renderDone();   // its event has left the list
+  assert.equal(k.document.activeElement, k.jl.label, 'when the event is gone the keyboard goes to the JOBS button, not nowhere');
+
+  k.app.doneToggle(k.app.JOBS_KEY);                                      // folded: a tag on the strip
+  k.document.activeElement = k.jl.tag('job', 'strip', '13');
+  k.SNAP = snap([e(14, 'launched', '02:50'), e(13, 'passed', '02:40'), e(12, 'passed', '02:30', 191)]); k.app.renderDone();
+  assert.deepEqual([k.document.activeElement.dataset.type, k.document.activeElement.dataset.id], ['job', '13'], 'a strip tag is found again by its job');
+
+  const before = k.jl.focused.length;
+  k.app.renderDone(); k.app.renderDone();                                 // nothing changed: nothing is redrawn and focus is not touched
+  assert.equal(k.jl.focused.length, before);
+  const other = { _in: null, id: 'somewhere-else', dataset: {} };
+  k.document.activeElement = other;
+  k.SNAP = snap([e(15, 'launched', '03:00'), e(14, 'launched', '02:50')]); k.app.renderDone();
+  assert.equal(k.document.activeElement, other, 'focus elsewhere on the page is never taken');
 }
 
 console.log('dashboard_home_ticker: ok');
