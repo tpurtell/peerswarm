@@ -1,3 +1,32 @@
+//! # tmux control: design principles (read before changing or reviewing this file)
+//!
+//! PeerSwarm drives real vendor TUIs (agy, claude, codex) through tmux. Those screens
+//! aren't an API: layouts, footers, dropdowns and prompts change between CLI versions
+//! and terminal widths. This module is deliberately a "hacksterpiece". Clever, compact
+//! matching schemes and ownership structure get the common cases right, but there will
+//! always be screen states and tmux layouts nobody has seen yet.
+//!
+//! **Principles:**
+//! 1. **Mostly right, then recover.** We aim for matching that is right in the cases
+//!    we've actually seen, not proof against every possible screen or tmux topology.
+//!    PeerSwarm has full remote control and alarm and recovery tooling (dashboard terminal
+//!    control, watchdog restarts, prompt and server-watch alerts, operator push). An
+//!    unhandled state is recovered by the operator, not prevented by ever more guard code.
+//! 2. **Fail closed, simply.** When a match is unclear, refuse or do nothing, and say
+//!    so. Don't add a new layer of special cases to make an unclear state "work".
+//! 3. **Tests come from real captures.** Behaviour is pinned by tests built from real
+//!    observed screens: read-only `capture-pane` output, redacted and stored compactly
+//!    as fixtures. These run fast and need no live CLI. When a real screen breaks a
+//!    parser, add that capture as a fixture and fix the parser, in one change. Shell-script
+//!    fakes are for control flow only; they don't prove screen parsing.
+//! 4. **Don't chase hypotheticals.** Reviewers: a corner case that hasn't been observed,
+//!    and that the recovery tooling already covers, is a NIT at most. It is not a reason
+//!    for another review round. Flag real bugs: wrong pane or keys sent to a non-owned
+//!    pane, state misreported to the DB, a crash or hang, or a regression against a
+//!    real capture.
+//! 5. **Keep it small.** Prefer deleting special cases to adding them. If a change here
+//!    passes about 500 lines or 3 review rounds, stop and ask the operator to cut scope.
+
 use crate::config::{expand_env_value, AccountConfig, PeerConfig, Workspace};
 use crate::db::log_event;
 use crate::models::{now_iso, PeerRecord};
