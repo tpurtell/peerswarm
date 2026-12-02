@@ -1987,11 +1987,12 @@ Rules:
 - summary: 1-2 crisp sentences (<= 200 chars) summarizing what the coordinators, active jobs, and GPUs are accomplishing right now in plain English.
 - next: optional concise next milestone or blocker (<= 90 chars)."#;
 
-const SYS_COMPLETION_PROMPT: &str = r#"You write one ticker line for a phone dashboard about one thing that just finished in a multi-agent engineering swarm.
+const SYS_COMPLETION_PROMPT: &str = r#"You write one ticker line for a phone dashboard about one thing that just finished, or one work item that was just created, in a multi-agent engineering swarm.
 Return ONLY valid JSON: {"short_title":"...","summary":"..."}
 Rules:
 - summary: exactly one plain sentence, at most 90 characters, with the outcome in the first few words.
 - If it succeeded: say what it delivers, proves or unblocks. If it failed or was rejected: say what went wrong and what it holds up. If it was stopped or cancelled: say why, when known.
+- If it is a new work item: say what it is for. It has no outcome yet, so do not invent one.
 - Do not repeat the kind, the number or the status word; a chip beside the line already shows them. No markdown, no quotes.
 - short_title: 2-4 plain words naming the subject."#;
 
@@ -2391,7 +2392,7 @@ pub fn lookup_or_request_summary(
             None
         }
         "completion" => {
-            // `job:N`, `merge:N` or `item:N`, and only once it has finished: the line is written once.
+            // `job:N`, `merge:N` or `item:N` once it has finished, or `new:N` for an item that exists: the line is written once.
             match crate::completions::lookup(conn, id_clean)? {
                 Some(c) => Some(c.source_hash()),
                 None => {
@@ -2727,7 +2728,7 @@ pub fn collect_all_pending_jobs(
                 .filter(|p| !p.is_empty())
                 .and_then(|p| read_tail_lines(ws, Path::new(p), 40, 1500, &scrub));
             let comments = match c.kind.as_str() {
-                "item" => fetch_recent_item_comments(conn, &[c.id], &scrub, &redact)
+                "item" if c.status != "created" => fetch_recent_item_comments(conn, &[c.id], &scrub, &redact)
                     .ok()
                     .and_then(|mut m| m.remove(&c.id))
                     .unwrap_or_default(),
@@ -5359,7 +5360,7 @@ mod tests {
             params![f.add("ticker job name"), ticker_log, now]).unwrap();
         conn.execute("INSERT INTO merges(id,item_id,branch,status,submitted_by,summary,note,created_at,updated_at) VALUES(2,4,?1,'merged','agy',?2,?3,?4,?4)",
             params![f.add("ticker merge branch"), f.add("ticker merge summary"), f.add("ticker merge note"), now]).unwrap();
-        for key in ["job:5", "merge:2", "item:5"] {
+        for key in ["job:5", "merge:2", "item:5", "new:5"] {
             assert!(matches!(lookup_or_request_summary(&ws, &conn, "completion", key).unwrap(), SummaryLookupOutcome::Pending { .. }), "{key}");
         }
         for (peer, screen) in [("claude", f.at("screen", 1800)), ("agy", format!("top\n{pane_key}\nSCREENEND"))] {
@@ -5420,7 +5421,7 @@ mod tests {
             "Summarize what coordinator 'TAG000", "Summarize the operator<->TAG000",
             "Summarize review #", "Summarize merge #", "Condense this work item", "Condense this subagent", "Summarize the operator<->claude chat",
             "Summarize this mail thread", "Condense this peer mail", "Summarize this engineering artifact", "Active WIP items",
-            "Write the ticker line for this job", "Write the ticker line for this merge", "Write the ticker line for this item"] {
+            "Write the ticker line for this job", "Write the ticker line for this merge", "Write the ticker line for this item", "Write the ticker line for this new work item"] {
             assert!(requests.iter().any(|r| r.contains(start)), "no request: {start}");
         }
         let (mut missing, mut leaked) = (Vec::new(), Vec::new());

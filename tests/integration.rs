@@ -6110,14 +6110,20 @@ fn test_dashboard_v2_completions_read_marks_chat_idempotency_wait_and_push_deepl
     assert!(snap["operator_read"].get("digest").is_none());
     assert!(!snap["capabilities"].as_array().unwrap().iter().any(|c| c == "digest"));
     let done = snap["completions"].as_array().unwrap();
-    assert_eq!(done.len(), 1, "{done:?}");
-    assert_eq!(done[0]["key"], format!("merge:{}", m.id));
-    assert_eq!(done[0]["type"], "merge");
-    assert_eq!(done[0]["status"], "merged");
-    assert_eq!(done[0]["tone"], "good");
-    assert_eq!(done[0]["title"], "F1 KV foundation");
-    assert_eq!(done[0]["item_id"], it.id);
-    assert!(done[0]["line"].is_null(), "no sentence until the page asks for one");
+    assert_eq!(done.len(), 2, "the landed merge and the new item, and no row for the item closing: {done:?}");
+    let by_key = |k: String| done.iter().find(|c| c["key"] == k.as_str()).unwrap_or_else(|| panic!("no row {k}: {done:?}"));
+    let landed = by_key(format!("merge:{}", m.id));
+    assert_eq!(landed["type"], "merge");
+    assert_eq!(landed["status"], "merged");
+    assert_eq!(landed["tone"], "good");
+    assert_eq!(landed["title"], "F1 KV foundation");
+    assert_eq!(landed["item_id"], it.id);
+    assert!(landed["line"].is_null(), "no sentence until the page asks for one");
+    let new = by_key(format!("new:{}", it.id));
+    assert_eq!(new["type"], "item");
+    assert_eq!(new["status"], "created");
+    assert_eq!(new["tone"], "info");
+    assert_eq!(new["peer"], "agy");
 
     // 2. A ticker line is asked for by key. With no summarizer route it is off, and unknown keys are 404.
     let (line_h, line_b) = http_req(&format!(
