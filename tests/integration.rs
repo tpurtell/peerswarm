@@ -19158,10 +19158,14 @@ if [ "${{1-}}" = "-V" ]; then
     exit 0
 fi
 for arg in "$@"; do
+    if [ "$arg" = "list-sessions" ]; then
+        printf '$0\037ps-test-demo\n'
+        exit 0
+    fi
     if [ "$arg" = "list-panes" ]; then
         if [ "${{PS_TEST_FIXTURE_PANE-}}" = "dead" ]; then
             # Ordinary retained-pane cleanup: no running process to signal.
-            printf '%%0\037$0\037ps-test-demo\037@0\0370\037agy\0370\0370\0370\0371\03780\03724\037{scoped}\037{scoped}\037bash -lc agy\n'
+            printf '%%0\037$0\037ps-test-demo\037@0\0370\037agy\0370\0371\0370\0370\03780\03724\037{scoped}\037{scoped}\037bash -lc agy\n'
         else
             printf '%%0\037$0\037ps-test-demo\037@0\0370\037agy\0370\0370\0374242\0370\03780\03724\037{scoped}\037{scoped}\037bash -lc agy\n'
         fi
