@@ -4692,9 +4692,19 @@ function exactSearchItemId(q) {
 }
 function searchItemHit(i) {
   return { type: 'item', peer: i.owner_peer, ts: i.updated_at, title: `#${i.id} ${i.title}`,
-    snippet: String(i.body || i.title || '').slice(0, 150), nav: { act: 'item', id: i.id } };
+    snippet: String(i.body || i.title || '').slice(0, 150), nav: { act: 'item-page', id: i.id } };
+}
+function searchInputChanged(q) {
+  if (SEARCH.mode === 'work' && q !== SEARCH.q) SEARCH.seq++;
+  SEARCH.q = q;
+  clearTimeout(SEARCH_T);
+  const id = SEARCH.mode === 'work' && exactSearchItemId(q.trim());
+  const remoteItem = id && cap('item.detail') && !(SNAP?.items || []).some(i => String(i.id) === id);
+  // A missing item's detail is more work than a local text match: wait for the number to settle.
+  SEARCH_T = setTimeout(() => runSearch(false), remoteItem ? 500 : SEARCH.mode === 'session' && cap('search') ? 350 : 120);
 }
 async function runSearch(more) {
+  clearTimeout(SEARCH_T); SEARCH_T = 0; // Enter and scope changes also consume the pending input search.
   const q = SEARCH.q.trim(), mode = SEARCH.mode, peer = SEARCH.peer, seq = ++SEARCH.seq;
   const current = () => seq === SEARCH.seq && mode === SEARCH.mode && q === SEARCH.q.trim() && peer === SEARCH.peer;
   if (!q) { Object.assign(SEARCH, { hits: [], next: null, more: false, busy: false, note: '' }); renderSearch(); return; }
@@ -4705,16 +4715,24 @@ async function runSearch(more) {
     const item = (SNAP?.items || []).find(i => String(i.id) === itemId);
     Object.assign(SEARCH, { local: true, hits: item && inScope(item) ? [searchItemHit(item)] : [],
       next: null, more: false, busy: false, note: `Item number #${itemId}` });
-    if (item || !cap('item.detail')) { renderSearch(); return; }
+    if (item || !cap('item.detail')) {
+      if (item && !inScope(item)) SEARCH.note = `Item #${itemId} belongs to a different peer.`;
+      else if (!item) SEARCH.note = `Item #${itemId} is not in the current snapshot.`;
+      renderSearch(); return;
+    }
     // The existing PM item endpoint also knows older records outside SNAP.
     SEARCH.busy = true; renderSearch();
     try {
       const r = await api('/api/item?id=' + encodeURIComponent(itemId));
-      if (r.status === 404) return;
+      if (!current()) return;
+      if (r.status === 404) { SEARCH.note = `No item #${itemId}.`; return; }
       if (!r.ok) throw new Error(`Item lookup: HTTP ${r.status}`);
       const d = await r.json();
       if (!current()) return;
-      if (d && String(d.id) === itemId && inScope(d)) SEARCH.hits = [searchItemHit(d)];
+      if (d && String(d.id) === itemId) {
+        if (inScope(d)) SEARCH.hits = [searchItemHit(d)];
+        else SEARCH.note = `Item #${itemId} belongs to a different peer.`;
+      } else SEARCH.note = `No item #${itemId}.`;
     } catch (e) {
       if (current()) SEARCH.note = String(e.message || e);
     } finally {
@@ -10065,7 +10083,7 @@ let SEARCH_T = 0;
 document.addEventListener('input', (ev) => {
   const t = ev.target;
   if (t.dataset && t.dataset.draft) { saveDraft(t.dataset.draft, t.value); autoGrow(t); }
-  if (t.id === 'searchInput') { SEARCH.q = t.value; clearTimeout(SEARCH_T); SEARCH_T = setTimeout(() => runSearch(false), SEARCH.mode === 'session' && cap('search') ? 350 : 120); }
+  if (t.id === 'searchInput') searchInputChanged(t.value);
 });
 document.addEventListener('focusout', () => {
   setTimeout(() => {
