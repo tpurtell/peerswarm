@@ -420,7 +420,11 @@ fn agys_usage_screen_is_closed_only_when_it_is_whole_and_agy_is_idle() {
 struct Pane { scratch: tmux::ScopedTestTmuxSocket, dir: tempfile::TempDir }
 
 impl Pane {
-    fn start(name: &str, height: u16, script: &str) -> Self {
+    fn start(name: &str, height: u16, script: &str) -> Self { Self::launch(None, name, height, script) }
+    /// The same pane, but created and tagged the way a launch does it, as `ws`'s pane for `name:pane`. The
+    /// workspace's exact lookup only finds a pane with that ownership.
+    fn start_for(ws: &Workspace, name: &str, height: u16, script: &str) -> Self { Self::launch(Some(ws), name, height, script) }
+    fn launch(ws: Option<&Workspace>, name: &str, height: u16, script: &str) -> Self {
         let mut scratch = tmux::ScopedTestTmuxSocket::new().unwrap();
         scratch.preflight_start_scratch_server(&format!("{name}-sentinel")).unwrap();
         scratch.track_session(name);
@@ -429,8 +433,14 @@ impl Pane {
         let path = dir.path().join("cli.py");
         std::fs::write(&path, script).unwrap();
         let pane = Pane { scratch, dir };
-        pane.tmux(&["new-session", "-d", "-x", "80", "-y", &height.to_string(), "-s", name, "-n", "pane",
-            &format!("exec /usr/bin/python3 -B '{}' '{}'", path.display(), pane.dir.path().display())]);
+        let run = format!("exec /usr/bin/python3 -B '{}' '{}'", path.display(), pane.dir.path().display());
+        match ws {
+            None => pane.tmux(&["new-session", "-d", "-x", "80", "-y", &height.to_string(), "-s", name, "-n", "pane", &run]),
+            Some(ws) => {
+                pane.tmux(&["set-option", "-g", "default-size", &format!("80x{height}")]);
+                tmux::create_owned_session_for_test(ws, name, Some("pane"), pane.dir.path(), &run).unwrap();
+            }
+        }
         pane
     }
     fn tmux(&self, args: &[&str]) {
@@ -833,9 +843,9 @@ tty.setraw(0); n = 0
 while True:
     n += 1; sys.stdout.write("Example output %d\r\n" % n); sys.stdout.flush(); os.read(0, 1)
 "#;
-    let pane = Pane::start("live", 24, script);
-    pane.wait("live", |s| s.rows[0] == "Example output 1");
     let mut c = Clock::new();
+    let pane = Pane::start_for(&c.ws, "live", 24, script);
+    pane.wait("live", |s| s.rows[0] == "Example output 1");
     c.conn.execute("UPDATE peers SET tmux_target='live:pane' WHERE id='claude'", []).unwrap();
     let mut t = 0;
     let mut settle = |c: &mut Clock| {
@@ -1033,9 +1043,9 @@ pub(crate) fn real_look(ws: &Workspace, conn: &Connection, pane: &PaneId, look: 
 /// PeerSwarm's own usage check holds the input lock while its usage screen is open.
 #[test]
 fn a_screen_isnt_looked_at_while_peerswarm_is_using_its_pane() {
-    let pane = Pane::start("busy", 24, "import time\nprint('Example output 1', flush=True)\ntime.sleep(60)\n");
-    pane.wait("busy", |s| s.rows[0] == "Example output 1");
     let mut c = Clock::new();
+    let pane = Pane::start_for(&c.ws, "busy", 24, "import time\nprint('Example output 1', flush=True)\ntime.sleep(60)\n");
+    pane.wait("busy", |s| s.rows[0] == "Example output 1");
     c.conn.execute("UPDATE peers SET tmux_target='busy:pane' WHERE id='claude'", []).unwrap();
     let reads = |c: &Clock| c.watcher.seen.get("claude").map_or(0, |s| s.reads);
     let held = tmux::try_raw_peer_input_lock(&c.ws, "claude").unwrap().unwrap();

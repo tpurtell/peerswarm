@@ -2315,6 +2315,38 @@ fn create_exact_window(
     Ok(created)
 }
 
+/// Tests in other modules: start `shell_cmd` in a new `session` (with `window`, or none in the
+/// `sessions` layout) the way a launch starts a coordinator pane, through `create_exact_session`.
+/// The pane gets `ws`'s exact ownership tags for `session[:window]`, so the workspace-scoped lookup
+/// finds it with the same evidence it needs in production. Runs on the thread's scratch tmux
+/// server only (`ScopedTestTmuxSocket`). Returns the new pane's id.
+#[cfg(test)]
+pub(crate) fn create_owned_session_for_test(
+    ws: &Workspace,
+    session: &str,
+    window: Option<&str>,
+    workdir: &Path,
+    shell_cmd: &str,
+) -> Result<String> {
+    if current_thread_test_tmux_socket().is_none() {
+        bail!("refusing to create a test session without this thread's scratch tmux socket");
+    }
+    let target = match window {
+        Some(w) => format!("{session}:{w}"),
+        None => session.to_string(),
+    };
+    let created = create_exact_session(
+        session,
+        window,
+        &workdir.display().to_string(),
+        shell_cmd,
+        &scoped_target_tag(ws, &target),
+        ws.config.tmux.remain_on_exit,
+        "test",
+    )?;
+    Ok(created.pane_id)
+}
+
 /// Atomically verify session/window, ownership tags, and observed pane state (`MustBeDead` /
 /// `LivePid` / `DeadOrPid`) inside tmux in the SAME `if-shell -F` command as `respawn-pane`
 /// (#145 R4 I8/I11). Returns `Ok(true)` if respawned, `Ok(false)` if refused because the pane
@@ -8065,6 +8097,13 @@ mod tests {
             .unwrap(),
             "[I11] MustBeDead respawn must refuse live pane"
         );
+        // A respawn writes its ownership tag before the guarded respawn-pane (#145 efd2536), so the
+        // refused call above still leaves `tag` on the pane. `live_raw` is now an outdated view of its
+        // ownership; production resolves the pane again before every respawn, and so does this test.
+        let ExactPaneLookup::Found(live_raw) = query_exact_pane_by_id(&live_raw.pane_id).unwrap() else {
+            panic!("the refused respawn must leave the live pane in place");
+        };
+        assert_eq!((live_raw.pid, live_raw.dead), (live_pid, false), "the refused respawn must not touch the live process");
         // LivePid with wrong PID MUST refuse
         assert!(
             !respawn_exact_pane_guarded(

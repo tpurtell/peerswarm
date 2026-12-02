@@ -22,6 +22,9 @@ const RECORD: &str = "stty raw -echo; exec cat >> keys";
 fn fx() -> Fx {
     let mut scratch = ScopedTestTmuxSocket::new().unwrap();
     scratch.preflight_start_scratch_server("terminal-sentinel").unwrap();
+    // Every pane `start` makes is 80x50, on this scratch server only.
+    let out = tmux::tmux_cmd(&["set-option", "-g", "default-size", "80x50"]).unwrap();
+    assert!(out.status.success(), "default-size: {}", String::from_utf8_lossy(&out.stderr));
     let tmp = tempfile::TempDir::new().unwrap();
     let cli = tmp.path().join("fake-cli.sh");
     std::fs::write(&cli, "#!/bin/sh\nexec sleep 60\n").unwrap();
@@ -45,13 +48,14 @@ impl Fx {
         assert!(out.status.success(), "{args:?}: {}", String::from_utf8_lossy(&out.stderr));
         String::from_utf8_lossy(&out.stdout).trim_end().to_string()
     }
-    /// Start `script` as this peer's CLI in an 80x50 pane.
+    /// Start `script` as this peer's CLI in an 80x50 pane. The pane is created and tagged the way a
+    /// launch does it, so only the ownership a real launch writes makes it this peer's terminal.
     fn start(&mut self, peer: &str, script: &str) -> LivePane {
-        let session = self.ws.tmux_target_for(peer);
+        let (session, window) = self.ws.tmux_session_for(peer);
         self.scratch.track_session(&session);
         std::fs::write(self.path("keys"), "").unwrap();
         let run = format!("cd '{}'; {script}", self.tmp.path().display());
-        self.tmux(&["new-session", "-d", "-x", "80", "-y", "50", "-s", &session, &run]);
+        tmux::create_owned_session_for_test(&self.ws, &session, window.as_deref(), self.tmp.path(), &run).unwrap();
         sleep(ms(500));
         find_pane(&self.ws, peer).unwrap()
     }
@@ -331,14 +335,20 @@ fn keys_need_the_same_pane_and_process() {
     assert_eq!(f.send(&who, &new.opaque("claude"), &control, 1, json!([{ "text": "new" }])).unwrap()["result"], "sent");
     assert_eq!(f.got_after(0, 5), b"oknew");
 
-    // names that only start the same are never used, and two panes are unclear
+    // names that only start the same are never used
     f.scratch.track_session("t-codex-helper");
     f.tmux(&["new-session", "-d", "-s", "t-codex-helper", "sleep 60"]);
     assert_eq!(find_pane(&f.ws, "codex").err().unwrap().code, "no_pane");
-    f.tmux(&["split-window", "-d", "-t", &new.id, "sleep 60"]);
-    assert_eq!(code(f.send(&who, &new.opaque("claude"), &control, 2, json!([{ "key": "enter" }]))), "unclear_pane");
+    // An untagged pane next to it isn't a second candidate (#145): the keys still go to the owned pane only.
+    let extra = f.tmux(&["split-window", "-d", "-P", "-F", "#{pane_id}", "-t", &new.id, "sleep 60"]);
+    assert_eq!(f.send(&who, &new.opaque("claude"), &control, 2, json!([{ "key": "enter" }])).unwrap()["result"], "sent");
+    assert_eq!(f.got_after(0, 6), b"oknew\r");
+    // Two panes that both carry this peer's ownership are unclear, and nothing is sent.
+    let scoped = tmux::scoped_target_tag(&f.ws, &f.ws.tmux_target_for("claude"));
+    f.tmux(&["set-option", "-p", "-t", &extra, "@peerswarm_target", &scoped]);
+    assert_eq!(code(f.send(&who, &new.opaque("claude"), &control, 3, json!([{ "key": "enter" }]))), "unclear_pane");
     sleep(ms(150));
-    assert_eq!(f.got(), b"oknew");
+    assert_eq!(f.got(), b"oknew\r");
 }
 
 #[test]
