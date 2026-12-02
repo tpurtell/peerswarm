@@ -7705,6 +7705,11 @@ async function loadSummary(kind, id) { // GET /api/summary: 200 row, 202 pending
     return { state: r.status === 202 ? 'pending' : 'none' };
   } catch { return { state: 'none' }; }
 }
+// The server's raw job file rule (jobs::is_raw_job_file_rel): job-*.sh/.log/.exit/.exit.tmp, or anything in a remote-units folder.
+function isRawJobFilePath(rel) {
+  const p = String(rel || '').replace(/\\/g, '/').toLowerCase();
+  return p.split('/').includes('remote-units') || /^job-.*\.(sh|log|exit|exit\.tmp)$/.test(p.split('/').pop());
+}
 async function openArtifact(path) {
   const known = artifactByPath(path);
   if (isLinkPath(path) || isLinkArtifact(known)) { // a link is never fetched as a file
@@ -7716,6 +7721,10 @@ async function openArtifact(path) {
   const relPath = relArtifact(path);
   if (!relPath) { // an absolute path outside work/data: the artifact endpoint will not serve it
     openDoc({ title: String(path || '').split('/').pop() || 'Artifact', meta: `<div class="t3 mono">${esc(path)}</div>`, text: 'This file is outside the artifact store (work/data), so the dashboard cannot show it. The path is above.', kind: 'log' });
+    return;
+  }
+  if (isRawJobFilePath(relPath)) { // never fetched or summarized: the server refuses raw job files (item #123)
+    openDoc({ title: relPath.split('/').pop(), meta: `<div class="t3 mono">${esc(relPath)}</div>`, text: 'Job logs and scripts are not served as raw artifacts. Open this job from the Jobs page (or click its job # chip) to view the redacted log.', kind: 'log' });
     return;
   }
   const a = (SNAP?.artifacts || []).find(x => x.rel_path === relPath || 'data/' + x.rel_path === relPath);
