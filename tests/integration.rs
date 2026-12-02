@@ -19159,12 +19159,18 @@ if [ "${{1-}}" = "-V" ]; then
 fi
 for arg in "$@"; do
     if [ "$arg" = "list-panes" ]; then
-        printf '%%0\037$0\037ps-test-demo\037@0\0370\037agy\0370\0370\0374242\0370\03780\03724\037{scoped}\037{scoped}\037bash -lc agy\n'
+        if [ "${{PS_TEST_FIXTURE_PANE-}}" = "dead" ]; then
+            # Ordinary retained-pane cleanup: no running process to signal.
+            printf '%%0\037$0\037ps-test-demo\037@0\0370\037agy\0370\0370\0370\0371\03780\03724\037{scoped}\037{scoped}\037bash -lc agy\n'
+        else
+            printf '%%0\037$0\037ps-test-demo\037@0\0370\037agy\0370\0370\0374242\0370\03780\03724\037{scoped}\037{scoped}\037bash -lc agy\n'
+        fi
         exit 0
     fi
 done
 case "${{3-}}" in
     display-message) echo '1:0' ;;
+    if-shell) if [ "${{PS_TEST_FIXTURE_PANE-}}" = "dead" ]; then echo '__PS_OK__'; fi ;;
 esac
 exit 0
 "#,
@@ -19188,14 +19194,15 @@ exit 0
     );
     for (args, expected) in [
         (&["status"][..], "display-message"),
-        (&["launch", "--peer", "agy", "--no-activate", "--no-dashboard"][..], "new-window"),
-        (&["stop"][..], "kill-window"),
+        (&["launch", "--peer", "agy", "--no-activate", "--no-dashboard"][..], "list-panes"),
+        (&["stop", "--peer", "agy"][..], "if-shell"),
         (&["attach"][..], "attach-session"),
     ] {
         std::fs::write(&log_file, "").unwrap();
         let mut cmd = Command::new(&bin);
         scratch_guard.configure_child_cmd(&mut cmd);
         let out = cmd.env("PATH", &fake_path)
+            .env("PS_TEST_FIXTURE_PANE", if args[0] == "stop" { "dead" } else { "live" })
             .env("PEERSWARM_STATE_DIR", &ws.state_dir)
             .env_remove("PEERSWARM_ROOT")
             .env_remove("PEERSWARM_HOST_ROLE")
@@ -19206,6 +19213,14 @@ exit 0
         let calls = std::fs::read_to_string(&log_file).unwrap();
         assert!(calls.lines().any(|line| line.starts_with(&format!("{expected_prefix}{expected} "))),
                 "{args:?} did not invoke {expected}: {calls}");
+        if args[0] == "launch" {
+            assert!(!calls.lines().any(|line| line.starts_with(&format!("{expected_prefix}new-window "))),
+                    "an already present owned pane should not launch another window");
+        }
+        if args[0] == "stop" {
+            assert!(calls.lines().any(|line| line.starts_with(&format!("{expected_prefix}if-shell ")) && line.contains("kill-pane")),
+                    "the ordinary dead-pane stop uses guarded individual cleanup");
+        }
         for line in calls.lines().filter(|line| !line.ends_with("|ARGS=-V")) {
             assert!(line.starts_with(&expected_prefix), "{args:?} unexpected tmux invocation: {line}");
         }
