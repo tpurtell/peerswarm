@@ -9339,10 +9339,10 @@ mod tests {
                 &PaneProcess {
                     id: "%999999".into(),
                     pid,
-                    identity: tmux::PaneIdentity { id: "%999999".into(), ..Default::default() },
+                    identity: tmux::PaneIdentity { id: "%999999".into(), ..new.identity.clone() },
                 },
             );
-            assert!(!matches!(gone, Ok(true)), "a pane that is gone, pid {pid}: {gone:?}");
+            assert!(matches!(gone, Ok(false)), "a pane that is gone, pid {pid}: {gone:?}");
         }
     }
 
