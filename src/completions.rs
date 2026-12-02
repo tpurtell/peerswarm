@@ -1,4 +1,4 @@
-//! Home "Just finished": the last few jobs, merges and items that reached an end state.
+//! Home "Just finished": the last few jobs, merges and items that reached an end state, and items just created.
 //!
 //! One row per finished thing, newest first. Each row may carry one AI sentence (`line`), written once on demand
 //! through `/api/summary?kind=completion&id=<key>` and stored in `llm_summaries` as `completion` / `<key>`.
@@ -23,14 +23,14 @@ const ITEM_EVENT_WINDOW: i64 = 5000;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct Completion {
-    /// `job:N`, `merge:N` or `item:N`.
+    /// `job:N`, `merge:N`, `item:N` (an item that was closed) or `new:N` (an item that was created).
     pub key: String,
     #[serde(rename = "type")]
     pub kind: String,
     pub id: i64,
-    /// succeeded | failed | stopped | merged | rejected | done | cancelled
+    /// succeeded | failed | stopped | merged | rejected | done | cancelled | created
     pub status: String,
-    /// good | warn | crit | neutral. `warn` is a job that passed as a retry of a failed one.
+    /// good | warn | crit | neutral | info. `warn` is a job that passed as a retry of a failed one; `info` is a new item.
     pub tone: &'static str,
     pub title: String,
     pub at: String,
@@ -214,6 +214,35 @@ fn items(conn: &Connection, only: Option<i64>, limit: usize) -> Result<Vec<Compl
     Ok(out)
 }
 
+/// Items just created: a status update, not an outcome. `items.created_at` never changes, so it is the event time.
+fn created(conn: &Connection, only: Option<i64>, limit: usize) -> Result<Vec<Completion>> {
+    let mut stmt = conn.prepare(
+        "SELECT id, title, kind, priority, body, created_by, created_at FROM items WHERE (?1 IS NULL OR id = ?1)
+         ORDER BY created_at DESC, id DESC LIMIT ?2",
+    )?;
+    let rows = stmt.query_map(params![only, limit as i64], |r| {
+        let (id, title, kind, priority, body, by, at): (i64, String, String, String, String, String, String) =
+            (r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?);
+        Ok(Completion {
+            key: format!("new:{id}"),
+            kind: "item".into(),
+            id,
+            status: "created".into(),
+            tone: "info",
+            title,
+            at,
+            peer: Some(by).filter(|a| !a.is_empty()),
+            item_id: Some(id),
+            retry_of: None,
+            line: None,
+            line_at: None,
+            log_path: None,
+            detail: format!("Kind: {kind}\nPriority: {priority}\nDescription: {body}"),
+        })
+    })?;
+    Ok(rows.flatten().collect())
+}
+
 fn attach_lines(conn: &Connection, rows: &mut [Completion]) {
     for c in rows {
         let stored: Option<(String, String, String)> = conn
@@ -239,6 +268,7 @@ pub fn recent_from(conn: &Connection, limit: usize, enriched_jobs: &[JobRecord])
     let mut all: Vec<Completion> = enriched_jobs.iter().filter_map(|j| from_job(conn, j)).collect();
     all.extend(merges(conn, None, limit)?);
     all.extend(items(conn, None, limit)?);
+    all.extend(created(conn, None, limit)?);
     all.sort_by(|a, b| when(&b.at).cmp(&when(&a.at)).then_with(|| b.key.cmp(&a.key)));
     all.truncate(limit);
     attach_lines(conn, &mut all);
@@ -270,6 +300,7 @@ pub fn lookup(conn: &Connection, key: &str) -> Result<Option<Completion>> {
         },
         "merge" => merges(conn, Some(id), 1)?,
         "item" => items(conn, Some(id), 1)?,
+        "new" => created(conn, Some(id), 1)?,
         _ => Vec::new(),
     };
     attach_lines(conn, &mut found);
@@ -284,14 +315,22 @@ pub fn prompt(
     scrub: &dyn Fn(&str) -> String,
     shorten: &dyn Fn(&str, usize) -> String,
 ) -> String {
-    let mut p = format!(
-        "Write the ticker line for this {} that just finished.\nName: {}\nHow it ended: {}{}\n{}",
-        c.kind,
-        scrub(&c.title),
-        c.status,
-        if c.tone == "warn" { " (passed as a retry)" } else { "" },
-        shorten(&c.detail, 700),
-    );
+    let mut p = if c.status == "created" {
+        format!(
+            "Write the ticker line for this new work item. It was just created and has no outcome yet: say what it is for.\nName: {}\n{}",
+            scrub(&c.title),
+            shorten(&c.detail, 700),
+        )
+    } else {
+        format!(
+            "Write the ticker line for this {} that just finished.\nName: {}\nHow it ended: {}{}\n{}",
+            c.kind,
+            scrub(&c.title),
+            c.status,
+            if c.tone == "warn" { " (passed as a retry)" } else { "" },
+            shorten(&c.detail, 700),
+        )
+    };
     if !comments.is_empty() {
         p.push_str("\nLatest comments:\n");
         p.push_str(&comments.join("\n"));
@@ -374,8 +413,53 @@ mod tests {
         )
         .unwrap();
     }
+    /// Every row except new-item rows, which each test's seed items would add at the end.
     fn keys(rows: &[Completion]) -> Vec<&str> {
-        rows.iter().map(|c| c.key.as_str()).collect()
+        rows.iter().filter(|c| c.status != "created").map(|c| c.key.as_str()).collect()
+    }
+    fn item_at(conn: &Connection, id: i64, title: &str, created: &str) {
+        conn.execute(
+            "INSERT INTO items (id, title, body, kind, priority, created_by, created_at, updated_at) VALUES (?1, ?2, 'Why it exists', 'feature', 'p1', 'codex', ?3, ?3)",
+            params![id, title, created],
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn a_new_item_is_one_of_the_rows_with_its_own_tone_and_a_prompt_without_an_outcome() {
+        let (_t, conn) = open();
+        job(&conn, 1, "gate", "succeeded", Some("2026-12-02T02:00:00Z"), None, "/w/a");
+        item_at(&conn, 70, "Ticker shows new items", "2026-12-02T02:30:00Z");
+        merge(&conn, 3, None, "merged", "2026-12-02T02:10:00Z");
+        item_at(&conn, 71, "Older idea", "2026-12-02T01:00:00Z");
+        closed(&conn, 71, "done", "2026-12-02T02:20:00Z");
+        // edits and comments move updated_at; a new-item row keeps the time the item was created
+        conn.execute("UPDATE items SET status = 'done', updated_at = '2026-12-02T09:00:00Z' WHERE id = 71", []).unwrap();
+
+        let rows = recent(&conn, LIMIT).unwrap();
+        let all: Vec<&str> = rows.iter().map(|c| c.key.as_str()).collect();
+        assert_eq!(all, ["new:70", "item:71", "merge:3", "job:1", "new:71"], "one recency order across every kind of row");
+        let new = &rows[0];
+        assert_eq!((new.kind.as_str(), new.status.as_str(), new.tone, new.id), ("item", "created", "info", 70));
+        assert_eq!(new.peer.as_deref(), Some("codex"));
+        assert_eq!(rows[4].at, "2026-12-02T01:00:00Z");
+        assert_ne!(lookup(&conn, "new:71").unwrap().unwrap().source_hash(), lookup(&conn, "item:71").unwrap().unwrap().source_hash(),
+            "created and closed are two rows with two sentences");
+        assert!(lookup(&conn, "new:99").unwrap().is_none());
+
+        let same = |s: &str| s.to_string();
+        let cut = |s: &str, n: usize| s.chars().take(n).collect::<String>();
+        let p = prompt(new, None, &[], &same, &cut);
+        assert!(p.contains("new work item") && p.contains("say what it is for") && p.contains("Name: Ticker shows new items") && p.contains("Description: Why it exists"), "{p}");
+        assert!(!p.contains("How it ended") && !p.contains("just finished"), "a new item has no outcome: {p}");
+
+        // the eight-row cut is shared: nine newer jobs push every new-item row out
+        for i in 10..19 {
+            job(&conn, i, &format!("j{i}"), "succeeded", Some(&format!("2026-12-02T03:{i:02}:00Z")), None, &format!("/w/{i}"));
+        }
+        let rows = recent(&conn, LIMIT).unwrap();
+        assert_eq!(rows.len(), LIMIT);
+        assert!(rows.iter().all(|c| c.kind == "job"));
     }
 
     #[test]
@@ -416,7 +500,9 @@ mod tests {
             job(&conn, i, &format!("j{i}"), "succeeded", Some(&format!("2026-12-02T03:{i:02}:00Z")), None, &format!("/w/{i}"));
         }
         merge(&conn, 1, None, "merged", "2026-12-02T03:00:30Z");
+        item_at(&conn, 1, "Older than all of them", "2026-12-01T00:00:00Z");
         let rows = recent(&conn, LIMIT).unwrap();
+        assert_eq!(rows.len(), LIMIT);
         assert_eq!(keys(&rows), ["job:12", "job:11", "job:10", "job:9", "job:8", "job:7", "job:6", "job:5"]);
     }
 
@@ -465,7 +551,7 @@ mod tests {
         let (_t, conn) = open();
         job(&conn, 1, "going", "running", None, None, "/w/a");
         merge(&conn, 2, None, "testing", "2026-12-02T02:00:00Z");
-        for key in ["job:1", "merge:2", "job:99", "item:5", "review:1", "job", "job:", "job:01", "job:-1", "job:1 OR 1=1", ""] {
+        for key in ["job:1", "merge:2", "job:99", "item:5", "new:5", "review:1", "job", "job:", "new:", "job:01", "job:-1", "job:1 OR 1=1", ""] {
             assert!(lookup(&conn, key).unwrap().is_none(), "{key:?}");
         }
     }
