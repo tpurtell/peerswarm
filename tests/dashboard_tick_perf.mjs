@@ -737,6 +737,7 @@ function cut(a, b) {
     authResultCurrent: (g) => g === ctx.AUTH.gen && !ctx.AUTH.locking,
     isUnlocked: () => ctx.AUTH.session,
     FULL_TRIED: new Set(['item:1']),
+    DONE: { asked: new Map([['item:1|done|t', 3]]), off: new Set(['item:2|done|t']) },
     HTML_CACHE,
     STREAMS,
     SNAP: { server_time: '2026-12-01T10:00:00Z', snapshot_hash: 'h1', peers: [{ id: 'agy' }] },
@@ -781,6 +782,7 @@ function cut(a, b) {
   // A newer SSE `event: panes` arrives before the HTTP fetch resolves -> stale HTTP MUST be discarded!
   await ctx._unlocked();
   assert.equal(pendingPaneFetches.length, 1, 'unlocked() must fetch /api/panes via refreshPanes()');
+  assert.equal(ctx.DONE.asked.size + ctx.DONE.off.size, 0, 'unlocked() forgets ticker sentences that were refused while locked, so they are asked for again');
 
   listeners.panes({
     data: JSON.stringify({
