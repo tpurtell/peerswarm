@@ -1465,14 +1465,16 @@ mod forward_only_guard_tests {
         let tmp = tempfile::tempdir().unwrap();
         let path = tmp.path().join("trigger_guard.db");
         let conn = open_db(&path).unwrap();
+        // A version newer than this binary's, so the bump below is always a forward one.
+        let next = (parse_target_schema_version(SCHEMA_VERSION) + 1).to_string();
 
-        // Forward upgrade to v24 succeeds.
+        // Forward upgrade to SCHEMA_VERSION + 1 succeeds.
         conn.execute(
-            "UPDATE schema_meta SET value = '24' WHERE key = 'version'",
-            [],
+            "UPDATE schema_meta SET value = ?1 WHERE key = 'version'",
+            params![next],
         )
         .unwrap();
-        assert_eq!(get_meta(&conn, "version").as_deref(), Some("24"));
+        assert_eq!(get_meta(&conn, "version").as_deref(), Some(next.as_str()));
 
         // Exact legacy v23 statement (INSERT OR REPLACE) must fail with SQLITE_ABORT.
         let err_insert = conn
@@ -1486,7 +1488,7 @@ mod forward_only_guard_tests {
             err_insert.contains("schema downgrade refused"),
             "expected downgrade refusal on INSERT OR REPLACE, got: {err_insert}"
         );
-        assert_eq!(get_meta(&conn, "version").as_deref(), Some("24"));
+        assert_eq!(get_meta(&conn, "version").as_deref(), Some(next.as_str()));
 
         // Direct UPDATE downgrade must also fail with SQLITE_ABORT.
         let err_update = conn
@@ -1500,7 +1502,7 @@ mod forward_only_guard_tests {
             err_update.contains("schema downgrade refused"),
             "expected downgrade refusal on UPDATE, got: {err_update}"
         );
-        assert_eq!(get_meta(&conn, "version").as_deref(), Some("24"));
+        assert_eq!(get_meta(&conn, "version").as_deref(), Some(next.as_str()));
 
         // Non-version keys in schema_meta remain freely writable.
         set_meta(&conn, "other_counter", "10").unwrap();
@@ -1515,7 +1517,7 @@ mod forward_only_guard_tests {
             .query_row("PRAGMA quick_check", [], |r| r.get(0))
             .expect("PRAGMA quick_check on read-only connection");
         assert_eq!(check, "ok");
-        assert_eq!(get_meta(&ro, "version").as_deref(), Some("24"));
+        assert_eq!(get_meta(&ro, "version").as_deref(), Some(next.as_str()));
         drop(ro);
 
         // Opportunistic external CLI smoke check when `sqlite3` happens to be installed.
@@ -1538,7 +1540,7 @@ mod forward_only_guard_tests {
             );
             let stdout = String::from_utf8_lossy(&out.stdout);
             let lines: Vec<&str> = stdout.lines().collect();
-            assert_eq!(lines, vec!["ok", "24"]);
+            assert_eq!(lines, vec!["ok", next.as_str()]);
         }
     }
 

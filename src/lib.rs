@@ -2037,7 +2037,17 @@ pub fn run(cli: Cli) -> Result<i32> {
                         .or_else(|| std::env::var("PEERSWARM_PEER").ok().filter(|s| !s.is_empty()))
                         .unwrap_or_else(|| "operator".to_string());
                     let rv = review::cancel_review(&conn, id, &who, reason.as_deref())?;
-                    let _ = ocr::reap_orphaned_leases_for_review(&ws, &conn, id);
+                    ocr::reap_orphaned_leases_for_review(&ws, &conn, id);
+                    let left = ocr::ocr_child_lease_count_for_review(&ws, id);
+                    if left > 0 {
+                        use std::io::Write;
+                        let msg = format!(
+                            "review #{id} cancelled, but {left} OCR child lease(s) for it could not be reaped; see the swarm log"
+                        );
+                        db::append_swarm_log(&ws, "WARN", "ocr", &msg);
+                        // Not eprintln!, which panics if stderr is closed.
+                        let _ = writeln!(std::io::stderr(), "warning: {msg}");
+                    }
                     if json_mode {
                         println!("{}", serde_json::to_string_pretty(&rv)?);
                     } else {

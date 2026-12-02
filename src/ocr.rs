@@ -4818,6 +4818,11 @@ pub fn reap_orphaned_leases_for_review(ws: &Workspace, conn: &Connection, review
     reap_matching_ocr_leases(ws, conn, Some(review_id), Duration::from_millis(500))
 }
 
+/// Number of OCR child leases still on disk for `review_id` (a reap left them in place).
+pub fn ocr_child_lease_count_for_review(ws: &Workspace, review_id: i64) -> usize {
+    list_ocr_child_leases(ws, Some(review_id)).len()
+}
+
 /// Sweep all persisted OCR child leases and terminate any whose owning worker is dead OR whose
 /// DB review has already transitioned out of active OCR ownership (terminal/fallback/peer/rerouted).
 pub fn reclaim_orphaned_ocr_leases(ws: &Workspace, conn: &Connection) -> usize {
@@ -4887,6 +4892,11 @@ impl OcrWorkerHandle {
             // backstop instead of blocking indefinitely on `join()`.
             if self.in_flight.load(Ordering::Acquire) == 0 {
                 let _ = handle.join();
+                // The loop may have dispatched a review it claimed just before it saw `stop`;
+                // wait for that worker too (same deadline) so the reap below sees its lease.
+                while self.in_flight.load(Ordering::Acquire) > 0 && Instant::now() < deadline {
+                    thread::sleep(Duration::from_millis(25));
+                }
             }
         }
         // Final backstop: if any child owned by this process somehow outlived the drain timeout,
@@ -6062,6 +6072,24 @@ fn claim_next_queued_ocr_review(conn: &mut Connection) -> Result<Option<i64>> {
     Ok((changed > 0).then_some(id))
 }
 
+/// Claim queued OCR reviews while below `max_concurrent`, handing each claimed id to `dispatch`
+/// (which must count it in `in_flight`). Stops claiming as soon as `stop` is set, so shutdown
+/// never claims a review and starts an `ocr` child after the final lease reap.
+fn claim_queued_ocr_reviews(
+    conn: &mut Connection,
+    stop: &AtomicBool,
+    in_flight: &AtomicUsize,
+    max_concurrent: usize,
+    mut dispatch: impl FnMut(i64),
+) {
+    while !stop.load(Ordering::Relaxed) && in_flight.load(Ordering::Acquire) < max_concurrent {
+        let Ok(Some(review_id)) = claim_next_queued_ocr_review(conn) else {
+            break;
+        };
+        dispatch(review_id);
+    }
+}
+
 struct InFlightGuard(Arc<AtomicUsize>);
 impl Drop for InFlightGuard {
     fn drop(&mut self) {
@@ -6108,10 +6136,7 @@ pub fn spawn_ocr_worker_thread(
                         OcrOutwardCategory::ToggledOff,
                     );
                 } else {
-                    while in_flight.load(Ordering::Acquire) < max_concurrent {
-                        let Ok(Some(review_id)) = claim_next_queued_ocr_review(&mut conn) else {
-                            break;
-                        };
+                    claim_queued_ocr_reviews(&mut conn, &stop, &in_flight, max_concurrent, |review_id| {
                         let ws_c = ws.clone();
                         let stop_c = Arc::clone(&stop);
                         let ver_c = Arc::clone(&version);
@@ -6134,7 +6159,7 @@ pub fn spawn_ocr_worker_thread(
                                 );
                             }
                         });
-                    }
+                    });
                 }
             }
 
@@ -9290,6 +9315,49 @@ exit 1
             )
             .unwrap();
         assert_eq!(worker_pid, None);
+    }
+
+    #[test]
+    fn test_ocr_claim_loop_stops_claiming_once_stop_is_set() {
+        // Review #584 R11 finding 2: a `stop` set while the claim loop runs must end claiming,
+        // so shutdown never claims a review (and starts an `ocr` child) after the final reap.
+        let tmp = tempfile::tempdir().unwrap();
+        let mut conn = db::open_db(&tmp.path().join("peerswarm.db")).unwrap();
+        let mut ids = Vec::new();
+        for n in 0..3 {
+            conn.execute(
+                "INSERT INTO reviews (kind, author_peer, reviewer_peer, requested_tier, branch, head_sha, round, status, summary, review_engine, ocr_status, created_at, updated_at)
+                 VALUES ('code', 'agy', 'claude', 'standard', ?1, 'deadbeef', 1, 'pending', 'Claim stop test', 'ocr', 'queued', '2026-12-02T00:00:00Z', '2026-12-02T00:00:00Z')",
+                params![format!("work/agy/claim-stop-{n}")],
+            )
+            .unwrap();
+            ids.push(conn.last_insert_rowid());
+        }
+        let ocr_status = |conn: &Connection, id: i64| -> String {
+            conn.query_row("SELECT ocr_status FROM reviews WHERE id = ?1", params![id], |r| r.get(0))
+                .unwrap()
+        };
+
+        // `stop` is set by shutdown while the first claimed review is being dispatched.
+        let stop = AtomicBool::new(false);
+        let in_flight = AtomicUsize::new(0);
+        let mut dispatched = Vec::new();
+        claim_queued_ocr_reviews(&mut conn, &stop, &in_flight, 8, |review_id| {
+            in_flight.fetch_add(1, Ordering::AcqRel);
+            dispatched.push(review_id);
+            stop.store(true, Ordering::SeqCst);
+        });
+        assert_eq!(dispatched, vec![ids[0]], "no claim may follow a set stop");
+        assert_eq!(ocr_status(&conn, ids[0]), "running");
+        assert_eq!(ocr_status(&conn, ids[1]), "queued");
+        assert_eq!(ocr_status(&conn, ids[2]), "queued");
+
+        // With `stop` already set and capacity free, nothing is claimed at all.
+        claim_queued_ocr_reviews(&mut conn, &stop, &in_flight, 8, |review_id| {
+            panic!("claimed review #{review_id} after stop was set")
+        });
+        assert_eq!(ocr_status(&conn, ids[1]), "queued");
+        assert_eq!(ocr_status(&conn, ids[2]), "queued");
     }
 
     #[test]
