@@ -113,6 +113,7 @@ const settle = () => new Promise((r) => setImmediate(r));
     [row('merge', 6, 'rejected', 'crit'), 'tc crit', '!', 'rejected'],
     [row('item', 7, 'done', 'good'), 'tc good', '✓', 'done'],
     [row('item', 8, 'cancelled', 'neutral'), 'tc ', '–', 'cancelled'],
+    [row('item', 10, 'created', 'info', { key: 'new:10' }), 'tc info', '+', 'new'],
     [row('job', 9, 'failed', 'surprise'), 'tc ', '–', 'failed'],
   ];
   for (const [r, cls, mark, said] of cases) {
@@ -129,6 +130,16 @@ const settle = () => new Promise((r) => setImmediate(r));
   assert.equal(plain.text, 'job 1 title'); assert.equal(plain.wait, true, 'no sentence yet: the plain name, marked as being written');
   const said = c.app.doneView(row('job', 1, 'failed', 'crit', { line: '  Gate failed on one test.  ' }));
   assert.equal(said.text, 'Gate failed on one test.'); assert.equal(said.wait, false);
+}
+
+{ // a new item and the same item closed are two rows; each asks for its own sentence by its own key
+  const c = makeApp();
+  c.SNAP.completions = [row('item', 7, 'done', 'good'), row('job', 5, 'failed', 'crit', { line: 'x' }), row('item', 7, 'created', 'info', { key: 'new:7' })];
+  c.app.renderDone();
+  assert.deepEqual(c.card.rows.map(r => r.dataset.key), ['item:7', 'job:5', 'new:7'], 'one list, in the server order, whatever the kind');
+  assert.deepEqual(c.calls.api, ['/api/summary?kind=completion&id=item%3A7', '/api/summary?kind=completion&id=new%3A7']);
+  assert.ok(c.card.rows[2].html.includes('class="tc info"') && c.card.rows[2].html.includes('aria-label="Open item #7, new"') && c.card.rows[0].html.includes('class="tc good"'));
+  assert.match(page, /\.tc\.info \{[^}]*var\(--accent-bg\)[^}]*var\(--accent\)/, 'the new chip uses the accent colour, not a success or failure colour');
 }
 
 // ---- 4. Lazy sentences: asked for at once when rows show, shown the moment they arrive ----
