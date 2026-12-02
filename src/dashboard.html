@@ -9131,8 +9131,8 @@ function authRequired(whole) {
   qaClearAll();
   // A refused background read while already signed out is not a new auth lifecycle boundary.
   // In particular, it must not invalidate a legitimate sign-in still in progress.
-  if (AUTH.session) AUTH.gen++;
   const hadSession = AUTH.session || AUTH.everSession;   // also when the status read of a refused automatic sign-in has already said so
+  if (hadSession) AUTH.gen++;
   AUTH.session = false; AUTH.everSession = false;
   sessStop();
   if (whole) { AUTH.lockAll = true; disconnectSse(); }

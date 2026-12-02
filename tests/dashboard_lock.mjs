@@ -721,6 +721,40 @@ await test('only an actual client session invalidation ends its current auth gen
   eq([t.page.AUTH.gen, t.page.isUnlocked(), t.page.authResultCurrent(signedIn)], [signedIn + 1, false, false], 'actual invalidation ends this session generation');
 });
 
+await test('the latest ordinary auth-status metadata read stays current when an earlier read finishes later', async () => {
+  const s = new Server(), t = new Browser(s).tab();
+  const h = t.hold('answer', 'GET', '/api/operator/session');
+  const oldRead = t.page.loadAuthStatus(); await h.seen;
+  try {
+    // The availability shown in Settings changed while the page was open.
+    s.passkeys = 1;
+    await t.page.loadAuthStatus();
+    eq(t.page.AUTH.passkeys.any, true, 'the fresh metadata is shown');
+  } finally { h.release(); }
+  await oldRead;
+  eq(t.page.AUTH.passkeys.any, true, 'the current Settings metadata remains shown');
+});
+
+await test('an ordinary status read may observe the end of a session before its client cleanup', async () => {
+  const t = await signedInTab(new Server()), g = t.page.AUTH.gen;
+  t.page.applySessionInfo({ session: { active: false, revoked: false } });
+  eq([t.page.AUTH.session, t.page.AUTH.everSession], [false, true], 'the former session is still remembered for cleanup');
+  t.page.authRequired(false);
+  eq([t.page.AUTH.gen, t.page.AUTH.everSession, t.page.authResultCurrent(g)], [g + 1, false, false], 'cleanup consumes the former session generation');
+  t.page.authRequired(false);
+  eq(t.page.AUTH.gen, g + 1, 'subsequent signed-out service checks have no new boundary');
+});
+
+await test('normal asynchronous work can recognize that its client generation has finished', async () => {
+  const t = new Browser(new Server()).tab(); await t.page.loadAuthStatus();
+  const g = t.page.AUTH.gen;
+  let complete;
+  const finished = new Promise(resolve => { complete = () => resolve(t.page.authResultCurrent(g)); });
+  await t.typeTokenAndPress();
+  complete();
+  eq([await finished, t.page.authResultCurrent(t.page.AUTH.gen), t.page.isUnlocked()], [false, true, true], 'only the current lifecycle identity remains current');
+});
+
 console.log(results.join('\n'));
 console.log(failures ? `\n${failures} of ${ran} FAILED` : `\nall ${ran} passed`);
 process.exit(failures ? 1 : 0);
