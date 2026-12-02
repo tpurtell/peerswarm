@@ -24,7 +24,7 @@ function load() {
   });
   const view = { draws: [], clears: 0, draw(d) { this.draws.push(d); }, clear() { this.clears++; this.draws = []; }, fit() {}, resized() {} };
   const env = {
-    $: el, SHEETS: [], PANES: {}, AUTH: { session: true }, signedOut: 0, now: 1000, reply: null,
+    $: el, SHEETS: [], PANES: {}, AUTH: { session: true, gen: 0, locking: false }, signedOut: 0, now: 1000, reply: null,
     document: { hidden: false, body: {}, activeElement: null, addEventListener: (n, f) => (listeners[n] ||= []).push(f), querySelectorAll: () => [], contains: () => false, documentElement: { style: { setProperty() {} } } },
     fetch: async (url, o = {}) => {
       const call = { url, o, body: o.body ? JSON.parse(o.body) : null };
@@ -43,6 +43,7 @@ function load() {
     const openSheet = (id) => { SHEETS.push(id); }, closeSheet = (id) => hideSheet(id), closeAllSheets = () => {};
     const hideSheet = (id) => { const i = SHEETS.indexOf(id); if (i >= 0) SHEETS.splice(i, 1); if (id === 'readSheet') readClosed(); if (id === 'termSheet') termClosed(); };
     const put = (id, html) => { $(id).innerHTML = html; };
+    const authResultCurrent = (g) => g === AUTH.gen && !AUTH.locking;
     const authRequired = () => { env.signedOut++; AUTH.session = false; termSignedOut(); };
     ${cut('function esc(s)', 'function fmtTok(n)')}
     ${cut('const ANSI_16 =', 'function ansiToHtml')}

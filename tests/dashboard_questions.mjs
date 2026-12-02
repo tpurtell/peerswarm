@@ -288,7 +288,7 @@ async function asked(w, text = 'Why is this in progress?') { w.act('qa-toggle');
   assert.match(cut('async function lockAll() {', 'serverLock()'), /^async function lockAll\(\) \{\n  if \(AUTH\.locking\) return;\n  qaClearAll\(\);/, 'lockAll clears at the press, before it waits for the server');
   assert.match(page, /\nasync function purgeLocalData\(\) \{[^\n]*\n  qaClearAll\(\);\n/, 'purgeLocalData (a lock in another tab, and every reload path) clears first');
   assert.match(page, /\nfunction authRequired\(whole\) \{\n  qaClearAll\(\);\n/, 'authRequired (any 401) clears first');
-  assert.match(page, /AUTH_BC\.onmessage = \(ev\) => \{ if \(ev\.data && ev\.data\.type === 'locked' && !AUTH\.locking\) \{[^}]*purgeLocalData\(\)/, 'a lock in another tab goes through purgeLocalData');
+  assert.match(page, /AUTH_BC\.onmessage = \(ev\) => \{ if \(ev\.data && ev\.data\.type === 'locked'\) \{ clearDrafts\(\); if \(!AUTH\.locking\) \{[^}]*purgeLocalData\(\)/, 'a lock in another tab goes through purgeLocalData');
   // this request's own 401: clear first, then the page's usual 401 handling, and no second request
   const u = await opened(); (await asked(u, 'Secret question')).answer(401, { code: 'auth_required' }); await tick();
   assert.equal(u.calls.auth, 1); assert.equal(u.calls.authArg, false); assert.equal(u.calls.fetch.length, 1, 'never sent again after a 401');

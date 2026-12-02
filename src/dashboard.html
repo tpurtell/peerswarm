@@ -2343,7 +2343,8 @@ function renderConn() {
 
 // ---------- NOW: needs you ----------
 let PENDING_SEND = null;    // an answer inside its undo window: { id, answer, timer }
-const DRAFTS = LS.get('ps_drafts', {});
+const storedDrafts = LS.get('ps_drafts', {});
+const DRAFTS = storedDrafts && typeof storedDrafts === 'object' && !Array.isArray(storedDrafts) ? storedDrafts : {};
 function saveDraft(key, val) { if (val) DRAFTS[key] = val; else delete DRAFTS[key]; LS.set('ps_drafts', DRAFTS); }
 function typingIn(el) { return holdsFocus(el); }
 
@@ -6488,6 +6489,7 @@ async function heicToJpeg(file) { // the server does not take HEIC. A phone that
 }
 function uploadBlob(e, blob, type, retried) {
   return new Promise((resolve, reject) => {
+    const g = AUTH.gen;
     const xhr = e.xhr = new XMLHttpRequest();
     xhr.open('POST', '/api/operator/attachments'); xhr.withCredentials = true;
     xhr.setRequestHeader('Content-Type', type || 'application/octet-stream');
@@ -6499,7 +6501,7 @@ function uploadBlob(e, blob, type, retried) {
     xhr.onabort = () => reject(new Error('aborted'));
     xhr.onload = async () => {
       let data = {}; try { data = JSON.parse(xhr.responseText); } catch {}
-      if (xhr.status === 401 && !retried && getOperatorToken() && AUTH.legacy !== true && await ensureSession(true)) {
+      if (authResultCurrent(g) && xhr.status === 401 && !retried && getOperatorToken() && AUTH.legacy !== true && await ensureSession(true) && !AUTH.locking) {
         if (e.removed) { reject(new Error('aborted')); return; }
         uploadBlob(e, blob, type, true).then(resolve, reject); return;
       }
@@ -8390,10 +8392,10 @@ async function termPoll() {
   const T = TERM; if (!T || T.polling || document.hidden) return;
   clearTimeout(T.timer);
   T.polling = true;
-  const started = performance.now();
+  const started = performance.now(), g = AUTH.gen;
   try {
     const r = await termFetch(`/api/terminal/screen?peer=${encodeURIComponent(T.peer)}&have=${T.hash}`, null, 5000);
-    if (T !== TERM) return;
+    if (T !== TERM || !authResultCurrent(g)) return;
     if (r.status === 401) { authRequired(false); return; }
     if (!r.ok) T.problem = r.d.error || (r.status === 404 ? 'This server has no terminal yet.' : `The screen can't be read (HTTP ${r.status}).`);
     else { T.problem = ''; T.okAt = performance.now(); termShow(T, r.d, started); }
@@ -8452,21 +8454,24 @@ function termRelease(T) {
 }
 async function termKeep() {
   const T = TERM; if (!T || !T.control || READ || document.hidden) return;
-  const c = T.control, at = performance.now();
+  const c = T.control, at = performance.now(), g = AUTH.gen;
   try {
     const r = await termFetch('/api/terminal/control', { peer: T.peer, action: 'keep', control: c.id }, 4000);
-    if (T !== TERM || T.control !== c) return;
+    if (T !== TERM || T.control !== c || !authResultCurrent(g)) return;
     if (r.ok) T.renewedAt = at;
     else if (r.status === 401) authRequired(false);
     else if (r.status === 409) { termEnded('Your control ended. Your next key takes it again.'); termPaint(); }
   } catch {}
 }
 async function termTake(T, fromOther) {
+  const g = AUTH.gen;
   for (let tries = 0; tries < 2; tries++) {
+    if (!authResultCurrent(g)) return false;
     const at = performance.now();
     let r;
     try { r = await termFetch('/api/terminal/control', { peer: T.peer, pane: T.pane, action: 'take', from_other: fromOther }, 8000); }
     catch { if (T === TERM) T.note = { text: "Control couldn't be taken, so nothing was sent.", bad: true }; return false; }
+    if (!authResultCurrent(g)) return false;
     if (r.ok && (T !== TERM || document.hidden)) { T.control = { id: r.d.control }; termRelease(T); return false; }   // it was closed or hidden meanwhile
     if (T !== TERM) return false;
     if (r.status === 401) { authRequired(false); return false; }
@@ -8481,9 +8486,9 @@ async function termTake(T, fromOther) {
 // Sends one request at a time, in order. Anything but a clear "sent" stops what is waiting, because it was typed for
 // a screen that may now be different. Nothing is ever sent a second time.
 async function termSend(what, body, ms) {
-  const T = TERM;
+  const T = TERM, g = AUTH.gen;
   const r = await termFetch('/api/terminal/' + what, Object.assign({ peer: T.peer, pane: T.pane, control: T.control.id, seq: ++T.seq }, body), ms).catch(() => null);
-  if (T !== TERM) return null;
+  if (T !== TERM || !authResultCurrent(g)) return null;
   T.fastUntil = performance.now() + 2500;
   if (r && r.ok && r.d.result && r.d.result !== 'unknown') { T.renewedAt = performance.now(); T.last = T.last.replace(/^Sending/, 'Sent'); return r.d; }
   T.queue = []; T.last = '';
@@ -8938,7 +8943,7 @@ const AUTH = {
   minting: null, lastMint: 0,
   epoch: null,         // the sign-in number the server said last (null: not read yet, or the server cannot read it)
   epochApi: null,      // false: the status has no number at all (a server from before #116)
-  gen: 0,              // goes up whenever a sign-in or a lock finishes in this page
+  gen: 0,              // goes up at auth lifecycle boundaries in this page
   statusRead: 0,       // a later auth-status request supersedes an earlier one
   everSession: false,  // this page had a session at some point, so it may hold data
   needPress: false,    // no sign-in by itself any more: the user must press Sign in
@@ -8968,7 +8973,7 @@ let LOCK_NOTE = null; try { LOCK_NOTE = sessionStorage.getItem('peerswarm_lock_n
 // Other tabs of this browser hear about a confirmed lock and drop what they show. (A tab that misses this is still safe: rule 3.)
 function authResultCurrent(g) { return g === AUTH.gen && !AUTH.locking; }
 function clearDrafts() {
-  for (const key of Object.keys(DRAFTS)) delete DRAFTS[key];
+  if (DRAFTS && typeof DRAFTS === 'object') for (const key of Object.keys(DRAFTS)) delete DRAFTS[key];
   try { localStorage.removeItem('ps_drafts'); } catch {}
   for (const field of window.document?.querySelectorAll('[data-draft]') || []) field.value = '';
 }
@@ -8981,7 +8986,8 @@ function applySessionInfo(d, numberOnly) {
   const se = d.session || {};
   AUTH.session = !!se.active; if (AUTH.session) AUTH.everSession = true;
   AUTH.revoked = !se.active && se.revoked === true;   // the server knows this browser's session was revoked (not merely expired or cleared)
-  if (AUTH.revoked) clearDrafts();
+  const saved = savedEpoch();
+  if (AUTH.revoked || (!AUTH.session && saved !== null && AUTH.epoch != null && AUTH.epoch > saved)) clearDrafts();
   AUTH.via = se.active ? (se.via || AUTH.via || 'token') : null;
   AUTH.label = se.label || null; AUTH.passkeyId = se.passkey_id || null;
   if (d.passkeys) AUTH.passkeys = { enabled: !!d.passkeys.enabled, origin: d.passkeys.origin || null, rpId: d.passkeys.rp_id || null, any: !!d.passkeys.any_registered };
@@ -9009,6 +9015,7 @@ async function loadAuthStatus() {
 // Turn the token into a session cookie. press = { n, tok, typed }: a sign-in the user pressed, with the number the
 // page had at that moment (rule 1). Without press it is the page acting by itself, which rule 3 limits. Safe to call often.
 function ensureSession(force, press) {
+  if (AUTH.locking) return Promise.resolve(false);
   const tok = press && press.tok ? press.tok : getOperatorToken();
   if (!tok || AUTH.legacy === true) return Promise.resolve(false);
   if (AUTH.session && !force) return Promise.resolve(true);
@@ -9019,7 +9026,11 @@ function ensureSession(force, press) {
       let n;
       if (press) n = press.n;
       else {
+        const beforeRead = AUTH.gen;
         const fresh = await loadAuthStatus();
+        if (AUTH.locking) return false;
+        if (fresh && AUTH.session) return true;
+        if (!authResultCurrent(beforeRead)) return false;
         if (AUTH.session) return true;             // the server says this browser has a session: nothing to sign in
         if (AUTH.statusApi === false) n = 0;       // no status endpoint: the sign-in request itself says whether this is a server from before sessions
         else {
@@ -9069,6 +9080,7 @@ function pressAgainText(why, button) {
 // The press. p.tok: a token typed for this press (otherwise the saved one). One sign-in per press, whichever button it was.
 async function signInPress(p) {
   if (AUTH.signingIn) return 'busy';
+  if (AUTH.locking || PK.busy) return 'busy';
   AUTH.signingIn = true;
   try { return await signInPressOnce(p || {}); } finally { AUTH.signingIn = false; }
 }
@@ -9076,12 +9088,14 @@ async function signInPressOnce(p) {
   const tok = p.tok || getOperatorToken();
   const n = AUTH.epoch;                          // rule 1: the number the page has at this moment
   if (!tok) { openSettings('Paste the token from `peerswarm ask token`, or use your passkey.', true); return 'no-token'; }
-  if (n == null && AUTH.legacy !== true) { await loadAuthStatus(); if (AUTH.statusApi !== false) { setInboxNotice(pressAgainText('read'), true); renderLock(); return 'press-again'; } }
+  if (n == null && AUTH.legacy !== true) { const g = AUTH.gen; await loadAuthStatus(); if (!authResultCurrent(g)) return 'busy'; if (AUTH.statusApi !== false) { setInboxNotice(pressAgainText('read'), true); renderLock(); return 'press-again'; } }
   AUTH.stale = null;
+  const g = AUTH.gen;
   const ok = await ensureSession(true, { n: n == null ? 0 : n, tok, typed: !!p.tok });
-  if (!ok && p.tok && AUTH.legacy === true) { try { localStorage.setItem('peerswarm_op_token', tok); } catch {} return 'legacy'; }   // a server from before sessions: the token itself is the credential
-  if (!ok && AUTH.stale) { const why = AUTH.stale; AUTH.stale = null; await loadAuthStatus(); setInboxNotice(pressAgainText(why), true); renderLock(); return 'press-again'; }
-  if (ok) { AUTH.needPress = false; LOCK_NOTE = null; await unlocked(); return 'signed-in'; }
+  if (!authResultCurrent(g + (ok ? 1 : 0))) return 'busy';
+  if (!ok && p.tok && AUTH.legacy === true) { AUTH.gen++; try { localStorage.setItem('peerswarm_op_token', tok); } catch {} return 'legacy'; }   // a server from before sessions: the token itself is the credential
+  if (!ok && AUTH.stale) { const why = AUTH.stale; AUTH.stale = null; await loadAuthStatus(); if (!authResultCurrent(g)) return 'busy'; setInboxNotice(pressAgainText(why), true); renderLock(); return 'press-again'; }
+  if (ok) { AUTH.needPress = false; LOCK_NOTE = null; await unlocked(); return authResultCurrent(g + 1) ? 'signed-in' : 'busy'; }
   return 'failed';
 }
 function tokenRejected(sent) { // sent: the exact token the server refused. Only that one is removed: not a different saved token that was never sent, nor a newer one saved since
@@ -9115,6 +9129,7 @@ async function purgeLocalData() { // nothing readable may stay on a device that 
 let LOCK_TOLD = 0;
 function authRequired(whole) {
   qaClearAll();
+  AUTH.gen++;
   const hadSession = AUTH.session || AUTH.everSession;   // also when the status read of a refused automatic sign-in has already said so
   AUTH.session = false; AUTH.everSession = false;
   sessStop();
@@ -9137,6 +9152,7 @@ async function api(url, opts) {
   let g = AUTH.gen;
   let r = await fetch(url, o);
   if (authResultCurrent(g) && r.status === 401 && getOperatorToken() && AUTH.legacy !== true && await ensureSession(true)) {
+    if (AUTH.locking) return r;
     g = AUTH.gen; r = await fetch(url, o);
   }
   if (!authResultCurrent(g)) return r;
@@ -9233,16 +9249,16 @@ async function authCall(method, path, body, n) { // the passkey endpoints: retur
 // Safari wants navigator.credentials.* to run right on the tap, so the challenge is fetched ahead of time and kept fresh.
 const PK = { login: null, loginAt: 0, reg: null, regAt: 0, list: null, busy: false, armed: null };
 async function prefetchLogin() {
-  if (!passkeyUsable() || !AUTH.passkeys.any || Date.now() - PK.loginAt < 90000) return;
+  if (AUTH.locking || !passkeyUsable() || !AUTH.passkeys.any || Date.now() - PK.loginAt < 90000) return;
   if (AUTH.epoch == null) return;
-  PK.loginAt = Date.now(); const n = AUTH.epoch;   // a challenge fetched ahead carries the number it was fetched with
-  try { const r = await authCall('POST', '/api/auth/passkey/login/options', {}, n); PK.login = r.status === 200 ? Object.assign(r.data, { n }) : null; if (r.status === 404) AUTH.passkeys.any = false; } catch { PK.login = null; }
+  PK.loginAt = Date.now(); const n = AUTH.epoch, g = AUTH.gen, at = PK.loginAt;   // a challenge fetched ahead carries the number it was fetched with
+  try { const r = await authCall('POST', '/api/auth/passkey/login/options', {}, n); if (!authResultCurrent(g) || PK.loginAt !== at) return; PK.login = r.status === 200 ? Object.assign(r.data, { n }) : null; if (r.status === 404) AUTH.passkeys.any = false; } catch { if (authResultCurrent(g) && PK.loginAt === at) PK.login = null; }
 }
 async function prefetchRegister() {
-  if (!passkeyUsable() || !isUnlocked() || Date.now() - PK.regAt < 90000) return;
+  if (AUTH.locking || !passkeyUsable() || !isUnlocked() || Date.now() - PK.regAt < 90000) return;
   if (AUTH.epoch == null) return;
-  PK.regAt = Date.now(); const n = AUTH.epoch;
-  try { const r = await authCall('POST', '/api/auth/passkey/register/options', {}, n); PK.reg = r.status === 200 ? Object.assign(r.data, { n }) : null; } catch { PK.reg = null; }
+  PK.regAt = Date.now(); const n = AUTH.epoch, g = AUTH.gen, at = PK.regAt;
+  try { const r = await authCall('POST', '/api/auth/passkey/register/options', {}, n); if (!authResultCurrent(g) || PK.regAt !== at) return; PK.reg = r.status === 200 ? Object.assign(r.data, { n }) : null; } catch { if (authResultCurrent(g) && PK.regAt === at) PK.reg = null; }
 }
 function passkeyError(e) {
   const name = e && e.name;
@@ -9252,28 +9268,32 @@ function passkeyError(e) {
     : `Passkey error: ${e && e.message ? e.message : e}`;
 }
 async function passkeyLogin() {
-  if (PK.busy) return;
+  if (PK.busy || AUTH.locking || AUTH.signingIn) return;
+  const g = AUTH.gen;
   const why = passkeyWhyNot();
   if (why) { toast(why, { error: true, ms: 7000 }); return; }
   PK.busy = true;
   const n = AUTH.epoch;                          // rule 1: the number the page has at the press
   const again = (why) => toast(pressAgainText(why, 'the passkey button'), { error: true, ms: 8000 });
   try {
-    if (n == null) { await loadAuthStatus(); again('read'); return; }
+    if (n == null) { await loadAuthStatus(); if (authResultCurrent(g)) again('read'); return; }
     let opts = PK.login && Date.now() - PK.loginAt < 100000 && PK.login.n === n ? PK.login : null;   // a challenge fetched ahead counts only if it carries this number
     PK.login = null; PK.loginAt = 0;
     if (!opts) {
       const r = await authCall('POST', '/api/auth/passkey/login/options', {}, n);
-      if ((r.status === 409 && r.data.code === 'signin_stale') || (r.status === 503 && r.data.code === 'signin_unavailable')) { await loadAuthStatus(); again(r.data.code); return; }
+      if (!authResultCurrent(g)) return;
+      if ((r.status === 409 && r.data.code === 'signin_stale') || (r.status === 503 && r.data.code === 'signin_unavailable')) { await loadAuthStatus(); if (authResultCurrent(g)) again(r.data.code); return; }
       if (r.status === 404) { AUTH.passkeys.any = false; renderLock(); toast('No passkey is registered yet. Use the token, then add one in Settings.', { error: true, ms: 7000 }); return; }
       if (r.status === 429) { toast(`Too many attempts. Try again in ${fmtSecs(r.data.retry_after_secs || 300)}, or use the token.`, { error: true, ms: 8000 }); return; }
       if (r.status !== 200) { toast(r.data.error || 'The server could not start a passkey login.', { error: true }); return; }
       opts = r.data;
     }
     const cred = await navigator.credentials.get({ publicKey: requestOptions(opts.public_key) });
+    if (!authResultCurrent(g)) return;
     if (!cred) { toast('No passkey was chosen. Nothing changed.', { error: true }); return; }
     const v = await authCall('POST', '/api/auth/passkey/login/verify', { challenge_id: opts.challenge_id, credential: credentialJSON(cred) });
-    if ((v.status === 409 && v.data.code === 'signin_stale') || (v.status === 503 && v.data.code === 'signin_unavailable')) { await loadAuthStatus(); again(v.data.code); return; }   // never tried again by itself
+    if (!authResultCurrent(g)) return;
+    if ((v.status === 409 && v.data.code === 'signin_stale') || (v.status === 503 && v.data.code === 'signin_unavailable')) { await loadAuthStatus(); if (authResultCurrent(g)) again(v.data.code); return; }   // never tried again by itself
     if (v.status === 200) {
       AUTH.gen++;
       applySessionInfo({ session: Object.assign({ active: true, via: 'passkey' }, v.data.session || {}) });
@@ -9285,17 +9305,18 @@ async function passkeyLogin() {
     } else if (v.status === 429) toast(`Too many attempts. Try again in ${fmtSecs(v.data.retry_after_secs || 300)}, or use the token.`, { error: true, ms: 8000 });
     else if (v.status === 410) toast('That took too long. Try again.', { error: true });
     else toast('That passkey was not accepted. Try again, or use the token.', { error: true, ms: 7000 });
-  } catch (e) { toast(passkeyError(e), { error: true, ms: 7000 }); }
-  finally { PK.busy = false; if (!AUTH.session) prefetchLogin(); }
+  } catch (e) { if (authResultCurrent(g)) toast(passkeyError(e), { error: true, ms: 7000 }); }
+  finally { PK.busy = false; if (authResultCurrent(g) && !AUTH.session) prefetchLogin(); }
 }
 // Adding a passkey was refused for the session (401) or for the sign-in number (signin_stale, signin_unavailable).
 // A 401 means this browser has no session. A refusal about the number does not say: the number may have changed while
 // this browser signed in again in another tab. So the status is read first. Still signed in: nothing is hidden and no
 // lock is claimed. Signed out, or the status cannot be read: the page locks, drops its private data (the service
 // worker's copy too) and stops its stream, like any other refused request. Nothing here signs in.
-async function registerRefused(why) { // true: this browser is still signed in
+async function registerRefused(why, g = AUTH.gen) { // true: this browser is still signed in; null: no longer this operation's result
   let st = null;
   if (why !== 401) st = await readStatusFresh();
+  if (!authResultCurrent(g)) return null;
   if (st) { AUTH.gen++; applySessionInfo(st); }
   if (st && AUTH.session) return true;
   AUTH.gen++; AUTH.needPress = true;
@@ -9303,7 +9324,8 @@ async function registerRefused(why) { // true: this browser is still signed in
   return false;
 }
 async function passkeyRegister() {
-  if (PK.busy) return;
+  if (PK.busy || AUTH.locking || AUTH.signingIn) return;
+  const g = AUTH.gen;
   const why = passkeyWhyNot();
   if (why) { setInboxNotice(why, true); return; }
   if (!isUnlocked()) { setInboxNotice('Unlock with the token first; a passkey can only be added from a signed-in device.', true); return; }
@@ -9311,25 +9333,29 @@ async function passkeyRegister() {
   const label = ($('passkeyLabel').value || '').trim().slice(0, 40);
   const n = AUTH.epoch;                          // rule 1: adding a passkey starts a session too
   const refused = async (why) => { // every refusal of either step ends here; no passkey was added
-    const still = await registerRefused(why);
+    const still = await registerRefused(why, g);
+    if (still === null || AUTH.locking) return;
     setInboxNotice(!still ? 'This device is signed out, so no passkey was added. Sign in again, then add the passkey.'
       : why === 'signin_unavailable' ? 'No passkey was added. ' + pressAgainText('signin_unavailable')
       : 'The sign-in state changed since this page last read it. No passkey was added. Press Add a passkey again.', true);
   };
   const refusal = (r) => r.status === 401 ? 401 : (r.status === 409 && r.data.code === 'signin_stale') ? 'signin_stale' : (r.status === 503 && r.data.code === 'signin_unavailable') ? 'signin_unavailable' : null;
   try {
-    if (n == null) { await loadAuthStatus(); setInboxNotice(pressAgainText('read', 'Add a passkey'), true); return; }
+    if (n == null) { await loadAuthStatus(); if (authResultCurrent(g)) setInboxNotice(pressAgainText('read', 'Add a passkey'), true); return; }
     let opts = PK.reg && Date.now() - PK.regAt < 100000 && PK.reg.n === n ? PK.reg : null;
     PK.reg = null; PK.regAt = 0;
     if (!opts) {
       const r = await authCall('POST', '/api/auth/passkey/register/options', { label }, n);
+      if (!authResultCurrent(g)) return;
       if (refusal(r)) { await refused(refusal(r)); return; }
       if (r.status !== 200) { setInboxNotice(r.data.error || `The server refused (HTTP ${r.status}).`, true); return; }
       opts = r.data;
     }
     const cred = await navigator.credentials.create({ publicKey: creationOptions(opts.public_key) });
+    if (!authResultCurrent(g)) return;
     if (!cred) { setInboxNotice('No passkey was created. Nothing changed.', true); return; }
     const v = await authCall('POST', '/api/auth/passkey/register/verify', { challenge_id: opts.challenge_id, label, credential: credentialJSON(cred) });
+    if (!authResultCurrent(g)) return;
     if (refusal(v)) { await refused(refusal(v)); return; }
     if (v.status === 201 || v.status === 200) {
       AUTH.gen++; saveEpoch(n);                  // rule 2
@@ -9344,12 +9370,13 @@ async function passkeyRegister() {
     } else if (v.status === 409) setInboxNotice('This device already has a passkey for the dashboard.', true);
     else if (v.status === 410) setInboxNotice('That took too long. Try again.', true);
     else setInboxNotice(v.data.error || 'The server did not accept that passkey.', true);
-  } catch (e) { setInboxNotice(passkeyError(e), true); }
-  finally { PK.busy = false; updateAuthBar(); loadPasskeys(); prefetchRegister(); }
+  } catch (e) { if (authResultCurrent(g)) setInboxNotice(passkeyError(e), true); }
+  finally { PK.busy = false; if (!AUTH.locking) { updateAuthBar(); loadPasskeys(); prefetchRegister(); } }
 }
 async function loadPasskeys() {
-  if (!AUTH.passkeys.enabled || !isUnlocked()) { PK.list = null; renderPasskeys(); return; }
-  try { const r = await authCall('GET', '/api/auth/passkeys'); PK.list = r.status === 200 ? r.data : null; } catch { PK.list = null; }
+  if (AUTH.locking || !AUTH.passkeys.enabled || !isUnlocked()) { PK.list = null; renderPasskeys(); return; }
+  const g = AUTH.gen;
+  try { const r = await authCall('GET', '/api/auth/passkeys'); if (!authResultCurrent(g)) return; PK.list = r.status === 200 ? r.data : null; } catch { if (!authResultCurrent(g)) return; PK.list = null; }
   renderPasskeys();
 }
 function renderPasskeys() {
@@ -9375,22 +9402,27 @@ function renderPasskeys() {
   $('btnDropToken').hidden = !(AUTH.session && AUTH.via === 'passkey' && getOperatorToken());
 }
 async function passkeyRemove(id) {
+  const g = AUTH.gen; if (AUTH.locking) return;
   if (PK.armed !== id) { PK.armed = id; renderPasskeys(); setTimeout(() => { if (PK.armed === id) { PK.armed = null; renderPasskeys(); } }, 4000); return; }
   PK.armed = null;
   let r = await authCall('DELETE', '/api/auth/passkeys/' + encodeURIComponent(id));
+  if (!authResultCurrent(g)) return;
   if (r.status === 405) r = await authCall('POST', '/api/auth/passkeys/' + encodeURIComponent(id) + '/remove', {});
+  if (!authResultCurrent(g)) return;
   if (r.status !== 200) { setInboxNotice(r.data.error || `Could not remove it (HTTP ${r.status}).`, true); return; }
   setInboxNotice(`Passkey removed${r.data.sessions_revoked ? `; ${r.data.sessions_revoked} session${r.data.sessions_revoked > 1 ? 's' : ''} signed out` : ''}.`, false);
   if (r.data.logged_out) { try { localStorage.removeItem(EPOCH_KEY); } catch {} AUTH.needPress = true; }   // removing its own passkey signed this browser out: it does not sign in again by itself
-  if (r.data.logged_out && !(AUTH.legacy === true && getOperatorToken())) { clearDrafts(); await purgeLocalData(); location.reload(); return; }   // signed out, whatever token is saved: only on an older server is the token itself the sign-in
+  if (r.data.logged_out && !(AUTH.legacy === true && getOperatorToken())) { AUTH.gen++; AUTH.session = false; clearDrafts(); await purgeLocalData(); location.reload(); return; }   // signed out, whatever token is saved: only on an older server is the token itself the sign-in
   await loadAuthStatus(); loadPasskeys();
 }
 async function unlocked() { // called after a token is saved or a passkey login succeeds
+  const g = AUTH.gen; if (AUTH.locking) return;
   AUTH.locked = false; AUTH.lockAll = false; AUTH.forbidden = null;
   FULL_TRIED.clear();   // a truncated row opened while locked was refused; let it fetch now
   renderLock(); updateAuthBar();
   HTML_CACHE.lockBar = HTML_CACHE.chatBar = null;
   await refreshSnapshot();
+  if (!authResultCurrent(g) || !isUnlocked()) return;
   refreshPanes();
   connectSse();
   if (SNAP) renderAll();
@@ -9453,7 +9485,7 @@ function lockNotConfirmedText(out) { // never "Locked", and nothing about any de
 async function lockAll() {
   if (AUTH.locking) return;
   qaClearAll();   // at the press, before any wait for the server and whether or not the lock is confirmed
-  AUTH.locking = true; updateAuthBar();
+  AUTH.gen++; AUTH.locking = true; updateAuthBar();
   try { localStorage.removeItem(EPOCH_KEY); } catch {}   // from this press on, this browser does not sign in by itself (rule 3), whether or not the lock is confirmed
   AUTH.needPress = true;
   let out = { locked: false }, st = null;
@@ -9519,7 +9551,7 @@ async function operatorPost(path, payload, opts = {}) {
     res = await send();
     // The session may have been revoked or never minted: make one from the token and try once more.
     // (once: what the press asked for is sent one time only, whatever the answer.)
-    if (authResultCurrent(g) && res.status === 401 && !opts.once && getOperatorToken() && AUTH.legacy !== true && await ensureSession(true)) res = await send();
+    if (authResultCurrent(g) && res.status === 401 && !opts.once && getOperatorToken() && AUTH.legacy !== true && await ensureSession(true) && !AUTH.locking) res = await send();
   } catch (e) {
     if (!opts.quiet) toast('Not sent: no connection. Your text is kept.', { error: true, ms: 6000 });
     throw e;
@@ -10036,7 +10068,7 @@ function keepEdit(res) { // a saved edit: false if the shown build started after
   return true;
 }
 function connectSse() {
-  if (ES || document.hidden || AUTH.lockAll) return;
+  if (ES || document.hidden || AUTH.lockAll || AUTH.locking) return;
   if (CONN !== 'live') CONN = SNAP ? 'reconnecting' : 'connecting';
   const asked = snapId(SNAP)?.run;
   const es = ES = new EventSource('/api/stream?slim=1&hb=1', { withCredentials: false });   // same-origin: the session cookie goes with it

@@ -30,7 +30,8 @@ const FUNCS = ['applySessionInfo', 'loadAuthStatus', 'ensureSession', 'pressAgai
   'urlBase64ToUint8Array', 'pushRegistered', 'refreshPushButton', 'togglePushNotifications'];
 const STUBS = `
 const $ = (id) => ui.el(id);
-const DRAFTS = JSON.parse(localStorage.getItem('ps_drafts') || '{}');
+let storedDrafts; try { storedDrafts = JSON.parse(localStorage.getItem('ps_drafts') || '{}'); } catch {}
+const DRAFTS = storedDrafts && typeof storedDrafts === 'object' && !Array.isArray(storedDrafts) ? storedDrafts : {};
 const esc = (s) => String(s);
 let SNAP = ui.snap, PANES = {}; const HTML_CACHE = {}; const FULL_TRIED = new Set();
 const toast = (m) => { ui.said.push(m); }; const hideToast = () => {};
@@ -48,7 +49,7 @@ const requestOptions = (x) => x; const creationOptions = (x) => x; const credent
 const fmtSecs = (s) => s + ' s';
 `;
 const EXPORT = `
-return { AUTH, PK, DRAFTS, applySessionInfo, passkeyRemove, ensureSession, signInPress, saveOperatorToken, lockAll, loadAuthStatus, api, operatorPost, passkeyLogin, passkeyRegister, prefetchLogin, prefetchRegister,
+return { AUTH, PK, DRAFTS, authResultCurrent, applySessionInfo, passkeyRemove, ensureSession, signInPress, saveOperatorToken, lockAll, loadAuthStatus, api, operatorPost, passkeyLogin, passkeyRegister, prefetchLogin, prefetchRegister,
   signedOutWhy, tokenForRequests, isUnlocked, updateAuthBar, savedEpoch, tokenState, PUSH, refreshPushButton, togglePushNotifications, lockNote: () => LOCK_NOTE, card: () => signedOutWhy(), setSnap: (v) => { SNAP = v; } };`;
 function pageSource() {
   return [STUBS, cut('let SW_REG = null;', 'function applySessionInfo('), "const PK = { login: null, loginAt: 0, reg: null, regAt: 0, list: null, busy: false, armed: null };", cut('const PUSH = {', 'async function pushRegistered('), ...FUNCS.map(fn), EXPORT].join('\n');
@@ -314,9 +315,10 @@ await test('a status answer that was asked before a sign-in finished does not un
 });
 await test('the page number never goes down', async () => {
   for (const [src, want] of [[SOURCE, 1], [WITHOUT.numberNeverGoesDown(), 0]]) {
-    const s = new Server(), b = new Browser(s), t = b.tab(src);
-    const h = t.hold('answer', 'GET', '/api/operator/session'); const old = t.page.loadAuthStatus(); await h.seen; s.lockFromElsewhere(); await t.page.loadAuthStatus(); h.release(); await old;
-    eq(t.page.AUTH.epoch, want, 'after an old answer arrived last');
+    const b = new Browser(new Server()), t = b.tab(src);
+    t.page.applySessionInfo({ auth_epoch: 1 }, true);
+    t.page.applySessionInfo({ auth_epoch: 0 }, true);
+    eq(t.page.AUTH.epoch, want, 'when older metadata is observed');
   }
 });
 
@@ -636,6 +638,47 @@ await test('confirmed Lock clears unsent drafts; ordinary expiry keeps them', as
   await u.page.lockAll();
   eq(drafts(u), [null, null], 'confirmed explicit Lock clears its draft');
   eq(drafts(other), [null, null], 'confirmed cross-tab Lock clears its in-memory draft');
+});
+
+await test('auth lifecycle generation identifies the current page state', async () => {
+  const t = await signedInTab(new Server());
+  const g = t.page.AUTH.gen;
+  yes(t.page.authResultCurrent(g), 'the current generation is valid');
+  eq(t.page.authResultCurrent(g - 1), false, 'an older generation is not current');
+  await t.page.lockAll();
+  eq(t.page.authResultCurrent(g), false, 'a completed lock ends the prior generation');
+});
+
+await test('draft loading accepts only an object and tolerates unavailable storage', async () => {
+  for (const value of ['null', '42', '[]', 'not-json']) {
+    const b = new Browser(new Server()); b.store.set('ps_drafts', value);
+    eq(b.tab().page.DRAFTS, {}, 'invalid stored drafts recover to an empty object');
+  }
+  const b = new Browser(new Server()); b.block = 'all';
+  eq(b.tab().page.DRAFTS, {}, 'unavailable storage recovers to an empty object');
+});
+
+await test('a confirmed newer sign-out number disposes drafts, even without a current cookie', async () => {
+  const t = await signedInTab(new Server());
+  t.page.DRAFTS['chat:all'] = 'unsent draft';
+  t.b.store.set('ps_drafts', JSON.stringify(t.page.DRAFTS));
+  const n = t.page.savedEpoch();
+  t.page.applySessionInfo({ auth_epoch: n + 1, session: { active: false, revoked: false } });
+  eq(t.page.DRAFTS, {}, 'confirmed sign-out clears in-memory drafts');
+  eq(t.b.store.has('ps_drafts'), false, 'confirmed sign-out clears saved drafts');
+});
+
+await test('own passkey sign-out clears drafts and a subsequent ordinary token sign-in starts empty', async () => {
+  const s = new Server(), t = await signedInTab(s);
+  t.page.PK.reg = null; await t.page.passkeyRegister();
+  t.page.DRAFTS['ask:4'] = 'unsent reply';
+  t.b.store.set('ps_drafts', JSON.stringify(t.page.DRAFTS));
+  await t.page.passkeyRemove('pk_example');
+  await t.page.passkeyRemove('pk_example'); await settle();
+  eq([s.passkeys, t.page.DRAFTS, t.b.store.has('ps_drafts')], [0, {}, false], 'confirmed own sign-out');
+  const next = await reopened(t); await next.typeTokenAndPress();
+  yes(next.signedIn(), 'the normal next token sign-in works');
+  eq(next.page.DRAFTS, {}, 'no draft from the previous sign-in');
 });
 
 console.log(results.join('\n'));
