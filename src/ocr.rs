@@ -9673,6 +9673,15 @@ exit 1
         let _ = leader.wait();
         wait_until_pid_gone(leader_pid, leader_ticks, "dead leader");
         let (dl_gpid, dl_gticks) = wait_for_pid_file(&dl_gc_file, "dead-leader grandchild");
+        // `sh` writes the PID right after the fork, while the grandchild may still be exec'ing `sleep`. Mid-exec its
+        // /proc/<pid>/environ reads empty, so the token check rightly can't verify it yet (#211). Wait for the exec.
+        let exec_dl = Instant::now() + Duration::from_secs(5);
+        while !(proc_util::read_proc_stat(dl_gpid).is_some_and(|s| s.comm == "sleep")
+            && proc_util::proc_has_env_entry(dl_gpid, OCR_CHILD_LEASE_ENV, &real_token))
+        {
+            assert!(Instant::now() < exec_dl, "dead-leader grandchild never finished exec'ing sleep");
+            thread::sleep(Duration::from_millis(5));
+        }
 
         let wrong_token_lease = OcrChildLease {
             review_id: 999,
