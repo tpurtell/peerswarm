@@ -1496,6 +1496,18 @@ function branchTarget(ref) { // what a branch (optionally branch@sha) stands for
   const it = (SNAP?.items || []).find(i => i.branch === br);
   return it ? ['item', it.id] : null;
 }
+// Whether a mail is still unread. Mail between coordinators is read once it is read or acked. Mail to the operator gets
+// neither: the operator reads it in the chat, which keeps one read mark per thread (SNAP.operator_read.chat, the same
+// marks the chat's unread count is taken from). So it is read once its id is at or below the mark of the coordinator that
+// sent it, or of its op-<peer> thread, with op-all using the mark of 'all'.
+function mailUnread(m) {
+  if (m.acked_at || m.read_at) return false;
+  if (m.to_peer !== 'operator') return true;
+  const marks = SNAP?.operator_read?.chat || {};
+  const mark = (p) => (p && Object.hasOwn(marks, p) && Number(marks[p]?.message_id)) || 0;
+  const t = String(m.thread_id || ''), tp = t === 'op-all' ? 'all' : t.startsWith('op-') ? t.slice(3) : '';
+  return !(Number(m.id) <= Math.max(mark(m.from_peer), mark(tp)));
+}
 function refInfo(type, id) {
   const sid = String(id);
   const by = (list) => (list || []).find(x => String(x.id) === sid) || null;
@@ -1521,7 +1533,7 @@ function refInfo(type, id) {
   } else if (type === 'mail') {
     const m = by(SNAP?.mail); if (!m) return out;
     out.found = true; out.peer = peerOf(m.from_peer) ? m.from_peer : ''; out.title = `${m.from_peer} to ${m.to_peer}: ${m.subject}`;
-    if (!m.acked_at && !m.read_at) { out.cls = 'wait'; out.word = 'unread'; }
+    if (mailUnread(m)) { out.cls = 'wait'; out.word = 'unread'; }
   } else if (type === 'thread') {
     const ms = (SNAP?.mail || []).filter(m => m.thread_id === sid);
     out.copy = sid; out.label = ms.length ? `${ms.length} message${ms.length === 1 ? '' : 's'}` : sid.replace(/^thr-/, '');
@@ -1691,7 +1703,7 @@ const SORTS = { // list -> { title, opts: [[id, label, arrow, compare, how a scr
   mail: { title: 'Order of mail', opts: [
     ['newest', 'Newest', '↓', byNum(m => m.id), 'newest first'],
     ['oldest', 'Oldest', '↑', byNum(m => m.id, 1), 'oldest first'],
-    ['unread', 'Unread first', '', byAll(byNum(m => (!m.acked_at && !m.read_at ? 0 : 1), 1), byNum(m => m.id)), 'unread first, then newest'],
+    ['unread', 'Unread first', '', byAll(byNum(m => (mailUnread(m) ? 0 : 1), 1), byNum(m => m.id)), 'unread first, then newest'],
     ['sender', 'Sender', 'A–Z', byAll(byStr(m => m.from_peer), byNum(m => m.id)), 'by sender']] },
   events: { title: 'Order of events', opts: [
     ['newest', 'Newest', '↓', byNum(e => e.id), 'newest first'],
@@ -2792,7 +2804,7 @@ function renderSegbar(tab) {
   const counts = {};
   if (tab === 'swarm') {
     counts.subagents = (SNAP.subagents || []).filter(s => s.status === 'running').length;
-    counts.mail = (SNAP.mail || []).filter(m => !m.acked_at && !m.read_at).length;
+    counts.mail = (SNAP.mail || []).filter(mailUnread).length;
   } else if (tab === 'work') {
     counts.board = (SNAP.items || []).filter(i => ['in_progress', 'review', 'blocked'].includes(i.status)).length;
     counts.merges = pendingMerges().length;
@@ -3070,7 +3082,7 @@ function mailRow(m) {
   if (full) m = Object.assign({}, m, { body: full.body ?? m.body, body_truncated: false });
   const n = smNorm(getSummary('mail', m.id));
   const tn = m.thread_id ? smNorm(getSummary('thread', m.thread_id)) : null;
-  const unread = !m.acked_at && !m.read_at, typed = m.from_peer === 'operator';   // the operator's own message: shown as typed
+  const unread = mailUnread(m), typed = m.from_peer === 'operator';   // the operator's own message: shown as typed
   const head = `<div class="xp-main">
       <div class="meta nowrap">${unread ? '<i title="Unread" style="width:8px;height:8px;border-radius:50%;background:var(--accent);flex:none"></i>' : ''}${pn(m.from_peer)}<span>→</span>${pn(m.to_peer)} ${tag(m.kind, m.kind === 'alert' ? 'blocked' : m.kind === 'decision' ? 'info' : '')}
         <span class="spacer"></span><span>${ago(m.created_at)}</span></div>
@@ -3082,7 +3094,7 @@ function mailRow(m) {
   const body = `${tn && tn.line ? `<div class="threadsum"><div class="t3" style="font-weight:700;letter-spacing:.05em;text-transform:uppercase">The thread so far</div><div class="ai">${mdLine(tn.line)} ${aiMark(tn)}</div>${tn.bullets.length ? `<ul class="sm-b">${tn.bullets.map(b => `<li>${mdLine(b)}</li>`).join('')}</ul>` : ''}</div>` : ''}
     ${smDetail('mail:' + m.id, n, raw, 'Original message')}
     <div class="meta"><span class="tag mono" data-copy="mail #${m.id}">mail #${m.id}</span>${m.priority && m.priority !== 'normal' ? tag(m.priority, m.priority === 'urgent' ? 'blocked' : 'p1') : ''}${m.tier_hint ? tag(m.tier_hint, 'viol') : ''}
-      <span>${m.acked_at ? 'acked ' + agoWords(m.acked_at) : m.read_at ? 'read ' + agoWords(m.read_at) : 'unread'}</span></div>
+      <span>${m.acked_at ? 'acked ' + agoWords(m.acked_at) : m.read_at ? 'read ' + agoWords(m.read_at) : unread ? 'unread' : 'read in the chat'}</span></div>
     ${attStrip(m.attachments)}
     ${m.item_id || inThread > 1 || m.artifact_path ? `<div class="meta">${m.item_id ? chip('item', m.item_id) : ''}${inThread > 1 ? chip('thread', m.thread_id) : ''}${m.artifact_path ? chip('artifact', m.artifact_path) : ''}</div>` : ''}`;
   return xp('mail:' + m.id, head, body, '', m.body_truncated ? `mail:${m.id}` : '');
@@ -3105,10 +3117,10 @@ function renderSwarm() {
   } else if (seg === 'mail') {
     const mails = SNAP.mail || [];
     const f = UI.mailFilter;
-    const chips = [['all', 'All', mails.length], ['unread', 'Unread', mails.filter(m => !m.acked_at && !m.read_at).length], ['operator', 'From you', mails.filter(m => m.from_peer === 'operator').length],
+    const chips = [['all', 'All', mails.length], ['unread', 'Unread', mails.filter(mailUnread).length], ['operator', 'From you', mails.filter(m => m.from_peer === 'operator').length],
       ...(SNAP.peers || []).map(p => [p.id, p.id, mails.filter(m => m.from_peer === p.id || m.to_peer === p.id).length])];
     put('mailFilters', sortChip('mail') + chips.map(([k, l, n]) => `<button class="chip" aria-pressed="${f === k}" data-act="mail-filter" data-f="${esc(k)}">${esc(l)}<span class="ct">${n}</span></button>`).join(''));
-    const list = sorted('mail', mails.filter(m => f === 'all' ? true : f === 'unread' ? (!m.acked_at && !m.read_at) : f === 'operator' ? m.from_peer === 'operator' : (m.from_peer === f || m.to_peer === f)));
+    const list = sorted('mail', mails.filter(m => f === 'all' ? true : f === 'unread' ? mailUnread(m) : f === 'operator' ? m.from_peer === 'operator' : (m.from_peer === f || m.to_peer === f)));
     put('mailFeed', (list.slice(0, MAIL_LIMIT).map(mailRow).join('') + (list.length > MAIL_LIMIT ? `<button class="btn ghost" data-act="more-mail">Show ${Math.min(25, list.length - MAIL_LIMIT)} more</button>` : '')) || '<div class="empty">No mail matches.</div>');
   } else if (seg === 'events') {
     const evs = sorted('events', SNAP.events || []);
