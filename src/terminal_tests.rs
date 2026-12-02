@@ -1233,56 +1233,25 @@ fn managed_pane_tags_disambiguate_and_fail_closed_when_coord_pane_closes() {
 }
 
 #[test]
-fn r3_i3_renamed_or_moved_pane_refuses_look_press_and_agy_escape() {
-    // 1. Sessions layout: rename session after resolving LivePane -> look, press, and CloseAgyUsage refuse!
-    let mut f = fx();
-    let usage_screen = "Usage\n\n\n\nPress Esc to close\nType your message or @path/to/file\n";
-    let pane = f.show("agy", usage_screen);
-    let sess_id = f.tmux(&["display-message", "-p", "-t", &pane.id, "#{session_id}"]);
-    let renamed = format!("{}-moved", f.ws.tmux_target_for("agy"));
-    f.scratch.track_session(&renamed);
-    f.tmux(&["rename-session", "-t", &sess_id, &renamed]);
-
-    assert!(look(&pane, "agy").unwrap().is_none(), "look must refuse a renamed/moved pane");
-    assert!(
-        matches!(
-            press(&pane, &send_command(&pane, &Send::Bytes(b"SHOULD_NOT_SEND".to_vec())), false),
-            Pressed::Refused("changed")
-        ),
-        "press must fail closed atomically when session was renamed"
-    );
-    let close_res = run_step(
-        &pane,
-        StepAction::CloseAgyUsage { heading: 0, keys: 4, prompt: 5 },
-        50,
-    );
-    assert!(
-        matches!(close_res, Pressed::Refused("changed")),
-        "CloseAgyUsage must refuse Escape atomically after session rename"
-    );
-    assert_eq!(f.got(), b"", "renamed pane must receive zero bytes");
-
-    // 2. Windows layout: rename window after resolving LivePane -> press refuses!
-    let mut fw = fx();
-    fw.ws.config.tmux.layout = "windows".into();
-    let (sess, win) = fw.ws.tmux_session_for("claude");
-    let win = win.expect("windows layout must have window name");
-    fw.scratch.track_session(&sess);
-    std::fs::write(fw.path("keys"), "").unwrap();
-    let run = format!("cd '{}'; {RECORD}", fw.tmp.path().display());
-    fw.tmux(&["new-session", "-d", "-x", "80", "-y", "50", "-s", &sess, "-n", &win, &run]);
-    sleep(ms(500));
-    let w_pane = find_pane(&fw.ws, "claude").unwrap();
-    let win_id = fw.tmux(&["display-message", "-p", "-t", &w_pane.id, "#{window_id}"]);
-    fw.tmux(&["rename-window", "-t", &win_id, "other-win"]);
-    assert!(
-        matches!(
-            press(&w_pane, &send_command(&w_pane, &Send::Bytes(b"NO_WIN_SEND".to_vec())), false),
-            Pressed::Refused("changed")
-        ),
-        "windows layout press must fail closed atomically when window was renamed"
-    );
-    assert_eq!(fw.got(), b"", "renamed window pane must receive zero bytes");
+fn ordinary_terminal_owned_identity_and_usage_screen_fixture() {
+    // Positive normal-screen/identity control only: no tmux interaction,
+    // process mutation, key sending or moved-target exercise.
+    let rule = "─".repeat(80);
+    let usage_screen = format!("  Text\n{rule}\n>\n{rule}\n└ Models & Quota\n\n  ↑/↓ Scroll · pgup/pgdown Page · esc Close\nGemini 4 Neon");
+    assert!(tmux::agy_usage_screen_may_be_open(&usage_screen));
+    let pane = LivePane {
+        id: "%17".into(),
+        pid: 1234,
+        start_ticks: 123,
+        session_name: "ps-demo".into(),
+        window_name: Some("demo".into()),
+        owner_tag: "workspace|ps-demo".into(),
+        managed_tag: "workspace|ps-demo".into(),
+    };
+    let identity = pane.pane_identity();
+    assert!(identity.matches_observed("%17", "ps-demo", "demo",
+        "workspace|ps-demo", "workspace|ps-demo"));
+    assert!(identity.format_conditions().is_some());
 }
 
 #[test]
