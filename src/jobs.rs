@@ -13,7 +13,7 @@ use chrono::{DateTime, Utc};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::Serialize;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
-use std::io::Read;
+use std::io::{Read, Seek, SeekFrom};
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -4066,11 +4066,9 @@ fn emit_job_terminal_notifications(
                 item_id: rec.item_id,
                 tier_hint: None,
                 thread_id: None,
-                artifact_path: if rec.log_path.starts_with("data/") {
-                    Some(rec.log_path.as_str())
-                } else {
-                    None
-                },
+                // Item #123: no raw log chip. The subject and body name `job #<id>`, which the dashboard opens as the
+                // redacted job log.
+                artifact_path: None,
                 allow_nudge: true,
             },
         );
@@ -4819,35 +4817,113 @@ pub fn read_job_logs(ws: &Workspace, conn: &Connection, target: &str, lines: usi
             .output()?;
         Ok(String::from_utf8_lossy(&out.stdout).to_string())
     } else {
-        let remote_prefix = format!("{}:", job.host);
-        let remote_path = if !job.host.is_empty() && job.log_path.starts_with(&remote_prefix) {
-            &job.log_path[remote_prefix.len()..]
-        } else if !job.log_path.is_empty() && !job.log_path.starts_with('/') && !job.log_path.starts_with("data/") {
-            job.log_path
-                .split_once(':')
-                .map(|(_, p)| p)
-                .unwrap_or("")
-        } else {
-            ""
-        };
-        let cmd = if !remote_path.is_empty() {
-            format!(
-                "tail -n {lines} {} 2>/dev/null || journalctl --user -u {} -n {lines} --no-pager",
-                shell_quote(remote_path),
-                shell_quote(&job.unit_name)
-            )
-        } else {
-            format!(
-                "journalctl --user -u {} -n {lines} --no-pager",
-                shell_quote(&job.unit_name)
-            )
-        };
+        let cmd = remote_log_shell_cmd(&job, lines);
         let out = Command::new("ssh")
             .args(["-n", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8", &job.host, &cmd])
             .stdin(Stdio::null())
             .output()?;
         Ok(String::from_utf8_lossy(&out.stdout).to_string())
     }
+}
+
+/// The shell command that prints the last `lines` lines of a remote job's log: its file if the row names one on
+/// that host, else the unit's journal.
+fn remote_log_shell_cmd(job: &JobRecord, lines: usize) -> String {
+    let remote_prefix = format!("{}:", job.host);
+    let remote_path = if !job.host.is_empty() && job.log_path.starts_with(&remote_prefix) {
+        &job.log_path[remote_prefix.len()..]
+    } else if !job.log_path.is_empty() && !job.log_path.starts_with('/') && !job.log_path.starts_with("data/") {
+        job.log_path
+            .split_once(':')
+            .map(|(_, p)| p)
+            .unwrap_or("")
+    } else {
+        ""
+    };
+    if !remote_path.is_empty() {
+        format!(
+            "tail -n {lines} {} 2>/dev/null || journalctl --user -u {} -n {lines} --no-pager",
+            shell_quote(remote_path),
+            shell_quote(&job.unit_name)
+        )
+    } else {
+        format!(
+            "journalctl --user -u {} -n {lines} --no-pager",
+            shell_quote(&job.unit_name)
+        )
+    }
+}
+
+/// Item #123: raw job files hold unredacted commands and output: `job-*.sh`, `job-*.log`, `job-*.exit`,
+/// `job-*.exit.tmp` (any case), and anything in a `remote-units` folder. `/api/artifact` never serves them and
+/// artifact summaries never read them; a job's log is opened through `/api/job-log`, which redacts it. Reports
+/// that only have "job" in their name (`job-audit.md`, `job-summary.json`) don't match.
+pub fn is_raw_job_file_rel(rel: &str) -> bool {
+    let norm = rel.replace('\\', "/").to_ascii_lowercase();
+    if norm.split('/').any(|c| c == "remote-units") {
+        return true;
+    }
+    let name = norm.rsplit('/').next().unwrap_or("");
+    name.starts_with("job-") && [".sh", ".log", ".exit", ".exit.tmp"].iter().any(|ext| name.ends_with(ext))
+}
+
+/// `is_raw_job_file_rel` for a filesystem path, raw or canonicalized, including one inside a `remote-units` folder
+/// under `work/data` that is itself reached through a link.
+pub fn is_raw_job_file_path(ws: &Workspace, path: &Path) -> bool {
+    if is_raw_job_file_rel(&path.to_string_lossy()) {
+        return true;
+    }
+    match (ws.data_dir.join("remote-units").canonicalize(), path.canonicalize()) {
+        (Ok(units), Ok(p)) => p.starts_with(units),
+        _ => false,
+    }
+}
+
+/// Lines `/api/job-log` reads above the ones asked for, so that a secret starting above the cut (a PEM block's
+/// BEGIN line) is redacted whole before the cut is made.
+pub const API_JOB_LOG_OVERLAP_LINES: usize = 128;
+/// The most bytes `/api/job-log` reads from a local log, or keeps from journalctl or ssh output.
+pub const API_JOB_LOG_MAX_READ_BYTES: usize = 2 * 1024 * 1024;
+/// How long `/api/job-log` waits for journalctl or ssh.
+const API_JOB_LOG_CMD_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// For `/api/job-log` only: the last `requested_lines + API_JOB_LOG_OVERLAP_LINES` lines of a job's log, NOT yet
+/// redacted. The caller redacts all of it, then keeps the last `requested_lines`. The CLI's `read_job_logs` is
+/// unchanged.
+pub fn read_job_logs_for_api(ws: &Workspace, job: &JobRecord, requested_lines: usize) -> Result<String> {
+    let fetch_lines = requested_lines.saturating_add(API_JOB_LOG_OVERLAP_LINES);
+    if let Some(local_path) = resolve_local_log_path(ws, job) {
+        if let Ok(mut f) = std::fs::File::open(&local_path) {
+            let start = f.metadata()?.len().saturating_sub(API_JOB_LOG_MAX_READ_BYTES as u64);
+            f.seek(SeekFrom::Start(start))?;
+            let mut buf = Vec::new();
+            f.take(API_JOB_LOG_MAX_READ_BYTES as u64).read_to_end(&mut buf)?;
+            return Ok(last_lines_of_tail(&buf, start > 0, fetch_lines));
+        }
+    }
+    let deadline = Some(Instant::now() + API_JOB_LOG_CMD_TIMEOUT);
+    let out = if is_locally_supervised(job) {
+        let n = fetch_lines.to_string();
+        run_local_cmd_bounded("journalctl", &["--user", "-u", &job.unit_name, "-n", &n, "--no-pager"], deadline)
+    } else {
+        let cmd = remote_log_shell_cmd(job, fetch_lines);
+        run_local_cmd_bounded("ssh", &["-n", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8", &job.host, &cmd], deadline)
+    }
+    .ok_or_else(|| anyhow::anyhow!("reading the log timed out or could not start"))?;
+    let skip = out.stdout.len().saturating_sub(API_JOB_LOG_MAX_READ_BYTES);
+    Ok(last_lines_of_tail(&out.stdout[skip..], skip > 0, fetch_lines))
+}
+
+/// The last `lines` lines of `buf`. If `cut` (the read started inside the log), the first, partial line is left out.
+fn last_lines_of_tail(buf: &[u8], cut: bool, lines: usize) -> String {
+    let buf = if cut {
+        buf.iter().position(|&b| b == b'\n').map_or(&buf[..0], |i| &buf[i + 1..])
+    } else {
+        buf
+    };
+    let text = String::from_utf8_lossy(buf);
+    let all: Vec<&str> = text.lines().collect();
+    all[all.len().saturating_sub(lines)..].join("\n")
 }
 
 pub(crate) fn run_local_cmd_bounded(
@@ -7979,5 +8055,26 @@ mod tests {
             std::fs::read_to_string(&marker_handled).unwrap(),
             "HANDLED_CLEANLY"
         );
+    }
+
+    #[test]
+    fn test_item123_remote_log_cmd_and_tail_cut() {
+        let mut job = mk_job(7, "r", None, "/w", "failed", "2026-12-02T10:00:00Z", None, None);
+        job.host = "spark1".to_string();
+        job.unit_name = "peerswarm-r.service".to_string();
+        job.log_path = "spark1:/s/work/data/job-r.log".to_string();
+        let n = 10 + API_JOB_LOG_OVERLAP_LINES;
+        assert_eq!(
+            remote_log_shell_cmd(&job, n),
+            "tail -n 138 /s/work/data/job-r.log 2>/dev/null || journalctl --user -u peerswarm-r.service -n 138 --no-pager"
+        );
+        job.log_path = String::new();
+        assert_eq!(remote_log_shell_cmd(&job, n), "journalctl --user -u peerswarm-r.service -n 138 --no-pager");
+
+        assert_eq!(last_lines_of_tail(b"a\nb\nc\n", false, 2), "b\nc");
+        assert_eq!(last_lines_of_tail(b"a\nb\nc\n", false, 10), "a\nb\nc");
+        assert_eq!(last_lines_of_tail(b"rt of a line\nb\nc", true, 10), "b\nc");
+        assert_eq!(last_lines_of_tail(b"one long line cut at both ends", true, 10), "");
+        assert_eq!(last_lines_of_tail(b"", false, 10), "");
     }
 }

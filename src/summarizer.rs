@@ -2184,6 +2184,7 @@ pub fn resolve_safe_artifact_path(ws: &Workspace, rel: &str) -> Option<PathBuf> 
         || clean.contains("..")
         || clean.starts_with('/')
         || crate::ocr::is_private_ocr_diag_rel(clean)
+        || crate::jobs::is_raw_job_file_rel(clean)
     {
         return None;
     }
@@ -2194,7 +2195,7 @@ pub fn resolve_safe_artifact_path(ws: &Workspace, rel: &str) -> Option<PathBuf> 
     };
     let base = ws.data_dir.canonicalize().ok()?;
     let resolved = candidate.canonicalize().ok()?;
-    if crate::ocr::is_private_ocr_diag_path(ws, &resolved) {
+    if crate::ocr::is_private_ocr_diag_path(ws, &resolved) || crate::jobs::is_raw_job_file_path(ws, &resolved) {
         return None;
     }
     if resolved.starts_with(&base) && resolved.is_file() {
@@ -2271,12 +2272,13 @@ fn local_summary_for_upload_artifact(art: &crate::models::ArtifactRecord) -> Llm
 
 fn build_artifact_job(ws: &Workspace, rel: &str) -> Option<PendingSummaryJob> {
     // §9.7 / §7.3(b): Never send operator upload bytes, symlinks into operator-uploads/,
-    // private/legacy OCR diagnostics, or binary files to external summary providers!
+    // private/legacy OCR diagnostics, raw job files (#123), or binary files to external summary providers!
     let rel_path = Path::new(rel);
     if is_operator_upload_path(ws, rel_path)
         || is_binary_upload_ext(rel_path)
         || crate::ocr::is_private_ocr_diag_rel(rel)
         || crate::ocr::is_private_ocr_diag_path(ws, rel_path)
+        || crate::jobs::is_raw_job_file_rel(rel)
     {
         return None;
     }
@@ -2284,6 +2286,7 @@ fn build_artifact_job(ws: &Workspace, rel: &str) -> Option<PendingSummaryJob> {
     if is_operator_upload_path(ws, &resolved)
         || is_binary_upload_ext(&resolved)
         || crate::ocr::is_private_ocr_diag_path(ws, &resolved)
+        || crate::jobs::is_raw_job_file_path(ws, &resolved)
     {
         return None;
     }
@@ -2783,6 +2786,10 @@ pub fn collect_all_pending_jobs(
                 "succeeded" => (3u8, None),
                 _ => continue,
             };
+            // Item #123 / TJ #5015: job summaries send only the command and status today. Local `log_path`s are
+            // relative to `work/`, and `Path::new` reads them from the server's own folder, so no log is found. Anyone
+            // who later resolves the path must first make the tail cut redaction-safe (redact before cutting) and get
+            // TJ's explicit approval before job log text goes to an external AI service.
             let log_tail = if !log_path.is_empty() {
                 read_tail_lines(ws, Path::new(&log_path), 60, 2000, &scrub)
             } else {
