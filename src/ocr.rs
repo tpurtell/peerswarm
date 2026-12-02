@@ -4895,6 +4895,36 @@ impl OcrWorkerHandle {
     }
 }
 
+/// Decide whether a failed OCR attempt should advance to the next configured attempt in the
+/// fallback chain (`primary -> fallback:1 -> fallback:2`).
+///
+/// - Primary routes only enter the fallback chain on `BillingOrAuth` (never on transient errors or
+///   timeouts, which fall back to the designated peer agent).
+/// - Fallback chain hops (`fallback:1 -> fallback:2`, e.g. OpenRouter DeepSeek -> direct official
+///   DeepSeek API) trigger on billing/auth, HTTP 429 rate limits, and provider/network outages,
+///   but NOT on wall-clock or request timeouts — retrying a slow/huge review from scratch on the
+///   second API just burns another full timeout window and extra spend.
+fn should_try_next_ocr_attempt(
+    is_fallback: bool,
+    cancelled_by_stop: bool,
+    has_next_attempt: bool,
+    kind: &OcrFailureKind,
+    cat: &OcrOutwardCategory,
+) -> bool {
+    if cancelled_by_stop || !has_next_attempt {
+        return false;
+    }
+    if !is_fallback {
+        *kind == OcrFailureKind::BillingOrAuth
+    } else {
+        matches!(kind, OcrFailureKind::BillingOrAuth | OcrFailureKind::RateLimited)
+            && !matches!(
+                cat,
+                OcrOutwardCategory::WallClockTimeout | OcrOutwardCategory::Timeout
+            )
+    }
+}
+
 /// Run an OCR review synchronously for a review ID (used by both the background worker and `review ocr run`).
 pub fn execute_ocr_review(
     ws: &Workspace,
@@ -5626,13 +5656,13 @@ pub fn execute_ocr_review_with_wall_timeout(
 
         if let Some((kind, cat, private_reason)) = attempt_failure {
             let diag_state = save_diag_state(&kind, &private_reason);
-            let should_try_next = if !attempt.is_fallback {
-                !cancelled_by_stop && has_next_attempt && kind == OcrFailureKind::BillingOrAuth
-            } else {
-                !cancelled_by_stop
-                    && has_next_attempt
-                    && matches!(kind, OcrFailureKind::BillingOrAuth | OcrFailureKind::RateLimited)
-            };
+            let should_try_next = should_try_next_ocr_attempt(
+                attempt.is_fallback,
+                cancelled_by_stop,
+                has_next_attempt,
+                &kind,
+                &cat,
+            );
 
             if should_try_next {
                 match kind {
@@ -5782,7 +5812,14 @@ fn fallback_review_to_peer_with_category(
             }
         }
         OcrFailureKind::RateLimited => {
-            if !vendor.is_empty() {
+            // Don't cool down a route on wall-clock timeout (huge diff, not a broken provider),
+            // and don't cool down a fallback route on request timeout either — otherwise the very
+            // next review would skip `fallback:1` (OpenRouter) and jump straight to `fallback:2`
+            // (official DeepSeek API).
+            let skip_cooldown = matches!(category, OcrOutwardCategory::WallClockTimeout)
+                || (vendor.starts_with("fallback:")
+                    && matches!(category, OcrOutwardCategory::Timeout));
+            if !vendor.is_empty() && !skip_cooldown {
                 set_vendor_cooldown_with_kind(
                     conn,
                     vendor,
@@ -9430,6 +9467,144 @@ exit 1
         assert!(
             swarm_log.contains("WARN") && swarm_log.contains("Failed persisting OCR child lease"),
             "failed lease persistence must log a WARN, got log: {swarm_log}"
+        );
+    }
+
+    #[test]
+    fn timeout_on_fallback_never_cascades_to_second_api_or_cools_down_first_fallback() {
+        // Primary -> fallback:1 only on BillingOrAuth
+        assert!(should_try_next_ocr_attempt(
+            false,
+            false,
+            true,
+            &OcrFailureKind::BillingOrAuth,
+            &OcrOutwardCategory::BillingOrCredits402
+        ));
+        assert!(!should_try_next_ocr_attempt(
+            false,
+            false,
+            true,
+            &OcrFailureKind::RateLimited,
+            &OcrOutwardCategory::WallClockTimeout
+        ));
+
+        // Fallback:1 -> fallback:2 MUST NOT cascade on WallClockTimeout or Timeout
+        assert!(!should_try_next_ocr_attempt(
+            true,
+            false,
+            true,
+            &OcrFailureKind::RateLimited,
+            &OcrOutwardCategory::WallClockTimeout
+        ));
+        assert!(!should_try_next_ocr_attempt(
+            true,
+            false,
+            true,
+            &OcrFailureKind::RateLimited,
+            &OcrOutwardCategory::Timeout
+        ));
+
+        // Fallback:1 -> fallback:2 STILL cascades on genuine provider/rate/billing failures
+        assert!(should_try_next_ocr_attempt(
+            true,
+            false,
+            true,
+            &OcrFailureKind::RateLimited,
+            &OcrOutwardCategory::RateLimit429
+        ));
+        assert!(should_try_next_ocr_attempt(
+            true,
+            false,
+            true,
+            &OcrFailureKind::RateLimited,
+            &OcrOutwardCategory::ProviderOrNetwork
+        ));
+        assert!(should_try_next_ocr_attempt(
+            true,
+            false,
+            true,
+            &OcrFailureKind::BillingOrAuth,
+            &OcrOutwardCategory::BillingOrCredits402
+        ));
+
+        // Fallback:1 timing out must NOT put fallback:1 into cooldown (otherwise the next review
+        // would bypass OpenRouter and go straight to fallback:2!).
+        let (_tmp, ws, conn) = made_up_workspace();
+        let now = now_iso();
+        conn.execute(
+            "INSERT INTO reviews (
+                kind, author_peer, reviewer_peer, requested_tier, branch, head_sha,
+                round, status, review_engine, ocr_status, created_at, updated_at
+             ) VALUES ('code', 'codex', 'agy', 'standard', 'b', 'abc', 1, 'pending', 'ocr', 'running', ?1, ?1)",
+            params![now],
+        )
+        .unwrap();
+        let r1 = conn.last_insert_rowid();
+        let _ = fallback_review_to_peer_with_category(
+            &ws,
+            &conn,
+            r1,
+            "fallback:1",
+            OcrFailureKind::RateLimited,
+            OcrOutwardCategory::WallClockTimeout,
+            OcrDiagSaveState::NotAttempted,
+            None,
+        )
+        .unwrap();
+        assert!(
+            vendor_cooldown_remaining(&conn, "fallback:1").is_none(),
+            "WallClockTimeout on fallback:1 must not cool down fallback:1"
+        );
+
+        conn.execute(
+            "INSERT INTO reviews (
+                kind, author_peer, reviewer_peer, requested_tier, branch, head_sha,
+                round, status, review_engine, ocr_status, created_at, updated_at
+             ) VALUES ('code', 'codex', 'agy', 'standard', 'b', 'def', 1, 'pending', 'ocr', 'running', ?1, ?1)",
+            params![now],
+        )
+        .unwrap();
+        let r2 = conn.last_insert_rowid();
+        let _ = fallback_review_to_peer_with_category(
+            &ws,
+            &conn,
+            r2,
+            "fallback:1",
+            OcrFailureKind::RateLimited,
+            OcrOutwardCategory::Timeout,
+            OcrDiagSaveState::NotAttempted,
+            None,
+        )
+        .unwrap();
+        assert!(
+            vendor_cooldown_remaining(&conn, "fallback:1").is_none(),
+            "Request Timeout on fallback:1 must not cool down fallback:1"
+        );
+
+        // Genuine 429 rate limit on fallback:1 DOES still set cooldown.
+        conn.execute(
+            "INSERT INTO reviews (
+                kind, author_peer, reviewer_peer, requested_tier, branch, head_sha,
+                round, status, review_engine, ocr_status, created_at, updated_at
+             ) VALUES ('code', 'codex', 'agy', 'standard', 'b', 'ghi', 1, 'pending', 'ocr', 'running', ?1, ?1)",
+            params![now],
+        )
+        .unwrap();
+        let r3 = conn.last_insert_rowid();
+        let _ = fallback_review_to_peer_with_category(
+            &ws,
+            &conn,
+            r3,
+            "fallback:1",
+            OcrFailureKind::RateLimited,
+            OcrOutwardCategory::RateLimit429,
+            OcrDiagSaveState::NotAttempted,
+            None,
+        )
+        .unwrap();
+        assert!(
+            vendor_cooldown_remaining(&conn, "fallback:1").is_some(),
+            "429 rate limit on fallback:1 should still apply transient cooldown"
         );
     }
 }
