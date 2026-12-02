@@ -614,6 +614,7 @@
     -webkit-mask-image: linear-gradient(to right, #000 calc(100% - 24px), transparent); mask-image: linear-gradient(to right, #000 calc(100% - 24px), transparent); }
   .tk-text::-webkit-scrollbar { display: none; }
   .tk-in { display: inline-block; padding-right: 24px; }
+  .tk-t { font-weight: 650; }
   .tk-text.wait { color: var(--tx3); }
   .tk-text.wait .tk-in::after { content: " ···"; color: var(--viol); font-weight: 700; }
   .tk-more { display: none; color: var(--tx3); font-size: 12.5px; margin-top: 3px; overflow-wrap: anywhere; }
@@ -2631,7 +2632,7 @@ function doneRowHtml(v) {
   return `<div class="tk-row${open ? ' open' : ''}" role="listitem" data-key="${esc(v.key)}">
     <span class="tc-hit" role="button" tabindex="0" ${go} aria-label="Open ${esc(what)}, ${esc(v.said)}"><span class="tc ${v.tone === 'neutral' ? '' : v.tone}"><u aria-hidden="true">${v.mark}</u><span class="tc-n">${esc(what)}</span></span></span>
     <button class="tk-main" data-act="tk-open" data-key="${esc(v.key)}" aria-expanded="${open}">
-      <span class="sr tk-sr">${esc(what)}, ${esc(v.said)}, ${agoWords(v.at)}: </span><span class="tk-text${v.wait ? ' wait' : ''}"><span class="tk-in">${esc(v.text)}</span><span class="tk-more">${esc(more)}</span></span>
+      <span class="sr tk-sr">${esc(what)}, ${esc(v.said)}, ${agoWords(v.at)}: </span><span class="tk-text${v.wait ? ' wait' : ''}"><span class="tk-in">${doneLineHtml(v)}</span><span class="tk-more">${esc(more)}</span></span>
       <span class="tk-age" aria-hidden="true">${ago(v.at)}</span></button>
   </div>`;
 }
@@ -2640,6 +2641,12 @@ function doneToggle(key) { // one thing open at a time: a row, or the jobs line
   DONE.open.clear();
   if (!was) DONE.open.add(key);
   renderDone();
+}
+// A written line reads "Title: detail": the title is set a little stronger. A plain name (no line yet), or a line with no
+// colon near its start, is shown as it is. Both parts are escaped exactly as the whole line was.
+function doneLineHtml(v) {
+  const i = v.line ? v.text.indexOf(': ') : -1;
+  return i > 0 && i <= 48 ? `<b class="tk-t">${esc(v.text.slice(0, i))}</b>${esc(v.text.slice(i))}` : esc(v.text);
 }
 function doneMore(v) { return [v.line ? v.title : '', v.said, v.peer].filter(Boolean).join(' · '); }   // shown when a row is unfolded
 function renderDone() {
@@ -2663,7 +2670,7 @@ function renderDone() {
       if (more.textContent !== m) more.textContent = m;
       if (age.textContent !== ago(v.at)) age.textContent = ago(v.at);
       t.classList.toggle('wait', v.wait);
-      if (inn.textContent !== v.text) { inn.textContent = v.text; TICKER.changed(i); }
+      if (inn.textContent !== v.text) { inn.innerHTML = doneLineHtml(v); TICKER.changed(i); }
     });
   }
   TICKER.sync();
