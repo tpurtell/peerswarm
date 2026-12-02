@@ -976,8 +976,9 @@ fn load_summary_map_with_literals(
             insert_scoped_summaries(conn, entity_type, ids, &mut map)?;
         }
     } else {
-        // A database from before the digest was removed may still hold its row until it is deleted by hand.
-        let sql = format!("SELECT {SUMMARY_SELECT_COLS} FROM llm_summaries WHERE entity_type != 'digest'");
+        // Not here: ticker lines, which travel in the snapshot's `completions` (as with `?slim=1`), and the row of
+        // the removed digest, which a database from before may still hold until it is deleted by hand.
+        let sql = format!("SELECT {SUMMARY_SELECT_COLS} FROM llm_summaries WHERE entity_type NOT IN ('digest', 'completion')");
         let mut stmt = conn.prepare(&sql)?;
         let rows = stmt.query_map([], map_summary_row)?;
         for r in rows {
@@ -2717,7 +2718,7 @@ pub fn collect_all_pending_jobs(
             let done = crate::completions::lookup(conn, &key)
                 .ok()
                 .flatten()
-                .filter(|c| get_existing("completion", &key).map(|p| p.source_hash != c.source_hash()).unwrap_or(true));
+                .filter(|c| !matches!(get_summary(conn, "completion", &key), Ok(Some(p)) if p.source_hash == c.source_hash()));   // already written for this change
             let Some(c) = done else {
                 let _ = conn.execute(
                     "DELETE FROM summary_requests WHERE entity_type = 'completion' AND entity_id = ?1",
@@ -4276,6 +4277,8 @@ mod tests {
         assert!(matches!(lookup_or_request_summary(&ws, &conn, "completion", "item:1").unwrap(), SummaryLookupOutcome::Ready(_)));
         assert!(!load_summary_map_for_workspace_scoped(&ws, &conn, &SummaryScope { include_globals: true, ..Default::default() })
             .unwrap().contains_key("completion"), "ticker lines travel in `completions`, not in the snapshot's summaries");
+        assert!(!load_summary_map_for_workspace(&ws, &conn).unwrap().contains_key("completion"), "nor in the full snapshot's");
+        assert!(get_summary(&conn, "completion", "item:1").unwrap().is_some());
     }
 
     #[test]
