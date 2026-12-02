@@ -5348,6 +5348,20 @@ mod tests {
         conn.execute("INSERT INTO item_deps(blocker_id,blocked_id) VALUES(2,1)", []).unwrap();
         conn.execute("INSERT INTO item_comments(item_id,author,body,created_at) VALUES(1,?1,?2,?3)", params![f.add("comment author"), f.at("comment", 240), now]).unwrap();
         conn.execute("UPDATE peers SET active_item_id=3 WHERE id='claude'", []).unwrap();
+        // Home ticker lines: a finished job, a landed merge and a closed item, each asked for by the dashboard.
+        conn.execute("INSERT INTO items(id,title,kind,priority,status,created_at,updated_at) VALUES(4,?1,'bug','p1','in_progress',?2,?2)", params![f.add("ticker job item title"), now]).unwrap();
+        conn.execute("INSERT INTO items(id,title,body,kind,priority,status,created_at,updated_at) VALUES(5,?1,?2,'bug','p1','done',?3,?3)",
+            params![f.add("ticker item title"), f.at("ticker item body", 700 - "Kind: bug\nDescription: ".len()), now]).unwrap();
+        conn.execute("INSERT INTO item_comments(item_id,author,body,created_at) VALUES(5,?1,?2,?3)", params![f.add("ticker comment author"), f.at("ticker comment", 240), now]).unwrap();
+        conn.execute("INSERT INTO events(kind,actor,summary,details_json,created_at) VALUES('item.update','claude','Updated item #5','{\"item_id\":5,\"status\":\"done\"}',?1)", params![now]).unwrap();
+        let ticker_log = log("ticker.log", &f.at("ticker job log", 1500));
+        conn.execute("INSERT INTO jobs(id,name,unit_name,host,peer_id,item_id,workdir,command,log_path,exit_file,status,exit_code,started_at,finished_at) VALUES(5,?1,5,'local','agy',4,'/ticker','true',?2,'','failed',1,?3,?3)",
+            params![f.add("ticker job name"), ticker_log, now]).unwrap();
+        conn.execute("INSERT INTO merges(id,item_id,branch,status,submitted_by,summary,note,created_at,updated_at) VALUES(2,4,?1,'merged','agy',?2,?3,?4,?4)",
+            params![f.add("ticker merge branch"), f.add("ticker merge summary"), f.add("ticker merge note"), now]).unwrap();
+        for key in ["job:5", "merge:2", "item:5"] {
+            assert!(matches!(lookup_or_request_summary(&ws, &conn, "completion", key).unwrap(), SummaryLookupOutcome::Pending { .. }), "{key}");
+        }
         for (peer, screen) in [("claude", f.at("screen", 1800)), ("agy", format!("top\n{pane_key}\nSCREENEND"))] {
             conn.execute("INSERT INTO pane_snapshots(peer_id,ansi_content,plain_content,width,height,content_hash,updated_at) VALUES(?1,'',?2,80,24,'',?3)", params![peer, screen, now]).unwrap();
         }
@@ -5405,7 +5419,8 @@ mod tests {
         for start in ["Condense this operator decision", "Summarize this durable job", "Summarize what coordinator 'claude'", "Summarize what coordinator 'agy'",
             "Summarize what coordinator 'TAG000", "Summarize the operator<->TAG000",
             "Summarize review #", "Summarize merge #", "Condense this work item", "Condense this subagent", "Summarize the operator<->claude chat",
-            "Summarize this mail thread", "Condense this peer mail", "Summarize this engineering artifact", "Events since operator last checked", "Active WIP items"] {
+            "Summarize this mail thread", "Condense this peer mail", "Summarize this engineering artifact", "Active WIP items",
+            "Write the ticker line for this job", "Write the ticker line for this merge", "Write the ticker line for this item"] {
             assert!(requests.iter().any(|r| r.contains(start)), "no request: {start}");
         }
         let (mut missing, mut leaked) = (Vec::new(), Vec::new());
