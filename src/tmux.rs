@@ -7367,8 +7367,11 @@ mod tests {
             cmd.output().unwrap()
         };
         assert!(run(&[], Some("/dev/null"), &["new-session", "-d", "-s", "locale-195", "sleep 60"]).status.success());
-        let global = run(&[], None, &["show-environment", "-g", "LC_ALL"]);
-        assert!(!global.status.success(), "{}", String::from_utf8_lossy(&global.stdout));
+        let global = run(&[], None, &["show-environment", "-g"]);
+        assert!(global.status.success(), "{}", String::from_utf8_lossy(&global.stderr));
+        let global = String::from_utf8_lossy(&global.stdout);
+        assert!(global.lines().any(|l| l.starts_with("PATH=")), "{global}");
+        assert!(!global.lines().any(|l| l.starts_with("LC_ALL=")), "{global}");
         for env in [&[][..], &[("LC_ALL", ""), ("LANG", "C.UTF-8")][..]] {
             let out = run(env, None, &["list-panes", "-a", "-F", &pane_format_string()]);
             let panes: Vec<TmuxPane> = String::from_utf8_lossy(&out.stdout).lines().filter_map(parse_tmux_pane_line).collect();
