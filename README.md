@@ -13,7 +13,7 @@ Drop `peerswarm` into your repository as a git submodule, configure `peerswarm.t
 - **Local-first PM & Agent Mail**: Milestones, work items (features/tasks/bugs/perf/duels), dependencies, threads, artifacts, and merge queues live in one WAL-mode SQLite database (`peerswarm.state/work/peerswarm.db`). If GitHub goes down, development continues uninterrupted; GitHub optionally mirrors milestones, major features (issues), and significant merges (PRs).
 - **Zero-spam Health Spy & Circuit Breaker**: `peerswarm` inspects tmux panes, child process trees, and unacked inbox depth to detect `idle`, `busy`, `waiting`, `rate_limited`, `quota_exhausted`, and `dead` peers. Coordinators wake reactively via zero-token `peerswarm wait`, with rate-limited idle nudges and automatic circuit breakers so no agent ever hammers an out-of-budget peer.
 - **Fair FIFO Resource & Lock Scheduler**: Built-in SQLite lease engine supporting exclusive mutexes, counting slots (e.g., CPU build slots or build-host pools), canonical lock ordering (deadlock-free), bounded backfill (`--max-run`), `--gate` scopes, nested-hold refusal, preflight checks, dead-PID auto-reaping, and graceful `SIGTERM` teardown.
-- **Contained Intermediates & Trash Visibility**: All peer worktrees, shared build caches, artifacts, and SQLite state live inside a single gitignored `peerswarm.state/` directory. `peerswarm disk` and `peerswarm gc` only report Rust `target/` bloat and merged/orphaned worktrees locally and across configured SSH build hosts (`peerswarm gc --apply` is disabled pending tracked-GC redesign).
+- **Contained Intermediates & Trash Visibility**: All peer worktrees, shared build caches, artifacts, and SQLite state live inside a single gitignored `peerswarm.state/` directory. `peerswarm disk` reports usage locally and across configured SSH build hosts; `peerswarm gc` plans and removes stale worktrees, task caches, builds, scratch and old kache entries on this host, skipping anything live and auditing every removal.
 
 ## Dashboard
 
@@ -127,7 +127,7 @@ Every command supports `--help` for self-discovery and `--json` for structured o
 | `peerswarm peer health/capture/nudge/reset-breaker` | Tmux pane + process-tree spy and circuit-breaker control |
 | `peerswarm gh status/sync/import/pr-create` | Optional GitHub mirror (graceful offline operation) |
 | `peerswarm gh record-pr-operation` | Trusted local PR-number/item association and optional exact, causal receipt; link-only never marks activity read |
-| `peerswarm disk [--remotes]` / `peerswarm gc` | Disk visibility and list-only preview of Rust target & merged-worktree candidates (`--apply` disabled pending tracked-GC redesign) |
+| `peerswarm disk [--remotes]` / `peerswarm gc --plan`, `--apply`, `audit` | Disk visibility; working-set GC of non-live worktrees, task caches, builds, scratch and kache, with an audit row per removal |
 
 ## Documentation
 

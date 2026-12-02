@@ -1,9 +1,7 @@
 use crate::config::Workspace;
 use crate::db::{log_event, open_workspace_db};
 use crate::models::{now_iso, WorktreeRecord};
-use crate::proc_util::{
-    mounts_overlapping_path, pids_using_path, pids_using_path_strict, pids_using_paths,
-};
+use crate::proc_util::{pids_using_path, pids_using_paths};
 use anyhow::{bail, Context, Result};
 use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
@@ -370,71 +368,9 @@ pub fn list_worktrees(ws: &Workspace, conn: &Connection, peer_filter: Option<&st
     Ok(out)
 }
 
-pub fn remove_worktree(
-    ws: &Workspace,
-    conn: &Connection,
-    target: &str,
-    force: bool,
-) -> Result<String> {
-    let raw_resolved = resolve_worktree_target(ws, conn, target)?;
-    let resolved = ensure_managed_task_worktree_path(ws, &raw_resolved)?;
-
-    // Detect owning git repo (supports external fork worktrees created with `--repo`)
-    let owner_repo = owning_repo_for_worktree(&resolved).ok_or_else(|| {
-        anyhow::anyhow!(
-            "cannot determine owning git repository for worktree {} (refusing removal)",
-            resolved.display()
-        )
-    })?;
-
-    let mut has_submodules = false;
-    if !force {
-        has_submodules = verify_worktree_safe_to_remove(ws, conn, &resolved, &owner_repo)?;
-        // Re-check immediately before invoking `git worktree remove` to narrow any race window
-        // and ensure every submodule/nested-submodule check still passes right before deletion.
-        has_submodules |= verify_worktree_safe_to_remove(ws, conn, &resolved, &owner_repo)?;
-    }
-
-    let mut cmd = Command::new("git");
-    cmd.arg("-C").arg(&owner_repo).args(["worktree", "remove"]);
-    if force {
-        // Explicit user `--force`: pass `-f -f` so git also removes dirty/locked worktrees
-        // with initialized submodules/nested submodules as documented in `--help`.
-        cmd.args(["--force", "--force"]);
-    } else if has_submodules || resolved.join(".gitmodules").is_file() {
-        // Git itself refuses `git worktree remove` on ANY worktree containing initialized
-        // submodules without `--force`, even when 100% clean. We pass `--force` ONLY after
-        // our recursive fail-closed checks (status, untracked, stashes, local commits, PIDs)
-        // have passed across the worktree and every submodule/nested submodule.
-        cmd.arg("--force");
-    }
-    cmd.arg(&resolved);
-    let out = cmd.output().context("failed running git worktree remove")?;
-    if !out.status.success() {
-        bail!(
-            "git worktree remove failed: {}",
-            String::from_utf8_lossy(&out.stderr).trim()
-        );
-    }
-    let path_str = resolved.display().to_string();
-    let raw_str = raw_resolved.display().to_string();
-    conn.execute(
-        "DELETE FROM worktrees WHERE path = ?1 OR path = ?2",
-        params![path_str, raw_str],
-    )?;
-    log_event(
-        conn,
-        "worktree.remove",
-        "operator",
-        &format!("Removed worktree {path_str}"),
-        None,
-    )?;
-    Ok(path_str)
-}
-
 /// Guard against removing arbitrary directories, `repo_root`, or `peers/<peer>/main`.
 /// Only managed task worktrees directly under `peers/<peer>/tasks/<task_slug>` may be removed.
-fn ensure_managed_task_worktree_path(ws: &Workspace, target: &Path) -> Result<PathBuf> {
+pub(crate) fn ensure_managed_task_worktree_path(ws: &Workspace, target: &Path) -> Result<PathBuf> {
     let meta = std::fs::symlink_metadata(target).with_context(|| {
         format!(
             "worktree path {} does not exist or cannot be inspected",
@@ -972,6 +908,12 @@ fn verify_checkout_tree_recursive(
         }
     }
 
+    // The root checkout's own changes and commits are archived (bundle + patch) before removal (#73);
+    // only submodule work, whose private gitdir is deleted with the worktree, is checked here.
+    if rel_prefix.is_none() {
+        return Ok(());
+    }
+
     // 2. Check modified, staged, untracked, AND ignored untracked files (fail-closed; NEVER
     //    ignores submodules, and includes `--ignored=matching` per Review #175 I1 because
     //    `git worktree remove --force` deletes ignored untracked files too!).
@@ -1125,242 +1067,18 @@ fn verify_checkout_tree_recursive(
                 }
             }
         }
-    } else {
-        // Main worktree: linked worktree shares `refs/heads/*` and `refs/tags/*` in `owner_repo/.git`
-        // (external to this checkout), so a detached HEAD commit unreachable from any branch,
-        // remote, or tag exists ONLY in this checkout and would become dangling on removal.
-        let dangling_out = run_git_readonly(
-            dir,
-            &["rev-list", "HEAD", "--not", "--branches", "--remotes", "--tags"],
-        )?;
-        let dangling: Vec<String> = String::from_utf8_lossy(&dangling_out.stdout)
-            .lines()
-            .map(str::trim)
-            .filter(|l| !l.is_empty())
-            .map(str::to_string)
-            .collect();
-        if !dangling.is_empty() {
-            bail!(
-                "refusing removal: {label} has {} local-only detached commit(s) not reachable from any branch, remote, or tag (e.g. {}) (create a branch or pass --force)",
-                dangling.len(),
-                dangling[0]
-            );
-        }
     }
 
     Ok(())
 }
 
-/// Fail-closed check for active SQLite durable jobs (`running`/`staging`/`dispatching`) and
-/// active resource tickets (`queued`/`held`) referencing `resolved` (Review #179 `[I1]`).
-fn verify_no_active_db_references_to_worktree(
-    ws: &Workspace,
-    conn: &Connection,
-    resolved: &Path,
-) -> Result<()> {
-    let canon_target = resolved.canonicalize().unwrap_or_else(|_| resolved.to_path_buf());
-    let canon_str = canon_target.display().to_string();
-
-    let resolve_job_wd = |wd: &str| -> PathBuf {
-        let p = PathBuf::from(wd);
-        let abs = if p.is_absolute() {
-            p
-        } else {
-            ws.repo_root.join(p)
-        };
-        abs.canonicalize().unwrap_or(abs)
-    };
-
-    // 1. Active jobs whose workdir lies inside `resolved` or whose command references `resolved`.
-    {
-        let mut stmt = conn.prepare(
-            "SELECT id, name, status, workdir, command
-               FROM jobs
-              WHERE status IN ('running', 'staging', 'dispatching')",
-        )?;
-        let rows = stmt.query_map([], |r| {
-            Ok((
-                r.get::<_, i64>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, String>(2)?,
-                r.get::<_, String>(3)?,
-                r.get::<_, String>(4)?,
-            ))
-        })?;
-        for row in rows {
-            let (id, name, status, workdir, command) = row?;
-            let job_wd = resolve_job_wd(&workdir);
-            if job_wd.starts_with(&canon_target) || command.contains(&canon_str) {
-                bail!(
-                    "refusing removal: worktree {} is referenced by active job #{} '{}' (status={}, workdir={}) (stop job or pass --force)",
-                    canon_target.display(),
-                    id,
-                    name,
-                    status,
-                    workdir
-                );
-            }
-        }
-    }
-
-    // 2. Active resource tickets (`queued` or `held`) referencing this worktree via task slug,
-    //    branch, command path, or linked `job_id`/`fenced_job_id`!
-    let mut wt_slugs: Vec<String> = Vec::new();
-    let mut wt_branches: Vec<String> = Vec::new();
-    if let Some(base) = canon_target.file_name().and_then(|n| n.to_str()) {
-        if !base.is_empty() {
-            wt_slugs.push(base.to_string());
-        }
-    }
-    {
-        let mut stmt = conn.prepare(
-            "SELECT task_slug, branch FROM worktrees WHERE path = ?1 OR path = ?2",
-        )?;
-        let rows = stmt.query_map(params![canon_str, resolved.display().to_string()], |r| {
-            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-        })?;
-        for row in rows {
-            let (slug, branch) = row?;
-            if !slug.is_empty() && !wt_slugs.contains(&slug) {
-                wt_slugs.push(slug);
-            }
-            if !branch.is_empty() && !wt_branches.contains(&branch) {
-                wt_branches.push(branch);
-            }
-        }
-    }
-
-    {
-        let mut stmt = conn.prepare(
-            "SELECT seq, state, owner, pid, command, task, branch, job_id, fenced_job_id
-               FROM resource_tickets
-              WHERE state IN ('queued', 'held')",
-        )?;
-        let rows = stmt.query_map([], |r| {
-            Ok((
-                r.get::<_, i64>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, String>(2)?,
-                r.get::<_, i64>(3)?,
-                r.get::<_, String>(4)?,
-                r.get::<_, Option<String>>(5)?,
-                r.get::<_, Option<String>>(6)?,
-                r.get::<_, Option<i64>>(7)?,
-                r.get::<_, Option<i64>>(8)?,
-            ))
-        })?;
-        for row in rows {
-            let (seq, state, owner, pid, command, task, branch, job_id, fenced_job_id) = row?;
-            let mut matched_reason: Option<String> = None;
-            if command.contains(&canon_str) {
-                matched_reason = Some("command path".to_string());
-            }
-            if matched_reason.is_none() {
-                if let Some(ref t) = task {
-                    if !t.is_empty() && wt_slugs.iter().any(|s| s == t) {
-                        matched_reason = Some(format!("task={t}"));
-                    }
-                }
-            }
-            if matched_reason.is_none() {
-                if let Some(ref b) = branch {
-                    if !b.is_empty() && wt_branches.iter().any(|br| br == b) {
-                        matched_reason = Some(format!("branch={b}"));
-                    }
-                }
-            }
-            if matched_reason.is_none() {
-                for linked_jid in [job_id, fenced_job_id].into_iter().flatten() {
-                    let wd_opt: Option<String> = conn
-                        .query_row(
-                            "SELECT workdir FROM jobs WHERE id = ?1",
-                            params![linked_jid],
-                            |r| r.get(0),
-                        )
-                        .ok();
-                    if let Some(wd) = wd_opt {
-                        if resolve_job_wd(&wd).starts_with(&canon_target) {
-                            matched_reason = Some(format!("linked job #{linked_jid} workdir={wd}"));
-                            break;
-                        }
-                    }
-                }
-            }
-            if let Some(reason) = matched_reason {
-                bail!(
-                    "refusing removal: worktree {} is referenced by active resource ticket #{} (state={}, owner={}, pid={}, {}) (release ticket or pass --force)",
-                    canon_target.display(),
-                    seq,
-                    state,
-                    owner,
-                    pid,
-                    reason
-                );
-            }
-        }
-    }
-
-    Ok(())
+/// Refuses when a submodule holds work that removal would lose (changes, stashes, local-only commits).
+pub(crate) fn verify_submodules(wt: &Path, owner_repo: &Path) -> Result<()> {
+    let mut found = false;
+    verify_checkout_tree_recursive(wt, owner_repo, None, &[], None, None, &mut found)
 }
 
-/// Fail-closed recursive pre-removal safety check for `remove_worktree` (without `--force`).
-/// Runs recursive git checks across the worktree and all submodules/nested submodules FIRST, then
-/// verifies `/proc/self/mountinfo` overlaps, active SQLite `jobs`/`resource_tickets` references,
-/// and the fail-closed `/proc` active-process scan LAST (narrowing the residual TOCTOU window
-/// before `git worktree remove`, Review #175 I4 / Review #179 I1).
-///
-/// Note on non-root `/proc` visibility: when running unprivileged, Linux `ptrace_may_access`
-/// prevents inspecting open FDs/CWD of other-UID or non-dumpable privileged processes; pairing
-/// `/proc` with `/proc/self/mountinfo` and SQLite `jobs`/`resource_tickets` checks closes the
-/// mount/container/job blind spots while failing closed on any same-UID inspection error.
-fn verify_worktree_safe_to_remove(
-    ws: &Workspace,
-    conn: &Connection,
-    resolved: &Path,
-    owner_repo: &Path,
-) -> Result<bool> {
-    let mut found_submodules = false;
-    verify_checkout_tree_recursive(
-        resolved,
-        owner_repo,
-        None,
-        &[],
-        None,
-        None,
-        &mut found_submodules,
-    )?;
-    let mounts = mounts_overlapping_path(resolved).with_context(|| {
-        format!(
-            "refusing removal: failed /proc/self/mountinfo overlap check for worktree {}",
-            resolved.display()
-        )
-    })?;
-    if !mounts.is_empty() {
-        bail!(
-            "refusing removal: worktree {} has active overlapping mount(s): {:?} (unmount or pass --force)",
-            resolved.display(),
-            mounts
-        );
-    }
-    verify_no_active_db_references_to_worktree(ws, conn, resolved)?;
-    let active = pids_using_path_strict(resolved).with_context(|| {
-        format!(
-            "refusing removal: failed active-process /proc check for worktree {} \
-             (note: non-root /proc cannot inspect other-UID or non-dumpable privileged processes)",
-            resolved.display()
-        )
-    })?;
-    if !active.is_empty() {
-        bail!(
-            "refusing removal: worktree {} has active processes: {:?} (pass --force to override)",
-            resolved.display(),
-            active
-        );
-    }
-    Ok(found_submodules)
-}
-
-fn owning_repo_for_worktree(wt: &Path) -> Option<PathBuf> {
+pub(crate) fn owning_repo_for_worktree(wt: &Path) -> Option<PathBuf> {
     let out = Command::new("git")
         .env("GIT_OPTIONAL_LOCKS", "0")
         .arg("-C")
@@ -1381,7 +1099,7 @@ fn owning_repo_for_worktree(wt: &Path) -> Option<PathBuf> {
     canon.parent().map(Path::to_path_buf)
 }
 
-fn resolve_worktree_target(ws: &Workspace, conn: &Connection, target: &str) -> Result<PathBuf> {
+pub(crate) fn resolve_worktree_target(ws: &Workspace, conn: &Connection, target: &str) -> Result<PathBuf> {
     // Review #175 (I2): Return the RAW path (without canonicalizing!) and check `symlink_metadata`
     // so `ensure_managed_task_worktree_path` can inspect and reject direct symlink inputs!
     let direct = PathBuf::from(target);
@@ -1630,79 +1348,5 @@ mod tests {
                 "symlinked intermediate `modules` dir must be rejected before canonicalize"
             );
         }
-    }
-
-    #[test]
-    fn test_verify_no_active_db_references_blocks_running_job_and_held_ticket() {
-        let tmp = tempfile::tempdir().unwrap();
-        let repo = tmp.path().join("repo");
-        let wt = repo.join("peerswarm.state/peers/agy/tasks/task-db-guard");
-        std::fs::create_dir_all(&wt).unwrap();
-        std::fs::create_dir_all(repo.join("peerswarm.state/work")).unwrap();
-        std::fs::write(
-            repo.join("peerswarm.toml"),
-            "[project]\nname = \"wt-db\"\nmaster = \"agy\"\n\n[peers.agy]\ncli = \"agy\"\nvendor = \"google\"\nmodel = \"neon\"\n",
-        )
-        .unwrap();
-        let ws = Workspace::load_from_root(repo).unwrap();
-        let conn = open_workspace_db(&ws).unwrap();
-        let wt_canon = wt.canonicalize().unwrap();
-
-        // Clean DB -> passes!
-        verify_no_active_db_references_to_worktree(&ws, &conn, &wt_canon).unwrap();
-
-        // 1. Running job with workdir inside worktree -> refused!
-        conn.execute(
-            "INSERT INTO jobs (name, unit_name, host, peer_id, workdir, locks_json, command, log_path, exit_file, status, started_at, last_checked_at)
-             VALUES ('active-wt-job', 'peerswarm-wt-db-job.service', 'local', 'agy', ?1, '[]', 'sleep 60', 'data/j.log', 'data/j.exit', 'running', '2026-11-30T00:00:00Z', '2026-11-30T00:00:00Z')",
-            params![wt_canon.join("sub").display().to_string()],
-        )
-        .unwrap();
-        let jid = conn.last_insert_rowid();
-        let err_job = verify_no_active_db_references_to_worktree(&ws, &conn, &wt_canon)
-            .expect_err("running job with workdir inside worktree must block removal");
-        assert!(format!("{err_job:#}").contains("active job"), "err={err_job:#}");
-
-        // Mark job terminal -> passes again!
-        conn.execute("UPDATE jobs SET status = 'succeeded' WHERE id = ?1", params![jid])
-            .unwrap();
-        verify_no_active_db_references_to_worktree(&ws, &conn, &wt_canon).unwrap();
-
-        // 2. Active held resource ticket referencing task slug -> refused!
-        conn.execute(
-            "INSERT INTO resource_tickets (resources_json, exclusive, is_gate, state, pid, pid_start_ticks, owner, command, task, created_at)
-             VALUES ('[\"gpu0\"]', 0, 0, 'held', 999999, 1, 'agy', 'pytest', 'task-db-guard', '2026-11-30T00:00:00Z')",
-            [],
-        )
-        .unwrap();
-        let tseq = conn.last_insert_rowid();
-        let err_ticket = verify_no_active_db_references_to_worktree(&ws, &conn, &wt_canon)
-            .expect_err("active held resource ticket referencing task slug must block removal");
-        assert!(
-            format!("{err_ticket:#}").contains("active resource ticket"),
-            "err={err_ticket:#}"
-        );
-
-        // Release ticket -> passes!
-        conn.execute(
-            "UPDATE resource_tickets SET state = 'released' WHERE seq = ?1",
-            params![tseq],
-        )
-        .unwrap();
-        verify_no_active_db_references_to_worktree(&ws, &conn, &wt_canon).unwrap();
-
-        // 3. Queued ticket linked via `fenced_job_id` to job whose workdir is inside worktree -> refused!
-        conn.execute(
-            "INSERT INTO resource_tickets (resources_json, exclusive, is_gate, state, pid, pid_start_ticks, owner, command, fenced_job_id, created_at)
-             VALUES ('[\"gpu0\"]', 1, 0, 'queued', 999998, 1, 'agy', 'other-cmd', ?1, '2026-11-30T00:00:00Z')",
-            params![jid],
-        )
-        .unwrap();
-        let err_fenced = verify_no_active_db_references_to_worktree(&ws, &conn, &wt_canon)
-            .expect_err("queued resource ticket linked to job inside worktree must block removal");
-        assert!(
-            format!("{err_fenced:#}").contains("active resource ticket"),
-            "err={err_fenced:#}"
-        );
     }
 }

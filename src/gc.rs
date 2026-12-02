@@ -1,8 +1,10 @@
-use crate::config::Workspace;
-use crate::proc_util::pids_using_path;
+use crate::config::{local_hostname_short, Workspace};
+use crate::db::log_event;
+use crate::models::now_iso;
+use crate::proc_util::{mounts_overlapping_path, pids_using_paths_strict};
 use crate::state::{list_worktrees, WorktreeStatus};
 use anyhow::{bail, Result};
-use rusqlite::Connection;
+use rusqlite::{params, Connection};
 use serde::Serialize;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -33,32 +35,6 @@ pub struct DiskReport {
     pub worktrees: Vec<WorktreeStatus>,
     pub extra_caches: Vec<DiskEntry>,
     pub remotes: Vec<RemoteDiskEntry>,
-}
-
-#[derive(Debug, Clone, Default)]
-pub struct GcOptions {
-    pub apply: bool,
-    pub clean_targets: bool,
-    pub clean_merged_worktrees: bool,
-    pub stale_builds_days: Option<u64>,
-    pub include_remotes: bool,
-}
-
-#[derive(Debug, Clone, Serialize)]
-pub struct GcAction {
-    pub kind: String,
-    pub target: String,
-    pub bytes: u64,
-    pub applied: bool,
-    pub skipped_reason: Option<String>,
-}
-
-#[derive(Debug, Clone, Serialize)]
-pub struct GcReport {
-    pub dry_run: bool,
-    pub actions: Vec<GcAction>,
-    pub total_reclaimable_bytes: u64,
-    pub total_reclaimed_bytes: u64,
 }
 
 pub fn disk_report(
@@ -118,228 +94,13 @@ pub fn disk_report(
     })
 }
 
-/// Safe-stop (Item #57 / Review #157 / Review #167): refuse ALL destructive `gc --apply` paths
-/// (local and remote targets, merged worktrees, and stale builds) BEFORE opening `peerswarm.db`,
-/// touching the filesystem, querying Docker, or invoking SSH, until the fail-closed tracked-GC
-/// redesign lands.
-pub fn check_apply_refusal(opts: &GcOptions) -> Result<()> {
-    if !opts.apply {
-        return Ok(());
-    }
-    let mut requested = Vec::new();
-    if opts.clean_targets {
-        requested.push("--targets");
-    }
-    if opts.clean_merged_worktrees {
-        requested.push("--merged-worktrees");
-    }
-    if opts.stale_builds_days.is_some() {
-        requested.push("--stale-builds-days");
-    }
-    if opts.include_remotes {
-        requested.push("--remotes");
-    }
-    let scope = if requested.is_empty() {
-        "default GC scope".to_string()
-    } else {
-        requested.join(" ")
-    };
-    bail!(
-        "refusing `peerswarm gc --apply` ({scope}): destructive local and remote GC is disabled \
-         pending the fail-closed tracked-GC redesign (Item #57 / Review #157). \
-         No files were deleted, no database was opened by this check, and no Docker or SSH commands were executed. \
-         Re-run without `--apply` for a read-only dry-run candidate preview."
-    );
-}
-
-pub fn run_gc(ws: &Workspace, conn: &Connection, opts: &GcOptions) -> Result<GcReport> {
-    check_apply_refusal(opts)?;
-
-    let mut actions = Vec::new();
-    let needs_local_checks =
-        opts.clean_targets || opts.clean_merged_worktrees || opts.stale_builds_days.is_some();
-    let docker_mounts = if needs_local_checks {
-        live_docker_bind_sources()
-    } else {
-        DockerMountState::Mounts(Vec::new())
-    };
-
-    // Active work items referencing worktree paths (and any subdirectories beneath them) must
-    // never be candidates for deletion.
-    let mut active_item_paths: Vec<PathBuf> = Vec::new();
-    if let Ok(mut stmt) = conn.prepare(
-        "SELECT worktree_path FROM items WHERE worktree_path IS NOT NULL AND status NOT IN ('done', 'cancelled')",
-    ) {
-        if let Ok(rows) = stmt.query_map([], |r| r.get::<_, String>(0)) {
-            for p in rows.flatten() {
-                let pb = PathBuf::from(&p);
-                let canon = pb.canonicalize().unwrap_or(pb);
-                active_item_paths.push(canon);
-            }
-        }
-    }
-
-    // 1. List-only preview of Rust target directories (inside peerswarm.state/ and configured extra roots)
-    if opts.clean_targets {
-        let mut roots = vec![ws.state_dir.clone()];
-        for extra in &ws.config.worktrees.extra_roots {
-            roots.push(expand_path(&ws.repo_root, extra));
-        }
-        for entry in find_rust_target_dirs(&roots) {
-            let path = PathBuf::from(&entry.path);
-            let skipped_reason = safety_block_reason(&path, &docker_mounts, &active_item_paths);
-            actions.push(GcAction {
-                kind: "rust_target".to_string(),
-                target: entry.path,
-                bytes: entry.bytes,
-                applied: false,
-                skipped_reason,
-            });
-        }
-    }
-
-    // 2. List-only preview of merged task worktrees (never includes main repo root or peers/<id>/main)
-    if opts.clean_merged_worktrees {
-        let protected_mains: HashSet<PathBuf> = ws
-            .config
-            .peers
-            .keys()
-            .map(|id| ws.peer_main_worktree(id))
-            .collect();
-        for wt in list_worktrees(ws, conn, None)? {
-            let p = PathBuf::from(&wt.path);
-            if p == ws.repo_root || protected_mains.contains(&p) {
-                continue;
-            }
-            if !wt.merged_into_base {
-                continue;
-            }
-            let bytes = dir_size_bytes(&p);
-            let skipped_reason = if wt.dirty {
-                Some("worktree has uncommitted changes".to_string())
-            } else {
-                safety_block_reason(&p, &docker_mounts, &active_item_paths)
-            };
-            actions.push(GcAction {
-                kind: "merged_worktree".to_string(),
-                target: wt.path,
-                bytes,
-                applied: false,
-                skipped_reason,
-            });
-        }
-    }
-
-    // 3. List-only preview of stale build directories under peerswarm.state/caches/builds older than N days
-    if let Some(days) = opts.stale_builds_days {
-        let builds_dir = ws.caches_dir.join("builds");
-        let cutoff = SystemTime::now()
-            .checked_sub(Duration::from_secs(days * 86400))
-            .unwrap_or(SystemTime::UNIX_EPOCH);
-        if let Ok(entries) = std::fs::read_dir(&builds_dir) {
-            for e in entries.flatten() {
-                let p = e.path();
-                if !p.is_dir() {
-                    continue;
-                }
-                let mtime = e
-                    .metadata()
-                    .and_then(|m| m.modified())
-                    .unwrap_or(SystemTime::now());
-                if mtime > cutoff {
-                    continue;
-                }
-                let bytes = dir_size_bytes(&p);
-                let skipped_reason = safety_block_reason(&p, &docker_mounts, &active_item_paths);
-                actions.push(GcAction {
-                    kind: "stale_build".to_string(),
-                    target: p.display().to_string(),
-                    bytes,
-                    applied: false,
-                    skipped_reason,
-                });
-            }
-        }
-    }
-
-    // 4. Remote watch paths: list-only notice (no SSH executed; never falsely claims remote is empty)
-    if opts.include_remotes {
-        for r in &ws.config.remote_hosts {
-            if r.watch_paths.is_empty() {
-                continue;
-            }
-            for wp in &r.watch_paths {
-                let label = format!("{}:{wp}", r.host);
-                actions.push(GcAction {
-                    kind: "remote_scan".to_string(),
-                    target: label,
-                    bytes: 0,
-                    applied: false,
-                    skipped_reason: Some(
-                        "remote GC disabled (safe-stop pending tracked-GC redesign; remote not scanned, no SSH executed)"
-                            .to_string(),
-                    ),
-                });
-            }
-        }
-    }
-
-    let total_reclaimable_bytes: u64 = actions
-        .iter()
-        .filter(|a| a.skipped_reason.is_none())
-        .map(|a| a.bytes)
-        .sum();
-
-    Ok(GcReport {
-        dry_run: true,
-        actions,
-        total_reclaimable_bytes,
-        total_reclaimed_bytes: 0,
-    })
-}
-
 enum DockerMountState {
     Mounts(Vec<PathBuf>),
     Unavailable(String),
 }
 
-fn safety_block_reason(
-    path: &Path,
-    docker_mounts: &DockerMountState,
-    active_item_paths: &[PathBuf],
-) -> Option<String> {
-    let Ok(canon) = path.canonicalize() else {
-        return Some("path cannot be canonicalized (fail-closed)".to_string());
-    };
-    let active_pids = pids_using_path(&canon);
-    if !active_pids.is_empty() {
-        return Some(format!("in use by live PIDs: {:?}", active_pids));
-    }
-    match docker_mounts {
-        DockerMountState::Mounts(mounts) => {
-            for m in mounts {
-                if m.starts_with(&canon) || canon.starts_with(m) {
-                    return Some(format!("mounted by Docker container ({})", m.display()));
-                }
-            }
-        }
-        DockerMountState::Unavailable(reason) => {
-            return Some(format!("docker mount check unavailable (fail-closed: {reason})"));
-        }
-    }
-    for active in active_item_paths {
-        if canon == *active || canon.starts_with(active) || active.starts_with(&canon) {
-            return Some(format!(
-                "overlaps active peerswarm work item ({})",
-                active.display()
-            ));
-        }
-    }
-    None
-}
-
-fn live_docker_bind_sources() -> DockerMountState {
-    let out = match Command::new("docker").args(["ps", "-aq"]).output() {
+fn live_docker_bind_sources(docker: &str) -> DockerMountState {
+    let out = match Command::new(docker).args(["ps", "-aq"]).output() {
         Ok(o) => o,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             return DockerMountState::Mounts(Vec::new());
@@ -362,7 +123,7 @@ fn live_docker_bind_sources() -> DockerMountState {
     if ids.is_empty() {
         return DockerMountState::Mounts(Vec::new());
     }
-    let insp = match Command::new("docker")
+    let insp = match Command::new(docker)
         .arg("inspect")
         .args(["--format", "{{range .Mounts}}{{.Source}}\n{{end}}"])
         .args(&ids)
@@ -563,6 +324,666 @@ fn expand_path(repo_root: &Path, raw: &str) -> PathBuf {
     }
 }
 
+// ===================== #73: working-set checker, audited removal, GC =====================
+//
+// One checker decides whether a path is live, for both `worktree remove` and `gc`. A path is
+// live if any rule below holds; we never judge liveness by name. Hard-protected paths are never
+// removed, even with `--force`. Unpushed worktree work is archived (bundle + patch) first, and
+// every removal writes an audit row (`events` kind `gc.remove`) before it deletes anything.
+// First release is local-only; `--host` refuses other hosts.
+
+/// Cleanup kinds, in plan order.
+pub const KINDS: [&str; 5] = ["worktrees", "task-caches", "builds", "tmp", "kache"];
+const RECENT: Duration = Duration::from_secs(24 * 3600);
+/// Shared stores directly under the cache root: never a `task-caches` candidate.
+const SHARED_CACHE_STORES: [&str; 25] = [
+    "kache", "sccache", "jit", "cargo-home", "cargo-home-x86_64", "builds", "worktrees", "tools",
+    "wip-run", "wip-slots", "git-mirrors", "gate-venv", "export-cache", "export-workers",
+    "native-store", "ocr-runs", "run-config", "targets", "tests", "tmp", "hwq", "bench",
+    "fidelity", "console", "instances",
+];
+
+/// External probe programs (tests substitute fakes).
+#[derive(Debug, Clone)]
+pub struct Probes {
+    pub systemctl: String,
+    pub docker: String,
+    pub gh: String,
+}
+
+impl Default for Probes {
+    fn default() -> Self {
+        Self { systemctl: "systemctl".into(), docker: "docker".into(), gh: "gh".into() }
+    }
+}
+
+/// Who asked for a removal (recorded in every audit row).
+#[derive(Debug, Clone)]
+pub struct Actor {
+    pub name: String,
+    pub session: Option<String>,
+}
+
+impl Actor {
+    /// A configured peer, `operator` or `operator-ui`, plus an optional opaque session id.
+    pub fn new(ws: &Workspace, name: &str, session: Option<String>) -> Result<Self> {
+        let name = name.trim();
+        if !(ws.config.peers.contains_key(name) || name == "operator" || name == "operator-ui") {
+            bail!("unknown --actor '{name}': use a configured peer, operator or operator-ui");
+        }
+        if let Some(s) = &session {
+            if s.is_empty() || s.len() > 128 || !s.chars().all(|c| c.is_ascii_alphanumeric() || "._:-".contains(c)) {
+                bail!("invalid --session: use an opaque id of up to 128 [A-Za-z0-9._:-] characters");
+            }
+        }
+        Ok(Self { name: name.to_string(), session })
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct Candidate {
+    pub kind: String,
+    pub path: String,
+    pub bytes: u64,
+    /// Seconds since the newest modification anywhere inside the path.
+    pub age: u64,
+    pub owner: Option<String>,
+    pub branch: Option<String>,
+    pub live: bool,
+    pub live_reasons: Vec<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct Plan {
+    pub host: String,
+    pub generated_at: String,
+    pub older_than_days: u64,
+    pub duration_ms: u64,
+    pub categories: std::collections::BTreeMap<String, Vec<Candidate>>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct Removal {
+    pub kind: String,
+    pub path: String,
+    pub bytes: u64,
+    pub archive: Vec<String>,
+    pub audit_event_id: i64,
+}
+
+#[derive(Debug, Default, Serialize)]
+pub struct ApplyReport {
+    pub removed: Vec<Removal>,
+    pub skipped: Vec<Candidate>,
+    pub failed: Vec<serde_json::Value>,
+}
+
+/// The host name GC acts on; any other `--host` is refused (local-only first release).
+pub fn check_host(ws: &Workspace, host: Option<&str>) -> Result<String> {
+    let local = ws.canonical_host_name.clone().or_else(local_hostname_short).unwrap_or_else(|| "local".into());
+    match host {
+        None | Some("local") => Ok(local),
+        Some(h) if h == local || Some(h.to_string()) == local_hostname_short() => Ok(local),
+        Some(h) => bail!("gc --host {h}: only this host ({local}) is supported in this release (#73 is local-only)"),
+    }
+}
+
+pub fn parse_kinds(raw: &[String]) -> Result<Vec<&'static str>> {
+    let mut out = Vec::new();
+    for k in raw.iter().flat_map(|r| r.split(',')).map(str::trim).filter(|k| !k.is_empty()) {
+        let Some(kind) = KINDS.iter().find(|x| **x == k) else {
+            bail!("unknown gc kind '{k}' (kinds: {})", KINDS.join(", "));
+        };
+        if !out.contains(kind) {
+            out.push(*kind);
+        }
+    }
+    Ok(out)
+}
+
+struct DbRef {
+    label: String,
+    paths: Vec<PathBuf>,
+    branch: Option<String>,
+    task: Option<String>,
+    text: String,
+}
+
+struct LiveContext {
+    db_refs: Vec<DbRef>,
+    units: Result<Vec<String>, String>,
+    docker: DockerMountState,
+    pr_heads: Option<Result<HashSet<String>, String>>,
+    pins: Result<Vec<PathBuf>, String>,
+}
+
+impl LiveContext {
+    fn load(ws: &Workspace, conn: &Connection, probes: &Probes, want_prs: bool) -> Result<Self> {
+        Ok(Self {
+            db_refs: load_db_refs(ws, conn)?,
+            units: active_user_units(&probes.systemctl),
+            docker: live_docker_bind_sources(&probes.docker),
+            pr_heads: (want_prs && ws.config.github.enabled).then(|| open_pr_heads(ws, &probes.gh)),
+            pins: load_pins(&ws.caches_dir),
+        })
+    }
+
+    /// Every rule except the `/proc` scan, which `add_pid_reasons` runs once for many paths.
+    fn candidate(&self, ws: &Workspace, conn: &Connection, kind: &str, path: &Path, owner: Option<String>) -> Candidate {
+        let canon = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+        let ps = canon.display().to_string();
+        let mut reasons = Vec::new();
+        if let Some(r) = hard_protected(ws, &self.pins, &canon) {
+            reasons.push(format!("hard-protected: {r}"));
+        }
+        let (bytes, age) = match scan_tree(&canon) {
+            Ok((bytes, newest)) => {
+                let age = SystemTime::now().duration_since(newest).unwrap_or_default();
+                if age < RECENT {
+                    reasons.push(format!("modified {} min ago (within 24 h)", age.as_secs() / 60));
+                }
+                (bytes, age.as_secs())
+            }
+            Err(e) => {
+                reasons.push(format!("cannot scan tree (fail closed): {e}"));
+                (0, 0)
+            }
+        };
+        let (mut branch, mut task) = (None, None);
+        if kind == "worktrees" {
+            match crate::state::owning_repo_for_worktree(&canon) {
+                None => reasons.push("not a git worktree (no owning repository)".into()),
+                Some(owner_repo) => {
+                    branch = git_out(&canon, &["symbolic-ref", "--quiet", "--short", "HEAD"]);
+                    if let Err(e) = crate::state::verify_submodules(&canon, &owner_repo) {
+                        reasons.push(format!("{e:#}"));
+                    }
+                }
+            }
+            task = conn
+                .query_row("SELECT task_slug FROM worktrees WHERE path = ?1", params![ps], |r| r.get::<_, String>(0))
+                .ok();
+        }
+        for r in &self.db_refs {
+            let hit = r.paths.iter().any(|p| p.starts_with(&canon))
+                || mentions(&r.text, &ps)
+                || (branch.is_some() && r.branch == branch)
+                || (task.is_some() && r.task == task);
+            if hit {
+                reasons.push(format!("referenced by {}", r.label));
+            }
+        }
+        match &self.units {
+            Ok(blocks) => {
+                for b in blocks.iter().filter(|b| mentions(b, &ps)) {
+                    let id = b.lines().find_map(|l| l.strip_prefix("Id=")).unwrap_or("?");
+                    reasons.push(format!("active user unit {id}"));
+                }
+            }
+            Err(e) => reasons.push(format!("systemd user-unit check failed (fail closed): {e}")),
+        }
+        match &self.docker {
+            DockerMountState::Mounts(ms) => {
+                for m in ms.iter().filter(|m| m.starts_with(&canon) || canon.starts_with(m)) {
+                    reasons.push(format!("container mount {}", m.display()));
+                }
+            }
+            DockerMountState::Unavailable(e) => reasons.push(format!("container check failed (fail closed): {e}")),
+        }
+        match mounts_overlapping_path(&canon) {
+            Ok(v) if !v.is_empty() => reasons.push(format!("overlapping mount(s): {}", v.join(", "))),
+            Ok(_) => {}
+            Err(e) => reasons.push(format!("mount check failed (fail closed): {e:#}")),
+        }
+        match (&branch, &self.pr_heads) {
+            (Some(b), Some(Ok(heads))) if heads.contains(b) => reasons.push(format!("head of an open PR ({b})")),
+            (Some(_), Some(Err(e))) => reasons.push(format!("open-PR check failed (fail closed): {e}")),
+            _ => {}
+        }
+        Candidate { kind: kind.into(), path: ps, bytes, age, owner, branch, live: !reasons.is_empty(), live_reasons: reasons }
+    }
+}
+
+/// Live processes with their cwd, root, exe or an open file under each candidate (one `/proc` pass).
+fn add_pid_reasons(cands: &mut [Candidate]) {
+    let paths: Vec<PathBuf> = cands.iter().filter(|c| c.kind != "kache").map(|c| PathBuf::from(&c.path)).collect();
+    let scan = pids_using_paths_strict(&paths);
+    for c in cands.iter_mut().filter(|c| c.kind != "kache") {
+        match &scan {
+            Ok(map) => {
+                if let Some(v) = map.get(Path::new(&c.path)).filter(|v| !v.is_empty()) {
+                    let list: Vec<String> = v.iter().take(5).map(|(pid, comm)| format!("{pid} {comm}")).collect();
+                    c.live_reasons.push(format!("in use by process(es): {}", list.join(", ")));
+                }
+            }
+            Err(e) => c.live_reasons.push(format!("process scan failed (fail closed): {e:#}")),
+        }
+        c.live = !c.live_reasons.is_empty();
+    }
+}
+
+fn load_db_refs(ws: &Workspace, conn: &Connection) -> Result<Vec<DbRef>> {
+    let abs = |raw: String| {
+        let p = PathBuf::from(raw);
+        let p = if p.is_absolute() { p } else { ws.repo_root.join(p) };
+        p.canonicalize().unwrap_or(p)
+    };
+    let queries = [
+        ("item", "SELECT CAST(id AS TEXT), worktree_path, NULL, branch, NULL, NULL FROM items WHERE status NOT IN ('done', 'cancelled')"),
+        ("merge", "SELECT CAST(id AS TEXT), NULL, NULL, branch, NULL, NULL FROM merges WHERE status IN ('pending', 'testing', 'approved')"),
+        ("review", "SELECT CAST(id AS TEXT), artifact_path, NULL, branch, NULL, NULL FROM reviews WHERE status IN ('pending', 'in_progress', 'changes_requested')"),
+        ("job", "SELECT CAST(id AS TEXT), workdir, NULL, NULL, NULL, command FROM jobs WHERE status IN ('running', 'staging', 'dispatching')"),
+        ("lease", "SELECT CAST(t.seq AS TEXT), j1.workdir, j2.workdir, t.branch, t.task, t.command FROM resource_tickets t
+                   LEFT JOIN jobs j1 ON j1.id = t.job_id LEFT JOIN jobs j2 ON j2.id = t.fenced_job_id WHERE t.state IN ('queued', 'held')"),
+        ("subagent", "SELECT id, worktree_path, NULL, NULL, NULL, NULL FROM subagents WHERE status = 'running'"),
+    ];
+    let mut out = Vec::new();
+    for (label, sql) in queries {
+        let mut stmt = conn.prepare(sql)?;
+        let rows = stmt.query_map([], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?, r.get::<_, Option<String>>(2)?,
+                r.get::<_, Option<String>>(3)?, r.get::<_, Option<String>>(4)?, r.get::<_, Option<String>>(5)?))
+        })?;
+        for row in rows {
+            let (id, p1, p2, branch, task, text) = row?;
+            out.push(DbRef {
+                label: format!("active {label} #{id}"),
+                paths: [p1, p2].into_iter().flatten().filter(|p| !p.is_empty()).map(abs).collect(),
+                branch: branch.filter(|b| !b.is_empty()),
+                task: task.filter(|t| !t.is_empty()),
+                text: text.unwrap_or_default(),
+            });
+        }
+    }
+    Ok(out)
+}
+
+/// True if `text` names `path` itself or something inside it (not a sibling sharing a prefix).
+fn mentions(text: &str, path: &str) -> bool {
+    text.match_indices(path).any(|(i, _)| {
+        !matches!(text[i + path.len()..].chars().next(), Some(c) if c.is_alphanumeric() || "-_.".contains(c))
+    })
+}
+
+fn run_probe(prog: &str, args: &[&str]) -> Result<Option<String>, String> {
+    match Command::new(prog).args(args).output() {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(format!("{prog}: {e}")),
+        Ok(o) if o.status.success() => Ok(Some(String::from_utf8_lossy(&o.stdout).into_owned())),
+        Ok(o) => Err(format!("{prog} exited {:?}: {}", o.status.code(), String::from_utf8_lossy(&o.stderr).trim())),
+    }
+}
+
+/// `systemctl --user show` blocks (Id, ExecStart, WorkingDirectory) of active services.
+fn active_user_units(systemctl: &str) -> Result<Vec<String>, String> {
+    let Some(list) = run_probe(systemctl, &["--user", "list-units", "--type=service", "--state=active", "--no-legend", "--plain"])? else {
+        return Ok(Vec::new());
+    };
+    let ids: Vec<&str> = list.lines().filter_map(|l| l.split_whitespace().next()).collect();
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut args = vec!["--user", "show", "-p", "Id", "-p", "ExecStart", "-p", "WorkingDirectory", "--"];
+    args.extend(ids);
+    let shown = run_probe(systemctl, &args)?.unwrap_or_default();
+    Ok(shown.split("\n\n").filter(|b| !b.trim().is_empty()).map(str::to_string).collect())
+}
+
+fn open_pr_heads(ws: &Workspace, gh: &str) -> Result<HashSet<String>, String> {
+    let mut args = vec!["pr", "list", "--state", "open", "--limit", "1000", "--json", "headRefName"];
+    if let Some(repo) = &ws.config.github.repo {
+        args.extend(["-R", repo.as_str()]);
+    }
+    let out = Command::new(gh).args(&args).current_dir(&ws.repo_root).output().map_err(|e| format!("{gh}: {e}"))?;
+    if !out.status.success() {
+        return Err(format!("{gh} exited {:?}: {}", out.status.code(), String::from_utf8_lossy(&out.stderr).trim()));
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    if text.trim().is_empty() {
+        return Ok(HashSet::new());
+    }
+    let v: Vec<serde_json::Value> = serde_json::from_str(&text).map_err(|e| format!("gh output: {e}"))?;
+    Ok(v.iter().filter_map(|x| x["headRefName"].as_str().map(str::to_string)).collect())
+}
+
+/// Paths pinned in `<caches>/evidence-pins.json` (protected through expiry + 7 days grace).
+fn load_pins(caches: &Path) -> Result<Vec<PathBuf>, String> {
+    let file = caches.join("evidence-pins.json");
+    let raw = match std::fs::read(&file) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(format!("{}: {e}", file.display())),
+        Ok(b) => b,
+    };
+    let bad = |what: &str| format!("{}: {what}", file.display());
+    let v: serde_json::Value = serde_json::from_slice(&raw).map_err(|e| bad(&e.to_string()))?;
+    let today = chrono::Utc::now().date_naive();
+    let mut out = Vec::new();
+    for pin in v["pins"].as_array().ok_or_else(|| bad("missing pins array"))? {
+        let (Some(rel), Some(exp)) = (pin["path"].as_str(), pin["expires"].as_str()) else {
+            return Err(bad("pin without path/expires"));
+        };
+        if Path::new(rel).components().any(|c| !matches!(c, std::path::Component::Normal(_))) {
+            return Err(bad(&format!("pin path {rel:?} must be relative without ..")));
+        }
+        let exp = chrono::NaiveDate::parse_from_str(exp, "%Y-%m-%d").map_err(|e| bad(&e.to_string()))?;
+        if today <= exp + chrono::Duration::days(7) {
+            let p = caches.join(rel);
+            out.push(p.canonicalize().unwrap_or_else(|_| p.clone()));
+            out.push(p);
+        }
+    }
+    Ok(out)
+}
+
+/// Why `p` (canonical) may never be removed, even with `--force`.
+fn hard_protected(ws: &Workspace, pins: &Result<Vec<PathBuf>, String>, p: &Path) -> Option<String> {
+    let canon = |x: &Path| x.canonicalize().unwrap_or_else(|_| x.to_path_buf());
+    let state = canon(&ws.state_dir);
+    if !p.starts_with(&state) || p == state {
+        return Some(format!("outside {}", state.display()));
+    }
+    // Anchors: never removed and never contained in a removed path.
+    for a in [&ws.repo_root, &ws.peers_dir, &ws.caches_dir, &ws.work_dir, &ws.data_dir, &ws.db_path, &ws.config_path, &ws.sessions_path] {
+        if canon(a).starts_with(p) {
+            return Some(format!("contains {}", a.display()));
+        }
+    }
+    // Whole subtrees: never removed, inside or around.
+    let mut whole = vec![ws.state_dir.join("rollout-backups"), ws.state_dir.join("secrets"), ws.data_dir.join("gc-archive")];
+    whole.extend(["compiler-cache", "codex-runs"].map(|s| ws.caches_dir.join("builds").join(s)));
+    if let Ok(rd) = std::fs::read_dir(&ws.peers_dir) {
+        whole.extend(rd.flatten().map(|e| e.path().join("main")));
+    }
+    match pins {
+        Ok(v) => whole.extend(v.iter().cloned()),
+        Err(e) if p.starts_with(canon(&ws.caches_dir)) => return Some(format!("evidence pins unreadable (fail closed): {e}")),
+        Err(_) => {}
+    }
+    whole.into_iter().map(|w| canon(&w)).find(|w| w.starts_with(p) || p.starts_with(w)).map(|w| format!("protects {}", w.display()))
+}
+
+/// (allocated bytes with hard links counted once, newest mtime) without following symlinks or
+/// crossing into other filesystems (the mount rule reports those).
+fn scan_tree(root: &Path) -> std::io::Result<(u64, SystemTime)> {
+    use std::os::unix::fs::MetadataExt;
+    let root_dev = std::fs::symlink_metadata(root)?.dev();
+    let (mut bytes, mut newest, mut seen) = (0u64, SystemTime::UNIX_EPOCH, HashSet::new());
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(p) = stack.pop() {
+        let m = std::fs::symlink_metadata(&p)?;
+        newest = newest.max(m.modified()?);
+        if m.nlink() <= 1 || seen.insert((m.dev(), m.ino())) {
+            bytes += m.blocks() * 512;
+        }
+        if m.is_dir() && m.dev() == root_dev {
+            for e in std::fs::read_dir(&p)? {
+                stack.push(e?.path());
+            }
+        }
+    }
+    Ok((bytes, newest))
+}
+
+fn git_out(dir: &Path, args: &[&str]) -> Option<String> {
+    let o = Command::new("git").env("GIT_OPTIONAL_LOCKS", "0").arg("-C").arg(dir).args(args).output().ok()?;
+    let s = String::from_utf8_lossy(&o.stdout).trim().to_string();
+    (o.status.success() && !s.is_empty()).then_some(s)
+}
+
+fn child_dirs(dir: &Path) -> Vec<PathBuf> {
+    let mut v: Vec<PathBuf> = std::fs::read_dir(dir)
+        .map(|rd| rd.flatten().filter(|e| e.file_type().map(|t| t.is_dir()).unwrap_or(false)).map(|e| e.path()).collect())
+        .unwrap_or_default();
+    v.sort();
+    v
+}
+
+/// Candidate paths of one kind, with owner (`peer/task` for worktrees).
+fn kind_paths(ws: &Workspace, kind: &str) -> Vec<(PathBuf, Option<String>)> {
+    let name = |p: &Path| p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    match kind {
+        "worktrees" => child_dirs(&ws.peers_dir)
+            .into_iter()
+            .flat_map(|peer| child_dirs(&peer.join("tasks")).into_iter().map(move |t| (t, peer.clone())))
+            .map(|(t, peer)| { let o = format!("{}/{}", name(&peer), name(&t)); (t, Some(o)) })
+            .collect(),
+        "task-caches" => child_dirs(&ws.caches_dir)
+            .into_iter()
+            .filter(|p| !SHARED_CACHE_STORES.contains(&name(p).as_str()))
+            .map(|p| (p, None))
+            .collect(),
+        "builds" => [ws.caches_dir.join("builds"), ws.caches_dir.join("wip-run")].iter().flat_map(|d| child_dirs(d)).map(|p| (p, None)).collect(),
+        "tmp" => child_dirs(&ws.work_dir.join("scratch")).into_iter().map(|p| (p, None)).collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// `kache` evicts its own entries (lock-aware); we only size what `kache gc --max-age` would drop.
+fn kache_candidate(ws: &Workspace, older_days: u64) -> Option<Candidate> {
+    let arch = std::env::consts::ARCH;
+    let dir = ws.caches_dir.join("kache").join(arch);
+    if !dir.is_dir() {
+        return None;
+    }
+    let bin = ws.caches_dir.join("tools").join(arch).join("kache");
+    let mut c = Candidate { kind: "kache".into(), path: dir.display().to_string(), bytes: 0, age: older_days * 86400,
+        owner: None, branch: None, live: false, live_reasons: Vec::new() };
+    let listed = Command::new(&bin).args(["list", "--json", "--no-pager"]).env("KACHE_CACHE_DIR", &dir).output();
+    let entries = match &listed {
+        Ok(o) if o.status.success() => serde_json::from_slice::<serde_json::Value>(&o.stdout).ok(),
+        _ => None,
+    };
+    let Some(entries) = entries.as_ref().and_then(|v| v["entries"].as_array()) else {
+        c.live = true;
+        c.live_reasons.push(format!("`{} list` failed (fail closed)", bin.display()));
+        return Some(c);
+    };
+    let cutoff = chrono::Utc::now().naive_utc() - chrono::Duration::days(older_days as i64);
+    for e in entries {
+        let last = e["last_accessed"].as_str().and_then(|s| chrono::NaiveDateTime::parse_from_str(s, "%Y-%m-%d %H:%M:%S").ok());
+        if last.map(|t| t < cutoff).unwrap_or(false) {
+            c.bytes += e["size"].as_u64().unwrap_or(0);
+        }
+    }
+    (c.bytes > 0).then_some(c)
+}
+
+fn candidates(ws: &Workspace, conn: &Connection, ctx: &LiveContext, kind: &str, older_days: u64) -> Vec<Candidate> {
+    if kind == "kache" {
+        return kache_candidate(ws, older_days).into_iter().collect();
+    }
+    let mut out: Vec<Candidate> = kind_paths(ws, kind)
+        .into_iter()
+        .map(|(p, owner)| ctx.candidate(ws, conn, kind, &p, owner))
+        .filter(|c| c.age >= older_days * 86400 || c.live_reasons.iter().any(|r| r.starts_with("cannot scan")))
+        .collect();
+    add_pid_reasons(&mut out);
+    out
+}
+
+fn check_days(older_days: u64) -> Result<()> {
+    if older_days == 0 {
+        bail!("--older-than-days must be at least 1");
+    }
+    Ok(())
+}
+
+/// Read-only: candidates per kind with liveness reasons.
+pub fn plan(ws: &Workspace, conn: &Connection, host: &str, kinds: &[&str], older_days: u64, probes: &Probes) -> Result<Plan> {
+    check_days(older_days)?;
+    let started = std::time::Instant::now();
+    let ctx = LiveContext::load(ws, conn, probes, kinds.contains(&"worktrees"))?;
+    let categories = kinds.iter().map(|k| (k.to_string(), candidates(ws, conn, &ctx, k, older_days))).collect();
+    Ok(Plan { host: host.into(), generated_at: now_iso(), older_than_days: older_days, duration_ms: started.elapsed().as_millis() as u64, categories })
+}
+
+/// Removes non-live candidates, rechecking each one right before it goes.
+pub fn apply(ws: &Workspace, conn: &Connection, host: &str, kinds: &[&str], older_days: u64, actor: &Actor, probes: &Probes) -> Result<ApplyReport> {
+    check_days(older_days)?;
+    if kinds.is_empty() {
+        bail!("gc --apply needs --kinds ({})", KINDS.join(","));
+    }
+    let ctx = LiveContext::load(ws, conn, probes, kinds.contains(&"worktrees"))?;
+    let mut rep = ApplyReport::default();
+    for kind in kinds {
+        for c in candidates(ws, conn, &ctx, kind, older_days) {
+            // Recheck right before removal; skip anything that became live or younger meanwhile.
+            let c = if c.live || c.kind == "kache" { c } else {
+                let mut fresh = vec![ctx.candidate(ws, conn, kind, Path::new(&c.path), c.owner.clone())];
+                add_pid_reasons(&mut fresh);
+                fresh.remove(0)
+            };
+            if c.live || c.age < older_days * 86400 {
+                rep.skipped.push(c);
+                continue;
+            }
+            match remove_candidate(ws, conn, host, &c, actor, false, &ctx.pins, older_days) {
+                Ok(r) => rep.removed.push(r),
+                Err(e) => rep.failed.push(serde_json::json!({"kind": c.kind, "path": c.path, "error": format!("{e:#}")})),
+            }
+        }
+    }
+    Ok(rep)
+}
+
+/// `worktree remove`: refuses a live worktree unless `force`; always archives and audits.
+pub fn remove_worktree(ws: &Workspace, conn: &Connection, target: &str, force: bool, actor: &Actor, probes: &Probes) -> Result<String> {
+    let raw = crate::state::resolve_worktree_target(ws, conn, target)?;
+    let resolved = crate::state::ensure_managed_task_worktree_path(ws, &raw)?;
+    let host = check_host(ws, None)?;
+    let ctx = LiveContext::load(ws, conn, probes, true)?;
+    let owner = resolved.strip_prefix(ws.peers_dir.canonicalize()?).ok().map(|r| r.display().to_string().replace("/tasks/", "/"));
+    let mut one = vec![ctx.candidate(ws, conn, "worktrees", &resolved, owner)];
+    add_pid_reasons(&mut one);
+    let c = one.remove(0);
+    if c.live && !force {
+        bail!("refusing removal: worktree {} is live: {} (pass --force for an audited removal)", c.path, c.live_reasons.join("; "));
+    }
+    remove_candidate(ws, conn, &host, &c, actor, force, &ctx.pins, 0)?;
+    Ok(c.path)
+}
+
+/// Archive the worktree's unpushed commits (bundle) and uncommitted changes incl. untracked
+/// files (patch) under `work/data/gc-archive/`. Ignored files (build output) are not kept.
+fn archive_unpushed(ws: &Workspace, wt: &Path, owner: &str) -> Result<Vec<String>> {
+    let dir = ws.data_dir.join("gc-archive");
+    std::fs::create_dir_all(&dir)?;
+    let base = dir.join(format!("{}-{}", chrono::Utc::now().format("%Y%m%dT%H%M%SZ"), owner.replace('/', "-")));
+    let git = |args: &[&str], index: Option<&Path>| -> Result<Vec<u8>> {
+        let mut cmd = Command::new("git");
+        cmd.env("GIT_OPTIONAL_LOCKS", "0").arg("-C").arg(wt).args(args);
+        if let Some(i) = index {
+            cmd.env("GIT_INDEX_FILE", i);
+        }
+        let o = cmd.output()?;
+        if !o.status.success() {
+            bail!("archive: git {args:?} failed: {}", String::from_utf8_lossy(&o.stderr).trim());
+        }
+        Ok(o.stdout)
+    };
+    let mut written = Vec::new();
+    if !git(&["rev-list", "--max-count=1", "HEAD", "--not", "--remotes"], None)?.is_empty() {
+        let f = base.with_extension("bundle");
+        git(&["bundle", "create", &f.display().to_string(), "HEAD", "--not", "--remotes"], None)?;
+        written.push(f.display().to_string());
+    }
+    // Stage everything into a copy of the index so the real one is untouched.
+    let tmp_index = base.with_extension("index");
+    let real_index = PathBuf::from(String::from_utf8_lossy(&git(&["rev-parse", "--path-format=absolute", "--git-path", "index"], None)?).trim());
+    if real_index.is_file() {
+        std::fs::copy(&real_index, &tmp_index)?;
+    } else {
+        git(&["read-tree", "HEAD"], Some(&tmp_index))?;
+    }
+    let patch = git(&["add", "-A", "--", "."], Some(&tmp_index)).and_then(|_| git(&["diff", "--cached", "--binary", "HEAD"], Some(&tmp_index)));
+    let _ = std::fs::remove_file(&tmp_index);
+    let patch = patch?;
+    if !patch.is_empty() {
+        let f = base.with_extension("patch");
+        std::fs::write(&f, patch)?;
+        written.push(f.display().to_string());
+    }
+    Ok(written)
+}
+
+fn provenance(host: &str, actor: &Actor) -> serde_json::Value {
+    serde_json::json!({
+        "actor": actor.name,
+        "session": actor.session,
+        "pid": std::process::id(),
+        "ppid": unsafe { libc::getppid() },
+        "argv": std::env::args_os().map(|a| a.to_string_lossy().into_owned()).collect::<Vec<_>>(),
+        "cwd": std::env::current_dir().map(|p| p.display().to_string()).unwrap_or_default(),
+        "binary_rev": option_env!("PEERSWARM_GIT_SHA").unwrap_or("unknown"),
+        "host": host,
+        "time": now_iso(),
+    })
+}
+
+/// Archive (worktrees), write the audit row, remove, then record the result on that row.
+#[allow(clippy::too_many_arguments)]
+fn remove_candidate(ws: &Workspace, conn: &Connection, host: &str, c: &Candidate, actor: &Actor, forced: bool,
+                    pins: &Result<Vec<PathBuf>, String>, older_days: u64) -> Result<Removal> {
+    let path = PathBuf::from(&c.path);
+    if c.kind != "kache" {
+        if let Some(r) = hard_protected(ws, pins, &path) {
+            bail!("refusing removal of hard-protected {}: {r}", c.path);
+        }
+    }
+    let archive = if c.kind == "worktrees" { archive_unpushed(ws, &path, c.owner.as_deref().unwrap_or("worktree"))? } else { Vec::new() };
+    let mut details = provenance(host, actor);
+    details["kind"] = c.kind.clone().into();
+    details["path"] = c.path.clone().into();
+    details["bytes"] = c.bytes.into();
+    details["forced"] = forced.into();
+    details["overridden_reasons"] = if forced { c.live_reasons.clone().into() } else { serde_json::json!([]) };
+    details["archive"] = archive.clone().into();
+    details["result"] = "pending".into();
+    log_event(conn, "gc.remove", &actor.name, &format!("Removing {} {}", c.kind, c.path), Some(&details))?;
+    let id = conn.last_insert_rowid();
+    let res: Result<String> = match c.kind.as_str() {
+        "worktrees" => (|| {
+            let owner_repo = crate::state::owning_repo_for_worktree(&path).ok_or_else(|| anyhow::anyhow!("no owning repository"))?;
+            let o = Command::new("git").arg("-C").arg(&owner_repo).args(["worktree", "remove", "--force", "--force"]).arg(&path).output()?;
+            if !o.status.success() {
+                bail!("git worktree remove failed: {}", String::from_utf8_lossy(&o.stderr).trim());
+            }
+            conn.execute("DELETE FROM worktrees WHERE path = ?1", params![c.path])?;
+            Ok("removed".to_string())
+        })(),
+        "kache" => (|| {
+            let bin = ws.caches_dir.join("tools").join(std::env::consts::ARCH).join("kache");
+            let o = Command::new(&bin).args(["gc", "--max-age", &format!("{older_days}d"), "--json"]).env("KACHE_CACHE_DIR", &path).output()?;
+            if !o.status.success() {
+                bail!("kache gc failed: {}", String::from_utf8_lossy(&o.stderr).trim());
+            }
+            Ok(format!("evicted: {}", String::from_utf8_lossy(&o.stdout).trim()))
+        })(),
+        _ => std::fs::remove_dir_all(&path).map(|_| "removed".to_string()).map_err(Into::into),
+    };
+    details["result"] = match &res { Ok(r) => r.clone(), Err(e) => format!("failed: {e:#}") }.into();
+    conn.execute("UPDATE events SET details_json = ?1 WHERE id = ?2", params![details.to_string(), id])?;
+    res?;
+    Ok(Removal { kind: c.kind.clone(), path: c.path.clone(), bytes: c.bytes, archive, audit_event_id: id })
+}
+
+/// Audit rows, newest first, optionally for one host.
+pub fn audit(conn: &Connection, host: Option<&str>, limit: i64) -> Result<Vec<serde_json::Value>> {
+    let mut stmt = conn.prepare(
+        "SELECT id, details_json FROM events WHERE kind = 'gc.remove'
+          AND (?1 IS NULL OR json_extract(details_json, '$.host') = ?1) ORDER BY id DESC LIMIT ?2",
+    )?;
+    let rows = stmt.query_map(params![host, limit], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, Option<String>>(1)?)))?;
+    let mut out = Vec::new();
+    for row in rows {
+        let (id, raw) = row?;
+        let mut v: serde_json::Value = raw.and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
+        v["event_id"] = id.into();
+        out.push(v);
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -580,39 +1001,207 @@ mod tests {
         );
         assert!(cmd.contains("du -sh -- "), "cmd={cmd}");
     }
+    fn scratch_ws(github: bool) -> (tempfile::TempDir, Workspace, Connection) {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        std::fs::create_dir_all(repo.join("peerswarm.state/work")).unwrap();
+        let gh = if github { "\n[github]\nenabled = true\nrepo = \"o/r\"\n" } else { "" };
+        std::fs::write(
+            repo.join("peerswarm.toml"),
+            format!("[project]\nname = \"gc73\"\nmaster = \"agy\"\n\n[peers.agy]\ncli = \"agy\"\nvendor = \"google\"\nmodel = \"neon\"\n{gh}"),
+        )
+        .unwrap();
+        let ws = Workspace::load_from_root(repo).unwrap();
+        let conn = crate::db::open_workspace_db(&ws).unwrap();
+        (tmp, ws, conn)
+    }
+
+    fn fake(dir: &Path, name: &str, body: &str) -> String {
+        use std::os::unix::fs::PermissionsExt;
+        let p = dir.join(name);
+        std::fs::write(&p, format!("#!/bin/sh\n{body}\n")).unwrap();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        p.display().to_string()
+    }
+
+    fn quiet() -> Probes {
+        Probes { systemctl: "true".into(), docker: "true".into(), gh: "true".into() }
+    }
+
+    fn reasons(ctx: &LiveContext, ws: &Workspace, conn: &Connection, kind: &str, p: &Path) -> Vec<String> {
+        ctx.candidate(ws, conn, kind, p, None).live_reasons
+    }
+
+    fn git(dir: &Path, args: &[&str]) {
+        let ok = Command::new("git").arg("-C").arg(dir).args(["-c", "user.name=t", "-c", "user.email=t@t"]).args(args).status().unwrap();
+        assert!(ok.success(), "git {args:?}");
+    }
 
     #[test]
-    fn test_safety_block_reason_protects_subdirs_of_active_items_and_fail_closed_docker() {
-        let tmp = tempfile::TempDir::new().unwrap();
-        let wt = tmp.path().join("wt-active");
-        let nested_target = wt.join("target");
-        std::fs::create_dir_all(&nested_target).unwrap();
-        let active_canon = wt.canonicalize().unwrap();
+    fn test_db_references_make_paths_live_until_terminal() {
+        let (_t, ws, conn) = scratch_ws(false);
+        let dir = ws.caches_dir.join("builds/b1");
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        let canon = dir.canonicalize().unwrap();
+        let has = |ctx: &LiveContext, want: &str| reasons(ctx, &ws, &conn, "builds", &dir).iter().any(|r| r.contains(want));
+        let ctx = LiveContext::load(&ws, &conn, &quiet(), false).unwrap();
+        assert!(!has(&ctx, "referenced by"));
 
-        let reason = safety_block_reason(
-            &nested_target,
-            &DockerMountState::Mounts(Vec::new()),
-            &[active_canon],
-        );
-        assert!(
-            reason
-                .as_deref()
-                .map(|r| r.contains("overlaps active peerswarm work item"))
-                .unwrap_or(false),
-            "expected active-item overlap refusal for nested target, got: {reason:?}"
-        );
+        let ins_job = |status: &str, workdir: &str, command: &str| {
+            conn.execute(
+                "INSERT INTO jobs (name, unit_name, host, peer_id, workdir, locks_json, command, log_path, exit_file, status, started_at, last_checked_at)
+                 VALUES ('j', ?1, 'local', 'agy', ?2, '[]', ?3, 'l', 'e', ?4, 't', 't')",
+                params![format!("u-{}", uuid::Uuid::new_v4()), workdir, command, status],
+            )
+            .unwrap();
+            conn.last_insert_rowid()
+        };
+        // Job with workdir inside -> live; terminal -> not.
+        let j = ins_job("running", &canon.join("sub").display().to_string(), "sleep 1");
+        assert!(has(&LiveContext::load(&ws, &conn, &quiet(), false).unwrap(), &format!("active job #{j}")));
+        conn.execute("UPDATE jobs SET status = 'succeeded' WHERE id = ?1", params![j]).unwrap();
+        assert!(!has(&LiveContext::load(&ws, &conn, &quiet(), false).unwrap(), "referenced by"));
+        // Job whose workdir is an ancestor (repo root) does not reference the path; its command does.
+        let j2 = ins_job("running", "/", &format!("cargo build --target-dir {}/sub", canon.display()));
+        assert!(has(&LiveContext::load(&ws, &conn, &quiet(), false).unwrap(), &format!("active job #{j2}")));
+        conn.execute("UPDATE jobs SET status = 'failed' WHERE id = ?1", params![j2]).unwrap();
+        // A sibling sharing the prefix is not a reference.
+        let j3 = ins_job("running", "/", &format!("ls {}-other", canon.display()));
+        assert!(!has(&LiveContext::load(&ws, &conn, &quiet(), false).unwrap(), &format!("#{j3}")));
+        conn.execute("UPDATE jobs SET status = 'failed' WHERE id = ?1", params![j3]).unwrap();
 
-        let docker_reason = safety_block_reason(
-            &nested_target,
-            &DockerMountState::Unavailable("docker ps exited Some(1)".to_string()),
-            &[],
-        );
-        assert!(
-            docker_reason
-                .as_deref()
-                .map(|r| r.contains("docker mount check unavailable"))
-                .unwrap_or(false),
-            "expected fail-closed docker refusal, got: {docker_reason:?}"
-        );
+        // Held lease linked (fenced) to a finished job whose workdir is inside -> live.
+        let j4 = ins_job("succeeded", &canon.display().to_string(), "x");
+        conn.execute(
+            "INSERT INTO resource_tickets (resources_json, exclusive, is_gate, state, pid, pid_start_ticks, owner, command, fenced_job_id, created_at)
+             VALUES ('[\"build\"]', 0, 0, 'held', 1, 1, 'agy', 'x', ?1, 't')",
+            params![j4],
+        )
+        .unwrap();
+        let seq = conn.last_insert_rowid();
+        assert!(has(&LiveContext::load(&ws, &conn, &quiet(), false).unwrap(), &format!("active lease #{seq}")));
+        conn.execute("UPDATE resource_tickets SET state = 'released' WHERE seq = ?1", params![seq]).unwrap();
+
+        // Active item / running subagent with the path -> live.
+        conn.execute(
+            "INSERT INTO items (title, status, worktree_path, created_at, updated_at) VALUES ('i', 'open', ?1, 't', 't')",
+            params![canon.display().to_string()],
+        )
+        .unwrap();
+        let item = conn.last_insert_rowid();
+        assert!(has(&LiveContext::load(&ws, &conn, &quiet(), false).unwrap(), &format!("active item #{item}")));
+        conn.execute("UPDATE items SET status = 'done' WHERE id = ?1", params![item]).unwrap();
+        conn.execute(
+            "INSERT INTO subagents (id, peer_id, worktree_path, status, started_at, last_seen_at) VALUES ('sa1', 'agy', ?1, 'running', 't', 't')",
+            params![canon.display().to_string()],
+        )
+        .unwrap();
+        assert!(has(&LiveContext::load(&ws, &conn, &quiet(), false).unwrap(), "active subagent #sa1"));
+        conn.execute("UPDATE subagents SET status = 'ended'", []).unwrap();
+        assert!(!has(&LiveContext::load(&ws, &conn, &quiet(), false).unwrap(), "referenced by"));
+    }
+
+    #[test]
+    fn test_branch_task_unit_container_and_pr_rules() {
+        let (t, ws, conn) = scratch_ws(true);
+        let wt = ws.peers_dir.join("agy/tasks/feat");
+        std::fs::create_dir_all(&wt).unwrap();
+        git(&wt, &["init", "-q", "-b", "work/agy/feat"]);
+        git(&wt, &["commit", "-q", "--allow-empty", "-m", "c"]);
+        let canon = wt.canonicalize().unwrap();
+        let bin = t.path().join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let no_prs = fake(&bin, "gh-none", "echo '[{\"headRefName\":\"other\"}]'");
+        let probes = Probes { gh: no_prs, ..quiet() };
+        let get = |p: &Probes| reasons(&LiveContext::load(&ws, &conn, p, true).unwrap(), &ws, &conn, "worktrees", &wt);
+        let base = get(&probes);
+        assert!(base.iter().all(|r| r.contains("within 24 h")), "{base:?}");
+
+        // Branch referenced by an active merge and review.
+        conn.execute("INSERT INTO merges (branch, submitted_by, status, created_at, updated_at) VALUES ('work/agy/feat', 'agy', 'pending', 't', 't')", []).unwrap();
+        conn.execute("INSERT INTO reviews (author_peer, reviewer_peer, branch, status, created_at, updated_at) VALUES ('agy', 'agy', 'work/agy/feat', 'in_progress', 't', 't')", []).unwrap();
+        let r = get(&probes);
+        assert!(r.iter().any(|x| x.contains("active merge #")) && r.iter().any(|x| x.contains("active review #")), "{r:?}");
+        conn.execute("UPDATE merges SET status = 'merged'", []).unwrap();
+        conn.execute("UPDATE reviews SET status = 'approved'", []).unwrap();
+        // Lease naming the DB task slug.
+        conn.execute("INSERT INTO worktrees (path, peer_id, task_slug, branch, created_at) VALUES (?1, 'agy', 'feat-task', 'x', 't')", params![canon.display().to_string()]).unwrap();
+        conn.execute("INSERT INTO resource_tickets (resources_json, exclusive, is_gate, state, pid, pid_start_ticks, owner, command, task, created_at) VALUES ('[]', 0, 0, 'queued', 1, 1, 'agy', 'x', 'feat-task', 't')", []).unwrap();
+        assert!(get(&probes).iter().any(|x| x.contains("active lease #")));
+        conn.execute("UPDATE resource_tickets SET state = 'released'", []).unwrap();
+
+        // Open-PR head; gh failure fails closed.
+        let pr = Probes { gh: fake(&bin, "gh-pr", "echo '[{\"headRefName\":\"work/agy/feat\"}]'"), ..quiet() };
+        assert!(get(&pr).iter().any(|x| x == "head of an open PR (work/agy/feat)"));
+        let bad = Probes { gh: fake(&bin, "gh-bad", "echo offline >&2; exit 1"), ..quiet() };
+        assert!(get(&bad).iter().any(|x| x.starts_with("open-PR check failed (fail closed)")));
+
+        // Active user unit by WorkingDirectory; a prefix sibling does not count; failure fails closed.
+        let units = |wd: String| {
+            fake(&bin, "systemctl", &format!(
+                "case \"$2\" in list-units) echo 'peerswarm-x.service loaded active running x';; show) printf 'Id=peerswarm-x.service\\nExecStart={{ path=/bin/sh ; argv[]=/bin/sh -c true }}\\nWorkingDirectory={wd}\\n';; esac"))
+        };
+        let p = Probes { systemctl: units(format!("{}/src", canon.display())), ..probes.clone() };
+        assert!(get(&p).iter().any(|x| x == "active user unit peerswarm-x.service"));
+        let p = Probes { systemctl: units(format!("{}-2", canon.display())), ..probes.clone() };
+        assert!(!get(&p).iter().any(|x| x.contains("user unit")));
+        let p = Probes { systemctl: fake(&bin, "sc-bad", "exit 1"), ..probes.clone() };
+        assert!(get(&p).iter().any(|x| x.starts_with("systemd user-unit check failed (fail closed)")));
+
+        // Container mounts (running or stopped) of the path or a parent; docker failure fails closed.
+        let docker = |src: &Path| fake(&bin, "docker", &format!("case \"$1\" in ps) echo c1;; inspect) echo '{}';; esac", src.display()));
+        let p = Probes { docker: docker(&canon.join("src")), ..probes.clone() };
+        assert!(get(&p).iter().any(|x| x.starts_with("container mount ")));
+        let p = Probes { docker: docker(&ws.peers_dir), ..probes.clone() };
+        assert!(get(&p).iter().any(|x| x.starts_with("container mount ")));
+        let p = Probes { docker: fake(&bin, "dk-bad", "exit 1"), ..probes.clone() };
+        assert!(get(&p).iter().any(|x| x.starts_with("container check failed (fail closed)")));
+    }
+
+    #[test]
+    fn test_hard_protection_and_evidence_pins() {
+        let (_t, ws, conn) = scratch_ws(false);
+        for d in ["peers/agy/main/x", "rollout-backups/r", "caches/builds/pinned/a", "caches/builds/free", "caches/builds/compiler-cache"] {
+            std::fs::create_dir_all(ws.state_dir.join(d)).unwrap();
+        }
+        let exp = (chrono::Utc::now() + chrono::Duration::days(3)).format("%Y-%m-%d").to_string();
+        std::fs::write(ws.caches_dir.join("evidence-pins.json"),
+            format!("{{\"schema\":1,\"pins\":[{{\"path\":\"builds/pinned\",\"owner\":\"agy\",\"expires\":\"{exp}\",\"reason\":\"r\"}},
+                     {{\"path\":\"builds/free\",\"owner\":\"agy\",\"expires\":\"2020-01-01\",\"reason\":\"old\"}}]}}")).unwrap();
+        let pins = load_pins(&ws.caches_dir);
+        let hp = |rel: &str| hard_protected(&ws, &pins, &ws.state_dir.join(rel).canonicalize().unwrap());
+        assert!(hp("peers/agy/main").is_some() && hp("peers/agy/main/x").is_some() && hp("peers/agy").is_some());
+        assert!(hp("rollout-backups/r").is_some() && hp("caches/builds/pinned").is_some() && hp("caches/builds/pinned/a").is_some());
+        assert!(hp("caches/builds/compiler-cache").is_some() && hp("caches").is_some() && hp("work").is_some());
+        assert!(hp("caches/builds/free").is_none(), "expired pin past its grace must not protect");
+        assert!(hard_protected(&ws, &pins, Path::new("/tmp")).is_some());
+        // Malformed or escaping manifests protect everything under the cache root.
+        std::fs::write(ws.caches_dir.join("evidence-pins.json"), "{\"pins\":[{\"path\":\"../x\",\"expires\":\"2099-01-01\"}]}").unwrap();
+        let bad = load_pins(&ws.caches_dir);
+        assert!(bad.is_err());
+        assert!(hard_protected(&ws, &bad, &ws.caches_dir.join("builds/free").canonicalize().unwrap()).unwrap().contains("fail closed"));
+        // Plan marks the pinned path live; it can never be removed, even forced.
+        std::fs::write(ws.caches_dir.join("evidence-pins.json"), format!("{{\"schema\":1,\"pins\":[{{\"path\":\"builds/pinned\",\"owner\":\"a\",\"expires\":\"{exp}\",\"reason\":\"r\"}}]}}")).unwrap();
+        let ctx = LiveContext::load(&ws, &conn, &quiet(), false).unwrap();
+        let c = ctx.candidate(&ws, &conn, "builds", &ws.caches_dir.join("builds/pinned"), None);
+        assert!(c.live_reasons.iter().any(|r| r.starts_with("hard-protected: protects")));
+        let actor = Actor::new(&ws, "agy", None).unwrap();
+        let err = remove_candidate(&ws, &conn, "h", &c, &actor, true, &ctx.pins, 1).unwrap_err();
+        assert!(format!("{err:#}").contains("hard-protected"));
+        assert!(ws.caches_dir.join("builds/pinned/a").is_dir());
+    }
+
+    #[test]
+    fn test_actor_kinds_and_host_validation() {
+        let (_t, ws, _conn) = scratch_ws(false);
+        assert!(Actor::new(&ws, "agy", None).is_ok());
+        assert!(Actor::new(&ws, "operator-ui", Some("sha256-ab12".into())).is_ok());
+        assert!(Actor::new(&ws, "mallory", None).is_err());
+        assert!(Actor::new(&ws, "operator-ui", Some("tok en".into())).is_err());
+        assert_eq!(parse_kinds(&["builds,tmp".into(), "tmp".into()]).unwrap(), vec!["builds", "tmp"]);
+        assert!(parse_kinds(&["trash".into()]).is_err());
+        assert!(check_host(&ws, Some("not-this-host.example")).is_err());
+        assert!(check_host(&ws, None).is_ok() && check_host(&ws, Some("local")).is_ok());
+        assert!(mentions("a /x/y b", "/x/y") && mentions("/x/y/z", "/x/y") && !mentions("/x/y-2", "/x/y") && !mentions("/x/yz", "/x/y"));
     }
 }

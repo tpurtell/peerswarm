@@ -2606,8 +2606,9 @@ pub fn run(cli: Cli) -> Result<i32> {
                         }
                     }
                 }
-                WorktreeCmd::Remove { target, force } => {
-                    let removed = state::remove_worktree(&ws, &conn, &target, force)?;
+                WorktreeCmd::Remove { target, force, actor, session } => {
+                    let actor = gc::Actor::new(&ws, &resolve_peer_arg(actor).map_err(|_| anyhow::anyhow!("missing --actor (or set PEERSWARM_PEER)"))?, session)?;
+                    let removed = gc::remove_worktree(&ws, &conn, &target, force, &actor, &gc::Probes::default())?;
                     if json_mode {
                         println!("{}", serde_json::json!({"removed": removed}));
                     } else {
@@ -2945,56 +2946,63 @@ pub fn run(cli: Cli) -> Result<i32> {
             unreachable!("worker-compat is handled before Workspace::discover")
         }
 
-        Commands::Gc {
-            apply,
-            targets,
-            merged_worktrees,
-            stale_builds_days,
-            remotes,
-        } => {
-            let any_flag = targets || merged_worktrees || stale_builds_days.is_some() || remotes;
-            let gc_opts = gc::GcOptions {
-                apply,
-                clean_targets: if any_flag { targets } else { true },
-                clean_merged_worktrees: if any_flag { merged_worktrees } else { true },
-                stale_builds_days,
-                include_remotes: remotes,
-            };
-            // Review #167 (I1): Refuse destructive `--apply` BEFORE opening or creating `peerswarm.db`.
-            gc::check_apply_refusal(&gc_opts)?;
+        Commands::Gc { cmd: Some(GcCmd::Audit { host, limit }), .. } => {
             let conn = db::open_workspace_db(&ws)?;
-            let rep = gc::run_gc(&ws, &conn, &gc_opts)?;
+            let rows = gc::audit(&conn, host.as_deref(), limit)?;
             if json_mode {
-                println!("{}", serde_json::to_string_pretty(&rep)?);
+                println!("{}", serde_json::to_string_pretty(&rows)?);
             } else {
-                println!(
-                    "=== PeerSwarm GC ({}) ===",
-                    if rep.dry_run { "DRY-RUN" } else { "APPLIED" }
-                );
-                for a in &rep.actions {
-                    let status = if let Some(reason) = &a.skipped_reason {
-                        format!("SKIP ({reason})")
-                    } else if a.applied {
-                        "DELETED".to_string()
-                    } else {
-                        "CANDIDATE (dry-run only; --apply disabled)".to_string()
-                    };
-                    println!(
-                        "  [{status}] {:>10}  {} ({})",
-                        gc::human_bytes(a.bytes),
-                        a.target,
-                        a.kind
-                    );
+                for r in &rows {
+                    println!("#{} {} {} {} {} forced={} {}", r["event_id"], r["time"].as_str().unwrap_or("-"), r["actor"].as_str().unwrap_or("-"),
+                        r["kind"].as_str().unwrap_or("-"), r["path"].as_str().unwrap_or("-"), r["forced"], r["result"].as_str().unwrap_or("-"));
                 }
-                println!(
-                    "Total listed candidates: {} | Reclaimed: {} (preview checks do not prove deletion safety)",
-                    gc::human_bytes(rep.total_reclaimable_bytes),
-                    gc::human_bytes(rep.total_reclaimed_bytes)
-                );
-                if rep.dry_run {
-                    println!(
-                        "Dry-run preview only: destructive `peerswarm gc --apply` is disabled pending the tracked-GC redesign (Item #57)."
-                    );
+            }
+            Ok(0)
+        }
+
+        Commands::Gc { cmd: None, plan: _, apply, kinds, older_than_days, actor, session, host, out } => {
+            let host = gc::check_host(&ws, host.as_deref())?;
+            let kinds = gc::parse_kinds(&kinds)?;
+            let probes = gc::Probes::default();
+            let value = if apply {
+                let actor = actor.ok_or_else(|| anyhow::anyhow!("gc --apply needs --actor <peer|operator|operator-ui>"))?;
+                let actor = gc::Actor::new(&ws, &actor, session)?;
+                let conn = db::open_workspace_db(&ws)?;
+                serde_json::to_value(gc::apply(&ws, &conn, &host, &kinds, older_than_days, &actor, &probes)?)?
+            } else {
+                let kinds = if kinds.is_empty() { gc::KINDS.to_vec() } else { kinds };
+                let conn = db::open_workspace_db(&ws)?;
+                serde_json::to_value(gc::plan(&ws, &conn, &host, &kinds, older_than_days, &probes)?)?
+            };
+            let text = serde_json::to_string_pretty(&value)?;
+            if let Some(out) = out {
+                if let Some(dir) = out.parent().filter(|d| !d.as_os_str().is_empty()) {
+                    std::fs::create_dir_all(dir)?;
+                }
+                let tmp = out.with_extension("json.tmp");
+                std::fs::write(&tmp, &text)?;
+                std::fs::rename(&tmp, &out)?;
+            }
+            if json_mode {
+                println!("{text}");
+            } else if apply {
+                println!("Removed {} | skipped {} live | failed {}", value["removed"].as_array().map_or(0, Vec::len),
+                    value["skipped"].as_array().map_or(0, Vec::len), value["failed"].as_array().map_or(0, Vec::len));
+                for r in value["removed"].as_array().into_iter().flatten() {
+                    println!("  [REMOVED] {:>10}  {}", gc::human_bytes(r["bytes"].as_u64().unwrap_or(0)), r["path"].as_str().unwrap_or(""));
+                }
+                for f in value["failed"].as_array().into_iter().flatten() {
+                    println!("  [FAILED] {}: {}", f["path"].as_str().unwrap_or(""), f["error"].as_str().unwrap_or(""));
+                }
+            } else {
+                for (kind, cands) in value["categories"].as_object().into_iter().flatten() {
+                    println!("== {kind}");
+                    for c in cands.as_array().into_iter().flatten() {
+                        let reasons: Vec<&str> = c["live_reasons"].as_array().into_iter().flatten().filter_map(|r| r.as_str()).collect();
+                        let status = if reasons.is_empty() { "candidate".to_string() } else { format!("LIVE: {}", reasons.join("; ")) };
+                        println!("  {:>10}  {}d  {}  [{status}]", gc::human_bytes(c["bytes"].as_u64().unwrap_or(0)),
+                            c["age"].as_u64().unwrap_or(0) / 86400, c["path"].as_str().unwrap_or(""));
+                    }
                 }
             }
             Ok(0)

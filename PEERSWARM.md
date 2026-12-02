@@ -142,8 +142,8 @@ peerswarm job run --name v8-gate --peer agy --host maxq --locks maxq-build --syn
 peerswarm worker-compat
 peerswarm worker-compat --verify-protocol 1 --require-feature remote_unit_v1 --require-feature worker_startup_verify_v1 --verify-line
 
-# Safely clean up worktree after merge (recursively checks submodules, stashes, local commits, mounts, active jobs/tickets, and same-UID PIDs)
-peerswarm worktree remove k8-fuse
+# Clean up a worktree after merge: refuses a live worktree and names why; archives unpushed work; writes an audit row
+peerswarm worktree remove k8-fuse --actor "$PEERSWARM_PEER"
 ```
 
 ### Worker Compatibility Policy & Safe v1 Rollout Order
@@ -299,10 +299,12 @@ All build caches, task worktrees, and artifacts belong inside `peerswarm.state/`
 
 ```bash
 peerswarm disk --remotes
-peerswarm gc --targets --merged-worktrees          # list-only dry-run candidate preview
+peerswarm --json gc --plan [--kinds worktrees,task-caches,builds,tmp,kache] [--older-than-days 7] [--out FILE]
+peerswarm gc --apply --kinds builds,tmp --older-than-days 7 --actor "$PEERSWARM_PEER"
+peerswarm --json gc audit [--host H] [--limit N]
 ```
 
-> **Safe-stop (Item #57):** Destructive `peerswarm gc --apply` (local and remote targets, merged worktrees, and stale builds) is currently **disabled** pending the fail-closed tracked-GC redesign. `peerswarm gc` operates strictly in list-only preview mode, does not execute SSH on `--remotes`, and its preview checks do not prove a directory is safe to delete.
+GC and `worktree remove` share one working-set checker (#73). A path is **live**, and never removed by `gc`, if an active item, merge, review, job, lease or subagent references it or its branch; an active `systemctl --user` service names it; a process has its cwd or an open file under it; a container or mount covers it; its branch heads an open PR; or anything in it changed in the last 24 h. Liveness never comes from names. Hard-protected paths (`peers/*/main`, `rollout-backups/`, `secrets/`, evidence pins in `caches/evidence-pins.json`, the checkout, the DB and settings) are refused even with `worktree remove --force`. Unpushed worktree work is archived (bundle + patch) under `work/data/gc-archive/` before removal, and every removal writes a `gc.remove` audit row (actor, session, pid, ppid, argv, cwd, binary revision, host, path, bytes, time, forced, overridden reasons). This release is local-only: `--host` refuses other hosts.
 
 ## 9. Google Colab Overflow Compute Lane (`--lane colab`)
 

@@ -1148,271 +1148,251 @@ fn test_resource_scheduler_fifo_counting_backfill_nesting_preflight_and_signals(
     assert_eq!(overrun.code(), Some(124));
 }
 
+/// Set every mtime under `path` (symlinks themselves included) to `days` ago.
+fn age_tree(path: &Path, days: u64) {
+    use std::os::unix::ffi::OsStrExt;
+    let t = (std::time::SystemTime::now() - Duration::from_secs(days * 86400))
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as libc::time_t;
+    let ts = [libc::timespec { tv_sec: t, tv_nsec: 0 }, libc::timespec { tv_sec: t, tv_nsec: 0 }];
+    let mut stack = vec![path.to_path_buf()];
+    while let Some(p) = stack.pop() {
+        if std::fs::symlink_metadata(&p).unwrap().is_dir() {
+            stack.extend(std::fs::read_dir(&p).unwrap().map(|e| e.unwrap().path()));
+        }
+        let c = std::ffi::CString::new(p.as_os_str().as_bytes()).unwrap();
+        assert_eq!(unsafe { libc::utimensat(libc::AT_FDCWD, c.as_ptr(), ts.as_ptr(), libc::AT_SYMLINK_NOFOLLOW) }, 0);
+    }
+}
+
+fn quiet_probes() -> gc::Probes {
+    gc::Probes { systemctl: "true".into(), docker: "true".into(), gh: "true".into() }
+}
+
+fn remove_wt(ws: &Workspace, conn: &rusqlite::Connection, target: &str, force: bool) -> anyhow::Result<String> {
+    gc::remove_worktree(ws, conn, target, force, &gc::Actor::new(ws, "claude", None).unwrap(), &quiet_probes())
+}
+
+fn write_exec(path: &Path, body: &str) {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(path, format!("#!/bin/sh\n{body}\n")).unwrap();
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+/// #73: `gc --plan/--apply/audit` and `worktree remove` through the CLI, on a scratch root with
+/// fake systemctl/docker/gh/kache. Every liveness rule keeps its path; the rest is archived
+/// (worktrees) and removed with one audit row each.
 #[test]
-fn test_worktree_lifecycle_and_safe_gc() {
-    let (_tmp, root) = setup_temp_repo();
+fn test_gc73_plan_apply_audit_and_worktree_remove() {
+    let (tmp, root) = setup_temp_repo();
     let ws = Workspace::discover(Some(&root)).unwrap();
     state::init_workspace(&ws, false).unwrap();
     let conn = open_workspace_db(&ws).unwrap();
-
-    // Create a task worktree (inherits dev commit, so it is clean & already merged into dev)
-    let wt = state::create_task_worktree(&ws, &conn, "codex", "cleanup-test", None, None, None, false).unwrap();
-    let wt_path = PathBuf::from(&wt.path);
-    assert!(wt_path.is_dir());
-
-    // Create a fake Rust target dir inside caches/builds/foo/target
-    let fake_target = ws.caches_dir.join("builds/foo/target");
-    std::fs::create_dir_all(fake_target.join("debug")).unwrap();
-    std::fs::write(fake_target.join("CACHEDIR.TAG"), "Signature: 8a477f597d28d172789f06886806bc55\n").unwrap();
-    std::fs::write(fake_target.join("debug/blob.bin"), vec![0u8; 4096]).unwrap();
-
-    // Direct library refusal check: EVERY `--apply` form refuses BEFORE deleting, Docker, or SSH,
-    // and NEVER advises `worktree remove` (Review #167 B1).
-    for opts in [
-        gc::GcOptions {
-            apply: true,
-            clean_targets: true,
-            clean_merged_worktrees: false,
-            stale_builds_days: None,
-            include_remotes: false,
-        },
-        gc::GcOptions {
-            apply: true,
-            clean_targets: true,
-            clean_merged_worktrees: false,
-            stale_builds_days: None,
-            include_remotes: true,
-        },
-        gc::GcOptions {
-            apply: true,
-            clean_targets: false,
-            clean_merged_worktrees: false,
-            stale_builds_days: None,
-            include_remotes: true,
-        },
-        gc::GcOptions {
-            apply: true,
-            clean_targets: false,
-            clean_merged_worktrees: true,
-            stale_builds_days: None,
-            include_remotes: false,
-        },
-        gc::GcOptions {
-            apply: true,
-            clean_targets: false,
-            clean_merged_worktrees: false,
-            stale_builds_days: Some(0),
-            include_remotes: false,
-        },
-        gc::GcOptions {
-            apply: true,
-            clean_targets: false,
-            clean_merged_worktrees: false,
-            stale_builds_days: None,
-            include_remotes: false,
-        },
-    ] {
-        let err = gc::run_gc(&ws, &conn, &opts)
-            .expect_err("gc --apply must fail closed under Item #57 safe-stop");
-        let msg = format!("{err:#}");
-        assert!(
-            msg.contains("disabled")
-                && msg.contains("tracked-GC redesign")
-                && !msg.contains("worktree remove"),
-            "unexpected safe-stop error message (B1 forbids recommending worktree remove): {msg}"
-        );
-    }
-    assert!(fake_target.exists(), "safe-stop must leave target intact");
-    assert!(wt_path.exists(), "safe-stop must leave worktree intact");
-    assert!(ws.peer_main_worktree("agy").is_dir());
-    assert!(ws.peer_main_worktree("claude").is_dir());
-    assert!(ws.peer_main_worktree("codex").is_dir());
-
-    // Review #167 (I4): Put recording fake `ssh` AND fake `docker` FIRST on PATH so CLI tests
-    // never touch real Docker or SSH and prove zero calls occur before refusal!
-    let sentinel_dir = tempfile::TempDir::new().unwrap();
-    let ssh_marker = sentinel_dir.path().join("ssh-calls.log");
-    let docker_marker = sentinel_dir.path().join("docker-calls.log");
-    let fake_ssh = sentinel_dir.path().join("ssh");
-    let fake_docker = sentinel_dir.path().join("docker");
-    std::fs::write(
-        &fake_ssh,
-        format!(
-            "#!/bin/sh\necho \"$*\" >> '{}'\nexit 99\n",
-            ssh_marker.display()
-        ),
+    let git = |dir: &Path, args: &[&str]| {
+        let o = Command::new("git").arg("-C").arg(dir).args(args).output().unwrap();
+        assert!(o.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&o.stderr));
+        String::from_utf8_lossy(&o.stdout).trim().to_string()
+    };
+    let mk = |peer: &str, task: &str| {
+        let rec = state::create_task_worktree(&ws, &conn, peer, task, None, None, None, false).unwrap();
+        (PathBuf::from(&rec.path).canonicalize().unwrap(), rec.branch)
+    };
+    // Worktrees: one stale with unpushed work (archived then removed) and one per liveness rule.
+    let (wt_old, _) = mk("codex", "old-work");
+    std::fs::write(wt_old.join("committed.txt"), "local commit\n").unwrap();
+    git(&wt_old, &["add", "committed.txt"]);
+    git(&wt_old, &["commit", "-q", "-m", "unpushed work"]);
+    let old_head = git(&wt_old, &["rev-parse", "HEAD"]);
+    std::fs::write(wt_old.join("README.md"), "# Demo\nedited\n").unwrap();
+    std::fs::write(wt_old.join("untracked-notes.txt"), "keep me\n").unwrap();
+    std::fs::create_dir_all(wt_old.join("target/debug")).unwrap();
+    std::fs::write(wt_old.join("target/debug/blob"), vec![0u8; 8192]).unwrap();
+    std::fs::write(wt_old.join(".gitignore"), "target/\npeerswarm.state/\n").unwrap();
+    let (wt_fresh, _) = mk("codex", "fresh");
+    let (wt_unit, _) = mk("claude", "unit-ref");
+    let (wt_pr, pr_branch) = mk("claude", "pr-head");
+    let (wt_item, item_branch) = mk("agy", "item-ref");
+    conn.execute(
+        "INSERT INTO items (title, status, branch, created_at, updated_at) VALUES ('t', 'in_progress', ?1, 't', 't')",
+        rusqlite::params![item_branch],
     )
     .unwrap();
-    std::fs::write(
-        &fake_docker,
-        format!(
-            "#!/bin/sh\necho \"$*\" >> '{}'\nexit 0\n",
-            docker_marker.display()
-        ),
-    )
-    .unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&fake_ssh, std::fs::Permissions::from_mode(0o755)).unwrap();
-        std::fs::set_permissions(&fake_docker, std::fs::Permissions::from_mode(0o755)).unwrap();
+    // Builds, task caches, tmp and kache.
+    let c = &ws.caches_dir;
+    for d in ["builds/old-build/target", "builds/pinned", "builds/mounted", "builds/open-file", "old-task-cache/t", "sccache/x", "jit/y"] {
+        std::fs::create_dir_all(c.join(d)).unwrap();
     }
-    let sentinel_path = format!(
-        "{}:{}",
-        sentinel_dir.path().display(),
-        std::env::var("PATH").unwrap_or_default()
-    );
-    // Append a configured remote host with watch_paths to peerswarm.toml
+    std::fs::write(c.join("builds/open-file/held.log"), "x").unwrap();
+    let exp = (chrono::Utc::now() + chrono::Duration::days(5)).format("%Y-%m-%d").to_string();
+    std::fs::write(c.join("evidence-pins.json"),
+        format!("{{\"schema\":1,\"pins\":[{{\"path\":\"builds/pinned\",\"owner\":\"codex\",\"expires\":\"{exp}\",\"reason\":\"gate evidence\"}}]}}")).unwrap();
+    let scratch = ws.work_dir.join("scratch");
+    for d in ["old-scratch/a", "busy-scratch"] {
+        std::fs::create_dir_all(scratch.join(d)).unwrap();
+    }
+    let arch = std::env::consts::ARCH;
+    std::fs::create_dir_all(c.join("kache").join(arch)).unwrap();
+    let kache_log = tmp.path().join("kache-calls.log");
+    write_exec(&c.join("tools").join(arch).join("kache"), &format!(
+        "case \"$1\" in list) echo '{{\"entries\":[{{\"size\":1234,\"last_accessed\":\"2026-01-01 00:00:00\"}},{{\"size\":99,\"last_accessed\":\"2999-01-01 00:00:00\"}}]}}';;\n\
+         gc) echo \"$* KACHE_CACHE_DIR=$KACHE_CACHE_DIR\" >> '{}'; echo '{{\"entries_evicted\":1}}';; esac", kache_log.display()));
+    for p in [&wt_old, &wt_unit, &wt_pr, &wt_item, &ws.caches_dir, &scratch] {
+        age_tree(p, 10);
+    }
+    // Fakes: systemd unit using wt_unit, container mounting builds/mounted, open PR on pr-head.
+    let bin = tmp.path().join("fakebin");
+    write_exec(&bin.join("systemctl"), &format!(
+        "case \"$2\" in list-units) echo 'peerswarm-job-1.service loaded active running j';;\n\
+         show) printf 'Id=peerswarm-job-1.service\\nExecStart={{ path=/bin/sh ; argv[]=/bin/sh -c make }}\\nWorkingDirectory={}\\n';; esac", wt_unit.display()));
+    write_exec(&bin.join("docker"), &format!(
+        "case \"$1\" in ps) echo c1;; inspect) echo '{}';; esac", c.join("builds/mounted").canonicalize().unwrap().display()));
+    write_exec(&bin.join("gh"), &format!("echo '[{{\"headRefName\":\"{pr_branch}\"}}]'"));
     let toml_path = root.join("peerswarm.toml");
-    let mut toml_txt = std::fs::read_to_string(&toml_path).unwrap();
-    toml_txt.push_str(
-        "\n[[remote_hosts]]\nhost = \"maxq\"\nrole = \"worker\"\nwatch_paths = [\"~/.cache/cuteafd/builds\", \"~/Developer/cuteafd/peerswarm.state\"]\n",
-    );
-    std::fs::write(&toml_path, toml_txt).unwrap();
+    let toml = std::fs::read_to_string(&toml_path).unwrap().replace("[github]\nenabled = false", "[github]\nenabled = true\nrepo = \"o/r\"");
+    std::fs::write(&toml_path, toml).unwrap();
+    // Live processes: cwd inside busy-scratch, and an open file inside builds/open-file.
+    let spawn = |cwd: &Path, script: &str| {
+        std::process::Command::new("sh").args(["-c", script]).current_dir(cwd)
+            .stdin(std::process::Stdio::piped()).spawn().unwrap()
+    };
+    let mut busy = spawn(&scratch.join("busy-scratch"), "read x");
+    let mut holder = spawn(tmp.path(), &format!("exec 3<'{}'; read x", c.join("builds/open-file/held.log").display()));
+    std::thread::sleep(Duration::from_millis(300));
 
-    let bin = bin_path();
-
-    // Test EVERY CLI `--apply` form: bare, `--targets`, `--merged-worktrees`, `--stale-builds-days`,
-    // `--remotes` alone, and `--targets --remotes` — ALL must refuse BEFORE Docker or SSH!
-    for gc_args in [
-        vec!["gc", "--apply"],
-        vec!["gc", "--targets", "--apply"],
-        vec!["gc", "--merged-worktrees", "--apply"],
-        vec!["gc", "--stale-builds-days", "0", "--apply"],
-        vec!["gc", "--remotes", "--apply"],
-        vec!["gc", "--targets", "--remotes", "--apply"],
-    ] {
-        let _ = std::fs::remove_file(&ssh_marker);
-        let _ = std::fs::remove_file(&docker_marker);
-        let cli_apply = Command::new(&bin)
-            .env("PATH", &sentinel_path)
+    let path_env = format!("{}:/usr/bin:/bin", bin.display());
+    let run = |args: &[&str]| {
+        Command::new(bin_path())
+            .env("PATH", &path_env)
             .env("PEERSWARM_STATE_DIR", &ws.state_dir)
             .env_remove("PEERSWARM_ROOT")
             .env_remove("PEERSWARM_HOST_ROLE")
+            .env_remove("PEERSWARM_PEER")
             .arg("--root")
             .arg(&root)
-            .args(&gc_args)
+            .args(args)
             .output()
-            .unwrap();
-        assert!(
-            !cli_apply.status.success(),
-            "CLI {:?} must exit non-zero under safe-stop",
-            gc_args
-        );
-        let stderr = String::from_utf8_lossy(&cli_apply.stderr);
-        assert!(
-            stderr.contains("tracked-GC redesign")
-                && stderr.contains("no Docker or SSH commands were executed")
-                && !stderr.contains("worktree remove"),
-            "CLI {:?} unexpected safe-stop stderr: {stderr}",
-            gc_args
-        );
-        assert!(
-            !ssh_marker.exists(),
-            "CLI {:?} MUST refuse BEFORE invoking ssh!",
-            gc_args
-        );
-        assert!(
-            !docker_marker.exists(),
-            "CLI {:?} MUST refuse BEFORE invoking docker!",
-            gc_args
-        );
+            .unwrap()
+    };
+    let json = |o: &std::process::Output| -> serde_json::Value {
+        assert!(o.status.success(), "stderr: {}", String::from_utf8_lossy(&o.stderr));
+        serde_json::from_slice(&o.stdout).unwrap()
+    };
+
+    // --- plan (read-only), also written to --out ---
+    let out_file = ws.data_dir.join("host-gc/local-plan.json");
+    let plan = json(&run(&["--json", "gc", "--plan", "--older-than-days", "3", "--out", out_file.to_str().unwrap()]));
+    let saved: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&out_file).unwrap()).unwrap();
+    assert_eq!(saved["categories"], plan["categories"]);
+    let cat = |k: &str| plan["categories"][k].as_array().unwrap().clone();
+    let find = |k: &str, p: &Path| -> serde_json::Value {
+        let want = p.canonicalize().unwrap().display().to_string();
+        cat(k).into_iter().find(|c| c["path"] == want.as_str()).unwrap_or_else(|| panic!("{want} missing from {k}: {:#}", plan))
+    };
+    let has_reason = |c: &serde_json::Value, want: &str| c["live_reasons"].as_array().unwrap().iter().any(|r| r.as_str().unwrap().contains(want));
+    let old = find("worktrees", &wt_old);
+    assert_eq!(old["live"], false, "{old:#}");
+    assert_eq!(old["owner"], "codex/old-work");
+    assert!(old["bytes"].as_u64().unwrap() >= 8192 && old["age"].as_u64().unwrap() >= 9 * 86400);
+    assert!(cat("worktrees").iter().all(|c| c["path"] != wt_fresh.display().to_string().as_str()), "younger than --older-than-days is not a candidate");
+    assert!(has_reason(&find("worktrees", &wt_unit), "active user unit peerswarm-job-1.service"));
+    assert!(has_reason(&find("worktrees", &wt_pr), "head of an open PR"));
+    assert!(has_reason(&find("worktrees", &wt_item), "referenced by active item #"));
+    assert_eq!(find("builds", &c.join("builds/old-build"))["live"], false);
+    assert!(has_reason(&find("builds", &c.join("builds/pinned")), "hard-protected"));
+    assert!(has_reason(&find("builds", &c.join("builds/mounted")), "container mount"));
+    assert!(has_reason(&find("builds", &c.join("builds/open-file")), "in use by process"));
+    assert_eq!(find("task-caches", &c.join("old-task-cache"))["live"], false);
+    assert!(cat("task-caches").iter().all(|x| !x["path"].as_str().unwrap().ends_with("/sccache") && !x["path"].as_str().unwrap().ends_with("/jit")));
+    assert!(has_reason(&find("tmp", &scratch.join("busy-scratch")), "in use by process"));
+    assert_eq!(cat("kache").len(), 1);
+    assert_eq!(cat("kache")[0]["bytes"], 1234);
+    assert!(wt_old.join("target/debug/blob").is_file() && !kache_log.exists(), "plan must not change anything");
+
+    // --- refusals ---
+    for (args, want) in [
+        (vec!["gc", "--apply", "--kinds", "tmp"], "needs --actor"),
+        (vec!["gc", "--apply", "--kinds", "tmp", "--actor", "mallory"], "unknown --actor"),
+        (vec!["gc", "--apply", "--actor", "codex"], "needs --kinds"),
+        (vec!["gc", "--apply", "--kinds", "tmp", "--actor", "codex", "--older-than-days", "0"], "at least 1"),
+        (vec!["gc", "--apply", "--kinds", "tmp", "--actor", "codex", "--host", "elsewhere.example"], "only this host"),
+        (vec!["gc", "--apply", "--kinds", "trash", "--actor", "codex"], "unknown gc kind"),
+    ] {
+        let o = run(&args);
+        assert!(!o.status.success() && String::from_utf8_lossy(&o.stderr).contains(want), "{args:?}: {}", String::from_utf8_lossy(&o.stderr));
     }
-    assert!(fake_target.exists(), "local target must remain untouched");
-    assert!(wt_path.exists(), "merged worktree must remain untouched");
+    assert!(scratch.join("old-scratch").is_dir());
 
-    // Review #167 (I1): Refusal MUST happen BEFORE opening or creating `peerswarm.db`!
-    let (_fresh_tmp, fresh_root) = setup_temp_repo();
-    let fresh_db = fresh_root.join("peerswarm.state/work/peerswarm.db");
-    assert!(!fresh_db.exists());
-    let _ = std::fs::remove_file(&ssh_marker);
-    let _ = std::fs::remove_file(&docker_marker);
-    let fresh_apply = Command::new(&bin)
-        .env("PATH", &sentinel_path)
-        .env_remove("PEERSWARM_ROOT")
-        .env_remove("PEERSWARM_STATE_DIR")
-        .env_remove("PEERSWARM_HOST_ROLE")
-        .args(["--root", fresh_root.to_str().unwrap(), "gc", "--apply"])
-        .output()
-        .unwrap();
-    assert!(!fresh_apply.status.success());
-    assert!(
-        !fresh_db.exists(),
-        "I1: `gc --apply` MUST refuse BEFORE creating peerswarm.db!"
-    );
-    assert!(!ssh_marker.exists() && !docker_marker.exists());
+    // --- apply ---
+    let mut want: Vec<String> = [wt_old.clone(), c.join("builds/old-build").canonicalize().unwrap(), c.join("old-task-cache").canonicalize().unwrap(),
+        scratch.join("old-scratch").canonicalize().unwrap(), c.join("kache").join(arch)].iter().map(|p| p.display().to_string()).collect();
+    want.sort();
+    let rep = json(&run(&["--json", "gc", "--apply", "--kinds", "worktrees,task-caches,builds,tmp,kache", "--older-than-days", "3",
+        "--actor", "operator-ui", "--session", "sha256-5e55"]));
+    let mut removed: Vec<String> = rep["removed"].as_array().unwrap().iter().map(|r| r["path"].as_str().unwrap().to_string()).collect();
+    removed.sort();
+    assert_eq!(removed, want, "{rep:#}");
+    assert!(rep["failed"].as_array().unwrap().is_empty(), "{rep:#}");
+    for p in [&wt_unit, &wt_pr, &wt_item, &wt_fresh, &c.join("builds/pinned"), &c.join("builds/mounted"), &c.join("builds/open-file"),
+              &scratch.join("busy-scratch"), &c.join("sccache"), &ws.peer_main_worktree("codex")] {
+        assert!(p.is_dir(), "live or protected path removed: {}", p.display());
+    }
+    assert!(!wt_old.exists() && !c.join("builds/old-build").exists() && !c.join("old-task-cache").exists());
+    assert_eq!(std::fs::read_to_string(&kache_log).unwrap().trim(),
+        format!("gc --max-age 3d --json KACHE_CACHE_DIR={}", c.join("kache").join(arch).display()));
+    // Archive of the removed worktree: bundle holds the unpushed commit, patch the edits and untracked file.
+    let wt_rm = rep["removed"].as_array().unwrap().iter().find(|r| r["kind"] == "worktrees").unwrap();
+    let archive: Vec<PathBuf> = wt_rm["archive"].as_array().unwrap().iter().map(|a| PathBuf::from(a.as_str().unwrap())).collect();
+    assert!(archive.iter().all(|a| a.starts_with(ws.data_dir.join("gc-archive"))));
+    let bundle = archive.iter().find(|a| a.extension().unwrap() == "bundle").unwrap();
+    let heads = git(&root, &["bundle", "list-heads", bundle.to_str().unwrap()]);
+    assert!(heads.contains(&old_head), "{heads}");
+    let patch = std::fs::read_to_string(archive.iter().find(|a| a.extension().unwrap() == "patch").unwrap()).unwrap();
+    assert!(patch.contains("untracked-notes.txt") && patch.contains("+edited") && !patch.contains("target/debug/blob"), "{patch}");
 
-    // Review #167 (I2 + I3): Bare dry-run preview uses `GIT_OPTIONAL_LOCKS=0` (never rewrites
-    // `.git/index`), uses fake docker on PATH, lists candidates with updated wording (never
-    // `WOULD DELETE`), and leaves all files untouched.
-    let index_path = root.join(".git/index");
-    let index_before = std::fs::read(&index_path).unwrap();
-    let index_mtime_before = std::fs::metadata(&index_path).unwrap().modified().unwrap();
-    let _ = std::fs::remove_file(&ssh_marker);
-    let _ = std::fs::remove_file(&docker_marker);
-    let cli_dry_local = Command::new(&bin)
-        .env("PATH", &sentinel_path)
-        .env("PEERSWARM_STATE_DIR", &ws.state_dir)
-        .env_remove("PEERSWARM_ROOT")
-        .env_remove("PEERSWARM_HOST_ROLE")
-        .args(["--root", root.to_str().unwrap(), "gc", "--targets", "--merged-worktrees"])
-        .output()
-        .unwrap();
-    assert!(
-        cli_dry_local.status.success(),
-        "CLI dry-run `gc` should succeed: {}",
-        String::from_utf8_lossy(&cli_dry_local.stderr)
-    );
-    let dry_local_out = String::from_utf8_lossy(&cli_dry_local.stdout);
-    assert!(
-        dry_local_out.contains("CANDIDATE (dry-run only; --apply disabled)")
-            && dry_local_out.contains("rust_target")
-            && dry_local_out.contains("merged_worktree")
-            && !dry_local_out.contains("WOULD DELETE")
-            && !dry_local_out.contains("Re-run with `--apply`"),
-        "I3: dry-run output must use updated candidate wording and never prompt --apply:\n{dry_local_out}"
-    );
-    assert_eq!(
-        std::fs::read(&index_path).unwrap(),
-        index_before,
-        "I2: dry-run GC must not rewrite .git/index"
-    );
-    assert_eq!(
-        std::fs::metadata(&index_path).unwrap().modified().unwrap(),
-        index_mtime_before,
-        "I2: dry-run GC must not touch .git/index mtime"
-    );
-    assert!(!ssh_marker.exists(), "local dry-run must not invoke ssh");
-    assert!(fake_target.exists() && wt_path.exists());
+    // --- audit ---
+    let audit = json(&run(&["--json", "gc", "audit", "--limit", "20"]));
+    let rows = audit.as_array().unwrap();
+    assert_eq!(rows.len(), 5);
+    let host = rows[0]["host"].as_str().unwrap().to_string();
+    for r in rows {
+        assert_eq!(r["actor"], "operator-ui");
+        assert_eq!(r["session"], "sha256-5e55");
+        assert_eq!(r["forced"], false);
+        for f in ["pid", "ppid", "argv", "cwd", "binary_rev", "host", "path", "bytes", "time", "event_id"] {
+            assert!(!r[f].is_null(), "audit row missing {f}: {r:#}");
+        }
+        assert!(r["argv"].as_array().unwrap().iter().any(|a| a == "--apply"));
+        assert!(r["result"].as_str().unwrap().starts_with("removed") || r["result"].as_str().unwrap().starts_with("evicted"), "{r:#}");
+    }
+    assert_eq!(json(&run(&["--json", "gc", "audit", "--host", &host, "--limit", "2"])).as_array().unwrap().len(), 2);
+    assert!(json(&run(&["--json", "gc", "audit", "--host", "nohost"])).as_array().unwrap().is_empty());
 
-    // `--remotes` dry-run alone makes ZERO ssh calls AND ZERO docker calls!
-    let _ = std::fs::remove_file(&ssh_marker);
-    let _ = std::fs::remove_file(&docker_marker);
-    let cli_dry_remotes = Command::new(&bin)
-        .env("PATH", &sentinel_path)
-        .env("PEERSWARM_STATE_DIR", &ws.state_dir)
-        .env_remove("PEERSWARM_ROOT")
-        .env_remove("PEERSWARM_HOST_ROLE")
-        .args(["--root", root.to_str().unwrap(), "gc", "--remotes"])
-        .output()
-        .unwrap();
-    assert!(
-        cli_dry_remotes.status.success(),
-        "CLI dry-run `gc --remotes` should succeed: {}",
-        String::from_utf8_lossy(&cli_dry_remotes.stderr)
-    );
-    let dry_rem_stdout = String::from_utf8_lossy(&cli_dry_remotes.stdout);
-    assert!(
-        dry_rem_stdout.contains("remote not scanned, no SSH executed")
-            && !dry_rem_stdout.contains("Re-run with `--apply`"),
-        "dry-run must report remote disabled honestly and not prompt --apply:\n{dry_rem_stdout}"
-    );
-    assert!(!ssh_marker.exists(), "dry-run `gc --remotes` must not invoke ssh");
-    assert!(!docker_marker.exists(), "dry-run `gc --remotes` alone must not invoke docker");
+    // --- worktree remove: refuses live with reasons, --force removes and audits overridden reasons ---
+    let o = run(&["worktree", "remove", "fresh"]);
+    assert!(String::from_utf8_lossy(&o.stderr).contains("missing --actor"), "{}", String::from_utf8_lossy(&o.stderr));
+    let o = run(&["worktree", "remove", "unit-ref", "--actor", "claude"]);
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert!(!o.status.success() && err.contains("is live") && err.contains("active user unit peerswarm-job-1.service"), "{err}");
+    let o = run(&["worktree", "remove", "fresh", "--actor", "codex"]);
+    assert!(!o.status.success() && String::from_utf8_lossy(&o.stderr).contains("within 24 h"));
+    assert!(wt_fresh.is_dir() && wt_unit.is_dir());
+    let o = run(&["worktree", "remove", "unit-ref", "--force", "--actor", "claude"]);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    assert!(!wt_unit.exists());
+    let forced = &json(&run(&["--json", "gc", "audit", "--limit", "1"]))[0];
+    assert_eq!(forced["forced"], true);
+    assert_eq!(forced["actor"], "claude");
+    assert!(forced["overridden_reasons"].as_array().unwrap().iter().any(|r| r.as_str().unwrap().contains("active user unit")), "{forced:#}");
+    // Hard protection holds even with --force.
+    let o = run(&["worktree", "remove", ws.peer_main_worktree("codex").to_str().unwrap(), "--force", "--actor", "codex"]);
+    assert!(!o.status.success() && ws.peer_main_worktree("codex").is_dir());
 
-    // Verify CLI help works cleanly for root & key subcommands
-    let parsed = Cli::try_parse_from(["peerswarm", "status", "--json"]).unwrap();
-    assert!(parsed.json);
+    drop(busy.stdin.take());
+    drop(holder.stdin.take());
+    busy.wait().unwrap();
+    holder.wait().unwrap();
 }
 
 fn wait_for_file(path: &Path, secs: u64) {
@@ -3090,7 +3070,8 @@ fn test_external_gpu_db_idle_alert_swarm_log_and_fork_worktree() {
     assert!(Path::new(&wt.path).join("kernel.py").is_file());
     let listed = state::list_worktrees(&ws, &conn, Some("codex")).unwrap();
     assert!(listed.iter().any(|w| w.task_slug.as_deref() == Some("ernie-kernel")));
-    state::remove_worktree(&ws, &conn, "ernie-kernel", false).unwrap();
+    age_tree(Path::new(&wt.path), 2);
+    remove_wt(&ws, &conn, "ernie-kernel", false).unwrap();
     assert!(!Path::new(&wt.path).exists());
 
     // 3. Regression: healthy Codex `/status` output ("Weekly limit: 78% left" + "information on rate limits")
@@ -20327,7 +20308,7 @@ model = "opus"
         ws.peer_tasks_dir("claude").display().to_string(),
         tmp_canon.join("outer-upstream").display().to_string(),
     ] {
-        let err = state::remove_worktree(&ws, &conn, &forbidden, true)
+        let err = remove_wt(&ws, &conn, &forbidden, true)
             .expect_err("must refuse removing path outside managed peers/<peer>/tasks/<task>");
         let msg = format!("{err:#}");
         assert!(
@@ -20342,7 +20323,7 @@ model = "opus"
 
     // (a) Modified tracked file inside submodule -> REFUSED, file preserved!
     std::fs::write(outer_dir.join("outer.txt"), "edited-uncommitted\n").unwrap();
-    let err_a = state::remove_worktree(&ws, &conn, "sub-guard", false)
+    let err_a = remove_wt(&ws, &conn, "sub-guard", false)
         .expect_err("(a) modified tracked file inside submodule MUST be refused");
     let msg_a = format!("{err_a:#}");
     assert!(
@@ -20357,7 +20338,7 @@ model = "opus"
 
     // (b) Staged change inside submodule -> REFUSED!
     run_git(&outer_dir, &["add", "outer.txt"]);
-    let err_b = state::remove_worktree(&ws, &conn, "sub-guard", false)
+    let err_b = remove_wt(&ws, &conn, "sub-guard", false)
         .expect_err("(b) staged change inside submodule MUST be refused");
     let msg_b = format!("{err_b:#}");
     assert!(
@@ -20369,7 +20350,7 @@ model = "opus"
     // (c) Untracked file inside submodule -> REFUSED, file preserved!
     let untracked = outer_dir.join("scratch-notes.txt");
     std::fs::write(&untracked, "keep-me\n").unwrap();
-    let err_c = state::remove_worktree(&ws, &conn, "sub-guard", false)
+    let err_c = remove_wt(&ws, &conn, "sub-guard", false)
         .expect_err("(c) untracked file inside submodule MUST be refused");
     let msg_c = format!("{err_c:#}");
     assert!(
@@ -20382,7 +20363,7 @@ model = "opus"
     // (d) Stash inside submodule -> REFUSED, stash preserved!
     std::fs::write(outer_dir.join("outer.txt"), "stashed-work\n").unwrap();
     run_git(&outer_dir, &["stash", "push", "-m", "wip-sub-stash"]);
-    let err_d = state::remove_worktree(&ws, &conn, "sub-guard", false)
+    let err_d = remove_wt(&ws, &conn, "sub-guard", false)
         .expect_err("(d) stash inside submodule MUST be refused");
     let msg_d = format!("{err_d:#}");
     assert!(
@@ -20400,7 +20381,7 @@ model = "opus"
     std::fs::write(outer_dir.join("local_only.txt"), "unpushed-commit\n").unwrap();
     run_git(&outer_dir, &["add", "local_only.txt"]);
     run_git(&outer_dir, &["commit", "-m", "local-only submodule commit"]);
-    let err_e1 = state::remove_worktree(&ws, &conn, "sub-guard", false)
+    let err_e1 = remove_wt(&ws, &conn, "sub-guard", false)
         .expect_err("(e1) local-only submodule commit MUST be refused");
     let msg_e1 = format!("{err_e1:#}");
     assert!(
@@ -20411,7 +20392,7 @@ model = "opus"
     // still exists ONLY in this worktree's private gitdir and MUST still be refused!
     run_git(&wt_path, &["add", "third_party/outer"]);
     run_git(&wt_path, &["commit", "-m", "record unpushed submodule commit"]);
-    let err_e2 = state::remove_worktree(&ws, &conn, "sub-guard", false)
+    let err_e2 = remove_wt(&ws, &conn, "sub-guard", false)
         .expect_err("(e2) unpushed submodule commit even after parent commit MUST be refused");
     let msg_e2 = format!("{err_e2:#}");
     assert!(
@@ -20429,7 +20410,7 @@ model = "opus"
     run_git(&outer_dir, &["add", "branch_only.txt"]);
     run_git(&outer_dir, &["commit", "-m", "private submodule branch tip"]);
     run_git(&outer_dir, &["checkout", "--detach", &orig_outer_sha]);
-    let err_e3 = state::remove_worktree(&ws, &conn, "sub-guard", false)
+    let err_e3 = remove_wt(&ws, &conn, "sub-guard", false)
         .expect_err("(e3) private submodule branch tip MUST be refused even when HEAD is clean");
     let msg_e3 = format!("{err_e3:#}");
     assert!(
@@ -20440,7 +20421,7 @@ model = "opus"
     // MUST NOT be treated as external retention — MUST be refused!
     run_git(&outer_dir, &["tag", "private-sub-tag", "private-sub-branch"]);
     run_git(&outer_dir, &["branch", "-D", "private-sub-branch"]);
-    let err_e4 = state::remove_worktree(&ws, &conn, "sub-guard", false)
+    let err_e4 = remove_wt(&ws, &conn, "sub-guard", false)
         .expect_err("(e4) private submodule tag MUST NOT count as external retention");
     let msg_e4 = format!("{err_e4:#}");
     assert!(
@@ -20454,7 +20435,7 @@ model = "opus"
     // preserved intact!
     let ignored_file = outer_dir.join("local-secret.ignored");
     std::fs::write(&ignored_file, "keep-ignored\n").unwrap();
-    let err_ign = state::remove_worktree(&ws, &conn, "sub-guard", false)
+    let err_ign = remove_wt(&ws, &conn, "sub-guard", false)
         .expect_err("(e5) ignored untracked file inside submodule MUST be refused");
     let msg_ign = format!("{err_ign:#}");
     assert!(
@@ -20478,7 +20459,7 @@ model = "opus"
         std::os::unix::fs::symlink(&wt_path, &tasks_link).unwrap();
         for link in [&ext_link, &tasks_link] {
             for use_force in [false, true] {
-                let err_sym = state::remove_worktree(&ws, &conn, link.to_str().unwrap(), use_force)
+                let err_sym = remove_wt(&ws, &conn, link.to_str().unwrap(), use_force)
                     .expect_err("(e6) symlink input pointing to managed worktree MUST be refused");
                 let msg_sym = format!("{err_sym:#}");
                 assert!(
@@ -20495,7 +20476,7 @@ model = "opus"
 
     // (f) Modified AND untracked file inside NESTED submodule (`third_party/outer/inner`) -> REFUSED!
     std::fs::write(inner_dir.join("inner.txt"), "nested-dirty\n").unwrap();
-    let err_f1 = state::remove_worktree(&ws, &conn, "sub-guard", false)
+    let err_f1 = remove_wt(&ws, &conn, "sub-guard", false)
         .expect_err("(f1) modified file inside nested submodule MUST be refused");
     let msg_f1 = format!("{err_f1:#}");
     assert!(
@@ -20510,7 +20491,7 @@ model = "opus"
 
     let nested_untracked = inner_dir.join("nested-new.txt");
     std::fs::write(&nested_untracked, "nested-untracked\n").unwrap();
-    let err_f2 = state::remove_worktree(&ws, &conn, "sub-guard", false)
+    let err_f2 = remove_wt(&ws, &conn, "sub-guard", false)
         .expect_err("(f2) untracked file inside nested submodule MUST be refused");
     let msg_f2 = format!("{err_f2:#}");
     assert!(
@@ -20520,34 +20501,12 @@ model = "opus"
     assert!(nested_untracked.is_file());
     std::fs::remove_file(&nested_untracked).unwrap();
 
-    // (f3) Stash in the main worktree -> REFUSED!
-    std::fs::write(wt_path.join("main-stash.txt"), "stash-in-main\n").unwrap();
-    run_git(&wt_path, &["add", "main-stash.txt"]);
-    run_git(&wt_path, &["stash", "push", "-m", "main-wt-stash"]);
-    let err_ms = state::remove_worktree(&ws, &conn, "sub-guard", false)
-        .expect_err("(f3) stash in main worktree MUST be refused");
-    assert!(
-        format!("{err_ms:#}").contains("stash"),
-        "(f3) expected stash refusal, got: {err_ms:#}"
-    );
-    run_git(&wt_path, &["stash", "drop"]);
-
-    // (f4) Local-only detached HEAD commit in the main worktree -> REFUSED!
-    let prev_branch = run_git(&wt_path, &["rev-parse", "--abbrev-ref", "HEAD"]);
-    run_git(&wt_path, &["checkout", "--detach", "HEAD"]);
-    std::fs::write(wt_path.join("detached.txt"), "orphan-commit\n").unwrap();
-    run_git(&wt_path, &["add", "detached.txt"]);
-    run_git(&wt_path, &["commit", "-m", "detached local-only commit"]);
-    let err_det = state::remove_worktree(&ws, &conn, "sub-guard", false)
-        .expect_err("(f4) detached local-only commit in main worktree MUST be refused");
-    assert!(
-        format!("{err_det:#}").contains("local-only detached commit"),
-        "(f4) expected detached local-only commit refusal, got: {err_det:#}"
-    );
-    run_git(&wt_path, &["checkout", &prev_branch]);
+    // (f3) Root-checkout changes, stashes and local-only commits are archived at removal (see
+    // test_gc73_plan_apply_audit_and_worktree_remove), not refused.
 
     // (g) Clean worktree with clean initialized submodule + nested submodule -> SUCCEEDS cleanly!
-    let removed_clean = state::remove_worktree(&ws, &conn, "sub-guard", false)
+    age_tree(&wt_path, 2);
+    let removed_clean = remove_wt(&ws, &conn, "sub-guard", false)
         .expect("(g) clean worktree with clean initialized submodule + nested submodule must succeed");
     assert!(!Path::new(&removed_clean).exists());
     assert!(!wt_path.exists());
@@ -20556,7 +20515,7 @@ model = "opus"
     let wt_force = make_wt("sub-force");
     std::fs::write(wt_force.join("third_party/outer/outer.txt"), "force-discard\n").unwrap();
     std::fs::write(wt_force.join("third_party/outer/inner/untracked.txt"), "force-discard\n").unwrap();
-    let removed_force = state::remove_worktree(&ws, &conn, "sub-force", true)
+    let removed_force = remove_wt(&ws, &conn, "sub-force", true)
         .expect("(h) `--force` must remove dirty nested-submodule worktree");
     assert!(!Path::new(&removed_force).exists());
     assert!(!wt_force.exists());
@@ -20602,14 +20561,14 @@ model = "opus"
             &format!("{loose_sha}^{{commit}}"),
         ],
     );
-    let err_off = state::remove_worktree(&ws, &conn, "sub-offline", false)
+    let err_off = remove_wt(&ws, &conn, "sub-offline", false)
         .expect_err("(i) offline unreachable loose object in owner module store MUST still be refused");
     let msg_off = format!("{err_off:#}");
     assert!(
         msg_off.contains("not durably reachable") && msg_off.contains(&loose_sha),
         "(i) expected durable-reachability refusal naming {loose_sha}, got: {msg_off}"
     );
-    state::remove_worktree(&ws, &conn, "sub-offline", true).unwrap();
+    remove_wt(&ws, &conn, "sub-offline", true).unwrap();
 }
 
 #[test]
