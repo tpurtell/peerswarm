@@ -569,7 +569,7 @@ enum Look {
 
 fn look_at(ws: &Workspace, conn: &Connection, peer_id: &str) -> Result<Look> {
     let target = tmux::get_peer_record(conn, peer_id)?.tmux_target.unwrap_or_else(|| ws.tmux_target_for(peer_id));
-    let Some(pane) = tmux::pane_ready_for_keys(&target) else { return Ok(Look::Unreadable); };
+    let Some(pane) = tmux::pane_ready_for_keys_for_workspace(ws, &target) else { return Ok(Look::Unreadable); };
     let ticks = || proc_util::read_proc_stat(pane.pid).map(|s| s.start_ticks);
     let before = ticks();
     let look = tmux::look_with_history(&pane, HISTORY_ROWS)?;
@@ -584,7 +584,7 @@ fn look_at(ws: &Workspace, conn: &Connection, peer_id: &str) -> Result<Look> {
 /// This peer's pane and process now, even in copy mode. It doesn't read the screen.
 pub(crate) fn pane_now(ws: &Workspace, conn: &Connection, peer_id: &str) -> Option<PaneId> {
     let target = tmux::get_peer_record(conn, peer_id).ok()?.tmux_target.unwrap_or_else(|| ws.tmux_target_for(peer_id));
-    let (pane, _) = tmux::live_pane(&target)?;
+    let (pane, _) = tmux::live_pane_for_workspace(ws, &target)?;
     Some(PaneId { pane_id: pane.id, pid: pane.pid, start_ticks: proc_util::read_proc_stat(pane.pid)?.start_ticks })
 }
 

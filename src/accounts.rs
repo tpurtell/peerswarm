@@ -240,7 +240,7 @@ fn switch_account_impl(
     // Re-evaluate immediately before committing to an automatic relaunch.
     // A real quota diagnostic may block a peer while subagents are still
     // running; only a trusted depleted reading AND safe idle pane permit it.
-    let expected_screen = if automatic {
+    let relaunch_evidence = if automatic {
         let accounts = list_accounts(conn, Some(peer_id))?;
         let now = Utc::now();
         let Some(active) = accounts.iter().find(|a| a.is_active) else { return Ok(None); };
@@ -254,13 +254,19 @@ fn switch_account_impl(
         if !health.pane_alive || health.waiter_alive || !matches!(health.status.as_str(), "idle" | "quota_exhausted") {
             return Ok(None);
         }
-        let Ok(screen) = tmux::capture_pane(&health.tmux_target, 0) else { return Ok(None); };
+        // Bind the idle screen evidence to the exact resolved pane, live PID, and container/ownership
+        // identity so `respawn-pane -k` can verify them atomically inside tmux (#145 R4 I8).
+        let Some((pane, _)) = tmux::live_pane_for_workspace(ws, &health.tmux_target) else { return Ok(None); };
+        if health.pane_pid != Some(pane.pid) {
+            return Ok(None);
+        }
+        let Ok(screen) = tmux::capture_pane_for_pane(&pane, 0) else { return Ok(None); };
         let screen_status = tmux::classify_screen(&peer_cfg.cli, &screen).0;
         if !matches!(screen_status, "idle" | "quota_exhausted")
             || !tmux::no_work_to_interrupt_proven(conn, peer_id, &peer_cfg.cli, &screen).unwrap_or(false) {
             return Ok(None);
         }
-        Some(screen)
+        Some(tmux::GuardedRelaunchEvidence { pane, screen })
     } else { None };
     let now = now_iso();
     let tx = conn.unchecked_transaction()?;
@@ -278,7 +284,7 @@ fn switch_account_impl(
         params![chosen_id, peer_id],
     )?;
 
-    let relaunched = tmux::relaunch_peer_with_active_account_guarded(ws, &tx, peer_id, expected_screen.as_deref())?;
+    let relaunched = tmux::relaunch_peer_with_active_account_guarded(ws, &tx, peer_id, relaunch_evidence.as_ref())?;
     if automatic && !relaunched { return Ok(None); } // rollback the tentative account switch
     tx.commit()?;
     drop(input_guard);
