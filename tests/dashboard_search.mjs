@@ -32,7 +32,7 @@ const ctx = {
   URLSearchParams, clearTimeout() {}, window: {},
 };
 vm.createContext(ctx);
-vm.runInContext(page.slice(a, b) + '\nObject.assign(globalThis, { SEARCH, openSearch, openSessionSearch, runSearch });', ctx);
+vm.runInContext('let SEARCH_T = 0;\n' + page.slice(a, b) + '\nObject.assign(globalThis, { SEARCH, openSearch, openSessionSearch, runSearch });', ctx);
 const ids = () => [...ctx.SEARCH.hits].map(h => h.nav.id).sort((a, b) => a - b);
 const types = () => [...ctx.SEARCH.hits].map(h => h.type);
 const flush = async () => { for (let i = 0; i < 12; i++) await Promise.resolve(); };
@@ -52,6 +52,20 @@ assert.equal(el('searchTitle').textContent, 'Search work');
 assert.equal(el('searchInput').placeholder, 'Search items, mail, jobs…');
 assert.ok(rendered.get('searchResults').includes('Search sessions from Swarm.'));
 assert.equal(ctx.SEARCH.more, false);
+
+// Existing body, command and brief matching stays case-insensitive.
+ctx.SNAP.items.push({ id: 24, owner_peer: 'codex', title: 'Item details', body: 'Extended detail phrase', updated_at: '2026-01-02T11:00:00Z' });
+ctx.SNAP.operator_asks.push({ id: 26, from_peer: 'agy', subject: 'Ask details', body: 'Extended detail phrase', created_at: t });
+ctx.SNAP.mail.push({ id: 28, from_peer: 'agy', to_peer: 'codex', subject: 'Mail details', body: 'Extended detail phrase', created_at: t });
+ctx.SNAP.jobs.push({ id: 30, peer_id: 'codex', name: 'Job details', command: 'Extended detail phrase', started_at: t });
+ctx.SNAP.subagents.push({ id: 32, peer_id: 'agy', name: 'Brief details', brief: 'Extended detail phrase', started_at: t });
+ctx.openSearch('DETAIL PHRASE');
+assert.deepEqual(ids(), [24, 26, 28, 30, 32]);
+assert.equal(ctx.SEARCH.hits[0].nav.id, 24, 'recent work first');
+assert.ok(rendered.get('searchResults').includes('<mark>detail phrase</mark>'));
+assert.equal(calls.length, 0);
+assert.equal(paneEnumerations, 0);
+ctx.openSearch('Example');
 
 // Existing coordinator scope, matching, and no-session fallback are preserved.
 ctx.SEARCH.peer = 'codex'; await ctx.runSearch(false);

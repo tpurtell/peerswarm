@@ -4645,7 +4645,6 @@ function onPeerScroll() {
 
 // ---------- Search: project records held by the page, or the session index from Swarm ----------
 const SEARCH = { mode: 'work', q: '', peer: 'all', hits: [], next: null, more: false, busy: false, local: false, note: '', seq: 0 };
-let SEARCH_T = 0;
 function openSearch(q, peer) { openSearchMode('work', q, peer); }
 function openSessionSearch(q, peer) { openSearchMode('session', q, peer); }
 function openSearchMode(mode, q, peer) {
@@ -10023,6 +10022,7 @@ function autoGrow(ta) {
   const next = Math.min(180, ta.scrollHeight + 2) + 'px';
   if (ta.style.height !== next) ta.style.height = next;
 }
+let SEARCH_T = 0;
 document.addEventListener('input', (ev) => {
   const t = ev.target;
   if (t.dataset && t.dataset.draft) { saveDraft(t.dataset.draft, t.value); autoGrow(t); }
