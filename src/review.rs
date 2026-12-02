@@ -832,44 +832,72 @@ pub fn submit_review(
             );
         }
 
-        // Notify master when a merge-linked code review is approved (if master isn't already author or reviewer)
-        let master = &ws.config.project.master;
-        if verdict == "approved"
-            && updated.kind == "code"
-            && updated.merge_id.is_some()
-            && master != &updated.author_peer
-            && master != input.actor
-        {
-            let _ = mail::send_mail(
-                ws,
-                conn,
-                SendMailInput {
-                    from_peer: input.actor,
-                    to_target: master,
-                    kind: "status",
-                    priority: "high",
-                    subject: &format!(
-                        "Ready to land: merge #{} approved (review #{})",
-                        updated.merge_id.unwrap(),
-                        updated.id
+        // Notify official master — or pacing-selected duty steward when official master is
+        // throttled/over-burning — when a merge-linked code review is approved.
+        // For automated OCR reviews (`review_engine == "ocr"`), notify even if `landing_target`
+        // matches `input.actor` because the OCR daemon (not that peer's coordinator) submitted it.
+        if verdict == "approved" && updated.kind == "code" {
+            if let Some(merge_id) = updated.merge_id {
+                let steward = crate::schedule::select_duty_steward(
+                    ws,
+                    conn,
+                    &[updated.author_peer.as_str()],
+                )
+                .ok();
+                let (landing_target, steward_banner, subject_suffix) = match steward {
+                    Some(ref choice) if choice.should_offload_master() => (
+                        choice.peer_id.clone(),
+                        format!(
+                            "Duty steward landing: official master '{}' is {}; routed to '{}' ({}). Claim & land via `peerswarm merge claim {} --peer {}`.\n",
+                            choice.official_master,
+                            choice.master_routing_status,
+                            choice.peer_id,
+                            choice.reason,
+                            merge_id,
+                            choice.peer_id
+                        ),
+                        " [duty steward]",
                     ),
-                    body: &format!(
-                        "Cross-vendor code review #{} by {} APPROVED branch {} (B={} I={} N={}). No double review required — ready to rebase-check and land.\n{}",
-                        updated.id,
-                        input.actor,
-                        updated.branch.as_deref().unwrap_or("-"),
-                        updated.blockers_count,
-                        updated.important_count,
-                        updated.nits_count,
-                        updated.summary
-                    ),
-                    item_id: updated.item_id,
-                    tier_hint: None,
-                    thread_id: None,
-                    artifact_path: updated.report_path.as_deref(),
-                    allow_nudge: true,
-                },
-            );
+                    _ => (ws.config.project.master.clone(), String::new(), ""),
+                };
+                let reviewer_is_already_awake_lander =
+                    updated.review_engine != "ocr" && landing_target == input.actor;
+                if landing_target != updated.author_peer
+                    && !reviewer_is_already_awake_lander
+                    && ws.config.peers.contains_key(&landing_target)
+                {
+                    let _ = mail::send_mail(
+                        ws,
+                        conn,
+                        SendMailInput {
+                            from_peer: input.actor,
+                            to_target: &landing_target,
+                            kind: "status",
+                            priority: "high",
+                            subject: &format!(
+                                "Ready to land: merge #{} approved (review #{}){}",
+                                merge_id, updated.id, subject_suffix
+                            ),
+                            body: &format!(
+                                "{}Cross-vendor code review #{} by {} APPROVED branch {} (B={} I={} N={}). No double review required — ready to rebase-check and land.\n{}",
+                                steward_banner,
+                                updated.id,
+                                input.actor,
+                                updated.branch.as_deref().unwrap_or("-"),
+                                updated.blockers_count,
+                                updated.important_count,
+                                updated.nits_count,
+                                updated.summary
+                            ),
+                            item_id: updated.item_id,
+                            tier_hint: None,
+                            thread_id: None,
+                            artifact_path: updated.report_path.as_deref(),
+                            allow_nudge: true,
+                        },
+                    );
+                }
+            }
         }
     }
 

@@ -569,6 +569,25 @@ pub fn run(cli: Cli) -> Result<i32> {
                 }
                 println!("\n-- Subscription Budgets & Cluster Advice --");
                 print_budget_brief(&budget);
+                if let Ok(steward) = schedule::select_duty_steward(&ws, &conn, &[]) {
+                    if steward.should_offload_master() {
+                        println!(
+                            "\nDuty steward: {} ({}) — official master '{}' is {}; ordinary `--to steward`/`--to master --kind request` follow-ups and routine merge landings offload automatically (use `--to master --kind decision` for binding master rulings).",
+                            steward.peer_id,
+                            steward.reason,
+                            steward.official_master,
+                            steward.master_routing_status
+                        );
+                    } else {
+                        println!(
+                            "\nDuty steward: {} ({}) | Official master: {} ({}) — use `--kind status` for quiet FYI/ACK updates and `--to steward` to share ordinary follow-ups.",
+                            steward.peer_id,
+                            steward.reason,
+                            steward.official_master,
+                            steward.master_routing_status
+                        );
+                    }
+                }
                 println!("\nNext: read/ack any unread mail, resume owned work (delegating bulk work to native subagents in `peerswarm worktree create --peer {peer_id} --task <slug>`), or wait reactively via `peerswarm wait --peer {peer_id}{}`.",
                     if is_master { " --merges" } else { "" }
                 );
@@ -588,6 +607,16 @@ pub fn run(cli: Cli) -> Result<i32> {
                         let unacked: i64 = conn
                             .query_row(
                                 "SELECT COUNT(*) FROM messages WHERE to_peer = ?1 AND acked_at IS NULL",
+                                rusqlite::params![r.id],
+                                |row| row.get(0),
+                            )
+                            .unwrap_or(0);
+                        let waking_unacked: i64 = conn
+                            .query_row(
+                                &format!(
+                                    "SELECT COUNT(*) FROM messages WHERE to_peer = ?1 AND acked_at IS NULL AND {}",
+                                    mail::SQL_WAKING_MAIL_PREDICATE
+                                ),
                                 rusqlite::params![r.id],
                                 |row| row.get(0),
                             )
@@ -622,6 +651,7 @@ pub fn run(cli: Cli) -> Result<i32> {
                             breaker_state: r.breaker_state,
                             breaker_reason: r.breaker_reason,
                             unacked_count: unacked,
+                            waking_unacked_count: waking_unacked,
                             oldest_unacked_age_secs: None,
                             last_heartbeat_at: r.last_heartbeat_at,
                             last_nudge_at: r.last_nudge_at,
@@ -1099,6 +1129,13 @@ pub fn run(cli: Cli) -> Result<i32> {
                             println!(
                                 "Sent mail #{} (thread={}) {} -> {} [{}|{}]: {}",
                                 m.id, m.thread_id, m.from_peer, m.to_peer, m.kind, m.priority, m.subject
+                            );
+                        }
+                        if !mail::mail_is_waking(&from_peer, &kind, &priority)
+                            && res.messages.iter().any(|m| m.to_peer != "operator")
+                        {
+                            println!(
+                                "  queued quietly (routine status mail batches into the recipient's next real wake; pass --priority high to wake immediately)"
                             );
                         }
                         for w in &res.warnings {
@@ -1630,6 +1667,62 @@ pub fn run(cli: Cli) -> Result<i32> {
                         created_review = req.reviews.into_iter().next();
                         m = merge::get_merge(&conn, m.id)?;
                     }
+                    let steward = schedule::select_duty_steward(&ws, &conn, &[by.as_str()]).ok();
+                    let mut steward_notified_mail: Option<(String, i64)> = None;
+                    if !no_mail && created_review.is_none() {
+                        if let Some(ref choice) = steward {
+                            if choice.should_offload_master()
+                                && choice.peer_id != by
+                                && ws.config.peers.contains_key(&choice.peer_id)
+                            {
+                                let item_tag = m
+                                    .item_id
+                                    .map(|iid| format!(" (item #{iid})"))
+                                    .unwrap_or_default();
+                                if let Ok(sent) = mail::send_mail(
+                                    &ws,
+                                    &conn,
+                                    mail::SendMailInput {
+                                        from_peer: &by,
+                                        to_target: &choice.peer_id,
+                                        kind: "request",
+                                        priority: "normal",
+                                        subject: &format!(
+                                            "Ready to land: merge #{} ({}){} [duty steward]",
+                                            m.id, m.branch, item_tag
+                                        ),
+                                        body: &format!(
+                                            "Duty steward landing: official master '{}' is {}; routed to '{}' ({}).\nMerge #{} [tier={}] {} -> {} by {}{}.\nSummary: {}\nClaim & land via: `peerswarm merge claim {} --peer {}` -> verify/land -> `peerswarm merge set-status {} --status merged --actor {} --sha <sha>`.",
+                                            choice.official_master,
+                                            choice.master_routing_status,
+                                            choice.peer_id,
+                                            choice.reason,
+                                            m.id,
+                                            m.review_tier,
+                                            m.branch,
+                                            m.base_branch,
+                                            m.submitted_by,
+                                            item_tag,
+                                            if m.summary.is_empty() { "-" } else { m.summary.as_str() },
+                                            m.id,
+                                            choice.peer_id,
+                                            m.id,
+                                            choice.peer_id
+                                        ),
+                                        item_id: m.item_id,
+                                        tier_hint: None,
+                                        thread_id: None,
+                                        artifact_path: artifact.as_deref(),
+                                        allow_nudge: true,
+                                    },
+                                ) {
+                                    if let Some(msg) = sent.messages.first() {
+                                        steward_notified_mail = Some((choice.peer_id.clone(), msg.id));
+                                    }
+                                }
+                            }
+                        }
+                    }
                     if json_mode {
                         if let Some(rv) = created_review {
                             println!("{}", serde_json::json!({"merge": m, "review": rv, "warnings": warnings}));
@@ -1658,6 +1751,25 @@ pub fn run(cli: Cli) -> Result<i32> {
                                 "  requested cross-vendor code review #{} -> {} (tier={}, R{}{})",
                                 rv.id, rv.reviewer_peer, rv.requested_tier, rv.round, eng
                             );
+                        }
+                        if let Some(ref choice) = steward {
+                            if choice.should_offload_master() {
+                                println!(
+                                    "  duty steward (lander): {} (official master '{}' is {}; {})",
+                                    choice.peer_id,
+                                    choice.official_master,
+                                    choice.master_routing_status,
+                                    choice.reason
+                                );
+                            } else {
+                                println!(
+                                    "  designated lander: {} ({})",
+                                    choice.official_master, choice.master_routing_status
+                                );
+                            }
+                        }
+                        if let Some((ref peer_id, mail_id)) = steward_notified_mail {
+                            println!("  notified duty steward {} (mail #{})", peer_id, mail_id);
                         }
                         for w in &warnings {
                             println!("  ! {w}");
@@ -1973,6 +2085,27 @@ pub fn run(cli: Cli) -> Result<i32> {
                                 .map(|t| format!(", tier={t}"))
                                 .unwrap_or_default()
                         );
+                        if rv.status == "approved" && rv.kind == "code" {
+                            if let Some(merge_id) = rv.merge_id {
+                                if let Ok(choice) = schedule::select_duty_steward(
+                                    &ws,
+                                    &conn,
+                                    &[rv.author_peer.as_str()],
+                                ) {
+                                    if choice.should_offload_master() && choice.peer_id == actor {
+                                        println!(
+                                            "  duty steward landing: merge #{} is approved and assigned to you ('{}'; official master '{}' is {}) — claim & land via `peerswarm merge claim {} --peer {}`",
+                                            merge_id,
+                                            actor,
+                                            choice.official_master,
+                                            choice.master_routing_status,
+                                            merge_id,
+                                            actor
+                                        );
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
                 ReviewCmd::Waive {
@@ -3030,9 +3163,41 @@ pub fn run(cli: Cli) -> Result<i32> {
             burst,
             goal,
             ignore_throttle,
+            steward,
         } => {
             let conn = db::open_workspace_db(&ws)?;
             let _ = usage::sync_token_usage(&ws, &conn);
+            if steward {
+                let excl_refs: Vec<&str> = exclude.iter().map(String::as_str).collect();
+                let choice = schedule::select_duty_steward(&ws, &conn, &excl_refs)?;
+                if json_mode {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&serde_json::json!({
+                            "peer_id": choice.peer_id,
+                            "official_master": choice.official_master,
+                            "delegated_from_master": choice.delegated_from_master,
+                            "should_offload_master": choice.should_offload_master(),
+                            "master_routing_status": choice.master_routing_status,
+                            "master_throttled": choice.master_throttled,
+                            "master_ineligible": choice.master_ineligible,
+                            "steward_routing_status": choice.steward_routing_status,
+                            "steward_is_donor": choice.steward_is_donor,
+                            "reason": choice.reason,
+                        }))?
+                    );
+                } else {
+                    println!("Duty steward: {} ({})", choice.peer_id, choice.reason);
+                    println!(
+                        "Official master: {} (status={}, throttled={}, offload_master={})",
+                        choice.official_master,
+                        choice.master_routing_status,
+                        choice.master_throttled,
+                        choice.should_offload_master()
+                    );
+                }
+                return Ok(0);
+            }
             if let Some(target_peer) = burst.as_deref() {
                 let now = chrono::Utc::now();
                 if poke_preview {

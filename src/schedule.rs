@@ -109,6 +109,188 @@ pub fn set_schedule_state(
     Ok(())
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct DutyStewardChoice {
+    pub peer_id: String,
+    pub official_master: String,
+    pub delegated_from_master: bool,
+    pub master_routing_status: String,
+    pub master_throttled: bool,
+    pub master_ineligible: bool,
+    pub steward_routing_status: String,
+    pub steward_is_donor: bool,
+    pub reason: String,
+}
+
+impl DutyStewardChoice {
+    /// True when ordinary operational work addressed to `master` (or routine merge landings)
+    /// should offload to `self.peer_id` instead of waking the official master.
+    ///
+    /// Offloads only when a non-master peer was chosen AND either official master is unavailable
+    /// (draining/paused/dead/exhausted/breaker-open) or official master is over-burning/throttled
+    /// while the chosen steward is a healthy non-donor peer.
+    pub fn should_offload_master(&self) -> bool {
+        self.delegated_from_master
+            && (self.master_ineligible || (self.master_throttled && !self.steward_is_donor))
+    }
+}
+
+/// Select the duty steward for ordinary operational follow-ups and routine merge landings.
+///
+/// Reuses `usage::compute_budget_report` and cached SQLite peer records (no live tmux probing)
+/// to pick the eligible non-excluded peer with the healthiest pacing headroom:
+/// - Excludes peers in `exclude_peers` (sender/author), plus `draining`/`paused`,
+///   `dead`/`quota_exhausted`, open circuit-breaker, or `EXHAUSTED` peers.
+/// - Strictly prefers healthy non-`DONOR` peers (`FULL` / `FAILOVER_READY`, not over-burning)
+///   over `DONOR` / throttled (`MODERATE` / `CONSERVE`) peers.
+/// - Within the same pacing tier, ranks by `budget_execution_bias`, projected reset headroom,
+///   WIP balance, idle/waiting readiness, and a small non-master tiebreak so `--to steward`
+///   naturally spreads routine duties off the official master.
+/// - Falls back to `project.master` if no other eligible peer exists.
+pub fn select_duty_steward(
+    ws: &Workspace,
+    conn: &Connection,
+    exclude_peers: &[&str],
+) -> Result<DutyStewardChoice> {
+    let official_master = ws.config.project.master.clone();
+    let budget = usage::compute_budget_report(ws, conn)?;
+    let max_wip = ws.config.budget.max_concurrent_wip_per_peer.max(1);
+    let min_surplus = ws.config.budget.pacing_poke_min_surplus_pct.max(1.0);
+    let conserve_below = ws.config.budget.conserve_below_pct;
+
+    struct StewardCandidate {
+        peer_id: String,
+        tier: u8,
+        score: f64,
+        routing_status: String,
+        is_donor: bool,
+        reason: String,
+    }
+
+    let mut master_routing_status = "FULL".to_string();
+    let mut master_throttled = false;
+    let mut master_ineligible = false;
+    let mut candidates: Vec<StewardCandidate> = Vec::new();
+
+    for peer_id in ws.config.peers.keys() {
+        let rec = match tmux::get_peer_record(conn, peer_id) {
+            Ok(r) => r,
+            Err(_) => continue,
+        };
+        let peer_budget = budget.peers.iter().find(|p| &p.peer_id == peer_id);
+        let routing_status = peer_budget
+            .map(|b| b.routing_status.clone())
+            .unwrap_or_else(|| "FULL".to_string());
+        let standby_ready = peer_budget.map(|b| b.standby_accounts_ready).unwrap_or(0);
+        let throttle_override = peer_budget.map(|b| b.throttle_override).unwrap_or(false);
+        let active_acc = peer_budget.and_then(|b| b.accounts.iter().find(|a| a.is_active));
+        let weekly_rem = active_acc.and_then(|a| a.weekly_remaining_pct);
+        let projected_leftover = peer_budget
+            .and_then(|b| b.pacing.as_ref())
+            .and_then(|p| p.projected_excess_above_reserve_pct);
+        let wip = *budget.cluster.active_wip_by_peer.get(peer_id).unwrap_or(&0);
+
+        let ineligible = rec.schedule_state != "active"
+            || rec.breaker_state == "open"
+            || matches!(rec.status.as_str(), "dead" | "quota_exhausted")
+            || routing_status == "EXHAUSTED";
+        let at_hard_floor = !throttle_override
+            && weekly_rem.is_some_and(|w| w <= conserve_below)
+            && standby_ready == 0;
+        let is_donor = !throttle_override
+            && (matches!(routing_status.as_str(), "MODERATE" | "CONSERVE" | "EXHAUSTED")
+                || at_hard_floor
+                || (standby_ready == 0 && projected_leftover.is_some_and(|l| l <= -min_surplus)));
+
+        if peer_id == &official_master {
+            master_routing_status = routing_status.clone();
+            master_ineligible = ineligible;
+            master_throttled = ineligible || is_donor;
+        }
+
+        if ineligible || exclude_peers.iter().any(|e| *e == peer_id.as_str()) {
+            continue;
+        }
+
+        let tier: u8 = if !is_donor { 2 } else { 1 };
+        let execution_bias = peer_budget
+            .map(|b| b.execution_bias)
+            .unwrap_or_else(|| budget_execution_bias(1.0, None, 0));
+        let excess_bonus = projected_leftover
+            .map(|e| (e * 0.25).clamp(-10.0, 15.0))
+            .unwrap_or(0.0);
+        let wip_penalty = (wip.min(max_wip) as f64 / max_wip as f64) * 12.0;
+        let status_bonus = match rec.status.as_str() {
+            "idle" | "waiting" => 4.0,
+            "rate_limited" => -18.0,
+            _ => 0.0,
+        };
+        let non_master_bonus = if peer_id != &official_master { 3.0 } else { 0.0 };
+        let score = ((execution_bias.total_score
+            + excess_bonus
+            - wip_penalty
+            + status_bonus
+            + non_master_bonus)
+            * 10.0)
+            .round()
+            / 10.0;
+
+        let mut parts = vec![routing_status.clone()];
+        if let Some(ex) = projected_leftover {
+            parts.push(format!("excess {ex:+.1}%"));
+        } else if let Some(d) = active_acc.and_then(|a| a.pace_delta_pct) {
+            parts.push(format!("pace {d:+.1}%"));
+        }
+        parts.push(format!("wip {wip}/{max_wip}"));
+        if is_donor {
+            parts.push("donor".to_string());
+        }
+
+        candidates.push(StewardCandidate {
+            peer_id: peer_id.clone(),
+            tier,
+            score,
+            routing_status,
+            is_donor,
+            reason: parts.join(", "),
+        });
+    }
+
+    candidates.sort_by(|a, b| {
+        b.tier
+            .cmp(&a.tier)
+            .then_with(|| b.score.partial_cmp(&a.score).unwrap_or(std::cmp::Ordering::Equal))
+            .then_with(|| a.peer_id.cmp(&b.peer_id))
+    });
+
+    if let Some(best) = candidates.into_iter().next() {
+        let delegated_from_master = best.peer_id != official_master;
+        return Ok(DutyStewardChoice {
+            peer_id: best.peer_id,
+            official_master,
+            delegated_from_master,
+            master_routing_status,
+            master_throttled,
+            master_ineligible,
+            steward_routing_status: best.routing_status,
+            steward_is_donor: best.is_donor,
+            reason: best.reason,
+        });
+    }
+
+    Ok(DutyStewardChoice {
+        peer_id: official_master.clone(),
+        official_master,
+        delegated_from_master: false,
+        master_routing_status: master_routing_status.clone(),
+        master_throttled,
+        master_ineligible,
+        steward_routing_status: master_routing_status,
+        steward_is_donor: master_throttled,
+        reason: "fallback to official master (no other eligible peer)".to_string(),
+    })
+}
+
 /// Auto-scheduling helper consulted by the master coordinator (e.g. Neon) before assigning a new task.
 /// Weighs: drain/pause state, live health & circuit breaker, multi-account budget headroom & weekly
 /// pacing, WIP load vs cap, task-kind affinity, and cluster merge-queue/GPU state.

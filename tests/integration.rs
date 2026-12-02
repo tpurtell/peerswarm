@@ -34058,3 +34058,513 @@ yolo = true
 
     let _ = run_raw(&["kill-session", "-t", &format!("={shared_sess}")]);
 }
+
+#[test]
+fn test_quiet_status_mail_does_not_wake_or_trip_breaker_and_batches_on_next_wake() {
+    let (_tmp, root) = setup_temp_repo();
+    let ws = Workspace::discover(Some(&root)).unwrap();
+    state::init_workspace(&ws, true).unwrap();
+    let mut conn = open_workspace_db(&ws).unwrap();
+    let _tmux_guard = tmux::ScopedTestTmuxSocket::new().unwrap();
+
+    // Send multiple peer-to-peer routine status messages (normal & low) to claude
+    for (i, prio) in ["normal", "low", "normal", "low"].iter().enumerate() {
+        let res = mail::send_mail(
+            &ws,
+            &conn,
+            mail::SendMailInput {
+                from_peer: "codex",
+                to_target: "claude",
+                kind: "status",
+                priority: prio,
+                subject: &format!("FYI pass #{i}"),
+                body: "Routine receipt",
+                item_id: None,
+                tier_hint: None,
+                thread_id: None,
+                artifact_path: None,
+                allow_nudge: true,
+            },
+        )
+        .unwrap();
+        assert_eq!(res.messages.len(), 1);
+        assert!(res.nudges.is_empty(), "quiet status mail must not attempt tmux nudge");
+    }
+
+    // Stored durably in SQLite inbox, but waking_unacked_count == 0 & oldest_unacked_age_secs == None
+    assert_eq!(mail::inbox(&conn, "claude", true, 20).unwrap().len(), 4);
+    // Age them past max_unacked_age_secs and verify waking metrics stay 0/None
+    let old = (chrono::Utc::now() - chrono::Duration::hours(2))
+        .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    conn.execute("UPDATE messages SET created_at = ?1 WHERE to_peer = 'claude'", [&old])
+        .unwrap();
+    let health = tmux::probe_peer_health(&ws, &conn, "claude").unwrap();
+    assert_eq!(health.unacked_count, 4);
+    assert_eq!(health.waking_unacked_count, 0);
+    assert!(
+        health.oldest_unacked_age_secs.is_none(),
+        "quiet status mail must not trigger stale-unacked age alerts or breaker trips"
+    );
+
+    // Reactive waiter MUST NOT wake on quiet peer-to-peer status mail (times out cleanly)
+    let quiet_wait = mail::wait_for_events(&ws, &conn, "claude", 1, 50, false).unwrap();
+    assert!(!quiet_wait.woken, "quiet status mail must not wake wait_for_events");
+    assert!(quiet_wait.unread_messages.is_empty());
+
+    // Now send ONE real waking request mail -> wait wakes immediately and returns ALL 5 unread (4 batched + 1 new)
+    mail::send_mail(
+        &ws,
+        &conn,
+        mail::SendMailInput {
+            from_peer: "codex",
+            to_target: "claude",
+            kind: "request",
+            priority: "normal",
+            subject: "Real follow-up",
+            body: "Actionable request",
+            item_id: None,
+            tier_hint: None,
+            thread_id: None,
+            artifact_path: None,
+            allow_nudge: false,
+        },
+    )
+    .unwrap();
+    let real_wait = mail::wait_for_events(&ws, &conn, "claude", 2, 50, false).unwrap();
+    assert!(real_wait.woken);
+    assert_eq!(
+        real_wait.unread_messages.len(),
+        5,
+        "waking event must batch and return previously queued quiet status messages"
+    );
+    let ids: Vec<i64> = real_wait.unread_messages.iter().map(|m| m.id).collect();
+    mail::ack_messages(&conn, &ids, Some("claude")).unwrap();
+
+    // High-priority status mail STILL wakes immediately
+    mail::send_mail(
+        &ws,
+        &conn,
+        mail::SendMailInput {
+            from_peer: "codex",
+            to_target: "claude",
+            kind: "status",
+            priority: "high",
+            subject: "Urgent status update",
+            body: "Needs immediate attention",
+            item_id: None,
+            tier_hint: None,
+            thread_id: None,
+            artifact_path: None,
+            allow_nudge: false,
+        },
+    )
+    .unwrap();
+    let high_wait = mail::wait_for_events(&ws, &conn, "claude", 2, 50, false).unwrap();
+    assert!(high_wait.woken, "status --priority high must still wake immediately");
+    mail::ack_messages(
+        &conn,
+        &high_wait.unread_messages.iter().map(|m| m.id).collect::<Vec<_>>(),
+        Some("claude"),
+    )
+    .unwrap();
+
+    // Operator-originated status mail ALWAYS wakes immediately
+    mail::send_mail(
+        &ws,
+        &conn,
+        mail::SendMailInput {
+            from_peer: "operator",
+            to_target: "claude",
+            kind: "status",
+            priority: "normal",
+            subject: "Operator note",
+            body: "Human update",
+            item_id: None,
+            tier_hint: None,
+            thread_id: None,
+            artifact_path: None,
+            allow_nudge: false,
+        },
+    )
+    .unwrap();
+    let op_wait = mail::wait_for_events(&ws, &conn, "claude", 2, 50, false).unwrap();
+    assert!(op_wait.woken, "operator mail must always wake even when kind=status");
+
+    // Verify catch-up auto-nudge in server::collect_once ignores quiet peer status mail on an idle pane
+    let mut idle_claude = nudge_peer(
+        "claude",
+        24,
+        "fixed",
+        &at_bottom(24, "  Done.\n────────────────────\n❯ \n────────────────────\n  -- INSERT --"),
+        "",
+    );
+    idle_claude.ws.config.health.auto_nudge_on_mail = true;
+    idle_claude
+        .conn
+        .execute(
+            "INSERT INTO messages(thread_id,from_peer,to_peer,kind,priority,subject,body,created_at)
+             VALUES('t-q','codex','claude','status','normal','FYI','quiet',?1)",
+            [&old],
+        )
+        .unwrap();
+    for _ in 0..2 {
+        peerswarm::server::collect_once(&idle_claude.ws, &mut idle_claude.conn, false, false, false, false);
+    }
+    assert_eq!(
+        idle_claude.keys(),
+        String::new(),
+        "catch-up auto-nudge must not wake an idle peer for quiet peer status mail"
+    );
+    let _ = &mut conn;
+}
+
+#[test]
+fn test_duty_steward_routing_mail_and_merge_landing_offload() {
+    use peerswarm::{review, schedule, usage};
+
+    let (_tmp, root) = setup_temp_repo();
+    let ws = Workspace::discover(Some(&root)).unwrap();
+    state::init_workspace(&ws, true).unwrap();
+    let conn = open_workspace_db(&ws).unwrap();
+    let _tmux_guard = tmux::ScopedTestTmuxSocket::new().unwrap();
+
+    // Helper: mark all 3 peers healthy (live waiter_pid = current test PID so `probe_peer_health`
+    // inside `mail::send_mail` keeps them healthy `waiting` with breaker closed even without tmux).
+    let cur_pid = std::process::id() as i64;
+    let mark_all_healthy = |conn: &rusqlite::Connection| {
+        for p in ["agy", "claude", "codex"] {
+            conn.execute(
+                "UPDATE peers
+                 SET status = 'waiting',
+                     waiter_pid = ?1,
+                     waiter_start_ticks = NULL,
+                     breaker_state = 'closed',
+                     breaker_reason = NULL,
+                     schedule_state = 'active'
+                 WHERE id = ?2",
+                rusqlite::params![cur_pid, p],
+            )
+            .unwrap();
+        }
+    };
+    mark_all_healthy(&conn);
+
+    // 1. Baseline when official master (agy) is FULL (no throttling):
+    //    - `--to master --kind request` stays on official master `agy`
+    //    - `--to steward --kind request` from codex picks `claude` (non-excluded, non-master tiebreak)
+    let base_choice = schedule::select_duty_steward(&ws, &conn, &[]).unwrap();
+    assert!(!base_choice.should_offload_master());
+    let base_master_mail = mail::send_mail(
+        &ws,
+        &conn,
+        mail::SendMailInput {
+            from_peer: "codex",
+            to_target: "master",
+            kind: "request",
+            priority: "normal",
+            subject: "Baseline master request",
+            body: "Check this",
+            item_id: None,
+            tier_hint: None,
+            thread_id: None,
+            artifact_path: None,
+            allow_nudge: false,
+        },
+    )
+    .unwrap();
+    assert_eq!(base_master_mail.messages[0].to_peer, "agy");
+
+    let explicit_steward = mail::send_mail(
+        &ws,
+        &conn,
+        mail::SendMailInput {
+            from_peer: "codex",
+            to_target: "steward",
+            kind: "request",
+            priority: "normal",
+            subject: "Routine follow-up",
+            body: "Handle this follow-up",
+            item_id: None,
+            tier_hint: None,
+            thread_id: None,
+            artifact_path: None,
+            allow_nudge: false,
+        },
+    )
+    .unwrap();
+    assert_eq!(explicit_steward.messages[0].to_peer, "claude");
+    assert!(explicit_steward.messages[0].body.contains("[Duty steward:"));
+
+    // Clear inboxes before throttling scenario
+    conn.execute("UPDATE messages SET acked_at = created_at", []).unwrap();
+    mark_all_healthy(&conn);
+
+    // 2. Simulate official master `agy` throttled (`MODERATE`, weekly=18%) while `claude` (82%) & `codex` (70%) are FULL
+    let reset_4d = (chrono::Utc::now() + chrono::Duration::days(4))
+        .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    usage::set_account_quota(&conn, "agy", "default", Some(18.0), Some(80.0), Some(reset_4d.clone())).unwrap();
+    usage::set_account_quota(&conn, "claude", "default", Some(82.0), Some(95.0), Some(reset_4d.clone())).unwrap();
+    usage::set_account_quota(&conn, "codex", "default", Some(70.0), Some(90.0), Some(reset_4d.clone())).unwrap();
+
+    // CLI `schedule --steward --json` selects `claude` with should_offload_master=true
+    let bin = bin_path();
+    let steward_out = Command::new(&bin)
+        .args(["--root", root.to_str().unwrap(), "--json", "schedule", "--steward"])
+        .output()
+        .unwrap();
+    assert!(
+        steward_out.status.success(),
+        "schedule --steward failed: {}",
+        String::from_utf8_lossy(&steward_out.stderr)
+    );
+    let sv: serde_json::Value = serde_json::from_slice(&steward_out.stdout).unwrap();
+    assert_eq!(sv["peer_id"], "claude");
+    assert_eq!(sv["official_master"], "agy");
+    assert_eq!(sv["should_offload_master"], true);
+
+    // Ordinary peer `--to master --kind request` from codex offloads to `claude` (agy gets 0 mail!)
+    let offloaded = mail::send_mail(
+        &ws,
+        &conn,
+        mail::SendMailInput {
+            from_peer: "codex",
+            to_target: "master",
+            kind: "request",
+            priority: "normal",
+            subject: "Can someone verify gate?",
+            body: "Ordinary follow-up",
+            item_id: None,
+            tier_hint: None,
+            thread_id: None,
+            artifact_path: None,
+            allow_nudge: false,
+        },
+    )
+    .unwrap();
+    assert_eq!(offloaded.messages[0].to_peer, "claude");
+    assert!(offloaded.messages[0].body.contains("[Duty steward routing:"));
+    assert!(offloaded.warnings.iter().any(|w| w.contains("duty steward 'claude'")));
+
+    // Ordinary peer `--to master --kind request` from claude excludes sender and offloads to `codex`
+    let offloaded_from_claude = mail::send_mail(
+        &ws,
+        &conn,
+        mail::SendMailInput {
+            from_peer: "claude",
+            to_target: "master",
+            kind: "request",
+            priority: "normal",
+            subject: "Ordinary ask from claude",
+            body: "Please handle",
+            item_id: None,
+            tier_hint: None,
+            thread_id: None,
+            artifact_path: None,
+            allow_nudge: false,
+        },
+    )
+    .unwrap();
+    assert_eq!(offloaded_from_claude.messages[0].to_peer, "codex");
+
+    // Important decisions, blockers, proposals, urgent requests, and operator mail stay strictly pinned to official master `agy`
+    for (from, kind, prio) in [
+        ("codex", "decision", "normal"),
+        ("codex", "blocker", "normal"),
+        ("codex", "proposal", "normal"),
+        ("codex", "request", "urgent"),
+        ("operator", "request", "normal"),
+    ] {
+        let pinned = mail::send_mail(
+            &ws,
+            &conn,
+            mail::SendMailInput {
+                from_peer: from,
+                to_target: "master",
+                kind,
+                priority: prio,
+                subject: &format!("Pinned {from}/{kind}/{prio}"),
+                body: "Must go to official master",
+                item_id: None,
+                tier_hint: None,
+                thread_id: None,
+                artifact_path: None,
+                allow_nudge: false,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            pinned.messages[0].to_peer, "agy",
+            "({from}, {kind}, {prio}) to master must stay pinned to official master"
+        );
+    }
+
+    // Clear inboxes before merge offload checks
+    conn.execute("UPDATE messages SET acked_at = created_at", []).unwrap();
+    mark_all_healthy(&conn);
+
+    // 3. Tier 0 fast-track `merge enqueue` via CLI notifies duty steward `claude`, prints lander, and does NOT wake throttled master `agy` via `--merges`
+    let enq_out = Command::new(&bin)
+        .args([
+            "--root",
+            root.to_str().unwrap(),
+            "merge",
+            "enqueue",
+            "--branch",
+            "work/codex/fast-doc",
+            "--peer",
+            "codex",
+            "--review-tier",
+            "fast",
+            "--summary",
+            "Tiny doc fix",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        enq_out.status.success(),
+        "merge enqueue failed: {}",
+        String::from_utf8_lossy(&enq_out.stderr)
+    );
+    let enq_stdout = String::from_utf8_lossy(&enq_out.stdout);
+    assert!(
+        enq_stdout.contains("duty steward (lander): claude"),
+        "expected duty steward lander printout, got:\n{enq_stdout}"
+    );
+    let claude_inbox = mail::inbox(&conn, "claude", true, 10).unwrap();
+    assert!(
+        claude_inbox
+            .iter()
+            .any(|m| m.subject.contains("Ready to land:") && m.subject.contains("[duty steward]")),
+        "expected fast-track merge enqueue to notify duty steward claude"
+    );
+    assert!(
+        mail::inbox(&conn, "agy", true, 10).unwrap().is_empty(),
+        "throttled master agy must not receive mail for offloaded fast-track merge"
+    );
+    let agy_wait_offloaded = mail::wait_for_events(&ws, &conn, "agy", 1, 50, true).unwrap();
+    assert!(
+        !agy_wait_offloaded.woken,
+        "wait --merges must not wake throttled master while merge is covered by healthy duty steward (<20m)"
+    );
+
+    // Mark fast-track merge as merged and test Tier 1 OCR-approved merge offload + 20m backstop
+    let fast_id = merge::list_merges(&conn, None).unwrap()[0].id;
+    merge::claim_merge(&conn, fast_id, "claude").unwrap();
+    merge::set_merge_status(&conn, fast_id, "merged", "claude", None, None, None).unwrap();
+    conn.execute("UPDATE messages SET acked_at = created_at", []).unwrap();
+    mark_all_healthy(&conn);
+
+    let t1_mg = merge::enqueue_merge_with_review(
+        &conn,
+        None,
+        "work/codex/kern-opt",
+        "dev",
+        Some("abcdef1"),
+        "codex",
+        "standard",
+        None,
+        "Kernel speedup",
+        None,
+    )
+    .unwrap();
+    let rev_req = review::request_review(
+        &ws,
+        &conn,
+        review::RequestReviewInput {
+            kind: "code",
+            author_peer: "codex",
+            reviewer_spec: "claude",
+            requested_tier: "standard",
+            merge_id: Some(t1_mg.id),
+            item_id: None,
+            branch: None,
+            head_sha: None,
+            base_sha: None,
+            artifact_path: None,
+            summary: "Review kernel",
+            engine: "peer",
+            send_mail: false,
+            no_probe: true,
+        },
+    )
+    .unwrap();
+    let rev_id = rev_req.reviews[0].id;
+    // Simulate OCR engine completing the review under reviewer_peer = 'claude'
+    conn.execute("UPDATE reviews SET review_engine = 'ocr' WHERE id = ?1", [rev_id])
+        .unwrap();
+
+    // While review is pending, wait --merges must not wake even when master isn't offloaded
+    let agy_wait_in_review = mail::wait_for_events(&ws, &conn, "agy", 1, 50, true).unwrap();
+    assert!(!agy_wait_in_review.woken);
+
+    // OCR submits approval -> notifies duty steward `claude` (NOT `agy`!) even though actor == 'claude'
+    review::submit_review(
+        &ws,
+        &conn,
+        review::SubmitReviewInput {
+            id: rev_id,
+            actor: "claude",
+            verdict: "approved",
+            actual_tier: Some("standard"),
+            blockers_count: 0,
+            important_count: 0,
+            nits_count: 0,
+            summary: "Looks clean",
+            report_path: None,
+            send_mail: true,
+        },
+    )
+    .unwrap();
+    let claude_ready = mail::inbox(&conn, "claude", true, 10).unwrap();
+    assert!(
+        claude_ready
+            .iter()
+            .any(|m| m.subject.contains("Ready to land:") && m.subject.contains("[duty steward]")),
+        "OCR approval must wake duty steward claude even when reviewer_peer == claude"
+    );
+    assert!(mail::inbox(&conn, "agy", true, 10).unwrap().is_empty());
+
+    // Safety backstop: if the approved merge sits unclaimed for >= 20 minutes, wait --merges wakes master `agy`
+    let stale_ts = (chrono::Utc::now() - chrono::Duration::minutes(25))
+        .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    conn.execute("UPDATE merges SET updated_at = ?1 WHERE id = ?2", rusqlite::params![stale_ts, t1_mg.id])
+        .unwrap();
+    let agy_wait_backstop = mail::wait_for_events(&ws, &conn, "agy", 2, 50, true).unwrap();
+    assert!(
+        agy_wait_backstop.woken,
+        "wait --merges must wake official master after 20m unclaimed backstop"
+    );
+
+    // 4. Draining peer is skipped by duty steward selection (claude draining -> picks codex)
+    mark_all_healthy(&conn);
+    schedule::set_schedule_state(&ws, &conn, "claude", "draining", Some("upgrade")).unwrap();
+    let drained_choice = schedule::select_duty_steward(&ws, &conn, &[]).unwrap();
+    assert_eq!(drained_choice.peer_id, "codex");
+    schedule::set_schedule_state(&ws, &conn, "claude", "active", None).unwrap();
+
+    // 5. If ALL peers are throttled/donors (while agy is still active/healthy), do NOT pointlessly offload `--to master`
+    usage::set_account_quota(&conn, "claude", "default", Some(15.0), Some(80.0), Some(reset_4d.clone())).unwrap();
+    usage::set_account_quota(&conn, "codex", "default", Some(15.0), Some(80.0), Some(reset_4d)).unwrap();
+    let all_donors = mail::send_mail(
+        &ws,
+        &conn,
+        mail::SendMailInput {
+            from_peer: "codex",
+            to_target: "master",
+            kind: "request",
+            priority: "normal",
+            subject: "All donors fallback",
+            body: "Everyone is throttled",
+            item_id: None,
+            tier_hint: None,
+            thread_id: None,
+            artifact_path: None,
+            allow_nudge: false,
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        all_donors.messages[0].to_peer, "agy",
+        "when all peers are donors and master is active, --to master must stay on official master"
+    );
+}

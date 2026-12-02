@@ -463,13 +463,13 @@ fn collect_pass(
                 }
             }
         }
-        // Catch-up nudge: if a peer was busy or in a subagent view when mail arrived, and has
-        // since returned to idle with unread mail and no active `peerswarm wait`, wake it cleanly.
+        // Catch-up nudge: if a peer was busy or in a subagent view when waking mail arrived, and has
+        // since returned to idle with waking unread mail and no active `peerswarm wait`, wake it cleanly.
         if ws.config.health.auto_nudge_on_mail
             && health.pane_alive
             && !health.waiter_alive
             && health.breaker_state != "open"
-            && health.unacked_count > 0
+            && health.waking_unacked_count > 0
             && health.oldest_unacked_age_secs.unwrap_or(0) >= 15
             && tmux::idle_for_nudge(ws, &health)
         {
@@ -480,8 +480,8 @@ fn collect_pass(
                         "INFO",
                         "nudge",
                         &format!(
-                            "Auto-nudged idle peer '{}' ({} unread message(s))",
-                            peer_id, health.unacked_count
+                            "Auto-nudged idle peer '{}' ({} unread, {} waking)",
+                            peer_id, health.unacked_count, health.waking_unacked_count
                         ),
                     );
                 }
@@ -4427,9 +4427,19 @@ fn cached_peer_health(ws: &Workspace, conn: &Connection) -> Result<Vec<tmux::Pee
         let Ok(r) = tmux::get_peer_record(conn, id) else {
             continue;
         };
-        let (unacked, oldest): (i64, Option<String>) = conn
+        let unacked: i64 = conn
             .query_row(
-                "SELECT COUNT(*), MIN(created_at) FROM messages WHERE to_peer = ?1 AND acked_at IS NULL",
+                "SELECT COUNT(*) FROM messages WHERE to_peer = ?1 AND acked_at IS NULL",
+                params![id],
+                |row| row.get(0),
+            )
+            .unwrap_or(0);
+        let (waking_unacked, oldest): (i64, Option<String>) = conn
+            .query_row(
+                &format!(
+                    "SELECT COUNT(*), MIN(created_at) FROM messages WHERE to_peer = ?1 AND acked_at IS NULL AND {}",
+                    mail::SQL_WAKING_MAIL_PREDICATE
+                ),
                 params![id],
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )
@@ -4473,6 +4483,7 @@ fn cached_peer_health(ws: &Workspace, conn: &Connection) -> Result<Vec<tmux::Pee
             breaker_state: r.breaker_state,
             breaker_reason: r.breaker_reason,
             unacked_count: unacked,
+            waking_unacked_count: waking_unacked,
             oldest_unacked_age_secs: oldest_age,
             last_heartbeat_at: r.last_heartbeat_at,
             last_nudge_at: r.last_nudge_at,

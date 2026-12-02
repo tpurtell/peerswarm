@@ -261,6 +261,9 @@ pub enum Commands {
         /// Also enable ignore-throttle override on the `--burst <peer>` target
         #[arg(long)]
         ignore_throttle: bool,
+        /// Show the pacing-selected duty steward for ordinary operational follow-ups & merge landings
+        #[arg(long)]
+        steward: bool,
     },
 
     /// Restart-proof durable detached background jobs (systemd-run --user locally or over SSH)
@@ -535,11 +538,11 @@ pub enum PeerCmd {
 
 #[derive(Debug, Subcommand)]
 pub enum MailCmd {
-    /// Send a message to another peer, `master`, or `all`
+    /// Send a message to another peer, `master`, `steward`, `operator`, or `all`
     Send {
         #[arg(long)]
         from: Option<String>,
-        /// Recipient peer ID, `master`, or `all`
+        /// Recipient peer ID, `master`, `steward` (pacing-selected duty steward), `operator`, or `all`
         #[arg(long)]
         to: String,
         #[arg(long)]
@@ -548,7 +551,7 @@ pub enum MailCmd {
         body: Option<String>,
         #[arg(long)]
         body_file: Option<PathBuf>,
-        /// request|assign|status|proposal|review|decision|blocker|alert|reply|chat (operator status replies use chat)
+        /// request|assign|status|proposal|review|decision|blocker|alert|reply|chat (peer `status` is quiet unless --priority high|urgent)
         #[arg(long, default_value = "request")]
         kind: String,
         /// low|normal|high|urgent

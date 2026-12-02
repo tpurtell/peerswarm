@@ -68,6 +68,9 @@ pub struct PeerHealth {
     pub breaker_state: String,
     pub breaker_reason: Option<String>,
     pub unacked_count: i64,
+    /// Unacked messages that actively wake/nudge this peer (excludes quiet peer-to-peer low/normal `status` mail).
+    #[serde(default)]
+    pub waking_unacked_count: i64,
     pub oldest_unacked_age_secs: Option<i64>,
     pub last_heartbeat_at: Option<String>,
     pub last_nudge_at: Option<String>,
@@ -5984,8 +5987,16 @@ pub(crate) fn probe_peer_health_and_screen(ws: &Workspace, conn: &Connection, pe
         _ => false,
     };
 
-    let (unacked_count, oldest_created): (i64, Option<String>) = conn.query_row(
-        "SELECT COUNT(*), MIN(created_at) FROM messages WHERE to_peer = ?1 AND acked_at IS NULL",
+    let unacked_count: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM messages WHERE to_peer = ?1 AND acked_at IS NULL",
+        params![peer_id],
+        |r| r.get(0),
+    )?;
+    let (waking_unacked_count, oldest_created): (i64, Option<String>) = conn.query_row(
+        &format!(
+            "SELECT COUNT(*), MIN(created_at) FROM messages WHERE to_peer = ?1 AND acked_at IS NULL AND {}",
+            crate::mail::SQL_WAKING_MAIL_PREDICATE
+        ),
         params![peer_id],
         |r| Ok((r.get(0)?, r.get(1)?)),
     )?;
@@ -6116,10 +6127,10 @@ pub(crate) fn probe_peer_health_and_screen(ws: &Workspace, conn: &Connection, pe
         Some(diagnostic.clone().unwrap_or_else(|| "quota or auth exhausted".to_string()))
     } else if !pane_alive && !waiter_alive {
         Some("peer tmux pane is not running".to_string())
-    } else if unacked_count >= ws.config.health.max_unacked_depth {
+    } else if waking_unacked_count >= ws.config.health.max_unacked_depth {
         Some(format!(
             "unacked inbox depth {} >= threshold {}",
-            unacked_count, ws.config.health.max_unacked_depth
+            waking_unacked_count, ws.config.health.max_unacked_depth
         ))
     } else if let Some(age) = oldest_unacked_age_secs {
         if age >= ws.config.health.max_unacked_age_secs && status != "busy" {
@@ -6149,7 +6160,7 @@ pub(crate) fn probe_peer_health_and_screen(ws: &Workspace, conn: &Connection, pe
         breaker_reason = Some(reason);
     } else if breaker_state == "open"
         && matches!(status.as_str(), "idle" | "busy" | "waiting")
-        && unacked_count < ws.config.health.max_unacked_depth
+        && waking_unacked_count < ws.config.health.max_unacked_depth
     {
         // Auto-recover breaker once peer is healthy and queue drained
         breaker_state = "closed".to_string();
@@ -6234,6 +6245,7 @@ pub(crate) fn probe_peer_health_and_screen(ws: &Workspace, conn: &Connection, pe
         breaker_state,
         breaker_reason,
         unacked_count,
+        waking_unacked_count,
         oldest_unacked_age_secs,
         last_heartbeat_at: rec.last_heartbeat_at,
         last_nudge_at: rec.last_nudge_at,
