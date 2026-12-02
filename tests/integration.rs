@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 use tempfile::TempDir;
 
 mod push_alerts;
+mod raw_job_files;
 mod redact_cuts;
 
 /// Review #168 (B1): Runs single-threaded BEFORE `main()` and BEFORE `cargo test` spawns any

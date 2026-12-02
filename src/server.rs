@@ -2490,6 +2490,10 @@ fn handle_sse_stream(
     Ok(())
 }
 
+/// Item #123: raw job files (see `jobs::is_raw_job_file_rel`) are refused, before and after following links.
+const RAW_JOB_FILE_REFUSAL: &str =
+    "raw job logs, scripts, and unit files are not served via /api/artifact; open the job page instead";
+
 fn serve_artifact(
     stream: &mut TcpStream,
     ws: &Workspace,
@@ -2505,6 +2509,9 @@ fn serve_artifact(
             403,
             "private OCR diagnostic files are never served via /api/artifact",
         );
+    }
+    if jobs::is_raw_job_file_rel(&rel) {
+        return write_json_error(stream, 403, RAW_JOB_FILE_REFUSAL);
     }
     if rel.contains("..") || rel.starts_with('/') {
         return write_json_error(stream, 403, "path outside artifacts directory forbidden");
@@ -2526,6 +2533,9 @@ fn serve_artifact(
             403,
             "private OCR diagnostic files are never served via /api/artifact",
         );
+    }
+    if jobs::is_raw_job_file_path(ws, &resolved) {
+        return write_json_error(stream, 403, RAW_JOB_FILE_REFUSAL);
     }
     if !resolved.starts_with(&base) || !resolved.is_file() {
         return write_json_error(stream, 403, "path outside artifacts directory forbidden");
@@ -2605,9 +2615,9 @@ fn serve_job_log(
         Ok(j) => j,
         Err(e) => return write_json_error(stream, 404, &e.to_string()),
     };
-    let raw_content = jobs::read_job_logs(ws, &conn, &job.id.to_string(), lines)
+    let raw_content = jobs::read_job_logs_for_api(ws, &job, lines)
         .unwrap_or_else(|e| format!("(failed reading log: {e})"));
-    let content = sessions::redact_secrets_for_workspace(ws, &raw_content);
+    let content = redact_then_cut_job_log(ws, &raw_content, lines);
     let payload = serde_json::json!({
         "id": job.id,
         "name": job.name,
@@ -2628,6 +2638,14 @@ fn serve_job_log(
         accept_gzip,
         renew_cookie,
     )
+}
+
+/// Item #123: the log was read with `jobs::API_JOB_LOG_OVERLAP_LINES` extra lines above the `lines` asked for.
+/// Redact all of it first, so a secret that starts above the cut is seen whole, then keep the last `lines`.
+fn redact_then_cut_job_log(ws: &Workspace, raw: &str, lines: usize) -> String {
+    let redacted = sessions::redact_secrets_for_workspace(ws, raw);
+    let all: Vec<&str> = redacted.lines().collect();
+    all[all.len().saturating_sub(lines)..].join("\n")
 }
 
 fn build_peer_detail_json(ws: &Workspace, peer_id: &str) -> Result<String> {

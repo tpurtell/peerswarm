@@ -101,4 +101,37 @@ for (const other of ['/?inbox=1', '/?inbox=1#now', '/?inbox=1#ask/6', '/?inbox=1
   began = start(other);
   assert.deepEqual([began.did.at(-1), began.search, began.hash], ['needs-you', '', '#now'], other);
 }
+
+// ---------- Raw job files (item #123) ----------
+// A legacy alert's raw log chip, or a job file path in a message, opens a short note. The page never asks the
+// artifact endpoint or the summary for it; the alert's job #<id> link opens the redacted log.
+const artifactCode = part('function relArtifact(p) {', '\n}\n') + part('function isRawJobFilePath(rel) {', '\n}\n') + part('async function openArtifact(path) {', '\n}\n');
+async function openPath(path) {
+  const did = [];
+  const c = {
+    did, DOC: null, SNAP: { artifacts: [] },
+    artifactByPath: () => null, isLinkPath: () => false, isLinkArtifact: () => false,
+    openDoc: (d) => { c.DOC = d; did.push(['doc', d.text || '']); },
+    api: async (url) => { did.push(['api', url]); return { status: 200, ok: true, json: async () => ({ content: 'normal report' }) }; },
+    loadSummary: async (kind, id) => { did.push(['summary', kind, id]); return { state: 'none' }; },
+    docDiscussion: (_d, kind, id) => did.push(['discussion', kind, id]),
+    esc: String, tag: String, pn: String, chip: String, fmtTok: String, agoWords: String, renderDoc: () => {},
+    docKind: () => 'md', ctxArtifact: (id) => ({ id }),
+  };
+  vm.runInNewContext(`${artifactCode}\nthis.open = openArtifact;`, c);
+  await c.open(path);
+  await new Promise((res) => setImmediate(res));
+  return did;
+}
+const RAW_NOTE = 'Job logs and scripts are not served as raw artifacts. Open this job from the Jobs page (or click its job # chip) to view the redacted log.';
+for (const raw of ['data/2026/12/02/job-gate-20261202-101010.log', 'data/2026/12/02/job-x.sh', 'data/2026/12/02/JOB-X.EXIT', 'data/2026/12/02/job-x.exit.tmp',
+  'data/remote-units/peerswarm-x.service', '/home/u/peerswarm.state/work/data/2026/12/02/job-x.log']) {
+  assert.deepEqual(await openPath(raw), [['doc', RAW_NOTE]], raw);
+}
+for (const normal of ['data/2026/12/02/job-audit.md', 'data/2026/12/02/my-job-report.md', 'data/2026/12/02/job-summary.json', 'data/2026/12/02/job-notes.txt']) {
+  const did = await openPath(normal);
+  assert.ok(did.some((x) => x[0] === 'api' && x[1] === '/api/artifact?path=' + encodeURIComponent(normal)), normal);
+  assert.ok(did.some((x) => x[0] === 'summary' && x[2] === normal), normal);
+}
+
 console.log('Alert link checks passed');
