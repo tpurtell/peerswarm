@@ -525,6 +525,8 @@ pub struct PeerPacingSnapshot {
     pub schedule_state: String,
     pub routing_status: String,
     pub active_wip: usize,
+    pub in_progress_items: usize,
+    pub live_exec: usize,
     pub max_wip: usize,
     pub running_subagents: i64,
     pub running_jobs: i64,
@@ -548,6 +550,8 @@ pub struct PokeCandidateItem {
     pub kind: String,
     pub tier: String,
     pub owner_peer: Option<String>,
+    pub milestone_title: Option<String>,
+    pub is_active_milestone: bool,
     pub pinned_target: Option<String>,
     pub gpu_affinity: bool,
     pub donor_owned: bool,
@@ -557,10 +561,28 @@ pub struct PokeCandidateItem {
 }
 
 #[derive(Debug, Clone, Serialize)]
+pub struct PokeStalledItem {
+    pub id: i64,
+    pub priority: String,
+    pub kind: String,
+    pub owner_peer: Option<String>,
+    pub milestone_title: Option<String>,
+    pub is_active_milestone: bool,
+    pub gpu_affinity: bool,
+    pub idle_mins: i64,
+    pub peer_running_subagents: i64,
+    pub peer_running_jobs: i64,
+    pub title: String,
+    pub latest_comment: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
 pub struct PokeBlockedItem {
     pub id: i64,
     pub priority: String,
     pub owner_peer: Option<String>,
+    pub milestone_title: Option<String>,
+    pub is_active_milestone: bool,
     pub open_sql_deps: Vec<i64>,
     pub title: String,
     pub latest_comment: Option<String>,
@@ -573,14 +595,30 @@ pub struct SchedulingPokePlan {
     pub surplus_peers: Vec<String>,
     pub donor_peers: Vec<String>,
     pub peers: Vec<PeerPacingSnapshot>,
+    pub active_milestone_title: Option<String>,
     pub held_hw_locks: i64,
     pub running_gpu_jobs: i64,
     pub gpu_avg_util_pct: Option<f64>,
     pub rebase_risk: String,
+    pub stalled_in_progress: Vec<PokeStalledItem>,
     pub candidates: Vec<PokeCandidateItem>,
     pub blocked_items: Vec<PokeBlockedItem>,
     pub subject: String,
     pub body: String,
+}
+
+fn format_milestone_tag(title: Option<&str>, is_active: bool, has_active_milestone: bool) -> String {
+    if is_active {
+        format!("ms:{} (active)", title.unwrap_or("active"))
+    } else if let Some(t) = title {
+        if has_active_milestone {
+            format!("ms:{t} (other)")
+        } else {
+            format!("ms:{t}")
+        }
+    } else {
+        "ms:none".to_string()
+    }
 }
 
 fn compact_snippet(ws: &Workspace, raw: &str, max_chars: usize) -> String {
@@ -670,6 +708,14 @@ pub fn build_scheduling_poke_plan_at(
             .unwrap_or_else(|| "FULL".to_string());
         let standby_ready = peer_budget.map(|b| b.standby_accounts_ready).unwrap_or(0);
         let active_wip = *budget.cluster.active_wip_by_peer.get(peer_id).unwrap_or(&0);
+        let in_progress_items: usize = conn
+            .query_row(
+                "SELECT COUNT(*) FROM items WHERE owner_peer = ?1 AND status = 'in_progress'",
+                params![peer_id],
+                |r| r.get::<_, i64>(0),
+            )
+            .unwrap_or(0)
+            .max(0) as usize;
         let running_subagents: i64 = conn
             .query_row(
                 "SELECT COUNT(*) FROM subagents WHERE peer_id = ?1 AND status = 'running'",
@@ -684,6 +730,7 @@ pub fn build_scheduling_poke_plan_at(
                 |r| r.get(0),
             )
             .unwrap_or(0);
+        let live_exec = (running_subagents.max(0) + running_jobs.max(0)) as usize;
         let tokens_3h: i64 = conn
             .query_row(
                 "SELECT COALESCE(SUM(input_tokens + cache_read_tokens + output_tokens), 0)
@@ -726,7 +773,9 @@ pub fn build_scheduling_poke_plan_at(
         let actual_pct_per_hr = pool_pacing
             .and_then(|p| p.actual_rate_pct_per_hr)
             .or_else(|| {
-                if tokens_3h == 0 && running_subagents == 0 && running_jobs == 0 {
+                // Detached shell jobs do not consume LLM tokens; 0 tokens in 3h with 0 active
+                // subagents means live LLM quota burn is genuinely 0.0%/hr.
+                if tokens_3h == 0 && running_subagents == 0 {
                     Some(0.0)
                 } else {
                     None
@@ -783,11 +832,20 @@ pub fn build_scheduling_poke_plan_at(
             && (projected_leftover.is_some_and(|l| l >= min_surplus) || projected_waste >= min_surplus);
         let eff_max_wip = if urgent_expiring { max_wip + 2 } else { max_wip };
 
+        // Check live execution headroom (`running_subagents + running_jobs < eff_max_wip`), NOT
+        // raw ticket-board `active_wip` (`in_progress + review`): parked `in_progress` tickets
+        // with 0 active subagents/jobs must NEVER strip a peer of SURPLUS status!
         let is_surplus = ineligible_reason.is_none()
             && !is_donor
-            && active_wip < eff_max_wip
+            && live_exec < eff_max_wip
             && (will_outlast_reset
                 || (standby_ready > 0 && running_subagents == 0 && running_jobs == 0));
+
+        let parked_tag = if active_wip >= eff_max_wip && live_exec < eff_max_wip {
+            format!(" [parked_wip={active_wip}, exec={live_exec}]")
+        } else {
+            String::new()
+        };
 
         let (role, note) = if let Some(why) = ineligible_reason {
             ("ineligible".to_string(), why)
@@ -814,12 +872,12 @@ pub fn build_scheduling_poke_plan_at(
             let urgent_tag = if urgent_expiring { "URGENT <12h reset: " } else { "" };
             let reason = if let (Some(rem), Some(hrs)) = (weekly_rem, hours_to_reset) {
                 format!(
-                    "{urgent_tag}will waste above {:.0}% reserve ({:.1}% left, {:.1}h to next reset, {}, wip={}/{}, subs={}, jobs={})",
+                    "{urgent_tag}will waste above {:.0}% reserve ({:.1}% left, {:.1}h to next reset, {}, wip={}/{}, subs={}, jobs={}){parked_tag}",
                     target_reserve, rem, hrs, rate_str, active_wip, eff_max_wip, running_subagents, running_jobs
                 )
             } else {
                 format!(
-                    "spare capacity (standby={}, {}, wip={}/{}, subs={}, jobs={})",
+                    "spare capacity (standby={}, {}, wip={}/{}, subs={}, jobs={}){parked_tag}",
                     standby_ready, rate_str, active_wip, eff_max_wip, running_subagents, running_jobs
                 )
             };
@@ -827,7 +885,10 @@ pub fn build_scheduling_poke_plan_at(
         } else {
             (
                 "balanced".to_string(),
-                format!("{} (w={:.2}) wip={}/{}, subs={}, jobs={}", routing_status, routing_weight, active_wip, max_wip, running_subagents, running_jobs),
+                format!(
+                    "{} (w={:.2}) wip={}/{}, subs={}, jobs={}{parked_tag}",
+                    routing_status, routing_weight, active_wip, max_wip, running_subagents, running_jobs
+                ),
             )
         };
 
@@ -838,7 +899,9 @@ pub fn build_scheduling_poke_plan_at(
             _ => 0.0,
         };
         let standby_bonus = if standby_ready > 0 { 8.0 } else { 0.0 };
-        let wip_pen = (active_wip as f64 / eff_max_wip as f64) * 10.0;
+        let exec_pen = (live_exec.min(eff_max_wip) as f64 / eff_max_wip as f64) * 10.0;
+        let parked_pen = (active_wip.min(eff_max_wip) as f64 / eff_max_wip as f64) * 2.0;
+        let wip_pen = exec_pen + parked_pen;
         let surplus_score = pace_delta.unwrap_or(0.0)
             + (projected_leftover.unwrap_or(0.0).max(projected_waste) * 0.25).clamp(-10.0, 20.0)
             + urgency_bonus
@@ -852,6 +915,8 @@ pub fn build_scheduling_poke_plan_at(
             schedule_state: rec.schedule_state,
             routing_status,
             active_wip,
+            in_progress_items,
+            live_exec,
             max_wip: eff_max_wip,
             running_subagents,
             running_jobs,
@@ -887,8 +952,9 @@ pub fn build_scheduling_poke_plan_at(
         .collect();
 
     // Pick selector peer: largest pacing surplus (preferring idle/waiting over busy),
-    // never choosing an over-burning donor or ineligible peer. For GPU-idle pokes when
-    // no peer has a positive pacing reading yet, fall back to master if eligible.
+    // never choosing an over-burning donor or ineligible peer when any surplus/balanced
+    // peer is available. For GPU-idle pokes with no surplus peer, prefer balanced peers
+    // before falling back to master.
     let selector_peer = {
         let mut surplus_ranked: Vec<&PeerPacingSnapshot> =
             peers.iter().filter(|p| p.role == "surplus").collect();
@@ -907,15 +973,27 @@ pub fn build_scheduling_poke_plan_at(
         if let Some(best) = surplus_ranked.first() {
             Some(best.peer_id.clone())
         } else if kind == SchedulingPokeKind::GpuIdle {
-            let master_ok = peers
-                .iter()
-                .find(|p| p.peer_id == ws.config.project.master && p.role != "ineligible");
-            master_ok
+            let mut balanced_ranked: Vec<&PeerPacingSnapshot> =
+                peers.iter().filter(|p| p.role == "balanced").collect();
+            balanced_ranked.sort_by(|a, b| {
+                let a_busy = !matches!(a.status.as_str(), "idle" | "waiting");
+                let b_busy = !matches!(b.status.as_str(), "idle" | "waiting");
+                a_busy
+                    .cmp(&b_busy)
+                    .then_with(|| {
+                        b.surplus_score
+                            .partial_cmp(&a.surplus_score)
+                            .unwrap_or(std::cmp::Ordering::Equal)
+                    })
+                    .then_with(|| a.peer_id.cmp(&b.peer_id))
+            });
+            balanced_ranked
+                .first()
                 .map(|p| p.peer_id.clone())
                 .or_else(|| {
                     peers
                         .iter()
-                        .find(|p| p.role == "balanced")
+                        .find(|p| p.peer_id == ws.config.project.master && p.role != "ineligible")
                         .map(|p| p.peer_id.clone())
                 })
                 .or_else(|| Some(ws.config.project.master.clone()))
@@ -924,44 +1002,193 @@ pub fn build_scheduling_poke_plan_at(
         }
     };
 
-    // Active milestone filter (prefer the active open milestone if one exists).
-    let active_milestone_id: Option<i64> = conn
-        .query_row(
-            "SELECT id FROM milestones WHERE status = 'open' ORDER BY is_active DESC, id ASC LIMIT 1",
-            [],
-            |r| r.get(0),
-        )
-        .optional()
-        .unwrap_or(None);
+    // Load all open milestones so active-milestone items rank first while non-active open
+    // milestones (e.g., backlog) ALWAYS fill remaining candidate slots clearly marked.
+    let mut open_milestones: std::collections::HashMap<i64, (String, bool)> =
+        std::collections::HashMap::new();
+    let mut active_milestone_id: Option<i64> = None;
+    let mut active_milestone_title: Option<String> = None;
+    {
+        let mut mstmt = conn.prepare(
+            "SELECT id, title, is_active FROM milestones WHERE status = 'open' ORDER BY is_active DESC, id ASC",
+        )?;
+        let mrows = mstmt
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, i64>(2)? != 0,
+                ))
+            })?
+            .filter_map(|r| r.ok())
+            .collect::<Vec<_>>();
+        for (mid, mtitle, is_act) in mrows {
+            if active_milestone_id.is_none() {
+                active_milestone_id = Some(mid);
+                active_milestone_title = Some(mtitle.clone());
+            }
+            open_milestones.insert(mid, (mtitle, is_act));
+        }
+    }
+    let has_active_ms = active_milestone_id.is_some();
 
-    // Pre-filter unblocked `open` items from SQLite (zero LLM tokens).
+    // Detect stalled `in_progress` items (0 running jobs and idle >= 10m with 0 owner subagents,
+    // or idle >= 30m regardless, or GPU-affinity item with 0 running jobs idle >= 10m on GpuIdle).
+    let mut stalled_in_progress = Vec::new();
+    {
+        let mut sstmt = conn.prepare(
+            "SELECT i.id, i.priority, i.kind, i.owner_peer, i.labels, i.title, i.body, i.milestone_id, i.updated_at
+             FROM items i
+             LEFT JOIN milestones m ON m.id = i.milestone_id
+             WHERE i.status = 'in_progress'
+               AND (i.milestone_id IS NULL OR m.status = 'open')
+             ORDER BY i.id ASC",
+        )?;
+        let srows = sstmt
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, Option<String>>(3)?,
+                    r.get::<_, String>(4)?,
+                    r.get::<_, String>(5)?,
+                    r.get::<_, String>(6)?,
+                    r.get::<_, Option<i64>>(7)?,
+                    r.get::<_, String>(8)?,
+                ))
+            })?
+            .filter_map(|r| r.ok())
+            .collect::<Vec<_>>();
+
+        for (id, priority, item_kind, owner_peer, labels, title, body, milestone_id, updated_at) in srows {
+            if item_is_held(&labels) {
+                continue;
+            }
+            let item_running_jobs: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM jobs WHERE item_id = ?1 AND status = 'running'",
+                    params![id],
+                    |r| r.get(0),
+                )
+                .unwrap_or(0);
+            if item_running_jobs > 0 {
+                continue;
+            }
+            let latest_cmt: Option<(String, String, String)> = conn
+                .query_row(
+                    "SELECT author, body, created_at FROM item_comments WHERE item_id = ?1 ORDER BY id DESC LIMIT 1",
+                    params![id],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .optional()
+                .unwrap_or(None);
+            let latest_job_fin: Option<String> = conn
+                .query_row(
+                    "SELECT MAX(COALESCE(finished_at, started_at)) FROM jobs WHERE item_id = ?1",
+                    params![id],
+                    |r| r.get(0),
+                )
+                .optional()
+                .unwrap_or(None)
+                .flatten();
+
+            let mut last_ts = DateTime::parse_from_rfc3339(&updated_at)
+                .ok()
+                .map(|d| d.with_timezone(&Utc));
+            if let Some((_, _, ref cts)) = latest_cmt {
+                if let Ok(dt) = DateTime::parse_from_rfc3339(cts) {
+                    let dt = dt.with_timezone(&Utc);
+                    if last_ts.map(|cur| dt > cur).unwrap_or(true) {
+                        last_ts = Some(dt);
+                    }
+                }
+            }
+            if let Some(ref jts) = latest_job_fin {
+                if let Ok(dt) = DateTime::parse_from_rfc3339(jts) {
+                    let dt = dt.with_timezone(&Utc);
+                    if last_ts.map(|cur| dt > cur).unwrap_or(true) {
+                        last_ts = Some(dt);
+                    }
+                }
+            }
+            let idle_mins = last_ts
+                .map(|dt| (now - dt).num_minutes().max(0))
+                .unwrap_or(0);
+
+            let owner_snap = owner_peer
+                .as_deref()
+                .and_then(|op| peers.iter().find(|p| p.peer_id == op));
+            let peer_running_subagents = owner_snap.map(|p| p.running_subagents).unwrap_or(0);
+            let peer_running_jobs = owner_snap.map(|p| p.running_jobs).unwrap_or(0);
+            let gpu_affinity = item_has_gpu_affinity(&item_kind, &labels);
+
+            let is_stalled = (peer_running_subagents == 0 && idle_mins >= 10)
+                || idle_mins >= 30
+                || (kind == SchedulingPokeKind::GpuIdle && gpu_affinity && idle_mins >= 10);
+            if !is_stalled {
+                continue;
+            }
+
+            let milestone_title = milestone_id
+                .and_then(|mid| open_milestones.get(&mid).map(|(t, _)| t.clone()));
+            let is_active_milestone =
+                active_milestone_id.is_some() && milestone_id == active_milestone_id;
+            let latest_comment = match latest_cmt {
+                Some((author, cbody, _)) => Some(format!("{author}: {}", compact_snippet(ws, &cbody, 150))),
+                None if !body.trim().is_empty() => Some(compact_snippet(ws, &body, 140)),
+                None => None,
+            };
+
+            stalled_in_progress.push(PokeStalledItem {
+                id,
+                priority,
+                kind: item_kind,
+                owner_peer,
+                milestone_title,
+                is_active_milestone,
+                gpu_affinity,
+                idle_mins,
+                peer_running_subagents,
+                peer_running_jobs,
+                title: compact_snippet(ws, &title, 96),
+                latest_comment,
+            });
+        }
+
+        stalled_in_progress.sort_by(|a, b| {
+            let gpu_cmp = if kind == SchedulingPokeKind::GpuIdle {
+                b.gpu_affinity.cmp(&a.gpu_affinity)
+            } else {
+                std::cmp::Ordering::Equal
+            };
+            gpu_cmp
+                .then_with(|| b.is_active_milestone.cmp(&a.is_active_milestone))
+                .then_with(|| priority_rank(&a.priority).cmp(&priority_rank(&b.priority)))
+                .then_with(|| b.idle_mins.cmp(&a.idle_mins))
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        stalled_in_progress.truncate(10);
+    }
+
+    // Pre-filter unblocked `open` items from ALL open milestones (+ unmilestoned), ranking
+    // active-milestone items first and clearly marking overflow milestones.
     let mut raw_candidates = Vec::new();
-    let sql = if active_milestone_id.is_some() {
-        "SELECT id, priority, kind, tier, owner_peer, labels, title, body
-         FROM items
-         WHERE status = 'open'
-           AND (milestone_id = ?1 OR milestone_id IS NULL)
-           AND NOT EXISTS (
-               SELECT 1 FROM item_deps d
-               JOIN items b ON b.id = d.blocker_id
-               WHERE d.blocked_id = items.id AND b.status != 'done'
-           )
-         ORDER BY id ASC"
-    } else {
-        "SELECT id, priority, kind, tier, owner_peer, labels, title, body
-         FROM items
-         WHERE status = 'open'
-           AND NOT EXISTS (
-               SELECT 1 FROM item_deps d
-               JOIN items b ON b.id = d.blocker_id
-               WHERE d.blocked_id = items.id AND b.status != 'done'
-           )
-         ORDER BY id ASC"
-    };
+    let sql = "SELECT i.id, i.priority, i.kind, i.tier, i.owner_peer, i.labels, i.title, i.body, i.milestone_id
+               FROM items i
+               LEFT JOIN milestones m ON m.id = i.milestone_id
+               WHERE i.status = 'open'
+                 AND (i.milestone_id IS NULL OR m.status = 'open')
+                 AND NOT EXISTS (
+                     SELECT 1 FROM item_deps d
+                     JOIN items b ON b.id = d.blocker_id
+                     WHERE d.blocked_id = i.id AND b.status != 'done'
+                 )
+               ORDER BY i.id ASC";
 
     let mut stmt = conn.prepare(sql)?;
-    let rows_iter = if let Some(ms_id) = active_milestone_id {
-        stmt.query_map(params![ms_id], |r| {
+    let rows_iter = stmt
+        .query_map([], |r| {
             Ok((
                 r.get::<_, i64>(0)?,
                 r.get::<_, String>(1)?,
@@ -971,28 +1198,13 @@ pub fn build_scheduling_poke_plan_at(
                 r.get::<_, String>(5)?,
                 r.get::<_, String>(6)?,
                 r.get::<_, String>(7)?,
+                r.get::<_, Option<i64>>(8)?,
             ))
         })?
         .filter_map(|r| r.ok())
-        .collect::<Vec<_>>()
-    } else {
-        stmt.query_map([], |r| {
-            Ok((
-                r.get::<_, i64>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, String>(2)?,
-                r.get::<_, String>(3)?,
-                r.get::<_, Option<String>>(4)?,
-                r.get::<_, String>(5)?,
-                r.get::<_, String>(6)?,
-                r.get::<_, String>(7)?,
-            ))
-        })?
-        .filter_map(|r| r.ok())
-        .collect::<Vec<_>>()
-    };
+        .collect::<Vec<_>>();
 
-    for (id, priority, item_kind, tier, owner_peer, labels, title, body) in rows_iter {
+    for (id, priority, item_kind, tier, owner_peer, labels, title, body, milestone_id) in rows_iter {
         if item_is_held(&labels) {
             continue;
         }
@@ -1013,6 +1225,10 @@ pub fn build_scheduling_poke_plan_at(
             .as_deref()
             .is_some_and(|o| donor_peers.iter().any(|d| d == o));
         let gpu_affinity = item_has_gpu_affinity(&item_kind, &labels);
+        let milestone_title = milestone_id
+            .and_then(|mid| open_milestones.get(&mid).map(|(t, _)| t.clone()));
+        let is_active_milestone =
+            active_milestone_id.is_some() && milestone_id == active_milestone_id;
         let active_worktrees: i64 = conn
             .query_row(
                 "SELECT COUNT(*) FROM worktrees WHERE item_id = ?1",
@@ -1040,6 +1256,8 @@ pub fn build_scheduling_poke_plan_at(
             kind: item_kind,
             tier,
             owner_peer,
+            milestone_title,
+            is_active_milestone,
             pinned_target,
             gpu_affinity,
             donor_owned,
@@ -1067,6 +1285,7 @@ pub fn build_scheduling_poke_plan_at(
                 .is_some_and(|o| surplus_peers.iter().any(|s| s == o));
 
         gpu_cmp
+            .then_with(|| b.is_active_milestone.cmp(&a.is_active_milestone))
             .then_with(|| priority_rank(&a.priority).cmp(&priority_rank(&b.priority)))
             .then_with(|| b_pref.cmp(&a_pref))
             .then_with(|| a.active_worktrees.cmp(&b.active_worktrees))
@@ -1074,45 +1293,30 @@ pub fn build_scheduling_poke_plan_at(
     });
     raw_candidates.truncate(max_candidates);
 
-    // Fetch up to 8 blocked items so the selector can release any whose real blocker cleared.
+    // Fetch up to 8 blocked items across open milestones (active milestone first) so the selector
+    // can release any whose real blocker cleared.
     let mut blocked_items = Vec::new();
-    let blocked_sql = if active_milestone_id.is_some() {
-        "SELECT id, priority, owner_peer, title FROM items
-         WHERE status = 'blocked' AND (milestone_id = ?1 OR milestone_id IS NULL)
-         ORDER BY id ASC LIMIT 8"
-    } else {
-        "SELECT id, priority, owner_peer, title FROM items
-         WHERE status = 'blocked'
-         ORDER BY id ASC LIMIT 8"
-    };
+    let blocked_sql = "SELECT i.id, i.priority, i.owner_peer, i.title, i.milestone_id
+                       FROM items i
+                       LEFT JOIN milestones m ON m.id = i.milestone_id
+                       WHERE i.status = 'blocked'
+                         AND (i.milestone_id IS NULL OR m.status = 'open')
+                       ORDER BY i.id ASC";
     let mut bstmt = conn.prepare(blocked_sql)?;
-    let blocked_rows = if let Some(ms_id) = active_milestone_id {
-        bstmt
-            .query_map(params![ms_id], |r| {
-                Ok((
-                    r.get::<_, i64>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, Option<String>>(2)?,
-                    r.get::<_, String>(3)?,
-                ))
-            })?
-            .filter_map(|r| r.ok())
-            .collect::<Vec<_>>()
-    } else {
-        bstmt
-            .query_map([], |r| {
-                Ok((
-                    r.get::<_, i64>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, Option<String>>(2)?,
-                    r.get::<_, String>(3)?,
-                ))
-            })?
-            .filter_map(|r| r.ok())
-            .collect::<Vec<_>>()
-    };
+    let blocked_rows = bstmt
+        .query_map([], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, Option<String>>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, Option<i64>>(4)?,
+            ))
+        })?
+        .filter_map(|r| r.ok())
+        .collect::<Vec<_>>();
 
-    for (id, priority, owner_peer, title) in blocked_rows {
+    for (id, priority, owner_peer, title, milestone_id) in blocked_rows {
         let mut dstmt = conn.prepare(
             "SELECT b.id FROM item_deps d JOIN items b ON b.id = d.blocker_id
              WHERE d.blocked_id = ?1 AND b.status != 'done' ORDER BY b.id ASC",
@@ -1130,31 +1334,51 @@ pub fn build_scheduling_poke_plan_at(
             .optional()
             .unwrap_or(None)
             .map(|(a, b)| format!("{a}: {}", compact_snippet(ws, &b, 160)));
+        let milestone_title = milestone_id
+            .and_then(|mid| open_milestones.get(&mid).map(|(t, _)| t.clone()));
+        let is_active_milestone =
+            active_milestone_id.is_some() && milestone_id == active_milestone_id;
         blocked_items.push(PokeBlockedItem {
             id,
             priority,
             owner_peer,
+            milestone_title,
+            is_active_milestone,
             open_sql_deps,
             title: compact_snippet(ws, &title, 90),
             latest_comment,
         });
     }
+    blocked_items.sort_by(|a, b| {
+        b.is_active_milestone
+            .cmp(&a.is_active_milestone)
+            .then_with(|| priority_rank(&a.priority).cmp(&priority_rank(&b.priority)))
+            .then_with(|| a.id.cmp(&b.id))
+    });
+    blocked_items.truncate(8);
 
     let gpu_avg = budget.cluster.gpu_avg_util_pct;
+    let stalled_prefix = if stalled_in_progress.is_empty() {
+        String::new()
+    } else {
+        format!("{} stalled WIP, ", stalled_in_progress.len())
+    };
     let subject = match kind {
         SchedulingPokeKind::GpuIdle => format!(
-            "GPU idle alert (scheduling poke): {}m idle ({} ready candidates, {} blocked)",
+            "GPU idle alert (scheduling poke): {}m idle ({}{} ready candidates, {} blocked)",
             gpu_idle_mins.unwrap_or(0),
+            stalled_prefix,
             raw_candidates.len(),
             blocked_items.len()
         ),
         SchedulingPokeKind::PacingSurplus | SchedulingPokeKind::Burst => format!(
-            "Scheduling poke: pacing surplus on [{}] ({} ready candidates)",
+            "Scheduling poke: pacing surplus on [{}] ({}{} ready candidates)",
             if surplus_peers.is_empty() {
                 "none".to_string()
             } else {
                 surplus_peers.join(",")
             },
+            stalled_prefix,
             raw_candidates.len()
         ),
     };
@@ -1206,7 +1430,7 @@ pub fn build_scheduling_poke_plan_at(
             _ => String::new(),
         };
         body.push_str(&format!(
-            "- **{}** [{}|{}|{}]: weekly={} next_reset={} pace={} excess_above_reserve={}{} wip={}/{} subs={} jobs={} ({})\n",
+            "- **{}** [{}|{}|{}]: weekly={} next_reset={} pace={} excess_above_reserve={}{} wip={}/{} exec={} subs={} jobs={} ({})\n",
             p.peer_id,
             p.role.to_ascii_uppercase(),
             p.status,
@@ -1218,17 +1442,57 @@ pub fn build_scheduling_poke_plan_at(
             rates,
             p.active_wip,
             p.max_wip,
+            p.live_exec,
             p.running_subagents,
             p.running_jobs,
             p.note
         ));
     }
 
-    body.push_str("\n### Unblocked Open Candidates\n");
+    if !stalled_in_progress.is_empty() {
+        body.push_str("\n### Stalled In-Progress Lanes (0 running jobs — spawn parallel workers or move parked items back to open/blocked)\n");
+        for s in &stalled_in_progress {
+            let ms_tag = format_milestone_tag(
+                s.milestone_title.as_deref(),
+                s.is_active_milestone,
+                has_active_ms,
+            );
+            let gpu_tag = if s.gpu_affinity { " [GPU]" } else { "" };
+            body.push_str(&format!(
+                "- #{} [{}|{}|{}|owner={}|idle={}m|owner_subs={}|owner_jobs={}]{}: {}\n",
+                s.id,
+                s.priority,
+                s.kind,
+                ms_tag,
+                s.owner_peer.as_deref().unwrap_or("-"),
+                s.idle_mins,
+                s.peer_running_subagents,
+                s.peer_running_jobs,
+                gpu_tag,
+                s.title
+            ));
+            if let Some(ref cmt) = s.latest_comment {
+                body.push_str(&format!("  latest: {cmt}\n"));
+            }
+        }
+    }
+
+    if let Some(ref act_ms) = active_milestone_title {
+        body.push_str(&format!(
+            "\n### Unblocked Open Candidates (active milestone: `{act_ms}` ranked first; overflow milestones marked)\n"
+        ));
+    } else {
+        body.push_str("\n### Unblocked Open Candidates\n");
+    }
     if raw_candidates.is_empty() {
         body.push_str("- (none)\n");
     } else {
         for c in &raw_candidates {
+            let ms_tag = format_milestone_tag(
+                c.milestone_title.as_deref(),
+                c.is_active_milestone,
+                has_active_ms,
+            );
             let mut tags = Vec::new();
             if c.gpu_affinity {
                 tags.push("GPU".to_string());
@@ -1248,11 +1512,12 @@ pub fn build_scheduling_poke_plan_at(
                 format!(" [{}]", tags.join(", "))
             };
             body.push_str(&format!(
-                "- #{} [{}|{}|{}|owner={}]{}: {}\n",
+                "- #{} [{}|{}|{}|{}|owner={}]{}: {}\n",
                 c.id,
                 c.priority,
                 c.kind,
                 c.tier,
+                ms_tag,
                 c.owner_peer.as_deref().unwrap_or("-"),
                 tag_str,
                 c.title
@@ -1266,10 +1531,16 @@ pub fn build_scheduling_poke_plan_at(
     if !blocked_items.is_empty() {
         body.push_str("\n### Blocked Items (check if any blocker cleared)\n");
         for b in &blocked_items {
+            let ms_tag = format_milestone_tag(
+                b.milestone_title.as_deref(),
+                b.is_active_milestone,
+                has_active_ms,
+            );
             body.push_str(&format!(
-                "- #{} [{}|owner={}|sql_deps={:?}]: {}\n",
+                "- #{} [{}|{}|owner={}|sql_deps={:?}]: {}\n",
                 b.id,
                 b.priority,
+                ms_tag,
                 b.owner_peer.as_deref().unwrap_or("-"),
                 b.open_sql_deps,
                 b.title
@@ -1280,11 +1551,14 @@ pub fn build_scheduling_poke_plan_at(
         }
     }
 
-    body.push_str("\n### Selector Playbook (batch decisions in one turn, then let rates settle)\n");
-    body.push_str("1. Make a small batch of high-value decisions in this single turn: pick **1-2 clean items per SURPLUS peer** (or **2-4 non-overlapping lanes** for any `URGENT <12h reset` surplus peer about to lose expiring quota; prioritize GPU-ready work if GPUs are idle), then stop so burn rates can climb and settle before the next poke.\n");
-    body.push_str("2. You may reassign non-executing `open` items away from `DONOR` (over-burning) peers via `peerswarm item update <id> --owner <peer>` + a 1-line comment + `peerswarm mail send --kind assign` — **except** items pinned to a specific vendor (`pin:<peer>`, Fable UX -> `claude`, Astra kernels -> `codex`, duels/RFCs).\n");
-    body.push_str("3. Skip items whose latest comment shows a soft-hold, pause, or already-landed state (tag them with `--labels hold` or close stale items so future pokes stay clean); never disturb `DONOR` peers.\n");
-    body.push_str("4. If any `blocked` item's blocker has cleared, move it back to `open` (or claim/assign it).\n");
+    body.push_str("\n### Selector Playbook (batch decisions in one turn, delegate in parallel, then let rates settle)\n");
+    body.push_str("1. **Delegate in parallel (do NOT code sequentially inline on the coordinator thread)**: in this single turn, launch **1-2 clean items per SURPLUS peer** (or **2-4 parallel non-overlapping worker subagents** for any `URGENT <12h reset` peer or SURPLUS peer with `subs=0`), keep the coordinator turn short, then stop so burn rates can climb and settle before the next poke.\n");
+    body.push_str("2. **Unstick Stalled In-Progress Lanes first**: for items under `Stalled In-Progress Lanes`, immediately spawn a dedicated worker subagent / launch its durable job (especially any `[GPU]` lane when GPUs are idle), OR move parked/waiting items back to `open` / `blocked` / `--labels hold` so `in_progress` reflects only actively executing work.\n");
+    body.push_str("3. **Active milestone first, overflow milestones allowed**: prefer `ms:<active> (active)` items first, and pull clearly marked `ms:<other> (other)` / `ms:none` overflow candidates whenever active-milestone items are parked or insufficient to keep SURPLUS peers and GPUs busy.\n");
+    body.push_str("4. **Reassign away from DONORs & clean up holds/blockers**: reassign non-executing `open` or stalled items from `DONOR` peers via `peerswarm item update <id> --owner <peer>` + 1-line comment + `peerswarm mail send --kind assign` (respecting pins: `pin:<peer>`, Fable UX -> `claude`, Astra kernels -> `codex`, duels/RFCs); skip/tag soft-held items with `--labels hold` and release any `blocked` item whose real blocker cleared.\n");
+    if kind == SchedulingPokeKind::GpuIdle {
+        body.push_str("5. **GPU-idle action required (do NOT silently ack)**: GPUs have been idle — either launch/queue at least one GPU job (from `[GPU]` stalled lanes or candidates) or reply to `operator` / master stating the exact blocker on each `[GPU]` item.\n");
+    }
 
     Ok(SchedulingPokePlan {
         kind,
@@ -1292,10 +1566,12 @@ pub fn build_scheduling_poke_plan_at(
         surplus_peers,
         donor_peers,
         peers,
+        active_milestone_title,
         held_hw_locks,
         running_gpu_jobs,
         gpu_avg_util_pct: gpu_avg,
         rebase_risk: budget.cluster.rebase_risk,
+        stalled_in_progress,
         candidates: raw_candidates,
         blocked_items,
         subject,
@@ -1516,10 +1792,10 @@ pub fn build_burst_poke_plan_at(
 
     body.push_str("\n### Burst Playbook\n");
     body.push_str(&format!(
-        "1. **Raise concurrency now** on `{target_peer}`: launch **2–4 parallel non-overlapping worktrees/subagents** (up to `wip={burst_wip}`) in this single turn so token burn climbs quickly and productively.\n"
+        "1. **Raise concurrency now via parallel subagents** on `{target_peer}`: spawn **2–4 parallel non-overlapping worker subagents/worktrees** (up to `wip={burst_wip}`) in this single turn — do NOT serialize implementation inline on the coordinator thread.\n"
     ));
     body.push_str(
-        "2. Use `peerswarm schedule --kind <kind> --tier <tier>` if delegating across peers, or claim/reassign unblocked open items directly onto yourself (`peerswarm item update <id> --owner <peer> --status in_progress`) — including non-pinned items from `DONOR` peers — respecting vendor pins (`pin:<peer>`, Fable UX -> `claude`, Astra kernels -> `codex`, duels/RFCs).\n",
+        "2. Clear any `Stalled In-Progress Lanes` first (spawn workers / launch GPU jobs, or return parked ones to `open`/`blocked`), then use `peerswarm schedule --kind <kind> --tier <tier>` or claim/reassign unblocked open items (`ms:<active>` first, clearly marked overflow milestones allowed) — including non-pinned items from `DONOR` peers — respecting vendor pins (`pin:<peer>`, Fable UX -> `claude`, Astra kernels -> `codex`, duels/RFCs).\n",
     );
     body.push_str(
         "3. Parallelize large in-progress items into independent read-only audits, test harnesses, benchmarks, or disjoint file slices (separate worktrees; respect hardware locks).\n",
@@ -1632,7 +1908,9 @@ pub fn evaluate_pacing_poke_at(
     if plan.surplus_peers.is_empty()
         || plan.selector_peer.is_none()
         || plan.rebase_risk == "high"
-        || (plan.candidates.is_empty() && plan.blocked_items.is_empty())
+        || (plan.candidates.is_empty()
+            && plan.blocked_items.is_empty()
+            && plan.stalled_in_progress.is_empty())
     {
         let _ = delete_meta(conn, "pacing_surplus_since");
         return Ok(None);
@@ -1882,5 +2160,164 @@ model = "opus"
         assert!(body.contains("Operator Burst Goal (HIGHEST PRIORITY)"));
         assert!(body.contains("#69 Hy4-flash audit"));
         assert!(body.contains("throttle_override=ON"));
+    }
+
+    #[test]
+    fn parked_wip_does_not_hide_surplus_and_pokes_surface_stalled_and_overflow_milestones() {
+        let tmp = tempfile::tempdir().unwrap();
+        let toml = r#"[project]
+name = "test"
+state_dir = "peerswarm.state"
+master = "agy"
+
+[budget]
+max_concurrent_wip_per_peer = 6
+
+[peers.agy]
+cli = "agy"
+vendor = "google"
+model = "gemini-4-neon-high"
+
+[peers.codex]
+cli = "codex"
+vendor = "openai"
+model = "gpt-6.2-sol"
+"#;
+        std::fs::write(tmp.path().join("peerswarm.toml"), toml).unwrap();
+        let ws = Workspace::load_from_root(tmp.path().to_path_buf()).unwrap();
+        std::fs::create_dir_all(&ws.work_dir).unwrap();
+        let conn = crate::db::open_workspace_db(&ws).unwrap();
+
+        let now = Utc::now();
+        let now_s = now.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let stale_s = (now - chrono::Duration::minutes(90))
+            .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let reset_codex = (now + chrono::Duration::hours(160))
+            .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let reset_agy = (now + chrono::Duration::hours(120))
+            .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+
+        // Codex: 98% left, 0 subs, 0 jobs -> massive surplus, even though it owns 8 parked WIP items!
+        conn.execute(
+            "UPDATE accounts SET weekly_remaining_pct = 98.0, five_hour_remaining_pct = 100.0, weekly_resets_at = ?1, last_checked_at = ?2 WHERE peer_id = 'codex' AND account_id = 'default'",
+            params![reset_codex, now_s],
+        ).unwrap();
+        // Agy (master): 4% left -> DONOR!
+        conn.execute(
+            "UPDATE accounts SET weekly_remaining_pct = 4.0, five_hour_remaining_pct = 80.0, weekly_resets_at = ?1, last_checked_at = ?2 WHERE peer_id = 'agy' AND account_id = 'default'",
+            params![reset_agy, now_s],
+        ).unwrap();
+        for peer in ["agy", "codex"] {
+            conn.execute(
+                "UPDATE peers SET status = 'idle', desired_state = 'running', schedule_state = 'active', last_seen_at = ?2 WHERE id = ?1",
+                params![peer, now_s],
+            ).unwrap();
+        }
+
+        // Create two open milestones: `v8` (active) and `backlog` (non-active open) + one closed `v7`.
+        conn.execute(
+            "INSERT INTO milestones (title, status, is_active, created_at, updated_at) VALUES ('v8', 'open', 1, ?1, ?1), ('backlog', 'open', 0, ?1, ?1), ('v7', 'closed', 0, ?1, ?1)",
+            params![now_s],
+        ).unwrap();
+        let ms_v8: i64 = conn.query_row("SELECT id FROM milestones WHERE title='v8'", [], |r| r.get(0)).unwrap();
+        let ms_backlog: i64 = conn.query_row("SELECT id FROM milestones WHERE title='backlog'", [], |r| r.get(0)).unwrap();
+        let ms_v7: i64 = conn.query_row("SELECT id FROM milestones WHERE title='v7'", [], |r| r.get(0)).unwrap();
+
+        // Give codex 7 parked `in_progress` items (including 1 GPU stalled 90m + 1 with a running job) + 2 `review` items => active_wip = 9 > 6!
+        conn.execute(
+            "INSERT INTO items (title, kind, status, priority, tier, milestone_id, owner_peer, labels, created_at, updated_at) VALUES ('ERNIE E3 GPU stalled', 'feature', 'in_progress', 'p1', 'standard', ?1, 'codex', 'gpu', ?2, ?2)",
+            params![ms_v8, stale_s],
+        ).unwrap();
+        let stalled_gpu_id = conn.last_insert_rowid();
+
+        conn.execute(
+            "INSERT INTO items (title, kind, status, priority, tier, milestone_id, owner_peer, labels, created_at, updated_at) VALUES ('Active running job lane', 'task', 'in_progress', 'p1', 'standard', ?1, 'codex', '', ?2, ?2)",
+            params![ms_v8, stale_s],
+        ).unwrap();
+        let active_job_item_id = conn.last_insert_rowid();
+        conn.execute(
+            "INSERT INTO jobs (name, unit_name, host, peer_id, item_id, workdir, locks_json, command, log_path, exit_file, status, started_at) VALUES ('codex-live', 'unit-live-1', 'local', 'codex', ?1, '/tmp', '[]', 'echo hi', '/tmp/j.log', '/tmp/j.exit', 'running', ?2)",
+            params![active_job_item_id, now_s],
+        ).unwrap();
+
+        for i in 0..5 {
+            conn.execute(
+                "INSERT INTO items (title, kind, status, priority, tier, milestone_id, owner_peer, labels, created_at, updated_at) VALUES (?1, 'task', 'in_progress', 'p2', 'standard', ?2, 'codex', '', ?3, ?3)",
+                params![format!("Parked lane {i}"), ms_backlog, stale_s],
+            ).unwrap();
+        }
+        for i in 0..2 {
+            conn.execute(
+                "INSERT INTO items (title, kind, status, priority, tier, milestone_id, owner_peer, labels, created_at, updated_at) VALUES (?1, 'bug', 'review', 'p2', 'standard', ?2, 'codex', '', ?3, ?3)",
+                params![format!("In review {i}"), ms_v8, stale_s],
+            ).unwrap();
+        }
+
+        // Open candidates: 1 in active `v8`, 1 in `backlog` (overflow!), 1 in closed `v7` (must be excluded).
+        conn.execute(
+            "INSERT INTO items (title, kind, status, priority, tier, milestone_id, owner_peer, labels, created_at, updated_at) VALUES ('Active v8 bug', 'bug', 'open', 'p2', 'standard', ?1, 'codex', '', ?2, ?2)",
+            params![ms_v8, now_s],
+        ).unwrap();
+        let open_v8_id = conn.last_insert_rowid();
+        conn.execute(
+            "INSERT INTO items (title, kind, status, priority, tier, milestone_id, owner_peer, labels, created_at, updated_at) VALUES ('Backlog P1 feature', 'feature', 'open', 'p1', 'standard', ?1, NULL, '', ?2, ?2)",
+            params![ms_backlog, now_s],
+        ).unwrap();
+        let open_backlog_id = conn.last_insert_rowid();
+        conn.execute(
+            "INSERT INTO items (title, kind, status, priority, tier, milestone_id, owner_peer, labels, created_at, updated_at) VALUES ('Closed v7 leftover', 'task', 'open', 'p0', 'standard', ?1, NULL, '', ?2, ?2)",
+            params![ms_v7, now_s],
+        ).unwrap();
+        let open_v7_id = conn.last_insert_rowid();
+
+        let gpu_plan = build_scheduling_poke_plan_at(
+            &ws,
+            &conn,
+            SchedulingPokeKind::GpuIdle,
+            now,
+            Some(45),
+        )
+        .unwrap();
+
+        // 1. Codex MUST still be SURPLUS & selector (not disqualified by wip=9/6 when live_exec=1 < 6!).
+        assert!(
+            gpu_plan.surplus_peers.contains(&"codex".to_string()),
+            "codex with 9 parked WIP and live_exec=1 must remain SURPLUS: {:?}",
+            gpu_plan.peers
+        );
+        assert_eq!(
+            gpu_plan.selector_peer.as_deref(),
+            Some("codex"),
+            "GPU poke must route to surplus codex, not donor master agy"
+        );
+        // 2. Stalled GPU in_progress item surfaces #1; item with running job is NOT marked stalled!
+        assert!(
+            !gpu_plan.stalled_in_progress.is_empty(),
+            "stalled in_progress items must be surfaced"
+        );
+        assert_eq!(
+            gpu_plan.stalled_in_progress[0].id, stalled_gpu_id,
+            "stalled GPU in_progress item must rank #1 on GpuIdle poke"
+        );
+        assert!(
+            !gpu_plan
+                .stalled_in_progress
+                .iter()
+                .any(|s| s.id == active_job_item_id),
+            "in_progress item with an active running job must NOT appear as stalled"
+        );
+        assert!(gpu_plan.body.contains("### Stalled In-Progress Lanes"));
+        assert!(gpu_plan.body.contains("GPU-idle action required"));
+
+        // 3. Candidates include BOTH active `v8` (first!) AND clearly marked `backlog` overflow, excluding closed `v7`.
+        let cand_ids: Vec<i64> = gpu_plan.candidates.iter().map(|c| c.id).collect();
+        assert_eq!(
+            cand_ids,
+            vec![open_v8_id, open_backlog_id],
+            "active v8 candidate must rank before backlog overflow, and closed v7 must be excluded"
+        );
+        assert!(!cand_ids.contains(&open_v7_id));
+        assert!(gpu_plan.body.contains("ms:v8 (active)"));
+        assert!(gpu_plan.body.contains("ms:backlog (other)"));
     }
 }
