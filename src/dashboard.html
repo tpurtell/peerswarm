@@ -581,11 +581,23 @@
   .tc-n { max-width: 96px; overflow: hidden; text-overflow: ellipsis; }
   .tk-row .tc { min-width: 108px; }   /* item #194 and merge #123 take the same room, so every sentence starts on one edge */
   /* The jobs line: the last job events as item tag, job tag pairs, rolling the whole time. No sentences. */
-  .jl { display: flex; align-items: center; gap: 10px; min-height: 46px; padding-left: 14px; border-top: 1px solid var(--line); }
-  .jl-h { flex: none; font-size: 12px; font-weight: 700; letter-spacing: .07em; text-transform: uppercase; color: var(--tx3); }
+  /* #jobLine, not .jl: the JSON viewer has a .jl of its own. */
+  #jobLine { display: flex; flex-wrap: wrap; align-items: center; column-gap: 10px; min-height: 46px; padding-left: 14px; border-top: 1px solid var(--line); cursor: pointer; }
+  .jl-h { flex: none; min-height: 46px; display: inline-flex; align-items: center; gap: 4px; font-size: 12px; font-weight: 700; letter-spacing: .07em; text-transform: uppercase; color: var(--tx3); }
+  .jl-h .xp-chev { width: 14px; height: 14px; transition: transform .15s; }
+  #jobLine.open .jl-h .xp-chev { transform: rotate(90deg); }
   .jl-view { flex: 1; min-width: 0; overflow: hidden; -webkit-mask-image: linear-gradient(to right, transparent, #000 14px, #000 calc(100% - 24px), transparent); mask-image: linear-gradient(to right, transparent, #000 14px, #000 calc(100% - 24px), transparent); }
   .jl-track { display: flex; width: max-content; animation: jl-roll var(--jl-dur, 120s) linear infinite; }
-  .jl:hover .jl-track, .jl:focus-within .jl-track, .jl.held .jl-track { animation-play-state: paused; }
+  #jobLine:hover .jl-track, #jobLine:focus-within .jl-track, #jobLine.held .jl-track, #jobLine.open .jl-track { animation-play-state: paused; }
+  /* Unfolded: the same events as a list, newest first, with names in full. The line above it stops rolling. */
+  .jl-list { flex: none; width: calc(100% + 14px); min-width: 0; margin-left: -14px; cursor: default; }
+  .jl-row { display: flex; align-items: center; gap: 8px; min-height: 44px; padding: 6px 12px 6px 14px; border-top: 1px solid var(--line); }
+  .jl-row .jl-item { flex: none; min-width: 46px; justify-content: center; }
+  .jl-row .jl-none { flex: none; min-width: 46px; }
+  .jl-row .jl-job { flex: 0 1 auto; min-width: 0; white-space: normal; overflow-wrap: anywhere; padding-top: 4px; padding-bottom: 4px; }
+  .jl-row .jl-name { max-width: none; overflow: visible; }
+  .jl-said { flex: 1 1 0; min-width: 0; color: var(--tx3); font-size: 12.5px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .jl-when { flex: none; color: var(--tx3); font-size: 12px; font-variant-numeric: tabular-nums; }
   .jl-copy { display: flex; align-items: center; padding-left: 14px; }
   .jl-ev { display: inline-flex; align-items: center; gap: 4px; margin-right: 14px; }
   .jl-item { min-height: 30px; display: inline-flex; align-items: center; padding: 0 7px; border-radius: 8px; border: 1px solid var(--line2); color: var(--tx2); font: 700 12.5px var(--mono); cursor: pointer; }
@@ -593,10 +605,10 @@
   .jl-job.info { box-shadow: none; }
   .jl-name { max-width: 150px; overflow: hidden; text-overflow: ellipsis; }
   @keyframes jl-roll { to { transform: translateX(-50%); } }
-  .jl.calm .jl-track { animation: none; }
-  .jl.calm .jl-view { overflow-x: auto; scrollbar-width: none; }
-  .jl.calm .jl-view::-webkit-scrollbar { display: none; }
-  @media (prefers-reduced-motion: reduce) { .jl-track { animation: none !important; } .jl-view { overflow-x: auto; scrollbar-width: none; } }
+  #jobLine.calm .jl-track { animation: none; }
+  #jobLine.calm .jl-view { overflow-x: auto; scrollbar-width: none; }
+  #jobLine.calm .jl-view::-webkit-scrollbar { display: none; }
+  @media (prefers-reduced-motion: reduce) { .jl-track { animation: none !important; } .jl-view { overflow-x: auto; scrollbar-width: none; } .jl-h .xp-chev { transition: none; } }
   .tk-main { flex: 1; min-width: 0; min-height: 46px; display: flex; align-items: center; gap: 8px; text-align: left; color: var(--tx); border-radius: 8px; }
   .tk-text { flex: 1; min-width: 0; white-space: nowrap; overflow-x: auto; overflow-y: hidden; scrollbar-width: none; font-size: 14.5px; line-height: 1.4;
     -webkit-mask-image: linear-gradient(to right, #000 calc(100% - 24px), transparent); mask-image: linear-gradient(to right, #000 calc(100% - 24px), transparent); }
@@ -1042,7 +1054,7 @@
     <!-- NOW -->
     <section class="tab" id="tab-now" role="tabpanel" aria-label="Now">
       <section class="card" id="pulseCard"></section>
-      <section class="card" id="doneCard" aria-labelledby="doneTitle" hidden><div id="doneBox"></div><div class="jl" id="jobLine" hidden></div></section>
+      <section class="card" id="doneCard" aria-labelledby="doneTitle" hidden><div id="doneBox"></div><div id="jobLine" data-act="jl-open" hidden></div></section>
       <section class="card" id="decisionsCard" hidden><div id="decisionsBox"></div></section>
     </section>
 
@@ -2600,7 +2612,8 @@ function renderNow() {
 const DONE_MARK = { good: '✓', crit: '!', neutral: '–', info: '+', hold: '‖' };   // info: a new item; hold: an item that became blocked
 const DONE_SAID = { created: 'new', blocked: 'blocked', done: 'done', cancelled: 'cancelled', merged: 'landed', rejected: 'rejected', closed: 'released' };
 // asked, off and lines are kept per change (key|status|time, as the server's own hash is), so a thing that changes again starts clean.
-// asked: times asked; off: the server will not write this one; lines: sentences this page was handed directly. open is per thing.
+// asked: times asked; off: the server will not write this one; lines: sentences this page was handed directly. open is per thing
+// and holds at most one key: unfolding a row, or the jobs line, folds whatever else was open.
 const DONE = { sig: '', open: new Set(), asked: new Map(), off: new Set(), lines: new Map() };
 function doneRows() { return cap('completions') && Array.isArray(SNAP?.completions) ? SNAP.completions.slice(0, 8) : []; }
 function doneView(c) {
@@ -2622,13 +2635,19 @@ function doneRowHtml(v) {
       <span class="tk-age" aria-hidden="true">${ago(v.at)}</span></button>
   </div>`;
 }
+function doneToggle(key) { // one thing open at a time: a row, or the jobs line
+  const was = DONE.open.has(key);
+  DONE.open.clear();
+  if (!was) DONE.open.add(key);
+  renderDone();
+}
 function doneMore(v) { return [v.line ? v.title : '', v.said, v.peer].filter(Boolean).join(' · '); }   // shown when a row is unfolded
 function renderDone() {
   const card = $('doneCard'), box = $('doneBox'); if (!card || !box) return;
   const rows = doneRows().map(doneView), jobs = renderJobLine();
   card.hidden = !rows.length && !jobs;
   if (!rows.length) { DONE.sig = ''; box.innerHTML = jobs ? `<div class="card-h" style="padding-bottom:10px"><div class="card-t" id="doneTitle">Just finished</div></div>` : ''; TICKER.set([]); return; }
-  for (const k of [...DONE.open]) if (!rows.some(v => v.key === k)) DONE.open.delete(k);
+  for (const k of [...DONE.open]) if (k !== JOBS_KEY && !rows.some(v => v.key === k)) DONE.open.delete(k);
   for (const m of [DONE.asked, DONE.off, DONE.lines]) for (const k of [...m.keys()]) if (!rows.some(v => v.ck === k)) m.delete(k);   // changes no longer shown
   const sig = rows.map(v => `${v.ck}|${v.tone}|${DONE.open.has(v.key) ? 1 : 0}`).join(',');
   if (sig !== DONE.sig || !box.querySelector('.tk-row')) {        // a row came, went or was unfolded: draw the list, and the tickers start over
@@ -2682,7 +2701,8 @@ async function doneAskLine(key, ck) {
 // pairs of an item tag and a job tag. The server sends them as `job_events`: no sentence, no summary request.
 // It rolls the whole time; with reduced motion it stays still and can be scrolled sideways by hand.
 const JOB_EV = { launched: ['info', '▸'], passed: ['good', '✓'], failed: ['crit', '!'], cancelled: ['', '–'] };
-const JOBLINE = { html: null, fit: false };
+const JOBLINE = { html: null, fit: false, list: null };
+const JOBS_KEY = 'jobs';   // the jobs line's place in DONE.open, beside the row keys (item:N, merge:N, milestone:N)
 function jobEvents() { // as sent: newest first, already cut to 30. Anything this page has no chip for is left out.
   const list = cap('job_events') && Array.isArray(SNAP?.job_events) ? SNAP.job_events : [];
   return list.filter(e => e && JOB_EV[e.kind]).slice(0, 30).map(e => ({ job: e.job, name: String(e.name || ''), item: e.item == null ? null : e.item, kind: e.kind, at: e.at }));
@@ -2693,14 +2713,31 @@ function jobLineHtml(ev, calm) {
     return `<span class="jl-ev" role="listitem">${e.item == null ? '' : `<span class="jl-item" role="button" tabindex="0" data-act="ref" data-type="item" data-id="${esc(e.item)}" aria-label="Open item #${esc(e.item)}">#${esc(e.item)}</span>`}<span class="tc jl-job ${tone}" role="button" tabindex="0" data-act="ref" data-type="job" data-id="${esc(e.job)}" title="${esc(e.name)} · ${e.kind} · ${esc(clock(e.at))}" aria-label="Job ${esc(e.name)}, ${e.kind}, ${esc(clock(e.at))}"><u aria-hidden="true">${mark}</u><span class="jl-name">${esc(e.name)}</span></span></span>`;
   }).join('');
   // Two copies make the loop seamless; the second is for the eye only. With reduced motion there is one copy and no roll.
-  return `<span class="jl-h" id="jobLineTitle">Jobs</span><div class="jl-view"><div class="jl-track"><div class="jl-copy" role="list" aria-labelledby="jobLineTitle">${copy}</div>${calm ? '' : `<div class="jl-copy" aria-hidden="true" inert>${copy}</div>`}</div></div>`;
+  // The label is the control. A tap anywhere on the line that is not a tag does the same (data-act on #jobLine).
+  return `<button class="jl-h" id="jobLineTitle" data-act="jl-open" aria-expanded="false" aria-controls="jobList">${CHEV}Jobs</button><div class="jl-view"><div class="jl-track"><div class="jl-copy" role="list" aria-labelledby="jobLineTitle">${copy}</div>${calm ? '' : `<div class="jl-copy" aria-hidden="true" inert>${copy}</div>`}</div></div><div class="jl-list" id="jobList" role="list" aria-labelledby="jobLineTitle" hidden></div>`;
+}
+function jobListHtml(ev) { // the line unfolded: one row per event, newest first, names in full
+  return ev.map(e => {
+    const [tone, mark] = JOB_EV[e.kind];
+    return `<div class="jl-row" role="listitem">${e.item == null ? '<span class="jl-none"></span>' : `<span class="jl-item" role="button" tabindex="0" data-act="ref" data-type="item" data-id="${esc(e.item)}" aria-label="Open item #${esc(e.item)}">#${esc(e.item)}</span>`}<span class="tc jl-job ${tone}" role="button" tabindex="0" data-act="ref" data-type="job" data-id="${esc(e.job)}" aria-label="Open job ${esc(e.name)}"><u aria-hidden="true">${mark}</u><span class="jl-name">${esc(e.name)}</span></span><span class="jl-said">${e.kind}</span><span class="jl-when">${esc(clock(e.at))}</span></div>`;
+  }).join('');
+}
+function jobLineOpen(el, ev) { // in place: the rolling line is not redrawn, so it does not jump back to its start
+  const open = DONE.open.has(JOBS_KEY) && ev.length > 0, h = el.querySelector('.jl-h'), list = el.querySelector('.jl-list');
+  el.classList.toggle('open', open);
+  if (h) h.setAttribute('aria-expanded', String(open));
+  if (!list) return;
+  const html = open ? jobListHtml(ev) : '';
+  if (JOBLINE.list !== html) { JOBLINE.list = html; list.innerHTML = html; }
+  list.hidden = !open;
 }
 function renderJobLine() {
   const el = $('jobLine'); if (!el) return 0;
   const ev = jobEvents(), calm = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
   el.hidden = !ev.length;
   const html = ev.length ? jobLineHtml(ev, calm) : '';
-  if (JOBLINE.html !== html) { JOBLINE.html = html; JOBLINE.fit = false; el.innerHTML = html; el.classList.toggle('calm', calm); }
+  if (JOBLINE.html !== html) { JOBLINE.html = html; JOBLINE.fit = false; JOBLINE.list = null; el.innerHTML = html; el.classList.toggle('calm', calm); }
+  jobLineOpen(el, ev);
   if (!JOBLINE.fit && ev.length && !calm) {              // one speed whatever the length: 45 px a second
     const track = el.querySelector('.jl-track'), one = el.querySelector('.jl-copy');
     if (track && one && one.scrollWidth) { track.style.setProperty('--jl-dur', Math.max(15, Math.round(one.scrollWidth / 45)) + 's'); JOBLINE.fit = true; }
@@ -10101,7 +10138,8 @@ const ACT = {
     renderPeer();
     if (d.seg === 'session') sessOpen(PEER_OPEN); else { sessStop(); $('peerBody').scrollTop = 0; restoreStreams(); }
   },
-  'tk-open'(d) { if (DONE.open.has(d.key)) DONE.open.delete(d.key); else DONE.open.add(d.key); renderDone(); const b = document.querySelector(`#doneCard .tk-main[data-key="${CSS.escape(d.key)}"]`); if (b) b.focus({ preventScroll: true }); },
+  'tk-open'(d) { doneToggle(d.key); const b = document.querySelector(`#doneCard .tk-main[data-key="${CSS.escape(d.key)}"]`); if (b) b.focus({ preventScroll: true }); },
+  'jl-open'() { doneToggle(JOBS_KEY); const b = $('jobLineTitle'); if (b) b.focus({ preventScroll: true }); },
   'peer-console'(d) { UI.pane = d.id; saveUI(); go('swarm', 'consoles'); },
   chat(d) { openChat(d.id || null); },
   'chat-quick'(d) { const ta = $('composeBody'); if (!ta) return; ta.value = (ta.value ? ta.value.replace(/\s*$/, ' ') : '') + d.text; saveDraft(ta.dataset.draft, ta.value); ta.focus(); },
