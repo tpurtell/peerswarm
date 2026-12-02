@@ -65,6 +65,74 @@ assert.equal(el('searchInput').placeholder, 'Search items, mail, jobs…');
 assert.ok(rendered.get('searchResults').includes('Search sessions from Swarm.'));
 assert.equal(ctx.SEARCH.more, false);
 
+// Exact item numbers, even a single digit, select the item itself rather than text matches.
+ctx.SNAP.items.push({ id: 7, owner_peer: 'codex', title: 'One digit', updated_at: t });
+ctx.SNAP.items.push({ id: 112, owner_peer: 'agy', title: 'Related item 12', updated_at: t });
+for (const q of ['12', '#12', 'item #12', 'Item 012']) {
+  ctx.openSearch(q, 'all');
+  assert.deepEqual(ids(), [12]);
+  assert.deepEqual(types(), ['item']);
+  assert.deepEqual({ ...ctx.SEARCH.hits[0].nav }, { act: 'item', id: 12 });
+  assert.ok(rendered.get('searchResults').includes('#12 Example project'));
+}
+ctx.openSearch('7');
+assert.deepEqual(ids(), [7]);
+scope({ peer: 'agy' });
+assert.deepEqual(ids(), [], 'a known item outside the peer scope is not fetched again');
+assert.equal(calls.length, 0);
+ctx.openSearch('12', 'all');
+
+// An older item is looked up once via the existing PM endpoint, not the session index.
+ctx.SNAP.capabilities.push('item.detail');
+const oldItem = { id: 103, owner_peer: 'agy', title: 'Archived project', body: 'Earlier work summary', updated_at: t };
+const itemReply = (item) => ({ ok: true, status: 200, json: async () => item });
+ctx.openSearch('#103', 'all');
+assert.equal(calls.pop(), '/api/item?id=103');
+assert.equal(ctx.SEARCH.busy, true);
+deferred.shift()(itemReply(oldItem)); await flush();
+assert.deepEqual(ids(), [103]);
+assert.equal(ctx.SEARCH.hits[0].nav.act, 'item');
+assert.ok(rendered.get('searchResults').includes('#103 Archived project'));
+assert.equal(ctx.SEARCH.busy, false);
+scope({ peer: 'codex' });
+assert.equal(calls.pop(), '/api/item?id=103');
+deferred.shift()(itemReply(oldItem)); await flush();
+assert.deepEqual(ids(), []);
+assert.equal(ctx.SEARCH.busy, false);
+ctx.openSearch('#103', 'agy');
+assert.equal(calls.pop(), '/api/item?id=103');
+deferred.shift()(itemReply(oldItem)); await flush();
+assert.deepEqual(ids(), [103]);
+
+// Ordinary missing and unavailable items finish the lookup without switching modes.
+ctx.openSearch('104', 'all');
+assert.equal(calls.pop(), '/api/item?id=104');
+deferred.shift()({ ok: false, status: 404 }); await flush();
+assert.deepEqual(ids(), []);
+assert.equal(ctx.SEARCH.busy, false);
+assert.ok(rendered.get('searchResults').includes('No match.'));
+ctx.openSearch('105', 'all');
+assert.equal(calls.pop(), '/api/item?id=105');
+deferred.shift()({ ok: false, status: 500 }); await flush();
+assert.equal(ctx.SEARCH.note, 'Item lookup: HTTP 500');
+assert.equal(ctx.SEARCH.busy, false);
+
+// A later ordinary work query owns the presentation, even if the item lookup completes later.
+ctx.openSearch('103', 'all');
+assert.equal(calls.pop(), '/api/item?id=103');
+ctx.openSearch('12');
+const currentItemHtml = rendered.get('searchResults');
+deferred.shift()(itemReply(oldItem)); await flush();
+assert.deepEqual(ids(), [12]);
+assert.equal(rendered.get('searchResults'), currentItemHtml);
+assert.equal(ctx.SEARCH.busy, false);
+ctx.SNAP.capabilities = ['search', 'session'];
+ctx.openSearch('#103');
+assert.deepEqual(ids(), []);
+assert.equal(calls.length, 0);
+assert.equal(paneEnumerations, 0);
+ctx.SNAP.items.splice(-2, 2); // restore the original fixtures for the text-search checks
+
 // Existing body, command and brief matching stays case-insensitive.
 ctx.SNAP.items.push({ id: 24, owner_peer: 'codex', title: 'Item details', body: 'Extended detail phrase', updated_at: '2026-01-02T11:00:00Z' });
 ctx.SNAP.operator_asks.push({ id: 26, from_peer: 'agy', subject: 'Ask details', body: 'Extended detail phrase', created_at: t });
@@ -156,6 +224,12 @@ assert.equal(ctx.SEARCH.busy, false);
 assert.equal(ctx.SEARCH.more, false);
 assert.equal(rendered.get('searchResults'), emptyResults);
 
+
+// A number typed into Swarm search still means session text, not an item lookup.
+ctx.openSessionSearch('12', 'codex');
+assert.equal(calls.pop(), '/api/search?q=12&peer=codex&limit=30');
+deferred.shift()(reply('numeric-session')); await flush();
+assert.deepEqual(ids(), ['numeric-session']);
 
 // Global and session search are independent: switching discards older session result presentation.
 ctx.openSessionSearch('Example', 'codex');
