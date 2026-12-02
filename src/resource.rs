@@ -4,6 +4,11 @@ use crate::models::{now_epoch, now_iso, ResourceTicket};
 use crate::proc_util::{
     ancestor_pids, current_pid_and_ticks, is_process_alive, set_nice, signal_process_group,
 };
+pub use crate::server_fence_schema::{get_server_fence, LockEnforcementMode, ServerFenceRecord};
+use crate::server_fence_schema::{
+    is_ticket_enforced_server_in_db, validate_locks_in_catalog, validate_server_lock_enforcement,
+    ResourceInvocationMode, V26_GRANT_PROTOCOL,
+};
 use anyhow::{bail, Context, Result};
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde::Serialize;
@@ -614,6 +619,7 @@ pub struct ExecOptions<'a> {
     pub task: Option<&'a str>,
     pub branch: Option<&'a str>,
     pub sha: Option<&'a str>,
+    pub runner_id: Option<&'a str>,
     pub nice: Option<i32>,
     pub command: Vec<String>,
 }
@@ -647,18 +653,28 @@ pub fn reap_dead_tickets(conn: &mut Connection) -> Result<usize> {
 }
 
 fn reap_dead_in_tx(tx: &rusqlite::Transaction<'_>) -> Result<usize> {
-    let live_rows: Vec<(i64, i64, i64, String, Option<i64>)> = {
+    let live_rows: Vec<(i64, i64, i64, String, Option<i64>, i64, i64)> = {
         let mut stmt = tx.prepare(
-            "SELECT seq, pid, pid_start_ticks, state, fenced_job_id FROM resource_tickets WHERE state IN ('queued', 'held')",
+            "SELECT seq, pid, pid_start_ticks, state, fenced_job_id, ever_allocated, ever_armed
+               FROM resource_tickets
+              WHERE state IN ('queued', 'held')",
         )?;
         let mapped = stmt.query_map([], |r| {
-            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+            Ok((
+                r.get(0)?,
+                r.get(1)?,
+                r.get(2)?,
+                r.get(3)?,
+                r.get(4)?,
+                r.get(5)?,
+                r.get(6)?,
+            ))
         })?;
         mapped.collect::<rusqlite::Result<Vec<_>>>()?
     };
     let now = now_iso();
     let mut reaped = 0usize;
-    for (seq, pid, ticks, state, fenced_job_id) in live_rows {
+    for (seq, pid, ticks, state, fenced_job_id, ever_allocated, ever_armed) in live_rows {
         if !is_process_alive(pid, ticks) {
             if state == "held" && fenced_job_id.is_some() {
                 // Durably fenced remote ticket: NEVER reap allocations solely because the local
@@ -670,6 +686,111 @@ fn reap_dead_in_tx(tx: &rusqlite::Transaction<'_>) -> Result<usize> {
                 )?;
                 continue;
             }
+            let is_server = is_ticket_enforced_server_in_db(tx, seq)?;
+            if is_server {
+                if state == "queued" {
+                    // Binding Note Point 1 + Supplement 1: a queued server ticket may only be
+                    // reaped if it was NEVER allocated, NEVER armed, has zero allocations, and has
+                    // no active fence record.
+                    let has_alloc: bool = tx
+                        .query_row(
+                            "SELECT 1 FROM resource_allocations WHERE ticket_seq = ?1 LIMIT 1",
+                            params![seq],
+                            |_| Ok(true),
+                        )
+                        .optional()?
+                        .unwrap_or(false);
+                    let has_active_fence: bool = tx
+                        .query_row(
+                            "SELECT 1 FROM server_fences WHERE ticket_seq = ?1 AND fence_state != 'pre_arm_cancelled' LIMIT 1",
+                            params![seq],
+                            |_| Ok(true),
+                        )
+                        .optional()?
+                        .unwrap_or(false);
+                    if ever_allocated == 0 && ever_armed == 0 && !has_alloc && !has_active_fence {
+                        tx.execute(
+                            "UPDATE resource_tickets
+                                SET state = 'released',
+                                    released_at = ?1,
+                                    release_by_epoch = NULL,
+                                    cancel_reason = COALESCE(cancel_reason, 'queued_owner_dead')
+                              WHERE seq = ?2 AND state = 'queued'",
+                            params![now, seq],
+                        )?;
+                        reaped += 1;
+                    }
+                    continue;
+                }
+
+                // Held server ticket: NEVER blindly release! Only a never-armed, uncontacted
+                // `pending_check` ticket may be cancelled atomically via `pre_arm_cancel`.
+                if ever_armed == 0 {
+                    if let Some(fence) = get_server_fence(tx, seq)? {
+                        if fence.fence_state == "pending_check" && !fence.host_contacted {
+                            pre_arm_cancel_server_ticket_in_tx(tx, seq, "owner_dead")?;
+                            reaped += 1;
+                            continue;
+                        }
+                    }
+                }
+                // Armed, cleaning, host-contacted, or missing fence row: hold allocations, clear
+                // `release_by_epoch` so backfill never assumes a bogus deadline, and emit a
+                // deduplicated `resource.fence_held` alert ONCE via O(1) ticket PK update,
+                // even if the fence record is missing and there was no release deadline.
+                // The marker and event commit together; pruning events cannot reset it.
+                tx.execute(
+                    "UPDATE resource_tickets SET release_by_epoch = NULL WHERE seq = ?1 AND release_by_epoch IS NOT NULL",
+                    params![seq],
+                )?;
+                let fence_opt = get_server_fence(tx, seq)?;
+                if let Some(ref f) = fence_opt {
+                    if (f.fence_state == "confirmed_clean" && f.cleanup_confirmed_at.is_some())
+                        || (f.fence_state == "pre_arm_cancelled"
+                            && ever_armed == 0
+                            && !f.host_contacted)
+                    {
+                        tx.execute(
+                            "DELETE FROM resource_allocations WHERE ticket_seq = ?1",
+                            params![seq],
+                        )?;
+                        tx.execute(
+                            "UPDATE resource_tickets
+                                SET state = 'released',
+                                    released_at = ?1,
+                                    release_by_epoch = NULL,
+                                    fenced_job_id = NULL
+                              WHERE seq = ?2",
+                            params![now, seq],
+                        )?;
+                        reaped += 1;
+                        continue;
+                    }
+                }
+                let should_alert = tx.execute(
+                    "UPDATE resource_tickets
+                        SET fence_held_alerted_at = ?1
+                      WHERE seq = ?2 AND fence_held_alerted_at IS NULL",
+                    params![now, seq],
+                )? == 1;
+                if should_alert {
+                    let details = serde_json::json!({
+                        "ticket_seq": seq,
+                        "source": "reap_dead_owner",
+                        "pid": pid,
+                    });
+                    let fence_state_desc = fence_opt
+                        .map(|f| f.fence_state)
+                        .unwrap_or_else(|| "<missing>".to_string());
+                    let summary = format!(
+                        "Owner PID {pid} died while holding enforced server ticket #{seq} (fence_state={fence_state_desc}, ever_armed={ever_armed}); keeping lock held pending confirmed cleanup"
+                    );
+                    eprintln!("peerswarm resource: {summary}");
+                    log_event(tx, "resource.fence_held", "system", &summary, Some(&details))?;
+                }
+                continue;
+            }
+
             tx.execute("DELETE FROM resource_allocations WHERE ticket_seq = ?1", params![seq])?;
             tx.execute(
                 "UPDATE resource_tickets SET state = 'released', released_at = ?1 WHERE seq = ?2",
@@ -1183,12 +1304,29 @@ fn check_nesting_in_tx(
                 requested, t.pid, t.seq, t.resources
             )));
         }
-        // Enclosing gate: every requested resource must be declared by the enclosing gate
+        // Enclosing gate: every requested resource must be declared by the enclosing gate,
+        // and enforced_server locks cannot be nested inside a gate in v1 (Review #375 I2:
+        // nested gate tickets own zero resource_allocations rows and can never be armed).
         for req in requested {
             if !t.resources.contains(req) {
                 return Ok(NestCheck::Refused(format!(
                     "refusing nested lock '{}' inside enclosing gate ticket #{} which only declares {:?}",
                     req, t.seq, t.resources
+                )));
+            }
+            let req_mode: Option<String> = tx
+                .query_row(
+                    "SELECT enforcement_mode FROM resource_lock_catalog WHERE resource = ?1",
+                    params![req],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if req_mode.as_deref() == Some(LockEnforcementMode::EnforcedServer.as_str()) {
+                return Ok(NestCheck::Refused(format!(
+                    "refusing nested enforced_server lock '{}' inside enclosing gate ticket #{}: \
+                     enforced server locks cannot be nested inside a gate in v1 (acquire enforced \
+                     server locks directly in a top-level registered runner)",
+                    req, t.seq
                 )));
             }
         }
@@ -1247,6 +1385,39 @@ pub fn acquire_ticket_with_meta(
     command_label: &str,
     meta: &TicketMeta<'_>,
 ) -> Result<std::result::Result<GrantInfo, i32>> {
+    acquire_ticket_with_runner(
+        ws,
+        conn,
+        locks,
+        exclusive,
+        is_gate,
+        wait_secs,
+        max_run_secs,
+        no_backfill,
+        stop_grace_secs,
+        owner,
+        command_label,
+        meta,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn acquire_ticket_with_runner(
+    ws: &Workspace,
+    conn: &mut Connection,
+    locks: &[String],
+    exclusive: bool,
+    is_gate: bool,
+    wait_secs: u64,
+    max_run_secs: Option<u64>,
+    no_backfill: bool,
+    stop_grace_secs: u64,
+    owner: &str,
+    command_label: &str,
+    meta: &TicketMeta<'_>,
+    runner_id: Option<&str>,
+) -> Result<std::result::Result<GrantInfo, i32>> {
     let canonical = ws.canonicalize_resources(locks)?;
     // Item #85 / Review #216 (I1): refuse multi-lock requests combining a pressure-checked
     // resource with any other lock BEFORE inserting any ticket row into SQLite.
@@ -1262,10 +1433,14 @@ pub fn acquire_ticket_with_meta(
         .or_else(|| clean_opt_meta(std::env::var("PEERSWARM_BRANCH").ok().as_deref()));
     let rec_sha = clean_opt_meta(meta.sha)
         .or_else(|| clean_opt_meta(std::env::var("PEERSWARM_SHA").ok().as_deref()));
+    let rec_runner = clean_opt_meta(runner_id);
 
     // Enqueue atomically after checking nesting
     let (seq, enclosing_gate_seq) = {
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        // Review #370 `[IMPORTANT 5]`: fail closed with a clear user-facing error before INSERT
+        // if any lock name is not registered in `resource_lock_catalog`.
+        validate_locks_in_catalog(&tx, &canonical)?;
         reap_dead_in_tx(&tx)?;
         let gate_seq = match check_nesting_in_tx(&tx, &canonical)? {
             NestCheck::Clean => None,
@@ -1298,8 +1473,8 @@ pub fn acquire_ticket_with_meta(
             "INSERT INTO resource_tickets (
                 resources_json, exclusive, is_gate, state, pid, pid_start_ticks,
                 owner, command, max_run_secs, stop_grace_secs, enclosing_gate_seq,
-                job_id, task, branch, sha, created_at
-            ) VALUES (?1, ?2, ?3, 'queued', ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
+                job_id, task, branch, sha, grant_protocol, created_at
+            ) VALUES (?1, ?2, ?3, 'queued', ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
             params![
                 res_json,
                 if exclusive { 1 } else { 0 },
@@ -1315,6 +1490,7 @@ pub fn acquire_ticket_with_meta(
                 rec_task,
                 rec_branch,
                 rec_sha,
+                V26_GRANT_PROTOCOL,
                 now_iso()
             ],
         )?;
@@ -1348,7 +1524,7 @@ pub fn acquire_ticket_with_meta(
     loop {
         let sig = RECEIVED_SIGNAL.load(Ordering::SeqCst);
         if sig != 0 {
-            let _ = release_ticket(conn, seq);
+            let _ = release_ticket_with_reason(conn, seq, "queued_signal");
             return Ok(Err(128 + sig));
         }
 
@@ -1381,7 +1557,7 @@ pub fn acquire_ticket_with_meta(
                             unreadable_attempts = 0;
                         }
                         PressureVerdict::Interrupted(sig) => {
-                            let _ = release_ticket(conn, seq);
+                            let _ = release_ticket_with_reason(conn, seq, "queued_signal");
                             return Ok(Err(128 + sig));
                         }
                         PressureVerdict::Delayed {
@@ -1441,7 +1617,7 @@ pub fn acquire_ticket_with_meta(
         // Review #216 (I2): ALWAYS re-check interrupt signal AFTER any probe and BEFORE granting!
         let sig_after_probe = RECEIVED_SIGNAL.load(Ordering::SeqCst);
         if sig_after_probe != 0 {
-            let _ = release_ticket(conn, seq);
+            let _ = release_ticket_with_reason(conn, seq, "queued_signal");
             return Ok(Err(128 + sig_after_probe));
         }
 
@@ -1449,7 +1625,7 @@ pub fn acquire_ticket_with_meta(
         // a slow probe can never grant a lease after `--wait` has already expired (while preserving
         // single-shot `--wait 0` semantics for non-probed locks).
         if probed_this_iter && Instant::now() >= deadline {
-            let _ = release_ticket(conn, seq);
+            let _ = release_ticket_with_reason(conn, seq, "queued_timeout");
             eprintln!(
                 "peerswarm resource: timed out after {}s waiting for {:?}",
                 wait_secs, canonical
@@ -1470,6 +1646,7 @@ pub fn acquire_ticket_with_meta(
                 stop_grace_secs,
                 &gate_ancestors,
                 enclosing_gate_seq,
+                rec_runner.as_deref(),
             )?;
             if let Some(grant) = attempt {
                 return Ok(Ok(grant));
@@ -1477,7 +1654,7 @@ pub fn acquire_ticket_with_meta(
         }
 
         if Instant::now() >= deadline {
-            let _ = release_ticket(conn, seq);
+            let _ = release_ticket_with_reason(conn, seq, "queued_timeout");
             eprintln!(
                 "peerswarm resource: timed out after {}s waiting for {:?}",
                 wait_secs, canonical
@@ -1574,12 +1751,20 @@ fn try_grant_ticket(
     stop_grace_secs: u64,
     gate_ancestors: &HashSet<i64>,
     enclosing_gate_seq: Option<i64>,
+    runner_id: Option<&str>,
 ) -> Result<Option<GrantInfo>> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     reap_dead_in_tx(&tx)?;
+    let is_server_grant = is_ticket_enforced_server_in_db(&tx, seq)?;
 
     // Inside an enclosing gate, the gate already holds our turn on the declared resources!
     if enclosing_gate_seq.is_some() {
+        if is_server_grant {
+            bail!(
+                "refusing nested enclosing-gate grant on enforced_server ticket #{seq}: \
+                 enforced server locks require direct allocation ownership and cannot be nested inside a gate"
+            );
+        }
         let granted_at = now_iso();
         let release_by = if no_backfill {
             None
@@ -1707,6 +1892,14 @@ fn try_grant_ticket(
          WHERE seq = ?4",
         params![granted_at, release_by, backfilled_ahead_of, seq],
     )?;
+    if is_server_grant {
+        tx.execute(
+            "INSERT INTO server_fences (
+                ticket_seq, fence_state, host_contacted, runner_id, created_at, updated_at
+             ) VALUES (?1, 'pending_check', 0, ?2, ?3, ?3)",
+            params![seq, runner_id, granted_at],
+        )?;
+    }
     let owner: String = tx.query_row(
         "SELECT owner FROM resource_tickets WHERE seq = ?1",
         params![seq],
@@ -1806,16 +1999,322 @@ fn compute_blocking_deadlines(
     w
 }
 
-pub fn release_ticket(conn: &mut Connection, seq: i64) -> Result<()> {
-    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let fenced: Option<i64> = tx
+/// Atomically cancel an allocated server ticket still in `pending_check` (`ever_armed = 0` AND
+/// `host_contacted = 0`), mutually exclusive with `begin_arming_server_ticket`.
+fn pre_arm_cancel_server_ticket_in_tx(
+    tx: &rusqlite::Transaction<'_>,
+    seq: i64,
+    cancel_reason: &str,
+) -> Result<()> {
+    let reason = cancel_reason.trim();
+    if reason.is_empty() {
+        bail!("pre_arm_cancel_server_ticket requires a non-empty cancel_reason");
+    }
+    let row: Option<(String, i64)> = tx
         .query_row(
-            "SELECT fenced_job_id FROM resource_tickets WHERE seq = ?1",
+            "SELECT state, ever_armed FROM resource_tickets WHERE seq = ?1",
             params![seq],
-            |r| r.get(0),
+            |r| Ok((r.get(0)?, r.get(1)?)),
         )
-        .optional()?
-        .flatten();
+        .optional()?;
+    let Some((state, ever_armed)) = row else {
+        bail!("server ticket #{seq} not found");
+    };
+    if state != "held" {
+        bail!("cannot pre_arm_cancel server ticket #{seq}: ticket state is '{state}', expected 'held'");
+    }
+    if ever_armed != 0 {
+        bail!(
+            "cannot pre_arm_cancel server ticket #{seq}: ticket was already armed (ever_armed = {ever_armed}); confirmed cleanup is required"
+        );
+    }
+    let Some(fence) = get_server_fence(tx, seq)? else {
+        bail!("cannot pre_arm_cancel server ticket #{seq}: missing server_fences record");
+    };
+    if fence.fence_state != "pending_check" {
+        bail!(
+            "cannot pre_arm_cancel server ticket #{seq}: fence_state is '{}', expected 'pending_check'",
+            fence.fence_state
+        );
+    }
+    if fence.host_contacted {
+        bail!(
+            "cannot pre_arm_cancel server ticket #{seq}: host was already contacted; confirmed cleanup is required"
+        );
+    }
+
+    let now = now_iso();
+    let changed = tx.execute(
+        "UPDATE server_fences
+            SET fence_state = 'pre_arm_cancelled',
+                updated_at = ?1
+          WHERE ticket_seq = ?2
+            AND fence_state = 'pending_check'
+            AND host_contacted = 0",
+        params![now, seq],
+    )?;
+    if changed != 1 {
+        bail!(
+            "cannot pre_arm_cancel server ticket #{seq}: concurrent state transition prevented pre-arm cancel"
+        );
+    }
+    tx.execute(
+        "DELETE FROM resource_allocations WHERE ticket_seq = ?1",
+        params![seq],
+    )?;
+    let ticket_changed = tx.execute(
+        "UPDATE resource_tickets
+            SET state = 'released',
+                released_at = ?1,
+                release_by_epoch = NULL,
+                cancel_reason = ?2
+          WHERE seq = ?3 AND state = 'held'",
+        params![now, reason, seq],
+    )?;
+    if ticket_changed != 1 {
+        bail!(
+            "cannot pre_arm_cancel server ticket #{seq}: ticket state changed concurrently"
+        );
+    }
+    Ok(())
+}
+
+/// Explicitly cancel and release an allocated server ticket still in `pending_check`
+/// (`ever_armed = 0`, `host_contacted = 0`) in a single `IMMEDIATE` transaction.
+///
+/// Mutually exclusive with `begin_arming_server_ticket`: if `arming` won the race, this fails
+/// closed and only `confirm_clean_and_release_server_ticket` can release the ticket.
+pub fn pre_arm_cancel_server_ticket(
+    conn: &mut Connection,
+    seq: i64,
+    cancel_reason: &str,
+) -> Result<()> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    pre_arm_cancel_server_ticket_in_tx(&tx, seq, cancel_reason)?;
+    tx.commit()?;
+    Ok(())
+}
+
+/// Atomically transition a held server ticket from `pending_check` to `arming` (re-checking active
+/// allocations in the same `IMMEDIATE` transaction) and set monotone `ever_armed = 1`.
+///
+/// Mutually exclusive with `pre_arm_cancel_server_ticket`: if `pre_arm_cancel` won the race,
+/// this fails closed and cannot arm the ticket.
+pub fn begin_arming_server_ticket(
+    conn: &mut Connection,
+    seq: i64,
+    runner_id: Option<&str>,
+) -> Result<()> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let row: Option<(String, i64)> = tx
+        .query_row(
+            "SELECT state, grant_protocol FROM resource_tickets WHERE seq = ?1",
+            params![seq],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    let Some((state, grant_protocol)) = row else {
+        bail!("cannot arm server ticket #{seq}: ticket not found");
+    };
+    if grant_protocol != V26_GRANT_PROTOCOL {
+        bail!(
+            "cannot arm server ticket #{seq}: grant_protocol is {grant_protocol}, expected {V26_GRANT_PROTOCOL}"
+        );
+    }
+    if state != "held" {
+        bail!("cannot arm server ticket #{seq}: ticket state is '{state}', expected 'held'");
+    }
+    let alloc_count: i64 = tx.query_row(
+        "SELECT COUNT(*) FROM resource_allocations WHERE ticket_seq = ?1",
+        params![seq],
+        |r| r.get(0),
+    )?;
+    if alloc_count <= 0 {
+        bail!("cannot arm server ticket #{seq}: no active resource_allocations");
+    }
+    let Some(fence) = get_server_fence(&tx, seq)? else {
+        bail!("cannot arm server ticket #{seq}: missing server_fences record");
+    };
+    if fence.fence_state != "pending_check" {
+        bail!(
+            "cannot arm server ticket #{seq}: fence_state is '{}', expected 'pending_check'",
+            fence.fence_state
+        );
+    }
+    let clean_runner = clean_opt_meta(runner_id);
+    let now = now_iso();
+    let changed = tx.execute(
+        "UPDATE server_fences
+            SET fence_state = 'arming',
+                runner_id = COALESCE(?1, runner_id),
+                updated_at = ?2
+          WHERE ticket_seq = ?3 AND fence_state = 'pending_check'",
+        params![clean_runner, now, seq],
+    )?;
+    if changed != 1 {
+        bail!("cannot arm server ticket #{seq}: concurrent transition from pending_check");
+    }
+    // `trg_v26_server_fences_after_arming` sets `ever_armed = 1`; verify in-tx for defense-in-depth.
+    let ever_armed: i64 = tx.query_row(
+        "SELECT ever_armed FROM resource_tickets WHERE seq = ?1",
+        params![seq],
+        |r| r.get(0),
+    )?;
+    if ever_armed != 1 {
+        bail!("internal error: ever_armed was not set to 1 when entering arming for ticket #{seq}");
+    }
+    tx.commit()?;
+    Ok(())
+}
+
+/// Record that at least one target host has been contacted during `arming`/`armed`.
+pub fn mark_server_ticket_host_contacted(conn: &mut Connection, seq: i64) -> Result<()> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let changed = tx.execute(
+        "UPDATE server_fences
+            SET host_contacted = 1,
+                updated_at = ?1
+          WHERE ticket_seq = ?2 AND fence_state IN ('arming', 'armed')",
+        params![now_iso(), seq],
+    )?;
+    if changed != 1 {
+        let cur = get_server_fence(&tx, seq)?.map(|f| f.fence_state);
+        bail!(
+            "cannot mark host_contacted on ticket #{seq}: fence_state is {:?}, expected 'arming' or 'armed'",
+            cur
+        );
+    }
+    tx.commit()?;
+    Ok(())
+}
+
+/// Atomically transition a server ticket from `arming` to `armed` (also setting `host_contacted = 1`).
+pub fn mark_armed_server_ticket(conn: &mut Connection, seq: i64) -> Result<()> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let changed = tx.execute(
+        "UPDATE server_fences
+            SET fence_state = 'armed',
+                host_contacted = 1,
+                updated_at = ?1
+          WHERE ticket_seq = ?2 AND fence_state = 'arming'",
+        params![now_iso(), seq],
+    )?;
+    if changed != 1 {
+        let cur = get_server_fence(&tx, seq)?.map(|f| f.fence_state);
+        bail!(
+            "cannot mark server ticket #{seq} armed: fence_state is {:?}, expected 'arming'",
+            cur
+        );
+    }
+    tx.commit()?;
+    Ok(())
+}
+
+/// Atomically transition a server ticket from `arming` or `armed` to `cleaning`, recording
+/// `cleanup_started_at` and clearing `release_by_epoch` while teardown is in progress.
+pub fn begin_cleanup_server_ticket(conn: &mut Connection, seq: i64) -> Result<()> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let now = now_iso();
+    let changed = tx.execute(
+        "UPDATE server_fences
+            SET fence_state = 'cleaning',
+                cleanup_started_at = COALESCE(cleanup_started_at, ?1),
+                updated_at = ?1
+          WHERE ticket_seq = ?2 AND fence_state IN ('arming', 'armed')",
+        params![now, seq],
+    )?;
+    if changed != 1 {
+        let cur = get_server_fence(&tx, seq)?.map(|f| f.fence_state);
+        bail!(
+            "cannot begin cleanup for server ticket #{seq}: fence_state is {:?}, expected 'arming' or 'armed'",
+            cur
+        );
+    }
+    tx.execute(
+        "UPDATE resource_tickets SET release_by_epoch = NULL WHERE seq = ?1 AND release_by_epoch IS NOT NULL",
+        params![seq],
+    )?;
+    tx.commit()?;
+    Ok(())
+}
+
+/// Atomically mark a `cleaning` server ticket as `confirmed_clean` (with `cleanup_confirmed_at`),
+/// delete its `resource_allocations`, and release `resource_tickets` in ONE transaction.
+pub fn confirm_clean_and_release_server_ticket(conn: &mut Connection, seq: i64) -> Result<()> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let now = now_iso();
+    let changed = tx.execute(
+        "UPDATE server_fences
+            SET fence_state = 'confirmed_clean',
+                cleanup_confirmed_at = ?1,
+                updated_at = ?1
+          WHERE ticket_seq = ?2
+            AND fence_state = 'cleaning'
+            AND cleanup_started_at IS NOT NULL",
+        params![now, seq],
+    )?;
+    if changed != 1 {
+        let cur = get_server_fence(&tx, seq)?.map(|f| f.fence_state);
+        bail!(
+            "cannot confirm clean for server ticket #{seq}: fence_state is {:?}, expected 'cleaning' with cleanup_started_at",
+            cur
+        );
+    }
+    tx.execute(
+        "DELETE FROM resource_allocations WHERE ticket_seq = ?1",
+        params![seq],
+    )?;
+    tx.execute(
+        "UPDATE resource_tickets
+            SET state = 'released',
+                released_at = COALESCE(released_at, ?1),
+                release_by_epoch = NULL,
+                fenced_job_id = NULL
+          WHERE seq = ?2 AND state != 'released'",
+        params![now, seq],
+    )?;
+    tx.commit()?;
+    Ok(())
+}
+
+pub fn release_ticket(conn: &mut Connection, seq: i64) -> Result<()> {
+    release_ticket_with_reason(conn, seq, "release")
+}
+
+/// Helper used by `exec_with_locks` / `hold_locks` to release a ticket with an explicit audit
+/// reason while surfacing/logging any refusal error instead of silently swallowing it (Review #375 I1).
+fn release_ticket_logged(conn: &mut Connection, seq: i64, reason: &str) {
+    if let Err(err) = release_ticket_with_reason(conn, seq, reason) {
+        let summary = format!(
+            "Refused releasing ticket #{seq} on '{reason}': {err} (lock remains held pending confirmed cleanup)"
+        );
+        eprintln!("peerswarm resource: {summary}");
+        let details = serde_json::json!({
+            "ticket_seq": seq,
+            "source": "release_ticket_logged",
+            "reason": reason,
+        });
+        let _ = log_event(conn, "resource.fence_held", "system", &summary, Some(&details));
+    }
+}
+
+pub fn release_ticket_with_reason(conn: &mut Connection, seq: i64, reason: &str) -> Result<()> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let row: Option<(String, Option<i64>, i64)> = tx
+        .query_row(
+            "SELECT state, fenced_job_id, ever_armed FROM resource_tickets WHERE seq = ?1",
+            params![seq],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()?;
+    let Some((state, fenced, ever_armed)) = row else {
+        tx.commit()?;
+        return Ok(());
+    };
+    if state == "released" {
+        tx.commit()?;
+        return Ok(());
+    }
     if fenced.is_some() {
         // Durably fenced remote ticket: local process exit MUST NOT release the allocation.
         // Clear any bounded release deadline so backfill cannot assume a bogus completion time.
@@ -1826,6 +2325,55 @@ pub fn release_ticket(conn: &mut Connection, seq: i64) -> Result<()> {
         tx.commit()?;
         return Ok(());
     }
+
+    if is_ticket_enforced_server_in_db(&tx, seq)? {
+        if state == "queued" {
+            tx.execute(
+                "UPDATE resource_tickets
+                    SET state = 'released',
+                        released_at = ?1,
+                        release_by_epoch = NULL,
+                        cancel_reason = COALESCE(cancel_reason, ?2)
+                  WHERE seq = ?3 AND state = 'queued'",
+                params![now_iso(), reason, seq],
+            )?;
+            tx.commit()?;
+            return Ok(());
+        }
+        if state == "held" {
+            if let Some(fence) = get_server_fence(&tx, seq)? {
+                if fence.fence_state == "pending_check" && ever_armed == 0 && !fence.host_contacted {
+                    pre_arm_cancel_server_ticket_in_tx(&tx, seq, reason)?;
+                    tx.commit()?;
+                    return Ok(());
+                }
+                if fence.fence_state == "confirmed_clean" && fence.cleanup_confirmed_at.is_some() {
+                    tx.execute(
+                        "DELETE FROM resource_allocations WHERE ticket_seq = ?1",
+                        params![seq],
+                    )?;
+                    tx.execute(
+                        "UPDATE resource_tickets
+                            SET state = 'released',
+                                released_at = COALESCE(released_at, ?1),
+                                release_by_epoch = NULL
+                          WHERE seq = ?2 AND state != 'released'",
+                        params![now_iso(), seq],
+                    )?;
+                    tx.commit()?;
+                    return Ok(());
+                }
+                bail!(
+                    "refusing to release server ticket #{seq} in fence_state '{}' (ever_armed={ever_armed}): confirmed cleanup is required",
+                    fence.fence_state
+                );
+            }
+            bail!(
+                "refusing to release held server ticket #{seq} without server_fences confirmation"
+            );
+        }
+    }
+
     tx.execute("DELETE FROM resource_allocations WHERE ticket_seq = ?1", params![seq])?;
     tx.execute(
         "UPDATE resource_tickets SET state = 'released', released_at = ?1 WHERE seq = ?2 AND state != 'released'",
@@ -1835,17 +2383,44 @@ pub fn release_ticket(conn: &mut Connection, seq: i64) -> Result<()> {
     Ok(())
 }
 
-/// Unfence and release a coordinator ticket inside an active SQLite write transaction.
-/// Callers MUST invoke this ONLY after remote lifecycle termination is authoritatively confirmed.
-pub fn unfence_and_release_ticket_raw(conn: &Connection, seq: i64, job_id: i64) -> Result<()> {
-    let fenced: Option<i64> = conn
+/// Outcome of attempting to unfence and release a coordinator ticket inside a job finalization
+/// transaction (Review #370 `[IMPORTANT 1]`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UnfenceOutcome {
+    /// Allocations deleted and ticket transitioned to `'released'`.
+    Released,
+    /// Ticket is an enforced server ticket whose teardown cleanup is not yet confirmed
+    /// (`arming`, `armed`, `cleaning`, `host_contacted = 1`, or missing fence record).
+    /// Ticket and allocations remain HELD/FENCED without rolling back job finalization.
+    HeldPendingConfirmedCleanup { fence_state: Option<String> },
+}
+
+/// Unfence and release a coordinator ticket inside an active SQLite write transaction, returning
+/// an explicit `UnfenceOutcome`.
+///
+/// For `enforced_server` tickets:
+/// - `queued` (never allocated/armed): releases cleanly.
+/// - `pending_check` with `ever_armed == 0 && !host_contacted`: atomically transitions fence to
+///   `'pre_arm_cancelled'` and releases.
+/// - `confirmed_clean` with `cleanup_confirmed_at IS NOT NULL`: releases cleanly.
+/// - `arming` / `armed` / `cleaning` / `host_contacted = 1` / missing fence: keeps ticket and
+///   allocations HELD (clearing `release_by_epoch = NULL` and logging a `resource.fence_held`
+///   event) instead of tripping a trigger ABORT that would roll back `finalize_fenced_remote_job_atomic`!
+pub fn unfence_and_release_ticket_raw_checked(
+    conn: &Connection,
+    seq: i64,
+    job_id: i64,
+) -> Result<UnfenceOutcome> {
+    let row: Option<(String, Option<i64>, i64)> = conn
         .query_row(
-            "SELECT fenced_job_id FROM resource_tickets WHERE seq = ?1",
+            "SELECT state, fenced_job_id, ever_armed FROM resource_tickets WHERE seq = ?1",
             params![seq],
-            |r| r.get(0),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )
-        .optional()?
-        .flatten();
+        .optional()?;
+    let Some((state, fenced, ever_armed)) = row else {
+        return Ok(UnfenceOutcome::Released);
+    };
     if let Some(owner_job) = fenced {
         if owner_job != job_id {
             bail!(
@@ -1853,6 +2428,69 @@ pub fn unfence_and_release_ticket_raw(conn: &Connection, seq: i64, job_id: i64) 
             );
         }
     }
+    if state == "released" {
+        return Ok(UnfenceOutcome::Released);
+    }
+
+    let mut pre_arm_cancel_reason: Option<&'static str> = None;
+    if is_ticket_enforced_server_in_db(conn, seq)? {
+        if state == "queued" {
+            conn.execute(
+                "UPDATE resource_tickets
+                    SET fenced_job_id = NULL,
+                        state = 'released',
+                        released_at = COALESCE(released_at, ?1),
+                        release_by_epoch = NULL,
+                        cancel_reason = COALESCE(cancel_reason, 'job_finalized')
+                  WHERE seq = ?2 AND state = 'queued'",
+                params![now_iso(), seq],
+            )?;
+            return Ok(UnfenceOutcome::Released);
+        }
+
+        let fence = get_server_fence(conn, seq)?;
+        match fence {
+            Some(ref f)
+                if f.fence_state == "pending_check" && ever_armed == 0 && !f.host_contacted =>
+            {
+                let updated = conn.execute(
+                    "UPDATE server_fences
+                        SET fence_state = 'pre_arm_cancelled',
+                            updated_at = ?1
+                      WHERE ticket_seq = ?2
+                        AND fence_state = 'pending_check'
+                        AND host_contacted = 0",
+                    params![now_iso(), seq],
+                )?;
+                if updated != 1 {
+                    bail!(
+                        "cannot pre_arm_cancel enforced server ticket #{seq} during job #{job_id} \
+                         finalization: concurrent state transition prevented pre-arm cancel"
+                    );
+                }
+                pre_arm_cancel_reason = Some("job_finalized");
+            }
+            Some(ref f)
+                if f.fence_state == "confirmed_clean" && f.cleanup_confirmed_at.is_some() => {}
+            other => {
+                let fence_state = other.map(|f| f.fence_state);
+                conn.execute(
+                    "UPDATE resource_tickets
+                        SET release_by_epoch = NULL
+                      WHERE seq = ?1 AND release_by_epoch IS NOT NULL",
+                    params![seq],
+                )?;
+                let state_desc = fence_state.as_deref().unwrap_or("<missing>");
+                let summary = format!(
+                    "Keeping enforced server ticket #{seq} (job #{job_id}) held in fence_state={state_desc} pending confirmed cleanup"
+                );
+                eprintln!("peerswarm resource: {summary}");
+                let _ = log_event(conn, "resource.fence_held", "system", &summary, None);
+                return Ok(UnfenceOutcome::HeldPendingConfirmedCleanup { fence_state });
+            }
+        }
+    }
+
     conn.execute(
         "DELETE FROM resource_allocations WHERE ticket_seq = ?1",
         params![seq],
@@ -1862,10 +2500,20 @@ pub fn unfence_and_release_ticket_raw(conn: &Connection, seq: i64, job_id: i64) 
             SET fenced_job_id = NULL,
                 state = 'released',
                 released_at = COALESCE(released_at, ?1),
-                release_by_epoch = NULL
-          WHERE seq = ?2 AND state != 'released'",
-        params![now_iso(), seq],
+                release_by_epoch = NULL,
+                cancel_reason = COALESCE(cancel_reason, ?2)
+          WHERE seq = ?3 AND state != 'released'",
+        params![now_iso(), pre_arm_cancel_reason, seq],
     )?;
+    Ok(UnfenceOutcome::Released)
+}
+
+/// Unfence and release a coordinator ticket inside an active SQLite write transaction.
+/// Callers MUST invoke this ONLY after remote lifecycle termination is authoritatively confirmed.
+/// If the ticket is an armed/cleaning enforced server ticket whose server cleanup is not yet
+/// confirmed, keeps the ticket and allocations held rather than aborting job finalization.
+pub fn unfence_and_release_ticket_raw(conn: &Connection, seq: i64, job_id: i64) -> Result<()> {
+    let _ = unfence_and_release_ticket_raw_checked(conn, seq, job_id)?;
     Ok(())
 }
 
@@ -1875,6 +2523,18 @@ pub fn exec_with_locks(ws: &Workspace, conn: &mut Connection, opts: ExecOptions<
     if opts.command.is_empty() {
         bail!("no command specified after `--`");
     }
+    // Item #111 per-lock enforcement hook (DEFAULT OFF for all locks):
+    // Refuse unregistered `exec` on enforced server-capable locks BEFORE preflight, enqueueing,
+    // or arming so unsupported jobs can never strand the FIFO queue.
+    let canonical_locks = ws.canonicalize_resources(&opts.locks)?;
+    validate_server_lock_enforcement(
+        ws,
+        conn,
+        &canonical_locks,
+        ResourceInvocationMode::Exec,
+        opts.runner_id,
+    )?;
+
     install_signal_handlers();
 
     // Pre-enqueue preflight
@@ -1893,7 +2553,7 @@ pub fn exec_with_locks(ws: &Workspace, conn: &mut Connection, opts: ExecOptions<
         branch: opts.branch,
         sha: opts.sha,
     };
-    let grant = match acquire_ticket_with_meta(
+    let grant = match acquire_ticket_with_runner(
         ws,
         conn,
         &opts.locks,
@@ -1906,6 +2566,7 @@ pub fn exec_with_locks(ws: &Workspace, conn: &mut Connection, opts: ExecOptions<
         opts.owner,
         &cmd_label,
         &ticket_meta,
+        opts.runner_id,
     )? {
         Ok(g) => g,
         Err(code) => return Ok(code),
@@ -1918,7 +2579,7 @@ pub fn exec_with_locks(ws: &Workspace, conn: &mut Connection, opts: ExecOptions<
     if let Some(pf) = opts.preflight {
         if let Err(err) = run_preflight(pf, opts.preflight_timeout_secs) {
             eprintln!("peerswarm resource: at-grant preflight failed: {err}");
-            let _ = release_ticket(conn, seq);
+            release_ticket_logged(conn, seq, "preflight_failed");
             return Ok(EXIT_PREFLIGHT_FAILED);
         }
     }
@@ -1969,7 +2630,7 @@ pub fn exec_with_locks(ws: &Workspace, conn: &mut Connection, opts: ExecOptions<
     let mut child = match cmd.spawn() {
         Ok(c) => c,
         Err(err) => {
-            let _ = release_ticket(conn, seq);
+            release_ticket_logged(conn, seq, "spawn_failed");
             return Err(err).with_context(|| format!("failed spawning '{}'", opts.command[0]));
         }
     };
@@ -1982,7 +2643,12 @@ pub fn exec_with_locks(ws: &Workspace, conn: &mut Connection, opts: ExecOptions<
         None,
     )?;
 
-    let _ = release_ticket(conn, seq);
+    let exit_reason = if RECEIVED_SIGNAL.load(Ordering::SeqCst) != 0 {
+        "interrupted"
+    } else {
+        "exit"
+    };
+    release_ticket_logged(conn, seq, exit_reason);
     Ok(exit_code)
 }
 
@@ -2080,6 +2746,12 @@ pub fn hold_locks(ws: &Workspace, conn: &mut Connection, opts: HoldOptions<'_>) 
         opts.locks
     };
 
+    // Item #111 per-lock enforcement hook (DEFAULT OFF for all locks):
+    // Refuse `hold` on enforced server-capable locks BEFORE enqueueing or arming so unsupported
+    // jobs can never strand the FIFO queue.
+    let canonical_locks = ws.canonicalize_resources(&resolved_locks)?;
+    validate_server_lock_enforcement(ws, conn, &canonical_locks, ResourceInvocationMode::Hold, None)?;
+
     let ticket_meta = TicketMeta {
         task: opts.task,
         branch: opts.branch,
@@ -2145,7 +2817,12 @@ pub fn hold_locks(ws: &Workspace, conn: &mut Connection, opts: HoldOptions<'_>) 
         stop_container_best_effort(container, ssh_host);
     }
 
-    let _ = release_ticket(conn, grant.ticket_seq);
+    let hold_reason = if RECEIVED_SIGNAL.load(Ordering::SeqCst) != 0 {
+        "interrupted"
+    } else {
+        "exit"
+    };
+    release_ticket_logged(conn, grant.ticket_seq, hold_reason);
     Ok(exit_code)
 }
 
@@ -2690,14 +3367,14 @@ fn stop_container_best_effort(container: &str, ssh_host: Option<&str>) {
 
 pub fn manual_release(conn: &mut Connection, seq: i64, force: bool) -> Result<()> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let row: Option<(String, i64, i64, Option<i64>)> = tx
+    let row: Option<(String, i64, i64, Option<i64>, i64)> = tx
         .query_row(
-            "SELECT state, pid, pid_start_ticks, fenced_job_id FROM resource_tickets WHERE seq = ?1",
+            "SELECT state, pid, pid_start_ticks, fenced_job_id, ever_armed FROM resource_tickets WHERE seq = ?1",
             params![seq],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
         )
         .ok();
-    let Some((state, pid, ticks, fenced_job_id)) = row else {
+    let Some((state, pid, ticks, fenced_job_id, ever_armed)) = row else {
         bail!("resource ticket #{seq} not found");
     };
     if state == "released" {
@@ -2716,11 +3393,60 @@ pub fn manual_release(conn: &mut Connection, seq: i64, force: bool) -> Result<()
             "ticket #{seq} is still owned by live PID {pid}; pass --force to forcibly release"
         );
     }
-    tx.execute("DELETE FROM resource_allocations WHERE ticket_seq = ?1", params![seq])?;
-    tx.execute(
-        "UPDATE resource_tickets SET fenced_job_id = NULL, state = 'released', released_at = ?1, release_by_epoch = NULL WHERE seq = ?2",
-        params![now_iso(), seq],
-    )?;
+
+    if is_ticket_enforced_server_in_db(&tx, seq)? {
+        if state == "queued" {
+            tx.execute(
+                "UPDATE resource_tickets
+                    SET fenced_job_id = NULL,
+                        state = 'released',
+                        released_at = ?1,
+                        release_by_epoch = NULL,
+                        cancel_reason = COALESCE(cancel_reason, 'manual_cancel')
+                  WHERE seq = ?2",
+                params![now_iso(), seq],
+            )?;
+        } else if ever_armed == 0
+            && get_server_fence(&tx, seq)?
+                .map(|f| f.fence_state == "pending_check" && !f.host_contacted)
+                .unwrap_or(false)
+        {
+            pre_arm_cancel_server_ticket_in_tx(&tx, seq, "manual_cancel")?;
+            tx.execute(
+                "UPDATE resource_tickets
+                    SET fenced_job_id = NULL
+                  WHERE seq = ?1 AND fenced_job_id IS NOT NULL",
+                params![seq],
+            )?;
+        } else if get_server_fence(&tx, seq)?
+            .map(|f| f.fence_state == "confirmed_clean" && f.cleanup_confirmed_at.is_some())
+            .unwrap_or(false)
+        {
+            tx.execute(
+                "DELETE FROM resource_allocations WHERE ticket_seq = ?1",
+                params![seq],
+            )?;
+            tx.execute(
+                "UPDATE resource_tickets
+                    SET fenced_job_id = NULL,
+                        state = 'released',
+                        released_at = ?1,
+                        release_by_epoch = NULL
+                  WHERE seq = ?2",
+                params![now_iso(), seq],
+            )?;
+        } else {
+            bail!(
+                "refusing manual release of armed/active server ticket #{seq}: server tickets require confirmed cleanup before release (even with --force)"
+            );
+        }
+    } else {
+        tx.execute("DELETE FROM resource_allocations WHERE ticket_seq = ?1", params![seq])?;
+        tx.execute(
+            "UPDATE resource_tickets SET fenced_job_id = NULL, state = 'released', released_at = ?1, release_by_epoch = NULL WHERE seq = ?2",
+            params![now_iso(), seq],
+        )?;
+    }
     log_event(
         &tx,
         "resource.release",

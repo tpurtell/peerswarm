@@ -9,7 +9,7 @@ use std::time::Duration;
 // Forward-only schema rule: every schema or column change (including any ensure_column) MUST bump SCHEMA_VERSION.
 // Keep migrations strictly additive while pre-guard v23 binaries may still open the DB: pre-guard v23 runs
 // CREATE/ALTER in autocommit before writing schema_meta.version, so destructive drops require retiring pre-guard binaries first.
-pub const SCHEMA_VERSION: &str = "25";
+pub const SCHEMA_VERSION: &str = "26";
 
 const SCHEMA_SQL: &str = r#"
 CREATE TABLE IF NOT EXISTS schema_meta (
@@ -685,6 +685,18 @@ CREATE TABLE IF NOT EXISTS openrouter_hourly_snapshots (
 );
 "#;
 
+pub const TRG_SCHEMA_META_NO_DOWNGRADE_INSERT: &str = "trg_schema_meta_no_downgrade_insert";
+pub const TRG_SCHEMA_META_NO_DOWNGRADE_UPDATE: &str = "trg_schema_meta_no_downgrade_update";
+pub const TRG_SCHEMA_META_NO_DELETE: &str = "trg_schema_meta_no_delete";
+
+pub const SCHEMA_META_TRIGGERS: &[&str] = &[
+    TRG_SCHEMA_META_NO_DOWNGRADE_INSERT,
+    TRG_SCHEMA_META_NO_DOWNGRADE_UPDATE,
+    TRG_SCHEMA_META_NO_DELETE,
+    "trg_schema_meta_version_insert_integrity",
+    "trg_schema_meta_version_update_integrity",
+];
+
 // Version-marker protection under the forward-only additive rule: blocks older binaries from
 // downgrading schema_meta('version') via INSERT OR REPLACE or UPDATE. Because pre-guard v23
 // binaries execute CREATE/ALTER in autocommit before writing schema_meta.version, these triggers
@@ -712,6 +724,40 @@ WHEN NEW.key = 'version'
   )
 BEGIN
     SELECT RAISE(ABORT, 'peerswarm schema downgrade refused (forward-only DB)');
+END;
+"#;
+
+const VERSION_ROW_INTEGRITY_TRIGGERS_SQL: &str = r#"
+-- Preserve the fence migration's version-row validity/immutability guarantees.
+-- These checks do not duplicate the existing version-neutral downgrade rule.
+CREATE TRIGGER IF NOT EXISTS trg_schema_meta_version_insert_integrity
+BEFORE INSERT ON schema_meta
+WHEN NEW.key = 'version' AND (
+    NEW.value IS NULL
+    OR NEW.value != CAST(CAST(NEW.value AS INTEGER) AS TEXT)
+    OR CAST(NEW.value AS INTEGER) < 0
+)
+BEGIN
+    SELECT RAISE(ABORT, 'peerswarm schema version invalid');
+END;
+
+CREATE TRIGGER IF NOT EXISTS trg_schema_meta_version_update_integrity
+BEFORE UPDATE ON schema_meta
+WHEN (OLD.key = 'version' OR NEW.key = 'version') AND (
+    NEW.key != 'version'
+    OR NEW.value IS NULL
+    OR NEW.value != CAST(CAST(NEW.value AS INTEGER) AS TEXT)
+    OR CAST(NEW.value AS INTEGER) < 0
+)
+BEGIN
+    SELECT RAISE(ABORT, 'peerswarm schema version invalid or key mutation forbidden');
+END;
+
+CREATE TRIGGER IF NOT EXISTS trg_schema_meta_no_delete
+BEFORE DELETE ON schema_meta
+WHEN OLD.key = 'version'
+BEGIN
+    SELECT RAISE(ABORT, 'peerswarm schema version row cannot be deleted');
 END;
 "#;
 
@@ -753,13 +799,14 @@ fn read_schema_version(conn: &Connection) -> Result<Option<u64>> {
     }
 }
 
-fn declared_table_names() -> Vec<&'static str> {
+fn declared_table_names(include_fences: bool) -> Vec<&'static str> {
     let mut tables = Vec::new();
     for sql in [
         SCHEMA_SQL,
         crate::github_intake::SCHEMA,
         crate::colab::SCHEMA,
         TRAILING_SCHEMA_SQL,
+        if include_fences { crate::server_fence_schema::V26_TABLES_SQL } else { "" },
     ] {
         for line in sql.lines() {
             if let Some(rest) = line.trim().strip_prefix("CREATE TABLE IF NOT EXISTS ") {
@@ -778,6 +825,7 @@ fn declared_table_names() -> Vec<&'static str> {
 }
 
 fn verify_same_version_schema(conn: &Connection, target_version: &str) -> Result<()> {
+    let include_fences = parse_target_schema_version(target_version) >= 26;
     let mut stmt = conn.prepare("SELECT name FROM sqlite_master WHERE type = 'table'")?;
     let existing_tables: HashSet<String> = stmt
         .query_map([], |r| r.get::<_, String>(0))?
@@ -785,7 +833,7 @@ fn verify_same_version_schema(conn: &Connection, target_version: &str) -> Result
         .into_iter()
         .map(|s| s.to_ascii_lowercase())
         .collect();
-    for table in declared_table_names() {
+    for table in declared_table_names(include_fences) {
         if !existing_tables.contains(&table.to_ascii_lowercase()) {
             bail!(
                 "database schema v{target_version} is missing expected table '{table}'; refusing to skip migration (bump SCHEMA_VERSION for schema changes)"
@@ -793,7 +841,8 @@ fn verify_same_version_schema(conn: &Connection, target_version: &str) -> Result
         }
     }
     let mut table_cols: HashMap<&str, HashSet<String>> = HashMap::new();
-    for &(table, column, _) in ENSURED_COLUMNS {
+    let fence_columns = if include_fences { crate::server_fence_schema::V26_TICKET_COLUMNS } else { &[] };
+    for &(table, column, _) in ENSURED_COLUMNS.iter().chain(fence_columns) {
         let cols = match table_cols.get(table) {
             Some(c) => c,
             None => {
@@ -815,6 +864,19 @@ fn verify_same_version_schema(conn: &Connection, target_version: &str) -> Result
         }
     }
     crate::github_intake::verify_receipt_schema(conn)?;
+    if include_fences {
+        let mut stmt = conn.prepare("SELECT name FROM sqlite_master WHERE type = 'trigger'")?;
+        let triggers: HashSet<String> = stmt
+            .query_map([], |r| r.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?
+            .into_iter()
+            .collect();
+        for &trigger in SCHEMA_META_TRIGGERS.iter().chain(crate::server_fence_schema::V26_FENCE_TRIGGERS) {
+            if !triggers.contains(trigger) {
+                bail!("database schema v{target_version} is missing expected trigger '{trigger}'; refusing to skip migration");
+            }
+        }
+    }
     Ok(())
 }
 
@@ -852,7 +914,7 @@ fn ensure_column(conn: &Connection, table: &str, column: &str, col_def: &str) ->
     Ok(())
 }
 
-fn run_schema_migrations(conn: &Connection) -> Result<()> {
+fn run_schema_migrations(conn: &rusqlite::Transaction<'_>, target_version: u64) -> Result<()> {
     conn.execute_batch(SCHEMA_SQL)?;
     conn.execute_batch(crate::github_intake::SCHEMA)?;
     crate::github_intake::verify_receipt_schema(conn)?;
@@ -865,6 +927,12 @@ fn run_schema_migrations(conn: &Connection) -> Result<()> {
         CREATE INDEX IF NOT EXISTS idx_merges_gh_pr ON merges(gh_pr_number);")?;
     conn.execute_batch(TRAILING_SCHEMA_SQL)?;
     conn.execute_batch(VERSION_GUARD_TRIGGERS_SQL)?;
+    // Older targets are used only by the legacy-schema fixtures; the production
+    // opener always uses SCHEMA_VERSION. Preserve the original migration order.
+    if target_version >= 26 {
+        conn.execute_batch(VERSION_ROW_INTEGRITY_TRIGGERS_SQL)?;
+        crate::server_fence_schema::apply_v26_schema(conn)?;
+    }
     Ok(())
 }
 
@@ -917,7 +985,7 @@ fn open_db_for_version(path: &Path, target_version: &str) -> Result<Connection> 
         }
         _ => {}
     }
-    run_schema_migrations(&tx)?;
+    run_schema_migrations(&tx, expected_ver)?;
     tx.execute(
         "INSERT OR REPLACE INTO schema_meta(key, value) VALUES ('version', ?1)",
         params![target_version],
@@ -934,8 +1002,9 @@ pub fn open_workspace_db(ws: &Workspace) -> Result<Connection> {
         &ws.db_path,
     )?;
     ws.ensure_coordinator("open workspace database")?;
-    let conn = open_db(&ws.db_path)?;
+    let mut conn = open_db(&ws.db_path)?;
     sync_configured_peers(&conn, ws)?;
+    crate::server_fence_schema::sync_resource_lock_catalog(&mut conn, ws)?;
     Ok(conn)
 }
 
@@ -1614,7 +1683,7 @@ mod exact_review_scope_migration_tests {
 
         let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join("test.db");
-        let conn = open_db(&path).unwrap();
+        let conn = open_db_for_version(&path, "25").unwrap();
         fake_v24(&conn, true);
         let writer = rusqlite::Transaction::new_unchecked(
             &conn, TransactionBehavior::Immediate,
@@ -1628,7 +1697,7 @@ mod exact_review_scope_migration_tests {
         let (result_tx, result_rx) = mpsc::channel();
         let worker = thread::spawn(move || {
             started_tx.send(()).unwrap();
-            result_tx.send(open_db(&path).map(|_| ())).unwrap();
+            result_tx.send(open_db_for_version(&path, "25").map(|_| ())).unwrap();
         });
         started_rx.recv_timeout(Duration::from_secs(5)).unwrap();
         let early_result = result_rx.recv_timeout(Duration::from_millis(250));
@@ -1647,7 +1716,7 @@ mod exact_review_scope_migration_tests {
         for guarded in [false, true] {
             let temp = tempfile::tempdir().unwrap();
             let path = temp.path().join("test.db");
-            let conn = open_db(&path).unwrap();
+            let conn = open_db_for_version(&path, "25").unwrap();
             fake_v24(&conn, guarded);
             conn.execute_batch(
                 "INSERT INTO reviews (author_peer, reviewer_peer, head_sha, created_at, updated_at)
@@ -1657,21 +1726,81 @@ mod exact_review_scope_migration_tests {
                    BEGIN SELECT RAISE(ABORT, 'injected migration failure'); END;",
             ).unwrap();
             drop(conn);
-            assert!(open_db(&path).is_err());
+            assert!(open_db_for_version(&path, "25").is_err());
             let conn = Connection::open(&path).unwrap();
             assert_eq!(get_meta(&conn, "version").as_deref(), Some("24"));
             assert!(conn.prepare("SELECT base_sha FROM reviews").is_err());
             conn.execute_batch("DROP TRIGGER reject_test_migration;").unwrap();
             drop(conn);
 
-            let conn = open_db(&path).unwrap();
+            let conn = open_db_for_version(&path, "25").unwrap();
             assert_eq!(get_meta(&conn, "version").as_deref(), Some("25"));
             let row = crate::review::get_review(&conn, 1).unwrap();
             assert!(row.base_sha.is_none());
             assert_eq!(row.head_sha.as_deref(), Some("legacy-head"));
             drop(conn);
-            assert!(crate::review::get_review(&open_db(&path).unwrap(), 1).unwrap().base_sha.is_none());
+            assert!(crate::review::get_review(&open_db_for_version(&path, "25").unwrap(), 1).unwrap().base_sha.is_none());
         }
+    }
+
+    #[test]
+    fn exact_review_scope_v25_to_v26_preserves_base_sha_and_rolls_back_fence_schema() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("fake-v25.db");
+        let mut conn = open_db_for_version(&path, "25").unwrap();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).unwrap();
+        // Normal pre-fence v25 fixtures exercise both #95 and #166 preserved state.
+        tx.execute(
+            "INSERT INTO gh_pr_receipts (repo, number, remote_id, revision, updated_at, lower_at, operation)
+             VALUES ('example/fixture', 1, 'fixture-id', 'fixture-revision', 't', 't', 'create')", [],
+        ).unwrap();
+        let base_sha = "0123456789abcdef0123456789abcdef01234567";
+        let head_sha = "abcdef0123456789abcdef0123456789abcdef01";
+        tx.execute(
+            "INSERT INTO reviews (author_peer, reviewer_peer, base_sha, head_sha, created_at, updated_at)
+             VALUES ('agy', 'codex', ?1, ?2, 't', 't')",
+            params![base_sha, head_sha],
+        ).unwrap();
+        tx.execute_batch(&format!(
+            "CREATE TRIGGER reject_fence_migration_stamp BEFORE INSERT ON schema_meta
+             WHEN NEW.key='version' AND NEW.value='{SCHEMA_VERSION}'
+             BEGIN SELECT RAISE(ABORT, 'injected migration failure'); END;"
+        )).unwrap();
+        tx.commit().unwrap();
+        drop(conn);
+
+        assert!(open_db(&path).is_err());
+        let check_review = |conn: &Connection| {
+            let row = crate::review::get_review(conn, 1).unwrap();
+            assert_eq!(row.base_sha.as_deref(), Some(base_sha));
+            assert_eq!(row.head_sha.as_deref(), Some(head_sha));
+            crate::github_intake::verify_receipt_schema(conn).unwrap();
+            let receipt: (String, i64) = conn.query_row(
+                "SELECT revision, consumed FROM gh_pr_receipts WHERE repo='example/fixture' AND number=1",
+                [], |r| Ok((r.get(0)?, r.get(1)?)),
+            ).unwrap();
+            assert_eq!(receipt, ("fixture-revision".to_string(), 0));
+        };
+        let conn = Connection::open(&path).unwrap();
+        assert_eq!(get_meta(&conn, "version").as_deref(), Some("25"));
+        assert!(!conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='server_fences')",
+            [], |r| r.get::<_, bool>(0),
+        ).unwrap());
+        assert!(conn.prepare("SELECT fence_held_alerted_at FROM resource_tickets").is_err());
+        check_review(&conn);
+        conn.execute_batch("DROP TRIGGER reject_fence_migration_stamp;").unwrap();
+        drop(conn);
+
+        let conn = open_db(&path).unwrap();
+        assert_eq!(get_meta(&conn, "version").as_deref(), Some(SCHEMA_VERSION));
+        check_review(&conn);
+        assert!(conn.prepare("SELECT * FROM server_fences").is_ok());
+        assert!(conn.prepare("SELECT fence_held_alerted_at FROM resource_tickets").is_ok());
+        assert_eq!(conn.query_row(
+            "SELECT COUNT(*) FROM resource_lock_catalog WHERE enforcement_mode='enforced_server'",
+            [], |r| r.get::<_, i64>(0),
+        ).unwrap(), 0);
     }
 
     #[test]
