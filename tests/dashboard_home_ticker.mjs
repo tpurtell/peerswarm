@@ -60,11 +60,15 @@ function makeApp(over = {}) {
   const timers = [];
   const calls = { api: [], set: [], changed: [], sync: 0 };
   const card = fakeCard(), cardEl = { hidden: true };
-  const jl = { hidden: true, html: null, cls: new Set(), style: {}, querySelector: () => null };
-  Object.defineProperty(jl, 'innerHTML', { get() { return jl.html; }, set(v) { jl.html = v; jl.builds = (jl.builds || 0) + 1; } });
+  // the jobs line: its label button and its list are there once the line has been drawn
+  const jlLabel = { attrs: {}, setAttribute(k, v) { this.attrs[k] = v; } }, jlList = { hidden: true, html: '', builds: 0 };
+  Object.defineProperty(jlList, 'innerHTML', { get() { return jlList.html; }, set(v) { jlList.html = v; jlList.builds++; } });
+  const jl = { hidden: true, html: null, cls: new Set(), style: {}, label: jlLabel, list: jlList,
+    querySelector: (sel) => (!jl.html ? null : sel === '.jl-h' ? jlLabel : sel === '.jl-list' ? jlList : null) };
+  Object.defineProperty(jl, 'innerHTML', { get() { return jl.html; }, set(v) { jl.html = v; jl.builds = (jl.builds || 0) + 1; jlLabel.attrs = { 'aria-expanded': 'false' }; jlList.html = ''; jlList.hidden = true; } });
   jl.classList = { toggle: (c, on) => { if (on) jl.cls.add(c); else jl.cls.delete(c); }, contains: (c) => jl.cls.has(c) };
   const ctx = {
-    esc, card, cardEl, jl, calls, timers, calm: false,
+    esc, card, cardEl, jl, calls, timers, calm: false, CHEV: '<chev/>',
     window: { matchMedia: () => ({ matches: ctx.calm }) },
     ms: (iso) => { const t = Date.parse(iso); return Number.isNaN(t) ? null : t; }, clock: (iso) => `at ${iso}`, clearTimeout: () => {},
     SNAP: { capabilities: ['completions', 'job_events'], completions: [], job_events: [] },
@@ -81,7 +85,7 @@ function makeApp(over = {}) {
     ...over,
   };
   vm.createContext(ctx);
-  vm.runInContext(tickerCode + '\nthis.app = { doneRows, doneView, doneRowHtml, renderDone, doneAskLine, makeTicker, DONE, jobEvents, jobLineHtml, renderJobLine, JOBLINE };', ctx);
+  vm.runInContext(tickerCode + '\nthis.app = { doneRows, doneView, doneRowHtml, renderDone, doneAskLine, makeTicker, DONE, jobEvents, jobLineHtml, jobListHtml, renderJobLine, JOBLINE, doneToggle, JOBS_KEY };', ctx);
   return ctx;
 }
 const row = (type, id, status, tone, extra = {}) => ({ key: `${type}:${id}`, type, id, status, tone, title: `${type} ${id} title`, at: `t${id}`, peer: 'codex', line: null, ...extra });
@@ -541,7 +545,7 @@ const line = (overflow) => ({ scrollLeft: 0, scrollWidth: 200 + overflow, client
   c.app.renderDone();
   assert.equal(c.cardEl.hidden, false, 'job events alone are enough to show the card');
   assert.equal(c.jl.hidden, false);
-  assert.ok(c.jl.html.includes('gate-6') && c.jl.html.includes('>Jobs<'));
+  assert.ok(c.jl.html.includes('gate-6') && c.jl.html.includes('<chev/>Jobs</button>'));
   c.app.renderDone(); c.app.renderDone();
   assert.equal(c.jl.builds, 1, 'the same events are not drawn again, so the roll never restarts');
   await settle();
@@ -561,9 +565,100 @@ const line = (overflow) => ({ scrollLeft: 0, scrollWidth: 200 + overflow, client
   calm.app.renderDone();
   assert.equal(calm.jl.html.split('class="jl-copy"').length - 1, 1, 'no second copy');
   assert.ok(calm.jl.cls.has('calm'));
-  assert.match(page, /\.jl\.calm \.jl-track \{ animation: none; \}/);
-  assert.match(page, /\.jl\.calm \.jl-view \{ overflow-x: auto;/);
+  assert.match(page, /#jobLine\.calm \.jl-track \{ animation: none; \}/);
+  assert.match(page, /#jobLine\.calm \.jl-view \{ overflow-x: auto;/);
   assert.match(page, /@media \(prefers-reduced-motion: reduce\) \{ \.jl-track \{ animation: none !important; \} \.jl-view \{ overflow-x: auto;/, 'and the style sheet says so too');
+}
+
+// ---- 8. One thing open at a time (item #208): a row or the jobs line; opening one folds the other ----
+{
+  const c = makeApp();
+  const e = (job, kind, at, item = 190, name = `gate-${job}`) => ({ job, name, item, kind, at });
+  c.SNAP.completions = [row('item', 3, 'created', 'info', { line: 'a' }), row('item', 2, 'done', 'good', { line: 'b' }), row('merge', 1, 'merged', 'good', { line: 'c' })];
+  c.SNAP.job_events = [e(9, 'failed', '02:00'), e(9, 'launched', '01:50'), e(8, 'passed', '01:40', null, 'a-very-long-job-name-that-does-not-fit-the-tag-at-all'), e(7, 'cancelled', '01:30', 191)];
+  c.app.renderDone();
+  const open = () => c.card.rows.filter(r => r.open).map(r => r.dataset.key);
+  const expanded = () => c.card.rows.map(r => /aria-expanded="(true|false)"/.exec(r.html)[1]).join(',');
+  assert.deepEqual(open(), []);
+
+  c.app.doneToggle('item:3');
+  assert.deepEqual(open(), ['item:3']); assert.equal(expanded(), 'true,false,false');
+  c.app.doneToggle('merge:1');                              // another row: the first one folds
+  assert.deepEqual(open(), ['merge:1'], 'opening a row closes the row that was open');
+  assert.equal(expanded(), 'false,false,true');
+  assert.deepEqual([...c.app.DONE.open], ['merge:1']);
+  assert.deepEqual([...c.calls.set.at(-1)].map(Boolean), [true, true, false], 'the folded row rolls again; only the open one has no ticker');
+  c.app.doneToggle('item:2'); c.app.doneToggle('item:3'); c.app.doneToggle('item:2');
+  assert.deepEqual(open(), ['item:2'], 'however many are tapped, one is open');
+  c.app.doneToggle('item:2');                               // the open row again: it folds, and nothing is open
+  assert.deepEqual(open(), []); assert.equal(c.app.DONE.open.size, 0);
+
+  // the jobs line unfolds into a list, in place
+  const builds = c.jl.builds;
+  assert.equal(c.jl.label.attrs['aria-expanded'], 'false'); assert.equal(c.jl.list.hidden, true); assert.equal(c.jl.list.html, '');
+  c.app.doneToggle('item:3');
+  c.app.doneToggle(c.app.JOBS_KEY);
+  assert.deepEqual(open(), [], 'opening the jobs line folds the open row');
+  assert.ok(c.jl.cls.has('open')); assert.equal(c.jl.label.attrs['aria-expanded'], 'true'); assert.equal(c.jl.list.hidden, false);
+  assert.equal(c.jl.builds, builds, 'the rolling line itself is not redrawn, so it does not jump back to its start');
+  const rows = [...c.jl.list.html.matchAll(/<div class="jl-row" role="listitem">([\s\S]*?)<\/div>/g)].map(m => m[1]);
+  assert.equal(rows.length, 4, 'one row per event');
+  assert.deepEqual(rows.map(r => /data-type="job" data-id="(\d+)"/.exec(r)[1] + ':' + /<span class="jl-said">(\w+)<\/span>/.exec(r)[1]), ['9:failed', '9:launched', '8:passed', '7:cancelled'], 'newest first, as on the line');
+  assert.ok(rows[0].indexOf('class="jl-item"') < rows[0].indexOf('class="tc jl-job crit"') && rows[0].includes('data-type="item" data-id="190"'), 'item tag, then job tag');
+  assert.ok(rows[0].includes('<u aria-hidden="true">!</u>') && rows[1].includes('class="tc jl-job info"') && rows[2].includes('class="tc jl-job good"') && rows[3].includes('class="tc jl-job "'), 'the same chips as on the line');
+  assert.ok(rows[2].includes('<span class="jl-none"></span>') && !rows[2].includes('jl-item'), 'a job with no item keeps its place without an item tag');
+  assert.ok(rows[2].includes('a-very-long-job-name-that-does-not-fit-the-tag-at-all') && rows[3].includes('<span class="jl-when">at 01:30</span>'));
+  assert.match(page, /\.jl-row \.jl-name \{ max-width: none;/, 'names are in full in the list');
+  const listBuilds = c.jl.list.builds;
+  c.app.renderDone(); c.app.renderDone();
+  assert.equal(c.jl.list.builds, listBuilds, 'drawing again does not rebuild the list');
+
+  c.app.doneToggle('merge:1');                              // a row: the jobs line folds
+  assert.deepEqual(open(), ['merge:1']);
+  assert.ok(!c.jl.cls.has('open')); assert.equal(c.jl.label.attrs['aria-expanded'], 'false'); assert.equal(c.jl.list.hidden, true); assert.equal(c.jl.list.html, '');
+  c.app.doneToggle(c.app.JOBS_KEY); c.app.doneToggle(c.app.JOBS_KEY);
+  assert.ok(!c.jl.cls.has('open'), 'tapping it again folds it'); assert.equal(c.app.DONE.open.size, 0);
+
+  // open while the events change: the list follows; 30 at most
+  c.app.doneToggle(c.app.JOBS_KEY);
+  c.SNAP = { capabilities: ['completions', 'job_events'], completions: c.SNAP.completions, job_events: Array.from({ length: 40 }, (_, i) => e(100 - i, 'passed', `t${i}`)) };
+  c.app.renderDone();
+  assert.ok(c.jl.cls.has('open')); assert.equal(c.jl.label.attrs['aria-expanded'], 'true', 'still open after the line was redrawn for new events');
+  assert.equal(c.jl.list.html.split('class="jl-row"').length - 1, 30);
+  assert.ok(c.jl.list.html.indexOf('data-id="100"') < c.jl.list.html.indexOf('data-id="99"'));
+  c.SNAP = { capabilities: ['completions', 'job_events'], completions: [], job_events: [] };
+  c.app.renderDone();
+  assert.equal(c.jl.hidden, true);
+  assert.equal(c.calls.api.length, 0, 'none of this asks for a sentence');
+
+  // rows that leave the list are forgotten, the jobs line is not
+  const d = makeApp();
+  d.SNAP.completions = [row('item', 3, 'done', 'good', { line: 'a' })]; d.SNAP.job_events = [e(1, 'passed', 'x')];
+  d.app.renderDone(); d.app.doneToggle(d.app.JOBS_KEY);
+  d.SNAP = { capabilities: ['completions', 'job_events'], completions: [row('item', 4, 'done', 'good', { line: 'b' })], job_events: [e(1, 'passed', 'x')] };
+  d.app.renderDone();
+  assert.ok(d.jl.cls.has('open'), 'the jobs line stays open when the rows above it change');
+
+  // reduced motion: the list opens the same way; nothing rolls either way
+  const calm = makeApp({ calm: true });
+  calm.SNAP.job_events = [e(1, 'passed', 'x'), e(2, 'failed', 'y')];
+  calm.app.renderDone(); calm.app.doneToggle(calm.app.JOBS_KEY);
+  assert.ok(calm.jl.cls.has('open') && calm.jl.cls.has('calm')); assert.equal(calm.jl.list.html.split('class="jl-row"').length - 1, 2);
+
+  // the control: a real button with its state, a tap anywhere else on the line, and the roll paused while open
+  const html = c.app.jobLineHtml([e(1, 'passed', 'x')], false);
+  assert.match(html, /^<button class="jl-h" id="jobLineTitle" data-act="jl-open" aria-expanded="false" aria-controls="jobList">/);
+  assert.match(html, /<div class="jl-list" id="jobList" role="list" aria-labelledby="jobLineTitle" hidden><\/div>$/);
+  assert.match(page, /<div id="jobLine" data-act="jl-open" hidden><\/div>/, 'a tap on the line that is not on a tag toggles it');
+  assert.match(page, /#jobLine\.open \.jl-track \{ animation-play-state: paused; \}|#jobLine\.open \.jl-track[^{]*\{ animation-play-state: paused; \}|, #jobLine\.open \.jl-track \{ animation-play-state: paused; \}/, 'the line stops rolling while its list is open');
+  const acts = cut("  'tk-open'(d) {", "  'peer-console'(d)");
+  assert.ok(acts.includes("'tk-open'(d) { doneToggle(d.key);") && acts.includes("'jl-open'() { doneToggle(JOBS_KEY); const b = $('jobLineTitle'); if (b) b.focus("), 'both go through the same toggle, and the keyboard stays on the control');
+  assert.match(page, /\.jl-h \.xp-chev \{ transition: none; \}/, 'with reduced motion the chevron does not animate');
+
+  // the JSON viewer has a .jl class of its own: the jobs line must not style it
+  assert.equal((page.match(/^\s*\.jl\s*\{/gm) || []).length, 1, 'only the JSON viewer styles .jl');
+  assert.match(page, /\.jl \{ padding-left: 14px; overflow-wrap: anywhere; \}/);
+  assert.ok(!/\.jl[.:][a-z]/.test(page.slice(0, page.indexOf('<script>'))), 'no .jl.state or .jl:hover rule is left for the jobs line');
 }
 
 console.log('dashboard_home_ticker: ok');
