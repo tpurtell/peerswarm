@@ -45,6 +45,7 @@ pub struct RequestReviewInput<'a> {
     pub item_id: Option<i64>,
     pub branch: Option<&'a str>,
     pub head_sha: Option<&'a str>,
+    pub base_sha: Option<&'a str>,
     pub artifact_path: Option<&'a str>,
     pub summary: &'a str,
     pub engine: &'a str, // "auto" | "ocr" | "peer"
@@ -191,6 +192,17 @@ pub fn request_review(
         );
     }
 
+    // A range-limited verdict must never approve a wider linked merge.
+    let exact_target = if let Some(base) = input.base_sha {
+        if input.kind != "code" || input.merge_id.is_some() {
+            bail!("--base is only supported for standalone code reviews (without --merge)");
+        }
+        let head = input.head_sha.ok_or_else(|| anyhow::anyhow!("--base requires a full --sha"))?;
+        Some(crate::ocr::resolve_exact_git_review_target(ws, base, head)?)
+    } else {
+        None
+    };
+
     // Inherit metadata from linked merge entry if supplied
     let linked_merge = if let Some(mid) = input.merge_id {
         Some(merge::get_merge(conn, mid)?)
@@ -203,9 +215,9 @@ pub fn request_review(
         .branch
         .map(str::to_string)
         .or_else(|| linked_merge.as_ref().map(|m| m.branch.clone()));
-    let head_sha = input
-        .head_sha
-        .map(str::to_string)
+    let base_sha = exact_target.as_ref().and_then(|t| t.base_ref.clone());
+    let head_sha = exact_target.as_ref().map(|t| t.head_ref.clone())
+        .or_else(|| input.head_sha.map(str::to_string))
         .or_else(|| linked_merge.as_ref().and_then(|m| m.head_sha.clone()));
 
     // Determine review round and prior completed OCR reviewer (for R2+ continuity)
@@ -404,8 +416,8 @@ pub fn request_review(
                 kind, merge_id, item_id, author_peer, reviewer_peer, requested_tier,
                 branch, head_sha, artifact_path, round, status, summary,
                 review_engine, ocr_status, ocr_model, ocr_effort, ocr_error,
-                created_at, updated_at
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 'pending', ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?17)",
+                created_at, updated_at, base_sha
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 'pending', ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?17, ?18)",
             params![
                 input.kind,
                 input.merge_id,
@@ -424,6 +436,7 @@ pub fn request_review(
                 ocr_effort,
                 ocr_error,
                 now,
+                base_sha,
             ],
         )?;
         let id = conn.last_insert_rowid();
@@ -458,6 +471,7 @@ pub fn request_review(
             ),
             Some(&serde_json::json!({
                 "review_id": rec.id,
+                "base_sha": rec.base_sha,
                 "kind": rec.kind,
                 "merge_id": rec.merge_id,
                 "item_id": rec.item_id,
@@ -491,6 +505,15 @@ pub fn request_review(
         reviews: created,
         warnings,
     })
+}
+
+// Keep the same pinned range instructions for initial peer routing, OCR
+// fallback, and explicit reroutes.
+fn exact_review_scope_prefix(rec: &ReviewRecord) -> String {
+    rec.base_sha.as_deref().map(|base| {
+        format!("Exact review scope: {base}..{} (review only this pinned range; do not substitute the branch tip or integration merge-base; if unavailable, report that instead).\n\n",
+            rec.head_sha.as_deref().unwrap_or("-"))
+    }).unwrap_or_default()
 }
 
 pub fn dispatch_review_mail(
@@ -573,6 +596,8 @@ pub fn dispatch_review_mail(
             rec.reviewer_peer
         )
     };
+
+    let body = format!("{}{body}", exact_review_scope_prefix(rec));
 
     let send_res = mail::send_mail(
         ws,
@@ -1164,7 +1189,8 @@ pub fn reroute_review(
                     updated.branch.as_deref().unwrap_or("design RFC")
                 ),
                 body: &format!(
-                    "Rerouted from {} to {} by {}{}.\nAuthor: {} | Tier: {}\nSubmit via: `peerswarm review submit {} --peer {} --verdict approved|changes_requested --blockers <N> --important <N> --nits <N> --summary \"...\"`",
+                    "{}Rerouted from {} to {} by {}{}.\nAuthor: {} | Tier: {}\nSubmit via: `peerswarm review submit {} --peer {} --verdict approved|changes_requested --blockers <N> --important <N> --nits <N> --summary \"...\"`",
+                    exact_review_scope_prefix(&updated),
                     existing.reviewer_peer,
                     target,
                     actor,
@@ -1236,7 +1262,7 @@ pub fn get_review(conn: &Connection, id: i64) -> Result<ReviewRecord> {
                 waived_by, waive_reason,
                 COALESCE(review_engine, 'peer'), ocr_status, ocr_model, ocr_effort,
                 ocr_error, ocr_started_at, ocr_finished_at, ocr_tokens,
-                created_at, updated_at
+                created_at, updated_at, base_sha
          FROM reviews WHERE id = ?1",
         params![id],
         map_review,
@@ -1297,7 +1323,7 @@ pub fn list_reviews(conn: &Connection, filter: &ReviewFilter<'_>) -> Result<Vec<
                 waived_by, waive_reason,
                 COALESCE(review_engine, 'peer'), ocr_status, ocr_model, ocr_effort,
                 ocr_error, ocr_started_at, ocr_finished_at, ocr_tokens,
-                created_at, updated_at
+                created_at, updated_at, base_sha
          FROM reviews {where_sql} ORDER BY id DESC LIMIT ?{}",
         values.len() + 1
     );
@@ -1343,5 +1369,6 @@ fn map_review(r: &rusqlite::Row<'_>) -> rusqlite::Result<ReviewRecord> {
         ocr_tokens: r.get(27)?,
         created_at: r.get(28)?,
         updated_at: r.get(29)?,
+        base_sha: r.get(30)?,
     })
 }

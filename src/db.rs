@@ -9,7 +9,7 @@ use std::time::Duration;
 // Forward-only schema rule: every schema or column change (including any ensure_column) MUST bump SCHEMA_VERSION.
 // Keep migrations strictly additive while pre-guard v23 binaries may still open the DB: pre-guard v23 runs
 // CREATE/ALTER in autocommit before writing schema_meta.version, so destructive drops require retiring pre-guard binaries first.
-pub const SCHEMA_VERSION: &str = "24";
+pub const SCHEMA_VERSION: &str = "25";
 
 const SCHEMA_SQL: &str = r#"
 CREATE TABLE IF NOT EXISTS schema_meta (
@@ -548,6 +548,7 @@ const ENSURED_COLUMNS: &[(&str, &str, &str)] = &[
     ("reviews", "ocr_model", "TEXT"),
     ("reviews", "ocr_effort", "TEXT"),
     ("reviews", "ocr_error", "TEXT"),
+    ("reviews", "base_sha", "TEXT"),
     ("reviews", "ocr_worker_pid", "INTEGER"),
     ("reviews", "ocr_started_at", "TEXT"),
     ("reviews", "ocr_finished_at", "TEXT"),
@@ -1584,5 +1585,102 @@ mod forward_only_guard_tests {
             err.contains("corrupt database schema version"),
             "expected corrupt version error for BLOB, got: {err}"
         );
+    }
+}
+
+#[cfg(test)]
+mod exact_review_scope_migration_tests {
+    use super::*;
+
+    // An isolated synthetic v24 fixture; remove only v25's review column and version.
+    // No production DB copy or live schema access. The already guarded v24 case follows the normal migration; the triggerless
+    // fixture also checks migration installs the central guard atomically.
+    fn fake_v24(conn: &Connection, guarded: bool) {
+        conn.execute_batch(
+            "DROP TRIGGER trg_schema_meta_no_downgrade_insert;
+             DROP TRIGGER trg_schema_meta_no_downgrade_update;
+             ALTER TABLE reviews DROP COLUMN base_sha;
+             UPDATE schema_meta SET value='24' WHERE key='version';",
+        ).unwrap();
+        if guarded {
+            conn.execute_batch(VERSION_GUARD_TRIGGERS_SQL).unwrap();
+        }
+    }
+
+    #[test]
+    fn exact_review_scope_v25_waits_for_writer_before_schema_migration() {
+        use std::sync::mpsc;
+        use std::thread;
+
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("test.db");
+        let conn = open_db(&path).unwrap();
+        fake_v24(&conn, true);
+        let writer = rusqlite::Transaction::new_unchecked(
+            &conn, TransactionBehavior::Immediate,
+        ).unwrap();
+        writer.execute(
+            "INSERT OR REPLACE INTO schema_meta(key,value) VALUES ('test_writer','24')",
+            [],
+        ).unwrap();
+
+        let (started_tx, started_rx) = mpsc::channel();
+        let (result_tx, result_rx) = mpsc::channel();
+        let worker = thread::spawn(move || {
+            started_tx.send(()).unwrap();
+            result_tx.send(open_db(&path).map(|_| ())).unwrap();
+        });
+        started_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        let early_result = result_rx.recv_timeout(Duration::from_millis(250));
+        writer.commit().unwrap();
+        assert!(matches!(early_result, Err(mpsc::RecvTimeoutError::Timeout)),
+            "central migration should wait for the active writer: {early_result:?}");
+        result_rx.recv_timeout(Duration::from_secs(5)).unwrap().unwrap();
+        worker.join().unwrap();
+        assert_eq!(get_meta(&conn, "version").as_deref(), Some("25"));
+        assert_eq!(get_meta(&conn, "test_writer").as_deref(), Some("24"));
+        assert!(conn.prepare("SELECT base_sha FROM reviews").is_ok());
+    }
+
+    #[test]
+    fn exact_review_scope_v25_migrates_atomically_and_preserves_old_rows() {
+        for guarded in [false, true] {
+            let temp = tempfile::tempdir().unwrap();
+            let path = temp.path().join("test.db");
+            let conn = open_db(&path).unwrap();
+            fake_v24(&conn, guarded);
+            conn.execute_batch(
+                "INSERT INTO reviews (author_peer, reviewer_peer, head_sha, created_at, updated_at)
+                   VALUES ('agy', 'codex', 'legacy-head', 't', 't');
+                 CREATE TRIGGER reject_test_migration BEFORE INSERT ON schema_meta
+                   WHEN NEW.key='version' AND NEW.value='25'
+                   BEGIN SELECT RAISE(ABORT, 'injected migration failure'); END;",
+            ).unwrap();
+            drop(conn);
+            assert!(open_db(&path).is_err());
+            let conn = Connection::open(&path).unwrap();
+            assert_eq!(get_meta(&conn, "version").as_deref(), Some("24"));
+            assert!(conn.prepare("SELECT base_sha FROM reviews").is_err());
+            conn.execute_batch("DROP TRIGGER reject_test_migration;").unwrap();
+            drop(conn);
+
+            let conn = open_db(&path).unwrap();
+            assert_eq!(get_meta(&conn, "version").as_deref(), Some("25"));
+            let row = crate::review::get_review(&conn, 1).unwrap();
+            assert!(row.base_sha.is_none());
+            assert_eq!(row.head_sha.as_deref(), Some("legacy-head"));
+            drop(conn);
+            assert!(crate::review::get_review(&open_db(&path).unwrap(), 1).unwrap().base_sha.is_none());
+        }
+    }
+
+    #[test]
+    fn exact_review_scope_v25_rejects_missing_base_column() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("test.db");
+        let conn = open_db(&path).unwrap();
+        conn.execute_batch("ALTER TABLE reviews DROP COLUMN base_sha;").unwrap();
+        drop(conn);
+        assert!(open_db(&path).unwrap_err().to_string().contains("missing expected column 'reviews.base_sha'"));
     }
 }

@@ -2198,6 +2198,10 @@ pub fn format_ocr_markdown_report(
     }
     if let Some(t) = target {
         let range_desc = match (t.delta_mode.as_deref(), t.delta_from_review_id) {
+            _ if rv.base_sha.is_some() => format!(
+                "explicit `{}..{}`",
+                t.base_ref.as_deref().unwrap_or("?"), t.head_ref
+            ),
             (Some("ancestor"), Some(prev_id)) => format!(
                 "delta `{}..{}` (commits since Review #{prev_id})",
                 short_sha(t.base_ref.as_deref().unwrap_or("?")),
@@ -2574,7 +2578,7 @@ fn find_prior_completed_code_reviews(
     let mut exact_matches = Vec::new();
     let mut item_matches = Vec::new();
     for r in all {
-        if r.id >= rv.id {
+        if r.id >= rv.id || r.base_sha.is_some() {
             continue;
         }
         if !matches!(
@@ -2746,6 +2750,43 @@ fn apply_delta_followup(
     }
 }
 
+/// Resolve only the specified immutable, local commit range. Never fetch, use
+/// branch tips, or apply default-base/delta heuristics in this path.
+pub(crate) fn resolve_exact_git_review_target(
+    ws: &Workspace,
+    base: &str,
+    head: &str,
+) -> Result<GitReviewTarget> {
+    // Exact refs follow the same SHA-1 contract as OCR's trusted SHA headers.
+    if !is_strict_commit_sha40(base) || !is_strict_commit_sha40(head) {
+        bail!("--base and --sha must be full 40-hex commit SHAs");
+    }
+    let base = base.to_ascii_lowercase();
+    let head = head.to_ascii_lowercase();
+    if base == head {
+        bail!("exact review base and head must be distinct");
+    }
+    for (repo_dir, _) in discover_candidate_repos(ws) {
+        // Equality rejects a tag object whose peeled commit is different.
+        if git_rev_parse_commit(&repo_dir, &base).as_deref() != Some(base.as_str())
+            || git_rev_parse_commit(&repo_dir, &head).as_deref() != Some(head.as_str())
+            || !git_is_ancestor(&repo_dir, &base, &head)
+        {
+            continue;
+        }
+        return Ok(GitReviewTarget {
+            repo_dir,
+            base_ref: Some(base),
+            head_ref: head,
+            single_commit: None,
+            delta_from_review_id: None,
+            delta_mode: None,
+            extra_excludes: Vec::new(),
+        });
+    }
+    bail!("exact review commits must exist locally in the same repository with base an ancestor of head")
+}
+
 /// Resolve which local git repository (main repo or submodule) contains the review's branch/SHA
 /// and determine the exact merge-base diff range for `ocr review`.
 pub fn resolve_git_review_target(ws: &Workspace, rv: &ReviewRecord) -> Result<GitReviewTarget> {
@@ -2765,6 +2806,13 @@ fn resolve_git_review_target_impl(
     conn_opt: Option<&Connection>,
     rv: &ReviewRecord,
 ) -> Result<GitReviewTarget> {
+    if let Some(base) = rv.base_sha.as_deref() {
+        if rv.kind != "code" || rv.merge_id.is_some() {
+            bail!("invalid explicit review scope");
+        }
+        let head = rv.head_sha.as_deref().ok_or_else(|| anyhow::anyhow!("explicit review head missing"))?;
+        return resolve_exact_git_review_target(ws, base, head);
+    }
     let repos = discover_candidate_repos(ws);
     let branch = rv.branch.as_deref().map(str::trim).filter(|s| !s.is_empty());
     let sha_hint = rv.head_sha.as_deref().map(str::trim).filter(|s| !s.is_empty());
@@ -6572,6 +6620,7 @@ Error: review failed: all 1 file review(s) failed — upstream timeout";
             item_id: Some(103),
             branch: Some("work/agy/demo".into()),
             head_sha: Some("abc1234".into()),
+            base_sha: None,
             summary: "test".into(),
             artifact_path: None,
             report_path: None,
@@ -7114,6 +7163,7 @@ Error: review failed: all 1 file review(s) failed — upstream timeout";
             item_id: None,
             branch: Some("work/agy/ocr-diagnostics-and-fixes-103".into()),
             head_sha: Some(head_sha_40.into()),
+            base_sha: None,
             summary: format!("Verify SHA preservation; token={secret_sha_like_40}; {}", "S".repeat(9_000)),
             artifact_path: Some(big_artifact_rel.into()),
             report_path: None,
@@ -7419,6 +7469,7 @@ Error: review failed: all 1 file review(s) failed — upstream timeout";
             item_id: Some(103),
             branch: Some("work/agy/demo".into()),
             head_sha: Some("f58b0f382319cb9000d3df3e176b68a97b5b6278".into()),
+            base_sha: None,
             summary: "test".into(),
             artifact_path: None,
             report_path: None,
@@ -8252,6 +8303,149 @@ Error: review failed: all 1 file review(s) failed — check your LLM configurati
     }
 
     #[test]
+    fn test_exact_review_scope_request_persistence_and_delta_isolation() {
+        crate::tmux::enable_process_test_tmux_isolation();
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().to_path_buf();
+        let git = |args: &[&str]| -> String {
+            let out = Command::new("git")
+                .args(args)
+                .current_dir(&root)
+                .env("GIT_AUTHOR_NAME", "Test")
+                .env("GIT_AUTHOR_EMAIL", "test@local")
+                .env("GIT_COMMITTER_NAME", "Test")
+                .env("GIT_COMMITTER_EMAIL", "test@local")
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "git failed: {}", String::from_utf8_lossy(&out.stderr));
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        git(&["init", "-b", "dev"]);
+        fs::write(root.join("peerswarm.toml"), r#"
+[project]
+name = "exact-scope-test"
+integration_branch = "dev"
+master = "agy"
+
+[ocr]
+enabled = false
+delta_followups = true
+
+[peers.agy]
+cli = "agy"
+vendor = "google"
+model = "gemini"
+
+[peers.claude]
+cli = "claude"
+vendor = "anthropic"
+model = "opus"
+
+[peers.codex]
+cli = "codex"
+vendor = "openai"
+model = "sol"
+"#).unwrap();
+        git(&["add", "peerswarm.toml"]);
+        git(&["commit", "-m", "integration"]);
+        let integration = git(&["rev-parse", "HEAD"]);
+        git(&["checkout", "-b", "stack"]);
+        fs::write(root.join("parent.rs"), "fn parent() {}").unwrap();
+        git(&["add", "parent.rs"]);
+        git(&["commit", "-m", "parent"]);
+        let base = git(&["rev-parse", "HEAD"]);
+        fs::write(root.join("child.rs"), "fn child() {}").unwrap();
+        git(&["add", "child.rs"]);
+        git(&["commit", "-m", "child"]);
+        let head = git(&["rev-parse", "HEAD"]);
+        git(&["tag", "-a", "parent-tag", &base, "-m", "tag"]);
+        let tag = git(&["rev-parse", "parent-tag"]);
+        git(&["checkout", "dev"]);
+        git(&["commit", "--allow-empty", "-m", "divergent"]);
+        let divergent = git(&["rev-parse", "HEAD"]);
+        git(&["checkout", "stack"]);
+        fs::write(root.join("child.rs"), "fn child() { let _ = 1; }").unwrap();
+        git(&["add", "child.rs"]);
+        git(&["commit", "-m", "new tip"]);
+        let tip = git(&["rev-parse", "HEAD"]);
+        fs::write(root.join("later.rs"), "fn later() {}").unwrap();
+        git(&["add", "later.rs"]);
+        git(&["commit", "-m", "branch advances"]);
+        let advanced = git(&["rev-parse", "HEAD"]);
+
+        let ws = Workspace::load_from_root(root).unwrap();
+        let conn = db::open_workspace_db(&ws).unwrap();
+        let request = |kind, merge_id, base_sha, head_sha| {
+            review::request_review(&ws, &conn, review::RequestReviewInput {
+                kind, author_peer: "agy", reviewer_spec: "claude", requested_tier: "standard",
+                merge_id, item_id: None, branch: Some("stack"), head_sha, base_sha,
+                artifact_path: None, summary: "", engine: "peer", send_mail: false, no_probe: true,
+            })
+        };
+        let missing = "0".repeat(40);
+        for b in ["dev", &base[..8], &tag, &head, &divergent, &missing] {
+            assert!(request("code", None, Some(b), Some(&head)).is_err(), "bad base accepted: {b}");
+        }
+        assert!(request("code", None, Some(&base), Some(&missing)).is_err());
+        assert!(request("code", None, Some(&base), None).is_err());
+        assert!(request("design", None, Some(&base), Some(&head)).is_err());
+        assert!(request("code", Some(999), Some(&base), Some(&head)).is_err());
+        assert_eq!(conn.query_row("SELECT COUNT(*) FROM reviews", [], |r| r.get::<_, i64>(0)).unwrap(), 0);
+
+        // A previous implicit review would normally trigger delta narrowing.
+        let prior = request("code", None, None, Some(&head)).unwrap().reviews.remove(0);
+        conn.execute("UPDATE reviews SET status='approved' WHERE id=?1", params![prior.id]).unwrap();
+        let exact = request("code", None, Some(&base), Some(&tip)).unwrap().reviews.remove(0);
+        let exact = review::get_review(&conn, exact.id).unwrap();
+        assert_eq!(exact.base_sha.as_deref(), Some(base.as_str()));
+        assert_eq!(exact.head_sha.as_deref(), Some(tip.as_str()));
+        let targets = [
+            resolve_git_review_target(&ws, &exact).unwrap(),
+            resolve_git_review_target_with_conn(&ws, &conn, &exact).unwrap(),
+        ];
+        for t in targets {
+            assert_eq!(t.base_ref.as_deref(), Some(base.as_str()));
+            assert_eq!(t.head_ref, tip);
+            assert_eq!(git_diff_files(&t.repo_dir, &base, &tip), vec!["child.rs"]);
+            assert!(t.single_commit.is_none() && t.delta_mode.is_none() && t.extra_excludes.is_empty());
+        }
+        let parsed = parse_and_validate_ocr_output(&OcrJsonOutput {
+            status: "success".into(),
+            summary: Some(OcrJsonSummary { files_reviewed: 1, ..Default::default() }),
+            ..Default::default()
+        }).unwrap();
+        let target = resolve_git_review_target(&ws, &exact).unwrap();
+        let report = format_ocr_markdown_report(&exact, "fake", None, "medium", Some(&target), &parsed);
+        assert!(report.contains(&format!("**Diff Scope:** explicit `{base}..{tip}`")));
+        // Rerouting to a peer must carry the same pinned scope instructions.
+        let rerouted = review::reroute_review(&ws, &conn, exact.id, "codex", "agy", Some("test reroute"), true).unwrap();
+        assert_eq!(rerouted.reviewer_peer, "codex");
+        assert_eq!(rerouted.base_sha, exact.base_sha);
+        assert_eq!(rerouted.head_sha, exact.head_sha);
+        let body: String = conn.query_row(
+            "SELECT body FROM messages WHERE kind='review' AND to_peer='codex' ORDER BY id DESC LIMIT 1",
+            [], |r| r.get(0),
+        ).unwrap();
+        assert!(body.contains(&format!("Exact review scope: {base}..{tip}")));
+        assert!(body.contains("do not substitute the branch tip or integration merge-base"));
+        // An explicit review may not anchor a later broader implicit review.
+        conn.execute("UPDATE reviews SET status='cancelled' WHERE id=?1", params![prior.id]).unwrap();
+        conn.execute("UPDATE reviews SET status='approved' WHERE id=?1", params![exact.id]).unwrap();
+        let later = request("code", None, None, Some(&advanced)).unwrap().reviews.remove(0);
+        let t = resolve_git_review_target_with_conn(&ws, &conn, &later).unwrap();
+        assert_eq!(t.base_ref.as_deref(), Some(integration.as_str()));
+        assert!(t.delta_mode.is_none());
+
+        // A missing stored SHA may not switch to the existing branch tip.
+        let mut broken = exact.clone();
+        broken.head_sha = Some(missing);
+        assert!(resolve_git_review_target_with_conn(&ws, &conn, &broken).is_err());
+        assert_eq!(review::list_reviews(&conn, &review::ReviewFilter {
+            include_closed: true, ..Default::default()
+        }).unwrap().iter().find(|r| r.id == exact.id).unwrap().base_sha, exact.base_sha);
+    }
+
+    #[test]
     fn test_delta_followup_ancestor_and_rebase_exclude_and_flagged_guard() {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path().to_path_buf();
@@ -8559,7 +8753,19 @@ model = "opus"
         };
 
         let fake_bin = root.join("fake-ocr");
-        fs::write(&fake_bin, "#!/bin/sh\nexit 0\n").unwrap();
+        let argv_path = root.join("fake-ocr-argv");
+        fs::write(&fake_bin, format!(r#"#!/bin/sh
+printf '%s\n' "$@" > '{}'
+while [ "$#" -gt 0 ]; do
+    if [ "$1" = "--output" ]; then
+        shift
+        printf '%s' '{{"status":"success","summary":{{"files_reviewed":1}}}}' > "$1"
+        exit 0
+    fi
+    shift
+done
+exit 1
+"#, argv_path.display())).unwrap();
         fs::set_permissions(&fake_bin, fs::Permissions::from_mode(0o755)).unwrap();
         let key_file = root.join("ocr.apikey");
         fs::write(&key_file, "sk-or-test-key-setup-fail\n").unwrap();
@@ -8603,6 +8809,7 @@ model = "opus"
         fs::write(root.join("a.rs"), "pub fn a() -> i32 { 1 }\n").unwrap();
         git(&["add", "peerswarm.toml", "a.rs"]);
         git(&["commit", "-m", "base"]);
+        let base_sha = git(&["rev-parse", "HEAD"]);
 
         git(&["checkout", "-b", "work/agy/setup-fail"]);
         fs::write(root.join("a.rs"), "pub fn a() -> i32 { 2 }\n").unwrap();
@@ -8640,9 +8847,9 @@ model = "opus"
         fs::write(&blocker_file, "blocker-not-a-dir").unwrap();
 
         conn.execute(
-            "INSERT INTO reviews (kind, author_peer, reviewer_peer, requested_tier, branch, head_sha, round, status, summary, review_engine, ocr_status, created_at, updated_at)
-             VALUES ('code', 'agy', 'claude', 'standard', 'work/agy/setup-fail', ?1, 1, 'pending', 'Setup failure test', 'ocr', 'queued', '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z')",
-            params![head_sha],
+            "INSERT INTO reviews (kind, author_peer, reviewer_peer, requested_tier, branch, head_sha, round, status, summary, review_engine, ocr_status, created_at, updated_at, base_sha)
+             VALUES ('code', 'agy', 'claude', 'standard', 'work/agy/setup-fail', ?1, 1, 'pending', 'Setup failure test', 'ocr', 'queued', '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z', ?2)",
+            params![head_sha, base_sha],
         )
         .unwrap();
         let review_id = conn.last_insert_rowid();
@@ -8651,6 +8858,8 @@ model = "opus"
         let rv = execute_ocr_review(&ws, review_id, None, None)
             .expect("post-running setup failure must fall back cleanly instead of returning Err");
         assert_eq!(rv.review_engine, "peer");
+        assert_eq!(rv.base_sha.as_deref(), Some(base_sha.as_str()));
+        assert_eq!(rv.head_sha.as_deref(), Some(head_sha.as_str()));
         assert_eq!(rv.status, "pending");
         assert_eq!(rv.ocr_status.as_deref(), Some("fallback"));
         assert_eq!(
@@ -8675,6 +8884,32 @@ model = "opus"
             worker_pid, None,
             "ocr_worker_pid must be cleared on fallback so review is never stranded"
         );
+        let body: String = conn2.query_row(
+            "SELECT body FROM messages WHERE kind='review' ORDER BY id DESC LIMIT 1",
+            [], |r| r.get(0),
+        ).unwrap();
+        assert!(body.contains(&format!("Exact review scope: {base_sha}..{head_sha}")));
+        assert!(!argv_path.exists(), "failed setup may not launch OCR");
+
+        // A fresh exact review now reaches the fake managed OCR subprocess.
+        fs::remove_file(blocker_file).unwrap();
+        conn2.execute(
+            "INSERT INTO reviews (kind, author_peer, reviewer_peer, requested_tier, branch, head_sha,
+                base_sha, status, review_engine, ocr_status, created_at, updated_at)
+             VALUES ('code','agy','claude','standard','work/agy/setup-fail',?1,?2,
+                'pending','ocr','queued','t','t')", params![head_sha, base_sha],
+        ).unwrap();
+        let success_id = conn2.last_insert_rowid();
+        drop(conn2);
+        let rv = execute_ocr_review(&ws, success_id, None, None).unwrap();
+        assert_eq!(rv.ocr_status.as_deref(), Some("completed"));
+        let argv = fs::read_to_string(argv_path).unwrap();
+        assert!(argv.contains(&format!("--from\n{base_sha}\n--to\n{head_sha}\n")));
+        assert!(!argv.lines().any(|arg| arg == "--commit"));
+        assert!(!argv.contains("sk-or-test-key-setup-fail"));
+        let report = fs::read_to_string(ws.work_dir.join(rv.report_path.unwrap())).unwrap();
+        assert!(report.contains(&format!("**Diff Scope:** explicit `{base_sha}..{head_sha}`")));
+
     }
 
     fn wait_until_pid_gone(pid: i64, expected_ticks: i64, label: &str) {

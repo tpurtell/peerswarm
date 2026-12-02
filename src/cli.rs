@@ -866,6 +866,9 @@ pub enum ReviewCmd {
         /// Commit SHA being reviewed (inferred from --merge when linked)
         #[arg(long)]
         sha: Option<String>,
+        /// Exact ancestor commit SHA (standalone code review; requires full --sha)
+        #[arg(long)]
+        base: Option<String>,
         /// Related RFC brief or report artifact path under peerswarm.state/work/data/...
         #[arg(long)]
         artifact: Option<String>,

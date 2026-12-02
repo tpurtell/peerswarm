@@ -1617,6 +1617,7 @@ pub fn run(cli: Cli) -> Result<i32> {
                                 item_id: item,
                                 branch: Some(&branch),
                                 head_sha: sha.as_deref(),
+                                base_sha: None,
                                 artifact_path: artifact.as_deref(),
                                 summary: &summary,
                                 engine: "auto",
@@ -1855,6 +1856,7 @@ pub fn run(cli: Cli) -> Result<i32> {
                     item,
                     branch,
                     sha,
+                    base,
                     artifact,
                     summary,
                     engine,
@@ -1874,6 +1876,7 @@ pub fn run(cli: Cli) -> Result<i32> {
                             item_id: item,
                             branch: branch.as_deref(),
                             head_sha: sha.as_deref(),
+                            base_sha: base.as_deref(),
                             artifact_path: artifact.as_deref(),
                             summary: &summary,
                             engine: &engine,
@@ -2090,6 +2093,9 @@ pub fn run(cli: Cli) -> Result<i32> {
                                 b,
                                 rv.head_sha.as_deref().unwrap_or("-")
                             );
+                        }
+                        if let Some(base) = &rv.base_sha {
+                            println!("  exact range: {}..{}", base, rv.head_sha.as_deref().unwrap_or("-"));
                         }
                         println!(
                             "  findings: [BLOCKER]={} [IMPORTANT]={} [NIT]={}",

@@ -111,7 +111,7 @@ Every command supports `--help` for self-discovery and `--json` for structured o
 | `peerswarm activate --peer <id>` | Heartbeat + print role, unread mail, owned items, merges, running durable jobs, active subagents, resources, budgets & peer health |
 | `peerswarm status` | Live swarm dashboard across peers, budgets/GPUs, milestone, items, merge queue, and resources |
 | `peerswarm schedule --kind <k> --tier <t> [--exclude <p>]` | Auto-scheduling advisor ranking eligible vendors (respects `drain`/`pause`, multi-account pacing, WIP, review load & affinity) |
-| `peerswarm review request/claim/submit/waive/reroute/list` | Cross-vendor code review (Tier 1) & proactive 1-page design RFCs (Tier 2) with `[BLOCKER]`/`[IMPORTANT]`/`[NIT]` tracking and master override audit |
+| `peerswarm review request/claim/submit/waive/reroute/list` | Cross-vendor code review (Tier 1) & proactive 1-page design RFCs (Tier 2) with `[BLOCKER]`/`[IMPORTANT]`/`[NIT]` tracking and master override audit; standalone code requests may use `--base <40-hex SHA> --sha <40-hex SHA>` to pin a locally available strict ancestor range, bypassing automatic delta narrowing |
 | `peerswarm job run/list/logs/stop/wait/adopt/prune` | Restart-proof detached systemd background jobs (local & SSH remote hosts) with log capture & failure alerting |
 | `peerswarm budget [--probe]` | Subscription 5h/7d quotas, weekly pacing, incremental token burn, GPU utilization & Neon scheduling advice |
 | `peerswarm account list/switch/recheck` | Multi-account pool status, bidirectional `--resume` failover, and manual exhaustion recheck |
