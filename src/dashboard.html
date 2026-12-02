@@ -902,12 +902,18 @@
   }
   @media (prefers-reduced-motion: reduce) { * { transition: none !important; animation-duration: 0.01ms !important; } }
   .util-wrap { display: flex; flex-wrap: wrap; align-items: center; gap: 16px; }
+  .util-head { flex: none; display: flex; align-items: center; gap: 18px; }
   .util-pie { flex: none; width: 136px; height: 136px; display: grid; place-items: center; position: relative; }
   .util-pie svg { width: 136px; height: 136px; transform: rotate(-90deg); }
   .util-pie-c { position: absolute; text-align: center; pointer-events: none; line-height: 1.2; }
   .util-pie-c b { display: block; font-size: 15px; color: var(--tx); }
   .util-pie-c span { font-size: 11.5px; color: var(--tx3); }
-  .util-tbl-wrap { flex: 1 1 240px; min-width: 0; overflow-x: auto; }
+  .util-costs { display: flex; flex-direction: column; gap: 12px; min-width: 0; }
+  .util-cost { display: flex; flex-direction: column; gap: 2px; }
+  .util-cost-k { font-size: 11.5px; font-weight: 700; letter-spacing: 0.04em; text-transform: uppercase; color: var(--tx3); line-height: 1.2; }
+  .util-cost-v { font-size: 22px; font-weight: 750; font-variant-numeric: tabular-nums; color: var(--tx); line-height: 1.15; }
+  .util-cost-s { font-size: 11.5px; color: var(--tx3); line-height: 1.2; }
+  .util-tbl-wrap { flex: 1 1 340px; min-width: 0; overflow-x: auto; }
   .or-tbl { width: 100%; border-collapse: collapse; font-size: 13px; }
   .or-tbl th { text-align: left; font-weight: 600; color: var(--tx3); padding: 6px 8px; border-bottom: 1px solid var(--line); white-space: nowrap; font-size: 12px; }
   .or-tbl td { padding: 7px 8px; border-bottom: 1px solid var(--line); color: var(--tx2); white-space: nowrap; }
@@ -4161,10 +4167,10 @@ function renderUtilityUsage(u) {
   const hasTotTok = (u.total_tokens || 0) > 0;
   const footHtml = `<tr><td>Total (${areas.length} area${areas.length === 1 ? '' : 's'})</td><td class="num">100%</td><td class="num">${hasTotTok ? fmtTok(u.total_input_tokens || 0) : '–'}</td><td class="num">${hasTotTok ? fmtTok(u.total_cache_read_tokens || 0) : '–'}</td><td class="num">${totHit}</td><td class="num">${hasTotTok ? fmtTok(u.total_output_tokens || 0) : '–'}</td><td class="num">${Number(u.total_calls || 0).toLocaleString()}</td></tr>`;
   const hdrHtml = `${totCost > 0 ? fmtTinyUsd(totCost) : `${Number(u.total_calls || 0).toLocaleString()} calls`}${u.total_tokens > 0 ? ` · ${fmtTok(u.total_tokens)} tok` : ''}`;
-  const subHtml = `OpenRouter DeepSeek <b style="color:var(--tx)">${esc(fmtTinyUsd(orCost))}</b> · Official DeepSeek <b style="color:var(--tx)">${esc(fmtTinyUsd(offCost))}</b> (listed rates)`;
+  const costsHtml = `<div class="util-cost"><span class="util-cost-k">OpenRouter DeepSeek</span><span class="util-cost-v">${esc(fmtTinyUsd(orCost))}</span></div><div class="util-cost"><span class="util-cost-k">Official DeepSeek</span><span class="util-cost-v">${esc(fmtTinyUsd(offCost))}</span><span class="util-cost-s">listed rates</span></div>`;
   const pieHtml = `<svg viewBox="0 0 140 140" role="img"><circle cx="${cx}" cy="${cy}" r="${r}" fill="none" stroke="var(--surf2)" stroke-width="20"/>${slices}</svg><div class="util-pie-c"><b>${esc(centerTop)}</b><span>${esc(centerSub)}</span></div>`;
   const histHtml = u.has_unmetered_history ? esc('Share by call count while 24 h token metering fills in') : '';
-  const sig = [hdrHtml, subHtml, pieHtml, rowsHtml, footHtml, histHtml].join('\0');
+  const sig = [hdrHtml, costsHtml, pieHtml, rowsHtml, footHtml, histHtml].join('\0');
   const live = el.querySelector('.util-card-live');
   if (live && HTML_CACHE._utilSig === sig) return;
   HTML_CACHE._utilSig = sig;
@@ -4172,7 +4178,7 @@ function renderUtilityUsage(u) {
     const sc = live.querySelector('.tbl-scroll');
     const sl = sc ? sc.scrollLeft : 0;
     patchSlot(live, '.util-hdr-meta', hdrHtml);
-    patchSlot(live, '.util-sub', subHtml);
+    patchSlot(live, '.util-costs', costsHtml);
     patchSlot(live, '.util-pie', pieHtml);
     patchSlot(live, 'tbody', rowsHtml);
     patchSlot(live, 'tfoot', footHtml);
@@ -4188,9 +4194,11 @@ function renderUtilityUsage(u) {
   putKeepScroll('budgetUtilityCard', `<div class="card util-card-live">
     <div class="card-h"><div class="card-t">DeepSeek usage (24 h)</div><span class="spacer"></span><span class="t3 num util-hdr-meta">${hdrHtml}</span></div>
     <div class="card-b">
-      <div class="t3 num util-sub" style="margin-bottom:10px;font-size:12.5px">${subHtml}</div>
       <div class="util-wrap">
-        <div class="util-pie" aria-label="DeepSeek usage breakdown">${pieHtml}</div>
+        <div class="util-head">
+          <div class="util-pie" aria-label="DeepSeek usage breakdown">${pieHtml}</div>
+          <div class="util-costs">${costsHtml}</div>
+        </div>
         <div class="util-tbl-wrap tbl-scroll">
           <table class="or-tbl">
             <thead><tr><th>Area</th><th class="num">Share</th><th class="num">Input</th><th class="num">Cache Read</th><th class="num">Cache Hit</th><th class="num">Output</th><th class="num">Calls</th></tr></thead>
