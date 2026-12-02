@@ -97,13 +97,13 @@ async function asked(w, text = 'Why is this in progress?') { w.act('qa-toggle');
   assert.ok(w.$('itQa').innerHTML.includes('data-act="qa-toggle"') && w.$('itQaBody').hidden, 'it starts as one closed row');
 }
 
-// 2. Opening and typing send nothing. The notice is there before anything can be sent. Ask is off for an empty question.
+// 2. Opening and typing send nothing. There's no notice or warning (#177). Ask is off for an empty question.
 {
   const w = await opened();
   w.act('qa-toggle');
   const shell = w.$('itQa').innerHTML;
-  assert.match(shell, /<div class="t3" id="itQaNote">This sends your question and text from this item's records to a DeepSeek AI model\. PeerSwarm removes secrets it recognizes first, but it can't catch everything\. One press can make more than one model call, and any of them may be charged\. Nothing is sent until you press Ask\.<\/div>/, 'the notice, with the cost of one press, is in plain view and not behind a button');
-  assert.match(shell, /<details class="qawhat"><summary>What's sent\?<\/summary>.*comments, messages, reviews and linked GitHub text\. It doesn't read job commands or logs, files or screens, but a comment or message might quote them\./s);
+  assert.ok(!/itQaNote|qawhat|aria-describedby|What's sent|charged|DeepSeek|secrets/.test(shell), 'no notice or warning above the box (#177)');
+  assert.match(shell, /aria-label="Your question about this item\. Enter sends it\."><\/textarea>/);
   assert.ok(!/deepseek\/|v4/.test(shell), 'no exact model is named before an answer says it');
   assert.equal(w.$('itQaBody').hidden, false); assert.equal(w.$('itQaSend').disabled, true, 'Ask is off while the question is empty');
   assert.equal(w.$('itQaLeft'), null, 'there is no hourly limit, so no number of questions left (#177)');
@@ -151,43 +151,43 @@ async function asked(w, text = 'Why is this in progress?') { w.act('qa-toggle');
   (await asked(w)).answer(200, answer()); await tick();
   let o = w.out();
   assert.match(o, /✦ AI<\/span> · <span class="mono">deepseek\/example-model<\/span> · data from 10:00/);
-  assert.match(o, /<div class="itk">Sources<\/div>/); assert.ok(!/verified/i.test(o.replace("That doesn't prove", '')), 'sources are never called verified');
-  assert.match(o, /Sources are records the model was given\. That doesn't prove they support the answer\./);
-  assert.match(o, /The server sent the model all 9 records it counted for this item, in full\. That doesn't mean the model understood them, or that nothing outside those records matters\. Not included: job logs and commands, review report files, other files, history events, screens\./);
+  assert.match(o, /<div class="itk">Sources<\/div>/); assert.ok(!/verified/i.test(o), 'sources are never called verified');
+  assert.ok(!/Sources are records|doesn't prove|understood|Not included|charged|count/.test(o), 'no warning about sources, coverage or cost (#177)');
+  assert.match(o, /<div class="t3">Read all 9 records\.<\/div>/);
   w.type('Q2'); w.act('qa-send');
   w.calls.fetch[1].answer(200, answer({ result: 'partly', answer: 'Probably. ⟦1⟧', sources_removed: 1, cut_short: true, coverage: { mode: 'tools', complete: false, records_total: 640, read_in_full: 14, shown_in_part: 60, not_included: NOT } })); await tick();
   o = w.out().split('qaentry')[1];
-  assert.match(o, /Partly answered\./); assert.match(o, /The answer was cut off at its length limit\./); assert.match(o, /1 source mark was removed/);
-  assert.match(o, /It didn't look through everything\. The server sent 14 of the 640 records it counted in full, and part of 60 more\. Not included: job logs and commands/);
+  assert.match(o, /Partly answered\./); assert.match(o, /Cut off at the length limit\./); assert.match(o, /1 unmatched source mark removed\./);
+  assert.match(o, /<div class="t3">Read 14 of 640 records, and part of 60 more\.<\/div>/);
   assert.ok(!o.includes('all 640') && !/everything it|read everything/i.test(o), 'partial coverage never reads as complete');
   w.type('Q3'); w.act('qa-send');
   w.calls.fetch[2].answer(200, answer({ result: 'not_found', answer: 'The records do not say.', sources: [], coverage: { mode: 'tools', complete: false, records_total: 640, read_in_full: 9, shown_in_part: 40, not_included: NOT } })); await tick();
   o = w.out().split('qaentry')[1];
-  assert.match(o, /Not found in what it read\./); assert.match(o, /It named no source\./); assert.match(o, /It didn't look through everything\./);
+  assert.match(o, /Not found in what it read\./); assert.match(o, /No sources\./); assert.match(o, /Read 9 of 640 records, and part of 40 more\./);
   // a reply whose coverage is missing or odd still claims nothing
   w.type('Q4'); w.act('qa-send'); w.calls.fetch[3].answer(200, answer({ coverage: { complete: 'yes' } })); await tick();
-  assert.match(w.out().split('qaentry')[1], /It didn't look through everything\./, 'only the server\'s own true says it was all sent');
+  assert.match(w.out().split('qaentry')[1], /Didn't read every record\./, 'only the server\'s own true says it was all read');
 }
 
-// 5. Errors: what happened, whether it counted, and Try again as one new press. Nothing is sent again by itself.
+// 5. Errors: what happened, and Try again as one new press. Nothing is sent again by itself.
 {
   const cases = [
-    [429, { code: 'question_busy', counted: false, retry_after_secs: 10 }, /Two questions are already being answered\. Try again in 10 seconds\. It did not count\./, true],
-    [504, { code: 'timed_out', counted: true }, /No complete answer came within 45 seconds\. It counted as a question, and a call may have been charged\./, true],
-    [504, { code: 'timed_out', counted: false }, /No complete answer came within 45 seconds\. It did not count\./, true],
-    [500, { code: 'question_failed' }, /The server could not finish this question\. It may have counted\./, true],
-    [502, { code: 'provider_failed', counted: true }, /The AI model's reply failed or could not be used\. It counted/, true],
-    [400, { code: 'bad_request', counted: false }, /empty or too long, so nothing was sent to the model\. It did not count\./, false],
-    [404, { code: 'questions_off', counted: false }, /Questions are turned off\. It did not count\./, false],
-    [404, { code: 'not_found', counted: false }, /There is no item with this number\. It did not count\./, false],
-    [413, { error: 'too big' }, /too large to send\. It did not count\./, false],
-    [503, undefined, /could not be answered \(HTTP 503\)\. It may have counted\./, true],
-    // the two answers to a copy of a press, and "counted: null" (unknown), which is never read as "did not count"
-    [409, { code: 'already_received', counted: null }, /<span>The server had already received this question, so it wasn't asked again\. The answer may have been lost\. It may have counted and been charged\.<\/span>/, true],
-    [409, { code: 'request_expired', counted: null }, /<span>This question was sent too long ago, or this device's clock is wrong, so it wasn't asked\. An earlier copy may have counted\. If the clock is wrong, asking again won't work until it is set right\.<\/span>/, true],
-    [409, { code: 'some_new_code', counted: null }, /could not be answered \(some_new_code\)\. It may have counted\./, false],
-    [429, { code: 'question_busy', counted: null, retry_after_secs: 10 }, /Try again in 10 seconds\. It may have counted\./, true],
-    [500, { code: 'question_failed', counted: null }, /The server could not finish this question\. It may have counted\./, true],
+    [429, { code: 'question_busy', counted: false, retry_after_secs: 10 }, /<span>Two questions are running\. Try again in 10 seconds\.<\/span>/, true],
+    [504, { code: 'timed_out', counted: true }, /<span>No answer within 45 seconds\.<\/span>/, true],
+    [504, { code: 'timed_out', counted: false }, /<span>No answer within 45 seconds\.<\/span>/, true],
+    [500, { code: 'question_failed' }, /<span>The server couldn't finish it\.<\/span>/, true],
+    [502, { code: 'provider_failed', counted: true }, /<span>The model's reply failed\.<\/span>/, true],
+    [400, { code: 'bad_request', counted: false }, /<span>The question is empty or too long\.<\/span>/, false],
+    [404, { code: 'questions_off', counted: false }, /<span>Questions are turned off\.<\/span>/, false],
+    [404, { code: 'not_found', counted: false }, /<span>No item with this number\.<\/span>/, false],
+    [413, { error: 'too big' }, /<span>The question is too large to send\.<\/span>/, false],
+    [503, undefined, /<span>Not answered \(HTTP 503\)\.<\/span>/, true],
+    // the two answers to a copy of a press, and "counted: null", which the page no longer reads
+    [409, { code: 'already_received', counted: null }, /<span>Already asked\. The answer may have been lost\.<\/span>/, true],
+    [409, { code: 'request_expired', counted: null }, /<span>Request expired\. Check this device's clock if it keeps happening\.<\/span>/, true],
+    [409, { code: 'some_new_code', counted: null }, /<span>Not answered \(some_new_code\)\.<\/span>/, false],
+    [429, { code: 'question_busy', counted: null, retry_after_secs: 10 }, /<span>Two questions are running\. Try again in 10 seconds\.<\/span>/, true],
+    [500, { code: 'question_failed', counted: null }, /<span>The server couldn't finish it\.<\/span>/, true],
   ];
   for (const [st, d, want, retry] of cases) {
     const w = await opened(); (await asked(w, 'A question')).answer(st, d); await tick();
@@ -195,7 +195,7 @@ async function asked(w, text = 'Why is this in progress?') { w.act('qa-toggle');
     assert.equal(w.out().includes('data-act="qa-retry"'), retry, `Try again for ${st} ${d && d.code}`);
     assert.equal(w.$('itQaText').value, 'A question', 'the question is kept');
     assert.equal(w.calls.fetch.length, 1, 'no second request by itself');
-    if (d && d.counted === null) assert.ok(!w.out().includes('did not count') && !/twice|again and again|asked two/.test(w.out().replace(/Try again[^<]*/g, '')), 'unknown is never said as "did not count", and nothing says it was asked twice');
+    assert.ok(!/counted|charged|did not count|twice|again and again|asked two/.test(w.out().replace(/Try again[^<]*/g, '')), 'nothing says it counted, was charged or was asked twice (#177)');
   }
   // every press has a correct ID of its own; none is used twice
   const many = await opened(); const ids = [];
@@ -205,12 +205,12 @@ async function asked(w, text = 'Why is this in progress?') { w.act('qa-toggle');
   // without real random numbers nothing is sent, and no weaker ID is made
   for (const bad of [null, {}, { getRandomValues: () => { throw new Error('no'); } }, { getRandomValues: () => [1, 2, 3] }]) {
     const n = await opened({ crypto: bad }); n.act('qa-toggle'); n.type('No random numbers'); n.act('qa-send'); await tick();
-    assert.equal(n.calls.fetch.length, 0, 'nothing is sent without a proper ID'); assert.match(n.out(), /can't make the random number a question needs, so nothing was sent\. It did not count\./);
+    assert.equal(n.calls.fetch.length, 0, 'nothing is sent without a proper ID'); assert.match(n.out(), /<span>This browser can't make a request ID, so nothing was sent\.<\/span>/);
   }
   const w = await opened(); (await asked(w, 'A question')).drop(); await tick();
-  assert.match(w.out(), /No answer arrived\. It may have counted\./); assert.equal(w.$('itQaText').value, 'A question');
+  assert.match(w.out(), /<span>No answer arrived\.<\/span>/); assert.equal(w.$('itQaText').value, 'A question');
   (await (async () => { w.type('B'); w.act('qa-send'); return w.calls.fetch[1]; })()).answer(200, undefined); await tick();
-  assert.match(w.out(), /No answer arrived\. It may have counted\./, 'a reply that is not an answer is not shown as one');
+  assert.match(w.out(), /<span>No answer arrived\.<\/span>/, 'a reply that is not an answer is not shown as one');
   w.itemSync(); await tick(); assert.equal(w.calls.fetch.length, 2);
   const i = [...w.out().matchAll(/data-act="qa-retry" data-e="(\d+)"/g)].map(m => m[1]);
   w.act('qa-retry', { e: i[i.length - 1] });
@@ -218,11 +218,11 @@ async function asked(w, text = 'Why is this in progress?') { w.act('qa-toggle');
   assert.equal(sent(w.calls.fetch[2]), '{"about":{"kind":"item","id":7},"question":"A question"}');
   assert.equal(new Set(w.calls.fetch.map(c => c.body.request_id)).size, 3, 'Try again has a new ID: one is never used twice, even after an error');
   w.act('qa-retry', { e: '0' }); assert.equal(w.calls.fetch.length, 3, 'and not while one is waiting');
-  assert.match(w.out(), /Try again sends the question as a new one, which may count and be charged again\./);
+  assert.ok(!/Try again sends|charged/.test(w.out()), 'no note under Try again (#177)');
   // the page's own wait limit ends the wait the same way
   const t = await opened(); const c = await asked(t, 'Slow');
   const [fn, ms] = t.calls.timers[t.calls.timers.length - 1]; assert.equal(ms, 60000); fn(); await tick();
-  assert.ok(c.aborted); assert.match(t.out(), /No answer arrived\. It may have counted\./);
+  assert.ok(c.aborted); assert.match(t.out(), /<span>No answer arrived\.<\/span>/);
 }
 
 // 6. Stop, changing section and leaving. A late answer is never shown, and never on another item.
@@ -230,7 +230,7 @@ async function asked(w, text = 'Why is this in progress?') { w.act('qa-toggle');
   const w = await opened(); const c = await asked(w, 'Stop me');
   w.act('qa-stop'); await tick();
   assert.ok(c.aborted, 'Stop ends the wait');
-  assert.match(w.out(), /Stopped waiting\. The server may still finish this question, so it may still count and be charged\./);
+  assert.match(w.out(), /<span>Stopped waiting\.<\/span>/);
   c.answer(200, answer({ answer: 'LATE' })); await tick();
   assert.ok(!w.out().includes('LATE'), 'an answer after Stop is dropped'); assert.equal(w.calls.fetch.length, 1);
   // even when the request itself is not stopped and its answer does arrive: it is not this request any more
@@ -338,7 +338,8 @@ async function asked(w, text = 'Why is this in progress?') { w.act('qa-toggle');
   (await asked(w)).answer(200, answer({ answer: bad, model: '<b>model</b>', sources: [{ n: 1, kind: 'comment', id: 2, label: '<i onclick="x()">label</i>', at: null }], coverage: { complete: false, not_included: ['<u>files</u>'] } })); await tick();
   const o = w.out();
   assert.ok(!/<img|<script|<i onclick|<b>model|<u>files/.test(o), 'nothing from the model or the labels is drawn as HTML');
-  assert.ok(o.includes('&lt;img src=x onerror=&quot;alert(1)&quot;&gt;') && o.includes('&lt;b&gt;model&lt;/b&gt;') && o.includes('&lt;u&gt;files&lt;/u&gt;'));
+  assert.ok(o.includes('&lt;img src=x onerror=&quot;alert(1)&quot;&gt;') && o.includes('&lt;b&gt;model&lt;/b&gt;'));
+  assert.ok(!o.includes('files'), 'the "not included" list is not shown (#177)');
   assert.ok(o.includes('href="https://example.org/?q=⟦1⟧" title="⟦1⟧"'), 'a mark inside a tag is left exactly as it was');
   assert.equal(o.split('<button class="qamark"').length - 1, 2, 'both marks in text became buttons');
   const link = o.slice(o.indexOf('<a href="https://example.org'), o.indexOf('</a>') + 4);
