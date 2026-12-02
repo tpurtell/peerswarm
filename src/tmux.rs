@@ -1973,92 +1973,6 @@ fn dashboard_pane_has_ownership_proof(ws: &Workspace, pane: &TmuxPane) -> bool {
     false
 }
 
-/// Positive ownership check for killing an entire session (`--kill-session`) when `resolve_exact_pane`
-/// returned `NotFound`. Refuses to kill an unrelated or foreign-workspace session by name alone:
-/// requires either a workspace-scoped `@peerswarm_managed_target` / `@peerswarm_target` tag for
-/// THIS workspace or a verified owned pane inside that exact `$session_id` (#145 I9).
-fn session_has_ownership_proof(
-    ws: &Workspace,
-    session_id: &str,
-    peer_id: Option<&str>,
-) -> Result<bool> {
-    let panes: Vec<TmuxPane> = list_all_panes()?
-        .into_iter()
-        .filter(|p| p.session_id == session_id)
-        .collect();
-    if panes.is_empty() {
-        return Ok(false);
-    }
-    let ws_id = workspace_tag_id(ws);
-    let expected_roots = workspace_root_variants(ws);
-    // Scoped tags and legacy launch roots both contribute negative ownership evidence.
-    if panes.iter().any(|p| {
-        tag_belongs_to_other_workspace(&p.owner_tag, &ws_id)
-            || tag_belongs_to_other_workspace(&p.managed_tag, &ws_id)
-            || pane_declared_workspace_roots(p).iter().any(|root| !expected_roots.contains(root))
-    }) {
-        return Ok(false);
-    }
-    match peer_id {
-        Some(id) => {
-            let target = ws.tmux_target_for(id);
-            let scoped = scoped_target_tag(ws, &target);
-            let is_windows_layout = ws.tmux_session_for(id).1.is_some();
-            if panes
-                .iter()
-                .any(|p| p.managed_tag == scoped || p.owner_tag == scoped || peer_pane_has_ownership_proof(ws, id, p))
-            {
-                return Ok(true);
-            }
-            if is_windows_layout {
-                // In `windows` layout, all peers and the dashboard share one session; verify the
-                // session belongs to THIS workspace (another peer or dashboard window is owned).
-                let dash_target = ws.dashboard_tmux_target();
-                let dash_scoped = scoped_target_tag(ws, &dash_target);
-                let owned_by_ws = panes.iter().any(|p| {
-                    p.managed_tag == dash_scoped
-                        || p.owner_tag == dash_scoped
-                        || dashboard_pane_has_ownership_proof(ws, p)
-                        || ws.config.peers.keys().any(|other| {
-                            let ot = ws.tmux_target_for(other);
-                            let oscoped = scoped_target_tag(ws, &ot);
-                            p.managed_tag == oscoped
-                                || p.owner_tag == oscoped
-                                || peer_pane_has_ownership_proof(ws, other, p)
-                        })
-                });
-                return Ok(owned_by_ws);
-            }
-            Ok(false)
-        }
-        None => {
-            // Dashboard session check (or shared session in `windows` layout).
-            let dash_target = ws.dashboard_tmux_target();
-            let dash_scoped = scoped_target_tag(ws, &dash_target);
-            let is_windows_layout = ws.dashboard_tmux_session().1.is_some();
-            if panes.iter().any(|p| {
-                p.managed_tag == dash_scoped
-                    || p.owner_tag == dash_scoped
-                    || dashboard_pane_has_ownership_proof(ws, p)
-            }) {
-                return Ok(true);
-            }
-            if is_windows_layout {
-                let owned_by_ws = panes.iter().any(|p| {
-                    ws.config.peers.keys().any(|other| {
-                        let ot = ws.tmux_target_for(other);
-                        let oscoped = scoped_target_tag(ws, &ot);
-                        p.managed_tag == oscoped
-                            || p.owner_tag == oscoped
-                            || peer_pane_has_ownership_proof(ws, other, p)
-                    })
-                });
-                return Ok(owned_by_ws);
-            }
-            Ok(false)
-        }
-    }
-}
 
 /// Guard before creating a new window inside an existing tmux session:
 /// - Refuses to inject a window into a session owned/managed by another workspace (#145 I9).
@@ -2074,6 +1988,7 @@ fn verify_session_available_for_workspace(
     label: &str,
 ) -> Result<()> {
     let ws_id = workspace_tag_id(ws);
+    let expected_roots = workspace_root_variants(ws);
     let panes: Vec<TmuxPane> = list_all_panes()?
         .into_iter()
         .filter(|p| p.session_id == session_id)
@@ -2081,6 +1996,7 @@ fn verify_session_available_for_workspace(
     for p in &panes {
         if tag_belongs_to_other_workspace(&p.owner_tag, &ws_id)
             || tag_belongs_to_other_workspace(&p.managed_tag, &ws_id)
+            || pane_declared_workspace_roots(p).iter().any(|root| !expected_roots.contains(root))
         {
             bail!(
                 "refusing to launch {label}: tmux session {session_id} belongs to another workspace"
@@ -2255,37 +2171,6 @@ fn kill_exact_pane_guarded(
     Ok(pane_info(&pane.pane_id).is_none())
 }
 
-/// Re-verify session-wide workspace ownership (including foreign-workspace veto) right before
-/// executing an atomic guarded `kill-session` inside tmux (#145 R4 I9/I10).
-fn kill_exact_session_guarded(
-    ws: &Workspace,
-    session: &TmuxSession,
-    peer_id: Option<&str>,
-    label: &str,
-) -> Result<bool> {
-    if !session_has_ownership_proof(ws, &session.session_id, peer_id)? {
-        // Either already gone or a foreign workspace/unowned pane appeared before teardown.
-        return Ok(find_exact_session(&session.session_name)?.is_none());
-    }
-    let Some(sess_lit) = tmux_format_literal(&session.session_name) else {
-        return Ok(false);
-    };
-    let conds = vec![
-        format!("#{{==:#{{session_id}},{}}}", session.session_id),
-        format!("#{{==:#{{session_name}},{sess_lit}}}"),
-    ];
-    let killed = tmux_if_guarded(
-        &session.session_id,
-        conds,
-        &format!("kill-session -t {}", session.session_id),
-        true,
-        label,
-    )?;
-    if killed {
-        return Ok(true);
-    }
-    Ok(find_exact_session(&session.session_name)?.is_none())
-}
 
 fn create_exact_session(
     sess_name: &str,
@@ -2743,6 +2628,10 @@ pub fn launch_peers(
         return Ok(plans);
     }
 
+    // Serialize creation/adoption with other workspace lifecycle operations.
+    // Release before waiting for UI readiness or dispatching startup text.
+    let lifecycle_guard = acquire_peer_lifecycle_lock(ws, Duration::from_secs(15))?;
+
     // If any Codex peer requests remote_control, start Codex's managed remote-control daemon
     // FIRST so the TUI attaches to the remote-control-enabled app-server instead of spawning
     // an unmanaged local-only app-server.
@@ -2897,6 +2786,7 @@ pub fn launch_peers(
     }
 
     sessions.save(&ws.sessions_path)?;
+    drop(lifecycle_guard);
 
     // Smart ready-wait + post-start commands / kickoff activation prompts
     let launch_started = crate::terminal::boot_ms();
@@ -3295,6 +3185,7 @@ pub fn restart_peers(
             not_restarted.push(peer_id);
             continue;
         }
+        let lifecycle_guard = acquire_peer_lifecycle_lock(ws, Duration::from_secs(15))?;
         let peer_cfg = &ws.config.peers[&peer_id];
         let target = ws.tmux_target_for(&peer_id);
         let used_sigkill = force_kill
@@ -3354,6 +3245,7 @@ pub fn restart_peers(
         let restarted_at = crate::terminal::boot_ms();
         let pane_id = spawn_or_respawn_peer(ws, &plan, &shell_cmd, true, expected_pane.as_ref())?;
         let started_pinned = started_pane_for_workspace_with_id(ws, &plan.tmux_target, &pane_id);
+        drop(lifecycle_guard);
         drop(stop_guard); // not held while the CLI starts
 
         sessions
@@ -3922,6 +3814,9 @@ pub(crate) fn relaunch_peer_with_active_account_guarded(
         if pane.dead || resolved_proc != ev.pane {
             return Ok(false);
         }
+        // Reobserve the same live, owned pane and refuse changed/non-idle
+        // evidence. This is a readiness check, not a claim that the vendor UI
+        // cannot change between capture and the identity-guarded operation.
         let Ok(current) = capture_pane_for_pane(&ev.pane, 0) else {
             return Ok(false);
         };
@@ -4124,14 +4019,12 @@ pub fn stop_peers(
         target: String,
         exact_pane: Option<TmuxPane>,
         verified_proc: Option<VerifiedPaneProcess>,
-        exact_session: Option<TmuxSession>,
     }
 
     // 1. Validate EVERY affected peer's exact pane, ownership, and session BEFORE mutating DB or killing anything.
     let mut plans = Vec::with_capacity(ids.len());
     for id in &ids {
         let target = ws.tmux_target_for(id);
-        let (sess, _win) = ws.tmux_session_for(id);
         let exact_pane = match resolve_exact_pane_for_workspace(ws, &target)? {
             ExactPaneLookup::Found(pane) => {
                 verify_peer_pane_ownership(ws, id, &pane, "stop")?;
@@ -4146,35 +4039,17 @@ pub fn stop_peers(
         if exact_pane.as_ref().is_some_and(|pane| !pane.dead) && verified_proc.is_none() {
             bail!("refusing to stop {id}: live pane process could not be revalidated");
         }
-        let exact_session = if kill_session {
-            match find_exact_session(&sess)? {
-                Some(s) => {
-                    // Always enforce session-wide ownership + foreign-workspace veto (#145 R4 I9):
-                    // one local peer pane never authorizes killing a mixed-ownership session.
-                    if session_has_ownership_proof(ws, &s.session_id, Some(id))? {
-                        Some(s)
-                    } else {
-                        None
-                    }
-                }
-                None => None,
-            }
-        } else {
-            None
-        };
         plans.push(PlannedPeerStop {
             id: id.clone(),
             target,
             exact_pane,
             verified_proc,
-            exact_session,
         });
     }
 
     // Also pre-validate dashboard ownership when stopping the full swarm (`peer_filter.is_none()`).
-    let mut planned_dash: Option<(String, Option<TmuxPane>, Option<TmuxSession>)> = None;
+    let mut planned_dash: Option<(String, Option<TmuxPane>)> = None;
     if peer_filter.is_none() {
-        let (dsess, _dwin) = ws.dashboard_tmux_session();
         let dtarget = ws.dashboard_tmux_target();
         let dash_pane = match resolve_exact_pane_for_workspace(ws, &dtarget)? {
             ExactPaneLookup::Found(pane) => {
@@ -4191,22 +4066,7 @@ pub fn stop_peers(
                 bail!("refusing to stop dashboard tmux target '{dtarget}': {msg}");
             }
         };
-        let dash_session = if kill_session {
-            match find_exact_session(&dsess)? {
-                Some(s) => {
-                    // Always enforce session-wide ownership + foreign-workspace veto (#145 R4 I9).
-                    if session_has_ownership_proof(ws, &s.session_id, None)? {
-                        Some(s)
-                    } else {
-                        None
-                    }
-                }
-                None => None,
-            }
-        } else {
-            None
-        };
-        planned_dash = Some((dtarget, dash_pane, dash_session));
+        planned_dash = Some((dtarget, dash_pane));
     }
 
     // 2. Mark ALL affected peers `desired_state='stopped'` in ONE atomic transaction BEFORE
@@ -4223,54 +4083,36 @@ pub fn stop_peers(
         tx.commit()?;
     }
 
-    // 3. Revalidate and terminate each verified live process (#145 I6). If signaling returns
-    //    `false`, abort teardown for that stale pane/session instead of issuing `kill-pane` or
-    //    `kill-session` from the stale plan (#145 R4 I10).
+    // 3. Terminate/close only individually verified panes. Session-wide membership
+    // cannot be proven atomically with a container kill, so never destroy the
+    // container wholesale. A shared session naturally disappears only when its
+    // last verified pane closes; unrelated panes remain untouched.
     let mut stale_peers = std::collections::HashSet::new();
-    let mut stale_sessions = std::collections::HashSet::new();
     for plan in &plans {
         if let (Some(peer_cfg), Some(proc_ref)) =
             (ws.config.peers.get(&plan.id), plan.verified_proc.as_ref())
         {
             if !terminate_verified_pane_process(peer_cfg, proc_ref, force_kill, false) {
                 stale_peers.insert(plan.id.clone());
-                if let Some(s) = &plan.exact_session {
-                    stale_sessions.insert(s.session_id.clone());
-                }
             }
         }
     }
-    let mut killed_session_ids = std::collections::HashSet::new();
     for plan in &plans {
         if stale_peers.contains(&plan.id) {
             continue;
         }
-        if let Some(s) = &plan.exact_session {
-            if stale_sessions.contains(&s.session_id) {
-                stale_peers.insert(plan.id.clone());
-                continue;
-            }
-            if killed_session_ids.insert(s.session_id.clone()) {
-                if !kill_exact_session_guarded(ws, s, Some(&plan.id), &plan.id)? {
-                    stale_sessions.insert(s.session_id.clone());
-                    stale_peers.insert(plan.id.clone());
-                }
-            }
-        } else if let Some(pane) = &plan.exact_pane {
+        if let Some(pane) = &plan.exact_pane {
             let expected_pid = plan.verified_proc.as_ref().map(|p| p.pid);
             if !kill_exact_pane_guarded(pane, &plan.target, expected_pid, &plan.id)? {
                 stale_peers.insert(plan.id.clone());
             }
         }
     }
-    if let Some((dtarget, dash_pane, dash_session)) = planned_dash {
-        if let Some(s) = dash_session {
-            if !stale_sessions.contains(&s.session_id) && killed_session_ids.insert(s.session_id.clone()) {
-                let _ = kill_exact_session_guarded(ws, &s, None, "dashboard")?;
-            }
-        } else if let Some(pane) = dash_pane {
+    let mut dashboard_refused = false;
+    if let Some((dtarget, dash_pane)) = planned_dash {
+        if let Some(pane) = dash_pane {
             let expected_pid = (!pane.dead).then_some(pane.pid);
-            let _ = kill_exact_pane_guarded(&pane, &dtarget, expected_pid, "dashboard")?;
+            dashboard_refused = !kill_exact_pane_guarded(&pane, &dtarget, expected_pid, "dashboard")?;
         }
     }
 
@@ -4304,6 +4146,25 @@ pub fn stop_peers(
             "stop aborted for changed pane/process ({}): pane or process changed before teardown",
             stale_list.join(", ")
         );
+    }
+    if dashboard_refused {
+        bail!("owned peers stopped; dashboard pane changed before teardown");
+    }
+    if kill_session {
+        let mut requested_sessions: std::collections::BTreeSet<String> =
+            requested_ids.iter().map(|id| ws.tmux_session_for(id).0).collect();
+        if peer_filter.is_none() {
+            requested_sessions.insert(ws.dashboard_tmux_session().0);
+        }
+        let mut retained = Vec::new();
+        for session in requested_sessions {
+            if find_exact_session(&session)?.is_some() {
+                retained.push(session);
+            }
+        }
+        if !retained.is_empty() {
+            bail!("owned panes stopped; retained sessions without complete owned-pane teardown: {}", retained.join(", "));
+        }
     }
     Ok(stopped)
 }
@@ -5108,23 +4969,60 @@ pub(crate) enum UsageLineOutcome {
     Incomplete,
 }
 
+/// Confirm the exact usage command is still at the recognized prompt, not
+/// an approval/question or unrelated UI content. Pure screen predicate.
+fn usage_command_at_prompt(cli: &str, screen: &str, text: &str) -> bool {
+    if approval_or_question_shown(screen) {
+        return false;
+    }
+    screen.lines().rev().filter(|line| !line.trim().is_empty()).take(12)
+        .find(|line| cli_prompt_line(cli, line))
+        .is_some_and(|line| {
+            let mut chars = line.trim_start().chars();
+            chars.next();
+            chars.as_str().trim() == text
+        })
+}
+
 pub(crate) fn send_usage_line_guarded(
     pane: &PaneProcess,
     target_label: &str,
+    cli: &str,
     text: &str,
+    before: &str,
+    must_be_idle: bool,
 ) -> Result<UsageLineOutcome> {
-    let refused = type_line_in_pane(
-        target_label,
-        text,
-        false,
-        TypeGuard::PaneIdentityOnly { pane, require_not_in_mode: true },
-    )?;
-    Ok(match refused {
-        None => UsageLineOutcome::Sent,
-        Some(PANE_CHANGED_BEFORE_TEXT) => UsageLineOutcome::NoText,
-        Some(_) => UsageLineOutcome::Incomplete,
+    let Some(current) = screen_if_ready_for_keys(pane)? else {
+        return Ok(UsageLineOutcome::NoText);
+    };
+    let same_prompt = if must_be_idle {
+        let expected = usage_read_screen(cli, before);
+        expected.is_some() && usage_read_screen(cli, &current) == expected
+    } else {
+        current == before
+    };
+    if !same_prompt || approval_or_question_shown(&current) {
+        return Ok(UsageLineOutcome::NoText);
+    }
+    if !send_literal_guarded(pane, true, text, target_label)? {
+        return Ok(UsageLineOutcome::NoText);
+    }
+    thread::sleep(Duration::from_millis((250 + text.len() as u64).min(900)));
+    let Some(screen) = screen_if_ready_for_keys(pane)? else {
+        return Ok(UsageLineOutcome::Incomplete);
+    };
+    if !usage_command_at_prompt(cli, &screen, text) {
+        return Ok(UsageLineOutcome::Incomplete);
+    }
+    // Identity is atomically guarded by tmux; screen readiness is a separate
+    // observation and cannot promise that vendor UI never changes afterward.
+    Ok(if send_key_guarded(pane, true, "Enter", target_label)? {
+        UsageLineOutcome::Sent
+    } else {
+        UsageLineOutcome::Incomplete
     })
 }
+
 
 const NUDGE_REFUSED: &str = "the peer's screen changed or isn't safe to type into, so nothing was typed";
 const PANE_CHANGED_BEFORE_TEXT: &str = "peer tmux pane changed before nudge could be sent";
@@ -7041,6 +6939,14 @@ mod tests {
         assert!(identity.format_conditions().is_some());
         assert_eq!(PaneProcess::from_resolved(&pane, "ps-demo:demo").pid, 1234);
     }
+
+    #[test]
+    fn ordinary_usage_command_prompt_fixture() {
+        assert!(usage_command_at_prompt("claude", "❯ /usage", "/usage"));
+        assert!(usage_command_at_prompt("codex", "› /status", "/status"));
+        assert!(usage_command_at_prompt("agy", "> /usage", "/usage"));
+    }
+
 
     /// The usage check, switching and relaunch refuse agy's open usage screen, even when agy looks busy. Once it is
     /// closed, old panel text above the prompt box does not stop the usage check from seeing an idle screen.
