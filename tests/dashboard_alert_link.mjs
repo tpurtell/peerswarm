@@ -125,7 +125,7 @@ async function openPath(path) {
 }
 const RAW_NOTE = 'Job logs and scripts are not served as raw artifacts. Open this job from the Jobs page (or click its job # chip) to view the redacted log.';
 for (const raw of ['data/2026/12/02/job-gate-20261202-101010.log', 'data/2026/12/02/job-x.sh', 'data/2026/12/02/JOB-X.EXIT', 'data/2026/12/02/job-x.exit.tmp',
-  'data/remote-units/peerswarm-x.service', '/home/u/peerswarm.state/work/data/2026/12/02/job-x.log']) {
+  'data/remote-units/peerswarm-x.service', '/home/u/peerswarm.state/work/data/2026/12/02/job-x.log', 'data/2026/12/02/job-x.log/']) {
   assert.deepEqual(await openPath(raw), [['doc', RAW_NOTE]], raw);
 }
 for (const normal of ['data/2026/12/02/job-audit.md', 'data/2026/12/02/my-job-report.md', 'data/2026/12/02/job-summary.json', 'data/2026/12/02/job-notes.txt']) {

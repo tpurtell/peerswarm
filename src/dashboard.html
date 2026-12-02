@@ -7707,7 +7707,7 @@ async function loadSummary(kind, id) { // GET /api/summary: 200 row, 202 pending
 }
 // The server's raw job file rule (jobs::is_raw_job_file_rel): job-*.sh/.log/.exit/.exit.tmp, or anything in a remote-units folder.
 function isRawJobFilePath(rel) {
-  const p = String(rel || '').replace(/\\/g, '/').toLowerCase();
+  const p = String(rel || '').replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
   return p.split('/').includes('remote-units') || /^job-.*\.(sh|log|exit|exit\.tmp)$/.test(p.split('/').pop());
 }
 async function openArtifact(path) {

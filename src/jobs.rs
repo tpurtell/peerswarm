@@ -4863,20 +4863,17 @@ pub fn is_raw_job_file_rel(rel: &str) -> bool {
     if norm.split('/').any(|c| c == "remote-units") {
         return true;
     }
-    let name = norm.rsplit('/').next().unwrap_or("");
+    let name = norm.trim_end_matches('/').rsplit('/').next().unwrap_or("");
     name.starts_with("job-") && [".sh", ".log", ".exit", ".exit.tmp"].iter().any(|ext| name.ends_with(ext))
 }
 
-/// `is_raw_job_file_rel` for a filesystem path, raw or canonicalized, including one inside a `remote-units` folder
-/// under `work/data` that is itself reached through a link.
+/// `is_raw_job_file_rel` for a filesystem path: the path as given, where it leads after following links, and
+/// anything inside `work/data/remote-units` even when that folder is itself reached through a link.
 pub fn is_raw_job_file_path(ws: &Workspace, path: &Path) -> bool {
-    if is_raw_job_file_rel(&path.to_string_lossy()) {
-        return true;
-    }
-    match (ws.data_dir.join("remote-units").canonicalize(), path.canonicalize()) {
-        (Ok(units), Ok(p)) => p.starts_with(units),
-        _ => false,
-    }
+    let canon = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    is_raw_job_file_rel(&path.to_string_lossy())
+        || is_raw_job_file_rel(&canon.to_string_lossy())
+        || ws.data_dir.join("remote-units").canonicalize().is_ok_and(|units| canon.starts_with(units))
 }
 
 /// Lines `/api/job-log` reads above the ones asked for, so that a secret starting above the cut (a PEM block's
@@ -8226,5 +8223,36 @@ mod tests {
         assert_eq!(last_lines_of_tail(b"rt of a line\nb\nc", true, 10), "b\nc");
         assert_eq!(last_lines_of_tail(b"one long line cut at both ends", true, 10), "");
         assert_eq!(last_lines_of_tail(b"", false, 10), "");
+    }
+
+    #[test]
+    fn test_item123_raw_job_file_path_follows_links() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let root = tmp.path().join("repo");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(
+            root.join("peerswarm.toml"),
+            "[project]\nname=\"demo\"\nintegration_branch=\"dev\"\nstate_dir=\"peerswarm.state\"\nmaster=\"agy\"\n[peers.agy]\ncli=\"agy\"\nvendor=\"google\"\nmodel=\"m\"\n",
+        )
+        .unwrap();
+        let ws = Workspace::discover(Some(&root)).unwrap();
+        let day = ws.data_dir.join("2026/12/02");
+        std::fs::create_dir_all(&day).unwrap();
+        std::fs::write(day.join("job-foo.log"), "FAKE_TOKEN_123\n").unwrap();
+        std::fs::write(day.join("notes.md"), "normal\n").unwrap();
+        // No work/data/remote-units folder yet: a link to a raw log is still caught by where it leads.
+        std::os::unix::fs::symlink(day.join("job-foo.log"), day.join("report.md")).unwrap();
+        assert!(is_raw_job_file_path(&ws, &day.join("report.md")));
+        assert!(!is_raw_job_file_path(&ws, &day.join("notes.md")));
+        // A benign name that links into remote-units.
+        let units = ws.data_dir.join("remote-units");
+        std::fs::create_dir_all(&units).unwrap();
+        std::fs::write(units.join("peerswarm-x.service"), "[Service]\n").unwrap();
+        std::os::unix::fs::symlink(units.join("peerswarm-x.service"), day.join("unit.txt")).unwrap();
+        assert!(is_raw_job_file_path(&ws, &day.join("unit.txt")));
+        assert!(!is_raw_job_file_path(&ws, &day.join("notes.md")));
+        // A trailing slash doesn't hide the name.
+        assert!(is_raw_job_file_rel("data/2026/12/02/job-foo.log/"));
+        assert!(!is_raw_job_file_rel("data/2026/12/02/job-audit.md/"));
     }
 }
