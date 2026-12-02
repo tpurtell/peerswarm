@@ -4241,8 +4241,13 @@ fn ocr_lease_dir(ws: &Workspace) -> PathBuf {
     ws.work_dir.join(OCR_LEASE_PRIVATE_REL_DIR)
 }
 
-fn write_ocr_child_lease(ws: &Workspace, lease: &OcrChildLease) -> Option<PathBuf> {
-    let dir = ensure_private_diag_dir(&ws.work_dir, OCR_LEASE_PRIVATE_REL_DIR)?;
+fn write_ocr_child_lease(ws: &Workspace, lease: &OcrChildLease) -> std::io::Result<PathBuf> {
+    let dir = ensure_private_diag_dir(&ws.work_dir, OCR_LEASE_PRIVATE_REL_DIR).ok_or_else(|| {
+        std::io::Error::other(format!(
+            "failed ensuring private OCR lease dir under {}",
+            ws.work_dir.display()
+        ))
+    })?;
     let seq = OCR_LEASE_SEQ.fetch_add(1, Ordering::Relaxed);
     let final_name = format!(
         "review-{}-a{}-pid{}-{}.json",
@@ -4251,13 +4256,14 @@ fn write_ocr_child_lease(ws: &Workspace, lease: &OcrChildLease) -> Option<PathBu
     let tmp_name = format!(".{final_name}.tmp");
     let final_path = dir.join(final_name);
     let tmp_path = dir.join(tmp_name);
-    let bytes = serde_json::to_vec(lease).ok()?;
-    write_private_diag_file(&tmp_path, &bytes).ok()?;
-    if fs::rename(&tmp_path, &final_path).is_err() {
+    let bytes = serde_json::to_vec(lease)
+        .map_err(|e| std::io::Error::other(format!("failed serializing OCR child lease: {e}")))?;
+    write_private_diag_file(&tmp_path, &bytes)?;
+    if let Err(err) = fs::rename(&tmp_path, &final_path) {
         let _ = fs::remove_file(&tmp_path);
-        return None;
+        return Err(err);
     }
-    Some(final_path)
+    Ok(final_path)
 }
 
 fn read_ocr_child_lease(path: &Path) -> Option<OcrChildLease> {
@@ -4436,9 +4442,26 @@ impl ManagedOcrChild {
             run_dir: run_dir.map(|p| p.display().to_string()),
             started_at: now_iso(),
         };
-        managed.lease_path = write_ocr_child_lease(ws, &lease);
-
-        Ok(managed)
+        match write_ocr_child_lease(ws, &lease) {
+            Ok(path) => {
+                managed.lease_path = Some(path);
+                Ok(managed)
+            }
+            Err(err) => {
+                managed.terminate_and_reap(Duration::from_millis(250));
+                append_swarm_log(
+                    ws,
+                    "WARN",
+                    "ocr",
+                    &format!(
+                        "Failed persisting OCR child lease for review #{review_id} attempt a{attempt_idx} (pid={child_pid}): {err}; terminated child to prevent untracked orphan"
+                    ),
+                );
+                Err(std::io::Error::other(format!(
+                    "failed persisting OCR child lease for pid={child_pid}: {err}"
+                )))
+            }
+        }
     }
 
     #[cfg(test)]
@@ -4681,6 +4704,19 @@ pub fn terminate_verified_ocr_lease(lease: &OcrChildLease, grace: Duration) -> L
             }
         }
     }
+}
+
+/// Open a lightweight read-only SQLite connection for periodic review-ownership polling:
+/// zero writes, zero DDL, zero peer sync, and a short 200ms busy timeout so the OCR poll loop
+/// cannot stall behind writers.
+fn open_readonly_ocr_ownership_conn(ws: &Workspace) -> Result<Connection> {
+    let flags =
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let conn = Connection::open_with_flags(&ws.db_path, flags)
+        .with_context(|| format!("failed opening read-only DB {}", ws.db_path.display()))?;
+    conn.busy_timeout(Duration::from_millis(200))?;
+    conn.execute_batch("PRAGMA query_only = ON;")?;
+    Ok(conn)
 }
 
 /// True iff the DB review is still actively owned by `worker_pid` under `review_engine = 'ocr'`
@@ -5331,6 +5367,7 @@ pub fn execute_ocr_review_with_wall_timeout(
         let mut cancelled_by_stop = false;
         let mut aborted_by_review_state = false;
         let mut next_db_check = Instant::now() + db_check_interval;
+        let mut last_db_check_warn: Option<Instant> = None;
         let exit_code: i32 = loop {
             match managed_child.poll_exited() {
                 Ok(Some(status)) => break status.code().unwrap_or(1),
@@ -5347,14 +5384,31 @@ pub fn execute_ocr_review_with_wall_timeout(
                     }
                     if Instant::now() >= next_db_check {
                         next_db_check = Instant::now() + db_check_interval;
-                        if let Ok(check_conn) = db::open_workspace_db(ws) {
-                            if matches!(
-                                is_review_still_owned_by_ocr_worker(&check_conn, review_id, pid),
-                                Ok(false)
-                            ) {
+                        match open_readonly_ocr_ownership_conn(ws).and_then(|check_conn| {
+                            is_review_still_owned_by_ocr_worker(&check_conn, review_id, pid)
+                        }) {
+                            Ok(true) => {}
+                            Ok(false) => {
                                 aborted_by_review_state = true;
                                 managed_child.terminate_and_reap(stop_kill_grace);
                                 break 143;
+                            }
+                            Err(err) => {
+                                let now_inst = Instant::now();
+                                let should_log = last_db_check_warn.is_none_or(|prev| {
+                                    now_inst.duration_since(prev) >= Duration::from_secs(30)
+                                });
+                                if should_log {
+                                    last_db_check_warn = Some(now_inst);
+                                    append_swarm_log(
+                                        ws,
+                                        "WARN",
+                                        "ocr",
+                                        &format!(
+                                            "OCR review #{review_id} read-only ownership check failed (will retry): {err}"
+                                        ),
+                                    );
+                                }
                             }
                         }
                     }
@@ -9312,5 +9366,70 @@ exit 1
             "matching lease_token must terminate surviving PGID grandchild"
         );
         wait_until_pid_gone(dl_gpid, dl_gticks, "dead-leader verified grandchild");
+    }
+
+    #[test]
+    fn test_managed_ocr_child_spawn_fails_closed_on_lease_write_error_and_readonly_ownership_conn() {
+        let (_tmp, ws, _head_sha) = make_fake_ocr_git_workspace("#!/bin/sh\nexit 0\n", "");
+
+        // 1. Verify `open_readonly_ocr_ownership_conn` is strictly read-only (rejects writes).
+        let ro_conn = open_readonly_ocr_ownership_conn(&ws).expect("open read-only ownership conn");
+        assert_eq!(
+            is_review_still_owned_by_ocr_worker(&ro_conn, 999_999, 1).unwrap(),
+            false
+        );
+        assert!(
+            ro_conn
+                .execute(
+                    "INSERT INTO schema_meta (key, value) VALUES ('ro_probe', '1')",
+                    [],
+                )
+                .is_err(),
+            "read-only ownership connection must reject all writes"
+        );
+        drop(ro_conn);
+
+        // 2. Review #575 [IMPORTANT]: block `ws.work_dir/private/ocr-leases` with a regular file so
+        //    lease persistence fails. `ManagedOcrChild::spawn` MUST fail closed: terminate + reap
+        //    the spawned child immediately, log a WARN, and return Err.
+        let private_dir = ws.work_dir.join("private");
+        fs::create_dir_all(&private_dir).unwrap();
+        let blocker_file = private_dir.join("ocr-leases");
+        fs::write(&blocker_file, "blocker-not-a-dir").unwrap();
+
+        let fake_script = ws.repo_root.join("blocked-lease-child.sh");
+        fs::write(
+            &fake_script,
+            "#!/bin/sh\ntrap '' TERM\nwhile true; do sleep 1; done\n",
+        )
+        .unwrap();
+        fs::set_permissions(&fake_script, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mut cmd = Command::new(&fake_script);
+        cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+        let err = match ManagedOcrChild::spawn(&ws, 777, 0, None, cmd) {
+            Ok(_) => panic!("spawn must fail closed when lease file cannot be persisted"),
+            Err(e) => e,
+        };
+        let err_msg = err.to_string();
+        assert!(
+            err_msg.contains("failed persisting OCR child lease"),
+            "unexpected spawn error: {err_msg}"
+        );
+
+        // Extract the exact spawned PID from the error message (`pid=<N>`) and verify it is dead/reaped.
+        let spawned_pid: i64 = err_msg
+            .split("pid=")
+            .nth(1)
+            .and_then(|rest| rest.split(|c: char| !c.is_ascii_digit()).next())
+            .and_then(|digits| digits.parse().ok())
+            .expect("spawn error should include spawned child pid");
+        wait_until_pid_gone(spawned_pid, 0, "fail-closed unleased fake child");
+
+        let swarm_log = fs::read_to_string(&ws.swarm_log_path).unwrap_or_default();
+        assert!(
+            swarm_log.contains("WARN") && swarm_log.contains("Failed persisting OCR child lease"),
+            "failed lease persistence must log a WARN, got log: {swarm_log}"
+        );
     }
 }
