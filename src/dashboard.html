@@ -579,6 +579,7 @@
   .tc.info { background: var(--accent-bg); color: var(--accent); box-shadow: inset 0 0 0 1px var(--accent-line); }
   .tc.hold { background: var(--warn-bg); color: var(--warn); box-shadow: inset 0 0 0 1px var(--warn); }
   .tc-n { max-width: 96px; overflow: hidden; text-overflow: ellipsis; }
+  .tk-row .tc { min-width: 108px; }   /* item #194 and merge #123 take the same room, so every sentence starts on one edge */
   /* The jobs line: the last job events as item tag, job tag pairs, rolling the whole time. No sentences. */
   .jl { display: flex; align-items: center; gap: 10px; min-height: 46px; padding-left: 14px; border-top: 1px solid var(--line); }
   .jl-h { flex: none; font-size: 12px; font-weight: 700; letter-spacing: .07em; text-transform: uppercase; color: var(--tx3); }
