@@ -1987,12 +1987,14 @@ Rules:
 - summary: 1-2 crisp sentences (<= 200 chars) summarizing what the coordinators, active jobs, and GPUs are accomplishing right now in plain English.
 - next: optional concise next milestone or blocker (<= 90 chars)."#;
 
-const SYS_COMPLETION_PROMPT: &str = r#"You write one ticker line for a phone dashboard about one thing that just finished, or one work item that was just created, in a multi-agent engineering swarm.
+const SYS_COMPLETION_PROMPT: &str = r#"You write one ticker line for a phone dashboard about the latest change to one thing (a work item, a merge or a milestone) in a multi-agent engineering swarm.
 Return ONLY valid JSON: {"short_title":"...","summary":"..."}
 Rules:
 - summary: exactly one plain sentence, at most 90 characters, with the outcome in the first few words.
 - If it succeeded: say what it delivers, proves or unblocks. If it failed or was rejected: say what went wrong and what it holds up. If it was stopped or cancelled: say why, when known.
 - If it is a new work item: say what it is for. It has no outcome yet, so do not invent one.
+- If a work item became blocked: say what it is waiting on.
+- If a milestone closed: that is a release. Say what shipped.
 - Do not repeat the kind, the number or the status word; a chip beside the line already shows them. No markdown, no quotes.
 - short_title: 2-4 plain words naming the subject."#;
 
@@ -2392,7 +2394,7 @@ pub fn lookup_or_request_summary(
             None
         }
         "completion" => {
-            // `job:N`, `merge:N` or `item:N` once it has finished, or `new:N` for an item that exists: the line is written once.
+            // `item:N`, `merge:N` or `milestone:N`, and only while it has a row: one line is written per change.
             match crate::completions::lookup(conn, id_clean)? {
                 Some(c) => Some(c.source_hash()),
                 None => {
@@ -2700,7 +2702,7 @@ pub fn collect_all_pending_jobs(
     }
 
     // --- Priority 0: Home ticker lines, only for completions the dashboard asked for (`/api/summary?kind=completion`).
-    // A completion is terminal, so its line is written once. Requests for things no longer finished are dropped.
+    // One line is written per change. Requests for things that no longer have a row are dropped.
     {
         let mut stmt = conn.prepare(
             "SELECT entity_id FROM summary_requests WHERE entity_type = 'completion'
@@ -2722,25 +2724,21 @@ pub fn collect_all_pending_jobs(
                 );
                 continue;
             };
-            let log_tail = c
-                .log_path
-                .as_deref()
-                .filter(|p| !p.is_empty())
-                .and_then(|p| read_tail_lines(ws, Path::new(p), 40, 1500, &scrub));
-            let comments = match c.kind.as_str() {
-                "item" if c.status != "created" => fetch_recent_item_comments(conn, &[c.id], &scrub, &redact)
+            let comments = if crate::completions::wants_comments(&c) {
+                fetch_recent_item_comments(conn, &[c.id], &scrub, &redact)
                     .ok()
                     .and_then(|mut m| m.remove(&c.id))
-                    .unwrap_or_default(),
-                _ => Vec::new(),
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
             };
-            let prompt = crate::completions::prompt(&c, log_tail.as_deref(), &comments, &scrub, &shorten);
+            let prompt = crate::completions::prompt(&c, &comments, &scrub, &shorten);
             maybe_enqueue(
                 0,
                 "completion",
                 key,
                 c.source_hash(),
-                "what finished and how".into(),
+                "its latest change".into(),
                 SYS_COMPLETION_PROMPT,
                 prompt,
                 None,
@@ -4211,21 +4209,19 @@ mod tests {
         assert_eq!(calls_in_last_secs(&conn, 60), 2);
     }
 
-    fn finished_job(conn: &Connection, id: i64, status: &str) {
-        conn.execute(
-            "INSERT INTO jobs (id, name, unit_name, workdir, command, log_path, exit_file, status, exit_code, started_at, finished_at)
-             VALUES (?1, ?2, ?3, ?4, 'true', '', '', ?5, 1, '2026-12-02T01:00:00Z', ?6)",
-            params![id, format!("gate-{id}"), format!("unit-{id}"), format!("/w/{id}"), status,
-                if status == "running" { None } else { Some(format!("2026-12-02T02:{id:02}:00Z")) }],
-        ).unwrap();
+    /// Item `id`, moved to `status` the way `item update --status` does it.
+    fn moved_item(conn: &Connection, id: i64, status: &str, at: &str) {
+        conn.execute("INSERT OR IGNORE INTO items(id,title,created_at,updated_at) VALUES(?1,?2,'2026-11-20T00:00:00Z','2026-11-20T00:00:00Z')", params![id, format!("Item {id}")]).unwrap();
+        conn.execute("UPDATE items SET status=?1 WHERE id=?2", params![status, id]).unwrap();
+        conn.execute("INSERT INTO events(kind,actor,summary,details_json,created_at) VALUES('item.update','agy','Updated item',?1,?2)",
+            params![serde_json::json!({"item_id": id, "status": status}).to_string(), at]).unwrap();
     }
 
     #[test]
     fn ticker_line_is_written_once_on_request_through_the_normal_route_and_limits() {
         let (_tmp, mut ws, conn) = fallback_test_workspace(true, 20);
         ws.config.summarizer.batch_per_tick = 4;
-        finished_job(&conn, 1, "failed");
-        finished_job(&conn, 2, "running");
+        moved_item(&conn, 1, "done", "2026-12-02T02:01:00Z");
 
         // Nothing is generated until the dashboard asks for a row it is showing.
         let mut calls = 0;
@@ -4233,13 +4229,13 @@ mod tests {
             assert_ne!(system, SYS_COMPLETION_PROMPT, "a ticker line was generated without being asked for");
             mock_summary()
         }).unwrap();
-        assert!(get_summary(&conn, "completion", "job:1").unwrap().is_none());
+        assert!(get_summary(&conn, "completion", "item:1").unwrap().is_none());
 
-        assert!(matches!(lookup_or_request_summary(&ws, &conn, "completion", "job:2").unwrap(), SummaryLookupOutcome::NotFound(_)),
-            "a running job has no ticker line");
+        assert!(matches!(lookup_or_request_summary(&ws, &conn, "completion", "job:1").unwrap(), SummaryLookupOutcome::NotFound(_)),
+            "a job has no ticker line of its own");
         assert!(matches!(lookup_or_request_summary(&ws, &conn, "completion", "review:1").unwrap(), SummaryLookupOutcome::NotFound(_)));
-        assert!(matches!(lookup_or_request_summary(&ws, &conn, "completion", "job:1").unwrap(), SummaryLookupOutcome::Pending { .. }));
-        assert!(matches!(lookup_or_request_summary(&ws, &conn, "completion", "job:1").unwrap(), SummaryLookupOutcome::Pending { .. }));
+        assert!(matches!(lookup_or_request_summary(&ws, &conn, "completion", "item:1").unwrap(), SummaryLookupOutcome::Pending { .. }));
+        assert!(matches!(lookup_or_request_summary(&ws, &conn, "completion", "item:1").unwrap(), SummaryLookupOutcome::Pending { .. }));
         let queued: i64 = conn.query_row("SELECT COUNT(*) FROM summary_requests WHERE entity_type='completion'", [], |r| r.get(0)).unwrap();
         assert_eq!(queued, 1, "asking twice queues once");
 
@@ -4248,15 +4244,15 @@ mod tests {
             if system == SYS_COMPLETION_PROMPT {
                 calls += 1;
                 assert_eq!(api_base, "https://primary.example", "the existing summarizer route");
-                assert!(user.contains("Name: gate-1") && user.contains("How it ended: failed"), "{user}");
+                assert!(user.contains("Name: Item 1") && user.contains("How it ended: done"), "{user}");
             }
             mock_summary()
         }).unwrap();
         assert_eq!(calls, 1);
         assert!(calls_in_last_secs(&conn, 60) > before, "the call is charged to the shared per-minute limit");
-        let SummaryLookupOutcome::Ready(line) = lookup_or_request_summary(&ws, &conn, "completion", "job:1").unwrap() else { panic!("not ready") };
+        let SummaryLookupOutcome::Ready(line) = lookup_or_request_summary(&ws, &conn, "completion", "item:1").unwrap() else { panic!("not ready") };
         assert_eq!(line.summary, "Test summary");
-        assert_eq!(crate::completions::lookup(&conn, "job:1").unwrap().unwrap().line.as_deref(), Some("Test summary"));
+        assert_eq!(crate::completions::lookup(&conn, "item:1").unwrap().unwrap().line.as_deref(), Some("Test summary"));
         let queued: i64 = conn.query_row("SELECT COUNT(*) FROM summary_requests WHERE entity_type='completion'", [], |r| r.get(0)).unwrap();
         assert_eq!(queued, 0);
 
@@ -4265,7 +4261,18 @@ mod tests {
             assert_ne!(system, SYS_COMPLETION_PROMPT, "a ticker line was generated twice");
             mock_summary()
         }).unwrap();
-        assert!(matches!(lookup_or_request_summary(&ws, &conn, "completion", "job:1").unwrap(), SummaryLookupOutcome::Ready(_)));
+        assert!(matches!(lookup_or_request_summary(&ws, &conn, "completion", "item:1").unwrap(), SummaryLookupOutcome::Ready(_)));
+
+        // The item changes again (reopened and stuck): the row needs a new sentence, asked for and written once more.
+        moved_item(&conn, 1, "blocked", "2026-12-02T03:30:00Z");
+        assert!(matches!(lookup_or_request_summary(&ws, &conn, "completion", "item:1").unwrap(), SummaryLookupOutcome::Pending { .. }));
+        let mut again = 0;
+        run_summarizer_pass_with(&ws, &conn, false, |_, _, _, _, system, user| {
+            if system == SYS_COMPLETION_PROMPT { again += 1; assert!(user.contains("just became blocked"), "{user}"); }
+            mock_summary()
+        }).unwrap();
+        assert_eq!(again, 1);
+        assert!(matches!(lookup_or_request_summary(&ws, &conn, "completion", "item:1").unwrap(), SummaryLookupOutcome::Ready(_)));
         assert!(!load_summary_map_for_workspace_scoped(&ws, &conn, &SummaryScope { include_globals: true, ..Default::default() })
             .unwrap().contains_key("completion"), "ticker lines travel in `completions`, not in the snapshot's summaries");
     }
@@ -4273,13 +4280,13 @@ mod tests {
     #[test]
     fn ticker_line_request_is_dropped_when_its_completion_is_gone_and_capped_at_eight() {
         let (_tmp, ws, conn) = fallback_test_workspace(true, 20);
-        for id in 1..=10 { finished_job(&conn, id, "succeeded"); }
+        for id in 1..=10 { moved_item(&conn, id, "done", "2026-12-02T02:00:00Z"); }
         for id in 1..=10 {
-            assert!(matches!(lookup_or_request_summary(&ws, &conn, "completion", &format!("job:{id}")).unwrap(), SummaryLookupOutcome::Pending { .. }));
+            assert!(matches!(lookup_or_request_summary(&ws, &conn, "completion", &format!("item:{id}")).unwrap(), SummaryLookupOutcome::Pending { .. }));
         }
         let queued: i64 = conn.query_row("SELECT COUNT(*) FROM summary_requests WHERE entity_type='completion'", [], |r| r.get(0)).unwrap();
         assert_eq!(queued, 8);
-        conn.execute("DELETE FROM jobs", []).unwrap();
+        conn.execute("DELETE FROM items", []).unwrap();
         let pending = collect_all_pending_jobs(&ws, &conn, &BTreeMap::new(), false).unwrap();
         assert!(!pending.iter().any(|j| j.entity_type == "completion"));
         let queued: i64 = conn.query_row("SELECT COUNT(*) FROM summary_requests WHERE entity_type='completion'", [], |r| r.get(0)).unwrap();
@@ -4289,8 +4296,8 @@ mod tests {
     #[test]
     fn ticker_line_is_off_when_the_summarizer_is_off() {
         let (_tmp, ws, conn) = temp_workspace();
-        finished_job(&conn, 1, "succeeded");
-        assert!(matches!(lookup_or_request_summary(&ws, &conn, "completion", "job:1").unwrap(), SummaryLookupOutcome::Disabled { .. }));
+        moved_item(&conn, 1, "done", "2026-12-02T02:00:00Z");
+        assert!(matches!(lookup_or_request_summary(&ws, &conn, "completion", "item:1").unwrap(), SummaryLookupOutcome::Disabled { .. }));
         let queued: i64 = conn.query_row("SELECT COUNT(*) FROM summary_requests", [], |r| r.get(0)).unwrap();
         assert_eq!(queued, 0);
     }
@@ -5349,18 +5356,20 @@ mod tests {
         conn.execute("INSERT INTO item_deps(blocker_id,blocked_id) VALUES(2,1)", []).unwrap();
         conn.execute("INSERT INTO item_comments(item_id,author,body,created_at) VALUES(1,?1,?2,?3)", params![f.add("comment author"), f.at("comment", 240), now]).unwrap();
         conn.execute("UPDATE peers SET active_item_id=3 WHERE id='claude'", []).unwrap();
-        // Home ticker lines: a finished job, a landed merge and a closed item, each asked for by the dashboard.
-        conn.execute("INSERT INTO items(id,title,kind,priority,status,created_at,updated_at) VALUES(4,?1,'bug','p1','in_progress',?2,?2)", params![f.add("ticker job item title"), now]).unwrap();
+        // Home ticker lines, each asked for by the dashboard: a landed merge, a closed item, a new item and a closed milestone.
         conn.execute("INSERT INTO items(id,title,body,kind,priority,status,created_at,updated_at) VALUES(5,?1,?2,'bug','p1','done',?3,?3)",
-            params![f.add("ticker item title"), f.at("ticker item body", 700 - "Kind: bug\nDescription: ".len()), now]).unwrap();
+            params![f.add("ticker item title"), f.at("ticker item body", 700 - "Kind: bug\nPriority: p1\nDescription: ".len()), now]).unwrap();
+        conn.execute("INSERT INTO items(id,title,kind,priority,status,created_at,updated_at) VALUES(6,?1,'bug','p1','review',?2,?2)", params![f.add("ticker merge item title"), now]).unwrap();
+        conn.execute("INSERT INTO items(id,title,body,kind,priority,status,created_at,updated_at) VALUES(7,?1,?2,'bug','p1','open',?3,?3)",
+            params![f.add("ticker new item title"), f.add("ticker new item body"), now]).unwrap();
+        conn.execute("INSERT INTO milestones(id,title,description,status,created_at,updated_at) VALUES(1,?1,?2,'closed',?3,?3)",
+            params![f.add("ticker milestone title"), f.add("ticker milestone description"), now]).unwrap();
+        conn.execute("UPDATE items SET milestone_id=1 WHERE id=5", []).unwrap();
         conn.execute("INSERT INTO item_comments(item_id,author,body,created_at) VALUES(5,?1,?2,?3)", params![f.add("ticker comment author"), f.at("ticker comment", 240), now]).unwrap();
         conn.execute("INSERT INTO events(kind,actor,summary,details_json,created_at) VALUES('item.update','claude','Updated item #5','{\"item_id\":5,\"status\":\"done\"}',?1)", params![now]).unwrap();
-        let ticker_log = log("ticker.log", &f.at("ticker job log", 1500));
-        conn.execute("INSERT INTO jobs(id,name,unit_name,host,peer_id,item_id,workdir,command,log_path,exit_file,status,exit_code,started_at,finished_at) VALUES(5,?1,5,'local','agy',4,'/ticker','true',?2,'','failed',1,?3,?3)",
-            params![f.add("ticker job name"), ticker_log, now]).unwrap();
-        conn.execute("INSERT INTO merges(id,item_id,branch,status,submitted_by,summary,note,created_at,updated_at) VALUES(2,4,?1,'merged','agy',?2,?3,?4,?4)",
+        conn.execute("INSERT INTO merges(id,item_id,branch,status,submitted_by,summary,note,created_at,updated_at) VALUES(2,6,?1,'merged','agy',?2,?3,?4,?4)",
             params![f.add("ticker merge branch"), f.add("ticker merge summary"), f.add("ticker merge note"), now]).unwrap();
-        for key in ["job:5", "merge:2", "item:5", "new:5"] {
+        for key in ["merge:2", "item:5", "item:7", "milestone:1"] {
             assert!(matches!(lookup_or_request_summary(&ws, &conn, "completion", key).unwrap(), SummaryLookupOutcome::Pending { .. }), "{key}");
         }
         for (peer, screen) in [("claude", f.at("screen", 1800)), ("agy", format!("top\n{pane_key}\nSCREENEND"))] {
@@ -5421,7 +5430,8 @@ mod tests {
             "Summarize what coordinator 'TAG000", "Summarize the operator<->TAG000",
             "Summarize review #", "Summarize merge #", "Condense this work item", "Condense this subagent", "Summarize the operator<->claude chat",
             "Summarize this mail thread", "Condense this peer mail", "Summarize this engineering artifact", "Active WIP items",
-            "Write the ticker line for this job", "Write the ticker line for this merge", "Write the ticker line for this item", "Write the ticker line for this new work item"] {
+            "Write the ticker line for this merge", "Write the ticker line for this item that just finished",
+            "Write the ticker line for this new work item", "Write the ticker line for this milestone"] {
             assert!(requests.iter().any(|r| r.contains(start)), "no request: {start}");
         }
         let (mut missing, mut leaked) = (Vec::new(), Vec::new());
