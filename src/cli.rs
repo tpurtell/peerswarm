@@ -1105,7 +1105,8 @@ pub struct ResourceExecArgs {
     /// Optional git SHA recorded on the lease ticket (§9.4)
     #[arg(long)]
     pub sha: Option<String>,
-    /// Optional registered server-lock runner ID (required when server lock enforcement is enabled; Item #111)
+    /// Optional registered server-lock runner ID (Item #111). Enforced server locks are refused
+    /// in v26 until the runner lifecycle is wired, even when this ID is supplied.
     #[arg(long)]
     pub runner: Option<String>,
     /// Optional nice increment applied to child process (e.g. 19 for CPU builds)
