@@ -674,6 +674,42 @@ pub fn open_db(path: &Path) -> Result<Connection> {
              primary_account TEXT,
              updated_at TEXT NOT NULL,
              PRIMARY KEY (peer_id, account_id)
+         );
+         CREATE TABLE IF NOT EXISTS llm_utility_usage (
+             id INTEGER PRIMARY KEY AUTOINCREMENT,
+             source TEXT NOT NULL,
+             area TEXT NOT NULL,
+             sub_kind TEXT NOT NULL DEFAULT '',
+             provider TEXT NOT NULL,
+             model TEXT NOT NULL,
+             via_openrouter INTEGER NOT NULL DEFAULT 0,
+             input_tokens INTEGER NOT NULL DEFAULT 0,
+             cache_read_tokens INTEGER NOT NULL DEFAULT 0,
+             cache_write_tokens INTEGER NOT NULL DEFAULT 0,
+             output_tokens INTEGER NOT NULL DEFAULT 0,
+             cost_usd REAL,
+             ok INTEGER NOT NULL DEFAULT 1,
+             ref_id TEXT NOT NULL DEFAULT '',
+             created_at TEXT NOT NULL
+         );
+         CREATE INDEX IF NOT EXISTS idx_llm_utility_usage_time
+             ON llm_utility_usage(created_at);
+         CREATE INDEX IF NOT EXISTS idx_llm_utility_usage_source_time
+             ON llm_utility_usage(source, created_at);
+         CREATE UNIQUE INDEX IF NOT EXISTS idx_llm_utility_usage_ref
+             ON llm_utility_usage(ref_id) WHERE ref_id != '';
+         CREATE TABLE IF NOT EXISTS openrouter_hourly_snapshots (
+             hour_bucket TEXT PRIMARY KEY,
+             usage_total_usd REAL,
+             usage_daily_usd REAL,
+             byok_total_usd REAL,
+             byok_daily_usd REAL,
+             byok_weekly_usd REAL,
+             byok_monthly_usd REAL,
+             credits_total_usd REAL,
+             credits_used_usd REAL,
+             raw_json TEXT,
+             fetched_at TEXT NOT NULL
          );",
     )?;
     conn.execute(

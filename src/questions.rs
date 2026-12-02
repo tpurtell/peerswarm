@@ -351,7 +351,7 @@ fn answer(
         chat.calls_left -= 1;
         let raw = model(&route, &body, left().min(CALL_TIME));
         let reply: Option<Value> = raw.as_ref().ok().and_then(|r| serde_json::from_str(r).ok());
-        save_usage(ws, conn, spent, reply.as_ref());
+        save_usage(ws, conn, spent, &route, reply.as_ref());
         // A call that failed this close to the end ran out of time.
         let end = if raw.is_ok() { TOTAL_TIME } else { TOTAL_TIME - Duration::from_millis(250) };
         if (clock.elapsed)() > end {
@@ -606,7 +606,13 @@ fn update_usage(conn: &Connection, day: &str, change: impl FnOnce(&mut Day)) -> 
 }
 
 /// Add a reply's usage. Any part that's missing or impossible stays unknown.
-fn save_usage(ws: &Workspace, conn: &Connection, spent: &mut Spent, reply: Option<&Value>) {
+fn save_usage(
+    ws: &Workspace,
+    conn: &Connection,
+    spent: &mut Spent,
+    route: &SummaryRoute<'_>,
+    reply: Option<&Value>,
+) {
     let usage = reply.map(|r| &r["usage"]).unwrap_or(&Value::Null);
     let count = |v: &Value| v.as_i64().filter(|n| (0..=MAX_CALL_TOKENS).contains(n));
     let input = count(&usage["prompt_tokens"]);
@@ -623,6 +629,21 @@ fn save_usage(ws: &Workspace, conn: &Connection, spent: &mut Spent, reply: Optio
     let done = update_usage(conn, &spent.day, |d| d.both(&spent.route, |t| t.add_usage(tokens, cached, cost)));
     if done.is_err() {
         log(ws, "WARN", "Could not save a question's token use");
+    }
+    if let Some(outer) = reply {
+        let u = summarizer::extract_chat_usage_from_value(outer);
+        let _ = summarizer::record_utility_usage(
+            conn,
+            "utility",
+            "questions",
+            "question",
+            route.api_base,
+            route.model,
+            &u,
+            true,
+            None,
+            None,
+        );
     }
 }
 

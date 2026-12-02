@@ -503,11 +503,13 @@ fn collector_loop(
     let usage_retry_backoff = Duration::from_secs(90);
     let standby_startup_grace = Duration::from_secs(60);
     let standby_check_every = Duration::from_secs(300);
+    let or_usage_check_every = Duration::from_secs(300);
 
     let started_at = Instant::now();
     let mut last_gpu = Instant::now() - gpu_every;
     let mut last_gh_watch = Instant::now() - gh_watch_every;
     let mut last_standby_check = Instant::now() - standby_check_every;
+    let mut last_or_usage_check = Instant::now() - or_usage_check_every;
     let mut usage_retry_after: std::collections::HashMap<String, Instant> = std::collections::HashMap::new();
     let mut usage_waiting_idle: std::collections::HashMap<String, bool> = std::collections::HashMap::new();
     let mut last_mirrored_event_id: i64 = db::open_workspace_db(&ws)
@@ -645,6 +647,14 @@ fn collector_loop(
                             &format!("Standby probe sweep failed: {err}"),
                         );
                     }
+                }
+            }
+
+            if last_or_usage_check.elapsed() >= or_usage_check_every {
+                last_or_usage_check = Instant::now();
+                let _ = usage::sync_ocr_openrouter_usage(&ws, &conn);
+                if opts.enable_usage_probe {
+                    let _ = usage::poll_openrouter_hourly_snapshot(&ws, &conn, false);
                 }
             }
 
@@ -3090,7 +3100,16 @@ fn handle_operator_post(
             let Some(peer_id) = v.get("peer_id").and_then(|x| x.as_str()) else {
                 return write_json_error(stream, 400, "missing or invalid peer_id");
             };
-            let (status, reason, payload) = match usage::refresh_peer_budget(ws, &conn, peer_id) {
+            let account_id_opt = v
+                .get("account_id")
+                .and_then(|x| x.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let refresh_res = match account_id_opt {
+                Some(acc_id) => usage::refresh_standby_account_budget(ws, &conn, peer_id, acc_id),
+                None => usage::refresh_peer_budget(ws, &conn, peer_id),
+            };
+            let (status, reason, payload) = match refresh_res {
                 Ok(Refreshed { account_id, observed_at, reading, exhausted }) => {
                     version.fetch_add(1, Ordering::Relaxed);
                     (200, "OK", serde_json::json!({

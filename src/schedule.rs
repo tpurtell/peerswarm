@@ -1182,7 +1182,7 @@ pub fn build_scheduling_poke_plan_at(
                  AND NOT EXISTS (
                      SELECT 1 FROM item_deps d
                      JOIN items b ON b.id = d.blocker_id
-                     WHERE d.blocked_id = i.id AND b.status != 'done'
+                     WHERE d.blocked_id = i.id AND b.status NOT IN ('done', 'cancelled')
                  )
                ORDER BY i.id ASC";
 
@@ -1319,7 +1319,7 @@ pub fn build_scheduling_poke_plan_at(
     for (id, priority, owner_peer, title, milestone_id) in blocked_rows {
         let mut dstmt = conn.prepare(
             "SELECT b.id FROM item_deps d JOIN items b ON b.id = d.blocker_id
-             WHERE d.blocked_id = ?1 AND b.status != 'done' ORDER BY b.id ASC",
+             WHERE d.blocked_id = ?1 AND b.status NOT IN ('done', 'cancelled') ORDER BY b.id ASC",
         )?;
         let open_sql_deps: Vec<i64> = dstmt
             .query_map(params![id], |r| r.get(0))?
@@ -1947,6 +1947,703 @@ pub fn evaluate_pacing_poke_at(
     }
 }
 
+// ---------------------------------------------------------------------------
+// Item Completion Follow-ups, Donor-Skip Pacing Reassignment & DeepSeek Filter
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Serialize)]
+pub struct FollowupItemHint {
+    pub id: i64,
+    pub status: String,
+    pub priority: String,
+    pub kind: String,
+    pub owner_peer: Option<String>,
+    pub recommended_peer: Option<String>,
+    pub reassigned_from_donor: Option<String>,
+    pub gpu_affinity: bool,
+    pub reason: String,
+    pub title: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct FollowupMailSent {
+    pub mail_id: i64,
+    pub to_peer: String,
+    pub subject: String,
+    pub item_ids: Vec<i64>,
+    pub via_deepseek: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Default)]
+pub struct ItemCompletionFollowupReport {
+    pub closed_item_id: i64,
+    pub closed_status: String,
+    pub newly_unblocked: Vec<FollowupItemHint>,
+    pub partially_unblocked: Vec<FollowupItemHint>,
+    pub parent_ready: Option<FollowupItemHint>,
+    pub prose_hints: Vec<FollowupItemHint>,
+    pub mails_sent: Vec<FollowupMailSent>,
+    pub used_deepseek: bool,
+}
+
+fn best_non_donor_pacing_peer(
+    plan: &SchedulingPokePlan,
+    pin: Option<&str>,
+    exclude_peer: Option<&str>,
+) -> Option<String> {
+    let mut eligible: Vec<&PeerPacingSnapshot> = plan
+        .peers
+        .iter()
+        .filter(|p| matches!(p.role.as_str(), "surplus" | "balanced"))
+        .filter(|p| exclude_peer.map(|ex| p.peer_id != ex).unwrap_or(true))
+        .filter(|p| {
+            pin.map(|target| item_matches_peer_pin(target, &p.peer_id, &p.vendor))
+                .unwrap_or(true)
+        })
+        .collect();
+    eligible.sort_by(|a, b| {
+        let a_surplus = a.role == "surplus";
+        let b_surplus = b.role == "surplus";
+        let a_busy = !matches!(a.status.as_str(), "idle" | "waiting");
+        let b_busy = !matches!(b.status.as_str(), "idle" | "waiting");
+        b_surplus
+            .cmp(&a_surplus)
+            .then_with(|| a_busy.cmp(&b_busy))
+            .then_with(|| {
+                b.surplus_score
+                    .partial_cmp(&a.surplus_score)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            })
+            .then_with(|| a.live_exec.cmp(&b.live_exec))
+            .then_with(|| a.peer_id.cmp(&b.peer_id))
+    });
+    eligible.first().map(|p| p.peer_id.clone())
+}
+
+/// Choose the pacing-aware recipient peer for a follow-up item:
+/// - Keep an eligible non-donor owner as-is.
+/// - If owned by a DONOR (or ineligible) and NOT pinned exclusively to them, skip the donor and
+///   reassign according to pacing (`surplus` -> `balanced`), never blindly overloading `master`.
+/// - If unowned, pick the best pacing peer (`surplus` -> `balanced`).
+fn pick_pacing_target_for_item(
+    plan: &SchedulingPokePlan,
+    owner_peer: Option<&str>,
+    labels: &str,
+) -> (Option<String>, Option<String>) {
+    let pin = item_pinned_target(labels);
+    if let Some(owner) = owner_peer {
+        if let Some(snap) = plan.peers.iter().find(|p| p.peer_id == owner) {
+            if matches!(snap.role.as_str(), "surplus" | "balanced") {
+                return (Some(owner.to_string()), None);
+            }
+            // Owner is DONOR or ineligible -> skip donor; reassign by pacing if another non-donor
+            // matches any vendor pin (never overload master or wake a donor).
+            let alt = best_non_donor_pacing_peer(plan, pin.as_deref(), Some(owner));
+            return match alt {
+                Some(new_peer) => (Some(new_peer), Some(owner.to_string())),
+                None => (None, None),
+            };
+        }
+    }
+    (best_non_donor_pacing_peer(plan, pin.as_deref(), None), None)
+}
+
+fn text_mentions_item_wait(text: &str, closed_id: i64) -> bool {
+    let needle = format!("#{closed_id}");
+    let mut found_exact = false;
+    for (idx, _) in text.match_indices(&needle) {
+        let after = &text[idx + needle.len()..];
+        let next_digit = after.chars().next().is_some_and(|c| c.is_ascii_digit());
+        if !next_digit {
+            found_exact = true;
+            break;
+        }
+    }
+    if !found_exact {
+        return false;
+    }
+    let lower = text.to_ascii_lowercase();
+    [
+        "block", "wait", "await", "pending", "after", "hold", "freeze", "unblock", "depend",
+        "pause", "once", "post-",
+    ]
+    .iter()
+    .any(|kw| lower.contains(kw))
+}
+
+/// Evaluate SQL dependencies, parent rollups, and prose-linked follow-ups when `closed_item_id`
+/// transitions to `done` or `cancelled`.
+///
+/// - Applies donor-skip pacing reassignment for non-executing newly unblocked items.
+/// - Optionally asks the shared DeepSeek utility engine (`area = "followups"`) to decide whether
+///   any real direct wake-up message should be sent (preferring none!).
+/// - Falls back deterministically to SQL-verified newly-unblocked auto-mail when DeepSeek is
+///   unavailable/disabled (never auto-mailing prose-only hints without DeepSeek, and never waking
+///   DONOR peers or the `actor` who just closed the item).
+pub fn handle_item_completion_followups(
+    ws: &Workspace,
+    conn: &Connection,
+    closed_item_id: i64,
+    actor: &str,
+    use_llm: bool,
+) -> Result<ItemCompletionFollowupReport> {
+    let closed = crate::pm::get_item(conn, closed_item_id)?;
+    let mut report = ItemCompletionFollowupReport {
+        closed_item_id,
+        closed_status: closed.status.clone(),
+        ..Default::default()
+    };
+    if !matches!(closed.status.as_str(), "done" | "cancelled") {
+        return Ok(report);
+    }
+
+    let now = Utc::now();
+    let plan = build_scheduling_poke_plan_at(ws, conn, SchedulingPokeKind::PacingSurplus, now, None)?;
+    let mut dep_ids_seen: std::collections::HashSet<i64> = std::collections::HashSet::new();
+    let mut item_comments_map: std::collections::HashMap<i64, String> = std::collections::HashMap::new();
+
+    let load_latest_cmt = |iid: i64, fallback_body: &str| -> String {
+        conn.query_row(
+            "SELECT author, body FROM item_comments WHERE item_id = ?1 ORDER BY id DESC LIMIT 1",
+            params![iid],
+            |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+        )
+        .optional()
+        .ok()
+        .flatten()
+        .map(|(a, b)| format!("{a}: {}", compact_snippet(ws, &b, 200)))
+        .unwrap_or_else(|| compact_snippet(ws, fallback_body, 160))
+    };
+
+    // 1. SQL `item_deps` dependents of `closed_item_id`.
+    let mut dstmt = conn.prepare(
+        "SELECT i.id, i.status, i.priority, i.kind, i.owner_peer, i.labels, i.title, i.body
+         FROM item_deps d
+         JOIN items i ON i.id = d.blocked_id
+         WHERE d.blocker_id = ?1
+           AND i.status NOT IN ('done', 'cancelled')
+         ORDER BY i.id ASC",
+    )?;
+    let dep_rows = dstmt
+        .query_map(params![closed_item_id], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, Option<String>>(4)?,
+                r.get::<_, String>(5)?,
+                r.get::<_, String>(6)?,
+                r.get::<_, String>(7)?,
+            ))
+        })?
+        .filter_map(|r| r.ok())
+        .collect::<Vec<_>>();
+
+    for (id, status, priority, kind, owner_peer, labels, title, body) in dep_rows {
+        dep_ids_seen.insert(id);
+        if item_is_held(&labels) {
+            continue;
+        }
+        let mut rstmt = conn.prepare(
+            "SELECT b.id FROM item_deps d JOIN items b ON b.id = d.blocker_id
+             WHERE d.blocked_id = ?1 AND b.status NOT IN ('done', 'cancelled') ORDER BY b.id ASC",
+        )?;
+        let remaining: Vec<i64> = rstmt
+            .query_map(params![id], |r| r.get(0))?
+            .filter_map(|r| r.ok())
+            .collect();
+        let gpu_affinity = item_has_gpu_affinity(&kind, &labels);
+        item_comments_map.insert(id, load_latest_cmt(id, &body));
+
+        if remaining.is_empty() {
+            let (rec_peer, reassigned_from) =
+                pick_pacing_target_for_item(&plan, owner_peer.as_deref(), &labels);
+            let mut effective_owner = owner_peer.clone();
+            let mut did_reassign: Option<String> = None;
+            // Apply pacing reassignment automatically for non-executing items (`open` / `blocked`)
+            // when the previous owner is a DONOR (or ineligible) and a non-donor peer is available.
+            if let (Some(ref new_p), Some(ref old_p)) = (&rec_peer, &reassigned_from) {
+                if matches!(status.as_str(), "open" | "blocked") {
+                    let now_s = now.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+                    if conn
+                        .execute(
+                            "UPDATE items SET owner_peer = ?1, updated_at = ?2 WHERE id = ?3 AND status IN ('open', 'blocked')",
+                            params![new_p, now_s, id],
+                        )
+                        .is_ok()
+                    {
+                        let _ = crate::pm::add_comment(
+                            conn,
+                            id,
+                            "system",
+                            &format!(
+                                "Auto-reassigned from donor '{old_p}' to '{new_p}' by pacing after #{closed_item_id} became {}.",
+                                closed.status
+                            ),
+                        );
+                        effective_owner = Some(new_p.clone());
+                        did_reassign = Some(old_p.clone());
+                    }
+                }
+            }
+            let reason = if status == "blocked" {
+                "all SQL blockers resolved (still marked blocked — review & move to open/claim)"
+                    .to_string()
+            } else if let Some(ref old_p) = did_reassign {
+                format!("all SQL blockers resolved (reassigned from donor '{old_p}' by pacing)")
+            } else {
+                "all SQL blockers resolved — ready to schedule".to_string()
+            };
+            report.newly_unblocked.push(FollowupItemHint {
+                id,
+                status,
+                priority,
+                kind,
+                owner_peer: effective_owner,
+                recommended_peer: rec_peer,
+                reassigned_from_donor: did_reassign,
+                gpu_affinity,
+                reason,
+                title: compact_snippet(ws, &title, 90),
+            });
+        } else {
+            report.partially_unblocked.push(FollowupItemHint {
+                id,
+                status,
+                priority,
+                kind,
+                owner_peer,
+                recommended_peer: None,
+                reassigned_from_donor: None,
+                gpu_affinity,
+                reason: format!("still waiting on SQL blockers {remaining:?}"),
+                title: compact_snippet(ws, &title, 90),
+            });
+        }
+    }
+
+    // 2. Parent rollup readiness check (`parent_id`).
+    if let Some(pid) = closed.parent_id {
+        if let Ok(parent) = crate::pm::get_item(conn, pid) {
+            if !matches!(parent.status.as_str(), "done" | "cancelled") && !item_is_held(&parent.labels) {
+                let open_kids: i64 = conn
+                    .query_row(
+                        "SELECT COUNT(*) FROM items WHERE parent_id = ?1 AND status NOT IN ('done', 'cancelled')",
+                        params![pid],
+                        |r| r.get(0),
+                    )
+                    .unwrap_or(1);
+                if open_kids == 0 {
+                    let (rec_peer, reassigned_from) =
+                        pick_pacing_target_for_item(&plan, parent.owner_peer.as_deref(), &parent.labels);
+                    item_comments_map.insert(pid, load_latest_cmt(pid, &parent.body));
+                    report.parent_ready = Some(FollowupItemHint {
+                        id: pid,
+                        status: parent.status,
+                        priority: parent.priority,
+                        kind: parent.kind.clone(),
+                        owner_peer: parent.owner_peer,
+                        recommended_peer: rec_peer,
+                        reassigned_from_donor: reassigned_from,
+                        gpu_affinity: item_has_gpu_affinity(&parent.kind, &parent.labels),
+                        reason: "all child items are done/cancelled — ready to verify & close".to_string(),
+                        title: compact_snippet(ws, &parent.title, 90),
+                    });
+                }
+            }
+        }
+    }
+
+    // 3. Prose-linked follow-up scan (latest comment mentions `#{closed_item_id}` with wait/block cues).
+    let like_pat = format!("%#{closed_item_id}%");
+    let mut pstmt = conn.prepare(
+        "SELECT i.id, i.status, i.priority, i.kind, i.owner_peer, i.labels, i.title, c.author, c.body
+         FROM items i
+         JOIN item_comments c ON c.id = (
+             SELECT id FROM item_comments WHERE item_id = i.id ORDER BY id DESC LIMIT 1
+         )
+         WHERE i.id != ?1
+           AND i.status NOT IN ('done', 'cancelled')
+           AND c.body LIKE ?2
+         ORDER BY i.id ASC
+         LIMIT 12",
+    )?;
+    let prose_rows = pstmt
+        .query_map(params![closed_item_id, like_pat], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, Option<String>>(4)?,
+                r.get::<_, String>(5)?,
+                r.get::<_, String>(6)?,
+                r.get::<_, String>(7)?,
+                r.get::<_, String>(8)?,
+            ))
+        })?
+        .filter_map(|r| r.ok())
+        .collect::<Vec<_>>();
+
+    for (id, status, priority, kind, owner_peer, labels, title, cauthor, cbody) in prose_rows {
+        if dep_ids_seen.contains(&id)
+            || report.parent_ready.as_ref().is_some_and(|p| p.id == id)
+            || item_is_held(&labels)
+            || !text_mentions_item_wait(&cbody, closed_item_id)
+        {
+            continue;
+        }
+        let (rec_peer, reassigned_from) =
+            pick_pacing_target_for_item(&plan, owner_peer.as_deref(), &labels);
+        item_comments_map.insert(id, format!("{cauthor}: {}", compact_snippet(ws, &cbody, 200)));
+        report.prose_hints.push(FollowupItemHint {
+            id,
+            status,
+            priority,
+            kind: kind.clone(),
+            owner_peer,
+            recommended_peer: rec_peer,
+            reassigned_from_donor: reassigned_from,
+            gpu_affinity: item_has_gpu_affinity(&kind, &labels),
+            reason: format!("latest comment mentions #{closed_item_id} with a wait/block cue"),
+            title: compact_snippet(ws, &title, 90),
+        });
+    }
+
+    // Collect candidate item IDs and allowed non-donor recipients (excluding `actor`).
+    let mut allowed_ids: std::collections::HashSet<i64> = std::collections::HashSet::new();
+    for h in &report.newly_unblocked {
+        allowed_ids.insert(h.id);
+    }
+    if let Some(ref p) = report.parent_ready {
+        allowed_ids.insert(p.id);
+    }
+    for h in &report.prose_hints {
+        allowed_ids.insert(h.id);
+    }
+    if allowed_ids.is_empty() {
+        return Ok(report);
+    }
+
+    let eligible_peers: std::collections::HashSet<String> = plan
+        .peers
+        .iter()
+        .filter(|p| matches!(p.role.as_str(), "surplus" | "balanced") && p.peer_id != actor)
+        .map(|p| p.peer_id.clone())
+        .collect();
+
+    if eligible_peers.is_empty() {
+        return Ok(report);
+    }
+
+    // 4. Ask shared DeepSeek utility engine to decide which real direct message(s), if any,
+    //    should be sent (explicitly preferring NONE to avoid spam).
+    let mut llm_decided = false;
+    if use_llm && ws.config.summarizer.enabled {
+        let closed_cmt = load_latest_cmt(closed_item_id, &closed.body);
+        let mut user_prompt = format!(
+            "Closed item: #{closed_item_id} [{}|owner={}] {}\nLatest note: {}\nActor who just closed it (do NOT message this peer): {}\n\n",
+            closed.status,
+            closed.owner_peer.as_deref().unwrap_or("-"),
+            compact_snippet(ws, &closed.title, 100),
+            closed_cmt,
+            actor
+        );
+        user_prompt.push_str("Eligible non-donor recipient peers (ONLY message peers in this list; donors and actor are excluded):\n");
+        for p in &plan.peers {
+            if eligible_peers.contains(&p.peer_id) {
+                user_prompt.push_str(&format!(
+                    "- {} [{}|{}|weekly={}|exec={}|subs={}|jobs={}]\n",
+                    p.peer_id,
+                    p.role.to_ascii_uppercase(),
+                    p.status,
+                    p.weekly_remaining_pct
+                        .map(|v| format!("{v:.0}%"))
+                        .unwrap_or_else(|| "-".to_string()),
+                    p.live_exec,
+                    p.running_subagents,
+                    p.running_jobs
+                ));
+            }
+        }
+        let mut append_section = |heading: &str, list: &[FollowupItemHint]| {
+            if list.is_empty() {
+                return;
+            }
+            user_prompt.push_str(&format!("\n{heading}:\n"));
+            for h in list {
+                let cmt = item_comments_map
+                    .get(&h.id)
+                    .map(String::as_str)
+                    .unwrap_or("");
+                user_prompt.push_str(&format!(
+                    "- #{} [{}|{}|{}|owner={}|suggested_target={}{}{}]: {}\n  reason: {}\n  latest: {}\n",
+                    h.id,
+                    h.status,
+                    h.priority,
+                    h.kind,
+                    h.owner_peer.as_deref().unwrap_or("-"),
+                    h.recommended_peer.as_deref().unwrap_or("skip"),
+                    if h.gpu_affinity { "|GPU" } else { "" },
+                    h.reassigned_from_donor
+                        .as_deref()
+                        .map(|d| format!("|reassigned_from_donor:{d}"))
+                        .unwrap_or_default(),
+                    h.title,
+                    h.reason,
+                    cmt
+                ));
+            }
+        };
+        append_section("SQL Newly Unblocked Items (0 remaining SQL blockers)", &report.newly_unblocked);
+        if let Some(ref p) = report.parent_ready {
+            append_section("Parent Rollup Ready (all children done)", std::slice::from_ref(p));
+        }
+        append_section("Prose-Mentioned Wait Candidates (verify if wait actually cleared)", &report.prose_hints);
+
+        let sys_prompt = "You are PeerSwarm's internal dependency follow-up dispatcher. \
+Given one item that just closed and candidate related items from SQL, decide for each eligible non-donor peer whether a real, actionable direct wake-up message should be sent NOW. \
+Sending NO messages ({\"messages\": []}) is STRONGLY preferred unless a specific peer genuinely needs to unblock, claim, or resume concrete work right now because the closed item cleared their blocker. \
+Never message a donor peer, never message the closing actor, never message on soft-held/already-in-progress/already-handled items, and emit at most ONE concise message per recipient peer. \
+Reply ONLY with JSON: {\"messages\": [{\"to_peer\": \"codex\", \"item_ids\": [26], \"subject\": \"short subject\", \"body\": \"1-2 crisp sentences with concrete next step\"}]}.";
+
+        if let Ok(parsed) = crate::summarizer::call_utility_json_with_fallback(
+            ws,
+            conn,
+            "followups",
+            "followup",
+            sys_prompt,
+            &user_prompt,
+            520,
+            12,
+        ) {
+            llm_decided = true;
+            report.used_deepseek = true;
+            let mut sent_peers: std::collections::HashSet<String> = std::collections::HashSet::new();
+            if let Some(msgs) = parsed.get("messages").and_then(|m| m.as_array()) {
+                for m in msgs {
+                    let Some(to_peer) = m.get("to_peer").and_then(|x| x.as_str()).map(str::trim) else {
+                        continue;
+                    };
+                    if !eligible_peers.contains(to_peer) || !sent_peers.insert(to_peer.to_string()) {
+                        continue;
+                    }
+                    let item_ids: Vec<i64> = m
+                        .get("item_ids")
+                        .and_then(|x| x.as_array())
+                        .map(|arr| {
+                            arr.iter()
+                                .filter_map(|v| v.as_i64())
+                                .filter(|id| allowed_ids.contains(id))
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    if item_ids.is_empty() {
+                        continue;
+                    }
+                    let subject = m
+                        .get("subject")
+                        .and_then(|x| x.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(|s| s.chars().take(120).collect::<String>())
+                        .unwrap_or_else(|| format!("Unblocked by #{closed_item_id}: {}", item_ids.iter().map(|i| format!("#{i}")).collect::<Vec<_>>().join(", ")));
+                    let body = m
+                        .get("body")
+                        .and_then(|x| x.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(|s| s.chars().take(1200).collect::<String>());
+                    let Some(body) = body else {
+                        continue;
+                    };
+                    if let Ok(sent) = mail::send_mail(
+                        ws,
+                        conn,
+                        SendMailInput {
+                            from_peer: "operator",
+                            to_target: to_peer,
+                            kind: "assign",
+                            priority: "normal",
+                            subject: &subject,
+                            body: &body,
+                            item_id: item_ids.first().copied(),
+                            tier_hint: None,
+                            thread_id: None,
+                            artifact_path: None,
+                            allow_nudge: true,
+                        },
+                    ) {
+                        let mail_id = sent.messages.first().map(|x| x.id).unwrap_or(0);
+                        report.mails_sent.push(FollowupMailSent {
+                            mail_id,
+                            to_peer: to_peer.to_string(),
+                            subject,
+                            item_ids,
+                            via_deepseek: true,
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    // 5. Deterministic fallback (only SQL-verified `newly_unblocked` items; never prose-only).
+    if !llm_decided && !report.newly_unblocked.is_empty() {
+        let mut by_peer: std::collections::BTreeMap<String, Vec<&FollowupItemHint>> =
+            std::collections::BTreeMap::new();
+        for h in &report.newly_unblocked {
+            if let Some(ref target) = h.recommended_peer {
+                if eligible_peers.contains(target) {
+                    by_peer.entry(target.clone()).or_default().push(h);
+                }
+            }
+        }
+        for (to_peer, items) in by_peer {
+            let item_ids: Vec<i64> = items.iter().map(|h| h.id).collect();
+            let id_list = item_ids
+                .iter()
+                .map(|i| format!("#{i}"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let subject = format!("Unblocked by #{closed_item_id}: {id_list}");
+            let mut body = format!(
+                "Item #{closed_item_id} ({}) just completed, clearing all SQL blockers on:\n",
+                closed.status
+            );
+            for h in &items {
+                let re_note = h
+                    .reassigned_from_donor
+                    .as_deref()
+                    .map(|d| format!(" [reassigned from donor {d} by pacing]"))
+                    .unwrap_or_default();
+                let gpu_note = if h.gpu_affinity { " [GPU]" } else { "" };
+                body.push_str(&format!(
+                    "- #{} [{}|{}]{}{}: {} ({})\n",
+                    h.id, h.status, h.priority, gpu_note, re_note, h.title, h.reason
+                ));
+            }
+            body.push_str("\nSpawn a parallel worker subagent / launch job if ready, or tag `--labels hold` if parked.");
+            if let Ok(sent) = mail::send_mail(
+                ws,
+                conn,
+                SendMailInput {
+                    from_peer: "operator",
+                    to_target: &to_peer,
+                    kind: "assign",
+                    priority: "normal",
+                    subject: &subject,
+                    body: &body,
+                    item_id: item_ids.first().copied(),
+                    tier_hint: None,
+                    thread_id: None,
+                    artifact_path: None,
+                    allow_nudge: true,
+                },
+            ) {
+                let mail_id = sent.messages.first().map(|x| x.id).unwrap_or(0);
+                report.mails_sent.push(FollowupMailSent {
+                    mail_id,
+                    to_peer,
+                    subject,
+                    item_ids,
+                    via_deepseek: false,
+                });
+            }
+        }
+    }
+
+    let _ = log_event(
+        conn,
+        "item.followups",
+        actor,
+        &format!(
+            "Item #{closed_item_id} ({}): {} unblocked, {} prose hints, {} follow-up mail(s)",
+            closed.status,
+            report.newly_unblocked.len(),
+            report.prose_hints.len(),
+            report.mails_sent.len()
+        ),
+        serde_json::to_value(&report).ok().as_ref(),
+    );
+
+    Ok(report)
+}
+
+/// Format concise CLI follow-up lines for stdout on `item update --status done|cancelled` or `merge`.
+pub fn format_followup_cli_lines(report: &ItemCompletionFollowupReport) -> Vec<String> {
+    let mut lines = Vec::new();
+    if report.newly_unblocked.is_empty()
+        && report.partially_unblocked.is_empty()
+        && report.parent_ready.is_none()
+        && report.prose_hints.is_empty()
+        && report.mails_sent.is_empty()
+    {
+        return lines;
+    }
+    lines.push(format!("Follow-ups unlocked by #{}:", report.closed_item_id));
+    for h in &report.newly_unblocked {
+        let gpu = if h.gpu_affinity { " [GPU]" } else { "" };
+        let re = h
+            .reassigned_from_donor
+            .as_deref()
+            .map(|d| format!(" (reassigned from donor {d} -> {})", h.recommended_peer.as_deref().unwrap_or("-")))
+            .unwrap_or_default();
+        lines.push(format!(
+            "  [UNBLOCKED] #{} [{}|{}|owner={}]{}{}: {} — {}",
+            h.id,
+            h.status,
+            h.priority,
+            h.owner_peer.as_deref().unwrap_or("-"),
+            gpu,
+            re,
+            h.title,
+            h.reason
+        ));
+    }
+    if let Some(ref p) = report.parent_ready {
+        lines.push(format!(
+            "  [PARENT READY] #{} [{}|owner={}]: {} — {}",
+            p.id,
+            p.status,
+            p.owner_peer.as_deref().unwrap_or("-"),
+            p.title,
+            p.reason
+        ));
+    }
+    for h in &report.partially_unblocked {
+        lines.push(format!(
+            "  [PARTIAL] #{} [{}|owner={}]: {} — {}",
+            h.id,
+            h.status,
+            h.owner_peer.as_deref().unwrap_or("-"),
+            h.title,
+            h.reason
+        ));
+    }
+    for h in &report.prose_hints {
+        lines.push(format!(
+            "  [PROSE HINT] #{} [{}|owner={}]: {} — {}",
+            h.id,
+            h.status,
+            h.owner_peer.as_deref().unwrap_or("-"),
+            h.title,
+            h.reason
+        ));
+    }
+    for m in &report.mails_sent {
+        lines.push(format!(
+            "  [AUTO-MAIL #{}] -> {} ({}): {}",
+            m.mail_id,
+            m.to_peer,
+            if m.via_deepseek { "DeepSeek" } else { "SQL" },
+            m.subject
+        ));
+    }
+    lines
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2319,5 +3016,124 @@ model = "gpt-6.2-sol"
         assert!(!cand_ids.contains(&open_v7_id));
         assert!(gpu_plan.body.contains("ms:v8 (active)"));
         assert!(gpu_plan.body.contains("ms:backlog (other)"));
+    }
+
+    #[test]
+    fn item_completion_followups_skip_donor_reassign_by_pacing_handle_cancelled_and_prose() {
+        let tmp = tempfile::tempdir().unwrap();
+        let toml = r#"[project]
+name = "test"
+state_dir = "peerswarm.state"
+master = "agy"
+
+[peers.agy]
+cli = "agy"
+vendor = "google"
+model = "gemini-4-neon-high"
+
+[peers.claude]
+cli = "claude"
+vendor = "anthropic"
+model = "opus"
+
+[peers.codex]
+cli = "codex"
+vendor = "openai"
+model = "gpt-6.2-sol"
+"#;
+        std::fs::write(tmp.path().join("peerswarm.toml"), toml).unwrap();
+        let ws = Workspace::load_from_root(tmp.path().to_path_buf()).unwrap();
+        std::fs::create_dir_all(&ws.work_dir).unwrap();
+        let conn = crate::db::open_workspace_db(&ws).unwrap();
+
+        let now = Utc::now();
+        let now_s = now.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let reset = (now + chrono::Duration::hours(120))
+            .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        // Codex: 96% left -> SURPLUS (and NOT master!)
+        conn.execute(
+            "UPDATE accounts SET weekly_remaining_pct = 96.0, five_hour_remaining_pct = 100.0, weekly_resets_at = ?1, last_checked_at = ?2 WHERE peer_id = 'codex' AND account_id = 'default'",
+            params![reset, now_s],
+        ).unwrap();
+        // Claude: 3% left -> DONOR!
+        conn.execute(
+            "UPDATE accounts SET weekly_remaining_pct = 3.0, five_hour_remaining_pct = 80.0, weekly_resets_at = ?1, last_checked_at = ?2 WHERE peer_id = 'claude' AND account_id = 'default'",
+            params![reset, now_s],
+        ).unwrap();
+        // Agy (master): 70% left -> balanced/lower surplus than codex
+        conn.execute(
+            "UPDATE accounts SET weekly_remaining_pct = 70.0, five_hour_remaining_pct = 90.0, weekly_resets_at = ?1, last_checked_at = ?2 WHERE peer_id = 'agy' AND account_id = 'default'",
+            params![reset, now_s],
+        ).unwrap();
+        for peer in ["agy", "claude", "codex"] {
+            conn.execute(
+                "UPDATE peers SET status = 'idle', desired_state = 'running', schedule_state = 'active', last_seen_at = ?2 WHERE id = ?1",
+                params![peer, now_s],
+            ).unwrap();
+        }
+
+        // Parent umbrella + two blockers (one cancelled, one just done!)
+        conn.execute(
+            "INSERT INTO items (title, kind, status, priority, tier, owner_peer, created_at, updated_at) VALUES ('Umbrella', 'feature', 'blocked', 'p1', 'standard', 'agy', ?1, ?1)",
+            params![now_s],
+        ).unwrap();
+        let parent_id = conn.last_insert_rowid();
+        conn.execute(
+            "INSERT INTO items (title, kind, status, priority, tier, parent_id, owner_peer, created_at, updated_at) VALUES ('Cancelled dep', 'task', 'cancelled', 'p2', 'standard', ?1, 'agy', ?2, ?2)",
+            params![parent_id, now_s],
+        ).unwrap();
+        let cancelled_id = conn.last_insert_rowid();
+        conn.execute(
+            "INSERT INTO items (title, kind, status, priority, tier, parent_id, owner_peer, created_at, updated_at) VALUES ('Blocker just merged', 'feature', 'done', 'p1', 'standard', ?1, 'agy', ?2, ?2)",
+            params![parent_id, now_s],
+        ).unwrap();
+        let closed_id = conn.last_insert_rowid();
+
+        // 1. Unpinned dependent owned by DONOR claude (blocked by both `closed_id` and `cancelled_id`):
+        //    must be unblocked (cancelled doesn't block!), donor-skipped, auto-reassigned to SURPLUS codex (NOT master agy!), and emailed to codex!
+        conn.execute(
+            "INSERT INTO items (title, kind, status, priority, tier, owner_peer, labels, created_at, updated_at) VALUES ('Follow-up GPU kernel', 'perf', 'open', 'p1', 'standard', 'claude', 'gpu', ?1, ?1)",
+            params![now_s],
+        ).unwrap();
+        let unpinned_dep = conn.last_insert_rowid();
+        conn.execute("INSERT INTO item_deps (blocker_id, blocked_id) VALUES (?1, ?2), (?3, ?2)", params![closed_id, unpinned_dep, cancelled_id]).unwrap();
+
+        // 2. Pinned dependent owned by DONOR claude (`pin:claude`): must NOT be reassigned and must NOT email donor claude!
+        conn.execute(
+            "INSERT INTO items (title, kind, status, priority, tier, owner_peer, labels, created_at, updated_at) VALUES ('Fable UX tweak', 'feature', 'open', 'p2', 'premium', 'claude', 'pin:claude', ?1, ?1)",
+            params![now_s],
+        ).unwrap();
+        let pinned_dep = conn.last_insert_rowid();
+        conn.execute("INSERT INTO item_deps (blocker_id, blocked_id) VALUES (?1, ?2)", params![closed_id, pinned_dep]).unwrap();
+
+        // 3. Prose-linked item mentioning `#{closed_id}` with wait cue (no SQL dep)
+        conn.execute(
+            "INSERT INTO items (title, kind, status, priority, tier, owner_peer, created_at, updated_at) VALUES ('Informal wait item', 'bug', 'open', 'p2', 'standard', 'codex', ?1, ?1)",
+            params![now_s],
+        ).unwrap();
+        let prose_id = conn.last_insert_rowid();
+        crate::pm::add_comment(&conn, prose_id, "codex", &format!("Waiting on #{closed_id} to land before starting.")).unwrap();
+
+        let rep = handle_item_completion_followups(&ws, &conn, closed_id, "agy", false).unwrap();
+        assert_eq!(rep.newly_unblocked.len(), 2);
+        let u = rep.newly_unblocked.iter().find(|h| h.id == unpinned_dep).unwrap();
+        assert_eq!(u.recommended_peer.as_deref(), Some("codex"), "must reassign donor item to surplus codex, not master agy");
+        assert_eq!(u.reassigned_from_donor.as_deref(), Some("claude"));
+        assert_eq!(crate::pm::get_item(&conn, unpinned_dep).unwrap().owner_peer.as_deref(), Some("codex"));
+
+        let p = rep.newly_unblocked.iter().find(|h| h.id == pinned_dep).unwrap();
+        assert_eq!(p.recommended_peer, None, "pinned donor item must stay skipped");
+        assert_eq!(crate::pm::get_item(&conn, pinned_dep).unwrap().owner_peer.as_deref(), Some("claude"));
+
+        assert_eq!(rep.parent_ready.as_ref().map(|x| x.id), Some(parent_id), "parent with all children done/cancelled must surface");
+        assert_eq!(rep.prose_hints.len(), 1);
+        assert_eq!(rep.prose_hints[0].id, prose_id);
+
+        // Exactly 1 auto-mail sent — to `codex` ONLY (never donor `claude`, never actor `agy`)!
+        assert_eq!(rep.mails_sent.len(), 1);
+        assert_eq!(rep.mails_sent[0].to_peer, "codex");
+        assert_eq!(rep.mails_sent[0].item_ids, vec![unpinned_dep]);
+        assert!(mail::inbox(&conn, "claude", true, 10).unwrap().is_empty());
+        assert!(mail::inbox(&conn, "agy", true, 10).unwrap().is_empty());
     }
 }

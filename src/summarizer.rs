@@ -1332,11 +1332,329 @@ pub fn call_fast_llm(
     call_llm(api_base, model, api_key, reasoning_effort, system_prompt, user_prompt, false)?.summary
 }
 
+/// Token and cost metrics extracted from a chat-completions JSON response.
+#[derive(Debug, Clone, Default)]
+pub struct ChatCallUsage {
+    pub input_tokens: i64,
+    pub cache_read_tokens: i64,
+    pub cache_write_tokens: i64,
+    pub output_tokens: i64,
+    pub cost_usd: Option<f64>,
+    pub generation_id: Option<String>,
+}
+
+/// Map a granular summarizer / utility `entity_type` into a broad UI attribution area.
+pub fn map_entity_to_utility_area(entity_type: &str) -> &'static str {
+    match entity_type.trim().to_ascii_lowercase().as_str() {
+        "mail" | "thread" | "chat" => "mail_chat",
+        "item" | "review" | "merge" | "ask" | "artifact" => "work_reviews",
+        "peer" | "subagent" | "job" | "pulse" | "digest" => "status_pulse",
+        "screen_check" | "screen" | "situation" => "screen_check",
+        "question" | "questions" => "questions",
+        "followup" | "followups" | "dependency" => "followups",
+        "ocr" | "ocr_review" => "ocr_review",
+        _ => "other",
+    }
+}
+
+/// Human-readable label for a broad utility attribution area.
+pub fn utility_area_label(area: &str) -> &'static str {
+    match area {
+        "mail_chat" => "Mail & Chat",
+        "work_reviews" => "Work & Reviews",
+        "status_pulse" => "Status & Pulse",
+        "screen_check" => "Screen Checks",
+        "questions" => "Quick Questions",
+        "followups" => "Dep Follow-ups",
+        "ocr_review" => "OCR Reviews",
+        _ => "Other",
+    }
+}
+
+pub fn provider_name_for_api(api_base: &str) -> &'static str {
+    if is_openrouter_api(api_base) {
+        "openrouter"
+    } else if is_deepseek_api(api_base) {
+        "deepseek"
+    } else {
+        "custom"
+    }
+}
+
+/// Parse token and cost usage from an OpenRouter / DeepSeek / OpenAI chat-completions JSON body.
+pub fn extract_chat_usage_from_value(outer: &serde_json::Value) -> ChatCallUsage {
+    let usage = outer.get("usage");
+    let count = |v: Option<&serde_json::Value>| -> i64 {
+        v.and_then(|x| x.as_i64())
+            .filter(|n| (0..=100_000_000).contains(n))
+            .unwrap_or(0)
+    };
+    let raw_prompt = count(usage.and_then(|u| u.get("prompt_tokens").or_else(|| u.get("input_tokens"))));
+    let output_tokens = count(usage.and_then(|u| u.get("completion_tokens").or_else(|| u.get("output_tokens"))));
+    let raw_cached = count(
+        usage.and_then(|u| {
+            u.get("prompt_cache_hit_tokens")
+                .or_else(|| u.get("cache_read_tokens"))
+                .or_else(|| u.get("prompt_tokens_details").and_then(|d| d.get("cached_tokens")))
+        }),
+    )
+    .min(raw_prompt);
+    let cache_write_tokens = count(usage.and_then(|u| {
+        u.get("cache_write_tokens")
+            .or_else(|| u.get("prompt_tokens_details").and_then(|d| d.get("cache_write_tokens")))
+    }));
+    let input_tokens = raw_prompt.saturating_sub(raw_cached);
+    let cost_usd = usage
+        .and_then(|u| {
+            u.get("cost")
+                .and_then(|c| c.as_f64())
+                .or_else(|| {
+                    u.get("cost_details")
+                        .and_then(|d| d.get("upstream_inference_cost"))
+                        .and_then(|c| c.as_f64())
+                })
+        })
+        .filter(|c| c.is_finite() && *c >= 0.0 && *c <= 1000.0);
+    let generation_id = outer
+        .get("id")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && s.len() <= 128)
+        .map(str::to_string);
+    ChatCallUsage {
+        input_tokens,
+        cache_read_tokens: raw_cached,
+        cache_write_tokens,
+        output_tokens,
+        cost_usd,
+        generation_id,
+    }
+}
+
+/// Persist one internal utility or OpenRouter model call into `llm_utility_usage` for
+/// broad-area pie attribution and 24h per-model cost/cache reporting.
+#[allow(clippy::too_many_arguments)]
+pub fn record_utility_usage(
+    conn: &Connection,
+    source: &str,
+    area: &str,
+    sub_kind: &str,
+    api_base: &str,
+    model: &str,
+    usage: &ChatCallUsage,
+    ok: bool,
+    ref_id: Option<&str>,
+    created_at_opt: Option<&str>,
+) -> Result<()> {
+    let via_openrouter = if is_openrouter_api(api_base) || api_base.eq_ignore_ascii_case("openrouter") {
+        1i64
+    } else {
+        0i64
+    };
+    let provider = if via_openrouter == 1 {
+        "openrouter"
+    } else if api_base.eq_ignore_ascii_case("deepseek") || is_deepseek_api(api_base) {
+        "deepseek"
+    } else {
+        provider_name_for_api(api_base)
+    };
+    let computed_cost = usage.cost_usd.unwrap_or_else(|| {
+        crate::usage::token_cost_usd(
+            source,
+            model,
+            None,
+            usage.input_tokens,
+            usage.cache_read_tokens,
+            usage.cache_write_tokens,
+            usage.output_tokens,
+        )
+    });
+    let ts = created_at_opt
+        .map(str::to_string)
+        .unwrap_or_else(now_iso);
+    let ref_val = ref_id.unwrap_or("");
+    conn.execute(
+        "INSERT OR IGNORE INTO llm_utility_usage (
+            source, area, sub_kind, provider, model, via_openrouter,
+            input_tokens, cache_read_tokens, cache_write_tokens, output_tokens,
+            cost_usd, ok, ref_id, created_at
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+        params![
+            source,
+            area,
+            sub_kind,
+            provider,
+            model,
+            via_openrouter,
+            usage.input_tokens.max(0),
+            usage.cache_read_tokens.max(0),
+            usage.cache_write_tokens.max(0),
+            usage.output_tokens.max(0),
+            computed_cost,
+            if ok { 1i64 } else { 0i64 },
+            ref_val,
+            ts,
+        ],
+    )?;
+    // Opportunistic 8-day retention cleanup (fast indexed range delete).
+    let prune_before = (Utc::now() - ChronoDuration::days(8))
+        .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let _ = conn.execute(
+        "DELETE FROM llm_utility_usage WHERE created_at < ?1",
+        params![prune_before],
+    );
+    Ok(())
+}
+
+/// Shared internal DeepSeek utility engine call: uses configured primary + fallback routes
+/// (OpenRouter primary -> direct DeepSeek fallback), respects route cooldowns, applies
+/// workspace secret redaction, disables reasoning, and attributes usage to `llm_utility_usage`.
+pub fn call_utility_json_with_fallback(
+    ws: &Workspace,
+    conn: &Connection,
+    area: &str,
+    sub_kind: &str,
+    system_prompt: &str,
+    user_prompt: &str,
+    max_tokens: u32,
+    timeout_secs: u64,
+) -> Result<serde_json::Value> {
+    let routes = available_routes(ws);
+    if routes.is_empty() {
+        bail!("no DeepSeek utility LLM routes configured");
+    }
+    let scrub = |s: &str| sessions::redact_secrets_for_workspace(ws, s);
+    let clean_sys = redact_for_prompt(system_prompt, &scrub);
+    let clean_usr = redact_for_prompt(user_prompt, &scrub);
+
+    let has_alternates = routes.len() > 1;
+    let timeout = Duration::from_secs(timeout_secs.clamp(4, 30));
+    let limits = HttpLimits {
+        connect: Duration::from_secs(SUMMARY_CONNECT_TIMEOUT_SECS as u64).min(timeout),
+        read: timeout,
+        write: Duration::from_secs(SUMMARY_WRITE_TIMEOUT_SECS as u64).min(timeout),
+        total: timeout,
+        max_reply_bytes: Some(256 * 1024),
+    };
+
+    let mut last_err: Option<anyhow::Error> = None;
+    for route in &routes {
+        if route.reasoning_effort.is_some() {
+            continue; // utility calls use fast non-reasoning routes
+        }
+        let retry_at = if has_alternates {
+            db::get_meta(conn, &route.cooldown_key())
+                .and_then(|v| v.parse::<i64>().ok())
+                .unwrap_or(0)
+        } else {
+            0
+        };
+        if Utc::now().timestamp() < retry_at {
+            continue;
+        }
+        let mut payload = serde_json::json!({
+            "model": route.model,
+            "messages": [
+                { "role": "system", "content": clean_sys },
+                { "role": "user", "content": clean_usr }
+            ],
+            "response_format": { "type": "json_object" },
+            "max_tokens": max_tokens.clamp(64, 1024),
+            "temperature": 0.1
+        });
+        turn_off_reasoning(route.api_base, &mut payload);
+        if is_openrouter_api(route.api_base) {
+            payload["usage"] = serde_json::json!({ "include": true });
+        }
+        match post_chat(route.api_base, &route.api_key, &payload, &limits) {
+            Ok(raw) => {
+                let outer: serde_json::Value = match serde_json::from_str(&raw) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        let _ = record_utility_usage(
+                            conn,
+                            "utility",
+                            area,
+                            sub_kind,
+                            route.api_base,
+                            route.model,
+                            &ChatCallUsage::default(),
+                            false,
+                            None,
+                            None,
+                        );
+                        last_err = Some(anyhow::anyhow!("invalid utility LLM HTTP JSON: {e}"));
+                        continue;
+                    }
+                };
+                let usage = extract_chat_usage_from_value(&outer);
+                match llm_reply_json_from_outer(&outer) {
+                    Ok(parsed) => {
+                        let _ = record_utility_usage(
+                            conn,
+                            "utility",
+                            area,
+                            sub_kind,
+                            route.api_base,
+                            route.model,
+                            &usage,
+                            true,
+                            None,
+                            None,
+                        );
+                        return Ok(parsed);
+                    }
+                    Err(err) => {
+                        let _ = record_utility_usage(
+                            conn,
+                            "utility",
+                            area,
+                            sub_kind,
+                            route.api_base,
+                            route.model,
+                            &usage,
+                            false,
+                            None,
+                            None,
+                        );
+                        last_err = Some(err);
+                        break;
+                    }
+                }
+            }
+            Err((why, err)) => {
+                let _ = record_utility_usage(
+                    conn,
+                    "utility",
+                    area,
+                    sub_kind,
+                    route.api_base,
+                    route.model,
+                    &ChatCallUsage::default(),
+                    false,
+                    None,
+                    None,
+                );
+                let safe = sanitize_err(&err.to_string(), &route.api_key);
+                last_err = Some(anyhow::anyhow!(safe));
+                if !has_alternates || !why.can_switch(route.api_base) {
+                    break;
+                }
+                let retry_at = Utc::now().timestamp() + 300;
+                let _ = db::set_meta(conn, &route.cooldown_key(), &retry_at.to_string());
+            }
+        }
+    }
+    Err(last_err.unwrap_or_else(|| anyhow::anyhow!("all DeepSeek utility routes unavailable or cooling down")))
+}
+
 /// A combined reply's two parts. One can be bad without losing the other, unless the whole reply isn't JSON.
 pub struct LlmReply {
     pub summary: Result<ParsedLlmSummary>,
     /// The model's `screen` part, not checked yet.
     pub screen: Option<serde_json::Value>,
+    /// Extracted token/cost usage from the raw provider JSON body (if present).
+    pub usage: ChatCallUsage,
 }
 
 /// Only a combined request gets more tokens, for the screen part.
@@ -1536,13 +1854,18 @@ pub fn parse_llm_json_response_v2(raw_http_body: &str) -> Result<ParsedLlmSummar
 
 /// Fails only if the reply has no JSON. Otherwise, each part is read on its own.
 pub fn parse_llm_reply(raw_http_body: &str) -> Result<LlmReply> {
-    let parsed = llm_reply_json(raw_http_body)?;
-    Ok(LlmReply { summary: summary_from_json(&parsed), screen: parsed.get("screen").cloned() })
-}
-
-fn llm_reply_json(raw_http_body: &str) -> Result<serde_json::Value> {
     let outer: serde_json::Value =
         serde_json::from_str(raw_http_body).context("invalid LLM HTTP JSON")?;
+    let usage = extract_chat_usage_from_value(&outer);
+    let parsed = llm_reply_json_from_outer(&outer)?;
+    Ok(LlmReply {
+        summary: summary_from_json(&parsed),
+        screen: parsed.get("screen").cloned(),
+        usage,
+    })
+}
+
+fn llm_reply_json_from_outer(outer: &serde_json::Value) -> Result<serde_json::Value> {
     let content = outer
         .get("choices")
         .and_then(|c| c.as_array())
@@ -3171,7 +3494,11 @@ fn run_summarizer_pass_with(
     mut call: impl FnMut(&str, &str, &str, Option<&str>, &str, &str) -> Result<ParsedLlmSummary>,
 ) -> Result<usize> {
     let call = |base: &str, model: &str, key: &str, effort: Option<&str>, system: &str, user: &str, _: bool| {
-        call(base, model, key, effort, system, user).map(|s| LlmReply { summary: Ok(s), screen: None })
+        call(base, model, key, effort, system, user).map(|s| LlmReply {
+            summary: Ok(s),
+            screen: None,
+            usage: ChatCallUsage::default(),
+        })
     };
     run_pass(ws, conn, include_pulse, &mut situations::Watcher::default(), &[], call)
 }
@@ -3263,8 +3590,34 @@ fn run_pass(
                 let part = result.as_ref().map(|r| r.screen.as_ref()).map_err(|_| "the call failed");
                 save_check(ws, conn, watcher, check, part);
             }
+            let call_area = if with_screen.is_some() {
+                "screen_check"
+            } else {
+                map_entity_to_utility_area(&job.entity_type)
+            };
+            let call_sub = if with_screen.is_some() {
+                "screen_check"
+            } else {
+                job.entity_type.as_str()
+            };
+            let call_usage = result
+                .as_ref()
+                .map(|r| r.usage.clone())
+                .unwrap_or_default();
             match result.and_then(|reply| reply.summary) {
                 Ok(parsed) => {
+                    let _ = record_utility_usage(
+                        conn,
+                        "utility",
+                        call_area,
+                        call_sub,
+                        route.api_base,
+                        route.model,
+                        &call_usage,
+                        true,
+                        None,
+                        None,
+                    );
                     let persisted = upsert_summary_full_v2(
                         conn,
                         &job.entity_type,
@@ -3294,6 +3647,18 @@ fn run_pass(
                     break;
                 }
                 Err(err) => {
+                    let _ = record_utility_usage(
+                        conn,
+                        "utility",
+                        call_area,
+                        call_sub,
+                        route.api_base,
+                        route.model,
+                        &call_usage,
+                        false,
+                        None,
+                        None,
+                    );
                     finish(false);
                     let mut safe = err.to_string();
                     for known in &routes {

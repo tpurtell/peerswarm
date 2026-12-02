@@ -4700,10 +4700,12 @@ pub fn execute_ocr_review_with_wall_timeout(
                 Err(_) => (None, None),
             };
 
+        let conn = db::open_workspace_db(ws)?;
+        // Record exact per-request OpenRouter/model token & cache usage BEFORE deleting OCR_HOME.
+        let _ = usage::ingest_ocr_run_dir_usage(&conn, &run_dir, route_api_base, &route.model);
+
         // Always clean up temporary OCR_HOME scratch dir (bounded scrubbed diag is persisted separately on failure).
         let _ = fs::remove_dir_all(&run_dir);
-
-        let conn = db::open_workspace_db(ws)?;
 
         // Check if review was manually submitted/cancelled/waived/rerouted while OCR was running
         let current = review::get_review(&conn, review_id)?;

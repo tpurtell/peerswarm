@@ -1487,6 +1487,7 @@ pub fn run(cli: Cli) -> Result<i32> {
                     let actor_s = actor
                         .or_else(|| std::env::var("PEERSWARM_PEER").ok().filter(|s| !s.is_empty()))
                         .unwrap_or_else(|| "operator".to_string());
+                    let prev_status = pm::get_item(&conn, id).ok().map(|i| i.status);
                     let it = pm::update_item(
                         &conn,
                         id,
@@ -1506,10 +1507,22 @@ pub fn run(cli: Cli) -> Result<i32> {
                             actor: &actor_s,
                         },
                     )?;
+                    let followups = if matches!(it.status.as_str(), "done" | "cancelled")
+                        && !matches!(prev_status.as_deref(), Some("done" | "cancelled"))
+                    {
+                        schedule::handle_item_completion_followups(&ws, &conn, it.id, &actor_s, true).ok()
+                    } else {
+                        None
+                    };
                     if json_mode {
                         println!("{}", serde_json::to_string_pretty(&it)?);
                     } else {
                         println!("Updated item #{} [{}|owner={}] {}", it.id, it.status, it.owner_peer.as_deref().unwrap_or("-"), it.title);
+                        if let Some(ref fu) = followups {
+                            for line in schedule::format_followup_cli_lines(fu) {
+                                println!("{line}");
+                            }
+                        }
                     }
                 }
                 ItemCmd::Claim { id, peer } => {
@@ -1738,6 +1751,9 @@ pub fn run(cli: Cli) -> Result<i32> {
                         .or_else(|| std::env::var("PEERSWARM_PEER").ok().filter(|s| !s.is_empty()))
                         .unwrap_or_else(|| "operator".to_string());
                     let pre = merge::get_merge(&conn, id)?;
+                    let prev_item_status = pre
+                        .item_id
+                        .and_then(|iid| pm::get_item(&conn, iid).ok().map(|i| i.status));
                     let unreviewed_std = status == "merged"
                         && pre.review_tier == "standard"
                         && pre.status != "approved"
@@ -1763,6 +1779,19 @@ pub fn run(cli: Cli) -> Result<i32> {
                         pr,
                         record.as_ref(),
                     )?;
+                    let followups = if status == "merged" && m.closes_item {
+                        if let Some(iid) = m.item_id {
+                            if !matches!(prev_item_status.as_deref(), Some("done" | "cancelled")) {
+                                schedule::handle_item_completion_followups(&ws, &conn, iid, &who, true).ok()
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
                     if let Some(reason) = record_problem {
                         use std::io::Write;
                         // Not eprintln!, which panics if stderr is closed.
@@ -1793,6 +1822,11 @@ pub fn run(cli: Cli) -> Result<i32> {
                                             iid, item_after.status
                                         );
                                     }
+                                }
+                            }
+                            if let Some(ref fu) = followups {
+                                for line in schedule::format_followup_cli_lines(fu) {
+                                    println!("{line}");
                                 }
                             }
                         }

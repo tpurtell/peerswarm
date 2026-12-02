@@ -266,14 +266,83 @@ pub struct ClusterUtilization {
     pub hw_queue_pressure: String,
 }
 
+#[derive(Debug, Clone, Serialize, Default)]
+pub struct UtilityAreaUsage {
+    pub area: String,
+    pub label: String,
+    pub calls: i64,
+    pub input_tokens: i64,
+    pub cache_read_tokens: i64,
+    pub output_tokens: i64,
+    pub cost_usd: f64,
+    pub share_pct: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Default)]
+pub struct UtilityUsageReport {
+    pub window_hours: u64,
+    pub total_calls: i64,
+    pub total_tokens: i64,
+    pub total_cost_usd: f64,
+    pub has_unmetered_history: bool,
+    pub areas: Vec<UtilityAreaUsage>,
+}
+
+#[derive(Debug, Clone, Serialize, Default)]
+pub struct OpenRouterModelUsage {
+    pub model: String,
+    pub sources: Vec<String>,
+    pub calls: i64,
+    pub input_tokens: i64,
+    pub cache_read_tokens: i64,
+    pub cache_write_tokens: i64,
+    pub output_tokens: i64,
+    pub cache_hit_pct: Option<f64>,
+    pub cost_usd: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Default)]
+pub struct OpenRouterHourlyBucket {
+    pub hour: String,
+    pub calls: i64,
+    pub input_tokens: i64,
+    pub cache_read_tokens: i64,
+    pub output_tokens: i64,
+    pub cost_usd: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Default)]
+pub struct OpenRouterUsageReport {
+    pub window_hours: u64,
+    pub snapshot_at: Option<String>,
+    pub key_usage_daily_usd: Option<f64>,
+    pub key_usage_weekly_usd: Option<f64>,
+    pub byok_usage_daily_usd: Option<f64>,
+    pub byok_usage_weekly_usd: Option<f64>,
+    pub byok_usage_monthly_usd: Option<f64>,
+    pub credits_remaining_usd: Option<f64>,
+    pub total_24h_calls: i64,
+    pub total_24h_input_tokens: i64,
+    pub total_24h_cache_read_tokens: i64,
+    pub total_24h_cache_write_tokens: i64,
+    pub total_24h_output_tokens: i64,
+    pub total_24h_cost_usd: f64,
+    pub overall_cache_hit_pct: Option<f64>,
+    pub models: Vec<OpenRouterModelUsage>,
+    pub hourly: Vec<OpenRouterHourlyBucket>,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct BudgetReport {
     pub generated_at: String,
     pub usage_probe_interval_secs: u64,
+    pub standby_probe_interval_secs: u64,
     pub total_monthly_usd: f64,
     pub peers: Vec<PeerBudgetSummary>,
     pub cluster: ClusterUtilization,
     pub recommendations: Vec<String>,
+    pub utility_usage: UtilityUsageReport,
+    pub openrouter_usage: OpenRouterUsageReport,
 }
 
 #[derive(Debug, Clone, Serialize, Default)]
@@ -5700,9 +5769,13 @@ pub fn compute_budget_report(ws: &Workspace, conn: &Connection) -> Result<Budget
         );
     }
 
+    let utility_usage = compute_utility_usage_report(conn, 24).unwrap_or_default();
+    let openrouter_usage = compute_openrouter_usage_report(conn, 24).unwrap_or_default();
+
     Ok(BudgetReport {
         generated_at: now_iso(),
         usage_probe_interval_secs: usage_probe_interval_secs(ws),
+        standby_probe_interval_secs: ws.config.budget.standby_probe_interval_secs,
         total_monthly_usd,
         peers: peer_summaries,
         cluster: ClusterUtilization {
@@ -5722,7 +5795,633 @@ pub fn compute_budget_report(ws: &Workspace, conn: &Connection) -> Result<Budget
             hw_queue_pressure,
         },
         recommendations,
+        utility_usage,
+        openrouter_usage,
     })
+}
+
+/// On-demand manual refresh for a specific configured standby account (or delegates to
+/// `refresh_peer_budget` if `account_id` is currently active). Runs an isolated ephemeral CLI
+/// probe without touching the active coordinator's tmux session.
+pub fn refresh_standby_account_budget(
+    ws: &Workspace,
+    conn: &Connection,
+    peer_id: &str,
+    account_id: &str,
+) -> Result<BudgetRefreshOutcome> {
+    use BudgetRefreshOutcome::*;
+    let Some(peer) = ws.config.peers.get(peer_id) else {
+        return Ok(UnknownPeer);
+    };
+    if !matches!(peer.cli.as_str(), "claude" | "agy" | "codex") {
+        return Ok(Unsupported);
+    }
+    let active_id = crate::accounts::active_account_id(conn, peer_id)?;
+    if account_id == active_id {
+        return refresh_peer_budget(ws, conn, peer_id);
+    }
+    let accounts = peer.effective_accounts();
+    if !accounts.iter().any(|a| a.id == account_id) {
+        return Ok(UnknownPeer);
+    }
+    let cooldown_key = format!("budget.refresh.{peer_id}.{account_id}");
+    if let Some(last) = get_meta(conn, &cooldown_key)
+        .as_deref()
+        .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+    {
+        let remaining = 30 - (Utc::now() - last.with_timezone(&Utc)).num_seconds();
+        if remaining > 0 {
+            return Ok(RateLimited {
+                retry_after_secs: remaining.min(30),
+            });
+        }
+    }
+    set_meta(conn, &cooldown_key, &now_iso())?;
+    let outcome = probe_standby_account(ws, conn, peer_id, account_id)?;
+    if !outcome.probed {
+        return Ok(NoReading);
+    }
+    let observed_at = now_iso();
+    let exhausted = outcome
+        .weekly_remaining_pct
+        .is_some_and(|w| w <= 0.0)
+        || outcome.five_hour_remaining_pct.is_some_and(|h| h <= 0.0);
+    let reading = ParsedUsage {
+        weekly_remaining_pct: outcome.weekly_remaining_pct,
+        five_hour_remaining_pct: outcome.five_hour_remaining_pct,
+        weekly_resets_at: outcome.weekly_resets_at,
+        source: "standby_probe".to_string(),
+        ..Default::default()
+    };
+    Ok(Refreshed {
+        account_id: account_id.to_string(),
+        observed_at,
+        reading,
+        exhausted,
+    })
+}
+
+/// Ingest exact per-request model/token/cache usage from one OCR run directory's session JSONL(s)
+/// into `llm_utility_usage` (deduplicated by `ref_id = "ocr:<session>:<uuid>"`).
+pub fn ingest_ocr_run_dir_usage(
+    conn: &Connection,
+    run_dir: &Path,
+    api_base: &str,
+    fallback_model: &str,
+) -> Result<usize> {
+    let sessions_root = run_dir.join("ocr-home").join("sessions");
+    if !sessions_root.is_dir() {
+        return Ok(0);
+    }
+    let mut jsonl_files = Vec::new();
+    if let Ok(entries) = std::fs::read_dir(&sessions_root) {
+        for ent in entries.flatten() {
+            let p = ent.path();
+            if p.is_dir() {
+                if let Ok(sub) = std::fs::read_dir(&p) {
+                    for s in sub.flatten() {
+                        let sp = s.path();
+                        if sp.extension().and_then(|e| e.to_str()) == Some("jsonl") {
+                            jsonl_files.push(sp);
+                        }
+                    }
+                }
+            } else if p.extension().and_then(|e| e.to_str()) == Some("jsonl") {
+                jsonl_files.push(p);
+            }
+        }
+    }
+    let mut inserted = 0usize;
+    for path in jsonl_files {
+        let Ok(file) = std::fs::File::open(&path) else {
+            continue;
+        };
+        let reader = std::io::BufReader::new(file);
+        for (line_idx, line) in reader.lines().enumerate() {
+            let Ok(line) = line else {
+                continue;
+            };
+            if !line.contains("\"usage\"") {
+                continue;
+            }
+            let Ok(v) = serde_json::from_str::<serde_json::Value>(&line) else {
+                continue;
+            };
+            let Some(u) = v.get("usage").filter(|x| x.is_object()) else {
+                continue;
+            };
+            let raw_prompt = u
+                .get("prompt_tokens")
+                .or_else(|| u.get("input_tokens"))
+                .and_then(|x| x.as_i64())
+                .unwrap_or(0)
+                .max(0);
+            let output_tokens = u
+                .get("completion_tokens")
+                .or_else(|| u.get("output_tokens"))
+                .and_then(|x| x.as_i64())
+                .unwrap_or(0)
+                .max(0);
+            let cache_read_tokens = u
+                .get("cache_read_tokens")
+                .or_else(|| u.get("prompt_cache_hit_tokens"))
+                .or_else(|| u.get("prompt_tokens_details").and_then(|d| d.get("cached_tokens")))
+                .and_then(|x| x.as_i64())
+                .unwrap_or(0)
+                .max(0);
+            let cache_write_tokens = u
+                .get("cache_write_tokens")
+                .or_else(|| u.get("prompt_tokens_details").and_then(|d| d.get("cache_write_tokens")))
+                .and_then(|x| x.as_i64())
+                .unwrap_or(0)
+                .max(0);
+            if raw_prompt == 0 && output_tokens == 0 && cache_read_tokens == 0 && cache_write_tokens == 0 {
+                continue;
+            }
+            // OpenAI/OpenRouter include cached tokens inside `prompt_tokens`; Anthropic Messages
+            // API reports disjoint `input_tokens` (often < `cache_read_tokens`). Handle both.
+            let input_tokens = if cache_read_tokens > 0 && raw_prompt >= cache_read_tokens {
+                raw_prompt - cache_read_tokens
+            } else {
+                raw_prompt
+            };
+            let model = v
+                .get("model")
+                .and_then(|x| x.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(fallback_model);
+            let cost_usd = u
+                .get("cost")
+                .and_then(|x| x.as_f64())
+                .filter(|c| c.is_finite() && *c >= 0.0 && *c <= 1000.0);
+            let session_id = v
+                .get("sessionId")
+                .and_then(|x| x.as_str())
+                .unwrap_or("sess");
+            let uuid = v
+                .get("uuid")
+                .and_then(|x| x.as_str())
+                .map(str::to_string)
+                .unwrap_or_else(|| format!("L{line_idx}"));
+            let ref_id = format!("ocr:{session_id}:{uuid}");
+            let ts = v
+                .get("timestamp")
+                .and_then(|x| x.as_str())
+                .filter(|s| DateTime::parse_from_rfc3339(s).is_ok());
+            let call_usage = crate::summarizer::ChatCallUsage {
+                input_tokens,
+                cache_read_tokens,
+                cache_write_tokens,
+                output_tokens,
+                cost_usd,
+                generation_id: None,
+            };
+            if crate::summarizer::record_utility_usage(
+                conn,
+                "ocr",
+                "ocr_review",
+                "ocr",
+                api_base,
+                model,
+                &call_usage,
+                true,
+                Some(&ref_id),
+                ts,
+            )
+            .is_ok()
+            {
+                inserted += 1;
+            }
+        }
+    }
+    Ok(inserted)
+}
+
+/// Scan recent OCR run dirs under `ws.caches_dir/ocr-runs` (last 48h) to backfill / capture any
+/// live or preserved OCR sessions idempotently.
+pub fn sync_ocr_openrouter_usage(ws: &Workspace, conn: &Connection) -> Result<usize> {
+    let ocr_root = ws.caches_dir.join("ocr-runs");
+    if !ocr_root.is_dir() {
+        return Ok(0);
+    }
+    let cutoff = std::time::SystemTime::now()
+        .checked_sub(std::time::Duration::from_secs(48 * 3600))
+        .unwrap_or(std::time::UNIX_EPOCH);
+    let api_base = ws.config.ocr.api_base.as_str();
+    let mut total = 0usize;
+    if let Ok(entries) = std::fs::read_dir(&ocr_root) {
+        for ent in entries.flatten() {
+            let p = ent.path();
+            if !p.is_dir() {
+                continue;
+            }
+            let recent = ent
+                .metadata()
+                .ok()
+                .and_then(|m| m.modified().ok())
+                .map(|mt| mt >= cutoff)
+                .unwrap_or(true);
+            if !recent {
+                continue;
+            }
+            total += ingest_ocr_run_dir_usage(conn, &p, api_base, "openrouter/unknown").unwrap_or(0);
+        }
+    }
+    Ok(total)
+}
+
+fn resolve_openrouter_key_for_telemetry(ws: &Workspace) -> Option<String> {
+    let read_file = |raw_path: &str| -> Option<String> {
+        let expanded = crate::config::expand_env_value(raw_path);
+        let content = std::fs::read_to_string(expanded).ok()?;
+        for line in content.lines() {
+            let t = line.trim();
+            if t.is_empty() || t.starts_with('#') {
+                continue;
+            }
+            let val = t
+                .split_once('=')
+                .map(|(_, rhs)| rhs.trim().trim_matches('"').trim_matches('\''))
+                .unwrap_or(t);
+            if !val.is_empty() {
+                return Some(val.to_string());
+            }
+        }
+        None
+    };
+    if crate::ocr::is_openrouter_api(&ws.config.ocr.api_base) {
+        if let Some(ref f) = ws.config.ocr.api_key_file {
+            if let Some(k) = read_file(f) {
+                return Some(k);
+            }
+        }
+    }
+    if ws.config.summarizer.api_base.contains("openrouter.ai") {
+        if let Some(k) = crate::summarizer::resolve_api_key(ws) {
+            return Some(k);
+        }
+    }
+    None
+}
+
+/// Poll OpenRouter `/api/v1/key` and `/api/v1/credits` at most once per UTC hour (or when forced)
+/// and persist an hourly snapshot into `openrouter_hourly_snapshots`.
+pub fn poll_openrouter_hourly_snapshot(ws: &Workspace, conn: &Connection, force: bool) -> Result<bool> {
+    let Some(api_key) = resolve_openrouter_key_for_telemetry(ws) else {
+        return Ok(false);
+    };
+    let now = Utc::now();
+    let hour_bucket = now.format("%Y-%m-%dT%H:00:00Z").to_string();
+    if !force {
+        let exists: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM openrouter_hourly_snapshots WHERE hour_bucket = ?1",
+                params![hour_bucket],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        if exists > 0 {
+            return Ok(false);
+        }
+    }
+    let agent = ureq::AgentBuilder::new()
+        .redirects(0)
+        .timeout_connect(std::time::Duration::from_secs(5))
+        .timeout_read(std::time::Duration::from_secs(10))
+        .timeout(std::time::Duration::from_secs(12))
+        .build();
+    let fetch_json = |url: &str| -> Option<serde_json::Value> {
+        let resp = agent
+            .get(url)
+            .set("Authorization", &format!("Bearer {api_key}"))
+            .call()
+            .ok()?;
+        let body = resp.into_string().ok()?;
+        serde_json::from_str(&body).ok()
+    };
+    let key_json = fetch_json("https://openrouter.ai/api/v1/key");
+    let credits_json = fetch_json("https://openrouter.ai/api/v1/credits");
+    if key_json.is_none() && credits_json.is_none() {
+        return Ok(false);
+    }
+    let kd = key_json.as_ref().and_then(|v| v.get("data"));
+    let cd = credits_json.as_ref().and_then(|v| v.get("data"));
+    let f = |o: Option<&serde_json::Value>, k: &str| -> Option<f64> {
+        o.and_then(|v| v.get(k))
+            .and_then(|x| x.as_f64())
+            .filter(|n| n.is_finite())
+    };
+    let raw = serde_json::json!({ "key": kd, "credits": cd }).to_string();
+    conn.execute(
+        "INSERT OR REPLACE INTO openrouter_hourly_snapshots (
+            hour_bucket, usage_total_usd, usage_daily_usd,
+            byok_total_usd, byok_daily_usd, byok_weekly_usd, byok_monthly_usd,
+            credits_total_usd, credits_used_usd, raw_json, fetched_at
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+        params![
+            hour_bucket,
+            f(kd, "usage"),
+            f(kd, "usage_daily"),
+            f(kd, "byok_usage"),
+            f(kd, "byok_usage_daily"),
+            f(kd, "byok_usage_weekly"),
+            f(kd, "byok_usage_monthly"),
+            f(cd, "total_credits"),
+            f(cd, "total_usage"),
+            raw,
+            now_iso(),
+        ],
+    )?;
+    let prune_before = (now - ChronoDuration::days(14))
+        .format("%Y-%m-%dT%H:00:00Z")
+        .to_string();
+    let _ = conn.execute(
+        "DELETE FROM openrouter_hourly_snapshots WHERE hour_bucket < ?1",
+        params![prune_before],
+    );
+    Ok(true)
+}
+
+/// Build the 24h broad-area breakdown for internal DeepSeek utility uses (`source = 'utility'`).
+/// Blends historical `summarizer_calls` rows prior to the earliest `llm_utility_usage` row so the
+/// utility pie chart is populated immediately on rollout.
+pub fn compute_utility_usage_report(conn: &Connection, window_hours: u64) -> Result<UtilityUsageReport> {
+    let since = (Utc::now() - ChronoDuration::hours(window_hours.max(1) as i64))
+        .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let mut by_area: BTreeMap<String, UtilityAreaUsage> = BTreeMap::new();
+    let mut earliest_metered: Option<String> = None;
+
+    if let Ok(mut stmt) = conn.prepare(
+        "SELECT area, COUNT(*), COALESCE(SUM(input_tokens), 0), COALESCE(SUM(cache_read_tokens), 0),
+                COALESCE(SUM(output_tokens), 0), COALESCE(SUM(cost_usd), 0.0), MIN(created_at)
+         FROM llm_utility_usage
+         WHERE source = 'utility' AND created_at >= ?1
+         GROUP BY area",
+    ) {
+        if let Ok(rows) = stmt.query_map(params![since], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, i64>(1)?,
+                r.get::<_, i64>(2)?,
+                r.get::<_, i64>(3)?,
+                r.get::<_, i64>(4)?,
+                r.get::<_, f64>(5)?,
+                r.get::<_, Option<String>>(6)?,
+            ))
+        }) {
+            for row in rows.flatten() {
+                let (area, calls, inp, cr, out, cost, min_ts) = row;
+                if let Some(ts) = min_ts {
+                    if earliest_metered.as_deref().map(|e| ts.as_str() < e).unwrap_or(true) {
+                        earliest_metered = Some(ts);
+                    }
+                }
+                let entry = by_area.entry(area.clone()).or_insert_with(|| UtilityAreaUsage {
+                    label: crate::summarizer::utility_area_label(&area).to_string(),
+                    area,
+                    ..Default::default()
+                });
+                entry.calls += calls;
+                entry.input_tokens += inp;
+                entry.cache_read_tokens += cr;
+                entry.output_tokens += out;
+                entry.cost_usd += cost;
+            }
+        }
+    }
+
+    // Blend older unmetered `summarizer_calls` rows (before `earliest_metered`) so the pie chart
+    // is never blank during the first 24h after upgrading.
+    let mut has_unmetered_history = false;
+    let hist_sql = if earliest_metered.is_some() {
+        "SELECT entity_type, COUNT(*) FROM summarizer_calls WHERE created_at >= ?1 AND created_at < ?2 GROUP BY entity_type"
+    } else {
+        "SELECT entity_type, COUNT(*) FROM summarizer_calls WHERE created_at >= ?1 GROUP BY entity_type"
+    };
+    if let Ok(mut stmt) = conn.prepare(hist_sql) {
+        let hist_rows: Vec<(String, i64)> = if let Some(ref em) = earliest_metered {
+            stmt.query_map(params![since, em], |r| Ok((r.get(0)?, r.get(1)?)))
+                .ok()
+                .map(|it| it.flatten().collect())
+                .unwrap_or_default()
+        } else {
+            stmt.query_map(params![since], |r| Ok((r.get(0)?, r.get(1)?)))
+                .ok()
+                .map(|it| it.flatten().collect())
+                .unwrap_or_default()
+        };
+        for (etype, calls) in hist_rows {
+            if calls <= 0 {
+                continue;
+            }
+            has_unmetered_history = true;
+            let area = crate::summarizer::map_entity_to_utility_area(&etype).to_string();
+            let entry = by_area.entry(area.clone()).or_insert_with(|| UtilityAreaUsage {
+                label: crate::summarizer::utility_area_label(&area).to_string(),
+                area,
+                ..Default::default()
+            });
+            entry.calls += calls;
+        }
+    }
+
+    let mut areas: Vec<UtilityAreaUsage> = by_area.into_values().collect();
+    let total_calls: i64 = areas.iter().map(|a| a.calls).sum();
+    let total_tokens: i64 = areas
+        .iter()
+        .map(|a| a.input_tokens + a.cache_read_tokens + a.output_tokens)
+        .sum();
+    let total_cost_usd: f64 = areas.iter().map(|a| a.cost_usd).sum();
+
+    // Share by cost when fully metered with non-zero cost, else by call count so unmetered history stays honest.
+    let share_by_cost = !has_unmetered_history && total_cost_usd > 0.0;
+    for a in &mut areas {
+        a.cost_usd = (a.cost_usd * 10000.0).round() / 10000.0;
+        let raw_share = if share_by_cost {
+            (a.cost_usd / total_cost_usd) * 100.0
+        } else if total_calls > 0 {
+            (a.calls as f64 / total_calls as f64) * 100.0
+        } else {
+            0.0
+        };
+        a.share_pct = (raw_share * 10.0).round() / 10.0;
+    }
+    areas.sort_by(|a, b| {
+        b.share_pct
+            .partial_cmp(&a.share_pct)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| b.calls.cmp(&a.calls))
+            .then_with(|| a.area.cmp(&b.area))
+    });
+
+    Ok(UtilityUsageReport {
+        window_hours,
+        total_calls,
+        total_tokens,
+        total_cost_usd: (total_cost_usd * 10000.0).round() / 10000.0,
+        has_unmetered_history,
+        areas,
+    })
+}
+
+/// Build the 24h OpenRouter per-model cost/token/cache report + hourly rollups + latest `/api/v1/key`
+/// & `/credits` snapshot.
+pub fn compute_openrouter_usage_report(conn: &Connection, window_hours: u64) -> Result<OpenRouterUsageReport> {
+    let since = (Utc::now() - ChronoDuration::hours(window_hours.max(1) as i64))
+        .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let mut rep = OpenRouterUsageReport {
+        window_hours,
+        ..Default::default()
+    };
+
+    if let Ok(Some(snap)) = conn
+        .query_row(
+            "SELECT fetched_at, usage_daily_usd, byok_daily_usd, byok_weekly_usd, byok_monthly_usd,
+                    credits_total_usd, credits_used_usd, raw_json
+             FROM openrouter_hourly_snapshots
+             ORDER BY hour_bucket DESC LIMIT 1",
+            [],
+            |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, Option<f64>>(1)?,
+                    r.get::<_, Option<f64>>(2)?,
+                    r.get::<_, Option<f64>>(3)?,
+                    r.get::<_, Option<f64>>(4)?,
+                    r.get::<_, Option<f64>>(5)?,
+                    r.get::<_, Option<f64>>(6)?,
+                    r.get::<_, Option<String>>(7)?,
+                ))
+            },
+        )
+        .optional()
+    {
+        rep.snapshot_at = Some(snap.0);
+        rep.key_usage_daily_usd = snap.1;
+        rep.byok_usage_daily_usd = snap.2;
+        rep.byok_usage_weekly_usd = snap.3;
+        rep.byok_usage_monthly_usd = snap.4;
+        if let (Some(tot), Some(used)) = (snap.5, snap.6) {
+            rep.credits_remaining_usd = Some(((tot - used).max(0.0) * 100.0).round() / 100.0);
+        }
+        if let Some(raw) = snap.7 {
+            if let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) {
+                rep.key_usage_weekly_usd = v
+                    .get("key")
+                    .and_then(|k| k.get("usage_weekly"))
+                    .and_then(|x| x.as_f64())
+                    .filter(|n| n.is_finite());
+            }
+        }
+    }
+
+    if let Ok(mut stmt) = conn.prepare(
+        "SELECT model,
+                GROUP_CONCAT(DISTINCT source),
+                COUNT(*),
+                COALESCE(SUM(input_tokens), 0),
+                COALESCE(SUM(cache_read_tokens), 0),
+                COALESCE(SUM(cache_write_tokens), 0),
+                COALESCE(SUM(output_tokens), 0),
+                COALESCE(SUM(cost_usd), 0.0)
+         FROM llm_utility_usage
+         WHERE via_openrouter = 1 AND created_at >= ?1
+         GROUP BY model",
+    ) {
+        if let Ok(rows) = stmt.query_map(params![since], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, Option<String>>(1)?,
+                r.get::<_, i64>(2)?,
+                r.get::<_, i64>(3)?,
+                r.get::<_, i64>(4)?,
+                r.get::<_, i64>(5)?,
+                r.get::<_, i64>(6)?,
+                r.get::<_, f64>(7)?,
+            ))
+        }) {
+            for row in rows.flatten() {
+                let (model, src_csv, calls, inp, cr, cw, out, cost) = row;
+                let denom = inp + cr + cw;
+                let cache_hit_pct = if denom > 0 {
+                    Some((((cr as f64 / denom as f64) * 1000.0).round()) / 10.0)
+                } else {
+                    None
+                };
+                let mut sources: Vec<String> = src_csv
+                    .unwrap_or_default()
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .collect();
+                sources.sort();
+                sources.dedup();
+                rep.total_24h_calls += calls;
+                rep.total_24h_input_tokens += inp;
+                rep.total_24h_cache_read_tokens += cr;
+                rep.total_24h_cache_write_tokens += cw;
+                rep.total_24h_output_tokens += out;
+                rep.total_24h_cost_usd += cost;
+                rep.models.push(OpenRouterModelUsage {
+                    model,
+                    sources,
+                    calls,
+                    input_tokens: inp,
+                    cache_read_tokens: cr,
+                    cache_write_tokens: cw,
+                    output_tokens: out,
+                    cache_hit_pct,
+                    cost_usd: (cost * 10000.0).round() / 10000.0,
+                });
+            }
+        }
+    }
+    rep.models.sort_by(|a, b| {
+        b.cost_usd
+            .partial_cmp(&a.cost_usd)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| b.calls.cmp(&a.calls))
+            .then_with(|| a.model.cmp(&b.model))
+    });
+    rep.total_24h_cost_usd = (rep.total_24h_cost_usd * 10000.0).round() / 10000.0;
+    let tot_denom = rep.total_24h_input_tokens
+        + rep.total_24h_cache_read_tokens
+        + rep.total_24h_cache_write_tokens;
+    if tot_denom > 0 {
+        rep.overall_cache_hit_pct = Some(
+            (((rep.total_24h_cache_read_tokens as f64 / tot_denom as f64) * 1000.0).round()) / 10.0,
+        );
+    }
+
+    if let Ok(mut stmt) = conn.prepare(
+        "SELECT substr(created_at, 1, 13) || ':00:00Z' AS hr,
+                COUNT(*),
+                COALESCE(SUM(input_tokens), 0),
+                COALESCE(SUM(cache_read_tokens), 0),
+                COALESCE(SUM(output_tokens), 0),
+                COALESCE(SUM(cost_usd), 0.0)
+         FROM llm_utility_usage
+         WHERE via_openrouter = 1 AND created_at >= ?1
+         GROUP BY hr
+         ORDER BY hr ASC",
+    ) {
+        if let Ok(rows) = stmt.query_map(params![since], |r| {
+            Ok(OpenRouterHourlyBucket {
+                hour: r.get(0)?,
+                calls: r.get(1)?,
+                input_tokens: r.get(2)?,
+                cache_read_tokens: r.get(3)?,
+                output_tokens: r.get(4)?,
+                cost_usd: ((r.get::<_, f64>(5)? * 10000.0).round()) / 10000.0,
+            })
+        }) {
+            rep.hourly = rows.flatten().collect();
+        }
+    }
+
+    Ok(rep)
 }
 
 #[derive(Debug, Clone)]
@@ -10311,5 +11010,75 @@ esc to cancel           Gemini 4 Neon · high · 1 subagent(s) · AI Credits: 12
         );
         assert!((dec_output.pacing.actual_rate_pct_per_hr.unwrap() - 5.0).abs() < 0.02);
         assert!(dec_output.routing_weight < 0.50);
+    }
+
+    #[test]
+    fn utility_usage_pie_and_openrouter_ocr_ingestion_track_areas_models_and_cache_hits() {
+        let tmp = tempfile::tempdir().unwrap();
+        let toml = "[project]\nname = \"test\"\nstate_dir = \"peerswarm.state\"\nmaster = \"agy\"\n\n[budget]\nstandby_probe_interval_secs = 21600\n\n[peers.agy]\ncli = \"agy\"\nvendor = \"google\"\nmodel = \"gemini-4-neon-high\"\n";
+        std::fs::write(tmp.path().join("peerswarm.toml"), toml).unwrap();
+        let ws = crate::config::Workspace::load_from_root(tmp.path().to_path_buf()).unwrap();
+        std::fs::create_dir_all(&ws.work_dir).unwrap();
+        let conn = crate::db::open_workspace_db(&ws).unwrap();
+
+        let now = Utc::now();
+        let t_old = (now - ChronoDuration::hours(2)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let t_now = now.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+
+        // 1. Historical unmetered summarizer_calls before metering started -> blended cleanly
+        conn.execute(
+            "INSERT INTO summarizer_calls (entity_type, entity_id, ok, created_at, finished_at) VALUES ('mail', '1', 1, ?1, ?1), ('pulse', 'live', 1, ?1, ?1)",
+            params![t_old],
+        ).unwrap();
+
+        // 2. Metered DeepSeek utility calls via OpenRouter (with cache hit + explicit OR cost)
+        let u1 = crate::summarizer::ChatCallUsage {
+            input_tokens: 1_000,
+            cache_read_tokens: 9_000,
+            cache_write_tokens: 0,
+            output_tokens: 200,
+            cost_usd: Some(0.0006),
+            generation_id: None,
+        };
+        crate::summarizer::record_utility_usage(
+            &conn, "utility", "followups", "followup",
+            "https://openrouter.ai/api/v1", "deepseek/deepseek-v4.1-flash-1017",
+            &u1, true, None, Some(&t_now),
+        ).unwrap();
+
+        // 3. Synthetic OCR run dir with BOTH OpenRouter-inclusive and Anthropic-disjoint lines
+        let run_dir = tmp.path().join("ocr-run-1");
+        let sess_dir = run_dir.join("ocr-home/sessions/repo");
+        std::fs::create_dir_all(&sess_dir).unwrap();
+        let jsonl = format!(
+            "{{\"model\":\"openai/gpt-6.2-sol\",\"sessionId\":\"s1\",\"uuid\":\"u1\",\"timestamp\":\"{t_now}\",\"usage\":{{\"prompt_tokens\":10000,\"cache_read_tokens\":8000,\"cache_write_tokens\":0,\"completion_tokens\":500}}}}\n\
+             {{\"model\":\"anthropic/claude-sonnet-5.5\",\"sessionId\":\"s1\",\"uuid\":\"u2\",\"timestamp\":\"{t_now}\",\"usage\":{{\"prompt_tokens\":500,\"cache_read_tokens\":20000,\"cache_write_tokens\":1000,\"completion_tokens\":400}}}}\n"
+        );
+        std::fs::write(sess_dir.join("s1.jsonl"), jsonl).unwrap();
+
+        assert_eq!(ingest_ocr_run_dir_usage(&conn, &run_dir, "https://openrouter.ai/api/v1", "openai/gpt-6.2-sol").unwrap(), 2);
+        // Repeat ingest must be idempotent (deduplicated by ref_id)!
+        let _ = ingest_ocr_run_dir_usage(&conn, &run_dir, "https://openrouter.ai/api/v1", "openai/gpt-6.2-sol").unwrap();
+
+        let rep = compute_budget_report(&ws, &conn).unwrap();
+        assert_eq!(rep.standby_probe_interval_secs, 21600);
+        // Utility pie includes historical mail_chat + status_pulse + metered followups
+        assert_eq!(rep.utility_usage.total_calls, 3);
+        assert!(rep.utility_usage.has_unmetered_history);
+        assert!(rep.utility_usage.areas.iter().any(|a| a.area == "followups" && a.calls == 1));
+        assert!(rep.utility_usage.areas.iter().any(|a| a.area == "mail_chat" && a.calls == 1));
+        assert!(rep.utility_usage.areas.iter().any(|a| a.area == "status_pulse" && a.calls == 1));
+
+        // OpenRouter 24h table has all 3 models (deepseek utility + gpt-6.2-sol OCR + claude-sonnet-5.5 OCR), deduped to exactly 3 calls!
+        assert_eq!(rep.openrouter_usage.total_24h_calls, 3, "repeat OCR ingest must deduplicate: {:?}", rep.openrouter_usage);
+        let sol = rep.openrouter_usage.models.iter().find(|m| m.model == "openai/gpt-6.2-sol").unwrap();
+        assert_eq!(sol.input_tokens, 2000); // 10000 - 8000 cached
+        assert_eq!(sol.cache_read_tokens, 8000);
+        assert_eq!(sol.cache_hit_pct, Some(80.0));
+        let son = rep.openrouter_usage.models.iter().find(|m| m.model == "anthropic/claude-sonnet-5.5").unwrap();
+        assert_eq!(son.input_tokens, 500); // disjoint Anthropic input_tokens preserved!
+        assert_eq!(son.cache_read_tokens, 20000);
+        assert!(son.cache_hit_pct.unwrap() > 90.0);
+        assert_eq!(rep.openrouter_usage.hourly.len(), 1);
     }
 }

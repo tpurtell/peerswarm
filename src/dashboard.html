@@ -902,6 +902,20 @@
     #swarmCanvas { height: 260px; }
   }
   @media (prefers-reduced-motion: reduce) { * { transition: none !important; animation-duration: 0.01ms !important; } }
+  .util-wrap { display: flex; flex-wrap: wrap; align-items: center; gap: 16px; }
+  .util-pie { flex: none; width: 136px; height: 136px; display: grid; place-items: center; position: relative; }
+  .util-pie svg { width: 136px; height: 136px; transform: rotate(-90deg); }
+  .util-pie-c { position: absolute; text-align: center; pointer-events: none; line-height: 1.2; }
+  .util-pie-c b { display: block; font-size: 15px; color: var(--tx); }
+  .util-pie-c span { font-size: 11.5px; color: var(--tx3); }
+  .util-tbl-wrap { flex: 1 1 240px; min-width: 0; overflow-x: auto; }
+  .or-tbl { width: 100%; border-collapse: collapse; font-size: 13px; }
+  .or-tbl th { text-align: left; font-weight: 600; color: var(--tx3); padding: 6px 8px; border-bottom: 1px solid var(--line); white-space: nowrap; font-size: 12px; }
+  .or-tbl td { padding: 7px 8px; border-bottom: 1px solid var(--line); color: var(--tx2); white-space: nowrap; }
+  .or-tbl tr:last-child td { border-bottom: 0; }
+  .or-tbl .num, .or-tbl th.num { text-align: right; font-variant-numeric: tabular-nums; }
+  .or-tbl tfoot td { border-top: 1px solid var(--line); font-weight: 700; color: var(--tx); }
+  .util-dot { display: inline-block; width: 9px; height: 9px; border-radius: 99px; margin-right: 7px; vertical-align: middle; }
 </style>
 </head>
 <body data-tab="now">
@@ -1092,6 +1106,8 @@
         </div>
         <div class="card-b"><canvas class="chart" id="tokenChart"></canvas><div class="meta" id="tokenLegend"></div></div>
       </div>
+      <div id="budgetUtilityCard"></div>
+      <div id="budgetOpenRouterCard"></div>
     </section>
   </main>
 </div>
@@ -3602,12 +3618,20 @@ function budgetState(p) {
 // after a reset time that has passed is shown, with "next reset not known"; so is one with no reset time. (Known
 // limit: when a provider resets early, the new value is shown beside the old reset time, which is still ahead. The
 // page cannot tell.)
-const READ_MAX_AGE_MS = 6 * 3600e3, READ_AHEAD_MS = 60e3;
+const READ_MAX_AGE_MS = 6 * 3600e3, READ_AHEAD_MS = 60e3, STANDBY_MAX_AGE_MS = 48 * 3600e3;
 function readEveryMs() {
   const s = Number(SNAP?.budget?.usage_probe_interval_secs);
   return (isFinite(s) && s > 0 ? Math.max(60, s) : 1800) * 1000;
 }
 function readLimitMs() { return Math.min(3 * readEveryMs(), READ_MAX_AGE_MS); }
+function readStandbyLimitMs() {
+  const s = Number(SNAP?.budget?.standby_probe_interval_secs);
+  // Standby accounts follow the standby refresh policy (e.g. 6 h = 21600 s); allow a generous
+  // policy window (at least 2x interval or interval + 4 h, capped at 48 h) so compliant standby
+  // readings are not treated as stale/old in routing reasons, advisor text, or totals.
+  const base = isFinite(s) && s > 0 ? Math.max(3600, s) : 21600;
+  return Math.min(Math.max(2 * base, base + 14400) * 1000, STANDBY_MAX_AGE_MS);
+}
 function winNow(value, observedAt, resetsAt, now, limit) {
   const at = ms(observedAt), reset = ms(resetsAt), passed = reset != null && reset <= now;
   const ahead = at != null && at - now > READ_AHEAD_MS, dated = at != null && !ahead;
@@ -3620,7 +3644,8 @@ function winNow(value, observedAt, resetsAt, now, limit) {
     pace: state === 'current' && reset != null && !passed, next };
 }
 function acctNow(a, now = Date.now(), kind = null) {
-  const limit = readLimitMs(), paid = kind ? paidNow(kind, a, now, limit) : null;
+  const limit = a && a.is_active === false ? readStandbyLimitMs() : readLimitMs();
+  const paid = kind ? paidNow(kind, a, now, limit) : null;
   const weekly = winNow(a.weekly_remaining_pct, a.weekly_observed_at, a.weekly_resets_at, now, limit);
   const five = winNow(a.five_hour_remaining_pct, a.five_hour_observed_at, a.five_hour_resets_at, now, limit);
   return { weekly, five, paid, has: weekly.was != null || five.was != null, next: Math.min(weekly.next, five.next, paid ? paid.next : Infinity) };
@@ -3737,7 +3762,7 @@ function budgetArm(at) {
   }, Math.min(2147483647, Math.max(0, at - Date.now()) + 20));
 }
 function budgetPeers() {
-  const src = SNAP?.budget?.peers || null, now = Date.now(), every = readLimitMs();
+  const src = SNAP?.budget?.peers || null, now = Date.now(), every = `${readLimitMs()}:${readStandbyLimitMs()}`;
   if (BUDGET_VIEW.src === src && BUDGET_VIEW.every === every && now < BUDGET_VIEW.until) return BUDGET_VIEW.peers;
   const peers = (src || []).map(p => budgetView(p, now)), until = Math.min(Infinity, ...peers.map(p => p.next));
   BUDGET_VIEW = { src, every, until, peers };
@@ -3809,18 +3834,23 @@ function resetText(w, lead = 'resets in ') { // when the window resets, as far a
   return w.was == null ? '' : 'next reset not known';        // a current value from after the reset, or no reset time at all
 }
 function accountDetail(a, col, p) {
-  const n = a.now || acctNow(a, undefined, paidKind(p)), mine = !!(p && a.is_active && cap('budget.refresh')), s = (mine && BUDGET_RF[p.peer_id]) || {}, who = p ? esc(p.peer_id) : '';
-  if (!n.has && !a.last_checked_at && !mine && !(n.paid && n.paid.was)) {
-    return `<div class="meta" style="font-size:14.5px;color:var(--tx2)"><span>○</span><b>${esc(a.account_id)}</b>${a.plan_usd > 0 ? `<span>$${a.plan_usd}/mo</span>` : ''}<span>· standby, not probed yet</span></div>`;
+  const n = a.now || acctNow(a, undefined, paidKind(p));
+  const canRefresh = !!(p && cap('budget.refresh'));
+  const rfKey = p ? (a.is_active ? p.peer_id : `${p.peer_id}:${a.account_id}`) : '';
+  const s = (canRefresh && rfKey && BUDGET_RF[rfKey]) || {};
+  const who = p ? esc(p.peer_id) : '', acctAttr = a.is_active ? '' : ` data-acct="${esc(a.account_id)}"`;
+  const targetLabel = a.is_active ? who : `${who} standby ${esc(a.account_id)}`;
+  const icon = canRefresh ? `<button class="bref ico" data-act="budget-refresh" data-id="${who}"${acctAttr}${s.busy ? ' aria-disabled="true" aria-busy="true"' : ''} aria-label="${s.busy ? 'Refreshing' : 'Refresh'} ${targetLabel} usage" title="${s.busy ? 'Refreshing' : 'Refresh'} ${targetLabel} usage"><svg class="ic" aria-hidden="true"><use href="#i-refresh"/></svg></button>` : '';
+  if (!n.has && !a.last_checked_at && !a.is_active && !(n.paid && n.paid.was)) {
+    const sbNote = !canRefresh ? '' : s.busy ? '<div class="bnote">Refreshing standby account…</div>'
+      : s.note ? `<div class="bnote${s.bad ? ' bad' : ''}">${esc(s.note)}</div>` : '';
+    return `<div style="display:flex;flex-direction:column;gap:4px;padding:8px 12px;border-radius:12px;background:var(--surf2);border:1px solid var(--line)"><div class="meta nowrap${icon ? ' acct-h' : ''}" style="font-size:14.5px;color:var(--tx2)"><span>○</span><b>${esc(a.account_id)}</b>${tag('standby')}<span class="t3">not probed yet</span><span class="spacer"></span>${a.plan_usd > 0 ? `<span class="num">$${a.plan_usd}/mo</span>` : ''}${icon}</div>${sbNote}</div>`;
   }
-  // The refresh control belongs to the active account only: that is the account the server reads. Busy is aria-disabled,
-  // not disabled: the button keeps the keyboard, and a second press does nothing (budgetRefresh).
-  const icon = mine ? `<button class="bref ico" data-act="budget-refresh" data-id="${who}"${s.busy ? ' aria-disabled="true" aria-busy="true"' : ''} aria-label="${s.busy ? 'Refreshing' : 'Refresh'} ${who} usage" title="${s.busy ? 'Refreshing' : 'Refresh'} ${who} usage"><svg class="ic" aria-hidden="true"><use href="#i-refresh"/></svg></button>` : '';
   // A refresh that finished names the account it read and when (the server's time). Its line stays until the page has
   // that account's reading from that time or later, by the server's times only. Any other line stays until the next press.
   const seen = s.ok && s.account != null && ms(s.observed) != null && (p.accounts || []).some(x => x.account_id === s.account && ms(x.last_checked_at) != null && ms(x.last_checked_at) >= ms(s.observed));
   const said = s.ok && s.account != null && s.account !== a.account_id ? `Refreshed ${s.account}. New figures appear when the page updates.` : s.note;
-  const note = !mine ? '' : s.busy ? '<div class="bnote">Refreshing…</div>'
+  const note = !canRefresh ? '' : s.busy ? `<div class="bnote">${a.is_active ? 'Refreshing…' : 'Probing standby account…'}</div>`
     : s.note && !seen ? `<div class="bnote${s.bad ? ' bad' : ''}">${esc(said)}${s.signIn ? ` <button class="btn sm ghost" style="padding:0;min-height:0" data-act="settings" data-id="${who}" aria-label="Sign in, then refresh ${who} usage">Sign in</button>` : ''}</div>` : '';
   const oldMark = [n.weekly, n.five].some(w => w.state === 'old' || w.state === 'reset') ? '· old reading' : '';
   const read = n.has || a.last_checked_at
@@ -3902,19 +3932,22 @@ function budgetRefreshSaid(peer, r, d) { // what one answer means, in one short 
   return { note: known || `Refresh did not finish (${reason || code || 'HTTP ' + r.status}). It was not sent again.`, bad: true };
 }
 function budgetDraw() { renderBudget(); if (PEER_OPEN && PEER_MODE === 'overview') renderPeer(); }
-async function budgetRefresh(peer) {
-  const s = BUDGET_RF[peer] || (BUDGET_RF[peer] = {});
+async function budgetRefresh(peer, accountId = '') {
+  const rfKey = accountId ? `${peer}:${accountId}` : peer;
+  const s = BUDGET_RF[rfKey] || (BUDGET_RF[rfKey] = {});
   if (s.busy) return;                                    // one request at a time for a tile; the next press starts afresh
   const stop = new AbortController(), tok = tokenForRequests(), headers = { 'Content-Type': 'application/json', 'X-PeerSwarm-Session': '1' };
   if (tok) headers['X-Operator-Token'] = tok;
+  const payload = accountId ? { peer_id: peer, account_id: accountId } : { peer_id: peer };
+  const limitMs = accountId ? Math.max(BUDGET_RF_LIMIT_MS, 45000) : BUDGET_RF_LIMIT_MS;
   Object.assign(s, { busy: true, note: '', bad: false, signIn: false, ok: false, account: null, observed: null }); budgetDraw(); $('budgetStatus').textContent = '';
-  const answer = fetch('/api/operator/budget-refresh', { method: 'POST', credentials: 'same-origin', signal: stop.signal, headers, body: JSON.stringify({ peer_id: peer }) })
-    .then(async (r) => { let d = null; try { d = await r.json(); } catch {} return budgetRefreshSaid(peer, r, d); });
+  const answer = fetch('/api/operator/budget-refresh', { method: 'POST', credentials: 'same-origin', signal: stop.signal, headers, body: JSON.stringify(payload) })
+    .then(async (r) => { let d = null; try { d = await r.json(); } catch {} return budgetRefreshSaid(accountId ? `${peer}/${accountId}` : peer, r, d); });
   let timer = 0;
-  const out = await Promise.race([answer, new Promise((done) => { timer = setTimeout(done, BUDGET_RF_LIMIT_MS); })]).catch(() => null);
+  const out = await Promise.race([answer, new Promise((done) => { timer = setTimeout(done, limitMs); })]).catch(() => null);
   clearTimeout(timer); stop.abort();                     // whatever is still out is given up: a late answer changes nothing
   Object.assign(s, { busy: false }, out || { note: 'No answer came back, so the result is not known. It was not sent again.', bad: true });
-  budgetDraw(); $('budgetStatus').textContent = `${peer}: ${s.note}`;
+  budgetDraw(); $('budgetStatus').textContent = `${accountId ? `${peer}/${accountId}` : peer}: ${s.note}`;
 }
 let BURST_PEER = '';
 const BUDGET_OV_BUSY = Object.create(null);
@@ -4054,7 +4087,104 @@ function renderBudget() {
       ? `${fmtTok(tot24)} tok${b.total_monthly_usd ? ` · $${Math.round(b.total_monthly_usd)}/mo plans` : ''}`
       : (b.total_monthly_usd ? `$${Math.round(b.total_monthly_usd)}/mo in plans` : 'tokens')));
   put('budgetGrid', peers.map(p => budgetRow(p)).join('') || '<div class="empty">No budget data yet.</div>');
+  renderUtilityUsage(b.utility_usage);
+  renderOpenRouterUsage(b.openrouter_usage);
   if (UI.tab === 'budget') drawTokenChart();
+}
+const UTIL_COLORS = {
+  mail_chat: '#2563eb',
+  work_reviews: '#d97706',
+  status_pulse: '#059669',
+  screen_check: '#7c3aed',
+  questions: '#db2777',
+  followups: '#0891b2',
+  other: '#64748b',
+};
+function fmtTinyUsd(v) {
+  const n = Number(v || 0);
+  if (!isFinite(n) || n <= 0) return '$0.00';
+  if (n < 0.01) return '$' + n.toFixed(4);
+  if (n < 10) return '$' + n.toFixed(2);
+  return '$' + n.toFixed(1);
+}
+function renderUtilityUsage(u) {
+  const el = $('budgetUtilityCard'); if (!el) return;
+  const areas = (u && Array.isArray(u.areas)) ? u.areas : [];
+  if (!areas.length) {
+    put('budgetUtilityCard', `<div class="card"><div class="card-h"><div class="card-t">Internal DeepSeek utility (24 h)</div></div><div class="card-b"><div class="t3">No internal DeepSeek utility calls recorded in the last 24 h.</div></div></div>`);
+    return;
+  }
+  const r = 52, cx = 70, cy = 70, circ = 2 * Math.PI * r;
+  let offset = 0;
+  const slices = areas.map((a, idx) => {
+    const pctVal = Math.max(0, Number(a.share_pct || 0));
+    const dash = (pctVal / 100) * circ;
+    const col = UTIL_COLORS[a.area] || ['#2563eb', '#d97706', '#059669', '#7c3aed', '#db2777', '#0891b2', '#64748b'][idx % 7];
+    const seg = `<circle cx="${cx}" cy="${cy}" r="${r}" fill="none" stroke="${col}" stroke-width="20" stroke-dasharray="${dash.toFixed(2)} ${(circ - dash).toFixed(2)}" stroke-dashoffset="${(-offset).toFixed(2)}"><title>${esc(a.label)}: ${pctVal.toFixed(1)}% (${a.calls} calls)</title></circle>`;
+    offset += dash;
+    return seg;
+  }).join('');
+  const centerTop = u.total_cost_usd > 0 ? fmtTinyUsd(u.total_cost_usd) : `${Number(u.total_calls || 0).toLocaleString()}`;
+  const centerSub = u.total_cost_usd > 0 ? `${Number(u.total_calls || 0).toLocaleString()} calls` : 'calls (24 h)';
+  const rows = areas.map((a, idx) => {
+    const col = UTIL_COLORS[a.area] || ['#2563eb', '#d97706', '#059669', '#7c3aed', '#db2777', '#0891b2', '#64748b'][idx % 7];
+    const totTok = (a.input_tokens || 0) + (a.cache_read_tokens || 0) + (a.output_tokens || 0);
+    const tokCell = totTok > 0 ? `${fmtTok(a.input_tokens || 0)} / ${fmtTok(a.cache_read_tokens || 0)} / ${fmtTok(a.output_tokens || 0)}` : '–';
+    const costCell = a.cost_usd > 0 ? fmtTinyUsd(a.cost_usd) : '–';
+    return `<tr><td><i class="util-dot" style="background:${col}"></i><b style="color:var(--tx)">${esc(a.label)}</b></td><td class="num">${Number(a.calls || 0).toLocaleString()}</td><td class="num">${tokCell}</td><td class="num">${costCell}</td><td class="num"><b>${Number(a.share_pct || 0).toFixed(1)}%</b></td></tr>`;
+  }).join('');
+  const histNote = u.has_unmetered_history ? ' · share by call count while 24 h token metering fills in' : '';
+  put('budgetUtilityCard', `<div class="card">
+    <div class="card-h"><div class="card-t">Internal DeepSeek utility (24 h)</div><span class="spacer"></span><span class="t3 num">${Number(u.total_calls || 0).toLocaleString()} calls${u.total_tokens > 0 ? ` · ${fmtTok(u.total_tokens)} tok` : ''}${u.total_cost_usd > 0 ? ` · ${fmtTinyUsd(u.total_cost_usd)}` : ''}</span></div>
+    <div class="card-b">
+      <div class="util-wrap">
+        <div class="util-pie" aria-label="Internal DeepSeek utility usage breakdown">
+          <svg viewBox="0 0 140 140" role="img"><circle cx="${cx}" cy="${cy}" r="${r}" fill="none" stroke="var(--surf2)" stroke-width="20"/>${slices}</svg>
+          <div class="util-pie-c"><b>${esc(centerTop)}</b><span>${esc(centerSub)}</span></div>
+        </div>
+        <div class="util-tbl-wrap">
+          <table class="or-tbl">
+            <thead><tr><th>Area</th><th class="num">Calls</th><th class="num">In / Cache / Out</th><th class="num">Est. Cost</th><th class="num">Share</th></tr></thead>
+            <tbody>${rows}</tbody>
+          </table>
+          ${histNote ? `<div class="t3" style="margin-top:6px;font-size:12px">${esc(histNote.slice(3))}</div>` : ''}
+        </div>
+      </div>
+    </div>
+  </div>`);
+}
+function renderOpenRouterUsage(or) {
+  const el = $('budgetOpenRouterCard'); if (!el) return;
+  const models = (or && Array.isArray(or.models)) ? or.models : [];
+  const metaBits = [];
+  if (or && typeof or.byok_usage_daily_usd === 'number') metaBits.push(`OR daily BYOK ${fmtTinyUsd(or.byok_usage_daily_usd)}`);
+  if (or && typeof or.key_usage_daily_usd === 'number' && or.key_usage_daily_usd > 0) metaBits.push(`direct ${fmtTinyUsd(or.key_usage_daily_usd)}`);
+  if (or && typeof or.credits_remaining_usd === 'number') metaBits.push(`credits ${fmtTinyUsd(or.credits_remaining_usd)} left`);
+  if (or && or.snapshot_at) metaBits.push(`polled ${agoWords(or.snapshot_at)}`);
+  const metaHtml = metaBits.length ? `<div class="t3 num" style="margin-bottom:8px;font-size:12.5px">${esc(metaBits.join(' · '))}</div>` : '';
+  if (!models.length) {
+    put('budgetOpenRouterCard', `<div class="card"><div class="card-h"><div class="card-t">OpenRouter models (24 h)</div></div><div class="card-b">${metaHtml}<div class="t3">No metered OpenRouter model calls recorded in the last 24 h yet.</div></div></div>`);
+    return;
+  }
+  const rows = models.map(m => {
+    const srcTag = (m.sources && m.sources.length) ? ` <span class="t3" style="font-size:11.5px">${esc(m.sources.join('+'))}</span>` : '';
+    const hit = m.cache_hit_pct != null ? `${Number(m.cache_hit_pct).toFixed(0)}%` : '–';
+    return `<tr><td><b style="color:var(--tx)">${esc(m.model)}</b>${srcTag}</td><td class="num">${Number(m.calls || 0).toLocaleString()}</td><td class="num">${fmtTok(m.input_tokens || 0)}</td><td class="num">${fmtTok(m.cache_read_tokens || 0)}</td><td class="num">${hit}</td><td class="num">${fmtTok(m.output_tokens || 0)}</td><td class="num"><b>${fmtTinyUsd(m.cost_usd)}</b></td></tr>`;
+  }).join('');
+  const totHit = or.overall_cache_hit_pct != null ? `${Number(or.overall_cache_hit_pct).toFixed(0)}%` : '–';
+  const hrsCount = Array.isArray(or.hourly) ? or.hourly.length : 0;
+  put('budgetOpenRouterCard', `<div class="card">
+    <div class="card-h"><div class="card-t">OpenRouter models (24 h)</div><span class="spacer"></span><span class="t3 num">${fmtTinyUsd(or.total_24h_cost_usd)}${hrsCount ? ` · ${hrsCount} active h` : ''}</span></div>
+    <div class="card-b">${metaHtml}
+      <div style="overflow-x:auto">
+        <table class="or-tbl">
+          <thead><tr><th>Model</th><th class="num">Calls</th><th class="num">Input</th><th class="num">Cache Read</th><th class="num">Cache Hit</th><th class="num">Output</th><th class="num">24 h Cost</th></tr></thead>
+          <tbody>${rows}</tbody>
+          <tfoot><tr><td>Total (${models.length} model${models.length === 1 ? '' : 's'})</td><td class="num">${Number(or.total_24h_calls || 0).toLocaleString()}</td><td class="num">${fmtTok(or.total_24h_input_tokens || 0)}</td><td class="num">${fmtTok(or.total_24h_cache_read_tokens || 0)}</td><td class="num">${totHit}</td><td class="num">${fmtTok(or.total_24h_output_tokens || 0)}</td><td class="num">${fmtTinyUsd(or.total_24h_cost_usd)}</td></tr></tfoot>
+        </table>
+      </div>
+    </div>
+  </div>`);
 }
 
 function renderTab() {
@@ -9576,7 +9706,7 @@ const ACT = {
   'att-view'(d) { openImage(d.id); },
   'att-open'(d) { openAttText(d.id); },
   settings() { openSettings(); },
-  'budget-refresh'(d) { budgetRefresh(d.id); },
+  'budget-refresh'(d) { budgetRefresh(d.id, d.acct || ''); },
   'budget-override'(d) { budgetSetOverride(d.id, d.on === '1'); },
   'budget-burst'(d) { openBurstDialog(d.id); },
   'burst-confirm'() { confirmBurst(); },
