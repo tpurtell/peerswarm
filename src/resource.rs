@@ -2708,14 +2708,14 @@ fn stop_container_best_effort(container: &str, ssh_host: Option<&str>) {
 
 pub fn manual_release(conn: &mut Connection, seq: i64, force: bool) -> Result<()> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let row: Option<(String, i64, i64, Option<i64>)> = tx
+    let row: Option<(String, i64, i64, Option<i64>, String)> = tx
         .query_row(
-            "SELECT state, pid, pid_start_ticks, fenced_job_id FROM resource_tickets WHERE seq = ?1",
+            "SELECT state, pid, pid_start_ticks, fenced_job_id, resources_json FROM resource_tickets WHERE seq = ?1",
             params![seq],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
         )
-        .ok();
-    let Some((state, pid, ticks, fenced_job_id)) = row else {
+        .optional()?;
+    let Some((state, pid, ticks, fenced_job_id, resources_json)) = row else {
         bail!("resource ticket #{seq} not found");
     };
     if state == "released" {
@@ -2744,7 +2744,13 @@ pub fn manual_release(conn: &mut Connection, seq: i64, force: bool) -> Result<()
         "resource.release",
         "operator",
         &format!("Manually released resource ticket #{seq}"),
-        None,
+        Some(&serde_json::json!({
+            "ticket_seq": seq,
+            "forced": force,
+            "fenced_job_id": fenced_job_id,
+            "resources": serde_json::from_str::<serde_json::Value>(&resources_json)?,
+            "cleanup_verified_by_peerswarm": false,
+        })),
     )?;
     tx.commit()?;
     Ok(())
@@ -2949,6 +2955,43 @@ capacity = 3
         .unwrap();
         let ws = Workspace::load_from_root(repo).unwrap();
         (tmp, ws)
+    }
+
+    #[test]
+    fn test_canceled_local_hardware_ticket_is_not_granted() {
+        let (_tmp, ws) = make_item85_test_workspace();
+        let mut conn = crate::db::open_workspace_db(&ws).unwrap();
+        conn.execute(
+            "INSERT INTO jobs (id, name, unit_name, workdir, command, log_path,
+                exit_file, started_at, exec_mode, cancel_requested)
+             VALUES (1, 'fixture', 'stop.service', '.', 'true', 'log', 'exit',
+                     CURRENT_TIMESTAMP, 'local', 1)",
+            [],
+        ).unwrap();
+        let (pid, ticks) = current_pid_and_ticks();
+        conn.execute(
+            r#"INSERT INTO resource_tickets (seq, job_id, resources_json, state,
+                pid, pid_start_ticks, created_at)
+             VALUES (1, 1, '["gpu0"]', 'queued', ?1, ?2, CURRENT_TIMESTAMP)"#,
+            params![pid, ticks],
+        ).unwrap();
+        assert!(try_grant_ticket(
+            &ws, &mut conn, 1, &["gpu0".into()], true, false, Some(30),
+            false, 5, &HashSet::new(), None,
+        ).unwrap().is_none());
+        let allocations: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM resource_allocations", [], |r| r.get(0),
+        ).unwrap();
+        assert_eq!(allocations, 0);
+        // A terminal CPU-only stop remains an ordinary successful read.
+        conn.execute(
+            r#"INSERT INTO jobs (id,name,unit_name,workdir,command,log_path,exit_file,
+                       started_at,exec_mode,status,locks_json)
+                VALUES (2,'cpu','cpu.service','.','true','log','exit',CURRENT_TIMESTAMP,
+                        'local','stopped','["build"]')"#,
+            [],
+        ).unwrap();
+        assert_eq!(crate::jobs::stop_job(&ws, &conn, "2").unwrap().status, "stopped");
     }
 
     #[test]

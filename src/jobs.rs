@@ -4985,7 +4985,7 @@ fn retain_local_hardware_on_stop(conn: &Connection, job_id: i64) -> Result<usize
     Ok(held)
 }
 
-fn require_local_hardware_cleanup(conn: &Connection, job: &JobRecord) -> Result<()> {
+fn warn_local_hardware_cleanup(conn: &Connection, job: &JobRecord) -> Result<()> {
     if effective_exec_mode(job) == "local" {
         let held: i64 = conn.query_row(
             "SELECT COUNT(*) FROM resource_tickets WHERE fenced_job_id = ?1 AND state = 'held'",
@@ -4993,8 +4993,8 @@ fn require_local_hardware_cleanup(conn: &Connection, job: &JobRecord) -> Result<
             |r| r.get(0),
         )?;
         if held > 0 {
-            bail!(
-                "Job #{} stopped, but {held} hardware ticket(s) remain held: verify job-owned server cleanup on every host before authorizing release",
+            eprintln!(
+                "Job #{} stopped, but {held} hardware ticket(s) remain held: verify job-owned server cleanup on every host before authorizing release (see resource status)",
                 job.id,
             );
         }
@@ -5024,7 +5024,7 @@ pub fn stop_job(ws: &Workspace, conn: &Connection, target: &str) -> Result<JobRe
                     );
                 }
             }
-            require_local_hardware_cleanup(conn, &job)?;
+            warn_local_hardware_cleanup(conn, &job)?;
             return Ok(job);
         }
         let now = now_iso();
@@ -5263,20 +5263,27 @@ pub fn stop_job(ws: &Workspace, conn: &Connection, target: &str) -> Result<JobRe
             Ok(after)
         }
         StopPlan::StopLocal { job, newly_held } => {
+            let stop_result = stop_local_supervisor_unit(&job, local_stop_deadline);
             if newly_held > 0 {
                 let subject = format!("Job #{}: hardware lease retained pending cleanup", job.id);
                 let body = format!(
                     "{newly_held} hardware ticket(s) remain held pending verification that this job's servers are gone on every host."
                 );
-                let _ = mail::send_mail(ws, conn, mail::SendMailInput {
+                if let Err(err) = mail::send_mail(ws, conn, mail::SendMailInput {
                     from_peer: "operator",
                     to_target: job.peer_id.as_deref().unwrap_or(&ws.config.project.master),
                     kind: "alert", priority: "high", subject: &subject, body: &body,
                     item_id: job.item_id, tier_hint: None, thread_id: None,
                     artifact_path: None, allow_nudge: true,
-                });
+                }) {
+                    let summary = format!("Job #{} cleanup-pending alert delivery failed: {err}", job.id);
+                    eprintln!("{summary}");
+                    if let Err(log_err) = log_event(conn, "resource.cleanup_alert_failed", "system", &summary, None) {
+                        eprintln!("Failed recording cleanup alert error: {log_err}");
+                    }
+                }
             }
-            stop_local_supervisor_unit(&job, local_stop_deadline)?;
+            stop_result?;
             let now = now_iso();
             conn.execute(
                 "UPDATE jobs
@@ -5314,7 +5321,7 @@ pub fn stop_job(ws: &Workspace, conn: &Connection, target: &str) -> Result<JobRe
                 &format!("Stopped durable job #{} '{}' ({})", job.id, job.name, job.unit_name),
                 None,
             )?;
-            require_local_hardware_cleanup(conn, &job)?;
+            warn_local_hardware_cleanup(conn, &job)?;
             get_job(conn, job.id)
         }
         StopPlan::StopDirectRemote { job } => {
@@ -7110,7 +7117,7 @@ mod tests {
         assert_eq!(ticket(2), ("held".into(), None, Some(100.0)));
         assert_eq!(ticket(3), ("released".into(), None, None));
         assert_eq!(ticket(4), ("held".into(), None, Some(100.0)));
-        assert!(require_local_hardware_cleanup(&conn, &get_job(&conn, 1).unwrap()).is_err());
+        warn_local_hardware_cleanup(&conn, &get_job(&conn, 1).unwrap()).unwrap();
         let alerts: i64 = conn.query_row(
             "SELECT COUNT(*) FROM events WHERE kind = 'resource.cleanup_pending'", [],
             |r| r.get(0),
@@ -7122,6 +7129,20 @@ mod tests {
             |r| r.get(0),
         ).unwrap();
         assert_eq!(allocated, 1);
+
+        // A terminal stop is a successful idempotent read, not a false cleanup claim.
+        // This branch never invokes a process or systemd.
+        std::fs::write(tmp.path().join("peerswarm.toml"),
+            "[project]\nname=\"fixture\"\nmaster=\"agy\"\n[peers.agy]\ncli=\"agy\"\nvendor=\"google\"\nmodel=\"m\"\n").unwrap();
+        let ws = Workspace::load_from_root(tmp.path().to_path_buf()).unwrap();
+        conn.execute("UPDATE jobs SET status = 'stopped' WHERE id = 1", []).unwrap();
+        assert_eq!(stop_job(&ws, &conn, "1").unwrap().status, "stopped");
+        assert_eq!(stop_job(&ws, &conn, "1").unwrap().status, "stopped");
+        let still_held: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM resource_tickets WHERE seq=1 AND state='held' AND fenced_job_id=1",
+            [], |r| r.get(0),
+        ).unwrap();
+        assert_eq!(still_held, 1);
     }
 
     fn mk_job(
