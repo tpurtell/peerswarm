@@ -2376,8 +2376,12 @@ pub fn release_ticket_with_reason(conn: &mut Connection, seq: i64, reason: &str)
 
     tx.execute("DELETE FROM resource_allocations WHERE ticket_seq = ?1", params![seq])?;
     tx.execute(
-        "UPDATE resource_tickets SET state = 'released', released_at = ?1 WHERE seq = ?2 AND state != 'released'",
-        params![now_iso(), seq],
+        "UPDATE resource_tickets
+            SET state = 'released',
+                released_at = ?1,
+                cancel_reason = COALESCE(cancel_reason, ?2)
+          WHERE seq = ?3 AND state != 'released'",
+        params![now_iso(), reason, seq],
     )?;
     tx.commit()?;
     Ok(())
