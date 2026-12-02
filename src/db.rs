@@ -9,7 +9,7 @@ use std::time::Duration;
 // Forward-only schema rule: every schema or column change (including any ensure_column) MUST bump SCHEMA_VERSION.
 // Keep migrations strictly additive while pre-guard v23 binaries may still open the DB: pre-guard v23 runs
 // CREATE/ALTER in autocommit before writing schema_meta.version, so destructive drops require retiring pre-guard binaries first.
-pub const SCHEMA_VERSION: &str = "23";
+pub const SCHEMA_VERSION: &str = "24";
 
 const SCHEMA_SQL: &str = r#"
 CREATE TABLE IF NOT EXISTS schema_meta (
@@ -813,6 +813,7 @@ fn verify_same_version_schema(conn: &Connection, target_version: &str) -> Result
             );
         }
     }
+    crate::github_intake::verify_receipt_schema(conn)?;
     Ok(())
 }
 
@@ -853,6 +854,10 @@ fn ensure_column(conn: &Connection, table: &str, column: &str, col_def: &str) ->
 fn run_schema_migrations(conn: &Connection) -> Result<()> {
     conn.execute_batch(SCHEMA_SQL)?;
     conn.execute_batch(crate::github_intake::SCHEMA)?;
+    crate::github_intake::verify_receipt_schema(conn)?;
+    conn.execute_batch("CREATE INDEX IF NOT EXISTS idx_items_gh_issue ON items(gh_issue_number);
+        CREATE INDEX IF NOT EXISTS idx_items_gh_pr ON items(gh_pr_number);
+        CREATE INDEX IF NOT EXISTS idx_merges_gh_pr ON merges(gh_pr_number);")?;
     conn.execute_batch(crate::colab::SCHEMA)?;
     for &(table, column, col_def) in ENSURED_COLUMNS {
         ensure_column(conn, table, column, col_def)?;
@@ -886,10 +891,8 @@ fn open_db_for_version(path: &Path, target_version: &str) -> Result<Connection> 
                 "database schema v{db_ver} is newer than this peerswarm binary (v{expected_ver}); upgrade peerswarm (forward-only DB)"
             );
         }
-        // Intentional: this guard stays at SCHEMA_VERSION = "23" so existing complete v23
-        // workspaces open with zero DDL/writes (including keeping any existing journal mode).
-        // The first version bump (e.g. v23 -> v24) takes the migration path below and
-        // atomically installs both non-downgrade triggers.
+        // Same-version opens perform no DDL or writes. A version bump takes
+        // the migration path below and installs the non-downgrade triggers.
         if db_ver == expected_ver {
             verify_same_version_schema(&conn, target_version)?;
             apply_connection_pragmas(&conn)?;

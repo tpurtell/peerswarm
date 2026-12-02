@@ -1,0 +1,741 @@
+{
+  "repo": "demo/project",
+  "number": 19,
+  "create": {
+    "operation": "create",
+    "started_at": "2026-11-30T10:00:00Z",
+    "finished_at": "2026-11-30T10:00:00Z",
+    "expected": {
+      "title": "Local PR",
+      "body": "Local change",
+      "head_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "head_ref": "work/codex/fixture",
+      "base_ref": "dev",
+      "draft": false,
+      "commit_oids": [
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      ]
+    },
+    "pull": {
+      "id": 2019,
+      "node_id": "PR_fixture19",
+      "number": 19,
+      "url": "https://api.github.com/repos/demo/project/issues/19",
+      "html_url": "https://github.com/demo/project/pull/19",
+      "pull_request": {
+        "url": "https://api.github.com/repos/demo/project/pulls/19",
+        "merged_at": null
+      },
+      "user": {
+        "id": 42,
+        "login": "owner"
+      },
+      "title": "Local PR",
+      "body": "Local change",
+      "created_at": "2026-11-30T10:00:00Z",
+      "updated_at": "2026-11-30T10:00:00Z",
+      "state": "open",
+      "closed_at": null,
+      "labels": [],
+      "assignees": [],
+      "milestone": null,
+      "locked": false,
+      "draft": false,
+      "active_lock_reason": null,
+      "state_reason": null,
+      "issue_url": "https://api.github.com/repos/demo/project/issues/19",
+      "head": {
+        "ref": "work/codex/fixture",
+        "sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "repo": {
+          "full_name": "demo/project"
+        }
+      },
+      "base": {
+        "ref": "dev",
+        "repo": {
+          "full_name": "demo/project"
+        }
+      },
+      "merged": false,
+      "merged_at": null,
+      "merge_commit_sha": null
+    },
+    "issue": {
+      "id": 1019,
+      "node_id": "PR_fixture19",
+      "number": 19,
+      "url": "https://api.github.com/repos/demo/project/issues/19",
+      "html_url": "https://github.com/demo/project/pull/19",
+      "pull_request": {
+        "url": "https://api.github.com/repos/demo/project/pulls/19",
+        "merged_at": null
+      },
+      "user": {
+        "id": 42,
+        "login": "owner"
+      },
+      "title": "Local PR",
+      "body": "Local change",
+      "created_at": "2026-11-30T10:00:00Z",
+      "updated_at": "2026-11-30T10:00:00Z",
+      "state": "open",
+      "closed_at": null,
+      "labels": [],
+      "assignees": [],
+      "milestone": null,
+      "locked": false,
+      "draft": false,
+      "active_lock_reason": null,
+      "state_reason": null
+    },
+    "merge_sha": null,
+    "before_issue": null,
+    "proof": {
+      "before": null,
+      "after": {
+        "captured_at": "2026-11-30T10:00:01Z",
+        "timeline_pages": [
+          {
+            "after": null,
+            "server_at": "2026-11-30T10:00:01Z",
+            "pr": {
+              "id": "PR_fixture19",
+              "number": 19,
+              "repository": {
+                "nameWithOwner": "demo/project"
+              },
+              "updatedAt": "2026-11-30T10:00:00Z",
+              "lastEditedAt": null,
+              "headRefOid": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+              "timelineItems": {
+                "totalCount": 1,
+                "pageInfo": {
+                  "hasNextPage": false,
+                  "endCursor": "cursor-last"
+                },
+                "nodes": [
+                  {
+                    "__typename": "PullRequestCommit",
+                    "id": "commit-node-1",
+                    "commit": {
+                      "oid": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+                    }
+                  }
+                ]
+              }
+            }
+          }
+        ],
+        "edit_pages": [
+          {
+            "after": null,
+            "server_at": "2026-11-30T10:00:01Z",
+            "pr": {
+              "id": "PR_fixture19",
+              "number": 19,
+              "repository": {
+                "nameWithOwner": "demo/project"
+              },
+              "updatedAt": "2026-11-30T10:00:00Z",
+              "lastEditedAt": null,
+              "headRefOid": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+              "userContentEdits": {
+                "totalCount": 0,
+                "pageInfo": {
+                  "hasNextPage": false,
+                  "endCursor": null
+                },
+                "nodes": []
+              }
+            }
+          }
+        ]
+      },
+      "confirmed_after": {
+        "captured_at": "2026-11-30T10:00:02Z",
+        "timeline_pages": [
+          {
+            "after": null,
+            "server_at": "2026-11-30T10:00:02Z",
+            "pr": {
+              "id": "PR_fixture19",
+              "number": 19,
+              "repository": {
+                "nameWithOwner": "demo/project"
+              },
+              "updatedAt": "2026-11-30T10:00:00Z",
+              "lastEditedAt": null,
+              "headRefOid": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+              "timelineItems": {
+                "totalCount": 1,
+                "pageInfo": {
+                  "hasNextPage": false,
+                  "endCursor": "cursor-last"
+                },
+                "nodes": [
+                  {
+                    "__typename": "PullRequestCommit",
+                    "id": "commit-node-1",
+                    "commit": {
+                      "oid": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+                    }
+                  }
+                ]
+              }
+            }
+          }
+        ],
+        "edit_pages": [
+          {
+            "after": null,
+            "server_at": "2026-11-30T10:00:02Z",
+            "pr": {
+              "id": "PR_fixture19",
+              "number": 19,
+              "repository": {
+                "nameWithOwner": "demo/project"
+              },
+              "updatedAt": "2026-11-30T10:00:00Z",
+              "lastEditedAt": null,
+              "headRefOid": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+              "userContentEdits": {
+                "totalCount": 0,
+                "pageInfo": {
+                  "hasNextPage": false,
+                  "endCursor": null
+                },
+                "nodes": []
+              }
+            }
+          }
+        ]
+      },
+      "confirmed_issue": {
+        "id": 1019,
+        "node_id": "PR_fixture19",
+        "number": 19,
+        "url": "https://api.github.com/repos/demo/project/issues/19",
+        "html_url": "https://github.com/demo/project/pull/19",
+        "pull_request": {
+          "url": "https://api.github.com/repos/demo/project/pulls/19",
+          "merged_at": null
+        },
+        "user": {
+          "id": 42,
+          "login": "owner"
+        },
+        "title": "Local PR",
+        "body": "Local change",
+        "created_at": "2026-11-30T10:00:00Z",
+        "updated_at": "2026-11-30T10:00:00Z",
+        "state": "open",
+        "closed_at": null,
+        "labels": [],
+        "assignees": [],
+        "milestone": null,
+        "locked": false,
+        "draft": false,
+        "active_lock_reason": null,
+        "state_reason": null
+      },
+      "confirmed_pull": {
+        "id": 2019,
+        "node_id": "PR_fixture19",
+        "number": 19,
+        "url": "https://api.github.com/repos/demo/project/issues/19",
+        "html_url": "https://github.com/demo/project/pull/19",
+        "pull_request": {
+          "url": "https://api.github.com/repos/demo/project/pulls/19",
+          "merged_at": null
+        },
+        "user": {
+          "id": 42,
+          "login": "owner"
+        },
+        "title": "Local PR",
+        "body": "Local change",
+        "created_at": "2026-11-30T10:00:00Z",
+        "updated_at": "2026-11-30T10:00:00Z",
+        "state": "open",
+        "closed_at": null,
+        "labels": [],
+        "assignees": [],
+        "milestone": null,
+        "locked": false,
+        "draft": false,
+        "active_lock_reason": null,
+        "state_reason": null,
+        "issue_url": "https://api.github.com/repos/demo/project/issues/19",
+        "head": {
+          "ref": "work/codex/fixture",
+          "sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "repo": {
+            "full_name": "demo/project"
+          }
+        },
+        "base": {
+          "ref": "dev",
+          "repo": {
+            "full_name": "demo/project"
+          }
+        },
+        "merged": false,
+        "merged_at": null,
+        "merge_commit_sha": null
+      },
+      "operation": {
+        "kind": "api_create",
+        "response": {
+          "id": 2019,
+          "node_id": "PR_fixture19",
+          "number": 19,
+          "url": "https://api.github.com/repos/demo/project/issues/19",
+          "html_url": "https://github.com/demo/project/pull/19",
+          "pull_request": {
+            "url": "https://api.github.com/repos/demo/project/pulls/19",
+            "merged_at": null
+          },
+          "user": {
+            "id": 42,
+            "login": "owner"
+          },
+          "title": "Local PR",
+          "body": "Local change",
+          "created_at": "2026-11-30T10:00:00Z",
+          "updated_at": "2026-11-30T10:00:00Z",
+          "state": "open",
+          "closed_at": null,
+          "labels": [],
+          "assignees": [],
+          "milestone": null,
+          "locked": false,
+          "draft": false,
+          "active_lock_reason": null,
+          "state_reason": null,
+          "issue_url": "https://api.github.com/repos/demo/project/issues/19",
+          "head": {
+            "ref": "work/codex/fixture",
+            "sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "repo": {
+              "full_name": "demo/project"
+            }
+          },
+          "base": {
+            "ref": "dev",
+            "repo": {
+              "full_name": "demo/project"
+            }
+          },
+          "merged": false,
+          "merged_at": null,
+          "merge_commit_sha": null
+        }
+      }
+    }
+  },
+  "merge": {
+    "operation": "merge",
+    "started_at": "2026-11-30T10:01:00Z",
+    "finished_at": "2026-11-30T10:01:00Z",
+    "expected": {
+      "title": "Local PR",
+      "body": "Local change",
+      "head_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "head_ref": "work/codex/fixture",
+      "base_ref": "dev",
+      "draft": false,
+      "commit_oids": [
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      ]
+    },
+    "pull": {
+      "id": 2019,
+      "node_id": "PR_fixture19",
+      "number": 19,
+      "url": "https://api.github.com/repos/demo/project/issues/19",
+      "html_url": "https://github.com/demo/project/pull/19",
+      "pull_request": {
+        "url": "https://api.github.com/repos/demo/project/pulls/19",
+        "merged_at": "2026-11-30T10:01:00Z"
+      },
+      "user": {
+        "id": 42,
+        "login": "owner"
+      },
+      "title": "Local PR",
+      "body": "Local change",
+      "created_at": "2026-11-30T10:00:00Z",
+      "updated_at": "2026-11-30T10:01:00Z",
+      "state": "closed",
+      "closed_at": "2026-11-30T10:01:00Z",
+      "labels": [],
+      "assignees": [],
+      "milestone": null,
+      "locked": false,
+      "draft": false,
+      "active_lock_reason": null,
+      "state_reason": null,
+      "issue_url": "https://api.github.com/repos/demo/project/issues/19",
+      "head": {
+        "ref": "work/codex/fixture",
+        "sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "repo": {
+          "full_name": "demo/project"
+        }
+      },
+      "base": {
+        "ref": "dev",
+        "repo": {
+          "full_name": "demo/project"
+        }
+      },
+      "merged": true,
+      "merged_at": "2026-11-30T10:01:00Z",
+      "merge_commit_sha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    },
+    "issue": {
+      "id": 1019,
+      "node_id": "PR_fixture19",
+      "number": 19,
+      "url": "https://api.github.com/repos/demo/project/issues/19",
+      "html_url": "https://github.com/demo/project/pull/19",
+      "pull_request": {
+        "url": "https://api.github.com/repos/demo/project/pulls/19",
+        "merged_at": "2026-11-30T10:01:00Z"
+      },
+      "user": {
+        "id": 42,
+        "login": "owner"
+      },
+      "title": "Local PR",
+      "body": "Local change",
+      "created_at": "2026-11-30T10:00:00Z",
+      "updated_at": "2026-11-30T10:01:00Z",
+      "state": "closed",
+      "closed_at": "2026-11-30T10:01:00Z",
+      "labels": [],
+      "assignees": [],
+      "milestone": null,
+      "locked": false,
+      "draft": false,
+      "active_lock_reason": null,
+      "state_reason": null
+    },
+    "merge_sha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    "before_issue": {
+      "id": 1019,
+      "node_id": "PR_fixture19",
+      "number": 19,
+      "url": "https://api.github.com/repos/demo/project/issues/19",
+      "html_url": "https://github.com/demo/project/pull/19",
+      "pull_request": {
+        "url": "https://api.github.com/repos/demo/project/pulls/19",
+        "merged_at": null
+      },
+      "user": {
+        "id": 42,
+        "login": "owner"
+      },
+      "title": "Local PR",
+      "body": "Local change",
+      "created_at": "2026-11-30T10:00:00Z",
+      "updated_at": "2026-11-30T10:00:00Z",
+      "state": "open",
+      "closed_at": null,
+      "labels": [],
+      "assignees": [],
+      "milestone": null,
+      "locked": false,
+      "draft": false,
+      "active_lock_reason": null,
+      "state_reason": null
+    },
+    "proof": {
+      "before": {
+        "captured_at": "2026-11-30T10:00:59Z",
+        "timeline_pages": [
+          {
+            "after": null,
+            "server_at": "2026-11-30T10:00:59Z",
+            "pr": {
+              "id": "PR_fixture19",
+              "number": 19,
+              "repository": {
+                "nameWithOwner": "demo/project"
+              },
+              "updatedAt": "2026-11-30T10:00:00Z",
+              "lastEditedAt": null,
+              "headRefOid": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+              "timelineItems": {
+                "totalCount": 1,
+                "pageInfo": {
+                  "hasNextPage": false,
+                  "endCursor": "cursor-last"
+                },
+                "nodes": [
+                  {
+                    "__typename": "PullRequestCommit",
+                    "id": "commit-node-1",
+                    "commit": {
+                      "oid": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+                    }
+                  }
+                ]
+              }
+            }
+          }
+        ],
+        "edit_pages": [
+          {
+            "after": null,
+            "server_at": "2026-11-30T10:00:59Z",
+            "pr": {
+              "id": "PR_fixture19",
+              "number": 19,
+              "repository": {
+                "nameWithOwner": "demo/project"
+              },
+              "updatedAt": "2026-11-30T10:00:00Z",
+              "lastEditedAt": null,
+              "headRefOid": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+              "userContentEdits": {
+                "totalCount": 0,
+                "pageInfo": {
+                  "hasNextPage": false,
+                  "endCursor": null
+                },
+                "nodes": []
+              }
+            }
+          }
+        ]
+      },
+      "after": {
+        "captured_at": "2026-11-30T10:01:01Z",
+        "timeline_pages": [
+          {
+            "after": null,
+            "server_at": "2026-11-30T10:01:01Z",
+            "pr": {
+              "id": "PR_fixture19",
+              "number": 19,
+              "repository": {
+                "nameWithOwner": "demo/project"
+              },
+              "updatedAt": "2026-11-30T10:01:00Z",
+              "lastEditedAt": null,
+              "headRefOid": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+              "timelineItems": {
+                "totalCount": 3,
+                "pageInfo": {
+                  "hasNextPage": false,
+                  "endCursor": "cursor-last"
+                },
+                "nodes": [
+                  {
+                    "__typename": "PullRequestCommit",
+                    "id": "commit-node-1",
+                    "commit": {
+                      "oid": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+                    }
+                  },
+                  {
+                    "__typename": "MergedEvent",
+                    "id": "merged-node",
+                    "createdAt": "2026-11-30T10:01:00Z",
+                    "commit": {
+                      "oid": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+                    }
+                  },
+                  {
+                    "__typename": "ClosedEvent",
+                    "id": "closed-node",
+                    "createdAt": "2026-11-30T10:01:00Z"
+                  }
+                ]
+              }
+            }
+          }
+        ],
+        "edit_pages": [
+          {
+            "after": null,
+            "server_at": "2026-11-30T10:01:01Z",
+            "pr": {
+              "id": "PR_fixture19",
+              "number": 19,
+              "repository": {
+                "nameWithOwner": "demo/project"
+              },
+              "updatedAt": "2026-11-30T10:01:00Z",
+              "lastEditedAt": null,
+              "headRefOid": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+              "userContentEdits": {
+                "totalCount": 0,
+                "pageInfo": {
+                  "hasNextPage": false,
+                  "endCursor": null
+                },
+                "nodes": []
+              }
+            }
+          }
+        ]
+      },
+      "confirmed_after": {
+        "captured_at": "2026-11-30T10:01:02Z",
+        "timeline_pages": [
+          {
+            "after": null,
+            "server_at": "2026-11-30T10:01:02Z",
+            "pr": {
+              "id": "PR_fixture19",
+              "number": 19,
+              "repository": {
+                "nameWithOwner": "demo/project"
+              },
+              "updatedAt": "2026-11-30T10:01:00Z",
+              "lastEditedAt": null,
+              "headRefOid": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+              "timelineItems": {
+                "totalCount": 3,
+                "pageInfo": {
+                  "hasNextPage": false,
+                  "endCursor": "cursor-last"
+                },
+                "nodes": [
+                  {
+                    "__typename": "PullRequestCommit",
+                    "id": "commit-node-1",
+                    "commit": {
+                      "oid": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+                    }
+                  },
+                  {
+                    "__typename": "MergedEvent",
+                    "id": "merged-node",
+                    "createdAt": "2026-11-30T10:01:00Z",
+                    "commit": {
+                      "oid": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+                    }
+                  },
+                  {
+                    "__typename": "ClosedEvent",
+                    "id": "closed-node",
+                    "createdAt": "2026-11-30T10:01:00Z"
+                  }
+                ]
+              }
+            }
+          }
+        ],
+        "edit_pages": [
+          {
+            "after": null,
+            "server_at": "2026-11-30T10:01:02Z",
+            "pr": {
+              "id": "PR_fixture19",
+              "number": 19,
+              "repository": {
+                "nameWithOwner": "demo/project"
+              },
+              "updatedAt": "2026-11-30T10:01:00Z",
+              "lastEditedAt": null,
+              "headRefOid": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+              "userContentEdits": {
+                "totalCount": 0,
+                "pageInfo": {
+                  "hasNextPage": false,
+                  "endCursor": null
+                },
+                "nodes": []
+              }
+            }
+          }
+        ]
+      },
+      "confirmed_issue": {
+        "id": 1019,
+        "node_id": "PR_fixture19",
+        "number": 19,
+        "url": "https://api.github.com/repos/demo/project/issues/19",
+        "html_url": "https://github.com/demo/project/pull/19",
+        "pull_request": {
+          "url": "https://api.github.com/repos/demo/project/pulls/19",
+          "merged_at": "2026-11-30T10:01:00Z"
+        },
+        "user": {
+          "id": 42,
+          "login": "owner"
+        },
+        "title": "Local PR",
+        "body": "Local change",
+        "created_at": "2026-11-30T10:00:00Z",
+        "updated_at": "2026-11-30T10:01:00Z",
+        "state": "closed",
+        "closed_at": "2026-11-30T10:01:00Z",
+        "labels": [],
+        "assignees": [],
+        "milestone": null,
+        "locked": false,
+        "draft": false,
+        "active_lock_reason": null,
+        "state_reason": null
+      },
+      "confirmed_pull": {
+        "id": 2019,
+        "node_id": "PR_fixture19",
+        "number": 19,
+        "url": "https://api.github.com/repos/demo/project/issues/19",
+        "html_url": "https://github.com/demo/project/pull/19",
+        "pull_request": {
+          "url": "https://api.github.com/repos/demo/project/pulls/19",
+          "merged_at": "2026-11-30T10:01:00Z"
+        },
+        "user": {
+          "id": 42,
+          "login": "owner"
+        },
+        "title": "Local PR",
+        "body": "Local change",
+        "created_at": "2026-11-30T10:00:00Z",
+        "updated_at": "2026-11-30T10:01:00Z",
+        "state": "closed",
+        "closed_at": "2026-11-30T10:01:00Z",
+        "labels": [],
+        "assignees": [],
+        "milestone": null,
+        "locked": false,
+        "draft": false,
+        "active_lock_reason": null,
+        "state_reason": null,
+        "issue_url": "https://api.github.com/repos/demo/project/issues/19",
+        "head": {
+          "ref": "work/codex/fixture",
+          "sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "repo": {
+            "full_name": "demo/project"
+          }
+        },
+        "base": {
+          "ref": "dev",
+          "repo": {
+            "full_name": "demo/project"
+          }
+        },
+        "merged": true,
+        "merged_at": "2026-11-30T10:01:00Z",
+        "merge_commit_sha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+      },
+      "operation": {
+        "kind": "api_merge",
+        "response": {
+          "merged": true,
+          "sha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "message": "Pull Request successfully merged"
+        }
+      }
+    }
+  }
+}

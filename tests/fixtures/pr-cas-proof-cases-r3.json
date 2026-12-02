@@ -1,0 +1,37 @@
+{
+  "description": "Constructed CAS receipt cases. Offsets are integer seconds from epoch below. PR numbers identify source timing patterns only. GitHub-derived timestamps do not prove a historical landing.",
+  "epoch": "2026-11-30T10:01:00Z",
+  "source_fixture_sha256": "0d31f0a0a815478e3b92723223126b003aafc1ce427a48ec658fa099a0b76544",
+  "columns": ["push_started", "push_finished", "merged_at", "closed_at", "updated_at", "merged_event_at", "closed_event_at", "first_complete_server_at", "confirmation_server_at"],
+  "timings": {
+    "2949_pattern": [0, 1, 2, 3, 3, 2, 3, 4, 5],
+    "2956_pattern": [0, 1, 2, 2, 3, 2, 3, 4, 5],
+    "one_second_async": [0, 1, 2, 2, 2, 2, 2, 3, 4],
+    "two_seconds_async": [0, 1, 3, 3, 3, 3, 3, 4, 5],
+    "last_budgeted_probe": [0, 1, 15, 16, 16, 15, 16, 18, 19],
+    "unexplained_update": [0, 1, 2, 2, 3, 2, 2, 4, 5],
+    "closure_before_merge": [0, 1, 3, 2, 3, 3, 2, 4, 5],
+    "before_push": [0, 1, -1, 2, 3, -1, 3, 4, 5],
+    "event_after_upper_before_confirmation": [0, 1, 2, 2, 3, 2, 5, 4, 6]
+  },
+  "cases": [
+    {"name": "observed_2949_shape", "timing": "2949_pattern", "polls": ["open", "merged"], "condition": "clean", "accept": true},
+    {"name": "observed_2956_shape", "timing": "2956_pattern", "polls": ["open", "open", "merged"], "condition": "clean", "accept": true},
+    {"name": "one_second_async", "timing": "one_second_async", "polls": ["open", "merged"], "condition": "clean", "accept": true},
+    {"name": "two_seconds_async", "timing": "two_seconds_async", "polls": ["open", "open", "merged"], "condition": "clean", "accept": true},
+    {"name": "label_during_wait", "timing": "2956_pattern", "polls": ["open", "merged"], "condition": "LabeledEvent", "accept": false},
+    {"name": "approval_during_wait", "timing": "2956_pattern", "polls": ["open", "merged"], "condition": "PullRequestReview", "accept": false},
+    {"name": "extra_closure_during_wait", "timing": "2956_pattern", "polls": ["open", "merged"], "condition": "ClosedEvent", "accept": false},
+    {"name": "body_edit_and_undo_during_wait", "timing": "2956_pattern", "polls": ["open", "merged"], "condition": "edit_undo", "accept": false},
+    {"name": "wrong_merge_sha", "timing": "2956_pattern", "polls": ["open", "wrong_sha"], "condition": "wrong_merge_sha", "accept": false},
+    {"name": "before_push_start", "timing": "before_push", "polls": ["merged"], "condition": "clean", "accept": false},
+    {"name": "later_than_first_complete", "timing": "event_after_upper_before_confirmation", "polls": ["merged"], "condition": "clean", "accept": false},
+    {"name": "incomplete_first_timeline", "timing": "2956_pattern", "polls": ["merged"], "condition": "missing_page", "accept": false},
+    {"name": "late_appearance_inside_budget", "timing": "last_budgeted_probe", "polls": ["open_until_final_probe", "merged"], "condition": "clean", "accept": true},
+    {"name": "closure_then_merge", "timing": "two_seconds_async", "polls": ["merged"], "condition": "reverse_events", "accept": true},
+    {"name": "manual_update_between_snapshots", "timing": "2956_pattern", "polls": ["merged"], "condition": "confirmation_extra_review", "accept": false},
+    {"name": "unexplained_update_after_closure", "timing": "unexplained_update", "polls": ["merged"], "condition": "clean", "accept": false},
+    {"name": "close_event_in_earlier_second_than_merge_event", "timing": "closure_before_merge", "polls": ["merged"], "condition": "clean", "accept": false},
+    {"name": "never_observed", "timing": "2956_pattern", "polls": ["open_until_deadline"], "condition": "no_completed_merge", "accept": false}
+  ]
+}

@@ -83,6 +83,55 @@ CREATE TABLE IF NOT EXISTS gh_intake_work_items (
     PRIMARY KEY(repo,number)
 );
 CREATE INDEX IF NOT EXISTS idx_gh_intake_work_item ON gh_intake_work_items(item_id,created_local);
+-- Native PR associations are local operation evidence, not operator-created
+-- inbound work items (and do not alter outbound issue mirroring).
+CREATE TABLE IF NOT EXISTS gh_native_pr_links (
+    repo TEXT NOT NULL COLLATE NOCASE,
+    number INTEGER NOT NULL CHECK(number>0),
+    item_id INTEGER NOT NULL REFERENCES items(id) ON DELETE CASCADE,
+    PRIMARY KEY(repo,number)
+);
+-- A receipt can acknowledge one exact PR parent revision, never its comments.
+-- Consumed receipts stay recorded so retries cannot acknowledge a later edit.
+CREATE TABLE IF NOT EXISTS gh_pr_receipts (
+    repo TEXT NOT NULL COLLATE NOCASE,
+    number INTEGER NOT NULL CHECK(number>0),
+    remote_id TEXT NOT NULL,
+    revision TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    lower_at TEXT NOT NULL,
+    operation TEXT NOT NULL CHECK(operation IN ('create','merge')),
+    -- 0 pending, 1 exact revision acknowledged, 2 superseded without acknowledgement.
+    consumed INTEGER NOT NULL DEFAULT 0 CHECK(consumed IN (0,1,2)),
+    retired_revision TEXT,
+    before_revision TEXT,
+    PRIMARY KEY(repo,number,remote_id,revision)
+);
+-- Retain normalized observed PR revisions (even stale/rejected upserts).
+-- A delayed observation of an in-between manual change revokes its receipt.
+CREATE TABLE IF NOT EXISTS gh_pr_observations (
+    repo TEXT NOT NULL COLLATE NOCASE,
+    number INTEGER NOT NULL CHECK(number>0),
+    remote_id TEXT NOT NULL,
+    revision TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY(repo,number,remote_id,revision)
+);
+CREATE INDEX IF NOT EXISTS idx_gh_pr_obs_interval ON gh_pr_observations(repo,number,remote_id,updated_at);
+-- Retain only the immediate predecessor of the currently observed PR revision,
+-- to prove a pre-merge read when polling won the race with receipt recording.
+CREATE TABLE IF NOT EXISTS gh_pr_predecessors (
+    entry_id INTEGER PRIMARY KEY REFERENCES gh_intake(id) ON DELETE CASCADE,
+    revision TEXT NOT NULL,
+    was_read INTEGER NOT NULL CHECK(was_read IN (0,1))
+);
+CREATE TRIGGER IF NOT EXISTS gh_pr_predecessor_update AFTER UPDATE OF revision ON gh_intake
+WHEN OLD.revision <> NEW.revision AND OLD.feed='issues' AND OLD.kind='pr'
+BEGIN
+    DELETE FROM gh_pr_predecessors WHERE entry_id=OLD.id;
+    INSERT INTO gh_pr_predecessors(entry_id,revision,was_read)
+    VALUES(OLD.id,OLD.revision,COALESCE(OLD.read_revision=OLD.revision,0));
+END;
 CREATE TABLE IF NOT EXISTS gh_intake_proposals (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     intake_id INTEGER NOT NULL REFERENCES gh_intake(id),
@@ -96,6 +145,79 @@ CREATE TABLE IF NOT EXISTS gh_intake_proposals (
     UNIQUE(intake_id,revision)
 );
 "#;
+
+/// Reject incompatible experimental schemas instead of polling with an old
+/// trigger or missing receipt columns. Additive missing relations are created
+/// by SCHEMA; no unreviewed repair or downgrade overwrites user data.
+pub(crate) fn verify_receipt_schema(conn:&Connection)->Result<()> {
+    // SQLite stores a CREATE statement without IF NOT EXISTS. Compare the
+    // complete reviewed definitions (constraints, keys, and trigger body),
+    // allowing formatting only, not an experimental schema with similar names.
+    fn canonical(sql:&str)->Vec<String> {
+        // SQL tokens, not concatenated characters: TEXT NOT NULL and
+        // TEXTNOTNULL must remain different. Preserve quoted literals exactly.
+        let mut chars=sql.trim().trim_end_matches(';').chars().peekable();
+        let mut tokens=Vec::new();
+        while let Some(ch)=chars.next() {
+            match ch {
+                '-' if chars.peek()==Some(&'-')=>{
+                    chars.next();while let Some(c)=chars.next(){if c=='\n'{break;}}
+                }
+                '/' if chars.peek()==Some(&'*')=>{
+                    chars.next();while let Some(c)=chars.next(){if c=='*' && chars.peek()==Some(&'/'){chars.next();break;}}
+                }
+                '\'' | '"' | '`' => {
+                    let mut token=String::from(ch);
+                    while let Some(c)=chars.next(){
+                        token.push(c);
+                        if c==ch {
+                            if chars.peek()==Some(&ch){token.push(chars.next().unwrap());}
+                            else{break;}
+                        }
+                    }
+                    tokens.push(token);
+                }
+                c if c.is_whitespace()=>{},
+                c if c.is_ascii_alphanumeric() || c=='_'=>{
+                    let mut token=String::from(c.to_ascii_lowercase());
+                    while chars.peek().is_some_and(|v|v.is_ascii_alphanumeric()||*v=='_'){
+                        token.push(chars.next().unwrap().to_ascii_lowercase());
+                    }
+                    tokens.push(token);
+                }
+                c=>{
+                    let mut token=String::from(c.to_ascii_lowercase());
+                    if chars.peek().is_some_and(|v|matches!((c,*v),('<','>')|('<','=')|('>','=')|('!','=')|('=','=')|('|','|'))){
+                        token.push(chars.next().unwrap());
+                    }
+                    tokens.push(token);
+                }
+            }
+        }
+        // sqlite_master drops IF NOT EXISTS from CREATE statements.
+        if tokens.get(2..5).is_some_and(|v|v==["if","not","exists"]){tokens.drain(2..5);}
+        tokens
+    }
+    for (kind,name,end) in [
+        ("TABLE","gh_pr_receipts",");"),
+        ("TABLE","gh_native_pr_links",");"),
+        ("TABLE","gh_pr_predecessors",");"),
+        ("TABLE","gh_pr_observations",");"),
+        ("TRIGGER","gh_pr_predecessor_update","END;"),
+    ] {
+        let marker=format!("CREATE {kind} IF NOT EXISTS {name}");
+        let start=SCHEMA.find(&marker).context("missing expected receipt schema definition")?;
+        let tail=&SCHEMA[start..];
+        let end=tail.find(end).context("missing expected receipt schema end")?+end.len();
+        let expected=canonical(&tail[..end]);
+        let actual:String=conn.query_row("SELECT sql FROM sqlite_master WHERE type=?1 AND name=?2",params![kind.to_ascii_lowercase(),name],|r|r.get(0))?;
+        if canonical(&actual)!=expected {
+            if kind=="TRIGGER" {bail!("incompatible experimental PR predecessor trigger; stop before polling");}
+            bail!("incompatible experimental PR receipt schema: {name}");
+        }
+    }
+    Ok(())
+}
 
 /// Typed errors at the authenticated cache API boundary. Database failures are not input errors.
 #[derive(Debug)]
@@ -273,6 +395,11 @@ fn text(v: &Value, key: &str, limit: usize) -> String {
         .take(limit)
         .collect()
 }
+fn configured_repo(config:&GithubConfig, repo:&str)->bool {
+    config.repo.as_deref().is_some_and(|r|r.eq_ignore_ascii_case(repo))
+        || config.watch_repos.iter().any(|r|r.eq_ignore_ascii_case(repo))
+}
+
 pub(crate) fn validate_repo(repo: &str) -> Result<()> {
     let mut parts = repo.split('/');
     let good = |s: &str| {
@@ -331,6 +458,108 @@ fn still_in_transaction(tx: &Transaction<'_>) -> Result<()> {
     Ok(())
 }
 
+struct NormalizedRow {
+    remote_id: String,
+    updated_at: String,
+    created_at: String,
+    login: Option<String>,
+    author_id: Option<i64>,
+    role: &'static str,
+    number: Option<i64>,
+    kind: &'static str,
+    url: String,
+    title: String,
+    body: String,
+    state: Option<String>,
+    revision: String,
+    legacy_revision: String,
+}
+
+fn normalize_row(config: &GithubConfig, repo: &str, feed: Feed, row: &Value) -> Result<NormalizedRow> {
+    let remote_id = row["id"]
+        .as_i64()
+        .filter(|n| *n > 0)
+        .map(|n| format!("id:{n}"))
+        .or_else(|| {
+            row["node_id"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .map(|s| format!("node:{s}"))
+        })
+        .context("GitHub record missing stable id")?;
+    let updated_at = timestamp_field(row, "updated_at")?;
+    let created_at = timestamp_field(row, "created_at")?;
+    let login = optional_string(&row["user"], "login");
+    let author_id = row["user"]["id"].as_i64();
+    let role = source_role(config, author_id, login.as_deref());
+    let (number, kind) = match feed {
+        Feed::Issues => (
+            row["number"].as_i64(),
+            if row["pull_request"].is_object() {
+                "pr"
+            } else {
+                "issue"
+            },
+        ),
+        Feed::Comments => (comment_number(&row["issue_url"], repo, "issues"), "comment"),
+        Feed::ReviewComments => (
+            comment_number(&row["pull_request_url"], repo, "pulls"),
+            "review_comment",
+        ),
+    };
+    let number = number.filter(|n| *n > 0);
+    let url = optional_string(row, "html_url").unwrap_or_default();
+    // Renderers must treat title/body/url as untrusted data. A link is restricted to GitHub
+    // and its configured repository; arbitrary record URLs are not followed.
+    let prefix = format!("https://github.com/{repo}/");
+    let url = if !url.chars().any(|c| c.is_control() || c.is_whitespace())
+        && url
+            .get(..prefix.len())
+            .is_some_and(|p| p.eq_ignore_ascii_case(&prefix))
+    {
+        url
+    } else {
+        String::new()
+    };
+    let title = text(row, "title", MAX_TITLE_CHARS);
+    let body = text(row, "body", MAX_BODY_CHARS);
+    let state = optional_string(row, "state");
+    // GitHub timestamps have coarse resolution. A stable content revision also
+    // distinguishes edits within one second, so a stale read cannot mark them read.
+    let revision = format!(
+        "{:x}",
+        Sha256::digest(serde_json::to_vec(&(
+            &updated_at,
+            &title,
+            &body,
+            &state,
+            &login,
+            author_id,
+            role,
+            &url,
+            number,
+            kind
+        ))?)
+    );
+    // Do not let truncation hide a same-second edit beyond the display limit.
+    let revision = if row["title"].as_str().is_some_and(|v| v.chars().count() > MAX_TITLE_CHARS)
+        || row["body"].as_str().is_some_and(|v| v.chars().count() > MAX_BODY_CHARS) {
+        format!("{:x}", Sha256::digest(serde_json::to_vec(&(&revision, &row["title"], &row["body"]))?))
+    } else { revision };
+    let legacy_revision=revision.clone();
+    let revision=if feed==Feed::Issues && kind=="pr" {
+        // Same-second metadata edits cannot share an operation receipt revision.
+        let extra=serde_json::json!({
+            "labels":row["labels"],"assignees":row["assignees"],"milestone":row["milestone"]["id"],
+            "locked":row["locked"],"active_lock_reason":row["active_lock_reason"],
+            "draft":row["draft"],"state_reason":row["state_reason"],
+            "merged_at":row["pull_request"]["merged_at"],
+        });
+        format!("{:x}",Sha256::digest(serde_json::to_vec(&(&legacy_revision,extra))?))
+    } else {revision};
+    Ok(NormalizedRow {remote_id,updated_at,created_at,login,author_id,role,number,kind,url,title,body,state,revision,legacy_revision})
+}
+
 fn ingest(
     tx: &Transaction<'_>,
     config: &GithubConfig,
@@ -342,71 +571,18 @@ fn ingest(
 ) -> Result<usize> {
     let mut observations = 0;
     for row in rows {
-        let remote_id = row["id"]
-            .as_i64()
-            .filter(|n| *n > 0)
-            .map(|n| format!("id:{n}"))
-            .or_else(|| {
-                row["node_id"]
-                    .as_str()
-                    .filter(|s| !s.is_empty())
-                    .map(|s| format!("node:{s}"))
-            })
-            .context("GitHub record missing stable id")?;
-        let updated_at = timestamp_field(row, "updated_at")?;
-        let created_at = timestamp_field(row, "created_at")?;
-        let login = optional_string(&row["user"], "login");
-        let author_id = row["user"]["id"].as_i64();
-        let role = source_role(config, author_id, login.as_deref());
-        let (number, kind) = match feed {
-            Feed::Issues => (
-                row["number"].as_i64(),
-                if row["pull_request"].is_object() {
-                    "pr"
-                } else {
-                    "issue"
-                },
-            ),
-            Feed::Comments => (comment_number(&row["issue_url"], repo, "issues"), "comment"),
-            Feed::ReviewComments => (
-                comment_number(&row["pull_request_url"], repo, "pulls"),
-                "review_comment",
-            ),
-        };
-        let number = number.filter(|n| *n > 0);
-        let url = optional_string(row, "html_url").unwrap_or_default();
-        // Renderers must treat title/body/url as untrusted data. A link is restricted to GitHub
-        // and its configured repository; arbitrary record URLs are not followed.
-        let prefix = format!("https://github.com/{repo}/");
-        let url = if !url.chars().any(|c| c.is_control() || c.is_whitespace())
-            && url
-                .get(..prefix.len())
-                .is_some_and(|p| p.eq_ignore_ascii_case(&prefix))
-        {
-            url
-        } else {
-            String::new()
-        };
-        let title = text(row, "title", MAX_TITLE_CHARS);
-        let body = text(row, "body", MAX_BODY_CHARS);
-        let state = optional_string(row, "state");
-        // GitHub timestamps have coarse resolution. A stable content revision also
-        // distinguishes edits within one second, so a stale read cannot mark them read.
-        let revision = format!(
-            "{:x}",
-            Sha256::digest(serde_json::to_vec(&(
-                &updated_at,
-                &title,
-                &body,
-                &state,
-                &login,
-                author_id,
-                role,
-                &url,
-                number,
-                kind
-            ))?)
-        );
+        let NormalizedRow {remote_id,updated_at,created_at,login,author_id,role,number,kind,url,title,body,state,revision,legacy_revision} = normalize_row(config, repo, feed, row)?;
+        // Adopt the richer fingerprint once for an unchanged legacy cached PR.
+        // No historical read marker or tile activity is changed merely by upgrade.
+        let legacy_baseline: Option<(i64,i64,bool)> = if feed==Feed::Issues && kind=="pr" {
+            tx.query_row("SELECT e.id,a.seq,COALESCE(e.read_revision=e.revision,0)
+                FROM gh_intake e JOIN gh_intake_activity a ON a.entry_id=e.id
+                WHERE e.repo=?1 AND e.feed='issues' AND e.remote_id=?2 AND e.revision=?3
+                  AND e.updated_at=?4 AND e.observed_at<=?5
+                  AND NOT EXISTS (SELECT 1 FROM gh_pr_observations o WHERE o.repo=e.repo COLLATE NOCASE AND o.number=e.number AND o.remote_id=e.remote_id)
+                  AND NOT EXISTS (SELECT 1 FROM gh_pr_receipts r WHERE r.repo=e.repo COLLATE NOCASE AND r.number=e.number AND r.remote_id=e.remote_id)",
+                params![repo,remote_id,legacy_revision,updated_at,observed],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional()?
+        } else {None};
         let before = own.before(tx, repo, feed.key(), &remote_id);
         still_in_transaction(tx)?;
         observations += tx.execute(
@@ -420,14 +596,317 @@ fn ingest(
                 observed_at=excluded.observed_at,revision=excluded.revision,
                 read_revision=CASE WHEN excluded.revision<>gh_intake.revision
                     THEN NULL ELSE gh_intake.read_revision END
-             WHERE excluded.updated_at>=gh_intake.updated_at",
+             WHERE excluded.updated_at>gh_intake.updated_at
+                OR (excluded.updated_at=gh_intake.updated_at AND excluded.observed_at>=gh_intake.observed_at)",
             params![repo,feed.key(),remote_id,number,kind,login,author_id,role,title,
                 body,url,state,created_at,updated_at,observed,revision],
         )?;
+        if feed == Feed::Issues && kind == "pr" {
+            if let Some(number) = number {
+                if let Some((id,seq,was_read))=legacy_baseline {
+                    if was_read { tx.execute("UPDATE gh_intake SET read_revision=revision WHERE id=?1",[id])?; }
+                    tx.execute("DELETE FROM gh_intake_activity WHERE entry_id=?1",[id])?;
+                    tx.execute("INSERT INTO gh_intake_activity(seq,entry_id) VALUES(?1,?2)",params![seq,id])?;
+                    tx.execute("DELETE FROM gh_pr_predecessors WHERE entry_id=?1",[id])?;
+                }
+                // Record even stale observations; a delayed in-between manual
+                // revision must retire a pending or previously applied receipt.
+                tx.execute("INSERT OR IGNORE INTO gh_pr_observations(repo,number,remote_id,revision,updated_at)
+                    VALUES(?1,?2,?3,?4,?5)",params![repo,number,remote_id,revision,updated_at])?;
+                apply_pr_receipts(tx, repo, number)?;
+            }
+        }
         own.after(tx, before, repo, &remote_id, row, &revision, &updated_at);
         still_in_transaction(tx)?;
     }
     Ok(observations)
+}
+
+/// A receipt is supplied only by a trusted local caller that just performed
+/// the operation. The remote responses themselves are untrusted data.
+#[derive(Debug, Deserialize)]
+pub struct PrOperationReceipt {
+    pub operation: String,
+    pub started_at: String,
+    pub finished_at: String,
+    pub expected: PrOperationExpected,
+    pub pull: Value,
+    pub issue: Value,
+    pub merge_sha: Option<String>,
+    pub before_issue: Option<Value>,
+    pub proof: Option<Value>,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+pub struct PrOperationExpected {
+    pub title: String,
+    #[serde(deserialize_with="null_body")]
+    pub body: String,
+    pub head_sha: String,
+    pub head_ref: String,
+    pub base_ref: String,
+    pub draft: bool,
+    #[serde(default)]
+    pub commit_oids: Vec<String>,
+}
+
+fn null_body<'de,D:serde::Deserializer<'de>>(d:D)->std::result::Result<String,D::Error>{
+    Ok(Option::<String>::deserialize(d)?.unwrap_or_default())
+}
+
+pub fn read_receipt_file(path:&std::path::Path)->Result<PrOperationReceipt>{
+    use std::io::Read;
+    use std::os::unix::fs::OpenOptionsExt;
+    const LIMIT:u64=16*1024*1024;
+    let file=std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW|libc::O_NONBLOCK).open(path)?;
+    let metadata=file.metadata()?;
+    if !metadata.is_file() || metadata.len()>LIMIT {bail!("receipt must be a regular file no larger than 16 MiB");}
+    let mut bytes=Vec::new();
+    file.take(LIMIT+1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64>LIMIT {bail!("receipt exceeds 16 MiB");}
+    Ok(serde_json::from_slice(&bytes)?)
+}
+
+fn apply_pr_receipts(conn: &Connection, repo: &str, number: i64) -> Result<()> {
+    // A saved in-between revision (including an upsert-rejected late poll)
+    // takes precedence over any local receipt. If the exact receipt was already
+    // applied, its newly discovered manual activity gets a fresh unread seq.
+    let mut affected=conn.prepare("SELECT DISTINCT e.id FROM gh_intake e JOIN gh_pr_receipts r
+        ON r.repo=e.repo COLLATE NOCASE AND r.number=e.number AND r.remote_id=e.remote_id AND r.revision=e.revision
+        WHERE e.repo=?1 COLLATE NOCASE AND e.number=?2 AND e.feed='issues' AND e.kind='pr' AND r.consumed=1
+        AND EXISTS(SELECT 1 FROM gh_pr_observations o WHERE o.repo=r.repo AND o.number=r.number AND o.remote_id=r.remote_id
+            AND o.updated_at BETWEEN r.lower_at AND r.updated_at AND o.revision<>r.revision
+            AND (r.before_revision IS NULL OR o.revision<>r.before_revision))")?;
+    let affected=affected.query_map(params![repo,number],|r|r.get::<_,i64>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
+    for id in affected {
+        conn.execute("UPDATE gh_intake SET read_revision=NULL WHERE id=?1",[id])?;
+        conn.execute("DELETE FROM gh_intake_activity WHERE entry_id=?1",[id])?;
+        conn.execute("INSERT INTO gh_intake_activity(entry_id) VALUES(?1)",[id])?;
+    }
+    conn.execute("UPDATE gh_pr_receipts AS r SET consumed=2,retired_revision=NULL
+        WHERE r.repo=?1 AND r.number=?2 AND r.consumed IN (0,1)
+        AND EXISTS(SELECT 1 FROM gh_pr_observations o WHERE o.repo=r.repo AND o.number=r.number AND o.remote_id=r.remote_id
+            AND o.updated_at BETWEEN r.lower_at AND r.updated_at AND o.revision<>r.revision
+            AND (r.before_revision IS NULL OR o.revision<>r.before_revision))",params![repo,number])?;
+    // Never alter a read state unless the current cached parent is an exact
+    // unconsumed receipt. No tile or thread-level acknowledgement is performed.
+    conn.execute("UPDATE gh_intake AS e SET read_revision=revision
+        WHERE e.repo=?1 COLLATE NOCASE AND e.number=?2 AND e.feed='issues' AND e.kind='pr'
+        AND EXISTS (SELECT 1 FROM gh_pr_receipts r WHERE r.repo=e.repo COLLATE NOCASE
+            AND r.number=e.number AND r.remote_id=e.remote_id AND r.revision=e.revision AND r.consumed=0)",
+        params![repo,number])?;
+    conn.execute("UPDATE gh_pr_receipts AS r SET consumed=1
+        WHERE r.repo=?1 AND r.number=?2 AND r.consumed=0
+        AND EXISTS (SELECT 1 FROM gh_intake e WHERE e.repo=r.repo COLLATE NOCASE AND e.number=r.number
+            AND e.feed='issues' AND e.kind='pr' AND e.remote_id=r.remote_id AND e.revision=r.revision)",
+        params![repo,number])?;
+    // Also retire a pending receipt when an equally/newer dated but different
+    // revision is observed. A delayed or repeated call may not erase newer activity.
+    conn.execute("UPDATE gh_pr_receipts AS r SET consumed=2, retired_revision=(
+            SELECT e.revision FROM gh_intake e WHERE e.repo=r.repo COLLATE NOCASE AND e.number=r.number
+                AND e.feed='issues' AND e.kind='pr' AND e.updated_at>=r.updated_at
+                AND (r.before_revision IS NULL OR e.revision<>r.before_revision)
+            ORDER BY e.updated_at DESC,e.observed_at DESC LIMIT 1)
+        WHERE r.repo=?1 AND r.number=?2 AND r.consumed=0
+        AND EXISTS (SELECT 1 FROM gh_intake e WHERE e.repo=r.repo COLLATE NOCASE AND e.number=r.number
+            AND e.feed='issues' AND e.kind='pr' AND e.updated_at>=r.updated_at
+            AND (r.before_revision IS NULL OR e.revision<>r.before_revision))",
+        params![repo,number])?;
+    Ok(())
+}
+
+fn sha_valid(s: &str) -> bool { s.len()==40 && s.bytes().all(|b| b.is_ascii_hexdigit()) }
+
+fn validate_operation(config: &GithubConfig, repo: &str, number: i64, r: &PrOperationReceipt) -> Result<NormalizedRow> {
+    let p = &r.pull;
+    let i = &r.issue;
+    let e = &r.expected;
+    let url = format!("https://github.com/{repo}/pull/{number}");
+    let issue_url = format!("https://api.github.com/repos/{repo}/issues/{number}");
+    let pull_url = format!("https://api.github.com/repos/{repo}/pulls/{number}");
+    let matches_url = |value: &Value, expected: &str| value.as_str().is_some_and(|v| v.eq_ignore_ascii_case(expected));
+    fn body(v: &Value) -> Option<&str> { match v.get("body") { Some(Value::Null) => Some(""), Some(Value::String(s)) => Some(s.as_str()), _ => None } }
+    if !sha_valid(&e.head_sha)
+        || p["number"].as_i64()!=Some(number) || i["number"].as_i64()!=Some(number)
+        || !matches_url(&p["html_url"],&url) || !matches_url(&i["html_url"],&url)
+        || !matches_url(&p["issue_url"],&issue_url) || !matches_url(&i["url"],&issue_url)
+        || !matches_url(&i["pull_request"]["url"],&pull_url)
+        || !matches_url(&p["base"]["repo"]["full_name"],repo)
+        || p["head"]["sha"].as_str()!=Some(e.head_sha.as_str())
+        || p["head"]["ref"].as_str()!=Some(e.head_ref.as_str())
+        || p["base"]["ref"].as_str()!=Some(e.base_ref.as_str())
+        || p["draft"].as_bool()!=Some(e.draft)
+        || p["title"].as_str()!=Some(e.title.as_str()) || i["title"].as_str()!=Some(e.title.as_str())
+        || body(p)!=Some(e.body.as_str()) || body(i)!=Some(e.body.as_str())
+        || p["user"]["id"].as_i64().filter(|v| *v>0).is_none()
+        || p["user"]["id"]!=i["user"]["id"] || p["user"]["login"]!=i["user"]["login"]
+        || p["created_at"]!=i["created_at"] || p["updated_at"]!=i["updated_at"]
+        || p["state"]!=i["state"] || p["closed_at"]!=i["closed_at"]
+        || i["id"].as_i64().filter(|v| *v>0).is_none()
+    { bail!("PR operation readback does not match expected identity/content"); }
+    let start = parse_timestamp(&r.started_at)?;
+    let finish = parse_timestamp(&r.finished_at)?;
+    let updated = parse_timestamp(p["updated_at"].as_str().context("missing operation timestamp")?)?;
+    // GitHub operation timestamps are second-granular. Do not use a generous
+    // capture window or accept post-operation modifications.
+    let cas=crate::github_pr_proof::is_cas(r);
+    if start>finish || (!cas && (updated.timestamp()<start.timestamp() || updated.timestamp()>finish.timestamp())) {
+        bail!("PR readback timestamp is outside trusted operation interval");
+    }
+    match r.operation.as_str() {
+        "create" if p["state"]=="open" && p["merged"].as_bool()==Some(false)
+            && p["created_at"]==p["updated_at"] && p["closed_at"].is_null()
+            && p["merged_at"].is_null() => {},
+        "merge" if p["state"]=="closed" && p["merged"].as_bool()==Some(true)
+            && (cas || (p["merged_at"]==p["updated_at"] && p["closed_at"]==p["updated_at"]))
+            && r.merge_sha.as_deref().is_some_and(|sha| sha_valid(sha) && p["merge_commit_sha"].as_str()==Some(sha))
+            => {},
+        _=>bail!("PR lifecycle readback does not prove the requested operation"),
+    }
+    crate::github_pr_proof::validate(repo, number, r)?;
+    let normalized = normalize_row(config, repo, Feed::Issues, i)?;
+    if normalized.kind!="pr" || normalized.number!=Some(number) || normalized.url.is_empty() {
+        bail!("invalid PR parent receipt");
+    }
+    Ok(normalized)
+}
+
+pub fn record_pr_receipt(conn: &Connection, config: &GithubConfig, repo: &str, number: i64, receipt: &PrOperationReceipt) -> Result<ReceiptStatus> {
+    validate_repo(repo)?;
+    if number<=0 { bail!("invalid PR number"); }
+    if !configured_repo(config,repo) { bail!("PR receipt requires a configured GitHub repository"); }
+    let normalized = validate_operation(config,repo,number,receipt)?;
+    let tx = Transaction::new_unchecked(conn,TransactionBehavior::Immediate)?;
+    let mut before_revision = None;
+    let mut lower_at = normalized.updated_at.clone();
+    if receipt.operation == "merge" {
+        // A local merge cannot erase an unseen manual change that happened
+        // before the operation. Its pre-mutation parent must already be known.
+        let before = receipt.before_issue.as_ref().context("merge receipt needs a pre-operation issue snapshot")?;
+        let prior = normalize_row(config,repo,Feed::Issues,before)?;
+        let expected = &receipt.expected;
+        if prior.kind!="pr" || prior.number!=Some(number) || prior.remote_id!=normalized.remote_id
+            || prior.url!=normalized.url || prior.state.as_deref()!=Some("open")
+            || before["title"].as_str()!=Some(expected.title.as_str())
+            || match before.get("body") {Some(Value::Null)=>Some(""),Some(Value::String(s))=>Some(s.as_str()),_=>None}!=Some(expected.body.as_str())
+            || prior.created_at!=normalized.created_at || prior.author_id!=normalized.author_id
+            || prior.updated_at>normalized.updated_at
+            || (!crate::github_pr_proof::is_cas(receipt) && parse_timestamp(&prior.updated_at)?.timestamp()>parse_timestamp(&receipt.started_at)?.timestamp())
+        { bail!("pre-merge PR snapshot does not match the local operation"); }
+        let known: bool = tx.query_row("SELECT
+            (EXISTS (SELECT 1 FROM gh_intake WHERE repo=?1 COLLATE NOCASE AND number=?2
+                AND feed='issues' AND kind='pr' AND remote_id=?3 AND revision=?4 AND read_revision=revision)
+            OR EXISTS (SELECT 1 FROM gh_intake e JOIN gh_pr_predecessors p ON p.entry_id=e.id
+                WHERE e.repo=?1 COLLATE NOCASE AND e.number=?2 AND e.feed='issues' AND e.kind='pr'
+                    AND e.remote_id=?3 AND e.revision=?6 AND p.revision=?4 AND p.was_read=1)
+            OR EXISTS (SELECT 1 FROM gh_pr_receipts WHERE repo=?1 AND number=?2 AND remote_id=?3
+                AND revision=?4 AND (consumed IN (0,1) OR (consumed=2 AND retired_revision=?6))))
+            AND NOT EXISTS (SELECT 1 FROM gh_intake WHERE repo=?1 COLLATE NOCASE AND number=?2
+                AND feed='issues' AND kind='pr' AND remote_id=?3 AND revision<>?4
+                AND revision<>?6 AND updated_at>=?5)
+            AND NOT EXISTS (SELECT 1 FROM gh_intake e JOIN gh_pr_predecessors p ON p.entry_id=e.id
+                WHERE e.repo=?1 COLLATE NOCASE AND e.number=?2 AND e.feed='issues' AND e.kind='pr'
+                    AND e.remote_id=?3 AND e.revision=?6 AND (p.revision<>?4 OR p.was_read=0))",
+            params![repo,number,prior.remote_id,prior.revision,prior.updated_at,normalized.revision], |r| r.get(0))?;
+        if !known { bail!("pre-merge PR had unacknowledged or unproven activity"); }
+        lower_at=prior.updated_at;
+        before_revision = Some(prior.revision);
+    }
+    tx.execute("INSERT OR IGNORE INTO gh_pr_receipts(repo,number,remote_id,revision,updated_at,lower_at,operation,before_revision)
+        VALUES(?1,?2,?3,?4,?5,?6,?7,?8)", params![repo,number,normalized.remote_id,normalized.revision,normalized.updated_at,lower_at,receipt.operation,before_revision])?;
+    apply_pr_receipts(&tx,repo,number)?;
+    let consumed: i64 = tx.query_row("SELECT consumed FROM gh_pr_receipts WHERE repo=?1 AND number=?2 AND remote_id=?3 AND revision=?4",
+        params![repo,number,normalized.remote_id,normalized.revision], |r|r.get(0))?;
+    tx.commit()?;
+    Ok(match consumed {0=>ReceiptStatus::Pending,1=>ReceiptStatus::Applied,_=>ReceiptStatus::Retired})
+}
+
+#[derive(Debug,Clone,Copy,PartialEq,Eq,Serialize)]
+#[serde(rename_all="snake_case")]
+pub enum ReceiptStatus { Pending, Applied, Retired }
+
+/// Merge PR number and item source association are separate local facts.
+/// A valid merge identity must retain the exact PR number even if an
+/// unrelated native item conflict requires operator resolution.
+pub struct PrLinkParts {
+    pub merge: Option<Result<()>>,
+    pub item: Option<Result<()>>,
+    pub item_skipped: Option<&'static str>,
+}
+
+pub fn record_pr_link(conn: &Connection, config: &GithubConfig, repo: &str, number: i64, item_id: Option<i64>, merge_id: Option<i64>) -> Result<()> {
+    let parts=record_pr_link_parts(conn,config,repo,number,item_id,merge_id,None)?;
+    if let Some(r)=parts.merge {r?;}
+    if let Some(r)=parts.item {r?;}
+    Ok(())
+}
+
+pub fn record_pr_link_parts(conn:&Connection,config:&GithubConfig,repo:&str,number:i64,item_id:Option<i64>,merge_id:Option<i64>,expected:Option<&PrOperationExpected>)->Result<PrLinkParts>{
+    validate_repo(repo)?;
+    if number<=0 {bail!("invalid PR number");}
+    if !configured_repo(config,repo) {bail!("PR association requires a configured GitHub repository");}
+    let mut parts=PrLinkParts{merge:None,item:None,item_skipped:None};
+    let mut item=item_id;
+    if let Some(id)=merge_id {
+        match record_merge_pr_number(conn,config,repo,number,item_id,id,expected) {
+            Ok(resolved)=>{item=resolved;parts.merge=Some(Ok(()));}
+            Err(e)=>{
+                parts.merge=Some(Err(e));
+                if item_id.is_some(){parts.item_skipped=Some("item link not attempted because supplied merge identity failed");}
+                return Ok(parts);
+            }
+        }
+    }
+    if let Some(id)=item {parts.item=Some(record_native_pr_item(conn,config,repo,number,id));}
+    Ok(parts)
+}
+
+fn record_merge_pr_number(conn:&Connection,config:&GithubConfig,repo:&str,number:i64,item_id:Option<i64>,id:i64,expected:Option<&PrOperationExpected>)->Result<Option<i64>>{
+    if !config.repo.as_deref().is_some_and(|r|r.eq_ignore_ascii_case(repo)) {
+        bail!("merge PR associations require the configured primary repository");
+    }
+    let tx=Transaction::new_unchecked(conn,TransactionBehavior::Immediate)?;
+    let (merge_item,pr,branch,base,head,status):(Option<i64>,Option<i64>,String,String,Option<String>,String)=tx.query_row(
+        "SELECT item_id,gh_pr_number,branch,base_branch,head_sha,status FROM merges WHERE id=?1",[id],
+        |r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?)))?;
+    if status=="rejected" {bail!("cannot associate PR with a rejected merge");}
+    if let Some(e)=expected {
+        if !sha_valid(&e.head_sha)||branch!=e.head_ref||base!=e.base_ref
+            || !head.as_deref().is_some_and(|h|h.len()>=12 && h.len()<=40
+                && h.bytes().all(|b|b.is_ascii_hexdigit()) && e.head_sha.starts_with(h)) {
+            bail!("PR association conflicts with trusted merge branch/head/base");
+        }
+    }
+    if pr.is_some_and(|n|n!=number)||matches!((item_id,merge_item),(Some(a),Some(b)) if a!=b){
+        bail!("PR association conflicts with trusted merge");
+    }
+    if tx.execute("UPDATE merges SET gh_pr_number=?1 WHERE id=?2 AND gh_pr_number IS NULL",params![number,id])?!=0 {
+        crate::db::log_event(&tx,"github_intake.merge_pr_link","local",
+            &format!("Recorded local merge #{id} PR {repo} #{number}"),
+            Some(&serde_json::json!({"repo":repo,"number":number,"merge_id":id})))?;
+    }
+    tx.commit()?;
+    Ok(item_id.or(merge_item))
+}
+
+fn record_native_pr_item(conn:&Connection,config:&GithubConfig,repo:&str,number:i64,id:i64)->Result<()>{
+    let tx=Transaction::new_unchecked(conn,TransactionBehavior::Immediate)?;
+    let link=resolve_thread_link(&tx,config,repo,number,"pr")?;
+    if matches!(&link,ThreadLink::Conflict(_))||matches!(&link,ThreadLink::Item(other) if *other!=id) {
+        bail!("PR already has a conflicting local work item association");
+    }
+    let conflict:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM gh_native_pr_links WHERE repo=?1 AND number=?2 AND item_id<>?3)",
+        params![repo,number,id],|r|r.get(0))?;
+    if conflict {bail!("PR already has a conflicting native association");}
+    let exists:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM items WHERE id=?1)",[id],|r|r.get(0))?;
+    if !exists {bail!("local work item not found");}
+    if tx.execute("INSERT OR IGNORE INTO gh_native_pr_links(repo,number,item_id) VALUES(?1,?2,?3)",params![repo,number,id])?!=0 {
+        crate::db::log_event(&tx,"github_intake.native_pr_link","local",
+            &format!("Recorded local PR item association for {repo} #{number}"),
+            Some(&serde_json::json!({"repo":repo,"number":number,"item_id":id})))?;
+    }
+    tx.commit()?;
+    Ok(())
 }
 
 fn read_cursor(conn: &Connection, repo: &str, feed: Feed) -> Result<Option<DateTime<Utc>>> {
@@ -489,7 +968,8 @@ fn poll_feed(
     bail!("GitHub intake page limit reached; cursor unchanged")
 }
 
-pub(crate) fn poll_with(
+/// Poll through an injected read-only fetcher (also used by hermetic integration fixtures).
+pub fn poll_with(
     conn: &mut Connection,
     config: &GithubConfig,
     started: DateTime<Utc>,
@@ -700,6 +1180,8 @@ pub struct ThreadSummary {
     pub unread: bool,
     pub through: i64,
     pub work_item_id: Option<i64>,
+    pub work_item_conflict: bool,
+    pub work_item_candidates: Vec<i64>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -839,7 +1321,7 @@ fn thread_summaries(
             repo: r.get(0)?, number: r.get(1)?, kind: r.get(2)?, title: r.get(3)?,
             state: r.get(4)?, url: r.get(5)?, latest_at: r.get(6)?, latest_id: r.get(7)?,
             entry_count: r.get(8)?, unread_count, owner_unread: r.get(10)?,
-            contributor_unread: r.get(11)?, unread: unread_count > 0, through: r.get(12)?, work_item_id: r.get(13)?,
+            contributor_unread: r.get(11)?, unread: unread_count > 0, through: r.get(12)?, work_item_id: r.get(13)?, work_item_conflict: false, work_item_candidates: Vec::new(),
         })
     })?.collect::<rusqlite::Result<Vec<_>>>()?;
     let stats = if include_stats {
@@ -875,7 +1357,7 @@ fn thread_summaries(
 }
 
 pub fn thread_list_payload(
-    conn: &Connection, role: Option<&str>, unread: bool, sort: &str, limit: usize, offset: usize,
+    conn: &Connection, config: &GithubConfig, role: Option<&str>, unread: bool, sort: &str, limit: usize, offset: usize,
     filters: ThreadListFilters<'_>,
 ) -> IntakeResult<Value> {
     let limit = limit.clamp(1, 100);
@@ -885,6 +1367,7 @@ pub fn thread_list_payload(
     let mut threads = page.rows;
     let more = threads.len() > limit;
     threads.truncate(limit);
+    for thread in &mut threads { resolve_summary_link(&tx, config, thread)?; }
     let repositories = {
         let mut stmt = tx.prepare("SELECT MIN(repo) FROM (
             SELECT repo FROM gh_intake UNION ALL SELECT repo FROM gh_intake_poll
@@ -927,48 +1410,35 @@ fn work_item_summary(conn: &Connection, id: i64) -> IntakeResult<ThreadWorkItem>
     })
 }
 
-fn existing_thread_item(
-    conn: &Connection,
-    config: &GithubConfig,
-    thread: &ThreadSummary,
-) -> IntakeResult<Option<ThreadWorkItem>> {
-    let id = if let Some(id) = thread.work_item_id {
-        Some(id)
-    } else if config
-        .repo
-        .as_deref()
-        .is_some_and(|repo| repo.eq_ignore_ascii_case(&thread.repo))
-    {
-        // Primary-repo items may already have an explicit native GitHub linkage.
-        // Issue and PR numbers share a namespace; do not confuse either with a local ID.
-        match thread.kind.as_str() {
-            "issue" => conn
-                .query_row(
-                    "SELECT id FROM items WHERE gh_issue_number=?1 ORDER BY id LIMIT 1",
-                    [thread.number],
-                    |r| r.get(0),
-                )
-                .optional()?,
-            "pr" => conn
-                .query_row(
-                    "SELECT id FROM items WHERE gh_pr_number=?1 ORDER BY id LIMIT 1",
-                    [thread.number],
-                    |r| r.get(0),
-                )
-                .optional()?,
-            "thread" => conn
-                .query_row(
-                    "SELECT id FROM items WHERE gh_issue_number=?1 OR gh_pr_number=?1 ORDER BY id LIMIT 1",
-                    [thread.number],
-                    |r| r.get(0),
-                )
-                .optional()?,
-            _ => None,
-        }
-    } else {
-        None
-    };
-    id.map(|id| work_item_summary(conn, id)).transpose()
+/// Explicit operator links win. Otherwise resolve all trusted native candidates;
+/// multiple distinct local items are a conflict, never an arbitrary first match.
+#[derive(Debug, PartialEq, Eq)]
+enum ThreadLink { None, Item(i64), Conflict(Vec<i64>) }
+
+fn resolve_thread_link(conn: &Connection, config: &GithubConfig, repo: &str, number: i64, kind: &str) -> rusqlite::Result<ThreadLink> {
+    if let Some(id) = conn.query_row(
+        "SELECT item_id FROM gh_intake_work_items WHERE repo=?1 AND number=?2", params![repo,number], |r| r.get(0)
+    ).optional()? { return Ok(ThreadLink::Item(id)); }
+    let mut ids = std::collections::BTreeSet::new();
+    if kind != "issue" {
+        if let Some(id) = conn.query_row(
+            "SELECT item_id FROM gh_native_pr_links WHERE repo=?1 AND number=?2", params![repo,number], |r| r.get::<_,i64>(0)
+        ).optional()? { ids.insert(id); }
+    }
+    if config.repo.as_deref().is_some_and(|primary| primary.eq_ignore_ascii_case(repo)) {
+        let mut stmt = conn.prepare("SELECT id FROM items WHERE (?2<>'pr' AND gh_issue_number=?1) OR (?2<>'issue' AND gh_pr_number=?1)
+            UNION SELECT item_id FROM merges WHERE ?2<>'issue' AND gh_pr_number=?1 AND item_id IS NOT NULL AND status<>'rejected'")?;
+        for id in stmt.query_map(params![number,kind], |r| r.get::<_,i64>(0))? { ids.insert(id?); }
+    }
+    Ok(match ids.len() { 0=>ThreadLink::None, 1=>ThreadLink::Item(*ids.first().unwrap()), _=>ThreadLink::Conflict(ids.into_iter().collect()) })
+}
+
+fn resolve_summary_link(conn: &Connection, config: &GithubConfig, thread: &mut ThreadSummary) -> IntakeResult<ThreadLink> {
+    let link = resolve_thread_link(conn, config, &thread.repo, thread.number, &thread.kind)?;
+    thread.work_item_id = match &link { ThreadLink::Item(id)=>Some(*id), _=>None };
+    thread.work_item_conflict = matches!(&link, ThreadLink::Conflict(_));
+    thread.work_item_candidates = match &link { ThreadLink::Conflict(ids)=>ids.clone(), _=>Vec::new() };
+    Ok(link)
 }
 
 /// A local-only source-thread creation is deliberately excluded from automatic
@@ -1029,7 +1499,7 @@ pub fn request_thread_work_item(
         return Err(IntakeError::Invalid("invalid thread snapshot token"));
     }
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let thread = thread_summaries(
+    let mut thread = thread_summaries(
         &tx,
         Some((&request.repo, request.number)),
         false,
@@ -1044,7 +1514,10 @@ pub fn request_thread_work_item(
     .ok_or(IntakeError::NotFound)?;
     // An HTTP retry after successful creation remains idempotent even if new
     // thread activity arrived. Never overwrite a conflicting existing link.
-    if let Some(item) = existing_thread_item(&tx, config, &thread)? {
+    let link = resolve_summary_link(&tx, config, &mut thread)?;
+    if let ThreadLink::Item(id) = &link {
+        let id = *id;
+        let item = work_item_summary(&tx, id)?;
         if matches!(&request.action, ThreadWorkItemAction::Link { item_id } if *item_id != item.id)
         {
             return Err(IntakeError::AlreadyLinked);
@@ -1059,6 +1532,14 @@ pub fn request_thread_work_item(
     }
     if thread.through != request.through {
         return Err(IntakeError::Stale);
+    }
+    // An authenticated operator may resolve ambiguous native associations by
+    // choosing one of the displayed candidates. Creating a third item or
+    // accidentally selecting a different item is not a resolution.
+    if let ThreadLink::Conflict(candidates) = &link {
+        if !matches!(&request.action, ThreadWorkItemAction::Link { item_id } if candidates.contains(item_id)) {
+            return Err(IntakeError::AlreadyLinked);
+        }
     }
     let source_path = match thread.kind.as_str() {
         "issue" => "issues",
@@ -1181,7 +1662,7 @@ pub fn thread_payload(
     // Summary, through, and entries come from one consistent read snapshot.
     // Callers pass a connection outside any active transaction.
     let tx = conn.unchecked_transaction()?;
-    let thread = thread_summaries(&tx, Some((repo, number)), false, None, "activity_desc", 1, 0, ThreadListFilters::default(), false)?
+    let mut thread = thread_summaries(&tx, Some((repo, number)), false, None, "activity_desc", 1, 0, ThreadListFilters::default(), false)?
         .rows.pop().ok_or(IntakeError::NotFound)?;
     let limit = limit.clamp(1, 100);
     let mut rows = {
@@ -1201,12 +1682,16 @@ pub fn thread_payload(
         entries.push(serde_json::json!({"entry":row,"proposal":proposal,"can_propose":eligible}));
     }
     let through = thread.through;
-    let work_item = existing_thread_item(&tx, config, &thread)?;
-    let can_create_work_item = matches!(thread.kind.as_str(), "issue" | "pr");
+    let link = resolve_summary_link(&tx, config, &mut thread)?;
+    let work_item = thread.work_item_id.map(|id| work_item_summary(&tx, id)).transpose()?;
+    let can_link_work_item = matches!(thread.kind.as_str(), "issue" | "pr");
+    let can_create_work_item = !matches!(&link,ThreadLink::Conflict(_)) && can_link_work_item;
+    let work_item_candidates = thread.work_item_candidates.iter().map(|id|work_item_summary(&tx,*id)).collect::<IntakeResult<Vec<_>>>()?;
     tx.commit()?;
     Ok(serde_json::json!({"thread":thread,"entries":entries,"through":through,
         "more":more,"limit":limit,"offset":offset,"work_item":work_item,
-        "can_create_work_item":can_create_work_item}))
+        "can_create_work_item":can_create_work_item,"can_link_work_item":can_link_work_item,
+        "work_item_candidates":work_item_candidates}))
 }
 
 /// Acknowledge thread activity through the displayed snapshot. Later revisions
@@ -1547,6 +2032,574 @@ mod tests {
         c.last_insert_rowid()
     }
 
+    fn pr_receipt(number:i64,operation:&str)->PrOperationReceipt{
+        fn adapt(v:&mut Value,number:i64){
+            match v {
+                Value::Object(m)=>for (key,value) in m {
+                    if key=="number" && value.as_i64()==Some(19){*value=json!(number);}
+                    else if key=="id" && value.as_i64()==Some(1019){*value=json!(1000+number);}
+                    else if key=="id" && value.as_i64()==Some(2019){*value=json!(2000+number);}
+                    else{adapt(value,number);}
+                },
+                Value::Array(a)=>for value in a {adapt(value,number);},
+                Value::String(s)=>{
+                    if s.ends_with("/19"){*s=format!("{}/{}",s.trim_end_matches("/19"),number);}
+                    if s=="PR_fixture19"{*s=format!("PR_fixture{number}");}
+                }
+                _=>{}
+            }
+        }
+        let fixture:Value=serde_json::from_str(include_str!("../tests/fixtures/pr-operation-proof.json")).unwrap();
+        let mut r=fixture[operation].clone();adapt(&mut r,number);
+        serde_json::from_value(r).unwrap()
+    }
+
+    fn observe(c: &mut Connection, cfg: &GithubConfig, repo: &str, feed: Feed, row: &Value, time: &str) {
+        let tx=c.transaction().unwrap();
+        let mut own=own_pr::Save::begin(&tx,cfg,time);
+        ingest(&tx,cfg,repo,feed,std::slice::from_ref(row),time,&mut own).unwrap();
+        own.finish(&tx);
+        tx.commit().unwrap();
+    }
+
+    #[test]
+    fn exact_pr_receipts_are_one_shot_and_comment_independent() {
+        let mut c=db(); let cfg=config(); let repo="demo/project";
+        let create=pr_receipt(11,"create");
+        record_pr_receipt(&c,&cfg,repo,11,&create).unwrap();
+        let time="2026-11-30T10:00:00.100Z";
+        observe(&mut c,&cfg,repo,Feed::Issues,&create.issue,time);
+        assert_eq!(counts(&c).unwrap().unread,0);
+        // Manual same-second parent edits and owner comments stay unread.
+        let mut manual=create.issue.clone();manual["title"]=json!("Manual edit");
+        observe(&mut c,&cfg,repo,Feed::Issues,&manual,"2026-11-30T10:00:00.200Z");
+        let mut comment=row(111,42,"2026-11-30T10:00:00Z");
+        comment["issue_url"]=json!("https://api.github.com/repos/demo/project/issues/11");
+        observe(&mut c,&cfg,repo,Feed::Comments,&comment,time);
+        let mut review=comment.clone();review["id"]=json!(112);review["pull_request_url"]=json!("https://api.github.com/repos/demo/project/pulls/11");
+        observe(&mut c,&cfg,repo,Feed::ReviewComments,&review,time);
+        assert_eq!(counts(&c).unwrap().unread,3);
+        // Stale fetch (older observation start) cannot replace manual revision.
+        observe(&mut c,&cfg,repo,Feed::Issues,&create.issue,time);
+        assert_eq!(record_pr_receipt(&c,&cfg,repo,11,&create).unwrap(),ReceiptStatus::Retired); // retry no-op
+        assert_eq!(counts(&c).unwrap().unread,3);
+        // A later manual revert to original content is still unread, even if
+        // GitHub's coarse timestamp matches the previous operation.
+        observe(&mut c,&cfg,repo,Feed::Issues,&create.issue,"2026-11-30T10:00:00.300Z");
+        assert_eq!(counts(&c).unwrap().unread,3);
+    }
+
+    #[test]
+    fn polled_first_and_unseen_pre_merge_revisions() {
+        let mut c=db(); let cfg=config(); let repo="demo/project";
+        let create=pr_receipt(12,"create");let merge=pr_receipt(12,"merge");
+        // A manually existing unseen PR cannot be hidden by a trusted merge.
+        observe(&mut c,&cfg,repo,Feed::Issues,&create.issue,"2026-11-30T10:00:00.100Z");
+        assert!(record_pr_receipt(&c,&cfg,repo,12,&merge).is_err());
+        assert_eq!(counts(&c).unwrap().unread,1);
+        // Exact post-poll create receipt acknowledges only the parent.
+        record_pr_receipt(&c,&cfg,repo,12,&create).unwrap();
+        assert_eq!(counts(&c).unwrap().unread,0);
+        record_pr_receipt(&c,&cfg,repo,12,&merge).unwrap();
+        observe(&mut c,&cfg,repo,Feed::Issues,&merge.issue,"2026-11-30T10:01:00.100Z");
+        assert_eq!(counts(&c).unwrap().unread,0);
+        let mut edit=merge.issue.clone();edit["body"]=json!("Operator edit after local merge");
+        observe(&mut c,&cfg,repo,Feed::Issues,&edit,"2026-11-30T10:01:00.200Z");
+        assert_eq!(counts(&c).unwrap().unread,1);
+        assert!(record_pr_receipt(&c,&cfg,repo,12,&merge).is_err());
+        // Immediate create->merge before any poll may use the prior receipt.
+        let create=pr_receipt(13,"create");let merge=pr_receipt(13,"merge");
+        record_pr_receipt(&c,&cfg,repo,13,&create).unwrap();
+        record_pr_receipt(&c,&cfg,repo,13,&merge).unwrap();
+        observe(&mut c,&cfg,repo,Feed::Issues,&merge.issue,"2026-11-30T10:01:00.300Z");
+        assert_eq!(counts(&c).unwrap().unread,1);
+    }
+
+    #[test]
+    fn merge_receipt_after_poll_preserves_prior_read_and_same_second() {
+        let mut c=db();let cfg=config();let repo="demo/project";
+        let create=pr_receipt(16,"create");let merge=pr_receipt(16,"merge");
+        // Manual PR was already read before local merge; polling won race.
+        observe(&mut c,&cfg,repo,Feed::Issues,&create.issue,"2026-11-30T10:00:00.100Z");
+        let parent=list(&c,None,true,10,0).unwrap().remove(0);
+        mark_read(&mut c,parent.id,&parent.revision).unwrap();
+        observe(&mut c,&cfg,repo,Feed::Issues,&merge.issue,"2026-11-30T10:01:00.100Z");
+        record_pr_receipt(&c,&cfg,repo,16,&merge).unwrap();
+        assert_eq!(counts(&c).unwrap().unread,0);
+
+        let create=pr_receipt(17,"create");let mut merge=pr_receipt(17,"merge");
+        record_pr_receipt(&c,&cfg,repo,17,&create).unwrap();
+        observe(&mut c,&cfg,repo,Feed::Issues,&create.issue,"2026-11-30T10:00:00.100Z");
+        // Both local operations happened in the same GitHub timestamp second.
+        for key in ["updated_at","closed_at","merged_at"] { merge.pull[key]=json!("2026-11-30T10:00:00Z"); }
+        for key in ["updated_at","closed_at"] { merge.issue[key]=json!("2026-11-30T10:00:00Z"); }
+        merge.issue["pull_request"]["merged_at"]=json!("2026-11-30T10:00:00Z");
+        merge.pull["pull_request"]["merged_at"]=json!("2026-11-30T10:00:00Z");
+        merge.started_at="2026-11-30T10:00:00.800Z".into();
+        merge.finished_at="2026-11-30T10:00:00.900Z".into();
+        let proof=merge.proof.as_mut().unwrap();
+        proof["before"]["captured_at"]=json!("2026-11-30T10:00:00.700Z");
+        for pages in ["timeline_pages","edit_pages"] {proof["before"][pages][0]["server_at"]=json!("2026-11-30T10:00:00Z");}
+        for (key,server) in [("after","2026-11-30T10:00:01Z"),("confirmed_after","2026-11-30T10:00:02Z")] {
+            proof[key]["captured_at"]=json!(server);
+            for pages in ["timeline_pages","edit_pages"] {
+                let page=&mut proof[key][pages][0];
+                page["server_at"]=json!(server);page["pr"]["updatedAt"]=json!("2026-11-30T10:00:00Z");
+            }
+            for node in proof[key]["timeline_pages"][0]["pr"]["timelineItems"]["nodes"].as_array_mut().unwrap().iter_mut().skip(1){
+                node["createdAt"]=json!("2026-11-30T10:00:00Z");
+            }
+        }
+        proof["confirmed_issue"]=merge.issue.clone();proof["confirmed_pull"]=merge.pull.clone();
+        record_pr_receipt(&c,&cfg,repo,17,&merge).unwrap();
+        observe(&mut c,&cfg,repo,Feed::Issues,&merge.issue,"2026-11-30T10:00:00.900Z");
+        assert_eq!(counts(&c).unwrap().unread,0);
+    }
+
+    #[test]
+    fn stale_or_mismatched_receipts_leave_activity_unread() {
+        let mut c=db(); let cfg=config(); let repo="demo/project";
+        let mut receipt=pr_receipt(14,"create");
+        receipt.pull["title"]=json!("Changed after creation");
+        assert!(record_pr_receipt(&c,&cfg,repo,14,&receipt).is_err());
+        let receipt=pr_receipt(14,"create");
+        let mut manual=receipt.issue.clone();manual["body"]=json!("Manual edit");
+        observe(&mut c,&cfg,repo,Feed::Issues,&manual,"2026-11-30T10:00:00.200Z");
+        assert_eq!(record_pr_receipt(&c,&cfg,repo,14,&receipt).unwrap(),ReceiptStatus::Retired); // retired, not applied
+        observe(&mut c,&cfg,repo,Feed::Issues,&receipt.issue,"2026-11-30T10:00:00.300Z");
+        assert_eq!(counts(&c).unwrap().unread,1);
+        let receipt=pr_receipt(15,"create");
+        observe(&mut c,&cfg,repo,Feed::Issues,&receipt.issue,"2026-11-30T10:00:00.100Z");
+        let mut manual=receipt.issue.clone();manual["body"]=json!("Unseen manual edit");
+        observe(&mut c,&cfg,repo,Feed::Issues,&manual,"2026-11-30T10:00:00.200Z");
+        let merge=pr_receipt(15,"merge");
+        assert!(record_pr_receipt(&c,&cfg,repo,15,&merge).is_err());
+    }
+
+    #[test]
+    fn native_pr_links_resolve_multiple_prs_repo_scope_and_conflicts() {
+        let tmp=tempfile::tempdir().unwrap();
+        let mut c=crate::db::open_db(&tmp.path().join("test.db")).unwrap();
+        let mut cfg=config();cfg.repo=Some("demo/project".into());
+        c.execute_batch("INSERT INTO items(id,title,gh_pr_number,created_at,updated_at) VALUES
+            (1,'one',12,'now','now'),(2,'two',NULL,'now','now');
+            INSERT INTO merges(id,item_id,branch,submitted_by,gh_pr_number,created_at,updated_at)
+            VALUES(1,1,'old','codex',11,'now','now'),(2,1,'new','codex',NULL,'now','now');").unwrap();
+        record_pr_link(&c,&cfg,"demo/project",13,None,Some(2)).unwrap();
+        assert!(record_pr_link(&c,&cfg,"other/repo",13,None,Some(2)).is_err());
+        assert!(record_pr_link(&c,&cfg,"demo/project",14,None,Some(2)).is_err());
+        assert!(record_pr_link(&c,&cfg,"demo/project",13,Some(2),None).is_err());
+        for (repo,number,kind) in [("demo/project",11,"pr"),("demo/project",12,"pr"),
+            ("demo/project",13,"comment"),("other/repo",11,"pr"),("demo/project",14,"pr")] {
+            insert_activity(&c,repo,number,kind,"owner","2026-11-30T10:00:00Z");
+        }
+        // Remote title text cannot establish a linkage.
+        c.execute("UPDATE gh_intake SET title='Implements item #1' WHERE number=14",[]).unwrap();
+        let list=thread_list_payload(&c,&cfg,None,false,"number_asc",20,0,ThreadListFilters::default()).unwrap();
+        for thread in list["threads"].as_array().unwrap() {
+            let linked=thread["repo"]=="demo/project" && thread["number"].as_i64().unwrap()<=13;
+            assert_eq!(thread["work_item_id"],if linked {json!(1)} else {Value::Null});
+        }
+        c.execute("UPDATE items SET gh_pr_number=11 WHERE id=2",[]).unwrap();
+        let p=thread_payload(&c,&cfg,"demo/project",11,10,0).unwrap();
+        assert_eq!(p["thread"]["work_item_conflict"],true);
+        assert_eq!(p["can_create_work_item"],false);
+        assert_eq!(p["can_link_work_item"],true);
+        assert_eq!(p["thread"]["work_item_candidates"],json!([1,2]));
+        let result=request_thread_work_item(&mut c,&cfg,&[],ThreadWorkItemRequest{
+            repo:"demo/project".into(),number:11,through:p["through"].as_i64().unwrap(),
+            action:ThreadWorkItemAction::Link{item_id:1}}).unwrap();
+        assert!(result.linked && !result.created);
+        let p=thread_payload(&c,&cfg,"demo/project",11,10,0).unwrap();
+        assert_eq!(p["work_item"]["id"],1);
+        assert_eq!(p["thread"]["work_item_conflict"],false);
+    }
+
+    #[test]
+    fn missing_or_changed_timeline_proof_never_acknowledges() {
+        let cfg=config(); let repo="demo/project";
+        for operation in ["create","merge"] {
+            // Start from valid collector-shaped fixture; independent changes
+            // to each safety field must fail validation.
+            let valid=pr_receipt(19,operation);
+            assert!(validate_operation(&cfg,repo,19,&valid).is_ok());
+            for (path,value) in [
+                ("/pull/user/id",json!(99)),("/pull/head/sha",json!("f".repeat(40))),
+                ("/pull/updated_at",json!("2026-11-30T11:00:00Z")),
+                ("/started_at",json!("2026-11-30T11:00:00Z")),
+                ("/proof/after/timeline_pages/0/pr/timelineItems/totalCount",json!(999)),
+                ("/proof/after/timeline_pages/0/pr/timelineItems/pageInfo/hasNextPage",json!(true)),
+                ("/proof/after/timeline_pages/0/after",json!("missing-page")),
+                ("/proof/after/timeline_pages/0/server_at",json!(valid.pull["updated_at"])),
+                ("/proof/after/edit_pages/0/pr/lastEditedAt",json!("2026-11-30T10:00:00Z")),
+                ("/proof/confirmed_after/timeline_pages/0/pr/headRefOid",json!("c".repeat(40))),
+                ("/proof/confirmed_issue/locked",json!(true)),
+                ("/proof/confirmed_pull/title",json!("changed")),
+                ("/proof/confirmed_after/captured_at",json!("2026-11-30T11:00:00Z")),
+            ] {
+                let mut r:Value=serde_json::from_str(include_str!("../tests/fixtures/pr-operation-proof.json")).unwrap();
+                r=r[operation].clone();
+                *r.pointer_mut(path).expect(path)=value;
+                assert!(validate_operation(&cfg,repo,19,&serde_json::from_value(r).unwrap()).is_err(),"{operation} {path}");
+            }
+            let mut r=pr_receipt(19,operation);r.proof=None;
+            assert!(validate_operation(&cfg,repo,19,&r).is_err());
+            for event in ["LabeledEvent","UnlabeledEvent","AssignedEvent","UnassignedEvent",
+                "MilestonedEvent","DemilestonedEvent","LockedEvent","UnlockedEvent",
+                "PullRequestReview","RenamedTitleEvent","ReopenedEvent","HeadRefForcePushedEvent",
+                "HeadRefDeletedEvent","CrossReferencedEvent","UnknownEvent"] {
+                let mut r=pr_receipt(19,operation);
+                for snap in ["after","confirmed_after"] {
+                    let list=&mut r.proof.as_mut().unwrap()[snap]["timeline_pages"][0]["pr"]["timelineItems"];
+                    let nodes=list["nodes"].as_array_mut().unwrap();
+                    nodes.push(json!({"__typename":event,"id":"manual-event","createdAt":"2026-11-30T10:00:00Z"}));
+                    let count=nodes.len();list["totalCount"]=json!(count);
+                }
+                assert!(validate_operation(&cfg,repo,19,&r).is_err(),"unexpected {event}");
+            }
+            let mut edited=pr_receipt(19,operation);
+            for snap in ["after","confirmed_after"] {
+                let pr=&mut edited.proof.as_mut().unwrap()[snap]["edit_pages"][0]["pr"];
+                pr["lastEditedAt"]=json!("2026-11-30T10:00:00Z");
+                pr["userContentEdits"]["totalCount"]=json!(2);
+                pr["userContentEdits"]["pageInfo"]["endCursor"]=json!("edited-cursor");
+                pr["userContentEdits"]["nodes"]=json!([
+                    {"id":"edit-one","editedAt":"2026-11-30T10:00:00Z","createdAt":"2026-11-30T10:00:00Z","updatedAt":"2026-11-30T10:00:00Z","deletedAt":null,"diff":"changed"},
+                    {"id":"edit-two","editedAt":"2026-11-30T10:00:00Z","createdAt":"2026-11-30T10:00:00Z","updatedAt":"2026-11-30T10:00:00Z","deletedAt":null,"diff":"undone"}]);
+                edited.proof.as_mut().unwrap()[snap]["timeline_pages"][0]["pr"]["lastEditedAt"]=json!("2026-11-30T10:00:00Z");
+            }
+            assert!(validate_operation(&cfg,repo,19,&edited).is_err(),"edit then undo");
+        }
+        let mut r=pr_receipt(19,"merge");r.merge_sha=Some("c".repeat(40));
+        assert!(validate_operation(&cfg,repo,19,&r).is_err());
+        let mut r=pr_receipt(19,"merge");r.proof.as_mut().unwrap()["operation"]["response"]["message"]=json!("Pull request already merged");
+        assert!(validate_operation(&cfg,repo,19,&r).is_err());
+        // Null expected body is accepted as empty, including REST null body.
+        let mut fixture:Value=serde_json::from_str(include_str!("../tests/fixtures/pr-operation-proof.json")).unwrap();
+        let r=&mut fixture["create"];
+        for path in ["/expected/body","/pull/body","/issue/body","/proof/confirmed_issue/body","/proof/confirmed_pull/body","/proof/operation/response/body"]{
+            *r.pointer_mut(path).unwrap()=Value::Null;
+        }
+        assert!(validate_operation(&cfg,repo,19,&serde_json::from_value(r.clone()).unwrap()).is_ok());
+        r["proof"]["operation"]["response"].as_object_mut().unwrap().remove("body");
+        assert!(validate_operation(&cfg,repo,19,&serde_json::from_value(r.clone()).unwrap()).is_err());
+        r["expected"].as_object_mut().unwrap().remove("body");
+        assert!(serde_json::from_value::<PrOperationReceipt>(r.clone()).is_err());
+    }
+
+    /// Materialize the byte-identical constructed CAS timing overlay shared
+    /// with land-pr. These are synthetic acceptance/refusal cases, not
+    /// receipts for any historical PR.
+    fn cas_case(timing:&Value,condition:&str)->PrOperationReceipt{
+        let epoch=at("2026-11-30T10:01:00Z");
+        let t=|idx:usize|timestamp(epoch+Duration::seconds(timing[idx].as_i64().unwrap()));
+        let mut r=pr_receipt(19,"merge");
+        let create=pr_receipt(19,"create");
+        let head=r.expected.head_sha.clone();let old="c".repeat(40);
+        r.started_at=t(0);r.finished_at=t(1);r.merge_sha=Some(head.clone());
+        r.pull["merge_commit_sha"]=json!(head);r.pull["merged_at"]=json!(t(2));
+        r.pull["closed_at"]=json!(t(3));r.pull["updated_at"]=json!(t(4));
+        r.issue["closed_at"]=json!(t(3));r.issue["updated_at"]=json!(t(4));
+        r.issue["pull_request"]["merged_at"]=json!(t(2));
+        r.pull["pull_request"]["merged_at"]=json!(t(2));
+        let proof=r.proof.as_mut().unwrap();
+        proof["observation_started_at"]=json!(t(1));
+        proof["confirmed_issue"]=r.issue.clone();proof["confirmed_pull"]=r.pull.clone();
+        for (snap,server_index) in [("after",7),("confirmed_after",8)] {
+            proof[snap]["captured_at"]=json!(t(server_index));
+            for key in ["timeline_pages","edit_pages"] {
+                let page=&mut proof[snap][key][0];
+                page["server_at"]=json!(t(server_index));page["pr"]["updatedAt"]=json!(t(4));
+            }
+            let timeline=&mut proof[snap]["timeline_pages"][0]["pr"]["timelineItems"];
+            timeline["nodes"][1]["commit"]["oid"]=json!(head);
+            timeline["nodes"][1]["createdAt"]=json!(t(5));
+            timeline["nodes"][2]["createdAt"]=json!(t(6));
+            match condition {
+                "reverse_events"=>timeline["nodes"].as_array_mut().unwrap().swap(1,2),
+                "wrong_merge_sha"=>timeline["nodes"][1]["commit"]["oid"]=json!("d".repeat(40)),
+                "missing_page" if snap=="after"=>timeline["pageInfo"]["hasNextPage"]=json!(true),
+                "LabeledEvent"|"PullRequestReview"|"ClosedEvent"=>{
+                    timeline["nodes"].as_array_mut().unwrap().push(json!({"__typename":condition,"id":"manual-extra","createdAt":t(4)}));
+                    timeline["totalCount"]=json!(4);
+                }
+                "confirmation_extra_review" if snap=="confirmed_after"=>{
+                    timeline["nodes"].as_array_mut().unwrap().push(json!({"__typename":"PullRequestReview","id":"manual-review","createdAt":t(8)}));
+                    timeline["totalCount"]=json!(4);
+                }
+                _=>{}
+            }
+            if condition=="edit_undo" {
+                let edit=&mut proof[snap]["edit_pages"][0]["pr"];
+                edit["lastEditedAt"]=json!(t(4));edit["userContentEdits"]["totalCount"]=json!(2);
+                edit["userContentEdits"]["pageInfo"]["endCursor"]=json!("edited-cursor");
+                edit["userContentEdits"]["nodes"]=json!([
+                    {"id":"edited","createdAt":t(2),"editedAt":t(2),"updatedAt":t(2),"deletedAt":null,"diff":"changed"},
+                    {"id":"undone","createdAt":t(3),"editedAt":t(3),"updatedAt":t(3),"deletedAt":null,"diff":"undone"}]);
+                proof[snap]["timeline_pages"][0]["pr"]["lastEditedAt"]=json!(t(4));
+            }
+        }
+        proof["operation"]=json!({"kind":"cas_push","response":{"old_base_sha":old,"new_base_sha":head,"ref":"refs/heads/dev",
+            "before_push":{"server_at":t(0),"pull":create.pull},
+            "porcelain":format!(" \t{head}:refs/heads/dev\t{}..{}",&old[..7],&head[..7])}});
+        if condition=="no_completed_merge" {r.pull["merged"]=json!(false);}
+        r
+    }
+
+    #[test]
+    fn constructed_cas_timing_overlay_and_manual_changes() {
+        let cfg=config();let repo="demo/project";
+        let fixture:Value=serde_json::from_str(include_str!("../tests/fixtures/pr-cas-proof-cases-r3.json")).unwrap();
+        for case in fixture["cases"].as_array().unwrap(){
+            let timing=&fixture["timings"][case["timing"].as_str().unwrap()];
+            let r=cas_case(timing,case["condition"].as_str().unwrap());
+            let result=validate_operation(&cfg,repo,19,&r);
+            assert_eq!(result.is_ok(),case["accept"].as_bool().unwrap(),"{}: {:?}",case["name"],result.as_ref().err());
+        }
+    }
+
+    #[test]
+    fn cas_push_proof_requires_exact_changed_ref_and_head() {
+        let cfg=config();let repo="demo/project";
+        let mut r=cas_case(&json!([0,1,2,2,3,2,3,4,5]),"clean");
+        let head=r.expected.head_sha.clone();
+        assert!(validate_operation(&cfg,repo,19,&r).is_ok());
+        for output in [format!("=\t{head}:refs/heads/dev\t[up to date]"),format!("+\t{head}:refs/heads/dev\tccccccc..aaaaaaa"),format!(" \t{head}:refs/heads/other\tccccccc..aaaaaaa")," \tHEAD:refs/heads/dev\tccccccc..aaaaaaa".into()] {
+            r.proof.as_mut().unwrap()["operation"]["response"]["porcelain"]=json!(output);
+            assert!(validate_operation(&cfg,repo,19,&r).is_err());
+        }
+        let r=cas_case(&json!([0,1,2,2,3,2,3,4,5]),"clean");
+        for (path,value) in [
+            ("/operation/response/before_push/server_at",json!("2026-11-30T10:00:00Z")),
+            ("/operation/response/before_push/pull/locked",json!(true)),
+            ("/operation/response/before_push/pull/title",json!("manual")),
+            ("/operation/response/before_push/pull/head/sha",json!("d".repeat(40))),
+            ("/observation_started_at",json!("2026-11-30T10:01:00Z")),
+            ("/confirmed_after/captured_at",json!("2026-11-30T10:01:22Z")),
+            ("/after/edit_pages/0/server_at",json!("2026-11-30T10:01:03.500Z")),
+        ] {
+            let mut r=cas_case(&json!([0,1,2,2,3,2,3,4,5]),"clean");
+            *r.proof.as_mut().unwrap().pointer_mut(path).unwrap()=value;
+            assert!(validate_operation(&cfg,repo,19,&r).is_err(),"{path}");
+        }
+        assert!(validate_operation(&cfg,repo,19,&r).is_ok());
+        let mut divergent=cas_case(&json!([0,1,2,2,3,2,3,4,5]),"clean");
+        divergent.issue["pull_request"]["merged_at"]=json!("2026-11-30T10:01:03Z");
+        divergent.proof.as_mut().unwrap()["confirmed_issue"]=divergent.issue.clone();
+        assert!(validate_operation(&cfg,repo,19,&divergent).is_err());
+    }
+
+    #[test]
+    fn api_merge_unequal_lifecycle_times_still_refused() {
+        let cfg=config();let repo="demo/project";let mut r=pr_receipt(19,"merge");
+        // Keep the operation proof, event times, and causal API result intact.
+        // Only the REST final updated_at differs, and all snapshot metadata
+        // agrees with that value within the real operation window.
+        let updated="2026-11-30T10:01:01Z";
+        r.pull["updated_at"]=json!(updated);r.issue["updated_at"]=json!(updated);
+        r.finished_at=updated.into();
+        let proof=r.proof.as_mut().unwrap();
+        proof["confirmed_pull"]=r.pull.clone();proof["confirmed_issue"]=r.issue.clone();
+        for (snap,t) in [("after","2026-11-30T10:01:02Z"),("confirmed_after","2026-11-30T10:01:03Z")] {
+            proof[snap]["captured_at"]=json!(t);
+            for key in ["timeline_pages","edit_pages"] {
+                proof[snap][key][0]["server_at"]=json!(t);
+                proof[snap][key][0]["pr"]["updatedAt"]=json!(updated);
+            }
+        }
+        // Prove the error is precisely the existing synchronous lifecycle
+        // rule, not a malformed timeline/pagination/causal fixture.
+        assert!(crate::github_pr_proof::validate(repo,19,&r).is_ok());
+        assert!(validate_operation(&cfg,repo,19,&r).is_err());
+    }
+
+    #[test]
+    fn late_intermediate_observation_revokes_even_applied_receipt() {
+        let mut c=db();let cfg=config();let repo="demo/project";
+        let create=pr_receipt(19,"create");let merge=pr_receipt(19,"merge");
+        record_pr_receipt(&c,&cfg,repo,19,&create).unwrap();
+        observe(&mut c,&cfg,repo,Feed::Issues,&create.issue,"2026-11-30T10:00:03Z");
+        record_pr_receipt(&c,&cfg,repo,19,&merge).unwrap();
+        observe(&mut c,&cfg,repo,Feed::Issues,&merge.issue,"2026-11-30T10:01:03Z");
+        assert_eq!(counts(&c).unwrap().unread,0);
+        let through=current_activity(&c).unwrap();
+        clear_tile(&mut c,through).unwrap();
+        let mut in_between=create.issue.clone();
+        in_between["body"]=json!("previously unobserved operator edit");
+        in_between["updated_at"]=json!("2026-11-30T10:00:30Z");
+        observe(&mut c,&cfg,repo,Feed::Issues,&in_between,"2026-11-30T10:01:04Z");
+        assert_eq!(counts(&c).unwrap().unread,1);
+        assert_eq!(tile_counts(&c).unwrap().unread,1);
+        assert!(current_activity(&c).unwrap()>through);
+        assert_eq!(c.query_row("SELECT consumed FROM gh_pr_receipts WHERE operation='merge'",[],|r|r.get::<_,i64>(0)).unwrap(),2);
+        assert_eq!(list(&c,None,true,10,0).unwrap()[0].state.as_deref(),Some("closed")); // stale poll never rewrites current snapshot
+    }
+
+    #[test]
+    fn unread_predecessor_then_polled_merge_then_late_receipt_stays_unread() {
+        let mut c=db();let cfg=config();let repo="demo/project";
+        // No create receipt and no operator mark-read. The merge is already
+        // observed by the time its otherwise-valid causal receipt arrives.
+        let create=pr_receipt(19,"create");let merge=pr_receipt(19,"merge");
+        observe(&mut c,&cfg,repo,Feed::Issues,&create.issue,"2026-11-30T10:00:03Z");
+        assert_eq!(counts(&c).unwrap().unread,1);
+        observe(&mut c,&cfg,repo,Feed::Issues,&merge.issue,"2026-11-30T10:01:03Z");
+        let predecessor:i64=c.query_row("SELECT was_read FROM gh_pr_predecessors",[],|r|r.get(0)).unwrap();
+        assert_eq!(predecessor,0);
+        assert_eq!(counts(&c).unwrap().unread,1);
+        assert!(record_pr_receipt(&c,&cfg,repo,19,&merge).is_err());
+        assert_eq!(counts(&c).unwrap().unread,1);
+        assert_eq!(c.query_row("SELECT COUNT(*) FROM gh_pr_receipts",[],|r|r.get::<_,i64>(0)).unwrap(),0);
+    }
+
+    #[test]
+    fn milestone_fingerprint_tracks_identity_not_other_issue_counts() {
+        let mut c=db();let cfg=config();let repo="demo/project";let mut r=pr_receipt(19,"create");
+        r.issue["milestone"]=json!({"id":123,"open_issues":1,"closed_issues":2});
+        observe(&mut c,&cfg,repo,Feed::Issues,&r.issue,"2026-11-30T10:00:03Z");
+        let entry=list(&c,None,true,10,0).unwrap().remove(0);
+        mark_read(&mut c,entry.id,&entry.revision).unwrap();
+        r.issue["milestone"]["open_issues"]=json!(2);
+        observe(&mut c,&cfg,repo,Feed::Issues,&r.issue,"2026-11-30T10:00:04Z");
+        assert_eq!(counts(&c).unwrap().unread,0);
+        r.issue["milestone"]["id"]=json!(456);
+        observe(&mut c,&cfg,repo,Feed::Issues,&r.issue,"2026-11-30T10:00:05Z");
+        assert_eq!(counts(&c).unwrap().unread,1);
+    }
+
+    #[test]
+    fn conflict_resolution_is_snapshot_bound_and_concurrent() {
+        let tmp=tempfile::tempdir().unwrap();let path=tmp.path().join("db");
+        let mut c=crate::db::open_db(&path).unwrap();
+        let mut cfg=config();cfg.repo=Some("demo/project".into());
+        c.execute_batch("INSERT INTO items(id,title,status,gh_issue_number,created_at,updated_at) VALUES
+            (1,'one','in_progress',25,'now','now'),(2,'two','blocked',25,'now','now'),
+            (3,'other','open',NULL,'now','now');").unwrap();
+        insert_activity(&c,"demo/project",25,"issue","owner","2026-11-30T10:00:00Z");
+        let detail=thread_payload(&c,&cfg,"demo/project",25,10,0).unwrap();
+        let through=detail["through"].as_i64().unwrap();
+        assert_eq!(detail["thread"]["work_item_candidates"],json!([1,2]));
+        let request=|through,item_id|ThreadWorkItemRequest{repo:"demo/project".into(),number:25,through,
+            action:ThreadWorkItemAction::Link{item_id}};
+        assert!(matches!(request_thread_work_item(&mut c,&cfg,&[],request(through,3)),Err(IntakeError::AlreadyLinked)));
+        let create=ThreadWorkItemRequest{repo:"demo/project".into(),number:25,through,
+            action:ThreadWorkItemAction::Create{title:"duplicate".into(),body:String::new(),kind:None,priority:None,owner_peer:None}};
+        assert!(matches!(request_thread_work_item(&mut c,&cfg,&[],create),Err(IntakeError::AlreadyLinked)));
+        insert_activity(&c,"demo/project",25,"comment","contributor","2026-11-30T10:01:00Z");
+        assert!(matches!(request_thread_work_item(&mut c,&cfg,&[],request(through,1)),Err(IntakeError::Stale)));
+        let through=thread_payload(&c,&cfg,"demo/project",25,10,0).unwrap()["through"].as_i64().unwrap();
+        let barrier=std::sync::Arc::new(std::sync::Barrier::new(2));
+        let handles:Vec<_>=[1,2].into_iter().map(|id|{
+            let cfg=cfg.clone();let path=path.clone();let barrier=barrier.clone();
+            std::thread::spawn(move||{
+                let mut conn=Connection::open(path).unwrap();
+                conn.busy_timeout(std::time::Duration::from_secs(10)).unwrap();
+                conn.pragma_update(None,"foreign_keys","ON").unwrap();
+                barrier.wait();
+                request_thread_work_item(&mut conn,&cfg,&[],ThreadWorkItemRequest{repo:"demo/project".into(),number:25,through,
+                    action:ThreadWorkItemAction::Link{item_id:id}})
+            })
+        }).collect();
+        let mut winner=None;let mut refused=0;
+        for h in handles {
+            match h.join().unwrap(){Ok(r)=>{assert!(r.linked);winner=Some(r.work_item.id)},Err(IntakeError::AlreadyLinked)=>refused+=1,Err(e)=>panic!("{e:?}")}
+        }
+        let winner=winner.unwrap();assert_eq!(refused,1);
+        let retry=request_thread_work_item(&mut c,&cfg,&[],request(through,winner)).unwrap();assert!(!retry.linked);
+        let detail=thread_payload(&c,&cfg,"demo/project",25,10,0).unwrap();
+        assert_eq!(detail["work_item"]["id"],winner);
+        assert_eq!(detail["thread"]["work_item_conflict"],false);
+        let list=thread_list_payload(&c,&cfg,None,false,"number_asc",10,0,ThreadListFilters::default()).unwrap();
+        assert_eq!(list["threads"][0]["work_item_id"],winner);
+        assert_eq!(c.query_row("SELECT COUNT(*) FROM items WHERE gh_issue_number=25",[],|r|r.get::<_,i64>(0)).unwrap(),2);
+        assert_eq!(c.query_row("SELECT status FROM items WHERE id=2",[],|r|r.get::<_,String>(0)).unwrap(),"blocked");
+    }
+
+    #[test]
+    fn incompatible_old_receipt_trigger_refuses_open_and_partial_schema_repairs() {
+        let tmp=tempfile::tempdir().unwrap();let path=tmp.path().join("db");
+        let c=crate::db::open_db(&path).unwrap();
+        c.execute_batch("DROP TABLE gh_pr_observations;").unwrap();drop(c);
+        let c=crate::db::open_db(&path).unwrap();
+        assert_eq!(c.query_row("SELECT COUNT(*) FROM gh_pr_observations",[],|r|r.get::<_,i64>(0)).unwrap(),0);
+        let trigger:String=c.query_row("SELECT sql FROM sqlite_master WHERE name='gh_pr_predecessor_update'",[],|r|r.get(0)).unwrap();
+        c.execute_batch("DROP TRIGGER gh_pr_predecessor_update;").unwrap();
+        c.execute_batch(&trigger.replace("BEGIN","BEGIN /* benign documentation comment */")).unwrap();
+        drop(c);
+        let c=crate::db::open_db(&path).unwrap();
+        c.execute_batch("DROP TRIGGER gh_pr_predecessor_update;
+            CREATE TRIGGER gh_pr_predecessor_update AFTER UPDATE OF revision ON gh_intake
+            WHEN OLD.revision<>NEW.revision AND OLD.feed='issues' AND OLD.kind='pr' BEGIN
+            INSERT OR REPLACE INTO gh_pr_predecessors(entry_id,revision,was_read) VALUES(OLD.id,OLD.revision,0); END;").unwrap();
+        drop(c);
+        assert!(crate::db::open_db(&path).unwrap_err().to_string().contains("incompatible experimental PR predecessor trigger"));
+    }
+
+    #[test]
+    fn schema_comparison_rejects_joined_constraint_tokens() {
+        let tmp=tempfile::tempdir().unwrap();let path=tmp.path().join("db");
+        let conn=crate::db::open_db(&path).unwrap();
+        let schema:String=conn.query_row("SELECT sql FROM sqlite_master WHERE name='gh_native_pr_links'",[],|r|r.get(0)).unwrap();
+        let changed=schema.replace("TEXT NOT NULL","TEXTNOTNULL");
+        assert_ne!(schema,changed);
+        conn.execute_batch("DROP TABLE gh_native_pr_links;").unwrap();
+        conn.execute_batch(&changed).unwrap();
+        drop(conn);
+        assert!(crate::db::open_db(&path).unwrap_err().to_string().contains("incompatible experimental PR receipt schema: gh_native_pr_links"));
+    }
+
+    #[test]
+    fn first_metadata_fingerprint_adopts_legacy_read_mark_without_advancing_tile() {
+        let mut c=db();let cfg=config();let repo="demo/project";let r=pr_receipt(19,"create");
+        let n=normalize_row(&cfg,repo,Feed::Issues,&r.issue).unwrap();
+        c.execute("INSERT INTO gh_intake(repo,feed,remote_id,number,kind,author_role,title,body,url,state,
+            created_at,updated_at,observed_at,revision,read_revision) VALUES(?1,'issues',?2,19,'pr','owner',
+            ?3,?4,?5,'open',?6,?7,?7,?8,?8)",
+            params![repo,n.remote_id,n.title,n.body,n.url,n.created_at,n.updated_at,n.legacy_revision]).unwrap();
+        let through=current_activity(&c).unwrap();
+        observe(&mut c,&cfg,repo,Feed::Issues,&r.issue,"2026-11-30T10:00:04Z");
+        assert_eq!(counts(&c).unwrap().unread,0);
+        assert_eq!(current_activity(&c).unwrap(),through);
+        let mut label=r.issue.clone();label["labels"]=json!([{"id":42,"name":"manual"}]);
+        observe(&mut c,&cfg,repo,Feed::Issues,&label,"2026-11-30T10:00:05Z");
+        assert_eq!(counts(&c).unwrap().unread,1);
+        assert!(current_activity(&c).unwrap()>through);
+    }
+
+    #[test]
+    fn additive_receipt_schema_preserves_historical_intake_marks() {
+        let tmp=tempfile::tempdir().unwrap();
+        let path=tmp.path().join("upgrade.db");
+        let conn=crate::db::open_db(&path).unwrap();
+        insert_activity(&conn,"demo/project",9,"pr","owner","2026-11-30T10:00:00Z");
+        conn.execute("UPDATE gh_intake SET read_revision=revision WHERE number=9",[]).unwrap();
+        insert_activity(&conn,"demo/project",10,"pr","owner","2026-11-30T10:01:00Z");
+        conn.execute_batch("INSERT INTO items (id,title,status,created_at,updated_at)
+            VALUES(1,'existing item','in_progress','now','now');
+            INSERT INTO merges (id,item_id,branch,submitted_by,status,closes_item,created_at,updated_at)
+            VALUES(1,1,'work/final','codex','approved',1,'now','now'),
+                  (2,1,'work/partial','codex','claimed',0,'now','now');
+            INSERT INTO reviews(id,author_peer,reviewer_peer,status,ocr_status,ocr_tokens,created_at,updated_at)
+            VALUES(1,'codex','claude','approved','done',123,'now','now');
+            DROP TRIGGER gh_pr_predecessor_update;
+            DROP TABLE gh_pr_predecessors; DROP TABLE gh_pr_receipts; DROP TABLE gh_native_pr_links; DROP TABLE gh_pr_observations;
+            UPDATE schema_meta SET value='23' WHERE key='version';").unwrap();
+        drop(conn);
+        let conn=crate::db::open_db(&path).unwrap();
+        assert_eq!(crate::db::get_meta(&conn,"version").as_deref(),Some("24"));
+        assert_eq!(counts(&conn).unwrap().unread,1);
+        let final_merge=crate::merge::get_merge(&conn,1).unwrap();
+        let partial=crate::merge::get_merge(&conn,2).unwrap();
+        assert!(final_merge.closes_item);
+        assert_eq!(final_merge.status,"approved");
+        assert!(!partial.closes_item);
+        assert_eq!(partial.status,"claimed");
+        let ocr:(String,String,i64)=conn.query_row("SELECT status,ocr_status,ocr_tokens FROM reviews WHERE id=1",[],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).unwrap();
+        assert_eq!(ocr,("approved".into(),"done".into(),123));
+        assert_eq!(conn.query_row("SELECT COUNT(*) FROM gh_pr_receipts",[],|r|r.get::<_,i64>(0)).unwrap(),0);
+        assert_eq!(conn.query_row("SELECT COUNT(*) FROM gh_native_pr_links",[],|r|r.get::<_,i64>(0)).unwrap(),0);
+    }
+
     #[test]
     fn schema_v19_to_v20_preserves_summary_retry_state_and_intake() {
         let tmp = tempfile::tempdir().unwrap();
@@ -1856,7 +2909,7 @@ mod tests {
         c.execute("INSERT INTO gh_intake_poll(repo,feed,last_attempt) VALUES('empty/repo','issues',?1)", [time]).unwrap();
         let before = tile_counts(&c).unwrap();
         let query = |role, unread, filters, limit, offset| {
-            thread_list_payload(&c, role, unread, "number_asc", limit, offset, filters).unwrap()
+            thread_list_payload(&c,&config(), role, unread, "number_asc", limit, offset, filters).unwrap()
         };
         let keys = |data: &Value| data["threads"].as_array().unwrap().iter()
             .map(|row| (row["repo"].as_str().unwrap().to_owned(), row["number"].as_i64().unwrap()))
@@ -1901,7 +2954,7 @@ mod tests {
             ThreadListFilters { kind:Some("invalid"), ..Default::default() },
             ThreadListFilters { repo:Some("invalid"), ..Default::default() },
             ThreadListFilters { now:Some("invalid"), ..Default::default() }] {
-            assert!(matches!(thread_list_payload(&c,None,false,"number_asc",10,0,bad), Err(IntakeError::Invalid(_))));
+            assert!(matches!(thread_list_payload(&c,&config(),None,false,"number_asc",10,0,bad), Err(IntakeError::Invalid(_))));
         }
         let after = tile_counts(&c).unwrap();
         assert_eq!((after.unread,after.owner_unread,after.contributor_unread,after.through),
@@ -1925,7 +2978,7 @@ mod tests {
         let counts = tile_counts(&c).unwrap();
         assert_eq!((counts.unread,counts.owner_unread,counts.contributor_unread,
             counts.others_unread,counts.mine_only_unread),(3,2,2,2,1));
-        let list = |c: &Connection, now| thread_list_payload(c,None,true,"number_asc",10,0,
+        let list = |c: &Connection, now| thread_list_payload(c,&config(),None,true,"number_asc",10,0,
             ThreadListFilters { now:Some(now), ..Default::default() }).unwrap();
         assert_eq!(list(&c,"all")["total"],3);
         assert_eq!(list(&c,"others")["total"],2);
@@ -1933,7 +2986,7 @@ mod tests {
         assert_eq!(list(&c,"mine_only")["threads"][0]["number"],1);
         clear_tile(&mut c,counts.through).unwrap();
         assert_eq!(list(&c,"all")["total"],0);
-        assert_eq!(thread_list_payload(&c,None,true,"number_asc",10,0,ThreadListFilters::default()).unwrap()["total"],3);
+        assert_eq!(thread_list_payload(&c,&config(),None,true,"number_asc",10,0,ThreadListFilters::default()).unwrap()["total"],3);
         // A mixed thread with only NEW owner activity since Clear now belongs to mine-only.
         insert_activity(&c,"demo/project",3,"comment","owner","2026-11-30T01:00:00Z");
         let counts=tile_counts(&c).unwrap();
@@ -1951,10 +3004,10 @@ mod tests {
         let other = insert_activity(&c,"demo/project",2,"pr","contributor","2026-11-30T00:00:00Z");
         let counts = tile_counts(&c).unwrap();
         assert_eq!((counts.unread,counts.owner_unread,counts.contributor_unread),(2,1,2));
-        let payload = thread_list_payload(&c,None,true,"activity_desc",1,0,ThreadListFilters::default()).unwrap();
+        let payload = thread_list_payload(&c,&config(),None,true,"activity_desc",1,0,ThreadListFilters::default()).unwrap();
         assert_eq!(payload["threads"][0]["number"],2);
         assert_eq!(payload["more"],true);
-        let payload = thread_list_payload(&c,Some("owner"),true,"activity_asc",10,0,ThreadListFilters::default()).unwrap();
+        let payload = thread_list_payload(&c,&config(),Some("owner"),true,"activity_asc",10,0,ThreadListFilters::default()).unwrap();
         assert_eq!(payload["threads"].as_array().unwrap().len(),1);
         assert_eq!(payload["threads"][0]["number"],1);
         assert_eq!(payload["threads"][0]["unread_count"],2);
@@ -1983,8 +3036,8 @@ mod tests {
         assert_eq!(mark_thread_seen(&mut c,"demo/project",1,new["through"].as_i64().unwrap()).unwrap(),1);
         assert_eq!(tile_counts(&c).unwrap().unread,0);
         assert_eq!(counts_for_test(&c),1);
-        assert_eq!(thread_list_payload(&c,None,true,"number_asc",10,0,ThreadListFilters::default()).unwrap()["threads"].as_array().unwrap().len(),1);
-        assert_eq!(thread_list_payload(&c,None,false,"number_asc",10,0,ThreadListFilters::default()).unwrap()["threads"].as_array().unwrap().len(),2);
+        assert_eq!(thread_list_payload(&c,&config(),None,true,"number_asc",10,0,ThreadListFilters::default()).unwrap()["threads"].as_array().unwrap().len(),1);
+        assert_eq!(thread_list_payload(&c,&config(),None,false,"number_asc",10,0,ThreadListFilters::default()).unwrap()["threads"].as_array().unwrap().len(),2);
         assert!(matches!(clear_tile(&mut c,i64::MAX),Err(IntakeError::Invalid(_))));
         assert!(matches!(mark_thread_seen(&mut c,"demo/project",999,through),Err(IntakeError::NotFound)));
     }
@@ -2002,7 +3055,7 @@ mod tests {
         c.execute("UPDATE gh_intake SET title='',state=NULL,url='https://github.com/demo/project/issues/7#issuecomment-7' WHERE id=?1",[orphan]).unwrap();
         c.execute("UPDATE gh_intake SET number=NULL WHERE id=?1",[no_number]).unwrap();
         assert_eq!(tile_counts(&c).unwrap().unread,1);
-        let list = thread_list_payload(&c,None,true,"activity_desc",100,0,ThreadListFilters::default()).unwrap();
+        let list = thread_list_payload(&c,&config(),None,true,"activity_desc",100,0,ThreadListFilters::default()).unwrap();
         let threads=list["threads"].as_array().unwrap();
         assert_eq!(threads.len(),1);
         assert_eq!(threads[0]["kind"],"thread");

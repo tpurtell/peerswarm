@@ -286,6 +286,8 @@ peerswarm review reroute 9 --to auto --reason "reviewer paused for CLI upgrade"
 - **SQLite is the source of truth** for day-to-day coordination, sub-tasks, perf notes, reviews, and status.
 - **GitHub is a clean human-browsable trace**: replicate active milestones, major `feature` items -> GitHub issues, and significant landed branches -> GitHub PRs via `peerswarm gh sync --best-effort` and `peerswarm gh pr-create`.
 - If GitHub is slow, rate-limited, or offline, **keep working locally** without blocking.
+- Record trusted PR numbers on their exact merge records, even for merges without an item. One item may have several PRs. Local landing tools may call `gh record-pr-operation --repo OWNER/REPO --number N [--merge ID] [--item ID] [--receipt-file PATH]`: merge number, item association, and exact receipt results are independent. A link-only record never marks activity read. Ambiguous native item associations require an explicit operator choice in Inbound; a single automatic association cannot yet be replaced there. Never infer a link or receipt from a remote title, account, or PR number alone.
+- Schema v24 receipt-aware intake follows the v23 forward-only guard. Stop old server/polling during upgrade, verify a SQLite backup, and install the reviewed compatible server and CLI before opening the DB. Never run an older binary against a migrated DB; repair forward under review.
 
 ## 8. Disk & Cache Hygiene
 

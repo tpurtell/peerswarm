@@ -1282,6 +1282,20 @@ pub enum GhCmd {
         #[arg(long)]
         prs: bool,
     },
+    /// Record a trusted local PR association and optionally its exact operation receipt
+    RecordPrOperation {
+        #[arg(long)]
+        repo: String,
+        #[arg(long)]
+        number: i64,
+        #[arg(long)]
+        item: Option<i64>,
+        #[arg(long)]
+        merge: Option<i64>,
+        /// JSON receipt from the local create/merge operation and validated REST readback
+        #[arg(long)]
+        receipt_file: Option<PathBuf>,
+    },
     /// Create a GitHub PR mapped to a local work item
     PrCreate {
         #[arg(long)]

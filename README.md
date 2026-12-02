@@ -37,7 +37,7 @@ Rows read summary first. Reviews, mail, jobs, items and artifacts show a one-lin
   <img src="docs/screenshots/phone-settings.png" width="19%" alt="Settings: operator access, passkeys and the devices that are signed in">
 </p>
 
-Every board item has its own page: its status, what it waits on and blocks, its reviews, merges, jobs and artifacts, and a Discussion that gathers its comments and the chat messages about it. "Chat about this" on an item, job, review, merge or artifact opens Messages with that thing attached as a chip, so the coordinator knows what the question is about. GitHub Inbound lists the issues, pull requests and comments that arrive on the watched repositories, each marked as the owner's or a contributor's. GitHub remains read-only: no remote repository changes. The operator can explicitly create or link a local work item from a cached issue/PR, or request a proposal from a verified owner comment; merely opening a thread never creates work.
+Every board item has its own page: its status, what it waits on and blocks, its reviews, merges, jobs and artifacts, and a Discussion that gathers its comments and the chat messages about it. "Chat about this" on an item, job, review, merge or artifact opens Messages with that thing attached as a chip, so the coordinator knows what the question is about. GitHub Inbound lists the issues, pull requests and comments that arrive on the watched repositories, each marked as the owner's or a contributor's. GitHub remains read-only: no remote repository changes. The operator can explicitly create or link a local work item from a cached issue/PR, or request a proposal from a verified owner comment; merely opening a thread never creates work. A local PR can be associated with several merges or linked to an item without acknowledging activity; multiple PRs may belong to one item. If trusted local associations disagree, Inbound shows the available items and the operator can choose one, not create another. A single existing automatic association cannot be replaced in this flow. Operation-specific receipts acknowledge only exact proven local creation/merge revisions; manual, ambiguous or historical activity stays new.
 
 <p align="center">
   <img src="docs/screenshots/phone-item.png" width="19%" alt="Item page: the item's artifacts and its Discussion, with a Chat about this button">
@@ -126,6 +126,7 @@ Every command supports `--help` for self-discovery and `--json` for structured o
 | `peerswarm artifact put/path/list` | Date-partitioned `data/YYYY/MM/DD/` cross-agent file exchange |
 | `peerswarm peer health/capture/nudge/reset-breaker` | Tmux pane + process-tree spy and circuit-breaker control |
 | `peerswarm gh status/sync/import/pr-create` | Optional GitHub mirror (graceful offline operation) |
+| `peerswarm gh record-pr-operation` | Trusted local PR-number/item association and optional exact, causal receipt; link-only never marks activity read |
 | `peerswarm disk [--remotes]` / `peerswarm gc` | Disk visibility and list-only preview of Rust target & merged-worktree candidates (`--apply` disabled pending tracked-GC redesign) |
 
 ## Documentation

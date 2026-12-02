@@ -19813,7 +19813,7 @@ fn test_local_only_pr_create_requires_public_title_and_body_file() {
     let cfg_path = root.join("peerswarm.toml");
     let cfg = std::fs::read_to_string(&cfg_path).unwrap().replace(
         "[github]\nenabled = false",
-        "[github]\nenabled = true",
+        "[github]\nenabled = true\nrepo = \"demo/project\"\nwatch_repos = [\"demo/project\"]",
     );
     std::fs::write(&cfg_path, cfg).unwrap();
     let ws = Workspace::discover(Some(&root)).unwrap();
@@ -19855,7 +19855,9 @@ fn test_local_only_pr_create_requires_public_title_and_body_file() {
 printf '<%s>\n' "$@" >> "$GH_FIXTURE_LOG"
 case "$1 $2" in
   'repo view') printf 'demo/project\n';;
-  'pr create') printf 'https://github.com/demo/project/pull/900\n';;
+  'api --method')
+    case "$*" in *"title=Ordinary title"*) n=901;; *) n=900;; esac
+    printf '{"number":%s,"html_url":"https://github.com/demo/project/pull/%s"}\n' "$n" "$n";;
   *) exit 8;;
 esac
 "#).unwrap();
@@ -19890,7 +19892,7 @@ esac
     let out = cli(local, &["--title", "Public title", "--body-file", body_path]);
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     let calls = std::fs::read_to_string(&log).unwrap();
-    assert!(calls.contains("<--title>\n<Public title>\n<--body>\n<Public body\n>\n"), "{calls}");
+    assert!(calls.contains("<-f>\n<title=Public title>\n<-f>\n<body=Public body\n>\n"), "{calls}");
     assert!(!calls.contains("Private title fixture") && !calls.contains("Private body fixture"));
     assert_eq!(pm::get_item(&conn, local).unwrap().gh_pr_number, Some(900));
 
@@ -19898,10 +19900,197 @@ esac
     let out = cli(control, &[]);
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     let calls = std::fs::read_to_string(&log).unwrap();
-    assert!(calls.contains("<--title>\n<Ordinary title>\n<--body>\n"));
+    assert!(calls.contains("<-f>\n<title=Ordinary title>\n<-f>\n"));
     assert!(calls.contains(&format!("Implements local peerswarm item #{control}.\n")));
     assert!(calls.contains("Refs #17\n") && calls.contains("Ordinary body"));
-    assert_eq!(pm::get_item(&conn, control).unwrap().gh_pr_number, Some(900));
+    assert_eq!(pm::get_item(&conn, control).unwrap().gh_pr_number, Some(901));
+}
+
+#[test]
+fn test_native_pr_operation_cli_mocked_receipt_and_merge_link() {
+    use serde_json::{json,Value};
+    use std::os::unix::fs::PermissionsExt;
+    let (_tmp,root)=setup_temp_repo();
+    let cfg_path=root.join("peerswarm.toml");
+    let cfg=std::fs::read_to_string(&cfg_path).unwrap().replace("[github]\nenabled = false","[github]\nenabled = true\nrepo = \"demo/project\"");
+    std::fs::write(&cfg_path,cfg).unwrap();
+    // The remote base advances in another checkout, and its object is not
+    // yet local. Fetch the exact base without changing origin/dev or FETCH_HEAD.
+    let remote=TempDir::new().unwrap();
+    let bare=remote.path().join("origin.git");
+    let remote_work=remote.path().join("advance");
+    let git=|dir:&Path,args:&[&str]|{
+        let o=Command::new("git").current_dir(dir).args(args).output().unwrap();
+        assert!(o.status.success(),"git {args:?}: {}",String::from_utf8_lossy(&o.stderr));
+        String::from_utf8_lossy(&o.stdout).trim().to_owned()
+    };
+    let initial=git(&root,&["rev-parse","HEAD"]);
+    git(remote.path(),&["clone","--bare",root.to_str().unwrap(),bare.to_str().unwrap()]);
+    git(remote.path(),&["clone",bare.to_str().unwrap(),remote_work.to_str().unwrap()]);
+    git(&remote_work,&["-c","user.name=PeerSwarm Test","-c","user.email=test@peerswarm.local","commit","--allow-empty","-m","remote base advance"]);
+    git(&remote_work,&["push","origin","dev"]);
+    let base_sha=git(&remote_work,&["rev-parse","HEAD"]);
+    git(&root,&["remote","add","origin",bare.to_str().unwrap()]);
+    git(&root,&["update-ref","refs/remotes/origin/dev",&initial]);
+    assert!(!Command::new("git").args(["cat-file","-e",&base_sha]).current_dir(&root).status().unwrap().success());
+    git(&root,&["checkout","-b","work/codex/fixture"]);
+    git(&root,&["commit","--allow-empty","-m","feature"]);
+    let ws=Workspace::discover(Some(&root)).unwrap();
+    let conn=open_workspace_db(&ws).unwrap();
+    conn.execute("INSERT INTO items(id,title,created_at,updated_at) VALUES(1,'Native PR','now','now')",[]).unwrap();
+    let head=String::from_utf8(Command::new("git").args(["rev-parse","HEAD"]).current_dir(&root).output().unwrap().stdout).unwrap().trim().to_owned();
+    std::fs::write(root.join("base-sha"),&base_sha).unwrap();
+    let fixture:Value=serde_json::from_str(include_str!("fixtures/pr-operation-proof.json")).unwrap();
+    let mut create=fixture["create"].clone();
+    // Same protocol fixture as land-pr, with native local title/body/SHA/time.
+    fn adapt(v:&mut Value,head:&str) {
+        match v {
+            Value::Object(m)=>for value in m.values_mut(){adapt(value,head);},
+            Value::Array(a)=>for value in a{adapt(value,head);},
+            Value::String(s)=>{
+                if s=="Local PR"{*s="Native PR".into();}
+                else if s=="Local change"{*s="Implements local peerswarm item #1.\n".into();}
+                else if s==&"a".repeat(40){*s=head.into();}
+                else if s=="2026-11-30T10:00:00Z"{*s="__TIME__".into();}
+            }
+            _=>{}
+        }
+    }
+    adapt(&mut create,&head);
+    std::fs::write(root.join("create.json"),create.to_string()).unwrap();
+    let fake_bin=root.join("fake-bin");std::fs::create_dir(&fake_bin).unwrap();
+    std::os::unix::fs::symlink("/usr/bin/git",fake_bin.join("git")).unwrap();
+    let fake_gh=fake_bin.join("gh");
+    std::fs::write(&fake_gh,r#"#!/usr/bin/python3
+import datetime,email.utils,json,os,pathlib,sys
+root=pathlib.Path(os.environ['GH_FIXTURE']);args=sys.argv[1:]
+if args==['api','repos/demo/project/git/ref/heads/dev']:
+ print(json.dumps({'ref':'refs/heads/dev','object':{'type':'commit','sha':(root/'base-sha').read_text()}}))
+ sys.exit(0)
+if args[:3]==['api','--method','POST']:
+ if os.environ.get('GH_FIXTURE_FAIL')=='1':
+  print(json.dumps({'message':'Fixture validation failed', 'errors':[{'message':'A pull request already exists'}, {'message':'ghp_'+'A'*36+'\u202e\u2028'+'x'*1500}]}));sys.exit(1)
+ now=datetime.datetime.now(datetime.timezone.utc).isoformat(timespec='seconds').replace('+00:00','Z')
+ (root/'time').write_text(now)
+else: now=(root/'time').read_text()
+r=json.loads((root/'create.json').read_text().replace('__TIME__',now))
+if args[:3]==['api','--method','POST']:
+ print(json.dumps(r['proof']['operation']['response']))
+elif args==['api','repos/demo/project/pulls/19']:
+ print(json.dumps(r['pull']))
+elif args==['api','repos/demo/project/issues/19']:
+ print(json.dumps(r['issue']))
+elif args[:3]==['api','graphql','--include']:
+ q=next(x for x in args if x.startswith('query='))
+ key='edit_pages' if 'userContentEdits' in q else 'timeline_pages'
+ pr=r['proof']['after'][key][0]['pr']
+ print('HTTP/2 200 OK')
+ print('Date: '+email.utils.formatdate(usegmt=True))
+ print()
+ print(json.dumps({'data':{'repository':{'pullRequest':pr}}}))
+else: sys.exit(8)
+"#).unwrap();
+    std::fs::set_permissions(&fake_gh,std::fs::Permissions::from_mode(0o755)).unwrap();
+    let run=|args:&[&str]| Command::new(bin_path()).env_clear().env("HOME",&root)
+        .env(tmux::ENV_TEST_TMUX_ISOLATION,"1").env("PATH",&fake_bin).env("GH_FIXTURE",&root)
+        .current_dir(&root).arg("--root").arg(&root).args(args).output().unwrap();
+    let out=run(&["gh","pr-create","--item","1","--branch","work/codex/fixture"]);
+    assert!(out.status.success(),"{}",String::from_utf8_lossy(&out.stderr));
+    assert_eq!(git(&root,&["rev-parse","refs/remotes/origin/dev"]),initial);
+    assert!(!root.join(".git/FETCH_HEAD").exists());
+    assert!(Command::new("git").args(["cat-file","-e",&base_sha]).current_dir(&root).status().unwrap().success());
+    assert_eq!(conn.query_row("SELECT COUNT(*) FROM gh_pr_receipts WHERE repo='demo/project' AND number=19 AND operation='create'",[],|r|r.get::<_,i64>(0)).unwrap(),1,
+        "{}",String::from_utf8_lossy(&out.stderr));
+    assert_eq!(conn.query_row("SELECT item_id FROM gh_native_pr_links WHERE repo='demo/project' AND number=19",[],|r|r.get::<_,i64>(0)).unwrap(),1);
+    conn.execute("INSERT INTO merges(id,item_id,branch,base_branch,head_sha,submitted_by,status,created_at,updated_at)
+        VALUES(2,1,'work/codex/fixture','dev',?1,'codex','claimed','now','now')",[&head[..12]]).unwrap();
+    let out=run(&["gh","record-pr-operation","--repo","demo/project","--number","20","--merge","2"]);
+    assert!(out.status.success(),"{}",String::from_utf8_lossy(&out.stderr));
+    let (n,status):(i64,String)=conn.query_row("SELECT gh_pr_number,status FROM merges WHERE id=2",[],|r|Ok((r.get(0)?,r.get(1)?))).unwrap();
+    assert_eq!((n,status),(20,"claimed".into()));
+    assert!(!run(&["gh","record-pr-operation","--repo","demo/project","--number","21","--merge","2"]).status.success());
+    assert_eq!(conn.query_row("SELECT COUNT(*) FROM gh_native_pr_links WHERE item_id=1",[],|r|r.get::<_,i64>(0)).unwrap(),2);
+    let failed=Command::new(bin_path()).env_clear().env("HOME",&root)
+        .env(tmux::ENV_TEST_TMUX_ISOLATION,"1").env("PATH",&fake_bin).env("GH_FIXTURE",&root).env("GH_FIXTURE_FAIL","1")
+        .current_dir(&root).arg("--root").arg(&root).args(["gh","pr-create","--item","1","--branch","work/codex/fixture"]).output().unwrap();
+    assert!(!failed.status.success());
+    let diagnostic=String::from_utf8_lossy(&failed.stderr);
+    assert!(diagnostic.contains("Fixture validation failed"));
+    assert!(diagnostic.contains("A pull request already exists"));
+    assert!(diagnostic.contains("[redacted]"));
+    assert!(!diagnostic.contains("ghp_"));
+    assert!(!diagnostic.contains('\u{202e}'));
+    assert!(!diagnostic.contains('\u{2028}'));
+    assert!(diagnostic.len()<1200);
+}
+
+#[test]
+fn test_land_pr_receipt_file_conflict_and_polling_end_to_end() {
+    use peerswarm::github_intake::{self,ThreadWorkItemRequest,ThreadWorkItemAction};
+    use serde_json::{json,Value};
+    let (_tmp,root)=setup_temp_repo();
+    let cfg_path=root.join("peerswarm.toml");
+    let cfg=std::fs::read_to_string(&cfg_path).unwrap().replace("[github]\nenabled = false","[github]\nenabled = false\nrepo = \"demo/project\"\nwatch_repos = [\"demo/project\"]");
+    std::fs::write(&cfg_path,cfg).unwrap();
+    let ws=Workspace::discover(Some(&root)).unwrap();
+    let mut conn=open_workspace_db(&ws).unwrap();
+    conn.execute_batch("INSERT INTO items(id,title,status,gh_pr_number,created_at,updated_at) VALUES
+      (1,'one','in_progress',19,'now','now'),(2,'two','in_progress',19,'now','now');
+      INSERT INTO merges(id,item_id,branch,base_branch,head_sha,submitted_by,status,closes_item,created_at,updated_at)
+      VALUES(1,1,'work/codex/fixture','dev','aaaaaaaaaaaa','codex','claimed',0,'now','now'),
+            (2,2,'work/codex/fixture','dev','aaaaaaaaaaaa','codex','rejected',1,'now','now'),
+            (3,1,'work/codex/fixture','dev','aaaaaaaaaaaa','codex','claimed',0,'now','now');").unwrap();
+    let fixture:Value=serde_json::from_str(include_str!("fixtures/pr-operation-proof.json")).unwrap();
+    let run=|receipt:&Value,merge_id:&str,explicit_item:Option<&str>|{
+        let receipt_file=root.join("receipt.json");
+        std::fs::write(&receipt_file,receipt.to_string()).unwrap();
+        let mut command=Command::new(bin_path());
+        command.env_clear().env("HOME",&root).env(tmux::ENV_TEST_TMUX_ISOLATION,"1")
+            .env("PATH",root.join("no-remote-bin")).arg("--root").arg(&root).arg("--json")
+            .args(["gh","record-pr-operation","--repo","demo/project","--number","19","--merge",merge_id,"--receipt-file"])
+            .arg(receipt_file);
+        if let Some(item)=explicit_item{command.args(["--item",item]);}
+        let out=command.output().unwrap();
+        (out.status.success(),serde_json::from_slice::<Value>(&out.stdout).unwrap())
+    };
+    let (ok,result)=run(&fixture["create"],"2",Some("1"));
+    assert!(!ok);assert_eq!(result["link_status"],"failed");assert_eq!(result["receipt_status"],"pending");
+    assert_eq!(result["merge_link_status"],"failed");assert_eq!(result["item_link_status"],"skipped");
+    assert!(result["item_link_error"].is_string());
+    let (ok,result)=run(&fixture["create"],"3",None);
+    assert!(!ok);assert_eq!(result["merge_link_status"],"saved");assert_eq!(result["item_link_status"],"failed");
+    assert_eq!(result["receipt_status"],"pending");
+    assert_eq!(conn.query_row("SELECT gh_pr_number FROM merges WHERE id=3",[],|r|r.get::<_,i64>(0)).unwrap(),19);
+    assert_eq!(conn.query_row("SELECT COUNT(*) FROM gh_native_pr_links",[],|r|r.get::<_,i64>(0)).unwrap(),0);
+    let mut cfg=ws.config.github.clone();cfg.intake_enabled=true;
+    let poll=|conn:&mut rusqlite::Connection,row:&Value,now:&str| {
+        github_intake::poll_with(conn,&cfg,chrono::DateTime::parse_from_rfc3339(now).unwrap().with_timezone(&chrono::Utc),|endpoint|{
+            if endpoint.starts_with("repos/demo/project/issues?"){Ok(vec![row.clone()])}else{Ok(vec![])}
+        }).unwrap();
+    };
+    poll(&mut conn,&fixture["create"]["issue"],"2026-11-30T10:00:05Z");
+    assert_eq!(github_intake::counts(&conn).unwrap().unread,0);
+    let detail=github_intake::thread_payload(&conn,&cfg,"demo/project",19,10,0).unwrap();
+    assert_eq!(detail["thread"]["work_item_candidates"],json!([1,2]));
+    assert_eq!(detail["can_create_work_item"],false);
+    assert_eq!(detail["can_link_work_item"],true);
+    let chosen=github_intake::request_thread_work_item(&mut conn,&cfg,&[],ThreadWorkItemRequest{
+        repo:"demo/project".into(),number:19,through:detail["through"].as_i64().unwrap(),
+        action:ThreadWorkItemAction::Link{item_id:1}}).unwrap();
+    assert_eq!(chosen.work_item.id,1);
+    let (ok,result)=run(&fixture["merge"],"1",None);
+    assert!(ok,"{result}");assert_eq!(result["link_status"],"saved");assert_eq!(result["receipt_status"],"pending");
+    poll(&mut conn,&fixture["merge"]["issue"],"2026-11-30T10:01:05Z");
+    assert_eq!(github_intake::counts(&conn).unwrap().unread,0);
+    let mut manual=fixture["merge"]["issue"].clone();
+    manual["labels"]=json!([{"id":42,"name":"manual"}]);
+    poll(&mut conn,&manual,"2026-11-30T10:01:06Z");
+    assert_eq!(github_intake::counts(&conn).unwrap().unread,1);
+    let output=github_intake::thread_list_payload(&conn,&cfg,None,true,"number_asc",10,0,Default::default()).unwrap();
+    assert_eq!(output["threads"][0]["work_item_id"],1);
+    assert_eq!(conn.query_row("SELECT status FROM merges WHERE id=1",[],|r|r.get::<_,String>(0)).unwrap(),"claimed");
+    assert_eq!(conn.query_row("SELECT status FROM merges WHERE id=2",[],|r|r.get::<_,String>(0)).unwrap(),"rejected");
+    assert_eq!(conn.query_row("SELECT status FROM items WHERE id=1",[],|r|r.get::<_,String>(0)).unwrap(),"in_progress");
 }
 
 #[test]

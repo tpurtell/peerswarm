@@ -1706,7 +1706,7 @@ pub(crate) fn handle_connection(
                 let kind = parse_query_param(query, "kind").filter(|s| !s.is_empty());
                 let repo = parse_query_param(query, "repo").filter(|s| !s.is_empty());
                 let now = parse_query_param(query, "now").filter(|s| !s.is_empty());
-                crate::github_intake::thread_list_payload(&conn, role.as_deref(), unread, &sort,
+                crate::github_intake::thread_list_payload(&conn, &ws.config.github, role.as_deref(), unread, &sort,
                     limit.unwrap_or(50), offset, crate::github_intake::ThreadListFilters {
                         activity: activity.as_deref(), state: state.as_deref(),
                         kind: kind.as_deref(), repo: repo.as_deref(), now: now.as_deref(),
