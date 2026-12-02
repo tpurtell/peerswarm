@@ -19150,7 +19150,7 @@ fn test_tmux_isolation_fake_wrapper_enforces_scratch_socket_and_production_ignor
         let mut conn = open_workspace_db(&ws).unwrap();
         conn.execute("UPDATE peers SET desired_state = 'running' WHERE id = 'agy'", []).unwrap();
         peerswarm::server::collect_once(&ws, &mut conn, false, false, false, true);
-        let prefix = format!("TMUX=|TMUX_TMPDIR=|ARGS=-S {} ", guard.socket_path().display());
+        let prefix = format!("TMUX=|TMUX_TMPDIR=|ARGS=-S {} -u ", guard.socket_path().display());
         let deadline = Instant::now() + Duration::from_secs(20);
         // Since #145 typed text goes as hex bytes in a `send-keys -H` inside a guarded `if-shell`, and the check after
         // Enter is a `capture-pane ... -S -14` with its identity check in the same tmux call.
@@ -19215,7 +19215,7 @@ for arg in "$@"; do
         exit 0
     fi
 done
-case "${{3-}}" in
+case "${{4-}}" in
     display-message)
         for fmt; do :; done
         if [ "$pane" = respawned ]; then
@@ -19254,7 +19254,7 @@ exit 0
 
     let scratch_guard = tmux::ScopedTestTmuxSocket::new().unwrap();
     let expected_prefix = format!(
-        "TMUX=|TMUX_TMPDIR=|ARGS=-S {} ",
+        "TMUX=|TMUX_TMPDIR=|ARGS=-S {} -u ",
         scratch_guard.socket_path().display()
     );
     // `status` reads a live pane's screen only if the pane's process is running (#145 R4 I5: its start time is checked
@@ -19569,7 +19569,7 @@ exit 0
     // MUST strip TMUX/TMUX_TMPDIR and pass `-S <exact_scratch_sock>`!
     let scratch_guard = tmux::ScopedTestTmuxSocket::new().unwrap();
     let expected_prefix = format!(
-        "TMUX=|TMUX_TMPDIR=|ISO=1|ARGS=-S {} ",
+        "TMUX=|TMUX_TMPDIR=|ISO=1|ARGS=-S {} -u ",
         scratch_guard.socket_path().display()
     );
     let mut mail_scoped = Command::new(&bin);
@@ -30709,21 +30709,23 @@ fn test_refresh_changes_nothing_when_the_lock_wait_runs_out() {
 }
 
 /// #195: tmux writes control characters as `_` to a client with no UTF-8 locale, and the `0x1f` field separator of
-/// PeerSwarm's pane lookup is one. A peerswarm run with no `LANG` or `LC_*` (an `env_clear`'d child, a bare systemd unit)
-/// must still find its pane on the scratch server.
+/// PeerSwarm's pane lookup is one. A peerswarm run with no `LANG` or `LC_*` (an `env_clear`'d child, a bare systemd unit),
+/// or with an empty `LC_ALL` before a UTF-8 `LANG` (#648), must still find its pane on the scratch server.
 #[test]
 fn test_pane_lookup_finds_the_pane_without_a_locale() {
     let peer = start_claude_refresh_peer();
     let home = peer.dir.join("home");
     std::fs::create_dir_all(&home).unwrap();
-    let out = Command::new(bin_path()).arg("--root").arg(&peer.ws.repo_root).args(["--json", "peer", "capture", "--peer", "claude"])
-        .current_dir(&peer.ws.repo_root).env_clear()
-        .env("PATH", std::env::var("PATH").unwrap()).env("HOME", &home).env("TMPDIR", std::env::temp_dir())
-        .envs(tmux::test_tmux_isolation_job_env())
-        .output().unwrap();
-    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
-    let shown: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
-    assert!(shown["screen"].as_str().unwrap().contains("bypass permissions on"), "{shown}");
+    for locale in [&[][..], &[("LC_ALL", ""), ("LANG", "C.UTF-8")][..]] {
+        let out = Command::new(bin_path()).arg("--root").arg(&peer.ws.repo_root).args(["--json", "peer", "capture", "--peer", "claude"])
+            .current_dir(&peer.ws.repo_root).env_clear()
+            .env("PATH", std::env::var("PATH").unwrap()).env("HOME", &home).env("TMPDIR", std::env::temp_dir())
+            .envs(locale.iter().copied()).envs(tmux::test_tmux_isolation_job_env())
+            .output().unwrap();
+        assert!(out.status.success(), "{locale:?}: {}", String::from_utf8_lossy(&out.stderr));
+        let shown: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert!(shown["screen"].as_str().unwrap().contains("bypass permissions on"), "{locale:?}: {shown}");
+    }
 }
 
 /// When a later part of the save fails, the real endpoint gives the same result as before, and nothing is changed.

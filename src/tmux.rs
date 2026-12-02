@@ -649,14 +649,10 @@ impl ScopedTestTmuxSocket {
     /// touching the default tmux server.
     pub fn preflight_start_scratch_server(&mut self, sentinel_session: &str) -> Result<()> {
         let validated = validate_test_tmux_socket(&self.socket_path, &self.owned_dir)?;
-        let out = tmux_command()
+        let out = tmux_command(Some("/dev/null"), Some(&validated))
             .env_remove("TMUX")
             .env_remove("TMUX_TMPDIR")
             .args([
-                "-f",
-                "/dev/null",
-                "-S",
-                validated.to_str().unwrap(),
                 "new-session",
                 "-d",
                 "-s",
@@ -718,9 +714,9 @@ impl Drop for ScopedTestTmuxSocket {
         let Ok(validated) = validate_test_tmux_socket(&self.socket_path, &self.owned_dir) else {
             return;
         };
-        let Some(sock_str) = validated.to_str() else {
+        if validated.to_str().is_none() {
             return;
-        };
+        }
         if !validated.exists() {
             let _ = std::fs::remove_dir_all(&self.owned_dir);
             return;
@@ -728,20 +724,20 @@ impl Drop for ScopedTestTmuxSocket {
         // 1. Clean up every tracked session created by this test on our verified scratch socket
         for sess in &self.tracked_sessions {
             let exact_sess = format!("={sess}");
-            let _ = tmux_command()
+            let _ = tmux_command(None, Some(&validated))
                 .env_remove("TMUX")
                 .env_remove("TMUX_TMPDIR")
-                .args(["-S", sock_str, "kill-session", "-t", &exact_sess])
+                .args(["kill-session", "-t", &exact_sess])
                 .output();
         }
         // 2. If our private scratch socket still exists (we created `owned_dir` and verified
         //    `socket_path` did not exist before `new()`), stop the scratch server cleanly.
         let mut cleanup_ok = true;
         if validated.exists() {
-            match tmux_command()
+            match tmux_command(None, Some(&validated))
                 .env_remove("TMUX")
                 .env_remove("TMUX_TMPDIR")
-                .args(["-S", sock_str, "kill-server"])
+                .args(["kill-server"])
                 .output()
             {
                 Ok(o) => {
@@ -774,28 +770,27 @@ impl Drop for ScopedTestTmuxSocket {
     }
 }
 
-/// Every PeerSwarm tmux client starts here. tmux writes control characters, such as the `0x1f` field separator of the
-/// pane lookup, as `_` to a client whose first set `LC_ALL`/`LC_CTYPE`/`LANG` doesn't name UTF-8 (an `env_clear`'d
-/// child, a bare systemd unit), and then no pane is found (#195). Such a caller's tmux gets `LC_ALL=C.UTF-8`. A UTF-8
-/// caller's environment, which a server this starts gives its sessions, is left as it is. (`tmux -u` would also work,
-/// but the test sandbox's tmux wrapper accepts only `-S` first.)
-pub(crate) fn tmux_command() -> Command {
+/// Every PeerSwarm tmux client starts here: `tmux [-f <config>] [-S <socket>] -u`. Without `-u`, tmux writes control
+/// characters, such as the `0x1f` field separator of the pane lookup, as `_` to a client whose locale doesn't name
+/// UTF-8 (an `env_clear`'d child, a bare systemd unit), and then no pane is found (#195). `-u` only sets this client's
+/// output: a server it starts, and that server's panes, get the caller's environment unchanged (#648).
+pub(crate) fn tmux_command(config: Option<&str>, socket: Option<&Path>) -> Command {
     let mut cmd = Command::new("tmux");
-    let locale = ["LC_ALL", "LC_CTYPE", "LANG"].iter().find_map(|k| std::env::var_os(k).filter(|v| !v.is_empty()));
-    let locale = locale.map(|v| v.to_string_lossy().to_ascii_uppercase()).unwrap_or_default();
-    if !locale.contains("UTF-8") && !locale.contains("UTF8") {
-        cmd.env("LC_ALL", "C.UTF-8");
+    if let Some(config) = config {
+        cmd.arg("-f").arg(config);
     }
+    if let Some(socket) = socket {
+        cmd.arg("-S").arg(socket);
+    }
+    cmd.arg("-u");
     cmd
 }
 
 fn build_tmux_command() -> Result<Command> {
-    let mut cmd = tmux_command();
-    if let Some(sock) = resolve_active_test_tmux_socket()? {
-        cmd.env_remove("TMUX")
-            .env_remove("TMUX_TMPDIR")
-            .arg("-S")
-            .arg(sock);
+    let sock = resolve_active_test_tmux_socket()?;
+    let mut cmd = tmux_command(None, sock.as_deref());
+    if sock.is_some() {
+        cmd.env_remove("TMUX").env_remove("TMUX_TMPDIR");
     }
     Ok(cmd)
 }
@@ -808,7 +803,7 @@ pub(crate) fn tmux_cmd(args: &[&str]) -> Result<std::process::Output> {
 }
 
 pub fn tmux_available() -> bool {
-    tmux_command()
+    Command::new("tmux")
         .arg("-V")
         .output()
         .map(|o| o.status.success())
@@ -7356,6 +7351,28 @@ mod tests {
             let sym = root.join("link.sock");
             std::os::unix::fs::symlink(&def, &sym).unwrap();
             assert!(validate_test_tmux_socket(&sym, &root).is_err());
+        }
+    }
+
+    /// #195 / #648: on a scratch server, a caller with no locale or with an empty `LC_ALL` before a UTF-8 `LANG` still
+    /// reads the pane lookup's `0x1f` fields, and a server a no-locale caller starts gives its panes no `LC_ALL`.
+    #[test]
+    fn test_tmux_command_finds_panes_without_a_locale_and_leaves_the_pane_environment() {
+        let mut scratch = ScopedTestTmuxSocket::new().unwrap();
+        scratch.track_session("locale-195");
+        let path = std::env::var_os("PATH").unwrap();
+        let run = |env: &[(&str, &str)], config: Option<&str>, args: &[&str]| {
+            let mut cmd = tmux_command(config, Some(scratch.socket_path()));
+            cmd.env_clear().env("PATH", &path).envs(env.iter().copied()).args(args);
+            cmd.output().unwrap()
+        };
+        assert!(run(&[], Some("/dev/null"), &["new-session", "-d", "-s", "locale-195", "sleep 60"]).status.success());
+        let global = run(&[], None, &["show-environment", "-g", "LC_ALL"]);
+        assert!(!global.status.success(), "{}", String::from_utf8_lossy(&global.stdout));
+        for env in [&[][..], &[("LC_ALL", ""), ("LANG", "C.UTF-8")][..]] {
+            let out = run(env, None, &["list-panes", "-a", "-F", &pane_format_string()]);
+            let panes: Vec<TmuxPane> = String::from_utf8_lossy(&out.stdout).lines().filter_map(parse_tmux_pane_line).collect();
+            assert!(panes.iter().any(|p| p.session_name == "locale-195"), "{env:?}: {:?}", String::from_utf8_lossy(&out.stdout));
         }
     }
 
