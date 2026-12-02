@@ -4227,9 +4227,11 @@ function renderOpenRouterUsage(or) {
     return;
   }
   const rowsHtml = models.map(m => {
-    const srcTag = (m.sources && m.sources.length) ? ` <span class="t3" style="font-size:11.5px">${esc(m.sources.join('+'))}</span>` : '';
+    const rawModel = String(m.model || '');
+    const slashIdx = rawModel.indexOf('/');
+    const shortModel = slashIdx >= 0 ? rawModel.slice(slashIdx + 1) : rawModel;
     const hit = m.cache_hit_pct != null ? `${Number(m.cache_hit_pct).toFixed(0)}%` : '–';
-    return `<tr><td><b style="color:var(--tx)">${esc(m.model)}</b>${srcTag}</td><td class="num"><b>${fmtTinyUsd(m.cost_usd)}</b></td><td class="num">${fmtTok(m.input_tokens || 0)}</td><td class="num">${fmtTok(m.cache_read_tokens || 0)}</td><td class="num">${hit}</td><td class="num">${fmtTok(m.output_tokens || 0)}</td><td class="num">${Number(m.calls || 0).toLocaleString()}</td></tr>`;
+    return `<tr><td title="${esc(rawModel)}"><b style="color:var(--tx)">${esc(shortModel)}</b></td><td class="num"><b>${fmtTinyUsd(m.cost_usd)}</b></td><td class="num">${fmtTok(m.input_tokens || 0)}</td><td class="num">${fmtTok(m.cache_read_tokens || 0)}</td><td class="num">${hit}</td><td class="num">${fmtTok(m.output_tokens || 0)}</td><td class="num">${Number(m.calls || 0).toLocaleString()}</td></tr>`;
   }).join('');
   const totHit = or.overall_cache_hit_pct != null ? `${Number(or.overall_cache_hit_pct).toFixed(0)}%` : '–';
   const hrsCount = Array.isArray(or.hourly) ? or.hourly.length : 0;
