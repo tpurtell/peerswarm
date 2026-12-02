@@ -1612,16 +1612,18 @@ enum UsageCommand {
 fn run_usage_command(
     ws: &Workspace, conn: &Connection, peer_id: &str, cli: &str, pane: &PaneProcess, cmd: &str, before: &str, must_be_idle: bool,
 ) -> Result<UsageCommand> {
-    tmux::send_tmux_line(&pane.id, cmd)?;
+    if !tmux::send_tmux_line_guarded(pane, peer_id, cmd, true)? {
+        return Ok(UsageCommand::ScreenChanged);
+    }
     let mut result = if cli == "agy" { read_and_close_agy(pane) } else { read_and_close_usage(cli, pane, before, must_be_idle) };
     if cli == "agy" { // whatever the result: an Escape may have been sent
-        let look_again = || { thread::sleep(Duration::from_secs(3)); tmux::capture_pane(&pane.id, 0).ok() };
-        if let Some(sign) = tmux::capture_pane(&pane.id, 0).ok().and_then(|after| agy_interruption_sign(before, &after, look_again)) {
+        let look_again = || { thread::sleep(Duration::from_secs(3)); tmux::capture_pane_for_pane(pane, 0).ok() };
+        if let Some(sign) = tmux::capture_pane_for_pane(pane, 0).ok().and_then(|after| agy_interruption_sign(before, &after, look_again)) {
             report_agy_interruption(ws, conn, peer_id, sign);
         }
     }
     // agy may have started to work, so for agy this only asks whether its usage screen closed.
-    let idle_again = || tmux::capture_pane(&pane.id, 0).is_ok_and(|s| if cli == "agy" { agy_usage_screen_closed(&s) } else { tmux::usage_read_screen(cli, &s).is_some() });
+    let idle_again = || tmux::capture_pane_for_pane(pane, 0).is_ok_and(|s| if cli == "agy" { agy_usage_screen_closed(&s) } else { tmux::usage_read_screen(cli, &s).is_some() });
     let closed = matches!(result, Ok(UsageCommand::Reading(_) | UsageCommand::AgyReading { open: false, .. })) || idle_again();
     let kept = if let Ok(UsageCommand::AgyReading { open, .. }) = &mut result { *open = !closed; "has the new reading" } else { "kept the old reading" };
     if !closed {
@@ -1706,7 +1708,10 @@ fn read_and_close_usage(cli: &str, pane: &PaneProcess, before: &str, must_be_idl
             Some(screen) => screen,
             None => {
                 captured_at = Utc::now();
-                tmux::capture_pane(&pane.id, 0)?
+                let Ok(screen) = tmux::capture_pane_for_pane(pane, 0) else {
+                    return Ok(UsageCommand::ScreenChanged);
+                };
+                screen
             }
         };
         if tmux::screen_has_approval_modal(&current) { return Ok(UsageCommand::ScreenChanged); }
@@ -1730,13 +1735,15 @@ fn read_and_close_usage(cli: &str, pane: &PaneProcess, before: &str, must_be_idl
         {
             continue;
         }
-        let confirm = tmux::capture_pane(&pane.id, 0)?;
+        let Ok(confirm) = tmux::capture_pane_for_pane(pane, 0) else { return Ok(UsageCommand::ScreenChanged); };
         if !usage_overlay(cli, &confirm) { return Ok(UsageCommand::ScreenChanged); }
         if confirm != current { continue; } // still drawing: read it again, with no key pressed
         if !tmux::send_escape_to_usage_screen(cli, pane)? { return Ok(UsageCommand::ScreenChanged); }
         for _ in 0..10 {
             thread::sleep(Duration::from_millis(200));
-            if tmux::usage_read_screen(cli, &tmux::capture_pane(&pane.id, 0)?).is_some() {
+            if tmux::capture_pane_for_pane(pane, 0)
+                .is_ok_and(|s| tmux::usage_read_screen(cli, &s).is_some())
+            {
                 return Ok(UsageCommand::Reading(reading));
             }
         }
@@ -1793,7 +1800,8 @@ const CLAUDE_STILL: Duration = Duration::from_secs(3);
 fn still_the_same_later(cli: &str, pane: &PaneProcess, main: &str) -> Result<bool> {
     if cli != "claude" { return Ok(true); }
     thread::sleep(CLAUDE_STILL);
-    Ok(tmux::usage_read_screen(cli, &tmux::capture_pane(&pane.id, 0)?).as_deref() == Some(main))
+    let Ok(screen) = tmux::capture_pane_for_pane(pane, 0) else { return Ok(false); };
+    Ok(tmux::usage_read_screen(cli, &screen).as_deref() == Some(main))
 }
 
 /// A last look slower than this is too old to act on.
@@ -1914,9 +1922,6 @@ pub(crate) fn probe_peer_usage_locked(
     if !force && (!usage_read_status_ok(&peer_cfg.cli, &health.status, &initial_screen) || main.is_none()) {
         return Ok(None);
     }
-    if peer_cfg.cli == "codex" && force && !tmux::ensure_codex_main_view_for_workspace(ws, &health.tmux_target) {
-        return Ok(None);
-    }
 
     let cmd = match peer_cfg.cli.as_str() {
         "codex" => "/status",
@@ -1925,8 +1930,12 @@ pub(crate) fn probe_peer_usage_locked(
     };
 
     // Copy mode, a dead pane or a different process: type nothing (a forced check too).
+    // Resolve and compare against `health.pane_pid` BEFORE any Codex Alt+arrow navigation (#145 R4 I6).
     let Some(pane) = tmux::pane_ready_for_keys_for_workspace(ws, &health.tmux_target) else { return Ok(None); };
     if health.pane_pid != Some(pane.pid) { return Ok(None); }
+    if peer_cfg.cli == "codex" && force && !tmux::ensure_codex_main_view_for_pane(&pane, &health.tmux_target, true) {
+        return Ok(None);
+    }
     let mut agy_attempt = None;
     if peer_cfg.cli == "agy" { // with or without a helper in sight: agy can hide its rows
         if !force && (meta_time_within(conn, &agy_check_key(peer_id), AGY_CHECK_SECS)
@@ -1945,7 +1954,10 @@ pub(crate) fn probe_peer_usage_locked(
             before
         }
         _ => { // forced: not proven idle, as before. But never type into agy's usage screen, or read one that was already open.
-            let before = tmux::capture_pane(&pane.id, 0)?;
+            let Ok(before) = tmux::capture_pane_for_pane(&pane, 0) else {
+                if let Some(attempt) = &agy_attempt { undo_attempt_time(conn, attempt)?; }
+                return Ok(None);
+            };
             if peer_cfg.cli == "agy" && tmux::agy_usage_screen_may_be_open(&before) {
                 if let Some(attempt) = &agy_attempt { undo_attempt_time(conn, attempt)?; }
                 return Ok(None);
@@ -9165,7 +9177,14 @@ mod tests {
         // A pane that does not exist. tmux gives no error here, so the process ID check is what refuses.
         assert!(tmux::pane_ready_for_keys("no-such-session:pane").is_none());
         for pid in [1, new.pid] {
-            let gone = tmux::send_escape_to_usage_screen("claude", &PaneProcess { id: "%999999".into(), pid });
+            let gone = tmux::send_escape_to_usage_screen(
+                "claude",
+                &PaneProcess {
+                    id: "%999999".into(),
+                    pid,
+                    identity: tmux::PaneIdentity { id: "%999999".into(), ..Default::default() },
+                },
+            );
             assert!(!matches!(gone, Ok(true)), "a pane that is gone, pid {pid}: {gone:?}");
         }
     }

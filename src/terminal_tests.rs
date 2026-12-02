@@ -1308,3 +1308,35 @@ fn r3_i4_foreign_marked_session_with_untagged_extra_pane_never_matches_missing_p
         "extra untagged pane in a foreign-marked session must never be exposed for missing claude"
     );
 }
+
+#[test]
+fn r4_i4_session_name_with_comma_and_special_chars_remains_controllable() {
+    let mut f = fx();
+    // Explicit session_name containing comma `,`, brace `}`, and hash `#` (all valid tmux session chars).
+    f.ws.config.tmux.session_name = Some("team,one}x#2".into());
+    let pane = f.start("claude", RECORD);
+    assert!(pane.session_name.contains(','), "expected comma in session name: {}", pane.session_name);
+    assert!(look(&pane, "claude").unwrap().is_some(), "look must succeed with comma/special chars");
+    assert!(
+        matches!(
+            press(&pane, &send_command(&pane, &Send::Bytes(b"OK_COMMA".to_vec())), false),
+            Pressed::Sent
+        ),
+        "press must succeed for valid tmux session name containing comma/braces/hash"
+    );
+    assert_eq!(f.got_after(0, 8), b"OK_COMMA");
+
+    // Once renamed away, the same guard must still fail closed!
+    let sess_id = f.tmux(&["display-message", "-p", "-t", &pane.id, "#{session_id}"]);
+    let moved = "team,other}x#2";
+    f.scratch.track_session(moved);
+    f.tmux(&["rename-session", "-t", &sess_id, moved]);
+    assert!(
+        matches!(
+            press(&pane, &send_command(&pane, &Send::Bytes(b"NOPE".to_vec())), false),
+            Pressed::Refused("changed")
+        ),
+        "renamed comma-session pane must still fail closed as changed"
+    );
+    assert_eq!(f.got(), b"OK_COMMA");
+}

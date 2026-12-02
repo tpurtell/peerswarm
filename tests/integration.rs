@@ -33639,3 +33639,121 @@ yolo = true
     let _ = run_raw(&["kill-session", "-t", &format!("={shared_claude_sess}")]);
     let _ = run_raw(&["kill-session", "-t", &format!("={shared_dash_sess}")]);
 }
+
+/// OCR Review #559 [I9]: Mixed-ownership session containing BOTH a local workspace peer pane AND a
+/// foreign-workspace tagged pane MUST veto `--kill-session` (killing only the local peer's pane
+/// while preserving the foreign workspace's pane and session!).
+#[test]
+fn test_tmux_review559_i9_mixed_ownership_session_vetoes_kill_session_item145() {
+    let mut tmux_guard = tmux::ScopedTestTmuxSocket::new().unwrap();
+    tmux_guard.preflight_start_scratch_server("r559-i9-sentinel").unwrap();
+    let sock = tmux_guard.socket_path().to_path_buf();
+    let run_raw = |args: &[&str]| {
+        Command::new("tmux")
+            .env_remove("TMUX")
+            .env_remove("TMUX_TMPDIR")
+            .arg("-S")
+            .arg(&sock)
+            .args(args)
+            .output()
+            .unwrap()
+    };
+
+    let tmp = tempfile::tempdir().unwrap();
+    let ws1_root = tmp.path().join("ws-local");
+    let ws2_root = tmp.path().join("ws-foreign");
+    std::fs::create_dir_all(&ws1_root).unwrap();
+    std::fs::create_dir_all(&ws2_root).unwrap();
+
+    let fake_cli = tmp.path().join("fake-cli.sh");
+    std::fs::write(&fake_cli, "#!/usr/bin/env bash\nprintf 'READY\\n'\nsleep 60\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&fake_cli, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    let shared_sess = format!("ps-r4-mixed-{}", std::process::id());
+    tmux_guard.track_session(&shared_sess);
+    let make_cfg = |name: &str| {
+        format!(
+            r#"
+[project]
+name = "{name}"
+integration_branch = "dev"
+state_dir = "peerswarm.state"
+master = "claude"
+
+[tmux]
+layout = "windows"
+session_name = "{shared_sess}"
+remain_on_exit = true
+
+[dashboard]
+enabled = true
+bind = "127.0.0.1"
+port = 18952
+
+[peers.claude]
+cli = "claude"
+vendor = "anthropic"
+executable = "{exe}"
+model = "fake-opus"
+yolo = true
+"#,
+            exe = fake_cli.display()
+        )
+    };
+    std::fs::write(ws1_root.join("peerswarm.toml"), make_cfg("local")).unwrap();
+    std::fs::write(ws2_root.join("peerswarm.toml"), make_cfg("foreign")).unwrap();
+
+    let ws1 = Workspace::discover(Some(&ws1_root)).unwrap();
+    let ws2 = Workspace::discover(Some(&ws2_root)).unwrap();
+    state::init_workspace(&ws1, true).unwrap();
+    state::init_workspace(&ws2, true).unwrap();
+    let conn1 = open_workspace_db(&ws1).unwrap();
+
+    // Launch ws1's claude + dashboard in `shared_sess`, then add a foreign ws2-tagged window in the SAME session!
+    tmux::launch_peers(&ws1, &conn1, Some("claude"), true, false, false, true).unwrap();
+    assert!(run_raw(&["set-option", "-g", "remain-on-exit", "on"]).status.success());
+    tmux::ensure_dashboard_window(&ws1).unwrap();
+    assert!(run_raw(&["set-option", "-g", "remain-on-exit", "off"]).status.success());
+    thread::sleep(Duration::from_millis(300));
+
+    let foreign_out = run_raw(&[
+        "new-window",
+        "-d",
+        "-P",
+        "-F",
+        "#{window_id}\x1f#{pane_id}\x1f#{pane_pid}",
+        "-t",
+        &format!("={shared_sess}"),
+        "-n",
+        "foreign-peer",
+        "exec sleep 60",
+    ]);
+    assert!(foreign_out.status.success());
+    let f_parts: Vec<String> = String::from_utf8_lossy(&foreign_out.stdout)
+        .trim()
+        .split('\x1f')
+        .map(str::to_string)
+        .collect();
+    let (f_win_id, f_pane_id, f_pid) = (&f_parts[0], &f_parts[1], f_parts[2].parse::<i64>().unwrap());
+    let f_tag = tmux::scoped_target_tag(&ws2, &format!("{shared_sess}:foreign-peer"));
+    assert!(run_raw(&["set-option", "-p", "-t", f_pane_id, "@peerswarm_target", &f_tag]).status.success());
+    assert!(run_raw(&["set-option", "-w", "-t", f_win_id, "@peerswarm_managed_target", &f_tag]).status.success());
+
+    // Stop ws1 with `--kill-session` (both `--peer claude` AND full stop):
+    // MUST kill only ws1's panes while VETOING `kill-session` so ws2's foreign pane survives untouched!
+    let stopped = tmux::stop_peers(&ws1, &conn1, None, true, true).unwrap();
+    assert_eq!(stopped, vec!["claude".to_string()]);
+    assert!(tmux::pane_info(&ws1.tmux_target_for("claude")).is_none(), "ws1 claude pane should be stopped");
+    assert!(tmux::pane_info(&ws1.dashboard_tmux_target()).is_none(), "ws1 dashboard pane should be stopped");
+    assert_eq!(
+        tmux::pane_info(f_pane_id),
+        Some((false, f_pid)),
+        "[I9] foreign-workspace pane in mixed-ownership session MUST survive ws1 stop --kill-session"
+    );
+
+    let _ = run_raw(&["kill-session", "-t", &format!("={shared_sess}")]);
+}

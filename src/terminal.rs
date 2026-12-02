@@ -275,12 +275,16 @@ struct LivePane {
     managed_tag: String,
 }
 
-fn tmux_format_literal_safe(s: &str) -> bool {
-    !s.chars()
-        .any(|c| matches!(c, ',' | '{' | '}' | '#' | '\'' | '"' | '\n' | '\r' | ';'))
-}
-
 impl LivePane {
+    fn pane_identity(&self) -> tmux::PaneIdentity {
+        tmux::PaneIdentity {
+            id: self.id.clone(),
+            session_name: self.session_name.clone(),
+            window_name: self.window_name.clone(),
+            owner_tag: self.owner_tag.clone(),
+            managed_tag: self.managed_tag.clone(),
+        }
+    }
     /// What the page gets instead: the same only for this peer, pane and process, on this server.
     fn opaque(&self, peer: &str) -> String {
         run_hash(&[
@@ -302,25 +306,10 @@ impl LivePane {
         read_proc_stat(self.pid).is_some_and(|s| s.start_ticks == self.start_ticks)
     }
     /// Atomic tmux format conditions verifying that this `%pane_id` still belongs to the exact
-    /// resolved session, window (if `windows` layout), and ownership/managed tags (#145 I3).
+    /// resolved session, window (if `windows` layout), and ownership/managed tags, using tmux
+    /// format literal escaping so session names with commas/braces/hashes remain controllable (#145 I3/R4 I4).
     fn target_guard_conditions(&self) -> Option<Vec<String>> {
-        if !tmux_format_literal_safe(&self.session_name)
-            || self.window_name.as_deref().is_some_and(|w| !tmux_format_literal_safe(w))
-            || !tmux_format_literal_safe(&self.owner_tag)
-            || !tmux_format_literal_safe(&self.managed_tag)
-        {
-            return None;
-        }
-        let mut conds = vec![
-            format!("#{{==:#{{pane_id}},{}}}", self.id),
-            format!("#{{==:#{{session_name}},{}}}", self.session_name),
-            format!("#{{==:#{{@peerswarm_target}},{}}}", self.owner_tag),
-            format!("#{{==:#{{@peerswarm_managed_target}},{}}}", self.managed_tag),
-        ];
-        if let Some(win) = &self.window_name {
-            conds.push(format!("#{{==:#{{window_name}},{win}}}"));
-        }
-        Some(conds)
+        self.pane_identity().format_conditions()
     }
 }
 
@@ -592,7 +581,10 @@ fn press(pane: &LivePane, commands: &str, in_copy_mode: bool) -> Pressed {
     let out = tmux::tmux_cmd(&[
         "if-shell", "-F", "-t", &pane.id, &ready,
         &format!("{commands} ; display-message -p sent"),
-        &format!("display-message -p -t {} 'refused #{{pane_dead}} #{{pane_pid}} #{{pane_in_mode}} {identity}'", pane.id),
+        &format!(
+            "display-message -p -t {} 'refused\x1f#{{pane_dead}}\x1f#{{pane_pid}}\x1f#{{pane_in_mode}}\x1f#{{pane_id}}\x1f#{{session_name}}\x1f#{{window_name}}\x1f#{{@peerswarm_target}}\x1f#{{@peerswarm_managed_target}}'",
+            pane.id
+        ),
     ]);
     #[cfg(test)]
     if TEST_LOSE_RESULT.with(std::cell::Cell::get) {
@@ -603,13 +595,26 @@ fn press(pane: &LivePane, commands: &str, in_copy_mode: bool) -> Pressed {
         return Pressed::Unknown;
     }
     let said = String::from_utf8_lossy(&out.stdout);
-    match said.trim().split(' ').collect::<Vec<_>>()[..] {
-        ["sent"] => Pressed::Sent,
-        ["refused", "0", pid, "1", "1"] if pid == pane.pid.to_string() && !in_copy_mode => Pressed::Refused("copy_mode"),
-        ["refused", "0", pid, _, "1"] if pid == pane.pid.to_string() => Pressed::Refused("not_ready"),
-        ["refused", ..] => Pressed::Refused("changed"),
-        _ => Pressed::Unknown,
+    let trimmed = said.trim_end_matches(&['\r', '\n'][..]);
+    if trimmed == "sent" {
+        return Pressed::Sent;
     }
+    let parts: Vec<&str> = trimmed.split('\x1f').collect();
+    if parts.first().copied() != Some("refused") {
+        return Pressed::Unknown;
+    }
+    if parts.len() == 9 {
+        let same_identity = pane.pane_identity().matches_observed(parts[4], parts[5], parts[6], parts[7], parts[8]);
+        let same_live_pid = parts[1] == "0" && parts[2] == pane.pid.to_string();
+        if same_identity && same_live_pid {
+            return if parts[3] == "1" && !in_copy_mode {
+                Pressed::Refused("copy_mode")
+            } else {
+                Pressed::Refused("not_ready")
+            };
+        }
+    }
+    Pressed::Refused("changed")
 }
 
 fn refused(why: &str) -> AuthError {
@@ -1060,14 +1065,15 @@ fn run_step(pane: &LivePane, action: StepAction, height: u16) -> Pressed {
             if !pane.same_process() || [heading, keys, prompt].iter().any(|row| *row >= height as usize) {
                 return Pressed::Refused("changed");
             }
-            let Some(target_conds) = pane.target_guard_conditions() else {
-                return Pressed::Refused("changed");
-            };
             // An option counts rows from 0, like `Screen::rows`. This function counts from 1.
-            // Target session/window/ownership conditions run inside the SAME `if-shell -F` command (#145 I3).
-            match tmux::close_agy_usage_screen_with_guard(
-                &PaneProcess { id: pane.id.clone(), pid: pane.pid },
-                &target_conds,
+            // Target session/window/ownership conditions run inside the SAME `if-shell -F` command (#145 I3/R4 I4).
+            let proc_ref = PaneProcess {
+                id: pane.id.clone(),
+                pid: pane.pid,
+                identity: pane.pane_identity(),
+            };
+            match tmux::close_agy_usage_screen(
+                &proc_ref,
                 heading + 1,
                 keys + 1,
                 prompt + 1,
