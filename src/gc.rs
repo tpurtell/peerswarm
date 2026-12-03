@@ -336,12 +336,14 @@ fn expand_path(repo_root: &Path, raw: &str) -> PathBuf {
 pub const KINDS: [&str; 5] = ["worktrees", "task-caches", "builds", "tmp", "kache"];
 const RECENT: Duration = Duration::from_secs(24 * 3600);
 /// Shared stores directly under the cache root: never a `task-caches` candidate.
-const SHARED_CACHE_STORES: [&str; 25] = [
+const SHARED_CACHE_STORES: &[&str] = &[
     "kache", "sccache", "jit", "cargo-home", "cargo-home-x86_64", "builds", "worktrees", "tools",
     "wip-run", "wip-slots", "git-mirrors", "gate-venv", "export-cache", "export-workers",
     "native-store", "ocr-runs", "run-config", "targets", "tests", "tmp", "hwq", "bench",
     "fidelity", "console", "instances",
 ];
+/// Shared stores under `caches/builds/`: hard-protected, never a `builds` candidate.
+const PROTECTED_BUILD_STORES: &[&str] = &["compiler-cache", "codex-runs"];
 
 /// External probe programs (tests substitute fakes).
 #[derive(Debug, Clone)]
@@ -690,7 +692,7 @@ fn hard_protected(ws: &Workspace, pins: &Result<Vec<PathBuf>, String>, p: &Path)
     }
     // Whole subtrees: never removed, inside or around.
     let mut whole = vec![ws.state_dir.join("rollout-backups"), ws.state_dir.join("secrets"), ws.data_dir.join("gc-archive")];
-    whole.extend(["compiler-cache", "codex-runs"].map(|s| ws.caches_dir.join("builds").join(s)));
+    whole.extend(PROTECTED_BUILD_STORES.iter().map(|s| ws.caches_dir.join("builds").join(s)));
     if let Ok(rd) = std::fs::read_dir(&ws.peers_dir) {
         whole.extend(rd.flatten().map(|e| e.path().join("main")));
     }
