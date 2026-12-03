@@ -90,6 +90,36 @@ for (const [link, want, what] of TARGETS) {
   assert.deepEqual(other.calls, [], 'other messages are not links');
 }
 
+{ // review #696: a link to a decision already made opens the decisions box, opens its row and scrolls to it
+  const code = cut('function focusAsk(id) {', '\n}\n') + '\n}';
+  const run = (id, asks) => {
+    const log = [], X = new Set(), HTML_CACHE = { decisionsBox: 'old' };
+    const node = (name) => ({ scrollIntoView: () => log.push(['scroll', name]) });
+    const c = { SNAP: { operator_asks: asks }, X, HTML_CACHE, CSS: { escape: (v) => String(v).replace(/[^a-zA-Z0-9_-]/g, (ch) => '\\' + ch) }, String,
+      setTab: (t) => log.push(['tab', t]), renderNeeds: () => log.push(['renderNeeds', [...X].sort().join(',')]),
+      $: (i) => (i === 'needsCard' ? node('needsCard') : i === 'ask-6' ? node('ask-6') : null),
+      document: { querySelector: (sel) => (sel === '[data-xk="ask\\:12"]' && X.has('ask:12') ? node('row 12') : null) },
+      requestAnimationFrame: (fn) => fn() };
+    vm.runInNewContext(`${code}\nfocusAsk(${JSON.stringify(id)});`, c);
+    return { log: log.map((x) => [...x]), HTML_CACHE };
+  };
+  const asks = [{ id: 6, status: 'open' }, { id: 12, status: 'answered' }];
+  let r = run('12', asks);
+  assert.deepEqual(r.log, [['tab', 'now'], ['renderNeeds', 'ask:12,decisions'], ['scroll', 'row 12']], 'drawn open, then scrolled to its own row');
+  assert.equal(r.HTML_CACHE.decisionsBox, null);
+  r = run('6', asks);
+  assert.deepEqual(r.log, [['tab', 'now'], ['scroll', 'ask-6']], 'an open ask: its card, as before');
+  r = run('99', asks);
+  assert.deepEqual(r.log, [['tab', 'now'], ['scroll', 'needsCard']], 'an ask the page does not have: the Needs-you card');
+  assert.match(page, /return `<div class="xp \$\{cls\}\$\{open \? ' open' : ''\}" data-xk="\$\{esc\(key\)\}"/, 'a decision row carries its key');
+  assert.ok(page.includes("const key = 'ask:' + a.id;"));
+}
+{ // review #696 nits: after sign-in the link is followed with other sheets closed, but a link to Settings keeps Settings; a job link waits for data
+  const u = cut('async function unlocked() {', '\n}\n');
+  assert.ok(u.includes("if (SNAP && ROUTE_WAITS) { ROUTE_WAITS = false; if (!location.hash.startsWith('#settings')) closeAllSheets(); applyRoute(); }"));
+  assert.ok(cut('async function openJobLog(jobId) {', '\n}\n').startsWith('async function openJobLog(jobId) {\n  if (!SNAP) return;\n'));
+}
+
 // ---- 3. Pressed while signed out or locked: the link is followed after sign-in ----
 {
   const unlockedCode = cut('async function unlocked() {', '\n}\n') + '\n}';
@@ -148,7 +178,7 @@ function chatPage(serverThread, { caps = ['chat', 'read_marks'] } = {}) {
     for (const m of html.matchAll(/<div class="(bub [^"]*|ev-notice[^"]*|card|banner|empty)"([^>]*)>/g)) {
       const bub = m[1].startsWith('bub'), mid = /data-mid="(\d+)"/.exec(m[2]), isNew = /id="chatNew"/.test(m[2]);
       const h = bub ? 100 : 30;
-      rows.push({ bub, mid: mid ? mid[1] : '', isNew, top, h, classList: { add() {}, remove() {} } });
+      rows.push({ bub, them: /^bub them/.test(m[1]), mid: mid ? mid[1] : '', isNew, top, h, classList: { add() {}, remove() {} } });
       top += h;
     }
     cb.scrollHeight = Math.max(top, cb.clientHeight);
@@ -162,10 +192,10 @@ function chatPage(serverThread, { caps = ['chat', 'read_marks'] } = {}) {
     get scrollTop() { return this._top; },
     set scrollTop(v) { this._top = Math.max(0, Math.min(this.scrollHeight - this.clientHeight, v)); },
     getBoundingClientRect() { return { top: BOX_TOP, bottom: BOX_TOP + this.clientHeight }; },
-    querySelectorAll: (sel) => rows.filter(r => r.bub && (sel !== '.bub[data-mid]' || r.mid)).map(el),
+    querySelectorAll: (sel) => { assert.ok(['.bub', '.bub.them[data-mid]'].includes(sel), sel); return rows.filter(r => r.bub && (sel === '.bub' || (r.them && r.mid))).map(el); },
   };
   const c = {
-    SNAP: { peers: [{ id: 'claude', role: 'master' }], master: 'claude', operator_chat: { threads: { claude: { last_message_id: serverThread.messages.at(-1)?.id ?? null, unread: 0 } } } },
+    SNAP: { peers: [{ id: 'claude', role: 'master' }], master: 'claude', operator_chat: { threads: { all: { last_message_id: serverThread.messages.at(-1)?.id ?? null, unread: 0 }, claude: { last_message_id: serverThread.messages.at(-1)?.id ?? null, unread: 0 } } } },
     CHAT_PEER: null, CHAT: {}, DRAFTS: {}, HTML_CACHE, C1: {}, STREAMS: {}, SHEETS: [], hidden: false, signedIn: true, serverThread,
     window: {}, performance: { now: () => 1e6 }, console: { warn() {} }, Date, Array, String, Number, Math, Map, Set,
     document: { get hidden() { return c.hidden; }, activeElement: null, addEventListener: (type, fn) => { c.onDoc = { ...(c.onDoc || {}), [type]: fn }; },
@@ -278,7 +308,7 @@ const lastPost = (p) => (p.posts.length ? { ...p.posts.at(-1)[1] } : undefined);
   assert.equal(p.lineAbove().at, 56);
 }
 { // a notification's link to one message: the thread opens at that message, not at the line
-  const p = chatPage(thread(12, 103));
+  const p = chatPage(thread(20, 103));
   p.app.openChatAt('claude', '110');
   await tick(); await tick(); await tick();
   for (let i = 0; i < 5 && p.timers.length; i++) { const t = p.timers.shift(); t.fn(); await tick(); }
@@ -288,6 +318,51 @@ const lastPost = (p) => (p.posts.length ? { ...p.posts.at(-1)[1] } : undefined);
   assert.equal(p.app.state().follow, false);
   assert.deepEqual(p.lineAbove().before, '103', 'the line still marks where the reader had left off');
   assert.equal(p.toasts.length, 0);
+  // review #696: the thread first sits at its end (#120) while it loads; that must not mark the messages below the target as seen
+  assert.deepEqual(p.posts.map(x => x[1].up_to_message_id), [Math.max(...p.inView())], 'one mark, sent after the view reached the message');
+  assert.ok(lastPost(p).up_to_message_id >= 110 && lastPost(p).up_to_message_id <= 112, 'the newer messages further down (#113 to #120) stay unread');
+  // a message that is no longer in the thread shown: the reader is told, and what is on screen then counts
+  const gone = chatPage(thread(12, 103));
+  gone.app.openChatAt('claude', '7');
+  await tick(); await tick(); await tick();
+  assert.equal(gone.posts.length, 0, 'nothing is marked while the message is being looked for');
+  for (let i = 0; i < 40 && gone.timers.length; i++) { const t = gone.timers.shift(); t.fn(); await tick(); }
+  assert.equal(gone.toasts.length, 1); assert.equal(gone.posts.length, 1);
+}
+{ // review #696: the operator's own messages never move the mark
+  const mineLast = chatPage(thread(4, 101, [103, 104]));     // #101 seen, #102 new, then two of my own; all four fit on screen
+  mineLast.app.openChat('claude'); await tick(); await tick(); await tick();
+  assert.equal(lastPost(mineLast).up_to_message_id, 102, 'the newest message from the coordinator in view, not my own #104');
+  const onlyMine = chatPage(thread(3, 0, [101, 102, 103]));
+  onlyMine.app.openChat('claude'); await tick(); await tick(); await tick();
+  assert.equal(onlyMine.posts.length, 0, 'a thread with only my own messages sends no mark');
+  // the ALL tab: my broadcasts to everyone. A mark for "all" would move every thread's mark on the server, so none is sent
+  const all = chatPage({ ...thread(3, 0, [101, 102, 103]), peer: 'all' });
+  all.app.openChat('all'); await tick(); await tick(); await tick();
+  all.app.markChatRead('all');
+  assert.equal(all.posts.length, 0, 'opening ALL marks nothing');
+  const block = cut('function markChatRead(peer) {', '\n}\n');
+  assert.ok(block.includes("if (peer === 'all') return;"), 'even if ALL ever showed a coordinator\'s message');
+}
+{ // review #696: read to the end on another device, then reopened here from this page's older copy: at the end, following
+  const p = chatPage(thread(20, 105));
+  p.app.openChat('claude'); await tick(); await tick(); await tick();
+  assert.equal(p.atEnd(), false);
+  p.c.serverThread = thread(20, 120);
+  p.app.openChat('claude');
+  assert.equal(p.atEnd(), false, 'at once, from the older copy: still at the line');
+  await tick(); await tick(); await tick();
+  assert.equal(p.lineAbove(), null); assert.equal(p.atEnd(), true, 'the fresh copy has nothing new: the view goes to the end');
+  assert.equal(p.app.state().follow, true, 'and follows new messages again');
+  // a fetch that fails leaves the placement from the older copy alone
+  const f = chatPage(thread(20, 105));
+  f.app.openChat('claude'); await tick(); await tick(); await tick();
+  f.c.api = async () => { await tick(); return { ok: false, status: 502 }; };
+  f.app.openChat('claude');
+  const top = f.cb.scrollTop;
+  assert.deepEqual(f.lineAbove().before, '109', 'placed from what this page had seen');
+  await tick(); await tick(); await tick();
+  assert.equal(f.cb.scrollTop, top); assert.equal(f.app.state().follow, false); assert.deepEqual(f.lineAbove().before, '109');
 }
 { // hidden page or locked device: nothing is marked seen
   for (const how of ['hidden', 'locked']) {

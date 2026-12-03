@@ -2014,8 +2014,9 @@ function focusAsk(id) {
   const a = id && SNAP ? (SNAP.operator_asks || []).find(x => String(x.id) === String(id)) : null;
   if (a && a.status !== 'open') { X.add('decisions'); X.add('ask:' + a.id); HTML_CACHE.decisionsBox = null; }   // a link to a decision already made: its row is opened
   setTab('now');
+  if (a && a.status !== 'open') renderNeeds();   // draw the decisions box open, with this row open in it
   requestAnimationFrame(() => {
-    const el = id ? $('ask-' + id) : $('needsCard');
+    const el = id ? $('ask-' + id) || document.querySelector(`[data-xk="${CSS.escape('ask:' + id)}"]`) : $('needsCard');   // an open ask has an id; a decision made is a row with a key
     (el || $('needsCard')).scrollIntoView({ block: 'start', behavior: 'smooth' });
   });
 }
@@ -5089,11 +5090,13 @@ async function loadChat(peer, force) {
   if (st.busy || (!force && Date.now() < st.retryAt)) return;
   st.busy = true;
   const want = SNAP.operator_chat?.threads?.[peer]?.last_message_id ?? null;
+  let fresh = false;   // this request brought the thread as the server has it now
   try {
     const r = await api(`/api/operator/chat?peer=${encodeURIComponent(peer)}&limit=50`);
     if (!r.ok) throw new Error(`HTTP ${r.status}`);
     CHAT[peer] = await r.json();
     CHAT[peer]._last = want;
+    fresh = true;
     st.retryAt = 0;
   } catch (e) {
     console.warn('chat load failed', e);
@@ -5103,7 +5106,7 @@ async function loadChat(peer, force) {
   const resume = CHAT_RESUME && CHAT_RESUME.peer === peer ? CHAT_RESUME : null;
   if (resume) CHAT_RESUME = null;
   if (CHAT_PEER === peer && CHAT[peer]) {
-    if (resume && CHAT[peer]._last === want) { CHAT_NEW[peer] = CHAT[peer].read_up_to || 0; renderChat(); if (resume.place) chatPlace(); }   // the thread as the server has it now: the line goes where the reader left off
+    if (resume && fresh) { CHAT_NEW[peer] = CHAT[peer].read_up_to || 0; renderChat(); if (resume.place && !chatPlace()) chatPin(true); }   // the line goes where the reader left off; nothing new (read on another device since): the end
     else renderChat(true);
     markChatRead(peer);
   }
@@ -5115,6 +5118,7 @@ async function loadChat(peer, force) {
 const CHAT_NEW = {};       // peer -> the read mark when the thread was opened; the line stays put while the thread is open
 let CHAT_RESUME = null;    // { peer, place }: a thread just opened whose fresh copy has not arrived; nothing is marked seen until it has
 let CHAT_SEEN_T = 0;
+let CHAT_JUMP = null;      // the peer whose thread is being opened at one message: nothing is marked seen until the view is there
 const CHAT_NEW_PEEK = 56;  // px of the last message seen that stay in view above the line
 function chatNewId(peer, messages) { // the first message from the other side that is newer than the mark
   const mark = CHAT_NEW[peer];
@@ -5134,7 +5138,7 @@ function chatPlace() { // true: there are new messages and the view is at the fi
 function chatSeenId(cb) { // the newest message that has come into view: its top is above the bottom edge of the thread
   const bottom = cb.getBoundingClientRect().bottom - 8;
   let id = null;
-  for (const b of cb.querySelectorAll('.bub[data-mid]')) {
+  for (const b of cb.querySelectorAll('.bub.them[data-mid]')) {   // only what a coordinator wrote: the operator's own messages are never unread
     const n = Number(b.dataset.mid);
     if (!b.dataset.mid || !Number.isFinite(n) || b.getBoundingClientRect().top >= bottom) continue;
     if (id == null || n > id) id = n;
@@ -5145,7 +5149,8 @@ function chatSeenSoon() { if (!CHAT_SEEN_T) CHAT_SEEN_T = setTimeout(() => { CHA
 document.addEventListener('visibilitychange', () => { if (!document.hidden) chatSeenSoon(); });   // a thread that arrived while the page was in the background: what is on screen is seen now
 function markChatRead(peer) { // moves the read mark up to the newest message in view
   if (!cap('read_marks') || !isUnlocked() || document.hidden) return;
-  if (CHAT_PEER !== peer || !CHAT[peer] || (CHAT_RESUME && CHAT_RESUME.peer === peer)) return;
+  if (peer === 'all') return;   // the ALL tab holds only the operator's own broadcasts, and a mark for it would move every thread's mark
+  if (CHAT_PEER !== peer || !CHAT[peer] || (CHAT_RESUME && CHAT_RESUME.peer === peer) || CHAT_JUMP === peer) return;
   const last = chatSeenId($('chatBody'));
   if (last == null || (CHAT[peer].read_up_to || 0) >= last) return;
   CHAT[peer].read_up_to = last;
@@ -5161,6 +5166,7 @@ function openChat(peer, at) { // at: a message the caller will scroll to itself
   const known = cap('chat') && cap('read_marks') && CHAT[CHAT_PEER];
   if (known) CHAT_NEW[CHAT_PEER] = known.read_up_to || 0; else delete CHAT_NEW[CHAT_PEER];
   CHAT_RESUME = cap('chat') && cap('read_marks') ? { peer: CHAT_PEER, place: !at } : null;
+  CHAT_JUMP = at ? CHAT_PEER : null;
   chatPin(true);            // a thread with nothing new opens at its newest message and stays there until the reader scrolls away
   renderChat('open');
   if (known && !at) chatPlace();   // from the copy this page already has; the fresh one, when it arrives, decides
@@ -5397,12 +5403,13 @@ function discPeer(r) { // the thread a chat row lives in
 function openChatAt(peer, mid) { // Messages, at one message: the thread opens there and is not pinned to the newest
   closeAllSheets(); openChat(peer, mid);
   let tries = 0;
+  const there = () => { if (CHAT_JUMP === peer) { CHAT_JUMP = null; if (CHAT_PEER === peer) markChatRead(peer); } };   // the view has settled: what is in it now is seen, and nothing below it
   const find = () => {
     if (cap('chat') && CHAT_LOAD[peer] && CHAT_LOAD[peer].busy && ++tries < 20) { setTimeout(find, 200); return; }   // look in the thread as the server has it now, not in a cached one
     const el = [...document.querySelectorAll('#chatInner .bub')].find(b => b.dataset.mid === String(mid));
-    if (el) { const cb = $('chatBody'); chatPin(false); el.scrollIntoView({ block: 'center' }); setScroll(cb, cb.scrollTop); streamState(chatKey()).top = cb.scrollTop; el.classList.add('flash'); setTimeout(() => el.classList.remove('flash'), 2000); return; }
+    if (el) { const cb = $('chatBody'); chatPin(false); el.scrollIntoView({ block: 'center' }); setScroll(cb, cb.scrollTop); streamState(chatKey()).top = cb.scrollTop; el.classList.add('flash'); setTimeout(() => el.classList.remove('flash'), 2000); there(); return; }
     if (++tries < 12 && CHAT_PEER === peer) setTimeout(find, 300);
-    else if (CHAT_PEER === peer) toast('That message is further back than the thread shown here.');
+    else { if (CHAT_PEER === peer) toast('That message is further back than the thread shown here.'); there(); }
   };
   setTimeout(find, 120);
 }
@@ -7868,6 +7875,7 @@ async function openArtifact(path) {
   renderDoc(true);
 }
 async function openJobLog(jobId) {
+  if (!SNAP) return;
   const j = Object.assign({ id: jobId, name: '' }, (SNAP.jobs || []).find(x => String(x.id) === String(jobId)) || {});
   const meta = () => `<dl class="kvs"><dt>Status</dt><dd class="meta" style="font-size:14px;color:var(--tx)">${j.status ? jobPill(j) : '–'}${retryState(j)?.retried ? `<span>this attempt ${esc(j.status)}</span>` : ''}${j.exit_code != null ? `<span>exit ${j.exit_code}</span>` : ''}<span>${fmtDuration(j.started_at, j.finished_at)}</span></dd>
     ${jobChainHtml(j) ? `<dt>Attempts</dt><dd>${jobChainHtml(j)}${jobChain(j).some(x => x.link === 'inferred') ? '<div class="t3" style="margin-top:4px">A dashed link is one the server inferred from the name, coordinator, folder and timing. Nobody recorded it.</div>' : ''}</dd>` : ''}
@@ -9918,7 +9926,7 @@ async function unlocked() { // called after a token is saved or a passkey login 
   refreshPanes();
   connectSse();
   if (SNAP) renderAll();
-  if (SNAP && ROUTE_WAITS) { ROUTE_WAITS = false; applyRoute(); }   // a notification pressed while this device was locked: land where it points
+  if (SNAP && ROUTE_WAITS) { ROUTE_WAITS = false; if (!location.hash.startsWith('#settings')) closeAllSheets(); applyRoute(); }   // a notification pressed while this device was locked: land where it points
 }
 function updateAuthBar() {
   const open = isUnlocked();
