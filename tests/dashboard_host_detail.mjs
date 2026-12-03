@@ -78,7 +78,8 @@ const settle = async () => { for (let i = 0; i < 12; i++) await Promise.resolve(
 const tabs = (c) => [...c.html.hostSegbar.matchAll(/<button class="segbtn" role="tab" aria-selected="(true|false)" data-act="host-tab" data-tab="(\w+)">([^<]*)(?:<span class="ct">(\d+)<\/span>)?<\/button>/g)].map(m => ({ tab: m[2], label: m[3], on: m[1] === 'true', n: m[4] ? Number(m[4]) : 0 }));
 const buttons = (h, act) => [...h.matchAll(new RegExp(`<button[^>]*data-act="${act}"[^>]*>`, 'g'))].map(m => m[0]);
 const posts = (c) => c.sent.filter(x => x.method === 'POST');
-const PLAN = (over = {}) => ({ state: 'ready', job_id: 40, kinds: ['worktrees', 'task-caches', 'builds', 'tmp', 'kache'], plan: { host: 'raptor', generated_at: 'T1', older_than_days: 14, categories: {
+const T1 = new Date(Date.now() - 60e3).toISOString();   // a preview made a minute ago
+const PLAN = (over = {}) => ({ state: 'ready', job_id: 40, kinds: ['worktrees', 'task-caches', 'builds', 'tmp', 'kache'], plan: { host: 'raptor', generated_at: T1, older_than_days: 14, categories: {
   worktrees: [
     { path: '/home/tj/Developer/cuteafd/peerswarm.state/peers/agy/tasks/ergo', bytes: 22 * GIB, age: 6 * 86400 + 5, owner: 'agy/ergo', live: false, live_reasons: [] },
     { path: '/home/tj/Developer/cuteafd/peerswarm.state/peers/claude/tasks/<img src=x onerror=1>', bytes: GIB, age: 86400, owner: 'claude/host', live: true, live_reasons: ['changed in the last 24 h', 'active item #214'] },
@@ -230,7 +231,7 @@ const PLAN = (over = {}) => ({ state: 'ready', job_id: 40, kinds: ['worktrees', 
   c.server.get['raptor/gc/plan'] = PLAN();
   c.timers.at(-1).fn(); await settle();
   b = c.html.hostBody;
-  assert.match(b, /2 paths · 160 GiB can be removed.*<pill >1 kept, in use<\/pill>.*Previewed T1 ago for paths untouched for 14 days or more/s);
+  assert.match(b, /2 paths · 160 GiB can be removed.*<pill >1 kept, in use<\/pill>.*Previewed \S+ ago for paths untouched for 14 days or more/s);
   assert.match(b, /Stale worktrees<span class="ct">1<\/span>.*22 GiB.*peers\/agy\/tasks\/ergo.*6 d old.*agy\/ergo.*Old kache entries.*caches\/kache\/x86_64.*138 GiB/s);
   assert.match(b, /Kept because in use<span class="ct">1<\/span>.*In use: changed in the last 24 h; active item #214/s);
   assert.ok(!b.includes('<img src=x') && b.includes('&lt;img src=x onerror=1&gt;'), 'paths are shown as text');
@@ -241,7 +242,7 @@ const PLAN = (over = {}) => ({ state: 'ready', job_id: 40, kinds: ['worktrees', 
   c.app.ACT['host-apply'](); await settle();
   assert.equal(posts(c).length, n, 'Remove without the confirmation sends nothing');
   c.app.ACT['host-ask']();
-  assert.match(c.html.hostBody, /Remove 2 paths \(160 GiB\) on raptor\?.*checked again just before it is removed.*archived first.*data-act="host-apply" >Remove on raptor<\/button>.*data-act="host-unask">Cancel/s);
+  assert.match(c.html.hostBody, /Remove 2 paths \(160 GiB\) on raptor\?.*Only the paths listed above can be removed.*checked again just before it goes.*archived first.*data-act="host-apply" >Remove on raptor<\/button>.*data-act="host-unask">Cancel/s);
   c.app.ACT['host-unask'](); assert.equal(buttons(c.html.hostBody, 'host-apply').length, 0);
   // Changing a choice after the preview: no Remove until a new preview.
   c.app.ACT['host-days']({ days: '30' });
@@ -255,7 +256,8 @@ const PLAN = (over = {}) => ({ state: 'ready', job_id: 40, kinds: ['worktrees', 
   c.app.ACT['host-apply'](); c.app.ACT['host-apply'](); await settle();
   assert.equal(posts(c).length, n + 1, 'a double press sends one request');
   const ap = posts(c).at(-1);
-  assert.equal(ap.url, '/api/host/raptor/gc/apply'); assert.deepEqual(Object.keys(ap.body).sort(), ['kinds', 'older_than_days', 'request_id']);
+  assert.equal(ap.url, '/api/host/raptor/gc/apply'); assert.deepEqual(Object.keys(ap.body).sort(), ['kinds', 'older_than_days', 'previewed_at', 'request_id']);
+  assert.equal(ap.body.previewed_at, T1, 'the cleanup names the preview on screen, so the server removes only what that preview listed');
   assert.deepEqual([ap.body.kinds, ap.body.older_than_days], [['worktrees', 'kache'], 14]); assert.match(ap.body.request_id, /^[a-z0-9]{12}$/);
   assert.ok(!('force' in ap.body) && !/force/.test(c.html.hostBody), 'the page never forces a removal');
   b = c.html.hostBody;
@@ -290,6 +292,19 @@ const PLAN = (over = {}) => ({ state: 'ready', job_id: 40, kinds: ['worktrees', 
   // Nothing removable: no Remove button.
   c.app.hostState('raptor').plan = PLAN({ plan: { ...PLAN().plan, older_than_days: 30, categories: { worktrees: [PLAN().plan.categories.worktrees[1]], kache: [] } } }); c.app.renderHost();
   assert.match(c.html.hostBody, /Nothing to remove/); assert.equal(buttons(c.html.hostBody, 'host-ask').length, 0);
+  // A preview more than 15 minutes old (or with no readable time) cannot be removed: preview again.
+  for (const when of [new Date(Date.now() - 16 * 60e3).toISOString(), 'not a time', undefined]) {
+    const st = c.app.hostState('raptor'); st.plan = PLAN({ plan: { ...PLAN().plan, older_than_days: 30, generated_at: when } }); st.confirm = true; c.app.renderHost();
+    assert.equal(buttons(c.html.hostBody, 'host-ask').length + buttons(c.html.hostBody, 'host-apply').length, 0, String(when));
+    assert.match(c.html.hostBody, /The last preview is more than 15 minutes old\. Preview again/);
+    const n = posts(c).length; c.app.ACT['host-apply'](); await settle(); assert.equal(posts(c).length, n, 'and nothing is sent');
+    st.confirm = false;
+  }
+  // The server refuses a cleanup whose preview changed: its words are shown, and nothing is claimed.
+  { const st = c.app.hostState('raptor'); st.plan = PLAN({ plan: { ...PLAN().plan, older_than_days: 30 } }); st.confirm = true;
+    c.server.post = () => ({ status: 409, body: { error: 'The preview has changed since this page showed it. Look at the new preview, then remove.', code: 'preview_changed' } });
+    c.app.ACT['host-apply'](); await settle();
+    assert.match(c.html.hostBody, /The preview has changed since this page showed it/); assert.doesNotMatch(c.html.hostBody, /Cleanup running/); }
   // A failed preview, a refused request, and a cleanup that ended with no result.
   c.app.hostState('raptor').plan = { state: 'failed', job_id: 44, plan: null }; c.app.renderHost();
   assert.match(c.html.hostBody, /The last preview failed\. <chip job 44\/>/);

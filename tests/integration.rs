@@ -1839,6 +1839,61 @@ fn test_durable_jobs_logs_wait_and_failure_alert() {
     );
 }
 
+/// Review #709 (I2): `--max-run` used to be enforced only through a lock's `resource exec`, so a local
+/// job with no lock ran without limit. It is now stopped at the limit and ends as a failure (exit 124).
+#[test]
+fn test_local_job_without_locks_is_stopped_at_max_run() {
+    use peerswarm::jobs;
+
+    let (_tmp, root) = setup_temp_repo();
+    let ws = Workspace::discover(Some(&root)).unwrap();
+    state::init_workspace(&ws, true).unwrap();
+    let conn = open_workspace_db(&ws).unwrap();
+    let run = |name: &str, max_run: Option<u64>, script: &str| {
+        jobs::run_job(
+            &ws,
+            &conn,
+            jobs::RunJobArgs {
+                lane: None,
+                colab: None,
+                name: name.into(),
+                peer_id: Some("codex".into()),
+                host: None,
+                item_id: None,
+                workdir: Some(root.clone()),
+                locks: vec![],
+                exclusive: false,
+                max_run,
+                brief_path: None,
+                notify_master: false,
+                sync: false,
+                sync_slug: None,
+                retried_from_job_id: None,
+                command: vec!["bash".into(), "-c".into(), script.into()],
+            },
+        )
+        .unwrap()
+    };
+    let started = Instant::now();
+    let stuck = run("stuck-no-lock", Some(1), "echo STARTED; sleep 120; echo NOT_REACHED");
+    let (done, timed_out) = jobs::wait_job(&ws, &conn, &stuck.id.to_string(), 30).unwrap();
+    assert!(!timed_out, "the job must be stopped at its 1 s limit, not run for 120 s");
+    assert_eq!((done.status.as_str(), done.exit_code), ("failed", Some(124)));
+    assert!(started.elapsed() < Duration::from_secs(30));
+    let log = jobs::read_job_logs(&ws, &conn, &stuck.id.to_string(), 50).unwrap();
+    assert!(log.contains("STARTED") && !log.contains("NOT_REACHED"), "log was:\n{log}");
+
+    // Within its limit, and with no limit, a job runs as before: arguments, output and exit code are its own.
+    let quick = run("quick-no-lock", Some(60), "echo 'two  words' \"$0\"; exit 3");
+    let (done, _) = jobs::wait_job(&ws, &conn, &quick.id.to_string(), 15).unwrap();
+    assert_eq!((done.status.as_str(), done.exit_code), ("failed", Some(3)));
+    assert!(jobs::read_job_logs(&ws, &conn, &quick.id.to_string(), 50).unwrap().contains("two  words bash"));
+    let free = run("free-no-lock", None, "exit 0");
+    let (done, _) = jobs::wait_job(&ws, &conn, &free.id.to_string(), 15).unwrap();
+    assert_eq!((done.status.as_str(), done.exit_code), ("succeeded", Some(0)));
+    assert!(!free.command.contains("timeout"));
+}
+
 #[test]
 fn test_local_fallback_job_wait_after_systemd_recovers() {
     use peerswarm::jobs;

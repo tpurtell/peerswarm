@@ -349,6 +349,12 @@ pub(crate) fn resolve_peerswarm_exe() -> String {
         .unwrap_or_else(|_| "peerswarm".to_string())
 }
 
+/// `--max-run` for a local job that holds no lock: TERM at the limit, KILL 30 s later, and exit 124
+/// as a lease overrun does. The job's wrapper script records that exit like any other.
+fn lockless_max_run_exec(max_run_secs: u64, exec_line: &str) -> String {
+    format!("timeout --signal=TERM --kill-after=30 {max_run_secs} {exec_line}")
+}
+
 fn systemd_user_available() -> bool {
     Command::new("systemctl")
         .args(["--user", "is-system-running"])
@@ -1179,6 +1185,11 @@ pub fn run_job_with_compat_policy(
             r_args.push("--".to_string());
             r_args.push(base_exec);
             exec_line = r_args.join(" ");
+        } else if is_local {
+            // A local job with no lock has no `resource exec` to enforce --max-run, so `timeout` does (#214).
+            if let Some(mr) = args.max_run.filter(|mr| *mr > 0) {
+                exec_line = lockless_max_run_exec(mr, &exec_line);
+            }
         }
 
         let local_workdir = if is_local || is_colab {

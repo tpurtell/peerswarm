@@ -5,7 +5,7 @@ use crate::proc_util::{mounts_overlapping_path, pids_using_paths_strict};
 use crate::state::{list_worktrees, WorktreeStatus};
 use anyhow::{bail, Result};
 use rusqlite::{params, Connection};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -356,7 +356,7 @@ impl Actor {
     }
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Candidate {
     pub kind: String,
     pub path: String,
@@ -369,7 +369,7 @@ pub struct Candidate {
     pub live_reasons: Vec<String>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, Deserialize)]
 pub struct Plan {
     pub host: String,
     pub generated_at: String,
@@ -820,6 +820,33 @@ pub fn plan(ws: &Workspace, conn: &Connection, host: &str, kinds: &[&str], older
 
 /// Removes non-live candidates, rechecking each one right before it goes.
 pub fn apply(ws: &Workspace, conn: &Connection, host: &str, kinds: &[&str], older_days: u64, actor: &Actor, probes: &Probes) -> Result<ApplyReport> {
+    apply_only(ws, conn, host, kinds, older_days, actor, probes, None)
+}
+
+/// `gc --apply --from-plan <file>`: removes only paths that a saved `gc --plan` listed as removable.
+/// The plan must be for this host, these kinds and this age. Every path is still found and checked
+/// again now, so a path that is in use, gone or no longer a candidate is skipped, and a path that
+/// was not in the plan (or was kept there) is never removed. For `kache` the plan lists the store,
+/// and kache itself evicts by age when it runs.
+pub fn apply_from_plan(ws: &Workspace, conn: &Connection, host: &str, kinds: &[&str], older_days: u64, actor: &Actor, probes: &Probes, plan_file: &Path) -> Result<ApplyReport> {
+    let raw = std::fs::read(plan_file).map_err(|e| anyhow::anyhow!("--from-plan {}: {e}", plan_file.display()))?;
+    let plan: Plan = serde_json::from_slice(&raw).map_err(|e| anyhow::anyhow!("--from-plan {} is not a gc plan: {e}", plan_file.display()))?;
+    let (mut want, mut have): (Vec<&str>, Vec<&str>) = (kinds.to_vec(), plan.categories.keys().map(String::as_str).collect());
+    want.sort_unstable();
+    have.sort_unstable();
+    if plan.host != host || plan.older_than_days != older_days || want != have {
+        bail!("--from-plan {} is a preview for host {}, kinds {} and {} days, not for host {host}, kinds {} and {older_days} days: preview again",
+            plan_file.display(), plan.host, have.join(","), plan.older_than_days, want.join(","));
+    }
+    let listed: HashSet<(String, String)> = plan.categories.iter()
+        .flat_map(|(kind, cs)| cs.iter().filter(|c| !c.live).map(move |c| (kind.clone(), c.path.clone())))
+        .collect();
+    apply_only(ws, conn, host, kinds, older_days, actor, probes, Some(&listed))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_only(ws: &Workspace, conn: &Connection, host: &str, kinds: &[&str], older_days: u64, actor: &Actor, probes: &Probes,
+              only: Option<&HashSet<(String, String)>>) -> Result<ApplyReport> {
     check_days(older_days)?;
     if kinds.is_empty() {
         bail!("gc --apply needs --kinds ({})", KINDS.join(","));
@@ -828,7 +855,12 @@ pub fn apply(ws: &Workspace, conn: &Connection, host: &str, kinds: &[&str], olde
     let ctx = LiveContext::load(ws, conn, probes, kinds.contains(&"worktrees"))?;
     let mut rep = ApplyReport::default();
     for kind in kinds {
-        for c in candidates(ws, conn, &ctx, kind, older_days) {
+        for mut c in candidates(ws, conn, &ctx, kind, older_days) {
+            if only.is_some_and(|listed| !listed.contains(&(c.kind.clone(), c.path.clone()))) {
+                c.live_reasons.push("not listed as removable in the preview".into());
+                rep.skipped.push(c);
+                continue;
+            }
             if c.live {
                 rep.skipped.push(c);
                 continue;
@@ -1284,4 +1316,58 @@ mod tests {
         }
         assert!(a1.iter().all(|f| !a2.contains(f)));
     }
+    fn age(path: &Path, days: u64) {
+        use std::os::unix::ffi::OsStrExt;
+        let t = (SystemTime::now() - Duration::from_secs(days * 86400)).duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as libc::time_t;
+        let ts = [libc::timespec { tv_sec: t, tv_nsec: 0 }, libc::timespec { tv_sec: t, tv_nsec: 0 }];
+        let c = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+        assert_eq!(unsafe { libc::utimensat(libc::AT_FDCWD, c.as_ptr(), ts.as_ptr(), 0) }, 0);
+    }
+
+    #[test]
+    fn test_review709_apply_from_plan_removes_only_what_the_preview_listed() {
+        let (t, ws, conn) = scratch_ws(false);
+        let scratch = ws.work_dir.join("scratch");
+        let old = |name: &str| {
+            let d = scratch.join(name);
+            std::fs::create_dir_all(&d).unwrap();
+            std::fs::write(d.join("f"), "x").unwrap();
+            age(&d.join("f"), 10);
+            age(&d, 10);
+            d
+        };
+        let (a, b) = (old("old-a"), old("old-b"));
+        let a_canon = a.canonicalize().unwrap().display().to_string();
+        let actor = Actor::new(&ws, "operator-ui", Some("ui-1".into())).unwrap();
+        let plan_file = t.path().join("plan.json");
+        let preview = plan(&ws, &conn, "h", &["tmp"], 3, &quiet()).unwrap();
+        assert_eq!(preview.categories["tmp"].iter().filter(|c| !c.live).count(), 2, "{:?}", preview.categories);
+        std::fs::write(&plan_file, serde_json::to_vec(&preview).unwrap()).unwrap();
+
+        // A preview for another host, other kinds or another age is refused, and so is a file that is not a plan.
+        for (host, kinds, days) in [("other", vec!["tmp"], 3), ("h", vec!["tmp", "builds"], 3), ("h", vec!["builds"], 3), ("h", vec!["tmp"], 7)] {
+            let err = apply_from_plan(&ws, &conn, host, &kinds, days, &actor, &quiet(), &plan_file).unwrap_err();
+            assert!(format!("{err:#}").contains("preview again"), "{err:#}");
+        }
+        let junk = t.path().join("junk.json");
+        std::fs::write(&junk, "{}").unwrap();
+        assert!(apply_from_plan(&ws, &conn, "h", &["tmp"], 3, &actor, &quiet(), &junk).is_err());
+        assert!(apply_from_plan(&ws, &conn, "h", &["tmp"], 3, &actor, &quiet(), &t.path().join("missing.json")).is_err());
+        assert!(a.is_dir() && b.is_dir(), "a refused preview removes nothing");
+
+        // After the preview: a new old folder appears, and one listed folder is used again.
+        let c = old("old-c");
+        std::fs::write(b.join("fresh"), "now").unwrap();
+        let rep = apply_from_plan(&ws, &conn, "h", &["tmp"], 3, &actor, &quiet(), &plan_file).unwrap();
+        assert_eq!(rep.removed.iter().map(|r| r.path.clone()).collect::<Vec<_>>(), vec![a_canon], "failed: {:?}", rep.failed);
+        assert!(!a.exists(), "the listed, unused folder is removed");
+        assert!(b.is_dir(), "a listed folder that changed since is kept");
+        assert!(c.is_dir(), "a folder that appeared after the preview is never removed");
+        let why = rep.skipped.iter().find(|s| s.path.ends_with("old-c")).map(|s| s.live_reasons.join("; ")).unwrap_or_default();
+        assert!(why.contains("not listed as removable in the preview"), "{:?}", rep.skipped);
+        // Without a plan the same call would have taken it.
+        let rep = apply(&ws, &conn, "h", &["tmp"], 3, &actor, &quiet()).unwrap();
+        assert!(rep.removed.iter().any(|r| r.path.ends_with("old-c")) && !c.exists(), "{:?}", rep.failed);
+    }
+
 }

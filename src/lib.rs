@@ -2978,7 +2978,7 @@ pub fn run(cli: Cli) -> Result<i32> {
             Ok(0)
         }
 
-        Commands::Gc { cmd: None, plan: _, apply, kinds, older_than_days, actor, session, host, out } => {
+        Commands::Gc { cmd: None, plan: _, apply, kinds, older_than_days, actor, session, host, out, from_plan } => {
             let host = gc::check_host(&ws, host.as_deref())?;
             let kinds = gc::parse_kinds(&kinds)?;
             let probes = gc::Probes::default();
@@ -2986,7 +2986,11 @@ pub fn run(cli: Cli) -> Result<i32> {
                 let actor = actor.ok_or_else(|| anyhow::anyhow!("gc --apply needs --actor <peer|operator|operator-ui>"))?;
                 let actor = gc::Actor::new(&ws, &actor, session)?;
                 let conn = db::open_workspace_db(&ws)?;
-                serde_json::to_value(gc::apply(&ws, &conn, &host, &kinds, older_than_days, &actor, &probes)?)?
+                let report = match from_plan {
+                    Some(file) => gc::apply_from_plan(&ws, &conn, &host, &kinds, older_than_days, &actor, &probes, &file)?,
+                    None => gc::apply(&ws, &conn, &host, &kinds, older_than_days, &actor, &probes)?,
+                };
+                serde_json::to_value(report)?
             } else {
                 let kinds = if kinds.is_empty() { gc::KINDS.to_vec() } else { kinds };
                 let conn = db::open_workspace_db(&ws)?;

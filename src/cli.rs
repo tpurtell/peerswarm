@@ -369,6 +369,9 @@ pub enum Commands {
         /// Also write the JSON result to this file (atomically), e.g. work/data/host-gc/<host>-plan.json
         #[arg(long)]
         out: Option<PathBuf>,
+        /// With --apply: remove only what this saved `gc --plan --out` file listed as removable (same host, kinds and age)
+        #[arg(long, requires = "apply")]
+        from_plan: Option<PathBuf>,
     },
 }
 
@@ -1446,7 +1449,7 @@ pub enum JobCmd {
         /// Acquire counting locks exclusively
         #[arg(long)]
         exclusive: bool,
-        /// Optional max-run seconds passed to `peerswarm resource exec`
+        /// Optional max-run seconds: passed to `peerswarm resource exec` with --locks; a local job without locks is stopped by `timeout` (exit 124)
         #[arg(long)]
         max_run: Option<u64>,
         /// Optional related brief artifact path

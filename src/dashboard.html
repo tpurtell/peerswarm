@@ -3898,7 +3898,8 @@ function renderHw() {
 // Hardware > Hosts is a grid of tiles, and a tile opens this sheet: the machine's name and four tabs. Now and Jobs are
 // drawn from the snapshot. Storage and Clean up need the server ("host.detail"): sizing folders, the cleanup preview and
 // the cleanup itself each run as a job there, and the page reads the result that job saved. Cleanup is #73's gc and
-// nothing else, and nothing is removed without a preview and a second press.
+// nothing else. Nothing is removed without a preview and a second press, and the server removes only paths that
+// preview listed (gc --apply --from-plan), from a preview no more than 15 minutes old.
 const HOST_TABS = [['now', 'Now'], ['storage', 'Storage'], ['clean', 'Clean up'], ['jobs', 'Jobs']];
 const HOST_KINDS = [['worktrees', 'Stale worktrees'], ['task-caches', 'Task cache folders'], ['builds', 'Stale builds'], ['tmp', 'Old scratch'], ['kache', 'Old kache entries']];
 const HOST_DAYS = [7, 14, 30];
@@ -3983,13 +3984,15 @@ async function hostPost(what, body) { // sent once; the sign-in travels in the c
   if (HOST_OPEN === h) renderHost();
   return out;
 }
-function hostPlanView(s) { // the last preview, and whether it still matches the choices (only then can it be removed)
+const HOST_PREVIEW_MS = 15 * 60e3;   // the server removes only against a preview made in the last 15 minutes
+function hostPlanView(s) { // the last preview, and whether it still matches the choices and is recent (only then can it be removed)
   const plan = s.plan && s.plan.plan, cats = (plan && plan.categories) || {}, order = HOST_KINDS.map(k => k[0]);
   const kinds = order.filter(k => k in cats), rows = kinds.flatMap(k => (cats[k] || []).map(c => ({ ...c, kind: k })));
   const removable = rows.filter(c => !c.live), kept = rows.filter(c => c.live);
-  const current = !!plan && s.plan.state === 'ready' && kinds.join() === order.filter(k => s.kinds.includes(k)).join() && plan.older_than_days === s.days
+  const old = !!plan && !(Date.now() - ms(plan.generated_at) <= HOST_PREVIEW_MS);   // also when its time cannot be read
+  const current = !!plan && !old && s.plan.state === 'ready' && kinds.join() === order.filter(k => s.kinds.includes(k)).join() && plan.older_than_days === s.days
     && !(s.apply && s.apply.job_id > s.plan.job_id);   // a cleanup ran after this preview: preview again
-  return { plan, kinds, days: plan ? plan.older_than_days : null, removable, kept, bytes: removable.reduce((a, c) => a + (c.bytes || 0), 0), current };
+  return { plan, kinds, days: plan ? plan.older_than_days : null, removable, kept, bytes: removable.reduce((a, c) => a + (c.bytes || 0), 0), current, old };
 }
 function hostPath(p) { const s = String(p || ''), i = s.indexOf('peerswarm.state/'); return i >= 0 ? s.slice(i + 16) : s; }
 function hostNow(h) {
@@ -4051,14 +4054,14 @@ function hostClean(h) {
   if (planning) plan = `<div class="hrow t2">Checking what is in use on ${esc(h)}… ${s.plan.job_id != null ? chip('job', s.plan.job_id) : ''}</div>`;
   else if (s.plan.state === 'failed') plan = `<div class="hrow t2" style="color:var(--crit)">The last preview failed. ${s.plan.job_id != null ? chip('job', s.plan.job_id) : ''}</div>`;
   else if (s.plan.state === 'error') plan = `<div class="hrow t2" style="color:var(--crit)">${esc(s.plan.error)}</div>`;
-  else if (v.plan && !v.current) plan = '<div class="hrow t3">The choices changed, or a cleanup ran, since the last preview. Preview again to see what would be removed now.</div>';
+  else if (v.plan && !v.current) plan = `<div class="hrow t3">${v.old ? 'The last preview is more than 15 minutes old.' : 'The choices changed, or a cleanup ran, since the last preview.'} Preview again to see what would be removed now.</div>`;
   else if (v.plan) {
     const n = v.removable.length;
     plan = `<div class="hrow"><div class="meta"><b class="num" style="font-size:16px;color:var(--tx)">${n ? `${n} path${n === 1 ? '' : 's'} · ${esc(hostSize(v.bytes))} can be removed` : 'Nothing to remove'}</b>${v.kept.length ? pill('', `${v.kept.length} kept, in use`) : ''}</div>
         <div class="t3">Previewed ${esc(agoWords(v.plan.generated_at))} for paths untouched for ${v.days} days or more.</div></div>
       ${group(v.removable)}${v.kept.length ? `<div class="subh">Kept because in use<span class="ct">${v.kept.length}</span></div>${v.kept.slice(0, 8).map(cand).join('')}${v.kept.length > 8 ? `<div class="hrow t3">and ${v.kept.length - 8} more</div>` : ''}` : ''}
       ${!n || applying ? '' : s.confirm ? `<div class="hrow hconfirm"><b>Remove ${n} path${n === 1 ? '' : 's'} (${esc(hostSize(v.bytes))}) on ${esc(h)}?</b>
-          <div class="t2">Each path is checked again just before it is removed, and anything in use is kept. Worktrees with unpushed work are archived first. Every removal is recorded below.</div>
+          <div class="t2">Only the paths listed above can be removed. Each is checked again just before it goes, and anything in use is kept. Worktrees with unpushed work are archived first. Every removal is recorded below.</div>
           <div class="acts"><button class="btn solid-crit" data-act="host-apply" ${busy ? 'disabled' : ''}>Remove on ${esc(h)}</button><button class="btn" data-act="host-unask">Cancel</button></div></div>`
         : `<div class="hrow"><div class="acts"><button class="btn danger" data-act="host-ask" ${busy ? 'disabled' : ''}>Remove ${esc(hostSize(v.bytes))}…</button></div></div>`}`;
   }
@@ -4117,7 +4120,7 @@ const HOST_ACT = {
     if (!HOST_OPEN) return; const s = hostState(HOST_OPEN), v = hostPlanView(s);
     if (!s.confirm || !v.current || !v.removable.length) return;
     s.confirm = false; s.rid ||= hostRid();   // the same id if this press has to be sent again, so it cannot start two cleanups
-    hostPost('gc/apply', { kinds: v.kinds, older_than_days: v.days, request_id: s.rid });
+    hostPost('gc/apply', { kinds: v.kinds, older_than_days: v.days, request_id: s.rid, previewed_at: v.plan.generated_at });   // the server removes only from the preview made at that time
   },
 };
 // ---------- /HOST DETAIL ----------
