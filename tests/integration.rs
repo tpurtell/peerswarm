@@ -1202,11 +1202,15 @@ fn test_gc73_plan_apply_audit_and_worktree_remove() {
     // Worktrees: one stale with unpushed work (archived then removed) and one per liveness rule.
     let (wt_old, _) = mk("codex", "old-work");
     std::fs::write(wt_old.join("committed.txt"), "local commit\n").unwrap();
-    git(&wt_old, &["add", "committed.txt"]);
+    std::fs::write(wt_old.join("doomed.txt"), "tracked, then deleted\n").unwrap();
+    git(&wt_old, &["add", "committed.txt", "doomed.txt"]);
     git(&wt_old, &["commit", "-q", "-m", "unpushed work"]);
     let old_head = git(&wt_old, &["rev-parse", "HEAD"]);
     std::fs::write(wt_old.join("README.md"), "# Demo\nedited\n").unwrap();
     std::fs::write(wt_old.join("untracked-notes.txt"), "keep me\n").unwrap();
+    std::fs::create_dir_all(wt_old.join("new-dir")).unwrap();
+    std::fs::write(wt_old.join("new-dir/blob.bin"), (0u8..=255).cycle().take(4096).collect::<Vec<u8>>()).unwrap();
+    std::fs::remove_file(wt_old.join("doomed.txt")).unwrap();
     std::fs::create_dir_all(wt_old.join("target/debug")).unwrap();
     std::fs::write(wt_old.join("target/debug/blob"), vec![0u8; 8192]).unwrap();
     std::fs::write(wt_old.join(".gitignore"), "target/\npeerswarm.state/\n").unwrap();
@@ -1324,6 +1328,15 @@ fn test_gc73_plan_apply_audit_and_worktree_remove() {
     }
     assert!(scratch.join("old-scratch").is_dir());
 
+    // Everything recoverable in wt_old: HEAD plus every tracked or untracked, non-ignored file that exists.
+    let recoverable = |dir: &Path| -> (String, std::collections::BTreeMap<String, Vec<u8>>) {
+        let files = git(dir, &["ls-files", "--cached", "--others", "--exclude-standard"]);
+        let map = files.lines().filter(|f| dir.join(f).is_file()).map(|f| (f.to_string(), std::fs::read(dir.join(f)).unwrap())).collect();
+        (git(dir, &["rev-parse", "HEAD"]), map)
+    };
+    let before = recoverable(&wt_old);
+    assert!(before.1.contains_key("new-dir/blob.bin") && !before.1.contains_key("doomed.txt") && !before.1.contains_key("target/debug/blob"));
+
     // --- apply ---
     let mut want: Vec<String> = [wt_old.clone(), c.join("builds/old-build").canonicalize().unwrap(), c.join("old-task-cache").canonicalize().unwrap(),
         scratch.join("old-scratch").canonicalize().unwrap(), c.join("kache").join(arch)].iter().map(|p| p.display().to_string()).collect();
@@ -1350,6 +1363,19 @@ fn test_gc73_plan_apply_audit_and_worktree_remove() {
     assert!(heads.contains(&old_head), "{heads}");
     let patch = std::fs::read_to_string(archive.iter().find(|a| a.extension().unwrap() == "patch").unwrap()).unwrap();
     assert!(patch.contains("untracked-notes.txt") && patch.contains("+edited") && !patch.contains("target/debug/blob"), "{patch}");
+    // Round trip: a fresh folder rebuilt from the bundle plus the patch holds the same HEAD and the same
+    // tracked and untracked files (contents included; the deleted tracked file stays deleted). Ignored
+    // build output is not kept. The bundle holds only commits that are not on any remote: this test repo
+    // has no remote, so it carries the whole history; on a real repo the restore folder must be a clone
+    // that already has the remote's commits.
+    let patch_path = archive.iter().find(|a| a.extension().unwrap() == "patch").unwrap();
+    let restore = tmp.path().join("restore");
+    std::fs::create_dir_all(&restore).unwrap();
+    git(&restore, &["init", "-q"]);
+    git(&restore, &["fetch", "-q", bundle.to_str().unwrap(), "HEAD"]);
+    git(&restore, &["checkout", "-q", "--detach", "FETCH_HEAD"]);
+    git(&restore, &["apply", "--binary", patch_path.to_str().unwrap()]);
+    assert_eq!(recoverable(&restore), before, "bundle + patch must rebuild every recoverable file");
 
     // --- audit ---
     let audit = json(&run(&["--json", "gc", "audit", "--limit", "20"]));
