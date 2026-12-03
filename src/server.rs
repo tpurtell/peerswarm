@@ -2366,7 +2366,7 @@ fn handle_sse_stream(
                 .prepare(
                     "SELECT id, thread_id, from_peer, to_peer, kind, priority, subject, body,
                             item_id, tier_hint, artifact_path, created_at, read_at, acked_at,
-                            delivered_at, reply_to, attachments_json, context_refs_json
+                            delivered_at, reply_to, attachments_json, context_refs_json, client_id
                      FROM messages
                      WHERE (from_peer = 'operator' OR to_peer = 'operator') AND id > ?1
                      ORDER BY id ASC LIMIT 20",
@@ -2390,6 +2390,7 @@ fn handle_sse_stream(
                             r.get::<_, Option<i64>>(15)?,
                             r.get::<_, Option<String>>(16)?,
                             r.get::<_, Option<String>>(17)?,
+                            r.get::<_, Option<String>>(18)?,
                         ))
                     })
                     .ok()
@@ -2416,7 +2417,9 @@ fn handle_sse_stream(
                     reply_to,
                     attachments_json,
                     context_refs_json,
+                    client_id,
                 ) = r;
+                let system = operator::is_system_message(&from, client_id.as_deref());
                 last_chat_msg_id = last_chat_msg_id.max(id);
                 chat_changed = true;
                 let peer = if from == "operator" { to.clone() } else { from.clone() };
@@ -2441,6 +2444,7 @@ fn handle_sse_stream(
                         "ask_id": null,
                         "artifact_path": artifact_path,
                         "reply_to": reply_to,
+                        "system": system,
                         "attachments": attachments,
                         "context_refs": context_refs,
                     }

@@ -755,6 +755,12 @@
   .bub.them { align-self: flex-start; background: var(--surf); border: 1px solid var(--line); border-bottom-left-radius: 5px; box-shadow: inset 3px 0 0 var(--pc); }
   .bub.ask-b { align-self: stretch; max-width: 100%; background: var(--surf2); border: 1px dashed var(--line2); cursor: pointer; }
   .bub-w { font-size: 12px; font-weight: 700; color: var(--tx3); margin-bottom: 2px; } .bub.me .bub-w { color: #bae6fd; }
+  /* Sent in the operator's name by PeerSwarm (job alerts, relayed decisions, scheduling notes): on the operator's side, but muted, dashed and tagged, so the blue bubbles are only what the operator typed (#247). */
+  .bub.me.sys { background: var(--surf2); color: var(--tx2); border: 1px dashed var(--line2); font-size: 14px; }
+  .bub.me.sys .bub-w { color: var(--tx3); display: flex; align-items: center; gap: 5px; letter-spacing: .04em; text-transform: uppercase; font-size: 11px; }
+  .bub.me.sys .bub-w .ic { width: 13px; height: 13px; flex: none; }
+  .bub.me.sys a { color: var(--accent); }
+  .bub.me.sys .doc.msg code, .bub.me.sys .doc.msg .md-code { background: var(--surf); color: inherit; }
   .bub-t { white-space: pre-wrap; overflow-wrap: anywhere; } .bub-t.scrolly { max-height: 60vh; overflow-y: auto; }
   .bub-m { font-size: 11.5px; margin-top: 3px; opacity: 0.85; text-align: right; }
   #chatBody { padding-bottom: 12px; overflow-anchor: none; }
@@ -5278,15 +5284,15 @@ function renderChat(toEnd) {
       return sep + `<div class="bub ask-b" role="button" tabindex="0" data-act="ask" data-id="${a.id}"><div class="meta"><span class="t3" style="font-weight:700;letter-spacing:.05em;text-transform:uppercase">Decision</span>${chip('ask', a.id)}</div>
         <div class="t1" style="font-size:15.5px">${fmtRefs(a.subject, C1)}</div>${a.answer ? `<div class="t2">→ ${askAnswer(a, C1)}</div>` : (a.status === 'open' ? '<div class="t2" style="color:var(--accent)">Tap to answer ›</div>' : '')}<div class="bub-m">${clock(a.created_at)}</div></div>`;
     }
-    const m = r.m, me = m.from === 'operator';
+    const m = r.m, me = m.from === 'operator', sys = me && m.system === true;   // sys: sent in the operator's name by PeerSwarm, not typed (#247)
     if (newId != null && m.id === newId) sep += '<div class="ev-notice newsince" id="chatNew" role="separator">New since you last looked</div>';
     const state = me ? (m.read_at ? 'read' : m.delivered_at ? 'delivered' : 'sent') : '';
     const body = ctxBody(m, attBody(m));
     const hasAtt = Array.isArray(m.attachments) && m.attachments.length > 0;
     const showSubj = m.subject && body && !body.startsWith(m.subject.slice(0, 40)) && !/^re:/i.test(m.subject) && !(hasAtt && /^\[\d+ (screenshots?|files?|attachments?)/.test(m.subject));
-    return sep + `<div class="bub ${me ? 'me' : 'them'}" data-mid="${esc(m.id ?? '')}" ${me ? '' : `style="--pc:${pvar(m.from)}"`}>
-      ${!me ? `<div class="bub-w">${esc(m.from)}${m.kind && m.kind !== 'chat' ? ' · ' + esc(m.kind) : ''}</div>` : (m.to === 'all' && peer !== 'all' ? '<div class="bub-w">to everyone</div>' : '')}
-      ${showSubj ? `<div style="font-weight:700">${fmtRefs(m.subject)}</div>` : ''}${body && !(hasAtt && /^\[\d+ (screenshots?|files?|attachments?)/.test(body)) ? renderBody(body, me) : ''}${attStrip(m.attachments)}${m.artifact_path ? `<div class="arts">${artAttached(m.artifact_path)}</div>` : ''}
+    return sep + `<div class="bub ${me ? 'me' : 'them'}${sys ? ' sys' : ''}" data-mid="${esc(m.id ?? '')}" ${me ? '' : `style="--pc:${pvar(m.from)}"`}>
+      ${!me ? `<div class="bub-w">${esc(m.from)}${m.kind && m.kind !== 'chat' ? ' · ' + esc(m.kind) : ''}</div>` : sys ? `<div class="bub-w"><svg class="ic" aria-hidden="true"><use href="#i-gear"/></svg>System${m.kind && m.kind !== 'chat' ? ' · ' + esc(m.kind) : ''}${m.to === 'all' && peer !== 'all' ? ' · to everyone' : ''}</div>` : (m.to === 'all' && peer !== 'all' ? '<div class="bub-w">to everyone</div>' : '')}
+      ${showSubj ? `<div style="font-weight:700">${fmtRefs(m.subject)}</div>` : ''}${body && !(hasAtt && /^\[\d+ (screenshots?|files?|attachments?)/.test(body)) ? renderBody(body, me && !sys) : ''}${attStrip(m.attachments)}${m.artifact_path ? `<div class="arts">${artAttached(m.artifact_path)}</div>` : ''}
       ${Array.isArray(m.context_refs) && m.context_refs.length ? ctxRow(m.context_refs) : (m.item_id ? `<div class="meta">${chip('item', m.item_id)}</div>` : '')}
       <div class="bub-m">${clock(m.created_at)}${state ? ' · ' + state : ''}</div></div>`;
   }).join('');

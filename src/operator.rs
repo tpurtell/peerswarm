@@ -604,10 +604,20 @@ pub struct OperatorChatMessage {
     pub ask_id: Option<i64>,
     pub artifact_path: Option<String>,
     pub reply_to: Option<i64>,
+    /// Sent in the operator's name by PeerSwarm itself (a job alert, a relayed decision, a scheduling note), not typed
+    /// by the operator. See `is_system_message`. Left out when false.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub system: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub attachments: Vec<crate::models::ChatAttachmentView>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub context_refs: Vec<crate::models::ContextRefView>,
+}
+
+/// True for a message from `operator` that the operator did not type. What the operator types in the dashboard is
+/// sent with a client id that starts with `c-`; everything PeerSwarm sends in the operator's name has none.
+pub fn is_system_message(from_peer: &str, client_id: Option<&str>) -> bool {
+    from_peer == "operator" && !client_id.is_some_and(|c| c.starts_with("c-"))
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -850,6 +860,7 @@ pub fn load_chat_history(
             let context_refs = crate::context::hydrate_context_refs_json(conn, ctx_json.as_deref());
             OperatorChatMessage {
                 id: m.id,
+                system: is_system_message(&m.from_peer, m.client_id.as_deref()),
                 from: m.from_peer,
                 to: m.to_peer,
                 kind: m.kind,
@@ -1157,5 +1168,51 @@ mod tests {
             ),
             None
         );
+    }
+}
+
+#[cfg(test)]
+mod system_message_tests {
+    use super::*;
+
+    /// #247: the chat marks what PeerSwarm sent in the operator's name, so the page can show it apart from what the
+    /// operator typed.
+    #[test]
+    fn operator_messages_without_a_dashboard_client_id_are_system_messages() {
+        // typed in the dashboard
+        assert!(!is_system_message("operator", Some("c-mip3k2x1-9f3k2a")));
+        // sent by PeerSwarm in the operator's name: job alerts, relayed decisions, burst and scheduling notes
+        assert!(is_system_message("operator", None));
+        assert!(is_system_message("operator", Some("")));
+        assert!(is_system_message("operator", Some("job-4310-failed")));
+        // a coordinator's message is never one, whatever its client id
+        assert!(!is_system_message("claude", None));
+        assert!(!is_system_message("agy", Some("c-1")));
+
+        let msg = |from: &str, kind: &str, client_id: Option<&str>| OperatorChatMessage {
+            id: 1,
+            from: from.to_string(),
+            to: "codex".to_string(),
+            kind: kind.to_string(),
+            priority: "high".to_string(),
+            subject: String::new(),
+            body: "text".to_string(),
+            created_at: "2026-12-03T10:00:00Z".to_string(),
+            delivered_at: None,
+            read_at: None,
+            item_id: None,
+            ask_id: None,
+            artifact_path: None,
+            reply_to: None,
+            system: is_system_message(from, client_id),
+            attachments: Vec::new(),
+            context_refs: Vec::new(),
+        };
+        let alert = serde_json::to_value(msg("operator", "alert", None)).unwrap();
+        assert_eq!(alert["system"], true);
+        let typed = serde_json::to_value(msg("operator", "chat", Some("c-abc"))).unwrap();
+        assert!(typed.get("system").is_none(), "left out when false: {typed}");
+        let reply = serde_json::to_value(msg("claude", "chat", None)).unwrap();
+        assert!(reply.get("system").is_none());
     }
 }

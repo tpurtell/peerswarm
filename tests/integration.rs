@@ -6457,6 +6457,8 @@ fn test_dashboard_v2_completions_read_marks_chat_idempotency_wait_and_push_deepl
     assert_eq!(ch_v["messages"][1]["from"], "claude");
     assert_eq!(ch_v["messages"][1]["reply_to"], msg1_id);
     assert!(ch_v["messages"][1]["read_at"].is_null());
+    // #247: what the operator typed (client id "c-…") and a coordinator's reply are not marked as system messages
+    assert!(ch_v["messages"][0].get("system").is_none() && ch_v["messages"][1].get("system").is_none(), "{ch_b}");
     assert!(!ch_v["asks"].as_array().unwrap().is_empty());
 
     // Mark chat read via POST /api/operator/read -> unread drops to 0 and read_at is set
