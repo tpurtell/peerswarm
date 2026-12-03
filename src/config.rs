@@ -441,6 +441,24 @@ pub struct TmuxConfig {
     /// Delay in ms after launching CLI before sending post_start_commands
     #[serde(default = "default_post_start_delay_ms")]
     pub post_start_delay_ms: u64,
+    /// Fixed tmux window width (columns) locked with `window-size manual` on coordinator panes
+    /// so screen readers and `/usage` probes stay deterministic across reboots/attaches (0 disables).
+    #[serde(default = "default_tmux_window_width")]
+    pub window_width: u16,
+    /// Fixed tmux window height (rows) locked with `window-size manual` on coordinator panes (0 disables).
+    #[serde(default = "default_tmux_window_height")]
+    pub window_height: u16,
+}
+
+impl TmuxConfig {
+    /// Returns `Some((width, height))` when fixed coordinator tmux window sizing is enabled.
+    pub fn fixed_window_size(&self) -> Option<(u16, u16)> {
+        if self.window_width > 0 && self.window_height > 0 {
+            Some((self.window_width, self.window_height))
+        } else {
+            None
+        }
+    }
 }
 
 impl Default for TmuxConfig {
@@ -450,6 +468,8 @@ impl Default for TmuxConfig {
             session_name: None,
             remain_on_exit: true,
             post_start_delay_ms: default_post_start_delay_ms(),
+            window_width: default_tmux_window_width(),
+            window_height: default_tmux_window_height(),
         }
     }
 }
@@ -464,6 +484,14 @@ fn default_true() -> bool {
 
 fn default_post_start_delay_ms() -> u64 {
     4500
+}
+
+fn default_tmux_window_width() -> u16 {
+    80
+}
+
+fn default_tmux_window_height() -> u16 {
+    50
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

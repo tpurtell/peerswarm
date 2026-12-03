@@ -13,6 +13,9 @@ layout = "sessions"
 session_name = "peerswarm-my-project"
 remain_on_exit = true
 post_start_delay_ms = 4500
+# Lock coordinator windows with `window-size manual` so screen readers & `/usage` probes stay deterministic (0 disables)
+window_width = 80
+window_height = 50
 
 [health]
 nudge_cooldown_secs = 120

@@ -2279,6 +2279,16 @@ fn kill_exact_pane_guarded(
 }
 
 
+fn lock_window_size(window_id: &str, size: Option<(u16, u16)>) {
+    if let Some((w, h)) = size {
+        let w_s = w.to_string();
+        let h_s = h.to_string();
+        let _ = tmux_cmd(&["set-window-option", "-t", window_id, "window-size", "manual"]);
+        let _ = tmux_cmd(&["resize-window", "-t", window_id, "-x", &w_s, "-y", &h_s]);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn create_exact_session(
     sess_name: &str,
     win_name: Option<&str>,
@@ -2286,6 +2296,7 @@ fn create_exact_session(
     shell_cmd: &str,
     target_tag: &str,
     remain_on_exit: bool,
+    window_size: Option<(u16, u16)>,
     label: &str,
 ) -> Result<CreatedPane> {
     let fmt = format!("#{{session_id}}{TMUX_FIELD_SEP}#{{window_id}}{TMUX_FIELD_SEP}#{{pane_id}}");
@@ -2300,6 +2311,12 @@ fn create_exact_session(
         "-c".into(),
         workdir.to_string(),
     ];
+    if let Some((w, h)) = window_size {
+        args.push("-x".into());
+        args.push(w.to_string());
+        args.push("-y".into());
+        args.push(h.to_string());
+    }
     if let Some(w) = win_name {
         args.push("-n".into());
         args.push(w.to_string());
@@ -2318,6 +2335,7 @@ fn create_exact_session(
         let _ = tmux_cmd(&["set-option", "-t", &created.session_id, "remain-on-exit", "on"]);
         let _ = tmux_cmd(&["set-window-option", "-t", &created.window_id, "remain-on-exit", "on"]);
     }
+    lock_window_size(&created.window_id, window_size);
     if let Err(err) = tag_managed_pane(
         &created.pane_id,
         &created.session_id,
@@ -2332,6 +2350,7 @@ fn create_exact_session(
     Ok(created)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn create_exact_window(
     session_id: &str,
     win_name: Option<&str>,
@@ -2339,6 +2358,7 @@ fn create_exact_window(
     shell_cmd: &str,
     target_tag: &str,
     remain_on_exit: bool,
+    window_size: Option<(u16, u16)>,
     label: &str,
 ) -> Result<CreatedPane> {
     let fmt = format!("#{{session_id}}{TMUX_FIELD_SEP}#{{window_id}}{TMUX_FIELD_SEP}#{{pane_id}}");
@@ -2372,6 +2392,7 @@ fn create_exact_window(
     if remain_on_exit {
         let _ = tmux_cmd(&["set-window-option", "-t", &created.window_id, "remain-on-exit", "on"]);
     }
+    lock_window_size(&created.window_id, window_size);
     if let Err(err) = tag_managed_pane(
         &created.pane_id,
         &created.session_id,
@@ -2413,6 +2434,7 @@ pub(crate) fn create_owned_session_for_test(
         shell_cmd,
         &scoped_target_tag(ws, &target),
         ws.config.tmux.remain_on_exit,
+        None,
         "test",
     )?;
     Ok(created.pane_id)
@@ -2432,6 +2454,7 @@ fn respawn_exact_pane_guarded(
     target_tag: &str,
     is_sessions_layout: bool,
     remain_on_exit: bool,
+    window_size: Option<(u16, u16)>,
     label: &str,
 ) -> Result<bool> {
     let mut tagged = pane.clone();
@@ -2463,12 +2486,20 @@ fn respawn_exact_pane_guarded(
             "-k "
         }
     };
-    let respawn_cmd = format!(
+    let respawn_only = format!(
         "respawn-pane {k_flag}-t {} -c {} {}",
         pane.pane_id,
         tmux_cmd_quote(workdir),
         tmux_cmd_quote(shell_cmd),
     );
+    let respawn_cmd = if let Some((w, h)) = window_size {
+        format!(
+            "set-window-option -t {} window-size manual ; resize-window -t {} -x {} -y {} ; {respawn_only}",
+            pane.window_id, pane.window_id, w, h
+        )
+    } else {
+        respawn_only
+    };
     let respawned = tmux_if_guarded(&pane.pane_id, conds, &respawn_cmd, false, label)?;
     if !respawned {
         return Ok(false);
@@ -2798,6 +2829,7 @@ pub fn launch_peers(
             &plan.argv,
         );
 
+        let window_size = ws.config.tmux.fixed_window_size();
         let scoped_tag = scoped_target_tag(ws, &plan.tmux_target);
         let existing_session = find_exact_session(&sess_name)?;
         let launched_pane_id = if existing_session.is_none() {
@@ -2808,6 +2840,7 @@ pub fn launch_peers(
                 &shell_cmd,
                 &scoped_tag,
                 ws.config.tmux.remain_on_exit,
+                window_size,
                 &plan.peer_id,
             )?
             .pane_id
@@ -2826,6 +2859,7 @@ pub fn launch_peers(
                             &scoped_tag,
                             win_name.is_none(),
                             ws.config.tmux.remain_on_exit,
+                            window_size,
                             &plan.peer_id,
                         )?;
                         if !respawned {
@@ -2849,6 +2883,19 @@ pub fn launch_peers(
                                 win_name.is_none(),
                                 prior,
                             )?;
+                        }
+                        if let Some((w, h)) = window_size {
+                            if pane.width != i64::from(w) || pane.height != i64::from(h) {
+                                let _ = resize_exact_window(&plan.tmux_target, w, h);
+                            } else {
+                                let _ = tmux_cmd(&[
+                                    "set-window-option",
+                                    "-t",
+                                    &pane.window_id,
+                                    "window-size",
+                                    "manual",
+                                ]);
+                            }
                         }
                         if let Some(pinned) = started_pane_for_workspace_with_id(ws, &plan.tmux_target, &pane.pane_id) {
                             started_panes.insert(plan.peer_id.clone(), pinned);
@@ -2875,6 +2922,7 @@ pub fn launch_peers(
                         &shell_cmd,
                         &scoped_tag,
                         ws.config.tmux.remain_on_exit,
+                        window_size,
                         &plan.peer_id,
                     )?
                     .pane_id
@@ -3578,6 +3626,7 @@ fn spawn_or_respawn_peer(
 ) -> Result<String> {
     let (sess_name, win_name) = ws.tmux_session_for(&plan.peer_id);
     let scoped_tag = scoped_target_tag(ws, &plan.tmux_target);
+    let window_size = ws.config.tmux.fixed_window_size();
     let existing_session = find_exact_session(&sess_name)?;
 
     if existing_session.is_none() {
@@ -3588,6 +3637,7 @@ fn spawn_or_respawn_peer(
             shell_cmd,
             &scoped_tag,
             ws.config.tmux.remain_on_exit,
+            window_size,
             &plan.peer_id,
         )?
         .pane_id);
@@ -3627,6 +3677,7 @@ fn spawn_or_respawn_peer(
                 &scoped_tag,
                 win_name.is_none(),
                 ws.config.tmux.remain_on_exit,
+                window_size,
                 &plan.peer_id,
             )?;
             if !respawned {
@@ -3653,6 +3704,7 @@ fn spawn_or_respawn_peer(
                 shell_cmd,
                 &scoped_tag,
                 ws.config.tmux.remain_on_exit,
+                window_size,
                 &plan.peer_id,
             )?
             .pane_id)
@@ -4040,6 +4092,7 @@ pub(crate) fn relaunch_peer_with_active_account_guarded(
         &scoped_tag,
         win.is_none(),
         ws.config.tmux.remain_on_exit,
+        ws.config.tmux.fixed_window_size(),
         &format!("{peer_id} while switching to {active_acc_id}"),
     )?;
     if !respawned {
@@ -4222,6 +4275,7 @@ pub fn ensure_dashboard_window(ws: &Workspace) -> Result<()> {
             &scoped_tag,
             win.is_none(),
             ws.config.tmux.remain_on_exit,
+            None,
             "dashboard",
         )?;
         if !respawned {
@@ -4245,6 +4299,7 @@ pub fn ensure_dashboard_window(ws: &Workspace) -> Result<()> {
             &shell_cmd,
             &scoped_tag,
             ws.config.tmux.remain_on_exit,
+            None,
             "dashboard",
         )?;
     } else {
@@ -4255,6 +4310,7 @@ pub fn ensure_dashboard_window(ws: &Workspace) -> Result<()> {
             &shell_cmd,
             &scoped_tag,
             ws.config.tmux.remain_on_exit,
+            None,
             "dashboard",
         )?;
     }
@@ -8390,6 +8446,7 @@ mod tests {
                 "tag",
                 false,
                 true,
+                None,
                 "i11-live",
             )
             .unwrap(),
@@ -8413,6 +8470,7 @@ mod tests {
                 "tag",
                 false,
                 true,
+                None,
                 "i11-wrong-pid",
             )
             .unwrap(),
@@ -8625,5 +8683,98 @@ esc to cancel                            Gemini 4 Neon · high · AI Credits: 88
         // Claude with `esc to interrupt` in place of `← 1 agent` MUST still be rejected:
         let claude_working = claude_4part_idle.replace("← 1 agent", "esc to interrupt");
         assert!(usage_read_screen("claude", &claude_working).is_none());
+    }
+
+    #[test]
+    fn test_fixed_window_size_locked_on_create_window_and_respawn() {
+        // 1. Default TmuxConfig locks 80x50; setting width or height to 0 disables locking.
+        let mut cfg = crate::config::TmuxConfig::default();
+        assert_eq!(cfg.fixed_window_size(), Some((80, 50)));
+        cfg.window_width = 0;
+        assert_eq!(cfg.fixed_window_size(), None);
+        cfg.window_width = 80;
+        cfg.window_height = 0;
+        assert_eq!(cfg.fixed_window_size(), None);
+
+        if !tmux_available() {
+            return;
+        }
+        let mut scratch = ScopedTestTmuxSocket::new().unwrap();
+        scratch.preflight_start_scratch_server("size-lock-sentinel").unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let dir_s = tmp.path().display().to_string();
+
+        let query_win = |win_id: &str| -> (String, String) {
+            let out = tmux_cmd(&[
+                "display-message",
+                "-p",
+                "-t",
+                win_id,
+                "#{window_width}x#{window_height}|#{window-size}",
+            ])
+            .unwrap();
+            assert!(out.status.success());
+            let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            let (dims, mode) = s.split_once('|').unwrap();
+            (dims.to_string(), mode.to_string())
+        };
+
+        // 2. Fresh session creation locks 80x50 + window-size=manual from byte 0.
+        scratch.track_session("size-lock-sess");
+        let created = create_exact_session(
+            "size-lock-sess",
+            None,
+            &dir_s,
+            "exec sleep 60",
+            "ws::size-lock-sess",
+            true,
+            Some((80, 50)),
+            "test-sess",
+        )
+        .unwrap();
+        assert_eq!(query_win(&created.window_id), ("80x50".into(), "manual".into()));
+
+        // 3. Window creation ("windows" layout) also locks 80x50 + window-size=manual.
+        let win2 = create_exact_window(
+            &created.session_id,
+            Some("claude"),
+            &dir_s,
+            "exec sleep 60",
+            "ws::size-lock-sess:claude",
+            true,
+            Some((80, 50)),
+            "test-win",
+        )
+        .unwrap();
+        assert_eq!(query_win(&win2.window_id), ("80x50".into(), "manual".into()));
+
+        // 4. If a window somehow drifted to 80x24/latest, guarded respawn re-locks it to 80x50/manual.
+        assert!(tmux_cmd(&["set-window-option", "-t", &win2.window_id, "window-size", "latest"])
+            .unwrap()
+            .status
+            .success());
+        assert!(tmux_cmd(&["resize-window", "-t", &win2.window_id, "-x", "80", "-y", "24"])
+            .unwrap()
+            .status
+            .success());
+        let ExactPaneLookup::Found(drifted) = query_exact_pane_by_id(&win2.pane_id).unwrap() else {
+            panic!("expected created pane");
+        };
+        assert!(
+            respawn_exact_pane_guarded(
+                &drifted,
+                "size-lock-sess:claude",
+                RespawnExpectation::DeadOrPid(drifted.pid),
+                &dir_s,
+                "exec sleep 60",
+                "ws::size-lock-sess:claude",
+                false,
+                true,
+                Some((80, 50)),
+                "test-respawn-relock",
+            )
+            .unwrap()
+        );
+        assert_eq!(query_win(&win2.window_id), ("80x50".into(), "manual".into()));
     }
 }
