@@ -439,6 +439,7 @@ function detail(n = 75) { // an example item with n comments, the newest last (t
   w.$('scroller').scrollTop = 0;
   // The page's own table of actions and its own click listener; the click lands on the button as it was drawn.
   w.TERM_ACT = {};                                   // the terminal adds its own actions to the table (#161); none is needed here
+  w.HOST_ACT = {};                                   // so does the host page (#214)
   vm.runInNewContext(cut('const ACT = {', "document.addEventListener('keydown', (ev) => {\n  if (ev.key === 'Escape'"), w);
   const drawn = /<button class="chip" ([^>]*)>‹ Item #7<\/button>/.exec(w.$('modalTools').innerHTML)[1];
   const button = { dataset: Object.fromEntries([...drawn.matchAll(/data-([a-z-]+)="([^"]*)"/g)].map(m => [m[1], m[2]])) };

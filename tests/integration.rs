@@ -35169,3 +35169,97 @@ profile_dir = {p2:?}
 
     let _ = tmux::stop_peers(&ws, &conn, Some("agy"), true, true);
 }
+
+/// Host Detail (#214): the `/api/host/<host>/...` endpoints need a signed-in operator, refuse hosts
+/// other than this one, and refuse bad requests, all without starting a job. (A request that would
+/// start a real job is never sent here; `host_detail`'s own tests cover those with a fake launcher.)
+#[test]
+fn test_host_detail_endpoints_need_sign_in_and_refuse_other_hosts() {
+    use peerswarm::{push, server};
+    use std::io::{Read, Write};
+    use std::net::{TcpListener, TcpStream};
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::sync::Arc;
+
+    let (_tmp, root) = setup_temp_repo();
+    let cfg = root.join("peerswarm.toml");
+    let mut toml = std::fs::read_to_string(&cfg).unwrap();
+    toml.push_str("\n[[remote_hosts]]\nhost = \"farbox\"\nrole = \"build\"\n");
+    std::fs::write(&cfg, toml).unwrap();
+    let ws = Workspace::discover(Some(&root)).unwrap();
+    state::init_workspace(&ws, true).unwrap();
+    let conn = open_workspace_db(&ws).unwrap();
+    let keys = push::ensure_operator_keys(&ws).unwrap();
+    let me = peerswarm::gc::check_host(&ws, None).unwrap();
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let ver = Arc::new(AtomicU64::new(1));
+    let handle = {
+        let (ws_bg, stop_bg, ver_bg) = (ws.clone(), Arc::clone(&stop), Arc::clone(&ver));
+        thread::spawn(move || {
+            let _ = server::serve_listener(listener, ws_bg, stop_bg, ver_bg);
+        })
+    };
+    let http = |method: &str, path: &str, token: Option<&str>, body: &str| -> (u16, serde_json::Value) {
+        let mut s = TcpStream::connect(addr).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let auth = token.map(|t| format!("X-Operator-Token: {t}\r\n")).unwrap_or_default();
+        s.write_all(format!("{method} {path} HTTP/1.1\r\nHost: localhost\r\n{auth}Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}", body.len()).as_bytes()).unwrap();
+        let mut buf = String::new();
+        s.read_to_string(&mut buf).unwrap();
+        let status = buf.split_whitespace().nth(1).and_then(|c| c.parse().ok()).unwrap_or(0);
+        let json = buf.split_once("\r\n\r\n").and_then(|(_, b)| serde_json::from_str(b).ok()).unwrap_or(serde_json::Value::Null);
+        (status, json)
+    };
+    let tok = Some(keys.operator_token.as_str());
+    let apply = r#"{"kinds":["tmp"],"older_than_days":7,"request_id":"abcdefgh1234"}"#;
+
+    // 1. No sign-in, or a wrong token: nothing is read and nothing is started.
+    for what in ["storage", "gc/plan", "gc/apply", "gc/audit"] {
+        assert_eq!(http("GET", &format!("/api/host/{me}/{what}"), None, "").0, 401, "GET {what}");
+        assert_eq!(http("GET", &format!("/api/host/{me}/{what}"), Some("wrong-token"), "").0, 401, "GET {what} with a wrong token");
+    }
+    for what in ["storage/refresh", "gc/plan", "gc/apply"] {
+        for token in [None, Some("wrong-token")] {
+            let (status, _) = http("POST", &format!("/api/host/{me}/{what}"), token, apply);
+            assert!(status == 401 || status == 403, "POST {what} without a sign-in answered {status}");
+        }
+    }
+
+    // 2. Signed in: this host reads; nothing has been measured, previewed or removed.
+    let (status, v) = http("GET", &format!("/api/host/{me}/storage"), tok, "");
+    assert_eq!((status, v["state"].as_str(), v["supported"].as_bool(), v["host"].as_str()), (200, Some("never"), Some(true), Some(me.as_str())));
+    assert_eq!(http("GET", &format!("/api/host/{me}/gc/plan"), tok, "").1["state"], "never");
+    assert_eq!(http("GET", &format!("/api/host/{me}/gc/apply"), tok, "").1["state"], "never");
+    assert_eq!(http("GET", &format!("/api/host/{me}/gc/audit?limit=5"), tok, "").1["rows"], serde_json::json!([]));
+    let (_, snap) = http("GET", "/api/snapshot", tok, "");
+    assert!(snap["capabilities"].as_array().unwrap().iter().any(|c| c == "host.detail"), "the page finds the feature by its capability");
+
+    // 3. Another configured host, an unknown host and the alias "local" are refused for every action.
+    let (status, v) = http("GET", "/api/host/farbox/storage", tok, "");
+    assert_eq!((status, v["supported"].as_bool()), (200, Some(false)));
+    for what in ["storage/refresh", "gc/plan", "gc/apply"] {
+        let (status, v) = http("POST", &format!("/api/host/farbox/{what}"), tok, apply);
+        assert_eq!((status, v["code"].as_str()), (409, Some("host_not_local")), "POST farbox {what}");
+        assert_eq!(http("POST", &format!("/api/host/nowhere/{what}"), tok, apply).0, 404, "POST nowhere {what}");
+        assert_eq!(http("POST", &format!("/api/host/local/{what}"), tok, apply).0, 404, "POST local {what}");
+    }
+    assert_eq!(http("GET", "/api/host/farbox/gc/audit", tok, "").0, 409);
+
+    // 4. Bad requests for this host are refused before any job; other paths and methods stay closed.
+    for bad in [r#"{"kinds":[],"request_id":"abcdefgh1234"}"#, r#"{"kinds":["tmp"]}"#, r#"{"kinds":["everything"],"request_id":"abcdefgh1234"}"#, r#"{"kinds":["tmp"],"request_id":"a b; c"}"#, "not json"] {
+        assert_eq!(http("POST", &format!("/api/host/{me}/gc/apply"), tok, bad).0, 400, "{bad}");
+    }
+    assert_eq!(http("POST", &format!("/api/host/{me}/gc/plan"), tok, r#"{"older_than_days":0}"#).0, 400);
+    assert_eq!(http("POST", &format!("/api/host/{me}/gc/remove-everything"), tok, apply).0, 404);
+    assert_eq!(http("POST", &format!("/api/host/{me}"), tok, apply).0, 405, "not a host action");
+
+    let jobs: i64 = conn.query_row("SELECT COUNT(*) FROM jobs", [], |r| r.get(0)).unwrap();
+    assert_eq!(jobs, 0, "no request in this test may start a job");
+    assert!(!ws.work_dir.join("data").join("host-gc").exists() && !ws.work_dir.join("data").join("host-storage").exists());
+
+    stop.store(true, Ordering::Relaxed);
+    let _ = handle.join();
+}

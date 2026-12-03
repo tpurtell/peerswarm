@@ -3,6 +3,7 @@ use crate::artifact;
 use crate::auth;
 use crate::config::Workspace;
 use crate::context;
+use crate::host_detail;
 use crate::db;
 use crate::github;
 use crate::jobs;
@@ -1088,6 +1089,7 @@ pub(crate) fn handle_connection(
     if let ("POST", Some(start)) = (method, &write_start) {
         let is_passkey_remove = path.starts_with("/api/auth/passkeys/") && path.ends_with("/remove");
         let is_known_post = is_passkey_remove
+            || host_detail::route(path).is_some()
             || matches!(
                 path,
                 "/api/operator/session"
@@ -1460,6 +1462,15 @@ pub(crate) fn handle_connection(
                 .and_then(|who| terminal::post(&ws, &conn, &who, path, &body_buf));
             return write_terminal_reply(&mut stream, reply, accept_gzip, renew_cookie.as_deref());
         }
+        if let Some((host, what)) = host_detail::route(path) {
+            // Host Detail (#214). The audit row gets an opaque id made from the session's hash, never a token.
+            let session = caller.session_token_hash.as_deref().map(|h| format!("ui-{}", &h[..h.len().min(16)]));
+            let (status, body) = match serde_json::from_slice::<serde_json::Value>(if body_buf.is_empty() { b"{}" } else { &body_buf }) {
+                Ok(v) => host_detail::post(&ws, &conn, &host, what, &v, session.as_deref(), &mut |name, cmd, max_run| host_detail::launch_job(&ws, &conn, name, cmd, max_run)),
+                Err(e) => (400, serde_json::json!({ "error": format!("invalid JSON body: {e}"), "code": "bad_request" })),
+            };
+            return write_response_with_opt_cookie(&mut stream, status, status_reason(status), "application/json", body.to_string().as_bytes(), accept_gzip, renew_cookie.as_deref());
+        }
 
         drop(conn);
         return handle_operator_post(
@@ -1519,6 +1530,12 @@ pub(crate) fn handle_connection(
                 ),
             );
         }
+    }
+
+    if let Some((host, what)) = host_detail::route(path) {
+        let limit = parse_query_param(query, "limit").and_then(|l| l.parse().ok());
+        let (status, body) = host_detail::get(&ws, &conn, &host, what, limit);
+        return write_response_with_opt_cookie(&mut stream, status, status_reason(status), "application/json", body.to_string().as_bytes(), accept_gzip, renew_cookie.as_deref());
     }
 
     if path == "/api/terminal/screen" {
@@ -3075,6 +3092,7 @@ fn build_snapshot_value_opts(
         "lease.holder",
         "peer.health_dismiss",
         "job.retry_chain",
+        "host.detail",
         "chat.attachments",
         "chat.context",
         "item.detail",

@@ -39,11 +39,14 @@ Rows read summary first. Reviews, mail, jobs, items and artifacts show a one-lin
 
 Every board item has its own page: its status, what it waits on and blocks, its reviews, merges, jobs and artifacts, and a Discussion that gathers its comments and the chat messages about it. "Chat about this" on an item, job, review, merge or artifact opens Messages with that thing attached as a chip, so the coordinator knows what the question is about. GitHub Inbound lists the issues, pull requests and comments that arrive on the watched repositories, each marked as the owner's or a contributor's. GitHub remains read-only: no remote repository changes. The operator can explicitly create or link a local work item from a cached issue/PR, or request a proposal from a verified owner comment; merely opening a thread never creates work. A local PR can be associated with several merges or linked to an item without acknowledging activity; multiple PRs may belong to one item. If trusted local associations disagree, Inbound shows the available items and the operator can choose one, not create another. A single existing automatic association cannot be replaced in this flow. Operation-specific receipts acknowledge only exact proven local creation/merge revisions; manual, ambiguous or historical activity stays new.
 
+Hardware > Hosts is a grid of host tiles, and a tile opens that host's page: Now (CPU, memory, disks, GPUs), Storage (how much each PeerSwarm folder holds, measured by a background job and kept), Clean up (a preview of what `peerswarm gc` would remove, then the removal after a second press, with the removals log) and Jobs (running jobs, the queue, locks and containers). Storage and Clean up work for the dashboard's own host.
+
 <p align="center">
   <img src="docs/screenshots/phone-item.png" width="19%" alt="Item page: the item's artifacts and its Discussion, with a Chat about this button">
   <img src="docs/screenshots/phone-chat-context.png" width="19%" alt="Messages: a draft with an item chip and a review chip attached above the message box">
   <img src="docs/screenshots/phone-github.png" width="19%" alt="GitHub Inbound: cached pull requests from the watched repositories, each tagged with who wrote it">
   <img src="docs/screenshots/phone-github-entry.png" width="19%" alt="GitHub Inbound entry: an owner comment shown as outside text, with Mark as read and Propose applying to swarm">
+  <img src="docs/screenshots/phone-host-storage.png" width="19%" alt="Host page, Storage tab: disk use and the size of each PeerSwarm folder, with links to Clean up">
 </p>
 <p align="center">
   <img src="docs/screenshots/desktop-now.png" width="98%" alt="Desktop Now view: Pulse, Just finished and the jobs line, with the Needs-you column at the right">

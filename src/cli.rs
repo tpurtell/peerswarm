@@ -202,6 +202,9 @@ pub enum Commands {
         /// Also probe configured [[remote_hosts]] over passwordless SSH
         #[arg(long)]
         remotes: bool,
+        /// Size PeerSwarm's folders on this host and write the result to this JSON file (the dashboard's Host Detail job)
+        #[arg(long, conflicts_with = "remotes")]
+        scan_out: Option<PathBuf>,
     },
 
     /// Subscription quota budgets, token burn telemetry, GPU utilization, and scheduling advice

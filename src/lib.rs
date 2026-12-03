@@ -12,6 +12,7 @@ pub mod config;
 pub mod context;
 pub mod db;
 pub mod gc;
+pub mod host_detail;
 pub mod github;
 pub mod github_intake;
 mod github_pr_proof;
@@ -2907,7 +2908,14 @@ pub fn run(cli: Cli) -> Result<i32> {
             Ok(0)
         }
 
-        Commands::Disk { remotes } => {
+        Commands::Disk { scan_out: Some(out), .. } => {
+            let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
+            host_detail::scan(&ws, &out, "docker", home.as_deref())?;
+            println!("Wrote {}", out.display());
+            Ok(0)
+        }
+
+        Commands::Disk { remotes, .. } => {
             let conn = db::open_workspace_db(&ws)?;
             let rep = gc::disk_report(&ws, &conn, remotes)?;
             if json_mode {

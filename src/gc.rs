@@ -304,7 +304,7 @@ pub const KINDS: [&str; 5] = ["worktrees", "task-caches", "builds", "tmp", "kach
 const RECENT: Duration = Duration::from_secs(24 * 3600);
 /// Shared stores directly under the cache root: hard-protected, never a `task-caches` candidate.
 /// (`builds` and `wip-run` hold the `builds` kind's candidates; the `kache` kind evicts through kache.)
-const SHARED_CACHE_STORES: &[&str] = &[
+pub(crate) const SHARED_CACHE_STORES: &[&str] = &[
     "kache", "sccache", "jit", "cargo-home", "cargo-home-x86_64", "builds", "worktrees", "tools",
     "wip-run", "wip-slots", "git-mirrors", "gate-venv", "export-cache", "export-workers",
     "native-store", "ocr-runs", "run-config", "targets", "tests", "tmp", "hwq", "bench",

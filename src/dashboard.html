@@ -451,6 +451,33 @@
   .gpu-top b { font-size: 15px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .gpu-top .v { font-size: 20px; font-weight: 750; font-variant-numeric: tabular-nums; }
   .spark { display: block; width: 100%; height: 22px; }
+  /* Hosts: a grid of tiles, and the host sheet they open (#214) */
+  .hgrid { display: grid; grid-template-columns: repeat(auto-fill, minmax(158px, 1fr)); gap: 8px; }
+  .hgrid > .empty { grid-column: 1 / -1; }
+  .htile { border: 1px solid var(--line); background: var(--surf); border-radius: 14px; padding: 10px 12px; min-width: 0; display: flex; flex-direction: column; gap: 6px; }
+  .htile:hover { background: var(--surf2); }
+  .htile b { font-size: 16px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
+  .hkv { display: grid; grid-template-columns: 36px minmax(0, 1fr); gap: 8px; align-items: center; font-size: 13px; color: var(--tx2); }
+  .hkv.wide { grid-template-columns: 44px minmax(0, 1fr) auto; font-size: 14.5px; }
+  .hpad { padding-top: 14px; display: flex; flex-direction: column; gap: 10px; }
+  .hlist { border-top: 1px solid var(--line); }
+  .hpad .chips { flex-wrap: wrap; overflow: visible; }
+  #hostBody .acts .btn { flex: none; }
+  .hrow { padding: 10px 14px; display: flex; flex-direction: column; gap: 5px; min-width: 0; }
+  .hrow.kept .hp { color: var(--tx3); }
+  .hp { font-size: 12.5px; overflow-wrap: anywhere; }
+  .hdim { opacity: 0.5; }
+  .hdisk { display: flex; gap: 2px; height: 14px; border-radius: 7px; background: var(--mute-bg); overflow: hidden; }
+  .hdisk i { display: block; height: 100%; background: var(--accent); border-radius: 4px; }
+  .hdisk i.o, .hleg i.o { background: var(--tx3); }
+  .hleg { display: flex; gap: 6px 14px; flex-wrap: wrap; font-size: 13.5px; color: var(--tx2); }
+  .hleg span { display: inline-flex; align-items: center; gap: 6px; }
+  .hleg i { width: 10px; height: 10px; border-radius: 3px; background: var(--accent); flex: none; }
+  .hleg i.f { background: var(--mute-bg); box-shadow: inset 0 0 0 1px var(--line2); }
+  .hconfirm { background: var(--crit-bg); }
+  .btn.solid-crit { background: var(--crit-solid); border-color: var(--crit-solid); color: #fff; }
+  #hostSheet .sheet-h h2 { font-size: 20px; font-weight: 800; }
+  @media (min-width: 900px) { #hostSheet .sheet { width: min(760px, 100%); } }
 
   /* ---------- Consoles ---------- */
   .term { background: #03060d; border: 1px solid rgba(148,163,184,0.25); border-radius: 14px; overflow: hidden; min-width: 0; }
@@ -1174,7 +1201,7 @@
         <div class="chips" id="jobFilters"></div>
         <div class="card"><div class="list" id="jobsFeed"></div></div>
       </div>
-      <div class="seg" data-seg="hosts"><div class="card"><div class="list" id="hostsList"></div></div></div>
+      <div class="seg" data-seg="hosts"><div class="hgrid" id="hostsList"></div></div>
     </section>
 
     <!-- BUDGET -->
@@ -1277,6 +1304,14 @@
 </div>
 
 <!-- Status detail -->
+<div class="sheet-bg" id="hostSheet" data-sheet="host">
+  <div class="sheet full" role="dialog" aria-modal="true" aria-labelledby="hostTitle">
+    <div class="sheet-h"><button class="btn ghost sm" data-act="close-sheet" aria-label="Back to Hosts">&lsaquo; Hosts</button><h2 id="hostTitle">Host</h2><span id="hostHead" class="meta" style="flex:none;padding-right:8px"></span></div>
+    <div style="flex:none;padding:8px 12px;background:var(--surf);border-bottom:1px solid var(--line)"><div class="segbar" id="hostSegbar" role="tablist" style="position:static;margin:0"></div></div>
+    <div class="sheet-b" id="hostBody"></div>
+  </div>
+</div>
+
 <div class="sheet-bg" id="statusSheet" data-sheet="status">
   <div class="sheet" role="dialog" aria-modal="true" aria-labelledby="statusTitle">
     <div class="sheet-h"><h2 id="statusTitle">Swarm status</h2><button class="iconbtn" data-act="close-sheet" aria-label="Close"><svg class="ic"><use href="#i-x"/></svg></button></div>
@@ -2008,6 +2043,7 @@ function applyRoute() {
   else if (a === 'github') { setTab('now', null, { keepHash: true }); if (cap('github.intake')) openGhInbound(); }
   else if (a === 'item' && b) { setTab('work', 'board', { keepHash: true }); openItem(b); }
   else if (a === 'job' && b) { setTab(UI.tab, null, { keepHash: true }); openJobLog(b); }
+  else if (a === 'host' && b) { setTab('hw', 'hosts', { keepHash: true }); openHost(b, c); }
   else setTab(UI.tab);
 }
 // An alert's link, #terminal/<peer>. It only opens the terminal, and never presses or picks anything.
@@ -2049,6 +2085,7 @@ function hideSheet(id) {
   const i = SHEETS.indexOf(id); if (i >= 0) SHEETS.splice(i, 1);
   if (id === 'artifactModal' && DOC) { DOC.fromItem = null; qaLeave(DOC); }   // a closed sheet no longer remembers the item page it came from, or what was asked there
   if (id === 'peerSheet') { PEER_OPEN = null; sessStop(); }
+  if (id === 'hostSheet') hostClosed();
   if (id === 'chatSheet') { CHAT_PEER = null; CHAT_BODY_CACHE = null; }
   if (id === 'readSheet') readClosed();
   if (id === 'termSheet') termClosed();
@@ -3853,19 +3890,237 @@ function renderHw() {
     put('jobsFeed', (list.slice(0, JOB_LIMIT).map(j => jobRow(j)).join('') + (list.length > JOB_LIMIT ? `<button class="btn ghost" data-act="more-jobs">Show ${Math.min(40, list.length - JOB_LIMIT)} more</button>` : ''))
       || `<div class="empty">${f === 'running' ? 'No durable jobs are running.' : 'No jobs match.'}</div>`);
   } else if (seg === 'hosts') {
-    const hosts = SNAP.host_telemetry || [];
-    put('hostsList', hosts.map(h => {
-      const ramUsed = h.ram_total_gib - h.ram_available_gib, ramPct = h.ram_total_gib ? ramUsed / h.ram_total_gib * 100 : 0;
-      const d = (h.disks || [])[0]; const diskPct = d && d.total_gib ? (1 - d.available_gib / d.total_gib) * 100 : null;
-      const gp = (cl.gpus || []).filter(g => g.host === h.host);
-      return `<div class="xp-h" style="cursor:default"><div class="xp-main">
-        <div class="meta nowrap"><b class="t1" style="font-size:15.5px">${esc(h.host)}</b><span class="spacer"></span><span class="num">CPU ${pct(h.cpu_pct)}${gp.length ? ' · GPU ' + gp.map(g => pct(g.util_pct)).join(' ') : ''}</span></div>
-        <div class="meta nowrap"><span style="width:44px;flex:none">RAM</span><span style="flex:1;min-width:0">${meter(ramPct, ramPct > 92 ? 'var(--crit-solid)' : 'var(--accent)', null, true)}</span><span class="num" style="width:104px;text-align:right;flex:none">${ramUsed.toFixed(0)}/${h.ram_total_gib.toFixed(0)} GiB</span></div>
-        ${diskPct != null ? `<div class="meta nowrap"><span style="width:44px;flex:none">Disk</span><span style="flex:1;min-width:0">${meter(diskPct, diskPct > 90 ? 'var(--crit-solid)' : 'var(--tx3)', null, true)}</span><span class="num" style="width:104px;text-align:right;flex:none">${(d.available_gib / 1024).toFixed(1)} TiB free</span></div>` : ''}
-      </div></div>`;
-    }).join('') || '<div class="empty">No host telemetry yet.</div>');
+    put('hostsList', (SNAP.host_telemetry || []).map(hostTile).join('') || '<div class="empty">No host telemetry yet.</div>');
   }
 }
+
+// ---------- HOST DETAIL (#214) ----------
+// Hardware > Hosts is a grid of tiles, and a tile opens this sheet: the machine's name and four tabs. Now and Jobs are
+// drawn from the snapshot. Storage and Clean up need the server ("host.detail"): sizing folders, the cleanup preview and
+// the cleanup itself each run as a job there, and the page reads the result that job saved. Cleanup is #73's gc and
+// nothing else, and nothing is removed without a preview and a second press.
+const HOST_TABS = [['now', 'Now'], ['storage', 'Storage'], ['clean', 'Clean up'], ['jobs', 'Jobs']];
+const HOST_KINDS = [['worktrees', 'Stale worktrees'], ['task-caches', 'Task cache folders'], ['builds', 'Stale builds'], ['tmp', 'Old scratch'], ['kache', 'Old kache entries']];
+const HOST_DAYS = [7, 14, 30];
+let HOST_OPEN = null, HOST_TAB = 'now', HOST_TIMER = null;
+const HOSTD = {};   // what the server said about each host, and what is chosen on its Clean up tab
+function hostState(h) { return HOSTD[h] ||= { storage: null, plan: null, apply: null, audit: null, kinds: HOST_KINDS.map(k => k[0]), days: 14, confirm: false, busy: '', err: '', stale: false, rid: null }; }
+function hostSize(b) { b = Number(b) || 0; const u = ['B', 'KiB', 'MiB', 'GiB', 'TiB']; let i = 0; while (b >= 1024 && i < 4) { b /= 1024; i++; } return (i === 0 || b >= 10 ? Math.round(b) : b.toFixed(1)) + ' ' + u[i]; }
+function hostIsLocal(h) { const n = String(SNAP?.hostname || ''); return !!h && (h === n || h === n.split('.')[0]); }
+function hostTele(h) { return (SNAP?.host_telemetry || []).find(x => x.host === h) || null; }
+function hostJobs(h) { return (SNAP?.jobs || []).filter(j => j.host === h || (hostIsLocal(h) && (!j.host || j.host === 'local'))); }
+function hostLocks(h) { return (SNAP?.resources?.resources || []).filter(r => r.ssh_host === h || r.name === h || (hostIsLocal(h) && !r.ssh_host && (!r.host || r.host === 'local' || r.host === h))); }
+function hostQueue(h) { // what waits on this host: jobs that have not started, and lock tickets not yet granted (one row per ticket)
+  const jobs = hostJobs(h).filter(j => j.status === 'queued' || j.status === 'pending'), tickets = [];
+  for (const r of hostLocks(h)) for (const q of (r.queued || [])) if (!tickets.some(x => x.seq === q.seq && q.seq != null)) tickets.push({ ...q, names: q.resources || [r.name] });
+  return { jobs, tickets };
+}
+function hostTile(h) {
+  const ramPct = h.ram_total_gib ? (h.ram_total_gib - h.ram_available_gib) / h.ram_total_gib * 100 : 0;
+  const d = (h.disks || [])[0], diskPct = d && d.total_gib ? (1 - d.available_gib / d.total_gib) * 100 : null;
+  const run = hostJobs(h.host).filter(j => j.status === 'running').length;
+  return `<button class="htile" data-act="host" data-host="${esc(h.host)}" aria-label="Open ${esc(h.host)}">
+    <div class="meta nowrap"><b>${esc(h.host)}</b><span class="spacer"></span><span class="num">CPU ${pct(h.cpu_pct)}</span></div>
+    <div class="hkv"><span>RAM</span>${meter(ramPct, ramPct > 92 ? 'var(--crit-solid)' : 'var(--accent)', null, true)}</div>
+    ${diskPct != null ? `<div class="hkv"><span>Disk</span>${meter(diskPct, diskPct > 90 ? 'var(--crit-solid)' : 'var(--tx3)', null, true)}</div>` : ''}
+    <div class="t3 num">${d ? esc(hostSize(d.available_gib * 1073741824)) + ' free' : 'disk not reported'} · ${run ? `${run} job${run === 1 ? '' : 's'}` : 'no jobs'}</div></button>`;
+}
+function hostTabs() { return HOST_TABS.filter(([k]) => cap('host.detail') || k === 'now' || k === 'jobs'); }
+function hostHash(h) { return '#host/' + encodeURIComponent(h) + (HOST_TAB === 'now' ? '' : '/' + HOST_TAB); }
+function openHost(h, tab) {
+  if (!SNAP || !h) return;
+  HOST_OPEN = h; HOST_TAB = hostTabs().some(([k]) => k === tab) ? tab : 'now';
+  openSheet('hostSheet', hostHash(h));
+  renderHost(); hostLoad();
+  const b = $('hostBody'); if (b) b.scrollTop = 0;
+}
+function setHostTab(tab) {
+  if (!HOST_OPEN || tab === HOST_TAB || !hostTabs().some(([k]) => k === tab)) return;
+  HOST_TAB = tab; hostState(HOST_OPEN).confirm = false;
+  history.replaceState(history.state, '', hostHash(HOST_OPEN));
+  renderHost(); hostLoad();
+  const b = $('hostBody'); if (b) b.scrollTop = 0;
+}
+function hostClosed() { HOST_OPEN = null; clearTimeout(HOST_TIMER); HOST_TIMER = null; }
+async function hostGet(h, what) {
+  try {
+    const r = await api(`/api/host/${encodeURIComponent(h)}/${what}`, { cache: 'no-store' });
+    const d = await r.json().catch(() => null);
+    return r.ok && d ? d : { state: 'error', code: d?.code || '', error: d?.error || `The server answered ${r.status}.` };
+  } catch { return { state: 'error', code: '', error: 'The server could not be reached.' }; }
+}
+async function hostLoad() { // read what the open tab shows; while a job is running, read again every 3 seconds
+  const h = HOST_OPEN; if (!h || !cap('host.detail')) return;
+  const s = hostState(h), want = HOST_TAB === 'clean' ? ['plan', 'apply', 'audit'] : HOST_TAB === 'now' ? [] : ['storage'];
+  const got = await Promise.all(want.map(w => hostGet(h, w === 'storage' ? 'storage' : 'gc/' + w)));
+  want.forEach((w, i) => {
+    const was = s[w]; s[w] = got[i];
+    if (w === 'plan' && !was && got[i].state === 'ready' && got[i].plan) {   // a preview made earlier: show it with the choices it was made for
+      s.kinds = HOST_KINDS.map(k => k[0]).filter(k => k in (got[i].plan.categories || {}));
+      if (HOST_DAYS.includes(got[i].plan.older_than_days)) s.days = got[i].plan.older_than_days;
+    }
+    if (w === 'apply' && was && was.state === 'running' && got[i].state !== 'running') s.stale = true;   // the sizes were measured before this cleanup
+  });
+  if (HOST_OPEN !== h) return;
+  renderHost();
+  clearTimeout(HOST_TIMER); HOST_TIMER = null;
+  if ([s.storage, s.plan, s.apply].some(x => x && x.state === 'running')) HOST_TIMER = setTimeout(hostLoad, 3000);
+}
+function hostRid() { const a = new Uint8Array(12); crypto.getRandomValues(a); return Array.from(a, x => (x % 36).toString(36)).join(''); }
+async function hostPost(what, body) { // sent once; the sign-in travels in the cookie and headers, never in the address
+  const h = HOST_OPEN, s = hostState(h); if (!h || s.busy) return null;
+  s.busy = what; s.err = ''; renderHost();
+  let out = null;
+  try {
+    const headers = { 'Content-Type': 'application/json', 'X-PeerSwarm-Session': '1' };
+    if (tokenForRequests()) headers['X-Operator-Token'] = tokenForRequests();
+    const r = await fetch(`/api/host/${encodeURIComponent(h)}/${what}`, { method: 'POST', credentials: 'same-origin', cache: 'no-store', headers, body: JSON.stringify(body || {}) });
+    const d = await r.json().catch(() => null);
+    if (r.ok && d) out = d; else s.err = d?.error || `The server answered ${r.status}. Nothing was started.`;
+  } catch { s.err = 'The server did not answer. If the job did start, it will show here.'; }
+  s.busy = '';
+  await hostLoad();
+  if (HOST_OPEN === h) renderHost();
+  return out;
+}
+function hostPlanView(s) { // the last preview, and whether it still matches the choices (only then can it be removed)
+  const plan = s.plan && s.plan.plan, cats = (plan && plan.categories) || {}, order = HOST_KINDS.map(k => k[0]);
+  const kinds = order.filter(k => k in cats), rows = kinds.flatMap(k => (cats[k] || []).map(c => ({ ...c, kind: k })));
+  const removable = rows.filter(c => !c.live), kept = rows.filter(c => c.live);
+  const current = !!plan && s.plan.state === 'ready' && kinds.join() === order.filter(k => s.kinds.includes(k)).join() && plan.older_than_days === s.days
+    && !(s.apply && s.apply.job_id > s.plan.job_id);   // a cleanup ran after this preview: preview again
+  return { plan, kinds, days: plan ? plan.older_than_days : null, removable, kept, bytes: removable.reduce((a, c) => a + (c.bytes || 0), 0), current };
+}
+function hostPath(p) { const s = String(p || ''), i = s.indexOf('peerswarm.state/'); return i >= 0 ? s.slice(i + 16) : s; }
+function hostNow(h) {
+  const t = hostTele(h), gp = (SNAP.budget?.cluster?.gpus || []).filter(g => g.host === h || (hostIsLocal(h) && isLocalGpu(g))), by = gp.length ? gpuSeriesBy() : {};
+  if (!t && !gp.length) return '<div class="card"><div class="empty">No telemetry from this host in the last 3 minutes.</div></div>';
+  const row = (label, p, color, text) => `<div class="hkv wide"><span>${label}</span>${meter(p, color, null, true)}<span class="num">${text}</span></div>`;
+  let out = '';
+  if (t) {
+    const ramUsed = t.ram_total_gib - t.ram_available_gib, ramPct = t.ram_total_gib ? ramUsed / t.ram_total_gib * 100 : 0;
+    out += row('CPU', t.cpu_pct || 0, 'var(--accent)', pct(t.cpu_pct));
+    out += row('RAM', ramPct, ramPct > 92 ? 'var(--crit-solid)' : 'var(--accent)', `${ramUsed.toFixed(0)}/${Number(t.ram_total_gib || 0).toFixed(0)} GiB`);
+    for (const d of (t.disks || [])) { const p = d.total_gib ? (1 - d.available_gib / d.total_gib) * 100 : 0;
+      out += row('Disk', p, p > 90 ? 'var(--crit-solid)' : 'var(--tx3)', `${esc(hostSize(d.available_gib * 1073741824))} free`) + `<div class="t3 mono">${esc(d.path || '')} · ${esc(hostSize(d.total_gib * 1073741824))} in all</div>`; }
+  }
+  const gpus = gp.map(g => `<div class="hrow"><div class="meta nowrap"><b class="t1 clamp1" style="min-width:0">${esc(shortGpu(g.name) || 'GPU')}${gp.length > 1 ? ` <span class="mono">#${g.gpu_index}</span>` : ''}</b><span class="spacer"></span><span style="width:72px;flex:none">${sparkline((by[gpuKey(g)] || []).map(x => x.util_pct), 'var(--tx3)')}</span><b class="num" style="font-size:17px;color:var(--tx)">${Math.round(g.util_pct || 0)}%</b></div>
+    <div class="t3 num">${Math.round((g.mem_used_mb || 0) / 1024)}/${Math.round((g.mem_total_mb || 0) / 1024)} GB · ${Math.round(g.temp_c || 0)}° · ${Math.round(g.power_w || 0)} W · last 4 hours</div></div>`).join('');
+  return `<div class="card"><div class="card-b hpad">${out || '<div class="t3">No CPU, memory or disk numbers from this host.</div>'}</div>${gpus ? `<div class="list hlist">${gpus}</div>` : ''}</div>`;
+}
+function hostStorage(h) {
+  const s = hostState(h), v = s.storage, t = hostTele(h);
+  if (!v) return '<div class="card"><div class="empty">Loading…</div></div>';
+  const td = t && (t.disks || [])[0];
+  const disk = v.disk && v.disk.total_bytes ? { total: v.disk.total_bytes, free: v.disk.free_bytes, path: v.disk.path } : td && td.total_gib ? { total: td.total_gib * 1073741824, free: td.available_gib * 1073741824, path: td.path } : null;
+  const cats = v.categories || [], ps = cats.reduce((a, c) => a + (c.bytes || 0), 0), max = Math.max(1, ...cats.map(c => c.bytes || 0));
+  const bar = !disk ? '' : (() => { const used = Math.max(0, disk.total - disk.free), mine = Math.min(ps, used), w = (x) => (x / disk.total * 100).toFixed(2);
+    return `<div class="hdisk" role="img" aria-label="Disk use"><i style="width:${w(mine)}%"></i><i class="o" style="width:${w(used - mine)}%"></i></div>
+      <div class="hleg num">${cats.length ? `<span><i></i>PeerSwarm ${esc(hostSize(ps))}</span>${ps > used ? '' : `<span><i class="o"></i>Everything else ${esc(hostSize(used - mine))}</span>`}` : `<span><i class="o"></i>Used ${esc(hostSize(used))}</span>`}<span><i class="f"></i>Free ${esc(hostSize(disk.free))} of ${esc(hostSize(disk.total))}</span></div>
+      ${cats.length ? `<div class="t3">A file linked into several folders is counted once, in the first that has it.${ps > used ? ` The folders add up to more than the ${esc(hostSize(used))} the disk reports as used, because the file system also shares blocks between copies.` : ''}</div>` : ''}`; })();
+  if (v.state === 'unsupported' || v.state === 'error') return `<div class="card"><div class="card-b hpad">
+    <div class="t2">${v.state === 'error' ? esc(v.error) : 'Folder sizes are measured on the dashboard\'s own host only for now. Free space below is live.'}</div>${v.state === 'error' ? '' : bar}</div></div>`;
+  const running = v.state === 'running', old = v.measured_at && Date.now() - ms(v.measured_at) > 86400e3;
+  const head = running ? `<span class="t2">Measuring… ${v.job_id != null ? chip('job', v.job_id) : ''}</span>`
+    : v.state === 'never' ? pill('', 'not measured yet')
+    : s.stale ? pill('warn', 'out of date after cleanup')
+    : v.state === 'failed' ? `${pill('crit', 'last measurement failed')}${v.job_id != null ? chip('job', v.job_id) : ''}`
+    : old ? pill('warn', `measured ${agoWords(v.measured_at)}`) : `<span class="t3">measured ${esc(agoWords(v.measured_at))} · took ${esc(fmtSecs(v.duration_secs || 0))}</span>`;
+  const rows = cats.map(c => `<div class="hrow">
+      <div class="meta nowrap"><b class="t1 clamp1" style="min-width:0">${esc(c.label)}${c.group ? ` <span class="num" style="font-weight:500;color:var(--tx3)">(${c.entries})</span>` : ''}</b><span class="spacer"></span><b class="num" style="color:var(--tx)">${esc(hostSize(c.bytes))}</b></div>
+      ${meter((c.bytes || 0) / max * 100, 'var(--accent)', null, true)}
+      <div class="meta t3"><span class="mono">${esc(hostPath(c.path))}</span>${c.newest_mtime ? `<span>changed ${esc(agoWords(c.newest_mtime))}</span>` : ''}${c.gc_kind ? `<button class="tag info" data-act="host-tab" data-tab="clean">can be cleaned up ›</button>` : ''}</div>
+      ${(c.largest || []).length > 1 ? `<div class="t3">Largest: ${c.largest.slice(0, 3).map(x => `${esc(x.name)} ${esc(hostSize(x.bytes))}`).join(', ')}</div>` : ''}</div>`).join('');
+  return `<div class="card"><div class="card-h">${head}<span class="spacer"></span><button class="btn sm" data-act="host-scan" ${running || s.busy ? 'disabled' : ''}>${v.state === 'never' ? 'Measure' : 'Refresh'}</button></div>
+    <div class="card-b hpad" style="padding-top:0">${s.err ? `<div class="t2" style="color:var(--crit)">${esc(s.err)}</div>` : ''}
+      ${v.state === 'never' && !running ? '<div class="t2">Folder sizes take a while to add up, so a background job measures them and the result is kept. Free space below is live.</div>' : ''}
+      ${disk ? `<div class="t3 mono">${esc(disk.path || '')}</div>` : ''}<div class="${running || s.stale ? 'hdim' : ''}" style="display:flex;flex-direction:column;gap:10px">${bar}</div></div>
+    ${rows ? `<div class="list hlist ${running || s.stale ? 'hdim' : ''}">${rows}</div>` : ''}</div>`;
+}
+function hostClean(h) {
+  const s = hostState(h);
+  if ([s.plan, s.apply].some(x => x && x.code === 'host_not_local')) return '<div class="card"><div class="empty">Cleanup works on the dashboard\'s own host only for now.</div></div>';
+  if (!s.plan) return '<div class="card"><div class="empty">Loading…</div></div>';
+  const v = hostPlanView(s), planning = s.plan.state === 'running', applying = !!s.apply && s.apply.state === 'running', busy = planning || applying || !!s.busy;
+  const cand = (c) => `<div class="hrow${c.live ? ' kept' : ''}"><span class="mono hp">${esc(hostPath(c.path))}</span>
+    <div class="meta t3 num">${c.live ? '' : `<b style="color:var(--tx)">${esc(hostSize(c.bytes))}</b>`}${c.live ? `<span>${esc(hostSize(c.bytes))}</span>` : ''}<span>${Math.floor((c.age || 0) / 86400)} d old</span>${c.owner ? `<span>${esc(c.owner)}</span>` : ''}</div>
+    ${c.live ? `<div class="t3">In use: ${esc((c.live_reasons || []).join('; ') || 'reason not given')}</div>` : ''}</div>`;
+  const group = (rows) => HOST_KINDS.filter(([k]) => rows.some(c => c.kind === k)).map(([k, label]) => { const mine = rows.filter(c => c.kind === k);
+    return `<div class="subh">${esc(label)}<span class="ct">${mine.length}</span><span class="spacer"></span><span class="ct">${esc(hostSize(mine.reduce((a, c) => a + (c.bytes || 0), 0)))}</span></div>${mine.slice(0, 8).map(cand).join('')}${mine.length > 8 ? `<div class="hrow t3">and ${mine.length - 8} more</div>` : ''}`; }).join('');
+  let plan = '';
+  if (planning) plan = `<div class="hrow t2">Checking what is in use on ${esc(h)}… ${s.plan.job_id != null ? chip('job', s.plan.job_id) : ''}</div>`;
+  else if (s.plan.state === 'failed') plan = `<div class="hrow t2" style="color:var(--crit)">The last preview failed. ${s.plan.job_id != null ? chip('job', s.plan.job_id) : ''}</div>`;
+  else if (s.plan.state === 'error') plan = `<div class="hrow t2" style="color:var(--crit)">${esc(s.plan.error)}</div>`;
+  else if (v.plan && !v.current) plan = '<div class="hrow t3">The choices changed, or a cleanup ran, since the last preview. Preview again to see what would be removed now.</div>';
+  else if (v.plan) {
+    const n = v.removable.length;
+    plan = `<div class="hrow"><div class="meta"><b class="num" style="font-size:16px;color:var(--tx)">${n ? `${n} path${n === 1 ? '' : 's'} · ${esc(hostSize(v.bytes))} can be removed` : 'Nothing to remove'}</b>${v.kept.length ? pill('', `${v.kept.length} kept, in use`) : ''}</div>
+        <div class="t3">Previewed ${esc(agoWords(v.plan.generated_at))} for paths untouched for ${v.days} days or more.</div></div>
+      ${group(v.removable)}${v.kept.length ? `<div class="subh">Kept because in use<span class="ct">${v.kept.length}</span></div>${v.kept.slice(0, 8).map(cand).join('')}${v.kept.length > 8 ? `<div class="hrow t3">and ${v.kept.length - 8} more</div>` : ''}` : ''}
+      ${!n || applying ? '' : s.confirm ? `<div class="hrow hconfirm"><b>Remove ${n} path${n === 1 ? '' : 's'} (${esc(hostSize(v.bytes))}) on ${esc(h)}?</b>
+          <div class="t2">Each path is checked again just before it is removed, and anything in use is kept. Worktrees with unpushed work are archived first. Every removal is recorded below.</div>
+          <div class="acts"><button class="btn solid-crit" data-act="host-apply" ${busy ? 'disabled' : ''}>Remove on ${esc(h)}</button><button class="btn" data-act="host-unask">Cancel</button></div></div>`
+        : `<div class="hrow"><div class="acts"><button class="btn danger" data-act="host-ask" ${busy ? 'disabled' : ''}>Remove ${esc(hostSize(v.bytes))}…</button></div></div>`}`;
+  }
+  const a = s.apply, res = a && a.result;
+  const sum = (list) => (list || []).reduce((x, c) => x + (c.bytes || 0), 0);
+  const last = !a || a.state === 'never' || a.state === 'error' ? '' : `<div class="card"><div class="card-h"><div class="card-t">${applying ? 'Cleanup running' : 'Last cleanup'}</div><span class="spacer"></span>${pill(applying ? 'info' : a.state === 'ready' ? 'good' : 'crit', applying ? 'running' : a.state === 'ready' ? 'finished' : 'failed')}${a.job_id != null ? chip('job', a.job_id) : ''}</div>
+      <div class="card-b hpad" style="padding-top:0">${applying ? '<div class="t2">Removing what the preview listed, checking each path again first. You can leave this page; the job keeps running.</div>'
+        : res ? `<div class="meta num"><b style="color:var(--tx)">${(res.removed || []).length} removed · ${esc(hostSize(sum(res.removed)))} freed</b><span>${(res.skipped || []).length} kept</span>${(res.failed || []).length ? pill('crit', `${res.failed.length} failed`) : ''}</div>
+            ${(res.failed || []).slice(0, 5).map(f => `<div class="t3"><span class="mono">${esc(hostPath(f.path))}</span>: ${esc(f.error)}</div>`).join('')}
+            ${(res.removed || []).some(r => (r.archive || []).length) ? '<div class="t3">Unpushed worktree work was archived under work/data/gc-archive.</div>' : ''}`
+        : '<div class="t2">The cleanup job ended without a result. Open the job to see why.</div>'}</div></div>`;
+  const rows = (s.audit && s.audit.rows) || [];
+  const audit = `<div class="card"><div class="card-h"><div class="card-t">Recent removals</div><span class="spacer"></span><span class="t3">last 20 on this host</span></div>
+    <div class="list hlist">${rows.map(r => `<div class="hrow"><div class="meta num">${tag(r.kind || 'removal')}<b style="color:var(--tx)">${esc(hostSize(r.bytes))}</b><span>${esc(r.actor || '')}</span>${r.forced ? pill('warn', 'forced') : ''}${/^failed/.test(r.result || '') ? pill('crit', 'failed') : ''}<span class="spacer"></span><span class="t3">${esc(agoWords(r.time))}</span></div><span class="mono hp">${esc(hostPath(r.path))}</span></div>`).join('')
+      || `<div class="empty">${s.audit && s.audit.state === 'error' ? esc(s.audit.error) : 'Nothing has been removed on this host yet.'}</div>`}</div></div>`;
+  return `<div class="card"><div class="card-b hpad">
+      <div class="chips" role="group" aria-label="What to clean up">${HOST_KINDS.map(([k, label]) => `<button class="chip" aria-pressed="${s.kinds.includes(k)}" data-act="host-kind" data-kind="${k}" ${busy ? 'disabled' : ''}>${esc(label)}</button>`).join('')}</div>
+      <div class="chips" role="group" aria-label="Untouched for at least"><span class="t2" style="align-self:center">Untouched for</span>${HOST_DAYS.map(n => `<button class="chip" aria-pressed="${s.days === n}" data-act="host-days" data-days="${n}" ${busy ? 'disabled' : ''}>${n} days</button>`).join('')}</div>
+      <div class="acts"><button class="btn primary" data-act="host-plan" ${busy || !s.kinds.length ? 'disabled' : ''}>${v.plan && v.current ? 'Preview again' : 'Preview'}</button><span class="t3" style="align-self:center">A preview removes nothing.</span></div>
+      ${s.err ? `<div class="t2" style="color:var(--crit)">${esc(s.err)}</div>` : ''}</div>
+    ${plan ? `<div class="list hlist">${plan}</div>` : ''}</div>${last}${audit}`;
+}
+function hostJobsTab(h) {
+  const s = hostState(h), jobs = hostJobs(h), running = jobs.filter(j => j.status === 'running'), q = hostQueue(h), locks = hostLocks(h);
+  const cs = s.storage && Array.isArray(s.storage.containers) ? s.storage.containers : null;
+  const sec = (title, n, body, empty, note) => `<div class="card"><div class="subh">${title}<span class="ct">${n}</span>${note ? `<span class="spacer"></span><span style="text-transform:none;letter-spacing:0;font-weight:500">${note}</span>` : ''}</div><div class="list">${body || `<div class="empty">${empty}</div>`}</div></div>`;
+  const lock = (r) => { const hs = r.holders || [];
+    return `<div class="xp-h" role="button" tabindex="0" data-act="lease" data-name="${esc(r.name)}"><div class="xp-main"><div class="meta nowrap"><b class="t1 mono" style="font-size:15px">${esc(r.name)}</b>${pill(r.held_slots > 0 ? 'info' : '', r.held_slots > 0 ? `${r.held_slots}/${r.capacity} held` : 'free')}${(r.queued || []).length ? tag(`${r.queued.length} waiting`, 'p1') : ''}</div>
+      ${hs.length ? holderHtml(hs[0], [r.name], true) : ''}</div>${CHEV}</div>`; };
+  return sec('Running', running.length, running.map(j => jobRow(j)).join(''), 'No jobs are running on this host.')
+    + sec('Queue', q.jobs.length + q.tickets.length, q.jobs.map(j => jobRow(j)).join('') + q.tickets.map(t => leaseLine(t, true)).join(''), 'Nothing is waiting for this host.')
+    + sec('Locks', locks.length, locks.map(lock).join(''), 'No locks belong to this host.')
+    + (cap('host.detail') ? sec('Containers', cs ? cs.length : 0, cs ? cs.slice(0, 12).map(c => `<div class="hrow"><div class="meta nowrap"><b class="t1 clamp1" style="min-width:0">${esc(c.name)}</b><span class="spacer"></span><span class="t3" style="flex:none">${esc(c.status)}</span></div><div class="t3 mono">${esc(c.image)}</div></div>`).join('') + (cs.length > 12 ? `<div class="hrow t3">and ${cs.length - 12} more</div>` : '') : '',
+        cs ? 'No containers were running.' : s.storage && s.storage.state === 'unsupported' ? 'Containers are listed for the dashboard\'s own host only for now.' : 'Containers are listed when storage is measured. Open Storage and press Measure.',
+        cs && s.storage.measured_at ? `as of ${esc(agoWords(s.storage.measured_at))}` : '') : '');
+}
+function renderHost() {
+  const h = HOST_OPEN; if (!h || !SNAP) return;
+  if (!hostTabs().some(([k]) => k === HOST_TAB)) HOST_TAB = 'now';
+  const t = hostTele(h), q = hostQueue(h), nJobs = hostJobs(h).filter(j => j.status === 'running').length + q.jobs.length + q.tickets.length;
+  $('hostTitle').textContent = h;
+  put('hostHead', t ? pill('good', 'reporting') : pill('warn', 'no telemetry'));
+  put('hostSegbar', hostTabs().map(([k, label]) => `<button class="segbtn" role="tab" aria-selected="${HOST_TAB === k}" data-act="host-tab" data-tab="${k}">${label}${k === 'jobs' && nJobs ? `<span class="ct">${nJobs}</span>` : ''}</button>`).join(''));
+  put('hostBody', HOST_TAB === 'storage' ? hostStorage(h) : HOST_TAB === 'clean' ? hostClean(h) : HOST_TAB === 'jobs' ? hostJobsTab(h) : hostNow(h));
+}
+const HOST_ACT = {
+  host(d) { openHost(d.host); },
+  'host-tab'(d) { setHostTab(d.tab); },
+  'host-scan'() { if (!HOST_OPEN) return; hostState(HOST_OPEN).stale = false; hostPost('storage/refresh'); },
+  'host-kind'(d) { if (!HOST_OPEN) return; const s = hostState(HOST_OPEN); s.kinds = s.kinds.includes(d.kind) ? s.kinds.filter(k => k !== d.kind) : s.kinds.concat(d.kind); s.confirm = false; renderHost(); },
+  'host-days'(d) { if (!HOST_OPEN) return; const s = hostState(HOST_OPEN); if (HOST_DAYS.includes(Number(d.days))) s.days = Number(d.days); s.confirm = false; renderHost(); },
+  'host-plan'() { if (!HOST_OPEN) return; const s = hostState(HOST_OPEN); if (!s.kinds.length) return; s.confirm = false; s.rid = null; hostPost('gc/plan', { kinds: HOST_KINDS.map(k => k[0]).filter(k => s.kinds.includes(k)), older_than_days: s.days }); },
+  'host-ask'() { if (!HOST_OPEN) return; hostState(HOST_OPEN).confirm = true; renderHost(); },
+  'host-unask'() { if (!HOST_OPEN) return; hostState(HOST_OPEN).confirm = false; renderHost(); },
+  'host-apply'() { // only what the preview on screen listed, and only after the second press
+    if (!HOST_OPEN) return; const s = hostState(HOST_OPEN), v = hostPlanView(s);
+    if (!s.confirm || !v.current || !v.removable.length) return;
+    s.confirm = false; s.rid ||= hostRid();   // the same id if this press has to be sent again, so it cannot start two cleanups
+    hostPost('gc/apply', { kinds: v.kinds, older_than_days: v.days, request_id: s.rid });
+  },
+};
+// ---------- /HOST DETAIL ----------
 
 // ---------- BUDGET ----------
 // Every account shows a rate. The server sends tokens-per-1% and hours left once it has watched the weekly
@@ -4591,6 +4846,7 @@ function renderAll() {
   renderNeeds();
   renderTab();
   if (PEER_OPEN) renderPeer();
+  if (HOST_OPEN) renderHost();
   if (CHAT_PEER) renderChat();
   if (SHEETS.includes('statusSheet')) renderStatus();
   if (DOC && DOC.linkPath && SHEETS.includes('artifactModal')) { const a = artifactByPath(DOC.linkPath), d = linkArtifactDoc(isLinkArtifact(a) ? a : null, DOC.linkPath); if (d.html !== DOC.html) { Object.assign(DOC, d); renderDoc(); } }
@@ -10444,7 +10700,7 @@ const ACT = {
     else if (ACT[n.act]) ACT[n.act](n);
   },
 };
-Object.assign(ACT, TERM_ACT);
+Object.assign(ACT, TERM_ACT, HOST_ACT);
 document.addEventListener('click', (ev) => {
   if (ev.target.closest('a')) return;
   const el = ev.target.closest('[data-act]');

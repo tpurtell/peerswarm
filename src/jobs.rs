@@ -337,7 +337,7 @@ fn resolve_local_exit_path(ws: &Workspace, job: &JobRecord) -> Option<PathBuf> {
     })
 }
 
-fn resolve_peerswarm_exe() -> String {
+pub(crate) fn resolve_peerswarm_exe() -> String {
     if let Ok(explicit) = std::env::var("PEERSWARM_BIN") {
         let trimmed = explicit.trim();
         if !trimmed.is_empty() {
