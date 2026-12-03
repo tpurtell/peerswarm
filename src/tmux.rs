@@ -4046,9 +4046,19 @@ pub(crate) fn relaunch_peer_with_active_account_guarded(
         return Ok(false);
     }
 
-    sessions
-        .peers
-        .insert(plan.peer_id.clone(), plan.session_id.clone());
+    let effective_session_id: Option<String> = if peer.cli == "agy" && peer.session_id.is_none() {
+        let home = std::env::var("HOME")
+            .map(PathBuf::from)
+            .unwrap_or_else(|_| PathBuf::from("/root"));
+        let new_profile_dir = crate::usage::agy_profile_dir_for_account(&home, active_acc.as_ref());
+        crate::usage::resolve_agy_live_root_session_id_in(&new_profile_dir, ws, peer_id)
+    } else {
+        Some(plan.session_id.clone())
+    };
+
+    if let Some(ref sid) = effective_session_id {
+        sessions.peers.insert(plan.peer_id.clone(), sid.clone());
+    }
     sessions.save(&ws.sessions_path)?;
 
     let pane_pid = pane_info(&pane.pane_id).and_then(|(dead, pid)| (!dead).then_some(pid));
@@ -4060,10 +4070,83 @@ pub(crate) fn relaunch_peer_with_active_account_guarded(
             status = 'starting',
             last_seen_at = ?4
          WHERE id = ?5",
-        params![plan.session_id, pane_pid, active_acc_id, now_iso(), peer_id],
+        params![effective_session_id, pane_pid, active_acc_id, now_iso(), peer_id],
     )?;
 
     Ok(true)
+}
+
+/// Asynchronously sends a guarded post-switch activation prompt after an account switch that
+/// relaunched into a separate CLI profile (e.g. `agy` <-> `agy2`). Strictly pinned to the newly
+/// respawned pane, PID, start_ticks, and operator-control gates — identical to watchdog recovery.
+pub(crate) fn schedule_account_switch_kickoff(
+    ws: &Workspace,
+    peer_id: &str,
+    from_account: &str,
+    to_account: &str,
+) {
+    if !tmux_available() {
+        return;
+    }
+    let Some(peer_cfg) = ws.config.peers.get(peer_id) else {
+        return;
+    };
+    let target = ws.tmux_target_for(peer_id);
+    let Some((started_pane, started_ticks)) = started_pane_for_workspace(ws, &target) else {
+        return;
+    };
+    let respawned_at = crate::terminal::boot_ms();
+    let prompt = format!(
+        "activate peerswarm (account switched {from_account} -> {to_account} for {peer_id}; run `peerswarm activate --peer {peer_id}` to inspect unread mail, active items, running jobs, and resume coordinating)"
+    );
+    let bg_cli = peer_cfg.cli.clone();
+    let bg_post = peer_cfg.post_start_commands.clone();
+    let bg_timeout = ws.config.watchdog.ready_timeout_secs.max(10);
+    let bg_test_socket = current_thread_test_tmux_socket();
+    let (bg_ws, bg_peer) = (ws.clone(), peer_id.to_string());
+
+    thread::spawn(move || {
+        let prev = THREAD_TEST_TMUX_SOCKET
+            .with(|cell| std::mem::replace(&mut *cell.borrow_mut(), bg_test_socket));
+        let _ = wait_until_pane_ready(&started_pane.id, &bg_cli, bg_timeout);
+        let lines = bg_post.iter().chain(std::iter::once(&prompt));
+        let began = std::time::Instant::now();
+        let mut conn = crate::db::open_workspace_db(&bg_ws);
+        while conn.is_err() && began.elapsed() < RECOVERY_INPUT_WAIT {
+            thread::sleep(Duration::from_secs(1));
+            conn = crate::db::open_workspace_db(&bg_ws);
+        }
+        if let Ok(conn) = conn {
+            for (i, line) in lines.enumerate() {
+                if i > 0 {
+                    thread::sleep(Duration::from_millis(800));
+                }
+                let Some(_guard) = wait_to_type_after_start_for_pane(
+                    &bg_ws,
+                    &conn,
+                    &bg_peer,
+                    &bg_cli,
+                    &started_pane,
+                    started_ticks,
+                    respawned_at,
+                    RECOVERY_INPUT_WAIT,
+                ) else {
+                    log_prompt_not_sent(&bg_ws, &conn, &bg_peer);
+                    break;
+                };
+                if let Ok(Some(_)) | Err(_) = send_tmux_line_recovery_guarded(
+                    &started_pane,
+                    started_ticks,
+                    &target,
+                    line,
+                ) {
+                    log_prompt_not_sent(&bg_ws, &conn, &bg_peer);
+                    break;
+                }
+            }
+        }
+        THREAD_TEST_TMUX_SOCKET.with(|cell| *cell.borrow_mut() = prev);
+    });
 }
 
 pub fn ensure_dashboard_window(ws: &Workspace) -> Result<()> {

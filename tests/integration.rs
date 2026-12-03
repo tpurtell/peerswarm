@@ -34711,3 +34711,269 @@ fn test_artifact_thumb_endpoint_auth_paths_sizes_caching_and_refusals() {
     stop.store(true, Ordering::Relaxed);
     let _ = handle.join();
 }
+
+#[test]
+fn test_agy_secondary_account_migration_standby_json_probe_combined_pacing_and_auto_switch() {
+    use peerswarm::{accounts, db, sessions, usage};
+    use std::os::unix::fs::PermissionsExt;
+
+    let (_tmp, root) = setup_temp_repo();
+    let mut ws = Workspace::discover(Some(&root)).unwrap();
+    state::init_workspace(&ws, true).unwrap();
+    let conn = open_workspace_db(&ws).unwrap();
+    let _tmux_guard = tmux::ScopedTestTmuxSocket::new().unwrap();
+
+    // 1. Seed single-account `agy` (`default`) with real quota, spend, snapshots, and paid/observed metadata
+    let now = chrono::Utc::now();
+    let t_old = (now - chrono::Duration::hours(18))
+        .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let t_mid = (now - chrono::Duration::hours(12))
+        .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let t_now = (now - chrono::Duration::minutes(10))
+        .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let reset1 = (now + chrono::Duration::days(4))
+        .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let reset2 = (now + chrono::Duration::days(6))
+        .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let reset_5h = (now + chrono::Duration::hours(4))
+        .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+
+    conn.execute(
+        "UPDATE accounts
+         SET weekly_remaining_pct = 55.0,
+             five_hour_remaining_pct = 88.0,
+             weekly_resets_at = ?1,
+             five_hour_resets_at = ?2,
+             last_checked_at = ?3,
+             source = 'usage_cmd',
+             raw_note = 'tpurtell@gmail.com'
+         WHERE peer_id = 'agy' AND account_id = 'default'",
+        rusqlite::params![reset1, reset_5h, t_now],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO usage_snapshots (peer_id, account_id, weekly_remaining_pct, weekly_resets_at, source, created_at)
+         VALUES ('agy', 'default', 65.0, ?1, 'usage_cmd', ?2),
+                ('agy', 'default', 55.0, ?1, 'usage_cmd', ?3)",
+        rusqlite::params![reset1, t_old, t_now],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO token_deltas (peer_id, account_id, model, input_tokens, cache_read_tokens, cache_write_tokens, output_tokens, is_subagent, created_at)
+         VALUES ('agy', 'default', 'gemini-4-neon-high', 10000000, 0, 0, 10000000, 0, ?1)",
+        rusqlite::params![t_mid],
+    )
+    .unwrap();
+    db::set_meta(&conn, "usage.observed.agy.default.weekly", &format!("{t_now}|55.0")).unwrap();
+    db::set_meta(
+        &conn,
+        "paid.agy.default",
+        &format!(r#"{{"balance":{{"amount":500,"unit":"AI Credits","source":"usage_cmd","observed_at":"{t_now}"}}}}"#),
+    )
+    .unwrap();
+
+    // 2. Build fake `agy1` & `agy2` scripts supporting BOTH `usage --json` AND interactive idle TUI
+    let bin_dir = root.join("fake-agy-bins");
+    std::fs::create_dir_all(&bin_dir).unwrap();
+    let agy1_pct_file = bin_dir.join("agy1.pct");
+    let agy2_launched = bin_dir.join("agy2.launched");
+    let agy2_input = bin_dir.join("agy2.input");
+    std::fs::write(&agy1_pct_file, "0.55").unwrap();
+
+    let make_fake_agy = |name: &str, pct_source: &str, reset_w: &str, launch_marker: Option<&Path>, input_log: Option<&Path>| -> PathBuf {
+        let script_path = bin_dir.join(name);
+        let launch_stmt = launch_marker
+            .map(|p| format!("open({:?}, 'a').write('started\\n')\n", p.display().to_string()))
+            .unwrap_or_default();
+        let input_stmt = input_log
+            .map(|p| format!("open({:?}, 'ab').write(data)\n", p.display().to_string()))
+            .unwrap_or_default();
+        let script = format!(
+            r#"#!/usr/bin/env python3
+import json, os, sys, tty
+if len(sys.argv) >= 2 and sys.argv[1] == "usage":
+    src = {pct_source:?}
+    frac = float(open(src).read().strip()) if os.path.isfile(src) else float(src)
+    print(json.dumps({{
+        "conversation_id": "",
+        "status": "SUCCESS",
+        "command": {{
+            "name": "usage",
+            "data": {{
+                "groups": [
+                    {{"name": "Gemini Models", "buckets": [
+                        {{"id": "gemini-weekly", "window": "weekly", "remaining_fraction": frac, "reset_time": {reset_w:?}}},
+                        {{"id": "gemini-5h", "window": "5h", "remaining_fraction": 0.96, "reset_time": {reset_5h:?}}}
+                    ]}},
+                    {{"name": "Claude and GPT models", "buckets": [
+                        {{"id": "3p-weekly", "window": "weekly", "remaining_fraction": 1.0, "reset_time": "1970-01-01T00:00:00Z"}}
+                    ]}}
+                ]
+            }}
+        }}
+    }}))
+    sys.exit(0)
+{launch_stmt}tty.setraw(0)
+screen = "  Ready.\n" + ("─" * 80) + "\n> \n" + ("─" * 80) + "\n? for shortcuts   Gemini 4 Neon · high\n"
+os.write(1, ("\x1b[2J\x1b[H" + screen.replace("\n", "\r\n")).encode())
+while True:
+    data = os.read(0, 4096)
+    if not data:
+        break
+    {input_stmt}
+"#,
+            pct_source = pct_source,
+            reset_w = reset_w,
+            reset_5h = reset_5h,
+            launch_stmt = launch_stmt,
+            input_stmt = input_stmt,
+        );
+        std::fs::write(&script_path, script).unwrap();
+        std::fs::set_permissions(&script_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        script_path
+    };
+
+    let fake_agy1 = make_fake_agy("fake-agy1", &agy1_pct_file.display().to_string(), &reset1, None, None);
+    let fake_agy2 = make_fake_agy("fake-agy2", "1.0", &reset2, Some(&agy2_launched), Some(&agy2_input));
+    let prof1 = root.join("profiles").join("antigravity-cli");
+    let prof2 = root.join("profiles").join("antigravity-cli-birdwhiz");
+    std::fs::create_dir_all(prof1.join("cache")).unwrap();
+    std::fs::create_dir_all(prof2.join("cache")).unwrap();
+
+    // Update `peerswarm.toml` & workspace config with named `tpurtell` + `birdwhiz` accounts
+    let extra_toml = format!(
+        r#"
+[[peers.agy.accounts]]
+id = "tpurtell"
+plan_usd = 200
+executable = {exe1:?}
+profile_dir = {p1:?}
+
+[[peers.agy.accounts]]
+id = "birdwhiz"
+plan_usd = 200
+executable = {exe2:?}
+profile_dir = {p2:?}
+"#,
+        exe1 = fake_agy1.display().to_string(),
+        p1 = prof1.display().to_string(),
+        exe2 = fake_agy2.display().to_string(),
+        p2 = prof2.display().to_string(),
+    );
+    let mut cfg_text = std::fs::read_to_string(root.join("peerswarm.toml")).unwrap();
+    cfg_text.push_str(&extra_toml);
+    std::fs::write(root.join("peerswarm.toml"), cfg_text).unwrap();
+    ws = Workspace::discover(Some(&root)).unwrap();
+    ws.config.budget.auto_failover = true;
+    ws.config.budget.standby_probe_interval_secs = 21600;
+    db::sync_configured_peers(&conn, &ws).unwrap();
+
+    // Verify lossless `'default'` -> `'tpurtell'` migration (matched by raw_note `tpurtell@gmail.com`)
+    let accts = accounts::list_accounts(&conn, Some("agy")).unwrap();
+    assert_eq!(accts.len(), 2);
+    assert!(accts.iter().all(|a| a.account_id != "default"));
+    let tp = accts.iter().find(|a| a.account_id == "tpurtell").unwrap();
+    let bw = accts.iter().find(|a| a.account_id == "birdwhiz").unwrap();
+    assert!(tp.is_active && !bw.is_active);
+    assert_eq!(tp.weekly_remaining_pct, Some(55.0));
+    assert_eq!(tp.raw_note.as_deref(), Some("tpurtell@gmail.com"));
+    let migrated_snaps: i64 = conn
+        .query_row("SELECT COUNT(*) FROM usage_snapshots WHERE peer_id='agy' AND account_id='tpurtell'", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(migrated_snaps, 2);
+    assert!(db::get_meta(&conn, "paid.agy.tpurtell").is_some());
+    assert!(db::get_meta(&conn, "paid.agy.default").is_none());
+
+    // 3. Background standby probe uses `fake-agy2 usage --json` directly (zero tmux!)
+    let standby_out = usage::probe_due_standby_accounts(&ws, &conn, Some("agy"), None, false).unwrap();
+    assert_eq!(standby_out.len(), 1);
+    assert!(standby_out[0].probed, "standby probe failed: {:?}", standby_out[0]);
+    assert_eq!(standby_out[0].account_id, "birdwhiz");
+    assert_eq!(standby_out[0].weekly_remaining_pct, Some(100.0));
+    assert_eq!(standby_out[0].five_hour_remaining_pct, Some(96.0));
+    assert!(standby_out[0].note.contains("usage --json"));
+
+    // 4. Combined pool pacing reports $400/mo, 75.5% aggregate (avg of 55% and min(100%, 96%)), 1 standby ready, FULL status
+    let rep = usage::compute_budget_report(&ws, &conn).unwrap();
+    let agy_b = rep.peers.iter().find(|p| p.peer_id == "agy").unwrap();
+    assert_eq!(agy_b.total_plan_usd, 400.0);
+    assert_eq!(agy_b.standby_accounts_ready, 1);
+    assert_eq!(agy_b.aggregate_remaining_pct, Some(75.5));
+    assert_eq!(agy_b.routing_status, "FULL");
+    assert!((agy_b.pacing.as_ref().unwrap().pool_usable_above_reserve_pct - 145.0).abs() < 0.2);
+
+    // 5. Multi-profile token attribution + session indexing across primary & secondary profile dirs
+    let peer_main = ws.peers_dir.join("agy").join("main");
+    std::fs::create_dir_all(&peer_main).unwrap();
+    let tr1 = prof1.join("brain/conv-tp/.system_generated/logs/transcript.jsonl");
+    let tr2 = prof2.join("brain/conv-bw/.system_generated/logs/transcript.jsonl");
+    std::fs::create_dir_all(tr1.parent().unwrap()).unwrap();
+    std::fs::create_dir_all(tr2.parent().unwrap()).unwrap();
+    std::fs::write(
+        &tr1,
+        format!("{{\"type\":\"USER_INPUT\",\"cwd\":{:?},\"created_at\":{:?},\"content\":\"hi tp\"}}\n{{\"type\":\"PLANNER_RESPONSE\",\"created_at\":{:?},\"model\":\"gemini-4-neon-high\",\"content\":\"ok tp\",\"input_tokens\":1000,\"output_tokens\":250}}\n", root.display().to_string(), t_now, t_now),
+    ).unwrap();
+    std::fs::write(
+        &tr2,
+        format!("{{\"type\":\"USER_INPUT\",\"cwd\":{:?},\"created_at\":{:?},\"content\":\"hi bw\"}}\n{{\"type\":\"PLANNER_RESPONSE\",\"created_at\":{:?},\"model\":\"gemini-4-neon-high\",\"content\":\"ok bw\",\"input_tokens\":2000,\"output_tokens\":500}}\n", root.display().to_string(), t_now, t_now),
+    ).unwrap();
+    std::fs::write(
+        prof1.join("cache/last_conversations.json"),
+        serde_json::json!({ peer_main.display().to_string(): "conv-tp" }).to_string(),
+    ).unwrap();
+    std::fs::write(
+        prof2.join("cache/last_conversations.json"),
+        serde_json::json!({ peer_main.display().to_string(): "conv-bw" }).to_string(),
+    ).unwrap();
+    usage::sync_token_usage(&ws, &conn).unwrap();
+    let bw_toks: i64 = conn
+        .query_row("SELECT COALESCE(SUM(input_tokens + output_tokens), 0) FROM token_deltas WHERE peer_id='agy' AND account_id='birdwhiz'", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(bw_toks, 2500, "secondary profile tokens must attribute strictly to birdwhiz");
+    let sess_indexed = sessions::index_all_sessions(&ws, Some(&conn), None).unwrap();
+    assert!(sess_indexed >= 2, "sessions from both agy profiles must be indexed (got {sess_indexed})");
+
+    // 6. Launch idle primary `agy`, drop `tpurtell` to 1.0% via out-of-band `probe_agy_active_cli_usage`,
+    //    and verify automatic failover switches to `birdwhiz` (`fake-agy2`), sends activation kickoff,
+    //    probes `birdwhiz` via `usage --json`, and keeps sibling empirical pacing calibrated!
+    tmux::launch_peers(&ws, &conn, Some("agy"), true, false, false, true).unwrap();
+    assert!(tmux::wait_until_pane_ready(&ws.tmux_target_for("agy"), "agy", 10));
+
+    std::fs::write(&agy1_pct_file, "0.01").unwrap();
+    let busy_probe = usage::probe_agy_active_cli_usage(&ws, &conn, "agy").unwrap().unwrap();
+    assert_eq!(busy_probe.weekly_remaining_pct, Some(1.0));
+
+    let switches = accounts::evaluate_auto_failover(&ws, &conn).unwrap();
+    assert_eq!(switches.len(), 1, "expected automatic failover tpurtell -> birdwhiz");
+    assert_eq!(switches[0].from_account, "tpurtell");
+    assert_eq!(switches[0].to_account, "birdwhiz");
+    assert!(switches[0].relaunched);
+    assert!(switches[0].probed, "expected immediate usage --json probe after switch");
+    assert_eq!(accounts::active_account_id(&conn, "agy").unwrap(), "birdwhiz");
+
+    // Confirm fake-agy2 actually launched and received the guarded post-switch activation kickoff
+    let deadline = Instant::now() + Duration::from_secs(12);
+    while Instant::now() < deadline {
+        if let Ok(raw) = std::fs::read_to_string(&agy2_input) {
+            if raw.contains("account switched tpurtell -> birdwhiz") {
+                break;
+            }
+        }
+        thread::sleep(Duration::from_millis(150));
+    }
+    assert!(agy2_launched.is_file(), "expected fake-agy2 to be launched in agy pane");
+    let kickoff_seen = std::fs::read_to_string(&agy2_input).unwrap_or_default();
+    assert!(
+        kickoff_seen.contains("account switched tpurtell -> birdwhiz"),
+        "expected guarded post-switch activation kickoff in agy2 pane, got: {kickoff_seen:?}"
+    );
+
+    // Confirm combined pacing after switching to fresh 100% birdwhiz still has calibrated target_usd_per_hr
+    let rep_after = usage::compute_budget_report(&ws, &conn).unwrap();
+    let agy_after = rep_after.peers.iter().find(|p| p.peer_id == "agy").unwrap();
+    assert_eq!(agy_after.active_account_id, "birdwhiz");
+    assert_eq!(agy_after.routing_status, "FULL");
+    assert!(agy_after.pacing.as_ref().unwrap().target_usd_per_hr.is_some());
+
+    let _ = tmux::stop_peers(&ws, &conn, Some("agy"), true, true);
+}

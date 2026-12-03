@@ -673,8 +673,45 @@ fn collector_loop(
                         }
                         Ok(false) => {
                             // Peer is overdue but currently busy/not at an empty prompt.
-                            // Do NOT reset any interval timer: keep watching every tick.
-                            usage_waiting_idle.insert(peer_id.clone(), true);
+                            // For `agy`, try non-interactive `<exe> usage --json` out-of-band so
+                            // active quota & auto-failover stay fresh even during long busy runs
+                            // without sending any keystrokes to the live terminal.
+                            let agy_cli_ok = if ws.config.peers.get(peer_id).is_some_and(|p| p.cli == "agy") {
+                                match usage::probe_agy_active_cli_usage(&ws, &conn, peer_id) {
+                                    Ok(Some(snap)) => {
+                                        usage_waiting_idle.remove(peer_id);
+                                        usage_retry_after.remove(peer_id);
+                                        db::append_swarm_log(
+                                            &ws,
+                                            "INFO",
+                                            "usage-probe",
+                                            &format!(
+                                                "Probed {peer_id} (usage --json while busy): weekly={} 5h={} source={}",
+                                                usage::fmt_opt_pct(snap.weekly_remaining_pct),
+                                                usage::fmt_opt_pct(snap.five_hour_remaining_pct),
+                                                snap.source
+                                            ),
+                                        );
+                                        true
+                                    }
+                                    Ok(None) => false,
+                                    Err(err) => {
+                                        db::append_swarm_log(
+                                            &ws,
+                                            "WARN",
+                                            "usage-probe",
+                                            &format!("CLI usage probe failed for {peer_id}: {err}"),
+                                        );
+                                        false
+                                    }
+                                }
+                            } else {
+                                false
+                            };
+                            if !agy_cli_ok {
+                                // Do NOT reset any interval timer: keep watching every tick.
+                                usage_waiting_idle.insert(peer_id.clone(), true);
+                            }
                         }
                         Err(err) => {
                             usage_retry_after.insert(peer_id.clone(), Instant::now() + usage_retry_backoff);

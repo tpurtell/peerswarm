@@ -1000,12 +1000,166 @@ pub fn sync_configured_peers(conn: &Connection, ws: &Workspace) -> Result<()> {
             )?;
         }
 
-        // Remove stale synthetic "default" account if real named accounts were added later
+        // Migrate and remove stale synthetic "default" account if real named accounts were added later,
+        // preserving quota readings, empirical spend/token history, and observed/paid metadata.
         if !peer.accounts.is_empty() && !peer.accounts.iter().any(|a| a.id == "default") {
-            conn.execute(
-                "DELETE FROM accounts WHERE peer_id = ?1 AND account_id = 'default'",
-                params![id],
-            )?;
+            #[allow(clippy::type_complexity)]
+            let default_row: Option<(
+                i64,
+                Option<f64>,
+                Option<String>,
+                Option<f64>,
+                Option<String>,
+                Option<f64>,
+                Option<f64>,
+                i64,
+                Option<String>,
+                Option<String>,
+                Option<String>,
+                Option<String>,
+                Option<String>,
+            )> = conn
+                .query_row(
+                    "SELECT is_active, five_hour_remaining_pct, five_hour_resets_at,
+                            weekly_remaining_pct, weekly_resets_at, secondary_pool_remaining_pct,
+                            credits_balance, exhausted, exhausted_at, last_checked_at,
+                            last_switched_at, source, raw_note
+                     FROM accounts WHERE peer_id = ?1 AND account_id = 'default'",
+                    params![id],
+                    |r| {
+                        Ok((
+                            r.get(0)?,
+                            r.get(1)?,
+                            r.get(2)?,
+                            r.get(3)?,
+                            r.get(4)?,
+                            r.get(5)?,
+                            r.get(6)?,
+                            r.get(7)?,
+                            r.get(8)?,
+                            r.get(9)?,
+                            r.get(10)?,
+                            r.get(11)?,
+                            r.get(12)?,
+                        ))
+                    },
+                )
+                .optional()?;
+            if let Some((
+                def_active,
+                def_5h,
+                def_5h_reset,
+                def_weekly,
+                def_weekly_reset,
+                def_sec_pool,
+                def_credits,
+                def_exhausted,
+                def_exhausted_at,
+                def_last_checked,
+                def_last_switched,
+                def_source,
+                def_raw_note,
+            )) = default_row
+            {
+                let has_data = def_5h.is_some()
+                    || def_weekly.is_some()
+                    || def_credits.is_some()
+                    || def_last_checked.is_some()
+                    || def_raw_note.is_some();
+                let target_id = def_raw_note
+                    .as_deref()
+                    .and_then(|note| {
+                        peer.accounts
+                            .iter()
+                            .find(|a| crate::usage::account_label_matches_account_id(note, &a.id))
+                            .map(|a| a.id.clone())
+                    })
+                    .unwrap_or_else(|| default_acc_id.clone());
+                let target_empty: bool = conn
+                    .query_row(
+                        "SELECT last_checked_at IS NULL AND weekly_remaining_pct IS NULL AND five_hour_remaining_pct IS NULL
+                         FROM accounts WHERE peer_id = ?1 AND account_id = ?2",
+                        params![id, target_id],
+                        |r| r.get::<_, i64>(0),
+                    )
+                    .optional()?
+                    .unwrap_or(0)
+                    != 0;
+                if has_data && target_empty {
+                    conn.execute(
+                        "UPDATE accounts
+                         SET is_active = CASE WHEN ?3 != 0 THEN 1 ELSE is_active END,
+                             five_hour_remaining_pct = ?4,
+                             five_hour_resets_at = ?5,
+                             weekly_remaining_pct = ?6,
+                             weekly_resets_at = ?7,
+                             secondary_pool_remaining_pct = ?8,
+                             credits_balance = ?9,
+                             exhausted = ?10,
+                             exhausted_at = ?11,
+                             last_checked_at = ?12,
+                             last_switched_at = ?13,
+                             source = ?14,
+                             raw_note = ?15
+                         WHERE peer_id = ?1 AND account_id = ?2",
+                        params![
+                            id,
+                            target_id,
+                            def_active,
+                            def_5h,
+                            def_5h_reset,
+                            def_weekly,
+                            def_weekly_reset,
+                            def_sec_pool,
+                            def_credits,
+                            def_exhausted,
+                            def_exhausted_at,
+                            def_last_checked,
+                            def_last_switched,
+                            def_source,
+                            def_raw_note,
+                        ],
+                    )?;
+                    let _ = conn.execute(
+                        "UPDATE usage_snapshots SET account_id = ?2 WHERE peer_id = ?1 AND account_id = 'default'",
+                        params![id, target_id],
+                    );
+                    let _ = conn.execute(
+                        "UPDATE token_deltas SET account_id = ?2 WHERE peer_id = ?1 AND account_id = 'default'",
+                        params![id, target_id],
+                    );
+                    let _ = conn.execute(
+                        "UPDATE token_cursors SET account_id = ?2 WHERE peer_id = ?1 AND account_id = 'default'",
+                        params![id, target_id],
+                    );
+                    for (old_k, new_k) in [
+                        (format!("paid.{id}.default"), format!("paid.{id}.{target_id}")),
+                        (
+                            format!("usage.observed.{id}.default.weekly"),
+                            format!("usage.observed.{id}.{target_id}.weekly"),
+                        ),
+                        (
+                            format!("usage.observed.{id}.default.five_hour"),
+                            format!("usage.observed.{id}.{target_id}.five_hour"),
+                        ),
+                        (
+                            format!("usage.observed.{id}.default.credits"),
+                            format!("usage.observed.{id}.{target_id}.credits"),
+                        ),
+                    ] {
+                        if let Some(val) = get_meta(conn, &old_k) {
+                            if get_meta(conn, &new_k).is_none() {
+                                let _ = set_meta(conn, &new_k, &val);
+                            }
+                            let _ = delete_meta(conn, &old_k);
+                        }
+                    }
+                }
+                conn.execute(
+                    "DELETE FROM accounts WHERE peer_id = ?1 AND account_id = 'default'",
+                    params![id],
+                )?;
+            }
         }
 
         // Ensure exactly one configured account is active for this peer

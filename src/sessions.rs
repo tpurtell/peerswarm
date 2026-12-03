@@ -2065,9 +2065,14 @@ fn discover_peer_files(
             }
         }
         "agy" => {
-            for (path, is_sub) in
-                usage::discover_agy_coordinator_jsonl_files(home, ws, peer_id, &repo_str, session_id.as_deref())
-            {
+            for (path, is_sub) in usage::discover_all_agy_coordinator_jsonl_files(
+                home,
+                ws,
+                peer_id,
+                peer_cfg,
+                &repo_str,
+                session_id.as_deref(),
+            ) {
                 let sid = path
                     .parent()
                     .and_then(|p| p.parent())

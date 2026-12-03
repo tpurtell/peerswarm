@@ -284,17 +284,38 @@ fn switch_account_impl(
         params![chosen_id, peer_id],
     )?;
 
+    let home = std::env::var("HOME")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|_| std::path::PathBuf::from("/root"));
+    let separate_agy_profile = peer_cfg.cli == "agy"
+        && usage::accounts_use_separate_agy_profiles(
+            &home,
+            peer_cfg.find_account(&from_account).as_ref(),
+            peer_cfg.find_account(&chosen_id).as_ref(),
+        );
+
     let relaunched = tmux::relaunch_peer_with_active_account_guarded(ws, &tx, peer_id, relaunch_evidence.as_ref())?;
     if automatic && !relaunched { return Ok(None); } // rollback the tentative account switch
     tx.commit()?;
     drop(input_guard);
+    if relaunched && separate_agy_profile {
+        tmux::schedule_account_switch_kickoff(ws, peer_id, &from_account, &chosen_id);
+    }
     let mut probed = false;
     if relaunched && probe_after {
-        std::thread::sleep(std::time::Duration::from_secs(7));
-        probed = usage::probe_peer_usage(ws, conn, peer_id, false)
-            .ok()
-            .flatten()
-            .is_some();
+        if peer_cfg.cli == "agy" {
+            probed = usage::probe_agy_cli_usage_for_account(ws, conn, peer_id, &chosen_id)
+                .ok()
+                .flatten()
+                .is_some();
+        }
+        if !probed {
+            std::thread::sleep(std::time::Duration::from_secs(7));
+            probed = usage::probe_peer_usage(ws, conn, peer_id, false)
+                .ok()
+                .flatten()
+                .is_some();
+        }
     }
 
     log_event(

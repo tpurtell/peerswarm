@@ -1292,6 +1292,11 @@ pub struct AccountConfig {
     pub unset_env: Vec<String>,
     /// Optional executable override for this account
     pub executable: Option<String>,
+    /// Optional per-account CLI profile/data directory (`~/` and `$HOME` expanded),
+    /// e.g. `"~/.gemini/antigravity-cli-birdwhiz"` for a secondary `agy2` account so token tailing,
+    /// subagent discovery, session indexing, and cross-profile switches track each profile cleanly.
+    #[serde(default)]
+    pub profile_dir: Option<String>,
     /// Optional extra CLI args appended for this account
     #[serde(default)]
     pub extra_args: Vec<String>,
@@ -1309,6 +1314,7 @@ impl PeerConfig {
                 env: BTreeMap::new(),
                 unset_env: Vec::new(),
                 executable: None,
+                profile_dir: None,
                 extra_args: Vec::new(),
             }]
         }

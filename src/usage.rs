@@ -365,6 +365,270 @@ pub fn usage_probe_interval_secs(ws: &Workspace) -> u64 {
     ws.config.dashboard.usage_probe_interval_secs.max(60)
 }
 
+/// Parse `agy usage --json` (or `agy2 usage --json`) non-interactive JSON output.
+/// Extracts high-precision weekly & 5-hour Gemini remaining fractions and exact RFC3339 reset times,
+/// plus optional secondary Claude/GPT weekly remaining fraction. Ignores Unix-epoch sentinel dates.
+pub fn parse_agy_usage_json(raw: &str, now: DateTime<Utc>) -> Option<ParsedUsage> {
+    let cleaned = tmux::strip_ansi(raw);
+    let start = cleaned.find('{')?;
+    let end = cleaned.rfind('}')?;
+    if end < start {
+        return None;
+    }
+    let v: serde_json::Value = serde_json::from_str(&cleaned[start..=end]).ok()?;
+    let status_ok = v
+        .get("status")
+        .and_then(|s| s.as_str())
+        .map(|s| s.eq_ignore_ascii_case("success"))
+        .unwrap_or(false);
+    let cmd = v.get("command")?;
+    let is_usage = cmd
+        .get("name")
+        .and_then(|s| s.as_str())
+        .map(|s| s.eq_ignore_ascii_case("usage"))
+        .unwrap_or(false);
+    if !status_ok && !is_usage {
+        return None;
+    }
+    let groups = cmd
+        .get("data")
+        .and_then(|d| d.get("groups"))
+        .and_then(|g| g.as_array())?;
+
+    let parse_reset = |bucket: &serde_json::Value| -> Option<String> {
+        let raw_ts = bucket.get("reset_time").and_then(|x| x.as_str())?.trim();
+        if raw_ts.is_empty() {
+            return None;
+        }
+        let dt = DateTime::parse_from_rfc3339(raw_ts).ok()?.with_timezone(&Utc);
+        if dt.year() <= 1971 {
+            return None;
+        }
+        Some(dt.to_rfc3339_opts(chrono::SecondsFormat::Secs, true))
+    };
+    let parse_pct = |bucket: &serde_json::Value| -> Option<f64> {
+        let frac = bucket.get("remaining_fraction").and_then(|x| x.as_f64())?;
+        if !frac.is_finite() {
+            return None;
+        }
+        Some(((frac * 10000.0).round() / 100.0).clamp(0.0, 100.0))
+    };
+
+    let mut out = ParsedUsage {
+        source: "usage_cmd".to_string(),
+        observed_at: Some(now),
+        ..Default::default()
+    };
+
+    for group in groups {
+        let gname = group
+            .get("name")
+            .and_then(|n| n.as_str())
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        let Some(buckets) = group.get("buckets").and_then(|b| b.as_array()) else {
+            continue;
+        };
+        if gname.contains("gemini") {
+            for b in buckets {
+                let bid = b
+                    .get("id")
+                    .and_then(|x| x.as_str())
+                    .unwrap_or_default()
+                    .to_ascii_lowercase();
+                let win = b
+                    .get("window")
+                    .and_then(|x| x.as_str())
+                    .unwrap_or_default()
+                    .to_ascii_lowercase();
+                if win == "weekly" || bid.contains("weekly") {
+                    if let Some(pct) = parse_pct(b) {
+                        out.weekly_remaining_pct = Some(pct);
+                        out.weekly_resets_at = parse_reset(b);
+                    }
+                } else if win == "5h" || bid.contains("5h") {
+                    if let Some(pct) = parse_pct(b) {
+                        out.five_hour_remaining_pct = Some(pct);
+                        out.five_hour_resets_at = parse_reset(b);
+                    }
+                }
+            }
+        } else if gname.contains("claude") || gname.contains("gpt") {
+            for b in buckets {
+                let bid = b
+                    .get("id")
+                    .and_then(|x| x.as_str())
+                    .unwrap_or_default()
+                    .to_ascii_lowercase();
+                let win = b
+                    .get("window")
+                    .and_then(|x| x.as_str())
+                    .unwrap_or_default()
+                    .to_ascii_lowercase();
+                if win == "weekly" || bid.contains("weekly") {
+                    if let Some(pct) = parse_pct(b) {
+                        out.secondary_pool_remaining_pct = Some(pct);
+                    }
+                }
+            }
+        }
+    }
+
+    if out.weekly_remaining_pct.is_none() && out.five_hour_remaining_pct.is_none() {
+        return None;
+    }
+    out.exhausted = out.weekly_remaining_pct.map(|p| p <= 0.5).unwrap_or(false)
+        || out.five_hour_remaining_pct.map(|p| p <= 0.5).unwrap_or(false);
+    Some(out)
+}
+
+/// Run `<exe> usage --json` non-interactively with bounded timeout for an `agy` account (`agy` / `agy2`).
+/// Returns `None` cleanly if the binary does not support `usage --json`, exits non-zero, or times out.
+fn probe_agy_cli_usage_json(
+    peer_cfg: &crate::config::PeerConfig,
+    acc: &crate::config::AccountConfig,
+    timeout: Duration,
+) -> Option<ParsedUsage> {
+    if peer_cfg.cli != "agy" {
+        return None;
+    }
+    let home = std::env::var("HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| PathBuf::from("/root"));
+    let exe = acc
+        .executable
+        .as_deref()
+        .or(peer_cfg.executable.as_deref())
+        .unwrap_or("agy");
+    let mut cmd = std::process::Command::new(exe);
+    cmd.args(["usage", "--json"])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .env_remove("TMUX")
+        .env_remove("TMUX_TMPDIR")
+        .env_remove("PEERSWARM_TMUX_SOCKET");
+    for (k, v) in &peer_cfg.env {
+        cmd.env(k, expand_standby_env_value(v, &home));
+    }
+    for k in &acc.unset_env {
+        cmd.env_remove(k);
+    }
+    for (k, v) in &acc.env {
+        cmd.env(k, expand_standby_env_value(v, &home));
+    }
+    let mut child = cmd.spawn().ok()?;
+    let stdout = child.stdout.take()?;
+    let reader = thread::spawn(move || {
+        use std::io::Read;
+        let mut buf = String::new();
+        let mut r = stdout.take(256 * 1024);
+        let _ = r.read_to_string(&mut buf);
+        buf
+    });
+
+    let started = std::time::Instant::now();
+    let mut succeeded = false;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                succeeded = status.success();
+                break;
+            }
+            Ok(None) => {
+                if started.elapsed() >= timeout {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break;
+                }
+                thread::sleep(Duration::from_millis(50));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break;
+            }
+        }
+    }
+    let raw = reader.join().ok()?;
+    if !succeeded {
+        return None;
+    }
+    parse_agy_usage_json(&raw, Utc::now())
+}
+
+/// Non-interactive CLI quota refresh (`<exe> usage --json`) for a specific `agy` account when
+/// it is currently active. Persists atomically only if `account_id` is still active.
+pub(crate) fn probe_agy_cli_usage_for_account(
+    ws: &Workspace,
+    conn: &Connection,
+    peer_id: &str,
+    account_id: &str,
+) -> Result<Option<ParsedUsage>> {
+    let Some(peer_cfg) = ws.config.peers.get(peer_id) else {
+        return Ok(None);
+    };
+    if peer_cfg.cli != "agy" {
+        return Ok(None);
+    }
+    let Some(acc) = peer_cfg.find_account(account_id) else {
+        return Ok(None);
+    };
+    let Some(parsed) = probe_agy_cli_usage_json(peer_cfg, &acc, Duration::from_secs(15)) else {
+        return Ok(None);
+    };
+    let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+    if crate::accounts::active_account_id(&tx, peer_id)? != account_id {
+        return Ok(None);
+    }
+    record_usage_snapshot_at(&tx, peer_id, account_id, &parsed, now_iso())?;
+    let _ = log_event(
+        &tx,
+        "usage.probe",
+        peer_id,
+        &format!(
+            "Usage CLI probe {}[{}]: weekly={} 5h={}",
+            peer_id,
+            account_id,
+            fmt_opt_pct(parsed.weekly_remaining_pct),
+            fmt_opt_pct(parsed.five_hour_remaining_pct),
+        ),
+        Some(&serde_json::json!({
+            "peer_id": peer_id,
+            "account_id": account_id,
+            "weekly_remaining_pct": parsed.weekly_remaining_pct,
+            "five_hour_remaining_pct": parsed.five_hour_remaining_pct,
+            "weekly_resets_at": parsed.weekly_resets_at,
+            "source": "agy_usage_json",
+        })),
+    );
+    tx.commit()?;
+    let _ = set_meta(conn, &agy_check_key(peer_id), &now_iso());
+    let _ = clear_pending_usage_refresh(conn, peer_id);
+    Ok(Some(parsed))
+}
+
+/// Out-of-band CLI quota refresh for an active `agy` peer that is currently busy (so tmux `/usage`
+/// cannot type into its terminal). Zero keystrokes, zero interruption, respects `AGY_CHECK_SECS`.
+pub fn probe_agy_active_cli_usage(
+    ws: &Workspace,
+    conn: &Connection,
+    peer_id: &str,
+) -> Result<Option<ParsedUsage>> {
+    let Some(peer_cfg) = ws.config.peers.get(peer_id) else {
+        return Ok(None);
+    };
+    if peer_cfg.cli != "agy" {
+        return Ok(None);
+    }
+    let pending = meta_time_within(conn, &pending_refresh_key(peer_id), PENDING_REFRESH_TTL_SECS);
+    if !pending && meta_time_within(conn, &agy_check_key(peer_id), AGY_CHECK_SECS) {
+        return Ok(None);
+    }
+    let account_id = crate::accounts::active_account_id(conn, peer_id)?;
+    probe_agy_cli_usage_for_account(ws, conn, peer_id, &account_id)
+}
+
 /// Parse Google Antigravity `agy /usage` output.
 /// Reports REMAINING percentages for GEMINI MODELS and CLAUDE AND GPT MODELS.
 pub fn parse_agy_usage(raw: &str, now: DateTime<Utc>) -> Option<ParsedUsage> {
@@ -1036,7 +1300,7 @@ fn saved_paid(conn: &Connection, peer_id: &str, account_id: &str) -> Option<Paid
     (amounts && saved.observed_at().is_some()).then_some(saved)
 }
 
-fn account_label_matches_account_id(label: &str, account_id: &str) -> bool {
+pub(crate) fn account_label_matches_account_id(label: &str, account_id: &str) -> bool {
     let label = label.trim();
     if label.eq_ignore_ascii_case(account_id) {
         return true;
@@ -2528,25 +2792,34 @@ fn standby_account_due(
     if meta_time_within_at(conn, &standby_attempt_key(peer_id, account_id), retry_backoff, now) {
         return false;
     }
-    let row: Option<(Option<f64>, Option<String>, Option<String>)> = conn
+    #[allow(clippy::type_complexity)]
+    let row: Option<(Option<f64>, Option<String>, Option<f64>, Option<String>, Option<String>)> = conn
         .query_row(
-            "SELECT weekly_remaining_pct, weekly_resets_at, last_checked_at
+            "SELECT weekly_remaining_pct, weekly_resets_at, five_hour_remaining_pct, five_hour_resets_at, last_checked_at
              FROM accounts WHERE peer_id = ?1 AND account_id = ?2",
             params![peer_id, account_id],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
         )
         .optional()
         .ok()
         .flatten();
-    let Some((weekly_val, weekly_resets_at, last_checked_at)) = row else {
+    let Some((weekly_val, weekly_resets_at, five_hour_val, five_hour_resets_at, last_checked_at)) = row else {
         return true;
     };
-    // If the standby account's reset window already passed, probe promptly so its fresh
-    // quota and new reset timestamp enter the multi-account pacing pool immediately.
+    // If the standby account's weekly reset window already passed — or its depleted 5h window
+    // rolled over — probe promptly so its fresh quota enters the multi-account pacing pool immediately.
     if weekly_resets_at
         .as_deref()
         .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
         .is_some_and(|dt| dt.with_timezone(&Utc) <= now)
+    {
+        return true;
+    }
+    if five_hour_val.is_some_and(|h| h < 95.0)
+        && five_hour_resets_at
+            .as_deref()
+            .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+            .is_some_and(|dt| dt.with_timezone(&Utc) <= now)
     {
         return true;
     }
@@ -2610,7 +2883,12 @@ fn build_standby_shell_cmd(
         ));
     }
 
-    let argv: Vec<&str> = match peer_cfg.cli.as_str() {
+    let exe = acc
+        .executable
+        .as_deref()
+        .or(peer_cfg.executable.as_deref())
+        .unwrap_or(peer_cfg.cli.as_str());
+    let mut argv: Vec<String> = match peer_cfg.cli.as_str() {
         "claude" => {
             std::fs::create_dir_all(claude_cfg_dir)?;
             let seed = serde_json::json!({
@@ -2638,24 +2916,25 @@ fn build_standby_shell_cmd(
                 tmux::shell_quote(&claude_cfg_dir.display().to_string()),
                 tmux::shell_quote(&creds_dir.display().to_string()),
             ));
-            vec!["claude", "--dangerously-skip-permissions"]
+            vec![exe.to_string(), "--dangerously-skip-permissions".to_string()]
         }
         "agy" => {
             if peer_cfg.yolo {
-                vec!["agy", "--dangerously-skip-permissions"]
+                vec![exe.to_string(), "--dangerously-skip-permissions".to_string()]
             } else {
-                vec!["agy"]
+                vec![exe.to_string()]
             }
         }
         "codex" => {
             if peer_cfg.yolo {
-                vec!["codex", "--dangerously-skip-permissions"]
+                vec![exe.to_string(), "--dangerously-skip-permissions".to_string()]
             } else {
-                vec!["codex"]
+                vec![exe.to_string()]
             }
         }
         other => anyhow::bail!("standby probe unsupported for cli '{other}'"),
     };
+    argv.extend(acc.extra_args.clone());
 
     let cmd_str = argv
         .iter()
@@ -2809,6 +3088,36 @@ pub fn probe_standby_account(
 
     let _ = set_meta(conn, &standby_attempt_key(peer_id, account_id), &now_iso());
 
+    // Fast, exact non-interactive CLI path for Antigravity (`agy usage --json` / `agy2 usage --json`):
+    // avoids scratch tmux, autocomplete/onboarding modals, and creating temporary conversations.
+    if peer_cfg.cli == "agy" {
+        if let Some(mut parsed) = probe_agy_cli_usage_json(peer_cfg, acc, Duration::from_secs(15)) {
+            let now = Utc::now();
+            tag_standby_source(&mut parsed, now);
+            record_usage_snapshot_at(conn, peer_id, account_id, &parsed, now_iso())?;
+            set_meta(conn, &standby_probe_key(peer_id, account_id), &now_iso())?;
+            let msg = format!(
+                "Standby probe (usage --json) for {peer_id}[{account_id}]: weekly={} 5h={} resets={} paid={}",
+                fmt_opt_pct(parsed.weekly_remaining_pct),
+                fmt_opt_pct(parsed.five_hour_remaining_pct),
+                parsed.weekly_resets_at.as_deref().unwrap_or("-"),
+                parsed.paid.is_some(),
+            );
+            let _ = log_event(conn, "usage.standby_probe", peer_id, &msg, None);
+            return Ok(StandbyProbeOutcome {
+                peer_id: peer_id.to_string(),
+                account_id: account_id.to_string(),
+                probed: true,
+                skipped: false,
+                weekly_remaining_pct: parsed.weekly_remaining_pct,
+                five_hour_remaining_pct: parsed.five_hour_remaining_pct,
+                weekly_resets_at: parsed.weekly_resets_at,
+                paid_captured: parsed.paid.is_some(),
+                note: "ok (usage --json)".to_string(),
+            });
+        }
+    }
+
     let tmp_dir = std::env::temp_dir().join(format!(
         "peerswarm-standby-{}-{}-{}",
         peer_id,
@@ -2919,6 +3228,15 @@ pub fn probe_standby_account(
     let _ = run_standby_tmux(&socket, &["send-keys", "-t", &standby_pane, "-l", usage_cmd])?;
     thread::sleep(Duration::from_millis(250));
     let _ = run_standby_tmux(&socket, &["send-keys", "-t", &standby_pane, "Enter"])?;
+    if peer_cfg.cli == "agy" {
+        thread::sleep(Duration::from_millis(350));
+        if let Ok(cap) = run_standby_tmux(&socket, &["capture-pane", "-p", "-t", &standby_pane]) {
+            let scr = String::from_utf8_lossy(&cap.stdout);
+            if agy_usage_screen(&scr).is_none() {
+                let _ = run_standby_tmux(&socket, &["send-keys", "-t", &standby_pane, "Enter"]);
+            }
+        }
+    }
 
     // 3. Poll for parsed reading (max 12s).
     let read_start = std::time::Instant::now();
@@ -3157,9 +3475,14 @@ pub fn sync_token_usage(ws: &Workspace, conn: &Connection) -> Result<TokenSyncSt
                 }
             }
             "agy" => {
-                // Keep `peers.session_id` aligned with agy's live `--continue` root conversation
-                // (from `~/.gemini/antigravity-cli/cache/last_conversations.json`) when stale.
-                if let Some(live_sid) = resolve_agy_live_root_session_id(&home, ws, peer_id) {
+                let eff_accounts = peer_cfg.effective_accounts();
+                let active_acc_cfg = eff_accounts.iter().find(|a| a.id == account_id);
+                let active_profile_dir = agy_profile_dir_for_account(&home, active_acc_cfg);
+                // Keep `peers.session_id` aligned with the active profile's live `--continue`
+                // root conversation (from `<profile_dir>/cache/last_conversations.json`).
+                if let Some(live_sid) =
+                    resolve_agy_live_root_session_id_in(&active_profile_dir, ws, peer_id)
+                {
                     if session_id.as_deref() != Some(live_sid.as_str()) {
                         let _ = conn.execute(
                             "UPDATE peers SET session_id = ?1 WHERE id = ?2",
@@ -3167,19 +3490,50 @@ pub fn sync_token_usage(ws: &Workspace, conn: &Connection) -> Result<TokenSyncSt
                         );
                     }
                 }
-                let files = discover_agy_coordinator_jsonl_files(
-                    &home,
-                    ws,
-                    peer_id,
-                    &repo_str,
-                    session_id.as_deref(),
-                );
-                for (path, is_subagent) in files {
-                    stats.files_scanned += 1;
-                    let (n, toks) =
-                        tail_agy_jsonl(conn, peer_id, &account_id, &path, is_subagent, &scrub)?;
-                    stats.deltas_recorded += n;
-                    stats.total_new_tokens += toks;
+                // Group configured accounts by canonical profile directory. Distinct profile
+                // directories (e.g. primary `agy` vs secondary `agy2`) attribute tokens strictly
+                // to their own account_id; shared profile directories attribute to `account_id`.
+                let mut by_profile: Vec<(PathBuf, PathBuf, Vec<String>)> = Vec::new();
+                for acc in &eff_accounts {
+                    let pdir = agy_profile_dir_for_account(&home, Some(acc));
+                    let canon = std::fs::canonicalize(&pdir).unwrap_or_else(|_| pdir.clone());
+                    if let Some((_, _, ids)) = by_profile.iter_mut().find(|(_, c, _)| *c == canon) {
+                        ids.push(acc.id.clone());
+                    } else {
+                        by_profile.push((pdir, canon, vec![acc.id.clone()]));
+                    }
+                }
+                for (pdir, _, acc_ids) in by_profile {
+                    let target_acc_id = if acc_ids.len() == 1 {
+                        acc_ids[0].as_str()
+                    } else {
+                        account_id.as_str()
+                    };
+                    let pinned_sid = if target_acc_id == account_id.as_str() {
+                        session_id.as_deref()
+                    } else {
+                        None
+                    };
+                    let files = discover_agy_coordinator_jsonl_files_in(
+                        &pdir,
+                        ws,
+                        peer_id,
+                        &repo_str,
+                        pinned_sid,
+                    );
+                    for (path, is_subagent) in files {
+                        stats.files_scanned += 1;
+                        let (n, toks) = tail_agy_jsonl(
+                            conn,
+                            peer_id,
+                            target_acc_id,
+                            &path,
+                            is_subagent,
+                            &scrub,
+                        )?;
+                        stats.deltas_recorded += n;
+                        stats.total_new_tokens += toks;
+                    }
                 }
             }
             _ => {}
@@ -3411,9 +3765,63 @@ fn codex_file_matches_repo(path: &Path, repo_str: &str) -> bool {
     false
 }
 
+fn expand_path_with_home(raw: &str, home: &Path) -> PathBuf {
+    let home_str = home.display().to_string();
+    if let Some(rest) = raw.strip_prefix("~/") {
+        home.join(rest)
+    } else if raw == "~" {
+        home.to_path_buf()
+    } else {
+        PathBuf::from(raw.replace("$HOME", &home_str).replace("${HOME}", &home_str))
+    }
+}
+
+/// Resolve the Antigravity CLI profile directory (containing `brain/`, `cache/`, and
+/// `conversation_summaries.db`) for a specific account configuration.
+pub(crate) fn agy_profile_dir_for_account(
+    home: &Path,
+    acc: Option<&crate::config::AccountConfig>,
+) -> PathBuf {
+    if let Some(acc) = acc {
+        if let Some(ref pdir) = acc.profile_dir {
+            let trimmed = pdir.trim();
+            if !trimmed.is_empty() {
+                return expand_path_with_home(trimmed, home);
+            }
+        }
+        if let Some(acc_home) = acc.env.get("HOME") {
+            let trimmed = acc_home.trim();
+            if !trimmed.is_empty() {
+                return expand_path_with_home(trimmed, home)
+                    .join(".gemini")
+                    .join("antigravity-cli");
+            }
+        }
+    }
+    home.join(".gemini").join("antigravity-cli")
+}
+
+/// Returns true when two `agy` account configurations resolve to distinct Antigravity profile
+/// directories (e.g. primary `agy` vs secondary `agy2` with separate conversation databases).
+pub(crate) fn accounts_use_separate_agy_profiles(
+    home: &Path,
+    a: Option<&crate::config::AccountConfig>,
+    b: Option<&crate::config::AccountConfig>,
+) -> bool {
+    let pa = agy_profile_dir_for_account(home, a);
+    let pb = agy_profile_dir_for_account(home, b);
+    let ca = std::fs::canonicalize(&pa).unwrap_or(pa);
+    let cb = std::fs::canonicalize(&pb).unwrap_or(pb);
+    ca != cb
+}
+
+#[cfg(test)]
 fn agy_transcript_path(home: &Path, conv_id: &str) -> PathBuf {
-    home.join(".gemini")
-        .join("antigravity-cli")
+    agy_transcript_path_in(&home.join(".gemini").join("antigravity-cli"), conv_id)
+}
+
+fn agy_transcript_path_in(profile_dir: &Path, conv_id: &str) -> PathBuf {
+    profile_dir
         .join("brain")
         .join(conv_id)
         .join(".system_generated")
@@ -3422,8 +3830,12 @@ fn agy_transcript_path(home: &Path, conv_id: &str) -> PathBuf {
 }
 
 /// Look up agy's live `--continue` root conversation ID for `ws.peers_dir/<peer_id>/main`
-/// from `~/.gemini/antigravity-cli/cache/last_conversations.json` (only if its transcript exists).
-fn resolve_agy_live_root_session_id(home: &Path, ws: &Workspace, peer_id: &str) -> Option<String> {
+/// from `<profile_dir>/cache/last_conversations.json` (only if its transcript exists).
+pub(crate) fn resolve_agy_live_root_session_id_in(
+    profile_dir: &Path,
+    ws: &Workspace,
+    peer_id: &str,
+) -> Option<String> {
     let peer_main = ws.peers_dir.join(peer_id).join("main");
     let mut keys = vec![peer_main.display().to_string()];
     if let Ok(canon) = std::fs::canonicalize(&peer_main) {
@@ -3432,16 +3844,12 @@ fn resolve_agy_live_root_session_id(home: &Path, ws: &Workspace, peer_id: &str) 
             keys.push(s);
         }
     }
-    let last_conv_path = home
-        .join(".gemini")
-        .join("antigravity-cli")
-        .join("cache")
-        .join("last_conversations.json");
+    let last_conv_path = profile_dir.join("cache").join("last_conversations.json");
     if let Ok(raw) = std::fs::read_to_string(&last_conv_path) {
         if let Ok(serde_json::Value::Object(map)) = serde_json::from_str(&raw) {
             for k in &keys {
                 if let Some(sid) = map.get(k).and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty()) {
-                    if agy_transcript_path(home, sid).is_file() {
+                    if agy_transcript_path_in(profile_dir, sid).is_file() {
                         return Some(sid.to_string());
                     }
                 }
@@ -3452,14 +3860,11 @@ fn resolve_agy_live_root_session_id(home: &Path, ws: &Workspace, peer_id: &str) 
 }
 
 /// Best-effort read-only lookup of agy conversation parent links and nesting depth from
-/// `~/.gemini/antigravity-cli/conversation_summaries.db`. Returns `None` if the DB is absent.
-fn load_agy_conversation_graph(
-    home: &Path,
+/// `<profile_dir>/conversation_summaries.db`. Returns `None` if the DB is absent.
+fn load_agy_conversation_graph_in(
+    profile_dir: &Path,
 ) -> Option<std::collections::HashMap<String, (String, i64, String)>> {
-    let db_path = home
-        .join(".gemini")
-        .join("antigravity-cli")
-        .join("conversation_summaries.db");
+    let db_path = profile_dir.join("conversation_summaries.db");
     if !db_path.is_file() {
         return None;
     }
@@ -3513,21 +3918,21 @@ fn agy_is_descendant_of(
     false
 }
 
-/// Coordinator-scoped agy JSONL discovery: resolves the live root coordinator session from
-/// `last_conversations.json` (falling back to a valid `session_id` or `conversation_summaries.db`),
-/// marks it `is_subagent = false` (`"main"`), marks its descendants `is_subagent = true`, and
-/// prevents unrelated personal root `agy` sessions from leaking into the coordinator stream.
-pub(crate) fn discover_agy_coordinator_jsonl_files(
-    home: &Path,
+/// Coordinator-scoped agy JSONL discovery inside one Antigravity profile directory: resolves the
+/// live root coordinator session from `last_conversations.json` (falling back to a valid
+/// `session_id` or `conversation_summaries.db`), marks it `is_subagent = false` (`"main"`), marks
+/// its descendants `is_subagent = true`, and prevents unrelated personal root sessions from leaking.
+pub(crate) fn discover_agy_coordinator_jsonl_files_in(
+    profile_dir: &Path,
     ws: &Workspace,
     peer_id: &str,
     repo_str: &str,
     session_id: Option<&str>,
 ) -> Vec<(PathBuf, bool)> {
-    let graph = load_agy_conversation_graph(home);
-    let live_root = resolve_agy_live_root_session_id(home, ws, peer_id);
+    let graph = load_agy_conversation_graph_in(profile_dir);
+    let live_root = resolve_agy_live_root_session_id_in(profile_dir, ws, peer_id);
     let pinned_valid = session_id
-        .filter(|s| agy_transcript_path(home, s).is_file())
+        .filter(|s| agy_transcript_path_in(profile_dir, s).is_file())
         .map(str::to_string);
     let peer_dir_str = ws.peers_dir.join(peer_id).display().to_string();
     let graph_root = graph.as_ref().and_then(|g| {
@@ -3536,10 +3941,10 @@ pub(crate) fn discover_agy_coordinator_jsonl_files(
                 *depth == 0
                     && parent.is_empty()
                     && (uris.contains(&peer_dir_str) || uris.contains(&format!("peers/{peer_id}")))
-                    && agy_transcript_path(home, cid).is_file()
+                    && agy_transcript_path_in(profile_dir, cid).is_file()
             })
             .max_by_key(|(cid, _)| {
-                std::fs::metadata(agy_transcript_path(home, cid))
+                std::fs::metadata(agy_transcript_path_in(profile_dir, cid))
                     .and_then(|m| m.modified())
                     .ok()
             })
@@ -3550,7 +3955,53 @@ pub(crate) fn discover_agy_coordinator_jsonl_files(
         .or(graph_root)
         .or_else(|| session_id.map(str::to_string));
 
-    discover_agy_jsonl_files_inner(home, repo_str, effective_main.as_deref(), graph.as_ref())
+    discover_agy_jsonl_files_in(profile_dir, repo_str, effective_main.as_deref(), graph.as_ref())
+}
+
+/// Coordinator-scoped agy JSONL discovery across all configured account profile directories for
+/// `peer_id` (deduplicated by canonical path), so multi-account `agy`/`agy2` sessions all surface
+/// in the Session Reader.
+pub(crate) fn discover_all_agy_coordinator_jsonl_files(
+    home: &Path,
+    ws: &Workspace,
+    peer_id: &str,
+    peer_cfg: &crate::config::PeerConfig,
+    repo_str: &str,
+    session_id: Option<&str>,
+) -> Vec<(PathBuf, bool)> {
+    let mut seen_profiles: Vec<PathBuf> = Vec::new();
+    let mut seen_files: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
+    let mut out: Vec<(PathBuf, bool)> = Vec::new();
+    for acc in peer_cfg.effective_accounts() {
+        let pdir = agy_profile_dir_for_account(home, Some(&acc));
+        let canon_dir = std::fs::canonicalize(&pdir).unwrap_or_else(|_| pdir.clone());
+        if seen_profiles.contains(&canon_dir) {
+            continue;
+        }
+        seen_profiles.push(canon_dir);
+        for (path, is_sub) in
+            discover_agy_coordinator_jsonl_files_in(&pdir, ws, peer_id, repo_str, session_id)
+        {
+            let canon_file = std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+            if seen_files.insert(canon_file) {
+                out.push((path, is_sub));
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
+#[cfg(test)]
+pub(crate) fn discover_agy_coordinator_jsonl_files(
+    home: &Path,
+    ws: &Workspace,
+    peer_id: &str,
+    repo_str: &str,
+    session_id: Option<&str>,
+) -> Vec<(PathBuf, bool)> {
+    let profile_dir = home.join(".gemini").join("antigravity-cli");
+    discover_agy_coordinator_jsonl_files_in(&profile_dir, ws, peer_id, repo_str, session_id)
 }
 
 #[cfg(test)]
@@ -3560,16 +4011,17 @@ pub(crate) fn discover_agy_jsonl_files(
     repo_str: &str,
     session_id: Option<&str>,
 ) -> Vec<(PathBuf, bool)> {
-    discover_agy_jsonl_files_inner(home, repo_str, session_id, None)
+    let profile_dir = home.join(".gemini").join("antigravity-cli");
+    discover_agy_jsonl_files_in(&profile_dir, repo_str, session_id, None)
 }
 
-fn discover_agy_jsonl_files_inner(
-    home: &Path,
+fn discover_agy_jsonl_files_in(
+    profile_dir: &Path,
     repo_str: &str,
     session_id: Option<&str>,
     graph: Option<&std::collections::HashMap<String, (String, i64, String)>>,
 ) -> Vec<(PathBuf, bool)> {
-    let brain_root = home.join(".gemini").join("antigravity-cli").join("brain");
+    let brain_root = profile_dir.join("brain");
     if !brain_root.is_dir() {
         return Vec::new();
     }
@@ -5409,6 +5861,7 @@ pub fn compute_budget_report(ws: &Workspace, conn: &Connection) -> Result<Budget
         let mut peer_usd_24h = 0.0f64;
         let mut peer_usd_7d = 0.0f64;
         let mut active_empirical_meta: Option<EmpiricalRate> = None;
+        let mut sibling_empirical_meta: Option<(f64, EmpiricalRate)> = None;
         let default_model = Some(peer_cfg.model.as_str());
 
         for (acc, [weekly_at, five_hour_at, credits_at]) in accounts.iter().zip(times) {
@@ -5454,6 +5907,13 @@ pub fn compute_budget_report(ws: &Workspace, conn: &Connection) -> Result<Budget
             let emp_meta = estimate_empirical_rate(conn, peer_id, &acc.account_id, default_model, now)?;
             if acc.is_active {
                 active_empirical_meta = emp_meta.clone();
+            } else if let Some(ref em) = emp_meta {
+                let replace = sibling_empirical_meta
+                    .as_ref()
+                    .is_none_or(|(_, cur)| em.net_pct_drop > cur.net_pct_drop);
+                if replace {
+                    sibling_empirical_meta = Some((acc.plan_usd, em.clone()));
+                }
             }
             let empirical = emp_meta.as_ref().map(|e| e.tokens_per_pct);
             let empirical_usd = emp_meta
@@ -5523,7 +5983,26 @@ pub fn compute_budget_report(ws: &Workspace, conn: &Connection) -> Result<Budget
         total_monthly_usd += peer_plan_usd;
 
         // Unified multi-account staggered-reset pacing & confidence-scaled throttling.
+        // If a freshly switched active account has no drop history yet (e.g. secondary at 100%),
+        // borrow the sibling account's empirical $/1% & tokens/1% scaled by plan ratio so pool
+        // burn projections stay calibrated continuously across switches.
         let active_acc = accounts.iter().find(|a| a.is_active);
+        if active_empirical_meta.is_none() {
+            if let Some((sib_plan, sib_emp)) = sibling_empirical_meta {
+                let active_plan = active_acc.map(|a| a.plan_usd).unwrap_or(0.0);
+                let scale = if active_plan > 0.0 && sib_plan > 0.0 {
+                    active_plan / sib_plan
+                } else {
+                    1.0
+                };
+                active_empirical_meta = Some(EmpiricalRate {
+                    tokens_per_pct: sib_emp.tokens_per_pct * scale,
+                    usd_per_pct: sib_emp.usd_per_pct * scale,
+                    net_pct_drop: sib_emp.net_pct_drop,
+                    sample_hours: sib_emp.sample_hours,
+                });
+            }
+        }
         let active_eff_rem = active_acc.and_then(|a| effective_remaining(a, now));
         let active_exhausted = active_acc
             .map(|a| (a.exhausted && !account_past_reset(a, now)) || active_eff_rem.map(|r| r <= 0.5).unwrap_or(false))
@@ -11291,5 +11770,160 @@ esc to cancel           Gemini 4 Neon · high · 1 subagent(s) · AI Credits: 12
         assert_eq!(son.cache_read_tokens, 20000);
         assert!(son.cache_hit_pct.unwrap() > 90.0);
         assert_eq!(rep.openrouter_usage.hourly.len(), 1);
+    }
+
+    #[test]
+    fn parse_agy_usage_json_extracts_exact_fractions_resets_and_ignores_epoch_zero() {
+        let now = Utc.with_ymd_and_hms(2026, 12, 3, 3, 26, 0).unwrap();
+        let raw = "\r⠋ Fetching usage...\r{\"conversation_id\":\"\",\"status\":\"SUCCESS\",\"command\":{\"name\":\"usage\",\"data\":{\"groups\":[{\"name\":\"Gemini Models\",\"buckets\":[{\"id\":\"gemini-weekly\",\"window\":\"weekly\",\"remaining_fraction\":0.5547010898590088,\"reset_time\":\"2026-12-08T06:06:31Z\"},{\"id\":\"gemini-5h\",\"window\":\"5h\",\"remaining_fraction\":0.9739202260971069,\"reset_time\":\"2026-12-03T08:06:31Z\"}]},{\"name\":\"Claude and GPT models\",\"buckets\":[{\"id\":\"3p-weekly\",\"window\":\"weekly\",\"remaining_fraction\":1,\"reset_time\":\"1970-01-01T00:00:00Z\"}]}]}}}";
+        let parsed = parse_agy_usage_json(raw, now).unwrap();
+        assert_eq!(parsed.weekly_remaining_pct, Some(55.47));
+        assert_eq!(parsed.five_hour_remaining_pct, Some(97.39));
+        assert_eq!(parsed.weekly_resets_at.as_deref(), Some("2026-12-08T06:06:31Z"));
+        assert_eq!(parsed.five_hour_resets_at.as_deref(), Some("2026-12-03T08:06:31Z"));
+        assert_eq!(parsed.secondary_pool_remaining_pct, Some(100.0));
+        assert!(!parsed.exhausted);
+
+        let exhausted_raw = r#"{"status":"SUCCESS","command":{"name":"usage","data":{"groups":[{"name":"Gemini Models","buckets":[{"id":"gemini-weekly","window":"weekly","remaining_fraction":0.42,"reset_time":"2026-12-08T06:06:31Z"},{"id":"gemini-5h","window":"5h","remaining_fraction":0.0,"reset_time":"2026-12-03T08:06:31Z"}]}]}}}"#;
+        let exh = parse_agy_usage_json(exhausted_raw, now).unwrap();
+        assert_eq!(exh.weekly_remaining_pct, Some(42.0));
+        assert_eq!(exh.five_hour_remaining_pct, Some(0.0));
+        assert!(exh.exhausted);
+    }
+
+    #[test]
+    fn standby_account_due_triggers_on_five_hour_reset_rollover() {
+        let tmp = tempfile::tempdir().unwrap();
+        let toml = "[project]\nname = \"test\"\nstate_dir = \"peerswarm.state\"\nmaster = \"agy\"\n\n[budget]\nstandby_probe_interval_secs = 21600\n\n[peers.agy]\ncli = \"agy\"\nvendor = \"google\"\nmodel = \"gemini-4-neon-high\"\n\n[[peers.agy.accounts]]\nid = \"tpurtell\"\nplan_usd = 200\n\n[[peers.agy.accounts]]\nid = \"birdwhiz\"\nplan_usd = 200\nexecutable = \"agy2\"\n";
+        std::fs::write(tmp.path().join("peerswarm.toml"), toml).unwrap();
+        let ws = crate::config::Workspace::load_from_root(tmp.path().to_path_buf()).unwrap();
+        std::fs::create_dir_all(&ws.work_dir).unwrap();
+        let conn = crate::db::open_workspace_db(&ws).unwrap();
+
+        let now = Utc.with_ymd_and_hms(2026, 12, 3, 12, 0, 0).unwrap();
+        let weekly_future = (now + ChronoDuration::days(4)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let five_h_future = (now + ChronoDuration::hours(2)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let five_h_past = (now - ChronoDuration::minutes(5)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let recent_probe = (now - ChronoDuration::hours(1)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+
+        // birdwhiz is standby, probed 1h ago (< 6h interval) with 5h=0% resetting in 2h -> NOT due yet
+        set_meta(&conn, &standby_probe_key("agy", "birdwhiz"), &recent_probe).unwrap();
+        conn.execute(
+            "UPDATE accounts SET weekly_remaining_pct = 60.0, weekly_resets_at = ?1, five_hour_remaining_pct = 0.0, five_hour_resets_at = ?2, last_checked_at = ?3 WHERE peer_id = 'agy' AND account_id = 'birdwhiz'",
+            params![weekly_future, five_h_future, recent_probe],
+        )
+        .unwrap();
+        assert!(!standby_account_due(&ws, &conn, "agy", "birdwhiz", now));
+
+        // Once 5h reset passes -> IMMEDIATELY due so standby rejoins ready pool!
+        conn.execute(
+            "UPDATE accounts SET five_hour_resets_at = ?1 WHERE peer_id = 'agy' AND account_id = 'birdwhiz'",
+            params![five_h_past],
+        )
+        .unwrap();
+        assert!(standby_account_due(&ws, &conn, "agy", "birdwhiz", now));
+    }
+
+    #[test]
+    fn agy_multi_account_profile_dirs_and_sibling_empirical_calibration() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let prof1 = home.join(".gemini").join("antigravity-cli");
+        let prof2 = home.join(".gemini").join("antigravity-cli-birdwhiz");
+        let toml = format!(
+            "[project]\nname = \"test\"\nstate_dir = \"peerswarm.state\"\nmaster = \"agy\"\n\n[peers.agy]\ncli = \"agy\"\nvendor = \"google\"\nmodel = \"gemini-4-neon-high\"\n\n[[peers.agy.accounts]]\nid = \"tpurtell\"\nplan_usd = 200\nexecutable = \"agy\"\nprofile_dir = \"~/.gemini/antigravity-cli\"\n\n[[peers.agy.accounts]]\nid = \"birdwhiz\"\nplan_usd = 200\nexecutable = \"agy2\"\nprofile_dir = \"~/.gemini/antigravity-cli-birdwhiz\"\n"
+        );
+        std::fs::write(tmp.path().join("peerswarm.toml"), toml).unwrap();
+        let ws = crate::config::Workspace::load_from_root(tmp.path().to_path_buf()).unwrap();
+        std::fs::create_dir_all(&ws.work_dir).unwrap();
+        let peer_main = ws.peers_dir.join("agy").join("main");
+        std::fs::create_dir_all(&peer_main).unwrap();
+
+        let peer_cfg = &ws.config.peers["agy"];
+        let acc1 = peer_cfg.find_account("tpurtell").unwrap();
+        let acc2 = peer_cfg.find_account("birdwhiz").unwrap();
+        assert_eq!(agy_profile_dir_for_account(&home, Some(&acc1)), prof1);
+        assert_eq!(agy_profile_dir_for_account(&home, Some(&acc2)), prof2);
+        assert!(accounts_use_separate_agy_profiles(&home, Some(&acc1), Some(&acc2)));
+
+        // Seed distinct transcripts in both profile dirs and verify discover_all finds both
+        let t1 = agy_transcript_path_in(&prof1, "conv-primary");
+        let t2 = agy_transcript_path_in(&prof2, "conv-secondary");
+        std::fs::create_dir_all(t1.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(t2.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(prof1.join("cache")).unwrap();
+        std::fs::create_dir_all(prof2.join("cache")).unwrap();
+        std::fs::write(&t1, format!("{{\"cwd\":\"{}\"}}\n", ws.repo_root.display())).unwrap();
+        std::fs::write(&t2, format!("{{\"cwd\":\"{}\"}}\n", ws.repo_root.display())).unwrap();
+        std::fs::write(
+            prof1.join("cache").join("last_conversations.json"),
+            serde_json::json!({ peer_main.display().to_string(): "conv-primary" }).to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            prof2.join("cache").join("last_conversations.json"),
+            serde_json::json!({ peer_main.display().to_string(): "conv-secondary" }).to_string(),
+        )
+        .unwrap();
+        let all = discover_all_agy_coordinator_jsonl_files(
+            &home,
+            &ws,
+            "agy",
+            peer_cfg,
+            &ws.repo_root.display().to_string(),
+            None,
+        );
+        assert_eq!(all.len(), 2, "expected transcripts from both agy and agy2 profiles: {all:?}");
+
+        // Verify sibling empirical $/1% fallback when freshly switched to 100% birdwhiz
+        let conn = crate::db::open_workspace_db(&ws).unwrap();
+        let now = Utc::now();
+        let t_a = (now - ChronoDuration::hours(6)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let t_b = (now - ChronoDuration::hours(1)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let reset_a = (now + ChronoDuration::days(3)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let reset_b = (now + ChronoDuration::days(6)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+
+        // tpurtell burned 10% (100 -> 90%) with $180 API-equiv spend ($18/1%)
+        conn.execute(
+            "INSERT INTO usage_snapshots (peer_id, account_id, weekly_remaining_pct, weekly_resets_at, source, created_at)
+             VALUES ('agy', 'tpurtell', 100.0, ?1, 'usage_cmd', ?2),
+                    ('agy', 'tpurtell', 90.0, ?1, 'usage_cmd', ?3)",
+            params![reset_a, t_a, t_b],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO token_deltas (peer_id, account_id, model, input_tokens, cache_read_tokens, cache_write_tokens, output_tokens, is_subagent, created_at)
+             VALUES ('agy', 'tpurtell', 'gemini-4-neon-high', 10000000, 0, 0, 10000000, 0, ?1)",
+            params![t_b],
+        )
+        .unwrap();
+        // Switch active to fresh birdwhiz (100%, 0 drop history yet)
+        conn.execute(
+            "UPDATE accounts SET is_active = CASE WHEN account_id = 'birdwhiz' THEN 1 ELSE 0 END",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE accounts SET weekly_remaining_pct = 90.0, weekly_resets_at = ?1, last_checked_at = ?2 WHERE peer_id = 'agy' AND account_id = 'tpurtell'",
+            params![reset_a, t_b],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE accounts SET weekly_remaining_pct = 100.0, weekly_resets_at = ?1, last_checked_at = ?2 WHERE peer_id = 'agy' AND account_id = 'birdwhiz'",
+            params![reset_b, t_b],
+        )
+        .unwrap();
+
+        let rep = compute_budget_report(&ws, &conn).unwrap();
+        let agy = rep.peers.iter().find(|p| p.peer_id == "agy").unwrap();
+        assert_eq!(agy.total_plan_usd, 400.0);
+        assert_eq!(agy.standby_accounts_ready, 1);
+        assert_eq!(agy.aggregate_remaining_pct, Some(95.0));
+        let pacing = agy.pacing.as_ref().unwrap();
+        assert!(
+            pacing.target_usd_per_hr.is_some() && pacing.actual_rate_pct_per_hr.is_some(),
+            "freshly switched active account must borrow sibling empirical $/1% calibration: {:?}",
+            pacing
+        );
     }
 }
