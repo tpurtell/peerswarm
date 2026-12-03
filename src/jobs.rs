@@ -4373,6 +4373,115 @@ fn local_launch_in_flight(job: &JobRecord) -> bool {
         && verified_live_pid(job.launcher_pid, job.launcher_pid_start_ticks).is_some()
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RemoteDirectProbeOutcome {
+    Finalized,
+    StillActive,
+    Unknown,
+}
+
+fn probe_remote_direct_job(
+    ws: &Workspace,
+    conn: &Connection,
+    job: &JobRecord,
+    deadline: Instant,
+) -> Result<RemoteDirectProbeOutcome> {
+    if Instant::now() >= deadline {
+        return Ok(RemoteDirectProbeOutcome::Unknown);
+    }
+    match query_remote_unit_authoritative(&job.host, &job.unit_name, deadline) {
+        RemoteUnitCheck::ConfirmedEnded { active_state } => {
+            let remote_exit = job.exit_file.split_once(':').map(|(_, p)| p).unwrap_or("");
+            let exit_dl = deadline.min(Instant::now() + Duration::from_secs(5));
+            // Never treat missing/unreadable remote exit evidence as exit=0 success!
+            let code = read_remote_exit_code(&job.host, remote_exit, exit_dl)
+                .map(|c| c as i64)
+                .unwrap_or(if active_state == "failed" { 1 } else { 137 });
+            let _ = mark_job_finished(ws, conn, job.id, code);
+            Ok(RemoteDirectProbeOutcome::Finalized)
+        }
+        RemoteUnitCheck::StillActive { .. } => {
+            let _ = conn.execute(
+                "UPDATE jobs SET last_checked_at = ?1 WHERE id = ?2",
+                params![now_iso(), job.id],
+            );
+            Ok(RemoteDirectProbeOutcome::StillActive)
+        }
+        RemoteUnitCheck::Unknown { .. } => Ok(RemoteDirectProbeOutcome::Unknown),
+    }
+}
+
+/// Automatically reconcile unlocked/legacy `remote_direct` jobs whose remote systemd unit has
+/// already ended, strictly bounded by `budget` for periodic collectors.
+///
+/// Only probes jobs whose `status == "running"` (never `"staging"` / `"dispatching"`) and whose
+/// `last_checked_at` (or `started_at`) is at least `min_probe_interval` old, oldest-checked first,
+/// tracking unreachable hosts per tick so one dead host never starves healthy remote hosts.
+pub fn reconcile_remote_direct_jobs(
+    ws: &Workspace,
+    conn: &Connection,
+    budget: Duration,
+    min_probe_interval: Duration,
+) -> Result<usize> {
+    let overall_deadline = Instant::now() + budget;
+    let now_utc = Utc::now();
+    let min_age_secs = min_probe_interval.as_secs() as i64;
+    let mut candidates: Vec<(String, JobRecord)> = list_jobs_raw(conn, false, None, None)?
+        .into_iter()
+        .filter(|job| effective_exec_mode(job) == "remote_direct" && job.status == "running")
+        .filter_map(|job| {
+            let check_ts = job
+                .last_checked_at
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or(job.started_at.as_str())
+                .to_string();
+            let due = if min_age_secs <= 0 {
+                true
+            } else {
+                DateTime::parse_from_rfc3339(&check_ts)
+                    .ok()
+                    .map(|dt| (now_utc - dt.with_timezone(&Utc)).num_seconds() >= min_age_secs)
+                    .unwrap_or(true)
+            };
+            due.then_some((check_ts, job))
+        })
+        .collect();
+    if candidates.is_empty() {
+        return Ok(0);
+    }
+
+    // Oldest-checked first (`(last_checked_at, id) ASC`), so healthy active jobs naturally rotate
+    // to the back once their `last_checked_at` refreshes.
+    candidates.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.id.cmp(&b.1.id)));
+
+    let mut failed_hosts: HashSet<String> = HashSet::new();
+    let mut reconciled = 0usize;
+
+    for (_, job) in &candidates {
+        let now = Instant::now();
+        let rem_total = overall_deadline.saturating_duration_since(now);
+        if rem_total < Duration::from_millis(250) {
+            break;
+        }
+        if failed_hosts.contains(&job.host) {
+            continue;
+        }
+        // Give each SSH check a realistic up-to-2s slice rather than dividing by backlog size.
+        let job_deadline = now + Duration::from_secs(2).min(rem_total);
+        match probe_remote_direct_job(ws, conn, job, job_deadline)? {
+            RemoteDirectProbeOutcome::Finalized => {
+                reconciled += 1;
+            }
+            RemoteDirectProbeOutcome::StillActive => {}
+            RemoteDirectProbeOutcome::Unknown => {
+                failed_hosts.insert(job.host.clone());
+            }
+        }
+    }
+    Ok(reconciled)
+}
+
 fn check_local_supervisor_state(
     job: &JobRecord,
     deadline: Option<Instant>,
@@ -4702,26 +4811,7 @@ pub fn refresh_single_job(
                 return Ok(false);
             }
             let dl = deadline.unwrap_or_else(|| Instant::now() + Duration::from_secs(10));
-            match query_remote_unit_authoritative(&job.host, &job.unit_name, dl) {
-                RemoteUnitCheck::ConfirmedEnded { active_state } => {
-                    let remote_exit = job.exit_file.split_once(':').map(|(_, p)| p).unwrap_or("");
-                    let exit_dl = dl.min(Instant::now() + Duration::from_secs(5));
-                    // Never treat missing/unreadable remote exit evidence as exit=0 success!
-                    let code = read_remote_exit_code(&job.host, remote_exit, exit_dl)
-                        .map(|c| c as i64)
-                        .unwrap_or(if active_state == "failed" { 1 } else { 137 });
-                    let _ = mark_job_finished(ws, conn, job.id, code);
-                    Ok(true)
-                }
-                RemoteUnitCheck::StillActive { .. } => {
-                    let _ = conn.execute(
-                        "UPDATE jobs SET last_checked_at = ?1 WHERE id = ?2",
-                        params![now, job.id],
-                    );
-                    Ok(false)
-                }
-                RemoteUnitCheck::Unknown { .. } => Ok(false),
-            }
+            Ok(probe_remote_direct_job(ws, conn, &job, dl)? == RemoteDirectProbeOutcome::Finalized)
         }
     }
 }
@@ -8307,5 +8397,47 @@ mod tests {
         // A trailing slash doesn't hide the name.
         assert!(is_raw_job_file_rel("data/2026/12/02/job-foo.log/"));
         assert!(!is_raw_job_file_rel("data/2026/12/02/job-audit.md/"));
+    }
+
+    #[test]
+    fn reconcile_remote_direct_jobs_respects_probe_interval_and_ignores_staging_dispatching() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let root = tmp.path().join("repo");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(
+            root.join("peerswarm.toml"),
+            "[project]\nname=\"demo\"\nintegration_branch=\"dev\"\nstate_dir=\"peerswarm.state\"\nmaster=\"agy\"\n[peers.agy]\ncli=\"agy\"\nvendor=\"google\"\nmodel=\"m\"\n",
+        )
+        .unwrap();
+        let ws = Workspace::discover(Some(&root)).unwrap();
+        std::fs::create_dir_all(&ws.work_dir).unwrap();
+        let conn = crate::db::open_workspace_db(&ws).unwrap();
+
+        let now_s = now_iso();
+        let stale_s = (Utc::now() - chrono::Duration::hours(2))
+            .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        // 1. Freshly checked `running` remote_direct job -> skipped (within 30s interval, 0 SSH calls).
+        conn.execute(
+            "INSERT INTO jobs (name, unit_name, host, peer_id, workdir, locks_json, command, log_path, exit_file, status, exec_mode, started_at, last_checked_at)
+             VALUES ('fresh-rd', 'peerswarm-fresh.service', 'nonexistent.invalid', 'agy', '/tmp', '[]', 'echo hi', 'nonexistent.invalid:/tmp/a.log', 'nonexistent.invalid:/tmp/a.exit', 'running', 'remote_direct', ?1, ?1)",
+            params![now_s],
+        ).unwrap();
+        // 2. Old `staging` and `dispatching` remote_direct jobs -> must NEVER be probed/finalized here.
+        for (idx, st) in ["staging", "dispatching"].iter().enumerate() {
+            conn.execute(
+                "INSERT INTO jobs (name, unit_name, host, peer_id, workdir, locks_json, command, log_path, exit_file, status, exec_mode, started_at, last_checked_at)
+                 VALUES (?1, ?2, 'nonexistent.invalid', 'agy', '/tmp', '[]', 'echo hi', 'nonexistent.invalid:/tmp/b.log', 'nonexistent.invalid:/tmp/b.exit', ?3, 'remote_direct', ?4, ?4)",
+                params![format!("rd-{idx}"), format!("peerswarm-rd-{idx}.service"), st, stale_s],
+            ).unwrap();
+        }
+
+        let t0 = Instant::now();
+        let n = reconcile_remote_direct_jobs(&ws, &conn, Duration::from_secs(2), Duration::from_secs(30)).unwrap();
+        assert_eq!(n, 0);
+        assert!(
+            t0.elapsed() < Duration::from_millis(500),
+            "fresh/staging/dispatching remote_direct jobs must skip without invoking SSH (took {:?})",
+            t0.elapsed()
+        );
     }
 }

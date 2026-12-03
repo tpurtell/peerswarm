@@ -344,11 +344,18 @@ fn collect_pass(
     run_watchdog: bool,
 ) -> Vec<&'static str> {
     let mut failed = Vec::new();
-    // 1. Reap dead resource leases, refresh local durable jobs, and automatically reconcile any
-    //    orphaned fenced remote jobs within a strict 5s tick budget.
+    // 1. Reap dead resource leases, refresh local durable jobs, and automatically reconcile
+    //    orphaned fenced `remote_supervised` and ended `remote_direct` remote jobs within bounded
+    //    tick budgets.
     let _ = resource::reap_dead_tickets(conn);
     let _ = jobs::refresh_running_jobs(ws, conn, false);
     let _ = jobs::reconcile_fenced_remote_jobs(ws, conn, Duration::from_secs(5));
+    let _ = jobs::reconcile_remote_direct_jobs(
+        ws,
+        conn,
+        Duration::from_secs(4),
+        Duration::from_secs(30),
+    );
 
     // 2. Watchdog auto-recovery for unexpectedly exited peers (skips intentionally stopped peers)
     if run_watchdog {

@@ -912,7 +912,9 @@ pub fn build_scheduling_poke_plan_at(
                 |r| r.get(0),
             )
             .unwrap_or(0);
-        let live_exec = (running_subagents.max(0) + running_jobs.max(0)) as usize;
+        // Detached shell jobs (builds, long quant runs, watchdogs) consume 0 LLM tokens;
+        // live LLM execution concurrency is tracked by active subagents only.
+        let live_exec = running_subagents.max(0) as usize;
         let tokens_3h: i64 = conn
             .query_row(
                 "SELECT COALESCE(SUM(input_tokens + cache_read_tokens + output_tokens), 0)
@@ -1014,14 +1016,15 @@ pub fn build_scheduling_poke_plan_at(
             && (projected_leftover.is_some_and(|l| l >= min_surplus) || projected_waste >= min_surplus);
         let eff_max_wip = if urgent_expiring { max_wip + 2 } else { max_wip };
 
-        // Check live execution headroom (`running_subagents + running_jobs < eff_max_wip`), NOT
-        // raw ticket-board `active_wip` (`in_progress + review`): parked `in_progress` tickets
-        // with 0 active subagents/jobs must NEVER strip a peer of SURPLUS status!
+        // Check live LLM execution headroom (`running_subagents < eff_max_wip`), NOT raw
+        // ticket-board `active_wip` (`in_progress + review`) or detached shell jobs: parked
+        // `in_progress` tickets and unattended builds/quants consume 0 LLM tokens and must
+        // NEVER strip an under-burning peer of SURPLUS status!
         let is_surplus = ineligible_reason.is_none()
             && !is_donor
             && live_exec < eff_max_wip
             && (will_outlast_reset
-                || (standby_ready > 0 && running_subagents == 0 && running_jobs == 0));
+                || (standby_ready > 0 && running_subagents == 0));
 
         let parked_tag = if active_wip >= eff_max_wip && live_exec < eff_max_wip {
             format!(" [parked_wip={active_wip}, exec={live_exec}]")
@@ -3317,5 +3320,81 @@ model = "gpt-6.2-sol"
         assert_eq!(rep.mails_sent[0].item_ids, vec![unpinned_dep]);
         assert!(mail::inbox(&conn, "claude", true, 10).unwrap().is_empty());
         assert!(mail::inbox(&conn, "agy", true, 10).unwrap().is_empty());
+    }
+
+    #[test]
+    fn detached_shell_jobs_do_not_disqualify_under_burning_peer_from_surplus() {
+        let tmp = tempfile::tempdir().unwrap();
+        let toml = r#"[project]
+name = "test"
+state_dir = "peerswarm.state"
+master = "agy"
+
+[budget]
+max_concurrent_wip_per_peer = 6
+pacing_poke_min_surplus_pct = 5.0
+
+[peers.agy]
+cli = "agy"
+vendor = "google"
+model = "gemini-4-neon-high"
+
+[peers.codex]
+cli = "codex"
+vendor = "openai"
+model = "gpt-6.2-sol"
+plan_usd = 500
+"#;
+        std::fs::write(tmp.path().join("peerswarm.toml"), toml).unwrap();
+        let ws = crate::config::Workspace::load_from_root(tmp.path().to_path_buf()).unwrap();
+        std::fs::create_dir_all(&ws.work_dir).unwrap();
+        let conn = crate::db::open_workspace_db(&ws).unwrap();
+
+        let now = Utc::now();
+        let now_s = now.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let reset_far = (now + chrono::Duration::hours(160)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+
+        // Codex is under-burning at 98% weekly with 0 subagents, but has 10 running detached shell jobs (> max_wip=6).
+        conn.execute(
+            "UPDATE accounts SET weekly_remaining_pct = 98.0, weekly_resets_at = ?1, last_checked_at = ?2 WHERE peer_id = 'codex'",
+            params![reset_far, now_s],
+        ).unwrap();
+        // Agy is low/donor at 4% weekly.
+        conn.execute(
+            "UPDATE accounts SET weekly_remaining_pct = 4.0, weekly_resets_at = ?1, last_checked_at = ?2 WHERE peer_id = 'agy'",
+            params![reset_far, now_s],
+        ).unwrap();
+        for i in 0..10 {
+            conn.execute(
+                "INSERT INTO jobs (name, unit_name, host, peer_id, workdir, locks_json, command, log_path, exit_file, status, started_at)
+                 VALUES (?1, ?2, 'maxq', 'codex', '/tmp', '[]', 'sleep 999', '/tmp/j.log', 'maxq:/tmp/j.exit', 'running', ?3)",
+                params![format!("detached-{i}"), format!("unit-detached-{i}.service"), now_s],
+            ).unwrap();
+        }
+        conn.execute(
+            "INSERT INTO items (title, kind, status, priority, tier, created_at, updated_at) VALUES ('Open feature', 'feature', 'open', 'p1', 'standard', ?1, ?1)",
+            params![now_s],
+        ).unwrap();
+
+        let plan = build_scheduling_poke_plan_at(&ws, &conn, SchedulingPokeKind::PacingSurplus, now, None).unwrap();
+        let cx = plan.peers.iter().find(|p| p.peer_id == "codex").unwrap();
+        assert_eq!(cx.running_jobs, 10);
+        assert_eq!(cx.running_subagents, 0);
+        assert_eq!(cx.live_exec, 0, "detached shell jobs consume 0 LLM tokens and must not inflate live_exec");
+        assert_eq!(cx.role, "surplus", "under-burning codex with 0 subagents must remain SURPLUS despite 10 shell jobs: {:?}", cx);
+        assert_eq!(plan.selector_peer.as_deref(), Some("codex"));
+
+        // Once codex actually has 6 running LLM subagents (== max_wip), it IS capped out of surplus.
+        for i in 0..6 {
+            conn.execute(
+                "INSERT INTO subagents (id, peer_id, parent_session_id, name, role, model, brief, status, started_at, last_seen_at)
+                 VALUES (?1, 'codex', 'main', ?2, 'worker', 'gpt-6.2-sol', 'work', 'running', ?3, ?3)",
+                params![format!("codex:sub-{i}"), format!("sub-{i}"), now_s],
+            ).unwrap();
+        }
+        let plan_busy = build_scheduling_poke_plan_at(&ws, &conn, SchedulingPokeKind::PacingSurplus, now, None).unwrap();
+        let cx_busy = plan_busy.peers.iter().find(|p| p.peer_id == "codex").unwrap();
+        assert_eq!(cx_busy.live_exec, 6);
+        assert_eq!(cx_busy.role, "balanced", "codex with 6/6 live subagents must leave SURPLUS");
     }
 }
