@@ -5022,11 +5022,26 @@ fn stop_local_supervisor_unit(job: &JobRecord, deadline: Instant) -> Result<()> 
         if Instant::now() >= deadline {
             bail!("local supervisor stop deadline elapsed for {}", job.unit_name);
         }
-        signal_process_group(pid as i32, libc::SIGTERM);
-        // The group signal can itself end the process. Recheck identity before
-        // the direct signal rather than signaling a possibly recycled PID.
+        // The generated runner traps TERM, forwards it to its supervised child,
+        // and waits for cleanup. resource exec / _remote-exec / colab _supervise
+        // own their child process groups and teardown; broadcasting TERM to the
+        // whole fallback group races that teardown (or the CPU lease release).
+        // Raw local commands have no such supervisor, so terminate their
+        // setsid group. Do not send two signals to the same group leader.
+        let owns_cleanup = effective_exec_mode(job) != "local"
+            || serde_json::from_str::<Vec<String>>(&job.locks_json)
+                .map_or(true, |locks| !locks.is_empty());
         if is_process_alive(pid, ticks) {
-            signal_pid(pid as i32, libc::SIGTERM);
+            // SAFETY: getpgid only observes the verified process's group.
+            // If it is not the group leader, avoid signaling any other group.
+            let is_group_leader = unsafe { libc::getpgid(pid as i32) } == pid as i32;
+            if !owns_cleanup && is_group_leader {
+                if is_process_alive(pid, ticks) {
+                    signal_process_group(pid as i32, libc::SIGTERM);
+                }
+            } else if is_process_alive(pid, ticks) {
+                signal_pid(pid as i32, libc::SIGTERM);
+            }
         }
         while Instant::now() < deadline && is_process_alive(pid, ticks) {
             thread::sleep(Duration::from_millis(100));
