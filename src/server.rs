@@ -815,7 +815,6 @@ pub(crate) fn handle_connection(
     let mut tailscale_login_hdr = String::new();
     let mut tailscale_name_hdr = String::new();
     let mut accept_gzip = false;
-    let mut if_none_match_hdr = String::new();
     let mut hdr = String::new();
     loop {
         hdr.clear();
@@ -874,9 +873,6 @@ pub(crate) fn handle_connection(
                 }
                 "user-agent" => {
                     user_agent_hdr = vt.to_string();
-                }
-                "if-none-match" => {
-                    if_none_match_hdr = vt.to_string();
                 }
                 "tailscale-user-login" => {
                     tailscale_login_hdr = vt.to_string();
@@ -2008,8 +2004,7 @@ pub(crate) fn handle_connection(
             let Some(w) = artifact::artifact_thumb_width(parse_query_param(query, "w").as_deref()) else {
                 return write_json_error(&mut stream, 400, "w must be 160 or 320");
             };
-            let v = parse_query_param(query, "v");
-            serve_artifact_thumb(&mut stream, &ws, &rel, w, v.as_deref(), &if_none_match_hdr, renew_cookie.as_deref())
+            serve_artifact_thumb(&mut stream, &ws, &rel, w, renew_cookie.as_deref())
         }
         "/api/job-log" => {
             let Some(id_s) = parse_query_param(query, "id") else {
@@ -2547,43 +2542,20 @@ fn resolve_served_artifact(ws: &Workspace, rel_raw: &str) -> std::result::Result
     Ok((rel, resolved))
 }
 
-/// `GET /api/artifact-thumb?path=<under work/data>&w=160|320[&v=<version>]`: a small PNG of an image artifact.
-/// The answer carries an ETag (the preview's version) and `If-None-Match` gets a 304. An address whose `v` is the
-/// current version may be kept for good; any other is kept for five minutes and then checked again.
+/// `GET /api/artifact-thumb?path=<under work/data>&w=160|320`: a small PNG of an image artifact.
+/// The answer is `no-store`, like every other artifact and attachment answer: nothing readable stays in a browser
+/// that is later signed out. Repeats are fast because finished previews are kept, bounded, in this process.
 fn serve_artifact_thumb(
     stream: &mut TcpStream,
     ws: &Workspace,
     rel_raw: &str,
     w: u32,
-    v: Option<&str>,
-    if_none_match: &str,
     renew_cookie: Option<&str>,
 ) -> Result<()> {
     let resolved = match resolve_served_artifact(ws, rel_raw) {
         Ok((_, path)) => path,
         Err((status, msg)) => return write_json_error(stream, status, msg),
     };
-    if !artifact::is_thumbable_artifact(&resolved) {
-        return write_json_error(stream, 415, "only png, jpg, gif and webp images have previews");
-    }
-    let meta = std::fs::metadata(&resolved)?;
-    let version = artifact::artifact_thumb_version(&resolved, &meta, w);
-    let etag = format!("\"{version}\"");
-    let cache = if v == Some(version.as_str()) {
-        "private, max-age=31536000, immutable"
-    } else {
-        "private, max-age=300"
-    };
-    let cookie_line = renew_cookie.map(|c| format!("Set-Cookie: {c}\r\n")).unwrap_or_default();
-    let known = if_none_match.split(',').map(|t| t.trim().trim_start_matches("W/")).any(|t| t == etag || t == "*");
-    if known {
-        let header = format!(
-            "HTTP/1.1 304 Not Modified\r\nETag: {etag}\r\nCache-Control: {cache}\r\n{cookie_line}Connection: close\r\n\r\n"
-        );
-        stream.write_all(header.as_bytes())?;
-        stream.flush()?;
-        return Ok(());
-    }
     let bytes = match artifact::build_artifact_thumb(&resolved, w) {
         Ok(b) => b,
         Err(e) if e.status == 503 => {
@@ -2599,8 +2571,9 @@ fn serve_artifact_thumb(
         }
         Err(e) => return write_json_error(stream, e.status, e.message),
     };
+    let cookie_line = renew_cookie.map(|c| format!("Set-Cookie: {c}\r\n")).unwrap_or_default();
     let header = format!(
-        "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: {}\r\nContent-Disposition: inline\r\nX-Content-Type-Options: nosniff\r\nETag: {etag}\r\nCache-Control: {cache}\r\n{cookie_line}Connection: close\r\n\r\n",
+        "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: {}\r\nContent-Disposition: inline\r\nX-Content-Type-Options: nosniff\r\nCache-Control: no-store\r\n{cookie_line}Connection: close\r\n\r\n",
         bytes.len()
     );
     stream.write_all(header.as_bytes())?;

@@ -34643,15 +34643,14 @@ fn test_artifact_thumb_endpoint_auth_paths_sizes_caching_and_refusals() {
     assert_eq!(header(&h, "Content-Type"), "image/png");
     assert_eq!(header(&h, "X-Content-Type-Options"), "nosniff");
     assert_eq!(header(&h, "Content-Disposition"), "inline");
-    assert_eq!(header(&h, "Cache-Control"), "private, max-age=300");
+    assert_eq!(header(&h, "Cache-Control"), "no-store", "nothing readable is left in a browser that is later signed out");
+    assert_eq!(header(&h, "ETag"), "", "no validator either: there is nothing in the browser to validate");
     assert_eq!(header(&h, "Content-Length"), b.len().to_string());
-    let etag = header(&h, "ETag");
-    assert!(etag.starts_with("\"160-") && etag.ends_with('"') && etag.len() > 12, "{etag}");
     assert!(b.len() < std::fs::metadata(day.join("card.png")).unwrap().len() as usize, "smaller than the image itself");
     let (h320, b320) = thumb("2026/12/03/card.png", "320");            // the path may leave out data/, as for /api/artifact
     assert!(h320.starts_with("HTTP/1.1 200 OK"), "{h320}");
     assert_eq!(dims(&b320), (320, 200));
-    assert_ne!(header(&h320, "ETag"), etag, "each width is its own preview");
+    assert_ne!(b320, b, "each width is its own preview");
     for (name, want) in [("photo.jpg", (160, 80)), ("anim.gif", (160, 80)), ("shot.webp", (160, 80))] {
         let (h, b) = thumb(&format!("data/2026/12/03/{name}"), "160");
         assert!(h.starts_with("HTTP/1.1 200 OK"), "{name}: {h}");
@@ -34669,30 +34668,26 @@ fn test_artifact_thumb_endpoint_auth_paths_sizes_caching_and_refusals() {
     let (h, _) = get("/api/artifact-thumb?w=160", "", true);
     assert!(h.starts_with("HTTP/1.1 400 Bad Request"), "no path: {h}");
 
-    // 4. Caching: If-None-Match gets a 304 with no body; a versioned address may be kept for good
-    let (h, b) = get("/api/artifact-thumb?path=data/2026/12/03/card.png&w=160", &format!("If-None-Match: {etag}\r\n"), true);
-    assert!(h.starts_with("HTTP/1.1 304 Not Modified"), "{h}");
-    assert!(b.is_empty());
-    assert_eq!(header(&h, "ETag"), etag);
-    let (h, _) = get("/api/artifact-thumb?path=data/2026/12/03/card.png&w=160", &format!("If-None-Match: \"other\", W/{etag}\r\n"), true);
-    assert!(h.starts_with("HTTP/1.1 304 Not Modified"), "one of several, and a weak one: {h}");
-    let (h, b) = get("/api/artifact-thumb?path=data/2026/12/03/card.png&w=160", "If-None-Match: \"160-0-0-00000000\"\r\n", true);
-    assert!(h.starts_with("HTTP/1.1 200 OK") && !b.is_empty(), "another version's tag: {h}");
-    let (h, _) = get("/api/artifact-thumb?path=data/2026/12/03/card.png&w=160", &format!("If-None-Match: {etag}\r\n"), false);
-    assert!(h.starts_with("HTTP/1.1 401 Unauthorized"), "a tag is no sign-in: {h}");
-    let version = etag.trim_matches('"').to_string();
-    let (h, b) = get(&format!("/api/artifact-thumb?path=data/2026/12/03/card.png&w=160&v={version}"), "", true);
-    assert!(h.starts_with("HTTP/1.1 200 OK"), "{h}");
-    assert_eq!(header(&h, "Cache-Control"), "private, max-age=31536000, immutable");
-    assert_eq!(dims(&b), (160, 100));
-    let (h, _) = get("/api/artifact-thumb?path=data/2026/12/03/card.png&w=160&v=160-1-1-deadbeef", "", true);
-    assert_eq!(header(&h, "Cache-Control"), "private, max-age=300", "a version that is not the current one is not kept for good");
-    // the file changes: the old tag no longer matches
+    // 4. No browser caching (review #675): every answer is no-store, a repeat is the same preview from the server's
+    //    own cache, a conditional request is answered in full, and a changed file gets a new preview
+    let (h2, b2) = thumb("data/2026/12/03/card.png", "160");
+    assert!(h2.starts_with("HTTP/1.1 200 OK"), "{h2}");
+    assert_eq!(b2, b, "the same preview again");
+    assert_eq!(header(&h2, "Cache-Control"), "no-store");
+    let (h, b3) = get("/api/artifact-thumb?path=data/2026/12/03/card.png&w=160&v=anything", "If-None-Match: \"160-0-0-00000000\", *\r\n", true);
+    assert!(h.starts_with("HTTP/1.1 200 OK") && b3 == b, "no 304, and v= means nothing: {h}");
+    assert_eq!(header(&h, "Cache-Control"), "no-store");
+    for (path, w) in [("data/2026/12/03/missing.png", "160"), ("data/2026/12/03/report.md", "160"), ("data/2026/12/03/card.png", "100")] {
+        let (h, _) = thumb(path, w);
+        assert_eq!(header(&h, "Cache-Control"), "no-store", "a refusal too: {h}");
+    }
+    let (h, _) = get("/api/artifact-thumb?path=data/2026/12/03/card.png&w=160", "", false);
+    assert!(h.starts_with("HTTP/1.1 401 Unauthorized"), "the server's cache is behind the sign-in: {h}");
+    thread::sleep(Duration::from_millis(20));
     picture(320, 320).save_with_format(day.join("card.png"), image::ImageFormat::Png).unwrap();
-    let (h, b) = get("/api/artifact-thumb?path=data/2026/12/03/card.png&w=160", &format!("If-None-Match: {etag}\r\n"), true);
+    let (h, b) = thumb("data/2026/12/03/card.png", "160");
     assert!(h.starts_with("HTTP/1.1 200 OK"), "{h}");
-    assert_eq!(dims(&b), (160, 160));
-    assert_ne!(header(&h, "ETag"), etag);
+    assert_eq!(dims(&b), (160, 160), "the file changed: the old preview is not served for it");
 
     // 5. The same path checks as /api/artifact
     for (path, why) in [

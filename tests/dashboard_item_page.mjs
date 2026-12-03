@@ -50,6 +50,7 @@ function world(over = {}) {
     blockersOf: () => [], blocksOf: () => [], isLinkArtifact: () => false, linkArtifactRow: () => '', markTableOverflow() {},
     reviewRow: (r) => `<review ${r.id}>`, jobRow: (r) => `<job ${r.id}>`, mergeRow: (r) => `<merge ${r.id}>`,
     termSignedOut() { calls.term++; },                 // the terminal's own part of locking (#161)
+    artDrop() { calls.art = (calls.art || 0) + 1; },   // the fetched message pictures (#213)
     docLive: (d) => !!d && d === ctx.DOC, renderDoc() {}, openDoc(d) { ctx.DOC = d; }, cap: (name) => name !== 'questions.item', showItem() {},   // the question box (#165) is off here; tests/dashboard_questions.mjs covers it
     api: async (u) => { calls.api.push(u); return ctx.respond(u); }, respond: () => ({ ok: true, json: async () => ctx.detail }),
     setTimeout: (fn, n) => { calls.timers.push([fn, n]); return calls.timers.length; }, clearTimeout() {},

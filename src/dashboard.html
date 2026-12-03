@@ -6987,7 +6987,7 @@ function openImage(id) {
 function openImageUrl(name, thumbUrl, fullUrl) { // the viewer for any image the dashboard serves: an upload, or an artifact
   const img = $('imgFull');
   $('imgTitle').textContent = name || 'Image'; $('imgOpen').href = fullUrl;
-  img.alt = name || 'image'; img.src = thumbUrl;   // the thumbnail is already here; the full image replaces it when it has loaded
+  img.alt = name || 'image'; if (thumbUrl) img.src = thumbUrl; else img.removeAttribute('src');   // the thumbnail is already here; the full image replaces it when it has loaded
   const full = new Image(); full.onload = () => { if ($('imgOpen').getAttribute('href') === fullUrl) img.src = full.src; }; full.src = fullUrl;
   ZOOM.pts.clear(); zoomSet(1);
   openSheet('imgSheet');
@@ -7264,7 +7264,8 @@ function mdBody(text, ctx, cls) {
 }
 // ---------- Artifacts linked in a message (item #213) ----------
 // A Markdown link or image whose address is a file in the artifact store is shown by what the file is:
-//   png, jpg, webp, gif   a small preview from /api/artifact-thumb; a tap opens the image viewer with the full image
+//   png, jpg, webp, gif   a small preview from /api/artifact-thumb, fetched by the queue below; a tap opens the image
+//                         viewer with the full image
 //   md                    a link that opens the document viewer, drawn as Markdown (as before)
 //   anything else         a chip with the file's name, and its size when the snapshot lists it; a tap opens the viewer
 // An SVG is "anything else": it is never drawn from its own markup, here or in the viewer.
@@ -7273,9 +7274,76 @@ function artKind(path) { return ART_IMAGE.test(path) ? 'image' : /\.(md|markdown
 function artName(path) { return String(path).split('/').pop() || 'file'; }
 function artThumbUrl(path, w) { return `/api/artifact-thumb?path=${encodeURIComponent(path)}&w=${w}`; }   // the server has two widths: 160 and 320
 function artFullUrl(path) { return `/api/artifact?path=${encodeURIComponent(path)}&raw=1`; }
-function artImage(path, alt) { // 88 px square on the page: the 160 preview, or the 320 one on a dense screen
+function artW() { return (window.devicePixelRatio || 1) >= 2 ? 320 : 160; }   // 88 px square on the page: the 320 preview on a dense screen
+function artImage(path, alt) { // no address of its own: the picture is fetched by artWant, so the browser never asks the server by itself
   const name = alt || artName(path);
-  return `<button class="artimg" data-act="art-view" data-path="${esc(path)}" aria-label="Open the image ${esc(name)}"><img loading="lazy" decoding="async" width="88" height="88" alt="${esc(name)}" src="${esc(artThumbUrl(path, 160))}" srcset="${esc(artThumbUrl(path, 160))} 1x, ${esc(artThumbUrl(path, 320))} 2x"></button>`;
+  return `<button class="artimg" data-act="art-view" data-path="${esc(path)}" aria-label="Open the image ${esc(name)}"><img decoding="async" width="88" height="88" alt="${esc(name)}" data-art="${esc(path)}" data-w="${artW()}"></button>`;
+}
+// The previews are fetched here, at most two at a time (the server makes two at a time and answers 503 beyond that).
+// A 503 is asked for again after the time the server names, doubled each time, four tries in all. Fetched pictures
+// are held in memory only, a bounded number of them, so a message drawn again shows them at once. Nothing is stored:
+// the server's answers are no-store. Signing out, locking or a change of session drops everything, in flight included.
+const ART = { q: [], on: 0, epoch: 0, urls: new Map(), want: new Map(), io: null };   // want: key -> the <img>s waiting for it
+const ART_FLIGHT = 2, ART_QUEUE = 60, ART_TRIES = 4, ART_KEEP = 80, ART_WAIT_MAX = 8000;
+function artGen() { return ART.epoch + ':' + AUTH.gen; }
+function artWant(img) {
+  const path = img.dataset.art, w = Number(img.dataset.w), key = w + '|' + path;
+  const have = ART.urls.get(key);
+  if (have) { img.src = have; return; }
+  let waiting = ART.want.get(key);
+  if (!waiting) {
+    if (ART.q.length >= ART_QUEUE || AUTH.locked) return;          // a very long run of pictures: the rest wait for the next look
+    ART.want.set(key, waiting = new Set());
+    ART.q.push({ key, path, w, tries: 0 });
+  }
+  waiting.add(img);
+  artPump();
+}
+function artPump() { while (ART.on < ART_FLIGHT && ART.q.length) artFetch(ART.q.shift()); }
+async function artFetch(job) {
+  const gen = artGen();
+  ART.on++;
+  let wait = 0, done = false;
+  try {
+    const r = await api(artThumbUrl(job.path, job.w));
+    if (gen !== artGen()) return;
+    if (r.status === 503) wait = Math.min(ART_WAIT_MAX, Math.max(1, Number(r.headers.get('Retry-After')) || 1) * 1000 * 2 ** job.tries);
+    else if (r.ok) {
+      const url = URL.createObjectURL(await r.blob());
+      if (gen !== artGen()) { URL.revokeObjectURL(url); return; }
+      ART.urls.set(job.key, url);
+      while (ART.urls.size > ART_KEEP) { const [k, u] = ART.urls.entries().next().value; ART.urls.delete(k); URL.revokeObjectURL(u); }
+      for (const img of ART.want.get(job.key) || []) img.src = url;
+      done = true;
+    } else done = true;                                              // refused: the box stays empty, and it is not asked for again
+  } catch { done = true; }
+  finally {
+    if (gen === artGen()) {
+      ART.on--;
+      if (wait && ++job.tries < ART_TRIES) setTimeout(() => { if (gen === artGen()) { ART.q.push(job); artPump(); } }, wait);
+      else if (wait || done) ART.want.delete(job.key);
+      artPump();
+    }
+  }
+}
+function artDrop() { // signed out, locked, or another session: stop, and forget every picture
+  ART.epoch++; ART.q.length = 0; ART.on = 0; ART.want.clear();
+  for (const u of ART.urls.values()) URL.revokeObjectURL(u);
+  ART.urls.clear();
+  document.querySelectorAll('img[data-art]').forEach(i => { i.removeAttribute('src'); delete i.dataset.seen; });
+}
+function artScan() { // previews that have come onto the page: each is fetched once it is near the screen
+  document.querySelectorAll('img[data-art]:not([data-seen])').forEach(img => {
+    img.dataset.seen = '1';
+    if (ART.io) ART.io.observe(img); else artWant(img);
+  });
+}
+if (typeof IntersectionObserver !== 'undefined') ART.io = new IntersectionObserver((seen) => {
+  for (const e of seen) if (e.isIntersecting) { ART.io.unobserve(e.target); artWant(e.target); }
+}, { rootMargin: '200px' });
+if (typeof MutationObserver !== 'undefined') {
+  let due = 0;
+  new MutationObserver(() => { if (!due) due = requestAnimationFrame(() => { due = 0; artScan(); }); }).observe(document.body, { childList: true, subtree: true });
 }
 function artFile(path, label) {
   const a = artifactByPath(path), size = a && a.size_bytes != null ? fmtBytes(a.size_bytes) + ' · ' : '';
@@ -7300,7 +7368,9 @@ function artAttached(path) {
   const kind = artKind(rel);
   return kind === 'image' ? artImage(rel, '') : kind === 'file' ? artFile(rel, '') : chip('artifact', path);
 }
-function openArtImage(path) { openImageUrl(artName(path), artThumbUrl(path, 320), artFullUrl(path)); }
+function openArtImage(path) { // the preview already fetched shows while the full image loads; the viewer asks for nothing but the full image
+  openImageUrl(artName(path), ART.urls.get('320|' + path) || ART.urls.get('160|' + path) || '', artFullUrl(path));
+}
 function mdCut(text) { // a text the server cut short (the slim snapshot keeps 300 characters): drop the stump of a table or an open code block, so no half-drawn block shows while the rest loads
   let lines = String(text || '').replace(/\r\n?/g, '\n').split('\n'), fence = null, cutAt = -1;
   for (let i = 0; i < lines.length; i++) {
@@ -9547,6 +9617,7 @@ async function noteForbidden(res) {
 }
 async function purgeLocalData() { // nothing readable may stay on a device that is no longer signed in
   qaClearAll();
+  artDrop();
   termSignedOut();   // at once, not only after the reload
   if ('caches' in window) { try { await caches.delete('peerswarm-data-v1'); } catch {} }
   try { localStorage.removeItem('ps_item_view'); } catch {}   // the item page's order choice
@@ -9557,6 +9628,7 @@ async function purgeLocalData() { // nothing readable may stay on a device that 
 let LOCK_TOLD = 0;
 function authRequired(whole) {
   qaClearAll();
+  artDrop();
   // A refused background read while already signed out is not a new auth lifecycle boundary.
   // In particular, it must not invalidate a legitimate sign-in still in progress.
   const hadSession = AUTH.session || AUTH.everSession;   // also when the status read of a refused automatic sign-in has already said so
@@ -9856,6 +9928,7 @@ async function unlocked() { // called after a token is saved or a passkey login 
   AUTH.locked = false; AUTH.lockAll = false; AUTH.forbidden = null;
   FULL_TRIED.clear();   // a truncated row opened while locked was refused; let it fetch now
   DONE.asked.clear(); DONE.off.clear();   // and so were ticker sentences asked for while locked: ask again
+  artDrop(); artScan();                     // and so were pictures: fetch what is on the page again
   renderLock(); updateAuthBar();
   HTML_CACHE.lockBar = HTML_CACHE.chatBar = null;
   await refreshSnapshot();
@@ -9922,6 +9995,7 @@ function lockNotConfirmedText(out) { // never "Locked", and nothing about any de
 async function lockAll() {
   if (AUTH.locking) return;
   qaClearAll();   // at the press, before any wait for the server and whether or not the lock is confirmed
+  artDrop();      // and the pictures fetched for messages
   AUTH.gen++; AUTH.locking = true; updateAuthBar();
   try { localStorage.removeItem(EPOCH_KEY); } catch {}   // from this press on, this browser does not sign in by itself (rule 3), whether or not the lock is confirmed
   AUTH.needPress = true;

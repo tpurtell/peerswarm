@@ -1,7 +1,8 @@
 // Artifacts linked in a chat or mail message (item #213), in src/dashboard.html.
 // A Markdown link or image whose address is a file in the artifact store is drawn by what the file is: a small
 // preview for an image, the document viewer for a .md, a chip for anything else. Runs the page's own renderer.
-// Covers: which file is which, the preview markup, the grid, the chip, escaping, what is never drawn, and the viewer.
+// Covers: which file is which, the preview markup, the grid, the chip, escaping, what is never drawn, the viewer,
+// and the queue that fetches the previews (at most two at a time, 503 retries, dropped when the sign-in changes).
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 
@@ -17,7 +18,13 @@ const src = [
   'const chip = (t, id) => `<chip:${t}:${id}>`; const chatBodyRef = (_, read) => read();',
   'function urlHost(u) { try { return new URL(u).host; } catch { return ""; } }',
   'const sheet = { opened: [], els: {}, images: [] };',
-  'const $ = (id) => (sheet.els[id] ||= { id, attrs: {}, style: {}, getAttribute(k) { return k === "href" ? this.href : this.attrs[k]; } });',
+  'const window = { devicePixelRatio: 1 }; const AUTH = { gen: 1, locked: false };',
+  'const net = { calls: [], open: [], timers: [], made: [], revoked: [], imgs: [] };',
+  'const api = (url) => { net.calls.push(url); return new Promise((resolve) => net.open.push({ url, resolve })); };',
+  'const URL = { createObjectURL: (b) => { const u = "blob:" + net.made.length + ":" + b.from; net.made.push(u); return u; }, revokeObjectURL: (u) => net.revoked.push(u) };',
+  'const setTimeout = (fn, ms) => { net.timers.push({ fn, ms }); return net.timers.length; };',
+  'const document = { querySelectorAll: (sel) => (sel === "img[data-art]" ? net.imgs : net.imgs.filter(i => !i.dataset.seen)) };',
+  'const $ = (id) => (sheet.els[id] ||= { id, attrs: {}, style: {}, getAttribute(k) { return k === "href" ? this.href : this.attrs[k]; }, removeAttribute(k) { delete this[k]; } });',
   'class Image { constructor() { sheet.images.push(this); } }',
   'const ZOOM = { pts: new Map() }; const zoomSet = () => {}; const openSheet = (id) => sheet.opened.push(id);',
   'const ATT_SEEN = { 7: { id: 7, name: "upload.png" } }; const attUrl = (a, w) => `/api/operator/attachments/${a.id}${w ? "?w=" + w : ""}`; const attThumbW = () => 640;',
@@ -30,11 +37,10 @@ const src = [
   cut('function extHtml(md) {', 'function renderGhInbound'),
   cut('let MD_EXTERNAL = false;', 'function jsonTree('),
   cut('function openImage(id) {', '(function () {'),
-  'return { mdBody, mdLine, mdDoc, artKind, artName, artThumbUrl, artFullUrl, artImage, artFile, artLink, artGrid, artAttached, openArtImage, openImage, sheet, SNAP, setExternal: (v) => { MD_EXTERNAL = v; } };',
+  'return { mdBody, mdLine, mdDoc, artKind, artName, artThumbUrl, artFullUrl, artImage, artFile, artLink, artGrid, artAttached, openArtImage, openImage, sheet, SNAP, ART, AUTH, net, window, artWant, artScan, artDrop, artPump, setExternal: (v) => { MD_EXTERNAL = v; } };',
 ].join('\n');
 const app = new Function(src)();
 const count = (h, needle) => h.split(needle).length - 1;
-const THUMB = (p, w) => `/api/artifact-thumb?path=${encodeURIComponent(p)}&amp;w=${w}`;
 
 // ---- 1. Which file is which ----
 {
@@ -50,9 +56,11 @@ const THUMB = (p, w) => `/api/artifact-thumb?path=${encodeURIComponent(p)}&amp;w
   const h = app.mdBody('Here is the card:\n\n![card](data/2026/12/03/ernie-min.png)');
   const p = 'data/2026/12/03/ernie-min.png';
   assert.ok(h.includes(`<button class="artimg" data-act="art-view" data-path="${p}" aria-label="Open the image card">`), h);
-  assert.ok(h.includes(`<img loading="lazy" decoding="async" width="88" height="88" alt="card" src="${THUMB(p, 160)}" srcset="${THUMB(p, 160)} 1x, ${THUMB(p, 320)} 2x">`), h);
-  assert.ok(!h.includes('raw=1') && !h.includes('/api/artifact?'), 'the message itself never loads the full image');
-  assert.deepEqual([...new Set([...h.matchAll(/&amp;w=(\d+)/g)].map(m => m[1]))].sort(), ['160', '320'], 'only the two widths the server has');
+  assert.ok(h.includes(`<img decoding="async" width="88" height="88" alt="card" data-art="${p}" data-w="160">`), h);
+  assert.ok(!/<img[^>]*\s(src|srcset)=/.test(h) && !h.includes('/api/'), 'the picture has no address of its own: the browser asks the server for nothing by itself');
+  app.window.devicePixelRatio = 3;
+  assert.ok(app.mdBody('![card](data/x/a.png)').includes('data-w="320"'), 'a dense screen gets the larger of the two widths');
+  app.window.devicePixelRatio = 1;
   assert.equal(count(h, '<span class="arts">'), 0, 'one image alone is not a grid');
 
   // a link to an image, without the "!", is a preview too; with no text the file's name is its label
@@ -87,7 +95,7 @@ const THUMB = (p, w) => `/api/artifact-thumb?path=${encodeURIComponent(p)}&amp;w
   for (const text of ['![diagram](data/2026/12/03/diagram.svg)', '[diagram](data/2026/12/03/diagram.svg)']) {
     const h = app.mdBody(text);
     assert.ok(h.includes('class="artfile"') && h.includes('data-act="artifact"'), h);
-    assert.ok(!h.includes('<img') && !h.includes('artifact-thumb') && !h.includes('<svg'), 'no image element and no thumbnail request for an SVG');
+    assert.ok(!h.includes('<img') && !h.includes('data-art') && !h.includes('<svg'), 'no image element and no thumbnail request for an SVG');
   }
 }
 
@@ -131,7 +139,7 @@ const THUMB = (p, w) => `/api/artifact-thumb?path=${encodeURIComponent(p)}&amp;w
     '![x](javascript:alert(1).png)', '![x](data:image/png;base64,AAAA)',
   ]) {
     const h = app.mdBody(text);
-    assert.ok(!h.includes('artimg') && !h.includes('artifact-thumb') && !h.includes('<img'), `not drawn as an image: ${text} -> ${h}`);
+    assert.ok(!h.includes('artimg') && !h.includes('data-art') && !h.includes('<img'), `not drawn as an image: ${text} -> ${h}`);
     assert.ok(!/<b>\)|onload="alert/.test(h), `nothing written in the address becomes markup: ${h}`);
   }
   for (const text of ['![x](data/x/a.png?v=2)', '![x](data/x/a.png?raw=1&x=<b>)', '![x](data/x/a.png#"><b>)']) {
@@ -170,16 +178,25 @@ const THUMB = (p, w) => `/api/artifact-thumb?path=${encodeURIComponent(p)}&amp;w
 
 // ---- 8. A tap opens the image viewer: the 320 preview at once, then the full image ----
 {
-  const p = 'data/2026/12/03/ernie-min.png', full = `/api/artifact?path=${encodeURIComponent(p)}&raw=1`, thumb = `/api/artifact-thumb?path=${encodeURIComponent(p)}&w=320`;
+  const p = 'data/2026/12/03/ernie-min.png', full = `/api/artifact?path=${encodeURIComponent(p)}&raw=1`;
+  app.ART.urls.set('160|' + p, 'blob:kept-160');
   app.openArtImage(p);
   const s = app.sheet;
   assert.deepEqual(s.opened, ['imgSheet']);
   assert.equal(s.els.imgTitle.textContent, 'ernie-min.png');
-  assert.equal(s.els.imgFull.src, thumb, 'the small one shows while the full image loads');
+  assert.equal(s.els.imgFull.src, 'blob:kept-160', 'the preview already fetched shows while the full image loads');
+  assert.equal(app.net.calls.length, 0, 'opening the viewer asks the queue for nothing');
   assert.equal(s.els.imgOpen.href, full);
   assert.equal(s.images.at(-1).src, full);
   s.images.at(-1).onload();
   assert.equal(s.els.imgFull.src, full, 'then the full image takes its place');
+
+  app.ART.urls.clear();
+  s.els.imgFull.src = 'old';
+  app.openArtImage('data/x/never-fetched.png');
+  assert.equal('src' in s.els.imgFull, false, 'no preview fetched yet: the viewer is empty until the full image is in, not showing the last one');
+  s.images.at(-1).onload();
+  assert.equal(s.els.imgFull.src, '/api/artifact?path=data%2Fx%2Fnever-fetched.png&raw=1');
 
   app.openImage(7);                                        // an uploaded attachment still opens the same way
   assert.equal(s.els.imgTitle.textContent, 'upload.png');
@@ -187,6 +204,131 @@ const THUMB = (p, w) => `/api/artifact-thumb?path=${encodeURIComponent(p)}&amp;w
   s.images.at(-2).onload();
   assert.equal(s.els.imgFull.src, '/api/operator/attachments/7?w=640', 'an image that finishes loading after another was opened does not replace it');
   assert.ok(page.includes("'art-view'(d) { openArtImage(d.path); },"));
+}
+
+// ---- 9. The grid's pictures are fetched by a queue (review #675) ----
+{
+  const { ART, AUTH, net } = app;
+  const tick = () => new Promise((r) => setImmediate(r));
+  const reset = () => { app.artDrop(); AUTH.gen = 1; AUTH.locked = false; for (const k of ['calls', 'open', 'timers', 'made', 'revoked', 'imgs']) net[k].length = 0; };
+  const img = (path, w = 160) => { const i = { dataset: { art: path, w: String(w) }, removeAttribute(k) { delete this[k]; } }; net.imgs.push(i); return i; };
+  const ok = (from) => ({ status: 200, ok: true, headers: { get: () => null }, blob: async () => ({ from }) });
+  const busy = (after) => ({ status: 503, ok: false, headers: { get: (h) => (h === 'Retry-After' ? after : null) } });
+  const answer = async (i, res) => { net.open.splice(i, 1)[0].resolve(res); await tick(); await tick(); };
+  const inFlight = () => net.open.length;
+  const url = (p, w = 160) => `/api/artifact-thumb?path=${encodeURIComponent(p)}&w=${w}`;
+
+  // a grid of eight: never more than two asked for at once, every one fetched, in order
+  reset();
+  const eight = Array.from({ length: 8 }, (_, n) => img(`data/x/${n}.png`));
+  app.artScan();
+  assert.equal(inFlight(), 2, 'two at a time, the number the server makes at once');
+  assert.deepEqual(net.calls, [url('data/x/0.png'), url('data/x/1.png')]);
+  let most = 0;
+  for (let n = 0; n < 8; n++) { most = Math.max(most, inFlight()); await answer(0, ok(`p${n}`)); most = Math.max(most, inFlight()); }
+  assert.equal(most, 2, 'never a third in flight');
+  assert.equal(net.calls.length, 8); assert.equal(inFlight(), 0);
+  assert.deepEqual(net.calls, eight.map((_, n) => url(`data/x/${n}.png`)));
+  assert.ok(eight.every((i, n) => i.src === `blob:${n}:p${n}`), 'each picture got its own preview');
+  assert.equal(ART.on, 0); assert.equal(ART.want.size, 0);
+
+  // the same message drawn again, and the same picture twice: no new request
+  const again = img('data/x/3.png'), twiceA = img('data/x/new.png'), twiceB = img('data/x/new.png');
+  app.artScan();
+  assert.equal(again.src, 'blob:3:p3', 'shown at once from memory');
+  assert.equal(net.calls.length, 9, 'one request for a picture that is on the page twice');
+  await answer(0, ok('new'));
+  assert.ok(twiceA.src === twiceB.src && twiceA.src.endsWith(':new'));
+  app.artScan();
+  assert.equal(net.calls.length, 9, 'a picture already looked at is not asked for again');
+
+  // 503: asked for again after the time the server names, doubled each time, four tries, then left alone
+  reset();
+  const slow = img('data/x/slow.png'), next = img('data/x/next.png'), third = img('data/x/third.png');
+  app.artScan();
+  await answer(0, busy('2'));
+  assert.deepEqual(net.timers.map(t => t.ms), [2000], 'Retry-After, in seconds');
+  assert.equal(net.calls.at(-1), url('data/x/third.png'), 'its place goes to the next picture meanwhile');
+  assert.equal(inFlight(), 2);
+  net.timers[0].fn(); await tick();
+  assert.equal(inFlight(), 2, 'the retry waits its turn: still two in flight');
+  await answer(0, ok('next')); await answer(0, ok('third'));
+  assert.equal(net.calls.at(-1), url('data/x/slow.png'));
+  await answer(0, busy(null)); assert.equal(net.timers.at(-1).ms, 2000, 'no Retry-After: one second, doubled for the second try');
+  net.timers.at(-1).fn(); await tick(); await answer(0, busy('1')); assert.equal(net.timers.at(-1).ms, 4000);
+  net.timers.at(-1).fn(); await tick(); await answer(0, busy('60'));
+  assert.equal(net.timers.length, 3, 'the fourth refusal is the last: no fifth try');
+  assert.equal(net.calls.filter(u => u === url('data/x/slow.png')).length, 4);
+  assert.equal('src' in slow, false); assert.ok(next.src && third.src);
+  assert.equal(ART.on, 0); assert.equal(ART.want.size, 0, 'nothing is left waiting');
+  const far = img('data/x/far.png'); app.artScan(); await answer(0, busy('3600'));
+  assert.equal(net.timers.at(-1).ms, 8000, 'a wait is never longer than eight seconds');
+
+  // a refusal (not an image, too big, gone) or a failed request: the box stays empty, and the queue moves on
+  reset();
+  const bad = img('data/x/bad.png'), lost = img('data/x/lost.png'), fine = img('data/x/fine.png');
+  app.artScan();
+  await answer(0, { status: 415, ok: false, headers: { get: () => null } });
+  net.open.splice(0, 1)[0].resolve(Promise.reject(new Error('offline'))); await tick(); await tick();
+  await answer(0, ok('fine'));
+  assert.equal('src' in bad, false); assert.equal('src' in lost, false); assert.ok(fine.src);
+  assert.equal(net.timers.length, 0, 'neither is retried'); assert.equal(ART.on, 0);
+
+  // a very long run: the queue is bounded, and what did not fit is picked up on a later look
+  reset();
+  const many = Array.from({ length: 70 }, (_, n) => img(`data/y/${n}.png`));
+  app.artScan();
+  assert.equal(inFlight(), 2); assert.equal(ART.q.length, 60, 'at most sixty wait');
+  assert.equal(ART.want.size, 62);
+
+  // signing out, locking, or another session: everything stops and every picture is forgotten
+  reset();
+  const a = img('data/z/a.png'), b = img('data/z/b.png'), c = img('data/z/c.png'), d = img('data/z/d.png');
+  app.artScan();
+  await answer(0, ok('a'));
+  assert.ok(a.src);
+  const pending = net.open.slice();                        // b and c are in flight, d waits
+  app.artDrop();
+  assert.equal('src' in a, false, 'a picture on the page is taken off it');
+  assert.deepEqual(net.revoked, ['blob:0:a'], 'and its memory is given back');
+  assert.equal(ART.urls.size + ART.want.size + ART.q.length + ART.on, 0);
+  net.open.length = 0;
+  pending[0].resolve(ok('b-late')); pending[1].resolve(busy('1')); await tick(); await tick();
+  assert.equal('src' in b, false, 'an answer that arrives after the sign-out is not shown');
+  assert.deepEqual(net.made, ['blob:0:a'], 'nor even made into a picture');
+  assert.equal(net.timers.length, 0, 'and a 503 from before it is not retried');
+  assert.equal(net.calls.length, 3, 'the one that was waiting was never asked for');
+  assert.equal(ART.on, 0);
+
+  // the sign-in changing on its own (another tab) cancels too, without artDrop being called
+  reset();
+  const e = img('data/z/e.png');
+  app.artScan();
+  AUTH.gen++;
+  await answer(0, ok('e-late'));
+  assert.equal('src' in e, false); assert.equal(ART.urls.size, 0);
+  // locked: nothing is asked for at all
+  reset(); AUTH.locked = true;
+  img('data/z/f.png'); app.artScan();
+  assert.equal(net.calls.length, 0);
+  // after unlocking, what is on the page is looked at again
+  AUTH.locked = false; app.artDrop(); app.artScan();
+  assert.equal(net.calls.length, 1);
+
+  // memory is bounded: the oldest fetched picture is let go
+  reset();
+  for (let n = 0; n < 85; n++) { img(`data/m/${n}.png`); }
+  app.artScan();
+  for (let n = 0; n < 62; n++) await answer(0, ok(`m${n}`));
+  app.artScan();
+  while (net.open.length) await answer(0, ok('m'));
+  assert.ok(ART.urls.size <= 80, `at most eighty kept: ${ART.urls.size}`);
+
+  // where it is wired in
+  for (const fn of ['async function purgeLocalData() {', 'function authRequired(whole) {', 'async function lockAll() {']) assert.ok(cut(fn, '\n}\n').includes('artDrop();'), `${fn} drops the pictures`);
+  assert.ok(cut('async function unlocked() {', '\n}\n').includes('artDrop(); artScan();'), 'unlocking fetches what is on the page again');
+  assert.match(page, /new MutationObserver\(\(\) => \{ if \(!due\) due = requestAnimationFrame\(\(\) => \{ due = 0; artScan\(\); \}\); \}\)\.observe\(document\.body, \{ childList: true, subtree: true \}\)/, 'new messages are noticed wherever they are drawn');
+  assert.ok(!/localStorage|sessionStorage|caches\./.test(cut('const ART = {', 'function openArtImage')), 'nothing about the pictures is stored on the device');
 }
 
 console.log('dashboard_chat_artifacts: ok');

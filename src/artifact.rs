@@ -1393,20 +1393,31 @@ pub fn get_or_build_image_thumbnail(
 
 // ---------------------------------------------------------------------------
 // Small previews of image artifacts for the chat (`GET /api/artifact-thumb`), so a message never loads a big image.
-// The caller has already applied `/api/artifact`'s own path checks. Nothing is stored: a preview is made when asked
-// for, a few at a time, and the browser keeps it (ETag, and a versioned address it may keep for good).
+// The caller has already applied `/api/artifact`'s own path checks. A preview is made from one opened handle: the
+// file is identified, read with a hard cap, and checked again before anything is decoded. Finished previews are
+// kept in a small cache in this process, so the answer itself can be `no-store` and nothing stays in the browser.
 // ---------------------------------------------------------------------------
 
 /// The only widths a preview comes in. Any other `w` is refused, so the endpoint cannot be asked for endless sizes.
 pub const ARTIFACT_THUMB_WIDTHS: [u32; 2] = [160, 320];
 /// A preview is never more than this many times as tall as it is wide.
 const ARTIFACT_THUMB_MAX_ASPECT: u32 = 4;
-const ARTIFACT_THUMB_MAX_SOURCE_BYTES: u64 = 16 * 1024 * 1024; // the same cap as `/api/artifact?raw=1`
+/// Hard limit: the most bytes ever read from a source (the same cap as `/api/artifact?raw=1`).
+const ARTIFACT_THUMB_MAX_SOURCE_BYTES: u64 = 16 * 1024 * 1024;
+/// Hard limits, checked from the image's header before any pixel is decoded: each side, and the pixel count
+/// (24 million pixels is 96 MiB as RGBA).
 const ARTIFACT_THUMB_MAX_DIM: u32 = 8192;
+const ARTIFACT_THUMB_MAX_PIXELS: u64 = 24_000_000;
+/// Best effort only: the decoders honour this where they can. The hard limits above are what bound the work.
 const ARTIFACT_THUMB_MAX_ALLOC_BYTES: u64 = 96 * 1024 * 1024;
 /// Previews being made at once. More than this are told to come back in a second.
 const ARTIFACT_THUMB_MAX_BUSY: usize = 2;
+/// The cache of finished previews: at most this many bytes and this many entries, least recently used first out.
+const ARTIFACT_THUMB_CACHE_BYTES: usize = 8 * 1024 * 1024;
+const ARTIFACT_THUMB_CACHE_ENTRIES: usize = 256;
+
 static ARTIFACT_THUMB_BUSY: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static ARTIFACT_THUMB_CACHE: std::sync::Mutex<ThumbCache> = std::sync::Mutex::new(ThumbCache::new());
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct ThumbError {
@@ -1432,17 +1443,65 @@ pub fn is_thumbable_artifact(path: &Path) -> bool {
     matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "gif" | "webp")
 }
 
-/// What identifies one preview: the width, and the file's size, time of last change and a short hash of those with
-/// its path. It is the ETag, and the `v=` of an address that may be kept for good.
-pub fn artifact_thumb_version(path: &Path, meta: &std::fs::Metadata, w: u32) -> String {
-    let changed = meta
-        .modified()
-        .ok()
-        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let hash = crate::summarizer::content_hash(&format!("{}|{}|{changed}", path.display(), meta.len()));
-    format!("{w}-{:x}-{:x}-{}", meta.len(), changed / 1_000_000_000, &hash[..8])
+/// Which file, in which state, at which width: taken from the opened handle, never from the path. A file that is
+/// replaced or rewritten gets another identity (inode, size, or one of its two change times), so an old preview is
+/// never served for it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct ThumbIdentity {
+    dev: u64,
+    ino: u64,
+    size: u64,
+    mtime_ns: i128,
+    ctime_ns: i128,
+    w: u32,
+}
+
+impl ThumbIdentity {
+    fn of(meta: &std::fs::Metadata, w: u32) -> ThumbIdentity {
+        use std::os::unix::fs::MetadataExt;
+        ThumbIdentity {
+            dev: meta.dev(),
+            ino: meta.ino(),
+            size: meta.len(),
+            mtime_ns: meta.mtime() as i128 * 1_000_000_000 + meta.mtime_nsec() as i128,
+            ctime_ns: meta.ctime() as i128 * 1_000_000_000 + meta.ctime_nsec() as i128,
+            w,
+        }
+    }
+}
+
+/// Finished previews, least recently used first out, bounded in bytes and in entries.
+struct ThumbCache {
+    entries: Vec<(ThumbIdentity, std::sync::Arc<Vec<u8>>)>, // most recently used last
+    bytes: usize,
+    hits: u64,
+}
+
+impl ThumbCache {
+    const fn new() -> ThumbCache {
+        ThumbCache { entries: Vec::new(), bytes: 0, hits: 0 }
+    }
+    fn get(&mut self, id: &ThumbIdentity) -> Option<std::sync::Arc<Vec<u8>>> {
+        let at = self.entries.iter().position(|(k, _)| k == id)?;
+        let hit = self.entries.remove(at);
+        let png = std::sync::Arc::clone(&hit.1);
+        self.entries.push(hit);
+        self.hits += 1;
+        Some(png)
+    }
+    fn put(&mut self, id: ThumbIdentity, png: std::sync::Arc<Vec<u8>>, max_bytes: usize, max_entries: usize) {
+        if png.len() > max_bytes {
+            return; // one preview larger than the whole cache is simply not kept
+        }
+        if let Some(at) = self.entries.iter().position(|(k, _)| *k == id) {
+            self.bytes -= self.entries.remove(at).1.len();
+        }
+        self.bytes += png.len();
+        self.entries.push((id, png));
+        while self.bytes > max_bytes || self.entries.len() > max_entries {
+            self.bytes -= self.entries.remove(0).1.len();
+        }
+    }
 }
 
 /// One of the few places for a preview being made. Given back when dropped.
@@ -1463,42 +1522,82 @@ impl Drop for ThumbSlot<'_> {
     }
 }
 
-/// A PNG preview `w` pixels wide (never wider than the image itself), with every bit of metadata dropped.
-/// Refused: a name that is not png, jpg, gif or webp (415); a file over 16 MiB, or an image over 8192 pixels a side or
-/// needing more than 96 MiB to decode (413); bytes that are not one of those formats (415) or do not decode (422);
-/// too many previews being made at once (503).
-pub fn build_artifact_thumb(path: &Path, w: u32) -> std::result::Result<Vec<u8>, ThumbError> {
-    build_artifact_thumb_in(path, w, &ARTIFACT_THUMB_BUSY)
+/// Read the whole source from the handle it was identified by, never more than the cap plus one byte. The size is
+/// checked on what was actually read, and the handle is looked at again afterwards: a file that grew, shrank or was
+/// rewritten meanwhile is refused, so what gets decoded is exactly the file that was identified.
+fn read_thumb_source(file: &mut std::fs::File, seen: &ThumbIdentity) -> std::result::Result<Vec<u8>, ThumbError> {
+    let mut bytes = Vec::new();
+    Read::take(&mut *file, ARTIFACT_THUMB_MAX_SOURCE_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| ThumbError::new(404, "artifact not found"))?;
+    if bytes.len() as u64 > ARTIFACT_THUMB_MAX_SOURCE_BYTES {
+        return Err(ThumbError::new(413, "image artifact exceeds the 16 MiB preview limit"));
+    }
+    let after = file.metadata().map_err(|_| ThumbError::new(404, "artifact not found"))?;
+    if bytes.len() as u64 != seen.size || ThumbIdentity::of(&after, seen.w) != *seen {
+        return Err(ThumbError::new(503, "the image changed while it was being read; try again"));
+    }
+    Ok(bytes)
 }
 
-fn build_artifact_thumb_in(path: &Path, w: u32, busy: &std::sync::atomic::AtomicUsize) -> std::result::Result<Vec<u8>, ThumbError> {
+/// A PNG preview `w` pixels wide (never wider than the image itself), with every bit of metadata dropped.
+/// Refused: a name that is not png, jpg, gif or webp (415); a source over 16 MiB, or an image over 8192 pixels a
+/// side or 24 million pixels (413, hard limits); an image a decoder says needs more than 96 MiB (413, best effort);
+/// bytes that are not one of those formats (415) or do not decode (422); a file that changes while it is read, or
+/// too many previews being made at once (503: ask again).
+pub fn build_artifact_thumb(path: &Path, w: u32) -> std::result::Result<std::sync::Arc<Vec<u8>>, ThumbError> {
+    build_artifact_thumb_in(path, w, &ARTIFACT_THUMB_BUSY, &ARTIFACT_THUMB_CACHE)
+}
+
+fn build_artifact_thumb_in(
+    path: &Path,
+    w: u32,
+    busy: &std::sync::atomic::AtomicUsize,
+    cache: &std::sync::Mutex<ThumbCache>,
+) -> std::result::Result<std::sync::Arc<Vec<u8>>, ThumbError> {
     if !ARTIFACT_THUMB_WIDTHS.contains(&w) {
         return Err(ThumbError::new(400, "w must be 160 or 320"));
     }
     if !is_thumbable_artifact(path) {
         return Err(ThumbError::new(415, "only png, jpg, gif and webp images have previews"));
     }
-    let meta = std::fs::metadata(path).map_err(|_| ThumbError::new(404, "artifact not found"))?;
+    let mut file = std::fs::File::open(path).map_err(|_| ThumbError::new(404, "artifact not found"))?;
+    let meta = file.metadata().map_err(|_| ThumbError::new(404, "artifact not found"))?;
+    if !meta.is_file() {
+        return Err(ThumbError::new(404, "artifact not found"));
+    }
     if meta.len() > ARTIFACT_THUMB_MAX_SOURCE_BYTES {
         return Err(ThumbError::new(413, "image artifact exceeds the 16 MiB preview limit"));
+    }
+    let id = ThumbIdentity::of(&meta, w);
+    if let Some(png) = cache.lock().unwrap_or_else(|e| e.into_inner()).get(&id) {
+        return Ok(png);
     }
     let Some(_slot) = ThumbSlot::take(busy) else {
         return Err(ThumbError::new(503, "too many previews are being made; try again"));
     };
-    let bytes = std::fs::read(path).map_err(|_| ThumbError::new(404, "artifact not found"))?;
-    let mut reader = ImageReader::new(Cursor::new(&bytes))
+    let bytes = read_thumb_source(&mut file, &id)?;
+    let format = ImageReader::new(Cursor::new(&bytes))
         .with_guessed_format()
-        .map_err(|_| ThumbError::new(415, "not a png, jpg, gif or webp image"))?;
-    if !matches!(reader.format(), Some(ImageFormat::Png | ImageFormat::Jpeg | ImageFormat::Gif | ImageFormat::WebP)) {
-        return Err(ThumbError::new(415, "not a png, jpg, gif or webp image")); // whatever its name says
+        .ok()
+        .and_then(|r| r.format())
+        .filter(|f| matches!(f, ImageFormat::Png | ImageFormat::Jpeg | ImageFormat::Gif | ImageFormat::WebP))
+        .ok_or(ThumbError::new(415, "not a png, jpg, gif or webp image"))?; // whatever its name says
+    // Hard limit, from the header alone: nothing is decoded for an image that is too large.
+    let (iw, ih) = ImageReader::with_format(Cursor::new(&bytes), format)
+        .into_dimensions()
+        .map_err(|_| ThumbError::new(422, "image could not be decoded"))?;
+    if iw > ARTIFACT_THUMB_MAX_DIM || ih > ARTIFACT_THUMB_MAX_DIM || iw as u64 * ih as u64 > ARTIFACT_THUMB_MAX_PIXELS {
+        return Err(ThumbError::new(413, "image is over 8192 pixels a side or 24 million pixels"));
     }
+    let mut reader = ImageReader::with_format(Cursor::new(&bytes), format);
     let mut limits = Limits::default();
     limits.max_image_width = Some(ARTIFACT_THUMB_MAX_DIM);
     limits.max_image_height = Some(ARTIFACT_THUMB_MAX_DIM);
-    limits.max_alloc = Some(ARTIFACT_THUMB_MAX_ALLOC_BYTES);
+    limits.max_alloc = Some(ARTIFACT_THUMB_MAX_ALLOC_BYTES); // best effort: see the constant
     reader.limits(limits);
     let img = reader.decode().map_err(|e| match e {
-        image::ImageError::Limits(_) => ThumbError::new(413, "image is too large to preview"),
+        image::ImageError::Limits(_) => ThumbError::new(413, "the decoder says this image needs too much memory to preview"),
         _ => ThumbError::new(422, "image could not be decoded"),
     })?;
     let small = if img.width() > w || img.height() > w * ARTIFACT_THUMB_MAX_ASPECT {
@@ -1514,13 +1613,19 @@ fn build_artifact_thumb_in(path: &Path, w: u32, busy: &std::sync::atomic::Atomic
         enc.write_image(&small.to_rgb8(), small.width(), small.height(), image::ExtendedColorType::Rgb8)
     };
     done.map_err(|_| ThumbError::new(422, "image could not be encoded"))?;
-    Ok(out)
+    let png = std::sync::Arc::new(out);
+    cache
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .put(id, std::sync::Arc::clone(&png), ARTIFACT_THUMB_CACHE_BYTES, ARTIFACT_THUMB_CACHE_ENTRIES);
+    Ok(png)
 }
 
 #[cfg(test)]
 mod thumb_tests {
     use super::*;
     use std::sync::atomic::AtomicUsize;
+    use std::sync::{Arc, Mutex};
 
     fn png(path: &Path, w: u32, h: u32, alpha: bool) {
         let img = if alpha {
@@ -1535,9 +1640,10 @@ mod thumb_tests {
         let img = image::load_from_memory(bytes).unwrap();
         (img.width(), img.height(), img.color().has_alpha())
     }
-    /// Each test has its own count of previews in the making, so tests running side by side never refuse each other.
-    fn thumb(path: &Path, w: u32) -> std::result::Result<Vec<u8>, ThumbError> {
-        build_artifact_thumb_in(path, w, &AtomicUsize::new(0))
+    /// Each call has its own count of previews in the making and its own cache, so tests running side by side never
+    /// refuse each other or see each other's previews.
+    fn thumb(path: &Path, w: u32) -> std::result::Result<Arc<Vec<u8>>, ThumbError> {
+        build_artifact_thumb_in(path, w, &AtomicUsize::new(0), &Mutex::new(ThumbCache::new()))
     }
 
     #[test]
@@ -1608,50 +1714,175 @@ mod thumb_tests {
         let whole = std::fs::read(&cut).unwrap();
         std::fs::write(&cut, &whole[..whole.len() / 2]).unwrap();
         assert_eq!(thumb(&cut, 160).unwrap_err().status, 422, "a broken image");
+        assert_eq!(thumb(&tmp.path().join("none.png"), 160).unwrap_err().status, 404);
+        let dir = tmp.path().join("folder.png");
+        std::fs::create_dir(&dir).unwrap();
+        assert_eq!(thumb(&dir, 160).unwrap_err().status, 404, "a folder is not a file, whatever it is called");
 
+        // hard limits, from the header: a side over 8192, or more than 24 million pixels
+        let hard = ThumbError::new(413, "image is over 8192 pixels a side or 24 million pixels");
         let wide = tmp.path().join("wide.png");
         png(&wide, ARTIFACT_THUMB_MAX_DIM + 1, 4, false);
-        assert_eq!(thumb(&wide, 160).unwrap_err(), ThumbError::new(413, "image is too large to preview"));
+        assert_eq!(thumb(&wide, 160).unwrap_err(), hard);
+        let tall = tmp.path().join("tall.png");
+        png(&tall, 4, ARTIFACT_THUMB_MAX_DIM + 1, false);
+        assert_eq!(thumb(&tall, 160).unwrap_err(), hard);
         let ok = tmp.path().join("edge.png");
         png(&ok, ARTIFACT_THUMB_MAX_DIM, 4, false);
-        assert_eq!(size(&thumb(&ok, 160).unwrap()).0, 160, "exactly at the limit is fine");
+        assert_eq!(size(&thumb(&ok, 160).unwrap()).0, 160, "exactly at the side limit is fine");
+        // 6000 x 4001 is inside the side limit and over the pixel limit
+        let many = tmp.path().join("many.png");
+        image::GrayImage::new(6000, 4001).save_with_format(&many, ImageFormat::Png).unwrap();
+        assert!(6000u64 * 4001 > ARTIFACT_THUMB_MAX_PIXELS);
+        assert_eq!(thumb(&many, 160).unwrap_err(), hard);
+        let under = tmp.path().join("under.png");
+        image::GrayImage::new(6000, 4000).save_with_format(&under, ImageFormat::Png).unwrap();
+        assert_eq!(size(&thumb(&under, 160).unwrap()).0, 160, "exactly 24 million pixels is fine");
 
+        // hard limit: the source is never read past 16 MiB
         let big = tmp.path().join("big.png");
         std::fs::File::create(&big).unwrap().set_len(ARTIFACT_THUMB_MAX_SOURCE_BYTES + 1).unwrap();
-        assert_eq!(thumb(&big, 160).unwrap_err().status, 413, "over 16 MiB is refused before it is read");
-        assert_eq!(thumb(&tmp.path().join("none.png"), 160).unwrap_err().status, 404);
+        assert_eq!(thumb(&big, 160).unwrap_err(), ThumbError::new(413, "image artifact exceeds the 16 MiB preview limit"));
+    }
+
+    /// Review #675: the size check is made on the bytes read from the one opened handle, not on an earlier look.
+    #[test]
+    fn artifact_thumb_source_is_read_bounded_from_one_handle_and_checked_again() {
+        let tmp = tempfile::tempdir().unwrap();
+        let p = tmp.path().join("a.png");
+        png(&p, 64, 64, false);
+        let original = std::fs::read(&p).unwrap();
+
+        // unchanged: exactly the file
+        let mut f = std::fs::File::open(&p).unwrap();
+        let id = ThumbIdentity::of(&f.metadata().unwrap(), 160);
+        assert_eq!(read_thumb_source(&mut f, &id).unwrap(), original);
+
+        // it grows past the cap after it was identified as small: the read stops at the cap plus one and is refused
+        let mut f = std::fs::File::open(&p).unwrap();
+        let id = ThumbIdentity::of(&f.metadata().unwrap(), 160);
+        std::fs::OpenOptions::new().write(true).open(&p).unwrap().set_len(ARTIFACT_THUMB_MAX_SOURCE_BYTES * 3).unwrap();
+        assert_eq!(read_thumb_source(&mut f, &id).unwrap_err(), ThumbError::new(413, "image artifact exceeds the 16 MiB preview limit"));
+
+        // it grows a little, shrinks, or is rewritten at the same size: not the file that was identified
+        for change in ["grow", "shrink", "rewrite"] {
+            std::fs::write(&p, &original).unwrap();
+            let mut f = std::fs::File::open(&p).unwrap();
+            let id = ThumbIdentity::of(&f.metadata().unwrap(), 160);
+            match change {
+                "grow" => std::fs::OpenOptions::new().append(true).open(&p).unwrap().write_all(b"more").unwrap(),
+                "shrink" => std::fs::OpenOptions::new().write(true).open(&p).unwrap().set_len(10).unwrap(),
+                _ => {
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                    let mut other = original.clone();
+                    other.reverse();
+                    std::fs::OpenOptions::new().write(true).open(&p).unwrap().write_all(&other).unwrap();
+                }
+            }
+            assert_eq!(read_thumb_source(&mut f, &id).unwrap_err().status, 503, "{change}: refused, to be asked for again");
+        }
+
+        // replaced by another file under the same name: the handle still reads the file that was identified
+        std::fs::write(&p, &original).unwrap();
+        let mut f = std::fs::File::open(&p).unwrap();
+        let id = ThumbIdentity::of(&f.metadata().unwrap(), 160);
+        let other = tmp.path().join("other.png");
+        png(&other, 300, 10, false);
+        std::fs::rename(&other, &p).unwrap();
+        assert_ne!(ThumbIdentity::of(&std::fs::metadata(&p).unwrap(), 160), id, "another file has another identity");
+        // the old file's link count changed with the rename, which moves its ctime: it is refused rather than guessed at
+        let again = read_thumb_source(&mut f, &id);
+        assert!(again == Ok(original.clone()) || again.as_ref().unwrap_err().status == 503, "{again:?}");
     }
 
     #[test]
-    fn artifact_thumb_version_follows_the_file_and_the_width() {
+    fn artifact_thumb_identity_is_the_file_its_state_and_the_width() {
         let tmp = tempfile::tempdir().unwrap();
         let p = tmp.path().join("a.png");
         png(&p, 64, 64, false);
         let m = std::fs::metadata(&p).unwrap();
-        let v = artifact_thumb_version(&p, &m, 160);
-        assert_eq!(v, artifact_thumb_version(&p, &m, 160));
-        assert!(v.starts_with("160-") && v.chars().all(|c| c.is_ascii_hexdigit() || c == '-'), "{v}");
-        assert_ne!(v, artifact_thumb_version(&p, &m, 320));
-        assert_ne!(v, artifact_thumb_version(&tmp.path().join("b.png"), &m, 160), "another file");
-        png(&p, 65, 64, false);
-        assert_ne!(v, artifact_thumb_version(&p, &std::fs::metadata(&p).unwrap(), 160), "the file changed");
+        let id = ThumbIdentity::of(&m, 160);
+        assert_eq!(id, ThumbIdentity::of(&std::fs::metadata(&p).unwrap(), 160));
+        assert_ne!(id, ThumbIdentity::of(&m, 320), "each width is its own preview");
+        let copy = tmp.path().join("b.png");
+        std::fs::copy(&p, &copy).unwrap();
+        assert_ne!(id, ThumbIdentity::of(&std::fs::metadata(&copy).unwrap(), 160), "the same bytes in another file");
+        let linked = tmp.path().join("link.png");
+        std::os::unix::fs::symlink(&p, &linked).unwrap();
+        assert_eq!(id, ThumbIdentity::of(&std::fs::metadata(&linked).unwrap(), 160), "the same file by another name");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        png(&p, 64, 64, false); // rewritten with the same bytes and size: its change times moved
+        assert_ne!(id, ThumbIdentity::of(&std::fs::metadata(&p).unwrap(), 160));
+    }
+
+    /// Review #675: previews are kept on the server, bounded, so the answer can be no-store.
+    #[test]
+    fn artifact_thumb_cache_serves_repeats_follows_the_file_and_stays_bounded() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (busy, cache) = (AtomicUsize::new(0), Mutex::new(ThumbCache::new()));
+        let p = tmp.path().join("a.png");
+        png(&p, 640, 400, false);
+        let first = build_artifact_thumb_in(&p, 160, &busy, &cache).unwrap();
+        assert_eq!(cache.lock().unwrap().hits, 0);
+        let second = build_artifact_thumb_in(&p, 160, &busy, &cache).unwrap();
+        assert!(Arc::ptr_eq(&first, &second), "the second ask is the kept preview, not made again");
+        assert_eq!(cache.lock().unwrap().hits, 1);
+        // a kept preview needs no place in the queue of previews being made
+        let (a, b) = (ThumbSlot::take(&busy), ThumbSlot::take(&busy));
+        assert!(build_artifact_thumb_in(&p, 160, &busy, &cache).is_ok(), "served while both places are taken");
+        assert_eq!(build_artifact_thumb_in(&p, 320, &busy, &cache).unwrap_err().status, 503, "a preview not yet made is not");
+        drop((a, b));
+        assert_eq!(size(&build_artifact_thumb_in(&p, 320, &busy, &cache).unwrap()).0, 320, "each width is kept separately");
+        assert_eq!(cache.lock().unwrap().entries.len(), 2);
+
+        // the file changes: the kept preview is not served for it
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        png(&p, 320, 320, false);
+        assert_eq!(size(&build_artifact_thumb_in(&p, 160, &busy, &cache).unwrap()), (160, 160, false));
+        // a refusal is never kept
+        let bad = tmp.path().join("fake.png");
+        std::fs::write(&bad, "not an image").unwrap();
+        let before = cache.lock().unwrap().entries.len();
+        assert_eq!(build_artifact_thumb_in(&bad, 160, &busy, &cache).unwrap_err().status, 415);
+        assert_eq!(cache.lock().unwrap().entries.len(), before);
+
+        // bounded in entries and in bytes; the least recently used goes first
+        let mut c = ThumbCache::new();
+        let key = |n: u64| ThumbIdentity { dev: 1, ino: n, size: 1, mtime_ns: 0, ctime_ns: 0, w: 160 };
+        for n in 0..5 {
+            c.put(key(n), Arc::new(vec![0u8; 100]), 1000, 3);
+        }
+        assert_eq!(c.entries.iter().map(|(k, _)| k.ino).collect::<Vec<_>>(), [2, 3, 4], "at most three entries");
+        assert!(c.get(&key(2)).is_some());
+        c.put(key(5), Arc::new(vec![0u8; 100]), 1000, 3);
+        assert_eq!(c.entries.iter().map(|(k, _)| k.ino).collect::<Vec<_>>(), [4, 2, 5], "the one just used is kept");
+        c.put(key(6), Arc::new(vec![0u8; 850]), 1000, 3);
+        assert_eq!(c.entries.iter().map(|(k, _)| k.ino).collect::<Vec<_>>(), [5, 6], "at most 1000 bytes");
+        assert_eq!(c.bytes, 950);
+        c.put(key(7), Arc::new(vec![0u8; 1001]), 1000, 3);
+        assert_eq!(c.entries.len(), 2, "a preview larger than the whole cache is not kept, and evicts nothing");
+        c.put(key(6), Arc::new(vec![0u8; 10]), 1000, 3);
+        assert_eq!((c.entries.len(), c.bytes), (2, 110), "putting the same key again replaces it");
+        assert!(ARTIFACT_THUMB_CACHE_BYTES <= 16 * 1024 * 1024 && ARTIFACT_THUMB_CACHE_ENTRIES <= 1024);
     }
 
     #[test]
     fn artifact_thumbs_are_made_a_few_at_a_time() {
-        let busy = AtomicUsize::new(0);
+        let (busy, cache) = (AtomicUsize::new(0), Mutex::new(ThumbCache::new()));
         let tmp = tempfile::tempdir().unwrap();
         let p = tmp.path().join("a.png");
         png(&p, 20, 20, false);
         let (a, b) = (ThumbSlot::take(&busy), ThumbSlot::take(&busy));
         assert!(a.is_some() && b.is_some());
         assert!(ThumbSlot::take(&busy).is_none(), "no third place");
-        assert_eq!(build_artifact_thumb_in(&p, 160, &busy).unwrap_err(), ThumbError::new(503, "too many previews are being made; try again"));
+        assert_eq!(build_artifact_thumb_in(&p, 160, &busy, &cache).unwrap_err(), ThumbError::new(503, "too many previews are being made; try again"));
         drop(a);
-        assert!(build_artifact_thumb_in(&p, 160, &busy).is_ok(), "a place given back is used");
+        assert!(build_artifact_thumb_in(&p, 160, &busy, &cache).is_ok(), "a place given back is used");
         drop(b);
         assert_eq!(busy.load(std::sync::atomic::Ordering::SeqCst), 0, "every place is given back, after an error too");
-        assert_eq!(build_artifact_thumb_in(&tmp.path().join("x.png"), 160, &busy).unwrap_err().status, 404);
+        let bad = tmp.path().join("fake.png");
+        std::fs::write(&bad, "not an image").unwrap();
+        assert_eq!(build_artifact_thumb_in(&bad, 160, &busy, &cache).unwrap_err().status, 415);
         assert_eq!(busy.load(std::sync::atomic::Ordering::SeqCst), 0);
     }
 }
