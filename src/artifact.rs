@@ -1410,13 +1410,16 @@ const ARTIFACT_THUMB_MAX_DIM: u32 = 8192;
 const ARTIFACT_THUMB_MAX_PIXELS: u64 = 24_000_000;
 /// Best effort only: the decoders honour this where they can. The hard limits above are what bound the work.
 const ARTIFACT_THUMB_MAX_ALLOC_BYTES: u64 = 96 * 1024 * 1024;
-/// Previews being made at once. More than this are told to come back in a second.
+/// Previews being made at once. A request beyond this waits for a place, up to `ARTIFACT_THUMB_WAIT`. At most
+/// `ARTIFACT_THUMB_MAX_WAITING` requests wait at once; more than that, or a wait that runs out, is a 503.
 const ARTIFACT_THUMB_MAX_BUSY: usize = 2;
+const ARTIFACT_THUMB_MAX_WAITING: usize = 64;
+const ARTIFACT_THUMB_WAIT: std::time::Duration = std::time::Duration::from_secs(12);
 /// The cache of finished previews: at most this many bytes and this many entries, least recently used first out.
 const ARTIFACT_THUMB_CACHE_BYTES: usize = 8 * 1024 * 1024;
 const ARTIFACT_THUMB_CACHE_ENTRIES: usize = 256;
 
-static ARTIFACT_THUMB_BUSY: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static ARTIFACT_THUMB_GATE: ThumbGate = ThumbGate::new(ARTIFACT_THUMB_MAX_WAITING, ARTIFACT_THUMB_WAIT);
 static ARTIFACT_THUMB_CACHE: std::sync::Mutex<ThumbCache> = std::sync::Mutex::new(ThumbCache::new());
 
 #[derive(Debug, PartialEq, Eq)]
@@ -1504,21 +1507,46 @@ impl ThumbCache {
     }
 }
 
-/// One of the few places for a preview being made. Given back when dropped.
-struct ThumbSlot<'a>(&'a std::sync::atomic::AtomicUsize);
-impl<'a> ThumbSlot<'a> {
-    fn take(busy: &'a std::sync::atomic::AtomicUsize) -> Option<ThumbSlot<'a>> {
-        use std::sync::atomic::Ordering;
-        if busy.fetch_add(1, Ordering::SeqCst) >= ARTIFACT_THUMB_MAX_BUSY {
-            busy.fetch_sub(1, Ordering::SeqCst);
-            return None;
+/// The few places for previews being made, and the bounded line of requests waiting for one.
+struct ThumbGate {
+    /// (previews being made, requests waiting)
+    state: std::sync::Mutex<(usize, usize)>,
+    freed: std::sync::Condvar,
+    max_waiting: usize,
+    wait: std::time::Duration,
+}
+impl ThumbGate {
+    const fn new(max_waiting: usize, wait: std::time::Duration) -> ThumbGate {
+        ThumbGate { state: std::sync::Mutex::new((0, 0)), freed: std::sync::Condvar::new(), max_waiting, wait }
+    }
+    /// A place, at once if one is free, otherwise after waiting for one. `None`: the line is full, or the wait ran out.
+    fn take(&self) -> Option<ThumbSlot<'_>> {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if st.0 >= ARTIFACT_THUMB_MAX_BUSY {
+            if st.1 >= self.max_waiting {
+                return None;
+            }
+            st.1 += 1;
+            let (back, _) = self
+                .freed
+                .wait_timeout_while(st, self.wait, |s| s.0 >= ARTIFACT_THUMB_MAX_BUSY)
+                .unwrap_or_else(|e| e.into_inner());
+            st = back;
+            st.1 -= 1;
+            if st.0 >= ARTIFACT_THUMB_MAX_BUSY {
+                return None;
+            }
         }
-        Some(ThumbSlot(busy))
+        st.0 += 1;
+        Some(ThumbSlot(self))
     }
 }
+/// One place for a preview being made. Given back when dropped, and one waiting request is woken.
+struct ThumbSlot<'a>(&'a ThumbGate);
 impl Drop for ThumbSlot<'_> {
     fn drop(&mut self) {
-        self.0.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+        self.0.state.lock().unwrap_or_else(|e| e.into_inner()).0 -= 1;
+        self.0.freed.notify_one();
     }
 }
 
@@ -1546,13 +1574,13 @@ fn read_thumb_source(file: &mut std::fs::File, seen: &ThumbIdentity) -> std::res
 /// bytes that are not one of those formats (415) or do not decode (422); a file that changes while it is read, or
 /// too many previews being made at once (503: ask again).
 pub fn build_artifact_thumb(path: &Path, w: u32) -> std::result::Result<std::sync::Arc<Vec<u8>>, ThumbError> {
-    build_artifact_thumb_in(path, w, &ARTIFACT_THUMB_BUSY, &ARTIFACT_THUMB_CACHE)
+    build_artifact_thumb_in(path, w, &ARTIFACT_THUMB_GATE, &ARTIFACT_THUMB_CACHE)
 }
 
 fn build_artifact_thumb_in(
     path: &Path,
     w: u32,
-    busy: &std::sync::atomic::AtomicUsize,
+    gate: &ThumbGate,
     cache: &std::sync::Mutex<ThumbCache>,
 ) -> std::result::Result<std::sync::Arc<Vec<u8>>, ThumbError> {
     if !ARTIFACT_THUMB_WIDTHS.contains(&w) {
@@ -1573,9 +1601,13 @@ fn build_artifact_thumb_in(
     if let Some(png) = cache.lock().unwrap_or_else(|e| e.into_inner()).get(&id) {
         return Ok(png);
     }
-    let Some(_slot) = ThumbSlot::take(busy) else {
+    let Some(_slot) = gate.take() else {
         return Err(ThumbError::new(503, "too many previews are being made; try again"));
     };
+    // a request that waited may find that the one ahead of it made this very preview
+    if let Some(png) = cache.lock().unwrap_or_else(|e| e.into_inner()).get(&id) {
+        return Ok(png);
+    }
     let bytes = read_thumb_source(&mut file, &id)?;
     let format = ImageReader::new(Cursor::new(&bytes))
         .with_guessed_format()
@@ -1624,8 +1656,20 @@ fn build_artifact_thumb_in(
 #[cfg(test)]
 mod thumb_tests {
     use super::*;
-    use std::sync::atomic::AtomicUsize;
     use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant};
+
+    /// A gate of a test's own: `waiting` requests may wait, each for `ms`.
+    fn gate(waiting: usize, ms: u64) -> ThumbGate {
+        ThumbGate::new(waiting, Duration::from_millis(ms))
+    }
+    fn until(what: &str, f: impl Fn() -> bool) {
+        let t = Instant::now();
+        while !f() {
+            assert!(t.elapsed() < Duration::from_secs(20), "timed out waiting for {what}");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
 
     fn png(path: &Path, w: u32, h: u32, alpha: bool) {
         let img = if alpha {
@@ -1643,7 +1687,7 @@ mod thumb_tests {
     /// Each call has its own count of previews in the making and its own cache, so tests running side by side never
     /// refuse each other or see each other's previews.
     fn thumb(path: &Path, w: u32) -> std::result::Result<Arc<Vec<u8>>, ThumbError> {
-        build_artifact_thumb_in(path, w, &AtomicUsize::new(0), &Mutex::new(ThumbCache::new()))
+        build_artifact_thumb_in(path, w, &gate(0, 0), &Mutex::new(ThumbCache::new()))
     }
 
     #[test]
@@ -1819,7 +1863,7 @@ mod thumb_tests {
     #[test]
     fn artifact_thumb_cache_serves_repeats_follows_the_file_and_stays_bounded() {
         let tmp = tempfile::tempdir().unwrap();
-        let (busy, cache) = (AtomicUsize::new(0), Mutex::new(ThumbCache::new()));
+        let (busy, cache) = (gate(0, 0), Mutex::new(ThumbCache::new()));
         let p = tmp.path().join("a.png");
         png(&p, 640, 400, false);
         let first = build_artifact_thumb_in(&p, 160, &busy, &cache).unwrap();
@@ -1828,7 +1872,7 @@ mod thumb_tests {
         assert!(Arc::ptr_eq(&first, &second), "the second ask is the kept preview, not made again");
         assert_eq!(cache.lock().unwrap().hits, 1);
         // a kept preview needs no place in the queue of previews being made
-        let (a, b) = (ThumbSlot::take(&busy), ThumbSlot::take(&busy));
+        let (a, b) = (busy.take(), busy.take());
         assert!(build_artifact_thumb_in(&p, 160, &busy, &cache).is_ok(), "served while both places are taken");
         assert_eq!(build_artifact_thumb_in(&p, 320, &busy, &cache).unwrap_err().status, 503, "a preview not yet made is not");
         drop((a, b));
@@ -1866,24 +1910,81 @@ mod thumb_tests {
         assert!(ARTIFACT_THUMB_CACHE_BYTES <= 16 * 1024 * 1024 && ARTIFACT_THUMB_CACHE_ENTRIES <= 1024);
     }
 
+    /// TJ #8614: a request beyond the two places waits for one and is then served; the browser needs no queue of its own.
     #[test]
-    fn artifact_thumbs_are_made_a_few_at_a_time() {
-        let (busy, cache) = (AtomicUsize::new(0), Mutex::new(ThumbCache::new()));
+    fn artifact_thumb_third_request_at_once_waits_then_succeeds() {
+        let (g, cache) = (gate(64, 20_000), Mutex::new(ThumbCache::new()));
         let tmp = tempfile::tempdir().unwrap();
         let p = tmp.path().join("a.png");
         png(&p, 20, 20, false);
-        let (a, b) = (ThumbSlot::take(&busy), ThumbSlot::take(&busy));
+        let (a, b) = (g.take(), g.take());
         assert!(a.is_some() && b.is_some());
-        assert!(ThumbSlot::take(&busy).is_none(), "no third place");
-        assert_eq!(build_artifact_thumb_in(&p, 160, &busy, &cache).unwrap_err(), ThumbError::new(503, "too many previews are being made; try again"));
-        drop(a);
-        assert!(build_artifact_thumb_in(&p, 160, &busy, &cache).is_ok(), "a place given back is used");
+        std::thread::scope(|s| {
+            let third = s.spawn(|| build_artifact_thumb_in(&p, 160, &g, &cache));
+            until("the third request to wait", || g.state.lock().unwrap().1 == 1);
+            std::thread::sleep(Duration::from_millis(50));
+            assert!(!third.is_finished(), "it waits while both places are taken: no 503");
+            assert_eq!(cache.lock().unwrap().entries.len(), 0, "and makes nothing meanwhile");
+            drop(a);
+            assert_eq!(size(&third.join().unwrap().expect("served once a place came free")).0, 20);
+        });
         drop(b);
-        assert_eq!(busy.load(std::sync::atomic::Ordering::SeqCst), 0, "every place is given back, after an error too");
+        assert_eq!(*g.state.lock().unwrap(), (0, 0), "every place is given back, and nobody is left waiting");
+        // after an error too
         let bad = tmp.path().join("fake.png");
         std::fs::write(&bad, "not an image").unwrap();
-        assert_eq!(build_artifact_thumb_in(&bad, 160, &busy, &cache).unwrap_err().status, 415);
-        assert_eq!(busy.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert_eq!(build_artifact_thumb_in(&bad, 160, &g, &cache).unwrap_err().status, 415);
+        assert_eq!(*g.state.lock().unwrap(), (0, 0));
+        // two requests for the same new picture: the one that waited is given what the first made
+        let q = tmp.path().join("q.png");
+        png(&q, 30, 30, false);
+        let (a, b) = (g.take(), g.take());
+        std::thread::scope(|s| {
+            let (one, two) = (s.spawn(|| build_artifact_thumb_in(&q, 160, &g, &cache)), s.spawn(|| build_artifact_thumb_in(&q, 160, &g, &cache)));
+            until("both to wait", || g.state.lock().unwrap().1 == 2);
+            drop(a);
+            let (one, two) = (one.join().unwrap().unwrap(), two.join().unwrap().unwrap());
+            assert!(Arc::ptr_eq(&one, &two), "made once");
+        });
+        drop(b);
+    }
+
+    /// The wait and the line of waiting requests are both bounded: a flood is refused, not piled up.
+    #[test]
+    fn artifact_thumb_waiting_is_bounded_in_number_and_in_time() {
+        let cache = Mutex::new(ThumbCache::new());
+        let tmp = tempfile::tempdir().unwrap();
+        let p = tmp.path().join("a.png");
+        png(&p, 20, 20, false);
+        let busy = ThumbError::new(503, "too many previews are being made; try again");
+        // in number: with room for two to wait, the third request beyond the places is refused at once
+        let g = gate(2, 20_000);
+        let (a, b) = (g.take(), g.take());
+        std::thread::scope(|s| {
+            let waiting = [s.spawn(|| g.take().is_some()), s.spawn(|| g.take().is_some())];
+            until("two to wait", || g.state.lock().unwrap().1 == 2);
+            let t = Instant::now();
+            assert_eq!(build_artifact_thumb_in(&p, 160, &g, &cache).unwrap_err(), busy);
+            assert!(t.elapsed() < Duration::from_secs(5), "refused without waiting");
+            assert_eq!(g.state.lock().unwrap().1, 2, "the refused one never joined the line");
+            drop((a, b));
+            for w in waiting {
+                assert!(w.join().unwrap(), "those in the line are served");
+            }
+        });
+        assert_eq!(*g.state.lock().unwrap(), (0, 0));
+        // in time: a wait that runs out is a 503, and leaves the line
+        let g = gate(2, 40);
+        let (a, b) = (g.take(), g.take());
+        let t = Instant::now();
+        assert_eq!(build_artifact_thumb_in(&p, 160, &g, &cache).unwrap_err(), busy);
+        assert!(t.elapsed() >= Duration::from_millis(40));
+        assert_eq!(*g.state.lock().unwrap(), (2, 0));
+        drop((a, b));
+        assert!(build_artifact_thumb_in(&p, 160, &g, &cache).is_ok(), "a place given back is used");
+        // what ships: two places, a wait of 10 to 15 seconds, a bounded line
+        assert_eq!(ARTIFACT_THUMB_MAX_BUSY, 2);
+        assert!((10..=15).contains(&ARTIFACT_THUMB_WAIT.as_secs()) && ARTIFACT_THUMB_MAX_WAITING <= 64);
     }
 }
 

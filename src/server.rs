@@ -2545,6 +2545,8 @@ fn resolve_served_artifact(ws: &Workspace, rel_raw: &str) -> std::result::Result
 /// `GET /api/artifact-thumb?path=<under work/data>&w=160|320`: a small PNG of an image artifact.
 /// The answer is `no-store`, like every other artifact and attachment answer: nothing readable stays in a browser
 /// that is later signed out. Repeats are fast because finished previews are kept, bounded, in this process.
+/// Two previews are made at a time; a request beyond that waits here for its turn (bounded in time and in number,
+/// see `artifact::ThumbGate`), so the page uses plain `<img>` tags and the browser's own connection limit.
 fn serve_artifact_thumb(
     stream: &mut TcpStream,
     ws: &Workspace,

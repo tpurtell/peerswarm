@@ -737,7 +737,6 @@ function cut(a, b) {
     authResultCurrent: (g) => g === ctx.AUTH.gen && !ctx.AUTH.locking,
     isUnlocked: () => ctx.AUTH.session,
     FULL_TRIED: new Set(['item:1']),
-    artDrop: () => {}, artScan: () => {},
     DONE: { asked: new Map([['item:1|done|t', 3]]), off: new Set(['item:2|done|t']) },
     HTML_CACHE,
     STREAMS,
