@@ -609,6 +609,8 @@ pub struct WaitWakePayload {
     pub pending_merges: i64,
     pub approved_merges: i64,
     pub pending_reviews: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pacing_hint: Option<crate::schedule::SoftPacingHint>,
 }
 
 /// Zero-token reactive waiter: registers PID in SQLite so peers know this coordinator is
@@ -712,6 +714,9 @@ pub fn wait_for_events(
             || pending_reviews > 0
             || actionable_merges
         {
+            let pacing_hint = crate::schedule::build_soft_pacing_hint(ws, conn, peer_id)
+                .ok()
+                .flatten();
             return Ok(WaitWakePayload {
                 woken: true,
                 peer: peer_id.to_string(),
@@ -720,11 +725,15 @@ pub fn wait_for_events(
                 pending_merges,
                 approved_merges,
                 pending_reviews,
+                pacing_hint,
             });
         }
 
         if let Some(dl) = deadline {
             if Instant::now() >= dl {
+                let pacing_hint = crate::schedule::build_soft_pacing_hint(ws, conn, peer_id)
+                    .ok()
+                    .flatten();
                 return Ok(WaitWakePayload {
                     woken: false,
                     peer: peer_id.to_string(),
@@ -733,6 +742,7 @@ pub fn wait_for_events(
                     pending_merges,
                     approved_merges,
                     pending_reviews,
+                    pacing_hint,
                 });
             }
         }

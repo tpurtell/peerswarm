@@ -671,14 +671,264 @@ pub fn item_is_held(labels: &str) -> bool {
         .any(|t| matches!(t.as_str(), "hold" | "paused" | "do-not-schedule"))
 }
 
+/// Hardware payload bucket declared via item labels (or inferred from kind).
+/// Keeps scheduling lightweight around the 3 real hardware shapes:
+/// - `rtx`: single local RTX GPU (`gpu0` or `gpu1`)
+/// - `2rtx`: both local RTX GPUs (`gpu0` + `gpu1`)
+/// - `sparks`: Sparks-only (fits when `sparks` OR any off-grid Spark node has free capacity)
+/// - `none`: CPU / non-GPU coding, review, docs, or tests
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GpuPayload {
+    None,
+    Rtx,
+    TwoRtx,
+    Sparks,
+}
+
+impl GpuPayload {
+    pub fn as_tag(self) -> &'static str {
+        match self {
+            Self::None => "",
+            Self::Rtx => "rtx",
+            Self::TwoRtx => "2rtx",
+            Self::Sparks => "sparks",
+        }
+    }
+
+    pub fn display_label(self) -> &'static str {
+        match self {
+            Self::None => "CPU",
+            Self::Rtx => "RTX",
+            Self::TwoRtx => "2RTX",
+            Self::Sparks => "SPARKS",
+        }
+    }
+}
+
+/// Resolve an item's hardware payload bucket from its labels and kind.
+/// Explicit labels win: `cpu`/`cpu-only`/`no-gpu`, `2rtx`/`rtx2`/`tp2`, `sparks`/`spark`/`sparks-only`/`gb10`, `rtx`/`1rtx`.
+/// Otherwise falls back to generic GPU affinity (`perf`/`duel` or `gpu`/`bench`/`kernel`/`quant`/`cuda`) -> `Rtx`.
+pub fn item_gpu_payload(kind: &str, labels: &str) -> GpuPayload {
+    let tags = parse_item_labels(labels);
+    if tags
+        .iter()
+        .any(|t| matches!(t.as_str(), "cpu" | "cpu-only" | "no-gpu" | "hw:cpu" | "gpu:none"))
+    {
+        return GpuPayload::None;
+    }
+    if tags.iter().any(|t| {
+        matches!(
+            t.as_str(),
+            "2rtx" | "rtx2" | "gpu:2rtx" | "hw:2rtx" | "2x-rtx" | "tp2" | "gpu:tp2"
+        )
+    }) {
+        return GpuPayload::TwoRtx;
+    }
+    if tags.iter().any(|t| {
+        matches!(
+            t.as_str(),
+            "sparks" | "spark" | "sparks-only" | "spark-only" | "gpu:sparks" | "hw:sparks" | "gb10"
+        )
+    }) {
+        return GpuPayload::Sparks;
+    }
+    if tags.iter().any(|t| {
+        matches!(
+            t.as_str(),
+            "rtx" | "1rtx" | "1x-rtx" | "gpu:rtx" | "hw:rtx" | "gpu0" | "gpu1"
+        )
+    }) {
+        return GpuPayload::Rtx;
+    }
+    if matches!(kind.trim().to_ascii_lowercase().as_str(), "perf" | "duel")
+        || tags
+            .iter()
+            .any(|t| matches!(t.as_str(), "gpu" | "duel" | "bench" | "kernel" | "quant" | "cuda"))
+    {
+        GpuPayload::Rtx
+    } else {
+        GpuPayload::None
+    }
+}
+
 /// Whether an item has GPU/hardware affinity for GPU-idle scheduling pokes.
 pub fn item_has_gpu_affinity(kind: &str, labels: &str) -> bool {
-    if matches!(kind.trim().to_ascii_lowercase().as_str(), "perf" | "duel") {
-        return true;
+    item_gpu_payload(kind, labels) != GpuPayload::None
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct LiveHardwareAvailability {
+    pub rtx_total: usize,
+    pub rtx_free: usize,
+    pub rtx_queued: usize,
+    pub sparks_configured: bool,
+    pub sparks_free_locks: Vec<String>,
+}
+
+impl LiveHardwareAvailability {
+    pub fn fits_now(&self, payload: GpuPayload) -> bool {
+        match payload {
+            GpuPayload::None => true,
+            GpuPayload::Rtx => self.rtx_total == 0 || self.rtx_free >= 1,
+            GpuPayload::TwoRtx => self.rtx_total == 0 || (self.rtx_free >= 2 && self.rtx_queued == 0),
+            GpuPayload::Sparks => !self.sparks_configured || !self.sparks_free_locks.is_empty(),
+        }
     }
-    parse_item_labels(labels)
-        .iter()
-        .any(|t| matches!(t.as_str(), "gpu" | "duel" | "bench" | "kernel" | "quant" | "cuda"))
+
+    pub fn summary(&self) -> String {
+        let mut parts = Vec::new();
+        if self.rtx_total > 0 {
+            if self.rtx_queued > 0 {
+                parts.push(format!(
+                    "rtx={}/{} (q={})",
+                    self.rtx_free, self.rtx_total, self.rtx_queued
+                ));
+            } else {
+                parts.push(format!("rtx={}/{} free", self.rtx_free, self.rtx_total));
+            }
+        }
+        if self.sparks_configured {
+            if self.sparks_free_locks.is_empty() {
+                parts.push("sparks=busy".to_string());
+            } else {
+                parts.push(format!("sparks=free [{}]", self.sparks_free_locks.join(",")));
+            }
+        }
+        if parts.is_empty() {
+            "hw=untracked".to_string()
+        } else {
+            parts.join(", ")
+        }
+    }
+}
+
+fn is_local_rtx_lock_name(name: &str) -> bool {
+    name.strip_prefix("gpu")
+        .is_some_and(|rest| !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit()))
+}
+
+/// Read-only snapshot of live RTX (`gpu0`/`gpu1`) and Sparks/off-grid Spark lock headroom.
+pub fn live_hardware_availability(ws: &Workspace, conn: &Connection) -> LiveHardwareAvailability {
+    use std::collections::{BTreeSet, HashMap};
+
+    let mut held_by_res: HashMap<String, usize> = HashMap::new();
+    if let Ok(mut stmt) = conn.prepare(
+        "SELECT resource, COUNT(*) FROM resource_allocations GROUP BY resource",
+    ) {
+        if let Ok(rows) = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))) {
+            for (res, cnt) in rows.flatten() {
+                held_by_res.insert(res, cnt.max(0) as usize);
+            }
+        }
+    }
+
+    let mut queued_by_res: HashMap<String, usize> = HashMap::new();
+    if let Ok(mut stmt) = conn.prepare(
+        "SELECT resources_json FROM resource_tickets WHERE state = 'queued'",
+    ) {
+        if let Ok(rows) = stmt.query_map([], |r| r.get::<_, String>(0)) {
+            for raw in rows.flatten() {
+                if let Ok(locks) = serde_json::from_str::<Vec<String>>(&raw) {
+                    for lock in locks {
+                        *queued_by_res.entry(lock).or_insert(0) += 1;
+                    }
+                }
+            }
+        }
+    }
+
+    let mut all_res: BTreeSet<String> = BTreeSet::new();
+    for r in &ws.config.resources.order {
+        all_res.insert(r.clone());
+    }
+    for r in ws.config.resources.definitions.keys() {
+        all_res.insert(r.clone());
+    }
+
+    // Collect off-grid Spark / LAN-seed pool locks (members + fallback) alongside `sparks`.
+    let mut spark_locks: Vec<String> = Vec::new();
+    let mut push_spark = |name: &str| {
+        if !spark_locks.iter().any(|x| x == name) {
+            spark_locks.push(name.to_string());
+        }
+    };
+    if all_res.contains("sparks") {
+        push_spark("sparks");
+    }
+    for (pool_name, pool) in &ws.config.resources.pools {
+        let lp = pool_name.to_ascii_lowercase();
+        if lp.contains("spark") || lp.contains("lan_seed") || lp.contains("offgrid") {
+            for m in &pool.members {
+                if all_res.contains(m) {
+                    push_spark(m);
+                }
+            }
+            for f in &pool.fallback {
+                if all_res.contains(f) {
+                    push_spark(f);
+                }
+            }
+        }
+    }
+    for name in &all_res {
+        if is_local_rtx_lock_name(name)
+            || matches!(name.as_str(), "build" | "cpu-gate" | "maxq" | "maxq-build")
+        {
+            continue;
+        }
+        let desc = ws
+            .config
+            .resources
+            .definitions
+            .get(name)
+            .map(|d| d.description.to_ascii_lowercase())
+            .unwrap_or_default();
+        let lname = name.to_ascii_lowercase();
+        if lname.contains("spark") || desc.contains("spark") || desc.contains("gb10") {
+            push_spark(name);
+        }
+    }
+
+    let mut avail = LiveHardwareAvailability::default();
+    for name in &all_res {
+        if is_local_rtx_lock_name(name) {
+            let cap = ws
+                .config
+                .resources
+                .definitions
+                .get(name)
+                .map(|d| d.capacity.max(1))
+                .unwrap_or(1);
+            let held = *held_by_res.get(name).unwrap_or(&0);
+            let queued = *queued_by_res.get(name).unwrap_or(&0);
+            avail.rtx_total += cap;
+            avail.rtx_queued += queued;
+            if queued == 0 {
+                avail.rtx_free += cap.saturating_sub(held);
+            }
+        }
+    }
+
+    if !spark_locks.is_empty() {
+        avail.sparks_configured = true;
+        for name in spark_locks {
+            let cap = ws
+                .config
+                .resources
+                .definitions
+                .get(&name)
+                .map(|d| d.capacity.max(1))
+                .unwrap_or(1);
+            let held = *held_by_res.get(&name).unwrap_or(&0);
+            let queued = *queued_by_res.get(&name).unwrap_or(&0);
+            if held < cap && queued == 0 {
+                avail.sparks_free_locks.push(name);
+            }
+        }
+    }
+
+    avail
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -736,6 +986,8 @@ pub struct PokeCandidateItem {
     pub is_active_milestone: bool,
     pub pinned_target: Option<String>,
     pub gpu_affinity: bool,
+    pub gpu_payload: String,
+    pub hw_fits_now: bool,
     pub donor_owned: bool,
     pub active_worktrees: i64,
     pub title: String,
@@ -751,6 +1003,8 @@ pub struct PokeStalledItem {
     pub milestone_title: Option<String>,
     pub is_active_milestone: bool,
     pub gpu_affinity: bool,
+    pub gpu_payload: String,
+    pub hw_fits_now: bool,
     pub idle_mins: i64,
     pub peer_running_subagents: i64,
     pub peer_running_jobs: i64,
@@ -780,6 +1034,7 @@ pub struct SchedulingPokePlan {
     pub active_milestone_title: Option<String>,
     pub held_hw_locks: i64,
     pub running_gpu_jobs: i64,
+    pub hw_summary: String,
     pub gpu_avg_util_pct: Option<f64>,
     pub rebase_risk: String,
     pub stalled_in_progress: Vec<PokeStalledItem>,
@@ -877,6 +1132,8 @@ pub fn build_scheduling_poke_plan_at(
     let conserve_below = ws.config.budget.conserve_below_pct;
     let max_candidates = ws.config.budget.pacing_poke_max_candidates.max(1);
     let (held_hw_locks, running_gpu_jobs) = count_active_gpu_or_hw_work(conn);
+    let hw_avail = live_hardware_availability(ws, conn);
+    let hw_summary = hw_avail.summary();
 
     let cutoff_3h = (now - chrono::Duration::hours(3))
         .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
@@ -1306,7 +1563,9 @@ pub fn build_scheduling_poke_plan_at(
                 .and_then(|op| peers.iter().find(|p| p.peer_id == op));
             let peer_running_subagents = owner_snap.map(|p| p.running_subagents).unwrap_or(0);
             let peer_running_jobs = owner_snap.map(|p| p.running_jobs).unwrap_or(0);
-            let gpu_affinity = item_has_gpu_affinity(&item_kind, &labels);
+            let payload = item_gpu_payload(&item_kind, &labels);
+            let gpu_affinity = payload != GpuPayload::None;
+            let hw_fits_now = hw_avail.fits_now(payload);
 
             let is_stalled = (peer_running_subagents == 0 && idle_mins >= 10)
                 || idle_mins >= 30
@@ -1333,6 +1592,8 @@ pub fn build_scheduling_poke_plan_at(
                 milestone_title,
                 is_active_milestone,
                 gpu_affinity,
+                gpu_payload: payload.as_tag().to_string(),
+                hw_fits_now,
                 idle_mins,
                 peer_running_subagents,
                 peer_running_jobs,
@@ -1343,12 +1604,15 @@ pub fn build_scheduling_poke_plan_at(
 
         stalled_in_progress.sort_by(|a, b| {
             let gpu_cmp = if kind == SchedulingPokeKind::GpuIdle {
-                b.gpu_affinity.cmp(&a.gpu_affinity)
+                b.gpu_affinity
+                    .cmp(&a.gpu_affinity)
+                    .then_with(|| b.hw_fits_now.cmp(&a.hw_fits_now))
             } else {
                 std::cmp::Ordering::Equal
             };
             gpu_cmp
                 .then_with(|| b.is_active_milestone.cmp(&a.is_active_milestone))
+                .then_with(|| b.hw_fits_now.cmp(&a.hw_fits_now))
                 .then_with(|| priority_rank(&a.priority).cmp(&priority_rank(&b.priority)))
                 .then_with(|| b.idle_mins.cmp(&a.idle_mins))
                 .then_with(|| a.id.cmp(&b.id))
@@ -1409,7 +1673,9 @@ pub fn build_scheduling_poke_plan_at(
         let donor_owned = owner_peer
             .as_deref()
             .is_some_and(|o| donor_peers.iter().any(|d| d == o));
-        let gpu_affinity = item_has_gpu_affinity(&item_kind, &labels);
+        let payload = item_gpu_payload(&item_kind, &labels);
+        let gpu_affinity = payload != GpuPayload::None;
+        let hw_fits_now = hw_avail.fits_now(payload);
         let milestone_title = milestone_id
             .and_then(|mid| open_milestones.get(&mid).map(|(t, _)| t.clone()));
         let is_active_milestone =
@@ -1445,6 +1711,8 @@ pub fn build_scheduling_poke_plan_at(
             is_active_milestone,
             pinned_target,
             gpu_affinity,
+            gpu_payload: payload.as_tag().to_string(),
+            hw_fits_now,
             donor_owned,
             active_worktrees,
             title: compact_snippet(ws, &title, 96),
@@ -1454,7 +1722,9 @@ pub fn build_scheduling_poke_plan_at(
 
     raw_candidates.sort_by(|a, b| {
         let gpu_cmp = if kind == SchedulingPokeKind::GpuIdle {
-            b.gpu_affinity.cmp(&a.gpu_affinity)
+            b.gpu_affinity
+                .cmp(&a.gpu_affinity)
+                .then_with(|| b.hw_fits_now.cmp(&a.hw_fits_now))
         } else {
             std::cmp::Ordering::Equal
         };
@@ -1471,6 +1741,7 @@ pub fn build_scheduling_poke_plan_at(
 
         gpu_cmp
             .then_with(|| b.is_active_milestone.cmp(&a.is_active_milestone))
+            .then_with(|| b.hw_fits_now.cmp(&a.hw_fits_now))
             .then_with(|| priority_rank(&a.priority).cmp(&priority_rank(&b.priority)))
             .then_with(|| b_pref.cmp(&a_pref))
             .then_with(|| a.active_worktrees.cmp(&b.active_worktrees))
@@ -1583,9 +1854,10 @@ pub fn build_scheduling_poke_plan_at(
         }
         SchedulingPokeKind::PacingSurplus | SchedulingPokeKind::Burst => {
             body.push_str(&format!(
-                "Zero-token pacing-surplus scheduling poke (held_hw_locks={}, running_gpu_jobs={}, gpu_avg={}, rebase_risk={}).\n\n",
+                "Zero-token pacing-surplus scheduling poke (held_hw_locks={}, running_gpu_jobs={}, hw=[{}], gpu_avg={}, rebase_risk={}).\n\n",
                 held_hw_locks,
                 running_gpu_jobs,
+                hw_summary,
                 gpu_avg.map(|u| format!("{u:.0}%")).unwrap_or_else(|| "?".to_string()),
                 budget.cluster.rebase_risk
             ));
@@ -1642,7 +1914,16 @@ pub fn build_scheduling_poke_plan_at(
                 s.is_active_milestone,
                 has_active_ms,
             );
-            let gpu_tag = if s.gpu_affinity { " [GPU]" } else { "" };
+            let gpu_tag = if s.gpu_affinity {
+                let p = if s.gpu_payload.is_empty() { "rtx" } else { s.gpu_payload.as_str() };
+                if s.hw_fits_now {
+                    format!(" [GPU:{p}]")
+                } else {
+                    format!(" [GPU:{p}:busy]")
+                }
+            } else {
+                String::new()
+            };
             body.push_str(&format!(
                 "- #{} [{}|{}|{}|owner={}|idle={}m|owner_subs={}|owner_jobs={}]{}: {}\n",
                 s.id,
@@ -1680,7 +1961,12 @@ pub fn build_scheduling_poke_plan_at(
             );
             let mut tags = Vec::new();
             if c.gpu_affinity {
-                tags.push("GPU".to_string());
+                let p = if c.gpu_payload.is_empty() { "rtx" } else { c.gpu_payload.as_str() };
+                if c.hw_fits_now {
+                    tags.push(format!("GPU:{p}"));
+                } else {
+                    tags.push(format!("GPU:{p}:busy"));
+                }
             }
             if let Some(ref pin) = c.pinned_target {
                 tags.push(format!("pin:{pin}"));
@@ -1754,6 +2040,7 @@ pub fn build_scheduling_poke_plan_at(
         active_milestone_title,
         held_hw_locks,
         running_gpu_jobs,
+        hw_summary,
         gpu_avg_util_pct: gpu_avg,
         rebase_risk: budget.cluster.rebase_risk,
         stalled_in_progress,
@@ -1762,6 +2049,242 @@ pub fn build_scheduling_poke_plan_at(
         subject,
         body,
     })
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SoftPacingItem {
+    pub id: i64,
+    pub priority: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub milestone: Option<String>,
+    pub is_active_milestone: bool,
+    pub hw_tag: String,
+    pub hw_fits_now: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub idle_mins: Option<i64>,
+    pub title: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SoftPacingHint {
+    pub peer_id: String,
+    pub role: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub weekly_remaining_pct: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hours_to_reset: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub actual_pct_per_hr: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub target_pct_per_hr: Option<f64>,
+    pub running_subagents: i64,
+    pub max_wip: usize,
+    pub hw_summary: String,
+    pub stalled: Vec<SoftPacingItem>,
+    pub candidates: Vec<SoftPacingItem>,
+    pub guidance: String,
+}
+
+fn hw_tag_for_payload(gpu_affinity: bool, gpu_payload: &str) -> &'static str {
+    if !gpu_affinity {
+        return "CPU";
+    }
+    match gpu_payload {
+        "2rtx" => "2RTX",
+        "sparks" => "SPARKS",
+        _ => "RTX",
+    }
+}
+
+/// Build a compact soft pacing hint for `peer_id` suitable for piggybacking on `mail inbox` and
+/// `peerswarm wait`. Returns `Ok(None)` unless `peer_id` currently has `SURPLUS` LLM headroom
+/// (`running_subagents < eff_max_wip` and under-burning vs reserve) and at least one actionable
+/// stalled/ready item exists.
+pub fn build_soft_pacing_hint(
+    ws: &Workspace,
+    conn: &Connection,
+    peer_id: &str,
+) -> Result<Option<SoftPacingHint>> {
+    build_soft_pacing_hint_at(ws, conn, peer_id, Utc::now())
+}
+
+pub fn build_soft_pacing_hint_at(
+    ws: &Workspace,
+    conn: &Connection,
+    peer_id: &str,
+    now: DateTime<Utc>,
+) -> Result<Option<SoftPacingHint>> {
+    let Some(peer_cfg) = ws.config.peers.get(peer_id) else {
+        return Ok(None);
+    };
+    let plan = build_scheduling_poke_plan_at(ws, conn, SchedulingPokeKind::PacingSurplus, now, None)?;
+    let Some(peer_snap) = plan.peers.iter().find(|p| p.peer_id == peer_id) else {
+        return Ok(None);
+    };
+    if peer_snap.role != "surplus" {
+        return Ok(None);
+    }
+
+    let hw = live_hardware_availability(ws, conn);
+    let rtx_idle = hw.rtx_total > 0 && hw.rtx_free > 0;
+
+    let mut stalled_src: Vec<&PokeStalledItem> = plan
+        .stalled_in_progress
+        .iter()
+        .filter(|s| s.owner_peer.as_deref() == Some(peer_id))
+        .collect();
+    stalled_src.sort_by(|a, b| {
+        b.hw_fits_now
+            .cmp(&a.hw_fits_now)
+            .then_with(|| {
+                if rtx_idle {
+                    b.gpu_affinity.cmp(&a.gpu_affinity)
+                } else {
+                    std::cmp::Ordering::Equal
+                }
+            })
+            .then_with(|| b.is_active_milestone.cmp(&a.is_active_milestone))
+            .then_with(|| priority_rank(&a.priority).cmp(&priority_rank(&b.priority)))
+            .then_with(|| b.idle_mins.cmp(&a.idle_mins))
+            .then_with(|| a.id.cmp(&b.id))
+    });
+    let stalled: Vec<SoftPacingItem> = stalled_src
+        .into_iter()
+        .take(2)
+        .map(|s| SoftPacingItem {
+            id: s.id,
+            priority: s.priority.clone(),
+            milestone: s.milestone_title.clone(),
+            is_active_milestone: s.is_active_milestone,
+            hw_tag: hw_tag_for_payload(s.gpu_affinity, &s.gpu_payload).to_string(),
+            hw_fits_now: s.hw_fits_now,
+            idle_mins: Some(s.idle_mins),
+            title: s.title.clone(),
+        })
+        .collect();
+
+    let mut cand_src: Vec<&PokeCandidateItem> = plan
+        .candidates
+        .iter()
+        .filter(|c| {
+            c.pinned_target
+                .as_deref()
+                .map(|pin| item_matches_peer_pin(pin, peer_id, &peer_cfg.vendor))
+                .unwrap_or(true)
+        })
+        .collect();
+    cand_src.sort_by(|a, b| {
+        let a_self_or_free = a.owner_peer.is_none()
+            || a.owner_peer.as_deref() == Some(peer_id)
+            || a.donor_owned;
+        let b_self_or_free = b.owner_peer.is_none()
+            || b.owner_peer.as_deref() == Some(peer_id)
+            || b.donor_owned;
+        b.hw_fits_now
+            .cmp(&a.hw_fits_now)
+            .then_with(|| {
+                if rtx_idle {
+                    b.gpu_affinity.cmp(&a.gpu_affinity)
+                } else {
+                    std::cmp::Ordering::Equal
+                }
+            })
+            .then_with(|| b.is_active_milestone.cmp(&a.is_active_milestone))
+            .then_with(|| priority_rank(&a.priority).cmp(&priority_rank(&b.priority)))
+            .then_with(|| b_self_or_free.cmp(&a_self_or_free))
+            .then_with(|| a.active_worktrees.cmp(&b.active_worktrees))
+            .then_with(|| a.id.cmp(&b.id))
+    });
+    let candidates: Vec<SoftPacingItem> = cand_src
+        .into_iter()
+        .take(3)
+        .map(|c| SoftPacingItem {
+            id: c.id,
+            priority: c.priority.clone(),
+            milestone: c.milestone_title.clone(),
+            is_active_milestone: c.is_active_milestone,
+            hw_tag: hw_tag_for_payload(c.gpu_affinity, &c.gpu_payload).to_string(),
+            hw_fits_now: c.hw_fits_now,
+            idle_mins: None,
+            title: c.title.clone(),
+        })
+        .collect();
+
+    if stalled.is_empty() && candidates.is_empty() {
+        return Ok(None);
+    }
+
+    Ok(Some(SoftPacingHint {
+        peer_id: peer_id.to_string(),
+        role: peer_snap.role.clone(),
+        weekly_remaining_pct: peer_snap.weekly_remaining_pct,
+        hours_to_reset: peer_snap.hours_to_reset,
+        actual_pct_per_hr: peer_snap.actual_pct_per_hr,
+        target_pct_per_hr: peer_snap.target_pct_per_hr,
+        running_subagents: peer_snap.running_subagents,
+        max_wip: peer_snap.max_wip,
+        hw_summary: plan.hw_summary,
+        stalled,
+        candidates,
+        guidance: "Start 1-2 items that fit free capacity in parallel subagents if agent capacity allows (keep main coordinator turn short).".to_string(),
+    }))
+}
+
+pub fn format_soft_pacing_hint(hint: &SoftPacingHint) -> String {
+    let mut meta = Vec::new();
+    if let Some(w) = hint.weekly_remaining_pct {
+        meta.push(format!("{w:.0}% left"));
+    }
+    if let Some(h) = hint.hours_to_reset {
+        meta.push(format!("{h:.0}h to reset"));
+    }
+    if let (Some(a), Some(t)) = (hint.actual_pct_per_hr, hint.target_pct_per_hr) {
+        meta.push(format!("burn {a:.2}/{t:.2}%/h"));
+    }
+    meta.push(format!("subs={}/{}", hint.running_subagents, hint.max_wip));
+
+    let mut out = format!(
+        "[pacing] {} is {} ({} | HW: {})\n  {}\n",
+        hint.peer_id,
+        hint.role.to_ascii_uppercase(),
+        meta.join(", "),
+        hint.hw_summary,
+        hint.guidance
+    );
+
+    let fmt_item = |it: &SoftPacingItem| {
+        let ms = it
+            .milestone
+            .as_deref()
+            .map(|m| if it.is_active_milestone { format!("|{m}") } else { format!("|{m}:other") })
+            .unwrap_or_default();
+        let hw = if it.hw_fits_now {
+            it.hw_tag.clone()
+        } else {
+            format!("{}:busy", it.hw_tag)
+        };
+        let idle = it
+            .idle_mins
+            .map(|m| {
+                if m >= 120 {
+                    format!(" (idle {}h)", m / 60)
+                } else {
+                    format!(" (idle {m}m)")
+                }
+            })
+            .unwrap_or_default();
+        format!("#{} [{}{}|{}] {}{}", it.id, it.priority, ms, hw, it.title, idle)
+    };
+
+    for (idx, it) in hint.stalled.iter().enumerate() {
+        let prefix = if idx == 0 { "  stalled: " } else { "           " };
+        out.push_str(&format!("{prefix}{}\n", fmt_item(it)));
+    }
+    for (idx, it) in hint.candidates.iter().enumerate() {
+        let prefix = if idx == 0 { "  ready:   " } else { "           " };
+        out.push_str(&format!("{prefix}{}\n", fmt_item(it)));
+    }
+    out.trim_end().to_string()
 }
 
 /// Dispatch a built scheduling poke plan to `plan.selector_peer`, recording shared settle cooldown.
@@ -3396,5 +3919,228 @@ plan_usd = 500
         let cx_busy = plan_busy.peers.iter().find(|p| p.peer_id == "codex").unwrap();
         assert_eq!(cx_busy.live_exec, 6);
         assert_eq!(cx_busy.role, "balanced", "codex with 6/6 live subagents must leave SURPLUS");
+    }
+
+    #[test]
+    fn gpu_payload_labels_and_live_hw_fit_distinguish_rtx_2rtx_sparks_offgrid_and_cpu() {
+        assert_eq!(item_gpu_payload("perf", "cpu-only"), GpuPayload::None);
+        assert_eq!(item_gpu_payload("feature", ""), GpuPayload::None);
+        assert_eq!(item_gpu_payload("feature", "rtx"), GpuPayload::Rtx);
+        assert_eq!(item_gpu_payload("perf", ""), GpuPayload::Rtx);
+        assert_eq!(item_gpu_payload("feature", "2rtx,v8"), GpuPayload::TwoRtx);
+        assert_eq!(item_gpu_payload("perf", "tp2"), GpuPayload::TwoRtx);
+        assert_eq!(item_gpu_payload("feature", "sparks"), GpuPayload::Sparks);
+        assert_eq!(item_gpu_payload("perf", "sparks-only"), GpuPayload::Sparks);
+        assert_eq!(item_gpu_payload("task", "gb10"), GpuPayload::Sparks);
+
+        let tmp = tempfile::tempdir().unwrap();
+        let toml = r#"[project]
+name = "test"
+state_dir = "peerswarm.state"
+master = "agy"
+
+[peers.agy]
+cli = "agy"
+vendor = "google"
+model = "gemini-4-neon-high"
+
+[resources]
+order = ["sparks", "gpu0", "gpu1", "kakapo", "cassowary"]
+
+[resources.definitions.sparks]
+capacity = 1
+description = "Serving Spark pool"
+
+[resources.definitions.gpu0]
+capacity = 1
+description = "raptor RTX GPU 0"
+
+[resources.definitions.gpu1]
+capacity = 1
+description = "raptor RTX GPU 1"
+
+[resources.definitions.kakapo]
+capacity = 1
+description = "LAN-only GB10 build seed"
+
+[resources.definitions.cassowary]
+capacity = 2
+description = "LAN-only GB10 build seed"
+
+[resources.pools.lan_seeds]
+members = ["kakapo", "cassowary"]
+"#;
+        std::fs::write(tmp.path().join("peerswarm.toml"), toml).unwrap();
+        let ws = crate::config::Workspace::load_from_root(tmp.path().to_path_buf()).unwrap();
+        std::fs::create_dir_all(&ws.work_dir).unwrap();
+        let conn = crate::db::open_workspace_db(&ws).unwrap();
+        let now_s = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+
+        // Hold gpu0, gpu1, sparks, and kakapo — leave only off-grid cassowary free!
+        conn.execute(
+            "INSERT INTO resource_tickets (seq, owner, pid, pid_start_ticks, resources_json, state, created_at)
+             VALUES (1, 'agy', 1, 1, '[\"gpu0\",\"gpu1\",\"sparks\",\"kakapo\"]', 'held', ?1)",
+            params![now_s],
+        ).unwrap();
+        for res in ["gpu0", "gpu1", "sparks", "kakapo"] {
+            conn.execute(
+                "INSERT INTO resource_allocations (ticket_seq, resource, slot_index) VALUES (1, ?1, 0)",
+                params![res],
+            ).unwrap();
+        }
+        let hw1 = live_hardware_availability(&ws, &conn);
+        assert_eq!((hw1.rtx_free, hw1.rtx_total), (0, 2));
+        assert!(!hw1.fits_now(GpuPayload::Rtx));
+        assert!(!hw1.fits_now(GpuPayload::TwoRtx));
+        assert!(hw1.fits_now(GpuPayload::Sparks), "off-grid cassowary free must allow sparks-only work: {:?}", hw1);
+        assert_eq!(hw1.sparks_free_locks, vec!["cassowary".to_string()]);
+        assert!(hw1.fits_now(GpuPayload::None));
+
+        // Free gpu0 -> 1x RTX fits, 2x RTX still does not.
+        conn.execute("DELETE FROM resource_allocations WHERE resource = 'gpu0'", []).unwrap();
+        let hw2 = live_hardware_availability(&ws, &conn);
+        assert_eq!(hw2.rtx_free, 1);
+        assert!(hw2.fits_now(GpuPayload::Rtx));
+        assert!(!hw2.fits_now(GpuPayload::TwoRtx));
+
+        // Free gpu1 -> 2x RTX fits, until a queued waiter appears on gpu1.
+        conn.execute("DELETE FROM resource_allocations WHERE resource = 'gpu1'", []).unwrap();
+        let hw3 = live_hardware_availability(&ws, &conn);
+        assert_eq!(hw3.rtx_free, 2);
+        assert!(hw3.fits_now(GpuPayload::TwoRtx));
+        conn.execute(
+            "INSERT INTO resource_tickets (seq, owner, pid, pid_start_ticks, resources_json, state, created_at)
+             VALUES (2, 'claude', 2, 2, '[\"gpu1\"]', 'queued', ?1)",
+            params![now_s],
+        ).unwrap();
+        let hw4 = live_hardware_availability(&ws, &conn);
+        assert_eq!((hw4.rtx_free, hw4.rtx_queued), (1, 1));
+        assert!(hw4.fits_now(GpuPayload::Rtx));
+        assert!(!hw4.fits_now(GpuPayload::TwoRtx));
+    }
+
+    #[test]
+    fn soft_pacing_hint_fires_only_for_surplus_peers_and_ranks_by_free_hw() {
+        let tmp = tempfile::tempdir().unwrap();
+        let toml = r#"[project]
+name = "test"
+state_dir = "peerswarm.state"
+master = "agy"
+
+[budget]
+max_concurrent_wip_per_peer = 6
+pacing_poke_min_surplus_pct = 5.0
+
+[peers.agy]
+cli = "agy"
+vendor = "google"
+model = "gemini-4-neon-high"
+
+[peers.codex]
+cli = "codex"
+vendor = "openai"
+model = "gpt-6.2-sol"
+plan_usd = 500
+
+[resources]
+order = ["sparks", "gpu0", "gpu1", "cassowary"]
+
+[resources.definitions.sparks]
+capacity = 1
+description = "Serving Spark pool"
+
+[resources.definitions.gpu0]
+capacity = 1
+description = "raptor RTX GPU 0"
+
+[resources.definitions.gpu1]
+capacity = 1
+description = "raptor RTX GPU 1"
+
+[resources.definitions.cassowary]
+capacity = 2
+description = "LAN-only GB10 build seed"
+
+[resources.pools.lan_seeds]
+members = ["cassowary"]
+"#;
+        std::fs::write(tmp.path().join("peerswarm.toml"), toml).unwrap();
+        let ws = crate::config::Workspace::load_from_root(tmp.path().to_path_buf()).unwrap();
+        std::fs::create_dir_all(&ws.work_dir).unwrap();
+        let conn = crate::db::open_workspace_db(&ws).unwrap();
+
+        let now = Utc::now();
+        let now_s = now.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let reset_far = (now + chrono::Duration::hours(160)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+
+        conn.execute(
+            "UPDATE accounts SET weekly_remaining_pct = 98.0, weekly_resets_at = ?1, last_checked_at = ?2 WHERE peer_id = 'codex'",
+            params![reset_far, now_s],
+        ).unwrap();
+        conn.execute(
+            "UPDATE accounts SET weekly_remaining_pct = 4.0, weekly_resets_at = ?1, last_checked_at = ?2 WHERE peer_id = 'agy'",
+            params![reset_far, now_s],
+        ).unwrap();
+
+        // Occupy both RTX GPUs; leave cassowary (off-grid Spark) free.
+        conn.execute(
+            "INSERT INTO resource_tickets (seq, owner, pid, pid_start_ticks, resources_json, state, created_at)
+             VALUES (1, 'agy', 1, 1, '[\"gpu0\",\"gpu1\",\"sparks\"]', 'held', ?1)",
+            params![now_s],
+        ).unwrap();
+        for res in ["gpu0", "gpu1", "sparks"] {
+            conn.execute(
+                "INSERT INTO resource_allocations (ticket_seq, resource, slot_index) VALUES (1, ?1, 0)",
+                params![res],
+            ).unwrap();
+        }
+
+        // Open candidates: P0 2rtx (busy), P1 sparks-only (fits!), P1 cpu-only (fits!), P0 pinned to agy (excluded).
+        conn.execute(
+            "INSERT INTO items (title, kind, status, priority, tier, labels, created_at, updated_at) VALUES ('Dual RTX sweep', 'perf', 'open', 'p0', 'standard', '2rtx', ?1, ?1)",
+            params![now_s],
+        ).unwrap();
+        let id_2rtx = conn.last_insert_rowid();
+        conn.execute(
+            "INSERT INTO items (title, kind, status, priority, tier, labels, created_at, updated_at) VALUES ('Spark off-grid kernel check', 'perf', 'open', 'p1', 'standard', 'sparks', ?1, ?1)",
+            params![now_s],
+        ).unwrap();
+        let id_sparks = conn.last_insert_rowid();
+        conn.execute(
+            "INSERT INTO items (title, kind, status, priority, tier, labels, created_at, updated_at) VALUES ('CPU parser cleanup', 'feature', 'open', 'p1', 'standard', 'cpu-only', ?1, ?1)",
+            params![now_s],
+        ).unwrap();
+        let id_cpu = conn.last_insert_rowid();
+        conn.execute(
+            "INSERT INTO items (title, kind, status, priority, tier, labels, created_at, updated_at) VALUES ('Agy exclusive', 'feature', 'open', 'p0', 'standard', 'pin:agy', ?1, ?1)",
+            params![now_s],
+        ).unwrap();
+        let id_agy_pin = conn.last_insert_rowid();
+
+        // Donor peer gets NO soft pacing hint.
+        assert!(build_soft_pacing_hint_at(&ws, &conn, "agy", now).unwrap().is_none());
+
+        // Surplus codex gets soft pacing hint with fitting items (sparks + cpu) ranked BEFORE busy 2rtx, excluding pin:agy.
+        let hint = build_soft_pacing_hint_at(&ws, &conn, "codex", now)
+            .unwrap()
+            .expect("surplus codex must receive soft pacing hint");
+        let ids: Vec<i64> = hint.candidates.iter().map(|c| c.id).collect();
+        assert!(!ids.contains(&id_agy_pin), "pin:agy must not be suggested to codex: {ids:?}");
+        assert_eq!(ids, vec![id_sparks, id_cpu, id_2rtx], "fitting sparks+cpu items must rank ahead of busy 2rtx: {:?}", hint.candidates);
+        let txt = format_soft_pacing_hint(&hint);
+        assert!(txt.contains("[pacing] codex is SURPLUS"), "txt:\n{txt}");
+        assert!(txt.contains("|SPARKS]"), "txt:\n{txt}");
+        assert!(txt.contains("|CPU]"), "txt:\n{txt}");
+        assert!(txt.contains("|2RTX:busy]"), "txt:\n{txt}");
+
+        // Once codex saturates 6/6 subagents, hint disappears cleanly.
+        for i in 0..6 {
+            conn.execute(
+                "INSERT INTO subagents (id, peer_id, parent_session_id, name, role, model, brief, status, started_at, last_seen_at)
+                 VALUES (?1, 'codex', 'main', ?2, 'worker', 'gpt-6.2-sol', 'work', 'running', ?3, ?3)",
+                params![format!("codex:s-{i}"), format!("s-{i}"), now_s],
+            ).unwrap();
+        }
+        assert!(build_soft_pacing_hint_at(&ws, &conn, "codex", now).unwrap().is_none());
     }
 }

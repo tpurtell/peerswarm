@@ -1157,29 +1157,34 @@ pub fn run(cli: Cli) -> Result<i32> {
                     let msgs = mail::inbox(&conn, &p, unread, limit)?;
                     if json_mode {
                         println!("{}", serde_json::to_string_pretty(&msgs)?);
-                    } else if msgs.is_empty() {
-                        println!("No {}messages for {p}.", if unread { "unread " } else { "" });
                     } else {
-                        for m in &msgs {
-                            let state = if m.acked_at.is_some() {
-                                "acked"
-                            } else if m.read_at.is_some() {
-                                "read"
-                            } else {
-                                "NEW"
-                            };
-                            println!(
-                                "#{} [{}|{}|{}] {} from={} thread={} subj={:?}{}",
-                                m.id,
-                                state,
-                                m.priority,
-                                m.kind,
-                                &m.created_at,
-                                m.from_peer,
-                                m.thread_id,
-                                m.subject,
-                                m.item_id.map(|i| format!(" item=#{i}")).unwrap_or_default()
-                            );
+                        if msgs.is_empty() {
+                            println!("No {}messages for {p}.", if unread { "unread " } else { "" });
+                        } else {
+                            for m in &msgs {
+                                let state = if m.acked_at.is_some() {
+                                    "acked"
+                                } else if m.read_at.is_some() {
+                                    "read"
+                                } else {
+                                    "NEW"
+                                };
+                                println!(
+                                    "#{} [{}|{}|{}] {} from={} thread={} subj={:?}{}",
+                                    m.id,
+                                    state,
+                                    m.priority,
+                                    m.kind,
+                                    &m.created_at,
+                                    m.from_peer,
+                                    m.thread_id,
+                                    m.subject,
+                                    m.item_id.map(|i| format!(" item=#{i}")).unwrap_or_default()
+                                );
+                            }
+                        }
+                        if let Ok(Some(hint)) = schedule::build_soft_pacing_hint(&ws, &conn, &p) {
+                            println!("\n{}", schedule::format_soft_pacing_hint(&hint));
                         }
                     }
                 }
@@ -1266,21 +1271,26 @@ pub fn run(cli: Cli) -> Result<i32> {
             let wake = mail::wait_for_events(&ws, &conn, &p, timeout, poll_ms, merges)?;
             if json_mode {
                 println!("{}", serde_json::to_string_pretty(&wake)?);
-            } else if wake.woken {
-                println!(
-                    "Woke peer '{}': {} unread mail, {} pending reviews, {} pending / {} approved merges, {} open assigned items",
-                    wake.peer,
-                    wake.unread_messages.len(),
-                    wake.pending_reviews,
-                    wake.pending_merges,
-                    wake.approved_merges,
-                    wake.open_assigned_items
-                );
-                for m in &wake.unread_messages {
-                    println!("  mail #{} [{}|{}] from={}: {}", m.id, m.priority, m.kind, m.from_peer, m.subject);
-                }
             } else {
-                println!("Wait timed out for '{}' after {}s", wake.peer, timeout);
+                if wake.woken {
+                    println!(
+                        "Woke peer '{}': {} unread mail, {} pending reviews, {} pending / {} approved merges, {} open assigned items",
+                        wake.peer,
+                        wake.unread_messages.len(),
+                        wake.pending_reviews,
+                        wake.pending_merges,
+                        wake.approved_merges,
+                        wake.open_assigned_items
+                    );
+                    for m in &wake.unread_messages {
+                        println!("  mail #{} [{}|{}] from={}: {}", m.id, m.priority, m.kind, m.from_peer, m.subject);
+                    }
+                } else {
+                    println!("Wait timed out for '{}' after {}s", wake.peer, timeout);
+                }
+                if let Some(ref hint) = wake.pacing_hint {
+                    println!("\n{}", schedule::format_soft_pacing_hint(hint));
+                }
             }
             Ok(if wake.woken { 0 } else { resource::EXIT_MAX_RUN_OVERRAN })
         }
