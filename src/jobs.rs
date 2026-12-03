@@ -4394,6 +4394,67 @@ fn check_local_supervisor_state(
     }
 }
 
+fn read_local_exit_code(ws: &Workspace, job: &JobRecord) -> Option<i64> {
+    resolve_local_exit_path(ws, job)
+        .and_then(|p| std::fs::read_to_string(p).ok())
+        .and_then(|raw| raw.trim().parse::<i64>().ok())
+}
+
+/// A local runner may have been started via setsid while the systemd user manager was
+/// unavailable. Recovery of the manager does not transfer that process into a unit:
+/// LoadState=not-found is not evidence that the runner exited (#221).
+fn reconcile_local_job_without_active_unit(
+    ws: &Workspace,
+    conn: &Connection,
+    observed: &JobRecord,
+    unit: Option<LocalUnitState>,
+) -> Result<bool> {
+    // The launcher may have recorded the supervisor PID while we were querying systemd.
+    // Do not conclude anything while launch itself is in flight; once it ends, read the
+    // latest PID identity before treating the potentially stale unit observation as final.
+    if observed.pid.is_none()
+        && observed.launcher_pid.is_some_and(|pid| {
+            is_process_alive(pid, observed.launcher_pid_start_ticks.unwrap_or(0))
+        })
+    {
+        return Ok(false);
+    }
+    let job = get_job(conn, observed.id)?;
+    if job.status != "running" {
+        return Ok(false);
+    }
+    if job.pid.is_some_and(|pid| is_process_alive(pid, job.pid_start_ticks.unwrap_or(0))) {
+        conn.execute(
+            "UPDATE jobs SET last_checked_at = ?1 WHERE id = ?2 AND status = 'running'",
+            params![now_iso(), job.id],
+        )?;
+        return Ok(false);
+    }
+
+    // Re-read the receipt after checking process liveness: the atomic rename may have
+    // happened since the collector's first read, just before the supervisor exited.
+    // A managed runner without this receipt must NEVER be inferred successful merely
+    // because a PID or collected unit disappeared (or reports the default status 0).
+    let code = read_local_exit_code(ws, &job).or_else(|| match unit {
+        Some(LocalUnitState::Failed { code }) => Some(code.filter(|&c| c != 0).unwrap_or(1)),
+        Some(LocalUnitState::Inactive { code }) if job.exit_file.is_empty() => {
+            // Adopted systemd units have no managed-runner receipt.
+            Some(code.unwrap_or(1))
+        }
+        Some(LocalUnitState::Inactive { code }) => Some(code.filter(|&c| c != 0).unwrap_or(1)),
+        Some(LocalUnitState::NotFound) | None if job.pid.is_some() || job.launcher_pid.is_some() => {
+            Some(1)
+        }
+        // Unknown unit with no recorded process is not authoritative completion.
+        _ => None,
+    });
+    if let Some(code) = code {
+        mark_job_finished(ws, conn, job.id, code)?;
+        return Ok(true);
+    }
+    Ok(false)
+}
+
 /// Refresh a single durable job's live status, respecting an optional overall deadline for both
 /// local systemd queries and remote SSH probes. Returns `Ok(true)` if the job transitioned to a
 /// terminal state.
@@ -4489,16 +4550,13 @@ pub fn refresh_single_job(
     let now = now_iso();
     match effective_exec_mode(&job) {
         "local" | "colab" => {
-            // 1. Check exit file first (most reliable even after systemd `--collect` unloads unit)
-            if let Some(exit_p) = resolve_local_exit_path(ws, &job) {
-                if let Ok(raw) = std::fs::read_to_string(&exit_p) {
-                    if let Ok(code) = raw.trim().parse::<i64>() {
-                        let _ = mark_job_finished(ws, conn, job.id, code);
-                        return Ok(true);
-                    }
-                }
+            // 1. The atomic runner receipt is authoritative, even after --collect unloads the unit.
+            if let Some(code) = read_local_exit_code(ws, &job) {
+                mark_job_finished(ws, conn, job.id, code)?;
+                return Ok(true);
             }
-            // 2. Check systemd user unit state (authoritative — never treat query failure as exit 0)
+            // 2. A live systemd unit is authoritative; absence of a unit is not sufficient
+            // proof of completion because local launch can fall back to a detached process.
             if systemd_user_available() {
                 match query_local_systemd_state(&job.unit_name, deadline) {
                     LocalUnitState::Active { pid } => {
@@ -4508,58 +4566,17 @@ pub fn refresh_single_job(
                             params![pid, pid_ticks, now, job.id],
                         );
                     }
-                    LocalUnitState::Failed { code } => {
-                        let _ = mark_job_finished(ws, conn, job.id, code.unwrap_or(1));
-                        return Ok(true);
-                    }
-                    LocalUnitState::Inactive { code } => {
-                        let _ = mark_job_finished(ws, conn, job.id, code.unwrap_or(0));
-                        return Ok(true);
-                    }
-                    LocalUnitState::NotFound => {
-                        // Re-check exit file once in case it landed right as `--collect` unloaded the unit
-                        if let Some(exit_p) = resolve_local_exit_path(ws, &job) {
-                            if let Ok(raw) = std::fs::read_to_string(&exit_p) {
-                                if let Ok(code) = raw.trim().parse::<i64>() {
-                                    let _ = mark_job_finished(ws, conn, job.id, code);
-                                    return Ok(true);
-                                }
-                            }
-                        }
-                        if job.pid.is_some() {
-                            let _ = mark_job_finished(ws, conn, job.id, 0);
-                            return Ok(true);
-                        }
-                        // Recover from launcher crash before `systemd-run` recorded PID
-                        if let Some(lpid) = job.launcher_pid {
-                            if !is_process_alive(lpid, job.launcher_pid_start_ticks.unwrap_or(0)) {
-                                let _ = mark_job_finished(ws, conn, job.id, 1);
-                                return Ok(true);
-                            }
-                        }
+                    ended @ (LocalUnitState::Failed { .. }
+                    | LocalUnitState::Inactive { .. }
+                    | LocalUnitState::NotFound) => {
+                        return reconcile_local_job_without_active_unit(ws, conn, &job, Some(ended));
                     }
                     LocalUnitState::Unknown => {
                         // Query error -> do NOT infer completion!
                     }
                 }
-            } else if let Some(pid) = job.pid {
-                if !is_process_alive(pid, job.pid_start_ticks.unwrap_or(0)) {
-                    if let Some(exit_p) = resolve_local_exit_path(ws, &job) {
-                        if let Ok(raw) = std::fs::read_to_string(&exit_p) {
-                            if let Ok(code) = raw.trim().parse::<i64>() {
-                                let _ = mark_job_finished(ws, conn, job.id, code);
-                                return Ok(true);
-                            }
-                        }
-                    }
-                    let _ = mark_job_finished(ws, conn, job.id, 0);
-                    return Ok(true);
-                }
-            } else if let Some(lpid) = job.launcher_pid {
-                if !is_process_alive(lpid, job.launcher_pid_start_ticks.unwrap_or(0)) {
-                    let _ = mark_job_finished(ws, conn, job.id, 1);
-                    return Ok(true);
-                }
+            } else {
+                return reconcile_local_job_without_active_unit(ws, conn, &job, None);
             }
             Ok(false)
         }

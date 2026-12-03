@@ -1840,6 +1840,102 @@ fn test_durable_jobs_logs_wait_and_failure_alert() {
 }
 
 #[test]
+fn test_local_fallback_job_wait_after_systemd_recovers() {
+    use peerswarm::jobs;
+
+    let (_tmp, root) = setup_temp_repo();
+    let ws = Workspace::discover(Some(&root)).unwrap();
+    state::init_workspace(&ws, true).unwrap();
+    let conn = open_workspace_db(&ws).unwrap();
+
+    // Only the test child sees this stub. The user manager is unavailable at launch,
+    // but available during wait; a setsid-launched job has no matching systemd unit.
+    let mock_bin = root.join("fake-systemd");
+    let recovered = root.join("manager-recovered");
+    write_exec(&mock_bin.join("systemctl"), &format!(
+        "case \"$2\" in
+            is-system-running) if test -f '{}'; then echo running; else echo offline; exit 1; fi;;
+            show) printf 'LoadState=not-found\\nActiveState=inactive\\nMainPID=0\\nExecMainStatus=0\\n';;
+         *) exit 1;; esac", recovered.display()));
+    write_exec(&mock_bin.join("systemd-run"), "exit 1");
+    let path = format!("{}:/usr/bin:/bin", mock_bin.display());
+    let cli = |args: &[&str]| {
+        Command::new(bin_path())
+            .env("PATH", &path)
+            .arg("--root")
+            .arg(&root)
+            .args(args)
+            .output()
+            .unwrap()
+    };
+
+    for exit in [0, 7] {
+        let _ = std::fs::remove_file(&recovered);
+        let name = format!("local-fallback-{exit}");
+        let release = root.join(format!("release-{exit}"));
+        // Bounded benign workload, independent of timing and resource locks. It writes
+        // its terminal receipt through the real generated PeerSwarm runner only after
+        // the test releases it, and self-exits if the test unexpectedly aborts.
+        let script = format!(
+            "for i in $(seq 1 300); do if test -f '{}'; then exit {exit}; fi; sleep 0.1; done; exit 99",
+            release.display()
+        );
+        let launched = cli(&["job", "run", "--name", &name, "--peer", "codex", "--", "bash", "-c", &script]);
+        assert!(launched.status.success(), "job run: {}", String::from_utf8_lossy(&launched.stderr));
+        let id: i64 = conn.query_row("SELECT id FROM jobs WHERE name = ?1", [&name], |r| r.get(0)).unwrap();
+        let job = jobs::get_job(&conn, id).unwrap();
+        assert_eq!(job.status, "running");
+        assert!(peerswarm::proc_util::is_process_alive(
+            job.pid.expect("fallback supervisor PID"),
+            job.pid_start_ticks.filter(|&ticks| ticks > 0).expect("fallback PID identity")
+        ));
+        assert!(!ws.work_dir.join(&job.exit_file).exists());
+
+        std::fs::write(&recovered, "").unwrap();
+        // Availability changed, but the live supervisor remains outside systemd.
+        let waiting = cli(&["job", "wait", &id.to_string(), "--timeout", "1"]);
+        assert_eq!(waiting.status.code(), Some(124), "job waited prematurely: {}", String::from_utf8_lossy(&waiting.stdout));
+        assert_eq!(jobs::get_job(&conn, id).unwrap().status, "running");
+
+        std::fs::write(&release, "").unwrap();
+        let completed = cli(&["job", "wait", &id.to_string(), "--timeout", "15"]);
+        assert_eq!(completed.status.code(), Some(exit));
+        let final_job = jobs::get_job(&conn, id).unwrap();
+        assert_eq!(final_job.exit_code, Some(exit as i64));
+        assert_eq!(final_job.status, if exit == 0 { "succeeded" } else { "failed" });
+        assert_eq!(
+            std::fs::read_to_string(ws.work_dir.join(&job.exit_file)).unwrap().trim(),
+            exit.to_string()
+        );
+    }
+
+    // A vanished runner (or reused PID) without its managed receipt is a failure,
+    // not evidence of exit 0. Exercise both recovered-manager and unavailable-manager
+    // branches without touching any real systemd unit or process.
+    let (pid, ticks) = peerswarm::proc_util::current_pid_and_ticks();
+    for manager_available in [true, false] {
+        if !manager_available {
+            std::fs::remove_file(&recovered).unwrap();
+        }
+        let name = format!("lost-runner-{manager_available}");
+        conn.execute(
+            "INSERT INTO jobs
+                (name, unit_name, host, peer_id, workdir, locks_json, command, log_path,
+                 exit_file, status, started_at, exec_mode, pid, pid_start_ticks)
+             VALUES (?1, ?1, 'local', 'codex', '.', '[]', 'true', 'data/lost.log',
+                     'data/lost.exit', 'running', '2026-11-29T00:00:00Z', 'local', ?2, ?3)",
+            rusqlite::params![name, pid, ticks + 1],
+        ).unwrap();
+        let id = conn.last_insert_rowid();
+        let ended = cli(&["job", "wait", &id.to_string(), "--timeout", "2"]);
+        assert_eq!(ended.status.code(), Some(1));
+        let job = jobs::get_job(&conn, id).unwrap();
+        assert_eq!(job.status, "failed");
+        assert_eq!(job.exit_code, Some(1));
+    }
+}
+
+#[test]
 fn test_subagent_brief_extraction_across_three_vendors() {
     use peerswarm::usage;
 
