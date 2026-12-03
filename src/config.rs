@@ -1569,7 +1569,7 @@ pub struct RemoteHostConfig {
     pub host: String,
     #[serde(default)]
     pub role: String,
-    /// Paths on the remote host to inspect/clean with `peerswarm disk --remotes` / `gc --remotes`
+    /// Paths on the remote host to inspect with `peerswarm disk --remotes`
     #[serde(default)]
     pub watch_paths: Vec<String>,
     /// Optional remote canonical git checkout path used by `peerswarm job run --host <h> --sync`

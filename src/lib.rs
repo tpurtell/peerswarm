@@ -2979,7 +2979,8 @@ pub fn run(cli: Cli) -> Result<i32> {
                 if let Some(dir) = out.parent().filter(|d| !d.as_os_str().is_empty()) {
                     std::fs::create_dir_all(dir)?;
                 }
-                let tmp = out.with_extension("json.tmp");
+                let mut tmp = out.clone().into_os_string();
+                tmp.push(format!(".{}.tmp", std::process::id()));
                 std::fs::write(&tmp, &text)?;
                 std::fs::rename(&tmp, &out)?;
             }
