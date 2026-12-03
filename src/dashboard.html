@@ -2486,6 +2486,7 @@ function budgetNotices() {
     exhausted: (n) => `${n.peer} is out of budget`,
     failover: (n) => `${n.peer} switched to ${n.to || 'its backup account'}`,
     failover_return: (n) => `${n.peer} is back on ${n.to || 'its main account'}`,
+    quota_reset: (n) => `Reset Detected for ${n.peer}${n.account && n.account !== 'default' ? ' (' + n.account + ')' : ''}`,
   };
   const livePeers = Object.create(null);
   for (const p of (SNAP?.budget?.peers || [])) if (p && p.peer_id) livePeers[p.peer_id] = p;

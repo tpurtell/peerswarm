@@ -8245,6 +8245,18 @@ const PREDICTIVE_NOTICE_SUSTAIN_SECS: i64 = 1800; // 30 min
 const PREDICTIVE_REARM_CLEAR_SECS: i64 = 1800; // 30 min
 /// Minimum cooldown between repeat predictive throttling notices per account.
 const PREDICTIVE_NOTICE_COOLDOWN_SECS: i64 = 7200; // 2 hours
+/// Upward jump in weekly remaining quota that signals a surprise mid-week reset or quota boost.
+const QUOTA_RESET_JUMP_PCT: f64 = 15.0;
+/// Smaller upward jump that still signals a reset when quota lands near full (>= 95%).
+const QUOTA_RESET_NEAR_FULL_JUMP_PCT: f64 = 5.0;
+const QUOTA_RESET_NEAR_FULL_MIN_PCT: f64 = 95.0;
+/// Smallest upward jump that signals a scheduled weekly rollover when `weekly_resets_at` advances >= 24h.
+const QUOTA_RESET_ROLLOVER_JUMP_PCT: f64 = 2.0;
+const QUOTA_RESET_ROLLOVER_ADVANCE_SECS: i64 = 24 * 3600;
+/// Reject stale prior-cycle readings whose `weekly_resets_at` jumped backwards by >= 6h.
+const QUOTA_RESET_REGRESSION_GUARD_SECS: i64 = 6 * 3600;
+/// Minimum cooldown between repeat `quota_reset` notices per account so staged rollouts don't double-alert.
+const QUOTA_RESET_COOLDOWN_SECS: i64 = 1800; // 30 min
 
 fn is_low_quota_or_hard_throttle(
     routing_status: &str,
@@ -8288,6 +8300,38 @@ fn throttle_last_sent_key(peer_id: &str, account_id: &str) -> String {
 
 fn throttle_kind_key(peer_id: &str, account_id: &str) -> String {
     format!("budget.notice_throttle_kind.{peer_id}.{account_id}")
+}
+
+fn quota_reset_track_key(peer_id: &str, account_id: &str) -> String {
+    format!("budget.notice_reset_track.{peer_id}.{account_id}")
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct QuotaResetTrackState {
+    weekly_remaining_pct: Option<f64>,
+    #[serde(default)]
+    rise_base_pct: Option<f64>,
+    weekly_resets_at: Option<String>,
+    last_notified_at: Option<String>,
+}
+
+fn load_quota_reset_track(
+    conn: &Connection,
+    peer_id: &str,
+    account_id: &str,
+) -> Option<QuotaResetTrackState> {
+    let raw = get_meta(conn, &quota_reset_track_key(peer_id, account_id))?;
+    serde_json::from_str(&raw).ok()
+}
+
+fn save_quota_reset_track(
+    conn: &Connection,
+    peer_id: &str,
+    account_id: &str,
+    state: &QuotaResetTrackState,
+) -> Result<()> {
+    let json = serde_json::to_string(state)?;
+    set_meta(conn, &quota_reset_track_key(peer_id, account_id), &json)
 }
 
 fn auto_dismiss_throttled_notices_tx(
@@ -8560,12 +8604,17 @@ fn notify_budget_notice_async(ws: &Workspace, conn: &Connection, rec: &OperatorN
         .unwrap_or(0)
         > 0;
     if has_subs {
+        let tag = if rec.transition == "quota_reset" {
+            format!("peerswarm-budget-{}-{}-{}", rec.peer_id, rec.account, rec.transition)
+        } else {
+            format!("peerswarm-budget-{}-{}", rec.peer_id, rec.transition)
+        };
         crate::push::notify_async(
             ws,
             rec.title.clone(),
             rec.body.clone(),
             rec.url.clone(),
-            format!("peerswarm-budget-{}-{}", rec.peer_id, rec.transition),
+            tag,
             None,
         );
     }
@@ -8756,6 +8805,17 @@ pub fn evaluate_budget_notices_at(
                     primary_account: Some(primary_acc.clone()),
                 };
                 save_budget_notice_state(conn, &peer.peer_id, &acc.account_id, &baseline)?;
+                let _ = save_quota_reset_track(
+                    conn,
+                    &peer.peer_id,
+                    &acc.account_id,
+                    &QuotaResetTrackState {
+                        weekly_remaining_pct: acc.weekly_remaining_pct,
+                        rise_base_pct: acc.weekly_remaining_pct,
+                        weekly_resets_at: acc.weekly_resets_at.clone(),
+                        last_notified_at: None,
+                    },
+                );
                 continue;
             };
 
@@ -9114,6 +9174,142 @@ pub fn evaluate_budget_notices_at(
                         && eff_rem.map(|r| r > EXHAUSTED_REARM_PCT).unwrap_or(false);
                     if recovered {
                         st.exhausted_active = false;
+                    }
+                }
+
+                // 4. `quota_reset` upward-jump / weekly reset detection (active AND standby accounts)
+                match load_quota_reset_track(conn, &peer.peer_id, &acc.account_id) {
+                    None => {
+                        // First observation after upgrade for an existing account: seed silently (0 notices).
+                        save_quota_reset_track(
+                            conn,
+                            &peer.peer_id,
+                            &acc.account_id,
+                            &QuotaResetTrackState {
+                                weekly_remaining_pct: acc.weekly_remaining_pct,
+                                rise_base_pct: acc.weekly_remaining_pct,
+                                weekly_resets_at: acc.weekly_resets_at.clone(),
+                                last_notified_at: None,
+                            },
+                        )?;
+                    }
+                    Some(mut track) => {
+                        if let Some(cur_weekly) = acc.weekly_remaining_pct.filter(|v| v.is_finite()) {
+                            let prev_reset_dt = track
+                                .weekly_resets_at
+                                .as_deref()
+                                .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+                                .map(|dt| dt.with_timezone(&Utc));
+                            let cur_reset_dt = acc
+                                .weekly_resets_at
+                                .as_deref()
+                                .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+                                .map(|dt| dt.with_timezone(&Utc));
+                            let reset_delta_secs = prev_reset_dt
+                                .zip(cur_reset_dt)
+                                .map(|(prev_dt, cur_dt)| (cur_dt - prev_dt).num_seconds());
+                            let reset_advanced = reset_delta_secs
+                                .is_some_and(|secs| secs >= QUOTA_RESET_ROLLOVER_ADVANCE_SECS);
+                            let reset_regressed = reset_delta_secs
+                                .is_some_and(|secs| secs <= -QUOTA_RESET_REGRESSION_GUARD_SECS);
+
+                            if !reset_regressed {
+                                let last_weekly = track.weekly_remaining_pct.filter(|v| v.is_finite());
+                                let mut fired_or_suppressed = false;
+                                if let Some(prev_last) = last_weekly {
+                                    let rise_base = if cur_weekly < prev_last {
+                                        cur_weekly
+                                    } else {
+                                        track
+                                            .rise_base_pct
+                                            .filter(|v| v.is_finite())
+                                            .unwrap_or(prev_last)
+                                            .min(prev_last)
+                                    };
+                                    let delta = cur_weekly - rise_base;
+                                    let is_reset = delta >= QUOTA_RESET_JUMP_PCT
+                                        || (delta >= QUOTA_RESET_NEAR_FULL_JUMP_PCT
+                                            && cur_weekly >= QUOTA_RESET_NEAR_FULL_MIN_PCT)
+                                        || (delta >= QUOTA_RESET_ROLLOVER_JUMP_PCT && reset_advanced);
+                                    if is_reset {
+                                        fired_or_suppressed = true;
+                                        let in_cooldown = track
+                                            .last_notified_at
+                                            .as_deref()
+                                            .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+                                            .is_some_and(|dt| {
+                                                (0..QUOTA_RESET_COOLDOWN_SECS)
+                                                    .contains(&(now - dt.with_timezone(&Utc)).num_seconds())
+                                            });
+                                        if !in_cooldown {
+                                            let target_label = if peer.accounts.len() > 1 {
+                                                format!("{peer_title} ({})", acc.account_id)
+                                            } else {
+                                                peer_title.clone()
+                                            };
+                                            let title = format!("Reset Detected for {target_label}");
+                                            let reset_suffix = match (cur_reset_dt, acc.weekly_resets_at.as_deref()) {
+                                                (Some(dt), _) if dt > now => {
+                                                    let mins = (dt - now).num_minutes().max(1);
+                                                    let days = mins / (24 * 60);
+                                                    let hours = (mins % (24 * 60)) / 60;
+                                                    let rem_mins = mins % 60;
+                                                    if days > 0 {
+                                                        format!("; next reset in {days}d {hours}h")
+                                                    } else if hours > 0 {
+                                                        format!("; next reset in {hours}h {rem_mins}m")
+                                                    } else {
+                                                        format!("; next reset in {rem_mins}m")
+                                                    }
+                                                }
+                                                (_, Some(raw)) if !raw.is_empty() => format!("; next reset {raw}"),
+                                                _ => String::new(),
+                                            };
+                                            let body = format!(
+                                                "Weekly quota for {target_label} jumped from {rise_base:.1}% to {cur_weekly:.1}% (+{delta:.1}%){reset_suffix}."
+                                            );
+                                            let details = serde_json::json!({
+                                                "prev_weekly_remaining_pct": rise_base,
+                                                "weekly_remaining_pct": cur_weekly,
+                                                "delta_pct": (delta * 10.0).round() / 10.0,
+                                                "prev_weekly_resets_at": track.weekly_resets_at,
+                                                "weekly_resets_at": acc.weekly_resets_at,
+                                                "reset_advanced": reset_advanced,
+                                                "is_active": acc.is_active,
+                                                "source": acc.source,
+                                            });
+                                            let rec = insert_budget_notice_tx(
+                                                conn,
+                                                "info",
+                                                &peer.peer_id,
+                                                &peer.vendor,
+                                                &acc.account_id,
+                                                "quota_reset",
+                                                &format!("{rise_base:.1}%"),
+                                                &format!("{cur_weekly:.1}%"),
+                                                &title,
+                                                &body,
+                                                details,
+                                            )?;
+                                            acct_emitted.push(rec);
+                                            track.last_notified_at = Some(now_str.clone());
+                                        }
+                                    }
+                                    track.rise_base_pct = if fired_or_suppressed || cur_weekly < prev_last {
+                                        Some(cur_weekly)
+                                    } else {
+                                        Some(rise_base)
+                                    };
+                                } else {
+                                    track.rise_base_pct = Some(cur_weekly);
+                                }
+                                track.weekly_remaining_pct = Some(cur_weekly);
+                                if acc.weekly_resets_at.is_some() {
+                                    track.weekly_resets_at = acc.weekly_resets_at.clone();
+                                }
+                                save_quota_reset_track(conn, &peer.peer_id, &acc.account_id, &track)?;
+                            }
+                        }
                     }
                 }
 
@@ -11925,5 +12121,131 @@ esc to cancel           Gemini 4 Neon · high · 1 subagent(s) · AI Credits: 12
             "freshly switched active account must borrow sibling empirical $/1% calibration: {:?}",
             pacing
         );
+    }
+
+    #[test]
+    fn quota_reset_notice_detects_normal_and_midweek_jumps_with_filters_and_cooldown() {
+        let tmp = tempfile::tempdir().unwrap();
+        let toml = r#"[project]
+name = "test"
+state_dir = "peerswarm.state"
+master = "agy"
+
+[peers.agy]
+cli = "agy"
+vendor = "google"
+model = "gemini-4-neon-high"
+
+[[peers.agy.accounts]]
+id = "tpurtell"
+plan_usd = 200
+
+[[peers.agy.accounts]]
+id = "birdwhiz"
+plan_usd = 200
+
+[peers.codex]
+cli = "codex"
+vendor = "openai"
+model = "gpt-5.4"
+plan_usd = 200
+"#;
+        std::fs::write(tmp.path().join("peerswarm.toml"), toml).unwrap();
+        let ws = crate::config::Workspace::load_from_root(tmp.path().to_path_buf()).unwrap();
+        std::fs::create_dir_all(&ws.work_dir).unwrap();
+        let conn = crate::db::open_workspace_db(&ws).unwrap();
+
+        let t0 = Utc.with_ymd_and_hms(2026, 12, 3, 12, 0, 0).unwrap();
+        let reset_cur = (t0 + ChronoDuration::days(3)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let reset_next = (t0 + ChronoDuration::days(10)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let reset_old = (t0 - ChronoDuration::days(4)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let checked = t0.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+
+        let set_acct = |peer: &str, acc: &str, weekly: f64, five_h: f64, rst: &str| {
+            conn.execute(
+                "UPDATE accounts SET weekly_remaining_pct = ?1, five_hour_remaining_pct = ?2, weekly_resets_at = ?3, last_checked_at = ?4
+                 WHERE peer_id = ?5 AND account_id = ?6",
+                params![weekly, five_h, rst, checked, peer, acc],
+            )
+            .unwrap();
+        };
+
+        // 1. Baseline observation: 0 notices
+        set_acct("agy", "tpurtell", 40.0, 20.0, &reset_cur);
+        set_acct("agy", "birdwhiz", 10.0, 50.0, &reset_cur);
+        set_acct("codex", "default", 35.0, 80.0, &reset_cur);
+        assert!(evaluate_budget_notices_at(&ws, &conn, t0).unwrap().is_empty());
+
+        // 2. 5h window reset alone (20% -> 100%) and small weekly noise (+2%, +9% below 95%) must stay quiet
+        set_acct("agy", "tpurtell", 42.0, 100.0, &reset_cur);
+        assert!(evaluate_budget_notices_at(&ws, &conn, t0 + ChronoDuration::minutes(2)).unwrap().is_empty());
+        set_acct("agy", "tpurtell", 40.0, 95.0, &reset_cur);
+        assert!(evaluate_budget_notices_at(&ws, &conn, t0 + ChronoDuration::minutes(4)).unwrap().is_empty());
+        set_acct("agy", "tpurtell", 49.0, 95.0, &reset_cur);
+        assert!(evaluate_budget_notices_at(&ws, &conn, t0 + ChronoDuration::minutes(6)).unwrap().is_empty());
+        set_acct("agy", "tpurtell", 40.0, 95.0, &reset_cur);
+        assert!(evaluate_budget_notices_at(&ws, &conn, t0 + ChronoDuration::minutes(8)).unwrap().is_empty());
+
+        // 3. Stale prior-cycle reading (reset timestamp regressed by 7d) must be ignored
+        set_acct("agy", "tpurtell", 100.0, 100.0, &reset_old);
+        assert!(evaluate_budget_notices_at(&ws, &conn, t0 + ChronoDuration::minutes(9)).unwrap().is_empty());
+
+        // 4. Surprise mid-week vendor/Twitter reset (40% -> 85%, same weekly_resets_at) -> fires!
+        set_acct("agy", "tpurtell", 85.0, 100.0, &reset_cur);
+        let n_mid = evaluate_budget_notices_at(&ws, &conn, t0 + ChronoDuration::minutes(10)).unwrap();
+        assert_eq!(n_mid.len(), 1, "expected mid-week reset notice: {n_mid:?}");
+        assert_eq!(n_mid[0].transition, "quota_reset");
+        assert_eq!(n_mid[0].severity, "info");
+        assert_eq!(n_mid[0].title, "Reset Detected for Agy (tpurtell)");
+        assert_eq!(n_mid[0].url, "/#budget/agy");
+        assert!(n_mid[0].body.contains("40.0% to 85.0% (+45.0%)"), "body: {}", n_mid[0].body);
+
+        // 5. Cooldown suppresses second upward jump within 30m (85% -> 100% at +15m)
+        set_acct("agy", "tpurtell", 100.0, 100.0, &reset_cur);
+        assert!(evaluate_budget_notices_at(&ws, &conn, t0 + ChronoDuration::minutes(15)).unwrap().is_empty());
+
+        // 6. After 31m cooldown, a two-step rise (50% -> 58% silent, then 58% -> 70% = +20%) fires once
+        set_acct("agy", "tpurtell", 50.0, 90.0, &reset_cur);
+        assert!(evaluate_budget_notices_at(&ws, &conn, t0 + ChronoDuration::minutes(42)).unwrap().is_empty());
+        set_acct("agy", "tpurtell", 58.0, 90.0, &reset_cur);
+        assert!(evaluate_budget_notices_at(&ws, &conn, t0 + ChronoDuration::minutes(44)).unwrap().is_empty());
+        set_acct("agy", "tpurtell", 70.0, 90.0, &reset_cur);
+        let n_step = evaluate_budget_notices_at(&ws, &conn, t0 + ChronoDuration::minutes(46)).unwrap();
+        assert_eq!(n_step.len(), 1, "expected cumulative jump notice: {n_step:?}");
+        assert_eq!(n_step[0].transition, "quota_reset");
+        assert!(n_step[0].body.contains("50.0% to 70.0% (+20.0%)"), "body: {}", n_step[0].body);
+
+        // 7. Near-full reset (93% -> 100%, +7% landing >= 95%) after cooldown fires
+        set_acct("agy", "tpurtell", 100.0, 100.0, &reset_cur);
+        assert!(evaluate_budget_notices_at(&ws, &conn, t0 + ChronoDuration::minutes(50)).unwrap().is_empty());
+        set_acct("agy", "tpurtell", 93.0, 95.0, &reset_cur);
+        assert!(evaluate_budget_notices_at(&ws, &conn, t0 + ChronoDuration::minutes(80)).unwrap().is_empty());
+        set_acct("agy", "tpurtell", 100.0, 100.0, &reset_cur);
+        let n_near = evaluate_budget_notices_at(&ws, &conn, t0 + ChronoDuration::minutes(82)).unwrap();
+        assert_eq!(n_near.len(), 1);
+        assert_eq!(n_near[0].transition, "quota_reset");
+        assert!(n_near[0].body.contains("93.0% to 100.0% (+7.0%)"), "body: {}", n_near[0].body);
+
+        // 8. Scheduled weekly rollover (97% -> 100%, +3% with reset advancing +7d) after cooldown fires
+        set_acct("agy", "tpurtell", 97.0, 95.0, &reset_cur);
+        assert!(evaluate_budget_notices_at(&ws, &conn, t0 + ChronoDuration::minutes(120)).unwrap().is_empty());
+        set_acct("agy", "tpurtell", 100.0, 100.0, &reset_next);
+        let n_roll = evaluate_budget_notices_at(&ws, &conn, t0 + ChronoDuration::minutes(122)).unwrap();
+        assert_eq!(n_roll.len(), 1);
+        assert_eq!(n_roll[0].transition, "quota_reset");
+        assert_eq!(n_roll[0].details["reset_advanced"], true);
+
+        // 9. Standby account (birdwhiz) + single-account peer (codex) both emit clean titles
+        set_acct("agy", "birdwhiz", 100.0, 100.0, &reset_next);
+        set_acct("codex", "default", 100.0, 100.0, &reset_next);
+        let n_both = evaluate_budget_notices_at(&ws, &conn, t0 + ChronoDuration::minutes(125)).unwrap();
+        assert_eq!(n_both.len(), 2, "expected standby + single-account reset notices: {n_both:?}");
+        let titles: Vec<&str> = n_both.iter().map(|n| n.title.as_str()).collect();
+        assert!(titles.contains(&"Reset Detected for Agy (birdwhiz)"), "titles: {titles:?}");
+        assert!(titles.contains(&"Reset Detected for Codex"), "titles: {titles:?}");
+
+        // 10. Upgrade path: existing budget_notice_state row without quota_reset_track seeds silently
+        delete_meta(&conn, &quota_reset_track_key("codex", "default")).unwrap();
+        assert!(evaluate_budget_notices_at(&ws, &conn, t0 + ChronoDuration::minutes(160)).unwrap().is_empty());
     }
 }

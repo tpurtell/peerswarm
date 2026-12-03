@@ -1135,6 +1135,10 @@ pub fn sync_configured_peers(conn: &Connection, ws: &Workspace) -> Result<()> {
                     for (old_k, new_k) in [
                         (format!("paid.{id}.default"), format!("paid.{id}.{target_id}")),
                         (
+                            format!("usage.paid.v1:{}", serde_json::json!([id, "default"])),
+                            format!("usage.paid.v1:{}", serde_json::json!([id, &target_id])),
+                        ),
+                        (
                             format!("usage.observed.{id}.default.weekly"),
                             format!("usage.observed.{id}.{target_id}.weekly"),
                         ),
@@ -1145,6 +1149,22 @@ pub fn sync_configured_peers(conn: &Connection, ws: &Workspace) -> Result<()> {
                         (
                             format!("usage.observed.{id}.default.credits"),
                             format!("usage.observed.{id}.{target_id}.credits"),
+                        ),
+                        (
+                            format!("usage.observed.v1:{}", serde_json::json!([id, "default", "weekly"])),
+                            format!("usage.observed.v1:{}", serde_json::json!([id, &target_id, "weekly"])),
+                        ),
+                        (
+                            format!("usage.observed.v1:{}", serde_json::json!([id, "default", "five_hour"])),
+                            format!("usage.observed.v1:{}", serde_json::json!([id, &target_id, "five_hour"])),
+                        ),
+                        (
+                            format!("usage.observed.v1:{}", serde_json::json!([id, "default", "credits"])),
+                            format!("usage.observed.v1:{}", serde_json::json!([id, &target_id, "credits"])),
+                        ),
+                        (
+                            format!("budget.notice_reset_track.{id}.default"),
+                            format!("budget.notice_reset_track.{id}.{target_id}"),
                         ),
                     ] {
                         if let Some(val) = get_meta(conn, &old_k) {
