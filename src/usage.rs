@@ -3716,27 +3716,80 @@ pub(crate) fn discover_codex_jsonl_files(
     if !sessions_root.is_dir() {
         return Vec::new();
     }
-    let mut out = Vec::new();
     let now = Utc::now();
-    // Scan last 7 days of YYYY/MM/DD directories
-    for days_ago in 0..=7 {
-        let day = now - ChronoDuration::days(days_ago);
-        let dir = sessions_root
-            .join(format!("{:04}", day.year()))
-            .join(format!("{:02}", day.month()))
-            .join(format!("{:02}", day.day()));
-        let Ok(rd) = std::fs::read_dir(&dir) else {
+    let cutoff = std::time::SystemTime::now()
+        .checked_sub(Duration::from_secs(7 * 86400))
+        .unwrap_or(std::time::UNIX_EPOCH);
+    // Include UTC+1 day through UTC-7 days so local-timezone date directories ahead of UTC
+    // (e.g. Asia/Taipei 00:00–08:00 local where local date is tomorrow in UTC) are always scanned.
+    let recent_dirs: std::collections::HashSet<(String, String, String)> = (-1..=7)
+        .map(|days_ago| {
+            let day = now - ChronoDuration::days(days_ago);
+            (
+                format!("{:04}", day.year()),
+                format!("{:02}", day.month()),
+                format!("{:02}", day.day()),
+            )
+        })
+        .collect();
+
+    let mut out = Vec::new();
+    let Ok(years) = std::fs::read_dir(&sessions_root) else {
+        return out;
+    };
+    for y_entry in years.flatten() {
+        let y_path = y_entry.path();
+        if !y_path.is_dir() {
+            continue;
+        }
+        let y_name = y_entry.file_name().to_string_lossy().to_string();
+        let Ok(months) = std::fs::read_dir(&y_path) else {
             continue;
         };
-        for entry in rd.flatten() {
-            let p = entry.path();
-            if !p.is_file() || p.extension().and_then(|e| e.to_str()) != Some("jsonl") {
+        for m_entry in months.flatten() {
+            let m_path = m_entry.path();
+            if !m_path.is_dir() {
                 continue;
             }
-            let name = entry.file_name().to_string_lossy().to_string();
-            let sid_match = session_id.map(|sid| name.contains(sid)).unwrap_or(false);
-            if sid_match || codex_file_matches_repo(&p, repo_str) {
-                out.push(p);
+            let m_name = m_entry.file_name().to_string_lossy().to_string();
+            let Ok(days) = std::fs::read_dir(&m_path) else {
+                continue;
+            };
+            for d_entry in days.flatten() {
+                let d_path = d_entry.path();
+                if !d_path.is_dir() {
+                    continue;
+                }
+                let d_name = d_entry.file_name().to_string_lossy().to_string();
+                let in_recent_window =
+                    recent_dirs.contains(&(y_name.clone(), m_name.clone(), d_name));
+                let Ok(files) = std::fs::read_dir(&d_path) else {
+                    continue;
+                };
+                for entry in files.flatten() {
+                    let p = entry.path();
+                    if !p.is_file() || p.extension().and_then(|e| e.to_str()) != Some("jsonl") {
+                        continue;
+                    }
+                    let name = entry.file_name().to_string_lossy().to_string();
+                    let sid_match = session_id.map(|sid| name.contains(sid)).unwrap_or(false);
+                    if !in_recent_window && !sid_match {
+                        // Also keep long-lived resumed sessions created >7 days ago when still
+                        // written within the last 7 days (e.g. a persistent coordinator thread).
+                        let recent_mtime = entry
+                            .metadata()
+                            .ok()
+                            .and_then(|m| m.modified().ok())
+                            .map(|mt| mt >= cutoff)
+                            .unwrap_or(false);
+                        if !recent_mtime {
+                            continue;
+                        }
+                    }
+                    if sid_match || codex_file_matches_repo(&p, repo_str) {
+                        out.push(p);
+                    }
+                }
             }
         }
     }
@@ -4532,15 +4585,18 @@ pub fn tail_codex_jsonl(
     // (works even if the child file is tailed before the parent's `SubAgentActivity` flushes)
     // and via matching `codex:<uuid>` rows in `subagents`.
     let has_fork_header = codex_rollout_is_child(path);
-    let child_sub: Option<(String, String)> = codex_thread_uuid_from_stem(&session_id).and_then(|uuid| {
+    let self_thread_uuid = codex_thread_uuid_from_stem(&session_id).map(str::to_string);
+    let child_sub: Option<(String, String)> = self_thread_uuid.as_deref().and_then(|uuid| {
         let sub_id = format!("codex:{uuid}");
         conn.query_row(
-            "SELECT started_at FROM subagents WHERE id = ?1",
+            "SELECT started_at, name FROM subagents WHERE id = ?1",
             params![sub_id],
-            |r| r.get::<_, String>(0),
+            |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
         )
         .ok()
-        .map(|started_at| (sub_id, started_at))
+        // Never let a legacy bogus `name='root'` row misclassify the root coordinator rollout.
+        .filter(|(_, name)| has_fork_header || name != "root")
+        .map(|(started_at, _)| (sub_id, started_at))
     });
     let is_child_rollout = has_fork_header || child_sub.is_some();
     // On an initial scan from byte 0 of a real forked child rollout, skip all forked parent
@@ -4634,6 +4690,13 @@ pub fn tail_codex_jsonl(
                     .get("agent_path")
                     .and_then(|x| x.as_str())
                     .unwrap_or("");
+                // Codex emits `SubAgentActivity` with `agent_path = "/root"` when a child thread
+                // interacts with the root coordinator. Never record the root coordinator as a subagent.
+                if agent_path.trim() == "/root"
+                    || (!has_fork_header && self_thread_uuid.as_deref() == Some(thread_id))
+                {
+                    continue;
+                }
                 let clean_name = agent_path
                     .trim_start_matches("/root/")
                     .trim_start_matches('/')
@@ -4924,7 +4987,7 @@ pub fn tail_codex_jsonl(
                             .and_then(|x| x.as_str())
                             .map(str::to_string)
                             .unwrap_or_else(|| file_ts.clone());
-                        let is_sub_i = if child_sub.is_some() { 1 } else { 0 };
+                        let is_sub_i = if is_child_rollout { 1 } else { 0 };
                         conn.execute(
                             "INSERT INTO token_deltas
                                 (peer_id, account_id, model, session_id, is_subagent,
@@ -12345,5 +12408,151 @@ model = "gpt-6.2-sol"
         let sub = get_subagent(&conn, "codex:01a23bce-4d06").unwrap();
         assert_eq!(sub.status, "completed");
         assert_eq!(sub.ended_at.as_deref(), Some(t4.as_str()));
+    }
+
+    #[test]
+    fn test_discover_codex_jsonl_includes_utc_tomorrow_and_recently_modified_older_rollout() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        let repo = "/home/tj/Developer/cuteafd";
+        let now = Utc::now();
+        let make_file = |day: DateTime<Utc>, name: &str, cwd: &str| -> PathBuf {
+            let p = home
+                .join(".codex")
+                .join("sessions")
+                .join(format!("{:04}", day.year()))
+                .join(format!("{:02}", day.month()))
+                .join(format!("{:02}", day.day()))
+                .join(name);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            let header = serde_json::json!({
+                "timestamp": day.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+                "type": "session_meta",
+                "payload": { "cwd": cwd }
+            });
+            std::fs::write(&p, format!("{header}\n")).unwrap();
+            p
+        };
+
+        // 1. Local timezone ahead of UTC (e.g. Asia/Taipei 00:00–08:00 -> folder is Utc::now() + 1 day)
+        let tomorrow = make_file(
+            now + ChronoDuration::days(1),
+            "rollout-tomorrow-01a23d14-46b4-7483-a7f5-f3953b47b908.jsonl",
+            "/home/tj/Developer/cuteafd/peerswarm.state/peers/codex/main",
+        );
+        // 2. Long-lived resumed coordinator rollout created 14 days ago but written to today (fresh mtime)
+        let resumed = make_file(
+            now - ChronoDuration::days(14),
+            "rollout-resumed-01a225f7-4f37-7800-bc3b-97916eb4c348.jsonl",
+            "/home/tj/Developer/cuteafd/peerswarm.state/peers/codex/main",
+        );
+        // 3. Different repo in tomorrow's directory must still be excluded
+        let other_repo = make_file(
+            now + ChronoDuration::days(1),
+            "rollout-other-01a23d14-aaaa-7483-a7f5-f3953b47b908.jsonl",
+            "/home/tj/Developer/other-project",
+        );
+
+        let found = discover_codex_jsonl_files(home, repo, None);
+        assert!(found.contains(&tomorrow), "must discover local-tomorrow (UTC+1 day) rollout: {found:?}");
+        assert!(found.contains(&resumed), "must keep discovering recently modified >7d resumed rollout: {found:?}");
+        assert!(!found.contains(&other_repo), "must exclude rollouts from other repos: {found:?}");
+    }
+
+    #[test]
+    fn test_codex_root_subagent_activity_does_not_misclassify_main_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let toml = r#"
+[project]
+name = "test"
+integration_branch = "dev"
+state_dir = "peerswarm.state"
+master = "codex"
+
+[peers.codex]
+cli = "codex"
+vendor = "openai"
+model = "gpt-6.2-sol"
+"#;
+        std::fs::write(dir.path().join("peerswarm.toml"), toml).unwrap();
+        let ws = crate::config::Workspace::load_from_root(dir.path().to_path_buf()).unwrap();
+        std::fs::create_dir_all(&ws.work_dir).unwrap();
+        let conn = crate::db::open_workspace_db(&ws).unwrap();
+        let noop = |s: &str| s.to_string();
+
+        let root_uuid = "01a225f7-4f37-7800-bc3b-97916eb4c348";
+        let child_uuid = "01a23d14-46b4-7483-a7f5-f3953b47b908";
+        let root_path = dir.path().join(format!("rollout-2026-11-29T14-21-34-{root_uuid}.jsonl"));
+        let child_path = dir.path().join(format!("rollout-2026-12-04T02-04-28-{child_uuid}.jsonl"));
+
+        // Child interacts with `/root` (the main coordinator) and emits its own tokens.
+        std::fs::write(
+            &child_path,
+            format!(
+                concat!(
+                    r#"{{"timestamp":"2026-12-03T18:04:28Z","type":"session_meta","payload":{{"id":"{child}","parent_thread_id":"{root}","forked_from_id":"{root}","cwd":"/tmp/test"}}}}"#, "\n",
+                    r#"{{"timestamp":"2026-12-03T18:04:29Z","type":"event_msg","payload":{{"type":"agent_message","message":"NEW_TASK do work"}}}}"#, "\n",
+                    r#"{{"timestamp":"2026-12-03T18:04:30Z","type":"event_msg","payload":{{"type":"item_completed","item":{{"type":"SubAgentActivity","id":"call_root","kind":"interacted","agent_thread_id":"{root}","agent_path":"/root"}}}}}}"#, "\n",
+                    r#"{{"timestamp":"2026-12-03T18:04:35Z","type":"event_msg","payload":{{"type":"token_count","info":{{"total_token_usage":{{"total_tokens":50000}},"last_token_usage":{{"input_tokens":45000,"cached_input_tokens":40000,"output_tokens":5000,"reasoning_output_tokens":1000}}}}}}}}"#, "\n",
+                ),
+                root = root_uuid,
+                child = child_uuid,
+            ),
+        )
+        .unwrap();
+        tail_codex_jsonl(&conn, "codex", "default", &child_path, &noop).unwrap();
+
+        // `/root` must NOT have been inserted into `subagents`.
+        assert!(
+            get_subagent(&conn, &format!("codex:{root_uuid}")).is_err(),
+            "agent_path=/root must never be recorded as a subagent"
+        );
+        // Child's token_delta must be classified as is_subagent = 1 even before parent SubAgentActivity.
+        let child_is_sub: i64 = conn
+            .query_row(
+                "SELECT is_subagent FROM token_deltas WHERE session_id LIKE ?1",
+                params![format!("%{child_uuid}")],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(child_is_sub, 1);
+
+        // Even if a pre-existing DB already has a legacy `name='root'` row, root rollout stays is_subagent=0.
+        upsert_subagent(
+            &conn,
+            &format!("codex:{root_uuid}"),
+            "codex",
+            "legacy",
+            "root",
+            "worker",
+            "codex",
+            None,
+            None,
+            "completed",
+            "2026-12-03T13:38:57Z",
+            0,
+            None,
+        )
+        .unwrap();
+        std::fs::write(
+            &root_path,
+            format!(
+                concat!(
+                    r#"{{"timestamp":"2026-11-29T06:21:34Z","type":"session_meta","payload":{{"id":"{root}","cwd":"/tmp/test"}}}}"#, "\n",
+                    r#"{{"timestamp":"2026-12-03T18:05:00Z","type":"event_msg","payload":{{"type":"token_count","info":{{"total_token_usage":{{"total_tokens":100000}},"last_token_usage":{{"input_tokens":90000,"cached_input_tokens":80000,"output_tokens":10000,"reasoning_output_tokens":2000}}}}}}}}"#, "\n",
+                ),
+                root = root_uuid,
+            ),
+        )
+        .unwrap();
+        tail_codex_jsonl(&conn, "codex", "default", &root_path, &noop).unwrap();
+        let root_is_sub: i64 = conn
+            .query_row(
+                "SELECT is_subagent FROM token_deltas WHERE session_id LIKE ?1",
+                params![format!("%{root_uuid}")],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(root_is_sub, 0, "root coordinator rollout must stay is_subagent=0");
     }
 }
