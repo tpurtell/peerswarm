@@ -1209,9 +1209,14 @@
       <div class="tiles" id="budgetTiles"></div>
       <div class="card"><div class="list" id="budgetGrid"></div></div>
       <div class="card">
-        <div class="card-h">
-          <div class="card-t" id="burnChartTitle">API value burn ($), last 12 h</div>
+        <div class="card-h" style="flex-wrap:wrap;gap:6px">
+          <div class="card-t" id="burnChartTitle">API value burn ($/h), last 12 h</div>
           <span class="spacer"></span>
+          <div id="burnScopeBar" role="group" aria-label="Token direction filter" style="display:inline-flex;align-items:center;gap:3px">
+            <button class="chip" id="btnBurnScopeBoth" data-act="burn-scope" data-scope="both" aria-pressed="true" title="Show input + output combined" style="padding:3px 8px;font-size:12px;font-weight:700;min-height:28px">Both</button>
+            <button class="chip" id="btnBurnScopeIn" data-act="burn-scope" data-scope="in" aria-pressed="false" title="Show input tokens (fresh + cached) only" style="padding:3px 8px;font-size:12px;font-weight:700;min-height:28px">In</button>
+            <button class="chip" id="btnBurnScopeOut" data-act="burn-scope" data-scope="out" aria-pressed="false" title="Show output tokens (incl. reasoning) only" style="padding:3px 8px;font-size:12px;font-weight:700;min-height:28px">Out</button>
+          </div>
           <button class="chip" id="btnBurnUnit" data-act="burn-unit" aria-label="Toggle burn chart unit between dollars and tokens" title="Switch between API-equivalent dollars ($) and tokens" style="padding:3px 10px;font-size:12.5px;font-weight:700;min-height:28px;display:inline-flex;align-items:center;gap:4px"><span id="burnUnitUsd">$</span><span style="opacity:.4">⇄</span><span id="burnUnitTok">tok</span></button>
         </div>
         <div class="card-b"><canvas class="chart" id="tokenChart"></canvas><div class="meta" id="tokenLegend"></div></div>
@@ -1985,7 +1990,7 @@ const PEER_SEGS = [['work', 'Work'], ['jobs', 'Jobs'], ['reviews', 'Reviews'], [
 const UI = Object.assign({
   tab: 'now', seg: { swarm: 'peers', work: 'board', hw: 'gpus' }, peerSeg: 'work',
   itemKind: 'all', itemGroup: 'status', jobFilter: 'running', mailFilter: 'all',
-  pane: null, consoleMode: 'screen', theme: 'auto', undo: 1, burnUnit: 'usd',
+  pane: null, consoleMode: 'screen', theme: 'auto', undo: 1, burnUnit: 'usd', burnScope: 'both',
 }, LS.get('ps_ui', {}));
 UI.seg = Object.assign({ swarm: 'peers', work: 'board', hw: 'gpus' }, UI.seg || {});
 if (!PEER_SEGS.some(([k]) => k === UI.peerSeg)) UI.peerSeg = 'work';
@@ -9568,36 +9573,158 @@ function drawLine(g, pts, color, markEnd = true) {
   ctx.fillStyle = g.surf; ctx.beginPath(); ctx.arc(e[0], e[1], 5, 0, Math.PI * 2); ctx.fill();
   ctx.fillStyle = color; ctx.beginPath(); ctx.arc(e[0], e[1], 3.2, 0, Math.PI * 2); ctx.fill();
 }
-function paintBurnUnitToggle(useUsd) {
-  const title = $('burnChartTitle'), uUsd = $('burnUnitUsd'), uTok = $('burnUnitTok'), btn = $('btnBurnUnit');
-  if (title) title.textContent = useUsd ? 'API value burn ($), last 12 h' : 'Token burn, last 12 h';
+function drawSmoothLine(g, pts, color, markEnd = true) {
+  const { ctx } = g;
+  const n = pts.length;
+  if (!n) return;
+  ctx.strokeStyle = color; ctx.lineWidth = 2; ctx.lineJoin = 'round'; ctx.lineCap = 'round';
+  ctx.beginPath();
+  ctx.moveTo(pts[0][0], pts[0][1]);
+  if (n === 2) {
+    ctx.lineTo(pts[1][0], pts[1][1]);
+  } else if (n > 2) {
+    // Fritsch-Carlson monotone cubic Hermite spline: smooth curves that never overshoot below 0.
+    const dx = new Array(n - 1), dy = new Array(n - 1), sec = new Array(n - 1);
+    for (let i = 0; i < n - 1; i++) {
+      dx[i] = Math.max(1e-6, pts[i + 1][0] - pts[i][0]);
+      dy[i] = pts[i + 1][1] - pts[i][1];
+      sec[i] = dy[i] / dx[i];
+    }
+    const m = new Array(n);
+    m[0] = sec[0];
+    m[n - 1] = sec[n - 2];
+    for (let i = 1; i < n - 1; i++) {
+      m[i] = (sec[i - 1] * sec[i] <= 0) ? 0 : (sec[i - 1] + sec[i]) / 2;
+    }
+    for (let i = 0; i < n - 1; i++) {
+      if (Math.abs(sec[i]) < 1e-9) { m[i] = 0; m[i + 1] = 0; continue; }
+      const a = m[i] / sec[i], b = m[i + 1] / sec[i], h = Math.hypot(a, b);
+      if (h > 3) { const t = 3 / h; m[i] = t * a * sec[i]; m[i + 1] = t * b * sec[i]; }
+    }
+    for (let i = 0; i < n - 1; i++) {
+      const d = dx[i] / 3;
+      ctx.bezierCurveTo(
+        pts[i][0] + d, pts[i][1] + m[i] * d,
+        pts[i + 1][0] - d, pts[i + 1][1] - m[i + 1] * d,
+        pts[i + 1][0], pts[i + 1][1]
+      );
+    }
+  }
+  ctx.stroke();
+  if (!markEnd && n > 1) return;
+  const e = pts[n - 1];
+  ctx.fillStyle = g.surf; ctx.beginPath(); ctx.arc(e[0], e[1], 5, 0, Math.PI * 2); ctx.fill();
+  ctx.fillStyle = color; ctx.beginPath(); ctx.arc(e[0], e[1], 3.2, 0, Math.PI * 2); ctx.fill();
+}
+function burnBucketValue(s, useUsd, scope) {
+  if (useUsd) {
+    if (scope === 'in') return Number(s.input_usd || 0);
+    if (scope === 'out') return Number(s.output_usd || 0);
+    return Number(s.total_usd || 0);
+  }
+  if (scope === 'in') return Number(s.input_tokens || 0);
+  if (scope === 'out') return Number(s.output_tokens || 0);
+  return Number(s.total_tokens || 0);
+}
+function smoothBurnVals(vals) {
+  const n = vals.length;
+  if (n < 3) return vals.slice();
+  // Area-preserving 5-point binomial kernel ([1,4,6,4,1]/16) renormalized at edges.
+  const k = [1, 4, 6, 4, 1], out = new Array(n);
+  for (let i = 0; i < n; i++) {
+    let sum = 0, wsum = 0;
+    for (let d = -2; d <= 2; d++) {
+      const j = i + d;
+      if (j >= 0 && j < n) { const w = k[d + 2]; sum += vals[j] * w; wsum += w; }
+    }
+    out[i] = wsum ? sum / wsum : 0;
+  }
+  return out;
+}
+function paintBurnUnitToggle(useUsd, scope = 'both', hasSplit = true) {
+  const title = $('burnChartTitle'), uUsd = $('burnUnitUsd'), uTok = $('burnUnitTok'), btn = $('btnBurnUnit'), bar = $('burnScopeBar');
+  const scopeLabel = scope === 'in' ? 'input ' : scope === 'out' ? 'output ' : '';
+  if (title) title.textContent = useUsd ? `API ${scopeLabel}burn ($/h), last 12 h` : `${scope === 'in' ? 'Input token' : scope === 'out' ? 'Output token' : 'Token'} burn (/h), last 12 h`;
   if (uUsd) { uUsd.style.color = useUsd ? 'var(--ac)' : ''; uUsd.style.opacity = useUsd ? '1' : '.45'; }
   if (uTok) { uTok.style.color = useUsd ? '' : 'var(--ac)'; uTok.style.opacity = useUsd ? '.45' : '1'; }
   if (btn) btn.setAttribute('aria-pressed', String(!useUsd));
+  if (bar) {
+    bar.hidden = !hasSplit;
+    bar.querySelectorAll('button[data-scope]').forEach(b => {
+      const active = b.dataset.scope === scope;
+      b.setAttribute('aria-pressed', String(active));
+      b.style.color = active ? 'var(--ac)' : '';
+    });
+  }
 }
 function drawTokenChart() {
   const g = chartSetup('tokenChart'); if (!g) return;
   const tseries = series('token_series');
   const hasUsd = tseries.some(s => typeof s.total_usd === 'number');
   const useUsd = (UI.burnUnit || 'usd') !== 'tok' && (hasUsd || !tseries.length);
-  paintBurnUnitToggle(useUsd);
+  const hasSplit = !tseries.length || tseries.some(s => typeof s.input_tokens === 'number' && typeof s.output_tokens === 'number');
+  const rawScope = ['both', 'in', 'out'].includes(UI.burnScope) ? UI.burnScope : 'both';
+  const scope = hasSplit ? rawScope : 'both';
+  paintBurnUnitToggle(useUsd, scope, hasSplit);
   if (!tseries.length) { g.ctx.fillStyle = g.ink; g.ctx.font = `14px ${SANS}`; g.ctx.fillText(useUsd ? 'API value burn will chart here as coordinators run turns.' : 'Token use will chart here as coordinators run turns.', 8, g.h / 2); put('tokenLegend', ''); return; }
-  const buckets = [...new Set(tseries.map(s => s.bucket))].sort();
+  const rawTimes = [...new Set(tseries.map(s => ms2(s.bucket)).filter(Number.isFinite))].sort((a, b) => a - b);
+  if (!rawTimes.length) { put('tokenLegend', ''); return; }
+  const has5m = rawTimes.some(t => Math.floor(t / 60000) % 10 === 5);
+  const stepMs = (has5m || hasSplit) ? 5 * 60 * 1000 : 10 * 60 * 1000;
+  const perHour = 3600000 / stepMs;
+  const nowMs = ms2(SNAP && SNAP.server_time) || ms2(SERIES.server_time) || Date.now();
+  const liveBucketMs = Math.floor(nowMs / stepMs) * stepMs;
+  const elapsedMs = Math.max(0, nowMs - liveBucketMs);
+  const firstRawMs = rawTimes[0], lastRawMs = rawTimes[rawTimes.length - 1];
+  const liveNearData = lastRawMs >= liveBucketMs - 12 * 3600 * 1000 && lastRawMs <= liveBucketMs + stepMs;
+  const dropEmbryonic = liveNearData && lastRawMs === liveBucketMs && elapsedMs < 60000 && rawTimes.length > 1;
+  const gridEnd = liveNearData
+    ? (dropEmbryonic ? (liveBucketMs - stepMs) : (elapsedMs < 60000 ? Math.min(lastRawMs, liveBucketMs - stepMs) : liveBucketMs))
+    : lastRawMs;
+  const liveScale = (liveNearData && !dropEmbryonic && elapsedMs >= 60000 && elapsedMs < stepMs) ? (stepMs / elapsedMs) : 1;
+  const gridStart = Math.max(firstRawMs, gridEnd - 12 * 3600 * 1000 + stepMs);
+  const grid = [];
+  for (let t = gridStart; t <= gridEnd; t += stepMs) grid.push(t);
+  if (!grid.length) grid.push(lastRawMs);
   const peers = (SNAP.peers || []).map(p => p.id).filter(id => tseries.some(s => s.peer_id === id));
-  const map = {}; let maxVal = useUsd ? 0.1 : 1;
+  const rawMap = {};
   for (const s of tseries) {
-    const val = useUsd ? Number(s.total_usd || 0) : Number(s.total_tokens || 0);
-    map[s.bucket + '|' + s.peer_id] = val;
-    if (val > maxVal) maxVal = val;
+    const t = ms2(s.bucket);
+    if (!Number.isFinite(t)) continue;
+    const key = t + '|' + s.peer_id;
+    rawMap[key] = (rawMap[key] || 0) + burnBucketValue(s, useUsd, scope);
   }
-  const pad = { l: useUsd ? 50 : 46, r: 12, t: 10, b: 24 };
-  const fmtY = useUsd ? v => fmtUsd(v) : v => fmtTok(Math.round(v));
-  const { pw, ph } = chartFrame(g, pad, maxVal, fmtY, buckets[0], buckets[buckets.length - 1]);
+  const smoothed = {};
+  let maxVal = useUsd ? 0.5 : 10;
+  for (const pid of peers) {
+    const rates = grid.map(t => {
+      const v = rawMap[t + '|' + pid] || 0;
+      const scaled = (t === liveBucketMs && liveScale !== 1) ? v * liveScale : v;
+      return scaled * perHour;
+    });
+    const sm = smoothBurnVals(rates);
+    smoothed[pid] = sm;
+    for (const v of sm) if (v > maxVal) maxVal = v;
+  }
+  const pad = { l: useUsd ? 56 : 52, r: 12, t: 10, b: 24 };
+  const fmtY = useUsd ? v => fmtUsd(v) + '/h' : v => fmtTok(Math.round(v)) + '/h';
+  const { pw, ph } = chartFrame(g, pad, maxVal, fmtY, grid[0], grid[grid.length - 1], 4);
   for (const pid of peers) {
     const col = cssVar(pvar(pid).slice(4, -1));
-    drawLine(g, buckets.map((bk, i) => [pad.l + (buckets.length <= 1 ? pw / 2 : (i / (buckets.length - 1)) * pw), pad.t + ph * (1 - (map[bk + '|' + pid] || 0) / maxVal)]), col);
+    const sm = smoothed[pid] || [];
+    const pts = grid.map((_, i) => [
+      pad.l + (grid.length <= 1 ? pw / 2 : (i / (grid.length - 1)) * pw),
+      pad.t + ph * (1 - (sm[i] || 0) / maxVal),
+    ]);
+    drawSmoothLine(g, pts, col);
   }
-  put('tokenLegend', peers.map(pid => `${pn(pid)}<span class="num">${fmtY(map[buckets[buckets.length - 1] + '|' + pid] || 0)} in the last 10 min</span>`).join('<span>·</span>'));
+  const scopeNote = scope === 'in' ? 'in · ' : scope === 'out' ? 'out · ' : '';
+  const stepMins = Math.round(stepMs / 60000);
+  put('tokenLegend', peers.map(pid => {
+    const sm = smoothed[pid] || [];
+    const cur = sm.length ? sm[sm.length - 1] : 0;
+    return `${pn(pid)}<span class="num">${fmtY(cur)}</span>`;
+  }).join('<span>·</span>') + `<span class="meta" style="margin-left:auto">${scopeNote}smoothed ${stepMins}m rate</span>`);
 }
 // Split at missing minute buckets: no telemetry is not zero utilisation.
 function gpuChartSegments(samples, t0, t1, xy) {
@@ -10608,6 +10735,7 @@ const ACT = {
   'budget-burst'(d) { openBurstDialog(d.id); },
   'burst-confirm'() { confirmBurst(); },
   'burn-unit'() { UI.burnUnit = (UI.burnUnit || 'usd') === 'tok' ? 'usd' : 'tok'; saveUI(); renderChrome(); renderBudget(); if (PEER_OPEN && PEER_MODE === 'overview') renderPeer(); if (SHEETS.includes('statusSheet')) renderStatus(); },
+  'burn-scope'(d) { if (['both', 'in', 'out'].includes(d.scope)) { UI.burnScope = d.scope; saveUI(); drawTokenChart(); } },
   status() { renderStatus(); openSheet('statusSheet'); },
   'close-sheet'(d, el) { const bg = el.closest('.sheet-bg'); closeSheet(bg ? bg.id : undefined); },
   mode(d) { setMode(d.mode); },

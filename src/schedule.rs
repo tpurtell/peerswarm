@@ -2114,6 +2114,16 @@ pub fn build_soft_pacing_hint_at(
     peer_id: &str,
     now: DateTime<Utc>,
 ) -> Result<Option<SoftPacingHint>> {
+    build_soft_pacing_hint_inner(ws, conn, peer_id, now, false)
+}
+
+fn build_soft_pacing_hint_inner(
+    ws: &Workspace,
+    conn: &Connection,
+    peer_id: &str,
+    now: DateTime<Utc>,
+    allow_full_with_free_slots: bool,
+) -> Result<Option<SoftPacingHint>> {
     let Some(peer_cfg) = ws.config.peers.get(peer_id) else {
         return Ok(None);
     };
@@ -2121,7 +2131,12 @@ pub fn build_soft_pacing_hint_at(
     let Some(peer_snap) = plan.peers.iter().find(|p| p.peer_id == peer_id) else {
         return Ok(None);
     };
-    if peer_snap.role != "surplus" {
+    let eligible = peer_snap.role == "surplus"
+        || (allow_full_with_free_slots
+            && peer_snap.routing_status == "FULL"
+            && peer_snap.schedule_state == "active"
+            && (peer_snap.running_subagents.max(0) as usize) < peer_snap.max_wip);
+    if !eligible {
         return Ok(None);
     }
 
@@ -2285,6 +2300,254 @@ pub fn format_soft_pacing_hint(hint: &SoftPacingHint) -> String {
         out.push_str(&format!("{prefix}{}\n", fmt_item(it)));
     }
     out.trim_end().to_string()
+}
+
+/// Compact single-line pacing suffix appended to idle subagent-completion wakeups so tmux
+/// `type_line_in_pane` submits cleanly without long multiline paste delays.
+pub fn format_compact_wakeup_pacing_suffix(hint: &SoftPacingHint) -> String {
+    let mut picks = Vec::new();
+    for it in hint.stalled.iter().take(2) {
+        let hw = if it.hw_fits_now {
+            it.hw_tag.clone()
+        } else {
+            format!("{}:busy", it.hw_tag)
+        };
+        picks.push(format!("#{}({},stalled,{})", it.id, it.priority, hw));
+    }
+    let rem = 3usize.saturating_sub(picks.len());
+    for it in hint.candidates.iter().take(rem) {
+        let hw = if it.hw_fits_now {
+            it.hw_tag.clone()
+        } else {
+            format!("{}:busy", it.hw_tag)
+        };
+        picks.push(format!("#{}({},{})", it.id, it.priority, hw));
+    }
+    let state = if hint.role == "surplus" {
+        "SURPLUS"
+    } else {
+        "FULL"
+    };
+    let rate = match (hint.actual_pct_per_hr, hint.target_pct_per_hr) {
+        (Some(a), Some(t)) => format!(" burn {a:.2}/{t:.2}%/h"),
+        _ => String::new(),
+    };
+    format!(
+        "[pacing: {} {}{} subs={}/{} | HW: {} | next: {} — launch 1-2 parallel workers if capacity allows]",
+        hint.peer_id,
+        state,
+        rate,
+        hint.running_subagents,
+        hint.max_wip,
+        hint.hw_summary,
+        picks.join(", "),
+    )
+}
+
+#[derive(Debug, Clone)]
+pub struct SubagentWakeupCandidate {
+    pub peer_id: String,
+    pub completed_names: Vec<String>,
+    pub newest_ended_at: String,
+    pub nudge_text: String,
+    pub has_pacing_hint: bool,
+}
+
+const SUBAGENT_WAKEUP_DEBOUNCE_SECS: i64 = 25;
+const SUBAGENT_WAKEUP_MAX_AGE_MINS: i64 = 30;
+
+fn subagent_wakeup_meta_key(peer_id: &str) -> String {
+    format!("subagent_wakeup_seen_at_{peer_id}")
+}
+
+/// Pure decision helper for waking an idle Codex coordinator whose background subagents finished
+/// while it sat at the prompt. Codex CLI prints `• Completed` without starting a follow-up turn,
+/// causing long 20-50m dead valleys until unrelated external mail arrives.
+pub fn check_subagent_completion_wakeup_at(
+    ws: &Workspace,
+    conn: &Connection,
+    peer_id: &str,
+    health: &tmux::PeerHealth,
+    now: DateTime<Utc>,
+) -> Result<Option<SubagentWakeupCandidate>> {
+    let Some(peer_cfg) = ws.config.peers.get(peer_id) else {
+        return Ok(None);
+    };
+    if peer_cfg.cli != "codex" || !ws.config.health.auto_nudge_on_mail {
+        return Ok(None);
+    }
+
+    let meta_key = subagent_wakeup_meta_key(peer_id);
+    let now_s = now.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let Some(watermark) = get_meta(conn, &meta_key) else {
+        // Seed on first sight so server startup/upgrade never wakes on historical completions.
+        set_meta(conn, &meta_key, &now_s)?;
+        return Ok(None);
+    };
+
+    let mut stmt = conn.prepare(
+        "SELECT name, status, ended_at
+         FROM subagents
+         WHERE peer_id = ?1
+           AND status IN ('completed', 'failed')
+           AND ended_at IS NOT NULL
+           AND ended_at > ?2
+         ORDER BY ended_at ASC",
+    )?;
+    let rows = stmt
+        .query_map(params![peer_id, watermark], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    if rows.is_empty() {
+        return Ok(None);
+    }
+
+    let newest_ended_at = rows
+        .last()
+        .map(|(_, _, e)| e.clone())
+        .unwrap_or_else(|| now_s.clone());
+    let newest_dt = DateTime::parse_from_rfc3339(&newest_ended_at)
+        .map(|dt| dt.with_timezone(&Utc))
+        .unwrap_or(now);
+
+    // Stale guard: never wake on completions older than 30 minutes (e.g. after long pause/downtime).
+    if (now - newest_dt).num_minutes() > SUBAGENT_WAKEUP_MAX_AGE_MINS {
+        set_meta(conn, &meta_key, &newest_ended_at)?;
+        return Ok(None);
+    }
+
+    // Respect desired/schedule state: if stopped, paused, or draining, advance watermark silently.
+    if let Ok(rec) = tmux::get_peer_record(conn, peer_id) {
+        if rec.desired_state != "running" || rec.schedule_state != "active" {
+            set_meta(conn, &meta_key, &newest_ended_at)?;
+            return Ok(None);
+        }
+    }
+
+    if health.breaker_state == "open" || !health.pane_alive || health.waiter_alive {
+        return Ok(None);
+    }
+
+    // If the peer was already nudged AFTER the latest subagent finished, it already woke up.
+    if let Some(ref last_nudge) = health.last_nudge_at {
+        if let Ok(nudge_dt) = DateTime::parse_from_rfc3339(last_nudge) {
+            if nudge_dt.with_timezone(&Utc) >= newest_dt {
+                set_meta(conn, &meta_key, &newest_ended_at)?;
+                return Ok(None);
+            }
+        }
+    }
+
+    // Let unread waking mail drive the wake if one is already pending.
+    if health.waking_unacked_count > 0 {
+        return Ok(None);
+    }
+
+    // Only wake once the coordinator is idle at the prompt.
+    if !tmux::idle_for_nudge(ws, health) {
+        return Ok(None);
+    }
+
+    // Brief debounce so simultaneous completions batch into one clean wake.
+    if (now - newest_dt).num_seconds() < SUBAGENT_WAKEUP_DEBOUNCE_SECS {
+        return Ok(None);
+    }
+
+    let mut completed_names = Vec::new();
+    for (name, status, _) in &rows {
+        let label = if name.trim().is_empty() {
+            "worker".to_string()
+        } else if status == "failed" {
+            format!("{} (failed)", name.trim())
+        } else {
+            name.trim().to_string()
+        };
+        if !completed_names.contains(&label) {
+            completed_names.push(label);
+        }
+    }
+    let display_names = if completed_names.len() > 4 {
+        format!(
+            "{} (+{} more)",
+            completed_names[..4].join(", "),
+            completed_names.len() - 4
+        )
+    } else {
+        completed_names.join(", ")
+    };
+
+    let pacing_hint = build_soft_pacing_hint_inner(ws, conn, peer_id, now, true)
+        .ok()
+        .flatten();
+    let has_pacing_hint = pacing_hint.is_some();
+    let mut nudge_text = format!(
+        "Subagent(s) completed while idle: {display_names}. Collect their results, advance/review/close items, and check unread mail."
+    );
+    if let Some(ref hint) = pacing_hint {
+        nudge_text.push(' ');
+        nudge_text.push_str(&format_compact_wakeup_pacing_suffix(hint));
+    }
+
+    Ok(Some(SubagentWakeupCandidate {
+        peer_id: peer_id.to_string(),
+        completed_names,
+        newest_ended_at,
+        nudge_text,
+        has_pacing_hint,
+    }))
+}
+
+/// Evaluate and dispatch an event-driven tmux wakeup if any Codex subagents finished while the
+/// coordinator was idle. Advances the watermark only once the nudge actually lands.
+pub fn evaluate_subagent_completion_wakeup(
+    ws: &Workspace,
+    conn: &Connection,
+    peer_id: &str,
+    health: &tmux::PeerHealth,
+) -> Result<bool> {
+    let Some(cand) = check_subagent_completion_wakeup_at(ws, conn, peer_id, health, Utc::now())? else {
+        return Ok(false);
+    };
+    let outcome = tmux::maybe_nudge_peer(ws, conn, peer_id, Some(&cand.nudge_text), false)?;
+    if !outcome.nudged {
+        return Ok(false);
+    }
+    set_meta(conn, &subagent_wakeup_meta_key(peer_id), &cand.newest_ended_at)?;
+    let _ = log_event(
+        conn,
+        "peer.subagent_wakeup",
+        peer_id,
+        &format!(
+            "Woke idle '{}' after {} subagent completion(s): {}",
+            peer_id,
+            cand.completed_names.len(),
+            cand.completed_names.join(", ")
+        ),
+        Some(&serde_json::json!({
+            "peer_id": peer_id,
+            "completed": cand.completed_names,
+            "newest_ended_at": cand.newest_ended_at,
+            "has_pacing_hint": cand.has_pacing_hint,
+        })),
+    );
+    append_swarm_log(
+        ws,
+        "INFO",
+        "subagent-wakeup",
+        &format!(
+            "Woke idle '{}' after {} subagent completion(s) [pacing={}]: {}",
+            peer_id,
+            cand.completed_names.len(),
+            cand.has_pacing_hint,
+            cand.completed_names.join(", ")
+        ),
+    );
+    Ok(true)
 }
 
 /// Dispatch a built scheduling poke plan to `plan.selector_peer`, recording shared settle cooldown.
@@ -2624,9 +2887,28 @@ pub fn evaluate_pacing_poke_at(
         return Ok(None);
     }
 
+    // Safety net: if the selected SURPLUS peer is idle with 0 running subagents, halve the
+    // settle cooldown (floor 15m, capped at the configured cooldown) so an empty SURPLUS
+    // coordinator doesn't cold-stall for a full 30m.
+    let selector_empty_idle = plan.selector_peer.as_deref().is_some_and(|sel| {
+        plan.peers.iter().any(|p| {
+            p.peer_id == sel
+                && p.role == "surplus"
+                && p.running_subagents == 0
+                && p.status == "idle"
+        })
+    });
+    let effective_cooldown = if selector_empty_idle {
+        (cfg.pacing_poke_cooldown_mins / 2)
+            .max(15)
+            .min(cfg.pacing_poke_cooldown_mins)
+    } else {
+        cfg.pacing_poke_cooldown_mins
+    };
+
     // Never pile up duplicate unread pokes or violate the settle cooldown window.
     if has_unread_scheduling_poke(conn)
-        || recent_poke_cooldown_active(conn, now, cfg.pacing_poke_cooldown_mins)
+        || recent_poke_cooldown_active(conn, now, effective_cooldown)
     {
         return Ok(None);
     }
@@ -4142,5 +4424,257 @@ members = ["cassowary"]
             ).unwrap();
         }
         assert!(build_soft_pacing_hint_at(&ws, &conn, "codex", now).unwrap().is_none());
+    }
+
+    #[test]
+    fn test_codex_subagent_completion_wakeup_debounce_batch_and_pacing() {
+        let dir = tempfile::tempdir().unwrap();
+        let toml = r#"[project]
+name = "subagent-wakeup"
+state_dir = "peerswarm.state"
+master = "agy"
+
+[peers.agy]
+cli = "agy"
+vendor = "google"
+model = "gemini-4-neon-high"
+plan_usd = 200
+
+[peers.claude]
+cli = "claude"
+vendor = "anthropic"
+model = "opus"
+plan_usd = 200
+
+[peers.codex]
+cli = "codex"
+vendor = "openai"
+model = "gpt-6.2-sol"
+plan_usd = 500
+"#;
+        std::fs::write(dir.path().join("peerswarm.toml"), toml).unwrap();
+        let ws = crate::config::Workspace::load_from_root(dir.path().to_path_buf()).unwrap();
+        std::fs::create_dir_all(&ws.work_dir).unwrap();
+        let conn = crate::db::open_workspace_db(&ws).unwrap();
+
+        let now = Utc::now();
+        let now_s = now.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let reset_far = (now + chrono::Duration::hours(150))
+            .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+
+        for peer in ["agy", "claude", "codex"] {
+            conn.execute(
+                "UPDATE peers SET desired_state = 'running', schedule_state = 'active', status = 'idle', breaker_state = 'closed' WHERE id = ?1",
+                params![peer],
+            )
+            .unwrap();
+        }
+        conn.execute(
+            "UPDATE accounts SET weekly_remaining_pct = 97.0, weekly_resets_at = ?1, last_checked_at = ?2 WHERE peer_id = 'codex'",
+            params![reset_far, now_s],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO items (title, kind, status, priority, tier, labels, created_at, updated_at)
+             VALUES ('CPU parser follow-up', 'feature', 'open', 'p1', 'standard', 'cpu-only', ?1, ?1)",
+            params![now_s],
+        )
+        .unwrap();
+        let open_id = conn.last_insert_rowid();
+
+        let make_health = |peer: &str, cli: &str, status: &str, waking: i64, last_nudge: Option<String>| tmux::PeerHealth {
+            id: peer.to_string(),
+            vendor: if cli == "codex" { "openai" } else { "anthropic" }.to_string(),
+            role: "coordinator".to_string(),
+            cli: cli.to_string(),
+            model: if cli == "codex" { "gpt-6.2-sol" } else { "opus" }.to_string(),
+            active_account_id: Some("default".to_string()),
+            desired_state: "running".to_string(),
+            schedule_state: "active".to_string(),
+            schedule_note: None,
+            restart_count: 0,
+            last_restart_at: None,
+            tmux_target: format!("test-{peer}"),
+            pane_alive: true,
+            pane_pid: Some(12345),
+            child_count: 0,
+            waiter_alive: false,
+            status: status.to_string(),
+            breaker_state: "closed".to_string(),
+            breaker_reason: None,
+            unacked_count: waking,
+            waking_unacked_count: waking,
+            oldest_unacked_age_secs: if waking > 0 { Some(30) } else { None },
+            last_heartbeat_at: Some(now_s.clone()),
+            last_nudge_at: last_nudge,
+            nudge_count: 1,
+            active_item_id: None,
+            diagnostic: None,
+            status_evidence: None,
+            status_evidence_hash: None,
+            status_dismissed: false,
+        };
+
+        // Historical completion before initial watermark seed must NOT trigger wakeup.
+        let t_old = (now - chrono::Duration::minutes(2)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        conn.execute(
+            "INSERT INTO subagents (id, peer_id, parent_session_id, name, role, model, brief, status, started_at, last_seen_at, ended_at)
+             VALUES ('codex:old', 'codex', 'main', 'old_worker', 'worker', 'gpt-6.2-sol', 'done', 'completed', ?1, ?1, ?1)",
+            params![t_old],
+        )
+        .unwrap();
+        let h_idle = make_health("codex", "codex", "idle", 0, Some(t_old.clone()));
+        assert!(
+            check_subagent_completion_wakeup_at(&ws, &conn, "codex", &h_idle, now)
+                .unwrap()
+                .is_none(),
+            "first check should seed watermark without waking on historical subagents"
+        );
+
+        // Two subagents complete 10s apart AFTER watermark.
+        let t1 = now + chrono::Duration::seconds(10);
+        let t2 = now + chrono::Duration::seconds(20);
+        let t1_s = t1.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let t2_s = t2.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        conn.execute(
+            "INSERT INTO subagents (id, peer_id, parent_session_id, name, role, model, brief, status, started_at, last_seen_at, ended_at)
+             VALUES ('codex:w1', 'codex', 'main', 'ergo_kernels237', 'worker', 'gpt-6.2-astra', 'done', 'completed', ?1, ?1, ?1)",
+            params![t1_s],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO subagents (id, peer_id, parent_session_id, name, role, model, brief, status, started_at, last_seen_at, ended_at)
+             VALUES ('codex:w2', 'codex', 'main', 'ernie_union224', 'worker', 'gpt-6.2-sol', 'err', 'failed', ?1, ?1, ?1)",
+            params![t2_s],
+        )
+        .unwrap();
+
+        // Within 25s debounce (t2 + 10s) -> waits cleanly.
+        assert!(
+            check_subagent_completion_wakeup_at(&ws, &conn, "codex", &h_idle, t2 + chrono::Duration::seconds(10))
+                .unwrap()
+                .is_none()
+        );
+
+        // Non-codex peer (claude) -> never uses Codex wakeup.
+        let h_claude = make_health("claude", "claude", "idle", 0, None);
+        assert!(
+            check_subagent_completion_wakeup_at(&ws, &conn, "claude", &h_claude, t2 + chrono::Duration::seconds(35))
+                .unwrap()
+                .is_none()
+        );
+
+        // Busy coordinator or pending waking mail -> defers cleanly.
+        let h_busy = make_health("codex", "codex", "busy", 0, Some(t_old.clone()));
+        assert!(
+            check_subagent_completion_wakeup_at(&ws, &conn, "codex", &h_busy, t2 + chrono::Duration::seconds(35))
+                .unwrap()
+                .is_none()
+        );
+        let h_mail = make_health("codex", "codex", "idle", 1, Some(t_old.clone()));
+        assert!(
+            check_subagent_completion_wakeup_at(&ws, &conn, "codex", &h_mail, t2 + chrono::Duration::seconds(35))
+                .unwrap()
+                .is_none()
+        );
+
+        // Idle with >=25s debounce elapsed -> batches both workers + attaches single-line [pacing: ...] suffix!
+        let cand = check_subagent_completion_wakeup_at(&ws, &conn, "codex", &h_idle, t2 + chrono::Duration::seconds(35))
+            .unwrap()
+            .expect("idle codex must wake after 25s debounce");
+        assert_eq!(cand.completed_names, vec!["ergo_kernels237", "ernie_union224 (failed)"]);
+        assert_eq!(cand.newest_ended_at, t2_s);
+        assert!(cand.has_pacing_hint);
+        assert!(!cand.nudge_text.contains('\n'), "tmux nudge must be single-line: {}", cand.nudge_text);
+        assert!(cand.nudge_text.contains("ergo_kernels237, ernie_union224 (failed)"));
+        assert!(cand.nudge_text.contains(&format!("#{open_id}(")), "nudge: {}", cand.nudge_text);
+
+        // When codex is already nudged AFTER newest_ended_at, watermark advances and skips wakeup.
+        let t_nudged = (t2 + chrono::Duration::seconds(5)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let h_already = make_health("codex", "codex", "idle", 0, Some(t_nudged));
+        assert!(
+            check_subagent_completion_wakeup_at(&ws, &conn, "codex", &h_already, t2 + chrono::Duration::seconds(35))
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(get_meta(&conn, &subagent_wakeup_meta_key("codex")).as_deref(), Some(t2_s.as_str()));
+    }
+
+    #[test]
+    fn test_pacing_poke_zero_subagent_idle_safety_net_cooldown() {
+        let dir = tempfile::tempdir().unwrap();
+        let toml = r#"[project]
+name = "poke-empty-safety"
+state_dir = "peerswarm.state"
+master = "agy"
+
+[budget]
+pacing_poke_cooldown_mins = 30
+pacing_poke_idle_mins = 10
+
+[peers.agy]
+cli = "agy"
+vendor = "google"
+model = "gemini-4-neon-high"
+plan_usd = 200
+
+[peers.codex]
+cli = "codex"
+vendor = "openai"
+model = "gpt-6.2-sol"
+plan_usd = 500
+"#;
+        std::fs::write(dir.path().join("peerswarm.toml"), toml).unwrap();
+        let ws = crate::config::Workspace::load_from_root(dir.path().to_path_buf()).unwrap();
+        std::fs::create_dir_all(&ws.work_dir).unwrap();
+        let conn = crate::db::open_workspace_db(&ws).unwrap();
+
+        let now = Utc::now();
+        let now_s = now.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let reset_far = (now + chrono::Duration::hours(150))
+            .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+
+        conn.execute(
+            "UPDATE peers SET desired_state = 'running', schedule_state = 'active', status = 'idle', breaker_state = 'closed' WHERE id = 'codex'",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE accounts SET weekly_remaining_pct = 98.0, weekly_resets_at = ?1, last_checked_at = ?2 WHERE peer_id = 'codex'",
+            params![reset_far, now_s],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO items (title, kind, status, priority, tier, labels, created_at, updated_at)
+             VALUES ('CPU backlog work', 'feature', 'open', 'p1', 'standard', 'cpu-only', ?1, ?1)",
+            params![now_s],
+        )
+        .unwrap();
+
+        // Simulate a prior pacing poke dispatched 16m ago (with 30m default cooldown) and already acked.
+        let t_prev = (now - chrono::Duration::minutes(16)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        set_meta(&conn, "scheduling_poke_last_sent_at", &t_prev).unwrap();
+        let t_since = (now - chrono::Duration::minutes(12)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        set_meta(&conn, "pacing_surplus_since", &t_since).unwrap();
+
+        // With 1 running subagent, full 30m cooldown still holds at 16m.
+        conn.execute(
+            "INSERT INTO subagents (id, peer_id, parent_session_id, name, role, model, brief, status, started_at, last_seen_at)
+             VALUES ('codex:busy-1', 'codex', 'main', 'worker-1', 'worker', 'gpt-6.2-sol', 'work', 'running', ?1, ?1)",
+            params![now_s],
+        )
+        .unwrap();
+        assert!(
+            evaluate_pacing_poke_at(&ws, &conn, now).unwrap().is_none(),
+            "with running subagent, full 30m cooldown must hold at 16m"
+        );
+
+        // Once subagent finishes (0 running subagents & idle), 15m safety net allows firing at 16m!
+        conn.execute("UPDATE subagents SET status = 'completed', ended_at = ?1 WHERE id = 'codex:busy-1'", params![now_s])
+            .unwrap();
+        let fired = evaluate_pacing_poke_at(&ws, &conn, now)
+            .unwrap()
+            .expect("empty idle SURPLUS peer must fire after 15m safety-net cooldown");
+        assert_eq!(fired.selector_peer.as_deref(), Some("codex"));
     }
 }

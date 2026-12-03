@@ -64,8 +64,12 @@ struct TokenBucket {
     bucket: String,
     peer_id: String,
     total_tokens: i64,
+    input_tokens: i64,
+    output_tokens: i64,
     subagent_tokens: i64,
     total_usd: f64,
+    input_usd: f64,
+    output_usd: f64,
     subagent_usd: f64,
 }
 
@@ -378,6 +382,8 @@ fn collect_pass(
     }
 
     // 3. Probe peer health + capture live ANSI panes + passive status-bar scrape
+    let mut codex_wakeup_healths: std::collections::HashMap<String, tmux::PeerHealth> =
+        std::collections::HashMap::new();
     for (peer_id, peer_cfg) in &ws.config.peers {
         let last_prompt = last_server_prompt(conn, peer_id);
         if last_prompt.is_err() {
@@ -473,6 +479,7 @@ fn collect_pass(
         }
         // Catch-up nudge: if a peer was busy or in a subagent view when waking mail arrived, and has
         // since returned to idle with waking unread mail and no active `peerswarm wait`, wake it cleanly.
+        let mut mail_nudged_this_pass = false;
         if ws.config.health.auto_nudge_on_mail
             && health.pane_alive
             && !health.waiter_alive
@@ -483,6 +490,7 @@ fn collect_pass(
         {
             if let Ok(outcome) = tmux::maybe_nudge_peer(ws, conn, peer_id, None, false) {
                 if outcome.nudged {
+                    mail_nudged_this_pass = true;
                     db::append_swarm_log(
                         ws,
                         "INFO",
@@ -495,12 +503,20 @@ fn collect_pass(
                 }
             }
         }
+        if peer_cfg.cli == "codex" && !mail_nudged_this_pass {
+            codex_wakeup_healths.insert(peer_id.clone(), health);
+        }
     }
 
     terminal::log_expired_controls(ws, conn);
 
     // 4. Incremental JSONL token + subagent tailing (<5ms) + Codex JSONL rate limits
     let _ = usage::sync_token_usage(ws, conn);
+    // 4a. Event-driven wakeup for idle Codex coordinators whose subagents completed while idle
+    //     (Codex CLI prints `• Completed` without starting a follow-up coordinator turn).
+    for (peer_id, health) in &codex_wakeup_healths {
+        let _ = schedule::evaluate_subagent_completion_wakeup(ws, conn, peer_id, health);
+    }
     // 4b. Incremental bounded session-log indexing into separate `sessions.db` (zero peerswarm.db lock!)
     let _ = sessions::index_all_sessions(ws, Some(conn), Some(Duration::from_millis(400)));
 
@@ -4666,7 +4682,8 @@ fn load_token_series(ws: &Workspace, conn: &Connection, hours: i64) -> Result<Ve
     let since = (Utc::now() - ChronoDuration::hours(hours))
         .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
     let mut stmt = conn.prepare(
-        "SELECT substr(created_at, 1, 15) || '0:00Z' AS bucket, peer_id, model,
+        "SELECT substr(created_at, 1, 14) || printf('%02d', (CAST(substr(created_at, 15, 2) AS INTEGER) / 5) * 5) || ':00Z' AS bucket,
+                peer_id, model,
                 COALESCE(SUM(input_tokens), 0),
                 COALESCE(SUM(cache_read_tokens), 0),
                 COALESCE(SUM(cache_write_tokens), 0),
@@ -4680,7 +4697,18 @@ fn load_token_series(ws: &Workspace, conn: &Connection, hours: i64) -> Result<Ve
          GROUP BY bucket, peer_id, model
          ORDER BY bucket ASC, peer_id ASC",
     )?;
-    let mut agg: std::collections::BTreeMap<(String, String), (i64, i64, f64, f64)> =
+    #[derive(Default)]
+    struct BucketAcc {
+        total_tokens: i64,
+        input_tokens: i64,
+        output_tokens: i64,
+        subagent_tokens: i64,
+        total_usd: f64,
+        input_usd: f64,
+        output_usd: f64,
+        subagent_usd: f64,
+    }
+    let mut agg: std::collections::BTreeMap<(String, String), BucketAcc> =
         std::collections::BTreeMap::new();
     let rows = stmt.query_map(params![since], |r| {
         Ok((
@@ -4700,27 +4728,37 @@ fn load_token_series(ws: &Workspace, conn: &Connection, hours: i64) -> Result<Ve
     for r in rows {
         let (bucket, peer_id, model, inp, cr, cw, outp, s_inp, s_cr, s_cw, s_outp) = r?;
         let def_model = ws.config.peers.get(&peer_id).map(|p| p.model.as_str());
-        let tot_tok = inp + cr + cw + outp;
+        let in_tok = inp + cr + cw;
+        let tot_tok = in_tok + outp;
         let sub_tok = s_inp + s_cr + s_cw + s_outp;
-        let tot_usd = usage::token_cost_usd(&peer_id, &model, def_model, inp, cr, cw, outp);
+        let in_usd = usage::token_cost_usd(&peer_id, &model, def_model, inp, cr, cw, 0);
+        let out_usd = usage::token_cost_usd(&peer_id, &model, def_model, 0, 0, 0, outp);
+        let tot_usd = in_usd + out_usd;
         let sub_usd = usage::token_cost_usd(&peer_id, &model, def_model, s_inp, s_cr, s_cw, s_outp);
-        let entry = agg.entry((bucket, peer_id)).or_insert((0, 0, 0.0, 0.0));
-        entry.0 += tot_tok;
-        entry.1 += sub_tok;
-        entry.2 += tot_usd;
-        entry.3 += sub_usd;
+        let entry = agg.entry((bucket, peer_id)).or_default();
+        entry.total_tokens += tot_tok;
+        entry.input_tokens += in_tok;
+        entry.output_tokens += outp;
+        entry.subagent_tokens += sub_tok;
+        entry.total_usd += tot_usd;
+        entry.input_usd += in_usd;
+        entry.output_usd += out_usd;
+        entry.subagent_usd += sub_usd;
     }
+    let round2 = |v: f64| (v * 100.0).round() / 100.0;
     let out = agg
         .into_iter()
-        .map(|((bucket, peer_id), (total_tokens, subagent_tokens, total_usd, subagent_usd))| {
-            TokenBucket {
-                bucket,
-                peer_id,
-                total_tokens,
-                subagent_tokens,
-                total_usd: (total_usd * 100.0).round() / 100.0,
-                subagent_usd: (subagent_usd * 100.0).round() / 100.0,
-            }
+        .map(|((bucket, peer_id), a)| TokenBucket {
+            bucket,
+            peer_id,
+            total_tokens: a.total_tokens,
+            input_tokens: a.input_tokens,
+            output_tokens: a.output_tokens,
+            subagent_tokens: a.subagent_tokens,
+            total_usd: round2(a.total_usd),
+            input_usd: round2(a.input_usd),
+            output_usd: round2(a.output_usd),
+            subagent_usd: round2(a.subagent_usd),
         })
         .collect();
     Ok(out)
@@ -5853,5 +5891,69 @@ mod tests {
         let mut rows_newer = rows.clone();
         rows_newer[0].updated_at = "2026-12-01T10:00:03Z".to_string();
         assert_eq!(fp_one, compute_panes_meta_fingerprint(&rows_newer, &rev_one));
+    }
+
+    #[test]
+    fn test_load_token_series_5m_buckets_and_input_output_split() {
+        let dir = tempfile::tempdir().unwrap();
+        let toml = r#"[project]
+name = "tok-series"
+state_dir = "peerswarm.state"
+master = "agy"
+
+[peers.agy]
+cli = "agy"
+vendor = "google"
+model = "gemini-4-neon-high"
+
+[peers.codex]
+cli = "codex"
+vendor = "openai"
+model = "gpt-6.2-sol"
+"#;
+        std::fs::write(dir.path().join("peerswarm.toml"), toml).unwrap();
+        let ws = crate::config::Workspace::load_from_root(dir.path().to_path_buf()).unwrap();
+        std::fs::create_dir_all(&ws.work_dir).unwrap();
+        let conn = crate::db::open_workspace_db(&ws).unwrap();
+
+        // Place two deltas into adjacent 5-minute buckets (:00 and :05) within the last hour.
+        let base_hr = (Utc::now() - ChronoDuration::minutes(30))
+            .format("%Y-%m-%dT%H")
+            .to_string();
+        let t_a = format!("{base_hr}:02:15Z");
+        let t_b = format!("{base_hr}:04:50Z");
+        let t_c = format!("{base_hr}:07:12Z");
+
+        conn.execute(
+            "INSERT INTO token_deltas
+                (peer_id, account_id, model, session_id, is_subagent,
+                 input_tokens, cache_read_tokens, cache_write_tokens, output_tokens, thinking_tokens, created_at)
+             VALUES
+                ('codex', 'default', 'gpt-6.2-sol', 's1', 1, 100000, 900000, 0, 50000, 10000, ?1),
+                ('codex', 'default', 'gpt-6.2-sol', 's1', 0, 200000, 0, 0, 10000, 0, ?2),
+                ('codex', 'default', 'gpt-6.2-sol', 's1', 1, 50000, 50000, 0, 25000, 5000, ?3)",
+            params![t_a, t_b, t_c],
+        )
+        .unwrap();
+
+        let series = load_token_series(&ws, &conn, 12).unwrap();
+        assert_eq!(series.len(), 2, "expected 2 distinct 5-minute buckets: {series:?}");
+        assert_eq!(series[0].bucket, format!("{base_hr}:00:00Z"));
+        assert_eq!(series[1].bucket, format!("{base_hr}:05:00Z"));
+
+        assert_eq!(series[0].input_tokens, 1_200_000);
+        assert_eq!(series[0].output_tokens, 60_000);
+        assert_eq!(series[0].total_tokens, 1_260_000);
+        assert!(series[0].input_usd > 0.0);
+        assert!(series[0].output_usd > 0.0);
+        assert!(
+            ((series[0].input_usd + series[0].output_usd) - series[0].total_usd).abs() <= 0.02,
+            "usd split must sum to total: {:?}",
+            series[0]
+        );
+
+        assert_eq!(series[1].input_tokens, 100_000);
+        assert_eq!(series[1].output_tokens, 25_000);
+        assert_eq!(series[1].total_tokens, 125_000);
     }
 }

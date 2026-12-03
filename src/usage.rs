@@ -4702,9 +4702,9 @@ pub fn tail_codex_jsonl(
                             let updated = conn
                                 .execute(
                                     "UPDATE subagents
-                                     SET status = ?1,
+                                     SET status = CASE WHEN ?2 >= last_seen_at OR status = 'running' THEN ?1 ELSE status END,
                                          last_seen_at = CASE WHEN ?2 > last_seen_at THEN ?2 ELSE last_seen_at END,
-                                         ended_at = COALESCE(ended_at, ?2)
+                                         ended_at = CASE WHEN ended_at IS NULL OR ?2 > ended_at THEN ?2 ELSE ended_at END
                                      WHERE id = ?3",
                                     params![kind, ts, canonical_id],
                                 )
@@ -4728,12 +4728,37 @@ pub fn tail_codex_jsonl(
                             }
                         }
                         "interacted" => {
-                            let _ = conn.execute(
-                                "UPDATE subagents
-                                 SET last_seen_at = CASE WHEN ?1 > last_seen_at THEN ?1 ELSE last_seen_at END
-                                 WHERE id = ?2",
-                                params![ts, canonical_id],
-                            );
+                            // Codex reuses completed subagent threads via `followup_task` / `send_message`.
+                            // When an interaction arrives strictly after the prior completion, mark the
+                            // subagent `running` again (clearing `ended_at`) so concurrency and repeat
+                            // completion wakeups stay accurate.
+                            let updated = conn
+                                .execute(
+                                    "UPDATE subagents
+                                     SET status = CASE WHEN ?1 > COALESCE(ended_at, '') THEN 'running' ELSE status END,
+                                         ended_at = CASE WHEN ?1 > COALESCE(ended_at, '') THEN NULL ELSE ended_at END,
+                                         last_seen_at = CASE WHEN ?1 > last_seen_at THEN ?1 ELSE last_seen_at END
+                                     WHERE id = ?2",
+                                    params![ts, canonical_id],
+                                )
+                                .unwrap_or(0);
+                            if updated == 0 && !clean_name.is_empty() {
+                                let _ = upsert_subagent(
+                                    conn,
+                                    &canonical_id,
+                                    peer_id,
+                                    &session_id,
+                                    &clean_name,
+                                    "worker",
+                                    &model_label,
+                                    None,
+                                    None,
+                                    "running",
+                                    &ts,
+                                    0,
+                                    Some(&path.display().to_string()),
+                                );
+                            }
                         }
                         _ => {}
                     }
@@ -8025,9 +8050,13 @@ pub fn upsert_subagent(
            model = CASE WHEN excluded.model != '' THEN excluded.model ELSE subagents.model END,
            brief = CASE WHEN excluded.brief != '' AND subagents.brief = '' THEN excluded.brief ELSE subagents.brief END,
            worktree_path = COALESCE(excluded.worktree_path, subagents.worktree_path),
-           status = CASE WHEN subagents.status = 'completed' AND excluded.last_seen_at <= subagents.last_seen_at THEN 'completed' ELSE excluded.status END,
+           status = CASE WHEN subagents.status IN ('completed', 'failed') AND excluded.last_seen_at <= subagents.last_seen_at THEN subagents.status ELSE excluded.status END,
            last_seen_at = CASE WHEN excluded.last_seen_at > subagents.last_seen_at THEN excluded.last_seen_at ELSE subagents.last_seen_at END,
-           ended_at = COALESCE(excluded.ended_at, subagents.ended_at),
+           ended_at = CASE
+             WHEN excluded.status = 'running' AND excluded.last_seen_at > subagents.last_seen_at THEN NULL
+             WHEN excluded.ended_at IS NOT NULL AND (subagents.ended_at IS NULL OR excluded.ended_at > subagents.ended_at) THEN excluded.ended_at
+             ELSE subagents.ended_at
+           END,
            total_tokens = subagents.total_tokens + excluded.total_tokens",
         params![
             id,
@@ -12247,5 +12276,74 @@ plan_usd = 200
         // 10. Upgrade path: existing budget_notice_state row without quota_reset_track seeds silently
         delete_meta(&conn, &quota_reset_track_key("codex", "default")).unwrap();
         assert!(evaluate_budget_notices_at(&ws, &conn, t0 + ChronoDuration::minutes(160)).unwrap().is_empty());
+    }
+
+    #[test]
+    fn test_codex_subagent_activity_reactivation_and_repeat_completion() {
+        let dir = tempfile::tempdir().unwrap();
+        let toml = r#"[project]
+name = "codex-subact"
+state_dir = "peerswarm.state"
+master = "agy"
+
+[peers.agy]
+cli = "agy"
+vendor = "google"
+model = "gemini-4-neon-high"
+
+[peers.codex]
+cli = "codex"
+vendor = "openai"
+model = "gpt-6.2-sol"
+"#;
+        std::fs::write(dir.path().join("peerswarm.toml"), toml).unwrap();
+        let ws = crate::config::Workspace::load_from_root(dir.path().to_path_buf()).unwrap();
+        std::fs::create_dir_all(&ws.work_dir).unwrap();
+        let conn = crate::db::open_workspace_db(&ws).unwrap();
+        let rollout = dir.path().join("rollout-parent.jsonl");
+
+        let append_line = |line: &str| {
+            use std::io::Write;
+            let mut f = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&rollout)
+                .unwrap();
+            writeln!(f, "{line}").unwrap();
+        };
+        let noop = |s: &str| s.to_string();
+        let now = Utc::now();
+        let t1 = (now - ChronoDuration::minutes(4)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let t2 = (now - ChronoDuration::minutes(3)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let t3 = (now - ChronoDuration::minutes(2)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let t4 = (now - ChronoDuration::minutes(1)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+
+        // 1. Subagent starts -> running, ended_at=None.
+        append_line(&format!(r#"{{"timestamp":"{t1}","type":"event_msg","payload":{{"type":"item_completed","item":{{"type":"SubAgentActivity","id":"c1","kind":"started","agent_thread_id":"01a23bce-4d06","agent_path":"/root/ergo_kernels237","model":"gpt-6.2-astra","reasoning_effort":"high"}}}}}}"#));
+        tail_codex_jsonl(&conn, "codex", "default", &rollout, &noop).unwrap();
+        let sub = get_subagent(&conn, "codex:01a23bce-4d06").unwrap();
+        assert_eq!(sub.status, "running");
+        assert!(sub.ended_at.is_none());
+
+        // 2. First completion -> completed, ended_at=t2.
+        append_line(&format!(r#"{{"timestamp":"{t2}","type":"event_msg","payload":{{"type":"item_completed","item":{{"type":"SubAgentActivity","id":"c2","kind":"completed","agent_thread_id":"01a23bce-4d06","agent_path":"/root/ergo_kernels237","model":"gpt-6.2-astra","reasoning_effort":"high"}}}}}}"#));
+        tail_codex_jsonl(&conn, "codex", "default", &rollout, &noop).unwrap();
+        let sub = get_subagent(&conn, "codex:01a23bce-4d06").unwrap();
+        assert_eq!(sub.status, "completed");
+        assert_eq!(sub.ended_at.as_deref(), Some(t2.as_str()));
+
+        // 3. Codex reopens the worker via followup_task / send_message (`interacted`) -> running again, ended_at=None!
+        append_line(&format!(r#"{{"timestamp":"{t3}","type":"event_msg","payload":{{"type":"item_completed","item":{{"type":"SubAgentActivity","id":"c3","kind":"interacted","agent_thread_id":"01a23bce-4d06","agent_path":"/root/ergo_kernels237","model":"gpt-6.2-astra","reasoning_effort":"high"}}}}}}"#));
+        tail_codex_jsonl(&conn, "codex", "default", &rollout, &noop).unwrap();
+        let sub = get_subagent(&conn, "codex:01a23bce-4d06").unwrap();
+        assert_eq!(sub.status, "running", "interacted after completion must flip status back to running");
+        assert!(sub.ended_at.is_none(), "interacted after completion must clear ended_at");
+
+        // 4. Second completion -> completed with updated ended_at=t4 (NOT stuck at t2).
+        append_line(&format!(r#"{{"timestamp":"{t4}","type":"event_msg","payload":{{"type":"item_completed","item":{{"type":"SubAgentActivity","id":"c4","kind":"completed","agent_thread_id":"01a23bce-4d06","agent_path":"/root/ergo_kernels237","model":"gpt-6.2-astra","reasoning_effort":"high"}}}}}}"#));
+        tail_codex_jsonl(&conn, "codex", "default", &rollout, &noop).unwrap();
+        let sub = get_subagent(&conn, "codex:01a23bce-4d06").unwrap();
+        assert_eq!(sub.status, "completed");
+        assert_eq!(sub.ended_at.as_deref(), Some(t4.as_str()));
     }
 }
