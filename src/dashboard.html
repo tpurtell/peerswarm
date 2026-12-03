@@ -7292,7 +7292,8 @@ function artWant(img) {
   if (have) { img.src = have; return; }
   let waiting = ART.want.get(key);
   if (!waiting) {
-    if (ART.q.length >= ART_QUEUE || AUTH.locked) return;          // a very long run of pictures: the rest wait for the next look
+    if (AUTH.locked) return;                                         // unlocking looks at the whole page again (artDrop, then artScan)
+    if (ART.q.length >= ART_QUEUE) { delete img.dataset.seen; return; }   // a very long run of pictures: the rest are looked at again on the next scan
     ART.want.set(key, waiting = new Set());
     ART.q.push({ key, path, w, tries: 0 });
   }
@@ -7301,7 +7302,7 @@ function artWant(img) {
 }
 function artPump() { while (ART.on < ART_FLIGHT && ART.q.length) artFetch(ART.q.shift()); }
 async function artFetch(job) {
-  const gen = artGen();
+  const gen = artGen(), epoch = ART.epoch;                           // artDrop moves the epoch on and sets ART.on back to 0; the sign-in can also change without it
   ART.on++;
   let wait = 0, done = false;
   try {
@@ -7318,9 +7319,12 @@ async function artFetch(job) {
     } else done = true;                                              // refused: the box stays empty, and it is not asked for again
   } catch { done = true; }
   finally {
-    if (gen === artGen()) {
+    if (epoch === ART.epoch) {                                       // not dropped meanwhile: give the place back
       ART.on--;
-      if (wait && ++job.tries < ART_TRIES) setTimeout(() => { if (gen === artGen()) { ART.q.push(job); artPump(); } }, wait);
+      if (gen !== artGen()) {                                        // a newer sign-in (a renewed session, another tab): this answer is not used, and its boxes are looked at again
+        for (const img of ART.want.get(job.key) || []) delete img.dataset.seen;
+        ART.want.delete(job.key);
+      } else if (wait && ++job.tries < ART_TRIES) setTimeout(() => { if (epoch !== ART.epoch) return; if (gen === artGen()) { ART.q.push(job); artPump(); } else { for (const img of ART.want.get(job.key) || []) delete img.dataset.seen; ART.want.delete(job.key); } }, wait);
       else if (wait || done) ART.want.delete(job.key);
       artPump();
     }

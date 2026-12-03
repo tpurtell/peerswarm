@@ -280,6 +280,14 @@ const count = (h, needle) => h.split(needle).length - 1;
   app.artScan();
   assert.equal(inFlight(), 2); assert.equal(ART.q.length, 60, 'at most sixty wait');
   assert.equal(ART.want.size, 62);
+  assert.equal(many.filter(i => i.dataset.seen).length, 62, 'the eight that did not fit are not marked as looked at');
+  for (let n = 0; n < 4; n++) await answer(0, ok(`y${n}`));
+  app.artScan();                                           // the next look (any change to the page): four places came free
+  assert.equal(ART.q.length, 60); assert.equal(many.filter(i => i.dataset.seen).length, 66);
+  while (net.open.length) { await answer(0, ok('y')); app.artScan(); }
+  assert.equal(net.calls.length, 70, 'every one is asked for in the end, once');
+  assert.ok(many.every(i => i.src), 'and every one is shown');
+  assert.equal(ART.on, 0); assert.equal(ART.want.size, 0); assert.equal(ART.q.length, 0);
 
   // signing out, locking, or another session: everything stops and every picture is forgotten
   reset();
@@ -298,7 +306,7 @@ const count = (h, needle) => h.split(needle).length - 1;
   assert.deepEqual(net.made, ['blob:0:a'], 'nor even made into a picture');
   assert.equal(net.timers.length, 0, 'and a 503 from before it is not retried');
   assert.equal(net.calls.length, 3, 'the one that was waiting was never asked for');
-  assert.equal(ART.on, 0);
+  assert.equal(ART.on, 0, 'the late answers do not take the count below zero'); assert.equal(ART.want.size, 0);
 
   // the sign-in changing on its own (another tab) cancels too, without artDrop being called
   reset();
@@ -307,6 +315,36 @@ const count = (h, needle) => h.split(needle).length - 1;
   AUTH.gen++;
   await answer(0, ok('e-late'));
   assert.equal('src' in e, false); assert.equal(ART.urls.size, 0);
+  assert.equal(ART.on, 0, 'the in-flight place is given back even without artDrop');
+  assert.equal(ART.want.size, 0, 'and nothing is left waiting for an answer that was dropped');
+
+  // a renewed session (a 401, then api() signs in again and moves AUTH.gen on, with no artDrop): previews keep loading (review #678)
+  reset();
+  const r1 = img('data/r/1.png'), r2 = img('data/r/2.png'), r3 = img('data/r/3.png'), r4 = img('data/r/4.png');
+  app.artScan();
+  AUTH.gen++;                                              // both in flight belong to the older sign-in now
+  await answer(0, ok('r1-old')); await answer(0, busy('1'));
+  assert.equal('src' in r1, false); assert.equal('src' in r2, false);
+  assert.equal(net.timers.length, 0, 'a 503 from the older sign-in is not retried');
+  assert.equal(inFlight(), 2, 'both places were given back: the two that waited are asked for');
+  assert.deepEqual(net.calls.slice(-2), [url('data/r/3.png'), url('data/r/4.png')]);
+  await answer(0, ok('r3')); await answer(0, ok('r4'));
+  assert.ok(r3.src && r4.src, 'and shown, under the new sign-in');
+  assert.equal(ART.on, 0); assert.equal(ART.want.size, 0);
+  app.artScan();                                           // the next look asks again for the two whose answers were dropped
+  assert.deepEqual(net.calls.slice(-2), [url('data/r/1.png'), url('data/r/2.png')]);
+  await answer(0, ok('r1')); await answer(0, ok('r2'));
+  assert.ok(r1.src.endsWith(':r1') && r2.src.endsWith(':r2'), 'the same picture can be fetched again');
+  assert.equal(net.calls.length, 6); assert.equal(ART.on, 0); assert.equal(ART.want.size, 0);
+  // the sign-in changes while a 503 retry is waiting: the retry is given up, and its box is looked at again
+  reset();
+  const s1 = img('data/r/s.png');
+  app.artScan();
+  await answer(0, busy('1'));
+  AUTH.gen++; net.timers[0].fn(); await tick();
+  assert.equal(net.calls.length, 1); assert.equal(ART.want.size, 0);
+  app.artScan(); await answer(0, ok('s'));
+  assert.ok(s1.src.endsWith(':s')); assert.equal(ART.on, 0);
   // locked: nothing is asked for at all
   reset(); AUTH.locked = true;
   img('data/z/f.png'); app.artScan();

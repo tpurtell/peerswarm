@@ -41,7 +41,7 @@ const renderPasskeys = () => {}; const loadPasskeys = () => {}; const closeAllSh
 const openSettings = (m) => { if (m) ui.said.push(m); };
 const unlocked = async () => { AUTH.locked = false; AUTH.lockAll = false; ui.unlocked++; if (ui.afterUnlock) await ui.afterUnlock(); };
 const purgeLocalData = async () => { ui.purged++; };
-const artDrop = () => { ui.artDropped = (ui.artDropped || 0) + 1; };   // the fetched message pictures' part of locking and signing out (#213)
+const artDrop = () => {};   // the fetched message pictures' part of locking and signing out (#213)
 const qaClearAll = () => { ui.qaCleared = (ui.qaCleared || 0) + 1; };   // the question box's part of locking and signing out (#165)
 const noteForbidden = async (r) => { let d = {}; try { d = await r.json(); } catch {} ui.forbidden = d.code || true; };
 const sessStop = () => {}; const disconnectSse = () => { ui.streamStopped = (ui.streamStopped || 0) + 1; };
