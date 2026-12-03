@@ -4,7 +4,7 @@ use crate::db::{self, log_event};
 use crate::mail;
 use crate::models::{now_iso, JobRecord};
 use crate::proc_util::{
-    ancestor_pids, current_pid_and_ticks, is_process_alive, read_proc_stat, signal_process_group,
+    ancestor_pids, current_pid_and_ticks, is_process_alive, read_proc_stat, signal_pid, signal_process_group,
 };
 use crate::resource;
 use crate::tmux::shell_quote;
@@ -4361,6 +4361,18 @@ pub fn reconcile_fenced_remote_jobs(
     Ok(reconciled)
 }
 
+// A recorded PID is only an identity when the persisted start time matches.
+// In particular, zero/absent start ticks must not match a recycled PID.
+fn verified_live_pid(pid: Option<i64>, ticks: Option<i64>) -> Option<(i64, i64)> {
+    let (pid, ticks) = (pid?, ticks?);
+    (pid > 1 && ticks > 0 && is_process_alive(pid, ticks)).then_some((pid, ticks))
+}
+
+fn local_launch_in_flight(job: &JobRecord) -> bool {
+    job.pid.is_none()
+        && verified_live_pid(job.launcher_pid, job.launcher_pid_start_ticks).is_some()
+}
+
 fn check_local_supervisor_state(
     job: &JobRecord,
     deadline: Option<Instant>,
@@ -4374,18 +4386,22 @@ fn check_local_supervisor_state(
                 // With KillMode=control-group, systemd reporting NotFound/Inactive/Failed means the
                 // unit cgroup has exited. Only treat `job.pid` as Alive if we have a matching
                 // positive `pid_start_ticks` (preventing PID-reuse lockups after reboot/recycling).
-                if let (Some(pid), Some(ticks)) = (job.pid, job.pid_start_ticks) {
-                    if ticks > 0 && is_process_alive(pid, ticks) {
-                        return LocalSupervisorState::Alive;
-                    }
+                if verified_live_pid(job.pid, job.pid_start_ticks).is_some() {
+                    return LocalSupervisorState::Alive;
                 }
                 LocalSupervisorState::Ended
             }
             LocalUnitState::Unknown => LocalSupervisorState::Unknown,
         }
     } else if let Some(pid) = job.pid {
-        if is_process_alive(pid, job.pid_start_ticks.unwrap_or(0)) {
+        if verified_live_pid(job.pid, job.pid_start_ticks).is_some() {
             LocalSupervisorState::Alive
+        } else if job.pid_start_ticks.is_none_or(|ticks| ticks <= 0)
+            && is_process_alive(pid, 0)
+        {
+            // Without a unit observation OR an identity, we cannot prove that
+            // the process is ours, nor safely infer the supervisor has ended.
+            LocalSupervisorState::Unknown
         } else {
             LocalSupervisorState::Ended
         }
@@ -4412,18 +4428,17 @@ fn reconcile_local_job_without_active_unit(
     // The launcher may have recorded the supervisor PID while we were querying systemd.
     // Do not conclude anything while launch itself is in flight; once it ends, read the
     // latest PID identity before treating the potentially stale unit observation as final.
-    if observed.pid.is_none()
-        && observed.launcher_pid.is_some_and(|pid| {
-            is_process_alive(pid, observed.launcher_pid_start_ticks.unwrap_or(0))
-        })
-    {
+    if local_launch_in_flight(observed) {
         return Ok(false);
     }
     let job = get_job(conn, observed.id)?;
     if job.status != "running" {
         return Ok(false);
     }
-    if job.pid.is_some_and(|pid| is_process_alive(pid, job.pid_start_ticks.unwrap_or(0))) {
+    if verified_live_pid(job.pid, job.pid_start_ticks).is_some()
+        || (unit.is_none() && job.pid_start_ticks.is_none_or(|ticks| ticks <= 0)
+            && job.pid.is_some_and(|pid| is_process_alive(pid, 0)))
+    {
         conn.execute(
             "UPDATE jobs SET last_checked_at = ?1 WHERE id = ?2 AND status = 'running'",
             params![now_iso(), job.id],
@@ -4555,6 +4570,12 @@ pub fn refresh_single_job(
                 mark_job_finished(ws, conn, job.id, code)?;
                 return Ok(true);
             }
+            // Guard launch BEFORE querying systemd: an early NotFound snapshot could
+            // otherwise outlive the launcher's successful unit start with
+            // no MainPID yet. The next refresh can query once launch has settled.
+            if local_launch_in_flight(&job) {
+                return Ok(false);
+            }
             // 2. A live systemd unit is authoritative; absence of a unit is not sufficient
             // proof of completion because local launch can fall back to a detached process.
             if systemd_user_available() {
@@ -4610,24 +4631,16 @@ pub fn refresh_single_job(
                     // `remote_phase='terminal'` with `status='running'` and no exit code.
                     let code = job
                         .exit_code
-                        .or_else(|| {
-                            resolve_local_exit_path(ws, &job)
-                                .and_then(|p| std::fs::read_to_string(p).ok())
-                                .and_then(|raw| raw.trim().parse::<i64>().ok())
-                        })
+                        .or_else(|| read_local_exit_code(ws, &job))
                         .unwrap_or(if job.cancel_requested { 143 } else { 1 });
                     let _ = mark_job_finished(ws, conn, job.id, code);
                     Ok(true)
                 }
                 Some("queued") => {
                     // Remote dispatch has NOT occurred yet. Check local exit file first.
-                    if let Some(exit_p) = resolve_local_exit_path(ws, &job) {
-                        if let Ok(raw) = std::fs::read_to_string(&exit_p) {
-                            if let Ok(code) = raw.trim().parse::<i64>() {
-                                let after = mark_job_finished(ws, conn, job.id, code)?;
-                                return Ok(after.status != "running");
-                            }
-                        }
+                    if let Some(code) = read_local_exit_code(ws, &job) {
+                        let after = mark_job_finished(ws, conn, job.id, code)?;
+                        return Ok(after.status != "running");
                     }
                     match check_local_supervisor_state(&job, deadline) {
                         LocalSupervisorState::Alive | LocalSupervisorState::Unknown => {
@@ -4639,9 +4652,7 @@ pub fn refresh_single_job(
                         }
                         LocalSupervisorState::Ended => {
                             // Supervisor died while still queued; re-read inside tx to avoid racing dispatch.
-                            let code = resolve_local_exit_path(ws, &job)
-                                .and_then(|p| std::fs::read_to_string(p).ok())
-                                .and_then(|raw| raw.trim().parse::<i64>().ok())
+                            let code = read_local_exit_code(ws, &job)
                                 .unwrap_or(if job.cancel_requested { 143 } else { 137 });
                             let after = mark_job_finished(ws, conn, job.id, code)?;
                             Ok(after.status != "running")
@@ -4976,7 +4987,8 @@ pub(crate) fn run_local_cmd_bounded(
 }
 
 fn stop_local_supervisor_unit(job: &JobRecord, deadline: Instant) -> Result<()> {
-    if systemd_user_available() {
+    let manager_available = systemd_user_available();
+    if manager_available {
         let Some(out) = run_local_cmd_bounded(
             "systemctl",
             &["--user", "stop", &job.unit_name],
@@ -4987,51 +4999,60 @@ fn stop_local_supervisor_unit(job: &JobRecord, deadline: Instant) -> Result<()> 
                 job.unit_name
             );
         };
-        if !out.status.success() {
-            // Check whether unit is actually already ended vs failed to stop
-            match query_local_systemd_state(&job.unit_name, Some(deadline)) {
-                LocalUnitState::NotFound
-                | LocalUnitState::Inactive { .. }
-                | LocalUnitState::Failed { .. } => {}
-                _ => {
-                    bail!(
-                        "systemctl --user stop {} failed: {}",
-                        job.unit_name,
-                        String::from_utf8_lossy(&out.stderr).trim()
-                    );
-                }
-            }
-        }
-        // Verify local supervisor is authoritatively Ended (quiescent) before returning!
+        // Only fall through to direct process signaling if systemd has
+        // authoritatively confirmed absence of an active unit. Never signal a
+        // process on a query error or while systemd still owns an active unit.
         let verify_dl = deadline.max(Instant::now() + Duration::from_secs(2));
-        if check_local_supervisor_state(job, Some(verify_dl)) != LocalSupervisorState::Ended {
+        match query_local_systemd_state(&job.unit_name, Some(verify_dl)) {
+            LocalUnitState::NotFound
+            | LocalUnitState::Inactive { .. }
+            | LocalUnitState::Failed { .. } => {}
+            _ => bail!(
+                "systemctl --user stop {} did not confirm an ended unit: {}",
+                job.unit_name,
+                String::from_utf8_lossy(&out.stderr).trim()
+            ),
+        }
+    }
+
+    // A setsid fallback may still be alive even though systemd recovered and
+    // reports NotFound. Signal only the exact persisted process identity;
+    // legacy/missing start ticks must never authorize a signal.
+    if let Some((pid, ticks)) = verified_live_pid(job.pid, job.pid_start_ticks) {
+        if Instant::now() >= deadline {
+            bail!("local supervisor stop deadline elapsed for {}", job.unit_name);
+        }
+        signal_process_group(pid as i32, libc::SIGTERM);
+        // The group signal can itself end the process. Recheck identity before
+        // the direct signal rather than signaling a possibly recycled PID.
+        if is_process_alive(pid, ticks) {
+            signal_pid(pid as i32, libc::SIGTERM);
+        }
+        while Instant::now() < deadline && is_process_alive(pid, ticks) {
+            thread::sleep(Duration::from_millis(100));
+        }
+        if is_process_alive(pid, ticks) {
             bail!(
-                "local supervisor {} did not reach confirmed Ended state",
+                "local supervisor PID {pid} for {} did not exit before deadline",
                 job.unit_name
             );
         }
-        Ok(())
-    } else if let Some(pid) = job.pid {
-        let ticks = job.pid_start_ticks.unwrap_or(0);
-        if is_process_alive(pid, ticks) {
-            signal_process_group(pid as i32, libc::SIGTERM);
-            unsafe {
-                libc::kill(pid as i32, libc::SIGTERM);
-            }
-            while Instant::now() < deadline && is_process_alive(pid, ticks) {
-                thread::sleep(Duration::from_millis(100));
-            }
-            if is_process_alive(pid, ticks) {
-                bail!(
-                    "local supervisor PID {pid} for {} did not exit before deadline",
-                    job.unit_name
-                );
-            }
-        }
-        Ok(())
-    } else {
-        Ok(())
+    } else if !manager_available
+        && job.pid_start_ticks.is_none_or(|ticks| ticks <= 0)
+        && job.pid.is_some_and(|pid| is_process_alive(pid, 0))
+    {
+        bail!("cannot safely stop unverified local supervisor PID for {}", job.unit_name);
     }
+
+    // For managed units, re-confirm quiescence after any direct signal; for
+    // fallback-only jobs the observed supervisor lifetime is the stop proof.
+    if manager_available {
+        let verify_dl = deadline.max(Instant::now() + Duration::from_secs(2));
+        if check_local_supervisor_state(job, Some(verify_dl)) != LocalSupervisorState::Ended {
+            bail!("local supervisor {} did not reach confirmed Ended state", job.unit_name);
+        }
+    }
+    Ok(())
 }
 
 enum StopPlan {

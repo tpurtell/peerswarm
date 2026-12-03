@@ -1852,11 +1852,12 @@ fn test_local_fallback_job_wait_after_systemd_recovers() {
     // but available during wait; a setsid-launched job has no matching systemd unit.
     let mock_bin = root.join("fake-systemd");
     let recovered = root.join("manager-recovered");
+    let queried = root.join("manager-queried");
     write_exec(&mock_bin.join("systemctl"), &format!(
         "case \"$2\" in
             is-system-running) if test -f '{}'; then echo running; else echo offline; exit 1; fi;;
-            show) printf 'LoadState=not-found\\nActiveState=inactive\\nMainPID=0\\nExecMainStatus=0\\n';;
-         *) exit 1;; esac", recovered.display()));
+            show) touch '{}'; printf 'LoadState=not-found\\nActiveState=inactive\\nMainPID=0\\nExecMainStatus=0\\n';;
+         *) exit 1;; esac", recovered.display(), queried.display()));
     write_exec(&mock_bin.join("systemd-run"), "exit 1");
     let path = format!("{}:/usr/bin:/bin", mock_bin.display());
     let cli = |args: &[&str]| {
@@ -1908,6 +1909,98 @@ fn test_local_fallback_job_wait_after_systemd_recovers() {
             exit.to_string()
         );
     }
+
+    // Stop the genuine detached runner after manager recovery. No release
+    // marker is supplied: completion must be driven by the stop signal.
+    std::fs::remove_file(&recovered).unwrap();
+    let started = root.join("stop-child-pid");
+    let child_script = format!("echo $$ > '{}'; exec sleep 30", started.display());
+    let launched = cli(&[
+        "job", "run", "--name", "local-fallback-stop", "--peer", "codex",
+        "--", "bash", "-c", &child_script,
+    ]);
+    assert!(launched.status.success());
+    let stop_id: i64 = conn.query_row(
+        "SELECT id FROM jobs WHERE name = 'local-fallback-stop'",
+        [], |r| r.get(0)
+    ).unwrap();
+    let job = jobs::get_job(&conn, stop_id).unwrap();
+    let pid = job.pid.expect("fallback supervisor PID");
+    let ticks = job.pid_start_ticks.filter(|&ticks| ticks > 0).expect("fallback PID identity");
+    assert!(peerswarm::proc_util::is_process_alive(pid, ticks));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let (child_pid, child_ticks) = loop {
+        if let Ok(text) = std::fs::read_to_string(&started) {
+            if let Ok(pid) = text.trim().parse::<i64>() {
+                if let Some(stat) = peerswarm::proc_util::read_proc_stat(pid) {
+                    break (pid, stat.start_ticks);
+                }
+            }
+        }
+        assert!(Instant::now() < deadline, "stop fixture never started");
+        thread::sleep(Duration::from_millis(20));
+    };
+    std::fs::write(&recovered, "").unwrap();
+    let stopped = cli(&["job", "stop", &stop_id.to_string()]);
+    assert!(stopped.status.success(), "stop: {}", String::from_utf8_lossy(&stopped.stderr));
+    assert!(!peerswarm::proc_util::is_process_alive(pid, ticks));
+    assert!(!peerswarm::proc_util::is_process_alive(child_pid, child_ticks));
+    assert_eq!(jobs::get_job(&conn, stop_id).unwrap().status, "stopped");
+
+    // With no MainPID yet, a live launcher fences off early NotFound queries.
+    // The synthetic row uses our test process as the launcher, not an actual
+    // systemd unit: observing it must not make a query or finalize the row.
+    let (pid, ticks) = peerswarm::proc_util::current_pid_and_ticks();
+    conn.execute(
+        "INSERT INTO jobs
+            (name, unit_name, host, peer_id, workdir, locks_json, command, log_path,
+             exit_file, status, started_at, exec_mode, launcher_pid, launcher_pid_start_ticks)
+         VALUES ('launch-in-flight', 'launch-in-flight', 'local', 'codex', '.', '[]', 'true',
+                 'data/launch.log', 'data/launch.exit', 'running', '2026-11-29T00:00:00Z', 'local', ?1, ?2)",
+        rusqlite::params![pid, ticks],
+    ).unwrap();
+    let in_flight = conn.last_insert_rowid();
+    std::fs::remove_file(&queried).unwrap();
+    let waiting = cli(&["job", "wait", &in_flight.to_string(), "--timeout", "1"]);
+    assert_eq!(waiting.status.code(), Some(124));
+    assert_eq!(jobs::get_job(&conn, in_flight).unwrap().status, "running");
+    assert!(!queried.exists(), "must not query systemd before launch settles");
+
+    // Even a currently live numeric PID is not proof of process identity
+    // when ticks were never persisted. Recovery's authoritative NotFound
+    // cannot be overridden by that unverified PID.
+    for ticks in [None, Some(0)] {
+        conn.execute(
+            "INSERT INTO jobs
+                (name, unit_name, host, peer_id, workdir, locks_json, command, log_path,
+                 exit_file, status, started_at, exec_mode, pid, pid_start_ticks)
+             VALUES (?1, ?1, 'local', 'codex', '.', '[]', 'true', 'data/unverified.log',
+                     'data/unverified.exit', 'running', '2026-11-29T00:00:00Z', 'local', ?2, ?3)",
+            rusqlite::params![format!("unverified-{ticks:?}"), pid, ticks],
+        ).unwrap();
+        let id = conn.last_insert_rowid();
+        let ended = cli(&["job", "wait", &id.to_string(), "--timeout", "2"]);
+        assert_eq!(ended.status.code(), Some(1));
+        assert_eq!(jobs::get_job(&conn, id).unwrap().status, "failed");
+    }
+
+    // Stopping a row with no start ticks must not signal the unrelated process
+    // currently using that numeric PID. This child is owned by the test guard,
+    // not by the synthetic job, and remains alive until the guard cleans up.
+    let mut unrelated = ChildGroupGuard::spawn(Command::new("sleep").arg("30"));
+    conn.execute(
+        "INSERT INTO jobs
+            (name, unit_name, host, peer_id, workdir, locks_json, command, log_path,
+             exit_file, status, started_at, exec_mode, pid)
+         VALUES ('unverified-stop', 'unverified-stop', 'local', 'codex', '.', '[]', 'true',
+                 'data/stop.log', 'data/stop.exit', 'running', '2026-11-29T00:00:00Z', 'local', ?1)",
+        [unrelated.child.id() as i64],
+    ).unwrap();
+    let unverified_stop = conn.last_insert_rowid();
+    let stopped = cli(&["job", "stop", &unverified_stop.to_string()]);
+    assert!(stopped.status.success());
+    assert!(unrelated.child.try_wait().unwrap().is_none());
+    unrelated.terminate_and_wait();
 
     // A vanished runner (or reused PID) without its managed receipt is a failure,
     // not evidence of exit 0. Exercise both recovered-manager and unavailable-manager
