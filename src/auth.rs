@@ -1011,7 +1011,7 @@ fn maybe_push_security_alert(ws: &Workspace, conn: &Connection, title: &str, bod
             ws,
             title.to_string(),
             body.to_string(),
-            "/?settings=1".to_string(),
+            "/#settings/passkeys".to_string(),
             tag.to_string(),
             None,
         );

@@ -53,6 +53,7 @@ function pageWith(extra, snap = true) {
     ACT: { 'peer-console': (d) => calls.push(['console', d.id]) },
     history: { replaceState: (_s, _t, hash) => { context.location.hash = hash; } },
     navigator: { serviceWorker: { addEventListener: (_type, fn) => { context.message = fn; } } },
+    isUnlocked: () => true, AUTH: { locked: false },
     decodeURIComponent, ...extra,
   };
   vm.runInNewContext(`${route}\n${listener}\nthis.route = applyRoute;`, context);

@@ -6079,9 +6079,9 @@ fn test_dashboard_v2_completions_read_marks_chat_idempotency_wait_and_push_deepl
     assert_eq!(ask_push["tag"], format!("peerswarm-ask-{}", ask.id));
     assert_eq!(ask_push["ask_id"], ask.id);
 
-    let chat_push = push::build_chat_push_payload("claude", "Yes. maxq has windows a00-a20.");
+    let chat_push = push::build_chat_push_payload("claude", "Yes. maxq has windows a00-a20.", 4711);
     assert_eq!(chat_push["title"], "claude replied");
-    assert_eq!(chat_push["url"], "/#chat/claude");
+    assert_eq!(chat_push["url"], "/#chat/claude/4711", "the link opens the thread at this message");
     assert_eq!(chat_push["tag"], "peerswarm-chat-claude");
     assert!(chat_push.get("ask_id").is_none());
 
@@ -24360,7 +24360,8 @@ sys.exit(0)
         let pushes = captured_pushes.lock().unwrap();
         assert_eq!(pushes.len(), 3, "I1: expected 1 push per due alert, got: {pushes:?}");
         for p in pushes.iter() {
-            assert_eq!(p.url, "/#chat/agy", "I1: push link must target TJ's visible agy chat thread");
+            let mid = p.url.strip_prefix("/#chat/agy/").unwrap_or_else(|| panic!("I1: push link must target TJ's visible agy chat thread: {}", p.url));
+            assert!(hist.messages.iter().any(|m| m.id.to_string() == mid), "the link names one of the three messages: {}", p.url);
             assert_eq!(p.title, "Colab Watchdog (automated)", "I1: push title must NOT say 'agy replied'");
             assert!(p.ask_id.is_none());
         }

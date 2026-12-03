@@ -324,7 +324,7 @@ function cut(a, b) {
     pvar: () => 'var(--p-openai)',
     esc: (s) => String(s ?? ''),
     cap: () => true,
-    loadChat: () => {},
+    loadChat: () => {}, chatNewId: () => null,
     chatThread: () => ({
       messages: [{ id: 1, from: 'codex', to: 'operator', kind: 'chat', body: 'Hello', subject: '', created_at: '2026-12-01T10:00:00Z' }],
       asks: [],
@@ -736,7 +736,7 @@ function cut(a, b) {
     AUTH: { locked: true, lockAll: true, legacy: false, forbidden: 'locked', lastMint: 0, session: true, gen: 0, locking: false },
     authResultCurrent: (g) => g === ctx.AUTH.gen && !ctx.AUTH.locking,
     isUnlocked: () => ctx.AUTH.session,
-    FULL_TRIED: new Set(['item:1']),
+    FULL_TRIED: new Set(['item:1']), ROUTE_WAITS: false,
     DONE: { asked: new Map([['item:1|done|t', 3]]), off: new Set(['item:2|done|t']) },
     HTML_CACHE,
     STREAMS,

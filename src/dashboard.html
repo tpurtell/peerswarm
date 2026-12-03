@@ -744,6 +744,8 @@
   .ev-tool .xp-b, .ev-think .xp-b { padding: 0 10px 10px; }
   .tooln { color: var(--viol); font-size: 13px; flex: none; } .toolarg { color: var(--tx); font-size: 13px; min-width: 0; }
   .ev-notice { text-align: center; font-size: 12.5px; color: var(--tx3); padding: 4px 0; }
+  .ev-notice.newsince { display: flex; align-items: center; gap: 10px; color: var(--accent); font-weight: 700; }
+  .ev-notice.newsince::before, .ev-notice.newsince::after { content: ''; flex: 1; height: 1px; background: currentColor; opacity: .45; }
   .ev.focus { outline: 2px solid var(--warn); outline-offset: 2px; }
   mark { background: #fde047; color: #111827; border-radius: 3px; padding: 0 1px; }
   .fileref { font-family: var(--mono); font-size: 0.88em; color: var(--accent); text-decoration: underline dotted; cursor: pointer; }
@@ -1983,6 +1985,7 @@ function setTab(tab, seg, opts = {}) {
   if (changed) window.scrollTo(0, opts.top ? 0 : (SCROLL[tab] || 0));
   mapVisibilityChanged();
 }
+let ROUTE_WAITS = false;   // a notification's link arrived while this device was signed out or locked
 function applyRoute() {
   const h = location.hash.replace(/^#/, '');
   const [a, rawB, c] = h.split('/');
@@ -1991,13 +1994,14 @@ function applyRoute() {
   if (a === 'budget' && b) focusBudget(b);
   else if (TABS.includes(a)) setTab(a, b, { keepHash: true });
   else if (a === 'peer' && b) { setTab(UI.tab, null, { keepHash: true }); openPeer(b, c); }
-  else if (a === 'chat') { setTab(UI.tab, null, { keepHash: true }); openChat(b || null); }
+  else if (a === 'chat') { setTab(UI.tab, null, { keepHash: true }); if (b && c) openChatAt(b, c); else openChat(b || null); }   // #chat/<peer>/<message>: a notification's own message
   else if (a === 'ask') { setTab('now', null, { keepHash: true }); focusAsk(b); }
   else if (a === 'settings') { setTab(UI.tab, null, { keepHash: true }); openSettingsAt(b); }
   else if (a === 'status' && b) { setTab('now', null, { keepHash: true }); openStatusEvidence(b); }
   else if (a === 'terminal' && b) openTerminalLink(b);
   else if (a === 'github') { setTab('now', null, { keepHash: true }); if (cap('github.intake')) openGhInbound(); }
   else if (a === 'item' && b) { setTab('work', 'board', { keepHash: true }); openItem(b); }
+  else if (a === 'job' && b) { setTab(UI.tab, null, { keepHash: true }); openJobLog(b); }
   else setTab(UI.tab);
 }
 // An alert's link, #terminal/<peer>. It only opens the terminal, and never presses or picks anything.
@@ -2007,6 +2011,8 @@ function openTerminalLink(peer) {
   openTerminal(peer);
 }
 function focusAsk(id) {
+  const a = id && SNAP ? (SNAP.operator_asks || []).find(x => String(x.id) === String(id)) : null;
+  if (a && a.status !== 'open') { X.add('decisions'); X.add('ask:' + a.id); HTML_CACHE.decisionsBox = null; }   // a link to a decision already made: its row is opened
   setTab('now');
   requestAnimationFrame(() => {
     const el = id ? $('ask-' + id) : $('needsCard');
@@ -3031,7 +3037,7 @@ document.addEventListener('scroll', (e) => {
     if (gap <= 2 && !st.follow && !st.past) { st.follow = true; st.unseen = 0; paintFollow(key); }
     else if (gap > 2 && st.follow) { st.follow = false; paintFollow(key); }
   }
-  if (sc.id === 'chatBody') st.held = st.follow ? null : chatHold(sc);   // where the reader is now, by message; after the page's own scrolls too
+  if (sc.id === 'chatBody') { st.held = st.follow ? null : chatHold(sc); chatSeenSoon(); }   // where the reader is now, by message; after the page's own scrolls too
 }, { capture: true, passive: true });
 // A finger on a stream, or a wheel over it: never pull the view to the end while the reader is moving it.
 (function () {
@@ -5094,26 +5100,72 @@ async function loadChat(peer, force) {
     st.retryAt = Date.now() + 15000;
   }
   st.busy = false;
-  if (CHAT_PEER === peer && CHAT[peer]) { renderChat(true); markChatRead(peer); }
+  const resume = CHAT_RESUME && CHAT_RESUME.peer === peer ? CHAT_RESUME : null;
+  if (resume) CHAT_RESUME = null;
+  if (CHAT_PEER === peer && CHAT[peer]) {
+    if (resume && CHAT[peer]._last === want) { CHAT_NEW[peer] = CHAT[peer].read_up_to || 0; renderChat(); if (resume.place) chatPlace(); }   // the thread as the server has it now: the line goes where the reader left off
+    else renderChat(true);
+    markChatRead(peer);
+  }
 }
-function markChatRead(peer) {
+// ---------- Chat: where the reader left off (#244) ----------
+// The server keeps, for each thread, the newest message the operator has seen (the read mark: one number, so it is the
+// same on every device). A message counts as seen once it has come into view, not when the thread is opened. A thread
+// opens just below the last message seen, with a line above the first new one, so catching up is scrolling down.
+const CHAT_NEW = {};       // peer -> the read mark when the thread was opened; the line stays put while the thread is open
+let CHAT_RESUME = null;    // { peer, place }: a thread just opened whose fresh copy has not arrived; nothing is marked seen until it has
+let CHAT_SEEN_T = 0;
+const CHAT_NEW_PEEK = 56;  // px of the last message seen that stay in view above the line
+function chatNewId(peer, messages) { // the first message from the other side that is newer than the mark
+  const mark = CHAT_NEW[peer];
+  if (mark == null) return null;
+  const m = messages.find(x => x.from !== 'operator' && Number(x.id) > mark);
+  return m ? m.id : null;
+}
+function chatPlace() { // true: there are new messages and the view is at the first of them
+  const cb = $('chatBody'), line = $('chatNew');
+  if (!line) return false;
+  const st = chatPin(false);
+  setScroll(cb, Math.max(0, cb.scrollTop + line.getBoundingClientRect().top - cb.getBoundingClientRect().top - CHAT_NEW_PEEK));
+  st.top = cb.scrollTop; st.held = chatHold(cb);
+  if (endGap(cb) <= 2) chatPin(true);   // they all fit: this is the end of the thread as well
+  return true;
+}
+function chatSeenId(cb) { // the newest message that has come into view: its top is above the bottom edge of the thread
+  const bottom = cb.getBoundingClientRect().bottom - 8;
+  let id = null;
+  for (const b of cb.querySelectorAll('.bub[data-mid]')) {
+    const n = Number(b.dataset.mid);
+    if (!b.dataset.mid || !Number.isFinite(n) || b.getBoundingClientRect().top >= bottom) continue;
+    if (id == null || n > id) id = n;
+  }
+  return id;
+}
+function chatSeenSoon() { if (!CHAT_SEEN_T) CHAT_SEEN_T = setTimeout(() => { CHAT_SEEN_T = 0; if (CHAT_PEER) markChatRead(CHAT_PEER); }, 300); }
+document.addEventListener('visibilitychange', () => { if (!document.hidden) chatSeenSoon(); });   // a thread that arrived while the page was in the background: what is on screen is seen now
+function markChatRead(peer) { // moves the read mark up to the newest message in view
   if (!cap('read_marks') || !isUnlocked() || document.hidden) return;
-  const msgs = (CHAT[peer]?.messages || []).filter(m => m.from !== 'operator');
-  const last = msgs.length ? msgs[msgs.length - 1].id : null;
+  if (CHAT_PEER !== peer || !CHAT[peer] || (CHAT_RESUME && CHAT_RESUME.peer === peer)) return;
+  const last = chatSeenId($('chatBody'));
   if (last == null || (CHAT[peer].read_up_to || 0) >= last) return;
   CHAT[peer].read_up_to = last;
   operatorPost('/api/operator/read', { scope: 'chat', peer, up_to_message_id: last }, { quiet: true }).catch(() => {});
 }
-function openChat(peer) {
+function openChat(peer, at) { // at: a message the caller will scroll to itself
   if (!SNAP) return;
   const prev = CHAT_PEER;
   CHAT_PEER = (peer && (peer === 'all' || peerOf(peer))) ? peer : (CHAT_PEER || SNAP.master || (SNAP.peers[0] && SNAP.peers[0].id));
   if (prev && prev !== CHAT_PEER && holdsFocus($('chatBar'))) document.activeElement.blur();   // the draft is saved per peer; the box must redraw
   openSheet('chatSheet', '#chat/' + encodeURIComponent(CHAT_PEER));
   HTML_CACHE.chatInner = null; HTML_CACHE.chatBar = null;
-  chatPin(true);            // a thread opens at its newest message and stays there until the reader scrolls away
+  const known = cap('chat') && cap('read_marks') && CHAT[CHAT_PEER];
+  if (known) CHAT_NEW[CHAT_PEER] = known.read_up_to || 0; else delete CHAT_NEW[CHAT_PEER];
+  CHAT_RESUME = cap('chat') && cap('read_marks') ? { peer: CHAT_PEER, place: !at } : null;
+  chatPin(true);            // a thread with nothing new opens at its newest message and stays there until the reader scrolls away
   renderChat('open');
+  if (known && !at) chatPlace();   // from the copy this page already has; the fresh one, when it arrives, decides
   loadChat(CHAT_PEER, true);
+  if (CHAT_RESUME && !(CHAT_LOAD[CHAT_PEER] && CHAT_LOAD[CHAT_PEER].busy)) CHAT_RESUME = null;   // no fresh copy is on its way
 }
 // A thread is pinned to its newest message the way a stream follows: a state, on when the thread opens or a message is
 // sent, off when the reader scrolls away, on again at the end. While it is on, anything that changes the layout after the
@@ -5210,16 +5262,18 @@ function renderChat(toEnd) {
   const th = chatThread(peer);
   const rows = [...th.messages.map(m => ({ t: ms2(m.created_at), m })), ...th.asks.map(a => ({ t: ms2(a.created_at), a }))].sort((x, y) => x.t - y.t);
   let lastDay = '';
+  const newId = chatNewId(peer, th.messages);
   const renderBody = chatBodyRenderer(peer);
   const html = rows.map(r => {
     const day = fmtDay(r.t);
-    const sep = day !== lastDay ? `<div class="ev-notice">${esc(lastDay = day)}</div>` : '';
+    let sep = day !== lastDay ? `<div class="ev-notice">${esc(lastDay = day)}</div>` : '';
     if (r.a) {
       const a = r.a;
       return sep + `<div class="bub ask-b" role="button" tabindex="0" data-act="ask" data-id="${a.id}"><div class="meta"><span class="t3" style="font-weight:700;letter-spacing:.05em;text-transform:uppercase">Decision</span>${chip('ask', a.id)}</div>
         <div class="t1" style="font-size:15.5px">${fmtRefs(a.subject, C1)}</div>${a.answer ? `<div class="t2">→ ${askAnswer(a, C1)}</div>` : (a.status === 'open' ? '<div class="t2" style="color:var(--accent)">Tap to answer ›</div>' : '')}<div class="bub-m">${clock(a.created_at)}</div></div>`;
     }
     const m = r.m, me = m.from === 'operator';
+    if (newId != null && m.id === newId) sep += '<div class="ev-notice newsince" id="chatNew" role="separator">New since you last looked</div>';
     const state = me ? (m.read_at ? 'read' : m.delivered_at ? 'delivered' : 'sent') : '';
     const body = ctxBody(m, attBody(m));
     const hasAtt = Array.isArray(m.attachments) && m.attachments.length > 0;
@@ -5341,7 +5395,7 @@ function discPeer(r) { // the thread a chat row lives in
   return t === 'all' || peerOf(t) ? t : (r.actor && r.actor !== 'operator' && peerOf(r.actor) ? r.actor : (peerOf(r.to) ? r.to : ''));
 }
 function openChatAt(peer, mid) { // Messages, at one message: the thread opens there and is not pinned to the newest
-  closeAllSheets(); openChat(peer);
+  closeAllSheets(); openChat(peer, mid);
   let tries = 0;
   const find = () => {
     if (cap('chat') && CHAT_LOAD[peer] && CHAT_LOAD[peer].busy && ++tries < 20) { setTimeout(find, 200); return; }   // look in the thread as the server has it now, not in a cached one
@@ -9864,6 +9918,7 @@ async function unlocked() { // called after a token is saved or a passkey login 
   refreshPanes();
   connectSse();
   if (SNAP) renderAll();
+  if (SNAP && ROUTE_WAITS) { ROUTE_WAITS = false; applyRoute(); }   // a notification pressed while this device was locked: land where it points
 }
 function updateAuthBar() {
   const open = isUnlocked();
@@ -10472,7 +10527,7 @@ function applySnapshot(snap, opts = {}) {
     if (firstLoad && snap.events && snap.events.length > 0) setTicker(`${snap.events[0].kind}: ${snap.events[0].summary}`);
   }
   renderAll();
-  if (firstLoad) { updateAuthBar(); applyRoute(); mapVisibilityChanged(); }
+  if (firstLoad) { updateAuthBar(); ROUTE_WAITS = false; applyRoute(); mapVisibilityChanged(); }
 }
 
 let ES = null, ES_RETRY = 0;
@@ -10636,7 +10691,7 @@ async function bootstrap() {
       const hash = d.url && d.url.includes('#') ? d.url.slice(d.url.indexOf('#')) : (d.ask_id ? '#ask/' + d.ask_id : '#now');
       closeAllSheets();
       history.replaceState(null, '', hash);
-      if (SNAP) applyRoute();
+      if (SNAP && isUnlocked() && !AUTH.locked) applyRoute(); else ROUTE_WAITS = true;   // signed out or locked: the link is followed once this device is signed in
       refreshSnapshot();
     });
   }

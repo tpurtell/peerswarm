@@ -359,7 +359,7 @@ pub fn send_mail_with_attachments_and_context(
                     } else {
                         input.body
                     };
-                    let payload = crate::push::build_chat_push_payload(input.from_peer, preview);
+                    let payload = crate::push::build_chat_push_payload(input.from_peer, preview, id);
                     crate::push::notify_async(
                         ws,
                         payload["title"].as_str().unwrap_or("Peer replied").to_string(),

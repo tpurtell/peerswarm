@@ -460,7 +460,8 @@ pub fn build_ask_push_payload(
 }
 
 /// Build deep-link Web Push JSON payload for an operator chat reply (§4).
-pub fn build_chat_push_payload(from_peer: &str, preview: &str) -> serde_json::Value {
+/// The link opens that coordinator's thread at this message (`/#chat/<peer>/<message id>`).
+pub fn build_chat_push_payload(from_peer: &str, preview: &str, message_id: i64) -> serde_json::Value {
     let clean: String = preview
         .replace('\r', " ")
         .replace('\n', " ")
@@ -483,7 +484,7 @@ pub fn build_chat_push_payload(from_peer: &str, preview: &str) -> serde_json::Va
     serde_json::json!({
         "title": title,
         "body": body,
-        "url": format!("/#chat/{from_peer}"),
+        "url": format!("/#chat/{from_peer}/{message_id}"),
         "tag": format!("peerswarm-chat-{from_peer}"),
     })
 }
