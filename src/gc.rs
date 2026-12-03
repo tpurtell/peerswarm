@@ -100,57 +100,24 @@ enum DockerMountState {
 }
 
 fn live_docker_bind_sources(docker: &str) -> DockerMountState {
-    let out = match Command::new(docker).args(["ps", "-aq"]).output() {
-        Ok(o) => o,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            return DockerMountState::Mounts(Vec::new());
-        }
-        Err(e) => {
-            return DockerMountState::Unavailable(format!("docker ps spawn error: {e}"));
-        }
+    let ids = match run_probe(docker, &["ps", "-aq"]) {
+        Ok(Some(out)) => out,
+        Ok(None) => return DockerMountState::Mounts(Vec::new()),
+        Err(e) => return DockerMountState::Unavailable(e),
     };
-    if !out.status.success() {
-        return DockerMountState::Unavailable(format!(
-            "docker ps exited {:?}: {}",
-            out.status.code(),
-            String::from_utf8_lossy(&out.stderr).trim()
-        ));
-    }
-    let ids: Vec<&str> = std::str::from_utf8(&out.stdout)
-        .unwrap_or("")
-        .split_whitespace()
-        .collect();
+    let ids: Vec<&str> = ids.split_whitespace().collect();
     if ids.is_empty() {
         return DockerMountState::Mounts(Vec::new());
     }
-    let insp = match Command::new(docker)
-        .arg("inspect")
-        .args(["--format", "{{range .Mounts}}{{.Source}}\n{{end}}"])
-        .args(&ids)
-        .output()
-    {
-        Ok(o) => o,
-        Err(e) => {
-            return DockerMountState::Unavailable(format!("docker inspect spawn error: {e}"));
-        }
-    };
-    if !insp.status.success() {
-        return DockerMountState::Unavailable(format!(
-            "docker inspect exited {:?}: {}",
-            insp.status.code(),
-            String::from_utf8_lossy(&insp.stderr).trim()
-        ));
+    let mut args = vec!["inspect", "--format", "{{range .Mounts}}{{.Source}}\n{{end}}"];
+    args.extend(ids);
+    match run_probe(docker, &args) {
+        Ok(out) => DockerMountState::Mounts(
+            out.unwrap_or_default().lines().map(str::trim).filter(|l| !l.is_empty())
+                .map(|l| { let p = PathBuf::from(l); p.canonicalize().unwrap_or(p) }).collect(),
+        ),
+        Err(e) => DockerMountState::Unavailable(e),
     }
-    let mounts = String::from_utf8_lossy(&insp.stdout)
-        .lines()
-        .map(str::trim)
-        .filter(|l| !l.is_empty())
-        .map(|l| {
-            let p = PathBuf::from(l);
-            p.canonicalize().unwrap_or(p)
-        })
-        .collect();
-    DockerMountState::Mounts(mounts)
 }
 
 fn find_rust_target_dirs(roots: &[PathBuf]) -> Vec<DiskEntry> {
@@ -335,15 +302,22 @@ fn expand_path(repo_root: &Path, raw: &str) -> PathBuf {
 /// Cleanup kinds, in plan order.
 pub const KINDS: [&str; 5] = ["worktrees", "task-caches", "builds", "tmp", "kache"];
 const RECENT: Duration = Duration::from_secs(24 * 3600);
-/// Shared stores directly under the cache root: never a `task-caches` candidate.
+/// Shared stores directly under the cache root: hard-protected, never a `task-caches` candidate.
+/// (`builds` and `wip-run` hold the `builds` kind's candidates; the `kache` kind evicts through kache.)
 const SHARED_CACHE_STORES: &[&str] = &[
     "kache", "sccache", "jit", "cargo-home", "cargo-home-x86_64", "builds", "worktrees", "tools",
     "wip-run", "wip-slots", "git-mirrors", "gate-venv", "export-cache", "export-workers",
     "native-store", "ocr-runs", "run-config", "targets", "tests", "tmp", "hwq", "bench",
-    "fidelity", "console", "instances",
+    "fidelity", "fidelity-publications", "console", "instances", "placement-inputs", "v4-placement-inputs",
 ];
-/// Shared stores under `caches/builds/`: hard-protected, never a `builds` candidate.
-const PROTECTED_BUILD_STORES: &[&str] = &["compiler-cache", "codex-runs"];
+/// Shared stores under `caches/builds/` (from cache-gc, prune-placement-inputs, wip.sh, cuteafd-dev.sh
+/// and the corpus/release scripts): hard-protected, never a `builds` candidate. `wip-<instance>`
+/// (wip.sh `WIP_INSTANCE`) is protected too.
+const PROTECTED_BUILD_STORES: &[&str] = &[
+    "compiler-cache", "codex-runs", "placement-inputs", "v4-placement-inputs", "wip", "wip-dev-image",
+    "dev-cache-fallback", "long-context-bank", "release-inventory",
+];
+const RECENT_REASON: &str = "(within 24 h)";
 
 /// External probe programs (tests substitute fakes).
 #[derive(Debug, Clone)]
@@ -482,7 +456,7 @@ impl LiveContext {
             Ok((bytes, newest)) => {
                 let age = SystemTime::now().duration_since(newest).unwrap_or_default();
                 if age < RECENT {
-                    reasons.push(format!("modified {} min ago (within 24 h)", age.as_secs() / 60));
+                    reasons.push(format!("modified {} min ago {RECENT_REASON}", age.as_secs() / 60));
                 }
                 (bytes, age.as_secs())
             }
@@ -504,7 +478,8 @@ impl LiveContext {
             }
             task = conn
                 .query_row("SELECT task_slug FROM worktrees WHERE path = ?1", params![ps], |r| r.get::<_, String>(0))
-                .ok();
+                .ok()
+                .or_else(|| canon.file_name().map(|n| n.to_string_lossy().into_owned()));
         }
         for r in &self.db_refs {
             let hit = r.paths.iter().any(|p| p.starts_with(&canon))
@@ -616,9 +591,9 @@ fn run_probe(prog: &str, args: &[&str]) -> Result<Option<String>, String> {
     }
 }
 
-/// `systemctl --user show` blocks (Id, ExecStart, WorkingDirectory) of active services.
+/// `systemctl --user show` blocks (Id, ExecStart, WorkingDirectory) of running or changing services.
 fn active_user_units(systemctl: &str) -> Result<Vec<String>, String> {
-    let Some(list) = run_probe(systemctl, &["--user", "list-units", "--type=service", "--state=active", "--no-legend", "--plain"])? else {
+    let Some(list) = run_probe(systemctl, &["--user", "list-units", "--type=service", "--state=active,activating,reloading,deactivating", "--no-legend", "--plain"])? else {
         return Ok(Vec::new());
     };
     let ids: Vec<&str> = list.lines().filter_map(|l| l.split_whitespace().next()).collect();
@@ -658,13 +633,17 @@ fn load_pins(caches: &Path) -> Result<Vec<PathBuf>, String> {
     };
     let bad = |what: &str| format!("{}: {what}", file.display());
     let v: serde_json::Value = serde_json::from_slice(&raw).map_err(|e| bad(&e.to_string()))?;
+    if v["schema"] != 1 {
+        return Err(bad("schema must be 1"));
+    }
+    let caches = caches.canonicalize().map_err(|e| bad(&e.to_string()))?;
     let today = chrono::Utc::now().date_naive();
     let mut out = Vec::new();
     for pin in v["pins"].as_array().ok_or_else(|| bad("missing pins array"))? {
         let (Some(rel), Some(exp)) = (pin["path"].as_str(), pin["expires"].as_str()) else {
             return Err(bad("pin without path/expires"));
         };
-        if Path::new(rel).components().any(|c| !matches!(c, std::path::Component::Normal(_))) {
+        if rel.is_empty() || Path::new(rel).components().any(|c| !matches!(c, std::path::Component::Normal(_))) {
             return Err(bad(&format!("pin path {rel:?} must be relative without ..")));
         }
         let exp = chrono::NaiveDate::parse_from_str(exp, "%Y-%m-%d").map_err(|e| bad(&e.to_string()))?;
@@ -680,7 +659,7 @@ fn load_pins(caches: &Path) -> Result<Vec<PathBuf>, String> {
 /// Why `p` (canonical) may never be removed, even with `--force`.
 fn hard_protected(ws: &Workspace, pins: &Result<Vec<PathBuf>, String>, p: &Path) -> Option<String> {
     let canon = |x: &Path| x.canonicalize().unwrap_or_else(|_| x.to_path_buf());
-    let state = canon(&ws.state_dir);
+    let (state, peers, caches, data) = (canon(&ws.state_dir), canon(&ws.peers_dir), canon(&ws.caches_dir), canon(&ws.data_dir));
     if !p.starts_with(&state) || p == state {
         return Some(format!("outside {}", state.display()));
     }
@@ -690,15 +669,25 @@ fn hard_protected(ws: &Workspace, pins: &Result<Vec<PathBuf>, String>, p: &Path)
             return Some(format!("contains {}", a.display()));
         }
     }
+    // Under peers/ only `<peer>/tasks/<task>` subtrees may go; every `<peer>/main` is kept.
+    if let Ok(rel) = p.strip_prefix(&peers) {
+        let comps: Vec<_> = rel.components().collect();
+        if comps.len() < 3 || comps[1].as_os_str() != "tasks" {
+            return Some(format!("only {}/<peer>/tasks/<task> may be removed", peers.display()));
+        }
+    }
     // Whole subtrees: never removed, inside or around.
-    let mut whole = vec![ws.state_dir.join("rollout-backups"), ws.state_dir.join("secrets"), ws.data_dir.join("gc-archive")];
-    whole.extend(PROTECTED_BUILD_STORES.iter().map(|s| ws.caches_dir.join("builds").join(s)));
-    if let Ok(rd) = std::fs::read_dir(&ws.peers_dir) {
-        whole.extend(rd.flatten().map(|e| e.path().join("main")));
+    let mut whole = vec![state.join("rollout-backups"), state.join("secrets"), data.join("gc-archive")];
+    whole.extend(PROTECTED_BUILD_STORES.iter().map(|s| caches.join("builds").join(s)));
+    whole.extend(SHARED_CACHE_STORES.iter().filter(|s| !matches!(**s, "builds" | "wip-run" | "kache")).map(|s| caches.join(s)));
+    if let Ok(rel) = p.strip_prefix(caches.join("builds")) {
+        if rel.components().next().is_some_and(|c| c.as_os_str().to_string_lossy().starts_with("wip-")) {
+            return Some("protects a wip.sh instance root (builds/wip-<instance>)".into());
+        }
     }
     match pins {
         Ok(v) => whole.extend(v.iter().cloned()),
-        Err(e) if p.starts_with(canon(&ws.caches_dir)) => return Some(format!("evidence pins unreadable (fail closed): {e}")),
+        Err(e) if p.starts_with(&caches) => return Some(format!("evidence pins unreadable (fail closed): {e}")),
         Err(_) => {}
     }
     whole.into_iter().map(|w| canon(&w)).find(|w| w.starts_with(p) || p.starts_with(w)).map(|w| format!("protects {}", w.display()))
@@ -803,6 +792,16 @@ fn candidates(ws: &Workspace, conn: &Connection, ctx: &LiveContext, kind: &str, 
     out
 }
 
+/// Exclusive `work/gc.lock` for the whole apply/remove; a second GC or removal is refused.
+fn gc_lock(ws: &Workspace) -> Result<std::fs::File> {
+    use std::os::unix::io::AsRawFd;
+    let f = std::fs::OpenOptions::new().create(true).append(true).open(ws.work_dir.join("gc.lock"))?;
+    if unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+        bail!("another gc --apply or worktree remove holds {}", ws.work_dir.join("gc.lock").display());
+    }
+    Ok(f)
+}
+
 fn check_days(older_days: u64) -> Result<()> {
     if older_days == 0 {
         bail!("--older-than-days must be at least 1");
@@ -825,21 +824,33 @@ pub fn apply(ws: &Workspace, conn: &Connection, host: &str, kinds: &[&str], olde
     if kinds.is_empty() {
         bail!("gc --apply needs --kinds ({})", KINDS.join(","));
     }
+    let _lock = gc_lock(ws)?;
     let ctx = LiveContext::load(ws, conn, probes, kinds.contains(&"worktrees"))?;
     let mut rep = ApplyReport::default();
     for kind in kinds {
         for c in candidates(ws, conn, &ctx, kind, older_days) {
-            // Recheck right before removal; skip anything that became live or younger meanwhile.
-            let c = if c.live || c.kind == "kache" { c } else {
-                let mut fresh = vec![ctx.candidate(ws, conn, kind, Path::new(&c.path), c.owner.clone())];
-                add_pid_reasons(&mut fresh);
-                fresh.remove(0)
+            if c.live {
+                rep.skipped.push(c);
+                continue;
+            }
+            // Fresh context (DB, units, containers, PRs, pins) and checks right before removal.
+            let fresh = match LiveContext::load(ws, conn, probes, c.kind == "worktrees") {
+                Ok(f) => f,
+                Err(e) => {
+                    rep.failed.push(serde_json::json!({"kind": c.kind, "path": c.path, "error": format!("{e:#}")}));
+                    continue;
+                }
+            };
+            let c = if c.kind == "kache" { c } else {
+                let mut one = vec![fresh.candidate(ws, conn, kind, Path::new(&c.path), c.owner.clone())];
+                add_pid_reasons(&mut one);
+                one.remove(0)
             };
             if c.live || c.age < older_days * 86400 {
                 rep.skipped.push(c);
                 continue;
             }
-            match remove_candidate(ws, conn, host, &c, actor, false, &ctx.pins, older_days) {
+            match remove_candidate(ws, conn, host, &c, actor, false, &fresh.pins, older_days) {
                 Ok(r) => rep.removed.push(r),
                 Err(e) => rep.failed.push(serde_json::json!({"kind": c.kind, "path": c.path, "error": format!("{e:#}")})),
             }
@@ -848,16 +859,21 @@ pub fn apply(ws: &Workspace, conn: &Connection, host: &str, kinds: &[&str], olde
     Ok(rep)
 }
 
-/// `worktree remove`: refuses a live worktree unless `force`; always archives and audits.
+/// `worktree remove`: refuses a live worktree unless `force` (the 24 h rule does not apply to an
+/// explicitly named worktree); always archives and audits.
 pub fn remove_worktree(ws: &Workspace, conn: &Connection, target: &str, force: bool, actor: &Actor, probes: &Probes) -> Result<String> {
     let raw = crate::state::resolve_worktree_target(ws, conn, target)?;
     let resolved = crate::state::ensure_managed_task_worktree_path(ws, &raw)?;
     let host = check_host(ws, None)?;
+    let _lock = gc_lock(ws)?;
     let ctx = LiveContext::load(ws, conn, probes, true)?;
     let owner = resolved.strip_prefix(ws.peers_dir.canonicalize()?).ok().map(|r| r.display().to_string().replace("/tasks/", "/"));
     let mut one = vec![ctx.candidate(ws, conn, "worktrees", &resolved, owner)];
     add_pid_reasons(&mut one);
-    let c = one.remove(0);
+    let mut c = one.remove(0);
+    // Naming a worktree explicitly waives only the 24 h rule; every other reason still refuses.
+    c.live_reasons.retain(|r| !r.ends_with(RECENT_REASON));
+    c.live = !c.live_reasons.is_empty();
     if c.live && !force {
         bail!("refusing removal: worktree {} is live: {} (pass --force for an audited removal)", c.path, c.live_reasons.join("; "));
     }
@@ -870,7 +886,9 @@ pub fn remove_worktree(ws: &Workspace, conn: &Connection, target: &str, force: b
 fn archive_unpushed(ws: &Workspace, wt: &Path, owner: &str) -> Result<Vec<String>> {
     let dir = ws.data_dir.join("gc-archive");
     std::fs::create_dir_all(&dir)?;
-    let base = dir.join(format!("{}-{}", chrono::Utc::now().format("%Y%m%dT%H%M%SZ"), owner.replace('/', "-")));
+    let stem = format!("{}-{}-{}-{}", chrono::Utc::now().format("%Y%m%dT%H%M%SZ"), owner.replace('/', "-"),
+        std::process::id(), &uuid::Uuid::new_v4().simple().to_string()[..8]);
+    let named = |ext: &str| dir.join(format!("{stem}.{ext}"));
     let git = |args: &[&str], index: Option<&Path>| -> Result<Vec<u8>> {
         let mut cmd = Command::new("git");
         cmd.env("GIT_OPTIONAL_LOCKS", "0").arg("-C").arg(wt).args(args);
@@ -885,12 +903,12 @@ fn archive_unpushed(ws: &Workspace, wt: &Path, owner: &str) -> Result<Vec<String
     };
     let mut written = Vec::new();
     if !git(&["rev-list", "--max-count=1", "HEAD", "--not", "--remotes"], None)?.is_empty() {
-        let f = base.with_extension("bundle");
+        let f = named("bundle");
         git(&["bundle", "create", &f.display().to_string(), "HEAD", "--not", "--remotes"], None)?;
         written.push(f.display().to_string());
     }
     // Stage everything into a copy of the index so the real one is untouched.
-    let tmp_index = base.with_extension("index");
+    let tmp_index = named("index");
     let real_index = PathBuf::from(String::from_utf8_lossy(&git(&["rev-parse", "--path-format=absolute", "--git-path", "index"], None)?).trim());
     if real_index.is_file() {
         std::fs::copy(&real_index, &tmp_index)?;
@@ -901,7 +919,7 @@ fn archive_unpushed(ws: &Workspace, wt: &Path, owner: &str) -> Result<Vec<String
     let _ = std::fs::remove_file(&tmp_index);
     let patch = patch?;
     if !patch.is_empty() {
-        let f = base.with_extension("patch");
+        let f = named("patch");
         std::fs::write(&f, patch)?;
         written.push(f.display().to_string());
     }
@@ -932,6 +950,12 @@ fn remove_candidate(ws: &Workspace, conn: &Connection, host: &str, c: &Candidate
             bail!("refusing removal of hard-protected {}: {r}", c.path);
         }
     }
+    if c.kind != "kache" {
+        let m = std::fs::symlink_metadata(&path)?;
+        if m.file_type().is_symlink() || !m.is_dir() || path.canonicalize()? != path {
+            bail!("refusing removal: {} is no longer the same real directory", c.path);
+        }
+    }
     let archive = if c.kind == "worktrees" { archive_unpushed(ws, &path, c.owner.as_deref().unwrap_or("worktree"))? } else { Vec::new() };
     let mut details = provenance(host, actor);
     details["kind"] = c.kind.clone().into();
@@ -943,6 +967,12 @@ fn remove_candidate(ws: &Workspace, conn: &Connection, host: &str, c: &Candidate
     details["result"] = "pending".into();
     log_event(conn, "gc.remove", &actor.name, &format!("Removing {} {}", c.kind, c.path), Some(&details))?;
     let id = conn.last_insert_rowid();
+    // DB rows may hold the path as given at creation; match them while it still resolves.
+    let db_paths: Vec<String> = if c.kind == "worktrees" {
+        let mut stmt = conn.prepare("SELECT path FROM worktrees")?;
+        let rows: Vec<String> = stmt.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+        rows.into_iter().filter(|r| Path::new(r).canonicalize().map(|x| x == path).unwrap_or(false) || *r == c.path).collect()
+    } else { Vec::new() };
     let res: Result<String> = match c.kind.as_str() {
         "worktrees" => (|| {
             let owner_repo = crate::state::owning_repo_for_worktree(&path).ok_or_else(|| anyhow::anyhow!("no owning repository"))?;
@@ -950,7 +980,7 @@ fn remove_candidate(ws: &Workspace, conn: &Connection, host: &str, c: &Candidate
             if !o.status.success() {
                 bail!("git worktree remove failed: {}", String::from_utf8_lossy(&o.stderr).trim());
             }
-            conn.execute("DELETE FROM worktrees WHERE path = ?1", params![c.path])?;
+            conn.execute("DELETE FROM worktrees WHERE path IN (SELECT value FROM json_each(?1))", params![serde_json::json!(db_paths).to_string()])?;
             Ok("removed".to_string())
         })(),
         "kache" => (|| {
@@ -1126,7 +1156,10 @@ mod tests {
         assert!(r.iter().any(|x| x.contains("active merge #")) && r.iter().any(|x| x.contains("active review #")), "{r:?}");
         conn.execute("UPDATE merges SET status = 'merged'", []).unwrap();
         conn.execute("UPDATE reviews SET status = 'approved'", []).unwrap();
-        // Lease naming the DB task slug.
+        // Lease naming the worktree's folder name when there is no DB row, then the DB task slug.
+        conn.execute("INSERT INTO resource_tickets (resources_json, exclusive, is_gate, state, pid, pid_start_ticks, owner, command, task, created_at) VALUES ('[]', 0, 0, 'held', 1, 1, 'agy', 'x', 'feat', 't')", []).unwrap();
+        assert!(get(&probes).iter().any(|x| x.contains("active lease #")));
+        conn.execute("UPDATE resource_tickets SET state = 'released'", []).unwrap();
         conn.execute("INSERT INTO worktrees (path, peer_id, task_slug, branch, created_at) VALUES (?1, 'agy', 'feat-task', 'x', 't')", params![canon.display().to_string()]).unwrap();
         conn.execute("INSERT INTO resource_tickets (resources_json, exclusive, is_gate, state, pid, pid_start_ticks, owner, command, task, created_at) VALUES ('[]', 0, 0, 'queued', 1, 1, 'agy', 'x', 'feat-task', 't')", []).unwrap();
         assert!(get(&probes).iter().any(|x| x.contains("active lease #")));
@@ -1141,7 +1174,7 @@ mod tests {
         // Active user unit by WorkingDirectory; a prefix sibling does not count; failure fails closed.
         let units = |wd: String| {
             fake(&bin, "systemctl", &format!(
-                "case \"$2\" in list-units) echo 'peerswarm-x.service loaded active running x';; show) printf 'Id=peerswarm-x.service\\nExecStart={{ path=/bin/sh ; argv[]=/bin/sh -c true }}\\nWorkingDirectory={wd}\\n';; esac"))
+                "case \"$2\" in list-units) case \"$4\" in *activating*reloading*deactivating*) echo 'peerswarm-x.service loaded deactivating stop-sigterm x';; esac;; show) printf 'Id=peerswarm-x.service\\nExecStart={{ path=/bin/sh ; argv[]=/bin/sh -c true }}\\nWorkingDirectory={wd}\\n';; esac"))
         };
         let p = Probes { systemctl: units(format!("{}/src", canon.display())), ..probes.clone() };
         assert!(get(&p).iter().any(|x| x == "active user unit peerswarm-x.service"));
@@ -1205,5 +1238,50 @@ mod tests {
         assert!(check_host(&ws, Some("not-this-host.example")).is_err());
         assert!(check_host(&ws, None).is_ok() && check_host(&ws, Some("local")).is_ok());
         assert!(mentions("a /x/y b", "/x/y") && mentions("/x/y/z", "/x/y") && !mentions("/x/y-2", "/x/y") && !mentions("/x/yz", "/x/y"));
+    }
+    #[test]
+    fn test_review680_shared_stores_peers_lock_and_archive_names() {
+        let (_t, ws, conn) = scratch_ws(false);
+        let c = ws.caches_dir.clone();
+        for d in ["builds/placement-inputs/p", "builds/v4-placement-inputs", "builds/wip/home", "builds/wip-7", "builds/dev-cache-fallback",
+                  "builds/task-a/target", "fidelity-publications/x", "placement-inputs", "task-b", "peers/agy/main", "peers/agy/tasks/t1"] {
+            let base = if d.starts_with("peers/") { ws.state_dir.clone() } else { c.clone() };
+            std::fs::create_dir_all(base.join(d)).unwrap();
+        }
+        // B1: shared stores are hard-protected and never candidates; task folders are.
+        let pins = load_pins(&ws.caches_dir);
+        let hp = |p: PathBuf| hard_protected(&ws, &pins, &p.canonicalize().unwrap());
+        for d in ["builds/placement-inputs", "builds/placement-inputs/p", "builds/v4-placement-inputs", "builds/wip", "builds/wip-7",
+                  "builds/dev-cache-fallback", "fidelity-publications", "placement-inputs"] {
+            assert!(hp(c.join(d)).is_some(), "{d} must be protected");
+        }
+        assert!(hp(c.join("builds/task-a")).is_none() && hp(c.join("task-b")).is_none());
+        let names = |k: &str| kind_paths(&ws, k).into_iter().map(|(p, _)| p.file_name().unwrap().to_string_lossy().into_owned()).collect::<Vec<_>>();
+        assert_eq!(names("task-caches"), vec!["task-b"]);
+        let ctx = LiveContext::load(&ws, &conn, &quiet(), false).unwrap();
+        assert!(ctx.candidate(&ws, &conn, "builds", &c.join("builds/placement-inputs"), None).live_reasons.iter().any(|r| r.starts_with("hard-protected")));
+        // I4: under peers/ only <peer>/tasks/<task> may go, whether or not the peers dir lists.
+        assert!(hp(ws.state_dir.join("peers/agy/main")).is_some() && hp(ws.state_dir.join("peers/agy")).is_some());
+        assert!(hp(ws.state_dir.join("peers/agy/tasks")).is_some() && hp(ws.state_dir.join("peers/agy/tasks/t1")).is_none());
+        // I2: a second GC/removal is refused while the lock is held.
+        let held = gc_lock(&ws).unwrap();
+        let actor = Actor::new(&ws, "agy", None).unwrap();
+        let err = apply(&ws, &conn, "h", &["tmp"], 1, &actor, &quiet()).unwrap_err();
+        assert!(format!("{err:#}").contains("gc.lock"));
+        drop(held);
+        assert!(apply(&ws, &conn, "h", &["tmp"], 1, &actor, &quiet()).is_ok());
+        // I3: dotted task names keep their full name and same-second archives never collide.
+        let repo = ws.state_dir.join("peers/agy/tasks/t1");
+        git(&repo, &["init", "-q"]);
+        std::fs::write(repo.join("a.txt"), "a").unwrap();
+        git(&repo, &["add", "a.txt"]);
+        git(&repo, &["commit", "-q", "-m", "c"]);
+        std::fs::write(repo.join("b.txt"), "b").unwrap();
+        let (a1, a2) = (archive_unpushed(&ws, &repo, "agy/v4.1-fix").unwrap(), archive_unpushed(&ws, &repo, "agy/v4.1-fix").unwrap());
+        assert_eq!((a1.len(), a2.len()), (2, 2));
+        for f in a1.iter().chain(&a2) {
+            assert!(f.contains("agy-v4.1-fix-") && (f.ends_with(".bundle") || f.ends_with(".patch")) && Path::new(f).is_file(), "{f}");
+        }
+        assert!(a1.iter().all(|f| !a2.contains(f)));
     }
 }

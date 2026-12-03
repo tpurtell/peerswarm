@@ -1,8 +1,6 @@
-use peerswarm::cli::Cli;
 use peerswarm::config::Workspace;
 use peerswarm::db::{open_workspace_db};
 use peerswarm::{artifact, gc, mail, merge, pm, state, tmux};
-use clap::Parser;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::thread;
@@ -1401,9 +1399,14 @@ fn test_gc73_plan_apply_audit_and_worktree_remove() {
     let o = run(&["worktree", "remove", "unit-ref", "--actor", "claude"]);
     let err = String::from_utf8_lossy(&o.stderr);
     assert!(!o.status.success() && err.contains("is live") && err.contains("active user unit peerswarm-job-1.service"), "{err}");
+    // Naming a worktree waives only the 24 h rule: the fresh, otherwise idle one goes (audited, not
+    // forced); the unit-referenced one above was still refused.
     let o = run(&["worktree", "remove", "fresh", "--actor", "codex"]);
-    assert!(!o.status.success() && String::from_utf8_lossy(&o.stderr).contains("within 24 h"));
-    assert!(wt_fresh.is_dir() && wt_unit.is_dir());
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    assert!(!wt_fresh.exists() && wt_unit.is_dir());
+    let fresh_row = &json(&run(&["--json", "gc", "audit", "--limit", "1"]))[0];
+    assert_eq!(fresh_row["forced"], false);
+    assert_eq!(fresh_row["path"], wt_fresh.display().to_string().as_str());
     let o = run(&["worktree", "remove", "unit-ref", "--force", "--actor", "claude"]);
     assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
     assert!(!wt_unit.exists());
@@ -20527,8 +20530,9 @@ model = "opus"
     assert!(nested_untracked.is_file());
     std::fs::remove_file(&nested_untracked).unwrap();
 
-    // (f3) Root-checkout changes, stashes and local-only commits are archived at removal (see
-    // test_gc73_plan_apply_audit_and_worktree_remove), not refused.
+    // (f3) Root-checkout changes and local-only commits are archived at removal (see
+    // test_gc73_plan_apply_audit_and_worktree_remove), not refused; root stashes stay in the
+    // owning repo's shared `refs/stash`.
 
     // (g) Clean worktree with clean initialized submodule + nested submodule -> SUCCEEDS cleanly!
     age_tree(&wt_path, 2);
