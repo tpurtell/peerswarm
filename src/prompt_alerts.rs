@@ -2,7 +2,7 @@
 //!
 //! There are two sources: the server's own approval check (item #159), called CHECK here, and DeepSeek's saved screen
 //! state, called DS. Together they make one alert for each situation. `step` has all the rules. The alerts are saved in
-//! one `schema_meta` row per peer, in the same transaction as CHECK's own row. They never have any screen text. Nothing
+//! one `schema_meta` row per peer, in the same transaction as CHECK's own row. Only bounded, redacted evidence is stored with a paging alert. Nothing
 //! here types into a terminal, and Seen isn't an answer.
 
 use crate::config::Workspace;
@@ -165,6 +165,21 @@ struct ByDs {
 
 /// How many reminders keep their own time and result. `reminder_count` counts them all.
 const KEPT: usize = 10;
+/// Recent ended alerts remain inspectable, including after a restart.
+const RECENT: usize = 8;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct Evidence {
+    captured_at: i64,
+    screen: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct Trigger {
+    source: String,
+    label: String,
+    evidence: Option<Evidence>,
+}
 /// A DS-only alert ends if nothing current confirms it for this long.
 const UNCONFIRMED: i64 = 1800;
 
@@ -178,6 +193,8 @@ struct Alert {
     macs: Option<Macs>,
     /// A different prompt text that only the last check saw.
     next_text: Option<Text>,
+    #[serde(default)]
+    trigger: Option<Trigger>,
     first: Sent,
     reminder_count: u32,
     reminders: Vec<Sent>,
@@ -188,13 +205,20 @@ struct Alert {
 
 impl Alert {
     /// Saved before its first alert is sent. Its result isn't known until `save_result` saves it.
-    fn new(process: Process, ds: Option<ByDs>, macs: Option<Macs>, now: i64) -> Self {
+    fn new(process: Process, ds: Option<ByDs>, macs: Option<Macs>, input: &Input) -> Self {
+        let now = input.now;
+        let trigger = Some(Trigger {
+            source: if ds.is_some() { "ds" } else { "check" }.into(),
+            label: ds.as_ref().map_or("approval", |d| d.label.as_str()).into(),
+            evidence: input.evidence.clone(),
+        });
         Self {
             id: uuid::Uuid::new_v4().simple().to_string(),
             process,
             ds,
             macs,
             next_text: None,
+            trigger,
             first: Sent { at: now, result: SendResult::Unknown },
             reminder_count: 0,
             reminders: Vec::new(),
@@ -202,6 +226,14 @@ impl Alert {
             paused: None,
             seen_at: None,
         }
+    }
+
+    fn source(&self) -> &str {
+        self.trigger.as_ref().map_or(if self.ds.is_some() { "ds" } else { "check" }, |t| &t.source)
+    }
+
+    fn label(&self) -> &str {
+        self.trigger.as_ref().map_or_else(|| self.ds.as_ref().map_or("approval", |d| d.label.as_str()), |t| &t.label)
     }
 
     /// Send reminder N if it's due. Saved before it's sent.
@@ -222,12 +254,20 @@ impl Alert {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct Ended {
+    alert: Alert,
+    ended_at: i64,
+}
+
 /// One row per peer. `prompt` is an approval, trust or question, and CHECK or DS can start it. `other` is any other
 /// situation, and only DS can start or end it.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 struct Saved {
     prompt: Option<Alert>,
     other: Option<Alert>,
+    #[serde(default)]
+    recent: Vec<Ended>,
     /// When CHECK's own row last changed. An older DS result can be about a prompt that was answered since.
     after: i64,
     /// The newest DS result that counted (its time, label and `needs_person`), so one that arrives late doesn't.
@@ -237,6 +277,20 @@ struct Saved {
 impl Saved {
     fn alerts(&mut self) -> impl Iterator<Item = &mut Alert> {
         self.prompt.iter_mut().chain(self.other.iter_mut())
+    }
+
+    fn all(&self) -> impl Iterator<Item = (&Alert, Option<i64>)> {
+        self.prompt.iter().chain(self.other.iter()).map(|a| (a, None))
+            .chain(self.recent.iter().rev().map(|e| (&e.alert, Some(e.ended_at))))
+    }
+
+    fn archive(&mut self, before: Vec<Alert>, now: i64) {
+        for alert in before {
+            if !self.alerts().any(|a| a.id == alert.id) {
+                self.recent.push(Ended { alert, ended_at: now });
+            }
+        }
+        self.recent.drain(..self.recent.len().saturating_sub(RECENT));
     }
 }
 
@@ -270,13 +324,14 @@ pub(crate) struct Input {
     /// Today's dismissal of this exact status. It only counts while CHECK sees a prompt.
     pub dismissed: bool,
     pub ds: Option<Ds>,
+    pub evidence: Option<Evidence>,
     pub reminders_on: bool,
     pub now: i64,
 }
 
 impl Input {
     pub(crate) fn cannot_read(now: i64) -> Self {
-        Self { check: Check::CannotRead, process: None, macs: None, dismissed: false, ds: None, reminders_on: false, now }
+        Self { check: Check::CannotRead, process: None, macs: None, dismissed: false, ds: None, evidence: None, reminders_on: false, now }
     }
 }
 
@@ -322,6 +377,7 @@ fn confirm(a: &mut Alert, d: &Ds, now: i64) -> Option<String> {
 /// All the rules: what to save, and what to send once it's saved. It only uses what's passed in.
 fn step(mut s: Saved, input: &Input) -> (Saved, Vec<Next>) {
     let (now, mut out) = (input.now, Vec::new());
+    let before = s.alerts().cloned().collect::<Vec<_>>();
     // If the clock went back, times saved before that can't hold back new results.
     s.after = s.after.min(now);
     s.newest.take_if(|(at, ..)| *at > now + 2);
@@ -349,7 +405,7 @@ fn step(mut s: Saved, input: &Input) -> (Saved, Vec<Next>) {
                 // hide a different prompt.
                 Some(a) if a.ds.is_some() && a.seen_at.is_none() && same => (a.ds, a.macs) = (None, input.macs.clone()),
                 _ => {
-                    let a = Alert::new(process, None, input.macs.clone(), now);
+                    let a = Alert::new(process, None, input.macs.clone(), input);
                     out.push(Next::Alert(a.id.clone()));
                     s.prompt = Some(a);
                 }
@@ -381,7 +437,7 @@ fn step(mut s: Saved, input: &Input) -> (Saved, Vec<Next>) {
                     match slot {
                         Some(a) if a.ds.as_ref().is_some_and(|by| by.pane == d.pane && (is_prompt(&d.label) || by.label == d.label)) => confirmed = confirm(a, d, now),
                         _ => {
-                            let a = Alert::new(process, by_ds(d), None, now);
+                            let a = Alert::new(process, by_ds(d), None, input);
                             confirmed = Some(a.id.clone());
                             out.push(Next::Alert(a.id.clone()));
                             *slot = Some(a);
@@ -403,6 +459,7 @@ fn step(mut s: Saved, input: &Input) -> (Saved, Vec<Next>) {
                 out.push(Next::Note("its screen can't be read, so its reminders are paused"));
             }
             expire(&mut s, now, &mut out);
+            s.archive(before, now);
             return (s, out);
         }
     }
@@ -428,6 +485,7 @@ fn step(mut s: Saved, input: &Input) -> (Saved, Vec<Next>) {
         let paused = if unconfirmed(a) { Some(Paused::Unconfirmed) } else { waiting.then_some(Paused::Waiting) };
         a.remind(paused, input, &mut out);
     }
+    s.archive(before, now);
     (s, out)
 }
 
@@ -462,7 +520,7 @@ fn same_prompt(mut a: Alert, process: Process, input: &Input, out: &mut Vec<Next
                     if input.dismissed {
                         return None;
                     }
-                    let fresh = Alert::new(process, None, Some(new.clone()), input.now);
+                    let fresh = Alert::new(process, None, Some(new.clone()), input);
                     out.push(Next::Alert(fresh.id.clone()));
                     return Some(fresh);
                 }
@@ -492,6 +550,26 @@ fn read_row(conn: &Connection, key: &str) -> Result<Option<String>> {
 /// CHECK's row for an open prompt: its pane PID and the hash of its reason (item #159).
 pub(crate) fn prompt_row(pid: Option<i64>, reason_hash: Option<&str>) -> String {
     format!("{}:{}", pid.unwrap_or(0), reason_hash.unwrap_or(""))
+}
+
+/// Never retain a raw or different screen. Use the diagnostics redactor, which also checks history and wrapped rows.
+pub(crate) fn capture_evidence(ws: &Workspace, screen: &str, look: Option<&(PaneId, tmux::PaneLook)>, input: &Input) -> Option<Evidence> {
+    let (_, look) = look?;
+    let check = matches!(input.check, Check::Prompt { .. });
+    if check {
+        let text = screen.lines().map(|l| l.trim_end_matches(' ')).collect::<Vec<_>>().join("\n");
+        let text = text.trim_end();
+        let joined = look.joined.trim_end();
+        if text.is_empty() || !(joined == text || joined.strip_suffix(text).is_some_and(|p| p.ends_with('\n'))) {
+            return None;
+        }
+    } else if !input.ds.as_ref().is_some_and(|d| d.needs_person && d.matches) {
+        return None;
+    }
+    let literals = crate::sessions::collect_known_secret_literals(ws);
+    let scrub = |s: &str| crate::sessions::redact_secrets_with_literals(s, &literals);
+    let screen = situations::redacted_screen(&look.screen.rows.join("\n"), &look.with_history, &look.joined, &scrub)?;
+    Some(Evidence { captured_at: input.now, screen })
 }
 
 /// Anything missing, damaged, failed, outdated, off, or for another pane or process is no evidence at all. `failed` and
@@ -573,7 +651,8 @@ fn save_result(conn: &Connection, peer_id: &str, id: &str, n: u32, result: SendR
     let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
     let Some(raw) = read_row(&tx, &key_for(peer_id))? else { return Ok(()) };
     let mut saved: Saved = serde_json::from_str(&raw)?;
-    let Some(a) = saved.alerts().find(|a| a.id == id) else { return Ok(()) };
+    let Some(a) = saved.prompt.iter_mut().chain(saved.other.iter_mut())
+        .chain(saved.recent.iter_mut().map(|e| &mut e.alert)).find(|a| a.id == id) else { return Ok(()) };
     let sent = if n == 0 {
         Some(&mut a.first)
     } else {
@@ -638,7 +717,7 @@ pub(crate) fn act(ws: &Workspace, conn: &Connection, peer_id: &str, next: Vec<Ne
 pub enum Seen {
     Saved(i64),
     Already(i64),
-    /// That isn't an open alert any more, or it's for another coordinator or process.
+    /// Not a retained alert, or the active alert is for a different coordinator or process.
     Changed,
     /// The session ended first, for example because of a Lock.
     SignedOut,
@@ -659,10 +738,17 @@ pub fn mark_seen(ws: &Workspace, conn: &Connection, peer_id: &str, id: &str, now
     let Some(Ok(mut saved)) = read_row(&tx, &key_for(peer_id))?.map(|raw| serde_json::from_str::<Saved>(&raw)) else {
         return Ok(Seen::Changed);
     };
-    let (Some(alert), Some((pane, process))) = (saved.alerts().find(|a| a.id == id), live) else { return Ok(Seen::Changed) };
-    if !alert.process.same(&process) || alert.ds.as_ref().is_some_and(|by| by.pane != pane) {
-        return Ok(Seen::Changed);
-    }
+    let active = saved.prompt.iter_mut().chain(saved.other.iter_mut()).find(|a| a.id == id);
+    let alert = if let Some(alert) = active {
+        let Some((pane, process)) = live else { return Ok(Seen::Changed) };
+        if !alert.process.same(&process) || alert.ds.as_ref().is_some_and(|by| by.pane != pane) {
+            return Ok(Seen::Changed);
+        }
+        alert
+    } else {
+        let Some(ended) = saved.recent.iter_mut().find(|e| e.alert.id == id) else { return Ok(Seen::Changed) };
+        &mut ended.alert
+    };
     if let Some(at) = alert.seen_at {
         return Ok(Seen::Already(at));
     }
@@ -676,23 +762,44 @@ pub(crate) fn iso(at: i64) -> Option<String> {
     chrono::DateTime::from_timestamp(at, 0).map(|t| t.to_rfc3339_opts(chrono::SecondsFormat::Secs, true))
 }
 
-/// A coordinator's open alerts, and how many devices are set up for alerts. It has no screen text.
+/// A coordinator's current and recent ended paging alerts, available only via the authenticated operator endpoint.
 pub(crate) fn alerts_json(ws: &Workspace, conn: &Connection, peer_id: &str) -> Result<serde_json::Value> {
-    let mut saved = parse(read_row(conn, &key_for(peer_id))?.as_deref(), &mut Vec::new());
+    let saved = parse(read_row(conn, &key_for(peer_id))?.as_deref(), &mut Vec::new());
     let shown = |s: &Sent| serde_json::json!({ "at": iso(s.at), "result": s.result });
     let on = ws.config.alerts.reminders;
-    let alerts: Vec<_> = saved.alerts().map(|a| serde_json::json!({
+    let alerts: Vec<_> = saved.all().map(|(a, ended)| serde_json::json!({
         "id": a.id,
-        "label": a.ds.as_ref().map_or("approval", |by| by.label.as_str()),
+        "source": a.source(),
+        "label": a.label(),
+        "evidence": a.trigger.as_ref().and_then(|t| t.evidence.as_ref()).map(|e| serde_json::json!({"captured_at": iso(e.captured_at), "screen": e.screen})),
+        "active": ended.is_none(),
+        "ended_at": ended.and_then(iso),
+        "terminal_link": alert_link(peer_id),
         "first": shown(&a.first),
         "reminder_count": a.reminder_count,
         "reminders": a.reminders.iter().map(shown).collect::<Vec<_>>(),
         "paused": a.paused,
-        "next_reminder_at": if on && a.seen_at.is_none() && a.paused.is_none() { iso(a.schedule.due) } else { None },
+        "next_reminder_at": if on && ended.is_none() && a.seen_at.is_none() && a.paused.is_none() { iso(a.schedule.due) } else { None },
         "seen_at": a.seen_at.and_then(iso),
     })).collect();
     let devices = push::list_subscriptions(conn)?.len();
     Ok(serde_json::json!({ "ok": true, "peer": peer_id, "devices": devices, "alerts": alerts }))
+}
+
+/// Summary only; never serialize evidence to the general snapshot, which can be proxied.
+pub(crate) fn summary_json(ws: &Workspace, conn: &Connection) -> Vec<serde_json::Value> {
+    let mut out = Vec::new();
+    for peer in ws.config.peers.keys() {
+        let Ok(raw) = read_row(conn, &key_for(peer)) else { continue };
+        let saved = parse(raw.as_deref(), &mut Vec::new());
+        out.extend(saved.all().map(|(a, ended)| serde_json::json!({
+            "peer": peer, "id": a.id, "source": a.source(), "label": a.label(),
+            "first_at": iso(a.first.at), "reminder_count": a.reminder_count,
+            "paused": a.paused, "seen_at": a.seen_at.and_then(iso),
+            "active": ended.is_none(), "ended_at": ended.and_then(iso), "terminal_link": alert_link(peer),
+        })));
+    }
+    out
 }
 
 /// Is this session still active? Used again before an answer is sent, and in the transaction that saves Seen.
@@ -713,7 +820,7 @@ mod tests {
     const SAME: Check = Check::Prompt { changed: false };
 
     fn at(check: Check, t: i64) -> Input {
-        Input { check, process: Some(P), macs: None, dismissed: false, ds: None, reminders_on: true, now: T + t }
+        Input { check, process: Some(P), macs: None, dismissed: false, ds: None, evidence: None, reminders_on: true, now: T + t }
     }
     /// DS said `label` at time `when`. With `matches`, its saved hash is the current screen's.
     fn says(i: Input, label: &str, when: i64, matches: bool) -> Input {
@@ -1055,6 +1162,71 @@ mod tests {
             assert!(situations::load_screen_state(&conn, "claude").unwrap().unwrap().result == kind);
             assert_eq!(read_ds(&ws, &conn, "claude", Some(&(live(), look))), None, "{kind}");
         }
+    }
+
+    #[test]
+    fn trigger_evidence_is_redacted_and_immutable_even_after_end() {
+        let (_tmp, ws, conn, mut look) = situations::tests::real_row(&live(), "usage");
+        // A fake credential in a complete captured screen, not a host credential.
+        let secret = format!("ghp_{}", "QZxj7KVw".repeat(5));
+        look.screen.rows[0] = format!("  Usage screen {secret}");
+        look.with_history = look.screen.rows.join("\n");
+        look.joined = look.with_history.clone();
+        let joined = look.joined.clone();
+        let pair = (live(), look);
+        let mut input = says(at(NONE, 0), "usage", 0, true);
+        input.evidence = capture_evidence(&ws, &joined, Some(&pair), &input);
+        let evidence = input.evidence.clone().expect("complete redacted screen");
+        assert!(evidence.screen.contains("  Usage screen") && !evidence.screen.contains("QZxj7KVw"));
+        assert!(evidence.screen.contains('\n'));
+        // Fresh DS usage still pages as before. A mismatch can still page, but cannot claim matching evidence.
+        assert_eq!(alerts(&run(&[says(at(NONE, 0), "usage", 0, false)]).1), 1);
+        let mismatch = says(at(NONE, 0), "usage", 0, false);
+        assert!(capture_evidence(&ws, &joined, Some(&pair), &mismatch).is_none());
+        assert!(capture_evidence(&ws, "different CHECK screen", Some(&pair), &at(NEW, 0)).is_none());
+        assert!(capture_evidence(&ws, &joined, Some(&pair), &at(NEW, 0)).is_some());
+
+        assert_eq!(alerts(&save_same(&conn, "claude", None, &input).unwrap()), 1);
+        let detail = alerts_json(&ws, &conn, "claude").unwrap();
+        let id = detail["alerts"][0]["id"].as_str().unwrap();
+        assert_eq!(detail["alerts"][0]["source"], "ds");
+        assert_eq!(detail["alerts"][0]["label"], "usage");
+        assert_eq!(detail["alerts"][0]["evidence"]["screen"], evidence.screen);
+        let summary = summary_json(&ws, &conn);
+        let summary = summary.iter().find(|a| a["id"] == id).unwrap();
+        assert_eq!(summary["active"], true);
+        assert!(summary.get("evidence").is_none() && !summary.to_string().contains("Usage screen"));
+
+        save_same(&conn, "claude", None, &says(at(NONE, 1), "working", 1, true)).unwrap();
+        save_result(&conn, "claude", id, 0, SendResult::Accepted).unwrap();
+        let ended = alerts_json(&ws, &conn, "claude").unwrap();
+        assert_eq!(ended["alerts"][0]["active"], false);
+        assert_eq!(ended["alerts"][0]["ended_at"], iso(T + 1).unwrap());
+        assert_eq!(ended["alerts"][0]["evidence"], detail["alerts"][0]["evidence"]);
+        assert_eq!(ended["alerts"][0]["first"]["result"], "accepted");
+        assert!(ended["alerts"][0]["next_reminder_at"].is_null());
+        assert_eq!(mark_seen(&ws, &conn, "claude", id, T + 2, |_| false).unwrap(), Seen::SignedOut);
+        assert_eq!(mark_seen(&ws, &conn, "claude", id, T + 2, |_| true).unwrap(), Seen::Saved(T + 2));
+        assert_eq!(mark_seen(&ws, &conn, "claude", id, T + 3, |_| true).unwrap(), Seen::Already(T + 2));
+    }
+
+    #[test]
+    fn archive_is_bounded_and_old_alert_rows_remain_readable() {
+        let (mut s, _) = run(&[at(NEW, 0)]);
+        let first = s.prompt.as_ref().unwrap().id.clone();
+        let mut old_json = serde_json::to_value(&s).unwrap();
+        old_json.as_object_mut().unwrap().remove("recent");
+        old_json["prompt"].as_object_mut().unwrap().remove("trigger");
+        let old: Saved = serde_json::from_value(old_json).unwrap();
+        assert!(old.recent.is_empty() && old.prompt.unwrap().trigger.is_none());
+        for i in 1..=RECENT + 1 {
+            let (next, out) = run_from(s, &[at(GONE, i as i64 * 2), at(NEW, i as i64 * 2 + 1)]);
+            assert_eq!(alerts(&out), 1);
+            s = next;
+        }
+        assert_eq!(s.recent.len(), RECENT);
+        assert!(!s.all().any(|(a, _)| a.id == first));
+        assert_eq!(s.all().filter(|(_, end)| end.is_none()).count(), 1);
     }
 
     #[test]
