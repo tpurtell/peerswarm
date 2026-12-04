@@ -5165,6 +5165,7 @@ mod lock116_tests {
             ("/api/operator/ocr", r#"{"enabled":true}"#),
             ("/api/operator/question", r#"{"about":{"kind":"item","id":1},"question":"EXAMPLE"}"#),
             ("/api/operator/budget-refresh", r#"{"peer_id":"agy"}"#),
+            ("/api/operator/openrouter-refresh", "{}"),
             ("/api/operator/github-intake/clear", r#"{"through":1}"#),
             ("/api/push/unsubscribe", r#"{"endpoint":"https://push.example.test/PRIVATE-ENDPOINT-1"}"#),
             ("/api/push/test", "{}"),

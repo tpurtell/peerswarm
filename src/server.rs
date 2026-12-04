@@ -1216,6 +1216,7 @@ pub(crate) fn handle_connection(
                     | "/api/operator/attachments"
                     | "/api/operator/read"
                     | "/api/operator/budget-refresh"
+                    | "/api/operator/openrouter-refresh"
                     | "/api/operator/budget-override"
                     | "/api/operator/budget-burst"
                     | "/api/operator/ocr"
@@ -3189,6 +3190,7 @@ fn build_snapshot_value_opts(
         "auth.session",
         "budget.notices",
         "budget.refresh",
+        "budget.openrouter_refresh",
         "budget.override",
         "budget.burst",
         "budget.execution_bias",
@@ -3414,6 +3416,31 @@ fn handle_operator_post(
                 body.as_bytes(),
                 accept_gzip,
                 renew_cookie,
+            )
+        }
+        "/api/operator/openrouter-refresh" => {
+            // Re-ingest local metering and force a read-only upstream telemetry poll, never a model call.
+            if usage::sync_ocr_openrouter_usage(ws, &conn).is_err() {
+                return write_json_error(stream, 500, "Could not import OpenRouter usage.");
+            }
+            let refreshed = usage::poll_openrouter_hourly_snapshot(ws, &conn, true);
+            // Local ingestion may have added rows even when the upstream poll fails.
+            let snapshot_id = next_snapshot_id();
+            version.fetch_add(1, Ordering::Relaxed);
+            match refreshed {
+                Ok(true) => {}
+                Ok(false) => return write_json_error(stream, 503, "OpenRouter telemetry unavailable or already refreshing."),
+                Err(_) => return write_json_error(stream, 500, "Could not refresh OpenRouter telemetry."),
+            }
+            let report = match usage::compute_openrouter_usage_report(&conn, 24) {
+                Ok(r) => r,
+                Err(_) => return write_json_error(stream, 500, "Could not read OpenRouter usage."),
+            };
+            let body = serde_json::json!({
+                "ok": true, "openrouter_usage": report, "snapshot_id": snapshot_id,
+            }).to_string();
+            write_response_with_opt_cookie(
+                stream, 200, "OK", "application/json", body.as_bytes(), accept_gzip, renew_cookie,
             )
         }
         "/api/operator/budget-refresh" => {

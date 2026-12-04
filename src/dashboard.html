@@ -217,6 +217,8 @@
   /* The row that holds the icon is as tall as the icon and clips nothing, so every part of the 44 x 44 px takes a tap. Its
      margins take the extra height back from the card's own padding and gap: the card grows by 6 px, not 22. */
   .meta.nowrap.acct-h { overflow: visible; min-height: 44px; margin: -10px 0 -6px; }
+  .or-refresh:empty { display: none; }
+  .or-refresh { flex: none; margin: -10px 0 -6px; }
   .bref.ico:hover { background: var(--mute-bg); }
   .bref.ico:focus-visible { outline: 2px solid var(--accent); outline-offset: -5px; }
   .bref.ico .ic { width: 20px; height: 20px; }
@@ -4829,6 +4831,43 @@ function renderUtilityUsage(u) {
     </div>
   </div>`);
 }
+let OR_REFRESH_BUSY = false;
+function canRefreshOpenRouter() { return cap('budget.openrouter_refresh') && isUnlocked(); }
+function openRouterRefreshButton() {
+  return canRefreshOpenRouter() ? `<button class="bref ico" data-act="openrouter-refresh" data-id="openrouter" aria-label="Refresh OpenRouter usage" title="Refresh OpenRouter usage"${OR_REFRESH_BUSY ? ' aria-busy="true" aria-disabled="true"' : ''}><svg class="ic" aria-hidden="true"><use href="#i-refresh"/></svg></button>` : '';
+}
+function paintOpenRouterRefresh() {
+  const root = $('budgetOpenRouterCard'); if (!root) return;
+  const slot = root.querySelector('.or-refresh');
+  if (!slot) return;
+  const button = slot.querySelector('button');
+  if (!canRefreshOpenRouter()) { if (button) slot.innerHTML = ''; return; }
+  if (!button) slot.innerHTML = openRouterRefreshButton();
+  else {
+    if (OR_REFRESH_BUSY) { button.setAttribute('aria-busy', 'true'); button.setAttribute('aria-disabled', 'true'); }
+    else { button.removeAttribute('aria-busy'); button.removeAttribute('aria-disabled'); }
+  }
+}
+async function refreshOpenRouterUsage() {
+  if (OR_REFRESH_BUSY || !canRefreshOpenRouter()) return;
+  const gen = AUTH.gen;
+  OR_REFRESH_BUSY = true; paintOpenRouterRefresh();
+  try {
+    const res = await operatorPost('/api/operator/openrouter-refresh', {}, { quiet: true, once: true });
+    if (!authResultCurrent(gen) || !SNAP?.budget) return;
+    if (!res?.ok || !res.openrouter_usage) throw new Error('No fresh OpenRouter report was returned.');
+    // A late result cannot replace a newer stream snapshot or one from another server run.
+    if (snapId(res)?.run === snapId(SNAP)?.run && keepEdit(res)) {
+      SNAP.budget.openrouter_usage = res.openrouter_usage;
+      renderOpenRouterUsage(res.openrouter_usage);
+    }
+    toast('OpenRouter usage refreshed.');
+  } catch (err) {
+    if (authResultCurrent(gen)) toast(err.status ? err.message : 'Could not refresh OpenRouter usage. Last figures kept.', { error: true });
+  } finally {
+    OR_REFRESH_BUSY = false; paintOpenRouterRefresh();
+  }
+}
 function renderOpenRouterUsage(or) {
   const el = $('budgetOpenRouterCard'); if (!el) return;
   const models = (or && Array.isArray(or.models)) ? or.models : [];
@@ -4841,7 +4880,12 @@ function renderOpenRouterUsage(or) {
   if (!models.length) {
     HTML_CACHE._orSig = null;
     const metaHtml = metaText ? `<div class="t3 num" style="margin-bottom:8px;font-size:12.5px">${metaText}</div>` : '';
-    put('budgetOpenRouterCard', `<div class="card"><div class="card-h"><div class="card-t">OpenRouter models (24 h)</div></div><div class="card-b">${metaHtml}<div class="t3">No metered OpenRouter model calls recorded in the last 24 h yet.</div></div></div>`);
+    const empty = el.querySelector('.or-card-empty');
+    const body = `${metaHtml}<div class="t3">No metered OpenRouter model calls recorded in the last 24 h yet.</div>`;
+    if (empty) patchSlot(empty, '.card-b', body);
+    else put('budgetOpenRouterCard', `<div class="card or-card-empty"><div class="card-h"><div class="card-t">OpenRouter models (24 h)</div><span class="spacer"></span><span class="or-refresh">${openRouterRefreshButton()}</span></div><div class="card-b">${body}</div></div>`);
+    HTML_CACHE.budgetOpenRouterCard = null;
+    paintOpenRouterRefresh();
     return;
   }
   const rowsHtml = models.map(m => {
@@ -4857,7 +4901,7 @@ function renderOpenRouterUsage(or) {
   const footHtml = `<tr><td>Total (${models.length} model${models.length === 1 ? '' : 's'})</td><td class="num">${fmtTinyUsd(or.total_24h_cost_usd)}</td><td class="num">${fmtTok(or.total_24h_input_tokens || 0)}</td><td class="num">${fmtTok(or.total_24h_cache_read_tokens || 0)}</td><td class="num">${totHit}</td><td class="num">${fmtTok(or.total_24h_output_tokens || 0)}</td><td class="num">${Number(or.total_24h_calls || 0).toLocaleString()}</td></tr>`;
   const sig = [hdrHtml, metaText, rowsHtml, footHtml].join('\0');
   const live = el.querySelector('.or-card-live');
-  if (live && HTML_CACHE._orSig === sig) return;
+  if (live && HTML_CACHE._orSig === sig) { paintOpenRouterRefresh(); return; }
   HTML_CACHE._orSig = sig;
   if (live) {
     const sc = live.querySelector('.tbl-scroll');
@@ -4872,10 +4916,11 @@ function renderOpenRouterUsage(or) {
     patchSlot(live, 'tfoot', footHtml);
     if (sc && sl > 0 && sc.scrollLeft !== sl) sc.scrollLeft = sl;
     HTML_CACHE.budgetOpenRouterCard = null;
+    paintOpenRouterRefresh();
     return;
   }
   putKeepScroll('budgetOpenRouterCard', `<div class="card or-card-live">
-    <div class="card-h"><div class="card-t">OpenRouter models (24 h)</div><span class="spacer"></span><span class="t3 num or-hdr-meta">${hdrHtml}</span></div>
+    <div class="card-h"><div class="card-t">OpenRouter models (24 h)</div><span class="spacer"></span><span class="t3 num or-hdr-meta">${hdrHtml}</span><span class="or-refresh">${openRouterRefreshButton()}</span></div>
     <div class="card-b">
       <div class="t3 num or-meta" style="margin-bottom:8px;font-size:12.5px${metaText ? '' : ';display:none'}">${metaText}</div>
       <div class="tbl-scroll" style="overflow-x:auto">
@@ -4887,6 +4932,7 @@ function renderOpenRouterUsage(or) {
       </div>
     </div>
   </div>`);
+  paintOpenRouterRefresh();
 }
 
 function renderTab() {
@@ -10790,6 +10836,7 @@ const ACT = {
   'art-view'(d) { openArtImage(d.path); },
   'att-open'(d) { openAttText(d.id); },
   settings() { openSettings(); },
+  'openrouter-refresh'() { refreshOpenRouterUsage(); },
   'budget-refresh'(d) { budgetRefresh(d.id, d.acct || ''); },
   'budget-override'(d) { budgetSetOverride(d.id, d.on === '1'); },
   'budget-burst'(d) { openBurstDialog(d.id); },

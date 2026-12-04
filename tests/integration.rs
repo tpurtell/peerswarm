@@ -16769,6 +16769,9 @@ fn test_github_intake_isolated_http_and_cached_cli() {
     ws.config.health.auto_nudge_on_mail=false;
     ws.config.github.watch_repos.clear(); // No remote fetch, even if miscalled.
     ws.config.github.intake_owner_ids=vec![42];
+    // The OpenRouter refresh route below tests an unavailable provider, and cannot make HTTP calls.
+    ws.config.ocr.api_key_file = None;
+    ws.config.summarizer.api_base = "https://example.invalid".into();
     let keys=push::ensure_operator_keys(&ws).unwrap();
     let conn=open_workspace_db(&ws).unwrap();
     for (id,kind,author_id,role) in [(1,"comment",42,"owner"),(2,"comment",17,"contributor"),(3,"issue",42,"owner"),(4,"pr",42,"owner")]{
@@ -16808,6 +16811,10 @@ fn test_github_intake_isolated_http_and_cached_cli() {
     let (status, payload) = request(addr,"POST",budget_refresh,true,Some(json!({"peer_id":"codex"})));
     assert_eq!(status,404);
     assert_eq!(payload["code"],"unknown_peer");
+    let openrouter_refresh = "/api/operator/openrouter-refresh";
+    assert_eq!(request(addr, "POST", openrouter_refresh, false, Some(json!({}))).0, 401);
+    assert_eq!(request(addr, "POST", openrouter_refresh, true, Some(json!({}))).0, 503);
+    assert_eq!(request_raw(addr, "POST", openrouter_refresh, true, Some(json!({})), "Sec-Fetch-Site: cross-site\r\n").0, 403);
     assert_eq!(request(addr,"GET","/api/github-intake",true,None).0,404);
     assert_eq!(request(addr,"GET","/api/github-intake/threads",true,None).0,404);
     assert_eq!(request(addr,"GET","/api/github-intake/thread?repo=demo%2Fproject&number=12",true,None).0,404);
@@ -16818,6 +16825,7 @@ fn test_github_intake_isolated_http_and_cached_cli() {
     let (status,snap)=request(addr,"GET","/api/snapshot",true,None);
     assert_eq!(status,200);
     assert!(snap["capabilities"].as_array().unwrap().iter().any(|v|v=="budget.refresh"));
+    assert!(snap["capabilities"].as_array().unwrap().iter().any(|v|v=="budget.openrouter_refresh"));
     assert!(snap["github_intake"].is_null());
     assert!(!snap["capabilities"].as_array().unwrap().iter().any(|v|v=="github.intake"));
     stop.store(true,Ordering::Relaxed);handle.join().unwrap();
