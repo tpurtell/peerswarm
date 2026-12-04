@@ -6873,11 +6873,13 @@ fn without_known_background_text(cli: &str, screen: &str) -> Option<String> {
 /// Claude's idle footer with its list of helpers, from real idle screens:
 ///   ⏵⏵ bypass permissions on · 14 background tasks · ⧉ 13 · ← 1 agent · ↓ to ma…
 ///   ⏵⏵ bypass permissions on · 3 shells · ⧉ 13 · ← 1 agent · ↓ to manage
+///   ⏵⏵ bypass permissions on · 3 background tasks · ← 1 agent · ↓ to manage
 ///   ● main
 ///   ◯ general-purpose  Example helper …  4h 38m 4s · ↓ 396.0k tokens
 /// On a real working screen, "esc to interrupt" comes where "← 1 agent" is.
 ///   ↓ 9 more
-/// Every part must be there, in this order. Only "↓ to manage" may be cut off.
+/// Every required part must be there, in this order (`counts` and `⧉ N` are optional).
+/// Only "↓ to manage" may be cut off.
 /// "↓ 9 more" (item #141) counts helpers that are not shown. It is optional,
 /// and only allowed as the very last row, after at least one helper row.
 /// KNOWN LIMIT: what those helpers are doing, or asking for, cannot be seen.
@@ -6905,11 +6907,22 @@ fn claude_idle_with_helper_rows(below: &[&str]) -> Option<Vec<String>> {
             && counts_re.is_match(parts[1])
             && panes_re.is_match(parts[2])
             && agent_re.is_match(parts[3])
-            && manage_re.is_match(parts[4]) => 2,
+            && manage_re.is_match(parts[4]) => Some(2),
         4 if mode_re.is_match(parts[0])
             && panes_re.is_match(parts[1])
             && agent_re.is_match(parts[2])
-            && manage_re.is_match(parts[3]) => 1,
+            && manage_re.is_match(parts[3]) => Some(1),
+        // Real idle footer without `⧉ N` panes badge (e.g. fresh/post-reboot session):
+        //   ⏵⏵ bypass permissions on · 3 background tasks · ← 1 agent · ↓ to manage
+        4 if mode_re.is_match(parts[0])
+            && counts_re.is_match(parts[1])
+            && agent_re.is_match(parts[2])
+            && manage_re.is_match(parts[3]) => None,
+        // Same without `⧉ N` or task-count piece:
+        //   ⏵⏵ bypass permissions on (shift+tab to cycle) · ← 1 agent · ↓ to manage
+        3 if mode_re.is_match(parts[0])
+            && agent_re.is_match(parts[1])
+            && manage_re.is_match(parts[2]) => None,
         _ => return None,
     };
     let mut rows = below[at + 1..].iter().filter(|l| !l.trim().is_empty());
@@ -6920,7 +6933,11 @@ fn claude_idle_with_helper_rows(below: &[&str]) -> Option<Vec<String>> {
     if rows.last().is_some_and(|l| more.is_match(l.trim_end())) { rows.pop(); }
     if rows.is_empty() || !rows.iter().all(|l| row.is_match(l) && !asks.is_match(l)) { return None; }
     let mut kept: Vec<String> = below[..at].iter().map(|l| l.to_string()).collect();
-    kept.push(format!("  {} · {}", parts[0], parts[panes_idx]));
+    if let Some(idx) = panes_idx {
+        kept.push(format!("  {} · {}", parts[0], parts[idx]));
+    } else {
+        kept.push(format!("  {}", parts[0]));
+    }
     Some(kept)
 }
 
@@ -8683,6 +8700,49 @@ esc to cancel                            Gemini 4 Neon · high · AI Credits: 88
         // Claude with `esc to interrupt` in place of `← 1 agent` MUST still be rejected:
         let claude_working = claude_4part_idle.replace("← 1 agent", "esc to interrupt");
         assert!(usage_read_screen("claude", &claude_working).is_none());
+
+        // Real live post-reboot Claude 2.1.336 idle screen WITHOUT `⧉ N` panes badge:
+        let claude_no_panes_idle = "\
+● PeerSwarm's watchdog restarted my session after it exited unexpectedly.
+
+✻ Waiting for 2 background agents to finish
+  tmux focus-events off · add 'set -g focus-events on' to ~/.tmux.conf and re…
+─────────────────────────────────────────────────────────────── cuteafd-claude ─
+❯\u{a0}
+────────────────────────────────────────────────────────────────────────────────
+  tj@raptor:/home/tj/Developer/cuteafd/peerswarm.state/peers/claude/main
+  ⏵⏵ bypass permissions on · 3 background tasks · ← 1 agent · ↓ to manage
+
+  ● main
+  ◯ general-purpose  #222 card C1 nonce variance fix     11s · ↓ 133.9k tokens
+  ◯ general-purpose  Duel #10 R1 entrant (Fable): K8 de…  7s · ↓ 270.4k tokens
+";
+        assert!(
+            usage_read_screen("claude", claude_no_panes_idle).is_some(),
+            "4-part Claude idle footer without `⧉ N` badge must be accepted for usage reads"
+        );
+        let claude_3part_no_panes_idle = claude_no_panes_idle.replace(
+            "⏵⏵ bypass permissions on · 3 background tasks · ← 1 agent · ↓ to manage",
+            "⏵⏵ bypass permissions on (shift+tab to cycle) · ← 1 agent · ↓ to manage",
+        );
+        assert!(
+            usage_read_screen("claude", &claude_3part_no_panes_idle).is_some(),
+            "3-part Claude idle footer without `⧉ N` or tasks count must be accepted for usage reads"
+        );
+        let claude_no_panes_working = claude_no_panes_idle.replace(
+            "← 1 agent · ↓ to manage",
+            "esc to interrupt · ← 1 agent",
+        );
+        assert!(
+            usage_read_screen("claude", &claude_no_panes_working).is_none(),
+            "working Claude footer without `⧉ N` must still be refused"
+        );
+        let tmp_sw = tempfile::tempdir().unwrap();
+        let conn_sw = crate::db::open_db(&tmp_sw.path().join("switch.db")).unwrap();
+        assert!(
+            !no_work_to_interrupt_proven(&conn_sw, "claude", "claude", claude_no_panes_idle).unwrap(),
+            "relaunch/switch strict check must still refuse active helper rows without `⧉ N`"
+        );
     }
 
     #[test]
