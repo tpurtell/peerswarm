@@ -366,7 +366,7 @@ pub fn request_review(
     let now = now_iso();
     let mut created = Vec::new();
     for reviewer in &reviewers {
-        let routing = crate::ocr::evaluate_ocr_routing(
+        let routing = crate::ocr::evaluate_ocr_routing_for_round(
             ws,
             conn,
             input.kind,
@@ -375,6 +375,7 @@ pub fn request_review(
             input.requested_tier,
             branch.as_deref(),
             head_sha.as_deref(),
+            round,
         )?;
 
         let (review_engine, ocr_status, ocr_model, ocr_effort, ocr_error, fallback_note) =
@@ -1116,7 +1117,7 @@ pub fn reroute_review(
         }
     };
 
-    let routing = crate::ocr::evaluate_ocr_routing(
+    let routing = crate::ocr::evaluate_ocr_routing_for_round(
         ws,
         conn,
         &existing.kind,
@@ -1125,6 +1126,7 @@ pub fn reroute_review(
         &existing.requested_tier,
         existing.branch.as_deref(),
         existing.head_sha.as_deref(),
+        existing.round,
     )?;
     let (review_engine, ocr_status, ocr_model, ocr_effort, ocr_error) = match routing {
         crate::ocr::OcrRoutingDecision::UseOcr {

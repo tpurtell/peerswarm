@@ -1004,6 +1004,33 @@ pub fn evaluate_ocr_routing(
     branch: Option<&str>,
     head_sha: Option<&str>,
 ) -> Result<OcrRoutingDecision> {
+    evaluate_ocr_routing_for_round(
+        ws,
+        conn,
+        kind,
+        engine_pref,
+        reviewer_peer,
+        requested_tier,
+        branch,
+        head_sha,
+        1,
+    )
+}
+
+/// Round-aware OCR routing decision: on `round >= 2` for non-`premium` tiers, selects the
+/// vendor/peer's optional `followup` route when configured.
+#[allow(clippy::too_many_arguments)]
+pub fn evaluate_ocr_routing_for_round(
+    ws: &Workspace,
+    conn: &Connection,
+    kind: &str,
+    engine_pref: &str,
+    reviewer_peer: &str,
+    requested_tier: &str,
+    branch: Option<&str>,
+    head_sha: Option<&str>,
+    round: i64,
+) -> Result<OcrRoutingDecision> {
     if kind != "code" || engine_pref == "peer" {
         return Ok(OcrRoutingDecision::UsePeer {
             fallback_reason: None,
@@ -1026,7 +1053,11 @@ pub fn evaluate_ocr_routing(
         .map(|p| p.vendor.clone())
         .unwrap_or_default();
 
-    let Some(route) = ws.config.ocr.route_for_peer(reviewer_peer, &vendor, requested_tier) else {
+    let Some(route) = ws
+        .config
+        .ocr
+        .route_for_peer_round(reviewer_peer, &vendor, requested_tier, round)
+    else {
         if forced_ocr {
             bail!(
                 "no [ocr] model route configured for peer '{}' (vendor='{}', tier='{}')",
@@ -6273,7 +6304,7 @@ pub fn execute_ocr_review_with_wall_timeout(
         match ws
             .config
             .ocr
-            .route_for_peer(&rv.reviewer_peer, &vendor, &rv.requested_tier)
+            .route_for_peer_round(&rv.reviewer_peer, &vendor, &rv.requested_tier, rv.round)
         {
             Some(r) => match resolve_route_api_key(ws, r) {
                 Some(k) => attempts.push(OcrExecutionAttempt {
@@ -11777,5 +11808,119 @@ exit 1
             leftovers.is_empty(),
             "pre-spawn stop must clean up run_dir: {leftovers:?}"
         );
+    }
+
+    #[test]
+    fn followup_route_applies_to_r2_plus_non_premium_only_and_is_included_in_routes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let key_path = tmp.path().join("or.key");
+        fs::write(&key_path, "sk-or-test-followup-key\n").unwrap();
+        let fake_ocr = tmp.path().join("fake-ocr");
+        fs::write(&fake_ocr, "#!/bin/sh\nexit 0\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = fs::metadata(&fake_ocr).unwrap().permissions();
+            perms.set_mode(0o755);
+            fs::set_permissions(&fake_ocr, perms).unwrap();
+        }
+        let toml = format!(
+            r#"
+[project]
+name = "followup-test"
+state_dir = "peerswarm.state"
+master = "agy"
+
+[ocr]
+enabled = true
+binary = "{}"
+api_base = "https://openrouter.ai/api/v1"
+api_key_env = ""
+api_key_file = "{}"
+default_effort = "low"
+
+[ocr.vendors.google]
+fast = {{ model = "google/gemini-4-hydrogen", reasoning_effort = "low", ocr_effort = "low" }}
+standard = {{ model = "google/gemini-4-hydrogen", reasoning_effort = "low", ocr_effort = "low" }}
+premium = {{ model = "google/gemini-4-neon", reasoning_effort = "medium", ocr_effort = "low" }}
+
+[ocr.vendors.anthropic]
+fast = {{ model = "anthropic/claude-sonnet-5.5", reasoning_effort = "medium", ocr_effort = "low", api_base = "https://openrouter.ai/api", protocol = "anthropic" }}
+standard = {{ model = "anthropic/claude-sonnet-5.5", reasoning_effort = "medium", ocr_effort = "low", api_base = "https://openrouter.ai/api", protocol = "anthropic" }}
+followup = {{ model = "anthropic/claude-haiku-5.5", reasoning_effort = "medium", ocr_effort = "low", api_base = "https://openrouter.ai/api", protocol = "anthropic" }}
+premium = {{ model = "anthropic/claude-opus-5.5", reasoning_effort = "medium", ocr_effort = "low", api_base = "https://openrouter.ai/api", protocol = "anthropic" }}
+
+[ocr.vendors.openai]
+fast = {{ model = "openai/gpt-6.2-sol", reasoning_effort = "medium", ocr_effort = "low" }}
+standard = {{ model = "openai/gpt-6.2-sol", reasoning_effort = "medium", ocr_effort = "low" }}
+followup = {{ model = "openai/gpt-6-luna", reasoning_effort = "medium", ocr_effort = "low" }}
+premium = {{ model = "openai/gpt-6.2-sol", reasoning_effort = "high", ocr_effort = "low" }}
+
+[peers.agy]
+cli = "agy"
+vendor = "google"
+model = "gemini-4-neon"
+
+[peers.claude]
+cli = "claude"
+vendor = "anthropic"
+model = "opus"
+
+[peers.codex]
+cli = "codex"
+vendor = "openai"
+model = "gpt-6.2-sol"
+"#,
+            fake_ocr.display(),
+            key_path.display()
+        );
+        fs::write(tmp.path().join("peerswarm.toml"), toml).unwrap();
+        let ws = Workspace::load_from_root(tmp.path().to_path_buf()).unwrap();
+        fs::create_dir_all(&ws.work_dir).unwrap();
+        let conn = db::open_workspace_db(&ws).unwrap();
+        db::set_meta(&conn, META_OCR_HEARTBEAT, &now_iso()).unwrap();
+
+        // routes() must include the followup routes (used for secret redaction).
+        let all_models: Vec<&str> = ws.config.ocr.routes().map(|r| r.model.as_str()).collect();
+        assert!(all_models.contains(&"anthropic/claude-haiku-5.5"));
+        assert!(all_models.contains(&"openai/gpt-6-luna"));
+
+        let pick_model = |peer: &str, tier: &str, round: i64| -> (String, Option<String>) {
+            match evaluate_ocr_routing_for_round(
+                &ws,
+                &conn,
+                "code",
+                "auto",
+                peer,
+                tier,
+                Some("work/test/branch"),
+                Some("deadbeef"),
+                round,
+            )
+            .unwrap()
+            {
+                OcrRoutingDecision::UseOcr { model, reasoning_effort, .. } => (model, reasoning_effort),
+                other => panic!("expected UseOcr for {peer}/{tier}/R{round}, got {other:?}"),
+            }
+        };
+
+        // Anthropic: R1 standard -> sonnet-5.5; R2+ fast/standard -> haiku-5.5; premium stays opus-5.5 across all rounds.
+        assert_eq!(pick_model("claude", "standard", 1), ("anthropic/claude-sonnet-5.5".into(), Some("medium".into())));
+        assert_eq!(pick_model("claude", "standard", 2), ("anthropic/claude-haiku-5.5".into(), Some("medium".into())));
+        assert_eq!(pick_model("claude", "fast", 3), ("anthropic/claude-haiku-5.5".into(), Some("medium".into())));
+        assert_eq!(pick_model("claude", "premium", 1), ("anthropic/claude-opus-5.5".into(), Some("medium".into())));
+        assert_eq!(pick_model("claude", "premium", 2), ("anthropic/claude-opus-5.5".into(), Some("medium".into())));
+
+        // OpenAI: R1 standard -> gpt-6.2-sol (med); R2+ fast/standard -> gpt-6-luna; premium stays gpt-6.2-sol (high).
+        assert_eq!(pick_model("codex", "standard", 1), ("openai/gpt-6.2-sol".into(), Some("medium".into())));
+        assert_eq!(pick_model("codex", "standard", 2), ("openai/gpt-6-luna".into(), Some("medium".into())));
+        assert_eq!(pick_model("codex", "premium", 1), ("openai/gpt-6.2-sol".into(), Some("high".into())));
+        assert_eq!(pick_model("codex", "premium", 2), ("openai/gpt-6.2-sol".into(), Some("high".into())));
+
+        // Google (no followup configured): R1/R2 standard stay gemini-4-hydrogen (low); premium stays gemini-4-neon (med).
+        assert_eq!(pick_model("agy", "standard", 1), ("google/gemini-4-hydrogen".into(), Some("low".into())));
+        assert_eq!(pick_model("agy", "standard", 2), ("google/gemini-4-hydrogen".into(), Some("low".into())));
+        assert_eq!(pick_model("agy", "premium", 1), ("google/gemini-4-neon".into(), Some("medium".into())));
+        assert_eq!(pick_model("agy", "premium", 2), ("google/gemini-4-neon".into(), Some("medium".into())));
     }
 }

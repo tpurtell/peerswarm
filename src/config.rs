@@ -957,6 +957,10 @@ pub struct OcrVendorTiers {
     pub standard: Option<OcrModelRoute>,
     #[serde(default)]
     pub premium: Option<OcrModelRoute>,
+    /// Optional lighter route used on R2+ (`round >= 2`) follow-up reviews for non-`premium` tiers
+    /// (`fast` / `standard`), while `premium` stays on its full route across all rounds.
+    #[serde(default)]
+    pub followup: Option<OcrModelRoute>,
 }
 
 impl OcrVendorTiers {
@@ -966,6 +970,15 @@ impl OcrVendorTiers {
             "premium" => self.premium.as_ref().or(self.standard.as_ref()),
             _ => self.standard.as_ref().or(self.premium.as_ref()).or(self.fast.as_ref()),
         }
+    }
+
+    pub fn route_for_tier_round(&self, tier: &str, round: i64) -> Option<&OcrModelRoute> {
+        if round >= 2 && tier != "premium" {
+            if let Some(ref f) = self.followup {
+                return Some(f);
+            }
+        }
+        self.route_for_tier(tier)
     }
 }
 
@@ -1075,22 +1088,38 @@ impl Default for OcrConfig {
 }
 
 impl OcrConfig {
-    /// Resolve the configured OCR route for a target reviewer peer and tier without swapping vendors.
+    /// Resolve the configured OCR route for a target reviewer peer and tier (R1) without swapping vendors.
     pub fn route_for_peer<'a>(&'a self, peer_id: &str, vendor: &str, tier: &str) -> Option<&'a OcrModelRoute> {
+        self.route_for_peer_round(peer_id, vendor, tier, 1)
+    }
+
+    /// Resolve the configured OCR route for a target reviewer peer, tier, and review round without
+    /// swapping vendors. When `round >= 2` and `tier != "premium"`, prefers an explicit `followup`
+    /// route on the matching peer/vendor config if present.
+    pub fn route_for_peer_round<'a>(
+        &'a self,
+        peer_id: &str,
+        vendor: &str,
+        tier: &str,
+        round: i64,
+    ) -> Option<&'a OcrModelRoute> {
         if let Some(p_tiers) = self.peers.get(peer_id) {
-            if let Some(r) = p_tiers.route_for_tier(tier) {
+            if let Some(r) = p_tiers.route_for_tier_round(tier, round) {
                 return Some(r);
             }
         }
         self.vendors
             .get(vendor)
-            .and_then(|v_tiers| v_tiers.route_for_tier(tier))
+            .and_then(|v_tiers| v_tiers.route_for_tier_round(tier, round))
     }
 
-    /// Every configured route: each vendor's and peer's tiers, and the fallbacks.
+    /// Every configured route: each vendor's and peer's tiers (including `followup`), and the fallbacks.
     pub fn routes(&self) -> impl Iterator<Item = &OcrModelRoute> {
         let tiers = self.vendors.values().chain(self.peers.values());
-        tiers.flat_map(|t| [&t.fast, &t.standard, &t.premium]).flatten().chain(&self.fallbacks)
+        tiers
+            .flat_map(|t| [&t.fast, &t.standard, &t.premium, &t.followup])
+            .flatten()
+            .chain(&self.fallbacks)
     }
 
     pub fn is_configured(&self) -> bool {

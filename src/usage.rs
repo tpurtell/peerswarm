@@ -219,16 +219,26 @@ pub fn pricing_for_model(
         ModelPricing { input_per_mtok: 4.0, cache_read_per_mtok: 0.20, cache_write_per_mtok: 5.0, output_per_mtok: 20.0 }
     } else if m.contains("sonnet") {
         ModelPricing { input_per_mtok: 2.0, cache_read_per_mtok: 0.10, cache_write_per_mtok: 2.5, output_per_mtok: 10.0 }
+    } else if m.contains("haiku-5") || m.contains("haiku-latest") {
+        ModelPricing { input_per_mtok: 0.10, cache_read_per_mtok: 0.01, cache_write_per_mtok: 0.125, output_per_mtok: 0.50 }
     } else if m.contains("haiku") {
         ModelPricing { input_per_mtok: 1.0, cache_read_per_mtok: 0.10, cache_write_per_mtok: 1.25, output_per_mtok: 5.0 }
     } else if m.contains("astra") {
         ModelPricing { input_per_mtok: 8.0, cache_read_per_mtok: 0.40, cache_write_per_mtok: 8.0, output_per_mtok: 40.0 }
+    } else if m.contains("luna") {
+        ModelPricing { input_per_mtok: 0.10, cache_read_per_mtok: 0.01, cache_write_per_mtok: 0.125, output_per_mtok: 0.50 }
+    } else if m.contains("terra") {
+        ModelPricing { input_per_mtok: 1.0, cache_read_per_mtok: 0.05, cache_write_per_mtok: 1.25, output_per_mtok: 5.0 }
     } else if m.contains("sol") {
         ModelPricing { input_per_mtok: 2.0, cache_read_per_mtok: 0.10, cache_write_per_mtok: 2.0, output_per_mtok: 10.0 }
     } else if m.contains("hydrogen") {
         ModelPricing { input_per_mtok: 1.5, cache_read_per_mtok: 0.075, cache_write_per_mtok: 1.5, output_per_mtok: 7.5 }
     } else if m.contains("neon") {
         ModelPricing { input_per_mtok: 3.0, cache_read_per_mtok: 0.15, cache_write_per_mtok: 3.0, output_per_mtok: 15.0 }
+    } else if m.contains("inkling-2-mini") {
+        ModelPricing { input_per_mtok: 0.06, cache_read_per_mtok: 0.012, cache_write_per_mtok: 0.0, output_per_mtok: 0.24 }
+    } else if m.contains("inkling-2-small") {
+        ModelPricing { input_per_mtok: 0.15, cache_read_per_mtok: 0.03, cache_write_per_mtok: 0.0, output_per_mtok: 0.50 }
     } else if m.contains("deepseek") {
         ModelPricing { input_per_mtok: 0.28, cache_read_per_mtok: 0.028, cache_write_per_mtok: 0.28, output_per_mtok: 0.42 }
     } else if m.contains("navie") || m.contains("naive") {
@@ -12423,6 +12433,18 @@ esc to cancel           Gemini 4 Neon · high · 1 subagent(s) · AI Credits: 12
         let hydro = token_cost_usd("agy", "gemini-4-hydrogen-tiered-xhigh", None, 1_000_000, 10_000_000, 0, 1_000_000);
         assert!((neon - 19.5).abs() < 1e-6);
         assert!((hydro - 9.75).abs() < 1e-6);
+
+        // Haiku 5.5 & GPT-6 Luna ($0.10/$0.01/$0.125/$0.50) vs Haiku 4.5 ($1/$0.10/$1.25/$5) vs Terra ($1/$0.05/$1.25/$5)
+        let haiku55 = token_cost_usd("claude", "anthropic/claude-haiku-5.5", None, 1_000_000, 10_000_000, 1_000_000, 1_000_000);
+        assert!((haiku55 - 0.825).abs() < 1e-6); // 0.10 + 0.10 + 0.125 + 0.50
+        let haiku45 = token_cost_usd("claude", "anthropic/claude-haiku-4.5", None, 1_000_000, 10_000_000, 1_000_000, 1_000_000);
+        assert!((haiku45 - 8.25).abs() < 1e-6);
+        let luna = token_cost_usd("codex", "openai/gpt-6-luna", None, 1_000_000, 10_000_000, 1_000_000, 1_000_000);
+        assert!((luna - 0.825).abs() < 1e-6);
+        let terra = token_cost_usd("codex", "openai/gpt-6.1-terra", None, 1_000_000, 10_000_000, 0, 1_000_000);
+        assert!((terra - 6.5).abs() < 1e-6); // 1.0 + 0.5 + 5.0
+        let inkling = token_cost_usd("ocr", "thinkingmachines/inkling-2-small", None, 1_000_000, 10_000_000, 0, 1_000_000);
+        assert!((inkling - 0.95).abs() < 1e-6); // 0.15 + 0.30 + 0.50
     }
 
     #[test]
