@@ -6647,7 +6647,16 @@ pub(crate) fn peer_has_background_work(conn: &Connection, peer_id: &str, screen:
     static BACKGROUND_RE: OnceLock<Regex> = OnceLock::new();
     let marker = BACKGROUND_RE.get_or_init(|| Regex::new(r"(?i)\b[1-9]\d*[ \t]+(?:background[ \t]+(?:tasks?|agents?)|subagents?(?:\(s\))?|(?:local[ \t]+)?agents?|shells?|monitors?)\b").unwrap());
     // Blank rows do not count: a tall window can have many below the footer.
-    Ok(active > 0 || screen.lines().rev().filter(|l| !l.trim().is_empty()).take(12).any(|l| marker.is_match(l)))
+    Ok(active > 0 || screen.lines().rev().filter(|l| !l.trim().is_empty()).take(12).any(|l| {
+        // Claude's `· ← 1 agent` footer pill is its cross-session FleetNudgeStore switcher
+        // hint (not an in-session background subagent, which renders `N background tasks`,
+        // `N local agents`, `N shells`, or `↓ to manage` + `● main` helper rows).
+        if l.contains("bypass permissions on") || l.contains("accept edits on") || l.contains("plan mode on") {
+            marker.is_match(&l.replace("· ← 1 agent", ""))
+        } else {
+            marker.is_match(l)
+        }
+    }))
 }
 
 pub(crate) fn screen_has_empty_prompt(cli: &str, screen: &str) -> bool {
@@ -6686,7 +6695,19 @@ pub(crate) fn idle_footer_proven(cli: &str, screen: &str) -> bool {
     let Some(prompt) = lines.iter().rposition(|l| cli_prompt_line(cli, l)) else { return false; };
     let footer: Vec<&str> = lines[prompt + 1..].iter().map(|l| l.trim())
         .filter(|l| !l.chars().all(|c| matches!(c, '─' | '━' | '┄' | '╌' | ' '))).collect();
-    if footer.is_empty() || footer.iter().any(|l| l.ends_with('…') || l.ends_with('·')) && cli != "codex" {
+    // Claude's optional custom statusLine prints `user@host:/cwd` above the
+    // permissions bar and truncates long worktree paths at 80 cols with `…`.
+    // Allow `…` only on that standalone absolute-path CWD line, never on the
+    // permissions/status footer itself.
+    let is_claude_cwd = |l: &str| {
+        !l.contains(char::is_whitespace) && !l.contains('·') && l.contains('@') && l.contains(":/")
+    };
+    let checked_footer = if cli == "claude" && footer.len() >= 2 && is_claude_cwd(footer[0]) {
+        &footer[1..]
+    } else {
+        &footer[..]
+    };
+    if footer.is_empty() || checked_footer.iter().any(|l| l.ends_with('…') || l.ends_with('·')) && cli != "codex" {
         return false;
     }
     let footer = if cli == "codex" {
@@ -6712,6 +6733,7 @@ pub(crate) fn idle_footer_proven(cli: &str, screen: &str) -> bool {
                 .iter().any(|m| mode == *m || mode == format!("{m} (shift+tab to cycle)"));
             known && pieces[1..].iter().all(|piece| {
                 *piece == "shift+tab to cycle" || *piece == "? for shortcuts"
+                    || *piece == "← 1 agent" || *piece == "← for agents"
                     || piece.strip_prefix('⧉').is_some_and(|n| n.trim().parse::<u32>().is_ok())
             })
         }
@@ -6907,9 +6929,11 @@ fn without_known_background_text(cli: &str, screen: &str) -> Option<String> {
             }
         }
         out.push(if cli == "claude" && line.contains("bypass permissions on") {
-            // Claude's permissions footer also counts its background work.
+            // Claude's permissions footer also counts its background work and
+            // shows the idle fleet-switcher badge (`← 1 agent` / `← for agents`),
+            // which may change independently of this session during the stability check.
             static COUNT: OnceLock<Regex> = OnceLock::new();
-            let count = COUNT.get_or_init(|| Regex::new(r"^[1-9]\d* (?:shells?|local agents?)$").unwrap());
+            let count = COUNT.get_or_init(|| Regex::new(r"^(?:[1-9]\d* (?:shells?|local agents?)|← 1 agent|← for agents)$").unwrap());
             line.split('·').map(str::trim).filter(|piece| !count.is_match(piece)).collect::<Vec<_>>().join(" · ")
         } else {
             line.to_string()
@@ -8814,6 +8838,51 @@ esc to cancel                            Gemini 4 Neon · high · AI Credits: 88
             !no_work_to_interrupt_proven(&conn_sw, "claude", "claude", claude_no_panes_idle).unwrap(),
             "relaunch/switch strict check must still refuse active helper rows without `⧉ N`"
         );
+
+        // Real live 80x50 idle Claude 2.1.336 screen with long worktree CWD truncated with `…`
+        // AND idle fleet-switcher badge `· ← 1 agent` (with zero running subagents/helper rows):
+        let claude_trunc_cwd_idle = "\
+● Duel #11 is now in sparkinfer.
+
+✻ Sautéed for 8s · done 9:01 PM
+
+─────────────────────────────────────────────────────────────── cuteafd-claude ─
+❯\u{a0}
+────────────────────────────────────────────────────────────────────────────────
+  tj@raptor:/home/tj/Developer/cuteafd/peerswarm.state/peers/claude/tasks/qwe…
+  ⏵⏵ bypass permissions on (shift+tab to cycle) · ← 1 agent
+";
+        assert!(
+            usage_read_screen("claude", claude_trunc_cwd_idle).is_some(),
+            "idle Claude with truncated absolute CWD line and `← 1 agent` must be accepted for usage reads"
+        );
+        assert!(
+            no_work_to_interrupt_proven(&conn_sw, "claude", "claude", claude_trunc_cwd_idle).unwrap(),
+            "idle Claude with truncated absolute CWD line and `← 1 agent` and no subagents must be switch-safe"
+        );
+        // Changing fleet badge between `← 1 agent` and absent must not trip stability comparison:
+        assert_eq!(
+            usage_read_screen("claude", claude_trunc_cwd_idle),
+            usage_read_screen("claude", &claude_trunc_cwd_idle.replace(" · ← 1 agent", "")),
+        );
+        // Truncated CWD with helper rows also passes usage read (while switch still refuses):
+        let claude_trunc_cwd_helpers = claude_no_panes_idle.replace(
+            "tj@raptor:/home/tj/Developer/cuteafd/peerswarm.state/peers/claude/main",
+            "tj@raptor:/home/tj/Developer/cuteafd/peerswarm.state/peers/claude/tasks/qwe…",
+        );
+        assert!(usage_read_screen("claude", &claude_trunc_cwd_helpers).is_some());
+        assert!(!no_work_to_interrupt_proven(&conn_sw, "claude", "claude", &claude_trunc_cwd_helpers).unwrap());
+        // Negative cases must STILL fail closed:
+        for (why, bad) in [
+            ("truncated permissions line", claude_trunc_cwd_idle.replace("· ← 1 agent", "· ← 1 ag…")),
+            ("truncated bypass mode", claude_trunc_cwd_idle.replace("bypass permissions on (shift+tab to cycle) · ← 1 agent", "bypass permi…")),
+            ("esc to interrupt", claude_trunc_cwd_idle.replace("← 1 agent", "esc to interrupt")),
+            ("tilde cwd truncated", claude_trunc_cwd_idle.replace(":/home/tj/", ":~/")),
+            ("cwd line with middle dot", claude_trunc_cwd_idle.replace("tasks/qwe…", "tasks/qwe · extra…")),
+        ] {
+            assert!(usage_read_screen("claude", &bad).is_none(), "must refuse {why}:\n{bad}");
+            assert!(!idle_footer_proven("claude", &bad), "idle_footer_proven must refuse {why}:\n{bad}");
+        }
     }
 
     #[test]
