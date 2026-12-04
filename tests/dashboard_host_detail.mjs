@@ -79,12 +79,12 @@ const tabs = (c) => [...c.html.hostSegbar.matchAll(/<button class="segbtn" role=
 const buttons = (h, act) => [...h.matchAll(new RegExp(`<button[^>]*data-act="${act}"[^>]*>`, 'g'))].map(m => m[0]);
 const posts = (c) => c.sent.filter(x => x.method === 'POST');
 const T1 = new Date(Date.now() - 60e3).toISOString();   // a preview made a minute ago
-const PLAN = (over = {}) => ({ state: 'ready', job_id: 40, kinds: ['worktrees', 'task-caches', 'builds', 'tmp', 'kache'], plan: { host: 'raptor', generated_at: T1, older_than_days: 14, categories: {
+const PLAN = (over = {}) => ({ state: 'ready', job_id: 40, kinds: ['worktrees', 'task-caches', 'builds', 'tmp', 'kache'], plan: { host: 'raptor', generated_at: T1, older_than_days: 3, categories: {
   worktrees: [
     { path: '/home/tj/Developer/cuteafd/peerswarm.state/peers/agy/tasks/ergo', bytes: 22 * GIB, age: 6 * 86400 + 5, owner: 'agy/ergo', live: false, live_reasons: [] },
     { path: '/home/tj/Developer/cuteafd/peerswarm.state/peers/claude/tasks/<img src=x onerror=1>', bytes: GIB, age: 86400, owner: 'claude/host', live: true, live_reasons: ['changed in the last 24 h', 'active item #214'] },
   ],
-  kache: [{ path: '/s/peerswarm.state/caches/kache/x86_64', bytes: 138 * GIB, age: 14 * 86400, owner: null, live: false, live_reasons: [] }],
+  kache: [{ path: '/s/peerswarm.state/caches/kache/x86_64', bytes: 138 * GIB, age: 3 * 86400, owner: null, live: false, live_reasons: [] }],
 } }, ...over });
 
 // ---- 1. The Hosts page: one tile per host, a few numbers each, and it opens the host ----
@@ -219,19 +219,25 @@ const PLAN = (over = {}) => ({ state: 'ready', job_id: 40, kinds: ['worktrees', 
   assert.match(b, /data-act="host-plan" >Preview<\/button>.*A preview removes nothing\./s);
   assert.equal(buttons(b, 'host-ask').length + buttons(b, 'host-apply').length, 0, 'nothing can be removed before a preview');
   assert.match(b, /Recent removals.*Nothing has been removed on this host yet\./s);
-  // Choose two kinds and 14 days, then Preview.
+  // Choose two kinds and 3 days, then Preview.
+  assert.deepEqual(buttons(b, 'host-days').map(x => Number(x.match(/data-days="(\d+)"/)[1])), [1, 3, 7]);
+  assert.match(b, /data-days="1"[^>]*>1 day<\/button>/);
+  assert.equal(c.app.hostState('raptor').days, 7, 'default is longest offered age');
+  c.app.ACT['host-days']({ days: '30' });
+  assert.equal(c.app.hostState('raptor').days, 7, 'obsolete option cannot be selected');
+  c.app.ACT['host-days']({ days: '3' });
   for (const k of ['task-caches', 'builds', 'tmp']) c.app.ACT['host-kind']({ kind: k });
   assert.match(c.html.hostBody, /aria-pressed="true" data-act="host-kind" data-kind="worktrees".*aria-pressed="false" data-act="host-kind" data-kind="builds".*aria-pressed="true" data-act="host-kind" data-kind="kache"/s);
   c.server.get['raptor/gc/plan'] = { host: 'raptor', state: 'running', job_id: 40, plan: null };
   c.server.post = () => ({ status: 200, body: { job_id: 40 } });
   c.app.ACT['host-plan'](); await settle();
-  assert.equal(posts(c).at(-1).url, '/api/host/raptor/gc/plan'); assert.deepEqual(posts(c).at(-1).body, { kinds: ['worktrees', 'kache'], older_than_days: 14 });
+  assert.equal(posts(c).at(-1).url, '/api/host/raptor/gc/plan'); assert.deepEqual(posts(c).at(-1).body, { kinds: ['worktrees', 'kache'], older_than_days: 3 });
   assert.match(c.html.hostBody, /Checking what is in use on raptor… <chip job 40\/>/);
   assert.match(c.html.hostBody, /data-act="host-kind" data-kind="worktrees" disabled.*data-act="host-plan" disabled/s, 'the choices wait while the preview is worked out');
   c.server.get['raptor/gc/plan'] = PLAN();
   c.timers.at(-1).fn(); await settle();
   b = c.html.hostBody;
-  assert.match(b, /2 paths · 160 GiB can be removed.*<pill >1 kept, in use<\/pill>.*Previewed \S+ ago for paths untouched for 14 days or more/s);
+  assert.match(b, /2 paths · 160 GiB can be removed.*<pill >1 kept, in use<\/pill>.*Previewed \S+ ago for paths untouched for 3 days or more/s);
   assert.match(b, /Stale worktrees<span class="ct">1<\/span>.*22 GiB.*peers\/agy\/tasks\/ergo.*6 d old.*agy\/ergo.*Old kache entries.*caches\/kache\/x86_64.*138 GiB/s);
   assert.match(b, /Kept because in use<span class="ct">1<\/span>.*In use: changed in the last 24 h; active item #214/s);
   assert.ok(!b.includes('<img src=x') && b.includes('&lt;img src=x onerror=1&gt;'), 'paths are shown as text');
@@ -245,11 +251,11 @@ const PLAN = (over = {}) => ({ state: 'ready', job_id: 40, kinds: ['worktrees', 
   assert.match(c.html.hostBody, /Remove 2 paths \(160 GiB\) on raptor\?.*Only the paths listed above can be removed.*checked again just before it goes.*archived first.*data-act="host-apply" >Remove on raptor<\/button>.*data-act="host-unask">Cancel/s);
   c.app.ACT['host-unask'](); assert.equal(buttons(c.html.hostBody, 'host-apply').length, 0);
   // Changing a choice after the preview: no Remove until a new preview.
-  c.app.ACT['host-days']({ days: '30' });
+  c.app.ACT['host-days']({ days: '1' });
   assert.equal(buttons(c.html.hostBody, 'host-ask').length, 0); assert.match(c.html.hostBody, /Preview again to see what would be removed now/);
   c.app.hostState('raptor').confirm = true; c.app.ACT['host-apply'](); await settle();
   assert.equal(posts(c).length, n, 'a preview for other choices is never removed');
-  c.app.ACT['host-days']({ days: '14' });
+  c.app.ACT['host-days']({ days: '3' });
   c.app.ACT['host-ask']();
   c.server.get['raptor/gc/apply'] = { host: 'raptor', state: 'running', job_id: 41, request_id: 'r', result: null };
   c.server.post = () => ({ status: 200, body: { job_id: 41 } });
@@ -258,7 +264,7 @@ const PLAN = (over = {}) => ({ state: 'ready', job_id: 40, kinds: ['worktrees', 
   const ap = posts(c).at(-1);
   assert.equal(ap.url, '/api/host/raptor/gc/apply'); assert.deepEqual(Object.keys(ap.body).sort(), ['kinds', 'older_than_days', 'previewed_at', 'request_id']);
   assert.equal(ap.body.previewed_at, T1, 'the cleanup names the preview on screen, so the server removes only what that preview listed');
-  assert.deepEqual([ap.body.kinds, ap.body.older_than_days], [['worktrees', 'kache'], 14]); assert.match(ap.body.request_id, /^[a-z0-9]{12}$/);
+  assert.deepEqual([ap.body.kinds, ap.body.older_than_days], [['worktrees', 'kache'], 3]); assert.match(ap.body.request_id, /^[a-z0-9]{12}$/);
   assert.ok(!('force' in ap.body) && !/force/.test(c.html.hostBody), 'the page never forces a removal');
   b = c.html.hostBody;
   assert.match(b, /Cleanup running.*<pill info>running<\/pill><chip job 41\/>.*You can leave this page; the job keeps running\./s);
@@ -281,27 +287,42 @@ const PLAN = (over = {}) => ({ state: 'ready', job_id: 40, kinds: ['worktrees', 
   assert.equal(c.app.hostState('raptor').rid, null);
 }
 
-// ---- 6. Clean up: a saved preview, failures, and another host ----
+// A pre-update saved preview with a retired age cannot become an applicable plan.
 {
   const c = makeApp();
   c.server.get['raptor/gc/plan'] = PLAN({ plan: { ...PLAN().plan, older_than_days: 30 } });
+  c.server.get['raptor/gc/apply'] = { host: 'raptor', state: 'never' };
+  c.server.get['raptor/gc/audit'] = { host: 'raptor', rows: [] };
+  c.app.openHost('raptor', 'clean'); await settle();
+  assert.equal(c.app.hostState('raptor').days, 7);
+  assert.match(c.html.hostBody, /Preview again to see what would be removed now/);
+  assert.equal(buttons(c.html.hostBody, 'host-ask').length + buttons(c.html.hostBody, 'host-apply').length, 0);
+  c.app.hostState('raptor').confirm = true;
+  c.app.ACT['host-apply'](); await settle();
+  assert.equal(posts(c).length, 0);
+}
+
+// ---- 6. Clean up: a saved preview, failures, and another host ----
+{
+  const c = makeApp();
+  c.server.get['raptor/gc/plan'] = PLAN({ plan: { ...PLAN().plan, older_than_days: 1 } });
   c.server.get['raptor/gc/apply'] = { host: 'raptor', state: 'never' }; c.server.get['raptor/gc/audit'] = { host: 'raptor', rows: [] };
   c.app.openHost('raptor', 'clean'); await settle();
-  assert.deepEqual([Array.from(c.app.hostState('raptor').kinds), c.app.hostState('raptor').days], [['worktrees', 'kache'], 30], 'a preview made earlier opens with its own choices');
-  assert.match(c.html.hostBody, /data-act="host-plan" >Preview again.*2 paths · 160 GiB can be removed/s);
+  assert.deepEqual([Array.from(c.app.hostState('raptor').kinds), c.app.hostState('raptor').days], [['worktrees', 'kache'], 1], 'a preview made earlier opens with its own choices');
+  assert.match(c.html.hostBody, /data-act="host-plan" >Preview again.*2 paths · 160 GiB can be removed.*untouched for 1 day or more/s);
   // Nothing removable: no Remove button.
-  c.app.hostState('raptor').plan = PLAN({ plan: { ...PLAN().plan, older_than_days: 30, categories: { worktrees: [PLAN().plan.categories.worktrees[1]], kache: [] } } }); c.app.renderHost();
+  c.app.hostState('raptor').plan = PLAN({ plan: { ...PLAN().plan, older_than_days: 1, categories: { worktrees: [PLAN().plan.categories.worktrees[1]], kache: [] } } }); c.app.renderHost();
   assert.match(c.html.hostBody, /Nothing to remove/); assert.equal(buttons(c.html.hostBody, 'host-ask').length, 0);
   // A preview more than 15 minutes old (or with no readable time) cannot be removed: preview again.
   for (const when of [new Date(Date.now() - 16 * 60e3).toISOString(), 'not a time', undefined]) {
-    const st = c.app.hostState('raptor'); st.plan = PLAN({ plan: { ...PLAN().plan, older_than_days: 30, generated_at: when } }); st.confirm = true; c.app.renderHost();
+    const st = c.app.hostState('raptor'); st.plan = PLAN({ plan: { ...PLAN().plan, older_than_days: 1, generated_at: when } }); st.confirm = true; c.app.renderHost();
     assert.equal(buttons(c.html.hostBody, 'host-ask').length + buttons(c.html.hostBody, 'host-apply').length, 0, String(when));
     assert.match(c.html.hostBody, /The last preview is more than 15 minutes old\. Preview again/);
     const n = posts(c).length; c.app.ACT['host-apply'](); await settle(); assert.equal(posts(c).length, n, 'and nothing is sent');
     st.confirm = false;
   }
   // The server refuses a cleanup whose preview changed: its words are shown, and nothing is claimed.
-  { const st = c.app.hostState('raptor'); st.plan = PLAN({ plan: { ...PLAN().plan, older_than_days: 30 } }); st.confirm = true;
+  { const st = c.app.hostState('raptor'); st.plan = PLAN({ plan: { ...PLAN().plan, older_than_days: 1 } }); st.confirm = true;
     c.server.post = () => ({ status: 409, body: { error: 'The preview has changed since this page showed it. Look at the new preview, then remove.', code: 'preview_changed' } });
     c.app.ACT['host-apply'](); await settle();
     assert.match(c.html.hostBody, /The preview has changed since this page showed it/); assert.doesNotMatch(c.html.hostBody, /Cleanup running/); }

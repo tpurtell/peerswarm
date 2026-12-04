@@ -3908,10 +3908,10 @@ function renderHw() {
 // preview listed (gc --apply --from-plan), from a preview no more than 15 minutes old.
 const HOST_TABS = [['now', 'Now'], ['storage', 'Storage'], ['clean', 'Clean up'], ['jobs', 'Jobs']];
 const HOST_KINDS = [['worktrees', 'Stale worktrees'], ['task-caches', 'Task cache folders'], ['builds', 'Stale builds'], ['tmp', 'Old scratch'], ['kache', 'Old kache entries']];
-const HOST_DAYS = [7, 14, 30];
+const HOST_DAYS = [1, 3, 7];
 let HOST_OPEN = null, HOST_TAB = 'now', HOST_TIMER = null;
 const HOSTD = {};   // what the server said about each host, and what is chosen on its Clean up tab
-function hostState(h) { return HOSTD[h] ||= { storage: null, plan: null, apply: null, audit: null, kinds: HOST_KINDS.map(k => k[0]), days: 14, confirm: false, busy: '', err: '', stale: false, rid: null }; }
+function hostState(h) { return HOSTD[h] ||= { storage: null, plan: null, apply: null, audit: null, kinds: HOST_KINDS.map(k => k[0]), days: 7, confirm: false, busy: '', err: '', stale: false, rid: null }; }
 function hostSize(b) { b = Number(b) || 0; const u = ['B', 'KiB', 'MiB', 'GiB', 'TiB']; let i = 0; while (b >= 1024 && i < 4) { b /= 1024; i++; } return (i === 0 || b >= 10 ? Math.round(b) : b.toFixed(1)) + ' ' + u[i]; }
 function hostIsLocal(h) { const n = String(SNAP?.hostname || ''); return !!h && (h === n || h === n.split('.')[0]); }
 function hostTele(h) { return (SNAP?.host_telemetry || []).find(x => x.host === h) || null; }
@@ -4064,7 +4064,7 @@ function hostClean(h) {
   else if (v.plan) {
     const n = v.removable.length;
     plan = `<div class="hrow"><div class="meta"><b class="num" style="font-size:16px;color:var(--tx)">${n ? `${n} path${n === 1 ? '' : 's'} · ${esc(hostSize(v.bytes))} can be removed` : 'Nothing to remove'}</b>${v.kept.length ? pill('', `${v.kept.length} kept, in use`) : ''}</div>
-        <div class="t3">Previewed ${esc(agoWords(v.plan.generated_at))} for paths untouched for ${v.days} days or more.</div></div>
+        <div class="t3">Previewed ${esc(agoWords(v.plan.generated_at))} for paths untouched for ${v.days} day${v.days === 1 ? '' : 's'} or more.</div></div>
       ${group(v.removable)}${v.kept.length ? `<div class="subh">Kept because in use<span class="ct">${v.kept.length}</span></div>${v.kept.slice(0, 8).map(cand).join('')}${v.kept.length > 8 ? `<div class="hrow t3">and ${v.kept.length - 8} more</div>` : ''}` : ''}
       ${!n || applying ? '' : s.confirm ? `<div class="hrow hconfirm"><b>Remove ${n} path${n === 1 ? '' : 's'} (${esc(hostSize(v.bytes))}) on ${esc(h)}?</b>
           <div class="t2">Only the paths listed above can be removed. Each is checked again just before it goes, and anything in use is kept. Worktrees with unpushed work are archived first. Every removal is recorded below.</div>
@@ -4085,7 +4085,7 @@ function hostClean(h) {
       || `<div class="empty">${s.audit && s.audit.state === 'error' ? esc(s.audit.error) : 'Nothing has been removed on this host yet.'}</div>`}</div></div>`;
   return `<div class="card"><div class="card-b hpad">
       <div class="chips" role="group" aria-label="What to clean up">${HOST_KINDS.map(([k, label]) => `<button class="chip" aria-pressed="${s.kinds.includes(k)}" data-act="host-kind" data-kind="${k}" ${busy ? 'disabled' : ''}>${esc(label)}</button>`).join('')}</div>
-      <div class="chips" role="group" aria-label="Untouched for at least"><span class="t2" style="align-self:center">Untouched for</span>${HOST_DAYS.map(n => `<button class="chip" aria-pressed="${s.days === n}" data-act="host-days" data-days="${n}" ${busy ? 'disabled' : ''}>${n} days</button>`).join('')}</div>
+      <div class="chips" role="group" aria-label="Untouched for at least"><span class="t2" style="align-self:center">Untouched for</span>${HOST_DAYS.map(n => `<button class="chip" aria-pressed="${s.days === n}" data-act="host-days" data-days="${n}" ${busy ? 'disabled' : ''}>${n} day${n === 1 ? '' : 's'}</button>`).join('')}</div>
       <div class="acts"><button class="btn primary" data-act="host-plan" ${busy || !s.kinds.length ? 'disabled' : ''}>${v.plan && v.current ? 'Preview again' : 'Preview'}</button><span class="t3" style="align-self:center">A preview removes nothing.</span></div>
       ${s.err ? `<div class="t2" style="color:var(--crit)">${esc(s.err)}</div>` : ''}</div>
     ${plan ? `<div class="list hlist">${plan}</div>` : ''}</div>${last}${audit}`;
