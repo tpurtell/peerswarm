@@ -987,6 +987,7 @@ mod tests {
         use std::net::TcpListener;
 
         fn read_http_request(stream: &mut std::net::TcpStream) -> Option<String> {
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
             let mut data = Vec::new();
             let mut buf = [0u8; 4096];
             loop {

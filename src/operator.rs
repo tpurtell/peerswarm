@@ -130,6 +130,25 @@ pub fn has_pending_before_exit() -> bool {
     !pending_gh().is_empty()
 }
 
+fn log_unfinished_gh(unfinished: Vec<PendingGhComment>) {
+    for p in unfinished {
+        if p.not_started {
+            log_gh_not_started(&p);
+        } else {
+            append_swarm_log(
+                &p.ws,
+                "WARN",
+                "gh-ask",
+                &format!(
+                    "gh issue comment #{} still running; stopped waiting before exit (not retried)",
+                    p.issue_num
+                ),
+            );
+        }
+        remove_pending_gh(p.id);
+    }
+}
+
 /// Call once, just before a CLI command exits, after work is saved and output is printed.
 /// Waits only while this process has background `gh issue comment` posts in flight, and never
 /// longer than `limit`. Never retries on timeout (so a comment is never posted twice).
@@ -153,26 +172,12 @@ pub fn wait_before_exit(limit: Duration) {
     });
     let unfinished = take_pending_gh_to_log(|_| true);
     if !unfinished.is_empty() {
-        let logger = std::thread::Builder::new().spawn(move || {
-            for p in unfinished {
-                if p.not_started {
-                    log_gh_not_started(&p);
-                } else {
-                    append_swarm_log(
-                        &p.ws,
-                        "WARN",
-                        "gh-ask",
-                        &format!(
-                            "gh issue comment #{} still running; stopped waiting before exit (not retried)",
-                            p.issue_num
-                        ),
-                    );
-                }
-                remove_pending_gh(p.id);
-            }
-        });
-        if logger.is_err() {
-            return;
+        let fallback = unfinished.clone();
+        if std::thread::Builder::new()
+            .spawn(move || log_unfinished_gh(unfinished))
+            .is_err()
+        {
+            log_unfinished_gh(fallback);
         }
     }
     wait_until(limit, |_| false);

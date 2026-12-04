@@ -916,6 +916,7 @@ impl FakeGithubEnv {
             for mut stream in listener.incoming().flatten() {
                 let (hits_c, shutdown_c) = (Arc::clone(&hits_srv), Arc::clone(&shutdown_srv));
                 thread::spawn(move || {
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
                     let (mut data, mut buf) = (Vec::new(), [0u8; 4096]);
                     let (head, body) = loop {
                         let Ok(n) = stream.read(&mut buf) else { return };
