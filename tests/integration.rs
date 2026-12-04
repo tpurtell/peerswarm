@@ -35415,3 +35415,60 @@ fn test_host_detail_endpoints_need_sign_in_and_refuse_other_hosts() {
     stop.store(true, Ordering::Relaxed);
     let _ = handle.join();
 }
+
+
+#[test]
+fn test_durable_job_runner_uses_validated_stable_executable_without_dispatching() {
+    use std::os::unix::fs::PermissionsExt;
+    let bin = bin_path();
+    let (_tmp, root) = setup_temp_repo();
+    let ws = Workspace::discover(Some(&root)).unwrap();
+    state::init_workspace(&ws, true).unwrap();
+    let conn = open_workspace_db(&ws).unwrap();
+    let mock = root.join("mock-systemd");
+    std::fs::create_dir(&mock).unwrap();
+    let write_exe = |path: &Path, contents: &str| {
+        std::fs::write(path, contents).unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    };
+    write_exe(&mock.join("systemctl"), "#!/bin/sh\ncase \"$2\" in is-system-running) echo running;; show) echo 0;; *) exit 1;; esac\n");
+    write_exe(&mock.join("systemd-run"), "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"$MOCK_LAUNCH_ARGS\"\n");
+    // Never allow a real fallback process if the fixture's systemctl is wrong.
+    write_exe(&mock.join("setsid"), "#!/bin/sh\nexit 99\n");
+    let executable = root.join("peer's warm");
+    write_exe(&executable, "#!/bin/sh\nexit 99\n");
+    let not_executable = root.join("not-executable");
+    std::fs::write(&not_executable, "not a program").unwrap();
+    std::fs::set_permissions(&not_executable, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let capture = root.join("mock-launch-args");
+    let run = |override_path: &str| {
+        Command::new(&bin).current_dir(&root)
+            .env("PATH", format!("{}:/usr/bin:/bin", mock.display()))
+            .env("PEERSWARM_BIN", override_path)
+            .env("MOCK_LAUNCH_ARGS", &capture)
+            .args(["--root", root.to_str().unwrap(), "job", "run", "--name", "stable-exe-fixture",
+                "--peer", "agy", "--workdir", root.to_str().unwrap(), "--locks", "build",
+                "--", "false"])
+            .output().unwrap()
+    };
+    for invalid in ["./missing", "./not-executable"] {
+        let out = run(invalid);
+        assert!(!out.status.success());
+        assert!(String::from_utf8_lossy(&out.stderr).contains("PeerSwarm executable"));
+        assert!(!capture.exists(), "must refuse before dispatch");
+        let count: i64 = conn.query_row("SELECT COUNT(*) FROM jobs", [], |r| r.get(0)).unwrap();
+        assert_eq!(count, 0, "must refuse before registration");
+    }
+    let out = run("./peer's warm");
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let argv = std::fs::read_to_string(capture).unwrap();
+    let script_path = PathBuf::from(argv.lines().last().unwrap());
+    let script = std::fs::read_to_string(script_path).unwrap();
+    let stable = tmux::shell_quote(root.join("./peer's warm").to_str().unwrap());
+    assert!(script.contains(&format!("{stable} --root")));
+    assert!(script.lines().any(|l| l.starts_with(&stable) && l.contains("resource exec --locks build")));
+    assert_eq!(script.lines().filter(|l| l.contains("job _finish")).count(), 3);
+    assert!(script.lines().filter(|l| l.contains("job _finish")).all(|l| l.trim_start().starts_with(&stable)));
+    assert!(!script.contains(" (deleted)"));
+    assert!(Command::new("bash").args(["-n", argv.lines().last().unwrap()]).status().unwrap().success());
+}
