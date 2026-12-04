@@ -41,6 +41,14 @@ const WORKER_HEARTBEAT_STALE_SECS: i64 = 35;
 /// 8,000-char ceiling, matching `c359292`).
 pub const MAX_OCR_BACKGROUND_CHARS: usize = 7_500;
 
+/// Minimum single-line byte length in an untouched text blob to mark `-diff` in a per-run
+/// `ocr.gitattributes` file so `ocr`'s `code_search` (`git grep -I`) skips giant single-line blobs.
+const OCR_LONG_LINE_THRESHOLD_BYTES: usize = 16 * 1024;
+/// Prefix window checked for NUL bytes to match Git's binary-sniffing heuristic (`git grep -I`).
+const OCR_BINARY_SNIFF_BYTES: usize = 4096;
+/// Bounded read chunk size when streaming blobs via `git cat-file --batch` (O(1) memory).
+const OCR_LONG_LINE_READ_CHUNK_BYTES: usize = 16 * 1024;
+
 /// Maximum scrubbed stderr tail retained in a persisted OCR failure diagnostic file.
 const MAX_OCR_DIAG_STDERR_TAIL_CHARS: usize = 4_096;
 /// Upper bound on raw stderr bytes read from disk after OCR completes (Review #397 [IMPORTANT]):
@@ -4255,6 +4263,467 @@ fn prepare_ocr_run_dir(
     }
 }
 
+fn has_known_binary_extension(path: &str) -> bool {
+    const BINARY_EXTS: &[&str] = &[
+        "png",
+        "jpg",
+        "jpeg",
+        "gif",
+        "webp",
+        "pdf",
+        "gz",
+        "zip",
+        "tar",
+        "wasm",
+        "bin",
+        "safetensors",
+        "pt",
+        "so",
+        "a",
+        "o",
+        "cubin",
+        "fatbin",
+    ];
+    Path::new(path)
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| BINARY_EXTS.iter().any(|b| ext.eq_ignore_ascii_case(b)))
+}
+
+/// Format a repo-relative path as a root-anchored `.gitattributes` `-diff` rule.
+///
+/// Rejects paths that cannot be represented safely without field splitting or ambiguity
+/// (empty paths, leading/trailing slashes, `.` or `..` segments, ASCII whitespace, or control
+/// characters including NUL/CR/LF), and escapes fnmatch/gitattributes metacharacters (`\`, `*`,
+/// `?`, `[`, `]`). Leading `/` keeps `#` and `!` out of column 0.
+fn format_gitattributes_diff_entry(path: &str) -> Option<String> {
+    if path.is_empty()
+        || path.starts_with('/')
+        || path.ends_with('/')
+        || path
+            .split('/')
+            .any(|seg| seg.is_empty() || seg == "." || seg == "..")
+        || path
+            .chars()
+            .any(|c| c.is_ascii_whitespace() || c.is_control())
+    {
+        return None;
+    }
+    let mut out = String::with_capacity(path.len() + 10);
+    out.push('/');
+    for ch in path.chars() {
+        match ch {
+            '\\' | '*' | '?' | '[' | ']' => {
+                out.push('\\');
+                out.push(ch);
+            }
+            _ => out.push(ch),
+        }
+    }
+    out.push_str(" -diff");
+    Some(out)
+}
+
+fn git_target_changed_paths(target: &GitReviewTarget) -> Result<HashSet<String>> {
+    let repo_arg = target.repo_dir.to_string_lossy().to_string();
+    let mut cmd = Command::new("git");
+    cmd.env("GIT_OPTIONAL_LOCKS", "0").args(["-C", &repo_arg]);
+    if let Some(commit) = &target.single_commit {
+        if commit.starts_with('-') {
+            bail!("refusing flag-like single_commit ref for diff-tree");
+        }
+        cmd.args([
+            "diff-tree",
+            "--no-commit-id",
+            "--name-only",
+            "-r",
+            "--root",
+            "-z",
+            commit,
+        ]);
+    } else if let Some(base) = &target.base_ref {
+        if base.starts_with('-') || target.head_ref.starts_with('-') {
+            bail!("refusing flag-like base/head ref for diff");
+        }
+        cmd.args([
+            "diff",
+            "--name-only",
+            "-z",
+            &format!("{base}..{}", target.head_ref),
+        ]);
+    } else {
+        bail!("git review target has neither single_commit nor base_ref");
+    }
+
+    let out = cmd
+        .stdin(Stdio::null())
+        .output()
+        .context("failed running git diff for ocr.gitattributes changed paths")?;
+    if !out.status.success() {
+        bail!(
+            "git diff for ocr.gitattributes exited {:?}: {}",
+            out.status.code(),
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+    }
+
+    let mut changed = HashSet::new();
+    for raw in out.stdout.split(|&b| b == 0) {
+        if raw.is_empty() {
+            continue;
+        }
+        if let Ok(path) = std::str::from_utf8(raw) {
+            changed.insert(path.to_string());
+        }
+    }
+    Ok(changed)
+}
+
+fn list_ocr_long_line_candidates(
+    target: &GitReviewTarget,
+    changed_paths: &HashSet<String>,
+) -> Result<Vec<(String, String)>> {
+    if target.head_ref.starts_with('-') {
+        bail!("refusing flag-like head_ref for ls-tree");
+    }
+    let out = Command::new("git")
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .args([
+            "-C",
+            &target.repo_dir.to_string_lossy(),
+            "ls-tree",
+            "-r",
+            "-l",
+            "-z",
+            &target.head_ref,
+        ])
+        .stdin(Stdio::null())
+        .output()
+        .context("failed running git ls-tree for ocr.gitattributes")?;
+    if !out.status.success() {
+        bail!(
+            "git ls-tree for ocr.gitattributes exited {:?}: {}",
+            out.status.code(),
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+    }
+
+    let mut candidates = Vec::new();
+    for entry in out.stdout.split(|&b| b == 0) {
+        if entry.is_empty() {
+            continue;
+        }
+        let Some(tab_pos) = entry.iter().position(|&b| b == b'\t') else {
+            continue;
+        };
+        let Ok(meta) = std::str::from_utf8(&entry[..tab_pos]) else {
+            continue;
+        };
+        let Ok(path) = std::str::from_utf8(&entry[tab_pos + 1..]) else {
+            continue;
+        };
+        let mut parts = meta.split_ascii_whitespace();
+        let Some(mode) = parts.next() else { continue };
+        let Some(obj_type) = parts.next() else { continue };
+        let Some(oid) = parts.next() else { continue };
+        let Some(size_str) = parts.next() else { continue };
+        if parts.next().is_some() {
+            continue;
+        }
+        if obj_type != "blob" || mode == "120000" {
+            continue;
+        }
+        if oid.is_empty() || !oid.bytes().all(|b| b.is_ascii_hexdigit()) {
+            continue;
+        }
+        let Ok(size) = size_str.parse::<u64>() else {
+            continue;
+        };
+        if size < OCR_LONG_LINE_THRESHOLD_BYTES as u64 {
+            continue;
+        }
+        if changed_paths.contains(path) || has_known_binary_extension(path) {
+            continue;
+        }
+        let Some(attr_entry) = format_gitattributes_diff_entry(path) else {
+            continue;
+        };
+        candidates.push((oid.to_string(), attr_entry));
+    }
+    Ok(candidates)
+}
+
+fn advance_line_length_check(slice: &[u8], cur_line_len: &mut usize) -> bool {
+    let mut rest = slice;
+    while let Some(nl_pos) = rest.iter().position(|&b| b == b'\n') {
+        *cur_line_len = cur_line_len.saturating_add(nl_pos);
+        if *cur_line_len >= OCR_LONG_LINE_THRESHOLD_BYTES {
+            return true;
+        }
+        *cur_line_len = 0;
+        rest = &rest[nl_pos + 1..];
+    }
+    *cur_line_len = cur_line_len.saturating_add(rest.len());
+    *cur_line_len >= OCR_LONG_LINE_THRESHOLD_BYTES
+}
+
+fn scan_cat_file_batch_stream(reader: &mut impl std::io::BufRead) -> Result<HashSet<String>> {
+    let mut long_line_oids = HashSet::new();
+    let mut header_buf = Vec::with_capacity(128);
+    let mut chunk = [0u8; OCR_LONG_LINE_READ_CHUNK_BYTES];
+
+    loop {
+        header_buf.clear();
+        let n = reader.read_until(b'\n', &mut header_buf)?;
+        if n == 0 {
+            break;
+        }
+        while header_buf.last().is_some_and(|&b| b == b'\n' || b == b'\r') {
+            header_buf.pop();
+        }
+        let header = std::str::from_utf8(&header_buf)
+            .context("non-UTF-8 header from git cat-file --batch")?;
+        let mut parts = header.split_ascii_whitespace();
+        let Some(oid) = parts.next() else {
+            bail!("empty header line from git cat-file --batch");
+        };
+        let Some(kind_or_status) = parts.next() else {
+            bail!("malformed header from git cat-file --batch: {header}");
+        };
+        if matches!(kind_or_status, "missing" | "ambiguous" | "excluded") {
+            continue;
+        }
+        let Some(size_str) = parts.next() else {
+            bail!("missing object size from git cat-file --batch: {header}");
+        };
+        if parts.next().is_some() {
+            bail!("unexpected trailing fields from git cat-file --batch: {header}");
+        }
+        let obj_size = size_str
+            .parse::<u64>()
+            .with_context(|| format!("invalid object size in git cat-file --batch: {header}"))?;
+
+        let mut remaining = obj_size;
+        let mut bytes_seen: u64 = 0;
+        let mut cur_line_len: usize = 0;
+        let mut is_binary = false;
+        let mut has_long_line = false;
+
+        while remaining > 0 {
+            let to_read = remaining.min(chunk.len() as u64) as usize;
+            reader.read_exact(&mut chunk[..to_read])?;
+            remaining -= to_read as u64;
+            let slice = &chunk[..to_read];
+
+            if kind_or_status == "blob" && !is_binary {
+                if bytes_seen < OCR_BINARY_SNIFF_BYTES as u64 {
+                    let sniff_len = (OCR_BINARY_SNIFF_BYTES as u64 - bytes_seen)
+                        .min(slice.len() as u64) as usize;
+                    if slice[..sniff_len].contains(&0) {
+                        is_binary = true;
+                    }
+                }
+                if !is_binary && !has_long_line {
+                    has_long_line = advance_line_length_check(slice, &mut cur_line_len);
+                }
+            }
+            bytes_seen = bytes_seen.saturating_add(slice.len() as u64);
+        }
+
+        let mut trailer = [0u8; 1];
+        reader.read_exact(&mut trailer)?;
+        if trailer[0] != b'\n' {
+            bail!(
+                "unexpected git cat-file --batch object trailer byte 0x{:02x}",
+                trailer[0]
+            );
+        }
+
+        if kind_or_status == "blob" && !is_binary && has_long_line {
+            long_line_oids.insert(oid.to_string());
+        }
+    }
+
+    Ok(long_line_oids)
+}
+
+fn detect_long_line_blobs_streaming(
+    repo_dir: &Path,
+    unique_oids: Vec<String>,
+) -> Result<HashSet<String>> {
+    if unique_oids.is_empty() {
+        return Ok(HashSet::new());
+    }
+
+    let mut child = Command::new("git")
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .args(["-C", &repo_dir.to_string_lossy(), "cat-file", "--batch"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .context("failed spawning git cat-file --batch")?;
+
+    let Some(stdin) = child.stdin.take() else {
+        let _ = child.kill();
+        let _ = child.wait();
+        bail!("missing stdin pipe on git cat-file --batch");
+    };
+    let Some(stdout) = child.stdout.take() else {
+        drop(stdin);
+        let _ = child.kill();
+        let _ = child.wait();
+        bail!("missing stdout pipe on git cat-file --batch");
+    };
+
+    // Write OIDs on a dedicated thread so stdin/stdout pipe buffers can never deadlock.
+    let writer_handle = thread::spawn(move || -> std::io::Result<()> {
+        use std::io::Write;
+        let mut w = std::io::BufWriter::new(stdin);
+        for oid in &unique_oids {
+            w.write_all(oid.as_bytes())?;
+            w.write_all(b"\n")?;
+        }
+        w.flush()?;
+        Ok(())
+    });
+
+    let mut reader = std::io::BufReader::new(stdout);
+    let scan_res = scan_cat_file_batch_stream(&mut reader);
+    drop(reader);
+
+    if scan_res.is_err() {
+        let _ = child.kill();
+    }
+    let status = child.wait().context("failed waiting on git cat-file --batch")?;
+    let writer_res = writer_handle
+        .join()
+        .map_err(|_| anyhow::anyhow!("git cat-file --batch writer thread panicked"))?;
+
+    let long_line_oids = scan_res?;
+    if !status.success() {
+        let mut err_buf = String::new();
+        if let Some(stderr) = child.stderr.take() {
+            use std::io::Read;
+            let _ = stderr.take(4096).read_to_string(&mut err_buf);
+        }
+        bail!(
+            "git cat-file --batch exited {:?}: {}",
+            status.code(),
+            err_buf.trim()
+        );
+    }
+    writer_res.context("failed writing OIDs to git cat-file --batch stdin")?;
+    Ok(long_line_oids)
+}
+
+fn collect_ocr_long_line_attr_entries(git_target: &GitReviewTarget) -> Result<Vec<String>> {
+    let changed_paths = git_target_changed_paths(git_target)?;
+    let candidates = list_ocr_long_line_candidates(git_target, &changed_paths)?;
+    if candidates.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let mut seen_oids = HashSet::with_capacity(candidates.len());
+    let mut unique_oids = Vec::with_capacity(candidates.len());
+    for (oid, _) in &candidates {
+        if seen_oids.insert(oid.clone()) {
+            unique_oids.push(oid.clone());
+        }
+    }
+
+    let long_line_oids = detect_long_line_blobs_streaming(&git_target.repo_dir, unique_oids)?;
+    let mut entries: Vec<String> = candidates
+        .into_iter()
+        .filter_map(|(oid, attr_entry)| long_line_oids.contains(&oid).then_some(attr_entry))
+        .collect();
+    entries.sort();
+    entries.dedup();
+    Ok(entries)
+}
+
+fn write_gitattributes_entries_file(
+    run_dir: &Path,
+    entries: &[String],
+) -> Result<Option<PathBuf>> {
+    if entries.is_empty() {
+        return Ok(None);
+    }
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let attr_path = run_dir.join("ocr.gitattributes");
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&attr_path)
+        .with_context(|| format!("failed creating {}", attr_path.display()))?;
+    let write_res = (|| -> std::io::Result<()> {
+        let mut w = std::io::BufWriter::new(&mut file);
+        for entry in entries {
+            w.write_all(entry.as_bytes())?;
+            w.write_all(b"\n")?;
+        }
+        w.flush()?;
+        Ok(())
+    })();
+    if let Err(err) = write_res {
+        drop(file);
+        let _ = fs::remove_file(&attr_path);
+        return Err(err.into());
+    }
+    let _ = fs::set_permissions(&attr_path, fs::Permissions::from_mode(0o600));
+    Ok(Some(attr_path))
+}
+
+#[cfg(test)]
+fn write_ocr_long_line_gitattributes(
+    run_dir: &Path,
+    git_target: &GitReviewTarget,
+) -> Option<PathBuf> {
+    let entries = collect_ocr_long_line_attr_entries(git_target).ok()?;
+    write_gitattributes_entries_file(run_dir, &entries)
+        .ok()
+        .flatten()
+}
+
+fn append_git_config_env(cmd: &mut Command, key: &str, value: &std::ffi::OsStr) {
+    append_git_config_env_with(cmd, key, value, |name| std::env::var_os(name));
+}
+
+fn append_git_config_env_with<F>(
+    cmd: &mut Command,
+    key: &str,
+    value: &std::ffi::OsStr,
+    env_lookup: F,
+) where
+    F: Fn(&str) -> Option<std::ffi::OsString>,
+{
+    let mut count_override: Option<Option<&std::ffi::OsStr>> = None;
+    for (k, v) in cmd.get_envs() {
+        if k == "GIT_CONFIG_COUNT" {
+            count_override = Some(v);
+        }
+    }
+    let existing_count = match count_override {
+        Some(Some(v)) => Some(v.to_os_string()),
+        Some(None) => None,
+        None => env_lookup("GIT_CONFIG_COUNT"),
+    }
+    .and_then(|v| v.into_string().ok())
+    .and_then(|s| s.trim().parse::<usize>().ok())
+    .filter(|&n| n.checked_add(1).is_some())
+    .unwrap_or(0);
+
+    let next_count = existing_count + 1;
+    cmd.env("GIT_CONFIG_COUNT", next_count.to_string())
+        .env(format!("GIT_CONFIG_KEY_{existing_count}"), key)
+        .env(format!("GIT_CONFIG_VALUE_{existing_count}"), value);
+}
+
 /// Persisted per-attempt metadata for a spawned `ocr` child process (stored under
 /// `ws.work_dir/private/ocr-leases/`, mode `0600` in a `0700` dir; zero DB schema changes).
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -5154,6 +5623,35 @@ pub fn execute_ocr_review_with_wall_timeout(
     };
     drop(conn);
 
+    let long_line_attr_entries = match collect_ocr_long_line_attr_entries(&git_target) {
+        Ok(entries) => {
+            if !entries.is_empty() {
+                append_swarm_log(
+                    ws,
+                    "INFO",
+                    "ocr",
+                    &format!(
+                        "OCR review #{review_id}: guarding git grep against {} untouched >={}B-line blob(s)",
+                        entries.len(),
+                        OCR_LONG_LINE_THRESHOLD_BYTES
+                    ),
+                );
+            }
+            entries
+        }
+        Err(err) => {
+            append_swarm_log(
+                ws,
+                "WARN",
+                "ocr",
+                &format!(
+                    "OCR review #{review_id}: long-line gitattributes scan skipped (failing open): {err}"
+                ),
+            );
+            Vec::new()
+        }
+    };
+
     for (attempt_idx, attempt) in attempts.iter().enumerate() {
         let has_next_attempt = attempt_idx + 1 < attempts.len();
         let route = &attempt.route;
@@ -5277,6 +5775,21 @@ pub fn execute_ocr_review_with_wall_timeout(
                 );
             }
         };
+        let long_line_attr_path =
+            match write_gitattributes_entries_file(&run_dir, &long_line_attr_entries) {
+                Ok(path) => path,
+                Err(err) => {
+                    append_swarm_log(
+                        ws,
+                        "WARN",
+                        "ocr",
+                        &format!(
+                            "OCR review #{review_id}: failed writing ocr.gitattributes (failing open): {err}"
+                        ),
+                    );
+                    None
+                }
+            };
         drop(conn); // Release DB connection before long-running subprocess
 
         let mut cli_args: Vec<String> = vec![
@@ -5362,6 +5875,9 @@ pub fn execute_ocr_review_with_wall_timeout(
                 .env("OCR_LLM_MODEL", &route.model)
                 .env("OCR_LLM_PROTOCOL", route_protocol)
                 .env_remove("OPENROUTER_API_KEY");
+        }
+        if let Some(ref attr_path) = long_line_attr_path {
+            append_git_config_env(&mut cmd, "core.attributesFile", attr_path.as_os_str());
         }
 
         cmd.stdin(Stdio::null())
@@ -9917,6 +10433,562 @@ exit 1
         assert!(
             vendor_cooldown_remaining(&conn, "fallback:1").is_some(),
             "429 rate limit on fallback:1 should still apply transient cooldown"
+        );
+    }
+
+    fn run_test_git(repo: &Path, args: &[&str]) -> String {
+        let out = Command::new("git")
+            .args(args)
+            .current_dir(repo)
+            .env("GIT_AUTHOR_NAME", "Test")
+            .env("GIT_AUTHOR_EMAIL", "test@local")
+            .env("GIT_COMMITTER_NAME", "Test")
+            .env("GIT_COMMITTER_EMAIL", "test@local")
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    }
+
+    #[test]
+    fn test_ocr_long_line_gitattributes_filters_untouched_long_lines_preserves_diff_and_show() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        let run_dir = tmp.path().join("run");
+        fs::create_dir_all(repo.join("src")).unwrap();
+        fs::create_dir_all(repo.join("data")).unwrap();
+        fs::create_dir_all(&run_dir).unwrap();
+        run_test_git(&repo, &["init", "-b", "main"]);
+
+        // Normal multi-line code & JSON (each line well below 16 KiB)
+        fs::write(repo.join("src/lib.rs"), "pub fn vision_helper() -> usize { 1 }\nconst TAG: &str = \"needle_token\";\n").unwrap();
+        fs::write(repo.join("config.json"), "{\n  \"tag\": \"needle_token\"\n}\n").unwrap();
+        let mut multiline_big = String::new();
+        for i in 0..400 {
+            multiline_big.push_str(&format!("{{\"idx\":{i},\"pad\":\"{}\"}}\n", "x".repeat(60)));
+        }
+        multiline_big.push_str("{\"tag\":\"needle_token\"}\n");
+        fs::write(repo.join("data/multiline_big.json"), &multiline_big).unwrap();
+
+        // Threshold boundary checks:
+        // 1) All lines <= 16383 bytes -> NOT marked -diff
+        let under_line = "u".repeat(OCR_LONG_LINE_THRESHOLD_BYTES - 1);
+        fs::write(
+            repo.join("data/under_limit.json"),
+            format!("{under_line}\n{under_line}\nneedle_token\n"),
+        )
+        .unwrap();
+        // 2) Short line 1 + exact 16384-byte line 2 crossing chunk boundary -> marked -diff
+        let exact_line = "e".repeat(OCR_LONG_LINE_THRESHOLD_BYTES);
+        fs::write(
+            repo.join("data/exact_limit_second_line.json"),
+            format!("hdr\n{exact_line}needle_token\n"),
+        )
+        .unwrap();
+
+        // Untouched 24 KiB single-line JSON + duplicate blob OID + tricky metachar filename
+        let big_payload = format!("{{\"blob\":\"{}\",\"tag\":\"needle_token\"}}\n", "a".repeat(24 * 1024));
+        fs::write(repo.join("data/big.json"), &big_payload).unwrap();
+        fs::write(repo.join("data/big_copy.json"), &big_payload).unwrap();
+        let weird_payload = format!("{{\"weird\":\"{}\",\"tag\":\"needle_token\"}}\n", "w".repeat(24 * 1024));
+        fs::write(repo.join("data/#weird[1]?.json"), &weird_payload).unwrap();
+
+        // Modified 24 KiB single-line JSON (changed in base..head -> MUST stay searchable & text-diffable)
+        let changed_v1 = format!("{{\"changed\":\"{}\",\"v\":1,\"tag\":\"needle_token\"}}\n", "c".repeat(24 * 1024));
+        fs::write(repo.join("data/changed_big.json"), &changed_v1).unwrap();
+
+        // Binary blob containing NUL within first 4 KiB + known binary extension >= 16 KiB
+        let mut bin_bytes = vec![b'b'; 24 * 1024];
+        bin_bytes[128] = 0;
+        let tail = b"needle_token";
+        bin_bytes[24 * 1024 - tail.len()..].copy_from_slice(tail);
+        fs::write(repo.join("data/bin.dat"), &bin_bytes).unwrap();
+        fs::write(repo.join("data/image.png"), format!("{}needle_token", "p".repeat(24 * 1024))).unwrap();
+
+        run_test_git(&repo, &["add", "."]);
+        run_test_git(&repo, &["commit", "-m", "base"]);
+        let base_sha = run_test_git(&repo, &["rev-parse", "HEAD"]);
+
+        let changed_v2 = format!("{{\"changed\":\"{}\",\"v\":2,\"tag\":\"needle_token\"}}\n", "c".repeat(24 * 1024));
+        fs::write(repo.join("data/changed_big.json"), &changed_v2).unwrap();
+        run_test_git(&repo, &["add", "data/changed_big.json"]);
+        run_test_git(&repo, &["commit", "-m", "modify changed_big.json"]);
+        let head_sha = run_test_git(&repo, &["rev-parse", "HEAD"]);
+
+        let target = GitReviewTarget {
+            repo_dir: repo.clone(),
+            base_ref: Some(base_sha.clone()),
+            head_ref: head_sha.clone(),
+            single_commit: None,
+            ..Default::default()
+        };
+
+        let attr_path = write_ocr_long_line_gitattributes(&run_dir, &target)
+            .expect("expected ocr.gitattributes to be generated");
+        let mode = fs::metadata(&attr_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "ocr.gitattributes must have 0600 permissions");
+
+        let attr_txt = fs::read_to_string(&attr_path).unwrap();
+        let attr_lines: Vec<&str> = attr_txt.lines().collect();
+        assert!(attr_lines.contains(&"/data/big.json -diff"), "got: {attr_txt}");
+        assert!(attr_lines.contains(&"/data/big_copy.json -diff"), "got: {attr_txt}");
+        assert!(attr_lines.contains(&"/data/exact_limit_second_line.json -diff"), "got: {attr_txt}");
+        assert!(attr_lines.contains(&r"/data/#weird\[1\]\?.json -diff"), "got: {attr_txt}");
+
+        for forbidden in [
+            "src/lib.rs",
+            "config.json",
+            "multiline_big.json",
+            "under_limit.json",
+            "changed_big.json",
+            "bin.dat",
+            "image.png",
+        ] {
+            assert!(
+                !attr_txt.contains(forbidden),
+                "unexpected entry {forbidden} in ocr.gitattributes:\n{attr_txt}"
+            );
+        }
+
+        // Real `git grep -I -l needle_token <head>` skips long-line untouched blobs while keeping normal + changed files
+        let mut grep_cmd = Command::new("git");
+        grep_cmd
+            .env_remove("GIT_CONFIG_COUNT")
+            .args(["-C", &repo.to_string_lossy(), "grep", "-I", "-l", "needle_token", &head_sha]);
+        append_git_config_env(&mut grep_cmd, "core.attributesFile", attr_path.as_os_str());
+        let grep_out = grep_cmd.output().unwrap();
+        assert!(grep_out.status.success());
+        let grep_stdout = String::from_utf8_lossy(&grep_out.stdout);
+        let matched: Vec<&str> = grep_stdout
+            .lines()
+            .filter_map(|line| line.split_once(':').map(|(_, p)| p))
+            .collect();
+        assert!(matched.contains(&"src/lib.rs"), "matched={matched:?}");
+        assert!(matched.contains(&"config.json"), "matched={matched:?}");
+        assert!(matched.contains(&"data/multiline_big.json"), "matched={matched:?}");
+        assert!(matched.contains(&"data/under_limit.json"), "matched={matched:?}");
+        assert!(matched.contains(&"data/changed_big.json"), "matched={matched:?}");
+        for skipped in [
+            "data/big.json",
+            "data/big_copy.json",
+            "data/exact_limit_second_line.json",
+            "data/#weird[1]?.json",
+            "data/bin.dat",
+        ] {
+            assert!(!matched.contains(&skipped), "{skipped} should be skipped, matched={matched:?}");
+        }
+
+        // Real `git show` still reads full untouched blob verbatim
+        let mut show_cmd = Command::new("git");
+        show_cmd
+            .env_remove("GIT_CONFIG_COUNT")
+            .args(["-C", &repo.to_string_lossy(), "show", &format!("{head_sha}:data/big.json")]);
+        append_git_config_env(&mut show_cmd, "core.attributesFile", attr_path.as_os_str());
+        let show_out = show_cmd.output().unwrap();
+        assert!(show_out.status.success());
+        assert_eq!(String::from_utf8_lossy(&show_out.stdout), big_payload);
+
+        // Real `git diff` on changed_big.json still renders a text diff (NOT Binary files differ)
+        let mut diff_cmd = Command::new("git");
+        diff_cmd.env_remove("GIT_CONFIG_COUNT").args([
+            "-C",
+            &repo.to_string_lossy(),
+            "diff",
+            &format!("{base_sha}..{head_sha}"),
+            "--",
+            "data/changed_big.json",
+        ]);
+        append_git_config_env(&mut diff_cmd, "core.attributesFile", attr_path.as_os_str());
+        let diff_out = diff_cmd.output().unwrap();
+        assert!(diff_out.status.success());
+        let diff_txt = String::from_utf8_lossy(&diff_out.stdout);
+        assert!(diff_txt.contains("-{\"changed\""));
+        assert!(diff_txt.contains("+{\"changed\""));
+        assert!(!diff_txt.contains("Binary files"));
+    }
+
+    #[test]
+    fn test_append_git_config_env_unset_invalid_and_existing_count() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path();
+        run_test_git(repo, &["init", "-b", "main"]);
+        let attr_path = repo.join("ocr.gitattributes");
+        fs::write(&attr_path, "/big.txt -diff\n").unwrap();
+
+        // 1. Unset GIT_CONFIG_COUNT -> index 0, count 1
+        let mut cmd_unset = Command::new("git");
+        cmd_unset
+            .env_remove("GIT_CONFIG_COUNT")
+            .args(["-C", &repo.to_string_lossy(), "check-attr", "diff", "--", "big.txt"]);
+        append_git_config_env(&mut cmd_unset, "core.attributesFile", attr_path.as_os_str());
+        let envs_unset: HashMap<String, String> = cmd_unset
+            .get_envs()
+            .filter_map(|(k, v)| Some((k.to_string_lossy().into_owned(), v?.to_string_lossy().into_owned())))
+            .collect();
+        assert_eq!(envs_unset.get("GIT_CONFIG_COUNT").map(String::as_str), Some("1"));
+        assert_eq!(envs_unset.get("GIT_CONFIG_KEY_0").map(String::as_str), Some("core.attributesFile"));
+        assert_eq!(
+            envs_unset.get("GIT_CONFIG_VALUE_0").map(String::as_str),
+            Some(attr_path.to_string_lossy().as_ref())
+        );
+        let out_unset = cmd_unset.output().unwrap();
+        assert!(out_unset.status.success());
+        assert_eq!(
+            String::from_utf8_lossy(&out_unset.stdout).trim(),
+            "big.txt: diff: unset"
+        );
+
+        // 2. Pre-existing GIT_CONFIG_COUNT=2 -> index 2, count 3, preserving existing entries
+        let mut cmd_existing = Command::new("git");
+        cmd_existing
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_COUNT", "2")
+            .env("GIT_CONFIG_KEY_0", "user.name")
+            .env("GIT_CONFIG_VALUE_0", "Preserved User")
+            .env("GIT_CONFIG_KEY_1", "core.quotePath")
+            .env("GIT_CONFIG_VALUE_1", "false")
+            .args(["-C", &repo.to_string_lossy(), "config", "--get-all", "user.name"]);
+        append_git_config_env(&mut cmd_existing, "core.attributesFile", attr_path.as_os_str());
+        let envs_existing: HashMap<String, String> = cmd_existing
+            .get_envs()
+            .filter_map(|(k, v)| Some((k.to_string_lossy().into_owned(), v?.to_string_lossy().into_owned())))
+            .collect();
+        assert_eq!(envs_existing.get("GIT_CONFIG_COUNT").map(String::as_str), Some("3"));
+        assert_eq!(envs_existing.get("GIT_CONFIG_KEY_0").map(String::as_str), Some("user.name"));
+        assert_eq!(envs_existing.get("GIT_CONFIG_KEY_1").map(String::as_str), Some("core.quotePath"));
+        assert_eq!(
+            envs_existing.get("GIT_CONFIG_KEY_2").map(String::as_str),
+            Some("core.attributesFile")
+        );
+        assert_eq!(
+            envs_existing.get("GIT_CONFIG_VALUE_2").map(String::as_str),
+            Some(attr_path.to_string_lossy().as_ref())
+        );
+        let out_user = cmd_existing.output().unwrap();
+        assert!(out_user.status.success());
+        assert_eq!(String::from_utf8_lossy(&out_user.stdout).trim(), "Preserved User");
+
+        let mut cmd_get_attr_cfg = Command::new("git");
+        cmd_get_attr_cfg
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_COUNT", "2")
+            .env("GIT_CONFIG_KEY_0", "user.name")
+            .env("GIT_CONFIG_VALUE_0", "Preserved User")
+            .env("GIT_CONFIG_KEY_1", "core.quotePath")
+            .env("GIT_CONFIG_VALUE_1", "false")
+            .args([
+                "-C",
+                &repo.to_string_lossy(),
+                "config",
+                "--get-all",
+                "core.attributesFile",
+            ]);
+        append_git_config_env(
+            &mut cmd_get_attr_cfg,
+            "core.attributesFile",
+            attr_path.as_os_str(),
+        );
+        let out_get_attr_cfg = cmd_get_attr_cfg.output().unwrap();
+        assert!(out_get_attr_cfg.status.success());
+        assert_eq!(
+            String::from_utf8_lossy(&out_get_attr_cfg.stdout).trim(),
+            attr_path.to_string_lossy().as_ref()
+        );
+
+        let mut cmd_attr = Command::new("git");
+        cmd_attr
+            .env("GIT_CONFIG_COUNT", "2")
+            .env("GIT_CONFIG_KEY_0", "user.name")
+            .env("GIT_CONFIG_VALUE_0", "Preserved User")
+            .env("GIT_CONFIG_KEY_1", "core.quotePath")
+            .env("GIT_CONFIG_VALUE_1", "false")
+            .args(["-C", &repo.to_string_lossy(), "check-attr", "diff", "--", "big.txt"]);
+        append_git_config_env(&mut cmd_attr, "core.attributesFile", attr_path.as_os_str());
+        let out_attr = cmd_attr.output().unwrap();
+        assert!(out_attr.status.success());
+        assert_eq!(
+            String::from_utf8_lossy(&out_attr.stdout).trim(),
+            "big.txt: diff: unset"
+        );
+
+        // 3. Simulated inherited env closure & invalid/negative GIT_CONFIG_COUNT fallback to index 0
+        let mut cmd_inherited = Command::new("git");
+        append_git_config_env_with(
+            &mut cmd_inherited,
+            "core.attributesFile",
+            attr_path.as_os_str(),
+            |name| (name == "GIT_CONFIG_COUNT").then(|| "2".into()),
+        );
+        let envs_inh: HashMap<String, String> = cmd_inherited
+            .get_envs()
+            .filter_map(|(k, v)| Some((k.to_string_lossy().into_owned(), v?.to_string_lossy().into_owned())))
+            .collect();
+        assert_eq!(envs_inh.get("GIT_CONFIG_COUNT").map(String::as_str), Some("3"));
+        assert_eq!(envs_inh.get("GIT_CONFIG_KEY_2").map(String::as_str), Some("core.attributesFile"));
+
+        for bad in ["-1", "not-a-number", ""] {
+            let mut cmd_bad = Command::new("git");
+            cmd_bad.env("GIT_CONFIG_COUNT", bad);
+            append_git_config_env(&mut cmd_bad, "core.attributesFile", attr_path.as_os_str());
+            let envs_bad: HashMap<String, String> = cmd_bad
+                .get_envs()
+                .filter_map(|(k, v)| Some((k.to_string_lossy().into_owned(), v?.to_string_lossy().into_owned())))
+                .collect();
+            assert_eq!(envs_bad.get("GIT_CONFIG_COUNT").map(String::as_str), Some("1"), "bad={bad}");
+            assert_eq!(envs_bad.get("GIT_CONFIG_KEY_0").map(String::as_str), Some("core.attributesFile"), "bad={bad}");
+        }
+    }
+
+    #[test]
+    fn test_format_gitattributes_diff_entry_escaping_and_check_attr() {
+        // Rejected hazardous or unrepresentable paths
+        for bad in [
+            "",
+            "/abs.json",
+            "dir/",
+            "dir//file.json",
+            "./file.json",
+            "dir/../file.json",
+            "dir/with space.json",
+            "dir/with\ttab.json",
+            "dir/with\nnewline.json",
+            "dir/with\rcarriage.json",
+            "dir/with\0nul.json",
+            " ",
+            "\t",
+            "\n",
+        ] {
+            assert_eq!(
+                format_gitattributes_diff_entry(bad),
+                None,
+                "expected None for hazardous path {bad:?}"
+            );
+        }
+
+        // Exact escaping and root anchoring
+        let cases = [
+            ("data/big.json", "/data/big.json -diff"),
+            ("data/#weird[1]?.json", r"/data/#weird\[1\]\?.json -diff"),
+            ("#leading.json", "/#leading.json -diff"),
+            ("!bang.json", "/!bang.json -diff"),
+            (r"dir/a*b?c[0]d\e.json", r"/dir/a\*b\?c\[0\]d\\e.json -diff"),
+            (r"\", r"/\\ -diff"),
+            (r"trailing\", r"/trailing\\ -diff"),
+        ];
+        for (input, expected) in cases {
+            assert_eq!(
+                format_gitattributes_diff_entry(input).as_deref(),
+                Some(expected),
+                "escaping mismatch for {input:?}"
+            );
+        }
+
+        // Verify with real `git check-attr diff` that each escaped pattern matches ONLY its exact file
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path();
+        run_test_git(repo, &["init", "-b", "main"]);
+        let attr_path = repo.join("escape.gitattributes");
+        let attr_body: String = cases
+            .iter()
+            .map(|(p, _)| format!("{}\n", format_gitattributes_diff_entry(p).unwrap()))
+            .collect();
+        fs::write(&attr_path, attr_body).unwrap();
+
+        let exact_targets: Vec<&str> = cases.iter().map(|(p, _)| *p).collect();
+        let near_misses = [
+            "data/#weirdX1Y.json",
+            "dir/aXbYc0d\\e.json",
+            "x",
+            "trailingX",
+            "sub/#leading.json",
+            "sub/!bang.json",
+        ];
+
+        let mut cmd = Command::new("git");
+        cmd.env_remove("GIT_CONFIG_COUNT")
+            .args(["-C", &repo.to_string_lossy(), "check-attr", "-z", "diff", "--"])
+            .args(&exact_targets)
+            .args(near_misses);
+        append_git_config_env(&mut cmd, "core.attributesFile", attr_path.as_os_str());
+        let out = cmd.output().unwrap();
+        assert!(out.status.success());
+
+        // `git check-attr -z` emits 3 NUL-terminated fields per path: path \0 attr \0 value \0
+        let fields: Vec<String> = out
+            .stdout
+            .split(|&b| b == 0)
+            .filter(|s| !s.is_empty())
+            .map(|s| String::from_utf8_lossy(s).into_owned())
+            .collect();
+        assert_eq!(fields.len(), (exact_targets.len() + near_misses.len()) * 3);
+        let mut attr_map = HashMap::new();
+        for chunk in fields.as_chunks::<3>().0 {
+            attr_map.insert(chunk[0].clone(), chunk[2].clone());
+        }
+        for p in exact_targets {
+            assert_eq!(
+                attr_map.get(p).map(String::as_str),
+                Some("unset"),
+                "exact target {p:?} must have diff=unset, map={attr_map:?}"
+            );
+        }
+        for p in near_misses {
+            assert_eq!(
+                attr_map.get(p).map(String::as_str),
+                Some("unspecified"),
+                "near-miss {p:?} must NOT match (diff=unspecified), map={attr_map:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_ocr_long_line_gitattributes_single_commit_fail_open_and_cleanup() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        let run_dir = tmp.path().join("run");
+        fs::create_dir_all(repo.join("data")).unwrap();
+        fs::create_dir_all(&run_dir).unwrap();
+        run_test_git(&repo, &["init", "-b", "main"]);
+
+        let untouched_payload = format!("{{\"untouched\":\"{}\",\"tag\":\"needle_token\"}}\n", "u".repeat(24 * 1024));
+        let edited_v1 = format!("{{\"edited\":\"{}\",\"v\":1,\"tag\":\"needle_token\"}}\n", "e".repeat(24 * 1024));
+        fs::write(repo.join("data/untouched_big.json"), &untouched_payload).unwrap();
+        fs::write(repo.join("data/edited_big.json"), &edited_v1).unwrap();
+        run_test_git(&repo, &["add", "."]);
+        run_test_git(&repo, &["commit", "-m", "parent"]);
+
+        let edited_v2 = format!("{{\"edited\":\"{}\",\"v\":2,\"tag\":\"needle_token\"}}\n", "e".repeat(24 * 1024));
+        let added_payload = format!("{{\"added\":\"{}\",\"tag\":\"needle_token\"}}\n", "a".repeat(24 * 1024));
+        fs::write(repo.join("data/edited_big.json"), &edited_v2).unwrap();
+        fs::write(repo.join("data/added_big.json"), &added_payload).unwrap();
+        run_test_git(&repo, &["add", "data/edited_big.json", "data/added_big.json"]);
+        run_test_git(&repo, &["commit", "-m", "single commit"]);
+        let commit_sha = run_test_git(&repo, &["rev-parse", "HEAD"]);
+
+        let single_target = GitReviewTarget {
+            repo_dir: repo.clone(),
+            base_ref: None,
+            head_ref: commit_sha.clone(),
+            single_commit: Some(commit_sha.clone()),
+            ..Default::default()
+        };
+        let attr_path = write_ocr_long_line_gitattributes(&run_dir, &single_target)
+            .expect("single_commit target should generate ocr.gitattributes for untouched blob");
+        let attr_txt = fs::read_to_string(&attr_path).unwrap();
+        assert_eq!(attr_txt.trim(), "/data/untouched_big.json -diff");
+
+        let mut grep_cmd = Command::new("git");
+        grep_cmd
+            .env_remove("GIT_CONFIG_COUNT")
+            .args(["-C", &repo.to_string_lossy(), "grep", "-I", "-l", "needle_token", &commit_sha]);
+        append_git_config_env(&mut grep_cmd, "core.attributesFile", attr_path.as_os_str());
+        let grep_out = grep_cmd.output().unwrap();
+        assert!(grep_out.status.success());
+        let grep_stdout = String::from_utf8_lossy(&grep_out.stdout);
+        let matched: Vec<&str> = grep_stdout
+            .lines()
+            .filter_map(|line| line.split_once(':').map(|(_, p)| p))
+            .collect();
+        assert_eq!(matched, vec!["data/added_big.json", "data/edited_big.json"]);
+
+        // Fail-open on invalid target refs / missing repo
+        let bad_run_dir = tmp.path().join("bad-run");
+        fs::create_dir_all(&bad_run_dir).unwrap();
+        let bad_target = GitReviewTarget {
+            repo_dir: repo.clone(),
+            base_ref: Some("0000000000000000000000000000000000000000".into()),
+            head_ref: commit_sha.clone(),
+            single_commit: None,
+            ..Default::default()
+        };
+        assert_eq!(write_ocr_long_line_gitattributes(&bad_run_dir, &bad_target), None);
+        assert!(!bad_run_dir.join("ocr.gitattributes").exists());
+
+        // End-to-end `execute_ocr_review`: verify `ocr` sees GIT_CONFIG_COUNT / core.attributesFile,
+        // `git grep -I` skips untouched 24 KiB blob, and `run_dir` + `ocr.gitattributes` are cleaned up.
+        let fake_script = r#"#!/bin/sh
+set -eu
+OUT=""
+REPO=""
+TO=""
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --output) OUT="$2"; shift 2 ;;
+    --repo) REPO="$2"; shift 2 ;;
+    --to) TO="$2"; shift 2 ;;
+    *) shift ;;
+  esac
+done
+[ -n "${GIT_CONFIG_COUNT:-}" ] || { echo "missing GIT_CONFIG_COUNT" >&2; exit 2; }
+ATTR_CFG=$(git -C "$REPO" config --get core.attributesFile || true)
+case "$ATTR_CFG" in
+  */ocr-runs/*/ocr.gitattributes) [ -f "$ATTR_CFG" ] || { echo "missing attr file $ATTR_CFG" >&2; exit 2; } ;;
+  *) echo "unexpected core.attributesFile=$ATTR_CFG" >&2; exit 2 ;;
+esac
+GREP_HITS=$(git -C "$REPO" grep -I -l needle_token "$TO")
+case "$GREP_HITS" in
+  *data/big.json*) echo "LEAKED_BIG_JSON" >&2; exit 3 ;;
+esac
+case "$GREP_HITS" in
+  *src/lib.rs*) ;;
+  *) echo "MISSING_LIB_RS" >&2; exit 4 ;;
+esac
+printf '%s' '{"status":"complete","summary":{"files_reviewed":1,"comments":0},"manifest":{"terminal_state":"complete","coverage":{"failed":[]}},"comments":[]}' > "$OUT"
+"#;
+        let (_ws_tmp, ws, _) = make_fake_ocr_git_workspace(fake_script, "");
+        let ws_root = &ws.repo_root;
+        run_test_git(ws_root, &["checkout", "dev"]);
+        fs::create_dir_all(ws_root.join("src")).unwrap();
+        fs::create_dir_all(ws_root.join("data")).unwrap();
+        fs::write(ws_root.join("src/lib.rs"), "pub fn check() -> &'static str { \"needle_token\" }\n").unwrap();
+        fs::write(
+            ws_root.join("data/big.json"),
+            format!("{{\"big\":\"{}\",\"tag\":\"needle_token\"}}\n", "z".repeat(24 * 1024)),
+        )
+        .unwrap();
+        run_test_git(ws_root, &["add", "src/lib.rs", "data/big.json"]);
+        run_test_git(ws_root, &["commit", "-m", "add big untouched json"]);
+        let base_sha = run_test_git(ws_root, &["rev-parse", "HEAD"]);
+        run_test_git(ws_root, &["checkout", "-b", "work/agy/e2e-longline"]);
+        fs::write(ws_root.join("src/lib.rs"), "pub fn check() -> &'static str { \"needle_token_v2\" }\n").unwrap();
+        run_test_git(ws_root, &["add", "src/lib.rs"]);
+        run_test_git(ws_root, &["commit", "-m", "edit src/lib.rs"]);
+        let head_sha = run_test_git(ws_root, &["rev-parse", "HEAD"]);
+
+        let conn = db::open_workspace_db(&ws).unwrap();
+        conn.execute(
+            "INSERT INTO reviews (kind, author_peer, reviewer_peer, requested_tier, branch, head_sha, base_sha, round, status, review_engine, ocr_status, created_at, updated_at)
+             VALUES ('code', 'agy', 'claude', 'standard', 'work/agy/e2e-longline', ?1, ?2, 1, 'pending', 'ocr', 'queued', '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z')",
+            params![head_sha, base_sha],
+        )
+        .unwrap();
+        let review_id = conn.last_insert_rowid();
+        drop(conn);
+
+        let rv = execute_ocr_review(&ws, review_id, None, None).unwrap();
+        assert_eq!(rv.ocr_status.as_deref(), Some("completed"));
+        assert_eq!(rv.status, "approved");
+
+        let swarm_log = fs::read_to_string(&ws.swarm_log_path).unwrap_or_default();
+        assert!(
+            swarm_log.contains("guarding git grep against 1 untouched >=16384B-line blob(s)"),
+            "expected long-line guard log entry, got:\n{swarm_log}"
+        );
+
+        let ocr_runs_dir = ws.state_dir.join("caches/ocr-runs");
+        let leftovers: Vec<_> = fs::read_dir(&ocr_runs_dir)
+            .map(|rd| rd.flatten().collect())
+            .unwrap_or_default();
+        assert!(
+            leftovers.is_empty(),
+            "run_dir and ocr.gitattributes must be cleaned up after OCR completes: {leftovers:?}"
         );
     }
 }
