@@ -5732,7 +5732,10 @@ pub fn sync_agy_pane_subagents(conn: &Connection, peer_id: &str, plain_pane: &st
 
     static AGENT_LINE_RE: OnceLock<Regex> = OnceLock::new();
     let re = AGENT_LINE_RE.get_or_init(|| {
-        Regex::new(r"●\s*Agent\(([^:()]+):\s*([^)]+)\)(?:\s*·\s*(Gemini\s+[^\s·]+(?:\s+[^\s·]+)?))?").unwrap()
+        Regex::new(
+            r"●\s*Agent\(([^:()]+):\s*(.+?)\)(?:\s*·\s*(Gemini\s+[^\s·]+(?:\s+[^\s·]+)?))?(?:\s{2,}|\s*·\s*|$)",
+        )
+        .unwrap()
     });
     static SUB_COUNT_RE: OnceLock<Regex> = OnceLock::new();
     let cnt_re = SUB_COUNT_RE.get_or_init(|| Regex::new(r"(\d+)\s+subagent\(s\)").unwrap());
@@ -13263,18 +13266,38 @@ model = "opus"
             .unwrap();
         assert_eq!(model_after_tr, "gemini-4-hydrogen-tiered-xhigh");
 
-        // 80-column Agy pane truncates the role with `...` and shows another unknown-model subagent.
+        let child2_id = "agy:22222222-3333-4444-8555-666666666666";
+        upsert_subagent(
+            &conn,
+            child2_id,
+            "agy",
+            "parent-sess",
+            "Duel #11 (#264) sparkinfer-glmrt Rebase, Validation & Packaging",
+            "self",
+            "gemini-4-neon-xhigh",
+            None,
+            None,
+            "running",
+            &started,
+            0,
+            None,
+        )
+        .unwrap();
+
+        // 80-column Agy pane truncates roles (including inner parens like `(#264)`) with `...`,
+        // and shows another unknown-model subagent.
         let pane = concat!(
             "────────────────────────────────────────────────────────────────────────────────\n",
             "> \n",
             "────────────────────────────────────────────────────────────────────────────────\n",
             "  ● Agent(self: Ergo & LFM3 Pre-Hardware Shared-Engine A...)  Running... · 3m31s\n",
+            "  ● Agent(self: Duel #11 (#264) sparkinfer-glmrt Rebase,...)  Genera... · 58m43s\n",
             "  ● Agent(self: Brand New Unseen Helper Task)  Running... · 10s\n",
-            "? for shortcuts         Gemini 4 Neon · xhigh · 2 subagent(s) · AI Credits: 8813\n",
+            "? for shortcuts         Gemini 4 Neon · xhigh · 3 subagent(s) · AI Credits: 8813\n",
         );
         sync_agy_pane_subagents(&conn, "agy", pane).unwrap();
 
-        // Canonical row stays `running` with true model, and NO duplicate `agy:pane:ergo-...` row is created.
+        // Canonical rows stay `running` with true models, and NO duplicate `agy:pane:*` rows are created.
         let (st, m, toks): (String, String, i64) = conn
             .query_row(
                 "SELECT status, model, total_tokens FROM subagents WHERE id = ?1",
@@ -13283,10 +13306,18 @@ model = "opus"
             )
             .unwrap();
         assert_eq!((st.as_str(), m.as_str(), toks), ("running", "gemini-4-hydrogen-tiered-xhigh", 1700));
+        let (st2, m2): (String, String) = conn
+            .query_row(
+                "SELECT status, model FROM subagents WHERE id = ?1",
+                params![child2_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!((st2.as_str(), m2.as_str()), ("running", "gemini-4-neon-xhigh"));
         let total_rows: i64 = conn
             .query_row("SELECT COUNT(*) FROM subagents WHERE peer_id = 'agy'", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(total_rows, 2, "must not duplicate matched truncated subagent");
+        assert_eq!(total_rows, 3, "must not duplicate matched truncated or parenthesized subagents");
 
         // Unmatched pane-only fallback row must NOT falsely hardcode `gemini-4-neon`.
         let fallback_model: String = conn
