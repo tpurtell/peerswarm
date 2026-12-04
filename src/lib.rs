@@ -436,11 +436,17 @@ pub fn run(cli: Cli) -> Result<i32> {
                 println!("Your worktree: {}", snap.worktree);
                 println!("Shared caches: {}", snap.caches_dir);
                 println!(
-                    "Your subagent tiers: fast={} | standard={} | premium={}",
+                    "Your subagent tiers: fast={} | standard={} | premium={} (pick purely by task fit — NEVER downgrade model tier based on remaining quota)",
                     peer_cfg.tiers.fast.as_deref().unwrap_or("-"),
                     peer_cfg.tiers.standard.as_deref().unwrap_or(&peer_cfg.model),
                     peer_cfg.tiers.premium.as_deref().unwrap_or(&peer_cfg.model),
                 );
+                if peer_cfg.cli == "agy" {
+                    println!(
+                        "  Agy invoke_subagent mapping: Model=\"inherit\" (default) -> {} | Model=\"pro\" -> gemini-4-hydrogen-tiered-xhigh",
+                        peer_cfg.model
+                    );
+                }
                 if let Some(ms) = &active_ms {
                     println!("Active milestone: #{} '{}' ({})", ms.id, ms.title, ms.status);
                 } else {

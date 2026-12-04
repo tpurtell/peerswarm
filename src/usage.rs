@@ -5687,14 +5687,14 @@ pub fn tail_agy_jsonl(
                 ts,
             ],
         )?;
-        // Attribute child transcript tokens & live heartbeat back onto `agy:<child_uuid>`
+        // Attribute child transcript tokens, actual executed model, & live heartbeat back onto `agy:<child_uuid>`
         if !session_id.is_empty() {
             let child_key = format!("agy:{session_id}");
             let _ = conn.execute(
                 "UPDATE subagents
                  SET total_tokens = total_tokens + ?1,
                      last_seen_at = CASE WHEN ?2 > last_seen_at THEN ?2 ELSE last_seen_at END,
-                     model = CASE WHEN model IN ('', 'inherit', '\"inherit\"') THEN ?3 ELSE model END
+                     model = CASE WHEN ?3 NOT IN ('', 'agy') THEN ?3 ELSE model END
                  WHERE id = ?4",
                 params![sum, ts, model, child_key],
             );
@@ -5732,19 +5732,20 @@ pub fn sync_agy_pane_subagents(conn: &Connection, peer_id: &str, plain_pane: &st
 
     static AGENT_LINE_RE: OnceLock<Regex> = OnceLock::new();
     let re = AGENT_LINE_RE.get_or_init(|| {
-        Regex::new(r"●\s*Agent\(([^:()]+):\s*([^)]+)\)").unwrap()
+        Regex::new(r"●\s*Agent\(([^:()]+):\s*([^)]+)\)(?:\s*·\s*(Gemini\s+[^\s·]+(?:\s+[^\s·]+)?))?").unwrap()
     });
     static SUB_COUNT_RE: OnceLock<Regex> = OnceLock::new();
     let cnt_re = SUB_COUNT_RE.get_or_init(|| Regex::new(r"(\d+)\s+subagent\(s\)").unwrap());
 
-    let mut active_roles: Vec<(String, String)> = Vec::new();
+    let mut active_roles: Vec<(String, String, Option<String>)> = Vec::new();
     let mut footer_count: Option<usize> = None;
     for l in tail {
         if let Some(c) = re.captures(l) {
             let t = c[1].trim().to_string();
             let role = c[2].trim().to_string();
-            if !role.is_empty() && !active_roles.iter().any(|(_, r)| r.eq_ignore_ascii_case(&role)) {
-                active_roles.push((t, role));
+            let pane_model = c.get(3).map(|m| m.as_str().trim().to_string()).filter(|s| !s.is_empty());
+            if !role.is_empty() && !active_roles.iter().any(|(_, r, _)| r.eq_ignore_ascii_case(&role)) {
+                active_roles.push((t, role, pane_model));
             }
         }
         if let Some(c) = cnt_re.captures(l) {
@@ -5755,19 +5756,32 @@ pub fn sync_agy_pane_subagents(conn: &Connection, peer_id: &str, plain_pane: &st
     let now = now_iso();
     let mut matched_ids: Vec<String> = Vec::new();
 
-    for (agent_type, role_name) in &active_roles {
+    for (agent_type, role_name, pane_model) in &active_roles {
         let lower_role = role_name.to_ascii_lowercase();
-        let existing_id: Option<String> = conn
-            .query_row(
-                "SELECT id FROM subagents
-                 WHERE peer_id = ?1
-                   AND LOWER(TRIM(name, '\"')) = ?2
-                 ORDER BY started_at DESC LIMIT 1",
-                params![peer_id, lower_role],
-                |r| r.get(0),
-            )
-            .optional()
-            .unwrap_or(None);
+        let trimmed_prefix = if lower_role.ends_with("...") || lower_role.ends_with('…') {
+            let p = lower_role.trim_end_matches(['.', '…']).trim_end();
+            if p.chars().count() >= 8 { p } else { "" }
+        } else {
+            ""
+        };
+        // Prefer canonical transcript rows (`agy:<uuid>`) over synthetic `agy:pane:...` rows, and
+        // match 80-column ellipsis-truncated footer roles by exact prefix so live subagents keep
+        // their true transcript model & token totals instead of spawning mis-labeled pane rows.
+        let mut qstmt = conn.prepare(
+            "SELECT id FROM subagents
+             WHERE peer_id = ?1
+               AND (
+                 LOWER(TRIM(name, '\"')) = ?2
+                 OR (?3 != '' AND SUBSTR(LOWER(TRIM(name, '\"')), 1, LENGTH(?3)) = ?3)
+               )
+             ORDER BY CASE WHEN id LIKE 'agy:pane:%' THEN 1 ELSE 0 END ASC,
+                      started_at DESC
+             LIMIT 8",
+        )?;
+        let existing_id: Option<String> = qstmt
+            .query_map(params![peer_id, lower_role, trimmed_prefix], |r| r.get::<_, String>(0))?
+            .filter_map(|r| r.ok())
+            .find(|id| !matched_ids.contains(id));
 
         if let Some(id) = existing_id {
             let _ = conn.execute(
@@ -5787,6 +5801,7 @@ pub fn sync_agy_pane_subagents(conn: &Connection, peer_id: &str, plain_pane: &st
                 .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
                 .collect();
             let id = format!("agy:pane:{}", slug.trim_matches('-'));
+            let fallback_model = pane_model.as_deref().unwrap_or("unknown");
             let _ = upsert_subagent(
                 conn,
                 &id,
@@ -5794,7 +5809,7 @@ pub fn sync_agy_pane_subagents(conn: &Connection, peer_id: &str, plain_pane: &st
                 "live-pane",
                 role_name,
                 agent_type,
-                "gemini-4-neon",
+                fallback_model,
                 None,
                 None,
                 "running",
@@ -13189,5 +13204,98 @@ model = "opus"
         // Tapping Refresh again clears the auto snooze cleanly.
         clear_auto_usage_probe_snooze(&ws, "claude");
         assert!(!is_auto_usage_probe_snoozed(&ws, "claude"));
+    }
+
+    #[test]
+    fn agy_pane_subagent_sync_matches_truncated_roles_and_preserves_true_model() {
+        let tmp = tempfile::tempdir().unwrap();
+        let conn = crate::db::open_db(&tmp.path().join("agy_sub.db")).unwrap();
+        let started = (Utc::now() - ChronoDuration::minutes(5)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+
+        // Real transcript row starts with alias `pro`, then child transcript resolves it to `gemini-4-hydrogen-tiered-xhigh`.
+        let child_uuid = "6429b408-e866-471c-97b0-a4a82f19a419";
+        let child_id = format!("agy:{child_uuid}");
+        upsert_subagent(
+            &conn,
+            &child_id,
+            "agy",
+            "0a523128",
+            "Ergo & LFM3 Pre-Hardware Shared-Engine Architecture Auditor (CPU-Only)",
+            "self",
+            "pro",
+            Some("Audit Ergo & LFM3"),
+            None,
+            "running",
+            &started,
+            0,
+            None,
+        )
+        .unwrap();
+
+        let tr_path = tmp
+            .path()
+            .join("brain")
+            .join(child_uuid)
+            .join(".system_generated")
+            .join("logs")
+            .join("transcript.jsonl");
+        std::fs::create_dir_all(tr_path.parent().unwrap()).unwrap();
+        std::fs::write(
+            &tr_path,
+            format!(
+                "{{\"created_at\":\"{}\",\"model\":\"gemini-4-hydrogen-tiered-xhigh\",\"input_tokens\":1000,\"cache_read_tokens\":500,\"output_tokens\":200}}\n",
+                now_iso()
+            ),
+        )
+        .unwrap();
+        let (deltas, total_new) = tail_agy_jsonl(
+            &conn,
+            "agy",
+            "tpurtell",
+            &tr_path,
+            true,
+            &|s| s.to_string(),
+        )
+        .unwrap();
+        assert_eq!((deltas, total_new), (1, 1700));
+        let model_after_tr: String = conn
+            .query_row("SELECT model FROM subagents WHERE id = ?1", params![child_id], |r| r.get(0))
+            .unwrap();
+        assert_eq!(model_after_tr, "gemini-4-hydrogen-tiered-xhigh");
+
+        // 80-column Agy pane truncates the role with `...` and shows another unknown-model subagent.
+        let pane = concat!(
+            "────────────────────────────────────────────────────────────────────────────────\n",
+            "> \n",
+            "────────────────────────────────────────────────────────────────────────────────\n",
+            "  ● Agent(self: Ergo & LFM3 Pre-Hardware Shared-Engine A...)  Running... · 3m31s\n",
+            "  ● Agent(self: Brand New Unseen Helper Task)  Running... · 10s\n",
+            "? for shortcuts         Gemini 4 Neon · xhigh · 2 subagent(s) · AI Credits: 8813\n",
+        );
+        sync_agy_pane_subagents(&conn, "agy", pane).unwrap();
+
+        // Canonical row stays `running` with true model, and NO duplicate `agy:pane:ergo-...` row is created.
+        let (st, m, toks): (String, String, i64) = conn
+            .query_row(
+                "SELECT status, model, total_tokens FROM subagents WHERE id = ?1",
+                params![child_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!((st.as_str(), m.as_str(), toks), ("running", "gemini-4-hydrogen-tiered-xhigh", 1700));
+        let total_rows: i64 = conn
+            .query_row("SELECT COUNT(*) FROM subagents WHERE peer_id = 'agy'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(total_rows, 2, "must not duplicate matched truncated subagent");
+
+        // Unmatched pane-only fallback row must NOT falsely hardcode `gemini-4-neon`.
+        let fallback_model: String = conn
+            .query_row(
+                "SELECT model FROM subagents WHERE id = 'agy:pane:brand-new-unseen-helper-task'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(fallback_model, "unknown");
     }
 }
