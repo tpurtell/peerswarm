@@ -377,7 +377,7 @@ fn confirm(a: &mut Alert, d: &Ds, now: i64) -> Option<String> {
 /// All the rules: what to save, and what to send once it's saved. It only uses what's passed in.
 fn step(mut s: Saved, input: &Input) -> (Saved, Vec<Next>) {
     let (now, mut out) = (input.now, Vec::new());
-    let before = s.alerts().cloned().collect::<Vec<_>>();
+    let before = s.prompt.iter().chain(s.other.iter()).cloned().collect::<Vec<_>>();
     // If the clock went back, times saved before that can't hold back new results.
     s.after = s.after.min(now);
     s.newest.take_if(|(at, ..)| *at > now + 2);
