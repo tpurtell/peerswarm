@@ -3009,10 +3009,21 @@ pub fn run(cli: Cli) -> Result<i32> {
             if json_mode {
                 println!("{text}");
             } else if apply {
-                println!("Removed {} | skipped {} live | failed {}", value["removed"].as_array().map_or(0, Vec::len),
+                let notes = |v: &serde_json::Value| {
+                    for n in v["notes"].as_array().into_iter().flatten().filter_map(|n| n.as_str()) {
+                        println!("      {n}");
+                    }
+                };
+                println!("Removed {} | skipped {} | failed {}", value["removed"].as_array().map_or(0, Vec::len),
                     value["skipped"].as_array().map_or(0, Vec::len), value["failed"].as_array().map_or(0, Vec::len));
                 for r in value["removed"].as_array().into_iter().flatten() {
                     println!("  [REMOVED] {:>10}  {}", gc::human_bytes(r["bytes"].as_u64().unwrap_or(0)), r["path"].as_str().unwrap_or(""));
+                    notes(r);
+                }
+                // Skips that freed nothing although nothing kept them (kache reclaiming 0 bytes).
+                for c in value["skipped"].as_array().into_iter().flatten().filter(|c| c["notes"].as_array().is_some_and(|n| !n.is_empty())) {
+                    println!("  [SKIPPED] {:>10}  {}", gc::human_bytes(c["bytes"].as_u64().unwrap_or(0)), c["path"].as_str().unwrap_or(""));
+                    notes(c);
                 }
                 for f in value["failed"].as_array().into_iter().flatten() {
                     println!("  [FAILED] {}: {}", f["path"].as_str().unwrap_or(""), f["error"].as_str().unwrap_or(""));
@@ -3025,6 +3036,9 @@ pub fn run(cli: Cli) -> Result<i32> {
                         let status = if reasons.is_empty() { "candidate".to_string() } else { format!("LIVE: {}", reasons.join("; ")) };
                         println!("  {:>10}  {}d  {}  [{status}]", gc::human_bytes(c["bytes"].as_u64().unwrap_or(0)),
                             c["age"].as_u64().unwrap_or(0) / 86400, c["path"].as_str().unwrap_or(""));
+                        for n in c["notes"].as_array().into_iter().flatten().filter_map(|n| n.as_str()) {
+                            println!("      {n}");
+                        }
                     }
                 }
             }

@@ -1239,7 +1239,8 @@ fn test_gc73_plan_apply_audit_and_worktree_remove() {
     let kache_log = tmp.path().join("kache-calls.log");
     write_exec(&c.join("tools").join(arch).join("kache"), &format!(
         "case \"$1\" in list) echo '{{\"entries\":[{{\"size\":1234,\"last_accessed\":\"2026-01-01 00:00:00\"}},{{\"size\":99,\"last_accessed\":\"2999-01-01 00:00:00\"}}]}}';;\n\
-         gc) echo \"$* KACHE_CACHE_DIR=$KACHE_CACHE_DIR\" >> '{}'; echo '{{\"entries_evicted\":1}}';; esac", kache_log.display()));
+         stats) echo '{{\"disk\":{{\"disk_private_bytes\":5000,\"cloned_into_targets_bytes\":0}}}}';;\n\
+         gc) echo \"$* KACHE_CACHE_DIR=$KACHE_CACHE_DIR\" >> '{}'; echo '{{\"success\":true,\"skipped\":false,\"entries_dropped\":1,\"disk_bytes_reclaimed\":1000}}';; esac", kache_log.display()));
     for p in [&wt_old, &wt_unit, &wt_pr, &wt_item, &ws.caches_dir, &scratch] {
         age_tree(p, 10);
     }
@@ -1249,7 +1250,8 @@ fn test_gc73_plan_apply_audit_and_worktree_remove() {
         "case \"$2\" in list-units) echo 'peerswarm-job-1.service loaded active running j';;\n\
          show) printf 'Id=peerswarm-job-1.service\\nExecStart={{ path=/bin/sh ; argv[]=/bin/sh -c make }}\\nWorkingDirectory={}\\n';; esac", wt_unit.display()));
     write_exec(&bin.join("docker"), &format!(
-        "case \"$1\" in ps) echo c1;; inspect) echo '{}';; esac", c.join("builds/mounted").canonicalize().unwrap().display()));
+        "case \"$1\" in ps) echo c1;; inspect) echo '[{{\"Id\":\"c1\",\"Name\":\"/m\",\"State\":{{\"Running\":true}},\"Mounts\":[{{\"Source\":\"{}\"}}]}}]';; esac",
+        c.join("builds/mounted").canonicalize().unwrap().display()));
     write_exec(&bin.join("gh"), &format!("echo '[{{\"headRefName\":\"{pr_branch}\"}}]'"));
     let toml_path = root.join("peerswarm.toml");
     let toml = std::fs::read_to_string(&toml_path).unwrap().replace("[github]\nenabled = false", "[github]\nenabled = true\nrepo = \"o/r\"");
@@ -1345,6 +1347,8 @@ fn test_gc73_plan_apply_audit_and_worktree_remove() {
     removed.sort();
     assert_eq!(removed, want, "{rep:#}");
     assert!(rep["failed"].as_array().unwrap().is_empty(), "{rep:#}");
+    let kache_rm = rep["removed"].as_array().unwrap().iter().find(|r| r["kind"] == "kache").unwrap();
+    assert_eq!(kache_rm["bytes"], 1000, "the bytes kache reclaimed, not the preview's 1234: {kache_rm:#}");
     for p in [&wt_unit, &wt_pr, &wt_item, &wt_fresh, &c.join("builds/pinned"), &c.join("builds/mounted"), &c.join("builds/open-file"),
               &scratch.join("busy-scratch"), &c.join("sccache"), &ws.peer_main_worktree("codex")] {
         assert!(p.is_dir(), "live or protected path removed: {}", p.display());

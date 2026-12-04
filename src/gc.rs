@@ -94,11 +94,20 @@ pub fn disk_report(
     })
 }
 
+/// One mount of one container, as `docker inspect` reports it.
+struct DockerMount {
+    source: PathBuf,
+    running: bool,
+    name: String,
+    short_id: String,
+}
+
 enum DockerMountState {
-    Mounts(Vec<PathBuf>),
+    Mounts(Vec<DockerMount>),
     Unavailable(String),
 }
 
+/// Every mount of every container (`docker ps -a`), with whether that container is running.
 fn live_docker_bind_sources(docker: &str) -> DockerMountState {
     let ids = match run_probe(docker, &["ps", "-aq"]) {
         Ok(Some(out)) => out,
@@ -109,15 +118,69 @@ fn live_docker_bind_sources(docker: &str) -> DockerMountState {
     if ids.is_empty() {
         return DockerMountState::Mounts(Vec::new());
     }
-    let mut args = vec!["inspect", "--format", "{{range .Mounts}}{{.Source}}\n{{end}}"];
+    let mut args = vec!["inspect"];
     args.extend(ids);
     match run_probe(docker, &args) {
-        Ok(out) => DockerMountState::Mounts(
-            out.unwrap_or_default().lines().map(str::trim).filter(|l| !l.is_empty())
-                .map(|l| { let p = PathBuf::from(l); p.canonicalize().unwrap_or(p) }).collect(),
-        ),
+        Ok(out) => match parse_docker_inspect(&out.unwrap_or_default()) {
+            Ok(v) => DockerMountState::Mounts(v),
+            Err(e) => DockerMountState::Unavailable(format!("docker inspect output unreadable: {e}")),
+        },
         Err(e) => DockerMountState::Unavailable(e),
     }
+}
+
+fn parse_docker_inspect(out: &str) -> Result<Vec<DockerMount>, String> {
+    #[derive(Deserialize)]
+    struct Container {
+        #[serde(rename = "Id", default)]
+        id: String,
+        #[serde(rename = "Name", default)]
+        name: String,
+        #[serde(rename = "State", default)]
+        state: Option<State>,
+        #[serde(rename = "Mounts", default)]
+        mounts: Option<Vec<Mount>>,
+    }
+    #[derive(Deserialize)]
+    struct State {
+        #[serde(rename = "Running", default)]
+        running: bool,
+        #[serde(rename = "Paused", default)]
+        paused: bool,
+        #[serde(rename = "Restarting", default)]
+        restarting: bool,
+    }
+    #[derive(Deserialize)]
+    struct Mount {
+        #[serde(rename = "Source", default)]
+        source: String,
+    }
+    let all: Vec<Container> = serde_json::from_str(out).map_err(|e| e.to_string())?;
+    let mut v = Vec::new();
+    for c in all {
+        let running = c.state.as_ref().is_some_and(|s| s.running || s.paused || s.restarting);
+        let name = c.name.trim_start_matches('/').to_string();
+        let short_id: String = c.id.chars().take(12).collect();
+        for m in c.mounts.unwrap_or_default().into_iter().filter(|m| !m.source.is_empty()) {
+            let p = PathBuf::from(&m.source);
+            v.push(DockerMount { source: p.canonicalize().unwrap_or(p), running, name: name.clone(), short_id: short_id.clone() });
+        }
+    }
+    Ok(v)
+}
+
+/// Why container mount `m` keeps `canon`, if it does. A mount of the repo root, the state root, the
+/// cache root or any folder above them is a broad context mount (a duel container mounts the repo
+/// read-only, say) and keeps nothing under it. Any other mount keeps its source and everything
+/// under it; a running container's mount also keeps every folder above it, since removing one of
+/// them would remove what the container uses. A stopped container's mount keeps nothing above it.
+fn container_mount_reason(m: &DockerMount, canon: &Path, broad: &[PathBuf]) -> Option<String> {
+    if broad.iter().any(|b| b.starts_with(&m.source)) {
+        return None;
+    }
+    let hit = canon.starts_with(&m.source) || (m.running && m.source.starts_with(canon));
+    hit.then(|| format!("container mount {} ({} {}, {})", m.source.display(), if m.name.is_empty() { "unnamed" } else { &m.name },
+        m.short_id, if m.running { "running" } else { "stopped" }))
 }
 
 fn find_rust_target_dirs(roots: &[PathBuf]) -> Vec<DiskEntry> {
@@ -367,6 +430,10 @@ pub struct Candidate {
     pub branch: Option<String>,
     pub live: bool,
     pub live_reasons: Vec<String>,
+    /// What else to know about this path that does not keep it: for `kache`, how its size was
+    /// found and what kache suggests running next.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub notes: Vec<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -382,9 +449,12 @@ pub struct Plan {
 pub struct Removal {
     pub kind: String,
     pub path: String,
+    /// Bytes freed: the folder's size, or for `kache` the disk bytes kache says it reclaimed.
     pub bytes: u64,
     pub archive: Vec<String>,
     pub audit_event_id: i64,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub notes: Vec<String>,
 }
 
 #[derive(Debug, Default, Serialize)]
@@ -429,6 +499,8 @@ struct LiveContext {
     db_refs: Vec<DbRef>,
     units: Result<Vec<String>, String>,
     docker: DockerMountState,
+    /// Repo, state and cache roots (canonical): a mount at or above one of them keeps nothing.
+    broad_roots: Vec<PathBuf>,
     pr_heads: Option<Result<HashSet<String>, String>>,
     pins: Result<Vec<PathBuf>, String>,
 }
@@ -439,6 +511,7 @@ impl LiveContext {
             db_refs: load_db_refs(ws, conn)?,
             units: active_user_units(&probes.systemctl),
             docker: live_docker_bind_sources(&probes.docker),
+            broad_roots: [&ws.repo_root, &ws.state_dir, &ws.caches_dir].iter().map(|p| p.canonicalize().unwrap_or_else(|_| p.to_path_buf())).collect(),
             pr_heads: (want_prs && ws.config.github.enabled).then(|| open_pr_heads(ws, &probes.gh)),
             pins: load_pins(&ws.caches_dir),
         })
@@ -501,9 +574,7 @@ impl LiveContext {
         }
         match &self.docker {
             DockerMountState::Mounts(ms) => {
-                for m in ms.iter().filter(|m| m.starts_with(&canon) || canon.starts_with(m)) {
-                    reasons.push(format!("container mount {}", m.display()));
-                }
+                reasons.extend(ms.iter().filter_map(|m| container_mount_reason(m, &canon, &self.broad_roots)));
             }
             DockerMountState::Unavailable(e) => reasons.push(format!("container check failed (fail closed): {e}")),
         }
@@ -517,7 +588,7 @@ impl LiveContext {
             (Some(_), Some(Err(e))) => reasons.push(format!("open-PR check failed (fail closed): {e}")),
             _ => {}
         }
-        Candidate { kind: kind.into(), path: ps, bytes, age, owner, branch, live: !reasons.is_empty(), live_reasons: reasons }
+        Candidate { kind: kind.into(), path: ps, bytes, age, owner, branch, live: !reasons.is_empty(), live_reasons: reasons, notes: Vec::new() }
     }
 }
 
@@ -749,7 +820,25 @@ fn kind_paths(ws: &Workspace, kind: &str) -> Vec<(PathBuf, Option<String>)> {
     }
 }
 
-/// `kache` evicts its own entries (lock-aware); we only size what `kache gc --max-age` would drop.
+/// kache's `next` suggestions (`{"argv": [...], "why": "..."}`) as one line each.
+fn kache_next_hints(v: &serde_json::Value) -> Vec<String> {
+    v["next"].as_array().into_iter().flatten().filter_map(|n| {
+        let argv: Vec<&str> = n["argv"].as_array()?.iter().filter_map(|a| a.as_str()).collect();
+        if argv.is_empty() {
+            return None;
+        }
+        Some(match n["why"].as_str().filter(|w| !w.is_empty()) {
+            Some(why) => format!("kache suggests next: {} ({why})", argv.join(" ")),
+            None => format!("kache suggests next: {}", argv.join(" ")),
+        })
+    }).collect()
+}
+
+/// `kache` evicts its own entries (lock-aware). The size is what evicting the entries unused for
+/// `older_days` could free on disk: their total size, but never more than kache's private disk
+/// bytes (`kache stats --json`), since entries cloned into build targets free nothing until those
+/// targets go. kache reports the private bytes for the whole store, not per entry, so this is an
+/// upper bound.
 fn kache_candidate(ws: &Workspace, older_days: u64) -> Option<Candidate> {
     let arch = std::env::consts::ARCH;
     let dir = ws.caches_dir.join("kache").join(arch);
@@ -758,25 +847,50 @@ fn kache_candidate(ws: &Workspace, older_days: u64) -> Option<Candidate> {
     }
     let bin = ws.caches_dir.join("tools").join(arch).join("kache");
     let mut c = Candidate { kind: "kache".into(), path: dir.display().to_string(), bytes: 0, age: older_days * 86400,
-        owner: None, branch: None, live: false, live_reasons: Vec::new() };
-    let listed = Command::new(&bin).args(["list", "--json", "--no-pager"]).env("KACHE_CACHE_DIR", &dir).output();
-    let entries = match &listed {
+        owner: None, branch: None, live: false, live_reasons: Vec::new(), notes: Vec::new() };
+    let json = |args: &[&str]| match Command::new(&bin).args(args).env("KACHE_CACHE_DIR", &dir).output() {
         Ok(o) if o.status.success() => serde_json::from_slice::<serde_json::Value>(&o.stdout).ok(),
         _ => None,
     };
-    let Some(entries) = entries.as_ref().and_then(|v| v["entries"].as_array()) else {
+    let listed = json(&["list", "--json", "--no-pager"]);
+    let Some(entries) = listed.as_ref().and_then(|v| v["entries"].as_array()) else {
         c.live = true;
         c.live_reasons.push(format!("`{} list` failed (fail closed)", bin.display()));
         return Some(c);
     };
     let cutoff = chrono::Utc::now().naive_utc() - chrono::Duration::days(older_days as i64);
+    let mut unused = 0u64;
     for e in entries {
         let last = e["last_accessed"].as_str().and_then(|s| chrono::NaiveDateTime::parse_from_str(s, "%Y-%m-%d %H:%M:%S").ok());
         if last.map(|t| t < cutoff).unwrap_or(false) {
-            c.bytes += e["size"].as_u64().unwrap_or(0);
+            unused += e["size"].as_u64().unwrap_or(0);
         }
     }
-    (c.bytes > 0).then_some(c)
+    if unused == 0 {
+        return None;
+    }
+    let stats = json(&["stats", "--json"]);
+    match stats.as_ref().and_then(|s| s["disk"]["disk_private_bytes"].as_u64().map(|p| (s, p))) {
+        Some((s, private)) => {
+            c.bytes = unused.min(private);
+            let cloned = s["disk"]["cloned_into_targets_bytes"].as_u64().unwrap_or(0);
+            c.notes.push(format!(
+                "at most {}: entries unused for {older_days} day(s) hold {}, but kache can free only its private disk bytes ({} for the whole store); {} is cloned into build targets and is freed only when those targets are cleaned",
+                human_bytes(c.bytes), human_bytes(unused), human_bytes(private), human_bytes(cloned)));
+            let next = kache_next_hints(s);
+            if private == 0 {
+                c.live = true;
+                c.live_reasons.push(format!("kache can free nothing on disk now: all of its store is cloned into build targets{}",
+                    if next.is_empty() { String::new() } else { format!("; {}", next.join("; ")) }));
+            }
+            c.notes.extend(next);
+        }
+        None => {
+            c.bytes = unused;
+            c.notes.push(format!("`{} stats --json` gave no private disk size, so this is the entries' total size; kache may free much less, since entries cloned into build targets free nothing", bin.display()));
+        }
+    }
+    Some(c)
 }
 
 fn candidates(ws: &Workspace, conn: &Connection, ctx: &LiveContext, kind: &str, older_days: u64) -> Vec<Candidate> {
@@ -883,6 +997,8 @@ fn apply_only(ws: &Workspace, conn: &Connection, host: &str, kinds: &[&str], old
                 continue;
             }
             match remove_candidate(ws, conn, host, &c, actor, false, &fresh.pins, older_days) {
+                // kache freed nothing: it is listed as skipped, with kache's own result, not as removed.
+                Ok(r) if r.kind == "kache" && r.bytes == 0 => rep.skipped.push(Candidate { bytes: 0, notes: r.notes, ..c }),
                 Ok(r) => rep.removed.push(r),
                 Err(e) => rep.failed.push(serde_json::json!({"kind": c.kind, "path": c.path, "error": format!("{e:#}")})),
             }
@@ -992,7 +1108,13 @@ fn remove_candidate(ws: &Workspace, conn: &Connection, host: &str, c: &Candidate
     let mut details = provenance(host, actor);
     details["kind"] = c.kind.clone().into();
     details["path"] = c.path.clone().into();
-    details["bytes"] = c.bytes.into();
+    if c.kind == "kache" {
+        // The audit row shows what kache freed (set once it has run), never the preview's estimate.
+        details["planned_bytes"] = c.bytes.into();
+        details["bytes"] = 0.into();
+    } else {
+        details["bytes"] = c.bytes.into();
+    }
     details["forced"] = forced.into();
     details["overridden_reasons"] = if forced { c.live_reasons.clone().into() } else { serde_json::json!([]) };
     details["archive"] = archive.clone().into();
@@ -1005,6 +1127,8 @@ fn remove_candidate(ws: &Workspace, conn: &Connection, host: &str, c: &Candidate
         let rows: Vec<String> = stmt.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
         rows.into_iter().filter(|r| Path::new(r).canonicalize().map(|x| x == path).unwrap_or(false) || *r == c.path).collect()
     } else { Vec::new() };
+    // For kache: (disk bytes reclaimed, notes), from kache's own result.
+    let mut kache_gc: Option<(u64, Vec<String>)> = None;
     let res: Result<String> = match c.kind.as_str() {
         "worktrees" => (|| {
             let owner_repo = crate::state::owning_repo_for_worktree(&path).ok_or_else(|| anyhow::anyhow!("no owning repository"))?;
@@ -1021,14 +1145,35 @@ fn remove_candidate(ws: &Workspace, conn: &Connection, host: &str, c: &Candidate
             if !o.status.success() {
                 bail!("kache gc failed: {}", String::from_utf8_lossy(&o.stderr).trim());
             }
-            Ok(format!("evicted: {}", String::from_utf8_lossy(&o.stdout).trim()))
+            let out = String::from_utf8_lossy(&o.stdout).trim().to_string();
+            let v: serde_json::Value = serde_json::from_str(&out).map_err(|e| anyhow::anyhow!("kache gc gave no JSON result ({e}): {out}"))?;
+            if v["success"].as_bool() == Some(false) {
+                bail!("kache gc reported failure: {out}");
+            }
+            let Some(reclaimed) = v["disk_bytes_reclaimed"].as_u64() else {
+                bail!("kache gc did not say how many disk bytes it reclaimed: {out}");
+            };
+            let skipped = v["skipped"].as_bool().unwrap_or(false);
+            let dropped = v["entries_dropped"].as_u64().unwrap_or(0);
+            details["kache"] = v.clone();
+            let mut notes = vec![format!("kache gc reclaimed {} on disk (skipped={skipped}, entries dropped {dropped}; the preview estimated at most {})",
+                human_bytes(reclaimed), human_bytes(c.bytes))];
+            notes.extend(kache_next_hints(&v));
+            let verb = if reclaimed == 0 { "skipped" } else { "evicted" };
+            let summary = format!("{verb}: {}", notes.join("; "));
+            kache_gc = Some((reclaimed, notes));
+            Ok(summary)
         })(),
         _ => std::fs::remove_dir_all(&path).map(|_| "removed".to_string()).map_err(Into::into),
     };
     details["result"] = match &res { Ok(r) => r.clone(), Err(e) => format!("failed: {e:#}") }.into();
+    if let Some((reclaimed, _)) = &kache_gc {
+        details["bytes"] = (*reclaimed).into();
+    }
     conn.execute("UPDATE events SET details_json = ?1 WHERE id = ?2", params![details.to_string(), id])?;
     res?;
-    Ok(Removal { kind: c.kind.clone(), path: c.path.clone(), bytes: c.bytes, archive, audit_event_id: id })
+    let (bytes, notes) = kache_gc.unwrap_or((c.bytes, Vec::new()));
+    Ok(Removal { kind: c.kind.clone(), path: c.path.clone(), bytes, archive, audit_event_id: id, notes })
 }
 
 /// Audit rows, newest first, optionally for one host.
@@ -1090,6 +1235,19 @@ mod tests {
 
     fn quiet() -> Probes {
         Probes { systemctl: "true".into(), docker: "true".into(), gh: "true".into() }
+    }
+
+    /// A fake `docker`: `ps -aq` lists the containers and `inspect` prints them as docker does.
+    /// Each container is (id, name, running, mount sources).
+    fn fake_docker(dir: &Path, name: &str, containers: &[(&str, &str, bool, Vec<PathBuf>)]) -> String {
+        let all: Vec<serde_json::Value> = containers.iter().map(|(id, n, running, mounts)| serde_json::json!({
+            "Id": id, "Name": format!("/{n}"), "State": {"Status": if *running { "running" } else { "exited" }, "Running": running},
+            "Mounts": mounts.iter().map(|m| serde_json::json!({"Type": "bind", "Source": m.display().to_string(), "RW": false})).collect::<Vec<_>>(),
+        })).collect();
+        let json = dir.join(format!("{name}.json"));
+        std::fs::write(&json, serde_json::to_vec(&all).unwrap()).unwrap();
+        let ids: Vec<&str> = containers.iter().map(|c| c.0).collect();
+        fake(dir, name, &format!("case \"$1\" in ps) echo '{}';; inspect) cat '{}';; esac", ids.join(" "), json.display()))
     }
 
     fn reasons(ctx: &LiveContext, ws: &Workspace, conn: &Connection, kind: &str, p: &Path) -> Vec<String> {
@@ -1215,13 +1373,15 @@ mod tests {
         let p = Probes { systemctl: fake(&bin, "sc-bad", "exit 1"), ..probes.clone() };
         assert!(get(&p).iter().any(|x| x.starts_with("systemd user-unit check failed (fail closed)")));
 
-        // Container mounts (running or stopped) of the path or a parent; docker failure fails closed.
-        let docker = |src: &Path| fake(&bin, "docker", &format!("case \"$1\" in ps) echo c1;; inspect) echo '{}';; esac", src.display()));
+        // Container mounts of the path, something in it, or a parent; docker failure fails closed.
+        let docker = |src: &Path| fake_docker(&bin, "docker", &[("c1aaaaaaaaaaaaaa", "c1", true, vec![src.to_path_buf()])]);
         let p = Probes { docker: docker(&canon.join("src")), ..probes.clone() };
         assert!(get(&p).iter().any(|x| x.starts_with("container mount ")));
         let p = Probes { docker: docker(&ws.peers_dir), ..probes.clone() };
         assert!(get(&p).iter().any(|x| x.starts_with("container mount ")));
         let p = Probes { docker: fake(&bin, "dk-bad", "exit 1"), ..probes.clone() };
+        assert!(get(&p).iter().any(|x| x.starts_with("container check failed (fail closed)")));
+        let p = Probes { docker: fake(&bin, "dk-junk", "case \"$1\" in ps) echo c1;; inspect) echo /not/json;; esac"), ..probes.clone() };
         assert!(get(&p).iter().any(|x| x.starts_with("container check failed (fail closed)")));
     }
 
@@ -1370,4 +1530,123 @@ mod tests {
         assert!(rep.removed.iter().any(|r| r.path.ends_with("old-c")) && !c.exists(), "{:?}", rep.failed);
     }
 
+
+    /// Container mounts: a mount of the repo, state or cache root (or above them) is broad context and
+    /// keeps nothing under it, running or not. A running container's narrower mount keeps its source,
+    /// what is under it and every folder above it; a stopped container's keeps only its source and
+    /// what is under it. Each reason names the container.
+    #[test]
+    fn test_item265_container_mounts_broad_running_and_stopped() {
+        let (t, ws, conn) = scratch_ws(false);
+        let x = ws.caches_dir.join("builds/x");
+        std::fs::create_dir_all(x.join("sub")).unwrap();
+        let (x, sub) = (x.canonicalize().unwrap(), x.join("sub").canonicalize().unwrap());
+        let bin = t.path().join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let container = |name: &str, running: bool, mounts: Vec<PathBuf>| -> Vec<String> {
+            let docker = fake_docker(&bin, name, &[("0123456789abcdef0123", name, running, mounts)]);
+            let ctx = LiveContext::load(&ws, &conn, &Probes { docker, ..quiet() }, false).unwrap();
+            reasons(&ctx, &ws, &conn, "builds", &x).into_iter().filter(|r| r.contains("container")).collect()
+        };
+        let root = ws.repo_root.canonicalize().unwrap();
+        // Broad mounts keep nothing: a stopped or running container mounting the repo root (read-only,
+        // as duel containers do), the state root, the cache root or a folder above them.
+        assert_eq!(container("stopped-repo", false, vec![root.clone()]), Vec::<String>::new());
+        for (i, broad) in [root.clone(), ws.state_dir.clone(), ws.caches_dir.clone(), root.parent().unwrap().to_path_buf(), PathBuf::from("/")].into_iter().enumerate() {
+            assert_eq!(container(&format!("running-broad-{i}"), true, vec![broad.clone()]), Vec::<String>::new(), "{}", broad.display());
+        }
+        // A running container mounting builds/x keeps it, and names itself; the same container with the
+        // read-only repo-root mount as well still keeps it through the narrow mount only.
+        let r = container("running-x", true, vec![x.clone()]);
+        assert_eq!(r, vec![format!("container mount {} (running-x 0123456789ab, running)", x.display())]);
+        let r = container("running-both", true, vec![root.clone(), x.clone()]);
+        assert_eq!(r, vec![format!("container mount {} (running-both 0123456789ab, running)", x.display())]);
+        // A running container mounting builds/x/sub keeps builds/x (removing it would remove the mount).
+        let r = container("running-sub", true, vec![sub.clone()]);
+        assert_eq!(r, vec![format!("container mount {} (running-sub 0123456789ab, running)", sub.display())]);
+        // A stopped container keeps its own mount and what is under it, never a folder above it.
+        assert_eq!(container("stopped-sub", false, vec![sub.clone()]), Vec::<String>::new());
+        let r = container("stopped-x", false, vec![x.clone()]);
+        assert_eq!(r, vec![format!("container mount {} (stopped-x 0123456789ab, stopped)", x.display())]);
+        let builds = ws.caches_dir.join("builds").canonicalize().unwrap();
+        let r = container("stopped-builds", false, vec![builds.clone()]);
+        assert_eq!(r, vec![format!("container mount {} (stopped-builds 0123456789ab, stopped)", builds.display())]);
+        // Unrelated mounts keep nothing.
+        assert!(container("running-other", true, vec![t.path().join("elsewhere"), ws.caches_dir.join("builds/x-2")]).is_empty());
+        // The whole plan: with only broad and stopped-above mounts, builds/x is a candidate again.
+        age(&sub, 10);
+        age(&x, 10);
+        let docker = fake_docker(&bin, "docker-plan", &[
+            ("aaaaaaaaaaaaaaaa", "duel", true, vec![root.clone()]),
+            ("bbbbbbbbbbbbbbbb", "old-wip", false, vec![root.clone(), sub.clone()]),
+        ]);
+        let preview = plan(&ws, &conn, "h", &["builds"], 3, &Probes { docker, ..quiet() }).unwrap();
+        let c = preview.categories["builds"].iter().find(|c| c.path == x.display().to_string()).expect("builds/x listed");
+        assert!(!c.live, "{:?}", c.live_reasons);
+    }
+
+    /// kache: the preview is sized by what kache can free on disk (at most its private bytes), and
+    /// an apply reports the disk bytes kache says it reclaimed. A gc that reclaims nothing is listed
+    /// as skipped with kache's own result and its next suggestion, never as removed.
+    #[test]
+    fn test_item265_kache_reports_what_it_reclaimed() {
+        let (_t, ws, conn) = scratch_ws(false);
+        let arch = std::env::consts::ARCH;
+        let store = ws.caches_dir.join("kache").join(arch);
+        std::fs::create_dir_all(&store).unwrap();
+        let tools = ws.caches_dir.join("tools").join(arch);
+        std::fs::create_dir_all(&tools).unwrap();
+        let next = r#"[{"argv":["kache","clean","--tracked","--stale","14d","--dry-run"],"why":"tracked build outputs still hold blocks"}]"#;
+        let set_kache = |private: u64, reclaimed: u64| {
+            let gc = format!(r#"{{"schema_version":1,"command":"gc","success":true,"skipped":{},"entries":2,"entries_dropped":{},"store_bytes_removed":0,"disk_bytes_reclaimed":{reclaimed},"next":{next}}}"#,
+                reclaimed == 0, u64::from(reclaimed > 0));
+            let stats = format!(r#"{{"disk":{{"store_bytes":5000,"disk_private_bytes":{private},"cloned_into_targets_bytes":{}}},"next":{next}}}"#, 5000 - private);
+            let list = r#"{"entries":[{"size":1234,"last_accessed":"2026-01-01 00:00:00"},{"size":99,"last_accessed":"2999-01-01 00:00:00"}]}"#;
+            fake(&tools, "kache", &format!("case \"$1\" in list) echo '{list}';; stats) echo '{stats}';; gc) echo '{gc}';; esac"));
+        };
+        let actor = Actor::new(&ws, "operator-ui", None).unwrap();
+        let notes = |c: &Candidate| c.notes.join("; ");
+
+        // Sized by private bytes (500), not by the 1234 bytes of unused entries; kache's hint is shown.
+        set_kache(500, 0);
+        let preview = plan(&ws, &conn, "h", &["kache"], 3, &quiet()).unwrap();
+        let c = &preview.categories["kache"][0];
+        assert_eq!((c.bytes, c.live), (500, false), "{c:?}");
+        assert!(notes(c).contains("1.2 KiB") && notes(c).contains("kache suggests next: kache clean --tracked --stale 14d --dry-run"), "{c:?}");
+
+        // kache reclaims 0: reported as 0 and skipped, with its result and hint; the audit row says 0.
+        let rep = apply(&ws, &conn, "h", &["kache"], 3, &actor, &quiet()).unwrap();
+        assert!(rep.removed.is_empty() && rep.failed.is_empty(), "{:?} {:?}", rep.removed, rep.failed);
+        assert_eq!(rep.skipped.len(), 1);
+        let s = &rep.skipped[0];
+        assert_eq!((s.kind.as_str(), s.bytes), ("kache", 0));
+        assert!(notes(s).contains("kache gc reclaimed 0 B on disk (skipped=true, entries dropped 0; the preview estimated at most 500 B)"), "{s:?}");
+        assert!(notes(s).contains("kache suggests next: kache clean --tracked --stale 14d --dry-run"), "{s:?}");
+        let row = &audit(&conn, Some("h"), 1).unwrap()[0];
+        assert_eq!((row["bytes"].as_u64(), row["planned_bytes"].as_u64()), (Some(0), Some(500)), "{row:#}");
+        assert!(row["result"].as_str().unwrap().starts_with("skipped: kache gc reclaimed 0 B"), "{row:#}");
+        assert_eq!(row["kache"]["skipped"], true);
+
+        // kache reclaims 321: removed shows 321, the bytes freed, not the preview's 500.
+        set_kache(500, 321);
+        let rep = apply(&ws, &conn, "h", &["kache"], 3, &actor, &quiet()).unwrap();
+        assert_eq!(rep.removed.iter().map(|r| (r.kind.as_str(), r.bytes)).collect::<Vec<_>>(), vec![("kache", 321)], "{:?}", rep.skipped);
+        assert_eq!(audit(&conn, Some("h"), 1).unwrap()[0]["bytes"].as_u64(), Some(321));
+
+        // No private bytes at all: kept with the reason and hint, and kache gc is not run.
+        set_kache(0, 0);
+        let preview = plan(&ws, &conn, "h", &["kache"], 3, &quiet()).unwrap();
+        let c = &preview.categories["kache"][0];
+        assert!(c.live && c.bytes == 0, "{c:?}");
+        assert!(c.live_reasons[0].starts_with("kache can free nothing on disk now") && c.live_reasons[0].contains("kache clean --tracked"), "{c:?}");
+        let rows = audit(&conn, Some("h"), 10).unwrap().len();
+        let rep = apply(&ws, &conn, "h", &["kache"], 3, &actor, &quiet()).unwrap();
+        assert!(rep.removed.is_empty() && rep.skipped.len() == 1 && audit(&conn, Some("h"), 10).unwrap().len() == rows);
+
+        // A gc result without the reclaimed bytes is a failure, not a removal.
+        fake(&tools, "kache", &format!(r#"case "$1" in list) echo '{{"entries":[{{"size":7,"last_accessed":"2026-01-01 00:00:00"}}]}}';; stats) echo '{{"disk":{{"disk_private_bytes":7}}}}';; gc) echo '{{"entries_evicted":1}}';; esac"#));
+        let rep = apply(&ws, &conn, "h", &["kache"], 3, &actor, &quiet()).unwrap();
+        assert!(rep.removed.is_empty() && rep.failed.len() == 1, "{:?}", rep.failed);
+        assert!(rep.failed[0]["error"].as_str().unwrap().contains("did not say how many disk bytes"));
+    }
 }
