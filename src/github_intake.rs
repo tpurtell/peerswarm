@@ -1216,19 +1216,29 @@ struct ThreadPage {
     stats: Option<Value>,
 }
 
+// A closed/merged PR parent is lifecycle context, not an actionable Now alert.
+// The comment rows (including the owner's own direct/review comments) retain
+// their independent revisions and activity. Do not mutate cached read marks,
+// even for historically cached closed PRs; Work -> Inbound remains unchanged.
+const NOW_ALERTABLE: &str = "NOT (e.kind='pr' AND LOWER(COALESCE(e.state,'')) IN ('closed','merged'))";
+
 // Group once per query, without applying role/activity/state until after the
 // parent has been resolved. Facets use the same membership predicates as rows.
-const THREAD_GROUPS: &str = r#"WITH grouped AS (
+fn thread_groups() -> String {
+    format!(r#"WITH grouped AS (
     SELECT e.repo,e.number,MAX(e.updated_at) latest_at,MAX(a.seq) through,
       COUNT(*) entry_count,
-      SUM(e.read_revision IS NULL OR e.read_revision<>e.revision) unread_count,
-      SUM(e.author_role='owner' AND (e.read_revision IS NULL OR e.read_revision<>e.revision)) owner_unread,
-      SUM(e.author_role='contributor' AND (e.read_revision IS NULL OR e.read_revision<>e.revision)) contributor_unread,
+      SUM((e.read_revision IS NULL OR e.read_revision<>e.revision)
+          AND (?10 IS NULL OR {NOW_ALERTABLE})) unread_count,
+      SUM(e.author_role='owner' AND (e.read_revision IS NULL OR e.read_revision<>e.revision)
+          AND (?10 IS NULL OR {NOW_ALERTABLE})) owner_unread,
+      SUM(e.author_role='contributor' AND (e.read_revision IS NULL OR e.read_revision<>e.revision)
+          AND (?10 IS NULL OR {NOW_ALERTABLE})) contributor_unread,
       SUM(e.author_role='owner') owner_entries,
       SUM(e.author_role='contributor') contributor_entries,
-      MAX((e.read_revision IS NULL OR e.read_revision<>e.revision)
+      MAX((e.read_revision IS NULL OR e.read_revision<>e.revision) AND {NOW_ALERTABLE}
           AND a.seq>(SELECT through FROM gh_intake_tile_ack WHERE singleton=1)) now_any,
-      MAX(e.author_role='contributor' AND (e.read_revision IS NULL OR e.read_revision<>e.revision)
+      MAX(e.author_role='contributor' AND (e.read_revision IS NULL OR e.read_revision<>e.revision) AND {NOW_ALERTABLE}
           AND a.seq>(SELECT through FROM gh_intake_tile_ack WHERE singleton=1)) now_others
     FROM gh_intake e JOIN gh_intake_activity a ON a.entry_id=e.id
     WHERE e.number>0 AND (?3 IS NULL OR (e.repo=?3 AND e.number=?4))
@@ -1258,7 +1268,8 @@ const THREAD_GROUPS: &str = r#"WITH grouped AS (
       CASE WHEN ?2='new' THEN role_new WHEN ?2='seen' THEN role_any AND unread_count=0 ELSE role_any END act_match,
       (?7 IS NULL OR (?7='open' AND lifecycle<>'closed') OR (?7='closed' AND lifecycle='closed')) state_match
     FROM base
-)"#;
+)"#)
+}
 
 fn thread_summaries(
     conn: &Connection,
@@ -1308,7 +1319,8 @@ fn thread_summaries(
         _ => return Err(IntakeError::Invalid("invalid thread sort")),
     };
     let (repo, number) = key.map_or((None, None), |(r, n)| (Some(r), Some(n)));
-    let sql = format!(r#"{THREAD_GROUPS}
+    let thread_groups = thread_groups();
+    let sql = format!(r#"{thread_groups}
         SELECT g.repo,g.number,g.kind,g.title,g.state,g.url,g.latest_at,g.latest_id,
           g.entry_count,g.unread_count,g.owner_unread,g.contributor_unread,g.through,
           (SELECT l.item_id FROM gh_intake_work_items l WHERE l.repo=g.repo AND l.number=g.number)
@@ -1327,7 +1339,7 @@ fn thread_summaries(
     let stats = if include_stats {
         // Each facet drops ONLY its own dimension, keeping the other filters.
         // Open includes unknown; Others and Me may overlap on mixed threads.
-        let sql = format!(r#"{THREAD_GROUPS}
+        let sql = format!(r#"{thread_groups}
           SELECT COALESCE(SUM(act_match AND state_match),0),
             COALESCE(SUM(state_match AND role_new),0),
             COALESCE(SUM(state_match AND role_any AND unread_count=0),0),
@@ -1723,17 +1735,18 @@ pub fn tile_counts(conn: &Connection) -> IntakeResult<TileCounts> {
     // Snapshot callers pass a connection outside any active transaction.
     let tx = conn.unchecked_transaction()?;
     let through = current_activity(&tx)?;
-    let mut counts = tx.query_row(
-        "WITH pending AS (
+    let sql = format!("WITH pending AS (
            SELECT e.repo,e.number,
              MAX(e.author_role='owner') owner,MAX(e.author_role='contributor') contributor
            FROM gh_intake e JOIN gh_intake_activity a ON a.entry_id=e.id
            WHERE e.number>0 AND (e.read_revision IS NULL OR e.read_revision<>e.revision)
+             AND {NOW_ALERTABLE}
              AND a.seq>(SELECT through FROM gh_intake_tile_ack WHERE singleton=1)
            GROUP BY e.repo,e.number
          ) SELECT COUNT(*),COALESCE(SUM(owner),0),COALESCE(SUM(contributor),0),
-              COALESCE(SUM(owner AND NOT contributor),0) FROM pending",
-        [], |r| Ok(TileCounts { unread:r.get(0)?, owner_unread:r.get(1)?,
+              COALESCE(SUM(owner AND NOT contributor),0) FROM pending");
+    let mut counts = tx.query_row(
+        &sql, [], |r| Ok(TileCounts { unread:r.get(0)?, owner_unread:r.get(1)?,
             contributor_unread:r.get(2)?, others_unread:r.get(2)?, mine_only_unread:r.get(3)?, through:0 }),
     )?;
     counts.through = through;
@@ -2997,6 +3010,110 @@ mod tests {
         assert_eq!((counts.unread,counts.others_unread,counts.mine_only_unread),(1,0,1));
         assert_eq!(list(&c,"mine_only")["threads"][0]["number"],3);
         assert_eq!(list(&c,"others")["total"],0);
+    }
+
+    #[test]
+    fn now_ignores_closed_pr_parents_but_keeps_comments_and_history() {
+        let mut c = db();
+        let cfg = config();
+        let repo = "demo/project";
+        let first = "2026-11-30T00:00:00Z";
+        let second = "2026-11-30T01:00:00Z";
+        let third = "2026-11-30T02:00:00Z";
+        let now = |c: &Connection, bucket| thread_list_payload(c, &cfg, None, true,
+            "number_asc", 20, 0, ThreadListFilters { now: Some(bucket), ..Default::default() }).unwrap();
+        let numbers = |page: &Value| page["threads"].as_array().unwrap().iter()
+            .map(|t| t["number"].as_i64().unwrap()).collect::<Vec<_>>();
+
+        // The user's own and a contributor's open PRs are initially actionable.
+        let mut mine = row(11, 42, first);
+        let mut other = row(12, 99, first);
+        for p in [&mut mine, &mut other] {
+            p["pull_request"] = json!({"merged_at":null});
+            observe(&mut c, &cfg, repo, Feed::Issues, p, first);
+        }
+        let initial = tile_counts(&c).unwrap();
+        assert_eq!((initial.unread, initial.others_unread, initial.mine_only_unread), (2, 1, 1));
+        assert_eq!(numbers(&now(&c, "all")), vec![11, 12]);
+        clear_tile(&mut c, initial.through).unwrap();
+
+        // GitHub's automatic merge on a dev push appears as an updated closed
+        // PR parent, not a comment. An ordinary close is nonactionable too.
+        mine["state"] = json!("closed");
+        mine["updated_at"] = json!(second);
+        mine["closed_at"] = json!(second);
+        mine["pull_request"]["merged_at"] = json!(second);
+        other["state"] = json!("closed");
+        other["updated_at"] = json!(second);
+        other["closed_at"] = json!(second);
+        observe(&mut c, &cfg, repo, Feed::Issues, &mine, second);
+        observe(&mut c, &cfg, repo, Feed::Issues, &other, second);
+        // A first-seen already closed PR and a historically cached merged PR
+        // are filtered by the same predicate without changing stored marks.
+        let mut first_seen = row(13, 42, second);
+        first_seen["state"] = json!("closed");
+        first_seen["pull_request"] = json!({"merged_at":second});
+        observe(&mut c, &cfg, repo, Feed::Issues, &first_seen, second);
+        let cached = insert_activity(&c, repo, 14, "pr", "contributor", second);
+        c.execute("UPDATE gh_intake SET state='merged' WHERE id=?1", [cached]).unwrap();
+        let quiet = tile_counts(&c).unwrap();
+        assert_eq!((quiet.unread, quiet.owner_unread, quiet.contributor_unread), (0, 0, 0));
+        assert_eq!(now(&c, "all")["total"], 0);
+        assert_eq!(counts(&c).unwrap().unread, 4); // no read mutation
+        assert_eq!(thread_list_payload(&c, &cfg, None, true, "number_asc", 20, 0,
+            ThreadListFilters::default()).unwrap()["total"], 4);
+
+        // Direct owner/external comments and review comments on closed parents
+        // still produce independent actionable alerts. Closed issues unchanged.
+        let mut direct = row(111, 42, third);
+        direct["issue_url"] = json!("https://api.github.com/repos/demo/project/issues/11");
+        observe(&mut c, &cfg, repo, Feed::Comments, &direct, third);
+        let mut external = row(113, 99, third);
+        external["issue_url"] = json!("https://api.github.com/repos/demo/project/issues/13");
+        observe(&mut c, &cfg, repo, Feed::Comments, &external, third);
+        let mut review = row(112, 42, third);
+        review["pull_request_url"] = json!("https://api.github.com/repos/demo/project/pulls/12");
+        observe(&mut c, &cfg, repo, Feed::ReviewComments, &review, third);
+        let mut issue = row(15, 99, third);
+        issue["state"] = json!("closed");
+        observe(&mut c, &cfg, repo, Feed::Issues, &issue, third);
+        let counts = tile_counts(&c).unwrap();
+        assert_eq!((counts.unread, counts.owner_unread, counts.contributor_unread,
+            counts.others_unread, counts.mine_only_unread), (4, 2, 2, 2, 2));
+        let all = now(&c, "all");
+        assert_eq!(numbers(&all), vec![11, 12, 13, 15]);
+        assert_eq!(numbers(&now(&c, "others")), vec![13, 15]);
+        assert_eq!(numbers(&now(&c, "mine_only")), vec![11, 12]);
+        let r13 = &all["threads"][2];
+        assert_eq!((r13["unread_count"].as_i64(), r13["owner_unread"].as_i64(),
+            r13["contributor_unread"].as_i64()), (Some(1), Some(0), Some(1)));
+        let detail = thread_payload(&c, &cfg, repo, 11, 20, 0).unwrap();
+        let comment = detail["entries"].as_array().unwrap().iter()
+            .find(|e| e["entry"]["kind"] == "comment").unwrap();
+        assert_eq!(comment["can_propose"], true); // authenticated owner action remains available
+        assert_eq!(comment["entry"]["unread"], true);
+
+        // Unchanged polling cannot resurrect the closure or duplicate a comment.
+        observe(&mut c, &cfg, repo, Feed::Issues, &mine, third);
+        observe(&mut c, &cfg, repo, Feed::Comments, &direct, third);
+        assert_eq!(tile_counts(&c).unwrap().through, counts.through);
+        assert_eq!(tile_counts(&c).unwrap().unread, 4);
+        clear_tile(&mut c, counts.through).unwrap();
+        assert_eq!(tile_counts(&c).unwrap().unread, 0);
+
+        // Reopening is actionable again, and an edited direct comment creates
+        // its own new revision even if its parent remains closed.
+        other["state"] = json!("open");
+        other["closed_at"] = Value::Null;
+        other["updated_at"] = json!("2026-11-30T03:00:00Z");
+        observe(&mut c, &cfg, repo, Feed::Issues, &other, "2026-11-30T03:00:00Z");
+        direct["body"] = json!("Changed operator instruction");
+        direct["updated_at"] = json!("2026-11-30T03:00:01Z");
+        observe(&mut c, &cfg, repo, Feed::Comments, &direct, "2026-11-30T03:00:01Z");
+        assert_eq!(numbers(&now(&c, "all")), vec![11, 12]);
+        assert_eq!(numbers(&now(&c, "others")), vec![12]);
+        assert_eq!(numbers(&now(&c, "mine_only")), vec![11]);
+        assert_eq!(tile_counts(&c).unwrap().unread, 2);
     }
 
     #[test]
