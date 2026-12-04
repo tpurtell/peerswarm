@@ -949,7 +949,10 @@ fn known_limit_marked_entries_become_new_exactly_when_read_entries_do() {
             }
             let unread = if shown { ALL.len() } else { 0 };
             assert_eq!(intake::counts(&c).unwrap().unread, unread, "{case}");
-            assert_eq!(intake::tile_counts(&c).unwrap().unread, unread, "{case}");
+            // Closed parent edits still reset the historical read mark, but
+            // only open/reopened PR parents are actionable in the Now tile.
+            let alert = if changed[0]["state"] == "closed" { 0 } else { unread };
+            assert_eq!(intake::tile_counts(&c).unwrap().unread, alert, "{case}");
         }
         // A new comment is its own entry, and shows on all three threads.
         let report = poll_with(&mut c, &config(), at("2026-12-01T05:10:00Z"), |endpoint| {
@@ -1083,7 +1086,8 @@ fn entries_from_before_go_live_never_change() {
         poll(&mut c, &config(), t, &[row(101), row(102)]);
         assert_new(&c, 101, "an unchanged old entry");
         assert_new(&c, 102, "a changed old entry");
-        assert_eq!((counts(&c), intake::tile_counts(&c).unwrap().unread), (2, 2));
+        // The historical entries remain unread; Now excludes closed parents.
+        assert_eq!((counts(&c), intake::tile_counts(&c).unwrap().unread), (2, 0));
     }
 }
 

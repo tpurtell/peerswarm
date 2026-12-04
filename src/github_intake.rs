@@ -2441,8 +2441,8 @@ mod tests {
         in_between["body"]=json!("previously unobserved operator edit");
         in_between["updated_at"]=json!("2026-11-30T10:00:30Z");
         observe(&mut c,&cfg,repo,Feed::Issues,&in_between,"2026-11-30T10:01:04Z");
-        assert_eq!(counts(&c).unwrap().unread,1);
-        assert_eq!(tile_counts(&c).unwrap().unread,1);
+        assert_eq!(counts(&c).unwrap().unread,1); // receipt revocation still changes historical read state
+        assert_eq!(tile_counts(&c).unwrap().unread,0); // the current closed parent is not a Now alert
         assert!(current_activity(&c).unwrap()>through);
         assert_eq!(c.query_row("SELECT consumed FROM gh_pr_receipts WHERE operation='merge'",[],|r|r.get::<_,i64>(0)).unwrap(),2);
         assert_eq!(list(&c,None,true,10,0).unwrap()[0].state.as_deref(),Some("closed")); // stale poll never rewrites current snapshot
