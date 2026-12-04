@@ -4864,7 +4864,9 @@ async function refreshOpenRouterUsage() {
     const missing = [];
     if (res.openrouter_usage.key_refreshed === false) missing.push('key usage');
     if (res.openrouter_usage.credits_refreshed === false) missing.push('credits');
-    toast(missing.length ? `OpenRouter partially refreshed: ${missing.join(' and ')} unavailable.` : 'OpenRouter usage refreshed.');
+    toast(!missing.length ? 'OpenRouter usage refreshed.'
+      : missing.length === 2 ? 'OpenRouter refresh incomplete: neither reading refreshed; last seen figures kept.'
+      : `OpenRouter partially refreshed: ${missing[0]} not refreshed.`, { error: missing.length === 2 });
   } catch (err) {
     if (authResultCurrent(gen)) toast(err.status ? err.message : 'Could not refresh OpenRouter usage. Last figures kept.', { error: true });
   } finally {

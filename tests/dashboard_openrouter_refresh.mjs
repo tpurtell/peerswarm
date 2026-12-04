@@ -122,7 +122,7 @@ posts.shift().ok({ ok: true, snapshot_id: 'bbbbbbbbbbbb:2', openrouter_usage: {
 } });
 await pending;
 assert.match(nodes['.or-meta'].innerHTML, /OR daily BYOK \$2.*credits \$4 left.*credits last seen old-time \(not refreshed\).*polled new-time/);
-assert.match(toasts.at(-1)[0], /partially refreshed: credits unavailable/);
+assert.match(toasts.at(-1)[0], /partially refreshed: credits not refreshed/);
 pending = refresh();
 posts.shift().ok({ ok: true, snapshot_id: 'bbbbbbbbbbbb:3', openrouter_usage: {
   ...report(8), snapshot_at: 'later-time', key_refreshed: false, key_observed_at: 'new-time',
@@ -133,6 +133,13 @@ assert.match(nodes['.or-meta'].innerHTML, /key data last seen new-time \(not ref
 ctx.SNAP.budget.openrouter_usage = { ...report(8), snapshot_at: 'last-time', key_refreshed: true, credits_refreshed: false };
 renderSnap();
 assert.match(nodes['.or-meta'].innerHTML, /credits unavailable.*polled last-time/);
+pending = refresh();
+posts.shift().ok({ ok: true, snapshot_id: 'bbbbbbbbbbbb:4', openrouter_usage: {
+  ...report(8), snapshot_at: 'last-time', key_refreshed: false, credits_refreshed: false,
+} });
+await pending;
+assert.match(toasts.at(-1)[0], /refresh incomplete: neither reading refreshed/);
+assert.equal(toasts.at(-1)[1].error, true);
 
 // A server without the write capability or a locked user cannot activate this route.
 ctx.SNAP.capabilities = []; renderSnap(); assert.equal(button, null); await refresh();
@@ -140,6 +147,8 @@ ctx.SNAP.capabilities = ['budget.openrouter_refresh']; unlocked = false; renderS
 assert.equal(button, null); await refresh(); assert.equal(posts.length, 0);
 unlocked = true; renderSnap(); assert.ok(button);
 pending = refresh(); ctx.AUTH.gen++; unlocked = false;
+// Old reply :2 arrives after :4 and the sign-in changed; neither the figures nor auth
+// state of the new session may be overwritten by this request.
 posts.shift().ok({ ok: true, snapshot_id: 'bbbbbbbbbbbb:2', openrouter_usage: report(0) });
 await pending;
 assert.equal(ctx.SNAP.budget.openrouter_usage.total_24h_cost_usd, 8);

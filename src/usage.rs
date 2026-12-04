@@ -7323,8 +7323,21 @@ fn poll_openrouter_hourly_snapshot_with(
     let prune_before = (now - ChronoDuration::days(14))
         .format("%Y-%m-%dT%H:00:00Z")
         .to_string();
+    // Retain the normal 14-day history plus at most two older rows holding the latest
+    // successful endpoint readings. Until an endpoint recovers, its last known reading
+    // remains available with its original timestamp; the other endpoint keeps advancing.
     let _ = conn.execute(
-        "DELETE FROM openrouter_hourly_snapshots WHERE hour_bucket < ?1",
+        "DELETE FROM openrouter_hourly_snapshots WHERE hour_bucket < ?1
+         AND hour_bucket NOT IN (
+            SELECT hour_bucket FROM openrouter_hourly_snapshots
+              WHERE usage_total_usd IS NOT NULL OR usage_daily_usd IS NOT NULL
+                 OR byok_total_usd IS NOT NULL OR byok_daily_usd IS NOT NULL
+                 OR byok_weekly_usd IS NOT NULL OR byok_monthly_usd IS NOT NULL
+              ORDER BY hour_bucket DESC LIMIT 1)
+         AND hour_bucket NOT IN (
+            SELECT hour_bucket FROM openrouter_hourly_snapshots
+              WHERE credits_total_usd IS NOT NULL AND credits_used_usd IS NOT NULL
+              ORDER BY hour_bucket DESC LIMIT 1)",
         params![prune_before],
     );
     Ok(true)
@@ -12649,6 +12662,25 @@ esc to cancel           Gemini 4 Neon · high · 1 subagent(s) · AI Credits: 12
         assert_eq!(rep.key_observed_at, rep.snapshot_at);
         assert_eq!(rep.credits_observed_at, rep.snapshot_at);
         assert!(rep.key_refreshed && rep.credits_refreshed);
+
+        // Stale telemetry can outlive the 14-day history without growing it indefinitely.
+        // Age out all ordinary history while protecting only the newest row for each endpoint.
+        for minute in [14 * 24 * 60 + 240, 29 * 24 * 60 + 240] {
+            assert!(poll(minute, false, Some(5.0), None));
+            let rep = report();
+            assert_eq!(rep.key_usage_daily_usd, Some(5.0));
+            assert_eq!(rep.credits_remaining_usd, Some(96.0));
+            assert_eq!(rep.credits_observed_at.as_deref(), Some(observed_iso(at(181)).as_str()));
+            assert!(rep.key_refreshed && !rep.credits_refreshed);
+            let rows: i64 = conn.query_row("SELECT COUNT(*) FROM openrouter_hourly_snapshots", [], |r| r.get(0)).unwrap();
+            assert_eq!(rows, 2, "only the current row and the last credits row survive");
+        }
+        assert!(poll(29 * 24 * 60 + 241, true, Some(6.0), Some(6.0)));
+        let rep = report();
+        assert_eq!(rep.credits_remaining_usd, Some(94.0));
+        assert!(rep.key_refreshed && rep.credits_refreshed);
+        let rows: i64 = conn.query_row("SELECT COUNT(*) FROM openrouter_hourly_snapshots", [], |r| r.get(0)).unwrap();
+        assert_eq!(rows, 1, "old retained row is pruned once both endpoints recover");
 
         // Ordinary key without credits access from the start (never claim a credit reading).
         conn.execute("DELETE FROM openrouter_hourly_snapshots", []).unwrap();
