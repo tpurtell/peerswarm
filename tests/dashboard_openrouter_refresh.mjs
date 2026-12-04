@@ -113,6 +113,27 @@ posts.shift().ok({ ok: true, snapshot_id: n + '6', openrouter_usage: report(0) }
 await pending;
 assert.equal(ctx.SNAP.budget.openrouter_usage.total_24h_cost_usd, 6);
 
+// Partial readings still move the healthy endpoint forward, and the unavailable one is
+// labeled with its own age rather than the new poll time; never-known credits are explicit.
+pending = refresh();
+posts.shift().ok({ ok: true, snapshot_id: 'bbbbbbbbbbbb:2', openrouter_usage: {
+  ...report(7), snapshot_at: 'new-time', key_refreshed: true, credits_refreshed: false,
+  byok_usage_daily_usd: 2, credits_remaining_usd: 4, credits_observed_at: 'old-time',
+} });
+await pending;
+assert.match(nodes['.or-meta'].innerHTML, /OR daily BYOK \$2.*credits \$4 left.*credits last seen old-time \(not refreshed\).*polled new-time/);
+assert.match(toasts.at(-1)[0], /partially refreshed: credits unavailable/);
+pending = refresh();
+posts.shift().ok({ ok: true, snapshot_id: 'bbbbbbbbbbbb:3', openrouter_usage: {
+  ...report(8), snapshot_at: 'later-time', key_refreshed: false, key_observed_at: 'new-time',
+  byok_usage_daily_usd: 2, credits_refreshed: true, credits_remaining_usd: 3,
+} });
+await pending;
+assert.match(nodes['.or-meta'].innerHTML, /key data last seen new-time \(not refreshed\).*credits \$3 left.*polled later-time/);
+ctx.SNAP.budget.openrouter_usage = { ...report(8), snapshot_at: 'last-time', key_refreshed: true, credits_refreshed: false };
+renderSnap();
+assert.match(nodes['.or-meta'].innerHTML, /credits unavailable.*polled last-time/);
+
 // A server without the write capability or a locked user cannot activate this route.
 ctx.SNAP.capabilities = []; renderSnap(); assert.equal(button, null); await refresh();
 ctx.SNAP.capabilities = ['budget.openrouter_refresh']; unlocked = false; renderSnap();
@@ -121,6 +142,6 @@ unlocked = true; renderSnap(); assert.ok(button);
 pending = refresh(); ctx.AUTH.gen++; unlocked = false;
 posts.shift().ok({ ok: true, snapshot_id: 'bbbbbbbbbbbb:2', openrouter_usage: report(0) });
 await pending;
-assert.equal(ctx.SNAP.budget.openrouter_usage.total_24h_cost_usd, 6);
+assert.equal(ctx.SNAP.budget.openrouter_usage.total_24h_cost_usd, 8);
 assert.equal(button, null);
 console.log('OpenRouter refresh: empty/live, guarded auth, dedup, failure and snapshot ordering passed');

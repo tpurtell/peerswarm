@@ -4861,7 +4861,10 @@ async function refreshOpenRouterUsage() {
       SNAP.budget.openrouter_usage = res.openrouter_usage;
       renderOpenRouterUsage(res.openrouter_usage);
     }
-    toast('OpenRouter usage refreshed.');
+    const missing = [];
+    if (res.openrouter_usage.key_refreshed === false) missing.push('key usage');
+    if (res.openrouter_usage.credits_refreshed === false) missing.push('credits');
+    toast(missing.length ? `OpenRouter partially refreshed: ${missing.join(' and ')} unavailable.` : 'OpenRouter usage refreshed.');
   } catch (err) {
     if (authResultCurrent(gen)) toast(err.status ? err.message : 'Could not refresh OpenRouter usage. Last figures kept.', { error: true });
   } finally {
@@ -4874,7 +4877,11 @@ function renderOpenRouterUsage(or) {
   const metaBits = [];
   if (or && typeof or.byok_usage_daily_usd === 'number') metaBits.push(`OR daily BYOK ${fmtTinyUsd(or.byok_usage_daily_usd)}`);
   if (or && typeof or.key_usage_daily_usd === 'number' && or.key_usage_daily_usd > 0) metaBits.push(`direct ${fmtTinyUsd(or.key_usage_daily_usd)}`);
+  if (or?.snapshot_at && or.key_refreshed === false) metaBits.push(or.key_observed_at
+    ? `key data last seen ${agoWords(or.key_observed_at)} (not refreshed)` : 'key usage unavailable');
   if (or && typeof or.credits_remaining_usd === 'number') metaBits.push(`credits ${fmtTinyUsd(or.credits_remaining_usd)} left`);
+  if (or?.snapshot_at && or.credits_refreshed === false) metaBits.push(or.credits_observed_at
+    ? `credits last seen ${agoWords(or.credits_observed_at)} (not refreshed)` : 'credits unavailable');
   if (or && or.snapshot_at) metaBits.push(`polled ${agoWords(or.snapshot_at)}`);
   const metaText = metaBits.length ? esc(metaBits.join(' · ')) : '';
   if (!models.length) {

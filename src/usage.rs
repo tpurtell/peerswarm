@@ -346,6 +346,11 @@ pub struct OpenRouterHourlyBucket {
 pub struct OpenRouterUsageReport {
     pub window_hours: u64,
     pub snapshot_at: Option<String>,
+    /// Last successful endpoint readings, not the time of the most recent unrelated poll.
+    pub key_observed_at: Option<String>,
+    pub credits_observed_at: Option<String>,
+    pub key_refreshed: bool,
+    pub credits_refreshed: bool,
     pub key_usage_daily_usd: Option<f64>,
     pub key_usage_weekly_usd: Option<f64>,
     pub byok_usage_daily_usd: Option<f64>,
@@ -7189,8 +7194,10 @@ pub fn poll_openrouter_hourly_snapshot(ws: &Workspace, conn: &Connection, force:
     // The periodic collector and operator route run on separate threads. Never let two
     // polls replace the same hour out of order, or start a second upstream request in flight.
     static POLL: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    let Ok(_guard) = POLL.try_lock() else {
-        return Ok(false);
+    let _guard = match POLL.try_lock() {
+        Ok(guard) => guard,
+        Err(std::sync::TryLockError::Poisoned(p)) => p.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => return Ok(false),
     };
     let Some(api_key) = resolve_openrouter_key_for_telemetry(ws) else {
         return Ok(false);
@@ -7249,28 +7256,54 @@ fn poll_openrouter_hourly_snapshot_with(
     }
     let kd = kd.filter(|_| key_ok);
     let cd = cd.filter(|_| credits_ok);
-    // /credits may not be accessible with an ordinary API key; support key-only reports.
-    // But if a previously readable endpoint fails, don't erase its figures or relabel old
-    // values with a new poll time. Keep that last complete reading until the next success.
-    let prior = conn.query_row(
-        "SELECT usage_total_usd IS NOT NULL OR usage_daily_usd IS NOT NULL
+    // A successful endpoint advances independently, even if the other loses access permanently.
+    // Preserve its previous successful reading on a forced same-hour partial poll; later hours
+    // can select the last successful endpoint from the older rows. The raw payload records the
+    // separate observation times and the outcome of this poll (legacy rows use fetched_at).
+    let prior: Option<(String, Option<String>, bool, bool)> = conn.query_row(
+        "SELECT fetched_at, raw_json,
+                usage_total_usd IS NOT NULL OR usage_daily_usd IS NOT NULL
                 OR byok_total_usd IS NOT NULL OR byok_daily_usd IS NOT NULL
                 OR byok_weekly_usd IS NOT NULL OR byok_monthly_usd IS NOT NULL,
                 credits_total_usd IS NOT NULL AND credits_used_usd IS NOT NULL
-           FROM openrouter_hourly_snapshots ORDER BY hour_bucket DESC LIMIT 1",
-        [],
-        |r| Ok((r.get::<_, bool>(0)?, r.get::<_, bool>(1)?)),
+         FROM openrouter_hourly_snapshots WHERE hour_bucket = ?1",
+        params![hour_bucket],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
     ).optional()?;
-    if prior.is_some_and(|(had_key, had_credits)| (had_key && !key_ok) || (had_credits && !credits_ok)) {
-        return Ok(false);
-    }
-    let raw = serde_json::json!({ "key": kd, "credits": cd }).to_string();
+    let past: serde_json::Value = prior.as_ref().and_then(|(_, raw, _, _)| raw.as_deref())
+        .and_then(|raw| serde_json::from_str(raw).ok()).unwrap_or_default();
+    let fetched_at = observed_iso(now);
+    let observation = |name: &str, refreshed: bool| -> Option<&str> {
+        if refreshed { return Some(fetched_at.as_str()); }
+        past.get(&format!("{name}_observed_at")).and_then(|v| v.as_str())
+            .or_else(|| prior.as_ref()
+                .filter(|(_, _, has_key, has_credits)| if name == "key" { *has_key } else { *has_credits })
+                .map(|(at, _, _, _)| at.as_str()))
+    };
+    let raw = serde_json::json!({
+        "key": if key_ok { kd } else { past.get("key") },
+        "credits": if credits_ok { cd } else { past.get("credits") },
+        "key_observed_at": observation("key", key_ok),
+        "credits_observed_at": observation("credits", credits_ok),
+        "key_refreshed": key_ok,
+        "credits_refreshed": credits_ok,
+    }).to_string();
     conn.execute(
-        "INSERT OR REPLACE INTO openrouter_hourly_snapshots (
+        "INSERT INTO openrouter_hourly_snapshots (
             hour_bucket, usage_total_usd, usage_daily_usd,
             byok_total_usd, byok_daily_usd, byok_weekly_usd, byok_monthly_usd,
             credits_total_usd, credits_used_usd, raw_json, fetched_at
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+         ON CONFLICT(hour_bucket) DO UPDATE SET
+            usage_total_usd = CASE WHEN ?12 THEN excluded.usage_total_usd ELSE usage_total_usd END,
+            usage_daily_usd = CASE WHEN ?12 THEN excluded.usage_daily_usd ELSE usage_daily_usd END,
+            byok_total_usd = CASE WHEN ?12 THEN excluded.byok_total_usd ELSE byok_total_usd END,
+            byok_daily_usd = CASE WHEN ?12 THEN excluded.byok_daily_usd ELSE byok_daily_usd END,
+            byok_weekly_usd = CASE WHEN ?12 THEN excluded.byok_weekly_usd ELSE byok_weekly_usd END,
+            byok_monthly_usd = CASE WHEN ?12 THEN excluded.byok_monthly_usd ELSE byok_monthly_usd END,
+            credits_total_usd = CASE WHEN ?13 THEN excluded.credits_total_usd ELSE credits_total_usd END,
+            credits_used_usd = CASE WHEN ?13 THEN excluded.credits_used_usd ELSE credits_used_usd END,
+            raw_json = excluded.raw_json, fetched_at = excluded.fetched_at",
         params![
             hour_bucket,
             f(kd, "usage"),
@@ -7282,7 +7315,9 @@ fn poll_openrouter_hourly_snapshot_with(
             f(cd, "total_credits"),
             f(cd, "total_usage"),
             raw,
-            now_iso(),
+            fetched_at,
+            key_ok,
+            credits_ok,
         ],
     )?;
     let prune_before = (now - ChronoDuration::days(14))
@@ -7486,46 +7521,60 @@ pub fn compute_openrouter_usage_report(conn: &Connection, window_hours: u64) -> 
         ..Default::default()
     };
 
-    if let Ok(Some(snap)) = conn
-        .query_row(
-            "SELECT fetched_at, usage_daily_usd, byok_daily_usd, byok_weekly_usd, byok_monthly_usd,
-                    credits_total_usd, credits_used_usd, raw_json
-             FROM openrouter_hourly_snapshots
-             ORDER BY hour_bucket DESC LIMIT 1",
-            [],
-            |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, Option<f64>>(1)?,
-                    r.get::<_, Option<f64>>(2)?,
-                    r.get::<_, Option<f64>>(3)?,
-                    r.get::<_, Option<f64>>(4)?,
-                    r.get::<_, Option<f64>>(5)?,
-                    r.get::<_, Option<f64>>(6)?,
-                    r.get::<_, Option<String>>(7)?,
-                ))
-            },
-        )
-        .optional()
-    {
-        rep.snapshot_at = Some(snap.0);
-        rep.key_usage_daily_usd = snap.1;
-        rep.byok_usage_daily_usd = snap.2;
-        rep.byok_usage_weekly_usd = snap.3;
-        rep.byok_usage_monthly_usd = snap.4;
-        if let (Some(tot), Some(used)) = (snap.5, snap.6) {
-            rep.credits_remaining_usd = Some(((tot - used).max(0.0) * 100.0).round() / 100.0);
+    // A single read cursor makes the latest poll and the independent last known readings
+    // coherent, even if a collector writes between dashboard snapshots.
+    let mut stmt = conn.prepare(
+        "SELECT fetched_at, usage_total_usd, usage_daily_usd, byok_total_usd, byok_daily_usd,
+                byok_weekly_usd, byok_monthly_usd, credits_total_usd, credits_used_usd, raw_json
+         FROM openrouter_hourly_snapshots
+         WHERE hour_bucket IN (
+            (SELECT hour_bucket FROM openrouter_hourly_snapshots ORDER BY hour_bucket DESC LIMIT 1),
+            (SELECT hour_bucket FROM openrouter_hourly_snapshots
+              WHERE usage_total_usd IS NOT NULL OR usage_daily_usd IS NOT NULL
+                 OR byok_total_usd IS NOT NULL OR byok_daily_usd IS NOT NULL
+                 OR byok_weekly_usd IS NOT NULL OR byok_monthly_usd IS NOT NULL
+              ORDER BY hour_bucket DESC LIMIT 1),
+            (SELECT hour_bucket FROM openrouter_hourly_snapshots
+              WHERE credits_total_usd IS NOT NULL AND credits_used_usd IS NOT NULL
+              ORDER BY hour_bucket DESC LIMIT 1)
+         ) ORDER BY hour_bucket DESC",
+    )?;
+    let mut rows = stmt.query([])?;
+    while let Some(row) = rows.next()? {
+        let at: String = row.get(0)?;
+        let raw: Option<String> = row.get(9)?;
+        let data: serde_json::Value = raw.as_deref()
+            .and_then(|s| serde_json::from_str(s).ok()).unwrap_or_default();
+        let values: Vec<Option<f64>> = (1..9).map(|i| row.get(i)).collect::<rusqlite::Result<_>>()?;
+        let has_key = values[..6].iter().any(Option::is_some);
+        let has_credits = values[6].is_some() && values[7].is_some();
+        if rep.snapshot_at.is_none() {
+            rep.snapshot_at = Some(at.clone());
+            rep.key_refreshed = data.get("key_refreshed").and_then(|v| v.as_bool()).unwrap_or(has_key);
+            rep.credits_refreshed = data.get("credits_refreshed").and_then(|v| v.as_bool()).unwrap_or(has_credits);
         }
-        if let Some(raw) = snap.7 {
-            if let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) {
-                rep.key_usage_weekly_usd = v
-                    .get("key")
-                    .and_then(|k| k.get("usage_weekly"))
-                    .and_then(|x| x.as_f64())
-                    .filter(|n| n.is_finite());
+        let observed_at = |name: &str| data.get(name).and_then(|v| v.as_str()).unwrap_or(&at).to_string();
+        if has_key && rep.key_observed_at.is_none() {
+            rep.key_observed_at = Some(observed_at("key_observed_at"));
+            rep.key_usage_daily_usd = values[1];
+            rep.byok_usage_daily_usd = values[3];
+            rep.byok_usage_weekly_usd = values[4];
+            rep.byok_usage_monthly_usd = values[5];
+            rep.key_usage_weekly_usd = data.get("key").and_then(|k| k.get("usage_weekly"))
+                .and_then(|x| x.as_f64()).filter(|n| n.is_finite());
+        }
+        if rep.credits_observed_at.is_none() {
+            if let (Some(tot), Some(used)) = (values[6], values[7]) {
+                rep.credits_observed_at = Some(observed_at("credits_observed_at"));
+                rep.credits_remaining_usd = Some(((tot - used).max(0.0) * 100.0).round() / 100.0);
             }
         }
+        if rep.key_observed_at.is_some() && rep.credits_observed_at.is_some() {
+            break;
+        }
     }
+    drop(rows);
+    drop(stmt);
 
     let mut by_model: BTreeMap<String, OpenRouterModelUsage> = BTreeMap::new();
     let mut by_hour: BTreeMap<String, OpenRouterHourlyBucket> = BTreeMap::new();
@@ -12543,37 +12592,74 @@ esc to cancel           Gemini 4 Neon · high · 1 subagent(s) · AI Credits: 12
     fn openrouter_refresh_forces_new_hourly_reading_and_preserves_failed_snapshot() {
         let tmp = tempfile::tempdir().unwrap();
         let conn = crate::db::open_db(&tmp.path().join("test.db")).unwrap();
-        let now = Utc::now();
-        let read = |usage: f64| move |url: &str| {
-            Some(if url.ends_with("/key") {
-                serde_json::json!({"data":{"usage": usage, "usage_daily": usage, "byok_usage_daily": 0.5}})
+        let now = Utc.with_ymd_and_hms(2026, 12, 1, 8, 0, 0).unwrap();
+        let at = |minutes| now + ChronoDuration::minutes(minutes);
+        let read = |usage: Option<f64>, credits: Option<f64>| move |url: &str| {
+            if url == "https://openrouter.ai/api/v1/key" {
+                usage.map(|n| serde_json::json!({"data":{"usage": n, "usage_daily": n, "byok_usage_daily": 0.5}}))
             } else {
                 assert_eq!(url, "https://openrouter.ai/api/v1/credits");
-                serde_json::json!({"data":{"total_credits": 100.0, "total_usage": usage}})
-            })
+                credits.map(|n| serde_json::json!({"data":{"total_credits": 100.0, "total_usage": n}}))
+            }
         };
-        assert!(poll_openrouter_hourly_snapshot_with(&conn, false, now, read(1.0)).unwrap());
-        assert!(!poll_openrouter_hourly_snapshot_with(&conn, false, now, |_| panic!("hourly poll should skip")).unwrap());
-        assert!(poll_openrouter_hourly_snapshot_with(&conn, true, now, read(2.0)).unwrap());
-        let saved = || {
-            let r = compute_openrouter_usage_report(&conn, 24).unwrap();
-            (r.snapshot_at, r.key_usage_daily_usd, r.credits_remaining_usd)
-        };
-        let after = saved();
-        assert_eq!(after.1, Some(2.0));
-        assert_eq!(after.2, Some(98.0));
-        assert!(!poll_openrouter_hourly_snapshot_with(&conn, true, now, |_| None).unwrap());
-        assert!(!poll_openrouter_hourly_snapshot_with(&conn, true, now, |_| Some(serde_json::json!({"data": {}}))).unwrap());
-        assert!(!poll_openrouter_hourly_snapshot_with(&conn, true, now, |url| {
-            if url.ends_with("/key") { read(3.0)(url) } else { None }
-        }).unwrap(), "partial failure cannot discard previously known credits");
-        assert_eq!(saved(), after);
+        let poll = |minute, force, key, credits| poll_openrouter_hourly_snapshot_with(&conn, force, at(minute), read(key, credits)).unwrap();
+        let report = || compute_openrouter_usage_report(&conn, 24).unwrap();
+        assert!(poll(0, false, Some(1.0), Some(1.0)));
+        assert!(!poll_openrouter_hourly_snapshot_with(&conn, false, at(1), |_| panic!("hourly poll should skip")).unwrap());
+        assert!(poll(2, true, Some(2.0), Some(2.0)));
+        let rep = report();
+        assert_eq!(rep.key_usage_daily_usd, Some(2.0));
+        assert_eq!(rep.credits_remaining_usd, Some(98.0));
+        assert_eq!(rep.key_observed_at.as_deref(), Some(observed_iso(at(2)).as_str()));
+        assert_eq!(rep.credits_observed_at, rep.key_observed_at);
+        assert!(rep.key_refreshed && rep.credits_refreshed);
+
+        // A rotated ordinary API key may permanently lose /credits. Repeated manual and
+        // scheduled partial polls must update the key, preserve old credits and mark them stale.
+        for (minute, usage, force) in [(3, 0.1, true), (4, 0.2, true), (60, 0.3, false), (120, 0.4, false)] {
+            assert!(poll(minute, force, Some(usage), None));
+            let rep = report();
+            assert_eq!(rep.snapshot_at.as_deref(), Some(observed_iso(at(minute)).as_str()));
+            assert_eq!(rep.key_observed_at, rep.snapshot_at);
+            assert_eq!(rep.key_usage_daily_usd, Some(usage));
+            assert_eq!(rep.credits_remaining_usd, Some(98.0));
+            assert_eq!(rep.credits_observed_at.as_deref(), Some(observed_iso(at(2)).as_str()));
+            assert!(rep.key_refreshed && !rep.credits_refreshed);
+        }
+        let before_failure = serde_json::to_value(report()).unwrap();
+        assert!(!poll(121, true, None, None));
+        assert!(!poll_openrouter_hourly_snapshot_with(&conn, true, at(122), |_| Some(serde_json::json!({"data": {}}))).unwrap());
+        assert_eq!(serde_json::to_value(report()).unwrap(), before_failure);
+
+        // The reverse partial failure advances credits without relabeling key data, in the
+        // same hour and then across hours. Both recover when the endpoints respond again.
+        for minute in [123, 180] {
+            assert!(poll(minute, true, None, Some(3.0)));
+            let rep = report();
+            assert_eq!(rep.credits_remaining_usd, Some(97.0));
+            assert_eq!(rep.credits_observed_at, rep.snapshot_at);
+            assert_eq!(rep.key_usage_daily_usd, Some(0.4));
+            assert_eq!(rep.key_observed_at.as_deref(), Some(observed_iso(at(120)).as_str()));
+            assert!(!rep.key_refreshed && rep.credits_refreshed);
+        }
+        assert!(poll(181, true, Some(4.0), Some(4.0)));
+        let rep = report();
+        assert_eq!(rep.key_usage_daily_usd, Some(4.0));
+        assert_eq!(rep.credits_remaining_usd, Some(96.0));
+        assert_eq!(rep.key_observed_at, rep.snapshot_at);
+        assert_eq!(rep.credits_observed_at, rep.snapshot_at);
+        assert!(rep.key_refreshed && rep.credits_refreshed);
+
+        // Ordinary key without credits access from the start (never claim a credit reading).
         conn.execute("DELETE FROM openrouter_hourly_snapshots", []).unwrap();
-        assert!(poll_openrouter_hourly_snapshot_with(&conn, true, now, |url| {
-            if url.ends_with("/key") { read(4.0)(url) } else { None }
-        }).unwrap(), "ordinary key without credits access still refreshes");
-        assert_eq!(saved().1, Some(4.0));
-        assert_eq!(saved().2, None);
+        for minute in [0, 1, 60] {
+            assert!(poll(minute, true, Some(5.0), None));
+            let rep = report();
+            assert_eq!(rep.key_usage_daily_usd, Some(5.0));
+            assert_eq!(rep.credits_remaining_usd, None);
+            assert_eq!(rep.credits_observed_at, None);
+            assert!(rep.key_refreshed && !rep.credits_refreshed);
+        }
     }
 
     #[test]
