@@ -447,6 +447,7 @@ pub fn request_review(
                 params![reviewer, now, mid],
             );
         }
+        sync_item_on_review_requested(conn, item_id, &now);
 
         let rec = get_review(conn, id)?;
         log_event(
@@ -746,6 +747,7 @@ pub fn submit_review(
             }
         }
     }
+    sync_item_after_review_closed(conn, existing.item_id, existing.merge_id, &now);
 
     let updated = get_review(conn, input.id)?;
     log_event(
@@ -995,6 +997,7 @@ pub fn waive_review(
             }
         }
     }
+    sync_item_after_review_closed(conn, existing.item_id, existing.merge_id, &now);
 
     let updated = get_review(conn, input.id)?;
     log_event(
@@ -1258,6 +1261,7 @@ pub fn cancel_review(
          WHERE id = ?3",
         params![reason, now, id],
     )?;
+    sync_item_after_review_closed(conn, existing.item_id, existing.merge_id, &now);
     log_event(
         conn,
         "review.cancel",
@@ -1365,6 +1369,105 @@ pub fn list_reviews(conn: &Connection, filter: &ReviewFilter<'_>) -> Result<Vec<
     Ok(out)
 }
 
+/// Reviews for `/api/state`: the newest `recent_limit` reviews PLUS any still-open reviews and all
+/// reviews linked to items currently in `status = 'review'` (directly or via a merge), so an
+/// `in review` item never appears review-less on the dashboard when its rounds age past the cap.
+pub fn list_reviews_for_dashboard(
+    conn: &Connection,
+    recent_limit: i64,
+) -> Result<Vec<ReviewRecord>> {
+    let limit = if recent_limit > 0 { recent_limit } else { 60 };
+    let mut stmt = conn.prepare(
+        "SELECT id, kind, merge_id, item_id, author_peer, reviewer_peer, requested_tier,
+                actual_tier, branch, head_sha, artifact_path, round, status,
+                blockers_count, important_count, nits_count, summary, report_path,
+                waived_by, waive_reason,
+                COALESCE(review_engine, 'peer'), ocr_status, ocr_model, ocr_effort,
+                ocr_error, ocr_started_at, ocr_finished_at, ocr_tokens,
+                created_at, updated_at, base_sha
+         FROM reviews
+         WHERE id IN (SELECT id FROM reviews ORDER BY id DESC LIMIT ?1)
+            OR status IN ('pending', 'in_progress')
+            OR item_id IN (SELECT id FROM items WHERE status = 'review')
+            OR merge_id IN (
+                SELECT m.id FROM merges m
+                JOIN items i ON i.id = m.item_id
+                WHERE i.status = 'review'
+            )
+         ORDER BY id DESC",
+    )?;
+    let mut out = Vec::new();
+    for r in stmt.query_map(params![limit], map_review)? {
+        out.push(r?);
+    }
+    Ok(out)
+}
+
+fn resolve_review_item_id(
+    conn: &Connection,
+    item_id: Option<i64>,
+    merge_id: Option<i64>,
+) -> Option<i64> {
+    if item_id.is_some() {
+        return item_id;
+    }
+    merge_id.and_then(|mid| {
+        conn.query_row(
+            "SELECT item_id FROM merges WHERE id = ?1",
+            params![mid],
+            |r| r.get::<_, Option<i64>>(0),
+        )
+        .optional()
+        .ok()
+        .flatten()
+        .flatten()
+    })
+}
+
+/// Move an actively executing `in_progress` item into `review` when a review is requested on it.
+/// Never overwrites `open`, `blocked`, `done`, or `cancelled` items.
+fn sync_item_on_review_requested(conn: &Connection, item_id: Option<i64>, now: &str) {
+    let Some(iid) = item_id else {
+        return;
+    };
+    let _ = conn.execute(
+        "UPDATE items SET status = 'review', updated_at = ?1 WHERE id = ?2 AND status = 'in_progress'",
+        params![now, iid],
+    );
+}
+
+/// When a review closes (`submit_review`, `waive_review`, `cancel_review`, including OCR
+/// completions), move a linked `review` item back to `in_progress` once no open reviews and no
+/// open merges remain. Never overwrites `done`, `cancelled`, `blocked`, or `open` items.
+fn sync_item_after_review_closed(
+    conn: &Connection,
+    item_id: Option<i64>,
+    merge_id: Option<i64>,
+    now: &str,
+) {
+    let Some(iid) = resolve_review_item_id(conn, item_id, merge_id) else {
+        return;
+    };
+    let _ = conn.execute(
+        "UPDATE items
+         SET status = 'in_progress', updated_at = ?1
+         WHERE id = ?2
+           AND status = 'review'
+           AND NOT EXISTS (
+               SELECT 1 FROM reviews r
+               LEFT JOIN merges rm ON rm.id = r.merge_id
+               WHERE (r.item_id = ?2 OR (r.item_id IS NULL AND rm.item_id = ?2))
+                 AND r.status IN ('pending', 'in_progress')
+           )
+           AND NOT EXISTS (
+               SELECT 1 FROM merges m
+               WHERE m.item_id = ?2
+                 AND m.status IN ('pending', 'testing', 'approved')
+           )",
+        params![now, iid],
+    );
+}
+
 fn map_review(r: &rusqlite::Row<'_>) -> rusqlite::Result<ReviewRecord> {
     Ok(ReviewRecord {
         id: r.get(0)?,
@@ -1399,4 +1502,416 @@ fn map_review(r: &rusqlite::Row<'_>) -> rusqlite::Result<ReviewRecord> {
         updated_at: r.get(29)?,
         base_sha: r.get(30)?,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::pm::{self, CreateItemInput, UpdateItemInput};
+
+    fn test_ws_and_db() -> (tempfile::TempDir, Workspace, Connection) {
+        crate::tmux::enable_process_test_tmux_isolation();
+        let tmp = tempfile::tempdir().unwrap();
+        let toml = r#"
+[project]
+name = "revtest"
+state_dir = "peerswarm.state"
+master = "agy"
+
+[peers.agy]
+cli = "agy"
+vendor = "google"
+model = "gemini-4-neon"
+
+[peers.claude]
+cli = "claude"
+vendor = "anthropic"
+model = "opus"
+
+[peers.codex]
+cli = "codex"
+vendor = "openai"
+model = "gpt-6.2-sol"
+"#;
+        std::fs::write(tmp.path().join("peerswarm.toml"), toml).unwrap();
+        let ws = Workspace::load_from_root(tmp.path().to_path_buf()).unwrap();
+        std::fs::create_dir_all(&ws.work_dir).unwrap();
+        let conn = crate::db::open_workspace_db(&ws).unwrap();
+        (tmp, ws, conn)
+    }
+
+    fn set_status(conn: &Connection, id: i64, actor: &str, status: &str) {
+        pm::update_item(
+            conn,
+            id,
+            UpdateItemInput {
+                title: None,
+                body: None,
+                status: Some(status),
+                priority: None,
+                tier: None,
+                owner_peer: None,
+                milestone: None,
+                branch: None,
+                worktree_path: None,
+                labels: None,
+                gh_issue_number: None,
+                gh_pr_number: None,
+                actor,
+            },
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn review_lifecycle_syncs_item_status_and_respects_parallel_reviews_and_merges() {
+        let (_tmp, ws, conn) = test_ws_and_db();
+
+        let ip = pm::create_item(
+            &conn,
+            CreateItemInput {
+                title: "In-progress work",
+                body: "",
+                kind: "feature",
+                priority: "p1",
+                tier: "standard",
+                milestone: None,
+                parent_id: None,
+                owner_peer: Some("claude"),
+                created_by: "claude",
+                labels: "",
+                branch: None,
+                gh_issue_number: None,
+                gh_pr_number: None,
+            },
+        )
+        .unwrap();
+        set_status(&conn, ip.id, "claude", "in_progress");
+
+        let blocked = pm::create_item(
+            &conn,
+            CreateItemInput {
+                title: "Blocked work",
+                body: "",
+                kind: "feature",
+                priority: "p1",
+                tier: "standard",
+                milestone: None,
+                parent_id: None,
+                owner_peer: Some("claude"),
+                created_by: "claude",
+                labels: "",
+                branch: None,
+                gh_issue_number: None,
+                gh_pr_number: None,
+            },
+        )
+        .unwrap();
+        set_status(&conn, blocked.id, "claude", "blocked");
+
+        // Requesting review on a blocked item must NOT overwrite blocked -> review.
+        let req_blk = request_review(
+            &ws,
+            &conn,
+            RequestReviewInput {
+                kind: "design",
+                author_peer: "claude",
+                reviewer_spec: "codex",
+                requested_tier: "standard",
+                merge_id: None,
+                item_id: Some(blocked.id),
+                branch: None,
+                base_sha: None,
+                head_sha: None,
+                artifact_path: None,
+                summary: "RFC while blocked",
+                send_mail: false,
+                no_probe: true,
+                engine: "peer",
+            },
+        )
+        .unwrap();
+        assert_eq!(pm::get_item(&conn, blocked.id).unwrap().status, "blocked");
+        cancel_review(&conn, req_blk.reviews[0].id, "claude", Some("cleanup")).unwrap();
+        assert_eq!(pm::get_item(&conn, blocked.id).unwrap().status, "blocked");
+
+        // Requesting dual-peer review on an `in_progress` item moves it to `review`.
+        let req = request_review(
+            &ws,
+            &conn,
+            RequestReviewInput {
+                kind: "design",
+                author_peer: "claude",
+                reviewer_spec: "all",
+                requested_tier: "standard",
+                merge_id: None,
+                item_id: Some(ip.id),
+                branch: Some("work/claude/demo"),
+                base_sha: None,
+                head_sha: None,
+                artifact_path: None,
+                summary: "Dual review",
+                send_mail: false,
+                no_probe: true,
+                engine: "peer",
+            },
+        )
+        .unwrap();
+        assert_eq!(req.reviews.len(), 2);
+        assert_eq!(pm::get_item(&conn, ip.id).unwrap().status, "review");
+
+        // Closing the first review keeps the item in `review` while the second is still pending.
+        submit_review(
+            &ws,
+            &conn,
+            SubmitReviewInput {
+                id: req.reviews[0].id,
+                actor: &req.reviews[0].reviewer_peer,
+                verdict: "changes_requested",
+                actual_tier: Some("standard"),
+                blockers_count: 1,
+                important_count: 0,
+                nits_count: 0,
+                summary: "Fix bug",
+                report_path: None,
+                send_mail: false,
+            },
+        )
+        .unwrap();
+        assert_eq!(pm::get_item(&conn, ip.id).unwrap().status, "review");
+
+        // Closing the last open review (with no open merge) moves the item back to `in_progress`.
+        submit_review(
+            &ws,
+            &conn,
+            SubmitReviewInput {
+                id: req.reviews[1].id,
+                actor: &req.reviews[1].reviewer_peer,
+                verdict: "approved",
+                actual_tier: Some("standard"),
+                blockers_count: 0,
+                important_count: 0,
+                nits_count: 0,
+                summary: "LGTM",
+                report_path: None,
+                send_mail: false,
+            },
+        )
+        .unwrap();
+        assert_eq!(pm::get_item(&conn, ip.id).unwrap().status, "in_progress");
+
+        // Waiving or cancelling the sole open review also moves `review` -> `in_progress`.
+        let req_waive = request_review(
+            &ws,
+            &conn,
+            RequestReviewInput {
+                kind: "code",
+                author_peer: "claude",
+                reviewer_spec: "codex",
+                requested_tier: "standard",
+                merge_id: None,
+                item_id: Some(ip.id),
+                branch: Some("work/claude/demo2"),
+                base_sha: None,
+                head_sha: None,
+                artifact_path: None,
+                summary: "Waive test",
+                send_mail: false,
+                no_probe: true,
+                engine: "peer",
+            },
+        )
+        .unwrap();
+        assert_eq!(pm::get_item(&conn, ip.id).unwrap().status, "review");
+        waive_review(
+            &ws,
+            &conn,
+            WaiveReviewInput {
+                id: req_waive.reviews[0].id,
+                actor: "agy",
+                reason: "superseded",
+                tiebreak_by: None,
+                operator_note: false,
+                allow_blocker_waive: false,
+                send_mail: false,
+            },
+        )
+        .unwrap();
+        assert_eq!(pm::get_item(&conn, ip.id).unwrap().status, "in_progress");
+
+        let req_cancel = request_review(
+            &ws,
+            &conn,
+            RequestReviewInput {
+                kind: "code",
+                author_peer: "claude",
+                reviewer_spec: "codex",
+                requested_tier: "standard",
+                merge_id: None,
+                item_id: Some(ip.id),
+                branch: Some("work/claude/demo3"),
+                base_sha: None,
+                head_sha: None,
+                artifact_path: None,
+                summary: "Cancel test",
+                send_mail: false,
+                no_probe: true,
+                engine: "peer",
+            },
+        )
+        .unwrap();
+        assert_eq!(pm::get_item(&conn, ip.id).unwrap().status, "review");
+        cancel_review(&conn, req_cancel.reviews[0].id, "claude", Some("replaced")).unwrap();
+        assert_eq!(pm::get_item(&conn, ip.id).unwrap().status, "in_progress");
+
+        // When an open merge exists for the item, approving the review keeps item in `review`.
+        let mg = merge::enqueue_merge_with_options(
+            &conn,
+            Some(ip.id),
+            "work/claude/demo-merge",
+            "dev",
+            None,
+            "claude",
+            "standard",
+            Some("codex"),
+            true,
+            "Ready to merge",
+            None,
+        )
+        .unwrap();
+        assert_eq!(pm::get_item(&conn, ip.id).unwrap().status, "review");
+        let req_mg = request_review(
+            &ws,
+            &conn,
+            RequestReviewInput {
+                kind: "code",
+                author_peer: "claude",
+                reviewer_spec: "codex",
+                requested_tier: "standard",
+                merge_id: Some(mg.id),
+                item_id: None,
+                branch: None,
+                base_sha: None,
+                head_sha: None,
+                artifact_path: None,
+                summary: "Merge review",
+                send_mail: false,
+                no_probe: true,
+                engine: "peer",
+            },
+        )
+        .unwrap();
+        submit_review(
+            &ws,
+            &conn,
+            SubmitReviewInput {
+                id: req_mg.reviews[0].id,
+                actor: "codex",
+                verdict: "approved",
+                actual_tier: Some("standard"),
+                blockers_count: 0,
+                important_count: 0,
+                nits_count: 0,
+                summary: "Ship it",
+                report_path: None,
+                send_mail: false,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            pm::get_item(&conn, ip.id).unwrap().status,
+            "review",
+            "item must stay in review while linked merge is still open/approved"
+        );
+    }
+
+    #[test]
+    fn list_reviews_for_dashboard_retains_reviews_for_review_status_items_past_cap() {
+        let (_tmp, _ws, conn) = test_ws_and_db();
+        let now = now_iso();
+        let rev_item = pm::create_item(
+            &conn,
+            CreateItemInput {
+                title: "Older review item",
+                body: "",
+                kind: "task",
+                priority: "p0",
+                tier: "standard",
+                milestone: None,
+                parent_id: None,
+                owner_peer: Some("claude"),
+                created_by: "claude",
+                labels: "",
+                branch: None,
+                gh_issue_number: None,
+                gh_pr_number: None,
+            },
+        )
+        .unwrap();
+        set_status(&conn, rev_item.id, "claude", "review");
+
+        let other_item = pm::create_item(
+            &conn,
+            CreateItemInput {
+                title: "Closed item with many reviews",
+                body: "",
+                kind: "task",
+                priority: "p2",
+                tier: "standard",
+                milestone: None,
+                parent_id: None,
+                owner_peer: Some("codex"),
+                created_by: "codex",
+                labels: "",
+                branch: None,
+                gh_issue_number: None,
+                gh_pr_number: None,
+            },
+        )
+        .unwrap();
+        set_status(&conn, other_item.id, "codex", "done");
+
+        // Insert an older approved review on `rev_item`, an older pending review on `other_item`,
+        // and 65 newer approved reviews on `other_item`.
+        conn.execute(
+            "INSERT INTO reviews (kind, item_id, author_peer, reviewer_peer, requested_tier, round, status, summary, created_at, updated_at)
+             VALUES ('code', ?1, 'claude', 'codex', 'standard', 1, 'approved', 'old approved on review item', ?2, ?2)",
+            params![rev_item.id, now],
+        )
+        .unwrap();
+        let old_rev_id = conn.last_insert_rowid();
+
+        conn.execute(
+            "INSERT INTO reviews (kind, item_id, author_peer, reviewer_peer, requested_tier, round, status, summary, created_at, updated_at)
+             VALUES ('code', ?1, 'codex', 'claude', 'standard', 1, 'pending', 'old still-open review', ?2, ?2)",
+            params![other_item.id, now],
+        )
+        .unwrap();
+        let old_pending_id = conn.last_insert_rowid();
+
+        for round in 2..=66 {
+            conn.execute(
+                "INSERT INTO reviews (kind, item_id, author_peer, reviewer_peer, requested_tier, round, status, summary, created_at, updated_at)
+                 VALUES ('code', ?1, 'codex', 'claude', 'standard', ?2, 'approved', 'filler', ?3, ?3)",
+                params![other_item.id, round, now],
+            )
+            .unwrap();
+        }
+
+        let recent_only = list_reviews(
+            &conn,
+            &ReviewFilter {
+                include_closed: true,
+                limit: 60,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(!recent_only.iter().any(|r| r.id == old_rev_id), "capped list drops old review");
+
+        let dash = list_reviews_for_dashboard(&conn, 60).unwrap();
+        assert_eq!(dash.len(), 62, "60 newest + 1 review-item review + 1 older pending review");
+        assert!(dash.iter().any(|r| r.id == old_rev_id), "review for status=review item must be included");
+        assert!(dash.iter().any(|r| r.id == old_pending_id), "older pending review must be included");
+    }
 }

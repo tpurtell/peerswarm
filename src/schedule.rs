@@ -1034,6 +1034,16 @@ pub struct PokeStaleLandedItem {
 }
 
 #[derive(Debug, Clone, Serialize)]
+pub struct PokeOrphanedReviewItem {
+    pub id: i64,
+    pub priority: String,
+    pub owner_peer: Option<String>,
+    pub idle_mins: i64,
+    pub latest_review: Option<String>,
+    pub title: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
 pub struct SchedulingPokePlan {
     pub kind: SchedulingPokeKind,
     pub selector_peer: Option<String>,
@@ -1049,6 +1059,8 @@ pub struct SchedulingPokePlan {
     pub stalled_in_progress: Vec<PokeStalledItem>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub stale_landed_items: Vec<PokeStaleLandedItem>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub orphaned_review_items: Vec<PokeOrphanedReviewItem>,
     pub candidates: Vec<PokeCandidateItem>,
     pub blocked_items: Vec<PokeBlockedItem>,
     pub subject: String,
@@ -1705,6 +1717,97 @@ pub fn build_scheduling_poke_plan_at(
         stalled_in_progress.truncate(10);
     }
 
+    // Detect orphaned `review` items: `status = 'review'` for >= 30m with 0 open reviews
+    // (`pending`/`in_progress`) and 0 open merges (`pending`/`testing`/`approved`). These can
+    // silently rot out of active WIP when peers manually park items in `review` or land directly.
+    let mut orphaned_review_items = Vec::new();
+    {
+        let mut rstmt = conn.prepare(
+            "SELECT i.id, i.priority, i.owner_peer, i.labels, i.title, i.updated_at
+             FROM items i
+             LEFT JOIN milestones m ON m.id = i.milestone_id
+             WHERE i.status = 'review'
+               AND (i.milestone_id IS NULL OR m.status = 'open')
+               AND NOT EXISTS (
+                   SELECT 1 FROM reviews r
+                   LEFT JOIN merges rm ON rm.id = r.merge_id
+                   WHERE (r.item_id = i.id OR (r.item_id IS NULL AND rm.item_id = i.id))
+                     AND r.status IN ('pending', 'in_progress')
+               )
+               AND NOT EXISTS (
+                   SELECT 1 FROM merges mg
+                   WHERE mg.item_id = i.id
+                     AND mg.status IN ('pending', 'testing', 'approved')
+               )
+             ORDER BY i.id ASC",
+        )?;
+        let rrows = rstmt
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, Option<String>>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, String>(4)?,
+                    r.get::<_, String>(5)?,
+                ))
+            })?
+            .filter_map(|r| r.ok())
+            .collect::<Vec<_>>();
+
+        for (id, priority, owner_peer, labels, title, updated_at) in rrows {
+            if item_is_held(&labels) {
+                continue;
+            }
+            let latest_rev: Option<(i64, String, String)> = conn
+                .query_row(
+                    "SELECT r.id, r.status, r.updated_at
+                     FROM reviews r
+                     LEFT JOIN merges rm ON rm.id = r.merge_id
+                     WHERE r.item_id = ?1 OR (r.item_id IS NULL AND rm.item_id = ?1)
+                     ORDER BY r.id DESC LIMIT 1",
+                    params![id],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .optional()
+                .unwrap_or(None);
+            let mut last_ts = DateTime::parse_from_rfc3339(&updated_at)
+                .ok()
+                .map(|d| d.with_timezone(&Utc));
+            if let Some((_, _, ref rts)) = latest_rev {
+                if let Ok(dt) = DateTime::parse_from_rfc3339(rts) {
+                    let dt = dt.with_timezone(&Utc);
+                    if last_ts.map(|cur| dt > cur).unwrap_or(true) {
+                        last_ts = Some(dt);
+                    }
+                }
+            }
+            let idle_mins = last_ts.map(|dt| (now - dt).num_minutes().max(0)).unwrap_or(0);
+            if idle_mins < 30 {
+                continue;
+            }
+            orphaned_review_items.push(PokeOrphanedReviewItem {
+                id,
+                priority,
+                owner_peer,
+                idle_mins,
+                latest_review: latest_rev.map(|(rid, st, _)| format!("#{rid} {st}")),
+                title: compact_snippet(ws, &title, 88),
+            });
+        }
+        let sel_ref = selector_peer.as_deref();
+        orphaned_review_items.sort_by(|a, b| {
+            let a_sel = sel_ref.is_some() && a.owner_peer.as_deref() == sel_ref;
+            let b_sel = sel_ref.is_some() && b.owner_peer.as_deref() == sel_ref;
+            b_sel
+                .cmp(&a_sel)
+                .then_with(|| priority_rank(&a.priority).cmp(&priority_rank(&b.priority)))
+                .then_with(|| b.idle_mins.cmp(&a.idle_mins))
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        orphaned_review_items.truncate(8);
+    }
+
     // Pre-filter unblocked `open` items from ALL open milestones (+ unmilestoned), ranking
     // active-milestone items first and clearly marking overflow milestones.
     let mut raw_candidates = Vec::new();
@@ -2038,6 +2141,21 @@ pub fn build_scheduling_poke_plan_at(
         }
     }
 
+    if !orphaned_review_items.is_empty() {
+        body.push_str("\n### Orphaned Review Items (status=review with 0 open reviews and 0 open merges — close if landed, open a review/merge, or move back to in_progress/blocked)\n");
+        for o in &orphaned_review_items {
+            body.push_str(&format!(
+                "- #{} [{}|owner={}|idle={}m|last_rev={}]: {}\n",
+                o.id,
+                o.priority,
+                o.owner_peer.as_deref().unwrap_or("-"),
+                o.idle_mins,
+                o.latest_review.as_deref().unwrap_or("none"),
+                o.title
+            ));
+        }
+    }
+
     if let Some(ref act_ms) = active_milestone_title {
         body.push_str(&format!(
             "\n### Unblocked Open Candidates (active milestone: `{act_ms}` ranked first; overflow milestones marked)\n"
@@ -2180,6 +2298,7 @@ pub fn build_scheduling_poke_plan_at(
         rebase_risk: budget.cluster.rebase_risk,
         stalled_in_progress,
         stale_landed_items,
+        orphaned_review_items,
         candidates: raw_candidates,
         blocked_items,
         subject,
@@ -5228,5 +5347,105 @@ plan_usd = 500
         .unwrap();
         let _ = evaluate_pacing_poke_at(&ws, &conn, t4 + chrono::Duration::minutes(1)).unwrap();
         assert!(get_meta(&conn, &noop_surplus_pokes_key("codex")).is_none(), "running subagent must clear noop streak");
+    }
+
+    #[test]
+    fn orphaned_review_items_surfaced_only_when_no_open_review_or_merge() {
+        crate::tmux::enable_process_test_tmux_isolation();
+        let tmp = tempfile::tempdir().unwrap();
+        let toml = r#"
+[project]
+name = "orphan-rev"
+state_dir = "peerswarm.state"
+master = "agy"
+
+[peers.agy]
+cli = "agy"
+vendor = "google"
+model = "gemini-4-neon"
+
+[peers.claude]
+cli = "claude"
+vendor = "anthropic"
+model = "opus"
+
+[peers.codex]
+cli = "codex"
+vendor = "openai"
+model = "gpt-6.2-sol"
+"#;
+        std::fs::write(tmp.path().join("peerswarm.toml"), toml).unwrap();
+        let ws = Workspace::load_from_root(tmp.path().to_path_buf()).unwrap();
+        std::fs::create_dir_all(&ws.work_dir).unwrap();
+        let conn = crate::db::open_workspace_db(&ws).unwrap();
+
+        let t0 = DateTime::parse_from_rfc3339("2026-12-04T06:00:00Z").unwrap().with_timezone(&Utc);
+        let old = (t0 - chrono::Duration::hours(2)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let fresh = (t0 - chrono::Duration::minutes(5)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+
+        // #1: orphaned review item (2h old, last review approved, 0 open merges) -> MUST surface.
+        conn.execute(
+            "INSERT INTO items (id, title, body, kind, status, priority, tier, owner_peer, labels, created_at, updated_at)
+             VALUES (1, 'Orphaned parked review', '', 'feature', 'review', 'p0', 'standard', 'claude', '', ?1, ?1)",
+            params![old],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO reviews (id, kind, item_id, author_peer, reviewer_peer, requested_tier, round, status, summary, created_at, updated_at)
+             VALUES (101, 'code', 1, 'claude', 'codex', 'standard', 1, 'approved', 'ok', ?1, ?1)",
+            params![old],
+        )
+        .unwrap();
+
+        // #2: genuinely in review (has a pending review) -> must NOT surface.
+        conn.execute(
+            "INSERT INTO items (id, title, body, kind, status, priority, tier, owner_peer, labels, created_at, updated_at)
+             VALUES (2, 'Active pending review', '', 'feature', 'review', 'p0', 'standard', 'claude', '', ?1, ?1)",
+            params![old],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO reviews (id, kind, item_id, author_peer, reviewer_peer, requested_tier, round, status, summary, created_at, updated_at)
+             VALUES (102, 'code', 2, 'claude', 'codex', 'standard', 1, 'pending', 'waiting', ?1, ?1)",
+            params![old],
+        )
+        .unwrap();
+
+        // #3: waiting on an open merge -> must NOT surface.
+        conn.execute(
+            "INSERT INTO items (id, title, body, kind, status, priority, tier, owner_peer, labels, created_at, updated_at)
+             VALUES (3, 'Waiting on merge queue', '', 'feature', 'review', 'p0', 'standard', 'claude', '', ?1, ?1)",
+            params![old],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO merges (id, item_id, branch, base_branch, submitted_by, status, summary, created_at, updated_at)
+             VALUES (201, 3, 'work/claude/m3', 'dev', 'claude', 'approved', 'ready', ?1, ?1)",
+            params![old],
+        )
+        .unwrap();
+
+        // #4: freshly moved to review (5m ago < 30m grace) -> must NOT surface.
+        conn.execute(
+            "INSERT INTO items (id, title, body, kind, status, priority, tier, owner_peer, labels, created_at, updated_at)
+             VALUES (4, 'Fresh review item', '', 'feature', 'review', 'p1', 'standard', 'claude', '', ?1, ?1)",
+            params![fresh],
+        )
+        .unwrap();
+
+        // #5: held review item -> must NOT surface.
+        conn.execute(
+            "INSERT INTO items (id, title, body, kind, status, priority, tier, owner_peer, labels, created_at, updated_at)
+             VALUES (5, 'Held review item', '', 'feature', 'review', 'p1', 'standard', 'claude', 'hold', ?1, ?1)",
+            params![old],
+        )
+        .unwrap();
+
+        let plan = build_scheduling_poke_plan_at(&ws, &conn, SchedulingPokeKind::PacingSurplus, t0, None).unwrap();
+        assert_eq!(plan.orphaned_review_items.len(), 1, "only #1 is orphaned: {:?}", plan.orphaned_review_items);
+        assert_eq!(plan.orphaned_review_items[0].id, 1);
+        assert_eq!(plan.orphaned_review_items[0].latest_review.as_deref(), Some("#101 approved"));
+        assert!(plan.body.contains("### Orphaned Review Items"), "{}", plan.body);
+        assert!(plan.body.contains("#1 [p0|owner=claude|idle=120m|last_rev=#101 approved]"), "{}", plan.body);
     }
 }

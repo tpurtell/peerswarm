@@ -3071,14 +3071,7 @@ fn build_snapshot_value_opts(
     )?;
     let deps = load_all_deps(&conn)?;
     let merges = merge::list_merges(&conn, Some("all"))?;
-    let reviews = review::list_reviews(
-        &conn,
-        &review::ReviewFilter {
-            include_closed: true,
-            limit: 60,
-            ..Default::default()
-        },
-    )?;
+    let reviews = review::list_reviews_for_dashboard(&conn, 60)?;
     let resources = resource::resource_status(ws, &mut conn)?;
     let secret_literals = sessions::collect_known_secret_literals(ws);
     let mut recent_mail = mail::list_all_mail(&conn, None, None, 80)?;
