@@ -886,92 +886,105 @@ fn plain_http_in_tests_never_follows_a_redirect() {
     assert_eq!(last_err.as_deref(), Some("HTTP 302 (redirect not followed)"));
 }
 
-/// Item #162: `ask create` mirrors onto GitHub from a background thread; wait cleanly with a short
-/// bounded timeout before CLI exit so normal comments land (and errors log) before exit without
-/// hanging forever on an unresponsive receiver or double-posting.
-#[test]
-fn ask_create_waits_for_github_comment_before_exit_and_bounds_slow_receiver() {
-    let (tmp, ws, conn) = workspace();
-    let cfg_path = ws.repo_root.join("peerswarm.toml");
-    let cfg = std::fs::read_to_string(&cfg_path).unwrap();
-    let updated = cfg.replace(
-        "[github]\nenabled = false",
-        "[github]\nenabled = true\nrepo = \"example/repo\"",
-    );
-    assert!(updated.contains("repo = \"example/repo\""), "config did not match expected [github] block");
-    std::fs::write(&cfg_path, updated).unwrap();
+struct FakeGithubEnv {
+    port: u16,
+    path_env: String,
+    hits: Arc<Mutex<Vec<(String, String)>>>,
+    shutdown: Arc<(Mutex<bool>, std::sync::Condvar)>,
+}
 
-    // Fake local GitHub HTTP receiver with /slow, /fail, and /hang routes.
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let port = listener.local_addr().unwrap().port();
-    let hits: Arc<Mutex<Vec<(String, String)>>> = Arc::default();
-    let shutdown = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
-    let (hits_srv, shutdown_srv) = (Arc::clone(&hits), Arc::clone(&shutdown));
-    thread::spawn(move || {
-        for mut stream in listener.incoming().flatten() {
-            let (hits_c, shutdown_c) = (Arc::clone(&hits_srv), Arc::clone(&shutdown_srv));
-            thread::spawn(move || {
-                let (mut data, mut buf) = (Vec::new(), [0u8; 4096]);
-                let (head, body) = loop {
-                    let Ok(n) = stream.read(&mut buf) else { return };
-                    if n == 0 { return }
-                    data.extend_from_slice(&buf[..n]);
-                    let Some(end) = data.windows(4).position(|w| w == b"\r\n\r\n") else { continue };
-                    let head = String::from_utf8_lossy(&data[..end]).to_string();
-                    let size = head
-                        .lines()
-                        .find_map(|l| {
-                            l.to_ascii_lowercase()
-                                .strip_prefix("content-length: ")
-                                .and_then(|v| v.trim().parse::<usize>().ok())
-                        })
-                        .unwrap_or(0);
-                    if data.len() >= end + 4 + size {
-                        let body = String::from_utf8_lossy(&data[end + 4..end + 4 + size]).to_string();
-                        break (head, body);
-                    }
-                };
-                let path = head.split(' ').nth(1).unwrap_or("/").to_string();
-                hits_c.lock().unwrap().push((path.clone(), body));
-                match path.as_str() {
-                    "/slow" => {
-                        thread::sleep(Duration::from_millis(350));
-                        let resp = "https://github.com/example/repo/issues/42#issuecomment-1\n";
-                        let _ = write!(
-                            stream,
-                            "HTTP/1.1 201 Created\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp}",
-                            resp.len()
-                        );
-                    }
-                    "/fail" => {
-                        thread::sleep(Duration::from_millis(100));
-                        let resp = "fake github 500 error\n";
-                        let _ = write!(
-                            stream,
-                            "HTTP/1.1 500 Internal Server Error\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp}",
-                            resp.len()
-                        );
-                    }
-                    "/hang" => {
-                        let (lock, cv) = &*shutdown_c;
-                        let mut done = lock.lock().unwrap();
-                        while !*done {
-                            done = cv.wait(done).unwrap();
+impl FakeGithubEnv {
+    fn setup(tmp: &TempDir, ws: &Workspace) -> Self {
+        let cfg_path = ws.repo_root.join("peerswarm.toml");
+        let cfg = std::fs::read_to_string(&cfg_path).unwrap();
+        let updated = cfg.replace(
+            "[github]\nenabled = false",
+            "[github]\nenabled = true\nrepo = \"example/repo\"",
+        );
+        assert!(
+            updated.contains("repo = \"example/repo\""),
+            "config did not match expected [github] block"
+        );
+        std::fs::write(&cfg_path, updated).unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let hits: Arc<Mutex<Vec<(String, String)>>> = Arc::default();
+        let shutdown = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+        let (hits_srv, shutdown_srv) = (Arc::clone(&hits), Arc::clone(&shutdown));
+        thread::spawn(move || {
+            for mut stream in listener.incoming().flatten() {
+                let (hits_c, shutdown_c) = (Arc::clone(&hits_srv), Arc::clone(&shutdown_srv));
+                thread::spawn(move || {
+                    let (mut data, mut buf) = (Vec::new(), [0u8; 4096]);
+                    let (head, body) = loop {
+                        let Ok(n) = stream.read(&mut buf) else { return };
+                        if n == 0 {
+                            return;
+                        }
+                        data.extend_from_slice(&buf[..n]);
+                        let Some(end) = data.windows(4).position(|w| w == b"\r\n\r\n") else {
+                            continue;
+                        };
+                        let head = String::from_utf8_lossy(&data[..end]).to_string();
+                        let size = head
+                            .lines()
+                            .find_map(|l| {
+                                l.to_ascii_lowercase()
+                                    .strip_prefix("content-length: ")
+                                    .and_then(|v| v.trim().parse::<usize>().ok())
+                            })
+                            .unwrap_or(0);
+                        if data.len() >= end + 4 + size {
+                            let body =
+                                String::from_utf8_lossy(&data[end + 4..end + 4 + size]).to_string();
+                            break (head, body);
+                        }
+                    };
+                    let path = head.split(' ').nth(1).unwrap_or("/").to_string();
+                    hits_c.lock().unwrap().push((path.clone(), body));
+                    match path.as_str() {
+                        "/slow" => {
+                            thread::sleep(Duration::from_millis(350));
+                            let resp =
+                                "https://github.com/example/repo/issues/42#issuecomment-1\n";
+                            let _ = write!(
+                                stream,
+                                "HTTP/1.1 201 Created\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp}",
+                                resp.len()
+                            );
+                        }
+                        "/fail" => {
+                            thread::sleep(Duration::from_millis(100));
+                            let resp = "fake github 500 error\n";
+                            let _ = write!(
+                                stream,
+                                "HTTP/1.1 500 Internal Server Error\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp}",
+                                resp.len()
+                            );
+                        }
+                        "/hang" => {
+                            let (lock, cv) = &*shutdown_c;
+                            let mut done = lock.lock().unwrap();
+                            while !*done {
+                                done = cv.wait(done).unwrap();
+                            }
+                        }
+                        _ => {
+                            let _ = write!(
+                                stream,
+                                "HTTP/1.1 201 Created\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                            );
                         }
                     }
-                    _ => {
-                        let _ = write!(stream, "HTTP/1.1 201 Created\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
-                    }
-                }
-            });
-        }
-    });
+                });
+            }
+        });
 
-    // Fake `gh` binary on PATH that forwards its CLI args to the local fake GitHub HTTP receiver.
-    let bin_dir = tmp.path().join("fake-gh-bin");
-    std::fs::create_dir_all(&bin_dir).unwrap();
-    let gh_bin = bin_dir.join("gh");
-    let gh_script = r#"#!/usr/bin/env python3
+        let bin_dir = tmp.path().join("fake-gh-bin");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        let gh_bin = bin_dir.join("gh");
+        let gh_script = r#"#!/usr/bin/env python3
 import json, os, sys, urllib.error, urllib.request
 port = os.environ["PEERSWARM_TEST_GH_PORT"]
 route = os.environ["PEERSWARM_TEST_GH_ROUTE"]
@@ -994,40 +1007,66 @@ except Exception as e:
     sys.stderr.write(str(e) + "\n")
     sys.exit(1)
 "#;
-    std::fs::write(&gh_bin, gh_script).unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&gh_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::write(&gh_bin, gh_script).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&gh_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        let path_env = format!(
+            "{}:{}",
+            bin_dir.display(),
+            std::env::var("PATH").unwrap_or_default()
+        );
+        Self {
+            port,
+            path_env,
+            hits,
+            shutdown,
+        }
     }
 
-    let path_env = format!(
-        "{}:{}",
-        bin_dir.display(),
-        std::env::var("PATH").unwrap_or_default()
-    );
-    let run_ask = |route: &str, extra_args: &[&str]| -> Ran {
-        let mut cmd = cli_cmd(&ws.repo_root, false);
-        cmd.env("PATH", &path_env)
-            .env("PEERSWARM_TEST_GH_PORT", port.to_string())
+    fn run_ask(&self, ws: &Workspace, plain_push: bool, route: &str, extra_args: &[&str]) -> Ran {
+        let mut cmd = cli_cmd(&ws.repo_root, plain_push);
+        cmd.env("PATH", &self.path_env)
+            .env("PEERSWARM_TEST_GH_PORT", self.port.to_string())
             .env("PEERSWARM_TEST_GH_ROUTE", route)
-            .args(["--json", "ask", "create", "--from", "claude", "--no-push"])
+            .args(["--json", "ask", "create", "--from", "claude"])
             .args(extra_args);
         finish(cmd)
-    };
-    let gh_log_lines = || -> Vec<String> {
-        std::fs::read_to_string(&ws.swarm_log_path)
-            .unwrap_or_default()
-            .lines()
-            .filter(|l| l.contains("[gh-ask]"))
-            .map(str::to_string)
-            .collect()
-    };
+    }
+
+    fn unblock_hang(&self) {
+        let (lock, cv) = &*self.shutdown;
+        *lock.lock().unwrap() = true;
+        cv.notify_all();
+    }
+}
+
+fn gh_ask_log_lines(ws: &Workspace) -> Vec<String> {
+    std::fs::read_to_string(&ws.swarm_log_path)
+        .unwrap_or_default()
+        .lines()
+        .filter(|l| l.contains("[gh-ask]"))
+        .map(str::to_string)
+        .collect()
+}
+
+/// Item #162: `ask create` mirrors onto GitHub from a background thread; wait cleanly with a short
+/// bounded timeout before CLI exit so normal comments land (and errors log) before exit without
+/// hanging forever on an unresponsive receiver or double-posting.
+#[test]
+fn ask_create_waits_for_github_comment_before_exit_and_bounds_slow_receiver() {
+    let (tmp, ws, conn) = workspace();
+    let gh = FakeGithubEnv::setup(&tmp, &ws);
 
     // 1. Slow receiver (350ms + stderr notice): comment must be delivered BEFORE `ask create` exits.
-    let slow = run_ask(
+    let slow = gh.run_ask(
+        &ws,
+        false,
         "slow",
-        &["--gh-issue", "42", "--subject", "Slow GH test", "--body", "Body 42"],
+        &["--no-push", "--gh-issue", "42", "--subject", "Slow GH test", "--body", "Body 42"],
     );
     assert_eq!(slow.code, Some(0), "slow stderr: {}", slow.err);
     assert_eq!(
@@ -1040,7 +1079,7 @@ except Exception as e:
         slow.took
     );
     {
-        let got = hits.lock().unwrap();
+        let got = gh.hits.lock().unwrap();
         assert_eq!(got.len(), 1, "expected exactly 1 GH comment delivered before exit: {got:?}");
         assert_eq!(got[0].0, "/slow");
         let args: Vec<String> = serde_json::from_str(&got[0].1).unwrap();
@@ -1048,16 +1087,22 @@ except Exception as e:
         assert_eq!(args[5], "--body");
         assert!(args[6].contains("Slow GH test") && args[6].contains("Body 42"), "{:?}", args[6]);
     }
-    assert!(gh_log_lines().is_empty(), "successful comment should not warn: {:?}", gh_log_lines());
+    assert!(
+        gh_ask_log_lines(&ws).is_empty(),
+        "successful comment should not warn: {:?}",
+        gh_ask_log_lines(&ws)
+    );
 
     // 2. Failing receiver (HTTP 500): `ask create` still succeeds and logs `[gh-ask]` WARN before exit.
-    let failed = run_ask(
+    let failed = gh.run_ask(
+        &ws,
+        false,
         "fail",
-        &["--gh-issue", "43", "--subject", "Fail GH test", "--body", "Body 43"],
+        &["--no-push", "--gh-issue", "43", "--subject", "Fail GH test", "--body", "Body 43"],
     );
     assert_eq!(failed.code, Some(0), "fail stderr: {}", failed.err);
-    assert_eq!(hits.lock().unwrap().len(), 2, "failed comment must not retry");
-    let logs = gh_log_lines();
+    assert_eq!(gh.hits.lock().unwrap().len(), 2, "failed comment must not retry");
+    let logs = gh_ask_log_lines(&ws);
     assert_eq!(logs.len(), 1, "expected 1 gh-ask warning before exit: {logs:?}");
     assert!(
         logs[0].contains("#43") && logs[0].contains("fake github 500 error"),
@@ -1066,16 +1111,13 @@ except Exception as e:
     );
 
     // 3. Unresponsive receiver (/hang): bounded wait (~2.75-3s), exit 0, valid JSON, no retry/double-post.
-    let hung = run_ask(
+    let hung = gh.run_ask(
+        &ws,
+        false,
         "hang",
-        &["--gh-issue", "44", "--subject", "Hang GH test", "--body", "Body 44"],
+        &["--no-push", "--gh-issue", "44", "--subject", "Hang GH test", "--body", "Body 44"],
     );
-    // Unblock the hanging handler so fake `gh` exits cleanly right away.
-    {
-        let (lock, cv) = &*shutdown;
-        *lock.lock().unwrap() = true;
-        cv.notify_all();
-    }
+    gh.unblock_hang();
     assert_eq!(hung.code, Some(0), "hang stderr: {}", hung.err);
     assert_eq!(
         serde_json::from_str::<serde_json::Value>(&hung.out).unwrap()["subject"],
@@ -1087,11 +1129,11 @@ except Exception as e:
         hung.took
     );
     assert_eq!(
-        hits.lock().unwrap().iter().filter(|(p, _)| p == "/hang").count(),
+        gh.hits.lock().unwrap().iter().filter(|(p, _)| p == "/hang").count(),
         1,
         "hung comment must be attempted once and never double-posted"
     );
-    let logs = gh_log_lines();
+    let logs = gh_ask_log_lines(&ws);
     assert_eq!(logs.len(), 2, "expected timeout warning logged: {logs:?}");
     assert!(
         logs[1].contains("#44") && logs[1].contains("stopped waiting before exit (not retried)"),
@@ -1100,12 +1142,112 @@ except Exception as e:
     );
 
     // 4. `--no-gh`: skips GitHub mirroring completely and exits quickly.
-    let no_gh = run_ask(
+    let no_gh = gh.run_ask(
+        &ws,
+        false,
         "hang",
-        &["--gh-issue", "45", "--subject", "No GH test", "--body", "Body 45", "--no-gh"],
+        &[
+            "--no-push",
+            "--no-gh",
+            "--gh-issue",
+            "45",
+            "--subject",
+            "No GH test",
+            "--body",
+            "Body 45",
+        ],
     );
     assert_eq!(no_gh.code, Some(0), "no-gh stderr: {}", no_gh.err);
     assert!(no_gh.took < Duration::from_millis(2500), "no-gh should not wait: {:?}", no_gh.took);
-    assert_eq!(hits.lock().unwrap().len(), 3);
+    assert_eq!(gh.hits.lock().unwrap().len(), 3);
     assert_eq!(count(&conn, "SELECT COUNT(*) FROM operator_asks"), 4);
+}
+
+/// OCR Review #814: waiting on push alerts and GitHub comments must run concurrently so a hanging
+/// Web Push receiver never starves an in-flight `gh issue comment` and both share one `EXIT_WAIT`
+/// wall-clock bound instead of doubling exit latency.
+#[test]
+fn ask_create_hanging_push_does_not_starve_github_comment_or_double_wait() {
+    let (tmp, ws, conn) = workspace();
+    let gh = FakeGithubEnv::setup(&tmp, &ws);
+    let push_receiver = Receiver::start();
+    subscribe(&ws, &conn, push_receiver.port, "hang");
+
+    // 1. Web Push hangs while GitHub receiver answers after 350ms (+ stderr notice):
+    //    GH comment must land cleanly before exit with zero `[gh-ask]` warnings, and total exit stays bounded.
+    let ran = gh.run_ask(
+        &ws,
+        true,
+        "slow",
+        &["--gh-issue", "51", "--subject", "Push hang GH ok", "--body", "Body 51"],
+    );
+    assert_eq!(ran.code, Some(0), "stderr: {}", ran.err);
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&ran.out).unwrap()["gh_issue_number"],
+        51
+    );
+    assert!(
+        ran.took > Duration::from_millis(2500) && ran.took < MOST,
+        "total exit must stay bounded to one EXIT_WAIT, took {:?}",
+        ran.took
+    );
+    {
+        let got = gh.hits.lock().unwrap();
+        assert_eq!(got.len(), 1, "GH comment must succeed before exit despite hanging push: {got:?}");
+        assert_eq!(got[0].0, "/slow");
+        let args: Vec<String> = serde_json::from_str(&got[0].1).unwrap();
+        assert_eq!(&args[..5], ["issue", "comment", "51", "-R", "example/repo"]);
+        assert!(args[6].contains("Push hang GH ok"), "{:?}", args[6]);
+    }
+    assert!(
+        gh_ask_log_lines(&ws).is_empty(),
+        "working GH comment must not warn when push hangs: {:?}",
+        gh_ask_log_lines(&ws)
+    );
+    assert_eq!(push_receiver.paths(), ["hang"]);
+    let plog = push_log(&ws);
+    assert_eq!(plog.len(), 1, "{plog:?}");
+    assert!(
+        plog[0].contains("Web Push ask #1: accepted=0/1 expired=0 failed=0 unknown=1"),
+        "{}",
+        plog[0]
+    );
+
+    // 2. Both Web Push and GitHub hang: both time out and log concurrently inside ONE EXIT_WAIT (~2.75-3s, not 6s).
+    let both = gh.run_ask(
+        &ws,
+        true,
+        "hang",
+        &["--gh-issue", "52", "--subject", "Both hang", "--body", "Body 52"],
+    );
+    gh.unblock_hang();
+    assert_eq!(both.code, Some(0), "stderr: {}", both.err);
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&both.out).unwrap()["gh_issue_number"],
+        52
+    );
+    assert!(
+        both.took > Duration::from_millis(2500) && both.took < MOST,
+        "both hanging must share one concurrent EXIT_WAIT (not ~6s), took {:?}",
+        both.took
+    );
+    assert_eq!(
+        gh.hits.lock().unwrap().iter().filter(|(p, _)| p == "/hang").count(),
+        1,
+        "hung GH comment must not be retried"
+    );
+    let glogs = gh_ask_log_lines(&ws);
+    assert_eq!(glogs.len(), 1, "expected GH timeout warning logged alongside push timeout: {glogs:?}");
+    assert!(
+        glogs[0].contains("#52") && glogs[0].contains("stopped waiting before exit (not retried)"),
+        "{}",
+        glogs[0]
+    );
+    let plog = push_log(&ws);
+    assert_eq!(plog.len(), 2, "{plog:?}");
+    assert!(
+        plog[1].contains("Web Push ask #2: accepted=0/1 expired=0 failed=0 unknown=1"),
+        "{}",
+        plog[1]
+    );
 }

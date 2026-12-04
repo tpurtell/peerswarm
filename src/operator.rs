@@ -125,6 +125,11 @@ fn spawn_gh_comment_async(ws: &Workspace, issue_num: i64, repo: String, gh_body:
     }
 }
 
+/// True when this process still has background `gh issue comment` posts to finish or log before exit.
+pub fn has_pending_before_exit() -> bool {
+    !pending_gh().is_empty()
+}
+
 /// Call once, just before a CLI command exits, after work is saved and output is printed.
 /// Waits only while this process has background `gh issue comment` posts in flight, and never
 /// longer than `limit`. Never retries on timeout (so a comment is never posted twice).

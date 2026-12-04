@@ -835,6 +835,11 @@ pub const EXIT_WAIT: Duration = Duration::from_secs(3);
 /// The end of that wait, kept for logging results that still aren't known.
 const EXIT_LOG_TIME: Duration = Duration::from_millis(250);
 
+/// True when this process still has pending push alerts to finish or log before exit.
+pub fn has_pending_before_exit() -> bool {
+    !pending().is_empty()
+}
+
 /// Call once, just before a CLI command exits, when its work is saved and its output is printed. Waits only if this
 /// process is still sending alerts, and never longer than `limit`. This thread only waits: it never writes a log. An
 /// alert with no result near the end is logged as unknown if there's time. It isn't retried, because it may have been
