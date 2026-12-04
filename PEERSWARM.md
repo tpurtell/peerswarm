@@ -197,6 +197,10 @@ peerswarm mail send --from agy --to codex --kind status --item 12 \
   --subject "Merged item #12" --body "Landed on dev at <sha>. Please remove your task worktree."
 ```
 
+### Batched Pin Bumps: One Tracked Pin Item
+
+When two or more fork/companion changes (for example `sparkinfer-glmrt`) ride one integration pin bump and publication, master creates **one** pin item that lists the batch manifest (item, fork SHA). Contributors still finishing pre-pin work block the pin item; once a contributor's fork change has landed and cleared review, flip the edge so the pin item blocks it and set it `blocked` (awaiting the pin), never a lingering `in_progress`. The pin item blocks post-pin qualification, cards and releases; when the pin merges to the integration branch, master closes the pin item and its pure-pin contributors together. Mixed items keep their post-pin work blocked by the pin, with no dependency cycles.
+
 ## 5. Cross-Vendor Code Review, Design RFCs & Excellence
 
 Decouple **who reviews** from **who lands**: master serializes `dev`, while review is distributed across vendors to eliminate single-model blind spots and leverage each vendor's distinct strengths.
