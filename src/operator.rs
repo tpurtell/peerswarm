@@ -9,7 +9,169 @@ use regex::Regex;
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::Serialize;
 use std::process::Command;
-use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
+use std::time::{Duration, Instant};
+
+#[derive(Clone)]
+struct PendingGhComment {
+    id: u64,
+    ws: Workspace,
+    issue_num: i64,
+    /// True when the background thread could not be spawned (logged off the caller's thread later).
+    not_started: bool,
+    /// Claimed by whichever thread logs or finishes this entry first, so it is logged at most once.
+    logging: bool,
+}
+
+/// Hold only for quick changes to the list, never while running `gh` or writing a log.
+static PENDING_GH: Mutex<Vec<PendingGhComment>> = Mutex::new(Vec::new());
+static PENDING_GH_DONE: Condvar = Condvar::new();
+
+/// End of the CLI exit wait reserved for logging comments that are still running.
+const EXIT_LOG_TIME: Duration = Duration::from_millis(250);
+
+fn pending_gh() -> MutexGuard<'static, Vec<PendingGhComment>> {
+    PENDING_GH.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn remove_pending_gh(id: u64) {
+    pending_gh().retain(|p| p.id != id);
+    PENDING_GH_DONE.notify_all();
+}
+
+fn take_pending_gh_to_log(which: impl Fn(&PendingGhComment) -> bool) -> Vec<PendingGhComment> {
+    let mut taken = Vec::new();
+    for p in pending_gh().iter_mut().filter(|p| !p.logging && which(p)) {
+        p.logging = true;
+        taken.push(p.clone());
+    }
+    taken
+}
+
+fn log_gh_not_started(p: &PendingGhComment) {
+    append_swarm_log(
+        &p.ws,
+        "WARN",
+        "gh-ask",
+        &format!(
+            "failed commenting GH #{}: background thread could not be started",
+            p.issue_num
+        ),
+    );
+}
+
+fn finish_pending_gh(id: u64, out: std::io::Result<std::process::Output>) {
+    for p in take_pending_gh_to_log(|p| p.id == id || p.not_started) {
+        if p.id == id {
+            match &out {
+                Err(e) => append_swarm_log(
+                    &p.ws,
+                    "WARN",
+                    "gh-ask",
+                    &format!("failed commenting GH #{}: {e}", p.issue_num),
+                ),
+                Ok(o) if !o.status.success() => append_swarm_log(
+                    &p.ws,
+                    "WARN",
+                    "gh-ask",
+                    &format!(
+                        "gh issue comment #{} failed: {}",
+                        p.issue_num,
+                        String::from_utf8_lossy(&o.stderr).trim()
+                    ),
+                ),
+                Ok(_) => {}
+            }
+        } else {
+            log_gh_not_started(&p);
+        }
+        remove_pending_gh(p.id);
+    }
+}
+
+fn spawn_gh_comment_async(ws: &Workspace, issue_num: i64, repo: String, gh_body: String) {
+    static NEXT_ID: AtomicU64 = AtomicU64::new(0);
+    let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+    pending_gh().push(PendingGhComment {
+        id,
+        ws: ws.clone(),
+        issue_num,
+        not_started: false,
+        logging: false,
+    });
+    let ws_c = ws.clone();
+    let started = std::thread::Builder::new().spawn(move || {
+        let out = Command::new("gh")
+            .args([
+                "issue",
+                "comment",
+                &issue_num.to_string(),
+                "-R",
+                &repo,
+                "--body",
+                &gh_body,
+            ])
+            .current_dir(&ws_c.repo_root)
+            .output();
+        finish_pending_gh(id, out);
+    });
+    if started.is_err() {
+        // Avoid writing logs on the caller's thread (matches `push::notify_async_then`).
+        if let Some(p) = pending_gh().iter_mut().find(|p| p.id == id) {
+            p.not_started = true;
+        }
+        PENDING_GH_DONE.notify_all();
+    }
+}
+
+/// Call once, just before a CLI command exits, after work is saved and output is printed.
+/// Waits only while this process has background `gh issue comment` posts in flight, and never
+/// longer than `limit`. Never retries on timeout (so a comment is never posted twice).
+pub fn wait_before_exit(limit: Duration) {
+    let start = Instant::now();
+    let wait_until = |end: Duration, done: fn(&PendingGhComment) -> bool| {
+        let mut list = pending_gh();
+        while !list.iter().all(done) {
+            let left = end.saturating_sub(start.elapsed());
+            if left.is_zero() {
+                break;
+            }
+            list = PENDING_GH_DONE
+                .wait_timeout(list, left)
+                .unwrap_or_else(PoisonError::into_inner)
+                .0;
+        }
+    };
+    wait_until(limit.saturating_sub(EXIT_LOG_TIME), |p| {
+        p.not_started && !p.logging
+    });
+    let unfinished = take_pending_gh_to_log(|_| true);
+    if !unfinished.is_empty() {
+        let logger = std::thread::Builder::new().spawn(move || {
+            for p in unfinished {
+                if p.not_started {
+                    log_gh_not_started(&p);
+                } else {
+                    append_swarm_log(
+                        &p.ws,
+                        "WARN",
+                        "gh-ask",
+                        &format!(
+                            "gh issue comment #{} still running; stopped waiting before exit (not retried)",
+                            p.issue_num
+                        ),
+                    );
+                }
+                remove_pending_gh(p.id);
+            }
+        });
+        if logger.is_err() {
+            return;
+        }
+    }
+    wait_until(limit, |_| false);
+}
 
 pub const VALID_ASK_PRIORITIES: &[&str] = &["normal", "high", "urgent"];
 
@@ -284,28 +446,7 @@ pub fn create_ask(
                 if let Some(art) = &ask.artifact_path {
                     gh_body.push_str(&format!("\n**Artifact:** `{art}`"));
                 }
-                let ws_c = ws.clone();
-                std::thread::spawn(move || {
-                    let out = Command::new("gh")
-                        .args(["issue", "comment", &num.to_string(), "-R", &repo, "--body", &gh_body])
-                        .current_dir(&ws_c.repo_root)
-                        .output();
-                    if let Err(e) = out {
-                        append_swarm_log(&ws_c, "WARN", "gh-ask", &format!("failed commenting GH #{num}: {e}"));
-                    } else if let Ok(o) = out {
-                        if !o.status.success() {
-                            append_swarm_log(
-                                &ws_c,
-                                "WARN",
-                                "gh-ask",
-                                &format!(
-                                    "gh issue comment #{num} failed: {}",
-                                    String::from_utf8_lossy(&o.stderr).trim()
-                                ),
-                            );
-                        }
-                    }
-                });
+                spawn_gh_comment_async(ws, num, repo, gh_body);
             }
         }
     }

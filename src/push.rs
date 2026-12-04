@@ -534,6 +534,7 @@ fn log_summary(ws: &Workspace, name: &str, s: &PushDeliverySummary, note: &str) 
     );
 }
 
+#[cfg_attr(test, derive(Debug, PartialEq, Eq))]
 enum DeviceResult {
     Accepted,
     Expired,
@@ -544,11 +545,15 @@ enum DeviceResult {
 
 fn post_to_device(ws: &Workspace, agent: &ureq::Agent, endpoint: &str, auth_hdr: &str, encrypted: &[u8]) -> DeviceResult {
     #[cfg(debug_assertions)]
-    let test_request = plain_loopback_test_request(ws, endpoint);
+    let test_url = plain_loopback_test_url(ws, endpoint);
     #[cfg(debug_assertions)]
-    let (agent, endpoint) = test_request.as_ref().map_or((agent, endpoint), |(agent, url)| (agent, url.as_str()));
+    let endpoint = test_url.as_deref().unwrap_or(endpoint);
     #[cfg(not(debug_assertions))]
     let _ = ws;
+    post_to_endpoint(agent, endpoint, auth_hdr, encrypted)
+}
+
+fn post_to_endpoint(agent: &ureq::Agent, endpoint: &str, auth_hdr: &str, encrypted: &[u8]) -> DeviceResult {
     let resp = agent
         .post(endpoint)
         .set("Authorization", auth_hdr)
@@ -559,6 +564,9 @@ fn post_to_device(ws: &Workspace, agent: &ureq::Agent, endpoint: &str, auth_hdr:
         .send_bytes(encrypted);
     match resp {
         Ok(r) if (200..300).contains(&r.status()) => DeviceResult::Accepted,
+        Ok(r) if (300..400).contains(&r.status()) => {
+            DeviceResult::Failed(format!("HTTP {} (redirect not followed)", r.status()))
+        }
         Ok(r) => DeviceResult::Failed(format!("HTTP {}", r.status())),
         Err(ureq::Error::Status(404 | 410, _)) => DeviceResult::Expired,
         Err(ureq::Error::Status(code, resp)) => {
@@ -573,11 +581,11 @@ fn post_to_device(ws: &Workspace, agent: &ureq::Agent, endpoint: &str, auth_hdr:
 }
 
 /// Debug builds only: tests that run the real CLI program can use plain HTTP. This needs test isolation, every path of
-/// the workspace inside one private test folder, and a device whose address is a loopback IP. Redirects aren't
-/// followed, so plain HTTP can't go anywhere else. Every other address, and every address in a release build, is
-/// checked as usual.
+/// the workspace inside one private test folder, and a device whose address is a loopback IP. Redirects are disabled on
+/// `device_agent()` for all push requests. Every other address, and every address in a release build, is checked as
+/// usual.
 #[cfg(debug_assertions)]
-fn plain_loopback_test_request(ws: &Workspace, endpoint: &str) -> Option<(ureq::Agent, String)> {
+fn plain_loopback_test_url(ws: &Workspace, endpoint: &str) -> Option<String> {
     let on = std::env::var("PEERSWARM_TEST_PUSH_PLAIN_LOOPBACK").is_ok_and(|v| v == "1");
     if !on || !crate::tmux::is_private_test_workspace(ws) {
         return None;
@@ -588,7 +596,7 @@ fn plain_loopback_test_request(ws: &Workspace, endpoint: &str) -> Option<(ureq::
         url::Host::Domain(_) => false,
     };
     let rest = endpoint.strip_prefix("https://")?;
-    loopback.then(|| (device_agent().redirects(0).build(), format!("http://{rest}")))
+    loopback.then(|| format!("http://{rest}"))
 }
 
 fn device_agent() -> ureq::AgentBuilder {
@@ -596,6 +604,7 @@ fn device_agent() -> ureq::AgentBuilder {
         .timeout_connect(Duration::from_secs(5))
         .timeout_read(Duration::from_secs(10))
         .timeout_write(Duration::from_secs(10))
+        .redirects(0)
 }
 
 /// The most threads that all alerts together use to send to devices.
@@ -965,5 +974,109 @@ mod tests {
             assert!(std::thread::Builder::new().stack_size(1 << 60).spawn(move || drop(thread)).is_err());
         }
         assert_eq!(all().len(), MAX_DEVICE_THREADS);
+    }
+
+    #[test]
+    fn device_agent_never_follows_redirects_and_fails_send() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        fn read_http_request(stream: &mut std::net::TcpStream) -> Option<String> {
+            let mut data = Vec::new();
+            let mut buf = [0u8; 4096];
+            loop {
+                let n = stream.read(&mut buf).ok()?;
+                if n == 0 {
+                    return None;
+                }
+                data.extend_from_slice(&buf[..n]);
+                let Some(end) = data.windows(4).position(|w| w == b"\r\n\r\n") else {
+                    continue;
+                };
+                let head = String::from_utf8_lossy(&data[..end]).to_string();
+                let size = head
+                    .lines()
+                    .find_map(|l| {
+                        l.to_ascii_lowercase()
+                            .strip_prefix("content-length: ")
+                            .and_then(|v| v.trim().parse::<usize>().ok())
+                    })
+                    .unwrap_or(0);
+                if data.len() >= end + 4 + size {
+                    return Some(head);
+                }
+            }
+        }
+
+        let target_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let target_port = target_listener.local_addr().unwrap().port();
+        let target_hits = Arc::new(AtomicUsize::new(0));
+        let target_hits_c = Arc::clone(&target_hits);
+        std::thread::spawn(move || {
+            for mut stream in target_listener.incoming().flatten() {
+                if read_http_request(&mut stream).is_some() {
+                    target_hits_c.fetch_add(1, Ordering::SeqCst);
+                    let _ = write!(
+                        stream,
+                        "HTTP/1.1 201 Created\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    );
+                }
+            }
+        });
+
+        let primary_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let primary_port = primary_listener.local_addr().unwrap().port();
+        let primary_hits = Arc::new(AtomicUsize::new(0));
+        let primary_hits_c = Arc::clone(&primary_hits);
+        std::thread::spawn(move || {
+            for mut stream in primary_listener.incoming().flatten() {
+                let Some(head) = read_http_request(&mut stream) else {
+                    continue;
+                };
+                primary_hits_c.fetch_add(1, Ordering::SeqCst);
+                let path = head.split(' ').nth(1).unwrap_or("/");
+                if let Some(code) = path.strip_prefix("/redirect/") {
+                    let _ = write!(
+                        stream,
+                        "HTTP/1.1 {code} Redirect\r\nLocation: http://127.0.0.1:{target_port}/followed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    );
+                } else {
+                    let _ = write!(
+                        stream,
+                        "HTTP/1.1 201 Created\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    );
+                }
+            }
+        });
+
+        let agent = device_agent().build();
+        let ok_res = post_to_endpoint(
+            &agent,
+            &format!("http://127.0.0.1:{primary_port}/ok"),
+            "vapid t=test, k=test",
+            b"ciphertext",
+        );
+        assert_eq!(ok_res, DeviceResult::Accepted);
+
+        for code in [301u16, 302, 303, 307, 308] {
+            let res = post_to_endpoint(
+                &agent,
+                &format!("http://127.0.0.1:{primary_port}/redirect/{code}"),
+                "vapid t=test, k=test",
+                b"ciphertext",
+            );
+            assert_eq!(
+                res,
+                DeviceResult::Failed(format!("HTTP {code} (redirect not followed)")),
+                "redirect HTTP {code} must fail without following"
+            );
+        }
+
+        assert_eq!(primary_hits.load(Ordering::SeqCst), 6);
+        assert_eq!(
+            target_hits.load(Ordering::SeqCst),
+            0,
+            "push client must never follow any 3xx redirect"
+        );
     }
 }
