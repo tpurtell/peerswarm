@@ -50,6 +50,10 @@ const OCR_GIT_GREP_MAX_LINE_BYTES_ENV: &str = "PEERSWARM_OCR_GIT_GREP_MAX_LINE_B
 const DEFAULT_OCR_GIT_GREP_MAX_LINE_BYTES: usize = 2048;
 /// Fixed read buffer size used by the `git grep` wrapper for O(1)-memory streaming.
 const OCR_GIT_GREP_READ_BUF_BYTES: usize = 16 * 1024;
+/// Maximum combined header bytes (`prefix + lineno + col`) buffered per line in `-z --column` mode.
+const MAX_OCR_GIT_GREP_HEADER_BYTES: usize = 16 * 1024;
+/// Monotonic sequence counter for unique fallback wrapper temp directories when `run_dir` contains `:`.
+static OCR_WRAPPER_SEQ: AtomicU64 = AtomicU64::new(1);
 
 /// Maximum scrubbed stderr tail retained in a persisted OCR failure diagnostic file.
 const MAX_OCR_DIAG_STDERR_TAIL_CHARS: usize = 4_096;
@@ -4285,22 +4289,51 @@ fn is_cargo_test_harness_exe(path: &Path) -> bool {
         .parent()
         .and_then(|p| p.file_name())
         .is_some_and(|n| n == "deps");
-    let looks_hashed = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .is_some_and(|name| name.starts_with("peerswarm-") || name.starts_with("integration-"));
+    let looks_hashed = path.file_name().and_then(|n| n.to_str()).is_some_and(|name| {
+        let suffix = name
+            .strip_prefix("peerswarm-")
+            .or_else(|| name.strip_prefix("integration-"));
+        suffix.is_some_and(|h| h.len() >= 8 && h.bytes().all(|b| b.is_ascii_hexdigit()))
+    });
     is_deps && looks_hashed
+}
+
+fn normalize_lexical_curdir(path: PathBuf) -> PathBuf {
+    let mut normalized = PathBuf::new();
+    for comp in path.components() {
+        if comp != std::path::Component::CurDir {
+            normalized.push(comp.as_os_str());
+        }
+    }
+    if normalized.as_os_str().is_empty() {
+        PathBuf::from(".")
+    } else {
+        normalized
+    }
 }
 
 fn resolve_real_git_in_path(
     path_env: &std::ffi::OsStr,
     skip_dir: &Path,
     self_exe: Option<&Path>,
+    cwd: &Path,
 ) -> Option<PathBuf> {
-    let skip_canon = fs::canonicalize(skip_dir).ok();
-    let self_canon = self_exe.and_then(|p| fs::canonicalize(p).ok());
-    for dir in std::env::split_paths(path_env) {
-        if dir == skip_dir
+    let abs_from_cwd = |p: &Path| -> PathBuf {
+        let raw = if p.as_os_str().is_empty() || p == Path::new(".") {
+            cwd.to_path_buf()
+        } else if p.is_absolute() {
+            p.to_path_buf()
+        } else {
+            cwd.join(p)
+        };
+        normalize_lexical_curdir(raw)
+    };
+    let skip_abs = abs_from_cwd(skip_dir);
+    let skip_canon = fs::canonicalize(&skip_abs).ok();
+    let self_canon = self_exe.and_then(|p| fs::canonicalize(abs_from_cwd(p)).ok());
+    for raw_dir in std::env::split_paths(path_env) {
+        let dir = abs_from_cwd(&raw_dir);
+        if dir == skip_abs
             || skip_canon
                 .as_ref()
                 .is_some_and(|sc| fs::canonicalize(&dir).ok().as_ref() == Some(sc))
@@ -4360,28 +4393,142 @@ fn sanitized_child_path_without_wrapper(
     std::env::join_paths(filtered).ok()
 }
 
-fn prepare_ocr_git_wrapper_bin_dir_with(
+struct OcrGitWrapperGuard {
+    #[cfg_attr(not(test), allow(dead_code))]
+    bin_dir: PathBuf,
+    real_git: PathBuf,
+    joined_path: std::ffi::OsString,
+    owns_temp_dir: Option<PathBuf>,
+}
+
+impl Drop for OcrGitWrapperGuard {
+    fn drop(&mut self) {
+        if let Some(ref temp_dir) = self.owns_temp_dir {
+            let _ = fs::remove_dir_all(temp_dir);
+        }
+    }
+}
+
+fn create_temp_wrapper_bin_dir() -> Result<PathBuf> {
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::DirBuilderExt;
+
+    let temp_base = std::env::temp_dir();
+    if temp_base.as_os_str().as_bytes().contains(&b':') {
+        bail!(
+            "cannot build PATH-safe OCR git wrapper directory: temp_dir '{}' contains ':'",
+            temp_base.display()
+        );
+    }
+    let pid = std::process::id();
+    for _ in 0..32 {
+        let seq = OCR_WRAPPER_SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = temp_base.join(format!("ps-ocr-git-{pid}-{seq}"));
+        match fs::DirBuilder::new().mode(0o700).create(&dir) {
+            Ok(()) => return Ok(dir),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => {
+                return Err(anyhow::Error::new(e).context(format!(
+                    "failed creating fallback OCR git wrapper dir {}",
+                    dir.display()
+                )));
+            }
+        }
+    }
+    bail!("exhausted attempts creating fallback OCR git wrapper directory")
+}
+
+fn prepare_ocr_git_wrapper_with(
     run_dir: &Path,
     stable_exe: &Path,
     path_env: &std::ffi::OsStr,
-) -> Option<(PathBuf, PathBuf)> {
-    if is_cargo_test_harness_exe(stable_exe) || !is_executable_regular_file(stable_exe) {
-        return None;
+    cwd: &Path,
+) -> Result<OcrGitWrapperGuard> {
+    use std::os::unix::ffi::OsStrExt;
+
+    let abs_exe = if stable_exe.is_absolute() {
+        stable_exe.to_path_buf()
+    } else {
+        cwd.join(stable_exe)
+    };
+    if !is_executable_regular_file(&abs_exe) {
+        bail!(
+            "PeerSwarm executable {} is not an executable regular file",
+            abs_exe.display()
+        );
     }
-    let wrapper_bin_dir = run_dir.join("bin");
-    let real_git = resolve_real_git_in_path(path_env, &wrapper_bin_dir, Some(stable_exe))?;
-    fs::create_dir_all(&wrapper_bin_dir).ok()?;
-    let _ = fs::set_permissions(&wrapper_bin_dir, fs::Permissions::from_mode(0o700));
-    let symlink_path = wrapper_bin_dir.join("git");
-    let _ = fs::remove_file(&symlink_path);
-    std::os::unix::fs::symlink(stable_exe, &symlink_path).ok()?;
-    Some((wrapper_bin_dir, real_git))
+
+    let preferred_bin_dir = run_dir.join("bin");
+    let (bin_dir, owns_temp_dir) = if preferred_bin_dir
+        .as_os_str()
+        .as_bytes()
+        .contains(&b':')
+    {
+        let temp_dir = create_temp_wrapper_bin_dir()?;
+        (temp_dir.clone(), Some(temp_dir))
+    } else {
+        (preferred_bin_dir, None)
+    };
+
+    let setup = (|| -> Result<(PathBuf, std::ffi::OsString)> {
+        let real_git = resolve_real_git_in_path(path_env, &bin_dir, Some(&abs_exe), cwd)
+            .context("could not resolve an external `git` binary on PATH for OCR wrapper")?;
+        if owns_temp_dir.is_none() {
+            fs::create_dir_all(&bin_dir)
+                .with_context(|| format!("failed creating wrapper dir {}", bin_dir.display()))?;
+            let _ = fs::set_permissions(&bin_dir, fs::Permissions::from_mode(0o700));
+        }
+        let symlink_path = bin_dir.join("git");
+        let _ = fs::remove_file(&symlink_path);
+        std::os::unix::fs::symlink(&abs_exe, &symlink_path).with_context(|| {
+            format!(
+                "failed symlinking {} -> {}",
+                symlink_path.display(),
+                abs_exe.display()
+            )
+        })?;
+        let joined_path = prepend_dir_to_path_env(&bin_dir, Some(path_env)).with_context(|| {
+            format!(
+                "failed prepending wrapper dir {} to PATH",
+                bin_dir.display()
+            )
+        })?;
+        Ok((real_git, joined_path))
+    })();
+
+    match setup {
+        Ok((real_git, joined_path)) => Ok(OcrGitWrapperGuard {
+            bin_dir,
+            real_git,
+            joined_path,
+            owns_temp_dir,
+        }),
+        Err(err) => {
+            if let Some(ref temp_dir) = owns_temp_dir {
+                let _ = fs::remove_dir_all(temp_dir);
+            }
+            Err(err)
+        }
+    }
 }
 
-fn prepare_ocr_git_wrapper_bin_dir(run_dir: &Path) -> Option<(PathBuf, PathBuf)> {
-    let stable_exe_str = crate::jobs::resolve_peerswarm_exe().ok()?;
-    let path_env = std::env::var_os("PATH")?;
-    prepare_ocr_git_wrapper_bin_dir_with(run_dir, Path::new(&stable_exe_str), &path_env)
+fn prepare_ocr_git_wrapper(run_dir: &Path) -> Result<Option<OcrGitWrapperGuard>> {
+    let explicit_bin = std::env::var_os("PEERSWARM_BIN")
+        .is_some_and(|v| v.to_str().is_none_or(|s| !s.trim().is_empty()));
+    if !explicit_bin {
+        if let Ok(cur) = std::env::current_exe() {
+            if is_cargo_test_harness_exe(&cur) {
+                // Unit/integration test runners without PEERSWARM_BIN cannot dispatch argv[0]="git".
+                return Ok(None);
+            }
+        }
+    }
+    let stable_exe_str = crate::jobs::resolve_peerswarm_exe()?;
+    let path_env = std::env::var_os("PATH")
+        .filter(|v| !v.is_empty())
+        .context("PATH environment variable is missing or empty")?;
+    let cwd = std::env::current_dir().context("failed resolving current working directory")?;
+    prepare_ocr_git_wrapper_with(run_dir, Path::new(&stable_exe_str), &path_env, &cwd).map(Some)
 }
 
 fn find_git_subcommand_index(args: &[std::ffi::OsString]) -> Option<(usize, &str)> {
@@ -4407,7 +4554,10 @@ fn find_git_subcommand_index(args: &[std::ffi::OsString]) -> Option<(usize, &str
             continue;
         }
         // Global flags that exit immediately without running a subcommand.
-        if matches!(s, "-v" | "--version" | "-h" | "--help" | "--exec-path") {
+        if matches!(
+            s,
+            "-v" | "--version" | "-h" | "--help" | "--exec-path" | "--html-path" | "--man-path" | "--info-path"
+        ) {
             return None;
         }
         if s.starts_with('-') {
@@ -4419,18 +4569,29 @@ fn find_git_subcommand_index(args: &[std::ffi::OsString]) -> Option<(usize, &str
     None
 }
 
-/// Returns true iff the `git` invocation is `git grep` in normal line-output mode (not `-l`,
-/// `-L`, `-z`, `-c`, `-q`, or `--help`) so long lines should be bounded-truncated in streaming mode.
-fn should_truncate_git_grep(args: &[std::ffi::OsString]) -> bool {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GrepTruncateMode {
+    PassThrough,
+    PrefixOnly,
+    MatchWindowViaNullColumn { grep_arg_idx: usize },
+}
+
+/// Classify a `git` invocation into `PassThrough` (non-`grep` or `-l`/`-L`/`-z`/`-c`/`-q`/`--help`),
+/// `MatchWindowViaNullColumn` (`-n` line-output mode safe for `-z --column` injection), or
+/// `PrefixOnly` (all other text-output `git grep` modes).
+fn classify_git_grep_args(args: &[std::ffi::OsString]) -> GrepTruncateMode {
     let Some((subcmd_idx, subcmd)) = find_git_subcommand_index(args) else {
-        return false;
+        return GrepTruncateMode::PassThrough;
     };
     if subcmd != "grep" {
-        return false;
+        return GrepTruncateMode::PassThrough;
     }
 
     let mut passthrough = false;
+    let mut has_line_number = false;
+    let mut has_format_incompatible_flag = false;
     let mut i = subcmd_idx + 1;
+
     while i < args.len() {
         let Some(s) = args[i].to_str() else {
             i += 1;
@@ -4453,6 +4614,9 @@ fn should_truncate_git_grep(args: &[std::ffi::OsString]) -> bool {
                     | "--before-context"
                     | "--after-context"
             ) {
+                if matches!(s, "--context" | "--before-context" | "--after-context") {
+                    has_format_incompatible_flag = true;
+                }
                 i += 2;
                 continue;
             }
@@ -4477,6 +4641,29 @@ fn should_truncate_git_grep(args: &[std::ffi::OsString]) -> bool {
                     | "--no-quiet"
             ) {
                 passthrough = false;
+            } else if s == "--line-number" {
+                has_line_number = true;
+            } else if s == "--no-line-number" {
+                has_line_number = false;
+            } else if matches!(
+                s,
+                "--column"
+                    | "--no-column"
+                    | "--no-filename"
+                    | "--only-matching"
+                    | "--heading"
+                    | "--break"
+                    | "--invert-match"
+                    | "--show-function"
+                    | "--function-context"
+                    | "--open-files-in-pager"
+            ) || s.starts_with("--context=")
+                || s.starts_with("--before-context=")
+                || s.starts_with("--after-context=")
+                || s.starts_with("--open-files-in-pager=")
+                || ((s == "--color" || s.starts_with("--color=")) && s != "--color=never")
+            {
+                has_format_incompatible_flag = true;
             }
             i += 1;
             continue;
@@ -4487,13 +4674,29 @@ fn should_truncate_git_grep(args: &[std::ffi::OsString]) -> bool {
         let mut idx = 1usize;
         while idx < bytes.len() {
             match bytes[idx] {
-                b'e' | b'f' | b'm' | b'A' | b'B' | b'C' => {
+                b'e' | b'f' | b'm' => {
                     if idx + 1 >= bytes.len() {
                         i += 1; // value is in the next argv token
                     }
                     break;
                 }
-                b'O' => break,
+                b'A' | b'B' | b'C' => {
+                    has_format_incompatible_flag = true;
+                    if idx + 1 >= bytes.len() {
+                        i += 1;
+                    }
+                    break;
+                }
+                b'O' => {
+                    has_format_incompatible_flag = true;
+                    break;
+                }
+                b'n' => {
+                    has_line_number = true;
+                }
+                b'h' | b'o' | b'v' | b'p' | b'W' | b'0'..=b'9' => {
+                    has_format_incompatible_flag = true;
+                }
                 b'l' | b'L' | b'z' | b'c' | b'q' => {
                     passthrough = true;
                 }
@@ -4504,7 +4707,27 @@ fn should_truncate_git_grep(args: &[std::ffi::OsString]) -> bool {
         i += 1;
     }
 
-    !passthrough
+    if passthrough {
+        GrepTruncateMode::PassThrough
+    } else if has_line_number && !has_format_incompatible_flag {
+        GrepTruncateMode::MatchWindowViaNullColumn {
+            grep_arg_idx: subcmd_idx,
+        }
+    } else {
+        GrepTruncateMode::PrefixOnly
+    }
+}
+
+fn build_null_column_grep_args(
+    args: &[std::ffi::OsString],
+    grep_arg_idx: usize,
+) -> Vec<std::ffi::OsString> {
+    let mut out = Vec::with_capacity(args.len() + 2);
+    out.extend(args[..=grep_arg_idx].iter().cloned());
+    out.push(std::ffi::OsString::from("-z"));
+    out.push(std::ffi::OsString::from("--column"));
+    out.extend(args[grep_arg_idx + 1..].iter().cloned());
+    out
 }
 
 fn utf8_safe_prefix(kept: &[u8]) -> &[u8] {
@@ -4528,6 +4751,18 @@ fn utf8_safe_prefix(kept: &[u8]) -> &[u8] {
             kept
         }
     }
+}
+
+fn utf8_safe_window(kept: &[u8], trim_left: bool) -> (usize, &[u8]) {
+    let mut left = 0usize;
+    if trim_left {
+        let max_skip = 3.min(kept.len());
+        while left < max_skip && (kept[left] & 0b1100_0000) == 0b1000_0000 {
+            left += 1;
+        }
+    }
+    let safe = utf8_safe_prefix(&kept[left..]);
+    (left, safe)
 }
 
 struct GrepLineState {
@@ -4646,6 +4881,342 @@ fn truncate_grep_stream<R: std::io::Read, W: std::io::Write>(
     Ok(())
 }
 
+struct MatchWindowCapture {
+    col_0: usize,
+    left_context: usize,
+    win_start: usize,
+    kept: Vec<u8>,
+    total_bytes: usize,
+    pending_cr: bool,
+}
+
+impl MatchWindowCapture {
+    fn new(col_1_based: usize, max_line_bytes: usize) -> Self {
+        let col_0 = col_1_based.saturating_sub(1);
+        let left_context = max_line_bytes / 4;
+        let win_start = if col_0 >= max_line_bytes {
+            col_0.saturating_sub(left_context)
+        } else {
+            0
+        };
+        Self {
+            col_0,
+            left_context,
+            win_start,
+            kept: Vec::with_capacity(max_line_bytes.min(4096)),
+            total_bytes: 0,
+            pending_cr: false,
+        }
+    }
+
+    fn push_bytes(&mut self, bytes: &[u8], max_line_bytes: usize) {
+        if bytes.is_empty() || max_line_bytes == 0 {
+            self.total_bytes = self.total_bytes.saturating_add(bytes.len());
+            return;
+        }
+        let start_pos = self.total_bytes;
+        self.total_bytes = self.total_bytes.saturating_add(bytes.len());
+
+        if self.win_start == 0
+            && self.total_bytes > max_line_bytes
+            && self.col_0 > max_line_bytes / 2
+            && self.col_0 < max_line_bytes
+        {
+            let new_start = self.col_0.saturating_sub(self.left_context);
+            if new_start > 0 {
+                if new_start <= self.kept.len() {
+                    self.kept.drain(..new_start);
+                } else {
+                    self.kept.clear();
+                }
+                self.win_start = new_start;
+            }
+        }
+
+        let mut offset = 0usize;
+        if start_pos < self.win_start {
+            offset = (self.win_start - start_pos).min(bytes.len());
+        }
+        let cur_pos = start_pos + offset;
+        let win_end = self.win_start.saturating_add(max_line_bytes);
+        if cur_pos < win_end && offset < bytes.len() {
+            let avail = (win_end - cur_pos).min(max_line_bytes.saturating_sub(self.kept.len()));
+            let take = avail.min(bytes.len() - offset);
+            if take > 0 {
+                self.kept.extend_from_slice(&bytes[offset..offset + take]);
+            }
+        }
+    }
+
+    fn feed_segment(&mut self, seg: &[u8], max_line_bytes: usize) {
+        if seg.is_empty() {
+            return;
+        }
+        if self.pending_cr {
+            self.pending_cr = false;
+            self.push_bytes(b"\r", max_line_bytes);
+        }
+        if let Some(body) = seg.strip_suffix(b"\r") {
+            self.push_bytes(body, max_line_bytes);
+            self.pending_cr = true;
+        } else {
+            self.push_bytes(seg, max_line_bytes);
+        }
+    }
+
+    fn flush<W: std::io::Write>(
+        &mut self,
+        writer: &mut W,
+        prefix: &[u8],
+        lineno: &[u8],
+        has_newline: bool,
+    ) -> std::io::Result<()> {
+        let crlf = if has_newline {
+            let was_cr = self.pending_cr;
+            self.pending_cr = false;
+            was_cr
+        } else {
+            false
+        };
+
+        writer.write_all(prefix)?;
+        writer.write_all(b":")?;
+        writer.write_all(lineno)?;
+        writer.write_all(b":")?;
+
+        let (left_trim, emitted) = utf8_safe_window(&self.kept, self.win_start > 0);
+        let emitted_start = self.win_start.saturating_add(left_trim).min(self.total_bytes);
+        let omitted_left = emitted_start;
+        let omitted_right = self
+            .total_bytes
+            .saturating_sub(emitted_start.saturating_add(emitted.len()));
+
+        if omitted_left == 0 && omitted_right == 0 {
+            writer.write_all(emitted)?;
+        } else {
+            if omitted_left > 0 {
+                write!(writer, "[... omitted {omitted_left} bytes] ")?;
+            }
+            writer.write_all(emitted)?;
+            if omitted_right > 0 {
+                write!(writer, " [... omitted {omitted_right} bytes]")?;
+            }
+        }
+
+        if crlf {
+            writer.write_all(b"\r")?;
+        }
+        if has_newline {
+            writer.write_all(b"\n")?;
+        }
+        Ok(())
+    }
+}
+
+enum NullColPhase {
+    Header {
+        fields: [Vec<u8>; 3],
+        field_idx: usize,
+        header_bytes: usize,
+    },
+    LineBody {
+        prefix: Vec<u8>,
+        lineno: Vec<u8>,
+        window: MatchWindowCapture,
+    },
+    RawFallback(GrepLineState),
+}
+
+impl NullColPhase {
+    fn new_header() -> Self {
+        Self::Header {
+            fields: [Vec::new(), Vec::new(), Vec::new()],
+            field_idx: 0,
+            header_bytes: 0,
+        }
+    }
+
+    fn joined_header(fields: &[Vec<u8>; 3], field_idx: usize) -> Vec<u8> {
+        let mut raw = Vec::new();
+        for (idx, part) in fields[..=field_idx].iter().enumerate() {
+            if idx > 0 {
+                raw.push(b':');
+            }
+            raw.extend_from_slice(part);
+        }
+        raw
+    }
+}
+
+/// Stream `git grep -z --column` output (`<prefix>\0<lineno>\0<col>\0<line_text>\n`) in O(1)
+/// memory, emitting `<prefix>:<lineno>:<window>` centered around `<col>` whenever a matching line
+/// exceeds `max_line_bytes`, and keeping lines `<= max_line_bytes` verbatim.
+fn truncate_grep_null_column_stream<R: std::io::Read, W: std::io::Write>(
+    mut reader: R,
+    writer: &mut W,
+    max_line_bytes: usize,
+) -> std::io::Result<()> {
+    let mut buf = [0u8; OCR_GIT_GREP_READ_BUF_BYTES];
+    let mut phase = NullColPhase::new_header();
+
+    loop {
+        let n = match reader.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        };
+        let mut rest = &buf[..n];
+        while !rest.is_empty() {
+            match &mut phase {
+                NullColPhase::Header {
+                    fields,
+                    field_idx,
+                    header_bytes,
+                } => {
+                    let next_sep = rest.iter().position(|&b| b == 0 || b == b'\n');
+                    let chunk = match next_sep {
+                        Some(pos) => &rest[..pos],
+                        None => rest,
+                    };
+                    if *header_bytes + chunk.len() > MAX_OCR_GIT_GREP_HEADER_BYTES {
+                        let mut raw_state = GrepLineState::new(max_line_bytes);
+                        let joined = NullColPhase::joined_header(fields, *field_idx);
+                        raw_state.feed_segment(&joined, max_line_bytes);
+                        raw_state.feed_segment(chunk, max_line_bytes);
+                        if let Some(pos) = next_sep {
+                            if rest[pos] == b'\n' {
+                                raw_state.flush(writer, true)?;
+                                phase = NullColPhase::new_header();
+                            } else {
+                                raw_state.feed_segment(b":", max_line_bytes);
+                                phase = NullColPhase::RawFallback(raw_state);
+                            }
+                            rest = &rest[pos + 1..];
+                        } else {
+                            phase = NullColPhase::RawFallback(raw_state);
+                            rest = &[];
+                        }
+                        continue;
+                    }
+
+                    fields[*field_idx].extend_from_slice(chunk);
+                    *header_bytes += chunk.len();
+
+                    match next_sep {
+                        None => {
+                            rest = &[];
+                        }
+                        Some(pos) if rest[pos] == b'\n' => {
+                            let mut raw_state = GrepLineState::new(max_line_bytes);
+                            let joined = NullColPhase::joined_header(fields, *field_idx);
+                            raw_state.feed_segment(&joined, max_line_bytes);
+                            raw_state.flush(writer, true)?;
+                            phase = NullColPhase::new_header();
+                            rest = &rest[pos + 1..];
+                        }
+                        Some(pos) => {
+                            // Hit NUL separator
+                            if *field_idx < 2 {
+                                *field_idx += 1;
+                                *header_bytes += 1;
+                            } else {
+                                let col_opt = std::str::from_utf8(&fields[2])
+                                    .ok()
+                                    .and_then(|s| s.trim().parse::<usize>().ok())
+                                    .filter(|&c| c >= 1);
+                                if let Some(col) = col_opt.filter(|_| !fields[0].is_empty() && !fields[1].is_empty()) {
+                                    let prefix = std::mem::take(&mut fields[0]);
+                                    let lineno = std::mem::take(&mut fields[1]);
+                                    phase = NullColPhase::LineBody {
+                                        prefix,
+                                        lineno,
+                                        window: MatchWindowCapture::new(col, max_line_bytes),
+                                    };
+                                } else {
+                                    let mut raw_state = GrepLineState::new(max_line_bytes);
+                                    let joined = NullColPhase::joined_header(fields, 2);
+                                    raw_state.feed_segment(&joined, max_line_bytes);
+                                    raw_state.feed_segment(b":", max_line_bytes);
+                                    phase = NullColPhase::RawFallback(raw_state);
+                                }
+                            }
+                            rest = &rest[pos + 1..];
+                        }
+                    }
+                }
+                NullColPhase::LineBody {
+                    prefix,
+                    lineno,
+                    window,
+                } => {
+                    if let Some(nl_pos) = rest.iter().position(|&b| b == b'\n') {
+                        window.feed_segment(&rest[..nl_pos], max_line_bytes);
+                        window.flush(writer, prefix, lineno, true)?;
+                        phase = NullColPhase::new_header();
+                        rest = &rest[nl_pos + 1..];
+                    } else {
+                        window.feed_segment(rest, max_line_bytes);
+                        rest = &[];
+                    }
+                }
+                NullColPhase::RawFallback(raw_state) => {
+                    if let Some(nl_pos) = rest.iter().position(|&b| b == b'\n') {
+                        raw_state.feed_segment(&rest[..nl_pos], max_line_bytes);
+                        raw_state.flush(writer, true)?;
+                        phase = NullColPhase::new_header();
+                        rest = &rest[nl_pos + 1..];
+                    } else {
+                        raw_state.feed_segment(rest, max_line_bytes);
+                        rest = &[];
+                    }
+                }
+            }
+        }
+    }
+
+    match &mut phase {
+        NullColPhase::Header {
+            fields, field_idx, ..
+        } => {
+            if !fields[0].is_empty() || *field_idx > 0 {
+                let mut raw_state = GrepLineState::new(max_line_bytes);
+                let joined = NullColPhase::joined_header(fields, *field_idx);
+                raw_state.feed_segment(&joined, max_line_bytes);
+                if raw_state.pending_cr {
+                    raw_state.pending_cr = false;
+                    raw_state.push_bytes(b"\r", max_line_bytes);
+                }
+                if raw_state.total_bytes > 0 {
+                    raw_state.flush(writer, false)?;
+                }
+            }
+        }
+        NullColPhase::LineBody {
+            prefix,
+            lineno,
+            window,
+        } => {
+            if window.pending_cr {
+                window.pending_cr = false;
+                window.push_bytes(b"\r", max_line_bytes);
+            }
+            window.flush(writer, prefix, lineno, false)?;
+        }
+        NullColPhase::RawFallback(raw_state) => {
+            if raw_state.pending_cr {
+                raw_state.pending_cr = false;
+                raw_state.push_bytes(b"\r", max_line_bytes);
+            }
+            if raw_state.total_bytes > 0 {
+                raw_state.flush(writer, false)?;
+            }
+        }
+    }
+
+    Ok(())
+}
+
 fn raise_or_exit_signal(sig: i32) -> ! {
     // SAFETY: restoring the default disposition for `sig` and raising it propagates child signal
     // termination to our caller using standard POSIX exit semantics.
@@ -4674,7 +5245,7 @@ fn run_ocr_git_wrapper_and_exit() -> ! {
 
     let args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
     let mut cmd = Command::new(&real_git);
-    cmd.args(&args).env_remove(OCR_REAL_GIT_ENV);
+    cmd.env_remove(OCR_REAL_GIT_ENV);
     if let Some(clean_path) = sanitized_child_path_without_wrapper(
         std::env::var_os("PATH").as_deref(),
         wrapper_bin_dir,
@@ -4683,13 +5254,24 @@ fn run_ocr_git_wrapper_and_exit() -> ! {
         cmd.env("PATH", clean_path);
     }
 
-    if !should_truncate_git_grep(&args) {
-        let err = cmd.exec();
-        eprintln!(
-            "peerswarm git wrapper: failed exec {}: {err}",
-            real_git.display()
-        );
-        std::process::exit(127);
+    let mode = classify_git_grep_args(&args);
+    match mode {
+        GrepTruncateMode::PassThrough => {
+            cmd.args(&args);
+            let err = cmd.exec();
+            eprintln!(
+                "peerswarm git wrapper: failed exec {}: {err}",
+                real_git.display()
+            );
+            std::process::exit(127);
+        }
+        GrepTruncateMode::PrefixOnly => {
+            cmd.args(&args);
+        }
+        GrepTruncateMode::MatchWindowViaNullColumn { grep_arg_idx } => {
+            let rewritten = build_null_column_grep_args(&args, grep_arg_idx);
+            cmd.args(&rewritten);
+        }
     }
 
     let max_line_bytes = std::env::var(OCR_GIT_GREP_MAX_LINE_BYTES_ENV)
@@ -4739,8 +5321,16 @@ fn run_ocr_git_wrapper_and_exit() -> ! {
     };
 
     let mut out_lock = std::io::BufWriter::new(std::io::stdout().lock());
-    let stream_res = truncate_grep_stream(stdout_pipe, &mut out_lock, max_line_bytes)
-        .and_then(|()| std::io::Write::flush(&mut out_lock));
+    let stream_res = match mode {
+        GrepTruncateMode::MatchWindowViaNullColumn { .. } => {
+            truncate_grep_null_column_stream(stdout_pipe, &mut out_lock, max_line_bytes)
+        }
+        GrepTruncateMode::PrefixOnly => {
+            truncate_grep_stream(stdout_pipe, &mut out_lock, max_line_bytes)
+        }
+        GrepTruncateMode::PassThrough => unreachable!(),
+    }
+    .and_then(|()| std::io::Write::flush(&mut out_lock));
     drop(out_lock);
 
     if let Err(err) = stream_res {
@@ -5801,20 +6391,29 @@ pub fn execute_ocr_review_with_wall_timeout(
         } = match prepare_ocr_run_dir(ws, &run_dir, &bg_text, route, use_openrouter_preset) {
             Ok(prep) => prep,
             Err(_e) => {
+                let (kind, cat) = if stop.is_some_and(|s| s.load(Ordering::Relaxed)) {
+                    (
+                        OcrFailureKind::LocalOrInput,
+                        OcrOutwardCategory::InterruptedByShutdown,
+                    )
+                } else {
+                    (
+                        OcrFailureKind::LocalOrInput,
+                        OcrOutwardCategory::LocalOrInputError,
+                    )
+                };
                 return fallback_review_to_peer_with_category(
                     ws,
                     &conn,
                     review_id,
                     &attempt.cooldown_key,
-                    OcrFailureKind::LocalOrInput,
-                    OcrOutwardCategory::LocalOrInputError,
+                    kind,
+                    cat,
                     OcrDiagSaveState::NotAttempted,
                     version,
                 );
             }
         };
-        let git_wrapper = prepare_ocr_git_wrapper_bin_dir(&run_dir);
-        drop(conn); // Release DB connection before long-running subprocess
 
         let mut cli_args: Vec<String> = vec![
             "review".to_string(),
@@ -5876,6 +6475,64 @@ pub fn execute_ocr_review_with_wall_timeout(
         diag_command_args.push(binary.display().to_string());
         diag_command_args.extend(cli_args.iter().cloned());
 
+        let git_wrapper = match prepare_ocr_git_wrapper(&run_dir) {
+            Ok(w) => w,
+            Err(err) => {
+                if stop.is_some_and(|s| s.load(Ordering::Relaxed)) {
+                    let _ = fs::remove_dir_all(&run_dir);
+                    return fallback_review_to_peer_with_category(
+                        ws,
+                        &conn,
+                        review_id,
+                        &attempt.cooldown_key,
+                        OcrFailureKind::LocalOrInput,
+                        OcrOutwardCategory::InterruptedByShutdown,
+                        OcrDiagSaveState::NotAttempted,
+                        version,
+                    );
+                }
+                let private_reason = format!("failed preparing OCR git wrapper: {err}");
+                let diag_state = if persist_ocr_failure_diagnostic(
+                    ws,
+                    &rv,
+                    &attempt.cooldown_key,
+                    route,
+                    &ocr_effort,
+                    &git_target,
+                    diff_file_count,
+                    &diag_command_args,
+                    None,
+                    false,
+                    false,
+                    0,
+                    &OcrFailureKind::LocalOrInput,
+                    &private_reason,
+                    "",
+                    None,
+                    None,
+                    &extra_secrets,
+                )
+                .is_some()
+                {
+                    OcrDiagSaveState::SavedLocally
+                } else {
+                    OcrDiagSaveState::SaveFailed
+                };
+                let _ = fs::remove_dir_all(&run_dir);
+                return fallback_review_to_peer_with_category(
+                    ws,
+                    &conn,
+                    review_id,
+                    &attempt.cooldown_key,
+                    OcrFailureKind::LocalOrInput,
+                    OcrOutwardCategory::LocalOrInputError,
+                    diag_state,
+                    version,
+                );
+            }
+        };
+        drop(conn); // Release DB connection before long-running subprocess
+
         let mut cmd = Command::new(&binary);
         cmd.args(&cli_args);
 
@@ -5901,18 +6558,30 @@ pub fn execute_ocr_review_with_wall_timeout(
                 .env_remove("OPENROUTER_API_KEY");
         }
 
-        if let Some((ref wrapper_bin_dir, ref real_git)) = git_wrapper {
-            if let Some(joined_path) =
-                prepend_dir_to_path_env(wrapper_bin_dir, std::env::var_os("PATH").as_deref())
-            {
-                cmd.env("PATH", joined_path)
-                    .env(OCR_REAL_GIT_ENV, real_git);
-            }
+        if let Some(ref wrapper) = git_wrapper {
+            cmd.env("PATH", &wrapper.joined_path)
+                .env(OCR_REAL_GIT_ENV, &wrapper.real_git);
         }
 
         cmd.stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::from(stderr_file));
+
+        if stop.is_some_and(|s| s.load(Ordering::Relaxed)) {
+            drop(git_wrapper);
+            let _ = fs::remove_dir_all(&run_dir);
+            let conn = db::open_workspace_db(ws)?;
+            return fallback_review_to_peer_with_category(
+                ws,
+                &conn,
+                review_id,
+                &attempt.cooldown_key,
+                OcrFailureKind::LocalOrInput,
+                OcrOutwardCategory::InterruptedByShutdown,
+                OcrDiagSaveState::NotAttempted,
+                version,
+            );
+        }
 
         let run_started = Instant::now();
 
@@ -5925,6 +6594,7 @@ pub fn execute_ocr_review_with_wall_timeout(
         ) {
             Ok(c) => c,
             Err(e) => {
+                drop(git_wrapper);
                 let private_reason = format!("failed spawning ocr: {e}");
                 let diag_state = if persist_ocr_failure_diagnostic(
                     ws,
@@ -6074,6 +6744,7 @@ pub fn execute_ocr_review_with_wall_timeout(
         let _ = usage::ingest_ocr_run_dir_usage(&conn, &run_dir, route_api_base, &route.model);
 
         // Always clean up temporary OCR_HOME scratch dir (bounded scrubbed diag is persisted separately on failure).
+        drop(git_wrapper);
         let _ = fs::remove_dir_all(&run_dir);
 
         // Check if review was manually submitted/cancelled/waived/rerouted/fallen-back while OCR was running
@@ -10567,44 +11238,235 @@ exit 1
     }
 
     #[test]
+    fn test_ocr_git_grep_null_column_match_window_and_fallbacks() {
+        struct ChunkReader<'a> {
+            data: &'a [u8],
+            pos: usize,
+            chunk_len: usize,
+        }
+        impl std::io::Read for ChunkReader<'_> {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                if self.pos >= self.data.len() {
+                    return Ok(0);
+                }
+                let take = self.chunk_len.min(buf.len()).min(self.data.len() - self.pos);
+                buf[..take].copy_from_slice(&self.data[self.pos..self.pos + take]);
+                self.pos += take;
+                Ok(take)
+            }
+        }
+        let run = |input: &[u8], limit: usize| -> Vec<u8> {
+            let mut out = Vec::new();
+            truncate_grep_null_column_stream(std::io::Cursor::new(input), &mut out, limit).unwrap();
+            out
+        };
+        let run_chunked = |input: &[u8], limit: usize, chunk_len: usize| -> Vec<u8> {
+            let mut out = Vec::new();
+            truncate_grep_null_column_stream(
+                ChunkReader {
+                    data: input,
+                    pos: 0,
+                    chunk_len,
+                },
+                &mut out,
+                limit,
+            )
+            .unwrap();
+            out
+        };
+
+        // 1. Short lines & exact 2048-byte line (even with match near EOL) remain verbatim without markers.
+        let exact_body = format!("{}needle_end", "a".repeat(2048 - "needle_end".len()));
+        let col_exact = 2048 - "needle_end".len() + 1;
+        let short_and_exact = format!(
+            "HEAD:dir/a:b.json\x001\x005\x00hit here\nHEAD:exact.json\x002\x00{col_exact}\x00{exact_body}\n"
+        );
+        let expected_exact = format!("HEAD:dir/a:b.json:1:hit here\nHEAD:exact.json:2:{exact_body}\n");
+        assert_eq!(run(short_and_exact.as_bytes(), 2048), expected_exact.as_bytes());
+        assert_eq!(
+            run_chunked(short_and_exact.as_bytes(), 2048, 1),
+            expected_exact.as_bytes()
+        );
+
+        // 2. Match in first half (`col=200`) on a 200 KiB line keeps `[0..2048]` and omits tail.
+        let mut line_200k = vec![b'x'; 200 * 1024];
+        line_200k[199..199 + b"FIRST_HIT".len()].copy_from_slice(b"FIRST_HIT");
+        let mut first_half_in = b"HEAD:big.json\x001\x00200\x00".to_vec();
+        first_half_in.extend_from_slice(&line_200k);
+        first_half_in.push(b'\n');
+        let first_half_out = String::from_utf8(run(&first_half_in, 2048)).unwrap();
+        assert!(first_half_out.starts_with("HEAD:big.json:1:"));
+        assert!(first_half_out.contains("FIRST_HIT"));
+        assert!(!first_half_out.contains("[... omitted 0 bytes]"));
+        assert!(first_half_out.ends_with(&format!(" [... omitted {} bytes]\n", 200 * 1024 - 2048)));
+
+        // 3. Match in second half of first window (`1025..2048`, here `col_0 = 1800`) triggers sliding window
+        //    only once line exceeds `2048`, consistent across cursor, 1-byte reads, and 700-byte reads!
+        let mut slide_body = vec![b's'; 4096];
+        slide_body[1800..1800 + b"SLIDE_HIT".len()].copy_from_slice(b"SLIDE_HIT");
+        let mut slide_in = b"HEAD:slide.json\x007\x001801\x00".to_vec();
+        slide_in.extend_from_slice(&slide_body);
+        slide_in.push(b'\n');
+        let slide_cursor = run(&slide_in, 2048);
+        let slide_1b = run_chunked(&slide_in, 2048, 1);
+        let slide_700b = run_chunked(&slide_in, 2048, 700);
+        assert_eq!(slide_cursor, slide_1b);
+        assert_eq!(slide_cursor, slide_700b);
+        let slide_txt = std::str::from_utf8(&slide_cursor).unwrap();
+        let expected_left = 1800 - 512; // 1288
+        let expected_right = 4096 - (expected_left + 2048);
+        assert!(slide_txt.contains("SLIDE_HIT"));
+        assert!(slide_txt.starts_with(&format!("HEAD:slide.json:7:[... omitted {expected_left} bytes] ")));
+        assert!(slide_txt.ends_with(&format!(" [... omitted {expected_right} bytes]\n")));
+
+        // 4. Deep matches at col=3000 and col=150,000 and near-EOL in a 2 MiB line (O(1) memory).
+        let two_mb_len = 2 * 1024 * 1024;
+        let mut two_mb_body = vec![b'm'; two_mb_len];
+        two_mb_body[2999..2999 + b"DEEP_3K".len()].copy_from_slice(b"DEEP_3K");
+        two_mb_body[149_999..149_999 + b"DEEP_150K".len()].copy_from_slice(b"DEEP_150K");
+        two_mb_body[two_mb_len - 12..].copy_from_slice(b"TAIL_MATCH!!");
+
+        let mut in_3k = b"HEAD:dir/sub:a.json\x001\x003000\x00".to_vec();
+        in_3k.extend_from_slice(&two_mb_body);
+        in_3k.push(b'\n');
+        let out_3k = String::from_utf8(run(&in_3k, 2048)).unwrap();
+        assert!(out_3k.len() <= 2150, "out_3k len={}", out_3k.len());
+        assert!(out_3k.starts_with("HEAD:dir/sub:a.json:1:[... omitted 2487 bytes] "));
+        assert!(out_3k.contains("DEEP_3K"));
+
+        let mut in_150k = b"HEAD:dir/sub:a.json\x001\x00150000\x00".to_vec();
+        in_150k.extend_from_slice(&two_mb_body);
+        in_150k.push(b'\n');
+        let out_150k = String::from_utf8(run(&in_150k, 2048)).unwrap();
+        assert!(out_150k.len() <= 2150, "out_150k len={}", out_150k.len());
+        assert!(out_150k.contains("DEEP_150K"));
+        assert!(out_150k.contains("[... omitted 149487 bytes] "));
+        assert!(out_150k.ends_with(&format!(
+            " [... omitted {} bytes]\n",
+            two_mb_len - (149_487 + 2048)
+        )));
+
+        let eol_col = two_mb_len - 12 + 1;
+        let mut in_eol = format!("HEAD:eol.json\x001\x00{eol_col}\x00").into_bytes();
+        in_eol.extend_from_slice(&two_mb_body);
+        in_eol.push(b'\n');
+        let out_eol = String::from_utf8(run(&in_eol, 2048)).unwrap();
+        assert!(out_eol.contains("TAIL_MATCH!!"));
+        assert!(out_eol.ends_with("TAIL_MATCH!!\n"), "near-EOL window must not omit 0 trailing bytes: {out_eol}");
+
+        // 5. Multi-byte UTF-8 trimming on BOTH left and right window boundaries.
+        // Place `win_start` inside a 4-byte emoji (bytes 149_485..149_489) and end straddling a 3-byte CJK char.
+        // Target col_0 = 149_999 -> raw win_start = 149_999 - 512 = 149_487, win_end = 151_535.
+        let mut utf8_body = vec![b'u'; 160_000];
+        utf8_body[149_485..149_489].copy_from_slice("🦀".as_bytes()); // straddles left edge 149_487 (drops 2 cont bytes)
+        utf8_body[149_999..149_999 + b"UTF8_HIT".len()].copy_from_slice(b"UTF8_HIT");
+        utf8_body[151_534..151_537].copy_from_slice("中".as_bytes()); // starts at 151_534, straddles right edge 151_535
+        let mut utf8_in = b"HEAD:utf8.json\x003\x00150000\x00".to_vec();
+        utf8_in.extend_from_slice(&utf8_body);
+        utf8_in.push(b'\n');
+        let utf8_out = String::from_utf8(run(&utf8_in, 2048)).expect("must be valid UTF-8 on both edges");
+        assert!(utf8_out.contains("UTF8_HIT"));
+        assert!(utf8_out.starts_with("HEAD:utf8.json:3:[... omitted 149489 bytes] "));
+        assert!(utf8_out.ends_with(&format!(" [... omitted {} bytes]\n", 160_000 - 151_534)));
+
+        // 6. Non-3-NUL fallback lines (`Binary file ...`, incomplete NUL header, bad col, header overflow), CRLF & no-EOF-NL.
+        let overflow_hdr = format!("{}\x001\x001\x00tail\n", "p".repeat(MAX_OCR_GIT_GREP_HEADER_BYTES + 10));
+        let mixed = format!(
+            "Binary file blob.bin matches\nHEAD:a.json\x005\x00notnum\x00payload\r\nHEAD:empty\x001\x001\x00\n{overflow_hdr}HEAD:noeol\x009\x001\x00tail_line"
+        );
+        let mixed_out = String::from_utf8(run_chunked(mixed.as_bytes(), 2048, 13)).unwrap();
+        assert!(mixed_out.contains("Binary file blob.bin matches\n"));
+        assert!(mixed_out.contains("HEAD:a.json:5:notnum:payload\r\n"));
+        assert!(mixed_out.contains("HEAD:empty:1:\n"));
+        assert!(mixed_out.contains("... [truncated "));
+        assert!(mixed_out.ends_with("HEAD:noeol:9:tail_line"));
+    }
+
+    #[test]
     fn test_ocr_git_grep_subcommand_and_flag_detection() {
         let to_args = |items: &[&str]| -> Vec<std::ffi::OsString> {
             items.iter().map(std::ffi::OsString::from).collect()
         };
 
-        // Should truncate
-        for yes in [
-            &["grep", "needle"][..],
-            &["-C", "/repo", "-c", "core.quotepath=false", "--no-pager", "grep", "-n", "-I", "foo", "HEAD"][..],
-            &["-C/repo", "--git-dir=/repo/.git", "--work-tree", "/repo", "grep", "foo"][..],
+        // Match-window (`-z --column` injection) safe invocations.
+        for yes_window in [
+            &["grep", "-n", "-I", "foo", "HEAD"][..],
+            &["grep", "--line-number", "needle"][..],
+            &["-C", "/repo", "-c", "core.quotepath=false", "--no-pager", "grep", "-In", "foo", "HEAD"][..],
+            &["-C/repo", "--git-dir=/repo/.git", "--work-tree", "/repo", "grep", "--line-number", "foo"][..],
             &["--attr-source", "HEAD", "--config-env", "a.b=HOME", "grep", "-n", "foo"][..],
-            &["grep", "-h", "-n", "foo"][..],       // `-h` is `--no-filename`, NOT `--help`
-            &["grep", "--", "-l"][..],             // `-l` after `--` is a pattern
-            &["grep", "-e", "-l", "HEAD"][..],     // `-l` is arg to `-e`
-            &["grep", "-e-l", "HEAD"][..],         // attached arg to `-e`
-            &["grep", "-C", "2", "foo"][..],       // context count
-            &["grep", "-l", "--no-files-with-matches", "foo"][..],
+            &["grep", "-n", "--no-color", "foo"][..],
+            &["grep", "-n", "--color=never", "foo"][..],
+            &["grep", "-n", "--", "-l"][..],
+            &["grep", "-e", "-l", "-n", "HEAD"][..],
+            &["grep", "-ne", "-l", "HEAD"][..],
+            &["grep", "-e-l", "-n", "HEAD"][..],
+            &["grep", "-l", "--no-files-with-matches", "-n", "foo"][..],
         ] {
+            let mode = classify_git_grep_args(&to_args(yes_window));
             assert!(
-                should_truncate_git_grep(&to_args(yes)),
-                "expected truncation for {yes:?}"
+                matches!(mode, GrepTruncateMode::MatchWindowViaNullColumn { .. }),
+                "expected MatchWindowViaNullColumn for {yes_window:?}, got {mode:?}"
             );
         }
 
-        // Should pass straight through via exec()
-        for no in [
+        // Verify `build_null_column_grep_args` inserts `-z --column` immediately after `grep`.
+        let raw = to_args(&["-C", "/repo", "grep", "-n", "-I", "needle", "HEAD"]);
+        let GrepTruncateMode::MatchWindowViaNullColumn { grep_arg_idx } =
+            classify_git_grep_args(&raw)
+        else {
+            panic!("expected MatchWindowViaNullColumn");
+        };
+        assert_eq!(
+            build_null_column_grep_args(&raw, grep_arg_idx),
+            to_args(&["-C", "/repo", "grep", "-z", "--column", "-n", "-I", "needle", "HEAD"])
+        );
+
+        // Prefix-only truncation (cannot inject `-z --column`, e.g. missing `-n` or incompatible formatting flags).
+        for prefix_only in [
+            &["grep", "needle"][..],
+            &["grep", "--", "-n"][..],             // `-n` after `--` is pattern, NOT line number flag
+            &["grep", "-e", "-n", "HEAD"][..],     // `-n` is pattern arg to `-e`
+            &["grep", "-n", "--no-line-number", "foo"][..],
+            &["grep", "-h", "-n", "foo"][..],      // `-h` is `--no-filename`
+            &["grep", "-o", "-n", "foo"][..],
+            &["grep", "-v", "-n", "foo"][..],
+            &["grep", "-p", "-n", "foo"][..],
+            &["grep", "-W", "-n", "foo"][..],
+            &["grep", "-n", "-C", "2", "foo"][..],
+            &["grep", "-n", "-C2", "foo"][..],
+            &["grep", "-n", "-2", "foo"][..],
+            &["grep", "-n", "--context=1", "foo"][..],
+            &["grep", "-n", "--color", "foo"][..],
+            &["grep", "-n", "--color=always", "foo"][..],
+            &["grep", "-n", "--heading", "foo"][..],
+            &["grep", "-n", "--column", "foo"][..],
+            &["grep", "-n", "--no-column", "foo"][..],
+            &["grep", "--", "-l"][..],
+        ] {
+            assert_eq!(
+                classify_git_grep_args(&to_args(prefix_only)),
+                GrepTruncateMode::PrefixOnly,
+                "expected PrefixOnly for {prefix_only:?}"
+            );
+        }
+
+        // PassThrough via exec()
+        for passthrough in [
             &["diff", "main..HEAD"][..],
             &["show", "HEAD:data/big.json"][..],
             &["-C", "/repo", "show", "HEAD:grep"][..],
             &["rev-parse", "HEAD"][..],
             &["--version"][..],
-            &["--exec-path", "/tmp", "grep", "foo"][..],
-            &["grep", "-z", "foo"][..],
-            &["grep", "--null", "foo"][..],
+            &["--exec-path", "/tmp", "grep", "-n", "foo"][..],
+            &["--html-path", "grep", "-n", "foo"][..],
+            &["grep", "-z", "-n", "foo"][..],
+            &["grep", "--null", "-n", "foo"][..],
             &["grep", "-nz", "foo"][..],
             &["grep", "-l", "foo"][..],
             &["grep", "-Il", "foo"][..],
-            &["grep", "--files-with-matches", "foo"][..],
+            &["grep", "-n", "-l", "foo"][..],
+            &["grep", "--files-with-matches", "-n", "foo"][..],
             &["grep", "--name-only", "foo"][..],
             &["grep", "-L", "foo"][..],
             &["grep", "--files-without-match", "foo"][..],
@@ -10614,9 +11476,10 @@ exit 1
             &["grep", "--quiet", "foo"][..],
             &["grep", "--help"][..],
         ] {
-            assert!(
-                !should_truncate_git_grep(&to_args(no)),
-                "expected passthrough for {no:?}"
+            assert_eq!(
+                classify_git_grep_args(&to_args(passthrough)),
+                GrepTruncateMode::PassThrough,
+                "expected PassThrough for {passthrough:?}"
             );
         }
     }
@@ -10624,12 +11487,16 @@ exit 1
     #[test]
     fn test_ocr_git_wrapper_path_resolution_sanitization_and_self_recursion_guard() {
         let tmp = tempfile::tempdir().unwrap();
+        let cwd_dir = tmp.path().join("cwd");
         let run_dir = tmp.path().join("run");
         let self_dir = tmp.path().join("self-bin");
         let sys_dir = tmp.path().join("sys-bin");
+        let rel_dir = cwd_dir.join("rel-bin");
+        fs::create_dir_all(&cwd_dir).unwrap();
         fs::create_dir_all(&run_dir).unwrap();
         fs::create_dir_all(&self_dir).unwrap();
         fs::create_dir_all(&sys_dir).unwrap();
+        fs::create_dir_all(&rel_dir).unwrap();
 
         let stable_exe = self_dir.join("peerswarm");
         fs::write(&stable_exe, "#!/bin/sh\nexit 0\n").unwrap();
@@ -10645,34 +11512,135 @@ exit 1
         fs::set_permissions(&real_git, fs::Permissions::from_mode(0o755)).unwrap();
 
         let path_env = std::env::join_paths([&decoy_dir, &sys_dir]).unwrap();
-        let (wrapper_bin, resolved_real) =
-            prepare_ocr_git_wrapper_bin_dir_with(&run_dir, &stable_exe, &path_env)
-                .expect("expected wrapper bin dir + real git");
-        assert_eq!(wrapper_bin, run_dir.join("bin"));
-        assert_eq!(resolved_real, real_git);
-        assert_eq!(
-            fs::read_link(wrapper_bin.join("git")).unwrap(),
-            stable_exe
-        );
+        let guard = prepare_ocr_git_wrapper_with(&run_dir, &stable_exe, &path_env, &cwd_dir)
+            .expect("expected wrapper guard");
+        assert_eq!(guard.bin_dir, run_dir.join("bin"));
+        assert!(guard.owns_temp_dir.is_none());
+        assert!(guard.real_git.is_absolute());
+        assert_eq!(guard.real_git, real_git);
+        assert_eq!(fs::read_link(guard.bin_dir.join("git")).unwrap(), stable_exe);
 
-        let wrapped_path = prepend_dir_to_path_env(&wrapper_bin, Some(&path_env)).unwrap();
-        let parts: Vec<PathBuf> = std::env::split_paths(&wrapped_path).collect();
-        assert_eq!(parts[0], wrapper_bin);
+        let parts: Vec<PathBuf> = std::env::split_paths(&guard.joined_path).collect();
+        assert_eq!(parts[0], guard.bin_dir);
 
         let cleaned = sanitized_child_path_without_wrapper(
-            Some(&wrapped_path),
-            Some(&wrapper_bin),
+            Some(&guard.joined_path),
+            Some(&guard.bin_dir),
             Some(&stable_exe),
         )
         .unwrap();
         let cleaned_parts: Vec<PathBuf> = std::env::split_paths(&cleaned).collect();
-        assert_eq!(cleaned_parts, vec![sys_dir]);
+        assert_eq!(cleaned_parts, vec![sys_dir.clone()]);
 
-        // Cargo test-harness binaries in `.../deps/<name>-<hash>` are safely skipped.
-        let harness = tmp.path().join("deps/peerswarm-deadbeef1234");
-        fs::create_dir_all(harness.parent().unwrap()).unwrap();
-        fs::write(&harness, "#!/bin/sh\nexit 0\n").unwrap();
-        fs::set_permissions(&harness, fs::Permissions::from_mode(0o755)).unwrap();
-        assert!(prepare_ocr_git_wrapper_bin_dir_with(&run_dir, &harness, &path_env).is_none());
+        // 1. Relative and empty PATH entries resolve to an ABSOLUTE `real_git` path.
+        let rel_git = rel_dir.join("git");
+        fs::write(&rel_git, "#!/bin/sh\nexit 0\n").unwrap();
+        fs::set_permissions(&rel_git, fs::Permissions::from_mode(0o755)).unwrap();
+        let rel_path_env = std::ffi::OsString::from("./rel-bin");
+        let resolved_rel =
+            resolve_real_git_in_path(&rel_path_env, &run_dir, Some(&stable_exe), &cwd_dir)
+                .expect("relative PATH entry must resolve");
+        assert!(resolved_rel.is_absolute(), "resolved_rel={resolved_rel:?}");
+        assert_eq!(resolved_rel, rel_git);
+
+        let empty_path_git = cwd_dir.join("git");
+        fs::write(&empty_path_git, "#!/bin/sh\nexit 0\n").unwrap();
+        fs::set_permissions(&empty_path_git, fs::Permissions::from_mode(0o755)).unwrap();
+        let resolved_empty = resolve_real_git_in_path(
+            std::ffi::OsStr::new(":/nonexistent"),
+            &run_dir,
+            Some(&stable_exe),
+            &cwd_dir,
+        )
+        .expect("empty PATH entry must resolve against cwd");
+        assert!(resolved_empty.is_absolute());
+        assert_eq!(resolved_empty, empty_path_git);
+
+        // 2. A `run_dir` containing `:` falls back to a private 0700 temp wrapper dir and removes it on Drop.
+        let colon_run_dir = tmp.path().join("ws:colon/run");
+        fs::create_dir_all(&colon_run_dir).unwrap();
+        let colon_guard =
+            prepare_ocr_git_wrapper_with(&colon_run_dir, &stable_exe, &path_env, &cwd_dir)
+                .expect("colon run_dir must succeed via temp wrapper dir");
+        let temp_wrapper_dir = colon_guard
+            .owns_temp_dir
+            .clone()
+            .expect("colon run_dir must allocate owned temp dir");
+        assert_eq!(colon_guard.bin_dir, temp_wrapper_dir);
+        assert!(temp_wrapper_dir.is_dir());
+        assert_eq!(
+            fs::read_link(temp_wrapper_dir.join("git")).unwrap(),
+            stable_exe
+        );
+        let first_path_entry = std::env::split_paths(&colon_guard.joined_path).next().unwrap();
+        assert_eq!(first_path_entry, temp_wrapper_dir);
+        drop(colon_guard);
+        assert!(
+            !temp_wrapper_dir.exists(),
+            "owned temp wrapper dir must be removed on drop"
+        );
+
+        // 3. Missing `git` on PATH or non-executable binary fails closed with Err (never silent None).
+        let empty_dir = tmp.path().join("no-git-here");
+        fs::create_dir_all(&empty_dir).unwrap();
+        let err_missing_git = prepare_ocr_git_wrapper_with(
+            &colon_run_dir,
+            &stable_exe,
+            empty_dir.as_os_str(),
+            &cwd_dir,
+        )
+        .err()
+        .expect("missing git on PATH must fail closed with Err");
+        assert!(
+            err_missing_git.to_string().contains("resolve an external `git`"),
+            "unexpected error: {err_missing_git}"
+        );
+
+        // 4. Cargo test-harness binaries in `.../deps/<name>-<hex>` are detected cleanly.
+        assert!(is_cargo_test_harness_exe(&tmp.path().join("deps/peerswarm-deadbeef1234")));
+        assert!(is_cargo_test_harness_exe(&tmp.path().join("deps/integration-0123456789abcdef")));
+        assert!(!is_cargo_test_harness_exe(&tmp.path().join("deps/peerswarm-v2")));
+        assert!(!is_cargo_test_harness_exe(&stable_exe));
+    }
+
+    #[test]
+    fn test_ocr_git_wrapper_pre_spawn_stop_cleans_run_dir_without_spawning_ocr() {
+        let tmp_marker = tempfile::tempdir().unwrap();
+        let spawned_marker = tmp_marker.path().join("ocr-should-not-spawn.txt");
+        let script = format!(
+            "#!/bin/sh\ntouch \"{}\"\nexit 0\n",
+            spawned_marker.display()
+        );
+        let (_tmp, ws, head_sha) = make_fake_ocr_git_workspace(&script, "");
+        let conn = db::open_workspace_db(&ws).unwrap();
+        conn.execute(
+            "INSERT INTO reviews (kind, author_peer, reviewer_peer, requested_tier, branch, head_sha, round, status, summary, review_engine, ocr_status, created_at, updated_at)
+             VALUES ('code', 'agy', 'claude', 'standard', 'work/agy/pre-spawn-stop', ?1, 1, 'pending', 'Pre-spawn stop test', 'ocr', 'queued', '2026-12-04T00:00:00Z', '2026-12-04T00:00:00Z')",
+            params![head_sha],
+        )
+        .unwrap();
+        let review_id = conn.last_insert_rowid();
+        drop(conn);
+
+        let stop = AtomicBool::new(true);
+        let rv = execute_ocr_review(&ws, review_id, Some(&stop), None)
+            .expect("pre-spawn stop must fall back cleanly");
+        assert_eq!(rv.review_engine, "peer");
+        assert_eq!(rv.ocr_status.as_deref(), Some("fallback"));
+        assert_eq!(
+            rv.ocr_error.as_deref(),
+            Some(OcrOutwardCategory::InterruptedByShutdown.fixed_message())
+        );
+        assert!(
+            !spawned_marker.exists(),
+            "fake ocr must never be spawned when stop is already set"
+        );
+        let leftovers: Vec<_> = fs::read_dir(ws.state_dir.join("caches/ocr-runs"))
+            .map(|rd| rd.flatten().collect())
+            .unwrap_or_default();
+        assert!(
+            leftovers.is_empty(),
+            "pre-spawn stop must clean up run_dir: {leftovers:?}"
+        );
     }
 }
