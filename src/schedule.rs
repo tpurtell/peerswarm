@@ -1020,8 +1020,17 @@ pub struct PokeBlockedItem {
     pub milestone_title: Option<String>,
     pub is_active_milestone: bool,
     pub open_sql_deps: Vec<i64>,
+    #[serde(default)]
+    pub cpu_prep_eligible: bool,
     pub title: String,
     pub latest_comment: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct PokeStaleLandedItem {
+    pub id: i64,
+    pub owner_peer: Option<String>,
+    pub title: String,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1038,10 +1047,64 @@ pub struct SchedulingPokePlan {
     pub gpu_avg_util_pct: Option<f64>,
     pub rebase_risk: String,
     pub stalled_in_progress: Vec<PokeStalledItem>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub stale_landed_items: Vec<PokeStaleLandedItem>,
     pub candidates: Vec<PokeCandidateItem>,
     pub blocked_items: Vec<PokeBlockedItem>,
     pub subject: String,
     pub body: String,
+}
+
+fn item_is_hard_blocked(labels: &str, latest_comment: Option<&str>) -> bool {
+    if item_is_held(labels) {
+        return true;
+    }
+    if parse_item_labels(labels).iter().any(|l| {
+        matches!(
+            l.as_str(),
+            "hard-blocked" | "hard_blocked" | "external-blocked" | "awaiting-operator"
+        )
+    }) {
+        return true;
+    }
+    if let Some(cmt) = latest_comment {
+        let low = cmt.to_ascii_lowercase();
+        if low.contains("hard-blocked")
+            || low.contains("hard blocked")
+            || low.contains("waiting for the community")
+            || low.contains("user authorized one attempt only")
+            || low.contains("no further paid")
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Detect `in_progress` items whose latest comment clearly shows they already landed on the
+/// integration/upstream branch or are a sealed duel waiting on symmetric exchange, so they don't
+/// pollute `Stalled In-Progress Lanes` for another peer.
+fn stalled_item_non_actionable_reason(title: &str, latest_comment: Option<&str>) -> Option<&'static str> {
+    let cmt = latest_comment?.to_ascii_lowercase();
+    if cmt.contains("landed on ")
+        || cmt.contains("landed duel #")
+        || cmt.contains("merged onto ")
+        || cmt.contains("fast-forward from ")
+    {
+        return Some("landed");
+    }
+    let title_low = title.to_ascii_lowercase();
+    if (title_low.contains("duel") || cmt.contains("duel") || cmt.contains("symmetric exchange"))
+        && cmt.contains("sealed")
+        && (cmt.contains("awaiting")
+            || cmt.contains("hold private")
+            || cmt.contains("until ")
+            || cmt.contains("symmetric exchange")
+            || cmt.contains("ready for lockstep"))
+    {
+        return Some("sealed_duel");
+    }
+    None
 }
 
 fn format_milestone_tag(title: Option<&str>, is_active: bool, has_active_milestone: bool) -> String {
@@ -1476,7 +1539,10 @@ pub fn build_scheduling_poke_plan_at(
 
     // Detect stalled `in_progress` items (0 running jobs and idle >= 10m with 0 owner subagents,
     // or idle >= 30m regardless, or GPU-affinity item with 0 running jobs idle >= 10m on GpuIdle).
+    // Filter out already-landed items (tracked in `stale_landed_items` for owner cleanup) and, on
+    // pacing pokes, sealed duels waiting on symmetric exchange so they don't crowd out real work.
     let mut stalled_in_progress = Vec::new();
+    let mut stale_landed_items = Vec::new();
     {
         let mut sstmt = conn.prepare(
             "SELECT i.id, i.priority, i.kind, i.owner_peer, i.labels, i.title, i.body, i.milestone_id, i.updated_at
@@ -1584,6 +1650,21 @@ pub fn build_scheduling_poke_plan_at(
                 None => None,
             };
 
+            match stalled_item_non_actionable_reason(&title, latest_comment.as_deref()) {
+                Some("landed") => {
+                    stale_landed_items.push(PokeStaleLandedItem {
+                        id,
+                        owner_peer,
+                        title: compact_snippet(ws, &title, 80),
+                    });
+                    continue;
+                }
+                Some("sealed_duel") if kind == SchedulingPokeKind::PacingSurplus => {
+                    continue;
+                }
+                _ => {}
+            }
+
             stalled_in_progress.push(PokeStalledItem {
                 id,
                 priority,
@@ -1602,6 +1683,7 @@ pub fn build_scheduling_poke_plan_at(
             });
         }
 
+        let sel_ref = selector_peer.as_deref();
         stalled_in_progress.sort_by(|a, b| {
             let gpu_cmp = if kind == SchedulingPokeKind::GpuIdle {
                 b.gpu_affinity
@@ -1610,7 +1692,10 @@ pub fn build_scheduling_poke_plan_at(
             } else {
                 std::cmp::Ordering::Equal
             };
+            let a_sel_owned = sel_ref.is_some() && a.owner_peer.as_deref() == sel_ref;
+            let b_sel_owned = sel_ref.is_some() && b.owner_peer.as_deref() == sel_ref;
             gpu_cmp
+                .then_with(|| b_sel_owned.cmp(&a_sel_owned))
                 .then_with(|| b.is_active_milestone.cmp(&a.is_active_milestone))
                 .then_with(|| b.hw_fits_now.cmp(&a.hw_fits_now))
                 .then_with(|| priority_rank(&a.priority).cmp(&priority_rank(&b.priority)))
@@ -1749,10 +1834,11 @@ pub fn build_scheduling_poke_plan_at(
     });
     raw_candidates.truncate(max_candidates);
 
-    // Fetch up to 8 blocked items across open milestones (active milestone first) so the selector
-    // can release any whose real blocker cleared.
+    // Fetch up to 12 blocked items across open milestones (prioritizing selector's own
+    // CPU-preparable lanes and active milestone first) so the selector can release cleared
+    // blockers OR launch unblocked CPU/design/test prep when open candidates are thin.
     let mut blocked_items = Vec::new();
-    let blocked_sql = "SELECT i.id, i.priority, i.owner_peer, i.title, i.milestone_id
+    let blocked_sql = "SELECT i.id, i.priority, i.owner_peer, i.labels, i.title, i.milestone_id
                        FROM items i
                        LEFT JOIN milestones m ON m.id = i.milestone_id
                        WHERE i.status = 'blocked'
@@ -1766,13 +1852,14 @@ pub fn build_scheduling_poke_plan_at(
                 r.get::<_, String>(1)?,
                 r.get::<_, Option<String>>(2)?,
                 r.get::<_, String>(3)?,
-                r.get::<_, Option<i64>>(4)?,
+                r.get::<_, String>(4)?,
+                r.get::<_, Option<i64>>(5)?,
             ))
         })?
         .filter_map(|r| r.ok())
         .collect::<Vec<_>>();
 
-    for (id, priority, owner_peer, title, milestone_id) in blocked_rows {
+    for (id, priority, owner_peer, labels, title, milestone_id) in blocked_rows {
         let mut dstmt = conn.prepare(
             "SELECT b.id FROM item_deps d JOIN items b ON b.id = d.blocker_id
              WHERE d.blocked_id = ?1 AND b.status NOT IN ('done', 'cancelled') ORDER BY b.id ASC",
@@ -1794,6 +1881,8 @@ pub fn build_scheduling_poke_plan_at(
             .and_then(|mid| open_milestones.get(&mid).map(|(t, _)| t.clone()));
         let is_active_milestone =
             active_milestone_id.is_some() && milestone_id == active_milestone_id;
+        let cpu_prep_eligible =
+            open_sql_deps.is_empty() && !item_is_hard_blocked(&labels, latest_comment.as_deref());
         blocked_items.push(PokeBlockedItem {
             id,
             priority,
@@ -1801,17 +1890,23 @@ pub fn build_scheduling_poke_plan_at(
             milestone_title,
             is_active_milestone,
             open_sql_deps,
+            cpu_prep_eligible,
             title: compact_snippet(ws, &title, 90),
             latest_comment,
         });
     }
+    let sel_ref = selector_peer.as_deref();
     blocked_items.sort_by(|a, b| {
-        b.is_active_milestone
-            .cmp(&a.is_active_milestone)
+        let a_sel_prep = a.cpu_prep_eligible && sel_ref.is_some() && a.owner_peer.as_deref() == sel_ref;
+        let b_sel_prep = b.cpu_prep_eligible && sel_ref.is_some() && b.owner_peer.as_deref() == sel_ref;
+        b_sel_prep
+            .cmp(&a_sel_prep)
+            .then_with(|| b.is_active_milestone.cmp(&a.is_active_milestone))
+            .then_with(|| b.cpu_prep_eligible.cmp(&a.cpu_prep_eligible))
             .then_with(|| priority_rank(&a.priority).cmp(&priority_rank(&b.priority)))
             .then_with(|| a.id.cmp(&b.id))
     });
-    blocked_items.truncate(8);
+    blocked_items.truncate(12);
 
     let gpu_avg = budget.cluster.gpu_avg_util_pct;
     let stalled_prefix = if stalled_in_progress.is_empty() {
@@ -1999,6 +2094,46 @@ pub fn build_scheduling_poke_plan_at(
         }
     }
 
+    let cpu_prep_candidates: Vec<&PokeBlockedItem> = if raw_candidates.len() <= 1
+        && peers
+            .iter()
+            .any(|p| p.role == "surplus" && p.running_subagents == 0)
+    {
+        blocked_items
+            .iter()
+            .filter(|b| {
+                b.cpu_prep_eligible
+                    && (selector_peer.as_deref().is_some_and(|s| b.owner_peer.as_deref() == Some(s))
+                        || b.owner_peer.is_none())
+            })
+            .take(4)
+            .collect()
+    } else {
+        Vec::new()
+    };
+    if !cpu_prep_candidates.is_empty() {
+        body.push_str("\n### CPU-Preparable Work Inside Blocked Lanes (open backlog is thin — self-unblock CPU/design/test prep now)\n");
+        for b in &cpu_prep_candidates {
+            let ms_tag = format_milestone_tag(
+                b.milestone_title.as_deref(),
+                b.is_active_milestone,
+                has_active_ms,
+            );
+            body.push_str(&format!(
+                "- #{} [{}|{}|owner={}|CPU-prep]: {}\n",
+                b.id,
+                b.priority,
+                ms_tag,
+                b.owner_peer.as_deref().unwrap_or("-"),
+                b.title
+            ));
+            if let Some(ref cmt) = b.latest_comment {
+                body.push_str(&format!("  latest: {cmt}\n"));
+            }
+        }
+        body.push_str("If only GPU qualification or a downstream merge is blocked on these items, launch **1–3 parallel CPU-only subagents** (implementation, unit tests, RFCs, or rebase prep) now — even during a local GPU outage, CPU/design/Spark work does not touch local GPUs. Add `--labels hard-blocked` only if literally zero CPU prep exists.\n");
+    }
+
     if !blocked_items.is_empty() {
         body.push_str("\n### Blocked Items (check if any blocker cleared)\n");
         for b in &blocked_items {
@@ -2044,6 +2179,7 @@ pub fn build_scheduling_poke_plan_at(
         gpu_avg_util_pct: gpu_avg,
         rebase_risk: budget.cluster.rebase_risk,
         stalled_in_progress,
+        stale_landed_items,
         candidates: raw_candidates,
         blocked_items,
         subject,
@@ -2082,6 +2218,8 @@ pub struct SoftPacingHint {
     pub hw_summary: String,
     pub stalled: Vec<SoftPacingItem>,
     pub candidates: Vec<SoftPacingItem>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub cpu_prep: Vec<SoftPacingItem>,
     pub guidance: String,
 }
 
@@ -2225,9 +2363,49 @@ fn build_soft_pacing_hint_inner(
         })
         .collect();
 
-    if stalled.is_empty() && candidates.is_empty() {
+    let cpu_prep: Vec<SoftPacingItem> = if peer_snap.role == "surplus"
+        && stalled.is_empty()
+        && candidates.len() <= 1
+    {
+        let mut own_prep: Vec<&PokeBlockedItem> = plan
+            .blocked_items
+            .iter()
+            .filter(|b| b.cpu_prep_eligible && b.owner_peer.as_deref() == Some(peer_id))
+            .collect();
+        if own_prep.is_empty() {
+            own_prep = plan
+                .blocked_items
+                .iter()
+                .filter(|b| b.cpu_prep_eligible && b.owner_peer.is_none())
+                .collect();
+        }
+        own_prep
+            .into_iter()
+            .take(2)
+            .map(|b| SoftPacingItem {
+                id: b.id,
+                priority: b.priority.clone(),
+                milestone: b.milestone_title.clone(),
+                is_active_milestone: b.is_active_milestone,
+                hw_tag: "CPU-prep".to_string(),
+                hw_fits_now: true,
+                idle_mins: None,
+                title: b.title.clone(),
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+
+    if stalled.is_empty() && candidates.is_empty() && cpu_prep.is_empty() {
         return Ok(None);
     }
+
+    let guidance = if !cpu_prep.is_empty() && candidates.len() <= 1 {
+        "Open backlog is thin — start 1-2 parallel CPU/design/test prep subagents from cpu-prep blocked items (or ready items) if agent capacity allows.".to_string()
+    } else {
+        "Start 1-2 items that fit free capacity in parallel subagents if agent capacity allows (keep main coordinator turn short).".to_string()
+    };
 
     Ok(Some(SoftPacingHint {
         peer_id: peer_id.to_string(),
@@ -2241,7 +2419,8 @@ fn build_soft_pacing_hint_inner(
         hw_summary: plan.hw_summary,
         stalled,
         candidates,
-        guidance: "Start 1-2 items that fit free capacity in parallel subagents if agent capacity allows (keep main coordinator turn short).".to_string(),
+        cpu_prep,
+        guidance,
     }))
 }
 
@@ -2299,6 +2478,10 @@ pub fn format_soft_pacing_hint(hint: &SoftPacingHint) -> String {
         let prefix = if idx == 0 { "  ready:   " } else { "           " };
         out.push_str(&format!("{prefix}{}\n", fmt_item(it)));
     }
+    for (idx, it) in hint.cpu_prep.iter().enumerate() {
+        let prefix = if idx == 0 { "  cpu-prep:" } else { "           " };
+        out.push_str(&format!("{prefix} {}\n", fmt_item(it)));
+    }
     out.trim_end().to_string()
 }
 
@@ -2322,6 +2505,10 @@ pub fn format_compact_wakeup_pacing_suffix(hint: &SoftPacingHint) -> String {
             format!("{}:busy", it.hw_tag)
         };
         picks.push(format!("#{}({},{})", it.id, it.priority, hw));
+    }
+    let rem2 = 3usize.saturating_sub(picks.len());
+    for it in hint.cpu_prep.iter().take(rem2) {
+        picks.push(format!("#{}({},cpu-prep)", it.id, it.priority));
     }
     let state = if hint.role == "surplus" {
         "SURPLUS"
@@ -2865,6 +3052,164 @@ pub fn evaluate_pacing_poke(ws: &Workspace, conn: &Connection) -> Result<Option<
     evaluate_pacing_poke_at(ws, conn, Utc::now())
 }
 
+const MASTER_BACKLOG_STARVED_COOLDOWN_MINS: i64 = 120;
+
+fn noop_surplus_pokes_key(peer_id: &str) -> String {
+    format!("schedule.noop_surplus_pokes.{peer_id}")
+}
+
+fn has_unread_master_backlog_alert(conn: &Connection, master: &str) -> bool {
+    conn.query_row(
+        "SELECT COUNT(*) FROM messages
+         WHERE to_peer = ?1
+           AND acked_at IS NULL
+           AND subject LIKE 'Backlog starved:%'",
+        params![master],
+        |r| r.get::<_, i64>(0),
+    )
+    .unwrap_or(0)
+        > 0
+}
+
+/// Conservatively notify `master` (at most once every 2 hours, and never while an unread alert
+/// already sits in master's inbox) ONLY after a strongly-SURPLUS non-master peer has stayed at
+/// `subs=0` across >=2 consecutive pacing pokes with <=1 open candidate available to it.
+fn maybe_send_master_backlog_starved_alert(
+    ws: &Workspace,
+    conn: &Connection,
+    plan: &SchedulingPokePlan,
+    starved_peer: &str,
+    noop_streak: u64,
+    now: DateTime<Utc>,
+) -> Result<bool> {
+    let master = ws.config.project.master.as_str();
+    if starved_peer == master || noop_streak < 2 {
+        return Ok(false);
+    }
+    let Some(peer_snap) = plan.peers.iter().find(|p| p.peer_id == starved_peer) else {
+        return Ok(false);
+    };
+    let strong_surplus = peer_snap.weekly_remaining_pct.is_some_and(|w| w >= 50.0)
+        || peer_snap.projected_leftover_pct.is_some_and(|l| l >= 25.0);
+    if !strong_surplus || peer_snap.running_subagents > 0 {
+        return Ok(false);
+    }
+    let peer_vendor = ws
+        .config
+        .peers
+        .get(starved_peer)
+        .map(|p| p.vendor.as_str())
+        .unwrap_or("");
+    let matching_open = plan
+        .candidates
+        .iter()
+        .filter(|c| {
+            c.pinned_target
+                .as_deref()
+                .map(|pin| item_matches_peer_pin(pin, starved_peer, peer_vendor))
+                .unwrap_or(true)
+        })
+        .count();
+    if matching_open > 1 {
+        return Ok(false);
+    }
+    let master_alive = plan.peers.iter().any(|p| {
+        p.peer_id == master
+            && !matches!(p.status.as_str(), "dead" | "stopped")
+            && p.routing_status != "EXHAUSTED"
+    });
+    if !master_alive || has_unread_master_backlog_alert(conn, master) {
+        return Ok(false);
+    }
+    if let Some(last_s) = get_meta(conn, "schedule.master_backlog_starved_at") {
+        if let Ok(dt) = DateTime::parse_from_rfc3339(&last_s) {
+            if (now - dt.with_timezone(&Utc)).num_minutes() < MASTER_BACKLOG_STARVED_COOLDOWN_MINS {
+                return Ok(false);
+            }
+        }
+    }
+
+    let weekly_str = peer_snap
+        .weekly_remaining_pct
+        .map(|w| format!("{w:.0}%"))
+        .unwrap_or_else(|| "SURPLUS".to_string());
+    let subject = format!(
+        "Backlog starved: {starved_peer} at {weekly_str} SURPLUS (subs=0 across {noop_streak} pokes, ready={matching_open})"
+    );
+    let mut body = format!(
+        "`{starved_peer}` has stayed idle with `subs=0` across {noop_streak} consecutive pacing pokes ({weekly_str} weekly left, only {matching_open} open candidate(s) available; HW: [{}]).\n\n",
+        plan.hw_summary
+    );
+    body.push_str(&format!(
+        "Please decompose/unblock **2–3 CPU or Spark work items** (or launch a CPU/Spark duel) for `{starved_peer}` when convenient so its surplus quota doesn't sit idle.\n"
+    ));
+    let splittable: Vec<&PokeBlockedItem> = plan
+        .blocked_items
+        .iter()
+        .filter(|b| b.cpu_prep_eligible && b.owner_peer.as_deref() == Some(starved_peer))
+        .take(4)
+        .collect();
+    if !splittable.is_empty() {
+        body.push_str(&format!("\nBlocked `{starved_peer}` items that may have splittable CPU/design prep:\n"));
+        for b in splittable {
+            body.push_str(&format!("- #{} [{}]: {}\n", b.id, b.priority, b.title));
+        }
+    }
+    let master_landed: Vec<&PokeStaleLandedItem> = plan
+        .stale_landed_items
+        .iter()
+        .filter(|s| s.owner_peer.as_deref() == Some(master))
+        .take(5)
+        .collect();
+    if !master_landed.is_empty() {
+        let ids: Vec<String> = master_landed.iter().map(|s| format!("#{}", s.id)).collect();
+        body.push_str(&format!(
+            "\nBoard hygiene: these `in_progress` items owned by `{master}` look already landed and can likely be closed: {}.\n",
+            ids.join(", ")
+        ));
+    }
+    body.push_str("\n_(Throttled: at most once every 2 hours while starved.)_\n");
+
+    let _ = mail::send_mail(
+        ws,
+        conn,
+        SendMailInput {
+            from_peer: "operator",
+            to_target: master,
+            kind: "request",
+            priority: "normal",
+            subject: &subject,
+            body: &body,
+            item_id: None,
+            tier_hint: None,
+            thread_id: None,
+            artifact_path: None,
+            allow_nudge: true,
+        },
+    )?;
+    let now_s = now.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    set_meta(conn, "schedule.master_backlog_starved_at", &now_s)?;
+    let _ = log_event(
+        conn,
+        "schedule.master_backlog_starved",
+        "operator",
+        &format!("{subject} -> {master}"),
+        Some(&serde_json::json!({
+            "master": master,
+            "starved_peer": starved_peer,
+            "noop_streak": noop_streak,
+            "matching_open": matching_open,
+        })),
+    );
+    append_swarm_log(
+        ws,
+        "INFO",
+        "pacing-poke",
+        &format!("{subject} -> master '{master}'"),
+    );
+    Ok(true)
+}
+
 pub fn evaluate_pacing_poke_at(
     ws: &Workspace,
     conn: &Connection,
@@ -2875,7 +3220,13 @@ pub fn evaluate_pacing_poke_at(
         return Ok(None);
     }
 
-    let plan = build_scheduling_poke_plan_at(ws, conn, SchedulingPokeKind::PacingSurplus, now, None)?;
+    let mut plan = build_scheduling_poke_plan_at(ws, conn, SchedulingPokeKind::PacingSurplus, now, None)?;
+    // Reset consecutive empty-idle no-op counters for any peer that currently has running subagents.
+    for p in &plan.peers {
+        if p.running_subagents > 0 {
+            let _ = delete_meta(conn, &noop_surplus_pokes_key(&p.peer_id));
+        }
+    }
     if plan.surplus_peers.is_empty()
         || plan.selector_peer.is_none()
         || plan.rebase_risk == "high"
@@ -2930,7 +3281,34 @@ pub fn evaluate_pacing_poke_at(
         return Ok(None);
     }
 
+    let mut noop_streak = 0u64;
+    if let Some(ref sel) = plan.selector_peer {
+        let key = noop_surplus_pokes_key(sel);
+        if selector_empty_idle {
+            let prev: u64 = get_meta(conn, &key)
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(0);
+            noop_streak = prev + 1;
+            if noop_streak >= 2 {
+                let master = &ws.config.project.master;
+                plan.body.push_str(&format!(
+                    "\n### Escalation (empty-idle poke #{noop_streak}, `subs=0` across consecutive pokes — do NOT silently ack)\n\
+                     - You have remained `SURPLUS` with `subs=0` across **{noop_streak} consecutive pokes**. Do not merely acknowledge.\n\
+                     - Either (a) launch **2–3 parallel non-GPU/CPU/design/test/Spark worker subagents** from your `in_progress`, `ready`, or `CPU-Preparable Work Inside Blocked Lanes` items right now (a local GPU outage or reboot hold does **not** block pure CPU, design, or Spark work), OR (b) send a `request` mail to `{master}` listing why every candidate is hard-blocked and requesting decomposed CPU/Spark work or a new duel.\n"
+                ));
+            }
+        } else {
+            let _ = delete_meta(conn, &key);
+        }
+    }
+
     if dispatch_scheduling_poke(ws, conn, &plan, now)? {
+        if let Some(ref sel) = plan.selector_peer {
+            if selector_empty_idle {
+                let _ = set_meta(conn, &noop_surplus_pokes_key(sel), &noop_streak.to_string());
+                let _ = maybe_send_master_backlog_starved_alert(ws, conn, &plan, sel, noop_streak, now);
+            }
+        }
         Ok(Some(plan))
     } else {
         Ok(None)
@@ -4676,5 +5054,179 @@ plan_usd = 500
             .unwrap()
             .expect("empty idle SURPLUS peer must fire after 15m safety-net cooldown");
         assert_eq!(fired.selector_peer.as_deref(), Some("codex"));
+    }
+
+    #[test]
+    fn test_cpu_prep_blocked_surfacing_lane_filtering_noop_escalation_and_2h_master_throttle() {
+        let dir = tempfile::tempdir().unwrap();
+        let toml = r#"
+[project]
+name = "test"
+integration_branch = "dev"
+state_dir = "peerswarm.state"
+master = "agy"
+
+[budget]
+pacing_poke_cooldown_mins = 30
+pacing_poke_idle_mins = 5
+
+[health]
+auto_nudge_on_mail = false
+
+[peers.agy]
+cli = "agy"
+vendor = "google"
+model = "gemini-4-neon-xhigh"
+plan_usd = 200
+
+[peers.codex]
+cli = "codex"
+vendor = "openai"
+model = "gpt-6.2-sol"
+plan_usd = 500
+"#;
+        std::fs::write(dir.path().join("peerswarm.toml"), toml).unwrap();
+        let ws = crate::config::Workspace::load_from_root(dir.path().to_path_buf()).unwrap();
+        std::fs::create_dir_all(&ws.work_dir).unwrap();
+        let conn = crate::db::open_workspace_db(&ws).unwrap();
+
+        let t0 = Utc::now();
+        let t0_s = t0.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let old_s = (t0 - chrono::Duration::hours(3)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let reset_far = (t0 + chrono::Duration::hours(150)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+
+        conn.execute(
+            "UPDATE peers SET desired_state='running', schedule_state='active', status='idle', breaker_state='closed'",
+            [],
+        )
+        .unwrap();
+        // agy balanced (tight weekly), codex strongly SURPLUS (92% left, 0 subs)
+        conn.execute(
+            "UPDATE accounts SET weekly_remaining_pct=20.0, weekly_resets_at=?1, last_checked_at=?2 WHERE peer_id='agy'",
+            params![(t0 + chrono::Duration::hours(24)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true), t0_s],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE accounts SET weekly_remaining_pct=92.0, weekly_resets_at=?1, last_checked_at=?2 WHERE peer_id='codex'",
+            params![reset_far, t0_s],
+        )
+        .unwrap();
+
+        // 1. agy has an already-landed in_progress item + a sealed duel awaiting exchange: BOTH must be filtered out of stalled_in_progress.
+        conn.execute(
+            "INSERT INTO items (id, title, kind, status, priority, tier, owner_peer, labels, created_at, updated_at)
+             VALUES (206, '[Backlog Duel] ERNIE MoE', 'feature', 'in_progress', 'p2', 'standard', 'agy', '', ?1, ?1),
+                    (241, '[Duel #9] MLA-DSA prefill', 'perf', 'in_progress', 'p1', 'premium', 'agy', '', ?1, ?1)",
+            params![old_s],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO item_comments (item_id, author, body, created_at)
+             VALUES (206, 'agy', 'Landed Duel #5 (#206) onto sparkinfer-glmrt origin/master @ abc123', ?1),
+                    (241, 'codex', 'Astra R2 sealed SHA123; hold private until Neon sealed for symmetric exchange', ?1)",
+            params![old_s],
+        )
+        .unwrap();
+
+        // 2. Open backlog has only 1 p3 item; codex owns 1 CPU-preparable blocked item + 1 hard-blocked item.
+        conn.execute(
+            "INSERT INTO items (id, title, kind, status, priority, tier, owner_peer, labels, created_at, updated_at)
+             VALUES (162, 'Tiny p3 follow-up', 'bug', 'open', 'p3', 'standard', 'agy', '', ?1, ?1),
+                    (237, '[Ergo E2] Native MXFP4 FFN kernels', 'feature', 'blocked', 'p1', 'premium', 'codex', '', ?1, ?1),
+                    (90,  'Kimi K3.1 MC feasibility', 'research', 'blocked', 'p1', 'premium', 'codex', 'hard-blocked', ?1, ?1)",
+            params![old_s],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO item_comments (item_id, author, body, created_at)
+             VALUES (237, 'codex', 'Waiting on GPU qualification; CPU tests ready', ?1),
+                    (90,  'agy',   'Blocked on: waiting for the community checkpoint release', ?1)",
+            params![old_s],
+        )
+        .unwrap();
+
+        // Verify filtering & CPU-prep surfacing in plan + soft pacing hint.
+        let plan = build_scheduling_poke_plan_at(&ws, &conn, SchedulingPokeKind::PacingSurplus, t0, None).unwrap();
+        assert!(plan.stalled_in_progress.is_empty(), "landed #206 and sealed duel #241 must be filtered out: {:?}", plan.stalled_in_progress);
+        assert_eq!(plan.stale_landed_items.len(), 1);
+        assert_eq!(plan.stale_landed_items[0].id, 206);
+        assert!(plan.body.contains("CPU-Preparable Work Inside Blocked Lanes"), "body should surface CPU-prep blocked items:\n{}", plan.body);
+        assert!(plan.body.contains("#237") && !plan.body.contains("#90 [p1|ms:none|owner=codex|CPU-prep]"));
+
+        let hint = build_soft_pacing_hint_at(&ws, &conn, "codex", t0).unwrap().expect("soft hint for codex");
+        assert_eq!(hint.cpu_prep.len(), 1);
+        assert_eq!(hint.cpu_prep[0].id, 237);
+        let formatted = format_soft_pacing_hint(&hint);
+        assert!(formatted.contains("cpu-prep: #237"), "{formatted}");
+        let compact = format_compact_wakeup_pacing_suffix(&hint);
+        assert!(compact.contains("#237(p1,cpu-prep)"), "{compact}");
+
+        let master_alerts = |c: &Connection| -> i64 {
+            c.query_row(
+                "SELECT COUNT(*) FROM messages WHERE to_peer='agy' AND subject LIKE 'Backlog starved:%'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap()
+        };
+
+        let ack_and_idle = |c: &Connection, at: DateTime<Utc>| {
+            let s = at.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+            c.execute("UPDATE messages SET acked_at=?1", params![s]).unwrap();
+            c.execute(
+                "UPDATE peers SET status='idle', breaker_state='closed'",
+                [],
+            )
+            .unwrap();
+        };
+
+        // Poke #1 (subs=0): fires to codex, NO escalation yet, NO master alert yet.
+        set_meta(&conn, "pacing_surplus_since", &(t0 - chrono::Duration::minutes(10)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true)).unwrap();
+        let p1 = evaluate_pacing_poke_at(&ws, &conn, t0).unwrap().expect("poke #1");
+        assert_eq!(p1.selector_peer.as_deref(), Some("codex"));
+        assert!(!p1.body.contains("Escalation (empty-idle poke"), "first poke must not escalate");
+        assert_eq!(master_alerts(&conn), 0, "master must NOT be alerted on poke #1");
+
+        // Ack poke #1; 20m later codex STILL has subs=0 -> Poke #2 escalates AND sends 1 master alert!
+        ack_and_idle(&conn, t0);
+        let t2 = t0 + chrono::Duration::minutes(20);
+        set_meta(&conn, "pacing_surplus_since", &(t2 - chrono::Duration::minutes(10)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true)).unwrap();
+        let p2 = evaluate_pacing_poke_at(&ws, &conn, t2).unwrap().expect("poke #2");
+        assert!(p2.body.contains("Escalation (empty-idle poke #2"), "poke #2 must escalate:\n{}", p2.body);
+        assert_eq!(master_alerts(&conn), 1, "master must get 1 backlog-starved alert on poke #2");
+        let master_body: String = conn
+            .query_row(
+                "SELECT body FROM messages WHERE to_peer='agy' AND subject LIKE 'Backlog starved:%' ORDER BY id DESC LIMIT 1",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(master_body.contains("#237"), "master alert lists splittable blocked item #237");
+        assert!(master_body.contains("#206"), "master alert mentions landed item #206 for cleanup");
+
+        // Ack both messages; 30m later (still < 2h cooldown!) -> Poke #3 escalates to #3, but master is NOT poked again!
+        ack_and_idle(&conn, t2);
+        let t3 = t2 + chrono::Duration::minutes(30);
+        set_meta(&conn, "pacing_surplus_since", &(t3 - chrono::Duration::minutes(10)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true)).unwrap();
+        let p3 = evaluate_pacing_poke_at(&ws, &conn, t3).unwrap().expect("poke #3");
+        assert!(p3.body.contains("Escalation (empty-idle poke #3"));
+        assert_eq!(master_alerts(&conn), 1, "2-hour cooldown must prevent poking master again after 30m");
+
+        // 125m after t2 (> 2h cooldown!) -> master gets notified again.
+        ack_and_idle(&conn, t3);
+        let t4 = t2 + chrono::Duration::minutes(125);
+        set_meta(&conn, "pacing_surplus_since", &(t4 - chrono::Duration::minutes(10)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true)).unwrap();
+        let _p4 = evaluate_pacing_poke_at(&ws, &conn, t4).unwrap().expect("poke #4");
+        assert_eq!(master_alerts(&conn), 2, "master may be alerted again once >=2h cooldown elapsed");
+
+        // Once codex launches a running subagent, no-op streak resets cleanly.
+        conn.execute(
+            "INSERT INTO subagents (id, peer_id, parent_session_id, name, role, model, brief, status, started_at, last_seen_at)
+             VALUES ('codex:w1', 'codex', 'main', 'ergo_cpu', 'worker', 'gpt-6.2-sol', 'work', 'running', ?1, ?1)",
+            params![t4.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)],
+        )
+        .unwrap();
+        let _ = evaluate_pacing_poke_at(&ws, &conn, t4 + chrono::Duration::minutes(1)).unwrap();
+        assert!(get_meta(&conn, &noop_surplus_pokes_key("codex")).is_none(), "running subagent must clear noop streak");
     }
 }
