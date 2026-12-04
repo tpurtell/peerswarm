@@ -416,15 +416,17 @@ fn collect_pass(
                 .flatten()
                 .filter(|(pane, _)| pane.pid == pid);
             let seen = |changed| if asking { prompt_alerts::Check::Prompt { changed } } else { prompt_alerts::Check::NoPrompt { changed } };
-            let input = prompt_alerts::Input {
+            let mut input = prompt_alerts::Input {
                 check: seen(true),
                 process: Some(prompt_alerts::Process::of(pid)), // Always known here, so a new prompt always alerts
                 macs: if asking { prompt_alerts::Macs::of(ws, &prompt, screen, pid, look.as_ref()) } else { None },
                 dismissed: health.status_dismissed,
                 ds: prompt_alerts::read_ds(ws, conn, peer_id, look.as_ref()),
+                evidence: None,
                 reminders_on: ws.config.alerts.reminders,
                 now,
             };
+            input.evidence = prompt_alerts::capture_evidence(ws, screen, look.as_ref(), &input);
             let same = prompt_alerts::Input { check: seen(false), ..input.clone() };
             let save_change = |tx: &Connection| prompt_alerts::save_change(tx, peer_id, &input);
             last_prompt
@@ -3206,6 +3208,7 @@ fn build_snapshot_value_opts(
         "item.detail",
         "stream.slim",
         "stream.tick",
+        "prompt.alerts.evidence",
     ];
     if ws.config.dashboard.parsed_public_origin().is_some() {
         capabilities.push("auth.passkey");
@@ -3244,6 +3247,7 @@ fn build_snapshot_value_opts(
         "integration_branch": ws.config.project.integration_branch,
         "github_repo": ws.config.github.repo,
         "peers": peers,
+        "prompt_alerts": prompt_alerts::summary_json(ws, &conn),
         "tiers": tier_map,
         "budget": budget,
         "colab": colab,
@@ -5558,9 +5562,9 @@ fn write_lock_response(
     }
 }
 
-/// `POST /api/operator/prompt/alerts` (a coordinator's open alerts) and `.../seen` (stop one alert's reminders), item
-/// #153. Both need a signed-in browser session and its CSRF header. The operator token isn't enough. Neither has any
-/// screen text, and POST keeps them out of every cache and the read-only proxy.
+/// `POST /api/operator/prompt/alerts` (current/recent alerts with redacted trigger evidence) and `.../seen` (acknowledge),
+/// items #153/#270. Both need a signed-in browser session and its CSRF header. The operator token isn't enough.
+/// POST keeps evidence out of every cache and the read-only proxy.
 #[allow(clippy::too_many_arguments)]
 fn handle_prompt_post(
     stream: &mut TcpStream,
@@ -5595,7 +5599,7 @@ fn handle_prompt_post(
         let log = match &result {
             Ok(prompt_alerts::Seen::Saved(_)) => "Seen saved",
             Ok(prompt_alerts::Seen::Already(_)) => "Seen was already saved",
-            Ok(prompt_alerts::Seen::Changed) => "Seen not saved, because that isn't an open alert for the same process",
+            Ok(prompt_alerts::Seen::Changed) => "Seen not saved, because that isn't a current alert for the same process or a retained ended alert",
             Ok(prompt_alerts::Seen::SignedOut) => "Seen not saved, because the session ended",
             Err(_) => "Seen not saved, because of an error",
         };

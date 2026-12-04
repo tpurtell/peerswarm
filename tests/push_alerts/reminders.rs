@@ -207,9 +207,9 @@ fn seen_dismissal_and_unreadable_screens() {
         set_due(&l.peer.conn, "claude", -10);
         assert_eq!(l.see(&a, 3), 0);
         assert_eq!((saved(&l.peer.conn, "claude").unwrap()["seen_at"].as_i64(), status(&l)), (Some(1_900_000_000), before));
-        // A different reason is a new prompt, which isn't seen, and the old ID doesn't work for it.
+        // A different reason is a new prompt, which isn't seen, and the old ID acknowledges only its archived alert.
         assert_eq!(l.see(&ask("example one", "Another reason"), 2), 1);
-        assert_eq!((seen(&l, &first, true), saved(&l.peer.conn, "claude").unwrap()["seen_at"].clone()), (prompt_alerts::Seen::Changed, Value::Null));
+        assert_eq!((seen(&l, &first, true), saved(&l.peer.conn, "claude").unwrap()["seen_at"].clone()), (prompt_alerts::Seen::Already(1_900_000_000), Value::Null));
         // A new process with the same prompt: the old ID stops working at once, then #159's rule sends a new alert.
         let second = id(&l.peer.conn);
         l.peer.tmux(&["respawn-pane", "-k", "-t", &l.peer.target, &format!("exec python3 '{0}/cli.py' '{0}'", l.peer.dir.display())]);
@@ -442,10 +442,13 @@ fn only_a_signed_in_browser_gets_alerts_or_marks_them_seen() {
         assert!(code == 200 && head.contains("Cache-Control: no-store") && !head.contains("Content-Encoding") && head.contains("application/json"), "{head}");
         let v: Value = serde_json::from_str(&body).unwrap();
         let keys = |v: &Value| v.as_object().unwrap().keys().cloned().collect::<Vec<_>>().join(" ");
-        assert_eq!((keys(&v), keys(&v["alerts"][0])), ("alerts devices ok peer".into(), "first id label next_reminder_at paused reminder_count reminders seen_at".into()), "only the agreed fields");
+        assert_eq!((keys(&v), keys(&v["alerts"][0])), ("alerts devices ok peer".into(), "active ended_at evidence first id label next_reminder_at paused reminder_count reminders seen_at source terminal_link".into()), "only the agreed fields");
         assert_eq!((v["devices"].as_i64(), v["alerts"][0]["label"].as_str(), v["alerts"][0]["first"]["result"].as_str(), v["alerts"].as_array().unwrap().len()), (Some(0), Some("approval"), Some("accepted"), 1));
         assert!(v["alerts"][0]["paused"].is_null() && v["alerts"][0]["next_reminder_at"].is_string());
-        assert!(!body.contains(COMMAND) && !body.contains("QZxj7KVw") && !body.contains("Example"), "{body}");
+        assert_eq!(v["alerts"][0]["source"], "check");
+        assert_eq!(v["alerts"][0]["active"], true);
+        assert!(!body.contains("QZxj7KVw"));
+        assert!(v["alerts"][0]["evidence"]["screen"].as_str().is_some_and(|s| s.contains("Example")), "redacted CHECK evidence expected");
         println!("APPROVAL alerts reply: {}", body.replace(&claude_id, "EXAMPLE_ID"));
         // Other coordinators, IDs and requests.
         for (why, body, code) in [
@@ -469,7 +472,11 @@ fn only_a_signed_in_browser_gets_alerts_or_marks_them_seen() {
         // Reading alerts and Seen never type anything.
         assert_eq!(l.peer.log("keys.log"), "");
         l.see("Example no prompt", 1);
-        assert_eq!(web.send("POST", seen, &signed_in, &seen_body).0, 409, "it has ended");
+        assert_eq!(web.send("POST", seen, &signed_in, &seen_body).0, 200, "retained ended alert can be acknowledged");
+        let ended: Value = serde_json::from_str(&web.send("POST", list, &signed_in, &want).2).unwrap();
+        assert_eq!(ended["alerts"][0]["active"], false);
+        assert_eq!(ended["alerts"][0]["evidence"], v["alerts"][0]["evidence"]);
+        assert!(ended["alerts"][0]["ended_at"].is_string());
         // A Lock, sign-out or other revoke: nothing more.
         l.peer.conn.execute("UPDATE operator_sessions SET revoked_at='2026-12-01T00:00:00Z'", []).unwrap();
         for (path, body) in [(list, &want), (seen, &seen_body)] {
@@ -545,7 +552,7 @@ fn made_up_deepseek_rows_start_confirm_and_end_alerts() {
         assert_eq!((l.see(&ask("example one", "Example reason"), 3), id(&l.peer.conn)), (0, first));
         assert!(saved(&l.peer.conn, "claude").unwrap()["ds"].is_null(), "CHECK sees it now");
         let log = std::fs::read_to_string(&l.peer.ws.swarm_log_path).unwrap();
-        assert!(!log.contains("quota") && !log.contains("login"), "labels are only for signed-in pages");
+        assert!(!log.contains("quota") && !log.contains("login"), "labels are not added to logs");
     });
 }
 
@@ -562,12 +569,12 @@ fn places(v: &Value, path: &str, word: &str, out: &mut std::collections::BTreeSe
     }
 }
 
-/// Prompt text was already kept in a few places, and item #153 leaves them alone. `peers.status_evidence` has up to 3
+/// Prompt text was already kept in a few places, and #270 adds only the redacted triggering alert evidence. `peers.status_evidence` has up to 3
 /// rows above the question, so with a short reason it has the command too (with known secrets removed). This names each of them exactly, and
 /// fails if the text is anywhere else. It doesn't show that nothing leaks.
 #[test]
-fn prompt_text_is_only_where_it_already_was() {
-    in_own_process("reminders::prompt_text_is_only_where_it_already_was", || {
+fn prompt_text_is_only_where_authorized() {
+    in_own_process("reminders::prompt_text_is_only_where_authorized", || {
         let mut l = Live::start();
         std::env::set_var(tmux::ENV_TEST_TMUX_ROOT, l.peer.tmux.root_dir());
         std::env::set_var(tmux::ENV_TEST_TMUX_SOCKET, l.peer.tmux.socket_path());
@@ -579,7 +586,10 @@ fn prompt_text_is_only_where_it_already_was() {
         let cookie = web.sign_in(&l.peer.ws);
         let signed_in = [cookie.as_str(), CSRF];
         let alerts = web.send("POST", "/api/operator/prompt/alerts", &signed_in, r#"{"peer":"claude"}"#).2;
-        for word in [COMMAND, REASON, "QZxj7KVw"] { assert!(!alerts.contains(word), "{alerts}"); }
+        let detail: Value = serde_json::from_str(&alerts).unwrap();
+        let evidence = detail["alerts"][0]["evidence"]["screen"].as_str().expect("redacted evidence");
+        assert!(evidence.contains(COMMAND) && evidence.contains(REASON) && !evidence.contains("QZxj7KVw"));
+        assert!(!alerts.contains("QZxj7KVw"));
         web.send("POST", "/api/operator/prompt/seen", &signed_in, &json!({"peer": "claude", "id": COMMAND}).to_string());
         web.send("POST", "/api/operator/prompt/seen", &signed_in, &json!({"peer": "claude", "id": id(&l.peer.conn)}).to_string());
         l.check();
@@ -610,7 +620,8 @@ fn prompt_text_is_only_where_it_already_was() {
         println!("APPROVAL database places: {db_places:?}");
         assert_eq!(db_places, allowed(&["pane_snapshots[claude].ansi_content command", "pane_snapshots[claude].ansi_content reason", "pane_snapshots[claude].ansi_content secret",
             "pane_snapshots[claude].plain_content command", "pane_snapshots[claude].plain_content reason", "pane_snapshots[claude].plain_content secret",
-            "peers[claude].status_evidence command", "peers[claude].status_evidence reason"]));
+            "peers[claude].status_evidence command", "peers[claude].status_evidence reason",
+            "schema_meta[prompt_alert.claude].value command", "schema_meta[prompt_alert.claude].value reason"]));
         // Every file PeerSwarm wrote, except the database itself and the fake CLI's own screen.
         let mut folders = vec![l.peer.ws.work_dir.clone()];
         let mut files = 0;
