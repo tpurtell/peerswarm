@@ -142,6 +142,18 @@ pub struct PoolPacingSummary {
     pub throttle_mode: String,
 }
 
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct UsageProbeStatus {
+    /// "watching" (waiting for an idle empty prompt) or "probing" (actively reading usage right now).
+    pub state: String,
+    /// "auto" or "manual"
+    pub source: String,
+    /// ISO-8601 timestamp when watching or probing began
+    pub since: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct PeerBudgetSummary {
     pub peer_id: String,
@@ -159,6 +171,8 @@ pub struct PeerBudgetSummary {
     pub routing_reason: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pacing: Option<PoolPacingSummary>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub usage_probe: Option<UsageProbeStatus>,
     pub tokens_1h: i64,
     pub tokens_24h: i64,
     pub tokens_7d: i64,
@@ -492,6 +506,14 @@ fn probe_agy_cli_usage_json(
     if peer_cfg.cli != "agy" {
         return None;
     }
+    // Never shell out to the host machine's real `agy` CLI during isolated tmux integration tests
+    // unless a test explicitly configured a fake executable path.
+    if crate::tmux::is_test_tmux_isolation_active()
+        && acc.executable.is_none()
+        && peer_cfg.executable.is_none()
+    {
+        return None;
+    }
     let home = std::env::var("HOME")
         .map(PathBuf::from)
         .unwrap_or_else(|_| PathBuf::from("/root"));
@@ -604,12 +626,13 @@ pub(crate) fn probe_agy_cli_usage_for_account(
     );
     tx.commit()?;
     let _ = set_meta(conn, &agy_check_key(peer_id), &now_iso());
+    let _ = delete_meta(conn, &agy_sign_key(peer_id));
     let _ = clear_pending_usage_refresh(conn, peer_id);
     Ok(Some(parsed))
 }
 
-/// Out-of-band CLI quota refresh for an active `agy` peer that is currently busy (so tmux `/usage`
-/// cannot type into its terminal). Zero keystrokes, zero interruption, respects `AGY_CHECK_SECS`.
+/// Out-of-band CLI quota refresh for an active `agy` peer (zero keystrokes, works whether idle
+/// or busy). Respects `AGY_CHECK_SECS` for automatic polls; manual pending refreshes bypass it.
 pub fn probe_agy_active_cli_usage(
     ws: &Workspace,
     conn: &Connection,
@@ -621,12 +644,89 @@ pub fn probe_agy_active_cli_usage(
     if peer_cfg.cli != "agy" {
         return Ok(None);
     }
-    let pending = meta_time_within(conn, &pending_refresh_key(peer_id), PENDING_REFRESH_TTL_SECS);
+    let pending = has_pending_usage_refresh(conn, peer_id);
     if !pending && meta_time_within(conn, &agy_check_key(peer_id), AGY_CHECK_SECS) {
         return Ok(None);
     }
     let account_id = crate::accounts::active_account_id(conn, peer_id)?;
     probe_agy_cli_usage_for_account(ws, conn, peer_id, &account_id)
+}
+
+/// Operator-triggered zero-keystroke refresh for `agy` via `<exe> usage --json`.
+/// Returns `Ok(None)` when the peer is not `agy` or the CLI subcommand is unavailable, allowing
+/// callers to fall back to the interactive tmux `/usage` flow.
+pub fn try_refresh_agy_cli_budget(
+    ws: &Workspace,
+    conn: &Connection,
+    peer_id: &str,
+) -> Result<Option<BudgetRefreshOutcome>> {
+    use BudgetRefreshOutcome::*;
+    let Some(peer) = ws.config.peers.get(peer_id) else {
+        return Ok(Some(UnknownPeer));
+    };
+    if peer.cli != "agy" {
+        return Ok(None);
+    }
+    let account_id = crate::accounts::active_account_id(conn, peer_id)?;
+    let Some(acc) = peer.find_account(&account_id) else {
+        return Ok(None);
+    };
+    let cooldown_key = format!("budget.refresh.{peer_id}");
+    if let Some(last) = get_meta(conn, &cooldown_key)
+        .as_deref()
+        .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+    {
+        let remaining = 30 - (Utc::now() - last.with_timezone(&Utc)).num_seconds();
+        if remaining > 0 {
+            return Ok(Some(RateLimited {
+                retry_after_secs: remaining.min(30),
+            }));
+        }
+    }
+    let epoch = begin_usage_probe(ws, peer_id, "manual", Some("Refreshing usage via CLI…"));
+    let parsed = probe_agy_cli_usage_json(peer, &acc, Duration::from_secs(15));
+    if is_usage_probe_cancelled(ws, peer_id, epoch) {
+        return Ok(Some(ScreenChanged));
+    }
+    let Some(reading) = parsed else {
+        clear_usage_probe_status(ws, peer_id);
+        return Ok(None);
+    };
+    let read_at = now_iso();
+    let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+    if crate::accounts::active_account_id(&tx, peer_id)? != account_id {
+        clear_usage_probe_status(ws, peer_id);
+        return Ok(Some(NoReading));
+    }
+    record_usage_snapshot_at(&tx, peer_id, &account_id, &reading, read_at)?;
+    let (observed_at, exhausted): (String, bool) = tx.query_row(
+        "SELECT last_checked_at, exhausted FROM accounts WHERE peer_id=?1 AND account_id=?2",
+        params![peer_id, account_id],
+        |r| Ok((r.get(0)?, r.get::<_, i64>(1)? != 0)),
+    )?;
+    log_event(
+        &tx,
+        "usage.refresh",
+        "operator",
+        &format!("Refreshed usage for {peer_id}[{account_id}] (usage --json)"),
+        None,
+    )?;
+    tx.commit()?;
+    let _ = set_meta(
+        conn,
+        &cooldown_key,
+        &Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Nanos, true),
+    );
+    let _ = set_meta(conn, &agy_check_key(peer_id), &now_iso());
+    let _ = delete_meta(conn, &agy_sign_key(peer_id));
+    let _ = clear_pending_usage_refresh(conn, peer_id);
+    clear_usage_probe_status(ws, peer_id);
+    Ok(Some(Refreshed {
+        account_id,
+        observed_at,
+        reading,
+        exhausted,
+    }))
 }
 
 /// Parse Google Antigravity `agy /usage` output.
@@ -2073,9 +2173,27 @@ const CLAUDE_STILL: Duration = Duration::from_secs(3);
 /// everything above the prompt whatever it says, the prompt and the footer. Only
 /// recognized background-work text may change. Work that shows nothing, and
 /// changes nothing in that time, is not seen. The other CLIs do not wait.
-fn still_the_same_later(cli: &str, pane: &PaneProcess, main: &str) -> Result<bool> {
-    if cli != "claude" { return Ok(true); }
-    thread::sleep(CLAUDE_STILL);
+fn still_the_same_later(
+    ws: &Workspace,
+    peer_id: &str,
+    cancel_epoch: u64,
+    cli: &str,
+    pane: &PaneProcess,
+    main: &str,
+) -> Result<bool> {
+    if cli != "claude" {
+        return Ok(!is_usage_probe_cancelled(ws, peer_id, cancel_epoch));
+    }
+    let deadline = std::time::Instant::now() + CLAUDE_STILL;
+    while std::time::Instant::now() < deadline {
+        if is_usage_probe_cancelled(ws, peer_id, cancel_epoch) {
+            return Ok(false);
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+    if is_usage_probe_cancelled(ws, peer_id, cancel_epoch) {
+        return Ok(false);
+    }
     let Ok(screen) = tmux::capture_pane_for_pane(pane, 0) else { return Ok(false); };
     Ok(tmux::usage_read_screen(cli, &screen).as_deref() == Some(main))
 }
@@ -2228,13 +2346,21 @@ pub(crate) fn probe_peer_usage_locked(
         }
         agy_attempt = Some(save_attempt_time(conn, agy_check_key(peer_id))?);
     }
+    let cancel_epoch = usage_probe_cancel_epoch(ws, peer_id);
     let before = match &main {
         Some(main) if !force => {
-            if !still_the_same_later(&peer_cfg.cli, &pane, main)? { return Ok(None); }
+            if !still_the_same_later(ws, peer_id, cancel_epoch, &peer_cfg.cli, &pane, main)? {
+                if let Some(attempt) = &agy_attempt { undo_attempt_time(conn, attempt)?; }
+                return Ok(None);
+            }
             let Some(before) = last_look(&peer_cfg.cli, &pane, main)? else {
                 if let Some(attempt) = &agy_attempt { undo_attempt_time(conn, attempt)?; }
                 return Ok(None);
             };
+            if is_usage_probe_cancelled(ws, peer_id, cancel_epoch) {
+                if let Some(attempt) = &agy_attempt { undo_attempt_time(conn, attempt)?; }
+                return Ok(None);
+            }
             before
         }
         _ => { // forced: not proven idle, as before. But never type into agy's usage screen, or read one that was already open.
@@ -2343,13 +2469,18 @@ pub fn refresh_peer_budget(ws: &Workspace, conn: &Connection, peer_id: &str) -> 
     // directly in tmux, so do not try to cancel/edit unfamiliar screens.
     let Some(pane) = tmux::pane_ready_for_keys_for_workspace(ws, &health.tmux_target) else { return Ok(Busy); };
     if health.pane_pid != Some(pane.pid) { return Ok(ScreenChanged); }
-    if !still_the_same_later(&peer.cli, &pane, &main)? { return Ok(ScreenChanged); }
+    let cancel_epoch = usage_probe_cancel_epoch(ws, peer_id);
+    if !still_the_same_later(ws, peer_id, cancel_epoch, &peer.cli, &pane, &main)? { return Ok(ScreenChanged); }
     let mut attempts = vec![save_attempt_time(conn, cooldown_key)?];
     if peer.cli == "agy" { attempts.push(save_attempt_time(conn, agy_check_key(peer_id))?); }
     let Some(before) = last_look(&peer.cli, &pane, &main)? else {
         for attempt in &attempts { undo_attempt_time(conn, attempt)?; }
         return Ok(ScreenChanged);
     };
+    if is_usage_probe_cancelled(ws, peer_id, cancel_epoch) {
+        for attempt in &attempts { undo_attempt_time(conn, attempt)?; }
+        return Ok(ScreenChanged);
+    }
     let (reading, read_at, open) = match run_usage_command(ws, conn, peer_id, &peer.cli, &pane, cmd, &before, true)? {
         UsageCommand::Reading(reading) => (reading, now_iso(), false),
         UsageCommand::AgyReading { reading, read_at, open } => (reading, read_at, open),
@@ -2382,33 +2513,191 @@ pub fn refresh_peer_budget(ws: &Workspace, conn: &Connection, peer_id: &str) -> 
     Ok(Refreshed { account_id, observed_at, reading, exhausted })
 }
 
-const PENDING_REFRESH_TTL_SECS: i64 = 10 * 60;
+const PENDING_REFRESH_TTL_SECS: i64 = 2 * 3600;
+const AUTO_PROBE_SNOOZE_SECS: u64 = 10 * 60;
 fn pending_refresh_key(peer_id: &str) -> String { format!("usage.pending_refresh.{peer_id}") }
 
-/// Queue a one-shot usage refresh for a peer that was momentarily busy when requested.
-/// The collector's state-transition watcher will fire on the first idle/waiting tick.
+#[derive(Debug, Default)]
+struct LiveUsageProbeEntry {
+    status: Option<UsageProbeStatus>,
+    cancel_epoch: u64,
+    auto_snooze_until: Option<std::time::Instant>,
+    reset_retry_backoff: bool,
+}
+
+fn usage_probe_runtime() -> &'static std::sync::Mutex<std::collections::HashMap<(PathBuf, String), LiveUsageProbeEntry>> {
+    static RT: OnceLock<std::sync::Mutex<std::collections::HashMap<(PathBuf, String), LiveUsageProbeEntry>>> = OnceLock::new();
+    RT.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+fn probe_rt_key(ws: &Workspace, peer_id: &str) -> (PathBuf, String) {
+    (ws.state_dir.clone(), peer_id.to_string())
+}
+
+pub fn usage_probe_cancel_epoch(ws: &Workspace, peer_id: &str) -> u64 {
+    usage_probe_runtime()
+        .lock()
+        .ok()
+        .and_then(|m| m.get(&probe_rt_key(ws, peer_id)).map(|e| e.cancel_epoch))
+        .unwrap_or(0)
+}
+
+pub fn is_usage_probe_cancelled(ws: &Workspace, peer_id: &str, epoch: u64) -> bool {
+    usage_probe_cancel_epoch(ws, peer_id) != epoch
+}
+
+pub fn begin_usage_probe(ws: &Workspace, peer_id: &str, source: &str, detail: Option<&str>) -> u64 {
+    let mut map = usage_probe_runtime().lock().unwrap_or_else(|e| e.into_inner());
+    let entry = map.entry(probe_rt_key(ws, peer_id)).or_default();
+    if source == "manual" {
+        entry.auto_snooze_until = None;
+    }
+    entry.status = Some(UsageProbeStatus {
+        state: "probing".to_string(),
+        source: source.to_string(),
+        since: now_iso(),
+        detail: detail.map(str::to_string),
+    });
+    entry.cancel_epoch
+}
+
+pub fn set_usage_probe_watching(ws: &Workspace, peer_id: &str, source: &str, detail: Option<&str>) -> bool {
+    let mut map = usage_probe_runtime().lock().unwrap_or_else(|e| e.into_inner());
+    let entry = map.entry(probe_rt_key(ws, peer_id)).or_default();
+    let unchanged = entry.status.as_ref().is_some_and(|st| {
+        st.state == "watching" && st.source == source && st.detail.as_deref() == detail
+    });
+    if unchanged {
+        return false;
+    }
+    let since = entry
+        .status
+        .as_ref()
+        .filter(|st| st.state == "watching")
+        .map(|st| st.since.clone())
+        .unwrap_or_else(now_iso);
+    entry.status = Some(UsageProbeStatus {
+        state: "watching".to_string(),
+        source: source.to_string(),
+        since,
+        detail: detail.map(str::to_string),
+    });
+    true
+}
+
+pub fn clear_usage_probe_status(ws: &Workspace, peer_id: &str) -> bool {
+    let mut map = usage_probe_runtime().lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(entry) = map.get_mut(&probe_rt_key(ws, peer_id)) {
+        return entry.status.take().is_some();
+    }
+    false
+}
+
+pub fn is_auto_usage_probe_snoozed(ws: &Workspace, peer_id: &str) -> bool {
+    let Ok(mut map) = usage_probe_runtime().lock() else { return false; };
+    if let Some(entry) = map.get_mut(&probe_rt_key(ws, peer_id)) {
+        if let Some(until) = entry.auto_snooze_until {
+            if std::time::Instant::now() < until {
+                return true;
+            }
+            entry.auto_snooze_until = None;
+        }
+    }
+    false
+}
+
+pub fn clear_auto_usage_probe_snooze(ws: &Workspace, peer_id: &str) {
+    if let Ok(mut map) = usage_probe_runtime().lock() {
+        if let Some(entry) = map.get_mut(&probe_rt_key(ws, peer_id)) {
+            entry.auto_snooze_until = None;
+        }
+    }
+}
+
+pub fn take_usage_probe_retry_reset(ws: &Workspace, peer_id: &str) -> bool {
+    if let Ok(mut map) = usage_probe_runtime().lock() {
+        if let Some(entry) = map.get_mut(&probe_rt_key(ws, peer_id)) {
+            if entry.reset_retry_backoff {
+                entry.reset_retry_backoff = false;
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Queue a usage refresh for a peer that was busy when requested.
+/// The collector's state-transition watcher keeps watching until the peer idles or is cancelled.
 pub fn queue_pending_usage_refresh(conn: &Connection, peer_id: &str) -> Result<()> {
     set_meta(conn, &pending_refresh_key(peer_id), &now_iso())
+}
+
+pub fn has_pending_usage_refresh(conn: &Connection, peer_id: &str) -> bool {
+    meta_time_within(conn, &pending_refresh_key(peer_id), PENDING_REFRESH_TTL_SECS)
 }
 
 pub fn clear_pending_usage_refresh(conn: &Connection, peer_id: &str) -> Result<()> {
     delete_meta(conn, &pending_refresh_key(peer_id))
 }
 
+/// Cancel any active or queued usage refresh/watch for `peer_id` and unstick retry/pause guards.
+/// If an automatic watch was running or due, snoozes automatic probing briefly so the UI stops
+/// swirling immediately until the operator taps Refresh again or the snooze expires.
+pub fn cancel_usage_probe(ws: &Workspace, conn: &Connection, peer_id: &str) -> Result<bool> {
+    let was_pending = has_pending_usage_refresh(conn, peer_id);
+    let _ = clear_pending_usage_refresh(conn, peer_id);
+    let _ = delete_meta(conn, &format!("budget.refresh.{peer_id}"));
+    let _ = delete_meta(conn, &agy_sign_key(peer_id));
+    let _ = delete_meta(conn, &agy_check_key(peer_id));
+
+    let auto_due_now = peer_usage_probe_due(ws, conn, peer_id, Utc::now());
+    let mut map = usage_probe_runtime().lock().unwrap_or_else(|e| e.into_inner());
+    let entry = map.entry(probe_rt_key(ws, peer_id)).or_default();
+    let had_live = entry.status.take().is_some();
+    entry.cancel_epoch = entry.cancel_epoch.wrapping_add(1);
+    entry.reset_retry_backoff = true;
+    if auto_due_now {
+        entry.auto_snooze_until =
+            Some(std::time::Instant::now() + Duration::from_secs(AUTO_PROBE_SNOOZE_SECS));
+    }
+    Ok(had_live || was_pending)
+}
+
+pub fn current_usage_probe_status(
+    ws: &Workspace,
+    conn: &Connection,
+    peer_id: &str,
+) -> Option<UsageProbeStatus> {
+    if let Ok(map) = usage_probe_runtime().lock() {
+        if let Some(st) = map.get(&probe_rt_key(ws, peer_id)).and_then(|e| e.status.clone()) {
+            return Some(st);
+        }
+    }
+    if has_pending_usage_refresh(conn, peer_id) {
+        let since = get_meta(conn, &pending_refresh_key(peer_id)).unwrap_or_else(now_iso);
+        return Some(UsageProbeStatus {
+            state: "watching".to_string(),
+            source: "manual".to_string(),
+            since,
+            detail: Some("Waiting for idle prompt…".to_string()),
+        });
+    }
+    None
+}
+
 /// Returns true if `peer_id` is due for an automatic usage probe:
-/// - either an operator requested a refresh while the peer was busy (within 10m), or
+/// - either an operator requested a refresh while the peer was busy (until fulfilled or cancelled), or
 /// - its active account has no observed quota timestamp (or the latest observed quota is older
 ///   than `usage_probe_interval_secs`).
-/// Respects agy's 15m minimum interval and 24h interruption pause for automatic probes.
+/// Note: `agy`'s 24h tmux-interruption lock (`agy_sign_key`) gates ONLY interactive tmux `/usage`
+/// inside `peer_ready_for_usage_probe` / `probe_peer_usage`, never blocking zero-keystroke
+/// `agy usage --json`.
 pub fn peer_usage_probe_due(ws: &Workspace, conn: &Connection, peer_id: &str, now: DateTime<Utc>) -> bool {
     let Some(peer_cfg) = ws.config.peers.get(peer_id) else { return false; };
     if !matches!(peer_cfg.cli.as_str(), "agy" | "claude" | "codex") {
         return false;
     }
-    if peer_cfg.cli == "agy" && meta_time_within(conn, &agy_sign_key(peer_id), AGY_STOP_AFTER_SIGN_SECS) {
-        return false;
-    }
-    let pending = meta_time_within(conn, &pending_refresh_key(peer_id), PENDING_REFRESH_TTL_SECS);
+    let pending = has_pending_usage_refresh(conn, peer_id);
     if peer_cfg.cli == "agy" && !pending && meta_time_within(conn, &agy_check_key(peer_id), AGY_CHECK_SECS) {
         return false;
     }
@@ -6213,6 +6502,7 @@ pub fn compute_budget_report(ws: &Workspace, conn: &Connection) -> Result<Budget
             standby_accounts_ready: standby_ready.len(),
             routing_reason,
             pacing: Some(pool_pacing),
+            usage_probe: current_usage_probe_status(ws, conn, peer_id),
             tokens_1h: peer_tok_1h,
             tokens_24h: peer_tok_24h,
             tokens_7d: peer_tok_7d,
@@ -12554,5 +12844,101 @@ model = "gpt-6.2-sol"
             )
             .unwrap();
         assert_eq!(root_is_sub, 0, "root coordinator rollout must stay is_subagent=0");
+    }
+
+    #[test]
+    fn test_agy_cli_usage_first_and_cancel_usage_probe_unsticks() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let fake_agy = dir.path().join("fake-agy.sh");
+        std::fs::write(
+            &fake_agy,
+            r#"#!/usr/bin/env bash
+if [ "$1" = "usage" ] && [ "$2" = "--json" ]; then
+  printf '%s\n' '{"status":"SUCCESS","command":{"name":"usage","data":{"groups":[{"name":"Gemini Models","buckets":[{"id":"gemini-weekly","window":"weekly","remaining_fraction":0.44,"reset_time":"2026-12-10T06:00:00Z"},{"id":"gemini-5h","window":"5h","remaining_fraction":0.88,"reset_time":"2026-12-04T06:00:00Z"}]}]}}}'
+  exit 0
+fi
+exit 1
+"#,
+        )
+        .unwrap();
+        let mut perms = std::fs::metadata(&fake_agy).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&fake_agy, perms).unwrap();
+
+        let toml = format!(
+            r#"
+[project]
+name = "test"
+integration_branch = "dev"
+state_dir = "peerswarm.state"
+master = "agy"
+
+[peers.agy]
+cli = "agy"
+vendor = "google"
+model = "gemini-4-neon-xhigh"
+executable = "{}"
+
+[peers.claude]
+cli = "claude"
+vendor = "anthropic"
+model = "opus"
+"#,
+            fake_agy.display()
+        );
+        std::fs::write(dir.path().join("peerswarm.toml"), toml).unwrap();
+        let ws = crate::config::Workspace::load_from_root(dir.path().to_path_buf()).unwrap();
+        crate::state::init_workspace(&ws, true).unwrap();
+        let conn = crate::db::open_workspace_db(&ws).unwrap();
+
+        // 1. Even with a 24h tmux interruption sign recorded for `agy`, `peer_usage_probe_due`
+        //    must still return true so out-of-band `agy usage --json` keeps refreshing.
+        set_meta(&conn, &agy_sign_key("agy"), &now_iso()).unwrap();
+        assert!(
+            peer_usage_probe_due(&ws, &conn, "agy", Utc::now()),
+            "agy interruption sign must not block out-of-band agy usage --json probes"
+        );
+
+        // 2. Manual `try_refresh_agy_cli_budget` succeeds via `usage --json` with zero tmux session,
+        //    clears the stale interruption pause, and clears live probe status.
+        let res = try_refresh_agy_cli_budget(&ws, &conn, "agy").unwrap().unwrap();
+        match res {
+            BudgetRefreshOutcome::Refreshed { reading, .. } => {
+                assert_eq!(reading.weekly_remaining_pct, Some(44.0));
+                assert_eq!(reading.five_hour_remaining_pct, Some(88.0));
+            }
+            other => panic!("expected Refreshed from agy usage --json, got {other:?}"),
+        }
+        assert!(get_meta(&conn, &agy_sign_key("agy")).is_none(), "CLI refresh should clear stale tmux interruption pause");
+        assert!(current_usage_probe_status(&ws, &conn, "agy").is_none());
+
+        // 3. Watching + probing runtime state and tap-to-cancel/unstick lifecycle for Claude.
+        queue_pending_usage_refresh(&conn, "claude").unwrap();
+        assert!(has_pending_usage_refresh(&conn, "claude"));
+        let st = current_usage_probe_status(&ws, &conn, "claude").expect("queued refresh exposes watching status");
+        assert_eq!(st.state, "watching");
+        assert_eq!(st.source, "manual");
+
+        let epoch = begin_usage_probe(&ws, "claude", "manual", Some("Reading /usage…"));
+        assert!(!is_usage_probe_cancelled(&ws, "claude", epoch));
+        assert_eq!(current_usage_probe_status(&ws, &conn, "claude").unwrap().state, "probing");
+
+        // Cancel aborts in-flight epoch, clears pending + cooldown + live status, sets retry reset,
+        // and snoozes auto probing while overdue so the UI stops swirling immediately.
+        set_meta(&conn, "budget.refresh.claude", &now_iso()).unwrap();
+        let cancelled = cancel_usage_probe(&ws, &conn, "claude").unwrap();
+        assert!(cancelled);
+        assert!(is_usage_probe_cancelled(&ws, "claude", epoch));
+        assert!(!has_pending_usage_refresh(&conn, "claude"));
+        assert!(get_meta(&conn, "budget.refresh.claude").is_none());
+        assert!(current_usage_probe_status(&ws, &conn, "claude").is_none());
+        assert!(take_usage_probe_retry_reset(&ws, "claude"));
+        assert!(is_auto_usage_probe_snoozed(&ws, "claude"));
+
+        // Tapping Refresh again clears the auto snooze cleanly.
+        clear_auto_usage_probe_snooze(&ws, "claude");
+        assert!(!is_auto_usage_probe_snoozed(&ws, "claude"));
     }
 }

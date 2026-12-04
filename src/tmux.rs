@@ -131,7 +131,7 @@ pub fn enable_process_test_tmux_isolation() {
     PROCESS_TEST_TMUX_ISOLATION.store(true, Ordering::SeqCst);
 }
 
-fn is_test_tmux_isolation_active() -> bool {
+pub(crate) fn is_test_tmux_isolation_active() -> bool {
     if PROCESS_TEST_TMUX_ISOLATION.load(Ordering::SeqCst) {
         return true;
     }

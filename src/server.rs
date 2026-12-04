@@ -649,22 +649,108 @@ fn collector_loop(
                 let now_utc = chrono::Utc::now();
                 let now_inst = Instant::now();
                 for peer_id in ws.config.peers.keys() {
-                    if usage_retry_after
-                        .get(peer_id)
-                        .is_some_and(|until| now_inst < *until)
-                    {
+                    if usage::take_usage_probe_retry_reset(&ws, peer_id) {
+                        usage_retry_after.remove(peer_id);
+                        usage_waiting_idle.remove(peer_id);
+                    }
+                    let has_pending = usage::has_pending_usage_refresh(&conn, peer_id);
+                    if !has_pending && usage::is_auto_usage_probe_snoozed(&ws, peer_id) {
+                        usage_waiting_idle.remove(peer_id);
+                        if usage::clear_usage_probe_status(&ws, peer_id) {
+                            version.fetch_add(1, Ordering::Relaxed);
+                        }
                         continue;
                     }
                     if !usage::peer_usage_probe_due(&ws, &conn, peer_id, now_utc) {
                         usage_waiting_idle.remove(peer_id);
+                        if usage::clear_usage_probe_status(&ws, peer_id) {
+                            version.fetch_add(1, Ordering::Relaxed);
+                        }
                         continue;
                     }
+                    let probe_source = if has_pending { "manual" } else { "auto" };
+                    if usage_retry_after
+                        .get(peer_id)
+                        .is_some_and(|until| now_inst < *until)
+                    {
+                        if usage::set_usage_probe_watching(
+                            &ws,
+                            peer_id,
+                            probe_source,
+                            Some("Waiting for idle prompt…"),
+                        ) {
+                            version.fetch_add(1, Ordering::Relaxed);
+                        }
+                        continue;
+                    }
+
+                    // For `agy`, ALWAYS try non-interactive `<exe> usage --json` first (idle OR busy):
+                    // zero keystrokes, zero `Escape`, zero risk of interrupting work, and unaffected
+                    // by any 24h tmux-interruption lock.
+                    if ws.config.peers.get(peer_id).is_some_and(|p| p.cli == "agy") {
+                        let epoch = usage::begin_usage_probe(
+                            &ws,
+                            peer_id,
+                            probe_source,
+                            Some("Refreshing usage via CLI…"),
+                        );
+                        version.fetch_add(1, Ordering::Relaxed);
+                        let agy_cli_res = usage::probe_agy_active_cli_usage(&ws, &conn, peer_id);
+                        if usage::is_usage_probe_cancelled(&ws, peer_id, epoch) {
+                            usage::clear_usage_probe_status(&ws, peer_id);
+                            usage_waiting_idle.remove(peer_id);
+                            usage_retry_after.remove(peer_id);
+                            version.fetch_add(1, Ordering::Relaxed);
+                            continue;
+                        }
+                        match agy_cli_res {
+                            Ok(Some(snap)) => {
+                                usage::clear_usage_probe_status(&ws, peer_id);
+                                usage_waiting_idle.remove(peer_id);
+                                usage_retry_after.remove(peer_id);
+                                db::append_swarm_log(
+                                    &ws,
+                                    "INFO",
+                                    "usage-probe",
+                                    &format!(
+                                        "Probed {peer_id} (usage --json): weekly={} 5h={} source={}",
+                                        usage::fmt_opt_pct(snap.weekly_remaining_pct),
+                                        usage::fmt_opt_pct(snap.five_hour_remaining_pct),
+                                        snap.source
+                                    ),
+                                );
+                                version.fetch_add(1, Ordering::Relaxed);
+                                continue;
+                            }
+                            Ok(None) => {
+                                usage::clear_usage_probe_status(&ws, peer_id);
+                            }
+                            Err(err) => {
+                                usage::clear_usage_probe_status(&ws, peer_id);
+                                db::append_swarm_log(
+                                    &ws,
+                                    "WARN",
+                                    "usage-probe",
+                                    &format!("CLI usage probe failed for {peer_id}: {err}"),
+                                );
+                            }
+                        }
+                    }
+
                     match usage::peer_ready_for_usage_probe(&ws, &conn, peer_id) {
                         Ok(true) => {
+                            let epoch = usage::begin_usage_probe(
+                                &ws,
+                                peer_id,
+                                probe_source,
+                                Some("Reading /usage…"),
+                            );
+                            version.fetch_add(1, Ordering::Relaxed);
                             let waited = usage_waiting_idle.remove(peer_id).unwrap_or(false);
                             match usage::probe_peer_usage(&ws, &conn, peer_id, false) {
                                 Ok(Some(snap)) => {
                                     let _ = usage::clear_pending_usage_refresh(&conn, peer_id);
+                                    usage::clear_usage_probe_status(&ws, peer_id);
                                     usage_retry_after.remove(peer_id);
                                     let note = if waited { " (after idle transition)" } else { "" };
                                     db::append_swarm_log(
@@ -678,67 +764,73 @@ fn collector_loop(
                                             snap.source
                                         ),
                                     );
+                                    version.fetch_add(1, Ordering::Relaxed);
                                 }
                                 Ok(None) => {
-                                    // Peer transitioned back to busy or reading failed mid-check;
-                                    // short per-peer retry backoff (90s) rather than 30m bail.
-                                    usage_retry_after.insert(peer_id.clone(), Instant::now() + usage_retry_backoff);
+                                    if usage::is_usage_probe_cancelled(&ws, peer_id, epoch) {
+                                        usage::clear_usage_probe_status(&ws, peer_id);
+                                        usage_retry_after.remove(peer_id);
+                                    } else {
+                                        // Peer transitioned back to busy or screen changed mid-check;
+                                        // keep watching with a short backoff rather than bailing.
+                                        let backoff = if has_pending {
+                                            Duration::from_secs(30)
+                                        } else {
+                                            usage_retry_backoff
+                                        };
+                                        usage_retry_after.insert(peer_id.clone(), Instant::now() + backoff);
+                                        usage_waiting_idle.insert(peer_id.clone(), true);
+                                        usage::set_usage_probe_watching(
+                                            &ws,
+                                            peer_id,
+                                            probe_source,
+                                            Some("Waiting for idle prompt…"),
+                                        );
+                                    }
+                                    version.fetch_add(1, Ordering::Relaxed);
                                 }
                                 Err(err) => {
-                                    usage_retry_after.insert(peer_id.clone(), Instant::now() + usage_retry_backoff);
-                                    db::append_swarm_log(
-                                        &ws,
-                                        "WARN",
-                                        "usage-probe",
-                                        &format!("Probe failed for {peer_id}: {err}"),
-                                    );
-                                }
-                            }
-                        }
-                        Ok(false) => {
-                            // Peer is overdue but currently busy/not at an empty prompt.
-                            // For `agy`, try non-interactive `<exe> usage --json` out-of-band so
-                            // active quota & auto-failover stay fresh even during long busy runs
-                            // without sending any keystrokes to the live terminal.
-                            let agy_cli_ok = if ws.config.peers.get(peer_id).is_some_and(|p| p.cli == "agy") {
-                                match usage::probe_agy_active_cli_usage(&ws, &conn, peer_id) {
-                                    Ok(Some(snap)) => {
-                                        usage_waiting_idle.remove(peer_id);
+                                    if usage::is_usage_probe_cancelled(&ws, peer_id, epoch) {
+                                        usage::clear_usage_probe_status(&ws, peer_id);
                                         usage_retry_after.remove(peer_id);
-                                        db::append_swarm_log(
+                                    } else {
+                                        usage_retry_after.insert(peer_id.clone(), Instant::now() + usage_retry_backoff);
+                                        usage_waiting_idle.insert(peer_id.clone(), true);
+                                        usage::set_usage_probe_watching(
                                             &ws,
-                                            "INFO",
-                                            "usage-probe",
-                                            &format!(
-                                                "Probed {peer_id} (usage --json while busy): weekly={} 5h={} source={}",
-                                                usage::fmt_opt_pct(snap.weekly_remaining_pct),
-                                                usage::fmt_opt_pct(snap.five_hour_remaining_pct),
-                                                snap.source
-                                            ),
+                                            peer_id,
+                                            probe_source,
+                                            Some("Waiting for idle prompt…"),
                                         );
-                                        true
-                                    }
-                                    Ok(None) => false,
-                                    Err(err) => {
                                         db::append_swarm_log(
                                             &ws,
                                             "WARN",
                                             "usage-probe",
-                                            &format!("CLI usage probe failed for {peer_id}: {err}"),
+                                            &format!("Probe failed for {peer_id}: {err}"),
                                         );
-                                        false
                                     }
+                                    version.fetch_add(1, Ordering::Relaxed);
                                 }
-                            } else {
-                                false
-                            };
-                            if !agy_cli_ok {
-                                // Do NOT reset any interval timer: keep watching every tick.
-                                usage_waiting_idle.insert(peer_id.clone(), true);
+                            }
+                        }
+                        Ok(false) => {
+                            // Peer is overdue/requested but currently busy/not at an empty prompt.
+                            // Do NOT reset any interval timer: keep watching every tick until idle.
+                            usage_waiting_idle.insert(peer_id.clone(), true);
+                            if usage::set_usage_probe_watching(
+                                &ws,
+                                peer_id,
+                                probe_source,
+                                Some("Waiting for idle prompt…"),
+                            ) {
+                                version.fetch_add(1, Ordering::Relaxed);
                             }
                         }
                         Err(err) => {
                             usage_retry_after.insert(peer_id.clone(), Instant::now() + usage_retry_backoff);
+                            if usage::clear_usage_probe_status(&ws, peer_id) {
+                                version.fetch_add(1, Ordering::Relaxed);
+                            }
                             db::append_swarm_log(
                                 &ws,
                                 "WARN",
@@ -3332,17 +3424,89 @@ fn handle_operator_post(
             let Some(peer_id) = v.get("peer_id").and_then(|x| x.as_str()) else {
                 return write_json_error(stream, 400, "missing or invalid peer_id");
             };
+            let action = v
+                .get("action")
+                .and_then(|x| x.as_str())
+                .map(str::trim)
+                .unwrap_or("refresh");
+            if action == "cancel" {
+                if !ws.config.peers.contains_key(peer_id) {
+                    let body = serde_json::json!({
+                        "ok": false,
+                        "code": "unknown_peer",
+                        "error": "Unknown peer",
+                    })
+                    .to_string();
+                    return write_response_with_opt_cookie(
+                        stream,
+                        404,
+                        "Not Found",
+                        "application/json",
+                        body.as_bytes(),
+                        accept_gzip,
+                        renew_cookie,
+                    );
+                }
+                let cancelled = usage::cancel_usage_probe(ws, &conn, peer_id).unwrap_or(false);
+                version.fetch_add(1, Ordering::Relaxed);
+                db::append_swarm_log(
+                    ws,
+                    "INFO",
+                    "usage-probe",
+                    &format!("Operator cancelled/unstuck usage refresh for {peer_id} (active={cancelled})"),
+                );
+                let body = serde_json::json!({
+                    "ok": true,
+                    "code": "cancelled",
+                    "peer_id": peer_id,
+                    "cancelled": cancelled,
+                })
+                .to_string();
+                return write_response_with_opt_cookie(
+                    stream,
+                    200,
+                    "OK",
+                    "application/json",
+                    body.as_bytes(),
+                    accept_gzip,
+                    renew_cookie,
+                );
+            }
             let account_id_opt = v
                 .get("account_id")
                 .and_then(|x| x.as_str())
                 .map(str::trim)
                 .filter(|s| !s.is_empty());
+            usage::clear_auto_usage_probe_snooze(ws, peer_id);
+            let mut started_manual_probe = false;
+            let mut manual_epoch = usage::usage_probe_cancel_epoch(ws, peer_id);
             let refresh_res = match account_id_opt {
                 Some(acc_id) => usage::refresh_standby_account_budget(ws, &conn, peer_id, acc_id),
-                None => usage::refresh_peer_budget(ws, &conn, peer_id),
+                None => match usage::try_refresh_agy_cli_budget(ws, &conn, peer_id) {
+                    Ok(Some(res)) => Ok(res),
+                    Ok(None) => {
+                        let already_probing = usage::current_usage_probe_status(ws, &conn, peer_id)
+                            .is_some_and(|st| st.state == "probing");
+                        if !already_probing {
+                            manual_epoch = usage::begin_usage_probe(
+                                ws,
+                                peer_id,
+                                "manual",
+                                Some("Reading /usage…"),
+                            );
+                            started_manual_probe = true;
+                            version.fetch_add(1, Ordering::Relaxed);
+                        }
+                        usage::refresh_peer_budget(ws, &conn, peer_id)
+                    }
+                    Err(err) => Err(err),
+                },
             };
             let (status, reason, payload) = match refresh_res {
                 Ok(Refreshed { account_id, observed_at, reading, exhausted }) => {
+                    if started_manual_probe {
+                        usage::clear_usage_probe_status(ws, peer_id);
+                    }
                     version.fetch_add(1, Ordering::Relaxed);
                     (200, "OK", serde_json::json!({
                         "ok": true, "code": "refreshed", "peer_id": peer_id,
@@ -3353,17 +3517,58 @@ fn handle_operator_post(
                     }))
                 }
                 Ok(SavedScreenOpen { account_id, observed_at }) => {
+                    if started_manual_probe {
+                        usage::clear_usage_probe_status(ws, peer_id);
+                    }
                     version.fetch_add(1, Ordering::Relaxed);
                     (200, "OK", serde_json::json!({
                         "ok": true, "code": "saved_screen_open", "peer_id": peer_id,
                         "account_id": account_id, "observed_at": observed_at,
                     }))
                 }
-                Ok(RateLimited { retry_after_secs }) => (429, "Too Many Requests", serde_json::json!({
-                    "ok": false, "code": "refresh_rate_limited", "error": "Wait before another refresh attempt",
-                    "retry_after_secs": retry_after_secs,
-                })),
+                Ok(Busy) if account_id_opt.is_none() => {
+                    let _ = usage::queue_pending_usage_refresh(&conn, peer_id);
+                    usage::set_usage_probe_watching(
+                        ws,
+                        peer_id,
+                        "manual",
+                        Some("Waiting for idle prompt…"),
+                    );
+                    version.fetch_add(1, Ordering::Relaxed);
+                    (202, "Accepted", serde_json::json!({
+                        "ok": true,
+                        "code": "queued",
+                        "peer_id": peer_id,
+                        "state": "watching",
+                        "message": "Waiting for an idle prompt to refresh automatically",
+                    }))
+                }
+                Ok(ScreenChanged)
+                    if started_manual_probe
+                        && usage::is_usage_probe_cancelled(ws, peer_id, manual_epoch) =>
+                {
+                    usage::clear_usage_probe_status(ws, peer_id);
+                    version.fetch_add(1, Ordering::Relaxed);
+                    (200, "OK", serde_json::json!({
+                        "ok": true, "code": "cancelled", "peer_id": peer_id, "cancelled": true,
+                    }))
+                }
+                Ok(RateLimited { retry_after_secs }) => {
+                    if started_manual_probe {
+                        usage::clear_usage_probe_status(ws, peer_id);
+                        version.fetch_add(1, Ordering::Relaxed);
+                    }
+                    (429, "Too Many Requests", serde_json::json!({
+                        "ok": false, "code": "refresh_rate_limited", "error": "Wait before another refresh attempt",
+                        "retry_after_secs": retry_after_secs,
+                    }))
+                }
                 other => {
+                    let is_already_running = matches!(other, Ok(AlreadyRunning));
+                    if started_manual_probe && !is_already_running {
+                        usage::clear_usage_probe_status(ws, peer_id);
+                        version.fetch_add(1, Ordering::Relaxed);
+                    }
                     let (status, reason, code, message) = match other {
                         Ok(UnknownPeer) => (404, "Not Found", "unknown_peer", "Unknown peer"),
                         Ok(Unsupported) => (422, "Unprocessable Entity", "unsupported_peer", "This peer does not support usage refresh"),

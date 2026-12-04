@@ -220,8 +220,9 @@
   .bref.ico:hover { background: var(--mute-bg); }
   .bref.ico:focus-visible { outline: 2px solid var(--accent); outline-offset: -5px; }
   .bref.ico .ic { width: 20px; height: 20px; }
-  .bref.ico[aria-busy="true"] { opacity: 1; color: var(--accent); }
+  .bref.ico[aria-busy="true"] { opacity: 1; color: var(--accent); cursor: pointer; }
   .bref.ico[aria-busy="true"] .ic { animation: bspin 0.9s linear infinite; }
+  .bref.ico[aria-busy="true"][data-state="watching"] .ic { animation: bspin 2.2s linear infinite; }
   @keyframes bspin { to { transform: rotate(360deg); } }
   @media (prefers-reduced-motion: reduce) {   /* no turning: a dashed ring says it is busy, and the card's line says "Refreshing…" */
     .bref.ico[aria-busy="true"] .ic { animation: none !important; opacity: 0.45; }
@@ -4418,9 +4419,20 @@ function accountDetail(a, col, p) {
   const canRefresh = !!(p && cap('budget.refresh'));
   const rfKey = p ? (a.is_active ? p.peer_id : `${p.peer_id}:${a.account_id}`) : '';
   const s = (canRefresh && rfKey && BUDGET_RF[rfKey]) || {};
+  const srvProbe = a.is_active && p && p.usage_probe && (p.usage_probe.state === 'watching' || p.usage_probe.state === 'probing') ? p.usage_probe : null;
+  const spinning = !!(s.busy || srvProbe);
+  const spinState = (s.busy || (srvProbe && srvProbe.state === 'probing')) ? 'probing' : (srvProbe ? 'watching' : '');
   const who = p ? esc(p.peer_id) : '', acctAttr = a.is_active ? '' : ` data-acct="${esc(a.account_id)}"`;
   const targetLabel = a.is_active ? who : `${who} standby ${esc(a.account_id)}`;
-  const icon = canRefresh ? `<button class="bref ico" data-act="budget-refresh" data-id="${who}"${acctAttr}${s.busy ? ' aria-disabled="true" aria-busy="true"' : ''} aria-label="${s.busy ? 'Refreshing' : 'Refresh'} ${targetLabel} usage" title="${s.busy ? 'Refreshing' : 'Refresh'} ${targetLabel} usage"><svg class="ic" aria-hidden="true"><use href="#i-refresh"/></svg></button>` : '';
+  const iconTitle = !spinning
+    ? `Refresh ${targetLabel} usage`
+    : !a.is_active
+      ? `Refreshing ${targetLabel} usage`
+      : spinState === 'watching'
+        ? `Waiting for ${who} idle prompt — tap to cancel`
+        : `Refreshing ${who} usage — tap to cancel`;
+  const iconAria = spinning && a.is_active ? `Cancel ${targetLabel} usage refresh` : `${spinning ? 'Refreshing' : 'Refresh'} ${targetLabel} usage`;
+  const icon = canRefresh ? `<button class="bref ico" data-act="budget-refresh" data-id="${who}"${acctAttr}${spinning ? ` aria-busy="true" data-state="${spinState}"${a.is_active ? '' : ' aria-disabled="true"'}` : ''} aria-label="${iconAria}" title="${iconTitle}"><svg class="ic" aria-hidden="true"><use href="#i-refresh"/></svg></button>` : '';
   if (!n.has && !a.last_checked_at && !a.is_active && !(n.paid && n.paid.was)) {
     const sbNote = !canRefresh ? '' : s.busy ? '<div class="bnote">Refreshing standby account…</div>'
       : s.note ? `<div class="bnote${s.bad ? ' bad' : ''}">${esc(s.note)}</div>` : '';
@@ -4430,7 +4442,13 @@ function accountDetail(a, col, p) {
   // that account's reading from that time or later, by the server's times only. Any other line stays until the next press.
   const seen = s.ok && s.account != null && ms(s.observed) != null && (p.accounts || []).some(x => x.account_id === s.account && ms(x.last_checked_at) != null && ms(x.last_checked_at) >= ms(s.observed));
   const said = s.ok && s.account != null && s.account !== a.account_id ? `Refreshed ${s.account}. New figures appear when the page updates.` : s.note;
-  const note = !canRefresh ? '' : s.busy ? `<div class="bnote">${a.is_active ? 'Refreshing…' : 'Probing standby account…'}</div>`
+  const autoTag = srvProbe && srvProbe.source === 'auto' ? ' (auto)' : '';
+  const liveNote = !a.is_active
+    ? 'Probing standby account…'
+    : spinState === 'watching'
+      ? `Waiting for idle prompt${autoTag}… · tap icon to cancel`
+      : `Refreshing usage${autoTag}… · tap icon to cancel`;
+  const note = !canRefresh ? '' : spinning ? `<div class="bnote">${liveNote}</div>`
     : s.note && !seen ? `<div class="bnote${s.bad ? ' bad' : ''}">${esc(said)}${s.signIn ? ` <button class="btn sm ghost" style="padding:0;min-height:0" data-act="settings" data-id="${who}" aria-label="Sign in, then refresh ${who} usage">Sign in</button>` : ''}</div>` : '';
   const oldMark = [n.weekly, n.five].some(w => w.state === 'old' || w.state === 'reset') ? '· old reading' : '';
   const read = n.has || a.last_checked_at
@@ -4480,6 +4498,8 @@ function budgetRefreshSaid(peer, r, d) { // what one answer means, in one short 
   const id = (v) => (typeof v === 'string' && /^[a-z0-9_]{1,40}$/.test(v) ? v : ''), code = id(d && d.code), reason = id(d && d.reason);
   if (r.ok && d && d.ok === true && code === 'refreshed') return { note: 'Refreshed. New figures appear when the page updates.', bad: false, ok: true,
     account: typeof d.account_id === 'string' ? d.account_id : null, observed: typeof d.observed_at === 'string' && ms(d.observed_at) != null ? d.observed_at : null };
+  if (r.ok && d && d.ok === true && code === 'queued') return { note: '', bad: false, ok: false, queued: true };
+  if (r.ok && d && d.ok === true && code === 'cancelled') return { note: 'Refresh cancelled.', bad: false, ok: false, cancelled: true };
   if (r.ok && d && d.ok === true && code === 'saved_screen_open') return { note: `The new reading was saved, but ${peer}’s usage screen may still be open. Only if ${peer} clearly isn’t working and that screen is still open, a person can press Escape there once.`, bad: true };
   if (r.ok) return { note: 'The answer could not be read, so the result is not known. It was not sent again.', bad: true };
   if (r.status === 401) return { note: 'Sign in to refresh.', bad: true, signIn: true };
@@ -4512,22 +4532,61 @@ function budgetRefreshSaid(peer, r, d) { // what one answer means, in one short 
   return { note: known || `Refresh did not finish (${reason || code || 'HTTP ' + r.status}). It was not sent again.`, bad: true };
 }
 function budgetDraw() { renderBudget(); if (PEER_OPEN && PEER_MODE === 'overview') renderPeer(); }
+function activeServerUsageProbe(peer) {
+  const p = (SNAP?.budget?.peers || []).find(x => x.peer_id === peer);
+  return p && p.usage_probe && (p.usage_probe.state === 'watching' || p.usage_probe.state === 'probing') ? p : null;
+}
+async function cancelBudgetRefresh(peer) {
+  const s = BUDGET_RF[peer] || (BUDGET_RF[peer] = {});
+  s.cancelling = true;
+  if (s.stop) { try { s.stop.abort(); } catch {} s.stop = null; }
+  const livePeer = activeServerUsageProbe(peer);
+  if (livePeer) livePeer.usage_probe = null;
+  Object.assign(s, { busy: false, note: 'Cancelling refresh…', bad: false, signIn: false, ok: false, account: null, observed: null });
+  budgetDraw();
+  const tok = tokenForRequests(), headers = { 'Content-Type': 'application/json', 'X-PeerSwarm-Session': '1' };
+  if (tok) headers['X-Operator-Token'] = tok;
+  let out = { note: 'Refresh cancelled.', bad: false, ok: false };
+  try {
+    const r = await fetch('/api/operator/budget-refresh', { method: 'POST', credentials: 'same-origin', headers, body: JSON.stringify({ peer_id: peer, action: 'cancel' }) });
+    let d = null; try { d = await r.json(); } catch {}
+    out = budgetRefreshSaid(peer, r, d);
+  } catch {
+    out = { note: 'Could not reach the server to cancel refresh.', bad: true, ok: false };
+  }
+  Object.assign(s, { busy: false, cancelling: false, stop: null }, out);
+  budgetDraw(); $('budgetStatus').textContent = `${peer}: ${s.note}`;
+  if (typeof refreshSnapshot === 'function') refreshSnapshot().catch(() => {});
+}
 async function budgetRefresh(peer, accountId = '') {
   const rfKey = accountId ? `${peer}:${accountId}` : peer;
   const s = BUDGET_RF[rfKey] || (BUDGET_RF[rfKey] = {});
-  if (s.busy) return;                                    // one request at a time for a tile; the next press starts afresh
+  if (!accountId && (s.busy || activeServerUsageProbe(peer))) {
+    return cancelBudgetRefresh(peer);
+  }
+  if (s.busy) return;                                    // standby accounts: one request at a time
   const stop = new AbortController(), tok = tokenForRequests(), headers = { 'Content-Type': 'application/json', 'X-PeerSwarm-Session': '1' };
   if (tok) headers['X-Operator-Token'] = tok;
   const payload = accountId ? { peer_id: peer, account_id: accountId } : { peer_id: peer };
   const limitMs = accountId ? Math.max(BUDGET_RF_LIMIT_MS, 45000) : BUDGET_RF_LIMIT_MS;
-  Object.assign(s, { busy: true, note: '', bad: false, signIn: false, ok: false, account: null, observed: null }); budgetDraw(); $('budgetStatus').textContent = '';
+  Object.assign(s, { busy: true, cancelling: false, stop, note: '', bad: false, signIn: false, ok: false, account: null, observed: null }); budgetDraw(); $('budgetStatus').textContent = '';
   const answer = fetch('/api/operator/budget-refresh', { method: 'POST', credentials: 'same-origin', signal: stop.signal, headers, body: JSON.stringify(payload) })
     .then(async (r) => { let d = null; try { d = await r.json(); } catch {} return budgetRefreshSaid(accountId ? `${peer}/${accountId}` : peer, r, d); });
   let timer = 0;
   const out = await Promise.race([answer, new Promise((done) => { timer = setTimeout(done, limitMs); })]).catch(() => null);
   clearTimeout(timer); stop.abort();                     // whatever is still out is given up: a late answer changes nothing
-  Object.assign(s, { busy: false }, out || { note: 'No answer came back, so the result is not known. It was not sent again.', bad: true });
+  if (s.cancelling) return;                              // operator cancelled this attempt; cancelBudgetRefresh owns the state
+  if (out && out.queued && !accountId) {
+    const p = (SNAP?.budget?.peers || []).find(x => x.peer_id === peer);
+    if (p) p.usage_probe = { state: 'watching', source: 'manual', since: new Date().toISOString(), detail: 'Waiting for idle prompt…' };
+    Object.assign(s, { busy: false, stop: null, note: '', bad: false, ok: false });
+    budgetDraw(); $('budgetStatus').textContent = `${peer}: Waiting for idle prompt to refresh.`;
+    if (typeof refreshSnapshot === 'function') refreshSnapshot().catch(() => {});
+    return;
+  }
+  Object.assign(s, { busy: false, stop: null }, out || { note: 'No answer came back, so the result is not known. It was not sent again.', bad: true });
   budgetDraw(); $('budgetStatus').textContent = `${accountId ? `${peer}/${accountId}` : peer}: ${s.note}`;
+  if (out && out.ok && typeof refreshSnapshot === 'function') refreshSnapshot().catch(() => {});
 }
 let BURST_PEER = '';
 const BUDGET_OV_BUSY = Object.create(null);
