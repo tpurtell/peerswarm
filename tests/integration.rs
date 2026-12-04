@@ -662,14 +662,21 @@ fn test_tui_screen_classifier_patterns() {
         tmux::classify_screen("agy", "Error: Eligibility check failed: UNAVAILABLE (code 503)\n").0,
         "rate_limited"
     );
-    // Ordinary mail/issue IDs, counts, and health summaries are not errors.
+    // Ordinary mail/issue IDs, counts, health summaries, and assistant prose
+    // discussing external HTTP 429/503 responses (e.g. Colab provisioning) are not errors.
     for screen in [
         "Acked #429 (#238 pin-bump-1-f4-gate-r2).\n❯ \n",
         "Added item #503; 429 tests passed.\n❯ \n",
         "agy [master] status=rate_limited inbox=2\n❯ \n",
         "Review found rate limited requests are handled by the client.\n❯ \n",
+        "• The Colab G4 retry returned HTTP 503 again before allocation. 0 CU was billed,\n› Ask Codex to do anything\n",
+        "• The Colab G4 retry returned\n  HTTP 503 again before allocation.\n› Ask Codex to do anything\n",
+        "• OpenRouter returned 429 Too Many Requests during OCR.\n❯ \n",
+        "• Overloaded kernels fall back cleanly; at capacity the cache evicts old blocks.\n❯ \n",
+        "• Rate limited retries back off exponentially.\n❯ \n",
     ] {
-        let (status, diagnostic) = tmux::classify_screen("agy", screen);
+        let cli = if screen.contains("Ask Codex") { "codex" } else { "agy" };
+        let (status, diagnostic) = tmux::classify_screen(cli, screen);
         assert_eq!(status, "idle", "{screen:?}: {diagnostic:?}");
     }
     for screen in [
@@ -681,6 +688,7 @@ fn test_tui_screen_classifier_patterns() {
         "You've hit your rate limit. Please retry later.\n",
         r#"API Error: {"code":429,"message":"retry later"}"#,
         "⚠ The model is at capacity\n",
+        "■ stream disconnected before completion: unexpected status 429 Too Many Requests\n",
     ] {
         let (status, diagnostic) = tmux::classify_screen("agy", screen);
         assert_eq!(status, "rate_limited", "{screen:?}: {diagnostic:?}");

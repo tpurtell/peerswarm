@@ -5990,10 +5990,30 @@ fn classify_screen_inner(cli: &str, raw_screen: &str, detect_limits: bool) -> (&
 
     static RATE_RE: OnceLock<Regex> = OnceLock::new();
     let rate_re = RATE_RE.get_or_init(|| {
-        // A bare number can be a mail/item ID or a test count, not an HTTP
-        // status (e.g. agy displayed "Acked #429"). A health table's
-        // rate_limited enum is likewise not an upstream provider error.
-        Regex::new(r"(?im)\b(?:http(?:/\d(?:\.\d)?)?|(?:status|response|error)(?:[ \t]+code)?|code)\x22?[ \t]*[:=]?[ \t]*(?:429|503)\b|\b(?:429[ \t]+too many requests|503[ \t]+service unavailable)\b|eligibility check failed:[ \t]*UNAVAILABLE|^[ \t•●■✕✖⚠⎿!]*(?:(?:api[ \t]+)?error:[ \t]*|warning:[ \t]*|you(?:'ve been| are| hit your)[ \t]+|the model is[ \t]+|model is[ \t]+)?(?:rate[ -]*limit(?:ed|[ \t]+exceeded|[ \t]+reached|[ \t]+error)|(?:you(?:'ve)?[ \t]+)?hit your rate limit|at capacity|overloaded|too many requests)\b").unwrap()
+        // Require a line-start provider error envelope (matching QUOTA_CODE_RE / QUOTA_RE)
+        // so ordinary assistant prose mentioning external services (e.g. "The Colab G4 retry
+        // returned HTTP 503 again before allocation.") never false-positives as `rate_limited`.
+        Regex::new(concat!(
+            r"(?im)^(?:",
+            // Explicit API/Error/Warning/Stream envelope (may follow bullet or diagnostic glyph)
+            r"[ \t│┃|•●■✕✖✗✘⚠⎿!]*(?:(?:(?:api|stream|request)[ \t]+)?error(?:[ \t]*\(\d{3}\))?|warning|stream[ \t]+disconnected[^\n:]{0,40}):[ \t]*(?:",
+            r"(?:unexpected[ \t]+status[ \t]+)?(?:http(?:/\d(?:\.\d)?)?[ \t]+)?(?:429|503)\b|",
+            r"\{[^\n]{0,80}\x22(?:code|status|status_?code)\x22[ \t]*:[ \t]*\x22?(?:429|503)\b|",
+            r"eligibility[ \t]+check[ \t]+failed:[ \t]*UNAVAILABLE\b|",
+            r"(?:you(?:'ve[ \t]+been|[ \t]+are|[ \t]+hit[ \t]+your)[ \t]+|the[ \t]+model[ \t]+is[ \t]+|model[ \t]+is[ \t]+)?",
+            r"(?:rate[ -]*limit(?:ed|[ \t]+exceeded|[ \t]+reached|[ \t]+error)|(?:you(?:'ve)?[ \t]+)?hit[ \t]+your[ \t]+rate[ \t]+limit|at[ \t]+capacity|overloaded|too[ \t]+many[ \t]+requests)\b",
+            r")",
+            r"|",
+            // Bare line-start provider diagnostic (excludes assistant bullets `•`/`●` and wrapped prose)
+            r"[ \t│┃|■✕✖✗✘⚠⎿!]*(?:",
+            r"(?:unexpected[ \t]+status[ \t]+)?(?:http(?:/\d(?:\.\d)?)?[ \t]+)?(?:429[ \t]+too[ \t]+many[ \t]+requests|503[ \t]+service[ \t]+unavailable)\b|",
+            r"(?:unexpected[ \t]+status[ \t]+|http(?:/\d(?:\.\d)?)?[ \t]+)(?:429|503)(?:[ \t]*[:(]|[ \t]*$)|",
+            r"eligibility[ \t]+check[ \t]+failed:[ \t]*UNAVAILABLE\b|",
+            r"(?:you(?:'ve[ \t]+been|[ \t]+are|[ \t]+hit[ \t]+your)[ \t]+|the[ \t]+model[ \t]+is[ \t]+|model[ \t]+is[ \t]+)?",
+            r"(?:rate[ -]*limit(?:ed(?:[ \t]*[.!:,]|[ \t]*$)|[ \t]+(?:exceeded|reached|error)\b)|(?:you(?:'ve)?[ \t]+)?hit[ \t]+your[ \t]+rate[ \t]+limit\b|at[ \t]+capacity\b|overloaded(?:[ \t]*[.!:,]|[ \t]*$)|too[ \t]+many[ \t]+requests\b)",
+            r")",
+            r")"
+        )).unwrap()
     });
     if let Some(m) = rate_re.find(&tail) {
         let ev = matched_line_for_offset(&tail, m.start());
