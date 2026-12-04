@@ -525,7 +525,7 @@ assert.ok(linkHtml.includes('★ v8'));
   assert.equal(JSON.parse(a.context.localStorage.getItem('ps_ui')).itemKind, 'bug');
   // An empty group is one short line with its name and 0: no "None", nothing to open.
   assert.ok(board.innerHTML.includes('<section class="card grp none"><div class="grp-h">') && />In progress<\/span><span class="ct">0</.test(board.innerHTML) && !board.innerHTML.includes('None'));
-  assert.equal((board.innerHTML.match(/<section class="card grp /g) || []).length, 4, 'every group is still there, in order');
+  assert.equal((board.innerHTML.match(/<section class="card grp /g) || []).length, 5, 'every group is still there, in order');
   tap('8');
   assert.equal(shown(), '2', 'and it filters again in a milestone that has that kind');
   tap('9');
@@ -635,6 +635,26 @@ assert.ok(linkHtml.includes('★ v8'));
   assert.equal(a.saved(), savedBeforeMore, 'Show more and choosing a view save nothing, under any key');
   // What the page does save for the board (the tab, open groups, kind and order) holds neither the view nor the rows shown.
   for (const [k, v] of JSON.parse(a.saved())) assert.ok(!/MS_VIEW|BOARD_SHOWN|8:status:open|"(80|95|120)"|:(80|95|120)\b/.test(k + ' ' + v), 'nothing saved under ' + k);
+}
+
+// In-review and blocked rows have distinct counts, collapse keys and deep links.
+{
+  const milestone = { id: 8, title: 'v8', status: 'open', is_active: true };
+  const item = (id, status) => ({ id, status, milestone_id: 8, title: `Item ${id}`, kind: 'task', priority: 'p1', updated_at: '2026-12-01T10:00:00Z' });
+  const a = createHarness(makeSnapshot([milestone], [item(21, 'review'), item(22, 'blocked'), item(23, 'blocked')]));
+  await new Promise(r => setImmediate(r)); await new Promise(r => setImmediate(r));
+  const board = a.el('kanbanBoard');
+  const section = (key) => board.innerHTML.match(new RegExp(`data-xk="grp:status:${key}"[\\s\\S]*?</section>`))[0];
+  assert.match(section('review'), />In review<\/span><span class="ct">1</);
+  assert.match(section('blocked'), />Blocked<\/span><span class="ct">2</);
+  assert.ok(section('review').includes('id="item-21"') && !section('review').includes('id="item-22"'));
+  assert.ok(section('blocked').includes('id="item-22"') && section('blocked').includes('id="item-23"') && !section('blocked').includes('id="item-21"'));
+  vm.runInContext("X.delete('grp:status:review'); X.delete('grp:status:blocked')", a.context);
+  a.context.showItem(22);
+  assert.equal(vm.runInContext("X.has('grp:status:blocked')", a.context), true);
+  assert.equal(vm.runInContext("X.has('grp:status:review')", a.context), false);
+  a.context.showItem(21);
+  assert.equal(vm.runInContext("X.has('grp:status:review')", a.context), true);
 }
 
 console.log('Dashboard milestones regression checks passed');

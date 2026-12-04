@@ -1847,7 +1847,7 @@ function tag(text, cls = '') { return `<span class="tag ${esc(cls)}">${esc(text)
 const CHEV = '<span class="xp-chev"><svg class="ic"><use href="#i-chev"/></svg></span>';
 
 // Expandable row. Open state lives in X so a live re-render keeps what you opened.
-const X = new Set(LS.get('ps_open', ['grp:status:in_progress', 'grp:status:review']));
+const X = new Set(LS.get('ps_open', ['grp:status:in_progress', 'grp:status:review', 'grp:status:blocked']));
 function xp(key, head, body, cls = '', needFull = '') { // needFull: "kind:id" of a row whose text the slim stream cut
   const open = X.has(key);
   return `<div class="xp ${cls}${open ? ' open' : ''}" data-xk="${esc(key)}"${needFull ? ` data-full="${esc(needFull)}"` : ''}><div class="xp-h" role="button" tabindex="0" aria-expanded="${open}" data-act="xp">${head}${CHEV}</div><div class="xp-b">${body}</div></div>`;
@@ -3615,7 +3615,8 @@ function renderWork() {
         { key: 'none', title: 'Unassigned', items: live.filter(i => !i.owner_peer) }];
     } else {
       groups = [{ key: 'in_progress', title: 'In progress', items: list.filter(i => i.status === 'in_progress') },
-        { key: 'review', title: 'Review / blocked', items: list.filter(i => i.status === 'review' || i.status === 'blocked') },
+        { key: 'review', title: 'In review', items: list.filter(i => i.status === 'review') },
+        { key: 'blocked', title: 'Blocked', items: list.filter(i => i.status === 'blocked') },
         { key: 'open', title: 'Open', items: list.filter(i => i.status === 'open') },
         { key: 'done', title: 'Done', items: list.filter(i => i.status === 'done' || i.status === 'cancelled') }];
     }
@@ -8266,7 +8267,7 @@ function showItem(id) {
   UI.itemKind = 'all'; UI.itemGroup = 'status';
   const mss = SNAP.milestones || [], view = msView(), key = msKeyOf(it, mss);
   if (view !== 'all' && view !== key) { MS_VIEW = key; toast(key === 'none' ? `Item #${it.id} has no milestone. The board now shows items with no milestone.` : `Item #${it.id} is in ${msName(key, mss)}. The board now shows ${msName(key, mss)}.`, { ms: 6000 }); }   // the board shows one milestone: go to the item's, and say so
-  const g = it.status === 'in_progress' ? 'in_progress' : (it.status === 'review' || it.status === 'blocked') ? 'review' : it.status === 'open' ? 'open' : 'done';
+  const g = ['in_progress', 'review', 'blocked', 'open'].includes(it.status) ? it.status : 'done';
   X.add('grp:status:' + g); X.add('item:' + it.id); persistOpen();
   PIN.item = it.id;
   setTab('work', 'board');
