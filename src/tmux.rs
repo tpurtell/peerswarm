@@ -5069,11 +5069,23 @@ pub(crate) fn close_agy_usage_screen_with_guard(
 pub(crate) fn send_escape_to_usage_screen(cli: &str, pane: &PaneProcess) -> Result<bool> {
     // Fixed text inside a tmux format: no commas, braces or "#". Claude's empty
     // prompt is "❯" and a non-breaking space, which tmux does not trim.
-    let (heading, prompt) = match cli {
-        "claude" => ("Settings.*Status.*Usage", "^ *❯[^[:alnum:]]*(Try \".*)?$"),
+    // Codex v0.174.0+ opens `/status` as an interactive tabbed modal (`>_ Session status` ...
+    // `←/→ tabs ... esc close`) while historical `› <user turn>` lines can remain above it in
+    // scrollback; refuse Escape if its empty/placeholder prompt or an active work footer is visible.
+    let conds: Vec<String> = match cli {
+        "claude" => vec![
+            "#{C/r:Settings.*Status.*Usage}".into(),
+            "#{==:#{C/r:^ *❯[^[:alnum:]]*(Try \".*)?$},0}".into(),
+        ],
+        "codex" => vec![
+            "#{C/r:^ *>_ Session status}".into(),
+            "#{C/r:tabs .*esc close$}".into(),
+            "#{==:#{C/r:^ *›[ \u{a0}]*(Ask Codex to do anything)?[ \u{a0}]*$},0}".into(),
+            "#{==:#{C/ri:esc to interrupt[)]$|← for agents .*esc to interrupt},0}".into(),
+        ],
         _ => bail!("{cli} has no usage screen to close"),
     };
-    Ok(send_escape_if(pane, &[format!("#{{C/r:{heading}}}"), format!("#{{==:#{{C/r:{prompt}}},0}}")], "display-message -p refused")? == "sent")
+    Ok(send_escape_if(pane, &conds, "display-message -p refused")? == "sent")
 }
 
 /// One tmux command checks the pane, its resolved session/window/ownership tags (#145 R4 I4/I7),

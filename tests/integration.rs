@@ -15012,7 +15012,11 @@ while True:
                     shown = read("usage")
                     if mode == "approval": state, shown = "approval", read("other")
                 elif typed == "/status":
-                    shown = read("usage") + read("idle")
+                    if mode == "codex_modal":
+                        state, changed = "usage", now
+                        shown = read("usage")
+                    else:
+                        shown = read("usage") + read("idle")
                 typed = ""
             else:
                 typed += chr(b)
@@ -15175,6 +15179,95 @@ fn agy_task_screen() -> String {
 #[test]
 fn test_usage_check_reads_agy_with_its_task_footer() {
     check_reads_while_helpers_run(vec![("agy idle, timer row, task count and credits", "agy", false, agy_task_screen())]);
+}
+
+/// Codex v0.174.0+ turns `/status` into an interactive tabbed modal (`>_ Session status` ... `esc close`)
+/// that freezes Codex until closed with Escape. Verify both automatic probe and manual refresh read the
+/// modal (including wrapped `(resets ...)`), press exactly one Escape, and return cleanly to idle.
+#[test]
+fn test_usage_check_reads_and_closes_codex_session_status_modal() {
+    let idle = concat!(
+        "› Subagent(s) completed while idle: qwen4_reference_cpu.\n\n",
+        "• Completed `/root/qwen4_design_cpu`\n\n",
+        "› Ask Codex to do anything\n",
+        "  GPT-6.2-Sol high · ~/example/project/peers/codex/main ·\n",
+        "  Context 39% left · weekly 89% left · 1.23M used · 0.45M out · Main [default]\n",
+        "  ← for agents · ? for shortcuts                       ⚠ 1 warning · f2 to view\n",
+    );
+    let modal = concat!(
+        "› Subagent(s) completed while idle: qwen4_reference_cpu.\n\n",
+        "• Completed `/root/qwen4_design_cpu`\n\n",
+        "  >_ Session status                                                   v0.174.0\n\n",
+        "   Overview   Configuration   Session\n\n",
+        "  Model:               GPT-6.2-Sol (reasoning high, summaries auto)\n",
+        "  Context window:      [████████░░░░░░░░░░░░] 39% left (296K used / 475K)\n",
+        "  Weekly limit:        [██████████████████░░] 88% left\n",
+        "                       (resets 4:00 PM on 10 Dec)\n",
+        "  Credits:             56777 credits\n\n",
+        "  ←/→ tabs · ↑/↓/j/k select · c copy all · u usage settings · esc close\n",
+    );
+    let want_keys: String = b"/status\r\x1b".iter().map(|b| format!("{b:02x}")).collect();
+    for refresh in [false, true] {
+        let peer = FakeUsagePeer::start_sized(
+            "codex",
+            FAKE_USAGE_CLI,
+            (80, 50),
+            &[("idle", idle), ("usage", modal), ("mode", "codex_modal"), ("other", "")],
+        );
+        let (read, outcome) = peer.check(refresh);
+        assert!(read, "codex v0.174.0 modal refresh={refresh}: {outcome}");
+        assert_eq!(peer.keys(), want_keys, "codex v0.174.0 modal must send /status + Enter + one Escape (refresh={refresh})");
+        assert_eq!(peer.log("outside.log"), "", "no Escape outside modal (refresh={refresh})");
+        let acc = peerswarm::accounts::list_accounts(&peer.conn, Some("codex"))
+            .unwrap()
+            .into_iter()
+            .find(|a| a.is_active)
+            .unwrap();
+        assert_eq!(acc.weekly_remaining_pct, Some(88.0), "refresh={refresh}");
+        assert_eq!(acc.credits_balance, Some(56777.0), "refresh={refresh}");
+        assert!(acc.weekly_resets_at.is_some(), "wrapped reset time saved (refresh={refresh})");
+        let not_restored: i64 = peer.conn
+            .query_row("SELECT COUNT(*) FROM events WHERE kind='usage.screen_not_restored'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(not_restored, 0, "idle prompt must be restored cleanly (refresh={refresh})");
+    }
+}
+
+/// If Codex v0.174.0+ opens `>_ Session status` with a stale-limits warning (unparseable reading),
+/// PeerSwarm must still close the modal with one Escape instead of leaving Codex trapped.
+#[test]
+fn test_usage_check_closes_codex_session_status_modal_when_limits_stale() {
+    let idle = concat!(
+        "  Done.\n\n",
+        "› Ask Codex to do anything\n",
+        "  GPT-6.2-Sol high · ~/example/project/peers/codex/main ·\n",
+        "  Context 39% left · weekly 89% left · 1.23M used · 0.45M out · Main [default]\n",
+        "  ← for agents · ? for shortcuts                       ⚠ 1 warning · f2 to view\n",
+    );
+    let stale_modal = concat!(
+        "  >_ Session status                                                   v0.174.0\n\n",
+        "   Overview   Configuration   Session\n\n",
+        "  Model:               GPT-6.2-Sol (reasoning high, summaries auto)\n",
+        "  Weekly limit:        [██████████████████░░] 88% left\n",
+        "  Warning: limits may be stale - start new turn to refresh.\n\n",
+        "  ←/→ tabs · ↑/↓/j/k select · c copy all · u usage settings · esc close\n",
+    );
+    let want_keys: String = b"/status\r\x1b".iter().map(|b| format!("{b:02x}")).collect();
+    let peer = FakeUsagePeer::start_sized(
+        "codex",
+        FAKE_USAGE_CLI,
+        (80, 50),
+        &[("idle", idle), ("usage", stale_modal), ("mode", "codex_modal"), ("other", "")],
+    );
+    let (read, outcome) = peer.check(false);
+    assert!(!read, "stale limits must not be saved: {outcome}");
+    assert_eq!(peer.keys(), want_keys, "stale modal must still be closed with one Escape");
+    assert_eq!(peer.saved_weekly(), Some(89.0), "stale 88% modal must not overwrite idle status bar 89%");
+    assert_eq!(peer.log("outside.log"), "", "no Escape outside modal");
+    let not_restored: i64 = peer.conn
+        .query_row("SELECT COUNT(*) FROM events WHERE kind='usage.screen_not_restored'", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(not_restored, 0, "idle prompt must be restored after closing stale modal");
 }
 
 /// The same footer never makes an unsafe agy screen safe: no reading, and not one byte typed.

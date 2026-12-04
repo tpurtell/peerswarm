@@ -1003,7 +1003,7 @@ pub fn parse_codex_usage(raw: &str, now: DateTime<Utc>) -> Option<ParsedUsage> {
 
     static WEEKLY_RE: OnceLock<Regex> = OnceLock::new();
     let weekly_re = WEEKLY_RE.get_or_init(|| {
-        Regex::new(r"(?i)Weekly\s+limit:[^\n]*?(\d+(?:\.\d+)?)\s*%\s*(left|remaining|used)(?:[^\n]*?\(resets\s+([^)]+)\))?").unwrap()
+        Regex::new(r"(?i)Weekly\s+limit:[^\n]*?(\d+(?:\.\d+)?)\s*%\s*(left|remaining|used)(?:(?:[^\n]*?|[ \t]*\r?\n[ \t]*)\(resets\s+([^)]+)\))?").unwrap()
     });
     if let Some(c) = weekly_re.captures(&text) {
         let v = c[1].parse::<f64>().ok()?;
@@ -1020,7 +1020,7 @@ pub fn parse_codex_usage(raw: &str, now: DateTime<Utc>) -> Option<ParsedUsage> {
 
     static FIVEH_RE: OnceLock<Regex> = OnceLock::new();
     let fiveh_re = FIVEH_RE.get_or_init(|| {
-        Regex::new(r"(?i)(?:5h|5-hour|five[- ]hour|session)\s+limit:[^\n]*?(\d+(?:\.\d+)?)\s*%\s*(left|remaining|used)(?:[^\n]*?\(resets\s+([^)]+)\))?").unwrap()
+        Regex::new(r"(?i)(?:5h|5-hour|five[- ]hour|session)\s+limit:[^\n]*?(\d+(?:\.\d+)?)\s*%\s*(left|remaining|used)(?:(?:[^\n]*?|[ \t]*\r?\n[ \t]*)\(resets\s+([^)]+)\))?").unwrap()
     });
     if let Some(c) = fiveh_re.captures(&text) {
         if let Ok(v) = c[1].parse::<f64>() {
@@ -1861,8 +1861,17 @@ fn new_usage_reading(cli: &str, before: &str, current: &str, now: DateTime<Utc>)
         "claude" if usage_overlay("claude", current) && !usage_overlay("claude", before) =>
             parse_claude_usage(current, now).map(|r| ParsedUsage { paid: claude_spending(current, now), ..r }),
         "codex" => {
-            // /status appears as a transcript block. Never reparse an old
-            // block still visible while the new command is loading.
+            if let Some(modal) = codex_session_status_modal(current) {
+                if codex_session_status_modal(before).is_some() {
+                    return None;
+                }
+                if modal.split_whitespace().collect::<Vec<_>>().join(" ").contains("limits may be stale") {
+                    return None;
+                }
+                return parse_codex_usage(&modal, now).filter(|p| p.source == "usage_cmd");
+            }
+            // Legacy inline /status card (< v0.174.0): appears as a transcript block.
+            // Never reparse an old block still visible while the new command is loading.
             let old = codex_status_blocks(before);
             let new = codex_status_blocks(current);
             // On a 24-row screen the card pushes its command line off the top,
@@ -1878,7 +1887,51 @@ fn new_usage_reading(cli: &str, before: &str, current: &str, now: DateTime<Utc>)
     }
 }
 
+/// Codex v0.174.0+ interactive `/status` modal (`>_ Session status` ... `←/→ tabs ... esc close`).
+/// Historical `› <user turn>` lines can remain visible above the modal in scrollback, so only rows
+/// below the modal heading are checked for a restored prompt, spinner, or active work footer.
+pub(crate) fn codex_session_status_modal(screen: &str) -> Option<String> {
+    let text = tmux::strip_ansi(screen);
+    if tmux::screen_has_approval_modal(&text) || tmux::feedback_question_shown(&text) {
+        return None;
+    }
+    let lines: Vec<&str> = text.lines().map(str::trim_end).collect();
+    let is_heading = |l: &str| {
+        let t = l.trim_start();
+        t.strip_prefix(">_ Session status")
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with(char::is_whitespace))
+    };
+    let top = lines.iter().rposition(|l| is_heading(l))?;
+    let is_keys = |l: &str| {
+        let lower = l.trim().to_ascii_lowercase();
+        lower.contains("tabs") && lower.ends_with("esc close")
+    };
+    let end = top + 1 + lines[top + 1..].iter().rposition(|l| is_keys(l))?;
+    if !lines[top + 1..end].iter().any(|l| l.contains("Overview") && l.contains("Session")) {
+        return None;
+    }
+    if lines[top + 1..].iter().any(|l| {
+        let trimmed = l.trim_start();
+        tmux::cli_prompt_line("codex", l)
+            || trimmed.starts_with('✶')
+            || starts_with_spinner(l)
+            || l.to_ascii_lowercase().contains("esc to interrupt")
+    }) {
+        return None;
+    }
+    let trailing: Vec<&str> = lines[end + 1..].iter().copied().filter(|l| !l.trim().is_empty()).collect();
+    if trailing.len() > 2
+        || trailing.iter().any(|l| l.trim_start().to_ascii_lowercase().starts_with("gpt-"))
+    {
+        return None;
+    }
+    Some(lines[top..=end].join("\n"))
+}
+
 pub(crate) fn usage_overlay(cli: &str, screen: &str) -> bool {
+    if cli == "codex" {
+        return codex_session_status_modal(screen).is_some();
+    }
     // Refuse stale panel text above a new prompt/draft or an approval modal.
     if screen.lines().rev().filter(|l| !l.trim().is_empty()).take(12)
         .any(|l| {
@@ -2070,7 +2123,9 @@ fn read_and_close_usage(cli: &str, pane: &PaneProcess, before: &str, must_be_idl
     let typed = std::time::Instant::now(); // Enter has been pressed
     let deadline = typed + Duration::from_secs(7);
     let step = Duration::from_millis(600);
-    let mut last = None; // codex: two looks in a row must give the same reading, by the same rule
+    let mut last = None; // codex inline card: two looks in a row must give the same reading, by the same rule
+    let mut last_codex_modal: Option<String> = None; // codex v0.174.0+ modal: two consecutive looks must match
+    let mut codex_modal_opened = false;
     while std::time::Instant::now() < deadline {
         thread::sleep(step);
         let settled = cli == "codex" && typed.elapsed() >= CODEX_SETTLED;
@@ -2091,6 +2146,43 @@ fn read_and_close_usage(cli: &str, pane: &PaneProcess, before: &str, must_be_idl
         if tmux::screen_has_approval_modal(&current) { return Ok(UsageCommand::ScreenChanged); }
         let proven = new_usage_reading(cli, before, &current, captured_at);
         if cli == "codex" {
+            if let Some(modal) = codex_session_status_modal(&current).filter(|_| codex_session_status_modal(before).is_none()) {
+                codex_modal_opened = true;
+                last = None;
+                let Some(reading) = proven else {
+                    last_codex_modal = None;
+                    continue;
+                };
+                if last_codex_modal.as_deref() != Some(modal.as_str()) {
+                    last_codex_modal = Some(modal);
+                    continue;
+                }
+                let Ok(confirm) = tmux::capture_pane_for_pane(pane, 0) else {
+                    return Ok(UsageCommand::ScreenChanged);
+                };
+                let Some(confirm_modal) = codex_session_status_modal(&confirm) else {
+                    return Ok(UsageCommand::ScreenChanged);
+                };
+                if confirm_modal != modal {
+                    last_codex_modal = Some(confirm_modal);
+                    continue;
+                }
+                if !tmux::send_escape_to_usage_screen("codex", pane)? {
+                    return Ok(UsageCommand::ScreenChanged);
+                }
+                for _ in 0..10 {
+                    thread::sleep(Duration::from_millis(200));
+                    match tmux::capture_pane_for_pane(pane, 0) {
+                        Ok(screen) if tmux::usage_read_screen("codex", &screen).is_some() => {
+                            return Ok(UsageCommand::Reading(reading));
+                        }
+                        Ok(_) => {}
+                        Err(_) => return Ok(UsageCommand::ScreenChanged),
+                    }
+                }
+                return Ok(if must_be_idle { UsageCommand::ScreenChanged } else { UsageCommand::Reading(reading) });
+            }
+            last_codex_modal = None;
             let look = proven.map(|r| (true, r))
                 .or_else(|| if same_process { settled_codex_reading(before, &current, captured_at).map(|r| (false, r)) } else { None });
             match look {
@@ -2124,6 +2216,26 @@ fn read_and_close_usage(cli: &str, pane: &PaneProcess, before: &str, must_be_idl
             }
         }
         return Ok(if must_be_idle { UsageCommand::ScreenChanged } else { UsageCommand::Reading(reading) });
+    }
+    // If Codex v0.174.0+ opened the Session status modal without yielding a parseable reading
+    // (e.g. "limits may be stale" or missing limits section), still close the modal with at most
+    // one guarded Escape so Codex is never left frozen behind the overlay.
+    if cli == "codex" && codex_modal_opened {
+        if let Ok(screen) = tmux::capture_pane_for_pane(pane, 0) {
+            if codex_session_status_modal(&screen).is_some()
+                && !tmux::screen_has_approval_modal(&screen)
+                && matches!(tmux::send_escape_to_usage_screen("codex", pane), Ok(true))
+            {
+                for _ in 0..10 {
+                    thread::sleep(Duration::from_millis(200));
+                    if tmux::capture_pane_for_pane(pane, 0)
+                        .is_ok_and(|s| tmux::usage_read_screen("codex", &s).is_some())
+                    {
+                        break;
+                    }
+                }
+            }
+        }
     }
     Ok(UsageCommand::NoReading)
 }
@@ -2368,7 +2480,9 @@ pub(crate) fn probe_peer_usage_locked(
                 if let Some(attempt) = &agy_attempt { undo_attempt_time(conn, attempt)?; }
                 return Ok(None);
             };
-            if peer_cfg.cli == "agy" && tmux::agy_usage_screen_may_be_open(&before) {
+            if (peer_cfg.cli == "agy" && tmux::agy_usage_screen_may_be_open(&before))
+                || usage_overlay(&peer_cfg.cli, &before)
+            {
                 if let Some(attempt) = &agy_attempt { undo_attempt_time(conn, attempt)?; }
                 return Ok(None);
             }
@@ -2707,16 +2821,16 @@ pub fn peer_usage_probe_due(ws: &Workspace, conn: &Connection, peer_id: &str, no
     let Ok(account_id) = crate::accounts::active_account_id(conn, peer_id) else {
         return false;
     };
-    let acc: Option<(Option<f64>, Option<f64>)> = conn
+    let acc: Option<(Option<f64>, Option<f64>, Option<String>, Option<String>)> = conn
         .query_row(
-            "SELECT weekly_remaining_pct, five_hour_remaining_pct FROM accounts WHERE peer_id = ?1 AND account_id = ?2",
+            "SELECT weekly_remaining_pct, five_hour_remaining_pct, last_checked_at, source FROM accounts WHERE peer_id = ?1 AND account_id = ?2",
             params![peer_id, account_id],
-            |r| Ok((r.get(0)?, r.get(1)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
         )
         .optional()
         .ok()
         .flatten();
-    let Some((weekly_val, five_hour_val)) = acc else {
+    let Some((weekly_val, five_hour_val, last_checked_at, source)) = acc else {
         return true;
     };
     let latest_observed = [
@@ -2726,12 +2840,28 @@ pub fn peer_usage_probe_due(ws: &Workspace, conn: &Connection, peer_id: &str, no
     .into_iter()
     .flatten()
     .max();
-    let Some(observed_at) = latest_observed else {
-        // No dated observation yet (e.g. "age not known"): due immediately on first idle prompt.
-        return true;
-    };
     let interval = usage_probe_interval_secs(ws) as i64;
-    (now - observed_at).num_seconds() >= interval
+    if let Some(observed_at) = latest_observed {
+        return (now - observed_at).num_seconds() >= interval;
+    }
+    // Codex's `/status` and `jsonl` rate-limit sources intentionally do not record a screen
+    // `observed_at` timestamp (see `parse_codex_usage`). Fall back to `last_checked_at` for real
+    // Codex telemetry sources so a fresh `jsonl` update or successful `/status` probe does not
+    // immediately re-trigger `/status` on every collector tick.
+    if peer_cfg.cli == "codex"
+        && (weekly_val.is_some() || five_hour_val.is_some())
+        && matches!(source.as_deref(), Some("usage_cmd" | "jsonl" | "status_bar"))
+    {
+        if let Some(checked_at) = last_checked_at
+            .as_deref()
+            .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+            .map(|dt| dt.with_timezone(&Utc))
+        {
+            return (now - checked_at).num_seconds() >= interval;
+        }
+    }
+    // No dated observation yet (e.g. "age not known"): due immediately on first idle prompt.
+    true
 }
 
 /// Fast read-only readiness check (zero keystrokes, zero sleeps) used by the transition-driven
@@ -10347,6 +10477,17 @@ mod tests {
         scratch.preflight_start_scratch_server("escape-sentinel").unwrap();
         let tmp = tempfile::tempdir().unwrap();
         let claude = "❯ /usage\n   Settings  Status   Config   Usage   Stats\n   38% used\n   Esc to cancel\n";
+        let codex_modal = concat!(
+            "› Subagent(s) completed while idle: qwen4_reference_cpu.\n\n",
+            "  >_ Session status                                                   v0.174.0\n\n",
+            "   Overview   Configuration   Session\n\n",
+            "  Model:               GPT-6.2-Sol (reasoning high, summaries auto)\n",
+            "  Weekly limit:        [██████████████████░░] 88% left\n",
+            "                       (resets 4:00 PM on 10 Dec)\n",
+            "  Credits:             56777 credits\n\n",
+            "  ←/→ tabs · ↑/↓/j/k select · c copy all · u usage settings · esc close\n",
+        );
+        let codex_legacy = "› /status\n  >_ OpenAI Codex (v0.172.0)\n  Weekly limit: [████████░░] 88% left\n";
         let cases = [
             ("claude open, below an old message", "claude", claude.to_string(), false, true),
             ("claude closed: its real empty prompt (e2 9d af c2 a0) is back", "claude", format!("{claude}❯\u{a0}\n"), false, false),
@@ -10354,6 +10495,13 @@ mod tests {
             ("claude closed: a suggestion is in its prompt", "claude", format!("{claude}❯\u{a0}Try \"write a test\"\n"), false, false),
             ("claude, another screen", "claude", "  Pick a theme\n".to_string(), false, false),
             ("claude open, in copy mode", "claude", claude.to_string(), true, false),
+            ("codex v0.174.0 modal open, below an old › user turn", "codex", codex_modal.to_string(), false, true),
+            ("codex closed: placeholder prompt is back", "codex", format!("{codex_modal}› Ask Codex to do anything\n"), false, false),
+            ("codex closed: plain empty prompt is back", "codex", format!("{codex_modal}› \n"), false, false),
+            ("codex working: footer shows esc to interrupt", "codex", format!("{codex_modal}  ← for agents · esc to interrupt\n"), false, false),
+            ("codex working: spinner shows esc to interrupt)", "codex", format!("{codex_modal}• Working (12s • esc to interrupt)\n"), false, false),
+            ("codex legacy inline /status card (no modal)", "codex", codex_legacy.to_string(), false, false),
+            ("codex modal open, in copy mode", "codex", codex_modal.to_string(), true, false),
         ];
         for (i, (why, cli, screen, copy_mode, want)) in cases.into_iter().enumerate() {
             let (screen_file, keys) = (tmp.path().join(format!("screen{i}")), tmp.path().join(format!("keys{i}")));
@@ -11547,9 +11695,68 @@ esc to cancel           Gemini 4 Neon · high · 1 subagent(s) · AI Credits: 12
     }
 
     #[test]
+    fn codex_v174_session_status_modal_parses_wrapped_reset_and_guards_overlay() {
+        let now = Utc.with_ymd_and_hms(2026, 12, 4, 5, 45, 0).unwrap();
+        let before = concat!(
+            "› Subagent(s) completed while idle: qwen4_reference_cpu.\n\n",
+            "• Completed `/root/qwen4_design_cpu`\n\n",
+            "› Ask Codex to do anything\n",
+            "  GPT-6.2-Sol high · ~/example · Context 39% left · weekly 88% left\n",
+        );
+        let modal = concat!(
+            "› Subagent(s) completed while idle: qwen4_reference_cpu.\n",
+            "• Completed `/root/qwen4_design_cpu`\n\n",
+            "  >_ Session status                                                   v0.174.0\n\n",
+            "   Overview   Configuration   Session\n\n",
+            "  Model:               GPT-6.2-Sol (reasoning high, summaries auto)\n",
+            "  Context window:      [████████░░░░░░░░░░░░] 39% left (296K used / 475K)\n",
+            "  Weekly limit:        [██████████████████░░] 88% left\n",
+            "                       (resets 4:00 PM on 10 Dec)\n",
+            "  Credits:             56777 credits\n\n",
+            "  ←/→ tabs · ↑/↓/j/k select · c copy all · u usage settings · esc close\n",
+        );
+        assert!(usage_overlay("codex", modal));
+        assert!(!usage_overlay("codex", before));
+        assert!(codex_session_status_modal(modal).is_some());
+
+        let parsed = new_usage_reading("codex", before, modal, now).expect("modal reading");
+        assert_eq!(parsed.source, "usage_cmd");
+        assert_eq!(parsed.weekly_remaining_pct, Some(88.0));
+        assert_eq!(parsed.credits_balance, Some(56777.0));
+        assert!(parsed.weekly_resets_at.is_some(), "wrapped reset line must parse: {parsed:?}");
+        assert_eq!(parsed.observed_at, None);
+
+        // Already-open modal in `before` or stale-limits warning must return None.
+        assert!(new_usage_reading("codex", modal, modal, now).is_none());
+        let stale = modal.replace("  Credits:             56777 credits", "  Warning: limits may be\n  stale - run /status again");
+        assert!(usage_overlay("codex", &stale));
+        assert!(new_usage_reading("codex", before, &stale, now).is_none());
+
+        // Wrapped reset regex must never steal a reset timestamp from a following limit line.
+        let no_weekly_reset = "  Weekly limit: [██████████] 88% left\n  5h limit: [█████░░░░░] 50% left (resets 4:00 PM on 10 Dec)\n";
+        let split = parse_codex_usage(no_weekly_reset, now).expect("split limits");
+        assert_eq!(split.weekly_remaining_pct, Some(88.0));
+        assert_eq!(split.weekly_resets_at, None);
+        assert_eq!(split.five_hour_remaining_pct, Some(50.0));
+        assert!(split.five_hour_resets_at.is_some());
+
+        // Overlay must reject closed prompt, active work, approval modal, status footer, and legacy inline card.
+        for (why, bad) in [
+            ("restored placeholder prompt", format!("{modal}\n› Ask Codex to do anything\n")),
+            ("restored empty prompt", format!("{modal}\n› \n")),
+            ("working footer below modal", format!("{modal}\n  ← for agents · esc to interrupt\n")),
+            ("status footer below modal", format!("{modal}\n  GPT-6.2-Sol high · Context 39% left · weekly 88% left\n")),
+            ("approval modal", format!("{modal}\nPermission required: press enter to confirm\n")),
+            ("legacy inline card", "› /status\n  >_ OpenAI Codex (v0.172.0)\n  Weekly limit: [████████░░] 88% left\n› Ask Codex to do anything\n".to_string()),
+        ] {
+            assert!(!usage_overlay("codex", &bad), "must reject: {why}");
+        }
+    }
+
+    #[test]
     fn peer_usage_probe_due_tracks_observation_age_and_pending_refresh() {
         let tmp = tempfile::tempdir().unwrap();
-        let toml = "[project]\nname = \"test\"\nstate_dir = \"peerswarm.state\"\nmaster = \"agy\"\n\n[peers.agy]\ncli = \"agy\"\nvendor = \"google\"\nmodel = \"gemini-4-neon-high\"\n\n[peers.claude]\ncli = \"claude\"\nvendor = \"anthropic\"\nmodel = \"opus\"\n";
+        let toml = "[project]\nname = \"test\"\nstate_dir = \"peerswarm.state\"\nmaster = \"agy\"\n\n[peers.agy]\ncli = \"agy\"\nvendor = \"google\"\nmodel = \"gemini-4-neon-high\"\n\n[peers.claude]\ncli = \"claude\"\nvendor = \"anthropic\"\nmodel = \"opus\"\n\n[peers.codex]\ncli = \"codex\"\nvendor = \"openai\"\nmodel = \"gpt-6.2-sol\"\n";
         std::fs::write(tmp.path().join("peerswarm.toml"), toml).unwrap();
         let ws = crate::config::Workspace::load_from_root(tmp.path().to_path_buf()).unwrap();
         std::fs::create_dir_all(&ws.work_dir).unwrap();
@@ -11558,17 +11765,37 @@ esc to cancel           Gemini 4 Neon · high · 1 subagent(s) · AI Credits: 12
 
         // Undated account ("age not known") is immediately due.
         assert!(peer_usage_probe_due(&ws, &conn, "claude", t0));
+        assert!(peer_usage_probe_due(&ws, &conn, "codex", t0));
 
         // After a fresh dated reading, not due until interval elapses.
         record_usage_snapshot_at(&conn, "claude", "default", &weekly(50.0, Some(t0)), observed_iso(t0)).unwrap();
         assert!(!peer_usage_probe_due(&ws, &conn, "claude", t0 + ChronoDuration::seconds(60)));
         assert!(peer_usage_probe_due(&ws, &conn, "claude", t0 + ChronoDuration::seconds(usage_probe_interval_secs(&ws) as i64 + 1)));
 
+        // Codex `jsonl` and `/status` (`usage_cmd`) intentionally leave `observed_at = None`;
+        // a fresh reading must NOT immediately re-trigger `/status` on the next collector tick.
+        for src in ["jsonl", "usage_cmd"] {
+            let reading = ParsedUsage {
+                weekly_remaining_pct: Some(88.0),
+                source: src.to_string(),
+                observed_at: None,
+                ..Default::default()
+            };
+            record_usage_snapshot_at(&conn, "codex", "default", &reading, observed_iso(t0)).unwrap();
+            assert!(!peer_usage_probe_due(&ws, &conn, "codex", t0 + ChronoDuration::seconds(60)), "fresh codex {src}");
+            assert!(peer_usage_probe_due(&ws, &conn, "codex", t0 + ChronoDuration::seconds(usage_probe_interval_secs(&ws) as i64 + 1)), "stale codex {src}");
+        }
+
         // Queuing a pending refresh makes even a fresh peer immediately due until cleared.
         queue_pending_usage_refresh(&conn, "claude").unwrap();
         assert!(peer_usage_probe_due(&ws, &conn, "claude", t0 + ChronoDuration::seconds(60)));
         clear_pending_usage_refresh(&conn, "claude").unwrap();
         assert!(!peer_usage_probe_due(&ws, &conn, "claude", t0 + ChronoDuration::seconds(60)));
+
+        queue_pending_usage_refresh(&conn, "codex").unwrap();
+        assert!(peer_usage_probe_due(&ws, &conn, "codex", t0 + ChronoDuration::seconds(60)));
+        clear_pending_usage_refresh(&conn, "codex").unwrap();
+        assert!(!peer_usage_probe_due(&ws, &conn, "codex", t0 + ChronoDuration::seconds(60)));
     }
 
     #[test]
