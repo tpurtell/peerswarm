@@ -2,6 +2,9 @@ use clap::Parser;
 use peerswarm::cli::Cli;
 
 fn main() {
+    if peerswarm::ocr::maybe_run_ocr_git_wrapper_from_env() {
+        return;
+    }
     let cli = Cli::parse();
     let code = match peerswarm::run(cli) {
         Ok(code) => code,

@@ -35472,3 +35472,308 @@ fn test_durable_job_runner_uses_validated_stable_executable_without_dispatching(
     assert!(!script.contains(" (deleted)"));
     assert!(Command::new("bash").args(["-n", argv.lines().last().unwrap()]).status().unwrap().success());
 }
+
+#[test]
+fn test_ocr_git_grep_wrapper_binary_truncates_long_lines_and_preserves_diff_and_show() {
+    use peerswarm::{ocr, review};
+    use std::os::unix::fs::PermissionsExt;
+
+    let (_tmp, root) = setup_temp_repo();
+    let real_git = std::env::split_paths(&std::env::var_os("PATH").unwrap())
+        .map(|d| d.join("git"))
+        .find(|p| p.is_file())
+        .expect("real git on PATH");
+
+    let run_git = |args: &[&str]| -> String {
+        let out = Command::new(&real_git)
+            .current_dir(&root)
+            .env("GIT_AUTHOR_NAME", "PeerSwarm Test")
+            .env("GIT_AUTHOR_EMAIL", "test@peerswarm.local")
+            .env("GIT_COMMITTER_NAME", "PeerSwarm Test")
+            .env("GIT_COMMITTER_EMAIL", "test@peerswarm.local")
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+
+    // Conflicting repo `.gitattributes` and `.git/info/attributes` must NOT defeat line truncation.
+    std::fs::create_dir_all(root.join("src")).unwrap();
+    std::fs::create_dir_all(root.join("data")).unwrap();
+    std::fs::write(root.join(".gitattributes"), "*.json diff\n").unwrap();
+    std::fs::write(root.join(".git/info/attributes"), "*.json diff\n").unwrap();
+    std::fs::write(
+        root.join("src/lib.rs"),
+        "pub fn search_hit() -> &'static str { \"needle_token\" }\n",
+    )
+    .unwrap();
+    let huge_json = format!(
+        "{{\"blob\":\"{}\",\"tag\":\"needle_token\"}}\n",
+        "h".repeat(200 * 1024)
+    );
+    std::fs::write(root.join("data/huge report.json"), &huge_json).unwrap();
+    run_git(&["add", ".gitattributes", "src/lib.rs", "data/huge report.json"]);
+    run_git(&["commit", "-m", "add huge single-line json with conflicting diff attrs"]);
+    let base_sha = run_git(&["rev-parse", "HEAD"]);
+
+    run_git(&["checkout", "-b", "work/agy/wrapper-test"]);
+    std::fs::write(
+        root.join("src/lib.rs"),
+        "pub fn search_hit() -> &'static str { \"needle_token_v2\" }\n",
+    )
+    .unwrap();
+    run_git(&["add", "src/lib.rs"]);
+    run_git(&["commit", "-m", "edit src/lib.rs"]);
+    let head_sha = run_git(&["rev-parse", "HEAD"]);
+
+    // 1. Direct symlink wrapper test against the compiled `peerswarm` binary.
+    let wrapper_dir = root.join("shim-bin");
+    std::fs::create_dir_all(&wrapper_dir).unwrap();
+    let wrapper_git = wrapper_dir.join("git");
+    let peerswarm_bin = PathBuf::from(env!("CARGO_BIN_EXE_peerswarm"));
+    std::os::unix::fs::symlink(&peerswarm_bin, &wrapper_git).unwrap();
+
+    let wrapped_path = std::env::join_paths(
+        std::iter::once(wrapper_dir.clone())
+            .chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),
+    )
+    .unwrap();
+
+    // `git grep -n -I` truncates the 200 KiB single line while keeping `src/lib.rs` verbatim.
+    let grep_out = Command::new(&wrapper_git)
+        .current_dir(&root)
+        .env("PATH", &wrapped_path)
+        .env("PEERSWARM_OCR_REAL_GIT", &real_git)
+        .args(["grep", "-n", "-I", "needle_token", &head_sha])
+        .output()
+        .unwrap();
+    assert_eq!(grep_out.status.code(), Some(0));
+    let grep_txt = String::from_utf8_lossy(&grep_out.stdout);
+    let lines: Vec<&str> = grep_txt.lines().collect();
+    assert_eq!(lines.len(), 2, "unexpected grep output:\n{grep_txt}");
+    let huge_line = lines
+        .iter()
+        .find(|l| l.contains("data/huge report.json:"))
+        .expect("huge report.json line missing");
+    assert!(
+        huge_line.len() <= 2100,
+        "huge grep line was not truncated: len={}",
+        huge_line.len()
+    );
+    assert!(
+        huge_line.contains("... [truncated ") && huge_line.ends_with(" bytes]"),
+        "missing truncation marker: {huge_line}"
+    );
+    let lib_line = lines
+        .iter()
+        .find(|l| l.contains("src/lib.rs:"))
+        .expect("src/lib.rs line missing");
+    assert!(lib_line.contains("needle_token_v2"), "lib_line={lib_line}");
+
+    // `git grep -n -I` with no matches propagates exit code 1 faithfully.
+    let miss_out = Command::new(&wrapper_git)
+        .current_dir(&root)
+        .env("PATH", &wrapped_path)
+        .env("PEERSWARM_OCR_REAL_GIT", &real_git)
+        .args(["grep", "-n", "-I", "definitely_absent_xyz_999", &head_sha])
+        .output()
+        .unwrap();
+    assert_eq!(miss_out.status.code(), Some(1));
+
+    // `git grep -l` passes filenames through untouched.
+    let list_out = Command::new(&wrapper_git)
+        .current_dir(&root)
+        .env("PATH", &wrapped_path)
+        .env("PEERSWARM_OCR_REAL_GIT", &real_git)
+        .args(["grep", "-l", "-I", "needle_token", &head_sha])
+        .output()
+        .unwrap();
+    assert_eq!(list_out.status.code(), Some(0));
+    let list_txt = String::from_utf8_lossy(&list_out.stdout);
+    assert!(list_txt.contains("data/huge report.json"));
+    assert!(list_txt.contains("src/lib.rs"));
+
+    // `git show` returns the full untruncated 200 KiB blob verbatim.
+    let show_out = Command::new(&wrapper_git)
+        .current_dir(&root)
+        .env("PATH", &wrapped_path)
+        .env("PEERSWARM_OCR_REAL_GIT", &real_git)
+        .args(["show", &format!("{head_sha}:data/huge report.json")])
+        .output()
+        .unwrap();
+    assert_eq!(show_out.status.code(), Some(0));
+    assert_eq!(String::from_utf8_lossy(&show_out.stdout), huge_json);
+
+    // `git diff` passes through unchanged text diff.
+    let diff_out = Command::new(&wrapper_git)
+        .current_dir(&root)
+        .env("PATH", &wrapped_path)
+        .env("PEERSWARM_OCR_REAL_GIT", &real_git)
+        .args(["diff", &format!("{base_sha}..{head_sha}")])
+        .output()
+        .unwrap();
+    assert_eq!(diff_out.status.code(), Some(0));
+    let diff_txt = String::from_utf8_lossy(&diff_out.stdout);
+    assert!(diff_txt.contains("-pub fn search_hit() -> &'static str { \"needle_token\" }"));
+    assert!(diff_txt.contains("+pub fn search_hit() -> &'static str { \"needle_token_v2\" }"));
+
+    // Recursive alias calling `git` on PATH must NOT recurse infinitely.
+    let alias_out = Command::new(&wrapper_git)
+        .current_dir(&root)
+        .env("PATH", &wrapped_path)
+        .env("PEERSWARM_OCR_REAL_GIT", &real_git)
+        .args([
+            "-c",
+            &format!("alias.subgrep=!git grep -n -I needle_token {head_sha}"),
+            "subgrep",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(alias_out.status.code(), Some(0));
+    assert!(String::from_utf8_lossy(&alias_out.stdout).contains("src/lib.rs:"));
+
+    // 2. End-to-end `peerswarm review ocr run <id>` invoking real binary + mock `ocr` subprocess.
+    let key_file = root.join("ocr-wrapper.apikey");
+    std::fs::write(&key_file, "sk-or-v1-wrapper-test-key\n").unwrap();
+    let mock_ocr = root.join("mock-ocr-wrapper");
+    let script = r#"#!/usr/bin/env bash
+set -euo pipefail
+OUT=""
+REPO=""
+FROM=""
+TO=""
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --output) OUT="$2"; shift 2 ;;
+    --repo) REPO="$2"; shift 2 ;;
+    --from) FROM="$2"; shift 2 ;;
+    --to) TO="$2"; shift 2 ;;
+    *) shift ;;
+  esac
+done
+
+# Verify OCR received run_dir/bin/git symlinked to peerswarm and PEERSWARM_OCR_REAL_GIT set.
+GIT_PATH="$(command -v git)"
+case "$GIT_PATH" in
+  */ocr-runs/*/bin/git) ;;
+  *) echo "expected run_dir/bin/git on PATH, got $GIT_PATH" >&2; exit 2 ;;
+esac
+[ -n "${PEERSWARM_OCR_REAL_GIT:-}" ] || { echo "missing PEERSWARM_OCR_REAL_GIT" >&2; exit 2; }
+
+GREP_OUT="$(git -C "$REPO" grep -n -I needle_token "$TO")"
+MAX_LEN=$(printf '%s\n' "$GREP_OUT" | awk '{ if (length > m) m = length } END { print m+0 }')
+if [ "$MAX_LEN" -gt 2150 ]; then
+  echo "UNTRUNCATED_GREP_LINE=$MAX_LEN" >&2
+  exit 3
+fi
+printf '%s\n' "$GREP_OUT" | grep -q 'src/lib.rs:' || { echo "MISSING_LIB_RS" >&2; exit 4; }
+printf '%s\n' "$GREP_OUT" | grep -q '... \[truncated ' || { echo "MISSING_TRUNC_MARKER" >&2; exit 5; }
+
+SHOW_LEN=$(git -C "$REPO" show "$TO:data/huge report.json" | wc -c)
+if [ "$SHOW_LEN" -lt 200000 ]; then
+  echo "SHOW_WAS_TRUNCATED=$SHOW_LEN" >&2
+  exit 6
+fi
+
+DIFF_TXT="$(git -C "$REPO" diff "$FROM..$TO")"
+printf '%s\n' "$DIFF_TXT" | grep -q 'needle_token_v2' || { echo "MISSING_DIFF_TEXT" >&2; exit 7; }
+
+cat > "$OUT" <<'JSON'
+{
+  "status": "complete",
+  "message": "Clean",
+  "summary": { "files_reviewed": 1, "comments": 0, "total_tokens": 1200 },
+  "manifest": { "terminal_state": "complete", "coverage": { "failed": [] } },
+  "comments": []
+}
+JSON
+"#;
+    std::fs::write(&mock_ocr, script).unwrap();
+    std::fs::set_permissions(&mock_ocr, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let ocr_toml = format!(
+        r#"
+[ocr]
+enabled = true
+binary = "{bin}"
+api_base = "https://openrouter.ai/api/v1"
+protocol = "openai"
+api_key_env = ""
+api_key_file = "{key}"
+
+[ocr.vendors.anthropic]
+standard = {{ model = "anthropic/claude-opus-5.5", reasoning_effort = "high", ocr_effort = "medium" }}
+"#,
+        bin = mock_ocr.display(),
+        key = key_file.display(),
+    );
+    let mut cfg_txt = std::fs::read_to_string(root.join("peerswarm.toml")).unwrap();
+    cfg_txt.push_str(&ocr_toml);
+    std::fs::write(root.join("peerswarm.toml"), cfg_txt).unwrap();
+
+    let ws = Workspace::load_from_root(root.clone()).unwrap();
+    let conn = open_workspace_db(&ws).unwrap();
+    ocr::record_worker_heartbeat(&conn);
+    let req = review::request_review(
+        &ws,
+        &conn,
+        review::RequestReviewInput {
+            kind: "code",
+            author_peer: "agy",
+            reviewer_spec: "claude",
+            requested_tier: "standard",
+            merge_id: None,
+            item_id: None,
+            branch: Some("work/agy/wrapper-test"),
+            head_sha: Some(&head_sha),
+            base_sha: Some(&base_sha),
+            artifact_path: None,
+            summary: "Verify OCR git grep wrapper end-to-end",
+            engine: "auto",
+            send_mail: false,
+            no_probe: true,
+        },
+    )
+    .unwrap();
+    let review_id = req.reviews[0].id;
+    drop(conn);
+
+    let cli_out = Command::new(&peerswarm_bin)
+        .current_dir(&root)
+        .env("PEERSWARM_BIN", &peerswarm_bin)
+        .args([
+            "--root",
+            root.to_str().unwrap(),
+            "review",
+            "ocr",
+            "run",
+            &review_id.to_string(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        cli_out.status.success(),
+        "peerswarm review ocr run failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&cli_out.stdout),
+        String::from_utf8_lossy(&cli_out.stderr)
+    );
+    let rv: peerswarm::models::ReviewRecord = serde_json::from_slice(&cli_out.stdout).unwrap();
+    assert_eq!(rv.ocr_status.as_deref(), Some("completed"));
+    assert_eq!(rv.status, "approved");
+
+    let ocr_runs_dir = ws.state_dir.join("caches/ocr-runs");
+    let leftovers: Vec<_> = std::fs::read_dir(&ocr_runs_dir)
+        .map(|rd| rd.flatten().collect())
+        .unwrap_or_default();
+    assert!(
+        leftovers.is_empty(),
+        "run_dir and bin/git symlink must be cleaned up after OCR completes: {leftovers:?}"
+    );
+}
