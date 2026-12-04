@@ -187,8 +187,8 @@ pub fn post(ws: &Workspace, conn: &Connection, host: &str, what: &str, body: &Va
     };
     let h = slug(&host);
     let _one_at_a_time = START.lock().unwrap_or_else(|e| e.into_inner());
-    let base = |sub: &[&str]| -> Vec<String> {
-        [crate::jobs::resolve_peerswarm_exe(), "--root".into(), ws.repo_root.display().to_string()].into_iter().chain(sub.iter().map(|s| s.to_string())).collect()
+    let base = |sub: &[&str]| -> Result<Vec<String>> {
+        Ok([crate::jobs::resolve_peerswarm_exe()?, "--root".into(), ws.repo_root.display().to_string()].into_iter().chain(sub.iter().map(|s| s.to_string())).collect())
     };
     let queued = |r: Result<i64>| match r {
         Ok(id) => (200, json!({ "job_id": id })),
@@ -201,7 +201,7 @@ pub fn post(ws: &Workspace, conn: &Connection, host: &str, what: &str, body: &Va
                 return (200, json!({ "job_id": j.id, "already_running": true }));
             }
             let out = storage_file(ws, &host).display().to_string();
-            queued(launch(&name, base(&["disk", "--scan-out", &out]), MAX_RUN_SECS))
+            queued(base(&["disk", "--scan-out", &out]).and_then(|cmd| launch(&name, cmd, MAX_RUN_SECS)))
         }
         "gc/plan" => {
             let (kinds, days) = match gc_request(body, false) {
@@ -213,7 +213,7 @@ pub fn post(ws: &Workspace, conn: &Connection, host: &str, what: &str, body: &Va
                 return err(409, "busy", "A preview is already being worked out for this host.");
             }
             let out = gc_file(ws, &host, "plan").display().to_string();
-            queued(launch(&name, base(&["gc", "--plan", "--host", &host, "--kinds", &kinds, "--older-than-days", &days, "--out", &out]), MAX_RUN_SECS))
+            queued(base(&["gc", "--plan", "--host", &host, "--kinds", &kinds, "--older-than-days", &days, "--out", &out]).and_then(|cmd| launch(&name, cmd, MAX_RUN_SECS)))
         }
         "gc/apply" => {
             let (kinds, days) = match gc_request(body, true) {
@@ -255,11 +255,14 @@ pub fn post(ws: &Workspace, conn: &Connection, host: &str, what: &str, body: &Va
                 return err(409, "preview_stale", "The preview is more than 15 minutes old. Preview again, then remove.");
             }
             let frozen = gc_file(ws, &host, &format!("apply-{rid}.plan"));
+            let (out, frozen) = (gc_file(ws, &host, &format!("apply-{rid}")).display().to_string(), frozen.display().to_string());
+            let mut cmd = match base(&["gc", "--apply", "--from-plan", &frozen, "--host", &host, "--kinds", &kinds, "--older-than-days", &days, "--actor", "operator-ui", "--out", &out]) {
+                Ok(cmd) => cmd,
+                Err(e) => return queued(Err(e)),
+            };
             if let Err(e) = std::fs::copy(&plan_path, &frozen) {
                 return err(500, "launch_failed", &format!("The preview could not be kept for the cleanup: {e}"));
             }
-            let (out, frozen) = (gc_file(ws, &host, &format!("apply-{rid}")).display().to_string(), frozen.display().to_string());
-            let mut cmd = base(&["gc", "--apply", "--from-plan", &frozen, "--host", &host, "--kinds", &kinds, "--older-than-days", &days, "--actor", "operator-ui", "--out", &out]);
             if let Some(s) = session {
                 cmd.extend(["--session".to_string(), s.to_string()]);
             }

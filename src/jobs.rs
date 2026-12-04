@@ -337,16 +337,65 @@ fn resolve_local_exit_path(ws: &Workspace, job: &JobRecord) -> Option<PathBuf> {
     })
 }
 
-pub(crate) fn resolve_peerswarm_exe() -> String {
-    if let Ok(explicit) = std::env::var("PEERSWARM_BIN") {
-        let trimmed = explicit.trim();
-        if !trimmed.is_empty() {
-            return trimmed.to_string();
-        }
+/// Check the *named* path we will embed in a durable runner, not the current
+/// process's mapped inode. Atomic replacement is fine; a missing/nonexecutable
+/// replacement is not. A later deployment must keep this stable path usable.
+fn validate_peerswarm_exe(path: &Path) -> Result<()> {
+    use std::os::unix::{ffi::OsStrExt, fs::PermissionsExt};
+    let metadata = std::fs::metadata(path)
+        .with_context(|| format!("PeerSwarm executable {} is unavailable; set PEERSWARM_BIN to a usable path", path.display()))?;
+    if !metadata.is_file() || metadata.permissions().mode() & 0o111 == 0 {
+        bail!("PeerSwarm executable {} is not an executable regular file; set PEERSWARM_BIN", path.display());
     }
-    std::env::current_exe()
-        .map(|p| p.display().to_string())
-        .unwrap_or_else(|_| "peerswarm".to_string())
+    let c_path = std::ffi::CString::new(path.as_os_str().as_bytes())?;
+    // SAFETY: access reads the NUL-terminated path for the duration of this call.
+    if unsafe { libc::access(c_path.as_ptr(), libc::X_OK) } != 0 {
+        bail!("PeerSwarm executable {} is not executable: {}", path.display(), std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+fn resolve_peerswarm_exe_from(
+    explicit: Option<&str>,
+    current: std::io::Result<PathBuf>,
+    search_path: &std::ffi::OsStr,
+    cwd: &Path,
+) -> Result<String> {
+    use std::os::unix::ffi::OsStrExt;
+    let resolve_named = |name: &str| -> Result<PathBuf> {
+        if name.contains('/') {
+            Ok(cwd.join(name)) // also preserves a stable absolute path or explicit symlink
+        } else {
+            std::env::split_paths(search_path)
+                .map(|dir| cwd.join(dir).join(name))
+                .find(|p| validate_peerswarm_exe(p).is_ok())
+                .with_context(|| format!("PeerSwarm executable {name:?} not found on PATH; set PEERSWARM_BIN"))
+        }
+    };
+    let path = match explicit.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(name) => resolve_named(name)?, // an invalid explicit override must not silently fall back
+        None => match current {
+            Ok(path) => {
+                // Linux appends this marker to /proc/self/exe when an atomic
+                // rebuild unlinks the running binary. The replacement must be
+                // checked at its plain pathname, never embed the proc marker.
+                let bytes = path.as_os_str().as_bytes();
+                let name = std::ffi::OsStr::from_bytes(bytes.strip_suffix(b" (deleted)").unwrap_or(bytes));
+                cwd.join(name)
+            }
+            Err(_) => resolve_named("peerswarm")?,
+        },
+    };
+    validate_peerswarm_exe(&path)?;
+    // Runner shell scripts are UTF-8; never silently substitute lossy path bytes.
+    path.into_os_string().into_string().map_err(|_| anyhow::anyhow!("PeerSwarm executable path is not UTF-8"))
+}
+
+pub(crate) fn resolve_peerswarm_exe() -> Result<String> {
+    let explicit = std::env::var_os("PEERSWARM_BIN");
+    let explicit = explicit.as_deref().map(|s| s.to_str().context("PEERSWARM_BIN is not UTF-8")).transpose()?;
+    let path = std::env::var_os("PATH").unwrap_or_else(|| "/usr/local/bin:/usr/bin:/bin".into());
+    resolve_peerswarm_exe_from(explicit, std::env::current_exe(), &path, &std::env::current_dir()?)
 }
 
 /// `--max-run` for a local job that holds no lock: TERM at the limit, KILL 30 s later, and exit 124
@@ -733,6 +782,10 @@ pub fn run_job_with_compat_policy(
     };
     let is_remote_supervised = exec_mode == "remote_supervised";
     let use_local_supervisor = exec_mode != "remote_direct";
+    // Resolve a usable, stable local pathname before allocating any job row or
+    // touching remote sync/dispatch. Remote-direct jobs use the remote command
+    // path, not this local supervisor binary.
+    let ps_exe = use_local_supervisor.then(resolve_peerswarm_exe).transpose()?;
 
     // Local pre-registration validation for --sync: verify clean source repo + complete recursive
     // gitlink manifest BEFORE making any SSH compatibility check or inserting a durable job row,
@@ -1087,9 +1140,13 @@ pub fn run_job_with_compat_policy(
         }
     }
 
-    let ps_exe = resolve_peerswarm_exe();
-
-    if use_local_supervisor {
+    if let Some(ps_exe) = ps_exe {
+        // A sync/compatibility probe may have taken time. Refuse before writing
+        // a runner if the previously validated pathname has since disappeared.
+        if let Err(err) = validate_peerswarm_exe(Path::new(&ps_exe)) {
+            mark_launch_failed(conn, job_id, is_remote_supervised);
+            return Err(err).context("local job executable became unavailable before launch");
+        }
         let today = today.unwrap();
         let log_full = log_full.unwrap();
         let exit_full = exit_full.unwrap();
@@ -1382,6 +1439,10 @@ exit "$STATUS"
             }
         }
 
+        if let Err(err) = validate_peerswarm_exe(Path::new(&ps_exe)) {
+            mark_launch_failed(conn, job_id, is_remote_supervised);
+            return Err(err).context("local job executable became unavailable before dispatch");
+        }
         let launched_pid: Option<i64> = if systemd_user_available() {
             let mut srun_args: Vec<String> = vec![
                 "--user".into(),
@@ -7297,6 +7358,47 @@ pub fn enrich_single_job(conn: &Connection, job: &mut JobRecord) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn deleted_current_executable_resolves_to_stable_runner_path() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let plain = tmp.path().join("peer's warm");
+        std::fs::write(&plain, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&plain, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let deleted = PathBuf::from(format!("{} (deleted)", plain.display()));
+        let resolve = |path| resolve_peerswarm_exe_from(None, Ok(path), tmp.path().as_os_str(), tmp.path());
+        let stable = resolve(deleted.clone()).unwrap();
+        assert_eq!(stable, plain.to_str().unwrap());
+        assert_eq!(resolve(plain.clone()).unwrap(), stable);
+        // The exact string used in generated resource/finish invocations is
+        // shell-quoted once and has no kernel marker.
+        let invocation = format!("{} job _finish 1 --exit-code 0", shell_quote(&stable));
+        assert!(!invocation.contains(" (deleted)"));
+        assert_eq!(invocation, format!("{} job _finish 1 --exit-code 0", shell_quote(plain.to_str().unwrap())));
+        std::fs::set_permissions(&plain, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(resolve(deleted.clone()).unwrap_err().to_string().contains("not an executable"));
+        let missing = tmp.path().join("missing (deleted)");
+        assert!(resolve(missing).unwrap_err().to_string().contains("unavailable"));
+    }
+
+    #[test]
+    fn peerswarm_executable_override_and_path_fallback_are_validated() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let binary = tmp.path().join("peerswarm");
+        std::fs::write(&binary, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let resolve = |explicit| resolve_peerswarm_exe_from(explicit,
+            Err(std::io::Error::new(std::io::ErrorKind::NotFound, "fake current_exe error")),
+            tmp.path().as_os_str(), tmp.path());
+        assert_eq!(resolve(None).unwrap(), binary.to_str().unwrap());
+        assert_eq!(resolve(Some("peerswarm")).unwrap(), binary.to_str().unwrap());
+        assert_eq!(Path::new(&resolve(Some("./peerswarm")).unwrap()), binary);
+        assert!(resolve(Some("./missing")).is_err()); // never fall back on explicit failure
+        assert!(resolve(Some("missing")).is_err());
+        assert!(resolve(Some(tmp.path().to_str().unwrap())).is_err()); // directory isn't executable file
+    }
 
     #[test]
     fn local_stop_retains_only_own_hardware_allocations() {
