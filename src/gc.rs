@@ -906,14 +906,25 @@ fn candidates(ws: &Workspace, conn: &Connection, ctx: &LiveContext, kind: &str, 
     out
 }
 
-/// Exclusive `work/gc.lock` for the whole apply/remove; a second GC or removal is refused.
-fn gc_lock(ws: &Workspace) -> Result<std::fs::File> {
-    use std::os::unix::io::AsRawFd;
-    let f = std::fs::OpenOptions::new().create(true).append(true).open(ws.work_dir.join("gc.lock"))?;
-    if unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
-        bail!("another gc --apply or worktree remove holds {}", ws.work_dir.join("gc.lock").display());
+/// Release the lock explicitly: a child forked by another thread may still own a copy
+/// of this file description before exec, even with close-on-exec set (#273).
+struct GcGuard(std::fs::File);
+
+impl Drop for GcGuard {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
     }
-    Ok(f)
+}
+
+/// Exclusive `work/gc.lock` for the whole apply/remove; a second GC or removal is refused.
+fn gc_lock(ws: &Workspace) -> Result<GcGuard> {
+    let f = std::fs::OpenOptions::new().create(true).append(true).open(ws.work_dir.join("gc.lock"))?;
+    match f.try_lock() {
+        Ok(()) => Ok(GcGuard(f)),
+        Err(std::fs::TryLockError::WouldBlock) =>
+            bail!("another gc --apply or worktree remove holds {}", ws.work_dir.join("gc.lock").display()),
+        Err(std::fs::TryLockError::Error(e)) => Err(e.into()),
+    }
 }
 
 fn check_days(older_days: u64) -> Result<()> {
@@ -1431,6 +1442,60 @@ mod tests {
         assert!(check_host(&ws, None).is_ok() && check_host(&ws, Some("local")).is_ok());
         assert!(mentions("a /x/y b", "/x/y") && mentions("/x/y/z", "/x/y") && !mentions("/x/y-2", "/x/y") && !mentions("/x/yz", "/x/y"));
     }
+    #[test]
+    fn gc_lock_releases_before_forked_child_execs() {
+        use std::io::{Read, Write};
+        use std::os::fd::AsRawFd;
+        use std::os::unix::net::UnixStream;
+        use std::os::unix::process::CommandExt;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let (_t, ws, _conn) = scratch_ws(false);
+        let guard = gc_lock(&ws).unwrap();
+        // SAFETY: fcntl reads descriptor flags, without changing the file or its lock.
+        let flags = unsafe { libc::fcntl(guard.0.as_raw_fd(), libc::F_GETFD) };
+        assert!(flags >= 0 && flags & libc::FD_CLOEXEC != 0);
+        let (mut parent, child_socket) = UnixStream::pair().unwrap();
+        parent.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        child_socket.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        let child = std::thread::spawn(move || {
+            let fd = child_socket.as_raw_fd();
+            let mut cmd = Command::new("true");
+            // SAFETY: the pre-exec hook uses only async-signal-safe libc calls on an open socket.
+            unsafe {
+                cmd.pre_exec(move || {
+                    let mut ready = 1u8;
+                    if libc::write(fd, (&ready as *const u8).cast(), 1) != 1
+                        || libc::read(fd, (&mut ready as *mut u8).cast(), 1) != 1
+                    {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    Ok(())
+                });
+            }
+            cmd.status().unwrap()
+        });
+        parent.read_exact(&mut [0]).unwrap();
+        let held = gc_lock(&ws).is_err();
+        drop(guard);
+        let free = gc_lock(&ws).is_ok();
+        parent.write_all(&[1]).unwrap();
+        assert!(child.join().unwrap().success());
+        assert!(held, "second holder acquired the lock before the guard was dropped");
+        assert!(free, "lock survived its guard via the child's inherited descriptor");
+        let stop = AtomicBool::new(false);
+        let misses = std::thread::scope(|s| {
+            for _ in 0..4 {
+                s.spawn(|| while !stop.load(Ordering::Relaxed) {
+                    assert!(Command::new("true").status().unwrap().success());
+                });
+            }
+            let misses = (0..4000).filter(|_| gc_lock(&ws).is_err()).count();
+            stop.store(true, Ordering::Relaxed);
+            misses
+        });
+        assert_eq!(misses, 0, "dropped GC locks still held during concurrent child spawn");
+    }
+
     #[test]
     fn test_review680_shared_stores_peers_lock_and_archive_names() {
         let (_t, ws, conn) = scratch_ws(false);

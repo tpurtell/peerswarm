@@ -42,7 +42,7 @@ use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 use std::thread;
 use std::time::Duration;
 
@@ -118,10 +118,16 @@ pub const ENV_TEST_TMUX_SOCKET: &str = "PEERSWARM_TEST_TMUX_SOCKET";
 static PROCESS_TEST_TMUX_ISOLATION: AtomicBool = AtomicBool::new(false);
 static TEST_TMUX_SOCKET_SEQ: AtomicU64 = AtomicU64::new(1);
 
+// In-process scratch tests must keep their socket directory alive until all detached kickoff
+// workers have stopped. A worker may otherwise validate it just before the guard removes it.
+type TestTmuxWorkers = Rc<RefCell<Vec<(Arc<AtomicBool>, thread::JoinHandle<()>)>>>;
+
 thread_local! {
     /// Thread-local `(allowed_root, socket_path)` installed by `ScopedTestTmuxSocket` or propagated
     /// to helper threads spawned during test isolation.
     static THREAD_TEST_TMUX_SOCKET: RefCell<Option<(PathBuf, PathBuf)>> = const { RefCell::new(None) };
+    static TEST_TMUX_WORKERS: RefCell<Option<TestTmuxWorkers>> = const { RefCell::new(None) };
+    static TEST_TMUX_WORKER_STOP: RefCell<Option<Arc<AtomicBool>>> = const { RefCell::new(None) };
 }
 
 /// Enable process-wide fail-closed tmux test isolation (used by the integration test suite).
@@ -145,6 +151,26 @@ pub(crate) fn is_test_tmux_isolation_active() -> bool {
 
 fn current_thread_test_tmux_socket() -> Option<(PathBuf, PathBuf)> {
     THREAD_TEST_TMUX_SOCKET.with(|cell| cell.borrow().clone())
+}
+
+fn test_tmux_worker_stopped() -> bool {
+    TEST_TMUX_WORKER_STOP.with(|cell| cell.borrow().as_ref().is_some_and(|s| s.load(Ordering::Relaxed)))
+}
+
+fn spawn_tmux_worker(work: impl FnOnce() + Send + 'static) {
+    let socket = current_thread_test_tmux_socket();
+    let workers = TEST_TMUX_WORKERS.with(|cell| cell.borrow().clone());
+    let stop = workers.as_ref().map(|_| Arc::new(AtomicBool::new(false)));
+    let child_stop = stop.clone();
+    let handle = thread::spawn(move || {
+        THREAD_TEST_TMUX_SOCKET.with(|cell| *cell.borrow_mut() = socket);
+        TEST_TMUX_WORKER_STOP.with(|cell| *cell.borrow_mut() = child_stop);
+        work();
+    });
+    if let (Some(workers), Some(stop)) = (workers, stop) {
+        workers.borrow_mut().push((stop, handle));
+    }
+    // In production, as before, the kickoff worker is detached.
 }
 
 fn default_tmux_socket_dirs() -> Vec<PathBuf> {
@@ -535,6 +561,8 @@ pub struct ScopedTestTmuxSocket {
     socket_path: PathBuf,
     prev_thread_override: Option<(PathBuf, PathBuf)>,
     tracked_sessions: Vec<String>,
+    workers: TestTmuxWorkers,
+    prev_workers: Option<TestTmuxWorkers>,
     _not_send: PhantomData<Rc<()>>,
 }
 
@@ -623,11 +651,15 @@ impl ScopedTestTmuxSocket {
         };
         let prev = THREAD_TEST_TMUX_SOCKET
             .with(|cell| cell.borrow_mut().replace((canon_owned.clone(), validated.clone())));
+        let workers = Rc::new(RefCell::new(Vec::new()));
+        let prev_workers = TEST_TMUX_WORKERS.with(|cell| cell.borrow_mut().replace(workers.clone()));
         Ok(Self {
             owned_dir: canon_owned,
             socket_path: validated,
             prev_thread_override: prev,
             tracked_sessions: Vec::new(),
+            workers,
+            prev_workers,
             _not_send: PhantomData,
         })
     }
@@ -711,6 +743,15 @@ impl ScopedTestTmuxSocket {
 
 impl Drop for ScopedTestTmuxSocket {
     fn drop(&mut self) {
+        // Stop and join before tearing down the socket or allowing its workspace to be removed.
+        let workers = self.workers.take();
+        for (stop, _) in &workers {
+            stop.store(true, Ordering::Relaxed);
+        }
+        for (_, worker) in workers {
+            let _ = worker.join();
+        }
+        TEST_TMUX_WORKERS.with(|cell| *cell.borrow_mut() = self.prev_workers.take());
         THREAD_TEST_TMUX_SOCKET.with(|cell| {
             *cell.borrow_mut() = self.prev_thread_override.take();
         });
@@ -3110,7 +3151,7 @@ pub fn build_kickoff_prompt(conn: &Connection, peer_id: &str, kind: KickoffKind)
 pub fn wait_until_pane_ready(target: &str, cli: &str, timeout_secs: u64) -> bool {
     let deadline = std::time::Instant::now() + Duration::from_secs(timeout_secs.max(1));
     let mut consecutive_idle = 0u8;
-    while std::time::Instant::now() < deadline {
+    while !test_tmux_worker_stopped() && std::time::Instant::now() < deadline {
         if let Ok(ExactPaneLookup::Found(pane)) = resolve_exact_pane(target) {
             if pane.dead {
                 return false;
@@ -3904,17 +3945,15 @@ pub fn check_and_recover_crashed_peers(ws: &Workspace, conn: &Connection) -> Res
         let bg_target_label = plan.tmux_target.clone();
         let bg_post = peer_cfg.post_start_commands.clone();
         let bg_timeout = ws.config.watchdog.ready_timeout_secs.max(5);
-        let bg_test_socket = current_thread_test_tmux_socket();
         let (bg_ws, bg_peer) = (ws.clone(), peer_id.clone());
         if let Some((started_pane, started_ticks)) = started_pinned {
-            thread::spawn(move || {
-                let prev = THREAD_TEST_TMUX_SOCKET
-                    .with(|cell| std::mem::replace(&mut *cell.borrow_mut(), bg_test_socket));
+            spawn_tmux_worker(move || {
                 let _ = wait_until_pane_ready(&started_pane.id, &bg_cli, bg_timeout);
+                if test_tmux_worker_stopped() { return; }
                 let lines = bg_post.iter().chain(std::iter::once(&prompt));
                 let began = std::time::Instant::now();
                 let mut conn = crate::db::open_workspace_db(&bg_ws);
-                while conn.is_err() && began.elapsed() < RECOVERY_INPUT_WAIT {
+                while !test_tmux_worker_stopped() && conn.is_err() && began.elapsed() < RECOVERY_INPUT_WAIT {
                     thread::sleep(Duration::from_secs(1));
                     conn = crate::db::open_workspace_db(&bg_ws);
                 }
@@ -3952,7 +3991,6 @@ pub fn check_and_recover_crashed_peers(ws: &Workspace, conn: &Connection) -> Res
                     }
                     Err(_) => crate::db::append_swarm_log(&bg_ws, "WARN", "startup-message", &format!("{bg_peer}'s startup message was not sent: its database could not be opened")),
                 }
-                THREAD_TEST_TMUX_SOCKET.with(|cell| *cell.borrow_mut() = prev);
             });
         } else {
             log_prompt_not_sent(ws, conn, peer_id);
@@ -4155,17 +4193,15 @@ pub(crate) fn schedule_account_switch_kickoff(
     let bg_cli = peer_cfg.cli.clone();
     let bg_post = peer_cfg.post_start_commands.clone();
     let bg_timeout = ws.config.watchdog.ready_timeout_secs.max(10);
-    let bg_test_socket = current_thread_test_tmux_socket();
     let (bg_ws, bg_peer) = (ws.clone(), peer_id.to_string());
 
-    thread::spawn(move || {
-        let prev = THREAD_TEST_TMUX_SOCKET
-            .with(|cell| std::mem::replace(&mut *cell.borrow_mut(), bg_test_socket));
+    spawn_tmux_worker(move || {
         let _ = wait_until_pane_ready(&started_pane.id, &bg_cli, bg_timeout);
+        if test_tmux_worker_stopped() { return; }
         let lines = bg_post.iter().chain(std::iter::once(&prompt));
         let began = std::time::Instant::now();
         let mut conn = crate::db::open_workspace_db(&bg_ws);
-        while conn.is_err() && began.elapsed() < RECOVERY_INPUT_WAIT {
+        while !test_tmux_worker_stopped() && conn.is_err() && began.elapsed() < RECOVERY_INPUT_WAIT {
             thread::sleep(Duration::from_secs(1));
             conn = crate::db::open_workspace_db(&bg_ws);
         }
@@ -4198,7 +4234,6 @@ pub(crate) fn schedule_account_switch_kickoff(
                 }
             }
         }
-        THREAD_TEST_TMUX_SOCKET.with(|cell| *cell.borrow_mut() = prev);
     });
 }
 
@@ -6459,6 +6494,7 @@ pub(crate) fn try_peer_input_lock(ws: &Workspace, conn: &Connection, peer_id: &s
 fn wait_for_peer_input(ws: &Workspace, conn: &Connection, peer_id: &str, limit: Duration) -> Option<PeerInputGuard> {
     let started = std::time::Instant::now();
     loop {
+        if test_tmux_worker_stopped() { return None; }
         if let Ok(Some(guard)) = try_peer_input_lock(ws, conn, peer_id) {
             return Some(guard);
         }
@@ -7557,6 +7593,29 @@ mod tests {
             let panes: Vec<TmuxPane> = String::from_utf8_lossy(&out.stdout).lines().filter_map(parse_tmux_pane_line).collect();
             assert!(panes.iter().any(|p| p.session_name == "locale-195"), "{env:?}: {:?}", String::from_utf8_lossy(&out.stdout));
         }
+    }
+
+    #[test]
+    fn scratch_tmux_waits_for_kickoff_worker_before_removing_socket() {
+        let guard = ScopedTestTmuxSocket::new().unwrap();
+        let root = guard.root_dir().to_path_buf();
+        let (ready, started) = std::sync::mpsc::channel();
+        let observed = Arc::new(AtomicBool::new(false));
+        let done = observed.clone();
+        let worker_root = root.clone();
+        spawn_tmux_worker(move || {
+            assert!(resolve_active_test_tmux_socket().unwrap().is_some());
+            ready.send(()).unwrap();
+            // Wait like a kickoff worker, then prove the private root remains during shutdown.
+            while !test_tmux_worker_stopped() {
+                thread::sleep(Duration::from_millis(5));
+            }
+            done.store(worker_root.is_dir(), Ordering::Relaxed);
+        });
+        started.recv_timeout(Duration::from_secs(5)).unwrap();
+        drop(guard);
+        assert!(observed.load(Ordering::Relaxed), "worker outlived its scratch root");
+        assert!(!root.exists());
     }
 
     #[test]
