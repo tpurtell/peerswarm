@@ -35526,6 +35526,7 @@ fn test_ocr_git_grep_wrapper_binary_truncates_long_lines_and_preserves_diff_and_
     );
     std::fs::write(root.join("data/huge: report.json"), &huge_json).unwrap();
     std::fs::write(root.join("data/mid_3k.json"), &huge_3k).unwrap();
+    std::fs::write(root.join("data/nl\npath.json"), &huge_3k).unwrap();
     run_git_in(
         &root,
         &[
@@ -35534,6 +35535,7 @@ fn test_ocr_git_grep_wrapper_binary_truncates_long_lines_and_preserves_diff_and_
             "src/lib.rs",
             "data/huge: report.json",
             "data/mid_3k.json",
+            "data/nl\npath.json",
         ],
     );
     run_git_in(
@@ -35565,19 +35567,19 @@ fn test_ocr_git_grep_wrapper_binary_truncates_long_lines_and_preserves_diff_and_
     )
     .unwrap();
 
-    // `git grep -n -I` preserves a bounded match-centered window for hits at 3 KiB and 150 KiB
-    // (including paths containing `:`) while keeping `src/lib.rs` verbatim.
+    // `git grep -n --no-color -I` preserves a bounded match-centered window for hits at 3 KiB and 150 KiB
+    // (including paths containing `:` and `\n`) while keeping `src/lib.rs` verbatim.
     let grep_out = Command::new(&wrapper_git)
         .current_dir(&root)
         .env("PATH", &wrapped_path)
         .env("PEERSWARM_OCR_REAL_GIT", &real_git)
-        .args(["grep", "-n", "-I", "needle_token", &head_sha])
+        .args(["grep", "-n", "-I", "--no-color", "needle_token", &head_sha])
         .output()
         .unwrap();
     assert_eq!(grep_out.status.code(), Some(0));
     let grep_txt = String::from_utf8_lossy(&grep_out.stdout);
     let lines: Vec<&str> = grep_txt.lines().collect();
-    assert_eq!(lines.len(), 3, "unexpected grep output:\n{grep_txt}");
+    assert_eq!(lines.len(), 4, "unexpected grep output:\n{grep_txt}");
 
     let huge_line = lines
         .iter()
@@ -35607,6 +35609,75 @@ fn test_ocr_git_grep_wrapper_binary_truncates_long_lines_and_preserves_diff_and_
         "match window must preserve the 3 KiB hit: {mid_line}"
     );
 
+    let nl_line = lines
+        .iter()
+        .find(|l| l.contains(&format!("{head_sha}:\"data/nl\\npath.json\":1:")))
+        .expect("newline filename line missing");
+    assert!(nl_line.len() <= 2200, "nl_line len={}", nl_line.len());
+    assert!(
+        nl_line.contains("[... omitted ") && nl_line.contains("\"tag\":\"needle_token\""),
+        "newline path must preserve single-line C-quoted match window: {nl_line}"
+    );
+
+    // `-c color.grep=always` WITH `--no-color` preserves the 150 KiB match window cleanly;
+    // WITHOUT `--no-color`, wrapper safely uses `PrefixOnly` without misparsing ANSI codes.
+    let color_noc_out = Command::new(&wrapper_git)
+        .current_dir(&root)
+        .env("PATH", &wrapped_path)
+        .env("PEERSWARM_OCR_REAL_GIT", &real_git)
+        .args([
+            "-c",
+            "color.grep=always",
+            "grep",
+            "-n",
+            "-I",
+            "--no-color",
+            "needle_token",
+            &head_sha,
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(color_noc_out.status.code(), Some(0));
+    let color_noc_txt = String::from_utf8_lossy(&color_noc_out.stdout);
+    let color_noc_huge = color_noc_txt
+        .lines()
+        .find(|l| l.contains("data/huge: report.json:1:"))
+        .unwrap();
+    assert!(color_noc_huge.contains("\"tag\":\"needle_token\""));
+
+    let color_on_out = Command::new(&wrapper_git)
+        .current_dir(&root)
+        .env("PATH", &wrapped_path)
+        .env("PEERSWARM_OCR_REAL_GIT", &real_git)
+        .args(["-c", "color.grep=always", "grep", "-n", "-I", "needle_token", &head_sha])
+        .output()
+        .unwrap();
+    assert_eq!(color_on_out.status.code(), Some(0));
+    let color_on_txt = String::from_utf8_lossy(&color_on_out.stdout);
+    assert!(color_on_txt.lines().all(|l| l.len() <= 2200));
+    assert!(color_on_txt.contains("... [truncated "));
+
+    // `--no-null` after `-n --no-color` falls back cleanly to PrefixOnly.
+    let no_null_out = Command::new(&wrapper_git)
+        .current_dir(&root)
+        .env("PATH", &wrapped_path)
+        .env("PEERSWARM_OCR_REAL_GIT", &real_git)
+        .args([
+            "grep",
+            "-n",
+            "--no-color",
+            "--no-null",
+            "-I",
+            "needle_token",
+            &head_sha,
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(no_null_out.status.code(), Some(0));
+    let no_null_txt = String::from_utf8_lossy(&no_null_out.stdout);
+    assert!(no_null_txt.lines().all(|l| l.len() <= 2200));
+    assert!(no_null_txt.contains("... [truncated "));
+
     let lib_line = lines
         .iter()
         .find(|l| l.contains("src/lib.rs:"))
@@ -35635,7 +35706,14 @@ fn test_ocr_git_grep_wrapper_binary_truncates_long_lines_and_preserves_diff_and_
         .current_dir(&root)
         .env("PATH", &wrapped_path)
         .env("PEERSWARM_OCR_REAL_GIT", &real_git)
-        .args(["grep", "-n", "-I", "definitely_absent_xyz_999", &head_sha])
+        .args([
+            "grep",
+            "-n",
+            "-I",
+            "--no-color",
+            "definitely_absent_xyz_999",
+            &head_sha,
+        ])
         .output()
         .unwrap();
     assert_eq!(miss_out.status.code(), Some(1));
@@ -35652,6 +35730,7 @@ fn test_ocr_git_grep_wrapper_binary_truncates_long_lines_and_preserves_diff_and_
     let list_txt = String::from_utf8_lossy(&list_out.stdout);
     assert!(list_txt.contains("data/huge: report.json"));
     assert!(list_txt.contains("data/mid_3k.json"));
+    assert!(list_txt.contains("data/nl\\npath.json"));
     assert!(list_txt.contains("src/lib.rs"));
 
     // `git show` returns the full untruncated 200 KiB blob verbatim.
@@ -35725,7 +35804,7 @@ case "$PEERSWARM_OCR_REAL_GIT" in
   *) echo "PEERSWARM_OCR_REAL_GIT must be absolute: $PEERSWARM_OCR_REAL_GIT" >&2; exit 2 ;;
 esac
 
-GREP_OUT="$(git -C "$REPO" grep -n -I needle_token "$TO")"
+GREP_OUT="$(git -C "$REPO" grep -n -I --no-color needle_token "$TO")"
 MAX_LEN=$(printf '%s\n' "$GREP_OUT" | awk '{{ if (length > m) m = length }} END {{ print m+0 }}')
 if [ "$MAX_LEN" -gt 2200 ]; then
   echo "UNTRUNCATED_GREP_LINE=$MAX_LEN" >&2

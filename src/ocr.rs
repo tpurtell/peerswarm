@@ -4512,6 +4512,10 @@ fn prepare_ocr_git_wrapper_with(
     }
 }
 
+fn resolve_ocr_wrapper_path_env(path_var: Option<std::ffi::OsString>) -> Result<std::ffi::OsString> {
+    path_var.context("PATH environment variable is missing")
+}
+
 fn prepare_ocr_git_wrapper(run_dir: &Path) -> Result<Option<OcrGitWrapperGuard>> {
     let explicit_bin = std::env::var_os("PEERSWARM_BIN")
         .is_some_and(|v| v.to_str().is_none_or(|s| !s.trim().is_empty()));
@@ -4524,9 +4528,7 @@ fn prepare_ocr_git_wrapper(run_dir: &Path) -> Result<Option<OcrGitWrapperGuard>>
         }
     }
     let stable_exe_str = crate::jobs::resolve_peerswarm_exe()?;
-    let path_env = std::env::var_os("PATH")
-        .filter(|v| !v.is_empty())
-        .context("PATH environment variable is missing or empty")?;
+    let path_env = resolve_ocr_wrapper_path_env(std::env::var_os("PATH"))?;
     let cwd = std::env::current_dir().context("failed resolving current working directory")?;
     prepare_ocr_git_wrapper_with(run_dir, Path::new(&stable_exe_str), &path_env, &cwd).map(Some)
 }
@@ -4589,6 +4591,7 @@ fn classify_git_grep_args(args: &[std::ffi::OsString]) -> GrepTruncateMode {
 
     let mut passthrough = false;
     let mut has_line_number = false;
+    let mut has_explicit_no_color = false;
     let mut has_format_incompatible_flag = false;
     let mut i = subcmd_idx + 1;
 
@@ -4607,7 +4610,10 @@ fn classify_git_grep_args(args: &[std::ffi::OsString]) -> GrepTruncateMode {
         if s.starts_with("--") {
             if matches!(
                 s,
-                "--max-count"
+                "--regexp"
+                    | "--file"
+                    | "--parent-basename"
+                    | "--max-count"
                     | "--max-depth"
                     | "--threads"
                     | "--context"
@@ -4636,15 +4642,21 @@ fn classify_git_grep_args(args: &[std::ffi::OsString]) -> GrepTruncateMode {
                 "--no-files-with-matches"
                     | "--no-name-only"
                     | "--no-files-without-match"
-                    | "--no-null"
                     | "--no-count"
                     | "--no-quiet"
             ) {
                 passthrough = false;
+            } else if s == "--no-null" {
+                passthrough = false;
+                has_format_incompatible_flag = true;
             } else if s == "--line-number" {
                 has_line_number = true;
             } else if s == "--no-line-number" {
                 has_line_number = false;
+            } else if s == "--no-color" || s == "--color=never" {
+                has_explicit_no_color = true;
+            } else if s == "--color" || s.starts_with("--color=") {
+                has_explicit_no_color = false;
             } else if matches!(
                 s,
                 "--column"
@@ -4661,7 +4673,6 @@ fn classify_git_grep_args(args: &[std::ffi::OsString]) -> GrepTruncateMode {
                 || s.starts_with("--before-context=")
                 || s.starts_with("--after-context=")
                 || s.starts_with("--open-files-in-pager=")
-                || ((s == "--color" || s.starts_with("--color=")) && s != "--color=never")
             {
                 has_format_incompatible_flag = true;
             }
@@ -4709,7 +4720,7 @@ fn classify_git_grep_args(args: &[std::ffi::OsString]) -> GrepTruncateMode {
 
     if passthrough {
         GrepTruncateMode::PassThrough
-    } else if has_line_number && !has_format_incompatible_flag {
+    } else if has_line_number && has_explicit_no_color && !has_format_incompatible_flag {
         GrepTruncateMode::MatchWindowViaNullColumn {
             grep_arg_idx: subcmd_idx,
         }
@@ -4881,6 +4892,57 @@ fn truncate_grep_stream<R: std::io::Read, W: std::io::Write>(
     Ok(())
 }
 
+fn is_binary_grep_banner(line: &[u8]) -> bool {
+    line.starts_with(b"Binary file ") && line.ends_with(b" matches")
+}
+
+fn prefix_needs_c_quoting(prefix: &[u8]) -> bool {
+    prefix.iter().any(|&b| matches!(b, b'\n' | b'\r'))
+}
+
+fn write_c_quoted_git_path<W: std::io::Write>(writer: &mut W, path: &[u8]) -> std::io::Result<()> {
+    writer.write_all(b"\"")?;
+    for &b in path {
+        match b {
+            b'"' => writer.write_all(b"\\\"")?,
+            b'\\' => writer.write_all(b"\\\\")?,
+            b'\n' => writer.write_all(b"\\n")?,
+            b'\r' => writer.write_all(b"\\r")?,
+            b'\t' => writer.write_all(b"\\t")?,
+            0x08 => writer.write_all(b"\\b")?,
+            0x0c => writer.write_all(b"\\f")?,
+            0x07 => writer.write_all(b"\\a")?,
+            0x0b => writer.write_all(b"\\v")?,
+            0x00..=0x1f | 0x7f => write!(writer, "\\{:03o}", b)?,
+            _ => writer.write_all(&[b])?,
+        }
+    }
+    writer.write_all(b"\"")
+}
+
+/// Format `<prefix>` cleanly for `<prefix>:<lineno>:...`: verbatim unless it contains `\n` or `\r`,
+/// in which case the path portion is C-quoted matching Git's non-`-z` output (`<rev>:"..."` or `"..."`).
+fn write_grep_prefix<W: std::io::Write>(writer: &mut W, prefix: &[u8]) -> std::io::Result<()> {
+    if !prefix_needs_c_quoting(prefix) {
+        return writer.write_all(prefix);
+    }
+    if let Some(colon) = prefix.iter().position(|&b| b == b':') {
+        let rev = &prefix[..colon];
+        let path = &prefix[colon + 1..];
+        let looks_like_single_component_rev = !rev.is_empty()
+            && !path.is_empty()
+            && !rev.iter().any(|&b| {
+                b == b'/' || b <= 0x20 || b == 0x7f || matches!(b, b'"' | b'\\' | b'~' | b'^' | b'?' | b'*' | b'[')
+            });
+        if looks_like_single_component_rev {
+            writer.write_all(rev)?;
+            writer.write_all(b":")?;
+            return write_c_quoted_git_path(writer, path);
+        }
+    }
+    write_c_quoted_git_path(writer, prefix)
+}
+
 struct MatchWindowCapture {
     col_0: usize,
     left_context: usize,
@@ -4979,7 +5041,7 @@ impl MatchWindowCapture {
             false
         };
 
-        writer.write_all(prefix)?;
+        write_grep_prefix(writer, prefix)?;
         writer.write_all(b":")?;
         writer.write_all(lineno)?;
         writer.write_all(b":")?;
@@ -5039,10 +5101,14 @@ impl NullColPhase {
     fn joined_header(fields: &[Vec<u8>; 3], field_idx: usize) -> Vec<u8> {
         let mut raw = Vec::new();
         for (idx, part) in fields[..=field_idx].iter().enumerate() {
-            if idx > 0 {
-                raw.push(b':');
+            if idx == 0 && field_idx > 0 {
+                let _ = write_grep_prefix(&mut raw, part);
+            } else {
+                if idx > 0 {
+                    raw.push(b':');
+                }
+                raw.extend_from_slice(part);
             }
-            raw.extend_from_slice(part);
         }
         raw
     }
@@ -5108,11 +5174,26 @@ fn truncate_grep_null_column_stream<R: std::io::Read, W: std::io::Write>(
                             rest = &[];
                         }
                         Some(pos) if rest[pos] == b'\n' => {
-                            let mut raw_state = GrepLineState::new(max_line_bytes);
-                            let joined = NullColPhase::joined_header(fields, *field_idx);
-                            raw_state.feed_segment(&joined, max_line_bytes);
-                            raw_state.flush(writer, true)?;
-                            phase = NullColPhase::new_header();
+                            if *field_idx == 0 {
+                                if is_binary_grep_banner(&fields[0])
+                                    || *header_bytes + 1 > MAX_OCR_GIT_GREP_HEADER_BYTES
+                                {
+                                    let mut raw_state = GrepLineState::new(max_line_bytes);
+                                    raw_state.feed_segment(&fields[0], max_line_bytes);
+                                    raw_state.flush(writer, true)?;
+                                    phase = NullColPhase::new_header();
+                                } else {
+                                    // Under `-z`, filenames are emitted verbatim and may contain `\n`.
+                                    fields[0].push(b'\n');
+                                    *header_bytes += 1;
+                                }
+                            } else {
+                                let mut raw_state = GrepLineState::new(max_line_bytes);
+                                let joined = NullColPhase::joined_header(fields, *field_idx);
+                                raw_state.feed_segment(&joined, max_line_bytes);
+                                raw_state.flush(writer, true)?;
+                                phase = NullColPhase::new_header();
+                            }
                             rest = &rest[pos + 1..];
                         }
                         Some(pos) => {
@@ -11369,13 +11450,36 @@ exit 1
         assert!(utf8_out.starts_with("HEAD:utf8.json:3:[... omitted 149489 bytes] "));
         assert!(utf8_out.ends_with(&format!(" [... omitted {} bytes]\n", 160_000 - 151_534)));
 
-        // 6. Non-3-NUL fallback lines (`Binary file ...`, incomplete NUL header, bad col, header overflow), CRLF & no-EOF-NL.
+        // 6. Non-3-NUL fallback lines, filename containing `\n` under `-z` (both working-tree
+        //    and `<rev>:<path>`), binary banner before `\n`-path, CRLF & no-EOF-NL.
         let overflow_hdr = format!("{}\x001\x001\x00tail\n", "p".repeat(MAX_OCR_GIT_GREP_HEADER_BYTES + 10));
-        let mixed = format!(
-            "Binary file blob.bin matches\nHEAD:a.json\x005\x00notnum\x00payload\r\nHEAD:empty\x001\x001\x00\n{overflow_hdr}HEAD:noeol\x009\x001\x00tail_line"
-        );
-        let mixed_out = String::from_utf8(run_chunked(mixed.as_bytes(), 2048, 13)).unwrap();
+        let mut nl_path_in = Vec::new();
+        nl_path_in.extend_from_slice(b"Binary file blob.bin matches\n");
+        nl_path_in.extend_from_slice(b"dir/line1\nline2\"q\\b.txt\x004\x003000\x00");
+        nl_path_in.extend_from_slice(&two_mb_body);
+        nl_path_in.push(b'\n');
+        nl_path_in.extend_from_slice(b"HEAD:dir:1/a\nb\rc.json\x002\x001\x00short_nl_hit\n");
+        nl_path_in.extend_from_slice(b"HEAD:a.json\x005\x00notnum\x00payload\r\nHEAD:empty\x001\x001\x00\n");
+        nl_path_in.extend_from_slice(overflow_hdr.as_bytes());
+        nl_path_in.extend_from_slice(b"HEAD:noeol\x009\x001\x00tail_line");
+        let mixed_out = String::from_utf8(run_chunked(&nl_path_in, 2048, 13)).unwrap();
         assert!(mixed_out.contains("Binary file blob.bin matches\n"));
+        assert!(
+            mixed_out.lines().any(|l| {
+                l.starts_with("\"dir/line1\\nline2\\\"q\\\\b.txt\":4:[... omitted 2487 bytes] ")
+                    && l.contains("DEEP_3K")
+            }),
+            "filename with newline must stay intact as C-quoted single match line, got:\n{}",
+            mixed_out
+                .lines()
+                .filter(|l| l.len() < 400)
+                .collect::<Vec<_>>()
+                .join("\n")
+        );
+        assert!(
+            mixed_out.contains("HEAD:\"dir:1/a\\nb\\rc.json\":2:short_nl_hit\n"),
+            "missing <rev>:<c-quoted-path> output:\n{mixed_out}"
+        );
         assert!(mixed_out.contains("HEAD:a.json:5:notnum:payload\r\n"));
         assert!(mixed_out.contains("HEAD:empty:1:\n"));
         assert!(mixed_out.contains("... [truncated "));
@@ -11388,20 +11492,21 @@ exit 1
             items.iter().map(std::ffi::OsString::from).collect()
         };
 
-        // Match-window (`-z --column` injection) safe invocations.
+        // Match-window (`-z --column` injection) safe invocations: requires `-n`/`--line-number`
+        // AND explicit `--no-color`/`--color=never` (final color option wins).
         for yes_window in [
-            &["grep", "-n", "-I", "foo", "HEAD"][..],
-            &["grep", "--line-number", "needle"][..],
-            &["-C", "/repo", "-c", "core.quotepath=false", "--no-pager", "grep", "-In", "foo", "HEAD"][..],
-            &["-C/repo", "--git-dir=/repo/.git", "--work-tree", "/repo", "grep", "--line-number", "foo"][..],
-            &["--attr-source", "HEAD", "--config-env", "a.b=HOME", "grep", "-n", "foo"][..],
-            &["grep", "-n", "--no-color", "foo"][..],
-            &["grep", "-n", "--color=never", "foo"][..],
-            &["grep", "-n", "--", "-l"][..],
-            &["grep", "-e", "-l", "-n", "HEAD"][..],
-            &["grep", "-ne", "-l", "HEAD"][..],
-            &["grep", "-e-l", "-n", "HEAD"][..],
-            &["grep", "-l", "--no-files-with-matches", "-n", "foo"][..],
+            &["grep", "-n", "--no-color", "-I", "foo", "HEAD"][..],
+            &["grep", "--line-number", "--color=never", "needle"][..],
+            &["-C", "/repo", "-c", "core.quotepath=false", "--no-pager", "grep", "-In", "--no-color", "foo", "HEAD"][..],
+            &["-C/repo", "--git-dir=/repo/.git", "--work-tree", "/repo", "grep", "--line-number", "--no-color", "foo"][..],
+            &["--attr-source", "HEAD", "--config-env", "a.b=HOME", "grep", "-n", "--no-color", "foo"][..],
+            &["grep", "-n", "--color=always", "--no-color", "foo"][..],
+            &["grep", "-n", "--no-color", "--", "-l"][..],
+            &["grep", "-e", "-l", "-n", "--no-color", "HEAD"][..],
+            &["grep", "-ne", "-l", "--no-color", "HEAD"][..],
+            &["grep", "-e-l", "-n", "--no-color", "HEAD"][..],
+            &["grep", "-l", "--no-files-with-matches", "-n", "--no-color", "foo"][..],
+            &["grep", "--no-line-number", "-n", "--no-color", "foo"][..],
         ] {
             let mode = classify_git_grep_args(&to_args(yes_window));
             assert!(
@@ -11411,7 +11516,7 @@ exit 1
         }
 
         // Verify `build_null_column_grep_args` inserts `-z --column` immediately after `grep`.
-        let raw = to_args(&["-C", "/repo", "grep", "-n", "-I", "needle", "HEAD"]);
+        let raw = to_args(&["-C", "/repo", "grep", "-n", "-I", "--no-color", "needle", "HEAD"]);
         let GrepTruncateMode::MatchWindowViaNullColumn { grep_arg_idx } =
             classify_git_grep_args(&raw)
         else {
@@ -11419,29 +11524,49 @@ exit 1
         };
         assert_eq!(
             build_null_column_grep_args(&raw, grep_arg_idx),
-            to_args(&["-C", "/repo", "grep", "-z", "--column", "-n", "-I", "needle", "HEAD"])
+            to_args(&[
+                "-C",
+                "/repo",
+                "grep",
+                "-z",
+                "--column",
+                "-n",
+                "-I",
+                "--no-color",
+                "needle",
+                "HEAD"
+            ])
         );
 
-        // Prefix-only truncation (cannot inject `-z --column`, e.g. missing `-n` or incompatible formatting flags).
+        // Prefix-only truncation (cannot inject `-z --column`, e.g. missing `-n`, missing explicit
+        // `--no-color`, `--no-null`, `--no-line-number`, `--regexp -n`, or formatting flags).
         for prefix_only in [
             &["grep", "needle"][..],
-            &["grep", "--", "-n"][..],             // `-n` after `--` is pattern, NOT line number flag
-            &["grep", "-e", "-n", "HEAD"][..],     // `-n` is pattern arg to `-e`
-            &["grep", "-n", "--no-line-number", "foo"][..],
-            &["grep", "-h", "-n", "foo"][..],      // `-h` is `--no-filename`
-            &["grep", "-o", "-n", "foo"][..],
-            &["grep", "-v", "-n", "foo"][..],
-            &["grep", "-p", "-n", "foo"][..],
-            &["grep", "-W", "-n", "foo"][..],
-            &["grep", "-n", "-C", "2", "foo"][..],
-            &["grep", "-n", "-C2", "foo"][..],
-            &["grep", "-n", "-2", "foo"][..],
-            &["grep", "-n", "--context=1", "foo"][..],
-            &["grep", "-n", "--color", "foo"][..],
-            &["grep", "-n", "--color=always", "foo"][..],
-            &["grep", "-n", "--heading", "foo"][..],
-            &["grep", "-n", "--column", "foo"][..],
-            &["grep", "-n", "--no-column", "foo"][..],
+            &["grep", "-n", "-I", "foo", "HEAD"][..],               // omitted `--no-color` (config color.grep=always unsafe)
+            &["-c", "color.grep=always", "grep", "-n", "foo"][..],  // omitted `--no-color`
+            &["grep", "-n", "--no-color", "--color=always", "foo"][..],
+            &["grep", "-n", "--no-color", "--color=auto", "foo"][..],
+            &["grep", "-n", "--no-color", "--color", "foo"][..],
+            &["grep", "-n", "--no-color", "--no-null", "foo"][..],
+            &["grep", "-z", "--no-null", "-n", "--no-color", "foo"][..],
+            &["grep", "-n", "--no-color", "--no-line-number", "foo"][..],
+            &["grep", "--no-color", "--regexp", "-n", "HEAD"][..],   // `-n` is value of `--regexp`
+            &["grep", "--no-color", "--file", "-n", "HEAD"][..],     // `-n` is value of `--file`
+            &["grep", "--no-color", "--parent-basename", "-n", "HEAD"][..],
+            &["grep", "--no-color", "--", "-n"][..],                 // `-n` after `--` is pattern
+            &["grep", "--no-color", "-e", "-n", "HEAD"][..],         // `-n` is pattern arg to `-e`
+            &["grep", "-h", "-n", "--no-color", "foo"][..],          // `-h` is `--no-filename`
+            &["grep", "-o", "-n", "--no-color", "foo"][..],
+            &["grep", "-v", "-n", "--no-color", "foo"][..],
+            &["grep", "-p", "-n", "--no-color", "foo"][..],
+            &["grep", "-W", "-n", "--no-color", "foo"][..],
+            &["grep", "-n", "--no-color", "-C", "2", "foo"][..],
+            &["grep", "-n", "--no-color", "-C2", "foo"][..],
+            &["grep", "-n", "--no-color", "-2", "foo"][..],
+            &["grep", "-n", "--no-color", "--context=1", "foo"][..],
+            &["grep", "-n", "--no-color", "--heading", "foo"][..],
+            &["grep", "-n", "--no-color", "--column", "foo"][..],
+            &["grep", "-n", "--no-color", "--no-column", "foo"][..],
             &["grep", "--", "-l"][..],
         ] {
             assert_eq!(
@@ -11555,6 +11680,16 @@ exit 1
         .expect("empty PATH entry must resolve against cwd");
         assert!(resolved_empty.is_absolute());
         assert_eq!(resolved_empty, empty_path_git);
+
+        // Present empty `PATH=""` is valid on Unix (`cwd`), distinct from missing `PATH` (`None`).
+        let present_empty_path =
+            resolve_ocr_wrapper_path_env(Some(std::ffi::OsString::from("")))
+                .expect("present empty PATH must succeed");
+        let empty_env_guard =
+            prepare_ocr_git_wrapper_with(&run_dir, &stable_exe, &present_empty_path, &cwd_dir)
+                .expect("present empty PATH must resolve ./git against cwd");
+        assert_eq!(empty_env_guard.real_git, empty_path_git);
+        assert!(resolve_ocr_wrapper_path_env(None).is_err());
 
         // 2. A `run_dir` containing `:` falls back to a private 0700 temp wrapper dir and removes it on Drop.
         let colon_run_dir = tmp.path().join("ws:colon/run");
