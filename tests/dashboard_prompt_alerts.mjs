@@ -3,7 +3,8 @@
 // Runs the page's own code in node:vm with a stub snapshot and a stub server.
 // Covers: a server without `prompt_alerts`, the order, the tile and the ended row, the page for each answer the server
 // can give (a screen, none, signed out, an older server, an error, an alert that's gone), that the screen and every
-// field are only ever drawn as text, what Seen sends and shows, that a closed page keeps no screen, and #alert links.
+// field are only ever drawn as text, what Seen sends and shows, that a closed page keeps no screen, and #alert links,
+// including the push's #alert/<peer> with no ID (ask #111): the newest active alert, waiting for fresh data, or the terminal.
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import vm from 'node:vm';
@@ -211,7 +212,7 @@ assert.ok(!c.DOC.html.includes('palert-seen') && c.DOC.html.includes('pa-screen'
 c = make({ prompt_alerts: ROWS() }, { alerts: answer([detail('a-new')]) });
 c.location.hash = '#alert/claude/a-new'; c.app.applyRoute();
 assert.deepEqual([c.did.filter(x => x[0] === 'doc'), c.did.filter(x => x[0] === 'tab')[0]], [[['doc', 'Claude needs you']], ['tab', 'now']]);
-for (const hash of ['#alert/claude/nothing', '#alert/nobody/a-new', '#alert/claude', '#alert/claude/%', '#alert/__proto__/a-new', '#alert/codex/a-new']) {
+for (const hash of ['#alert/claude/nothing', '#alert/nobody/a-new', '#alert/claude/%', '#alert/__proto__/a-new', '#alert/codex/a-new']) {
   c = make({ prompt_alerts: ROWS() });
   c.location.hash = hash; c.app.applyRoute();
   assert.deepEqual([c.did.filter(x => x[0] === 'doc').length, c.did.filter(x => x[0] === 'toast').length, posts(c).length], [0, 1, 0], hash);
@@ -225,7 +226,38 @@ c = make(null); c.app.openPromptAlert('claude', 'a-new');
 assert.deepEqual(c.did, []);
 c = make({ prompt_alerts: [] }); c.SNAP_FROM_CACHE = true; c.app.openPromptAlert('claude', 'a-new');
 assert.deepEqual([c.did.length, JSON.stringify(c.app.waiting())], [0, '{"peer":"claude","id":"a-new"}']);
-// The way to the terminal is the alert's own link, by the coordinator's name only.
+// The push's link (ask #111), #alert/<peer> with no ID: that coordinator's newest active alert, by its name only.
+const fresh = (k, snap) => { k.SNAP = snap; k.SNAP_FROM_CACHE = false; vm.runInContext(cut('  if (PA_WAIT && !SNAP_FROM_CACHE) {', '\n'), k); };
+const newer = () => [...ROWS(), row('claude', 'a-newer', { first_at: at(2), seen_at: at(1) }), row('claude', 'a-newest-ended', { first_at: at(1), active: false, ended_at: at(0) })];
+for (const [rows, want] of [[ROWS(), 'a-new'], [newer(), 'a-newer']]) {
+  c = make({ prompt_alerts: rows }, { alerts: answer([detail(want)]) });
+  c.location.hash = '#alert/claude'; c.app.applyRoute();
+  await new Promise((res) => setImmediate(res));
+  assert.deepEqual([c.did.filter(x => x[0] === 'doc'), posts(c), c.location.hash, c.DOC.pa.id], [[['doc', 'Claude needs you']], [['post', '/api/operator/prompt/alerts', '{"peer":"claude"}']], `#alert/claude/${want}`, want], want);
+}
+// The saved copy of the data already has one: it opens at once.
+c = make({ prompt_alerts: ROWS() }); c.SNAP_FROM_CACHE = true; c.location.hash = '#alert/claude'; c.app.applyRoute();
+assert.deepEqual([c.location.hash, c.app.waiting()], ['#alert/claude/a-new', null]);
+// The saved copy has none: it waits for fresh data, and then opens the alert that arrived.
+const ended = () => ROWS().filter(a => !(a.peer === 'claude' && a.active));
+c = make({ prompt_alerts: ended() }); c.SNAP_FROM_CACHE = true; c.location.hash = '#alert/claude'; c.app.applyRoute();
+assert.deepEqual([c.did.filter(x => x[0] !== 'tab'), c.location.hash, JSON.stringify(c.app.waiting())], [[], '#alert/claude', '{"peer":"claude","id":""}']);
+fresh(c, { prompt_alerts: [...ended(), row('claude', 'a-arrived', { first_at: at(0) })] });
+assert.deepEqual([c.location.hash, c.app.waiting(), c.did.filter(x => x[0] === 'terminal')], ['#alert/claude/a-arrived', null, []]);
+// Fresh data with no active alert for that coordinator: its terminal, so the tap still lands somewhere useful.
+c = make({ prompt_alerts: ended() }); c.SNAP_FROM_CACHE = true; c.location.hash = '#alert/claude'; c.app.applyRoute();
+fresh(c, { prompt_alerts: ended() });
+assert.deepEqual([c.location.hash, c.did.filter(x => x[0] === 'terminal' || x[0] === 'doc' || x[0] === 'toast'), posts(c), c.app.waiting()], ['#terminal/claude', [['terminal', 'claude']], [], null]);
+for (const snap of [{ prompt_alerts: ended() }, {}, { prompt_alerts: [] }]) {
+  c = make(snap); c.location.hash = '#alert/claude'; c.app.applyRoute();
+  assert.deepEqual([c.location.hash, c.did.filter(x => x[0] === 'terminal' || x[0] === 'doc' || x[0] === 'toast'), posts(c)], ['#terminal/claude', [['terminal', 'claude']], []]);
+}
+// Another coordinator's alert is never opened for this one's link.
+c = make({ prompt_alerts: ROWS() }); c.location.hash = '#alert/codex'; c.app.applyRoute();
+assert.equal(c.location.hash, '#alert/codex/c-seen');
+c = make({ prompt_alerts: ROWS() }); c.location.hash = '#alert/nobody'; c.app.applyRoute();
+assert.deepEqual([c.location.hash, c.did.filter(x => x[0] === 'terminal' || x[0] === 'doc')], ['#terminal/nobody', [['terminal', 'nobody']]]);
+// The way to the terminal is the alert's terminal link, by the coordinator's name only.
 c = await open({ alerts: answer([detail('a-new')]) });
 c.did.length = 0; c.app.paTerminal('claude');
 assert.deepEqual([c.did, c.location.hash], [[['close-all'], ['terminal', 'claude']], '#terminal/claude']);

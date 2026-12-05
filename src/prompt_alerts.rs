@@ -673,8 +673,14 @@ pub fn shown_name(peer_id: &str) -> String {
     chars.next().map(|c| c.to_uppercase().chain(chars).collect()).unwrap_or_default()
 }
 
+/// The push's link (ask #111): this coordinator's alert page. The page opens its newest active alert, or its terminal if
+/// it has none. Like every alert link (item #153), it never has an ID, a reason or an option, only the coordinator's name.
+pub fn push_link(peer_id: &str) -> String {
+    format!("/?inbox=1#alert/{peer_id}")
+}
+
 /// Opens this coordinator's terminal, and nothing more. It never has an ID, a reason or an option.
-pub fn alert_link(peer_id: &str) -> String {
+pub fn terminal_link(peer_id: &str) -> String {
     format!("/?inbox=1#terminal/{peer_id}")
 }
 
@@ -699,7 +705,7 @@ pub(crate) fn act(ws: &Workspace, conn: &Connection, peer_id: &str, next: Vec<Ne
             ws,
             format!("PeerSwarm: {} needs you", shown_name(peer_id)),
             "Open PeerSwarm to see what's waiting.".to_string(),
-            alert_link(peer_id),
+            push_link(peer_id),
             format!("peerswarm-asking-{peer_id}"),
             None,
             move |summary| {
@@ -774,7 +780,7 @@ pub(crate) fn alerts_json(ws: &Workspace, conn: &Connection, peer_id: &str) -> R
         "evidence": a.trigger.as_ref().and_then(|t| t.evidence.as_ref()).map(|e| serde_json::json!({"captured_at": iso(e.captured_at), "screen": e.screen})),
         "active": ended.is_none(),
         "ended_at": ended.and_then(iso),
-        "terminal_link": alert_link(peer_id),
+        "terminal_link": terminal_link(peer_id),
         "first": shown(&a.first),
         "reminder_count": a.reminder_count,
         "reminders": a.reminders.iter().map(shown).collect::<Vec<_>>(),
@@ -796,7 +802,7 @@ pub(crate) fn summary_json(ws: &Workspace, conn: &Connection) -> Vec<serde_json:
             "peer": peer, "id": a.id, "source": a.source(), "label": a.label(),
             "first_at": iso(a.first.at), "reminder_count": a.reminder_count,
             "paused": a.paused, "seen_at": a.seen_at.and_then(iso),
-            "active": ended.is_none(), "ended_at": ended.and_then(iso), "terminal_link": alert_link(peer),
+            "active": ended.is_none(), "ended_at": ended.and_then(iso), "terminal_link": terminal_link(peer),
         })));
     }
     out
@@ -1289,5 +1295,19 @@ mod tests {
         // Without a key at first, the first HMAC only starts the comparison. Reminders still work.
         let (s, out) = run(&[at(NEW, 0), see(text("A")), Input { now: T + 130, ..see(text("A")) }]);
         assert!(alerts(&out) == 1 && reminders(&out) == 1 && s.prompt.unwrap().macs == text("A"));
+    }
+
+    #[test]
+    fn the_push_opens_the_alert_page_by_name_only_and_the_terminal_link_stays() {
+        // Ask #111: tapping the push opens the coordinator's alert page. Item #153: no link has an ID, a reason or an option.
+        assert_eq!(push_link("claude"), "/?inbox=1#alert/claude");
+        assert_eq!(terminal_link("claude"), "/?inbox=1#terminal/claude");
+        let (mut saved, _) = run(&[at(NEW, 0)]);
+        let alert = saved.prompt.as_mut().unwrap();
+        alert.id = "a-1234".into();
+        for link in [push_link("claude"), terminal_link("claude")] {
+            assert!(!link.contains(&alert.id) && link.matches('/').count() == 2, "only the name: {link}");
+            assert!(!link.contains(alert.label()) && !link.contains(alert.source()), "no reason: {link}");
+        }
     }
 }

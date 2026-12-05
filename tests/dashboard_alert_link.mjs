@@ -1,11 +1,13 @@
 // An alert's link (item #153): the service worker opens or passes on only this page's own links. #terminal/<peer> opens
-// that coordinator's terminal (item #161). It never presses or picks anything.
+// that coordinator's terminal (item #161). The push's #alert/<peer> (ask #111) opens that coordinator's alert page, by
+// its name only. Neither ever presses or picks anything.
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import vm from 'node:vm';
 
 const read = (name) => readFileSync(new URL(`../src/${name}`, import.meta.url), 'utf8');
 const LINK = '/?inbox=1#terminal/claude';
+const PUSH = '/?inbox=1#alert/claude';
 
 // ---------- Service worker ----------
 async function click(url, openTabs) {
@@ -23,11 +25,14 @@ async function click(url, openTabs) {
   assert.equal(closed, 1);
   return { opened, sent };
 }
-let r = await click(LINK, 0);
-assert.deepEqual([r.opened, r.sent.length], [[LINK], 0], 'a new window gets the exact link');
-r = await click(LINK, 1);
-assert.deepEqual([r.opened.length, r.sent.length, r.sent[0].type, r.sent[0].url, r.sent[0].ask_id], [0, 1, 'open-inbox', LINK, null], 'an open dashboard gets the exact link');
-for (const bad of ['https://evil.example/#terminal/claude', '//evil.example/', '/\\evil.example/', '/\t/evil.example/', 'javascript:alert(1)', '', null, 5, {}]) {
+let r;
+for (const link of [LINK, PUSH]) {
+  r = await click(link, 0);
+  assert.deepEqual([r.opened, r.sent.length], [[link], 0], `a new window gets the exact link: ${link}`);
+  r = await click(link, 1);
+  assert.deepEqual([r.opened.length, r.sent.length, r.sent[0].type, r.sent[0].url, r.sent[0].ask_id], [0, 1, 'open-inbox', link, null], `an open dashboard gets the exact link: ${link}`);
+}
+for (const bad of ['https://evil.example/#terminal/claude', 'https://evil.example/?inbox=1#alert/claude', '//evil.example/?inbox=1#alert/claude', '//evil.example/', '/\\evil.example/', '/\t/evil.example/', 'javascript:alert(1)', '', null, 5, {}]) {
   for (const tabs of [0, 1]) {
     r = await click(bad, tabs);
     assert.equal(tabs ? r.sent[0].url : r.opened[0], '/?inbox=1', `refused: ${JSON.stringify(bad)}`);
@@ -74,6 +79,19 @@ for (const name of ['nobody', '%3Cimg%20src%3Dx%3E', '%', '__proto__']) {
   c.route();
   assert.deepEqual([did(c, 'console').length, did(c, 'toast').length], [0, 1], name);
 }
+// The push's link: the alert page, with only the name. The page finds the alert itself (tests/dashboard_prompt_alerts.mjs).
+for (const open of [(c) => { c.location.hash = '#alert/claude'; c.route(); }, (c) => c.message({ data: { type: 'open-inbox', url: PUSH, ask_id: null } })]) {
+  const alerts = [];
+  const after = pageWith({ openPromptAlert: (...args) => alerts.push(args), openTerminal: () => assert.fail('opened the terminal') });
+  open(after);
+  assert.deepEqual([alerts, did(after, 'console'), after.location.hash], [[['claude', undefined]], [], '#alert/claude'], 'the alert page, with only the name');
+}
+for (const like of ['#alertx/claude', '#alerts/claude', '#alert', '#alert/']) {
+  const c = pageWith({ openPromptAlert: () => assert.fail(`opened: ${like}`), openTerminal: () => assert.fail(`opened: ${like}`) });
+  c.location.hash = like;
+  c.route();
+  assert.deepEqual(did(c, 'console'), [], like);
+}
 // Opened before its data arrives: it waits, and the page routes again when it has the data.
 const early = pageWith({ openTerminal: () => assert.fail('opened') }, false);
 early.message({ data: { type: 'open-inbox', url: LINK } });
@@ -92,13 +110,15 @@ function start(link) {
     peerOf: (id) => (id === 'claude' ? { id } : null), location,
     window: { location, history: { replaceState: (_s, _t, to) => { const u = new URL(to, 'https://example.test'); Object.assign(location, { search: u.search, hash: u.hash }); } } },
     localStorage: { setItem: () => did.push('saved a token') }, toast: () => did.push('toast'), setTab: (t) => did.push(`tab ${t}`),
-    focusAsk: () => did.push('needs-you'), openTerminal: (id) => did.push(`terminal ${id}`), ACT: { 'peer-console': (d) => did.push(`console ${d.id}`) },
+    focusAsk: () => did.push('needs-you'), openTerminal: (id) => did.push(`terminal ${id}`), openPromptAlert: (id, alertId) => did.push(`alert ${id} ${alertId}`), ACT: { 'peer-console': (d) => did.push(`console ${d.id}`) },
   });
   return { did, search: location.search, hash: location.hash };
 }
 let began = start(LINK);
 assert.deepEqual([began.did, began.search, began.hash], [['tab now', 'terminal claude'], '', '#terminal/claude'], 'a new window opens the coordinator');
-for (const other of ['/?inbox=1', '/?inbox=1#now', '/?inbox=1#ask/6', '/?inbox=1#terminalx/claude']) {
+began = start(PUSH);
+assert.deepEqual([began.did, began.search, began.hash], [['tab now', 'alert claude undefined'], '', '#alert/claude'], "a new window opens the coordinator's alert page");
+for (const other of ['/?inbox=1', '/?inbox=1#now', '/?inbox=1#ask/6', '/?inbox=1#terminalx/claude', '/?inbox=1#alertx/claude', '/?inbox=1#alerts/claude', '/?inbox=1#alert']) {
   began = start(other);
   assert.deepEqual([began.did.at(-1), began.search, began.hash], ['needs-you', '', '#now'], other);
 }

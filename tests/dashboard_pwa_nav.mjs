@@ -29,7 +29,7 @@ async function press(url, tabs, focusFails = false) {
   await waiting;
   return { opened, sent, focused };
 }
-const LINKS = ['/#chat/claude/4711', '/#ask/12', '/#item/244', '/#job/3864', '/#budget/claude', '/#settings/passkeys', '/?inbox=1#terminal/claude'];
+const LINKS = ['/#chat/claude/4711', '/#ask/12', '/#item/244', '/#job/3864', '/#budget/claude', '/#settings/passkeys', '/?inbox=1#terminal/claude', '/?inbox=1#alert/claude'];
 for (const link of LINKS) {
   let r = await press(link, 0);
   assert.deepEqual([r.opened, r.sent.length], [[link], 0], `no window open: one is opened at ${link}`);
@@ -39,7 +39,7 @@ for (const link of LINKS) {
 {
   const r = await press('/#chat/claude/4711', 1, true);
   assert.deepEqual(r.opened, ['/#chat/claude/4711'], 'a window that cannot be brought forward: the link is opened instead');
-  for (const bad of ['https://evil.example/#chat/claude/1', '//evil.example/#ask/1', '/\\evil.example/']) {
+  for (const bad of ['https://evil.example/#chat/claude/1', '//evil.example/#ask/1', '/\\evil.example/', 'https://evil.example/?inbox=1#alert/claude', '//evil.example/?inbox=1#alert/claude']) {
     assert.deepEqual((await press(bad, 0)).opened, ['/?inbox=1'], `only this origin: ${bad}`);
   }
 }
@@ -54,7 +54,7 @@ function routePage(over = {}) {
     calls, location: { hash: '' }, TABS: ['now', 'work', 'budget'], UI: { tab: 'now' }, SNAP: {}, AUTH: { locked: false, gen: 1 }, signedIn: true,
     isUnlocked: () => c.signedIn,
     setTab: log('setTab'), focusBudget: log('budget'), openPeer: log('peer'), openChat: log('chat'), openChatAt: log('chatAt'), focusAsk: log('ask'),
-    openSettingsAt: log('settings'), openStatusEvidence: log('status'), openTerminalLink: log('terminal'), openGhInbound: log('github'), openItem: log('item'), openJobLog: log('job'),
+    openSettingsAt: log('settings'), openStatusEvidence: log('status'), openTerminalLink: log('terminal'), openPromptAlert: log('alert'), openGhInbound: log('github'), openItem: log('item'), openJobLog: log('job'),
     cap: () => true, closeAllSheets: log('closeAllSheets'), refreshSnapshot: async () => { calls.push(['refresh']); },
     history: { replaceState: (_s, _t, hash) => { c.location.hash = hash; } },
     navigator: { serviceWorker: { addEventListener: (_t, fn) => { c.message = fn; } } },
@@ -72,7 +72,8 @@ const TARGETS = [
   ['/#job/3864', ['job', '3864'], 'a job: that job'],
   ['/#budget/claude', ['budget', 'claude'], 'usage and quota: the usage view, at that coordinator'],
   ['/#settings/passkeys', ['settings', 'passkeys'], 'a sign-in or passkey notice: the passkeys in Settings'],
-  ['/?inbox=1#terminal/claude', ['terminal', 'claude'], 'a prompt alert: that coordinator\'s terminal'],
+  ['/?inbox=1#terminal/claude', ['terminal', 'claude'], 'an alert\'s terminal link: that coordinator\'s terminal'],
+  ['/?inbox=1#alert/claude', ['alert', 'claude', undefined], 'a prompt alert\'s push (ask #111): that coordinator\'s alert page, by its name only'],
 ];
 for (const [link, want, what] of TARGETS) {
   // a cold open: the browser loads the link, and the first snapshot applies the route
@@ -156,7 +157,9 @@ for (const [link, want, what] of TARGETS) {
   assert.ok(rs('push.rs').includes('"url": format!("/#ask/{ask_id}"),'), 'ask: the ask');
   assert.ok(rs('usage.rs').includes('let url = format!("/#budget/{peer_id}");'), 'usage and quota: the usage view');
   assert.ok(rs('auth.rs').includes('"/#settings/passkeys".to_string(),') && !rs('auth.rs').includes('/?settings=1'), 'sign-in notices: a link the page knows (the old /?settings=1 opened nothing)');
-  assert.ok(rs('prompt_alerts.rs').includes('format!("/?inbox=1#terminal/{peer_id}")'), 'prompt alerts: the terminal');
+  assert.ok(rs('prompt_alerts.rs').includes('pub fn push_link(peer_id: &str) -> String {\n    format!("/?inbox=1#alert/{peer_id}")\n}'), 'prompt alerts: the alert page, by name only (ask #111)');
+  assert.ok(rs('prompt_alerts.rs').includes('pub fn terminal_link(peer_id: &str) -> String {\n    format!("/?inbox=1#terminal/{peer_id}")\n}'), 'an alert\'s terminal link: the terminal');
+  assert.ok(/push::notify_async_then\([^;]*\n\s*push_link\(peer_id\),/.test(rs('prompt_alerts.rs')), 'the push uses the alert page link');
   assert.ok(rs('mail.rs').includes('build_chat_push_payload(input.from_peer, preview, id);'), 'the message id is the one just stored');
 }
 

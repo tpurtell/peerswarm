@@ -2726,10 +2726,19 @@ async function paLoad(doc) {
   } catch { if (!docLive(doc) || doc.pa !== pa) return; pa.state = 'error'; }
   paRepaint(doc);
 }
-function openPromptAlert(peer, id) { // #alert/<peer>/<id>
+function paNewest(peer) { // this coordinator's newest active alert, or null
+  return promptAlerts().filter(a => a.active && a.peer === peer).sort((a, b) => ms2(b.first_at) - ms2(a.first_at))[0] || null;
+}
+function openPromptAlert(peer, id) { // #alert/<peer>/<id>, or #alert/<peer>: the push's link, with no ID (ask #111)
   let alertId = id || '';
   try { alertId = decodeURIComponent(alertId); } catch {}
   if (!SNAP) return;   // opened before its data: the page routes again when it has it
+  if (!alertId) {   // the coordinator's newest active alert. With none, its terminal, so the tap still lands somewhere useful
+    const a = paNewest(peer);
+    if (!a && SNAP_FROM_CACHE) { PA_WAIT = { peer, id: '' }; return; }   // the saved copy of the data may be from before this alert
+    if (!a) { history.replaceState(history.state, '', '#terminal/' + encodeURIComponent(peer)); applyRoute(); return; }
+    alertId = a.id;
+  }
   if (SNAP_FROM_CACHE && !paFind(peer, alertId)) { PA_WAIT = { peer, id: alertId }; return; }   // the saved copy of the data may be from before this alert
   if (!peerOf(peer) || !paFind(peer, alertId)) { toast('That alert is no longer kept', { error: true }); return; }
   const doc = paDoc({ peer, id: alertId, state: 'loading', ev: null, detail: null, wrap: false, busy: false, msg: '' });
@@ -2755,7 +2764,7 @@ async function paSeen(peer, id) { // POST /api/operator/prompt/seen {peer, id}: 
   if (doc) paRepaint(doc);
   if (said) refreshSnapshot();
 }
-function paTerminal(peer) { // the alert's own link, /?inbox=1#terminal/<peer>: it only opens the terminal
+function paTerminal(peer) { // the alert's terminal link, /?inbox=1#terminal/<peer>: it only opens the terminal
   closeAllSheets();
   history.replaceState(null, '', '#terminal/' + encodeURIComponent(peer));
   applyRoute();
@@ -11383,7 +11392,7 @@ async function bootstrap() {
   const params = new URLSearchParams(window.location.search);
   const urlTok = params.get('token');
   const hasInbox = params.has('inbox');
-  const wantInbox = hasInbox && !window.location.hash.startsWith('#terminal/');   // an alert's link opens its coordinator, not Needs-you
+  const wantInbox = hasInbox && !window.location.hash.startsWith('#terminal/') && !window.location.hash.startsWith('#alert/');   // an alert's link opens its page or its coordinator, not Needs-you
   if (urlTok) { try { localStorage.setItem('peerswarm_op_token', urlTok.trim()); } catch {} }
   if (urlTok || hasInbox) {
     params.delete('token'); params.delete('inbox');

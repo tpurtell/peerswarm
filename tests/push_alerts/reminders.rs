@@ -144,7 +144,7 @@ fn reminders_are_saved_before_they_are_sent() {
         assert_eq!(db::get_meta(&l.peer.conn, "version").as_deref(), Some(db::SCHEMA_VERSION));
         for p in l.pushes.lock().unwrap().iter() {
             assert_eq!((p.title.as_str(), p.body.as_str(), p.url.as_str(), p.tag.as_str(), p.ask_id),
-                ("PeerSwarm: Claude needs you", "Open PeerSwarm to see what's waiting.", "/?inbox=1#terminal/claude", "peerswarm-asking-claude", None));
+                ("PeerSwarm: Claude needs you", "Open PeerSwarm to see what's waiting.", "/?inbox=1#alert/claude", "peerswarm-asking-claude", None));
         }
     });
 }
@@ -409,8 +409,8 @@ fn only_a_signed_in_browser_gets_alerts_or_marks_them_seen() {
         show_text(&codex_dir, &codex, "Example codex command\nPermission required\nPress enter to confirm");
         assert_eq!(l.see(&text, 2), 2, "one alert for each coordinator");
         let titles: Vec<String> = l.pushes.lock().unwrap().iter().map(|p| format!("{} {} {}", p.title, p.tag, p.url)).collect();
-        assert_eq!(titles, ["PeerSwarm: Claude needs you peerswarm-asking-claude /?inbox=1#terminal/claude",
-            "PeerSwarm: Codex needs you peerswarm-asking-codex /?inbox=1#terminal/codex"]);
+        assert_eq!(titles, ["PeerSwarm: Claude needs you peerswarm-asking-claude /?inbox=1#alert/claude",
+            "PeerSwarm: Codex needs you peerswarm-asking-codex /?inbox=1#alert/codex"]);
         let codex_id = saved(&l.peer.conn, "codex").unwrap()["id"].as_str().unwrap().to_string();
 
         let web = Web::start(&l.peer.ws);
