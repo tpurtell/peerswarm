@@ -11022,10 +11022,11 @@ fn test_council_36_worker_mode_lease_borrowing_and_coordinator_command_refusal()
 
 #[test]
 fn test_council_36_remote_job_forwards_worker_lease_and_uses_in_checkout_remote_units() {
-    use peerswarm::config::local_hostname_short;
     use peerswarm::jobs;
 
-    let worker_host = local_hostname_short().expect("test host must have a short hostname");
+    // The mock SSH runs the "remote" side on this machine, so the worker gets its own host name
+    // (host.toml `host_name`): `--host <this machine>` would run as a local job.
+    let worker_host = "workersim".to_string();
     let (_coord_tmp, coord_root) = setup_worker_capable_repo_with_host(None, &worker_host);
     let ws = Workspace::discover(Some(&coord_root)).unwrap();
     state::init_workspace(&ws, true).unwrap();
@@ -11038,7 +11039,7 @@ fn test_council_36_remote_job_forwards_worker_lease_and_uses_in_checkout_remote_
     std::fs::create_dir_all(remote_state.join("work/data")).unwrap();
     std::fs::write(
         remote_state.join("host.toml"),
-        "host_role = \"worker\"\ncoordinator_host = \"coord-primary\"\n",
+        "host_role = \"worker\"\ncoordinator_host = \"coord-primary\"\nhost_name = \"workersim\"\n",
     )
     .unwrap();
     let remote_db = remote_state.join("work/peerswarm.db");
