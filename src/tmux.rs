@@ -5654,8 +5654,8 @@ fn type_line_in_pane(
     if trimmed.len() >= 8 {
         let probe: String = trimmed.chars().take(24).collect();
         thread::sleep(Duration::from_millis(350));
-        if let Ok(screen) = capture_pane_for_pane(pane, 14) {
-            let still_unsubmitted = screen.lines().rev().take(12).any(|line| {
+        if let Ok(screen) = capture_pane_for_pane(pane, 24) {
+            let still_unsubmitted = screen.lines().rev().filter(|l| !l.trim().is_empty()).take(22).any(|line| {
                 let t = line.trim_start();
                 (t.starts_with('›') || t.starts_with('❯') || t.starts_with("> "))
                     && t.contains(&probe)
@@ -5980,7 +5980,6 @@ fn classify_screen_inner(cli: &str, raw_screen: &str, detect_limits: bool) -> (&
     let bottom14_lines = &lines[lines.len().saturating_sub(14)..];
     let bottom14 = bottom14_lines.join("\n");
     let bottom4 = lines[lines.len().saturating_sub(4)..].join("\n");
-    let bottom2 = lines[lines.len().saturating_sub(2)..].join("\n");
 
     if detect_limits {
     static QUOTA_CODE_RE: OnceLock<Regex> = OnceLock::new();
@@ -6094,10 +6093,37 @@ fn classify_screen_inner(cli: &str, raw_screen: &str, detect_limits: bool) -> (&
         Regex::new(r#"^\s*(?:>\s*$|[❯›](?:[\s\u{a0}]*|[\s\u{a0}]+(?:Try\s+"|Ask\s+Codex).*)$)"#)
             .unwrap()
     });
+    let has_claude_footer_below = |idx: usize| {
+        lines[idx + 1..].iter().any(|l| {
+            l.contains("bypass permissions")
+                || l.contains("accept edits on")
+                || l.contains("plan mode on")
+                || l.contains("shift+tab")
+                || l.contains("to manage")
+        })
+    };
+    let has_agy_footer_below = |idx: usize| {
+        lines[idx + 1..].iter().any(|l| {
+            l.contains("? for shortcuts") || l.contains("subagent(s)") || l.contains("● Agent(")
+        })
+    };
     let prompt_scan_start = lines.len().saturating_sub(12);
+    let deep_scan_start = lines.len().saturating_sub(24);
     let mut prompt_at = (prompt_scan_start..lines.len())
         .rev()
         .find(|&i| prompt_re.is_match(lines[i]));
+    // When Claude or Agy displays many helper/subagent rows below its prompt, the prompt line
+    // can sit 13-24 non-empty lines above the bottom of the pane.
+    if prompt_at.is_none() && deep_scan_start < prompt_scan_start {
+        prompt_at = (deep_scan_start..prompt_scan_start).rev().find(|&i| {
+            prompt_re.is_match(lines[i])
+                && match cli {
+                    "claude" => has_claude_footer_below(i),
+                    "agy" => has_agy_footer_below(i),
+                    _ => false,
+                }
+        });
+    }
     // Codex renders its prompt (`› ...`) directly above its status bar (`Context N% left`);
     // even if draft/unsent text sits on the prompt line, treat it as an active prompt (not "starting").
     if prompt_at.is_none() && cli == "codex" && bottom4.contains("Context ") && bottom4.contains("% left") {
@@ -6106,16 +6132,13 @@ fn classify_screen_inner(cli: &str, raw_screen: &str, detect_limits: bool) -> (&
             .find(|&i| lines[i].trim_start().starts_with('›'));
     }
     // Claude Code renders dim ghost prompt suggestions after `❯` (e.g. `❯ add git branch...`)
-    // above its status footer (`bypass permissions` / `shift+tab` / `to manage`).
-    if prompt_at.is_none()
-        && cli == "claude"
-        && (bottom4.contains("bypass permissions")
-            || bottom4.contains("shift+tab")
-            || bottom4.contains("to manage"))
-    {
-        prompt_at = (prompt_scan_start..lines.len())
+    // above its status footer (`bypass permissions` / `shift+tab` / `to manage`). When multiple
+    // helper rows (`● main`, `◯ general-purpose ...`) sit below the status footer, the footer is
+    // pushed above `bottom4`, so verify the footer anywhere below the `❯` prompt line.
+    if prompt_at.is_none() && cli == "claude" {
+        prompt_at = (deep_scan_start..lines.len())
             .rev()
-            .find(|&i| lines[i].trim_start().starts_with('❯'));
+            .find(|&i| lines[i].trim_start().starts_with('❯') && has_claude_footer_below(i));
     }
 
     static SPINNER_RE: OnceLock<Regex> = OnceLock::new();
@@ -6136,8 +6159,22 @@ fn classify_screen_inner(cli: &str, raw_screen: &str, detect_limits: bool) -> (&
         && prompt_at
             .map(|p| lines[p + 1..].iter().any(|l| agy_bg_re.is_match(l)))
             .unwrap_or(false);
+    // When helper rows push Claude's/Agy's status bar above `bottom4`, `esc to interrupt` /
+    // `esc to cancel` lives on the status bar below `prompt_at`; skip `◯` / `● Agent(` helper rows
+    // in both footer and `bottom4` scans so arbitrary helper task titles (e.g. "1 queued merge")
+    // cannot false-trigger `busy_re`.
+    let is_helper_row = |l: &str| {
+        let t = l.trim_start();
+        t.starts_with('◯') || t.starts_with("● Agent(")
+    };
+    let has_footer_busy = prompt_at
+        .map(|p| lines[p + 1..].iter().any(|l| !is_helper_row(l) && busy_re.is_match(l)))
+        .unwrap_or(false);
+    let has_bottom_busy = lines[lines.len().saturating_sub(4)..]
+        .iter()
+        .any(|l| !is_helper_row(l) && busy_re.is_match(l));
 
-    if has_spinner || has_agy_bg || busy_re.is_match(&bottom4) || busy_re.is_match(&bottom2) {
+    if has_spinner || has_agy_bg || has_footer_busy || has_bottom_busy {
         return ("busy", None, None);
     }
 
@@ -6733,7 +6770,7 @@ pub(crate) fn peer_has_background_work(conn: &Connection, peer_id: &str, screen:
 }
 
 pub(crate) fn screen_has_empty_prompt(cli: &str, screen: &str) -> bool {
-    screen.lines().rev().filter(|l| !l.trim().is_empty()).take(12)
+    screen.lines().rev().filter(|l| !l.trim().is_empty()).take(24)
         .find(|l| cli_prompt_line(cli, l))
         .is_some_and(|line| {
             let line = line.trim();

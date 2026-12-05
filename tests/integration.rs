@@ -824,6 +824,46 @@ fn test_tui_screen_classifier_patterns() {
     assert_eq!(tmux::classify_screen("agy", agy_busy_prose).0, "busy");
     let claude_idle_prose = "Fixed classifier for 'Do you want to proceed?' prompts.\n❯ \nbypass permissions on (shift+tab to cycle)\n";
     assert_eq!(tmux::classify_screen("claude", claude_idle_prose).0, "idle");
+
+    // Claude with 5+ helper rows pushing `bypass permissions` above `bottom4`:
+    // (a) dim ghost suggestion after `❯` must classify as `idle` (NOT `starting`),
+    // (b) 10 helper rows pushing even empty `❯` above line -12 must still classify as `idle`,
+    // (c) `esc to interrupt` on the pushed-up status bar must classify as `busy`,
+    // (d) helper title containing "1 queued" must NOT falsely trigger `busy`.
+    let claude_ghost_with_helpers = "\
+✻ Waiting for 5 background agents to finish
+─────────────────────────────────────────────────────────────── cuteafd-claude ─
+❯ check on the failing cargo gate
+────────────────────────────────────────────────────────────────────────────────
+  tj@raptor:/home/tj/Developer/cuteafd/peerswarm.state/peers/claude/main
+  ⏵⏵ bypass permissions on · 7 background tasks · ← 1 agent · ↓ to manage
+
+  ● main
+  ◯ general-purpose  Waiting on full cargo gate …  2h 40m 8s · ↓ 334.9k tokens
+  ◯ general-purpose  Waiting on flash-lossless j… 1h 37m 36s · ↓ 268.8k tokens
+  ◯ general-purpose  waiting on 1 shell · #291 phase 2: spread on DSV4/V4.1 …
+  ◯ general-purpose  Checking 1 queued merge      1h 31m 43s · ↓ 257.9k tokens
+  ◯ general-purpose  Reading lfm3 fixture file t…      2m 32s · ↓ 80.4k tokens
+";
+    assert_eq!(tmux::classify_screen("claude", claude_ghost_with_helpers).0, "idle");
+    let claude_working_with_helpers = claude_ghost_with_helpers.replace(
+        "· ← 1 agent · ↓ to manage",
+        "· esc to interrupt · …",
+    );
+    assert_eq!(tmux::classify_screen("claude", &claude_working_with_helpers).0, "busy");
+    let mut ten_helpers = String::from(
+        "─────────────────────────────────────────────────────────────── cuteafd-claude ─\n\
+         ❯\u{a0}\n\
+         ────────────────────────────────────────────────────────────────────────────────\n\
+           tj@raptor:/home/tj/Developer/cuteafd/peerswarm.state/peers/claude/main\n\
+           ⏵⏵ bypass permissions on · 12 background tasks · ← 1 agent · ↓ to manage\n\n\
+           ● main\n",
+    );
+    for i in 1..=10 {
+        ten_helpers.push_str(&format!("  ◯ general-purpose  Helper task #{i} running    10m 0s · ↓ 10.0k tokens\n"));
+    }
+    ten_helpers.push_str("  ↓ 2 more\n");
+    assert_eq!(tmux::classify_screen("claude", &ten_helpers).0, "idle");
 }
 
 #[test]
