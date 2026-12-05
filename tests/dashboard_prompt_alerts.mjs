@@ -25,6 +25,8 @@ const code = [
 
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const NOW = Date.parse('2026-12-05T12:00:00Z');
+// The page's clock: fixed at NOW for the whole test, not only while the page loads, so times stay 'ahead' on any real day.
+class FixedDate extends Date { constructor(...a) { super(...(a.length ? a : [NOW])); } static now() { return NOW; } }
 const at = (minsAgo) => new Date(NOW - minsAgo * 60000).toISOString().replace('.000Z', 'Z');
 const HOSTILE = '<img src=x onerror=alert(1)><script>x</script>"\'&';
 const row = (peer, id, over = {}) => Object.assign({ peer, id, source: 'check', label: 'approval', first_at: at(12), reminder_count: 2, paused: null,
@@ -36,9 +38,6 @@ const ROWS = () => [
   row('claude', 'a-ended', { first_at: at(170), active: false, ended_at: at(160), reminder_count: 1 }),
   row('agy', 'g-ended', { source: 'ds', label: 'question', first_at: at(400), active: false, ended_at: at(300), reminder_count: 0, seen_at: at(350) }),
 ];
-
-// The page's code reads the clock while it draws, not only when it loads: it gets NOW, so the test does not depend on today's time.
-const FixedDate = class extends Date { static now() { return NOW; } };
 
 function make(snap, server = {}) {
   const did = [];
@@ -67,8 +66,7 @@ function make(snap, server = {}) {
     },
   };
   c.ms2 = (iso) => c.ms(iso) || 0;
-  const realNow = Date.now; Date.now = () => NOW;
-  try { vm.runInNewContext(code, c); } finally { Date.now = realNow; }
+  vm.runInNewContext(code, c);
   return c;
 }
 const posts = (c) => c.did.filter(x => x[0] === 'post');
