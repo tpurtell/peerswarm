@@ -1276,8 +1276,8 @@
 <!-- Chat with a coordinator -->
 <div class="menu" id="sortMenu" role="menu" hidden></div>
 
-<!-- Full-screen image viewer (chat attachments) -->
-<div class="sheet-bg" id="imgSheet" data-sheet="img" style="background:#000;padding:0;align-items:stretch;z-index:70">
+<!-- Full-screen image viewer. It opens over any other sheet that shows a picture (the document sheet is 70, the terminal 72), under reading mode (80). -->
+<div class="sheet-bg" id="imgSheet" data-sheet="img" style="background:#000;padding:0;align-items:stretch;z-index:75">
   <div class="imgview" role="dialog" aria-modal="true" aria-labelledby="imgTitle">
     <div class="sheet-h imgbar"><h2 id="imgTitle">Image</h2><span class="imgpos" id="imgPos" hidden></span><a class="openlink" id="imgOpen" target="_blank" rel="noopener noreferrer">Full size ↗</a><button class="iconbtn" data-act="close-sheet" aria-label="Close"><svg class="ic"><use href="#i-x"/></svg></button></div>
     <div class="imgstage" id="imgStage"><div class="imgtrack" id="imgTrack"></div></div>
@@ -7643,7 +7643,7 @@ async function openAttText(id) {
 //     the browser's own menu (Save to Photos, Copy). No handler here calls preventDefault on a touch.
 //   - At normal size a clearly sideways drag goes to the next or the previous picture. Zoomed in, one finger moves the picture.
 //   - Pinch, wheel or double tap zooms. Arrow keys and the two buttons change picture. A tap beside the picture closes.
-const IMGV = { list: [], i: 0, slides: new Map(), from: null };
+const IMGV = { list: [], i: 0, slides: new Map(), from: null, down: 0, later: [] };
 const ZOOM = { s: 1, x: 0, y: 0 };
 const IMG_GAP = 16, IMG_SLOP = 12;
 function imgCalm() { return window.matchMedia('(prefers-reduced-motion: reduce)').matches; }
@@ -7684,8 +7684,10 @@ function imgEntry(b) { // a preview button in a message: what the viewer needs t
   const a = ATT_SEEN[b.dataset.id];
   return a ? { name: a.name || 'Image', alt: a.name || 'image', thumb: here || attUrl(a, attThumbW()), full: attUrl(a) } : null;
 }
-function imgGroup(el) { // the tapped preview and the others of the same message (a message drawn outside a bubble: the same block)
-  const scope = el && el.closest && (el.closest('.bub') || (el.closest('.doc.msg') || el.closest('.arts, .attimgs') || el).parentElement);
+function imgGroup(el) { // the tapped preview and the others of the same message: its text, its uploads and its attached artifact together
+  // The message is a chat bubble, an update on an item page or an opened row (mail); in a document, it is the whole document.
+  // Anything else: the block that holds the message's text, or its strip of uploads.
+  const scope = el && el.closest && (el.closest('.bub, .itupd, .xp-b, #modalView') || (el.closest('.doc.msg') || el.closest('.atts') || el.closest('.arts') || el).parentElement);
   const btns = scope ? [...scope.querySelectorAll('button[data-act="art-view"], button[data-act="att-view"]')] : [];
   const list = [], at = btns.indexOf(el); let i = -1;
   btns.forEach((b, k) => { const e = imgEntry(b); if (!e) return; if (k === at) i = list.length; list.push(e); });
@@ -7711,7 +7713,7 @@ function openImages(list, i) {
 }
 function imgClosed() { // the viewer was closed: its pictures are let go, and focus goes back to the preview it was opened from
   for (const sl of IMGV.slides.values()) sl.el.remove();
-  IMGV.slides.clear(); IMGV.list = [];
+  IMGV.slides.clear(); IMGV.list = []; imgSettle();
   const f = IMGV.from; IMGV.from = null;
   if (f && document.contains(f) && SHEETS.length) { try { f.focus({ preventScroll: true }); } catch {} }   // with no sheet left, hideSheet does this itself
 }
@@ -7731,6 +7733,11 @@ function imgSlide(k) { // slide k, made with its small preview if it is not ther
   IMGV.slides.set(k, sl);
   return sl;
 }
+function imgDrop(el) { // take a preview off the page. Never while a finger is down: the finger may be on it, and an element that is gone
+  // stops sending that touch's moves and its end. Until every finger is up it is only hidden; imgSettle() then removes it.
+  if (IMGV.down > 0) { el.style.visibility = 'hidden'; IMGV.later.push(el); } else el.remove();
+}
+function imgSettle() { IMGV.down = 0; for (const el of IMGV.later.splice(0)) el.remove(); }   // every finger is up
 function imgLoadFull(k) { // the full image of slide k: loaded and decoded off the page, then laid over the preview. One load per slide.
   const sl = IMGV.slides.get(k), e = IMGV.list[k];
   if (!sl || !e) return Promise.resolve();
@@ -7738,11 +7745,12 @@ function imgLoadFull(k) { // the full image of slide k: loaded and decoded off t
   const img = document.createElement('img');
   img.className = 'full'; img.alt = e.alt; img.decoding = 'async';
   const loaded = new Promise((ok, no) => { img.onload = ok; img.onerror = no; });
+  loaded.catch(() => {});                            // a load that fails before decode() answers is handled below, not reported as unhandled
   img.src = e.full;                                  // the server's own address: what "Save to Photos" and "Copy" get
   return sl.full = (img.decode ? img.decode().catch(() => loaded) : loaded).then(() => {   // decode() may refuse a picture the browser can still draw: then its load decides
     if (IMGV.slides.get(k) !== sl) return;           // the slide was dropped while this loaded
     sl.fullEl = img; sl.zoom.appendChild(img);
-    const calm = imgCalm(), done = () => { if (sl.thumb.parentNode) sl.thumb.remove(); };
+    const calm = imgCalm(), done = () => { if (sl.thumb.parentNode) imgDrop(sl.thumb); };
     sl.thumb.alt = ''; sl.thumb.setAttribute('aria-hidden', 'true');
     if (calm) { img.classList.add('on'); done(); }
     else { void img.offsetWidth; img.classList.add('on'); setTimeout(done, 260); }   // the preview stays under it until the short fade is over
@@ -7765,7 +7773,8 @@ function imgShow(i, anim) { // make picture i the current one
   for (const [k, sl] of IMGV.slides) { if (k === i) sl.el.removeAttribute('aria-hidden'); else sl.el.setAttribute('aria-hidden', 'true'); }
   imgTrackTo(0, anim);
   zoomApply();
-  const next = () => { if (IMGV.i === i) { imgLoadFull(i + 1); imgLoadFull(i - 1); } };                     // then the neighbours' full images, after the current one
+  const sl = IMGV.slides.get(i);
+  const next = () => { if (IMGV.i === i && IMGV.slides.get(i) === sl) { imgLoadFull(i + 1); imgLoadFull(i - 1); } };   // then the neighbours' full images, after the current one (unless the viewer has moved on, or was opened again)
   imgLoadFull(i).then(next, next);
 }
 function imgStep(d) { const k = IMGV.i + d; if (k >= 0 && k < IMGV.list.length) imgShow(k, true); }
@@ -7779,7 +7788,7 @@ function imgStep(d) { const k = IMGV.i + d; if (k >= 0 && k < IMGV.list.length) 
     if (G.mouse && e.button !== 0) return;                       // a right click: the browser's menu
     if (G.mouse) { try { st.setPointerCapture(e.pointerId); } catch {} }
     if (e.isPrimary) G.pts.clear();                              // a first finger: any touch that ended without a word (the browser's menu took it) is forgotten
-    G.pts.set(e.pointerId, { x: e.clientX, y: e.clientY });
+    G.pts.set(e.pointerId, { x: e.clientX, y: e.clientY }); IMGV.down = G.pts.size;
     G.tapped = false;
     if (G.pts.size === 1) { G.mode = ''; G.x0 = e.clientX; G.y0 = e.clientY; G.t0 = Date.now(); G.dx = 0; G.moved = 0; G.multi = false; G.startS = ZOOM.s; }
     else if (G.pts.size === 2) {
@@ -7807,8 +7816,11 @@ function imgStep(d) { const k = IMGV.i + d; if (k >= 0 && k < IMGV.list.length) 
   });
   const up = (e) => {
     if (!G.pts.delete(e.pointerId)) return;
+    IMGV.down = G.pts.size;
     if (G.pts.size < 2) G.d0 = 0;
+    else if (G.pts.size === 2) { const t = two(); G.d0 = t.d; G.s0 = ZOOM.s; G.mid = t; }   // three fingers back to two: the pinch starts again from these two
     if (G.pts.size) return;
+    imgSettle();
     if (ZOOM.s < 1.03 && ZOOM.s !== 1) zoomSet(1);
     const cancelled = e.type === 'pointercancel', now = Date.now();   // the browser took the touch (its menu opened, say): nothing is done with it
     if (G.mode === 'x') {
@@ -7830,6 +7842,7 @@ function imgStep(d) { const k = IMGV.i + d; if (k >= 0 && k < IMGV.list.length) 
   });
   st.addEventListener('dragstart', (e) => { if (G.mouse) e.preventDefault(); });   // a mouse drag moves the picture; it does not lift it. A touch is left alone.
   st.addEventListener('wheel', (e) => { e.preventDefault(); zoomAt(ZOOM.s * Math.exp(-e.deltaY / 300), e.clientX, e.clientY); }, { passive: false });
+  window.addEventListener('resize', () => { if (SHEETS.includes('imgSheet') && ZOOM.s > 1) zoomApply(); });   // a turned phone or a resized window: a zoomed picture is kept inside its new edges
   document.addEventListener('keydown', (e) => { // arrow keys change picture; Tab stays inside the viewer
     if (SHEETS[SHEETS.length - 1] !== 'imgSheet' || e.altKey || e.ctrlKey || e.metaKey) return;
     if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') { e.preventDefault(); imgStep(e.key === 'ArrowLeft' ? -1 : 1); }

@@ -3,6 +3,8 @@
 // <img> at the server's own address), the neighbours loaded ahead, swipe / pinch / pan / double tap and what must not change
 // picture (a still finger, an up-and-down drag, a touch the browser took), the keys, the two buttons and the counter,
 // focus, less motion, and that nothing in the viewer turns off the browser's press-and-hold menu.
+// Sections 8 to 13 are the review of dbc86ba3: the viewer over the document sheet, a preview that is replaced while a finger
+// is on it, which pictures are one message outside a chat bubble, a stale preload, a failed load, three fingers, and a resize.
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 
@@ -16,7 +18,7 @@ const viewer = cut('// The image viewer (#289).', "\n(function () {\n  $('chatFi
 
 // ---- a stand-in page: just enough of an element for the viewer ----
 function harness({ calm = false } = {}) {
-  const T = { now: 1000, timers: [], calm, decodes: [], focused: null, closed: [], opened: [] };
+  const T = { now: 1000, timers: [], calm, decodes: [], focused: null, closed: [], opened: [], win: {} };
   class El {
     constructor(tag) { this.tagName = tag.toUpperCase(); this.children = []; this.parentNode = null; this.attrs = {}; this.style = {}; this.dataset = {}; this.listeners = {}; this.className = ''; this.hidden = false; this.clientWidth = 0; this.clientHeight = 0;
       this.naturalWidth = 0; this.naturalHeight = 0; this.complete = false; this.currentSrc = ''; this.alt = '';
@@ -27,13 +29,15 @@ function harness({ calm = false } = {}) {
       if (tag === 'img') this.decode = () => new Promise((ok, no) => T.decodes.push({ img: el, ok: () => { el.naturalWidth = 1200; el.naturalHeight = 675; el.complete = true; ok(); }, no: () => no(new Error('decode')) }));
     }
     get offsetWidth() { return 0; }
+    get parentElement() { return this.parentNode; }
     appendChild(c) { if (c.parentNode) c.remove(); c.parentNode = this; this.children.push(c); return c; }
     remove() { if (this.parentNode) { this.parentNode.children = this.parentNode.children.filter(x => x !== this); this.parentNode = null; } }
     setAttribute(k, v) { this.attrs[k] = String(v); } getAttribute(k) { return k in this.attrs ? this.attrs[k] : null; } removeAttribute(k) { delete this.attrs[k]; } hasAttribute(k) { return k in this.attrs; }
     addEventListener(n, fn, opts) { (this.listeners[n] ||= []).push({ fn, opts }); }
     fire(n, e) { for (const l of this.listeners[n] || []) l.fn(e); return e; }
     all() { return this.children.flatMap(c => [c, ...c.all()]); }
-    matches(sel) { return sel.split(',').some(s => { s = s.trim(); const m = /^(\w+)?(?:\.([\w-]+))?(?:\.([\w-]+))?(?:\[data-act="([\w-]+)"\])?(\[href\])?$/.exec(s); if (!m) throw new Error('selector not supported here: ' + s);
+    matches(sel) { return sel.split(',').some(s => { s = s.trim(); if (s[0] === '#') return this.id === s.slice(1);
+      const m = /^(\w+)?(?:\.([\w-]+))?(?:\.([\w-]+))?(?:\[data-act="([\w-]+)"\])?(\[href\])?$/.exec(s); if (!m) throw new Error('selector not supported here: ' + s);
       return (!m[1] || this.tagName === m[1].toUpperCase()) && (!m[2] || this.classList.has(m[2])) && (!m[3] || this.classList.has(m[3])) && (!m[4] || this.dataset.act === m[4]) && (!m[5] || this.href != null); }); }
     querySelectorAll(sel) { return this.all().filter(e => e.matches(sel)); }
     querySelector(sel) { return this.querySelectorAll(sel)[0] || null; }
@@ -52,7 +56,7 @@ function harness({ calm = false } = {}) {
     get activeElement() { return T.focused; }, contains: (e) => body.contains(e) };
   const src = [
     'const $ = (id) => ids[id];',
-    'const window = { matchMedia: () => ({ matches: T.calm }) }; const Date = { now: () => T.now };',
+    'const window = { matchMedia: () => ({ matches: T.calm }), addEventListener: (n, fn) => { (T.win[n] ||= []).push(fn); } }; const Date = { now: () => T.now };',
     'const setTimeout = (fn, ms) => { T.timers.push({ fn, ms }); };',
     'const SHEETS = []; const openSheet = (id) => { T.opened.push(id); if (!SHEETS.includes(id)) SHEETS.push(id); }; const closeSheet = (id) => { T.closed.push(id); };',
     'const ATT_SEEN = { 7: { id: 7, name: "upload.png" } }; const attUrl = (a, w) => `/api/operator/attachments/${a.id}${w ? "?w=" + w : ""}`; const attThumbW = () => 640;',
@@ -72,7 +76,7 @@ function harness({ calm = false } = {}) {
   T.events = [];
   const drag = (x0, y0, x1, y1, { ms = 120, steps = 6, end = 'pointerup' } = {}) => { pe('pointerdown', x0, y0); for (let i = 1; i <= steps; i++) { T.now += ms / steps; pe('pointermove', x0 + (x1 - x0) * i / steps, y0 + (y1 - y0) * i / steps); } pe(end, x1, y1); };
   const tap = (x, y) => { pe('pointerdown', x, y); T.now += 60; pe('pointerup', x, y); stage.fire('click', { clientX: x, clientY: y }); T.now += 30; };
-  return { T, app, ids, stage, document, body, btns, tick, cur, pe, drag, tap, sheet, El };
+  return { T, app, ids, stage, document, body, btns, tick, cur, pe, drag, tap, sheet, El, preview, mk };
 }
 const FULL = (p) => `/api/artifact?path=${encodeURIComponent(p)}&raw=1`, THUMB = (p, w) => `/api/artifact-thumb?path=${encodeURIComponent(p)}&w=${w}`;
 const srcs = (sl) => sl.zoom.children.map(i => i.src);
@@ -280,6 +284,7 @@ const srcs = (sl) => sl.zoom.children.map(i => i.src);
 {
   const html = cut('<!-- Full-screen image viewer', '<!-- The full-screen terminal');
   assert.match(html, /role="dialog" aria-modal="true" aria-labelledby="imgTitle"/);
+  assert.match(html, /<div class="sheet-bg" id="imgSheet" data-sheet="img" style="background:#000;padding:0;align-items:stretch;z-index:75">/);
   assert.match(html, /<a class="openlink" id="imgOpen" target="_blank" rel="noopener noreferrer">Full size ↗<\/a>/, 'the Full size link is kept');
   assert.match(html, /<button class="iconbtn" data-act="close-sheet" aria-label="Close">/, 'and the close button');
   assert.match(html, /<button class="imgnav prev" id="imgPrev" data-act="img-prev" aria-label="Previous image" hidden>/); assert.match(html, /<button class="imgnav next" id="imgNext" data-act="img-next" aria-label="Next image" hidden>/);
@@ -306,6 +311,137 @@ const srcs = (sl) => sl.zoom.children.map(i => i.src);
   assert.ok(prevents[2].includes("e.key === 'ArrowLeft' || e.key === 'ArrowRight'") && prevents[3].trim() === 'e.preventDefault();');
   for (const gone of ['touchstart', 'touchmove', 'createObjectURL', 'getContext', 'blob:', 'contextmenu', 'stopPropagation']) assert.ok(!viewer.includes(gone), `not in the viewer: ${gone}`);
   assert.ok(viewer.includes('img.src = e.full;') && viewer.includes('img.decode ? img.decode()'), 'the full image is a plain <img>, decoded before it is shown');
+}
+
+// ---- 8. The viewer is over every sheet a picture can be opened from, and under reading mode ----
+{
+  const z = (id) => { const m = new RegExp(`<div class="sheet-bg([^"]*)" id="${id}"[^>]*>`).exec(page); assert.ok(m, id); const inline = /z-index:\s*(\d+)/.exec(m[0]); if (inline) return +inline[1];
+    for (const cls of m[1].trim().split(/\s+/).filter(Boolean)) { const own = new RegExp(`\\.sheet-bg\\.${cls} \\{[^}]*z-index: (\\d+);`).exec(page); if (own) return +own[1]; }
+    const rule = /\.sheet-bg \{[^}]*z-index: (\d+);/.exec(page); assert.ok(rule, `z-index of ${id}`); return +rule[1]; };
+  const img = z('imgSheet');
+  assert.equal(img, 75);
+  assert.equal(z('artifactModal'), 70, 'the document sheet (item updates, discussions, a Markdown artifact) comes later in the page, so an equal number would cover the viewer');
+  for (const id of ['artifactModal', 'chatSheet', 'peerSheet', 'hostSheet', 'termSheet']) assert.ok(z(id) < img, `the viewer is above ${id}`);
+  assert.ok(z('readSheet') > img, 'and under reading mode');
+  assert.ok(+/\.menu \{ position: fixed; z-index: (\d+);/.exec(page)[1] > img && +/\.toast \{[^}]*z-index: (\d+);/.exec(page)[1] > img, 'and under a menu and a toast');
+  for (const m of page.matchAll(/<div class="sheet-bg[^"]*" id="(\w+)"/g)) if (m[1] !== 'imgSheet') assert.notEqual(z(m[1]), img, `${m[1]} does not share the viewer's level`);
+}
+
+// ---- 9. A preview is never taken off the page while a finger is down (the finger may be on it) ----
+for (const calm of [false, true]) {
+  const h = harness({ calm }), { app, ids, T, btns } = h;
+  app.openArtImage('data/x/a.png', btns[0]);
+  const sl = h.cur(), thumb = sl.thumb, cy = 450;
+  h.pe('pointerdown', 300, cy); T.now += 30; h.pe('pointermove', 250, cy);          // a swipe starts on the preview
+  assert.equal(ids.imgTrack.style.transform, 'translate3d(calc(0 * (100% + 16px) + -50px), 0, 0)');
+  T.decodes[0].ok(); await h.tick();                                                // the full image arrives mid-swipe
+  for (const t of T.timers.splice(0)) t.fn();                                        // and the fade is over
+  assert.equal(sl.fullEl.parentNode, sl.zoom, 'the full image is shown');
+  assert.equal(thumb.parentNode, sl.zoom, `the preview is still on the page while the finger is down (less motion: ${calm})`);
+  assert.equal(thumb.style.visibility, 'hidden', 'only hidden');
+  assert.equal(app.IMGV.later.length, 1); assert.equal(app.IMGV.down, 1);
+  T.now += 30; h.pe('pointermove', 120, cy);
+  assert.equal(ids.imgTrack.style.transform, 'translate3d(calc(0 * (100% + 16px) + -180px), 0, 0)', 'the swipe goes on');
+  T.now += 30; h.pe('pointerup', 120, cy);
+  assert.equal(ids.imgPos.textContent, '2 / 4', 'and ends as a swipe');
+  assert.equal(thumb.parentNode, null, 'the preview is removed once the finger is up'); assert.equal(app.IMGV.later.length, 0); assert.equal(app.IMGV.down, 0);
+  // two fingers: it waits for the last one
+  app.openArtImage('data/x/c.png', btns[3]);
+  const s2 = h.cur();
+  h.pe('pointerdown', 150, cy, { pointerId: 1 }); h.pe('pointerdown', 250, cy, { pointerId: 2, isPrimary: false });
+  assert.equal(T.decodes.at(-1).img.src, FULL('data/x/c.png')); T.decodes.at(-1).ok(); await h.tick(); for (const t of T.timers.splice(0)) t.fn();
+  h.pe('pointerup', 250, cy, { pointerId: 2, isPrimary: false });
+  assert.equal(s2.thumb.parentNode, s2.zoom, 'one finger is still down'); assert.equal(app.IMGV.down, 1);
+  h.pe('pointercancel', 150, cy, { pointerId: 1 });
+  assert.equal(s2.thumb.parentNode, null, 'a touch the browser took counts as lifted');
+  // with no finger down it goes at once (after the fade, or at once with less motion)
+  app.openArtImage('data/x/a.png', btns[0]); const s3 = h.cur(); T.decodes.at(-1).ok(); await h.tick(); for (const t of T.timers.splice(0)) t.fn();
+  assert.equal(s3.thumb.parentNode, null);
+  // closing with a finger down leaves nothing waiting
+  app.openArtImage('data/x/a.png', btns[0]); const s4 = h.cur(); h.pe('pointerdown', 200, cy); T.decodes.at(-1).ok(); await h.tick(); for (const t of T.timers.splice(0)) t.fn();
+  assert.equal(app.IMGV.later.length, 1); app.imgClosed(); assert.equal(app.IMGV.later.length, 0); assert.equal(app.IMGV.down, 0); assert.equal(s4.thumb.parentNode, null);
+  assert.ok(T.events.every(e => e.prevented === false));
+}
+assert.ok(viewer.includes("if (IMGV.down > 0) { el.style.visibility = 'hidden'; IMGV.later.push(el); } else el.remove();"));
+assert.ok(!viewer.includes('sl.thumb.remove()'), 'the preview is only ever removed through imgDrop');
+
+// ---- 10. One message, outside a chat bubble: its text, its uploads and its attached artifact are one set ----
+{
+  const h = harness(), { app, body, El } = h;
+  const box = (cls, parent, id) => { const e = new El('div'); e.className = cls; if (id) e.id = id; parent.appendChild(e); return e; };
+  const pv = (parent, act, key, val) => { const b = new El('button'); b.dataset.act = act; b.dataset[key] = val; b.appendChild(new El('img')); parent.appendChild(b); return b; };
+  const message = (cls) => { // text with two pictures in a grid, one more in a later paragraph, then the strip of uploads
+    const m = box(cls, body), doc = box('doc msg', m), arts = box('arts', doc);
+    const a = pv(arts, 'art-view', 'path', 'data/m/1.png'), b = pv(arts, 'art-view', 'path', 'data/m/2.png'), c = pv(box('p', doc), 'art-view', 'path', 'data/m/3.png');
+    const up = pv(box('attimgs', box('atts', m)), 'att-view', 'id', '7');
+    return { m, a, b, c, up };
+  };
+  const names = (g) => g.list.map(e => e.name);
+  const ALL = ['1.png', '2.png', '3.png', 'upload.png'];
+  for (const cls of ['itupd', 'itupd me', 'xp-b', 'bub them', 'some-other-row']) {
+    const x = message(cls);
+    assert.deepEqual(names(app.imgGroup(x.up)), ALL, `${cls}: an upload opens with the pictures in the text`); assert.equal(app.imgGroup(x.up).i, 3);
+    assert.deepEqual(names(app.imgGroup(x.a)), ALL, `${cls}: a picture in the text opens with the uploads`); assert.equal(app.imgGroup(x.c).i, 2);
+  }
+  // two updates one after the other stay apart
+  const page2 = box('itpage', body), u1 = box('itupd', page2), u2 = box('itupd', page2);
+  const p1 = pv(box('attimgs', box('atts', u1)), 'att-view', 'id', '7'), p2 = pv(box('doc msg', u2), 'art-view', 'path', 'data/m/9.png');
+  assert.deepEqual(names(app.imgGroup(p1)), ['upload.png']); assert.deepEqual(names(app.imgGroup(p2)), ['9.png']);
+  // an update shown inside the document sheet is still its own set; a document's own pictures are one set
+  const view = box('', body, 'modalView'), inner = box('itupd', view), d1 = pv(box('p', view), 'art-view', 'path', 'data/d/1.png'), d2 = pv(box('p', view), 'art-view', 'path', 'data/d/2.png');
+  const i1 = pv(box('doc msg', inner), 'art-view', 'path', 'data/m/8.png');
+  assert.deepEqual(names(app.imgGroup(i1)), ['8.png']);
+  assert.deepEqual(names(app.imgGroup(d2)), ['8.png', '1.png', '2.png'], 'a document: every picture in it'); assert.equal(app.imgGroup(d2).i, 2);
+}
+
+// ---- 11. A full image that arrives for a viewer that has moved on starts no preload; a load that fails first is not left unhandled ----
+{
+  const h = harness(), { app, T, btns } = h;
+  app.openArtImage('data/x/b.jpg', btns[1]);
+  const old = T.decodes[0];
+  app.openArtImage('data/x/b.jpg', btns[1]);                 // opened again at the same place, before the first load answered
+  assert.equal(T.decodes.length, 2);
+  old.ok(); await h.tick();
+  assert.equal(T.decodes.length, 2, 'the old load starts no preload of the neighbours');
+  assert.equal(old.img.parentNode, null);
+  T.decodes[1].ok(); await h.tick();
+  assert.equal(T.decodes.length, 4, 'the current one does');
+  // the load fails before decode() has answered: nothing is reported as unhandled (node ends a test file on an unhandled rejection)
+  app.openImageUrl('one.png', '/t', '/f');
+  const d = T.decodes.at(-1); d.img.onerror(new Error('load failed')); await h.tick(); await new Promise(r => setImmediate(r));
+  d.no(); await h.tick(); await new Promise(r => setImmediate(r));
+  assert.equal(h.cur().full, null); assert.equal(h.cur().thumb.parentNode, h.cur().zoom, 'the preview stays');
+  assert.ok(viewer.includes('loaded.catch(() => {});'));
+}
+
+// ---- 12. Three fingers back to two: the pinch starts again from those two ----
+{
+  const h = harness(), { app, T, btns } = h, cy = 450;
+  app.openArtImage('data/x/a.png', btns[0]);
+  h.pe('pointerdown', 150, cy, { pointerId: 1 }); h.pe('pointerdown', 250, cy, { pointerId: 2, isPrimary: false });
+  h.pe('pointermove', 100, cy, { pointerId: 1 }); h.pe('pointermove', 300, cy, { pointerId: 2, isPrimary: false });
+  assert.equal(app.ZOOM.s, 2);
+  h.pe('pointerdown', 200, 700, { pointerId: 3, isPrimary: false });
+  h.pe('pointermove', 20, cy, { pointerId: 1 }); assert.equal(app.ZOOM.s, 2, 'three fingers do nothing');
+  h.pe('pointerup', 300, cy, { pointerId: 2, isPrimary: false });                        // fingers 1 (20, 450) and 3 (200, 700) are left, 308 px apart
+  const x = app.ZOOM.x, y = app.ZOOM.y;
+  h.pe('pointermove', 21, cy, { pointerId: 1 });
+  assert.ok(Math.abs(app.ZOOM.s - 2) < 0.01, `no jump when a third finger lifts (${app.ZOOM.s})`); assert.ok(Math.abs(app.ZOOM.x - x) < 2 && Math.abs(app.ZOOM.y - y) < 2);
+  h.pe('pointerup', 200, 700, { pointerId: 3, isPrimary: false }); h.pe('pointerup', 21, cy, { pointerId: 1 });
+  assert.equal(app.IMGV.down, 0); assert.ok(Math.abs(app.ZOOM.s - 2) < 0.01);
+}
+
+// ---- 13. A resize while zoomed in keeps the picture inside its new edges ----
+{
+  const h = harness(), { app, T, btns, stage } = h;
+  assert.equal((T.win.resize || []).length, 1);
+  app.openArtImage('data/x/a.png', btns[0]); T.decodes[0].ok(); await h.tick();
+  app.zoomSet(3); h.drag(100, 450, 2000, 450);
+  assert.equal(app.ZOOM.x, 390, 'at the left edge of a 390 px stage at 3x');
+  stage.clientWidth = 300; stage.clientHeight = 600; T.win.resize[0]();
+  assert.equal(app.ZOOM.x, 300, 'the new stage is narrower: the picture is brought back inside it'); assert.match(h.cur().zoom.style.transform, /translate\(300px, 0px\) scale\(3\)/);
+  app.zoomSet(1); app.ZOOM.x = 0; stage.clientWidth = 390; T.win.resize[0](); assert.equal(h.cur().zoom.style.transform, '', 'at normal size a resize changes nothing');
+  app.SHEETS.length = 0; app.ZOOM.s = 2; app.ZOOM.x = 9999; T.win.resize[0](); assert.equal(app.ZOOM.x, 9999, 'with the viewer closed it does nothing');
 }
 
 console.log('dashboard_image_viewer: ok');
