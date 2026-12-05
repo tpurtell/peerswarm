@@ -4392,6 +4392,7 @@ function runwayOf(r) { // null when nothing is known. kind: short (runs out befo
   }
   const margin = r.hours - r.untilReset;
   if (margin === Infinity) return { kind: 'over', margin, num: '', text: 'lasts past reset', long: 'nothing used yet this week: lasts past the weekly reset' };
+  if (Math.abs(margin) < 1 / 60) return { kind: 'over', margin: 0, num: '\u00b10', text: 'lasts to the reset', long: 'runs out right at the weekly reset' };   // under a minute either way
   if (margin > RUNWAY_CAP_H) return { kind: 'over', margin, num: '+>7d', text: 'lasts +>7d', long: 'lasts more than 7 days past the weekly reset' };
   if (margin > 0) return { kind: 'over', margin, num: '+' + spanText(margin), text: `lasts +${spanText(margin)}`, long: `lasts ${spanText(margin, true)} past the weekly reset` };
   return { kind: 'short', margin, num: '\u2212' + spanText(-margin), text: `runs out \u2212${spanText(-margin)}`, long: `runs out ${spanText(-margin, true)} before the weekly reset` };
