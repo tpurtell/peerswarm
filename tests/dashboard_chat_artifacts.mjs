@@ -1,7 +1,8 @@
 // Artifacts linked in a chat or mail message (item #213), in src/dashboard.html.
 // A Markdown link or image whose address is a file in the artifact store is drawn by what the file is: a small
 // preview for an image, the document viewer for a .md, a chip for anything else. Runs the page's own renderer.
-// Covers: which file is which, the preview markup, the grid, the chip, escaping, what is never drawn, and the viewer.
+// Covers: which file is which, the preview markup, the grid, the chip, escaping and what is never drawn.
+// The image viewer a preview opens has its own file: dashboard_image_viewer.mjs.
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 
@@ -16,11 +17,6 @@ const src = [
   'const peerOf = () => null; const relArtifact = (p) => (String(p).startsWith("/store/work/") ? String(p).slice(12) : /^data\\//.test(p) ? p : null);',
   'const chip = (t, id) => `<chip:${t}:${id}>`; const chatBodyRef = (_, read) => read();',
   'function urlHost(u) { try { return new URL(u).host; } catch { return ""; } }',
-  'const sheet = { opened: [], els: {}, images: [] };',
-  'const $ = (id) => (sheet.els[id] ||= { id, attrs: {}, style: {}, getAttribute(k) { return k === "href" ? this.href : this.attrs[k]; } });',
-  'class Image { constructor() { sheet.images.push(this); } }',
-  'const ZOOM = { pts: new Map() }; const zoomSet = () => {}; const openSheet = (id) => sheet.opened.push(id);',
-  'const ATT_SEEN = { 7: { id: 7, name: "upload.png" } }; const attUrl = (a, w) => `/api/operator/attachments/${a.id}${w ? "?w=" + w : ""}`; const attThumbW = () => 640;',
   cut('function esc(s) {', 'function fmtTok(n)'),
   cut('function isLinkPath(p) {', '\n'),
   cut('function artifactByPath(path) {', '\n'),
@@ -29,8 +25,7 @@ const src = [
   cut('function isRawJobFilePath(rel) {', '\n}\n') + '\n}',
   cut('function extHtml(md) {', 'function renderGhInbound'),
   cut('let MD_EXTERNAL = false;', 'function jsonTree('),
-  cut('function openImage(id) {', '(function () {'),
-  'return { mdBody, mdLine, mdDoc, artKind, artName, artThumbUrl, artFullUrl, artImage, artFile, artLink, artGrid, artAttached, openArtImage, openImage, sheet, SNAP, setExternal: (v) => { MD_EXTERNAL = v; } };',
+  'return { mdBody, mdLine, mdDoc, artKind, artName, artThumbUrl, artFullUrl, artImage, artFile, artLink, artGrid, artAttached, SNAP, setExternal: (v) => { MD_EXTERNAL = v; } };',
 ].join('\n');
 const app = new Function(src)();
 const count = (h, needle) => h.split(needle).length - 1;
@@ -173,25 +168,10 @@ const THUMB = (p, w) => `/api/artifact-thumb?path=${encodeURIComponent(p)}&amp;w
   assert.ok(page.includes('${attStrip(m.attachments)}${m.artifact_path ? `<div class="arts">${artAttached(m.artifact_path)}</div>` : \'\'}'), 'and so does a chat bubble');
 }
 
-// ---- 8. A tap opens the image viewer: the 320 preview at once, then the full image ----
+// ---- 8. A tap on a preview opens the image viewer, with the preview that was tapped (the viewer: dashboard_image_viewer.mjs) ----
 {
-  const p = 'data/2026/12/03/ernie-min.png', full = `/api/artifact?path=${encodeURIComponent(p)}&raw=1`, thumb = `/api/artifact-thumb?path=${encodeURIComponent(p)}&w=320`;
-  app.openArtImage(p);
-  const s = app.sheet;
-  assert.deepEqual(s.opened, ['imgSheet']);
-  assert.equal(s.els.imgTitle.textContent, 'ernie-min.png');
-  assert.equal(s.els.imgFull.src, thumb, 'the small one shows while the full image loads');
-  assert.equal(s.els.imgOpen.href, full);
-  assert.equal(s.images.at(-1).src, full);
-  s.images.at(-1).onload();
-  assert.equal(s.els.imgFull.src, full, 'then the full image takes its place');
-
-  app.openImage(7);                                        // an uploaded attachment still opens the same way
-  assert.equal(s.els.imgTitle.textContent, 'upload.png');
-  assert.equal(s.els.imgFull.src, '/api/operator/attachments/7?w=640'); assert.equal(s.els.imgOpen.href, '/api/operator/attachments/7');
-  s.images.at(-2).onload();
-  assert.equal(s.els.imgFull.src, '/api/operator/attachments/7?w=640', 'an image that finishes loading after another was opened does not replace it');
-  assert.ok(page.includes("'art-view'(d) { openArtImage(d.path); },"));
+  assert.ok(page.includes("'art-view'(d, el) { openArtImage(d.path, el); },"));
+  assert.ok(page.includes("'att-view'(d, el) { openImage(d.id, el); },"));
 }
 
 console.log('dashboard_chat_artifacts: ok');
