@@ -4290,6 +4290,7 @@ pub(crate) fn agy_profile_dir_for_account(
 
 /// Returns true when two `agy` account configurations resolve to distinct Antigravity profile
 /// directories (e.g. primary `agy` vs secondary `agy2` with separate conversation databases).
+#[allow(dead_code)]
 pub(crate) fn accounts_use_separate_agy_profiles(
     home: &Path,
     a: Option<&crate::config::AccountConfig>,

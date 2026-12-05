@@ -237,10 +237,12 @@ fn switch_account_impl(
         }
     };
 
-    // Re-evaluate immediately before committing to an automatic relaunch.
-    // A real quota diagnostic may block a peer while subagents are still
-    // running; only a trusted depleted reading AND safe idle pane permit it.
-    let relaunch_evidence = if automatic {
+    // Re-evaluate immediately before committing to an automatic cutoff switch.
+    // Still require a trusted numerical depletion reading and healthy standby
+    // candidate, but act immediately at the cutoff for all peers (`kill -9` +
+    // relaunch on standby) without deferring behind active turns, subagents,
+    // shells, or waiters.
+    if automatic {
         let accounts = list_accounts(conn, Some(peer_id))?;
         let now = Utc::now();
         let Some(active) = accounts.iter().find(|a| a.is_active) else { return Ok(None); };
@@ -250,24 +252,7 @@ fn switch_account_impl(
                 ws.config.budget.failover_cooldown_secs, now).is_none_or(|a| a.account_id != chosen_id) {
             return Ok(None);
         }
-        let Ok(health) = tmux::probe_peer_health(ws, conn, peer_id) else { return Ok(None); };
-        if !health.pane_alive || health.waiter_alive || !matches!(health.status.as_str(), "idle" | "quota_exhausted") {
-            return Ok(None);
-        }
-        // Bind the idle screen evidence to the exact resolved pane, live PID, and container/ownership
-        // identity so `respawn-pane -k` can verify them atomically inside tmux (#145 R4 I8).
-        let Some((pane, _)) = tmux::live_pane_for_workspace(ws, &health.tmux_target) else { return Ok(None); };
-        if health.pane_pid != Some(pane.pid) {
-            return Ok(None);
-        }
-        let Ok(screen) = tmux::capture_pane_for_pane(&pane, 0) else { return Ok(None); };
-        let screen_status = tmux::classify_screen(&peer_cfg.cli, &screen).0;
-        if !matches!(screen_status, "idle" | "quota_exhausted")
-            || !tmux::no_work_to_interrupt_proven(conn, peer_id, &peer_cfg.cli, &screen).unwrap_or(false) {
-            return Ok(None);
-        }
-        Some(tmux::GuardedRelaunchEvidence { pane, screen })
-    } else { None };
+    }
     let now = now_iso();
     let tx = conn.unchecked_transaction()?;
     tx.execute(
@@ -278,29 +263,25 @@ fn switch_account_impl(
     )?;
     tx.execute(
         "UPDATE peers SET active_account_id = ?1,
+                          status_evidence = NULL,
+                          status_dismissed_status = NULL,
+                          status_dismissed_hash = NULL,
+                          status_dismissed_at = NULL,
                           breaker_state = CASE WHEN breaker_reason LIKE '%quota%' OR breaker_reason LIKE '%limit%' THEN 'closed' ELSE breaker_state END,
                           breaker_reason = CASE WHEN breaker_reason LIKE '%quota%' OR breaker_reason LIKE '%limit%' THEN NULL ELSE breaker_reason END
          WHERE id = ?2",
         params![chosen_id, peer_id],
     )?;
 
-    let home = std::env::var("HOME")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|_| std::path::PathBuf::from("/root"));
-    let separate_agy_profile = peer_cfg.cli == "agy"
-        && usage::accounts_use_separate_agy_profiles(
-            &home,
-            peer_cfg.find_account(&from_account).as_ref(),
-            peer_cfg.find_account(&chosen_id).as_ref(),
-        );
-
-    let relaunched = tmux::relaunch_peer_with_active_account_guarded(ws, &tx, peer_id, relaunch_evidence.as_ref())?;
+    let mode = if automatic {
+        tmux::RelaunchMode::AutoImmediate
+    } else {
+        tmux::RelaunchMode::Manual
+    };
+    let relaunched = tmux::relaunch_peer_with_active_account_mode(ws, &tx, peer_id, mode)?;
     if automatic && !relaunched { return Ok(None); } // rollback the tentative account switch
     tx.commit()?;
     drop(input_guard);
-    if relaunched && separate_agy_profile {
-        tmux::schedule_account_switch_kickoff(ws, peer_id, &from_account, &chosen_id);
-    }
     let mut probed = false;
     if relaunched && probe_after {
         if peer_cfg.cli == "agy" {
@@ -316,6 +297,9 @@ fn switch_account_impl(
                 .flatten()
                 .is_some();
         }
+    }
+    if relaunched {
+        tmux::schedule_account_switch_kickoff(ws, peer_id, &from_account, &chosen_id);
     }
 
     log_event(
@@ -536,7 +520,7 @@ pub fn evaluate_auto_failover(ws: &Workspace, conn: &Connection) -> Result<Vec<A
                 format!("auto-failover: {} confirmed depleted", active.account_id)
             } else {
                 format!(
-                    "auto-failover: {} at {:.1}% <= {:.0}% threshold (idle)",
+                    "auto-failover: {} at {:.1}% <= {:.0}% cutoff (immediate switch)",
                     active.account_id,
                     eff_rem.unwrap_or(0.0),
                     ws.config.budget.failover_below_pct
@@ -553,14 +537,14 @@ pub fn evaluate_auto_failover(ws: &Workspace, conn: &Connection) -> Result<Vec<A
                 true,
             )?;
             let Some(sw) = result else {
-                // One actionable alert per active account/depletion episode,
-                // not a stream on every collector tick. No auto-relaunch
-                // without positive proof that work will not be interrupted.
+                // One alert per active account/depletion episode when switch could not run
+                // (e.g. operator currently holds terminal control, another input operation is
+                // holding the lock, or no owned peer tmux pane exists).
                 if crate::db::get_meta(conn, &deferred_key).as_deref() != Some(active.account_id.as_str()) {
-                    let message = format!("Automatic account failover deferred for {peer_id}[{}]: unable to confirm an idle, work-free terminal or another input operation is active. No session restarted; wait for work to finish or decide explicitly.", active.account_id);
+                    let message = format!("Automatic account failover deferred for {peer_id}[{}]: terminal input lock busy, operator holds terminal control, or peer tmux pane is missing/unowned. Will retry automatically once clear.", active.account_id);
                     log_event(conn, "account.failover_deferred", "system", &message, None)?;
                     mail::send_mail(ws, conn, mail::SendMailInput {
-                        from_peer: peer_id, to_target: "operator", subject: "Account failover deferred; active work protected",
+                        from_peer: peer_id, to_target: "operator", subject: "Account failover deferred; waiting on terminal lock or pane",
                         body: &message, kind: "chat", priority: "high", item_id: None,
                         tier_hint: None, thread_id: None, artifact_path: None, allow_nudge: true,
                     })?;

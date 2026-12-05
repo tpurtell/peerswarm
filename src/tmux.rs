@@ -4032,25 +4032,49 @@ pub fn relaunch_peer_with_active_account(
     conn: &Connection,
     peer_id: &str,
 ) -> Result<bool> {
-    relaunch_peer_with_active_account_guarded(ws, conn, peer_id, None)
+    relaunch_peer_with_active_account_mode(ws, conn, peer_id, RelaunchMode::Manual)
 }
 
-/// Screen evidence bound to the exact resolved pane and live process for automatic account-switch
-/// relaunch (#145 R4 I8).
+/// Screen evidence bound to the exact resolved pane and live process for guarded relaunch tests.
 pub(crate) struct GuardedRelaunchEvidence {
     pub pane: PaneProcess,
     pub screen: String,
 }
 
+pub(crate) enum RelaunchMode<'a> {
+    /// Explicit operator switch/relaunch: errors on unowned/ambiguous panes; `kill -9` + respawn.
+    Manual,
+    /// Automatic cutoff failover: silently declines unowned/missing panes; immediately `kill -9` + respawn.
+    AutoImmediate,
+    /// Legacy idle-guarded relaunch pinned to exact captured screen evidence.
+    #[cfg_attr(not(test), allow(dead_code))]
+    Guarded(&'a GuardedRelaunchEvidence),
+}
+
+#[cfg(test)]
 pub(crate) fn relaunch_peer_with_active_account_guarded(
     ws: &Workspace,
     conn: &Connection,
     peer_id: &str,
     evidence: Option<&GuardedRelaunchEvidence>,
 ) -> Result<bool> {
+    let mode = match evidence {
+        Some(ev) => RelaunchMode::Guarded(ev),
+        None => RelaunchMode::Manual,
+    };
+    relaunch_peer_with_active_account_mode(ws, conn, peer_id, mode)
+}
+
+pub(crate) fn relaunch_peer_with_active_account_mode(
+    ws: &Workspace,
+    conn: &Connection,
+    peer_id: &str,
+    mode: RelaunchMode<'_>,
+) -> Result<bool> {
     if !tmux_available() {
         return Ok(false);
     }
+    let _lifecycle_guard = acquire_peer_lifecycle_lock(ws, Duration::from_secs(15))?;
     let peer = ws
         .config
         .peers
@@ -4059,10 +4083,11 @@ pub(crate) fn relaunch_peer_with_active_account_guarded(
     let target = ws.tmux_target_for(peer_id);
     let scoped_tag = scoped_target_tag(ws, &target);
     let (_sess, win) = ws.tmux_session_for(peer_id);
+    let fail_silent = !matches!(mode, RelaunchMode::Manual);
     let pane = match resolve_exact_pane_for_workspace(ws, &target)? {
         ExactPaneLookup::Found(pane) => {
             if let Err(err) = verify_peer_pane_ownership(ws, peer_id, &pane, "relaunch") {
-                if evidence.is_some() {
+                if fail_silent {
                     return Ok(false);
                 }
                 return Err(err);
@@ -4070,17 +4095,16 @@ pub(crate) fn relaunch_peer_with_active_account_guarded(
             pane
         }
         ExactPaneLookup::NotFound => {
-            // The automatic (evidence) path declines whoever holds the target, with no further
-            // tmux call that could turn the decline into an error. An explicit relaunch reports
-            // absent only if nothing unverified holds the target, and refuses otherwise.
-            if evidence.is_some() {
+            // Automatic paths decline whoever holds the target without turning the decline into
+            // an error. An explicit relaunch reports absent only if nothing unverified holds it.
+            if fail_silent {
                 return Ok(false);
             }
             let Some(pane_id) = unverified_target_occupant(ws, &target)? else { return Ok(false) };
             bail!("refusing to relaunch {peer_id}: pane {pane_id} in tmux target '{target}' has no verified PeerSwarm ownership");
         }
         ExactPaneLookup::Ambiguous(msg) => {
-            if evidence.is_some() {
+            if fail_silent {
                 return Ok(false);
             }
             bail!("refusing to relaunch {peer_id}: {msg}");
@@ -4090,7 +4114,19 @@ pub(crate) fn relaunch_peer_with_active_account_guarded(
     let mut sessions = SessionsStore::load(&ws.sessions_path);
     let active_acc_id = crate::accounts::active_account_id(conn, peer_id)?;
     let active_acc = peer.find_account(&active_acc_id);
-    let plan = build_launch_plan(ws, peer_id, peer, active_acc.as_ref(), &mut sessions, false);
+    // When switching Antigravity into a profile with no prior conversation in this worktree,
+    // start fresh rather than passing `--continue` (which could fail or resume an unrelated dir).
+    let agy_target_session = if peer.cli == "agy" && peer.session_id.is_none() {
+        let home = std::env::var("HOME")
+            .map(PathBuf::from)
+            .unwrap_or_else(|_| PathBuf::from("/root"));
+        let new_profile_dir = crate::usage::agy_profile_dir_for_account(&home, active_acc.as_ref());
+        crate::usage::resolve_agy_live_root_session_id_in(&new_profile_dir, ws, peer_id)
+    } else {
+        None
+    };
+    let launch_fresh = peer.cli == "agy" && peer.session_id.is_none() && agy_target_session.is_none();
+    let plan = build_launch_plan(ws, peer_id, peer, active_acc.as_ref(), &mut sessions, launch_fresh);
     let shell_cmd = render_shell_command(
         ws,
         peer_id,
@@ -4100,25 +4136,42 @@ pub(crate) fn relaunch_peer_with_active_account_guarded(
         &plan.argv,
     );
 
-    let expectation = if let Some(ev) = evidence {
-        let resolved_proc = PaneProcess::from_resolved(&pane, &target);
-        if pane.dead || resolved_proc != ev.pane {
-            return Ok(false);
+    let mut temp_remain_on_exit = false;
+    let expectation = match mode {
+        RelaunchMode::Guarded(ev) => {
+            let resolved_proc = PaneProcess::from_resolved(&pane, &target);
+            if pane.dead || resolved_proc != ev.pane {
+                return Ok(false);
+            }
+            // Reobserve the same live, owned pane and refuse changed/non-idle
+            // evidence. This is a readiness check, not a claim that the vendor UI
+            // cannot change between capture and the identity-guarded operation.
+            let Ok(current) = capture_pane_for_pane(&ev.pane, 0) else {
+                return Ok(false);
+            };
+            if current != ev.screen || !no_work_to_interrupt_proven(conn, peer_id, &peer.cli, &current).unwrap_or(false) {
+                return Ok(false);
+            }
+            RespawnExpectation::LivePid(ev.pane.pid)
         }
-        // Reobserve the same live, owned pane and refuse changed/non-idle
-        // evidence. This is a readiness check, not a claim that the vendor UI
-        // cannot change between capture and the identity-guarded operation.
-        let Ok(current) = capture_pane_for_pane(&ev.pane, 0) else {
-            return Ok(false);
-        };
-        if current != ev.screen || !no_work_to_interrupt_proven(conn, peer_id, &peer.cli, &current).unwrap_or(false) {
-            return Ok(false);
+        RelaunchMode::Manual | RelaunchMode::AutoImmediate if pane.dead => {
+            RespawnExpectation::MustBeDead
         }
-        RespawnExpectation::LivePid(ev.pane.pid)
-    } else if pane.dead {
-        RespawnExpectation::MustBeDead
-    } else {
-        RespawnExpectation::DeadOrPid(pane.pid)
+        RelaunchMode::Manual | RelaunchMode::AutoImmediate => {
+            // Immediately `kill -9` (SIGKILL) the verified peer process tree before respawning
+            // the target account so old CLIs/subagents exit right away instead of stalling on
+            // graceful shutdown or deferring cutoff failover. Always set `remain-on-exit on`
+            // on the window first (even if config says true, the live window may not have it
+            // set yet) so SIGKILL never closes the tmux pane before `respawn-pane` runs.
+            let _ = tmux_cmd(&["set-window-option", "-t", &pane.window_id, "remain-on-exit", "on"]);
+            if !ws.config.tmux.remain_on_exit {
+                temp_remain_on_exit = true;
+            }
+            if let Some(verified) = capture_verified_pane_process(&pane) {
+                let _ = terminate_verified_pane_process(peer, &verified, true, true);
+            }
+            RespawnExpectation::DeadOrPid(pane.pid)
+        }
     };
 
     let respawned = respawn_exact_pane_guarded(
@@ -4133,16 +4186,15 @@ pub(crate) fn relaunch_peer_with_active_account_guarded(
         ws.config.tmux.fixed_window_size(),
         &format!("{peer_id} while switching to {active_acc_id}"),
     )?;
+    if temp_remain_on_exit {
+        let _ = tmux_cmd(&["set-window-option", "-t", &pane.window_id, "remain-on-exit", "off"]);
+    }
     if !respawned {
         return Ok(false);
     }
 
     let effective_session_id: Option<String> = if peer.cli == "agy" && peer.session_id.is_none() {
-        let home = std::env::var("HOME")
-            .map(PathBuf::from)
-            .unwrap_or_else(|_| PathBuf::from("/root"));
-        let new_profile_dir = crate::usage::agy_profile_dir_for_account(&home, active_acc.as_ref());
-        crate::usage::resolve_agy_live_root_session_id_in(&new_profile_dir, ws, peer_id)
+        agy_target_session
     } else {
         Some(plan.session_id.clone())
     };
@@ -4188,7 +4240,7 @@ pub(crate) fn schedule_account_switch_kickoff(
     };
     let respawned_at = crate::terminal::boot_ms();
     let prompt = format!(
-        "activate peerswarm (account switched {from_account} -> {to_account} for {peer_id}; run `peerswarm activate --peer {peer_id}` to inspect unread mail, active items, running jobs, and resume coordinating)"
+        "activate peerswarm (account switched {from_account} -> {to_account} for {peer_id}; run `peerswarm activate --peer {peer_id}` and `peerswarm job list --all --peer {peer_id}` to inspect unread mail, active items, reattach to running durable jobs, and resume or respawn any interrupted subagents)"
     );
     let bg_cli = peer_cfg.cli.clone();
     let bg_post = peer_cfg.post_start_commands.clone();
@@ -5950,14 +6002,15 @@ fn classify_screen_inner(cli: &str, raw_screen: &str, detect_limits: bool) -> (&
         Regex::new(concat!(
             r"(?im)^(?:[ \t│┃|•●■✕✖✗✘⚠⎿!]*(?:api[ \t]+error|error)(?:[ \t]*\(\d{3}\))?:[ \t]*(?:\d{3}[ \t]+)?|[ \t│┃|■✕✖✗✘⚠⎿!]*)",
             r"(?P<signal>\b(?:",
-            r"(?:you(?:['’]ve|[ \t]+have)?[ \t]+)?(?:reached|hit|exceeded)[ \t]+(?:your[ \t]+(?:weekly[ \t]+|usage[ \t]+|spending[ \t]+)?(?:limit|cap)|(?:weekly|usage|spending)[ \t]+limit|spending[ \t]+cap)|",
-            r"(?:you[ \t]+(?:have[ \t]+)?(?:exhausted[ \t]+your[ \t]+capacity|exceeded[ \t]+your[ \t]+current[ \t]+quota))|",
-            r"(?:your[ \t]+)?(?:(?:weekly|usage)[ \t]+(?:quota[ \t]+)?limit|spending[ \t]+(?:cap|limit)|billing[ \t]+hard[ \t]+limit|quota)[: \t·—-]{1,28}(?:(?:has[ \t]+been|is)[ \t]+)?(?:reached|exceeded|exhausted|0%[ \t]*left)|",
-            r"(?:you(?:['’]re|[ \t]+are)?[ \t]+)?out[ \t]+of[ \t]+(?:usage|quota|credits)|",
-            r"(?:your[ \t]+)?credit[ \t]+balance[ \t]+(?:is[ \t]+)?(?:too[ \t]+low|insufficient|exhausted|zero)|",
-            r"authentication[ \t]+failed|(?:you(?:['’]re|[ \t]+are)[ \t]+)?not[ \t]+signed[ \t]+in|",
-            r"please[ \t]+(?:log[ \t]*in|sign[ \t]+in)|(?:your[ \t]+)?session[ \t]+expired",
-            r")\b)"
+            r"(?:you(?:['’]ve|[ \t]+have)?[ \t]+)?(?:reached|hit|exceeded)[ \t]+(?:your[ \t]+(?:weekly[ \t]+|usage[ \t]+|spending[ \t]+)?(?:limit|cap)|(?:weekly|usage|spending)[ \t]+limit|spending[ \t]+cap)\b|",
+            r"(?:you[ \t]+(?:have[ \t]+)?(?:exhausted[ \t]+your[ \t]+capacity|exceeded[ \t]+your[ \t]+current[ \t]+quota))\b|",
+            r"(?:your[ \t]+)?(?:(?:weekly|usage)[ \t]+(?:quota[ \t]+)?limit|spending[ \t]+(?:cap|limit)|billing[ \t]+hard[ \t]+limit|quota)[: \t·—-]{1,28}(?:(?:has[ \t]+been|is)[ \t]+)?(?:reached|exceeded|exhausted|0%[ \t]*left)\b|",
+            r"you(?:['’]re|[ \t]+are)[ \t]+out[ \t]+of[ \t]+(?:usage|quota|credits)\b|",
+            r"out[ \t]+of[ \t]+(?:usage|quota|credits)(?:[ \t]*[.!:,·—-]|[ \t]*$)|",
+            r"(?:your[ \t]+)?credit[ \t]+balance[ \t]+(?:is[ \t]+)?(?:too[ \t]+low|insufficient|exhausted|zero)\b|",
+            r"authentication[ \t]+failed\b|(?:you(?:['’]re|[ \t]+are)[ \t]+)?not[ \t]+signed[ \t]+in\b|",
+            r"please[ \t]+(?:log[ \t]*in|sign[ \t]+in)\b|(?:your[ \t]+)?session[ \t]+expired\b",
+            r"))"
         )).unwrap()
     });
     if let Some(captures) = quota_code_re.captures(&tail).or_else(|| quota_re.captures(&tail)) {

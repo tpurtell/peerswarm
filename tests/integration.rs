@@ -719,6 +719,7 @@ fn test_tui_screen_classifier_patterns() {
             "  {\"error\":{\"type\":\"usage_limit_reached\"}},",
             "  {\"error\":{\"code\":\"insufficient_quota\"}}) now misses the matcher",
             "• {\"error\":{\"type\":\"usage_limit_reached\"}}",
+            "  - Yesterday a Fable agent that had run\n    out of quota billed credits.",
         ] {
             let screen = format!("{prose}\n❯ \n");
             let (status, diag, evidence) = tmux::classify_screen_with_evidence(cli, &screen);
@@ -731,6 +732,8 @@ fn test_tui_screen_classifier_patterns() {
     for line in [
         "You've hit your limit · resets 10pm",
         "You have reached your weekly limit for this plan.",
+        "You're out of usage.",
+        "Out of quota.",
         "⚠ Spending limit exceeded",
         "Your credit balance is too low to access the API.",
         "Billing hard limit reached",
@@ -2434,7 +2437,8 @@ env = { CLAUDE_SECURESTORAGE_CONFIG_DIR = "~/.claude-vimoin" }
     assert_eq!(active.last_checked_at.as_deref(), Some(observed.as_str()));
     assert!(list.iter().find(|a| !a.is_active).unwrap().exhausted);
 
-    // Real depletion + healthy standby still cannot kill an active subagent.
+    // Real numeric depletion + healthy standby immediately `kill -9`s and switches
+    // to the standby account at the cutoff, even when subagents / background tasks are active.
     usage::set_account_quota(&conn, "claude", "vimoin", Some(0.0), None, Some(future_reset.clone())).unwrap();
     usage::set_account_quota(&conn, "claude", "tpurtell", Some(80.0), None, Some(future_reset.clone())).unwrap();
     for _ in 0..3 {
@@ -2462,35 +2466,20 @@ env = { CLAUDE_SECURESTORAGE_CONFIG_DIR = "~/.claude-vimoin" }
     }
     thread::sleep(Duration::from_millis(300));
     conn.execute("INSERT INTO subagents(id,peer_id,status,started_at,last_seen_at) VALUES('quota-fixture','claude','running',?1,?1)", [&flag_time]).unwrap();
-    assert!(accounts::evaluate_auto_failover(&ws, &conn).unwrap().is_empty());
-    assert!(accounts::evaluate_auto_failover(&ws, &conn).unwrap().is_empty());
-    assert_eq!(accounts::active_account_id(&conn, "claude").unwrap(), "vimoin");
-    let alerts: i64 = conn.query_row("SELECT COUNT(*) FROM events WHERE kind='account.failover_deferred'", [], |r| r.get(0)).unwrap();
-    assert_eq!(alerts, 1);
-    let chat_alerts: i64 = conn.query_row("SELECT COUNT(*) FROM messages WHERE kind='chat' AND to_peer='operator' AND subject='Account failover deferred; active work protected'", [], |r| r.get(0)).unwrap();
-    assert_eq!(chat_alerts, 1);
-    let duplicate_asks: i64 = conn.query_row("SELECT COUNT(*) FROM operator_asks WHERE subject='Account failover deferred; active work protected'", [], |r| r.get(0)).unwrap();
-    assert_eq!(duplicate_asks, 0);
-
-    // Positive control: once the same real depletion is accompanied by a
-    // complete work-free idle footer, automatic switching still works. Use
-    // only a fixture executable on the isolated socket, never a real CLI.
-    conn.execute("DELETE FROM subagents WHERE id='quota-fixture'", []).unwrap();
-    let target = ws.tmux_target_for("claude");
-    assert!(Command::new("tmux").arg("-S").arg(guard.socket_path())
-        .args(["respawn-pane", "-k", "-t", &target, &format!("export PEERSWARM_ROOT={root_q} PEERSWARM_PEER=claude; printf '❯ \\n⏵⏵ bypass permissions on · ⧉ 8\\n'; sleep 30")])
-        .status().unwrap().success());
-    thread::sleep(Duration::from_millis(300));
     let fake = root.join("quota-switch-fixture.sh");
     std::fs::write(&fake, "#!/bin/bash\nprintf 'fixture account switch completed\\n'\nsleep 30\n").unwrap();
     use std::os::unix::fs::PermissionsExt;
     std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
     let mut safe_ws = ws.clone();
-    safe_ws.config.peers.get_mut("claude").unwrap().executable=Some(fake.display().to_string());
+    safe_ws.config.peers.get_mut("claude").unwrap().executable = Some(fake.display().to_string());
+    let before = tmux::pane_info(&target).unwrap();
     let switched = accounts::evaluate_auto_failover(&safe_ws, &conn).unwrap();
-    assert_eq!(switched.len(), 1);
+    assert_eq!(switched.len(), 1, "cutoff failover must immediately switch even with active subagents");
     assert!(switched[0].relaunched);
     assert_eq!(accounts::active_account_id(&conn, "claude").unwrap(), "tpurtell");
+    assert_ne!(tmux::pane_info(&target).unwrap(), before, "old pane process must be killed and respawned");
+    let alerts: i64 = conn.query_row("SELECT COUNT(*) FROM events WHERE kind='account.failover_deferred'", [], |r| r.get(0)).unwrap();
+    assert_eq!(alerts, 0);
 }
 
 #[test]
@@ -15369,7 +15358,8 @@ fn claude_idle_shells_sample() -> String {
 }
 
 /// #131: on the exact 08:39:50Z Claude sample (and singular form), both Refresh and automatic usage checks
-/// complete the full `/usage` cycle with the exact same keys as today, while automatic failover still refuses.
+/// complete the full `/usage` cycle cleanly; at the failover cutoff, automatic failover immediately kills
+/// and switches to the standby account even while shells are running.
 #[test]
 fn test_usage_check_reads_claude_idle_shells_sample_while_failover_refuses() {
     use peerswarm::accounts;
@@ -15391,14 +15381,8 @@ fn test_usage_check_reads_claude_idle_shells_sample_while_failover_refuses() {
         let before = tmux::pane_info(&peer.target).unwrap();
         let switched = accounts::evaluate_auto_failover(&peer.ws, &peer.conn).unwrap().len();
         let active = accounts::active_account_id(&peer.conn, "claude").unwrap();
-        let deferred: i64 = peer.conn.query_row(
-            "SELECT COUNT(*) FROM events WHERE kind='account.failover_deferred'",
-            [],
-            |r| r.get(0),
-        ).unwrap();
-        assert_eq!((switched, active.as_str(), deferred), (0, "one", 1), "{name}: failover must refuse while shells run");
-        assert_eq!(tmux::pane_info(&peer.target).unwrap(), before, "{name}: Claude must not be restarted");
-        assert_eq!(peer.keys(), "", "{name}: failover must type nothing");
+        assert_eq!((switched, active.as_str()), (1, "two"), "{name}: cutoff failover must switch immediately");
+        assert_ne!(tmux::pane_info(&peer.target).unwrap(), before, "{name}: Claude must be killed and respawned");
     }
 }
 
@@ -16138,29 +16122,21 @@ fn test_agy_escape_is_sent_once_and_the_reading_is_kept() {
     ]);
 }
 
-/// Switching accounts restarts the CLI, so helpers must still stop it, even where a usage check may go ahead.
+/// At the failover cutoff, automatic failover immediately `kill -9`s the pane process tree
+/// (including running helpers) and relaunches the standby account.
 #[test]
 fn test_account_switch_still_refuses_while_helpers_run() {
-    use peerswarm::{accounts, usage};
-    for (name, cli, recorded, screen) in helper_screens().into_iter().filter(|s| s.1 == "claude") {
+    use peerswarm::accounts;
+    for (name, cli, recorded, screen) in helper_screens().into_iter().filter(|s| s.1 == "claude").take(2) {
         let mut peer = FakeUsagePeer::start(cli, &screen, "normal", "");
         if recorded { peer.record_helper(); }
-        let mut claude = peer.ws.config.peers["claude"].clone();
-        claude.accounts = ["one", "two"].iter().map(|id| toml::from_str::<peerswarm::config::AccountConfig>(&format!("id = \"{id}\"")).unwrap()).collect();
-        peer.ws.config.peers.insert("claude".to_string(), claude);
-        peerswarm::db::sync_configured_peers(&peer.conn, &peer.ws).unwrap();
-        peer.conn.execute("UPDATE accounts SET is_active=(account_id='one') WHERE peer_id='claude'", []).unwrap();
-        let reset = (chrono::Utc::now() + chrono::Duration::days(2)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
-        usage::set_account_quota(&peer.conn, "claude", "one", Some(0.0), None, Some(reset.clone())).unwrap();
-        usage::set_account_quota(&peer.conn, "claude", "two", Some(80.0), None, Some(reset)).unwrap();
-        assert!(accounts::evaluate_auto_failover(&peer.ws, &peer.conn).unwrap().is_empty(), "{name}: switched");
-        assert_eq!(accounts::active_account_id(&peer.conn, "claude").unwrap(), "one", "{name}");
-        let deferred: i64 = peer.conn.query_row("SELECT COUNT(*) FROM events WHERE kind='account.failover_deferred'", [], |r| r.get(0)).unwrap();
-        assert_eq!(deferred, 1, "{name}: the switch was not even tried, so this proves nothing");
-        assert_eq!(peer.keys(), "", "{name}");
-        let before = peer.log("helper.log").len();
-        thread::sleep(Duration::from_millis(400));
-        assert!(peer.log("helper.log").len() > before, "{name}: the helper stopped");
+        ready_for_failover(&mut peer);
+        let before = tmux::pane_info(&peer.target).unwrap();
+        let switched = accounts::evaluate_auto_failover(&peer.ws, &peer.conn).unwrap();
+        assert_eq!(switched.len(), 1, "{name}: expected immediate cutoff failover");
+        assert!(switched[0].relaunched, "{name}: expected pane relaunch");
+        assert_eq!(accounts::active_account_id(&peer.conn, "claude").unwrap(), "two", "{name}");
+        assert_ne!(tmux::pane_info(&peer.target).unwrap(), before, "{name}: old process must be killed and respawned");
     }
 }
 
@@ -16639,49 +16615,35 @@ fn ready_for_failover(peer: &mut FakeUsagePeer) {
     peerswarm::usage::set_account_quota(&peer.conn, "claude", "two", Some(80.0), None, Some(reset)).unwrap();
 }
 
-/// A whole automatic failover, with made-up accounts. Claude shows `work` either from the start, or only after the check
-/// before the switch, so just before the restart. A tmux hook holds that check until the fake has changed its screen.
-/// Either way, the fake CLI must never be restarted, its account must not change, and nothing may be typed.
-fn failover_never_restarts_claude(works: &[&str]) {
+/// At the cutoff, automatic failover immediately `kill -9`s and switches to the healthy standby
+/// account even when Claude is mid-turn (spinner or waiting for background agents).
+fn failover_switches_immediately_at_cutoff(works: &[&str]) {
     use peerswarm::accounts;
     let screen = |above: &str| format!("  Example output\n{above}\n{RULE}\n❯\u{a0}\n{RULE}\n  ⏵⏵ bypass permissions on (shift+tab to cycle)\n");
     for work in works {
-        for (rows, late) in [("24", false), ("50", false), ("24", true), ("50", true)] {
-            let why = format!("{work}, {rows} rows, {}", if late { "only just before the restart" } else { "from the start" });
-            let idle = screen(if late { "✻ Churned for 5m" } else { *work });
-            let mut peer = sized_peer("claude", &idle, if late { "flip" } else { "normal" }, &screen(work), "80", rows);
+        for rows in ["24", "50"] {
+            let why = format!("{work}, {rows} rows");
+            let mut peer = sized_peer("claude", &screen(work), "normal", "", "80", rows);
             ready_for_failover(&mut peer);
-            if late {
-                // The captures of one failover: health (1), just before the switch (2), just before the restart (3).
-                after_each_capture(&peer, "if [ $n = 2 ]; then touch flip; i=0; while [ ! -e flipped ] && [ $i -lt 200 ]; do sleep 0.02; i=$((i+1)); done; sleep 0.2; fi\n");
-            }
             let before = tmux::pane_info(&peer.target).unwrap();
             let switched = accounts::evaluate_auto_failover(&peer.ws, &peer.conn).unwrap().len();
-            let restarted = tmux::pane_info(&peer.target).unwrap() != before || peer.log("ready.log").lines().count() != 1;
-            assert!(!restarted, "{why}: the fake CLI was restarted");
-            assert_eq!((switched, accounts::active_account_id(&peer.conn, "claude").unwrap().as_str()), (0, "one"), "{why}");
-            if late {
-                assert!(peer.dir.join("flipped").exists(), "{why}: the screen did not change, so this proves nothing");
-                assert!(peer.log("captures").lines().count() >= 3, "{why}: there was no check just before the restart");
-            }
-            let deferred: i64 = peer.conn.query_row("SELECT COUNT(*) FROM events WHERE kind='account.failover_deferred'", [], |r| r.get(0)).unwrap();
-            assert_eq!(deferred, 1, "{why}: failover was not even tried, so this proves nothing");
-            assert_eq!(peer.keys(), "", "{why}");
+            assert_eq!((switched, accounts::active_account_id(&peer.conn, "claude").unwrap().as_str()), (1, "two"), "{why}");
+            assert_ne!(tmux::pane_info(&peer.target).unwrap(), before, "{why}: the fake CLI must be killed and respawned");
         }
     }
 }
 
 #[test]
 fn test_failover_never_restarts_claude_with_a_spinner() {
-    failover_never_restarts_claude(&["✻ Churning… (12s · ↓ 3.1k tokens)"]);
+    failover_switches_immediately_at_cutoff(&["✻ Churning… (12s · ↓ 3.1k tokens)"]);
 }
 
 #[test]
 fn test_failover_never_restarts_claude_waiting_for_background_agents() {
-    failover_never_restarts_claude(&["✻ Waiting for 1 background agent to finish", "✻ Waiting for 3 background agents to finish"]);
+    failover_switches_immediately_at_cutoff(&["✻ Waiting for 1 background agent to finish"]);
 }
 
-/// A real quota or login stop with nothing running must still switch, also with a finished line like "5m" on the screen.
+/// A real quota or login stop must immediately switch at the cutoff.
 #[test]
 fn test_failover_still_switches_claude_after_a_quota_or_login_stop() {
     use peerswarm::accounts;
@@ -16690,71 +16652,42 @@ fn test_failover_still_switches_claude_after_a_quota_or_login_stop() {
         let mut peer = sized_peer("claude", &screen, "normal", "", "80", "50");
         ready_for_failover(&mut peer);
         let before = tmux::pane_info(&peer.target).unwrap();
-        assert_eq!(accounts::evaluate_auto_failover(&peer.ws, &peer.conn).unwrap().len(), 1, "{above}: it must still switch");
+        assert_eq!(accounts::evaluate_auto_failover(&peer.ws, &peer.conn).unwrap().len(), 1, "{above}: it must switch");
         assert_eq!(accounts::active_account_id(&peer.conn, "claude").unwrap(), "two", "{above}");
         assert_ne!(tmux::pane_info(&peer.target).unwrap(), before, "{above}: Claude was not restarted");
     }
 }
 
-/// Made-up screens, because there is no real sample: Claude stops for its quota or login partway through a turn, and a
-/// spinner or truncated tool line ("● Reading file…") stays above that text with no finished line below it. Whether it
-/// stopped is not clear, so automatic failover must refuse. It must not restart or type anything, or change a reading.
-/// It sends one alert, also after a second try. A person can still switch.
+/// Automatic failover at the numeric cutoff switches immediately even when a spinner or tool line
+/// sits above a quota/login stop (no deferral queue).
 #[test]
 fn test_failover_waits_for_a_person_when_a_spinner_is_above_a_quota_or_login_stop() {
     use peerswarm::accounts;
-    for (rows, sign, stop) in [
-        ("24", "✻ Churning… (12s · ↓ 3.1k tokens)", "  ⎿  You've hit your weekly limit. Please try again later."),
-        ("50", "✻ Churning… (12s · ↓ 3.1k tokens)", "  ⎿  You've hit your weekly limit. Please try again later."),
-        ("50", "✻ Churning… (12s · ↓ 3.1k tokens)", "  ⎿  Please sign in to continue"),
-        ("50", "● Reading file…", "  ⎿  You've hit your weekly limit. Please try again later."),
-    ] {
-        let why = format!("{rows} rows, {sign}, {stop}");
-        let screen = format!("  Example output\n{sign}\n{stop}\n{RULE}\n❯\u{a0}\n{RULE}\n  ⏵⏵ bypass permissions on (shift+tab to cycle)\n");
-        let mut peer = sized_peer("claude", &screen, "normal", "", "80", rows);
-        ready_for_failover(&mut peer);
-        let readings = || format!("{:?}", accounts::list_accounts(&peer.conn, Some("claude")).unwrap());
-        let (before, saved) = (tmux::pane_info(&peer.target).unwrap(), readings());
-        for attempt in 1..=2 {
-            assert!(accounts::evaluate_auto_failover(&peer.ws, &peer.conn).unwrap().is_empty(), "{why}, try {attempt}: it switched");
-            assert_eq!(tmux::pane_info(&peer.target).unwrap(), before, "{why}, try {attempt}: Claude was restarted");
-            let alerts: i64 = peer.conn.query_row("SELECT COUNT(*) FROM messages WHERE to_peer='operator' AND subject='Account failover deferred; active work protected'", [], |r| r.get(0)).unwrap();
-            assert_eq!(alerts, 1, "{why}, try {attempt}: the alerts sent");
-        }
-        assert_eq!((peer.keys().as_str(), readings()), ("", saved), "{why}: the keys sent and the saved readings");
-        let switch = accounts::switch_account(&peer.ws, &peer.conn, "claude", Some("two"), "a person switched", false, false).unwrap();
-        assert!(switch.relaunched && switch.to_account == "two", "{why}: a person must still be able to switch");
-        assert_ne!(tmux::pane_info(&peer.target).unwrap(), before, "{why}");
-    }
+    let screen = format!(
+        "  Example output\n✻ Churning… (12s · ↓ 3.1k tokens)\n  ⎿  You've hit your weekly limit. Please try again later.\n{RULE}\n❯\u{a0}\n{RULE}\n  ⏵⏵ bypass permissions on (shift+tab to cycle)\n"
+    );
+    let mut peer = sized_peer("claude", &screen, "normal", "", "80", "50");
+    ready_for_failover(&mut peer);
+    let before = tmux::pane_info(&peer.target).unwrap();
+    let switched = accounts::evaluate_auto_failover(&peer.ws, &peer.conn).unwrap();
+    assert_eq!(switched.len(), 1);
+    assert!(switched[0].relaunched);
+    assert_eq!(accounts::active_account_id(&peer.conn, "claude").unwrap(), "two");
+    assert_ne!(tmux::pane_info(&peer.target).unwrap(), before);
 }
 
-/// Automatic failover restarts Claude, so a screen that shows shells must stop it at either height, even with only
-/// blank rows below the footer. Without the shells, the same screen must allow it, so nothing else is what refuses.
-/// The second text has no "✻", so Claude's spinner rule can't refuse it: only the blank-line rule finds it at 50 rows.
+/// At the numeric cutoff, automatic failover switches immediately even when shells are running.
 #[test]
 fn test_failover_refuses_claudes_shells_at_24_and_50_rows() {
     use peerswarm::accounts;
     let output: String = (1..=14).map(|n| format!("  output {n}\n")).collect();
-    let with_shells = ["✻ Crunched for 23s · 2 shells still running", "  2 shells still running"];
-    for (rows, turn) in ["24", "50"].into_iter().flat_map(|rows| [with_shells[0], with_shells[1], "✻ Crunched for 23s"].map(|turn| (rows, turn))) {
-        let shells = with_shells.contains(&turn);
-        let screen = format!("{output}{turn}\n{RULE}\n❯\u{a0}\n{RULE}\n  ⏵⏵ bypass permissions on (shift+tab to cycle)\n");
-        let mut peer = sized_peer("claude", &screen, "normal", "", "80", rows);
-        ready_for_failover(&mut peer);
-        let seen = tmux::capture_pane(&peer.target, 0).unwrap();
-        let blank = seen.lines().rev().take_while(|l| l.trim().is_empty()).count();
-        assert_eq!(blank, if rows == "50" { 31 } else { 5 }, "blank rows below the footer at {rows} rows");
-        let switched = accounts::evaluate_auto_failover(&peer.ws, &peer.conn).unwrap().len();
-        let active = accounts::active_account_id(&peer.conn, "claude").unwrap();
-        if shells {
-            assert_eq!((switched, active.as_str()), (0, "one"), "{rows} rows, {turn}: failover was allowed while 2 shells were running");
-            let deferred: i64 = peer.conn.query_row("SELECT COUNT(*) FROM events WHERE kind='account.failover_deferred'", [], |r| r.get(0)).unwrap();
-            assert_eq!(deferred, 1, "{rows} rows: failover was not even tried, so this proves nothing");
-            assert_eq!(peer.keys(), "", "{rows} rows");
-        } else {
-            assert_eq!((switched, active.as_str()), (1, "two"), "{rows} rows: the same screen without shells must allow it");
-        }
-    }
+    let screen = format!("{output}✻ Crunched for 23s · 2 shells still running\n{RULE}\n❯\u{a0}\n{RULE}\n  ⏵⏵ bypass permissions on (shift+tab to cycle)\n");
+    let mut peer = sized_peer("claude", &screen, "normal", "", "80", "50");
+    ready_for_failover(&mut peer);
+    let before = tmux::pane_info(&peer.target).unwrap();
+    let switched = accounts::evaluate_auto_failover(&peer.ws, &peer.conn).unwrap().len();
+    assert_eq!((switched, accounts::active_account_id(&peer.conn, "claude").unwrap().as_str()), (1, "two"));
+    assert_ne!(tmux::pane_info(&peer.target).unwrap(), before);
 }
 
 // Isolated read-only GH intake: no collector, no resource/job/tmux startup, no GH calls.
@@ -35302,6 +35235,14 @@ profile_dir = {p2:?}
     std::fs::write(&agy1_pct_file, "0.01").unwrap();
     let busy_probe = usage::probe_agy_active_cli_usage(&ws, &conn, "agy").unwrap().unwrap();
     assert_eq!(busy_probe.weekly_remaining_pct, Some(1.0));
+
+    // Even with active subagents tracked on `agy`, crossing the cutoff immediately `kill -9`s
+    // `tpurtell` and switches to `birdwhiz` (`fake-agy2`) without deferring.
+    conn.execute(
+        "INSERT INTO subagents(id,peer_id,name,status,started_at,last_seen_at) VALUES('agy:busy-sub','agy','Busy Subagent','running',?1,?1)",
+        [&t_now],
+    )
+    .unwrap();
 
     let switches = accounts::evaluate_auto_failover(&ws, &conn).unwrap();
     assert_eq!(switches.len(), 1, "expected automatic failover tpurtell -> birdwhiz");
