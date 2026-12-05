@@ -307,6 +307,27 @@ pub fn set_merge_status_with_record(
              WHERE id = ?6",
             params![status, note, head_sha, gh_pr_number, now, id],
         )?;
+        // Once a merge lands or is rejected, any still-open pre-merge reviews attached to it
+        // are obsolete — cancel them immediately so in-flight OCR workers terminate within 1s
+        // instead of burning tokens on an already-landed branch.
+        if matches!(status, "merged" | "rejected") {
+            conn.execute(
+                "UPDATE reviews SET
+                    status = 'cancelled',
+                    ocr_status = CASE
+                        WHEN review_engine = 'ocr' AND ocr_status IN ('queued', 'running') THEN 'cancelled'
+                        ELSE ocr_status
+                    END,
+                    ocr_worker_pid = NULL,
+                    ocr_finished_at = CASE
+                        WHEN review_engine = 'ocr' AND ocr_finished_at IS NULL THEN ?1
+                        ELSE ocr_finished_at
+                    END,
+                    updated_at = ?1
+                 WHERE merge_id = ?2 AND status IN ('pending', 'in_progress')",
+                params![now, id],
+            )?;
+        }
         if let Some(iid) = existing.item_id {
             if status == "merged" {
                 if existing.closes_item {
@@ -751,5 +772,71 @@ mod tests {
             "review",
             "I1: concurrent enqueue of M2 during M1 landing MUST keep item in `review` (never clobbered to `in_progress`)"
         );
+    }
+
+    #[test]
+    fn landing_or_rejecting_merge_cancels_open_linked_reviews_but_preserves_closed_ones() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db_path = tmp.path().join("peerswarm.db");
+        let conn = open_db(&db_path).unwrap();
+        let now = now_iso();
+
+        let mg = enqueue_merge_with_options(
+            &conn,
+            None,
+            "work/agy/v8-pin",
+            "dev",
+            Some("34795a8fce2dd4b7aff072a55de143042b890382"),
+            "agy",
+            "standard",
+            Some("codex"),
+            false,
+            "pin bump",
+            None,
+        )
+        .unwrap();
+
+        // One running OCR review + one already-approved historical review on the same merge.
+        conn.execute(
+            "INSERT INTO reviews (
+                kind, merge_id, author_peer, reviewer_peer, requested_tier, round, status,
+                summary, review_engine, ocr_status, ocr_worker_pid, created_at, updated_at
+             ) VALUES ('code', ?1, 'agy', 'codex', 'standard', 1, 'in_progress', 'running ocr', 'ocr', 'running', 99999, ?2, ?2)",
+            params![mg.id, now],
+        )
+        .unwrap();
+        let open_id = conn.last_insert_rowid();
+        conn.execute(
+            "INSERT INTO reviews (
+                kind, merge_id, author_peer, reviewer_peer, requested_tier, round, status,
+                summary, review_engine, ocr_status, created_at, updated_at
+             ) VALUES ('code', ?1, 'agy', 'claude', 'standard', 1, 'approved', 'done', 'ocr', 'completed', ?2, ?2)",
+            params![mg.id, now],
+        )
+        .unwrap();
+        let closed_id = conn.last_insert_rowid();
+
+        set_merge_status(&conn, mg.id, "merged", "agy", Some("landed"), None, None).unwrap();
+
+        let (open_st, open_ocr, open_pid): (String, Option<String>, Option<i64>) = conn
+            .query_row(
+                "SELECT status, ocr_status, ocr_worker_pid FROM reviews WHERE id = ?1",
+                params![open_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(open_st, "cancelled");
+        assert_eq!(open_ocr.as_deref(), Some("cancelled"));
+        assert_eq!(open_pid, None);
+
+        let (closed_st, closed_ocr): (String, Option<String>) = conn
+            .query_row(
+                "SELECT status, ocr_status FROM reviews WHERE id = ?1",
+                params![closed_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(closed_st, "approved");
+        assert_eq!(closed_ocr.as_deref(), Some("completed"));
     }
 }

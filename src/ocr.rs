@@ -1385,6 +1385,7 @@ pub enum OcrOutwardCategory {
     WorkerExitedUnexpectedly,
     ToggledOff,
     QueueCleared,
+    DiffTooLarge,
 }
 
 impl OcrOutwardCategory {
@@ -1413,6 +1414,7 @@ impl OcrOutwardCategory {
             Self::WorkerExitedUnexpectedly => "OCR worker exited unexpectedly (recovered via peer fallback)",
             Self::ToggledOff => "OpenCodeReview is toggled off",
             Self::QueueCleared => "OCR review fell back to peer",
+            Self::DiffTooLarge => "OCR skipped: diff exceeds configured max_diff_files cap",
         }
     }
 
@@ -1441,6 +1443,7 @@ impl OcrOutwardCategory {
             Self::WorkerExitedUnexpectedly => "worker_exited_unexpectedly",
             Self::ToggledOff => "toggled_off",
             Self::QueueCleared => "queue_cleared",
+            Self::DiffTooLarge => "diff_too_large",
         }
     }
 }
@@ -3692,7 +3695,7 @@ pub fn scrub_ocr_diagnostic_text(
     redact_ocr_secret_pass(ws, &redacted, extra_secrets)
 }
 
-fn git_diff_file_count(target: &GitReviewTarget) -> Option<usize> {
+fn git_diff_file_names(target: &GitReviewTarget) -> Option<Vec<String>> {
     let out = if let Some(commit) = &target.single_commit {
         Command::new("git")
             .args([
@@ -3726,9 +3729,25 @@ fn git_diff_file_count(target: &GitReviewTarget) -> Option<usize> {
     Some(
         String::from_utf8_lossy(&out.stdout)
             .lines()
-            .filter(|l| !l.trim().is_empty())
-            .count(),
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .map(str::to_string)
+            .collect(),
     )
+}
+
+fn git_diff_file_count(target: &GitReviewTarget) -> Option<usize> {
+    git_diff_file_names(target).map(|v| v.len())
+}
+
+/// Number of changed files OCR will actually review (after excluding rebase-delta byte-identical paths).
+fn git_diff_effective_file_count(target: &GitReviewTarget) -> Option<usize> {
+    let names = git_diff_file_names(target)?;
+    if target.extra_excludes.is_empty() {
+        return Some(names.len());
+    }
+    let excluded: HashSet<&str> = target.extra_excludes.iter().map(String::as_str).collect();
+    Some(names.iter().filter(|f| !excluded.contains(f.as_str())).count())
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -6245,6 +6264,29 @@ pub fn execute_ocr_review_with_wall_timeout(
     if matches!(rv.status.as_str(), "approved" | "changes_requested" | "commented" | "waived" | "cancelled") {
         return Ok(rv);
     }
+    // Belt-and-suspenders guard: if the linked merge already landed or was rejected, cancel
+    // instead of spending OCR tokens on an obsolete branch.
+    if let Some(mid) = rv.merge_id {
+        if let Ok(mg) = crate::merge::get_merge(&conn, mid) {
+            if matches!(mg.status.as_str(), "merged" | "rejected") {
+                let now = now_iso();
+                let _ = conn.execute(
+                    "UPDATE reviews SET
+                        status = 'cancelled',
+                        ocr_status = 'cancelled',
+                        ocr_worker_pid = NULL,
+                        ocr_finished_at = COALESCE(ocr_finished_at, ?1),
+                        updated_at = ?1
+                     WHERE id = ?2 AND status IN ('pending', 'in_progress')",
+                    params![now, review_id],
+                );
+                if let Some(v) = version {
+                    v.fetch_add(1, Ordering::Relaxed);
+                }
+                return review::get_review(&conn, review_id);
+            }
+        }
+    }
     if rv.ocr_status.as_deref() == Some("running") {
         let holder_pid: Option<i64> = conn
             .query_row(
@@ -6377,6 +6419,37 @@ pub fn execute_ocr_review_with_wall_timeout(
 
     let bg_text = build_background_context(ws, &conn, &rv, Some(&git_target));
     let diff_file_count = git_diff_file_count(&git_target);
+    let effective_file_count = git_diff_effective_file_count(&git_target);
+    if let Some(primary_attempt) = attempts.first() {
+        let cap = primary_attempt
+            .route
+            .max_diff_files
+            .or(ws.config.ocr.max_diff_files)
+            .filter(|&n| n > 0);
+        if let (Some(max_files), Some(file_count)) = (cap, effective_file_count) {
+            if file_count > max_files {
+                append_swarm_log(
+                    ws,
+                    "INFO",
+                    "ocr",
+                    &format!(
+                        "Skipping OCR for review #{} ({}): {} changed file(s) exceeds max_diff_files={}; falling back to peer '{}'",
+                        rv.id, primary_attempt.route.model, file_count, max_files, rv.reviewer_peer
+                    ),
+                );
+                return fallback_review_to_peer_with_category(
+                    ws,
+                    &conn,
+                    review_id,
+                    &primary_attempt.cooldown_key,
+                    OcrFailureKind::LocalOrInput,
+                    OcrOutwardCategory::DiffTooLarge,
+                    OcrDiagSaveState::NotAttempted,
+                    version,
+                );
+            }
+        }
+    }
     let extra_secrets: Vec<String> = attempts.iter().map(|a| a.api_key.clone()).collect();
     let delta_tag = match (git_target.delta_mode.as_deref(), git_target.delta_from_review_id) {
         (Some("ancestor"), Some(pid)) => format!(
@@ -7977,6 +8050,7 @@ Error: review failed: all 1 file review(s) failed — upstream timeout";
             protocol: None,
             api_key_env: None,
             api_key_file: None,
+            max_diff_files: None,
         };
         let gt = GitReviewTarget {
             repo_dir: root.to_path_buf(),
@@ -8826,6 +8900,7 @@ Error: review failed: all 1 file review(s) failed — upstream timeout";
             protocol: None,
             api_key_env: None,
             api_key_file: None,
+            max_diff_files: None,
         };
 
         // Case A: valid 40-hex SHAs in base_ref, head_ref, single_commit stay verbatim in diag JSON.
@@ -9519,7 +9594,7 @@ Error: review failed: all 1 file review(s) failed — check your LLM configurati
         let (env, file) = if setting == "file" { ("", route_file.display().to_string()) } else { ("EXAMPLE_ROUTE_KEY", String::new()) };
         ws.config.ocr.fallbacks = vec![OcrModelRoute {
             model: "m".into(), reasoning_effort: None, ocr_effort: None, api_base: Some("https://example.invalid/v1".into()), protocol: None,
-            api_key_env: Some(env.into()), api_key_file: Some(file).filter(|f| !f.is_empty()),
+            api_key_env: Some(env.into()), api_key_file: Some(file).filter(|f| !f.is_empty()), max_diff_files: None,
         }];
         let across = |limit: usize| {
             let words: String = "plain words ".chars().cycle().take(limit - 14).collect();
@@ -11922,5 +11997,110 @@ model = "gpt-6.2-sol"
         assert_eq!(pick_model("agy", "standard", 2), ("google/gemini-4-hydrogen".into(), Some("low".into())));
         assert_eq!(pick_model("agy", "premium", 1), ("google/gemini-4-neon".into(), Some("medium".into())));
         assert_eq!(pick_model("agy", "premium", 2), ("google/gemini-4-neon".into(), Some("medium".into())));
+    }
+
+    #[test]
+    fn ocr_max_diff_files_cap_falls_back_to_peer_without_vendor_cooldown_and_skips_already_merged() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path();
+        let git = |args: &[&str]| {
+            let out = Command::new("git")
+                .args(["-C", &repo.to_string_lossy()])
+                .args(args)
+                .env("GIT_AUTHOR_NAME", "t")
+                .env("GIT_AUTHOR_EMAIL", "t@t")
+                .env("GIT_COMMITTER_NAME", "t")
+                .env("GIT_COMMITTER_EMAIL", "t@t")
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "git {:?} failed: {}", args, String::from_utf8_lossy(&out.stderr));
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        git(&["init", "-b", "dev"]);
+        fs::write(repo.join("base.txt"), "base\n").unwrap();
+        git(&["add", "base.txt"]);
+        git(&["commit", "-m", "base"]);
+
+        git(&["checkout", "-b", "work/claude/big-diff"]);
+        for i in 0..4 {
+            fs::write(repo.join(format!("f{i}.rs")), format!("pub fn f{i}() {{}}\n")).unwrap();
+        }
+        git(&["add", "."]);
+        git(&["commit", "-m", "add 4 files"]);
+        let head_sha = git(&["rev-parse", "HEAD"]);
+
+        let fake_bin = repo.join("fake-ocr.sh");
+        let invoked_flag = repo.join("ocr-was-invoked");
+        fs::write(&fake_bin, format!("#!/bin/sh\ntouch {}\nexit 1\n", invoked_flag.display())).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&fake_bin, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let key_path = repo.join("or.key");
+        fs::write(&key_path, "sk-or-test-key\n").unwrap();
+
+        let toml = format!(
+            "[project]\nname = \"test\"\nintegration_branch = \"dev\"\nstate_dir = \"peerswarm.state\"\nmaster = \"claude\"\n\n\
+             [ocr]\nenabled = true\nbinary = \"{}\"\napi_key_env = \"\"\napi_key_file = \"{}\"\n\n\
+             [ocr.vendors.openai]\nstandard = {{ model = \"openai/gpt-6.2-sol\", reasoning_effort = \"low\", ocr_effort = \"low\", max_diff_files = 2 }}\n\n\
+             [peers.claude]\ncli = \"claude\"\nvendor = \"anthropic\"\nmodel = \"opus\"\n\n\
+             [peers.codex]\ncli = \"codex\"\nvendor = \"openai\"\nmodel = \"gpt-6.2-sol\"\n",
+            fake_bin.display(),
+            key_path.display(),
+        );
+        fs::write(repo.join("peerswarm.toml"), toml).unwrap();
+        let ws = Workspace::load_from_root(repo.to_path_buf()).unwrap();
+        fs::create_dir_all(&ws.work_dir).unwrap();
+        let conn = db::open_workspace_db(&ws).unwrap();
+        let now = now_iso();
+
+        // 1. 4 changed files > route max_diff_files=2 -> immediate fallback to peer, 0 binary invocations, 0 vendor cooldown.
+        conn.execute(
+            "INSERT INTO reviews (kind, author_peer, reviewer_peer, requested_tier, branch, head_sha, round, status, summary, review_engine, ocr_status, created_at, updated_at)
+             VALUES ('code', 'claude', 'codex', 'standard', 'work/claude/big-diff', ?1, 1, 'pending', 'big', 'ocr', 'queued', ?2, ?2)",
+            params![head_sha, now],
+        )
+        .unwrap();
+        let rv_id = conn.last_insert_rowid();
+        let out = execute_ocr_review(&ws, rv_id, None, None).unwrap();
+        assert_eq!(out.review_engine, "peer");
+        assert_eq!(out.ocr_status.as_deref(), Some("fallback"));
+        assert_eq!(out.ocr_error.as_deref(), Some(OcrOutwardCategory::DiffTooLarge.fixed_message()));
+        assert!(!invoked_flag.exists(), "ocr binary must not be spawned when diff exceeds max_diff_files");
+        assert!(vendor_cooldown_remaining(&conn, "openai").is_none(), "diff_too_large must not cool down vendor");
+
+        // 2. Effective file count respects extra_excludes (4 files - 2 excluded = 2 <= cap).
+        let gt_with_excludes = GitReviewTarget {
+            repo_dir: repo.to_path_buf(),
+            base_ref: Some("dev".into()),
+            head_ref: head_sha.clone(),
+            extra_excludes: vec!["f0.rs".into(), "f1.rs".into()],
+            ..Default::default()
+        };
+        assert_eq!(git_diff_file_count(&gt_with_excludes), Some(4));
+        assert_eq!(git_diff_effective_file_count(&gt_with_excludes), Some(2));
+
+        // 3. Queued OCR review linked to an already-merged merge cancels immediately without spawning binary.
+        let mg = crate::merge::enqueue_merge_with_options(
+            &conn, None, "work/claude/big-diff", "dev", Some(&head_sha), "claude", "standard", Some("codex"), false, "m", None,
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE merges SET status = 'merged', updated_at = ?1 WHERE id = ?2",
+            params![now, mg.id],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO reviews (kind, merge_id, author_peer, reviewer_peer, requested_tier, branch, head_sha, round, status, summary, review_engine, ocr_status, created_at, updated_at)
+             VALUES ('code', ?1, 'claude', 'codex', 'standard', 'work/claude/big-diff', ?2, 1, 'pending', 'late', 'ocr', 'queued', ?3, ?3)",
+            params![mg.id, head_sha, now],
+        )
+        .unwrap();
+        let late_id = conn.last_insert_rowid();
+        let late_out = execute_ocr_review(&ws, late_id, None, None).unwrap();
+        assert_eq!(late_out.status, "cancelled");
+        assert_eq!(late_out.ocr_status.as_deref(), Some("cancelled"));
+        assert!(!invoked_flag.exists());
     }
 }

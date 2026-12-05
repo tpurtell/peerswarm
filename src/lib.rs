@@ -1658,9 +1658,10 @@ pub fn run(cli: Cli) -> Result<i32> {
                         pr,
                     )?;
                     let mut created_review: Option<models::ReviewRecord> = None;
+                    let mut reused_review = false;
                     let mut warnings: Vec<String> = Vec::new();
                     if let Some(rev_spec) = reviewer.as_deref() {
-                        let req = review::request_review(
+                        let req = review::attach_or_request_merge_review(
                             &ws,
                             &conn,
                             review::RequestReviewInput {
@@ -1681,12 +1682,13 @@ pub fn run(cli: Cli) -> Result<i32> {
                             },
                         )?;
                         warnings.extend(req.warnings);
-                        created_review = req.reviews.into_iter().next();
+                        created_review = req.review;
+                        reused_review = req.reused;
                         m = merge::get_merge(&conn, m.id)?;
                     }
                     let steward = schedule::select_duty_steward(&ws, &conn, &[by.as_str()]).ok();
                     let mut steward_notified_mail: Option<(String, i64)> = None;
-                    if !no_mail && created_review.is_none() {
+                    if !no_mail && (created_review.is_none() || m.status == "approved") {
                         if let Some(ref choice) = steward {
                             if choice.should_offload_master()
                                 && choice.peer_id != by
@@ -1742,7 +1744,9 @@ pub fn run(cli: Cli) -> Result<i32> {
                     }
                     if json_mode {
                         if let Some(rv) = created_review {
-                            println!("{}", serde_json::json!({"merge": m, "review": rv, "warnings": warnings}));
+                            println!("{}", serde_json::json!({"merge": m, "review": rv, "reused": reused_review, "warnings": warnings}));
+                        } else if !warnings.is_empty() {
+                            println!("{}", serde_json::json!({"merge": m, "reused": reused_review, "warnings": warnings}));
                         } else {
                             println!("{}", serde_json::to_string_pretty(&m)?);
                         }
@@ -1764,8 +1768,9 @@ pub fn run(cli: Cli) -> Result<i32> {
                             } else {
                                 String::new()
                             };
+                            let verb = if reused_review { "reused" } else { "requested" };
                             println!(
-                                "  requested cross-vendor code review #{} -> {} (tier={}, R{}{})",
+                                "  {verb} cross-vendor code review #{} -> {} (tier={}, R{}{})",
                                 rv.id, rv.reviewer_peer, rv.requested_tier, rv.round, eng
                             );
                         }

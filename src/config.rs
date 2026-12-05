@@ -947,6 +947,10 @@ pub struct OcrModelRoute {
     /// Optional per-route secret file holding the API key (e.g. `"~/.config/cuteafd/secrets/deepseek.key"`).
     #[serde(default)]
     pub api_key_file: Option<String>,
+    /// Optional per-route changed-file cap above which OCR immediately falls back to the peer coordinator
+    /// (overrides `[ocr].max_diff_files`; `None` or `Some(0)` falls through / unlimited).
+    #[serde(default)]
+    pub max_diff_files: Option<usize>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -1021,6 +1025,10 @@ pub struct OcrConfig {
     /// Optional total token budget cap passed to `ocr review --max-tokens-budget` (0 = unlimited).
     #[serde(default)]
     pub max_tokens_budget: u64,
+    /// Optional global changed-file cap above which OCR immediately falls back to the peer coordinator
+    /// (`None` or `Some(0)` = unlimited; per-route `max_diff_files` takes precedence when set).
+    #[serde(default)]
+    pub max_diff_files: Option<usize>,
     /// Include OCR `--analysis` (Behavior/Impact/Maintainer report) in the saved Markdown report.
     #[serde(default)]
     pub include_analysis: bool,
@@ -1073,6 +1081,7 @@ impl Default for OcrConfig {
             timeout_mins: default_ocr_timeout_mins(),
             http_timeout_secs: default_ocr_http_timeout_secs(),
             max_tokens_budget: 0,
+            max_diff_files: None,
             include_analysis: false,
             delta_followups: true,
             exclude: None,
