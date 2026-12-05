@@ -37,11 +37,14 @@ const ROWS = () => [
   row('agy', 'g-ended', { source: 'ds', label: 'question', first_at: at(400), active: false, ended_at: at(300), reminder_count: 0, seen_at: at(350) }),
 ];
 
+// The page's code reads the clock while it draws, not only when it loads: it gets NOW, so the test does not depend on today's time.
+const FixedDate = class extends Date { static now() { return NOW; } };
+
 function make(snap, server = {}) {
   const did = [];
   const c = {
     did, SNAP: snap, SNAP_FROM_CACHE: false, DOC: null, HTML_CACHE: {}, AUTH: { gen: 1 }, unlocked: true, sheetOpen: false,
-    TABS: ['now', 'swarm'], UI: { tab: 'now' }, location: { hash: '' }, Date, Object, Array, Number, String, Set, encodeURIComponent, decodeURIComponent,
+    TABS: ['now', 'swarm'], UI: { tab: 'now' }, location: { hash: '' }, Date: FixedDate, Object, Array, Number, String, Set, encodeURIComponent, decodeURIComponent,
     esc, ms: (iso) => { const t = iso ? new Date(iso).getTime() : NaN; return isNaN(t) ? null : t; },
     fmtSecs: (s) => `${Math.round(s / 60)}m`, clock: (iso) => `at ${String(iso).slice(11, 16)}`, agoWords: (iso) => `${Math.round((NOW - Date.parse(iso)) / 60000)}m ago`,
     pill: (cls, text) => `<pill ${cls}>${esc(text)}</pill>`, pn: (id) => `<pn>${esc(id)}</pn>`, CHEV: '<chev>',
