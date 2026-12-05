@@ -19496,7 +19496,7 @@ fn test_tmux_isolation_fake_wrapper_enforces_scratch_socket_and_production_ignor
         let prefix = format!("TMUX=|TMUX_TMPDIR=|ARGS=-S {} -u ", guard.socket_path().display());
         let deadline = Instant::now() + Duration::from_secs(20);
         // Since #145 typed text goes as hex bytes in a `send-keys -H` inside a guarded `if-shell`, and the check after
-        // Enter is a `capture-pane ... -S -14` with its identity check in the same tmux call.
+        // Enter is a `capture-pane ... -S -0` (the visible screen only, #303) with its identity check in the same tmux call.
         let phrase: Vec<String> = "watchdog auto-restarted".bytes().map(|b| format!("{b:02x}")).collect();
         let phrase = phrase.join(" ");
         loop {
@@ -19507,7 +19507,7 @@ fn test_tmux_isolation_fake_wrapper_enforces_scratch_socket_and_production_ignor
             let commands = || calls.lines().filter_map(|line| line.strip_prefix(&prefix)).flat_map(|cmds| cmds.split(" ; "));
             let sent_prompt = calls.lines().filter_map(|line| line.strip_prefix(&prefix))
                 .any(|cmds| cmds.starts_with("if-shell ") && cmds.contains(" send-keys -t %0 -H ") && cmds.contains(&phrase));
-            let verified_submission = commands().any(|cmd| cmd.starts_with("capture-pane ") && cmd.ends_with("-S -14"));
+            let verified_submission = commands().any(|cmd| cmd.starts_with("capture-pane ") && cmd.ends_with("-S -0"));
             if sent_prompt && verified_submission {
                 return;
             }
@@ -31399,7 +31399,7 @@ fn nudge_screens(cli: &str, height: u16) -> Vec<(&'static str, NudgeScreen, Stri
             ("idle, real layout with shells", Idle, claude_idle_shells_sample()),
             ("idle, real layout with helpers", Idle, claude_idle_with_rows().replace("{t}", "4")),
             ("working, spinner and no interrupt hint", StillSent, claude("✻ Churning… (12s · ↓ 3.1k tokens)", empty, claude_idle)),
-            ("working, interrupt hint above three helpers", StillSent, format!("  Done.\n{FULL_RULE}\n{empty}\n{FULL_RULE}\n{claude_helpers}")),
+            ("working, interrupt hint above three helpers", Unsafe, format!("  Done.\n{FULL_RULE}\n{empty}\n{FULL_RULE}\n{claude_helpers}")),
             ("working, interrupt hint", Unsafe, claude("  Done.", empty, "⏵⏵ bypass permissions on · esc to interrupt")),
             ("draft, or a grey suggestion (the same text)", StillSent, claude("  Done.", "❯\u{a0}half a message", claude_idle)),
             ("unknown footer", StillSent, claude("  Done.", empty, "⏵⏵ bypass permissions on · 1 unknown worker")),
@@ -31717,7 +31717,6 @@ fn box_peer(cli: &'static str, height: u16, when: &str, length: usize, prompt: &
 }
 
 /// (name, what the CLI shows below its box, whether the next nudge gets through after a refused Enter). Known limits:
-///  - Claude: health's rule for text at the prompt can't see the footer above five helper rows, so it says "starting";
 ///  - agy: health says "starting" whenever there is text at its prompt;
 ///  - codex: text at its prompt is a draft, so normal nudges refuse it.
 /// If a later change fixes one of these on purpose, change it to true. Never change a true one to false.
@@ -31728,8 +31727,8 @@ fn box_layouts(cli: &str) -> Vec<(&'static str, String, bool)> {
             ("plain footer", "  ⏵⏵ bypass permissions on (shift+tab to cycle)".to_string(), true),
             ("shells and one helper", claude_below(&claude_idle_shells_sample()), true),
             ("two helpers", claude_below(&claude_idle_with_rows()), true),
-            ("five helpers", claude_below(&claude_five_helpers(50, "")), false),
-            ("five helpers and 9 more", claude_below(&claude_five_helpers(50, "  ↓ 9 more\n")), false),
+            ("five helpers", claude_below(&claude_five_helpers(50, "")), true),
+            ("five helpers and 9 more", claude_below(&claude_five_helpers(50, "  ↓ 9 more\n")), true),
         ],
         "agy" => vec![
             ("plain footer", AGY_IDLE_FOOTER.to_string(), false),
@@ -31846,7 +31845,7 @@ fn check_no_enter_after_the_text(cli: &'static str, want_recovered: usize, want_
 }
 
 #[test]
-fn test_claude_gets_no_enter_on_a_prompt_that_opens_after_the_text() { check_no_enter_after_the_text("claude", 30, 12); }
+fn test_claude_gets_no_enter_on_a_prompt_that_opens_after_the_text() { check_no_enter_after_the_text("claude", 42, 0); }
 
 #[test]
 fn test_agy_gets_no_enter_on_a_prompt_that_opens_after_the_text() { check_no_enter_after_the_text("agy", 0, 42); }
