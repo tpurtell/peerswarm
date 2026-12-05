@@ -54,6 +54,11 @@ test('spanText: minutes, hours, days', () => {
   assert.equal(T.spanText(53, true), '2 days 5 hours');
 });
 
+test('even: under a minute either side of the reset never shows a signed 1m', () => {
+  const w = short(24, 24);
+  assert.deepEqual([w.kind, w.text, w.num, w.long], ['over', 'lasts to the reset', '\u00b10', 'runs out right at the weekly reset']);
+});
+
 test('surplus: lasts +Xh, +Xd Yh, +Xm', () => {
   let w = short(29, 24);
   assert.deepEqual([w.kind, w.text, w.num, w.long], ['over', 'lasts +5h', '+5h', 'lasts 5 hours past the weekly reset']);
