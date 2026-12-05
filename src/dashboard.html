@@ -2730,7 +2730,7 @@ function openPromptAlert(peer, id) { // #alert/<peer>/<id>
   let alertId = id || '';
   try { alertId = decodeURIComponent(alertId); } catch {}
   if (!SNAP) return;   // opened before its data: the page routes again when it has it
-  if (SNAP_FROM_CACHE && peerOf(peer) && !paFind(peer, alertId)) { PA_WAIT = { peer, id: alertId }; return; }   // the saved copy of the data may be from before this alert
+  if (SNAP_FROM_CACHE && !paFind(peer, alertId)) { PA_WAIT = { peer, id: alertId }; return; }   // the saved copy of the data may be from before this alert
   if (!peerOf(peer) || !paFind(peer, alertId)) { toast('That alert is no longer kept', { error: true }); return; }
   const doc = paDoc({ peer, id: alertId, state: 'loading', ev: null, detail: null, wrap: false, busy: false, msg: '' });
   openDoc(doc);
