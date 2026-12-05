@@ -36054,3 +36054,335 @@ standard = {{ model = "anthropic/claude-opus-5.5", reasoning_effort = "high", oc
         "temp wrapper dir for colon workspace must be removed after OCR run: {colon_temp_dir:?}"
     );
 }
+
+/// Appends `telemetry.host_aliases.local = "selfbox"` so `selfbox` names this machine.
+fn alias_this_host_as_selfbox(root: &Path) {
+    let cfg_path = root.join("peerswarm.toml");
+    let mut cfg = std::fs::read_to_string(&cfg_path).unwrap();
+    cfg.push_str("\n[telemetry]\nhost_aliases = { local = \"selfbox\" }\n");
+    std::fs::write(&cfg_path, cfg).unwrap();
+}
+
+fn wait_job_cli(bin: &Path, root: &Path, path_env: &str, id: i64) -> std::process::Output {
+    Command::new(bin)
+        .env("PATH", path_env)
+        .args(["--root", root.to_str().unwrap(), "job", "wait", &id.to_string(), "--timeout", "60"])
+        .output()
+        .unwrap()
+}
+
+#[test]
+fn test_job_run_host_naming_this_machine_runs_locally_without_ssh() {
+    use peerswarm::jobs;
+
+    let (_tmp, root) = setup_temp_repo();
+    alias_this_host_as_selfbox(&root);
+    let ws = Workspace::discover(Some(&root)).unwrap();
+    state::init_workspace(&ws, true).unwrap();
+    let mut conn = open_workspace_db(&ws).unwrap();
+    let bin = bin_path();
+    let (mock_dir, mock_path) = setup_mock_ssh(&root, &bin, "build");
+
+    assert!(ws.is_this_host("selfbox"));
+    assert!(ws.is_this_host("local"));
+    assert!(!ws.is_this_host("seed-a"));
+    if let Some(own) = ws.canonical_host_name.clone() {
+        assert!(ws.is_this_host(&own));
+    }
+
+    // `--host <alias of this machine> --sync --locks build` runs as a local job: no SSH, no sync.
+    let run = Command::new(&bin)
+        .env("PATH", &mock_path)
+        .args([
+            "--root",
+            root.to_str().unwrap(),
+            "--json",
+            "job",
+            "run",
+            "--name",
+            "self-host-sync",
+            "--peer",
+            "claude",
+            "--host",
+            "selfbox",
+            "--sync",
+            "--locks",
+            "build",
+            "--workdir",
+            root.to_str().unwrap(),
+            "--",
+            "bash",
+            "-c",
+            "echo SELF_HOST_RAN",
+        ])
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&run.stderr);
+    assert!(run.status.success(), "job run failed: stderr={stderr}");
+    assert!(stderr.contains("--host selfbox is this machine; running as a local job"), "stderr={stderr}");
+    assert!(stderr.contains("--sync skipped"), "stderr={stderr}");
+    let rec: peerswarm::models::JobRecord = serde_json::from_slice(&run.stdout).unwrap();
+    assert_eq!(rec.host, "local");
+    assert_eq!(rec.exec_mode, "local");
+    assert_eq!(rec.workdir, root.display().to_string());
+
+    let waited = wait_job_cli(&bin, &root, &mock_path, rec.id);
+    assert!(waited.status.success(), "job wait failed: {}", String::from_utf8_lossy(&waited.stderr));
+    let done = jobs::get_job(&conn, rec.id).unwrap();
+    assert_eq!(done.status, "succeeded");
+    assert_eq!(done.exit_code, Some(0));
+    let logs = jobs::read_job_logs(&ws, &conn, &rec.id.to_string(), 50).unwrap();
+    assert!(logs.contains("SELF_HOST_RAN"), "logs={logs}");
+    assert_eq!(query_resource_entry(&ws, &mut conn, "build").held_slots, 0);
+
+    // `--lane remote` with this machine's own hostname is local too.
+    if let Some(own) = ws.canonical_host_name.clone() {
+        let run2 = Command::new(&bin)
+            .env("PATH", &mock_path)
+            .args([
+                "--root",
+                root.to_str().unwrap(),
+                "--json",
+                "job",
+                "run",
+                "--name",
+                "self-host-own-name",
+                "--lane",
+                "remote",
+                "--host",
+                &own,
+                "--workdir",
+                root.to_str().unwrap(),
+                "--",
+                "true",
+            ])
+            .output()
+            .unwrap();
+        assert!(run2.status.success(), "stderr={}", String::from_utf8_lossy(&run2.stderr));
+        let rec2: peerswarm::models::JobRecord = serde_json::from_slice(&run2.stdout).unwrap();
+        assert_eq!(rec2.host, "local");
+        assert_eq!(rec2.exec_mode, "local");
+        assert!(wait_job_cli(&bin, &root, &mock_path, rec2.id).status.success());
+    }
+
+    // `--lane colab` still refuses a host, this machine included.
+    let colab = jobs::run_job(
+        &ws,
+        &conn,
+        jobs::RunJobArgs {
+            lane: Some("colab".into()),
+            colab: None,
+            name: "self-host-colab".into(),
+            peer_id: Some("claude".into()),
+            host: Some("selfbox".into()),
+            item_id: None,
+            workdir: None,
+            locks: vec![],
+            exclusive: false,
+            max_run: None,
+            brief_path: None,
+            notify_master: false,
+            sync: false,
+            sync_slug: None,
+            retried_from_job_id: None,
+            command: vec!["true".into()],
+        },
+    )
+    .unwrap_err();
+    assert!(format!("{colab:#}").contains("--lane colab"), "unexpected: {colab:#}");
+
+    assert!(!mock_dir.join("ssh_calls.log").exists(), "no SSH launch may happen for this machine");
+    assert!(!mock_dir.join("compat_calls.log").exists(), "no SSH compat probe may happen for this machine");
+}
+
+#[test]
+fn test_remote_exec_for_this_machine_fails_before_fencing_and_frees_lease() {
+    use peerswarm::jobs;
+
+    let (_tmp, root) = setup_temp_repo();
+    alias_this_host_as_selfbox(&root);
+    let ws = Workspace::discover(Some(&root)).unwrap();
+    state::init_workspace(&ws, true).unwrap();
+    let mut conn = open_workspace_db(&ws).unwrap();
+    let bin = bin_path();
+    let (mock_dir, mock_path) = setup_mock_ssh(&root, &bin, "build");
+
+    // A row queued by an older `job run --host <this machine> --locks build`.
+    conn.execute(
+        "INSERT INTO jobs
+            (name, unit_name, host, peer_id, workdir, locks_json, command, log_path, exit_file,
+             status, started_at, last_checked_at, exec_mode, remote_phase)
+         VALUES ('legacy-self', 'peerswarm-demo-legacy-self-1.service', 'selfbox', 'claude', '.',
+                 '[\"build\"]', 'true', 'x.log', 'x.exit', 'running', 't', 't', 'remote_supervised', 'queued')",
+        [],
+    )
+    .unwrap();
+    let job_id = conn.last_insert_rowid();
+
+    let out = Command::new(&bin)
+        .env("PATH", &mock_path)
+        .args([
+            "--root",
+            root.to_str().unwrap(),
+            "resource",
+            "exec",
+            "--locks",
+            "build",
+            "--no-backfill",
+            "--",
+            bin.to_str().unwrap(),
+            "--root",
+            root.to_str().unwrap(),
+            "job",
+            "_remote-exec",
+            "--job-id",
+            &job_id.to_string(),
+            "--host",
+            "selfbox",
+            "--unit",
+            "peerswarm-demo-legacy-self-1",
+            "--workdir",
+            ".",
+            "--expected-db",
+            ws.db_path.to_str().unwrap(),
+            "--",
+            "true",
+        ])
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success());
+    assert!(stderr.contains("--host selfbox is this machine"), "stderr={stderr}");
+    let rec = jobs::get_job(&conn, job_id).unwrap();
+    assert_eq!(rec.status, "failed");
+    assert_eq!(rec.exit_code, Some(1));
+    assert_eq!(rec.ticket_seq, None, "nothing may be fenced");
+    assert_eq!(query_resource_entry(&ws, &mut conn, "build").held_slots, 0);
+    assert!(!mock_dir.join("ssh_calls.log").exists());
+}
+
+#[test]
+fn test_remote_supervised_launch_failure_ends_failed_and_releases_lease() {
+    use peerswarm::jobs;
+
+    let (_tmp, root) = setup_temp_repo();
+    let ws = Workspace::discover(Some(&root)).unwrap();
+    state::init_workspace(&ws, true).unwrap();
+    let mut conn = open_workspace_db(&ws).unwrap();
+    let bin = bin_path();
+    let (mock_dir, mock_path) = setup_mock_ssh(&root, &bin, "seed-a");
+    // The remote `systemd-run` refuses to start the unit (as for "already loaded").
+    std::fs::write(mock_dir.join("launch_fail_direct"), "1").unwrap();
+
+    let run = Command::new(&bin)
+        .env("PATH", &mock_path)
+        .args([
+            "--root",
+            root.to_str().unwrap(),
+            "--json",
+            "job",
+            "run",
+            "--name",
+            "remote-launch-fails",
+            "--peer",
+            "claude",
+            "--host",
+            "seed-a",
+            "--locks",
+            "seed-a",
+            "--",
+            "true",
+        ])
+        .output()
+        .unwrap();
+    assert!(run.status.success(), "stderr={}", String::from_utf8_lossy(&run.stderr));
+    let rec: peerswarm::models::JobRecord = serde_json::from_slice(&run.stdout).unwrap();
+    assert_eq!(rec.exec_mode, "remote_supervised");
+
+    let waited = wait_job_cli(&bin, &root, &mock_path, rec.id);
+    assert!(!waited.status.success(), "a failed launch must not report success");
+    let done = jobs::get_job(&conn, rec.id).unwrap();
+    assert_eq!(done.status, "failed");
+    assert_eq!(done.exit_code, Some(1));
+    assert_eq!(done.remote_phase.as_deref(), Some("terminal"));
+    let entry = query_resource_entry(&ws, &mut conn, "seed-a");
+    assert_eq!(entry.held_slots, 0, "lease must be released: {entry:?}");
+    let logs = jobs::read_job_logs(&ws, &conn, &rec.id.to_string(), 50).unwrap();
+    assert!(logs.contains("Failed to start remote unit"), "logs={logs}");
+}
+
+#[test]
+fn test_nested_lock_request_passes_through_held_locks_and_names_outer_job_otherwise() {
+    use peerswarm::jobs;
+
+    let (_tmp, root) = setup_temp_repo();
+    let ws = Workspace::discover(Some(&root)).unwrap();
+    state::init_workspace(&ws, true).unwrap();
+    let conn = open_workspace_db(&ws).unwrap();
+    let bin = bin_path();
+    let root_s = root.to_str().unwrap();
+    let bin_s = bin.to_str().unwrap();
+
+    // 1. Inner request for a lock the outer lease holds passes through under it: no second slot.
+    let status_cmd = format!("{bin_s} --root {root_s} --json resource status");
+    let pass = Command::new(&bin)
+        .args([
+            "--root", root_s, "resource", "exec", "--locks", "build", "--", bin_s, "--root", root_s, "resource",
+            "exec", "--locks", "build", "--", "bash", "-c", &status_cmd,
+        ])
+        .output()
+        .unwrap();
+    assert!(pass.status.success(), "stderr={}", String::from_utf8_lossy(&pass.stderr));
+    let report: serde_json::Value = serde_json::from_slice(&pass.stdout).unwrap();
+    let build = report["resources"].as_array().unwrap().iter().find(|r| r["name"] == "build").unwrap();
+    assert_eq!(build["held_slots"], 1, "pass-through must not take a second slot: {build}");
+
+    // 2. Inner --exclusive inside a shared outer lease is refused, naming the conflict.
+    let excl = Command::new(&bin)
+        .args([
+            "--root", root_s, "resource", "exec", "--locks", "build", "--", bin_s, "--root", root_s, "resource",
+            "exec", "--locks", "build", "--exclusive", "--", "true",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(excl.status.code(), Some(77));
+    let excl_err = String::from_utf8_lossy(&excl.stderr);
+    assert!(excl_err.contains("shared (non-exclusive) lease"), "stderr={excl_err}");
+
+    // 3. A durable job holding `gpu0` whose command asks for `build`: refused with exit 77, and the
+    //    message names the outer job, the missing lock, and the fix.
+    let run = Command::new(&bin)
+        .args([
+            "--root", root_s, "--json", "job", "run", "--name", "outer-gpu0", "--peer", "claude", "--locks",
+            "gpu0", "--workdir", root_s, "--", bin_s, "--root", root_s, "resource", "exec", "--locks", "build",
+            "--", "true",
+        ])
+        .output()
+        .unwrap();
+    assert!(run.status.success(), "stderr={}", String::from_utf8_lossy(&run.stderr));
+    let rec: peerswarm::models::JobRecord = serde_json::from_slice(&run.stdout).unwrap();
+    let path_env = std::env::var("PATH").unwrap_or_default();
+    let _ = wait_job_cli(&bin, &root, &path_env, rec.id);
+    let done = jobs::get_job(&conn, rec.id).unwrap();
+    assert_eq!(done.status, "failed");
+    assert_eq!(done.exit_code, Some(77));
+    let logs = jobs::read_job_logs(&ws, &conn, &rec.id.to_string(), 50).unwrap();
+    let want_job = format!("job #{} 'outer-gpu0'", rec.id);
+    assert!(logs.contains(&want_job), "logs must name the outer job: {logs}");
+    assert!(logs.contains("does not hold [\"build\"]"), "logs={logs}");
+    assert!(logs.contains("without --locks"), "logs={logs}");
+
+    // 4. The same job shape with `build` in the outer --locks passes through.
+    let run_ok = Command::new(&bin)
+        .args([
+            "--root", root_s, "--json", "job", "run", "--name", "outer-build", "--peer", "claude", "--locks",
+            "build", "--workdir", root_s, "--", bin_s, "--root", root_s, "resource", "exec", "--locks", "build",
+            "--", "true",
+        ])
+        .output()
+        .unwrap();
+    assert!(run_ok.status.success(), "stderr={}", String::from_utf8_lossy(&run_ok.stderr));
+    let rec_ok: peerswarm::models::JobRecord = serde_json::from_slice(&run_ok.stdout).unwrap();
+    assert!(wait_job_cli(&bin, &root, &path_env, rec_ok.id).status.success());
+    assert_eq!(jobs::get_job(&conn, rec_ok.id).unwrap().status, "succeeded");
+}

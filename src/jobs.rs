@@ -584,19 +584,36 @@ pub fn run_job_with_compat_policy(
             bail!("--retries job #{prev_id} is already explicitly retried by job #{existing_succ}");
         }
     }
-    let raw_host = args
+    let requested_host = args
         .host
         .as_deref()
         .map(str::trim)
-        .filter(|h| !h.is_empty() && *h != "local" && *h != "localhost")
+        .filter(|h| !h.is_empty() && *h != "local" && *h != "localhost");
+    // `--host <this machine>` (its own name or alias) runs as a local job. Dispatching it over SSH
+    // would start a second unit under the local supervisor's own unit name on the same systemd
+    // user manager, which systemd refuses ("already loaded"), leaving the job stuck on its own unit.
+    let self_host = requested_host
+        .filter(|h| *h != "colab" && ws.is_this_host(h))
         .map(str::to_string);
-
-    let lane = match args
+    let raw_host = requested_host
+        .filter(|_| self_host.is_none())
+        .map(str::to_string);
+    let lane_arg = args
         .lane
         .as_deref()
         .map(|s| s.trim().to_ascii_lowercase())
-        .filter(|s| !s.is_empty())
-    {
+        .filter(|s| !s.is_empty());
+    let self_host_as_local = self_host.is_some() && lane_arg.as_deref() != Some("colab");
+    if let Some(h) = self_host.as_deref().filter(|_| self_host_as_local) {
+        let sync_note = if args.sync {
+            " (--sync skipped: the job runs in its local workdir)"
+        } else {
+            ""
+        };
+        eprintln!("[peerswarm-job] --host {h} is this machine; running as a local job{sync_note}");
+    }
+
+    let lane = match lane_arg.filter(|l| !(self_host_as_local && l == "remote")) {
         Some(l) if l == "local" => {
             if raw_host.is_some() {
                 bail!("--lane local cannot be combined with remote --host");
@@ -610,7 +627,7 @@ pub fn run_job_with_compat_policy(
             "remote"
         }
         Some(l) if l == "colab" => {
-            if let Some(ref h) = raw_host {
+            if let Some(h) = raw_host.as_ref().or(self_host.as_ref()) {
                 if h != "colab" {
                     bail!("--lane colab cannot be combined with --host '{h}'");
                 }
@@ -728,7 +745,9 @@ pub fn run_job_with_compat_policy(
     if args.sync_slug.is_some() && !args.sync {
         bail!("--sync-slug requires --sync");
     }
-    if args.sync && is_local {
+    // `--sync` to this machine has nothing to copy: the local job runs in its own workdir.
+    let sync = args.sync && !(is_local && self_host_as_local);
+    if sync && is_local {
         bail!("--sync requires a remote --host");
     }
 
@@ -790,7 +809,7 @@ pub fn run_job_with_compat_policy(
     // Local pre-registration validation for --sync: verify clean source repo + complete recursive
     // gitlink manifest BEFORE making any SSH compatibility check or inserting a durable job row,
     // bounded by the same overall sync deadline (Review #267 NIT 10).
-    let sync_plan = if args.sync {
+    let sync_plan = if sync {
         let sync_deadline = Instant::now() + Duration::from_secs(configured_sync_timeout_secs());
         let sync_slug_raw = args.sync_slug.as_deref().unwrap_or(&slug);
         let sync_slug = sanitize_unit_slug(sync_slug_raw);
@@ -2440,6 +2459,19 @@ pub fn exec_remote_supervised(ws: &Workspace, args: RemoteExecArgs) -> Result<i3
             "coordinator DB identity mismatch: supervisor resolved {}, expected {}",
             ws.db_path.display(),
             args.expected_db.display()
+        );
+    }
+
+    if ws.is_this_host(&args.host) {
+        // A row queued before `job run` mapped `--host <this machine>` to a local job: launching it
+        // would reuse this supervisor's own unit name and wait on itself. Fail it now, before any
+        // fence, so `resource exec` releases the lease when we exit.
+        let conn = db::open_workspace_db(ws)?;
+        let _ = finalize_fenced_remote_job_atomic(ws, &conn, args.job_id, None, "failed", 1);
+        bail!(
+            "job #{}: --host {} is this machine; rerun it without --host (a local job) instead of over SSH",
+            args.job_id,
+            args.host
         );
     }
 
