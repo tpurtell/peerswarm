@@ -606,7 +606,7 @@ fn collector_loop(
     let usage_startup_grace = Duration::from_secs(20);
     let usage_retry_backoff = Duration::from_secs(90);
     let standby_startup_grace = Duration::from_secs(60);
-    let standby_check_every = Duration::from_secs(300);
+    let standby_check_every = Duration::from_secs(60);
     let or_usage_check_every = Duration::from_secs(300);
 
     let started_at = Instant::now();
@@ -852,6 +852,7 @@ fn collector_loop(
                 last_standby_check = Instant::now();
                 match usage::probe_due_standby_accounts(&ws, &conn, None, None, false) {
                     Ok(outcomes) => {
+                        let any_probed = outcomes.iter().any(|o| o.probed);
                         for o in outcomes {
                             let lvl = if o.probed { "INFO" } else { "WARN" };
                             db::append_swarm_log(
@@ -870,6 +871,9 @@ fn collector_loop(
                                     o.note
                                 ),
                             );
+                        }
+                        if any_probed {
+                            version.fetch_add(1, Ordering::Relaxed);
                         }
                     }
                     Err(err) => {

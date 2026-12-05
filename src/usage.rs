@@ -914,7 +914,7 @@ fn agy_screen_credits(text: &str, at: DateTime<Utc>) -> Option<PaidReading> {
 fn agy_footer_credits(screen: &str, at: DateTime<Utc>) -> Option<PaidReading> {
     static RE: OnceLock<Regex> = OnceLock::new();
     let re = RE.get_or_init(|| Regex::new(&format!(concat!(
-        r"^(?:\? for shortcuts|esc to cancel) +[A-Za-z0-9][A-Za-z0-9.-]*(?: [A-Za-z0-9][A-Za-z0-9.-]*)* · [A-Za-z]+",
+        r"^(?:(?:\? for shortcuts|esc to cancel) +)?[A-Za-z0-9][A-Za-z0-9.-]*(?: [A-Za-z0-9][A-Za-z0-9.-]*)* · [A-Za-z]+",
         r"(?: · [0-9]+ (?:task|subagent)\(s\)(?: · /tasks)?)* · AI Credits: {}$"), WHOLE)).unwrap());
     let text = tmux::strip_ansi(screen);
     let mut rows = text.lines().rev().map(str::trim).skip_while(|row| row.is_empty());
@@ -922,6 +922,17 @@ fn agy_footer_credits(screen: &str, at: DateTime<Utc>) -> Option<PaidReading> {
     let rule = |row: &str| row.chars().count() >= 8 && row.chars().all(|c| c == '─');
     if !rule(rows.next()?) { return None; }
     let mut row = rows.next()?;
+    let is_more = |s: &str| {
+        s.strip_prefix("↓ ")
+            .and_then(|r| r.strip_suffix(" more"))
+            .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+    };
+    if is_more(row) {
+        row = rows.next()?;
+        if !row.starts_with('●') {
+            return None;
+        }
+    }
     if row.starts_with('●') {
         while row.starts_with('●') { row = rows.next()?; }
         if !rule(row) { return None; }
@@ -1465,7 +1476,7 @@ fn paid_is_this_accounts(conn: &Connection, peer_id: &str, account_id: &str, pai
         Some(label) if rows == 1 => last_label.map_or(true, |last| last.eq_ignore_ascii_case(label)),
         Some(label) => account_label_matches_account_id(label, account_id),
     };
-    Ok(active && named && (!from_footer || rows == 1))
+    Ok(active && named && (!from_footer || rows == 1 || label.is_some()))
 }
 
 /// The caller holds the write lock, and has checked the account. An older reading never replaces a newer one.
@@ -1489,9 +1500,52 @@ fn record_paid_reading(conn: &Connection, peer_id: &str, account_id: &str, paid:
 }
 
 /// Saves only the footer's credits: no quota value, no quota time and no `last_checked_at`.
+#[allow(dead_code)]
 fn record_footer_credits(conn: &Connection, peer_id: &str, account_id: &str, paid: &PaidReading) -> Result<()> {
     let _ = record_paid_reading(conn, peer_id, account_id, paid, None)?;
     Ok(())
+}
+
+/// Verify via `/proc/<pane_pid>/environ` (`HOME/.gemini/antigravity-cli`) that the live `agy` pane
+/// process is running on `account_id`'s uniquely configured profile directory.
+fn verify_agy_pane_profile_owner(
+    ws: &Workspace,
+    conn: &Connection,
+    peer_id: &str,
+    account_id: &str,
+) -> bool {
+    let Some(peer_cfg) = ws.config.peers.get(peer_id) else { return false; };
+    if peer_cfg.cli != "agy" { return false; }
+    let Some(acc) = peer_cfg.find_account(account_id) else { return false; };
+    let pane_pid: Option<i64> = conn
+        .query_row("SELECT pane_pid FROM peers WHERE id = ?1", params![peer_id], |r| r.get(0))
+        .optional()
+        .ok()
+        .flatten();
+    let Some(pid) = pane_pid.filter(|&p| p > 0) else { return false; };
+    let Ok(env_bytes) = std::fs::read(format!("/proc/{pid}/environ")) else { return false; };
+    let proc_home = env_bytes
+        .split(|&b| b == 0)
+        .find_map(|entry| entry.strip_prefix(b"HOME="))
+        .and_then(|v| std::str::from_utf8(v).ok())
+        .filter(|s| !s.is_empty());
+    let Some(proc_home) = proc_home else { return false; };
+    let Ok(proc_prof) = std::fs::canonicalize(PathBuf::from(proc_home).join(".gemini/antigravity-cli")) else {
+        return false;
+    };
+    let login_home = std::env::var("HOME").map(PathBuf::from).unwrap_or_else(|_| PathBuf::from("/root"));
+    let expected = agy_profile_dir_for_account(&login_home, Some(&acc));
+    let Ok(expected_canon) = std::fs::canonicalize(&expected) else { return false; };
+    if proc_prof != expected_canon {
+        return false;
+    }
+    // Ensure no other configured account for this peer maps to the exact same canonical profile dir.
+    !peer_cfg.accounts.iter().any(|other| {
+        other.id != account_id
+            && std::fs::canonicalize(agy_profile_dir_for_account(&login_home, Some(other)))
+                .ok()
+                .is_some_and(|p| p == expected_canon)
+    })
 }
 
 /// Passive zero-keystroke scrape of agy's footer AI Credits during collector ticks.
@@ -1516,7 +1570,9 @@ pub fn sync_agy_footer_credits(
             return Ok(false);
         }
     }
-    record_paid_reading(conn, peer_id, &account_id, &paid, None)
+    let verified_label = verify_agy_pane_profile_owner(ws, conn, peer_id, &account_id)
+        .then_some(account_id.as_str());
+    record_paid_reading(conn, peer_id, &account_id, &paid, verified_label)
 }
 
 /// Persist a parsed quota snapshot to `accounts` and (throttled) `usage_snapshots`, with its reading times. All of it
@@ -2432,7 +2488,9 @@ pub(crate) fn probe_peer_usage_locked(
     };
     if peer_cfg.cli == "agy" {
         if let Some(paid) = agy_footer_credits(&initial_screen, captured_at) {
-            if let Err(err) = record_footer_credits(conn, peer_id, &account_id, &paid) { // the quota check still runs
+            let verified_label = verify_agy_pane_profile_owner(ws, conn, peer_id, &account_id)
+                .then_some(account_id.as_str());
+            if let Err(err) = record_paid_reading(conn, peer_id, &account_id, &paid, verified_label) { // the quota check still runs
                 append_swarm_log(ws, "WARN", "usage-check", &format!("{peer_id}: its credits reading could not be saved: {err}"));
             }
         }
@@ -3223,9 +3281,10 @@ fn standby_account_due(
         return false;
     }
     let retry_backoff = interval.min(3600).max(300);
-    if meta_time_within_at(conn, &standby_attempt_key(peer_id, account_id), retry_backoff, now) {
-        return false;
-    }
+    let last_attempt = get_meta(conn, &standby_attempt_key(peer_id, account_id))
+        .as_deref()
+        .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+        .map(|dt| dt.with_timezone(&Utc));
     #[allow(clippy::type_complexity)]
     let row: Option<(Option<f64>, Option<String>, Option<f64>, Option<String>, Option<String>)> = conn
         .query_row(
@@ -3238,25 +3297,51 @@ fn standby_account_due(
         .ok()
         .flatten();
     let Some((weekly_val, weekly_resets_at, five_hour_val, five_hour_resets_at, last_checked_at)) = row else {
-        return true;
+        return !last_attempt.is_some_and(|att| (0..retry_backoff).contains(&(now - att).num_seconds()));
     };
-    // If the standby account's weekly reset window already passed — or its depleted 5h window
-    // rolled over — probe promptly so its fresh quota enters the multi-account pacing pool immediately.
-    if weekly_resets_at
+    let weekly_reset_dt = weekly_resets_at
         .as_deref()
         .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
-        .is_some_and(|dt| dt.with_timezone(&Utc) <= now)
+        .map(|dt| dt.with_timezone(&Utc));
+    let five_hour_reset_dt = five_hour_resets_at
+        .as_deref()
+        .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+        .map(|dt| dt.with_timezone(&Utc));
+
+    // If the standby account's weekly OR 5-hour reset window already passed, probe promptly so
+    // its fresh reset timestamp enters the pool immediately (even when 5h was 100%, because the
+    // dashboard marks any window with `observed_at <= reset <= now` as `reset` and suppresses
+    // combined projections until re-read). An attempt that occurred *before* the reset rolled over
+    // never blocks the post-reset refresh; post-reset retries use a shorter 5m backoff.
+    let expired_weekly = weekly_reset_dt.filter(|&dt| dt <= now);
+    let expired_five_hour = five_hour_val.and(five_hour_reset_dt.filter(|&dt| dt <= now));
+    let latest_expired_reset = match (expired_weekly, expired_five_hour) {
+        (Some(a), Some(b)) => Some(a.max(b)),
+        (a, b) => a.or(b),
+    };
+    if let Some(reset_at) = latest_expired_reset {
+        let post_reset_backoff = retry_backoff.min(300);
+        if let Some(att) = last_attempt {
+            if att >= reset_at && (0..post_reset_backoff).contains(&(now - att).num_seconds()) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    if last_attempt.is_some_and(|att| (0..retry_backoff).contains(&(now - att).num_seconds())) {
+        return false;
+    }
+
+    // Idle `agy` accounts at 100% 5h report a rolling `five_hour_resets_at = now + 5h` (shorter
+    // than the default 6h standby interval). Proactively refresh within 10m of expiry when full
+    // so the rolling timestamp advances before `dashboard.html` ever flashes `state = 'reset'`.
+    if five_hour_val.is_some_and(|h| h >= 99.9)
+        && five_hour_reset_dt.is_some_and(|dt| dt > now && (dt - now).num_seconds() <= 600)
     {
         return true;
     }
-    if five_hour_val.is_some_and(|h| h < 95.0)
-        && five_hour_resets_at
-            .as_deref()
-            .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
-            .is_some_and(|dt| dt.with_timezone(&Utc) <= now)
-    {
-        return true;
-    }
+
     if meta_time_within_at(conn, &standby_probe_key(peer_id, account_id), interval, now) {
         return false;
     }
@@ -11705,9 +11790,14 @@ esc to cancel           Gemini 4 Neon · high · 1 subagent(s) · AI Credits: 12
         conn.execute("INSERT INTO accounts(peer_id,account_id,is_active) VALUES('agy','spare',0)", []).unwrap();
         record_footer_credits(&conn, "agy", "default", &agy_paid(900, "agy_footer", 15)).unwrap();
         save("agy", "default", &named("spare@example.com", 900, 15));
-        assert_eq!(saved_paid(&conn, "agy", "default"), Some(agy_paid(600, "usage_cmd", 13)), "two accounts: no footer, and the name must match");
+        assert_eq!(saved_paid(&conn, "agy", "default"), Some(agy_paid(600, "usage_cmd", 13)), "two accounts: unverified footer refused, and the name must match");
         save("agy", "default", &named("Default@example.com", 1000, 16));
         assert_eq!(saved_paid(&conn, "agy", "default"), Some(agy_paid(1000, "usage_cmd", 16)));
+        // Multi-account footer succeeds once caller supplies a verified matching account label (e.g. from /proc/<pid>/environ).
+        assert!(!record_paid_reading(&conn, "agy", "default", &agy_paid(1100, "agy_footer", 17), Some("spare")).unwrap());
+        assert_eq!(saved_paid(&conn, "agy", "default"), Some(agy_paid(1000, "usage_cmd", 16)));
+        assert!(record_paid_reading(&conn, "agy", "default", &agy_paid(1100, "agy_footer", 17), Some("default")).unwrap());
+        assert_eq!(saved_paid(&conn, "agy", "default"), Some(agy_paid(1100, "agy_footer", 17)));
     }
 
     #[test]
@@ -11737,6 +11827,20 @@ esc to cancel           Gemini 4 Neon · high · 1 subagent(s) · AI Credits: 12
         assert_eq!(
             agy_footer_credits(live, at(5)),
             Some(agy_paid(8813, "agy_footer", 5))
+        );
+        // Narrow 80-col footer omitting `? for shortcuts` AND overflow `↓ 2 more` below `●` rows.
+        let narrow_with_more = live
+            .replace(
+                "  ● Agent(self: Item #69 Hy4 Integer MLA KV Phase 2 GPU ...)  Target ... · 2h40m22s\n",
+                "  ● Agent(self: Item #69 Hy4 Integer MLA KV Phase 2 GPU ...)  Target ... · 2h40m22s\n  ↓ 2 more\n",
+            )
+            .replace(
+                "? for shortcuts          Gemini 4 Neon · high · 4 subagent(s) · AI Credits: 8,813",
+                "  Gemini 4 Neon · xhigh · 1 task(s) · /tasks · AI Credits: 8813",
+            );
+        assert_eq!(
+            agy_footer_credits(&narrow_with_more, at(6)),
+            Some(agy_paid(8813, "agy_footer", 6))
         );
 
         // Active work, drafts, spinners, and asking helper rows must still fail closed.
@@ -12850,13 +12954,47 @@ esc to cancel           Gemini 4 Neon · high · 1 subagent(s) · AI Credits: 12
         .unwrap();
         assert!(!standby_account_due(&ws, &conn, "agy", "birdwhiz", now));
 
-        // Once 5h reset passes -> IMMEDIATELY due so standby rejoins ready pool!
+        // Once 5h reset passes -> IMMEDIATELY due so standby rejoins ready pool,
+        // even when 5h was already 100% (so dashboard `winNow` never holds `state='reset'`
+        // and hides combined projections while waiting for the 6h standby interval).
         conn.execute(
             "UPDATE accounts SET five_hour_resets_at = ?1 WHERE peer_id = 'agy' AND account_id = 'birdwhiz'",
             params![five_h_past],
         )
         .unwrap();
         assert!(standby_account_due(&ws, &conn, "agy", "birdwhiz", now));
+        conn.execute(
+            "UPDATE accounts SET five_hour_remaining_pct = 100.0, five_hour_resets_at = ?1 WHERE peer_id = 'agy' AND account_id = 'birdwhiz'",
+            params![five_h_past],
+        )
+        .unwrap();
+        assert!(standby_account_due(&ws, &conn, "agy", "birdwhiz", now));
+
+        // Even if a prior probe ran 20m ago (BEFORE the reset passed 5m ago), the post-reset probe
+        // is NOT blocked by the 1h retry_backoff.
+        let pre_reset_attempt = (now - ChronoDuration::minutes(20)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        set_meta(&conn, &standby_attempt_key("agy", "birdwhiz"), &pre_reset_attempt).unwrap();
+        assert!(standby_account_due(&ws, &conn, "agy", "birdwhiz", now));
+
+        // Once we ALREADY attempted AFTER the reset passed, a 5m post-reset backoff prevents spinning.
+        let post_reset_attempt = (now - ChronoDuration::minutes(2)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        set_meta(&conn, &standby_attempt_key("agy", "birdwhiz"), &post_reset_attempt).unwrap();
+        assert!(!standby_account_due(&ws, &conn, "agy", "birdwhiz", now));
+
+        // Full (100%) rolling 5h window within 10m of expiry probes proactively BEFORE expiring,
+        // provided we haven't already attempted within the last hour (so fixed-reset CLIs don't spin).
+        let five_h_imminent = (now + ChronoDuration::minutes(8)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let old_attempt = (now - ChronoDuration::hours(2)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        set_meta(&conn, &standby_attempt_key("agy", "birdwhiz"), &old_attempt).unwrap();
+        conn.execute(
+            "UPDATE accounts SET five_hour_remaining_pct = 100.0, five_hour_resets_at = ?1 WHERE peer_id = 'agy' AND account_id = 'birdwhiz'",
+            params![five_h_imminent],
+        )
+        .unwrap();
+        assert!(standby_account_due(&ws, &conn, "agy", "birdwhiz", now));
+        let recent_attempt = (now - ChronoDuration::minutes(2)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        set_meta(&conn, &standby_attempt_key("agy", "birdwhiz"), &recent_attempt).unwrap();
+        assert!(!standby_account_due(&ws, &conn, "agy", "birdwhiz", now));
     }
 
     #[test]
