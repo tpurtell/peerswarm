@@ -25,6 +25,8 @@ const code = [
 
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const NOW = Date.parse('2026-12-05T12:00:00Z');
+// The page's clock: fixed at NOW for the whole test, not only while the page loads, so times stay 'ahead' on any real day.
+class FixedDate extends Date { constructor(...a) { super(...(a.length ? a : [NOW])); } static now() { return NOW; } }
 const at = (minsAgo) => new Date(NOW - minsAgo * 60000).toISOString().replace('.000Z', 'Z');
 const HOSTILE = '<img src=x onerror=alert(1)><script>x</script>"\'&';
 const row = (peer, id, over = {}) => Object.assign({ peer, id, source: 'check', label: 'approval', first_at: at(12), reminder_count: 2, paused: null,
@@ -41,7 +43,7 @@ function make(snap, server = {}) {
   const did = [];
   const c = {
     did, SNAP: snap, SNAP_FROM_CACHE: false, DOC: null, HTML_CACHE: {}, AUTH: { gen: 1 }, unlocked: true, sheetOpen: false,
-    TABS: ['now', 'swarm'], UI: { tab: 'now' }, location: { hash: '' }, Date, Object, Array, Number, String, Set, encodeURIComponent, decodeURIComponent,
+    TABS: ['now', 'swarm'], UI: { tab: 'now' }, location: { hash: '' }, Date: FixedDate, Object, Array, Number, String, Set, encodeURIComponent, decodeURIComponent,
     esc, ms: (iso) => { const t = iso ? new Date(iso).getTime() : NaN; return isNaN(t) ? null : t; },
     fmtSecs: (s) => `${Math.round(s / 60)}m`, clock: (iso) => `at ${String(iso).slice(11, 16)}`, agoWords: (iso) => `${Math.round((NOW - Date.parse(iso)) / 60000)}m ago`,
     pill: (cls, text) => `<pill ${cls}>${esc(text)}</pill>`, pn: (id) => `<pn>${esc(id)}</pn>`, CHEV: '<chev>',
@@ -64,8 +66,7 @@ function make(snap, server = {}) {
     },
   };
   c.ms2 = (iso) => c.ms(iso) || 0;
-  const realNow = Date.now; Date.now = () => NOW;
-  try { vm.runInNewContext(code, c); } finally { Date.now = realNow; }
+  vm.runInNewContext(code, c);
   return c;
 }
 const posts = (c) => c.did.filter(x => x[0] === 'post');
