@@ -4355,7 +4355,10 @@ const HOST_ACT = {
 // number move; until then (Codex, whose number comes from its status bar) those are null. Then the rate is
 // worked out here from what is known: how much of the week's allowance is gone and how far into the week we are.
 function accountRate(a) {
-  if (a.now && !a.now.weekly.pace) return { hours: null, perPct: a.empirical_tokens_per_pct || null, pctPerHour: null, derived: false, untilReset: null, outlasts: false };   // no current value, or no reset time still ahead: no pace and no time left
+  if (a.now && !a.now.weekly.pace) {   // no current value, or no reset time still ahead: no pace, and nothing to measure the time left against
+    const hours = a.now.weekly.current && a.est_hours_left != null ? a.est_hours_left : null;   // a current value keeps the server's hours, said as "~2d 5h left"
+    return { hours, perPct: a.empirical_tokens_per_pct || null, pctPerHour: null, derived: false, untilReset: null, outlasts: false };
+  }
   const w = a.weekly_remaining_pct, resets = ms(a.weekly_resets_at);
   const r = { hours: a.est_hours_left != null ? a.est_hours_left : null, perPct: a.empirical_tokens_per_pct || null, pctPerHour: null, derived: false, untilReset: null, outlasts: false };
   if (resets != null) r.untilReset = Math.max(0, (resets - Date.now()) / 3600e3);
@@ -4370,10 +4373,43 @@ function accountRate(a) {
   if (r.hours != null && r.untilReset != null && r.untilReset > 0) r.outlasts = r.hours > r.untilReset;   // a reset time already in the past says nothing
   return r;
 }
+// How the allowance stands against the weekly reset, in the one wording the row, the expanded card and the tile share:
+// "lasts +5h" (that long to spare at the reset) or "runs out −2d 5h" (that long before it). With no reset time ahead there
+// is nothing to measure against, so it is "~2d 5h left". Never a bare count of hours.
+function spanText(h, long) { // 45m, 5h, 1d 6h; long: 45 minutes, 5 hours, 1 day 6 hours
+  const u = (n, w) => long ? `${n} ${w}${n === 1 ? '' : 's'}` : `${n}${w[0]}`;
+  const m = Math.max(1, Math.round(h * 60));
+  if (m < 60) return u(m, 'minute');
+  const hrs = Math.round(h), d = Math.floor(hrs / 24), rem = hrs % 24;
+  return d ? u(d, 'day') + (rem ? ' ' + u(rem, 'hour') : '') : u(hrs, 'hour');
+}
+const RUNWAY_CAP_H = 168;   // a surplus of more than a week is only "more than 7 days"
+function runwayOf(r) { // null when nothing is known. kind: short (runs out before the reset) | left (no reset to compare) | over (outlasts it)
+  if (!r || r.hours == null) return null;
+  if (!(r.untilReset > 0)) {
+    return r.hours === Infinity ? { kind: 'over', margin: Infinity, num: '', text: 'no burn', long: 'nothing used yet this week' }
+      : { kind: 'left', margin: r.hours, num: '~' + spanText(r.hours), text: `~${spanText(r.hours)} left`, long: `about ${spanText(r.hours, true)} left at this rate` };
+  }
+  const margin = r.hours - r.untilReset;
+  if (margin === Infinity) return { kind: 'over', margin, num: '', text: 'lasts past reset', long: 'nothing used yet this week: lasts past the weekly reset' };
+  if (margin > RUNWAY_CAP_H) return { kind: 'over', margin, num: '+>7d', text: 'lasts +>7d', long: 'lasts more than 7 days past the weekly reset' };
+  if (margin > 0) return { kind: 'over', margin, num: '+' + spanText(margin), text: `lasts +${spanText(margin)}`, long: `lasts ${spanText(margin, true)} past the weekly reset` };
+  return { kind: 'short', margin, num: '\u2212' + spanText(-margin), text: `runs out \u2212${spanText(-margin)}`, long: `runs out ${spanText(-margin, true)} before the weekly reset` };
+}
+function runwayHtml(w, text = w.text) { // the short wording on screen, the full sentence as the tooltip and for screen readers
+  return `<span title="${w.long}"${w.kind === 'short' ? ' style="color:var(--warn)"' : ''}><span aria-hidden="true">${text}</span><span class="sr">${w.long}</span></span>`;
+}
 function hoursLeftText(r) { // short form for the compact row
-  if (r.hours == null) return '';
-  if (r.outlasts) return 'lasts past the reset';
-  return `~${r.hours < 10 ? r.hours.toFixed(1) : Math.round(r.hours)} h left`;
+  const w = runwayOf(r);
+  return w ? runwayHtml(w) : '';
+}
+// The account to worry about first: one that runs out before its reset (the biggest shortfall first), then one with no
+// reset to compare (the fewest hours first), then the one that outlasts its reset by least. Zero burn is never listed.
+function shortestRunway(act) {
+  const rank = { short: 0, left: 1, over: 2 };
+  return act.map(x => { const r = accountRate(x.a); return Object.assign({ r, w: runwayOf(r) }, x); })
+    .filter(x => x.w && isFinite(x.w.margin))
+    .sort((x, y) => rank[x.w.kind] - rank[y.w.kind] || x.w.margin - y.w.margin)[0] || null;
 }
 function creditsText(a) { return a.credits_balance != null ? `${Math.round(a.credits_balance).toLocaleString()} credits` : ''; }
 // What the budget is doing right now, as one pill: from the server when it says (budget notices), else from fields it already sends.
@@ -4414,7 +4450,8 @@ function budgetState(p) {
 // covers a device clock that runs a little behind the server's (the server uses the same allowance). A time further
 // ahead cannot tell the value's age, so the value is undated. The allowance is not used when a time is compared with a
 // reset time: a value read exactly at the reset time is from before it.
-// The reset time: pace and time left need a current value AND a reset time that is still ahead. A current value read
+// The reset time: pace and time left need a current value AND a reset time that is still ahead (without the reset time,
+// a current value still shows the server's hours left, as a plain "~2d 5h left" with no pace). A current value read
 // after a reset time that has passed is shown, with "next reset not known"; so is one with no reset time. (Known
 // limit: when a provider resets early, the new value is shown beside the old reset time, which is still ahead. The
 // page cannot tell.)
@@ -4503,8 +4540,8 @@ function paidCard(w) { // the "Credits" row of an account card: the value, then 
 function acctView(a, now, kind) { // the account as it can be used now: what is not a current value is null
   const n = acctNow(a, now, kind);
   return Object.assign({}, a, { now: n },
-    n.weekly.current ? null : { weekly_remaining_pct: null },
-    n.weekly.pace ? null : { pace_delta_pct: null, est_hours_left: null, ideal_weekly_remaining_pct: null },
+    n.weekly.current ? null : { weekly_remaining_pct: null, est_hours_left: null },
+    n.weekly.pace ? null : { pace_delta_pct: null, ideal_weekly_remaining_pct: null },   // the hours left stay with a current value: with no reset ahead they are "~2d 5h left"
     n.five.current ? null : { five_hour_remaining_pct: null });   // codex's credits_balance is shown as it is: its source gives it no time
 }
 // A reading that is there but is not current: old, from before a reset, or with no usable time.
@@ -4695,8 +4732,9 @@ function accountDetail(a, col, p) {
 }
 function rateText(a) { // the long form, for the expanded account
   const r = accountRate(a);
-  const left = r.hours == null ? '' : r.hours === Infinity ? 'nothing used yet this week'
-    : `about ${r.hours < 10 ? r.hours.toFixed(1) : Math.round(r.hours)} h left${r.outlasts ? ', past the reset' : ''}`;
+  const w = runwayOf(r);
+  const left = !w ? '' : r.hours === Infinity ? 'nothing used yet this week'
+    : runwayHtml(w, w.kind === 'left' ? `about ${w.num.slice(1)} left` : `${w.text} ${w.kind === 'short' ? 'before' : 'past'} the reset`);
   if ((UI.burnUnit || 'usd') !== 'tok' && a.empirical_usd_per_pct > 0) {
     return `${fmtUsd(a.empirical_usd_per_pct)} API equiv per 1%${left ? ' · ' + left : ''}`;
   }
@@ -4926,7 +4964,7 @@ function renderBudget() {
   const useUsd = (UI.burnUnit || 'usd') !== 'tok' && hasUsd;
   const act = peers.map(p => ({ p, a: (p.accounts || []).find(a => a.is_active) })).filter(x => x.a);
   const tight = act.filter(x => x.a.weekly_remaining_pct != null).sort((x, y) => x.a.weekly_remaining_pct - y.a.weekly_remaining_pct)[0];
-  const runway = act.map(x => Object.assign({ r: accountRate(x.a) }, x)).filter(x => x.r.hours != null && isFinite(x.r.hours)).sort((x, y) => x.r.hours - y.r.hours)[0];
+  const runway = shortestRunway(act);
   // Pace: only from accounts that have one now (a current weekly value with its reset ahead). None is "not known", never
   // "On track"; when only some have one, the line names the rest as not known.
   const paced = act.filter(x => x.a.pace_delta_pct != null), behind = paced.slice().sort((x, y) => x.a.pace_delta_pct - y.a.pace_delta_pct)[0];
@@ -4935,7 +4973,7 @@ function renderBudget() {
   const tile = (k, v, s, cls = '') => `<div class="tile ${cls}"><span class="k">${k}</span><span class="v">${v}</span><span class="s">${s}</span></div>`;
   put('budgetTiles',
     tile('Tightest', tight ? pct(tight.a.weekly_remaining_pct) : '–', tight ? `${esc(tight.p.peer_id)} weekly left` : anyRead ? 'no current reading' : 'no probe yet', tight && tight.a.weekly_remaining_pct <= 10 ? 'crit' : tight && tight.a.weekly_remaining_pct <= 20 ? 'warn' : '') +
-    tile('Shortest runway', runway ? `~${Math.round(runway.r.hours)} h` : '–', runway ? `${esc(runway.p.peer_id)} at ${runway.r.derived ? "this week's average" : 'this burn'}${runway.r.outlasts ? ', past its reset' : ''}` : '', runway && !runway.r.outlasts && runway.r.hours < 24 ? 'warn' : '') +
+    tile('Shortest runway', runway ? `<span title="${runway.w.long}">${runway.w.num}</span>` : '–', runway ? `${esc(runway.p.peer_id)} ${runway.w.kind === 'short' ? 'runs out before its reset, ' : runway.w.kind === 'over' ? 'lasts past its reset, ' : ''}at ${runway.r.derived ? "this week's average" : 'this burn'}` : '', runway && (runway.w.kind === 'short' || (runway.w.kind === 'left' && runway.r.hours < 24)) ? 'warn' : '') +
     (!behind ? tile('Pace', 'not known', anyRead ? 'no current reading gives a pace' : 'no reading yet')
       : behind.a.pace_delta_pct < 0
       ? tile('Furthest behind', `${Math.abs(behind.a.pace_delta_pct).toFixed(1)} pts`, `${esc(behind.p.peer_id)}, burning faster than an even week${rest}`, behind.a.pace_delta_pct < -10 ? 'warn' : '')
