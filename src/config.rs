@@ -1846,6 +1846,24 @@ impl Workspace {
         canonicalize_host_alias(&self.config, raw)
     }
 
+    /// True when `raw` names the machine this process runs on: `local`/`localhost`, this host's
+    /// canonical name (`host.toml` `host_name` or the OS hostname, through `telemetry.host_aliases`),
+    /// or the name `telemetry.host_aliases.local` gives this coordinator.
+    pub fn is_this_host(&self, raw: &str) -> bool {
+        let canon = self.canonicalize_host_name(raw);
+        if canon.is_empty() {
+            return false;
+        }
+        if canon == "local" || canon == "localhost" {
+            return true;
+        }
+        if self.canonical_host_name.as_deref() == Some(canon.as_str()) {
+            return true;
+        }
+        let local_alias = self.canonicalize_host_name("local");
+        !self.is_worker() && local_alias != "local" && local_alias == canon
+    }
+
     pub fn coordinator_host_label(&self) -> &str {
         self.coordinator_host
             .as_deref()

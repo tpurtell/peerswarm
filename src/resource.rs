@@ -1155,48 +1155,88 @@ pub fn run_preflight(cmd: &str, timeout_secs: u64) -> Result<()> {
 
 enum NestCheck {
     Clean,
-    InsideGate(i64),
+    /// Inside an ancestor lease that already covers the request: an enclosing `--gate` that
+    /// declares every requested lock, or an ancestor lease that holds every requested lock itself
+    /// (with `--exclusive` only when that lease is exclusive). The request passes through.
+    Enclosed(i64),
     Refused(String),
+}
+
+/// `ticket #N on [..] held by job #J 'name' (PID P)` for nesting diagnostics.
+fn describe_enclosing_ticket(tx: &rusqlite::Transaction<'_>, t: &ResourceTicket) -> String {
+    let job = t.job_id.or(t.fenced_job_id).and_then(|jid| {
+        tx.query_row("SELECT name FROM jobs WHERE id = ?1", params![jid], |r| r.get::<_, String>(0))
+            .optional()
+            .ok()
+            .flatten()
+            .map(|name| format!("job #{jid} '{name}'"))
+    });
+    let holder = job.unwrap_or_else(|| {
+        if t.owner.trim().is_empty() {
+            "an ancestor process".to_string()
+        } else {
+            format!("'{}'", t.owner)
+        }
+    });
+    format!("ticket #{} on {:?} held by {holder} (PID {})", t.seq, t.resources, t.pid)
 }
 
 fn check_nesting_in_tx(
     tx: &rusqlite::Transaction<'_>,
     requested: &[String],
+    exclusive: bool,
 ) -> Result<NestCheck> {
     let my_pid = std::process::id() as i64;
     let ancestors: HashSet<(i64, i64)> = ancestor_pids(my_pid).into_iter().collect();
 
     let held_tickets = load_tickets_by_state_in_tx(tx, "held")?;
-    let mut enclosing_gate: Option<i64> = None;
+    let mut enclosing: Option<i64> = None;
 
     for t in &held_tickets {
         if !ancestors.contains(&(t.pid, t.pid_start_ticks)) {
             continue;
         }
-        if !t.is_gate {
-            let bf_note = t
-                .backfilled_ahead_of
-                .map(|b| format!(" (backfilled ahead of ticket #{b})"))
-                .unwrap_or_default();
-            return Ok(NestCheck::Refused(format!(
-                "refusing nested lock acquisition for {:?}: ancestor PID {} already holds non-gate ticket #{} on {:?}{bf_note}; request all needed locks in the outer call",
-                requested, t.pid, t.seq, t.resources
-            )));
-        }
-        // Enclosing gate: every requested resource must be declared by the enclosing gate
-        for req in requested {
-            if !t.resources.contains(req) {
+        let missing: Vec<&String> = requested.iter().filter(|r| !t.resources.contains(r)).collect();
+        if t.is_gate {
+            // Enclosing gate: every requested resource must be declared by the enclosing gate
+            if let Some(req) = missing.first() {
                 return Ok(NestCheck::Refused(format!(
-                    "refusing nested lock '{}' inside enclosing gate ticket #{} which only declares {:?}",
-                    req, t.seq, t.resources
+                    "refusing nested lock '{}' inside enclosing gate {} which only declares {:?}",
+                    req,
+                    describe_enclosing_ticket(tx, t),
+                    t.resources
                 )));
             }
+            enclosing = Some(t.seq);
+            continue;
         }
-        enclosing_gate = Some(t.seq);
+        let bf_note = t
+            .backfilled_ahead_of
+            .map(|b| format!(" (backfilled ahead of ticket #{b})"))
+            .unwrap_or_default();
+        let holder = describe_enclosing_ticket(tx, t);
+        if !missing.is_empty() {
+            return Ok(NestCheck::Refused(format!(
+                "refusing nested lock acquisition for {:?}: this command already runs inside {holder}{bf_note}, which does not hold {:?}. \
+                 A command inside a lease may only re-request locks that lease holds. Either start the outer command without --locks \
+                 so the inner command takes its own locks, or put every lock it needs in the outer --locks",
+                requested, missing
+            )));
+        }
+        if exclusive && !t.exclusive {
+            return Ok(NestCheck::Refused(format!(
+                "refusing nested --exclusive lock acquisition for {:?}: this command already runs inside {holder}{bf_note}, \
+                 a shared (non-exclusive) lease. Either start the outer command without --locks so the inner command takes \
+                 its own locks, or make the outer lease --exclusive",
+                requested
+            )));
+        }
+        // Every requested lock is already held by this ancestor's lease: pass through under it.
+        enclosing = Some(t.seq);
     }
 
-    Ok(match enclosing_gate {
-        Some(seq) => NestCheck::InsideGate(seq),
+    Ok(match enclosing {
+        Some(seq) => NestCheck::Enclosed(seq),
         None => NestCheck::Clean,
     })
 }
@@ -1267,9 +1307,9 @@ pub fn acquire_ticket_with_meta(
     let (seq, enclosing_gate_seq) = {
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         reap_dead_in_tx(&tx)?;
-        let gate_seq = match check_nesting_in_tx(&tx, &canonical)? {
+        let gate_seq = match check_nesting_in_tx(&tx, &canonical, exclusive)? {
             NestCheck::Clean => None,
-            NestCheck::InsideGate(g) => Some(g),
+            NestCheck::Enclosed(g) => Some(g),
             NestCheck::Refused(msg) => {
                 eprintln!("peerswarm resource: {msg}");
                 return Ok(Err(EXIT_NESTED_REFUSED));
@@ -1596,7 +1636,8 @@ fn try_grant_ticket(
         }
     }
 
-    // Inside an enclosing gate, the gate already holds our turn on the declared resources!
+    // Inside an enclosing gate or an ancestor lease that already holds these resources, that
+    // lease already holds our turn: grant at once with no slots of our own.
     if enclosing_gate_seq.is_some() {
         let granted_at = now_iso();
         let release_by = if no_backfill {
