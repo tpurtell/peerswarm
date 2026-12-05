@@ -407,6 +407,13 @@
   .alert .sev { width: 24px; height: 24px; border-radius: 50%; flex: none; display: inline-flex; align-items: center; justify-content: center; font-size: 14px; font-weight: 800; margin-top: 1px; }
   .alert.crit .sev { background: var(--crit-solid); color: #fff; } .alert.warn .sev { background: var(--warn-bg); color: var(--warn); box-shadow: inset 0 0 0 1.5px currentColor; }
   .alert.info .sev { background: var(--accent-bg); color: var(--accent); }
+  .alert.seen .sev { background: var(--mute-bg); color: var(--tx2); }
+  .alert .pa-what { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+  #promptAlertPast:not(:empty) { border-top: 1px solid var(--line); }
+  .pa-facts { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 5px 14px; margin: 0; font-size: 14.5px; line-height: 1.4; }
+  .pa-facts dt { color: var(--tx3); } .pa-facts dd { margin: 0; min-width: 0; overflow-wrap: anywhere; }
+  .pa-screen { margin: 0; padding: 10px 12px; border-radius: 10px; background: #03060d; color: #e2e8f0; font-family: var(--mono); font-size: 11.5px; line-height: 1.35; tab-size: 8; white-space: pre; overflow-x: auto; overscroll-behavior-x: contain; -webkit-overflow-scrolling: touch; }
+  .pa-screen.wrap { white-space: pre-wrap; overflow-wrap: anywhere; }
   .allclear { display: flex; align-items: center; gap: 10px; padding: 4px 14px 14px; color: var(--tx2); font-size: 15px; }
   .lockbar { display: flex; align-items: center; gap: 10px; padding: 10px 14px; background: var(--warn-bg); color: var(--tx); font-size: 14.5px; border-top: 1px solid var(--line); }
 
@@ -1091,11 +1098,13 @@
     <section class="card" id="needsCard">
       <div class="needs-h"><h2>Needs you</h2><span class="pill" id="inboxCountPill">–</span></div>
       <div id="lockBar"></div>
+      <div class="list" id="promptAlertList"></div>
       <div id="ghInboundBox"></div>
       <div class="chips sortrow" id="askSort" hidden></div>
       <div id="operatorInboxList"></div>
       <div class="list" id="noticeList"></div>
       <div class="list" id="alertList"></div>
+      <div id="promptAlertPast"></div>
     </section>
   </aside>
 
@@ -2048,6 +2057,7 @@ function applyRoute() {
   else if (a === 'settings') { setTab(UI.tab, null, { keepHash: true }); openSettingsAt(b); }
   else if (a === 'status' && b) { setTab('now', null, { keepHash: true }); openStatusEvidence(b); }
   else if (a === 'terminal' && b) openTerminalLink(b);
+  else if (a === 'alert' && b) { setTab('now', null, { keepHash: true }); openPromptAlert(b, c); }
   else if (a === 'github') { setTab('now', null, { keepHash: true }); if (cap('github.intake')) openGhInbound(); }
   else if (a === 'item' && b) { setTab('work', 'board', { keepHash: true }); openItem(b); }
   else if (a === 'job' && b) { setTab(UI.tab, null, { keepHash: true }); openJobLog(b); }
@@ -2091,7 +2101,7 @@ function openSheet(id, hash) {
 function hideSheet(id) {
   const el = $(id); if (el) el.classList.remove('open');
   const i = SHEETS.indexOf(id); if (i >= 0) SHEETS.splice(i, 1);
-  if (id === 'artifactModal' && DOC) { DOC.fromItem = null; qaLeave(DOC); }   // a closed sheet no longer remembers the item page it came from, or what was asked there
+  if (id === 'artifactModal' && DOC) { DOC.fromItem = null; qaLeave(DOC); if (DOC.pa) paForget(DOC); }   // a closed sheet no longer remembers the item page it came from, or what was asked there
   if (id === 'peerSheet') { PEER_OPEN = null; sessStop(); }
   if (id === 'hostSheet') hostClosed();
   if (id === 'chatSheet') { CHAT_PEER = null; CHAT_BODY_CACHE = null; }
@@ -2446,7 +2456,7 @@ function renderChrome() {
   for (const t of TABS) {
     const b = $('badge-' + t); if (!b) continue;
     let n = 0, cls = '';
-    if (t === 'now') { n = openAsks; if (!n && ALERTS.some(a => a.sev === 'crit')) { n = ALERTS.filter(a => a.sev === 'crit').length; } }
+    if (t === 'now') { n = openAsks + paUnseen().length; if (!n && ALERTS.some(a => a.sev === 'crit')) { n = ALERTS.filter(a => a.sev === 'crit').length; } }
     else if (counts[t] && counts[t].sev !== 'info') { n = counts[t].n; cls = counts[t].sev === 'crit' ? '' : 'warn'; }
     b.hidden = !n; b.textContent = String(n); b.className = 'badge ' + cls;
   }
@@ -2581,6 +2591,177 @@ function focusBudget(peer) { // #budget/<peer>: the Budget tab with that vendor'
   setTab('budget', null, { top: true });
   if (peer) requestAnimationFrame(() => { const el = $('budget-' + peer); if (el) el.scrollIntoView({ block: 'start', behavior: 'smooth' }); });
 }
+// ---------- Alerts that paged you (item #271) ----------
+// Every "<Coordinator> needs you" page has a tile at the top of Needs-you while it's active, and one quiet line under
+// "Ended alerts" afterwards. A tile opens the alert's page (#alert/<peer>/<id>): what set it off, when, how many
+// reminders, the screen as it was, Seen, and the way to that coordinator's terminal.
+// The snapshot's `prompt_alerts` is a summary with no screen text. The screen is read only when the page is opened, by a
+// signed-in POST /api/operator/prompt/alerts {peer}, and lives only in that open page: it's never cached or stored, and
+// it's dropped when the page closes. It's another program's output, so it's only ever drawn as text.
+// A server without `prompt_alerts` draws nothing here. One without the POST, or with no saved screen, says so.
+const PA_PAST_MAX = 12;
+let PA_WAIT = null;   // a link to an alert that the saved copy of the data doesn't have: opened when fresh data arrives
+const PA_SEEN = {};   // "peer|id" -> when Seen was saved from this page, until a snapshot says the same
+const PA_LABEL = { approval: 'An approval prompt', trust: 'A folder trust prompt', question: 'A question', login: 'A sign-in screen', quota: 'Out of usage',
+  usage: 'A usage page over the prompt', error: 'A failed request', crash: 'The program exited', draft: 'Unsent text in the box' };
+const PA_SOURCE = {
+  check: { tag: 'CHECK', by: "PeerSwarm's prompt check", how: "PeerSwarm's own prompt check found a prompt waiting for an answer." },
+  ds: { tag: 'DS', by: "DeepSeek's screen check", how: 'DeepSeek read the screen and judged that it needs a person.' },
+};
+function paKey(a) { return a.peer + '|' + a.id; }
+function paName(peer) { return peer.charAt(0).toUpperCase() + peer.slice(1); }
+function paLabel(a) { return Object.hasOwn(PA_LABEL, a.label) ? PA_LABEL[a.label] : (a.label ? String(a.label) : 'Needs a person'); }
+function paSource(a) { return Object.hasOwn(PA_SOURCE, a.source) ? PA_SOURCE[a.source] : { tag: String(a.source || '?').toUpperCase().slice(0, 12), by: 'A screen check', how: '' }; }
+function promptAlerts() { // active first (not yet seen first, then the oldest page first), then ended (newest first)
+  const raw = Array.isArray(SNAP?.prompt_alerts) ? SNAP.prompt_alerts : [];
+  const live = new Set();
+  const out = raw.filter(a => a && typeof a.id === 'string' && a.id && typeof a.peer === 'string' && a.peer).map(a => {
+    const key = paKey(a); live.add(key);
+    if (a.seen_at) delete PA_SEEN[key];
+    return Object.assign({}, a, { active: a.active !== false && !a.ended_at, seen_at: a.seen_at || PA_SEEN[key] || null, reminder_count: Number(a.reminder_count) || 0 });
+  });
+  for (const k of Object.keys(PA_SEEN)) if (!live.has(k)) delete PA_SEEN[k];
+  return out.sort((a, b) => a.active !== b.active ? (a.active ? -1 : 1) : !a.active ? ms2(b.ended_at) - ms2(a.ended_at) : !a.seen_at !== !b.seen_at ? (a.seen_at ? 1 : -1) : ms2(a.first_at) - ms2(b.first_at));
+}
+function paUnseen() { return promptAlerts().filter(a => a.active && !a.seen_at); }
+function paFind(peer, id) { return promptAlerts().find(a => a.peer === peer && a.id === id) || null; }
+function paReminders(a) { return !a.reminder_count ? 'no reminders' : a.reminder_count === 1 ? '1 reminder' : `${a.reminder_count} reminders`; }
+function paLasted(a) { const t0 = ms(a.first_at), t1 = ms(a.ended_at); return t0 != null && t1 != null && t1 >= t0 ? fmtSecs(Math.max(60, (t1 - t0) / 1000)) : ''; }
+function paTile(a) {
+  const src = paSource(a), who = `data-peer="${esc(a.peer)}" data-id="${esc(a.id)}"`;
+  const line = a.seen_at ? `Seen ${agoWords(a.seen_at)} · reminders stopped`
+    : `Paged you ${agoWords(a.first_at)}${a.reminder_count ? ` · ${paReminders(a)} since` : ''}${a.paused != null ? ` · ${termPaused(a.paused)}` : ''}`;
+  return `
+    <div class="alert ${a.seen_at ? 'seen' : 'warn'}" style="align-items:center">
+      <span class="sev" aria-hidden="true">!</span>
+      <span class="xp-main" role="button" tabindex="0" data-act="palert" ${who} style="cursor:pointer">
+        <span class="t1" style="font-size:15.5px">${esc(paName(a.peer))} needs you</span>
+        <span class="t2 pa-what">${esc(paLabel(a))} <span class="tag mono" title="${esc(src.by)}">${esc(src.tag)}</span></span>
+        <span class="t3">${esc(line)} · tap for the screen</span></span>
+      ${a.seen_at ? CHEV : `<button class="btn sm ghost" data-act="palert-seen" ${who} aria-label="Seen: stop the reminders for ${esc(a.peer)}">Seen</button>`}
+    </div>`;
+}
+function paPastRow(a) {
+  const src = paSource(a), lasted = paLasted(a);
+  return `<div class="xp-h" role="button" tabindex="0" data-act="palert" data-peer="${esc(a.peer)}" data-id="${esc(a.id)}" style="min-height:44px;padding:8px 14px">
+      <span class="xp-main"><span class="t2 pa-what"><b>${esc(a.peer)}</b> ${esc(paLabel(a))} <span class="tag mono" title="${esc(src.by)}">${esc(src.tag)}</span></span>
+        <span class="t3">Ended ${esc(agoWords(a.ended_at))}${lasted ? ` · lasted ${esc(lasted)}` : ''} · ${esc(paReminders(a))}</span></span>${CHEV}</div>`;
+}
+function paWhen(iso) { return ms(iso) == null ? '–' : `${esc(clock(iso))} · ${esc(agoWords(iso))}`; }
+function paScreenCard(pa, a) {
+  const head = (t) => `<div class="t3" style="font-weight:700;letter-spacing:.05em;text-transform:uppercase">${t}</div>`;
+  const note = (t, btn = '') => `<div class="card" style="padding:14px;display:flex;flex-direction:column;gap:10px">${head('The screen when it fired')}<div class="t2">${t}</div>${btn}</div>`;
+  if (pa.state === 'loading') return note('Loading the saved screen…');
+  if (pa.state === 'locked') return note('Sign in on this device to see the saved screen.', '<div class="acts"><button class="btn" data-act="settings">Sign in</button></div>');
+  if (pa.state === 'old') return note("This server doesn't keep the screen for an alert.");
+  if (pa.state === 'gone') return note('This alert is no longer kept, so its screen is gone.');
+  if (pa.state === 'error') return note(`The saved screen couldn't be read${pa.msg ? ': ' + esc(pa.msg) : '.'}`, '<div class="acts"><button class="btn" data-act="palert-retry">Try again</button></div>');
+  if (pa.state !== 'ok') return note(`No screen was saved for this alert. One is kept only when the screen could be read and matched what set the alert off.${a && a.active ? ` Open the terminal to see ${esc(pa.peer)} now.` : ''}`);
+  return `<div class="card" style="padding:14px;display:flex;flex-direction:column;gap:10px">
+      <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">${head('The screen when it fired')}<span style="flex:1"></span>
+        <span style="display:flex;gap:8px"><button class="chip" aria-pressed="${!!pa.wrap}" data-act="palert-wrap">Wrap lines</button><button class="chip" data-act="palert-copy">Copy</button></span></div>
+      <pre class="pa-screen${pa.wrap ? ' wrap' : ''}" id="paScreen" tabindex="0" aria-label="The saved screen, as text">${esc(pa.ev.screen)}</pre>
+      <div class="t3">Saved ${pa.ev.at ? paWhen(pa.ev.at) : 'when the alert fired'}. A copy from then, not the screen now. Known secrets were removed on the server before it was saved.</div>
+    </div>`;
+}
+function paDoc(pa) {
+  const a = paFind(pa.peer, pa.id);
+  if (!a) return { title: `${paName(pa.peer)} · alert`, pa, text: '', kind: 'log', meta: '', html: `<div class="card" style="padding:14px;display:flex;flex-direction:column;gap:10px">
+      <div class="t2">This alert is no longer kept. Only the most recent ended alerts stay.</div>
+      <div class="acts"><button class="btn" data-act="palert-term" data-peer="${esc(pa.peer)}">Open ${esc(pa.peer)}'s terminal</button></div></div>` };
+  const src = paSource(a), lasted = paLasted(a), who = `data-peer="${esc(a.peer)}" data-id="${esc(a.id)}"`;
+  const state = !a.active ? pill('', 'ended') : a.seen_at ? pill('info', 'seen') : pill('warn', 'paging you');
+  const reminders = !a.reminder_count && !a.active ? 'None' : !a.active ? `${a.reminder_count} sent`
+    : `${a.reminder_count ? a.reminder_count + ' sent' : 'None yet'}${a.seen_at ? ' · stopped, because you marked it seen' : a.paused != null ? ' · ' + esc(termPaused(a.paused))
+      : pa.detail && pa.detail.next_reminder_at ? ` · next ${ms2(pa.detail.next_reminder_at) > Date.now() ? 'at ' + esc(clock(pa.detail.next_reminder_at)) : 'soon'}` : ''}`;
+  const html = `<div class="card" style="padding:14px;display:flex;flex-direction:column;gap:12px">
+      <div class="meta" style="font-size:14px">${pn(a.peer)}${state}<span class="tag mono">${esc(src.tag)}</span></div>
+      <div><div class="t1" style="font-size:17px">${esc(paLabel(a))}</div>${src.how ? `<div class="t2" style="margin-top:2px">${esc(src.how)}</div>` : ''}</div>
+      <dl class="pa-facts">
+        <dt>Source</dt><dd>${esc(src.by)} (${esc(src.tag)})</dd>
+        <dt>Label</dt><dd class="mono">${esc(a.label || '–')}</dd>
+        <dt>First paged</dt><dd>${paWhen(a.first_at)}</dd>
+        <dt>Reminders</dt><dd>${reminders}</dd>
+        ${a.seen_at ? `<dt>Seen</dt><dd>${paWhen(a.seen_at)}</dd>` : ''}
+        ${!a.active ? `<dt>Ended</dt><dd>${paWhen(a.ended_at)}${lasted ? ` · lasted ${esc(lasted)}` : ''}</dd>` : ''}
+      </dl>
+      <div class="acts">
+        <button class="btn ${a.active ? 'primary' : ''}" data-act="palert-term" data-peer="${esc(a.peer)}" aria-label="Open ${esc(a.peer)}'s terminal">Open terminal</button>
+        ${a.active && !a.seen_at ? `<button class="btn" data-act="palert-seen" ${who} ${pa.busy ? 'disabled' : ''}>Mark seen</button>` : ''}
+      </div>
+      ${a.active && (statusEvidence(peerOf(a.peer)) || {}).status === 'asking' ? `<button class="btn sm ghost" style="align-self:flex-start;padding:0" data-act="peer-status" data-id="${esc(a.peer)}">Why ${esc(a.peer)}'s status says “needs approval”</button>` : ''}
+      <div class="t3">${!a.active ? 'This alert has ended. It stays here for a while as history.'
+        : a.seen_at ? `Reminders have stopped. The alert ends by itself when ${esc(a.peer)} moves on.`
+        : `Answer it in ${esc(a.peer)}'s terminal. Mark seen only stops the reminders for this alert: it doesn't answer the prompt, and the alert ends by itself when ${esc(a.peer)} moves on.`}</div>
+    </div>
+    ${paScreenCard(pa, a)}`;
+  return { title: `${paName(a.peer)} needs you`, pa, html, text: '', kind: 'log', meta: '' };
+}
+function paForget(doc) { const pa = doc.pa; if (pa) { pa.ev = null; pa.detail = null; pa.state = 'closed'; } doc.text = ''; doc.html = ''; }
+function paRepaint(doc) { // redrawn only when something changed, and the saved screen stays scrolled where it was
+  if (!docLive(doc) || !doc.pa) return;
+  const d = paDoc(doc.pa); if (d.html === doc.html) return;
+  const el = $('paScreen'), keep = el ? [el.scrollLeft, el.scrollTop] : null;
+  Object.assign(doc, d); renderDoc();
+  const now = $('paScreen'); if (now && keep) { now.scrollLeft = keep[0]; now.scrollTop = keep[1]; }
+}
+async function paLoad(doc) {
+  const pa = doc.pa; if (!pa || !docLive(doc)) return;
+  if (!paFind(pa.peer, pa.id)) return;
+  if (!isUnlocked()) { pa.state = 'locked'; paRepaint(doc); return; }
+  pa.state = 'loading'; pa.msg = ''; paRepaint(doc);
+  const g = AUTH.gen;
+  try {
+    const r = await termFetch('/api/operator/prompt/alerts', { peer: pa.peer }, 8000);
+    if (!docLive(doc) || doc.pa !== pa || !authResultCurrent(g)) return;
+    if ([404, 405].includes(r.status)) pa.state = 'old';
+    else if (r.status === 401) pa.state = 'locked';
+    else if (!r.ok || !Array.isArray(r.d.alerts)) { pa.state = 'error'; pa.msg = typeof r.d.error === 'string' ? r.d.error : ''; }
+    else {
+      const a = r.d.alerts.find(x => x && x.id === pa.id), ev = a && a.evidence;
+      const screen = !ev ? '' : typeof ev.screen === 'string' ? ev.screen : Array.isArray(ev.rows) ? ev.rows.filter(x => typeof x === 'string').join('\n') : '';
+      pa.detail = a || null;
+      pa.ev = screen.trim() ? { screen: screen.replace(/\s+$/, ''), at: ev.captured_at || null } : null;
+      pa.state = !a ? 'gone' : pa.ev ? 'ok' : 'none';
+    }
+  } catch { if (!docLive(doc) || doc.pa !== pa) return; pa.state = 'error'; }
+  paRepaint(doc);
+}
+function openPromptAlert(peer, id) { // #alert/<peer>/<id>
+  let alertId = id || '';
+  try { alertId = decodeURIComponent(alertId); } catch {}
+  if (!SNAP) return;   // opened before its data: the page routes again when it has it
+  if (SNAP_FROM_CACHE && peerOf(peer) && !paFind(peer, alertId)) { PA_WAIT = { peer, id: alertId }; return; }   // the saved copy of the data may be from before this alert
+  if (!peerOf(peer) || !paFind(peer, alertId)) { toast('That alert is no longer kept', { error: true }); return; }
+  const doc = paDoc({ peer, id: alertId, state: 'loading', ev: null, detail: null, wrap: false, busy: false, msg: '' });
+  openDoc(doc);
+  history.replaceState(history.state, '', '#alert/' + encodeURIComponent(peer) + '/' + encodeURIComponent(alertId));
+  paLoad(DOC);
+}
+async function paSeen(peer, id) { // POST /api/operator/prompt/seen {peer, id}: stops reminders for this alert, and nothing else
+  if (!paFind(peer, id)) return;
+  if (!isUnlocked()) { openSettings('Sign in on this device to mark an alert seen.', true); return; }
+  const doc = DOC && DOC.pa && DOC.pa.peer === peer && DOC.pa.id === id ? DOC : null;
+  if (doc) { doc.pa.busy = true; paRepaint(doc); }
+  let said = '';
+  try {
+    const r = await termFetch('/api/operator/prompt/seen', { peer, id }, 8000);
+    if (r.ok && r.d.ok) { PA_SEEN[peer + '|' + id] = typeof r.d.seen_at === 'string' ? r.d.seen_at : new Date().toISOString(); toast('Seen. Reminders for this alert have stopped.'); }
+    else said = [404, 405].includes(r.status) ? "This server can't save Seen yet." : r.status === 401 ? 'Sign in on this device to mark an alert seen.' : (typeof r.d.error === 'string' && r.d.error) || "Seen couldn't be saved.";
+  } catch { said = "Seen couldn't be saved. Nothing changed."; }
+  if (said) toast(said, { error: true, ms: 6000 });
+  if (doc && doc.pa) doc.pa.busy = false;
+  HTML_CACHE.promptAlertList = null;
+  renderChrome(); renderNeeds();
+  if (doc) paRepaint(doc);
+  if (said) refreshSnapshot();
+}
+function paTerminal(peer) { // the alert's own link, /?inbox=1#terminal/<peer>: it only opens the terminal
+  closeAllSheets();
+  history.replaceState(null, '', '#terminal/' + encodeURIComponent(peer));
+  applyRoute();
+}
+// ---------- /Alerts that paged you ----------
 function renderNeeds() {
   if (!SNAP) return;
   const asks = SNAP.operator_asks || [];
@@ -2588,9 +2769,13 @@ function renderNeeds() {
   const closed = sorted('decisions', asks.filter(a => a.status !== 'open')).slice(0, 15);
   $('askSort').hidden = open.length < 2; put('askSort', open.length < 2 ? '' : sortChip('asks'));   // one ask has no order
   const crit = ALERTS.filter(a => a.sev === 'crit').length;
+  const pages = promptAlerts(), paging = paUnseen().length, pagesNow = pages.filter(a => a.active);
   const pl = $('inboxCountPill');
-  pl.className = 'pill ' + (open.length ? 'crit' : crit ? 'crit' : ALERTS.some(a => a.sev === 'warn') ? 'warn' : 'good');
-  pl.textContent = open.length ? `${open.length} to answer` : crit ? `${crit} critical` : ALERTS.some(a => a.sev === 'warn') ? 'Worth a look' : 'All clear';
+  pl.className = 'pill ' + (open.length || paging ? 'crit' : crit ? 'crit' : ALERTS.some(a => a.sev === 'warn') || pagesNow.length ? 'warn' : 'good');
+  pl.textContent = open.length ? `${open.length} to answer` : paging ? `${paging} paging you` : crit ? `${crit} critical` : ALERTS.some(a => a.sev === 'warn') || pagesNow.length ? 'Worth a look' : 'All clear';
+  put('promptAlertList', pagesNow.map(paTile).join(''));
+  const pagesPast = pages.filter(a => !a.active);
+  put('promptAlertPast', pagesPast.length ? grpInline('palerts-ended', 'Ended alerts', pagesPast.length, X.has('palerts-ended') ? pagesPast.slice(0, PA_PAST_MAX).map(paPastRow).join('') : '') : '');
 
   put('lockBar', !isUnlocked() && open.length
     ? `<div class="lockbar"><svg class="ic"><use href="#i-lock"/></svg><span style="flex:1">This device is locked. Unlock it to answer.</span><button class="btn sm primary" data-act="settings">Unlock</button></div>` : '');
@@ -2610,7 +2795,8 @@ function renderNeeds() {
         <span class="t3">Budget · ${agoWords(n.at)} · tap for the detail</span></span>
       <button class="btn sm ghost" data-act="notice-seen" data-id="${esc(n.id)}" aria-label="Dismiss this notice">Got it</button>
     </div>`).join(''));
-  const alerts = ALERTS.map((a, i) => `
+  const paged = new Set(pagesNow.map(a => a.peer));   // its tile above is the same prompt, with the screen
+  const alerts = ALERTS.map((a, i) => a.ev && a.ev.status === 'asking' && paged.has(a.ev.peer) ? '' : `
     <div class="alert ${a.sev}" role="button" tabindex="0" data-act="alert" data-i="${i}" style="cursor:pointer">
       <span class="sev" aria-hidden="true">${a.sev === 'info' ? 'i' : '!'}</span>
       <span class="xp-main"><span class="t1" style="font-size:15.5px">${esc(a.text)}</span>${a.sub ? (a.ev ? `<span class="t2 clamp2 mono" style="font-size:13px">${esc(a.sub)}</span><span class="t3">${a.ev.exact ? 'Tap for the line that set it off' : 'Tap for the detail'}</span>` : `<span class="t2 clamp2">${mdLine(a.sub, C1)}</span>`) : ''}${a.refs && a.refs.length ? `<span class="meta" style="margin-top:3px">${a.refs.map(([t, id, o]) => chip(t, id, o)).join('')}</span>` : ''}</span>
@@ -2618,7 +2804,7 @@ function renderNeeds() {
     </div>`).join('');
   const quiet = DISMISSED_ALERTS.map(a => `<div class="xp-h" role="button" tabindex="0" data-act="peer-status" data-id="${esc(a.ev.peer)}" style="min-height:44px;padding:8px 14px">
       <span class="xp-main"><span class="t3">${pn(a.ev.peer)} still ${esc(a.ev.label)} · dismissed for this diagnostic</span></span>${CHEV}</div>`).join('');
-  put('alertList', (alerts + quiet) || (open.length || notices.length ? '' : `<div class="allclear">Nothing needs you right now.</div>`));
+  put('alertList', (alerts + quiet) || (open.length || notices.length || pagesNow.length ? '' : `<div class="allclear">Nothing needs you right now.</div>`));
 
   $('decisionsCard').hidden = !closed.length;
   put('decisionsBox', closed.length ? grpInline('decisions', 'Recent decisions', closed.length,
@@ -4975,6 +5161,8 @@ function renderAll() {
   if (DOC && DOC.linkPath && SHEETS.includes('artifactModal')) { const a = artifactByPath(DOC.linkPath), d = linkArtifactDoc(isLinkArtifact(a) ? a : null, DOC.linkPath); if (d.html !== DOC.html) { Object.assign(DOC, d); renderDoc(); } }
   if (DOC && DOC.gh === 'list' && docLive(DOC)) ghSync();
   if (DOC && DOC.itemId) itemSync();
+  if (PA_WAIT && !SNAP_FROM_CACHE) { const w = PA_WAIT; PA_WAIT = null; if (location.hash.startsWith('#alert/')) openPromptAlert(w.peer, encodeURIComponent(w.id)); }
+  if (DOC && DOC.pa && docLive(DOC)) paRepaint(DOC);
   if (DOC && DOC.statusPeer && SHEETS.includes('artifactModal')) { const d = statusDoc(DOC.statusPeer); if (d.html !== DOC.html) { Object.assign(DOC, d); renderDoc(); } }   // the evidence sheet follows the state
 }
 
@@ -10865,6 +11053,12 @@ const ACT = {
   ask(d) { closeAllSheets(); const a = (SNAP.operator_asks || []).find(x => String(x.id) === String(d.id)); if (a && a.status !== 'open') { X.add('decisions'); X.add('ask:' + a.id); HTML_CACHE.decisionsBox = null; } focusAsk(a && a.status === 'open' ? d.id : null); renderNeeds(); },
   alert(d) { const a = ALERTS[Number(d.i)]; if (!a) return; if (a.nav.act === 'peer-status') openStatusEvidence(a.nav.id); else if (a.nav.act === 'peer') openPeer(a.nav.id); else ACT.go(a.nav); },
   'peer-status'(d) { openStatusEvidence(d.id); },
+  palert(d) { openPromptAlert(d.peer, encodeURIComponent(d.id)); },
+  'palert-seen'(d) { paSeen(d.peer, d.id); },
+  'palert-term'(d) { paTerminal(d.peer); },
+  'palert-wrap'() { if (DOC && DOC.pa) { DOC.pa.wrap = !DOC.pa.wrap; paRepaint(DOC); } },
+  'palert-copy'() { const t = DOC && DOC.pa && DOC.pa.ev ? DOC.pa.ev.screen : ''; if (t) (navigator.clipboard ? navigator.clipboard.writeText(t) : Promise.reject()).then(() => toast('Copied.'), () => toast('Copy is not available here.', { error: true })); },
+  'palert-retry'() { if (DOC && DOC.pa) paLoad(DOC); },
   'status-dismiss'(d) { dismissStatus(d.peer, !!d.undo); },
   'notice-seen'(d) { dismissBudgetNotice(d.id); },
   'notice-open'(d) { openNotice(d.id); },
