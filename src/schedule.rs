@@ -2453,14 +2453,12 @@ fn render_scheduling_poke_text(
 
             let master = &ws.config.project.master;
             body.push_str("\n### Ways to grab 1–3 more tasks right now\n");
-            body.push_str("1. **Split a large `in_progress` item into parallel subtasks**: break your active work into independent non-overlapping subagent slices (separate kernels/files/layers, unit/fidelity tests, benchmarks, audits, or docs/configs) and launch 1–3 workers now.\n");
+            body.push_str("1. **Split a large `in_progress` item into parallel subtasks**: break your active work into independent non-overlapping subagent slices (separate kernels/files/layers, unit/fidelity tests, benchmarks, or docs/configs) and launch 1–3 workers now.\n");
             body.push_str("2. **Pick up ready items or unstick stalled lanes**: claim unblocked `open` items (`peerswarm item list --status open` — active milestone first; overflow milestones and non-pinned items from throttled peers are fair game), or launch workers for your stalled `in_progress` items (and move parked ones back to `open`/`blocked`).\n");
             body.push_str("3. **Check `blocked` items for cleared blockers or CPU prep**: run `peerswarm item list --status blocked` — unblock anything whose dependency/gate already cleared, or peel off CPU-only implementation, unit tests, RFCs, or rebase prep while GPU/external blockers wait.\n");
-            if target == Some(master.as_str()) {
-                body.push_str("4. **Decompose or create bite-sized tasks**: if the open queue looks thin, carve 2–3 concrete subtasks out of larger active-milestone items (or launch a focused audit/test/perf/cleanup subagent).\n");
-            } else {
+            if target != Some(master.as_str()) {
                 body.push_str(&format!(
-                    "4. **Proactively create or request subtasks**: if the open queue looks thin, run a focused audit/test/perf/cleanup subagent on the active milestone, or message `{master}` asking for 2–3 concrete subtasks to take on.\n"
+                    "4. **Ask `{master}` for subtasks**: if open/blocked items are still thin, message `{master}` asking for 2–3 concrete subtasks broken out of existing milestone items.\n"
                 ));
             }
 
