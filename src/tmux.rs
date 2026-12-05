@@ -5654,13 +5654,10 @@ fn type_line_in_pane(
     if trimmed.len() >= 8 {
         let probe: String = trimmed.chars().take(24).collect();
         thread::sleep(Duration::from_millis(350));
-        if let Ok(screen) = capture_pane_for_pane(pane, 24) {
-            let still_unsubmitted = screen.lines().rev().filter(|l| !l.trim().is_empty()).take(22).any(|line| {
-                let t = line.trim_start();
-                (t.starts_with('›') || t.starts_with('❯') || t.starts_with("> "))
-                    && t.contains(&probe)
-            });
-            if still_unsubmitted {
+        // The visible screen only: scrollback holds earlier frames, and a TUI that clears the
+        // screen to redraw (tmux `scroll-on-clear`) leaves the typed-but-unsent frame there.
+        if let Ok(screen) = capture_pane_for_pane(pane, 0) {
+            if active_prompt_still_holds(&screen, &probe) {
                 if usage_open() {
                     return Ok(Some(AGY_USAGE_NO_SECOND_ENTER));
                 }
@@ -5674,6 +5671,27 @@ fn type_line_in_pane(
         }
     }
     Ok(None)
+}
+
+/// True if the active prompt, the lowest prompt line among the last 22 non-empty lines, still
+/// holds `probe`. The wide window finds the prompt above ghost suggestions, helper rows and a
+/// pushed-up status footer. Only that one line counts: a submitted prompt echoed higher up in
+/// the chat is not unsent text, and must not get a second Enter.
+/// While a question or approval shows, its choices can carry the same marks (`❯ 1. Yes`), so
+/// the input prompt can't be told apart: any prompt line holding `probe` counts, and the check
+/// just before the second Enter refuses it.
+fn active_prompt_still_holds(screen: &str, probe: &str) -> bool {
+    let mut prompts = screen
+        .lines()
+        .rev()
+        .filter(|l| !l.trim().is_empty())
+        .take(22)
+        .map(str::trim_start)
+        .filter(|t| t.starts_with(['›', '❯']) || t.starts_with("> ") || *t == ">");
+    if approval_or_question_shown(screen) {
+        return prompts.any(|t| t.contains(probe));
+    }
+    prompts.next().is_some_and(|t| t.contains(probe))
 }
 
 /// True if agy's usage screen is open, or may be. The real one, at 80x50:
@@ -7569,6 +7587,40 @@ pub fn shell_quote(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Only the active prompt counts for the retry Enter. A submitted prompt echoed higher up,
+    /// above output or blank lines, never does (#303). With a question showing, any prompt line
+    /// with the text counts, and the check just before the second Enter refuses it.
+    #[test]
+    fn only_the_active_prompt_counts_as_unsent() {
+        let probe = "example nudge";
+        let rule = "─".repeat(40);
+        let claude_footer = "  ⏵⏵ bypass permissions on (shift+tab to cycle)";
+        let helpers: String = (1..=10)
+            .map(|i| format!("  ◯ general-purpose  Helper task #{i} running    10m 0s · ↓ 10.0k tokens\n"))
+            .collect();
+        let claude = |prompt: &str, below: &str| {
+            format!("> example nudge\n\n● Working on it.\n\n{rule}\n{prompt}\n{rule}\n{claude_footer}\n\n  ● main\n{below}")
+        };
+        // Sent: the echo is above, and the active prompt is empty or shows a ghost suggestion.
+        assert!(!active_prompt_still_holds(&claude("❯\u{a0}", ""), probe));
+        assert!(!active_prompt_still_holds(&claude("❯ add git branch to the status line", &helpers), probe));
+        assert!(!active_prompt_still_holds(&format!("❯ example nudge\n\nDone.\n\n{rule}\n❯\u{a0}\n{rule}\n{claude_footer}\n"), probe));
+        let agy = |prompt: &str| format!("> example nudge\n\nDone.\n\n{rule}\n{prompt}\n{rule}\n? for shortcuts\n");
+        assert!(!active_prompt_still_holds(&agy(">"), probe));
+        assert!(!active_prompt_still_holds("› example nudge\n\n• Working (3s • esc to interrupt)\n\n› \n\n  example model · Context 80% left\n", probe));
+        // Unsent: the active prompt holds it, even 16 lines up behind helper rows.
+        assert!(active_prompt_still_holds(&claude("❯ example nudge", &helpers), probe));
+        assert!(active_prompt_still_holds(&agy("> example nudge"), probe));
+        assert!(active_prompt_still_holds("› example nudge\n\n  example model · Context 80% left\n", probe));
+        // No prompt in the window: nothing to retry.
+        assert!(!active_prompt_still_holds(&format!("❯ example nudge\n{}", "output\n".repeat(22)), probe));
+        // A question below the text: its choice is the lowest prompt mark, so the text above still counts.
+        let question = " Do you want to proceed?\n ❯ 1. Yes\n   2. No\n Esc to cancel · Tab to amend\n";
+        assert!(approval_or_question_shown(question));
+        assert!(active_prompt_still_holds(&format!("  Done.\n❯\u{a0}example nudge\n\n{question}"), probe));
+        assert!(!active_prompt_still_holds(&format!("  Done.\n❯\u{a0}other text\n\n{question}"), probe));
+    }
 
     #[test]
     fn ordinary_owned_pane_resolution_fixture() {
