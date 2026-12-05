@@ -2599,7 +2599,6 @@ function focusBudget(peer) { // #budget/<peer>: the Budget tab with that vendor'
 // signed-in POST /api/operator/prompt/alerts {peer}, and lives only in that open page: it's never cached or stored, and
 // it's dropped when the page closes. It's another program's output, so it's only ever drawn as text.
 // A server without `prompt_alerts` draws nothing here. One without the POST, or with no saved screen, says so.
-const PA_PAST_MAX = 12;
 let PA_WAIT = null;   // a link to an alert that the saved copy of the data doesn't have: opened when fresh data arrives
 const PA_SEEN = {};   // "peer|id" -> when Seen was saved from this page, until a snapshot says the same
 const PA_LABEL = { approval: 'An approval prompt', trust: 'A folder trust prompt', question: 'A question', login: 'A sign-in screen', quota: 'Out of usage',
@@ -2645,7 +2644,7 @@ function paPastRow(a) {
   const src = paSource(a), lasted = paLasted(a);
   return `<div class="xp-h" role="button" tabindex="0" data-act="palert" data-peer="${esc(a.peer)}" data-id="${esc(a.id)}" style="min-height:44px;padding:8px 14px">
       <span class="xp-main"><span class="t2 pa-what"><b>${esc(a.peer)}</b> ${esc(paLabel(a))} <span class="tag mono" title="${esc(src.by)}">${esc(src.tag)}</span></span>
-        <span class="t3">Ended ${esc(agoWords(a.ended_at))}${lasted ? ` · lasted ${esc(lasted)}` : ''} · ${esc(paReminders(a))}</span></span>${CHEV}</div>`;
+        <span class="t3">Ended ${esc(agoWords(a.ended_at))}${lasted ? ` · lasted ${esc(lasted)}` : ''} · ${esc(paReminders(a))}${a.seen_at ? ' · seen' : ''}</span></span>${CHEV}</div>`;
 }
 function paWhen(iso) { return ms(iso) == null ? '–' : `${esc(clock(iso))} · ${esc(agoWords(iso))}`; }
 function paScreenCard(pa, a) {
@@ -2687,7 +2686,7 @@ function paDoc(pa) {
       </dl>
       <div class="acts">
         <button class="btn ${a.active ? 'primary' : ''}" data-act="palert-term" data-peer="${esc(a.peer)}" aria-label="Open ${esc(a.peer)}'s terminal">Open terminal</button>
-        ${a.active && !a.seen_at ? `<button class="btn" data-act="palert-seen" ${who} ${pa.busy ? 'disabled' : ''}>Mark seen</button>` : ''}
+        ${!a.seen_at ? `<button class="btn" data-act="palert-seen" ${who} ${pa.busy ? 'disabled' : ''}>Mark seen</button>` : ''}
       </div>
       ${a.active && (statusEvidence(peerOf(a.peer)) || {}).status === 'asking' ? `<button class="btn sm ghost" style="align-self:flex-start;padding:0" data-act="peer-status" data-id="${esc(a.peer)}">Why ${esc(a.peer)}'s status says “needs approval”</button>` : ''}
       <div class="t3">${!a.active ? 'This alert has ended. It stays here for a while as history.'
@@ -2739,14 +2738,14 @@ function openPromptAlert(peer, id) { // #alert/<peer>/<id>
   paLoad(DOC);
 }
 async function paSeen(peer, id) { // POST /api/operator/prompt/seen {peer, id}: stops reminders for this alert, and nothing else
-  if (!paFind(peer, id)) return;
+  const a = paFind(peer, id); if (!a) return;
   if (!isUnlocked()) { openSettings('Sign in on this device to mark an alert seen.', true); return; }
   const doc = DOC && DOC.pa && DOC.pa.peer === peer && DOC.pa.id === id ? DOC : null;
   if (doc) { doc.pa.busy = true; paRepaint(doc); }
   let said = '';
   try {
     const r = await termFetch('/api/operator/prompt/seen', { peer, id }, 8000);
-    if (r.ok && r.d.ok) { PA_SEEN[peer + '|' + id] = typeof r.d.seen_at === 'string' ? r.d.seen_at : new Date().toISOString(); toast('Seen. Reminders for this alert have stopped.'); }
+    if (r.ok && r.d.ok) { PA_SEEN[peer + '|' + id] = typeof r.d.seen_at === 'string' ? r.d.seen_at : new Date().toISOString(); toast(a.active ? 'Seen. Reminders for this alert have stopped.' : 'Marked seen.'); }
     else said = [404, 405].includes(r.status) ? "This server can't save Seen yet." : r.status === 401 ? 'Sign in on this device to mark an alert seen.' : (typeof r.d.error === 'string' && r.d.error) || "Seen couldn't be saved.";
   } catch { said = "Seen couldn't be saved. Nothing changed."; }
   if (said) toast(said, { error: true, ms: 6000 });
@@ -2775,7 +2774,7 @@ function renderNeeds() {
   pl.textContent = open.length ? `${open.length} to answer` : paging ? `${paging} paging you` : crit ? `${crit} critical` : ALERTS.some(a => a.sev === 'warn') || pagesNow.length ? 'Worth a look' : 'All clear';
   put('promptAlertList', pagesNow.map(paTile).join(''));
   const pagesPast = pages.filter(a => !a.active);
-  put('promptAlertPast', pagesPast.length ? grpInline('palerts-ended', 'Ended alerts', pagesPast.length, X.has('palerts-ended') ? pagesPast.slice(0, PA_PAST_MAX).map(paPastRow).join('') : '') : '');
+  put('promptAlertPast', pagesPast.length ? grpInline('palerts-ended', 'Ended alerts', pagesPast.length, X.has('palerts-ended') ? pagesPast.map(paPastRow).join('') : '') : '');
 
   put('lockBar', !isUnlocked() && open.length
     ? `<div class="lockbar"><svg class="ic"><use href="#i-lock"/></svg><span style="flex:1">This device is locked. Unlock it to answer.</span><button class="btn sm primary" data-act="settings">Unlock</button></div>` : '');

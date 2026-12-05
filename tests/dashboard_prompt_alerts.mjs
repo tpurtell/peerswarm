@@ -33,7 +33,7 @@ const ROWS = () => [
   row('claude', 'a-new'),
   row('agy', 'g-old', { first_at: at(30), reminder_count: 0, paused: 'cannot_read' }),
   row('claude', 'a-ended', { first_at: at(170), active: false, ended_at: at(160), reminder_count: 1 }),
-  row('agy', 'g-ended', { source: 'ds', label: 'question', first_at: at(400), active: false, ended_at: at(300), reminder_count: 0 }),
+  row('agy', 'g-ended', { source: 'ds', label: 'question', first_at: at(400), active: false, ended_at: at(300), reminder_count: 0, seen_at: at(350) }),
 ];
 
 function make(snap, server = {}) {
@@ -95,7 +95,7 @@ tile = c.app.paTile(c.app.paFind('agy', 'g-old'));
 assert.ok(tile.includes("Can&#39;t read the screen, so reminders are paused.") && !tile.includes('reminders since'), 'a paused alert says why');
 let past = c.app.paPastRow(c.app.paFind('claude', 'a-ended'));
 for (const part of ['<b>claude</b>', 'Ended 160m ago', 'lasted 10m', '1 reminder<', 'data-act="palert" data-peer="claude" data-id="a-ended"']) assert.ok(past.includes(part), part);
-assert.ok(!past.includes('palert-seen') && c.app.paPastRow(c.app.paFind('agy', 'g-ended')).includes('no reminders'));
+assert.ok(!past.includes('palert-seen') && !past.includes('· seen') && c.app.paPastRow(c.app.paFind('agy', 'g-ended')).includes('no reminders · seen'));
 // Every field is another program's text.
 c = make({ prompt_alerts: [row('claude', HOSTILE, { source: HOSTILE, label: HOSTILE, paused: HOSTILE }), row('claude', 'e', { source: HOSTILE, label: HOSTILE, active: false, ended_at: at(1) })] });
 noMarkup(c.app.paTile(c.app.promptAlerts()[0]), 'tile');
@@ -153,10 +153,11 @@ c = make({ prompt_alerts: ROWS() }, { alerts: answer([detail('a-new')]) });
 c.app.openPromptAlert('claude', 'a-new'); c.AUTH.gen++;
 await new Promise((res) => setImmediate(res));
 assert.ok(!c.DOC.html.includes('pa-screen'));
-// An ended alert: history, with its screen, and no Seen.
+// An ended alert: history, with its screen. It can still be marked seen, once.
 c = await open({ alerts: answer([detail('a-ended', { active: false, ended_at: at(160), next_reminder_at: null })]) }, 'a-ended');
 for (const part of ['<pill >ended</pill>', '<dt>Ended</dt>', 'lasted 10m', 'This alert has ended.', 'pa-screen', 'data-act="palert-term"']) assert.ok(c.DOC.html.includes(part), part);
-assert.ok(!c.DOC.html.includes('palert-seen') && !c.DOC.html.includes('peer-status'));
+assert.ok(c.DOC.html.includes('data-act="palert-seen" data-peer="claude" data-id="a-ended"') && !c.DOC.html.includes('peer-status'));
+assert.ok(!c.app.paDoc({ peer: 'agy', id: 'g-ended', state: 'none' }).html.includes('palert-seen'), 'an ended alert that was seen');
 // The page follows the snapshot, and is drawn again only when something changed.
 c = await open({ alerts: answer([detail('a-new')]) });
 let draws = c.did.filter(x => x[0] === 'draw').length;
@@ -164,7 +165,7 @@ c.app.paRepaint(c.DOC);
 assert.equal(c.did.filter(x => x[0] === 'draw').length, draws, 'no change, no redraw');
 c.SNAP = { prompt_alerts: ROWS().map(a => (a.id === 'a-new' ? Object.assign(a, { active: false, ended_at: at(0) }) : a)) };
 c.app.paRepaint(c.DOC);
-assert.ok(c.DOC.html.includes('This alert has ended.') && c.DOC.html.includes('pa-screen') && !c.DOC.html.includes('palert-seen'));
+assert.ok(c.DOC.html.includes('This alert has ended.') && c.DOC.html.includes('pa-screen') && !c.DOC.html.includes('peer-status'));
 c.SNAP = { prompt_alerts: [] };
 c.app.paRepaint(c.DOC);
 assert.ok(c.DOC.html.includes('This alert is no longer kept.') && !c.DOC.html.includes('pa-screen'));
