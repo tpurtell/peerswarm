@@ -25,7 +25,7 @@ function fn(name) { // one top-level function, to the first line that is just "}
   for (const head of ['async function ' + name + '(', 'function ' + name + '(']) { const i = PAGE.indexOf('\n' + head); if (i >= 0) { const j = PAGE.indexOf('\n}\n', i); if (j < 0) break; return PAGE.slice(i + 1, j + 3); } }
   throw new Error('function not found in the page: ' + name);
 }
-const FUNCS = ['applySessionInfo', 'loadAuthStatus', 'ensureSession', 'pressAgainText', 'signInPress', 'signInPressOnce', 'updateAuthBar', 'tokenRejected', 'authRequired', 'api', 'signedOutWhy',
+const FUNCS = ['applySessionInfo', 'loadAuthStatus', 'recheckAuthAfterReconnect', 'ensureSession', 'pressAgainText', 'signInPress', 'signInPressOnce', 'updateAuthBar', 'tokenRejected', 'authRequired', 'api', 'signedOutWhy',
   'authCall', 'prefetchLogin', 'prefetchRegister', 'passkeyLogin', 'registerRefused', 'passkeyRegister', 'passkeyRemove', 'operatorPost', 'saveOperatorToken', 'serverLock', 'readStatusFresh', 'lockNotConfirmedText', 'lockAll',
   'urlBase64ToUint8Array', 'pushRegistered', 'refreshPushButton', 'togglePushNotifications'];
 const STUBS = `
@@ -49,7 +49,7 @@ const requestOptions = (x) => x; const creationOptions = (x) => x; const credent
 const fmtSecs = (s) => s + ' s';
 `;
 const EXPORT = `
-return { AUTH, PK, DRAFTS, authResultCurrent, authRequired, applySessionInfo, passkeyRemove, ensureSession, signInPress, saveOperatorToken, lockAll, loadAuthStatus, api, operatorPost, passkeyLogin, passkeyRegister, prefetchLogin, prefetchRegister,
+return { AUTH, PK, DRAFTS, authResultCurrent, authRequired, applySessionInfo, passkeyRemove, ensureSession, signInPress, saveOperatorToken, lockAll, loadAuthStatus, recheckAuthAfterReconnect, api, operatorPost, passkeyLogin, passkeyRegister, prefetchLogin, prefetchRegister,
   signedOutWhy, tokenForRequests, isUnlocked, updateAuthBar, savedEpoch, tokenState, PUSH, refreshPushButton, togglePushNotifications, lockNote: () => LOCK_NOTE, card: () => signedOutWhy(), setSnap: (v) => { SNAP = v; } };`;
 function pageSource() {
   return [STUBS, cut('let SW_REG = null;', 'function applySessionInfo('), "const PK = { login: null, loginAt: 0, reg: null, regAt: 0, list: null, busy: false, armed: null };", cut('const PUSH = {', 'async function pushRegistered('), ...FUNCS.map(fn), EXPORT].join('\n');
@@ -788,6 +788,27 @@ await test('normal asynchronous work can recognize that its client generation ha
   await t.typeTokenAndPress();
   complete();
   eq([await finished, t.page.authResultCurrent(t.page.AUTH.gen), t.page.isUnlocked()], [false, true, true], 'only the current lifecycle identity remains current');
+});
+
+await test('offline network failure shows Offline instead of Signed out and recovers on reconnect', async () => {
+  const s = new Server();
+  const prev = await signedInTab(s);
+  const t = prev.b.tab();
+  t.lose('request', 'GET', '/api/operator/session');
+  await t.page.loadAuthStatus();
+  t.page.updateAuthBar();
+  eq([t.page.AUTH.unreachable, t.page.isUnlocked()], [true, false], 'network failure marks unreachable without claiming a session');
+  eq([t.ui.el('authStatusLabel').textContent, t.ui.el('btnLock').hidden], ['Offline', true], 'shows Offline and hides Lock pill while unreachable');
+  eq(t.page.signedOutWhy().h, 'Offline', 'does not claim the user was signed out while unreachable');
+  // Network returns (e.g. Tailscale turned back on): recheck recovers the active cookie session.
+  t.page.recheckAuthAfterReconnect();
+  await settle();
+  eq([t.page.AUTH.unreachable, t.page.isUnlocked(), t.ui.el('authStatusLabel').textContent], [false, true, 'Unlocked'], 'recovers active session cleanly on reconnect');
+  // A genuine 401 from a reachable server still clears unreachable and locks the UI.
+  t.page.AUTH.unreachable = true;
+  t.page.authRequired(false);
+  t.page.updateAuthBar();
+  eq([t.page.AUTH.unreachable, t.ui.el('authStatusLabel').textContent], [false, 'Locked'], 'reachable 401 clears unreachable and shows Locked');
 });
 
 console.log(results.join('\n'));

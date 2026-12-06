@@ -2486,7 +2486,7 @@ function renderChrome() {
   $('chatBadge').hidden = !unread; $('chatBadge').textContent = String(unread);
   document.title = openAsks > 0 ? `(${openAsks}) PeerSwarm Mission Control · ${SNAP.project}` : `PeerSwarm Mission Control · ${SNAP.project}`;
   if ('setAppBadge' in navigator) { try { (openAsks + unread) > 0 ? navigator.setAppBadge(openAsks + unread) : navigator.clearAppBadge(); } catch {} }
-  $('btnLock').hidden = isUnlocked();
+  $('btnLock').hidden = isUnlocked() || (AUTH.unreachable && !AUTH.locked);
   renderConn();
 }
 function renderConn() {
@@ -2494,7 +2494,7 @@ function renderConn() {
   const age = SNAP_AT ? (Date.now() - SNAP_AT) / 1000 : 0;
   const stale = SNAP && (SNAP_FROM_CACHE || age > 20);
   orb.className = 'conn' + (CONN === 'live' && !stale ? '' : CONN === 'offline' ? ' down' : ' stale');
-  if (!SNAP) { ban.hidden = CONN !== 'offline'; ban.textContent = 'Cannot reach the swarm. Retrying…'; ban.className = 'banner crit'; return; }
+  if (!SNAP) { ban.hidden = CONN !== 'offline' && !AUTH.unreachable; ban.textContent = 'Cannot reach the swarm (check network or Tailscale). Retrying…'; ban.className = 'banner crit'; return; }
   if (stale) {
     ban.hidden = false; ban.className = 'banner';
     ban.textContent = `${navigator.onLine === false ? 'Offline' : 'Reconnecting'}. Showing the swarm as of ${clock(SNAP.server_time)} (${agoWords(SNAP.server_time)}).`;
@@ -2808,7 +2808,9 @@ function renderNeeds() {
   put('promptAlertPast', pagesPast.length ? grpInline('palerts-ended', 'Ended alerts', pagesPast.length, X.has('palerts-ended') ? pagesPast.map(paPastRow).join('') : '') : '');
 
   put('lockBar', !isUnlocked() && open.length
-    ? `<div class="lockbar"><svg class="ic"><use href="#i-lock"/></svg><span style="flex:1">This device is locked. Unlock it to answer.</span><button class="btn sm primary" data-act="settings">Unlock</button></div>` : '');
+    ? (AUTH.unreachable && !AUTH.locked
+      ? `<div class="lockbar"><span style="flex:1">Offline — cannot reach the server (check network or Tailscale).</span><button class="btn sm" data-act="retry-connect">Retry</button></div>`
+      : `<div class="lockbar"><svg class="ic"><use href="#i-lock"/></svg><span style="flex:1">This device is locked. Unlock it to answer.</span><button class="btn sm primary" data-act="settings">Unlock</button></div>`) : '');
 
   renderGhInbound();
   const box = $('operatorInboxList');
@@ -5959,7 +5961,7 @@ function renderChat(toEnd) {
       ${cap('chat.attachments') ? `<button class="btn" data-act="chat-attach" aria-label="Attach a photo or a file" title="Attach a photo or a file" style="padding:0 12px"><svg class="ic"><use href="#i-clip"/></svg></button>` : ''}
       <textarea class="field" id="composeBody" rows="1" data-draft="${esc(dk)}" placeholder="Message ${esc(peer === 'all' ? 'all coordinators' : peer)}…">${esc(DRAFTS[dk] || '')}</textarea>
       <button class="btn primary" data-act="chat-send" aria-label="Send"><svg class="ic"><use href="#i-send"/></svg></button></div>
-    ${isUnlocked() ? '' : `<div class="t3">This device is locked. <button class="btn sm ghost" style="padding:0;min-height:0" data-act="settings">Unlock to send</button></div>`}`);
+    ${isUnlocked() ? '' : (AUTH.unreachable && !AUTH.locked ? `<div class="t3">Offline — cannot reach the server to send.</div>` : `<div class="t3">This device is locked. <button class="btn sm ghost" style="padding:0;min-height:0" data-act="settings">Unlock to send</button></div>`)}`);
   const trayBefore = HTML_CACHE.chatTray;
   renderTray();
   if (changed || barChanged || HTML_CACHE.chatTray !== trayBefore || toEnd === 'open' || toEnd === true) {
@@ -10374,6 +10376,7 @@ const AUTH = {
   needPress: false,    // no sign-in by itself any more: the user must press Sign in
   stale: null,         // why the last sign-in was refused (signin_stale, signin_unavailable)
   locking: false,      // a lock request is under way
+  unreachable: false,  // true when /api/operator/session failed with a network error (e.g. Tailscale off)
 };
 // ---- The sign-in number (#116) ----
 // The server keeps one number that only goes up; "Lock and sign out all devices" raises it. Four rules here keep a
@@ -10405,6 +10408,7 @@ function clearDrafts() {
 let AUTH_BC = null; try { AUTH_BC = new BroadcastChannel('peerswarm-auth'); AUTH_BC.onmessage = (ev) => { if (ev.data && ev.data.type === 'locked') { clearDrafts(); if (!AUTH.locking) { AUTH.session = false; AUTH.gen++; purgeLocalData().then(() => location.reload()); } } }; } catch {}
 function applySessionInfo(d, numberOnly) {
   if (!d) return;
+  AUTH.unreachable = false;
   if ('auth_epoch' in d) { AUTH.epochApi = true; AUTH.epoch = typeof d.auth_epoch !== 'number' ? null : (AUTH.epoch == null ? d.auth_epoch : Math.max(AUTH.epoch, d.auth_epoch)); }   // the number never goes down here
   else if ('token_valid' in d) AUTH.epochApi = false;
   if (numberOnly) return;
@@ -10424,6 +10428,7 @@ async function loadAuthStatus() {
   try {
     const r = await fetch('/api/operator/session', { credentials: 'same-origin', cache: 'no-store', headers: tokenForRequests() ? { 'X-Operator-Token': tokenForRequests() } : {} });
     if (read !== AUTH.statusRead || AUTH.locking) return false;
+    if (authResultCurrent(g)) AUTH.unreachable = false;
     if (r.status === 404 || r.status === 405) { if (authResultCurrent(g)) AUTH.statusApi = false; return false; }   // optional endpoint: do not conclude anything about sessions
     if (!r.ok) return false;
     const d = await r.json();
@@ -10437,9 +10442,22 @@ async function loadAuthStatus() {
     else applySessionInfo(d, g !== AUTH.gen);   // a sign-in or a lock finished while this read was under way: its session news is old, take only the number
     fresh = authResultCurrent(g) && !completing;
     if (fresh && AUTH.session && !wasSession) AUTH.gen++;   // discovered a newer active session
-  } catch {}
+  } catch {
+    if (read === AUTH.statusRead && authResultCurrent(g) && !AUTH.session) AUTH.unreachable = true;
+  }
   renderLock();
   return fresh;                                // true: the server's answer about this browser's session was read just now
+}
+function recheckAuthAfterReconnect() {
+  if (AUTH.legacy === true || AUTH.session || AUTH.locking || (!AUTH.unreachable && AUTH.statusApi !== null)) return;
+  const run = getOperatorToken() ? ensureSession() : loadAuthStatus();
+  Promise.resolve(run).then(() => {
+    if (!AUTH.locking) {
+      updateAuthBar();
+      HTML_CACHE.lockBar = HTML_CACHE.chatBar = null;
+      if (SNAP) renderAll();
+    }
+  }).catch(() => {});
 }
 // Turn the token into a session cookie. press = { n, tok, typed }: a sign-in the user pressed, with the number the
 // page had at that moment (rule 1). Without press it is the page acting by itself, which rule 3 limits. Safe to call often.
@@ -10567,7 +10585,7 @@ function authRequired(whole) {
   // In particular, it must not invalidate a legitimate sign-in still in progress.
   const hadSession = AUTH.session || AUTH.everSession;   // also when the status read of a refused automatic sign-in has already said so
   if (hadSession) AUTH.gen++;
-  AUTH.session = false; AUTH.everSession = false;
+  AUTH.session = false; AUTH.everSession = false; AUTH.unreachable = false;
   sessStop();
   if (whole) { AUTH.lockAll = true; disconnectSse(); }
   // Only a device that WAS signed in holds data it may no longer show: wipe it by reloading into the locked state.
@@ -10601,6 +10619,7 @@ function signedOutWhy() { // what the lock card says: only what this page can te
   if (!AUTH.session && LOCK_NOTE === 'locked') return { h: 'Locked', t: 'Locked. All devices are signed out, and their phone alerts are off. After you sign in on a device, turn its alerts back on in Settings.', always: true };
   if (!AUTH.session && LOCK_NOTE === 'unconfirmed') return { h: 'Lock not confirmed', t: lockNotConfirmedText(), always: true, retry: true };
   if (!AUTH.session && s !== null && AUTH.epoch != null && AUTH.epoch > s) return { h: 'Signed out', t: 'You were signed out because all devices were locked. That also turned off phone alerts. Press Sign in to continue, then turn alerts back on in Settings.', always: true };
+  if (!AUTH.session && AUTH.unreachable && !AUTH.locked) return { h: 'Offline', t: 'Cannot reach the server (check network or Tailscale). Your sign-in will refresh once reconnected.' };
   if (!AUTH.session && AUTH.legacy !== true && tokenState() === 'saved') return { h: 'Signed out', t: 'You\'ve been signed out.' };
   return { h: 'This device is locked', t: SNAP ? 'Unlock to read mail, sessions and artifacts, and to answer.' : 'Unlock to see the swarm.' };
 }
@@ -10873,24 +10892,25 @@ async function unlocked() { // called after a token is saved or a passkey login 
 }
 function updateAuthBar() {
   const open = isUnlocked();
+  const offlineAuth = !open && AUTH.unreachable && !AUTH.locked;
   const lbl = $('authStatusLabel');
-  lbl.textContent = open ? 'Unlocked' : 'Locked';
-  lbl.className = 'pill ' + (open ? 'good' : 'warn');
+  lbl.textContent = open ? 'Unlocked' : offlineAuth ? 'Offline' : 'Locked';
+  lbl.className = 'pill ' + (open ? 'good' : offlineAuth ? '' : 'warn');
   $('operatorAuthBar').hidden = open;            // signed out: the token field is there, saved token or not
-  $('btnSignInSaved').hidden = open || AUTH.legacy === true || tokenState() !== 'saved';
+  $('btnSignInSaved').hidden = open || offlineAuth || AUTH.legacy === true || tokenState() !== 'saved';
   $('authHelp').hidden = open;
   $('lockAllBox').hidden = !(open || tokenState() === 'saved');   // a browser that is signed out but holds the token can still lock
   const lb = $('btnLockAll'); lb.disabled = AUTH.locking; lb.setAttribute('aria-busy', AUTH.locking ? 'true' : 'false'); lb.textContent = AUTH.locking ? 'Locking…' : 'Lock and sign out all devices';
-  $('btnLock').hidden = open;
+  $('btnLock').hidden = open || offlineAuth;
   const pl = $('btnPasskeyLogin');
-  if (pl) { pl.hidden = open || !(passkeyUsable() && AUTH.passkeys.any); pl.textContent = passkeyVerb(); }
+  if (pl) { pl.hidden = open || offlineAuth || !(passkeyUsable() && AUTH.passkeys.any); pl.textContent = passkeyVerb(); }
   renderPasskeys();
   const how = $('authHow');
   if (how) {
-    how.hidden = !open;
+    how.hidden = !open && !offlineAuth;
     how.textContent = AUTH.session
       ? (AUTH.via === 'passkey' ? `Signed in with a passkey${AUTH.label ? ' (' + AUTH.label + ')' : ''}.` : 'Signed in with the operator token.') + (getOperatorToken() ? ' The token is also stored on this device.' : '')
-      : (open ? 'The operator token is stored on this device.' : '');
+      : (open ? 'The operator token is stored on this device.' : offlineAuth ? 'Cannot reach the server (check network or Tailscale). Your sign-in will refresh once reconnected.' : '');
   }
 }
 async function saveOperatorToken() { // a typed token is a press. What was typed stays in the field until its sign-in has an answer.
@@ -11054,6 +11074,7 @@ async function refreshSnapshot() {
       // The first read at startup doesn't have that check.
       if (snapId(data) ? isOlder(data, asked) : SSE_SEQ !== startSeq) return;
       applySnapshot(data);
+      if (typeof recheckAuthAfterReconnect === 'function') recheckAuthAfterReconnect();
     } catch (e) { console.warn('snapshot refresh failed', e); }
     finally { REFRESH_IN_FLIGHT = null; }
   })();
@@ -11363,6 +11384,7 @@ const ACT = {
   signin() { signInPress(); },
   'drop-token'() { try { localStorage.removeItem('peerswarm_op_token'); } catch {} updateAuthBar(); setInboxNotice('Token removed. This device now unlocks with its passkey; the token is only needed again if the passkey stops working.', false); },
   lock() { lockAll(); },
+  'retry-connect'() { recheckAuthAfterReconnect(); connectSse(); refreshSnapshot(); },
   'push-toggle'() { togglePushNotifications(); },
   'push-test'() { sendTestPush(); },
   theme(d) { UI.theme = d.theme; saveUI(); applyTheme(); HTML_CACHE.gpuChartNote = null; requestAnimationFrame(() => { if (UI.tab === 'budget') drawTokenChart(); if (UI.tab === 'hw') drawGpuChart(); }); },
@@ -11530,6 +11552,7 @@ function connectSse() {
     if (isOlder(snap, asked)) return;
     SSE_SEQ++;
     applySnapshot(snap);
+    if (typeof recheckAuthAfterReconnect === 'function') recheckAuthAfterReconnect();
   });
   es.addEventListener('tick', (e) => {
     let d; try { d = JSON.parse(e.data); } catch { return; }
@@ -11604,13 +11627,14 @@ document.addEventListener('visibilitychange', () => {
     flushPending();
     disconnectSse(); sessStop();
   } else {
+    if (typeof recheckAuthAfterReconnect === 'function') recheckAuthAfterReconnect();
     connectSse(); refreshSnapshot(); mapVisibilityChanged();
     if (PEER_OPEN && PEER_MODE === 'session') sessTail(PEER_OPEN);
     if (CHAT_PEER) loadChat(CHAT_PEER, true);
   }
 });
 window.addEventListener('pagehide', flushPending);
-window.addEventListener('online', () => { connectSse(); refreshSnapshot(); });
+window.addEventListener('online', () => { if (typeof recheckAuthAfterReconnect === 'function') recheckAuthAfterReconnect(); connectSse(); refreshSnapshot(); });
 window.addEventListener('offline', () => { CONN = 'offline'; renderConn(); });
 let RESIZE_T = 0;
 window.addEventListener('resize', () => {

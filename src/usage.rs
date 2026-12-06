@@ -6001,7 +6001,7 @@ pub fn sample_gpus(ws: &Workspace, conn: &Connection) -> Result<Vec<GpuSnapshotR
             }
         }
     }
-    sample_local_gpus(conn)
+    sample_local_gpus_for_host(conn, &alias_host(ws, "local"))
 }
 
 pub fn sample_external_gpu_db(
@@ -6221,7 +6221,7 @@ pub fn evaluate_gpu_idle_alert(ws: &Workspace, conn: &Connection) -> Result<bool
         return Ok(false);
     }
 
-    let gpus = latest_gpus(conn)?;
+    let gpus = latest_gpus_for_workspace(ws, conn)?;
     let tracked: Vec<&GpuSnapshotRecord> = if cfg.alert_hosts.is_empty() {
         gpus.iter().collect()
     } else {
@@ -6292,6 +6292,10 @@ pub fn evaluate_gpu_idle_alert(ws: &Workspace, conn: &Connection) -> Result<bool
 }
 
 pub fn sample_local_gpus(conn: &Connection) -> Result<Vec<GpuSnapshotRecord>> {
+    sample_local_gpus_for_host(conn, "local")
+}
+
+pub fn sample_local_gpus_for_host(conn: &Connection, host: &str) -> Result<Vec<GpuSnapshotRecord>> {
     let out = match Command::new("nvidia-smi")
         .args([
             "--query-gpu=index,name,utilization.gpu,memory.used,memory.total,temperature.gpu,power.draw",
@@ -6321,13 +6325,13 @@ pub fn sample_local_gpus(conn: &Connection) -> Result<Vec<GpuSnapshotRecord>> {
 
         conn.execute(
             "INSERT INTO gpu_snapshots (host, gpu_index, name, util_pct, mem_used_mb, mem_total_mb, temp_c, power_w, created_at)
-             VALUES ('local', ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-            params![idx, name, util, mem_used, mem_total, temp, power, now],
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            params![host, idx, name, util, mem_used, mem_total, temp, power, now],
         )?;
         let id = conn.last_insert_rowid();
         records.push(GpuSnapshotRecord {
             id,
-            host: "local".to_string(),
+            host: host.to_string(),
             gpu_index: idx,
             name,
             util_pct: util,
@@ -6348,6 +6352,26 @@ pub fn sample_local_gpus(conn: &Connection) -> Result<Vec<GpuSnapshotRecord>> {
     );
 
     Ok(records)
+}
+
+/// Latest GPU snapshot per canonical `(alias_host(host), gpu_index)`, deduplicating any legacy
+/// unaliased rows (e.g. a fallback `'local'` sample alongside aliased `'raptor'` samples) by
+/// keeping the newest `id`.
+pub fn latest_gpus_for_workspace(ws: &Workspace, conn: &Connection) -> Result<Vec<GpuSnapshotRecord>> {
+    let mut by_device: std::collections::BTreeMap<(String, i64), GpuSnapshotRecord> =
+        std::collections::BTreeMap::new();
+    for mut rec in latest_gpus(conn)? {
+        rec.host = alias_host(ws, &rec.host);
+        let key = (rec.host.clone(), rec.gpu_index);
+        let replace = by_device
+            .get(&key)
+            .map(|prev| rec.id > prev.id)
+            .unwrap_or(true);
+        if replace {
+            by_device.insert(key, rec);
+        }
+    }
+    Ok(by_device.into_values().collect())
 }
 
 pub fn latest_gpus(conn: &Connection) -> Result<Vec<GpuSnapshotRecord>> {
@@ -6764,7 +6788,7 @@ pub fn compute_budget_report(ws: &Workspace, conn: &Connection) -> Result<Budget
 
     // Cluster & throughput metrics (scope average to primary alert_hosts when configured
     // so idle build seeds do not dilute primary RTX compute utilization).
-    let gpus = latest_gpus(conn)?;
+    let gpus = latest_gpus_for_workspace(ws, conn)?;
     let primary_hosts = &ws.config.telemetry.alert_hosts;
     let primary_gpus: Vec<&GpuSnapshotRecord> = if !primary_hosts.is_empty()
         && gpus.iter().any(|g| primary_hosts.iter().any(|h| h == &g.host))
@@ -13656,5 +13680,56 @@ model = "opus"
             )
             .unwrap();
         assert_eq!(fallback_model, "unknown");
+    }
+
+    #[test]
+    fn latest_gpus_for_workspace_dedupes_unaliased_local_into_canonical_host() {
+        let dir = tempfile::tempdir().unwrap();
+        let state_dir = dir.path().join("peerswarm.state");
+        std::fs::create_dir_all(state_dir.join("work")).unwrap();
+        let mut cfg: crate::config::Config =
+            toml::from_str("[project]\nname = \"test\"\nmaster = \"agy\"\n").unwrap();
+        cfg.telemetry
+            .host_aliases
+            .insert("local".to_string(), "raptor".to_string());
+        let ws = Workspace {
+            repo_root: dir.path().to_path_buf(),
+            config_path: dir.path().join("peerswarm.toml"),
+            config: cfg,
+            host_role: crate::config::HostRole::Coordinator,
+            canonical_host_name: None,
+            coordinator_host: None,
+            state_dir: state_dir.clone(),
+            work_dir: state_dir.join("work"),
+            db_path: state_dir.join("work").join("peerswarm.db"),
+            caches_dir: state_dir.join("caches"),
+            data_dir: state_dir.join("work").join("data"),
+            peers_dir: state_dir.join("peers"),
+            sessions_path: state_dir.join("work").join("sessions.json"),
+            swarm_log_path: state_dir.join("work").join("swarm.log"),
+        };
+        let conn = crate::db::open_db(&ws.db_path).unwrap();
+        let old_ts = "2026-12-06T14:07:12Z";
+        let new_ts = "2026-12-06T22:58:44Z";
+        // Simulate an older fallback 'local' row followed by fresher aliased 'raptor' rows.
+        conn.execute(
+            "INSERT INTO gpu_snapshots (host, gpu_index, name, util_pct, mem_used_mb, mem_total_mb, temp_c, power_w, created_at)
+             VALUES ('local', 0, 'RTX PRO 6000', 0.0, 97028, 97887, 39.0, 32.0, ?1),
+                    ('local', 1, 'RTX PRO 6000', 0.0, 10, 97887, 46.0, 82.0, ?1),
+                    ('raptor', 0, 'RTX PRO 6000', 74.0, 50000, 97887, 61.0, 290.0, ?2),
+                    ('raptor', 1, 'RTX PRO 6000', 68.0, 48000, 97887, 58.0, 270.0, ?2)",
+            params![old_ts, new_ts],
+        )
+        .unwrap();
+
+        assert_eq!(alias_host(&ws, "local"), "raptor");
+        let gpus = latest_gpus_for_workspace(&ws, &conn).unwrap();
+        assert_eq!(gpus.len(), 2, "must not duplicate local #0/#1 alongside raptor #0/#1");
+        assert_eq!(gpus[0].host, "raptor");
+        assert_eq!(gpus[0].gpu_index, 0);
+        assert!((gpus[0].util_pct - 74.0).abs() < 1e-6);
+        assert_eq!(gpus[1].host, "raptor");
+        assert_eq!(gpus[1].gpu_index, 1);
+        assert!((gpus[1].util_pct - 68.0).abs() < 1e-6);
     }
 }
