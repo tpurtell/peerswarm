@@ -1157,11 +1157,12 @@ fn priority_rank(p: &str) -> u8 {
     }
 }
 
-/// Returns true if any peer currently has an unacknowledged scheduling or GPU-idle poke in inbox.
+/// Returns true if any peer currently has an unread scheduling or GPU-idle poke in inbox.
 pub fn has_unread_scheduling_poke(conn: &Connection) -> bool {
     conn.query_row(
         "SELECT COUNT(*) FROM messages
          WHERE acked_at IS NULL
+           AND read_at IS NULL
            AND kind = 'alert'
            AND (subject LIKE 'Scheduling poke:%' OR subject LIKE 'GPU idle alert%')",
         [],
@@ -1171,12 +1172,13 @@ pub fn has_unread_scheduling_poke(conn: &Connection) -> bool {
         > 0
 }
 
-/// Returns true if `peer_id` currently has an unacknowledged scheduling or GPU-idle poke in inbox.
+/// Returns true if `peer_id` currently has an unread scheduling or GPU-idle poke in inbox.
 fn has_unread_scheduling_poke_for_peer(conn: &Connection, peer_id: &str) -> bool {
     conn.query_row(
         "SELECT COUNT(*) FROM messages
          WHERE to_peer = ?1
            AND acked_at IS NULL
+           AND read_at IS NULL
            AND kind = 'alert'
            AND (subject LIKE 'Scheduling poke:%' OR subject LIKE 'GPU idle alert%')",
         params![peer_id],
@@ -3337,6 +3339,7 @@ fn has_unread_master_backlog_alert(conn: &Connection, master: &str) -> bool {
         "SELECT COUNT(*) FROM messages
          WHERE to_peer = ?1
            AND acked_at IS NULL
+           AND read_at IS NULL
            AND subject LIKE 'Backlog starved:%'",
         params![master],
         |r| r.get::<_, i64>(0),

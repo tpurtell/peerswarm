@@ -621,7 +621,7 @@ pub fn run(cli: Cli) -> Result<i32> {
                         let waking_unacked: i64 = conn
                             .query_row(
                                 &format!(
-                                    "SELECT COUNT(*) FROM messages WHERE to_peer = ?1 AND acked_at IS NULL AND {}",
+                                    "SELECT COUNT(*) FROM messages WHERE to_peer = ?1 AND acked_at IS NULL AND read_at IS NULL AND {}",
                                     mail::SQL_WAKING_MAIL_PREDICATE
                                 ),
                                 rusqlite::params![r.id],

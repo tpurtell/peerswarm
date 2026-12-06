@@ -34541,6 +34541,174 @@ fn test_quiet_status_mail_does_not_wake_or_trip_breaker_and_batches_on_next_wake
 }
 
 #[test]
+fn test_read_unacked_mail_never_re_wakes_or_trips_circuit_breaker() {
+    let (_tmp, root) = setup_temp_repo();
+    let ws = Workspace::discover(Some(&root)).unwrap();
+    state::init_workspace(&ws, true).unwrap();
+    let conn = open_workspace_db(&ws).unwrap();
+    let _tmux_guard = tmux::ScopedTestTmuxSocket::new().unwrap();
+
+    // Register a live waiter PID so probe_peer_health keeps claude healthy (`waiting`) without tmux.
+    let cur_pid = std::process::id() as i64;
+    conn.execute(
+        "UPDATE peers SET status = 'waiting', waiter_pid = ?1, waiter_start_ticks = NULL,
+                          breaker_state = 'closed', breaker_reason = NULL WHERE id = 'claude'",
+        [cur_pid],
+    )
+    .unwrap();
+
+    // Send a waking peer reply (e.g. "Landed ..." FYI) and age it past max_unacked_age_secs.
+    let sent = mail::send_mail(
+        &ws,
+        &conn,
+        mail::SendMailInput {
+            from_peer: "agy",
+            to_target: "claude",
+            kind: "reply",
+            priority: "normal",
+            subject: "Landed abc -> def on origin/dev",
+            body: "FYI landing note",
+            item_id: None,
+            tier_hint: None,
+            thread_id: None,
+            artifact_path: None,
+            allow_nudge: false,
+        },
+    )
+    .unwrap();
+    let msg_id = sent.messages[0].id;
+    let old = (chrono::Utc::now() - chrono::Duration::hours(2))
+        .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    conn.execute(
+        "UPDATE messages SET created_at = ?1 WHERE id = ?2",
+        rusqlite::params![old, msg_id],
+    )
+    .unwrap();
+
+    // While unread (`read_at IS NULL`), the 2h-old waking message MUST still trip the breaker.
+    let before = tmux::probe_peer_health(&ws, &conn, "claude").unwrap();
+    assert_eq!(before.unacked_count, 1);
+    assert_eq!(before.waking_unacked_count, 1);
+    assert!(before.oldest_unacked_age_secs.unwrap_or(0) >= ws.config.health.max_unacked_age_secs);
+    assert_eq!(before.breaker_state, "open");
+
+    // Now peer reads the message WITHOUT `--ack` (`read_at` set, `acked_at` still NULL).
+    mail::read_message(&conn, msg_id, false, Some("claude")).unwrap();
+
+    // Reading clears waking count & oldest age and auto-closes the circuit breaker, while keeping
+    // the message visible in `unacked_count` / `mail inbox --unread` as `[read]`.
+    let after = tmux::probe_peer_health(&ws, &conn, "claude").unwrap();
+    assert_eq!(after.unacked_count, 1);
+    assert_eq!(after.waking_unacked_count, 0);
+    assert!(
+        after.oldest_unacked_age_secs.is_none(),
+        "already-read message must not contribute to oldest_unacked_age_secs"
+    );
+    assert_eq!(after.breaker_state, "closed");
+
+    // `peerswarm wait` MUST NOT spin-wake on already-read messages (including read operator chat).
+    let op_sent = mail::send_mail(
+        &ws,
+        &conn,
+        mail::SendMailInput {
+            from_peer: "operator",
+            to_target: "claude",
+            kind: "chat",
+            priority: "high",
+            subject: "Operator note",
+            body: "Already read",
+            item_id: None,
+            tier_hint: None,
+            thread_id: None,
+            artifact_path: None,
+            allow_nudge: false,
+        },
+    )
+    .unwrap();
+    mail::read_message(&conn, op_sent.messages[0].id, false, Some("claude")).unwrap();
+    let wait_res = mail::wait_for_events(&ws, &conn, "claude", 1, 50, false).unwrap();
+    assert!(
+        !wait_res.woken,
+        "wait_for_events must not spin-wake on already-read unacked mail"
+    );
+
+    // Scheduling-poke unread check must also clear once read without `--ack`.
+    let poke = mail::send_mail(
+        &ws,
+        &conn,
+        mail::SendMailInput {
+            from_peer: "peerswarm",
+            to_target: "claude",
+            kind: "alert",
+            priority: "normal",
+            subject: "Scheduling poke: claude has surplus capacity",
+            body: "Pick up 1-3 tasks",
+            item_id: None,
+            tier_hint: None,
+            thread_id: None,
+            artifact_path: None,
+            allow_nudge: false,
+        },
+    )
+    .unwrap();
+    assert!(peerswarm::schedule::has_unread_scheduling_poke(&conn));
+    mail::read_message(&conn, poke.messages[0].id, false, Some("claude")).unwrap();
+    assert!(!peerswarm::schedule::has_unread_scheduling_poke(&conn));
+
+    // Catch-up auto-nudge in server::collect_once must ignore already-read old mail on an idle pane,
+    // keep the breaker closed, and still immediately nudge when a genuinely NEW unread message arrives.
+    let mut idle_claude = nudge_peer(
+        "claude",
+        24,
+        "fixed",
+        &at_bottom(24, "  Done.\n────────────────────\n❯ \n────────────────────\n  -- INSERT --"),
+        "",
+    );
+    idle_claude.ws.config.health.auto_nudge_on_mail = true;
+    let read_ts = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    idle_claude
+        .conn
+        .execute(
+            "INSERT INTO messages(thread_id,from_peer,to_peer,kind,priority,subject,body,created_at,read_at)
+             VALUES('t-read','agy','claude','reply','normal','Landed','FYI',?1,?2)",
+            rusqlite::params![old, read_ts],
+        )
+        .unwrap();
+    for _ in 0..2 {
+        peerswarm::server::collect_once(&idle_claude.ws, &mut idle_claude.conn, false, false, false, false);
+    }
+    assert_eq!(
+        idle_claude.keys(),
+        String::new(),
+        "catch-up auto-nudge must not wake an idle peer for already-read mail"
+    );
+    let idle_health = tmux::probe_peer_health(&idle_claude.ws, &idle_claude.conn, "claude").unwrap();
+    assert_eq!(idle_health.breaker_state, "closed");
+
+    // Now a fresh unread message arrives (20s old -> eligible for catch-up nudge); breaker stays closed
+    // (ignoring the 2h-old read message!) and catch-up nudge fires cleanly.
+    let fresh = (chrono::Utc::now() - chrono::Duration::seconds(20))
+        .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    idle_claude
+        .conn
+        .execute(
+            "INSERT INTO messages(thread_id,from_peer,to_peer,kind,priority,subject,body,created_at)
+             VALUES('t-new','codex','claude','request','high','Needs approval','Please check',?1)",
+            [&fresh],
+        )
+        .unwrap();
+    peerswarm::server::collect_once(&idle_claude.ws, &mut idle_claude.conn, false, false, false, false);
+    let fresh_health = tmux::probe_peer_health(&idle_claude.ws, &idle_claude.conn, "claude").unwrap();
+    assert_eq!(fresh_health.waking_unacked_count, 1);
+    assert!(fresh_health.oldest_unacked_age_secs.unwrap_or(9999) < 120);
+    assert_eq!(fresh_health.breaker_state, "closed");
+    assert!(
+        !idle_claude.keys().is_empty(),
+        "catch-up auto-nudge must still wake an idle peer when fresh unread mail arrives"
+    );
+}
+
+#[test]
 fn test_duty_steward_routing_mail_and_merge_landing_offload() {
     use peerswarm::{review, schedule, usage};
 

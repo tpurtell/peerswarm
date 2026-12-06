@@ -4808,7 +4808,7 @@ fn cached_peer_health(ws: &Workspace, conn: &Connection) -> Result<Vec<tmux::Pee
         let (waking_unacked, oldest): (i64, Option<String>) = conn
             .query_row(
                 &format!(
-                    "SELECT COUNT(*), MIN(created_at) FROM messages WHERE to_peer = ?1 AND acked_at IS NULL AND {}",
+                    "SELECT COUNT(*), MIN(created_at) FROM messages WHERE to_peer = ?1 AND acked_at IS NULL AND read_at IS NULL AND {}",
                     mail::SQL_WAKING_MAIL_PREDICATE
                 ),
                 params![id],

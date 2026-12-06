@@ -15,8 +15,10 @@ pub const VALID_MAIL_KINDS: &[&str] = &[
 ];
 pub const VALID_MAIL_PRIORITIES: &[&str] = &["low", "normal", "high", "urgent"];
 
-/// SQL filter matching unread/unacked messages that should actively wake `peerswarm wait`,
-/// trigger immediate or catch-up tmux nudges, and count toward stale-unacked circuit breakers.
+/// SQL filter matching messages whose kind/priority should actively wake `peerswarm wait`,
+/// trigger immediate or catch-up tmux nudges, and count toward stale-unacked circuit breakers
+/// (paired with `acked_at IS NULL AND read_at IS NULL` so already-read messages never re-wake
+/// or trip the unresponsive-peer circuit breaker).
 ///
 /// Peer-to-peer routine `status` updates (`priority IN ('low', 'normal')` and
 /// `from_peer != 'operator'`) are **quiet**: they are persisted in SQLite and delivered in full
@@ -676,7 +678,8 @@ pub fn wait_for_events(
         let unread_operator_chat: i64 = conn
             .query_row(
                 "SELECT COUNT(*) FROM messages
-                 WHERE to_peer = ?1 AND from_peer = 'operator' AND kind = 'chat' AND acked_at IS NULL",
+                 WHERE to_peer = ?1 AND from_peer = 'operator' AND kind = 'chat'
+                   AND acked_at IS NULL AND read_at IS NULL",
                 params![peer_id],
                 |r| r.get(0),
             )
@@ -704,7 +707,7 @@ pub fn wait_for_events(
 
         let has_waking_mail = unread
             .iter()
-            .any(|m| mail_is_waking(&m.from_peer, &m.kind, &m.priority));
+            .any(|m| m.read_at.is_none() && mail_is_waking(&m.from_peer, &m.kind, &m.priority));
         let actionable_merges = wake_on_merges
             && (pending_merges > 0 || approved_merges > 0)
             && has_actionable_merges_for_peer(ws, conn, peer_id);

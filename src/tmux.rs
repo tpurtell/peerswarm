@@ -68,7 +68,8 @@ pub struct PeerHealth {
     pub breaker_state: String,
     pub breaker_reason: Option<String>,
     pub unacked_count: i64,
-    /// Unacked messages that actively wake/nudge this peer (excludes quiet peer-to-peer low/normal `status` mail).
+    /// Unacked, unread messages that actively wake/nudge this peer (excludes messages already
+    /// marked `read_at IS NOT NULL` and quiet peer-to-peer low/normal `status` mail).
     #[serde(default)]
     pub waking_unacked_count: i64,
     pub oldest_unacked_age_secs: Option<i64>,
@@ -6308,7 +6309,7 @@ pub(crate) fn probe_peer_health_and_screen(ws: &Workspace, conn: &Connection, pe
     )?;
     let (waking_unacked_count, oldest_created): (i64, Option<String>) = conn.query_row(
         &format!(
-            "SELECT COUNT(*), MIN(created_at) FROM messages WHERE to_peer = ?1 AND acked_at IS NULL AND {}",
+            "SELECT COUNT(*), MIN(created_at) FROM messages WHERE to_peer = ?1 AND acked_at IS NULL AND read_at IS NULL AND {}",
             crate::mail::SQL_WAKING_MAIL_PREDICATE
         ),
         params![peer_id],
