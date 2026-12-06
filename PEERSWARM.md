@@ -143,9 +143,15 @@ peerswarm job run --name v8-gate --peer agy --host maxq --locks maxq-build --syn
 peerswarm worker-compat
 peerswarm worker-compat --verify-protocol 1 --require-feature remote_unit_v1 --require-feature worker_startup_verify_v1 --verify-line
 
-# Clean up a worktree after merge: refuses a live worktree and names why; archives unpushed work; writes an audit row
+# Clean up a worktree after merge: refuses a live worktree and names why; archives unpushed work;
+# automatically cleans matching unused `caches/builds/<slug>` / `<peer>-<slug>` build folders; writes audit rows
 peerswarm worktree remove k8-fuse --actor "$PEERSWARM_PEER"
 ```
+
+- **Incremental build & cache hygiene (one build folder per issue/worktree):**
+  - Reuse **ONE** build/task slug matching your worktree slug (`--task <slug>` or `--task <peer>-<slug>`) across **all** compiles and `cpu-gate` retries for an issue — **never** invent fresh suffixes (`-gate2`, `-gate3`, `-r2`) or separate ad-hoc `CARGO_TARGET_DIR` folders per compile/retry (each Cargo debug target dir is ~25–30 GB and pins hardlinked `kache` blobs until removed).
+  - Never mix `kache` and plain Cargo builds in the same `CARGO_TARGET_DIR` (`kache` restores read-only hardlinks).
+  - Run `peerswarm worktree remove <slug> --actor "$PEERSWARM_PEER"` right after merge so the matching `caches/builds/` folder is reclaimed immediately; untouched build dirs are pruned automatically after **24 hours** (`--days 1`).
 
 ### Worker Compatibility Policy & Safe v1 Rollout Order
 

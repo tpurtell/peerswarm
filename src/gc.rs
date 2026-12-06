@@ -1019,7 +1019,8 @@ fn apply_only(ws: &Workspace, conn: &Connection, host: &str, kinds: &[&str], old
 }
 
 /// `worktree remove`: refuses a live worktree unless `force` (the 24 h rule does not apply to an
-/// explicitly named worktree); always archives and audits.
+/// explicitly named worktree); always archives and audits, then best-effort cleans matching unused
+/// `caches/builds/<slug>` / `caches/builds/<peer>-<slug>` directories so `kache` hardlinks drop immediately.
 pub fn remove_worktree(ws: &Workspace, conn: &Connection, target: &str, force: bool, actor: &Actor, probes: &Probes) -> Result<String> {
     let raw = crate::state::resolve_worktree_target(ws, conn, target)?;
     let resolved = crate::state::ensure_managed_task_worktree_path(ws, &raw)?;
@@ -1027,7 +1028,7 @@ pub fn remove_worktree(ws: &Workspace, conn: &Connection, target: &str, force: b
     let _lock = gc_lock(ws)?;
     let ctx = LiveContext::load(ws, conn, probes, true)?;
     let owner = resolved.strip_prefix(ws.peers_dir.canonicalize()?).ok().map(|r| r.display().to_string().replace("/tasks/", "/"));
-    let mut one = vec![ctx.candidate(ws, conn, "worktrees", &resolved, owner)];
+    let mut one = vec![ctx.candidate(ws, conn, "worktrees", &resolved, owner.clone())];
     add_pid_reasons(&mut one);
     let mut c = one.remove(0);
     // Naming a worktree explicitly waives only the 24 h rule; every other reason still refuses.
@@ -1037,6 +1038,55 @@ pub fn remove_worktree(ws: &Workspace, conn: &Connection, target: &str, force: b
         bail!("refusing removal: worktree {} is live: {} (pass --force for an audited removal)", c.path, c.live_reasons.join("; "));
     }
     remove_candidate(ws, conn, &host, &c, actor, force, &ctx.pins, 0)?;
+
+    // Best-effort cleanup of matching build directories (`caches/builds/<slug>` and `<peer>-<slug>`)
+    // so removing a finished worktree drops its Cargo target dir and unpins kache hardlinks immediately.
+    // Never forces past live processes/jobs/containers/pins or hard-protected shared stores.
+    if let Some(ref owner_str) = owner {
+        let mut names = Vec::new();
+        if let Some((peer, slug)) = owner_str.split_once('/') {
+            if !slug.is_empty() && !slug.contains('/') && slug != "." && slug != ".." {
+                names.push(slug.to_string());
+                if !peer.is_empty() && !peer.contains('/') {
+                    let prefixed = format!("{peer}-{slug}");
+                    if prefixed != slug {
+                        names.push(prefixed);
+                    }
+                }
+            }
+        }
+        let builds_root = ws.caches_dir.join("builds");
+        if let Ok(builds_canon) = builds_root.canonicalize() {
+            let mut build_cands = Vec::new();
+            for name in names {
+                let bpath = builds_root.join(&name);
+                if let Ok(m) = std::fs::symlink_metadata(&bpath) {
+                    if m.is_dir() && !m.file_type().is_symlink() {
+                        if let Ok(bc_path) = bpath.canonicalize() {
+                            if bc_path.parent() == Some(builds_canon.as_path())
+                                && hard_protected(ws, &ctx.pins, &bc_path).is_none()
+                            {
+                                build_cands.push(ctx.candidate(ws, conn, "builds", &bc_path, None));
+                            }
+                        }
+                    }
+                }
+            }
+            if !build_cands.is_empty() {
+                add_pid_reasons(&mut build_cands);
+                for mut bc in build_cands {
+                    // Explicit worktree removal waives only the 24 h recency check; any real
+                    // liveness reason (running process/job/container/pin/item) still protects it.
+                    bc.live_reasons.retain(|r| !r.ends_with(RECENT_REASON));
+                    bc.live = !bc.live_reasons.is_empty();
+                    if !bc.live {
+                        let _ = remove_candidate(ws, conn, &host, &bc, actor, false, &ctx.pins, 0);
+                    }
+                }
+            }
+        }
+    }
+
     Ok(c.path)
 }
 
@@ -1713,5 +1763,56 @@ mod tests {
         let rep = apply(&ws, &conn, "h", &["kache"], 3, &actor, &quiet()).unwrap();
         assert!(rep.removed.is_empty() && rep.failed.len() == 1, "{:?}", rep.failed);
         assert!(rep.failed[0]["error"].as_str().unwrap().contains("did not say how many disk bytes"));
+    }
+
+    #[test]
+    fn worktree_remove_cleans_matching_unused_build_dirs_and_respects_live_and_protected() {
+        let (_t, ws, conn) = scratch_ws(false);
+        git(&ws.repo_root, &["init", "-b", "dev"]);
+        std::fs::write(ws.repo_root.join("README.md"), "hi\n").unwrap();
+        git(&ws.repo_root, &["add", "README.md"]);
+        git(&ws.repo_root, &["commit", "-m", "init"]);
+        let actor = Actor::new(&ws, "agy", None).unwrap();
+        let make_wt = |slug: &str| {
+            let wt = ws.peers_dir.join("agy/tasks").join(slug);
+            std::fs::create_dir_all(wt.parent().unwrap()).unwrap();
+            git(&ws.repo_root, &["worktree", "add", "-b", &format!("work/agy/{slug}"), &wt.display().to_string()]);
+            wt
+        };
+
+        // 1. Removing worktree `feat-123` cleans fresh matching `caches/builds/feat-123` and
+        // `caches/builds/agy-feat-123` while leaving unrelated & hard-protected dirs untouched.
+        let wt1 = make_wt("feat-123");
+        let b_slug = ws.caches_dir.join("builds/feat-123");
+        let b_pref = ws.caches_dir.join("builds/agy-feat-123");
+        let b_other = ws.caches_dir.join("builds/other-task");
+        let b_prot = ws.caches_dir.join("builds/placement-inputs");
+        for d in [&b_slug, &b_pref, &b_other, &b_prot] {
+            std::fs::create_dir_all(d).unwrap();
+            std::fs::write(d.join("artifact.bin"), "x").unwrap();
+        }
+        remove_worktree(&ws, &conn, &wt1.display().to_string(), false, &actor, &quiet()).unwrap();
+        assert!(!wt1.exists());
+        assert!(!b_slug.exists(), "matching caches/builds/<slug> should be cleaned");
+        assert!(!b_pref.exists(), "matching caches/builds/<peer>-<slug> should be cleaned");
+        assert!(b_other.exists(), "unrelated build dir must stay");
+        assert!(b_prot.exists(), "hard-protected placement-inputs must stay");
+
+        // 2. If a matching build dir is referenced by an active running job, it is skipped safely
+        // without failing worktree removal.
+        let wt2 = make_wt("feat-busy");
+        let b_busy = ws.caches_dir.join("builds/agy-feat-busy");
+        std::fs::create_dir_all(&b_busy).unwrap();
+        std::fs::write(b_busy.join("a"), "y").unwrap();
+        let now = now_iso();
+        conn.execute(
+            "INSERT INTO jobs (name, unit_name, host, peer_id, workdir, locks_json, command, log_path, exit_file, status, started_at)
+             VALUES ('agy-feat-busy', 'u1.service', 'local', 'agy', ?1, '[]', 'cargo test', '/tmp/l', '/tmp/e', 'running', ?2)",
+            params![b_busy.display().to_string(), now],
+        )
+        .unwrap();
+        remove_worktree(&ws, &conn, &wt2.display().to_string(), false, &actor, &quiet()).unwrap();
+        assert!(!wt2.exists());
+        assert!(b_busy.exists(), "build dir held by running job must NOT be deleted");
     }
 }

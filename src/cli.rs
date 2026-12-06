@@ -354,8 +354,8 @@ pub enum Commands {
         /// Comma-separated kinds: worktrees, task-caches, builds, tmp, kache (plan default: all)
         #[arg(long, value_delimiter = ',')]
         kinds: Vec<String>,
-        /// Only paths untouched for at least N days (minimum 1)
-        #[arg(long, default_value_t = 7)]
+        /// Only paths untouched for at least N days (minimum 1, default 1 = 24h)
+        #[arg(long, default_value_t = 1)]
         older_than_days: u64,
         /// Who is removing: a configured peer, operator, or operator-ui
         #[arg(long)]
