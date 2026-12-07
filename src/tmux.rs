@@ -7025,12 +7025,23 @@ fn without_known_background_text(cli: &str, screen: &str) -> Option<String> {
     let agy_narrow_footer = AGY_NARROW_FOOTER.get_or_init(|| {
         Regex::new(r"^\s+Gemini\s+\d+(?:\.\d+)?\s+(?:Neon|Carbon|Hydrogen)\s*·").unwrap()
     });
+    static AGY_MORE: OnceLock<Regex> = OnceLock::new();
+    let agy_more = AGY_MORE.get_or_init(|| Regex::new(r"^\s*↓ [1-9]\d* more$").unwrap());
     let mut below_prompt_box = false; // agy's rows come after the line under its prompt, so never inside a draft
+    let mut seen_agy_bg_row = false;
     for line in &lines[prompt + 1..] {
         if cli == "agy" {
             below_prompt_box |= is_box_rule_line(line);
             let trimmed = line.trim_end();
-            if below_prompt_box && agy_row.is_match(trimmed) && !agy_asks.is_match(trimmed) { continue; }
+            if below_prompt_box && agy_row.is_match(trimmed) && !agy_asks.is_match(trimmed) {
+                seen_agy_bg_row = true;
+                continue;
+            }
+            if below_prompt_box && seen_agy_bg_row && agy_more.is_match(trimmed) {
+                seen_agy_bg_row = false;
+                continue;
+            }
+            seen_agy_bg_row = false;
             let is_narrow = below_prompt_box && !line.starts_with("? for shortcuts") && agy_narrow_footer.is_match(line);
             if line.starts_with("? for shortcuts") || is_narrow {
                 let mut after_tasks = false; // "/tasks" is accepted only right after the task count
@@ -7221,28 +7232,38 @@ fn nudge_text_refused(cli: &str, screen: &str) -> bool {
     let codex_draft = cli == "codex" && prompt.is_some_and(|l|
         !screen_has_empty_prompt(cli, l) && !l.trim_start().trim_start_matches('›').trim_start().starts_with("Ask Codex"));
     nudge_danger(cli, screen) || codex_draft
-        || classify_screen(cli, screen).0 != "idle" && !agy_idle_except_timer(cli, screen)
+        || classify_screen(cli, screen).0 != "idle" && !agy_idle_except_bg(cli, screen)
 }
 
-/// For normal nudges ONLY (item #144). Health calls agy busy for any running
-/// row below its prompt. A timer isn't work. This is the row in #4432's idle
-/// screen, where only the minutes can change:
-///   ● [10:48:40] 33m timer running
-/// The rest must be idle by the rules for a usage read, and by health's rule
-/// without that row. So a command's row, or any other sign of work, refuses.
-/// Health, usage reads, switching, relaunch and Escape don't use this.
-fn agy_idle_except_timer(cli: &str, screen: &str) -> bool {
+/// For normal nudges ONLY. Health calls agy busy for any running row below its
+/// prompt (`● [HH:MM:SS] ... running` — timers, `peerswarm job wait`, or
+/// background commands/tests). When agy's main coordinator turn has finished
+/// and yielded back to an empty `>` prompt, those background rows should NOT
+/// block mail nudges. The rest must be idle by the strict rules for
+/// `usage_read_screen` (empty prompt, `? for shortcuts` footer, no spinner,
+/// draft, asking/approval prompt, or usage overlay), and by health's rule
+/// without those background rows. Health, switching, relaunch and Escape don't
+/// use this.
+fn agy_idle_except_bg(cli: &str, screen: &str) -> bool {
     if cli != "agy" || usage_read_screen(cli, screen).is_none() { return false; }
-    static TIMER: OnceLock<Regex> = OnceLock::new();
-    let timer = TIMER.get_or_init(|| Regex::new(r"^\s*● \[[0-9]{1,2}:[0-9]{2}:[0-9]{2}\] [1-9][0-9]*m timer running$").unwrap());
-    let rest: Vec<&str> = screen.lines().filter(|l| !timer.is_match(l.trim_end())).collect();
+    static BG_ROW: OnceLock<Regex> = OnceLock::new();
+    let bg_row = BG_ROW.get_or_init(|| Regex::new(r"^\s*● \[[0-9]{1,2}:[0-9]{2}:[0-9]{2}\] .*\brunning$").unwrap());
+    let lines: Vec<&str> = screen.lines().collect();
+    let Some(prompt) = lines.iter().rposition(|l| cli_prompt_line(cli, l)) else { return false; };
+    let rest: Vec<&str> = lines
+        .iter()
+        .enumerate()
+        .filter(|&(i, l)| !(i > prompt && bg_row.is_match(l.trim_end())))
+        .map(|(_, &l)| l)
+        .collect();
     classify_screen(cli, &rest.join("\n")).0 == "idle"
 }
 
 /// For normal nudges and the server's catch-up: idle, or an agy that only its
-/// timer row makes busy. The breaker's age limit skips a busy peer, so this
-/// checks it. Otherwise, old mail could cause a nudge after every cooldown,
-/// forever. The cooldown and the breaker's message limit apply as usual.
+/// background task rows below the prompt make busy. The breaker's age limit
+/// skips a busy peer, so this checks it. Otherwise, old mail could cause a
+/// nudge after every cooldown, forever. The cooldown and the breaker's message
+/// limit apply as usual.
 pub(crate) fn idle_for_nudge(ws: &Workspace, health: &PeerHealth) -> bool {
     health.status == "idle"
         || health.cli == "agy"
@@ -7254,7 +7275,7 @@ pub(crate) fn idle_for_nudge(ws: &Workspace, health: &PeerHealth) -> bool {
                     if !pane.dead
                         && health.pane_pid.is_none_or(|pid| pane.pid == pid)
                         && capture_pane_for_pane(&PaneProcess::from_resolved(&pane, &health.tmux_target), 0)
-                            .is_ok_and(|screen| agy_idle_except_timer("agy", &screen))
+                            .is_ok_and(|screen| agy_idle_except_bg("agy", &screen))
             )
 }
 
@@ -9139,5 +9160,53 @@ esc to cancel                            Gemini 4 Neon · high · AI Credits: 88
             .unwrap()
         );
         assert_eq!(query_win(&win2.window_id), ("80x50".into(), "manual".into()));
+    }
+
+    #[test]
+    fn agy_idle_except_bg_allows_idle_background_tasks_and_more_row_but_refuses_working_or_asking() {
+        let idle_live = concat!(
+            "  Waiting reactively for completion.\n",
+            "────────────────────────────────────────────────────────────────────────────────\n",
+            ">\n",
+            "────────────────────────────────────────────────────────────────────────────────\n",
+            "  ● [18:29:25] set -euo pipefail cd /home/tj/Developer/cuteafd/peersw... running\n",
+            "  ● Agent(self: CPU-only pre-rebase of #316 (Kimi K3/K3....)  Genera... · 25m16s\n",
+            "  ● Agent(self: Run #401 [BMS B0] off-grid Phase 0 GQA &...)  Gene... · 2h20m34s\n",
+            "  ● Agent(self: Run #396/#394 matched 72-window Kimi K3....)  Gene... · 3h41m40s\n",
+            "  ● Agent(self: Run #334 Qwen4 MoE Stage 2D physical mul...)  Cons... · 6h10m17s\n",
+            "  ↓ 1 more\n",
+            "────────────────────────────────────────────────────────────────────────────────\n",
+            "? for shortcuts         Gemini 4 Neon · xhigh · 5 subagent(s) · AI Credits: 5000\n",
+        );
+        // Health still classifies as busy (background command running), but usage_read_screen and
+        // agy_idle_except_bg both prove the main coordinator turn is idle at an empty prompt.
+        assert_eq!(classify_screen("agy", idle_live).0, "busy");
+        assert!(usage_read_screen("agy", idle_live).is_some(), "live idle agy screen with ↓ 1 more must pass usage_read_screen");
+        assert!(agy_idle_except_bg("agy", idle_live), "idle agy with background command + subagents + ↓ 1 more must allow nudges");
+
+        let working_live = idle_live
+            .replace("  Waiting reactively for completion.", "⣷  Working on host verification checks...")
+            .replace("? for shortcuts", "esc to cancel  ");
+        assert!(!agy_idle_except_bg("agy", &working_live), "active working turn must refuse nudges");
+
+        let asking_bg = idle_live.replace("set -euo pipefail cd /home/tj/Developer/cuteafd/peersw... running", "permission required? running");
+        assert!(!agy_idle_except_bg("agy", &asking_bg), "asking background row must refuse nudges");
+
+        let orphan_more = concat!(
+            "  Done.\n",
+            "────────────────────────────────────────────────────────────────────────────────\n",
+            ">\n",
+            "────────────────────────────────────────────────────────────────────────────────\n",
+            "  ↓ 1 more\n",
+            "────────────────────────────────────────────────────────────────────────────────\n",
+            "? for shortcuts         Gemini 4 Neon · xhigh · AI Credits: 5000\n",
+        );
+        assert!(usage_read_screen("agy", orphan_more).is_none(), "orphan ↓ N more without a preceding background row must refuse");
+
+        let duplicate_more = idle_live.replace("  ↓ 1 more\n", "  ↓ 1 more\n  ↓ 2 more\n");
+        assert!(usage_read_screen("agy", &duplicate_more).is_none(), "duplicate ↓ N more rows must refuse");
+
+        let trailing_more = format!("{idle_live}  ↓ 1 more\n");
+        assert!(usage_read_screen("agy", &trailing_more).is_none(), "↓ N more after the footer must refuse");
     }
 }
