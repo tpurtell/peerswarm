@@ -15341,6 +15341,13 @@ fn test_usage_check_reads_claude_with_more_helpers_than_it_shows() {
         check_reads_in((80, height), vec![
             ("claude idle, five helper rows", "claude", true, claude_five_helpers(height, "")),
             ("claude idle, five helper rows and 9 more", "claude", true, claude_five_helpers(height, "  ↓ 9 more\n")),
+            (
+                "claude idle, nested (+1) helper row and 2 more",
+                "claude",
+                true,
+                claude_five_helpers(height, "  ↓ 2 more\n")
+                    .replace("  ◯ general-purpose  Example helper 2", "  ◯ general-purpose (+1)  Example helper 2"),
+            ),
         ]);
     }
 }

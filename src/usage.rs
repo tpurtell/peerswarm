@@ -10476,11 +10476,21 @@ mod tests {
         let more = format!("{idle}  ↓ 9 more\n");
         assert_eq!(read(&more), read(&idle));
         assert_eq!(read(&more), read(&more.replace("↓ 9 more", "↓ 12 more")));
+        // Nested-task badge `(+N)` on a Claude helper row (real 80x50 idle screen):
+        //   ◯ general-purpose (+1)  Waiting on combined ma… 2h 28m 32s · ↓ 343.0k tokens
+        let nested = more.replace(
+            "  ◯ general-purpose  Example two…",
+            "  ◯ general-purpose (+1)  Example two…",
+        );
+        assert_eq!(read(&nested), read(&idle));
+        assert_eq!(read(&nested.replace("(+1)", "(+12)")), read(&idle));
         // Switching and relaunch never accept these screens.
-        for screen in [&idle, &more] {
+        for screen in [&idle, &more, &nested] {
             assert!(!tmux::no_work_to_interrupt_proven(&conn, "claude", "claude", screen).unwrap());
         }
         for (why, refused) in [
+            ("zero nested badge", more.replace("  ◯ general-purpose  Example two…", "  ◯ general-purpose (+0)  Example two…")),
+            ("nested badge asking permission", nested.replace("Example two…", "needs permission…")),
             ("working, real layout", idle.replace("← 1 agent · ↓ to ma…", "esc to interrupt · …")),
             ("working, wide enough to show every hint", idle.replace("← 1 agent", "esc to interrupt")),
             ("working: spinner above the waiting line and the notice", screen(&format!("✻ Newspapering… (8s · ↓ 592 tokens)\n{done}"), empty, footer, rows)),
@@ -10508,6 +10518,38 @@ mod tests {
         // cut off and there is no spinner line). Its screen can be the same as an idle one, so this is accepted. Only
         // the look 3 seconds later can still refuse it, and only if something above the prompt changes in that time.
         assert!(read(&screen("  Output of a frozen tool", empty, footer, rows)).is_some());
+
+        // Exact 80x50 live layout observed when Claude had a nested `(+1)` helper row without `⧉ N`:
+        let live_nested_sample = concat!(
+            "  Example summary output.\n\n",
+            "✻ Waiting for 5 background agents to finish\n\n",
+            "❯ You have 6 unread peerswarm message(s). Run peerswarm mail inbox --peer\n",
+            "  claude --unread.\n\n",
+            "  Ran 2 shell commands\n",
+            "  ⎿ \u{a0}Resuming agent aff644d\n\n",
+            "● Done dispatching follow-ups.\n\n",
+            "✻ Waiting for 6 background agents to finish\n\n",
+            "─────────────────────────────────────────────────────────────── cuteafd-claude ─\n",
+            "❯\u{a0}\n",
+            "────────────────────────────────────────────────────────────────────────────────\n",
+            "  person@host:/home/person/Developer/project\n",
+            "  ⏵⏵ bypass permissions on · 12 background tasks · ← 1 agent · ↓ to manage\n\n",
+            "  ● main\n",
+            "  ◯ general-purpose       Checking final SM121 m…  3h 51m 1s · ↓ 395.3k tokens\n",
+            "  ◯ general-purpose (+1)  Waiting on combined ma… 2h 28m 32s · ↓ 343.0k tokens\n",
+            "  ◯ general-purpose       Waiting on maxq CPU ga… 1h 41m 59s · ↓ 170.1k tokens\n",
+            "  ◯ general-purpose       waiting on 1 shell · #452 duel organizer bench + b…\n",
+            "  ◯ general-purpose       Listing hot SASS in fi… 1h 17m 30s · ↓ 441.7k tokens\n",
+            "  ↓ 2 more\n",
+        );
+        assert!(
+            read(live_nested_sample).is_some(),
+            "exact live 80x50 Claude layout with (+1) helper row must pass usage_read_screen"
+        );
+        assert!(
+            !tmux::no_work_to_interrupt_proven(&conn, "claude", "claude", live_nested_sample).unwrap(),
+            "live layout with active helper rows must still refuse guarded relaunch"
+        );
     }
 
     /// #131: real 50-row idle Claude screen with shells still running (08:39:50Z sample).

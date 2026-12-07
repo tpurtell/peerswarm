@@ -7171,7 +7171,10 @@ fn claude_idle_with_helper_rows(below: &[&str]) -> Option<Vec<String>> {
     let agent_re = AGENT.get_or_init(|| Regex::new(r"^← 1 agent$").unwrap());
     let manage_re = MANAGE.get_or_init(|| Regex::new(r"^↓ to (?:manage|m…|ma…|man…|mana…|manag…)$").unwrap());
     static ROW: OnceLock<Regex> = OnceLock::new();
-    let row = ROW.get_or_init(|| Regex::new(r"^\s*◯ [a-z][a-z0-9:_-]*\s{2,}\S").unwrap());
+    // Real helper rows may include a nested-task badge after the agent name:
+    //   ◯ general-purpose       Checking final SM121 m…  3h 51m 1s · ↓ 395.3k tokens
+    //   ◯ general-purpose (+1)  Waiting on combined ma… 2h 28m 32s · ↓ 343.0k tokens
+    let row = ROW.get_or_init(|| Regex::new(r"^\s*◯ [a-z][a-z0-9:_-]*(?: \(\+[1-9]\d*\))?\s{2,}\S").unwrap());
     static ASKS: OnceLock<Regex> = OnceLock::new();
     let asks = ASKS.get_or_init(|| Regex::new(r"(?i)approv|permission|your input|needs you|\[y/n\]").unwrap());
     let at = below.iter().position(|l| l.contains("bypass permissions on"))?;
