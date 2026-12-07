@@ -35286,7 +35286,7 @@ fn test_agy_secondary_account_migration_standby_json_probe_combined_pacing_and_a
     let make_fake_agy = |name: &str, pct_source: &str, reset_w: &str, launch_marker: Option<&Path>, input_log: Option<&Path>| -> PathBuf {
         let script_path = bin_dir.join(name);
         let launch_stmt = launch_marker
-            .map(|p| format!("open({:?}, 'a').write('started\\n')\n", p.display().to_string()))
+            .map(|p| format!("open({:?}, 'a').write(json.dumps(sys.argv[1:]) + '\\n')\n", p.display().to_string()))
             .unwrap_or_default();
         let input_stmt = input_log
             .map(|p| format!("open({:?}, 'ab').write(data)\n", p.display().to_string()))
@@ -35473,10 +35473,38 @@ profile_dir = {p2:?}
         thread::sleep(Duration::from_millis(150));
     }
     assert!(agy2_launched.is_file(), "expected fake-agy2 to be launched in agy pane");
+    let agy2_argv_raw = std::fs::read_to_string(&agy2_launched).unwrap_or_default();
+    assert!(
+        !agy2_argv_raw.contains("--continue") && !agy2_argv_raw.contains("--conversation"),
+        "account switch must start a fresh agy2 session instead of resuming stale conv-bw, got argv: {agy2_argv_raw:?}"
+    );
+    let agy_sub_status: String = conn
+        .query_row("SELECT status FROM subagents WHERE id='agy:busy-sub'", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(agy_sub_status, "interrupted", "pre-switch running subagent must be marked interrupted");
+    let handoff_dir = ws.state_dir.join("work/handoffs");
+    let agy_handoffs: Vec<PathBuf> = std::fs::read_dir(&handoff_dir)
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with("agy-") && n.ends_with(".md")))
+        .collect();
+    assert_eq!(agy_handoffs.len(), 1, "expected 1 agy handoff snapshot in {handoff_dir:?}");
+    let agy_handoff_body = std::fs::read_to_string(&agy_handoffs[0]).unwrap();
+    assert!(agy_handoff_body.contains("Busy Subagent"), "handoff must include interrupted subagent: {agy_handoff_body}");
+    assert!(agy_handoff_body.contains("ConversationService/UpdateConversation"), "agy handoff must include rename instructions");
     let kickoff_seen = std::fs::read_to_string(&agy2_input).unwrap_or_default();
     assert!(
         kickoff_seen.contains("account switched tpurtell -> birdwhiz"),
         "expected guarded post-switch activation kickoff in agy2 pane, got: {kickoff_seen:?}"
+    );
+    assert!(
+        kickoff_seen.contains(&agy_handoffs[0].display().to_string()),
+        "kickoff must point to the exact handoff snapshot path, got: {kickoff_seen:?}"
+    );
+    assert!(
+        kickoff_seen.contains("ConversationService/UpdateConversation"),
+        "agy kickoff must instruct conversation rename, got: {kickoff_seen:?}"
     );
 
     // Confirm combined pacing after switching to fresh 100% birdwhiz still has calibrated target_usd_per_hr
@@ -36556,4 +36584,200 @@ fn test_nested_lock_request_passes_through_held_locks_and_names_outer_job_otherw
     let rec_ok: peerswarm::models::JobRecord = serde_json::from_slice(&run_ok.stdout).unwrap();
     assert!(wait_job_cli(&bin, &root, &path_env, rec_ok.id).status.success());
     assert_eq!(jobs::get_job(&conn, rec_ok.id).unwrap().status, "succeeded");
+}
+
+#[test]
+fn test_claude_account_switch_rotates_fresh_dated_session_with_handoff_while_watchdog_resumes() {
+    use peerswarm::{accounts, db, sessions};
+    use std::os::unix::fs::PermissionsExt;
+
+    let (_tmp, root) = setup_temp_repo();
+    let _tmux_guard = tmux::ScopedTestTmuxSocket::new().unwrap();
+
+    let bin_dir = root.join("fake-claude-bin");
+    std::fs::create_dir_all(&bin_dir).unwrap();
+    let argv_log = bin_dir.join("argv.log");
+    let input_log = bin_dir.join("input.log");
+    let exit_marker = bin_dir.join("exit.now");
+    let fake_claude = bin_dir.join("fake-claude");
+    let script = format!(
+        r#"#!/usr/bin/env python3
+import json, os, select, sys, tty
+open({argv_log:?}, "a").write(json.dumps(sys.argv[1:]) + "\n")
+tty.setraw(0)
+screen = "  Ready.\n" + ("─" * 80) + "\n❯\u00a0\n" + ("─" * 80) + "\n  ⏵⏵ bypass permissions on (shift+tab to cycle)\n"
+os.write(1, ("\x1b[2J\x1b[H" + screen.replace("\n", "\r\n")).encode())
+while True:
+    if os.path.exists({exit_marker:?}):
+        os.unlink({exit_marker:?})
+        sys.exit(1)
+    if select.select([0], [], [], 0.05)[0]:
+        data = os.read(0, 4096)
+        if not data:
+            break
+        open({input_log:?}, "ab").write(data)
+"#,
+        argv_log = argv_log.display().to_string(),
+        input_log = input_log.display().to_string(),
+        exit_marker = exit_marker.display().to_string(),
+    );
+    std::fs::write(&fake_claude, script).unwrap();
+    std::fs::set_permissions(&fake_claude, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let extra_toml = format!(
+        r#"
+[watchdog]
+auto_restart = true
+max_restarts_per_window = 4
+restart_window_secs = 900
+base_backoff_secs = 0
+ready_timeout_secs = 10
+
+[peers.claude]
+cli = "claude"
+vendor = "anthropic"
+executable = {exe:?}
+model = "opus"
+yolo = true
+remote_control = true
+remote_control_name = "test-claude"
+
+[[peers.claude.accounts]]
+id = "one"
+plan_usd = 200
+
+[[peers.claude.accounts]]
+id = "two"
+plan_usd = 200
+"#,
+        exe = fake_claude.display().to_string(),
+    );
+    let cfg_path = root.join("peerswarm.toml");
+    let mut cfg_text = std::fs::read_to_string(&cfg_path).unwrap();
+    // Replace default [peers.claude] block if present
+    if let Some(idx) = cfg_text.find("[peers.claude]") {
+        let rest = &cfg_text[idx + "[peers.claude]".len()..];
+        let next_sec = rest.find("\n[").map(|o| idx + "[peers.claude]".len() + o).unwrap_or(cfg_text.len());
+        cfg_text.replace_range(idx..next_sec, "");
+    }
+    cfg_text.push_str(&extra_toml);
+    std::fs::write(&cfg_path, cfg_text).unwrap();
+
+    let ws = Workspace::discover(Some(&root)).unwrap();
+    state::init_workspace(&ws, true).unwrap();
+    let conn = open_workspace_db(&ws).unwrap();
+    db::sync_configured_peers(&conn, &ws).unwrap();
+
+    // 1. Initial launch on account `one`
+    tmux::launch_peers(&ws, &conn, Some("claude"), true, false, false, true).unwrap();
+    assert!(tmux::wait_until_pane_ready(&ws.tmux_target_for("claude"), "claude", 10));
+    let old_sid: String = conn
+        .query_row("SELECT session_id FROM peers WHERE id='claude'", [], |r| r.get(0))
+        .unwrap();
+    assert!(!old_sid.is_empty());
+
+    // Seed running subagent, durable job, owned item, worktree, and indexed coordinator turn
+    let now_s = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    conn.execute(
+        "INSERT INTO subagents(id, peer_id, parent_session_id, name, role, model, brief, worktree_path, status, started_at, last_seen_at, source_path)
+         VALUES ('claude:sub1', 'claude', ?1, 'Impl #99', 'general-purpose', 'opus', 'Finish #99 tests', '/tmp/wt-99', 'running', ?2, ?2, '/tmp/sub1.jsonl')",
+        rusqlite::params![old_sid, now_s],
+    ).unwrap();
+    conn.execute(
+        "INSERT INTO items(id, title, kind, status, priority, owner_peer, branch, worktree_path, created_at, updated_at)
+         VALUES (99, 'Handoff verification item', 'task', 'in_progress', 'p1', 'claude', 'work/claude/99', '/tmp/wt-99', ?1, ?1)",
+        [&now_s],
+    ).unwrap();
+    conn.execute(
+        "INSERT INTO jobs(name, unit_name, host, peer_id, item_id, workdir, locks_json, command, log_path, exit_file, status, started_at)
+         VALUES ('claude-gate-99', 'ps-claude-99', 'raptor', 'claude', 99, '/tmp/wt-99', '[\"build\"]', 'cargo test', '/tmp/c99.log', '/tmp/c99.exit', 'running', ?1)",
+        [&now_s],
+    ).unwrap();
+    let sconn = sessions::open_sessions_db(&ws).unwrap();
+    sconn.execute(
+        "INSERT INTO session_events(event_id, peer_id, session_id, agent, seq, ts, ts_ms, role, kind, text, full_text, file_path)
+         VALUES ('ev1', 'claude', ?1, 'main', 1, ?2, 1000, 'assistant', 'text', 'Waiting on claude-gate-99 before merge', 'Waiting on claude-gate-99 before merge', '/tmp/old-claude.jsonl')",
+        rusqlite::params![old_sid, now_s],
+    ).unwrap();
+
+    // 2. Switch account `one -> two`: MUST rotate to fresh UUID, pass dated `--name`, write handoff, mark subagent interrupted, and deliver kickoff!
+    let sw = accounts::switch_account(&ws, &conn, "claude", Some("two"), "quota rotation", false, false).unwrap();
+    assert!(sw.relaunched);
+    assert_eq!((sw.from_account.as_str(), sw.to_account.as_str()), ("one", "two"));
+    let new_sid: String = conn
+        .query_row("SELECT session_id FROM peers WHERE id='claude'", [], |r| r.get(0))
+        .unwrap();
+    assert_ne!(new_sid, old_sid, "account switch must allocate a brand-new Claude session UUID");
+
+    let sub_status: String = conn
+        .query_row("SELECT status FROM subagents WHERE id='claude:sub1'", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(sub_status, "interrupted");
+
+    let today = chrono::Local::now().format("%Y-%m-%d").to_string();
+    let deadline = Instant::now() + Duration::from_secs(12);
+    while Instant::now() < deadline {
+        if let Ok(raw) = std::fs::read_to_string(&input_log) {
+            if raw.contains("account switched one -> two") {
+                break;
+            }
+        }
+        thread::sleep(Duration::from_millis(150));
+    }
+
+    let argv_lines: Vec<Vec<String>> = std::fs::read_to_string(&argv_log)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str::<Vec<String>>(l).unwrap())
+        .collect();
+    assert_eq!(argv_lines.len(), 2, "expected initial launch + switch launch, got: {argv_lines:?}");
+    let sw_argv = &argv_lines[1];
+    assert!(!sw_argv.contains(&"--resume".to_string()), "switch must NOT pass --resume: {sw_argv:?}");
+    let sid_idx = sw_argv.iter().position(|a| a == "--session-id").expect("missing --session-id");
+    assert_eq!(sw_argv[sid_idx + 1], new_sid);
+    let name_idx = sw_argv.iter().position(|a| a == "--name").expect("missing --name");
+    assert_eq!(sw_argv[name_idx + 1], format!("test-claude {today} (two)"));
+
+    let handoff_dir = ws.state_dir.join("work/handoffs");
+    let handoffs: Vec<PathBuf> = std::fs::read_dir(&handoff_dir)
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with("claude-") && n.ends_with(".md")))
+        .collect();
+    assert_eq!(handoffs.len(), 1);
+    let body = std::fs::read_to_string(&handoffs[0]).unwrap();
+    assert!(body.contains("Impl #99") && body.contains("/tmp/sub1.jsonl"));
+    assert!(body.contains("claude-gate-99"));
+    assert!(body.contains("#99"));
+    assert!(body.contains("Waiting on claude-gate-99 before merge"));
+    assert!(body.contains("/tmp/old-claude.jsonl"));
+
+    let kickoff = std::fs::read_to_string(&input_log).unwrap_or_default();
+    assert!(kickoff.contains("account switched one -> two"), "kickoff={kickoff:?}");
+    assert!(kickoff.contains(&handoffs[0].display().to_string()), "kickoff={kickoff:?}");
+
+    // 3. Watchdog crash recovery on the SAME account MUST still pass `--resume <new_sid>` (NOT rotate fresh!)
+    std::fs::write(&exit_marker, "crash").unwrap();
+    let target = ws.tmux_target_for("claude");
+    let wait_dead = Instant::now() + Duration::from_secs(6);
+    while !matches!(tmux::pane_info(&target), Some((true, _))) && Instant::now() < wait_dead {
+        thread::sleep(Duration::from_millis(50));
+    }
+    assert!(matches!(tmux::pane_info(&target), Some((true, _))), "pane must exit to simulate crash");
+    let recovered = tmux::check_and_recover_crashed_peers(&ws, &conn).unwrap();
+    assert_eq!(recovered, vec!["claude".to_string()]);
+    assert!(tmux::wait_until_pane_ready(&target, "claude", 10));
+
+    let argv_after_wd: Vec<Vec<String>> = std::fs::read_to_string(&argv_log)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str::<Vec<String>>(l).unwrap())
+        .collect();
+    assert_eq!(argv_after_wd.len(), 3, "expected watchdog launch as 3rd entry: {argv_after_wd:?}");
+    let wd_argv = &argv_after_wd[2];
+    let res_idx = wd_argv.iter().position(|a| a == "--resume").expect("watchdog must pass --resume");
+    assert_eq!(wd_argv[res_idx + 1], new_sid, "watchdog must resume the rotated session UUID");
+
+    let _ = tmux::stop_peers(&ws, &conn, Some("claude"), true, true);
 }

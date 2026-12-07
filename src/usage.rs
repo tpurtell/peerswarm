@@ -4062,7 +4062,7 @@ pub fn sync_token_usage(ws: &Workspace, conn: &Connection) -> Result<TokenSyncSt
     Ok(stats)
 }
 
-fn encode_claude_project_dir(p: &Path) -> String {
+pub(crate) fn encode_claude_project_dir(p: &Path) -> String {
     p.display()
         .to_string()
         .chars()
@@ -4393,7 +4393,7 @@ fn agy_transcript_path(home: &Path, conv_id: &str) -> PathBuf {
     agy_transcript_path_in(&home.join(".gemini").join("antigravity-cli"), conv_id)
 }
 
-fn agy_transcript_path_in(profile_dir: &Path, conv_id: &str) -> PathBuf {
+pub(crate) fn agy_transcript_path_in(profile_dir: &Path, conv_id: &str) -> PathBuf {
     profile_dir
         .join("brain")
         .join(conv_id)

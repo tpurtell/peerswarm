@@ -2612,6 +2612,26 @@ pub fn ensure_codex_remote_control_started(ws: &Workspace, peer: &PeerConfig) {
     }
 }
 
+pub(crate) fn dated_session_name(
+    ws: &Workspace,
+    peer_id: &str,
+    peer: &PeerConfig,
+    account_id: Option<&str>,
+) -> String {
+    let base = peer
+        .remote_control_name
+        .clone()
+        .unwrap_or_else(|| format!("{}-{peer_id}", ws.config.project.name));
+    let date = chrono::Local::now().format("%Y-%m-%d");
+    match account_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != "default")
+    {
+        Some(acc) => format!("{base} {date} ({acc})"),
+        None => format!("{base} {date}"),
+    }
+}
+
 pub fn build_launch_plan(
     ws: &Workspace,
     peer_id: &str,
@@ -2700,10 +2720,8 @@ pub fn build_launch_plan(
                 argv.extend(["--resume".to_string(), session_id.clone()]);
             } else {
                 argv.extend(["--session-id".to_string(), session_id.clone()]);
-                let display_name = peer
-                    .remote_control_name
-                    .clone()
-                    .unwrap_or_else(|| format!("{}-{peer_id}", ws.config.project.name));
+                let display_name =
+                    dated_session_name(ws, peer_id, peer, account.map(|a| a.id.as_str()));
                 argv.extend(["--name".to_string(), display_name]);
             }
             if !peer.model.is_empty() {
@@ -4033,7 +4051,7 @@ pub fn relaunch_peer_with_active_account(
     conn: &Connection,
     peer_id: &str,
 ) -> Result<bool> {
-    relaunch_peer_with_active_account_mode(ws, conn, peer_id, RelaunchMode::Manual)
+    relaunch_peer_with_active_account_mode(ws, conn, peer_id, RelaunchMode::Manual, false)
 }
 
 /// Screen evidence bound to the exact resolved pane and live process for guarded relaunch tests.
@@ -4063,7 +4081,7 @@ pub(crate) fn relaunch_peer_with_active_account_guarded(
         Some(ev) => RelaunchMode::Guarded(ev),
         None => RelaunchMode::Manual,
     };
-    relaunch_peer_with_active_account_mode(ws, conn, peer_id, mode)
+    relaunch_peer_with_active_account_mode(ws, conn, peer_id, mode, false)
 }
 
 pub(crate) fn relaunch_peer_with_active_account_mode(
@@ -4071,6 +4089,7 @@ pub(crate) fn relaunch_peer_with_active_account_mode(
     conn: &Connection,
     peer_id: &str,
     mode: RelaunchMode<'_>,
+    fresh_session: bool,
 ) -> Result<bool> {
     if !tmux_available() {
         return Ok(false);
@@ -4115,9 +4134,11 @@ pub(crate) fn relaunch_peer_with_active_account_mode(
     let mut sessions = SessionsStore::load(&ws.sessions_path);
     let active_acc_id = crate::accounts::active_account_id(conn, peer_id)?;
     let active_acc = peer.find_account(&active_acc_id);
-    // When switching Antigravity into a profile with no prior conversation in this worktree,
-    // start fresh rather than passing `--continue` (which could fail or resume an unrelated dir).
-    let agy_target_session = if peer.cli == "agy" && peer.session_id.is_none() {
+    // Account switches rotate to a brand-new session (`fresh_session = true`) for all CLIs
+    // unless `peer.session_id` is explicitly pinned in peerswarm.toml. Same-account relaunches
+    // (`fresh_session = false`) preserve `--resume` / `--continue` (and still start fresh for
+    // `agy` when the target profile has no prior conversation in this worktree).
+    let agy_target_session = if !fresh_session && peer.cli == "agy" && peer.session_id.is_none() {
         let home = std::env::var("HOME")
             .map(PathBuf::from)
             .unwrap_or_else(|_| PathBuf::from("/root"));
@@ -4126,7 +4147,8 @@ pub(crate) fn relaunch_peer_with_active_account_mode(
     } else {
         None
     };
-    let launch_fresh = peer.cli == "agy" && peer.session_id.is_none() && agy_target_session.is_none();
+    let launch_fresh = peer.session_id.is_none()
+        && (fresh_session || (peer.cli == "agy" && agy_target_session.is_none()));
     let plan = build_launch_plan(ws, peer_id, peer, active_acc.as_ref(), &mut sessions, launch_fresh);
     let shell_cmd = render_shell_command(
         ws,
@@ -4194,15 +4216,24 @@ pub(crate) fn relaunch_peer_with_active_account_mode(
         return Ok(false);
     }
 
+    // For `agy` and fresh `codex` switches, the CLI allocates its own conversation/rollout ID once
+    // started, so clear `peers.session_id` in SQLite until `sync_token_usage` discovers it, while
+    // keeping a session marker in `sessions.peers` so subsequent watchdog crash recovery still
+    // passes `--continue` / `resume --last`. For `claude`, `--session-id` is known upfront.
     let effective_session_id: Option<String> = if peer.cli == "agy" && peer.session_id.is_none() {
         agy_target_session
+    } else if launch_fresh && peer.cli == "codex" && peer.session_id.is_none() {
+        None
     } else {
         Some(plan.session_id.clone())
     };
 
-    if let Some(ref sid) = effective_session_id {
-        sessions.peers.insert(plan.peer_id.clone(), sid.clone());
-    }
+    let stored_session_marker = effective_session_id
+        .clone()
+        .unwrap_or_else(|| plan.session_id.clone());
+    sessions
+        .peers
+        .insert(plan.peer_id.clone(), stored_session_marker);
     sessions.save(&ws.sessions_path)?;
 
     let pane_pid = pane_info(&pane.pane_id).and_then(|(dead, pid)| (!dead).then_some(pid));
@@ -4220,14 +4251,40 @@ pub(crate) fn relaunch_peer_with_active_account_mode(
     Ok(true)
 }
 
+pub(crate) fn build_account_switch_kickoff_prompt(
+    cli: &str,
+    peer_id: &str,
+    from_account: &str,
+    to_account: &str,
+    session_name: &str,
+    handoff_path: Option<&Path>,
+) -> String {
+    let handoff_clause = match handoff_path {
+        Some(p) => format!("; read switch handoff at `{}`", p.display()),
+        None => String::new(),
+    };
+    let rename_clause = if cli == "agy" {
+        format!(
+            "; first rename this conversation to `{session_name}` via the `conversations` skill (`ConversationService/UpdateConversation` with `$ANTIGRAVITY_LS_ADDRESS`, `$ANTIGRAVITY_CSRF_TOKEN`, `$ANTIGRAVITY_CONVERSATION_ID`)"
+        )
+    } else {
+        String::new()
+    };
+    format!(
+        "activate peerswarm (account switched {from_account} -> {to_account} for {peer_id}; fresh session `{session_name}`{handoff_clause}{rename_clause}; run `peerswarm activate --peer {peer_id}` and `peerswarm job list --all --peer {peer_id}` to inspect unread mail, reattach to running durable jobs without duplicating them, and respawn any needed interrupted subagents)"
+    )
+}
+
 /// Asynchronously sends a guarded post-switch activation prompt after an account switch that
-/// relaunched into a separate CLI profile (e.g. `agy` <-> `agy2`). Strictly pinned to the newly
-/// respawned pane, PID, start_ticks, and operator-control gates — identical to watchdog recovery.
+/// rotated to a fresh session. Strictly pinned to the newly respawned pane, PID, start_ticks,
+/// and operator-control gates — identical to watchdog recovery.
 pub(crate) fn schedule_account_switch_kickoff(
     ws: &Workspace,
     peer_id: &str,
     from_account: &str,
     to_account: &str,
+    session_name: &str,
+    handoff_path: Option<&Path>,
 ) {
     if !tmux_available() {
         return;
@@ -4240,8 +4297,13 @@ pub(crate) fn schedule_account_switch_kickoff(
         return;
     };
     let respawned_at = crate::terminal::boot_ms();
-    let prompt = format!(
-        "activate peerswarm (account switched {from_account} -> {to_account} for {peer_id}; run `peerswarm activate --peer {peer_id}` and `peerswarm job list --all --peer {peer_id}` to inspect unread mail, active items, reattach to running durable jobs, and resume or respawn any interrupted subagents)"
+    let prompt = build_account_switch_kickoff_prompt(
+        &peer_cfg.cli,
+        peer_id,
+        from_account,
+        to_account,
+        session_name,
+        handoff_path,
     );
     let bg_cli = peer_cfg.cli.clone();
     let bg_post = peer_cfg.post_start_commands.clone();
@@ -9208,5 +9270,112 @@ esc to cancel                            Gemini 4 Neon · high · AI Credits: 88
 
         let trailing_more = format!("{idle_live}  ↓ 1 more\n");
         assert!(usage_read_screen("agy", &trailing_more).is_none(), "↓ N more after the footer must refuse");
+    }
+
+    #[test]
+    fn build_launch_plan_fresh_uses_dated_session_name_and_skips_resume_across_clis() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        std::fs::write(
+            root.join("peerswarm.toml"),
+            r#"
+[project]
+name = "cuteafd"
+integration_branch = "dev"
+state_dir = "peerswarm.state"
+master = "agy"
+
+[peers.claude]
+cli = "claude"
+vendor = "anthropic"
+model = "opus"
+remote_control = true
+remote_control_name = "cuteafd-claude"
+
+[[peers.claude.accounts]]
+id = "tpurtell"
+plan_usd = 200
+
+[peers.agy]
+cli = "agy"
+vendor = "google"
+model = "gemini-4-neon-xhigh"
+
+[[peers.agy.accounts]]
+id = "birdwhiz"
+plan_usd = 200
+executable = "agy2"
+
+[peers.codex]
+cli = "codex"
+vendor = "openai"
+model = "gpt-6.2-sol"
+"#,
+        )
+        .unwrap();
+        let ws = Workspace::discover(Some(root)).unwrap();
+        let mut sessions = SessionsStore::default();
+        sessions.peers.insert("claude".into(), "old-claude-sid".into());
+        sessions.peers.insert("agy".into(), "old-agy-sid".into());
+        sessions.peers.insert("codex".into(), "old-codex-sid".into());
+
+        let today = chrono::Local::now().format("%Y-%m-%d").to_string();
+
+        let claude_cfg = ws.config.peers.get("claude").unwrap();
+        let claude_acc = claude_cfg.find_account("tpurtell");
+        let claude_fresh = build_launch_plan(&ws, "claude", claude_cfg, claude_acc.as_ref(), &mut sessions, true);
+        assert!(!claude_fresh.resumed);
+        assert_ne!(claude_fresh.session_id, "old-claude-sid");
+        assert!(claude_fresh.argv.contains(&"--session-id".to_string()));
+        assert!(!claude_fresh.argv.contains(&"--resume".to_string()));
+        let name_pos = claude_fresh.argv.iter().position(|a| a == "--name").unwrap();
+        assert_eq!(claude_fresh.argv[name_pos + 1], format!("cuteafd-claude {today} (tpurtell)"));
+
+        // Watchdog/non-fresh relaunch keeps --resume with the stored session ID.
+        let claude_resumed = build_launch_plan(&ws, "claude", claude_cfg, claude_acc.as_ref(), &mut sessions, false);
+        assert!(claude_resumed.resumed);
+        assert!(claude_resumed.argv.contains(&"--resume".to_string()));
+        assert!(claude_resumed.argv.contains(&"old-claude-sid".to_string()));
+
+        let agy_cfg = ws.config.peers.get("agy").unwrap();
+        let agy_acc = agy_cfg.find_account("birdwhiz");
+        let agy_fresh = build_launch_plan(&ws, "agy", agy_cfg, agy_acc.as_ref(), &mut sessions, true);
+        assert!(!agy_fresh.resumed);
+        assert!(!agy_fresh.argv.contains(&"--continue".to_string()));
+        assert!(!agy_fresh.argv.contains(&"--conversation".to_string()));
+        let agy_resumed = build_launch_plan(&ws, "agy", agy_cfg, agy_acc.as_ref(), &mut sessions, false);
+        assert!(agy_resumed.resumed);
+        assert!(agy_resumed.argv.contains(&"--continue".to_string()));
+
+        let codex_cfg = ws.config.peers.get("codex").unwrap();
+        let codex_fresh = build_launch_plan(&ws, "codex", codex_cfg, None, &mut sessions, true);
+        assert!(!codex_fresh.resumed);
+        assert!(!codex_fresh.argv.contains(&"resume".to_string()));
+
+        let agy_kickoff = build_account_switch_kickoff_prompt(
+            "agy",
+            "agy",
+            "tpurtell",
+            "birdwhiz",
+            &format!("cuteafd-agy {today} (birdwhiz)"),
+            Some(Path::new("/tmp/handoff-agy.md")),
+        );
+        assert!(agy_kickoff.contains("account switched tpurtell -> birdwhiz"));
+        assert!(agy_kickoff.contains("/tmp/handoff-agy.md"));
+        assert!(agy_kickoff.contains("ConversationService/UpdateConversation"));
+        assert!(!agy_kickoff.contains('\n'));
+
+        let claude_kickoff = build_account_switch_kickoff_prompt(
+            "claude",
+            "claude",
+            "vimoin",
+            "tpurtell",
+            &format!("cuteafd-claude {today} (tpurtell)"),
+            Some(Path::new("/tmp/handoff-claude.md")),
+        );
+        assert!(claude_kickoff.contains("account switched vimoin -> tpurtell"));
+        assert!(claude_kickoff.contains("/tmp/handoff-claude.md"));
+        assert!(!claude_kickoff.contains("ConversationService/UpdateConversation"));
+        assert!(!claude_kickoff.contains('\n'));
     }
 }
