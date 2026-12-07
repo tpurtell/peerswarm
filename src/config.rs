@@ -961,8 +961,8 @@ pub struct OcrVendorTiers {
     pub standard: Option<OcrModelRoute>,
     #[serde(default)]
     pub premium: Option<OcrModelRoute>,
-    /// Optional lighter route used on R2+ (`round >= 2`) follow-up reviews for non-`premium` tiers
-    /// (`fast` / `standard`), while `premium` stays on its full route across all rounds.
+    /// Optional lighter route used on R2+ (`round >= 2`) follow-up reviews across all tiers
+    /// (`fast` / `standard` / `premium`) when configured.
     #[serde(default)]
     pub followup: Option<OcrModelRoute>,
 }
@@ -977,7 +977,7 @@ impl OcrVendorTiers {
     }
 
     pub fn route_for_tier_round(&self, tier: &str, round: i64) -> Option<&OcrModelRoute> {
-        if round >= 2 && tier != "premium" {
+        if round >= 2 {
             if let Some(ref f) = self.followup {
                 return Some(f);
             }
@@ -1103,8 +1103,8 @@ impl OcrConfig {
     }
 
     /// Resolve the configured OCR route for a target reviewer peer, tier, and review round without
-    /// swapping vendors. When `round >= 2` and `tier != "premium"`, prefers an explicit `followup`
-    /// route on the matching peer/vendor config if present.
+    /// swapping vendors. When `round >= 2`, prefers an explicit `followup` route on the matching
+    /// peer/vendor config across all tiers (including `premium`).
     pub fn route_for_peer_round<'a>(
         &'a self,
         peer_id: &str,

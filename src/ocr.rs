@@ -1017,8 +1017,8 @@ pub fn evaluate_ocr_routing(
     )
 }
 
-/// Round-aware OCR routing decision: on `round >= 2` for non-`premium` tiers, selects the
-/// vendor/peer's optional `followup` route when configured.
+/// Round-aware OCR routing decision: on `round >= 2`, selects the vendor/peer's optional
+/// `followup` route across all tiers (including `premium`) when configured.
 #[allow(clippy::too_many_arguments)]
 pub fn evaluate_ocr_routing_for_round(
     ws: &Workspace,
@@ -2246,10 +2246,6 @@ pub fn format_ocr_markdown_report(
     }
     if let Some(t) = target {
         let range_desc = match (t.delta_mode.as_deref(), t.delta_from_review_id) {
-            _ if rv.base_sha.is_some() => format!(
-                "explicit `{}..{}`",
-                t.base_ref.as_deref().unwrap_or("?"), t.head_ref
-            ),
             (Some("ancestor"), Some(prev_id)) => format!(
                 "delta `{}..{}` (commits since Review #{prev_id})",
                 short_sha(t.base_ref.as_deref().unwrap_or("?")),
@@ -2260,6 +2256,10 @@ pub fn format_ocr_markdown_report(
                 short_sha(t.base_ref.as_deref().unwrap_or("?")),
                 short_sha(&t.head_ref),
                 t.extra_excludes.len()
+            ),
+            _ if rv.base_sha.is_some() => format!(
+                "explicit `{}..{}`",
+                t.base_ref.as_deref().unwrap_or("?"), t.head_ref
             ),
             _ => {
                 if let Some(c) = &t.single_commit {
@@ -2625,8 +2625,9 @@ fn find_prior_completed_code_reviews(
     };
     let mut exact_matches = Vec::new();
     let mut item_matches = Vec::new();
+    let want_explicit = rv.base_sha.is_some();
     for r in all {
-        if r.id >= rv.id || r.base_sha.is_some() {
+        if r.id >= rv.id || r.base_sha.is_some() != want_explicit {
             continue;
         }
         if !matches!(
@@ -2647,7 +2648,7 @@ fn find_prior_completed_code_reviews(
         let same_branch = rv.branch.is_some() && r.branch == rv.branch;
         if same_merge || same_branch {
             exact_matches.push((r, true));
-        } else if rv.item_id.is_some() && r.item_id == rv.item_id {
+        } else if !want_explicit && rv.item_id.is_some() && r.item_id == rv.item_id {
             item_matches.push((r, false));
         }
     }
@@ -2699,7 +2700,9 @@ fn apply_delta_followup(
         return;
     }
 
-    // Pass 1: clean linear ancestor delta (`curr_mb <= prev_sha < head_sha`)
+    // Pass 1: clean linear ancestor delta (`curr_mb <= prev_sha < head_sha`).
+    // For explicit `--base` reviews, also require `prev.base_sha <= curr_mb` so expanding
+    // `--base` backwards never skips newly-included earlier commits.
     for (prev, _exact) in &candidates {
         let Some(prev_hint) = prev.head_sha.as_deref() else {
             continue;
@@ -2709,6 +2712,14 @@ fn apply_delta_followup(
         };
         if prev_sha == head_sha {
             continue;
+        }
+        if let Some(prev_base_hint) = prev.base_sha.as_deref() {
+            let Some(prev_base) = git_rev_parse_commit(&target.repo_dir, prev_base_hint) else {
+                continue;
+            };
+            if !git_is_ancestor(&target.repo_dir, &prev_base, &curr_mb) {
+                continue;
+            }
         }
         if git_is_ancestor(&target.repo_dir, &prev_sha, &head_sha)
             && git_is_ancestor(&target.repo_dir, &curr_mb, &prev_sha)
@@ -2740,7 +2751,12 @@ fn apply_delta_followup(
         if prev_sha == head_sha {
             continue;
         }
-        let Some(prev_mb) = git_merge_base(&target.repo_dir, base_branch_ref, &prev_sha) else {
+        let prev_mb_opt = if let Some(prev_base_hint) = prev.base_sha.as_deref() {
+            git_rev_parse_commit(&target.repo_dir, prev_base_hint)
+        } else {
+            git_merge_base(&target.repo_dir, base_branch_ref, &prev_sha)
+        };
+        let Some(prev_mb) = prev_mb_opt else {
             continue;
         };
         if prev_mb == prev_sha {
@@ -2859,7 +2875,11 @@ fn resolve_git_review_target_impl(
             bail!("invalid explicit review scope");
         }
         let head = rv.head_sha.as_deref().ok_or_else(|| anyhow::anyhow!("explicit review head missing"))?;
-        return resolve_exact_git_review_target(ws, base, head);
+        let mut target = resolve_exact_git_review_target(ws, base, head)?;
+        if let Some(conn) = conn_opt {
+            apply_delta_followup(ws, conn, rv, base, &mut target);
+        }
+        return Ok(target);
     }
     let repos = discover_candidate_repos(ws);
     let branch = rv.branch.as_deref().map(str::trim).filter(|s| !s.is_empty());
@@ -11886,7 +11906,7 @@ exit 1
     }
 
     #[test]
-    fn followup_route_applies_to_r2_plus_non_premium_only_and_is_included_in_routes() {
+    fn followup_route_applies_to_r2_plus_all_tiers_and_is_included_in_routes() {
         let tmp = tempfile::tempdir().unwrap();
         let key_path = tmp.path().join("or.key");
         fs::write(&key_path, "sk-or-test-followup-key\n").unwrap();
@@ -11979,24 +11999,171 @@ model = "gpt-6.2-sol"
             }
         };
 
-        // Anthropic: R1 standard -> sonnet-5.5; R2+ fast/standard -> haiku-5.5; premium stays opus-5.5 across all rounds.
+        // Anthropic: R1 standard -> sonnet-5.5, R1 premium -> opus-5.5; R2+ ALL tiers step down to haiku-5.5.
         assert_eq!(pick_model("claude", "standard", 1), ("anthropic/claude-sonnet-5.5".into(), Some("medium".into())));
         assert_eq!(pick_model("claude", "standard", 2), ("anthropic/claude-haiku-5.5".into(), Some("medium".into())));
         assert_eq!(pick_model("claude", "fast", 3), ("anthropic/claude-haiku-5.5".into(), Some("medium".into())));
         assert_eq!(pick_model("claude", "premium", 1), ("anthropic/claude-opus-5.5".into(), Some("medium".into())));
-        assert_eq!(pick_model("claude", "premium", 2), ("anthropic/claude-opus-5.5".into(), Some("medium".into())));
+        assert_eq!(pick_model("claude", "premium", 2), ("anthropic/claude-haiku-5.5".into(), Some("medium".into())));
+        assert_eq!(pick_model("claude", "premium", 5), ("anthropic/claude-haiku-5.5".into(), Some("medium".into())));
 
-        // OpenAI: R1 standard -> gpt-6.2-sol (med); R2+ fast/standard -> gpt-6-luna; premium stays gpt-6.2-sol (high).
+        // OpenAI: R1 standard -> gpt-6.2-sol (med), R1 premium -> gpt-6.2-sol (high); R2+ ALL tiers step down to gpt-6-luna.
         assert_eq!(pick_model("codex", "standard", 1), ("openai/gpt-6.2-sol".into(), Some("medium".into())));
         assert_eq!(pick_model("codex", "standard", 2), ("openai/gpt-6-luna".into(), Some("medium".into())));
         assert_eq!(pick_model("codex", "premium", 1), ("openai/gpt-6.2-sol".into(), Some("high".into())));
-        assert_eq!(pick_model("codex", "premium", 2), ("openai/gpt-6.2-sol".into(), Some("high".into())));
+        assert_eq!(pick_model("codex", "premium", 2), ("openai/gpt-6-luna".into(), Some("medium".into())));
 
         // Google (no followup configured): R1/R2 standard stay gemini-4-hydrogen (low); premium stays gemini-4-neon (med).
         assert_eq!(pick_model("agy", "standard", 1), ("google/gemini-4-hydrogen".into(), Some("low".into())));
         assert_eq!(pick_model("agy", "standard", 2), ("google/gemini-4-hydrogen".into(), Some("low".into())));
         assert_eq!(pick_model("agy", "premium", 1), ("google/gemini-4-neon".into(), Some("medium".into())));
         assert_eq!(pick_model("agy", "premium", 2), ("google/gemini-4-neon".into(), Some("medium".into())));
+    }
+
+    #[test]
+    fn explicit_base_delta_followups_narrow_linear_and_rebased_rounds_without_leaking_backwards() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().to_path_buf();
+        let git = |args: &[&str]| -> String {
+            let out = Command::new("git")
+                .args(args)
+                .current_dir(&root)
+                .env("GIT_AUTHOR_NAME", "Test")
+                .env("GIT_AUTHOR_EMAIL", "test@local")
+                .env("GIT_COMMITTER_NAME", "Test")
+                .env("GIT_COMMITTER_EMAIL", "test@local")
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "git {:?} failed: {}", args, String::from_utf8_lossy(&out.stderr));
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+
+        git(&["init", "-b", "dev"]);
+        fs::write(
+            root.join("peerswarm.toml"),
+            r#"
+[project]
+name = "explicit-delta-test"
+integration_branch = "dev"
+master = "agy"
+
+[ocr]
+enabled = true
+delta_followups = true
+
+[peers.agy]
+cli = "agy"
+vendor = "google"
+model = "gemini"
+
+[peers.claude]
+cli = "claude"
+vendor = "anthropic"
+model = "opus"
+"#,
+        )
+        .unwrap();
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::write(root.join("src/a.rs"), "pub fn a() -> i32 { 1 }\n").unwrap();
+        fs::write(root.join("src/b.rs"), "pub fn b() -> i32 { 2 }\n").unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-m", "root"]);
+        let older_base = git(&["rev-parse", "HEAD"]);
+
+        fs::write(root.join("src/pre.rs"), "pub fn pre() -> i32 { 0 }\n").unwrap();
+        git(&["add", "src/pre.rs"]);
+        git(&["commit", "-m", "base commit"]);
+        let base_sha = git(&["rev-parse", "HEAD"]);
+
+        // R1 on branch with explicit `--base base_sha` touches BOTH a.rs and b.rs
+        git(&["checkout", "-b", "work/agy/explicit-delta"]);
+        fs::write(root.join("src/a.rs"), "pub fn a() -> i32 { 10 }\n").unwrap();
+        fs::write(root.join("src/b.rs"), "pub fn b() -> i32 { 20 }\n").unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-m", "r1 full"]);
+        let sha_r1 = git(&["rev-parse", "HEAD"]);
+
+        // R2 adds a linear fixup commit touching ONLY b.rs
+        fs::write(root.join("src/b.rs"), "pub fn b() -> i32 { 21 }\n").unwrap();
+        git(&["add", "src/b.rs"]);
+        git(&["commit", "-m", "r2 fix b"]);
+        let sha_r2 = git(&["rev-parse", "HEAD"]);
+
+        let ws = Workspace::load_from_root(root.clone()).unwrap();
+        let conn = db::open_workspace_db(&ws).unwrap();
+
+        // Completed R1 with explicit base_sha
+        conn.execute(
+            "INSERT INTO reviews (kind, author_peer, reviewer_peer, requested_tier, branch, head_sha, base_sha, round, status, summary, created_at, updated_at)
+             VALUES ('code', 'agy', 'claude', 'premium', 'work/agy/explicit-delta', ?1, ?2, 1, 'changes_requested', 'Fix src/b.rs', '2026-12-06T00:00:00Z', '2026-12-06T00:01:00Z')",
+            params![sha_r1, base_sha],
+        )
+        .unwrap();
+        let r1_id = conn.last_insert_rowid();
+
+        // Pending R2 with the SAME explicit base_sha -> MUST narrow to linear ancestor delta sha_r1..sha_r2!
+        conn.execute(
+            "INSERT INTO reviews (kind, author_peer, reviewer_peer, requested_tier, branch, head_sha, base_sha, round, status, summary, created_at, updated_at)
+             VALUES ('code', 'agy', 'claude', 'premium', 'work/agy/explicit-delta', ?1, ?2, 2, 'pending', 'Fixed b.rs', '2026-12-06T00:02:00Z', '2026-12-06T00:02:00Z')",
+            params![sha_r2, base_sha],
+        )
+        .unwrap();
+        let r2 = review::get_review(&conn, conn.last_insert_rowid()).unwrap();
+        let t2 = resolve_git_review_target_with_conn(&ws, &conn, &r2).unwrap();
+        assert_eq!(t2.delta_mode.as_deref(), Some("ancestor"));
+        assert_eq!(t2.delta_from_review_id, Some(r1_id));
+        assert_eq!(t2.base_ref.as_deref(), Some(sha_r1.as_str()));
+        assert_eq!(t2.head_ref, sha_r2);
+        assert_eq!(git_diff_files(&t2.repo_dir, t2.base_ref.as_deref().unwrap(), &t2.head_ref), vec!["src/b.rs"]);
+
+        let parsed = parse_and_validate_ocr_output(&OcrJsonOutput {
+            status: "success".into(),
+            summary: Some(OcrJsonSummary { files_reviewed: 1, ..Default::default() }),
+            ..Default::default()
+        })
+        .unwrap();
+        let report = format_ocr_markdown_report(&r2, "anthropic/claude-haiku-5.5", Some("medium"), "low", Some(&t2), &parsed);
+        assert!(report.contains(&format!("**Diff Scope:** delta `{}..{}` (commits since Review #{r1_id})", short_sha(&sha_r1), short_sha(&sha_r2))));
+
+        // Expanding --base backwards to `older_base` (which includes unreviewed src/pre.rs) must NOT
+        // narrow via Pass 1 ancestor delta and skip src/pre.rs!
+        conn.execute(
+            "INSERT INTO reviews (kind, author_peer, reviewer_peer, requested_tier, branch, head_sha, base_sha, round, status, summary, created_at, updated_at)
+             VALUES ('code', 'agy', 'claude', 'premium', 'work/agy/explicit-delta', ?1, ?2, 3, 'pending', 'Expanded base', '2026-12-06T00:03:00Z', '2026-12-06T00:03:00Z')",
+            params![sha_r2, older_base],
+        )
+        .unwrap();
+        let r_back = review::get_review(&conn, conn.last_insert_rowid()).unwrap();
+        let t_back = resolve_git_review_target_with_conn(&ws, &conn, &r_back).unwrap();
+        assert_ne!(t_back.delta_mode.as_deref(), Some("ancestor"));
+        assert_eq!(t_back.base_ref.as_deref(), Some(older_base.as_str()));
+        assert!(!t_back.extra_excludes.contains(&"src/pre.rs".to_string()));
+
+        // Rebased explicit --base onto a newer dev commit (unrelated file src/c.rs): unchanged src/a.rs
+        // is excluded via rebase-exclude while flagged/edited src/b.rs stays in scope!
+        git(&["checkout", "dev"]);
+        fs::write(root.join("src/c.rs"), "pub fn c() -> i32 { 3 }\n").unwrap();
+        git(&["add", "src/c.rs"]);
+        git(&["commit", "-m", "advance dev"]);
+        let new_base = git(&["rev-parse", "HEAD"]);
+        git(&["checkout", "-B", "work/agy/explicit-delta", &new_base]);
+        fs::write(root.join("src/a.rs"), "pub fn a() -> i32 { 10 }\n").unwrap();
+        fs::write(root.join("src/b.rs"), "pub fn b() -> i32 { 22 }\n").unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-m", "rebased r3"]);
+        let sha_r3 = git(&["rev-parse", "HEAD"]);
+
+        conn.execute(
+            "INSERT INTO reviews (kind, author_peer, reviewer_peer, requested_tier, branch, head_sha, base_sha, round, status, summary, created_at, updated_at)
+             VALUES ('code', 'agy', 'claude', 'premium', 'work/agy/explicit-delta', ?1, ?2, 4, 'pending', 'Rebased fix', '2026-12-06T00:04:00Z', '2026-12-06T00:04:00Z')",
+            params![sha_r3, new_base],
+        )
+        .unwrap();
+        let r3 = review::get_review(&conn, conn.last_insert_rowid()).unwrap();
+        let t3 = resolve_git_review_target_with_conn(&ws, &conn, &r3).unwrap();
+        assert_eq!(t3.delta_mode.as_deref(), Some("rebase-exclude"));
+        assert_eq!(t3.delta_from_review_id, Some(r1_id));
+        assert_eq!(t3.extra_excludes, vec!["src/a.rs"]);
     }
 
     #[test]
