@@ -30519,8 +30519,8 @@ idle_alert_cooldown_mins = 30
     );
     assert_eq!(plan.blocked_items.len(), 1);
     assert_eq!(plan.blocked_items[0].id, it_blocked.id);
-    assert!(plan.body.contains("Confirmed in usage.rs"));
-    assert!(plan.body.contains("Blocked on: v24 DB schema freeze."));
+    // Since 5f7daa5 the poke lists items one line each, without their comments.
+    assert!(!plan.body.contains("Confirmed in usage.rs") && !plan.body.contains("Blocked on: v24 DB schema freeze."), "{}", plan.body);
 
     // Verify persistence timer + dispatch + unread dedupe + settle cooldown:
     // First call seeds `pacing_surplus_since` and does NOT fire immediately.
