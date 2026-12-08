@@ -527,6 +527,8 @@ struct LiveContext {
     pins: Result<Vec<PathBuf>, String>,
     /// Changed within this long: in use (see `recent_window`).
     recent: Duration,
+    /// What the placement-inputs publications use (#471), or why they could not be read.
+    publications: Result<PublicationRefs, String>,
 }
 
 impl LiveContext {
@@ -539,6 +541,7 @@ impl LiveContext {
             pr_heads: (want_prs && ws.config.github.enabled).then(|| open_pr_heads(ws, &probes.gh)),
             pins: load_pins(&ws.caches_dir),
             recent: RECENT_MAX,
+            publications: load_publication_refs(&ws.caches_dir),
         })
     }
 
@@ -568,6 +571,12 @@ impl LiveContext {
                 (0, 0)
             }
         };
+        if canon.starts_with(&self.broad_roots[2]) {
+            match &self.publications {
+                Ok(refs) => reasons.extend(refs.reasons(&canon)),
+                Err(e) => reasons.push(format!("placement-inputs publications could not be read (fail closed): {e}")),
+            }
+        }
         let (mut branch, mut task, mut notes) = (None, None, Vec::new());
         if kind == "worktrees" {
             if let Some(gitdir) = orphan_worktree_gitdir(&canon) {
@@ -625,6 +634,123 @@ impl LiveContext {
         }
         Candidate { kind: kind.into(), path: ps, bytes, age, owner, branch, live: !reasons.is_empty(), live_reasons: reasons, notes }
     }
+}
+
+/// The placement-input stores under `caches/builds` (cuteafd's `scripts/dev/prune-placement-inputs`).
+const PUBLICATION_STORES: [&str; 2] = ["placement-inputs", "v4-placement-inputs"];
+/// A JSON file in a cache folder is hashed against the publications' records only this deep and this small.
+const RECORDED_FILE_DEPTH: usize = 4;
+const RECORDED_FILE_MAX_BYTES: u64 = 64 << 20;
+
+/// What the placement-inputs publications depend on (#471). A publication is a directory in a store
+/// holding `INPUTS.json`. It names files by absolute path (export homes and other folders under the
+/// cache root) and the PMUL packet by content: `pmul_aot_inputs` holds the sha256 of
+/// `<packet>/roles/sm120/manifest.json`, `.../sm121/manifest.json` and the worker's `PROGRAMS.json`.
+/// A cache folder that holds such a path or such a file is in use.
+#[derive(Debug, Default)]
+struct PublicationRefs {
+    /// Absolute path under the cache root -> the publication naming it.
+    paths: Vec<(PathBuf, String)>,
+    /// sha256 -> what records it.
+    shas: std::collections::HashMap<String, String>,
+}
+
+impl PublicationRefs {
+    fn reasons(&self, canon: &Path) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        let mut add = |r: String| if !out.contains(&r) { out.push(r) };
+        for (p, by) in &self.paths {
+            if p.starts_with(canon) {
+                add(format!("used by placement-inputs publication {by} (it names {})", p.display()));
+            }
+        }
+        if !self.shas.is_empty() {
+            match recorded_files(canon, &self.shas) {
+                Ok(hits) => hits.into_iter().for_each(|(file, by)| add(format!("holds {}, which placement-inputs publication {by} records by sha256", file.display()))),
+                Err(e) => add(format!("could not check it against the placement-inputs publications (fail closed): {e}")),
+            }
+        }
+        out
+    }
+}
+
+/// Reads every publication in the stores under `caches/builds`. A store that is missing has none; a
+/// store, publication or `INPUTS.json` that cannot be read is an error, so cleanup keeps cache folders.
+fn load_publication_refs(caches: &Path) -> Result<PublicationRefs, String> {
+    let caches = caches.canonicalize().unwrap_or_else(|_| caches.to_path_buf());
+    let mut refs = PublicationRefs::default();
+    for store in PUBLICATION_STORES {
+        let dir = caches.join("builds").join(store);
+        let current = std::fs::read_link(dir.join("current")).ok().and_then(|t| t.file_name().map(|n| n.to_string_lossy().into_owned()));
+        let entries = match std::fs::read_dir(&dir) {
+            Ok(e) => e,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(format!("{}: {e}", dir.display())),
+        };
+        for entry in entries {
+            let entry = entry.map_err(|e| format!("{}: {e}", dir.display()))?;
+            if !entry.file_type().map_err(|e| format!("{}: {e}", entry.path().display()))?.is_dir() {
+                continue;
+            }
+            let inputs = entry.path().join("INPUTS.json");
+            let raw = match std::fs::read(&inputs) {
+                Ok(raw) => raw,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(format!("{}: {e}", inputs.display())),
+            };
+            let v: serde_json::Value = serde_json::from_slice(&raw).map_err(|e| format!("{}: {e}", inputs.display()))?;
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let by = format!("{store}/{name}{}", if current.as_deref() == Some(name.as_str()) { " (current)" } else { "" });
+            if let Some(m) = v["pmul_aot_inputs"].as_object() {
+                for (key, sha) in m {
+                    let Some(sha) = sha.as_str().filter(|h| h.len() == 64 && h.chars().all(|c| c.is_ascii_hexdigit())) else {
+                        return Err(format!("{}: pmul_aot_inputs.{key} is not a sha256", inputs.display()));
+                    };
+                    refs.shas.entry(sha.to_ascii_lowercase()).or_insert_with(|| format!("{by} (pmul_aot_inputs.{key})"));
+                }
+            }
+            let mut stack = vec![&v];
+            while let Some(x) = stack.pop() {
+                match x {
+                    serde_json::Value::String(t) => {
+                        let p = Path::new(t);
+                        if p.is_absolute() && p.starts_with(&caches) && !refs.paths.iter().any(|(q, _)| q == p) {
+                            refs.paths.push((p.to_path_buf(), by.clone()));
+                        }
+                    }
+                    serde_json::Value::Array(a) => stack.extend(a),
+                    serde_json::Value::Object(o) => stack.extend(o.values()),
+                    _ => {}
+                }
+            }
+        }
+    }
+    Ok(refs)
+}
+
+/// The JSON files under `root` (at most `RECORDED_FILE_DEPTH` deep, symlinks not followed) whose
+/// sha256 is one the publications record, with the record.
+fn recorded_files(root: &Path, shas: &std::collections::HashMap<String, String>) -> std::io::Result<Vec<(PathBuf, String)>> {
+    use sha2::{Digest, Sha256};
+    let mut hits = Vec::new();
+    let mut stack = vec![(root.to_path_buf(), 0usize)];
+    while let Some((dir, depth)) = stack.pop() {
+        for entry in std::fs::read_dir(&dir)? {
+            let entry = entry?;
+            let kind = entry.file_type()?;
+            let path = entry.path();
+            if kind.is_dir() && depth + 1 < RECORDED_FILE_DEPTH {
+                stack.push((path, depth + 1));
+            } else if kind.is_file() && path.extension().is_some_and(|e| e == "json") && entry.metadata()?.len() <= RECORDED_FILE_MAX_BYTES {
+                let sha = format!("{:x}", Sha256::digest(std::fs::read(&path)?));
+                if let Some(by) = shas.get(&sha) {
+                    hits.push((path, by.clone()));
+                }
+            }
+        }
+    }
+    hits.sort();
+    Ok(hits)
 }
 
 /// Live processes with their cwd, root, exe or an open file under each candidate (one `/proc` pass).
@@ -2059,6 +2185,88 @@ mod tests {
         std::fs::set_permissions(&outside, std::fs::Permissions::from_mode(0o700)).unwrap();
         let row = &audit(&conn, None, 1).unwrap()[0];
         assert_eq!((row["kind"].as_str(), row["result"].as_str()), (Some("task-caches"), Some("removed")));
+    }
+
+    /// #471: TJ's 3-hour cleanup removed caches/builds/pmul399-45b88890, the PMUL packet the current
+    /// placement-inputs publication records by sha256. Cache folders a publication (either store,
+    /// current or not) names by path or records by content are in use; unreadable publications keep
+    /// every cache folder.
+    #[test]
+    fn test_item471_cache_folders_used_by_placement_inputs_publications_are_kept() {
+        use sha2::{Digest, Sha256};
+        let _serial = one_at_a_time();
+        let (_t, ws, conn) = scratch_ws(false);
+        std::fs::create_dir_all(ws.caches_dir.join("builds")).unwrap();
+        let caches = ws.caches_dir.canonicalize().unwrap();
+        let builds = caches.join("builds");
+        let write = |p: &Path, body: &str| {
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, body).unwrap();
+        };
+        let sha = |p: &Path| format!("{:x}", Sha256::digest(std::fs::read(p).unwrap()));
+        // Packets: one referenced through placement-inputs (manifest), one through v4 (worker PROGRAMS.json),
+        // one only by path (an export home), one unrelated, and one whose matching file is too deep to count.
+        let pmul = builds.join("pmul399-45b88890");
+        write(&pmul.join("roles/sm120/manifest.json"), r#"{"sm":120}"#);
+        write(&pmul.join("roles/sm121/manifest.json"), r#"{"sm":121}"#);
+        let worker = builds.join("pmul-worker");
+        write(&worker.join("kit121/output/PROGRAMS.json"), r#"{"programs":[]}"#);
+        let home = builds.join("agy-export-home");
+        write(&home.join("roce/x"), "x");
+        let stale = builds.join("stale-build");
+        write(&stale.join("roles/sm120/manifest.json"), r#"{"sm":"other"}"#);
+        let deep = builds.join("deep-copy");
+        write(&deep.join("a/b/c/d/manifest.json"), r#"{"sm":120}"#);
+        let current = builds.join("placement-inputs/cand-agy-step5319-5afeb1d57a4a");
+        write(&current.join("INPUTS.json"), &serde_json::json!({
+            "pmul_aot_inputs": { "sm120": sha(&pmul.join("roles/sm120/manifest.json")), "sm121": sha(&pmul.join("roles/sm121/manifest.json")) },
+            "exports": [{ "stage0_inputs": { "identity": { "environment": [["HOME", home.join("roce").display().to_string()]] } } }],
+        }).to_string());
+        std::os::unix::fs::symlink("cand-agy-step5319-5afeb1d57a4a", builds.join("placement-inputs/current")).unwrap();
+        write(&builds.join("v4-placement-inputs/cand-old/INPUTS.json"), &serde_json::json!({ "pmul_aot_inputs": { "worker_union": sha(&worker.join("kit121/output/PROGRAMS.json")).to_uppercase() } }).to_string());
+        write(&builds.join("placement-inputs/staging-x/notes.txt"), "not a publication");
+        for dir in [&pmul, &worker, &home, &stale, &deep] {
+            let mut all: Vec<PathBuf> = vec![dir.to_path_buf()];
+            let mut i = 0;
+            while i < all.len() {
+                if all[i].is_dir() {
+                    all.extend(std::fs::read_dir(&all[i]).unwrap().map(|e| e.unwrap().path()));
+                }
+                i += 1;
+            }
+            for p in all.iter().rev() {
+                age(p, 10);
+            }
+        }
+
+        let why = |p: &Path| LiveContext::load(&ws, &conn, &quiet(), false).unwrap().candidate(&ws, &conn, "builds", p, None).live_reasons;
+        let pmul_why = why(&pmul);
+        assert!(pmul_why.iter().any(|r| r.contains("roles/sm120/manifest.json") && r.contains("placement-inputs/cand-agy-step5319-5afeb1d57a4a (current) (pmul_aot_inputs.sm120)")), "{pmul_why:?}");
+        assert!(pmul_why.iter().any(|r| r.contains("pmul_aot_inputs.sm121")), "{pmul_why:?}");
+        assert!(why(&worker).iter().any(|r| r.contains("kit121/output/PROGRAMS.json") && r.contains("v4-placement-inputs/cand-old (pmul_aot_inputs.worker_union)")), "{:?}", why(&worker));
+        assert!(why(&home).iter().any(|r| r.contains("used by placement-inputs publication placement-inputs/cand-agy-step5319-5afeb1d57a4a (current)")), "{:?}", why(&home));
+        assert!(why(&stale).is_empty() && why(&deep).is_empty(), "{:?} {:?}", why(&stale), why(&deep));
+
+        let actor = Actor::new(&ws, "operator-ui", None).unwrap();
+        let rep = apply(&ws, &conn, "h", &["builds"], 3, &actor, &quiet()).unwrap();
+        let mut removed: Vec<String> = rep.removed.iter().map(|r| r.path.clone()).collect();
+        removed.sort();
+        assert_eq!(removed, vec![deep.display().to_string(), stale.display().to_string()], "failed: {:?}", rep.failed);
+        assert!(pmul.is_dir() && worker.is_dir() && home.is_dir());
+
+        // A publication that cannot be read: every cache folder is kept, and nothing is removed.
+        write(&stale.join("f"), "x");
+        age(&stale.join("f"), 10);
+        age(&stale, 10);
+        for (bad, why_bad) in [("{ not json", "not JSON"), (r#"{"pmul_aot_inputs":{"sm120":"abc"}}"#, "not a sha256")] {
+            write(&builds.join("v4-placement-inputs/cand-broken/INPUTS.json"), bad);
+            let r = why(&stale);
+            assert!(r.iter().any(|x| x.starts_with("placement-inputs publications could not be read (fail closed)") && x.contains("cand-broken")), "{why_bad}: {r:?}");
+            let rep = apply(&ws, &conn, "h", &["builds"], 3, &actor, &quiet()).unwrap();
+            assert!(rep.removed.is_empty() && stale.is_dir(), "{why_bad}");
+        }
+        // Paths outside the cache root are not affected by it.
+        assert!(why(&ws.work_dir).iter().all(|r| !r.contains("placement-inputs")));
     }
 
     /// Container mounts: a mount of the repo, state or cache root (or above them) is broad context and
