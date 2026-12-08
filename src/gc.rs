@@ -720,7 +720,7 @@ fn load_publication_refs(caches: &Path) -> Result<PublicationRefs, String> {
                         // As written (it may no longer exist) and resolved (through any symlink, such as
                         // caches/builds/<alias> -> <packet>): either one inside the cache root counts.
                         let p = Path::new(t);
-                        for q in [Some(p.to_path_buf()), p.canonicalize().ok()].into_iter().flatten() {
+                        for q in [Some(p.to_path_buf()), resolve_existing_prefix(p)].into_iter().flatten() {
                             if q.starts_with(&caches) && !refs.paths.iter().any(|(r, _)| *r == q) {
                                 refs.paths.push((q, by.clone()));
                             }
@@ -734,6 +734,21 @@ fn load_publication_refs(caches: &Path) -> Result<PublicationRefs, String> {
         }
     }
     Ok(refs)
+}
+
+/// `p` with its longest existing prefix resolved through symlinks and the rest appended unchanged, so
+/// `<alias>/missing-file` (alias a symlink to a packet) still points into the packet. `None` when no
+/// prefix resolves.
+fn resolve_existing_prefix(p: &Path) -> Option<PathBuf> {
+    let mut base = p;
+    let mut rest = Vec::new();
+    loop {
+        if let Ok(real) = base.canonicalize() {
+            return Some(rest.iter().rev().fold(real, |acc: PathBuf, part| acc.join(part)));
+        }
+        rest.push(base.file_name()?.to_os_string());
+        base = base.parent()?;
+    }
 }
 
 /// The JSON files under `root` (at most `RECORDED_FILE_DEPTH` deep, symlinks not followed) whose
@@ -2236,8 +2251,13 @@ mod tests {
         }).to_string());
         std::os::unix::fs::symlink("cand-agy-step5319-5afeb1d57a4a", builds.join("placement-inputs/current")).unwrap();
         write(&builds.join("v4-placement-inputs/cand-old/INPUTS.json"), &serde_json::json!({ "pmul_aot_inputs": { "worker_union": sha(&worker.join("kit121/output/PROGRAMS.json")).to_uppercase() } }).to_string());
+        // A file that no longer exists, named through a symlink to another packet, still keeps that packet.
+        let aliased2 = builds.join("aliased-packet-2");
+        write(&aliased2.join("kit/f"), "x");
+        std::os::unix::fs::symlink("aliased-packet-2", builds.join("alias2")).unwrap();
+        write(&builds.join("v4-placement-inputs/cand-gone/INPUTS.json"), &serde_json::json!({ "env": [builds.join("alias2/kit/gone/missing.o").display().to_string()] }).to_string());
         write(&builds.join("placement-inputs/staging-x/notes.txt"), "not a publication");
-        for dir in [&pmul, &worker, &home, &stale, &deep, &aliased] {
+        for dir in [&pmul, &worker, &home, &stale, &deep, &aliased, &aliased2] {
             let mut all: Vec<PathBuf> = vec![dir.to_path_buf()];
             let mut i = 0;
             while i < all.len() {
@@ -2258,6 +2278,9 @@ mod tests {
         assert!(why(&worker).iter().any(|r| r.contains("kit121/output/PROGRAMS.json") && r.contains("v4-placement-inputs/cand-old (pmul_aot_inputs.worker_union)")), "{:?}", why(&worker));
         assert!(why(&home).iter().any(|r| r.contains("used by placement-inputs publication placement-inputs/cand-agy-step5319-5afeb1d57a4a (current)")), "{:?}", why(&home));
         assert!(why(&aliased).iter().any(|r| r.contains("used by placement-inputs publication") && r.contains("aliased-packet/kit/f")), "{:?}", why(&aliased));
+        assert!(why(&aliased2).iter().any(|r| r.contains("v4-placement-inputs/cand-gone") && r.contains("aliased-packet-2/kit/gone/missing.o")), "{:?}", why(&aliased2));
+        assert_eq!(resolve_existing_prefix(&builds.join("alias2/kit/gone/missing.o")), Some(aliased2.join("kit/gone/missing.o")));
+        assert_eq!(resolve_existing_prefix(Path::new("relative")), None);
         assert!(why(&stale).is_empty() && why(&deep).is_empty(), "{:?} {:?}", why(&stale), why(&deep));
 
         let actor = Actor::new(&ws, "operator-ui", None).unwrap();
@@ -2265,7 +2288,7 @@ mod tests {
         let mut removed: Vec<String> = rep.removed.iter().map(|r| r.path.clone()).collect();
         removed.sort();
         assert_eq!(removed, vec![deep.display().to_string(), stale.display().to_string()], "failed: {:?}", rep.failed);
-        assert!(pmul.is_dir() && worker.is_dir() && home.is_dir() && aliased.is_dir());
+        assert!(pmul.is_dir() && worker.is_dir() && home.is_dir() && aliased.is_dir() && aliased2.is_dir());
 
         // A publication that cannot be read: every cache folder is kept, and nothing is removed.
         write(&stale.join("f"), "x");
