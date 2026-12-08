@@ -568,14 +568,19 @@ impl LiveContext {
                 (0, 0)
             }
         };
-        let (mut branch, mut task) = (None, None);
+        let (mut branch, mut task, mut notes) = (None, None, Vec::new());
         if kind == "worktrees" {
-            match crate::state::owning_repo_for_worktree(&canon) {
-                None => reasons.push("not a git worktree (no owning repository)".into()),
-                Some(owner_repo) => {
-                    branch = git_out(&canon, &["symbolic-ref", "--quiet", "--short", "HEAD"]);
-                    if let Err(e) = crate::state::verify_submodules(&canon, &owner_repo) {
-                        reasons.push(format!("{e:#}"));
+            if let Some(gitdir) = orphan_worktree_gitdir(&canon) {
+                // Its git metadata is gone, so git can neither archive nor remove it; the other checks still apply.
+                notes.push(format!("orphan worktree: its git metadata {} is gone, so it is removed as a plain folder (nothing to archive through git)", gitdir.display()));
+            } else {
+                match crate::state::owning_repo_for_worktree(&canon) {
+                    None => reasons.push("not a git worktree (no owning repository)".into()),
+                    Some(owner_repo) => {
+                        branch = git_out(&canon, &["symbolic-ref", "--quiet", "--short", "HEAD"]);
+                        if let Err(e) = crate::state::verify_submodules(&canon, &owner_repo) {
+                            reasons.push(format!("{e:#}"));
+                        }
                     }
                 }
             }
@@ -618,7 +623,7 @@ impl LiveContext {
             (Some(_), Some(Err(e))) => reasons.push(format!("open-PR check failed (fail closed): {e}")),
             _ => {}
         }
-        Candidate { kind: kind.into(), path: ps, bytes, age, owner, branch, live: !reasons.is_empty(), live_reasons: reasons, notes: Vec::new() }
+        Candidate { kind: kind.into(), path: ps, bytes, age, owner, branch, live: !reasons.is_empty(), live_reasons: reasons, notes }
     }
 }
 
@@ -1160,6 +1165,58 @@ pub fn remove_worktree(ws: &Workspace, conn: &Connection, target: &str, force: b
     Ok(c.path)
 }
 
+/// `Some(gitdir)` when `wt/.git` is a file naming a git directory that no longer exists: an orphan
+/// worktree whose metadata was pruned. A `.git` folder, a missing `.git` or a gitdir that exists is not.
+pub(crate) fn orphan_worktree_gitdir(wt: &Path) -> Option<PathBuf> {
+    let dotgit = wt.join(".git");
+    if !std::fs::symlink_metadata(&dotgit).ok()?.is_file() {
+        return None;
+    }
+    let text = std::fs::read_to_string(&dotgit).ok()?;
+    let raw = text.lines().next()?.strip_prefix("gitdir:")?.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let gitdir = if Path::new(raw).is_absolute() { PathBuf::from(raw) } else { wt.join(raw) };
+    match std::fs::symlink_metadata(&gitdir) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(gitdir),
+        _ => None,
+    }
+}
+
+/// The git directory of the repository a linked worktree belongs to (`git rev-parse --git-common-dir`).
+fn worktree_common_dir(wt: &Path) -> Option<PathBuf> {
+    let out = Command::new("git").env("GIT_OPTIONAL_LOCKS", "0").arg("-C").arg(wt)
+        .args(["rev-parse", "--path-format=absolute", "--git-common-dir"]).output().ok()?;
+    let raw = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    (out.status.success() && !raw.is_empty()).then(|| PathBuf::from(raw))
+}
+
+/// Gives the owner read, write and search on every directory inside `root` (and `root` itself), so a
+/// tree with a read-only folder in it (a test's `0500` fixture) can be removed. Symlinks are never
+/// followed: only real directories under `root` change.
+fn make_removable(root: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let meta = std::fs::symlink_metadata(root)?;
+    if !meta.is_dir() {
+        return Ok(());
+    }
+    let mode = meta.permissions().mode();
+    if mode & 0o700 != 0o700 {
+        std::fs::set_permissions(root, std::fs::Permissions::from_mode(mode | 0o700))?;
+        if !std::fs::symlink_metadata(root)?.is_dir() {
+            return Err(std::io::Error::other(format!("{} changed while it was being made removable", root.display())));
+        }
+    }
+    for entry in std::fs::read_dir(root)? {
+        let entry = entry?;
+        if entry.file_type()?.is_dir() {
+            make_removable(&entry.path())?;
+        }
+    }
+    Ok(())
+}
+
 /// Archive the worktree's unpushed commits (bundle) and uncommitted changes incl. untracked
 /// files (patch) under `work/data/gc-archive/`. Ignored files (build output) are not kept.
 fn archive_unpushed(ws: &Workspace, wt: &Path, owner: &str) -> Result<Vec<String>> {
@@ -1235,7 +1292,8 @@ fn remove_candidate(ws: &Workspace, conn: &Connection, host: &str, c: &Candidate
             bail!("refusing removal: {} is no longer the same real directory", c.path);
         }
     }
-    let archive = if c.kind == "worktrees" { archive_unpushed(ws, &path, c.owner.as_deref().unwrap_or("worktree"))? } else { Vec::new() };
+    let orphan = if c.kind == "worktrees" { orphan_worktree_gitdir(&path) } else { None };
+    let archive = if c.kind == "worktrees" && orphan.is_none() { archive_unpushed(ws, &path, c.owner.as_deref().unwrap_or("worktree"))? } else { Vec::new() };
     let mut details = provenance(host, actor);
     details["kind"] = c.kind.clone().into();
     details["path"] = c.path.clone().into();
@@ -1249,6 +1307,10 @@ fn remove_candidate(ws: &Workspace, conn: &Connection, host: &str, c: &Candidate
     details["forced"] = forced.into();
     details["overridden_reasons"] = if forced { c.live_reasons.clone().into() } else { serde_json::json!([]) };
     details["archive"] = archive.clone().into();
+    if let Some(gitdir) = &orphan {
+        details["orphan"] = true.into();
+        details["orphan_gitdir"] = gitdir.display().to_string().into();
+    }
     details["result"] = "pending".into();
     log_event(conn, "gc.remove", &actor.name, &format!("Removing {} {}", c.kind, c.path), Some(&details))?;
     let id = conn.last_insert_rowid();
@@ -1262,13 +1324,25 @@ fn remove_candidate(ws: &Workspace, conn: &Connection, host: &str, c: &Candidate
     let mut kache_gc: Option<(u64, Vec<String>)> = None;
     let res: Result<String> = match c.kind.as_str() {
         "worktrees" => (|| {
-            let owner_repo = crate::state::owning_repo_for_worktree(&path).ok_or_else(|| anyhow::anyhow!("no owning repository"))?;
-            let o = Command::new("git").arg("-C").arg(&owner_repo).args(["worktree", "remove", "--force", "--force"]).arg(&path).output()?;
-            if !o.status.success() {
-                bail!("git worktree remove failed: {}", String::from_utf8_lossy(&o.stderr).trim());
-            }
+            make_removable(&path)?;
+            let result = match &orphan {
+                Some(gitdir) => {
+                    std::fs::remove_dir_all(&path)?;
+                    format!("removed (orphan: its git metadata {} was gone)", gitdir.display())
+                }
+                None => {
+                    // The repository that owns this worktree, from the worktree's own .git file: the main
+                    // checkout, a submodule (`.git/modules/<name>`) or another clone alike.
+                    let common = worktree_common_dir(&path).ok_or_else(|| anyhow::anyhow!("no owning repository"))?;
+                    let o = Command::new("git").arg("--git-dir").arg(&common).args(["worktree", "remove", "--force", "--force"]).arg(&path).output()?;
+                    if !o.status.success() {
+                        bail!("git worktree remove failed (repository {}): {}", common.display(), String::from_utf8_lossy(&o.stderr).trim());
+                    }
+                    "removed".to_string()
+                }
+            };
             conn.execute("DELETE FROM worktrees WHERE path IN (SELECT value FROM json_each(?1))", params![serde_json::json!(db_paths).to_string()])?;
-            Ok("removed".to_string())
+            Ok(result)
         })(),
         "kache" => (|| {
             let bin = ws.caches_dir.join("tools").join(std::env::consts::ARCH).join("kache");
@@ -1295,7 +1369,7 @@ fn remove_candidate(ws: &Workspace, conn: &Connection, host: &str, c: &Candidate
             kache_gc = Some((reclaimed, notes));
             Ok(summary)
         })(),
-        _ => std::fs::remove_dir_all(&path).map(|_| "removed".to_string()).map_err(Into::into),
+        _ => make_removable(&path).and_then(|_| std::fs::remove_dir_all(&path)).map(|_| "removed".to_string()).map_err(Into::into),
     };
     details["result"] = match &res { Ok(r) => r.clone(), Err(e) => format!("failed: {e:#}") }.into();
     if let Some((reclaimed, _)) = &kache_gc {
@@ -1678,6 +1752,14 @@ mod tests {
         }
         assert!(a1.iter().all(|f| !a2.contains(f)));
     }
+    /// Sets a symlink's own times, not its target's.
+    fn age_link(path: &Path, days: u64) {
+        use std::os::unix::ffi::OsStrExt;
+        let t = (SystemTime::now() - Duration::from_secs(days * 86400)).duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as libc::time_t;
+        let ts = [libc::timespec { tv_sec: t, tv_nsec: 0 }, libc::timespec { tv_sec: t, tv_nsec: 0 }];
+        let c = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+        assert_eq!(unsafe { libc::utimensat(libc::AT_FDCWD, c.as_ptr(), ts.as_ptr(), libc::AT_SYMLINK_NOFOLLOW) }, 0);
+    }
     fn age(path: &Path, days: u64) {
         age_h(path, days * 24)
     }
@@ -1862,6 +1944,121 @@ mod tests {
         // A preview for 3 h is never applied as 12 h, or the other way round.
         let err = apply_from_plan(&ws, &conn, "h", &["tmp"], 12, &actor, &quiet(), &plan_file).unwrap_err();
         assert!(format!("{err:#}").contains("3 h, not for host h, kinds tmp and 12 h"), "{err:#}");
+    }
+
+    /// #466 (TJ, audit rows 49420-49445): worktrees of a submodule's repository (`.git/modules/<name>`)
+    /// failed with "is not a working tree" because git ran in the parent repository. Removal now runs
+    /// git in the worktree's own repository; a worktree whose git metadata is gone is removed as a
+    /// plain folder and audited as an orphan; a worktree of the main repository still works.
+    #[test]
+    fn test_item466_submodule_and_orphan_worktrees_are_removed_from_their_own_repository() {
+        let _serial = one_at_a_time();
+        let (t, ws, conn) = scratch_ws(false);
+        let git_ok = |dir: &Path, args: &[&str]| {
+            let o = Command::new("git").arg("-C").arg(dir).args(["-c", "user.name=t", "-c", "user.email=t@t", "-c", "protocol.file.allow=always"]).args(args).output().unwrap();
+            assert!(o.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&o.stderr));
+            String::from_utf8_lossy(&o.stdout).into_owned()
+        };
+        // The parent repository with a submodule, as cuteafd has peerswarm.
+        let sub_src = t.path().join("sub-src");
+        std::fs::create_dir_all(&sub_src).unwrap();
+        git_ok(&sub_src, &["init", "-q", "-b", "main"]);
+        git_ok(&sub_src, &["commit", "-q", "--allow-empty", "-m", "s"]);
+        git(&ws.repo_root, &["init", "-q", "-b", "dev"]);
+        git_ok(&ws.repo_root, &["submodule", "add", "-q", &sub_src.display().to_string(), "sub"]);
+        git_ok(&ws.repo_root, &["commit", "-q", "-m", "add sub"]);
+        let actor = Actor::new(&ws, "agy", Some("ui-466w".into())).unwrap();
+        let tasks = ws.peers_dir.join("agy/tasks");
+        std::fs::create_dir_all(&tasks).unwrap();
+        let add = |repo: &Path, name: &str| {
+            let wt = tasks.join(name);
+            git_ok(repo, &["worktree", "add", "-q", "-b", &format!("work/agy/{name}"), &wt.display().to_string()]);
+            std::fs::write(wt.join("note.txt"), "x").unwrap();
+            git_ok(&wt, &["add", "note.txt"]);
+            git_ok(&wt, &["commit", "-q", "-m", name]);
+            wt
+        };
+        let sub_wt = add(&ws.repo_root.join("sub"), "sub-task");
+        assert!(std::fs::read_to_string(sub_wt.join(".git")).unwrap().contains("/.git/modules/sub/worktrees/"));
+        let main_wt = add(&ws.repo_root, "main-task");
+        let orphan_wt = add(&ws.repo_root, "orphan-task");
+        let meta = PathBuf::from(std::fs::read_to_string(orphan_wt.join(".git")).unwrap().trim().strip_prefix("gitdir: ").unwrap());
+        std::fs::remove_dir_all(&meta).unwrap();
+        // A folder with a .git folder of its own is not an orphan: git still decides, and does not remove it.
+        let clone = tasks.join("a-clone");
+        std::fs::create_dir_all(clone.join(".git")).unwrap();
+        assert!(orphan_worktree_gitdir(&clone).is_none() && orphan_worktree_gitdir(&sub_wt).is_none());
+
+        let ctx = LiveContext::load(&ws, &conn, &quiet(), true).unwrap();
+        let orphan_c = ctx.candidate(&ws, &conn, "worktrees", &orphan_wt, None);
+        assert!(!orphan_c.live_reasons.iter().any(|r| r.contains("not a git worktree")) && orphan_c.notes.iter().any(|n| n.starts_with("orphan worktree")), "{orphan_c:?}");
+
+        for wt in [&sub_wt, &main_wt, &orphan_wt] {
+            remove_worktree(&ws, &conn, &wt.display().to_string(), false, &actor, &quiet()).unwrap();
+            assert!(!wt.exists(), "{}", wt.display());
+        }
+        assert!(clone.is_dir());
+        assert!(remove_worktree(&ws, &conn, &clone.display().to_string(), false, &actor, &quiet()).is_err());
+        // git no longer lists them, in the submodule's repository or the main one.
+        assert!(!git_ok(&ws.repo_root.join("sub"), &["worktree", "list", "--porcelain"]).contains("sub-task"));
+        assert!(!git_ok(&ws.repo_root, &["worktree", "list", "--porcelain"]).contains("main-task"));
+        // Audit: each removal, the orphan marked as one; work in the others was archived first.
+        let rows = audit(&conn, None, 10).unwrap();
+        let row = |name: &str| rows.iter().find(|r| r["path"].as_str().is_some_and(|p| p.ends_with(name))).cloned().unwrap();
+        for name in ["sub-task", "main-task"] {
+            assert_eq!((row(name)["result"].as_str(), row(name)["orphan"].as_bool()), (Some("removed"), None), "{name}");
+            assert!(!row(name)["archive"].as_array().unwrap().is_empty(), "{name}: unpushed commit archived");
+        }
+        let o = row("orphan-task");
+        assert_eq!(o["orphan"], true);
+        assert_eq!(o["orphan_gitdir"].as_str(), Some(meta.display().to_string().as_str()));
+        assert!(o["result"].as_str().unwrap().starts_with("removed (orphan: its git metadata"), "{o}");
+    }
+
+    /// #466 (TJ, audit rows 49443-49445): a cache tree with a read-only folder in it (a `0500` test
+    /// fixture) failed with "Permission denied". Directories inside the candidate get u+rwx first;
+    /// a symlink out of it is not followed, so what it points to keeps its mode and stays.
+    #[test]
+    fn test_item466_read_only_folders_inside_a_candidate_are_removed_and_symlinks_not_followed() {
+        use std::os::unix::fs::PermissionsExt;
+        let _serial = one_at_a_time();
+        let (t, ws, conn) = scratch_ws(false);
+        let outside = t.path().join("outside");
+        std::fs::create_dir_all(outside.join("inner")).unwrap();
+        std::fs::write(outside.join("inner/keep"), "k").unwrap();
+        std::fs::set_permissions(&outside, std::fs::Permissions::from_mode(0o500)).unwrap();
+        let cand = ws.caches_dir.join(".pytest-private-v9.abc");
+        let deep = cand.join("retained/a/b/c/d/package");
+        std::fs::create_dir_all(deep.join("sub")).unwrap();
+        std::fs::write(deep.join("sub/f"), "x").unwrap();
+        std::os::unix::fs::symlink(&outside, deep.join("link-out")).unwrap();
+        for d in [deep.join("sub"), deep.clone()] {
+            std::fs::set_permissions(&d, std::fs::Permissions::from_mode(0o500)).unwrap();
+        }
+        let ages = [deep.join("sub/f"), deep.join("sub"), deep.clone(), cand.join("retained/a/b/c/d"), cand.join("retained/a/b/c"),
+                    cand.join("retained/a/b"), cand.join("retained/a"), cand.join("retained"), cand.clone()];
+        let age_all = || {
+            age_link(&deep.join("link-out"), 10);
+            for p in &ages {
+                age(p, 10);
+            }
+        };
+        age_all();
+        if unsafe { libc::geteuid() } != 0 {
+            assert!(std::fs::remove_dir_all(&cand).is_err(), "the fixture reproduces the failure");
+        }
+        age_all();
+        let actor = Actor::new(&ws, "operator-ui", None).unwrap();
+        let rep = apply(&ws, &conn, "h", &["task-caches"], 72, &actor, &quiet()).unwrap();
+        assert!(rep.failed.is_empty(), "{:?}", rep.failed);
+        assert_eq!(rep.removed.len(), 1, "{:?}", rep.skipped);
+        assert!(rep.removed[0].path.ends_with("/.pytest-private-v9.abc"), "{}", rep.removed[0].path);
+        assert!(!cand.exists());
+        assert_eq!(std::fs::metadata(&outside).unwrap().permissions().mode() & 0o777, 0o500, "a symlink target is never changed");
+        assert!(outside.join("inner/keep").is_file());
+        std::fs::set_permissions(&outside, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let row = &audit(&conn, None, 1).unwrap()[0];
+        assert_eq!((row["kind"].as_str(), row["result"].as_str()), (Some("task-caches"), Some("removed")));
     }
 
     /// Container mounts: a mount of the repo, state or cache root (or above them) is broad context and
