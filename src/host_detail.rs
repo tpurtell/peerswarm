@@ -165,8 +165,6 @@ pub fn get(ws: &Workspace, conn: &Connection, host: &str, what: &str, limit: Opt
 
 /// A cleanup with no age chosen: paths untouched for 12 hours (#466).
 const DEFAULT_AGE_HOURS: u64 = 12;
-/// The oldest age a request may name: a year.
-const MAX_AGE_HOURS: u64 = 365 * 24;
 
 /// The kinds and age (hours) of a cleanup request, checked by #73's own parser and gc's floor.
 fn gc_request(body: &Value, need_kinds: bool) -> std::result::Result<(String, String), Reply> {
@@ -186,8 +184,8 @@ fn gc_request(body: &Value, need_kinds: bool) -> std::result::Result<(String, St
     }
     let hours = match &body["older_than_hours"] {
         Value::Null => DEFAULT_AGE_HOURS,
-        h => h.as_u64().filter(|h| (gc::MIN_AGE_HOURS..=MAX_AGE_HOURS).contains(h)).ok_or_else(|| {
-            err(400, "bad_request", &format!("older_than_hours must be {} to {MAX_AGE_HOURS}", gc::MIN_AGE_HOURS))
+        h => h.as_u64().filter(|h| (gc::MIN_AGE_HOURS..=gc::MAX_AGE_HOURS).contains(h)).ok_or_else(|| {
+            err(400, "bad_request", &format!("older_than_hours must be {} to {}", gc::MIN_AGE_HOURS, gc::MAX_AGE_HOURS))
         })?,
     };
     Ok((kinds.join(","), hours.to_string()))
@@ -582,7 +580,8 @@ mod tests {
             (json!({ "kinds": "tmp", "request_id": "abcdefgh1234" }), "kinds not a list"),
             (json!({ "kinds": ["tmp"], "older_than_hours": 0, "request_id": "abcdefgh1234" }), "zero hours"),
             (json!({ "kinds": ["tmp"], "older_than_hours": 2, "request_id": "abcdefgh1234" }), "under the 3-hour floor"),
-            (json!({ "kinds": ["tmp"], "older_than_hours": 8761, "request_id": "abcdefgh1234" }), "over a year"),
+            (json!({ "kinds": ["tmp"], "older_than_hours": gc::MAX_AGE_HOURS + 1, "request_id": "abcdefgh1234" }), "over 10 years"),
+            (json!({ "kinds": ["tmp"], "older_than_hours": u64::MAX, "request_id": "abcdefgh1234" }), "u64::MAX"),
             (json!({ "kinds": ["tmp"], "older_than_hours": "12; x", "request_id": "abcdefgh1234" }), "hours not a number"),
             (json!({ "kinds": ["tmp"], "older_than_hours": 2.5, "request_id": "abcdefgh1234" }), "hours not whole"),
             (json!({ "kinds": ["tmp"], "older_than_days": 3, "request_id": "abcdefgh1234" }), "days from an old page"),

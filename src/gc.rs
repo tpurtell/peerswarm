@@ -370,11 +370,19 @@ pub const KINDS: [&str; 5] = ["worktrees", "task-caches", "builds", "tmp", "kach
 /// Every other in-use rule (references, units, processes, containers, mounts, PRs, pins) is
 /// unchanged and independent of the age.
 pub const MIN_AGE_HOURS: u64 = 3;
+/// The oldest age accepted: 10 years. `check_age` refuses anything outside `MIN_AGE_HOURS..=MAX_AGE_HOURS`
+/// before any arithmetic, so an age can never wrap into a smaller cutoff.
+pub const MAX_AGE_HOURS: u64 = 10 * 365 * 24;
 const RECENT_MAX: Duration = Duration::from_secs(24 * 3600);
+
+/// An age in seconds; saturates rather than wraps (ages are checked by `check_age` first).
+fn age_secs(older_hours: u64) -> u64 {
+    older_hours.saturating_mul(3600)
+}
 
 /// The recent-change window for a cleanup of paths untouched for `older_hours`.
 fn recent_window(older_hours: u64) -> Duration {
-    Duration::from_secs(older_hours.max(MIN_AGE_HOURS) * 3600).min(RECENT_MAX)
+    Duration::from_secs(age_secs(older_hours.max(MIN_AGE_HOURS))).min(RECENT_MAX)
 }
 /// Shared stores directly under the cache root: hard-protected, never a `task-caches` candidate.
 /// (`builds` and `wip-run` hold the `builds` kind's candidates; the `kache` kind evicts through kache.)
@@ -868,7 +876,7 @@ fn kache_candidate(ws: &Workspace, older_hours: u64) -> Option<Candidate> {
         return None;
     }
     let bin = ws.caches_dir.join("tools").join(arch).join("kache");
-    let mut c = Candidate { kind: "kache".into(), path: dir.display().to_string(), bytes: 0, age: older_hours * 3600,
+    let mut c = Candidate { kind: "kache".into(), path: dir.display().to_string(), bytes: 0, age: age_secs(older_hours),
         owner: None, branch: None, live: false, live_reasons: Vec::new(), notes: Vec::new() };
     let json = |args: &[&str]| match Command::new(&bin).args(args).env("KACHE_CACHE_DIR", &dir).output() {
         Ok(o) if o.status.success() => serde_json::from_slice::<serde_json::Value>(&o.stdout).ok(),
@@ -880,7 +888,9 @@ fn kache_candidate(ws: &Workspace, older_hours: u64) -> Option<Candidate> {
         c.live_reasons.push(format!("`{} list` failed (fail closed)", bin.display()));
         return Some(c);
     };
-    let cutoff = chrono::Utc::now().naive_utc() - chrono::Duration::hours(older_hours as i64);
+    // An age too large for a date frees nothing (never a smaller cutoff); `check_age` refuses those first.
+    let cutoff = i64::try_from(older_hours).ok().and_then(chrono::Duration::try_hours)
+        .and_then(|d| chrono::Utc::now().naive_utc().checked_sub_signed(d))?;
     let mut unused = 0u64;
     for e in entries {
         let last = e["last_accessed"].as_str().and_then(|s| chrono::NaiveDateTime::parse_from_str(s, "%Y-%m-%d %H:%M:%S").ok());
@@ -922,7 +932,7 @@ fn candidates(ws: &Workspace, conn: &Connection, ctx: &LiveContext, kind: &str, 
     let mut out: Vec<Candidate> = kind_paths(ws, kind)
         .into_iter()
         .map(|(p, owner)| ctx.candidate(ws, conn, kind, &p, owner))
-        .filter(|c| c.age >= older_hours * 3600 || c.live_reasons.iter().any(|r| r.starts_with("cannot scan")))
+        .filter(|c| c.age >= age_secs(older_hours) || c.live_reasons.iter().any(|r| r.starts_with("cannot scan")))
         .collect();
     add_pid_reasons(&mut out);
     out
@@ -952,6 +962,9 @@ fn gc_lock(ws: &Workspace) -> Result<GcGuard> {
 fn check_age(older_hours: u64) -> Result<()> {
     if older_hours < MIN_AGE_HOURS {
         bail!("the age must be at least {MIN_AGE_HOURS} hours (--older-than-hours {MIN_AGE_HOURS} or --older-than-days 1)");
+    }
+    if older_hours > MAX_AGE_HOURS {
+        bail!("the age must be at most {MAX_AGE_HOURS} hours (10 years)");
     }
     Ok(())
 }
@@ -1060,7 +1073,7 @@ fn apply_only(ws: &Workspace, conn: &Connection, host: &str, kinds: &[&str], old
                 add_pid_reasons(&mut one);
                 one.remove(0)
             };
-            if c.live || c.age < older_hours * 3600 {
+            if c.live || c.age < age_secs(older_hours) {
                 rep.skipped.push(c);
                 continue;
             }
@@ -1794,7 +1807,16 @@ mod tests {
             assert!(apply(&ws, &conn, "h", &["tmp"], hours, &actor, &quiet()).is_err());
             assert!(plan_then_apply(&ws, &conn, "h", &["tmp"], hours, &actor, &quiet(), &plan_file).is_err());
         }
+        // No ceiling wrap: the longest age is accepted, one hour more and u64::MAX are refused before any arithmetic.
+        assert!(plan(&ws, &conn, "h", &["tmp", "kache"], MAX_AGE_HOURS, &quiet()).is_ok());
+        for hours in [MAX_AGE_HOURS + 1, u64::MAX / 3600 + 1, u64::MAX] {
+            let msg = format!("{:#}", plan(&ws, &conn, "h", &["tmp"], hours, &quiet()).unwrap_err());
+            assert!(msg.contains("at most 87600 hours"), "{hours}: {msg}");
+            assert!(apply(&ws, &conn, "h", &["tmp"], hours, &actor, &quiet()).is_err());
+            assert!(plan_then_apply(&ws, &conn, "h", &["tmp"], hours, &actor, &quiet(), &plan_file).is_err());
+        }
         assert!(!plan_file.exists());
+        assert_eq!((age_secs(u64::MAX), recent_window(u64::MAX)), (u64::MAX, RECENT_MAX), "saturates, never wraps");
         let h = |n: u64| Duration::from_secs(n * 3600);
         assert_eq!([3, 12, 24, 168, 1].map(recent_window), [h(3), h(12), h(24), h(24), h(3)]);
         assert_eq!([3, 12, 24, 168].map(age_words), ["3 h", "12 h", "1 day", "7 days"]);
