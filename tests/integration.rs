@@ -35568,14 +35568,14 @@ fn test_host_detail_endpoints_need_sign_in_and_refuse_other_hosts() {
         (status, json)
     };
     let tok = Some(keys.operator_token.as_str());
-    let apply = r#"{"kinds":["tmp"],"older_than_days":7,"request_id":"abcdefgh1234"}"#;
+    let apply = r#"{"kinds":["tmp"],"older_than_days":7,"request_id":"abcdefgh1234"}"#;   // a Clean up press
 
     // 1. No sign-in, or a wrong token: nothing is read and nothing is started.
     for what in ["storage", "gc/plan", "gc/apply", "gc/audit"] {
         assert_eq!(http("GET", &format!("/api/host/{me}/{what}"), None, "").0, 401, "GET {what}");
         assert_eq!(http("GET", &format!("/api/host/{me}/{what}"), Some("wrong-token"), "").0, 401, "GET {what} with a wrong token");
     }
-    for what in ["storage/refresh", "gc/plan", "gc/apply"] {
+    for what in ["storage/refresh", "gc/plan", "gc/run", "gc/apply"] {
         for token in [None, Some("wrong-token")] {
             let (status, _) = http("POST", &format!("/api/host/{me}/{what}"), token, apply);
             assert!(status == 401 || status == 403, "POST {what} without a sign-in answered {status}");
@@ -35594,7 +35594,7 @@ fn test_host_detail_endpoints_need_sign_in_and_refuse_other_hosts() {
     // 3. Another configured host, an unknown host and the alias "local" are refused for every action.
     let (status, v) = http("GET", "/api/host/farbox/storage", tok, "");
     assert_eq!((status, v["supported"].as_bool()), (200, Some(false)));
-    for what in ["storage/refresh", "gc/plan", "gc/apply"] {
+    for what in ["storage/refresh", "gc/plan", "gc/run"] {
         let (status, v) = http("POST", &format!("/api/host/farbox/{what}"), tok, apply);
         assert_eq!((status, v["code"].as_str()), (409, Some("host_not_local")), "POST farbox {what}");
         assert_eq!(http("POST", &format!("/api/host/nowhere/{what}"), tok, apply).0, 404, "POST nowhere {what}");
@@ -35604,8 +35604,9 @@ fn test_host_detail_endpoints_need_sign_in_and_refuse_other_hosts() {
 
     // 4. Bad requests for this host are refused before any job; other paths and methods stay closed.
     for bad in [r#"{"kinds":[],"request_id":"abcdefgh1234"}"#, r#"{"kinds":["tmp"]}"#, r#"{"kinds":["everything"],"request_id":"abcdefgh1234"}"#, r#"{"kinds":["tmp"],"request_id":"a b; c"}"#, "not json"] {
-        assert_eq!(http("POST", &format!("/api/host/{me}/gc/apply"), tok, bad).0, 400, "{bad}");
+        assert_eq!(http("POST", &format!("/api/host/{me}/gc/run"), tok, bad).0, 400, "{bad}");
     }
+    assert_eq!(http("POST", &format!("/api/host/{me}/gc/apply"), tok, apply).0, 404, "no removal from a shown preview: Clean up is gc/run (#466)");
     assert_eq!(http("POST", &format!("/api/host/{me}/gc/plan"), tok, r#"{"older_than_days":0}"#).0, 400);
     assert_eq!(http("POST", &format!("/api/host/{me}/gc/remove-everything"), tok, apply).0, 404);
     assert_eq!(http("POST", &format!("/api/host/{me}"), tok, apply).0, 405, "not a host action");
