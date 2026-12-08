@@ -6736,6 +6736,7 @@ pub fn compute_budget_report(ws: &Workspace, conn: &Connection) -> Result<Budget
             &pool_pacing.throttle_mode,
             throttle_override,
             active_eff_rem,
+            standby_ready.len(),
         );
         for av in &mut acc_views {
             av.budget_state = compute_account_budget_state(
@@ -9009,13 +9010,15 @@ fn is_low_quota_or_hard_throttle(
     throttle_mode: &str,
     throttle_override: bool,
     eff_rem: Option<f64>,
+    standby_accounts_ready: usize,
 ) -> bool {
     if throttle_override || !matches!(routing_status, "MODERATE" | "CONSERVE") {
         return false;
     }
-    routing_status == "CONSERVE"
-        || matches!(throttle_mode, "hard_floor" | "undated_fallback")
-        || eff_rem.is_some_and(|r| r <= PREDICTIVE_LOW_QUOTA_PCT)
+    matches!(throttle_mode, "hard_floor" | "undated_fallback")
+        || (standby_accounts_ready == 0
+            && (routing_status == "CONSERVE"
+                || eff_rem.is_some_and(|r| r <= PREDICTIVE_LOW_QUOTA_PCT)))
 }
 
 fn is_material_throttle_state(
@@ -9024,12 +9027,18 @@ fn is_material_throttle_state(
     throttle_mode: &str,
     throttle_override: bool,
     eff_rem: Option<f64>,
+    standby_accounts_ready: usize,
 ) -> bool {
     if throttle_override || !matches!(routing_status, "MODERATE" | "CONSERVE") {
         return false;
     }
-    is_low_quota_or_hard_throttle(routing_status, throttle_mode, throttle_override, eff_rem)
-        || routing_weight <= PREDICTIVE_MATERIAL_WEIGHT_MAX
+    is_low_quota_or_hard_throttle(
+        routing_status,
+        throttle_mode,
+        throttle_override,
+        eff_rem,
+        standby_accounts_ready,
+    ) || routing_weight <= PREDICTIVE_MATERIAL_WEIGHT_MAX
 }
 
 fn throttle_since_key(peer_id: &str, account_id: &str) -> String {
@@ -9519,6 +9528,7 @@ pub fn evaluate_budget_notices_at(
                     throttle_mode,
                     peer.throttle_override,
                     eff_rem,
+                    peer.standby_accounts_ready,
                 );
             let is_throttled_now = acc.is_active
                 && is_material_throttle_state(
@@ -9527,6 +9537,7 @@ pub fn evaluate_budget_notices_at(
                     throttle_mode,
                     peer.throttle_override,
                     eff_rem,
+                    peer.standby_accounts_ready,
                 );
             let is_heavy_predictive = is_throttled_now && !is_low_quota_throttled;
             // Pane classification is a health signal, not provider usage evidence.
@@ -9673,8 +9684,40 @@ pub fn evaluate_budget_notices_at(
                         "{peer_title} entered {} throttling",
                         peer.routing_status
                     );
+                    let standby_clause = if peer.standby_accounts_ready == 0 {
+                        "with no standby account available".to_string()
+                    } else {
+                        let standby_list: Vec<String> = peer
+                            .accounts
+                            .iter()
+                            .filter(|a| !a.is_active)
+                            .filter_map(|a| {
+                                let rem = match (a.weekly_remaining_pct, a.five_hour_remaining_pct) {
+                                    (Some(w), Some(h)) => Some(w.min(h)),
+                                    (Some(w), None) => Some(w),
+                                    (None, Some(h)) => Some(h),
+                                    (None, None) => None,
+                                };
+                                (!a.exhausted
+                                    && rem.is_none_or(|v| v > ws.config.budget.failover_below_pct))
+                                    .then(|| format!("'{}' at {}", a.account_id, fmt_opt_pct(rem)))
+                            })
+                            .collect();
+                        let pool_str = peer
+                            .aggregate_remaining_pct
+                            .map(|p| format!("; pool {:.1}% remaining", p))
+                            .unwrap_or_default();
+                        if standby_list.is_empty() {
+                            format!(
+                                "with {} standby account(s) ready{pool_str}",
+                                peer.standby_accounts_ready
+                            )
+                        } else {
+                            format!("with standby {} ready{pool_str}", standby_list.join(", "))
+                        }
+                    };
                     let body = format!(
-                        "Account '{}' is at {} remaining with no standby account available ({}).",
+                        "Account '{}' is at {} remaining {standby_clause} ({}).",
                         acc.account_id,
                         fmt_opt_pct(eff_rem),
                         peer.routing_reason
@@ -9685,6 +9728,8 @@ pub fn evaluate_budget_notices_at(
                         "effective_remaining_pct": eff_rem,
                         "weekly_remaining_pct": acc.weekly_remaining_pct,
                         "five_hour_remaining_pct": acc.five_hour_remaining_pct,
+                        "standby_accounts_ready": peer.standby_accounts_ready,
+                        "aggregate_remaining_pct": peer.aggregate_remaining_pct,
                     });
                     (title, body, details)
                 };
@@ -9861,13 +9906,14 @@ pub fn evaluate_budget_notices_at(
                             _ => {}
                         }
                     } else {
-                        // Low-quota hysteresis: stay latched inside 20..25% bounce band, re-arm + auto-dismiss > 25% or FULL.
+                        // Low-quota hysteresis: stay latched inside 20..25% bounce band, re-arm + auto-dismiss > 25%, FULL, or when standby becomes ready.
                         let recovered = eff_rem.map(|r| r > THROTTLED_REARM_PCT).unwrap_or(false)
                             || acc
                                 .weekly_remaining_pct
                                 .map(|r| r > THROTTLED_REARM_PCT)
                                 .unwrap_or(false)
-                            || peer.routing_status == "FULL";
+                            || peer.routing_status == "FULL"
+                            || peer.standby_accounts_ready > 0;
                         if recovered {
                             st.throttled_active = false;
                             let _ = delete_meta(conn, &clear_key);
@@ -12571,6 +12617,114 @@ esc to cancel           Gemini 4 Neon · high · 1 subagent(s) · AI Credits: 12
         assert!(evaluate_budget_notices_at(&ws, &conn, now + ChronoDuration::minutes(36)).unwrap().is_empty());
         set_throttle_override(&ws, &conn, "agy", false, None).unwrap();
         assert!(evaluate_budget_notices_at(&ws, &conn, now + ChronoDuration::minutes(40)).unwrap().is_empty());
+    }
+
+    #[test]
+    fn multi_account_standby_suppresses_low_quota_flicker_and_reports_standby_accurately() {
+        let tmp = tempfile::tempdir().unwrap();
+        let toml = r#"[project]
+name = "test"
+state_dir = "peerswarm.state"
+master = "agy"
+
+[peers.agy]
+cli = "agy"
+vendor = "google"
+model = "gemini-4-neon-xhigh"
+plan_usd = 200
+
+[[peers.agy.accounts]]
+id = "tpurtell"
+plan_usd = 200
+
+[[peers.agy.accounts]]
+id = "birdwhiz"
+plan_usd = 200
+"#;
+        std::fs::write(tmp.path().join("peerswarm.toml"), toml).unwrap();
+        let ws = crate::config::Workspace::load_from_root(tmp.path().to_path_buf()).unwrap();
+        std::fs::create_dir_all(&ws.work_dir).unwrap();
+        let conn = crate::db::open_workspace_db(&ws).unwrap();
+
+        let now = Utc::now();
+        let t_now = now.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let t_old = (now - ChronoDuration::hours(14)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let reset_bw = (now + ChronoDuration::hours(102)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let reset_tp = (now + ChronoDuration::hours(166)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+
+        // Active `birdwhiz` healthy baseline, standby `tpurtell` at 100%.
+        conn.execute(
+            "UPDATE accounts SET is_active = CASE WHEN account_id = 'birdwhiz' THEN 1 ELSE 0 END WHERE peer_id = 'agy'",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE accounts SET weekly_remaining_pct = 50.0, five_hour_remaining_pct = 95.0, weekly_resets_at = ?1, last_checked_at = ?2, source = 'usage_cmd' WHERE peer_id = 'agy' AND account_id = 'birdwhiz'",
+            params![reset_bw, t_now],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE accounts SET weekly_remaining_pct = 100.0, five_hour_remaining_pct = 100.0, weekly_resets_at = ?1, last_checked_at = ?2, source = 'standby_probe' WHERE peer_id = 'agy' AND account_id = 'tpurtell'",
+            params![reset_tp, t_now],
+        )
+        .unwrap();
+        assert!(evaluate_budget_notices_at(&ws, &conn, now).unwrap().is_empty());
+
+        // 1. Reproduce live scenario: `birdwhiz` drops to 9.8% (<= 20%) while `tpurtell` is 100% standby,
+        //    with mild predictive over-burn across the combined pool (`weight > 0.65`, e.g. ~0.80..0.90).
+        //    Must NOT treat as low_quota emergency, must keep budget_state='healthy', and emit 0 notices!
+        conn.execute(
+            "INSERT INTO usage_snapshots (peer_id, account_id, weekly_remaining_pct, five_hour_remaining_pct, weekly_resets_at, source, created_at)
+             VALUES ('agy', 'birdwhiz', 25.0, 95.0, ?1, 'usage_cmd', ?2),
+                    ('agy', 'birdwhiz', 9.8, 95.0, ?1, 'usage_cmd', ?3)",
+            params![reset_bw, t_old, t_now],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO token_deltas (peer_id, account_id, model, session_id, is_subagent, input_tokens, cache_read_tokens, cache_write_tokens, output_tokens, thinking_tokens, created_at)
+             VALUES ('agy', 'birdwhiz', 'gemini-4-neon-xhigh', 's0', 0, 100000000, 0, 0, 10000000, 0, ?1),
+                    ('agy', 'birdwhiz', 'gemini-4-neon-xhigh', 's0', 0, 10000000, 0, 0, 1000000, 0, ?2),
+                    ('agy', 'birdwhiz', 'gemini-4-neon-xhigh', 's0', 0, 9000000, 0, 0, 900000, 0, ?3)",
+            params![
+                (now - ChronoDuration::hours(10)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+                (now - ChronoDuration::minutes(90)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+                (now - ChronoDuration::minutes(20)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+            ],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE accounts SET weekly_remaining_pct = 9.8 WHERE peer_id = 'agy' AND account_id = 'birdwhiz'",
+            [],
+        )
+        .unwrap();
+        let rep_mild = compute_budget_report(&ws, &conn).unwrap();
+        let agy_mild = rep_mild.peers.iter().find(|p| p.peer_id == "agy").unwrap();
+        assert_eq!(agy_mild.standby_accounts_ready, 1);
+        assert_eq!(agy_mild.routing_status, "MODERATE", "expected mild pool MODERATE: {:?}", agy_mild);
+        assert!(agy_mild.routing_weight > PREDICTIVE_MATERIAL_WEIGHT_MAX, "expected gentle weight > 0.65: {:?}", agy_mild);
+        let bw_mild = agy_mild.accounts.iter().find(|a| a.account_id == "birdwhiz").unwrap();
+        assert_eq!(bw_mild.budget_state, "healthy", "mild pool pacing with 100% standby must stay healthy");
+        assert!(evaluate_budget_notices_at(&ws, &conn, now).unwrap().is_empty());
+        assert!(evaluate_budget_notices_at(&ws, &conn, now + ChronoDuration::hours(2)).unwrap().is_empty());
+
+        // 2. Heavy sustained combined-pool over-burn (`weight <= 0.65`) while `tpurtell` is STILL 100% standby:
+        //    must wait >= 30m before firing ONCE, and its body must accurately name the standby account
+        //    instead of falsely saying "with no standby account available"!
+        conn.execute(
+            "INSERT INTO token_deltas (peer_id, account_id, model, session_id, is_subagent, input_tokens, cache_read_tokens, cache_write_tokens, output_tokens, thinking_tokens, created_at)
+             VALUES ('agy', 'birdwhiz', 'gemini-4-neon-xhigh', 's1', 0, 300000000, 0, 0, 30000000, 0, ?1)",
+            params![(now - ChronoDuration::minutes(10)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true)],
+        )
+        .unwrap();
+        let rep_heavy = compute_budget_report(&ws, &conn).unwrap();
+        let agy_heavy = rep_heavy.peers.iter().find(|p| p.peer_id == "agy").unwrap();
+        assert!(agy_heavy.routing_weight <= PREDICTIVE_MATERIAL_WEIGHT_MAX, "expected heavy weight <= 0.65: {:?}", agy_heavy);
+        assert!(evaluate_budget_notices_at(&ws, &conn, now).unwrap().is_empty(), "must wait for 30m sustain even when active account <= 20% because standby is ready");
+        let n_heavy = evaluate_budget_notices_at(&ws, &conn, now + ChronoDuration::minutes(31)).unwrap();
+        assert_eq!(n_heavy.len(), 1);
+        assert!(!n_heavy[0].body.contains("no standby account available"), "must NOT falsely claim no standby: {}", n_heavy[0].body);
+        assert!(n_heavy[0].body.contains("with standby 'tpurtell' at 100.0% ready"), "must name standby account: {}", n_heavy[0].body);
+        assert!(n_heavy[0].body.contains("pool 54.9% remaining"), "must report aggregate pool remaining: {}", n_heavy[0].body);
     }
 
     #[test]
