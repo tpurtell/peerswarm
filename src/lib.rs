@@ -2989,8 +2989,13 @@ pub fn run(cli: Cli) -> Result<i32> {
             Ok(0)
         }
 
-        Commands::Gc { cmd: None, plan: _, apply, kinds, older_than_days, actor, session, host, out, from_plan, plan_out } => {
+        Commands::Gc { cmd: None, plan: _, apply, kinds, older_than_days, older_than_hours, actor, session, host, out, from_plan, plan_out } => {
             let host = gc::check_host(&ws, host.as_deref())?;
+            let older_hours = match (older_than_hours, older_than_days) {
+                (Some(h), _) => h,
+                (None, Some(d)) => d.checked_mul(24).ok_or_else(|| anyhow::anyhow!("--older-than-days is too large"))?,
+                (None, None) => 24,
+            };
             let kinds = gc::parse_kinds(&kinds)?;
             let probes = gc::Probes::default();
             let value = if apply {
@@ -2998,15 +3003,15 @@ pub fn run(cli: Cli) -> Result<i32> {
                 let actor = gc::Actor::new(&ws, &actor, session)?;
                 let conn = db::open_workspace_db(&ws)?;
                 let report = match (from_plan, plan_out) {
-                    (Some(file), _) => gc::apply_from_plan(&ws, &conn, &host, &kinds, older_than_days, &actor, &probes, &file)?,
-                    (None, Some(file)) => gc::plan_then_apply(&ws, &conn, &host, &kinds, older_than_days, &actor, &probes, &file)?,
-                    (None, None) => gc::apply(&ws, &conn, &host, &kinds, older_than_days, &actor, &probes)?,
+                    (Some(file), _) => gc::apply_from_plan(&ws, &conn, &host, &kinds, older_hours, &actor, &probes, &file)?,
+                    (None, Some(file)) => gc::plan_then_apply(&ws, &conn, &host, &kinds, older_hours, &actor, &probes, &file)?,
+                    (None, None) => gc::apply(&ws, &conn, &host, &kinds, older_hours, &actor, &probes)?,
                 };
                 serde_json::to_value(report)?
             } else {
                 let kinds = if kinds.is_empty() { gc::KINDS.to_vec() } else { kinds };
                 let conn = db::open_workspace_db(&ws)?;
-                serde_json::to_value(gc::plan(&ws, &conn, &host, &kinds, older_than_days, &probes)?)?
+                serde_json::to_value(gc::plan(&ws, &conn, &host, &kinds, older_hours, &probes)?)?
             };
             let text = serde_json::to_string_pretty(&value)?;
             if let Some(out) = out {

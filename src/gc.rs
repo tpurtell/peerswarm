@@ -364,7 +364,18 @@ fn expand_path(repo_root: &Path, raw: &str) -> PathBuf {
 
 /// Cleanup kinds, in plan order.
 pub const KINDS: [&str; 5] = ["worktrees", "task-caches", "builds", "tmp", "kache"];
-const RECENT: Duration = Duration::from_secs(24 * 3600);
+/// The recent-change rule (#466): a path changed within the chosen age (`--older-than-hours`, at
+/// most 24 h) is in use, so it is never removed. The age can never be below `MIN_AGE_HOURS`, so a
+/// path changed in the last 3 hours is always kept; 1 day (or more) keeps the old 24 h rule exactly.
+/// Every other in-use rule (references, units, processes, containers, mounts, PRs, pins) is
+/// unchanged and independent of the age.
+pub const MIN_AGE_HOURS: u64 = 3;
+const RECENT_MAX: Duration = Duration::from_secs(24 * 3600);
+
+/// The recent-change window for a cleanup of paths untouched for `older_hours`.
+fn recent_window(older_hours: u64) -> Duration {
+    Duration::from_secs(older_hours.max(MIN_AGE_HOURS) * 3600).min(RECENT_MAX)
+}
 /// Shared stores directly under the cache root: hard-protected, never a `task-caches` candidate.
 /// (`builds` and `wip-run` hold the `builds` kind's candidates; the `kache` kind evicts through kache.)
 pub(crate) const SHARED_CACHE_STORES: &[&str] = &[
@@ -380,7 +391,10 @@ const PROTECTED_BUILD_STORES: &[&str] = &[
     "compiler-cache", "codex-runs", "placement-inputs", "v4-placement-inputs", "wip", "wip-dev-image",
     "dev-cache-fallback", "long-context-bank", "release-inventory",
 ];
-const RECENT_REASON: &str = "(within 24 h)";
+/// A recent-change reason, which naming a worktree to remove waives (and only that reason).
+fn is_recent_reason(r: &str) -> bool {
+    r.starts_with("modified ") && r.contains(" min ago (within ") && r.ends_with(" h)")
+}
 
 /// External probe programs (tests substitute fakes).
 #[derive(Debug, Clone)]
@@ -440,7 +454,7 @@ pub struct Candidate {
 pub struct Plan {
     pub host: String,
     pub generated_at: String,
-    pub older_than_days: u64,
+    pub older_than_hours: u64,
     pub duration_ms: u64,
     pub categories: std::collections::BTreeMap<String, Vec<Candidate>>,
 }
@@ -503,6 +517,8 @@ struct LiveContext {
     broad_roots: Vec<PathBuf>,
     pr_heads: Option<Result<HashSet<String>, String>>,
     pins: Result<Vec<PathBuf>, String>,
+    /// Changed within this long: in use (see `recent_window`).
+    recent: Duration,
 }
 
 impl LiveContext {
@@ -514,7 +530,13 @@ impl LiveContext {
             broad_roots: [&ws.repo_root, &ws.state_dir, &ws.caches_dir].iter().map(|p| p.canonicalize().unwrap_or_else(|_| p.to_path_buf())).collect(),
             pr_heads: (want_prs && ws.config.github.enabled).then(|| open_pr_heads(ws, &probes.gh)),
             pins: load_pins(&ws.caches_dir),
+            recent: RECENT_MAX,
         })
+    }
+
+    /// The same checks, with the recent-change window of a cleanup of paths untouched for `older_hours`.
+    fn for_age(self, older_hours: u64) -> Self {
+        Self { recent: recent_window(older_hours), ..self }
     }
 
     /// Every rule except the `/proc` scan, which `add_pid_reasons` runs once for many paths.
@@ -528,8 +550,8 @@ impl LiveContext {
         let (bytes, age) = match scan_tree(&canon) {
             Ok((bytes, newest)) => {
                 let age = SystemTime::now().duration_since(newest).unwrap_or_default();
-                if age < RECENT {
-                    reasons.push(format!("modified {} min ago {RECENT_REASON}", age.as_secs() / 60));
+                if age < self.recent {
+                    reasons.push(format!("modified {} min ago (within {} h)", age.as_secs() / 60, self.recent.as_secs() / 3600));
                 }
                 (bytes, age.as_secs())
             }
@@ -835,18 +857,18 @@ fn kache_next_hints(v: &serde_json::Value) -> Vec<String> {
 }
 
 /// `kache` evicts its own entries (lock-aware). The size is what evicting the entries unused for
-/// `older_days` could free on disk: their total size, but never more than kache's private disk
+/// `older_hours` could free on disk: their total size, but never more than kache's private disk
 /// bytes (`kache stats --json`), since entries cloned into build targets free nothing until those
 /// targets go. kache reports the private bytes for the whole store, not per entry, so this is an
 /// upper bound.
-fn kache_candidate(ws: &Workspace, older_days: u64) -> Option<Candidate> {
+fn kache_candidate(ws: &Workspace, older_hours: u64) -> Option<Candidate> {
     let arch = std::env::consts::ARCH;
     let dir = ws.caches_dir.join("kache").join(arch);
     if !dir.is_dir() {
         return None;
     }
     let bin = ws.caches_dir.join("tools").join(arch).join("kache");
-    let mut c = Candidate { kind: "kache".into(), path: dir.display().to_string(), bytes: 0, age: older_days * 86400,
+    let mut c = Candidate { kind: "kache".into(), path: dir.display().to_string(), bytes: 0, age: older_hours * 3600,
         owner: None, branch: None, live: false, live_reasons: Vec::new(), notes: Vec::new() };
     let json = |args: &[&str]| match Command::new(&bin).args(args).env("KACHE_CACHE_DIR", &dir).output() {
         Ok(o) if o.status.success() => serde_json::from_slice::<serde_json::Value>(&o.stdout).ok(),
@@ -858,7 +880,7 @@ fn kache_candidate(ws: &Workspace, older_days: u64) -> Option<Candidate> {
         c.live_reasons.push(format!("`{} list` failed (fail closed)", bin.display()));
         return Some(c);
     };
-    let cutoff = chrono::Utc::now().naive_utc() - chrono::Duration::days(older_days as i64);
+    let cutoff = chrono::Utc::now().naive_utc() - chrono::Duration::hours(older_hours as i64);
     let mut unused = 0u64;
     for e in entries {
         let last = e["last_accessed"].as_str().and_then(|s| chrono::NaiveDateTime::parse_from_str(s, "%Y-%m-%d %H:%M:%S").ok());
@@ -875,8 +897,8 @@ fn kache_candidate(ws: &Workspace, older_days: u64) -> Option<Candidate> {
             c.bytes = unused.min(private);
             let cloned = s["disk"]["cloned_into_targets_bytes"].as_u64().unwrap_or(0);
             c.notes.push(format!(
-                "at most {}: entries unused for {older_days} day(s) hold {}, but kache can free only its private disk bytes ({} for the whole store); {} is cloned into build targets and is freed only when those targets are cleaned",
-                human_bytes(c.bytes), human_bytes(unused), human_bytes(private), human_bytes(cloned)));
+                "at most {}: entries unused for {} hold {}, but kache can free only its private disk bytes ({} for the whole store); {} is cloned into build targets and is freed only when those targets are cleaned",
+                human_bytes(c.bytes), age_words(older_hours), human_bytes(unused), human_bytes(private), human_bytes(cloned)));
             let next = kache_next_hints(s);
             if private == 0 {
                 c.live = true;
@@ -893,14 +915,14 @@ fn kache_candidate(ws: &Workspace, older_days: u64) -> Option<Candidate> {
     Some(c)
 }
 
-fn candidates(ws: &Workspace, conn: &Connection, ctx: &LiveContext, kind: &str, older_days: u64) -> Vec<Candidate> {
+fn candidates(ws: &Workspace, conn: &Connection, ctx: &LiveContext, kind: &str, older_hours: u64) -> Vec<Candidate> {
     if kind == "kache" {
-        return kache_candidate(ws, older_days).into_iter().collect();
+        return kache_candidate(ws, older_hours).into_iter().collect();
     }
     let mut out: Vec<Candidate> = kind_paths(ws, kind)
         .into_iter()
         .map(|(p, owner)| ctx.candidate(ws, conn, kind, &p, owner))
-        .filter(|c| c.age >= older_days * 86400 || c.live_reasons.iter().any(|r| r.starts_with("cannot scan")))
+        .filter(|c| c.age >= older_hours * 3600 || c.live_reasons.iter().any(|r| r.starts_with("cannot scan")))
         .collect();
     add_pid_reasons(&mut out);
     out
@@ -927,25 +949,33 @@ fn gc_lock(ws: &Workspace) -> Result<GcGuard> {
     }
 }
 
-fn check_days(older_days: u64) -> Result<()> {
-    if older_days == 0 {
-        bail!("--older-than-days must be at least 1");
+fn check_age(older_hours: u64) -> Result<()> {
+    if older_hours < MIN_AGE_HOURS {
+        bail!("the age must be at least {MIN_AGE_HOURS} hours (--older-than-hours {MIN_AGE_HOURS} or --older-than-days 1)");
     }
     Ok(())
 }
 
+/// `3 h`, `12 h`, `1 day`, `7 days`.
+pub fn age_words(hours: u64) -> String {
+    match hours {
+        h if h % 24 == 0 => format!("{} day{}", h / 24, if h == 24 { "" } else { "s" }),
+        h => format!("{h} h"),
+    }
+}
+
 /// Read-only: candidates per kind with liveness reasons.
-pub fn plan(ws: &Workspace, conn: &Connection, host: &str, kinds: &[&str], older_days: u64, probes: &Probes) -> Result<Plan> {
-    check_days(older_days)?;
+pub fn plan(ws: &Workspace, conn: &Connection, host: &str, kinds: &[&str], older_hours: u64, probes: &Probes) -> Result<Plan> {
+    check_age(older_hours)?;
     let started = std::time::Instant::now();
-    let ctx = LiveContext::load(ws, conn, probes, kinds.contains(&"worktrees"))?;
-    let categories = kinds.iter().map(|k| (k.to_string(), candidates(ws, conn, &ctx, k, older_days))).collect();
-    Ok(Plan { host: host.into(), generated_at: now_iso(), older_than_days: older_days, duration_ms: started.elapsed().as_millis() as u64, categories })
+    let ctx = LiveContext::load(ws, conn, probes, kinds.contains(&"worktrees"))?.for_age(older_hours);
+    let categories = kinds.iter().map(|k| (k.to_string(), candidates(ws, conn, &ctx, k, older_hours))).collect();
+    Ok(Plan { host: host.into(), generated_at: now_iso(), older_than_hours: older_hours, duration_ms: started.elapsed().as_millis() as u64, categories })
 }
 
 /// Removes non-live candidates, rechecking each one right before it goes.
-pub fn apply(ws: &Workspace, conn: &Connection, host: &str, kinds: &[&str], older_days: u64, actor: &Actor, probes: &Probes) -> Result<ApplyReport> {
-    apply_only(ws, conn, host, kinds, older_days, actor, probes, None)
+pub fn apply(ws: &Workspace, conn: &Connection, host: &str, kinds: &[&str], older_hours: u64, actor: &Actor, probes: &Probes) -> Result<ApplyReport> {
+    apply_only(ws, conn, host, kinds, older_hours, actor, probes, None)
 }
 
 /// `gc --apply --from-plan <file>`: removes only paths that a saved `gc --plan` listed as removable.
@@ -953,20 +983,20 @@ pub fn apply(ws: &Workspace, conn: &Connection, host: &str, kinds: &[&str], olde
 /// again now, so a path that is in use, gone or no longer a candidate is skipped, and a path that
 /// was not in the plan (or was kept there) is never removed. For `kache` the plan lists the store,
 /// and kache itself evicts by age when it runs.
-pub fn apply_from_plan(ws: &Workspace, conn: &Connection, host: &str, kinds: &[&str], older_days: u64, actor: &Actor, probes: &Probes, plan_file: &Path) -> Result<ApplyReport> {
+pub fn apply_from_plan(ws: &Workspace, conn: &Connection, host: &str, kinds: &[&str], older_hours: u64, actor: &Actor, probes: &Probes, plan_file: &Path) -> Result<ApplyReport> {
     let raw = std::fs::read(plan_file).map_err(|e| anyhow::anyhow!("--from-plan {}: {e}", plan_file.display()))?;
     let plan: Plan = serde_json::from_slice(&raw).map_err(|e| anyhow::anyhow!("--from-plan {} is not a gc plan: {e}", plan_file.display()))?;
     let (mut want, mut have): (Vec<&str>, Vec<&str>) = (kinds.to_vec(), plan.categories.keys().map(String::as_str).collect());
     want.sort_unstable();
     have.sort_unstable();
-    if plan.host != host || plan.older_than_days != older_days || want != have {
-        bail!("--from-plan {} is a preview for host {}, kinds {} and {} days, not for host {host}, kinds {} and {older_days} days: preview again",
-            plan_file.display(), plan.host, have.join(","), plan.older_than_days, want.join(","));
+    if plan.host != host || plan.older_than_hours != older_hours || want != have {
+        bail!("--from-plan {} is a preview for host {}, kinds {} and {}, not for host {host}, kinds {} and {}: preview again",
+            plan_file.display(), plan.host, have.join(","), age_words(plan.older_than_hours), want.join(","), age_words(older_hours));
     }
     let listed: HashSet<(String, String)> = plan.categories.iter()
         .flat_map(|(kind, cs)| cs.iter().filter(|c| !c.live).map(move |c| (kind.clone(), c.path.clone())))
         .collect();
-    apply_only(ws, conn, host, kinds, older_days, actor, probes, Some(&listed))
+    apply_only(ws, conn, host, kinds, older_hours, actor, probes, Some(&listed))
 }
 
 /// `gc --apply --plan-out <file>` (#466, the host page's one-press Clean up): makes a preview for
@@ -974,13 +1004,13 @@ pub fn apply_from_plan(ws: &Workspace, conn: &Connection, host: &str, kinds: &[&
 /// exactly as `--from-plan` does. Nothing is removed that the preview did not list as removable, and
 /// every path is still checked again right before it goes, with an audit row for each removal.
 #[allow(clippy::too_many_arguments)]
-pub fn plan_then_apply(ws: &Workspace, conn: &Connection, host: &str, kinds: &[&str], older_days: u64, actor: &Actor, probes: &Probes, plan_file: &Path) -> Result<ApplyReport> {
+pub fn plan_then_apply(ws: &Workspace, conn: &Connection, host: &str, kinds: &[&str], older_hours: u64, actor: &Actor, probes: &Probes, plan_file: &Path) -> Result<ApplyReport> {
     if kinds.is_empty() {
         bail!("gc --apply needs --kinds ({})", KINDS.join(","));
     }
-    let preview = plan(ws, conn, host, kinds, older_days, probes)?;
+    let preview = plan(ws, conn, host, kinds, older_hours, probes)?;
     write_atomic(plan_file, &serde_json::to_vec_pretty(&preview)?)?;
-    apply_from_plan(ws, conn, host, kinds, older_days, actor, probes, plan_file)
+    apply_from_plan(ws, conn, host, kinds, older_hours, actor, probes, plan_file)
 }
 
 /// Writes `out` whole or not at all (a temporary file beside it, then a rename).
@@ -996,17 +1026,17 @@ pub fn write_atomic(out: &Path, bytes: &[u8]) -> Result<()> {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn apply_only(ws: &Workspace, conn: &Connection, host: &str, kinds: &[&str], older_days: u64, actor: &Actor, probes: &Probes,
+fn apply_only(ws: &Workspace, conn: &Connection, host: &str, kinds: &[&str], older_hours: u64, actor: &Actor, probes: &Probes,
               only: Option<&HashSet<(String, String)>>) -> Result<ApplyReport> {
-    check_days(older_days)?;
+    check_age(older_hours)?;
     if kinds.is_empty() {
         bail!("gc --apply needs --kinds ({})", KINDS.join(","));
     }
     let _lock = gc_lock(ws)?;
-    let ctx = LiveContext::load(ws, conn, probes, kinds.contains(&"worktrees"))?;
+    let ctx = LiveContext::load(ws, conn, probes, kinds.contains(&"worktrees"))?.for_age(older_hours);
     let mut rep = ApplyReport::default();
     for kind in kinds {
-        for mut c in candidates(ws, conn, &ctx, kind, older_days) {
+        for mut c in candidates(ws, conn, &ctx, kind, older_hours) {
             // In use: kept, with its own reasons (a preview never lists a path in use as removable).
             if c.live {
                 rep.skipped.push(c);
@@ -1019,7 +1049,7 @@ fn apply_only(ws: &Workspace, conn: &Connection, host: &str, kinds: &[&str], old
             }
             // Fresh context (DB, units, containers, PRs, pins) and checks right before removal.
             let fresh = match LiveContext::load(ws, conn, probes, c.kind == "worktrees") {
-                Ok(f) => f,
+                Ok(f) => f.for_age(older_hours),
                 Err(e) => {
                     rep.failed.push(serde_json::json!({"kind": c.kind, "path": c.path, "error": format!("{e:#}")}));
                     continue;
@@ -1030,11 +1060,11 @@ fn apply_only(ws: &Workspace, conn: &Connection, host: &str, kinds: &[&str], old
                 add_pid_reasons(&mut one);
                 one.remove(0)
             };
-            if c.live || c.age < older_days * 86400 {
+            if c.live || c.age < older_hours * 3600 {
                 rep.skipped.push(c);
                 continue;
             }
-            match remove_candidate(ws, conn, host, &c, actor, false, &fresh.pins, older_days) {
+            match remove_candidate(ws, conn, host, &c, actor, false, &fresh.pins, older_hours) {
                 // kache freed nothing: it is listed as skipped, with kache's own result, not as removed.
                 Ok(r) if r.kind == "kache" && r.bytes == 0 => rep.skipped.push(Candidate { bytes: 0, notes: r.notes, ..c }),
                 Ok(r) => rep.removed.push(r),
@@ -1059,7 +1089,7 @@ pub fn remove_worktree(ws: &Workspace, conn: &Connection, target: &str, force: b
     add_pid_reasons(&mut one);
     let mut c = one.remove(0);
     // Naming a worktree explicitly waives only the 24 h rule; every other reason still refuses.
-    c.live_reasons.retain(|r| !r.ends_with(RECENT_REASON));
+    c.live_reasons.retain(|r| !is_recent_reason(r));
     c.live = !c.live_reasons.is_empty();
     if c.live && !force {
         bail!("refusing removal: worktree {} is live: {} (pass --force for an audited removal)", c.path, c.live_reasons.join("; "));
@@ -1104,7 +1134,7 @@ pub fn remove_worktree(ws: &Workspace, conn: &Connection, target: &str, force: b
                 for mut bc in build_cands {
                     // Explicit worktree removal waives only the 24 h recency check; any real
                     // liveness reason (running process/job/container/pin/item) still protects it.
-                    bc.live_reasons.retain(|r| !r.ends_with(RECENT_REASON));
+                    bc.live_reasons.retain(|r| !is_recent_reason(r));
                     bc.live = !bc.live_reasons.is_empty();
                     if !bc.live {
                         let _ = remove_candidate(ws, conn, &host, &bc, actor, false, &ctx.pins, 0);
@@ -1179,7 +1209,7 @@ fn provenance(host: &str, actor: &Actor) -> serde_json::Value {
 /// Archive (worktrees), write the audit row, remove, then record the result on that row.
 #[allow(clippy::too_many_arguments)]
 fn remove_candidate(ws: &Workspace, conn: &Connection, host: &str, c: &Candidate, actor: &Actor, forced: bool,
-                    pins: &Result<Vec<PathBuf>, String>, older_days: u64) -> Result<Removal> {
+                    pins: &Result<Vec<PathBuf>, String>, older_hours: u64) -> Result<Removal> {
     let path = PathBuf::from(&c.path);
     if c.kind != "kache" {
         if let Some(r) = hard_protected(ws, pins, &path) {
@@ -1229,7 +1259,7 @@ fn remove_candidate(ws: &Workspace, conn: &Connection, host: &str, c: &Candidate
         })(),
         "kache" => (|| {
             let bin = ws.caches_dir.join("tools").join(std::env::consts::ARCH).join("kache");
-            let o = Command::new(&bin).args(["gc", "--max-age", &format!("{older_days}d"), "--json"]).env("KACHE_CACHE_DIR", &path).output()?;
+            let o = Command::new(&bin).args(["gc", "--max-age", &format!("{older_hours}h"), "--json"]).env("KACHE_CACHE_DIR", &path).output()?;
             if !o.status.success() {
                 bail!("kache gc failed: {}", String::from_utf8_lossy(&o.stderr).trim());
             }
@@ -1617,10 +1647,10 @@ mod tests {
         // I2: a second GC/removal is refused while the lock is held.
         let held = gc_lock(&ws).unwrap();
         let actor = Actor::new(&ws, "agy", None).unwrap();
-        let err = apply(&ws, &conn, "h", &["tmp"], 1, &actor, &quiet()).unwrap_err();
+        let err = apply(&ws, &conn, "h", &["tmp"], 24, &actor, &quiet()).unwrap_err();
         assert!(format!("{err:#}").contains("gc.lock"));
         drop(held);
-        assert!(apply(&ws, &conn, "h", &["tmp"], 1, &actor, &quiet()).is_ok());
+        assert!(apply(&ws, &conn, "h", &["tmp"], 24, &actor, &quiet()).is_ok());
         // I3: dotted task names keep their full name and same-second archives never collide.
         let repo = ws.state_dir.join("peers/agy/tasks/t1");
         git(&repo, &["init", "-q"]);
@@ -1636,8 +1666,11 @@ mod tests {
         assert!(a1.iter().all(|f| !a2.contains(f)));
     }
     fn age(path: &Path, days: u64) {
+        age_h(path, days * 24)
+    }
+    fn age_h(path: &Path, hours: u64) {
         use std::os::unix::ffi::OsStrExt;
-        let t = (SystemTime::now() - Duration::from_secs(days * 86400)).duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as libc::time_t;
+        let t = (SystemTime::now() - Duration::from_secs(hours * 3600)).duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as libc::time_t;
         let ts = [libc::timespec { tv_sec: t, tv_nsec: 0 }, libc::timespec { tv_sec: t, tv_nsec: 0 }];
         let c = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
         assert_eq!(unsafe { libc::utimensat(libc::AT_FDCWD, c.as_ptr(), ts.as_ptr(), 0) }, 0);
@@ -1660,25 +1693,25 @@ mod tests {
         let a_canon = a.canonicalize().unwrap().display().to_string();
         let actor = Actor::new(&ws, "operator-ui", Some("ui-1".into())).unwrap();
         let plan_file = t.path().join("plan.json");
-        let preview = plan(&ws, &conn, "h", &["tmp"], 3, &quiet()).unwrap();
+        let preview = plan(&ws, &conn, "h", &["tmp"], 72, &quiet()).unwrap();
         assert_eq!(preview.categories["tmp"].iter().filter(|c| !c.live).count(), 2, "{:?}", preview.categories);
         std::fs::write(&plan_file, serde_json::to_vec(&preview).unwrap()).unwrap();
 
         // A preview for another host, other kinds or another age is refused, and so is a file that is not a plan.
-        for (host, kinds, days) in [("other", vec!["tmp"], 3), ("h", vec!["tmp", "builds"], 3), ("h", vec!["builds"], 3), ("h", vec!["tmp"], 7)] {
-            let err = apply_from_plan(&ws, &conn, host, &kinds, days, &actor, &quiet(), &plan_file).unwrap_err();
+        for (host, kinds, hours) in [("other", vec!["tmp"], 72), ("h", vec!["tmp", "builds"], 72), ("h", vec!["builds"], 72), ("h", vec!["tmp"], 168), ("h", vec!["tmp"], 71)] {
+            let err = apply_from_plan(&ws, &conn, host, &kinds, hours, &actor, &quiet(), &plan_file).unwrap_err();
             assert!(format!("{err:#}").contains("preview again"), "{err:#}");
         }
         let junk = t.path().join("junk.json");
         std::fs::write(&junk, "{}").unwrap();
-        assert!(apply_from_plan(&ws, &conn, "h", &["tmp"], 3, &actor, &quiet(), &junk).is_err());
-        assert!(apply_from_plan(&ws, &conn, "h", &["tmp"], 3, &actor, &quiet(), &t.path().join("missing.json")).is_err());
+        assert!(apply_from_plan(&ws, &conn, "h", &["tmp"], 72, &actor, &quiet(), &junk).is_err());
+        assert!(apply_from_plan(&ws, &conn, "h", &["tmp"], 72, &actor, &quiet(), &t.path().join("missing.json")).is_err());
         assert!(a.is_dir() && b.is_dir(), "a refused preview removes nothing");
 
         // After the preview: a new old folder appears, and one listed folder is used again.
         let c = old("old-c");
         std::fs::write(b.join("fresh"), "now").unwrap();
-        let rep = apply_from_plan(&ws, &conn, "h", &["tmp"], 3, &actor, &quiet(), &plan_file).unwrap();
+        let rep = apply_from_plan(&ws, &conn, "h", &["tmp"], 72, &actor, &quiet(), &plan_file).unwrap();
         assert_eq!(rep.removed.iter().map(|r| r.path.clone()).collect::<Vec<_>>(), vec![a_canon], "failed: {:?}", rep.failed);
         assert!(!a.exists(), "the listed, unused folder is removed");
         assert!(b.is_dir(), "a listed folder that changed since is kept");
@@ -1686,7 +1719,7 @@ mod tests {
         let why = rep.skipped.iter().find(|s| s.path.ends_with("old-c")).map(|s| s.live_reasons.join("; ")).unwrap_or_default();
         assert!(why.contains("not listed as removable in the preview"), "{:?}", rep.skipped);
         // Without a plan the same call would have taken it.
-        let rep = apply(&ws, &conn, "h", &["tmp"], 3, &actor, &quiet()).unwrap();
+        let rep = apply(&ws, &conn, "h", &["tmp"], 72, &actor, &quiet()).unwrap();
         assert!(rep.removed.iter().any(|r| r.path.ends_with("old-c")) && !c.exists(), "{:?}", rep.failed);
     }
 
@@ -1719,10 +1752,10 @@ mod tests {
         let actor = Actor::new(&ws, "operator-ui", Some("ui-466".into())).unwrap();
         let plan_file = t.path().join("host-gc").join("h-apply-r466.plan");
 
-        assert!(plan_then_apply(&ws, &conn, "h", &[], 3, &actor, &quiet(), &plan_file).is_err());
+        assert!(plan_then_apply(&ws, &conn, "h", &[], 72, &actor, &quiet(), &plan_file).is_err());
         assert!(!plan_file.exists() && unused.is_dir(), "no kinds: nothing previewed or removed");
 
-        let rep = plan_then_apply(&ws, &conn, "h", &["tmp"], 3, &actor, &quiet(), &plan_file).unwrap();
+        let rep = plan_then_apply(&ws, &conn, "h", &["tmp"], 72, &actor, &quiet(), &plan_file).unwrap();
         assert_eq!(rep.removed.iter().map(|r| r.path.clone()).collect::<Vec<_>>(), vec![unused_canon.clone()], "failed: {:?}", rep.failed);
         assert!(!unused.exists() && used.is_dir());
         let kept = rep.skipped.iter().find(|c| c.path == used_canon).expect("the folder in use is reported as kept");
@@ -1731,7 +1764,7 @@ mod tests {
 
         // The saved preview is the one it removed from: these choices, the unused folder removable, the other in use.
         let saved: Plan = serde_json::from_slice(&std::fs::read(&plan_file).unwrap()).unwrap();
-        assert_eq!((saved.host.as_str(), saved.older_than_days, saved.categories.keys().cloned().collect::<Vec<_>>()), ("h", 3, vec!["tmp".to_string()]));
+        assert_eq!((saved.host.as_str(), saved.older_than_hours, saved.categories.keys().cloned().collect::<Vec<_>>()), ("h", 72, vec!["tmp".to_string()]));
         let listed: Vec<(String, bool)> = saved.categories["tmp"].iter().map(|c| (c.path.clone(), c.live)).collect();
         assert!(listed.contains(&(unused_canon.clone(), false)) && listed.contains(&(used_canon.clone(), true)), "{listed:?}");
 
@@ -1741,9 +1774,72 @@ mod tests {
         assert_eq!((rows[0]["path"].as_str(), rows[0]["actor"].as_str(), rows[0]["session"].as_str()), (Some(unused_canon.as_str()), Some("operator-ui"), Some("ui-466")));
 
         // Pressed again with nothing old and unused left: a new preview, and nothing more is removed.
-        let rep = plan_then_apply(&ws, &conn, "h", &["tmp"], 3, &actor, &quiet(), &plan_file).unwrap();
+        let rep = plan_then_apply(&ws, &conn, "h", &["tmp"], 72, &actor, &quiet(), &plan_file).unwrap();
         assert!(rep.removed.is_empty() && used.is_dir(), "{:?}", rep.removed);
         assert_eq!(audit(&conn, Some("h"), 10).unwrap().len(), 1);
+    }
+
+    /// #466: ages in hours. Nothing under 3 hours is accepted; the recent-change rule follows the
+    /// chosen age up to 24 h, so at 3 h a folder changed 2 h ago is kept and one changed 4 h ago goes
+    /// unless something else marks it in use; at 12 h the 4-hour-old one stays; 1 day is as before.
+    #[test]
+    fn test_item466_hour_ages_floor_and_recent_window() {
+        let _serial = one_at_a_time();
+        let (t, ws, conn) = scratch_ws(false);
+        let actor = Actor::new(&ws, "operator-ui", None).unwrap();
+        let plan_file = t.path().join("plan.json");
+        for hours in [0, 1, 2] {
+            let msg = format!("{:#}", plan(&ws, &conn, "h", &["tmp"], hours, &quiet()).unwrap_err());
+            assert!(msg.contains("at least 3 hours"), "{msg}");
+            assert!(apply(&ws, &conn, "h", &["tmp"], hours, &actor, &quiet()).is_err());
+            assert!(plan_then_apply(&ws, &conn, "h", &["tmp"], hours, &actor, &quiet(), &plan_file).is_err());
+        }
+        assert!(!plan_file.exists());
+        let h = |n: u64| Duration::from_secs(n * 3600);
+        assert_eq!([3, 12, 24, 168, 1].map(recent_window), [h(3), h(12), h(24), h(24), h(3)]);
+        assert_eq!([3, 12, 24, 168].map(age_words), ["3 h", "12 h", "1 day", "7 days"]);
+
+        let scratch = ws.work_dir.join("scratch");
+        let made = |name: &str, hours: u64| {
+            let d = scratch.join(name);
+            std::fs::create_dir_all(&d).unwrap();
+            std::fs::write(d.join("f"), "x").unwrap();
+            age_h(&d.join("f"), hours);
+            age_h(&d, hours);
+            d.canonicalize().unwrap()
+        };
+        let (two, four, four_used) = (made("two-h", 2), made("four-h", 4), made("four-h-used", 4));
+        conn.execute(
+            "INSERT INTO jobs (name, unit_name, host, peer_id, workdir, locks_json, command, log_path, exit_file, status, started_at, last_checked_at)
+             VALUES ('j', 'u-466h', 'local', 'agy', ?1, '[]', 'sleep 1', 'l', 'e', 'running', 't', 't')",
+            params![four_used.display().to_string()],
+        )
+        .unwrap();
+        let job = conn.last_insert_rowid();
+
+        // The recent-change reason at each window: 2 h is recent at 3 h; 4 h is not, but is at 12 h and 24 h.
+        let why = |hours: u64, p: &Path| LiveContext::load(&ws, &conn, &quiet(), false).unwrap().for_age(hours).candidate(&ws, &conn, "tmp", p, None).live_reasons;
+        assert!(why(3, &two).iter().any(|r| r.ends_with("min ago (within 3 h)") && is_recent_reason(r)), "{:?}", why(3, &two));
+        assert!(why(3, &four).is_empty(), "{:?}", why(3, &four));
+        assert!(why(12, &four).iter().any(|r| r.ends_with("(within 12 h)")));
+        assert!(why(24, &four).iter().any(|r| r.ends_with("(within 24 h)")), "1 day keeps the 24 h rule");
+        assert!(why(3, &four_used).iter().any(|r| r.contains(&format!("active job #{job}"))), "{:?}", why(3, &four_used));
+
+        // 12 h: nothing here is old enough.
+        let rep = plan_then_apply(&ws, &conn, "h", &["tmp"], 12, &actor, &quiet(), &plan_file).unwrap();
+        assert!(rep.removed.is_empty() && two.is_dir() && four.is_dir() && four_used.is_dir(), "{:?}", rep.removed);
+        // 3 h: only the unused 4-hour-old folder goes; the 2-hour-old one is not even a candidate.
+        let rep = plan_then_apply(&ws, &conn, "h", &["tmp"], 3, &actor, &quiet(), &plan_file).unwrap();
+        assert_eq!(rep.removed.iter().map(|r| r.path.clone()).collect::<Vec<_>>(), vec![four.display().to_string()], "failed: {:?}", rep.failed);
+        assert!(!four.exists() && two.is_dir() && four_used.is_dir());
+        assert!(!rep.skipped.iter().any(|c| Path::new(&c.path) == two), "{:?}", rep.skipped);
+        let kept = rep.skipped.iter().find(|c| Path::new(&c.path) == four_used).expect("the folder in use is reported as kept");
+        assert!(kept.live && kept.live_reasons.iter().any(|r| r.contains(&format!("active job #{job}"))), "{kept:?}");
+        let saved: Plan = serde_json::from_slice(&std::fs::read(&plan_file).unwrap()).unwrap();
+        assert_eq!(saved.older_than_hours, 3);
+        // A preview for 3 h is never applied as 12 h, or the other way round.
+        let err = apply_from_plan(&ws, &conn, "h", &["tmp"], 12, &actor, &quiet(), &plan_file).unwrap_err();
+        assert!(format!("{err:#}").contains("3 h, not for host h, kinds tmp and 12 h"), "{err:#}");
     }
 
     /// Container mounts: a mount of the repo, state or cache root (or above them) is broad context and
@@ -1796,7 +1892,7 @@ mod tests {
             ("aaaaaaaaaaaaaaaa", "duel", true, vec![root.clone()]),
             ("bbbbbbbbbbbbbbbb", "old-wip", false, vec![root.clone(), sub.clone()]),
         ]);
-        let preview = plan(&ws, &conn, "h", &["builds"], 3, &Probes { docker, ..quiet() }).unwrap();
+        let preview = plan(&ws, &conn, "h", &["builds"], 72, &Probes { docker, ..quiet() }).unwrap();
         let c = preview.categories["builds"].iter().find(|c| c.path == x.display().to_string()).expect("builds/x listed");
         assert!(!c.live, "{:?}", c.live_reasons);
     }
@@ -1826,13 +1922,13 @@ mod tests {
 
         // Sized by private bytes (500), not by the 1234 bytes of unused entries; kache's hint is shown.
         set_kache(500, 0);
-        let preview = plan(&ws, &conn, "h", &["kache"], 3, &quiet()).unwrap();
+        let preview = plan(&ws, &conn, "h", &["kache"], 72, &quiet()).unwrap();
         let c = &preview.categories["kache"][0];
         assert_eq!((c.bytes, c.live), (500, false), "{c:?}");
         assert!(notes(c).contains("1.2 KiB") && notes(c).contains("kache suggests next: kache clean --tracked --stale 14d --dry-run"), "{c:?}");
 
         // kache reclaims 0: reported as 0 and skipped, with its result and hint; the audit row says 0.
-        let rep = apply(&ws, &conn, "h", &["kache"], 3, &actor, &quiet()).unwrap();
+        let rep = apply(&ws, &conn, "h", &["kache"], 72, &actor, &quiet()).unwrap();
         assert!(rep.removed.is_empty() && rep.failed.is_empty(), "{:?} {:?}", rep.removed, rep.failed);
         assert_eq!(rep.skipped.len(), 1);
         let s = &rep.skipped[0];
@@ -1846,23 +1942,23 @@ mod tests {
 
         // kache reclaims 321: removed shows 321, the bytes freed, not the preview's 500.
         set_kache(500, 321);
-        let rep = apply(&ws, &conn, "h", &["kache"], 3, &actor, &quiet()).unwrap();
+        let rep = apply(&ws, &conn, "h", &["kache"], 72, &actor, &quiet()).unwrap();
         assert_eq!(rep.removed.iter().map(|r| (r.kind.as_str(), r.bytes)).collect::<Vec<_>>(), vec![("kache", 321)], "{:?}", rep.skipped);
         assert_eq!(audit(&conn, Some("h"), 1).unwrap()[0]["bytes"].as_u64(), Some(321));
 
         // No private bytes at all: kept with the reason and hint, and kache gc is not run.
         set_kache(0, 0);
-        let preview = plan(&ws, &conn, "h", &["kache"], 3, &quiet()).unwrap();
+        let preview = plan(&ws, &conn, "h", &["kache"], 72, &quiet()).unwrap();
         let c = &preview.categories["kache"][0];
         assert!(c.live && c.bytes == 0, "{c:?}");
         assert!(c.live_reasons[0].starts_with("kache can free nothing on disk now") && c.live_reasons[0].contains("kache clean --tracked"), "{c:?}");
         let rows = audit(&conn, Some("h"), 10).unwrap().len();
-        let rep = apply(&ws, &conn, "h", &["kache"], 3, &actor, &quiet()).unwrap();
+        let rep = apply(&ws, &conn, "h", &["kache"], 72, &actor, &quiet()).unwrap();
         assert!(rep.removed.is_empty() && rep.skipped.len() == 1 && audit(&conn, Some("h"), 10).unwrap().len() == rows);
 
         // A gc result without the reclaimed bytes is a failure, not a removal.
         fake(&tools, "kache", &format!(r#"case "$1" in list) echo '{{"entries":[{{"size":7,"last_accessed":"2026-01-01 00:00:00"}}]}}';; stats) echo '{{"disk":{{"disk_private_bytes":7}}}}';; gc) echo '{{"entries_evicted":1}}';; esac"#));
-        let rep = apply(&ws, &conn, "h", &["kache"], 3, &actor, &quiet()).unwrap();
+        let rep = apply(&ws, &conn, "h", &["kache"], 72, &actor, &quiet()).unwrap();
         assert!(rep.removed.is_empty() && rep.failed.len() == 1, "{:?}", rep.failed);
         assert!(rep.failed[0]["error"].as_str().unwrap().contains("did not say how many disk bytes"));
     }

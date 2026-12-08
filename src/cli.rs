@@ -354,9 +354,12 @@ pub enum Commands {
         /// Comma-separated kinds: worktrees, task-caches, builds, tmp, kache (plan default: all)
         #[arg(long, value_delimiter = ',')]
         kinds: Vec<String>,
-        /// Only paths untouched for at least N days (minimum 1, default 1 = 24h)
-        #[arg(long, default_value_t = 1)]
-        older_than_days: u64,
+        /// Only paths untouched for at least N days (default 1 = 24 h)
+        #[arg(long, conflicts_with = "older_than_hours")]
+        older_than_days: Option<u64>,
+        /// Only paths untouched for at least N hours (minimum 3); a path changed within that time (at most 24 h) is in use
+        #[arg(long)]
+        older_than_hours: Option<u64>,
         /// Who is removing: a configured peer, operator, or operator-ui
         #[arg(long)]
         actor: Option<String>,

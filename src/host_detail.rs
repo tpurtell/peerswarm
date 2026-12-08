@@ -151,9 +151,9 @@ pub fn get(ws: &Workspace, conn: &Connection, host: &str, what: &str, limit: Opt
             // The choices it ran with, from the preview it removed from (there once that preview is made).
             let plan = read_json(&gc_file(ws, &host, &format!("apply-{request_id}.plan")));
             let kinds: Option<Vec<&str>> = plan.as_ref().map(|p| gc::KINDS.iter().copied().filter(|k| p["categories"].get(*k).is_some()).collect());
-            let days = plan.as_ref().and_then(|p| p["older_than_days"].as_u64());
+            let hours = plan.as_ref().and_then(|p| p["older_than_hours"].as_u64());
             (200, json!({ "host": host, "state": state, "job_id": job.id, "request_id": request_id, "started_at": job.started_at,
-                          "kinds": kinds, "older_than_days": days, "result": result }))
+                          "kinds": kinds, "older_than_hours": hours, "result": result }))
         }
         "gc/audit" => match gc::audit(conn, Some(&host), limit.unwrap_or(20).clamp(1, 100)) {
             Ok(rows) => (200, json!({ "host": host, "rows": rows })),
@@ -163,7 +163,12 @@ pub fn get(ws: &Workspace, conn: &Connection, host: &str, what: &str, limit: Opt
     }
 }
 
-/// The kinds and age of a cleanup request, checked by #73's own parser.
+/// A cleanup with no age chosen: paths untouched for 12 hours (#466).
+const DEFAULT_AGE_HOURS: u64 = 12;
+/// The oldest age a request may name: a year.
+const MAX_AGE_HOURS: u64 = 365 * 24;
+
+/// The kinds and age (hours) of a cleanup request, checked by #73's own parser and gc's floor.
 fn gc_request(body: &Value, need_kinds: bool) -> std::result::Result<(String, String), Reply> {
     let raw: Vec<String> = match &body["kinds"] {
         Value::Null => Vec::new(),
@@ -175,11 +180,17 @@ fn gc_request(body: &Value, need_kinds: bool) -> std::result::Result<(String, St
     if kinds.is_empty() {
         return Err(err(400, "bad_request", "choose at least one kind to remove"));
     }
-    let days = match &body["older_than_days"] {
-        Value::Null => 14,
-        d => d.as_u64().filter(|d| (1..=365).contains(d)).ok_or_else(|| err(400, "bad_request", "older_than_days must be 1 to 365"))?,
+    // An age in days comes from a page older than #466's hours: refuse it rather than guess.
+    if !body["older_than_days"].is_null() {
+        return Err(err(400, "stale_page", "This page is out of date. Reload it, then choose the age again."));
+    }
+    let hours = match &body["older_than_hours"] {
+        Value::Null => DEFAULT_AGE_HOURS,
+        h => h.as_u64().filter(|h| (gc::MIN_AGE_HOURS..=MAX_AGE_HOURS).contains(h)).ok_or_else(|| {
+            err(400, "bad_request", &format!("older_than_hours must be {} to {MAX_AGE_HOURS}", gc::MIN_AGE_HOURS))
+        })?,
     };
-    Ok((kinds.join(","), days.to_string()))
+    Ok((kinds.join(","), hours.to_string()))
 }
 
 /// `POST /api/host/<host>/<what>`: storage/refresh | gc/plan | gc/run. The caller is already a
@@ -208,7 +219,7 @@ pub fn post(ws: &Workspace, conn: &Connection, host: &str, what: &str, body: &Va
             queued(base(&["disk", "--scan-out", &out]).and_then(|cmd| launch(&name, cmd, MAX_RUN_SECS)))
         }
         "gc/plan" => {
-            let (kinds, days) = match gc_request(body, false) {
+            let (kinds, hours) = match gc_request(body, false) {
                 Ok(x) => x,
                 Err(reply) => return reply,
             };
@@ -217,10 +228,10 @@ pub fn post(ws: &Workspace, conn: &Connection, host: &str, what: &str, body: &Va
                 return err(409, "busy", "A preview is already being worked out for this host.");
             }
             let out = gc_file(ws, &host, "plan").display().to_string();
-            queued(base(&["gc", "--plan", "--host", &host, "--kinds", &kinds, "--older-than-days", &days, "--out", &out]).and_then(|cmd| launch(&name, cmd, MAX_RUN_SECS)))
+            queued(base(&["gc", "--plan", "--host", &host, "--kinds", &kinds, "--older-than-hours", &hours, "--out", &out]).and_then(|cmd| launch(&name, cmd, MAX_RUN_SECS)))
         }
         "gc/run" => {
-            let (kinds, days) = match gc_request(body, true) {
+            let (kinds, hours) = match gc_request(body, true) {
                 Ok(x) => x,
                 Err(reply) => return reply,
             };
@@ -240,7 +251,7 @@ pub fn post(ws: &Workspace, conn: &Connection, host: &str, what: &str, body: &Va
             // what that preview listed, each path checked again just before it goes (`gc --plan-out`).
             let plan = gc_file(ws, &host, &format!("apply-{rid}.plan")).display().to_string();
             let out = gc_file(ws, &host, &format!("apply-{rid}")).display().to_string();
-            let mut cmd = match base(&["gc", "--apply", "--plan-out", &plan, "--host", &host, "--kinds", &kinds, "--older-than-days", &days, "--actor", "operator-ui", "--out", &out]) {
+            let mut cmd = match base(&["gc", "--apply", "--plan-out", &plan, "--host", &host, "--kinds", &kinds, "--older-than-hours", &hours, "--actor", "operator-ui", "--out", &out]) {
                 Ok(cmd) => cmd,
                 Err(e) => return queued(Err(e)),
             };
@@ -552,15 +563,15 @@ mod tests {
         let host = gc::check_host(&ws, None).unwrap();
         let h = slug(&host);
         let mut calls = Calls::new();
-        let body = json!({ "kinds": ["worktrees", "kache"], "older_than_days": 30 });
+        let body = json!({ "kinds": ["worktrees", "kache"], "older_than_hours": 3 });
         assert_eq!(post(&ws, &conn, &host, "gc/plan", &body, Some("ui-abc"), &mut recorder(&mut calls)).0, 200);
         let plan_out = gc_file(&ws, &host, "plan").display().to_string();
         assert_eq!(calls[0].0, format!("host-gc-plan-{h}"));
-        assert_eq!(calls[0].1[3..], ["gc", "--plan", "--host", &host, "--kinds", "worktrees,kache", "--older-than-days", "30", "--out", &plan_out].map(String::from));
+        assert_eq!(calls[0].1[3..], ["gc", "--plan", "--host", &host, "--kinds", "worktrees,kache", "--older-than-hours", "3", "--out", &plan_out].map(String::from));
         assert!(!calls[0].1.iter().any(|a| a == "--apply" || a == "--actor"), "a preview never removes");
-        // No kinds: preview everything. Remove needs a choice.
+        // No kinds: preview everything; no age: 12 hours. Remove needs a choice.
         post(&ws, &conn, &host, "gc/plan", &json!({}), None, &mut recorder(&mut calls));
-        assert!(calls[1].1.contains(&gc::KINDS.join(",")) && calls[1].1.contains(&"14".to_string()), "{:?}", calls[1]);
+        assert!(calls[1].1.contains(&gc::KINDS.join(",")) && calls[1].1.ends_with(&["--older-than-hours".into(), "12".into(), "--out".into(), plan_out.clone()]), "{:?}", calls[1]);
 
         for (bad, why) in [
             (json!({ "kinds": [], "request_id": "abcdefgh1234" }), "no kinds"),
@@ -569,10 +580,17 @@ mod tests {
             (json!({ "kinds": ["tmp"], "request_id": "abc; rm -rf" }), "bad request id"),
             (json!({ "kinds": ["tmp", "everything"], "request_id": "abcdefgh1234" }), "unknown kind"),
             (json!({ "kinds": "tmp", "request_id": "abcdefgh1234" }), "kinds not a list"),
-            (json!({ "kinds": ["tmp"], "older_than_days": 0, "request_id": "abcdefgh1234" }), "zero days"),
-            (json!({ "kinds": ["tmp"], "older_than_days": "7; x", "request_id": "abcdefgh1234" }), "days not a number"),
+            (json!({ "kinds": ["tmp"], "older_than_hours": 0, "request_id": "abcdefgh1234" }), "zero hours"),
+            (json!({ "kinds": ["tmp"], "older_than_hours": 2, "request_id": "abcdefgh1234" }), "under the 3-hour floor"),
+            (json!({ "kinds": ["tmp"], "older_than_hours": 8761, "request_id": "abcdefgh1234" }), "over a year"),
+            (json!({ "kinds": ["tmp"], "older_than_hours": "12; x", "request_id": "abcdefgh1234" }), "hours not a number"),
+            (json!({ "kinds": ["tmp"], "older_than_hours": 2.5, "request_id": "abcdefgh1234" }), "hours not whole"),
+            (json!({ "kinds": ["tmp"], "older_than_days": 3, "request_id": "abcdefgh1234" }), "days from an old page"),
         ] {
             assert_eq!(post(&ws, &conn, &host, "gc/run", &bad, None, &mut recorder(&mut calls)).0, 400, "{why}");
+            if bad.get("older_than_hours").is_some() || bad.get("older_than_days").is_some() {
+                assert_eq!(post(&ws, &conn, &host, "gc/plan", &bad, None, &mut recorder(&mut calls)).0, 400, "preview: {why}");
+            }
         }
         assert_eq!(calls.len(), 2);
         // The old two-step removal from a shown preview is gone: no request removes without being gc/run.
@@ -582,7 +600,7 @@ mod tests {
         // One press needs no preview: one job previews and removes from that same preview (#466).
         // A preview being worked out, or an old one on file, changes nothing about it.
         let planning = add_job(&conn, &format!("host-gc-plan-{h}"), "running", "2026-12-03T10:00:00Z");
-        let body = json!({ "kinds": ["tmp", "builds"], "older_than_days": 7, "request_id": "abcdefgh1234" });
+        let body = json!({ "kinds": ["tmp", "builds"], "older_than_hours": 12, "request_id": "abcdefgh1234" });
         let (status, v) = post(&ws, &conn, &host, "gc/run", &body, Some("ui-0123abcd"), &mut recorder(&mut calls));
         assert_eq!((status, v["job_id"].as_i64()), (200, Some(103)), "{v}");
         conn.execute("UPDATE jobs SET status = 'succeeded' WHERE id = ?1", params![planning]).unwrap();
@@ -591,7 +609,7 @@ mod tests {
         let out = gc_file(&ws, &host, "apply-abcdefgh1234").display().to_string();
         let plan = gc_file(&ws, &host, "apply-abcdefgh1234.plan");
         assert_eq!(cmd[1..3], ["--root".to_string(), ws.repo_root.display().to_string()]);
-        assert_eq!(cmd[3..], ["gc", "--apply", "--plan-out", &plan.display().to_string(), "--host", &host, "--kinds", "builds,tmp", "--older-than-days", "7", "--actor", "operator-ui", "--out", &out, "--session", "ui-0123abcd"].map(String::from));
+        assert_eq!(cmd[3..], ["gc", "--apply", "--plan-out", &plan.display().to_string(), "--host", &host, "--kinds", "builds,tmp", "--older-than-hours", "12", "--actor", "operator-ui", "--out", &out, "--session", "ui-0123abcd"].map(String::from));
         assert!(!cmd.iter().any(|a| a == "--force" || a == "--from-plan"), "{cmd:?}");
         assert!(plan.starts_with(&ws.work_dir) && !plan.exists(), "the job writes its own preview; the server writes nothing");
 
@@ -605,17 +623,17 @@ mod tests {
         assert_eq!(calls.len(), 3);
         let (_, v) = get(&ws, &conn, &host, "gc/apply", None);
         assert_eq!((v["state"].as_str(), v["request_id"].as_str(), v["started_at"].as_str()), (Some("running"), Some("abcdefgh1234"), Some("2026-12-03T10:00:00Z")));
-        assert!(v["kinds"].is_null() && v["older_than_days"].is_null(), "no choices until the job saved its preview: {v}");
+        assert!(v["kinds"].is_null() && v["older_than_hours"].is_null(), "no choices until the job saved its preview: {v}");
 
         // Done: the job's own result and preview are returned, so the page shows them on a later visit.
         conn.execute("UPDATE jobs SET status = 'succeeded' WHERE id = ?1", params![id]).unwrap();
         assert_eq!(get(&ws, &conn, &host, "gc/apply", None).1["state"], "failed", "no result file is not a success");
         std::fs::create_dir_all(plan.parent().unwrap()).unwrap();
-        std::fs::write(&plan, json!({ "host": host, "generated_at": now_iso(), "older_than_days": 7, "duration_ms": 1, "categories": { "tmp": [], "builds": [] } }).to_string()).unwrap();
+        std::fs::write(&plan, json!({ "host": host, "generated_at": now_iso(), "older_than_hours": 12, "duration_ms": 1, "categories": { "tmp": [], "builds": [] } }).to_string()).unwrap();
         std::fs::write(&out, r#"{"removed":[{"kind":"tmp","path":"/x","bytes":5}],"skipped":[{"kind":"tmp","path":"/y","live":true,"live_reasons":["active job #7"]}],"failed":[]}"#).unwrap();
         let (_, v) = get(&ws, &conn, &host, "gc/apply", None);
         assert_eq!((v["state"].as_str(), v["result"]["removed"][0]["bytes"].as_u64(), v["result"]["skipped"][0]["live_reasons"][0].as_str()), (Some("ready"), Some(5), Some("active job #7")));
-        assert_eq!((v["kinds"].clone(), v["older_than_days"].as_u64()), (json!(["builds", "tmp"]), Some(7)));
+        assert_eq!((v["kinds"].clone(), v["older_than_hours"].as_u64()), (json!(["builds", "tmp"]), Some(12)));
         let (_, v) = post(&ws, &conn, &host, "gc/run", &body, None, &mut recorder(&mut calls));
         assert_eq!((v["job_id"].as_i64(), v["already_received"].as_bool(), calls.len()), (Some(id), Some(true), 3), "a finished press sent again starts nothing");
 
@@ -630,12 +648,12 @@ mod tests {
         let host = gc::check_host(&ws, None).unwrap();
         let (_, v) = get(&ws, &conn, &host, "gc/plan", None);
         assert_eq!((v["state"].as_str(), v["plan"].is_null(), v["kinds"].as_array().map(|k| k.len())), (Some("never"), true, Some(gc::KINDS.len())));
-        let plan = gc::plan(&ws, &conn, &host, &gc::KINDS, 7, &gc::Probes { systemctl: "true".into(), docker: "true".into(), gh: "true".into() }).unwrap();
+        let plan = gc::plan(&ws, &conn, &host, &gc::KINDS, 12, &gc::Probes { systemctl: "true".into(), docker: "true".into(), gh: "true".into() }).unwrap();
         let file = gc_file(&ws, &host, "plan");
         std::fs::create_dir_all(file.parent().unwrap()).unwrap();
         std::fs::write(&file, serde_json::to_vec(&plan).unwrap()).unwrap();
         let (_, v) = get(&ws, &conn, &host, "gc/plan", None);
-        assert_eq!((v["state"].as_str(), v["plan"]["older_than_days"].as_u64()), (Some("ready"), Some(7)));
+        assert_eq!((v["state"].as_str(), v["plan"]["older_than_hours"].as_u64()), (Some("ready"), Some(12)));
 
         for (n, h) in [(1, host.as_str()), (2, "farbox"), (3, host.as_str())] {
             conn.execute(

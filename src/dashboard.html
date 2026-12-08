@@ -4129,10 +4129,11 @@ function renderHw() {
 // result is kept, so it shows after a reload or a later visit. Preview is optional and removes nothing.
 const HOST_TABS = [['now', 'Now'], ['storage', 'Storage'], ['clean', 'Clean up'], ['jobs', 'Jobs']];
 const HOST_KINDS = [['worktrees', 'Stale worktrees'], ['task-caches', 'Task cache folders'], ['builds', 'Stale builds'], ['tmp', 'Old scratch'], ['kache', 'Old kache entries']];
-const HOST_DAYS = [1, 3, 7];
+const HOST_HOURS = [3, 12, 24];   // untouched for at least: the server refuses under 3 hours, and a path changed within the age is kept
+function hostAge(h) { h = Number(h) || 0; return h % 24 === 0 ? `${h / 24} day${h === 24 ? '' : 's'}` : `${h} hours`; }
 let HOST_OPEN = null, HOST_TAB = 'now', HOST_TIMER = null;
 const HOSTD = {};   // what the server said about each host, and what is chosen on its Clean up tab
-function hostState(h) { return HOSTD[h] ||= { storage: null, plan: null, apply: null, audit: null, kinds: HOST_KINDS.map(k => k[0]), days: 7, busy: '', err: '', stale: false, rid: null }; }
+function hostState(h) { return HOSTD[h] ||= { storage: null, plan: null, apply: null, audit: null, kinds: HOST_KINDS.map(k => k[0]), hours: 12, busy: '', err: '', stale: false, rid: null }; }
 function hostSize(b) { b = Number(b) || 0; const u = ['B', 'KiB', 'MiB', 'GiB', 'TiB']; let i = 0; while (b >= 1024 && i < 4) { b /= 1024; i++; } return (i === 0 || b >= 10 ? Math.round(b) : b.toFixed(1)) + ' ' + u[i]; }
 function hostIsLocal(h) { const n = String(SNAP?.hostname || ''); return !!h && (h === n || h === n.split('.')[0]); }
 function hostTele(h) { return (SNAP?.host_telemetry || []).find(x => x.host === h) || null; }
@@ -4185,7 +4186,7 @@ async function hostLoad() { // read what the open tab shows; while a job is runn
     const was = s[w]; s[w] = got[i];
     if (w === 'plan' && !was && got[i].state === 'ready' && got[i].plan) {   // a preview made earlier: show it with the choices it was made for
       s.kinds = HOST_KINDS.map(k => k[0]).filter(k => k in (got[i].plan.categories || {}));
-      if (HOST_DAYS.includes(got[i].plan.older_than_days)) s.days = got[i].plan.older_than_days;
+      if (HOST_HOURS.includes(got[i].plan.older_than_hours)) s.hours = got[i].plan.older_than_hours;
     }
     if (w === 'apply' && was && was.state === 'running' && got[i].state !== 'running') s.stale = true;   // the sizes were measured before this cleanup
   });
@@ -4217,9 +4218,9 @@ function hostPlanView(s) { // the last preview, and whether it still matches the
   const kinds = order.filter(k => k in cats), rows = kinds.flatMap(k => (cats[k] || []).map(c => ({ ...c, kind: k })));
   const removable = rows.filter(c => !c.live), kept = rows.filter(c => c.live);
   const old = !!plan && !(Date.now() - ms(plan.generated_at) <= HOST_PREVIEW_MS);   // also when its time cannot be read
-  const current = !!plan && !old && s.plan.state === 'ready' && kinds.join() === order.filter(k => s.kinds.includes(k)).join() && plan.older_than_days === s.days
+  const current = !!plan && !old && s.plan.state === 'ready' && kinds.join() === order.filter(k => s.kinds.includes(k)).join() && plan.older_than_hours === s.hours
     && !(s.apply && s.apply.job_id > s.plan.job_id);   // a cleanup ran after this preview: preview again
-  return { plan, kinds, days: plan ? plan.older_than_days : null, removable, kept, bytes: removable.reduce((a, c) => a + (c.bytes || 0), 0), current, old };
+  return { plan, kinds, hours: plan ? plan.older_than_hours : null, removable, kept, bytes: removable.reduce((a, c) => a + (c.bytes || 0), 0), current, old };
 }
 function hostPath(p) { const s = String(p || ''), i = s.indexOf('peerswarm.state/'); return i >= 0 ? s.slice(i + 16) : s; }
 function hostNow(h) {
@@ -4286,13 +4287,13 @@ function hostClean(h) {
   else if (v.plan) {
     const n = v.removable.length;
     plan = `<div class="hrow"><div class="meta"><b class="num" style="font-size:16px;color:var(--tx)">${n ? `${n} path${n === 1 ? '' : 's'} · ${esc(hostSize(v.bytes))} would be removed` : 'Nothing to remove'}</b>${v.kept.length ? pill('', `${v.kept.length} kept, in use`) : ''}</div>
-        <div class="t3">Previewed ${esc(agoWords(v.plan.generated_at))} for paths untouched for ${v.days} day${v.days === 1 ? '' : 's'} or more. Clean up checks everything again when it runs.</div></div>
+        <div class="t3">Previewed ${esc(agoWords(v.plan.generated_at))} for paths untouched for ${esc(hostAge(v.hours))} or more. Clean up checks everything again when it runs.</div></div>
       ${group(v.removable)}${v.kept.length ? `<div class="subh">Kept because in use<span class="ct">${v.kept.length}</span></div>${v.kept.slice(0, 8).map(cand).join('')}${more(v.kept, 8)}` : ''}`;
   }
   const a = s.apply, res = a && a.result;
   const sum = (list) => (list || []).reduce((x, c) => x + (c.bytes || 0), 0);
   const kindWords = (a && Array.isArray(a.kinds) ? HOST_KINDS.filter(([k]) => a.kinds.includes(k)).map(([, label]) => label) : []).join(', ');
-  const ran = a && a.started_at ? `<div class="t3">Started ${esc(agoWords(a.started_at))}${kindWords ? ` · ${esc(kindWords)}` : ''}${a.older_than_days ? `, untouched for ${a.older_than_days} day${a.older_than_days === 1 ? '' : 's'} or more` : ''}</div>` : '';
+  const ran = a && a.started_at ? `<div class="t3">Started ${esc(agoWords(a.started_at))}${kindWords ? ` · ${esc(kindWords)}` : ''}${a.older_than_hours ? `, untouched for ${esc(hostAge(a.older_than_hours))} or more` : ''}</div>` : '';
   const why = (c) => (c.live_reasons || []).length ? (c.live ? 'In use: ' : '') + c.live_reasons.join('; ') : (c.notes || []).join('; ') || 'changed since the preview';
   const removed = (res && res.removed) || [], kept = (res && res.skipped) || [];
   const done = !res ? '' : `${removed.length ? `<div class="subh">Removed<span class="ct">${removed.length}</span><span class="spacer"></span><span class="ct">${esc(hostSize(sum(removed)))}</span></div>`
@@ -4311,9 +4312,9 @@ function hostClean(h) {
       || `<div class="empty">${s.audit && s.audit.state === 'error' ? esc(s.audit.error) : 'Nothing has been removed on this host yet.'}</div>`}</div></div>`;
   return `<div class="card"><div class="card-b hpad">
       <div class="chips" role="group" aria-label="What to clean up">${HOST_KINDS.map(([k, label]) => `<button class="chip" aria-pressed="${s.kinds.includes(k)}" data-act="host-kind" data-kind="${k}" ${busy ? 'disabled' : ''}>${esc(label)}</button>`).join('')}</div>
-      <div class="chips" role="group" aria-label="Untouched for at least"><span class="t2" style="align-self:center">Untouched for</span>${HOST_DAYS.map(n => `<button class="chip" aria-pressed="${s.days === n}" data-act="host-days" data-days="${n}" ${busy ? 'disabled' : ''}>${n} day${n === 1 ? '' : 's'}</button>`).join('')}</div>
+      <div class="chips" role="group" aria-label="Untouched for at least"><span class="t2" style="align-self:center">Untouched for</span>${HOST_HOURS.map(n => `<button class="chip" aria-pressed="${s.hours === n}" data-act="host-hours" data-hours="${n}" ${busy ? 'disabled' : ''}>${hostAge(n)}</button>`).join('')}</div>
       <div class="acts"><button class="btn primary" data-act="host-run" ${busy || !s.kinds.length ? 'disabled' : ''}>Clean up</button><button class="btn" data-act="host-plan" ${busy || !s.kinds.length ? 'disabled' : ''}>${v.plan && v.current ? 'Preview again' : 'Preview'}</button></div>
-      <div class="t3">Clean up removes only what is not in use, in the background, and keeps the result here. Preview shows what would go and removes nothing.</div>
+      <div class="t3">Clean up removes only what is not in use (anything changed within the chosen time counts as in use), in the background, and keeps the result here. Preview shows what would go and removes nothing.</div>
       ${s.err ? `<div class="t2" style="color:var(--crit)">${esc(s.err)}</div>` : ''}</div>
     ${plan ? `<div class="list hlist">${plan}</div>` : ''}</div>${last}${audit}`;
 }
@@ -4345,13 +4346,13 @@ const HOST_ACT = {
   'host-tab'(d) { setHostTab(d.tab); },
   'host-scan'() { if (!HOST_OPEN) return; hostState(HOST_OPEN).stale = false; hostPost('storage/refresh'); },
   'host-kind'(d) { if (!HOST_OPEN) return; const s = hostState(HOST_OPEN); s.kinds = s.kinds.includes(d.kind) ? s.kinds.filter(k => k !== d.kind) : s.kinds.concat(d.kind); renderHost(); },
-  'host-days'(d) { if (!HOST_OPEN) return; const s = hostState(HOST_OPEN); if (HOST_DAYS.includes(Number(d.days))) s.days = Number(d.days); renderHost(); },
-  'host-plan'() { if (!HOST_OPEN) return; const s = hostState(HOST_OPEN); if (!s.kinds.length) return; hostPost('gc/plan', { kinds: HOST_KINDS.map(k => k[0]).filter(k => s.kinds.includes(k)), older_than_days: s.days }); },
+  'host-hours'(d) { if (!HOST_OPEN) return; const s = hostState(HOST_OPEN); if (HOST_HOURS.includes(Number(d.hours))) s.hours = Number(d.hours); renderHost(); },
+  'host-plan'() { if (!HOST_OPEN) return; const s = hostState(HOST_OPEN); if (!s.kinds.length) return; hostPost('gc/plan', { kinds: HOST_KINDS.map(k => k[0]).filter(k => s.kinds.includes(k)), older_than_hours: s.hours }); },
   async 'host-run'() { // one press: the server previews and removes from that preview in one job; there is nothing more to confirm
     if (!HOST_OPEN) return; const s = hostState(HOST_OPEN);
     if (!s.kinds.length || s.busy || [s.plan, s.apply].some(x => x && x.state === 'running')) return;
     s.rid ||= hostRid();   // kept until the server takes this press, so sending it again cannot start a second cleanup
-    const out = await hostPost('gc/run', { kinds: HOST_KINDS.map(k => k[0]).filter(k => s.kinds.includes(k)), older_than_days: s.days, request_id: s.rid });
+    const out = await hostPost('gc/run', { kinds: HOST_KINDS.map(k => k[0]).filter(k => s.kinds.includes(k)), older_than_hours: s.hours, request_id: s.rid });
     if (out && out.job_id != null) s.rid = null;   // taken: the next press is a new cleanup
   },
 };

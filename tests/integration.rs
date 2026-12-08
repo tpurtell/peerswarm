@@ -1370,7 +1370,10 @@ fn test_gc73_plan_apply_audit_and_worktree_remove() {
         (vec!["gc", "--apply", "--kinds", "tmp"], "needs --actor"),
         (vec!["gc", "--apply", "--kinds", "tmp", "--actor", "mallory"], "unknown --actor"),
         (vec!["gc", "--apply", "--actor", "codex"], "needs --kinds"),
-        (vec!["gc", "--apply", "--kinds", "tmp", "--actor", "codex", "--older-than-days", "0"], "at least 1"),
+        (vec!["gc", "--apply", "--kinds", "tmp", "--actor", "codex", "--older-than-days", "0"], "at least 3 hours"),
+        (vec!["gc", "--apply", "--kinds", "tmp", "--actor", "codex", "--older-than-hours", "2"], "at least 3 hours"),
+        (vec!["gc", "--plan", "--older-than-hours", "2"], "at least 3 hours"),
+        (vec!["gc", "--plan", "--older-than-hours", "3", "--older-than-days", "1"], "cannot be used with"),
         (vec!["gc", "--apply", "--kinds", "tmp", "--actor", "codex", "--host", "elsewhere.example"], "only this host"),
         (vec!["gc", "--apply", "--kinds", "trash", "--actor", "codex"], "unknown gc kind"),
     ] {
@@ -1406,7 +1409,7 @@ fn test_gc73_plan_apply_audit_and_worktree_remove() {
     }
     assert!(!wt_old.exists() && !c.join("builds/old-build").exists() && !c.join("old-task-cache").exists());
     assert_eq!(std::fs::read_to_string(&kache_log).unwrap().trim(),
-        format!("gc --max-age 3d --json KACHE_CACHE_DIR={}", c.join("kache").join(arch).display()));
+        format!("gc --max-age 72h --json KACHE_CACHE_DIR={}", c.join("kache").join(arch).display()));
     // Archive of the removed worktree: bundle holds the unpushed commit, patch the edits and untracked file.
     let wt_rm = rep["removed"].as_array().unwrap().iter().find(|r| r["kind"] == "worktrees").unwrap();
     let archive: Vec<PathBuf> = wt_rm["archive"].as_array().unwrap().iter().map(|a| PathBuf::from(a.as_str().unwrap())).collect();
@@ -35568,7 +35571,7 @@ fn test_host_detail_endpoints_need_sign_in_and_refuse_other_hosts() {
         (status, json)
     };
     let tok = Some(keys.operator_token.as_str());
-    let apply = r#"{"kinds":["tmp"],"older_than_days":7,"request_id":"abcdefgh1234"}"#;   // a Clean up press
+    let apply = r#"{"kinds":["tmp"],"older_than_hours":12,"request_id":"abcdefgh1234"}"#;   // a Clean up press
 
     // 1. No sign-in, or a wrong token: nothing is read and nothing is started.
     for what in ["storage", "gc/plan", "gc/apply", "gc/audit"] {
@@ -35607,7 +35610,8 @@ fn test_host_detail_endpoints_need_sign_in_and_refuse_other_hosts() {
         assert_eq!(http("POST", &format!("/api/host/{me}/gc/run"), tok, bad).0, 400, "{bad}");
     }
     assert_eq!(http("POST", &format!("/api/host/{me}/gc/apply"), tok, apply).0, 404, "no removal from a shown preview: Clean up is gc/run (#466)");
-    assert_eq!(http("POST", &format!("/api/host/{me}/gc/plan"), tok, r#"{"older_than_days":0}"#).0, 400);
+    assert_eq!(http("POST", &format!("/api/host/{me}/gc/plan"), tok, r#"{"older_than_hours":2}"#).0, 400, "under the 3-hour floor");
+    assert_eq!(http("POST", &format!("/api/host/{me}/gc/plan"), tok, r#"{"older_than_days":1}"#).0, 400, "an age in days is from an old page");
     assert_eq!(http("POST", &format!("/api/host/{me}/gc/remove-everything"), tok, apply).0, 404);
     assert_eq!(http("POST", &format!("/api/host/{me}"), tok, apply).0, 405, "not a host action");
 
