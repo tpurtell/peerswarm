@@ -3188,8 +3188,16 @@ pub fn run(cli: Cli) -> Result<i32> {
                         println!("No standby accounts matched.");
                     } else {
                         for o in &outcomes {
+                            let prime_suffix = if o.primed {
+                                format!(
+                                    " primed=true({})",
+                                    o.prime_reason.as_deref().unwrap_or("reset")
+                                )
+                            } else {
+                                String::new()
+                            };
                             println!(
-                                "Standby probe {}[{}]: probed={} skipped={} weekly={} 5h={} resets={} paid={} ({})",
+                                "Standby probe {}[{}]: probed={} skipped={} weekly={} 5h={} resets={} paid={}{} ({})",
                                 o.peer_id,
                                 o.account_id,
                                 o.probed,
@@ -3198,6 +3206,7 @@ pub fn run(cli: Cli) -> Result<i32> {
                                 usage::fmt_opt_pct(o.five_hour_remaining_pct),
                                 o.weekly_resets_at.as_deref().unwrap_or("-"),
                                 o.paid_captured,
+                                prime_suffix,
                                 o.note
                             );
                         }

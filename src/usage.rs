@@ -3219,6 +3219,10 @@ pub struct StandbyProbeOutcome {
     pub five_hour_remaining_pct: Option<f64>,
     pub weekly_resets_at: Option<String>,
     pub paid_captured: bool,
+    #[serde(default)]
+    pub primed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prime_reason: Option<String>,
     pub note: String,
 }
 
@@ -3228,6 +3232,404 @@ fn standby_probe_key(peer_id: &str, account_id: &str) -> String {
 
 fn standby_attempt_key(peer_id: &str, account_id: &str) -> String {
     format!("usage.standby_attempt_at.{peer_id}.{account_id}")
+}
+
+fn standby_primed_key(peer_id: &str, account_id: &str) -> String {
+    format!("usage.standby_primed.{peer_id}.{account_id}")
+}
+
+fn standby_prime_attempt_key(peer_id: &str, account_id: &str) -> String {
+    format!("usage.standby_prime_attempt_at.{peer_id}.{account_id}")
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StandbyPrimeReason {
+    /// Standby weekly quota jumped from <95% to ~100% or previous weekly reset rolled over.
+    ResetDetected,
+    /// Standby is at ~100% weekly with no reset timestamp (e.g. null / epoch-0).
+    MissingResetTimer,
+    /// Standby is at ~100% weekly with a floating (`~observed + 7d`) or forward-sliding reset timestamp.
+    FloatingResetTimer,
+}
+
+impl StandbyPrimeReason {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::ResetDetected => "reset_detected",
+            Self::MissingResetTimer => "missing_reset_timer",
+            Self::FloatingResetTimer => "floating_reset_timer",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct StandbyPrimeRecord {
+    primed_at: String,
+    #[serde(default)]
+    resets_at: Option<String>,
+}
+
+fn load_standby_prime_record(
+    conn: &Connection,
+    peer_id: &str,
+    account_id: &str,
+) -> Option<StandbyPrimeRecord> {
+    let raw = get_meta(conn, &standby_primed_key(peer_id, account_id))?;
+    serde_json::from_str::<StandbyPrimeRecord>(&raw).ok()
+}
+
+fn save_standby_prime_record(
+    conn: &Connection,
+    peer_id: &str,
+    account_id: &str,
+    primed_at: DateTime<Utc>,
+    resets_at: Option<&str>,
+) -> Result<()> {
+    let rec = StandbyPrimeRecord {
+        primed_at: primed_at.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        resets_at: resets_at.map(str::to_string),
+    };
+    set_meta(
+        conn,
+        &standby_primed_key(peer_id, account_id),
+        &serde_json::to_string(&rec)?,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn standby_needs_reset_prime(
+    prev_weekly_pct: Option<f64>,
+    prev_weekly_resets_at: Option<DateTime<Utc>>,
+    new_weekly_pct: Option<f64>,
+    new_five_hour_pct: Option<f64>,
+    new_weekly_resets_at: Option<DateTime<Utc>>,
+    last_primed: Option<&StandbyPrimeRecord>,
+    last_prime_attempt: Option<DateTime<Utc>>,
+    observed_at: DateTime<Utc>,
+    now: DateTime<Utc>,
+) -> Option<StandbyPrimeReason> {
+    // Only prime standby accounts sitting at ~100% weekly capacity.
+    if !new_weekly_pct.is_some_and(|w| w >= 99.9) {
+        return None;
+    }
+    // Never hammer a failing/logged-out CLI: enforce a 60m attempt backoff.
+    if last_prime_attempt.is_some_and(|att| (0..3600).contains(&(now - att).num_seconds())) {
+        return None;
+    }
+
+    let prev_reset_expired = prev_weekly_resets_at.is_some_and(|dt| dt <= now);
+    let jumped_from_used = prev_weekly_pct.is_some_and(|w| w < 95.0);
+    let reset_detected = prev_reset_expired || jumped_from_used;
+
+    let missing_timer = new_weekly_resets_at.is_none();
+    let seven_days_secs: i64 = 7 * 86_400;
+    let floating_at_7d = new_weekly_resets_at
+        .is_some_and(|dt| ((dt - observed_at).num_seconds() - seven_days_secs).abs() <= 900);
+    let slid_forward = match (prev_weekly_pct, prev_weekly_resets_at, new_weekly_resets_at) {
+        (Some(pw), Some(pr), Some(nr)) if pw >= 99.9 && (nr - pr).num_seconds() >= 600 => true,
+        _ => false,
+    };
+    let floating_timer = floating_at_7d || slid_forward;
+
+    // If the 5-hour window already dropped below ~100% and a concrete non-sliding weekly
+    // reset timestamp is present, a real request has already started the clock.
+    let already_used_5h = new_five_hour_pct.is_some_and(|h| h < 99.9);
+    if already_used_5h && !missing_timer && !slid_forward {
+        return None;
+    }
+
+    if let Some(primed) = last_primed {
+        if let Ok(primed_at) = DateTime::parse_from_rfc3339(&primed.primed_at) {
+            let primed_at = primed_at.with_timezone(&Utc);
+            let since_primed = (now - primed_at).num_seconds();
+            if (0..3600).contains(&since_primed) {
+                return None;
+            }
+            let primed_reset_still_future = primed
+                .resets_at
+                .as_deref()
+                .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+                .map(|dt| dt.with_timezone(&Utc) > now)
+                .unwrap_or(true);
+            let same_cycle = since_primed < 6 * 86_400 && !reset_detected && primed_reset_still_future;
+            if same_cycle {
+                if slid_forward && since_primed >= 12 * 3600 {
+                    return Some(StandbyPrimeReason::FloatingResetTimer);
+                }
+                return None;
+            }
+        }
+    }
+
+    if reset_detected {
+        Some(StandbyPrimeReason::ResetDetected)
+    } else if missing_timer {
+        Some(StandbyPrimeReason::MissingResetTimer)
+    } else if floating_timer {
+        Some(StandbyPrimeReason::FloatingResetTimer)
+    } else {
+        None
+    }
+}
+
+fn standby_prime_model_for_agy(peer_cfg: &crate::config::PeerConfig) -> String {
+    let raw = peer_cfg
+        .tiers
+        .fast
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            let m = peer_cfg.model.trim();
+            (!m.is_empty()).then_some(m)
+        })
+        .unwrap_or("gemini-4-hydrogen-low");
+    if !raw.starts_with("gemini-") {
+        return "gemini-4-hydrogen-low".to_string();
+    }
+    for suffix in ["-xhigh", "-high", "-medium", "-max"] {
+        if let Some(stem) = raw.strip_suffix(suffix) {
+            return format!("{stem}-low");
+        }
+    }
+    if raw.ends_with("-low") {
+        raw.to_string()
+    } else {
+        format!("{raw}-low")
+    }
+}
+
+fn build_standby_prime_args(
+    peer_cfg: &crate::config::PeerConfig,
+    acc: &crate::config::AccountConfig,
+) -> Result<(String, Vec<String>)> {
+    let exe = acc
+        .executable
+        .as_deref()
+        .or(peer_cfg.executable.as_deref())
+        .unwrap_or(peer_cfg.cli.as_str())
+        .to_string();
+    let args: Vec<String> = match peer_cfg.cli.as_str() {
+        "agy" => {
+            let model = standby_prime_model_for_agy(peer_cfg);
+            let mut v = vec![
+                "--disable-slash-commands".to_string(),
+                "--print-timeout".to_string(),
+                "45s".to_string(),
+                "--model".to_string(),
+                model,
+            ];
+            v.extend(acc.extra_args.clone());
+            v.push("--print".to_string());
+            v.push("Reply with ok".to_string());
+            v
+        }
+        "claude" => {
+            let model = peer_cfg
+                .tiers
+                .fast
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("sonnet")
+                .to_string();
+            let mut v = vec![
+                "--no-session-persistence".to_string(),
+                "--tools".to_string(),
+                String::new(),
+                "--strict-mcp-config".to_string(),
+                "--model".to_string(),
+                model,
+                "--effort".to_string(),
+                "low".to_string(),
+                "--system-prompt".to_string(),
+                "Reply with ok".to_string(),
+                "--dangerously-skip-permissions".to_string(),
+            ];
+            v.extend(acc.extra_args.clone());
+            v.push("-p".to_string());
+            v.push("ok".to_string());
+            v
+        }
+        "codex" => {
+            let model = peer_cfg
+                .tiers
+                .fast
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    let m = peer_cfg.model.trim();
+                    (!m.is_empty()).then_some(m)
+                });
+            let mut v = vec![
+                "exec".to_string(),
+                "--ephemeral".to_string(),
+                "--skip-git-repo-check".to_string(),
+                "--sandbox".to_string(),
+                "read-only".to_string(),
+                "-c".to_string(),
+                "model_reasoning_effort=\"low\"".to_string(),
+            ];
+            if let Some(m) = model {
+                v.push("-m".to_string());
+                v.push(m.to_string());
+            }
+            v.extend(acc.extra_args.clone());
+            v.push("Reply with ok".to_string());
+            v
+        }
+        other => anyhow::bail!("standby reset primer unsupported for cli '{other}'"),
+    };
+    Ok((exe, args))
+}
+
+enum StandbyPrimeExec {
+    Succeeded,
+    SkippedTestIsolation,
+}
+
+struct StandbyPrimeDirGuard(PathBuf);
+
+impl Drop for StandbyPrimeDirGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Sends one minimal headless dummy prompt via the standby account's isolated CLI/credentials so
+/// the vendor starts that account's next weekly/5h reset timer immediately after reset.
+fn run_standby_prime_prompt(
+    peer_cfg: &crate::config::PeerConfig,
+    acc: &crate::config::AccountConfig,
+    peer_id: &str,
+    account_id: &str,
+    timeout: Duration,
+) -> Result<StandbyPrimeExec> {
+    if crate::tmux::is_test_tmux_isolation_active()
+        && acc.executable.is_none()
+        && peer_cfg.executable.is_none()
+    {
+        return Ok(StandbyPrimeExec::SkippedTestIsolation);
+    }
+
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "peerswarm-prime-{}-{}-{}",
+        peer_id,
+        account_id,
+        uuid::Uuid::new_v4().simple()
+    ));
+    std::fs::create_dir_all(&tmp_dir)?;
+    let _guard = StandbyPrimeDirGuard(tmp_dir.clone());
+
+    let home = std::env::var("HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| PathBuf::from("/root"));
+    let (exe, args) = build_standby_prime_args(peer_cfg, acc)?;
+    let mut cmd = std::process::Command::new(&exe);
+    cmd.args(&args)
+        .current_dir(&tmp_dir)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .env_remove("TMUX")
+        .env_remove("TMUX_TMPDIR")
+        .env_remove("PEERSWARM_TMUX_SOCKET");
+    for (k, v) in &peer_cfg.env {
+        cmd.env(k, expand_standby_env_value(v, &home));
+    }
+    for k in &acc.unset_env {
+        cmd.env_remove(k);
+    }
+    for (k, v) in &acc.env {
+        if peer_cfg.cli == "claude" && k == "CLAUDE_CONFIG_DIR" {
+            continue;
+        }
+        cmd.env(k, expand_standby_env_value(v, &home));
+    }
+    if peer_cfg.cli == "claude" {
+        let claude_cfg_dir = tmp_dir.join("claude-cfg");
+        std::fs::create_dir_all(&claude_cfg_dir)?;
+        let seed = serde_json::json!({
+            "hasCompletedOnboarding": true,
+            "theme": "dark",
+            "bypassPermissionsModeAccepted": true,
+            "projects": {
+                tmp_dir.display().to_string(): {
+                    "hasTrustDialogAccepted": true
+                }
+            }
+        });
+        std::fs::write(
+            claude_cfg_dir.join(".claude.json"),
+            serde_json::to_string(&seed)?,
+        )?;
+        let creds_dir = acc
+            .env
+            .get("CLAUDE_SECURESTORAGE_CONFIG_DIR")
+            .or_else(|| acc.env.get("CLAUDE_CONFIG_DIR"))
+            .map(|v| expand_tilde_path(v, &home))
+            .unwrap_or_else(|| home.join(".claude"));
+        cmd.env("CLAUDE_CONFIG_DIR", &claude_cfg_dir)
+            .env("CLAUDE_SECURESTORAGE_CONFIG_DIR", &creds_dir);
+    }
+
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| anyhow::anyhow!("spawning standby prime prompt `{exe}`: {e}"))?;
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
+    let out_reader = thread::spawn(move || {
+        use std::io::Read;
+        let mut buf = String::new();
+        if let Some(mut s) = stdout {
+            let _ = s.read_to_string(&mut buf);
+        }
+        buf
+    });
+    let err_reader = thread::spawn(move || {
+        use std::io::Read;
+        let mut buf = String::new();
+        if let Some(mut s) = stderr {
+            let _ = s.read_to_string(&mut buf);
+        }
+        buf
+    });
+
+    let started = std::time::Instant::now();
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break Some(st),
+            Ok(None) => {
+                if started.elapsed() >= timeout {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break None;
+                }
+                thread::sleep(Duration::from_millis(100));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break None;
+            }
+        }
+    };
+    let out_txt = out_reader.join().unwrap_or_default();
+    let err_txt = err_reader.join().unwrap_or_default();
+    let Some(status) = status else {
+        anyhow::bail!("standby prime prompt `{exe}` timed out after {}s", timeout.as_secs());
+    };
+    if !status.success() {
+        let diag = err_txt.trim();
+        let fallback = out_txt.trim();
+        let detail = if !diag.is_empty() { diag } else { fallback };
+        let short: String = detail.chars().take(240).collect();
+        anyhow::bail!(
+            "standby prime prompt `{exe}` exited with {status}: {short}"
+        );
+    }
+    Ok(StandbyPrimeExec::Succeeded)
 }
 
 struct StandbyScratchGuard {
@@ -3340,6 +3742,37 @@ fn standby_account_due(
         && five_hour_reset_dt.is_some_and(|dt| dt > now && (dt - now).num_seconds() <= 600)
     {
         return true;
+    }
+
+    // If standby reset-timer priming is enabled and the standby account is sitting at ~100%
+    // weekly with a missing or floating (`~last_checked + 7d`) reset timer and hasn't been
+    // primed yet, probe promptly so `probe_standby_account` can start its reset clock.
+    if ws.config.budget.prime_standby_on_reset && weekly_val.is_some_and(|w| w >= 99.9) {
+        let last_checked_dt = last_checked_at
+            .as_deref()
+            .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+            .map(|dt| dt.with_timezone(&Utc))
+            .unwrap_or(now);
+        let last_primed = load_standby_prime_record(conn, peer_id, account_id);
+        let last_prime_attempt = get_meta(conn, &standby_prime_attempt_key(peer_id, account_id))
+            .as_deref()
+            .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+            .map(|dt| dt.with_timezone(&Utc));
+        if standby_needs_reset_prime(
+            weekly_val,
+            weekly_reset_dt,
+            weekly_val,
+            five_hour_val,
+            weekly_reset_dt,
+            last_primed.as_ref(),
+            last_prime_attempt,
+            last_checked_dt,
+            now,
+        )
+        .is_some()
+        {
+            return true;
+        }
     }
 
     if meta_time_within_at(conn, &standby_probe_key(peer_id, account_id), interval, now) {
@@ -3561,82 +3994,12 @@ fn standby_screen_has_trust_dialog(screen: &str) -> bool {
         || lower.contains("trust this folder")
 }
 
-/// Briefly spawns an isolated ephemeral CLI inside a private scratch tmux server for a single
-/// inactive (standby) account, reads its live quota + reset timestamp + credits, persists them
-/// with `source = "standby_probe"`, and unconditionally tears down the ephemeral server.
-/// Never touches the live coordinator session or host `~/.claude.json`.
-pub fn probe_standby_account(
-    ws: &Workspace,
-    conn: &Connection,
+fn probe_standby_via_scratch_tmux(
+    peer_cfg: &crate::config::PeerConfig,
+    acc: &crate::config::AccountConfig,
     peer_id: &str,
     account_id: &str,
-) -> Result<StandbyProbeOutcome> {
-    let Some(peer_cfg) = ws.config.peers.get(peer_id) else {
-        anyhow::bail!("unknown peer '{peer_id}'");
-    };
-    if !matches!(peer_cfg.cli.as_str(), "claude" | "agy" | "codex") {
-        return Ok(StandbyProbeOutcome {
-            peer_id: peer_id.to_string(),
-            account_id: account_id.to_string(),
-            probed: false,
-            skipped: true,
-            weekly_remaining_pct: None,
-            five_hour_remaining_pct: None,
-            weekly_resets_at: None,
-            paid_captured: false,
-            note: format!("unsupported cli '{}'", peer_cfg.cli),
-        });
-    }
-    let accounts = peer_cfg.effective_accounts();
-    let Some(acc) = accounts.iter().find(|a| a.id == account_id) else {
-        anyhow::bail!("unknown account '{account_id}' for peer '{peer_id}'");
-    };
-    if crate::accounts::active_account_id(conn, peer_id)? == account_id {
-        return Ok(StandbyProbeOutcome {
-            peer_id: peer_id.to_string(),
-            account_id: account_id.to_string(),
-            probed: false,
-            skipped: true,
-            weekly_remaining_pct: None,
-            five_hour_remaining_pct: None,
-            weekly_resets_at: None,
-            paid_captured: false,
-            note: "account is currently active; use live usage refresh instead".to_string(),
-        });
-    }
-
-    let _ = set_meta(conn, &standby_attempt_key(peer_id, account_id), &now_iso());
-
-    // Fast, exact non-interactive CLI path for Antigravity (`agy usage --json` / `agy2 usage --json`):
-    // avoids scratch tmux, autocomplete/onboarding modals, and creating temporary conversations.
-    if peer_cfg.cli == "agy" {
-        if let Some(mut parsed) = probe_agy_cli_usage_json(peer_cfg, acc, Duration::from_secs(15)) {
-            let now = Utc::now();
-            tag_standby_source(&mut parsed, now);
-            record_usage_snapshot_at(conn, peer_id, account_id, &parsed, now_iso())?;
-            set_meta(conn, &standby_probe_key(peer_id, account_id), &now_iso())?;
-            let msg = format!(
-                "Standby probe (usage --json) for {peer_id}[{account_id}]: weekly={} 5h={} resets={} paid={}",
-                fmt_opt_pct(parsed.weekly_remaining_pct),
-                fmt_opt_pct(parsed.five_hour_remaining_pct),
-                parsed.weekly_resets_at.as_deref().unwrap_or("-"),
-                parsed.paid.is_some(),
-            );
-            let _ = log_event(conn, "usage.standby_probe", peer_id, &msg, None);
-            return Ok(StandbyProbeOutcome {
-                peer_id: peer_id.to_string(),
-                account_id: account_id.to_string(),
-                probed: true,
-                skipped: false,
-                weekly_remaining_pct: parsed.weekly_remaining_pct,
-                five_hour_remaining_pct: parsed.five_hour_remaining_pct,
-                weekly_resets_at: parsed.weekly_resets_at,
-                paid_captured: parsed.paid.is_some(),
-                note: "ok (usage --json)".to_string(),
-            });
-        }
-    }
-
+) -> Result<std::result::Result<ParsedUsage, String>> {
     let tmp_dir = std::env::temp_dir().join(format!(
         "peerswarm-standby-{}-{}-{}",
         peer_id,
@@ -3688,31 +4051,11 @@ pub fn probe_standby_account(
         thread::sleep(Duration::from_millis(350));
         let cap = run_standby_tmux(&socket, &["capture-pane", "-p", "-t", &standby_pane])?;
         if !cap.status.success() {
-            return Ok(StandbyProbeOutcome {
-                peer_id: peer_id.to_string(),
-                account_id: account_id.to_string(),
-                probed: false,
-                skipped: false,
-                weekly_remaining_pct: None,
-                five_hour_remaining_pct: None,
-                weekly_resets_at: None,
-                paid_captured: false,
-                note: "standby CLI exited before prompt became ready".to_string(),
-            });
+            return Ok(Err("standby CLI exited before prompt became ready".to_string()));
         }
         let screen = String::from_utf8_lossy(&cap.stdout).to_string();
         if standby_screen_needs_login(&screen) {
-            return Ok(StandbyProbeOutcome {
-                peer_id: peer_id.to_string(),
-                account_id: account_id.to_string(),
-                probed: false,
-                skipped: false,
-                weekly_remaining_pct: None,
-                five_hour_remaining_pct: None,
-                weekly_resets_at: None,
-                paid_captured: false,
-                note: "standby account credentials require login".to_string(),
-            });
+            return Ok(Err("standby account credentials require login".to_string()));
         }
         if !trust_acked && standby_screen_has_trust_dialog(&screen) {
             let _ = run_standby_tmux(&socket, &["send-keys", "-t", &standby_pane, "Enter"]);
@@ -3725,17 +4068,7 @@ pub fn probe_standby_account(
         }
     }
     if !ready {
-        return Ok(StandbyProbeOutcome {
-            peer_id: peer_id.to_string(),
-            account_id: account_id.to_string(),
-            probed: false,
-            skipped: false,
-            weekly_remaining_pct: None,
-            five_hour_remaining_pct: None,
-            weekly_resets_at: None,
-            paid_captured: false,
-            note: "timed out waiting for standby CLI prompt".to_string(),
-        });
+        return Ok(Err("timed out waiting for standby CLI prompt".to_string()));
     }
 
     // 2. Send `/usage` (claude/agy) or `/status` (codex).
@@ -3830,32 +4163,260 @@ pub fn probe_standby_account(
         }
     }
 
-    let Some(mut parsed) = parsed_opt.or(screen_fallback) else {
+    match parsed_opt.or(screen_fallback) {
+        Some(parsed) => Ok(Ok(parsed)),
+        None => Ok(Err(format!("no quota reading parsed after {usage_cmd}"))),
+    }
+}
+
+/// Briefly spawns an isolated ephemeral CLI inside a private scratch tmux server (or runs
+/// `usage --json` for Antigravity) for a single inactive (standby) account, reads its live quota +
+/// reset timestamp + credits, persists them with `source = "standby_probe"`, and unconditionally
+/// tears down any ephemeral server. When `budget.prime_standby_on_reset` is enabled and the
+/// standby account just reset to ~100% (or reports a missing/floating unstarted weekly reset
+/// clock), sends one minimal dummy prompt via the standby CLI and re-probes so the vendor starts
+/// its next reset timer immediately. Never touches the live coordinator session or host `~/.claude.json`.
+pub fn probe_standby_account(
+    ws: &Workspace,
+    conn: &Connection,
+    peer_id: &str,
+    account_id: &str,
+) -> Result<StandbyProbeOutcome> {
+    let Some(peer_cfg) = ws.config.peers.get(peer_id) else {
+        anyhow::bail!("unknown peer '{peer_id}'");
+    };
+    if !matches!(peer_cfg.cli.as_str(), "claude" | "agy" | "codex") {
         return Ok(StandbyProbeOutcome {
             peer_id: peer_id.to_string(),
             account_id: account_id.to_string(),
             probed: false,
-            skipped: false,
+            skipped: true,
             weekly_remaining_pct: None,
             five_hour_remaining_pct: None,
             weekly_resets_at: None,
             paid_captured: false,
-            note: format!("no quota reading parsed after {usage_cmd}"),
+            primed: false,
+            prime_reason: None,
+            note: format!("unsupported cli '{}'", peer_cfg.cli),
         });
+    }
+    let accounts = peer_cfg.effective_accounts();
+    let Some(acc) = accounts.iter().find(|a| a.id == account_id) else {
+        anyhow::bail!("unknown account '{account_id}' for peer '{peer_id}'");
+    };
+    if crate::accounts::active_account_id(conn, peer_id)? == account_id {
+        return Ok(StandbyProbeOutcome {
+            peer_id: peer_id.to_string(),
+            account_id: account_id.to_string(),
+            probed: false,
+            skipped: true,
+            weekly_remaining_pct: None,
+            five_hour_remaining_pct: None,
+            weekly_resets_at: None,
+            paid_captured: false,
+            primed: false,
+            prime_reason: None,
+            note: "account is currently active; use live usage refresh instead".to_string(),
+        });
+    }
+
+    // Capture prior standby quota state BEFORE recording the fresh reading so we can detect
+    // reset transitions (<95% -> 100%, expired reset rollover, or forward-sliding reset timers).
+    let (prev_weekly_pct, prev_weekly_resets_at): (Option<f64>, Option<DateTime<Utc>>) = conn
+        .query_row(
+            "SELECT weekly_remaining_pct, weekly_resets_at FROM accounts WHERE peer_id = ?1 AND account_id = ?2",
+            params![peer_id, account_id],
+            |r| Ok((r.get::<_, Option<f64>>(0)?, r.get::<_, Option<String>>(1)?)),
+        )
+        .optional()?
+        .map(|(w, r)| {
+            (
+                w,
+                r.as_deref()
+                    .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+                    .map(|dt| dt.with_timezone(&Utc)),
+            )
+        })
+        .unwrap_or((None, None));
+
+    let _ = set_meta(conn, &standby_attempt_key(peer_id, account_id), &now_iso());
+
+    // Fast, exact non-interactive CLI path for Antigravity (`agy usage --json` / `agy2 usage --json`);
+    // falls back to scratch tmux for Claude, Codex, or older Agy binaries.
+    let mut used_agy_json = false;
+    let mut parsed = if peer_cfg.cli == "agy" {
+        if let Some(p) = probe_agy_cli_usage_json(peer_cfg, acc, Duration::from_secs(15)) {
+            used_agy_json = true;
+            p
+        } else {
+            match probe_standby_via_scratch_tmux(peer_cfg, acc, peer_id, account_id)? {
+                Ok(p) => p,
+                Err(note) => {
+                    return Ok(StandbyProbeOutcome {
+                        peer_id: peer_id.to_string(),
+                        account_id: account_id.to_string(),
+                        probed: false,
+                        skipped: false,
+                        weekly_remaining_pct: None,
+                        five_hour_remaining_pct: None,
+                        weekly_resets_at: None,
+                        paid_captured: false,
+                        primed: false,
+                        prime_reason: None,
+                        note,
+                    });
+                }
+            }
+        }
+    } else {
+        match probe_standby_via_scratch_tmux(peer_cfg, acc, peer_id, account_id)? {
+            Ok(p) => p,
+            Err(note) => {
+                return Ok(StandbyProbeOutcome {
+                    peer_id: peer_id.to_string(),
+                    account_id: account_id.to_string(),
+                    probed: false,
+                    skipped: false,
+                    weekly_remaining_pct: None,
+                    five_hour_remaining_pct: None,
+                    weekly_resets_at: None,
+                    paid_captured: false,
+                    primed: false,
+                    prime_reason: None,
+                    note,
+                });
+            }
+        }
     };
 
     let now = Utc::now();
     tag_standby_source(&mut parsed, now);
     record_usage_snapshot_at(conn, peer_id, account_id, &parsed, now_iso())?;
     set_meta(conn, &standby_probe_key(peer_id, account_id), &now_iso())?;
+    let probe_label = if used_agy_json {
+        "Standby probe (usage --json)"
+    } else {
+        "Standby probe"
+    };
     let msg = format!(
-        "Standby probe for {peer_id}[{account_id}]: weekly={} 5h={} resets={} paid={}",
+        "{probe_label} for {peer_id}[{account_id}]: weekly={} 5h={} resets={} paid={}",
         fmt_opt_pct(parsed.weekly_remaining_pct),
         fmt_opt_pct(parsed.five_hour_remaining_pct),
         parsed.weekly_resets_at.as_deref().unwrap_or("-"),
         parsed.paid.is_some(),
     );
     let _ = log_event(conn, "usage.standby_probe", peer_id, &msg, None);
+
+    let mut note = if used_agy_json {
+        "ok (usage --json)".to_string()
+    } else {
+        "ok".to_string()
+    };
+    let mut primed = false;
+    let mut prime_reason_str: Option<String> = None;
+
+    // If this standby account just reset to ~100% (or reports a missing/floating unstarted weekly
+    // reset timer), send one minimal dummy prompt via its isolated CLI so the provider starts the
+    // next reset clock immediately rather than leaving it unstarted until failover.
+    if ws.config.budget.prime_standby_on_reset
+        && crate::accounts::active_account_id(conn, peer_id)? != account_id
+    {
+        let new_weekly_reset_dt = parsed
+            .weekly_resets_at
+            .as_deref()
+            .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+            .map(|dt| dt.with_timezone(&Utc));
+        let last_primed = load_standby_prime_record(conn, peer_id, account_id);
+        let last_prime_attempt = get_meta(conn, &standby_prime_attempt_key(peer_id, account_id))
+            .as_deref()
+            .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+            .map(|dt| dt.with_timezone(&Utc));
+        if let Some(reason) = standby_needs_reset_prime(
+            prev_weekly_pct,
+            prev_weekly_resets_at,
+            parsed.weekly_remaining_pct,
+            parsed.five_hour_remaining_pct,
+            new_weekly_reset_dt,
+            last_primed.as_ref(),
+            last_prime_attempt,
+            now,
+            now,
+        ) {
+            let _ = set_meta(conn, &standby_prime_attempt_key(peer_id, account_id), &now_iso());
+            match run_standby_prime_prompt(
+                peer_cfg,
+                acc,
+                peer_id,
+                account_id,
+                Duration::from_secs(60),
+            ) {
+                Ok(StandbyPrimeExec::Succeeded) => {
+                    // Re-probe once right after priming so the newly locked-in reset timestamp
+                    // enters SQLite immediately.
+                    let refreshed = if used_agy_json {
+                        probe_agy_cli_usage_json(peer_cfg, acc, Duration::from_secs(15))
+                    } else {
+                        thread::sleep(Duration::from_secs(1));
+                        probe_standby_via_scratch_tmux(peer_cfg, acc, peer_id, account_id)
+                            .ok()
+                            .and_then(|r| r.ok())
+                    };
+                    if let Some(mut fresh) = refreshed {
+                        if crate::accounts::active_account_id(conn, peer_id)? != account_id {
+                            let refreshed_now = Utc::now();
+                            tag_standby_source(&mut fresh, refreshed_now);
+                            let _ = record_usage_snapshot_at(
+                                conn,
+                                peer_id,
+                                account_id,
+                                &fresh,
+                                now_iso(),
+                            );
+                            let _ = set_meta(
+                                conn,
+                                &standby_probe_key(peer_id, account_id),
+                                &now_iso(),
+                            );
+                            parsed = fresh;
+                        }
+                    }
+                    let _ = save_standby_prime_record(
+                        conn,
+                        peer_id,
+                        account_id,
+                        Utc::now(),
+                        parsed.weekly_resets_at.as_deref(),
+                    );
+                    primed = true;
+                    prime_reason_str = Some(reason.as_str().to_string());
+                    note = format!("{note}; primed ({})", reason.as_str());
+                    let prime_msg = format!(
+                        "Primed standby reset timer for {peer_id}[{account_id}] ({}): weekly={} 5h={} resets={}",
+                        reason.as_str(),
+                        fmt_opt_pct(parsed.weekly_remaining_pct),
+                        fmt_opt_pct(parsed.five_hour_remaining_pct),
+                        parsed.weekly_resets_at.as_deref().unwrap_or("-"),
+                    );
+                    let _ = log_event(conn, "usage.standby_prime", peer_id, &prime_msg, None);
+                }
+                Ok(StandbyPrimeExec::SkippedTestIsolation) => {}
+                Err(err) => {
+                    let short: String = err.to_string().chars().take(180).collect();
+                    note = format!("{note}; prime failed: {short}");
+                    let _ = log_event(
+                        conn,
+                        "usage.standby_prime_failed",
+                        peer_id,
+                        &format!(
+                            "Standby reset timer prime failed for {peer_id}[{account_id}] ({}): {short}",
+                            reason.as_str()
+                        ),
+                        None,
+                    );
+                }
+            }
+        }
+    }
 
     Ok(StandbyProbeOutcome {
         peer_id: peer_id.to_string(),
@@ -3866,7 +4427,9 @@ pub fn probe_standby_account(
         five_hour_remaining_pct: parsed.five_hour_remaining_pct,
         weekly_resets_at: parsed.weekly_resets_at,
         paid_captured: parsed.paid.is_some(),
-        note: "ok".to_string(),
+        primed,
+        prime_reason: prime_reason_str,
+        note,
     })
 }
 
@@ -3922,6 +4485,8 @@ pub fn probe_due_standby_accounts(
                         five_hour_remaining_pct: None,
                         weekly_resets_at: None,
                         paid_captured: false,
+                        primed: false,
+                        prime_reason: None,
                         note: "account is currently active; use live usage refresh instead"
                             .to_string(),
                     });
@@ -3942,6 +4507,8 @@ pub fn probe_due_standby_accounts(
                     five_hour_remaining_pct: None,
                     weekly_resets_at: None,
                     paid_captured: false,
+                    primed: false,
+                    prime_reason: None,
                     note: format!("error: {err}"),
                 }),
             }
@@ -13927,5 +14494,298 @@ model = "opus"
         assert_eq!(gpus[1].host, "raptor");
         assert_eq!(gpus[1].gpu_index, 1);
         assert!((gpus[1].util_pct - 68.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn standby_reset_primer_detects_resets_floating_timers_and_deduplicates_per_cycle() {
+        let now = Utc.with_ymd_and_hms(2026, 12, 9, 12, 0, 0).unwrap();
+        let locked_midweek = now + ChronoDuration::days(3) + ChronoDuration::hours(6);
+        let floating_7d = now + ChronoDuration::days(7);
+        let expired_reset = now - ChronoDuration::minutes(2);
+
+        // 1. Account not at 100% weekly -> never prime
+        assert_eq!(
+            standby_needs_reset_prime(Some(10.0), Some(locked_midweek), Some(85.0), Some(100.0), Some(locked_midweek), None, None, now, now),
+            None
+        );
+
+        // 2. Mid-week 100% account with already-anchored non-floating reset (e.g. claude[vimoin]) -> no prime
+        assert_eq!(
+            standby_needs_reset_prime(Some(100.0), Some(locked_midweek), Some(100.0), None, Some(locked_midweek), None, None, now, now),
+            None
+        );
+
+        // 3. Reset transition (<95% -> 100%, or expired reset rollover -> 100%) -> ResetDetected
+        assert_eq!(
+            standby_needs_reset_prime(Some(3.33), Some(locked_midweek), Some(100.0), Some(100.0), Some(floating_7d), None, None, now, now),
+            Some(StandbyPrimeReason::ResetDetected)
+        );
+        assert_eq!(
+            standby_needs_reset_prime(Some(100.0), Some(expired_reset), Some(100.0), None, Some(floating_7d), None, None, now, now),
+            Some(StandbyPrimeReason::ResetDetected)
+        );
+
+        // 4. Floating reset timer at observed + 7d (agy unprimed behavior) -> FloatingResetTimer
+        assert_eq!(
+            standby_needs_reset_prime(None, None, Some(100.0), Some(100.0), Some(floating_7d), None, None, now, now),
+            Some(StandbyPrimeReason::FloatingResetTimer)
+        );
+
+        // 5. Missing reset timer (null / epoch-0) at 100% -> MissingResetTimer
+        assert_eq!(
+            standby_needs_reset_prime(Some(100.0), None, Some(100.0), Some(100.0), None, None, None, now, now),
+            Some(StandbyPrimeReason::MissingResetTimer)
+        );
+
+        // 6. Forward-sliding reset timestamp across two 100% probes -> FloatingResetTimer
+        let earlier_reset = now + ChronoDuration::days(6) + ChronoDuration::hours(20);
+        let slid_reset = earlier_reset + ChronoDuration::hours(5);
+        assert_eq!(
+            standby_needs_reset_prime(Some(100.0), Some(earlier_reset), Some(100.0), Some(100.0), Some(slid_reset), None, None, now, now),
+            Some(StandbyPrimeReason::FloatingResetTimer)
+        );
+
+        // 7. 5h already partially consumed with concrete non-sliding weekly reset -> no prime
+        assert_eq!(
+            standby_needs_reset_prime(None, None, Some(100.0), Some(96.0), Some(now + ChronoDuration::days(6)), None, None, now, now),
+            None
+        );
+
+        // 8. Deduplication: once primed this cycle, subsequent 100% probes (e.g. Claude integer 100%)
+        //    do NOT re-prime until the next weekly cycle expires.
+        let primed_rec = StandbyPrimeRecord {
+            primed_at: (now - ChronoDuration::hours(6)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+            resets_at: Some((now + ChronoDuration::days(6) + ChronoDuration::hours(18)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true)),
+        };
+        assert_eq!(
+            standby_needs_reset_prime(Some(100.0), Some(floating_7d - ChronoDuration::hours(6)), Some(100.0), None, Some(floating_7d - ChronoDuration::hours(6)), Some(&primed_rec), None, now, now),
+            None
+        );
+        // Even if floating_7d reappeared 6h later without sliding past 12h, stay suppressed:
+        assert_eq!(
+            standby_needs_reset_prime(Some(100.0), Some(floating_7d), Some(100.0), Some(100.0), Some(floating_7d), Some(&primed_rec), None, now, now),
+            None
+        );
+        // Once primed_rec.resets_at expires next week -> primes again!
+        let next_week = now + ChronoDuration::days(7);
+        assert_eq!(
+            standby_needs_reset_prime(
+                Some(100.0),
+                Some(now + ChronoDuration::days(6) + ChronoDuration::hours(18)),
+                Some(100.0),
+                None,
+                Some(next_week + ChronoDuration::days(7)),
+                Some(&primed_rec),
+                None,
+                next_week,
+                next_week,
+            ),
+            Some(StandbyPrimeReason::ResetDetected)
+        );
+
+        // 9. 60m failed-attempt backoff blocks immediate retry.
+        assert_eq!(
+            standby_needs_reset_prime(
+                Some(2.0),
+                Some(expired_reset),
+                Some(100.0),
+                Some(100.0),
+                Some(floating_7d),
+                None,
+                Some(now - ChronoDuration::minutes(20)),
+                now,
+                now,
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn standby_reset_primer_builds_vendor_commands_and_locks_in_floating_timer() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let bin_dir = tmp.path().join("bin");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        let state_file = bin_dir.join("primed.flag");
+        let prime_log = bin_dir.join("prime.args");
+        let fake_agy2 = bin_dir.join("fake-agy2");
+        let locked_reset = (Utc::now() + ChronoDuration::days(6) + ChronoDuration::hours(23))
+            .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let script = format!(
+            r#"#!/usr/bin/env python3
+import datetime, json, os, sys
+state_file = {state_file:?}
+prime_log = {prime_log:?}
+locked_reset = {locked_reset:?}
+if len(sys.argv) >= 2 and sys.argv[1] == "usage":
+    now = datetime.datetime.now(datetime.timezone.utc)
+    if os.path.exists(state_file):
+        w_frac, h_frac = 0.999, 0.995
+        w_reset = locked_reset
+        h_reset = (now + datetime.timedelta(hours=4, minutes=59)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    else:
+        w_frac, h_frac = 1.0, 1.0
+        w_reset = (now + datetime.timedelta(days=7)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        h_reset = (now + datetime.timedelta(hours=5)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    print(json.dumps({{
+        "status": "SUCCESS",
+        "command": {{"name": "usage", "data": {{"groups": [
+            {{"name": "Gemini Models", "buckets": [
+                {{"id": "gemini-weekly", "window": "weekly", "remaining_fraction": w_frac, "reset_time": w_reset}},
+                {{"id": "gemini-5h", "window": "5h", "remaining_fraction": h_frac, "reset_time": h_reset}}
+            ]}}
+        ]}}}}
+    }}))
+    sys.exit(0)
+if "--print" in sys.argv:
+    open(prime_log, "a").write(json.dumps(sys.argv[1:]) + "\n")
+    open(state_file, "w").write("primed\n")
+    print("ok")
+    sys.exit(0)
+sys.exit(2)
+"#,
+            state_file = state_file.display().to_string(),
+            prime_log = prime_log.display().to_string(),
+            locked_reset = locked_reset,
+        );
+        std::fs::write(&fake_agy2, script).unwrap();
+        std::fs::set_permissions(&fake_agy2, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let toml = format!(
+            r#"[project]
+name = "test"
+state_dir = "peerswarm.state"
+master = "agy"
+
+[budget]
+standby_probe_interval_secs = 21600
+prime_standby_on_reset = true
+
+[peers.agy]
+cli = "agy"
+vendor = "google"
+model = "gemini-4-neon-xhigh"
+
+[peers.agy.tiers]
+fast = "gemini-4-hydrogen-xhigh"
+standard = "gemini-4-neon-xhigh"
+premium = "gemini-4-neon-xhigh"
+
+[[peers.agy.accounts]]
+id = "tpurtell"
+plan_usd = 200
+
+[[peers.agy.accounts]]
+id = "birdwhiz"
+plan_usd = 200
+executable = {exe:?}
+
+[peers.claude]
+cli = "claude"
+vendor = "anthropic"
+model = "opus"
+
+[peers.claude.tiers]
+fast = "sonnet"
+standard = "opus"
+premium = "fable"
+
+[peers.codex]
+cli = "codex"
+vendor = "openai"
+model = "gpt-6.2-sol"
+
+[peers.codex.tiers]
+fast = "gpt-6.2-sol"
+standard = "gpt-6.2-sol"
+premium = "gpt-6.2-astra"
+"#,
+            exe = fake_agy2.display().to_string(),
+        );
+        std::fs::write(tmp.path().join("peerswarm.toml"), toml).unwrap();
+        let ws = crate::config::Workspace::load_from_root(tmp.path().to_path_buf()).unwrap();
+        std::fs::create_dir_all(&ws.work_dir).unwrap();
+        let conn = crate::db::open_workspace_db(&ws).unwrap();
+
+        // 1. Verify exact minimal dummy-prompt command args for all 3 vendors
+        let (_, agy_args) = build_standby_prime_args(
+            &ws.config.peers["agy"],
+            &ws.config.peers["agy"].effective_accounts()[1],
+        )
+        .unwrap();
+        assert!(agy_args.windows(2).any(|w| w == ["--model", "gemini-4-hydrogen-low"]), "{agy_args:?}");
+        assert!(agy_args.windows(2).any(|w| w == ["--print", "Reply with ok"]), "{agy_args:?}");
+
+        let (_, claude_args) = build_standby_prime_args(
+            &ws.config.peers["claude"],
+            &ws.config.peers["claude"].effective_accounts()[0],
+        )
+        .unwrap();
+        assert!(claude_args.contains(&"--no-session-persistence".to_string()), "{claude_args:?}");
+        assert!(claude_args.windows(2).any(|w| w == ["--tools", ""]), "{claude_args:?}");
+        assert!(claude_args.windows(2).any(|w| w == ["--model", "sonnet"]), "{claude_args:?}");
+        assert!(claude_args.windows(2).any(|w| w == ["-p", "ok"]), "{claude_args:?}");
+
+        let (_, codex_args) = build_standby_prime_args(
+            &ws.config.peers["codex"],
+            &ws.config.peers["codex"].effective_accounts()[0],
+        )
+        .unwrap();
+        assert_eq!(codex_args[0], "exec");
+        assert!(codex_args.contains(&"--ephemeral".to_string()), "{codex_args:?}");
+        assert!(codex_args.windows(2).any(|w| w == ["-m", "gpt-6.2-sol"]), "{codex_args:?}");
+        assert_eq!(codex_args.last().map(String::as_str), Some("Reply with ok"));
+
+        // 2. Seed birdwhiz as standby that was previously at 2.5% (about to reset).
+        let now = Utc::now();
+        let prev_checked = (now - ChronoDuration::hours(2)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let expired = (now - ChronoDuration::minutes(5)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        conn.execute(
+            "UPDATE accounts SET weekly_remaining_pct = 2.5, weekly_resets_at = ?1, last_checked_at = ?2 WHERE peer_id = 'agy' AND account_id = 'birdwhiz'",
+            params![expired, prev_checked],
+        )
+        .unwrap();
+
+        // First probe detects reset (2.5% -> 100% floating), runs dummy prompt, and re-probes locked-in reset!
+        let out1 = probe_standby_account(&ws, &conn, "agy", "birdwhiz").unwrap();
+        assert!(out1.probed, "{out1:?}");
+        assert!(out1.primed, "expected standby reset primer to run: {out1:?}");
+        assert_eq!(out1.prime_reason.as_deref(), Some("reset_detected"));
+        assert_eq!(out1.weekly_resets_at.as_deref(), Some(locked_reset.as_str()));
+        assert_eq!(out1.weekly_remaining_pct, Some(99.9));
+        let prime_calls = std::fs::read_to_string(&prime_log).unwrap();
+        assert_eq!(prime_calls.lines().count(), 1, "must invoke dummy prompt exactly once");
+        assert!(prime_calls.contains("gemini-4-hydrogen-low"));
+
+        // Second forced probe right after must NOT re-prime (timer locked & already primed this cycle)
+        let out2 = probe_standby_account(&ws, &conn, "agy", "birdwhiz").unwrap();
+        assert!(out2.probed);
+        assert!(!out2.primed, "must not double-prime after timer started: {out2:?}");
+        let prime_calls_after = std::fs::read_to_string(&prime_log).unwrap();
+        assert_eq!(prime_calls_after.lines().count(), 1);
+
+        // Verify `standby_account_due` also proactively surfaces an unprimed floating-7d standby
+        // account (even within the 6h probe interval), then stops once primed.
+        let _ = delete_meta(&conn, &standby_primed_key("agy", "birdwhiz"));
+        let _ = delete_meta(&conn, &standby_prime_attempt_key("agy", "birdwhiz"));
+        let _ = delete_meta(&conn, &standby_attempt_key("agy", "birdwhiz"));
+        let recent_probe = (now - ChronoDuration::hours(1)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let floating_from_recent = (now - ChronoDuration::hours(1) + ChronoDuration::days(7))
+            .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        set_meta(&conn, &standby_probe_key("agy", "birdwhiz"), &recent_probe).unwrap();
+        conn.execute(
+            "UPDATE accounts SET weekly_remaining_pct = 100.0, five_hour_remaining_pct = 100.0, weekly_resets_at = ?1, last_checked_at = ?2 WHERE peer_id = 'agy' AND account_id = 'birdwhiz'",
+            params![floating_from_recent, recent_probe],
+        )
+        .unwrap();
+        assert!(
+            standby_account_due(&ws, &conn, "agy", "birdwhiz", now),
+            "unprimed standby with floating 7d timer must become due immediately"
+        );
+        // Config toggle `prime_standby_on_reset = false` suppresses proactive priming
+        let mut ws_off = ws.clone();
+        ws_off.config.budget.prime_standby_on_reset = false;
+        assert!(!standby_account_due(&ws_off, &conn, "agy", "birdwhiz", now));
     }
 }

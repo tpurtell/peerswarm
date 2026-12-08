@@ -855,12 +855,20 @@ fn collector_loop(
                         let any_probed = outcomes.iter().any(|o| o.probed);
                         for o in outcomes {
                             let lvl = if o.probed { "INFO" } else { "WARN" };
+                            let prime_suffix = if o.primed {
+                                format!(
+                                    " primed=true({})",
+                                    o.prime_reason.as_deref().unwrap_or("reset")
+                                )
+                            } else {
+                                String::new()
+                            };
                             db::append_swarm_log(
                                 &ws,
                                 lvl,
                                 "standby-probe",
                                 &format!(
-                                    "Standby {}[{}]: probed={} weekly={} 5h={} resets={} paid={} ({})",
+                                    "Standby {}[{}]: probed={} weekly={} 5h={} resets={} paid={}{} ({})",
                                     o.peer_id,
                                     o.account_id,
                                     o.probed,
@@ -868,6 +876,7 @@ fn collector_loop(
                                     usage::fmt_opt_pct(o.five_hour_remaining_pct),
                                     o.weekly_resets_at.as_deref().unwrap_or("-"),
                                     o.paid_captured,
+                                    prime_suffix,
                                     o.note
                                 ),
                             );

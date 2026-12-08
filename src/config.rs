@@ -626,6 +626,11 @@ pub struct BudgetConfig {
     /// account's quota, reset time, and credits without leaving it running (default 21600 = 6h; 0 disables).
     #[serde(default = "default_standby_probe_interval_secs")]
     pub standby_probe_interval_secs: u64,
+    /// When a standby (inactive) account resets to ~100% weekly quota (or reports a missing/floating
+    /// unstarted weekly reset timer), automatically send one minimal dummy prompt via its isolated
+    /// CLI so the provider starts its next reset timer immediately instead of wasting window time.
+    #[serde(default = "default_true")]
+    pub prime_standby_on_reset: bool,
     /// Suggested WIP target per coordinator peer when budgets and hardware queues are clear
     #[serde(default = "default_max_wip_per_peer")]
     pub max_concurrent_wip_per_peer: usize,
@@ -661,6 +666,7 @@ impl Default for BudgetConfig {
             auto_failover: true,
             failover_cooldown_secs: default_failover_cooldown_secs(),
             standby_probe_interval_secs: default_standby_probe_interval_secs(),
+            prime_standby_on_reset: true,
             max_concurrent_wip_per_peer: default_max_wip_per_peer(),
             max_pending_merges_before_throttle: default_max_pending_merges(),
             max_queued_hw_before_throttle: default_max_queued_hw(),
