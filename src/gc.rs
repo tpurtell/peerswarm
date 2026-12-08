@@ -969,6 +969,32 @@ pub fn apply_from_plan(ws: &Workspace, conn: &Connection, host: &str, kinds: &[&
     apply_only(ws, conn, host, kinds, older_days, actor, probes, Some(&listed))
 }
 
+/// `gc --apply --plan-out <file>` (#466, the host page's one-press Clean up): makes a preview for
+/// this host, these kinds and this age, saves it to `plan_file`, then removes from that same preview
+/// exactly as `--from-plan` does. Nothing is removed that the preview did not list as removable, and
+/// every path is still checked again right before it goes, with an audit row for each removal.
+#[allow(clippy::too_many_arguments)]
+pub fn plan_then_apply(ws: &Workspace, conn: &Connection, host: &str, kinds: &[&str], older_days: u64, actor: &Actor, probes: &Probes, plan_file: &Path) -> Result<ApplyReport> {
+    if kinds.is_empty() {
+        bail!("gc --apply needs --kinds ({})", KINDS.join(","));
+    }
+    let preview = plan(ws, conn, host, kinds, older_days, probes)?;
+    write_atomic(plan_file, &serde_json::to_vec_pretty(&preview)?)?;
+    apply_from_plan(ws, conn, host, kinds, older_days, actor, probes, plan_file)
+}
+
+/// Writes `out` whole or not at all (a temporary file beside it, then a rename).
+pub fn write_atomic(out: &Path, bytes: &[u8]) -> Result<()> {
+    if let Some(dir) = out.parent().filter(|d| !d.as_os_str().is_empty()) {
+        std::fs::create_dir_all(dir)?;
+    }
+    let mut tmp = out.as_os_str().to_owned();
+    tmp.push(format!(".{}.tmp", std::process::id()));
+    std::fs::write(&tmp, bytes)?;
+    std::fs::rename(&tmp, out)?;
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn apply_only(ws: &Workspace, conn: &Connection, host: &str, kinds: &[&str], older_days: u64, actor: &Actor, probes: &Probes,
               only: Option<&HashSet<(String, String)>>) -> Result<ApplyReport> {
@@ -981,12 +1007,13 @@ fn apply_only(ws: &Workspace, conn: &Connection, host: &str, kinds: &[&str], old
     let mut rep = ApplyReport::default();
     for kind in kinds {
         for mut c in candidates(ws, conn, &ctx, kind, older_days) {
-            if only.is_some_and(|listed| !listed.contains(&(c.kind.clone(), c.path.clone()))) {
-                c.live_reasons.push("not listed as removable in the preview".into());
+            // In use: kept, with its own reasons (a preview never lists a path in use as removable).
+            if c.live {
                 rep.skipped.push(c);
                 continue;
             }
-            if c.live {
+            if only.is_some_and(|listed| !listed.contains(&(c.kind.clone(), c.path.clone()))) {
+                c.live_reasons.push("not listed as removable in the preview".into());
                 rep.skipped.push(c);
                 continue;
             }
@@ -1645,6 +1672,60 @@ mod tests {
         assert!(rep.removed.iter().any(|r| r.path.ends_with("old-c")) && !c.exists(), "{:?}", rep.failed);
     }
 
+
+    /// #466: the host page's one-press Clean up is `gc --apply --plan-out`: a fresh preview, saved, then
+    /// removal from that same preview. An unused old folder goes, with an audit row naming the page's
+    /// actor and session; an old folder in use is kept with its own reason; no kinds is refused first.
+    #[test]
+    fn test_item466_plan_then_apply_saves_the_preview_and_removes_only_from_it() {
+        let (t, ws, conn) = scratch_ws(false);
+        let scratch = ws.work_dir.join("scratch");
+        let old = |name: &str| {
+            let d = scratch.join(name);
+            std::fs::create_dir_all(&d).unwrap();
+            std::fs::write(d.join("f"), "x").unwrap();
+            age(&d.join("f"), 10);
+            age(&d, 10);
+            d
+        };
+        let (unused, used) = (old("old-unused"), old("old-used"));
+        let (unused_canon, used_canon) = (unused.canonicalize().unwrap().display().to_string(), used.canonicalize().unwrap().display().to_string());
+        conn.execute(
+            "INSERT INTO jobs (name, unit_name, host, peer_id, workdir, locks_json, command, log_path, exit_file, status, started_at, last_checked_at)
+             VALUES ('j', 'u-466', 'local', 'agy', ?1, '[]', 'sleep 1', 'l', 'e', 'running', 't', 't')",
+            params![used_canon],
+        )
+        .unwrap();
+        let job = conn.last_insert_rowid();
+        let actor = Actor::new(&ws, "operator-ui", Some("ui-466".into())).unwrap();
+        let plan_file = t.path().join("host-gc").join("h-apply-r466.plan");
+
+        assert!(plan_then_apply(&ws, &conn, "h", &[], 3, &actor, &quiet(), &plan_file).is_err());
+        assert!(!plan_file.exists() && unused.is_dir(), "no kinds: nothing previewed or removed");
+
+        let rep = plan_then_apply(&ws, &conn, "h", &["tmp"], 3, &actor, &quiet(), &plan_file).unwrap();
+        assert_eq!(rep.removed.iter().map(|r| r.path.clone()).collect::<Vec<_>>(), vec![unused_canon.clone()], "failed: {:?}", rep.failed);
+        assert!(!unused.exists() && used.is_dir());
+        let kept = rep.skipped.iter().find(|c| c.path == used_canon).expect("the folder in use is reported as kept");
+        assert!(kept.live && kept.live_reasons.iter().any(|r| r.contains(&format!("active job #{job}"))), "{kept:?}");
+        assert!(!kept.live_reasons.iter().any(|r| r.contains("not listed")), "kept for being in use, not for the preview: {kept:?}");
+
+        // The saved preview is the one it removed from: these choices, the unused folder removable, the other in use.
+        let saved: Plan = serde_json::from_slice(&std::fs::read(&plan_file).unwrap()).unwrap();
+        assert_eq!((saved.host.as_str(), saved.older_than_days, saved.categories.keys().cloned().collect::<Vec<_>>()), ("h", 3, vec!["tmp".to_string()]));
+        let listed: Vec<(String, bool)> = saved.categories["tmp"].iter().map(|c| (c.path.clone(), c.live)).collect();
+        assert!(listed.contains(&(unused_canon.clone(), false)) && listed.contains(&(used_canon.clone(), true)), "{listed:?}");
+
+        // One audit row, for the removal, naming who pressed.
+        let rows = audit(&conn, Some("h"), 10).unwrap();
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert_eq!((rows[0]["path"].as_str(), rows[0]["actor"].as_str(), rows[0]["session"].as_str()), (Some(unused_canon.as_str()), Some("operator-ui"), Some("ui-466")));
+
+        // Pressed again with nothing old and unused left: a new preview, and nothing more is removed.
+        let rep = plan_then_apply(&ws, &conn, "h", &["tmp"], 3, &actor, &quiet(), &plan_file).unwrap();
+        assert!(rep.removed.is_empty() && used.is_dir(), "{:?}", rep.removed);
+        assert_eq!(audit(&conn, Some("h"), 10).unwrap().len(), 1);
+    }
 
     /// Container mounts: a mount of the repo, state or cache root (or above them) is broad context and
     /// keeps nothing under it, running or not. A running container's narrower mount keeps its source,

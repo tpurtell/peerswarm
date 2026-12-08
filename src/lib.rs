@@ -2989,7 +2989,7 @@ pub fn run(cli: Cli) -> Result<i32> {
             Ok(0)
         }
 
-        Commands::Gc { cmd: None, plan: _, apply, kinds, older_than_days, actor, session, host, out, from_plan } => {
+        Commands::Gc { cmd: None, plan: _, apply, kinds, older_than_days, actor, session, host, out, from_plan, plan_out } => {
             let host = gc::check_host(&ws, host.as_deref())?;
             let kinds = gc::parse_kinds(&kinds)?;
             let probes = gc::Probes::default();
@@ -2997,9 +2997,10 @@ pub fn run(cli: Cli) -> Result<i32> {
                 let actor = actor.ok_or_else(|| anyhow::anyhow!("gc --apply needs --actor <peer|operator|operator-ui>"))?;
                 let actor = gc::Actor::new(&ws, &actor, session)?;
                 let conn = db::open_workspace_db(&ws)?;
-                let report = match from_plan {
-                    Some(file) => gc::apply_from_plan(&ws, &conn, &host, &kinds, older_than_days, &actor, &probes, &file)?,
-                    None => gc::apply(&ws, &conn, &host, &kinds, older_than_days, &actor, &probes)?,
+                let report = match (from_plan, plan_out) {
+                    (Some(file), _) => gc::apply_from_plan(&ws, &conn, &host, &kinds, older_than_days, &actor, &probes, &file)?,
+                    (None, Some(file)) => gc::plan_then_apply(&ws, &conn, &host, &kinds, older_than_days, &actor, &probes, &file)?,
+                    (None, None) => gc::apply(&ws, &conn, &host, &kinds, older_than_days, &actor, &probes)?,
                 };
                 serde_json::to_value(report)?
             } else {
@@ -3009,13 +3010,7 @@ pub fn run(cli: Cli) -> Result<i32> {
             };
             let text = serde_json::to_string_pretty(&value)?;
             if let Some(out) = out {
-                if let Some(dir) = out.parent().filter(|d| !d.as_os_str().is_empty()) {
-                    std::fs::create_dir_all(dir)?;
-                }
-                let mut tmp = out.clone().into_os_string();
-                tmp.push(format!(".{}.tmp", std::process::id()));
-                std::fs::write(&tmp, &text)?;
-                std::fs::rename(&tmp, &out)?;
+                gc::write_atomic(&out, text.as_bytes())?;
             }
             if json_mode {
                 println!("{text}");

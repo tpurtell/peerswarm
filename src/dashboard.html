@@ -484,7 +484,6 @@
   .hleg span { display: inline-flex; align-items: center; gap: 6px; }
   .hleg i { width: 10px; height: 10px; border-radius: 3px; background: var(--accent); flex: none; }
   .hleg i.f { background: var(--mute-bg); box-shadow: inset 0 0 0 1px var(--line2); }
-  .hconfirm { background: var(--crit-bg); }
   .btn.solid-crit { background: var(--crit-solid); border-color: var(--crit-solid); color: #fff; }
   #hostSheet .sheet-h h2 { font-size: 20px; font-weight: 800; }
   @media (min-width: 900px) { #hostSheet .sheet { width: min(760px, 100%); } }
@@ -4125,14 +4124,15 @@ function renderHw() {
 // Hardware > Hosts is a grid of tiles, and a tile opens this sheet: the machine's name and four tabs. Now and Jobs are
 // drawn from the snapshot. Storage and Clean up need the server ("host.detail"): sizing folders, the cleanup preview and
 // the cleanup itself each run as a job there, and the page reads the result that job saved. Cleanup is #73's gc and
-// nothing else. Nothing is removed without a preview and a second press, and the server removes only paths that
-// preview listed (gc --apply --from-plan), from a preview no more than 15 minutes old.
+// nothing else. Clean up is one press (#466): one job makes a fresh preview for the chosen kinds and age and at once
+// removes only what that preview listed (gc --apply --plan-out), checking each path again just before it goes. Its
+// result is kept, so it shows after a reload or a later visit. Preview is optional and removes nothing.
 const HOST_TABS = [['now', 'Now'], ['storage', 'Storage'], ['clean', 'Clean up'], ['jobs', 'Jobs']];
 const HOST_KINDS = [['worktrees', 'Stale worktrees'], ['task-caches', 'Task cache folders'], ['builds', 'Stale builds'], ['tmp', 'Old scratch'], ['kache', 'Old kache entries']];
 const HOST_DAYS = [1, 3, 7];
 let HOST_OPEN = null, HOST_TAB = 'now', HOST_TIMER = null;
 const HOSTD = {};   // what the server said about each host, and what is chosen on its Clean up tab
-function hostState(h) { return HOSTD[h] ||= { storage: null, plan: null, apply: null, audit: null, kinds: HOST_KINDS.map(k => k[0]), days: 7, confirm: false, busy: '', err: '', stale: false, rid: null }; }
+function hostState(h) { return HOSTD[h] ||= { storage: null, plan: null, apply: null, audit: null, kinds: HOST_KINDS.map(k => k[0]), days: 7, busy: '', err: '', stale: false, rid: null }; }
 function hostSize(b) { b = Number(b) || 0; const u = ['B', 'KiB', 'MiB', 'GiB', 'TiB']; let i = 0; while (b >= 1024 && i < 4) { b /= 1024; i++; } return (i === 0 || b >= 10 ? Math.round(b) : b.toFixed(1)) + ' ' + u[i]; }
 function hostIsLocal(h) { const n = String(SNAP?.hostname || ''); return !!h && (h === n || h === n.split('.')[0]); }
 function hostTele(h) { return (SNAP?.host_telemetry || []).find(x => x.host === h) || null; }
@@ -4164,7 +4164,7 @@ function openHost(h, tab) {
 }
 function setHostTab(tab) {
   if (!HOST_OPEN || tab === HOST_TAB || !hostTabs().some(([k]) => k === tab)) return;
-  HOST_TAB = tab; hostState(HOST_OPEN).confirm = false;
+  HOST_TAB = tab;
   history.replaceState(history.state, '', hostHash(HOST_OPEN));
   renderHost(); hostLoad();
   const b = $('hostBody'); if (b) b.scrollTop = 0;
@@ -4211,8 +4211,8 @@ async function hostPost(what, body) { // sent once; the sign-in travels in the c
   if (HOST_OPEN === h) renderHost();
   return out;
 }
-const HOST_PREVIEW_MS = 15 * 60e3;   // the server removes only against a preview made in the last 15 minutes
-function hostPlanView(s) { // the last preview, and whether it still matches the choices and is recent (only then can it be removed)
+const HOST_PREVIEW_MS = 15 * 60e3;   // an older preview is only history: preview again to see what would go now
+function hostPlanView(s) { // the last preview, and whether it still matches the choices and is recent
   const plan = s.plan && s.plan.plan, cats = (plan && plan.categories) || {}, order = HOST_KINDS.map(k => k[0]);
   const kinds = order.filter(k => k in cats), rows = kinds.flatMap(k => (cats[k] || []).map(c => ({ ...c, kind: k })));
   const removable = rows.filter(c => !c.live), kept = rows.filter(c => c.live);
@@ -4275,8 +4275,9 @@ function hostClean(h) {
   const cand = (c) => `<div class="hrow${c.live ? ' kept' : ''}"><span class="mono hp">${esc(hostPath(c.path))}</span>
     <div class="meta t3 num">${c.live ? '' : `<b style="color:var(--tx)">${esc(hostSize(c.bytes))}</b>`}${c.live ? `<span>${esc(hostSize(c.bytes))}</span>` : ''}<span>${Math.floor((c.age || 0) / 86400)} d old</span>${c.owner ? `<span>${esc(c.owner)}</span>` : ''}</div>
     ${c.live ? `<div class="t3">In use: ${esc((c.live_reasons || []).join('; ') || 'reason not given')}</div>` : ''}</div>`;
+  const more = (list, n) => list.length > n ? `<div class="hrow t3">and ${list.length - n} more</div>` : '';
   const group = (rows) => HOST_KINDS.filter(([k]) => rows.some(c => c.kind === k)).map(([k, label]) => { const mine = rows.filter(c => c.kind === k);
-    return `<div class="subh">${esc(label)}<span class="ct">${mine.length}</span><span class="spacer"></span><span class="ct">${esc(hostSize(mine.reduce((a, c) => a + (c.bytes || 0), 0)))}</span></div>${mine.slice(0, 8).map(cand).join('')}${mine.length > 8 ? `<div class="hrow t3">and ${mine.length - 8} more</div>` : ''}`; }).join('');
+    return `<div class="subh">${esc(label)}<span class="ct">${mine.length}</span><span class="spacer"></span><span class="ct">${esc(hostSize(mine.reduce((a, c) => a + (c.bytes || 0), 0)))}</span></div>${mine.slice(0, 8).map(cand).join('')}${more(mine, 8)}`; }).join('');
   let plan = '';
   if (planning) plan = `<div class="hrow t2">Checking what is in use on ${esc(h)}… ${s.plan.job_id != null ? chip('job', s.plan.job_id) : ''}</div>`;
   else if (s.plan.state === 'failed') plan = `<div class="hrow t2" style="color:var(--crit)">The last preview failed. ${s.plan.job_id != null ? chip('job', s.plan.job_id) : ''}</div>`;
@@ -4284,22 +4285,26 @@ function hostClean(h) {
   else if (v.plan && !v.current) plan = `<div class="hrow t3">${v.old ? 'The last preview is more than 15 minutes old.' : 'The choices changed, or a cleanup ran, since the last preview.'} Preview again to see what would be removed now.</div>`;
   else if (v.plan) {
     const n = v.removable.length;
-    plan = `<div class="hrow"><div class="meta"><b class="num" style="font-size:16px;color:var(--tx)">${n ? `${n} path${n === 1 ? '' : 's'} · ${esc(hostSize(v.bytes))} can be removed` : 'Nothing to remove'}</b>${v.kept.length ? pill('', `${v.kept.length} kept, in use`) : ''}</div>
-        <div class="t3">Previewed ${esc(agoWords(v.plan.generated_at))} for paths untouched for ${v.days} day${v.days === 1 ? '' : 's'} or more.</div></div>
-      ${group(v.removable)}${v.kept.length ? `<div class="subh">Kept because in use<span class="ct">${v.kept.length}</span></div>${v.kept.slice(0, 8).map(cand).join('')}${v.kept.length > 8 ? `<div class="hrow t3">and ${v.kept.length - 8} more</div>` : ''}` : ''}
-      ${!n || applying ? '' : s.confirm ? `<div class="hrow hconfirm"><b>Remove ${n} path${n === 1 ? '' : 's'} (${esc(hostSize(v.bytes))}) on ${esc(h)}?</b>
-          <div class="t2">Only the paths listed above can be removed. Each is checked again just before it goes, and anything in use is kept. Worktrees with unpushed work are archived first. Every removal is recorded below.</div>
-          <div class="acts"><button class="btn solid-crit" data-act="host-apply" ${busy ? 'disabled' : ''}>Remove on ${esc(h)}</button><button class="btn" data-act="host-unask">Cancel</button></div></div>`
-        : `<div class="hrow"><div class="acts"><button class="btn danger" data-act="host-ask" ${busy ? 'disabled' : ''}>Remove ${esc(hostSize(v.bytes))}…</button></div></div>`}`;
+    plan = `<div class="hrow"><div class="meta"><b class="num" style="font-size:16px;color:var(--tx)">${n ? `${n} path${n === 1 ? '' : 's'} · ${esc(hostSize(v.bytes))} would be removed` : 'Nothing to remove'}</b>${v.kept.length ? pill('', `${v.kept.length} kept, in use`) : ''}</div>
+        <div class="t3">Previewed ${esc(agoWords(v.plan.generated_at))} for paths untouched for ${v.days} day${v.days === 1 ? '' : 's'} or more. Clean up checks everything again when it runs.</div></div>
+      ${group(v.removable)}${v.kept.length ? `<div class="subh">Kept because in use<span class="ct">${v.kept.length}</span></div>${v.kept.slice(0, 8).map(cand).join('')}${more(v.kept, 8)}` : ''}`;
   }
   const a = s.apply, res = a && a.result;
   const sum = (list) => (list || []).reduce((x, c) => x + (c.bytes || 0), 0);
+  const kindWords = (a && Array.isArray(a.kinds) ? HOST_KINDS.filter(([k]) => a.kinds.includes(k)).map(([, label]) => label) : []).join(', ');
+  const ran = a && a.started_at ? `<div class="t3">Started ${esc(agoWords(a.started_at))}${kindWords ? ` · ${esc(kindWords)}` : ''}${a.older_than_days ? `, untouched for ${a.older_than_days} day${a.older_than_days === 1 ? '' : 's'} or more` : ''}</div>` : '';
+  const why = (c) => (c.live_reasons || []).length ? (c.live ? 'In use: ' : '') + c.live_reasons.join('; ') : (c.notes || []).join('; ') || 'changed since the preview';
+  const removed = (res && res.removed) || [], kept = (res && res.skipped) || [];
+  const done = !res ? '' : `${removed.length ? `<div class="subh">Removed<span class="ct">${removed.length}</span><span class="spacer"></span><span class="ct">${esc(hostSize(sum(removed)))}</span></div>`
+      + removed.slice(0, 8).map(r => `<div class="hrow"><span class="mono hp">${esc(hostPath(r.path))}</span><div class="meta t3 num"><b style="color:var(--tx)">${esc(hostSize(r.bytes))}</b>${(HOST_KINDS.find(([k]) => k === r.kind) || [])[1] ? `<span>${esc(HOST_KINDS.find(([k]) => k === r.kind)[1])}</span>` : ''}</div></div>`).join('') + more(removed, 8) : ''}
+    ${kept.length ? `<div class="subh">Kept<span class="ct">${kept.length}</span></div>` + kept.slice(0, 8).map(c => `<div class="hrow kept"><span class="mono hp">${esc(hostPath(c.path))}</span><div class="t3">${esc(why(c))}</div></div>`).join('') + more(kept, 8) : ''}`;
   const last = !a || a.state === 'never' || a.state === 'error' ? '' : `<div class="card"><div class="card-h"><div class="card-t">${applying ? 'Cleanup running' : 'Last cleanup'}</div><span class="spacer"></span>${pill(applying ? 'info' : a.state === 'ready' ? 'good' : 'crit', applying ? 'running' : a.state === 'ready' ? 'finished' : 'failed')}${a.job_id != null ? chip('job', a.job_id) : ''}</div>
-      <div class="card-b hpad" style="padding-top:0">${applying ? '<div class="t2">Removing what the preview listed, checking each path again first. You can leave this page; the job keeps running.</div>'
-        : res ? `<div class="meta num"><b style="color:var(--tx)">${(res.removed || []).length} removed · ${esc(hostSize(sum(res.removed)))} freed</b><span>${(res.skipped || []).length} kept</span>${(res.failed || []).length ? pill('crit', `${res.failed.length} failed`) : ''}</div>
+      <div class="card-b hpad" style="padding-top:0">${applying ? '<div class="t2">Checking what is in use, then removing the rest. Each path is checked again just before it goes, and anything in use is kept. You can leave this page; the job keeps running and its result will be here.</div>'
+        : res ? `<div class="meta num"><b style="color:var(--tx)">${removed.length} removed · ${esc(hostSize(sum(removed)))} freed</b><span>${kept.length} kept</span>${(res.failed || []).length ? pill('crit', `${res.failed.length} failed`) : ''}</div>
             ${(res.failed || []).slice(0, 5).map(f => `<div class="t3"><span class="mono">${esc(hostPath(f.path))}</span>: ${esc(f.error)}</div>`).join('')}
-            ${(res.removed || []).some(r => (r.archive || []).length) ? '<div class="t3">Unpushed worktree work was archived under work/data/gc-archive.</div>' : ''}`
-        : '<div class="t2">The cleanup job ended without a result. Open the job to see why.</div>'}</div></div>`;
+            ${removed.some(r => (r.archive || []).length) ? '<div class="t3">Unpushed worktree work was archived under work/data/gc-archive.</div>' : ''}`
+        : '<div class="t2">The cleanup job ended without a result. Open the job to see why.</div>'}${ran}</div>
+      ${done.trim() ? `<div class="list hlist">${done}</div>` : ''}</div>`;
   const rows = (s.audit && s.audit.rows) || [];
   const audit = `<div class="card"><div class="card-h"><div class="card-t">Recent removals</div><span class="spacer"></span><span class="t3">last 20 on this host</span></div>
     <div class="list hlist">${rows.map(r => `<div class="hrow"><div class="meta num">${tag(r.kind || 'removal')}<b style="color:var(--tx)">${esc(hostSize(r.bytes))}</b><span>${esc(r.actor || '')}</span>${r.forced ? pill('warn', 'forced') : ''}${/^failed/.test(r.result || '') ? pill('crit', 'failed') : ''}<span class="spacer"></span><span class="t3">${esc(agoWords(r.time))}</span></div><span class="mono hp">${esc(hostPath(r.path))}</span></div>`).join('')
@@ -4307,7 +4312,8 @@ function hostClean(h) {
   return `<div class="card"><div class="card-b hpad">
       <div class="chips" role="group" aria-label="What to clean up">${HOST_KINDS.map(([k, label]) => `<button class="chip" aria-pressed="${s.kinds.includes(k)}" data-act="host-kind" data-kind="${k}" ${busy ? 'disabled' : ''}>${esc(label)}</button>`).join('')}</div>
       <div class="chips" role="group" aria-label="Untouched for at least"><span class="t2" style="align-self:center">Untouched for</span>${HOST_DAYS.map(n => `<button class="chip" aria-pressed="${s.days === n}" data-act="host-days" data-days="${n}" ${busy ? 'disabled' : ''}>${n} day${n === 1 ? '' : 's'}</button>`).join('')}</div>
-      <div class="acts"><button class="btn primary" data-act="host-plan" ${busy || !s.kinds.length ? 'disabled' : ''}>${v.plan && v.current ? 'Preview again' : 'Preview'}</button><span class="t3" style="align-self:center">A preview removes nothing.</span></div>
+      <div class="acts"><button class="btn primary" data-act="host-run" ${busy || !s.kinds.length ? 'disabled' : ''}>Clean up</button><button class="btn" data-act="host-plan" ${busy || !s.kinds.length ? 'disabled' : ''}>${v.plan && v.current ? 'Preview again' : 'Preview'}</button></div>
+      <div class="t3">Clean up removes only what is not in use, in the background, and keeps the result here. Preview shows what would go and removes nothing.</div>
       ${s.err ? `<div class="t2" style="color:var(--crit)">${esc(s.err)}</div>` : ''}</div>
     ${plan ? `<div class="list hlist">${plan}</div>` : ''}</div>${last}${audit}`;
 }
@@ -4338,16 +4344,15 @@ const HOST_ACT = {
   host(d) { openHost(d.host); },
   'host-tab'(d) { setHostTab(d.tab); },
   'host-scan'() { if (!HOST_OPEN) return; hostState(HOST_OPEN).stale = false; hostPost('storage/refresh'); },
-  'host-kind'(d) { if (!HOST_OPEN) return; const s = hostState(HOST_OPEN); s.kinds = s.kinds.includes(d.kind) ? s.kinds.filter(k => k !== d.kind) : s.kinds.concat(d.kind); s.confirm = false; renderHost(); },
-  'host-days'(d) { if (!HOST_OPEN) return; const s = hostState(HOST_OPEN); if (HOST_DAYS.includes(Number(d.days))) s.days = Number(d.days); s.confirm = false; renderHost(); },
-  'host-plan'() { if (!HOST_OPEN) return; const s = hostState(HOST_OPEN); if (!s.kinds.length) return; s.confirm = false; s.rid = null; hostPost('gc/plan', { kinds: HOST_KINDS.map(k => k[0]).filter(k => s.kinds.includes(k)), older_than_days: s.days }); },
-  'host-ask'() { if (!HOST_OPEN) return; hostState(HOST_OPEN).confirm = true; renderHost(); },
-  'host-unask'() { if (!HOST_OPEN) return; hostState(HOST_OPEN).confirm = false; renderHost(); },
-  'host-apply'() { // only what the preview on screen listed, and only after the second press
-    if (!HOST_OPEN) return; const s = hostState(HOST_OPEN), v = hostPlanView(s);
-    if (!s.confirm || !v.current || !v.removable.length) return;
-    s.confirm = false; s.rid ||= hostRid();   // the same id if this press has to be sent again, so it cannot start two cleanups
-    hostPost('gc/apply', { kinds: v.kinds, older_than_days: v.days, request_id: s.rid, previewed_at: v.plan.generated_at });   // the server removes only from the preview made at that time
+  'host-kind'(d) { if (!HOST_OPEN) return; const s = hostState(HOST_OPEN); s.kinds = s.kinds.includes(d.kind) ? s.kinds.filter(k => k !== d.kind) : s.kinds.concat(d.kind); renderHost(); },
+  'host-days'(d) { if (!HOST_OPEN) return; const s = hostState(HOST_OPEN); if (HOST_DAYS.includes(Number(d.days))) s.days = Number(d.days); renderHost(); },
+  'host-plan'() { if (!HOST_OPEN) return; const s = hostState(HOST_OPEN); if (!s.kinds.length) return; hostPost('gc/plan', { kinds: HOST_KINDS.map(k => k[0]).filter(k => s.kinds.includes(k)), older_than_days: s.days }); },
+  async 'host-run'() { // one press: the server previews and removes from that preview in one job; there is nothing more to confirm
+    if (!HOST_OPEN) return; const s = hostState(HOST_OPEN);
+    if (!s.kinds.length || s.busy || [s.plan, s.apply].some(x => x && x.state === 'running')) return;
+    s.rid ||= hostRid();   // kept until the server takes this press, so sending it again cannot start a second cleanup
+    const out = await hostPost('gc/run', { kinds: HOST_KINDS.map(k => k[0]).filter(k => s.kinds.includes(k)), older_than_days: s.days, request_id: s.rid });
+    if (out && out.job_id != null) s.rid = null;   // taken: the next press is a new cleanup
   },
 };
 // ---------- /HOST DETAIL ----------

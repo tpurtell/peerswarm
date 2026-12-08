@@ -372,6 +372,9 @@ pub enum Commands {
         /// With --apply: remove only what this saved `gc --plan --out` file listed as removable (same host, kinds and age)
         #[arg(long, requires = "apply")]
         from_plan: Option<PathBuf>,
+        /// With --apply: first make a preview for these choices and save it to this file, then remove only what it listed as removable (as --from-plan does)
+        #[arg(long, requires = "apply", conflicts_with = "from_plan")]
+        plan_out: Option<PathBuf>,
     },
 }
 
