@@ -701,7 +701,11 @@ fn load_publication_refs(caches: &Path) -> Result<PublicationRefs, String> {
             let v: serde_json::Value = serde_json::from_slice(&raw).map_err(|e| format!("{}: {e}", inputs.display()))?;
             let name = entry.file_name().to_string_lossy().into_owned();
             let by = format!("{store}/{name}{}", if current.as_deref() == Some(name.as_str()) { " (current)" } else { "" });
-            if let Some(m) = v["pmul_aot_inputs"].as_object() {
+            // Omitted: nothing recorded. Present, it must be an object of sha256 strings.
+            if let Some(recorded) = v.get("pmul_aot_inputs") {
+                let Some(m) = recorded.as_object() else {
+                    return Err(format!("{}: pmul_aot_inputs is not an object", inputs.display()));
+                };
                 for (key, sha) in m {
                     let Some(sha) = sha.as_str().filter(|h| h.len() == 64 && h.chars().all(|c| c.is_ascii_hexdigit())) else {
                         return Err(format!("{}: pmul_aot_inputs.{key} is not a sha256", inputs.display()));
@@ -712,10 +716,14 @@ fn load_publication_refs(caches: &Path) -> Result<PublicationRefs, String> {
             let mut stack = vec![&v];
             while let Some(x) = stack.pop() {
                 match x {
-                    serde_json::Value::String(t) => {
+                    serde_json::Value::String(t) if Path::new(t).is_absolute() => {
+                        // As written (it may no longer exist) and resolved (through any symlink, such as
+                        // caches/builds/<alias> -> <packet>): either one inside the cache root counts.
                         let p = Path::new(t);
-                        if p.is_absolute() && p.starts_with(&caches) && !refs.paths.iter().any(|(q, _)| q == p) {
-                            refs.paths.push((p.to_path_buf(), by.clone()));
+                        for q in [Some(p.to_path_buf()), p.canonicalize().ok()].into_iter().flatten() {
+                            if q.starts_with(&caches) && !refs.paths.iter().any(|(r, _)| *r == q) {
+                                refs.paths.push((q, by.clone()));
+                            }
                         }
                     }
                     serde_json::Value::Array(a) => stack.extend(a),
@@ -2217,15 +2225,19 @@ mod tests {
         write(&stale.join("roles/sm120/manifest.json"), r#"{"sm":"other"}"#);
         let deep = builds.join("deep-copy");
         write(&deep.join("a/b/c/d/manifest.json"), r#"{"sm":120}"#);
+        // Named through a symlink: caches/builds/alias -> aliased-packet.
+        let aliased = builds.join("aliased-packet");
+        write(&aliased.join("kit/f"), "x");
+        std::os::unix::fs::symlink("aliased-packet", builds.join("alias")).unwrap();
         let current = builds.join("placement-inputs/cand-agy-step5319-5afeb1d57a4a");
         write(&current.join("INPUTS.json"), &serde_json::json!({
             "pmul_aot_inputs": { "sm120": sha(&pmul.join("roles/sm120/manifest.json")), "sm121": sha(&pmul.join("roles/sm121/manifest.json")) },
-            "exports": [{ "stage0_inputs": { "identity": { "environment": [["HOME", home.join("roce").display().to_string()]] } } }],
+            "exports": [{ "stage0_inputs": { "identity": { "environment": [["HOME", home.join("roce").display().to_string()], ["KIT", builds.join("alias/kit/f").display().to_string()]] } } }],
         }).to_string());
         std::os::unix::fs::symlink("cand-agy-step5319-5afeb1d57a4a", builds.join("placement-inputs/current")).unwrap();
         write(&builds.join("v4-placement-inputs/cand-old/INPUTS.json"), &serde_json::json!({ "pmul_aot_inputs": { "worker_union": sha(&worker.join("kit121/output/PROGRAMS.json")).to_uppercase() } }).to_string());
         write(&builds.join("placement-inputs/staging-x/notes.txt"), "not a publication");
-        for dir in [&pmul, &worker, &home, &stale, &deep] {
+        for dir in [&pmul, &worker, &home, &stale, &deep, &aliased] {
             let mut all: Vec<PathBuf> = vec![dir.to_path_buf()];
             let mut i = 0;
             while i < all.len() {
@@ -2245,6 +2257,7 @@ mod tests {
         assert!(pmul_why.iter().any(|r| r.contains("pmul_aot_inputs.sm121")), "{pmul_why:?}");
         assert!(why(&worker).iter().any(|r| r.contains("kit121/output/PROGRAMS.json") && r.contains("v4-placement-inputs/cand-old (pmul_aot_inputs.worker_union)")), "{:?}", why(&worker));
         assert!(why(&home).iter().any(|r| r.contains("used by placement-inputs publication placement-inputs/cand-agy-step5319-5afeb1d57a4a (current)")), "{:?}", why(&home));
+        assert!(why(&aliased).iter().any(|r| r.contains("used by placement-inputs publication") && r.contains("aliased-packet/kit/f")), "{:?}", why(&aliased));
         assert!(why(&stale).is_empty() && why(&deep).is_empty(), "{:?} {:?}", why(&stale), why(&deep));
 
         let actor = Actor::new(&ws, "operator-ui", None).unwrap();
@@ -2252,13 +2265,14 @@ mod tests {
         let mut removed: Vec<String> = rep.removed.iter().map(|r| r.path.clone()).collect();
         removed.sort();
         assert_eq!(removed, vec![deep.display().to_string(), stale.display().to_string()], "failed: {:?}", rep.failed);
-        assert!(pmul.is_dir() && worker.is_dir() && home.is_dir());
+        assert!(pmul.is_dir() && worker.is_dir() && home.is_dir() && aliased.is_dir());
 
         // A publication that cannot be read: every cache folder is kept, and nothing is removed.
         write(&stale.join("f"), "x");
         age(&stale.join("f"), 10);
         age(&stale, 10);
-        for (bad, why_bad) in [("{ not json", "not JSON"), (r#"{"pmul_aot_inputs":{"sm120":"abc"}}"#, "not a sha256")] {
+        for (bad, why_bad) in [("{ not json", "not JSON"), (r#"{"pmul_aot_inputs":{"sm120":"abc"}}"#, "not a sha256"),
+                               (r#"{"pmul_aot_inputs":["abc"]}"#, "an array"), (r#"{"pmul_aot_inputs":null}"#, "null"), (r#"{"pmul_aot_inputs":"abc"}"#, "a string")] {
             write(&builds.join("v4-placement-inputs/cand-broken/INPUTS.json"), bad);
             let r = why(&stale);
             assert!(r.iter().any(|x| x.starts_with("placement-inputs publications could not be read (fail closed)") && x.contains("cand-broken")), "{why_bad}: {r:?}");
