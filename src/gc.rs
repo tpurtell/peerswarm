@@ -1287,6 +1287,7 @@ mod tests {
 
     #[test]
     fn test_build_remote_disk_cmd_quotes_watch_paths() {
+        let _serial = one_at_a_time();
         let cmd = build_remote_disk_cmd(&[
             "~/.cache/cuteafd/builds".to_string(),
             "/tmp/weird dir/$(touch pwned)'quote".to_string(),
@@ -1325,6 +1326,16 @@ mod tests {
         Probes { systemctl: "true".into(), docker: "true".into(), gh: "true".into() }
     }
 
+    /// Tests run as threads of one process. A child that one test has just forked holds a copy of
+    /// every descriptor the process had open at that moment until it execs, so another test that is
+    /// sizing its folder can find that child "using" the folder in the `/proc` scan and keep it (seen
+    /// as `in use by process(es): <pid> gc::tests::test`). The tests here start processes (git, fake
+    /// probes) and rely on that scan, so they run one at a time.
+    static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    fn one_at_a_time() -> std::sync::MutexGuard<'static, ()> {
+        SERIAL.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     /// A fake `docker`: `ps -aq` lists the containers and `inspect` prints them as docker does.
     /// Each container is (id, name, running, mount sources).
     fn fake_docker(dir: &Path, name: &str, containers: &[(&str, &str, bool, Vec<PathBuf>)]) -> String {
@@ -1349,6 +1360,7 @@ mod tests {
 
     #[test]
     fn test_db_references_make_paths_live_until_terminal() {
+        let _serial = one_at_a_time();
         let (_t, ws, conn) = scratch_ws(false);
         let dir = ws.caches_dir.join("builds/b1");
         std::fs::create_dir_all(dir.join("sub")).unwrap();
@@ -1413,6 +1425,7 @@ mod tests {
 
     #[test]
     fn test_branch_task_unit_container_and_pr_rules() {
+        let _serial = one_at_a_time();
         let (t, ws, conn) = scratch_ws(true);
         let wt = ws.peers_dir.join("agy/tasks/feat");
         std::fs::create_dir_all(&wt).unwrap();
@@ -1475,6 +1488,7 @@ mod tests {
 
     #[test]
     fn test_hard_protection_and_evidence_pins() {
+        let _serial = one_at_a_time();
         let (_t, ws, conn) = scratch_ws(false);
         for d in ["peers/agy/main/x", "rollout-backups/r", "caches/builds/pinned/a", "caches/builds/free", "caches/builds/compiler-cache"] {
             std::fs::create_dir_all(ws.state_dir.join(d)).unwrap();
@@ -1508,6 +1522,7 @@ mod tests {
 
     #[test]
     fn test_actor_kinds_and_host_validation() {
+        let _serial = one_at_a_time();
         let (_t, ws, _conn) = scratch_ws(false);
         assert!(Actor::new(&ws, "agy", None).is_ok());
         assert!(Actor::new(&ws, "operator-ui", Some("sha256-ab12".into())).is_ok());
@@ -1521,6 +1536,7 @@ mod tests {
     }
     #[test]
     fn gc_lock_releases_before_forked_child_execs() {
+        let _serial = one_at_a_time();
         use std::io::{Read, Write};
         use std::os::fd::AsRawFd;
         use std::os::unix::net::UnixStream;
@@ -1575,6 +1591,7 @@ mod tests {
 
     #[test]
     fn test_review680_shared_stores_peers_lock_and_archive_names() {
+        let _serial = one_at_a_time();
         let (_t, ws, conn) = scratch_ws(false);
         let c = ws.caches_dir.clone();
         for d in ["builds/placement-inputs/p", "builds/v4-placement-inputs", "builds/wip/home", "builds/wip-7", "builds/dev-cache-fallback",
@@ -1628,6 +1645,7 @@ mod tests {
 
     #[test]
     fn test_review709_apply_from_plan_removes_only_what_the_preview_listed() {
+        let _serial = one_at_a_time();
         let (t, ws, conn) = scratch_ws(false);
         let scratch = ws.work_dir.join("scratch");
         let old = |name: &str| {
@@ -1678,6 +1696,7 @@ mod tests {
     /// actor and session; an old folder in use is kept with its own reason; no kinds is refused first.
     #[test]
     fn test_item466_plan_then_apply_saves_the_preview_and_removes_only_from_it() {
+        let _serial = one_at_a_time();
         let (t, ws, conn) = scratch_ws(false);
         let scratch = ws.work_dir.join("scratch");
         let old = |name: &str| {
@@ -1733,6 +1752,7 @@ mod tests {
     /// what is under it. Each reason names the container.
     #[test]
     fn test_item265_container_mounts_broad_running_and_stopped() {
+        let _serial = one_at_a_time();
         let (t, ws, conn) = scratch_ws(false);
         let x = ws.caches_dir.join("builds/x");
         std::fs::create_dir_all(x.join("sub")).unwrap();
@@ -1786,6 +1806,7 @@ mod tests {
     /// as skipped with kache's own result and its next suggestion, never as removed.
     #[test]
     fn test_item265_kache_reports_what_it_reclaimed() {
+        let _serial = one_at_a_time();
         let (_t, ws, conn) = scratch_ws(false);
         let arch = std::env::consts::ARCH;
         let store = ws.caches_dir.join("kache").join(arch);
@@ -1848,6 +1869,7 @@ mod tests {
 
     #[test]
     fn worktree_remove_cleans_matching_unused_build_dirs_and_respects_live_and_protected() {
+        let _serial = one_at_a_time();
         let (_t, ws, conn) = scratch_ws(false);
         git(&ws.repo_root, &["init", "-b", "dev"]);
         std::fs::write(ws.repo_root.join("README.md"), "hi\n").unwrap();
