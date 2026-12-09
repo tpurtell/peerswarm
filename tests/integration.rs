@@ -6000,11 +6000,20 @@ fn test_remote_durable_job_deadline_after_supervisor_exit_and_terminal_no_exit()
     )
     .unwrap();
     let tne_id = conn.last_insert_rowid();
+    // Simulate a legacy/interrupted terminal row with only the local waiter's
+    // misleading zero. A refresh must fail closed, not accept it as a receipt.
+    std::fs::write(ws.work_dir.join("data/tne.exit"), "0\n").unwrap();
     let changed = jobs::refresh_single_job(&ws, &conn, tne_id, false, Some(Instant::now() + Duration::from_secs(3))).unwrap();
     assert!(changed);
     let tne_done = jobs::get_job(&conn, tne_id).unwrap();
     assert_eq!(tne_done.status, "failed");
     assert_eq!(tne_done.exit_code, Some(1));
+    // The same legacy state arriving via the runner's _finish callback is
+    // protected too. Restore just the fixture row to its pre-recovery state.
+    conn.execute("UPDATE jobs SET status = 'running', exit_code = NULL WHERE id = ?1", [tne_id]).unwrap();
+    let callback = jobs::mark_job_finished(&ws, &conn, tne_id, 0).unwrap();
+    assert_eq!(callback.status, "failed");
+    assert_eq!(callback.exit_code, Some(1));
 }
 
 #[test]

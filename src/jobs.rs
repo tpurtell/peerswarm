@@ -4289,7 +4289,12 @@ pub fn mark_job_finished(
     if effective_exec_mode(&rec) == "remote_supervised" {
         match rec.remote_phase.as_deref() {
             Some("terminal") => {
-                // Authoritatively confirmed ended and unfenced -> safe to record terminal status.
+                // Atomic remote finalization normally records both status and code. A
+                // legacy/interrupted terminal row with no durable code must not accept
+                // zero from the local supervisor callback as proof of remote success.
+                if exit_code == 0 && rec.exit_code != Some(0) && !rec.cancel_requested {
+                    exit_code = 1;
+                }
             }
             Some("starting") | Some("queued") if rec.ticket_seq.is_none() => {
                 // Never dispatched remotely (e.g., lock wait timeout or canceled before grant).
