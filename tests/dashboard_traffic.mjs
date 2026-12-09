@@ -16,6 +16,7 @@ const code = [
   cut('const SNAPSHOT_URL =', 'let SSE_SEQ = 0;'),
   cut('let SSE_SEQ = 0;', '// ---------- Answering asks:'),
   cut('function applySnapshot(snap, opts = {}) {', 'function disconnectSse()'),
+  cut('let SNAP_SAVED = null,', '// A backgrounded phone should not hold'),
 ].join('\n');
 
 const RUN = 'aaaaaaaaaaaa', H1 = '1111111111111111', H2 = '2222222222222222', H3 = '3333333333333333';
@@ -25,12 +26,13 @@ const snap = (hash, n, more = {}) => ({ snapshot_hash: hash, snapshot_id: `${RUN
 
 function app(shown = null, { cached = false, caps } = {}) {
   if (shown && caps) shown.capabilities = caps;
-  const gets = [], streams = [], count = { draw: 0, conn: 0, work: 0, tab: 0 }, toasts = [], nop = () => {};
+  const gets = [], streams = [], count = { draw: 0, conn: 0, work: 0, tab: 0, recheck: 0 }, toasts = [], nop = () => {};
   const ctx = vm.createContext({
     EventSource: class { constructor(url) { this.url = url; this.on = {}; streams.push(this); } addEventListener(ev, fn) { this.on[ev] = fn; } close() {} },
     document: { hidden: false, body: { dataset: {} } }, navigator: { onLine: true }, console: { warn: nop },
     setTimeout: nop, clearTimeout: nop, encodeURIComponent,
-    AUTH: { lockAll: false, locked: false, legacy: true, lastMint: 0, session: false },
+    AUTH: { lockAll: false, locked: false, locking: false, legacy: true, lastMint: 0, session: false, gen: 1 }, isUnlocked: () => ctx.UNLOCKED !== false, window: { caches: true }, Response,
+    recheckAuthAfterReconnect: () => { count.recheck++; },
     CONN: 'connecting', SNAP: shown, SNAP_AT: shown ? 1 : 0, SNAP_FROM_CACHE: cached,
     SHOW_CLOSED_MILESTONES: false, MODE: 'live', SEEN_MAIL_IDS: new Set(), SEEN_EVENT_IDS: new Set(),
     UI: { tab: 'now', seg: { swarm: 'peers' } }, SSE_PANE_SEQ: 0, CHAT: {}, CHAT_PEER: null, BOARD_SHOWN: {}, MERGES_SHOWN: 30,
@@ -231,6 +233,15 @@ await test('loaded rows stay through whole snapshots and partials; the snapshot\
   // what is saved for the next open is the server's own list
   assert.deepEqual(a.run('withoutHistory(SNAP)').items.map((i) => i.id), [9, 7]); assert.equal(a.snap.items.length, 4);
 });
+await test('a closed row that leaves the snapshot while the FIRST older page is still on its way is kept (it is newer than the cursor)', async () => {
+  const a = app(bounded(H1, 1, [item(9, 'open', 'c'), item(8, 'done', 'b')], 'b~8'));
+  a.run('loadHistory("items", "")'); await settle(); assert.equal(a.gets[0].url, '/api/history?kind=items&before=b~8&limit=50');
+  // before the page arrives: 9 closes and pushes 8 out of the snapshot's newest closed rows
+  await a.read().reply(200, { partial: true, base_hash: H1, snapshot_hash: H2, snapshot_id: `${RUN}:2`, server_time: 'x', changed: ['items'], removed: [], data: { items: [item(9, 'done', 'e')] }, patch: {} });
+  assert.deepEqual(a.snap.items.map((i) => [i.id, !!i.older]), [[9, false], [8, true]]);
+  await a.gets[0].reply(200, { kind: 'items', rows: [item(7, 'done', 'a7')], next_before: null });
+  assert.deepEqual(a.snap.items.map((i) => i.id).sort(), [7, 8, 9]); assert.equal(a.run('histNext("items")'), null);
+});
 await test('a failed page says so, offers Retry, and loses nothing', async () => {
   const a = app(bounded(H1, 1, [item(8, 'done', 'b')], 'b~8'));
   a.run('loadHistory("items", "k")'); await settle(); await a.gets[0].reply(500, {});
@@ -262,6 +273,59 @@ await test('no series capability, or a 404: the snapshot with series, as before'
   b.run('SERIES.at = 0; loadSeries()'); await settle(); assert.equal(b.gets[2].url, '/api/snapshot?slim=1&series=1', 'the missing endpoint is not asked again');
 });
 
+await test('a series reply whose body cannot be read leaves the old data AND its ETag: the retry is not answered 304 for data the page lacks', async () => {
+  const a = app(snap(H1, 1)); a.run('loadSeries()'); await settle();
+  await a.gets[0].reply(200, { token_series: [1], gpu_series: [] }, { ETag: 'W/"one"' });
+  a.run('SERIES.at = 0; loadSeries()'); await settle();
+  a.gets[1].reply = undefined; // answer by hand: 200 with a newer ETag whose JSON read rejects
+  const bad = { ok: true, status: 200, headers: { get: () => 'W/"two"' }, json: async () => { throw new Error('cut off'); } };
+  a.run('SERIES.at = 0; SERIES.busy = false'); a.ctx.api = () => Promise.resolve(bad); a.run('loadSeries()'); await settle(); await settle();
+  assert.equal(a.run('SERIES.etag'), 'W/"one"'); assert.deepEqual(JSON.parse(JSON.stringify(a.run('SERIES.token_series'))), [1]); assert.equal(a.run('SERIES.busy'), false);
+  const sent = []; a.ctx.api = (url, opts) => { sent.push(opts); return new Promise(() => {}); }; a.run('SERIES.at = 0; loadSeries()'); await settle();
+  assert.deepEqual(JSON.parse(JSON.stringify(sent[0])), { headers: { 'If-None-Match': 'W/"one"' } });
+});
+await test('a 304 on a refresh rechecks the session, as a 200 does', async () => {
+  const a = app(snap(H1, 1)); await a.read().reply(304, null); assert.equal(a.count.recheck, 1);
+  await a.read().reply(200, snap(H2, 2)); assert.equal(a.count.recheck, 2);
+});
+
+// ---------- the saved copy and sign-out ----------
+function saver(shown) {
+  const a = app(shown), store = new Map(), log = [], gates = [];
+  const hold = () => new Promise((r) => gates.push(r));   // each cache call waits until the test lets it go
+  const cache = { put: async (k, res) => { await hold(); store.set(k, res); log.push('put ' + res.headers.get('X-PeerSwarm-Save')); }, match: async (k) => store.get(k), delete: async (k) => { log.push('delete-entry'); return store.delete(k); } };
+  a.ctx.caches = { open: async () => { await hold(); return cache; }, delete: async () => { log.push('DELETE-CACHE'); store.clear(); } };
+  const go = async () => { const g = gates.shift(); if (g) g(); await settle(); await settle(); };
+  return { a, store, log, go, gates };
+}
+await test('saved copy: stored once per hash with the loaded older rows left out; one save at a time', async () => {
+  const s = saver(snap(H1, 1, { items: [{ id: 1, status: 'open' }, { id: 2, status: 'done', older: true }] })); s.a.run('HIST.items.rows.set(2, SNAP.items[1])');
+  s.a.run('saveSnapshotCopy(); saveSnapshotCopy()'); await settle(); assert.equal(s.gates.length, 1, 'the second call does nothing while one is under way');
+  await s.go(); await s.go();
+  assert.deepEqual(JSON.parse(await s.store.get('/api/snapshot').text()).items.map((i) => i.id), [1]); assert.equal(s.a.run('SNAP_SAVED'), H1);
+  s.a.run('saveSnapshotCopy()'); await settle(); assert.equal(s.gates.length, 0, 'the same hash is not stored again');
+});
+await test('saved copy: a sign-out while the cache is being opened: nothing is written', async () => {
+  const s = saver(snap(H1, 1)); s.a.run('saveSnapshotCopy()'); await settle();
+  s.a.run('AUTH.gen++; AUTH.locked = true'); await s.go(); await s.go();
+  assert.deepEqual(s.log, []); assert.equal(s.store.size, 0); assert.equal(s.a.run('SNAP_SAVED'), null);
+});
+await test('saved copy: a sign-out while it is being written: its own copy is removed, never the whole cache', async () => {
+  const s = saver(snap(H1, 1)); s.a.run('saveSnapshotCopy()'); await settle(); await s.go();
+  s.a.run('AUTH.gen++; AUTH.locked = true'); await s.go();
+  assert.equal(s.log.length, 2); assert.match(s.log[0], /^put 1:1:/); assert.equal(s.log[1], 'delete-entry'); assert.equal(s.store.size, 0); assert.equal(s.a.run('SNAP_SAVED'), null);
+});
+await test('saved copy: a late save from before a sign-out never deletes what the next sign-in stored', async () => {
+  const s = saver(snap(H1, 1)); s.a.run('saveSnapshotCopy()'); await settle(); await s.go();   // the old save is now inside put()
+  s.a.run('AUTH.gen++');                                                                      // signed out and in again: a new generation
+  const fresh = new Response('{"new":1}', { headers: { 'X-PeerSwarm-Save': '2:9:new' } });
+  const realPut = s.store.set.bind(s.store); let n = 0;
+  s.store.set = (k, v) => { realPut(k, v); if (++n === 1) realPut(k, fresh); return s.store; };   // the new sign-in's copy lands right after the old one
+  await s.go();
+  assert.ok(!s.log.includes('DELETE-CACHE')); assert.ok(!s.log.includes('delete-entry'), 'the stored copy is not this save\'s: it is left alone');
+  assert.equal(s.store.get('/api/snapshot'), fresh); assert.equal(s.a.run('SNAP_SAVED'), null, 'and the page saves again for the new sign-in');
+});
+
 // ---------- the service worker ----------
 function worker({ net }) {
   const handlers = {}, posted = [], stores = new Map();
@@ -269,7 +333,8 @@ function worker({ net }) {
     return { match: async (r) => { const v = m.get(key(r)); return v ? v.clone() : undefined; }, put: async (r, res) => { m.set(key(r), res); }, delete: async (r) => m.delete(key(r)), keys: async () => [...m.keys()].map((url) => ({ url })), add: async () => {}, _m: m }; };
   const self = { addEventListener: (t, fn) => { handlers[t] = fn; }, skipWaiting: () => {}, location: { origin: 'https://ps.test' },
     clients: { claim: async () => {}, matchAll: async () => [{ postMessage: (m) => posted.push(m) }] }, registration: {} };
-  vm.runInNewContext(swSrc, { self, URL, Headers, Response, Promise, setTimeout, caches: { open: async (n) => store(n), keys: async () => [...stores.keys()], delete: async (n) => stores.delete(n) }, fetch: (req) => net(req) });
+  const sbox = { self, URL, Headers, Response, Promise, setTimeout, caches: { open: async (n) => store(n), keys: async () => [...stores.keys()], delete: async (n) => stores.delete(n) }, fetch: (req) => net(req) };
+  vm.runInNewContext(swSrc, sbox);
   const get = (path, headers = {}) => { let answer = null; const waits = []; const req = { method: 'GET', url: 'https://ps.test' + path, headers };
     handlers.fetch({ request: req, respondWith: (p) => { answer = Promise.resolve(p); }, waitUntil: (p) => waits.push(Promise.resolve(p).catch(() => {})) });
     return { answer, done: () => Promise.all(waits) }; };
@@ -309,6 +374,30 @@ await test('worker: an error page or a non-HTML answer never replaces the saved 
     assert.deepEqual(w.posted, []); assert.equal(await (await w.store('peerswarm-shell-v5').match('/')).text(), '<p>saved</p>');
   }
 });
+await test('worker: overlapping navigations across a deploy: the slower, older answer cannot replace the newer page', async () => {
+  const answers = []; const w = worker({ net: () => new Promise((r) => answers.push(r)) });
+  await w.store('peerswarm-shell-v5').put('/', html('<p>v1</p>', '"1"'));
+  const first = w.get('/'), second = w.get('/'); await first.answer; await second.answer; await settle();
+  answers[1](html('<p>v3</p>', '"3"')); await second.done(); await settle();   // the later navigation answers first, with the newest build
+  answers[0](html('<p>v2</p>', '"2"')); await first.done(); await settle();    // the earlier one answers late, with an older build
+  assert.equal(await (await w.store('peerswarm-shell-v5').match('/')).text(), '<p>v3</p>'); assert.equal(w.posted.length, 1);
+});
+await test('worker: the newer page is compared with what is stored now, so two navigations that find the same new build announce it once', async () => {
+  const answers = []; const w = worker({ net: () => new Promise((r) => answers.push(r)) });
+  await w.store('peerswarm-shell-v5').put('/', html('<p>v1</p>', '"1"'));
+  const first = w.get('/'), second = w.get('/'); await first.answer; await second.answer; await settle();
+  answers[0](html('<p>v2</p>', '"2"')); await first.done(); await settle(); answers[1](html('<p>v2</p>', '"2"')); await second.done(); await settle();
+  assert.equal(w.posted.length, 1); assert.equal(await (await w.store('peerswarm-shell-v5').match('/')).text(), '<p>v2</p>');
+});
+await test('worker: a cache that cannot be written (quota) never turns a good network page into an error', async () => {
+  for (const seeded of [false, true]) {
+    const w = worker({ net: async () => html('<p>net</p>', '"n"') }); const st = w.store('peerswarm-shell-v5');
+    if (seeded) await st.put('/', html('<p>saved</p>', '"a"'));
+    w.stores.get('peerswarm-shell-v5').set = () => { throw new Error('QuotaExceededError'); };
+    const g = w.get('/'); const r = await g.answer; assert.equal(r.status, 200); assert.equal(await r.text(), seeded ? '<p>saved</p>' : '<p>net</p>'); await g.done(); await settle();
+    assert.deepEqual(w.posted, []);
+  }
+});
 await test('worker: whole-snapshot reads are kept for the next open; a since= read and a 304 are passed through untouched', async () => {
   let n = 0; const w = worker({ net: async (req) => { n++; return req.url.includes('since=') ? new Response('{"partial":true}', { status: 200 }) : req.headers['If-None-Match'] ? new Response(null, { status: 304 }) : new Response('{"snapshot_hash":"x"}', { status: 200 }); } });
   for (const p of ['/api/snapshot?slim=1', '/api/snapshot?slim=1&bounded=1']) { const g = w.get(p); assert.equal((await g.answer).status, 200); await settle(); assert.equal(await (await w.store('peerswarm-data-v1').match('/api/snapshot')).text(), '{"snapshot_hash":"x"}'); }
@@ -326,6 +415,13 @@ await test('worker: an asset with ?v=<version> is fetched once and never again; 
   assert.deepEqual([...w.stores.get('peerswarm-shell-v5').keys()], ['https://ps.test/icon-192.png?v=bbbbbbbbbbbb']);
   g = w.get('/icon-192.png?v=__PEERSWARM_ASSET_V__'); await g.answer; await g.done(); g = w.get('/icon-192.png?v=__PEERSWARM_ASSET_V__'); await g.answer; await g.done();
   assert.equal(n, 4, 'an older server leaves the placeholder: that address is refreshed behind the cached copy, as an unversioned one is');
+});
+await test('worker: offline, a versioned asset never fetched falls back to the copy stored at install, without storing it under the version', async () => {
+  const w = worker({ net: async () => { throw new Error('offline'); } }); const st = w.store('peerswarm-shell-v5');
+  await st.put('/icon-192.png', new Response('plain-icon', { status: 200 }));
+  const g = w.get('/icon-192.png?v=aaaaaaaaaaaa'); assert.equal(await (await g.answer).text(), 'plain-icon'); await g.done();
+  assert.deepEqual([...w.stores.get('peerswarm-shell-v5').keys()], ['https://ps.test/icon-192.png']);
+  await assert.rejects(w.get('/manifest.webmanifest?v=aaaaaaaaaaaa').answer, /offline/, 'with no stored copy the failure is passed on');
 });
 await test('the page asks for its icons and manifest with the version placeholder, and the worker cache is the new one', async () => {
   assert.ok(page.includes('href="/manifest.webmanifest?v=__PEERSWARM_ASSET_V__"')); assert.ok(page.includes('href="/icon-180.png?v=__PEERSWARM_ASSET_V__"'));

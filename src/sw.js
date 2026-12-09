@@ -39,18 +39,28 @@ async function tellClients(msg) {
 // behind it; when it differs, it is stored for the next open and the open pages are told a newer one is ready.
 // With nothing cached yet, the network answer is the page. Only an HTML answer is ever stored under '/', so nothing
 // else can replace the shell.
+// Navigations are numbered. A network copy is stored only if no later navigation has already stored one, so a
+// slow answer from before a deploy cannot replace the newer page; and it is compared with what is stored at that
+// moment, not with what was stored when the navigation began. Storing is best effort: a full disk never turns a
+// good network answer into an error.
+let SHELL_SEQ = 0, SHELL_STORED = 0;
+async function storeShell(cache, seq, res) {
+  try {
+    if (seq < SHELL_STORED) return;
+    const stored = await cache.match('/');
+    const changed = stored ? await shellChanged(stored, res.clone()) : true;
+    if (!changed || seq < SHELL_STORED) return;
+    SHELL_STORED = seq;
+    await cache.put('/', res);
+    if (stored) await tellClients({ type: 'shell-updated' });
+  } catch (_) {}
+}
 async function shellResponse(event) {
+  const seq = ++SHELL_SEQ;
   const cache = await caches.open(SHELL_CACHE);
   const cached = await cache.match('/');
-  const old = cached ? cached.clone() : null;
-  const live = fetch(event.request).then(async (res) => {
-    if (res && res.ok && isHtml(res)) {
-      const changed = old ? await shellChanged(old, res.clone()) : true;
-      if (changed) {
-        await cache.put('/', res.clone());
-        if (old) await tellClients({ type: 'shell-updated' });
-      }
-    }
+  const live = fetch(event.request).then((res) => {
+    if (res && res.ok && isHtml(res)) event.waitUntil(storeShell(cache, seq, res.clone()));
     return res;
   });
   if (!cached) return live;
@@ -98,7 +108,14 @@ async function versionedResponse(event) {
   const cache = await caches.open(SHELL_CACHE);
   const cached = await cache.match(request);
   if (cached) return cached;
-  const res = await fetch(request);
+  let res;
+  try { res = await fetch(request); } catch (err) {
+    // Offline before this version was ever fetched: the copy stored at install (without a version) keeps the
+    // saved page's icons and manifest working. It is not stored under the versioned address.
+    const plain = await cache.match(url.pathname);
+    if (plain) return plain;
+    throw err;
+  }
   if (res && res.ok) {
     const copy = res.clone();
     event.waitUntil((async () => {

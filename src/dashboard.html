@@ -11107,10 +11107,10 @@ async function loadSeries() { // charts need the series the slim stream leaves o
       r = await api('/api/series', SERIES.etag && SERIES.token_series ? { headers: { 'If-None-Match': SERIES.etag } } : undefined);
       if (r.status === 304) { SERIES.at = Date.now(); SERIES.busy = false; return; }
       if (r.status === 404) { SERIES.noApi = true; r = null; }
-      else if (r.ok) SERIES.etag = r.headers.get('ETag');
     }
+    const tag = r && r.ok ? r.headers.get('ETag') : null;   // kept only once its body is read and in place: a failed read must not leave the tag of data the page does not have
     if (!r) r = await api('/api/snapshot?slim=1&series=1');
-    if (r.ok) { const d = await r.json(); SERIES.token_series = d.token_series || []; SERIES.gpu_series = d.gpu_series || []; SERIES.gpu_history_series = Array.isArray(d.gpu_history_series) ? d.gpu_history_series : null; SERIES.server_time = d.server_time || null; SERIES.at = Date.now(); renderTab(); }
+    if (r.ok) { const d = await r.json(); SERIES.etag = tag; SERIES.token_series = d.token_series || []; SERIES.gpu_series = d.gpu_series || []; SERIES.gpu_history_series = Array.isArray(d.gpu_history_series) ? d.gpu_history_series : null; SERIES.server_time = d.server_time || null; SERIES.at = Date.now(); renderTab(); }
   } catch {}
   SERIES.busy = false;
 }
@@ -11165,7 +11165,11 @@ async function refreshSnapshot() {
       for (let tries = 0; tries < 2; tries++) {
         const ask = snapshotAsk();
         const r = await api(ask.url, ask.opts);
-        if (r.status === 304) { confirmSnapshot(ask.base); return; }   // nothing changed: nothing was sent
+        if (r.status === 304) {   // nothing changed: nothing was sent
+          confirmSnapshot(ask.base);
+          if (typeof recheckAuthAfterReconnect === 'function') recheckAuthAfterReconnect();   // as after a 200: a reconnect may have left the session unknown
+          return;
+        }
         if (!r.ok) throw new Error(`HTTP ${r.status}`);
         if (fromSwCache(r)) {
           // The network failed and the service worker answered from its cache. What is in memory is at least
@@ -11666,7 +11670,9 @@ function olderBtn(kind, k) {
 async function loadHistory(kind, k) {
   const h = HIST[kind], before = h && histNext(kind);
   if (!h || h.busy || !before || !SNAP) return;
-  h.busy = true; renderWork();
+  h.busy = true;
+  h.next = before;   // paging begins now, with this cursor: from here on a closed row that leaves the snapshot is kept, even while this first page is still on its way (it may be newer than the cursor, so no page would bring it back)
+  renderWork();
   try {
     const r = await api(`/api/history?kind=${kind}&before=${encodeURIComponent(before)}&limit=50`);
     if (!r.ok) throw new Error(`HTTP ${r.status}`);
@@ -11797,18 +11803,30 @@ function disconnectSse() { if (ES) { ES.close(); ES = null; } clearTimeout(ES_RE
 // The copy for the next open. The service worker stores whole snapshots as they pass; changed-sections replies never
 // pass as a whole, so the page stores what it has merged: at most every 30 s, and when it goes to the background.
 // Nothing is stored on a device that is signed out or locking, and a copy that lands during a sign-out is deleted.
-let SNAP_SAVED = null;
+let SNAP_SAVED = null, SNAP_SAVING = false, SNAP_SAVE_N = 0;
+function maySaveSnapshot(g) { return g === AUTH.gen && isUnlocked() && !AUTH.locked && !AUTH.lockAll && !AUTH.locking; }
+// One save at a time. Each copy carries its own mark. A save that a sign-out or a new sign-in overtook never
+// deletes the cache: it removes only its own copy, and only if that copy is still the one stored, so what a newer
+// sign-in stored is left alone.
 async function saveSnapshotCopy() {
-  const h = snapHash(SNAP);
-  if (!h || h === SNAP_SAVED || SNAP_FROM_CACHE || !('caches' in window) || !isUnlocked() || AUTH.locked || AUTH.lockAll || AUTH.locking) return;
-  const g = AUTH.gen;
+  const h = snapHash(SNAP), g = AUTH.gen;
+  if (!h || h === SNAP_SAVED || SNAP_SAVING || SNAP_FROM_CACHE || !('caches' in window) || !maySaveSnapshot(g)) return;
+  SNAP_SAVING = true;
+  const mark = `${g}:${++SNAP_SAVE_N}:${h}`;
   try {
     const body = JSON.stringify(withoutHistory(SNAP));
     const c = await caches.open('peerswarm-data-v1');
-    await c.put('/api/snapshot', new Response(body, { headers: { 'Content-Type': 'application/json' } }));
-    SNAP_SAVED = h;
-    if (g !== AUTH.gen || !isUnlocked() || AUTH.locked || AUTH.lockAll || AUTH.locking) { SNAP_SAVED = null; await caches.delete('peerswarm-data-v1'); }
+    if (maySaveSnapshot(g)) {   // the sign-in may have ended while the cache was opened: then nothing is written
+      await c.put('/api/snapshot', new Response(body, { headers: { 'Content-Type': 'application/json', 'X-PeerSwarm-Save': mark } }));
+      if (maySaveSnapshot(g)) SNAP_SAVED = h;
+      else {
+        const now = await c.match('/api/snapshot');
+        if (now && now.headers.get('X-PeerSwarm-Save') === mark) await c.delete('/api/snapshot');
+        SNAP_SAVED = null;   // whoever is signed in now saves again
+      }
+    }
   } catch {}
+  SNAP_SAVING = false;
 }
 // A backgrounded phone should not hold a stream open: close it, and catch up on return.
 document.addEventListener('visibilitychange', () => {
