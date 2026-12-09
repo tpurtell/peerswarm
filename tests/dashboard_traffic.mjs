@@ -1,0 +1,301 @@
+// Dashboard traffic (item #528): reading only what changed, older closed work, chart series, and the service
+// worker's cached-first shell. Runs the real functions from src/dashboard.html and src/sw.js in node:vm, with
+// made-up data. Every case runs even if another one fails.
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import vm from 'node:vm';
+
+const page = readFileSync(new URL('../src/dashboard.html', import.meta.url), 'utf8');
+const swSrc = readFileSync(new URL('../src/sw.js', import.meta.url), 'utf8');
+function cut(a, b) {
+  const s = page.indexOf(a), e = page.indexOf(b, s);
+  assert.ok(s >= 0 && e > s, `anchor not found: ${a} .. ${b}`);
+  return page.slice(s, e);
+}
+const code = [
+  cut('const SNAPSHOT_URL =', 'let SSE_SEQ = 0;'),
+  cut('let SSE_SEQ = 0;', '// ---------- Answering asks:'),
+  cut('function applySnapshot(snap, opts = {}) {', 'function disconnectSse()'),
+].join('\n');
+
+const RUN = 'aaaaaaaaaaaa', H1 = '1111111111111111', H2 = '2222222222222222', H3 = '3333333333333333';
+const NEW = ['stream.notice', 'snapshot.etag', 'snapshot.since', 'snapshot.bounded', 'series'];
+const settle = () => new Promise((r) => setImmediate(() => setImmediate(r)));
+const snap = (hash, n, more = {}) => ({ snapshot_hash: hash, snapshot_id: `${RUN}:${n}`, server_time: '2026-12-09T03:00:00Z', capabilities: NEW, mail: [], events: [], milestones: [], peers: [{ id: 'claude' }], items: [], merges: [], ...more });
+
+function app(shown = null, { cached = false, caps } = {}) {
+  if (shown && caps) shown.capabilities = caps;
+  const gets = [], streams = [], count = { draw: 0, conn: 0, work: 0, tab: 0 }, toasts = [], nop = () => {};
+  const ctx = vm.createContext({
+    EventSource: class { constructor(url) { this.url = url; this.on = {}; streams.push(this); } addEventListener(ev, fn) { this.on[ev] = fn; } close() {} },
+    document: { hidden: false, body: { dataset: {} } }, navigator: { onLine: true }, console: { warn: nop },
+    setTimeout: nop, clearTimeout: nop, encodeURIComponent,
+    AUTH: { lockAll: false, locked: false, legacy: true, lastMint: 0, session: false },
+    CONN: 'connecting', SNAP: shown, SNAP_AT: shown ? 1 : 0, SNAP_FROM_CACHE: cached,
+    SHOW_CLOSED_MILESTONES: false, MODE: 'live', SEEN_MAIL_IDS: new Set(), SEEN_EVENT_IDS: new Set(),
+    UI: { tab: 'now', seg: { swarm: 'peers' } }, SSE_PANE_SEQ: 0, CHAT: {}, CHAT_PEER: null, BOARD_SHOWN: {}, MERGES_SHOWN: 30,
+    isMilestoneClosed: () => false, getSummary: () => null, setTicker: nop, spawnPacket: nop, spawnRipple: nop,
+    renderAll: () => { count.draw++; }, renderConn: () => { count.conn++; }, renderWork: () => { count.work++; }, renderTab: () => { count.tab++; },
+    updateAuthBar: nop, applyRoute: nop, mapVisibilityChanged: nop, updateLeaseCountdowns: nop, updateConsoleFreshness: nop, applyPanesPayload: nop,
+    toast: (t, o) => toasts.push([t, o]), esc: (x) => String(x), fromSwCache: (r) => r.sw === true,
+    cap: (name) => !!ctx.SNAP && Array.isArray(ctx.SNAP.capabilities) && ctx.SNAP.capabilities.includes(name),
+    // api(url, opts): the test answers each read by hand. reply(status, body, headers)
+    api: (url, opts) => new Promise((r) => gets.push({ url, opts, reply: (status, body, headers = {}) => { r({ ok: status >= 200 && status < 300, status, json: async () => body, headers: { get: (k) => headers[k] ?? null } }); return settle(); } })),
+  });
+  vm.runInContext(code, ctx);
+  const run = (s) => vm.runInContext(s, ctx);
+  return {
+    ctx, gets, streams, count, toasts, run,
+    read: () => { run('refreshSnapshot()'); return gets[gets.length - 1]; },
+    open: () => { run('connectSse()'); return streams[streams.length - 1]; },
+    tick: (es, hash, n, more = {}) => es.on.tick({ data: JSON.stringify({ server_time: '2026-12-09T03:00:09Z', snapshot_hash: hash, snapshot_id: `${RUN}:${n}`, ...more }) }),
+    get snap() { return run('SNAP'); }, get state() { return run('({ CONN, SNAP_FROM_CACHE, SNAP_AT })'); },
+  };
+}
+
+let failed = 0, ran = 0;
+async function test(name, fn) {
+  ran++;
+  try { await fn(); console.log('ok   ' + name); } catch (e) { failed++; console.log('FAIL ' + name + '\n     ' + String(e && e.stack || e).split('\n').slice(0, 4).join('\n     ')); }
+}
+
+// ---------- what is asked ----------
+await test('nothing on screen: the plain bounded read', async () => {
+  const a = app(); const g = a.read();
+  assert.equal(g.url, '/api/snapshot?slim=1&bounded=1'); assert.equal(g.opts, undefined);
+  await g.reply(200, snap(H1, 1)); assert.equal(a.snap.snapshot_hash, H1); assert.equal(a.count.draw, 1);
+});
+await test('a server with since: the read names the hash on screen', async () => {
+  const a = app(snap(H1, 1)); const g = a.read();
+  assert.equal(g.url, `/api/snapshot?slim=1&bounded=1&since=${H1}`); assert.equal(g.opts, undefined);
+});
+await test('a server with only ETags: the same read, with If-None-Match', async () => {
+  const a = app(snap(H1, 1), { caps: ['snapshot.etag'] }); const g = a.read();
+  assert.equal(g.url, '/api/snapshot?slim=1&bounded=1'); assert.deepEqual(JSON.parse(JSON.stringify(g.opts)), { headers: { 'If-None-Match': `W/"${H1}"` } });
+});
+await test('an older server, or a hash that is not 16 hex: today\'s read, nothing added', async () => {
+  for (const s of [snap(H1, 1, { capabilities: ['stream.tick'] }), snap('h-old', 1), snap(undefined, 1)]) {
+    const g = app(s).read(); assert.equal(g.url, '/api/snapshot?slim=1&bounded=1'); assert.equal(g.opts, undefined);
+  }
+});
+
+// ---------- what comes back ----------
+await test('304: nothing is replaced or redrawn; the connection is live', async () => {
+  const a = app(snap(H1, 1)); const before = a.snap;
+  await a.read().reply(304, null);
+  assert.equal(a.snap, before); assert.equal(a.count.draw, 0); assert.equal(a.count.conn, 1); assert.equal(a.state.CONN, 'live'); assert.ok(a.state.SNAP_AT > 1);
+});
+await test('304 for a saved copy: it becomes live data (one redraw), with no body read', async () => {
+  const a = app(snap(H1, 1), { cached: true });
+  await a.read().reply(304, null);
+  assert.equal(a.state.SNAP_FROM_CACHE, false); assert.equal(a.count.draw, 1); assert.equal(a.snap.snapshot_hash, H1);
+});
+await test('304 for a hash that is no longer on screen changes nothing', async () => {
+  const a = app(snap(H1, 1)); const g = a.read();
+  a.run(`SNAP = ${JSON.stringify(snap(H2, 2))}; SNAP_AT = 5`);
+  await g.reply(304, null);
+  assert.equal(a.snap.snapshot_hash, H2); assert.equal(a.state.SNAP_AT, 5); assert.equal(a.count.conn, 0);
+});
+await test('changed sections are merged: named keys replaced, removed keys gone, the rest kept as they were', async () => {
+  const a = app(snap(H1, 1, { peers: [{ id: 'claude', status: 'idle' }], operator_asks: [], ocr: { enabled: true }, colab: { on: 1 } })); const keptMail = a.snap.mail;
+  await a.read().reply(200, { partial: true, base_hash: H1, snapshot_hash: H2, snapshot_id: `${RUN}:4`, server_time: '2026-12-09T03:00:04Z', rev: 2, changed: ['peers', 'operator_asks'], removed: ['colab'],
+    data: { peers: [{ id: 'claude', status: 'busy' }], operator_asks: [{ id: 7 }] } });
+  const s = a.snap;
+  assert.equal(s.snapshot_hash, H2); assert.equal(s.snapshot_id, `${RUN}:4`); assert.equal(s.server_time, '2026-12-09T03:00:04Z');
+  assert.equal(s.peers[0].status, 'busy'); assert.equal(s.operator_asks[0].id, 7); assert.equal('colab' in s, false);
+  assert.equal(s.mail, keptMail); assert.equal(s.ocr.enabled, true); assert.equal('partial' in s, false); assert.equal('data' in s, false);
+  assert.equal(a.count.draw, 1);
+  assert.equal(a.read().url, `/api/snapshot?slim=1&bounded=1&since=${H2}`);   // the next read starts from the merged one
+});
+await test('a partial made from another snapshot is not applied: the page asks again, from what it shows', async () => {
+  const a = app(snap(H1, 1)); const g = a.read();
+  a.run(`SNAP = ${JSON.stringify(snap(H2, 2))}`);
+  await g.reply(200, { partial: true, base_hash: H1, snapshot_hash: H3, snapshot_id: `${RUN}:3`, server_time: 'x', changed: ['peers'], removed: [], data: { peers: [] } });
+  assert.equal(a.snap.snapshot_hash, H2); assert.equal(a.gets.length, 2); assert.equal(a.gets[1].url, `/api/snapshot?slim=1&bounded=1&since=${H2}`);
+  await a.gets[1].reply(200, { partial: true, base_hash: H2, snapshot_hash: H3, snapshot_id: `${RUN}:3`, server_time: 'x', changed: ['peers'], removed: [], data: { peers: [{ id: 'agy' }] } });
+  assert.equal(a.snap.snapshot_hash, H3); assert.equal(a.snap.peers[0].id, 'agy');
+  const b = app(snap(H1, 1)); const g1 = b.read(); b.run(`SNAP = ${JSON.stringify(snap(H2, 2))}`);
+  await g1.reply(200, { partial: true, base_hash: H1, snapshot_hash: H3, snapshot_id: `${RUN}:3`, data: {} });
+  await b.gets[1].reply(200, { partial: true, base_hash: H1, snapshot_hash: H3, snapshot_id: `${RUN}:3`, data: {} });
+  assert.equal(b.gets.length, 2, 'at most two reads for one refresh'); assert.equal(b.snap.snapshot_hash, H2);
+});
+await test('a partial from before the build on screen is dropped (same order rule as a whole snapshot)', async () => {
+  const a = app(snap(H1, 9)); const g = a.read();
+  await g.reply(200, { partial: true, base_hash: H1, snapshot_hash: H2, snapshot_id: `${RUN}:8`, server_time: 'x', changed: ['peers'], removed: [], data: { peers: [] } });
+  assert.equal(a.snap.snapshot_hash, H1); assert.equal(a.count.draw, 0);
+});
+await test('since unknown to the server: the whole snapshot it sends is applied as usual', async () => {
+  const a = app(snap(H1, 1));
+  await a.read().reply(200, snap(H2, 2, { items: [{ id: 1, status: 'open' }] }));
+  assert.equal(a.snap.snapshot_hash, H2); assert.equal(a.snap.items.length, 1);
+});
+await test('a "__proto__" key in a partial cannot change the snapshot object', async () => {
+  const a = app(snap(H1, 1));
+  await a.read().reply(200, JSON.parse(`{"partial":true,"base_hash":"${H1}","snapshot_hash":"${H2}","snapshot_id":"${RUN}:2","server_time":"x","removed":[],"data":{"__proto__":{"polluted":1},"peers":[]}}`));
+  assert.equal(a.snap.snapshot_hash, H2); assert.equal(a.snap.polluted, undefined); assert.equal(a.run('Object.getPrototypeOf(SNAP) === Object.prototype && ({}).polluted === undefined'), true);
+});
+
+// ---------- the notice stream ----------
+await test('the stream is opened for the same shape as the reads', async () => {
+  const a = app(snap(H1, 1)); assert.equal(a.open().url, '/api/stream?slim=1&hb=1&bounded=1');
+});
+await test('a notice with the hash on screen never reads; one with another hash reads what changed since', async () => {
+  const a = app(snap(H1, 1)); const es = a.open();
+  for (let i = 2; i < 12; i++) a.tick(es, H1, i, { rev: 1, base_hash: H1, changed: [] });
+  assert.equal(a.gets.length, 0); assert.equal(a.count.draw, 0); assert.equal(a.state.CONN, 'live');
+  a.tick(es, H2, 12, { rev: 2, base_hash: H1, changed: ['peers'] });
+  assert.equal(a.gets.length, 1); assert.equal(a.gets[0].url, `/api/snapshot?slim=1&bounded=1&since=${H1}`);
+  a.tick(es, H2, 13, { rev: 2, base_hash: H2, changed: [] });
+  assert.equal(a.gets.length, 1, 'one read at a time');
+});
+await test('a notice whose hash is the saved copy\'s: the copy is live at once, and nothing is read', async () => {
+  const a = app(snap(H1, 1), { cached: true }); const es = a.open();
+  a.tick(es, H1, 5, { rev: 1, base_hash: null, changed: null });
+  assert.equal(a.gets.length, 0); assert.equal(a.state.SNAP_FROM_CACHE, false); assert.equal(a.state.CONN, 'live'); assert.equal(a.count.draw, 1);
+});
+await test('a notice-only stream with nothing on screen reads the whole snapshot once', async () => {
+  const a = app(); const es = a.open();
+  a.tick(es, H1, 1, { rev: 1, base_hash: null, changed: null }); a.tick(es, H1, 2, { rev: 1, base_hash: H1, changed: [] });
+  assert.equal(a.gets.length, 1); assert.equal(a.gets[0].url, '/api/snapshot?slim=1&bounded=1');
+});
+
+// ---------- older closed work ----------
+const item = (id, status, at) => ({ id, status, title: 't' + id, updated_at: at });
+const bounded = (hash, n, items, next) => snap(hash, n, { items, history: { items: { closed_total: 9, closed_included: items.filter((i) => i.status === 'done').length, next_before: next }, merges: { closed_total: 0, closed_included: 0, next_before: null } } });
+await test('nothing loaded: a snapshot is used exactly as it came', async () => {
+  const a = app(bounded(H1, 1, [item(9, 'open', 'c'), item(8, 'done', 'b')], 'b~8'));
+  const s2 = bounded(H2, 2, [item(9, 'open', 'c'), item(10, 'done', 'd')], 'd~10');
+  await a.read().reply(200, s2);
+  assert.deepEqual(a.snap.items.map((i) => i.id), [9, 10]); assert.equal(a.run('histNext("items")'), 'd~10');
+});
+await test('"Load older" pages from the snapshot\'s cursor, then from each reply\'s; rows and their summaries are kept', async () => {
+  const a = app(bounded(H1, 1, [item(9, 'open', 'c'), item(8, 'done', 'b')], 'b~8'));
+  assert.match(a.run('olderBtn("items", "k")'), /data-act="load-older" data-kind="items" data-k="k" >Load older closed items \(8 more\)</);
+  a.run('loadHistory("items", "k")'); await settle();
+  assert.equal(a.gets[0].url, '/api/history?kind=items&before=b~8&limit=50'); assert.match(a.run('olderBtn("items", "k")'), /disabled>Loading…</);
+  a.run('loadHistory("items", "k")'); assert.equal(a.gets.length, 1, 'one page at a time');
+  await a.gets[0].reply(200, { kind: 'items', rows: [item(7, 'done', 'a7'), item(6, 'cancelled', 'a6')], summaries: { item: { 7: { summary: 's7' } } }, next_before: 'a6~6' });
+  assert.deepEqual(a.snap.items.map((i) => [i.id, !!i.older]), [[9, false], [8, false], [7, true], [6, true]]);
+  assert.equal(a.run('HIST.sums.item[7].summary'), 's7'); assert.equal(a.run('BOARD_SHOWN.k'), 42); assert.equal(a.run('histNext("items")'), 'a6~6');
+  assert.match(a.run('olderBtn("items", "k")'), /\(6 more\)/);
+  a.run('loadHistory("items", "k")'); await settle(); assert.equal(a.gets[1].url, '/api/history?kind=items&before=a6~6&limit=50');
+  await a.gets[1].reply(200, { kind: 'items', rows: [item(5, 'done', 'a5')], summaries: {}, next_before: null });
+  assert.equal(a.run('histNext("items")'), null); assert.equal(a.run('olderBtn("items", "k")'), '', 'at the end the button is gone');
+});
+await test('loaded rows stay through whole snapshots and partials; the snapshot\'s own copy of a row wins; a row that leaves it is kept', async () => {
+  const a = app(bounded(H1, 1, [item(9, 'open', 'c'), item(8, 'done', 'b')], 'b~8'));
+  a.run('loadHistory("items", "")'); await settle();
+  await a.gets[0].reply(200, { kind: 'items', rows: [item(7, 'done', 'a7'), item(6, 'done', 'a6')], next_before: 'a6~6' });
+  // a partial without items: the list is untouched
+  await a.read().reply(200, { partial: true, base_hash: H1, snapshot_hash: H2, snapshot_id: `${RUN}:2`, server_time: 'x', changed: ['peers'], removed: [], data: { peers: [] } });
+  assert.deepEqual(a.snap.items.map((i) => i.id), [9, 8, 7, 6]);
+  // a partial with items: 7 was reopened (now the snapshot's own row), 9 closed and pushed 8 out of the newest ones
+  await a.read().reply(200, { partial: true, base_hash: H2, snapshot_hash: H3, snapshot_id: `${RUN}:3`, server_time: 'x', changed: ['items'], removed: [], data: { items: [item(9, 'done', 'e'), item(7, 'open', 'f')] } });
+  assert.deepEqual(a.snap.items.map((i) => [i.id, i.status, !!i.older]), [[9, 'done', false], [7, 'open', false], [6, 'done', true], [8, 'done', true]]);
+  // what is saved for the next open is the server's own list
+  assert.deepEqual(a.run('withoutHistory(SNAP)').items.map((i) => i.id), [9, 7]); assert.equal(a.snap.items.length, 4);
+});
+await test('a failed page says so, offers Retry, and loses nothing', async () => {
+  const a = app(bounded(H1, 1, [item(8, 'done', 'b')], 'b~8'));
+  a.run('loadHistory("items", "k")'); await settle(); await a.gets[0].reply(500, {});
+  assert.equal(a.toasts.length, 1); assert.match(a.toasts[0][0], /Older items could not be loaded/); assert.equal(a.toasts[0][1].action, 'Retry');
+  assert.equal(a.run('histNext("items")'), 'b~8'); assert.match(a.run('olderBtn("items", "k")'), /Load older closed items/);
+});
+await test('an older server (no bounded capability, no history): no button, and nothing is asked', async () => {
+  const a = app(snap(H1, 1, { capabilities: ['stream.tick'], items: [item(8, 'done', 'b')] }));
+  assert.equal(a.run('olderBtn("items", "k")'), ''); a.run('loadHistory("items", "k")'); await settle(); assert.equal(a.gets.length, 0);
+});
+
+// ---------- chart series ----------
+await test('charts read /api/series, keep its ETag, and an unchanged read is a 304 that keeps the data', async () => {
+  const a = app(snap(H1, 1)); a.run('loadSeries()'); await settle();
+  assert.equal(a.gets[0].url, '/api/series'); assert.equal(a.gets[0].opts, undefined);
+  await a.gets[0].reply(200, { server_time: 't', token_series: [1, 2], gpu_series: [3], gpu_history_series: [4] }, { ETag: 'W/"abc"' });
+  assert.deepEqual(JSON.parse(JSON.stringify(a.run('[SERIES.token_series, SERIES.gpu_series, SERIES.gpu_history_series, SERIES.etag]'))), [[1, 2], [3], [4], 'W/"abc"']); assert.equal(a.count.tab, 1);
+  a.run('SERIES.at = 0; loadSeries()'); await settle();
+  assert.deepEqual(JSON.parse(JSON.stringify(a.gets[1].opts)), { headers: { 'If-None-Match': 'W/"abc"' } });
+  await a.gets[1].reply(304, null);
+  assert.deepEqual(JSON.parse(JSON.stringify(a.run('SERIES.token_series'))), [1, 2]); assert.ok(a.run('SERIES.at') > 0); assert.equal(a.run('SERIES.busy'), false); assert.equal(a.count.tab, 1);
+});
+await test('no series capability, or a 404: the snapshot with series, as before', async () => {
+  const a = app(snap(H1, 1, { capabilities: ['stream.tick'] })); a.run('loadSeries()'); await settle();
+  assert.equal(a.gets[0].url, '/api/snapshot?slim=1&series=1');
+  const b = app(snap(H1, 1)); b.run('loadSeries()'); await settle(); await b.gets[0].reply(404, {});
+  assert.equal(b.gets[1].url, '/api/snapshot?slim=1&series=1'); await b.gets[1].reply(200, { token_series: [9], gpu_series: [] });
+  assert.deepEqual(JSON.parse(JSON.stringify(b.run('SERIES.token_series'))), [9]);
+  b.run('SERIES.at = 0; loadSeries()'); await settle(); assert.equal(b.gets[2].url, '/api/snapshot?slim=1&series=1', 'the missing endpoint is not asked again');
+});
+
+// ---------- the service worker ----------
+function worker({ net }) {
+  const handlers = {}, posted = [], stores = new Map();
+  const store = (name) => { if (!stores.has(name)) stores.set(name, new Map()); const m = stores.get(name); const key = (r) => new URL(typeof r === 'string' ? r : r.url, 'https://ps.test').href;
+    return { match: async (r) => { const v = m.get(key(r)); return v ? v.clone() : undefined; }, put: async (r, res) => { m.set(key(r), res); }, delete: async (r) => m.delete(key(r)), keys: async () => [...m.keys()].map((url) => ({ url })), add: async () => {}, _m: m }; };
+  const self = { addEventListener: (t, fn) => { handlers[t] = fn; }, skipWaiting: () => {}, location: { origin: 'https://ps.test' },
+    clients: { claim: async () => {}, matchAll: async () => [{ postMessage: (m) => posted.push(m) }] }, registration: {} };
+  vm.runInNewContext(swSrc, { self, URL, Headers, Response, Promise, setTimeout, caches: { open: async (n) => store(n), keys: async () => [...stores.keys()], delete: async (n) => stores.delete(n) }, fetch: (req) => net(req) });
+  const get = (path, headers = {}) => { let answer = null; const waits = []; const req = { method: 'GET', url: 'https://ps.test' + path, headers };
+    handlers.fetch({ request: req, respondWith: (p) => { answer = Promise.resolve(p); }, waitUntil: (p) => waits.push(Promise.resolve(p).catch(() => {})) });
+    return { answer, done: () => Promise.all(waits) }; };
+  return { get, posted, store, stores };
+}
+const html = (text, etag) => new Response(text, { status: 200, headers: { 'content-type': 'text/html; charset=utf-8', ...(etag ? { etag } : {}) } });
+await test('worker: the cached page is the answer at once, even if the network never answers', async () => {
+  const w = worker({ net: () => new Promise(() => {}) });
+  await w.store('peerswarm-shell-v5').put('/', html('<p>saved</p>', '"a"'));
+  const r = await Promise.race([w.get('/').answer, new Promise((res) => setTimeout(() => res('waited'), 200))]);
+  assert.notEqual(r, 'waited'); assert.equal(await r.text(), '<p>saved</p>');
+});
+await test('worker: with nothing cached the network page is the answer, and it is stored', async () => {
+  const w = worker({ net: async () => html('<p>net</p>', '"a"') }); const g = w.get('/');
+  assert.equal(await (await g.answer).text(), '<p>net</p>'); await settle();
+  assert.equal(await (await w.store('peerswarm-shell-v5').match('/')).text(), '<p>net</p>'); assert.deepEqual(w.posted, []);
+});
+await test('worker: an unchanged page (same ETag, or the same text without one) is not stored again and nobody is told', async () => {
+  for (const [a, b] of [['"a"', '"a"'], [undefined, undefined]]) {
+    const w = worker({ net: async () => html('<p>saved</p>', b) }); const saved = html('<p>saved</p>', a);
+    await w.store('peerswarm-shell-v5').put('/', saved); const g = w.get('/'); await g.answer; await g.done();
+    assert.deepEqual(w.posted, []); assert.equal(w.stores.get('peerswarm-shell-v5').get('https://ps.test/'), saved);
+  }
+});
+await test('worker: a changed page is stored for the next open and the open pages are told; this open keeps the saved one', async () => {
+  for (const [a, b] of [['"a"', '"b"'], [undefined, undefined]]) {
+    const w = worker({ net: async () => html('<p>new</p>', b) });
+    await w.store('peerswarm-shell-v5').put('/', html('<p>saved</p>', a)); const g = w.get('/');
+    assert.equal(await (await g.answer).text(), '<p>saved</p>'); await g.done();
+    assert.deepEqual(JSON.parse(JSON.stringify(w.posted)), [{ type: 'shell-updated' }]); assert.equal(await (await w.store('peerswarm-shell-v5').match('/')).text(), '<p>new</p>');
+  }
+});
+await test('worker: an error page or a non-HTML answer never replaces the saved page; offline is not an error', async () => {
+  for (const net of [async () => new Response('down', { status: 502, headers: { 'content-type': 'text/html' } }), async () => new Response('{}', { status: 200, headers: { 'content-type': 'application/json' } }), async () => { throw new Error('offline'); }]) {
+    const w = worker({ net }); await w.store('peerswarm-shell-v5').put('/', html('<p>saved</p>', '"a"')); const g = w.get('/');
+    assert.equal(await (await g.answer).text(), '<p>saved</p>'); await g.done();
+    assert.deepEqual(w.posted, []); assert.equal(await (await w.store('peerswarm-shell-v5').match('/')).text(), '<p>saved</p>');
+  }
+});
+await test('worker: whole-snapshot reads are kept for the next open; a since= read and a 304 are passed through untouched', async () => {
+  let n = 0; const w = worker({ net: async (req) => { n++; return req.url.includes('since=') ? new Response('{"partial":true}', { status: 200 }) : req.headers['If-None-Match'] ? new Response(null, { status: 304 }) : new Response('{"snapshot_hash":"x"}', { status: 200 }); } });
+  for (const p of ['/api/snapshot?slim=1', '/api/snapshot?slim=1&bounded=1']) { const g = w.get(p); assert.equal((await g.answer).status, 200); await settle(); assert.equal(await (await w.store('peerswarm-data-v1').match('/api/snapshot')).text(), '{"snapshot_hash":"x"}'); }
+  const saved = w.stores.get('peerswarm-data-v1').get('https://ps.test/api/snapshot');
+  assert.equal(w.get('/api/snapshot?slim=1&bounded=1&since=1111111111111111').answer, null, 'not intercepted');
+  assert.equal(w.get('/api/snapshot?slim=1&series=1').answer, null); assert.equal(w.get('/api/series').answer, null); assert.equal(w.get('/api/history?kind=items').answer, null);
+  const g = w.get('/api/snapshot?slim=1&bounded=1', { 'If-None-Match': 'W/"x"' }); assert.equal((await g.answer).status, 304); await settle();
+  assert.equal(w.stores.get('peerswarm-data-v1').get('https://ps.test/api/snapshot'), saved, 'a 304 does not touch the saved copy');
+});
+await test('worker: an asset with ?v=<version> is fetched once and never again; an older version of it is dropped', async () => {
+  let n = 0; const w = worker({ net: async () => { n++; return new Response('png' + n, { status: 200 }); } });
+  let g = w.get('/icon-192.png?v=aaaaaaaaaaaa'); assert.equal(await (await g.answer).text(), 'png1'); await g.done();
+  g = w.get('/icon-192.png?v=aaaaaaaaaaaa'); assert.equal(await (await g.answer).text(), 'png1'); await g.done(); assert.equal(n, 1);
+  g = w.get('/icon-192.png?v=bbbbbbbbbbbb'); assert.equal(await (await g.answer).text(), 'png2'); await g.done();
+  assert.deepEqual([...w.stores.get('peerswarm-shell-v5').keys()], ['https://ps.test/icon-192.png?v=bbbbbbbbbbbb']);
+  g = w.get('/icon-192.png?v=__PEERSWARM_ASSET_V__'); await g.answer; await g.done(); g = w.get('/icon-192.png?v=__PEERSWARM_ASSET_V__'); await g.answer; await g.done();
+  assert.equal(n, 4, 'an older server leaves the placeholder: that address is refreshed behind the cached copy, as an unversioned one is');
+});
+await test('the page asks for its icons and manifest with the version placeholder, and the worker cache is the new one', async () => {
+  assert.ok(page.includes('href="/manifest.webmanifest?v=__PEERSWARM_ASSET_V__"')); assert.ok(page.includes('href="/icon-180.png?v=__PEERSWARM_ASSET_V__"'));
+  assert.ok(swSrc.includes("const SHELL_CACHE = 'peerswarm-shell-v5';")); assert.ok(swSrc.includes("const DATA_CACHE = 'peerswarm-data-v1';")); assert.ok(page.includes("caches.delete('peerswarm-data-v1')"));
+  assert.ok(!/timeout\(\s*3500\s*\)/.test(swSrc), 'no network wait before the saved page');
+});
+
+console.log(failed ? `Dashboard traffic: ${failed} of ${ran} checks FAILED` : `Dashboard traffic: all ${ran} checks passed`);
+process.exit(failed ? 1 : 0);

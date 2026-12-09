@@ -9,8 +9,8 @@
 <meta name="mobile-web-app-capable" content="yes" />
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
 <meta name="apple-mobile-web-app-title" content="PeerSwarm" />
-<link rel="manifest" href="/manifest.webmanifest" />
-<link rel="apple-touch-icon" sizes="180x180" href="/icon-180.png" />
+<link rel="manifest" href="/manifest.webmanifest?v=__PEERSWARM_ASSET_V__" />
+<link rel="apple-touch-icon" sizes="180x180" href="/icon-180.png?v=__PEERSWARM_ASSET_V__" />
 <title>PeerSwarm Mission Control</title>
 <style>
   /* ---------- Tokens. Dark is the default; light follows the OS unless the operator pins a theme. ---------- */
@@ -96,6 +96,11 @@
   .conn { width: 10px; height: 10px; border-radius: 50%; background: #4ade80; box-shadow: 0 0 10px #4ade80; flex: none; }
   .conn.stale { background: #fbbf24; box-shadow: 0 0 10px #fbbf24; }
   .conn.down { background: #fb7185; box-shadow: 0 0 10px #fb7185; }
+  .conn.busy { animation: connbusy 1.2s ease-in-out infinite; }
+  @keyframes connbusy { 50% { opacity: 0.35; } }
+  @media (prefers-reduced-motion: reduce) { .conn.busy { animation: none; } }   /* the note beside it says "Updating…" */
+  .brand { position: relative; }
+  .conn-note { position: absolute; left: 19px; bottom: 0; max-width: calc(100% - 19px); font-size: 10.5px; line-height: 12px; font-weight: 500; letter-spacing: 0.02em; color: var(--bar-tx); opacity: 0.72; pointer-events: none; }   /* a caption under the name: it takes no room in the row, so a phone shows it whole */
   .spacer { flex: 1; min-width: 0; }
   .iconbtn { width: 44px; height: 44px; display: inline-flex; align-items: center; justify-content: center; border-radius: 12px; color: var(--bar-tx2); position: relative; flex: none; }
   .iconbtn:hover { background: rgba(148,163,184,0.14); color: var(--bar-tx); }
@@ -1087,6 +1092,7 @@
   <div class="topbar-row">
     <button class="brand" data-act="go" data-tab="now" aria-label="PeerSwarm home">
       <i class="conn" id="connOrb"></i><span id="projectName">PeerSwarm</span>
+      <span class="conn-note" id="connNote" role="status" hidden></span>
     </button>
     <span class="spacer"></span>
     <button class="iconbtn attn" id="btnLock" data-act="settings" aria-label="Operator actions are locked. Open settings to unlock" hidden><svg class="ic"><use href="#i-lock"/></svg></button>
@@ -1536,6 +1542,7 @@ function cap(name) { return Array.isArray(SNAP?.capabilities) && SNAP.capabiliti
 function getSummary(type, id) {
   const k = String(id);
   return SNAP?.summaries?.[type]?.[k]
+    || (typeof HIST !== 'undefined' && HIST.sums[type]?.[k])
     || (typeof DOC !== 'undefined' && DOC?.itemData?.summaries?.[type]?.[k])
     || null;
 }
@@ -2010,6 +2017,7 @@ let SNAP = null;
 let PANES = {};
 let SNAP_AT = 0;            // when the last snapshot arrived (ms)
 let SNAP_FROM_CACHE = false;
+let CACHE_GRACE_UNTIL = 0;   // while the saved copy is being checked at start-up (ms): no banner yet, only the quiet note
 let CONN = 'connecting';    // connecting | live | reconnecting | offline
 const TABS = ['now', 'swarm', 'work', 'hw', 'budget'];
 const SEGS = {
@@ -2029,6 +2037,7 @@ if (!PEER_SEGS.some(([k]) => k === UI.peerSeg)) UI.peerSeg = 'work';
 function saveUI() { LS.set('ps_ui', UI); }
 let PANES_FROZEN = false;
 let SHOW_CLOSED_MILESTONES = false;
+let MERGES_SHOWN = 30;      // how many finished merges the queue lists; grows when older ones are loaded. Never saved
 const BOARD_SHOWN = {};     // how many rows a board group shows once "Show more" was pressed, by view and group. Never saved
 let MS_VIEW = null;         // the board view chosen while this page is open: a milestone's id as text, or 'none'. Never saved; null follows the current milestone
 let JOB_LIMIT = 40, SUB_LIMIT = 30, MAIL_LIMIT = 25, EVENT_LIMIT = 40;
@@ -2196,14 +2205,17 @@ function openReviewList() {
   return { all, cur, isOpen, open: all.filter(isOpen) };
 }
 function pendingMerges() { return (SNAP?.merges || []).filter(m => !['merged', 'rejected', 'cancelled'].includes(m.status)); }
+// With the bounded snapshot (#528) the list has every item that is not closed, and only the newest closed ones.
+// So an item that is not in it is closed: it is shown by its number alone.
+function olderClosedItem(id) { return SNAP?.history?.items ? { id, status: 'done', title: '', older: true } : null; }
 function blockersOf(id) {
   const byId = {}; (SNAP?.items || []).forEach(i => byId[i.id] = i);
-  return (SNAP?.item_deps || []).filter(d => d[1] === id).map(d => byId[d[0]]).filter(Boolean);
+  return (SNAP?.item_deps || []).filter(d => d[1] === id).map(d => byId[d[0]] || olderClosedItem(d[0])).filter(Boolean);
 }
 function blockedBy(id) { return blockersOf(id).filter(b => !['done', 'cancelled'].includes(b.status)); }
 function blocksOf(id) {
   const byId = {}; (SNAP?.items || []).forEach(i => byId[i.id] = i);
-  return (SNAP?.item_deps || []).filter(d => d[0] === id).map(d => byId[d[1]]).filter(Boolean);
+  return (SNAP?.item_deps || []).filter(d => d[0] === id).map(d => byId[d[1]] || olderClosedItem(d[1])).filter(Boolean);
 }
 function peerData(id) {
   const res = SNAP?.resources?.resources || [];
@@ -2492,9 +2504,18 @@ function renderConn() {
   const orb = $('connOrb'), ban = $('staleBanner');
   const age = SNAP_AT ? (Date.now() - SNAP_AT) / 1000 : 0;
   const stale = SNAP && (SNAP_FROM_CACHE || age > 20);
-  orb.className = 'conn' + (CONN === 'live' && !stale ? '' : CONN === 'offline' ? ' down' : ' stale');
+  // The saved copy is on screen while the first read is under way: say so quietly beside the name. The banner is
+  // for a copy that is still not confirmed a few seconds later, or for a lost connection.
+  const checking = !!SNAP && SNAP_FROM_CACHE && CONN !== 'offline' && Date.now() < CACHE_GRACE_UNTIL;
+  orb.className = 'conn' + (CONN === 'live' && !stale ? '' : CONN === 'offline' ? ' down' : ' stale') + (checking ? ' busy' : '');
+  const note = $('connNote');
+  if (note) {
+    const say = !SNAP ? '' : checking ? `Updating… as of ${clock(SNAP.server_time)}` : stale ? `As of ${clock(SNAP.server_time)}` : '';
+    note.hidden = !say; if (note.textContent !== say) note.textContent = say;
+  }
   if (!SNAP) { ban.hidden = CONN !== 'offline' && !AUTH.unreachable; ban.textContent = 'Cannot reach the swarm (check network or Tailscale). Retrying…'; ban.className = 'banner crit'; return; }
-  if (stale) {
+  if (checking) ban.hidden = true;
+  else if (stale) {
     ban.hidden = false; ban.className = 'banner';
     ban.textContent = `${navigator.onLine === false ? 'Offline' : 'Reconnecting'}. Showing the swarm as of ${clock(SNAP.server_time)} (${agoWords(SNAP.server_time)}).`;
   } else ban.hidden = true;
@@ -2548,6 +2569,7 @@ function askCard(a) {
   </div>`;
 }
 function decisionRow(a) {
+  if (a.body_truncated && X.has('ask:' + a.id) && !ASK_FULL.rows[a.id] && !ASK_FULL.tried.has(a.id) && !ASK_FULL.busy && !ASK_FULL.failed) setTimeout(loadAsksFull, 0);
   const sm = getSummary('ask', a.id);
   const head = `<div class="xp-main">
       <div class="meta nowrap">${stPill('ask', a.status)} ${pn(a.from_peer)} <span class="mono" data-copy="ask #${a.id}">#${a.id}</span><span class="spacer"></span><span>${ago(a.answered_at || a.updated_at)}</span></div>
@@ -2557,11 +2579,30 @@ function decisionRow(a) {
   const key = 'ask:' + a.id;
   // Defer full Markdown rendering of collapsed historical decision bodies until expanded.
   const body = X.has(key) ? `<div class="t2">${fmtRefs(a.subject)}</div>
-    ${a.body ? mdBody(a.body, null, 'boxed') : ''}
+    ${a.body ? mdBody(askBody(a), null, 'boxed') : ''}${a.body_truncated && !ASK_FULL.rows[a.id] ? `<div class="t3">${ASK_FULL.failed ? 'The rest of this text could not be loaded. <button class="btn sm ghost" style="padding:0" data-act="ask-full">Try again</button>' : ASK_FULL.tried.has(a.id) ? 'Only the start of this text is kept here.' : 'Loading the rest…'}</div>` : ''}
     ${a.recommendation ? `<div class="ask-rec"><b>Recommendation</b>${mdBody(a.recommendation)}</div>` : ''}
     <div class="ask-answer ${a.status === 'dismissed' ? 'dismissed' : ''}"><b>${esc(a.status)}:</b> ${a.answer ? askAnswer(a) : '(no note)'} <span class="t3">· ${esc(a.answered_by || 'operator')} · ${agoWords(a.answered_at)}</span></div>
     ${a.artifact_path || a.item_id ? `<div class="meta">${a.item_id ? chip('item', a.item_id) : ''}${a.artifact_path ? chip('artifact', a.artifact_path) : ''}</div>` : ''}` : '';
   return xp(key, head, body);
+}
+// A closed ask's text is cut to 300 characters in the bounded snapshot (#528). The whole text comes from the asks
+// list, read once when such a row is first opened.
+const ASK_FULL = { rows: {}, tried: new Set(), busy: false, failed: false };
+function askBody(a) { return a.body_truncated ? (ASK_FULL.rows[a.id] || mdCut(a.body)) : a.body; }
+async function loadAsksFull() {
+  if (ASK_FULL.busy) return;
+  ASK_FULL.busy = true;
+  const wanted = (SNAP?.operator_asks || []).filter(a => a.body_truncated).map(a => a.id);
+  try {
+    const r = await api('/api/operator/asks');
+    if (!r.ok) throw new Error(`HTTP ${r.status}`);
+    const d = await r.json();
+    for (const a of (Array.isArray(d.asks) ? d.asks : [])) if (a && a.id != null && typeof a.body === 'string') ASK_FULL.rows[a.id] = a.body;
+    ASK_FULL.failed = false;
+    for (const id of wanted) ASK_FULL.tried.add(id);   // asked once: an ask the list no longer has keeps its short text
+  } catch { ASK_FULL.failed = true; }
+  ASK_FULL.busy = false;
+  rerenderAsks();
 }
 // Operator notices (contract §9.2): informational entries, never decision asks. Today they are budget transitions:
 // credits starting, throttling, exhaustion, failover to a backup account and back. The server sends them as
@@ -3522,6 +3563,7 @@ function msCounts(items) { // counted from the items the page has: the snapshot 
   const n = (...st) => items.filter(i => st.includes(i.status)).length;
   return { open_count: n('open'), in_progress_count: n('in_progress'), review_count: n('review'), blocked_count: n('blocked'), done_count: n('done') };
 }
+function msServerCounts(m) { const n = (k) => Number(m[k]) || 0; return { open_count: n('open_count'), in_progress_count: n('in_progress_count'), review_count: n('review_count'), blocked_count: n('blocked_count'), done_count: n('done_count') }; }
 function msName(view, mss) { const m = mss.find(x => String(x.id) === view); return m ? m.title : view === 'none' ? 'No milestone' : 'All items'; }
 function msChoice(key, title, o) {
   return `<button type="button" class="msc" aria-pressed="${o.on}" data-act="ms-view" data-ms="${esc(key)}" aria-label="${esc(`${title}${o.current ? ', current milestone' : ''}${o.closed ? ', closed' : ''}, ${o.open} open ${o.open === 1 ? 'item' : 'items'}`)}"><span class="msc-t">${o.current ? '★ ' : ''}${esc(title)}</span>${o.closed ? tag('closed') : ''}<span class="ct">${o.open} open</span></button>`;
@@ -3530,6 +3572,7 @@ function milestonesListHtml(mss, showClosed, items, view) {
   const all = Array.isArray(mss) ? mss : [], its = Array.isArray(items) ? items : [];
   if (!all.length) return '<div class="empty">No milestones yet. Create one with <span class="mono">peerswarm milestone create</span>.</div>';
   if (view == null) view = msView({ milestones: all });
+  const bounded = typeof SNAP !== 'undefined' && !!SNAP?.history?.items;   // the page has only the newest closed items: closed counts come from the server
   const open = all.filter(m => !isMilestoneClosed(m));
   const cur = open.find(m => m.is_active);
   // Closed ones only through "Show closed"; the one being viewed always stays, so the view never loses its name.
@@ -3544,8 +3587,8 @@ function milestonesListHtml(mss, showClosed, items, view) {
   const shown = msItems(its, view, all), m = all.find(x => String(x.id) === view);
   const detail = view === 'all'
     ? `<div class="empty">No open milestones. Showing every item.</div>`
-    : !shown.length ? `<div class="empty">Showing ${esc(msName(view, all))}. It has no items.</div>`
-    : `<div class="list">${milestoneRow(Object.assign({ title: 'No milestone' }, m ? { title: m.title, status: m.status, is_active: m.is_active } : {}, msCounts(shown)), false, 'Showing')}</div>`;
+    : !shown.length && !(bounded && m) ? `<div class="empty">Showing ${esc(msName(view, all))}. It has no items${bounded ? ' among the ones on this page' : ''}.</div>`
+    : `<div class="list">${milestoneRow(Object.assign({ title: 'No milestone' }, m ? { title: m.title, status: m.status, is_active: m.is_active } : {}, bounded && m ? msServerCounts(m) : msCounts(shown)), false, 'Showing')}</div>`;
   return `${btns.length ? `<div class="mscs" role="group" aria-label="Milestone shown on the board">${btns.join('')}</div>` : ''}<div style="border-top:1px solid var(--line)">${detail}</div>`;
 }
 function renderMilestones(mss, showClosed, items, view) {
@@ -3689,7 +3732,7 @@ function reviewWorks(snap = SNAP) {
     const m = r.merge_id != null ? mergeById.get(String(r.merge_id)) : null;
     // The review's own item comes first. Only a review with no item goes with its merge's item.
     const iid = r.item_id != null ? r.item_id : m && m.item_id != null ? m.item_id : null;
-    const it = iid != null ? itemById.get(String(iid)) : null;
+    const it = iid != null ? itemById.get(String(iid)) || (snap?.history?.items ? { id: iid, status: 'done', title: `Item #${iid}`, updated_at: r.updated_at, older: true } : null) : null;
     (it ? work('item:' + it.id, { item: it }) : m ? work('merge:' + m.id, { merge: m }) : work('review:' + r.id, {})).reviews.push(r);
     if (it && m && m.item_id == null && r.item_id != null) { const k = String(m.id); if (!named.has(k)) named.set(k, new Map()); if (!named.get(k).has(String(it.id))) named.get(k).set(String(it.id), r.id); }
   }
@@ -3739,7 +3782,7 @@ function reviewVerdict(r, mergeById, item) {
   return says + its;
 }
 function reviewWorkLines(w, capped, mergeById) { // what the saved data shows, and no more
-  if (w.done) return [w.item ? (w.item.status === 'cancelled' ? 'Item cancelled' : 'Item done') : w.merge ? 'Merge ' + st('merge', w.merge.status)[1] : 'Review cancelled'];
+  if (w.done) return [w.item ? (w.item.older ? 'Item closed' : w.item.status === 'cancelled' ? 'Item cancelled' : 'Item done') : w.merge ? 'Merge ' + st('merge', w.merge.status)[1] : 'Review cancelled'];
   if (!w.latest) return [capped ? `No review in the newest ${RV_CAP}` : 'No review recorded'];
   if (!w.item && !w.merge) return ['Not linked to an item'];
   return w.shown.map(r => reviewVerdict(r, mergeById, w.item));
@@ -3842,23 +3885,24 @@ function renderWork() {
     const fa = document.activeElement, moreK = fa && fa.dataset && fa.dataset.act === 'more-board' ? fa.dataset.k : null;   // a redraw keeps the keyboard on "Show more"
     const drawn = put('kanbanBoard', groups.map(g => {
       const title = `grp:${UI.itemGroup}:${g.key}`;
-      if (!g.items.length) return `<section class="card grp none"><div class="grp-h">${CHEV}<span>${g.title}</span><span class="ct">0</span></div></section>`;
       // Only the rows that are shown are built. "Show more" adds the next 40, so no item is out of reach.
       const k = `${view}:${UI.itemGroup}:${g.key}`, rows = withPinned(sorted('board', g.items), BOARD_SHOWN[k] || 40, PIN.item), left = g.items.length - rows.length, n = Math.min(40, left);
+      const older = g.key === 'done' && left <= 0 ? olderBtn('items', k) : '';   // closed items the page has not loaded yet (#528)
+      if (!g.items.length && !older) return `<section class="card grp none"><div class="grp-h">${CHEV}<span>${g.title}</span><span class="ct">0</span></div></section>`;
       return grp(title, g.title, g.items.length, rows.map(i => itemRow(i)).join('')
-        + (left > 0 ? `<button class="btn ghost" data-act="more-board" data-k="${esc(k)}">Show ${n} more${left > n ? ` (${left} left)` : ''}</button>` : ''));
+        + (left > 0 ? `<button class="btn ghost" data-act="more-board" data-k="${esc(k)}">Show ${n} more${left > n ? ` (${left} left)` : ''}</button>` : '') + older);
     }).join(''));
     if (drawn && moreK != null) [...$('kanbanBoard').querySelectorAll('[data-act="more-board"]')].find(b => b.dataset.k === moreK)?.focus({ preventScroll: true });
   } else if (seg === 'merges') {
     const cl = SNAP.budget?.cluster || {};
     const nOpen = pendingMerges().length;
-    const merges = withPinned(sorted('merges', SNAP.merges || []).filter((m, i) => i < 30 + nOpen || MERGE_OPEN(m) || String(m.id) === String(PIN.merge)), 9999, PIN.merge);   // thirty finished ones, and always the whole queue, in the chosen order
+    const merges = withPinned(sorted('merges', SNAP.merges || []).filter((m, i) => i < MERGES_SHOWN + nOpen || MERGE_OPEN(m) || String(m.id) === String(PIN.merge)), 9999, PIN.merge);   // thirty finished ones (more once older ones were loaded), and always the whole queue, in the chosen order
     const pend = pendingMerges();
     const risk = cl.rebase_risk || 'low';
     put('mergesBox', `<div class="card-h"><div class="card-t">Merge queue</div><span class="spacer"></span>${pill(risk === 'high' ? 'crit' : risk === 'elevated' ? 'warn' : 'good', 'rebase risk ' + risk)}</div>
       <div class="chips sortrow">${sortChip('merges')}</div>
       <div class="card-b t2">${pend.length ? `${pend.length} waiting to land on ${esc(SNAP.integration_branch || 'the integration branch')}.` : `Nothing is waiting to land on ${esc(SNAP.integration_branch || 'the integration branch')}.`}</div>
-      <div class="list" style="border-top:1px solid var(--line)">${merges.map(mergeRow).join('') || '<div class="empty">The merge queue is empty.</div>'}</div>`);
+      <div class="list" style="border-top:1px solid var(--line)">${merges.map(mergeRow).join('') || '<div class="empty">The merge queue is empty.</div>'}${olderBtn('merges', '')}</div>`);
   } else if (seg === 'reviews') {
     const ocr = SNAP.ocr;
     const ocrOn = !!(ocr && ocr.enabled);
@@ -6244,7 +6288,7 @@ function itemRefChip(kind, r) { // a chip for a row of the loaded item, which th
 }
 function itemHeadHtml(id, d, loading) {
   const f = itemFacts(id, d), it = f.it, sm = smNorm(getSummary('item', id)), gh = SNAP.github_repo, rich = !!d;
-  const stillOpen = (x) => { const y = (SNAP.items || []).find(i => String(i.id) === String(x)); return !y || !['done', 'cancelled'].includes(y.status); };
+  const stillOpen = (x) => { const y = (SNAP.items || []).find(i => String(i.id) === String(x)); return y ? !['done', 'cancelled'].includes(y.status) : !SNAP.history?.items; };   // not listed: unknown, unless the bounded list says every open item is in it
   const waiting = f.waits.filter(stillOpen);
   const some = (list, kind, tab) => list.slice(0, 3).map(r => itemRefChip(kind, r)).join('') + (list.length > 3 ? `<button class="btn sm ghost itmore" data-act="item-tab" data-tab="${tab}">and ${list.length - 3} more</button>` : '');
   // The saved summary was written at one moment. When something was said after that, the page says so, and the facts
@@ -10578,6 +10622,7 @@ async function noteForbidden(res) {
 async function purgeLocalData() { // nothing readable may stay on a device that is no longer signed in
   qaClearAll();
   termSignedOut();   // at once, not only after the reload
+  SNAP_SAVED = null;
   if ('caches' in window) { try { await caches.delete('peerswarm-data-v1'); } catch {} }
   try { localStorage.removeItem('ps_item_view'); } catch {}   // the item page's order choice
   if (DOC) DOC.fromItem = null;                               // and the item page a job log or a file would go back to
@@ -11047,40 +11092,88 @@ async function operatorPost(path, payload, opts = {}) {
 function fromSwCache(res) { return res.headers.get('X-PeerSwarm-Cached') === '1'; }
 // The slim shape (contract §6): long text fields are cut to 300 chars and the chart series are left out.
 // A server from before §6 ignores the parameter and sends everything, which the page handles the same way.
-const SNAPSHOT_URL = '/api/snapshot?slim=1';
-const SERIES = { token_series: null, gpu_series: null, gpu_history_series: null, server_time: null, at: 0, busy: false };
+// bounded=1 (#528) asks for every open row and only the newest closed ones; older rows are paged from /api/history.
+// A server from before that ignores the parameter and sends every row, which the page handles the same way.
+const SNAPSHOT_URL = '/api/snapshot?slim=1&bounded=1';
+const SERIES = { token_series: null, gpu_series: null, gpu_history_series: null, server_time: null, at: 0, busy: false, etag: null, noApi: false };
 function series(name) { return (SNAP && SNAP[name]) || SERIES[name] || []; }
 async function loadSeries() { // charts need the series the slim stream leaves out; fetch them only while a chart is on screen
   if (!SNAP || SNAP.token_series !== undefined || SERIES.busy || Date.now() - SERIES.at < 60000) return;
   SERIES.busy = true;
   try {
-    const r = await api('/api/snapshot?slim=1&series=1');
+    // The series alone when the server offers them (#528): unchanged ones cost a 304. Otherwise, as before, a whole snapshot that carries them.
+    let r = null;
+    if (cap('series') && !SERIES.noApi) {
+      r = await api('/api/series', SERIES.etag && SERIES.token_series ? { headers: { 'If-None-Match': SERIES.etag } } : undefined);
+      if (r.status === 304) { SERIES.at = Date.now(); SERIES.busy = false; return; }
+      if (r.status === 404) { SERIES.noApi = true; r = null; }
+      else if (r.ok) SERIES.etag = r.headers.get('ETag');
+    }
+    if (!r) r = await api('/api/snapshot?slim=1&series=1');
     if (r.ok) { const d = await r.json(); SERIES.token_series = d.token_series || []; SERIES.gpu_series = d.gpu_series || []; SERIES.gpu_history_series = Array.isArray(d.gpu_history_series) ? d.gpu_history_series : null; SERIES.server_time = d.server_time || null; SERIES.at = Date.now(); renderTab(); }
   } catch {}
   SERIES.busy = false;
 }
 let SSE_SEQ = 0;
 let REFRESH_IN_FLIGHT = null;
+// ---------- Reading only what changed (#528) ----------
+// The server says what it can do in the snapshot's `capabilities`. With `snapshot.since` the page asks for the
+// sections that changed since the hash on screen; with only `snapshot.etag` it sends that hash as If-None-Match.
+// Either way an unchanged snapshot answers 304 with no body. A server with neither gets today's plain read.
+function snapCap(name) { return !!SNAP && Array.isArray(SNAP.capabilities) && SNAP.capabilities.includes(name); }
+function snapHash(x) { return x && typeof x.snapshot_hash === 'string' && /^[0-9a-f]{16}$/.test(x.snapshot_hash) ? x.snapshot_hash : null; }
+function snapshotAsk() {
+  const h = snapHash(SNAP);
+  if (h && snapCap('snapshot.since')) return { url: SNAPSHOT_URL + '&since=' + h, base: h };
+  if (h && snapCap('snapshot.etag')) return { url: SNAPSHOT_URL, base: h, opts: { headers: { 'If-None-Match': 'W/"' + h + '"' } } };
+  return { url: SNAPSHOT_URL, base: null };
+}
+// A reply with changed sections only: the snapshot on screen with those sections replaced. Only ever applied to the
+// snapshot it was made from (`base_hash`).
+function mergePartial(base, part) {
+  const next = Object.assign({}, base), data = part.data && typeof part.data === 'object' ? part.data : {};
+  for (const k of Object.keys(data)) if (k !== '__proto__') next[k] = data[k];
+  for (const k of (Array.isArray(part.removed) ? part.removed : [])) delete next[k];
+  next.snapshot_hash = part.snapshot_hash; next.snapshot_id = part.snapshot_id; next.server_time = part.server_time;
+  return next;
+}
+// The server answered "not modified" for `base`: what is on screen is current. A saved copy becomes live data.
+function confirmSnapshot(base) {
+  if (!SNAP || !base || snapHash(SNAP) !== base) return;
+  CONN = 'live';
+  if (SNAP_FROM_CACHE) applySnapshot(SNAP); else { SNAP_AT = Date.now(); renderConn(); }
+}
 async function refreshSnapshot() {
   if (REFRESH_IN_FLIGHT) return REFRESH_IN_FLIGHT;
   const startSeq = SSE_SEQ, asked = snapId(SNAP)?.run;
   REFRESH_IN_FLIGHT = (async () => {
     try {
-      const r = await api(SNAPSHOT_URL);
-      if (!r.ok) throw new Error(`HTTP ${r.status}`);
-      if (fromSwCache(r)) {
-        // The network failed and the service worker answered from its cache. What is in memory is at least
-        // as new, so keep it and let the stale banner speak; only use the cached copy when there is nothing.
-        CONN = navigator.onLine === false ? 'offline' : 'reconnecting';
-        if (!SNAP) applySnapshot(await r.json(), { cached: true }); else renderConn();
+      for (let tries = 0; tries < 2; tries++) {
+        const ask = snapshotAsk();
+        const r = await api(ask.url, ask.opts);
+        if (r.status === 304) { confirmSnapshot(ask.base); return; }   // nothing changed: nothing was sent
+        if (!r.ok) throw new Error(`HTTP ${r.status}`);
+        if (fromSwCache(r)) {
+          // The network failed and the service worker answered from its cache. What is in memory is at least
+          // as new, so keep it and let the stale banner speak; only use the cached copy when there is nothing.
+          CONN = navigator.onLine === false ? 'offline' : 'reconnecting';
+          if (!SNAP) applySnapshot(await r.json(), { cached: true }); else renderConn();
+          return;
+        }
+        const data = await r.json();
+        if (data && data.partial === true) {
+          if (snapHash(SNAP) !== data.base_hash) continue;   // another snapshot was applied meanwhile: ask again, from that one
+          if (isOlder(data, asked)) return;
+          applySnapshot(mergePartial(SNAP, data));
+        } else {
+          // Discard an older reply. Here, one without an ID counts as older if a stream snapshot arrived while it was pending.
+          // The first read at startup doesn't have that check.
+          if (snapId(data) ? isOlder(data, asked) : SSE_SEQ !== startSeq) return;
+          applySnapshot(data);
+        }
+        if (typeof recheckAuthAfterReconnect === 'function') recheckAuthAfterReconnect();
         return;
       }
-      const data = await r.json();
-      // Discard an older reply. Here, one without an ID counts as older if a stream snapshot arrived while it was pending.
-      // The first read at startup doesn't have that check.
-      if (snapId(data) ? isOlder(data, asked) : SSE_SEQ !== startSeq) return;
-      applySnapshot(data);
-      if (typeof recheckAuthAfterReconnect === 'function') recheckAuthAfterReconnect();
     } catch (e) { console.warn('snapshot refresh failed', e); }
     finally { REFRESH_IN_FLIGHT = null; }
   })();
@@ -11365,6 +11458,8 @@ const ACT = {
     if (byKey) reviewFocus(reviewFocusAfterMore(before, reviewRowKeys(), !!document.querySelector('#reviewsBox [data-act="more-reviews"]')));
   },
   rw(d) { if (X.has(d.k)) X.delete(d.k); else X.add(d.k); renderWork(); },   // an open row's rounds are built when it opens
+  'load-older'(d) { loadHistory(d.kind, d.k); },
+  'ask-full'() { loadAsksFull(); },
   'more-board'(d, el) {
     const had = document.activeElement === el;
     BOARD_SHOWN[d.k] = (BOARD_SHOWN[d.k] || 40) + 40; renderWork();
@@ -11492,6 +11587,7 @@ $('peerBody').addEventListener('scroll', onPeerScroll, { passive: true });
 // ---------- Applying live data ----------
 function applySnapshot(snap, opts = {}) {
   const firstLoad = !SNAP;
+  spliceHistory(snap, SNAP);
   SNAP = snap;
   if (!(snap?.milestones || []).some(isMilestoneClosed)) SHOW_CLOSED_MILESTONES = false;
   SNAP_FROM_CACHE = !!opts.cached;
@@ -11517,6 +11613,60 @@ function applySnapshot(snap, opts = {}) {
   }
   renderAll();
   if (firstLoad) { updateAuthBar(); ROUTE_WAITS = false; applyRoute(); mapVisibilityChanged(); }
+}
+
+// ---------- Older closed work (#528) ----------
+// The bounded snapshot lists every open item and merge, and only the newest closed ones; `history` says how many
+// more there are and where they start. "Load older" pages them in from /api/history. Loaded rows are marked `older`
+// and put back into each new snapshot, so every list, search and link on the page sees them. Nothing is loaded, and
+// nothing changes, until the button is pressed.
+const HIST = { items: { rows: new Map(), next: undefined, busy: false }, merges: { rows: new Map(), next: undefined, busy: false }, sums: { item: {}, merge: {} } };
+const HIST_CLOSED = { items: ['done', 'cancelled'], merges: ['merged', 'rejected'] };
+function histNext(kind) { const h = HIST[kind]; return h.next !== undefined ? h.next : (SNAP?.history?.[kind]?.next_before || null); }   // where the next page starts, or null at the end
+function histLeft(kind) {   // how many closed rows the server has beyond the ones on this page, or null if it did not say
+  const t = SNAP?.history?.[kind]?.closed_total;
+  return typeof t === 'number' ? Math.max(0, t - (SNAP[kind] || []).filter(r => HIST_CLOSED[kind].includes(r.status)).length) : null;
+}
+function spliceHistory(snap, prev) {
+  if (!snap) return;
+  for (const kind of ['items', 'merges']) {
+    const h = HIST[kind];
+    if (h.next === undefined || !Array.isArray(snap[kind])) continue;   // nothing was loaded: the snapshot is used as it came
+    const base = snap[kind].filter(r => !r.older), have = new Set(base.map(r => r.id));
+    // A closed row that has left the snapshot's newest ones since paging began stays on the page.
+    if (prev && prev !== snap) for (const r of (prev[kind] || [])) if (!r.older && !have.has(r.id) && HIST_CLOSED[kind].includes(r.status)) h.rows.set(r.id, Object.assign({}, r, { older: true }));
+    for (const id of have) h.rows.delete(id);   // the snapshot's own copy of a row is the newer one
+    snap[kind] = base.concat([...h.rows.values()]);
+  }
+}
+function withoutHistory(snap) {   // the snapshot as the server sent it, for the saved copy
+  const out = Object.assign({}, snap);
+  for (const kind of ['items', 'merges']) if (Array.isArray(out[kind]) && HIST[kind].rows.size) out[kind] = out[kind].filter(r => !r.older);
+  return out;
+}
+function olderBtn(kind, k) {
+  if (!cap('snapshot.bounded') || !histNext(kind)) return '';
+  const left = histLeft(kind), what = kind === 'items' ? 'closed items' : 'finished merges';
+  return `<button class="btn ghost" data-act="load-older" data-kind="${kind}" data-k="${esc(k)}" ${HIST[kind].busy ? 'disabled' : ''}>${HIST[kind].busy ? 'Loading…' : `Load older ${what}${left ? ` (${left} more)` : ''}`}</button>`;
+}
+async function loadHistory(kind, k) {
+  const h = HIST[kind], before = h && histNext(kind);
+  if (!h || h.busy || !before || !SNAP) return;
+  h.busy = true; renderWork();
+  try {
+    const r = await api(`/api/history?kind=${kind}&before=${encodeURIComponent(before)}&limit=50`);
+    if (!r.ok) throw new Error(`HTTP ${r.status}`);
+    const d = await r.json(), rows = Array.isArray(d.rows) ? d.rows : [];
+    const listed = new Set((SNAP[kind] || []).filter(x => !x.older).map(x => x.id));
+    for (const row of rows) if (row && row.id != null && !listed.has(row.id)) h.rows.set(row.id, Object.assign(row, { older: true }));
+    Object.assign(HIST.sums[kind === 'items' ? 'item' : 'merge'], (d.summaries && d.summaries[kind === 'items' ? 'item' : 'merge']) || {});
+    h.next = d.next_before || null;
+    spliceHistory(SNAP, null);
+    if (kind === 'merges') MERGES_SHOWN += rows.length; else if (k) BOARD_SHOWN[k] = (BOARD_SHOWN[k] || 40) + rows.length;
+  } catch (e) {
+    toast(`Older ${kind === 'items' ? 'items' : 'merges'} could not be loaded. ${e.message || ''}`, { error: true, action: 'Retry', onAction: () => loadHistory(kind, k) });
+  }
+  h.busy = false; renderWork();
 }
 
 let ES = null, ES_RETRY = 0;
@@ -11551,7 +11701,9 @@ function connectSse() {
   if (ES || document.hidden || AUTH.lockAll || AUTH.locking) return;
   if (CONN !== 'live') CONN = SNAP ? 'reconnecting' : 'connecting';
   const asked = snapId(SNAP)?.run;
-  const es = ES = new EventSource('/api/stream?slim=1&hb=1', { withCredentials: false });   // same-origin: the session cookie goes with it
+  // The same shape as SNAPSHOT_URL (slim, bounded): the stream's hashes are for that shape. With hb=1 a #528 server sends
+  // only small notices (`tick`); an older one may still send a whole `snapshot`, which is handled as before.
+  const es = ES = new EventSource('/api/stream?slim=1&hb=1&bounded=1', { withCredentials: false });   // same-origin: the session cookie goes with it
   es.addEventListener('snapshot', (e) => {
     CONN = 'live';
     let snap; try { snap = JSON.parse(e.data); } catch { return; }
@@ -11570,6 +11722,7 @@ function connectSse() {
     }
     CONN = 'live';
     SNAP_AT = Date.now();
+    if (SNAP_FROM_CACHE && snapHash(d) && snapHash(d) === snapHash(SNAP)) { confirmSnapshot(d.snapshot_hash); return; }   // the saved copy is what the server has now: it is live, and nothing is read
     if (by !== null && d.snapshot_hash && d.snapshot_hash === SNAP.snapshot_hash) SNAP.snapshot_id = d.snapshot_id;   // the same data, seen later
     if (d && d.server_time) {
       SNAP.server_time = d.server_time;
@@ -11627,10 +11780,27 @@ function connectSse() {
   };
 }
 function disconnectSse() { if (ES) { ES.close(); ES = null; } clearTimeout(ES_RETRY); }
+// The copy for the next open. The service worker stores whole snapshots as they pass; changed-sections replies never
+// pass as a whole, so the page stores what it has merged: at most every 30 s, and when it goes to the background.
+// Nothing is stored on a device that is signed out or locking, and a copy that lands during a sign-out is deleted.
+let SNAP_SAVED = null;
+async function saveSnapshotCopy() {
+  const h = snapHash(SNAP);
+  if (!h || h === SNAP_SAVED || SNAP_FROM_CACHE || !('caches' in window) || !isUnlocked() || AUTH.locked || AUTH.lockAll || AUTH.locking) return;
+  const g = AUTH.gen;
+  try {
+    const body = JSON.stringify(withoutHistory(SNAP));
+    const c = await caches.open('peerswarm-data-v1');
+    await c.put('/api/snapshot', new Response(body, { headers: { 'Content-Type': 'application/json' } }));
+    SNAP_SAVED = h;
+    if (g !== AUTH.gen || !isUnlocked() || AUTH.locked || AUTH.lockAll || AUTH.locking) { SNAP_SAVED = null; await caches.delete('peerswarm-data-v1'); }
+  } catch {}
+}
 // A backgrounded phone should not hold a stream open: close it, and catch up on return.
 document.addEventListener('visibilitychange', () => {
   if (document.hidden) {
     flushPending();
+    saveSnapshotCopy();
     disconnectSse(); sessStop();
   } else {
     if (typeof recheckAuthAfterReconnect === 'function') recheckAuthAfterReconnect();
@@ -11655,7 +11825,7 @@ window.addEventListener('resize', () => {
     markTableOverflow();
   }, 150);
 });
-setInterval(() => { if (!document.hidden && SNAP) { renderConn(); renderAll(); } }, 30000);
+setInterval(() => { if (!document.hidden && SNAP) { renderConn(); renderAll(); saveSnapshotCopy(); } }, 30000);
 
 // ---------- Bootstrap ----------
 async function bootstrap() {
@@ -11678,6 +11848,7 @@ async function bootstrap() {
     navigator.serviceWorker.register('/sw.js').then(r => { SW_REG = r; }).catch(() => {});
     navigator.serviceWorker.addEventListener('message', (ev) => {
       const d = ev.data || {};
+      if (d.type === 'shell-updated') { toast('A newer version of this page is ready.', { action: 'Reload', ms: 12000, onAction: () => location.reload() }); return; }   // this open used the saved page; the new one is already stored
       if (d.type !== 'open-inbox' && d.type !== 'navigate') return;
       const hash = d.url && d.url.includes('#') ? d.url.slice(d.url.indexOf('#')) : (d.ask_id ? '#ask/' + d.ask_id : '#now');
       closeAllSheets();
@@ -11697,19 +11868,37 @@ async function bootstrap() {
     // On a server with sessions, cached data is shown only to a browser that holds a credential; otherwise it is deleted.
     const mayShowCache = AUTH.session || (AUTH.legacy === true && !!getOperatorToken()) || (AUTH.legacy !== false && AUTH.statusApi !== true);
     if (!mayShowCache) purgeLocalData();
-    else caches.match('/api/snapshot').then(r => r && r.json()).then(s => { if (s && !live && !SNAP && !AUTH.locked) applySnapshot(s, { cached: true }); }).catch(() => {});
+    else {
+      // The saved copy is read first (it is local, and takes a moment): it is painted at once, and its hash lets the
+      // first read ask for what changed since, or for nothing at all.
+      try {
+        const r = await caches.match('/api/snapshot'), s = r && await r.json();
+        if (s && !SNAP && !AUTH.locked) {
+          CACHE_GRACE_UNTIL = Date.now() + 6000;
+          applySnapshot(s, { cached: true });
+          setTimeout(() => { if (SNAP_FROM_CACHE) renderConn(); }, 6100);   // still not confirmed: the banner says so
+        }
+      } catch {}
+    }
   }
   try {
-    const paneSeqAtStart = SSE_PANE_SEQ, asked = snapId(SNAP)?.run;
-    const [sRes, pRes] = await Promise.all([api(SNAPSHOT_URL), api('/api/panes').catch(() => ({ ok: false }))]);
-    if (!sRes.ok) throw new Error(`snapshot: HTTP ${sRes.status}`);
-    const snap = await sRes.json();
-    if (fromSwCache(sRes)) {
-      CONN = navigator.onLine === false ? 'offline' : 'reconnecting';
-      if (!SNAP) applySnapshot(snap, { cached: true }); else renderConn();
-    } else {
-      live = true; CONN = 'live';
-      if (!isOlder(snap, asked)) applySnapshot(snap);
+    const paneSeqAtStart = SSE_PANE_SEQ, asked = snapId(SNAP)?.run, ask = snapshotAsk();
+    const [sRes, pRes] = await Promise.all([api(ask.url, ask.opts), api('/api/panes').catch(() => ({ ok: false }))]);
+    if (sRes.status === 304) { live = true; confirmSnapshot(ask.base); }   // the saved copy is current
+    else {
+      if (!sRes.ok) throw new Error(`snapshot: HTTP ${sRes.status}`);
+      const snap = await sRes.json();
+      if (fromSwCache(sRes)) {
+        CONN = navigator.onLine === false ? 'offline' : 'reconnecting';
+        if (!SNAP) applySnapshot(snap, { cached: true }); else renderConn();
+      } else if (snap && snap.partial === true) {
+        live = true; CONN = 'live';
+        if (snapHash(SNAP) !== snap.base_hash) refreshSnapshot();   // not made from what is on screen: read again
+        else if (!isOlder(snap, asked)) applySnapshot(mergePartial(SNAP, snap));
+      } else {
+        live = true; CONN = 'live';
+        if (!isOlder(snap, asked)) applySnapshot(snap);
+      }
     }
     if (pRes.ok) { applyPanesPayload(await pRes.json(), { seqAtStart: paneSeqAtStart }); if (UI.tab === 'swarm' && UI.seg.swarm !== 'consoles') renderSwarm(); }
   } catch (e) {

@@ -617,6 +617,7 @@ function cut(a, b) {
     CONN: 'connecting',
     SNAP: { server_time: '2026-12-01T10:00:00Z', snapshot_hash: 'aaaa1111bbbb2222', hostname: 'raptor', tag: 'initial' },
     SNAP_AT: 0,
+    SNAP_FROM_CACHE: false,
     UI: { tab: 'swarm', seg: { swarm: 'peers' } }, // where the clock is shown (item #143)
     PEER_OPEN: null,
     PEER_MODE: 'overview',
@@ -648,7 +649,7 @@ function cut(a, b) {
   );
 
   ctx._connectSse();
-  assert.equal(openedUrl, '/api/stream?slim=1&hb=1');
+  assert.equal(openedUrl, '/api/stream?slim=1&hb=1&bounded=1');   // the bounded shape, the same as the snapshot reads (#528)
   assert.equal(typeof listeners.tick, 'function');
   assert.equal(typeof listeners.panes_meta, 'function');
 

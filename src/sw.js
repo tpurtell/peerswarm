@@ -1,5 +1,5 @@
-// PeerSwarm service worker: Web Push, an offline app shell, and the last snapshot for instant paint.
-const SHELL_CACHE = 'peerswarm-shell-v4';
+// PeerSwarm service worker: Web Push, an app shell that opens from the cache at once, and the last snapshot for instant paint.
+const SHELL_CACHE = 'peerswarm-shell-v5';
 const DATA_CACHE = 'peerswarm-data-v1';
 const SHELL_ASSETS = ['/', '/manifest.webmanifest', '/icon-180.png', '/icon-192.png'];
 
@@ -18,28 +18,44 @@ self.addEventListener('activate', (event) => {
   );
 });
 
-function timeout(ms) {
-  return new Promise((resolve) => setTimeout(() => resolve(null), ms));
-}
-
 function isHtml(res) {
   return ((res && res.headers.get('content-type')) || '').toLowerCase().includes('text/html');
 }
 
-// The page itself: fresh from the network when it answers quickly, otherwise the cached shell,
-// so the app opens on a bad connection. The cache is refreshed whenever the network does answer.
-// Only an HTML answer is ever stored under '/', so nothing else can replace the shell.
+// True when the page the network sent is not the one in the cache. A server that sends an ETag is compared by it;
+// one that does not is compared by its text.
+async function shellChanged(cached, fresh) {
+  const a = cached.headers.get('etag'), b = fresh.headers.get('etag');
+  if (a && b) return a !== b;
+  try { return (await cached.text()) !== (await fresh.text()); } catch (_) { return false; }
+}
+
+async function tellClients(msg) {
+  const clients = await self.clients.matchAll({ type: 'window', includeUncontrolled: true });
+  for (const client of clients) client.postMessage(msg);
+}
+
+// The page itself: the cached copy at once, so opening never waits for the network. The network copy is fetched
+// behind it; when it differs, it is stored for the next open and the open pages are told a newer one is ready.
+// With nothing cached yet, the network answer is the page. Only an HTML answer is ever stored under '/', so nothing
+// else can replace the shell.
 async function shellResponse(event) {
   const cache = await caches.open(SHELL_CACHE);
   const cached = await cache.match('/');
-  const live = fetch(event.request).then((res) => {
-    if (res && res.ok && isHtml(res)) cache.put('/', res.clone());
+  const old = cached ? cached.clone() : null;
+  const live = fetch(event.request).then(async (res) => {
+    if (res && res.ok && isHtml(res)) {
+      const changed = old ? await shellChanged(old, res.clone()) : true;
+      if (changed) {
+        await cache.put('/', res.clone());
+        if (old) await tellClients({ type: 'shell-updated' });
+      }
+    }
     return res;
   });
   if (!cached) return live;
-  event.waitUntil(live.catch(() => {})); // let a slow answer finish and refresh the cache after we have replied
-  const first = await Promise.race([live.catch(() => null), timeout(3500)]);
-  return first && first.ok && isHtml(first) ? first : cached;
+  event.waitUntil(live.catch(() => {})); // the check finishes after we have replied; offline is not an error here
+  return cached;
 }
 
 // The snapshot: always the network; a copy is kept so the next cold start can paint immediately
@@ -75,6 +91,31 @@ async function staticResponse(event) {
   return cached;
 }
 
+// An asset asked for with ?v=<asset version> never changes under that address: the cached copy is final, and
+// nothing is fetched again. Copies of the same path under an older version are dropped when a new one is stored.
+async function versionedResponse(event) {
+  const request = event.request, url = new URL(request.url);
+  const cache = await caches.open(SHELL_CACHE);
+  const cached = await cache.match(request);
+  if (cached) return cached;
+  const res = await fetch(request);
+  if (res && res.ok) {
+    const copy = res.clone();
+    event.waitUntil((async () => {
+      for (const k of await cache.keys()) {
+        const u = new URL(k.url);
+        if (u.pathname === url.pathname && u.search && u.search !== url.search) await cache.delete(k);
+      }
+      await cache.put(request, copy);
+    })().catch(() => {}));
+  }
+  return res;
+}
+
+// The whole-snapshot reads the page makes. A read for changed sections only (since=) is never stored: the page
+// merges it and keeps the copy itself.
+const SNAPSHOT_READS = ['', '?slim=1', '?slim=1&bounded=1'];
+
 self.addEventListener('fetch', (event) => {
   const req = event.request;
   if (req.method !== 'GET') return; // operator POSTs always go straight to the server
@@ -82,10 +123,10 @@ self.addEventListener('fetch', (event) => {
   if (url.origin !== self.location.origin) return;
   if (url.pathname === '/' || url.pathname === '/index.html') {
     event.respondWith(shellResponse(event)); // the app page only; a navigation to any other path goes to the network
-  } else if (url.pathname === '/api/snapshot' && (!url.search || url.search === '?slim=1')) {
+  } else if (url.pathname === '/api/snapshot' && SNAPSHOT_READS.includes(url.search)) {
     event.respondWith(snapshotResponse(req)); // kept under one key whichever shape the page asked for
-  } else if (url.pathname === '/manifest.webmanifest' || /^\/icon-\d+\.png$/.test(url.pathname)) {
-    event.respondWith(staticResponse(event));
+  } else if (url.pathname === '/manifest.webmanifest' || /^\/(icon-\d+|apple-touch-icon)\.png$/.test(url.pathname)) {
+    event.respondWith(/^\?v=[0-9a-f]{12}$/.test(url.search) ? versionedResponse(event) : staticResponse(event));
   }
   // Everything else (event streams, panes, logs, artifacts, search) is live only.
 });
