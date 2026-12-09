@@ -349,12 +349,16 @@ fn combined_hash(variant: Variant, sections: &BTreeMap<String, u64>) -> String {
 pub fn is_coalesced_leaf(section: &str, path: &[&str], key: &str, leaf: &Value) -> bool {
     match section {
         "host_telemetry" => true,
+        // Budget counters and what is derived from them: numbers, reading times, the reading's provenance (`source`
+        // flips between status bar, JSONL and cache with every reading), and texts that embed live counts.
         "budget" => {
             (path.len() >= 2 && path[0] == "cluster" && path[1] == "gpus")
                 || leaf.is_number()
                 || key.ends_with("_at")
-                || key == "routing_reason"
+                || matches!(key, "routing_reason" | "recommendations" | "source")
         }
+        // How many stale leases this pass reaped: a per-pass counter. Holders and queues stay significant.
+        "resources" => path == ["reaped"],
         "jobs" => key == "last_checked_at",
         "subagents" => key == "last_seen_at" || key == "total_tokens",
         "peers" => key == "child_count" || key == "last_heartbeat_at",
@@ -493,8 +497,11 @@ mod tests {
             "jobs": [{ "id": 7, "status": "running", "last_checked_at": job_checked }],
             "host_telemetry": [{ "host": "raptor", "cpu_pct": cpu, "updated_ts_ms": 1 }],
             "budget": { "generated_at": job_checked, "peers": [{ "peer_id": "agy", "routing_status": routing,
-                "tokens_1h": tokens, "routing_reason": format!("burn {tokens}"), "accounts": [{ "exhausted": false, "last_checked_at": job_checked }] }],
+                "tokens_1h": tokens, "routing_reason": format!("burn {tokens}"), "accounts": [{ "exhausted": false, "last_checked_at": job_checked,
+                "source": if tokens % 20 == 0 { "jsonl" } else { "status_bar" } }] }],
+                "recommendations": [format!("{tokens} waiters queued")],
                 "cluster": { "gpus": [{ "id": tokens, "util_pct": cpu }], "rebase_risk": "low" } },
+            "resources": { "reaped": tokens % 3, "resources": [{ "name": "gpu1", "held_slots": 1 }] },
             "operator_asks": [{ "id": 3, "status": "open" }],
         })
     }
@@ -535,7 +542,7 @@ mod tests {
         let f = put(&hub, 6, t0 + Duration::from_secs(31), snap("10:00:31", "done", 2.0, 260, "CONSERVE"));
         assert_ne!(e.hash, f.hash);
         let ch = hub.changes_since(V, &e.hash, &f).unwrap();
-        assert_eq!(ch.changed, vec!["budget", "host_telemetry", "jobs"]);
+        assert_eq!(ch.changed, vec!["budget", "host_telemetry", "jobs", "resources"]);
         assert!(ch.removed.is_empty());
         let g = put(&hub, 7, t0 + Duration::from_secs(35), snap("10:00:35", "done", 3.0, 270, "CONSERVE"));
         assert_eq!(f.hash, g.hash, "the next liveness change waits for the next window");

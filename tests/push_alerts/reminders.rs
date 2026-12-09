@@ -641,7 +641,8 @@ fn prompt_text_is_only_where_authorized() {
         }
         // Every other answer the page reads. The service worker keeps only the snapshot (`sw.js`).
         let mut api = std::collections::BTreeSet::new();
-        for path in ["/api/snapshot", "/api/snapshot?slim=1", "/api/panes", "/api/peer?id=claude", "/api/replay?hours=6", "/api/operator/asks", "/api/operator/session"] {
+        for path in ["/api/snapshot", "/api/snapshot?slim=1", "/api/snapshot?slim=1&bounded=1", "/api/series", "/api/history?kind=items", "/api/history?kind=merges",
+            "/api/panes", "/api/peer?id=claude", "/api/replay?hours=6", "/api/operator/asks", "/api/operator/session"] {
             let (code, head, body) = web.send("GET", path, &[cookie.as_str(), "Accept-Encoding: identity"], "");
             assert_eq!(code, 200, "{path}");
             let body: Value = if head.contains("Content-Encoding: gzip") { read_plain(&web, path, &cookie) } else { serde_json::from_str(&body).unwrap() };
@@ -663,15 +664,16 @@ fn prompt_text_is_only_where_authorized() {
         println!("APPROVAL API places: {api:?}");
         assert_eq!(api, allowed(&["/api/stream panes .panes.claude.ansi_content command", "/api/stream panes .panes.claude.ansi_content reason",
             "/api/stream panes .panes.claude.plain_content command", "/api/stream panes .panes.claude.plain_content reason",
-            "/api/stream snapshot .peers[claude].status_evidence command", "/api/stream snapshot .peers[claude].status_evidence reason",
             "/api/panes .panes.claude.ansi_content command", "/api/panes .panes.claude.ansi_content reason",
             "/api/panes .panes.claude.plain_content command", "/api/panes .panes.claude.plain_content reason",
             "/api/snapshot .peers[claude].status_evidence command", "/api/snapshot .peers[claude].status_evidence reason",
-            "/api/snapshot?slim=1 .peers[claude].status_evidence command", "/api/snapshot?slim=1 .peers[claude].status_evidence reason"]));
+            "/api/snapshot?slim=1 .peers[claude].status_evidence command", "/api/snapshot?slim=1 .peers[claude].status_evidence reason",
+            "/api/snapshot?slim=1&bounded=1 .peers[claude].status_evidence command", "/api/snapshot?slim=1&bounded=1 .peers[claude].status_evidence reason"]));
     });
 }
 
-/// The signed-in stream, until it has sent the snapshot and the panes.
+/// The signed-in stream, until it has sent a tick and the panes (#528: an `hb=1` stream never sends the snapshot; the
+/// page reads it from `/api/snapshot`, checked above).
 fn read_stream(web: &Web, cookie: &str) -> Vec<(String, Value)> {
     use std::io::{BufRead, BufReader};
     let mut s = TcpStream::connect(web.addr).unwrap();
@@ -682,7 +684,7 @@ fn read_stream(web: &Web, cookie: &str) -> Vec<(String, Value)> {
         let line = line.unwrap();
         if let Some(name) = line.strip_prefix("event: ") { event = name.to_string(); }
         if let Some(data) = line.strip_prefix("data: ") { events.push((event.clone(), serde_json::from_str(data).unwrap())); }
-        if ["snapshot", "panes"].iter().all(|want| events.iter().any(|(e, _)| e == want)) { break }
+        if ["tick", "panes"].iter().all(|want| events.iter().any(|(e, _)| e == want)) { break }
     }
     events
 }
