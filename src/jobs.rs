@@ -4949,6 +4949,28 @@ pub fn list_jobs(
     list_jobs_raw(conn, include_finished, peer_filter, host_filter)
 }
 
+/// The query behind [`list_jobs_raw`]: the newest 100 jobs, live ones (running, staging, dispatching) first, each
+/// group newest first. It is two LIMITed arms joined with UNION ALL (#528, SQLite audit finding 4), so SQLite reads
+/// at most 100 rows of each group by index or rowid instead of sorting the whole table; the rows and their order are
+/// the same as `ORDER BY CASE WHEN status IN (live) THEN 0 ELSE 1 END, id DESC LIMIT 100`.
+fn list_jobs_raw_sql(clauses: &[String]) -> String {
+    const LIVE: &str = "status IN ('running', 'staging', 'dispatching')";
+    let arm = |group: &str, rank: u8| {
+        let mut all = clauses.to_vec();
+        all.push(group.to_string());
+        format!(
+            "SELECT * FROM (SELECT {JOB_SELECT_COLS}, {rank} AS live_rank FROM jobs WHERE {} ORDER BY id DESC LIMIT 100)",
+            all.join(" AND ")
+        )
+    };
+    format!(
+        "SELECT {JOB_SELECT_COLS} FROM ({} UNION ALL {}) ORDER BY live_rank, id DESC LIMIT 100",
+        arm(LIVE, 0),
+        // Exactly the rows the CASE above ranks 1, including any whose status were NULL.
+        arm(&format!("(CASE WHEN {LIVE} THEN 0 ELSE 1 END) = 1"), 1),
+    )
+}
+
 pub fn list_jobs_raw(
     conn: &Connection,
     include_finished: bool,
@@ -4968,17 +4990,7 @@ pub fn list_jobs_raw(
         clauses.push(format!("host = ?{}", vals.len() + 1));
         vals.push(rusqlite::types::Value::Text(h.to_string()));
     }
-    let where_sql = if clauses.is_empty() {
-        String::new()
-    } else {
-        format!("WHERE {}", clauses.join(" AND "))
-    };
-    let sql = format!(
-        "SELECT {JOB_SELECT_COLS}
-         FROM jobs {where_sql}
-         ORDER BY CASE WHEN status IN ('running', 'staging', 'dispatching') THEN 0 ELSE 1 END, id DESC
-         LIMIT 100"
-    );
+    let sql = list_jobs_raw_sql(&clauses);
     let mut stmt = conn.prepare(&sql)?;
     let rows = stmt.query_map(rusqlite::params_from_iter(vals), map_job)?;
     let mut out = Vec::new();
@@ -7390,6 +7402,67 @@ pub fn enrich_single_job(conn: &Connection, job: &mut JobRecord) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #528 (SQLite audit finding 4): the UNION ALL query returns exactly the rows, in exactly the order, of the
+    /// single-scan query it replaced, for every filter combination.
+    #[test]
+    fn list_jobs_raw_union_matches_the_old_single_scan_query() {
+        let tmp = tempfile::tempdir().unwrap();
+        let conn = crate::db::open_db(&tmp.path().join("jobs.db")).unwrap();
+        let statuses = ["running", "staging", "dispatching", "succeeded", "failed", "queued", "stopped", "lost"];
+        for id in 1..=420i64 {
+            // Live jobs are rare and spread out, like on a real swarm; a few are very old.
+            let status = if id % 37 == 0 || id < 4 { statuses[(id % 3) as usize] } else { statuses[3 + (id % 5) as usize] };
+            let peer = ["agy", "claude", "codex"][(id % 3) as usize];
+            let host = ["local", "maxq", "kakapo", "dodo"][(id % 4) as usize];
+            conn.execute(
+                "INSERT INTO jobs (id, name, unit_name, host, peer_id, workdir, locks_json, command, log_path, exit_file, status, started_at)
+                 VALUES (?1, 'j', ?2, ?3, ?4, '.', '[]', 'true', 'l', 'e', ?5, '2026-12-01T00:00:00Z')",
+                params![id, format!("u-{id}"), host, peer, status],
+            )
+            .unwrap();
+        }
+        let old = |include_finished: bool, peer: Option<&str>, host: Option<&str>| -> Vec<(i64, String)> {
+            let mut clauses = Vec::new();
+            let mut vals: Vec<rusqlite::types::Value> = Vec::new();
+            if !include_finished {
+                clauses.push("status IN ('running', 'staging', 'dispatching')".to_string());
+            }
+            if let Some(p) = peer {
+                clauses.push(format!("peer_id = ?{}", vals.len() + 1));
+                vals.push(rusqlite::types::Value::Text(p.to_string()));
+            }
+            if let Some(h) = host {
+                clauses.push(format!("host = ?{}", vals.len() + 1));
+                vals.push(rusqlite::types::Value::Text(h.to_string()));
+            }
+            let where_sql = if clauses.is_empty() { String::new() } else { format!("WHERE {}", clauses.join(" AND ")) };
+            let sql = format!(
+                "SELECT id, status FROM jobs {where_sql}
+                 ORDER BY CASE WHEN status IN ('running', 'staging', 'dispatching') THEN 0 ELSE 1 END, id DESC
+                 LIMIT 100"
+            );
+            let mut stmt = conn.prepare(&sql).unwrap();
+            let rows = stmt.query_map(rusqlite::params_from_iter(vals), |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+            rows.map(|r| r.unwrap()).collect()
+        };
+        let mut checked = 0;
+        for include_finished in [true, false] {
+            for peer in [None, Some("agy"), Some("nobody")] {
+                for host in [None, Some("maxq")] {
+                    let want = old(include_finished, peer, host);
+                    let got: Vec<(i64, String)> = list_jobs_raw(&conn, include_finished, peer, host)
+                        .unwrap()
+                        .into_iter()
+                        .map(|j| (j.id, j.status))
+                        .collect();
+                    assert_eq!(got, want, "include_finished={include_finished} peer={peer:?} host={host:?}");
+                    checked += want.len();
+                }
+            }
+        }
+        assert!(checked > 300, "the fixture must exercise the 100-row limit");
+    }
 
     #[test]
     fn deleted_current_executable_resolves_to_stable_runner_path() {

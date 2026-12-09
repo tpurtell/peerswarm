@@ -21,6 +21,7 @@ use crate::schedule;
 use crate::server_watch;
 use crate::sessions;
 use crate::situations;
+use crate::snapshot_hub;
 use crate::summarizer;
 use crate::terminal;
 use crate::tmux;
@@ -173,6 +174,10 @@ pub fn run_server(ws: Workspace, opts: ServeOptions) -> Result<()> {
     let local_addr = listener.local_addr()?;
 
     let _sig_guard = ServerStopSignalGuard::install();
+    // Only the real server reuses budget reports and GPU lookups between requests (#528; see `serve_cache`).
+    crate::serve_cache::enable();
+    // Compress the built-in page once, in the background (brotli-11 takes about a second); gzip-9 serves meanwhile.
+    thread::spawn(precompress_static_assets);
     let stop = Arc::new(AtomicBool::new(false));
     let version = Arc::new(AtomicU64::new(1));
 
@@ -267,6 +272,11 @@ pub fn serve_listener(
     let ws = Arc::new(ws);
 
     while !stop.load(Ordering::Relaxed) {
+        // Sleep in poll(2) until a connection arrives (or 100 ms pass, to notice `stop`), so a new request is
+        // accepted at once instead of after up to 50 ms (#528, Q8).
+        if !wait_readable(&listener, 100) {
+            continue;
+        }
         match listener.accept() {
             Ok((stream, _peer_addr)) => {
                 let _ = stream.set_nonblocking(false);
@@ -277,9 +287,7 @@ pub fn serve_listener(
                     let _ = handle_connection(stream, ws_c, stop_c, ver_c);
                 });
             }
-            Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                thread::sleep(Duration::from_millis(50));
-            }
+            Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
             Err(e) => {
                 eprintln!("peerswarm serve: accept error: {e}");
                 thread::sleep(Duration::from_millis(200));
@@ -287,6 +295,37 @@ pub fn serve_listener(
         }
     }
     Ok(())
+}
+
+/// Wait up to `timeout_ms` for the listener to have a connection to accept. True when it has, or when poll(2) failed
+/// (the caller's `accept` then reports the real state).
+fn wait_readable(listener: &TcpListener, timeout_ms: i32) -> bool {
+    use std::os::fd::AsRawFd;
+    let mut pfd = libc::pollfd { fd: listener.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+    // SAFETY: one valid pollfd for the duration of the call.
+    let n = unsafe { libc::poll(&mut pfd, 1, timeout_ms) };
+    if n < 0 {
+        // EINTR (a signal): look at `stop` again. Anything else: let accept() surface it, without spinning.
+        if std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted {
+            thread::sleep(Duration::from_millis(50));
+            return true;
+        }
+        return false;
+    }
+    n > 0
+}
+
+/// Does an `Accept-Encoding` value (lowercase) accept `coding` with a non-zero q?
+fn accepts_coding(codings: &str, coding: &str) -> bool {
+    codings.split(',').any(|part| {
+        let mut it = part.split(';');
+        let name = it.next().unwrap_or("").trim();
+        let q_zero = it.any(|p| {
+            let p = p.trim();
+            p.strip_prefix("q=").is_some_and(|q| q.trim().parse::<f32>().is_ok_and(|q| q <= 0.0))
+        });
+        name == coding && !q_zero
+    })
 }
 
 const NO_PROMPT: &str = "none";
@@ -983,6 +1022,8 @@ pub(crate) fn handle_connection(
     let mut tailscale_login_hdr = String::new();
     let mut tailscale_name_hdr = String::new();
     let mut accept_gzip = false;
+    let mut accept_br = false;
+    let mut if_none_match_hdr = String::new();
     let mut hdr = String::new();
     loop {
         hdr.clear();
@@ -1049,9 +1090,12 @@ pub(crate) fn handle_connection(
                     tailscale_name_hdr = vt.to_string();
                 }
                 "accept-encoding" => {
-                    if vt.to_ascii_lowercase().contains("gzip") {
-                        accept_gzip = true;
-                    }
+                    let codings = vt.to_ascii_lowercase();
+                    accept_gzip |= accepts_coding(&codings, "gzip");
+                    accept_br |= accepts_coding(&codings, "br");
+                }
+                "if-none-match" => {
+                    if_none_match_hdr = vt.to_string();
                 }
                 _ => {}
             }
@@ -1128,7 +1172,7 @@ pub(crate) fn handle_connection(
                 | "/apple-touch-icon.png"
         )
     {
-        return serve_static_asset(&mut stream, &ws, path, accept_gzip);
+        return serve_static_asset(&mut stream, &ws, path, query, accept_gzip, accept_br, &if_none_match_hdr);
     }
 
     // Load operator keys + authenticate caller (session cookie and/or X-Operator-Token)
@@ -1597,7 +1641,10 @@ pub(crate) fn handle_connection(
         }
 
         drop(conn);
-        return handle_operator_post(
+        // An operator action (override, refresh, switch, answer...) must show at once: no cached budget report
+        // computed before it may be used after it (#528).
+        usage::invalidate_budget_cache();
+        let res = handle_operator_post(
             &mut stream,
             &ws,
             &version,
@@ -1606,6 +1653,8 @@ pub(crate) fn handle_connection(
             accept_gzip,
             renew_cookie.as_deref(),
         );
+        usage::invalidate_budget_cache();
+        return res;
     }
 
     if method != "GET" && method != "HEAD" {
@@ -1750,7 +1799,7 @@ pub(crate) fn handle_connection(
         }
         "/" | "/index.html" | "/manifest.webmanifest" | "/sw.js" | "/icon-180.png"
         | "/icon-192.png" | "/icon-512.png" | "/apple-touch-icon.png" => {
-            serve_static_asset(&mut stream, &ws, path, accept_gzip)
+            serve_static_asset(&mut stream, &ws, path, query, accept_gzip, accept_br, &if_none_match_hdr)
         }
         "/api/operator/asks" => match build_operator_asks_json(&ws) {
             Ok(body) => write_response_with_opt_cookie(
@@ -2103,21 +2152,21 @@ pub(crate) fn handle_connection(
             }
         }
         "/api/snapshot" | "/api/overview" => {
-            let slim = parse_bool_param(query, "slim");
-            let include_series = !slim || parse_bool_param(query, "series");
-            match build_snapshot_json_opts(&ws, slim, include_series) {
-                Ok(body) => write_response_with_opt_cookie(
-                    &mut stream,
-                    200,
-                    "OK",
-                    "application/json",
-                    body.as_bytes(),
-                    accept_gzip,
-                    renew_cookie.as_deref(),
-                ),
-                Err(e) => write_json_error(&mut stream, 500, &e.to_string()),
-            }
+            serve_snapshot(&mut stream, &ws, &version, query, &if_none_match_hdr, accept_gzip, renew_cookie.as_deref())
         }
+        "/api/series" => serve_series(&mut stream, &ws, &if_none_match_hdr, accept_gzip, renew_cookie.as_deref()),
+        "/api/history" => match build_history_json(&ws, query) {
+            Ok(body) => write_response_with_opt_cookie(
+                &mut stream,
+                200,
+                "OK",
+                "application/json",
+                body.as_bytes(),
+                accept_gzip,
+                renew_cookie.as_deref(),
+            ),
+            Err((status, msg)) => write_json_error(&mut stream, status, &msg),
+        },
         "/api/colab" => match db::open_workspace_db(&ws)
             .and_then(|conn| crate::colab::build_colab_overview(&ws, &conn))
             .and_then(|ov| Ok(serde_json::to_string(&ov)?))
@@ -2202,16 +2251,14 @@ pub(crate) fn handle_connection(
             serve_job_log(&mut stream, &ws, &id_s, lines, accept_gzip, renew_cookie.as_deref())
         }
         "/api/stream" => {
-            let slim = parse_bool_param(query, "slim");
-            let include_series = !slim || parse_bool_param(query, "series");
+            let variant = snapshot_variant(query);
             let tick_mode = parse_bool_param(query, "hb");
             handle_sse_stream(
                 &mut stream,
                 &ws,
                 &stop,
                 &version,
-                slim,
-                include_series,
+                variant,
                 tick_mode,
                 renew_cookie.as_deref(),
                 sse_auth.as_ref(),
@@ -2471,8 +2518,7 @@ fn handle_sse_stream(
     ws: &Workspace,
     stop: &Arc<AtomicBool>,
     version: &Arc<AtomicU64>,
-    slim: bool,
-    include_series: bool,
+    variant: snapshot_hub::Variant,
     tick_mode: bool,
     renew_cookie: Option<&str>,
     sse_auth: Option<&SseStreamAuth>,
@@ -2488,7 +2534,12 @@ fn handle_sse_stream(
     stream.flush()?;
 
     let mut last_ver = 0u64;
-    let mut last_snap_hash: Option<String> = None;
+    let mut last_fingerprint = String::new();
+    let mut last_edit = 0u64;
+    let mut fingerprint = String::new();
+    let hub = snapshot_hub::hub_for(&ws.db_path, version);
+    // The published hash this stream sent last (contract §1: the next tick's `base_hash`).
+    let mut last_sent_hash: Option<String> = None;
     let mut last_pane_hash: Option<String> = None;
     let mut last_pane_updated_at: Option<BTreeMap<String, String>> = None;
     let mut last_chat_msg_id: i64 = db::open_workspace_db(ws)
@@ -2510,6 +2561,7 @@ fn handle_sse_stream(
         }
         let mut chat_changed = false;
         if let Ok(conn) = db::open_workspace_db(ws) {
+            fingerprint = change_fingerprint(&conn);
             let batch = conn
                 .prepare(
                     "SELECT id, thread_id, from_peer, to_peer, kind, priority, subject, body,
@@ -2605,32 +2657,44 @@ fn handle_sse_stream(
         }
 
         let cur_ver = version.load(Ordering::Relaxed);
-        if cur_ver != last_ver || chat_changed || ticks == 0 {
+        let cur_edit = LAST_EDIT_SNAPSHOT_N.load(Ordering::SeqCst);
+        // A version bump (collector pass or saved edit), a saved edit's snapshot id, or a write to chat, mail, events,
+        // items, merges, reviews or asks (the fingerprint) all mean: look at the shared build now.
+        let moved = cur_ver != last_ver || fingerprint != last_fingerprint || cur_edit != last_edit;
+        if moved || chat_changed || ticks == 0 {
             if !sse_session_still_active(ws, sse_auth) {
                 break;
             }
             last_ver = cur_ver;
-            if let Ok((payload, server_time, snap_hash)) = build_snapshot_value_opts(ws, slim, include_series) {
-                if tick_mode
-                    && !chat_changed
-                    && ticks > 0
-                    && last_snap_hash.as_deref() == Some(snap_hash.as_str())
-                {
+            last_fingerprint = fingerprint.clone();
+            last_edit = cur_edit;
+            if let Ok((_, built)) = shared_snapshot(ws, version, variant) {
+                let frame = if tick_mode {
+                    // Contract §1: a small change notice; the page fetches what it needs (with `since=`).
+                    let changed = match last_sent_hash.as_deref() {
+                        None => None,
+                        Some(base) if base == built.hash => Some(Vec::new()),
+                        Some(base) => hub.changes_since(variant, base, &built).map(|(mut c, r)| {
+                            c.extend(r);
+                            c
+                        }),
+                    };
                     let tick_ev = serde_json::json!({
-                        "server_time": server_time,
-                        "snapshot_hash": snap_hash,
-                        "snapshot_id": payload["snapshot_id"],
+                        "server_time": now_iso(),
+                        "snapshot_hash": built.hash,
+                        "snapshot_id": built.snapshot_id,
+                        "rev": built.rev,
+                        "base_hash": last_sent_hash,
+                        "changed": changed,
                     });
-                    let frame = format!("event: tick\ndata: {tick_ev}\n\n");
-                    if stream.write_all(frame.as_bytes()).is_err() || stream.flush().is_err() {
-                        break;
-                    }
-                } else if let Ok(snap) = serde_json::to_string(&payload) {
-                    last_snap_hash = Some(snap_hash);
-                    let frame = format!("event: snapshot\ndata: {snap}\n\n");
-                    if stream.write_all(frame.as_bytes()).is_err() || stream.flush().is_err() {
-                        break;
-                    }
+                    format!("event: tick\ndata: {tick_ev}\n\n")
+                } else {
+                    // Legacy streams (no `hb=1`) keep getting the whole snapshot on every pass.
+                    format!("event: snapshot\ndata: {}\n\n", built.body())
+                };
+                last_sent_hash = Some(built.hash.clone());
+                if stream.write_all(frame.as_bytes()).is_err() || stream.flush().is_err() {
+                    break;
                 }
             }
             if let Ok(delta) = poll_panes_delta(
@@ -2983,6 +3047,12 @@ pub fn build_snapshot_json(ws: &Workspace) -> Result<String> {
     build_snapshot_json_opts(ws, false, true)
 }
 
+/// One snapshot variant, built fresh (no shared build); for tests and measurement tools.
+pub fn build_snapshot_json_variant(ws: &Workspace, variant: snapshot_hub::Variant) -> Result<String> {
+    let (payload, _, _) = build_snapshot_variant(ws, variant)?;
+    Ok(serde_json::to_string(&payload)?)
+}
+
 pub fn build_snapshot_json_opts(ws: &Workspace, slim: bool, include_series: bool) -> Result<String> {
     let (payload, _, _) = build_snapshot_value_opts(ws, slim, include_series)?;
     Ok(serde_json::to_string(&payload)?)
@@ -3059,11 +3129,22 @@ pub fn snapshot_content_hash(payload: &serde_json::Value) -> u64 {
 
 /// `"<run>:<n>"`, kept only in memory: `run` is random for each process, and `n` counts up. A build takes one before
 /// its first read, and a saved edit takes one after its commit. So in one run, a build with a higher `n` has that edit.
+/// Saved edits call this. A shared build (`snapshot_hub`) that started before an edit took its number is never reused
+/// after it, so a page that applied the edit's `snapshot_id` never gets an older build back.
 fn next_snapshot_id() -> String {
+    let (id, n) = take_snapshot_number();
+    LAST_EDIT_SNAPSHOT_N.fetch_max(n, Ordering::SeqCst);
+    id
+}
+
+static LAST_EDIT_SNAPSHOT_N: AtomicU64 = AtomicU64::new(0);
+
+fn take_snapshot_number() -> (String, u64) {
     static RUN: OnceLock<String> = OnceLock::new();
     static NEXT: AtomicU64 = AtomicU64::new(1);
     let run = RUN.get_or_init(|| uuid::Uuid::new_v4().simple().to_string()[..12].to_string());
-    format!("{run}:{}", NEXT.fetch_add(1, Ordering::SeqCst))
+    let n = NEXT.fetch_add(1, Ordering::SeqCst);
+    (format!("{run}:{n}"), n)
 }
 
 fn build_snapshot_value_opts(
@@ -3071,12 +3152,98 @@ fn build_snapshot_value_opts(
     slim: bool,
     include_series: bool,
 ) -> Result<(serde_json::Value, String, String)> {
-    let snapshot_id = next_snapshot_id(); // before the database is opened
+    build_snapshot_variant(ws, snapshot_hub::Variant { slim, series: include_series, bounded: false })
+}
+
+/// Closed item statuses, and finished merge statuses, for the bounded snapshot and `/api/history` (#528).
+const CLOSED_ITEM_STATUSES: [&str; 2] = ["done", "cancelled"];
+const FINISHED_MERGE_STATUSES: [&str; 2] = ["merged", "rejected"];
+/// How many closed items and finished merges a bounded snapshot keeps (newest first).
+const BOUNDED_CLOSED_ITEMS: usize = 50;
+const BOUNDED_FINISHED_MERGES: usize = 30;
+
+/// `/api/history` cursor: `<updated_at>~<id>` of the last row already sent.
+fn history_cursor(updated_at: &str, id: i64) -> String {
+    format!("{updated_at}~{id}")
+}
+
+fn parse_history_cursor(raw: &str) -> Option<(String, i64)> {
+    let (at, id) = raw.rsplit_once('~')?;
+    Some((at.to_string(), id.parse().ok()?))
+}
+
+/// Newest first by (`updated_at`, `id`).
+fn newest_first(a: (&str, i64), b: (&str, i64)) -> std::cmp::Ordering {
+    b.0.cmp(a.0).then(b.1.cmp(&a.1))
+}
+
+/// Bound the history in a snapshot (#528, contract section 5): every open item plus the newest closed ones; every
+/// unfinished merge plus the newest finished ones and any merge an included item or review needs. Returns the
+/// `history` key.
+fn bound_history(
+    items: &mut Vec<crate::models::WorkItem>,
+    merges: &mut Vec<crate::models::MergeEntry>,
+    reviews: &[crate::models::ReviewRecord],
+) -> serde_json::Value {
+    let mut closed: Vec<(&str, i64)> = items
+        .iter()
+        .filter(|i| CLOSED_ITEM_STATUSES.contains(&i.status.as_str()))
+        .map(|i| (i.updated_at.as_str(), i.id))
+        .collect();
+    closed.sort_by(|a, b| newest_first(*a, *b));
+    let items_total = closed.len();
+    let items_next = (items_total > BOUNDED_CLOSED_ITEMS)
+        .then(|| history_cursor(closed[BOUNDED_CLOSED_ITEMS - 1].0, closed[BOUNDED_CLOSED_ITEMS - 1].1));
+    let keep_items: std::collections::HashSet<i64> = closed.iter().take(BOUNDED_CLOSED_ITEMS).map(|c| c.1).collect();
+    items.retain(|i| !CLOSED_ITEM_STATUSES.contains(&i.status.as_str()) || keep_items.contains(&i.id));
+    let item_ids: std::collections::HashSet<i64> = items.iter().map(|i| i.id).collect();
+
+    let mut finished: Vec<(&str, i64)> = merges
+        .iter()
+        .filter(|m| FINISHED_MERGE_STATUSES.contains(&m.status.as_str()))
+        .map(|m| (m.updated_at.as_str(), m.id))
+        .collect();
+    finished.sort_by(|a, b| newest_first(*a, *b));
+    let merges_total = finished.len();
+    let merges_next = (merges_total > BOUNDED_FINISHED_MERGES)
+        .then(|| history_cursor(finished[BOUNDED_FINISHED_MERGES - 1].0, finished[BOUNDED_FINISHED_MERGES - 1].1));
+    let mut keep_merges: std::collections::HashSet<i64> =
+        finished.iter().take(BOUNDED_FINISHED_MERGES).map(|c| c.1).collect();
+    keep_merges.extend(reviews.iter().filter_map(|r| r.merge_id));
+    merges.retain(|m| {
+        !FINISHED_MERGE_STATUSES.contains(&m.status.as_str())
+            || keep_merges.contains(&m.id)
+            || m.item_id.is_some_and(|id| item_ids.contains(&id))
+    });
+    let merges_included = merges.iter().filter(|m| FINISHED_MERGE_STATUSES.contains(&m.status.as_str())).count();
+    serde_json::json!({
+        "items": { "closed_total": items_total, "closed_included": keep_items.len(), "next_before": items_next },
+        "merges": { "closed_total": merges_total, "closed_included": merges_included, "next_before": merges_next },
+    })
+}
+
+/// Cut closed asks' bodies like mail bodies (bounded snapshot only).
+fn truncate_closed_ask_bodies(payload: &mut serde_json::Value) {
+    if let Some(asks) = payload.get_mut("operator_asks").and_then(|v| v.as_array_mut()) {
+        for a in asks {
+            if let Some(obj) = a.as_object_mut() {
+                if obj.get("status").and_then(|s| s.as_str()) != Some("open") {
+                    slim_truncate_field(obj, "body", 300);
+                }
+            }
+        }
+    }
+}
+
+fn build_snapshot_variant(ws: &Workspace, variant: snapshot_hub::Variant) -> Result<(serde_json::Value, String, String)> {
+    let snapshot_hub::Variant { slim, series: include_series, bounded } = variant;
+    let bounded = bounded && slim;
+    let (snapshot_id, _) = take_snapshot_number(); // before the database is opened
     let mut conn = db::open_workspace_db(ws)?;
     let peers = cached_peer_health(ws, &conn)?;
     let budget = usage::compute_budget_report(ws, &conn)?;
     let milestones = load_milestones_with_counts(&conn)?;
-    let items = pm::list_items(
+    let mut items = pm::list_items(
         &conn,
         &pm::ItemFilter {
             include_closed: true,
@@ -3084,8 +3251,9 @@ fn build_snapshot_value_opts(
         },
     )?;
     let deps = load_all_deps(&conn)?;
-    let merges = merge::list_merges(&conn, Some("all"))?;
+    let mut merges = merge::list_merges(&conn, Some("all"))?;
     let reviews = review::list_reviews_for_dashboard(&conn, 60)?;
+    let history = bounded.then(|| bound_history(&mut items, &mut merges, &reviews));
     let resources = resource::resource_status(ws, &mut conn)?;
     let secret_literals = sessions::collect_known_secret_literals(ws);
     let mut recent_mail = mail::list_all_mail(&conn, None, None, 80)?;
@@ -3134,9 +3302,9 @@ fn build_snapshot_value_opts(
         Vec::new()
     };
     let gpu_history_series = if include_series {
-        load_gpu_history_series(&conn, Utc::now())?
+        gpu_history_series_cached(ws, &conn)?
     } else {
-        Vec::new()
+        Arc::new(Vec::new())
     };
     let host_telemetry = usage::read_external_host_telemetry(ws);
 
@@ -3216,6 +3384,11 @@ fn build_snapshot_value_opts(
         "item.detail",
         "stream.slim",
         "stream.tick",
+        "stream.notice",
+        "snapshot.etag",
+        "snapshot.since",
+        "snapshot.bounded",
+        "series",
         "prompt.alerts.evidence",
     ];
     if ws.config.dashboard.parsed_public_origin().is_some() {
@@ -3278,7 +3451,7 @@ fn build_snapshot_value_opts(
         "github_intake": github_intake,
         "token_series": token_series,
         "gpu_series": gpu_series,
-        "gpu_history_series": gpu_history_series,
+        "gpu_history_series": gpu_history_series.as_slice(),
         "host_telemetry": host_telemetry,
         "operator_asks": operator_asks,
         "open_operator_asks": open_operator_asks,
@@ -3292,12 +3465,283 @@ fn build_snapshot_value_opts(
     if slim {
         apply_slim_transform(&mut payload, include_series);
     }
+    if let (Some(history), Some(root)) = (history, payload.as_object_mut()) {
+        root.insert("history".to_string(), history);
+        truncate_closed_ask_bodies(&mut payload);
+    }
     let snap_hash = format!("{:016x}", snapshot_content_hash(&payload));
     if let Some(root) = payload.as_object_mut() {
         root.insert("snapshot_hash".to_string(), serde_json::Value::String(snap_hash.clone()));
         root.insert("snapshot_id".to_string(), serde_json::Value::String(snapshot_id)); // never part of the hash
     }
     Ok((payload, server_time, snap_hash))
+}
+
+/// The rows whose changes must reach the page at once (agy's guard on #528: operator chat and asks, item, merge and
+/// review status), plus mail and events. Cheap (about 1.5 ms on the live database): max ids, and count + newest
+/// `updated_at`. A shared build is never reused once this moves, and an open stream re-checks it every 1.2 s, so CLI
+/// writes show without waiting for the collector's next pass.
+fn change_fingerprint(conn: &Connection) -> String {
+    conn.query_row(
+        "SELECT (SELECT COALESCE(MAX(id), 0) FROM events) || '/' ||
+                (SELECT COALESCE(MAX(id), 0) FROM messages) || '/' ||
+                (SELECT COUNT(*) || ':' || COALESCE(MAX(updated_at), '') FROM items) || '/' ||
+                (SELECT COUNT(*) || ':' || COALESCE(MAX(updated_at), '') FROM merges) || '/' ||
+                (SELECT COUNT(*) || ':' || COALESCE(MAX(updated_at), '') FROM reviews) || '/' ||
+                (SELECT COUNT(*) || ':' || COALESCE(MAX(updated_at), '') FROM operator_asks)",
+        [],
+        |r| r.get::<_, String>(0),
+    )
+    .unwrap_or_default()
+}
+
+/// The snapshot variant asked for by `slim`, `series` and `bounded` (contract §1, §5).
+fn snapshot_variant(query: Option<&str>) -> snapshot_hub::Variant {
+    let slim = parse_bool_param(query, "slim");
+    snapshot_hub::Variant {
+        slim,
+        series: !slim || parse_bool_param(query, "series"),
+        bounded: slim && parse_bool_param(query, "bounded"),
+    }
+}
+
+/// The shared build of `variant` for this server (one build per change for every client; see `snapshot_hub`).
+fn shared_snapshot(
+    ws: &Workspace,
+    version: &Arc<AtomicU64>,
+    variant: snapshot_hub::Variant,
+) -> Result<(Arc<snapshot_hub::Hub>, Arc<snapshot_hub::Built>)> {
+    let hub = snapshot_hub::hub_for(&ws.db_path, version);
+    let fresh = snapshot_hub::Freshness {
+        version: version.load(Ordering::SeqCst),
+        fingerprint: db::open_workspace_db(ws).map(|c| change_fingerprint(&c)).unwrap_or_default(),
+        edit_seq: LAST_EDIT_SNAPSHOT_N.load(Ordering::SeqCst),
+    };
+    let built = hub.get(variant, fresh, false, || {
+        let (value, server_time, _) = build_snapshot_variant(ws, variant)?;
+        let snapshot_id = value["snapshot_id"].as_str().unwrap_or_default().to_string();
+        Ok(snapshot_hub::Fresh { value, snapshot_id, server_time })
+    })?;
+    Ok((hub, built))
+}
+
+/// Does an `If-None-Match` header name this hash? Weak and strong forms, lists and `*` are accepted.
+fn etag_matches(if_none_match: &str, hash: &str) -> bool {
+    !hash.is_empty()
+        && if_none_match.split(',').any(|t| {
+            let t = t.trim();
+            t == "*" || t.trim_start_matches("W/").trim_matches('"') == hash
+        })
+}
+
+/// Headers for cacheable answers (#528): validators, cache policy and encoding.
+struct CacheHeaders<'a> {
+    etag: Option<&'a str>,
+    cache_control: &'a str,
+    encoding: Option<&'a str>,
+    vary_encoding: bool,
+    cookie: Option<&'a str>,
+}
+
+fn write_cacheable(
+    stream: &mut TcpStream,
+    status: u16,
+    content_type: &str,
+    body: &[u8],
+    h: &CacheHeaders<'_>,
+) -> Result<()> {
+    let mut head = format!("HTTP/1.1 {status} {}\r\n", status_reason(status));
+    if status != 304 {
+        head.push_str(&format!("Content-Type: {content_type}\r\nContent-Length: {}\r\n", body.len()));
+    }
+    if let Some(enc) = h.encoding {
+        head.push_str(&format!("Content-Encoding: {enc}\r\n"));
+    }
+    if h.vary_encoding {
+        head.push_str("Vary: Accept-Encoding\r\n");
+    }
+    if let Some(tag) = h.etag {
+        head.push_str(&format!("ETag: {tag}\r\n"));
+    }
+    head.push_str(&format!("Cache-Control: {}\r\n", h.cache_control));
+    if let Some(c) = h.cookie {
+        head.push_str(&format!("Set-Cookie: {c}\r\n"));
+    }
+    head.push_str("Connection: close\r\n\r\n");
+    stream.write_all(head.as_bytes())?;
+    if status != 304 {
+        stream.write_all(body)?;
+    }
+    stream.flush()?;
+    Ok(())
+}
+
+/// A JSON answer with an ETag: 304 when the client already holds it, otherwise gzip-6 when accepted.
+fn write_json_with_etag(
+    stream: &mut TcpStream,
+    raw: &[u8],
+    gz: Option<&[u8]>,
+    hash: &str,
+    if_none_match: &str,
+    accept_gzip: bool,
+    cookie: Option<&str>,
+) -> Result<()> {
+    let etag = format!("W/\"{hash}\"");
+    let mut h = CacheHeaders { etag: Some(&etag), cache_control: "private, no-cache", encoding: None, vary_encoding: true, cookie };
+    if etag_matches(if_none_match, hash) {
+        return write_cacheable(stream, 304, "application/json", b"", &h);
+    }
+    match gz.filter(|g| accept_gzip && !g.is_empty() && g.len() < raw.len()) {
+        Some(g) => {
+            h.encoding = Some("gzip");
+            write_cacheable(stream, 200, "application/json", g, &h)
+        }
+        None => write_cacheable(stream, 200, "application/json", raw, &h),
+    }
+}
+
+/// `GET /api/snapshot` (contract §3-§5): the shared build, with ETag/304, and `since=` partial reads.
+fn serve_snapshot(
+    stream: &mut TcpStream,
+    ws: &Workspace,
+    version: &Arc<AtomicU64>,
+    query: Option<&str>,
+    if_none_match: &str,
+    accept_gzip: bool,
+    cookie: Option<&str>,
+) -> Result<()> {
+    let variant = snapshot_variant(query);
+    let (hub, built) = match shared_snapshot(ws, version, variant) {
+        Ok(x) => x,
+        Err(e) => return write_json_error(stream, 500, &e.to_string()),
+    };
+    if let Some(since) = parse_query_param(query, "since").filter(|s| !s.is_empty()) {
+        if since == built.hash {
+            let etag = format!("W/\"{}\"", built.hash);
+            let h = CacheHeaders { etag: Some(&etag), cache_control: "private, no-cache", encoding: None, vary_encoding: true, cookie };
+            return write_cacheable(stream, 304, "application/json", b"", &h);
+        }
+        if let Some((changed, removed)) = hub.changes_since(variant, &since, &built) {
+            let data: serde_json::Map<String, serde_json::Value> = changed
+                .iter()
+                .filter_map(|k| built.value.get(k).map(|v| (k.clone(), v.clone())))
+                .collect();
+            let body = serde_json::json!({
+                "partial": true,
+                "base_hash": since,
+                "snapshot_hash": built.hash,
+                "snapshot_id": built.snapshot_id,
+                "server_time": built.server_time,
+                "rev": built.rev,
+                "changed": changed,
+                "removed": removed,
+                "data": data,
+            })
+            .to_string();
+            let gz = snapshot_hub::gzip6(body.as_bytes());
+            let mut h = CacheHeaders { etag: None, cache_control: "no-store", encoding: None, vary_encoding: true, cookie };
+            if accept_gzip && !gz.is_empty() && gz.len() < body.len() {
+                h.encoding = Some("gzip");
+                return write_cacheable(stream, 200, "application/json", &gz, &h);
+            }
+            return write_cacheable(stream, 200, "application/json", body.as_bytes(), &h);
+        }
+    }
+    let gz = accept_gzip.then(|| built.gzip());
+    write_json_with_etag(stream, built.body().as_bytes(), gz, &built.hash, if_none_match, accept_gzip, cookie)
+}
+
+/// `GET /api/series` (contract §6): the chart series alone, with ETag/304.
+fn serve_series(
+    stream: &mut TcpStream,
+    ws: &Workspace,
+    if_none_match: &str,
+    accept_gzip: bool,
+    cookie: Option<&str>,
+) -> Result<()> {
+    let built = (|| -> Result<String> {
+        let conn = db::open_workspace_db(ws)?;
+        let token_series = load_token_series(ws, &conn, 12)?;
+        let gpu_series = load_gpu_series(&conn, 120)?;
+        let gpu_history_series = gpu_history_series_cached(ws, &conn)?;
+        Ok(serde_json::json!({
+            "token_series": token_series,
+            "gpu_series": gpu_series,
+            "gpu_history_series": gpu_history_series.as_slice(),
+        })
+        .to_string())
+    })();
+    let content = match built {
+        Ok(c) => c,
+        Err(e) => return write_json_error(stream, 500, &e.to_string()),
+    };
+    let hash = format!("{:016x}", {
+        let mut h = DefaultHasher::new();
+        content.hash(&mut h);
+        h.finish()
+    });
+    // `server_time` first, outside the hash: the same series keep their ETag.
+    let body = format!("{{\"server_time\":{},{}", serde_json::Value::String(now_iso()), &content[1..]);
+    let gz = accept_gzip.then(|| snapshot_hub::gzip6(body.as_bytes()));
+    write_json_with_etag(stream, body.as_bytes(), gz.as_deref(), &hash, if_none_match, accept_gzip, cookie)
+}
+
+/// `GET /api/history?kind=items|merges&before=<cursor>&limit=<n>` (contract §5): closed items or finished merges,
+/// newest first by (`updated_at`, `id`), strictly older than the cursor.
+fn build_history_json(ws: &Workspace, query: Option<&str>) -> std::result::Result<String, (u16, String)> {
+    let kind = parse_query_param(query, "kind").unwrap_or_default();
+    let before = match parse_query_param(query, "before").filter(|b| !b.is_empty()) {
+        Some(raw) => Some(parse_history_cursor(&raw).ok_or((400, "malformed before cursor".to_string()))?),
+        None => None,
+    };
+    let limit = parse_query_param(query, "limit").and_then(|l| l.parse::<usize>().ok()).unwrap_or(50).clamp(1, 200);
+    let older = |at: &str, id: i64| before.as_ref().is_none_or(|(b_at, b_id)| (at, id) < (b_at.as_str(), *b_id));
+    let fail = |e: anyhow::Error| (500u16, e.to_string());
+    let conn = db::open_workspace_db(ws).map_err(fail)?;
+    let mut scope = summarizer::SummaryScope::default();
+    let (summary_key, mut rows, next): (&str, Vec<serde_json::Value>, Option<String>) = match kind.as_str() {
+        "items" => {
+            let mut all: Vec<crate::models::WorkItem> = pm::list_items(&conn, &pm::ItemFilter { include_closed: true, ..Default::default() })
+                .map_err(fail)?
+                .into_iter()
+                .filter(|i| CLOSED_ITEM_STATUSES.contains(&i.status.as_str()) && older(&i.updated_at, i.id))
+                .collect();
+            all.sort_by(|a, b| newest_first((&a.updated_at, a.id), (&b.updated_at, b.id)));
+            let more = all.len() > limit;
+            all.truncate(limit);
+            let next = more.then(|| all.last().map(|i| history_cursor(&i.updated_at, i.id))).flatten();
+            scope.items.extend(all.iter().map(|i| i.id.to_string()));
+            ("item", all.iter().filter_map(|i| serde_json::to_value(i).ok()).collect(), next)
+        }
+        "merges" => {
+            let mut all: Vec<crate::models::MergeEntry> = merge::list_merges(&conn, Some("all"))
+                .map_err(fail)?
+                .into_iter()
+                .filter(|m| FINISHED_MERGE_STATUSES.contains(&m.status.as_str()) && older(&m.updated_at, m.id))
+                .collect();
+            all.sort_by(|a, b| newest_first((&a.updated_at, a.id), (&b.updated_at, b.id)));
+            let more = all.len() > limit;
+            all.truncate(limit);
+            let next = more.then(|| all.last().map(|m| history_cursor(&m.updated_at, m.id))).flatten();
+            scope.merges.extend(all.iter().map(|m| m.id.to_string()));
+            ("merge", all.iter().filter_map(|m| serde_json::to_value(m).ok()).collect(), next)
+        }
+        _ => return Err((400, "kind must be items or merges".to_string())),
+    };
+    for r in &mut rows {
+        if let Some(obj) = r.as_object_mut() {
+            slim_truncate_field(obj, "body", 300);
+        }
+    }
+    let mut summaries = summarizer::load_summary_map_for_workspace_scoped(ws, &conn, &scope).unwrap_or_default();
+    let mine = summaries.remove(summary_key).unwrap_or_default();
+    Ok(serde_json::json!({
+        "kind": kind,
+        "rows": rows,
+        "summaries": { summary_key: mine },
+        "next_before": next,
+    })
+    .to_string())
 }
 
 fn build_operator_asks_json(ws: &Workspace) -> Result<String> {
@@ -5025,6 +5469,27 @@ fn load_gpu_series(conn: &Connection, limit: i64) -> Result<Vec<GpuSnapshotRecor
 
 /// Four hours of observed per-device minute averages and peaks for the main
 /// chart, independent of the recent raw data used by GPU tiles.
+/// The GPU history series, computed at most once a minute inside `peerswarm serve` (#528, SQLite audit finding 3: the
+/// query costs about 60 ms and only whole minutes are charted). Elsewhere it is always fresh.
+fn gpu_history_series_cached(ws: &Workspace, conn: &Connection) -> Result<Arc<Vec<GpuSeriesBucket>>> {
+    let now = Utc::now();
+    if !crate::serve_cache::enabled() {
+        return Ok(Arc::new(load_gpu_history_series(conn, now)?));
+    }
+    type Slot = Option<(std::path::PathBuf, i64, Arc<Vec<GpuSeriesBucket>>)>;
+    static CACHE: std::sync::Mutex<Slot> = std::sync::Mutex::new(None);
+    let minute = now.timestamp().div_euclid(60);
+    let mut slot = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((db, m, rows)) = slot.as_ref() {
+        if *db == ws.db_path && *m == minute {
+            return Ok(Arc::clone(rows));
+        }
+    }
+    let rows = Arc::new(load_gpu_history_series(conn, now)?);
+    *slot = Some((ws.db_path.clone(), minute, Arc::clone(&rows)));
+    Ok(rows)
+}
+
 fn load_gpu_history_series(conn: &Connection, now: DateTime<Utc>) -> Result<Vec<GpuSeriesBucket>> {
     let cutoff = (now - ChronoDuration::hours(4)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
     let until = now.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
@@ -5065,23 +5530,114 @@ fn write_response(
     Ok(())
 }
 
+/// The literal in `dashboard.html` that the server replaces with [`StaticAssets::version`] (contract §7).
+pub const ASSET_VERSION_PLACEHOLDER: &str = "__PEERSWARM_ASSET_V__";
+
+/// One built-in file, prepared once: its bytes, gzip-9 (empty when it doesn't help), brotli-11 once computed, and a
+/// content hash for the ETag.
+struct StaticAsset {
+    raw: Vec<u8>,
+    gz: Vec<u8>,
+    br: OnceLock<Vec<u8>>,
+    hash: String,
+    content_type: &'static str,
+    compressible: bool,
+}
+
+impl StaticAsset {
+    fn new(raw: Vec<u8>, content_type: &'static str, compressible: bool) -> Self {
+        let gz = if compressible {
+            let mut enc = GzEncoder::new(Vec::new(), Compression::best());
+            let ok = enc.write_all(&raw).is_ok();
+            enc.finish().ok().filter(|g| ok && g.len() < raw.len()).unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        let hash = short_sha256(&raw, 16);
+        StaticAsset { raw, gz, br: OnceLock::new(), hash, content_type, compressible }
+    }
+}
+
+struct StaticAssets {
+    html: StaticAsset,
+    sw: StaticAsset,
+    icon180: StaticAsset,
+    icon192: StaticAsset,
+    icon512: StaticAsset,
+    /// 12 hex of the built-in files: `?v=<version>` on an icon or the manifest makes it immutable.
+    version: String,
+}
+
+fn short_sha256(raw: &[u8], hex_len: usize) -> String {
+    use sha2::{Digest, Sha256};
+    let d = Sha256::digest(raw);
+    d.iter().map(|b| format!("{b:02x}")).collect::<String>()[..hex_len].to_string()
+}
+
+fn static_assets() -> &'static StaticAssets {
+    static ASSETS: OnceLock<StaticAssets> = OnceLock::new();
+    ASSETS.get_or_init(|| {
+        let mut all = Vec::new();
+        for part in [DASHBOARD_HTML.as_bytes(), SW_JS.as_bytes(), ICON_180_PNG, ICON_192_PNG, ICON_512_PNG] {
+            all.extend_from_slice(&(part.len() as u64).to_le_bytes());
+            all.extend_from_slice(part);
+        }
+        let version = short_sha256(&all, 12);
+        let html = DASHBOARD_HTML.replace(ASSET_VERSION_PLACEHOLDER, &version);
+        StaticAssets {
+            html: StaticAsset::new(html.into_bytes(), "text/html; charset=utf-8", true),
+            sw: StaticAsset::new(SW_JS.as_bytes().to_vec(), "application/javascript; charset=utf-8", true),
+            icon180: StaticAsset::new(ICON_180_PNG.to_vec(), "image/png", false),
+            icon192: StaticAsset::new(ICON_192_PNG.to_vec(), "image/png", false),
+            icon512: StaticAsset::new(ICON_512_PNG.to_vec(), "image/png", false),
+            version,
+        }
+    })
+}
+
+fn brotli11(raw: &[u8]) -> Vec<u8> {
+    let params = brotli::enc::BrotliEncoderParams { quality: 11, lgwin: 22, ..Default::default() };
+    let mut out = Vec::new();
+    match brotli::BrotliCompress(&mut &raw[..], &mut out, &params) {
+        Ok(_) if out.len() < raw.len() => out,
+        _ => Vec::new(),
+    }
+}
+
+/// Precompress the page and the service worker with brotli; called once in the background by `run_server`. Requests
+/// never wait for it: until it is done they get gzip-9.
+fn precompress_static_assets() {
+    let a = static_assets();
+    for asset in [&a.html, &a.sw] {
+        let _ = asset.br.get_or_init(|| brotli11(&asset.raw));
+    }
+}
+
+/// Built-in PWA files (contract §7): ETag + 304, `no-cache` for the page and service worker, a day (or a year with a
+/// matching `?v=`) for icons and the manifest, precompressed bodies.
+#[allow(clippy::too_many_arguments)]
 fn serve_static_asset(
     stream: &mut TcpStream,
     ws: &Workspace,
     path: &str,
+    query: Option<&str>,
     accept_gzip: bool,
+    accept_br: bool,
+    if_none_match: &str,
 ) -> Result<()> {
-    match path {
-        "/" | "/index.html" => write_response_maybe_gzip(
-            stream,
-            200,
-            "OK",
-            "text/html; charset=utf-8",
-            DASHBOARD_HTML.as_bytes(),
-            accept_gzip,
-        ),
+    let a = static_assets();
+    let versioned = parse_query_param(query, "v").is_some_and(|v| v == a.version);
+    let long_lived = if versioned { "public, max-age=31536000, immutable" } else { "public, max-age=86400" };
+    let manifest;
+    let (asset, cache_control): (&StaticAsset, &str) = match path {
+        "/" | "/index.html" => (&a.html, "no-cache"),
+        "/sw.js" => (&a.sw, "no-cache"),
+        "/icon-180.png" | "/apple-touch-icon.png" => (&a.icon180, long_lived),
+        "/icon-192.png" => (&a.icon192, long_lived),
+        "/icon-512.png" => (&a.icon512, long_lived),
         "/manifest.webmanifest" => {
-            let manifest = serde_json::json!({
+            let icon = |n: u32| format!("/icon-{n}.png?v={}", a.version);
+            let body = serde_json::json!({
                 "name": format!("PeerSwarm · {}", ws.config.project.name),
                 "short_name": "PeerSwarm",
                 "description": "Multi-vendor AI swarm Mission Control & Operator Inbox",
@@ -5091,35 +5647,30 @@ fn serve_static_asset(
                 "background_color": "#070b16",
                 "theme_color": "#070b16",
                 "icons": [
-                    { "src": "/icon-192.png", "sizes": "192x192", "type": "image/png", "purpose": "any maskable" },
-                    { "src": "/icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "any maskable" }
+                    { "src": icon(192), "sizes": "192x192", "type": "image/png", "purpose": "any maskable" },
+                    { "src": icon(512), "sizes": "512x512", "type": "image/png", "purpose": "any maskable" }
                 ]
             })
             .to_string();
-            write_response_maybe_gzip(
-                stream,
-                200,
-                "OK",
-                "application/manifest+json; charset=utf-8",
-                manifest.as_bytes(),
-                accept_gzip,
-            )
+            manifest = StaticAsset::new(body.into_bytes(), "application/manifest+json; charset=utf-8", true);
+            (&manifest, long_lived)
         }
-        "/sw.js" => write_response_maybe_gzip(
-            stream,
-            200,
-            "OK",
-            "application/javascript; charset=utf-8",
-            SW_JS.as_bytes(),
-            accept_gzip,
-        ),
-        "/icon-180.png" | "/apple-touch-icon.png" => {
-            write_response(stream, 200, "OK", "image/png", ICON_180_PNG)
-        }
-        "/icon-192.png" => write_response(stream, 200, "OK", "image/png", ICON_192_PNG),
-        "/icon-512.png" => write_response(stream, 200, "OK", "image/png", ICON_512_PNG),
-        _ => write_response(stream, 404, "Not Found", "text/plain", b"Not Found"),
+        _ => return write_response(stream, 404, "Not Found", "text/plain", b"Not Found"),
+    };
+    let etag = format!("W/\"{}\"", asset.hash);
+    let mut h = CacheHeaders { etag: Some(&etag), cache_control, encoding: None, vary_encoding: asset.compressible, cookie: None };
+    if etag_matches(if_none_match, &asset.hash) {
+        return write_cacheable(stream, 304, asset.content_type, b"", &h);
     }
+    if let Some(br) = asset.br.get().filter(|b| accept_br && !b.is_empty()) {
+        h.encoding = Some("br");
+        return write_cacheable(stream, 200, asset.content_type, br, &h);
+    }
+    if accept_gzip && !asset.gz.is_empty() {
+        h.encoding = Some("gzip");
+        return write_cacheable(stream, 200, asset.content_type, &asset.gz, &h);
+    }
+    write_cacheable(stream, 200, asset.content_type, &asset.raw, &h)
 }
 
 fn write_response_with_opt_cookie(
@@ -5807,6 +6358,41 @@ fn hostname_string() -> String {
 mod tests {
     use super::*;
     use std::io::Cursor;
+
+    #[test]
+    fn etags_encodings_and_history_cursors_parse_strictly() {
+        let h = "0123456789abcdef";
+        for header in ["W/\"0123456789abcdef\"", "\"0123456789abcdef\"", "\"x\", W/\"0123456789abcdef\"", "*"] {
+            assert!(etag_matches(header, h), "{header}");
+        }
+        for header in ["", "W/\"0123456789abcdee\"", "\"0123456789abcdef0\""] {
+            assert!(!etag_matches(header, h), "{header}");
+        }
+        assert!(!etag_matches("*", ""), "an empty hash never matches");
+        assert!(accepts_coding("gzip, deflate, br", "br") && accepts_coding("gzip, deflate, br", "gzip"));
+        assert!(!accepts_coding("gzip;q=0, br", "gzip") && accepts_coding("gzip;q=0.5", "gzip"));
+        assert!(!accepts_coding("x-gzip", "gzip") && !accepts_coding("brotli", "br"));
+        let c = history_cursor("2026-12-01T10:00:00Z", 412);
+        assert_eq!(parse_history_cursor(&c), Some(("2026-12-01T10:00:00Z".to_string(), 412)));
+        assert_eq!(parse_history_cursor("2026-12-01T10:00:00Z"), None);
+        assert_eq!(parse_history_cursor("a~b"), None);
+    }
+
+    #[test]
+    fn static_assets_are_prepared_once_with_the_version_in_the_page() {
+        let a = static_assets();
+        assert_eq!(a.version.len(), 12);
+        assert!(!String::from_utf8_lossy(&a.html.raw).contains(ASSET_VERSION_PLACEHOLDER));
+        assert!(!a.html.gz.is_empty() && a.html.gz.len() * 2 < a.html.raw.len(), "gzip-9 of the page");
+        assert!(a.icon192.gz.is_empty(), "PNGs are not recompressed");
+        assert_eq!(a.html.hash.len(), 16);
+        assert_ne!(a.html.hash, a.sw.hash);
+        let br = brotli11(&a.sw.raw);
+        assert!(!br.is_empty() && br.len() < a.sw.raw.len());
+        let mut back = Vec::new();
+        brotli::BrotliDecompress(&mut &br[..], &mut back).unwrap();
+        assert_eq!(back, a.sw.raw);
+    }
 
     /// Summaries use a loopback provider here. With `--no-summarizer`, neither background thread starts.
     #[test]

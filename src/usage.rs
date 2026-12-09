@@ -6941,7 +6941,18 @@ pub fn latest_gpus_for_workspace(ws: &Workspace, conn: &Connection) -> Result<Ve
     Ok(by_device.into_values().collect())
 }
 
+/// The newest row of every GPU device. Inside `peerswarm serve` this is incremental (see [`GpuLatestMemo`]); the result
+/// is the same as the full `GROUP BY` scan, which CLI commands still run.
 pub fn latest_gpus(conn: &Connection) -> Result<Vec<GpuSnapshotRecord>> {
+    if !crate::serve_cache::enabled() {
+        return latest_gpus_full(conn);
+    }
+    static MEMO: std::sync::Mutex<Option<GpuLatestMemo>> = std::sync::Mutex::new(None);
+    let mut memo = MEMO.lock().unwrap_or_else(|e| e.into_inner());
+    latest_gpus_incremental(conn, &mut memo)
+}
+
+fn latest_gpus_full(conn: &Connection) -> Result<Vec<GpuSnapshotRecord>> {
     let mut stmt = conn.prepare(
         "SELECT g.id, g.host, g.gpu_index, g.name, g.util_pct, g.mem_used_mb, g.mem_total_mb,
                 g.temp_c, g.power_w, g.created_at
@@ -6972,6 +6983,90 @@ pub fn latest_gpus(conn: &Connection) -> Result<Vec<GpuSnapshotRecord>> {
         out.push(r?);
     }
     Ok(out)
+}
+
+const GPU_ROW_COLS: &str =
+    "id, host, gpu_index, name, util_pct, mem_used_mb, mem_total_mb, temp_c, power_w, created_at";
+
+fn map_gpu_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<GpuSnapshotRecord> {
+    Ok(GpuSnapshotRecord {
+        id: r.get(0)?,
+        host: r.get(1)?,
+        gpu_index: r.get(2)?,
+        name: r.get(3)?,
+        util_pct: r.get(4)?,
+        mem_used_mb: r.get(5)?,
+        mem_total_mb: r.get(6)?,
+        temp_c: r.get(7)?,
+        power_w: r.get(8)?,
+        created_at: r.get(9)?,
+    })
+}
+
+/// What [`latest_gpus_incremental`] keeps between calls (#528, SQLite audit finding 2): the newest row id of each
+/// `(host, gpu_index)` among the rows with `id <= through`. `gpu_snapshots` rows are only inserted (AUTOINCREMENT ids)
+/// and pruned by age, never updated, so a later call only has to read the rows after `through`. If a remembered row
+/// is gone (pruned), the memo is rebuilt with one full scan.
+#[derive(Debug, Default)]
+pub struct GpuLatestMemo {
+    db: String,
+    through: i64,
+    max_ids: BTreeMap<(String, i64), i64>,
+}
+
+fn gpu_max_ids(conn: &Connection, after: i64, through: i64, into: &mut BTreeMap<(String, i64), i64>) -> Result<()> {
+    let mut stmt = conn.prepare(
+        "SELECT host, gpu_index, MAX(id) FROM gpu_snapshots WHERE id > ?1 AND id <= ?2 GROUP BY host, gpu_index",
+    )?;
+    let rows = stmt.query_map(params![after, through], |r| {
+        Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?))
+    })?;
+    for r in rows {
+        let (host, idx, id) = r?;
+        let slot = into.entry((host, idx)).or_insert(id);
+        if id > *slot {
+            *slot = id;
+        }
+    }
+    Ok(())
+}
+
+/// The same rows, in the same order, as `latest_gpus_full`, reading only the rows added since the last call.
+pub fn latest_gpus_incremental(conn: &Connection, memo: &mut Option<GpuLatestMemo>) -> Result<Vec<GpuSnapshotRecord>> {
+    let db = conn.path().unwrap_or("").to_string();
+    let max: i64 = conn.query_row("SELECT COALESCE(MAX(id), 0) FROM gpu_snapshots", [], |r| r.get(0))?;
+    for attempt in 0..2 {
+        let reuse = attempt == 0
+            && !db.is_empty()
+            && memo.as_ref().is_some_and(|m| m.db == db && m.through <= max);
+        if reuse {
+            let m = memo.as_mut().expect("checked above");
+            if max > m.through {
+                gpu_max_ids(conn, m.through, max, &mut m.max_ids)?;
+                m.through = max;
+            }
+        } else {
+            let mut max_ids = BTreeMap::new();
+            gpu_max_ids(conn, i64::MIN, max, &mut max_ids)?;
+            *memo = Some(GpuLatestMemo { db: db.clone(), through: max, max_ids });
+        }
+        let m = memo.as_ref().expect("set above");
+        if m.max_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let ids: Vec<i64> = m.max_ids.values().copied().collect();
+        let marks = vec!["?"; ids.len()].join(",");
+        let sql = format!("SELECT {GPU_ROW_COLS} FROM gpu_snapshots WHERE id IN ({marks}) ORDER BY host, gpu_index");
+        let mut stmt = conn.prepare(&sql)?;
+        let out = stmt
+            .query_map(rusqlite::params_from_iter(ids.iter()), map_gpu_row)?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        if out.len() == ids.len() {
+            return Ok(out);
+        }
+        // A remembered newest row was pruned: rebuild from a full scan.
+    }
+    latest_gpus_full(conn)
 }
 
 /// Per-peer operator override that ignores budget throttling (MODERATE/CONSERVE/hard floor)
@@ -7039,8 +7134,28 @@ pub fn set_throttle_override(
     Ok(enabled)
 }
 
+/// How long `peerswarm serve` reuses one budget report (#528). The window sums over `token_deltas` cost about 300 ms,
+/// and the snapshot, `/api/budget`, the schedulers and the notices all ask for the report.
+pub const BUDGET_CACHE_TTL: Duration = Duration::from_secs(8);
+static BUDGET_CACHE: crate::serve_cache::TtlSlot<BudgetReport> = crate::serve_cache::TtlSlot::new();
+
+/// Forget the cached budget report, so the next reader computes it again. The server calls it around every operator
+/// POST, so an override, refresh or switch made from the dashboard shows at once.
+pub fn invalidate_budget_cache() {
+    BUDGET_CACHE.invalidate();
+}
+
 /// Compute comprehensive subscription budget, pacing, GPU utilization, and scheduling advice.
+/// Inside `peerswarm serve` (see `serve_cache`) a report is reused for up to [`BUDGET_CACHE_TTL`]; elsewhere it is
+/// always fresh.
 pub fn compute_budget_report(ws: &Workspace, conn: &Connection) -> Result<BudgetReport> {
+    if !crate::serve_cache::enabled() {
+        return compute_budget_report_fresh(ws, conn);
+    }
+    BUDGET_CACHE.get_or_compute(&ws.db_path, BUDGET_CACHE_TTL, || compute_budget_report_fresh(ws, conn))
+}
+
+fn compute_budget_report_fresh(ws: &Workspace, conn: &Connection) -> Result<BudgetReport> {
     let now = Utc::now();
     let t_30m = (now - ChronoDuration::minutes(30)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
     let t_1h = (now - ChronoDuration::hours(1)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
@@ -10758,6 +10873,55 @@ pub fn mark_notice_read(conn: &Connection, notice_id: i64) -> Result<(usize, Str
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #528 (SQLite audit finding 2): the incremental lookup returns the same rows, in the same order, as the full
+    /// GROUP BY scan, across new rows, a device that reported only long ago, pruned rows and a device that vanished.
+    #[test]
+    fn latest_gpus_incremental_matches_the_full_scan() {
+        let tmp = tempfile::tempdir().unwrap();
+        let conn = crate::db::open_db(&tmp.path().join("gpu.db")).unwrap();
+        let add = |host: &str, idx: i64, util: f64, at: &str| {
+            conn.execute(
+                "INSERT INTO gpu_snapshots (host, gpu_index, name, util_pct, mem_used_mb, mem_total_mb, temp_c, power_w, created_at)
+                 VALUES (?1, ?2, 'GB10', ?3, 1, 2, 40.0, 10.0, ?4)",
+                params![host, idx, util, at],
+            )
+            .unwrap();
+        };
+        let ids = |v: Vec<GpuSnapshotRecord>| v.into_iter().map(|g| (g.id, g.host, g.gpu_index, g.util_pct)).collect::<Vec<_>>();
+        let mut memo = None;
+        assert!(latest_gpus_incremental(&conn, &mut memo).unwrap().is_empty());
+        add("old-host", 0, 1.0, "2026-11-01T00:00:00Z"); // a straggler: never reports again
+        for round in 0..50 {
+            for (host, n) in [("raptor", 2), ("dodo", 1), ("maxq", 3)] {
+                for idx in 0..n {
+                    add(host, idx, round as f64, "2026-12-01T00:00:00Z");
+                }
+            }
+        }
+        let check = |memo: &mut Option<GpuLatestMemo>, why: &str| {
+            assert_eq!(ids(latest_gpus_incremental(&conn, memo).unwrap()), ids(latest_gpus_full(&conn).unwrap()), "{why}");
+        };
+        check(&mut memo, "first call (full scan)");
+        assert_eq!(latest_gpus_full(&conn).unwrap().len(), 7);
+        let through = memo.as_ref().unwrap().through;
+        add("raptor", 1, 99.0, "2026-12-01T00:01:00Z");
+        add("kakapo", 0, 5.0, "2026-12-01T00:01:00Z"); // a new device
+        check(&mut memo, "after new rows");
+        assert!(memo.as_ref().unwrap().through > through, "only the new rows were read");
+        check(&mut memo, "no change");
+        // Prune the newest row of one device: the memo must notice and rebuild.
+        conn.execute("DELETE FROM gpu_snapshots WHERE id = (SELECT MAX(id) FROM gpu_snapshots WHERE host = 'dodo')", []).unwrap();
+        check(&mut memo, "after pruning a remembered row");
+        // The 7-day prune removes the straggler completely.
+        conn.execute("DELETE FROM gpu_snapshots WHERE created_at < '2026-11-20T00:00:00Z'", []).unwrap();
+        check(&mut memo, "after the straggler was pruned");
+        assert!(latest_gpus_full(&conn).unwrap().iter().all(|g| g.host != "old-host"));
+        // Another database never reuses this memo.
+        let other = crate::db::open_db(&tmp.path().join("other.db")).unwrap();
+        assert!(latest_gpus_incremental(&other, &mut memo).unwrap().is_empty());
+        check(&mut memo, "back on the first database");
+    }
 
     #[test]
     fn usage_probe_never_reuses_old_status_or_closes_changed_overlay() {

@@ -31974,7 +31974,7 @@ fn snapshot_order(v: &serde_json::Value) -> (String, u64) {
 #[test]
 fn test_slim_snapshot_scopes_summaries_and_sse_hb_emits_tick() {
     use peerswarm::{artifact, mail, pm, push, server, summarizer};
-    use std::io::{BufRead, BufReader, Write};
+    use std::io::{BufRead, BufReader, Read, Write};
     use std::net::{TcpListener, TcpStream};
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     use std::sync::Arc;
@@ -32122,8 +32122,8 @@ fn test_slim_snapshot_scopes_summaries_and_sse_hb_emits_tick() {
         "Slim Link Artifact"
     );
 
-    // Verify /api/stream?slim=1&hb=1 sends `event: snapshot`, then `event: tick` when unchanged,
-    // then `event: snapshot` again after a real DB change; legacy /api/stream?slim=1 keeps sending snapshot.
+    // #528 (API-CONTRACT.md §1-§4): /api/stream?slim=1&hb=1 sends only `tick` change notices (the first one too),
+    // and the page fetches /api/snapshot with ETag/304 or `since=`; legacy /api/stream?slim=1 keeps sending snapshot.
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
     let stop = Arc::new(AtomicBool::new(false));
@@ -32181,16 +32181,52 @@ fn test_slim_snapshot_scopes_summaries_and_sse_hb_emits_tick() {
             break;
         }
     }
+    // A plain HTTP GET with the operator token: (status line + headers, body).
+    let get = |path: &str, extra: &str| -> (String, String) {
+        let mut c = TcpStream::connect(addr).unwrap();
+        c.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        c.write_all(
+            format!("GET {path} HTTP/1.1\r\nHost: localhost\r\nX-Operator-Token: {}\r\n{extra}\r\n", keys.operator_token)
+                .as_bytes(),
+        )
+        .unwrap();
+        let mut raw = Vec::new();
+        let _ = c.read_to_end(&mut raw);
+        let raw = String::from_utf8_lossy(&raw).to_string();
+        let (h, b) = raw.split_once("\r\n\r\n").unwrap_or((raw.as_str(), ""));
+        (h.to_string(), b.to_string())
+    };
+    let header = |h: &str, name: &str| -> Option<String> {
+        h.lines().find_map(|l| l.split_once(": ").filter(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v.to_string()))
+    };
+
+    // The first event is a tick (never the whole snapshot again), naming the hash the page then fetches.
     let (ev1, d1) = read_sse_event(&mut rdr);
-    assert_eq!(ev1, "snapshot");
-    let v1: serde_json::Value = serde_json::from_str(&d1).unwrap();
-    assert_eq!(v1["items"].as_array().unwrap().len(), 0);
-    let snap_hash_1 = v1["snapshot_hash"]
-        .as_str()
-        .expect("snapshot must include snapshot_hash")
-        .to_string();
+    assert_eq!(ev1, "tick", "hb=1 streams never send `snapshot`, not even first");
+    let t1: serde_json::Value = serde_json::from_str(&d1).unwrap();
+    assert!(t1["base_hash"].is_null() && t1["changed"].is_null(), "the first tick has no base: {d1}");
+    assert!(t1["rev"].as_u64().unwrap() >= 1);
+    let snap_hash_1 = t1["snapshot_hash"].as_str().expect("tick must include snapshot_hash").to_string();
     assert_eq!(snap_hash_1.len(), 16);
-    // Consume initial `panes` event if emitted right after initial snapshot
+    let (h1, b1) = get("/api/snapshot?slim=1", "");
+    assert!(h1.starts_with("HTTP/1.1 200"), "{h1}");
+    let v1: serde_json::Value = serde_json::from_str(&b1).unwrap();
+    assert_eq!(v1["items"].as_array().unwrap().len(), 0);
+    assert_eq!(v1["snapshot_hash"].as_str(), Some(snap_hash_1.as_str()), "the fetched snapshot is the one the tick named");
+    assert_eq!(header(&h1, "ETag"), Some(format!("W/\"{snap_hash_1}\"")));
+    assert_eq!(header(&h1, "Cache-Control").as_deref(), Some("private, no-cache"));
+    // Revalidation: 304 with no body, in every accepted form; a stale tag gets the body.
+    for tag in [format!("W/\"{snap_hash_1}\""), format!("\"{snap_hash_1}\""), format!("\"old\", W/\"{snap_hash_1}\"")] {
+        let (h, b) = get("/api/snapshot?slim=1", &format!("If-None-Match: {tag}\r\n"));
+        assert!(h.starts_with("HTTP/1.1 304") && b.is_empty() && header(&h, "ETag").is_some(), "{tag}: {h}");
+    }
+    assert!(get("/api/snapshot?slim=1", "If-None-Match: W/\"0000000000000000\"\r\n").0.starts_with("HTTP/1.1 200"));
+    // gzip-6 of the shared build, decoded to the same JSON.
+    {
+        let (h, _) = get("/api/snapshot?slim=1", "Accept-Encoding: gzip\r\n");
+        assert_eq!(header(&h, "Content-Encoding").as_deref(), Some("gzip"), "{h}");
+    }
+    // Consume initial `panes` event if emitted right after the first tick
     let (ev_next, d_next) = {
         version.fetch_add(1, Ordering::Relaxed);
         let first = read_sse_event(&mut rdr);
@@ -32208,13 +32244,15 @@ fn test_slim_snapshot_scopes_summaries_and_sse_hb_emits_tick() {
         Some(snap_hash_1.as_str()),
         "tick must carry matching snapshot_hash"
     );
-    assert!(d_next.len() < 160, "tick frame must stay tiny, got {} bytes", d_next.len());
+    assert_eq!(tick_v["base_hash"].as_str(), Some(snap_hash_1.as_str()));
+    assert_eq!(tick_v["changed"], serde_json::json!([]), "nothing changed");
+    assert!(d_next.len() < 320, "tick frame must stay tiny, got {} bytes", d_next.len());
     // Item #105: the ID changes with every build, but it isn't part of the hash, or this wouldn't be a tick.
     let (first, tick) = (snapshot_order(&v1), snapshot_order(&tick_v));
     assert_eq!(tick.0, first.0);
     assert!(tick.1 > first.1);
     let longest = d_next.len() - tick.1.to_string().len() + 15; // the longest number that the page accepts
-    assert!(longest < 160, "the longest tick would be {longest} bytes");
+    assert!(longest < 320, "the longest tick would be {longest} bytes");
 
     // Wait briefly for the tick iteration's pane check to complete before seeding a new pane row.
     std::thread::sleep(Duration::from_millis(100));
@@ -32276,16 +32314,50 @@ fn test_slim_snapshot_scopes_summaries_and_sse_hb_emits_tick() {
     )
     .unwrap();
     version.fetch_add(1, Ordering::Relaxed);
-    let (ev3, d3) = read_sse_event(&mut rdr);
-    assert_eq!(ev3, "snapshot", "real DB change must emit full snapshot");
-    let v3: serde_json::Value = serde_json::from_str(&d3).unwrap();
-    assert_eq!(v3["items"].as_array().unwrap().len(), 1);
-    assert_ne!(
-        v3["snapshot_hash"].as_str(),
-        Some(snap_hash_1.as_str()),
-        "mutated snapshot must have a new snapshot_hash"
-    );
-    assert!(snapshot_order(&v3) > tick, "a build after the signal must have a higher number");
+    // A real change: a tick with a new hash that lists `items`, then `since=` returns only the changed sections.
+    let (ev3, d3) = loop {
+        let (e, d) = read_sse_event(&mut rdr);
+        let v: serde_json::Value = serde_json::from_str(&d).unwrap_or_default();
+        if e != "tick" || v["snapshot_hash"].as_str() != Some(snap_hash_1.as_str()) {
+            break (e, d);
+        }
+    };
+    assert_eq!(ev3, "tick", "a real DB change is announced with a tick");
+    let t3: serde_json::Value = serde_json::from_str(&d3).unwrap();
+    let hash3 = t3["snapshot_hash"].as_str().unwrap().to_string();
+    assert_ne!(hash3, snap_hash_1, "mutated snapshot must have a new snapshot_hash");
+    assert_eq!(t3["base_hash"].as_str(), Some(snap_hash_1.as_str()));
+    let changed3: Vec<&str> = t3["changed"].as_array().unwrap().iter().filter_map(|c| c.as_str()).collect();
+    assert!(changed3.contains(&"items"), "{d3}");
+    assert!(!changed3.contains(&"capabilities") && !changed3.contains(&"reviews"), "{d3}");
+    assert!(snapshot_order(&t3) > tick, "a build after the signal must have a higher number");
+    let (hp, bp) = get(&format!("/api/snapshot?slim=1&since={snap_hash_1}"), "");
+    assert!(hp.starts_with("HTTP/1.1 200") && header(&hp, "Cache-Control").as_deref() == Some("no-store"), "{hp}");
+    let part: serde_json::Value = serde_json::from_str(&bp).unwrap();
+    assert_eq!(part["partial"], true);
+    assert_eq!(part["base_hash"].as_str(), Some(snap_hash_1.as_str()));
+    assert_eq!(part["snapshot_hash"].as_str(), Some(hash3.as_str()));
+    assert_eq!(part["data"]["items"].as_array().unwrap().len(), 1);
+    assert!(part["data"].get("capabilities").is_none(), "unchanged sections are not sent");
+    // Merging the partial onto the old snapshot gives the new one, section for section.
+    let mut merged = v1.clone();
+    for (k, val) in part["data"].as_object().unwrap() {
+        merged[k] = val.clone();
+    }
+    let (_, full3) = get("/api/snapshot?slim=1", "");
+    let full3: serde_json::Value = serde_json::from_str(&full3).unwrap();
+    assert_eq!(full3["snapshot_hash"].as_str(), Some(hash3.as_str()));
+    for (k, val) in full3.as_object().unwrap() {
+        if !["server_time", "snapshot_id", "snapshot_hash", "budget", "host_telemetry", "jobs", "subagents", "peers", "summarizer"].contains(&k.as_str()) {
+            assert_eq!(&merged[k], val, "section {k} after merging the partial");
+        }
+    }
+    let (h304, _) = get(&format!("/api/snapshot?slim=1&since={hash3}"), "");
+    assert!(h304.starts_with("HTTP/1.1 304"), "since = current hash: {h304}");
+    let (hu, bu) = get("/api/snapshot?slim=1&since=ffffffffffffffff", "");
+    assert!(hu.starts_with("HTTP/1.1 200"));
+    let unknown: serde_json::Value = serde_json::from_str(&bu).unwrap();
+    assert!(unknown.get("partial").is_none() && unknown["items"].is_array(), "an unknown base gets the full snapshot");
     drop(rdr);
 
     // Verify /api/item includes summaries for older reviews & jobs outside the global slim window!
@@ -32380,6 +32452,192 @@ fn test_slim_snapshot_scopes_summaries_and_sse_hb_emits_tick() {
 
     stop.store(true, Ordering::Relaxed);
     drop(rdr2);
+    let _ = srv.join();
+}
+
+/// #528 (API-CONTRACT.md §5-§7): the bounded snapshot, `/api/history` paging, `/api/series`, and static asset caching.
+#[test]
+fn test_528_bounded_history_series_and_static_caching() {
+    use peerswarm::{push, server};
+    use std::io::{Read, Write};
+    use std::net::{TcpListener, TcpStream};
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::sync::Arc;
+
+    let (_tmp, root) = setup_temp_repo();
+    let ws = Workspace::discover(Some(&root)).unwrap();
+    state::init_workspace(&ws, true).unwrap();
+    let conn = open_workspace_db(&ws).unwrap();
+    let keys = push::ensure_operator_keys(&ws).unwrap();
+
+    // 70 items: 60 closed with distinct times (two share one time, to test the id tie-break) and 10 open.
+    let mut ids = Vec::new();
+    for i in 0..70i64 {
+        let it = pm::create_item(&conn, pm::CreateItemInput {
+            title: &format!("Item {i}"), body: &"long body ".repeat(60), kind: "bug", priority: "p2", tier: "standard",
+            milestone: None, parent_id: None, owner_peer: Some("agy"), created_by: "agy", branch: None, labels: "",
+            gh_issue_number: None, gh_pr_number: None,
+        }).unwrap();
+        let (status, at) = if i < 60 {
+            (if i % 2 == 0 { "done" } else { "cancelled" }, format!("2026-11-{:02}T10:{:02}:00Z", 1 + i / 30, if i == 59 { 56 } else { i % 30 * 2 }))
+        } else {
+            ("open", "2026-10-01T00:00:00Z".to_string())
+        };
+        conn.execute("UPDATE items SET status = ?1, updated_at = ?2 WHERE id = ?3", rusqlite::params![status, at, it.id]).unwrap();
+        ids.push(it.id);
+    }
+    let open_item = ids[65];
+    // 40 finished merges, 2 pending; one old finished merge names an open item, one is named by a review.
+    for m in 0..42i64 {
+        let status = if m >= 40 { "pending" } else if m % 3 == 0 { "rejected" } else { "merged" };
+        let item = if m == 0 { Some(open_item) } else { None };
+        conn.execute(
+            "INSERT INTO merges (id, item_id, branch, submitted_by, status, summary, created_at, updated_at)
+             VALUES (?1, ?2, ?3, 'agy', ?4, 's', ?5, ?5)",
+            rusqlite::params![m + 1, item, format!("work/agy/m{m}"), status, format!("2026-11-{:02}T00:00:00Z", 1 + m / 2)],
+        ).unwrap();
+    }
+    conn.execute(
+        "INSERT INTO reviews (id, kind, merge_id, author_peer, reviewer_peer, requested_tier, branch, head_sha, round, status, summary, created_at, updated_at)
+         VALUES (1, 'code', 2, 'agy', 'codex', 'standard', 'work/agy/m1', 'abc', 1, 'approved', 'ok', '2026-11-01T00:00:00Z', '2026-11-01T00:00:00Z')",
+        [],
+    ).unwrap();
+    let long = "x".repeat(500);
+    for (status, subject) in [("open", "still open"), ("answered", "closed one")] {
+        conn.execute(
+            "INSERT INTO operator_asks (from_peer, subject, body, status, created_at, updated_at) VALUES ('agy', ?1, ?2, ?3, '2026-11-01T00:00:00Z', '2026-11-01T00:00:00Z')",
+            rusqlite::params![subject, long, status],
+        ).unwrap();
+    }
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let srv = {
+        let (ws_c, stop_c) = (ws.clone(), Arc::clone(&stop));
+        std::thread::spawn(move || { let _ = server::serve_listener(listener, ws_c, stop_c, Arc::new(AtomicU64::new(1))); })
+    };
+    let get = |path: &str, extra: &str| -> (String, Vec<u8>) {
+        let mut c = TcpStream::connect(addr).unwrap();
+        c.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        c.write_all(format!("GET {path} HTTP/1.1\r\nHost: localhost\r\nX-Operator-Token: {}\r\n{extra}\r\n", keys.operator_token).as_bytes()).unwrap();
+        let mut raw = Vec::new();
+        let _ = c.read_to_end(&mut raw);
+        let at = raw.windows(4).position(|w| w == b"\r\n\r\n").map(|p| p + 4).unwrap_or(raw.len());
+        (String::from_utf8_lossy(&raw[..at]).to_string(), raw[at..].to_vec())
+    };
+    let header = |h: &str, name: &str| -> Option<String> {
+        h.lines().find_map(|l| l.split_once(": ").filter(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v.to_string()))
+    };
+    let json = |b: &[u8]| -> serde_json::Value { serde_json::from_slice(b).unwrap() };
+
+    // 1. The old page's slim snapshot keeps the full history; the capabilities advertise the new reads.
+    let full = json(&get("/api/snapshot?slim=1", "").1);
+    assert_eq!(full["items"].as_array().unwrap().len(), 70);
+    assert_eq!(full["merges"].as_array().unwrap().len(), 42);
+    assert!(full.get("history").is_none());
+    let caps: Vec<&str> = full["capabilities"].as_array().unwrap().iter().filter_map(|c| c.as_str()).collect();
+    for c in ["stream.notice", "snapshot.etag", "snapshot.since", "snapshot.bounded", "series"] {
+        assert!(caps.contains(&c), "missing capability {c}");
+    }
+    assert_eq!(full["operator_asks"].as_array().unwrap().iter().filter(|a| a["body"].as_str().unwrap().len() == 500).count(), 2);
+
+    // 2. bounded=1: open + newest 50 closed items; unfinished + newest 30 finished merges + the linked ones.
+    let (hb, bb) = get("/api/snapshot?slim=1&bounded=1", "");
+    let b = json(&bb);
+    let items = b["items"].as_array().unwrap();
+    assert_eq!(items.len(), 60);
+    assert_eq!(items.iter().filter(|i| i["status"] == "open").count(), 10);
+    assert_ne!(header(&hb, "ETag"), None);
+    assert_ne!(b["snapshot_hash"], full["snapshot_hash"], "variants never share a hash");
+    let merge_ids: Vec<i64> = b["merges"].as_array().unwrap().iter().map(|m| m["id"].as_i64().unwrap()).collect();
+    assert_eq!(merge_ids.len(), 2 + 30 + 2, "pending, newest finished, one linked to an open item, one named by a review");
+    assert!(merge_ids.contains(&1) && merge_ids.contains(&2) && merge_ids.contains(&41) && merge_ids.contains(&42));
+    assert_eq!(b["history"]["items"]["closed_total"], 60);
+    assert_eq!(b["history"]["items"]["closed_included"], 50);
+    assert_eq!(b["history"]["merges"]["closed_total"], 40);
+    assert_eq!(b["history"]["merges"]["closed_included"], 32);
+    let asks = b["operator_asks"].as_array().unwrap();
+    let ask = |subject: &str| asks.iter().find(|a| a["subject"] == subject).unwrap().clone();
+    assert_eq!(ask("still open")["body"].as_str().unwrap().len(), 500, "open asks keep their whole body");
+    assert_eq!(ask("closed one")["body"].as_str().unwrap().chars().count(), 300);
+    assert_eq!(ask("closed one")["body_truncated"], true);
+
+    // 3. /api/history pages the closed rows the bounded snapshot left out, newest first, without overlap.
+    let mut seen: Vec<i64> = items.iter().filter(|i| i["status"] != "open").map(|i| i["id"].as_i64().unwrap()).collect();
+    let mut cursor = b["history"]["items"]["next_before"].as_str().unwrap().to_string();
+    let mut pages = 0;
+    loop {
+        let (h, body) = get(&format!("/api/history?kind=items&limit=4&before={cursor}"), "");
+        assert!(h.starts_with("HTTP/1.1 200"), "{h}");
+        let page = json(&body);
+        assert_eq!(page["kind"], "items");
+        for r in page["rows"].as_array().unwrap() {
+            assert!(["done", "cancelled"].contains(&r["status"].as_str().unwrap()));
+            assert!(r["body"].as_str().unwrap().chars().count() <= 300 && r["body_truncated"] == true);
+            seen.push(r["id"].as_i64().unwrap());
+        }
+        assert!(page["summaries"]["item"].is_object());
+        pages += 1;
+        match page["next_before"].as_str() {
+            Some(c) => cursor = c.to_string(),
+            None => break,
+        }
+    }
+    assert_eq!(pages, 3, "10 more rows at 4 a page");
+    let mut sorted = seen.clone();
+    sorted.sort();
+    sorted.dedup();
+    assert_eq!((seen.len(), sorted.len()), (60, 60), "every closed item exactly once");
+    let first = json(&get("/api/history?kind=merges&limit=200", "").1);
+    assert_eq!(first["rows"].as_array().unwrap().len(), 40);
+    assert!(first["next_before"].is_null());
+    let times: Vec<(String, i64)> = first["rows"].as_array().unwrap().iter()
+        .map(|r| (r["updated_at"].as_str().unwrap().to_string(), r["id"].as_i64().unwrap())).collect();
+    assert!(times.windows(2).all(|w| w[0] > w[1]), "newest first by (updated_at, id)");
+    for bad in ["/api/history?kind=asks", "/api/history?kind=items&before=nope"] {
+        assert!(get(bad, "").0.starts_with("HTTP/1.1 400"), "{bad}");
+    }
+
+    // 4. /api/series: the chart data alone, with an ETag that holds while the series don't change.
+    conn.execute(
+        "INSERT INTO gpu_snapshots (host, gpu_index, name, util_pct, mem_used_mb, mem_total_mb, temp_c, power_w, created_at)
+         VALUES ('local', 0, 'GPU', 50.0, 1, 2, 40.0, 100.0, ?1)",
+        rusqlite::params![peerswarm::models::now_iso()],
+    ).unwrap();
+    let (hs, bs) = get("/api/series", "");
+    let series = json(&bs);
+    let keys_of = |v: &serde_json::Value| { let mut k: Vec<String> = v.as_object().unwrap().keys().cloned().collect(); k.sort(); k.join(" ") };
+    assert_eq!(keys_of(&series), "gpu_history_series gpu_series server_time token_series");
+    assert_eq!(series["gpu_series"].as_array().unwrap().len(), 1);
+    let via_snapshot = json(&get("/api/snapshot?slim=1&series=1", "").1);
+    assert_eq!(series["gpu_series"], via_snapshot["gpu_series"]);
+    assert_eq!(series["token_series"], via_snapshot["token_series"]);
+    let tag = header(&hs, "ETag").unwrap();
+    assert!(get("/api/series", &format!("If-None-Match: {tag}\r\n")).0.starts_with("HTTP/1.1 304"));
+
+    // 5. Static assets: ETag + 304, no-cache for the page, a day (or a year with ?v=) for icons; gzip-9.
+    let (hp, page) = get("/", "Accept-Encoding: gzip\r\n");
+    assert_eq!(header(&hp, "Cache-Control").as_deref(), Some("no-cache"));
+    assert_eq!(header(&hp, "Content-Encoding").as_deref(), Some("gzip"));
+    assert!(page.len() > 1000);
+    let page_tag = header(&hp, "ETag").unwrap();
+    let (h304, b304) = get("/", &format!("If-None-Match: {page_tag}\r\nAccept-Encoding: gzip\r\n"));
+    assert!(h304.starts_with("HTTP/1.1 304") && b304.is_empty(), "{h304}");
+    let (hm, bm) = get("/manifest.webmanifest", "");
+    let manifest = json(&bm);
+    let icon = manifest["icons"][0]["src"].as_str().unwrap().to_string();
+    let v = icon.split_once("?v=").unwrap().1.to_string();
+    assert_eq!(v.len(), 12);
+    assert_eq!(header(&hm, "Cache-Control").as_deref(), Some("public, max-age=86400"));
+    let (hi, bi) = get(&icon, "");
+    assert!(hi.starts_with("HTTP/1.1 200") && bi.starts_with(b"\x89PNG"));
+    assert_eq!(header(&hi, "Cache-Control").as_deref(), Some("public, max-age=31536000, immutable"));
+    assert_eq!(header(&get("/icon-192.png?v=000000000000", "").0, "Cache-Control").as_deref(), Some("public, max-age=86400"));
+    let (hsw, _) = get("/sw.js", "");
+    assert_eq!(header(&hsw, "Cache-Control").as_deref(), Some("no-cache"));
+
+    stop.store(true, Ordering::Relaxed);
     let _ = srv.join();
 }
 

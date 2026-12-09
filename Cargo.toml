@@ -13,6 +13,7 @@ path = "src/main.rs"
 aes-gcm = "0.10"
 anyhow = "1"
 base64 = "0.22"
+brotli = { version = "8", default-features = false, features = ["std"] }
 chrono = { version = "0.4", features = ["serde", "clock"] }
 clap = { version = "4", features = ["derive", "wrap_help"] }
 flate2 = "1"
