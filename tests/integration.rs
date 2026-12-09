@@ -2307,7 +2307,8 @@ fn test_remote_durable_lease_wait_override_never_dispatches_on_expiry() {
 
 #[test]
 fn test_resource_wait_defaults_unchanged() {
-    use peerswarm::cli::{Commands, ResourceCmd};
+    use clap::Parser;
+    use peerswarm::cli::{Cli, Commands, ResourceCmd};
     let exec = Cli::try_parse_from(["peerswarm", "resource", "exec", "--locks", "build", "--", "true"]).unwrap();
     match exec.command {
         Commands::Resource { cmd: ResourceCmd::Exec(args) } => assert_eq!(args.wait, 7200),
