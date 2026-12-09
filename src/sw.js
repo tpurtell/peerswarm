@@ -43,8 +43,15 @@ async function tellClients(msg) {
 // slow answer from before a deploy cannot replace the newer page; and it is compared with what is stored at that
 // moment, not with what was stored when the navigation began. Storing is best effort: a full disk never turns a
 // good network answer into an error.
-let SHELL_SEQ = 0, SHELL_STORED = 0;
-async function storeShell(cache, seq, res) {
+// Writes go one after another through a single chain: the "is a later one stored?" check, the comparison and the
+// write of one navigation all finish before the next navigation's begin, so two writes can never complete out of order.
+let SHELL_SEQ = 0, SHELL_STORED = 0, SHELL_WRITES = Promise.resolve();
+function storeShell(cache, seq, res) {
+  const run = SHELL_WRITES.then(() => storeShellNow(cache, seq, res));
+  SHELL_WRITES = run.catch(() => {});
+  return run;
+}
+async function storeShellNow(cache, seq, res) {
   try {
     if (seq < SHELL_STORED) return;
     const stored = await cache.match('/');
@@ -68,15 +75,22 @@ async function shellResponse(event) {
   return cached;
 }
 
+// The saved snapshot is also written by the open pages. Every writer holds this lock (see the page's
+// withSnapshotCopyLock), so a page's "is the stored copy still mine? then remove it" cannot be split by a write here.
+function withSnapshotCopyLock(fn) {
+  const locks = typeof navigator !== 'undefined' && navigator.locks;
+  return locks && typeof locks.request === 'function' ? locks.request('peerswarm-snapshot-copy', fn) : fn();
+}
+
 // The snapshot: always the network; a copy is kept so the next cold start can paint immediately
 // (the page marks cached data as stale until live data arrives).
 async function snapshotResponse(request) {
   const cache = await caches.open(DATA_CACHE);
   try {
     const res = await fetch(request);
-    if (res && res.ok) cache.put('/api/snapshot', res.clone());
+    if (res && res.ok) { const copy = res.clone(); Promise.resolve(withSnapshotCopyLock(() => cache.put('/api/snapshot', copy))).catch(() => {}); }
     // Signed out or refused: the copy kept for offline use belongs to a session that no longer exists.
-    else if (res && (res.status === 401 || res.status === 403)) await cache.delete('/api/snapshot');
+    else if (res && (res.status === 401 || res.status === 403)) await withSnapshotCopyLock(() => cache.delete('/api/snapshot'));
     return res;
   } catch (err) {
     const cached = await cache.match('/api/snapshot');

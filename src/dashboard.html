@@ -11804,27 +11804,34 @@ function disconnectSse() { if (ES) { ES.close(); ES = null; } clearTimeout(ES_RE
 // pass as a whole, so the page stores what it has merged: at most every 30 s, and when it goes to the background.
 // Nothing is stored on a device that is signed out or locking, and a copy that lands during a sign-out is deleted.
 let SNAP_SAVED = null, SNAP_SAVING = false, SNAP_SAVE_N = 0;
+const SNAP_TAB = Math.random().toString(36).slice(2) + Date.now().toString(36);   // this tab's part of a copy's mark: two tabs never make the same mark
 function maySaveSnapshot(g) { return g === AUTH.gen && isUnlocked() && !AUTH.locked && !AUTH.lockAll && !AUTH.locking; }
+// Everything that writes or removes the saved copy (every tab, and the service worker) does it holding this one
+// lock, so "is the stored copy still mine?" and "remove it" cannot be split by another tab's write. A browser
+// without Web Locks runs unlocked, with the check made immediately before the removal.
+function withSnapshotCopyLock(fn) {
+  const locks = typeof navigator !== 'undefined' && navigator.locks;
+  return locks && typeof locks.request === 'function' ? locks.request('peerswarm-snapshot-copy', fn) : fn();
+}
 // One save at a time. Each copy carries its own mark. A save that a sign-out or a new sign-in overtook never
 // deletes the cache: it removes only its own copy, and only if that copy is still the one stored, so what a newer
-// sign-in stored is left alone.
+// sign-in or another tab stored is left alone.
 async function saveSnapshotCopy() {
   const h = snapHash(SNAP), g = AUTH.gen;
   if (!h || h === SNAP_SAVED || SNAP_SAVING || SNAP_FROM_CACHE || !('caches' in window) || !maySaveSnapshot(g)) return;
   SNAP_SAVING = true;
-  const mark = `${g}:${++SNAP_SAVE_N}:${h}`;
+  const mark = `${SNAP_TAB}:${g}:${++SNAP_SAVE_N}:${h}`;
   try {
     const body = JSON.stringify(withoutHistory(SNAP));
     const c = await caches.open('peerswarm-data-v1');
-    if (maySaveSnapshot(g)) {   // the sign-in may have ended while the cache was opened: then nothing is written
+    await withSnapshotCopyLock(async () => {
+      if (!maySaveSnapshot(g)) return;   // the sign-in may have ended while the cache was opened or the lock was waited for: then nothing is written
       await c.put('/api/snapshot', new Response(body, { headers: { 'Content-Type': 'application/json', 'X-PeerSwarm-Save': mark } }));
-      if (maySaveSnapshot(g)) SNAP_SAVED = h;
-      else {
-        const now = await c.match('/api/snapshot');
-        if (now && now.headers.get('X-PeerSwarm-Save') === mark) await c.delete('/api/snapshot');
-        SNAP_SAVED = null;   // whoever is signed in now saves again
-      }
-    }
+      if (maySaveSnapshot(g)) { SNAP_SAVED = h; return; }
+      const now = await c.match('/api/snapshot');
+      if (now && now.headers.get('X-PeerSwarm-Save') === mark) await c.delete('/api/snapshot');
+      SNAP_SAVED = null;   // whoever is signed in now saves again
+    });
   } catch {}
   SNAP_SAVING = false;
 }

@@ -296,7 +296,7 @@ function saver(shown) {
   const cache = { put: async (k, res) => { await hold(); store.set(k, res); log.push('put ' + res.headers.get('X-PeerSwarm-Save')); }, match: async (k) => store.get(k), delete: async (k) => { log.push('delete-entry'); return store.delete(k); } };
   a.ctx.caches = { open: async () => { await hold(); return cache; }, delete: async () => { log.push('DELETE-CACHE'); store.clear(); } };
   const go = async () => { const g = gates.shift(); if (g) g(); await settle(); await settle(); };
-  return { a, store, log, go, gates };
+  return { a, store, log, go, gates, cache };
 }
 await test('saved copy: stored once per hash with the loaded older rows left out; one save at a time', async () => {
   const s = saver(snap(H1, 1, { items: [{ id: 1, status: 'open' }, { id: 2, status: 'done', older: true }] })); s.a.run('HIST.items.rows.set(2, SNAP.items[1])');
@@ -313,7 +313,7 @@ await test('saved copy: a sign-out while the cache is being opened: nothing is w
 await test('saved copy: a sign-out while it is being written: its own copy is removed, never the whole cache', async () => {
   const s = saver(snap(H1, 1)); s.a.run('saveSnapshotCopy()'); await settle(); await s.go();
   s.a.run('AUTH.gen++; AUTH.locked = true'); await s.go();
-  assert.equal(s.log.length, 2); assert.match(s.log[0], /^put 1:1:/); assert.equal(s.log[1], 'delete-entry'); assert.equal(s.store.size, 0); assert.equal(s.a.run('SNAP_SAVED'), null);
+  assert.equal(s.log.length, 2); assert.match(s.log[0], /^put [a-z0-9]+:1:1:/); assert.equal(s.log[1], 'delete-entry'); assert.equal(s.store.size, 0); assert.equal(s.a.run('SNAP_SAVED'), null);
 });
 await test('saved copy: a late save from before a sign-out never deletes what the next sign-in stored', async () => {
   const s = saver(snap(H1, 1)); s.a.run('saveSnapshotCopy()'); await settle(); await s.go();   // the old save is now inside put()
@@ -326,19 +326,47 @@ await test('saved copy: a late save from before a sign-out never deletes what th
   assert.equal(s.store.get('/api/snapshot'), fresh); assert.equal(s.a.run('SNAP_SAVED'), null, 'and the page saves again for the new sign-in');
 });
 
+// One lock manager shared by "tabs", as navigator.locks is: requests of one name run one after another.
+function lockManager() { let tail = Promise.resolve(); const asked = []; return { asked, request: (name, fn) => { asked.push(name); const run = tail.then(() => fn()); tail = run.catch(() => {}); return run; } }; }
+await test('saved copy: another tab\'s write cannot land between "is the stored copy mine?" and its removal (one lock for every writer)', async () => {
+  const s = saver(snap(H1, 1)); const locks = lockManager(); s.a.run('navigator').locks = locks;
+  let letMatch; const realMatch = s.cache.match; s.cache.match = async (k) => { await new Promise((r) => { letMatch = r; }); return realMatch(k); };
+  s.a.run('saveSnapshotCopy()'); await settle(); await s.go();              // inside put()
+  s.a.run('AUTH.gen++; AUTH.locked = true'); await s.go();                   // overtaken by a sign-out: it now asks "is the stored copy mine?" and waits in match()
+  assert.equal(typeof letMatch, 'function', 'the stale save is between its write and its check');
+  const fresh = new Response('{"other":"tab"}', { headers: { 'X-PeerSwarm-Save': 'othertab:1:1:x' } });
+  const other = locks.request('peerswarm-snapshot-copy', async () => { s.store.set('/api/snapshot', fresh); s.log.push('other tab put'); });   // another tab saves now
+  await settle(); assert.ok(!s.log.includes('other tab put'), 'the other tab waits for the lock');
+  letMatch(); await settle(); await settle(); await other; await settle();
+  assert.deepEqual(s.log.map((l) => l.replace(/^put .*/, 'put')), ['put', 'delete-entry', 'other tab put']);
+  assert.equal(s.store.get('/api/snapshot'), fresh, 'the other tab\'s copy is there'); assert.deepEqual(locks.asked, ['peerswarm-snapshot-copy', 'peerswarm-snapshot-copy']);
+});
+await test('saved copy: a sign-out while the save waits for the lock: nothing is written', async () => {
+  const s = saver(snap(H1, 1)); const locks = lockManager(); s.a.run('navigator').locks = locks;
+  let free; locks.request('peerswarm-snapshot-copy', () => new Promise((r) => { free = r; }));   // another tab holds the lock
+  s.a.run('saveSnapshotCopy()'); await settle(); await s.go();   // the cache is open; now waiting for the lock
+  s.a.run('AUTH.gen++; AUTH.locked = true'); free(); await settle(); await settle();
+  assert.deepEqual(s.log, []); assert.equal(s.store.size, 0);
+});
+await test('saved copy: two tabs with the same sign-in, save count and hash never make the same mark', async () => {
+  const marks = [];
+  for (let i = 0; i < 2; i++) { const s = saver(snap(H1, 1)); s.a.run('saveSnapshotCopy()'); await settle(); await s.go(); await s.go(); marks.push(s.store.get('/api/snapshot').headers.get('X-PeerSwarm-Save')); }
+  assert.notEqual(marks[0], marks[1]); assert.equal(marks[0].split(':').slice(1).join(':'), marks[1].split(':').slice(1).join(':'), 'only the tab part differs');
+});
+
 // ---------- the service worker ----------
-function worker({ net }) {
-  const handlers = {}, posted = [], stores = new Map();
+function worker({ net, navigator }) {
+  const handlers = {}, posted = [], stores = new Map(); let slow = null;
   const store = (name) => { if (!stores.has(name)) stores.set(name, new Map()); const m = stores.get(name); const key = (r) => new URL(typeof r === 'string' ? r : r.url, 'https://ps.test').href;
-    return { match: async (r) => { const v = m.get(key(r)); return v ? v.clone() : undefined; }, put: async (r, res) => { m.set(key(r), res); }, delete: async (r) => m.delete(key(r)), keys: async () => [...m.keys()].map((url) => ({ url })), add: async () => {}, _m: m }; };
+    return { match: async (r) => { const v = m.get(key(r)); return v ? v.clone() : undefined; }, put: (r, res) => (slow && name.includes('shell') ? new Promise((done) => slow(key(r), res, () => { m.set(key(r), res); done(); })) : Promise.resolve().then(() => { m.set(key(r), res); })), delete: async (r) => m.delete(key(r)), keys: async () => [...m.keys()].map((url) => ({ url })), add: async () => {}, _m: m }; };
   const self = { addEventListener: (t, fn) => { handlers[t] = fn; }, skipWaiting: () => {}, location: { origin: 'https://ps.test' },
     clients: { claim: async () => {}, matchAll: async () => [{ postMessage: (m) => posted.push(m) }] }, registration: {} };
-  const sbox = { self, URL, Headers, Response, Promise, setTimeout, caches: { open: async (n) => store(n), keys: async () => [...stores.keys()], delete: async (n) => stores.delete(n) }, fetch: (req) => net(req) };
+  const sbox = { self, URL, Headers, Response, Promise, setTimeout, ...(navigator ? { navigator } : {}), caches: { open: async (n) => store(n), keys: async () => [...stores.keys()], delete: async (n) => stores.delete(n) }, fetch: (req) => net(req) };
   vm.runInNewContext(swSrc, sbox);
   const get = (path, headers = {}) => { let answer = null; const waits = []; const req = { method: 'GET', url: 'https://ps.test' + path, headers };
     handlers.fetch({ request: req, respondWith: (p) => { answer = Promise.resolve(p); }, waitUntil: (p) => waits.push(Promise.resolve(p).catch(() => {})) });
     return { answer, done: () => Promise.all(waits) }; };
-  return { get, posted, store, stores };
+  return { get, posted, store, stores, slowPut: (fn) => { slow = fn; } };
 }
 const html = (text, etag) => new Response(text, { status: 200, headers: { 'content-type': 'text/html; charset=utf-8', ...(etag ? { etag } : {}) } });
 await test('worker: the cached page is the answer at once, even if the network never answers', async () => {
@@ -388,6 +416,23 @@ await test('worker: the newer page is compared with what is stored now, so two n
   const first = w.get('/'), second = w.get('/'); await first.answer; await second.answer; await settle();
   answers[0](html('<p>v2</p>', '"2"')); await first.done(); await settle(); answers[1](html('<p>v2</p>', '"2"')); await second.done(); await settle();
   assert.equal(w.posted.length, 1); assert.equal(await (await w.store('peerswarm-shell-v5').match('/')).text(), '<p>v2</p>');
+});
+await test('worker: shell writes finish one after another, so an older navigation\'s slow write cannot complete after a newer one\'s', async () => {
+  const answers = []; const w = worker({ net: () => new Promise((r) => answers.push(r)) }); const st = w.store('peerswarm-shell-v5');
+  await st.put('/', html('<p>v1</p>', '"1"'));
+  const m = w.stores.get('peerswarm-shell-v5'), realSet = m.set.bind(m), writes = [], order = [];
+  w.slowPut((key, res, land) => { writes.push(async () => { order.push(await res.clone().text()); land(); }); });
+  const first = w.get('/'), second = w.get('/'); await first.answer; await second.answer; await settle();
+  answers[0](html('<p>v2</p>', '"2"')); await settle(); await settle();   // the older navigation starts its write (still pending)
+  answers[1](html('<p>v3</p>', '"3"')); await settle(); await settle();   // the newer one arrives while that write is pending
+  assert.equal(writes.length, 1, 'the newer write has not begun: it waits for the older one');
+  await writes[0](); await settle(); await settle(); assert.equal(writes.length, 2); await writes[1](); await first.done(); await second.done(); await settle();
+  assert.deepEqual(order, ['<p>v2</p>', '<p>v3</p>']); assert.equal(await (await st.match('/')).text(), '<p>v3</p>');
+});
+await test('worker: its snapshot writes hold the same lock as the pages\' saved-copy writes', async () => {
+  const locks = lockManager(); const w = worker({ net: async (req) => new Response('{"snapshot_hash":"x"}', { status: req.url.includes('refused') ? 401 : 200 }), navigator: { locks } });
+  const g = w.get('/api/snapshot?slim=1&bounded=1'); await g.answer; await settle(); await settle();
+  assert.deepEqual(locks.asked, ['peerswarm-snapshot-copy']); assert.equal(await (await w.store('peerswarm-data-v1').match('/api/snapshot')).text(), '{"snapshot_hash":"x"}');
 });
 await test('worker: a cache that cannot be written (quota) never turns a good network page into an error', async () => {
   for (const seeded of [false, true]) {
