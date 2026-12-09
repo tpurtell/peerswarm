@@ -9621,6 +9621,7 @@ function readDraw() {
     const s = PANES[READ.peer];
     const sig = s ? `${s.content_hash}|${PANE_REDACTION_REV || ''}|${s.width}x${s.height}|${s.ansi_content}` : '';   // as in Consoles
     if (s && s.ansi_content != null && READ.sig !== sig && !(PANES_FROZEN && READ.sig && READ.rev === PANE_REDACTION_REV)) { READ.sig = sig; READ.rev = PANE_REDACTION_REV; READ_VIEW.draw(consoleScreen(s)); }
+    else if (!s && READ.sig) { READ.sig = ''; READ_VIEW.clear(); }   // the console is gone (no screen now, or dropped with an old redaction set): its last screen does not stay under "No screen", and the same screen coming back is drawn again
     live = !!s && CONN === 'live' && !PANES_FROZEN;
     text = live ? 'Live' : !s ? 'No screen' : PANES_FROZEN ? 'Frozen' : `Not live · ${agoWords(s.updated_at)}`;
   }
@@ -11819,7 +11820,8 @@ function disconnectSse() { if (ES) { ES.close(); ES = null; } clearTimeout(ES_RE
 // If that stream cannot be opened here, the same consoles are read from `/api/panes` every few seconds, with the tag
 // of the copy held so that an unchanged screen costs no body. An older server gets today's behaviour throughout.
 let PANE_FEED = null;          // { key, peers, form, all, es, poll, ready, tag } while consoles are being followed
-let PANE_FEED_RETRY = 0, PANE_FEED_FAILS = 0, PANE_FEED_POLLS = false;
+let PANE_FEED_RETRY = 0, PANE_FEED_FAILS = 0, PANE_FEED_POLLS = 0;   // POLLS: when reading /api/panes took over from the stream (0: it has not)
+const PANE_SHORT_MS = 30000, PANE_POLLS_MS = 600000;
 const PANE_FEED_HOLDS = new Map();   // key (consoles and form) -> the time before which that feed is not opened again after it failed. Opening other consoles never clears it.
 const PANE_PEER_OK = /^[A-Za-z0-9_.-]{1,64}$/, PANE_STREAM_MAX = 16;   // what /api/panes/stream accepts: ids of this form, 16 at most
 function paneFeedOn() { return cap('panes.stream'); }
@@ -11867,7 +11869,8 @@ function paneFeedOpen(key, peers, form) {
   // The stream takes 16 ids of a fixed form. More consoles than that on screen, or an id of another form: every
   // console is read from /api/panes instead (all of them, with its tag), so none on screen goes without.
   const all = peers.length > PANE_STREAM_MAX || peers.some(p => !PANE_PEER_OK.test(p));
-  const f = PANE_FEED = { key, peers, form, all, es: null, poll: 0, ready: false, tag: '' };
+  const f = PANE_FEED = { key, peers, form, all, es: null, poll: 0, ready: false, tag: '', at: Date.now() };
+  if (PANE_FEED_POLLS && f.at - PANE_FEED_POLLS >= PANE_POLLS_MS) { PANE_FEED_POLLS = 0; PANE_FEED_FAILS = 0; }   // reading has had its time: the stream is tried again
   if (PANE_FEED_POLLS || all) { paneFeedPoll(f); return; }
   const es = f.es = new EventSource(`/api/panes/stream?peers=${encodeURIComponent(peers.join(','))}&form=${form}`, { withCredentials: false });
   const on = (name, fn) => es.addEventListener(name, (e) => {
@@ -11876,11 +11879,14 @@ function paneFeedOpen(key, peers, form) {
     if (d && typeof d === 'object') fn(d);
   });
   on('pane', (d) => { if (paneFeedWhole(d)) paneViewsChanged(); });
-  on('pane_delta', (d) => { if (paneFeedDelta(d)) paneViewsChanged(); else paneFeedAgain(f); });
+  on('pane_delta', (d) => {
+    const cleared = paneRevChanged(d.redaction_rev);   // edits of another redaction set: nothing held can be built on, or shown
+    if (!cleared && paneFeedDelta(d)) paneViewsChanged(); else { if (cleared) paneViewsChanged(); paneFeedAgain(f); }
+  });
   on('pane_gone', (d) => { if (PANES[d.peer_id]) { SSE_PANE_SEQ++; delete PANES[d.peer_id]; paneViewsChanged(); } });
-  on('panes_meta', (d) => { SSE_PANE_SEQ++; if (applyPanesMeta(d)) paneViewsChanged(); else updateConsoleFreshness(); });
+  on('panes_meta', (d) => { SSE_PANE_SEQ++; if (applyPanesMeta(d)) { paneViewsChanged(); paneFeedAgain(f, 0); } else updateConsoleFreshness(); });   // a new redaction set: the consoles were dropped, and are read again whole
   on('ready', (d) => {
-    f.ready = true; PANE_FEED_FAILS = 0;
+    f.ready = true;   // the failure count is not reset here: a stream that opens and soon drops, again and again, must still count (review #1495)
     const have = Array.isArray(d.peers) ? d.peers : [];
     let gone = false;
     for (const p of f.peers) if (!have.includes(p) && PANES[p]) { delete PANES[p]; gone = true; }   // no screen for it now
@@ -11888,8 +11894,12 @@ function paneFeedOpen(key, peers, form) {
   });
   es.onerror = () => {
     if (PANE_FEED !== f) return;
-    // Never opened, twice, while the main stream is live: this path does not carry the stream. Read /api/panes instead.
-    if (!f.ready && CONN === 'live' && ++PANE_FEED_FAILS >= 2) PANE_FEED_POLLS = true;
+    // While the main stream is live: never opened, twice in a row, or opened and dropped within 30 s, three times in a
+    // row. This path does not carry the stream, or it keeps stalling: read /api/panes instead, for 10 minutes.
+    // A stream that lasted 30 s was healthy: the count starts again.
+    const short = !f.ready || Date.now() - f.at < PANE_SHORT_MS;
+    if (!short) PANE_FEED_FAILS = 0;
+    else if (CONN === 'live' && ++PANE_FEED_FAILS >= (f.ready ? 3 : 2)) PANE_FEED_POLLS = Date.now();
     paneFeedAgain(f, PANE_FEED_POLLS ? 0 : 3000);
   };
 }
@@ -11899,10 +11909,19 @@ function paneFeedAgain(f, ms = 300) { // close it and open it again: it starts w
   if (ms > 0) PANE_FEED_HOLDS.set(f.key, Date.now() + ms);   // nothing (the once-a-second net, a redraw, another view and back) opens these sooner
   PANE_FEED_RETRY = setTimeout(syncPaneFeed, ms);
 }
+// A new redaction set (review #1495): every console held here is text of the old set, which may show what the new
+// set hides. All of them are dropped, the followed ones and the ones left from an earlier view, before anything of
+// the new set is installed or any view is drawn again. True if that happened.
+function paneRevChanged(rev) {
+  if (!applyPaneRedactionRev(rev)) return false;
+  PANES = {};
+  SSE_PANE_SEQ++;
+  return true;
+}
 function paneFeedWhole(d) {
   if (typeof d.peer_id !== 'string' || !PANE_PEER_OK.test(d.peer_id)) return false;
   SSE_PANE_SEQ++;   // a /api/panes read that started before this is older
-  applyPaneRedactionRev(d.redaction_rev);
+  paneRevChanged(d.redaction_rev);
   PANES[d.peer_id] = d;   // only the asked form's text: the other form, if held, was of an older screen
   return true;
 }
@@ -11931,8 +11950,8 @@ function paneFeedDelta(d) {
   PANES[d.peer_id] = next;
   return true;
 }
-function applyPanesMeta(d) { // capture times only; true if the redaction set changed, so every console is drawn again
-  const revChanged = applyPaneRedactionRev(d.redaction_rev);
+function applyPanesMeta(d) { // capture times only; true if the redaction set changed: then every console held was dropped
+  const revChanged = paneRevChanged(d.redaction_rev);
   const upd = d.updated_at && typeof d.updated_at === 'object' ? d.updated_at : null;
   if (upd) for (const [pid, ts] of Object.entries(upd)) if (PANES[pid] && typeof ts === 'string') PANES[pid].updated_at = ts;
   return revChanged;
@@ -11946,6 +11965,7 @@ function paneViewsChanged() { // every view that shows console text
 // The fallback: the same consoles from /api/panes, every 4 s, sending the tag of the copy held (304: nothing changed).
 async function paneFeedPoll(f) {
   if (PANE_FEED !== f) return;
+  if (!f.all && PANE_FEED_POLLS && Date.now() - PANE_FEED_POLLS >= PANE_POLLS_MS) { PANE_FEED_POLLS = 0; PANE_FEED_FAILS = 0; paneFeedAgain(f, 0); return; }   // 10 minutes of reading: the stream is tried again
   try {
     const seq = SSE_PANE_SEQ;
     const r = await api(f.all ? `/api/panes?form=${f.form}` : `/api/panes?peers=${encodeURIComponent(f.peers.join(','))}&form=${f.form}`, f.tag ? { headers: { 'If-None-Match': f.tag } } : undefined);
@@ -11955,7 +11975,7 @@ async function paneFeedPoll(f) {
       if (PANE_FEED !== f) return;
       if (d && d.panes && typeof d.panes === 'object' && SSE_PANE_SEQ === seq) {
         f.tag = r.headers.get('ETag') || '';
-        applyPaneRedactionRev(d.redaction_rev);
+        paneRevChanged(d.redaction_rev);   // before any pane of the new set is installed: consoles not in this read go too
         for (const p of f.peers) { if (d.panes[p]) PANES[p] = d.panes[p]; else delete PANES[p]; }
         SSE_PANE_SEQ++;
         paneViewsChanged();

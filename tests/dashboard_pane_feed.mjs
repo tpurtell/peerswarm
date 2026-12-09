@@ -149,7 +149,7 @@ await test('more consoles on screen than the stream takes: every one is read fro
   assert.deepEqual(Object.keys(a.panes).sort(), ids, 'all 17 on screen are held, and only those');
   assert.equal(a.panes.p16.ansi_content, 'text p16'); assert.equal(a.count.consoles, 1);
   a.runTimers(); assert.equal(JSON.stringify(a.gets[1].opts), JSON.stringify({ headers: { 'If-None-Match': 'W/"aaaaaaaaaaaaaaaa"' } }));
-  assert.equal(a.run('PANE_FEED_POLLS'), false, 'only this view reads; a smaller one uses the stream again');
+  assert.equal(a.run('PANE_FEED_POLLS'), 0, 'only this view reads; a smaller one uses the stream again');
   a.grid.dataset.shape = 'p00:screen'; a.sync();
   assert.equal(a.feed.length, 1); assert.equal(a.es.url, '/api/panes/stream?peers=p00&form=ansi');
   // Reading mode for the 17th console while all are shown: it is among those read.
@@ -239,7 +239,6 @@ await test('a delta that does not fit is never applied: the stream is opened aga
   const cases = {
     'no pane held': (a, es) => a.send(es, 'pane_delta', delta('claude', 'h1', 'h2', t1, t2)),
     'made from another screen': (a, es) => a.send(es, 'pane_delta', delta('agy', 'h0', 'h2', t1, t2)),
-    'another redaction set': (a, es) => a.send(es, 'pane_delta', delta('agy', 'h1', 'h2', t1, t2, 'ansi', { redaction_rev: 'rev2' })),
     'no redaction set named': (a, es) => a.send(es, 'pane_delta', delta('agy', 'h1', 'h2', t1, t2, 'ansi', { redaction_rev: undefined })),
     'a form not held': (a, es) => a.send(es, 'pane_delta', delta('agy', 'h1', 'h2', t1, t2, 'plain')),
     'wrong line count': (a, es) => { const d = delta('agy', 'h1', 'h2', t1, t2); d.ansi.lines++; a.send(es, 'pane_delta', d); },
@@ -279,12 +278,82 @@ await test('capture times alone: the label is refreshed, nothing is drawn again;
   assert.equal(a.panes.claude, undefined, 'the server has no screen for it now'); assert.equal(a.count.consoles, 2);
   a.send(es, 'panes_meta', { updated_at: { agy: '2026-12-09T05:09:00Z', nobody: 'x' }, redaction_rev: 'rev1' });
   assert.equal(a.panes.agy.updated_at, '2026-12-09T05:09:00Z'); assert.equal(a.count.fresh, 1); assert.equal(a.count.consoles, 2);
-  a.send(es, 'panes_meta', { updated_at: {}, redaction_rev: 'rev2' });
-  assert.equal(a.count.consoles, 3, 'a new redaction set draws the consoles again');
   a.send(es, 'pane_gone', { peer_id: 'agy' });
-  assert.equal(a.panes.agy, undefined); assert.equal(a.count.consoles, 4);
+  assert.equal(a.panes.agy, undefined); assert.equal(a.count.consoles, 3);
   es.on.pane({ data: 'not json' }); a.send(es, 'pane', null); a.send(es, 'pane', { peer_id: 'bad id', ansi_content: 'x' }); a.send(es, 'pane', { peer_id: 7, ansi_content: 'x' });
   assert.deepEqual(Object.keys(a.panes), [], 'malformed events are ignored');
+});
+
+// ---------- a new redaction set (review #1495, finding 12) ----------
+// What each view would draw from at the moment it is drawn: the consoles held, by peer.
+function watchDraws(a) {
+  const seen = [];
+  a.ctx.renderConsoles = () => { a.count.consoles++; seen.push(JSON.parse(JSON.stringify(a.panes))); };
+  return seen;
+}
+const OLD = 'old-set text with SECRET-LITERAL-1 in it';
+await test('two consoles, a new redaction set on the stream: the other console\'s old text is dropped before any view is drawn', async () => {
+  const a = app({ shape: 'agy|claude:screen' }); const seen = watchDraws(a); a.sync(); const es = a.es;
+  a.send(es, 'pane', whole('agy', 'a1', OLD)); a.send(es, 'pane', whole('claude', 'c1', OLD + ' (claude)')); a.send(es, 'ready', { peers: ['agy', 'claude'] });
+  a.run("PANES.codex = { peer_id: 'codex', content_hash: 'x0', ansi_content: 'left from an earlier view, SECRET-LITERAL-1', plain_content: 'SECRET-LITERAL-1' }");
+  a.run("STREAMS['term:claude:reader'] = {}");
+  seen.length = 0;
+  // The rules change: the server sends each followed console whole, agy first.
+  a.send(es, 'pane', whole('agy', 'a2', 'new-set text [REDACTED]', 'ansi', { redaction_rev: 'rev2' }));
+  assert.equal(seen.length, 1, 'the views are drawn once, for agy');
+  assert.equal(JSON.stringify(Object.keys(seen[0])), '["agy"]', 'and at that moment only the new-set console is held');
+  assert.ok(!JSON.stringify(seen).includes('SECRET-LITERAL-1'), 'no view could draw old-set text');
+  assert.equal(a.panes.claude, undefined, 'claude waits for its own new-set screen'); assert.equal(a.panes.codex, undefined, 'a console left from an earlier view is dropped too');
+  assert.equal(a.run('PANE_REDACTION_REV'), 'rev2'); assert.equal(a.run("STREAMS['term:claude:reader']"), undefined, 'drawn histories are cleared as before');
+  a.send(es, 'pane', whole('claude', 'c2', 'claude [REDACTED]', 'ansi', { redaction_rev: 'rev2' }));
+  assert.equal(a.panes.claude.ansi_content, 'claude [REDACTED]'); assert.equal(a.panes.agy.ansi_content, 'new-set text [REDACTED]', 'a console of the new set is kept');
+  assert.ok(!JSON.stringify(seen).includes('SECRET-LITERAL-1')); assert.equal(a.feed.length, 1, 'the stream stays open');
+});
+await test('two consoles, a new redaction set while reading /api/panes: consoles not in the answer are dropped before it is installed', async () => {
+  const a = app({ shape: 'agy:screen' }); a.run('PANE_FEED_POLLS = NOW'); const seen = watchDraws(a); a.sync();
+  await a.gets[0].reply(200, { redaction_rev: 'rev1', panes: { agy: whole('agy', 'a1', OLD) } }, { ETag: 'W/"aaaaaaaaaaaaaaaa"' });
+  a.run("PANES.claude = { peer_id: 'claude', content_hash: 'c1', ansi_content: 'claude, earlier view, SECRET-LITERAL-1', plain_content: 'SECRET-LITERAL-1' }");
+  seen.length = 0; a.runTimers();
+  await a.gets[1].reply(200, { redaction_rev: 'rev2', panes: { agy: whole('agy', 'a2', 'agy [REDACTED]', 'ansi', { redaction_rev: 'rev2' }) } }, { ETag: 'W/"bbbbbbbbbbbbbbbb"' });
+  assert.equal(seen.length, 1); assert.equal(JSON.stringify(Object.keys(seen[0])), '["agy"]');
+  assert.ok(!JSON.stringify(seen).includes('SECRET-LITERAL-1')); assert.equal(a.panes.claude, undefined); assert.equal(a.panes.agy.ansi_content, 'agy [REDACTED]');
+  // The same redaction set: a console of another view is left alone.
+  a.run("PANES.codex = { peer_id: 'codex', content_hash: 'x', ansi_content: 'codex' }"); a.runTimers();
+  await a.gets[2].reply(200, { redaction_rev: 'rev2', panes: { agy: whole('agy', 'a3', 'agy 3', 'ansi', { redaction_rev: 'rev2' }) } }, {});
+  assert.equal(a.panes.codex.ansi_content, 'codex');
+});
+await test('a new redaction set named by edits or by capture times: everything held is dropped, drawn away, and read again whole', async () => {
+  for (const [name, send] of [
+    ['edits', (a, es) => a.send(es, 'pane_delta', delta('agy', 'a1', 'a2', OLD, 'x', 'ansi', { redaction_rev: 'rev2' }))],
+    ['capture times', (a, es) => a.send(es, 'panes_meta', { updated_at: { agy: 't' }, redaction_rev: 'rev2' })],
+  ]) {
+    const a = app({ shape: 'agy|claude:screen' }); const seen = watchDraws(a); a.sync(); const es = a.es;
+    a.send(es, 'pane', whole('agy', 'a1', OLD)); a.send(es, 'pane', whole('claude', 'c1', OLD)); a.send(es, 'ready', { peers: ['agy', 'claude'] });
+    seen.length = 0; send(a, es);
+    assert.equal(JSON.stringify(a.panes), '{}', `${name}: nothing of the old set is held`);
+    assert.equal(seen.length, 1, `${name}: the views are drawn again`); assert.equal(JSON.stringify(seen[0]), '{}', `${name}: from nothing`);
+    assert.ok(es.closed, `${name}: the stream is closed`); a.runTimers();
+    assert.equal(a.feed.length, 1, `${name}: and opened again, which starts with whole consoles`);
+  }
+});
+await test('reading mode: a console that is gone is cleared from the view, and the same screen coming back is drawn again', async () => {
+  const calls = [], el = { textContent: '', classList: { toggle() {} } };
+  const ctx = vm.createContext({ READ: { peer: 'agy', from: 'console' }, TERM: null, PANES: {}, PANE_REDACTION_REV: 'rev1', PANES_FROZEN: false, CONN: 'live',
+    READ_VIEW: { draw: (s) => calls.push('draw ' + s.rows.join('|')), clear: () => calls.push('clear') }, consoleScreen: (s) => ({ rows: [s.ansi_content] }),
+    $: () => el, agoWords: () => 'a moment ago', termLive: () => false, termLiveText: () => '' });
+  vm.runInContext(cut('function readDraw() {', '\nfunction readClosed'), ctx);
+  const run = (s) => vm.runInContext(s, ctx);
+  run("PANES.agy = { content_hash: 'h1', width: 80, height: 50, ansi_content: 'screen one', updated_at: 't' }; readDraw()");
+  assert.deepEqual(calls, ['draw screen one']); assert.equal(el.textContent, 'Live');
+  run('readDraw()'); assert.equal(calls.length, 1, 'unchanged: not drawn again');
+  run('delete PANES.agy; readDraw()');
+  assert.deepEqual(calls, ['draw screen one', 'clear'], 'the last screen does not stay under "No screen"'); assert.equal(el.textContent, 'No screen');
+  run('readDraw(); readDraw()'); assert.equal(calls.length, 2, 'cleared once');
+  run("PANES.agy = { content_hash: 'h1', width: 80, height: 50, ansi_content: 'screen one', updated_at: 't' }; readDraw()");
+  assert.deepEqual(calls.slice(2), ['draw screen one'], 'the same screen coming back is drawn');
+  // Held in the other form only (its ANSI text is on the way): what is drawn stays.
+  run("PANES.agy = { content_hash: 'h2', width: 80, height: 50, plain_content: 'plain only', updated_at: 't' }; readDraw()");
+  assert.equal(calls.length, 3);
 });
 
 // ---------- when the stream cannot be opened ----------
@@ -299,7 +368,7 @@ await test('the stream drops after working: opened again after 3 s, still as a s
   assert.equal(a.timers.filter((t) => t.fn).length, 1, 'and the retry is still set');
   a.ctx.NOW += 100; a.timers.splice(0).forEach((t) => t.fn && t.fn());
   assert.equal(a.feed.length, 1, 'at 3 s it is opened again'); assert.equal(a.streams.length, 2);
-  assert.equal(a.gets.length, 0); assert.equal(a.run('PANE_FEED_POLLS'), false);
+  assert.equal(a.gets.length, 0); assert.equal(a.run('PANE_FEED_POLLS'), 0);
 });
 await test('A fails, B opens and fails, back to A inside its wait: each feed keeps its own retry time', async () => {
   // Review #1475: retry times are kept per feed, and opening another feed never clears one.
@@ -347,7 +416,7 @@ await test('the stream never opens, twice, while the main stream is live: /api/p
   a.es.onerror(); a.runTimers();
   assert.equal(a.feed.length, 1, 'one failure: tried again'); assert.equal(a.gets.length, 0);
   a.es.onerror(); a.runTimers();
-  assert.equal(a.feed.length, 0); assert.equal(a.run('PANE_FEED_POLLS'), true);
+  assert.equal(a.feed.length, 0); assert.equal(a.run('PANE_FEED_POLLS'), a.ctx.NOW, 'reading took over now');
   assert.equal(a.gets.length, 1); assert.equal(a.gets[0].url, '/api/panes?peers=agy%2Cclaude&form=ansi'); assert.equal(a.gets[0].opts, undefined);
   await a.gets[0].reply(200, { redaction_rev: 'rev1', panes: { agy: whole('agy', 'h1', 'one') } }, { ETag: 'W/"aaaaaaaaaaaaaaaa"' });
   assert.equal(a.panes.agy.ansi_content, 'one'); assert.equal(a.panes.claude, undefined); assert.equal(a.count.consoles, 1);
@@ -368,13 +437,42 @@ await test('the stream never opens, twice, while the main stream is live: /api/p
   a.ctx.UI.tab = 'swarm'; a.sync();
   assert.equal(a.gets.length, 5); assert.equal(a.feed.length, 0);
 });
+await test('a stream that opens and soon drops, three times in a row, switches to reading; one that lasted starts the count again', async () => {
+  // Review #1495, finding 11: `ready` no longer resets the count.
+  const a = app(); a.sync();
+  const dropAfter = (ms) => { a.send(a.es, 'ready', { peers: [] }); a.ctx.NOW += ms; a.es.onerror(); a.runTimers(); };
+  dropAfter(6000); dropAfter(6000);
+  assert.equal(a.run('PANE_FEED_POLLS'), 0, 'two short lives: still the stream'); assert.equal(a.feed.length, 1); assert.equal(a.gets.length, 0);
+  dropAfter(40000);
+  assert.equal(a.run('PANE_FEED_FAILS'), 0, 'it lasted 30 s: healthy, the count starts again'); assert.equal(a.feed.length, 1);
+  dropAfter(6000); dropAfter(6000);
+  assert.equal(a.run('PANE_FEED_POLLS'), 0);
+  a.send(a.es, 'ready', { peers: [] }); a.ctx.NOW += 6000; a.es.onerror();
+  assert.equal(a.run('PANE_FEED_POLLS'), a.ctx.NOW, 'the third short life in a row: reading takes over'); a.runTimers();
+  assert.equal(a.feed.length, 0); assert.equal(a.gets.length, 1); assert.equal(a.gets[0].url, '/api/panes?peers=agy&form=ansi');
+  // A never-opened stream after one short life still counts toward its own limit of two.
+  const b = app(); b.sync(); b.send(b.es, 'ready', { peers: [] }); b.es.onerror(); b.runTimers();
+  b.es.onerror(); assert.ok(b.run('PANE_FEED_POLLS') > 0);
+});
+await test('reading lasts 10 minutes, then the stream is tried again', async () => {
+  const a = app(); a.run('PANE_FEED_POLLS = NOW; PANE_FEED_FAILS = 3'); a.sync();
+  await a.gets[0].reply(200, { redaction_rev: 'rev1', panes: { agy: whole('agy', 'h1', 'one') } }, { ETag: 'W/"aaaaaaaaaaaaaaaa"' });
+  a.ctx.NOW += 599000 - 4000; a.runTimers(); assert.equal(a.gets.length, 2, 'inside the 10 minutes: still reading'); assert.equal(a.feed.length, 0);
+  await a.gets[1].reply(304, null);
+  a.ctx.NOW += 1000; a.runTimers(); a.runTimers();
+  assert.equal(a.gets.length, 2, 'no further read'); assert.equal(a.feed.length, 1, 'the stream is opened'); assert.equal(a.run('PANE_FEED_POLLS'), 0); assert.equal(a.run('PANE_FEED_FAILS'), 0);
+  assert.equal(a.panes.agy.ansi_content, 'one', 'what was read stays until the stream sends the console whole');
+  // A view opened after the 10 minutes uses the stream at once.
+  const b = app({ tab: 'now' }); b.run('PANE_FEED_POLLS = NOW'); b.ctx.NOW += 600000; b.ctx.UI.tab = 'swarm'; b.sync();
+  assert.equal(b.feed.length, 1); assert.equal(b.gets.length, 0);
+});
 await test('failures while the main stream is not live do not switch to reading', async () => {
   const a = app(); a.ctx.CONN = 'reconnecting'; a.sync();
   for (let i = 0; i < 4; i++) { a.es.onerror(); a.runTimers(); }
-  assert.equal(a.run('PANE_FEED_POLLS'), false); assert.equal(a.gets.length, 0); assert.equal(a.feed.length, 1);
+  assert.equal(a.run('PANE_FEED_POLLS'), 0); assert.equal(a.gets.length, 0); assert.equal(a.feed.length, 1);
 });
 await test('a read that a newer event overtook is dropped; a refused read keeps the copy held', async () => {
-  const a = app(); a.run('PANE_FEED_POLLS = true'); a.sync();
+  const a = app(); a.run('PANE_FEED_POLLS = NOW'); a.sync();
   a.run('SSE_PANE_SEQ++');   // something newer arrived while the read was under way
   await a.gets[0].reply(200, { redaction_rev: 'rev1', panes: { agy: whole('agy', 'h1', 'old') } }, { ETag: 'W/"aaaaaaaaaaaaaaaa"' });
   assert.equal(a.panes.agy, undefined);
