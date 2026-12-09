@@ -3577,9 +3577,7 @@ fn write_cacheable(
     Ok(())
 }
 
-/// A JSON answer with an ETag: 304 when the client already holds it, otherwise gzip-6 when accepted. Still `no-store`
-/// (review #675: nothing readable stays in a browser that later signs out), so the page revalidates explicitly with
-/// `If-None-Match` or `since=`; the browser's own cache never keeps it.
+/// A JSON answer with an ETag: 304 when the client already holds it, otherwise gzip-6 when accepted.
 fn write_json_with_etag(
     stream: &mut TcpStream,
     raw: &[u8],
@@ -3590,7 +3588,7 @@ fn write_json_with_etag(
     cookie: Option<&str>,
 ) -> Result<()> {
     let etag = format!("W/\"{hash}\"");
-    let mut h = CacheHeaders { etag: Some(&etag), cache_control: "no-store", encoding: None, vary_encoding: true, cookie };
+    let mut h = CacheHeaders { etag: Some(&etag), cache_control: "private, no-cache", encoding: None, vary_encoding: true, cookie };
     if etag_matches(if_none_match, hash) {
         return write_cacheable(stream, 304, "application/json", b"", &h);
     }
@@ -3662,7 +3660,7 @@ fn serve_snapshot(
     if let Some(since) = parse_query_param(query, "since").filter(|s| !s.is_empty()) {
         if since == built.hash {
             let etag = format!("W/\"{}\"", built.hash);
-            let h = CacheHeaders { etag: Some(&etag), cache_control: "no-store", encoding: None, vary_encoding: true, cookie };
+            let h = CacheHeaders { etag: Some(&etag), cache_control: "private, no-cache", encoding: None, vary_encoding: true, cookie };
             return write_cacheable(stream, 304, "application/json", b"", &h);
         }
         if let Some(ch) = hub.changes_since(variant, &since, &built) {

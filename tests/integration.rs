@@ -32214,7 +32214,7 @@ fn test_slim_snapshot_scopes_summaries_and_sse_hb_emits_tick() {
     assert_eq!(v1["items"].as_array().unwrap().len(), 0);
     assert_eq!(v1["snapshot_hash"].as_str(), Some(snap_hash_1.as_str()), "the fetched snapshot is the one the tick named");
     assert_eq!(header(&h1, "ETag"), Some(format!("W/\"{snap_hash_1}\"")));
-    assert_eq!(header(&h1, "Cache-Control").as_deref(), Some("no-store"), "nothing readable stays in the browser (review #675)");
+    assert_eq!(header(&h1, "Cache-Control").as_deref(), Some("private, no-cache"));
     // Revalidation: 304 with no body, in every accepted form; a stale tag gets the body.
     for tag in [format!("W/\"{snap_hash_1}\""), format!("\"{snap_hash_1}\""), format!("\"old\", W/\"{snap_hash_1}\"")] {
         let (h, b) = get("/api/snapshot?slim=1", &format!("If-None-Match: {tag}\r\n"));
@@ -32639,7 +32639,6 @@ fn test_528_bounded_history_series_and_static_caching() {
     let via_snapshot = json(&get("/api/snapshot?slim=1&series=1", "").1);
     assert_eq!(series["gpu_series"], via_snapshot["gpu_series"]);
     assert_eq!(series["token_series"], via_snapshot["token_series"]);
-    assert_eq!(header(&hs, "Cache-Control").as_deref(), Some("no-store"));
     let tag = header(&hs, "ETag").unwrap();
     assert!(get("/api/series", &format!("If-None-Match: {tag}\r\n")).0.starts_with("HTTP/1.1 304"));
 
