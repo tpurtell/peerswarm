@@ -266,6 +266,29 @@ pub fn list_items(conn: &Connection, filter: &ItemFilter<'_>) -> Result<Vec<Work
     Ok(out)
 }
 
+/// One `/api/history` page of items (#543): status in `statuses`, `(updated_at, id)` below `before`, newest first, at
+/// most `limit`; filtered, ordered and limited by SQLite (see [`crate::db::history_page_sql`]).
+pub fn list_items_page(
+    conn: &Connection,
+    statuses: &[&str],
+    before: Option<(&str, i64)>,
+    limit: usize,
+) -> Result<Vec<WorkItem>> {
+    let (tail, values) = crate::db::history_page_sql("items", "i.", statuses, before, limit);
+    let sql = format!(
+        "SELECT i.id, i.title, i.body, i.kind, i.status, i.priority, i.tier,
+                i.milestone_id, m.title, i.parent_id, i.owner_peer, i.created_by,
+                i.branch, i.worktree_path, i.labels, i.gh_issue_number, i.gh_pr_number,
+                i.created_at, i.updated_at
+         FROM items i
+         LEFT JOIN milestones m ON m.id = i.milestone_id
+         {tail}"
+    );
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt.query_map(rusqlite::params_from_iter(values), map_item)?;
+    Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+}
+
 #[derive(Debug, Default)]
 pub struct UpdateItemInput<'a> {
     pub title: Option<&'a str>,

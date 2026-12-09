@@ -1261,6 +1261,32 @@ pub fn read_swarm_log_tail(ws: &Workspace, max_lines: usize) -> Vec<String> {
     all[start..].iter().map(|s| (*s).to_string()).collect()
 }
 
+/// The `WHERE … ORDER BY …` tail of one `/api/history` page (#543) of `table`: rows whose `status` is one of
+/// `statuses` and whose `(updated_at, id)` is below `before`, newest first by that pair, at most `limit`. `alias` is
+/// the outer query's alias of `table` with its dot (or ""). The page is picked by id first, so SQLite sorts only the
+/// keys, not whole rows (bodies included), and reads whole rows for the page alone. Text compares bytewise in SQLite as
+/// in Rust, so the pages are those the old in-memory filter made.
+pub fn history_page_sql(
+    table: &str,
+    alias: &str,
+    statuses: &[&str],
+    before: Option<(&str, i64)>,
+    limit: usize,
+) -> (String, Vec<rusqlite::types::Value>) {
+    use rusqlite::types::Value;
+    let mut vals: Vec<Value> = statuses.iter().map(|s| Value::Text(s.to_string())).collect();
+    let marks = (1..=statuses.len()).map(|n| format!("?{n}")).collect::<Vec<_>>().join(", ");
+    let mut page = format!("SELECT id FROM {table} WHERE status IN ({marks})");
+    if let Some((at, id)) = before {
+        page.push_str(&format!(" AND (updated_at, id) < (?{}, ?{})", vals.len() + 1, vals.len() + 2));
+        vals.push(Value::Text(at.to_string()));
+        vals.push(Value::Integer(id));
+    }
+    page.push_str(&format!(" ORDER BY updated_at DESC, id DESC LIMIT ?{}", vals.len() + 1));
+    vals.push(Value::Integer(i64::try_from(limit).unwrap_or(i64::MAX)));
+    (format!("WHERE {alias}id IN ({page}) ORDER BY {alias}updated_at DESC, {alias}id DESC"), vals)
+}
+
 pub fn log_event(
     conn: &Connection,
     kind: &str,

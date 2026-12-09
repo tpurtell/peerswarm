@@ -39,13 +39,15 @@ async function tellClients(msg) {
 // behind it; when it differs, it is stored for the next open and the open pages are told a newer one is ready.
 // With nothing cached yet, the network answer is the page. Only an HTML answer is ever stored under '/', so nothing
 // else can replace the shell.
-// Navigations are numbered. A network copy is stored only if no later navigation has already stored one, so a
-// slow answer from before a deploy cannot replace the newer page; and it is compared with what is stored at that
-// moment, not with what was stored when the navigation began. Storing is best effort: a full disk never turns a
-// good network answer into an error.
-// Writes go one after another through a single chain: the "is a later one stored?" check, the comparison and the
+// Navigations are numbered. A network copy is stored only if no later navigation has already stored the page or
+// found it already stored, so a slow answer from before a deploy cannot replace the newer page; and it is compared
+// with what is stored at that moment, not with what was stored when the navigation began. A navigation counts as
+// seen only once its write has succeeded (or nothing needed writing), so a failed write never shuts out an older
+// answer that is still newer than the stored page. Storing is best effort: a full disk never turns a good network
+// answer into an error.
+// Writes go one after another through a single chain: the "is a later one seen?" check, the comparison and the
 // write of one navigation all finish before the next navigation's begin, so two writes can never complete out of order.
-let SHELL_SEQ = 0, SHELL_STORED = 0, SHELL_WRITES = Promise.resolve();
+let SHELL_SEQ = 0, SHELL_SEEN = 0, SHELL_WRITES = Promise.resolve();
 function storeShell(cache, seq, res) {
   const run = SHELL_WRITES.then(() => storeShellNow(cache, seq, res));
   SHELL_WRITES = run.catch(() => {});
@@ -53,13 +55,12 @@ function storeShell(cache, seq, res) {
 }
 async function storeShellNow(cache, seq, res) {
   try {
-    if (seq < SHELL_STORED) return;
+    if (seq < SHELL_SEEN) return;
     const stored = await cache.match('/');
     const changed = stored ? await shellChanged(stored, res.clone()) : true;
-    if (!changed || seq < SHELL_STORED) return;
-    SHELL_STORED = seq;
-    await cache.put('/', res);
-    if (stored) await tellClients({ type: 'shell-updated' });
+    if (changed) await cache.put('/', res);
+    SHELL_SEEN = seq;
+    if (changed && stored) await tellClients({ type: 'shell-updated' });
   } catch (_) {}
 }
 async function shellResponse(event) {
@@ -83,12 +84,17 @@ function withSnapshotCopyLock(fn) {
 }
 
 // The snapshot: always the network; a copy is kept so the next cold start can paint immediately
-// (the page marks cached data as stale until live data arrives).
-async function snapshotResponse(request) {
+// (the page marks cached data as stale until live data arrives). The copy may wait for the lock after the reply has
+// gone, so the fetch event is kept alive until it is written.
+async function snapshotResponse(event) {
+  const request = event.request;
   const cache = await caches.open(DATA_CACHE);
   try {
     const res = await fetch(request);
-    if (res && res.ok) { const copy = res.clone(); Promise.resolve(withSnapshotCopyLock(() => cache.put('/api/snapshot', copy))).catch(() => {}); }
+    if (res && res.ok) {
+      const copy = res.clone();
+      event.waitUntil(Promise.resolve().then(() => withSnapshotCopyLock(() => cache.put('/api/snapshot', copy))).catch(() => {}));
+    }
     // Signed out or refused: the copy kept for offline use belongs to a session that no longer exists.
     else if (res && (res.status === 401 || res.status === 403)) await withSnapshotCopyLock(() => cache.delete('/api/snapshot'));
     return res;
@@ -102,12 +108,22 @@ async function snapshotResponse(request) {
   }
 }
 
-async function staticResponse(event) {
+// Cached first, refreshed behind it. `key` is where the copy is kept: the request itself, or a plain path; a copy
+// kept under a plain path drops any copy of that path stored under a query (an older ?v=).
+async function staticResponse(event, key = event.request) {
   const request = event.request;
   const cache = await caches.open(SHELL_CACHE);
-  const cached = await cache.match(request);
+  const cached = await cache.match(key);
   const live = fetch(request).then((res) => {
-    if (res && res.ok) cache.put(request, res.clone());
+    if (res && res.ok) {
+      const copy = res.clone();
+      event.waitUntil((async () => {
+        if (typeof key === 'string') {
+          for (const k of await cache.keys()) { const u = new URL(k.url); if (u.pathname === key && u.search) await cache.delete(k); }
+        }
+        await cache.put(key, copy);
+      })().catch(() => {}));
+    }
     return res;
   });
   if (!cached) return live;
@@ -155,8 +171,11 @@ self.addEventListener('fetch', (event) => {
   if (url.pathname === '/' || url.pathname === '/index.html') {
     event.respondWith(shellResponse(event)); // the app page only; a navigation to any other path goes to the network
   } else if (url.pathname === '/api/snapshot' && SNAPSHOT_READS.includes(url.search)) {
-    event.respondWith(snapshotResponse(req)); // kept under one key whichever shape the page asked for
-  } else if (url.pathname === '/manifest.webmanifest' || /^\/(icon-\d+|apple-touch-icon)\.png$/.test(url.pathname)) {
+    event.respondWith(snapshotResponse(event)); // kept under one key whichever shape the page asked for
+  } else if (url.pathname === '/manifest.webmanifest') {
+    // It carries the workspace's name, which can change without a new build: never final, kept under its plain path.
+    event.respondWith(staticResponse(event, url.pathname));
+  } else if (/^\/(icon-\d+|apple-touch-icon)\.png$/.test(url.pathname)) {
     event.respondWith(/^\?v=[0-9a-f]{12}$/.test(url.search) ? versionedResponse(event) : staticResponse(event));
   }
   // Everything else (event streams, panes, logs, artifacts, search) is live only.

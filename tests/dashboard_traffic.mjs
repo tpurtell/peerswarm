@@ -370,9 +370,16 @@ function worker({ net, navigator }) {
     clients: { claim: async () => {}, matchAll: async () => [{ postMessage: (m) => posted.push(m) }] }, registration: {} };
   const sbox = { self, URL, Headers, Response, Promise, setTimeout, ...(navigator ? { navigator } : {}), caches: { open: async (n) => store(n), keys: async () => [...stores.keys()], delete: async (n) => stores.delete(n) }, fetch: (req) => net(req) };
   vm.runInNewContext(swSrc, sbox);
-  const get = (path, headers = {}) => { let answer = null; const waits = []; const req = { method: 'GET', url: 'https://ps.test' + path, headers };
-    handlers.fetch({ request: req, respondWith: (p) => { answer = Promise.resolve(p); }, waitUntil: (p) => waits.push(Promise.resolve(p).catch(() => {})) });
-    return { answer, done: () => Promise.all(waits) }; };
+  // As in a browser, waitUntil can only be called while the event is still alive: its reply not yet settled, or a
+  // promise it already waits for still pending. done() waits for every promise the event was kept alive for.
+  const get = (path, headers = {}) => { let answer = null, replied = false, pending = 0; const waits = []; const req = { method: 'GET', url: 'https://ps.test' + path, headers };
+    const waitUntil = (p) => {
+      if (replied && pending === 0) throw new Error('InvalidStateError: waitUntil after the event finished');
+      pending++; waits.push(Promise.resolve(p).catch(() => {}).finally(() => { pending--; }));
+    };
+    handlers.fetch({ request: req, respondWith: (p) => { answer = Promise.resolve(p); answer.then(() => { replied = true; }, () => { replied = true; }); }, waitUntil });
+    const done = async () => { for (let n = 0; n !== waits.length;) { n = waits.length; await Promise.all(waits); } };
+    return { answer, done, waits }; };
   return { get, posted, store, stores, slowPut: (fn) => { slow = fn; } };
 }
 const html = (text, etag) => new Response(text, { status: 200, headers: { 'content-type': 'text/html; charset=utf-8', ...(etag ? { etag } : {}) } });
@@ -441,6 +448,50 @@ await test('worker: its snapshot writes hold the same lock as the pages\' saved-
   const g = w.get('/api/snapshot?slim=1&bounded=1'); await g.answer; await settle(); await settle();
   assert.deepEqual(locks.asked, ['peerswarm-snapshot-copy']); assert.equal(await (await w.store('peerswarm-data-v1').match('/api/snapshot')).text(), '{"snapshot_hash":"x"}');
 });
+await test('worker: the snapshot copy outlives the reply: the event waits for the lock and the write (waitUntil)', async () => {
+  const locks = lockManager(); let free; locks.request('peerswarm-snapshot-copy', () => new Promise((r) => { free = r; }));   // a page holds the lock
+  const w = worker({ net: async () => new Response('{"snapshot_hash":"y"}', { status: 200 }), navigator: { locks } });
+  const g = w.get('/api/snapshot?slim=1&bounded=1'); assert.equal((await g.answer).status, 200); await settle();
+  let finished = false; const done = g.done().then(() => { finished = true; }); await settle(); await settle();
+  assert.equal(g.waits.length, 1, 'the write is registered with waitUntil'); assert.equal(finished, false, 'the event stays alive while the write waits for the lock');
+  assert.equal(await w.store('peerswarm-data-v1').match('/api/snapshot'), undefined);
+  free(); await done;
+  assert.equal(await (await w.store('peerswarm-data-v1').match('/api/snapshot')).text(), '{"snapshot_hash":"y"}');
+});
+await test('worker: a static asset fetched with nothing cached is stored within the event\'s lifetime', async () => {
+  const w = worker({ net: async () => new Response('png', { status: 200 }) }); const st = w.store('peerswarm-shell-v5');
+  const g = w.get('/icon-192.png'); assert.equal(await (await g.answer).text(), 'png');
+  assert.equal(g.waits.length, 1, 'the store is registered with waitUntil'); await g.done();
+  assert.equal(await (await st.match('/icon-192.png')).text(), 'png');
+});
+await test('worker: a later navigation that finds the page already stored keeps an older, slower answer out', async () => {
+  const answers = []; const w = worker({ net: () => new Promise((r) => answers.push(r)) });
+  await w.store('peerswarm-shell-v5').put('/', html('<p>v3</p>', '"3"'));
+  const first = w.get('/'), second = w.get('/'); await first.answer; await second.answer; await settle();
+  answers[1](html('<p>v3</p>', '"3"')); await second.done(); await settle();   // the later navigation confirms the stored page
+  answers[0](html('<p>v2</p>', '"2"')); await first.done(); await settle();    // the earlier one answers late, with an older build
+  assert.equal(await (await w.store('peerswarm-shell-v5').match('/')).text(), '<p>v3</p>'); assert.deepEqual(w.posted, []);
+});
+await test('worker: a newer navigation whose write fails does not shut out an older answer that is still newer than the stored page', async () => {
+  const answers = []; const w = worker({ net: () => new Promise((r) => answers.push(r)) });
+  await w.store('peerswarm-shell-v5').put('/', html('<p>v1</p>', '"1"'));
+  const m = w.stores.get('peerswarm-shell-v5'), realSet = m.set.bind(m);
+  const first = w.get('/'), second = w.get('/'); await first.answer; await second.answer; await settle();
+  m.set = () => { throw new Error('QuotaExceededError'); };
+  answers[1](html('<p>v3</p>', '"3"')); await second.done(); await settle();   // the newer write fails
+  m.set = realSet;
+  answers[0](html('<p>v2</p>', '"2"')); await first.done(); await settle();    // the older answer can still refresh the page
+  assert.equal(await (await w.store('peerswarm-shell-v5').match('/')).text(), '<p>v2</p>'); assert.equal(w.posted.length, 1);
+});
+await test('worker: the manifest is never final: refreshed behind its cached copy, kept under its plain path, older ?v= copies dropped', async () => {
+  let n = 0; const w = worker({ net: async () => { n++; return new Response(`{"name":"PeerSwarm · p${n}"}`, { status: 200 }); } }); const st = w.store('peerswarm-shell-v5');
+  await st.put('/manifest.webmanifest?v=aaaaaaaaaaaa', new Response('{"name":"old"}', { status: 200 }));   // stored as final by the previous worker
+  let g = w.get('/manifest.webmanifest'); assert.equal(await (await g.answer).text(), '{"name":"PeerSwarm · p1"}'); await g.done();
+  g = w.get('/manifest.webmanifest'); assert.equal(await (await g.answer).text(), '{"name":"PeerSwarm · p1"}', 'the cached copy at once'); await g.done();
+  g = w.get('/manifest.webmanifest?v=aaaaaaaaaaaa'); assert.equal(await (await g.answer).text(), '{"name":"PeerSwarm · p2"}', 'an older page\'s ?v= address is not final either'); await g.done();
+  assert.equal(n, 3, 'fetched again on every open'); assert.deepEqual([...w.stores.get('peerswarm-shell-v5').keys()], ['https://ps.test/manifest.webmanifest']);
+  assert.equal(await (await st.match('/manifest.webmanifest')).text(), '{"name":"PeerSwarm · p3"}');
+});
 await test('worker: a cache that cannot be written (quota) never turns a good network page into an error', async () => {
   for (const seeded of [false, true]) {
     const w = worker({ net: async () => html('<p>net</p>', '"n"') }); const st = w.store('peerswarm-shell-v5');
@@ -476,7 +527,7 @@ await test('worker: offline, a versioned asset never fetched falls back to the c
   await assert.rejects(w.get('/manifest.webmanifest?v=aaaaaaaaaaaa').answer, /offline/, 'with no stored copy the failure is passed on');
 });
 await test('the page asks for its icons and manifest with the version placeholder, and the worker cache is the new one', async () => {
-  assert.ok(page.includes('href="/manifest.webmanifest?v=__PEERSWARM_ASSET_V__"')); assert.ok(page.includes('href="/icon-180.png?v=__PEERSWARM_ASSET_V__"'));
+  assert.ok(page.includes('href="/manifest.webmanifest"'), 'the manifest is never versioned (#543)'); assert.ok(page.includes('href="/icon-180.png?v=__PEERSWARM_ASSET_V__"'));
   assert.ok(swSrc.includes("const SHELL_CACHE = 'peerswarm-shell-v5';")); assert.ok(swSrc.includes("const DATA_CACHE = 'peerswarm-data-v1';")); assert.ok(page.includes("caches.delete('peerswarm-data-v1')"));
   assert.ok(!/timeout\(\s*3500\s*\)/.test(swSrc), 'no network wait before the saved page');
 });
