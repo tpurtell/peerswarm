@@ -3168,9 +3168,15 @@ fn history_cursor(updated_at: &str, id: i64) -> String {
     format!("{updated_at}~{id}")
 }
 
+/// A cursor from [`history_cursor`]: an `updated_at` timestamp (digits first, then only timestamp characters, at most
+/// 40) and a positive id. Anything else is refused (400).
 fn parse_history_cursor(raw: &str) -> Option<(String, i64)> {
     let (at, id) = raw.rsplit_once('~')?;
-    Some((at.to_string(), id.parse().ok()?))
+    let at_ok = (1..=40).contains(&at.len())
+        && at.starts_with(|c: char| c.is_ascii_digit())
+        && at.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | ':' | '.' | '+'));
+    let id: i64 = id.parse().ok().filter(|n| *n > 0)?;
+    at_ok.then(|| (at.to_string(), id))
 }
 
 /// Newest first by (`updated_at`, `id`).
@@ -3479,13 +3485,16 @@ fn build_snapshot_variant(ws: &Workspace, variant: snapshot_hub::Variant) -> Res
 }
 
 /// The rows whose changes must reach the page at once (agy's guard on #528: operator chat and asks, item, merge and
-/// review status), plus mail and events. Cheap (about 1.5 ms on the live database): max ids, and count + newest
-/// `updated_at`. A shared build is never reused once this moves, and an open stream re-checks it every 1.2 s, so CLI
+/// review status), plus mail and events. Cheap (under 10 ms on the live database): max ids; count + newest
+/// `updated_at`; and for messages, how many are read, acked and delivered and the newest of each time, so a status
+/// change on an old message counts too (codex, review #1460). A shared build is never reused once this moves, and an open stream re-checks it every 1.2 s, so CLI
 /// writes show without waiting for the collector's next pass.
 fn change_fingerprint(conn: &Connection) -> String {
     conn.query_row(
         "SELECT (SELECT COALESCE(MAX(id), 0) FROM events) || '/' ||
-                (SELECT COALESCE(MAX(id), 0) FROM messages) || '/' ||
+                (SELECT COALESCE(MAX(id), 0) || ':' || COUNT(read_at) || ':' || COUNT(acked_at) || ':' ||
+                        COUNT(delivered_at) || ':' || COALESCE(MAX(read_at), '') || ':' ||
+                        COALESCE(MAX(acked_at), '') || ':' || COALESCE(MAX(delivered_at), '') FROM messages) || '/' ||
                 (SELECT COUNT(*) || ':' || COALESCE(MAX(updated_at), '') FROM items) || '/' ||
                 (SELECT COUNT(*) || ':' || COALESCE(MAX(updated_at), '') FROM merges) || '/' ||
                 (SELECT COUNT(*) || ':' || COALESCE(MAX(updated_at), '') FROM reviews) || '/' ||
@@ -5754,6 +5763,7 @@ fn status_reason(status: u16) -> &'static str {
     match status {
         200 => "OK",
         201 => "Created",
+        304 => "Not Modified",
         202 => "Accepted",
         400 => "Bad Request",
         401 => "Unauthorized",
@@ -6403,6 +6413,10 @@ mod tests {
         assert_eq!(parse_history_cursor(&c), Some(("2026-12-01T10:00:00Z".to_string(), 412)));
         assert_eq!(parse_history_cursor("2026-12-01T10:00:00Z"), None);
         assert_eq!(parse_history_cursor("a~b"), None);
+        for bad in ["~1", "x2026~1", "2026-12-01T10:00:00Z~0", "2026-12-01T10:00:00Z~-3", "2026 12~1", "2026';--~1", &format!("{}~1", "1".repeat(41))] {
+            assert_eq!(parse_history_cursor(bad), None, "{bad}");
+        }
+        assert_eq!(status_reason(304), "Not Modified");
     }
 
     #[test]

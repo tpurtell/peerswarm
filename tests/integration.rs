@@ -32218,7 +32218,7 @@ fn test_slim_snapshot_scopes_summaries_and_sse_hb_emits_tick() {
     // Revalidation: 304 with no body, in every accepted form; a stale tag gets the body.
     for tag in [format!("W/\"{snap_hash_1}\""), format!("\"{snap_hash_1}\""), format!("\"old\", W/\"{snap_hash_1}\"")] {
         let (h, b) = get("/api/snapshot?slim=1", &format!("If-None-Match: {tag}\r\n"));
-        assert!(h.starts_with("HTTP/1.1 304") && b.is_empty() && header(&h, "ETag").is_some(), "{tag}: {h}");
+        assert!(h.starts_with("HTTP/1.1 304 Not Modified\r\n") && b.is_empty() && header(&h, "ETag").is_some(), "{tag}: {h}");
     }
     assert!(get("/api/snapshot?slim=1", "If-None-Match: W/\"0000000000000000\"\r\n").0.starts_with("HTTP/1.1 200"));
     // gzip-6 of the shared build, decoded to the same JSON.
@@ -32521,6 +32521,10 @@ fn test_528_bounded_history_series_and_static_caching() {
         ).unwrap();
     }
 
+    conn.execute(
+        "INSERT INTO messages (thread_id, from_peer, to_peer, subject, body, created_at) VALUES ('t-528', 'agy', 'claude', 'old mail', 'b', '2026-11-01T00:00:00Z')",
+        [],
+    ).unwrap();
     // One item summary already exists, so a later one is a new entry of a known type (a new type is sent whole).
     peerswarm::summarizer::upsert_summary_v2(&conn, "item", &ids[69].to_string(), "h0", "Other", "Other", None, None, false, "test-model").unwrap();
 
@@ -32589,6 +32593,15 @@ fn test_528_bounded_history_series_and_static_caching() {
     assert_eq!(part["patch"]["summaries"].as_object().unwrap().len(), 1);
     assert_eq!(part["patch"]["summaries"]["item"].as_object().unwrap().len(), 1, "only the new entry");
 
+    // 2c. A status change on an existing message (read, ack) is seen at once, not after the shared build ages out
+    // (codex, review #1460): the fingerprint covers message status, not only the newest id.
+    let before_read = json(&get("/api/snapshot?slim=1", "").1);
+    conn.execute("UPDATE messages SET read_at = '2026-12-09T00:00:00Z', acked_at = '2026-12-09T00:00:00Z' WHERE thread_id = 't-528'", []).unwrap();
+    let after_read = json(&get("/api/snapshot?slim=1", "").1);
+    assert_ne!(before_read["snapshot_hash"], after_read["snapshot_hash"]);
+    let mail = after_read["mail"].as_array().unwrap().iter().find(|m| m["subject"] == "old mail").unwrap().clone();
+    assert_eq!(mail["read_at"], "2026-12-09T00:00:00Z");
+
     // 3. /api/history pages the closed rows the bounded snapshot left out, newest first, without overlap.
     let mut seen: Vec<i64> = items.iter().filter(|i| i["status"] != "open").map(|i| i["id"].as_i64().unwrap()).collect();
     let mut cursor = b["history"]["items"]["next_before"].as_str().unwrap().to_string();
@@ -32621,7 +32634,8 @@ fn test_528_bounded_history_series_and_static_caching() {
     let times: Vec<(String, i64)> = first["rows"].as_array().unwrap().iter()
         .map(|r| (r["updated_at"].as_str().unwrap().to_string(), r["id"].as_i64().unwrap())).collect();
     assert!(times.windows(2).all(|w| w[0] > w[1]), "newest first by (updated_at, id)");
-    for bad in ["/api/history?kind=asks", "/api/history?kind=items&before=nope"] {
+    for bad in ["/api/history?kind=asks", "/api/history?kind=items&before=nope", "/api/history?kind=items&before=2026~0",
+        "/api/history?kind=merges&before=x2026-11-01~5", "/api/history?kind=items&before=%7E7"] {
         assert!(get(bad, "").0.starts_with("HTTP/1.1 400"), "{bad}");
     }
 
