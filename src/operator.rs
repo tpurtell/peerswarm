@@ -1101,11 +1101,13 @@ pub fn load_operator_chat_overview(
 
         let last: Option<(i64, String, String, String, String, Option<String>)> = conn
             .query_row(
+                // The newest message either way, found with two `idx_messages_from_to` lookups (#531).
                 "SELECT id, from_peer, created_at, subject, body, context_refs_json
                  FROM messages
-                 WHERE (from_peer = 'operator' AND to_peer = ?1)
-                    OR (from_peer = ?1 AND to_peer = 'operator')
-                 ORDER BY id DESC LIMIT 1",
+                 WHERE id = (SELECT MAX(m) FROM (
+                     SELECT MAX(id) AS m FROM messages WHERE from_peer = 'operator' AND to_peer = ?1
+                     UNION ALL
+                     SELECT MAX(id) FROM messages WHERE from_peer = ?1 AND to_peer = 'operator'))",
                 params![peer_id],
                 |r| {
                     Ok((

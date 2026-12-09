@@ -9,7 +9,7 @@ use std::time::Duration;
 // Forward-only schema rule: every schema or column change (including any ensure_column) MUST bump SCHEMA_VERSION.
 // Keep migrations strictly additive while pre-guard v23 binaries may still open the DB: pre-guard v23 runs
 // CREATE/ALTER in autocommit before writing schema_meta.version, so destructive drops require retiring pre-guard binaries first.
-pub const SCHEMA_VERSION: &str = "25";
+pub const SCHEMA_VERSION: &str = "26";
 
 const SCHEMA_SQL: &str = r#"
 CREATE TABLE IF NOT EXISTS schema_meta (
@@ -685,6 +685,114 @@ CREATE TABLE IF NOT EXISTS openrouter_hourly_snapshots (
 );
 "#;
 
+// v26 (#531): hourly rollup of `token_deltas`, kept equal to the raw rows by triggers, so budget windows read whole
+// hours from about 6k rollup rows instead of up to 320k raw rows. `hour` is `substr(created_at, 1, 13)`
+// ("YYYY-MM-DDTHH"); readers take whole hours from here and the partial first hour from `token_deltas` (see
+// `usage::rollup_hour_bounds`), which keeps the exact `created_at >= since` string semantics. The triggers cover
+// INSERT, DELETE and the UPDATE of `sync_configured_peers`' default-account migration. The table is filled from
+// `token_deltas` once, in the migration transaction that creates it (`run_schema_migrations`).
+const TOKEN_ROLLUP_SQL: &str = r#"
+CREATE TABLE IF NOT EXISTS token_rollup_hourly (
+    peer_id TEXT NOT NULL,
+    account_id TEXT NOT NULL,
+    hour TEXT NOT NULL,
+    model TEXT NOT NULL,
+    is_subagent INTEGER NOT NULL,
+    input_tokens INTEGER NOT NULL,
+    cache_read_tokens INTEGER NOT NULL,
+    cache_write_tokens INTEGER NOT NULL,
+    output_tokens INTEGER NOT NULL,
+    row_count INTEGER NOT NULL,
+    PRIMARY KEY (peer_id, account_id, hour, model, is_subagent)
+) WITHOUT ROWID;
+
+CREATE TRIGGER IF NOT EXISTS trg_token_rollup_insert
+AFTER INSERT ON token_deltas
+BEGIN
+    INSERT INTO token_rollup_hourly
+        (peer_id, account_id, hour, model, is_subagent,
+         input_tokens, cache_read_tokens, cache_write_tokens, output_tokens, row_count)
+    VALUES (NEW.peer_id, NEW.account_id, substr(NEW.created_at, 1, 13), NEW.model, NEW.is_subagent,
+            NEW.input_tokens, NEW.cache_read_tokens, NEW.cache_write_tokens, NEW.output_tokens, 1)
+    ON CONFLICT (peer_id, account_id, hour, model, is_subagent) DO UPDATE SET
+        input_tokens = input_tokens + excluded.input_tokens,
+        cache_read_tokens = cache_read_tokens + excluded.cache_read_tokens,
+        cache_write_tokens = cache_write_tokens + excluded.cache_write_tokens,
+        output_tokens = output_tokens + excluded.output_tokens,
+        row_count = row_count + 1;
+END;
+
+CREATE TRIGGER IF NOT EXISTS trg_token_rollup_delete
+AFTER DELETE ON token_deltas
+BEGIN
+    UPDATE token_rollup_hourly SET
+        input_tokens = input_tokens - OLD.input_tokens,
+        cache_read_tokens = cache_read_tokens - OLD.cache_read_tokens,
+        cache_write_tokens = cache_write_tokens - OLD.cache_write_tokens,
+        output_tokens = output_tokens - OLD.output_tokens,
+        row_count = row_count - 1
+    WHERE peer_id = OLD.peer_id AND account_id = OLD.account_id AND hour = substr(OLD.created_at, 1, 13)
+      AND model = OLD.model AND is_subagent = OLD.is_subagent;
+    DELETE FROM token_rollup_hourly
+    WHERE peer_id = OLD.peer_id AND account_id = OLD.account_id AND hour = substr(OLD.created_at, 1, 13)
+      AND model = OLD.model AND is_subagent = OLD.is_subagent AND row_count <= 0;
+END;
+
+CREATE TRIGGER IF NOT EXISTS trg_token_rollup_update
+AFTER UPDATE OF peer_id, account_id, model, is_subagent, input_tokens, cache_read_tokens, cache_write_tokens,
+    output_tokens, created_at ON token_deltas
+BEGIN
+    UPDATE token_rollup_hourly SET
+        input_tokens = input_tokens - OLD.input_tokens,
+        cache_read_tokens = cache_read_tokens - OLD.cache_read_tokens,
+        cache_write_tokens = cache_write_tokens - OLD.cache_write_tokens,
+        output_tokens = output_tokens - OLD.output_tokens,
+        row_count = row_count - 1
+    WHERE peer_id = OLD.peer_id AND account_id = OLD.account_id AND hour = substr(OLD.created_at, 1, 13)
+      AND model = OLD.model AND is_subagent = OLD.is_subagent;
+    DELETE FROM token_rollup_hourly
+    WHERE peer_id = OLD.peer_id AND account_id = OLD.account_id AND hour = substr(OLD.created_at, 1, 13)
+      AND model = OLD.model AND is_subagent = OLD.is_subagent AND row_count <= 0;
+    INSERT INTO token_rollup_hourly
+        (peer_id, account_id, hour, model, is_subagent,
+         input_tokens, cache_read_tokens, cache_write_tokens, output_tokens, row_count)
+    VALUES (NEW.peer_id, NEW.account_id, substr(NEW.created_at, 1, 13), NEW.model, NEW.is_subagent,
+            NEW.input_tokens, NEW.cache_read_tokens, NEW.cache_write_tokens, NEW.output_tokens, 1)
+    ON CONFLICT (peer_id, account_id, hour, model, is_subagent) DO UPDATE SET
+        input_tokens = input_tokens + excluded.input_tokens,
+        cache_read_tokens = cache_read_tokens + excluded.cache_read_tokens,
+        cache_write_tokens = cache_write_tokens + excluded.cache_write_tokens,
+        output_tokens = output_tokens + excluded.output_tokens,
+        row_count = row_count + 1;
+END;
+
+CREATE INDEX IF NOT EXISTS idx_jobs_started ON jobs(started_at DESC, id DESC);
+CREATE INDEX IF NOT EXISTS idx_subagents_seen ON subagents(last_seen_at DESC, status);
+CREATE INDEX IF NOT EXISTS idx_messages_from_to ON messages(from_peer, to_peer, id);
+"#;
+
+/// The rollup triggers a v26+ database must have; a same-version open refuses a database that lacks one, because the
+/// rollup would drift from `token_deltas` without it.
+const TOKEN_ROLLUP_TRIGGERS: [&str; 3] = ["trg_token_rollup_insert", "trg_token_rollup_delete", "trg_token_rollup_update"];
+
+/// Fill `token_rollup_hourly` from every `token_deltas` row. Runs once, inside the migration transaction that creates
+/// the table (so no insert can fall between the fill and the triggers). One pass with an upsert into the small rollup
+/// keeps memory flat (about 7 MB peak, against about 110 MB for a GROUP BY sort): on the 845k-row live copy it took
+/// 0.5 s with a warm page cache and 3.3 s cold.
+const TOKEN_ROLLUP_BACKFILL_SQL: &str = "
+INSERT INTO token_rollup_hourly
+    (peer_id, account_id, hour, model, is_subagent,
+     input_tokens, cache_read_tokens, cache_write_tokens, output_tokens, row_count)
+SELECT peer_id, account_id, substr(created_at, 1, 13), model, is_subagent,
+       input_tokens, cache_read_tokens, cache_write_tokens, output_tokens, 1
+FROM token_deltas WHERE true
+ON CONFLICT (peer_id, account_id, hour, model, is_subagent) DO UPDATE SET
+    input_tokens = input_tokens + excluded.input_tokens,
+    cache_read_tokens = cache_read_tokens + excluded.cache_read_tokens,
+    cache_write_tokens = cache_write_tokens + excluded.cache_write_tokens,
+    output_tokens = output_tokens + excluded.output_tokens,
+    row_count = row_count + 1";
+
 // Version-marker protection under the forward-only additive rule: blocks older binaries from
 // downgrading schema_meta('version') via INSERT OR REPLACE or UPDATE. Because pre-guard v23
 // binaries execute CREATE/ALTER in autocommit before writing schema_meta.version, these triggers
@@ -760,6 +868,7 @@ fn declared_table_names() -> Vec<&'static str> {
         crate::github_intake::SCHEMA,
         crate::colab::SCHEMA,
         TRAILING_SCHEMA_SQL,
+        TOKEN_ROLLUP_SQL,
     ] {
         for line in sql.lines() {
             if let Some(rest) = line.trim().strip_prefix("CREATE TABLE IF NOT EXISTS ") {
@@ -814,6 +923,18 @@ fn verify_same_version_schema(conn: &Connection, target_version: &str) -> Result
             );
         }
     }
+    for trigger in TOKEN_ROLLUP_TRIGGERS {
+        let present: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'trigger' AND name = ?1)",
+            params![trigger],
+            |r| r.get(0),
+        )?;
+        if !present {
+            bail!(
+                "database schema v{target_version} is missing expected trigger '{trigger}'; refusing to open (the token rollup would drift)"
+            );
+        }
+    }
     crate::github_intake::verify_receipt_schema(conn)?;
     Ok(())
 }
@@ -864,6 +985,15 @@ fn run_schema_migrations(conn: &Connection) -> Result<()> {
         CREATE INDEX IF NOT EXISTS idx_items_gh_pr ON items(gh_pr_number);
         CREATE INDEX IF NOT EXISTS idx_merges_gh_pr ON merges(gh_pr_number);")?;
     conn.execute_batch(TRAILING_SCHEMA_SQL)?;
+    let had_rollup: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'token_rollup_hourly')",
+        [],
+        |r| r.get(0),
+    )?;
+    conn.execute_batch(TOKEN_ROLLUP_SQL)?;
+    if !had_rollup {
+        conn.execute(TOKEN_ROLLUP_BACKFILL_SQL, [])?;
+    }
     conn.execute_batch(VERSION_GUARD_TRIGGERS_SQL)?;
     Ok(())
 }
@@ -1811,7 +1941,7 @@ mod exact_review_scope_migration_tests {
             "central migration should wait for the active writer: {early_result:?}");
         result_rx.recv_timeout(Duration::from_secs(5)).unwrap().unwrap();
         worker.join().unwrap();
-        assert_eq!(get_meta(&conn, "version").as_deref(), Some("25"));
+        assert_eq!(get_meta(&conn, "version").as_deref(), Some(SCHEMA_VERSION));
         assert_eq!(get_meta(&conn, "test_writer").as_deref(), Some("24"));
         assert!(conn.prepare("SELECT base_sha FROM reviews").is_ok());
     }
@@ -1823,13 +1953,13 @@ mod exact_review_scope_migration_tests {
             let path = temp.path().join("test.db");
             let conn = open_db(&path).unwrap();
             fake_v24(&conn, guarded);
-            conn.execute_batch(
+            conn.execute_batch(&format!(
                 "INSERT INTO reviews (author_peer, reviewer_peer, head_sha, created_at, updated_at)
                    VALUES ('agy', 'codex', 'legacy-head', 't', 't');
                  CREATE TRIGGER reject_test_migration BEFORE INSERT ON schema_meta
-                   WHEN NEW.key='version' AND NEW.value='25'
+                   WHEN NEW.key='version' AND NEW.value='{SCHEMA_VERSION}'
                    BEGIN SELECT RAISE(ABORT, 'injected migration failure'); END;",
-            ).unwrap();
+            )).unwrap();
             drop(conn);
             assert!(open_db(&path).is_err());
             let conn = Connection::open(&path).unwrap();
@@ -1839,7 +1969,7 @@ mod exact_review_scope_migration_tests {
             drop(conn);
 
             let conn = open_db(&path).unwrap();
-            assert_eq!(get_meta(&conn, "version").as_deref(), Some("25"));
+            assert_eq!(get_meta(&conn, "version").as_deref(), Some(SCHEMA_VERSION));
             let row = crate::review::get_review(&conn, 1).unwrap();
             assert!(row.base_sha.is_none());
             assert_eq!(row.head_sha.as_deref(), Some("legacy-head"));
@@ -1856,5 +1986,177 @@ mod exact_review_scope_migration_tests {
         conn.execute_batch("ALTER TABLE reviews DROP COLUMN base_sha;").unwrap();
         drop(conn);
         assert!(open_db(&path).unwrap_err().to_string().contains("missing expected column 'reviews.base_sha'"));
+    }
+}
+
+#[cfg(test)]
+mod token_rollup_migration_tests {
+    //! #531 (v26): the rollup table, its triggers and three read indexes arrive in one migration transaction, filled
+    //! once from the existing `token_deltas` rows. Window sums against raw rows are tested in `usage::token_rollup_tests`.
+    use super::*;
+
+    const V26_OBJECTS: [(&str, &str); 7] = [
+        ("table", "token_rollup_hourly"),
+        ("trigger", "trg_token_rollup_insert"),
+        ("trigger", "trg_token_rollup_delete"),
+        ("trigger", "trg_token_rollup_update"),
+        ("index", "idx_jobs_started"),
+        ("index", "idx_subagents_seen"),
+        ("index", "idx_messages_from_to"),
+    ];
+
+    fn object_exists(conn: &Connection, kind: &str, name: &str) -> bool {
+        conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = ?1 AND name = ?2)",
+            params![kind, name],
+            |r| r.get(0),
+        )
+        .unwrap()
+    }
+
+    fn insert_rows(conn: &Connection, n: i64, offset: i64) {
+        for i in offset..offset + n {
+            conn.execute(
+                "INSERT INTO token_deltas (peer_id, account_id, model, is_subagent, input_tokens, cache_read_tokens,
+                                           cache_write_tokens, output_tokens, created_at)
+                 VALUES (?1, 'acc', ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                params![
+                    ["claude", "codex", "agy"][(i % 3) as usize],
+                    ["opus", ""][(i % 2) as usize],
+                    i % 4 / 3,
+                    i * 11,
+                    i * 101,
+                    i % 13,
+                    i * 3,
+                    format!("2026-12-{:02}T{:02}:{:02}:{:02}.{:03}Z", 1 + i % 9, i % 24, i % 60, (i * 7) % 60, i % 1000),
+                ],
+            )
+            .unwrap();
+        }
+    }
+
+    fn rollup_matches_raw(conn: &Connection) -> bool {
+        let diff: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM (
+                     SELECT * FROM (SELECT peer_id, account_id, substr(created_at, 1, 13), model, is_subagent,
+                                           SUM(input_tokens), SUM(cache_read_tokens), SUM(cache_write_tokens),
+                                           SUM(output_tokens), COUNT(*)
+                                    FROM token_deltas GROUP BY 1, 2, 3, 4, 5)
+                     EXCEPT SELECT * FROM token_rollup_hourly
+                     UNION ALL
+                     SELECT * FROM (SELECT * FROM token_rollup_hourly
+                                    EXCEPT SELECT peer_id, account_id, substr(created_at, 1, 13), model, is_subagent,
+                                                  SUM(input_tokens), SUM(cache_read_tokens), SUM(cache_write_tokens),
+                                                  SUM(output_tokens), COUNT(*)
+                                           FROM token_deltas GROUP BY 1, 2, 3, 4, 5))",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        diff == 0
+    }
+
+    /// Turn a fresh database back into v25: no rollup, no rollup triggers, no v26 indexes. With `keep_rollup`, the
+    /// rollup table and its triggers stay (a later migration must not fill it a second time).
+    fn fake_v25(conn: &Connection, keep_rollup: bool) {
+        conn.execute_batch(
+            "DROP TRIGGER trg_schema_meta_no_downgrade_insert;
+             DROP TRIGGER trg_schema_meta_no_downgrade_update;
+             DROP INDEX idx_jobs_started;
+             DROP INDEX idx_subagents_seen;
+             DROP INDEX idx_messages_from_to;
+             UPDATE schema_meta SET value = '25' WHERE key = 'version';",
+        )
+        .unwrap();
+        if !keep_rollup {
+            conn.execute_batch(
+                "DROP TRIGGER trg_token_rollup_insert;
+                 DROP TRIGGER trg_token_rollup_delete;
+                 DROP TRIGGER trg_token_rollup_update;
+                 DROP TABLE token_rollup_hourly;",
+            )
+            .unwrap();
+        }
+        conn.execute_batch(VERSION_GUARD_TRIGGERS_SQL).unwrap();
+    }
+
+    #[test]
+    fn v26_migration_fills_the_rollup_from_existing_rows_and_adds_the_indexes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("v25.db");
+        let conn = open_db(&path).unwrap();
+        insert_rows(&conn, 400, 0);
+        fake_v25(&conn, false);
+        // v25 writers keep adding rows with no trigger.
+        insert_rows(&conn, 300, 400);
+        for (kind, name) in V26_OBJECTS {
+            assert!(!object_exists(&conn, kind, name), "{kind} {name} should be gone in the v25 fixture");
+        }
+        drop(conn);
+
+        let conn = open_db(&path).unwrap();
+        assert_eq!(get_meta(&conn, "version").as_deref(), Some(SCHEMA_VERSION));
+        for (kind, name) in V26_OBJECTS {
+            assert!(object_exists(&conn, kind, name), "{kind} {name} missing after the v26 migration");
+        }
+        let rolled: i64 = conn.query_row("SELECT SUM(row_count) FROM token_rollup_hourly", [], |r| r.get(0)).unwrap();
+        assert_eq!(rolled, 700);
+        assert!(rollup_matches_raw(&conn));
+        insert_rows(&conn, 50, 700);
+        assert!(rollup_matches_raw(&conn));
+    }
+
+    #[test]
+    fn a_later_migration_does_not_fill_an_existing_rollup_twice() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("again.db");
+        let conn = open_db(&path).unwrap();
+        insert_rows(&conn, 200, 0);
+        fake_v25(&conn, true);
+        drop(conn);
+        let conn = open_db(&path).unwrap();
+        assert_eq!(get_meta(&conn, "version").as_deref(), Some(SCHEMA_VERSION));
+        let rolled: i64 = conn.query_row("SELECT SUM(row_count) FROM token_rollup_hourly", [], |r| r.get(0)).unwrap();
+        assert_eq!(rolled, 200);
+        assert!(rollup_matches_raw(&conn));
+    }
+
+    #[test]
+    fn a_failed_v26_migration_leaves_no_rollup_behind() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("fail.db");
+        let conn = open_db(&path).unwrap();
+        insert_rows(&conn, 100, 0);
+        fake_v25(&conn, false);
+        conn.execute_batch(&format!(
+            "CREATE TRIGGER reject_test_migration BEFORE INSERT ON schema_meta
+               WHEN NEW.key = 'version' AND NEW.value = '{SCHEMA_VERSION}'
+               BEGIN SELECT RAISE(ABORT, 'injected migration failure'); END;"
+        ))
+        .unwrap();
+        drop(conn);
+        assert!(open_db(&path).is_err());
+        let conn = Connection::open(&path).unwrap();
+        assert_eq!(get_meta(&conn, "version").as_deref(), Some(SCHEMA_VERSION));
+        for (kind, name) in V26_OBJECTS {
+            assert!(!object_exists(&conn, kind, name), "{kind} {name} survived a rolled-back migration");
+        }
+        conn.execute_batch("DROP TRIGGER reject_test_migration;").unwrap();
+        drop(conn);
+        let conn = open_db(&path).unwrap();
+        assert_eq!(get_meta(&conn, "version").as_deref(), Some(SCHEMA_VERSION));
+        assert!(rollup_matches_raw(&conn));
+    }
+
+    #[test]
+    fn same_version_open_refuses_a_missing_rollup_trigger() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("notrigger.db");
+        let conn = open_db(&path).unwrap();
+        conn.execute_batch("DROP TRIGGER trg_token_rollup_update;").unwrap();
+        drop(conn);
+        let err = open_db(&path).unwrap_err().to_string();
+        assert!(err.contains("missing expected trigger 'trg_token_rollup_update'"), "{err}");
     }
 }

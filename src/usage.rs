@@ -9121,6 +9121,28 @@ pub fn is_standby_available(
     }
 }
 
+/// Split a `created_at >= since` window into whole rollup hours and one raw partial hour (#531).
+///
+/// Returns `(first_hour, next_hour)`: `first_hour` is `since[..13]` ("YYYY-MM-DDTHH") and `next_hour` is the same
+/// string with its last byte raised by one. Every `created_at` that compares `>= since` (SQLite BINARY, byte order) is
+/// either in a rollup row with `hour > first_hour`, or a raw row with `since <= created_at < next_hour`; nothing else
+/// compares `>= since`. That is plain string order, so it holds for any stored format (fractional seconds, offsets,
+/// short strings), and the rollup's hours after `first_hour` include the current and any later hour. `None` (fall back
+/// to raw rows only) when `since` is too short or its 13th byte can't be raised.
+pub(crate) fn rollup_hour_bounds(since: &str) -> Option<(String, String)> {
+    let first = since.as_bytes().get(..13)?;
+    if !first.is_ascii() {
+        return None;
+    }
+    let last = *first.last()?;
+    if last >= 0x7f {
+        return None;
+    }
+    let mut next = first.to_vec();
+    *next.last_mut()? = last + 1;
+    Some((String::from_utf8(first.to_vec()).ok()?, String::from_utf8(next).ok()?))
+}
+
 fn sum_tokens(
     conn: &Connection,
     peer_id: &str,
@@ -9128,16 +9150,30 @@ fn sum_tokens(
     since_iso: &str,
     subagent_only: bool,
 ) -> Result<i64> {
-    let sql = if subagent_only {
-        "SELECT COALESCE(SUM(input_tokens + cache_read_tokens + cache_write_tokens + output_tokens), 0)
-         FROM token_deltas
-         WHERE peer_id = ?1 AND account_id = ?2 AND created_at >= ?3 AND is_subagent = 1"
-    } else {
-        "SELECT COALESCE(SUM(input_tokens + cache_read_tokens + cache_write_tokens + output_tokens), 0)
-         FROM token_deltas
-         WHERE peer_id = ?1 AND account_id = ?2 AND created_at >= ?3"
+    let sub = if subagent_only { " AND is_subagent = 1" } else { "" };
+    let val: i64 = match rollup_hour_bounds(since_iso) {
+        Some((first_hour, next_hour)) => {
+            let sql = format!(
+                "SELECT COALESCE(SUM(t), 0) FROM (
+                     SELECT input_tokens + cache_read_tokens + cache_write_tokens + output_tokens AS t
+                     FROM token_rollup_hourly
+                     WHERE peer_id = ?1 AND account_id = ?2 AND hour > ?4{sub}
+                     UNION ALL
+                     SELECT input_tokens + cache_read_tokens + cache_write_tokens + output_tokens
+                     FROM token_deltas
+                     WHERE peer_id = ?1 AND account_id = ?2 AND created_at >= ?3 AND created_at < ?5{sub})"
+            );
+            conn.query_row(&sql, params![peer_id, account_id, since_iso, first_hour, next_hour], |r| r.get(0))?
+        }
+        None => {
+            let sql = format!(
+                "SELECT COALESCE(SUM(input_tokens + cache_read_tokens + cache_write_tokens + output_tokens), 0)
+                 FROM token_deltas
+                 WHERE peer_id = ?1 AND account_id = ?2 AND created_at >= ?3{sub}"
+            );
+            conn.query_row(&sql, params![peer_id, account_id, since_iso], |r| r.get(0))?
+        }
     };
-    let val: i64 = conn.query_row(sql, params![peer_id, account_id, since_iso], |r| r.get(0))?;
     Ok(val)
 }
 
@@ -9148,18 +9184,22 @@ fn sum_usd(
     since_iso: &str,
     peer_default_model: Option<&str>,
 ) -> Result<f64> {
-    let mut stmt = conn.prepare(
-        "SELECT model,
-                COALESCE(SUM(input_tokens), 0),
-                COALESCE(SUM(cache_read_tokens), 0),
-                COALESCE(SUM(cache_write_tokens), 0),
-                COALESCE(SUM(output_tokens), 0)
-         FROM token_deltas
-         WHERE peer_id = ?1 AND account_id = ?2 AND created_at >= ?3
-         GROUP BY model",
-    )?;
     let mut total = 0.0;
-    let rows = stmt.query_map(params![peer_id, account_id, since_iso], |r| {
+    for (model, inp, cr, cw, out) in token_sums_by_model(conn, peer_id, account_id, since_iso)? {
+        total += token_cost_usd(peer_id, &model, peer_default_model, inp, cr, cw, out);
+    }
+    Ok(total)
+}
+
+/// Per-model `(model, input, cache_read, cache_write, output)` token sums of one account's `token_deltas` rows with
+/// `created_at >= since_iso`, in model order. Whole hours come from `token_rollup_hourly` (see [`rollup_hour_bounds`]).
+fn token_sums_by_model(
+    conn: &Connection,
+    peer_id: &str,
+    account_id: &str,
+    since_iso: &str,
+) -> Result<Vec<(String, i64, i64, i64, i64)>> {
+    let map = |r: &rusqlite::Row<'_>| {
         Ok((
             r.get::<_, String>(0)?,
             r.get::<_, i64>(1)?,
@@ -9167,12 +9207,44 @@ fn sum_usd(
             r.get::<_, i64>(3)?,
             r.get::<_, i64>(4)?,
         ))
-    })?;
-    for row in rows {
-        let (model, inp, cr, cw, out) = row?;
-        total += token_cost_usd(peer_id, &model, peer_default_model, inp, cr, cw, out);
-    }
-    Ok(total)
+    };
+    let rows = match rollup_hour_bounds(since_iso) {
+        Some((first_hour, next_hour)) => {
+            let mut stmt = conn.prepare(
+                "SELECT model, SUM(i), SUM(cr), SUM(cw), SUM(o) FROM (
+                     SELECT model, input_tokens AS i, cache_read_tokens AS cr,
+                            cache_write_tokens AS cw, output_tokens AS o
+                     FROM token_rollup_hourly
+                     WHERE peer_id = ?1 AND account_id = ?2 AND hour > ?4
+                     UNION ALL
+                     SELECT model, input_tokens, cache_read_tokens, cache_write_tokens, output_tokens
+                     FROM token_deltas
+                     WHERE peer_id = ?1 AND account_id = ?2 AND created_at >= ?3 AND created_at < ?5)
+                 GROUP BY model ORDER BY model",
+            )?;
+            let rows = stmt
+                .query_map(params![peer_id, account_id, since_iso, first_hour, next_hour], map)?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            rows
+        }
+        None => {
+            let mut stmt = conn.prepare(
+                "SELECT model,
+                        COALESCE(SUM(input_tokens), 0),
+                        COALESCE(SUM(cache_read_tokens), 0),
+                        COALESCE(SUM(cache_write_tokens), 0),
+                        COALESCE(SUM(output_tokens), 0)
+                 FROM token_deltas
+                 WHERE peer_id = ?1 AND account_id = ?2 AND created_at >= ?3
+                 GROUP BY model ORDER BY model",
+            )?;
+            let rows = stmt
+                .query_map(params![peer_id, account_id, since_iso], map)?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            rows
+        }
+    };
+    Ok(rows)
 }
 
 fn sum_usd_between(
@@ -9500,10 +9572,23 @@ pub fn list_subagents(
          ORDER BY CASE WHEN status = 'running' THEN 0 ELSE 1 END, last_seen_at DESC
          LIMIT ?2"
     } else {
+        // Running rows first, then the rest, each newest first. Two LIMITed arms walk `idx_subagents_seen`
+        // (last_seen_at DESC, status) instead of sorting the whole table (#531).
         "SELECT id, peer_id, parent_session_id, name, role, model, brief, worktree_path,
                 status, started_at, last_seen_at, ended_at, total_tokens, source_path
-         FROM subagents
-         ORDER BY CASE WHEN status = 'running' THEN 0 ELSE 1 END, last_seen_at DESC
+         FROM (
+             SELECT * FROM (
+                 SELECT id, peer_id, parent_session_id, name, role, model, brief, worktree_path,
+                        status, started_at, last_seen_at, ended_at, total_tokens, source_path, 0 AS grp
+                 FROM subagents WHERE status = 'running'
+                 ORDER BY last_seen_at DESC LIMIT ?1)
+             UNION ALL
+             SELECT * FROM (
+                 SELECT id, peer_id, parent_session_id, name, role, model, brief, worktree_path,
+                        status, started_at, last_seen_at, ended_at, total_tokens, source_path, 1 AS grp
+                 FROM subagents WHERE status <> 'running'
+                 ORDER BY last_seen_at DESC LIMIT ?1))
+         ORDER BY grp, last_seen_at DESC
          LIMIT ?1"
     };
     let mut stmt = conn.prepare(sql)?;
@@ -10868,6 +10953,309 @@ pub fn mark_notice_read(conn: &Connection, notice_id: i64) -> Result<(usize, Str
         params![at, notice_id],
     )?;
     Ok((changed, at))
+}
+
+#[cfg(test)]
+mod token_rollup_tests {
+    //! #531: the hourly rollup must give exactly the raw `token_deltas` sums, at every window edge, after inserts,
+    //! deletes, updates and the default-account migration.
+    use super::*;
+    use rand::rngs::StdRng;
+    use rand::{Rng, SeedableRng};
+
+    const PEERS: [&str; 2] = ["claude", "codex"];
+    const ACCOUNTS: [&str; 2] = ["a1", "a2"];
+    const MODELS: [&str; 3] = ["", "opus", "gpt-6.2-sol"];
+
+    fn base() -> DateTime<Utc> {
+        Utc.with_ymd_and_hms(2026, 12, 9, 12, 0, 0).unwrap()
+    }
+
+    /// A `created_at` in one of the shapes the table holds or could hold, with extra weight on hour edges.
+    fn random_created_at(rng: &mut StdRng) -> String {
+        let hour_edge = base() + ChronoDuration::hours(rng.gen_range(-100..30));
+        let t = match rng.gen_range(0..6) {
+            0 => hour_edge,
+            1 => hour_edge - ChronoDuration::milliseconds(1),
+            2 => hour_edge + ChronoDuration::seconds(1),
+            _ => base() + ChronoDuration::milliseconds(rng.gen_range(-100 * 3_600_000i64..30 * 3_600_000)),
+        };
+        match rng.gen_range(0..20) {
+            0 => t.to_rfc3339_opts(chrono::SecondsFormat::Secs, false), // "+00:00"
+            1 => t.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+            2 => t.with_timezone(&FixedOffset::east_opt(8 * 3600).unwrap()).to_rfc3339(),
+            3 => ["", "2026-12-0", "2026-12-09T1", "garbage"][rng.gen_range(0..4)].to_string(),
+            _ => t.to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+        }
+    }
+
+    fn insert_random_rows(conn: &Connection, rng: &mut StdRng, n: usize, account_override: Option<&str>) {
+        for _ in 0..n {
+            conn.execute(
+                "INSERT INTO token_deltas
+                    (peer_id, account_id, model, session_id, is_subagent,
+                     input_tokens, cache_read_tokens, cache_write_tokens, output_tokens, thinking_tokens, created_at)
+                 VALUES (?1, ?2, ?3, 's', ?4, ?5, ?6, ?7, ?8, 0, ?9)",
+                params![
+                    PEERS[rng.gen_range(0..PEERS.len())],
+                    account_override.unwrap_or(ACCOUNTS[rng.gen_range(0..ACCOUNTS.len())]),
+                    MODELS[rng.gen_range(0..MODELS.len())],
+                    rng.gen_range(0..2i64),
+                    rng.gen_range(0..200_000i64),
+                    rng.gen_range(0..2_000_000i64),
+                    rng.gen_range(0..50_000i64),
+                    rng.gen_range(0..40_000i64),
+                    random_created_at(rng),
+                ],
+            )
+            .unwrap();
+        }
+    }
+
+    /// The whole rollup table equals a GROUP BY over the raw rows.
+    fn assert_rollup_equals_raw(conn: &Connection) {
+        let read = |sql: &str| -> Vec<(String, String, String, String, i64, i64, i64, i64, i64, i64)> {
+            let mut stmt = conn.prepare(sql).unwrap();
+            let rows = stmt
+                .query_map([], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?, r.get(9)?))
+                })
+                .unwrap()
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .unwrap();
+            rows
+        };
+        let raw = read(
+            "SELECT peer_id, account_id, substr(created_at, 1, 13), model, is_subagent, SUM(input_tokens),
+                    SUM(cache_read_tokens), SUM(cache_write_tokens), SUM(output_tokens), COUNT(*)
+             FROM token_deltas GROUP BY 1, 2, 3, 4, 5 ORDER BY 1, 2, 3, 4, 5",
+        );
+        let rollup = read(
+            "SELECT peer_id, account_id, hour, model, is_subagent, input_tokens, cache_read_tokens,
+                    cache_write_tokens, output_tokens, row_count
+             FROM token_rollup_hourly ORDER BY 1, 2, 3, 4, 5",
+        );
+        assert!(!raw.is_empty());
+        assert_eq!(rollup, raw, "token_rollup_hourly differs from a GROUP BY over token_deltas");
+    }
+
+    fn raw_tokens(conn: &Connection, peer: &str, account: &str, since: &str, sub: bool) -> i64 {
+        let sql = format!(
+            "SELECT COALESCE(SUM(input_tokens + cache_read_tokens + cache_write_tokens + output_tokens), 0)
+             FROM token_deltas WHERE peer_id = ?1 AND account_id = ?2 AND created_at >= ?3{}",
+            if sub { " AND is_subagent = 1" } else { "" }
+        );
+        conn.query_row(&sql, params![peer, account, since], |r| r.get(0)).unwrap()
+    }
+
+    fn raw_by_model(conn: &Connection, peer: &str, account: &str, since: &str) -> Vec<(String, i64, i64, i64, i64)> {
+        let mut stmt = conn
+            .prepare(
+                "SELECT model, COALESCE(SUM(input_tokens), 0), COALESCE(SUM(cache_read_tokens), 0),
+                        COALESCE(SUM(cache_write_tokens), 0), COALESCE(SUM(output_tokens), 0)
+                 FROM token_deltas WHERE peer_id = ?1 AND account_id = ?2 AND created_at >= ?3
+                 GROUP BY model ORDER BY model",
+            )
+            .unwrap();
+        let rows = stmt
+            .query_map(params![peer, account, since], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap();
+        rows
+    }
+
+    /// Window starts the budget code could pass: random seconds, and every hour edge (exact, one second either side,
+    /// the last second of the hour) across the data, plus starts before and after all of it.
+    fn windows(rng: &mut StdRng) -> Vec<String> {
+        let fmt = |t: DateTime<Utc>| t.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let mut out: Vec<String> = (0..40)
+            .map(|_| fmt(base() + ChronoDuration::seconds(rng.gen_range(-110 * 3600i64..35 * 3600))))
+            .collect();
+        for h in -102i64..32 {
+            let edge = base() + ChronoDuration::hours(h);
+            out.push(fmt(edge));
+            out.push(fmt(edge - ChronoDuration::seconds(1)));
+            out.push(fmt(edge + ChronoDuration::seconds(1)));
+            out.push(fmt(edge + ChronoDuration::seconds(3599)));
+        }
+        out.push(fmt(base() - ChronoDuration::days(400)));
+        out.push(fmt(base() + ChronoDuration::days(400)));
+        out
+    }
+
+    fn assert_windows_equal_raw(conn: &Connection, rng: &mut StdRng, accounts: &[&str]) {
+        let wins = windows(rng);
+        let mut checked = 0;
+        for peer in PEERS {
+            for &account in accounts {
+                for since in &wins {
+                    assert!(rollup_hour_bounds(since).is_some(), "{since} should take the rollup path");
+                    for sub in [false, true] {
+                        assert_eq!(
+                            sum_tokens(conn, peer, account, since, sub).unwrap(),
+                            raw_tokens(conn, peer, account, since, sub),
+                            "sum_tokens {peer}/{account} since {since} subagent_only={sub}"
+                        );
+                    }
+                    let raw = raw_by_model(conn, peer, account, since);
+                    assert_eq!(
+                        token_sums_by_model(conn, peer, account, since).unwrap(),
+                        raw,
+                        "per-model sums {peer}/{account} since {since}"
+                    );
+                    let mut raw_usd = 0.0;
+                    for (model, i, cr, cw, o) in &raw {
+                        raw_usd += token_cost_usd(peer, model, Some("opus"), *i, *cr, *cw, *o);
+                    }
+                    let usd = sum_usd(conn, peer, account, since, Some("opus")).unwrap();
+                    assert_eq!(usd.to_bits(), raw_usd.to_bits(), "sum_usd {peer}/{account} since {since}");
+                    checked += 1;
+                }
+            }
+        }
+        assert!(checked > 1000);
+    }
+
+    #[test]
+    fn rollup_hour_bounds_split_on_the_hour_prefix() {
+        assert_eq!(
+            rollup_hour_bounds("2026-12-09T17:39:52Z"),
+            Some(("2026-12-09T17".to_string(), "2026-12-09T18".to_string()))
+        );
+        // The bound is a string bound, not a time: "T19" rises to "T1:", which still sorts above every "T19..." value.
+        assert_eq!(
+            rollup_hour_bounds("2026-12-09T19:00:00Z"),
+            Some(("2026-12-09T19".to_string(), "2026-12-09T1:".to_string()))
+        );
+        assert_eq!(rollup_hour_bounds("2026-12-09T1"), None);
+        assert_eq!(rollup_hour_bounds(""), None);
+    }
+
+    #[test]
+    fn rollup_windows_equal_raw_sums_after_inserts_deletes_and_updates() {
+        let tmp = tempfile::tempdir().unwrap();
+        let conn = crate::db::open_db(&tmp.path().join("rollup.db")).unwrap();
+        let mut rng = StdRng::seed_from_u64(531);
+        insert_random_rows(&conn, &mut rng, 3000, None);
+        assert_rollup_equals_raw(&conn);
+        assert_windows_equal_raw(&conn, &mut rng, &ACCOUNTS);
+
+        // Deletes: a third of the rows, some hours lose every row (their rollup rows must go, not stay at zero).
+        conn.execute("DELETE FROM token_deltas WHERE id % 3 = 0", []).unwrap();
+        conn.execute(
+            "DELETE FROM token_deltas WHERE substr(created_at, 1, 13) IN (SELECT substr(created_at, 1, 13) FROM token_deltas WHERE id % 17 = 1)",
+            [],
+        )
+        .unwrap();
+        assert_rollup_equals_raw(&conn);
+        let empty: i64 = conn
+            .query_row("SELECT COUNT(*) FROM token_rollup_hourly WHERE row_count <= 0", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(empty, 0);
+
+        // Updates of every rolled-up column, moving rows across hours, models, accounts and peers.
+        conn.execute(
+            "UPDATE token_deltas SET created_at = replace(created_at, 'T1', 'T0'), model = 'opus' WHERE id % 5 = 1",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE token_deltas SET account_id = 'a2', peer_id = 'codex', is_subagent = 1 - is_subagent WHERE id % 7 = 2",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE token_deltas SET input_tokens = input_tokens + 7, output_tokens = 0, cache_read_tokens = cache_read_tokens / 2,
+                                     cache_write_tokens = 3 WHERE id % 4 = 3",
+            [],
+        )
+        .unwrap();
+        // An update that touches no rolled-up column leaves the rollup alone.
+        conn.execute("UPDATE token_deltas SET session_id = 'moved', thinking_tokens = 9", []).unwrap();
+        insert_random_rows(&conn, &mut rng, 500, None);
+        assert_rollup_equals_raw(&conn);
+        assert_windows_equal_raw(&conn, &mut rng, &ACCOUNTS);
+    }
+
+    #[test]
+    fn rollup_follows_the_default_account_migration() {
+        let tmp = tempfile::tempdir().unwrap();
+        let head = "[project]\nname = \"test\"\nstate_dir = \"peerswarm.state\"\nmaster = \"claude\"\n\n\
+                    [peers.claude]\ncli = \"claude\"\nvendor = \"anthropic\"\nmodel = \"opus\"\n\n\
+                    [peers.codex]\ncli = \"codex\"\nvendor = \"openai\"\nmodel = \"gpt-6.2-sol\"\n";
+        std::fs::write(tmp.path().join("peerswarm.toml"), head).unwrap();
+        let ws = crate::config::Workspace::load_from_root(tmp.path().to_path_buf()).unwrap();
+        std::fs::create_dir_all(&ws.work_dir).unwrap();
+        let conn = crate::db::open_workspace_db(&ws).unwrap();
+        let mut rng = StdRng::seed_from_u64(1128);
+        insert_random_rows(&conn, &mut rng, 1500, Some("default"));
+        conn.execute(
+            "UPDATE accounts SET last_checked_at = '2026-12-09T00:00:00Z' WHERE account_id = 'default'",
+            [],
+        )
+        .unwrap();
+        assert_rollup_equals_raw(&conn);
+
+        // Named accounts arrive: sync_configured_peers moves every 'default' token row to the first one (a1).
+        let named = format!(
+            "{head}[[peers.claude.accounts]]\nid = \"a1\"\nplan_usd = 200\n[[peers.claude.accounts]]\nid = \"a2\"\nplan_usd = 200\n\
+             [[peers.codex.accounts]]\nid = \"a1\"\nplan_usd = 200\n[[peers.codex.accounts]]\nid = \"a2\"\nplan_usd = 200\n"
+        );
+        std::fs::write(tmp.path().join("peerswarm.toml"), named).unwrap();
+        let ws = crate::config::Workspace::load_from_root(tmp.path().to_path_buf()).unwrap();
+        crate::db::sync_configured_peers(&conn, &ws).unwrap();
+
+        let left: i64 = conn
+            .query_row("SELECT COUNT(*) FROM token_deltas WHERE account_id = 'default'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(left, 0, "the account migration should have moved every default row");
+        let left_rollup: i64 = conn
+            .query_row("SELECT COUNT(*) FROM token_rollup_hourly WHERE account_id = 'default'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(left_rollup, 0);
+        assert_rollup_equals_raw(&conn);
+        insert_random_rows(&conn, &mut rng, 300, None);
+        assert_rollup_equals_raw(&conn);
+        assert_windows_equal_raw(&conn, &mut rng, &["a1", "a2", "default"]);
+    }
+
+    #[test]
+    fn list_subagents_keeps_running_first_then_newest_order() {
+        let tmp = tempfile::tempdir().unwrap();
+        let conn = crate::db::open_db(&tmp.path().join("subagents.db")).unwrap();
+        let mut rng = StdRng::seed_from_u64(9367);
+        let now = Utc::now();
+        for i in 0..400i64 {
+            // Distinct last_seen_at values, some of them older than the 10-minute stale cut.
+            let seen = (now - ChronoDuration::milliseconds(i * 7_919 % 1_500_000))
+                .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+            let status = ["running", "running", "completed", "interrupted"][rng.gen_range(0..4)];
+            conn.execute(
+                "INSERT INTO subagents (id, peer_id, status, started_at, last_seen_at) VALUES (?1, ?2, ?3, ?4, ?4)",
+                params![format!("s{i}"), PEERS[(i % 2) as usize], status, seen],
+            )
+            .unwrap();
+        }
+        for limit in [1i64, 5, 30, 80, 399, 400, 1000] {
+            let got: Vec<String> = list_subagents(&conn, None, limit).unwrap().into_iter().map(|s| s.id).collect();
+            let mut stmt = conn
+                .prepare(
+                    "SELECT id FROM subagents
+                     ORDER BY CASE WHEN status = 'running' THEN 0 ELSE 1 END, last_seen_at DESC LIMIT ?1",
+                )
+                .unwrap();
+            let want: Vec<String> = stmt
+                .query_map(params![limit], |r| r.get(0))
+                .unwrap()
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .unwrap();
+            assert_eq!(got, want, "limit {limit}");
+        }
+        let running: i64 =
+            conn.query_row("SELECT COUNT(*) FROM subagents WHERE status = 'running'", [], |r| r.get(0)).unwrap();
+        assert!(running > 0 && running < 400, "the fixture needs both groups: {running} running");
+    }
 }
 
 #[cfg(test)]
@@ -14953,3 +15341,4 @@ premium = "gpt-6.2-astra"
         assert!(!standby_account_due(&ws_off, &conn, "agy", "birdwhiz", now));
     }
 }
+
