@@ -39,31 +39,39 @@ async function tellClients(msg) {
 // behind it; when it differs, it is stored for the next open and the open pages are told a newer one is ready.
 // With nothing cached yet, the network answer is the page. Only an HTML answer is ever stored under '/', so nothing
 // else can replace the shell.
-// Navigations are numbered. A network copy is stored only if no later navigation has already stored one, so a
-// slow answer from before a deploy cannot replace the newer page; and it is compared with what is stored at that
-// moment, not with what was stored when the navigation began. Storing is best effort: a full disk never turns a
-// good network answer into an error.
-// Writes go one after another through a single chain: the "is a later one stored?" check, the comparison and the
+// Navigations are numbered. A network copy is stored only if no later navigation has already stored the page or
+// found it already stored, so a slow answer from before a deploy cannot replace the newer page; and it is compared
+// with what is stored at that moment, not with what was stored when the navigation began. A navigation counts as
+// seen only once its write has succeeded (or nothing needed writing), so a failed write never shuts out an older
+// answer that is still newer than the stored page. Storing is best effort: a full disk never turns a good network
+// answer into an error.
+// Writes go one after another through a single chain: the "is a later one seen?" check, the comparison and the
 // write of one navigation all finish before the next navigation's begin, so two writes can never complete out of order.
-let SHELL_SEQ = 0, SHELL_STORED = 0, SHELL_WRITES = Promise.resolve();
-function storeShell(cache, seq, res) {
-  const run = SHELL_WRITES.then(() => storeShellNow(cache, seq, res));
-  SHELL_WRITES = run.catch(() => {});
-  return run;
+// The same ordering keeps the manifest's refreshes in order.
+function orderedWrites() {
+  let seq = 0, seen = 0, chain = Promise.resolve();
+  return {
+    next: () => ++seq,
+    // Runs write() for request number n unless a later one has already been seen; n is seen once write() succeeds.
+    store(n, write) {
+      const run = chain.then(async () => { if (n < seen) return; await write(); seen = n; });
+      chain = run.catch(() => {});
+      return chain;
+    },
+  };
 }
-async function storeShellNow(cache, seq, res) {
-  try {
-    if (seq < SHELL_STORED) return;
+const SHELL_WRITES = orderedWrites();
+function storeShell(cache, seq, res) {
+  let tell = false;
+  return SHELL_WRITES.store(seq, async () => {
     const stored = await cache.match('/');
     const changed = stored ? await shellChanged(stored, res.clone()) : true;
-    if (!changed || seq < SHELL_STORED) return;
-    SHELL_STORED = seq;
-    await cache.put('/', res);
-    if (stored) await tellClients({ type: 'shell-updated' });
-  } catch (_) {}
+    if (changed) await cache.put('/', res);
+    tell = changed && !!stored;
+  }).then(() => (tell ? tellClients({ type: 'shell-updated' }).catch(() => {}) : undefined));
 }
 async function shellResponse(event) {
-  const seq = ++SHELL_SEQ;
+  const seq = SHELL_WRITES.next();
   const cache = await caches.open(SHELL_CACHE);
   const cached = await cache.match('/');
   const live = fetch(event.request).then((res) => {
@@ -83,12 +91,17 @@ function withSnapshotCopyLock(fn) {
 }
 
 // The snapshot: always the network; a copy is kept so the next cold start can paint immediately
-// (the page marks cached data as stale until live data arrives).
-async function snapshotResponse(request) {
+// (the page marks cached data as stale until live data arrives). The copy may wait for the lock after the reply has
+// gone, so the fetch event is kept alive until it is written.
+async function snapshotResponse(event) {
+  const request = event.request;
   const cache = await caches.open(DATA_CACHE);
   try {
     const res = await fetch(request);
-    if (res && res.ok) { const copy = res.clone(); Promise.resolve(withSnapshotCopyLock(() => cache.put('/api/snapshot', copy))).catch(() => {}); }
+    if (res && res.ok) {
+      const copy = res.clone();
+      event.waitUntil(Promise.resolve().then(() => withSnapshotCopyLock(() => cache.put('/api/snapshot', copy))).catch(() => {}));
+    }
     // Signed out or refused: the copy kept for offline use belongs to a session that no longer exists.
     else if (res && (res.status === 401 || res.status === 403)) await withSnapshotCopyLock(() => cache.delete('/api/snapshot'));
     return res;
@@ -102,16 +115,49 @@ async function snapshotResponse(request) {
   }
 }
 
+// Cached first, refreshed behind it.
 async function staticResponse(event) {
   const request = event.request;
   const cache = await caches.open(SHELL_CACHE);
   const cached = await cache.match(request);
   const live = fetch(request).then((res) => {
-    if (res && res.ok) cache.put(request, res.clone());
+    if (res && res.ok) { const copy = res.clone(); event.waitUntil(Promise.resolve().then(() => cache.put(request, copy)).catch(() => {})); }
     return res;
   });
   if (!cached) return live;
   event.waitUntil(live.catch(() => {})); // refresh in the background; offline is not an error here
+  return cached;
+}
+
+// The manifest carries the workspace's name, which can change without a new build: it is never final. It is kept
+// under its plain path, cached first and refreshed behind it. A copy that an older worker kept under a ?v= address
+// still answers until the plain one is written, and is dropped only after that write succeeded (best effort: only a
+// failed write of the plain copy keeps a refresh from counting as seen). Refreshes are numbered and written in order,
+// so a slow, older answer never replaces a newer name.
+const MANIFEST = '/manifest.webmanifest', MANIFEST_WRITES = orderedWrites();
+async function manifestResponse(event) {
+  const n = MANIFEST_WRITES.next();
+  const cache = await caches.open(SHELL_CACHE);
+  const versioned = async () => (await cache.keys()).filter((k) => { const u = new URL(k.url); return u.pathname === MANIFEST && u.search; });
+  let cached = await cache.match(MANIFEST);
+  if (!cached) {
+    const old = (await versioned())[0];
+    if (old) cached = await cache.match(old);
+    // Another refresh may have written the plain copy and dropped the old one meanwhile.
+    if (!cached) cached = await cache.match(MANIFEST);
+  }
+  const live = fetch(event.request).then((res) => {
+    if (res && res.ok) {
+      const copy = res.clone();
+      event.waitUntil(MANIFEST_WRITES.store(n, async () => {
+        await cache.put(MANIFEST, copy);
+        try { for (const k of await versioned()) await cache.delete(k); } catch (_) {}
+      }));
+    }
+    return res;
+  });
+  if (!cached) return live;
+  event.waitUntil(live.catch(() => {}));
   return cached;
 }
 
@@ -155,8 +201,11 @@ self.addEventListener('fetch', (event) => {
   if (url.pathname === '/' || url.pathname === '/index.html') {
     event.respondWith(shellResponse(event)); // the app page only; a navigation to any other path goes to the network
   } else if (url.pathname === '/api/snapshot' && SNAPSHOT_READS.includes(url.search)) {
-    event.respondWith(snapshotResponse(req)); // kept under one key whichever shape the page asked for
-  } else if (url.pathname === '/manifest.webmanifest' || /^\/(icon-\d+|apple-touch-icon)\.png$/.test(url.pathname)) {
+    event.respondWith(snapshotResponse(event)); // kept under one key whichever shape the page asked for
+  } else if (url.pathname === '/manifest.webmanifest') {
+    // It carries the workspace's name, which can change without a new build: never final, kept under its plain path.
+    event.respondWith(manifestResponse(event));
+  } else if (/^\/(icon-\d+|apple-touch-icon)\.png$/.test(url.pathname)) {
     event.respondWith(/^\?v=[0-9a-f]{12}$/.test(url.search) ? versionedResponse(event) : staticResponse(event));
   }
   // Everything else (event streams, panes, logs, artifacts, search) is live only.

@@ -5026,8 +5026,9 @@ pub fn list_jobs(
 /// The query behind [`list_jobs_raw`]: the newest 100 jobs, live ones (running, staging, dispatching) first, each
 /// group newest first. It is two LIMITed arms joined with UNION ALL (#528, SQLite audit finding 4), so SQLite reads
 /// at most 100 rows of each group by index or rowid instead of sorting the whole table; the rows and their order are
-/// the same as `ORDER BY CASE WHEN status IN (live) THEN 0 ELSE 1 END, id DESC LIMIT 100`.
-fn list_jobs_raw_sql(clauses: &[String]) -> String {
+/// the same as `ORDER BY CASE WHEN status IN (live) THEN 0 ELSE 1 END, id DESC LIMIT 100`. Live jobs only
+/// (`include_finished` false) is the first arm alone: the second could never match (#543, review #1495).
+fn list_jobs_raw_sql(clauses: &[String], include_finished: bool) -> String {
     const LIVE: &str = "status IN ('running', 'staging', 'dispatching')";
     let arm = |group: &str, rank: u8| {
         let mut all = clauses.to_vec();
@@ -5037,6 +5038,9 @@ fn list_jobs_raw_sql(clauses: &[String]) -> String {
             all.join(" AND ")
         )
     };
+    if !include_finished {
+        return format!("SELECT {JOB_SELECT_COLS} FROM ({}) ORDER BY id DESC", arm(LIVE, 0));
+    }
     format!(
         "SELECT {JOB_SELECT_COLS} FROM ({} UNION ALL {}) ORDER BY live_rank, id DESC LIMIT 100",
         arm(LIVE, 0),
@@ -5064,7 +5068,7 @@ pub fn list_jobs_raw(
         clauses.push(format!("host = ?{}", vals.len() + 1));
         vals.push(rusqlite::types::Value::Text(h.to_string()));
     }
-    let sql = list_jobs_raw_sql(&clauses);
+    let sql = list_jobs_raw_sql(&clauses, include_finished);
     let mut stmt = conn.prepare(&sql)?;
     let rows = stmt.query_map(rusqlite::params_from_iter(vals), map_job)?;
     let mut out = Vec::new();
@@ -7569,6 +7573,18 @@ mod tests {
             }
         }
         assert!(checked > 300, "the fixture must exercise the 100-row limit");
+    }
+
+    /// #543 (review #1495 finding 5): a live-only list never runs the finished-jobs arm, whose filter would combine
+    /// the live filter with its negation; the rows are still those of the old query (see the test above).
+    #[test]
+    fn live_only_job_list_skips_the_finished_arm() {
+        let live = vec!["status IN ('running', 'staging', 'dispatching')".to_string()];
+        let sql = list_jobs_raw_sql(&live, false);
+        assert!(!sql.contains("UNION ALL") && !sql.contains("CASE WHEN"), "{sql}");
+        assert_eq!(sql.matches("LIMIT 100").count(), 1, "{sql}");
+        let all = list_jobs_raw_sql(&[], true);
+        assert!(all.contains("UNION ALL") && all.contains("CASE WHEN"), "{all}");
     }
 
     #[test]

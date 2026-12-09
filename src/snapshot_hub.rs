@@ -138,11 +138,20 @@ struct SlotState {
     rev: u64,
 }
 
+/// One variant's slot. `state` is only ever held for short reads and for publishing a finished build; `compute` is
+/// held while a build runs, so callers that need a new build wait for the one already running, while `changes_since`
+/// and callers that can reuse the latest build are never blocked by it (#543, as `serve_cache::TtlSlot`).
+#[derive(Default)]
+struct Slot {
+    state: Mutex<SlotState>,
+    compute: Mutex<()>,
+}
+
 /// The hub of one running server (one `version` counter) on one database.
 pub struct Hub {
     owner: Weak<AtomicU64>,
     db: PathBuf,
-    slots: Mutex<HashMap<Variant, Arc<Mutex<SlotState>>>>,
+    slots: Mutex<HashMap<Variant, Arc<Slot>>>,
 }
 
 /// The hub for this server. Servers are told apart by their `version` counter, so tests that run several servers in
@@ -228,7 +237,7 @@ impl Hub {
         Hub { owner: Weak::new(), db: PathBuf::new(), slots: Mutex::new(HashMap::new()) }
     }
 
-    fn slot(&self, variant: Variant) -> Arc<Mutex<SlotState>> {
+    fn slot(&self, variant: Variant) -> Arc<Slot> {
         let mut slots = self.slots.lock().unwrap_or_else(|e| e.into_inner());
         Arc::clone(slots.entry(variant).or_default())
     }
@@ -248,13 +257,23 @@ impl Hub {
         build: impl FnOnce() -> Result<Fresh>,
     ) -> Result<Arc<Built>> {
         let slot = self.slot(variant);
-        let mut st = slot.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(b) = st.latest.as_ref() {
-            if !force && b.freshness == fresh && now().saturating_duration_since(b.built_at) < MAX_REUSE {
-                return Ok(Arc::clone(b));
-            }
+        let reusable = || {
+            let st = slot.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.latest
+                .as_ref()
+                .filter(|b| !force && b.freshness == fresh && now().saturating_duration_since(b.built_at) < MAX_REUSE)
+                .cloned()
+        };
+        if let Some(b) = reusable() {
+            return Ok(b);
+        }
+        let _one = slot.compute.lock().unwrap_or_else(|e| e.into_inner());
+        // A build that finished while this caller waited may already be the one it needs.
+        if let Some(b) = reusable() {
+            return Ok(b);
         }
         let Fresh { mut value, snapshot_id, server_time } = build()?;
+        let mut st = slot.state.lock().unwrap_or_else(|e| e.into_inner());
         let at = now();
         let sections = Arc::new(publish(&mut st, &value, at));
         let entries = Arc::new(entry_hashes(&value));
@@ -291,7 +310,7 @@ impl Hub {
     /// among the last [`HISTORY_LEN`] published hashes.
     pub fn changes_since(&self, variant: Variant, base: &str, cur: &Built) -> Option<Changes> {
         let slot = self.slot(variant);
-        let st = slot.lock().unwrap_or_else(|e| e.into_inner());
+        let st = slot.state.lock().unwrap_or_else(|e| e.into_inner());
         let (_, old, old_entries) = st.history.iter().rev().find(|(h, _, _)| h == base)?;
         Some(diff(old, old_entries, &cur.sections, &cur.entries))
     }
@@ -600,6 +619,46 @@ mod tests {
         assert_eq!(builds.get(), 5, "force rebuilds");
         get(Freshness { fingerprint: "f".into(), edit_seq: 9, ..fresh(2) }, false, t0 + Duration::from_millis(900) + MAX_REUSE);
         assert_eq!(builds.get(), 6, "an old build is not reused");
+    }
+
+    /// #543 (review #1496): a rebuild runs outside the slot's state lock. While one is running, `changes_since` and a
+    /// caller that can reuse the latest build answer at once; a caller that needs a new build waits for it.
+    #[test]
+    fn a_rebuild_does_not_block_changes_since_or_a_reader_of_the_latest_build() {
+        use std::sync::mpsc;
+        let hub = Arc::new(Hub::new_detached());
+        let t0 = Instant::now();
+        let a = put(&hub, 1, t0, snap("10:00:00", "open", 5.0, 100, "MODERATE"));
+        let (started_tx, started_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let builder = {
+            let hub = Arc::clone(&hub);
+            std::thread::spawn(move || {
+                hub.get(V, fresh(2), false, move || {
+                    started_tx.send(()).unwrap();
+                    release_rx.recv().unwrap();
+                    Ok(Fresh { value: snap("10:00:01", "done", 5.0, 100, "MODERATE"), snapshot_id: String::new(), server_time: String::new() })
+                })
+                .unwrap()
+            })
+        };
+        started_rx.recv().unwrap();
+        // Both reads run on another thread, so a read that blocks fails the test instead of hanging it.
+        let (done_tx, done_rx) = mpsc::channel();
+        {
+            let (hub, a) = (Arc::clone(&hub), Arc::clone(&a));
+            std::thread::spawn(move || {
+                let since = hub.changes_since(V, &a.hash, &a).map(|c| c.changed);
+                let reused = hub.get(V, fresh(1), false, || panic!("must reuse the latest build")).unwrap();
+                done_tx.send((since, Arc::ptr_eq(&reused, &a))).unwrap();
+            });
+        }
+        let got = done_rx.recv_timeout(Duration::from_secs(5));
+        release_tx.send(()).unwrap();
+        let b = builder.join().unwrap();
+        assert_eq!(got, Ok((Some(Vec::new()), true)), "a running build blocked changes_since or a reader of the latest build");
+        assert_ne!(a.hash, b.hash);
+        assert_eq!(hub.changes_since(V, &a.hash, &b).unwrap().changed, vec!["items".to_string()], "the build was published");
     }
 
     #[test]

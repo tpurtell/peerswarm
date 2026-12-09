@@ -32683,7 +32683,7 @@ fn test_528_bounded_history_series_and_static_caching() {
     let tag = header(&hs, "ETag").unwrap();
     assert!(get("/api/series", &format!("If-None-Match: {tag}\r\n")).0.starts_with("HTTP/1.1 304"));
 
-    // 5. Static assets: ETag + 304, no-cache for the page, a day (or a year with ?v=) for icons; gzip-9.
+    // 5. Static assets: ETag + 304, no-cache for the page and the manifest, a day (or a year with ?v=) for icons; gzip-9.
     let (hp, page) = get("/", "Accept-Encoding: gzip\r\n");
     assert_eq!(header(&hp, "Cache-Control").as_deref(), Some("no-cache"));
     assert_eq!(header(&hp, "Content-Encoding").as_deref(), Some("gzip"));
@@ -32696,7 +32696,13 @@ fn test_528_bounded_history_series_and_static_caching() {
     let icon = manifest["icons"][0]["src"].as_str().unwrap().to_string();
     let v = icon.split_once("?v=").unwrap().1.to_string();
     assert_eq!(v.len(), 12);
-    assert_eq!(header(&hm, "Cache-Control").as_deref(), Some("public, max-age=86400"));
+    // #543: the manifest carries the workspace's name, which `?v=` does not cover, so it is always revalidated.
+    assert_eq!(header(&hm, "Cache-Control").as_deref(), Some("no-cache"));
+    let hmv = get(&format!("/manifest.webmanifest?v={v}"), "").0;
+    assert_eq!(header(&hmv, "Cache-Control").as_deref(), Some("no-cache"), "not immutable even with the asset version");
+    assert_eq!(manifest["name"], format!("PeerSwarm · {}", ws.config.project.name));
+    let mtag = header(&hm, "ETag").unwrap();
+    assert!(get("/manifest.webmanifest", &format!("If-None-Match: {mtag}\r\n")).0.starts_with("HTTP/1.1 304"));
     let (hi, bi) = get(&icon, "");
     assert!(hi.starts_with("HTTP/1.1 200") && bi.starts_with(b"\x89PNG"));
     assert_eq!(header(&hi, "Cache-Control").as_deref(), Some("public, max-age=31536000, immutable"));

@@ -2513,6 +2513,36 @@ fn handle_session_sse_stream(
     Ok(())
 }
 
+/// What a stream last read the shared build for: the server version, the change fingerprint and the newest saved
+/// edit, and whether a read is still owed. The marks advance only when the build was read; a failed read leaves one
+/// owed, whatever called for it (a moved mark, new chat or the first pass), so it is tried again on the next pass
+/// instead of using up the change (#543, reviews #1495 finding 7 and #1510 finding 1).
+#[derive(Default)]
+struct StreamMarks {
+    ver: u64,
+    fingerprint: String,
+    edit: u64,
+    owed: bool,
+}
+
+impl StreamMarks {
+    /// Is a read due: did anything the shared build depends on move since the stream last read it, or did the last
+    /// read fail?
+    fn due(&self, (ver, fingerprint, edit): (u64, &str, u64)) -> bool {
+        self.owed || ver != self.ver || fingerprint != self.fingerprint || edit != self.edit
+    }
+
+    /// Read the build for `cur`; the marks move to `cur` only if it succeeds, else a read stays owed.
+    fn look<T>(&mut self, (ver, fingerprint, edit): (u64, &str, u64), build: impl FnOnce() -> Result<T>) -> Option<T> {
+        let Ok(got) = build() else {
+            self.owed = true;
+            return None;
+        };
+        *self = StreamMarks { ver, fingerprint: fingerprint.to_string(), edit, owed: false };
+        Some(got)
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn handle_sse_stream(
     stream: &mut TcpStream,
@@ -2535,9 +2565,7 @@ fn handle_sse_stream(
     stream.write_all(headers.as_bytes())?;
     stream.flush()?;
 
-    let mut last_ver = 0u64;
-    let mut last_fingerprint = String::new();
-    let mut last_edit = 0u64;
+    let mut marks = StreamMarks::default();
     let mut fingerprint = String::new();
     let hub = snapshot_hub::hub_for(&ws.db_path, version);
     // The published hash this stream sent last (contract §1: the next tick's `base_hash`).
@@ -2662,15 +2690,19 @@ fn handle_sse_stream(
         let cur_edit = LAST_EDIT_SNAPSHOT_N.load(Ordering::SeqCst);
         // A version bump (collector pass or saved edit), a saved edit's snapshot id, or a write to chat, mail, events,
         // items, merges, reviews or asks (the fingerprint) all mean: look at the shared build now.
-        let moved = cur_ver != last_ver || fingerprint != last_fingerprint || cur_edit != last_edit;
-        if moved || chat_changed || ticks == 0 {
+        let cur = (cur_ver, fingerprint.as_str(), cur_edit);
+        if marks.due(cur) || chat_changed || ticks == 0 {
             if !sse_session_still_active(ws, sse_auth) {
                 break;
             }
-            last_ver = cur_ver;
-            last_fingerprint = fingerprint.clone();
-            last_edit = cur_edit;
-            if let Ok((_, built)) = shared_snapshot(ws, version, variant) {
+            let looked = marks.look(cur, || shared_snapshot(ws, version, variant));
+            if looked.is_none() && ticks % 5 == 0 {
+                // The build failed: it is tried again on the next pass; keep the connection alive meanwhile.
+                if stream.write_all(b": keepalive\n\n").is_err() || stream.flush().is_err() {
+                    break;
+                }
+            }
+            if let Some((_, built)) = looked {
                 let frame = if tick_mode {
                     // Contract §1: a small change notice; the page fetches what it needs (with `since=`).
                     let changed = match last_sent_hash.as_deref() {
@@ -3735,18 +3767,14 @@ fn build_history_json(ws: &Workspace, query: Option<&str>) -> std::result::Resul
         None => None,
     };
     let limit = parse_query_param(query, "limit").and_then(|l| l.parse::<usize>().ok()).unwrap_or(50).clamp(1, 200);
-    let older = |at: &str, id: i64| before.as_ref().is_none_or(|(b_at, b_id)| (at, id) < (b_at.as_str(), *b_id));
+    let before = before.as_ref().map(|(at, id)| (at.as_str(), *id));
     let fail = |e: anyhow::Error| (500u16, e.to_string());
     let conn = db::open_workspace_db(ws).map_err(fail)?;
     let mut scope = summarizer::SummaryScope::default();
+    // SQLite filters, orders and limits each page (#543); one row past the limit tells whether there is another page.
     let (summary_key, mut rows, next): (&str, Vec<serde_json::Value>, Option<String>) = match kind.as_str() {
         "items" => {
-            let mut all: Vec<crate::models::WorkItem> = pm::list_items(&conn, &pm::ItemFilter { include_closed: true, ..Default::default() })
-                .map_err(fail)?
-                .into_iter()
-                .filter(|i| CLOSED_ITEM_STATUSES.contains(&i.status.as_str()) && older(&i.updated_at, i.id))
-                .collect();
-            all.sort_by(|a, b| newest_first((&a.updated_at, a.id), (&b.updated_at, b.id)));
+            let mut all = pm::list_items_page(&conn, &CLOSED_ITEM_STATUSES, before, limit + 1).map_err(fail)?;
             let more = all.len() > limit;
             all.truncate(limit);
             let next = more.then(|| all.last().map(|i| history_cursor(&i.updated_at, i.id))).flatten();
@@ -3754,12 +3782,7 @@ fn build_history_json(ws: &Workspace, query: Option<&str>) -> std::result::Resul
             ("item", all.iter().filter_map(|i| serde_json::to_value(i).ok()).collect(), next)
         }
         "merges" => {
-            let mut all: Vec<crate::models::MergeEntry> = merge::list_merges(&conn, Some("all"))
-                .map_err(fail)?
-                .into_iter()
-                .filter(|m| FINISHED_MERGE_STATUSES.contains(&m.status.as_str()) && older(&m.updated_at, m.id))
-                .collect();
-            all.sort_by(|a, b| newest_first((&a.updated_at, a.id), (&b.updated_at, b.id)));
+            let mut all = merge::list_merges_page(&conn, &FINISHED_MERGE_STATUSES, before, limit + 1).map_err(fail)?;
             let more = all.len() > limit;
             all.truncate(limit);
             let next = more.then(|| all.last().map(|m| history_cursor(&m.updated_at, m.id))).flatten();
@@ -5850,7 +5873,7 @@ struct StaticAssets {
     icon180: StaticAsset,
     icon192: StaticAsset,
     icon512: StaticAsset,
-    /// 12 hex of the built-in files: `?v=<version>` on an icon or the manifest makes it immutable.
+    /// 12 hex of the built-in files: `?v=<version>` on an icon makes it immutable.
     version: String,
 }
 
@@ -5899,8 +5922,8 @@ fn precompress_static_assets() {
     }
 }
 
-/// Built-in PWA files (contract §7): ETag + 304, `no-cache` for the page and service worker, a day (or a year with a
-/// matching `?v=`) for icons and the manifest, precompressed bodies.
+/// Built-in PWA files (contract §7): ETag + 304, `no-cache` for the page, the service worker and the manifest, a day
+/// (or a year with a matching `?v=`) for icons, precompressed bodies.
 #[allow(clippy::too_many_arguments)]
 fn serve_static_asset(
     stream: &mut TcpStream,
@@ -5939,7 +5962,9 @@ fn serve_static_asset(
             })
             .to_string();
             manifest = StaticAsset::new(body.into_bytes(), "application/manifest+json; charset=utf-8", true);
-            (&manifest, long_lived)
+            // It carries the workspace's name, which `?v=` (the built-in files) does not cover: always revalidated, by
+            // its ETag (#543, review #1495 finding 9).
+            (&manifest, "no-cache")
         }
         _ => return write_response(stream, 404, "Not Found", "text/plain", b"Not Found"),
     };
@@ -6645,6 +6670,97 @@ fn hostname_string() -> String {
 mod tests {
     use super::*;
     use std::io::Cursor;
+
+    /// #543 (reviews #1495 finding 8, #1496 finding 2): `/api/history` pages come from SQLite (status, cursor, order and
+    /// limit in the query) and are exactly the pages the old in-memory filter made, ties on `updated_at` included.
+    #[test]
+    fn history_pages_from_sql_match_the_in_memory_filter() {
+        let tmp = tempfile::tempdir().unwrap();
+        let conn = db::open_db(&tmp.path().join("history.db")).unwrap();
+        let statuses = ["open", "done", "cancelled", "in_progress", "blocked"];
+        let merge_statuses = ["pending", "merged", "rejected", "testing", "approved"];
+        for id in 1..=157i64 {
+            // Few distinct times, so many rows tie on `updated_at` and the id decides; some times sort before others
+            // only bytewise ("2026-12-09T10:00:00Z" < "2026-12-09T10:00:00.5Z").
+            let at = format!("2026-12-{:02}T10:00:00{}", 1 + (id * 7) % 9, ["Z", ".5Z", "+08:00"][(id % 3) as usize]);
+            conn.execute(
+                "INSERT INTO items (id, title, status, created_at, updated_at) VALUES (?1, 't', ?2, ?3, ?3)",
+                rusqlite::params![id, statuses[(id % 5) as usize], at],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO merges (id, branch, submitted_by, status, created_at, updated_at) VALUES (?1, 'b', 'agy', ?2, ?3, ?3)",
+                rusqlite::params![id, merge_statuses[(id % 5) as usize], at],
+            )
+            .unwrap();
+        }
+        let all_items = pm::list_items(&conn, &pm::ItemFilter { include_closed: true, ..Default::default() }).unwrap();
+        let all_merges = merge::list_merges(&conn, Some("all")).unwrap();
+        let old = |rows: Vec<(String, i64, String)>, keep: &[&str], before: Option<(&str, i64)>, limit: usize| {
+            let mut rows: Vec<(String, i64)> = rows
+                .into_iter()
+                .filter(|(_, _, st)| keep.contains(&st.as_str()))
+                .filter(|(at, id, _)| before.is_none_or(|(b_at, b_id)| (at.as_str(), *id) < (b_at, b_id)))
+                .map(|(at, id, _)| (at, id))
+                .collect();
+            rows.sort_by(|a, b| newest_first((&a.0, a.1), (&b.0, b.1)));
+            rows.truncate(limit);
+            rows
+        };
+        let items = || all_items.iter().map(|i| (i.updated_at.clone(), i.id, i.status.clone())).collect::<Vec<_>>();
+        let merges = || all_merges.iter().map(|m| (m.updated_at.clone(), m.id, m.status.clone())).collect::<Vec<_>>();
+        let mut checked = 0;
+        for limit in [1usize, 4, 13, 201] {
+            for (name, keep) in [("items", &CLOSED_ITEM_STATUSES), ("merges", &FINISHED_MERGE_STATUSES)] {
+                // Walk every page from the start, each cursor taken from the last row of the page before.
+                let mut before: Option<(String, i64)> = None;
+                loop {
+                    let b = before.as_ref().map(|(at, id)| (at.as_str(), *id));
+                    let got: Vec<(String, i64)> = if name == "items" {
+                        pm::list_items_page(&conn, keep, b, limit).unwrap().into_iter().map(|i| (i.updated_at, i.id)).collect()
+                    } else {
+                        merge::list_merges_page(&conn, keep, b, limit).unwrap().into_iter().map(|m| (m.updated_at, m.id)).collect()
+                    };
+                    let want = old(if name == "items" { items() } else { merges() }, keep, b, limit);
+                    assert_eq!(got, want, "{name} limit={limit} before={before:?}");
+                    checked += got.len();
+                    match got.last() {
+                        Some(last) if got.len() == limit => before = Some(last.clone()),
+                        _ => break,
+                    }
+                }
+            }
+        }
+        assert!(checked > 4 * 2 * 50, "every page of both kinds at every limit: {checked}");
+    }
+
+    /// #543 (review #1495 finding 7): a failed build does not use up the change that called for it.
+    #[test]
+    fn a_failed_stream_build_is_retried_on_the_next_pass() {
+        let mut marks = StreamMarks::default();
+        let cur = (1, "fp-1", 0);
+        assert!(marks.due(cur));
+        assert_eq!(marks.look(cur, || Err::<u8, _>(anyhow::anyhow!("database is locked"))), None);
+        assert!(marks.due(cur), "the change is still pending after a failed build");
+        assert_eq!(marks.look(cur, || Ok(7)), Some(7));
+        assert!(!marks.due(cur), "read once it succeeded");
+        assert!(marks.due((1, "fp-2", 0)) && marks.due((2, "fp-1", 0)) && marks.due((1, "fp-1", 3)));
+    }
+
+    /// #543 (review #1510 finding 1): a read called for by new chat or the first pass, with the marks unchanged,
+    /// stays owed after it fails, and is no longer owed once one succeeds.
+    #[test]
+    fn a_failed_stream_build_with_unchanged_marks_stays_owed() {
+        let mut marks = StreamMarks::default();
+        let cur = (1, "fp-1", 0);
+        assert_eq!(marks.look(cur, || Ok(())), Some(()));
+        assert!(!marks.due(cur), "nothing moved");
+        // New chat (or the first pass) calls for a read although no mark moved; the build fails.
+        assert_eq!(marks.look(cur, || Err::<(), _>(anyhow::anyhow!("database is locked"))), None);
+        assert!(marks.due(cur), "the failed read is still owed on the next pass, with no new chat");
+        assert_eq!(marks.look(cur, || Ok(())), Some(()));
+        assert!(!marks.due(cur));
+    }
 
     #[test]
     fn etags_encodings_and_history_cursors_parse_strictly() {

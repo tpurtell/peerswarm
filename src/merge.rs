@@ -225,6 +225,25 @@ pub fn list_merges(conn: &Connection, status_filter: Option<&str>) -> Result<Vec
     Ok(out)
 }
 
+/// One `/api/history` page of merges (#543): status in `statuses`, `(updated_at, id)` below `before`, newest first, at
+/// most `limit`; filtered, ordered and limited by SQLite (see [`crate::db::history_page_sql`]).
+pub fn list_merges_page(
+    conn: &Connection,
+    statuses: &[&str],
+    before: Option<(&str, i64)>,
+    limit: usize,
+) -> Result<Vec<MergeEntry>> {
+    let (tail, values) = crate::db::history_page_sql("merges", "", statuses, before, limit);
+    let sql = format!(
+        "SELECT id, item_id, branch, base_branch, head_sha, submitted_by, claimed_by,
+                status, review_tier, reviewer_peer, closes_item, summary, note, gh_pr_number, created_at, updated_at
+         FROM merges {tail}"
+    );
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt.query_map(rusqlite::params_from_iter(values), map_merge)?;
+    Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+}
+
 pub fn list_merges_for_item(conn: &Connection, item_id: i64, limit: i64) -> Result<Vec<MergeEntry>> {
     let mut stmt = conn.prepare(
         "SELECT id, item_id, branch, base_branch, head_sha, submitted_by, claimed_by,
