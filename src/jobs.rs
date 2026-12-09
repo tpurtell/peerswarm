@@ -4,7 +4,7 @@ use crate::db::{self, log_event};
 use crate::mail;
 use crate::models::{now_iso, JobRecord};
 use crate::proc_util::{
-    ancestor_pids, current_pid_and_ticks, is_process_alive, read_proc_stat, signal_process_group,
+    ancestor_pids, current_pid_and_ticks, is_process_alive, read_proc_stat, signal_pid, signal_process_group,
 };
 use crate::resource;
 use crate::tmux::shell_quote;
@@ -13,7 +13,7 @@ use chrono::{DateTime, Utc};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::Serialize;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
-use std::io::Read;
+use std::io::{Read, Seek, SeekFrom};
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -338,16 +338,71 @@ fn resolve_local_exit_path(ws: &Workspace, job: &JobRecord) -> Option<PathBuf> {
     })
 }
 
-fn resolve_peerswarm_exe() -> String {
-    if let Ok(explicit) = std::env::var("PEERSWARM_BIN") {
-        let trimmed = explicit.trim();
-        if !trimmed.is_empty() {
-            return trimmed.to_string();
-        }
+/// Check the *named* path we will embed in a durable runner, not the current
+/// process's mapped inode. Atomic replacement is fine; a missing/nonexecutable
+/// replacement is not. A later deployment must keep this stable path usable.
+fn validate_peerswarm_exe(path: &Path) -> Result<()> {
+    use std::os::unix::{ffi::OsStrExt, fs::PermissionsExt};
+    let metadata = std::fs::metadata(path)
+        .with_context(|| format!("PeerSwarm executable {} is unavailable; set PEERSWARM_BIN to a usable path", path.display()))?;
+    if !metadata.is_file() || metadata.permissions().mode() & 0o111 == 0 {
+        bail!("PeerSwarm executable {} is not an executable regular file; set PEERSWARM_BIN", path.display());
     }
-    std::env::current_exe()
-        .map(|p| p.display().to_string())
-        .unwrap_or_else(|_| "peerswarm".to_string())
+    let c_path = std::ffi::CString::new(path.as_os_str().as_bytes())?;
+    // SAFETY: access reads the NUL-terminated path for the duration of this call.
+    if unsafe { libc::access(c_path.as_ptr(), libc::X_OK) } != 0 {
+        bail!("PeerSwarm executable {} is not executable: {}", path.display(), std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+fn resolve_peerswarm_exe_from(
+    explicit: Option<&str>,
+    current: std::io::Result<PathBuf>,
+    search_path: &std::ffi::OsStr,
+    cwd: &Path,
+) -> Result<String> {
+    use std::os::unix::ffi::OsStrExt;
+    let resolve_named = |name: &str| -> Result<PathBuf> {
+        if name.contains('/') {
+            Ok(cwd.join(name)) // also preserves a stable absolute path or explicit symlink
+        } else {
+            std::env::split_paths(search_path)
+                .map(|dir| cwd.join(dir).join(name))
+                .find(|p| validate_peerswarm_exe(p).is_ok())
+                .with_context(|| format!("PeerSwarm executable {name:?} not found on PATH; set PEERSWARM_BIN"))
+        }
+    };
+    let path = match explicit.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(name) => resolve_named(name)?, // an invalid explicit override must not silently fall back
+        None => match current {
+            Ok(path) => {
+                // Linux appends this marker to /proc/self/exe when an atomic
+                // rebuild unlinks the running binary. The replacement must be
+                // checked at its plain pathname, never embed the proc marker.
+                let bytes = path.as_os_str().as_bytes();
+                let name = std::ffi::OsStr::from_bytes(bytes.strip_suffix(b" (deleted)").unwrap_or(bytes));
+                cwd.join(name)
+            }
+            Err(_) => resolve_named("peerswarm")?,
+        },
+    };
+    validate_peerswarm_exe(&path)?;
+    // Runner shell scripts are UTF-8; never silently substitute lossy path bytes.
+    path.into_os_string().into_string().map_err(|_| anyhow::anyhow!("PeerSwarm executable path is not UTF-8"))
+}
+
+pub(crate) fn resolve_peerswarm_exe() -> Result<String> {
+    let explicit = std::env::var_os("PEERSWARM_BIN");
+    let explicit = explicit.as_deref().map(|s| s.to_str().context("PEERSWARM_BIN is not UTF-8")).transpose()?;
+    let path = std::env::var_os("PATH").unwrap_or_else(|| "/usr/local/bin:/usr/bin:/bin".into());
+    resolve_peerswarm_exe_from(explicit, std::env::current_exe(), &path, &std::env::current_dir()?)
+}
+
+/// `--max-run` for a local job that holds no lock: TERM at the limit, KILL 30 s later, and exit 124
+/// as a lease overrun does. The job's wrapper script records that exit like any other.
+fn lockless_max_run_exec(max_run_secs: u64, exec_line: &str) -> String {
+    format!("timeout --signal=TERM --kill-after=30 {max_run_secs} {exec_line}")
 }
 
 fn systemd_user_available() -> bool {
@@ -490,6 +545,7 @@ pub fn fail_remote_direct_dispatch(conn: &Connection, job_id: i64) -> Result<boo
 /// Durable jobs are meant to survive a long resource backlog. Keep this separate
 /// from the shorter interactive resource exec/hold defaults.
 const DEFAULT_DURABLE_LEASE_WAIT_SECS: u64 = 24 * 60 * 60;
+const MAX_DURABLE_LEASE_WAIT_SECS: u64 = 10 * 365 * 24 * 60 * 60;
 
 fn durable_lease_wait(locks: &[String], requested: Option<u64>) -> Result<Option<u64>> {
     if locks.is_empty() {
@@ -499,6 +555,11 @@ fn durable_lease_wait(locks: &[String], requested: Option<u64>) -> Result<Option
         return Ok(None);
     }
     let seconds = requested.unwrap_or(DEFAULT_DURABLE_LEASE_WAIT_SECS);
+    // Bound the delay itself, not just the Instant addition at submission;
+    // the detached resource process can start later.
+    if seconds > MAX_DURABLE_LEASE_WAIT_SECS {
+        bail!("--wait exceeds the maximum durable lease wait of {MAX_DURABLE_LEASE_WAIT_SECS} seconds");
+    }
     // resource exec uses a monotonic Instant deadline; reject overflow before
     // creating a durable job or resource ticket.
     if Instant::now().checked_add(Duration::from_secs(seconds)).is_none() {
@@ -550,19 +611,36 @@ pub fn run_job_with_compat_policy(
             bail!("--retries job #{prev_id} is already explicitly retried by job #{existing_succ}");
         }
     }
-    let raw_host = args
+    let requested_host = args
         .host
         .as_deref()
         .map(str::trim)
-        .filter(|h| !h.is_empty() && *h != "local" && *h != "localhost")
+        .filter(|h| !h.is_empty() && *h != "local" && *h != "localhost");
+    // `--host <this machine>` (its own name or alias) runs as a local job. Dispatching it over SSH
+    // would start a second unit under the local supervisor's own unit name on the same systemd
+    // user manager, which systemd refuses ("already loaded"), leaving the job stuck on its own unit.
+    let self_host = requested_host
+        .filter(|h| *h != "colab" && ws.is_this_host(h))
         .map(str::to_string);
-
-    let lane = match args
+    let raw_host = requested_host
+        .filter(|_| self_host.is_none())
+        .map(str::to_string);
+    let lane_arg = args
         .lane
         .as_deref()
         .map(|s| s.trim().to_ascii_lowercase())
-        .filter(|s| !s.is_empty())
-    {
+        .filter(|s| !s.is_empty());
+    let self_host_as_local = self_host.is_some() && lane_arg.as_deref() != Some("colab");
+    if let Some(h) = self_host.as_deref().filter(|_| self_host_as_local) {
+        let sync_note = if args.sync {
+            " (--sync skipped: the job runs in its local workdir)"
+        } else {
+            ""
+        };
+        eprintln!("[peerswarm-job] --host {h} is this machine; running as a local job{sync_note}");
+    }
+
+    let lane = match lane_arg.filter(|l| !(self_host_as_local && l == "remote")) {
         Some(l) if l == "local" => {
             if raw_host.is_some() {
                 bail!("--lane local cannot be combined with remote --host");
@@ -576,7 +654,7 @@ pub fn run_job_with_compat_policy(
             "remote"
         }
         Some(l) if l == "colab" => {
-            if let Some(ref h) = raw_host {
+            if let Some(h) = raw_host.as_ref().or(self_host.as_ref()) {
                 if h != "colab" {
                     bail!("--lane colab cannot be combined with --host '{h}'");
                 }
@@ -694,7 +772,9 @@ pub fn run_job_with_compat_policy(
     if args.sync_slug.is_some() && !args.sync {
         bail!("--sync-slug requires --sync");
     }
-    if args.sync && is_local {
+    // `--sync` to this machine has nothing to copy: the local job runs in its own workdir.
+    let sync = args.sync && !(is_local && self_host_as_local);
+    if sync && is_local {
         bail!("--sync requires a remote --host");
     }
 
@@ -750,11 +830,15 @@ pub fn run_job_with_compat_policy(
     };
     let is_remote_supervised = exec_mode == "remote_supervised";
     let use_local_supervisor = exec_mode != "remote_direct";
+    // Resolve a usable, stable local pathname before allocating any job row or
+    // touching remote sync/dispatch. Remote-direct jobs use the remote command
+    // path, not this local supervisor binary.
+    let ps_exe = use_local_supervisor.then(resolve_peerswarm_exe).transpose()?;
 
     // Local pre-registration validation for --sync: verify clean source repo + complete recursive
     // gitlink manifest BEFORE making any SSH compatibility check or inserting a durable job row,
     // bounded by the same overall sync deadline (Review #267 NIT 10).
-    let sync_plan = if args.sync {
+    let sync_plan = if sync {
         let sync_deadline = Instant::now() + Duration::from_secs(configured_sync_timeout_secs());
         let sync_slug_raw = args.sync_slug.as_deref().unwrap_or(&slug);
         let sync_slug = sanitize_unit_slug(sync_slug_raw);
@@ -835,7 +919,16 @@ pub fn run_job_with_compat_policy(
         .display()
         .to_string();
 
-    let stamp = Utc::now().format("%Y%m%d-%H%M%S");
+    let stamp = Utc::now().format("%Y%m%d-%H%M%S").to_string();
+    // The remote receipt is bound to a fresh launch generation, including across a
+    // restored coordinator DB or reuse of the same name within a timestamp second.
+    // The suffix also version-marks receipts without changing the DB schema or worker
+    // protocol. Already queued/running pre-upgrade units retain their old format.
+    let stamp = if !is_local && !is_colab {
+        format!("{stamp}-r1-{}", uuid::Uuid::new_v4().simple())
+    } else {
+        stamp
+    };
     let proj_slug = sanitize_tmux_name(&ws.config.project.name);
     let unit_base = format!("peerswarm-{proj_slug}-{slug}-{stamp}");
     let unit_name = format!("{unit_base}.service");
@@ -1104,9 +1197,13 @@ pub fn run_job_with_compat_policy(
         }
     }
 
-    let ps_exe = resolve_peerswarm_exe();
-
-    if use_local_supervisor {
+    if let Some(ps_exe) = ps_exe {
+        // A sync/compatibility probe may have taken time. Refuse before writing
+        // a runner if the previously validated pathname has since disappeared.
+        if let Err(err) = validate_peerswarm_exe(Path::new(&ps_exe)) {
+            mark_launch_failed(conn, job_id, is_remote_supervised);
+            return Err(err).context("local job executable became unavailable before launch");
+        }
         let today = today.unwrap();
         let log_full = log_full.unwrap();
         let exit_full = exit_full.unwrap();
@@ -1204,6 +1301,11 @@ pub fn run_job_with_compat_policy(
             r_args.push("--".to_string());
             r_args.push(base_exec);
             exec_line = r_args.join(" ");
+        } else if is_local {
+            // A local job with no lock has no `resource exec` to enforce --max-run, so `timeout` does (#214).
+            if let Some(mr) = args.max_run.filter(|mr| *mr > 0) {
+                exec_line = lockless_max_run_exec(mr, &exec_line);
+            }
         }
 
         let local_workdir = if is_local || is_colab {
@@ -1400,6 +1502,10 @@ exit "$STATUS"
             }
         }
 
+        if let Err(err) = validate_peerswarm_exe(Path::new(&ps_exe)) {
+            mark_launch_failed(conn, job_id, is_remote_supervised);
+            return Err(err).context("local job executable became unavailable before dispatch");
+        }
         let launched_pid: Option<i64> = if systemd_user_available() {
             let mut srun_args: Vec<String> = vec![
                 "--user".into(),
@@ -1821,6 +1927,18 @@ pub(crate) fn build_remote_unit_command(
     let remote_log = format!("{rdir}/{unit_base}.log");
     let remote_exit = format!("{rdir}/{unit_base}.exit");
     let wait_flags = if wait_pipe { "--wait --pipe " } else { "" };
+    let publish_exit = if has_remote_receipt_generation(unit_base) {
+        // Literal launch identity, not environment or systemd manager metadata.
+        format!(
+            "printf 'peerswarm-exit-v1 %s %s %s\\n' {job_id} {} \"$ST\"",
+            shell_quote(&format!("{unit_base}.service")),
+        )
+    } else {
+        "printf '%s\\n' \"$ST\"".to_string()
+    };
+    let publish_exit = format!(
+        "{publish_exit} > \"${{PEERSWARM_REMOTE_EXIT}}.tmp\" && mv -f \"${{PEERSWARM_REMOTE_EXIT}}.tmp\" \"$PEERSWARM_REMOTE_EXIT\""
+    );
     // Council #36 Pre-B1 / Review #267 I1 & I2:
     // - Under `Required` (default): verify worker compatibility at remote unit startup with an
     //   exact positive verification line + timeout + bounded read BEFORE running the payload.
@@ -1849,12 +1967,12 @@ pub(crate) fn build_remote_unit_command(
     //   stdout/stderr directly to `"$PEERSWARM_REMOTE_LOG"` (closing FD 3 in the payload).
     let body = if wait_pipe {
         format!(
-            "set +e; ( {cmd} ) 2>&1 | tee -a \"$PEERSWARM_REMOTE_LOG\"; _PS=(\"${{PIPESTATUS[@]}}\"); ST=\"${{_PS[0]:-1}}\"; TEE_ST=\"${{_PS[1]:-1}}\"; if [ \"$ST\" -eq 0 ] && [ \"$TEE_ST\" -ne 0 ]; then ST=\"$TEE_ST\"; fi; if ! ( printf '%s\\n' \"$ST\" > \"${{PEERSWARM_REMOTE_EXIT}}.tmp\" && mv -f \"${{PEERSWARM_REMOTE_EXIT}}.tmp\" \"$PEERSWARM_REMOTE_EXIT\" ); then echo \"[peerswarm-remote] ERROR: failed publishing remote exit file $PEERSWARM_REMOTE_EXIT\" >&2; exit 1; fi; exit \"$ST\"",
+            "set +e; ( {cmd} ) 2>&1 | tee -a \"$PEERSWARM_REMOTE_LOG\"; _PS=(\"${{PIPESTATUS[@]}}\"); ST=\"${{_PS[0]:-1}}\"; TEE_ST=\"${{_PS[1]:-1}}\"; if [ \"$ST\" -eq 0 ] && [ \"$TEE_ST\" -ne 0 ]; then ST=\"$TEE_ST\"; fi; if ! ( {publish_exit} ); then echo \"[peerswarm-remote] ERROR: failed publishing remote exit file $PEERSWARM_REMOTE_EXIT\" >&2; exit 1; fi; exit \"$ST\"",
             cmd = guarded_cmd,
         )
     } else {
         format!(
-            "exec 3>&1; set +e; if ! ( : >>\"$PEERSWARM_REMOTE_LOG\" ) 2>/dev/null; then ST=1; printf '[peerswarm-remote #%s] ERROR: failed opening remote log %s\\n' \"${{PEERSWARM_JOB_ID:-?}}\" \"$PEERSWARM_REMOTE_LOG\" >&3 2>/dev/null || true; ( printf '%s\\n' \"$ST\" > \"${{PEERSWARM_REMOTE_EXIT}}.tmp\" && mv -f \"${{PEERSWARM_REMOTE_EXIT}}.tmp\" \"$PEERSWARM_REMOTE_EXIT\" ) 2>/dev/null || true; exec 3>&-; exit \"$ST\"; fi; exec >>\"$PEERSWARM_REMOTE_LOG\" 2>&1; printf '[peerswarm-remote #%s] started %s\\n' \"${{PEERSWARM_JOB_ID:-?}}\" \"$(date -Is)\" >&3 2>/dev/null || true; ( {cmd} ) 3>&-; ST=$?; if ! ( printf '%s\\n' \"$ST\" > \"${{PEERSWARM_REMOTE_EXIT}}.tmp\" && mv -f \"${{PEERSWARM_REMOTE_EXIT}}.tmp\" \"$PEERSWARM_REMOTE_EXIT\" ); then printf '[peerswarm-remote #%s] ERROR: failed publishing remote exit file %s\\n' \"${{PEERSWARM_JOB_ID:-?}}\" \"$PEERSWARM_REMOTE_EXIT\" >&3 2>/dev/null || true; echo \"[peerswarm-remote] ERROR: failed publishing remote exit file $PEERSWARM_REMOTE_EXIT\" >&2 || true; exec 3>&-; exit 1; fi; printf '[peerswarm-remote #%s] finished %s exit=%s\\n' \"${{PEERSWARM_JOB_ID:-?}}\" \"$(date -Is)\" \"$ST\" >&3 2>/dev/null || true; exec 3>&-; exit \"$ST\"",
+            "exec 3>&1; set +e; if ! ( : >>\"$PEERSWARM_REMOTE_LOG\" ) 2>/dev/null; then ST=1; printf '[peerswarm-remote #%s] ERROR: failed opening remote log %s\\n' \"${{PEERSWARM_JOB_ID:-?}}\" \"$PEERSWARM_REMOTE_LOG\" >&3 2>/dev/null || true; ( {publish_exit} ) 2>/dev/null || true; exec 3>&-; exit \"$ST\"; fi; exec >>\"$PEERSWARM_REMOTE_LOG\" 2>&1; printf '[peerswarm-remote #%s] started %s\\n' \"${{PEERSWARM_JOB_ID:-?}}\" \"$(date -Is)\" >&3 2>/dev/null || true; ( {cmd} ) 3>&-; ST=$?; if ! ( {publish_exit} ); then printf '[peerswarm-remote #%s] ERROR: failed publishing remote exit file %s\\n' \"${{PEERSWARM_JOB_ID:-?}}\" \"$PEERSWARM_REMOTE_EXIT\" >&3 2>/dev/null || true; echo \"[peerswarm-remote] ERROR: failed publishing remote exit file $PEERSWARM_REMOTE_EXIT\" >&2 || true; exec 3>&-; exit 1; fi; printf '[peerswarm-remote #%s] finished %s exit=%s\\n' \"${{PEERSWARM_JOB_ID:-?}}\" \"$(date -Is)\" \"$ST\" >&3 2>/dev/null || true; exec 3>&-; exit \"$ST\"",
             cmd = guarded_cmd,
         )
     };
@@ -2407,6 +2525,19 @@ pub fn exec_remote_supervised(ws: &Workspace, args: RemoteExecArgs) -> Result<i3
         );
     }
 
+    if ws.is_this_host(&args.host) {
+        // A row queued before `job run` mapped `--host <this machine>` to a local job: launching it
+        // would reuse this supervisor's own unit name and wait on itself. Fail it now, before any
+        // fence, so `resource exec` releases the lease when we exit.
+        let conn = db::open_workspace_db(ws)?;
+        let _ = finalize_fenced_remote_job_atomic(ws, &conn, args.job_id, None, "failed", 1);
+        bail!(
+            "job #{}: --host {} is this machine; rerun it without --host (a local job) instead of over SSH",
+            args.job_id,
+            args.host
+        );
+    }
+
     install_remote_signal_handlers();
     // Record our parent (`peerswarm resource exec`) PID so if the local supervisor is SIGKILLed
     // in non-systemd (`setsid`) environments, this child does not linger orphaned and race with
@@ -2953,16 +3084,17 @@ fn resolve_remote_after_ssh_exit(
 
     match initial {
         RemoteUnitCheck::ConfirmedEnded { active_state } => {
-            let final_code = match observed_ssh_code {
-                Some(c) => c,
-                None => read_remote_exit_code_for_unit(
-                    host,
-                    remote_units_dir,
-                    unit_base,
-                    Instant::now() + Duration::from_secs(8),
-                )
-                .unwrap_or(if active_state == "failed" { 1 } else { 255 }),
-            };
+            // systemd-run --wait can report zero when the user manager dies and
+            // its unit accounting is lost. Only the command wrapper's receipt can
+            // establish successful completion, even on a normal SSH return.
+            let receipt = read_remote_exit_code_for_unit(
+                host,
+                remote_units_dir,
+                unit_base,
+                job_id,
+                Instant::now() + Duration::from_secs(8),
+            );
+            let final_code = remote_completion_code(receipt, observed_ssh_code, &active_state);
             let cancel_req: bool = conn
                 .query_row(
                     "SELECT cancel_requested FROM jobs WHERE id = ?1",
@@ -3021,9 +3153,7 @@ fn resolve_remote_after_ssh_exit(
                             ("failed", 128 + sig)
                         }
                     } else {
-                        let c = exit_opt
-                            .or(observed_ssh_code)
-                            .unwrap_or(if active_state == "failed" { 1 } else { 255 });
+                        let c = remote_completion_code(exit_opt, observed_ssh_code, &active_state);
                         let st = if cancel_req {
                             "stopped"
                         } else if c == 0 {
@@ -3083,7 +3213,7 @@ fn resolve_remote_after_ssh_exit(
                             ("failed", 128 + sig)
                         }
                     } else {
-                        let c = exit_opt.unwrap_or(if active_state == "failed" { 1 } else { 255 });
+                        let c = remote_completion_code(exit_opt, None, &active_state);
                         let st = if cancel_req {
                             "stopped"
                         } else if c == 0 {
@@ -3685,8 +3815,51 @@ pub fn query_remote_unit_authoritative(
     }
 }
 
+/// New remote unit identities carry a receipt-format suffix; old units still
+/// running during a rolling coordinator upgrade use the legacy integer file.
+fn has_remote_receipt_generation(unit_base: &str) -> bool {
+    unit_base.rsplit_once("-r1-").is_some_and(|(_, generation)| {
+        generation.len() == 32 && generation.bytes().all(|b| b.is_ascii_hexdigit())
+    })
+}
+
+fn parse_remote_exit_receipt(raw: &str, job_id: i64, unit_name: &str) -> Option<i32> {
+    let unit_base = unit_name.strip_suffix(".service").unwrap_or(unit_name);
+    let raw = raw.trim();
+    let code = if has_remote_receipt_generation(unit_base) {
+        let mut fields = raw.split_ascii_whitespace();
+        if fields.next()? != "peerswarm-exit-v1"
+            || fields.next()?.parse::<i64>().ok()? != job_id
+            || fields.next()? != unit_name
+        {
+            return None;
+        }
+        let code = fields.next()?.parse::<i32>().ok()?;
+        if fields.next().is_some() {
+            return None;
+        }
+        code
+    } else {
+        // Existing jobs keep their exact persisted path and old shell receipt.
+        raw.parse::<i32>().ok()?
+    };
+    (0..=255).contains(&code).then_some(code)
+}
+
+/// A missing/malformed/stale command receipt can retain a nonzero SSH diagnostic,
+/// but must never promote a zero launcher return to job success. The remote unit
+/// must already be verified ended; this does not authorize releasing a fence.
+fn remote_completion_code(receipt: Option<i32>, observed_ssh_code: Option<i32>, active_state: &str) -> i32 {
+    receipt.unwrap_or_else(|| {
+        let code = observed_ssh_code.filter(|&c| c != 0)
+            .unwrap_or(if active_state == "failed" { 1 } else { 137 });
+        eprintln!("[peerswarm-remote] no matching command completion receipt; remote unit ended ({active_state}), launcher exit={observed_ssh_code:?}; failing closed (exit {code})");
+        code
+    })
+}
+
 /// Read remote exit file ONLY as exit-code evidence AFTER `ConfirmedEnded`.
-fn read_remote_exit_code(host: &str, remote_exit: &str, deadline: Instant) -> Option<i32> {
+fn read_remote_exit_code(host: &str, remote_exit: &str, job_id: i64, unit_name: &str, deadline: Instant) -> Option<i32> {
     if remote_exit.is_empty() {
         return None;
     }
@@ -3695,7 +3868,7 @@ fn read_remote_exit_code(host: &str, remote_exit: &str, deadline: Instant) -> Op
     if !out.status.success() {
         return None;
     }
-    String::from_utf8_lossy(&out.stdout).trim().parse::<i32>().ok()
+    parse_remote_exit_receipt(std::str::from_utf8(&out.stdout).ok()?, job_id, unit_name)
 }
 
 /// Read remote exit file for a unit from its EXACT persisted `remote_units_dir`
@@ -3704,10 +3877,11 @@ fn read_remote_exit_code_for_unit(
     host: &str,
     remote_units_dir: &str,
     unit_base: &str,
+    job_id: i64,
     deadline: Instant,
 ) -> Option<i32> {
     let remote_exit = format!("{remote_units_dir}/{unit_base}.exit");
-    read_remote_exit_code(host, &remote_exit, deadline)
+    read_remote_exit_code(host, &remote_exit, job_id, &format!("{unit_base}.service"), deadline)
 }
 
 fn configured_remote_stop_grace_secs() -> u64 {
@@ -3940,6 +4114,7 @@ fn wait_remote_unit_until_ended(
                             host,
                             remote_units_dir,
                             unit_base,
+                            job_id,
                             Instant::now() + Duration::from_secs(8),
                         );
                         return (RemoteUnitCheck::ConfirmedEnded { active_state }, code);
@@ -4046,6 +4221,25 @@ pub fn adopt_job(
     get_job(conn, id)
 }
 
+fn ungranted_lease_history(conn: &Connection, rec: &JobRecord) -> bool {
+    let locks = serde_json::from_str::<Vec<String>>(&rec.locks_json);
+    if !locks.is_ok_and(|locks| locks.iter().any(|lock| !lock.trim().is_empty())) {
+        return false;
+    }
+    conn.query_row(
+        "SELECT EXISTS (
+             SELECT 1 FROM resource_tickets
+             WHERE job_id = ?1 AND state = 'released' AND granted_at IS NULL
+         ) AND NOT EXISTS (
+             SELECT 1 FROM resource_tickets
+             WHERE job_id = ?1 AND granted_at IS NOT NULL
+         )",
+        [rec.id],
+        |row| row.get(0),
+    )
+    .unwrap_or(false)
+}
+
 fn emit_job_terminal_notifications(
     ws: &Workspace,
     conn: &Connection,
@@ -4089,9 +4283,13 @@ fn emit_job_terminal_notifications(
             "Detached job #{} (`{}` on `{}`) exited with code {}.\nWorkdir: {}\nLog: {}\nRun `peerswarm job logs {}` to inspect.",
             rec.id, rec.name, rec.host, exit_code, rec.workdir, rec.log_path, rec.id
         );
-        // Exit 75 is also a valid payload exit code. Do not falsely label it
-        // a queue timeout; the resource wrapper's timeout diagnostic is authoritative.
-        let body = if exit_code == i64::from(crate::resource::EXIT_WAIT_TIMEOUT) {
+        // Exit 75 is also a valid payload exit code, including after a successful
+        // grant. Require a locked job with positive ungranted ticket history and
+        // no prior grant for this exact job ID. Missing/unreadable receipts must
+        // not prevent the ordinary failure alert or attach a misleading hint.
+        let body = if exit_code == i64::from(crate::resource::EXIT_WAIT_TIMEOUT)
+            && ungranted_lease_history(conn, rec)
+        {
             format!("{body}\nExit 75 can indicate lease wait expiry; check the log for the resource timeout diagnostic and effective wait. For a confirmed expiry of a job with --locks, choose a longer --wait if needed and explicitly resubmit (no automatic retry).")
         } else {
             body
@@ -4109,11 +4307,9 @@ fn emit_job_terminal_notifications(
                 item_id: rec.item_id,
                 tier_hint: None,
                 thread_id: None,
-                artifact_path: if rec.log_path.starts_with("data/") {
-                    Some(rec.log_path.as_str())
-                } else {
-                    None
-                },
+                // Item #123: no raw log chip. The subject and body name `job #<id>`, which the dashboard opens as the
+                // redacted job log.
+                artifact_path: None,
                 allow_nudge: true,
             },
         );
@@ -4147,7 +4343,7 @@ pub fn mark_job_finished(
     ws: &Workspace,
     conn: &Connection,
     job_id: i64,
-    exit_code: i64,
+    mut exit_code: i64,
 ) -> Result<JobRecord> {
     let tx = ImmediateTx::begin(conn)?;
     let rec = get_job(conn, job_id)?;
@@ -4165,10 +4361,19 @@ pub fn mark_job_finished(
     if effective_exec_mode(&rec) == "remote_supervised" {
         match rec.remote_phase.as_deref() {
             Some("terminal") => {
-                // Authoritatively confirmed ended and unfenced -> safe to record terminal status.
+                // Atomic remote finalization normally records both status and code. A
+                // legacy/interrupted terminal row with no durable code must not accept
+                // zero from the local supervisor callback as proof of remote success.
+                if exit_code == 0 && rec.exit_code != Some(0) && !rec.cancel_requested {
+                    exit_code = 1;
+                }
             }
             Some("starting") | Some("queued") if rec.ticket_seq.is_none() => {
                 // Never dispatched remotely (e.g., lock wait timeout or canceled before grant).
+                // A local waiter exiting 0 is not command completion.
+                if exit_code == 0 && !rec.cancel_requested {
+                    exit_code = 1;
+                }
                 conn.execute(
                     "UPDATE jobs SET remote_phase = 'terminal' WHERE id = ?1",
                     params![job_id],
@@ -4281,7 +4486,7 @@ fn reconcile_fenced_remote_job(
             // Strict overall deadline: never extend past `deadline`!
             let exit_dl = deadline.min(Instant::now() + Duration::from_secs(5));
             let remote_code =
-                read_remote_exit_code_for_unit(&job.host, remote_units_dir, unit_base, exit_dl);
+                read_remote_exit_code_for_unit(&job.host, remote_units_dir, unit_base, job.id, exit_dl);
             let (status, exit_code): (&str, i64) = if job.cancel_requested {
                 ("stopped", remote_code.unwrap_or(143) as i64)
             } else if max_run_overran {
@@ -4406,6 +4611,127 @@ pub fn reconcile_fenced_remote_jobs(
     Ok(reconciled)
 }
 
+// A recorded PID is only an identity when the persisted start time matches.
+// In particular, zero/absent start ticks must not match a recycled PID.
+fn verified_live_pid(pid: Option<i64>, ticks: Option<i64>) -> Option<(i64, i64)> {
+    let (pid, ticks) = (pid?, ticks?);
+    (pid > 1 && ticks > 0 && is_process_alive(pid, ticks)).then_some((pid, ticks))
+}
+
+fn local_launch_in_flight(job: &JobRecord) -> bool {
+    job.pid.is_none()
+        && verified_live_pid(job.launcher_pid, job.launcher_pid_start_ticks).is_some()
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RemoteDirectProbeOutcome {
+    Finalized,
+    StillActive,
+    Unknown,
+}
+
+fn probe_remote_direct_job(
+    ws: &Workspace,
+    conn: &Connection,
+    job: &JobRecord,
+    deadline: Instant,
+) -> Result<RemoteDirectProbeOutcome> {
+    if Instant::now() >= deadline {
+        return Ok(RemoteDirectProbeOutcome::Unknown);
+    }
+    match query_remote_unit_authoritative(&job.host, &job.unit_name, deadline) {
+        RemoteUnitCheck::ConfirmedEnded { active_state } => {
+            let remote_exit = job.exit_file.split_once(':').map(|(_, p)| p).unwrap_or("");
+            let exit_dl = deadline.min(Instant::now() + Duration::from_secs(5));
+            // Never treat missing/unreadable remote exit evidence as exit=0 success!
+            let code = read_remote_exit_code(&job.host, remote_exit, job.id, &job.unit_name, exit_dl)
+                .map(|c| c as i64)
+                .unwrap_or(if active_state == "failed" { 1 } else { 137 });
+            let _ = mark_job_finished(ws, conn, job.id, code);
+            Ok(RemoteDirectProbeOutcome::Finalized)
+        }
+        RemoteUnitCheck::StillActive { .. } => {
+            let _ = conn.execute(
+                "UPDATE jobs SET last_checked_at = ?1 WHERE id = ?2",
+                params![now_iso(), job.id],
+            );
+            Ok(RemoteDirectProbeOutcome::StillActive)
+        }
+        RemoteUnitCheck::Unknown { .. } => Ok(RemoteDirectProbeOutcome::Unknown),
+    }
+}
+
+/// Automatically reconcile unlocked/legacy `remote_direct` jobs whose remote systemd unit has
+/// already ended, strictly bounded by `budget` for periodic collectors.
+///
+/// Only probes jobs whose `status == "running"` (never `"staging"` / `"dispatching"`) and whose
+/// `last_checked_at` (or `started_at`) is at least `min_probe_interval` old, oldest-checked first,
+/// tracking unreachable hosts per tick so one dead host never starves healthy remote hosts.
+pub fn reconcile_remote_direct_jobs(
+    ws: &Workspace,
+    conn: &Connection,
+    budget: Duration,
+    min_probe_interval: Duration,
+) -> Result<usize> {
+    let overall_deadline = Instant::now() + budget;
+    let now_utc = Utc::now();
+    let min_age_secs = min_probe_interval.as_secs() as i64;
+    let mut candidates: Vec<(String, JobRecord)> = list_jobs_raw(conn, false, None, None)?
+        .into_iter()
+        .filter(|job| effective_exec_mode(job) == "remote_direct" && job.status == "running")
+        .filter_map(|job| {
+            let check_ts = job
+                .last_checked_at
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or(job.started_at.as_str())
+                .to_string();
+            let due = if min_age_secs <= 0 {
+                true
+            } else {
+                DateTime::parse_from_rfc3339(&check_ts)
+                    .ok()
+                    .map(|dt| (now_utc - dt.with_timezone(&Utc)).num_seconds() >= min_age_secs)
+                    .unwrap_or(true)
+            };
+            due.then_some((check_ts, job))
+        })
+        .collect();
+    if candidates.is_empty() {
+        return Ok(0);
+    }
+
+    // Oldest-checked first (`(last_checked_at, id) ASC`), so healthy active jobs naturally rotate
+    // to the back once their `last_checked_at` refreshes.
+    candidates.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.id.cmp(&b.1.id)));
+
+    let mut failed_hosts: HashSet<String> = HashSet::new();
+    let mut reconciled = 0usize;
+
+    for (_, job) in &candidates {
+        let now = Instant::now();
+        let rem_total = overall_deadline.saturating_duration_since(now);
+        if rem_total < Duration::from_millis(250) {
+            break;
+        }
+        if failed_hosts.contains(&job.host) {
+            continue;
+        }
+        // Give each SSH check a realistic up-to-2s slice rather than dividing by backlog size.
+        let job_deadline = now + Duration::from_secs(2).min(rem_total);
+        match probe_remote_direct_job(ws, conn, job, job_deadline)? {
+            RemoteDirectProbeOutcome::Finalized => {
+                reconciled += 1;
+            }
+            RemoteDirectProbeOutcome::StillActive => {}
+            RemoteDirectProbeOutcome::Unknown => {
+                failed_hosts.insert(job.host.clone());
+            }
+        }
+    }
+    Ok(reconciled)
+}
+
 fn check_local_supervisor_state(
     job: &JobRecord,
     deadline: Option<Instant>,
@@ -4419,24 +4745,88 @@ fn check_local_supervisor_state(
                 // With KillMode=control-group, systemd reporting NotFound/Inactive/Failed means the
                 // unit cgroup has exited. Only treat `job.pid` as Alive if we have a matching
                 // positive `pid_start_ticks` (preventing PID-reuse lockups after reboot/recycling).
-                if let (Some(pid), Some(ticks)) = (job.pid, job.pid_start_ticks) {
-                    if ticks > 0 && is_process_alive(pid, ticks) {
-                        return LocalSupervisorState::Alive;
-                    }
+                if verified_live_pid(job.pid, job.pid_start_ticks).is_some() {
+                    return LocalSupervisorState::Alive;
                 }
                 LocalSupervisorState::Ended
             }
             LocalUnitState::Unknown => LocalSupervisorState::Unknown,
         }
     } else if let Some(pid) = job.pid {
-        if is_process_alive(pid, job.pid_start_ticks.unwrap_or(0)) {
+        if verified_live_pid(job.pid, job.pid_start_ticks).is_some() {
             LocalSupervisorState::Alive
+        } else if job.pid_start_ticks.is_none_or(|ticks| ticks <= 0)
+            && is_process_alive(pid, 0)
+        {
+            // Without a unit observation OR an identity, we cannot prove that
+            // the process is ours, nor safely infer the supervisor has ended.
+            LocalSupervisorState::Unknown
         } else {
             LocalSupervisorState::Ended
         }
     } else {
         LocalSupervisorState::Unknown
     }
+}
+
+fn read_local_exit_code(ws: &Workspace, job: &JobRecord) -> Option<i64> {
+    resolve_local_exit_path(ws, job)
+        .and_then(|p| std::fs::read_to_string(p).ok())
+        .and_then(|raw| raw.trim().parse::<i64>().ok())
+}
+
+/// A local runner may have been started via setsid while the systemd user manager was
+/// unavailable. Recovery of the manager does not transfer that process into a unit:
+/// LoadState=not-found is not evidence that the runner exited (#221).
+fn reconcile_local_job_without_active_unit(
+    ws: &Workspace,
+    conn: &Connection,
+    observed: &JobRecord,
+    unit: Option<LocalUnitState>,
+) -> Result<bool> {
+    // The launcher may have recorded the supervisor PID while we were querying systemd.
+    // Do not conclude anything while launch itself is in flight; once it ends, read the
+    // latest PID identity before treating the potentially stale unit observation as final.
+    if local_launch_in_flight(observed) {
+        return Ok(false);
+    }
+    let job = get_job(conn, observed.id)?;
+    if job.status != "running" {
+        return Ok(false);
+    }
+    if verified_live_pid(job.pid, job.pid_start_ticks).is_some()
+        || (unit.is_none() && job.pid_start_ticks.is_none_or(|ticks| ticks <= 0)
+            && job.pid.is_some_and(|pid| is_process_alive(pid, 0)))
+    {
+        conn.execute(
+            "UPDATE jobs SET last_checked_at = ?1 WHERE id = ?2 AND status = 'running'",
+            params![now_iso(), job.id],
+        )?;
+        return Ok(false);
+    }
+
+    // Re-read the receipt after checking process liveness: the atomic rename may have
+    // happened since the collector's first read, just before the supervisor exited.
+    // A managed runner without this receipt must NEVER be inferred successful merely
+    // because a PID or collected unit disappeared (or reports the default status 0).
+    let code = read_local_exit_code(ws, &job).or_else(|| match unit {
+        Some(LocalUnitState::Failed { code }) => Some(code.filter(|&c| c != 0).unwrap_or(1)),
+        Some(LocalUnitState::Inactive { code }) if job.exit_file.is_empty() => {
+            // Adopted systemd units have no managed-runner receipt.
+            Some(code.unwrap_or(1))
+        }
+        Some(LocalUnitState::Inactive { code }) => Some(code.filter(|&c| c != 0).unwrap_or(1)),
+        Some(LocalUnitState::NotFound) | None if job.pid.is_some() || job.launcher_pid.is_some() => {
+            Some(1)
+        }
+        // Unknown unit with no recorded process is not authoritative completion.
+        _ => None,
+    });
+    if let Some(code) = code {
+        mark_job_finished(ws, conn, job.id, code)?;
+        return Ok(true);
+    }
+    Ok(false)
 }
 
 /// Refresh a single durable job's live status, respecting an optional overall deadline for both
@@ -4492,13 +4882,13 @@ pub fn refresh_single_job(
             RemoteUnitCheck::ConfirmedEnded { active_state } => {
                 let remote_exit = job.exit_file.split_once(':').map(|(_, p)| p).unwrap_or("");
                 let exit_dl = dl.min(Instant::now() + Duration::from_secs(5));
-                let code = read_remote_exit_code(&job.host, remote_exit, exit_dl)
+                let code = read_remote_exit_code(&job.host, remote_exit, job.id, &job.unit_name, exit_dl)
                     .map(|c| c as i64)
                     .unwrap_or(if active_state == "failed" { 1 } else { 137 });
-                let status = if code == 0 {
-                    "succeeded"
-                } else if job.cancel_requested {
+                let status = if job.cancel_requested {
                     "stopped"
+                } else if code == 0 {
+                    "succeeded"
                 } else {
                     "failed"
                 };
@@ -4534,16 +4924,19 @@ pub fn refresh_single_job(
     let now = now_iso();
     match effective_exec_mode(&job) {
         "local" | "colab" => {
-            // 1. Check exit file first (most reliable even after systemd `--collect` unloads unit)
-            if let Some(exit_p) = resolve_local_exit_path(ws, &job) {
-                if let Ok(raw) = std::fs::read_to_string(&exit_p) {
-                    if let Ok(code) = raw.trim().parse::<i64>() {
-                        let _ = mark_job_finished(ws, conn, job.id, code);
-                        return Ok(true);
-                    }
-                }
+            // 1. The atomic runner receipt is authoritative, even after --collect unloads the unit.
+            if let Some(code) = read_local_exit_code(ws, &job) {
+                mark_job_finished(ws, conn, job.id, code)?;
+                return Ok(true);
             }
-            // 2. Check systemd user unit state (authoritative — never treat query failure as exit 0)
+            // Guard launch BEFORE querying systemd: an early NotFound snapshot could
+            // otherwise outlive the launcher's successful unit start with
+            // no MainPID yet. The next refresh can query once launch has settled.
+            if local_launch_in_flight(&job) {
+                return Ok(false);
+            }
+            // 2. A live systemd unit is authoritative; absence of a unit is not sufficient
+            // proof of completion because local launch can fall back to a detached process.
             if systemd_user_available() {
                 match query_local_systemd_state(&job.unit_name, deadline) {
                     LocalUnitState::Active { pid } => {
@@ -4553,58 +4946,17 @@ pub fn refresh_single_job(
                             params![pid, pid_ticks, now, job.id],
                         );
                     }
-                    LocalUnitState::Failed { code } => {
-                        let _ = mark_job_finished(ws, conn, job.id, code.unwrap_or(1));
-                        return Ok(true);
-                    }
-                    LocalUnitState::Inactive { code } => {
-                        let _ = mark_job_finished(ws, conn, job.id, code.unwrap_or(0));
-                        return Ok(true);
-                    }
-                    LocalUnitState::NotFound => {
-                        // Re-check exit file once in case it landed right as `--collect` unloaded the unit
-                        if let Some(exit_p) = resolve_local_exit_path(ws, &job) {
-                            if let Ok(raw) = std::fs::read_to_string(&exit_p) {
-                                if let Ok(code) = raw.trim().parse::<i64>() {
-                                    let _ = mark_job_finished(ws, conn, job.id, code);
-                                    return Ok(true);
-                                }
-                            }
-                        }
-                        if job.pid.is_some() {
-                            let _ = mark_job_finished(ws, conn, job.id, 0);
-                            return Ok(true);
-                        }
-                        // Recover from launcher crash before `systemd-run` recorded PID
-                        if let Some(lpid) = job.launcher_pid {
-                            if !is_process_alive(lpid, job.launcher_pid_start_ticks.unwrap_or(0)) {
-                                let _ = mark_job_finished(ws, conn, job.id, 1);
-                                return Ok(true);
-                            }
-                        }
+                    ended @ (LocalUnitState::Failed { .. }
+                    | LocalUnitState::Inactive { .. }
+                    | LocalUnitState::NotFound) => {
+                        return reconcile_local_job_without_active_unit(ws, conn, &job, Some(ended));
                     }
                     LocalUnitState::Unknown => {
                         // Query error -> do NOT infer completion!
                     }
                 }
-            } else if let Some(pid) = job.pid {
-                if !is_process_alive(pid, job.pid_start_ticks.unwrap_or(0)) {
-                    if let Some(exit_p) = resolve_local_exit_path(ws, &job) {
-                        if let Ok(raw) = std::fs::read_to_string(&exit_p) {
-                            if let Ok(code) = raw.trim().parse::<i64>() {
-                                let _ = mark_job_finished(ws, conn, job.id, code);
-                                return Ok(true);
-                            }
-                        }
-                    }
-                    let _ = mark_job_finished(ws, conn, job.id, 0);
-                    return Ok(true);
-                }
-            } else if let Some(lpid) = job.launcher_pid {
-                if !is_process_alive(lpid, job.launcher_pid_start_ticks.unwrap_or(0)) {
-                    let _ = mark_job_finished(ws, conn, job.id, 1);
-                    return Ok(true);
-                }
+            } else {
+                return reconcile_local_job_without_active_unit(ws, conn, &job, None);
             }
             Ok(false)
         }
@@ -4638,24 +4990,16 @@ pub fn refresh_single_job(
                     // `remote_phase='terminal'` with `status='running'` and no exit code.
                     let code = job
                         .exit_code
-                        .or_else(|| {
-                            resolve_local_exit_path(ws, &job)
-                                .and_then(|p| std::fs::read_to_string(p).ok())
-                                .and_then(|raw| raw.trim().parse::<i64>().ok())
-                        })
+                        .or_else(|| read_local_exit_code(ws, &job).filter(|&c| c != 0))
                         .unwrap_or(if job.cancel_requested { 143 } else { 1 });
                     let _ = mark_job_finished(ws, conn, job.id, code);
                     Ok(true)
                 }
                 Some("queued") => {
                     // Remote dispatch has NOT occurred yet. Check local exit file first.
-                    if let Some(exit_p) = resolve_local_exit_path(ws, &job) {
-                        if let Ok(raw) = std::fs::read_to_string(&exit_p) {
-                            if let Ok(code) = raw.trim().parse::<i64>() {
-                                let after = mark_job_finished(ws, conn, job.id, code)?;
-                                return Ok(after.status != "running");
-                            }
-                        }
+                    if let Some(code) = read_local_exit_code(ws, &job) {
+                        let after = mark_job_finished(ws, conn, job.id, code)?;
+                        return Ok(after.status != "running");
                     }
                     match check_local_supervisor_state(&job, deadline) {
                         LocalSupervisorState::Alive | LocalSupervisorState::Unknown => {
@@ -4667,9 +5011,7 @@ pub fn refresh_single_job(
                         }
                         LocalSupervisorState::Ended => {
                             // Supervisor died while still queued; re-read inside tx to avoid racing dispatch.
-                            let code = resolve_local_exit_path(ws, &job)
-                                .and_then(|p| std::fs::read_to_string(p).ok())
-                                .and_then(|raw| raw.trim().parse::<i64>().ok())
+                            let code = read_local_exit_code(ws, &job)
                                 .unwrap_or(if job.cancel_requested { 143 } else { 137 });
                             let after = mark_job_finished(ws, conn, job.id, code)?;
                             Ok(after.status != "running")
@@ -4719,26 +5061,7 @@ pub fn refresh_single_job(
                 return Ok(false);
             }
             let dl = deadline.unwrap_or_else(|| Instant::now() + Duration::from_secs(10));
-            match query_remote_unit_authoritative(&job.host, &job.unit_name, dl) {
-                RemoteUnitCheck::ConfirmedEnded { active_state } => {
-                    let remote_exit = job.exit_file.split_once(':').map(|(_, p)| p).unwrap_or("");
-                    let exit_dl = dl.min(Instant::now() + Duration::from_secs(5));
-                    // Never treat missing/unreadable remote exit evidence as exit=0 success!
-                    let code = read_remote_exit_code(&job.host, remote_exit, exit_dl)
-                        .map(|c| c as i64)
-                        .unwrap_or(if active_state == "failed" { 1 } else { 137 });
-                    let _ = mark_job_finished(ws, conn, job.id, code);
-                    Ok(true)
-                }
-                RemoteUnitCheck::StillActive { .. } => {
-                    let _ = conn.execute(
-                        "UPDATE jobs SET last_checked_at = ?1 WHERE id = ?2",
-                        params![now, job.id],
-                    );
-                    Ok(false)
-                }
-                RemoteUnitCheck::Unknown { .. } => Ok(false),
-            }
+            Ok(probe_remote_direct_job(ws, conn, &job, dl)? == RemoteDirectProbeOutcome::Finalized)
         }
     }
 }
@@ -4772,6 +5095,32 @@ pub fn list_jobs(
     list_jobs_raw(conn, include_finished, peer_filter, host_filter)
 }
 
+/// The query behind [`list_jobs_raw`]: the newest 100 jobs, live ones (running, staging, dispatching) first, each
+/// group newest first. It is two LIMITed arms joined with UNION ALL (#528, SQLite audit finding 4), so SQLite reads
+/// at most 100 rows of each group by index or rowid instead of sorting the whole table; the rows and their order are
+/// the same as `ORDER BY CASE WHEN status IN (live) THEN 0 ELSE 1 END, id DESC LIMIT 100`. Live jobs only
+/// (`include_finished` false) is the first arm alone: the second could never match (#543, review #1495).
+fn list_jobs_raw_sql(clauses: &[String], include_finished: bool) -> String {
+    const LIVE: &str = "status IN ('running', 'staging', 'dispatching')";
+    let arm = |group: &str, rank: u8| {
+        let mut all = clauses.to_vec();
+        all.push(group.to_string());
+        format!(
+            "SELECT * FROM (SELECT {JOB_SELECT_COLS}, {rank} AS live_rank FROM jobs WHERE {} ORDER BY id DESC LIMIT 100)",
+            all.join(" AND ")
+        )
+    };
+    if !include_finished {
+        return format!("SELECT {JOB_SELECT_COLS} FROM ({}) ORDER BY id DESC", arm(LIVE, 0));
+    }
+    format!(
+        "SELECT {JOB_SELECT_COLS} FROM ({} UNION ALL {}) ORDER BY live_rank, id DESC LIMIT 100",
+        arm(LIVE, 0),
+        // Exactly the rows the CASE above ranks 1, including any whose status were NULL.
+        arm(&format!("(CASE WHEN {LIVE} THEN 0 ELSE 1 END) = 1"), 1),
+    )
+}
+
 pub fn list_jobs_raw(
     conn: &Connection,
     include_finished: bool,
@@ -4791,17 +5140,7 @@ pub fn list_jobs_raw(
         clauses.push(format!("host = ?{}", vals.len() + 1));
         vals.push(rusqlite::types::Value::Text(h.to_string()));
     }
-    let where_sql = if clauses.is_empty() {
-        String::new()
-    } else {
-        format!("WHERE {}", clauses.join(" AND "))
-    };
-    let sql = format!(
-        "SELECT {JOB_SELECT_COLS}
-         FROM jobs {where_sql}
-         ORDER BY CASE WHEN status IN ('running', 'staging', 'dispatching') THEN 0 ELSE 1 END, id DESC
-         LIMIT 100"
-    );
+    let sql = list_jobs_raw_sql(&clauses, include_finished);
     let mut stmt = conn.prepare(&sql)?;
     let rows = stmt.query_map(rusqlite::params_from_iter(vals), map_job)?;
     let mut out = Vec::new();
@@ -4862,35 +5201,110 @@ pub fn read_job_logs(ws: &Workspace, conn: &Connection, target: &str, lines: usi
             .output()?;
         Ok(String::from_utf8_lossy(&out.stdout).to_string())
     } else {
-        let remote_prefix = format!("{}:", job.host);
-        let remote_path = if !job.host.is_empty() && job.log_path.starts_with(&remote_prefix) {
-            &job.log_path[remote_prefix.len()..]
-        } else if !job.log_path.is_empty() && !job.log_path.starts_with('/') && !job.log_path.starts_with("data/") {
-            job.log_path
-                .split_once(':')
-                .map(|(_, p)| p)
-                .unwrap_or("")
-        } else {
-            ""
-        };
-        let cmd = if !remote_path.is_empty() {
-            format!(
-                "tail -n {lines} {} 2>/dev/null || journalctl --user -u {} -n {lines} --no-pager",
-                shell_quote(remote_path),
-                shell_quote(&job.unit_name)
-            )
-        } else {
-            format!(
-                "journalctl --user -u {} -n {lines} --no-pager",
-                shell_quote(&job.unit_name)
-            )
-        };
+        let cmd = remote_log_shell_cmd(&job, lines);
         let out = Command::new("ssh")
             .args(["-n", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8", &job.host, &cmd])
             .stdin(Stdio::null())
             .output()?;
         Ok(String::from_utf8_lossy(&out.stdout).to_string())
     }
+}
+
+/// The shell command that prints the last `lines` lines of a remote job's log: its file if the row names one on
+/// that host, else the unit's journal.
+fn remote_log_shell_cmd(job: &JobRecord, lines: usize) -> String {
+    let remote_prefix = format!("{}:", job.host);
+    let remote_path = if !job.host.is_empty() && job.log_path.starts_with(&remote_prefix) {
+        &job.log_path[remote_prefix.len()..]
+    } else if !job.log_path.is_empty() && !job.log_path.starts_with('/') && !job.log_path.starts_with("data/") {
+        job.log_path
+            .split_once(':')
+            .map(|(_, p)| p)
+            .unwrap_or("")
+    } else {
+        ""
+    };
+    if !remote_path.is_empty() {
+        format!(
+            "tail -n {lines} {} 2>/dev/null || journalctl --user -u {} -n {lines} --no-pager",
+            shell_quote(remote_path),
+            shell_quote(&job.unit_name)
+        )
+    } else {
+        format!(
+            "journalctl --user -u {} -n {lines} --no-pager",
+            shell_quote(&job.unit_name)
+        )
+    }
+}
+
+/// Item #123: raw job files hold unredacted commands and output: `job-*.sh`, `job-*.log`, `job-*.exit`,
+/// `job-*.exit.tmp` (any case), and anything in a `remote-units` folder. `/api/artifact` never serves them and
+/// artifact summaries never read them; a job's log is opened through `/api/job-log`, which redacts it. Reports
+/// that only have "job" in their name (`job-audit.md`, `job-summary.json`) don't match.
+pub fn is_raw_job_file_rel(rel: &str) -> bool {
+    let norm = rel.replace('\\', "/").to_ascii_lowercase();
+    if norm.split('/').any(|c| c == "remote-units") {
+        return true;
+    }
+    let name = norm.trim_end_matches('/').rsplit('/').next().unwrap_or("");
+    name.starts_with("job-") && [".sh", ".log", ".exit", ".exit.tmp"].iter().any(|ext| name.ends_with(ext))
+}
+
+/// `is_raw_job_file_rel` for a filesystem path: the path as given, where it leads after following links, and
+/// anything inside `work/data/remote-units` even when that folder is itself reached through a link.
+pub fn is_raw_job_file_path(ws: &Workspace, path: &Path) -> bool {
+    let canon = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    is_raw_job_file_rel(&path.to_string_lossy())
+        || is_raw_job_file_rel(&canon.to_string_lossy())
+        || ws.data_dir.join("remote-units").canonicalize().is_ok_and(|units| canon.starts_with(units))
+}
+
+/// Lines `/api/job-log` reads above the ones asked for, so that a secret starting above the cut (a PEM block's
+/// BEGIN line) is redacted whole before the cut is made.
+pub const API_JOB_LOG_OVERLAP_LINES: usize = 128;
+/// The most bytes `/api/job-log` reads from a local log, or keeps from journalctl or ssh output.
+pub const API_JOB_LOG_MAX_READ_BYTES: usize = 2 * 1024 * 1024;
+/// How long `/api/job-log` waits for journalctl or ssh.
+const API_JOB_LOG_CMD_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// For `/api/job-log` only: the last `requested_lines + API_JOB_LOG_OVERLAP_LINES` lines of a job's log, NOT yet
+/// redacted. The caller redacts all of it, then keeps the last `requested_lines`. The CLI's `read_job_logs` is
+/// unchanged.
+pub fn read_job_logs_for_api(ws: &Workspace, job: &JobRecord, requested_lines: usize) -> Result<String> {
+    let fetch_lines = requested_lines.saturating_add(API_JOB_LOG_OVERLAP_LINES);
+    if let Some(local_path) = resolve_local_log_path(ws, job) {
+        if let Ok(mut f) = std::fs::File::open(&local_path) {
+            let start = f.metadata()?.len().saturating_sub(API_JOB_LOG_MAX_READ_BYTES as u64);
+            f.seek(SeekFrom::Start(start))?;
+            let mut buf = Vec::new();
+            f.take(API_JOB_LOG_MAX_READ_BYTES as u64).read_to_end(&mut buf)?;
+            return Ok(last_lines_of_tail(&buf, start > 0, fetch_lines));
+        }
+    }
+    let deadline = Some(Instant::now() + API_JOB_LOG_CMD_TIMEOUT);
+    let out = if is_locally_supervised(job) {
+        let n = fetch_lines.to_string();
+        run_local_cmd_bounded("journalctl", &["--user", "-u", &job.unit_name, "-n", &n, "--no-pager"], deadline)
+    } else {
+        let cmd = remote_log_shell_cmd(job, fetch_lines);
+        run_local_cmd_bounded("ssh", &["-n", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8", &job.host, &cmd], deadline)
+    }
+    .ok_or_else(|| anyhow::anyhow!("reading the log timed out or could not start"))?;
+    let skip = out.stdout.len().saturating_sub(API_JOB_LOG_MAX_READ_BYTES);
+    Ok(last_lines_of_tail(&out.stdout[skip..], skip > 0, fetch_lines))
+}
+
+/// The last `lines` lines of `buf`. If `cut` (the read started inside the log), the first, partial line is left out.
+fn last_lines_of_tail(buf: &[u8], cut: bool, lines: usize) -> String {
+    let buf = if cut {
+        buf.iter().position(|&b| b == b'\n').map_or(&buf[..0], |i| &buf[i + 1..])
+    } else {
+        buf
+    };
+    let text = String::from_utf8_lossy(buf);
+    let all: Vec<&str> = text.lines().collect();
+    all[all.len().saturating_sub(lines)..].join("\n")
 }
 
 pub(crate) fn run_local_cmd_bounded(
@@ -4929,7 +5343,8 @@ pub(crate) fn run_local_cmd_bounded(
 }
 
 fn stop_local_supervisor_unit(job: &JobRecord, deadline: Instant) -> Result<()> {
-    if systemd_user_available() {
+    let manager_available = systemd_user_available();
+    if manager_available {
         let Some(out) = run_local_cmd_bounded(
             "systemctl",
             &["--user", "stop", &job.unit_name],
@@ -4940,51 +5355,75 @@ fn stop_local_supervisor_unit(job: &JobRecord, deadline: Instant) -> Result<()> 
                 job.unit_name
             );
         };
-        if !out.status.success() {
-            // Check whether unit is actually already ended vs failed to stop
-            match query_local_systemd_state(&job.unit_name, Some(deadline)) {
-                LocalUnitState::NotFound
-                | LocalUnitState::Inactive { .. }
-                | LocalUnitState::Failed { .. } => {}
-                _ => {
-                    bail!(
-                        "systemctl --user stop {} failed: {}",
-                        job.unit_name,
-                        String::from_utf8_lossy(&out.stderr).trim()
-                    );
+        // Only fall through to direct process signaling if systemd has
+        // authoritatively confirmed absence of an active unit. Never signal a
+        // process on a query error or while systemd still owns an active unit.
+        let verify_dl = deadline.max(Instant::now() + Duration::from_secs(2));
+        match query_local_systemd_state(&job.unit_name, Some(verify_dl)) {
+            LocalUnitState::NotFound
+            | LocalUnitState::Inactive { .. }
+            | LocalUnitState::Failed { .. } => {}
+            _ => bail!(
+                "systemctl --user stop {} did not confirm an ended unit: {}",
+                job.unit_name,
+                String::from_utf8_lossy(&out.stderr).trim()
+            ),
+        }
+    }
+
+    // A setsid fallback may still be alive even though systemd recovered and
+    // reports NotFound. Signal only the exact persisted process identity;
+    // legacy/missing start ticks must never authorize a signal.
+    if let Some((pid, ticks)) = verified_live_pid(job.pid, job.pid_start_ticks) {
+        if Instant::now() >= deadline {
+            bail!("local supervisor stop deadline elapsed for {}", job.unit_name);
+        }
+        // The generated runner traps TERM, forwards it to its supervised child,
+        // and waits for cleanup. resource exec / _remote-exec / colab _supervise
+        // own their child process groups and teardown; broadcasting TERM to the
+        // whole fallback group races that teardown (or the CPU lease release).
+        // Raw local commands have no such supervisor, so terminate their
+        // setsid group. Do not send two signals to the same group leader.
+        let owns_cleanup = effective_exec_mode(job) != "local"
+            || serde_json::from_str::<Vec<String>>(&job.locks_json)
+                .map_or(true, |locks| !locks.is_empty());
+        if is_process_alive(pid, ticks) {
+            // SAFETY: getpgid only observes the verified process's group.
+            // If it is not the group leader, avoid signaling any other group.
+            let is_group_leader = unsafe { libc::getpgid(pid as i32) } == pid as i32;
+            if !owns_cleanup && is_group_leader {
+                if is_process_alive(pid, ticks) {
+                    signal_process_group(pid as i32, libc::SIGTERM);
                 }
+            } else if is_process_alive(pid, ticks) {
+                signal_pid(pid as i32, libc::SIGTERM);
             }
         }
-        // Verify local supervisor is authoritatively Ended (quiescent) before returning!
-        let verify_dl = deadline.max(Instant::now() + Duration::from_secs(2));
-        if check_local_supervisor_state(job, Some(verify_dl)) != LocalSupervisorState::Ended {
+        while Instant::now() < deadline && is_process_alive(pid, ticks) {
+            thread::sleep(Duration::from_millis(100));
+        }
+        if is_process_alive(pid, ticks) {
             bail!(
-                "local supervisor {} did not reach confirmed Ended state",
+                "local supervisor PID {pid} for {} did not exit before deadline",
                 job.unit_name
             );
         }
-        Ok(())
-    } else if let Some(pid) = job.pid {
-        let ticks = job.pid_start_ticks.unwrap_or(0);
-        if is_process_alive(pid, ticks) {
-            signal_process_group(pid as i32, libc::SIGTERM);
-            unsafe {
-                libc::kill(pid as i32, libc::SIGTERM);
-            }
-            while Instant::now() < deadline && is_process_alive(pid, ticks) {
-                thread::sleep(Duration::from_millis(100));
-            }
-            if is_process_alive(pid, ticks) {
-                bail!(
-                    "local supervisor PID {pid} for {} did not exit before deadline",
-                    job.unit_name
-                );
-            }
-        }
-        Ok(())
-    } else {
-        Ok(())
+    } else if !manager_available
+        && job.pid_start_ticks.is_none_or(|ticks| ticks <= 0)
+        && job.pid.is_some_and(|pid| is_process_alive(pid, 0))
+    {
+        bail!("cannot safely stop unverified local supervisor PID for {}", job.unit_name);
     }
+
+    // For managed units, re-confirm quiescence after any direct signal; for
+    // fallback-only jobs the observed supervisor lifetime is the stop proof.
+    if manager_available {
+        let verify_dl = deadline.max(Instant::now() + Duration::from_secs(2));
+        if check_local_supervisor_state(job, Some(verify_dl)) != LocalSupervisorState::Ended {
+            bail!("local supervisor {} did not reach confirmed Ended state", job.unit_name);
+        }
+    }
+    Ok(())
 }
 
 enum StopPlan {
@@ -4992,8 +5431,57 @@ enum StopPlan {
     StopDispatchingDirect { job: JobRecord },
     StopQueuedRemote { job: JobRecord },
     StopDispatchedRemote { job: JobRecord },
-    StopLocal { job: JobRecord },
+    StopLocal { job: JobRecord, newly_held: usize },
     StopDirectRemote { job: JobRecord },
+}
+
+/// Called in the same immediate transaction that records cancel_requested.
+/// Docker servers may outlive the local unit, including on Spark hosts. Preserve
+/// only this job's already allocated hardware leases; do not infer cleanup from
+/// a systemd exit or a container name. CPU-only tickets keep their normal path.
+fn retain_local_hardware_on_stop(conn: &Connection, job_id: i64) -> Result<usize> {
+    let held = conn.execute(
+        "UPDATE resource_tickets
+         SET fenced_job_id = ?1, release_by_epoch = NULL
+         WHERE job_id = ?1 AND state = 'held' AND fenced_job_id IS NULL
+           AND EXISTS (SELECT 1 FROM resource_allocations a
+                       WHERE a.ticket_seq = resource_tickets.seq
+                         AND a.resource IN ('gpu0', 'gpu1', 'sparks'))",
+        [job_id],
+    )?;
+    conn.execute(
+        "UPDATE resource_tickets
+         SET state = 'released', released_at = ?2, release_by_epoch = NULL
+         WHERE job_id = ?1 AND state = 'queued'
+           AND EXISTS (SELECT 1 FROM json_each(resources_json)
+                       WHERE value IN ('gpu0', 'gpu1', 'sparks'))",
+        params![job_id, now_iso()],
+    )?;
+    if held > 0 {
+        log_event(
+            conn, "resource.cleanup_pending", "system",
+            &format!("Job #{job_id}: retained {held} hardware ticket(s) until job-owned server cleanup is verified"),
+            None,
+        )?;
+    }
+    Ok(held)
+}
+
+fn warn_local_hardware_cleanup(conn: &Connection, job: &JobRecord) -> Result<()> {
+    if effective_exec_mode(job) == "local" {
+        let held: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM resource_tickets WHERE fenced_job_id = ?1 AND state = 'held'",
+            [job.id],
+            |r| r.get(0),
+        )?;
+        if held > 0 {
+            eprintln!(
+                "Job #{} stopped, but {held} hardware ticket(s) remain held: verify job-owned server cleanup on every host before authorizing release (see resource status)",
+                job.id,
+            );
+        }
+    }
+    Ok(())
 }
 
 /// Gracefully stop a durable job via `systemctl --user stop` (honoring 90s teardown grace; never `kill -9`).
@@ -5018,6 +5506,7 @@ pub fn stop_job(ws: &Workspace, conn: &Connection, target: &str) -> Result<JobRe
                     );
                 }
             }
+            warn_local_hardware_cleanup(conn, &job)?;
             return Ok(job);
         }
         let now = now_iso();
@@ -5087,7 +5576,12 @@ pub fn stop_job(ws: &Workspace, conn: &Connection, target: &str) -> Result<JobRe
                         "UPDATE jobs SET cancel_requested = 1, terminate_requested = 1, last_checked_at = ?1 WHERE id = ?2",
                         params![now, job.id],
                     )?;
-                    StopPlan::StopLocal { job }
+                    let newly_held = if effective_exec_mode(&job) == "local" {
+                        retain_local_hardware_on_stop(conn, job.id)?
+                    } else {
+                        0
+                    };
+                    StopPlan::StopLocal { job, newly_held }
                 }
                 _ => {
                     conn.execute(
@@ -5250,8 +5744,28 @@ pub fn stop_job(ws: &Workspace, conn: &Connection, target: &str) -> Result<JobRe
             )?;
             Ok(after)
         }
-        StopPlan::StopLocal { job } => {
-            stop_local_supervisor_unit(&job, local_stop_deadline)?;
+        StopPlan::StopLocal { job, newly_held } => {
+            let stop_result = stop_local_supervisor_unit(&job, local_stop_deadline);
+            if newly_held > 0 {
+                let subject = format!("Job #{}: hardware lease retained pending cleanup", job.id);
+                let body = format!(
+                    "{newly_held} hardware ticket(s) remain held pending verification that this job's servers are gone on every host."
+                );
+                if let Err(err) = mail::send_mail(ws, conn, mail::SendMailInput {
+                    from_peer: "operator",
+                    to_target: job.peer_id.as_deref().unwrap_or(&ws.config.project.master),
+                    kind: "alert", priority: "high", subject: &subject, body: &body,
+                    item_id: job.item_id, tier_hint: None, thread_id: None,
+                    artifact_path: None, allow_nudge: true,
+                }) {
+                    let summary = format!("Job #{} cleanup-pending alert delivery failed: {err}", job.id);
+                    eprintln!("{summary}");
+                    if let Err(log_err) = log_event(conn, "resource.cleanup_alert_failed", "system", &summary, None) {
+                        eprintln!("Failed recording cleanup alert error: {log_err}");
+                    }
+                }
+            }
+            stop_result?;
             let now = now_iso();
             conn.execute(
                 "UPDATE jobs
@@ -5289,6 +5803,7 @@ pub fn stop_job(ws: &Workspace, conn: &Connection, target: &str) -> Result<JobRe
                 &format!("Stopped durable job #{} '{}' ({})", job.id, job.name, job.unit_name),
                 None,
             )?;
+            warn_local_hardware_cleanup(conn, &job)?;
             get_job(conn, job.id)
         }
         StopPlan::StopDirectRemote { job } => {
@@ -7045,9 +7560,235 @@ mod tests {
         assert_eq!(durable_lease_wait(&locks, Some(0)).unwrap(), Some(0));
         assert_eq!(durable_lease_wait(&locks, Some(7200)).unwrap(), Some(7200));
         assert_eq!(durable_lease_wait(&locks, Some(172800)).unwrap(), Some(172800));
+        assert_eq!(
+            durable_lease_wait(&locks, Some(MAX_DURABLE_LEASE_WAIT_SECS)).unwrap(),
+            Some(MAX_DURABLE_LEASE_WAIT_SECS)
+        );
+        assert!(durable_lease_wait(&locks, Some(MAX_DURABLE_LEASE_WAIT_SECS + 1)).is_err());
         assert!(durable_lease_wait(&locks, Some(u64::MAX)).is_err());
         assert_eq!(durable_lease_wait(&[], None).unwrap(), None);
         assert!(durable_lease_wait(&[], Some(0)).is_err());
+    }
+
+    #[test]
+    fn remote_exit_receipt_requires_exact_job_and_generation() {
+        let unit = "peerswarm-p-job-r1-0123456789abcdef0123456789abcdef.service";
+        let old = "peerswarm-p-job-20261209-060926.service";
+        let good = format!("peerswarm-exit-v1 541 {unit} 0\n");
+        assert_eq!(parse_remote_exit_receipt(&good, 541, unit), Some(0));
+        assert_eq!(parse_remote_exit_receipt(&good, 542, unit), None);
+        assert_eq!(parse_remote_exit_receipt(&good, 541, "peerswarm-p-job-r1-11111111111111111111111111111111.service"), None);
+        for raw in ["0", "", "peerswarm-exit-v1 541", "137", "junk"] {
+            assert_eq!(parse_remote_exit_receipt(raw, 541, unit), None);
+        }
+        for code in [-1, 256] {
+            assert_eq!(parse_remote_exit_receipt(&format!("peerswarm-exit-v1 541 {unit} {code}"), 541, unit), None);
+        }
+        assert_eq!(parse_remote_exit_receipt(&format!("peerswarm-exit-v1 541 {unit} 17"), 541, unit), Some(17));
+        assert_eq!(parse_remote_exit_receipt("0\n", 541, old), Some(0));
+        assert_eq!(parse_remote_exit_receipt("143\n", 541, old), Some(143));
+        assert_eq!(parse_remote_exit_receipt(&good, 541, old), None);
+    }
+
+    #[test]
+    fn remote_completion_code_never_infers_success_from_launcher() {
+        for state in ["not-found", "inactive", "failed"] {
+            for observed in [None, Some(0), Some(17), Some(255)] {
+                assert_ne!(remote_completion_code(None, observed, state), 0);
+                assert_eq!(remote_completion_code(Some(0), observed, state), 0);
+                assert_eq!(remote_completion_code(Some(17), observed, state), 17);
+            }
+        }
+        assert_eq!(remote_completion_code(None, Some(1), "not-found"), 1);
+        assert_eq!(remote_completion_code(None, Some(0), "not-found"), 137);
+    }
+
+    /// #528 (SQLite audit finding 4): the UNION ALL query returns exactly the rows, in exactly the order, of the
+    /// single-scan query it replaced, for every filter combination.
+    #[test]
+    fn list_jobs_raw_union_matches_the_old_single_scan_query() {
+        let tmp = tempfile::tempdir().unwrap();
+        let conn = crate::db::open_db(&tmp.path().join("jobs.db")).unwrap();
+        let statuses = ["running", "staging", "dispatching", "succeeded", "failed", "queued", "stopped", "lost"];
+        for id in 1..=420i64 {
+            // Live jobs are rare and spread out, like on a real swarm; a few are very old.
+            let status = if id % 37 == 0 || id < 4 { statuses[(id % 3) as usize] } else { statuses[3 + (id % 5) as usize] };
+            let peer = ["agy", "claude", "codex"][(id % 3) as usize];
+            let host = ["local", "maxq", "kakapo", "dodo"][(id % 4) as usize];
+            conn.execute(
+                "INSERT INTO jobs (id, name, unit_name, host, peer_id, workdir, locks_json, command, log_path, exit_file, status, started_at)
+                 VALUES (?1, 'j', ?2, ?3, ?4, '.', '[]', 'true', 'l', 'e', ?5, '2026-12-01T00:00:00Z')",
+                params![id, format!("u-{id}"), host, peer, status],
+            )
+            .unwrap();
+        }
+        let old = |include_finished: bool, peer: Option<&str>, host: Option<&str>| -> Vec<(i64, String)> {
+            let mut clauses = Vec::new();
+            let mut vals: Vec<rusqlite::types::Value> = Vec::new();
+            if !include_finished {
+                clauses.push("status IN ('running', 'staging', 'dispatching')".to_string());
+            }
+            if let Some(p) = peer {
+                clauses.push(format!("peer_id = ?{}", vals.len() + 1));
+                vals.push(rusqlite::types::Value::Text(p.to_string()));
+            }
+            if let Some(h) = host {
+                clauses.push(format!("host = ?{}", vals.len() + 1));
+                vals.push(rusqlite::types::Value::Text(h.to_string()));
+            }
+            let where_sql = if clauses.is_empty() { String::new() } else { format!("WHERE {}", clauses.join(" AND ")) };
+            let sql = format!(
+                "SELECT id, status FROM jobs {where_sql}
+                 ORDER BY CASE WHEN status IN ('running', 'staging', 'dispatching') THEN 0 ELSE 1 END, id DESC
+                 LIMIT 100"
+            );
+            let mut stmt = conn.prepare(&sql).unwrap();
+            let rows = stmt.query_map(rusqlite::params_from_iter(vals), |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+            rows.map(|r| r.unwrap()).collect()
+        };
+        let mut checked = 0;
+        for include_finished in [true, false] {
+            for peer in [None, Some("agy"), Some("nobody")] {
+                for host in [None, Some("maxq")] {
+                    let want = old(include_finished, peer, host);
+                    let got: Vec<(i64, String)> = list_jobs_raw(&conn, include_finished, peer, host)
+                        .unwrap()
+                        .into_iter()
+                        .map(|j| (j.id, j.status))
+                        .collect();
+                    assert_eq!(got, want, "include_finished={include_finished} peer={peer:?} host={host:?}");
+                    checked += want.len();
+                }
+            }
+        }
+        assert!(checked > 300, "the fixture must exercise the 100-row limit");
+    }
+
+    /// #543 (review #1495 finding 5): a live-only list never runs the finished-jobs arm, whose filter would combine
+    /// the live filter with its negation; the rows are still those of the old query (see the test above).
+    #[test]
+    fn live_only_job_list_skips_the_finished_arm() {
+        let live = vec!["status IN ('running', 'staging', 'dispatching')".to_string()];
+        let sql = list_jobs_raw_sql(&live, false);
+        assert!(!sql.contains("UNION ALL") && !sql.contains("CASE WHEN"), "{sql}");
+        assert_eq!(sql.matches("LIMIT 100").count(), 1, "{sql}");
+        let all = list_jobs_raw_sql(&[], true);
+        assert!(all.contains("UNION ALL") && all.contains("CASE WHEN"), "{all}");
+    }
+
+    #[test]
+    fn deleted_current_executable_resolves_to_stable_runner_path() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let plain = tmp.path().join("peer's warm");
+        std::fs::write(&plain, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&plain, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let deleted = PathBuf::from(format!("{} (deleted)", plain.display()));
+        let resolve = |path| resolve_peerswarm_exe_from(None, Ok(path), tmp.path().as_os_str(), tmp.path());
+        let stable = resolve(deleted.clone()).unwrap();
+        assert_eq!(stable, plain.to_str().unwrap());
+        assert_eq!(resolve(plain.clone()).unwrap(), stable);
+        // The exact string used in generated resource/finish invocations is
+        // shell-quoted once and has no kernel marker.
+        let invocation = format!("{} job _finish 1 --exit-code 0", shell_quote(&stable));
+        assert!(!invocation.contains(" (deleted)"));
+        assert_eq!(invocation, format!("{} job _finish 1 --exit-code 0", shell_quote(plain.to_str().unwrap())));
+        std::fs::set_permissions(&plain, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(resolve(deleted.clone()).unwrap_err().to_string().contains("not an executable"));
+        let missing = tmp.path().join("missing (deleted)");
+        assert!(resolve(missing).unwrap_err().to_string().contains("unavailable"));
+    }
+
+    #[test]
+    fn peerswarm_executable_override_and_path_fallback_are_validated() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let binary = tmp.path().join("peerswarm");
+        std::fs::write(&binary, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let resolve = |explicit| resolve_peerswarm_exe_from(explicit,
+            Err(std::io::Error::new(std::io::ErrorKind::NotFound, "fake current_exe error")),
+            tmp.path().as_os_str(), tmp.path());
+        assert_eq!(resolve(None).unwrap(), binary.to_str().unwrap());
+        assert_eq!(resolve(Some("peerswarm")).unwrap(), binary.to_str().unwrap());
+        assert_eq!(Path::new(&resolve(Some("./peerswarm")).unwrap()), binary);
+        assert!(resolve(Some("./missing")).is_err()); // never fall back on explicit failure
+        assert!(resolve(Some("missing")).is_err());
+        assert!(resolve(Some(tmp.path().to_str().unwrap())).is_err()); // directory isn't executable file
+    }
+
+    #[test]
+    fn local_stop_retains_only_own_hardware_allocations() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut conn = crate::db::open_db(&tmp.path().join("stop.db")).unwrap();
+        for id in [1, 2] {
+            conn.execute(
+                "INSERT INTO jobs (id, name, unit_name, workdir, command, log_path,
+                    exit_file, started_at, exec_mode)
+                 VALUES (?1, 'fixture', 'unit-' || ?1, '.', 'true', 'log', 'exit',
+                         CURRENT_TIMESTAMP, 'local')",
+                [id],
+            ).unwrap();
+        }
+        for (seq, job, lock, state) in [
+            (1, 1, "gpu0", "held"), (2, 1, "build", "held"),
+            (3, 1, "sparks", "queued"), (4, 2, "gpu1", "held"),
+        ] {
+            conn.execute(
+                "INSERT INTO resource_tickets (seq, job_id, resources_json, state,
+                    pid, pid_start_ticks, release_by_epoch, created_at)
+                 VALUES (?1, ?2, ?3, ?4, 1, 1, 100.0, CURRENT_TIMESTAMP)",
+                params![seq, job, serde_json::json!([lock]).to_string(), state],
+            ).unwrap();
+            if state == "held" {
+                conn.execute(
+                    "INSERT INTO resource_allocations (ticket_seq, resource, slot_index)
+                     VALUES (?1, ?2, 0)", params![seq, lock],
+                ).unwrap();
+            }
+        }
+        {
+            let tx = ImmediateTx::begin(&conn).unwrap();
+            conn.execute("UPDATE jobs SET cancel_requested = 1 WHERE id = 1", []).unwrap();
+            assert_eq!(retain_local_hardware_on_stop(&conn, 1).unwrap(), 1);
+            tx.commit().unwrap();
+        }
+        let ticket = |seq| conn.query_row(
+            "SELECT state, fenced_job_id, release_by_epoch FROM resource_tickets WHERE seq = ?1",
+            [seq],
+            |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<i64>>(1)?,
+                    r.get::<_, Option<f64>>(2)?)),
+        ).unwrap();
+        assert_eq!(ticket(1), ("held".into(), Some(1), None));
+        assert_eq!(ticket(2), ("held".into(), None, Some(100.0)));
+        assert_eq!(ticket(3), ("released".into(), None, None));
+        assert_eq!(ticket(4), ("held".into(), None, Some(100.0)));
+        warn_local_hardware_cleanup(&conn, &get_job(&conn, 1).unwrap()).unwrap();
+        let alerts: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM events WHERE kind = 'resource.cleanup_pending'", [],
+            |r| r.get(0),
+        ).unwrap();
+        assert_eq!(alerts, 1);
+        resource::release_ticket(&mut conn, 1).unwrap();
+        let allocated: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM resource_allocations WHERE ticket_seq = 1", [],
+            |r| r.get(0),
+        ).unwrap();
+        assert_eq!(allocated, 1);
+
+        // A terminal stop is a successful idempotent read, not a false cleanup claim.
+        // This branch never invokes a process or systemd.
+        std::fs::write(tmp.path().join("peerswarm.toml"),
+            "[project]\nname=\"fixture\"\nmaster=\"agy\"\n[peers.agy]\ncli=\"agy\"\nvendor=\"google\"\nmodel=\"m\"\n").unwrap();
+        let ws = Workspace::load_from_root(tmp.path().to_path_buf()).unwrap();
+        conn.execute("UPDATE jobs SET status = 'stopped' WHERE id = 1", []).unwrap();
+        assert_eq!(stop_job(&ws, &conn, "1").unwrap().status, "stopped");
+        assert_eq!(stop_job(&ws, &conn, "1").unwrap().status, "stopped");
+        let still_held: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM resource_tickets WHERE seq=1 AND state='held' AND fenced_job_id=1",
+            [], |r| r.get(0),
+        ).unwrap();
+        assert_eq!(still_held, 1);
     }
 
     fn mk_job(
@@ -8033,6 +8774,100 @@ mod tests {
         assert_eq!(
             std::fs::read_to_string(&marker_handled).unwrap(),
             "HANDLED_CLEANLY"
+        );
+    }
+
+    #[test]
+    fn test_item123_remote_log_cmd_and_tail_cut() {
+        let mut job = mk_job(7, "r", None, "/w", "failed", "2026-12-02T10:00:00Z", None, None);
+        job.host = "spark1".to_string();
+        job.unit_name = "peerswarm-r.service".to_string();
+        job.log_path = "spark1:/s/work/data/job-r.log".to_string();
+        let n = 10 + API_JOB_LOG_OVERLAP_LINES;
+        assert_eq!(
+            remote_log_shell_cmd(&job, n),
+            "tail -n 138 /s/work/data/job-r.log 2>/dev/null || journalctl --user -u peerswarm-r.service -n 138 --no-pager"
+        );
+        job.log_path = String::new();
+        assert_eq!(remote_log_shell_cmd(&job, n), "journalctl --user -u peerswarm-r.service -n 138 --no-pager");
+
+        assert_eq!(last_lines_of_tail(b"a\nb\nc\n", false, 2), "b\nc");
+        assert_eq!(last_lines_of_tail(b"a\nb\nc\n", false, 10), "a\nb\nc");
+        assert_eq!(last_lines_of_tail(b"rt of a line\nb\nc", true, 10), "b\nc");
+        assert_eq!(last_lines_of_tail(b"one long line cut at both ends", true, 10), "");
+        assert_eq!(last_lines_of_tail(b"", false, 10), "");
+    }
+
+    #[test]
+    fn test_item123_raw_job_file_path_follows_links() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let root = tmp.path().join("repo");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(
+            root.join("peerswarm.toml"),
+            "[project]\nname=\"demo\"\nintegration_branch=\"dev\"\nstate_dir=\"peerswarm.state\"\nmaster=\"agy\"\n[peers.agy]\ncli=\"agy\"\nvendor=\"google\"\nmodel=\"m\"\n",
+        )
+        .unwrap();
+        let ws = Workspace::discover(Some(&root)).unwrap();
+        let day = ws.data_dir.join("2026/12/02");
+        std::fs::create_dir_all(&day).unwrap();
+        std::fs::write(day.join("job-foo.log"), "FAKE_TOKEN_123\n").unwrap();
+        std::fs::write(day.join("notes.md"), "normal\n").unwrap();
+        // No work/data/remote-units folder yet: a link to a raw log is still caught by where it leads.
+        std::os::unix::fs::symlink(day.join("job-foo.log"), day.join("report.md")).unwrap();
+        assert!(is_raw_job_file_path(&ws, &day.join("report.md")));
+        assert!(!is_raw_job_file_path(&ws, &day.join("notes.md")));
+        // A benign name that links into remote-units.
+        let units = ws.data_dir.join("remote-units");
+        std::fs::create_dir_all(&units).unwrap();
+        std::fs::write(units.join("peerswarm-x.service"), "[Service]\n").unwrap();
+        std::os::unix::fs::symlink(units.join("peerswarm-x.service"), day.join("unit.txt")).unwrap();
+        assert!(is_raw_job_file_path(&ws, &day.join("unit.txt")));
+        assert!(!is_raw_job_file_path(&ws, &day.join("notes.md")));
+        // A trailing slash doesn't hide the name.
+        assert!(is_raw_job_file_rel("data/2026/12/02/job-foo.log/"));
+        assert!(!is_raw_job_file_rel("data/2026/12/02/job-audit.md/"));
+    }
+
+    #[test]
+    fn reconcile_remote_direct_jobs_respects_probe_interval_and_ignores_staging_dispatching() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let root = tmp.path().join("repo");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(
+            root.join("peerswarm.toml"),
+            "[project]\nname=\"demo\"\nintegration_branch=\"dev\"\nstate_dir=\"peerswarm.state\"\nmaster=\"agy\"\n[peers.agy]\ncli=\"agy\"\nvendor=\"google\"\nmodel=\"m\"\n",
+        )
+        .unwrap();
+        let ws = Workspace::discover(Some(&root)).unwrap();
+        std::fs::create_dir_all(&ws.work_dir).unwrap();
+        let conn = crate::db::open_workspace_db(&ws).unwrap();
+
+        let now_s = now_iso();
+        let stale_s = (Utc::now() - chrono::Duration::hours(2))
+            .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        // 1. Freshly checked `running` remote_direct job -> skipped (within 30s interval, 0 SSH calls).
+        conn.execute(
+            "INSERT INTO jobs (name, unit_name, host, peer_id, workdir, locks_json, command, log_path, exit_file, status, exec_mode, started_at, last_checked_at)
+             VALUES ('fresh-rd', 'peerswarm-fresh.service', 'nonexistent.invalid', 'agy', '/tmp', '[]', 'echo hi', 'nonexistent.invalid:/tmp/a.log', 'nonexistent.invalid:/tmp/a.exit', 'running', 'remote_direct', ?1, ?1)",
+            params![now_s],
+        ).unwrap();
+        // 2. Old `staging` and `dispatching` remote_direct jobs -> must NEVER be probed/finalized here.
+        for (idx, st) in ["staging", "dispatching"].iter().enumerate() {
+            conn.execute(
+                "INSERT INTO jobs (name, unit_name, host, peer_id, workdir, locks_json, command, log_path, exit_file, status, exec_mode, started_at, last_checked_at)
+                 VALUES (?1, ?2, 'nonexistent.invalid', 'agy', '/tmp', '[]', 'echo hi', 'nonexistent.invalid:/tmp/b.log', 'nonexistent.invalid:/tmp/b.exit', ?3, 'remote_direct', ?4, ?4)",
+                params![format!("rd-{idx}"), format!("peerswarm-rd-{idx}.service"), st, stale_s],
+            ).unwrap();
+        }
+
+        let t0 = Instant::now();
+        let n = reconcile_remote_direct_jobs(&ws, &conn, Duration::from_secs(2), Duration::from_secs(30)).unwrap();
+        assert_eq!(n, 0);
+        assert!(
+            t0.elapsed() < Duration::from_millis(500),
+            "fresh/staging/dispatching remote_direct jobs must skip without invoking SSH (took {:?})",
+            t0.elapsed()
         );
     }
 }

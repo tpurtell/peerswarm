@@ -661,8 +661,8 @@ fn reap_dead_in_tx(tx: &rusqlite::Transaction<'_>) -> Result<usize> {
     for (seq, pid, ticks, state, fenced_job_id) in live_rows {
         if !is_process_alive(pid, ticks) {
             if state == "held" && fenced_job_id.is_some() {
-                // Durably fenced remote ticket: NEVER reap allocations solely because the local
-                // supervisor PID died. Clear `release_by_epoch` so bounded backfill never assumes
+                // Durably fenced ticket: NEVER reap allocations solely because the local
+                // owner PID died. Clear `release_by_epoch` so bounded backfill never assumes
                 // a release deadline while remote termination is unconfirmed.
                 tx.execute(
                     "UPDATE resource_tickets SET release_by_epoch = NULL WHERE seq = ?1 AND release_by_epoch IS NOT NULL",
@@ -1155,48 +1155,88 @@ pub fn run_preflight(cmd: &str, timeout_secs: u64) -> Result<()> {
 
 enum NestCheck {
     Clean,
-    InsideGate(i64),
+    /// Inside an ancestor lease that already covers the request: an enclosing `--gate` that
+    /// declares every requested lock, or an ancestor lease that holds every requested lock itself
+    /// (with `--exclusive` only when that lease is exclusive). The request passes through.
+    Enclosed(i64),
     Refused(String),
+}
+
+/// `ticket #N on [..] held by job #J 'name' (PID P)` for nesting diagnostics.
+fn describe_enclosing_ticket(tx: &rusqlite::Transaction<'_>, t: &ResourceTicket) -> String {
+    let job = t.job_id.or(t.fenced_job_id).and_then(|jid| {
+        tx.query_row("SELECT name FROM jobs WHERE id = ?1", params![jid], |r| r.get::<_, String>(0))
+            .optional()
+            .ok()
+            .flatten()
+            .map(|name| format!("job #{jid} '{name}'"))
+    });
+    let holder = job.unwrap_or_else(|| {
+        if t.owner.trim().is_empty() {
+            "an ancestor process".to_string()
+        } else {
+            format!("'{}'", t.owner)
+        }
+    });
+    format!("ticket #{} on {:?} held by {holder} (PID {})", t.seq, t.resources, t.pid)
 }
 
 fn check_nesting_in_tx(
     tx: &rusqlite::Transaction<'_>,
     requested: &[String],
+    exclusive: bool,
 ) -> Result<NestCheck> {
     let my_pid = std::process::id() as i64;
     let ancestors: HashSet<(i64, i64)> = ancestor_pids(my_pid).into_iter().collect();
 
     let held_tickets = load_tickets_by_state_in_tx(tx, "held")?;
-    let mut enclosing_gate: Option<i64> = None;
+    let mut enclosing: Option<i64> = None;
 
     for t in &held_tickets {
         if !ancestors.contains(&(t.pid, t.pid_start_ticks)) {
             continue;
         }
-        if !t.is_gate {
-            let bf_note = t
-                .backfilled_ahead_of
-                .map(|b| format!(" (backfilled ahead of ticket #{b})"))
-                .unwrap_or_default();
-            return Ok(NestCheck::Refused(format!(
-                "refusing nested lock acquisition for {:?}: ancestor PID {} already holds non-gate ticket #{} on {:?}{bf_note}; request all needed locks in the outer call",
-                requested, t.pid, t.seq, t.resources
-            )));
-        }
-        // Enclosing gate: every requested resource must be declared by the enclosing gate
-        for req in requested {
-            if !t.resources.contains(req) {
+        let missing: Vec<&String> = requested.iter().filter(|r| !t.resources.contains(r)).collect();
+        if t.is_gate {
+            // Enclosing gate: every requested resource must be declared by the enclosing gate
+            if let Some(req) = missing.first() {
                 return Ok(NestCheck::Refused(format!(
-                    "refusing nested lock '{}' inside enclosing gate ticket #{} which only declares {:?}",
-                    req, t.seq, t.resources
+                    "refusing nested lock '{}' inside enclosing gate {} which only declares {:?}",
+                    req,
+                    describe_enclosing_ticket(tx, t),
+                    t.resources
                 )));
             }
+            enclosing = Some(t.seq);
+            continue;
         }
-        enclosing_gate = Some(t.seq);
+        let bf_note = t
+            .backfilled_ahead_of
+            .map(|b| format!(" (backfilled ahead of ticket #{b})"))
+            .unwrap_or_default();
+        let holder = describe_enclosing_ticket(tx, t);
+        if !missing.is_empty() {
+            return Ok(NestCheck::Refused(format!(
+                "refusing nested lock acquisition for {:?}: this command already runs inside {holder}{bf_note}, which does not hold {:?}. \
+                 A command inside a lease may only re-request locks that lease holds. Either start the outer command without --locks \
+                 so the inner command takes its own locks, or put every lock it needs in the outer --locks",
+                requested, missing
+            )));
+        }
+        if exclusive && !t.exclusive {
+            return Ok(NestCheck::Refused(format!(
+                "refusing nested --exclusive lock acquisition for {:?}: this command already runs inside {holder}{bf_note}, \
+                 a shared (non-exclusive) lease. Either start the outer command without --locks so the inner command takes \
+                 its own locks, or make the outer lease --exclusive",
+                requested
+            )));
+        }
+        // Every requested lock is already held by this ancestor's lease: pass through under it.
+        enclosing = Some(t.seq);
     }
 
-    Ok(match enclosing_gate {
-        Some(seq) => NestCheck::InsideGate(seq),
+    Ok(match enclosing {
+        Some(seq) => NestCheck::Enclosed(seq),
         None => NestCheck::Clean,
     })
 }
@@ -1267,9 +1307,9 @@ pub fn acquire_ticket_with_meta(
     let (seq, enclosing_gate_seq) = {
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         reap_dead_in_tx(&tx)?;
-        let gate_seq = match check_nesting_in_tx(&tx, &canonical)? {
+        let gate_seq = match check_nesting_in_tx(&tx, &canonical, exclusive)? {
             NestCheck::Clean => None,
-            NestCheck::InsideGate(g) => Some(g),
+            NestCheck::Enclosed(g) => Some(g),
             NestCheck::Refused(msg) => {
                 eprintln!("peerswarm resource: {msg}");
                 return Ok(Err(EXIT_NESTED_REFUSED));
@@ -1578,7 +1618,26 @@ fn try_grant_ticket(
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     reap_dead_in_tx(&tx)?;
 
-    // Inside an enclosing gate, the gate already holds our turn on the declared resources!
+    // Serialize a local durable hardware grant with job stop. A canceled job must
+    // not acquire a fresh hardware allocation after the stop transaction.
+    if canonical.iter().any(|r| matches!(r.as_str(), "gpu0" | "gpu1" | "sparks")) {
+        let canceled = tx.query_row(
+            "SELECT EXISTS(
+                SELECT 1 FROM resource_tickets t JOIN jobs j ON j.id = t.job_id
+                WHERE t.seq = ?1 AND j.cancel_requested = 1
+                  AND (j.exec_mode = 'local' OR (j.exec_mode = '' AND j.host = 'local'))
+            )",
+            [seq],
+            |r| r.get::<_, bool>(0),
+        )?;
+        if canceled {
+            tx.commit()?;
+            return Ok(None);
+        }
+    }
+
+    // Inside an enclosing gate or an ancestor lease that already holds these resources, that
+    // lease already holds our turn: grant at once with no slots of our own.
     if enclosing_gate_seq.is_some() {
         let granted_at = now_iso();
         let release_by = if no_backfill {
@@ -1817,7 +1876,7 @@ pub fn release_ticket(conn: &mut Connection, seq: i64) -> Result<()> {
         .optional()?
         .flatten();
     if fenced.is_some() {
-        // Durably fenced remote ticket: local process exit MUST NOT release the allocation.
+        // Durably fenced ticket: local process exit MUST NOT release the allocation.
         // Clear any bounded release deadline so backfill cannot assume a bogus completion time.
         tx.execute(
             "UPDATE resource_tickets SET release_by_epoch = NULL WHERE seq = ?1",
@@ -2690,14 +2749,14 @@ fn stop_container_best_effort(container: &str, ssh_host: Option<&str>) {
 
 pub fn manual_release(conn: &mut Connection, seq: i64, force: bool) -> Result<()> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let row: Option<(String, i64, i64, Option<i64>)> = tx
+    let row: Option<(String, i64, i64, Option<i64>, String)> = tx
         .query_row(
-            "SELECT state, pid, pid_start_ticks, fenced_job_id FROM resource_tickets WHERE seq = ?1",
+            "SELECT state, pid, pid_start_ticks, fenced_job_id, resources_json FROM resource_tickets WHERE seq = ?1",
             params![seq],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
         )
-        .ok();
-    let Some((state, pid, ticks, fenced_job_id)) = row else {
+        .optional()?;
+    let Some((state, pid, ticks, fenced_job_id, resources_json)) = row else {
         bail!("resource ticket #{seq} not found");
     };
     if state == "released" {
@@ -2707,7 +2766,7 @@ pub fn manual_release(conn: &mut Connection, seq: i64, force: bool) -> Result<()
     if let Some(job_id) = fenced_job_id {
         if !force {
             bail!(
-                "ticket #{seq} is durably fenced to remote job #{job_id}; stop/reconcile the job or pass --force"
+                "ticket #{seq} is durably fenced to job #{job_id}; verify cleanup before authorizing a forced release"
             );
         }
     }
@@ -2726,7 +2785,14 @@ pub fn manual_release(conn: &mut Connection, seq: i64, force: bool) -> Result<()
         "resource.release",
         "operator",
         &format!("Manually released resource ticket #{seq}"),
-        None,
+        Some(&serde_json::json!({
+            "ticket_seq": seq,
+            "forced": force,
+            "fenced_job_id": fenced_job_id,
+            "resources": serde_json::from_str::<serde_json::Value>(&resources_json)
+                .unwrap_or(serde_json::Value::String(resources_json)),
+            "cleanup_verified_by_peerswarm": false,
+        })),
     )?;
     tx.commit()?;
     Ok(())
@@ -2931,6 +2997,43 @@ capacity = 3
         .unwrap();
         let ws = Workspace::load_from_root(repo).unwrap();
         (tmp, ws)
+    }
+
+    #[test]
+    fn test_canceled_local_hardware_ticket_is_not_granted() {
+        let (_tmp, ws) = make_item85_test_workspace();
+        let mut conn = crate::db::open_workspace_db(&ws).unwrap();
+        conn.execute(
+            "INSERT INTO jobs (id, name, unit_name, workdir, command, log_path,
+                exit_file, started_at, exec_mode, cancel_requested)
+             VALUES (1, 'fixture', 'stop.service', '.', 'true', 'log', 'exit',
+                     CURRENT_TIMESTAMP, 'local', 1)",
+            [],
+        ).unwrap();
+        let (pid, ticks) = current_pid_and_ticks();
+        conn.execute(
+            r#"INSERT INTO resource_tickets (seq, job_id, resources_json, state,
+                pid, pid_start_ticks, created_at)
+             VALUES (1, 1, '["gpu0"]', 'queued', ?1, ?2, CURRENT_TIMESTAMP)"#,
+            params![pid, ticks],
+        ).unwrap();
+        assert!(try_grant_ticket(
+            &ws, &mut conn, 1, &["gpu0".into()], true, false, Some(30),
+            false, 5, &HashSet::new(), None,
+        ).unwrap().is_none());
+        let allocations: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM resource_allocations", [], |r| r.get(0),
+        ).unwrap();
+        assert_eq!(allocations, 0);
+        // A terminal CPU-only stop remains an ordinary successful read.
+        conn.execute(
+            r#"INSERT INTO jobs (id,name,unit_name,workdir,command,log_path,exit_file,
+                       started_at,exec_mode,status,locks_json)
+                VALUES (2,'cpu','cpu.service','.','true','log','exit',CURRENT_TIMESTAMP,
+                        'local','stopped','["build"]')"#,
+            [],
+        ).unwrap();
+        assert_eq!(crate::jobs::stop_job(&ws, &conn, "2").unwrap().status, "stopped");
     }
 
     #[test]

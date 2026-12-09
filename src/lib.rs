@@ -1,4 +1,5 @@
 pub mod accounts;
+pub mod alert_key;
 pub mod artifact;
 pub mod auth;
 #[cfg(test)]
@@ -6,28 +7,40 @@ pub mod auth;
 pub(crate) mod build_git_hints;
 pub mod cli;
 pub mod colab;
+pub mod completions;
 pub mod config;
 pub mod context;
 pub mod db;
 pub mod gc;
+pub mod host_detail;
 pub mod github;
 pub mod github_intake;
+mod github_pr_proof;
 pub mod jobs;
 pub mod mail;
 pub mod merge;
 pub mod models;
 pub mod ocr;
 pub mod operator;
+pub mod own_pr;
+pub mod pane_feed;
 pub mod pm;
 pub mod proc_util;
+pub mod prompt_alerts;
 pub mod push;
+pub mod questions;
 pub mod resource;
 pub mod review;
 pub mod schedule;
 pub mod server;
+pub mod serve_cache;
+pub mod server_watch;
 pub mod sessions;
+pub mod situations;
+pub mod snapshot_hub;
 pub mod state;
 pub mod summarizer;
+pub(crate) mod terminal;
 pub mod tmux;
 pub mod usage;
 pub mod worker_compat;
@@ -245,6 +258,10 @@ fn run_worker(ws: &Workspace, json_mode: bool, command: Commands) -> Result<i32>
             ws.ensure_coordinator("serve")?;
             unreachable!()
         }
+        Commands::ServerWatch { .. } => {
+            ws.ensure_coordinator("server-watch")?;
+            unreachable!()
+        }
         Commands::Ask { .. } => {
             ws.ensure_coordinator("ask")?;
             unreachable!()
@@ -261,6 +278,14 @@ fn run_worker(ws: &Workspace, json_mode: bool, command: Commands) -> Result<i32>
             unreachable!("worker-compat is handled before Workspace::discover")
         }
     }
+}
+
+fn token_changed_text(l: &auth::LockOutcome) -> String {
+    format!(
+        "Rotated Operator Token and locked: revoked {} active session(s) and turned off phone alerts on {} device(s). \
+         Passkeys are kept: check the list and remove any you don't recognize.",
+        l.sessions_revoked, l.push_removed
+    )
 }
 
 pub fn run(cli: Cli) -> Result<i32> {
@@ -414,11 +439,17 @@ pub fn run(cli: Cli) -> Result<i32> {
                 println!("Your worktree: {}", snap.worktree);
                 println!("Shared caches: {}", snap.caches_dir);
                 println!(
-                    "Your subagent tiers: fast={} | standard={} | premium={}",
+                    "Your subagent tiers: fast={} | standard={} | premium={} (pick purely by task fit — NEVER downgrade model tier based on remaining quota)",
                     peer_cfg.tiers.fast.as_deref().unwrap_or("-"),
                     peer_cfg.tiers.standard.as_deref().unwrap_or(&peer_cfg.model),
                     peer_cfg.tiers.premium.as_deref().unwrap_or(&peer_cfg.model),
                 );
+                if peer_cfg.cli == "agy" {
+                    println!(
+                        "  Agy invoke_subagent mapping: Model=\"inherit\" (default) -> {} | Model=\"pro\" -> gemini-4-hydrogen-tiered-xhigh",
+                        peer_cfg.model
+                    );
+                }
                 if let Some(ms) = &active_ms {
                     println!("Active milestone: #{} '{}' ({})", ms.id, ms.title, ms.status);
                 } else {
@@ -548,6 +579,25 @@ pub fn run(cli: Cli) -> Result<i32> {
                 }
                 println!("\n-- Subscription Budgets & Cluster Advice --");
                 print_budget_brief(&budget);
+                if let Ok(steward) = schedule::select_duty_steward(&ws, &conn, &[]) {
+                    if steward.should_offload_master() {
+                        println!(
+                            "\nDuty steward: {} ({}) — official master '{}' is {}; ordinary `--to steward`/`--to master --kind request` follow-ups and routine merge landings offload automatically (use `--to master --kind decision` for binding master rulings).",
+                            steward.peer_id,
+                            steward.reason,
+                            steward.official_master,
+                            steward.master_routing_status
+                        );
+                    } else {
+                        println!(
+                            "\nDuty steward: {} ({}) | Official master: {} ({}) — use `--kind status` for quiet FYI/ACK updates and `--to steward` to share ordinary follow-ups.",
+                            steward.peer_id,
+                            steward.reason,
+                            steward.official_master,
+                            steward.master_routing_status
+                        );
+                    }
+                }
                 println!("\nNext: read/ack any unread mail, resume owned work (delegating bulk work to native subagents in `peerswarm worktree create --peer {peer_id} --task <slug>`), or wait reactively via `peerswarm wait --peer {peer_id}{}`.",
                     if is_master { " --merges" } else { "" }
                 );
@@ -567,6 +617,16 @@ pub fn run(cli: Cli) -> Result<i32> {
                         let unacked: i64 = conn
                             .query_row(
                                 "SELECT COUNT(*) FROM messages WHERE to_peer = ?1 AND acked_at IS NULL",
+                                rusqlite::params![r.id],
+                                |row| row.get(0),
+                            )
+                            .unwrap_or(0);
+                        let waking_unacked: i64 = conn
+                            .query_row(
+                                &format!(
+                                    "SELECT COUNT(*) FROM messages WHERE to_peer = ?1 AND acked_at IS NULL AND read_at IS NULL AND {}",
+                                    mail::SQL_WAKING_MAIL_PREDICATE
+                                ),
                                 rusqlite::params![r.id],
                                 |row| row.get(0),
                             )
@@ -601,6 +661,7 @@ pub fn run(cli: Cli) -> Result<i32> {
                             breaker_state: r.breaker_state,
                             breaker_reason: r.breaker_reason,
                             unacked_count: unacked,
+                            waking_unacked_count: waking_unacked,
                             oldest_unacked_age_secs: None,
                             last_heartbeat_at: r.last_heartbeat_at,
                             last_nudge_at: r.last_nudge_at,
@@ -886,7 +947,7 @@ pub fn run(cli: Cli) -> Result<i32> {
                 }
                 PeerCmd::Capture { peer, lines } => {
                     let target = ws.tmux_target_for(&peer);
-                    let text = tmux::capture_pane(&target, lines)?;
+                    let text = tmux::capture_pane_for_workspace(&ws, &target, lines)?;
                     if json_mode {
                         println!("{}", serde_json::json!({"peer": peer, "target": target, "screen": text}));
                     } else {
@@ -1080,6 +1141,13 @@ pub fn run(cli: Cli) -> Result<i32> {
                                 m.id, m.thread_id, m.from_peer, m.to_peer, m.kind, m.priority, m.subject
                             );
                         }
+                        if !mail::mail_is_waking(&from_peer, &kind, &priority)
+                            && res.messages.iter().any(|m| m.to_peer != "operator")
+                        {
+                            println!(
+                                "  queued quietly (routine status mail batches into the recipient's next real wake; pass --priority high to wake immediately)"
+                            );
+                        }
                         for w in &res.warnings {
                             eprintln!("{w}");
                         }
@@ -1099,29 +1167,34 @@ pub fn run(cli: Cli) -> Result<i32> {
                     let msgs = mail::inbox(&conn, &p, unread, limit)?;
                     if json_mode {
                         println!("{}", serde_json::to_string_pretty(&msgs)?);
-                    } else if msgs.is_empty() {
-                        println!("No {}messages for {p}.", if unread { "unread " } else { "" });
                     } else {
-                        for m in &msgs {
-                            let state = if m.acked_at.is_some() {
-                                "acked"
-                            } else if m.read_at.is_some() {
-                                "read"
-                            } else {
-                                "NEW"
-                            };
-                            println!(
-                                "#{} [{}|{}|{}] {} from={} thread={} subj={:?}{}",
-                                m.id,
-                                state,
-                                m.priority,
-                                m.kind,
-                                &m.created_at,
-                                m.from_peer,
-                                m.thread_id,
-                                m.subject,
-                                m.item_id.map(|i| format!(" item=#{i}")).unwrap_or_default()
-                            );
+                        if msgs.is_empty() {
+                            println!("No {}messages for {p}.", if unread { "unread " } else { "" });
+                        } else {
+                            for m in &msgs {
+                                let state = if m.acked_at.is_some() {
+                                    "acked"
+                                } else if m.read_at.is_some() {
+                                    "read"
+                                } else {
+                                    "NEW"
+                                };
+                                println!(
+                                    "#{} [{}|{}|{}] {} from={} thread={} subj={:?}{}",
+                                    m.id,
+                                    state,
+                                    m.priority,
+                                    m.kind,
+                                    &m.created_at,
+                                    m.from_peer,
+                                    m.thread_id,
+                                    m.subject,
+                                    m.item_id.map(|i| format!(" item=#{i}")).unwrap_or_default()
+                                );
+                            }
+                        }
+                        if let Ok(Some(hint)) = schedule::build_soft_pacing_hint(&ws, &conn, &p) {
+                            println!("\n{}", schedule::format_soft_pacing_hint(&hint));
                         }
                     }
                 }
@@ -1208,21 +1281,26 @@ pub fn run(cli: Cli) -> Result<i32> {
             let wake = mail::wait_for_events(&ws, &conn, &p, timeout, poll_ms, merges)?;
             if json_mode {
                 println!("{}", serde_json::to_string_pretty(&wake)?);
-            } else if wake.woken {
-                println!(
-                    "Woke peer '{}': {} unread mail, {} pending reviews, {} pending / {} approved merges, {} open assigned items",
-                    wake.peer,
-                    wake.unread_messages.len(),
-                    wake.pending_reviews,
-                    wake.pending_merges,
-                    wake.approved_merges,
-                    wake.open_assigned_items
-                );
-                for m in &wake.unread_messages {
-                    println!("  mail #{} [{}|{}] from={}: {}", m.id, m.priority, m.kind, m.from_peer, m.subject);
-                }
             } else {
-                println!("Wait timed out for '{}' after {}s", wake.peer, timeout);
+                if wake.woken {
+                    println!(
+                        "Woke peer '{}': {} unread mail, {} pending reviews, {} pending / {} approved merges, {} open assigned items",
+                        wake.peer,
+                        wake.unread_messages.len(),
+                        wake.pending_reviews,
+                        wake.pending_merges,
+                        wake.approved_merges,
+                        wake.open_assigned_items
+                    );
+                    for m in &wake.unread_messages {
+                        println!("  mail #{} [{}|{}] from={}: {}", m.id, m.priority, m.kind, m.from_peer, m.subject);
+                    }
+                } else {
+                    println!("Wait timed out for '{}' after {}s", wake.peer, timeout);
+                }
+                if let Some(ref hint) = wake.pacing_hint {
+                    println!("\n{}", schedule::format_soft_pacing_hint(hint));
+                }
             }
             Ok(if wake.woken { 0 } else { resource::EXIT_MAX_RUN_OVERRAN })
         }
@@ -1468,6 +1546,7 @@ pub fn run(cli: Cli) -> Result<i32> {
                     let actor_s = actor
                         .or_else(|| std::env::var("PEERSWARM_PEER").ok().filter(|s| !s.is_empty()))
                         .unwrap_or_else(|| "operator".to_string());
+                    let prev_status = pm::get_item(&conn, id).ok().map(|i| i.status);
                     let it = pm::update_item(
                         &conn,
                         id,
@@ -1487,10 +1566,22 @@ pub fn run(cli: Cli) -> Result<i32> {
                             actor: &actor_s,
                         },
                     )?;
+                    let followups = if matches!(it.status.as_str(), "done" | "cancelled")
+                        && !matches!(prev_status.as_deref(), Some("done" | "cancelled"))
+                    {
+                        schedule::handle_item_completion_followups(&ws, &conn, it.id, &actor_s, true).ok()
+                    } else {
+                        None
+                    };
                     if json_mode {
                         println!("{}", serde_json::to_string_pretty(&it)?);
                     } else {
                         println!("Updated item #{} [{}|owner={}] {}", it.id, it.status, it.owner_peer.as_deref().unwrap_or("-"), it.title);
+                        if let Some(ref fu) = followups {
+                            for line in schedule::format_followup_cli_lines(fu) {
+                                println!("{line}");
+                            }
+                        }
                     }
                 }
                 ItemCmd::Claim { id, peer } => {
@@ -1570,9 +1661,10 @@ pub fn run(cli: Cli) -> Result<i32> {
                         pr,
                     )?;
                     let mut created_review: Option<models::ReviewRecord> = None;
+                    let mut reused_review = false;
                     let mut warnings: Vec<String> = Vec::new();
                     if let Some(rev_spec) = reviewer.as_deref() {
-                        let req = review::request_review(
+                        let req = review::attach_or_request_merge_review(
                             &ws,
                             &conn,
                             review::RequestReviewInput {
@@ -1584,6 +1676,7 @@ pub fn run(cli: Cli) -> Result<i32> {
                                 item_id: item,
                                 branch: Some(&branch),
                                 head_sha: sha.as_deref(),
+                                base_sha: None,
                                 artifact_path: artifact.as_deref(),
                                 summary: &summary,
                                 engine: "auto",
@@ -1592,12 +1685,71 @@ pub fn run(cli: Cli) -> Result<i32> {
                             },
                         )?;
                         warnings.extend(req.warnings);
-                        created_review = req.reviews.into_iter().next();
+                        created_review = req.review;
+                        reused_review = req.reused;
                         m = merge::get_merge(&conn, m.id)?;
+                    }
+                    let steward = schedule::select_duty_steward(&ws, &conn, &[by.as_str()]).ok();
+                    let mut steward_notified_mail: Option<(String, i64)> = None;
+                    if !no_mail && (created_review.is_none() || m.status == "approved") {
+                        if let Some(ref choice) = steward {
+                            if choice.should_offload_master()
+                                && choice.peer_id != by
+                                && ws.config.peers.contains_key(&choice.peer_id)
+                            {
+                                let item_tag = m
+                                    .item_id
+                                    .map(|iid| format!(" (item #{iid})"))
+                                    .unwrap_or_default();
+                                if let Ok(sent) = mail::send_mail(
+                                    &ws,
+                                    &conn,
+                                    mail::SendMailInput {
+                                        from_peer: &by,
+                                        to_target: &choice.peer_id,
+                                        kind: "request",
+                                        priority: "normal",
+                                        subject: &format!(
+                                            "Ready to land: merge #{} ({}){} [duty steward]",
+                                            m.id, m.branch, item_tag
+                                        ),
+                                        body: &format!(
+                                            "Duty steward landing: official master '{}' is {}; routed to '{}' ({}).\nMerge #{} [tier={}] {} -> {} by {}{}.\nSummary: {}\nClaim & land via: `peerswarm merge claim {} --peer {}` -> verify/land -> `peerswarm merge set-status {} --status merged --actor {} --sha <sha>`.",
+                                            choice.official_master,
+                                            choice.master_routing_status,
+                                            choice.peer_id,
+                                            choice.reason,
+                                            m.id,
+                                            m.review_tier,
+                                            m.branch,
+                                            m.base_branch,
+                                            m.submitted_by,
+                                            item_tag,
+                                            if m.summary.is_empty() { "-" } else { m.summary.as_str() },
+                                            m.id,
+                                            choice.peer_id,
+                                            m.id,
+                                            choice.peer_id
+                                        ),
+                                        item_id: m.item_id,
+                                        tier_hint: None,
+                                        thread_id: None,
+                                        artifact_path: artifact.as_deref(),
+                                        allow_nudge: true,
+                                    },
+                                ) {
+                                    if let Some(msg) = sent.messages.first() {
+                                        steward_notified_mail = Some((choice.peer_id.clone(), msg.id));
+                                    }
+                                }
+                            }
+                        }
                     }
                     if json_mode {
                         if let Some(rv) = created_review {
-                            println!("{}", serde_json::json!({"merge": m, "review": rv, "warnings": warnings}));
+                            println!("{}", serde_json::json!({"merge": m, "review": rv, "reused": reused_review, "warnings": warnings}));
+                        } else if !warnings.is_empty() {
+                            println!("{}", serde_json::json!({"merge": m, "reused": reused_review, "warnings": warnings}));
                         } else {
                             println!("{}", serde_json::to_string_pretty(&m)?);
                         }
@@ -1619,10 +1771,30 @@ pub fn run(cli: Cli) -> Result<i32> {
                             } else {
                                 String::new()
                             };
+                            let verb = if reused_review { "reused" } else { "requested" };
                             println!(
-                                "  requested cross-vendor code review #{} -> {} (tier={}, R{}{})",
+                                "  {verb} cross-vendor code review #{} -> {} (tier={}, R{}{})",
                                 rv.id, rv.reviewer_peer, rv.requested_tier, rv.round, eng
                             );
+                        }
+                        if let Some(ref choice) = steward {
+                            if choice.should_offload_master() {
+                                println!(
+                                    "  duty steward (lander): {} (official master '{}' is {}; {})",
+                                    choice.peer_id,
+                                    choice.official_master,
+                                    choice.master_routing_status,
+                                    choice.reason
+                                );
+                            } else {
+                                println!(
+                                    "  designated lander: {} ({})",
+                                    choice.official_master, choice.master_routing_status
+                                );
+                            }
+                        }
+                        if let Some((ref peer_id, mail_id)) = steward_notified_mail {
+                            println!("  notified duty steward {} (mail #{})", peer_id, mail_id);
                         }
                         for w in &warnings {
                             println!("  ! {w}");
@@ -1713,16 +1885,31 @@ pub fn run(cli: Cli) -> Result<i32> {
                     note,
                     sha,
                     pr,
+                    landing_record,
                 } => {
                     let who = actor
                         .or_else(|| std::env::var("PEERSWARM_PEER").ok().filter(|s| !s.is_empty()))
                         .unwrap_or_else(|| "operator".to_string());
                     let pre = merge::get_merge(&conn, id)?;
+                    let prev_item_status = pre
+                        .item_id
+                        .and_then(|iid| pm::get_item(&conn, iid).ok().map(|i| i.status));
                     let unreviewed_std = status == "merged"
                         && pre.review_tier == "standard"
                         && pre.status != "approved"
                         && !review::has_approved_or_waived_review(&conn, id)?;
-                    let m = merge::set_merge_status(
+                    // Optional proof that land-pr created this PR. A bad record is never an error.
+                    let (record, record_problem) = match own_pr::load_landing_record(
+                        &landing_record,
+                        &ws.config.github,
+                        &status,
+                        sha.as_deref(),
+                        pr,
+                    ) {
+                        Ok(record) => (record, None),
+                        Err(reason) => (None, Some(reason)),
+                    };
+                    let m = merge::set_merge_status_with_record(
                         &conn,
                         id,
                         &status,
@@ -1730,7 +1917,29 @@ pub fn run(cli: Cli) -> Result<i32> {
                         note.as_deref(),
                         sha.as_deref(),
                         pr,
+                        record.as_ref(),
                     )?;
+                    let followups = if status == "merged" && m.closes_item {
+                        if let Some(iid) = m.item_id {
+                            if !matches!(prev_item_status.as_deref(), Some("done" | "cancelled")) {
+                                schedule::handle_item_completion_followups(&ws, &conn, iid, &who, true).ok()
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
+                    if let Some(reason) = record_problem {
+                        use std::io::Write;
+                        // Not eprintln!, which panics if stderr is closed.
+                        let _ = writeln!(
+                            std::io::stderr(),
+                            "warning: landing record not used ({reason}); the PR stays new in Inbound"
+                        );
+                    }
                     if json_mode {
                         println!("{}", serde_json::to_string_pretty(&m)?);
                     } else {
@@ -1753,6 +1962,11 @@ pub fn run(cli: Cli) -> Result<i32> {
                                             iid, item_after.status
                                         );
                                     }
+                                }
+                            }
+                            if let Some(ref fu) = followups {
+                                for line in schedule::format_followup_cli_lines(fu) {
+                                    println!("{line}");
                                 }
                             }
                         }
@@ -1780,6 +1994,7 @@ pub fn run(cli: Cli) -> Result<i32> {
                     item,
                     branch,
                     sha,
+                    base,
                     artifact,
                     summary,
                     engine,
@@ -1799,6 +2014,7 @@ pub fn run(cli: Cli) -> Result<i32> {
                             item_id: item,
                             branch: branch.as_deref(),
                             head_sha: sha.as_deref(),
+                            base_sha: base.as_deref(),
                             artifact_path: artifact.as_deref(),
                             summary: &summary,
                             engine: &engine,
@@ -1894,6 +2110,27 @@ pub fn run(cli: Cli) -> Result<i32> {
                                 .map(|t| format!(", tier={t}"))
                                 .unwrap_or_default()
                         );
+                        if rv.status == "approved" && rv.kind == "code" {
+                            if let Some(merge_id) = rv.merge_id {
+                                if let Ok(choice) = schedule::select_duty_steward(
+                                    &ws,
+                                    &conn,
+                                    &[rv.author_peer.as_str()],
+                                ) {
+                                    if choice.should_offload_master() && choice.peer_id == actor {
+                                        println!(
+                                            "  duty steward landing: merge #{} is approved and assigned to you ('{}'; official master '{}' is {}) — claim & land via `peerswarm merge claim {} --peer {}`",
+                                            merge_id,
+                                            actor,
+                                            choice.official_master,
+                                            choice.master_routing_status,
+                                            merge_id,
+                                            actor
+                                        );
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
                 ReviewCmd::Waive {
@@ -1962,6 +2199,17 @@ pub fn run(cli: Cli) -> Result<i32> {
                         .or_else(|| std::env::var("PEERSWARM_PEER").ok().filter(|s| !s.is_empty()))
                         .unwrap_or_else(|| "operator".to_string());
                     let rv = review::cancel_review(&conn, id, &who, reason.as_deref())?;
+                    ocr::reap_orphaned_leases_for_review(&ws, &conn, id);
+                    let left = ocr::ocr_child_lease_count_for_review(&ws, id);
+                    if left > 0 {
+                        use std::io::Write;
+                        let msg = format!(
+                            "review #{id} cancelled, but {left} OCR child lease(s) for it could not be reaped; see the swarm log"
+                        );
+                        db::append_swarm_log(&ws, "WARN", "ocr", &msg);
+                        // Not eprintln!, which panics if stderr is closed.
+                        let _ = writeln!(std::io::stderr(), "warning: {msg}");
+                    }
                     if json_mode {
                         println!("{}", serde_json::to_string_pretty(&rv)?);
                     } else {
@@ -2004,6 +2252,9 @@ pub fn run(cli: Cli) -> Result<i32> {
                                 b,
                                 rv.head_sha.as_deref().unwrap_or("-")
                             );
+                        }
+                        if let Some(base) = &rv.base_sha {
+                            println!("  exact range: {}..{}", base, rv.head_sha.as_deref().unwrap_or("-"));
                         }
                         println!(
                             "  findings: [BLOCKER]={} [IMPORTANT]={} [NIT]={}",
@@ -2380,8 +2631,9 @@ pub fn run(cli: Cli) -> Result<i32> {
                         }
                     }
                 }
-                WorktreeCmd::Remove { target, force } => {
-                    let removed = state::remove_worktree(&ws, &conn, &target, force)?;
+                WorktreeCmd::Remove { target, force, actor, session } => {
+                    let actor = gc::Actor::new(&ws, &resolve_peer_arg(actor).map_err(|_| anyhow::anyhow!("missing --actor (or set PEERSWARM_PEER)"))?, session)?;
+                    let removed = gc::remove_worktree(&ws, &conn, &target, force, &actor, &gc::Probes::default())?;
                     if json_mode {
                         println!("{}", serde_json::json!({"removed": removed}));
                     } else {
@@ -2443,6 +2695,7 @@ pub fn run(cli: Cli) -> Result<i32> {
                         &kind,
                         item,
                         p.as_deref(),
+                        &crate::sessions::collect_known_secret_literals(&ws),
                     )?;
                     if json_mode {
                         println!("{}", serde_json::json!({"artifact": rec}));
@@ -2566,6 +2819,80 @@ pub fn run(cli: Cli) -> Result<i32> {
                         );
                     }
                 }
+                GhCmd::RecordPrOperation { repo, number, item, merge, receipt_file } => {
+                    if item.is_none() && merge.is_none() && receipt_file.is_none() {
+                        anyhow::bail!("provide --item, --merge or --receipt-file");
+                    }
+                    // An explicit local association and causal operation proof
+                    // are independent. A link conflict cannot suppress a valid
+                    // receipt, and an invalid receipt cannot undo a saved link.
+                    let parsed = receipt_file.map(|path| github_intake::read_receipt_file(&path));
+                    let link_result = (item.is_some() || merge.is_some()).then(|| {
+                        let expected = parsed.as_ref().and_then(|r| r.as_ref().ok()).map(|r| &r.expected);
+                        github_intake::record_pr_link_parts(&conn, &ws.config.github, &repo, number, item, merge, expected)
+                    });
+                    let receipt_result = parsed.map(|r| {
+                        r.and_then(|receipt| github_intake::record_pr_receipt(&conn, &ws.config.github, &repo, number, &receipt))
+                    });
+                    let part_status = |part: &Option<Result<()>>| match part {
+                        None => "not_requested",
+                        Some(Ok(())) => "saved",
+                        Some(Err(_)) => "failed",
+                    };
+                    let part_error = |part: &Option<Result<()>>| {
+                        part.as_ref().and_then(|r| r.as_ref().err()).map(ToString::to_string)
+                    };
+                    let (merge_link_status, item_link_status, merge_link_error, item_link_error, link_error) =
+                        match &link_result {
+                            None => ("not_requested", "not_requested", None, None, None),
+                            Some(Ok(parts)) => {
+                                let merge_error = part_error(&parts.merge);
+                                let item_error = parts.item_skipped.map(str::to_owned)
+                                    .or_else(|| part_error(&parts.item));
+                                (
+                                    part_status(&parts.merge),
+                                    if parts.item_skipped.is_some() { "skipped" } else { part_status(&parts.item) },
+                                    merge_error.clone(),
+                                    item_error.clone(),
+                                    merge_error.or(item_error),
+                                )
+                            }
+                            Some(Err(e)) => (
+                                if merge.is_some() { "failed" } else { "not_requested" },
+                                if item.is_some() { "failed" } else { "not_requested" },
+                                merge.map(|_| e.to_string()),
+                                item.map(|_| e.to_string()),
+                                Some(e.to_string()),
+                            ),
+                        };
+                    // Aggregate success never hides a failed/skipped requested part;
+                    // the separate statuses retain partial-save evidence.
+                    let link_status = if merge_link_status == "failed" || matches!(item_link_status, "failed" | "skipped") {
+                        "failed"
+                    } else if merge_link_status == "saved" || item_link_status == "saved" {
+                        "saved"
+                    } else {
+                        "not_requested"
+                    };
+                    let receipt_status=match &receipt_result {
+                        None=>"not_requested",Some(Ok(github_intake::ReceiptStatus::Pending))=>"pending",
+                        Some(Ok(github_intake::ReceiptStatus::Applied))=>"applied",
+                        Some(Ok(github_intake::ReceiptStatus::Retired))=>"retired",Some(Err(_))=>"failed",
+                    };
+                    let receipt_error=receipt_result.as_ref().and_then(|r|r.as_ref().err()).map(ToString::to_string);
+                    if json_mode {
+                        println!("{}",serde_json::json!({"repo":repo,"number":number,"link_status":link_status,
+                            "merge_link_status":merge_link_status,"item_link_status":item_link_status,
+                            "merge_link_error":merge_link_error,"item_link_error":item_link_error,
+                            "receipt_status":receipt_status,"link_error":link_error,"receipt_error":receipt_error,
+                            "receipt_recorded":matches!(receipt_status,"pending"|"applied")}));
+                    } else {
+                        println!("Local PR evidence {repo} #{number}: merge link {merge_link_status}; item link {item_link_status}; receipt {receipt_status}");
+                        if let Some(e)=link_error {eprintln!("link: {e}");}
+                        if let Some(e)=receipt_error {eprintln!("receipt: {e}");}
+                    }
+                    if link_status=="failed" || matches!(receipt_status,"failed"|"retired") {return Ok(1);}
+                }
                 GhCmd::PrCreate {
                     item,
                     branch,
@@ -2595,7 +2922,14 @@ pub fn run(cli: Cli) -> Result<i32> {
             Ok(0)
         }
 
-        Commands::Disk { remotes } => {
+        Commands::Disk { scan_out: Some(out), .. } => {
+            let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
+            host_detail::scan(&ws, &out, "docker", home.as_deref())?;
+            println!("Wrote {}", out.display());
+            Ok(0)
+        }
+
+        Commands::Disk { remotes, .. } => {
             let conn = db::open_workspace_db(&ws)?;
             let rep = gc::disk_report(&ws, &conn, remotes)?;
             if json_mode {
@@ -2644,63 +2978,100 @@ pub fn run(cli: Cli) -> Result<i32> {
             unreachable!("worker-compat is handled before Workspace::discover")
         }
 
-        Commands::Gc {
-            apply,
-            targets,
-            merged_worktrees,
-            stale_builds_days,
-            remotes,
-        } => {
-            let any_flag = targets || merged_worktrees || stale_builds_days.is_some() || remotes;
-            let gc_opts = gc::GcOptions {
-                apply,
-                clean_targets: if any_flag { targets } else { true },
-                clean_merged_worktrees: if any_flag { merged_worktrees } else { true },
-                stale_builds_days,
-                include_remotes: remotes,
-            };
-            // Review #167 (I1): Refuse destructive `--apply` BEFORE opening or creating `peerswarm.db`.
-            gc::check_apply_refusal(&gc_opts)?;
+        Commands::Gc { cmd: Some(GcCmd::Audit { host, limit }), .. } => {
             let conn = db::open_workspace_db(&ws)?;
-            let rep = gc::run_gc(&ws, &conn, &gc_opts)?;
+            let rows = gc::audit(&conn, host.as_deref(), limit)?;
             if json_mode {
-                println!("{}", serde_json::to_string_pretty(&rep)?);
+                println!("{}", serde_json::to_string_pretty(&rows)?);
             } else {
-                println!(
-                    "=== PeerSwarm GC ({}) ===",
-                    if rep.dry_run { "DRY-RUN" } else { "APPLIED" }
-                );
-                for a in &rep.actions {
-                    let status = if let Some(reason) = &a.skipped_reason {
-                        format!("SKIP ({reason})")
-                    } else if a.applied {
-                        "DELETED".to_string()
-                    } else {
-                        "CANDIDATE (dry-run only; --apply disabled)".to_string()
-                    };
-                    println!(
-                        "  [{status}] {:>10}  {} ({})",
-                        gc::human_bytes(a.bytes),
-                        a.target,
-                        a.kind
-                    );
-                }
-                println!(
-                    "Total listed candidates: {} | Reclaimed: {} (preview checks do not prove deletion safety)",
-                    gc::human_bytes(rep.total_reclaimable_bytes),
-                    gc::human_bytes(rep.total_reclaimed_bytes)
-                );
-                if rep.dry_run {
-                    println!(
-                        "Dry-run preview only: destructive `peerswarm gc --apply` is disabled pending the tracked-GC redesign (Item #57)."
-                    );
+                for r in &rows {
+                    println!("#{} {} {} {} {} forced={} {}", r["event_id"], r["time"].as_str().unwrap_or("-"), r["actor"].as_str().unwrap_or("-"),
+                        r["kind"].as_str().unwrap_or("-"), r["path"].as_str().unwrap_or("-"), r["forced"], r["result"].as_str().unwrap_or("-"));
                 }
             }
             Ok(0)
         }
 
-        Commands::Budget { probe, force_probe } => {
+        Commands::Gc { cmd: None, plan: _, apply, kinds, older_than_days, older_than_hours, actor, session, host, out, from_plan, plan_out } => {
+            let host = gc::check_host(&ws, host.as_deref())?;
+            let older_hours = match (older_than_hours, older_than_days) {
+                (Some(h), _) => h,
+                (None, Some(d)) => d.checked_mul(24).ok_or_else(|| anyhow::anyhow!("--older-than-days is too large"))?,
+                (None, None) => 24,
+            };
+            let kinds = gc::parse_kinds(&kinds)?;
+            let probes = gc::Probes::default();
+            let value = if apply {
+                let actor = actor.ok_or_else(|| anyhow::anyhow!("gc --apply needs --actor <peer|operator|operator-ui>"))?;
+                let actor = gc::Actor::new(&ws, &actor, session)?;
+                let conn = db::open_workspace_db(&ws)?;
+                let report = match (from_plan, plan_out) {
+                    (Some(file), _) => gc::apply_from_plan(&ws, &conn, &host, &kinds, older_hours, &actor, &probes, &file)?,
+                    (None, Some(file)) => gc::plan_then_apply(&ws, &conn, &host, &kinds, older_hours, &actor, &probes, &file)?,
+                    (None, None) => gc::apply(&ws, &conn, &host, &kinds, older_hours, &actor, &probes)?,
+                };
+                serde_json::to_value(report)?
+            } else {
+                let kinds = if kinds.is_empty() { gc::KINDS.to_vec() } else { kinds };
+                let conn = db::open_workspace_db(&ws)?;
+                serde_json::to_value(gc::plan(&ws, &conn, &host, &kinds, older_hours, &probes)?)?
+            };
+            let text = serde_json::to_string_pretty(&value)?;
+            if let Some(out) = out {
+                gc::write_atomic(&out, text.as_bytes())?;
+            }
+            if json_mode {
+                println!("{text}");
+            } else if apply {
+                let notes = |v: &serde_json::Value| {
+                    for n in v["notes"].as_array().into_iter().flatten().filter_map(|n| n.as_str()) {
+                        println!("      {n}");
+                    }
+                };
+                println!("Removed {} | skipped {} | failed {}", value["removed"].as_array().map_or(0, Vec::len),
+                    value["skipped"].as_array().map_or(0, Vec::len), value["failed"].as_array().map_or(0, Vec::len));
+                for r in value["removed"].as_array().into_iter().flatten() {
+                    println!("  [REMOVED] {:>10}  {}", gc::human_bytes(r["bytes"].as_u64().unwrap_or(0)), r["path"].as_str().unwrap_or(""));
+                    notes(r);
+                }
+                // Skips that freed nothing although nothing kept them (kache reclaiming 0 bytes).
+                for c in value["skipped"].as_array().into_iter().flatten().filter(|c| c["notes"].as_array().is_some_and(|n| !n.is_empty())) {
+                    println!("  [SKIPPED] {:>10}  {}", gc::human_bytes(c["bytes"].as_u64().unwrap_or(0)), c["path"].as_str().unwrap_or(""));
+                    notes(c);
+                }
+                for f in value["failed"].as_array().into_iter().flatten() {
+                    println!("  [FAILED] {}: {}", f["path"].as_str().unwrap_or(""), f["error"].as_str().unwrap_or(""));
+                }
+            } else {
+                for (kind, cands) in value["categories"].as_object().into_iter().flatten() {
+                    println!("== {kind}");
+                    for c in cands.as_array().into_iter().flatten() {
+                        let reasons: Vec<&str> = c["live_reasons"].as_array().into_iter().flatten().filter_map(|r| r.as_str()).collect();
+                        let status = if reasons.is_empty() { "candidate".to_string() } else { format!("LIVE: {}", reasons.join("; ")) };
+                        println!("  {:>10}  {}d  {}  [{status}]", gc::human_bytes(c["bytes"].as_u64().unwrap_or(0)),
+                            c["age"].as_u64().unwrap_or(0) / 86400, c["path"].as_str().unwrap_or(""));
+                        for n in c["notes"].as_array().into_iter().flatten().filter_map(|n| n.as_str()) {
+                            println!("      {n}");
+                        }
+                    }
+                }
+            }
+            Ok(0)
+        }
+
+        Commands::Budget {
+            probe,
+            force_probe,
+            ignore_throttle,
+            restore_throttle,
+        } => {
             let conn = db::open_workspace_db(&ws)?;
+            if let Some(peer) = ignore_throttle.as_deref() {
+                usage::set_throttle_override(&ws, &conn, peer, true, Some("cli --ignore-throttle"))?;
+            }
+            if let Some(peer) = restore_throttle.as_deref() {
+                usage::set_throttle_override(&ws, &conn, peer, false, None)?;
+            }
             if probe || force_probe {
                 let _ = usage::sync_token_usage(&ws, &conn);
                 let _ = usage::sample_gpus(&ws, &conn);
@@ -2806,6 +3177,44 @@ pub fn run(cli: Cli) -> Result<i32> {
                         );
                     }
                 }
+                AccountCmd::ProbeStandby { peer, account } => {
+                    let outcomes = usage::probe_due_standby_accounts(
+                        &ws,
+                        &conn,
+                        peer.as_deref(),
+                        account.as_deref(),
+                        true,
+                    )?;
+                    if json_mode {
+                        println!("{}", serde_json::to_string_pretty(&outcomes)?);
+                    } else if outcomes.is_empty() {
+                        println!("No standby accounts matched.");
+                    } else {
+                        for o in &outcomes {
+                            let prime_suffix = if o.primed {
+                                format!(
+                                    " primed=true({})",
+                                    o.prime_reason.as_deref().unwrap_or("reset")
+                                )
+                            } else {
+                                String::new()
+                            };
+                            println!(
+                                "Standby probe {}[{}]: probed={} skipped={} weekly={} 5h={} resets={} paid={}{} ({})",
+                                o.peer_id,
+                                o.account_id,
+                                o.probed,
+                                o.skipped,
+                                usage::fmt_opt_pct(o.weekly_remaining_pct),
+                                usage::fmt_opt_pct(o.five_hour_remaining_pct),
+                                o.weekly_resets_at.as_deref().unwrap_or("-"),
+                                o.paid_captured,
+                                prime_suffix,
+                                o.note
+                            );
+                        }
+                    }
+                }
             }
             Ok(0)
         }
@@ -2819,9 +3228,91 @@ pub fn run(cli: Cli) -> Result<i32> {
             poke_preview,
             poke,
             gpu_priority,
+            burst,
+            goal,
+            ignore_throttle,
+            steward,
         } => {
             let conn = db::open_workspace_db(&ws)?;
             let _ = usage::sync_token_usage(&ws, &conn);
+            if steward {
+                let excl_refs: Vec<&str> = exclude.iter().map(String::as_str).collect();
+                let choice = schedule::select_duty_steward(&ws, &conn, &excl_refs)?;
+                if json_mode {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&serde_json::json!({
+                            "peer_id": choice.peer_id,
+                            "official_master": choice.official_master,
+                            "delegated_from_master": choice.delegated_from_master,
+                            "should_offload_master": choice.should_offload_master(),
+                            "master_routing_status": choice.master_routing_status,
+                            "master_throttled": choice.master_throttled,
+                            "master_ineligible": choice.master_ineligible,
+                            "steward_routing_status": choice.steward_routing_status,
+                            "steward_is_donor": choice.steward_is_donor,
+                            "reason": choice.reason,
+                        }))?
+                    );
+                } else {
+                    println!("Duty steward: {} ({})", choice.peer_id, choice.reason);
+                    println!(
+                        "Official master: {} (status={}, throttled={}, offload_master={})",
+                        choice.official_master,
+                        choice.master_routing_status,
+                        choice.master_throttled,
+                        choice.should_offload_master()
+                    );
+                }
+                return Ok(0);
+            }
+            if let Some(target_peer) = burst.as_deref() {
+                let now = chrono::Utc::now();
+                if poke_preview {
+                    let plan = schedule::build_burst_poke_plan_at(
+                        &ws,
+                        &conn,
+                        target_peer,
+                        goal.as_deref(),
+                        now,
+                    )?;
+                    if json_mode {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&serde_json::json!({
+                                "dispatched": false,
+                                "plan": plan,
+                            }))?
+                        );
+                    } else {
+                        println!("=== PeerSwarm Burst Mode (PREVIEW -> {target_peer}) ===");
+                        println!("Subject: {}\n", plan.subject);
+                        println!("{}", plan.body);
+                    }
+                } else {
+                    let out = schedule::dispatch_burst_poke(
+                        &ws,
+                        &conn,
+                        target_peer,
+                        goal.as_deref(),
+                        ignore_throttle,
+                    )?;
+                    if json_mode {
+                        println!("{}", serde_json::to_string_pretty(&out)?);
+                    } else {
+                        println!(
+                            "Dispatched Burst Mode to {} (mail #{}, throttle_override={}, nudged={}, candidates={}): {}",
+                            out.peer_id,
+                            out.mail_id,
+                            out.throttle_override,
+                            out.nudged,
+                            out.candidates_count,
+                            out.subject
+                        );
+                    }
+                }
+                return Ok(0);
+            }
             if poke_preview || poke {
                 let poke_kind = if gpu_priority {
                     schedule::SchedulingPokeKind::GpuIdle
@@ -3518,9 +4009,9 @@ pub fn run(cli: Cli) -> Result<i32> {
                     Ok(0)
                 }
                 AskCmd::Token { rotate } => {
-                    let (keys, revoked) = if rotate {
-                        let (k, n) = push::rotate_operator_token(&ws, &conn)?;
-                        (k, Some(n))
+                    let (keys, locked) = if rotate {
+                        let (k, locked) = push::rotate_operator_token(&ws, &conn)?;
+                        (k, Some(locked))
                     } else {
                         (push::ensure_operator_keys(&ws)?, None)
                     };
@@ -3532,12 +4023,13 @@ pub fn run(cli: Cli) -> Result<i32> {
                                 "vapid_public_key": keys.vapid_public_key,
                                 "keys_file": push::operator_keys_path(&ws).display().to_string(),
                                 "rotated": rotate,
-                                "sessions_revoked": revoked.unwrap_or(0),
+                                "sessions_revoked": locked.map_or(0, |l| l.sessions_revoked),
+                                "push_subscriptions_removed": locked.map_or(0, |l| l.push_removed),
                             }))?
                         );
                     } else {
-                        if let Some(n) = revoked {
-                            println!("Rotated Operator Token (revoked {n} active session(s); passkeys kept).");
+                        if let Some(l) = locked {
+                            println!("{}", token_changed_text(&l));
                         }
                         println!("Operator Inbox Token: {}", keys.operator_token);
                         println!("VAPID Public Key:     {}", keys.vapid_public_key);
@@ -3577,34 +4069,31 @@ pub fn run(cli: Cli) -> Result<i32> {
                 AuthCmd::Sessions {
                     list: _,
                     revoke_all,
-                    revoke,
                 } => {
                     if revoke_all {
-                        let n = auth::revoke_all_sessions(&conn, "CLI", None)?;
+                        // The same lock as the dashboard's (#116): the sign-in number goes up with the
+                        // revocations, so a sign-in already under way cannot outlive them.
+                        let out = auth::lock_all_sessions(&conn, "CLI", None)?;
+                        let n = out.sessions_revoked;
                         if json_mode {
                             println!(
                                 "{}",
                                 serde_json::to_string_pretty(&serde_json::json!({
                                     "ok": true,
-                                    "sessions_revoked": n
+                                    "locked": true,
+                                    "auth_epoch": out.auth_epoch,
+                                    "sessions_revoked": n,
+                                    "push_subscriptions_removed": out.push_removed
                                 }))?
                             );
                         } else {
-                            println!("Revoked {n} active operator session(s).");
+                            println!(
+                                "Locked: revoked {n} active operator session(s) and turned off phone alerts on {} device(s). \
+                                 Each device must press Sign in, then turn its alerts back on.",
+                                out.push_removed
+                            );
                         }
                         Ok(0)
-                    } else if let Some(sid) = revoke {
-                        match auth::revoke_session_by_id(&conn, &sid, "CLI", None) {
-                            Ok(v) => {
-                                if json_mode {
-                                    println!("{}", serde_json::to_string_pretty(&v)?);
-                                } else {
-                                    println!("Revoked session {sid}.");
-                                }
-                                Ok(0)
-                            }
-                            Err(e) => bail!("{}", e.message),
-                        }
                     } else {
                         let sessions = auth::list_active_sessions_raw(&conn)?;
                         if json_mode {
@@ -3670,18 +4159,19 @@ pub fn run(cli: Cli) -> Result<i32> {
                     }
                 },
                 AuthCmd::RotateToken => {
-                    let (keys, n) = push::rotate_operator_token(&ws, &conn)?;
+                    let (keys, locked) = push::rotate_operator_token(&ws, &conn)?;
                     if json_mode {
                         println!(
                             "{}",
                             serde_json::to_string_pretty(&serde_json::json!({
                                 "ok": true,
                                 "operator_token": keys.operator_token,
-                                "sessions_revoked": n,
+                                "sessions_revoked": locked.sessions_revoked,
+                                "push_subscriptions_removed": locked.push_removed,
                             }))?
                         );
                     } else {
-                        println!("Rotated Operator Token (revoked {n} active session(s); passkeys kept).");
+                        println!("{}", token_changed_text(&locked));
                         println!("New Operator Token: {}", keys.operator_token);
                     }
                     Ok(0)
@@ -3696,6 +4186,7 @@ pub fn run(cli: Cli) -> Result<i32> {
             no_auto_failover,
             no_watchdog,
             no_gh_watch,
+            no_summarizer,
         } => {
             let opts = server::ServeOptions {
                 bind: bind.unwrap_or_else(|| ws.config.dashboard.bind.clone()),
@@ -3704,9 +4195,18 @@ pub fn run(cli: Cli) -> Result<i32> {
                 enable_auto_failover: !no_auto_failover && ws.config.budget.auto_failover,
                 enable_watchdog: !no_watchdog && ws.config.watchdog.auto_restart,
                 enable_gh_watch: !no_gh_watch,
+                enable_background_models: !no_summarizer,
             };
             server::run_server(ws, opts)?;
             Ok(0)
+        }
+
+        Commands::ServerWatch { planned_restart } => {
+            if planned_restart {
+                server_watch::plan_restart(&ws)
+            } else {
+                server_watch::run(&ws)
+            }
         }
     }
 }
@@ -3759,34 +4259,89 @@ fn print_budget_full(rep: &usage::BudgetReport) {
         rep.total_monthly_usd
     );
     for p in &rep.peers {
+        let ov_tag = if p.throttle_override {
+            " [THROTTLE OVERRIDE]"
+        } else {
+            ""
+        };
         println!(
-            "\n{} ({} | {} | ${:.0}/mo) -> {} (weight={:.2})",
-            p.peer_id, p.vendor, p.model, p.total_plan_usd, p.routing_status, p.routing_weight
+            "\n{} ({} | {} | ${:.0}/mo) -> {} (weight={:.2}){}",
+            p.peer_id, p.vendor, p.model, p.total_plan_usd, p.routing_status, p.routing_weight, ov_tag
         );
         println!("  reason: {}", p.routing_reason);
+        if let Some(pc) = &p.pacing {
+            let mult = if (pc.pace_multiplier - 1.0).abs() > 0.01 {
+                format!(" | mult={:.2}x", pc.pace_multiplier)
+            } else {
+                String::new()
+            };
+            let next_h = pc
+                .next_reset_hours
+                .map(|h| format!("{h:.1}h"))
+                .unwrap_or_else(|| "-".to_string());
+            let proj_min = pc
+                .projected_min_remaining_pct
+                .map(|v| format!("{v:.1}%"))
+                .unwrap_or_else(|| "-".to_string());
+            let excess = pc
+                .projected_excess_above_reserve_pct
+                .map(|v| format!("{v:+.1}%"))
+                .unwrap_or_else(|| "-".to_string());
+            let actual_r = pc
+                .actual_rate_pct_per_hr
+                .map(|r| format!("{r:.2}"))
+                .unwrap_or_else(|| "-".to_string());
+            let target_r = pc
+                .target_rate_pct_per_hr
+                .map(|r| format!("{r:.2}"))
+                .unwrap_or_else(|| "-".to_string());
+            let usd_r = match (pc.actual_usd_per_hr, pc.target_usd_per_hr) {
+                (Some(a), Some(t)) => format!(" (${a:.1}/${t:.1}/h)"),
+                (Some(a), None) => format!(" (${a:.1}/h)"),
+                _ => String::new(),
+            };
+            println!(
+                "  pacing: mode={} reserve={:.0}%{} | rate={}/{}%/h{} (conf={:.0}%) | next_reset={} | proj_min={} excess={}",
+                pc.throttle_mode,
+                pc.target_reserve_pct,
+                mult,
+                actual_r,
+                target_r,
+                usd_r,
+                pc.confidence * 100.0,
+                next_h,
+                proj_min,
+                excess,
+            );
+        }
         for a in &p.accounts {
             let act = if a.is_active { "*" } else { " " };
             let pace = a
                 .pace_delta_pct
                 .map(|d| format!(" pace={:+.1}%", d))
                 .unwrap_or_default();
-            let emp = a
-                .empirical_tokens_per_pct
-                .map(|t| format!(" {}/1%", usage::fmt_tokens(t as i64)))
-                .unwrap_or_default();
+            let emp = match (a.empirical_usd_per_pct, a.empirical_tokens_per_pct) {
+                (Some(u), Some(t)) => format!(" ${u:.2}/1% ({}/1%)", usage::fmt_tokens(t as i64)),
+                (Some(u), None) => format!(" ${u:.2}/1%"),
+                (None, Some(t)) => format!(" {}/1%", usage::fmt_tokens(t as i64)),
+                (None, None) => String::new(),
+            };
             let hrs = a
                 .est_hours_left
                 .map(|h| format!(" ~{h:.1}h left"))
                 .unwrap_or_default();
             println!(
-                "  {act} {:<12} ${:<4.0} weekly={:<6} 5h={:<6}{} | 1h={} 24h={} 7d={}{}{} | resets={}",
+                "  {act} {:<12} ${:<4.0} weekly={:<6} 5h={:<6}{} | 1h=${:.1}({}) 24h=${:.0}({}) 7d=${:.0}({}){}{} | resets={}",
                 a.account_id,
                 a.plan_usd,
                 usage::fmt_opt_pct(a.weekly_remaining_pct),
                 usage::fmt_opt_pct(a.five_hour_remaining_pct),
                 pace,
+                a.usd_1h,
                 usage::fmt_tokens(a.tokens_1h),
+                a.usd_24h,
                 usage::fmt_tokens(a.tokens_24h),
+                a.usd_7d,
                 usage::fmt_tokens(a.tokens_7d),
                 emp,
                 hrs,

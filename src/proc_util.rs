@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 pub struct ProcStat {
     pub pid: i64,
     pub ppid: i64,
+    pub pgid: i64,
     pub state: char,
     pub start_ticks: i64,
     pub comm: String,
@@ -24,17 +25,54 @@ pub fn read_proc_stat(pid: i64) -> Option<ProcStat> {
     let comm = text[open + 1..close].to_string();
     let rest = text.get(close + 2..)?;
     let fields: Vec<&str> = rest.split_whitespace().collect();
-    // After `)`: field 0 = state, 1 = ppid, ..., 19 = starttime (22nd overall field)
+    // After `)`: field 0 = state, 1 = ppid, 2 = pgrp (pgid), ..., 19 = starttime (22nd overall field)
     let state = fields.first()?.chars().next()?;
     let ppid = fields.get(1)?.parse::<i64>().ok()?;
+    let pgid = fields.get(2)?.parse::<i64>().ok()?;
     let start_ticks = fields.get(19)?.parse::<i64>().ok()?;
     Some(ProcStat {
         pid,
         ppid,
+        pgid,
         state,
         start_ticks,
         comm,
     })
+}
+
+/// True iff `/proc/<pid>/environ` contains an exact `KEY=VALUE` NUL-delimited entry.
+pub fn proc_has_env_entry(pid: i64, key: &str, value: &str) -> bool {
+    if pid <= 0 || key.is_empty() {
+        return false;
+    }
+    let Ok(bytes) = std::fs::read(format!("/proc/{pid}/environ")) else {
+        return false;
+    };
+    let needle = format!("{key}={value}");
+    let needle_bytes = needle.as_bytes();
+    bytes.split(|&b| b == 0).any(|entry| entry == needle_bytes)
+}
+
+/// Return all live (non-zombie) processes whose process group ID equals `pgid`.
+/// Callers should check `kill(-pgid, 0) == 0` first to avoid unnecessary `/proc` scans.
+pub fn live_procs_in_pgid(pgid: i64) -> Vec<ProcStat> {
+    if pgid <= 1 {
+        return Vec::new();
+    }
+    let mut result = Vec::new();
+    if let Ok(entries) = std::fs::read_dir("/proc") {
+        for entry in entries.flatten() {
+            let Ok(pid) = entry.file_name().to_string_lossy().parse::<i64>() else {
+                continue;
+            };
+            if let Some(stat) = read_proc_stat(pid) {
+                if stat.pgid == pgid && stat.state != 'Z' && stat.state != 'X' {
+                    result.push(stat);
+                }
+            }
+        }
+    }
+    result
 }
 
 pub fn current_pid_and_ticks() -> (i64, i64) {
@@ -214,6 +252,184 @@ fn is_kernel_ptrace_restricted(proc_dir: &Path, proc_uid: u32, entry_path: &Path
     has_nonzero_capabilities(proc_dir)
 }
 
+/// A same-UID process that refuses `/proc` access is usually in the middle of `execve` (a child
+/// another thread just spawned). It is looked at again a few times before the scan fails closed.
+const DENIED_RETRIES: u32 = 5;
+const DENIED_RETRY_WAIT: std::time::Duration = std::time::Duration::from_millis(20);
+
+/// A scan error from a refused `/proc` read (`EACCES`), which may clear on its own.
+#[derive(Debug)]
+struct ProcAccessDenied(String);
+
+impl std::fmt::Display for ProcAccessDenied {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for ProcAccessDenied {}
+
+fn scan_err(msg: String, e: &std::io::Error) -> anyhow::Error {
+    if e.kind() == std::io::ErrorKind::PermissionDenied {
+        anyhow::Error::new(ProcAccessDenied(msg))
+    } else {
+        anyhow::anyhow!(msg)
+    }
+}
+
+/// Which of `targets` one process uses through its `cwd`, `exe`, `root` or open files, or `None` when
+/// it is gone, a zombie or a kernel thread.
+fn inspect_pid(proc_dir: &Path, pid: i64, targets: &[std::path::PathBuf], my_uid: u32) -> anyhow::Result<Option<HashSet<usize>>> {
+    let proc_meta = match std::fs::symlink_metadata(&proc_dir) {
+        Ok(m) => m,
+        Err(e) if is_vanished_proc_err(&e) => return Ok(None),
+        Err(e) => {
+            return Err(scan_err(format!("failed inspecting {}: {e}", proc_dir.display()), &e));
+        }
+    };
+    #[cfg(unix)]
+    let proc_uid = {
+        use std::os::unix::fs::MetadataExt;
+        proc_meta.uid()
+    };
+    #[cfg(not(unix))]
+    let proc_uid = 0u32;
+
+    // Read cmdline to distinguish kernel threads (empty cmdline + ENOENT exe) and provide
+    // fallback target-path detection for kernel-ptrace-restricted daemons.
+    let cmdline_bytes = match std::fs::read(proc_dir.join("cmdline")) {
+        Ok(b) => Some(b),
+        Err(e) if is_vanished_proc_err(&e) => return Ok(None),
+        Err(e)
+            if e.kind() == std::io::ErrorKind::PermissionDenied
+                && is_kernel_ptrace_restricted(&proc_dir, proc_uid, &proc_dir.join("cmdline"), my_uid) =>
+        {
+            None
+        }
+        Err(e) => {
+            return Err(scan_err(format!("failed reading {}/cmdline: {e}", proc_dir.display()), &e));
+        }
+    };
+    let is_empty_cmdline = cmdline_bytes.as_deref().map(|b| b.is_empty()).unwrap_or(false);
+    if is_empty_cmdline {
+        // Kernel threads (and zombies) have empty cmdline and missing/ENOENT exe.
+        match std::fs::read_link(proc_dir.join("exe")) {
+            Err(e) if is_vanished_proc_err(&e) => return Ok(None),
+            Err(e)
+                if e.kind() == std::io::ErrorKind::PermissionDenied
+                    && is_kernel_ptrace_restricted(&proc_dir, proc_uid, &proc_dir.join("exe"), my_uid) =>
+            {
+                return Ok(None)
+            }
+            _ => {}
+        }
+        if is_zombie_or_vanished(&proc_dir) {
+            return Ok(None);
+        }
+    }
+
+    let mut matched: HashSet<usize> = HashSet::new();
+    let mut saw_ptrace_eacces = false;
+
+    for link_name in ["cwd", "exe", "root"] {
+        let link_path = proc_dir.join(link_name);
+        match std::fs::read_link(&link_path) {
+            Ok(link_target) => {
+                for (i, t) in targets.iter().enumerate() {
+                    if !matched.contains(&i) && link_target.starts_with(t) {
+                        matched.insert(i);
+                    }
+                }
+            }
+            Err(e) if is_vanished_proc_err(&e) => {
+                if is_zombie_or_vanished(&proc_dir) {
+                    break;
+                }
+            }
+            Err(e)
+                if e.kind() == std::io::ErrorKind::PermissionDenied
+                    && is_kernel_ptrace_restricted(&proc_dir, proc_uid, &link_path, my_uid) =>
+            {
+                saw_ptrace_eacces = true;
+            }
+            Err(e) => {
+                return Err(scan_err(format!("uncertain active-process inspection: failed reading {} (pid={pid}, uid={proc_uid}): {e}", link_path.display()), &e));
+            }
+        }
+    }
+
+    if matched.len() < targets.len() {
+        let fd_dir = proc_dir.join("fd");
+        match std::fs::read_dir(&fd_dir) {
+            Ok(fds) => {
+                for fd_res in fds {
+                    let fd = match fd_res {
+                        Ok(f) => f,
+                        Err(e) if is_vanished_proc_err(&e) => continue,
+                        Err(e) => {
+                            return Err(scan_err(format!("uncertain active-process inspection: failed iterating {} (pid={pid}): {e}", fd_dir.display()), &e));
+                        }
+                    };
+                    match std::fs::read_link(fd.path()) {
+                        Ok(link) => {
+                            for (i, t) in targets.iter().enumerate() {
+                                if !matched.contains(&i) && link.starts_with(t) {
+                                    matched.insert(i);
+                                }
+                            }
+                            if matched.len() == targets.len() {
+                                break;
+                            }
+                        }
+                        Err(e) if is_vanished_proc_err(&e) => continue,
+                        Err(e)
+                            if e.kind() == std::io::ErrorKind::PermissionDenied
+                                && is_kernel_ptrace_restricted(&proc_dir, proc_uid, &fd.path(), my_uid) =>
+                        {
+                            saw_ptrace_eacces = true;
+                            continue;
+                        }
+                        Err(e) => {
+                            return Err(scan_err(format!("uncertain active-process inspection: failed reading fd {} (pid={pid}): {e}", fd.path().display()), &e));
+                        }
+                    }
+                }
+            }
+            Err(e) if is_vanished_proc_err(&e) => {}
+            Err(e)
+                if e.kind() == std::io::ErrorKind::PermissionDenied
+                    && is_kernel_ptrace_restricted(&proc_dir, proc_uid, &fd_dir, my_uid) =>
+            {
+                saw_ptrace_eacces = true;
+            }
+            Err(e) => {
+                return Err(scan_err(format!("uncertain active-process inspection: failed reading {} (pid={pid}, uid={proc_uid}): {e}", fd_dir.display()), &e));
+            }
+        }
+    }
+
+    // Best-effort heuristic for kernel-ptrace-restricted processes whose `cwd`/`exe`/`root`/`fd`
+    // are hidden from non-root callers: if `cmdline` directly references a target path, flag it
+    // as active. NOTE: absence of a cmdline match does NOT prove no open files/mounts exist for
+    // privileged or other-UID processes (Review #179 `[I1]`).
+    if saw_ptrace_eacces && matched.len() < targets.len() {
+        if let Some(ref raw_cmd) = cmdline_bytes {
+            let cmd_str = String::from_utf8_lossy(raw_cmd);
+            for (i, t) in targets.iter().enumerate() {
+                if !matched.contains(&i) {
+                    if let Some(ts) = t.to_str() {
+                        if cmd_str.contains(ts) {
+                            matched.insert(i);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(Some(matched))
+}
+
 /// Fail-closed `/proc` scanner parameterized by `proc_root` for deterministic unit testing
 /// (Review #176 I1): distinguishes vanished processes (`ENOENT`/`ESRCH`), zombies, kernel
 /// threads (empty `cmdline` + `ENOENT` `exe`), and expected kernel `ptrace_may_access` EACCES
@@ -222,6 +438,15 @@ fn is_kernel_ptrace_restricted(proc_dir: &Path, proc_uid: u32, entry_path: &Path
 fn pids_using_paths_strict_in_proc(
     proc_root: &Path,
     dirs: &[std::path::PathBuf],
+) -> anyhow::Result<std::collections::HashMap<std::path::PathBuf, Vec<(i64, String)>>> {
+    scan_proc(proc_root, dirs, &mut |_| std::thread::sleep(DENIED_RETRY_WAIT))
+}
+
+/// The scan itself; `wait` runs before each new look at a process that refused access.
+fn scan_proc(
+    proc_root: &Path,
+    dirs: &[std::path::PathBuf],
+    wait: &mut dyn FnMut(&Path),
 ) -> anyhow::Result<std::collections::HashMap<std::path::PathBuf, Vec<(i64, String)>>> {
     let mut result: std::collections::HashMap<std::path::PathBuf, Vec<(i64, String)>> =
         std::collections::HashMap::new();
@@ -251,165 +476,18 @@ fn pids_using_paths_strict_in_proc(
             continue;
         }
         let proc_dir = entry.path();
-        let proc_meta = match std::fs::symlink_metadata(&proc_dir) {
-            Ok(m) => m,
-            Err(e) if is_vanished_proc_err(&e) => continue,
-            Err(e) => {
-                anyhow::bail!("failed inspecting {}: {e}", proc_dir.display());
+        // A refused read is looked at again a few times; if it is still refused, the scan fails closed.
+        let mut attempt = 0;
+        let matched = loop {
+            match inspect_pid(&proc_dir, pid, &targets, my_uid) {
+                Ok(m) => break m.unwrap_or_default(),
+                Err(e) if attempt < DENIED_RETRIES && e.downcast_ref::<ProcAccessDenied>().is_some() => {
+                    attempt += 1;
+                    wait(&proc_dir);
+                }
+                Err(e) => return Err(e),
             }
         };
-        #[cfg(unix)]
-        let proc_uid = {
-            use std::os::unix::fs::MetadataExt;
-            proc_meta.uid()
-        };
-        #[cfg(not(unix))]
-        let proc_uid = 0u32;
-
-        // Read cmdline to distinguish kernel threads (empty cmdline + ENOENT exe) and provide
-        // fallback target-path detection for kernel-ptrace-restricted daemons.
-        let cmdline_bytes = match std::fs::read(proc_dir.join("cmdline")) {
-            Ok(b) => Some(b),
-            Err(e) if is_vanished_proc_err(&e) => continue,
-            Err(e)
-                if e.kind() == std::io::ErrorKind::PermissionDenied
-                    && is_kernel_ptrace_restricted(&proc_dir, proc_uid, &proc_dir.join("cmdline"), my_uid) =>
-            {
-                None
-            }
-            Err(e) => {
-                anyhow::bail!("failed reading {}/cmdline: {e}", proc_dir.display());
-            }
-        };
-        let is_empty_cmdline = cmdline_bytes.as_deref().map(|b| b.is_empty()).unwrap_or(false);
-        if is_empty_cmdline {
-            // Kernel threads (and zombies) have empty cmdline and missing/ENOENT exe.
-            match std::fs::read_link(proc_dir.join("exe")) {
-                Err(e) if is_vanished_proc_err(&e) => continue,
-                Err(e)
-                    if e.kind() == std::io::ErrorKind::PermissionDenied
-                        && is_kernel_ptrace_restricted(&proc_dir, proc_uid, &proc_dir.join("exe"), my_uid) =>
-                {
-                    continue
-                }
-                _ => {}
-            }
-            if is_zombie_or_vanished(&proc_dir) {
-                continue;
-            }
-        }
-
-        let mut matched: HashSet<usize> = HashSet::new();
-        let mut saw_ptrace_eacces = false;
-
-        for link_name in ["cwd", "exe", "root"] {
-            let link_path = proc_dir.join(link_name);
-            match std::fs::read_link(&link_path) {
-                Ok(link_target) => {
-                    for (i, t) in targets.iter().enumerate() {
-                        if !matched.contains(&i) && link_target.starts_with(t) {
-                            matched.insert(i);
-                        }
-                    }
-                }
-                Err(e) if is_vanished_proc_err(&e) => {
-                    if is_zombie_or_vanished(&proc_dir) {
-                        break;
-                    }
-                }
-                Err(e)
-                    if e.kind() == std::io::ErrorKind::PermissionDenied
-                        && is_kernel_ptrace_restricted(&proc_dir, proc_uid, &link_path, my_uid) =>
-                {
-                    saw_ptrace_eacces = true;
-                }
-                Err(e) => {
-                    anyhow::bail!(
-                        "uncertain active-process inspection: failed reading {} (pid={pid}, uid={proc_uid}): {e}",
-                        link_path.display()
-                    );
-                }
-            }
-        }
-
-        if matched.len() < targets.len() {
-            let fd_dir = proc_dir.join("fd");
-            match std::fs::read_dir(&fd_dir) {
-                Ok(fds) => {
-                    for fd_res in fds {
-                        let fd = match fd_res {
-                            Ok(f) => f,
-                            Err(e) if is_vanished_proc_err(&e) => continue,
-                            Err(e) => {
-                                anyhow::bail!(
-                                    "uncertain active-process inspection: failed iterating {} (pid={pid}): {e}",
-                                    fd_dir.display()
-                                );
-                            }
-                        };
-                        match std::fs::read_link(fd.path()) {
-                            Ok(link) => {
-                                for (i, t) in targets.iter().enumerate() {
-                                    if !matched.contains(&i) && link.starts_with(t) {
-                                        matched.insert(i);
-                                    }
-                                }
-                                if matched.len() == targets.len() {
-                                    break;
-                                }
-                            }
-                            Err(e) if is_vanished_proc_err(&e) => continue,
-                            Err(e)
-                                if e.kind() == std::io::ErrorKind::PermissionDenied
-                                    && is_kernel_ptrace_restricted(&proc_dir, proc_uid, &fd.path(), my_uid) =>
-                            {
-                                saw_ptrace_eacces = true;
-                                continue;
-                            }
-                            Err(e) => {
-                                anyhow::bail!(
-                                    "uncertain active-process inspection: failed reading fd {} (pid={pid}): {e}",
-                                    fd.path().display()
-                                );
-                            }
-                        }
-                    }
-                }
-                Err(e) if is_vanished_proc_err(&e) => {}
-                Err(e)
-                    if e.kind() == std::io::ErrorKind::PermissionDenied
-                        && is_kernel_ptrace_restricted(&proc_dir, proc_uid, &fd_dir, my_uid) =>
-                {
-                    saw_ptrace_eacces = true;
-                }
-                Err(e) => {
-                    anyhow::bail!(
-                        "uncertain active-process inspection: failed reading {} (pid={pid}, uid={proc_uid}): {e}",
-                        fd_dir.display()
-                    );
-                }
-            }
-        }
-
-        // Best-effort heuristic for kernel-ptrace-restricted processes whose `cwd`/`exe`/`root`/`fd`
-        // are hidden from non-root callers: if `cmdline` directly references a target path, flag it
-        // as active. NOTE: absence of a cmdline match does NOT prove no open files/mounts exist for
-        // privileged or other-UID processes (Review #179 `[I1]`).
-        if saw_ptrace_eacces && matched.len() < targets.len() {
-            if let Some(ref raw_cmd) = cmdline_bytes {
-                let cmd_str = String::from_utf8_lossy(raw_cmd);
-                for (i, t) in targets.iter().enumerate() {
-                    if !matched.contains(&i) {
-                        if let Some(ts) = t.to_str() {
-                            if cmd_str.contains(ts) {
-                                matched.insert(i);
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
         if !matched.is_empty() {
             let comm = read_proc_stat(pid).map(|s| s.comm).unwrap_or_default();
             for i in matched {
@@ -606,6 +684,57 @@ mod tests {
         }
     }
 
+    /// #466: a same-UID process whose `/proc` entries refuse access for a moment (a child in the
+    /// middle of `execve`) is looked at again; one that keeps refusing still fails the scan closed.
+    #[test]
+    fn test_item466_refused_proc_read_is_retried_then_fails_closed() {
+        use std::os::unix::fs::PermissionsExt;
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let fake_proc = tmp.path().join("proc");
+        let target = tmp.path().join("target-wt");
+        std::fs::create_dir_all(&target).unwrap();
+        let pid_dir = fake_proc.join("999003");
+        let fd_dir = pid_dir.join("fd");
+        std::fs::create_dir_all(&fd_dir).unwrap();
+        std::fs::write(pid_dir.join("cmdline"), b"git\0status\0").unwrap();
+        std::os::unix::fs::symlink("/tmp", pid_dir.join("cwd")).unwrap();
+        std::os::unix::fs::symlink("/usr/bin/git", pid_dir.join("exe")).unwrap();
+        std::os::unix::fs::symlink("/", pid_dir.join("root")).unwrap();
+        std::os::unix::fs::symlink(target.canonicalize().unwrap().join("f"), fd_dir.join("3")).unwrap();
+        let lock = |mode| std::fs::set_permissions(&fd_dir, std::fs::Permissions::from_mode(mode)).unwrap();
+
+        // Refused once, then readable: the scan goes on and finds the open file.
+        lock(0o000);
+        let mut waits = 0;
+        let found = scan_proc(&fake_proc, &[target.clone()], &mut |p| {
+            waits += 1;
+            assert_eq!(p, pid_dir.as_path());
+            lock(0o700);
+        })
+        .unwrap();
+        assert_eq!(waits, 1);
+        assert_eq!(found.get(&target.canonicalize().unwrap()).map(|v| v.iter().map(|x| x.0).collect::<Vec<_>>()), Some(vec![999003]));
+
+        // Refused every time: a bounded number of looks, then the scan fails closed as before.
+        lock(0o000);
+        let mut waits = 0;
+        let err = scan_proc(&fake_proc, &[target.clone()], &mut |_| waits += 1);
+        lock(0o700);
+        let msg = format!("{:#}", err.expect_err("a process that keeps refusing must fail the scan closed"));
+        assert!(msg.contains("uncertain active-process inspection") && msg.contains("999003"), "{msg}");
+        assert_eq!(waits, DENIED_RETRIES);
+
+        // Other errors are not retried.
+        std::fs::remove_file(pid_dir.join("cmdline")).unwrap();
+        std::fs::create_dir(pid_dir.join("cmdline")).unwrap();
+        let mut waits = 0;
+        assert!(scan_proc(&fake_proc, &[target.clone()], &mut |_| waits += 1).is_err());
+        assert_eq!(waits, 0);
+    }
+
     #[test]
     fn test_mounts_overlapping_path_detects_nested_and_bind_mounts_and_ignores_parent_fs() {
         let tmp = tempfile::tempdir().unwrap();
@@ -658,11 +787,31 @@ mod tests {
 }
 
 pub fn signal_process_group(pgid: i32, sig: i32) {
-    if pgid > 0 {
+    if pgid > 1 {
         unsafe {
             libc::killpg(pgid, sig);
         }
     }
+}
+
+pub fn signal_pid(pid: i32, sig: i32) {
+    if pid > 1 {
+        unsafe {
+            libc::kill(pid, sig);
+        }
+    }
+}
+
+/// True iff at least one process currently belongs to process group `pgid` (returns false on `ESRCH`).
+pub fn process_group_exists(pgid: i32) -> bool {
+    if pgid <= 1 {
+        return false;
+    }
+    let rc = unsafe { libc::kill(-pgid, 0) };
+    if rc == 0 {
+        return true;
+    }
+    std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
 }
 
 pub fn set_nice(increment: i32) {

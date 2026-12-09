@@ -202,6 +202,9 @@ pub enum Commands {
         /// Also probe configured [[remote_hosts]] over passwordless SSH
         #[arg(long)]
         remotes: bool,
+        /// Size PeerSwarm's folders on this host and write the result to this JSON file (the dashboard's Host Detail job)
+        #[arg(long, conflicts_with = "remotes")]
+        scan_out: Option<PathBuf>,
     },
 
     /// Subscription quota budgets, token burn telemetry, GPU utilization, and scheduling advice
@@ -212,6 +215,12 @@ pub enum Commands {
         /// Force `/usage` probe even on non-idle panes
         #[arg(long)]
         force_probe: bool,
+        /// Enable throttle override (ignore MODERATE/CONSERVE/hard-floor) for a peer
+        #[arg(long)]
+        ignore_throttle: Option<String>,
+        /// Disable throttle override (restore automatic pacing) for a peer
+        #[arg(long)]
+        restore_throttle: Option<String>,
     },
 
     /// Manage multi-account pools, bidirectional failover, and manual quota rechecks
@@ -246,6 +255,18 @@ pub enum Commands {
         /// Use GPU-idle priority ordering when running `--poke-preview` or `--poke`
         #[arg(long)]
         gpu_priority: bool,
+        /// Send a high-concurrency Burst Mode directive directly to this peer (combine with --poke-preview to dry-run)
+        #[arg(long)]
+        burst: Option<String>,
+        /// Optional free-text goal to include in a `--burst <peer>` directive
+        #[arg(long)]
+        goal: Option<String>,
+        /// Also enable ignore-throttle override on the `--burst <peer>` target
+        #[arg(long)]
+        ignore_throttle: bool,
+        /// Show the pacing-selected duty steward for ordinary operational follow-ups & merge landings
+        #[arg(long)]
+        steward: bool,
     },
 
     /// Restart-proof durable detached background jobs (systemd-run --user locally or over SSH)
@@ -286,6 +307,18 @@ pub enum Commands {
         /// Disable periodic zero-LLM external GitHub repo watching (`[github].watch_repos`)
         #[arg(long)]
         no_gh_watch: bool,
+        /// Don't start this server's own background model work: summaries, screen checks and the code review worker.
+        /// Quick questions still work. For scratch servers only: live reviews need that worker
+        #[arg(long)]
+        no_summarizer: bool,
+    },
+
+    /// Watch `peerswarm serve` and send an alert if its collector stops. Never restarts, stops or types into anything
+    ServerWatch {
+        /// Run just before a planned restart: no alert for up to 5 minutes, until the new server is healthy. Once per
+        /// server process
+        #[arg(long)]
+        planned_restart: bool,
     },
 
     /// Unified Operator Inbox: file human decisions (mirrors to ticket/GitHub + iOS Web Push) or reply
@@ -307,23 +340,55 @@ pub enum Commands {
         verify_line: bool,
     },
 
-    /// Read-only list-only preview of Rust target dirs, merged worktrees, and stale builds (`--apply` disabled pending tracked-GC redesign)
+    /// Working-set GC (#73): `--plan` lists candidates with liveness reasons; `--apply` removes only non-live ones, writing an audit row for each
+    #[command(args_conflicts_with_subcommands = true)]
     Gc {
-        /// Currently disabled (refuses before opening DB, Docker, or SSH pending Item #57 tracked-GC redesign)
+        #[command(subcommand)]
+        cmd: Option<GcCmd>,
+        /// Read-only candidate list per kind (the default without --apply)
+        #[arg(long, conflicts_with = "apply")]
+        plan: bool,
+        /// Remove non-live candidates of --kinds (needs --actor); unpushed worktree work is archived first
         #[arg(long)]
         apply: bool,
-        /// List candidate Rust target* directories (preview only)
+        /// Comma-separated kinds: worktrees, task-caches, builds, tmp, kache (plan default: all)
+        #[arg(long, value_delimiter = ',')]
+        kinds: Vec<String>,
+        /// Only paths untouched for at least N days (default 1 = 24 h)
+        #[arg(long, conflicts_with = "older_than_hours")]
+        older_than_days: Option<u64>,
+        /// Only paths untouched for at least N hours (minimum 3); a path changed within that time (at most 24 h) is in use
         #[arg(long)]
-        targets: bool,
-        /// List clean, merged task worktree candidates (preview only)
+        older_than_hours: Option<u64>,
+        /// Who is removing: a configured peer, operator, or operator-ui
         #[arg(long)]
-        merged_worktrees: bool,
-        /// List stale build dirs under caches/builds older than N days (preview only)
+        actor: Option<String>,
+        /// Opaque session/device id (a hash, never a token) recorded with --actor
         #[arg(long)]
-        stale_builds_days: Option<u64>,
-        /// List configured remote watch paths as safe-stop notices (no SSH executed)
+        session: Option<String>,
+        /// Host to act on (only this host in this release)
         #[arg(long)]
-        remotes: bool,
+        host: Option<String>,
+        /// Also write the JSON result to this file (atomically), e.g. work/data/host-gc/<host>-plan.json
+        #[arg(long)]
+        out: Option<PathBuf>,
+        /// With --apply: remove only what this saved `gc --plan --out` file listed as removable (same host, kinds and age)
+        #[arg(long, requires = "apply")]
+        from_plan: Option<PathBuf>,
+        /// With --apply: first make a preview for these choices and save it to this file, then remove only what it listed as removable (as --from-plan does)
+        #[arg(long, requires = "apply", conflicts_with = "from_plan")]
+        plan_out: Option<PathBuf>,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum GcCmd {
+    /// Removal audit rows (newest first)
+    Audit {
+        #[arg(long)]
+        host: Option<String>,
+        #[arg(long, default_value_t = 50)]
+        limit: i64,
     },
 }
 
@@ -397,7 +462,7 @@ pub enum AskCmd {
     },
     /// Print (or rotate) the Operator Inbox auth token & VAPID public key (for unlocking mobile PWA replies/push)
     Token {
-        /// Generate a fresh operator token and revoke all active dashboard sessions (passkeys stay)
+        /// Generate a fresh operator token and lock: sign out every device and turn off all phone alerts (passkeys stay)
         #[arg(long)]
         rotate: bool,
     },
@@ -410,24 +475,22 @@ pub enum AskCmd {
 
 #[derive(Debug, Subcommand)]
 pub enum AuthCmd {
-    /// List or revoke active operator dashboard sessions
+    /// List active operator dashboard sessions, or lock: sign out every device and turn off all phone alerts
     Sessions {
-        /// List active operator sessions (default when no revoke flag is given)
+        /// List active operator sessions (the default)
         #[arg(long)]
         list: bool,
-        /// Revoke all active operator sessions across all devices
+        /// Lock: sign out every device, turn off phone alerts on all of them, and refuse sign-ins already under way
         #[arg(long)]
         revoke_all: bool,
-        /// Revoke a single operator session by its short display ID (e.g. s_77c1)
-        #[arg(long)]
-        revoke: Option<String>,
     },
     /// List or remove registered operator WebAuthn passkeys
     Passkeys {
         #[command(subcommand)]
         cmd: PasskeyCmd,
     },
-    /// Rotate the operator token and immediately revoke all active dashboard sessions (passkeys stay)
+    /// Rotate the operator token and lock: sign out every device and turn off all phone alerts (passkeys stay).
+    /// If you edit the key file by hand instead, phone alerts stay on until you run `auth sessions --revoke-all`
     RotateToken,
 }
 
@@ -510,11 +573,11 @@ pub enum PeerCmd {
 
 #[derive(Debug, Subcommand)]
 pub enum MailCmd {
-    /// Send a message to another peer, `master`, or `all`
+    /// Send a message to another peer, `master`, `steward`, `operator`, or `all`
     Send {
         #[arg(long)]
         from: Option<String>,
-        /// Recipient peer ID, `master`, or `all`
+        /// Recipient peer ID, `master`, `steward` (pacing-selected duty steward), `operator`, or `all`
         #[arg(long)]
         to: String,
         #[arg(long)]
@@ -523,7 +586,7 @@ pub enum MailCmd {
         body: Option<String>,
         #[arg(long)]
         body_file: Option<PathBuf>,
-        /// request|assign|status|proposal|review|decision|blocker|alert|reply|chat (operator status replies use chat)
+        /// request|assign|status|proposal|review|decision|blocker|alert|reply|chat (peer `status` is quiet unless --priority high|urgent)
         #[arg(long, default_value = "request")]
         kind: String,
         /// low|normal|high|urgent
@@ -806,6 +869,10 @@ pub enum MergeCmd {
         sha: Option<String>,
         #[arg(long)]
         pr: Option<i64>,
+        /// Record file that land-pr wrote when it created the PR (with --status merged, --sha and
+        /// --pr). A missing or invalid file only prints a warning. Put this option last.
+        #[arg(long, value_name = "FILE", num_args = 0..=1, default_missing_value = "")]
+        landing_record: Vec<std::ffi::OsString>,
     },
 }
 
@@ -837,6 +904,9 @@ pub enum ReviewCmd {
         /// Commit SHA being reviewed (inferred from --merge when linked)
         #[arg(long)]
         sha: Option<String>,
+        /// Exact ancestor commit SHA (standalone code review; requires full --sha)
+        #[arg(long)]
+        base: Option<String>,
         /// Related RFC brief or report artifact path under peerswarm.state/work/data/...
         #[arg(long)]
         artifact: Option<String>,
@@ -1150,12 +1220,18 @@ pub enum WorktreeCmd {
         #[arg(long)]
         peer: Option<String>,
     },
-    /// Safely remove a managed task worktree by slug or path (recursively checks uncommitted/staged/untracked/ignored files, stashes — main worktree checks shared superproject `refs/stash`, while each submodule checks its own worktree-private `refs/stash` — externally-unretained local branches/tags/HEAD commits, `/proc/self/mountinfo` mount overlaps, active SQLite jobs/resource tickets, and same-UID `/proc` active PIDs across the worktree and all submodules; note non-root `/proc` cannot inspect open FDs of other-UID or non-dumpable privileged processes)
+    /// Remove a managed task worktree by slug or path. Refuses a live worktree (DB references, active user units, processes, mounts, containers, open-PR head, changes in the last 24 h, unpushed submodule work) and names the reasons. Unpushed work is archived (bundle + patch) first; every removal writes an audit row.
     Remove {
         target: String,
-        /// Permanently delete the worktree (passing `--force --force` to git, overriding locked worktrees too) even if active or dirty, discarding ALL uncommitted edits, untracked/ignored files, worktree-private submodule stashes, and local-only branches/tags/commits across the worktree and every submodule/nested submodule
+        /// Remove even when live; the overridden reasons go into the audit row (hard-protected paths are still refused)
         #[arg(long)]
         force: bool,
+        /// Who is removing (defaults to $PEERSWARM_PEER): a configured peer, operator, or operator-ui
+        #[arg(long)]
+        actor: Option<String>,
+        /// Opaque session/device id (a hash, never a token) recorded with --actor
+        #[arg(long)]
+        session: Option<String>,
     },
 }
 
@@ -1253,6 +1329,20 @@ pub enum GhCmd {
         #[arg(long)]
         prs: bool,
     },
+    /// Record a trusted local PR association and optionally its exact operation receipt
+    RecordPrOperation {
+        #[arg(long)]
+        repo: String,
+        #[arg(long)]
+        number: i64,
+        #[arg(long)]
+        item: Option<i64>,
+        #[arg(long)]
+        merge: Option<i64>,
+        /// JSON receipt from the local create/merge operation and validated REST readback
+        #[arg(long)]
+        receipt_file: Option<PathBuf>,
+    },
     /// Create a GitHub PR mapped to a local work item
     PrCreate {
         #[arg(long)]
@@ -1261,8 +1351,10 @@ pub enum GhCmd {
         branch: String,
         #[arg(long)]
         base: Option<String>,
+        /// Public PR title (required for local-only intake items).
         #[arg(long)]
         title: Option<String>,
+        /// File with public PR body (required for local-only intake items).
         #[arg(long)]
         body_file: Option<PathBuf>,
         #[arg(long)]
@@ -1296,6 +1388,13 @@ pub enum AccountCmd {
         /// Automatically switch to a standby account if the active account is still depleted
         #[arg(long)]
         auto_switch: bool,
+    },
+    /// Briefly spawn an isolated CLI for standby/secondary account(s) to refresh quota, reset time, and credits
+    ProbeStandby {
+        /// Optional peer ID filter (defaults to all multi-account peers)
+        peer: Option<String>,
+        /// Optional standby account ID filter (requires `peer`)
+        account: Option<String>,
     },
     /// Manually record an account's remaining quota % (operator override / calibration)
     SetQuota {
@@ -1356,10 +1455,10 @@ pub enum JobCmd {
         /// Acquire counting locks exclusively
         #[arg(long)]
         exclusive: bool,
-        /// Maximum seconds to queue for --locks (default 86400; 0 means try once, exit 75 on timeout)
+        /// Maximum seconds to queue for --locks (default 86400; max 315360000; 0 means try once, exit 75 on timeout)
         #[arg(long, requires = "locks")]
         wait: Option<u64>,
-        /// Optional max-run seconds passed to `peerswarm resource exec` (separate from --wait)
+        /// Optional max-run seconds: passed to `peerswarm resource exec` with --locks; a local job without locks is stopped by `timeout` (exit 124)
         #[arg(long)]
         max_run: Option<u64>,
         /// Optional related brief artifact path
@@ -1408,7 +1507,7 @@ pub enum JobCmd {
         #[arg(long, default_value_t = 120)]
         lines: usize,
     },
-    /// Gracefully stop a durable job (`systemctl --user stop`, respecting 90s teardown grace)
+    /// Gracefully stop a durable job; local GPU/Spark leases remain held pending verified server cleanup
     Stop {
         target: String,
     },

@@ -377,13 +377,19 @@ pub struct Config {
     #[serde(default)]
     pub watchdog: WatchdogConfig,
     #[serde(default)]
+    pub alerts: AlertsConfig,
+    #[serde(default)]
     pub budget: BudgetConfig,
     #[serde(default)]
     pub dashboard: DashboardConfig,
     #[serde(default)]
+    pub terminal: TerminalConfig,
+    #[serde(default)]
     pub telemetry: TelemetryConfig,
     #[serde(default)]
     pub summarizer: SummarizerConfig,
+    #[serde(default)]
+    pub questions: QuestionsConfig,
     #[serde(default)]
     pub ocr: OcrConfig,
     #[serde(default)]
@@ -435,6 +441,24 @@ pub struct TmuxConfig {
     /// Delay in ms after launching CLI before sending post_start_commands
     #[serde(default = "default_post_start_delay_ms")]
     pub post_start_delay_ms: u64,
+    /// Fixed tmux window width (columns) locked with `window-size manual` on coordinator panes
+    /// so screen readers and `/usage` probes stay deterministic across reboots/attaches (0 disables).
+    #[serde(default = "default_tmux_window_width")]
+    pub window_width: u16,
+    /// Fixed tmux window height (rows) locked with `window-size manual` on coordinator panes (0 disables).
+    #[serde(default = "default_tmux_window_height")]
+    pub window_height: u16,
+}
+
+impl TmuxConfig {
+    /// Returns `Some((width, height))` when fixed coordinator tmux window sizing is enabled.
+    pub fn fixed_window_size(&self) -> Option<(u16, u16)> {
+        if self.window_width > 0 && self.window_height > 0 {
+            Some((self.window_width, self.window_height))
+        } else {
+            None
+        }
+    }
 }
 
 impl Default for TmuxConfig {
@@ -444,6 +468,8 @@ impl Default for TmuxConfig {
             session_name: None,
             remain_on_exit: true,
             post_start_delay_ms: default_post_start_delay_ms(),
+            window_width: default_tmux_window_width(),
+            window_height: default_tmux_window_height(),
         }
     }
 }
@@ -458,6 +484,14 @@ fn default_true() -> bool {
 
 fn default_post_start_delay_ms() -> u64 {
     4500
+}
+
+fn default_tmux_window_width() -> u16 {
+    80
+}
+
+fn default_tmux_window_height() -> u16 {
+    50
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -543,12 +577,40 @@ fn default_ready_timeout_secs() -> u64 {
     25
 }
 
+/// Item #153. None of these can turn off the first alert for an approval prompt.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AlertsConfig {
+    /// Remind the operator about an open approval prompt until it's seen or gone
+    #[serde(default = "default_true")]
+    pub reminders: bool,
+    /// Send a coordinator's whole visible screen, with secrets removed, with its summary once it stops changing. The
+    /// model says what it shows. It never picks keys. On by default. Needs the summarizer and its tested route. When
+    /// it's off, there are no new checks and the alerts ignore saved rows
+    #[serde(default = "default_true")]
+    pub screen_check: bool,
+    /// Let `peerswarm server-watch` run. It does nothing until it's started, usually by its own service
+    #[serde(default = "default_true")]
+    pub server_watch: bool,
+}
+
+impl Default for AlertsConfig {
+    fn default() -> Self {
+        Self { reminders: true, screen_check: true, server_watch: true }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BudgetConfig {
-    /// Enter MODERATE routing when a vendor's LAST available account drops to or below this % remaining
+    /// Target remaining % to arrive at when each weekly reset occurs (default 5.0).
+    /// Drives BOTH predictive scaling throttling (when projected end-of-cycle remaining < target_reserve_pct)
+    /// and auto-scheduling surplus pokes (when projected remaining > target_reserve_pct + pacing_poke_min_surplus_pct).
+    #[serde(default = "default_target_reserve_pct")]
+    pub target_reserve_pct: f64,
+    /// Fallback MODERATE threshold when reset horizon is unknown (default 10.0; when reset times are known,
+    /// predictive burn-down against `target_reserve_pct` governs scaling throttle instead of a fixed cutoff).
     #[serde(default = "default_moderate_below_pct")]
     pub moderate_below_pct: f64,
-    /// Enter CONSERVE routing when the last available account drops to or below this % remaining
+    /// Hard CONSERVE floor when a vendor's LAST usable account drops to or below this % remaining (default 5.0)
     #[serde(default = "default_conserve_below_pct")]
     pub conserve_below_pct: f64,
     /// Trigger automatic account failover (if another account is available) at or below this % remaining
@@ -560,6 +622,15 @@ pub struct BudgetConfig {
     /// Cooldown seconds before trying to failover back to an account recently proven exhausted
     #[serde(default = "default_failover_cooldown_secs")]
     pub failover_cooldown_secs: u64,
+    /// How often (in seconds) to briefly spawn an isolated ephemeral CLI to refresh each standby/secondary
+    /// account's quota, reset time, and credits without leaving it running (default 21600 = 6h; 0 disables).
+    #[serde(default = "default_standby_probe_interval_secs")]
+    pub standby_probe_interval_secs: u64,
+    /// When a standby (inactive) account resets to ~100% weekly quota (or reports a missing/floating
+    /// unstarted weekly reset timer), automatically send one minimal dummy prompt via its isolated
+    /// CLI so the provider starts its next reset timer immediately instead of wasting window time.
+    #[serde(default = "default_true")]
+    pub prime_standby_on_reset: bool,
     /// Suggested WIP target per coordinator peer when budgets and hardware queues are clear
     #[serde(default = "default_max_wip_per_peer")]
     pub max_concurrent_wip_per_peer: usize,
@@ -574,7 +645,7 @@ pub struct BudgetConfig {
     /// surplus so it can batch-assign/reassign 1-2 items per surplus peer and then let burn rates settle.
     #[serde(default)]
     pub pacing_poke_cooldown_mins: u64,
-    /// Minimum projected leftover % at weekly reset (or linear pace surplus %) for a peer to qualify as under-burning (default 5.0).
+    /// Minimum projected excess % above `target_reserve_pct` at reset for a peer to qualify as under-burning (default 5.0).
     #[serde(default = "default_pacing_poke_min_surplus_pct")]
     pub pacing_poke_min_surplus_pct: f64,
     /// Consecutive minutes a pacing-surplus condition must persist before firing a scheduling poke (default 10).
@@ -588,11 +659,14 @@ pub struct BudgetConfig {
 impl Default for BudgetConfig {
     fn default() -> Self {
         Self {
+            target_reserve_pct: default_target_reserve_pct(),
             moderate_below_pct: default_moderate_below_pct(),
             conserve_below_pct: default_conserve_below_pct(),
             failover_below_pct: default_failover_below_pct(),
             auto_failover: true,
             failover_cooldown_secs: default_failover_cooldown_secs(),
+            standby_probe_interval_secs: default_standby_probe_interval_secs(),
+            prime_standby_on_reset: true,
             max_concurrent_wip_per_peer: default_max_wip_per_peer(),
             max_pending_merges_before_throttle: default_max_pending_merges(),
             max_queued_hw_before_throttle: default_max_queued_hw(),
@@ -604,17 +678,23 @@ impl Default for BudgetConfig {
     }
 }
 
+fn default_target_reserve_pct() -> f64 {
+    5.0
+}
 fn default_moderate_below_pct() -> f64 {
-    20.0
+    15.0
 }
 fn default_conserve_below_pct() -> f64 {
-    8.0
+    5.0
 }
 fn default_failover_below_pct() -> f64 {
     3.0
 }
 fn default_failover_cooldown_secs() -> u64 {
     1800
+}
+fn default_standby_probe_interval_secs() -> u64 {
+    21600
 }
 fn default_max_wip_per_peer() -> usize {
     6
@@ -663,6 +743,20 @@ pub struct DashboardConfig {
     /// When unset, passkeys are disabled and cookies are only issued on local loopback origins.
     #[serde(default)]
     pub public_origin: Option<String>,
+}
+
+/// `[terminal]`: the dashboard's full-screen terminal.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TerminalConfig {
+    /// Let signed-in operators send keys to the coordinators' terminals (default true; false is view only).
+    #[serde(default = "default_true")]
+    pub control: bool,
+}
+
+impl Default for TerminalConfig {
+    fn default() -> Self {
+        Self { control: true }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -776,6 +870,21 @@ pub struct SummarizerConfig {
     pub max_reasoning_calls_per_hour: usize,
 }
 
+/// `[questions]`: quick questions about an item, answered by DeepSeek (item #165). Off by default. They also need
+/// `[summarizer] enabled` and a fast DeepSeek route there, but not its call limits.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct QuestionsConfig {
+    /// Let the operator ask questions. Nothing is sent until they do
+    #[serde(default)]
+    pub enabled: bool,
+}
+
+impl Default for QuestionsConfig {
+    fn default() -> Self {
+        Self { enabled: false }
+    }
+}
+
 /// Independent credentials and pinned model for a secondary endpoint.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SummarizerFallbackConfig {
@@ -844,6 +953,10 @@ pub struct OcrModelRoute {
     /// Optional per-route secret file holding the API key (e.g. `"~/.config/cuteafd/secrets/deepseek.key"`).
     #[serde(default)]
     pub api_key_file: Option<String>,
+    /// Optional per-route changed-file cap above which OCR immediately falls back to the peer coordinator
+    /// (overrides `[ocr].max_diff_files`; `None` or `Some(0)` falls through / unlimited).
+    #[serde(default)]
+    pub max_diff_files: Option<usize>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -854,6 +967,10 @@ pub struct OcrVendorTiers {
     pub standard: Option<OcrModelRoute>,
     #[serde(default)]
     pub premium: Option<OcrModelRoute>,
+    /// Optional lighter route used on R2+ (`round >= 2`) follow-up reviews across all tiers
+    /// (`fast` / `standard` / `premium`) when configured.
+    #[serde(default)]
+    pub followup: Option<OcrModelRoute>,
 }
 
 impl OcrVendorTiers {
@@ -863,6 +980,15 @@ impl OcrVendorTiers {
             "premium" => self.premium.as_ref().or(self.standard.as_ref()),
             _ => self.standard.as_ref().or(self.premium.as_ref()).or(self.fast.as_ref()),
         }
+    }
+
+    pub fn route_for_tier_round(&self, tier: &str, round: i64) -> Option<&OcrModelRoute> {
+        if round >= 2 {
+            if let Some(ref f) = self.followup {
+                return Some(f);
+            }
+        }
+        self.route_for_tier(tier)
     }
 }
 
@@ -905,6 +1031,10 @@ pub struct OcrConfig {
     /// Optional total token budget cap passed to `ocr review --max-tokens-budget` (0 = unlimited).
     #[serde(default)]
     pub max_tokens_budget: u64,
+    /// Optional global changed-file cap above which OCR immediately falls back to the peer coordinator
+    /// (`None` or `Some(0)` = unlimited; per-route `max_diff_files` takes precedence when set).
+    #[serde(default)]
+    pub max_diff_files: Option<usize>,
     /// Include OCR `--analysis` (Behavior/Impact/Maintainer report) in the saved Markdown report.
     #[serde(default)]
     pub include_analysis: bool,
@@ -957,6 +1087,7 @@ impl Default for OcrConfig {
             timeout_mins: default_ocr_timeout_mins(),
             http_timeout_secs: default_ocr_http_timeout_secs(),
             max_tokens_budget: 0,
+            max_diff_files: None,
             include_analysis: false,
             delta_followups: true,
             exclude: None,
@@ -972,16 +1103,38 @@ impl Default for OcrConfig {
 }
 
 impl OcrConfig {
-    /// Resolve the configured OCR route for a target reviewer peer and tier without swapping vendors.
+    /// Resolve the configured OCR route for a target reviewer peer and tier (R1) without swapping vendors.
     pub fn route_for_peer<'a>(&'a self, peer_id: &str, vendor: &str, tier: &str) -> Option<&'a OcrModelRoute> {
+        self.route_for_peer_round(peer_id, vendor, tier, 1)
+    }
+
+    /// Resolve the configured OCR route for a target reviewer peer, tier, and review round without
+    /// swapping vendors. When `round >= 2`, prefers an explicit `followup` route on the matching
+    /// peer/vendor config across all tiers (including `premium`).
+    pub fn route_for_peer_round<'a>(
+        &'a self,
+        peer_id: &str,
+        vendor: &str,
+        tier: &str,
+        round: i64,
+    ) -> Option<&'a OcrModelRoute> {
         if let Some(p_tiers) = self.peers.get(peer_id) {
-            if let Some(r) = p_tiers.route_for_tier(tier) {
+            if let Some(r) = p_tiers.route_for_tier_round(tier, round) {
                 return Some(r);
             }
         }
         self.vendors
             .get(vendor)
-            .and_then(|v_tiers| v_tiers.route_for_tier(tier))
+            .and_then(|v_tiers| v_tiers.route_for_tier_round(tier, round))
+    }
+
+    /// Every configured route: each vendor's and peer's tiers (including `followup`), and the fallbacks.
+    pub fn routes(&self) -> impl Iterator<Item = &OcrModelRoute> {
+        let tiers = self.vendors.values().chain(self.peers.values());
+        tiers
+            .flat_map(|t| [&t.fast, &t.standard, &t.premium, &t.followup])
+            .flatten()
+            .chain(&self.fallbacks)
     }
 
     pub fn is_configured(&self) -> bool {
@@ -1182,9 +1335,18 @@ pub struct PeerConfig {
     /// Optional task-kind affinity boost for `peerswarm schedule` (e.g. ["perf", "duel", "research"])
     #[serde(default)]
     pub affinity_kinds: Vec<String>,
+    /// Optional per-vendor burn-pace multiplier (default 1.0, clamped 0.25..=3.0).
+    /// Values > 1.0 bias faster early-cycle burn (u^M curve) while still converging smoothly to
+    /// `budget.target_reserve_pct` (~5%) at expiration; values < 1.0 conserve more early in the cycle.
+    #[serde(default = "default_pace_multiplier")]
+    pub pace_multiplier: f64,
     /// Optional multi-account pool (e.g. multiple Claude subscriptions with distinct credential dirs)
     #[serde(default)]
     pub accounts: Vec<AccountConfig>,
+}
+
+fn default_pace_multiplier() -> f64 {
+    1.0
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1202,6 +1364,11 @@ pub struct AccountConfig {
     pub unset_env: Vec<String>,
     /// Optional executable override for this account
     pub executable: Option<String>,
+    /// Optional per-account CLI profile/data directory (`~/` and `$HOME` expanded),
+    /// e.g. `"~/.gemini/antigravity-cli-birdwhiz"` for a secondary `agy2` account so token tailing,
+    /// subagent discovery, session indexing, and cross-profile switches track each profile cleanly.
+    #[serde(default)]
+    pub profile_dir: Option<String>,
     /// Optional extra CLI args appended for this account
     #[serde(default)]
     pub extra_args: Vec<String>,
@@ -1219,6 +1386,7 @@ impl PeerConfig {
                 env: BTreeMap::new(),
                 unset_env: Vec::new(),
                 executable: None,
+                profile_dir: None,
                 extra_args: Vec::new(),
             }]
         }
@@ -1479,7 +1647,7 @@ pub struct RemoteHostConfig {
     pub host: String,
     #[serde(default)]
     pub role: String,
-    /// Paths on the remote host to inspect/clean with `peerswarm disk --remotes` / `gc --remotes`
+    /// Paths on the remote host to inspect with `peerswarm disk --remotes`
     #[serde(default)]
     pub watch_paths: Vec<String>,
     /// Optional remote canonical git checkout path used by `peerswarm job run --host <h> --sync`
@@ -1682,6 +1850,24 @@ impl Workspace {
     /// (e.g., WSL2 `oliver` -> `maxq`).
     pub fn canonicalize_host_name(&self, raw: &str) -> String {
         canonicalize_host_alias(&self.config, raw)
+    }
+
+    /// True when `raw` names the machine this process runs on: `local`/`localhost`, this host's
+    /// canonical name (`host.toml` `host_name` or the OS hostname, through `telemetry.host_aliases`),
+    /// or the name `telemetry.host_aliases.local` gives this coordinator.
+    pub fn is_this_host(&self, raw: &str) -> bool {
+        let canon = self.canonicalize_host_name(raw);
+        if canon.is_empty() {
+            return false;
+        }
+        if canon == "local" || canon == "localhost" {
+            return true;
+        }
+        if self.canonical_host_name.as_deref() == Some(canon.as_str()) {
+            return true;
+        }
+        let local_alias = self.canonicalize_host_name("local");
+        !self.is_worker() && local_alias != "local" && local_alias == canon
     }
 
     pub fn coordinator_host_label(&self) -> &str {

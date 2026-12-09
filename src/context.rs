@@ -712,6 +712,7 @@ pub struct ItemDetailResponse {
     pub artifacts: Vec<ArtifactRecord>,
     pub events: Vec<EventRecord>,
     pub discussion: Vec<ContextDiscussionEntry>,
+    pub summaries: std::collections::BTreeMap<String, std::collections::BTreeMap<String, crate::summarizer::LlmSummary>>,
 }
 
 fn list_events_for_item(conn: &Connection, item_id: i64, limit: i64) -> Result<Vec<EventRecord>> {
@@ -807,6 +808,29 @@ pub fn build_item_detail(
         list_context_chat_entries_for_ref(ws, conn, "item", &item_id.to_string(), 200)?;
     let discussion = merge_discussion_entries(chat_entries, &comments);
 
+    let mut sum_scope = crate::summarizer::SummaryScope::default();
+    sum_scope.items.insert(item_id.to_string());
+    if let Some(pid) = work_item.parent_id {
+        sum_scope.items.insert(pid.to_string());
+    }
+    for dep_id in blocked_by.iter().chain(blocks.iter()) {
+        sum_scope.items.insert(dep_id.to_string());
+    }
+    sum_scope.reviews.extend(reviews.iter().map(|r| r.id.to_string()));
+    sum_scope.merges.extend(merges.iter().map(|m| m.id.to_string()));
+    sum_scope.jobs.extend(item_jobs.iter().map(|j| j.id.to_string()));
+    sum_scope.artifacts.extend(artifacts.iter().map(|a| a.rel_path.clone()));
+    let (summaries, summary_errs) =
+        crate::summarizer::load_summary_map_for_workspace_scoped_best_effort(ws, conn, &sum_scope);
+    for err in summary_errs {
+        crate::db::append_swarm_log(
+            ws,
+            "WARN",
+            "item-detail",
+            &format!("item #{item_id} summary lookup warning: {err}"),
+        );
+    }
+
     let item = ItemDetailMeta {
         work_item: work_item.clone(),
         parent_title,
@@ -826,6 +850,7 @@ pub fn build_item_detail(
         artifacts,
         events,
         discussion,
+        summaries,
     })
 }
 
@@ -936,6 +961,7 @@ mod tests {
             "ui-increment",
             Some(it.id),
             Some("claude"),
+            &[],
         )
         .unwrap();
         let link_by_id = resolve_context_ref(Some(&ws), &conn, "artifact", &link_art.id.to_string()).unwrap();

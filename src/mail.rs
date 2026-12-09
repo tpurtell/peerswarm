@@ -15,6 +15,35 @@ pub const VALID_MAIL_KINDS: &[&str] = &[
 ];
 pub const VALID_MAIL_PRIORITIES: &[&str] = &["low", "normal", "high", "urgent"];
 
+/// SQL filter matching messages whose kind/priority should actively wake `peerswarm wait`,
+/// trigger immediate or catch-up tmux nudges, and count toward stale-unacked circuit breakers
+/// (paired with `acked_at IS NULL AND read_at IS NULL` so already-read messages never re-wake
+/// or trip the unresponsive-peer circuit breaker).
+///
+/// Peer-to-peer routine `status` updates (`priority IN ('low', 'normal')` and
+/// `from_peer != 'operator'`) are **quiet**: they are persisted in SQLite and delivered in full
+/// on the recipient's next real wake or `mail inbox`, avoiding wasteful FYI/ACK wakeups.
+pub const SQL_WAKING_MAIL_PREDICATE: &str =
+    "(from_peer = 'operator' OR kind != 'status' OR priority IN ('high', 'urgent'))";
+
+/// Whether a mail message should actively wake a waiting peer, trigger auto-nudges, or count
+/// toward unacked circuit-breaker / stale-mail thresholds.
+pub fn mail_is_waking(from_peer: &str, kind: &str, priority: &str) -> bool {
+    if from_peer == "operator" {
+        return true;
+    }
+    !(kind == "status" && !matches!(priority, "high" | "urgent"))
+}
+
+/// Whether ordinary operational mail addressed to `master` may be routed to a healthy non-donor
+/// duty steward when official `master` is over-burning/throttled or unavailable.
+///
+/// Important decisions (`decision`, `blocker`, `proposal`), human operator mail, `chat`, `alert`,
+/// and `urgent` mail always stay pinned strictly to official `project.master`.
+pub fn mail_allows_steward_routing(from_peer: &str, kind: &str, priority: &str) -> bool {
+    from_peer != "operator" && matches!(kind, "request" | "assign") && priority != "urgent"
+}
+
 #[derive(Debug, Clone)]
 pub struct SendMailInput<'a> {
     pub from_peer: &'a str,
@@ -86,6 +115,9 @@ pub fn send_mail_with_attachments_and_context(
         );
     }
 
+    let mut warnings = Vec::new();
+    let mut routed_body_prefix: Option<String> = None;
+
     let recipients: Vec<String> = match input.to_target {
         "all" => ws
             .config
@@ -94,11 +126,48 @@ pub fn send_mail_with_attachments_and_context(
             .filter(|k| k.as_str() != input.from_peer)
             .cloned()
             .collect(),
-        "master" => vec![ws.config.project.master.clone()],
+        "steward" => {
+            let choice = crate::schedule::select_duty_steward(ws, conn, &[input.from_peer])?;
+            warnings.push(format!(
+                "NOTE: routed --to steward -> '{}' ({}; official master '{}' is {}).",
+                choice.peer_id, choice.reason, choice.official_master, choice.master_routing_status
+            ));
+            if choice.delegated_from_master {
+                routed_body_prefix = Some(format!(
+                    "[Duty steward: routed to '{}' ({}; official master '{}' is {}). Handle ordinary follow-up directly or escalate binding decisions via --to master --kind decision.]\n\n",
+                    choice.peer_id, choice.reason, choice.official_master, choice.master_routing_status
+                ));
+            }
+            vec![choice.peer_id]
+        }
+        "master" => {
+            if mail_allows_steward_routing(input.from_peer, input.kind, input.priority) {
+                match crate::schedule::select_duty_steward(ws, conn, &[input.from_peer]) {
+                    Ok(choice) if choice.should_offload_master() => {
+                        warnings.push(format!(
+                            "NOTE: routed ordinary {} mail from master '{}' ({}) to duty steward '{}' ({}). Use --kind decision or --priority urgent to pin official master.",
+                            input.kind,
+                            choice.official_master,
+                            choice.master_routing_status,
+                            choice.peer_id,
+                            choice.reason
+                        ));
+                        routed_body_prefix = Some(format!(
+                            "[Duty steward routing: official master '{}' is {}; routed to '{}' ({}) to absorb ordinary follow-up. Handle directly or escalate binding decisions via --to master --kind decision.]\n\n",
+                            choice.official_master, choice.master_routing_status, choice.peer_id, choice.reason
+                        ));
+                        vec![choice.peer_id]
+                    }
+                    _ => vec![ws.config.project.master.clone()],
+                }
+            } else {
+                vec![ws.config.project.master.clone()]
+            }
+        }
         other => {
             if !ws.config.peers.contains_key(other) && other != "operator" {
                 bail!(
-                    "unknown recipient '{}' (configured peers: {})",
+                    "unknown recipient '{}' (expected: master, steward, all, operator, or peer: {})",
                     other,
                     ws.config.peers.keys().cloned().collect::<Vec<_>>().join(", ")
                 );
@@ -110,6 +179,11 @@ pub fn send_mail_with_attachments_and_context(
     if recipients.is_empty() {
         bail!("no recipients resolved for '{}'", input.to_target);
     }
+
+    let effective_body: std::borrow::Cow<'_, str> = match &routed_body_prefix {
+        Some(prefix) => std::borrow::Cow::Owned(format!("{prefix}{}", input.body)),
+        None => std::borrow::Cow::Borrowed(input.body),
+    };
 
     let thread_id = input
         .thread_id
@@ -140,8 +214,8 @@ pub fn send_mail_with_attachments_and_context(
         .unwrap_or_else(|| format!("sg-{}", uuid::Uuid::new_v4()));
 
     let mut messages = Vec::new();
-    let mut warnings = Vec::new();
     let mut nudges = Vec::new();
+    let wakes_recipient = mail_is_waking(input.from_peer, input.kind, input.priority);
 
     for recipient in &recipients {
         let mut peer_waiter_alive = false;
@@ -160,16 +234,18 @@ pub fn send_mail_with_attachments_and_context(
                         recipient,
                         health.breaker_reason.unwrap_or_default()
                     ));
-                } else if health.unacked_count >= ws.config.health.max_unacked_depth - 2 {
+                } else if wakes_recipient
+                    && health.waking_unacked_count >= ws.config.health.max_unacked_depth - 2
+                {
                     warnings.push(format!(
-                        "NOTE: recipient '{}' already has {} unacked messages (threshold {}).",
-                        recipient, health.unacked_count, ws.config.health.max_unacked_depth
+                        "NOTE: recipient '{}' already has {} waking unacked messages (threshold {}).",
+                        recipient, health.waking_unacked_count, ws.config.health.max_unacked_depth
                     ));
                 }
             }
         }
 
-        let initial_delivered_at = if peer_waiter_alive {
+        let initial_delivered_at = if peer_waiter_alive && wakes_recipient {
             Some(now.as_str())
         } else {
             None
@@ -204,7 +280,7 @@ pub fn send_mail_with_attachments_and_context(
                     input.kind,
                     input.priority,
                     input.subject,
-                    input.body,
+                    effective_body.as_ref(),
                     input.item_id,
                     input.tier_hint,
                     input.artifact_path,
@@ -241,6 +317,7 @@ pub fn send_mail_with_attachments_and_context(
         };
 
         if input.allow_nudge
+            && wakes_recipient
             && ws.config.health.auto_nudge_on_mail
             && ws.config.peers.contains_key(recipient)
         {
@@ -284,7 +361,7 @@ pub fn send_mail_with_attachments_and_context(
                     } else {
                         input.body
                     };
-                    let payload = crate::push::build_chat_push_payload(input.from_peer, preview);
+                    let payload = crate::push::build_chat_push_payload(input.from_peer, preview, id);
                     crate::push::notify_async(
                         ws,
                         payload["title"].as_str().unwrap_or("Peer replied").to_string(),
@@ -534,6 +611,8 @@ pub struct WaitWakePayload {
     pub pending_merges: i64,
     pub approved_merges: i64,
     pub pending_reviews: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pacing_hint: Option<crate::schedule::SoftPacingHint>,
 }
 
 /// Zero-token reactive waiter: registers PID in SQLite so peers know this coordinator is
@@ -599,7 +678,8 @@ pub fn wait_for_events(
         let unread_operator_chat: i64 = conn
             .query_row(
                 "SELECT COUNT(*) FROM messages
-                 WHERE to_peer = ?1 AND from_peer = 'operator' AND kind = 'chat' AND acked_at IS NULL",
+                 WHERE to_peer = ?1 AND from_peer = 'operator' AND kind = 'chat'
+                   AND acked_at IS NULL AND read_at IS NULL",
                 params![peer_id],
                 |r| r.get(0),
             )
@@ -625,11 +705,21 @@ pub fn wait_for_events(
             |r| r.get(0),
         )?;
 
-        if !unread.is_empty()
+        let has_waking_mail = unread
+            .iter()
+            .any(|m| m.read_at.is_none() && mail_is_waking(&m.from_peer, &m.kind, &m.priority));
+        let actionable_merges = wake_on_merges
+            && (pending_merges > 0 || approved_merges > 0)
+            && has_actionable_merges_for_peer(ws, conn, peer_id);
+
+        if has_waking_mail
             || unread_operator_chat > 0
             || pending_reviews > 0
-            || (wake_on_merges && (pending_merges > 0 || approved_merges > 0))
+            || actionable_merges
         {
+            let pacing_hint = crate::schedule::build_soft_pacing_hint(ws, conn, peer_id)
+                .ok()
+                .flatten();
             return Ok(WaitWakePayload {
                 woken: true,
                 peer: peer_id.to_string(),
@@ -638,11 +728,15 @@ pub fn wait_for_events(
                 pending_merges,
                 approved_merges,
                 pending_reviews,
+                pacing_hint,
             });
         }
 
         if let Some(dl) = deadline {
             if Instant::now() >= dl {
+                let pacing_hint = crate::schedule::build_soft_pacing_hint(ws, conn, peer_id)
+                    .ok()
+                    .flatten();
                 return Ok(WaitWakePayload {
                     woken: false,
                     peer: peer_id.to_string(),
@@ -651,6 +745,7 @@ pub fn wait_for_events(
                     pending_merges,
                     approved_merges,
                     pending_reviews,
+                    pacing_hint,
                 });
             }
         }
@@ -664,6 +759,65 @@ pub fn wait_for_events(
         }
         thread::sleep(sleep_dur);
     }
+}
+
+fn has_actionable_merges_for_peer(ws: &Workspace, conn: &Connection, peer_id: &str) -> bool {
+    let Ok(mut stmt) = conn.prepare(
+        "SELECT id, status, submitted_by, claimed_by, updated_at
+         FROM merges
+         WHERE status IN ('pending', 'approved')
+         ORDER BY id ASC",
+    ) else {
+        return true;
+    };
+    let rows: Vec<(i64, String, String, Option<String>, String)> = match stmt.query_map([], |r| {
+        Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+    }) {
+        Ok(iter) => iter.filter_map(|r| r.ok()).collect(),
+        Err(_) => return true,
+    };
+
+    let now = chrono::Utc::now();
+    for (merge_id, status, submitted_by, claimed_by, updated_at) in rows {
+        // Already claimed by another peer: never wake this peer for it.
+        if claimed_by.as_deref().is_some_and(|c| c != peer_id) {
+            continue;
+        }
+        // Pending merges still awaiting an open code review are not ready to land yet.
+        if status == "pending" {
+            let open_reviews: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM reviews
+                     WHERE merge_id = ?1 AND kind = 'code' AND status IN ('pending', 'in_progress')",
+                    params![merge_id],
+                    |r| r.get(0),
+                )
+                .unwrap_or(0);
+            if open_reviews > 0 {
+                continue;
+            }
+        }
+        // When official master is throttled/donor and a healthy non-donor duty steward exists,
+        // avoid waking master via `--merges` unless master already claimed it or the merge has
+        // waited >= 20 minutes unclaimed as a safety backstop.
+        if peer_id == ws.config.project.master && claimed_by.as_deref() != Some(peer_id) {
+            let age_mins = chrono::DateTime::parse_from_rfc3339(&updated_at)
+                .ok()
+                .map(|dt| (now - dt.with_timezone(&chrono::Utc)).num_minutes().max(0))
+                .unwrap_or(0);
+            if age_mins < 20 {
+                if let Ok(choice) =
+                    crate::schedule::select_duty_steward(ws, conn, &[submitted_by.as_str()])
+                {
+                    if choice.should_offload_master() {
+                        continue;
+                    }
+                }
+            }
+        }
+        return true;
+    }
+    false
 }
 
 fn map_message_with_meta_json(

@@ -1,11 +1,15 @@
 use crate::config::{ensure_not_worker_for_db_path, Workspace};
 use crate::models::{now_iso, EventRecord};
-use anyhow::{Context, Result};
-use rusqlite::{params, Connection};
+use anyhow::{bail, Context, Result};
+use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::time::Duration;
 
-pub const SCHEMA_VERSION: &str = "23";
+// Forward-only schema rule: every schema or column change (including any ensure_column) MUST bump SCHEMA_VERSION.
+// Keep migrations strictly additive while pre-guard v23 binaries may still open the DB: pre-guard v23 runs
+// CREATE/ALTER in autocommit before writing schema_meta.version, so destructive drops require retiring pre-guard binaries first.
+pub const SCHEMA_VERSION: &str = "26";
 
 const SCHEMA_SQL: &str = r#"
 CREATE TABLE IF NOT EXISTS schema_meta (
@@ -481,6 +485,480 @@ CREATE TABLE IF NOT EXISTS operator_send_dedupe (
 );
 "#;
 
+const ENSURED_COLUMNS: &[(&str, &str, &str)] = &[
+    ("peers", "active_account_id", "TEXT"),
+    ("peers", "desired_state", "TEXT NOT NULL DEFAULT 'stopped'"),
+    ("peers", "schedule_state", "TEXT NOT NULL DEFAULT 'active'"),
+    ("peers", "schedule_note", "TEXT"),
+    ("peers", "restart_count", "INTEGER NOT NULL DEFAULT 0"),
+    ("peers", "last_restart_at", "TEXT"),
+    ("peers", "status_evidence", "TEXT"),
+    ("peers", "status_dismissed_status", "TEXT"),
+    ("peers", "status_dismissed_hash", "TEXT"),
+    ("peers", "status_dismissed_at", "TEXT"),
+    ("merges", "review_tier", "TEXT NOT NULL DEFAULT 'standard'"),
+    ("merges", "reviewer_peer", "TEXT"),
+    ("merges", "closes_item", "INTEGER NOT NULL DEFAULT 0"),
+    ("resource_tickets", "fenced_job_id", "INTEGER"),
+    ("resource_tickets", "job_id", "INTEGER"),
+    ("resource_tickets", "task", "TEXT"),
+    ("resource_tickets", "branch", "TEXT"),
+    ("resource_tickets", "sha", "TEXT"),
+    ("jobs", "exec_mode", "TEXT NOT NULL DEFAULT ''"),
+    ("jobs", "ticket_seq", "INTEGER"),
+    ("jobs", "remote_phase", "TEXT"),
+    ("jobs", "cancel_requested", "INTEGER NOT NULL DEFAULT 0"),
+    ("jobs", "terminate_requested", "INTEGER NOT NULL DEFAULT 0"),
+    ("jobs", "launcher_pid", "INTEGER"),
+    ("jobs", "launcher_pid_start_ticks", "INTEGER"),
+    ("jobs", "pid_start_ticks", "INTEGER"),
+    ("jobs", "remote_units_dir", "TEXT"),
+    ("jobs", "retried_from_job_id", "INTEGER"),
+    ("summary_requests", "source_hash", "TEXT"),
+    ("summarizer_calls", "finished_at", "TEXT DEFAULT ''"),
+    ("summarizer_calls", "source_hash", "TEXT"),
+    ("llm_summaries", "bullets_json", "TEXT"),
+    ("llm_summaries", "tags_json", "TEXT"),
+    ("llm_summaries", "verdict", "TEXT"),
+    ("llm_summaries", "next", "TEXT"),
+    ("llm_summaries", "source", "TEXT"),
+    ("llm_summaries", "stale", "INTEGER NOT NULL DEFAULT 0"),
+    ("operator_send_dedupe", "request_hash", "TEXT NOT NULL DEFAULT ''"),
+    ("operator_send_dedupe", "status", "TEXT NOT NULL DEFAULT 'done'"),
+    ("messages", "delivered_at", "TEXT"),
+    ("messages", "reply_to", "INTEGER"),
+    ("messages", "client_id", "TEXT"),
+    ("messages", "attachments_json", "TEXT"),
+    ("messages", "context_refs_json", "TEXT"),
+    ("messages", "send_group_id", "TEXT"),
+    ("artifacts", "external_url", "TEXT"),
+    ("artifacts", "title", "TEXT"),
+    ("artifacts", "author_summary", "TEXT"),
+    ("artifacts", "author_bullets_json", "TEXT"),
+    ("artifacts", "author_tags_json", "TEXT"),
+    ("artifacts", "category", "TEXT"),
+    ("artifacts", "original_name", "TEXT"),
+    ("artifacts", "mime", "TEXT"),
+    ("artifacts", "width", "INTEGER"),
+    ("artifacts", "height", "INTEGER"),
+    ("artifacts", "bytes", "INTEGER"),
+    ("artifacts", "sha256", "TEXT"),
+    ("reviews", "review_engine", "TEXT NOT NULL DEFAULT 'peer'"),
+    ("reviews", "ocr_status", "TEXT"),
+    ("reviews", "ocr_model", "TEXT"),
+    ("reviews", "ocr_effort", "TEXT"),
+    ("reviews", "ocr_error", "TEXT"),
+    ("reviews", "base_sha", "TEXT"),
+    ("reviews", "ocr_worker_pid", "INTEGER"),
+    ("reviews", "ocr_started_at", "TEXT"),
+    ("reviews", "ocr_finished_at", "TEXT"),
+    ("reviews", "ocr_tokens", "INTEGER"),
+];
+
+const TRAILING_SCHEMA_SQL: &str = r#"
+CREATE INDEX IF NOT EXISTS idx_messages_client_id ON messages(client_id) WHERE client_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_jobs_retried_from ON jobs(retried_from_job_id) WHERE retried_from_job_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_artifacts_sha256 ON artifacts(sha256) WHERE sha256 IS NOT NULL;
+CREATE TABLE IF NOT EXISTS chat_attachments (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    rel_path TEXT NOT NULL,
+    category TEXT NOT NULL,
+    original_name TEXT NOT NULL,
+    mime TEXT NOT NULL,
+    width INTEGER,
+    height INTEGER,
+    bytes INTEGER NOT NULL,
+    sha256 TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_chat_attachments_sha256 ON chat_attachments(sha256);
+CREATE TABLE IF NOT EXISTS message_context_refs (
+    message_id INTEGER NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
+    ref_kind TEXT NOT NULL,
+    ref_id TEXT NOT NULL,
+    PRIMARY KEY (message_id, ref_kind, ref_id)
+);
+CREATE INDEX IF NOT EXISTS idx_mcr_ref ON message_context_refs(ref_kind, ref_id, message_id DESC);
+CREATE INDEX IF NOT EXISTS idx_messages_send_group ON messages(send_group_id) WHERE send_group_id IS NOT NULL;
+CREATE TABLE IF NOT EXISTS operator_sessions (
+    id TEXT PRIMARY KEY,
+    token_hash TEXT NOT NULL UNIQUE,
+    op_token_hash TEXT NOT NULL DEFAULT '',
+    via TEXT NOT NULL,
+    passkey_id TEXT,
+    label TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    last_used_at TEXT NOT NULL,
+    renewed_at TEXT NOT NULL,
+    user_agent TEXT NOT NULL DEFAULT '',
+    device_label TEXT NOT NULL DEFAULT '',
+    tailscale_login TEXT,
+    tailscale_name TEXT,
+    revoked_at TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_operator_sessions_active
+    ON operator_sessions(revoked_at, last_used_at DESC);
+CREATE INDEX IF NOT EXISTS idx_operator_sessions_passkey
+    ON operator_sessions(passkey_id);
+CREATE TABLE IF NOT EXISTS operator_passkeys (
+    id TEXT PRIMARY KEY,
+    label TEXT NOT NULL,
+    credential_id TEXT NOT NULL UNIQUE,
+    public_key_spki TEXT NOT NULL,
+    public_key_sec1 TEXT NOT NULL,
+    sign_count INTEGER NOT NULL DEFAULT 0,
+    transports_json TEXT NOT NULL DEFAULT '[]',
+    backup_eligible INTEGER NOT NULL DEFAULT 0,
+    backed_up INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL,
+    last_used_at TEXT,
+    last_used_from TEXT
+);
+CREATE TABLE IF NOT EXISTS operator_notices (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    kind TEXT NOT NULL,
+    severity TEXT NOT NULL,
+    peer_id TEXT NOT NULL,
+    vendor TEXT NOT NULL DEFAULT '',
+    account TEXT NOT NULL DEFAULT 'default',
+    transition TEXT NOT NULL,
+    old_state TEXT NOT NULL DEFAULT '',
+    new_state TEXT NOT NULL DEFAULT '',
+    title TEXT NOT NULL,
+    body TEXT NOT NULL,
+    url TEXT NOT NULL DEFAULT '',
+    details_json TEXT,
+    created_at TEXT NOT NULL,
+    read_at TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_operator_notices_created
+    ON operator_notices(id DESC);
+CREATE TABLE IF NOT EXISTS budget_notice_state (
+    peer_id TEXT NOT NULL,
+    account_id TEXT NOT NULL,
+    initialized INTEGER NOT NULL DEFAULT 0,
+    credits_active INTEGER NOT NULL DEFAULT 0,
+    credits_last_drop_at TEXT,
+    credits_last_seen_balance REAL,
+    throttled_active INTEGER NOT NULL DEFAULT 0,
+    exhausted_active INTEGER NOT NULL DEFAULT 0,
+    last_active_account TEXT,
+    primary_account TEXT,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (peer_id, account_id)
+);
+CREATE TABLE IF NOT EXISTS llm_utility_usage (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    source TEXT NOT NULL,
+    area TEXT NOT NULL,
+    sub_kind TEXT NOT NULL DEFAULT '',
+    provider TEXT NOT NULL,
+    model TEXT NOT NULL,
+    via_openrouter INTEGER NOT NULL DEFAULT 0,
+    input_tokens INTEGER NOT NULL DEFAULT 0,
+    cache_read_tokens INTEGER NOT NULL DEFAULT 0,
+    cache_write_tokens INTEGER NOT NULL DEFAULT 0,
+    output_tokens INTEGER NOT NULL DEFAULT 0,
+    cost_usd REAL,
+    ok INTEGER NOT NULL DEFAULT 1,
+    ref_id TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_llm_utility_usage_time
+    ON llm_utility_usage(created_at);
+CREATE INDEX IF NOT EXISTS idx_llm_utility_usage_source_time
+    ON llm_utility_usage(source, created_at);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_llm_utility_usage_ref
+    ON llm_utility_usage(ref_id) WHERE ref_id != '';
+CREATE TABLE IF NOT EXISTS openrouter_hourly_snapshots (
+    hour_bucket TEXT PRIMARY KEY,
+    usage_total_usd REAL,
+    usage_daily_usd REAL,
+    byok_total_usd REAL,
+    byok_daily_usd REAL,
+    byok_weekly_usd REAL,
+    byok_monthly_usd REAL,
+    credits_total_usd REAL,
+    credits_used_usd REAL,
+    raw_json TEXT,
+    fetched_at TEXT NOT NULL
+);
+"#;
+
+// v26 (#531): hourly rollup of `token_deltas`, kept equal to the raw rows by triggers, so budget windows read whole
+// hours from about 6k rollup rows instead of up to 320k raw rows. `hour` is `substr(created_at, 1, 13)`
+// ("YYYY-MM-DDTHH"); readers take whole hours from here and the partial first hour from `token_deltas` (see
+// `usage::rollup_hour_bounds`), which keeps the exact `created_at >= since` string semantics. The triggers cover
+// INSERT, DELETE and the UPDATE of `sync_configured_peers`' default-account migration. The table is filled from
+// `token_deltas` once, in the migration transaction that creates it (`run_schema_migrations`).
+const TOKEN_ROLLUP_SQL: &str = r#"
+CREATE TABLE IF NOT EXISTS token_rollup_hourly (
+    peer_id TEXT NOT NULL,
+    account_id TEXT NOT NULL,
+    hour TEXT NOT NULL,
+    model TEXT NOT NULL,
+    is_subagent INTEGER NOT NULL,
+    input_tokens INTEGER NOT NULL,
+    cache_read_tokens INTEGER NOT NULL,
+    cache_write_tokens INTEGER NOT NULL,
+    output_tokens INTEGER NOT NULL,
+    row_count INTEGER NOT NULL,
+    PRIMARY KEY (peer_id, account_id, hour, model, is_subagent)
+) WITHOUT ROWID;
+
+CREATE TRIGGER IF NOT EXISTS trg_token_rollup_insert
+AFTER INSERT ON token_deltas
+BEGIN
+    INSERT INTO token_rollup_hourly
+        (peer_id, account_id, hour, model, is_subagent,
+         input_tokens, cache_read_tokens, cache_write_tokens, output_tokens, row_count)
+    VALUES (NEW.peer_id, NEW.account_id, substr(NEW.created_at, 1, 13), NEW.model, NEW.is_subagent,
+            NEW.input_tokens, NEW.cache_read_tokens, NEW.cache_write_tokens, NEW.output_tokens, 1)
+    ON CONFLICT (peer_id, account_id, hour, model, is_subagent) DO UPDATE SET
+        input_tokens = input_tokens + excluded.input_tokens,
+        cache_read_tokens = cache_read_tokens + excluded.cache_read_tokens,
+        cache_write_tokens = cache_write_tokens + excluded.cache_write_tokens,
+        output_tokens = output_tokens + excluded.output_tokens,
+        row_count = row_count + 1;
+END;
+
+CREATE TRIGGER IF NOT EXISTS trg_token_rollup_delete
+AFTER DELETE ON token_deltas
+BEGIN
+    UPDATE token_rollup_hourly SET
+        input_tokens = input_tokens - OLD.input_tokens,
+        cache_read_tokens = cache_read_tokens - OLD.cache_read_tokens,
+        cache_write_tokens = cache_write_tokens - OLD.cache_write_tokens,
+        output_tokens = output_tokens - OLD.output_tokens,
+        row_count = row_count - 1
+    WHERE peer_id = OLD.peer_id AND account_id = OLD.account_id AND hour = substr(OLD.created_at, 1, 13)
+      AND model = OLD.model AND is_subagent = OLD.is_subagent;
+    DELETE FROM token_rollup_hourly
+    WHERE peer_id = OLD.peer_id AND account_id = OLD.account_id AND hour = substr(OLD.created_at, 1, 13)
+      AND model = OLD.model AND is_subagent = OLD.is_subagent AND row_count <= 0;
+END;
+
+CREATE TRIGGER IF NOT EXISTS trg_token_rollup_update
+AFTER UPDATE OF peer_id, account_id, model, is_subagent, input_tokens, cache_read_tokens, cache_write_tokens,
+    output_tokens, created_at ON token_deltas
+BEGIN
+    UPDATE token_rollup_hourly SET
+        input_tokens = input_tokens - OLD.input_tokens,
+        cache_read_tokens = cache_read_tokens - OLD.cache_read_tokens,
+        cache_write_tokens = cache_write_tokens - OLD.cache_write_tokens,
+        output_tokens = output_tokens - OLD.output_tokens,
+        row_count = row_count - 1
+    WHERE peer_id = OLD.peer_id AND account_id = OLD.account_id AND hour = substr(OLD.created_at, 1, 13)
+      AND model = OLD.model AND is_subagent = OLD.is_subagent;
+    DELETE FROM token_rollup_hourly
+    WHERE peer_id = OLD.peer_id AND account_id = OLD.account_id AND hour = substr(OLD.created_at, 1, 13)
+      AND model = OLD.model AND is_subagent = OLD.is_subagent AND row_count <= 0;
+    INSERT INTO token_rollup_hourly
+        (peer_id, account_id, hour, model, is_subagent,
+         input_tokens, cache_read_tokens, cache_write_tokens, output_tokens, row_count)
+    VALUES (NEW.peer_id, NEW.account_id, substr(NEW.created_at, 1, 13), NEW.model, NEW.is_subagent,
+            NEW.input_tokens, NEW.cache_read_tokens, NEW.cache_write_tokens, NEW.output_tokens, 1)
+    ON CONFLICT (peer_id, account_id, hour, model, is_subagent) DO UPDATE SET
+        input_tokens = input_tokens + excluded.input_tokens,
+        cache_read_tokens = cache_read_tokens + excluded.cache_read_tokens,
+        cache_write_tokens = cache_write_tokens + excluded.cache_write_tokens,
+        output_tokens = output_tokens + excluded.output_tokens,
+        row_count = row_count + 1;
+END;
+
+CREATE INDEX IF NOT EXISTS idx_jobs_started ON jobs(started_at DESC, id DESC);
+CREATE INDEX IF NOT EXISTS idx_subagents_seen ON subagents(last_seen_at DESC, status);
+CREATE INDEX IF NOT EXISTS idx_subagents_running ON subagents(last_seen_at DESC) WHERE status = 'running';
+CREATE INDEX IF NOT EXISTS idx_messages_from_to ON messages(from_peer, to_peer, id);
+"#;
+
+/// The rollup triggers a v26+ database must have; a same-version open refuses a database that lacks one, because the
+/// rollup would drift from `token_deltas` without it.
+const TOKEN_ROLLUP_TRIGGERS: [&str; 3] = ["trg_token_rollup_insert", "trg_token_rollup_delete", "trg_token_rollup_update"];
+
+/// Fill `token_rollup_hourly` from every `token_deltas` row. Runs once, inside the migration transaction that creates
+/// the table (so no insert can fall between the fill and the triggers). One pass with an upsert into the small rollup
+/// keeps memory flat (about 7 MB peak, against about 110 MB for a GROUP BY sort): on the 845k-row live copy it took
+/// 0.5 s with a warm page cache and 3.3 s cold.
+const TOKEN_ROLLUP_BACKFILL_SQL: &str = "
+INSERT INTO token_rollup_hourly
+    (peer_id, account_id, hour, model, is_subagent,
+     input_tokens, cache_read_tokens, cache_write_tokens, output_tokens, row_count)
+SELECT peer_id, account_id, substr(created_at, 1, 13), model, is_subagent,
+       input_tokens, cache_read_tokens, cache_write_tokens, output_tokens, 1
+FROM token_deltas WHERE true
+ON CONFLICT (peer_id, account_id, hour, model, is_subagent) DO UPDATE SET
+    input_tokens = input_tokens + excluded.input_tokens,
+    cache_read_tokens = cache_read_tokens + excluded.cache_read_tokens,
+    cache_write_tokens = cache_write_tokens + excluded.cache_write_tokens,
+    output_tokens = output_tokens + excluded.output_tokens,
+    row_count = row_count + 1";
+
+// Version-marker protection under the forward-only additive rule: blocks older binaries from
+// downgrading schema_meta('version') via INSERT OR REPLACE or UPDATE. Because pre-guard v23
+// binaries execute CREATE/ALTER in autocommit before writing schema_meta.version, these triggers
+// protect the version marker only; retire pre-guard binaries before any destructive drop.
+const VERSION_GUARD_TRIGGERS_SQL: &str = r#"
+CREATE TRIGGER IF NOT EXISTS trg_schema_meta_no_downgrade_insert
+BEFORE INSERT ON schema_meta
+WHEN NEW.key = 'version'
+  AND EXISTS (
+      SELECT 1 FROM schema_meta
+      WHERE key = 'version'
+        AND CAST(value AS INTEGER) > CAST(NEW.value AS INTEGER)
+  )
+BEGIN
+    SELECT RAISE(ABORT, 'peerswarm schema downgrade refused (forward-only DB)');
+END;
+
+CREATE TRIGGER IF NOT EXISTS trg_schema_meta_no_downgrade_update
+BEFORE UPDATE ON schema_meta
+WHEN NEW.key = 'version'
+  AND EXISTS (
+      SELECT 1 FROM schema_meta
+      WHERE key = 'version'
+        AND CAST(value AS INTEGER) > CAST(NEW.value AS INTEGER)
+  )
+BEGIN
+    SELECT RAISE(ABORT, 'peerswarm schema downgrade refused (forward-only DB)');
+END;
+"#;
+
+fn parse_target_schema_version(version: &str) -> u64 {
+    version
+        .parse::<u64>()
+        .expect("SCHEMA_VERSION must be a valid unsigned integer")
+}
+
+fn read_schema_version(conn: &Connection) -> Result<Option<u64>> {
+    let has_meta: bool = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'schema_meta')",
+            [],
+            |r| r.get(0),
+        )
+        .context("failed checking schema_meta table existence")?;
+    if !has_meta {
+        return Ok(None);
+    }
+    let raw: Option<String> = conn
+        .query_row(
+            "SELECT value FROM schema_meta WHERE key = 'version'",
+            [],
+            |r| r.get::<_, String>(0),
+        )
+        .optional()
+        .context("corrupt database schema version in schema_meta (non-text value); refusing to open (forward-only DB)")?;
+    match raw {
+        None => Ok(None),
+        Some(v) => {
+            let parsed = v.parse::<u64>().map_err(|_| {
+                anyhow::anyhow!(
+                    "corrupt database schema version {v:?} in schema_meta; expected unsigned integer (forward-only DB)"
+                )
+            })?;
+            Ok(Some(parsed))
+        }
+    }
+}
+
+fn declared_table_names() -> Vec<&'static str> {
+    let mut tables = Vec::new();
+    for sql in [
+        SCHEMA_SQL,
+        crate::github_intake::SCHEMA,
+        crate::colab::SCHEMA,
+        TRAILING_SCHEMA_SQL,
+        TOKEN_ROLLUP_SQL,
+    ] {
+        for line in sql.lines() {
+            if let Some(rest) = line.trim().strip_prefix("CREATE TABLE IF NOT EXISTS ") {
+                if let Some(name) = rest
+                    .split(|c: char| c.is_whitespace() || c == '(')
+                    .find(|s| !s.is_empty())
+                {
+                    if !tables.contains(&name) {
+                        tables.push(name);
+                    }
+                }
+            }
+        }
+    }
+    tables
+}
+
+fn verify_same_version_schema(conn: &Connection, target_version: &str) -> Result<()> {
+    let mut stmt = conn.prepare("SELECT name FROM sqlite_master WHERE type = 'table'")?;
+    let existing_tables: HashSet<String> = stmt
+        .query_map([], |r| r.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?
+        .into_iter()
+        .map(|s| s.to_ascii_lowercase())
+        .collect();
+    for table in declared_table_names() {
+        if !existing_tables.contains(&table.to_ascii_lowercase()) {
+            bail!(
+                "database schema v{target_version} is missing expected table '{table}'; refusing to skip migration (bump SCHEMA_VERSION for schema changes)"
+            );
+        }
+    }
+    let mut table_cols: HashMap<&str, HashSet<String>> = HashMap::new();
+    for &(table, column, _) in ENSURED_COLUMNS {
+        let cols = match table_cols.get(table) {
+            Some(c) => c,
+            None => {
+                let mut col_stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
+                let names: HashSet<String> = col_stmt
+                    .query_map([], |r| r.get::<_, String>(1))?
+                    .collect::<rusqlite::Result<Vec<_>>>()?
+                    .into_iter()
+                    .map(|s| s.to_ascii_lowercase())
+                    .collect();
+                table_cols.insert(table, names);
+                table_cols.get(table).expect("just inserted")
+            }
+        };
+        if !cols.contains(&column.to_ascii_lowercase()) {
+            bail!(
+                "database schema v{target_version} is missing expected column '{table}.{column}'; refusing to skip migration (bump SCHEMA_VERSION for schema changes)"
+            );
+        }
+    }
+    for trigger in TOKEN_ROLLUP_TRIGGERS {
+        let present: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'trigger' AND name = ?1)",
+            params![trigger],
+            |r| r.get(0),
+        )?;
+        if !present {
+            bail!(
+                "database schema v{target_version} is missing expected trigger '{trigger}'; refusing to open (the token rollup would drift)"
+            );
+        }
+    }
+    crate::github_intake::verify_receipt_schema(conn)?;
+    Ok(())
+}
+
+/// Apply connection-local pragmas only (zero DB header writes or exclusive locks).
+fn apply_connection_pragmas(conn: &Connection) -> Result<()> {
+    conn.execute_batch(
+        "PRAGMA synchronous = NORMAL;
+         PRAGMA foreign_keys = ON;
+         PRAGMA temp_store = MEMORY;",
+    )?;
+    Ok(())
+}
+
+/// Enable persistent WAL mode on fresh or migrating databases only (never on the same-version fast path).
+fn ensure_wal_journal_mode(conn: &Connection) -> Result<()> {
+    let mode: String = conn.query_row("PRAGMA journal_mode", [], |r| r.get(0))?;
+    if !mode.eq_ignore_ascii_case("wal") {
+        conn.execute_batch("PRAGMA journal_mode = WAL;")?;
+    }
+    Ok(())
+}
+
 fn ensure_column(conn: &Connection, table: &str, column: &str, col_def: &str) -> Result<()> {
     let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
     let existing: Vec<String> = stmt
@@ -496,7 +974,36 @@ fn ensure_column(conn: &Connection, table: &str, column: &str, col_def: &str) ->
     Ok(())
 }
 
+fn run_schema_migrations(conn: &Connection) -> Result<()> {
+    conn.execute_batch(SCHEMA_SQL)?;
+    conn.execute_batch(crate::github_intake::SCHEMA)?;
+    crate::github_intake::verify_receipt_schema(conn)?;
+    conn.execute_batch(crate::colab::SCHEMA)?;
+    for &(table, column, col_def) in ENSURED_COLUMNS {
+        ensure_column(conn, table, column, col_def)?;
+    }
+    conn.execute_batch("CREATE INDEX IF NOT EXISTS idx_items_gh_issue ON items(gh_issue_number);
+        CREATE INDEX IF NOT EXISTS idx_items_gh_pr ON items(gh_pr_number);
+        CREATE INDEX IF NOT EXISTS idx_merges_gh_pr ON merges(gh_pr_number);")?;
+    conn.execute_batch(TRAILING_SCHEMA_SQL)?;
+    let had_rollup: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'token_rollup_hourly')",
+        [],
+        |r| r.get(0),
+    )?;
+    conn.execute_batch(TOKEN_ROLLUP_SQL)?;
+    if !had_rollup {
+        conn.execute(TOKEN_ROLLUP_BACKFILL_SQL, [])?;
+    }
+    conn.execute_batch(VERSION_GUARD_TRIGGERS_SQL)?;
+    Ok(())
+}
+
 pub fn open_db(path: &Path) -> Result<Connection> {
+    open_db_for_version(path, SCHEMA_VERSION)
+}
+
+fn open_db_for_version(path: &Path, target_version: &str) -> Result<Connection> {
     // Review #178 `[I2]`: enforce test-only DB path confinement BEFORE creating any parent
     // directory or opening SQLite so low-level `open_db` callers cannot bypass isolation.
     crate::config::ensure_test_db_path_is_isolated(path)?;
@@ -505,181 +1012,48 @@ pub fn open_db(path: &Path) -> Result<Connection> {
         std::fs::create_dir_all(parent)
             .with_context(|| format!("failed creating DB directory {}", parent.display()))?;
     }
-    let conn = Connection::open(path)
+    let mut conn = Connection::open(path)
         .with_context(|| format!("failed opening sqlite DB {}", path.display()))?;
     conn.busy_timeout(Duration::from_secs(15))?;
-    conn.execute_batch(
-        "PRAGMA journal_mode = WAL;
-         PRAGMA synchronous = NORMAL;
-         PRAGMA foreign_keys = ON;
-         PRAGMA temp_store = MEMORY;",
-    )?;
-    conn.execute_batch(SCHEMA_SQL)?;
-    conn.execute_batch(crate::github_intake::SCHEMA)?;
-    conn.execute_batch(crate::colab::SCHEMA)?;
-    ensure_column(&conn, "peers", "active_account_id", "TEXT")?;
-    ensure_column(&conn, "peers", "desired_state", "TEXT NOT NULL DEFAULT 'stopped'")?;
-    ensure_column(&conn, "peers", "schedule_state", "TEXT NOT NULL DEFAULT 'active'")?;
-    ensure_column(&conn, "peers", "schedule_note", "TEXT")?;
-    ensure_column(&conn, "peers", "restart_count", "INTEGER NOT NULL DEFAULT 0")?;
-    ensure_column(&conn, "peers", "last_restart_at", "TEXT")?;
-    ensure_column(&conn, "peers", "status_evidence", "TEXT")?;
-    ensure_column(&conn, "peers", "status_dismissed_status", "TEXT")?;
-    ensure_column(&conn, "peers", "status_dismissed_hash", "TEXT")?;
-    ensure_column(&conn, "peers", "status_dismissed_at", "TEXT")?;
-    ensure_column(&conn, "merges", "review_tier", "TEXT NOT NULL DEFAULT 'standard'")?;
-    ensure_column(&conn, "merges", "reviewer_peer", "TEXT")?;
-    ensure_column(&conn, "merges", "closes_item", "INTEGER NOT NULL DEFAULT 0")?;
-    ensure_column(&conn, "resource_tickets", "fenced_job_id", "INTEGER")?;
-    ensure_column(&conn, "resource_tickets", "job_id", "INTEGER")?;
-    ensure_column(&conn, "resource_tickets", "task", "TEXT")?;
-    ensure_column(&conn, "resource_tickets", "branch", "TEXT")?;
-    ensure_column(&conn, "resource_tickets", "sha", "TEXT")?;
-    ensure_column(&conn, "jobs", "exec_mode", "TEXT NOT NULL DEFAULT ''")?;
-    ensure_column(&conn, "jobs", "ticket_seq", "INTEGER")?;
-    ensure_column(&conn, "jobs", "remote_phase", "TEXT")?;
-    ensure_column(&conn, "jobs", "cancel_requested", "INTEGER NOT NULL DEFAULT 0")?;
-    ensure_column(&conn, "jobs", "terminate_requested", "INTEGER NOT NULL DEFAULT 0")?;
-    ensure_column(&conn, "jobs", "launcher_pid", "INTEGER")?;
-    ensure_column(&conn, "jobs", "launcher_pid_start_ticks", "INTEGER")?;
-    ensure_column(&conn, "jobs", "pid_start_ticks", "INTEGER")?;
-    ensure_column(&conn, "jobs", "remote_units_dir", "TEXT")?;
-    ensure_column(&conn, "jobs", "retried_from_job_id", "INTEGER")?;
-    ensure_column(&conn, "summary_requests", "source_hash", "TEXT")?;
-    ensure_column(&conn, "summarizer_calls", "finished_at", "TEXT DEFAULT ''")?;
-    ensure_column(&conn, "summarizer_calls", "source_hash", "TEXT")?;
-    ensure_column(&conn, "llm_summaries", "bullets_json", "TEXT")?;
-    ensure_column(&conn, "llm_summaries", "tags_json", "TEXT")?;
-    ensure_column(&conn, "llm_summaries", "verdict", "TEXT")?;
-    ensure_column(&conn, "llm_summaries", "next", "TEXT")?;
-    ensure_column(&conn, "llm_summaries", "source", "TEXT")?;
-    ensure_column(&conn, "llm_summaries", "stale", "INTEGER NOT NULL DEFAULT 0")?;
-    ensure_column(&conn, "operator_send_dedupe", "request_hash", "TEXT NOT NULL DEFAULT ''")?;
-    ensure_column(&conn, "operator_send_dedupe", "status", "TEXT NOT NULL DEFAULT 'done'")?;
-    ensure_column(&conn, "messages", "delivered_at", "TEXT")?;
-    ensure_column(&conn, "messages", "reply_to", "INTEGER")?;
-    ensure_column(&conn, "messages", "client_id", "TEXT")?;
-    ensure_column(&conn, "messages", "attachments_json", "TEXT")?;
-    ensure_column(&conn, "messages", "context_refs_json", "TEXT")?;
-    ensure_column(&conn, "messages", "send_group_id", "TEXT")?;
-    ensure_column(&conn, "artifacts", "external_url", "TEXT")?;
-    ensure_column(&conn, "artifacts", "title", "TEXT")?;
-    ensure_column(&conn, "artifacts", "author_summary", "TEXT")?;
-    ensure_column(&conn, "artifacts", "author_bullets_json", "TEXT")?;
-    ensure_column(&conn, "artifacts", "author_tags_json", "TEXT")?;
-    ensure_column(&conn, "artifacts", "category", "TEXT")?;
-    ensure_column(&conn, "artifacts", "original_name", "TEXT")?;
-    ensure_column(&conn, "artifacts", "mime", "TEXT")?;
-    ensure_column(&conn, "artifacts", "width", "INTEGER")?;
-    ensure_column(&conn, "artifacts", "height", "INTEGER")?;
-    ensure_column(&conn, "artifacts", "bytes", "INTEGER")?;
-    ensure_column(&conn, "artifacts", "sha256", "TEXT")?;
-    ensure_column(&conn, "reviews", "review_engine", "TEXT NOT NULL DEFAULT 'peer'")?;
-    ensure_column(&conn, "reviews", "ocr_status", "TEXT")?;
-    ensure_column(&conn, "reviews", "ocr_model", "TEXT")?;
-    ensure_column(&conn, "reviews", "ocr_effort", "TEXT")?;
-    ensure_column(&conn, "reviews", "ocr_error", "TEXT")?;
-    ensure_column(&conn, "reviews", "ocr_worker_pid", "INTEGER")?;
-    ensure_column(&conn, "reviews", "ocr_started_at", "TEXT")?;
-    ensure_column(&conn, "reviews", "ocr_finished_at", "TEXT")?;
-    ensure_column(&conn, "reviews", "ocr_tokens", "INTEGER")?;
-    conn.execute_batch(
-        "CREATE INDEX IF NOT EXISTS idx_messages_client_id ON messages(client_id) WHERE client_id IS NOT NULL;
-         CREATE INDEX IF NOT EXISTS idx_jobs_retried_from ON jobs(retried_from_job_id) WHERE retried_from_job_id IS NOT NULL;
-         CREATE INDEX IF NOT EXISTS idx_artifacts_sha256 ON artifacts(sha256) WHERE sha256 IS NOT NULL;
-         CREATE TABLE IF NOT EXISTS chat_attachments (
-             id INTEGER PRIMARY KEY AUTOINCREMENT,
-             rel_path TEXT NOT NULL,
-             category TEXT NOT NULL,
-             original_name TEXT NOT NULL,
-             mime TEXT NOT NULL,
-             width INTEGER,
-             height INTEGER,
-             bytes INTEGER NOT NULL,
-             sha256 TEXT NOT NULL,
-             created_at TEXT NOT NULL
-         );
-         CREATE INDEX IF NOT EXISTS idx_chat_attachments_sha256 ON chat_attachments(sha256);
-         CREATE TABLE IF NOT EXISTS message_context_refs (
-             message_id INTEGER NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
-             ref_kind TEXT NOT NULL,
-             ref_id TEXT NOT NULL,
-             PRIMARY KEY (message_id, ref_kind, ref_id)
-         );
-         CREATE INDEX IF NOT EXISTS idx_mcr_ref ON message_context_refs(ref_kind, ref_id, message_id DESC);
-         CREATE INDEX IF NOT EXISTS idx_messages_send_group ON messages(send_group_id) WHERE send_group_id IS NOT NULL;
-         CREATE TABLE IF NOT EXISTS operator_sessions (
-             id TEXT PRIMARY KEY,
-             token_hash TEXT NOT NULL UNIQUE,
-             op_token_hash TEXT NOT NULL DEFAULT '',
-             via TEXT NOT NULL,
-             passkey_id TEXT,
-             label TEXT NOT NULL DEFAULT '',
-             created_at TEXT NOT NULL,
-             last_used_at TEXT NOT NULL,
-             renewed_at TEXT NOT NULL,
-             user_agent TEXT NOT NULL DEFAULT '',
-             device_label TEXT NOT NULL DEFAULT '',
-             tailscale_login TEXT,
-             tailscale_name TEXT,
-             revoked_at TEXT
-         );
-         CREATE INDEX IF NOT EXISTS idx_operator_sessions_active
-             ON operator_sessions(revoked_at, last_used_at DESC);
-         CREATE INDEX IF NOT EXISTS idx_operator_sessions_passkey
-             ON operator_sessions(passkey_id);
-         CREATE TABLE IF NOT EXISTS operator_passkeys (
-             id TEXT PRIMARY KEY,
-             label TEXT NOT NULL,
-             credential_id TEXT NOT NULL UNIQUE,
-             public_key_spki TEXT NOT NULL,
-             public_key_sec1 TEXT NOT NULL,
-             sign_count INTEGER NOT NULL DEFAULT 0,
-             transports_json TEXT NOT NULL DEFAULT '[]',
-             backup_eligible INTEGER NOT NULL DEFAULT 0,
-             backed_up INTEGER NOT NULL DEFAULT 0,
-             created_at TEXT NOT NULL,
-             last_used_at TEXT,
-             last_used_from TEXT
-         );
-         CREATE TABLE IF NOT EXISTS operator_notices (
-             id INTEGER PRIMARY KEY AUTOINCREMENT,
-             kind TEXT NOT NULL,
-             severity TEXT NOT NULL,
-             peer_id TEXT NOT NULL,
-             vendor TEXT NOT NULL DEFAULT '',
-             account TEXT NOT NULL DEFAULT 'default',
-             transition TEXT NOT NULL,
-             old_state TEXT NOT NULL DEFAULT '',
-             new_state TEXT NOT NULL DEFAULT '',
-             title TEXT NOT NULL,
-             body TEXT NOT NULL,
-             url TEXT NOT NULL DEFAULT '',
-             details_json TEXT,
-             created_at TEXT NOT NULL,
-             read_at TEXT
-         );
-         CREATE INDEX IF NOT EXISTS idx_operator_notices_created
-             ON operator_notices(id DESC);
-         CREATE TABLE IF NOT EXISTS budget_notice_state (
-             peer_id TEXT NOT NULL,
-             account_id TEXT NOT NULL,
-             initialized INTEGER NOT NULL DEFAULT 0,
-             credits_active INTEGER NOT NULL DEFAULT 0,
-             credits_last_drop_at TEXT,
-             credits_last_seen_balance REAL,
-             throttled_active INTEGER NOT NULL DEFAULT 0,
-             exhausted_active INTEGER NOT NULL DEFAULT 0,
-             last_active_account TEXT,
-             primary_account TEXT,
-             updated_at TEXT NOT NULL,
-             PRIMARY KEY (peer_id, account_id)
-         );",
-    )?;
-    conn.execute(
+
+    let expected_ver = parse_target_schema_version(target_version);
+    if let Some(db_ver) = read_schema_version(&conn)? {
+        if db_ver > expected_ver {
+            bail!(
+                "database schema v{db_ver} is newer than this peerswarm binary (v{expected_ver}); upgrade peerswarm (forward-only DB)"
+            );
+        }
+        // Same-version opens perform no DDL or writes. A version bump takes
+        // the migration path below and installs the non-downgrade triggers.
+        if db_ver == expected_ver {
+            verify_same_version_schema(&conn, target_version)?;
+            apply_connection_pragmas(&conn)?;
+            return Ok(conn);
+        }
+    }
+
+    ensure_wal_journal_mode(&conn)?;
+    apply_connection_pragmas(&conn)?;
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    match read_schema_version(&tx)? {
+        Some(db_ver) if db_ver > expected_ver => {
+            bail!(
+                "database schema v{db_ver} is newer than this peerswarm binary (v{expected_ver}); upgrade peerswarm (forward-only DB)"
+            );
+        }
+        Some(db_ver) if db_ver == expected_ver => {
+            verify_same_version_schema(&tx, target_version)?;
+            drop(tx);
+            return Ok(conn);
+        }
+        _ => {}
+    }
+    run_schema_migrations(&tx)?;
+    tx.execute(
         "INSERT OR REPLACE INTO schema_meta(key, value) VALUES ('version', ?1)",
-        params![SCHEMA_VERSION],
+        params![target_version],
     )?;
+    tx.commit()?;
     Ok(conn)
 }
 
@@ -693,6 +1067,30 @@ pub fn open_workspace_db(ws: &Workspace) -> Result<Connection> {
     ws.ensure_coordinator("open workspace database")?;
     let conn = open_db(&ws.db_path)?;
     sync_configured_peers(&conn, ws)?;
+    Ok(conn)
+}
+
+/// Open the database without `open_workspace_db`'s setup writes, so an alert never waits for another writer before it's
+/// sent. Fails if the database doesn't exist.
+pub fn open_existing_workspace_db(ws: &Workspace) -> Result<Connection> {
+    crate::config::ensure_test_workspace_paths_isolated(
+        &ws.repo_root,
+        &ws.state_dir,
+        &ws.work_dir,
+        &ws.db_path,
+    )?;
+    ws.ensure_coordinator("open workspace database")?;
+    ensure_not_worker_for_db_path(&ws.db_path)?;
+    let conn = Connection::open_with_flags(&ws.db_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+    conn.busy_timeout(Duration::from_secs(15))?;
+    let expected_ver = parse_target_schema_version(SCHEMA_VERSION);
+    if let Some(db_ver) = read_schema_version(&conn)? {
+        if db_ver > expected_ver {
+            bail!(
+                "database schema v{db_ver} is newer than this peerswarm binary (v{expected_ver}); upgrade peerswarm (forward-only DB)"
+            );
+        }
+    }
     Ok(conn)
 }
 
@@ -733,12 +1131,186 @@ pub fn sync_configured_peers(conn: &Connection, ws: &Workspace) -> Result<()> {
             )?;
         }
 
-        // Remove stale synthetic "default" account if real named accounts were added later
+        // Migrate and remove stale synthetic "default" account if real named accounts were added later,
+        // preserving quota readings, empirical spend/token history, and observed/paid metadata.
         if !peer.accounts.is_empty() && !peer.accounts.iter().any(|a| a.id == "default") {
-            conn.execute(
-                "DELETE FROM accounts WHERE peer_id = ?1 AND account_id = 'default'",
-                params![id],
-            )?;
+            #[allow(clippy::type_complexity)]
+            let default_row: Option<(
+                i64,
+                Option<f64>,
+                Option<String>,
+                Option<f64>,
+                Option<String>,
+                Option<f64>,
+                Option<f64>,
+                i64,
+                Option<String>,
+                Option<String>,
+                Option<String>,
+                Option<String>,
+                Option<String>,
+            )> = conn
+                .query_row(
+                    "SELECT is_active, five_hour_remaining_pct, five_hour_resets_at,
+                            weekly_remaining_pct, weekly_resets_at, secondary_pool_remaining_pct,
+                            credits_balance, exhausted, exhausted_at, last_checked_at,
+                            last_switched_at, source, raw_note
+                     FROM accounts WHERE peer_id = ?1 AND account_id = 'default'",
+                    params![id],
+                    |r| {
+                        Ok((
+                            r.get(0)?,
+                            r.get(1)?,
+                            r.get(2)?,
+                            r.get(3)?,
+                            r.get(4)?,
+                            r.get(5)?,
+                            r.get(6)?,
+                            r.get(7)?,
+                            r.get(8)?,
+                            r.get(9)?,
+                            r.get(10)?,
+                            r.get(11)?,
+                            r.get(12)?,
+                        ))
+                    },
+                )
+                .optional()?;
+            if let Some((
+                def_active,
+                def_5h,
+                def_5h_reset,
+                def_weekly,
+                def_weekly_reset,
+                def_sec_pool,
+                def_credits,
+                def_exhausted,
+                def_exhausted_at,
+                def_last_checked,
+                def_last_switched,
+                def_source,
+                def_raw_note,
+            )) = default_row
+            {
+                let has_data = def_5h.is_some()
+                    || def_weekly.is_some()
+                    || def_credits.is_some()
+                    || def_last_checked.is_some()
+                    || def_raw_note.is_some();
+                let target_id = def_raw_note
+                    .as_deref()
+                    .and_then(|note| {
+                        peer.accounts
+                            .iter()
+                            .find(|a| crate::usage::account_label_matches_account_id(note, &a.id))
+                            .map(|a| a.id.clone())
+                    })
+                    .unwrap_or_else(|| default_acc_id.clone());
+                let target_empty: bool = conn
+                    .query_row(
+                        "SELECT last_checked_at IS NULL AND weekly_remaining_pct IS NULL AND five_hour_remaining_pct IS NULL
+                         FROM accounts WHERE peer_id = ?1 AND account_id = ?2",
+                        params![id, target_id],
+                        |r| r.get::<_, i64>(0),
+                    )
+                    .optional()?
+                    .unwrap_or(0)
+                    != 0;
+                if has_data && target_empty {
+                    conn.execute(
+                        "UPDATE accounts
+                         SET is_active = CASE WHEN ?3 != 0 THEN 1 ELSE is_active END,
+                             five_hour_remaining_pct = ?4,
+                             five_hour_resets_at = ?5,
+                             weekly_remaining_pct = ?6,
+                             weekly_resets_at = ?7,
+                             secondary_pool_remaining_pct = ?8,
+                             credits_balance = ?9,
+                             exhausted = ?10,
+                             exhausted_at = ?11,
+                             last_checked_at = ?12,
+                             last_switched_at = ?13,
+                             source = ?14,
+                             raw_note = ?15
+                         WHERE peer_id = ?1 AND account_id = ?2",
+                        params![
+                            id,
+                            target_id,
+                            def_active,
+                            def_5h,
+                            def_5h_reset,
+                            def_weekly,
+                            def_weekly_reset,
+                            def_sec_pool,
+                            def_credits,
+                            def_exhausted,
+                            def_exhausted_at,
+                            def_last_checked,
+                            def_last_switched,
+                            def_source,
+                            def_raw_note,
+                        ],
+                    )?;
+                    let _ = conn.execute(
+                        "UPDATE usage_snapshots SET account_id = ?2 WHERE peer_id = ?1 AND account_id = 'default'",
+                        params![id, target_id],
+                    );
+                    let _ = conn.execute(
+                        "UPDATE token_deltas SET account_id = ?2 WHERE peer_id = ?1 AND account_id = 'default'",
+                        params![id, target_id],
+                    );
+                    let _ = conn.execute(
+                        "UPDATE token_cursors SET account_id = ?2 WHERE peer_id = ?1 AND account_id = 'default'",
+                        params![id, target_id],
+                    );
+                    for (old_k, new_k) in [
+                        (format!("paid.{id}.default"), format!("paid.{id}.{target_id}")),
+                        (
+                            format!("usage.paid.v1:{}", serde_json::json!([id, "default"])),
+                            format!("usage.paid.v1:{}", serde_json::json!([id, &target_id])),
+                        ),
+                        (
+                            format!("usage.observed.{id}.default.weekly"),
+                            format!("usage.observed.{id}.{target_id}.weekly"),
+                        ),
+                        (
+                            format!("usage.observed.{id}.default.five_hour"),
+                            format!("usage.observed.{id}.{target_id}.five_hour"),
+                        ),
+                        (
+                            format!("usage.observed.{id}.default.credits"),
+                            format!("usage.observed.{id}.{target_id}.credits"),
+                        ),
+                        (
+                            format!("usage.observed.v1:{}", serde_json::json!([id, "default", "weekly"])),
+                            format!("usage.observed.v1:{}", serde_json::json!([id, &target_id, "weekly"])),
+                        ),
+                        (
+                            format!("usage.observed.v1:{}", serde_json::json!([id, "default", "five_hour"])),
+                            format!("usage.observed.v1:{}", serde_json::json!([id, &target_id, "five_hour"])),
+                        ),
+                        (
+                            format!("usage.observed.v1:{}", serde_json::json!([id, "default", "credits"])),
+                            format!("usage.observed.v1:{}", serde_json::json!([id, &target_id, "credits"])),
+                        ),
+                        (
+                            format!("budget.notice_reset_track.{id}.default"),
+                            format!("budget.notice_reset_track.{id}.{target_id}"),
+                        ),
+                    ] {
+                        if let Some(val) = get_meta(conn, &old_k) {
+                            if get_meta(conn, &new_k).is_none() {
+                                let _ = set_meta(conn, &new_k, &val);
+                            }
+                            let _ = delete_meta(conn, &old_k);
+                        }
+                    }
+                }
+                conn.execute(
+                    "DELETE FROM accounts WHERE peer_id = ?1 AND account_id = 'default'",
+                    params![id],
+                )?;
+            }
         }
 
         // Ensure exactly one configured account is active for this peer
@@ -820,6 +1392,32 @@ pub fn read_swarm_log_tail(ws: &Workspace, max_lines: usize) -> Vec<String> {
     all[start..].iter().map(|s| (*s).to_string()).collect()
 }
 
+/// The `WHERE … ORDER BY …` tail of one `/api/history` page (#543) of `table`: rows whose `status` is one of
+/// `statuses` and whose `(updated_at, id)` is below `before`, newest first by that pair, at most `limit`. `alias` is
+/// the outer query's alias of `table` with its dot (or ""). The page is picked by id first, so SQLite sorts only the
+/// keys, not whole rows (bodies included), and reads whole rows for the page alone. Text compares bytewise in SQLite as
+/// in Rust, so the pages are those the old in-memory filter made.
+pub fn history_page_sql(
+    table: &str,
+    alias: &str,
+    statuses: &[&str],
+    before: Option<(&str, i64)>,
+    limit: usize,
+) -> (String, Vec<rusqlite::types::Value>) {
+    use rusqlite::types::Value;
+    let mut vals: Vec<Value> = statuses.iter().map(|s| Value::Text(s.to_string())).collect();
+    let marks = (1..=statuses.len()).map(|n| format!("?{n}")).collect::<Vec<_>>().join(", ");
+    let mut page = format!("SELECT id FROM {table} WHERE status IN ({marks})");
+    if let Some((at, id)) = before {
+        page.push_str(&format!(" AND (updated_at, id) < (?{}, ?{})", vals.len() + 1, vals.len() + 2));
+        vals.push(Value::Text(at.to_string()));
+        vals.push(Value::Integer(id));
+    }
+    page.push_str(&format!(" ORDER BY updated_at DESC, id DESC LIMIT ?{}", vals.len() + 1));
+    vals.push(Value::Integer(i64::try_from(limit).unwrap_or(i64::MAX)));
+    (format!("WHERE {alias}id IN ({page}) ORDER BY {alias}updated_at DESC, {alias}id DESC"), vals)
+}
+
 pub fn log_event(
     conn: &Connection,
     kind: &str,
@@ -856,4 +1454,738 @@ pub fn recent_events(conn: &Connection, limit: i64) -> Result<Vec<EventRecord>> 
         out.push(r?);
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod forward_only_guard_tests {
+    use super::*;
+    use std::process::Command;
+
+    fn schema_cookie(conn: &Connection) -> i64 {
+        conn.query_row("PRAGMA schema_version", [], |r| r.get(0)).unwrap()
+    }
+
+    fn data_version(conn: &Connection) -> i64 {
+        conn.query_row("PRAGMA data_version", [], |r| r.get(0)).unwrap()
+    }
+
+    fn object_exists(conn: &Connection, kind: &str, name: &str) -> bool {
+        conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = ?1 AND name = ?2)",
+            params![kind, name],
+            |r| r.get(0),
+        )
+        .unwrap()
+    }
+
+    fn column_exists(conn: &Connection, table: &str, col: &str) -> bool {
+        let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})")).unwrap();
+        let cols: Vec<String> = stmt
+            .query_map([], |r| r.get::<_, String>(1))
+            .unwrap()
+            .filter_map(|r| r.ok())
+            .collect();
+        cols.iter().any(|c| c.eq_ignore_ascii_case(col))
+    }
+
+    #[test]
+    fn same_version_open_runs_zero_ddl_and_zero_writes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("same_ver.db");
+        {
+            let conn = open_db(&path).unwrap();
+            assert_eq!(get_meta(&conn, "version").as_deref(), Some(SCHEMA_VERSION));
+            // Drop an index created by run_schema_migrations and attach sentinel triggers
+            // that abort ANY insert/update on schema_meta.
+            conn.execute_batch(
+                "DROP INDEX idx_messages_send_group;
+                 CREATE TRIGGER fail_meta_insert BEFORE INSERT ON schema_meta
+                 BEGIN SELECT RAISE(ABORT, 'unexpected schema_meta insert on same-version open'); END;
+                 CREATE TRIGGER fail_meta_update BEFORE UPDATE ON schema_meta
+                 BEGIN SELECT RAISE(ABORT, 'unexpected schema_meta update on same-version open'); END;",
+            )
+            .unwrap();
+        }
+
+        let observer = Connection::open(&path).unwrap();
+        let schema_before = schema_cookie(&observer);
+        let data_before = data_version(&observer);
+
+        // Hold an active BEGIN IMMEDIATE write lock on another connection to prove
+        // same-version open_db never even attempts a write lock or DDL.
+        let mut lock_holder = Connection::open(&path).unwrap();
+        let tx = lock_holder
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .unwrap();
+
+        let reopened = open_db(&path).unwrap();
+        assert_eq!(get_meta(&reopened, "version").as_deref(), Some(SCHEMA_VERSION));
+        drop(reopened);
+        drop(tx);
+        drop(lock_holder);
+
+        assert_eq!(
+            schema_cookie(&observer),
+            schema_before,
+            "same-version open_db must not bump PRAGMA schema_version"
+        );
+        assert_eq!(
+            data_version(&observer),
+            data_before,
+            "same-version open_db must not commit any write transaction"
+        );
+        assert!(
+            !object_exists(&observer, "index", "idx_messages_send_group"),
+            "same-version open_db must not execute DDL"
+        );
+    }
+
+    #[test]
+    fn same_version_delete_mode_open_stays_write_free_and_keeps_delete_mode() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("same_ver_delete.db");
+        {
+            let conn = open_db(&path).unwrap();
+            let mode: String = conn
+                .query_row("PRAGMA journal_mode = DELETE;", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(mode.to_ascii_lowercase(), "delete");
+            conn.execute_batch(
+                "DROP INDEX idx_messages_send_group;
+                 CREATE TRIGGER fail_meta_insert BEFORE INSERT ON schema_meta
+                 BEGIN SELECT RAISE(ABORT, 'unexpected schema_meta insert on DELETE-mode open'); END;
+                 CREATE TRIGGER fail_meta_update BEFORE UPDATE ON schema_meta
+                 BEGIN SELECT RAISE(ABORT, 'unexpected schema_meta update on DELETE-mode open'); END;",
+            )
+            .unwrap();
+        }
+
+        let observer = Connection::open(&path).unwrap();
+        let schema_before = schema_cookie(&observer);
+        let data_before = data_version(&observer);
+
+        // Hold an active BEGIN IMMEDIATE (RESERVED) lock in DELETE journal mode.
+        // Converting DELETE -> WAL or writing would require an EXCLUSIVE lock and fail.
+        let mut lock_holder = Connection::open(&path).unwrap();
+        let tx = lock_holder
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .unwrap();
+
+        let reopened = open_db(&path).unwrap();
+        assert_eq!(get_meta(&reopened, "version").as_deref(), Some(SCHEMA_VERSION));
+        let reopened_mode: String = reopened
+            .query_row("PRAGMA journal_mode", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(
+            reopened_mode.to_ascii_lowercase(),
+            "delete",
+            "same-version open_db must not convert DELETE journal mode to WAL"
+        );
+        let fk_on: i64 = reopened
+            .query_row("PRAGMA foreign_keys", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(fk_on, 1, "connection-local pragmas must still be applied");
+        drop(reopened);
+        drop(tx);
+        drop(lock_holder);
+
+        let mode_after: String = observer
+            .query_row("PRAGMA journal_mode", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(mode_after.to_ascii_lowercase(), "delete");
+        assert_eq!(schema_cookie(&observer), schema_before);
+        assert_eq!(data_version(&observer), data_before);
+        assert!(!object_exists(&observer, "index", "idx_messages_send_group"));
+    }
+
+    #[test]
+    fn upgrading_triggerless_v23_fixture_to_v24_installs_triggers_atomically() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("triggerless_v23.db");
+        {
+            let conn = open_db_for_version(&path, "23").unwrap();
+            conn.execute(
+                "INSERT INTO items (title, created_at, updated_at) VALUES ('live-v23-row', '2026-12-02T00:00:00Z', '2026-12-02T00:00:00Z')",
+                [],
+            )
+            .unwrap();
+            // Reproduce a pre-guard complete v23 DB without either downgrade trigger.
+            conn.execute_batch(
+                "DROP TRIGGER trg_schema_meta_no_downgrade_insert;
+                 DROP TRIGGER trg_schema_meta_no_downgrade_update;",
+            )
+            .unwrap();
+        }
+
+        // Staying on v23 runs zero DDL/writes (triggers stay absent until the first version bump).
+        {
+            let conn = open_db_for_version(&path, "23").unwrap();
+            assert_eq!(get_meta(&conn, "version").as_deref(), Some("23"));
+            assert!(!object_exists(&conn, "trigger", "trg_schema_meta_no_downgrade_insert"));
+            assert!(!object_exists(&conn, "trigger", "trg_schema_meta_no_downgrade_update"));
+            // Inject a failure on the v24 version write to prove upgrade atomicity.
+            conn.execute_batch(
+                "CREATE TRIGGER fail_v24_bump BEFORE INSERT ON schema_meta
+                 WHEN NEW.key = 'version' AND NEW.value = '24'
+                 BEGIN SELECT RAISE(ABORT, 'injected v24 failure'); END;",
+            )
+            .unwrap();
+        }
+
+        assert!(open_db_for_version(&path, "24").is_err());
+        {
+            let raw = Connection::open(&path).unwrap();
+            assert_eq!(get_meta(&raw, "version").as_deref(), Some("23"));
+            assert!(!object_exists(&raw, "trigger", "trg_schema_meta_no_downgrade_insert"));
+            assert!(!object_exists(&raw, "trigger", "trg_schema_meta_no_downgrade_update"));
+            raw.execute_batch("DROP TRIGGER fail_v24_bump;").unwrap();
+        }
+
+        // First version bump (v23 -> v24) installs both triggers atomically and preserves data.
+        let upgraded = open_db_for_version(&path, "24").unwrap();
+        assert_eq!(get_meta(&upgraded, "version").as_deref(), Some("24"));
+        assert!(object_exists(&upgraded, "trigger", "trg_schema_meta_no_downgrade_insert"));
+        assert!(object_exists(&upgraded, "trigger", "trg_schema_meta_no_downgrade_update"));
+        let title: String = upgraded
+            .query_row("SELECT title FROM items LIMIT 1", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(title, "live-v23-row");
+
+        // Simulated pre-guard v23 version write is now refused by the installed trigger.
+        let err = upgraded
+            .execute(
+                "INSERT OR REPLACE INTO schema_meta(key, value) VALUES ('version', '23')",
+                [],
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("schema downgrade refused"),
+            "expected downgrade refusal after v23->v24 trigger install, got: {err}"
+        );
+        assert_eq!(get_meta(&upgraded, "version").as_deref(), Some("24"));
+    }
+
+    #[test]
+    fn same_version_partial_db_missing_column_or_table_refuses_to_skip() {
+        // Subcase A: v23 DB missing an expected ensured column -> refused, never silently skipped.
+        let tmp = tempfile::tempdir().unwrap();
+        let col_db = tmp.path().join("partial_col.db");
+        {
+            let conn = open_db(&col_db).unwrap();
+            conn.execute(
+                "INSERT INTO items (title, created_at, updated_at) VALUES ('made-up-item', '2026-12-02T00:00:00Z', '2026-12-02T00:00:00Z')",
+                [],
+            )
+            .unwrap();
+            conn.execute_batch("ALTER TABLE reviews DROP COLUMN ocr_tokens;").unwrap();
+        }
+        let err = open_db(&col_db).unwrap_err().to_string();
+        assert!(
+            err.contains("missing expected column 'reviews.ocr_tokens'"),
+            "unexpected error for partial v23 missing column: {err}"
+        );
+
+        // Subcase B: v23 DB missing an expected table -> refused, never silently skipped.
+        for tbl in [
+            "budget_notice_state",
+            "llm_utility_usage",
+            "openrouter_hourly_snapshots",
+        ] {
+            let tbl_db = tmp.path().join(format!("partial_tbl_{tbl}.db"));
+            {
+                let conn = open_db(&tbl_db).unwrap();
+                conn.execute_batch(&format!("DROP TABLE {tbl};")).unwrap();
+            }
+            let err = open_db(&tbl_db).unwrap_err().to_string();
+            assert!(
+                err.contains(&format!("missing expected table '{tbl}'")),
+                "unexpected error for partial v23 missing table {tbl}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn lower_version_open_runs_migration_atomically() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("v22.db");
+        {
+            let conn = open_db(&path).unwrap();
+            conn.execute(
+                "INSERT INTO items (title, created_at, updated_at) VALUES ('preserve-me', '2026-12-02T00:00:00Z', '2026-12-02T00:00:00Z')",
+                [],
+            )
+            .unwrap();
+            // Simulate a pre-guard v22 DB missing a table, a column, and the guard triggers.
+            conn.execute_batch(
+                "DROP TRIGGER trg_schema_meta_no_downgrade_insert;
+                 DROP TRIGGER trg_schema_meta_no_downgrade_update;
+                 DROP TABLE budget_notice_state;
+                 ALTER TABLE reviews DROP COLUMN ocr_tokens;
+                 UPDATE schema_meta SET value = '22' WHERE key = 'version';",
+            )
+            .unwrap();
+            // Inject a failure on the version bump to verify rollback atomicity.
+            conn.execute_batch(
+                &format!("CREATE TRIGGER fail_version_bump BEFORE INSERT ON schema_meta
+                 WHEN NEW.key = 'version' AND NEW.value = '{SCHEMA_VERSION}'
+                 BEGIN SELECT RAISE(ABORT, 'injected migration failure'); END;"),
+            )
+            .unwrap();
+        }
+
+        // Injected failure must roll back the entire migration atomically.
+        assert!(open_db(&path).is_err());
+        {
+            let raw = Connection::open(&path).unwrap();
+            assert_eq!(get_meta(&raw, "version").as_deref(), Some("22"));
+            assert!(!object_exists(&raw, "table", "budget_notice_state"));
+            assert!(!column_exists(&raw, "reviews", "ocr_tokens"));
+            assert!(!object_exists(&raw, "trigger", "trg_schema_meta_no_downgrade_insert"));
+            raw.execute_batch("DROP TRIGGER fail_version_bump;").unwrap();
+        }
+
+        // Now open_db migrates cleanly v22 -> this version.
+        let conn = open_db(&path).unwrap();
+        assert_eq!(get_meta(&conn, "version").as_deref(), Some(SCHEMA_VERSION));
+        assert!(object_exists(&conn, "table", "budget_notice_state"));
+        assert!(column_exists(&conn, "reviews", "ocr_tokens"));
+        assert!(object_exists(&conn, "trigger", "trg_schema_meta_no_downgrade_insert"));
+        assert!(object_exists(&conn, "trigger", "trg_schema_meta_no_downgrade_update"));
+        let title: String = conn
+            .query_row("SELECT title FROM items LIMIT 1", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(title, "preserve-me");
+    }
+
+    #[test]
+    fn higher_version_open_fails_closed_without_mutation() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("future_v99.db");
+        {
+            let conn = open_db(&path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE future_sentinel (val TEXT NOT NULL);
+                 INSERT INTO future_sentinel(val) VALUES ('keep-future-row');
+                 UPDATE schema_meta SET value = '99' WHERE key = 'version';",
+            )
+            .unwrap();
+        }
+
+        let observer = Connection::open(&path).unwrap();
+        let schema_before = schema_cookie(&observer);
+        let data_before = data_version(&observer);
+
+        let err = open_db(&path).unwrap_err().to_string();
+        assert!(
+            err.contains(&format!("database schema v99 is newer than this peerswarm binary (v{SCHEMA_VERSION})"))
+                && err.contains("forward-only DB"),
+            "unexpected higher-version error: {err}"
+        );
+
+        assert_eq!(get_meta(&observer, "version").as_deref(), Some("99"));
+        let val: String = observer
+            .query_row("SELECT val FROM future_sentinel LIMIT 1", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(val, "keep-future-row");
+        assert_eq!(schema_cookie(&observer), schema_before);
+        assert_eq!(data_version(&observer), data_before);
+    }
+
+    #[test]
+    fn non_downgrade_triggers_block_old_binary_writes_and_allow_sqlite3_readonly() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("trigger_guard.db");
+        let conn = open_db(&path).unwrap();
+        // A version newer than this binary's, so the bump below is always a forward one.
+        let next = (parse_target_schema_version(SCHEMA_VERSION) + 1).to_string();
+
+        // Forward upgrade to SCHEMA_VERSION + 1 succeeds.
+        conn.execute(
+            "UPDATE schema_meta SET value = ?1 WHERE key = 'version'",
+            params![next],
+        )
+        .unwrap();
+        assert_eq!(get_meta(&conn, "version").as_deref(), Some(next.as_str()));
+
+        // Exact legacy v23 statement (INSERT OR REPLACE) must fail with SQLITE_ABORT.
+        let err_insert = conn
+            .execute(
+                "INSERT OR REPLACE INTO schema_meta(key, value) VALUES ('version', '23')",
+                [],
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err_insert.contains("schema downgrade refused"),
+            "expected downgrade refusal on INSERT OR REPLACE, got: {err_insert}"
+        );
+        assert_eq!(get_meta(&conn, "version").as_deref(), Some(next.as_str()));
+
+        // Direct UPDATE downgrade must also fail with SQLITE_ABORT.
+        let err_update = conn
+            .execute(
+                "UPDATE schema_meta SET value = '23' WHERE key = 'version'",
+                [],
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err_update.contains("schema downgrade refused"),
+            "expected downgrade refusal on UPDATE, got: {err_update}"
+        );
+        assert_eq!(get_meta(&conn, "version").as_deref(), Some(next.as_str()));
+
+        // Non-version keys in schema_meta remain freely writable.
+        set_meta(&conn, "other_counter", "10").unwrap();
+        set_meta(&conn, "other_counter", "2").unwrap();
+        assert_eq!(get_meta(&conn, "other_counter").as_deref(), Some("2"));
+        drop(conn);
+
+        // Bundled SQLite read-only inspection must always work (no external sqlite3 CLI dependency).
+        let ro = Connection::open_with_flags(&path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .expect("SQLITE_OPEN_READ_ONLY connection must succeed");
+        let check: String = ro
+            .query_row("PRAGMA quick_check", [], |r| r.get(0))
+            .expect("PRAGMA quick_check on read-only connection");
+        assert_eq!(check, "ok");
+        assert_eq!(get_meta(&ro, "version").as_deref(), Some(next.as_str()));
+        drop(ro);
+
+        // Opportunistic external CLI smoke check when `sqlite3` happens to be installed.
+        if Command::new("sqlite3")
+            .arg("--version")
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false)
+        {
+            let out = Command::new("sqlite3")
+                .arg("-readonly")
+                .arg(&path)
+                .arg("PRAGMA quick_check; SELECT value FROM schema_meta WHERE key='version';")
+                .output()
+                .expect("sqlite3 CLI invocation");
+            assert!(
+                out.status.success(),
+                "sqlite3 -readonly failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            let lines: Vec<&str> = stdout.lines().collect();
+            assert_eq!(lines, vec!["ok", next.as_str()]);
+        }
+    }
+
+    #[test]
+    fn corrupt_schema_version_fails_closed() {
+        for bad in ["abc", "", "-1", "23.5", "23 "] {
+            let tmp = tempfile::tempdir().unwrap();
+            let path = tmp.path().join("corrupt.db");
+            {
+                let raw = Connection::open(&path).unwrap();
+                raw.execute_batch(
+                    "CREATE TABLE schema_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);",
+                )
+                .unwrap();
+                raw.execute(
+                    "INSERT INTO schema_meta(key, value) VALUES ('version', ?1)",
+                    params![bad],
+                )
+                .unwrap();
+            }
+            let err = open_db(&path).unwrap_err().to_string();
+            assert!(
+                err.contains("corrupt database schema version"),
+                "expected corrupt version error for {bad:?}, got: {err}"
+            );
+        }
+
+        // BLOB value in schema_meta.version must also fail closed.
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("corrupt_blob.db");
+        {
+            let raw = Connection::open(&path).unwrap();
+            raw.execute_batch(
+                "CREATE TABLE schema_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+                 INSERT INTO schema_meta(key, value) VALUES ('version', X'deadbeef');",
+            )
+            .unwrap();
+        }
+        let err = open_db(&path).unwrap_err().to_string();
+        assert!(
+            err.contains("corrupt database schema version"),
+            "expected corrupt version error for BLOB, got: {err}"
+        );
+    }
+}
+
+#[cfg(test)]
+mod exact_review_scope_migration_tests {
+    use super::*;
+
+    // An isolated synthetic v24 fixture; remove only v25's review column and version.
+    // No production DB copy or live schema access. The already guarded v24 case follows the normal migration; the triggerless
+    // fixture also checks migration installs the central guard atomically.
+    fn fake_v24(conn: &Connection, guarded: bool) {
+        conn.execute_batch(
+            "DROP TRIGGER trg_schema_meta_no_downgrade_insert;
+             DROP TRIGGER trg_schema_meta_no_downgrade_update;
+             ALTER TABLE reviews DROP COLUMN base_sha;
+             UPDATE schema_meta SET value='24' WHERE key='version';",
+        ).unwrap();
+        if guarded {
+            conn.execute_batch(VERSION_GUARD_TRIGGERS_SQL).unwrap();
+        }
+    }
+
+    #[test]
+    fn exact_review_scope_v25_waits_for_writer_before_schema_migration() {
+        use std::sync::mpsc;
+        use std::thread;
+
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("test.db");
+        let conn = open_db(&path).unwrap();
+        fake_v24(&conn, true);
+        let writer = rusqlite::Transaction::new_unchecked(
+            &conn, TransactionBehavior::Immediate,
+        ).unwrap();
+        writer.execute(
+            "INSERT OR REPLACE INTO schema_meta(key,value) VALUES ('test_writer','24')",
+            [],
+        ).unwrap();
+
+        let (started_tx, started_rx) = mpsc::channel();
+        let (result_tx, result_rx) = mpsc::channel();
+        let worker = thread::spawn(move || {
+            started_tx.send(()).unwrap();
+            result_tx.send(open_db(&path).map(|_| ())).unwrap();
+        });
+        started_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        let early_result = result_rx.recv_timeout(Duration::from_millis(250));
+        writer.commit().unwrap();
+        assert!(matches!(early_result, Err(mpsc::RecvTimeoutError::Timeout)),
+            "central migration should wait for the active writer: {early_result:?}");
+        result_rx.recv_timeout(Duration::from_secs(5)).unwrap().unwrap();
+        worker.join().unwrap();
+        assert_eq!(get_meta(&conn, "version").as_deref(), Some(SCHEMA_VERSION));
+        assert_eq!(get_meta(&conn, "test_writer").as_deref(), Some("24"));
+        assert!(conn.prepare("SELECT base_sha FROM reviews").is_ok());
+    }
+
+    #[test]
+    fn exact_review_scope_v25_migrates_atomically_and_preserves_old_rows() {
+        for guarded in [false, true] {
+            let temp = tempfile::tempdir().unwrap();
+            let path = temp.path().join("test.db");
+            let conn = open_db(&path).unwrap();
+            fake_v24(&conn, guarded);
+            conn.execute_batch(&format!(
+                "INSERT INTO reviews (author_peer, reviewer_peer, head_sha, created_at, updated_at)
+                   VALUES ('agy', 'codex', 'legacy-head', 't', 't');
+                 CREATE TRIGGER reject_test_migration BEFORE INSERT ON schema_meta
+                   WHEN NEW.key='version' AND NEW.value='{SCHEMA_VERSION}'
+                   BEGIN SELECT RAISE(ABORT, 'injected migration failure'); END;",
+            )).unwrap();
+            drop(conn);
+            assert!(open_db(&path).is_err());
+            let conn = Connection::open(&path).unwrap();
+            assert_eq!(get_meta(&conn, "version").as_deref(), Some("24"));
+            assert!(conn.prepare("SELECT base_sha FROM reviews").is_err());
+            conn.execute_batch("DROP TRIGGER reject_test_migration;").unwrap();
+            drop(conn);
+
+            let conn = open_db(&path).unwrap();
+            assert_eq!(get_meta(&conn, "version").as_deref(), Some(SCHEMA_VERSION));
+            let row = crate::review::get_review(&conn, 1).unwrap();
+            assert!(row.base_sha.is_none());
+            assert_eq!(row.head_sha.as_deref(), Some("legacy-head"));
+            drop(conn);
+            assert!(crate::review::get_review(&open_db(&path).unwrap(), 1).unwrap().base_sha.is_none());
+        }
+    }
+
+    #[test]
+    fn exact_review_scope_v25_rejects_missing_base_column() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("test.db");
+        let conn = open_db(&path).unwrap();
+        conn.execute_batch("ALTER TABLE reviews DROP COLUMN base_sha;").unwrap();
+        drop(conn);
+        assert!(open_db(&path).unwrap_err().to_string().contains("missing expected column 'reviews.base_sha'"));
+    }
+}
+
+#[cfg(test)]
+mod token_rollup_migration_tests {
+    //! #531 (v26): the rollup table, its triggers and four read indexes arrive in one migration transaction, filled
+    //! once from the existing `token_deltas` rows. Window sums against raw rows are tested in `usage::token_rollup_tests`.
+    use super::*;
+
+    const V26_OBJECTS: [(&str, &str); 8] = [
+        ("table", "token_rollup_hourly"),
+        ("trigger", "trg_token_rollup_insert"),
+        ("trigger", "trg_token_rollup_delete"),
+        ("trigger", "trg_token_rollup_update"),
+        ("index", "idx_jobs_started"),
+        ("index", "idx_subagents_seen"),
+        ("index", "idx_subagents_running"),
+        ("index", "idx_messages_from_to"),
+    ];
+
+    fn object_exists(conn: &Connection, kind: &str, name: &str) -> bool {
+        conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = ?1 AND name = ?2)",
+            params![kind, name],
+            |r| r.get(0),
+        )
+        .unwrap()
+    }
+
+    fn insert_rows(conn: &Connection, n: i64, offset: i64) {
+        for i in offset..offset + n {
+            conn.execute(
+                "INSERT INTO token_deltas (peer_id, account_id, model, is_subagent, input_tokens, cache_read_tokens,
+                                           cache_write_tokens, output_tokens, created_at)
+                 VALUES (?1, 'acc', ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                params![
+                    ["claude", "codex", "agy"][(i % 3) as usize],
+                    ["opus", ""][(i % 2) as usize],
+                    i % 4 / 3,
+                    i * 11,
+                    i * 101,
+                    i % 13,
+                    i * 3,
+                    format!("2026-12-{:02}T{:02}:{:02}:{:02}.{:03}Z", 1 + i % 9, i % 24, i % 60, (i * 7) % 60, i % 1000),
+                ],
+            )
+            .unwrap();
+        }
+    }
+
+    fn rollup_matches_raw(conn: &Connection) -> bool {
+        let diff: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM (
+                     SELECT * FROM (SELECT peer_id, account_id, substr(created_at, 1, 13), model, is_subagent,
+                                           SUM(input_tokens), SUM(cache_read_tokens), SUM(cache_write_tokens),
+                                           SUM(output_tokens), COUNT(*)
+                                    FROM token_deltas GROUP BY 1, 2, 3, 4, 5)
+                     EXCEPT SELECT * FROM token_rollup_hourly
+                     UNION ALL
+                     SELECT * FROM (SELECT * FROM token_rollup_hourly
+                                    EXCEPT SELECT peer_id, account_id, substr(created_at, 1, 13), model, is_subagent,
+                                                  SUM(input_tokens), SUM(cache_read_tokens), SUM(cache_write_tokens),
+                                                  SUM(output_tokens), COUNT(*)
+                                           FROM token_deltas GROUP BY 1, 2, 3, 4, 5))",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        diff == 0
+    }
+
+    /// Turn a fresh database back into v25: no rollup, no rollup triggers, no v26 indexes. With `keep_rollup`, the
+    /// rollup table and its triggers stay (a later migration must not fill it a second time).
+    fn fake_v25(conn: &Connection, keep_rollup: bool) {
+        conn.execute_batch(
+            "DROP TRIGGER trg_schema_meta_no_downgrade_insert;
+             DROP TRIGGER trg_schema_meta_no_downgrade_update;
+             DROP INDEX idx_jobs_started;
+             DROP INDEX idx_subagents_seen;
+             DROP INDEX idx_subagents_running;
+             DROP INDEX idx_messages_from_to;
+             UPDATE schema_meta SET value = '25' WHERE key = 'version';",
+        )
+        .unwrap();
+        if !keep_rollup {
+            conn.execute_batch(
+                "DROP TRIGGER trg_token_rollup_insert;
+                 DROP TRIGGER trg_token_rollup_delete;
+                 DROP TRIGGER trg_token_rollup_update;
+                 DROP TABLE token_rollup_hourly;",
+            )
+            .unwrap();
+        }
+        conn.execute_batch(VERSION_GUARD_TRIGGERS_SQL).unwrap();
+    }
+
+    #[test]
+    fn v26_migration_fills_the_rollup_from_existing_rows_and_adds_the_indexes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("v25.db");
+        let conn = open_db(&path).unwrap();
+        insert_rows(&conn, 400, 0);
+        fake_v25(&conn, false);
+        // v25 writers keep adding rows with no trigger.
+        insert_rows(&conn, 300, 400);
+        for (kind, name) in V26_OBJECTS {
+            assert!(!object_exists(&conn, kind, name), "{kind} {name} should be gone in the v25 fixture");
+        }
+        drop(conn);
+
+        let conn = open_db(&path).unwrap();
+        assert_eq!(get_meta(&conn, "version").as_deref(), Some(SCHEMA_VERSION));
+        for (kind, name) in V26_OBJECTS {
+            assert!(object_exists(&conn, kind, name), "{kind} {name} missing after the v26 migration");
+        }
+        let rolled: i64 = conn.query_row("SELECT SUM(row_count) FROM token_rollup_hourly", [], |r| r.get(0)).unwrap();
+        assert_eq!(rolled, 700);
+        assert!(rollup_matches_raw(&conn));
+        insert_rows(&conn, 50, 700);
+        assert!(rollup_matches_raw(&conn));
+    }
+
+    #[test]
+    fn a_later_migration_does_not_fill_an_existing_rollup_twice() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("again.db");
+        let conn = open_db(&path).unwrap();
+        insert_rows(&conn, 200, 0);
+        fake_v25(&conn, true);
+        drop(conn);
+        let conn = open_db(&path).unwrap();
+        assert_eq!(get_meta(&conn, "version").as_deref(), Some(SCHEMA_VERSION));
+        let rolled: i64 = conn.query_row("SELECT SUM(row_count) FROM token_rollup_hourly", [], |r| r.get(0)).unwrap();
+        assert_eq!(rolled, 200);
+        assert!(rollup_matches_raw(&conn));
+    }
+
+    #[test]
+    fn a_failed_v26_migration_leaves_no_rollup_behind() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("fail.db");
+        let conn = open_db(&path).unwrap();
+        insert_rows(&conn, 100, 0);
+        fake_v25(&conn, false);
+        conn.execute_batch(&format!(
+            "CREATE TRIGGER reject_test_migration BEFORE INSERT ON schema_meta
+               WHEN NEW.key = 'version' AND NEW.value = '{SCHEMA_VERSION}'
+               BEGIN SELECT RAISE(ABORT, 'injected migration failure'); END;"
+        ))
+        .unwrap();
+        drop(conn);
+        assert!(open_db(&path).is_err());
+        let conn = Connection::open(&path).unwrap();
+        assert_eq!(get_meta(&conn, "version").as_deref(), Some("25"));
+        for (kind, name) in V26_OBJECTS {
+            assert!(!object_exists(&conn, kind, name), "{kind} {name} survived a rolled-back migration");
+        }
+        conn.execute_batch("DROP TRIGGER reject_test_migration;").unwrap();
+        drop(conn);
+        let conn = open_db(&path).unwrap();
+        assert_eq!(get_meta(&conn, "version").as_deref(), Some(SCHEMA_VERSION));
+        assert!(rollup_matches_raw(&conn));
+    }
+
+    #[test]
+    fn same_version_open_refuses_a_missing_rollup_trigger() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("notrigger.db");
+        let conn = open_db(&path).unwrap();
+        conn.execute_batch("DROP TRIGGER trg_token_rollup_update;").unwrap();
+        drop(conn);
+        let err = open_db(&path).unwrap_err().to_string();
+        assert!(err.contains("missing expected trigger 'trg_token_rollup_update'"), "{err}");
+    }
 }

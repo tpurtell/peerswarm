@@ -1,0 +1,134 @@
+// Item #247 (TJ #9057): in a chat thread, what PeerSwarm sent in the operator's name (job alerts, relayed decisions,
+// burst and scheduling notes) looks different from what the operator typed. The page's own renderChat is run here on
+// messages shaped as GET /api/operator/chat returns them.
+//   node tests/dashboard_chat_system.mjs
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import vm from 'node:vm';
+
+const page = readFileSync(new URL('../src/dashboard.html', import.meta.url), 'utf8');
+const cut = (start, end) => {
+  const a = page.indexOf(start), b = page.indexOf(end, a + start.length);
+  assert.ok(a >= 0 && b > a, `page part not found: ${start}`);
+  return page.slice(a, b);
+};
+
+// One thread with codex, as the server sends it. `system` is present (true) only on messages from "operator" that
+// the operator did not type; the server leaves it out otherwise.
+const at = (n) => `2026-12-03T10:${String(n).padStart(2, '0')}:00Z`;
+const base = { priority: 'high', subject: '', delivered_at: at(59), read_at: null, item_id: null, ask_id: null, artifact_path: null, reply_to: null };
+const MESSAGES = [
+  { ...base, id: 9041, from: 'operator', to: 'codex', kind: 'chat', body: 'Is the fidelity gate rerun queued?', created_at: at(1) },
+  { ...base, id: 9044, from: 'codex', to: 'operator', kind: 'chat', body: 'Yes, **queued** behind the build lock.', created_at: at(2) },
+  { ...base, id: 9047, from: 'operator', to: 'codex', kind: 'alert', system: true, subject: "Durable job #4299 'ergo178-fidelity-consumer-gate' FAILED (exit=101)",
+    body: "Durable job #4299 'ergo178-fidelity-consumer-gate' FAILED (exit=101)\n\nLog: `data/2026/12/03/job-ergo178.log`", created_at: at(3) },
+  { ...base, id: 9050, from: 'operator', to: 'codex', kind: 'decision', system: true, subject: 'Operator decision (#93): #213 chat artifacts', body: 'Operator decision (#93): #213 chat artifacts\n\nShip on tests.', created_at: at(4) },
+  { ...base, id: 9052, from: 'operator', to: 'codex', kind: 'assign', system: true, subject: 'Burst mode for codex: raise concurrency', body: 'Burst mode for codex: raise concurrency (12 ready candidates).', created_at: at(5) },
+  { ...base, id: 9054, from: 'operator', to: 'all', kind: 'status', system: true, body: 'Policy & tooling live: self-serve GPU locks.', created_at: at(6) },
+  { ...base, id: 9055, from: 'operator', to: 'codex', kind: 'chat', system: true, body: 'Scheduled check-in: anything blocked?', created_at: at(7) },
+  { ...base, id: 9056, from: 'operator', to: 'all', kind: 'chat', body: 'Everyone: hold merges for ten minutes.', created_at: at(8) },
+  { ...base, id: 9057, from: 'operator', to: 'codex', kind: 'chat', body: 'Thanks. <b>Go ahead</b>.', created_at: at(9) },
+];
+
+function draw(messages) {
+  const HTML_CACHE = {};
+  const ctx = {
+    SNAP: { peers: [{ id: 'codex', role: 'peer', status: 'busy' }], operator_chat: { threads: { codex: { last_message_id: messages.at(-1).id, unread: 0, awaiting_reply: false } } } },
+    CHAT_PEER: 'codex', CHAT: { codex: { _last: messages.at(-1).id } }, DRAFTS: {}, HTML_CACHE, C1: {},
+    $: (id) => (id === 'chatBody' ? { scrollTop: 0 } : id === 'chatBar' ? {} : null),
+    put: (id, html) => { HTML_CACHE[id] = html; return true; }, putKeep: (id, html) => { HTML_CACHE[id] = html; return true; },
+    pvar: (id) => `var(--p-${id})`, esc: (s) => String(s ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;'),
+    cap: () => true, loadChat() {}, chatNewId: () => null, chatThread: () => ({ messages, asks: [], summary: null, partial: false }),
+    ms2: (s) => Date.parse(s), fmtDay: () => 'Thu, Dec 3', clock: (s) => s.slice(11, 16),
+    chatBodyRenderer: () => (body, typed) => (typed ? `<div class="bub-t">${ctx.esc(body)}</div>` : `<div class="doc msg bub-md">${ctx.esc(body)}</div>`),   // the two shapes msgBody makes: typed text, or Markdown
+    ctxBody: (_m, b) => b, attBody: (m) => m.body, attStrip: () => '', ctxRow: () => '', chip: () => '', fmtRefs: (s) => ctx.esc(s), askAnswer: () => '', mdLine: (s) => s, aiTag: () => '',
+    artAttached: () => '', peerOf: () => ({ id: 'codex', status: 'busy' }), streamState: () => ({ follow: true }), chatKey: () => 'chat:codex', chatHold: () => [], chatPin: () => ({ follow: true }),
+    chatRestore: () => true, setScroll() {}, typingIn: () => true, isUnlocked: () => true, renderTray() {}, Array, Date, String,
+  };
+  vm.runInNewContext(cut('function renderChat(toEnd) {', '// ---------- Context:') + '\nrenderChat("open");', ctx);
+  const out = new Map();
+  for (const m of HTML_CACHE.chatInner.matchAll(/<div class="(bub [^"]*)" data-mid="(\d+)"[^>]*>([\s\S]*?)<div class="bub-m">([^<]*)<\/div><\/div>/g)) out.set(Number(m[2]), { cls: m[1], inner: m[3], foot: m[4] });
+  return out;
+}
+const tagOf = (b) => { const m = /<div class="bub-w">([\s\S]*?)<\/div>/.exec(b.inner); return m ? m[1].replace(/<svg[\s\S]*?<\/svg>/, '').trim() : null; };
+
+// ---- 1. Each kind of message ----
+{
+  const b = draw(MESSAGES);
+  assert.equal(b.size, MESSAGES.length, 'every message is drawn');
+
+  // what the operator typed: the blue bubble, exactly as before
+  for (const id of [9041, 9057]) {
+    assert.equal(b.get(id).cls, 'bub me', `#${id} is the operator's own`);
+    assert.equal(tagOf(b.get(id)), null, 'no tag');
+    assert.ok(b.get(id).inner.includes('<div class="bub-t">'), 'drawn as typed text');
+  }
+  assert.ok(b.get(9057).inner.includes('&lt;b&gt;Go ahead&lt;/b&gt;'), 'typed text is still escaped');
+  assert.equal(b.get(9056).cls, 'bub me'); assert.equal(tagOf(b.get(9056)), 'to everyone', 'a broadcast the operator typed keeps its note');
+
+  // a coordinator's reply: unchanged
+  assert.equal(b.get(9044).cls, 'bub them'); assert.equal(tagOf(b.get(9044)), 'codex');
+  assert.ok(b.get(9044).inner.includes('doc msg bub-md'));
+
+  // sent by PeerSwarm in the operator's name: on the same side, marked, tagged with what it is
+  const want = { 9047: 'System · alert', 9050: 'System · decision', 9052: 'System · assign', 9054: 'System · status · to everyone', 9055: 'System' };
+  for (const [id, tag] of Object.entries(want)) {
+    const x = b.get(Number(id));
+    assert.equal(x.cls, 'bub me sys', `#${id} is a system message`);
+    assert.equal(tagOf(x), tag, `#${id} says what it is`);
+    assert.ok(x.inner.includes('<svg class="ic" aria-hidden="true"><use href="#i-gear"/></svg>'), 'with the small icon');
+    assert.ok(x.inner.includes('doc msg bub-md') && !x.inner.includes('bub-t'), 'its text is Markdown the machine wrote, not typed text');
+    assert.match(x.foot, /^10:\d\d · delivered$/, 'time and delivery state as on any message');
+  }
+  assert.ok(b.get(9047).inner.includes('<div style="font-weight:700">') === false, 'a subject the body already starts with is not repeated');
+
+  // scrolling by: the blue bubbles are exactly the ones the operator typed
+  const blue = [...b].filter(([, x]) => x.cls === 'bub me').map(([id]) => id);
+  assert.deepEqual(blue, MESSAGES.filter(m => m.from === 'operator' && !m.system).map(m => m.id));
+}
+
+// ---- 2. Only the server's flag decides, and only for the operator's side ----
+{
+  const odd = draw([
+    { ...base, id: 1, from: 'operator', to: 'codex', kind: 'alert', body: 'an older server sends no flag', created_at: at(1) },
+    { ...base, id: 2, from: 'operator', to: 'codex', kind: 'chat', system: false, body: 'typed', created_at: at(2) },
+    { ...base, id: 3, from: 'operator', to: 'codex', kind: 'chat', system: 'true', body: 'not the boolean', created_at: at(3) },
+    { ...base, id: 4, from: 'codex', to: 'operator', kind: 'alert', system: true, body: 'a coordinator is never a system message', created_at: at(4) },
+    { ...base, id: 5, from: 'operator', to: 'codex', kind: '<img src=x>', system: true, body: 'kind is escaped', created_at: at(5) },
+  ]);
+  assert.deepEqual([1, 2, 3, 4].map(id => odd.get(id).cls), ['bub me', 'bub me', 'bub me', 'bub them']);
+  assert.equal(tagOf(odd.get(4)), 'codex · alert');
+  assert.ok(odd.get(5).inner.includes('System · &lt;img src=x&gt;') && !odd.get(5).inner.includes('<img'));
+  // the server's side of it
+  const rs = (name) => readFileSync(new URL(`../src/${name}`, import.meta.url), 'utf8');
+  assert.ok(rs('operator.rs').includes('from_peer == "operator" && !client_id.is_some_and(|c| c.starts_with("c-"))'), 'typed in the dashboard = a client id that starts with c-');
+  assert.ok(rs('operator.rs').includes('system: is_system_message(&m.from_peer, m.client_id.as_deref()),'), 'the thread as loaded');
+  assert.ok(rs('server.rs').includes('"system": system,') && rs('server.rs').includes('operator::is_system_message(&from, client_id.as_deref())'), 'and a message that arrives live');
+  assert.match(page, /client_id: 'c-' \+ Date\.now\(\)\.toString\(36\)/, 'the page sends that client id with what the operator types');
+}
+
+// ---- 3. The look: muted and dashed, from theme colours only, so it holds in light and dark; no size of its own ----
+{
+  const rules = [...page.matchAll(/^  (\.bub\.me\.sys[^{]*)\{([^}]*)\}/gm)].map(m => [m[1].trim(), m[2].trim()]);
+  const main = rules.find(([sel]) => sel === '.bub.me.sys');
+  assert.ok(main, 'the rule exists');
+  assert.match(main[1], /background: var\(--surf2\);/); assert.match(main[1], /color: var\(--tx2\);/); assert.match(main[1], /border: 1px dashed var\(--line2\);/);
+  assert.match(main[1], /font-size: 14px;/, 'a little smaller than the 15.5px of a typed message');
+  for (const [sel, body] of rules) {
+    assert.ok(!/#[0-9a-fA-F]{3,8}\b|rgba?\(/.test(body), `${sel}: no fixed colour, only theme colours`);
+    assert.ok(!/(^|[\s;])(max-)?width:\s*\d+(px|%)/.test(body.replace(/\.ic[^}]*/, '')) || sel.endsWith('.ic'), `${sel}: no width of its own, so it fits a phone like any bubble`);
+  }
+  assert.match(page, /\.bub \{ max-width: 86%;[^}]*overflow-wrap: anywhere;/, 'the width every bubble has');
+  // the blue bubble's own rules for links and code would be unreadable on the muted background: both are set again
+  assert.ok(rules.some(([sel]) => sel === '.bub.me.sys a') && rules.some(([sel]) => sel.includes('.bub.me.sys .doc.msg code')));
+  assert.ok(page.indexOf('.bub.me.sys {') > page.indexOf('.bub.me { align-self: flex-end; background: #0369a1;'), 'after the blue rule, so it wins');
+  // every colour it uses is defined for dark, for light by system setting, and for light by choice
+  for (const tok of ['--surf', '--surf2', '--line2', '--tx2', '--tx3', '--accent']) {
+    const defs = page.match(new RegExp(`${tok}: [^;]+;`, 'g')) || [];
+    assert.ok(defs.length >= 3, `${tok} is set in each theme (${defs.length})`);
+  }
+  assert.match(page, /\.bub\.me \{ align-self: flex-end; background: #0369a1; color: #fff; border-bottom-right-radius: 5px; \}/, "the operator's own bubble is untouched");
+  assert.match(page, /\.bub\.them \{ align-self: flex-start; background: var\(--surf\); border: 1px solid var\(--line\);/, "and so is a coordinator's");
+}
+
+console.log('dashboard_chat_system: ok');

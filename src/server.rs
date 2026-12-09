@@ -3,6 +3,7 @@ use crate::artifact;
 use crate::auth;
 use crate::config::Workspace;
 use crate::context;
+use crate::host_detail;
 use crate::db;
 use crate::github;
 use crate::jobs;
@@ -10,28 +11,35 @@ use crate::mail;
 use crate::merge;
 use crate::models::{now_iso, GpuSnapshotRecord, PaneSnapshotRecord};
 use crate::operator;
+use crate::pane_feed;
 use crate::pm;
+use crate::prompt_alerts;
 use crate::push;
+use crate::questions;
 use crate::resource;
 use crate::review;
 use crate::schedule;
+use crate::server_watch;
 use crate::sessions;
+use crate::situations;
+use crate::snapshot_hub;
 use crate::summarizer;
+use crate::terminal;
 use crate::tmux;
 use crate::usage;
 use anyhow::{Context, Result};
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use flate2::write::GzEncoder;
 use flate2::Compression;
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
 use serde::Serialize;
 use std::collections::hash_map::DefaultHasher;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::hash::{Hash, Hasher};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -49,6 +57,8 @@ pub struct ServeOptions {
     pub enable_auto_failover: bool,
     pub enable_watchdog: bool,
     pub enable_gh_watch: bool,
+    /// False with `--no-summarizer`.
+    pub enable_background_models: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -56,7 +66,13 @@ struct TokenBucket {
     bucket: String,
     peer_id: String,
     total_tokens: i64,
+    input_tokens: i64,
+    output_tokens: i64,
     subagent_tokens: i64,
+    total_usd: f64,
+    input_usd: f64,
+    output_usd: f64,
+    subagent_usd: f64,
 }
 
 #[derive(Debug, Serialize)]
@@ -91,6 +107,61 @@ struct ReplayEvent {
     meta: Option<serde_json::Value>,
 }
 
+static SERVER_STOP_SIGNAL: AtomicI32 = AtomicI32::new(0);
+
+extern "C" fn handle_server_stop_signal(sig: libc::c_int) {
+    SERVER_STOP_SIGNAL.store(sig, Ordering::SeqCst);
+}
+
+struct ServerStopSignalGuard {
+    old_term: Option<libc::sigaction>,
+    old_int: Option<libc::sigaction>,
+}
+
+impl ServerStopSignalGuard {
+    fn install() -> Self {
+        SERVER_STOP_SIGNAL.store(0, Ordering::SeqCst);
+        let install_one = |sig: libc::c_int| -> Option<libc::sigaction> {
+            unsafe {
+                let mut cur: libc::sigaction = std::mem::zeroed();
+                if libc::sigaction(sig, std::ptr::null(), &mut cur) != 0 {
+                    return None;
+                }
+                if cur.sa_sigaction == libc::SIG_IGN {
+                    return None;
+                }
+                let mut sa: libc::sigaction = std::mem::zeroed();
+                sa.sa_sigaction = handle_server_stop_signal as *const () as usize;
+                libc::sigemptyset(&mut sa.sa_mask);
+                sa.sa_flags = 0;
+                let mut old: libc::sigaction = std::mem::zeroed();
+                if libc::sigaction(sig, &sa, &mut old) == 0 {
+                    Some(old)
+                } else {
+                    None
+                }
+            }
+        };
+        Self {
+            old_term: install_one(libc::SIGTERM),
+            old_int: install_one(libc::SIGINT),
+        }
+    }
+}
+
+impl Drop for ServerStopSignalGuard {
+    fn drop(&mut self) {
+        unsafe {
+            if let Some(old) = self.old_term.take() {
+                libc::sigaction(libc::SIGTERM, &old, std::ptr::null_mut());
+            }
+            if let Some(old) = self.old_int.take() {
+                libc::sigaction(libc::SIGINT, &old, std::ptr::null_mut());
+            }
+        }
+    }
+}
+
 /// Start the persistent background collector + read-only LAN HTTP/SSE dashboard server.
 pub fn run_server(ws: Workspace, opts: ServeOptions) -> Result<()> {
     // Ensure DB & tables exist up front
@@ -103,8 +174,24 @@ pub fn run_server(ws: Workspace, opts: ServeOptions) -> Result<()> {
         .with_context(|| format!("failed binding peerswarm dashboard on http://{addr}"))?;
     let local_addr = listener.local_addr()?;
 
+    let _sig_guard = ServerStopSignalGuard::install();
+    // Only the real server reuses budget reports and GPU lookups between requests (#528; see `serve_cache`).
+    crate::serve_cache::enable();
+    // Compress the built-in page once, in the background (brotli-11 takes about a second); gzip-9 serves meanwhile.
+    thread::spawn(precompress_static_assets);
     let stop = Arc::new(AtomicBool::new(false));
     let version = Arc::new(AtomicU64::new(1));
+
+    let sig_stop = Arc::clone(&stop);
+    let sig_bridge = thread::spawn(move || {
+        while !sig_stop.load(Ordering::Relaxed) {
+            if SERVER_STOP_SIGNAL.load(Ordering::Relaxed) != 0 {
+                sig_stop.store(true, Ordering::SeqCst);
+                break;
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+    });
 
     // Spawn background collector thread
     let collector_ws = ws.clone();
@@ -131,11 +218,7 @@ pub fn run_server(ws: Workspace, opts: ServeOptions) -> Result<()> {
         thread::spawn(move || crate::colab::run_poller_loop(&colab_ws, &colab_stop, &colab_ver));
     }
 
-    // Spawn non-blocking fast-LLM summarizer thread (DeepSeek / OpenAI-compatible) if configured
-    summarizer::spawn_summarizer_thread(ws.clone(), Arc::clone(&stop), Arc::clone(&version));
-
-    // Spawn background OpenCodeReview worker thread if [ocr] has configured vendor/peer models
-    crate::ocr::spawn_ocr_worker_thread(ws.clone(), Arc::clone(&stop), Arc::clone(&version));
+    let ocr_worker = spawn_background_models(&ws, &opts, &stop, &version);
 
     let host = hostname_string();
     let start_msg = format!(
@@ -152,7 +235,31 @@ pub fn run_server(ws: Workspace, opts: ServeOptions) -> Result<()> {
     eprintln!("{start_msg}");
     db::append_swarm_log(&ws, "INFO", "serve", &start_msg);
 
-    serve_listener(listener, ws, stop, version)
+    let res = serve_listener(listener, ws, Arc::clone(&stop), version);
+    stop.store(true, Ordering::SeqCst);
+    if let Some(worker) = ocr_worker {
+        worker.wait_for_shutdown(Duration::from_secs(5));
+    }
+    let _ = sig_bridge.join();
+    res
+}
+
+/// Start the only threads that call a model by themselves. `--no-summarizer` starts neither. Quick questions don't use
+/// them.
+fn spawn_background_models(
+    ws: &Workspace,
+    opts: &ServeOptions,
+    stop: &Arc<AtomicBool>,
+    version: &Arc<AtomicU64>,
+) -> Option<crate::ocr::OcrWorkerHandle> {
+    if !opts.enable_background_models {
+        return None;
+    }
+    // Spawn non-blocking fast-LLM summarizer thread (DeepSeek / OpenAI-compatible) if configured
+    summarizer::spawn_summarizer_thread(ws.clone(), Arc::clone(stop), Arc::clone(version));
+
+    // Spawn background OpenCodeReview worker thread if [ocr] has configured vendor/peer models
+    crate::ocr::spawn_ocr_worker_thread(ws.clone(), Arc::clone(stop), Arc::clone(version))
 }
 
 /// Reusable listener loop (also callable from integration tests on an ephemeral port).
@@ -166,6 +273,11 @@ pub fn serve_listener(
     let ws = Arc::new(ws);
 
     while !stop.load(Ordering::Relaxed) {
+        // Sleep in poll(2) until a connection arrives (or 100 ms pass, to notice `stop`), so a new request is
+        // accepted at once instead of after up to 50 ms (#528, Q8).
+        if !wait_readable(&listener, 100) {
+            continue;
+        }
         match listener.accept() {
             Ok((stream, _peer_addr)) => {
                 let _ = stream.set_nonblocking(false);
@@ -176,9 +288,7 @@ pub fn serve_listener(
                     let _ = handle_connection(stream, ws_c, stop_c, ver_c);
                 });
             }
-            Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                thread::sleep(Duration::from_millis(50));
-            }
+            Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
             Err(e) => {
                 eprintln!("peerswarm serve: accept error: {e}");
                 thread::sleep(Duration::from_millis(200));
@@ -186,6 +296,73 @@ pub fn serve_listener(
         }
     }
     Ok(())
+}
+
+/// Wait up to `timeout_ms` for the listener to have a connection to accept. True when it has, or when poll(2) failed
+/// (the caller's `accept` then reports the real state).
+fn wait_readable(listener: &TcpListener, timeout_ms: i32) -> bool {
+    use std::os::fd::AsRawFd;
+    let mut pfd = libc::pollfd { fd: listener.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+    // SAFETY: one valid pollfd for the duration of the call.
+    let n = unsafe { libc::poll(&mut pfd, 1, timeout_ms) };
+    if n < 0 {
+        // EINTR (a signal): look at `stop` again. Anything else: let accept() surface it, without spinning.
+        if std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted {
+            thread::sleep(Duration::from_millis(50));
+            return true;
+        }
+        return false;
+    }
+    n > 0
+}
+
+/// Does an `Accept-Encoding` value (lowercase) accept `coding` with a non-zero q?
+fn accepts_coding(codings: &str, coding: &str) -> bool {
+    codings.split(',').any(|part| {
+        let mut it = part.split(';');
+        let name = it.next().unwrap_or("").trim();
+        let q_zero = it.any(|p| {
+            let p = p.trim();
+            p.strip_prefix("q=").is_some_and(|q| q.trim().parse::<f32>().is_ok_and(|q| q <= 0.0))
+        });
+        name == coding && !q_zero
+    })
+}
+
+const NO_PROMPT: &str = "none";
+
+fn server_prompt_key(peer_id: &str) -> String {
+    format!("server_prompt.{peer_id}")
+}
+
+/// What the server's last readable check of this peer saw: `NO_PROMPT`, or the prompt's pane PID and reason hash
+/// (never its text). Only the collector writes it. Unlike `db::get_meta`, a failed read is an error, not "no row".
+fn last_server_prompt(conn: &Connection, peer_id: &str) -> Result<Option<String>> {
+    Ok(conn
+        .query_row("SELECT value FROM schema_meta WHERE key = ?1", params![server_prompt_key(peer_id)], |r| r.get(0))
+        .optional()?)
+}
+
+/// Save what this check saw, and run `with` in the same transaction. Returns what `with` did if that's a change, and
+/// nothing else saved one since `last` was read. So if two servers run by mistake, only one can alert for the same change.
+fn save_server_prompt<T>(
+    conn: &Connection,
+    peer_id: &str,
+    last: Option<&str>,
+    now: &str,
+    with: impl FnOnce(&Connection) -> Result<T>,
+) -> Result<Option<T>> {
+    if last == Some(now) {
+        return Ok(None);
+    }
+    let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+    if last_server_prompt(&tx, peer_id)?.as_deref() != last {
+        return Ok(None);
+    }
+    db::set_meta(&tx, &server_prompt_key(peer_id), now)?;
+    let done = with(&tx)?;
+    tx.commit()?;
+    Ok(Some(done))
 }
 
 /// Run one full collector pass (panes, status-bar usage, JSONL tokens/subagents, durable jobs,
@@ -198,11 +375,32 @@ pub fn collect_once(
     run_failover: bool,
     run_watchdog: bool,
 ) {
-    // 1. Reap dead resource leases, refresh local durable jobs, and automatically reconcile any
-    //    orphaned fenced remote jobs within a strict 5s tick budget.
+    let _ = collect_pass(ws, conn, sample_gpus, probe_usage, run_failover, run_watchdog);
+}
+
+/// `collect_once`. Returns the names of the core steps that failed: the ones that prompt alerts need. Other steps are
+/// optional, so one that fails doesn't count. One that hangs stops the whole pass.
+fn collect_pass(
+    ws: &Workspace,
+    conn: &mut Connection,
+    sample_gpus: bool,
+    probe_usage: bool,
+    run_failover: bool,
+    run_watchdog: bool,
+) -> Vec<&'static str> {
+    let mut failed = Vec::new();
+    // 1. Reap dead resource leases, refresh local durable jobs, and automatically reconcile
+    //    orphaned fenced `remote_supervised` and ended `remote_direct` remote jobs within bounded
+    //    tick budgets.
     let _ = resource::reap_dead_tickets(conn);
     let _ = jobs::refresh_running_jobs(ws, conn, false);
     let _ = jobs::reconcile_fenced_remote_jobs(ws, conn, Duration::from_secs(5));
+    let _ = jobs::reconcile_remote_direct_jobs(
+        ws,
+        conn,
+        Duration::from_secs(4),
+        Duration::from_secs(30),
+    );
 
     // 2. Watchdog auto-recovery for unexpectedly exited peers (skips intentionally stopped peers)
     if run_watchdog {
@@ -224,52 +422,76 @@ pub fn collect_once(
     }
 
     // 3. Probe peer health + capture live ANSI panes + passive status-bar scrape
+    let mut codex_wakeup_healths: std::collections::HashMap<String, tmux::PeerHealth> =
+        std::collections::HashMap::new();
     for (peer_id, peer_cfg) in &ws.config.peers {
-        let prev_rec = tmux::get_peer_record(conn, peer_id).ok();
-        let prev_status = prev_rec.as_ref().map(|r| r.status.clone());
-        let prev_ev_hash = prev_rec
-            .as_ref()
-            .and_then(|r| tmux::compute_status_evidence_hash(r.status_evidence.as_deref()));
-
-        let Ok(health) = tmux::probe_peer_health(ws, conn, peer_id) else {
+        let last_prompt = last_server_prompt(conn, peer_id);
+        if last_prompt.is_err() {
+            failed.push("read the saved prompt");
+        }
+        let Ok((health, screen)) = tmux::probe_peer_health_and_screen(ws, conn, peer_id) else {
+            failed.push("check a coordinator");
+            let input = prompt_alerts::Input::cannot_read(Utc::now().timestamp());
+            if let Ok(next) = prompt_alerts::save_same(conn, peer_id, None, &input) {
+                prompt_alerts::act(ws, conn, peer_id, next);
+            }
             continue;
         };
 
-        // Alert operator via Web Push once per distinct interactive CLI approval/trust prompt.
-        if health.status == "asking"
-            && !health.status_dismissed
-            && (prev_status.as_deref() != Some("asking")
-                || health.status_evidence_hash != prev_ev_hash)
-        {
-            let detail = health
-                .status_evidence
-                .clone()
-                .or_else(|| health.diagnostic.clone())
-                .unwrap_or_else(|| "Interactive trust or approval prompt in terminal".to_string());
-            db::append_swarm_log(
-                ws,
-                "WARN",
-                "peer-asking",
-                &format!("Peer '{peer_id}' waiting on interactive prompt: {detail}"),
-            );
-            let _ = db::log_event(
-                conn,
-                "peer.asking",
-                peer_id,
-                &format!("{peer_id} waiting on interactive prompt: {detail}"),
-                None,
-            );
-            crate::push::notify_async(
-                ws,
-                format!("PeerSwarm: {peer_id} needs approval"),
-                detail,
-                format!("/#status/{peer_id}"),
-                format!("peerswarm-asking-{peer_id}"),
-                None,
-            );
+        // Alert operator via Web Push once per distinct interactive CLI approval/trust prompt. Compare with the
+        // server's own last readable check, because any other check can change the `peers` row first (Item #159).
+        // `prompt_alerts` combines that with DeepSeek's screen state, and adds reminders and Seen (Item #153).
+        let now = Utc::now().timestamp();
+        let saved = if let Some(screen) = &screen {
+            let asking = health.status == "asking";
+            let prompt = if asking {
+                prompt_alerts::prompt_row(health.pane_pid, health.status_evidence_hash.as_deref())
+            } else {
+                NO_PROMPT.to_string()
+            };
+            let pid = health.pane_pid.unwrap_or(0);
+            // The same verified read as the screen check, for the same process that this check just verified.
+            let look = (asking || prompt_alerts::needs_read(conn, peer_id))
+                .then(|| situations::look_now(ws, conn, peer_id))
+                .flatten()
+                .filter(|(pane, _)| pane.pid == pid);
+            let seen = |changed| if asking { prompt_alerts::Check::Prompt { changed } } else { prompt_alerts::Check::NoPrompt { changed } };
+            let mut input = prompt_alerts::Input {
+                check: seen(true),
+                process: Some(prompt_alerts::Process::of(pid)), // Always known here, so a new prompt always alerts
+                macs: if asking { prompt_alerts::Macs::of(ws, &prompt, screen, pid, look.as_ref()) } else { None },
+                dismissed: health.status_dismissed,
+                ds: prompt_alerts::read_ds(ws, conn, peer_id, look.as_ref()),
+                evidence: None,
+                reminders_on: ws.config.alerts.reminders,
+                now,
+            };
+            input.evidence = prompt_alerts::capture_evidence(ws, screen, look.as_ref(), &input);
+            let same = prompt_alerts::Input { check: seen(false), ..input.clone() };
+            let save_change = |tx: &Connection| prompt_alerts::save_change(tx, peer_id, &input);
+            last_prompt
+                .and_then(|last| save_server_prompt(conn, peer_id, last.as_deref(), &prompt, save_change))
+                .and_then(|done| match done {
+                    Some(next) => Ok(next),
+                    None => prompt_alerts::save_same(conn, peer_id, Some((&server_prompt_key(peer_id), &prompt)), &same),
+                })
+        } else {
+            prompt_alerts::save_same(conn, peer_id, None, &prompt_alerts::Input::cannot_read(now))
+        };
+        match saved {
+            Ok(next) => prompt_alerts::act(ws, conn, peer_id, next),
+            Err(_) => {
+                failed.push("save the prompt check");
+                db::append_swarm_log(
+                    ws,
+                    "WARN",
+                    "peer-asking",
+                    &format!("Could not save whether '{peer_id}' shows a prompt, so nothing was sent; the next check tries again"),
+                );
+            }
         }
         if health.pane_alive {
-            if let Ok((ansi, plain, w, h)) = tmux::capture_pane_ansi(&health.tmux_target, 140) {
+            if let Ok((ansi, plain, w, h, captured_at)) = tmux::capture_pane_ansi_for_workspace(ws, &health.tmux_target, 140) {
                 let hash = hash_str(&ansi);
                 let _ = conn.execute(
                     "INSERT INTO pane_snapshots (peer_id, ansi_content, plain_content, width, height, content_hash, updated_at)
@@ -283,44 +505,60 @@ pub fn collect_once(
                        updated_at = excluded.updated_at",
                     params![peer_id, ansi, plain, w, h, hash, now_iso()],
                 );
-                if let Some(bar) = usage::parse_status_bar_usage(&peer_cfg.cli, &plain, Utc::now()) {
+                if let Some(bar) = usage::parse_status_bar_usage(&peer_cfg.cli, &plain, captured_at) {
                     if let Ok(acc_id) = accounts::active_account_id(conn, peer_id) {
                         let _ = usage::record_usage_snapshot(conn, peer_id, &acc_id, &bar);
                     }
                 }
                 if peer_cfg.cli == "agy" {
+                    let _ = usage::sync_agy_footer_credits(ws, conn, peer_id, &plain, captured_at);
                     let _ = usage::sync_agy_pane_subagents(conn, peer_id, &plain);
+                }
+                if peer_cfg.cli == "claude" {
+                    let _ = usage::sync_claude_cached_usage(ws, conn, peer_id);
                 }
             }
         }
-        // Catch-up nudge: if a peer was busy or in a subagent view when mail arrived, and has
-        // since returned to idle with unread mail and no active `peerswarm wait`, wake it cleanly.
+        // Catch-up nudge: if a peer was busy or in a subagent view when waking mail arrived, and has
+        // since returned to idle with waking unread mail and no active `peerswarm wait`, wake it cleanly.
+        let mut mail_nudged_this_pass = false;
         if ws.config.health.auto_nudge_on_mail
             && health.pane_alive
-            && health.status == "idle"
             && !health.waiter_alive
             && health.breaker_state != "open"
-            && health.unacked_count > 0
+            && health.waking_unacked_count > 0
             && health.oldest_unacked_age_secs.unwrap_or(0) >= 15
+            && tmux::idle_for_nudge(ws, &health)
         {
             if let Ok(outcome) = tmux::maybe_nudge_peer(ws, conn, peer_id, None, false) {
                 if outcome.nudged {
+                    mail_nudged_this_pass = true;
                     db::append_swarm_log(
                         ws,
                         "INFO",
                         "nudge",
                         &format!(
-                            "Auto-nudged idle peer '{}' ({} unread message(s))",
-                            peer_id, health.unacked_count
+                            "Auto-nudged idle peer '{}' ({} unread, {} waking)",
+                            peer_id, health.unacked_count, health.waking_unacked_count
                         ),
                     );
                 }
             }
         }
+        if peer_cfg.cli == "codex" && !mail_nudged_this_pass {
+            codex_wakeup_healths.insert(peer_id.clone(), health);
+        }
     }
+
+    terminal::log_expired_controls(ws, conn);
 
     // 4. Incremental JSONL token + subagent tailing (<5ms) + Codex JSONL rate limits
     let _ = usage::sync_token_usage(ws, conn);
+    // 4a. Event-driven wakeup for idle Codex coordinators whose subagents completed while idle
+    //     (Codex CLI prints `• Completed` without starting a follow-up coordinator turn).
+    for (peer_id, health) in &codex_wakeup_healths {
+        let _ = schedule::evaluate_subagent_completion_wakeup(ws, conn, peer_id, health);
+    }
     // 4b. Incremental bounded session-log indexing into separate `sessions.db` (zero peerswarm.db lock!)
     let _ = sessions::index_all_sessions(ws, Some(conn), Some(Duration::from_millis(400)));
 
@@ -393,6 +631,7 @@ pub fn collect_once(
             );
         }
     }
+    failed
 }
 
 fn collector_loop(
@@ -403,12 +642,20 @@ fn collector_loop(
 ) {
     let poll_every = Duration::from_secs(ws.config.dashboard.poll_interval_secs.max(1));
     let gpu_every = Duration::from_secs(ws.config.dashboard.gpu_poll_interval_secs.max(5));
-    let usage_every = Duration::from_secs(ws.config.dashboard.usage_probe_interval_secs.max(60));
     let gh_watch_every = Duration::from_secs(ws.config.github.watch_interval_secs.max(60));
+    let usage_startup_grace = Duration::from_secs(20);
+    let usage_retry_backoff = Duration::from_secs(90);
+    let standby_startup_grace = Duration::from_secs(60);
+    let standby_check_every = Duration::from_secs(60);
+    let or_usage_check_every = Duration::from_secs(300);
 
+    let started_at = Instant::now();
     let mut last_gpu = Instant::now() - gpu_every;
-    let mut last_usage = Instant::now() - usage_every + Duration::from_secs(20);
     let mut last_gh_watch = Instant::now() - gh_watch_every;
+    let mut last_standby_check = Instant::now() - standby_check_every;
+    let mut last_or_usage_check = Instant::now() - or_usage_check_every;
+    let mut usage_retry_after: std::collections::HashMap<String, Instant> = std::collections::HashMap::new();
+    let mut usage_waiting_idle: std::collections::HashMap<String, bool> = std::collections::HashMap::new();
     let mut last_mirrored_event_id: i64 = db::open_workspace_db(&ws)
         .ok()
         .and_then(|c| {
@@ -417,24 +664,286 @@ fn collector_loop(
         })
         .unwrap_or(0);
     let mut first_pass = true;
+    let mut last_failed = Vec::new();
 
     while !stop.load(Ordering::Relaxed) {
         let do_gpu = first_pass || last_gpu.elapsed() >= gpu_every;
-        let do_usage = opts.enable_usage_probe && last_usage.elapsed() >= usage_every;
         let do_gh_watch = opts.enable_gh_watch
             && !ws.config.github.intake_enabled
             && !ws.config.github.watch_repos.is_empty()
             && (first_pass || last_gh_watch.elapsed() >= gh_watch_every);
 
+        let mut failed = vec!["open the database"];
         if let Ok(mut conn) = db::open_workspace_db(&ws) {
-            collect_once(
+            failed = collect_pass(
                 &ws,
                 &mut conn,
                 do_gpu,
-                do_usage,
+                false,
                 opts.enable_auto_failover,
                 opts.enable_watchdog,
             );
+
+            // State-transition / overdue usage watcher: instead of firing once on a dumb 30m
+            // timer and bailing for another 30m when a peer is busy, watch each overdue peer on
+            // every collector tick and probe immediately on the first idle/waiting empty prompt.
+            if opts.enable_usage_probe && started_at.elapsed() >= usage_startup_grace {
+                let now_utc = chrono::Utc::now();
+                let now_inst = Instant::now();
+                for peer_id in ws.config.peers.keys() {
+                    if usage::take_usage_probe_retry_reset(&ws, peer_id) {
+                        usage_retry_after.remove(peer_id);
+                        usage_waiting_idle.remove(peer_id);
+                    }
+                    let has_pending = usage::has_pending_usage_refresh(&conn, peer_id);
+                    if !has_pending && usage::is_auto_usage_probe_snoozed(&ws, peer_id) {
+                        usage_waiting_idle.remove(peer_id);
+                        if usage::clear_usage_probe_status(&ws, peer_id) {
+                            version.fetch_add(1, Ordering::Relaxed);
+                        }
+                        continue;
+                    }
+                    if !usage::peer_usage_probe_due(&ws, &conn, peer_id, now_utc) {
+                        usage_waiting_idle.remove(peer_id);
+                        if usage::clear_usage_probe_status(&ws, peer_id) {
+                            version.fetch_add(1, Ordering::Relaxed);
+                        }
+                        continue;
+                    }
+                    let probe_source = if has_pending { "manual" } else { "auto" };
+                    if usage_retry_after
+                        .get(peer_id)
+                        .is_some_and(|until| now_inst < *until)
+                    {
+                        if usage::set_usage_probe_watching(
+                            &ws,
+                            peer_id,
+                            probe_source,
+                            Some("Waiting for idle prompt…"),
+                        ) {
+                            version.fetch_add(1, Ordering::Relaxed);
+                        }
+                        continue;
+                    }
+
+                    // For `agy`, ALWAYS try non-interactive `<exe> usage --json` first (idle OR busy):
+                    // zero keystrokes, zero `Escape`, zero risk of interrupting work, and unaffected
+                    // by any 24h tmux-interruption lock.
+                    if ws.config.peers.get(peer_id).is_some_and(|p| p.cli == "agy") {
+                        let epoch = usage::begin_usage_probe(
+                            &ws,
+                            peer_id,
+                            probe_source,
+                            Some("Refreshing usage via CLI…"),
+                        );
+                        version.fetch_add(1, Ordering::Relaxed);
+                        let agy_cli_res = usage::probe_agy_active_cli_usage(&ws, &conn, peer_id);
+                        if usage::is_usage_probe_cancelled(&ws, peer_id, epoch) {
+                            usage::clear_usage_probe_status(&ws, peer_id);
+                            usage_waiting_idle.remove(peer_id);
+                            usage_retry_after.remove(peer_id);
+                            version.fetch_add(1, Ordering::Relaxed);
+                            continue;
+                        }
+                        match agy_cli_res {
+                            Ok(Some(snap)) => {
+                                usage::clear_usage_probe_status(&ws, peer_id);
+                                usage_waiting_idle.remove(peer_id);
+                                usage_retry_after.remove(peer_id);
+                                db::append_swarm_log(
+                                    &ws,
+                                    "INFO",
+                                    "usage-probe",
+                                    &format!(
+                                        "Probed {peer_id} (usage --json): weekly={} 5h={} source={}",
+                                        usage::fmt_opt_pct(snap.weekly_remaining_pct),
+                                        usage::fmt_opt_pct(snap.five_hour_remaining_pct),
+                                        snap.source
+                                    ),
+                                );
+                                version.fetch_add(1, Ordering::Relaxed);
+                                continue;
+                            }
+                            Ok(None) => {
+                                usage::clear_usage_probe_status(&ws, peer_id);
+                            }
+                            Err(err) => {
+                                usage::clear_usage_probe_status(&ws, peer_id);
+                                db::append_swarm_log(
+                                    &ws,
+                                    "WARN",
+                                    "usage-probe",
+                                    &format!("CLI usage probe failed for {peer_id}: {err}"),
+                                );
+                            }
+                        }
+                    }
+
+                    match usage::peer_ready_for_usage_probe(&ws, &conn, peer_id) {
+                        Ok(true) => {
+                            let epoch = usage::begin_usage_probe(
+                                &ws,
+                                peer_id,
+                                probe_source,
+                                Some("Reading /usage…"),
+                            );
+                            version.fetch_add(1, Ordering::Relaxed);
+                            let waited = usage_waiting_idle.remove(peer_id).unwrap_or(false);
+                            match usage::probe_peer_usage(&ws, &conn, peer_id, false) {
+                                Ok(Some(snap)) => {
+                                    let _ = usage::clear_pending_usage_refresh(&conn, peer_id);
+                                    usage::clear_usage_probe_status(&ws, peer_id);
+                                    usage_retry_after.remove(peer_id);
+                                    let note = if waited { " (after idle transition)" } else { "" };
+                                    db::append_swarm_log(
+                                        &ws,
+                                        "INFO",
+                                        "usage-probe",
+                                        &format!(
+                                            "Probed {peer_id}{note}: weekly={} 5h={} source={}",
+                                            usage::fmt_opt_pct(snap.weekly_remaining_pct),
+                                            usage::fmt_opt_pct(snap.five_hour_remaining_pct),
+                                            snap.source
+                                        ),
+                                    );
+                                    version.fetch_add(1, Ordering::Relaxed);
+                                }
+                                Ok(None) => {
+                                    if usage::is_usage_probe_cancelled(&ws, peer_id, epoch) {
+                                        usage::clear_usage_probe_status(&ws, peer_id);
+                                        usage_retry_after.remove(peer_id);
+                                    } else {
+                                        // Peer transitioned back to busy or screen changed mid-check;
+                                        // keep watching with a short backoff rather than bailing.
+                                        let backoff = if has_pending {
+                                            Duration::from_secs(30)
+                                        } else {
+                                            usage_retry_backoff
+                                        };
+                                        usage_retry_after.insert(peer_id.clone(), Instant::now() + backoff);
+                                        usage_waiting_idle.insert(peer_id.clone(), true);
+                                        usage::set_usage_probe_watching(
+                                            &ws,
+                                            peer_id,
+                                            probe_source,
+                                            Some("Waiting for idle prompt…"),
+                                        );
+                                    }
+                                    version.fetch_add(1, Ordering::Relaxed);
+                                }
+                                Err(err) => {
+                                    if usage::is_usage_probe_cancelled(&ws, peer_id, epoch) {
+                                        usage::clear_usage_probe_status(&ws, peer_id);
+                                        usage_retry_after.remove(peer_id);
+                                    } else {
+                                        usage_retry_after.insert(peer_id.clone(), Instant::now() + usage_retry_backoff);
+                                        usage_waiting_idle.insert(peer_id.clone(), true);
+                                        usage::set_usage_probe_watching(
+                                            &ws,
+                                            peer_id,
+                                            probe_source,
+                                            Some("Waiting for idle prompt…"),
+                                        );
+                                        db::append_swarm_log(
+                                            &ws,
+                                            "WARN",
+                                            "usage-probe",
+                                            &format!("Probe failed for {peer_id}: {err}"),
+                                        );
+                                    }
+                                    version.fetch_add(1, Ordering::Relaxed);
+                                }
+                            }
+                        }
+                        Ok(false) => {
+                            // Peer is overdue/requested but currently busy/not at an empty prompt.
+                            // Do NOT reset any interval timer: keep watching every tick until idle.
+                            usage_waiting_idle.insert(peer_id.clone(), true);
+                            if usage::set_usage_probe_watching(
+                                &ws,
+                                peer_id,
+                                probe_source,
+                                Some("Waiting for idle prompt…"),
+                            ) {
+                                version.fetch_add(1, Ordering::Relaxed);
+                            }
+                        }
+                        Err(err) => {
+                            usage_retry_after.insert(peer_id.clone(), Instant::now() + usage_retry_backoff);
+                            if usage::clear_usage_probe_status(&ws, peer_id) {
+                                version.fetch_add(1, Ordering::Relaxed);
+                            }
+                            db::append_swarm_log(
+                                &ws,
+                                "WARN",
+                                "usage-probe",
+                                &format!("Readiness check failed for {peer_id}: {err}"),
+                            );
+                        }
+                    }
+                }
+            }
+
+            if opts.enable_usage_probe
+                && started_at.elapsed() >= standby_startup_grace
+                && last_standby_check.elapsed() >= standby_check_every
+                && ws.config.budget.standby_probe_interval_secs > 0
+            {
+                last_standby_check = Instant::now();
+                match usage::probe_due_standby_accounts(&ws, &conn, None, None, false) {
+                    Ok(outcomes) => {
+                        let any_probed = outcomes.iter().any(|o| o.probed);
+                        for o in outcomes {
+                            let lvl = if o.probed { "INFO" } else { "WARN" };
+                            let prime_suffix = if o.primed {
+                                format!(
+                                    " primed=true({})",
+                                    o.prime_reason.as_deref().unwrap_or("reset")
+                                )
+                            } else {
+                                String::new()
+                            };
+                            db::append_swarm_log(
+                                &ws,
+                                lvl,
+                                "standby-probe",
+                                &format!(
+                                    "Standby {}[{}]: probed={} weekly={} 5h={} resets={} paid={}{} ({})",
+                                    o.peer_id,
+                                    o.account_id,
+                                    o.probed,
+                                    usage::fmt_opt_pct(o.weekly_remaining_pct),
+                                    usage::fmt_opt_pct(o.five_hour_remaining_pct),
+                                    o.weekly_resets_at.as_deref().unwrap_or("-"),
+                                    o.paid_captured,
+                                    prime_suffix,
+                                    o.note
+                                ),
+                            );
+                        }
+                        if any_probed {
+                            version.fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
+                    Err(err) => {
+                        db::append_swarm_log(
+                            &ws,
+                            "WARN",
+                            "standby-probe",
+                            &format!("Standby probe sweep failed: {err}"),
+                        );
+                    }
+                }
+            }
+
+            if last_or_usage_check.elapsed() >= or_usage_check_every {
+                last_or_usage_check = Instant::now();
+                let _ = usage::sync_ocr_openrouter_usage(&ws, &conn);
+                if opts.enable_usage_probe {
+                    let _ = usage::poll_openrouter_hourly_snapshot(&ws, &conn, false);
+                }
+            }
+
             if do_gh_watch {
                 if let Err(err) = github::poll_watched_repos(&ws, &conn) {
                     db::append_swarm_log(&ws, "WARN", "gh-watch", &format!("poll failed: {err}"));
@@ -462,12 +971,19 @@ fn collector_loop(
             if do_gpu {
                 last_gpu = Instant::now();
             }
-            if do_usage {
-                last_usage = Instant::now();
-            }
             first_pass = false;
             version.fetch_add(1, Ordering::Relaxed);
         }
+        // Only this loop writes the heartbeat, and only here, after a full pass. If the loop hangs, it stops.
+        if failed.is_empty() && server_watch::beat(&ws).is_err() {
+            failed.push("write the heartbeat");
+        }
+        failed.sort_unstable();
+        failed.dedup();
+        if failed != last_failed && !failed.is_empty() {
+            db::append_swarm_log(&ws, "WARN", "collector", &format!("No heartbeat, because these steps failed: {}", failed.join(", ")));
+        }
+        last_failed = failed;
 
         let sleep_until = Instant::now() + poll_every;
         while Instant::now() < sleep_until && !stop.load(Ordering::Relaxed) {
@@ -476,7 +992,7 @@ fn collector_loop(
     }
 }
 
-fn handle_connection(
+pub(crate) fn handle_connection(
     mut stream: TcpStream,
     ws: Arc<Workspace>,
     stop: Arc<AtomicBool>,
@@ -496,6 +1012,7 @@ fn handle_connection(
     let mut x_filename_hdr = String::new();
     let mut transfer_encoding_hdr = String::new();
     let mut operator_token_hdr = String::new();
+    let mut auth_epoch_hdr = String::new();
     let mut cookie_hdr = String::new();
     let mut host_hdr = String::new();
     let mut origin_hdr = String::new();
@@ -506,6 +1023,8 @@ fn handle_connection(
     let mut tailscale_login_hdr = String::new();
     let mut tailscale_name_hdr = String::new();
     let mut accept_gzip = false;
+    let mut accept_br = false;
+    let mut if_none_match_hdr = String::new();
     let mut hdr = String::new();
     loop {
         hdr.clear();
@@ -538,6 +1057,9 @@ fn handle_connection(
                 "x-operator-token" => {
                     operator_token_hdr = vt.to_string();
                 }
+                auth::AUTH_EPOCH_HEADER => {
+                    auth_epoch_hdr = vt.to_string();
+                }
                 "x-peerswarm-session" => {
                     peerswarm_session_hdr = vt.to_string();
                 }
@@ -569,9 +1091,12 @@ fn handle_connection(
                     tailscale_name_hdr = vt.to_string();
                 }
                 "accept-encoding" => {
-                    if vt.to_ascii_lowercase().contains("gzip") {
-                        accept_gzip = true;
-                    }
+                    let codings = vt.to_ascii_lowercase();
+                    accept_gzip |= accepts_coding(&codings, "gzip");
+                    accept_br |= accepts_coding(&codings, "br");
+                }
+                "if-none-match" => {
+                    if_none_match_hdr = vt.to_string();
                 }
                 _ => {}
             }
@@ -648,37 +1173,32 @@ fn handle_connection(
                 | "/apple-touch-icon.png"
         )
     {
-        return serve_static_asset(&mut stream, &ws, path, accept_gzip);
+        return serve_static_asset(&mut stream, &ws, path, query, accept_gzip, accept_br, &if_none_match_hdr);
     }
 
     // Load operator keys + authenticate caller (session cookie and/or X-Operator-Token)
-    let Ok(keys) = push::ensure_operator_keys(&ws) else {
-        return write_json_error(&mut stream, 500, "failed loading operator keys");
-    };
     let Ok(conn) = db::open_workspace_db(&ws) else {
         return write_json_error(&mut stream, 500, "failed opening workspace database");
     };
-    let Ok(caller) =
-        auth::authenticate_request(&conn, &keys, &origin_ctx, &operator_token_hdr, &cookie_hdr)
-    else {
-        return write_json_error(&mut stream, 500, "failed evaluating operator session");
+    // A request that changes something first reads the sign-in number: no copy of the keys may be older than it.
+    let authenticated = if method == "POST" || method == "DELETE" {
+        auth::authenticate_write(&ws, &conn, &origin_ctx, &operator_token_hdr, &cookie_hdr)
+            .map(|(keys, caller, start)| (keys, caller, Some(start)))
+    } else {
+        push::ensure_operator_keys(&ws).and_then(|keys| {
+            let caller = auth::authenticate_request(&conn, &keys, &origin_ctx, &operator_token_hdr, &cookie_hdr)?;
+            Ok((keys, caller, None))
+        })
+    };
+    let Ok((keys, caller, write_start)) = authenticated else {
+        return write_json_error(&mut stream, 500, "failed loading operator keys or evaluating operator session");
     };
     let renew_cookie = caller.renew_set_cookie.clone();
 
     // DELETE routes (§8.7)
-    if method == "DELETE" {
+    if let ("DELETE", Some(start)) = (method, &write_start) {
         if path == "/api/operator/session" {
-            let (resp, clear_cookie) = auth::logout(&conn, &caller, &origin_ctx, false)?;
-            let body = resp.to_string();
-            return write_response_with_opt_cookie(
-                &mut stream,
-                200,
-                "OK",
-                "application/json",
-                body.as_bytes(),
-                accept_gzip,
-                clear_cookie.as_deref(),
-            );
+            return write_lock_response(&mut stream, &conn, &caller, &origin_ctx, has_session_header, accept_gzip);
         }
         if let Some(pk_id_raw) = path.strip_prefix("/api/auth/passkeys/") {
             let pk_id = url_decode(pk_id_raw);
@@ -698,6 +1218,9 @@ fn handle_connection(
                     origin_ctx.tailscale_login.as_deref(),
                     origin_ctx.tailscale_name.as_deref(),
                 );
+                return write_auth_error(&mut stream, &err);
+            }
+            if let Err(err) = start.check_before_acting(&conn) {
                 return write_auth_error(&mut stream, &err);
             }
             return match auth::remove_passkey(&ws, &conn, &pk_id, Some(&caller), Some(&origin_ctx)) {
@@ -731,11 +1254,10 @@ fn handle_connection(
     }
 
     // Scoped POST endpoints (§8.7 + Operator Inbox + Web Push)
-    if method == "POST" {
+    if let ("POST", Some(start)) = (method, &write_start) {
         let is_passkey_remove = path.starts_with("/api/auth/passkeys/") && path.ends_with("/remove");
-        let is_session_revoke = path.starts_with("/api/auth/sessions/") && path.ends_with("/revoke");
         let is_known_post = is_passkey_remove
-            || is_session_revoke
+            || host_detail::route(path).is_some()
             || matches!(
                 path,
                 "/api/operator/session"
@@ -752,7 +1274,13 @@ fn handle_connection(
                     | "/api/operator/attachments"
                     | "/api/operator/read"
                     | "/api/operator/budget-refresh"
+                    | "/api/operator/openrouter-refresh"
+                    | "/api/operator/budget-override"
+                    | "/api/operator/budget-burst"
                     | "/api/operator/ocr"
+                    | "/api/operator/prompt/alerts"
+                    | "/api/operator/prompt/seen"
+                    | "/api/operator/question"
                     | "/api/operator/github-intake/read"
                     | "/api/operator/github-intake/propose"
                     | "/api/operator/github-intake/work-item"
@@ -760,7 +1288,11 @@ fn handle_connection(
                     | "/api/operator/github-intake/clear"
                     | "/api/push/subscribe"
                     | "/api/push/unsubscribe"
+                    | "/api/push/status"
                     | "/api/push/test"
+                    | "/api/terminal/control"
+                    | "/api/terminal/keys"
+                    | "/api/terminal/option"
             );
         if !is_known_post {
             return write_response(
@@ -808,6 +1340,9 @@ fn handle_connection(
                 Ok(b) => b,
                 Err(err) => return write_upload_error(&mut stream, &err),
             };
+            if let Err(err) = start.check_before_acting(&conn) {
+                return write_auth_error(&mut stream, &err);
+            }
             let fname_opt = if x_filename_hdr.trim().is_empty() {
                 None
             } else {
@@ -867,6 +1402,7 @@ fn handle_connection(
                     &keys,
                     &origin_ctx,
                     &operator_token_hdr,
+                    &auth_epoch_hdr,
                     &body_v,
                 ) {
                     Ok((resp, set_cookie)) => {
@@ -885,37 +1421,11 @@ fn handle_connection(
                 };
             }
             "/api/auth/logout" | "/api/operator/logout" => {
-                let body_v: serde_json::Value = if body_buf.is_empty() {
-                    serde_json::json!({})
-                } else {
-                    serde_json::from_slice(&body_buf).unwrap_or_else(|_| serde_json::json!({}))
-                };
-                let all = body_v.get("all").and_then(|v| v.as_bool()).unwrap_or(false);
-                // If caller asks for `all: true` via cookie without X-PeerSwarm-Session: 1, still guard CSRF!
-                if all && caller.session.is_some() && caller.token_valid != Some(true) && !has_session_header {
-                    return write_auth_error(
-                        &mut stream,
-                        &auth::AuthError::new(
-                            403,
-                            "session_header_required",
-                            "missing required X-PeerSwarm-Session: 1 header",
-                        ),
-                    );
-                }
-                let (resp, clear_cookie) = auth::logout(&conn, &caller, &origin_ctx, all)?;
-                let body = resp.to_string();
-                return write_response_with_opt_cookie(
-                    &mut stream,
-                    200,
-                    "OK",
-                    "application/json",
-                    body.as_bytes(),
-                    accept_gzip,
-                    clear_cookie.as_deref(),
-                );
+                // The body is not read for a choice any more: every logout call is the one lock (#116).
+                return write_lock_response(&mut stream, &conn, &caller, &origin_ctx, has_session_header, accept_gzip);
             }
             "/api/auth/passkey/login/options" => {
-                return match auth::passkey_login_options(&ws, &conn, &origin_ctx, &cookie_hdr) {
+                return match auth::passkey_login_options(&ws, &conn, &origin_ctx, &cookie_hdr, &auth_epoch_hdr) {
                     Ok((resp, set_cookie)) => {
                         let body = resp.to_string();
                         write_response_with_opt_cookie(
@@ -985,6 +1495,9 @@ fn handle_connection(
             );
             return write_auth_error(&mut stream, &err);
         }
+        if let Err(err) = start.check_before_acting(&conn) {
+            return write_auth_error(&mut stream, &err);
+        }
 
         // Authenticated auth-management POSTs (§8.7)
         if path == "/api/auth/passkey/register/options" {
@@ -1001,7 +1514,7 @@ fn handle_connection(
                     }
                 }
             };
-            return match auth::passkey_register_options(&ws, &conn, &keys, &body_v) {
+            return match auth::passkey_register_options(&ws, &conn, &keys, start, &auth_epoch_hdr, &body_v) {
                 Ok(resp) => {
                     let body = resp.to_string();
                     write_response_with_opt_cookie(
@@ -1033,6 +1546,7 @@ fn handle_connection(
                 &keys,
                 &origin_ctx,
                 &caller,
+                start,
                 &body_v,
             ) {
                 Ok((resp, set_cookie)) => {
@@ -1088,46 +1602,60 @@ fn handle_connection(
                 Err(err) => write_auth_error(&mut stream, &err),
             };
         }
-        if is_session_revoke {
-            let inner = path
-                .strip_prefix("/api/auth/sessions/")
-                .and_then(|s| s.strip_suffix("/revoke"))
-                .unwrap_or("");
-            let sid = url_decode(inner);
-            if sid.is_empty() || sid.contains('/') {
-                return write_auth_error(
-                    &mut stream,
-                    &auth::AuthError::new(404, "not_found", "unknown session id"),
-                );
-            }
-            return match auth::revoke_session_by_id(&conn, &sid, "logout", Some(&origin_ctx)) {
-                Ok(resp) => {
-                    let body = resp.to_string();
-                    write_response_with_opt_cookie(
-                        &mut stream,
-                        200,
-                        "OK",
-                        "application/json",
-                        body.as_bytes(),
-                        accept_gzip,
-                        renew_cookie.as_deref(),
-                    )
-                }
-                Err(err) => write_auth_error(&mut stream, &err),
+        if path == "/api/push/subscribe" {
+            return handle_push_subscribe(&mut stream, &conn, &version, start, &body_buf, &user_agent_hdr);
+        }
+
+        if matches!(path, "/api/operator/prompt/alerts" | "/api/operator/prompt/seen") {
+            let seen = path.ends_with("/seen");
+            return handle_prompt_post(&mut stream, &ws, &conn, &caller, has_session_header, seen, &body_buf, renew_cookie.as_deref());
+        }
+        if path == "/api/operator/question" {
+            // It checks the sign-in again just before the answer is sent.
+            let (status, body) = match questions::post(&ws, &conn, start, &body_buf, &mut questions::ask_model) {
+                Ok(answer) => (200, answer),
+                Err(failure) => (failure.status, failure.json()),
             };
+            return write_response_with_opt_cookie(
+                &mut stream,
+                status,
+                status_reason(status),
+                "application/json",
+                body.to_string().as_bytes(),
+                accept_gzip,
+                renew_cookie.as_deref(),
+            );
+        }
+        if path.starts_with("/api/terminal/") {
+            let reply = terminal::Operator::from(&caller, has_session_header)
+                .and_then(|who| terminal::post(&ws, &conn, &who, path, &body_buf));
+            return write_terminal_reply(&mut stream, reply, accept_gzip, renew_cookie.as_deref());
+        }
+        if let Some((host, what)) = host_detail::route(path) {
+            // Host Detail (#214). The audit row gets an opaque id made from the session's hash, never a token.
+            let session = caller.session_token_hash.as_deref().map(|h| format!("ui-{}", &h[..h.len().min(16)]));
+            let (status, body) = match serde_json::from_slice::<serde_json::Value>(if body_buf.is_empty() { b"{}" } else { &body_buf }) {
+                Ok(v) => host_detail::post(&ws, &conn, &host, what, &v, session.as_deref(), &mut |name, cmd, max_run| host_detail::launch_job(&ws, &conn, name, cmd, max_run)),
+                Err(e) => (400, serde_json::json!({ "error": format!("invalid JSON body: {e}"), "code": "bad_request" })),
+            };
+            return write_response_with_opt_cookie(&mut stream, status, status_reason(status), "application/json", body.to_string().as_bytes(), accept_gzip, renew_cookie.as_deref());
         }
 
         drop(conn);
-        return handle_operator_post(
+        // An operator action (override, refresh, switch, answer...) must show at once: no cached budget report
+        // computed before it may be used after it (#528).
+        usage::invalidate_budget_cache();
+        let res = handle_operator_post(
             &mut stream,
             &ws,
             &version,
             path,
             &body_buf,
-            &user_agent_hdr,
             accept_gzip,
             renew_cookie.as_deref(),
         );
+        usage::invalidate_budget_cache();
+        return res;
     }
 
     if method != "GET" && method != "HEAD" {
@@ -1176,6 +1704,20 @@ fn handle_connection(
                 ),
             );
         }
+    }
+
+    if let Some((host, what)) = host_detail::route(path) {
+        let limit = parse_query_param(query, "limit").and_then(|l| l.parse().ok());
+        let (status, body) = host_detail::get(&ws, &conn, &host, what, limit);
+        return write_response_with_opt_cookie(&mut stream, status, status_reason(status), "application/json", body.to_string().as_bytes(), accept_gzip, renew_cookie.as_deref());
+    }
+
+    if path == "/api/terminal/screen" {
+        let peer = parse_query_param(query, "peer").unwrap_or_default();
+        let have = parse_query_param(query, "have").unwrap_or_default();
+        let reply = terminal::Operator::from(&caller, has_session_header)
+            .and_then(|who| terminal::screen(&ws, &conn, &who, &peer, &have));
+        return write_terminal_reply(&mut stream, reply, accept_gzip, renew_cookie.as_deref());
     }
 
     if path == "/api/auth/passkeys" {
@@ -1258,7 +1800,7 @@ fn handle_connection(
         }
         "/" | "/index.html" | "/manifest.webmanifest" | "/sw.js" | "/icon-180.png"
         | "/icon-192.png" | "/icon-512.png" | "/apple-touch-icon.png" => {
-            serve_static_asset(&mut stream, &ws, path, accept_gzip)
+            serve_static_asset(&mut stream, &ws, path, query, accept_gzip, accept_br, &if_none_match_hdr)
         }
         "/api/operator/asks" => match build_operator_asks_json(&ws) {
             Ok(body) => write_response_with_opt_cookie(
@@ -1399,7 +1941,7 @@ fn handle_connection(
                 let kind = parse_query_param(query, "kind").filter(|s| !s.is_empty());
                 let repo = parse_query_param(query, "repo").filter(|s| !s.is_empty());
                 let now = parse_query_param(query, "now").filter(|s| !s.is_empty());
-                crate::github_intake::thread_list_payload(&conn, role.as_deref(), unread, &sort,
+                crate::github_intake::thread_list_payload(&conn, &ws.config.github, role.as_deref(), unread, &sort,
                     limit.unwrap_or(50), offset, crate::github_intake::ThreadListFilters {
                         activity: activity.as_deref(), state: state.as_deref(),
                         kind: kind.as_deref(), repo: repo.as_deref(), now: now.as_deref(),
@@ -1611,21 +2153,21 @@ fn handle_connection(
             }
         }
         "/api/snapshot" | "/api/overview" => {
-            let slim = parse_bool_param(query, "slim");
-            let include_series = !slim || parse_bool_param(query, "series");
-            match build_snapshot_json_opts(&ws, slim, include_series) {
-                Ok(body) => write_response_with_opt_cookie(
-                    &mut stream,
-                    200,
-                    "OK",
-                    "application/json",
-                    body.as_bytes(),
-                    accept_gzip,
-                    renew_cookie.as_deref(),
-                ),
-                Err(e) => write_json_error(&mut stream, 500, &e.to_string()),
-            }
+            serve_snapshot(&mut stream, &ws, &version, query, &if_none_match_hdr, accept_gzip, renew_cookie.as_deref())
         }
+        "/api/series" => serve_series(&mut stream, &ws, &if_none_match_hdr, accept_gzip, renew_cookie.as_deref()),
+        "/api/history" => match build_history_json(&ws, query) {
+            Ok(body) => write_response_with_opt_cookie(
+                &mut stream,
+                200,
+                "OK",
+                "application/json",
+                body.as_bytes(),
+                accept_gzip,
+                renew_cookie.as_deref(),
+            ),
+            Err((status, msg)) => write_json_error(&mut stream, status, &msg),
+        },
         "/api/colab" => match db::open_workspace_db(&ws)
             .and_then(|conn| crate::colab::build_colab_overview(&ws, &conn))
             .and_then(|ov| Ok(serde_json::to_string(&ov)?))
@@ -1641,18 +2183,15 @@ fn handle_connection(
             ),
             Err(e) => write_json_error(&mut stream, 500, &e.to_string()),
         },
-        "/api/panes" => match build_panes_json(&ws) {
-            Ok(body) => write_response_with_opt_cookie(
-                &mut stream,
-                200,
-                "OK",
-                "application/json",
-                body.as_bytes(),
-                accept_gzip,
-                renew_cookie.as_deref(),
-            ),
-            Err(e) => write_json_error(&mut stream, 500, &e.to_string()),
-        },
+        "/api/panes" => serve_panes(&mut stream, &ws, query, &if_none_match_hdr, accept_gzip, renew_cookie.as_deref()),
+        "/api/panes/stream" => {
+            let (peers, form) = match pane_query(query) {
+                Ok((Some(peers), form)) => (peers, form),
+                Ok((None, _)) => return write_json_error(&mut stream, 400, "missing ?peers= parameter"),
+                Err(msg) => return write_json_error(&mut stream, 400, msg),
+            };
+            handle_panes_sse_stream(&mut stream, &ws, &stop, &peers, form, renew_cookie.as_deref(), sse_auth.as_ref())
+        }
         "/api/budget" => match build_budget_json(&ws) {
             Ok(body) => write_response_with_opt_cookie(
                 &mut stream,
@@ -1690,6 +2229,15 @@ fn handle_connection(
             let raw = parse_bool_param(query, "raw");
             serve_artifact(&mut stream, &ws, &rel, raw, accept_gzip, renew_cookie.as_deref())
         }
+        "/api/artifact-thumb" => {
+            let Some(rel) = parse_query_param(query, "path") else {
+                return write_json_error(&mut stream, 400, "missing ?path= parameter");
+            };
+            let Some(w) = artifact::artifact_thumb_width(parse_query_param(query, "w").as_deref()) else {
+                return write_json_error(&mut stream, 400, "w must be 160 or 320");
+            };
+            serve_artifact_thumb(&mut stream, &ws, &rel, w, renew_cookie.as_deref())
+        }
         "/api/job-log" => {
             let Some(id_s) = parse_query_param(query, "id") else {
                 return write_json_error(&mut stream, 400, "missing ?id= parameter");
@@ -1701,15 +2249,18 @@ fn handle_connection(
             serve_job_log(&mut stream, &ws, &id_s, lines, accept_gzip, renew_cookie.as_deref())
         }
         "/api/stream" => {
-            let slim = parse_bool_param(query, "slim");
-            let include_series = !slim || parse_bool_param(query, "series");
+            let variant = snapshot_variant(query);
+            let tick_mode = parse_bool_param(query, "hb");
+            // Contract rev 4 §11 (#534): `panes=0` means this stream carries no console frames.
+            let with_panes = parse_query_param(query, "panes").as_deref() != Some("0");
             handle_sse_stream(
                 &mut stream,
                 &ws,
                 &stop,
                 &version,
-                slim,
-                include_series,
+                variant,
+                tick_mode,
+                with_panes,
                 renew_cookie.as_deref(),
                 sse_auth.as_ref(),
             )
@@ -1962,14 +2513,45 @@ fn handle_session_sse_stream(
     Ok(())
 }
 
+/// What a stream last read the shared build for: the server version, the change fingerprint and the newest saved
+/// edit, and whether a read is still owed. The marks advance only when the build was read; a failed read leaves one
+/// owed, whatever called for it (a moved mark, new chat or the first pass), so it is tried again on the next pass
+/// instead of using up the change (#543, reviews #1495 finding 7 and #1510 finding 1).
+#[derive(Default)]
+struct StreamMarks {
+    ver: u64,
+    fingerprint: String,
+    edit: u64,
+    owed: bool,
+}
+
+impl StreamMarks {
+    /// Is a read due: did anything the shared build depends on move since the stream last read it, or did the last
+    /// read fail?
+    fn due(&self, (ver, fingerprint, edit): (u64, &str, u64)) -> bool {
+        self.owed || ver != self.ver || fingerprint != self.fingerprint || edit != self.edit
+    }
+
+    /// Read the build for `cur`; the marks move to `cur` only if it succeeds, else a read stays owed.
+    fn look<T>(&mut self, (ver, fingerprint, edit): (u64, &str, u64), build: impl FnOnce() -> Result<T>) -> Option<T> {
+        let Ok(got) = build() else {
+            self.owed = true;
+            return None;
+        };
+        *self = StreamMarks { ver, fingerprint: fingerprint.to_string(), edit, owed: false };
+        Some(got)
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn handle_sse_stream(
     stream: &mut TcpStream,
     ws: &Workspace,
     stop: &Arc<AtomicBool>,
     version: &Arc<AtomicU64>,
-    slim: bool,
-    include_series: bool,
+    variant: snapshot_hub::Variant,
+    tick_mode: bool,
+    with_panes: bool,
     renew_cookie: Option<&str>,
     sse_auth: Option<&SseStreamAuth>,
 ) -> Result<()> {
@@ -1983,8 +2565,13 @@ fn handle_sse_stream(
     stream.write_all(headers.as_bytes())?;
     stream.flush()?;
 
-    let mut last_ver = 0u64;
-    let mut last_pane_hash = String::new();
+    let mut marks = StreamMarks::default();
+    let mut fingerprint = String::new();
+    let hub = snapshot_hub::hub_for(&ws.db_path, version);
+    // The published hash this stream sent last (contract §1: the next tick's `base_hash`).
+    let mut last_sent_hash: Option<String> = None;
+    let mut last_pane_hash: Option<String> = None;
+    let mut last_pane_updated_at: Option<BTreeMap<String, String>> = None;
     let mut last_chat_msg_id: i64 = db::open_workspace_db(ws)
         .ok()
         .and_then(|c| {
@@ -2004,11 +2591,12 @@ fn handle_sse_stream(
         }
         let mut chat_changed = false;
         if let Ok(conn) = db::open_workspace_db(ws) {
+            fingerprint = change_fingerprint(&conn);
             let batch = conn
                 .prepare(
                     "SELECT id, thread_id, from_peer, to_peer, kind, priority, subject, body,
                             item_id, tier_hint, artifact_path, created_at, read_at, acked_at,
-                            delivered_at, reply_to, attachments_json, context_refs_json
+                            delivered_at, reply_to, attachments_json, context_refs_json, client_id
                      FROM messages
                      WHERE (from_peer = 'operator' OR to_peer = 'operator') AND id > ?1
                      ORDER BY id ASC LIMIT 20",
@@ -2032,6 +2620,7 @@ fn handle_sse_stream(
                             r.get::<_, Option<i64>>(15)?,
                             r.get::<_, Option<String>>(16)?,
                             r.get::<_, Option<String>>(17)?,
+                            r.get::<_, Option<String>>(18)?,
                         ))
                     })
                     .ok()
@@ -2058,7 +2647,9 @@ fn handle_sse_stream(
                     reply_to,
                     attachments_json,
                     context_refs_json,
+                    client_id,
                 ) = r;
+                let system = operator::is_system_message(&from, client_id.as_deref());
                 last_chat_msg_id = last_chat_msg_id.max(id);
                 chat_changed = true;
                 let peer = if from == "operator" { to.clone() } else { from.clone() };
@@ -2083,6 +2674,7 @@ fn handle_sse_stream(
                         "ask_id": null,
                         "artifact_path": artifact_path,
                         "reply_to": reply_to,
+                        "system": system,
                         "attachments": attachments,
                         "context_refs": context_refs,
                     }
@@ -2095,27 +2687,90 @@ fn handle_sse_stream(
         }
 
         let cur_ver = version.load(Ordering::Relaxed);
-        if cur_ver != last_ver || chat_changed || ticks == 0 {
+        let cur_edit = LAST_EDIT_SNAPSHOT_N.load(Ordering::SeqCst);
+        // A version bump (collector pass or saved edit), a saved edit's snapshot id, or a write to chat, mail, events,
+        // items, merges, reviews or asks (the fingerprint) all mean: look at the shared build now.
+        let cur = (cur_ver, fingerprint.as_str(), cur_edit);
+        if marks.due(cur) || chat_changed || ticks == 0 {
             if !sse_session_still_active(ws, sse_auth) {
                 break;
             }
-            last_ver = cur_ver;
-            if let Ok(snap) = build_snapshot_json_opts(ws, slim, include_series) {
-                let frame = format!("event: snapshot\ndata: {snap}\n\n");
+            let looked = marks.look(cur, || shared_snapshot(ws, version, variant));
+            if looked.is_none() && ticks % 5 == 0 {
+                // The build failed: it is tried again on the next pass; keep the connection alive meanwhile.
+                if stream.write_all(b": keepalive\n\n").is_err() || stream.flush().is_err() {
+                    break;
+                }
+            }
+            if let Some((_, built)) = looked {
+                let frame = if tick_mode {
+                    // Contract §1: a small change notice; the page fetches what it needs (with `since=`).
+                    let changed = match last_sent_hash.as_deref() {
+                        None => None,
+                        Some(base) if base == built.hash => Some(Vec::new()),
+                        Some(base) => hub.changes_since(variant, base, &built).map(|ch| {
+                            let mut c = ch.changed;
+                            c.extend(ch.removed);
+                            c
+                        }),
+                    };
+                    let tick_ev = serde_json::json!({
+                        "server_time": now_iso(),
+                        "snapshot_hash": built.hash,
+                        "snapshot_id": built.snapshot_id,
+                        "rev": built.rev,
+                        "base_hash": last_sent_hash,
+                        "changed": changed,
+                    });
+                    format!("event: tick\ndata: {tick_ev}\n\n")
+                } else {
+                    // Legacy streams (no `hb=1`) keep getting the whole snapshot on every pass.
+                    format!("event: snapshot\ndata: {}\n\n", built.body())
+                };
+                last_sent_hash = Some(built.hash.clone());
                 if stream.write_all(frame.as_bytes()).is_err() || stream.flush().is_err() {
                     break;
                 }
             }
-            if let Ok(panes) = build_panes_json(ws) {
-                let h = hash_str(&panes);
-                if h != last_pane_hash {
-                    if !sse_session_still_active(ws, sse_auth) {
-                        break;
+            let pane_delta = if with_panes {
+                poll_panes_delta(ws, last_pane_hash.as_deref(), last_pane_updated_at.as_ref()).ok()
+            } else {
+                None // `panes=0`: the pane rows are not even read
+            };
+            if let Some(delta) = pane_delta {
+                match delta {
+                    PanesDelta::Unchanged => {}
+                    PanesDelta::MetaOnly {
+                        updated_at,
+                        redaction_rev,
+                    } => {
+                        if !sse_session_still_active(ws, sse_auth) {
+                            break;
+                        }
+                        let meta = serde_json::json!({
+                            "updated_at": &updated_at,
+                            "redaction_rev": redaction_rev,
+                        });
+                        last_pane_updated_at = Some(updated_at);
+                        let frame = format!("event: panes_meta\ndata: {meta}\n\n");
+                        if stream.write_all(frame.as_bytes()).is_err() || stream.flush().is_err() {
+                            break;
+                        }
                     }
-                    last_pane_hash = h;
-                    let frame = format!("event: panes\ndata: {panes}\n\n");
-                    if stream.write_all(frame.as_bytes()).is_err() || stream.flush().is_err() {
-                        break;
+                    PanesDelta::Full {
+                        fingerprint,
+                        updated_at,
+                        json,
+                    } => {
+                        if !sse_session_still_active(ws, sse_auth) {
+                            break;
+                        }
+                        last_pane_hash = Some(fingerprint);
+                        last_pane_updated_at = Some(updated_at);
+                        let frame = format!("event: panes\ndata: {json}\n\n");
+                        if stream.write_all(frame.as_bytes()).is_err() || stream.flush().is_err() {
+                            break;
+                        }
                     }
                 }
             }
@@ -2133,6 +2788,91 @@ fn handle_sse_stream(
     Ok(())
 }
 
+/// Item #123: raw job files (see `jobs::is_raw_job_file_rel`) are refused, before and after following links.
+const RAW_JOB_FILE_REFUSAL: &str =
+    "raw job logs, scripts, and unit files are not served via /api/artifact; open the job page instead";
+
+/// The file a `?path=` under work/data names, after every check `/api/artifact` makes: no private OCR diagnostics and
+/// no raw job files (by name, and again by where the path leads once links are followed), nothing outside the
+/// artifact store, and only a real file. `/api/artifact-thumb` uses the same checks.
+fn resolve_served_artifact(ws: &Workspace, rel_raw: &str) -> std::result::Result<(String, std::path::PathBuf), (u16, &'static str)> {
+    const PRIVATE_OCR: &str = "private OCR diagnostic files are never served via /api/artifact";
+    const OUTSIDE: &str = "path outside artifacts directory forbidden";
+    let rel = url_decode(rel_raw);
+    if crate::ocr::is_private_ocr_diag_rel(&rel) {
+        return Err((403, PRIVATE_OCR));
+    }
+    if jobs::is_raw_job_file_rel(&rel) {
+        return Err((403, RAW_JOB_FILE_REFUSAL));
+    }
+    if rel.contains("..") || rel.starts_with('/') {
+        return Err((403, OUTSIDE));
+    }
+    let candidate = if rel.starts_with("data/") {
+        ws.work_dir.join(&rel)
+    } else {
+        ws.data_dir.join(&rel)
+    };
+    let Ok(base) = ws.data_dir.canonicalize() else {
+        return Err((404, "artifacts directory not initialized"));
+    };
+    let Ok(resolved) = candidate.canonicalize() else {
+        return Err((404, "artifact not found"));
+    };
+    if crate::ocr::is_private_ocr_diag_path(ws, &resolved) {
+        return Err((403, PRIVATE_OCR));
+    }
+    if jobs::is_raw_job_file_path(ws, &resolved) {
+        return Err((403, RAW_JOB_FILE_REFUSAL));
+    }
+    if !resolved.starts_with(&base) || !resolved.is_file() {
+        return Err((403, OUTSIDE));
+    }
+    Ok((rel, resolved))
+}
+
+/// `GET /api/artifact-thumb?path=<under work/data>&w=160|320`: a small PNG of an image artifact.
+/// The answer is `no-store`, like every other artifact and attachment answer: nothing readable stays in a browser
+/// that is later signed out. Repeats are fast because finished previews are kept, bounded, in this process.
+/// Two previews are made at a time; a request beyond that waits here for its turn (bounded in time and in number,
+/// see `artifact::ThumbGate`), so the page uses plain `<img>` tags and the browser's own connection limit.
+fn serve_artifact_thumb(
+    stream: &mut TcpStream,
+    ws: &Workspace,
+    rel_raw: &str,
+    w: u32,
+    renew_cookie: Option<&str>,
+) -> Result<()> {
+    let resolved = match resolve_served_artifact(ws, rel_raw) {
+        Ok((_, path)) => path,
+        Err((status, msg)) => return write_json_error(stream, status, msg),
+    };
+    let bytes = match artifact::build_artifact_thumb(&resolved, w) {
+        Ok(b) => b,
+        Err(e) if e.status == 503 => {
+            let body = serde_json::json!({ "error": e.message }).to_string();
+            let header = format!(
+                "HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\nContent-Length: {}\r\nRetry-After: 1\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            stream.write_all(header.as_bytes())?;
+            stream.write_all(body.as_bytes())?;
+            stream.flush()?;
+            return Ok(());
+        }
+        Err(e) => return write_json_error(stream, e.status, e.message),
+    };
+    let cookie_line = renew_cookie.map(|c| format!("Set-Cookie: {c}\r\n")).unwrap_or_default();
+    let header = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: {}\r\nContent-Disposition: inline\r\nX-Content-Type-Options: nosniff\r\nCache-Control: no-store\r\n{cookie_line}Connection: close\r\n\r\n",
+        bytes.len()
+    );
+    stream.write_all(header.as_bytes())?;
+    stream.write_all(&bytes)?;
+    stream.flush()?;
+    Ok(())
+}
+
 fn serve_artifact(
     stream: &mut TcpStream,
     ws: &Workspace,
@@ -2141,38 +2881,10 @@ fn serve_artifact(
     accept_gzip: bool,
     renew_cookie: Option<&str>,
 ) -> Result<()> {
-    let rel = url_decode(rel_raw);
-    if crate::ocr::is_private_ocr_diag_rel(&rel) {
-        return write_json_error(
-            stream,
-            403,
-            "private OCR diagnostic files are never served via /api/artifact",
-        );
-    }
-    if rel.contains("..") || rel.starts_with('/') {
-        return write_json_error(stream, 403, "path outside artifacts directory forbidden");
-    }
-    let candidate = if rel.starts_with("data/") {
-        ws.work_dir.join(&rel)
-    } else {
-        ws.data_dir.join(&rel)
+    let (rel, resolved) = match resolve_served_artifact(ws, rel_raw) {
+        Ok(found) => found,
+        Err((status, msg)) => return write_json_error(stream, status, msg),
     };
-    let Ok(base) = ws.data_dir.canonicalize() else {
-        return write_json_error(stream, 404, "artifacts directory not initialized");
-    };
-    let Ok(resolved) = candidate.canonicalize() else {
-        return write_json_error(stream, 404, "artifact not found");
-    };
-    if crate::ocr::is_private_ocr_diag_path(ws, &resolved) {
-        return write_json_error(
-            stream,
-            403,
-            "private OCR diagnostic files are never served via /api/artifact",
-        );
-    }
-    if !resolved.starts_with(&base) || !resolved.is_file() {
-        return write_json_error(stream, 403, "path outside artifacts directory forbidden");
-    }
     if raw_mode {
         // §1.2 (`artifact.raw`): ONLY safe raster images may be served raw; NEVER svg/html/scripts!
         let ext = resolved
@@ -2248,9 +2960,9 @@ fn serve_job_log(
         Ok(j) => j,
         Err(e) => return write_json_error(stream, 404, &e.to_string()),
     };
-    let raw_content = jobs::read_job_logs(ws, &conn, &job.id.to_string(), lines)
+    let raw_content = jobs::read_job_logs_for_api(ws, &job, lines)
         .unwrap_or_else(|e| format!("(failed reading log: {e})"));
-    let content = sessions::redact_secrets_for_workspace(ws, &raw_content);
+    let content = redact_then_cut_job_log(ws, &raw_content, lines);
     let payload = serde_json::json!({
         "id": job.id,
         "name": job.name,
@@ -2271,6 +2983,14 @@ fn serve_job_log(
         accept_gzip,
         renew_cookie,
     )
+}
+
+/// Item #123: the log was read with `jobs::API_JOB_LOG_OVERLAP_LINES` extra lines above the `lines` asked for.
+/// Redact all of it first, so a secret that starts above the cut is seen whole, then keep the last `lines`.
+fn redact_then_cut_job_log(ws: &Workspace, raw: &str, lines: usize) -> String {
+    let redacted = sessions::redact_secrets_for_workspace(ws, raw);
+    let all: Vec<&str> = redacted.lines().collect();
+    all[all.len().saturating_sub(lines)..].join("\n")
 }
 
 fn build_peer_detail_json(ws: &Workspace, peer_id: &str) -> Result<String> {
@@ -2363,12 +3083,209 @@ pub fn build_snapshot_json(ws: &Workspace) -> Result<String> {
     build_snapshot_json_opts(ws, false, true)
 }
 
+/// One snapshot variant, built fresh (no shared build); for tests and measurement tools.
+pub fn build_snapshot_json_variant(ws: &Workspace, variant: snapshot_hub::Variant) -> Result<String> {
+    let (payload, _, _) = build_snapshot_variant(ws, variant)?;
+    Ok(serde_json::to_string(&payload)?)
+}
+
 pub fn build_snapshot_json_opts(ws: &Workspace, slim: bool, include_series: bool) -> Result<String> {
+    let (payload, _, _) = build_snapshot_value_opts(ws, slim, include_series)?;
+    Ok(serde_json::to_string(&payload)?)
+}
+
+fn hash_snapshot_value<H: Hasher>(v: &serde_json::Value, section: Option<&str>, h: &mut H) {
+    match v {
+        serde_json::Value::Null => 0u8.hash(h),
+        serde_json::Value::Bool(b) => {
+            1u8.hash(h);
+            b.hash(h);
+        }
+        serde_json::Value::Number(n) => {
+            2u8.hash(h);
+            n.to_string().hash(h);
+        }
+        serde_json::Value::String(s) => {
+            3u8.hash(h);
+            s.len().hash(h);
+            s.hash(h);
+        }
+        serde_json::Value::Array(arr) => {
+            4u8.hash(h);
+            arr.len().hash(h);
+            for item in arr {
+                hash_snapshot_value(item, section, h);
+            }
+        }
+        serde_json::Value::Object(map) => {
+            5u8.hash(h);
+            for (k, val) in map {
+                // Skip pure wall-clock and self-referential hash fields, and the build's ID.
+                if section.is_none() && (k == "server_time" || k == "snapshot_hash" || k == "snapshot_id") {
+                    continue;
+                }
+                if section == Some("budget") && k == "generated_at" {
+                    continue;
+                }
+                k.len().hash(h);
+                k.hash(h);
+                if section == Some("peers") && k == "oldest_unacked_age_secs" {
+                    if let Some(secs) = val.as_i64() {
+                        // Dashboard alerts strictly when oldest_unacked_age_secs > 900 (displayed in whole minutes).
+                        let bucket = if secs > 900 { (1u8, secs / 60) } else { (0u8, 0i64) };
+                        bucket.hash(h);
+                        continue;
+                    }
+                }
+                if section == Some("ocr") && k == "remaining_secs" {
+                    if let Some(secs) = val.as_i64() {
+                        (secs / 15).hash(h);
+                        continue;
+                    }
+                }
+                if section == Some("colab") && k == "age_secs" {
+                    if let Some(secs) = val.as_i64() {
+                        (secs / 60).hash(h);
+                        continue;
+                    }
+                }
+                let child_section = if section.is_none() { Some(k.as_str()) } else { section };
+                hash_snapshot_value(val, child_section, h);
+            }
+            0xffu8.hash(h);
+        }
+    }
+}
+
+pub fn snapshot_content_hash(payload: &serde_json::Value) -> u64 {
+    let mut h = DefaultHasher::new();
+    hash_snapshot_value(payload, None, &mut h);
+    h.finish()
+}
+
+/// `"<run>:<n>"`, kept only in memory: `run` is random for each process, and `n` counts up. A build takes one before
+/// its first read, and a saved edit takes one after its commit. So in one run, a build with a higher `n` has that edit.
+/// Saved edits call this. A shared build (`snapshot_hub`) that started before an edit took its number is never reused
+/// after it, so a page that applied the edit's `snapshot_id` never gets an older build back.
+fn next_snapshot_id() -> String {
+    let (id, n) = take_snapshot_number();
+    LAST_EDIT_SNAPSHOT_N.fetch_max(n, Ordering::SeqCst);
+    id
+}
+
+static LAST_EDIT_SNAPSHOT_N: AtomicU64 = AtomicU64::new(0);
+
+fn take_snapshot_number() -> (String, u64) {
+    static RUN: OnceLock<String> = OnceLock::new();
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    let run = RUN.get_or_init(|| uuid::Uuid::new_v4().simple().to_string()[..12].to_string());
+    let n = NEXT.fetch_add(1, Ordering::SeqCst);
+    (format!("{run}:{n}"), n)
+}
+
+fn build_snapshot_value_opts(
+    ws: &Workspace,
+    slim: bool,
+    include_series: bool,
+) -> Result<(serde_json::Value, String, String)> {
+    build_snapshot_variant(ws, snapshot_hub::Variant { slim, series: include_series, bounded: false })
+}
+
+/// Closed item statuses, and finished merge statuses, for the bounded snapshot and `/api/history` (#528).
+const CLOSED_ITEM_STATUSES: [&str; 2] = ["done", "cancelled"];
+const FINISHED_MERGE_STATUSES: [&str; 2] = ["merged", "rejected"];
+/// How many closed items and finished merges a bounded snapshot keeps (newest first).
+const BOUNDED_CLOSED_ITEMS: usize = 50;
+const BOUNDED_FINISHED_MERGES: usize = 30;
+
+/// `/api/history` cursor: `<updated_at>~<id>` of the last row already sent.
+fn history_cursor(updated_at: &str, id: i64) -> String {
+    format!("{updated_at}~{id}")
+}
+
+/// A cursor from [`history_cursor`]: an `updated_at` timestamp (digits first, then only timestamp characters, at most
+/// 40) and a positive id. Anything else is refused (400).
+fn parse_history_cursor(raw: &str) -> Option<(String, i64)> {
+    let (at, id) = raw.rsplit_once('~')?;
+    let at_ok = (1..=40).contains(&at.len())
+        && at.starts_with(|c: char| c.is_ascii_digit())
+        && at.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | ':' | '.' | '+'));
+    let id: i64 = id.parse().ok().filter(|n| *n > 0)?;
+    at_ok.then(|| (at.to_string(), id))
+}
+
+/// Newest first by (`updated_at`, `id`).
+fn newest_first(a: (&str, i64), b: (&str, i64)) -> std::cmp::Ordering {
+    b.0.cmp(a.0).then(b.1.cmp(&a.1))
+}
+
+/// Bound the history in a snapshot (#528, contract section 5): every open item plus the newest closed ones; every
+/// unfinished merge plus the newest finished ones and any merge an included item or review needs. Returns the
+/// `history` key.
+fn bound_history(
+    items: &mut Vec<crate::models::WorkItem>,
+    merges: &mut Vec<crate::models::MergeEntry>,
+    reviews: &[crate::models::ReviewRecord],
+) -> serde_json::Value {
+    let mut closed: Vec<(&str, i64)> = items
+        .iter()
+        .filter(|i| CLOSED_ITEM_STATUSES.contains(&i.status.as_str()))
+        .map(|i| (i.updated_at.as_str(), i.id))
+        .collect();
+    closed.sort_by(|a, b| newest_first(*a, *b));
+    let items_total = closed.len();
+    let items_next = (items_total > BOUNDED_CLOSED_ITEMS)
+        .then(|| history_cursor(closed[BOUNDED_CLOSED_ITEMS - 1].0, closed[BOUNDED_CLOSED_ITEMS - 1].1));
+    let keep_items: std::collections::HashSet<i64> = closed.iter().take(BOUNDED_CLOSED_ITEMS).map(|c| c.1).collect();
+    items.retain(|i| !CLOSED_ITEM_STATUSES.contains(&i.status.as_str()) || keep_items.contains(&i.id));
+    let item_ids: std::collections::HashSet<i64> = items.iter().map(|i| i.id).collect();
+
+    let mut finished: Vec<(&str, i64)> = merges
+        .iter()
+        .filter(|m| FINISHED_MERGE_STATUSES.contains(&m.status.as_str()))
+        .map(|m| (m.updated_at.as_str(), m.id))
+        .collect();
+    finished.sort_by(|a, b| newest_first(*a, *b));
+    let merges_total = finished.len();
+    let merges_next = (merges_total > BOUNDED_FINISHED_MERGES)
+        .then(|| history_cursor(finished[BOUNDED_FINISHED_MERGES - 1].0, finished[BOUNDED_FINISHED_MERGES - 1].1));
+    let mut keep_merges: std::collections::HashSet<i64> =
+        finished.iter().take(BOUNDED_FINISHED_MERGES).map(|c| c.1).collect();
+    keep_merges.extend(reviews.iter().filter_map(|r| r.merge_id));
+    merges.retain(|m| {
+        !FINISHED_MERGE_STATUSES.contains(&m.status.as_str())
+            || keep_merges.contains(&m.id)
+            || m.item_id.is_some_and(|id| item_ids.contains(&id))
+    });
+    let merges_included = merges.iter().filter(|m| FINISHED_MERGE_STATUSES.contains(&m.status.as_str())).count();
+    serde_json::json!({
+        "items": { "closed_total": items_total, "closed_included": keep_items.len(), "next_before": items_next },
+        "merges": { "closed_total": merges_total, "closed_included": merges_included, "next_before": merges_next },
+    })
+}
+
+/// Cut closed asks' bodies like mail bodies (bounded snapshot only).
+fn truncate_closed_ask_bodies(payload: &mut serde_json::Value) {
+    if let Some(asks) = payload.get_mut("operator_asks").and_then(|v| v.as_array_mut()) {
+        for a in asks {
+            if let Some(obj) = a.as_object_mut() {
+                if obj.get("status").and_then(|s| s.as_str()) != Some("open") {
+                    slim_truncate_field(obj, "body", 300);
+                }
+            }
+        }
+    }
+}
+
+fn build_snapshot_variant(ws: &Workspace, variant: snapshot_hub::Variant) -> Result<(serde_json::Value, String, String)> {
+    let snapshot_hub::Variant { slim, series: include_series, bounded } = variant;
+    let bounded = bounded && slim;
+    let (snapshot_id, _) = take_snapshot_number(); // before the database is opened
     let mut conn = db::open_workspace_db(ws)?;
     let peers = cached_peer_health(ws, &conn)?;
     let budget = usage::compute_budget_report(ws, &conn)?;
     let milestones = load_milestones_with_counts(&conn)?;
-    let items = pm::list_items(
+    let mut items = pm::list_items(
         &conn,
         &pm::ItemFilter {
             include_closed: true,
@@ -2376,15 +3293,9 @@ pub fn build_snapshot_json_opts(ws: &Workspace, slim: bool, include_series: bool
         },
     )?;
     let deps = load_all_deps(&conn)?;
-    let merges = merge::list_merges(&conn, Some("all"))?;
-    let reviews = review::list_reviews(
-        &conn,
-        &review::ReviewFilter {
-            include_closed: true,
-            limit: 60,
-            ..Default::default()
-        },
-    )?;
+    let mut merges = merge::list_merges(&conn, Some("all"))?;
+    let reviews = review::list_reviews_for_dashboard(&conn, 60)?;
+    let history = bounded.then(|| bound_history(&mut items, &mut merges, &reviews));
     let resources = resource::resource_status(ws, &mut conn)?;
     let secret_literals = sessions::collect_known_secret_literals(ws);
     let mut recent_mail = mail::list_all_mail(&conn, None, None, 80)?;
@@ -2423,7 +3334,7 @@ pub fn build_snapshot_json_opts(ws: &Workspace, slim: bool, include_series: bool
         s.brief = sessions::redact_secrets_with_literals(&s.brief, &secret_literals);
     }
     let token_series = if include_series {
-        load_token_series(&conn, 12)?
+        load_token_series(ws, &conn, 12)?
     } else {
         Vec::new()
     };
@@ -2433,9 +3344,9 @@ pub fn build_snapshot_json_opts(ws: &Workspace, slim: bool, include_series: bool
         Vec::new()
     };
     let gpu_history_series = if include_series {
-        load_gpu_history_series(&conn, Utc::now())?
+        gpu_history_series_cached(ws, &conn)?
     } else {
-        Vec::new()
+        Arc::new(Vec::new())
     };
     let host_telemetry = usage::read_external_host_telemetry(ws);
 
@@ -2451,13 +3362,38 @@ pub fn build_snapshot_json_opts(ws: &Workspace, slim: bool, include_series: bool
         .map(|k| k.vapid_public_key)
         .unwrap_or_default();
     let push_subscription_count = push::list_subscriptions(&conn).map(|v| v.len()).unwrap_or(0);
-    let summaries = summarizer::load_summary_map_for_workspace(ws, &conn).unwrap_or_default();
+    let summaries = if slim {
+        let mut scope = summarizer::SummaryScope {
+            include_globals: true,
+            include_all_link_artifacts: true,
+            ..Default::default()
+        };
+        scope.items.extend(items.iter().map(|x| x.id.to_string()));
+        scope.merges.extend(merges.iter().map(|x| x.id.to_string()));
+        scope.reviews.extend(reviews.iter().map(|x| x.id.to_string()));
+        scope.jobs.extend(all_jobs.iter().map(|x| x.id.to_string()));
+        scope.subagents.extend(all_subagents.iter().map(|x| x.id.clone()));
+        for m in &recent_mail {
+            scope.mail.insert(m.id.to_string());
+            if !m.thread_id.is_empty() {
+                scope.threads.insert(m.thread_id.clone());
+            }
+        }
+        scope.asks.extend(operator_asks.iter().map(|x| x.id.to_string()));
+        for a in &artifacts {
+            scope.artifacts.insert(a.rel_path.clone());
+        }
+        summarizer::load_summary_map_for_workspace_scoped(ws, &conn, &scope).unwrap_or_default()
+    } else {
+        summarizer::load_summary_map_for_workspace(ws, &conn).unwrap_or_default()
+    };
     let summarizer_health = summarizer::summarizer_health(ws, &conn);
     let last_event_id: i64 = conn
         .query_row("SELECT COALESCE(MAX(id), 0) FROM events", [], |r| r.get(0))
         .unwrap_or(0);
     let operator_read = operator::load_operator_read_state(&conn)?;
-    let digest = operator::compute_digest(&conn)?;
+    let completions = crate::completions::recent(&conn, crate::completions::LIMIT)?;
+    let job_events = crate::completions::job_events(&conn, crate::completions::JOB_EVENTS)?;
     let operator_chat = operator::load_operator_chat_overview(ws, &conn)?;
 
     let mut capabilities = vec![
@@ -2467,23 +3403,36 @@ pub fn build_snapshot_json_opts(ws: &Workspace, slim: bool, include_series: bool
         "summaries.queue_idempotent",
         "artifact.raw",
         "artifact.link",
-        "digest",
+        "completions",
+        "job_events",
         "read_marks",
         "chat",
         "push.deeplink",
         "session",
         "search",
         "auth.session",
+        "panes.stream",
         "budget.notices",
         "budget.refresh",
+        "budget.openrouter_refresh",
+        "budget.override",
+        "budget.burst",
         "budget.execution_bias",
         "lease.holder",
         "peer.health_dismiss",
         "job.retry_chain",
+        "host.detail",
         "chat.attachments",
         "chat.context",
         "item.detail",
         "stream.slim",
+        "stream.tick",
+        "stream.notice",
+        "snapshot.etag",
+        "snapshot.since",
+        "snapshot.bounded",
+        "series",
+        "prompt.alerts.evidence",
     ];
     if ws.config.dashboard.parsed_public_origin().is_some() {
         capabilities.push("auth.passkey");
@@ -2497,6 +3446,9 @@ pub fn build_snapshot_json_opts(ws: &Workspace, slim: bool, include_series: bool
     if ws.config.colab.enabled {
         capabilities.push("colab");
     }
+    if questions::available(ws) {
+        capabilities.push(questions::CAPABILITY_ITEM);
+    }
     if ws.config.ocr.is_configured() {
         capabilities.push("reviews.ocr");
         if ws.config.ocr.has_fallback_configured() {
@@ -2509,15 +3461,17 @@ pub fn build_snapshot_json_opts(ws: &Workspace, slim: bool, include_series: bool
     let colab = crate::colab::build_colab_overview(ws, &conn)?;
     let ocr_overview = crate::ocr::build_ocr_overview(ws, &conn)?;
 
+    let server_time = now_iso();
     let mut payload = serde_json::json!({
         "capabilities": capabilities,
-        "server_time": now_iso(),
+        "server_time": server_time,
         "hostname": hostname_string(),
         "project": ws.config.project.name,
         "master": ws.config.project.master,
         "integration_branch": ws.config.project.integration_branch,
         "github_repo": ws.config.github.repo,
         "peers": peers,
+        "prompt_alerts": prompt_alerts::summary_json(ws, &conn),
         "tiers": tier_map,
         "budget": budget,
         "colab": colab,
@@ -2534,12 +3488,13 @@ pub fn build_snapshot_json_opts(ws: &Workspace, slim: bool, include_series: bool
         "events": events,
         "last_event_id": last_event_id,
         "operator_read": operator_read,
-        "digest": digest,
+        "completions": completions,
+        "job_events": job_events,
         "operator_chat": operator_chat,
         "github_intake": github_intake,
         "token_series": token_series,
         "gpu_series": gpu_series,
-        "gpu_history_series": gpu_history_series,
+        "gpu_history_series": gpu_history_series.as_slice(),
         "host_telemetry": host_telemetry,
         "operator_asks": operator_asks,
         "open_operator_asks": open_operator_asks,
@@ -2553,7 +3508,303 @@ pub fn build_snapshot_json_opts(ws: &Workspace, slim: bool, include_series: bool
     if slim {
         apply_slim_transform(&mut payload, include_series);
     }
-    Ok(serde_json::to_string(&payload)?)
+    if let (Some(history), Some(root)) = (history, payload.as_object_mut()) {
+        root.insert("history".to_string(), history);
+        truncate_closed_ask_bodies(&mut payload);
+    }
+    let snap_hash = format!("{:016x}", snapshot_content_hash(&payload));
+    if let Some(root) = payload.as_object_mut() {
+        root.insert("snapshot_hash".to_string(), serde_json::Value::String(snap_hash.clone()));
+        root.insert("snapshot_id".to_string(), serde_json::Value::String(snapshot_id)); // never part of the hash
+    }
+    Ok((payload, server_time, snap_hash))
+}
+
+/// The rows whose changes must reach the page at once (agy's guard on #528: operator chat and asks, item, merge and
+/// review status), plus mail and events. Cheap (under 10 ms on the live database): max ids; count + newest
+/// `updated_at`; and for messages, how many are read, acked and delivered and the newest of each time, so a status
+/// change on an old message counts too (codex, review #1460). A shared build is never reused once this moves, and an open stream re-checks it every 1.2 s, so CLI
+/// writes show without waiting for the collector's next pass.
+fn change_fingerprint(conn: &Connection) -> String {
+    conn.query_row(
+        "SELECT (SELECT COALESCE(MAX(id), 0) FROM events) || '/' ||
+                (SELECT COALESCE(MAX(id), 0) || ':' || COUNT(read_at) || ':' || COUNT(acked_at) || ':' ||
+                        COUNT(delivered_at) || ':' || COALESCE(MAX(read_at), '') || ':' ||
+                        COALESCE(MAX(acked_at), '') || ':' || COALESCE(MAX(delivered_at), '') FROM messages) || '/' ||
+                (SELECT COUNT(*) || ':' || COALESCE(MAX(updated_at), '') FROM items) || '/' ||
+                (SELECT COUNT(*) || ':' || COALESCE(MAX(updated_at), '') FROM merges) || '/' ||
+                (SELECT COUNT(*) || ':' || COALESCE(MAX(updated_at), '') FROM reviews) || '/' ||
+                (SELECT COUNT(*) || ':' || COALESCE(MAX(updated_at), '') FROM operator_asks)",
+        [],
+        |r| r.get::<_, String>(0),
+    )
+    .unwrap_or_default()
+}
+
+/// The snapshot variant asked for by `slim`, `series` and `bounded` (contract §1, §5).
+fn snapshot_variant(query: Option<&str>) -> snapshot_hub::Variant {
+    let slim = parse_bool_param(query, "slim");
+    snapshot_hub::Variant {
+        slim,
+        series: !slim || parse_bool_param(query, "series"),
+        bounded: slim && parse_bool_param(query, "bounded"),
+    }
+}
+
+/// The shared build of `variant` for this server (one build per change for every client; see `snapshot_hub`).
+fn shared_snapshot(
+    ws: &Workspace,
+    version: &Arc<AtomicU64>,
+    variant: snapshot_hub::Variant,
+) -> Result<(Arc<snapshot_hub::Hub>, Arc<snapshot_hub::Built>)> {
+    let hub = snapshot_hub::hub_for(&ws.db_path, version);
+    let fresh = snapshot_hub::Freshness {
+        version: version.load(Ordering::SeqCst),
+        fingerprint: db::open_workspace_db(ws).map(|c| change_fingerprint(&c)).unwrap_or_default(),
+        edit_seq: LAST_EDIT_SNAPSHOT_N.load(Ordering::SeqCst),
+    };
+    let built = hub.get(variant, fresh, false, || {
+        let (value, server_time, _) = build_snapshot_variant(ws, variant)?;
+        let snapshot_id = value["snapshot_id"].as_str().unwrap_or_default().to_string();
+        Ok(snapshot_hub::Fresh { value, snapshot_id, server_time })
+    })?;
+    Ok((hub, built))
+}
+
+/// Does an `If-None-Match` header name this hash? Weak and strong forms, lists and `*` are accepted.
+fn etag_matches(if_none_match: &str, hash: &str) -> bool {
+    !hash.is_empty()
+        && if_none_match.split(',').any(|t| {
+            let t = t.trim();
+            t == "*" || t.trim_start_matches("W/").trim_matches('"') == hash
+        })
+}
+
+/// Headers for cacheable answers (#528): validators, cache policy and encoding.
+struct CacheHeaders<'a> {
+    etag: Option<&'a str>,
+    cache_control: &'a str,
+    encoding: Option<&'a str>,
+    vary_encoding: bool,
+    cookie: Option<&'a str>,
+}
+
+fn write_cacheable(
+    stream: &mut TcpStream,
+    status: u16,
+    content_type: &str,
+    body: &[u8],
+    h: &CacheHeaders<'_>,
+) -> Result<()> {
+    let mut head = format!("HTTP/1.1 {status} {}\r\n", status_reason(status));
+    if status != 304 {
+        head.push_str(&format!("Content-Type: {content_type}\r\nContent-Length: {}\r\n", body.len()));
+    }
+    if let Some(enc) = h.encoding {
+        head.push_str(&format!("Content-Encoding: {enc}\r\n"));
+    }
+    if h.vary_encoding {
+        head.push_str("Vary: Accept-Encoding\r\n");
+    }
+    if let Some(tag) = h.etag {
+        head.push_str(&format!("ETag: {tag}\r\n"));
+    }
+    head.push_str(&format!("Cache-Control: {}\r\n", h.cache_control));
+    if let Some(c) = h.cookie {
+        head.push_str(&format!("Set-Cookie: {c}\r\n"));
+    }
+    head.push_str("Connection: close\r\n\r\n");
+    stream.write_all(head.as_bytes())?;
+    if status != 304 {
+        stream.write_all(body)?;
+    }
+    stream.flush()?;
+    Ok(())
+}
+
+/// A JSON answer with an ETag: 304 when the client already holds it, otherwise gzip-6 when accepted.
+fn write_json_with_etag(
+    stream: &mut TcpStream,
+    raw: &[u8],
+    gz: Option<&[u8]>,
+    hash: &str,
+    if_none_match: &str,
+    accept_gzip: bool,
+    cookie: Option<&str>,
+) -> Result<()> {
+    let etag = format!("W/\"{hash}\"");
+    let mut h = CacheHeaders { etag: Some(&etag), cache_control: "private, no-cache", encoding: None, vary_encoding: true, cookie };
+    if etag_matches(if_none_match, hash) {
+        return write_cacheable(stream, 304, "application/json", b"", &h);
+    }
+    match gz.filter(|g| accept_gzip && !g.is_empty() && g.len() < raw.len()) {
+        Some(g) => {
+            h.encoding = Some("gzip");
+            write_cacheable(stream, 200, "application/json", g, &h)
+        }
+        None => write_cacheable(stream, 200, "application/json", raw, &h),
+    }
+}
+
+/// The `since=` answer (contract §4): changed sections whole in `data`, except patchable map sections, which go entry
+/// by entry in `patch` (`null` deletes an entry).
+pub fn partial_snapshot_json(base: &str, built: &snapshot_hub::Built, ch: &snapshot_hub::Changes) -> String {
+    let mut data = serde_json::Map::new();
+    let mut patch = serde_json::Map::new();
+    for k in &ch.changed {
+        let Some(v) = built.value.get(k) else { continue };
+        match ch.patches.get(k) {
+            Some((set, del)) => {
+                let mut by_type: serde_json::Map<String, serde_json::Value> = serde_json::Map::new();
+                for (t, id) in set {
+                    let entry = v.get(t).and_then(|m| m.get(id)).cloned().unwrap_or(serde_json::Value::Null);
+                    let m = by_type.entry(t.clone()).or_insert_with(|| serde_json::json!({}));
+                    m[id] = entry;
+                }
+                for (t, id) in del {
+                    let m = by_type.entry(t.clone()).or_insert_with(|| serde_json::json!({}));
+                    m[id] = serde_json::Value::Null;
+                }
+                patch.insert(k.clone(), serde_json::Value::Object(by_type));
+            }
+            None => {
+                data.insert(k.clone(), v.clone());
+            }
+        }
+    }
+    serde_json::json!({
+        "partial": true,
+        "base_hash": base,
+        "snapshot_hash": built.hash,
+        "snapshot_id": built.snapshot_id,
+        "server_time": built.server_time,
+        "rev": built.rev,
+        "changed": ch.changed,
+        "removed": ch.removed,
+        "data": data,
+        "patch": patch,
+    })
+    .to_string()
+}
+
+/// `GET /api/snapshot` (contract §3-§5): the shared build, with ETag/304, and `since=` partial reads.
+fn serve_snapshot(
+    stream: &mut TcpStream,
+    ws: &Workspace,
+    version: &Arc<AtomicU64>,
+    query: Option<&str>,
+    if_none_match: &str,
+    accept_gzip: bool,
+    cookie: Option<&str>,
+) -> Result<()> {
+    let variant = snapshot_variant(query);
+    let (hub, built) = match shared_snapshot(ws, version, variant) {
+        Ok(x) => x,
+        Err(e) => return write_json_error(stream, 500, &e.to_string()),
+    };
+    if let Some(since) = parse_query_param(query, "since").filter(|s| !s.is_empty()) {
+        if since == built.hash {
+            let etag = format!("W/\"{}\"", built.hash);
+            let h = CacheHeaders { etag: Some(&etag), cache_control: "private, no-cache", encoding: None, vary_encoding: true, cookie };
+            return write_cacheable(stream, 304, "application/json", b"", &h);
+        }
+        if let Some(ch) = hub.changes_since(variant, &since, &built) {
+            let body = partial_snapshot_json(&since, &built, &ch);
+            let gz = snapshot_hub::gzip6(body.as_bytes());
+            let mut h = CacheHeaders { etag: None, cache_control: "no-store", encoding: None, vary_encoding: true, cookie };
+            if accept_gzip && !gz.is_empty() && gz.len() < body.len() {
+                h.encoding = Some("gzip");
+                return write_cacheable(stream, 200, "application/json", &gz, &h);
+            }
+            return write_cacheable(stream, 200, "application/json", body.as_bytes(), &h);
+        }
+    }
+    let gz = accept_gzip.then(|| built.gzip());
+    write_json_with_etag(stream, built.body().as_bytes(), gz, &built.hash, if_none_match, accept_gzip, cookie)
+}
+
+/// `GET /api/series` (contract §6): the chart series alone, with ETag/304.
+fn serve_series(
+    stream: &mut TcpStream,
+    ws: &Workspace,
+    if_none_match: &str,
+    accept_gzip: bool,
+    cookie: Option<&str>,
+) -> Result<()> {
+    let built = (|| -> Result<String> {
+        let conn = db::open_workspace_db(ws)?;
+        let token_series = load_token_series(ws, &conn, 12)?;
+        let gpu_series = load_gpu_series(&conn, 120)?;
+        let gpu_history_series = gpu_history_series_cached(ws, &conn)?;
+        Ok(serde_json::json!({
+            "token_series": token_series,
+            "gpu_series": gpu_series,
+            "gpu_history_series": gpu_history_series.as_slice(),
+        })
+        .to_string())
+    })();
+    let content = match built {
+        Ok(c) => c,
+        Err(e) => return write_json_error(stream, 500, &e.to_string()),
+    };
+    let hash = format!("{:016x}", {
+        let mut h = DefaultHasher::new();
+        content.hash(&mut h);
+        h.finish()
+    });
+    // `server_time` first, outside the hash: the same series keep their ETag.
+    let body = format!("{{\"server_time\":{},{}", serde_json::Value::String(now_iso()), &content[1..]);
+    let gz = accept_gzip.then(|| snapshot_hub::gzip6(body.as_bytes()));
+    write_json_with_etag(stream, body.as_bytes(), gz.as_deref(), &hash, if_none_match, accept_gzip, cookie)
+}
+
+/// `GET /api/history?kind=items|merges&before=<cursor>&limit=<n>` (contract §5): closed items or finished merges,
+/// newest first by (`updated_at`, `id`), strictly older than the cursor.
+fn build_history_json(ws: &Workspace, query: Option<&str>) -> std::result::Result<String, (u16, String)> {
+    let kind = parse_query_param(query, "kind").unwrap_or_default();
+    let before = match parse_query_param(query, "before").filter(|b| !b.is_empty()) {
+        Some(raw) => Some(parse_history_cursor(&raw).ok_or((400, "malformed before cursor".to_string()))?),
+        None => None,
+    };
+    let limit = parse_query_param(query, "limit").and_then(|l| l.parse::<usize>().ok()).unwrap_or(50).clamp(1, 200);
+    let before = before.as_ref().map(|(at, id)| (at.as_str(), *id));
+    let fail = |e: anyhow::Error| (500u16, e.to_string());
+    let conn = db::open_workspace_db(ws).map_err(fail)?;
+    let mut scope = summarizer::SummaryScope::default();
+    // SQLite filters, orders and limits each page (#543); one row past the limit tells whether there is another page.
+    let (summary_key, mut rows, next): (&str, Vec<serde_json::Value>, Option<String>) = match kind.as_str() {
+        "items" => {
+            let mut all = pm::list_items_page(&conn, &CLOSED_ITEM_STATUSES, before, limit + 1).map_err(fail)?;
+            let more = all.len() > limit;
+            all.truncate(limit);
+            let next = more.then(|| all.last().map(|i| history_cursor(&i.updated_at, i.id))).flatten();
+            scope.items.extend(all.iter().map(|i| i.id.to_string()));
+            ("item", all.iter().filter_map(|i| serde_json::to_value(i).ok()).collect(), next)
+        }
+        "merges" => {
+            let mut all = merge::list_merges_page(&conn, &FINISHED_MERGE_STATUSES, before, limit + 1).map_err(fail)?;
+            let more = all.len() > limit;
+            all.truncate(limit);
+            let next = more.then(|| all.last().map(|m| history_cursor(&m.updated_at, m.id))).flatten();
+            scope.merges.extend(all.iter().map(|m| m.id.to_string()));
+            ("merge", all.iter().filter_map(|m| serde_json::to_value(m).ok()).collect(), next)
+        }
+        _ => return Err((400, "kind must be items or merges".to_string())),
+    };
+    for r in &mut rows {
+        if let Some(obj) = r.as_object_mut() {
+            slim_truncate_field(obj, "body", 300);
+        }
+    }
+    let mut summaries = summarizer::load_summary_map_for_workspace_scoped(ws, &conn, &scope).unwrap_or_default();
+    let mine = summaries.remove(summary_key).unwrap_or_default();
+    Ok(serde_json::json!({
+        "kind": kind,
+        "rows": rows,
+        "summaries": { summary_key: mine },
+        "next_before": next,
+    })
+    .to_string())
 }
 
 fn build_operator_asks_json(ws: &Workspace) -> Result<String> {
@@ -2572,13 +3823,48 @@ fn build_operator_asks_json(ws: &Workspace) -> Result<String> {
 }
 
 #[allow(clippy::too_many_arguments)]
+/// `POST /api/push/subscribe`, after the request was authorized and its body was read.
+fn handle_push_subscribe(
+    stream: &mut TcpStream,
+    conn: &Connection,
+    version: &Arc<AtomicU64>,
+    start: &auth::WriteStart,
+    body_buf: &[u8],
+    user_agent: &str,
+) -> Result<()> {
+    let v: serde_json::Value = match serde_json::from_slice(body_buf) {
+        Ok(v) => v,
+        Err(e) => return write_json_error(stream, 400, &format!("invalid JSON body: {e}")),
+    };
+    let Some(endpoint) = v.get("endpoint").and_then(|x| x.as_str()) else {
+        return write_json_error(stream, 400, "missing 'endpoint'");
+    };
+    let keys_obj = v.get("keys").unwrap_or(&v);
+    let Some(p256dh) = keys_obj.get("p256dh").and_then(|x| x.as_str()) else {
+        return write_json_error(stream, 400, "missing 'keys.p256dh'");
+    };
+    let Some(auth_secret) = keys_obj.get("auth").and_then(|x| x.as_str()) else {
+        return write_json_error(stream, 400, "missing 'keys.auth'");
+    };
+    let saved = auth::save_subscribe_if_still_signed_in(conn, start, |checked| {
+        push::save_subscription(checked, endpoint, p256dh, auth_secret, user_agent)
+    });
+    match saved {
+        Ok(sub) => {
+            version.fetch_add(1, Ordering::Relaxed);
+            let body = serde_json::to_string(&sub)?;
+            write_response(stream, 200, "OK", "application/json", body.as_bytes())
+        }
+        Err(err) => write_auth_error(stream, &err),
+    }
+}
+
 fn handle_operator_post(
     stream: &mut TcpStream,
     ws: &Workspace,
     version: &Arc<AtomicU64>,
     path: &str,
     body_buf: &[u8],
-    user_agent: &str,
     accept_gzip: bool,
     renew_cookie: Option<&str>,
 ) -> Result<()> {
@@ -2639,8 +3925,9 @@ fn handle_operator_post(
                     Err(e) => return write_json_error(stream, 500, &e.to_string()),
                 },
             };
+            let snapshot_id = next_snapshot_id(); // after the save, before the signal: the build it starts gets a higher number
             version.fetch_add(1, Ordering::Relaxed);
-            let body = serde_json::json!({ "ok": true, "ocr": ov }).to_string();
+            let body = serde_json::json!({ "ok": true, "ocr": ov, "snapshot_id": snapshot_id }).to_string();
             write_response_with_opt_cookie(
                 stream,
                 200,
@@ -2651,13 +3938,119 @@ fn handle_operator_post(
                 renew_cookie,
             )
         }
+        "/api/operator/openrouter-refresh" => {
+            // Re-ingest local metering and force a read-only upstream telemetry poll, never a model call.
+            if usage::sync_ocr_openrouter_usage(ws, &conn).is_err() {
+                return write_json_error(stream, 500, "Could not import OpenRouter usage.");
+            }
+            let refreshed = usage::poll_openrouter_hourly_snapshot(ws, &conn, true);
+            // Local ingestion may have added rows even when the upstream poll fails.
+            let snapshot_id = next_snapshot_id();
+            version.fetch_add(1, Ordering::Relaxed);
+            match refreshed {
+                Ok(true) => {}
+                Ok(false) => return write_json_error(stream, 503, "OpenRouter telemetry unavailable or already refreshing."),
+                Err(_) => return write_json_error(stream, 500, "Could not refresh OpenRouter telemetry."),
+            }
+            let report = match usage::compute_openrouter_usage_report(&conn, 24) {
+                Ok(r) => r,
+                Err(_) => return write_json_error(stream, 500, "Could not read OpenRouter usage."),
+            };
+            let body = serde_json::json!({
+                "ok": true, "openrouter_usage": report, "snapshot_id": snapshot_id,
+            }).to_string();
+            write_response_with_opt_cookie(
+                stream, 200, "OK", "application/json", body.as_bytes(), accept_gzip, renew_cookie,
+            )
+        }
         "/api/operator/budget-refresh" => {
             use usage::BudgetRefreshOutcome::*;
             let Some(peer_id) = v.get("peer_id").and_then(|x| x.as_str()) else {
                 return write_json_error(stream, 400, "missing or invalid peer_id");
             };
-            let (status, reason, payload) = match usage::refresh_peer_budget(ws, &conn, peer_id) {
+            let action = v
+                .get("action")
+                .and_then(|x| x.as_str())
+                .map(str::trim)
+                .unwrap_or("refresh");
+            if action == "cancel" {
+                if !ws.config.peers.contains_key(peer_id) {
+                    let body = serde_json::json!({
+                        "ok": false,
+                        "code": "unknown_peer",
+                        "error": "Unknown peer",
+                    })
+                    .to_string();
+                    return write_response_with_opt_cookie(
+                        stream,
+                        404,
+                        "Not Found",
+                        "application/json",
+                        body.as_bytes(),
+                        accept_gzip,
+                        renew_cookie,
+                    );
+                }
+                let cancelled = usage::cancel_usage_probe(ws, &conn, peer_id).unwrap_or(false);
+                version.fetch_add(1, Ordering::Relaxed);
+                db::append_swarm_log(
+                    ws,
+                    "INFO",
+                    "usage-probe",
+                    &format!("Operator cancelled/unstuck usage refresh for {peer_id} (active={cancelled})"),
+                );
+                let body = serde_json::json!({
+                    "ok": true,
+                    "code": "cancelled",
+                    "peer_id": peer_id,
+                    "cancelled": cancelled,
+                })
+                .to_string();
+                return write_response_with_opt_cookie(
+                    stream,
+                    200,
+                    "OK",
+                    "application/json",
+                    body.as_bytes(),
+                    accept_gzip,
+                    renew_cookie,
+                );
+            }
+            let account_id_opt = v
+                .get("account_id")
+                .and_then(|x| x.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            usage::clear_auto_usage_probe_snooze(ws, peer_id);
+            let mut started_manual_probe = false;
+            let mut manual_epoch = usage::usage_probe_cancel_epoch(ws, peer_id);
+            let refresh_res = match account_id_opt {
+                Some(acc_id) => usage::refresh_standby_account_budget(ws, &conn, peer_id, acc_id),
+                None => match usage::try_refresh_agy_cli_budget(ws, &conn, peer_id) {
+                    Ok(Some(res)) => Ok(res),
+                    Ok(None) => {
+                        let already_probing = usage::current_usage_probe_status(ws, &conn, peer_id)
+                            .is_some_and(|st| st.state == "probing");
+                        if !already_probing {
+                            manual_epoch = usage::begin_usage_probe(
+                                ws,
+                                peer_id,
+                                "manual",
+                                Some("Reading /usage…"),
+                            );
+                            started_manual_probe = true;
+                            version.fetch_add(1, Ordering::Relaxed);
+                        }
+                        usage::refresh_peer_budget(ws, &conn, peer_id)
+                    }
+                    Err(err) => Err(err),
+                },
+            };
+            let (status, reason, payload) = match refresh_res {
                 Ok(Refreshed { account_id, observed_at, reading, exhausted }) => {
+                    if started_manual_probe {
+                        usage::clear_usage_probe_status(ws, peer_id);
+                    }
                     version.fetch_add(1, Ordering::Relaxed);
                     (200, "OK", serde_json::json!({
                         "ok": true, "code": "refreshed", "peer_id": peer_id,
@@ -2668,23 +4061,68 @@ fn handle_operator_post(
                     }))
                 }
                 Ok(SavedScreenOpen { account_id, observed_at }) => {
+                    if started_manual_probe {
+                        usage::clear_usage_probe_status(ws, peer_id);
+                    }
                     version.fetch_add(1, Ordering::Relaxed);
                     (200, "OK", serde_json::json!({
                         "ok": true, "code": "saved_screen_open", "peer_id": peer_id,
                         "account_id": account_id, "observed_at": observed_at,
                     }))
                 }
-                Ok(RateLimited { retry_after_secs }) => (429, "Too Many Requests", serde_json::json!({
-                    "ok": false, "code": "refresh_rate_limited", "error": "Wait before another refresh attempt",
-                    "retry_after_secs": retry_after_secs,
-                })),
+                Ok(Busy) if account_id_opt.is_none() => {
+                    let _ = usage::queue_pending_usage_refresh(&conn, peer_id);
+                    usage::set_usage_probe_watching(
+                        ws,
+                        peer_id,
+                        "manual",
+                        Some("Waiting for idle prompt…"),
+                    );
+                    version.fetch_add(1, Ordering::Relaxed);
+                    (202, "Accepted", serde_json::json!({
+                        "ok": true,
+                        "code": "queued",
+                        "peer_id": peer_id,
+                        "state": "watching",
+                        "message": "Waiting for an idle prompt to refresh automatically",
+                    }))
+                }
+                Ok(ScreenChanged)
+                    if started_manual_probe
+                        && usage::is_usage_probe_cancelled(ws, peer_id, manual_epoch) =>
+                {
+                    usage::clear_usage_probe_status(ws, peer_id);
+                    version.fetch_add(1, Ordering::Relaxed);
+                    (200, "OK", serde_json::json!({
+                        "ok": true, "code": "cancelled", "peer_id": peer_id, "cancelled": true,
+                    }))
+                }
+                Ok(RateLimited { retry_after_secs }) => {
+                    if started_manual_probe {
+                        usage::clear_usage_probe_status(ws, peer_id);
+                        version.fetch_add(1, Ordering::Relaxed);
+                    }
+                    (429, "Too Many Requests", serde_json::json!({
+                        "ok": false, "code": "refresh_rate_limited", "error": "Wait before another refresh attempt",
+                        "retry_after_secs": retry_after_secs,
+                    }))
+                }
                 other => {
+                    let is_already_running = matches!(other, Ok(AlreadyRunning));
+                    if started_manual_probe && !is_already_running {
+                        usage::clear_usage_probe_status(ws, peer_id);
+                        version.fetch_add(1, Ordering::Relaxed);
+                    }
                     let (status, reason, code, message) = match other {
                         Ok(UnknownPeer) => (404, "Not Found", "unknown_peer", "Unknown peer"),
                         Ok(Unsupported) => (422, "Unprocessable Entity", "unsupported_peer", "This peer does not support usage refresh"),
                         Ok(Unavailable) => (409, "Conflict", "peer_unavailable", "Peer is not running; no new reading"),
-                        Ok(Busy) => (409, "Conflict", "peer_busy", "Peer is not at an empty prompt; try again when idle"),
-                        Ok(AlreadyRunning) => (409, "Conflict", "refresh_in_progress", "A peer input action is already running"),
+                        Ok(Busy) => {
+                            let _ = usage::queue_pending_usage_refresh(&conn, peer_id);
+                            (409, "Conflict", "peer_busy", "Peer is not at an empty prompt; queued to refresh automatically when idle")
+                        }
+                        Ok(AlreadyRunning) => (409, "Conflict", "refresh_in_progress", "Something else is typing in this terminal"),
+                        Ok(OperatorInControl) => (409, "Conflict", "operator_in_control", "You have control of this terminal"),
                         Ok(ScreenChanged) => (409, "Conflict", "screen_changed", "The terminal changed during refresh; no further keys sent, existing reading kept"),
                         Ok(NoReading) => (504, "Gateway Timeout", "no_reading", "No new usage reading received; existing data kept"),
                         Err(err) => {
@@ -2698,6 +4136,85 @@ fn handle_operator_post(
             };
             let body = payload.to_string();
             write_response_with_opt_cookie(stream, status, reason, "application/json", body.as_bytes(), accept_gzip, renew_cookie)
+        }
+        "/api/operator/budget-override" => {
+            let Some(peer_id) = v.get("peer_id").and_then(|x| x.as_str()).map(str::trim).filter(|s| !s.is_empty()) else {
+                return write_json_error(stream, 400, "missing or invalid peer_id");
+            };
+            let Some(ignore_throttle) = v.get("ignore_throttle").and_then(|x| x.as_bool()) else {
+                return write_json_error(stream, 400, "missing or invalid ignore_throttle boolean");
+            };
+            if !ws.config.peers.contains_key(peer_id) {
+                return write_json_error(stream, 404, "unknown peer");
+            }
+            let reason = v.get("reason").and_then(|x| x.as_str());
+            match usage::set_throttle_override(ws, &conn, peer_id, ignore_throttle, reason) {
+                Ok(enabled) => {
+                    version.fetch_add(1, Ordering::Relaxed);
+                    let body = serde_json::json!({
+                        "ok": true,
+                        "peer_id": peer_id,
+                        "throttle_override": enabled,
+                    })
+                    .to_string();
+                    write_response_with_opt_cookie(
+                        stream,
+                        200,
+                        "OK",
+                        "application/json",
+                        body.as_bytes(),
+                        accept_gzip,
+                        renew_cookie,
+                    )
+                }
+                Err(e) => write_json_error(stream, 500, &e.to_string()),
+            }
+        }
+        "/api/operator/budget-burst" => {
+            let Some(peer_id) = v.get("peer_id").and_then(|x| x.as_str()).map(str::trim).filter(|s| !s.is_empty()) else {
+                return write_json_error(stream, 400, "missing or invalid peer_id");
+            };
+            if !ws.config.peers.contains_key(peer_id) {
+                return write_json_error(stream, 404, "unknown peer");
+            }
+            let goal = v.get("goal").and_then(|x| x.as_str());
+            let ignore_throttle = v
+                .get("ignore_throttle")
+                .and_then(|x| x.as_bool())
+                .unwrap_or(false);
+            match crate::schedule::dispatch_burst_poke(ws, &conn, peer_id, goal, ignore_throttle) {
+                Ok(out) => {
+                    version.fetch_add(1, Ordering::Relaxed);
+                    let body = serde_json::json!({
+                        "ok": true,
+                        "peer_id": out.peer_id,
+                        "mail_id": out.mail_id,
+                        "subject": out.subject,
+                        "throttle_override": out.throttle_override,
+                        "candidates_count": out.candidates_count,
+                        "nudged": out.nudged,
+                    })
+                    .to_string();
+                    write_response_with_opt_cookie(
+                        stream,
+                        200,
+                        "OK",
+                        "application/json",
+                        body.as_bytes(),
+                        accept_gzip,
+                        renew_cookie,
+                    )
+                }
+                Err(e) => {
+                    let msg = e.to_string();
+                    let status = if msg.contains("desired_state=") || msg.contains("is dead") {
+                        409
+                    } else {
+                        500
+                    };
+                    write_json_error(stream, status, &msg)
+                }
+            }
         }
         "/api/operator/github-intake/work-item" => {
             if !ws.config.github.intake_enabled {
@@ -2726,7 +4243,7 @@ fn handle_operator_post(
             };
             let result = if path.ends_with("/clear") {
                 crate::github_intake::clear_tile(&mut conn, through)
-                    .map(|()| serde_json::json!({"ok":true}))
+                    .map(|()| serde_json::json!({"ok":true,"snapshot_id":next_snapshot_id()})) // as for OCR above
             } else {
                 let Some(repo) = v.get("repo").and_then(|x| x.as_str()) else {
                     return write_json_error(stream, 400, "missing thread repository");
@@ -2780,38 +4297,10 @@ fn handle_operator_post(
                 return write_json_error(
                     stream,
                     400,
-                    "missing string field 'scope' ('digest', 'chat', 'notices', or 'notice')",
+                    "missing string field 'scope' ('chat', 'notices', or 'notice')",
                 );
             };
             match scope {
-                "digest" => {
-                    let Some(up_to) = v.get("up_to_event_id").and_then(|x| x.as_i64()) else {
-                        return write_json_error(stream, 400, "missing integer field 'up_to_event_id'");
-                    };
-                    match operator::advance_read_mark(ws, &conn, "digest", "", up_to) {
-                        Ok((watermark, at, moved)) => {
-                            if moved {
-                                version.fetch_add(1, Ordering::Relaxed);
-                            }
-                            let body = serde_json::json!({
-                                "ok": true,
-                                "scope": "digest",
-                                "watermark": watermark,
-                                "at": at,
-                            })
-                            .to_string();
-                            write_response_maybe_gzip(
-                                stream,
-                                200,
-                                "OK",
-                                "application/json",
-                                body.as_bytes(),
-                                accept_gzip,
-                            )
-                        }
-                        Err(e) => write_json_error(stream, 400, &e.to_string()),
-                    }
-                }
                 "chat" => {
                     let Some(peer) = v
                         .get("peer")
@@ -2999,7 +4488,7 @@ fn handle_operator_post(
                 _ => write_json_error(
                     stream,
                     400,
-                    "invalid 'scope' (expected 'digest', 'chat', 'notices', 'notice', or 'peer_health')",
+                    "invalid 'scope' (expected 'chat', 'notices', 'notice', or 'peer_health')",
                 ),
             }
         }
@@ -3165,7 +4654,9 @@ fn handle_operator_post(
             }
             let effective_subject = if subject.is_empty() {
                 if !body_txt.is_empty() {
-                    let first = body_txt.lines().next().unwrap_or("Operator message").trim();
+                    // Remove secrets from the whole message first, so the cut can't split one (item #160).
+                    let clean = sessions::redact_secrets_for_workspace(ws, body_txt);
+                    let first = clean.lines().next().unwrap_or("Operator message").trim();
                     first.chars().take(80).collect::<String>()
                 } else {
                     artifact::format_attachments_auto_subject(&att_views)
@@ -3308,24 +4799,16 @@ fn handle_operator_post(
                 }
             }
         }
-        "/api/push/subscribe" => {
+        "/api/push/status" => {
             let Some(endpoint) = v.get("endpoint").and_then(|x| x.as_str()) else {
                 return write_json_error(stream, 400, "missing 'endpoint'");
             };
-            let keys_obj = v.get("keys").unwrap_or(&v);
-            let Some(p256dh) = keys_obj.get("p256dh").and_then(|x| x.as_str()) else {
-                return write_json_error(stream, 400, "missing 'keys.p256dh'");
-            };
-            let Some(auth) = keys_obj.get("auth").and_then(|x| x.as_str()) else {
-                return write_json_error(stream, 400, "missing 'keys.auth'");
-            };
-            match push::save_subscription(&conn, endpoint, p256dh, auth, user_agent) {
-                Ok(sub) => {
-                    version.fetch_add(1, Ordering::Relaxed);
-                    let body = serde_json::to_string(&sub)?;
+            match push::is_subscribed(&conn, endpoint) {
+                Ok(subscribed) => {
+                    let body = serde_json::json!({ "subscribed": subscribed }).to_string();
                     write_response(stream, 200, "OK", "application/json", body.as_bytes())
                 }
-                Err(e) => write_json_error(stream, 400, &e.to_string()),
+                Err(_) => write_json_error(stream, 500, "could not read whether this device is subscribed"),
             }
         }
         "/api/push/unsubscribe" => {
@@ -3362,13 +4845,110 @@ fn handle_operator_post(
     }
 }
 
-pub fn build_panes_json(ws: &Workspace) -> Result<String> {
-    let conn = db::open_workspace_db(ws)?;
-    let mut stmt = conn.prepare(
-        "SELECT peer_id, ansi_content, plain_content, width, height, content_hash, updated_at
+#[derive(Debug, Clone)]
+struct PaneMetaRow {
+    peer_id: String,
+    content_hash: String,
+    width: i64,
+    height: i64,
+    updated_at: String,
+}
+
+enum PanesDelta {
+    Unchanged,
+    MetaOnly {
+        updated_at: BTreeMap<String, String>,
+        redaction_rev: String,
+    },
+    Full {
+        fingerprint: String,
+        updated_at: BTreeMap<String, String>,
+        json: String,
+    },
+}
+
+/// Opaque deterministic revision of the active secret-literal redaction set (never exposes secrets).
+fn compute_redaction_rev(literals: &[String]) -> String {
+    let mut sorted: Vec<&str> = literals.iter().map(String::as_str).collect();
+    sorted.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+    let mut h = DefaultHasher::new();
+    sorted.len().hash(&mut h);
+    for lit in sorted {
+        lit.len().hash(&mut h);
+        lit.hash(&mut h);
+    }
+    format!("{:016x}", h.finish())
+}
+
+fn compute_panes_meta_fingerprint(rows: &[PaneMetaRow], redaction_rev: &str) -> String {
+    let mut h = DefaultHasher::new();
+    redaction_rev.len().hash(&mut h);
+    redaction_rev.hash(&mut h);
+    rows.len().hash(&mut h);
+    for r in rows {
+        r.peer_id.len().hash(&mut h);
+        r.peer_id.hash(&mut h);
+        r.content_hash.len().hash(&mut h);
+        r.content_hash.hash(&mut h);
+        r.width.hash(&mut h);
+        r.height.hash(&mut h);
+    }
+    format!("{:016x}", h.finish())
+}
+
+fn serialize_pane_rows(
+    rows: &[PaneSnapshotRecord],
+    literals: &[String],
+    redaction_rev: &str,
+) -> Result<String> {
+    let mut panes = BTreeMap::new();
+    for rec in rows {
+        let mut p = rec.clone();
+        p.ansi_content = sessions::redact_secrets_with_literals(&p.ansi_content, literals);
+        p.plain_content = sessions::redact_secrets_with_literals(&p.plain_content, literals);
+        panes.insert(p.peer_id.clone(), p);
+    }
+    Ok(serde_json::to_string(&serde_json::json!({
+        "server_time": now_iso(),
+        "redaction_rev": redaction_rev,
+        "panes": panes,
+    }))?)
+}
+
+fn read_pane_meta(tx: &Transaction<'_>) -> Result<Vec<PaneMetaRow>> {
+    let mut stmt = tx.prepare(
+        "SELECT peer_id, content_hash, width, height, updated_at
          FROM pane_snapshots ORDER BY peer_id",
     )?;
-    let rows = stmt.query_map([], |r| {
+    let iter = stmt.query_map([], |r| {
+        Ok(PaneMetaRow {
+            peer_id: r.get(0)?,
+            content_hash: r.get(1)?,
+            width: r.get(2)?,
+            height: r.get(3)?,
+            updated_at: r.get(4)?,
+        })
+    })?;
+    let mut out = Vec::new();
+    for r in iter {
+        out.push(r?);
+    }
+    Ok(out)
+}
+
+/// The panes with their text: every pane, or with `only` just those ids (by the primary key), so one changed console
+/// never loads the text of the others (review #1473).
+fn read_pane_bodies(tx: &Transaction<'_>, only: Option<&[&str]>) -> Result<Vec<PaneSnapshotRecord>> {
+    let filter = match only {
+        None => String::new(),
+        Some([]) => return Ok(Vec::new()),
+        Some(ids) => format!(" WHERE peer_id IN ({})", vec!["?"; ids.len()].join(", ")),
+    };
+    let mut stmt = tx.prepare(&format!(
+        "SELECT peer_id, ansi_content, plain_content, width, height, content_hash, updated_at
+         FROM pane_snapshots{filter} ORDER BY peer_id"
+    ))?;
+    let iter = stmt.query_map(rusqlite::params_from_iter(only.unwrap_or(&[]).iter()), |r| {
         Ok(PaneSnapshotRecord {
             peer_id: r.get(0)?,
             ansi_content: r.get(1)?,
@@ -3379,18 +4959,295 @@ pub fn build_panes_json(ws: &Workspace) -> Result<String> {
             updated_at: r.get(6)?,
         })
     })?;
-    let literals = sessions::collect_known_secret_literals(ws);
-    let mut panes = BTreeMap::new();
-    for r in rows {
-        let mut p = r?;
-        p.ansi_content = sessions::redact_secrets_with_literals(&p.ansi_content, &literals);
-        p.plain_content = sessions::redact_secrets_with_literals(&p.plain_content, &literals);
-        panes.insert(p.peer_id.clone(), p);
+    let mut out = Vec::new();
+    for r in iter {
+        out.push(r?);
     }
-    Ok(serde_json::to_string(&serde_json::json!({
+    Ok(out)
+}
+
+/// Two-phase pane check inside ONE SQLite `BEGIN DEFERRED` read transaction:
+/// 1. Read lightweight metadata (`peer_id, content_hash, width, height, updated_at`) and hash
+///    with the deterministic `redaction_rev` of active secret literals.
+/// 2. Only read & redact terminal bodies (`ansi_content, plain_content`) inside that SAME read
+///    transaction when a full `event: panes` push is actually required.
+fn poll_panes_delta(
+    ws: &Workspace,
+    last_fp: Option<&str>,
+    last_updated_at: Option<&BTreeMap<String, String>>,
+) -> Result<PanesDelta> {
+    let mut conn = db::open_workspace_db(ws)?;
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Deferred)?;
+    let meta_rows = read_pane_meta(&tx)?;
+    let mut updated_at = BTreeMap::new();
+    for m in &meta_rows {
+        updated_at.insert(m.peer_id.clone(), m.updated_at.clone());
+    }
+    let literals = sessions::collect_known_secret_literals(ws);
+    let redaction_rev = compute_redaction_rev(&literals);
+    let fingerprint = compute_panes_meta_fingerprint(&meta_rows, &redaction_rev);
+
+    if last_fp == Some(fingerprint.as_str()) {
+        if last_updated_at == Some(&updated_at) {
+            return Ok(PanesDelta::Unchanged);
+        }
+        return Ok(PanesDelta::MetaOnly {
+            updated_at,
+            redaction_rev,
+        });
+    }
+
+    // Full push required: read bodies inside the exact same read transaction so fingerprint and
+    // serialized payload can never diverge across concurrent collector writes.
+    let body_rows = read_pane_bodies(&tx, None)?;
+    let json = serialize_pane_rows(&body_rows, &literals, &redaction_rev)?;
+    Ok(PanesDelta::Full {
+        fingerprint,
+        updated_at,
+        json,
+    })
+}
+
+pub fn build_panes_json(ws: &Workspace) -> Result<String> {
+    match poll_panes_delta(ws, None, None)? {
+        PanesDelta::Full { json, .. } => Ok(json),
+        _ => unreachable!("poll_panes_delta(None, None) always returns Full"),
+    }
+}
+
+/// `peers=` and `form=` of `/api/panes` and `/api/panes/stream` (contract rev 4 §12-13). `Err` is the 400 text.
+fn pane_query(query: Option<&str>) -> std::result::Result<(Option<Vec<String>>, pane_feed::Form), &'static str> {
+    let peers = match parse_query_param(query, "peers") {
+        Some(v) => Some(pane_feed::parse_peers(&v)?),
+        None => None,
+    };
+    let form = pane_feed::Form::parse(parse_query_param(query, "form").as_deref())?;
+    Ok((peers, form))
+}
+
+/// What `/api/panes` answers: `None` body when the client's `If-None-Match` already names this tag.
+struct PanesAnswer {
+    tag: String,
+    body: Option<String>,
+}
+
+/// `/api/panes[?peers=][&form=]` (contract rev 4 §13): the named panes (all when `peers` is `None`) with the asked
+/// form's text, and a tag made from what the page would draw: content hashes, sizes, the redaction revision and the
+/// filter. `updated_at` alone does not change it. The text is read only when the tag does not match, in the same read
+/// transaction as the tag.
+fn build_panes_answer(
+    ws: &Workspace,
+    peers: Option<&[String]>,
+    form: pane_feed::Form,
+    if_none_match: &str,
+) -> Result<PanesAnswer> {
+    let mut conn = db::open_workspace_db(ws)?;
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Deferred)?;
+    let named = |id: &String| peers.map_or(true, |p| p.contains(id));
+    let meta_rows: Vec<PaneMetaRow> = read_pane_meta(&tx)?.into_iter().filter(|m| named(&m.peer_id)).collect();
+    let literals = sessions::collect_known_secret_literals(ws);
+    let redaction_rev = compute_redaction_rev(&literals);
+    let mut h = DefaultHasher::new();
+    compute_panes_meta_fingerprint(&meta_rows, &redaction_rev).hash(&mut h);
+    form.as_str().hash(&mut h);
+    peers.map(|p| p.join(",")).hash(&mut h);
+    let tag = format!("{:016x}", h.finish());
+    if etag_matches(if_none_match, &tag) {
+        return Ok(PanesAnswer { tag, body: None });
+    }
+    let mut panes = serde_json::Map::new();
+    // Only the panes asked for are read: the ids that exist among the named ones (all of them without `peers`).
+    let ids: Vec<&str> = meta_rows.iter().map(|m| m.peer_id.as_str()).collect();
+    for mut rec in read_pane_bodies(&tx, peers.map(|_| ids.as_slice()))? {
+        rec.ansi_content = sessions::redact_secrets_with_literals(&rec.ansi_content, &literals);
+        rec.plain_content = sessions::redact_secrets_with_literals(&rec.plain_content, &literals);
+        let id = rec.peer_id.clone();
+        let mut v = serde_json::to_value(rec)?;
+        if let Some(o) = v.as_object_mut() {
+            if !form.ansi() {
+                o.remove("ansi_content");
+            }
+            if !form.plain() {
+                o.remove("plain_content");
+            }
+        }
+        panes.insert(id, v);
+    }
+    let body = serde_json::to_string(&serde_json::json!({
         "server_time": now_iso(),
+        "redaction_rev": redaction_rev,
         "panes": panes,
-    }))?)
+    }))?;
+    Ok(PanesAnswer { tag, body: Some(body) })
+}
+
+/// `GET /api/panes`: the answer above with `ETag`, `If-None-Match` -> 304, and `Cache-Control: no-store` always
+/// (console text is never kept on the device's disk, so the page sends the tag of the copy it holds in memory).
+fn serve_panes(
+    stream: &mut TcpStream,
+    ws: &Workspace,
+    query: Option<&str>,
+    if_none_match: &str,
+    accept_gzip: bool,
+    cookie: Option<&str>,
+) -> Result<()> {
+    let (peers, form) = match pane_query(query) {
+        Ok(q) => q,
+        Err(msg) => return write_json_error(stream, 400, msg),
+    };
+    let answer = match build_panes_answer(ws, peers.as_deref(), form, if_none_match) {
+        Ok(a) => a,
+        Err(e) => return write_json_error(stream, 500, &e.to_string()),
+    };
+    let etag = format!("W/\"{}\"", answer.tag);
+    let mut h = CacheHeaders { etag: Some(&etag), cache_control: "no-store", encoding: None, vary_encoding: true, cookie };
+    let Some(body) = answer.body else {
+        return write_cacheable(stream, 304, "application/json", b"", &h);
+    };
+    if accept_gzip && body.len() >= 512 {
+        let mut enc = GzEncoder::new(Vec::new(), Compression::fast());
+        if enc.write_all(body.as_bytes()).is_ok() {
+            if let Ok(gz) = enc.finish() {
+                if gz.len() < body.len() {
+                    h.encoding = Some("gzip");
+                    return write_cacheable(stream, 200, "application/json", &gz, &h);
+                }
+            }
+        }
+    }
+    write_cacheable(stream, 200, "application/json", body.as_bytes(), &h)
+}
+
+/// One pass of `/api/panes/stream` (contract rev 4 §12): the SSE frames to send now for the named peers, given what
+/// this stream sent before (`sent`, `sent_rev`), which it updates. Metadata first; the text is read and redacted
+/// only for panes whose screen changed, inside the same read transaction.
+fn pane_feed_pass(
+    ws: &Workspace,
+    peers: &[String],
+    form: pane_feed::Form,
+    sent: &mut BTreeMap<String, pane_feed::PaneText>,
+    sent_rev: &mut Option<String>,
+) -> Result<Vec<String>> {
+    let mut conn = db::open_workspace_db(ws)?;
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Deferred)?;
+    let meta_rows: Vec<PaneMetaRow> = read_pane_meta(&tx)?.into_iter().filter(|m| peers.contains(&m.peer_id)).collect();
+    let literals = sessions::collect_known_secret_literals(ws);
+    let redaction_rev = compute_redaction_rev(&literals);
+    // A new redaction set: nothing sent before can be built on, so every named pane goes whole.
+    let rev_changed = sent_rev.as_deref() != Some(redaction_rev.as_str());
+    let screen_changed =
+        |m: &PaneMetaRow| rev_changed || !sent.get(&m.peer_id).is_some_and(|s| s.same_screen(&m.content_hash, m.width, m.height));
+    let changed: BTreeSet<&str> = meta_rows.iter().filter(|m| screen_changed(m)).map(|m| m.peer_id.as_str()).collect();
+    let changed_ids: Vec<&str> = changed.iter().copied().collect();
+    let bodies = read_pane_bodies(&tx, Some(&changed_ids))?; // only the changed panes' text is loaded
+    // Nothing below can fail, so `sent` is either left as it was (an error above) or matches the frames returned.
+    let mut frames = Vec::new();
+
+    let present: BTreeSet<&str> = meta_rows.iter().map(|m| m.peer_id.as_str()).collect();
+    let gone: Vec<String> = sent.keys().filter(|p| !present.contains(p.as_str())).cloned().collect();
+    for peer in gone {
+        sent.remove(&peer);
+        frames.push(format!("event: pane_gone\ndata: {}\n\n", serde_json::json!({ "peer_id": peer })));
+    }
+    for rec in bodies {
+        let cur = pane_feed::PaneText {
+            content_hash: rec.content_hash,
+            width: rec.width,
+            height: rec.height,
+            updated_at: rec.updated_at,
+            ansi: if form.ansi() { sessions::redact_secrets_with_literals(&rec.ansi_content, &literals) } else { String::new() },
+            plain: if form.plain() { sessions::redact_secrets_with_literals(&rec.plain_content, &literals) } else { String::new() },
+        };
+        let prev = if rev_changed { None } else { sent.get(&rec.peer_id) };
+        let (name, data) = pane_feed::event(&rec.peer_id, prev, &cur, form, &redaction_rev);
+        frames.push(format!("event: {name}\ndata: {data}\n\n"));
+        sent.insert(rec.peer_id, cur);
+    }
+    let mut meta_only: BTreeMap<String, String> = BTreeMap::new();
+    for m in meta_rows.iter().filter(|m| !changed.contains(m.peer_id.as_str())) {
+        if let Some(s) = sent.get_mut(&m.peer_id) {
+            if s.updated_at != m.updated_at {
+                s.updated_at = m.updated_at.clone();
+                meta_only.insert(m.peer_id.clone(), m.updated_at.clone());
+            }
+        }
+    }
+    if !meta_only.is_empty() {
+        let meta = serde_json::json!({ "updated_at": meta_only, "redaction_rev": redaction_rev });
+        frames.push(format!("event: panes_meta\ndata: {meta}\n\n"));
+    }
+    *sent_rev = Some(redaction_rev);
+    Ok(frames)
+}
+
+/// `GET /api/panes/stream?peers=&form=` (contract rev 4 §12, #534): the consoles a page has on screen, whole once
+/// and then as line deltas. Same authentication and session re-checks as `/api/stream`.
+fn handle_panes_sse_stream(
+    stream: &mut TcpStream,
+    ws: &Workspace,
+    stop: &Arc<AtomicBool>,
+    peers: &[String],
+    form: pane_feed::Form,
+    renew_cookie: Option<&str>,
+    sse_auth: Option<&SseStreamAuth>,
+) -> Result<()> {
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
+    let cookie_line = renew_cookie
+        .map(|c| format!("Set-Cookie: {c}\r\n"))
+        .unwrap_or_default();
+    let headers = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\n{cookie_line}Connection: keep-alive\r\n\r\n"
+    );
+    stream.write_all(headers.as_bytes())?;
+    stream.flush()?;
+
+    let mut sent: BTreeMap<String, pane_feed::PaneText> = BTreeMap::new();
+    let mut sent_rev: Option<String> = None;
+    let mut ready = false;
+    let mut quiet = 0u64;
+    let mut failed = 0u32;
+    while !stop.load(Ordering::Relaxed) {
+        if !sse_session_still_active(ws, sse_auth) {
+            break;
+        }
+        // A pass that cannot read the panes sends nothing. After a few in a row the stream is closed, so the page
+        // sees an error and falls back to reading /api/panes, instead of waiting on keepalives (review #1473).
+        let mut frames = match pane_feed_pass(ws, peers, form, &mut sent, &mut sent_rev) {
+            Ok(frames) => {
+                failed = 0;
+                frames
+            }
+            Err(_) => {
+                failed += 1;
+                if failed >= pane_feed::MAX_FAILED_PASSES {
+                    break;
+                }
+                Vec::new()
+            }
+        };
+        if !ready && sent_rev.is_some() {
+            ready = true;
+            let have: Vec<&String> = sent.keys().collect();
+            frames.push(format!("event: ready\ndata: {}\n\n", serde_json::json!({ "peers": have })));
+        }
+        if !frames.is_empty() {
+            // The text was read after the check above: check again before any of it is written.
+            if !sse_session_still_active(ws, sse_auth) {
+                break;
+            }
+            quiet = 0;
+            if stream.write_all(frames.concat().as_bytes()).is_err() || stream.flush().is_err() {
+                break;
+            }
+        } else {
+            quiet += 1;
+            if quiet % 5 == 0 && (stream.write_all(b": keepalive\n\n").is_err() || stream.flush().is_err()) {
+                break;
+            }
+        }
+        thread::sleep(Duration::from_millis(1200));
+    }
+    Ok(())
 }
 
 pub fn build_budget_json(ws: &Workspace) -> Result<String> {
@@ -3703,9 +5560,19 @@ fn cached_peer_health(ws: &Workspace, conn: &Connection) -> Result<Vec<tmux::Pee
         let Ok(r) = tmux::get_peer_record(conn, id) else {
             continue;
         };
-        let (unacked, oldest): (i64, Option<String>) = conn
+        let unacked: i64 = conn
             .query_row(
-                "SELECT COUNT(*), MIN(created_at) FROM messages WHERE to_peer = ?1 AND acked_at IS NULL",
+                "SELECT COUNT(*) FROM messages WHERE to_peer = ?1 AND acked_at IS NULL",
+                params![id],
+                |row| row.get(0),
+            )
+            .unwrap_or(0);
+        let (waking_unacked, oldest): (i64, Option<String>) = conn
+            .query_row(
+                &format!(
+                    "SELECT COUNT(*), MIN(created_at) FROM messages WHERE to_peer = ?1 AND acked_at IS NULL AND read_at IS NULL AND {}",
+                    mail::SQL_WAKING_MAIL_PREDICATE
+                ),
                 params![id],
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )
@@ -3749,6 +5616,7 @@ fn cached_peer_health(ws: &Workspace, conn: &Connection) -> Result<Vec<tmux::Pee
             breaker_state: r.breaker_state,
             breaker_reason: r.breaker_reason,
             unacked_count: unacked,
+            waking_unacked_count: waking_unacked,
             oldest_unacked_age_secs: oldest_age,
             last_heartbeat_at: r.last_heartbeat_at,
             last_nudge_at: r.last_nudge_at,
@@ -3805,30 +5673,89 @@ fn load_all_deps(conn: &Connection) -> Result<Vec<(i64, i64)>> {
     Ok(out)
 }
 
-fn load_token_series(conn: &Connection, hours: i64) -> Result<Vec<TokenBucket>> {
+fn load_token_series(ws: &Workspace, conn: &Connection, hours: i64) -> Result<Vec<TokenBucket>> {
     let since = (Utc::now() - ChronoDuration::hours(hours))
         .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
     let mut stmt = conn.prepare(
-        "SELECT substr(created_at, 1, 15) || '0:00Z' AS bucket, peer_id,
-                SUM(input_tokens + cache_read_tokens + cache_write_tokens + output_tokens) AS total,
-                SUM(CASE WHEN is_subagent = 1 THEN input_tokens + cache_read_tokens + cache_write_tokens + output_tokens ELSE 0 END) AS sub_toks
+        "SELECT substr(created_at, 1, 14) || printf('%02d', (CAST(substr(created_at, 15, 2) AS INTEGER) / 5) * 5) || ':00Z' AS bucket,
+                peer_id, model,
+                COALESCE(SUM(input_tokens), 0),
+                COALESCE(SUM(cache_read_tokens), 0),
+                COALESCE(SUM(cache_write_tokens), 0),
+                COALESCE(SUM(output_tokens), 0),
+                COALESCE(SUM(CASE WHEN is_subagent = 1 THEN input_tokens ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN is_subagent = 1 THEN cache_read_tokens ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN is_subagent = 1 THEN cache_write_tokens ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN is_subagent = 1 THEN output_tokens ELSE 0 END), 0)
          FROM token_deltas
          WHERE created_at >= ?1
-         GROUP BY bucket, peer_id
-         ORDER BY bucket ASC",
+         GROUP BY bucket, peer_id, model
+         ORDER BY bucket ASC, peer_id ASC",
     )?;
-    let rows = stmt.query_map(params![since], |r| {
-        Ok(TokenBucket {
-            bucket: r.get(0)?,
-            peer_id: r.get(1)?,
-            total_tokens: r.get(2)?,
-            subagent_tokens: r.get(3)?,
-        })
-    })?;
-    let mut out = Vec::new();
-    for r in rows {
-        out.push(r?);
+    #[derive(Default)]
+    struct BucketAcc {
+        total_tokens: i64,
+        input_tokens: i64,
+        output_tokens: i64,
+        subagent_tokens: i64,
+        total_usd: f64,
+        input_usd: f64,
+        output_usd: f64,
+        subagent_usd: f64,
     }
+    let mut agg: std::collections::BTreeMap<(String, String), BucketAcc> =
+        std::collections::BTreeMap::new();
+    let rows = stmt.query_map(params![since], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, String>(2)?,
+            r.get::<_, i64>(3)?,
+            r.get::<_, i64>(4)?,
+            r.get::<_, i64>(5)?,
+            r.get::<_, i64>(6)?,
+            r.get::<_, i64>(7)?,
+            r.get::<_, i64>(8)?,
+            r.get::<_, i64>(9)?,
+            r.get::<_, i64>(10)?,
+        ))
+    })?;
+    for r in rows {
+        let (bucket, peer_id, model, inp, cr, cw, outp, s_inp, s_cr, s_cw, s_outp) = r?;
+        let def_model = ws.config.peers.get(&peer_id).map(|p| p.model.as_str());
+        let in_tok = inp + cr + cw;
+        let tot_tok = in_tok + outp;
+        let sub_tok = s_inp + s_cr + s_cw + s_outp;
+        let in_usd = usage::token_cost_usd(&peer_id, &model, def_model, inp, cr, cw, 0);
+        let out_usd = usage::token_cost_usd(&peer_id, &model, def_model, 0, 0, 0, outp);
+        let tot_usd = in_usd + out_usd;
+        let sub_usd = usage::token_cost_usd(&peer_id, &model, def_model, s_inp, s_cr, s_cw, s_outp);
+        let entry = agg.entry((bucket, peer_id)).or_default();
+        entry.total_tokens += tot_tok;
+        entry.input_tokens += in_tok;
+        entry.output_tokens += outp;
+        entry.subagent_tokens += sub_tok;
+        entry.total_usd += tot_usd;
+        entry.input_usd += in_usd;
+        entry.output_usd += out_usd;
+        entry.subagent_usd += sub_usd;
+    }
+    let round2 = |v: f64| (v * 100.0).round() / 100.0;
+    let out = agg
+        .into_iter()
+        .map(|((bucket, peer_id), a)| TokenBucket {
+            bucket,
+            peer_id,
+            total_tokens: a.total_tokens,
+            input_tokens: a.input_tokens,
+            output_tokens: a.output_tokens,
+            subagent_tokens: a.subagent_tokens,
+            total_usd: round2(a.total_usd),
+            input_usd: round2(a.input_usd),
+            output_usd: round2(a.output_usd),
+            subagent_usd: round2(a.subagent_usd),
+        })
+        .collect();
     Ok(out)
 }
 
@@ -3851,6 +5778,27 @@ fn load_gpu_series(conn: &Connection, limit: i64) -> Result<Vec<GpuSnapshotRecor
 
 /// Four hours of observed per-device minute averages and peaks for the main
 /// chart, independent of the recent raw data used by GPU tiles.
+/// The GPU history series, computed at most once a minute inside `peerswarm serve` (#528, SQLite audit finding 3: the
+/// query costs about 60 ms and only whole minutes are charted). Elsewhere it is always fresh.
+fn gpu_history_series_cached(ws: &Workspace, conn: &Connection) -> Result<Arc<Vec<GpuSeriesBucket>>> {
+    let now = Utc::now();
+    if !crate::serve_cache::enabled() {
+        return Ok(Arc::new(load_gpu_history_series(conn, now)?));
+    }
+    type Slot = Option<(std::path::PathBuf, i64, Arc<Vec<GpuSeriesBucket>>)>;
+    static CACHE: std::sync::Mutex<Slot> = std::sync::Mutex::new(None);
+    let minute = now.timestamp().div_euclid(60);
+    let mut slot = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((db, m, rows)) = slot.as_ref() {
+        if *db == ws.db_path && *m == minute {
+            return Ok(Arc::clone(rows));
+        }
+    }
+    let rows = Arc::new(load_gpu_history_series(conn, now)?);
+    *slot = Some((ws.db_path.clone(), minute, Arc::clone(&rows)));
+    Ok(rows)
+}
+
 fn load_gpu_history_series(conn: &Connection, now: DateTime<Utc>) -> Result<Vec<GpuSeriesBucket>> {
     let cutoff = (now - ChronoDuration::hours(4)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
     let until = now.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
@@ -3891,23 +5839,114 @@ fn write_response(
     Ok(())
 }
 
+/// The literal in `dashboard.html` that the server replaces with [`StaticAssets::version`] (contract §7).
+pub const ASSET_VERSION_PLACEHOLDER: &str = "__PEERSWARM_ASSET_V__";
+
+/// One built-in file, prepared once: its bytes, gzip-9 (empty when it doesn't help), brotli-11 once computed, and a
+/// content hash for the ETag.
+struct StaticAsset {
+    raw: Vec<u8>,
+    gz: Vec<u8>,
+    br: OnceLock<Vec<u8>>,
+    hash: String,
+    content_type: &'static str,
+    compressible: bool,
+}
+
+impl StaticAsset {
+    fn new(raw: Vec<u8>, content_type: &'static str, compressible: bool) -> Self {
+        let gz = if compressible {
+            let mut enc = GzEncoder::new(Vec::new(), Compression::best());
+            let ok = enc.write_all(&raw).is_ok();
+            enc.finish().ok().filter(|g| ok && g.len() < raw.len()).unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        let hash = short_sha256(&raw, 16);
+        StaticAsset { raw, gz, br: OnceLock::new(), hash, content_type, compressible }
+    }
+}
+
+struct StaticAssets {
+    html: StaticAsset,
+    sw: StaticAsset,
+    icon180: StaticAsset,
+    icon192: StaticAsset,
+    icon512: StaticAsset,
+    /// 12 hex of the built-in files: `?v=<version>` on an icon makes it immutable.
+    version: String,
+}
+
+fn short_sha256(raw: &[u8], hex_len: usize) -> String {
+    use sha2::{Digest, Sha256};
+    let d = Sha256::digest(raw);
+    d.iter().map(|b| format!("{b:02x}")).collect::<String>()[..hex_len].to_string()
+}
+
+fn static_assets() -> &'static StaticAssets {
+    static ASSETS: OnceLock<StaticAssets> = OnceLock::new();
+    ASSETS.get_or_init(|| {
+        let mut all = Vec::new();
+        for part in [DASHBOARD_HTML.as_bytes(), SW_JS.as_bytes(), ICON_180_PNG, ICON_192_PNG, ICON_512_PNG] {
+            all.extend_from_slice(&(part.len() as u64).to_le_bytes());
+            all.extend_from_slice(part);
+        }
+        let version = short_sha256(&all, 12);
+        let html = DASHBOARD_HTML.replace(ASSET_VERSION_PLACEHOLDER, &version);
+        StaticAssets {
+            html: StaticAsset::new(html.into_bytes(), "text/html; charset=utf-8", true),
+            sw: StaticAsset::new(SW_JS.as_bytes().to_vec(), "application/javascript; charset=utf-8", true),
+            icon180: StaticAsset::new(ICON_180_PNG.to_vec(), "image/png", false),
+            icon192: StaticAsset::new(ICON_192_PNG.to_vec(), "image/png", false),
+            icon512: StaticAsset::new(ICON_512_PNG.to_vec(), "image/png", false),
+            version,
+        }
+    })
+}
+
+fn brotli11(raw: &[u8]) -> Vec<u8> {
+    let params = brotli::enc::BrotliEncoderParams { quality: 11, lgwin: 22, ..Default::default() };
+    let mut out = Vec::new();
+    match brotli::BrotliCompress(&mut &raw[..], &mut out, &params) {
+        Ok(_) if out.len() < raw.len() => out,
+        _ => Vec::new(),
+    }
+}
+
+/// Precompress the page and the service worker with brotli; called once in the background by `run_server`. Requests
+/// never wait for it: until it is done they get gzip-9.
+fn precompress_static_assets() {
+    let a = static_assets();
+    for asset in [&a.html, &a.sw] {
+        let _ = asset.br.get_or_init(|| brotli11(&asset.raw));
+    }
+}
+
+/// Built-in PWA files (contract §7): ETag + 304, `no-cache` for the page, the service worker and the manifest, a day
+/// (or a year with a matching `?v=`) for icons, precompressed bodies.
+#[allow(clippy::too_many_arguments)]
 fn serve_static_asset(
     stream: &mut TcpStream,
     ws: &Workspace,
     path: &str,
+    query: Option<&str>,
     accept_gzip: bool,
+    accept_br: bool,
+    if_none_match: &str,
 ) -> Result<()> {
-    match path {
-        "/" | "/index.html" => write_response_maybe_gzip(
-            stream,
-            200,
-            "OK",
-            "text/html; charset=utf-8",
-            DASHBOARD_HTML.as_bytes(),
-            accept_gzip,
-        ),
+    let a = static_assets();
+    let versioned = parse_query_param(query, "v").is_some_and(|v| v == a.version);
+    let long_lived = if versioned { "public, max-age=31536000, immutable" } else { "public, max-age=86400" };
+    let manifest;
+    let (asset, cache_control): (&StaticAsset, &str) = match path {
+        "/" | "/index.html" => (&a.html, "no-cache"),
+        "/sw.js" => (&a.sw, "no-cache"),
+        "/icon-180.png" | "/apple-touch-icon.png" => (&a.icon180, long_lived),
+        "/icon-192.png" => (&a.icon192, long_lived),
+        "/icon-512.png" => (&a.icon512, long_lived),
         "/manifest.webmanifest" => {
-            let manifest = serde_json::json!({
+            let icon = |n: u32| format!("/icon-{n}.png?v={}", a.version);
+            let body = serde_json::json!({
                 "name": format!("PeerSwarm · {}", ws.config.project.name),
                 "short_name": "PeerSwarm",
                 "description": "Multi-vendor AI swarm Mission Control & Operator Inbox",
@@ -3917,35 +5956,32 @@ fn serve_static_asset(
                 "background_color": "#070b16",
                 "theme_color": "#070b16",
                 "icons": [
-                    { "src": "/icon-192.png", "sizes": "192x192", "type": "image/png", "purpose": "any maskable" },
-                    { "src": "/icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "any maskable" }
+                    { "src": icon(192), "sizes": "192x192", "type": "image/png", "purpose": "any maskable" },
+                    { "src": icon(512), "sizes": "512x512", "type": "image/png", "purpose": "any maskable" }
                 ]
             })
             .to_string();
-            write_response_maybe_gzip(
-                stream,
-                200,
-                "OK",
-                "application/manifest+json; charset=utf-8",
-                manifest.as_bytes(),
-                accept_gzip,
-            )
+            manifest = StaticAsset::new(body.into_bytes(), "application/manifest+json; charset=utf-8", true);
+            // It carries the workspace's name, which `?v=` (the built-in files) does not cover: always revalidated, by
+            // its ETag (#543, review #1495 finding 9).
+            (&manifest, "no-cache")
         }
-        "/sw.js" => write_response_maybe_gzip(
-            stream,
-            200,
-            "OK",
-            "application/javascript; charset=utf-8",
-            SW_JS.as_bytes(),
-            accept_gzip,
-        ),
-        "/icon-180.png" | "/apple-touch-icon.png" => {
-            write_response(stream, 200, "OK", "image/png", ICON_180_PNG)
-        }
-        "/icon-192.png" => write_response(stream, 200, "OK", "image/png", ICON_192_PNG),
-        "/icon-512.png" => write_response(stream, 200, "OK", "image/png", ICON_512_PNG),
-        _ => write_response(stream, 404, "Not Found", "text/plain", b"Not Found"),
+        _ => return write_response(stream, 404, "Not Found", "text/plain", b"Not Found"),
+    };
+    let etag = format!("W/\"{}\"", asset.hash);
+    let mut h = CacheHeaders { etag: Some(&etag), cache_control, encoding: None, vary_encoding: asset.compressible, cookie: None };
+    if etag_matches(if_none_match, &asset.hash) {
+        return write_cacheable(stream, 304, asset.content_type, b"", &h);
     }
+    if let Some(br) = asset.br.get().filter(|b| accept_br && !b.is_empty()) {
+        h.encoding = Some("br");
+        return write_cacheable(stream, 200, asset.content_type, br, &h);
+    }
+    if accept_gzip && !asset.gz.is_empty() {
+        h.encoding = Some("gzip");
+        return write_cacheable(stream, 200, asset.content_type, &asset.gz, &h);
+    }
+    write_cacheable(stream, 200, asset.content_type, &asset.raw, &h)
 }
 
 fn write_response_with_opt_cookie(
@@ -4002,6 +6038,7 @@ fn status_reason(status: u16) -> &'static str {
     match status {
         200 => "OK",
         201 => "Created",
+        304 => "Not Modified",
         202 => "Accepted",
         400 => "Bad Request",
         401 => "Unauthorized",
@@ -4012,8 +6049,11 @@ fn status_reason(status: u16) -> &'static str {
         410 => "Gone",
         413 => "Payload Too Large",
         415 => "Unsupported Media Type",
+        422 => "Unprocessable Entity",
         429 => "Too Many Requests",
+        502 => "Bad Gateway",
         503 => "Service Unavailable",
+        504 => "Gateway Timeout",
         _ => "Internal Server Error",
     }
 }
@@ -4369,6 +6409,118 @@ fn handle_get_operator_attachment(
     Ok(())
 }
 
+/// "Lock and sign out all devices" (#116), for every logout route. A lock that could not be saved is answered
+/// `500 lock_failed` with the cookie left alone, so the page never takes it for a lock.
+fn write_lock_response(
+    stream: &mut TcpStream,
+    conn: &rusqlite::Connection,
+    caller: &auth::CallerAuth,
+    origin_ctx: &auth::RequestOriginContext,
+    has_session_header: bool,
+    accept_gzip: bool,
+) -> Result<()> {
+    // A lock signs out every device, so a cookie alone never starts one: guard CSRF on every route.
+    if caller.session.is_some() && caller.token_valid != Some(true) && !has_session_header {
+        return write_auth_error(
+            stream,
+            &auth::AuthError::new(
+                403,
+                "session_header_required",
+                "missing required X-PeerSwarm-Session: 1 header",
+            ),
+        );
+    }
+    match auth::logout(conn, caller, origin_ctx) {
+        Ok((resp, clear_cookie)) => {
+            let body = resp.to_string();
+            write_response_with_opt_cookie(
+                stream,
+                200,
+                "OK",
+                "application/json",
+                body.as_bytes(),
+                accept_gzip,
+                clear_cookie.as_deref(),
+            )
+        }
+        Err(e) => {
+            // The reason stays on the host (the answer to the browser does not carry it).
+            eprintln!("peerswarm serve: lock failed, nothing was changed: {e:#}");
+            write_auth_error(
+                stream,
+                &auth::AuthError::new(
+                    500,
+                    "lock_failed",
+                    "The lock could not be saved. Nothing was changed: sessions that worked before still work.",
+                ),
+            )
+        }
+    }
+}
+
+/// `POST /api/operator/prompt/alerts` (current/recent alerts with redacted trigger evidence) and `.../seen` (acknowledge),
+/// items #153/#270. Both need a signed-in browser session and its CSRF header. The operator token isn't enough.
+/// POST keeps evidence out of every cache and the read-only proxy.
+#[allow(clippy::too_many_arguments)]
+fn handle_prompt_post(
+    stream: &mut TcpStream,
+    ws: &Workspace,
+    conn: &Connection,
+    caller: &auth::CallerAuth,
+    has_session_header: bool,
+    seen: bool,
+    body: &[u8],
+    renew_cookie: Option<&str>,
+) -> Result<()> {
+    let signed_out = || auth::AuthError::new(401, "session_required", "Sign in on this device to see or mark alerts.");
+    let Some(session) = caller.session_token_hash.as_deref().filter(|_| caller.session.is_some()) else {
+        return write_auth_error(stream, &signed_out());
+    };
+    if !has_session_header {
+        return write_auth_error(
+            stream,
+            &auth::AuthError::new(403, "session_header_required", "missing required X-PeerSwarm-Session: 1 header"),
+        );
+    }
+    let body: serde_json::Value = serde_json::from_slice(body).unwrap_or_default();
+    let Some(peer) = body["peer"].as_str().filter(|p| ws.config.peers.contains_key(*p)) else {
+        return write_auth_error(stream, &auth::AuthError::new(404, "unknown_peer", "unknown coordinator"));
+    };
+    let active = |c: &Connection| prompt_alerts::session_is_active(ws, c, session);
+    let answer = if seen {
+        let Some(id) = body["id"].as_str().filter(|id| !id.is_empty()) else {
+            return write_auth_error(stream, &auth::AuthError::new(400, "bad_request", "missing alert id"));
+        };
+        let result = prompt_alerts::mark_seen(ws, conn, peer, id, Utc::now().timestamp(), active);
+        let log = match &result {
+            Ok(prompt_alerts::Seen::Saved(_)) => "Seen saved",
+            Ok(prompt_alerts::Seen::Already(_)) => "Seen was already saved",
+            Ok(prompt_alerts::Seen::Changed) => "Seen not saved, because that isn't a current alert for the same process or a retained ended alert",
+            Ok(prompt_alerts::Seen::SignedOut) => "Seen not saved, because the session ended",
+            Err(_) => "Seen not saved, because of an error",
+        };
+        db::append_swarm_log(ws, "INFO", "prompt-alert", &format!("'{peer}': {log}"));
+        match result {
+            Ok(prompt_alerts::Seen::Saved(at)) => serde_json::json!({ "ok": true, "code": "seen", "seen_at": prompt_alerts::iso(at) }),
+            Ok(prompt_alerts::Seen::Already(at)) => serde_json::json!({ "ok": true, "code": "already_seen", "seen_at": prompt_alerts::iso(at) }),
+            Ok(prompt_alerts::Seen::Changed) => {
+                return write_auth_error(stream, &auth::AuthError::new(409, "prompt_changed", "That alert has changed or ended. Check again."));
+            }
+            Ok(prompt_alerts::Seen::SignedOut) => return write_auth_error(stream, &signed_out()),
+            Err(_) => return write_auth_error(stream, &auth::AuthError::new(500, "seen_failed", "Seen could not be saved. Nothing changed.")),
+        }
+    } else {
+        match prompt_alerts::alerts_json(ws, conn, peer) {
+            Ok(alerts) => alerts,
+            Err(_) => return write_auth_error(stream, &auth::AuthError::new(500, "alerts_failed", "The alerts could not be read.")),
+        }
+    };
+    if !seen && !active(conn) {
+        return write_auth_error(stream, &signed_out());
+    }
+    write_response_with_opt_cookie(stream, 200, "OK", "application/json", answer.to_string().as_bytes(), false, renew_cookie)
+}
+
 fn write_auth_error(stream: &mut TcpStream, err: &auth::AuthError) -> Result<()> {
     let body = err.to_json_string();
     let reason = status_reason(err.status);
@@ -4385,6 +6537,18 @@ fn write_auth_error(stream: &mut TcpStream, err: &auth::AuthError) -> Result<()>
     stream.write_all(body.as_bytes())?;
     stream.flush()?;
     Ok(())
+}
+
+fn write_terminal_reply(
+    stream: &mut TcpStream,
+    reply: std::result::Result<serde_json::Value, auth::AuthError>,
+    accept_gzip: bool,
+    renew_cookie: Option<&str>,
+) -> Result<()> {
+    match reply {
+        Ok(v) => write_response_with_opt_cookie(stream, 200, "OK", "application/json", v.to_string().as_bytes(), accept_gzip, renew_cookie),
+        Err(err) => write_auth_error(stream, &err),
+    }
 }
 
 fn parse_bool_param(query: Option<&str>, key: &str) -> bool {
@@ -4506,6 +6670,189 @@ fn hostname_string() -> String {
 mod tests {
     use super::*;
     use std::io::Cursor;
+
+    /// #543 (reviews #1495 finding 8, #1496 finding 2): `/api/history` pages come from SQLite (status, cursor, order and
+    /// limit in the query) and are exactly the pages the old in-memory filter made, ties on `updated_at` included.
+    #[test]
+    fn history_pages_from_sql_match_the_in_memory_filter() {
+        let tmp = tempfile::tempdir().unwrap();
+        let conn = db::open_db(&tmp.path().join("history.db")).unwrap();
+        let statuses = ["open", "done", "cancelled", "in_progress", "blocked"];
+        let merge_statuses = ["pending", "merged", "rejected", "testing", "approved"];
+        for id in 1..=157i64 {
+            // Few distinct times, so many rows tie on `updated_at` and the id decides; some times sort before others
+            // only bytewise ("2026-12-09T10:00:00Z" < "2026-12-09T10:00:00.5Z").
+            let at = format!("2026-12-{:02}T10:00:00{}", 1 + (id * 7) % 9, ["Z", ".5Z", "+08:00"][(id % 3) as usize]);
+            conn.execute(
+                "INSERT INTO items (id, title, status, created_at, updated_at) VALUES (?1, 't', ?2, ?3, ?3)",
+                rusqlite::params![id, statuses[(id % 5) as usize], at],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO merges (id, branch, submitted_by, status, created_at, updated_at) VALUES (?1, 'b', 'agy', ?2, ?3, ?3)",
+                rusqlite::params![id, merge_statuses[(id % 5) as usize], at],
+            )
+            .unwrap();
+        }
+        let all_items = pm::list_items(&conn, &pm::ItemFilter { include_closed: true, ..Default::default() }).unwrap();
+        let all_merges = merge::list_merges(&conn, Some("all")).unwrap();
+        let old = |rows: Vec<(String, i64, String)>, keep: &[&str], before: Option<(&str, i64)>, limit: usize| {
+            let mut rows: Vec<(String, i64)> = rows
+                .into_iter()
+                .filter(|(_, _, st)| keep.contains(&st.as_str()))
+                .filter(|(at, id, _)| before.is_none_or(|(b_at, b_id)| (at.as_str(), *id) < (b_at, b_id)))
+                .map(|(at, id, _)| (at, id))
+                .collect();
+            rows.sort_by(|a, b| newest_first((&a.0, a.1), (&b.0, b.1)));
+            rows.truncate(limit);
+            rows
+        };
+        let items = || all_items.iter().map(|i| (i.updated_at.clone(), i.id, i.status.clone())).collect::<Vec<_>>();
+        let merges = || all_merges.iter().map(|m| (m.updated_at.clone(), m.id, m.status.clone())).collect::<Vec<_>>();
+        let mut checked = 0;
+        for limit in [1usize, 4, 13, 201] {
+            for (name, keep) in [("items", &CLOSED_ITEM_STATUSES), ("merges", &FINISHED_MERGE_STATUSES)] {
+                // Walk every page from the start, each cursor taken from the last row of the page before.
+                let mut before: Option<(String, i64)> = None;
+                loop {
+                    let b = before.as_ref().map(|(at, id)| (at.as_str(), *id));
+                    let got: Vec<(String, i64)> = if name == "items" {
+                        pm::list_items_page(&conn, keep, b, limit).unwrap().into_iter().map(|i| (i.updated_at, i.id)).collect()
+                    } else {
+                        merge::list_merges_page(&conn, keep, b, limit).unwrap().into_iter().map(|m| (m.updated_at, m.id)).collect()
+                    };
+                    let want = old(if name == "items" { items() } else { merges() }, keep, b, limit);
+                    assert_eq!(got, want, "{name} limit={limit} before={before:?}");
+                    checked += got.len();
+                    match got.last() {
+                        Some(last) if got.len() == limit => before = Some(last.clone()),
+                        _ => break,
+                    }
+                }
+            }
+        }
+        assert!(checked > 4 * 2 * 50, "every page of both kinds at every limit: {checked}");
+    }
+
+    /// #543 (review #1495 finding 7): a failed build does not use up the change that called for it.
+    #[test]
+    fn a_failed_stream_build_is_retried_on_the_next_pass() {
+        let mut marks = StreamMarks::default();
+        let cur = (1, "fp-1", 0);
+        assert!(marks.due(cur));
+        assert_eq!(marks.look(cur, || Err::<u8, _>(anyhow::anyhow!("database is locked"))), None);
+        assert!(marks.due(cur), "the change is still pending after a failed build");
+        assert_eq!(marks.look(cur, || Ok(7)), Some(7));
+        assert!(!marks.due(cur), "read once it succeeded");
+        assert!(marks.due((1, "fp-2", 0)) && marks.due((2, "fp-1", 0)) && marks.due((1, "fp-1", 3)));
+    }
+
+    /// #543 (review #1510 finding 1): a read called for by new chat or the first pass, with the marks unchanged,
+    /// stays owed after it fails, and is no longer owed once one succeeds.
+    #[test]
+    fn a_failed_stream_build_with_unchanged_marks_stays_owed() {
+        let mut marks = StreamMarks::default();
+        let cur = (1, "fp-1", 0);
+        assert_eq!(marks.look(cur, || Ok(())), Some(()));
+        assert!(!marks.due(cur), "nothing moved");
+        // New chat (or the first pass) calls for a read although no mark moved; the build fails.
+        assert_eq!(marks.look(cur, || Err::<(), _>(anyhow::anyhow!("database is locked"))), None);
+        assert!(marks.due(cur), "the failed read is still owed on the next pass, with no new chat");
+        assert_eq!(marks.look(cur, || Ok(())), Some(()));
+        assert!(!marks.due(cur));
+    }
+
+    #[test]
+    fn etags_encodings_and_history_cursors_parse_strictly() {
+        let h = "0123456789abcdef";
+        for header in ["W/\"0123456789abcdef\"", "\"0123456789abcdef\"", "\"x\", W/\"0123456789abcdef\"", "*"] {
+            assert!(etag_matches(header, h), "{header}");
+        }
+        for header in ["", "W/\"0123456789abcdee\"", "\"0123456789abcdef0\""] {
+            assert!(!etag_matches(header, h), "{header}");
+        }
+        assert!(!etag_matches("*", ""), "an empty hash never matches");
+        assert!(accepts_coding("gzip, deflate, br", "br") && accepts_coding("gzip, deflate, br", "gzip"));
+        assert!(!accepts_coding("gzip;q=0, br", "gzip") && accepts_coding("gzip;q=0.5", "gzip"));
+        assert!(!accepts_coding("x-gzip", "gzip") && !accepts_coding("brotli", "br"));
+        let c = history_cursor("2026-12-01T10:00:00Z", 412);
+        assert_eq!(parse_history_cursor(&c), Some(("2026-12-01T10:00:00Z".to_string(), 412)));
+        assert_eq!(parse_history_cursor("2026-12-01T10:00:00Z"), None);
+        assert_eq!(parse_history_cursor("a~b"), None);
+        for bad in ["~1", "x2026~1", "2026-12-01T10:00:00Z~0", "2026-12-01T10:00:00Z~-3", "2026 12~1", "2026';--~1", &format!("{}~1", "1".repeat(41))] {
+            assert_eq!(parse_history_cursor(bad), None, "{bad}");
+        }
+        assert_eq!(status_reason(304), "Not Modified");
+    }
+
+    #[test]
+    fn static_assets_are_prepared_once_with_the_version_in_the_page() {
+        let a = static_assets();
+        assert_eq!(a.version.len(), 12);
+        assert!(!String::from_utf8_lossy(&a.html.raw).contains(ASSET_VERSION_PLACEHOLDER));
+        assert!(!a.html.gz.is_empty() && a.html.gz.len() * 2 < a.html.raw.len(), "gzip-9 of the page");
+        assert!(a.icon192.gz.is_empty(), "PNGs are not recompressed");
+        assert_eq!(a.html.hash.len(), 16);
+        assert_ne!(a.html.hash, a.sw.hash);
+        let br = brotli11(&a.sw.raw);
+        assert!(!br.is_empty() && br.len() < a.sw.raw.len());
+        let mut back = Vec::new();
+        brotli::BrotliDecompress(&mut &br[..], &mut back).unwrap();
+        assert_eq!(back, a.sw.raw);
+    }
+
+    /// Summaries use a loopback provider here. With `--no-summarizer`, neither background thread starts.
+    #[test]
+    fn no_summarizer_starts_no_background_model_work() {
+        use clap::Parser;
+        let serve = |args: &[&str]| match crate::cli::Cli::try_parse_from([&["peerswarm", "serve"], args].concat()).unwrap().command {
+            crate::cli::Commands::Serve { no_summarizer, .. } => no_summarizer,
+            _ => unreachable!(),
+        };
+        assert_eq!((serve(&[]), serve(&["--no-summarizer"])), (false, true), "off unless it's asked for");
+
+        let start = |enable_background_models: bool| {
+            let tmp = tempfile::tempdir().unwrap();
+            let provider = TcpListener::bind("127.0.0.1:0").unwrap();
+            provider.set_nonblocking(true).unwrap();
+            std::fs::write(tmp.path().join("example.key"), "example").unwrap();
+            std::fs::write(
+                tmp.path().join("peerswarm.toml"),
+                format!(
+                    "[project]\nname = \"t\"\nmaster = \"agy\"\nstate_dir = \"peerswarm.state\"\n[summarizer]\nenabled = true\napi_base = \"http://{}\"\nmodel = \"m\"\n\
+                     api_key_env = \"\"\napi_key_file = \"{}\"\n[ocr]\nenabled = false\n[ocr.vendors.example]\n[peers.agy]\ncli = \"agy\"\nvendor = \"example\"\nmodel = \"m\"\n",
+                    provider.local_addr().unwrap(),
+                    tmp.path().join("example.key").display()
+                ),
+            )
+            .unwrap();
+            crate::tmux::enable_process_test_tmux_isolation(); // no live pane, so there's no screen to check
+            let ws = Workspace::discover(Some(tmp.path())).unwrap();
+            crate::state::init_workspace(&ws, true).unwrap();
+            let conn = db::open_workspace_db(&ws).unwrap();
+            conn.execute("INSERT INTO items(title, body, status, created_at, updated_at) VALUES('Example', 'An example.', 'in_progress', ?1, ?1)", [now_iso()]).unwrap();
+            let (stop, version) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicU64::new(1)));
+            let opts = ServeOptions {
+                bind: String::new(), port: 0, enable_usage_probe: false, enable_auto_failover: false, enable_watchdog: false,
+                enable_gh_watch: false, enable_background_models,
+            };
+            spawn_background_models(&ws, &opts, &stop, &version);
+            (tmp, conn, provider, stop)
+        };
+        let (_off_dir, off_conn, off_provider, off_stop) = start(false);
+        let (_on_dir, on_conn, on_provider, on_stop) = start(true);
+        // Wait until both of the normal server's threads have shown that they run.
+        let (mut called, deadline) = (false, Instant::now() + Duration::from_secs(20));
+        while !(called && crate::ocr::is_worker_alive(&on_conn)) {
+            assert!(Instant::now() < deadline, "without the option, both threads start: called={called}");
+            called |= on_provider.accept().is_ok();
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert!(off_provider.accept().is_err() && !crate::ocr::is_worker_alive(&off_conn));
+        for stop in [on_stop, off_stop] {
+            stop.store(true, Ordering::Relaxed);
+        }
+    }
 
     #[test]
     fn gpu_series_covers_four_hours_per_device_without_filling_gaps() {
@@ -4663,5 +7010,210 @@ mod tests {
                 "boundary shift ({s1:?},{b1:?}) vs ({s2:?},{b2:?}) must not collide"
             );
         }
+    }
+
+    #[test]
+    fn test_snapshot_content_hash_ignores_only_the_root_snapshot_id() {
+        let hash = |id: Option<&str>, nested: &str, status: &str| {
+            let mut v = serde_json::json!({ "items": [{ "id": 1, "status": status, "snapshot_id": nested }], "ocr": { "snapshot_id": nested } });
+            if let Some(id) = id {
+                v["snapshot_id"] = serde_json::json!(id);
+            }
+            snapshot_content_hash(&v)
+        };
+        let base = hash(None, "x", "open");
+        assert_eq!(base, hash(Some("aaaaaaaaaaaa:1"), "x", "open"));
+        assert_eq!(base, hash(Some("bbbbbbbbbbbb:2"), "x", "open"));
+        assert_ne!(base, hash(None, "y", "open"), "a nested field with the same name is data");
+        assert_ne!(hash(Some("aaaaaaaaaaaa:1"), "x", "open"), hash(Some("aaaaaaaaaaaa:1"), "x", "done"));
+    }
+
+    #[test]
+    fn test_snapshot_content_hash_ignores_clock_only_ticks() {
+        let base = serde_json::json!({
+            "server_time": "2026-12-01T10:00:00Z",
+            "budget": { "generated_at": "2026-12-01T10:00:00Z", "cluster": { "active_wip_items": 2 } },
+            "peers": [{ "id": "agy", "status": "busy", "oldest_unacked_age_secs": 120 }],
+            "ocr": { "providers": [{ "cooldown": { "remaining_secs": 44 } }] },
+            "colab": { "orphans": [{ "age_secs": 125 }] },
+            "items": [{ "id": 1, "status": "open" }],
+        });
+        let clock_tick = serde_json::json!({
+            "server_time": "2026-12-01T10:00:03Z",
+            "budget": { "generated_at": "2026-12-01T10:00:03Z", "cluster": { "active_wip_items": 2 } },
+            "peers": [{ "id": "agy", "status": "busy", "oldest_unacked_age_secs": 123 }],
+            "ocr": { "providers": [{ "cooldown": { "remaining_secs": 41 } }] },
+            "colab": { "orphans": [{ "age_secs": 128 }] },
+            "items": [{ "id": 1, "status": "open" }],
+        });
+        assert_eq!(
+            snapshot_content_hash(&base),
+            snapshot_content_hash(&clock_tick),
+            "pure wall-clock progression must not change snapshot content hash"
+        );
+
+        // Self-referential `snapshot_hash` field must not alter the content hash.
+        let mut with_self_hash = base.clone();
+        with_self_hash["snapshot_hash"] = serde_json::json!("deadbeefcafebabe");
+        assert_eq!(
+            snapshot_content_hash(&base),
+            snapshot_content_hash(&with_self_hash),
+            "embedded snapshot_hash must be excluded from content hash"
+        );
+
+        // Strict > 900 boundary: 900 stays in the non-alert bucket, 901 enters the alert bucket.
+        let mut at_900 = base.clone();
+        at_900["peers"][0]["oldest_unacked_age_secs"] = serde_json::json!(900);
+        assert_eq!(
+            snapshot_content_hash(&base),
+            snapshot_content_hash(&at_900),
+            "age == 900 must stay in the non-alert bucket matching UI `> 900` predicate"
+        );
+
+        let mut at_901 = base.clone();
+        at_901["peers"][0]["oldest_unacked_age_secs"] = serde_json::json!(901);
+        assert_ne!(
+            snapshot_content_hash(&at_900),
+            snapshot_content_hash(&at_901),
+            "crossing strict 900 -> 901 unread-mail alert threshold must invalidate hash"
+        );
+
+        let mut next_alert_minute = at_901.clone();
+        next_alert_minute["peers"][0]["oldest_unacked_age_secs"] = serde_json::json!(965);
+        assert_ne!(
+            snapshot_content_hash(&at_901),
+            snapshot_content_hash(&next_alert_minute),
+            "minute progression above 900s must invalidate hash"
+        );
+
+        let mut status_changed = base.clone();
+        status_changed["items"][0]["status"] = serde_json::json!("done");
+        assert_ne!(
+            snapshot_content_hash(&base),
+            snapshot_content_hash(&status_changed),
+            "real state change must invalidate snapshot content hash"
+        );
+    }
+
+    #[test]
+    fn test_534_pane_bodies_are_read_only_for_the_ids_asked() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE pane_snapshots (peer_id TEXT PRIMARY KEY, ansi_content TEXT NOT NULL, plain_content TEXT NOT NULL,
+               width INTEGER NOT NULL, height INTEGER NOT NULL, content_hash TEXT NOT NULL, updated_at TEXT NOT NULL);
+             INSERT INTO pane_snapshots VALUES ('agy', 'a-ansi', 'a-plain', 80, 50, 'ha', 't1'), ('claude', 'c-ansi', 'c-plain', 80, 50, 'hc', 't2'),
+               ('codex', 'x-ansi', 'x-plain', 120, 40, 'hx', 't3');",
+        )
+        .unwrap();
+        let tx = conn.transaction().unwrap();
+        let ids = |rows: &[PaneSnapshotRecord]| rows.iter().map(|r| r.peer_id.clone()).collect::<Vec<_>>();
+        assert_eq!(ids(&read_pane_bodies(&tx, None).unwrap()), ["agy", "claude", "codex"]);
+        let one = read_pane_bodies(&tx, Some(&["claude"])).unwrap();
+        assert_eq!(ids(&one), ["claude"]);
+        assert_eq!((one[0].ansi_content.as_str(), one[0].plain_content.as_str(), one[0].content_hash.as_str()), ("c-ansi", "c-plain", "hc"));
+        assert_eq!(ids(&read_pane_bodies(&tx, Some(&["codex", "agy", "nobody", "a' OR 1=1 --"])).unwrap()), ["agy", "codex"]);
+        assert!(read_pane_bodies(&tx, Some(&[])).unwrap().is_empty(), "no id asked: no row, and no query");
+        // The query itself names only the ids asked (by the primary key), not every row.
+        let plan: String = tx
+            .query_row("EXPLAIN QUERY PLAN SELECT ansi_content FROM pane_snapshots WHERE peer_id IN (?1) ORDER BY peer_id", ["claude"], |r| r.get(3))
+            .unwrap();
+        assert!(plan.contains("SEARCH") && !plan.contains("SCAN"), "{plan}");
+    }
+
+    #[test]
+    fn test_panes_fingerprint_invalidates_on_redaction_literals() {
+        let rows = vec![PaneMetaRow {
+            peer_id: "agy".to_string(),
+            content_hash: "raw-hash-1".to_string(),
+            width: 120,
+            height: 40,
+            updated_at: "2026-12-01T10:00:00Z".to_string(),
+        }];
+        let rev_none = compute_redaction_rev(&[]);
+        let rev_one = compute_redaction_rev(&["sk-test-1234567890".to_string()]);
+        let rev_two_a = compute_redaction_rev(&[
+            "sk-test-1234567890".to_string(),
+            "ghp_anothersecret1".to_string(),
+        ]);
+        // Equal-length literals supplied in reverse order must hash identically (deterministic tie-breaker).
+        let rev_two_b = compute_redaction_rev(&[
+            "ghp_anothersecret1".to_string(),
+            "sk-test-1234567890".to_string(),
+        ]);
+        assert_eq!(rev_two_a, rev_two_b, "equal-length literals in different input order must yield identical redaction_rev");
+
+        let fp_none = compute_panes_meta_fingerprint(&rows, &rev_none);
+        let fp_one = compute_panes_meta_fingerprint(&rows, &rev_one);
+        let fp_two = compute_panes_meta_fingerprint(&rows, &rev_two_a);
+        assert_ne!(fp_none, fp_one, "reloading a secret literal must invalidate pane fingerprint");
+        assert_ne!(fp_one, fp_two, "changing secret literal set must invalidate pane fingerprint");
+        // Pure updated_at refresh with identical raw hash and literals must preserve fingerprint.
+        let mut rows_newer = rows.clone();
+        rows_newer[0].updated_at = "2026-12-01T10:00:03Z".to_string();
+        assert_eq!(fp_one, compute_panes_meta_fingerprint(&rows_newer, &rev_one));
+    }
+
+    #[test]
+    fn test_load_token_series_5m_buckets_and_input_output_split() {
+        let dir = tempfile::tempdir().unwrap();
+        let toml = r#"[project]
+name = "tok-series"
+state_dir = "peerswarm.state"
+master = "agy"
+
+[peers.agy]
+cli = "agy"
+vendor = "google"
+model = "gemini-4-neon-high"
+
+[peers.codex]
+cli = "codex"
+vendor = "openai"
+model = "gpt-6.2-sol"
+"#;
+        std::fs::write(dir.path().join("peerswarm.toml"), toml).unwrap();
+        let ws = crate::config::Workspace::load_from_root(dir.path().to_path_buf()).unwrap();
+        std::fs::create_dir_all(&ws.work_dir).unwrap();
+        let conn = crate::db::open_workspace_db(&ws).unwrap();
+
+        // Place two deltas into adjacent 5-minute buckets (:00 and :05) within the last hour.
+        let base_hr = (Utc::now() - ChronoDuration::minutes(30))
+            .format("%Y-%m-%dT%H")
+            .to_string();
+        let t_a = format!("{base_hr}:02:15Z");
+        let t_b = format!("{base_hr}:04:50Z");
+        let t_c = format!("{base_hr}:07:12Z");
+
+        conn.execute(
+            "INSERT INTO token_deltas
+                (peer_id, account_id, model, session_id, is_subagent,
+                 input_tokens, cache_read_tokens, cache_write_tokens, output_tokens, thinking_tokens, created_at)
+             VALUES
+                ('codex', 'default', 'gpt-6.2-sol', 's1', 1, 100000, 900000, 0, 50000, 10000, ?1),
+                ('codex', 'default', 'gpt-6.2-sol', 's1', 0, 200000, 0, 0, 10000, 0, ?2),
+                ('codex', 'default', 'gpt-6.2-sol', 's1', 1, 50000, 50000, 0, 25000, 5000, ?3)",
+            params![t_a, t_b, t_c],
+        )
+        .unwrap();
+
+        let series = load_token_series(&ws, &conn, 12).unwrap();
+        assert_eq!(series.len(), 2, "expected 2 distinct 5-minute buckets: {series:?}");
+        assert_eq!(series[0].bucket, format!("{base_hr}:00:00Z"));
+        assert_eq!(series[1].bucket, format!("{base_hr}:05:00Z"));
+
+        assert_eq!(series[0].input_tokens, 1_200_000);
+        assert_eq!(series[0].output_tokens, 60_000);
+        assert_eq!(series[0].total_tokens, 1_260_000);
+        assert!(series[0].input_usd > 0.0);
+        assert!(series[0].output_usd > 0.0);
+        assert!(
+            ((series[0].input_usd + series[0].output_usd) - series[0].total_usd).abs() <= 0.02,
+            "usd split must sum to total: {:?}",
+            series[0]
+        );
+
+        assert_eq!(series[1].input_tokens, 100_000);
+        assert_eq!(series[1].output_tokens, 25_000);
+        assert_eq!(series[1].total_tokens, 125_000);
     }
 }

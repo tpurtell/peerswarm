@@ -9,7 +9,179 @@ use regex::Regex;
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::Serialize;
 use std::process::Command;
-use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
+use std::time::{Duration, Instant};
+
+#[derive(Clone)]
+struct PendingGhComment {
+    id: u64,
+    ws: Workspace,
+    issue_num: i64,
+    /// True when the background thread could not be spawned (logged off the caller's thread later).
+    not_started: bool,
+    /// Claimed by whichever thread logs or finishes this entry first, so it is logged at most once.
+    logging: bool,
+}
+
+/// Hold only for quick changes to the list, never while running `gh` or writing a log.
+static PENDING_GH: Mutex<Vec<PendingGhComment>> = Mutex::new(Vec::new());
+static PENDING_GH_DONE: Condvar = Condvar::new();
+
+/// End of the CLI exit wait reserved for logging comments that are still running.
+const EXIT_LOG_TIME: Duration = Duration::from_millis(250);
+
+fn pending_gh() -> MutexGuard<'static, Vec<PendingGhComment>> {
+    PENDING_GH.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn remove_pending_gh(id: u64) {
+    pending_gh().retain(|p| p.id != id);
+    PENDING_GH_DONE.notify_all();
+}
+
+fn take_pending_gh_to_log(which: impl Fn(&PendingGhComment) -> bool) -> Vec<PendingGhComment> {
+    let mut taken = Vec::new();
+    for p in pending_gh().iter_mut().filter(|p| !p.logging && which(p)) {
+        p.logging = true;
+        taken.push(p.clone());
+    }
+    taken
+}
+
+fn log_gh_not_started(p: &PendingGhComment) {
+    append_swarm_log(
+        &p.ws,
+        "WARN",
+        "gh-ask",
+        &format!(
+            "failed commenting GH #{}: background thread could not be started",
+            p.issue_num
+        ),
+    );
+}
+
+fn finish_pending_gh(id: u64, out: std::io::Result<std::process::Output>) {
+    for p in take_pending_gh_to_log(|p| p.id == id || p.not_started) {
+        if p.id == id {
+            match &out {
+                Err(e) => append_swarm_log(
+                    &p.ws,
+                    "WARN",
+                    "gh-ask",
+                    &format!("failed commenting GH #{}: {e}", p.issue_num),
+                ),
+                Ok(o) if !o.status.success() => append_swarm_log(
+                    &p.ws,
+                    "WARN",
+                    "gh-ask",
+                    &format!(
+                        "gh issue comment #{} failed: {}",
+                        p.issue_num,
+                        String::from_utf8_lossy(&o.stderr).trim()
+                    ),
+                ),
+                Ok(_) => {}
+            }
+        } else {
+            log_gh_not_started(&p);
+        }
+        remove_pending_gh(p.id);
+    }
+}
+
+fn spawn_gh_comment_async(ws: &Workspace, issue_num: i64, repo: String, gh_body: String) {
+    static NEXT_ID: AtomicU64 = AtomicU64::new(0);
+    let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+    pending_gh().push(PendingGhComment {
+        id,
+        ws: ws.clone(),
+        issue_num,
+        not_started: false,
+        logging: false,
+    });
+    let ws_c = ws.clone();
+    let started = std::thread::Builder::new().spawn(move || {
+        let out = Command::new("gh")
+            .args([
+                "issue",
+                "comment",
+                &issue_num.to_string(),
+                "-R",
+                &repo,
+                "--body",
+                &gh_body,
+            ])
+            .current_dir(&ws_c.repo_root)
+            .output();
+        finish_pending_gh(id, out);
+    });
+    if started.is_err() {
+        // Avoid writing logs on the caller's thread (matches `push::notify_async_then`).
+        if let Some(p) = pending_gh().iter_mut().find(|p| p.id == id) {
+            p.not_started = true;
+        }
+        PENDING_GH_DONE.notify_all();
+    }
+}
+
+/// True when this process still has background `gh issue comment` posts to finish or log before exit.
+pub fn has_pending_before_exit() -> bool {
+    !pending_gh().is_empty()
+}
+
+fn log_unfinished_gh(unfinished: Vec<PendingGhComment>) {
+    for p in unfinished {
+        if p.not_started {
+            log_gh_not_started(&p);
+        } else {
+            append_swarm_log(
+                &p.ws,
+                "WARN",
+                "gh-ask",
+                &format!(
+                    "gh issue comment #{} still running; stopped waiting before exit (not retried)",
+                    p.issue_num
+                ),
+            );
+        }
+        remove_pending_gh(p.id);
+    }
+}
+
+/// Call once, just before a CLI command exits, after work is saved and output is printed.
+/// Waits only while this process has background `gh issue comment` posts in flight, and never
+/// longer than `limit`. Never retries on timeout (so a comment is never posted twice).
+pub fn wait_before_exit(limit: Duration) {
+    let start = Instant::now();
+    let wait_until = |end: Duration, done: fn(&PendingGhComment) -> bool| {
+        let mut list = pending_gh();
+        while !list.iter().all(done) {
+            let left = end.saturating_sub(start.elapsed());
+            if left.is_zero() {
+                break;
+            }
+            list = PENDING_GH_DONE
+                .wait_timeout(list, left)
+                .unwrap_or_else(PoisonError::into_inner)
+                .0;
+        }
+    };
+    wait_until(limit.saturating_sub(EXIT_LOG_TIME), |p| {
+        p.not_started && !p.logging
+    });
+    let unfinished = take_pending_gh_to_log(|_| true);
+    if !unfinished.is_empty() {
+        let fallback = unfinished.clone();
+        if std::thread::Builder::new()
+            .spawn(move || log_unfinished_gh(unfinished))
+            .is_err()
+        {
+            log_unfinished_gh(fallback);
+        }
+    }
+    wait_until(limit, |_| false);
+}
 
 pub const VALID_ASK_PRIORITIES: &[&str] = &["normal", "high", "urgent"];
 
@@ -284,28 +456,7 @@ pub fn create_ask(
                 if let Some(art) = &ask.artifact_path {
                     gh_body.push_str(&format!("\n**Artifact:** `{art}`"));
                 }
-                let ws_c = ws.clone();
-                std::thread::spawn(move || {
-                    let out = Command::new("gh")
-                        .args(["issue", "comment", &num.to_string(), "-R", &repo, "--body", &gh_body])
-                        .current_dir(&ws_c.repo_root)
-                        .output();
-                    if let Err(e) = out {
-                        append_swarm_log(&ws_c, "WARN", "gh-ask", &format!("failed commenting GH #{num}: {e}"));
-                    } else if let Ok(o) = out {
-                        if !o.status.success() {
-                            append_swarm_log(
-                                &ws_c,
-                                "WARN",
-                                "gh-ask",
-                                &format!(
-                                    "gh issue comment #{num} failed: {}",
-                                    String::from_utf8_lossy(&o.stderr).trim()
-                                ),
-                            );
-                        }
-                    }
-                });
+                spawn_gh_comment_async(ws, num, repo, gh_body);
             }
         }
     }
@@ -463,14 +614,8 @@ pub fn dismiss_ask(
 }
 
 // ---------------------------------------------------------------------------
-// §2.1 Read watermarks (`operator_read_marks`), §2.2 Digest, §3 Chat & Dedupe
+// §2.1 Read watermarks (`operator_read_marks`), §3 Chat & Dedupe
 // ---------------------------------------------------------------------------
-
-#[derive(Debug, Clone, Serialize)]
-pub struct DigestReadMark {
-    pub event_id: i64,
-    pub at: String,
-}
 
 #[derive(Debug, Clone, Serialize)]
 pub struct ChatReadMark {
@@ -480,13 +625,11 @@ pub struct ChatReadMark {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct OperatorReadState {
-    pub digest: Option<DigestReadMark>,
     pub chat: std::collections::BTreeMap<String, ChatReadMark>,
 }
 
 /// Monotonic forward-only read watermark update (`N1`):
-/// - Caps `digest` at `MAX(events.id)` and `chat` at `MAX(messages.id)` so a bogus huge value
-///   cannot hide future digests/messages.
+/// - Caps `chat` at `MAX(messages.id)` so a bogus huge value cannot hide future messages.
 /// - Validates `peer` for `chat` (`"all"` or configured peer).
 /// - Marking `chat` for `"all"` advances every configured peer's chat watermark up to
 ///   `min(up_to, peer's max message id)` so `unread_total` drops cleanly.
@@ -499,9 +642,6 @@ pub fn advance_read_mark(
     up_to: i64,
 ) -> Result<(i64, String, bool)> {
     let cap_max: i64 = match scope {
-        "digest" => conn
-            .query_row("SELECT COALESCE(MAX(id), 0) FROM events", [], |r| r.get(0))
-            .unwrap_or(0),
         "chat" => {
             if peer != "all" && !ws.config.peers.contains_key(peer) {
                 bail!("unknown chat peer '{peer}'");
@@ -574,7 +714,6 @@ pub fn load_operator_read_state(conn: &Connection) -> Result<OperatorReadState> 
     let mut stmt = conn.prepare(
         "SELECT scope, peer, watermark, updated_at FROM operator_read_marks ORDER BY scope, peer",
     )?;
-    let mut digest = None;
     let mut chat = std::collections::BTreeMap::new();
     let rows = stmt.query_map([], |r| {
         Ok((
@@ -587,383 +726,13 @@ pub fn load_operator_read_state(conn: &Connection) -> Result<OperatorReadState> 
     for r in rows {
         let (scope, peer, wm, at) = r?;
         match scope.as_str() {
-            "digest" => {
-                digest = Some(DigestReadMark { event_id: wm, at });
-            }
             "chat" if !peer.is_empty() => {
                 chat.insert(peer, ChatReadMark { message_id: wm, at });
             }
             _ => {}
         }
     }
-    Ok(OperatorReadState { digest, chat })
-}
-
-#[derive(Debug, Clone, Default, Serialize)]
-pub struct DigestCounts {
-    pub asks_opened: i64,
-    pub asks_answered: i64,
-    pub merges_landed: i64,
-    pub merges_rejected: i64,
-    pub reviews_changes_requested: i64,
-    pub reviews_approved: i64,
-    pub jobs_failed: i64,
-    pub jobs_succeeded: i64,
-    pub items_done: i64,
-    pub items_created: i64,
-    pub mail: i64,
-    pub peer_restarts: i64,
-    pub account_switches: i64,
-}
-
-#[derive(Debug, Clone, Serialize)]
-pub struct DigestRef {
-    #[serde(rename = "type")]
-    pub ref_type: String,
-    pub id: serde_json::Value,
-}
-
-#[derive(Debug, Clone, Serialize)]
-pub struct DigestHighlight {
-    pub kind: String,
-    pub text: String,
-    #[serde(rename = "ref", skip_serializing_if = "Option::is_none")]
-    pub target_ref: Option<DigestRef>,
-}
-
-#[derive(Debug, Clone, Serialize)]
-pub struct DigestSummarySnippet {
-    pub short_title: String,
-    pub summary: String,
-    pub model: String,
-    pub updated_at: String,
-    pub stale: bool,
-}
-
-#[derive(Debug, Clone, Serialize)]
-pub struct DigestPayload {
-    pub since_event_id: i64,
-    pub since: String,
-    pub counts: DigestCounts,
-    pub highlights: Vec<DigestHighlight>,
-    pub summary: Option<DigestSummarySnippet>,
-}
-
-fn extract_first_hash_int(s: &str) -> Option<i64> {
-    let idx = s.find('#')?;
-    let digits: String = s[idx + 1..]
-        .chars()
-        .take_while(|c| c.is_ascii_digit())
-        .collect();
-    if digits.is_empty() {
-        None
-    } else {
-        digits.parse::<i64>().ok()
-    }
-}
-
-pub fn compute_digest(conn: &Connection) -> Result<DigestPayload> {
-    let read_state = load_operator_read_state(conn)?;
-    let (since_event_id, since): (i64, String) = if let Some(dm) = read_state.digest {
-        (dm.event_id, dm.at)
-    } else {
-        let since_dt = chrono::Utc::now() - chrono::Duration::hours(6);
-        let since_iso = since_dt.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
-        let base_id: i64 = conn
-            .query_row(
-                "SELECT COALESCE(MAX(id), 0) FROM events WHERE created_at < ?1",
-                params![since_iso],
-                |r| r.get(0),
-            )
-            .unwrap_or(0);
-        (base_id, since_iso)
-    };
-
-    // N4: Aggregate all 13 digest counts directly in SQL instead of loading every event row!
-    let (counts, total_events): (DigestCounts, i64) = conn.query_row(
-        "SELECT
-            COALESCE(SUM(CASE WHEN kind = 'operator.ask' THEN 1 ELSE 0 END), 0),
-            COALESCE(SUM(CASE WHEN kind = 'operator.reply' THEN 1 ELSE 0 END), 0),
-            COALESCE(SUM(CASE WHEN kind = 'merge.status' AND (
-                COALESCE(details_json, '') LIKE '%\"status\":\"merged\"%' OR summary LIKE '%-> merged%'
-            ) THEN 1 ELSE 0 END), 0),
-            COALESCE(SUM(CASE WHEN kind = 'merge.status' AND (
-                COALESCE(details_json, '') LIKE '%\"status\":\"rejected\"%' OR summary LIKE '%-> rejected%'
-            ) THEN 1 ELSE 0 END), 0),
-            COALESCE(SUM(CASE WHEN kind = 'review.submit' AND (
-                COALESCE(details_json, '') LIKE '%\"verdict\":\"changes_requested\"%' OR summary LIKE '%changes_requested%'
-            ) THEN 1 ELSE 0 END), 0),
-            COALESCE(SUM(CASE WHEN kind = 'review.submit' AND (
-                COALESCE(details_json, '') LIKE '%\"verdict\":\"approved\"%' OR summary LIKE '%-> approved%'
-            ) THEN 1 ELSE 0 END), 0),
-            COALESCE(SUM(CASE WHEN kind = 'job.failed' THEN 1 ELSE 0 END), 0),
-            COALESCE(SUM(CASE WHEN kind = 'job.succeeded' THEN 1 ELSE 0 END), 0),
-            COALESCE(SUM(CASE WHEN kind = 'item.update' AND (
-                COALESCE(details_json, '') LIKE '%\"status\":\"done\"%'
-            ) THEN 1 ELSE 0 END), 0),
-            COALESCE(SUM(CASE WHEN kind = 'item.create' THEN 1 ELSE 0 END), 0),
-            COALESCE(SUM(CASE WHEN kind = 'mail.send' THEN 1 ELSE 0 END), 0),
-            COALESCE(SUM(CASE WHEN kind IN ('peer.restart', 'peer.auto_restart') THEN 1 ELSE 0 END), 0),
-            COALESCE(SUM(CASE WHEN kind = 'account.switch' THEN 1 ELSE 0 END), 0),
-            COUNT(*)
-         FROM events
-         WHERE id > ?1",
-        params![since_event_id],
-        |r| {
-            Ok((
-                DigestCounts {
-                    asks_opened: r.get(0)?,
-                    asks_answered: r.get(1)?,
-                    merges_landed: r.get(2)?,
-                    merges_rejected: r.get(3)?,
-                    reviews_changes_requested: r.get(4)?,
-                    reviews_approved: r.get(5)?,
-                    jobs_failed: r.get(6)?,
-                    jobs_succeeded: r.get(7)?,
-                    items_done: r.get(8)?,
-                    items_created: r.get(9)?,
-                    mail: r.get(10)?,
-                    peer_restarts: r.get(11)?,
-                    account_switches: r.get(12)?,
-                },
-                r.get(13)?,
-            ))
-        },
-    )?;
-
-    // N4: Bounded highlight query (at most 60 highlight-eligible events instead of full table)
-    let mut scored_highlights: Vec<(u8, i64, DigestHighlight)> = Vec::new();
-    {
-        let mut stmt = conn.prepare(
-            "SELECT id, kind, actor, summary, details_json, created_at
-             FROM events
-             WHERE id > ?1
-               AND kind IN (
-                 'operator.ask', 'job.failed', 'peer.crash_loop', 'peer.breaker_open',
-                 'merge.status', 'review.submit', 'peer.restart', 'peer.auto_restart',
-                 'account.switch', 'item.update'
-               )
-             ORDER BY id DESC
-             LIMIT 60",
-        )?;
-        let rows = stmt.query_map(params![since_event_id], |r| {
-            Ok(crate::models::EventRecord {
-                id: r.get(0)?,
-                kind: r.get(1)?,
-                actor: r.get(2)?,
-                summary: r.get(3)?,
-                details_json: r.get(4)?,
-                created_at: r.get(5)?,
-            })
-        })?;
-        for ev_res in rows {
-            let ev = ev_res?;
-            let details: Option<serde_json::Value> = ev
-                .details_json
-                .as_deref()
-                .and_then(|s| serde_json::from_str(s).ok());
-            match ev.kind.as_str() {
-                "operator.ask" => {
-                    let aid = details
-                        .as_ref()
-                        .and_then(|d| d.get("ask_id").and_then(|v| v.as_i64()))
-                        .or_else(|| extract_first_hash_int(&ev.summary));
-                    scored_highlights.push((
-                        0,
-                        ev.id,
-                        DigestHighlight {
-                            kind: "ask".into(),
-                            text: ev.summary,
-                            target_ref: aid.map(|id| DigestRef {
-                                ref_type: "ask".into(),
-                                id: serde_json::json!(id),
-                            }),
-                        },
-                    ));
-                }
-                "job.failed" => {
-                    let jid = details
-                        .as_ref()
-                        .and_then(|d| d.get("job_id").and_then(|v| v.as_i64()))
-                        .or_else(|| extract_first_hash_int(&ev.summary));
-                    scored_highlights.push((
-                        1,
-                        ev.id,
-                        DigestHighlight {
-                            kind: "job".into(),
-                            text: ev.summary,
-                            target_ref: jid.map(|id| DigestRef {
-                                ref_type: "job".into(),
-                                id: serde_json::json!(id),
-                            }),
-                        },
-                    ));
-                }
-                "peer.crash_loop" | "peer.breaker_open" => {
-                    scored_highlights.push((
-                        1,
-                        ev.id,
-                        DigestHighlight {
-                            kind: "peer".into(),
-                            text: ev.summary,
-                            target_ref: Some(DigestRef {
-                                ref_type: "peer".into(),
-                                id: serde_json::json!(ev.actor),
-                            }),
-                        },
-                    ));
-                }
-                "merge.status" => {
-                    let st = details
-                        .as_ref()
-                        .and_then(|d| d.get("status").and_then(|v| v.as_str()))
-                        .unwrap_or_else(|| {
-                            if ev.summary.contains("-> merged") {
-                                "merged"
-                            } else if ev.summary.contains("-> rejected") {
-                                "rejected"
-                            } else {
-                                ""
-                            }
-                        });
-                    if st == "merged" || st == "rejected" {
-                        let mid = details
-                            .as_ref()
-                            .and_then(|d| d.get("merge_id").and_then(|v| v.as_i64()))
-                            .or_else(|| extract_first_hash_int(&ev.summary));
-                        scored_highlights.push((
-                            2,
-                            ev.id,
-                            DigestHighlight {
-                                kind: "merge".into(),
-                                text: ev.summary,
-                                target_ref: mid.map(|id| DigestRef {
-                                    ref_type: "merge".into(),
-                                    id: serde_json::json!(id),
-                                }),
-                            },
-                        ));
-                    }
-                }
-                "review.submit" => {
-                    let verdict = details
-                        .as_ref()
-                        .and_then(|d| d.get("verdict").and_then(|v| v.as_str()))
-                        .unwrap_or_else(|| {
-                            if ev.summary.contains("changes_requested") {
-                                "changes_requested"
-                            } else if ev.summary.contains("approved") {
-                                "approved"
-                            } else {
-                                ""
-                            }
-                        });
-                    let rid = details
-                        .as_ref()
-                        .and_then(|d| d.get("review_id").and_then(|v| v.as_i64()))
-                        .or_else(|| extract_first_hash_int(&ev.summary));
-                    if verdict == "changes_requested" || verdict == "approved" {
-                        let prio = if verdict == "changes_requested" { 3 } else { 4 };
-                        scored_highlights.push((
-                            prio,
-                            ev.id,
-                            DigestHighlight {
-                                kind: "review".into(),
-                                text: ev.summary,
-                                target_ref: rid.map(|id| DigestRef {
-                                    ref_type: "review".into(),
-                                    id: serde_json::json!(id),
-                                }),
-                            },
-                        ));
-                    }
-                }
-                "peer.restart" | "peer.auto_restart" => {
-                    scored_highlights.push((
-                        3,
-                        ev.id,
-                        DigestHighlight {
-                            kind: "peer".into(),
-                            text: ev.summary,
-                            target_ref: Some(DigestRef {
-                                ref_type: "peer".into(),
-                                id: serde_json::json!(ev.actor),
-                            }),
-                        },
-                    ));
-                }
-                "account.switch" => {
-                    scored_highlights.push((
-                        4,
-                        ev.id,
-                        DigestHighlight {
-                            kind: "peer".into(),
-                            text: ev.summary,
-                            target_ref: Some(DigestRef {
-                                ref_type: "peer".into(),
-                                id: serde_json::json!(ev.actor),
-                            }),
-                        },
-                    ));
-                }
-                "item.update" => {
-                    let st = details
-                        .as_ref()
-                        .and_then(|d| d.get("status").and_then(|v| v.as_str()))
-                        .unwrap_or("");
-                    if st == "done" {
-                        let iid = details
-                            .as_ref()
-                            .and_then(|d| d.get("item_id").and_then(|v| v.as_i64()))
-                            .or_else(|| extract_first_hash_int(&ev.summary));
-                        scored_highlights.push((
-                            5,
-                            ev.id,
-                            DigestHighlight {
-                                kind: "item".into(),
-                                text: ev.summary,
-                                target_ref: iid.map(|id| DigestRef {
-                                    ref_type: "item".into(),
-                                    id: serde_json::json!(id),
-                                }),
-                            },
-                        ));
-                    }
-                }
-                _ => {}
-            }
-        }
-    }
-
-    scored_highlights.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| b.1.cmp(&a.1)));
-    let highlights: Vec<DigestHighlight> = scored_highlights
-        .into_iter()
-        .take(6)
-        .map(|(_, _, h)| h)
-        .collect();
-
-    let summary = if total_events == 0 {
-        None
-    } else {
-        crate::summarizer::get_summary(conn, "digest", "current")
-            .ok()
-            .flatten()
-            .map(|s| DigestSummarySnippet {
-                short_title: s.short_title,
-                summary: s.summary,
-                model: s.model,
-                updated_at: s.updated_at,
-                stale: s.stale,
-            })
-    };
-
-    Ok(DigestPayload {
-        since_event_id,
-        since,
-        counts,
-        highlights,
-        summary,
-    })
+    Ok(OperatorReadState { chat })
 }
 
 // ---------------------------------------------------------------------------
@@ -986,10 +755,20 @@ pub struct OperatorChatMessage {
     pub ask_id: Option<i64>,
     pub artifact_path: Option<String>,
     pub reply_to: Option<i64>,
+    /// Sent in the operator's name by PeerSwarm itself (a job alert, a relayed decision, a scheduling note), not typed
+    /// by the operator. See `is_system_message`. Left out when false.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub system: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub attachments: Vec<crate::models::ChatAttachmentView>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub context_refs: Vec<crate::models::ContextRefView>,
+}
+
+/// True for a message from `operator` that the operator did not type. What the operator types in the dashboard is
+/// sent with a client id that starts with `c-`; everything PeerSwarm sends in the operator's name has none.
+pub fn is_system_message(from_peer: &str, client_id: Option<&str>) -> bool {
+    from_peer == "operator" && !client_id.is_some_and(|c| c.starts_with("c-"))
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1232,6 +1011,7 @@ pub fn load_chat_history(
             let context_refs = crate::context::hydrate_context_refs_json(conn, ctx_json.as_deref());
             OperatorChatMessage {
                 id: m.id,
+                system: is_system_message(&m.from_peer, m.client_id.as_deref()),
                 from: m.from_peer,
                 to: m.to_peer,
                 kind: m.kind,
@@ -1321,11 +1101,13 @@ pub fn load_operator_chat_overview(
 
         let last: Option<(i64, String, String, String, String, Option<String>)> = conn
             .query_row(
+                // The newest message either way, found with two `idx_messages_from_to` lookups (#531).
                 "SELECT id, from_peer, created_at, subject, body, context_refs_json
                  FROM messages
-                 WHERE (from_peer = 'operator' AND to_peer = ?1)
-                    OR (from_peer = ?1 AND to_peer = 'operator')
-                 ORDER BY id DESC LIMIT 1",
+                 WHERE id = (SELECT MAX(m) FROM (
+                     SELECT MAX(id) AS m FROM messages WHERE from_peer = 'operator' AND to_peer = ?1
+                     UNION ALL
+                     SELECT MAX(id) FROM messages WHERE from_peer = ?1 AND to_peer = 'operator'))",
                 params![peer_id],
                 |r| {
                     Ok((
@@ -1539,5 +1321,51 @@ mod tests {
             ),
             None
         );
+    }
+}
+
+#[cfg(test)]
+mod system_message_tests {
+    use super::*;
+
+    /// #247: the chat marks what PeerSwarm sent in the operator's name, so the page can show it apart from what the
+    /// operator typed.
+    #[test]
+    fn operator_messages_without_a_dashboard_client_id_are_system_messages() {
+        // typed in the dashboard
+        assert!(!is_system_message("operator", Some("c-mip3k2x1-9f3k2a")));
+        // sent by PeerSwarm in the operator's name: job alerts, relayed decisions, burst and scheduling notes
+        assert!(is_system_message("operator", None));
+        assert!(is_system_message("operator", Some("")));
+        assert!(is_system_message("operator", Some("job-4310-failed")));
+        // a coordinator's message is never one, whatever its client id
+        assert!(!is_system_message("claude", None));
+        assert!(!is_system_message("agy", Some("c-1")));
+
+        let msg = |from: &str, kind: &str, client_id: Option<&str>| OperatorChatMessage {
+            id: 1,
+            from: from.to_string(),
+            to: "codex".to_string(),
+            kind: kind.to_string(),
+            priority: "high".to_string(),
+            subject: String::new(),
+            body: "text".to_string(),
+            created_at: "2026-12-03T10:00:00Z".to_string(),
+            delivered_at: None,
+            read_at: None,
+            item_id: None,
+            ask_id: None,
+            artifact_path: None,
+            reply_to: None,
+            system: is_system_message(from, client_id),
+            attachments: Vec::new(),
+            context_refs: Vec::new(),
+        };
+        let alert = serde_json::to_value(msg("operator", "alert", None)).unwrap();
+        assert_eq!(alert["system"], true);
+        let typed = serde_json::to_value(msg("operator", "chat", Some("c-abc"))).unwrap();
+        assert!(typed.get("system").is_none(), "left out when false: {typed}");
+        let reply = serde_json::to_value(msg("claude", "chat", None)).unwrap();
+        assert!(reply.get("system").is_none());
     }
 }

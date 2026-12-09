@@ -41,6 +41,20 @@ const WORKER_HEARTBEAT_STALE_SECS: i64 = 35;
 /// 8,000-char ceiling, matching `c359292`).
 pub const MAX_OCR_BACKGROUND_CHARS: usize = 7_500;
 
+/// Environment variable passing the resolved real `git` executable to the per-run symlinked `git`
+/// wrapper used during `ocr` execution to truncate giant `git grep` lines (alibaba/open-code-review#1827).
+const OCR_REAL_GIT_ENV: &str = "PEERSWARM_OCR_REAL_GIT";
+/// Optional environment override for the per-line byte ceiling in the OCR `git grep` wrapper.
+const OCR_GIT_GREP_MAX_LINE_BYTES_ENV: &str = "PEERSWARM_OCR_GIT_GREP_MAX_LINE_BYTES";
+/// Default byte ceiling kept per line emitted by `git grep` during OCR runs.
+const DEFAULT_OCR_GIT_GREP_MAX_LINE_BYTES: usize = 2048;
+/// Fixed read buffer size used by the `git grep` wrapper for O(1)-memory streaming.
+const OCR_GIT_GREP_READ_BUF_BYTES: usize = 16 * 1024;
+/// Maximum combined header bytes (`prefix + lineno + col`) buffered per line in `-z --column` mode.
+const MAX_OCR_GIT_GREP_HEADER_BYTES: usize = 16 * 1024;
+/// Monotonic sequence counter for unique fallback wrapper temp directories when `run_dir` contains `:`.
+static OCR_WRAPPER_SEQ: AtomicU64 = AtomicU64::new(1);
+
 /// Maximum scrubbed stderr tail retained in a persisted OCR failure diagnostic file.
 const MAX_OCR_DIAG_STDERR_TAIL_CHARS: usize = 4_096;
 /// Upper bound on raw stderr bytes read from disk after OCR completes (Review #397 [IMPORTANT]):
@@ -54,6 +68,17 @@ const MAX_OCR_DIAG_STDERR_RAW_MARGIN_CHARS: usize = 1_024;
 /// Relative subdirectory under `ws.work_dir` for private OCR failure diagnostics, strictly outside
 /// served/indexed `ws.data_dir` (`work/data/`).
 pub const OCR_DIAG_PRIVATE_REL_DIR: &str = "private/ocr-diag";
+
+/// Relative subdirectory under `ws.work_dir` for active OCR child-process lease files (0700 dir /
+/// 0600 files). Used to tear down verified orphan `ocr` children/PGIDs across crashes, restarts,
+/// fallbacks, and terminal review transitions without altering the DB schema (`v23`).
+pub const OCR_LEASE_PRIVATE_REL_DIR: &str = "private/ocr-leases";
+
+/// Unique per-attempt environment marker inherited by `ocr` and its grandchildren for strict
+/// identity verification if a child exits while leaving a grandchild in its process group.
+pub const OCR_CHILD_LEASE_ENV: &str = "PEERSWARM_OCR_LEASE";
+
+static OCR_LEASE_SEQ: AtomicU64 = AtomicU64::new(1);
 
 /// Documented retention note embedded in persisted OCR failure diagnostics under private `work/private/ocr-diag/YYYY/MM/DD/`.
 pub const OCR_DIAG_RETENTION_NOTE: &str = "Bounded secret-scrubbed OCR failure diagnostic stored under private work/private/ocr-diag/YYYY/MM/DD/ (0700 dir / 0600 file, strictly outside work/data/); never served via /api/artifact and safe to prune after 14 days.";
@@ -552,6 +577,21 @@ pub fn resolve_route_api_key(ws: &Workspace, route: &OcrModelRoute) -> Option<St
     resolve_route_api_key_with_env(&ws.config.ocr, route, |name| std::env::var(name).ok())
 }
 
+/// The main OCR key and every configured route's key, found by the same rules as when they're used. This is only for
+/// removing them from text (item #160). Never send, log or save them.
+pub(crate) fn configured_api_keys(ws: &Workspace) -> Vec<String> {
+    configured_api_keys_with_env(&ws.config.ocr, |name| std::env::var(name).ok())
+}
+
+fn configured_api_keys_with_env(
+    cfg: &crate::config::OcrConfig,
+    mut read_env: impl FnMut(&str) -> Option<String>,
+) -> Vec<String> {
+    let mut keys: Vec<String> = cfg.routes().filter_map(|r| resolve_route_api_key_with_env(cfg, r, &mut read_env)).collect();
+    keys.extend(resolve_api_key_with_env(cfg, &mut read_env));
+    keys
+}
+
 fn resolve_route_api_key_with_env(
     cfg: &crate::config::OcrConfig,
     route: &OcrModelRoute,
@@ -964,6 +1004,33 @@ pub fn evaluate_ocr_routing(
     branch: Option<&str>,
     head_sha: Option<&str>,
 ) -> Result<OcrRoutingDecision> {
+    evaluate_ocr_routing_for_round(
+        ws,
+        conn,
+        kind,
+        engine_pref,
+        reviewer_peer,
+        requested_tier,
+        branch,
+        head_sha,
+        1,
+    )
+}
+
+/// Round-aware OCR routing decision: on `round >= 2`, selects the vendor/peer's optional
+/// `followup` route across all tiers (including `premium`) when configured.
+#[allow(clippy::too_many_arguments)]
+pub fn evaluate_ocr_routing_for_round(
+    ws: &Workspace,
+    conn: &Connection,
+    kind: &str,
+    engine_pref: &str,
+    reviewer_peer: &str,
+    requested_tier: &str,
+    branch: Option<&str>,
+    head_sha: Option<&str>,
+    round: i64,
+) -> Result<OcrRoutingDecision> {
     if kind != "code" || engine_pref == "peer" {
         return Ok(OcrRoutingDecision::UsePeer {
             fallback_reason: None,
@@ -986,7 +1053,11 @@ pub fn evaluate_ocr_routing(
         .map(|p| p.vendor.clone())
         .unwrap_or_default();
 
-    let Some(route) = ws.config.ocr.route_for_peer(reviewer_peer, &vendor, requested_tier) else {
+    let Some(route) = ws
+        .config
+        .ocr
+        .route_for_peer_round(reviewer_peer, &vendor, requested_tier, round)
+    else {
         if forced_ocr {
             bail!(
                 "no [ocr] model route configured for peer '{}' (vendor='{}', tier='{}')",
@@ -1314,6 +1385,7 @@ pub enum OcrOutwardCategory {
     WorkerExitedUnexpectedly,
     ToggledOff,
     QueueCleared,
+    DiffTooLarge,
 }
 
 impl OcrOutwardCategory {
@@ -1342,6 +1414,7 @@ impl OcrOutwardCategory {
             Self::WorkerExitedUnexpectedly => "OCR worker exited unexpectedly (recovered via peer fallback)",
             Self::ToggledOff => "OpenCodeReview is toggled off",
             Self::QueueCleared => "OCR review fell back to peer",
+            Self::DiffTooLarge => "OCR skipped: diff exceeds configured max_diff_files cap",
         }
     }
 
@@ -1370,6 +1443,7 @@ impl OcrOutwardCategory {
             Self::WorkerExitedUnexpectedly => "worker_exited_unexpectedly",
             Self::ToggledOff => "toggled_off",
             Self::QueueCleared => "queue_cleared",
+            Self::DiffTooLarge => "diff_too_large",
         }
     }
 }
@@ -2183,6 +2257,10 @@ pub fn format_ocr_markdown_report(
                 short_sha(&t.head_ref),
                 t.extra_excludes.len()
             ),
+            _ if rv.base_sha.is_some() => format!(
+                "explicit `{}..{}`",
+                t.base_ref.as_deref().unwrap_or("?"), t.head_ref
+            ),
             _ => {
                 if let Some(c) = &t.single_commit {
                     format!("commit `{}`", short_sha(c))
@@ -2280,8 +2358,11 @@ pub fn format_ocr_markdown_report(
 pub fn build_ocr_summary(
     model: &str,
     parsed: &ParsedOcrVerdict,
+    scrub: &dyn Fn(&str) -> String,
 ) -> String {
     let label = short_model_label(model);
+    // Remove secrets from the whole finding before its first line is taken and cut (item #160).
+    let first_line = |c: &OcrJsonComment, max_chars| truncate_line(scrub(&c.content).lines().next().unwrap_or(""), max_chars);
     if parsed.blockers.is_empty() && parsed.important.is_empty() {
         if parsed.nits.is_empty() {
             return format!(
@@ -2293,7 +2374,7 @@ pub fn build_ocr_summary(
             .nits
             .iter()
             .take(2)
-            .map(|c| format!("[NIT] {}:{}: {}", c.path, c.start_line, truncate_line(c.content.lines().next().unwrap_or(""), 90)))
+            .map(|c| format!("[NIT] {}:{}: {}", c.path, c.start_line, first_line(c, 90)))
             .collect::<Vec<_>>()
             .join("; ");
         return format!(
@@ -2310,7 +2391,7 @@ pub fn build_ocr_summary(
             "[BLOCKER] {}:{}: {}",
             c.path,
             c.start_line,
-            truncate_line(c.content.lines().next().unwrap_or(""), 100)
+            first_line(c, 100)
         ));
     }
     let rem = 3usize.saturating_sub(highlights.len());
@@ -2319,7 +2400,7 @@ pub fn build_ocr_summary(
             "[IMPORTANT] {}:{}: {}",
             c.path,
             c.start_line,
-            truncate_line(c.content.lines().next().unwrap_or(""), 100)
+            first_line(c, 100)
         ));
     }
     format!(
@@ -2544,8 +2625,9 @@ fn find_prior_completed_code_reviews(
     };
     let mut exact_matches = Vec::new();
     let mut item_matches = Vec::new();
+    let want_explicit = rv.base_sha.is_some();
     for r in all {
-        if r.id >= rv.id {
+        if r.id >= rv.id || r.base_sha.is_some() != want_explicit {
             continue;
         }
         if !matches!(
@@ -2566,7 +2648,7 @@ fn find_prior_completed_code_reviews(
         let same_branch = rv.branch.is_some() && r.branch == rv.branch;
         if same_merge || same_branch {
             exact_matches.push((r, true));
-        } else if rv.item_id.is_some() && r.item_id == rv.item_id {
+        } else if !want_explicit && rv.item_id.is_some() && r.item_id == rv.item_id {
             item_matches.push((r, false));
         }
     }
@@ -2618,7 +2700,9 @@ fn apply_delta_followup(
         return;
     }
 
-    // Pass 1: clean linear ancestor delta (`curr_mb <= prev_sha < head_sha`)
+    // Pass 1: clean linear ancestor delta (`curr_mb <= prev_sha < head_sha`).
+    // For explicit `--base` reviews, also require `prev.base_sha <= curr_mb` so expanding
+    // `--base` backwards never skips newly-included earlier commits.
     for (prev, _exact) in &candidates {
         let Some(prev_hint) = prev.head_sha.as_deref() else {
             continue;
@@ -2628,6 +2712,14 @@ fn apply_delta_followup(
         };
         if prev_sha == head_sha {
             continue;
+        }
+        if let Some(prev_base_hint) = prev.base_sha.as_deref() {
+            let Some(prev_base) = git_rev_parse_commit(&target.repo_dir, prev_base_hint) else {
+                continue;
+            };
+            if !git_is_ancestor(&target.repo_dir, &prev_base, &curr_mb) {
+                continue;
+            }
         }
         if git_is_ancestor(&target.repo_dir, &prev_sha, &head_sha)
             && git_is_ancestor(&target.repo_dir, &curr_mb, &prev_sha)
@@ -2659,7 +2751,12 @@ fn apply_delta_followup(
         if prev_sha == head_sha {
             continue;
         }
-        let Some(prev_mb) = git_merge_base(&target.repo_dir, base_branch_ref, &prev_sha) else {
+        let prev_mb_opt = if let Some(prev_base_hint) = prev.base_sha.as_deref() {
+            git_rev_parse_commit(&target.repo_dir, prev_base_hint)
+        } else {
+            git_merge_base(&target.repo_dir, base_branch_ref, &prev_sha)
+        };
+        let Some(prev_mb) = prev_mb_opt else {
             continue;
         };
         if prev_mb == prev_sha {
@@ -2717,6 +2814,43 @@ fn apply_delta_followup(
     }
 }
 
+/// Resolve only the specified immutable, local commit range. Never fetch, use
+/// branch tips, or apply default-base/delta heuristics in this path.
+pub(crate) fn resolve_exact_git_review_target(
+    ws: &Workspace,
+    base: &str,
+    head: &str,
+) -> Result<GitReviewTarget> {
+    // Exact refs follow the same SHA-1 contract as OCR's trusted SHA headers.
+    if !is_strict_commit_sha40(base) || !is_strict_commit_sha40(head) {
+        bail!("--base and --sha must be full 40-hex commit SHAs");
+    }
+    let base = base.to_ascii_lowercase();
+    let head = head.to_ascii_lowercase();
+    if base == head {
+        bail!("exact review base and head must be distinct");
+    }
+    for (repo_dir, _) in discover_candidate_repos(ws) {
+        // Equality rejects a tag object whose peeled commit is different.
+        if git_rev_parse_commit(&repo_dir, &base).as_deref() != Some(base.as_str())
+            || git_rev_parse_commit(&repo_dir, &head).as_deref() != Some(head.as_str())
+            || !git_is_ancestor(&repo_dir, &base, &head)
+        {
+            continue;
+        }
+        return Ok(GitReviewTarget {
+            repo_dir,
+            base_ref: Some(base),
+            head_ref: head,
+            single_commit: None,
+            delta_from_review_id: None,
+            delta_mode: None,
+            extra_excludes: Vec::new(),
+        });
+    }
+    bail!("exact review commits must exist locally in the same repository with base an ancestor of head")
+}
+
 /// Resolve which local git repository (main repo or submodule) contains the review's branch/SHA
 /// and determine the exact merge-base diff range for `ocr review`.
 pub fn resolve_git_review_target(ws: &Workspace, rv: &ReviewRecord) -> Result<GitReviewTarget> {
@@ -2736,6 +2870,17 @@ fn resolve_git_review_target_impl(
     conn_opt: Option<&Connection>,
     rv: &ReviewRecord,
 ) -> Result<GitReviewTarget> {
+    if let Some(base) = rv.base_sha.as_deref() {
+        if rv.kind != "code" || rv.merge_id.is_some() {
+            bail!("invalid explicit review scope");
+        }
+        let head = rv.head_sha.as_deref().ok_or_else(|| anyhow::anyhow!("explicit review head missing"))?;
+        let mut target = resolve_exact_git_review_target(ws, base, head)?;
+        if let Some(conn) = conn_opt {
+            apply_delta_followup(ws, conn, rv, base, &mut target);
+        }
+        return Ok(target);
+    }
     let repos = discover_candidate_repos(ws);
     let branch = rv.branch.as_deref().map(str::trim).filter(|s| !s.is_empty());
     let sha_hint = rv.head_sha.as_deref().map(str::trim).filter(|s| !s.is_empty());
@@ -3080,7 +3225,8 @@ fn build_background_context(
                         p.blockers_count,
                         p.important_count,
                         p.nits_count,
-                        truncate_line(&p.summary, 320)
+                        // Remove secrets from the whole text before each cut (item #160). The later passes are still needed.
+                        truncate_line(&sessions::redact_secrets_for_workspace(ws, &p.summary), 320)
                     ));
                 }
                 prior_rounds = Some(sessions::redact_secrets_for_workspace(ws, &pr));
@@ -3096,7 +3242,7 @@ fn build_background_context(
                 item.id, item.title, item.kind, item.priority
             );
             if !item.body.trim().is_empty() {
-                wi.push_str(&truncate_line(item.body.trim(), 2500));
+                wi.push_str(&truncate_line(&sessions::redact_secrets_for_workspace(ws, item.body.trim()), 2500));
             }
             work_item = Some(sessions::redact_secrets_for_workspace(ws, &wi));
         }
@@ -3569,7 +3715,7 @@ pub fn scrub_ocr_diagnostic_text(
     redact_ocr_secret_pass(ws, &redacted, extra_secrets)
 }
 
-fn git_diff_file_count(target: &GitReviewTarget) -> Option<usize> {
+fn git_diff_file_names(target: &GitReviewTarget) -> Option<Vec<String>> {
     let out = if let Some(commit) = &target.single_commit {
         Command::new("git")
             .args([
@@ -3603,9 +3749,25 @@ fn git_diff_file_count(target: &GitReviewTarget) -> Option<usize> {
     Some(
         String::from_utf8_lossy(&out.stdout)
             .lines()
-            .filter(|l| !l.trim().is_empty())
-            .count(),
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .map(str::to_string)
+            .collect(),
     )
+}
+
+fn git_diff_file_count(target: &GitReviewTarget) -> Option<usize> {
+    git_diff_file_names(target).map(|v| v.len())
+}
+
+/// Number of changed files OCR will actually review (after excluding rebase-delta byte-identical paths).
+fn git_diff_effective_file_count(target: &GitReviewTarget) -> Option<usize> {
+    let names = git_diff_file_names(target)?;
+    if target.extra_excludes.is_empty() {
+        return Some(names.len());
+    }
+    let excluded: HashSet<&str> = target.extra_excludes.iter().map(String::as_str).collect();
+    Some(names.iter().filter(|f| !excluded.contains(f.as_str())).count())
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -4177,6 +4339,1927 @@ fn prepare_ocr_run_dir(
     }
 }
 
+fn is_executable_regular_file(path: &Path) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+    let Ok(meta) = fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() || (meta.permissions().mode() & 0o111) == 0 {
+        return false;
+    }
+    let Ok(c_path) = std::ffi::CString::new(path.as_os_str().as_bytes()) else {
+        return false;
+    };
+    // SAFETY: `access` reads the NUL-terminated path only for the duration of this call.
+    unsafe { libc::access(c_path.as_ptr(), libc::X_OK) == 0 }
+}
+
+fn is_cargo_test_harness_exe(path: &Path) -> bool {
+    let is_deps = path
+        .parent()
+        .and_then(|p| p.file_name())
+        .is_some_and(|n| n == "deps");
+    let looks_hashed = path.file_name().and_then(|n| n.to_str()).is_some_and(|name| {
+        let suffix = name
+            .strip_prefix("peerswarm-")
+            .or_else(|| name.strip_prefix("integration-"));
+        suffix.is_some_and(|h| h.len() >= 8 && h.bytes().all(|b| b.is_ascii_hexdigit()))
+    });
+    is_deps && looks_hashed
+}
+
+fn normalize_lexical_curdir(path: PathBuf) -> PathBuf {
+    let mut normalized = PathBuf::new();
+    for comp in path.components() {
+        if comp != std::path::Component::CurDir {
+            normalized.push(comp.as_os_str());
+        }
+    }
+    if normalized.as_os_str().is_empty() {
+        PathBuf::from(".")
+    } else {
+        normalized
+    }
+}
+
+fn resolve_real_git_in_path(
+    path_env: &std::ffi::OsStr,
+    skip_dir: &Path,
+    self_exe: Option<&Path>,
+    cwd: &Path,
+) -> Option<PathBuf> {
+    let abs_from_cwd = |p: &Path| -> PathBuf {
+        let raw = if p.as_os_str().is_empty() || p == Path::new(".") {
+            cwd.to_path_buf()
+        } else if p.is_absolute() {
+            p.to_path_buf()
+        } else {
+            cwd.join(p)
+        };
+        normalize_lexical_curdir(raw)
+    };
+    let skip_abs = abs_from_cwd(skip_dir);
+    let skip_canon = fs::canonicalize(&skip_abs).ok();
+    let self_canon = self_exe.and_then(|p| fs::canonicalize(abs_from_cwd(p)).ok());
+    for raw_dir in std::env::split_paths(path_env) {
+        let dir = abs_from_cwd(&raw_dir);
+        if dir == skip_abs
+            || skip_canon
+                .as_ref()
+                .is_some_and(|sc| fs::canonicalize(&dir).ok().as_ref() == Some(sc))
+        {
+            continue;
+        }
+        let cand = dir.join("git");
+        if !is_executable_regular_file(&cand) {
+            continue;
+        }
+        if self_canon
+            .as_ref()
+            .is_some_and(|sc| fs::canonicalize(&cand).ok().as_ref() == Some(sc))
+        {
+            continue;
+        }
+        return Some(cand);
+    }
+    None
+}
+
+fn prepend_dir_to_path_env(
+    dir: &Path,
+    existing_path: Option<&std::ffi::OsStr>,
+) -> Option<std::ffi::OsString> {
+    let iter = std::iter::once(dir.to_path_buf())
+        .chain(existing_path.into_iter().flat_map(std::env::split_paths));
+    std::env::join_paths(iter).ok()
+}
+
+fn sanitized_child_path_without_wrapper(
+    existing_path: Option<&std::ffi::OsStr>,
+    wrapper_bin_dir: Option<&Path>,
+    current_exe: Option<&Path>,
+) -> Option<std::ffi::OsString> {
+    let path_env = existing_path?;
+    let wrapper_canon = wrapper_bin_dir.and_then(|p| fs::canonicalize(p).ok());
+    let exe_canon = current_exe.and_then(|p| fs::canonicalize(p).ok());
+    let filtered = std::env::split_paths(path_env).filter(|dir| {
+        if wrapper_bin_dir.is_some_and(|w| dir == w) {
+            return false;
+        }
+        if wrapper_canon
+            .as_ref()
+            .is_some_and(|wc| fs::canonicalize(dir).ok().as_ref() == Some(wc))
+        {
+            return false;
+        }
+        if exe_canon
+            .as_ref()
+            .is_some_and(|ec| fs::canonicalize(dir.join("git")).ok().as_ref() == Some(ec))
+        {
+            return false;
+        }
+        true
+    });
+    std::env::join_paths(filtered).ok()
+}
+
+struct OcrGitWrapperGuard {
+    #[cfg_attr(not(test), allow(dead_code))]
+    bin_dir: PathBuf,
+    real_git: PathBuf,
+    joined_path: std::ffi::OsString,
+    owns_temp_dir: Option<PathBuf>,
+}
+
+impl Drop for OcrGitWrapperGuard {
+    fn drop(&mut self) {
+        if let Some(ref temp_dir) = self.owns_temp_dir {
+            let _ = fs::remove_dir_all(temp_dir);
+        }
+    }
+}
+
+fn create_temp_wrapper_bin_dir() -> Result<PathBuf> {
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::DirBuilderExt;
+
+    let temp_base = std::env::temp_dir();
+    if temp_base.as_os_str().as_bytes().contains(&b':') {
+        bail!(
+            "cannot build PATH-safe OCR git wrapper directory: temp_dir '{}' contains ':'",
+            temp_base.display()
+        );
+    }
+    let pid = std::process::id();
+    for _ in 0..32 {
+        let seq = OCR_WRAPPER_SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = temp_base.join(format!("ps-ocr-git-{pid}-{seq}"));
+        match fs::DirBuilder::new().mode(0o700).create(&dir) {
+            Ok(()) => return Ok(dir),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => {
+                return Err(anyhow::Error::new(e).context(format!(
+                    "failed creating fallback OCR git wrapper dir {}",
+                    dir.display()
+                )));
+            }
+        }
+    }
+    bail!("exhausted attempts creating fallback OCR git wrapper directory")
+}
+
+fn prepare_ocr_git_wrapper_with(
+    run_dir: &Path,
+    stable_exe: &Path,
+    path_env: &std::ffi::OsStr,
+    cwd: &Path,
+) -> Result<OcrGitWrapperGuard> {
+    use std::os::unix::ffi::OsStrExt;
+
+    let abs_exe = if stable_exe.is_absolute() {
+        stable_exe.to_path_buf()
+    } else {
+        cwd.join(stable_exe)
+    };
+    if !is_executable_regular_file(&abs_exe) {
+        bail!(
+            "PeerSwarm executable {} is not an executable regular file",
+            abs_exe.display()
+        );
+    }
+
+    let preferred_bin_dir = run_dir.join("bin");
+    let (bin_dir, owns_temp_dir) = if preferred_bin_dir
+        .as_os_str()
+        .as_bytes()
+        .contains(&b':')
+    {
+        let temp_dir = create_temp_wrapper_bin_dir()?;
+        (temp_dir.clone(), Some(temp_dir))
+    } else {
+        (preferred_bin_dir, None)
+    };
+
+    let setup = (|| -> Result<(PathBuf, std::ffi::OsString)> {
+        let real_git = resolve_real_git_in_path(path_env, &bin_dir, Some(&abs_exe), cwd)
+            .context("could not resolve an external `git` binary on PATH for OCR wrapper")?;
+        if owns_temp_dir.is_none() {
+            fs::create_dir_all(&bin_dir)
+                .with_context(|| format!("failed creating wrapper dir {}", bin_dir.display()))?;
+            let _ = fs::set_permissions(&bin_dir, fs::Permissions::from_mode(0o700));
+        }
+        let symlink_path = bin_dir.join("git");
+        let _ = fs::remove_file(&symlink_path);
+        std::os::unix::fs::symlink(&abs_exe, &symlink_path).with_context(|| {
+            format!(
+                "failed symlinking {} -> {}",
+                symlink_path.display(),
+                abs_exe.display()
+            )
+        })?;
+        let joined_path = prepend_dir_to_path_env(&bin_dir, Some(path_env)).with_context(|| {
+            format!(
+                "failed prepending wrapper dir {} to PATH",
+                bin_dir.display()
+            )
+        })?;
+        Ok((real_git, joined_path))
+    })();
+
+    match setup {
+        Ok((real_git, joined_path)) => Ok(OcrGitWrapperGuard {
+            bin_dir,
+            real_git,
+            joined_path,
+            owns_temp_dir,
+        }),
+        Err(err) => {
+            if let Some(ref temp_dir) = owns_temp_dir {
+                let _ = fs::remove_dir_all(temp_dir);
+            }
+            Err(err)
+        }
+    }
+}
+
+fn resolve_ocr_wrapper_path_env(path_var: Option<std::ffi::OsString>) -> Result<std::ffi::OsString> {
+    path_var.context("PATH environment variable is missing")
+}
+
+fn prepare_ocr_git_wrapper(run_dir: &Path) -> Result<Option<OcrGitWrapperGuard>> {
+    let explicit_bin = std::env::var_os("PEERSWARM_BIN")
+        .is_some_and(|v| v.to_str().is_none_or(|s| !s.trim().is_empty()));
+    if !explicit_bin {
+        if let Ok(cur) = std::env::current_exe() {
+            if is_cargo_test_harness_exe(&cur) {
+                // Unit/integration test runners without PEERSWARM_BIN cannot dispatch argv[0]="git".
+                return Ok(None);
+            }
+        }
+    }
+    let stable_exe_str = crate::jobs::resolve_peerswarm_exe()?;
+    let path_env = resolve_ocr_wrapper_path_env(std::env::var_os("PATH"))?;
+    let cwd = std::env::current_dir().context("failed resolving current working directory")?;
+    prepare_ocr_git_wrapper_with(run_dir, Path::new(&stable_exe_str), &path_env, &cwd).map(Some)
+}
+
+fn find_git_subcommand_index(args: &[std::ffi::OsString]) -> Option<(usize, &str)> {
+    let mut i = 0usize;
+    while i < args.len() {
+        let s = args[i].to_str()?;
+        if s == "--" {
+            return None;
+        }
+        // Global flags without `=` that consume the next argv token as their value.
+        if matches!(
+            s,
+            "-C" | "-c"
+                | "--git-dir"
+                | "--work-tree"
+                | "--namespace"
+                | "--super-prefix"
+                | "--config-env"
+                | "--attr-source"
+                | "--list-cmds"
+        ) {
+            i += 2;
+            continue;
+        }
+        // Global flags that exit immediately without running a subcommand.
+        if matches!(
+            s,
+            "-v" | "--version" | "-h" | "--help" | "--exec-path" | "--html-path" | "--man-path" | "--info-path"
+        ) {
+            return None;
+        }
+        if s.starts_with('-') {
+            i += 1;
+            continue;
+        }
+        return Some((i, s));
+    }
+    None
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GrepTruncateMode {
+    PassThrough,
+    PrefixOnly,
+    MatchWindowViaNullColumn { grep_arg_idx: usize },
+}
+
+/// Classify a `git` invocation into `PassThrough` (non-`grep` or `-l`/`-L`/`-z`/`-c`/`-q`/`--help`),
+/// `MatchWindowViaNullColumn` (`-n` line-output mode safe for `-z --column` injection), or
+/// `PrefixOnly` (all other text-output `git grep` modes).
+fn classify_git_grep_args(args: &[std::ffi::OsString]) -> GrepTruncateMode {
+    let Some((subcmd_idx, subcmd)) = find_git_subcommand_index(args) else {
+        return GrepTruncateMode::PassThrough;
+    };
+    if subcmd != "grep" {
+        return GrepTruncateMode::PassThrough;
+    }
+
+    let mut passthrough = false;
+    let mut has_line_number = false;
+    let mut has_explicit_no_color = false;
+    let mut has_format_incompatible_flag = false;
+    let mut i = subcmd_idx + 1;
+
+    while i < args.len() {
+        let Some(s) = args[i].to_str() else {
+            i += 1;
+            continue;
+        };
+        if s == "--" {
+            break;
+        }
+        if !s.starts_with('-') || s == "-" {
+            i += 1;
+            continue;
+        }
+        if s.starts_with("--") {
+            if matches!(
+                s,
+                "--regexp"
+                    | "--file"
+                    | "--parent-basename"
+                    | "--max-count"
+                    | "--max-depth"
+                    | "--threads"
+                    | "--context"
+                    | "--before-context"
+                    | "--after-context"
+            ) {
+                if matches!(s, "--context" | "--before-context" | "--after-context") {
+                    has_format_incompatible_flag = true;
+                }
+                i += 2;
+                continue;
+            }
+            if matches!(
+                s,
+                "--files-with-matches"
+                    | "--name-only"
+                    | "--files-without-match"
+                    | "--null"
+                    | "--count"
+                    | "--quiet"
+                    | "--help"
+            ) {
+                passthrough = true;
+            } else if matches!(
+                s,
+                "--no-files-with-matches"
+                    | "--no-name-only"
+                    | "--no-files-without-match"
+                    | "--no-count"
+                    | "--no-quiet"
+            ) {
+                passthrough = false;
+            } else if s == "--no-null" {
+                passthrough = false;
+                has_format_incompatible_flag = true;
+            } else if s == "--line-number" {
+                has_line_number = true;
+            } else if s == "--no-line-number" {
+                has_line_number = false;
+            } else if s == "--no-color" || s == "--color=never" {
+                has_explicit_no_color = true;
+            } else if s == "--color" || s.starts_with("--color=") {
+                has_explicit_no_color = false;
+            } else if matches!(
+                s,
+                "--column"
+                    | "--no-column"
+                    | "--no-filename"
+                    | "--only-matching"
+                    | "--heading"
+                    | "--break"
+                    | "--invert-match"
+                    | "--show-function"
+                    | "--function-context"
+                    | "--open-files-in-pager"
+            ) || s.starts_with("--context=")
+                || s.starts_with("--before-context=")
+                || s.starts_with("--after-context=")
+                || s.starts_with("--open-files-in-pager=")
+            {
+                has_format_incompatible_flag = true;
+            }
+            i += 1;
+            continue;
+        }
+
+        // Short flags (potentially bundled, e.g. `-Il`, `-nz`, `-e-l`, `-h`=--no-filename).
+        let bytes = s.as_bytes();
+        let mut idx = 1usize;
+        while idx < bytes.len() {
+            match bytes[idx] {
+                b'e' | b'f' | b'm' => {
+                    if idx + 1 >= bytes.len() {
+                        i += 1; // value is in the next argv token
+                    }
+                    break;
+                }
+                b'A' | b'B' | b'C' => {
+                    has_format_incompatible_flag = true;
+                    if idx + 1 >= bytes.len() {
+                        i += 1;
+                    }
+                    break;
+                }
+                b'O' => {
+                    has_format_incompatible_flag = true;
+                    break;
+                }
+                b'n' => {
+                    has_line_number = true;
+                }
+                b'h' | b'o' | b'v' | b'p' | b'W' | b'0'..=b'9' => {
+                    has_format_incompatible_flag = true;
+                }
+                b'l' | b'L' | b'z' | b'c' | b'q' => {
+                    passthrough = true;
+                }
+                _ => {}
+            }
+            idx += 1;
+        }
+        i += 1;
+    }
+
+    if passthrough {
+        GrepTruncateMode::PassThrough
+    } else if has_line_number && has_explicit_no_color && !has_format_incompatible_flag {
+        GrepTruncateMode::MatchWindowViaNullColumn {
+            grep_arg_idx: subcmd_idx,
+        }
+    } else {
+        GrepTruncateMode::PrefixOnly
+    }
+}
+
+fn build_null_column_grep_args(
+    args: &[std::ffi::OsString],
+    grep_arg_idx: usize,
+) -> Vec<std::ffi::OsString> {
+    let mut out = Vec::with_capacity(args.len() + 2);
+    out.extend(args[..=grep_arg_idx].iter().cloned());
+    out.push(std::ffi::OsString::from("-z"));
+    out.push(std::ffi::OsString::from("--column"));
+    out.extend(args[grep_arg_idx + 1..].iter().cloned());
+    out
+}
+
+fn utf8_safe_prefix(kept: &[u8]) -> &[u8] {
+    match std::str::from_utf8(kept) {
+        Ok(_) => kept,
+        Err(err) if err.error_len().is_none() => &kept[..err.valid_up_to()],
+        Err(_) => {
+            // Contains an invalid UTF-8 byte earlier in `kept`: still avoid splitting a trailing
+            // multi-byte UTF-8 sequence at the truncation cut without dropping earlier bytes.
+            let mut end = kept.len();
+            let min_start = kept.len().saturating_sub(3);
+            while end > min_start && (kept[end - 1] & 0b1100_0000) == 0b1000_0000 {
+                end -= 1;
+            }
+            if end > min_start && (kept[end - 1] & 0b1100_0000) == 0b1100_0000 {
+                let expected_len = kept[end - 1].leading_ones() as usize;
+                if (2..=4).contains(&expected_len) && kept.len() - (end - 1) < expected_len {
+                    return &kept[..end - 1];
+                }
+            }
+            kept
+        }
+    }
+}
+
+fn utf8_safe_window(kept: &[u8], trim_left: bool) -> (usize, &[u8]) {
+    let mut left = 0usize;
+    if trim_left {
+        let max_skip = 3.min(kept.len());
+        while left < max_skip && (kept[left] & 0b1100_0000) == 0b1000_0000 {
+            left += 1;
+        }
+    }
+    let safe = utf8_safe_prefix(&kept[left..]);
+    (left, safe)
+}
+
+struct GrepLineState {
+    kept: Vec<u8>,
+    total_bytes: usize,
+    truncated: bool,
+    pending_cr: bool,
+}
+
+impl GrepLineState {
+    fn new(max_line_bytes: usize) -> Self {
+        Self {
+            kept: Vec::with_capacity(max_line_bytes.min(4096)),
+            total_bytes: 0,
+            truncated: false,
+            pending_cr: false,
+        }
+    }
+
+    fn push_bytes(&mut self, bytes: &[u8], max_line_bytes: usize) {
+        if bytes.is_empty() {
+            return;
+        }
+        self.total_bytes = self.total_bytes.saturating_add(bytes.len());
+        let avail = max_line_bytes.saturating_sub(self.kept.len());
+        if avail > 0 {
+            let take = avail.min(bytes.len());
+            self.kept.extend_from_slice(&bytes[..take]);
+            if bytes.len() > take {
+                self.truncated = true;
+            }
+        } else {
+            self.truncated = true;
+        }
+    }
+
+    fn feed_segment(&mut self, seg: &[u8], max_line_bytes: usize) {
+        if seg.is_empty() {
+            return;
+        }
+        if self.pending_cr {
+            self.pending_cr = false;
+            self.push_bytes(b"\r", max_line_bytes);
+        }
+        if let Some(body) = seg.strip_suffix(b"\r") {
+            self.push_bytes(body, max_line_bytes);
+            self.pending_cr = true;
+        } else {
+            self.push_bytes(seg, max_line_bytes);
+        }
+    }
+
+    fn flush<W: std::io::Write>(&mut self, writer: &mut W, has_newline: bool) -> std::io::Result<()> {
+        let crlf = if has_newline {
+            let was_cr = self.pending_cr;
+            self.pending_cr = false;
+            was_cr
+        } else {
+            false
+        };
+
+        if !self.truncated {
+            writer.write_all(&self.kept)?;
+        } else {
+            let emitted = utf8_safe_prefix(&self.kept);
+            let omitted = self.total_bytes.saturating_sub(emitted.len());
+            writer.write_all(emitted)?;
+            write!(writer, "... [truncated {omitted} bytes]")?;
+        }
+        if crlf {
+            writer.write_all(b"\r")?;
+        }
+        if has_newline {
+            writer.write_all(b"\n")?;
+        }
+        self.kept.clear();
+        self.total_bytes = 0;
+        self.truncated = false;
+        Ok(())
+    }
+}
+
+/// Stream `git grep` stdout in O(1) memory, truncating any line longer than `max_line_bytes`
+/// on a UTF-8 boundary while preserving short lines, CRLF, and missing trailing newlines verbatim.
+fn truncate_grep_stream<R: std::io::Read, W: std::io::Write>(
+    mut reader: R,
+    writer: &mut W,
+    max_line_bytes: usize,
+) -> std::io::Result<()> {
+    let mut buf = [0u8; OCR_GIT_GREP_READ_BUF_BYTES];
+    let mut state = GrepLineState::new(max_line_bytes);
+
+    loop {
+        let n = match reader.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        };
+        let mut rest = &buf[..n];
+        while let Some(nl_pos) = rest.iter().position(|&b| b == b'\n') {
+            state.feed_segment(&rest[..nl_pos], max_line_bytes);
+            state.flush(writer, true)?;
+            rest = &rest[nl_pos + 1..];
+        }
+        state.feed_segment(rest, max_line_bytes);
+    }
+
+    if state.pending_cr {
+        state.pending_cr = false;
+        state.push_bytes(b"\r", max_line_bytes);
+    }
+    if state.total_bytes > 0 {
+        state.flush(writer, false)?;
+    }
+    Ok(())
+}
+
+fn is_binary_grep_banner(line: &[u8]) -> bool {
+    line.starts_with(b"Binary file ") && line.ends_with(b" matches")
+}
+
+fn prefix_needs_c_quoting(prefix: &[u8]) -> bool {
+    prefix.iter().any(|&b| matches!(b, b'\n' | b'\r'))
+}
+
+fn write_c_quoted_git_path<W: std::io::Write>(writer: &mut W, path: &[u8]) -> std::io::Result<()> {
+    writer.write_all(b"\"")?;
+    for &b in path {
+        match b {
+            b'"' => writer.write_all(b"\\\"")?,
+            b'\\' => writer.write_all(b"\\\\")?,
+            b'\n' => writer.write_all(b"\\n")?,
+            b'\r' => writer.write_all(b"\\r")?,
+            b'\t' => writer.write_all(b"\\t")?,
+            0x08 => writer.write_all(b"\\b")?,
+            0x0c => writer.write_all(b"\\f")?,
+            0x07 => writer.write_all(b"\\a")?,
+            0x0b => writer.write_all(b"\\v")?,
+            0x00..=0x1f | 0x7f => write!(writer, "\\{:03o}", b)?,
+            _ => writer.write_all(&[b])?,
+        }
+    }
+    writer.write_all(b"\"")
+}
+
+/// Format `<prefix>` cleanly for `<prefix>:<lineno>:...`: verbatim unless it contains `\n` or `\r`,
+/// in which case the path portion is C-quoted matching Git's non-`-z` output (`<rev>:"..."` or `"..."`).
+fn write_grep_prefix<W: std::io::Write>(writer: &mut W, prefix: &[u8]) -> std::io::Result<()> {
+    if !prefix_needs_c_quoting(prefix) {
+        return writer.write_all(prefix);
+    }
+    if let Some(colon) = prefix.iter().position(|&b| b == b':') {
+        let rev = &prefix[..colon];
+        let path = &prefix[colon + 1..];
+        let looks_like_single_component_rev = !rev.is_empty()
+            && !path.is_empty()
+            && !rev.iter().any(|&b| {
+                b == b'/' || b <= 0x20 || b == 0x7f || matches!(b, b'"' | b'\\' | b'~' | b'^' | b'?' | b'*' | b'[')
+            });
+        if looks_like_single_component_rev {
+            writer.write_all(rev)?;
+            writer.write_all(b":")?;
+            return write_c_quoted_git_path(writer, path);
+        }
+    }
+    write_c_quoted_git_path(writer, prefix)
+}
+
+struct MatchWindowCapture {
+    col_0: usize,
+    left_context: usize,
+    win_start: usize,
+    kept: Vec<u8>,
+    total_bytes: usize,
+    pending_cr: bool,
+}
+
+impl MatchWindowCapture {
+    fn new(col_1_based: usize, max_line_bytes: usize) -> Self {
+        let col_0 = col_1_based.saturating_sub(1);
+        let left_context = max_line_bytes / 4;
+        let win_start = if col_0 >= max_line_bytes {
+            col_0.saturating_sub(left_context)
+        } else {
+            0
+        };
+        Self {
+            col_0,
+            left_context,
+            win_start,
+            kept: Vec::with_capacity(max_line_bytes.min(4096)),
+            total_bytes: 0,
+            pending_cr: false,
+        }
+    }
+
+    fn push_bytes(&mut self, bytes: &[u8], max_line_bytes: usize) {
+        if bytes.is_empty() || max_line_bytes == 0 {
+            self.total_bytes = self.total_bytes.saturating_add(bytes.len());
+            return;
+        }
+        let start_pos = self.total_bytes;
+        self.total_bytes = self.total_bytes.saturating_add(bytes.len());
+
+        if self.win_start == 0
+            && self.total_bytes > max_line_bytes
+            && self.col_0 > max_line_bytes / 2
+            && self.col_0 < max_line_bytes
+        {
+            let new_start = self.col_0.saturating_sub(self.left_context);
+            if new_start > 0 {
+                if new_start <= self.kept.len() {
+                    self.kept.drain(..new_start);
+                } else {
+                    self.kept.clear();
+                }
+                self.win_start = new_start;
+            }
+        }
+
+        let mut offset = 0usize;
+        if start_pos < self.win_start {
+            offset = (self.win_start - start_pos).min(bytes.len());
+        }
+        let cur_pos = start_pos + offset;
+        let win_end = self.win_start.saturating_add(max_line_bytes);
+        if cur_pos < win_end && offset < bytes.len() {
+            let avail = (win_end - cur_pos).min(max_line_bytes.saturating_sub(self.kept.len()));
+            let take = avail.min(bytes.len() - offset);
+            if take > 0 {
+                self.kept.extend_from_slice(&bytes[offset..offset + take]);
+            }
+        }
+    }
+
+    fn feed_segment(&mut self, seg: &[u8], max_line_bytes: usize) {
+        if seg.is_empty() {
+            return;
+        }
+        if self.pending_cr {
+            self.pending_cr = false;
+            self.push_bytes(b"\r", max_line_bytes);
+        }
+        if let Some(body) = seg.strip_suffix(b"\r") {
+            self.push_bytes(body, max_line_bytes);
+            self.pending_cr = true;
+        } else {
+            self.push_bytes(seg, max_line_bytes);
+        }
+    }
+
+    fn flush<W: std::io::Write>(
+        &mut self,
+        writer: &mut W,
+        prefix: &[u8],
+        lineno: &[u8],
+        has_newline: bool,
+    ) -> std::io::Result<()> {
+        let crlf = if has_newline {
+            let was_cr = self.pending_cr;
+            self.pending_cr = false;
+            was_cr
+        } else {
+            false
+        };
+
+        write_grep_prefix(writer, prefix)?;
+        writer.write_all(b":")?;
+        writer.write_all(lineno)?;
+        writer.write_all(b":")?;
+
+        let (left_trim, emitted) = utf8_safe_window(&self.kept, self.win_start > 0);
+        let emitted_start = self.win_start.saturating_add(left_trim).min(self.total_bytes);
+        let omitted_left = emitted_start;
+        let omitted_right = self
+            .total_bytes
+            .saturating_sub(emitted_start.saturating_add(emitted.len()));
+
+        if omitted_left == 0 && omitted_right == 0 {
+            writer.write_all(emitted)?;
+        } else {
+            if omitted_left > 0 {
+                write!(writer, "[... omitted {omitted_left} bytes] ")?;
+            }
+            writer.write_all(emitted)?;
+            if omitted_right > 0 {
+                write!(writer, " [... omitted {omitted_right} bytes]")?;
+            }
+        }
+
+        if crlf {
+            writer.write_all(b"\r")?;
+        }
+        if has_newline {
+            writer.write_all(b"\n")?;
+        }
+        Ok(())
+    }
+}
+
+enum NullColPhase {
+    Header {
+        fields: [Vec<u8>; 3],
+        field_idx: usize,
+        header_bytes: usize,
+    },
+    LineBody {
+        prefix: Vec<u8>,
+        lineno: Vec<u8>,
+        window: MatchWindowCapture,
+    },
+    RawFallback(GrepLineState),
+}
+
+impl NullColPhase {
+    fn new_header() -> Self {
+        Self::Header {
+            fields: [Vec::new(), Vec::new(), Vec::new()],
+            field_idx: 0,
+            header_bytes: 0,
+        }
+    }
+
+    fn joined_header(fields: &[Vec<u8>; 3], field_idx: usize) -> Vec<u8> {
+        let mut raw = Vec::new();
+        for (idx, part) in fields[..=field_idx].iter().enumerate() {
+            if idx == 0 && field_idx > 0 {
+                let _ = write_grep_prefix(&mut raw, part);
+            } else {
+                if idx > 0 {
+                    raw.push(b':');
+                }
+                raw.extend_from_slice(part);
+            }
+        }
+        raw
+    }
+}
+
+/// Stream `git grep -z --column` output (`<prefix>\0<lineno>\0<col>\0<line_text>\n`) in O(1)
+/// memory, emitting `<prefix>:<lineno>:<window>` centered around `<col>` whenever a matching line
+/// exceeds `max_line_bytes`, and keeping lines `<= max_line_bytes` verbatim.
+fn truncate_grep_null_column_stream<R: std::io::Read, W: std::io::Write>(
+    mut reader: R,
+    writer: &mut W,
+    max_line_bytes: usize,
+) -> std::io::Result<()> {
+    let mut buf = [0u8; OCR_GIT_GREP_READ_BUF_BYTES];
+    let mut phase = NullColPhase::new_header();
+
+    loop {
+        let n = match reader.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        };
+        let mut rest = &buf[..n];
+        while !rest.is_empty() {
+            match &mut phase {
+                NullColPhase::Header {
+                    fields,
+                    field_idx,
+                    header_bytes,
+                } => {
+                    let next_sep = rest.iter().position(|&b| b == 0 || b == b'\n');
+                    let chunk = match next_sep {
+                        Some(pos) => &rest[..pos],
+                        None => rest,
+                    };
+                    if *header_bytes + chunk.len() > MAX_OCR_GIT_GREP_HEADER_BYTES {
+                        let mut raw_state = GrepLineState::new(max_line_bytes);
+                        let joined = NullColPhase::joined_header(fields, *field_idx);
+                        raw_state.feed_segment(&joined, max_line_bytes);
+                        raw_state.feed_segment(chunk, max_line_bytes);
+                        if let Some(pos) = next_sep {
+                            if rest[pos] == b'\n' {
+                                raw_state.flush(writer, true)?;
+                                phase = NullColPhase::new_header();
+                            } else {
+                                raw_state.feed_segment(b":", max_line_bytes);
+                                phase = NullColPhase::RawFallback(raw_state);
+                            }
+                            rest = &rest[pos + 1..];
+                        } else {
+                            phase = NullColPhase::RawFallback(raw_state);
+                            rest = &[];
+                        }
+                        continue;
+                    }
+
+                    fields[*field_idx].extend_from_slice(chunk);
+                    *header_bytes += chunk.len();
+
+                    match next_sep {
+                        None => {
+                            rest = &[];
+                        }
+                        Some(pos) if rest[pos] == b'\n' => {
+                            if *field_idx == 0 {
+                                if is_binary_grep_banner(&fields[0])
+                                    || *header_bytes + 1 > MAX_OCR_GIT_GREP_HEADER_BYTES
+                                {
+                                    let mut raw_state = GrepLineState::new(max_line_bytes);
+                                    raw_state.feed_segment(&fields[0], max_line_bytes);
+                                    raw_state.flush(writer, true)?;
+                                    phase = NullColPhase::new_header();
+                                } else {
+                                    // Under `-z`, filenames are emitted verbatim and may contain `\n`.
+                                    fields[0].push(b'\n');
+                                    *header_bytes += 1;
+                                }
+                            } else {
+                                let mut raw_state = GrepLineState::new(max_line_bytes);
+                                let joined = NullColPhase::joined_header(fields, *field_idx);
+                                raw_state.feed_segment(&joined, max_line_bytes);
+                                raw_state.flush(writer, true)?;
+                                phase = NullColPhase::new_header();
+                            }
+                            rest = &rest[pos + 1..];
+                        }
+                        Some(pos) => {
+                            // Hit NUL separator
+                            if *field_idx < 2 {
+                                *field_idx += 1;
+                                *header_bytes += 1;
+                            } else {
+                                let col_opt = std::str::from_utf8(&fields[2])
+                                    .ok()
+                                    .and_then(|s| s.trim().parse::<usize>().ok())
+                                    .filter(|&c| c >= 1);
+                                if let Some(col) = col_opt.filter(|_| !fields[0].is_empty() && !fields[1].is_empty()) {
+                                    let prefix = std::mem::take(&mut fields[0]);
+                                    let lineno = std::mem::take(&mut fields[1]);
+                                    phase = NullColPhase::LineBody {
+                                        prefix,
+                                        lineno,
+                                        window: MatchWindowCapture::new(col, max_line_bytes),
+                                    };
+                                } else {
+                                    let mut raw_state = GrepLineState::new(max_line_bytes);
+                                    let joined = NullColPhase::joined_header(fields, 2);
+                                    raw_state.feed_segment(&joined, max_line_bytes);
+                                    raw_state.feed_segment(b":", max_line_bytes);
+                                    phase = NullColPhase::RawFallback(raw_state);
+                                }
+                            }
+                            rest = &rest[pos + 1..];
+                        }
+                    }
+                }
+                NullColPhase::LineBody {
+                    prefix,
+                    lineno,
+                    window,
+                } => {
+                    if let Some(nl_pos) = rest.iter().position(|&b| b == b'\n') {
+                        window.feed_segment(&rest[..nl_pos], max_line_bytes);
+                        window.flush(writer, prefix, lineno, true)?;
+                        phase = NullColPhase::new_header();
+                        rest = &rest[nl_pos + 1..];
+                    } else {
+                        window.feed_segment(rest, max_line_bytes);
+                        rest = &[];
+                    }
+                }
+                NullColPhase::RawFallback(raw_state) => {
+                    if let Some(nl_pos) = rest.iter().position(|&b| b == b'\n') {
+                        raw_state.feed_segment(&rest[..nl_pos], max_line_bytes);
+                        raw_state.flush(writer, true)?;
+                        phase = NullColPhase::new_header();
+                        rest = &rest[nl_pos + 1..];
+                    } else {
+                        raw_state.feed_segment(rest, max_line_bytes);
+                        rest = &[];
+                    }
+                }
+            }
+        }
+    }
+
+    match &mut phase {
+        NullColPhase::Header {
+            fields, field_idx, ..
+        } => {
+            if !fields[0].is_empty() || *field_idx > 0 {
+                let mut raw_state = GrepLineState::new(max_line_bytes);
+                let joined = NullColPhase::joined_header(fields, *field_idx);
+                raw_state.feed_segment(&joined, max_line_bytes);
+                if raw_state.pending_cr {
+                    raw_state.pending_cr = false;
+                    raw_state.push_bytes(b"\r", max_line_bytes);
+                }
+                if raw_state.total_bytes > 0 {
+                    raw_state.flush(writer, false)?;
+                }
+            }
+        }
+        NullColPhase::LineBody {
+            prefix,
+            lineno,
+            window,
+        } => {
+            if window.pending_cr {
+                window.pending_cr = false;
+                window.push_bytes(b"\r", max_line_bytes);
+            }
+            window.flush(writer, prefix, lineno, false)?;
+        }
+        NullColPhase::RawFallback(raw_state) => {
+            if raw_state.pending_cr {
+                raw_state.pending_cr = false;
+                raw_state.push_bytes(b"\r", max_line_bytes);
+            }
+            if raw_state.total_bytes > 0 {
+                raw_state.flush(writer, false)?;
+            }
+        }
+    }
+
+    Ok(())
+}
+
+fn raise_or_exit_signal(sig: i32) -> ! {
+    // SAFETY: restoring the default disposition for `sig` and raising it propagates child signal
+    // termination to our caller using standard POSIX exit semantics.
+    unsafe {
+        libc::signal(sig, libc::SIG_DFL);
+        libc::raise(sig);
+    }
+    std::process::exit(128 + sig);
+}
+
+fn run_ocr_git_wrapper_and_exit() -> ! {
+    let Some(real_git_os) = std::env::var_os(OCR_REAL_GIT_ENV).filter(|v| !v.is_empty()) else {
+        std::process::exit(127);
+    };
+    let real_git = PathBuf::from(&real_git_os);
+
+    let arg0 = std::env::args_os().next();
+    let wrapper_bin_dir = arg0.as_deref().and_then(|a| Path::new(a).parent());
+    let current_exe = std::env::current_exe().ok();
+    if let Some(ref cur) = current_exe {
+        if fs::canonicalize(&real_git).ok().as_ref() == fs::canonicalize(cur).ok().as_ref() {
+            eprintln!("peerswarm git wrapper: refusing recursive real_git target");
+            std::process::exit(127);
+        }
+    }
+
+    let args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
+    let mut cmd = Command::new(&real_git);
+    cmd.env_remove(OCR_REAL_GIT_ENV);
+    if let Some(clean_path) = sanitized_child_path_without_wrapper(
+        std::env::var_os("PATH").as_deref(),
+        wrapper_bin_dir,
+        current_exe.as_deref(),
+    ) {
+        cmd.env("PATH", clean_path);
+    }
+
+    let mode = classify_git_grep_args(&args);
+    match mode {
+        GrepTruncateMode::PassThrough => {
+            cmd.args(&args);
+            let err = cmd.exec();
+            eprintln!(
+                "peerswarm git wrapper: failed exec {}: {err}",
+                real_git.display()
+            );
+            std::process::exit(127);
+        }
+        GrepTruncateMode::PrefixOnly => {
+            cmd.args(&args);
+        }
+        GrepTruncateMode::MatchWindowViaNullColumn { grep_arg_idx } => {
+            let rewritten = build_null_column_grep_args(&args, grep_arg_idx);
+            cmd.args(&rewritten);
+        }
+    }
+
+    let max_line_bytes = std::env::var(OCR_GIT_GREP_MAX_LINE_BYTES_ENV)
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .filter(|&n| n > 0)
+        .unwrap_or(DEFAULT_OCR_GIT_GREP_MAX_LINE_BYTES);
+
+    cmd.stdin(Stdio::inherit())
+        .stderr(Stdio::inherit())
+        .stdout(Stdio::piped());
+
+    let parent_pid = unsafe { libc::getpid() };
+    // SAFETY: `prctl`, `getppid`, and `_exit` are async-signal-safe between `fork` and `exec`.
+    unsafe {
+        cmd.pre_exec(move || {
+            #[cfg(target_os = "linux")]
+            {
+                if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                if libc::getppid() != parent_pid {
+                    libc::_exit(137);
+                }
+            }
+            #[cfg(not(target_os = "linux"))]
+            let _ = parent_pid;
+            Ok(())
+        });
+    }
+
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(err) => {
+            eprintln!(
+                "peerswarm git wrapper: failed spawning {}: {err}",
+                real_git.display()
+            );
+            std::process::exit(127);
+        }
+    };
+
+    let Some(stdout_pipe) = child.stdout.take() else {
+        let _ = child.kill();
+        let _ = child.wait();
+        std::process::exit(127);
+    };
+
+    let mut out_lock = std::io::BufWriter::new(std::io::stdout().lock());
+    let stream_res = match mode {
+        GrepTruncateMode::MatchWindowViaNullColumn { .. } => {
+            truncate_grep_null_column_stream(stdout_pipe, &mut out_lock, max_line_bytes)
+        }
+        GrepTruncateMode::PrefixOnly => {
+            truncate_grep_stream(stdout_pipe, &mut out_lock, max_line_bytes)
+        }
+        GrepTruncateMode::PassThrough => unreachable!(),
+    }
+    .and_then(|()| std::io::Write::flush(&mut out_lock));
+    drop(out_lock);
+
+    if let Err(err) = stream_res {
+        let _ = child.kill();
+        let _ = child.wait();
+        if err.kind() == std::io::ErrorKind::BrokenPipe {
+            raise_or_exit_signal(libc::SIGPIPE);
+        }
+        eprintln!("peerswarm git wrapper: stream error: {err}");
+        std::process::exit(1);
+    }
+
+    let status = match child.wait() {
+        Ok(st) => st,
+        Err(err) => {
+            eprintln!("peerswarm git wrapper: failed waiting on git: {err}");
+            std::process::exit(1);
+        }
+    };
+    if let Some(code) = status.code() {
+        std::process::exit(code);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::ExitStatusExt;
+        if let Some(sig) = status.signal() {
+            raise_or_exit_signal(sig);
+        }
+    }
+    std::process::exit(1);
+}
+
+/// Entry point invoked at the very start of `main()` before CLI parsing: if `PEERSWARM_OCR_REAL_GIT`
+/// is set and `argv[0]` resolves to `git`, run as the per-run OCR `git grep` wrapper and exit.
+pub fn maybe_run_ocr_git_wrapper_from_env() -> bool {
+    let has_env = std::env::var_os(OCR_REAL_GIT_ENV)
+        .filter(|v| !v.is_empty())
+        .is_some();
+    if !has_env {
+        return false;
+    }
+    let invoked_as_git = std::env::args_os()
+        .next()
+        .is_some_and(|a| Path::new(&a).file_name().is_some_and(|n| n == "git"));
+    if !invoked_as_git {
+        return false;
+    }
+    run_ocr_git_wrapper_and_exit();
+}
+
+/// Persisted per-attempt metadata for a spawned `ocr` child process (stored under
+/// `ws.work_dir/private/ocr-leases/`, mode `0600` in a `0700` dir; zero DB schema changes).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OcrChildLease {
+    pub review_id: i64,
+    pub attempt_idx: usize,
+    pub worker_pid: i64,
+    pub worker_start_ticks: i64,
+    pub child_pid: i64,
+    pub child_pgid: i64,
+    pub child_start_ticks: i64,
+    #[serde(default)]
+    pub lease_token: String,
+    #[serde(default)]
+    pub run_dir: Option<String>,
+    pub started_at: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LeaseTeardownOutcome {
+    /// Target child (and/or verified PGID members) matched identity and were terminated.
+    Terminated,
+    /// Target child and any verified PGID members were already dead/gone.
+    AlreadyGone,
+    /// `/proc/<child_pid>/stat` showed a different `start_ticks` (PID reused by unrelated process).
+    PidReused,
+    /// Lease lacked valid identity (`child_pid <= 1`, `child_start_ticks <= 0`, or self-PID/PGID).
+    SkippedInvalidIdentity,
+}
+
+fn ocr_lease_dir(ws: &Workspace) -> PathBuf {
+    ws.work_dir.join(OCR_LEASE_PRIVATE_REL_DIR)
+}
+
+fn write_ocr_child_lease(ws: &Workspace, lease: &OcrChildLease) -> std::io::Result<PathBuf> {
+    let dir = ensure_private_diag_dir(&ws.work_dir, OCR_LEASE_PRIVATE_REL_DIR).ok_or_else(|| {
+        std::io::Error::other(format!(
+            "failed ensuring private OCR lease dir under {}",
+            ws.work_dir.display()
+        ))
+    })?;
+    let seq = OCR_LEASE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let final_name = format!(
+        "review-{}-a{}-pid{}-{}.json",
+        lease.review_id, lease.attempt_idx, lease.child_pid, seq
+    );
+    let tmp_name = format!(".{final_name}.tmp");
+    let final_path = dir.join(final_name);
+    let tmp_path = dir.join(tmp_name);
+    let bytes = serde_json::to_vec(lease)
+        .map_err(|e| std::io::Error::other(format!("failed serializing OCR child lease: {e}")))?;
+    write_private_diag_file(&tmp_path, &bytes)?;
+    if let Err(err) = fs::rename(&tmp_path, &final_path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+    Ok(final_path)
+}
+
+fn read_ocr_child_lease(path: &Path) -> Option<OcrChildLease> {
+    let meta = fs::symlink_metadata(path).ok()?;
+    if !meta.file_type().is_file() {
+        return None;
+    }
+    let raw = fs::read(path).ok()?;
+    serde_json::from_slice::<OcrChildLease>(&raw).ok()
+}
+
+fn list_ocr_child_leases(ws: &Workspace, review_id_filter: Option<i64>) -> Vec<(PathBuf, OcrChildLease)> {
+    let dir = ocr_lease_dir(ws);
+    let Ok(meta) = fs::symlink_metadata(&dir) else {
+        return Vec::new();
+    };
+    if !meta.file_type().is_dir() {
+        return Vec::new();
+    }
+    let Ok(rd) = fs::read_dir(&dir) else {
+        return Vec::new();
+    };
+    let prefix = review_id_filter.map(|id| format!("review-{id}-"));
+    let mut out = Vec::new();
+    for entry in rd.flatten() {
+        let path = entry.path();
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if name.starts_with('.') || !name.ends_with(".json") {
+            continue;
+        }
+        if let Some(ref pfx) = prefix {
+            if !name.starts_with(pfx) {
+                continue;
+            }
+        }
+        if let Some(lease) = read_ocr_child_lease(&path) {
+            if review_id_filter.is_none_or(|id| lease.review_id == id) {
+                out.push((path, lease));
+            }
+        }
+    }
+    out
+}
+
+/// Non-reaping check for whether a direct child process has exited (`waitid(..., WNOHANG | WNOWAIT)`).
+/// Leaving the exited child briefly un-reaped keeps its PID/PGID pinned by the kernel so we can
+/// terminate any lingering grandchildren in its process group with zero PID-reuse race before
+/// reaping the child with `Child::wait()`.
+#[cfg(target_os = "linux")]
+fn child_has_exited_nowait(pid: u32) -> std::io::Result<bool> {
+    let mut siginfo: libc::siginfo_t = unsafe { std::mem::zeroed() };
+    let rc = unsafe {
+        libc::waitid(
+            libc::P_PID,
+            pid as libc::id_t,
+            &mut siginfo,
+            libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+        )
+    };
+    if rc == 0 {
+        // POSIX/Linux: zeroed `siginfo` has `si_signo == 0` when WNOHANG finds no waitable child,
+        // and `si_signo == SIGCHLD` (and `si_pid == pid`) when the child has exited.
+        Ok(siginfo.si_signo != 0)
+    } else {
+        let err = std::io::Error::last_os_error();
+        if err.raw_os_error() == Some(libc::EINTR) {
+            Ok(false)
+        } else {
+            Err(err)
+        }
+    }
+}
+
+/// RAII wrapper around a spawned `ocr` child process that:
+/// - Places the child in its own process group (`setpgid(0, 0)` checked) and configures Linux
+///   `PR_SET_PDEATHSIG(SIGTERM)` (with parent-already-dead guard) + unique `PEERSWARM_OCR_LEASE`.
+/// - Persists an `OcrChildLease` file for post-crash / external terminal-state orphan recovery.
+/// - Reaps lingering PGID grandchildren BEFORE calling `Child::wait()` (zero PID-reuse window).
+/// - Guarantees `SIGTERM` -> bounded poll -> `SIGKILL` -> `wait()` + lease removal on `Drop`.
+struct ManagedOcrChild {
+    child: std::process::Child,
+    child_pid: i32,
+    child_pgid: i32,
+    lease_path: Option<PathBuf>,
+    reaped: bool,
+    // Keep on the spawning thread so Linux `PR_SET_PDEATHSIG` never fires early on thread exit.
+    _not_send: std::marker::PhantomData<*const ()>,
+}
+
+impl ManagedOcrChild {
+    fn spawn(
+        ws: &Workspace,
+        review_id: i64,
+        attempt_idx: usize,
+        run_dir: Option<&Path>,
+        mut cmd: Command,
+    ) -> std::io::Result<Self> {
+        let seq = OCR_LEASE_SEQ.fetch_add(1, Ordering::Relaxed);
+        let lease_token = format!(
+            "r{review_id}-a{attempt_idx}-{}-{seq}",
+            Utc::now().timestamp_millis()
+        );
+        cmd.env(OCR_CHILD_LEASE_ENV, &lease_token);
+
+        let parent_pid = unsafe { libc::getpid() };
+        // SAFETY: `setpgid`, `prctl`, `getppid`, and `_exit` are async-signal-safe and run in the
+        // child between `fork` and `exec`.
+        unsafe {
+            cmd.pre_exec(move || {
+                if libc::setpgid(0, 0) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                #[cfg(target_os = "linux")]
+                {
+                    if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM) != 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    if libc::getppid() != parent_pid {
+                        libc::_exit(143);
+                    }
+                }
+                #[cfg(not(target_os = "linux"))]
+                let _ = parent_pid;
+                Ok(())
+            });
+        }
+
+        let child = cmd.spawn()?;
+        let child_pid = child.id() as i32;
+        let child_pgid = child_pid;
+        let mut managed = Self {
+            child,
+            child_pid,
+            child_pgid,
+            lease_path: None,
+            reaped: false,
+            _not_send: std::marker::PhantomData,
+        };
+
+        // Require a verified positive `start_ticks` from `/proc/<pid>/stat` so persisted leases
+        // never record `child_start_ticks == 0` (which external reclaim refuses to signal).
+        // Because `child` is not reaped yet, `/proc/<pid>/stat` remains readable even on immediate
+        // exit; brief bounded retries absorb transient `/proc` read races.
+        let mut child_start_ticks = 0i64;
+        for attempt in 0..5 {
+            if let Some(ticks) = proc_util::read_proc_stat(child_pid as i64)
+                .map(|s| s.start_ticks)
+                .filter(|&t| t > 0)
+            {
+                child_start_ticks = ticks;
+                break;
+            }
+            if attempt < 4 {
+                thread::sleep(Duration::from_millis(5));
+            }
+        }
+        if child_start_ticks <= 0 {
+            managed.terminate_and_reap(Duration::from_millis(250));
+            return Err(std::io::Error::other(format!(
+                "failed verifying start_ticks for spawned OCR child pid={child_pid}; terminated child to prevent untracked orphan"
+            )));
+        }
+
+        let (worker_pid, worker_start_ticks) = proc_util::current_pid_and_ticks();
+        let lease = OcrChildLease {
+            review_id,
+            attempt_idx,
+            worker_pid,
+            worker_start_ticks,
+            child_pid: child_pid as i64,
+            child_pgid: child_pgid as i64,
+            child_start_ticks,
+            lease_token,
+            run_dir: run_dir.map(|p| p.display().to_string()),
+            started_at: now_iso(),
+        };
+        match write_ocr_child_lease(ws, &lease) {
+            Ok(path) => {
+                managed.lease_path = Some(path);
+                Ok(managed)
+            }
+            Err(err) => {
+                managed.terminate_and_reap(Duration::from_millis(250));
+                append_swarm_log(
+                    ws,
+                    "WARN",
+                    "ocr",
+                    &format!(
+                        "Failed persisting OCR child lease for review #{review_id} attempt a{attempt_idx} (pid={child_pid}): {err}; terminated child to prevent untracked orphan"
+                    ),
+                );
+                Err(std::io::Error::other(format!(
+                    "failed persisting OCR child lease for pid={child_pid}: {err}"
+                )))
+            }
+        }
+    }
+
+    #[cfg(test)]
+    fn child_pid(&self) -> i32 {
+        self.child_pid
+    }
+
+    #[cfg(test)]
+    fn lease_path(&self) -> Option<&Path> {
+        self.lease_path.as_deref()
+    }
+
+    fn remove_lease_file(&mut self) {
+        if let Some(path) = self.lease_path.take() {
+            let _ = fs::remove_file(path);
+        }
+    }
+
+    /// Poll for natural child exit. When exited, kills any lingering grandchildren in `child_pgid`
+    /// while `child` is still un-reaped (pinned by the kernel) before reaping `child` via `wait()`.
+    fn poll_exited(&mut self) -> std::io::Result<Option<std::process::ExitStatus>> {
+        if self.reaped {
+            return Ok(None);
+        }
+        #[cfg(target_os = "linux")]
+        {
+            if !child_has_exited_nowait(self.child_pid as u32)? {
+                return Ok(None);
+            }
+            // `child` is already a zombie (its exit status is immutable and its PID/PGID cannot be
+            // recycled until `wait()` below). Reap any lingering grandchildren in its private PGID.
+            proc_util::signal_process_group(self.child_pgid, libc::SIGKILL);
+            let status = self.child.wait()?;
+            self.reaped = true;
+            self.remove_lease_file();
+            Ok(Some(status))
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            match self.child.try_wait()? {
+                Some(status) => {
+                    self.reaped = true;
+                    self.remove_lease_file();
+                    Ok(Some(status))
+                }
+                None => Ok(None),
+            }
+        }
+    }
+
+    /// Terminate the tracked child and its entire process group (`SIGTERM` -> bounded poll up to
+    /// `grace` -> `SIGKILL` while child PID/PGID is still pinned -> `wait()`), then delete lease.
+    fn terminate_and_reap(&mut self, grace: Duration) -> Option<std::process::ExitStatus> {
+        if self.reaped {
+            self.remove_lease_file();
+            return None;
+        }
+        // Step 1: graceful SIGTERM to process group + direct child PID.
+        proc_util::signal_process_group(self.child_pgid, libc::SIGTERM);
+        proc_util::signal_pid(self.child_pid, libc::SIGTERM);
+
+        // Step 2: poll for early exit without reaping yet so `child_pgid` remains pinned.
+        let deadline = Instant::now() + grace;
+        loop {
+            #[cfg(target_os = "linux")]
+            let exited = child_has_exited_nowait(self.child_pid as u32).unwrap_or(true);
+            #[cfg(not(target_os = "linux"))]
+            let exited = false;
+            if exited || Instant::now() >= deadline {
+                break;
+            }
+            thread::sleep(Duration::from_millis(20).min(deadline.saturating_duration_since(Instant::now())));
+        }
+
+        // Step 3: escalate to SIGKILL for both the PGID (stubborn child or lingering grandchildren)
+        // and the direct child handle while `child` is still un-reaped (zero PID-reuse race).
+        proc_util::signal_process_group(self.child_pgid, libc::SIGKILL);
+        let _ = self.child.kill();
+
+        // Step 4: reap child to avoid zombies, then remove lease file.
+        let status = self.child.wait().ok();
+        self.reaped = true;
+        self.remove_lease_file();
+        status
+    }
+}
+
+impl Drop for ManagedOcrChild {
+    fn drop(&mut self) {
+        if !self.reaped {
+            self.terminate_and_reap(Duration::from_millis(250));
+        } else {
+            self.remove_lease_file();
+        }
+    }
+}
+
+/// Terminate any surviving verified grandchildren in `lease.child_pgid` that carry the exact
+/// `PEERSWARM_OCR_LEASE=<lease_token>` environment marker and `start_ticks >= lease.child_start_ticks`.
+fn terminate_verified_pgid_descendants(lease: &OcrChildLease, grace: Duration) -> bool {
+    if lease.child_pgid <= 1 || lease.lease_token.is_empty() {
+        return false;
+    }
+    let my_pid = std::process::id() as i64;
+    let my_pgid = unsafe { libc::getpgrp() } as i64;
+    if lease.child_pgid == my_pgid {
+        return false;
+    }
+    if !proc_util::process_group_exists(lease.child_pgid as i32) {
+        return false;
+    }
+    let targets: Vec<(i64, i64)> = proc_util::live_procs_in_pgid(lease.child_pgid)
+        .into_iter()
+        .filter(|s| {
+            s.pid > 1
+                && s.pid != my_pid
+                && s.start_ticks >= lease.child_start_ticks
+                && proc_util::proc_has_env_entry(s.pid, OCR_CHILD_LEASE_ENV, &lease.lease_token)
+        })
+        .map(|s| (s.pid, s.start_ticks))
+        .collect();
+    if targets.is_empty() {
+        return false;
+    }
+    for &(pid, _) in &targets {
+        proc_util::signal_pid(pid as i32, libc::SIGTERM);
+    }
+    let deadline = Instant::now() + grace;
+    loop {
+        let any_alive = targets
+            .iter()
+            .any(|&(pid, ticks)| proc_util::is_process_alive(pid, ticks));
+        if !any_alive || Instant::now() >= deadline {
+            break;
+        }
+        thread::sleep(Duration::from_millis(20).min(deadline.saturating_duration_since(Instant::now())));
+    }
+    for &(pid, ticks) in &targets {
+        // Re-verify exact `(pid, start_ticks)` immediately before SIGKILL.
+        if proc_util::is_process_alive(pid, ticks) {
+            proc_util::signal_pid(pid as i32, libc::SIGKILL);
+        }
+    }
+    let kill_dl = Instant::now() + Duration::from_millis(300);
+    while targets
+        .iter()
+        .any(|&(pid, ticks)| proc_util::is_process_alive(pid, ticks))
+        && Instant::now() < kill_dl
+    {
+        thread::sleep(Duration::from_millis(10));
+    }
+    true
+}
+
+/// Tear down an externally-tracked `OcrChildLease` with strict `(pid, start_ticks, pgid)` identity
+/// verification (`SIGTERM` -> bounded poll -> re-verify -> `SIGKILL`). Never signals a reused PID,
+/// PID `<= 1`, or the caller's own PID/PGID.
+pub fn terminate_verified_ocr_lease(lease: &OcrChildLease, grace: Duration) -> LeaseTeardownOutcome {
+    if lease.child_pid <= 1 || lease.child_start_ticks <= 0 {
+        return LeaseTeardownOutcome::SkippedInvalidIdentity;
+    }
+    let my_pid = std::process::id() as i64;
+    let my_pgid = unsafe { libc::getpgrp() } as i64;
+    if lease.child_pid == my_pid || (lease.child_pgid > 1 && lease.child_pgid == my_pgid) {
+        return LeaseTeardownOutcome::SkippedInvalidIdentity;
+    }
+
+    match proc_util::read_proc_stat(lease.child_pid) {
+        Some(stat) if stat.start_ticks != lease.child_start_ticks => {
+            // PID has been recycled by an unrelated process — NEVER signal it or its PGID.
+            LeaseTeardownOutcome::PidReused
+        }
+        Some(stat) => {
+            let mut terminated = false;
+            if stat.state != 'Z' && stat.state != 'X' {
+                terminated = true;
+                let use_pgid = lease.child_pgid == lease.child_pid && stat.pgid == lease.child_pgid;
+                if use_pgid {
+                    proc_util::signal_process_group(lease.child_pgid as i32, libc::SIGTERM);
+                }
+                proc_util::signal_pid(lease.child_pid as i32, libc::SIGTERM);
+
+                let deadline = Instant::now() + grace;
+                loop {
+                    match proc_util::read_proc_stat(lease.child_pid) {
+                        Some(cur)
+                            if cur.start_ticks == lease.child_start_ticks
+                                && cur.state != 'Z'
+                                && cur.state != 'X' =>
+                        {
+                            if Instant::now() >= deadline {
+                                break;
+                            }
+                            thread::sleep(
+                                Duration::from_millis(20)
+                                    .min(deadline.saturating_duration_since(Instant::now())),
+                            );
+                        }
+                        _ => break,
+                    }
+                }
+
+                // Re-verify exact identity immediately before escalating to SIGKILL.
+                if let Some(cur) = proc_util::read_proc_stat(lease.child_pid) {
+                    if cur.start_ticks == lease.child_start_ticks
+                        && cur.state != 'Z'
+                        && cur.state != 'X'
+                    {
+                        if lease.child_pgid == lease.child_pid && cur.pgid == lease.child_pgid {
+                            proc_util::signal_process_group(lease.child_pgid as i32, libc::SIGKILL);
+                        }
+                        proc_util::signal_pid(lease.child_pid as i32, libc::SIGKILL);
+
+                        let kill_dl = Instant::now() + Duration::from_millis(500);
+                        while proc_util::is_process_alive(lease.child_pid, lease.child_start_ticks)
+                            && Instant::now() < kill_dl
+                        {
+                            thread::sleep(Duration::from_millis(10));
+                        }
+                    }
+                }
+            }
+
+            if terminate_verified_pgid_descendants(lease, Duration::from_millis(150)) {
+                terminated = true;
+            }
+            if terminated {
+                LeaseTeardownOutcome::Terminated
+            } else {
+                LeaseTeardownOutcome::AlreadyGone
+            }
+        }
+        None => {
+            // Leader already exited/reaped; only clean surviving PGID descendants verified by the
+            // unique per-attempt env token (never blindly `killpg` a potentially recycled PGID).
+            if terminate_verified_pgid_descendants(lease, grace) {
+                LeaseTeardownOutcome::Terminated
+            } else {
+                LeaseTeardownOutcome::AlreadyGone
+            }
+        }
+    }
+}
+
+/// Open a lightweight read-only SQLite connection for periodic review-ownership polling:
+/// zero writes, zero DDL, zero peer sync, and a short 200ms busy timeout so the OCR poll loop
+/// cannot stall behind writers.
+fn open_readonly_ocr_ownership_conn(ws: &Workspace) -> Result<Connection> {
+    let flags =
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let conn = Connection::open_with_flags(&ws.db_path, flags)
+        .with_context(|| format!("failed opening read-only DB {}", ws.db_path.display()))?;
+    conn.busy_timeout(Duration::from_millis(200))?;
+    conn.execute_batch("PRAGMA query_only = ON;")?;
+    Ok(conn)
+}
+
+/// True iff the DB review is still actively owned by `worker_pid` under `review_engine = 'ocr'`
+/// and `ocr_status = 'running'`. Returns `Err` on transient SQLite failures so callers fail safe.
+fn is_review_still_owned_by_ocr_worker(
+    conn: &Connection,
+    review_id: i64,
+    worker_pid: i64,
+) -> Result<bool> {
+    let row: Option<(String, String, Option<String>, Option<i64>)> = conn
+        .query_row(
+            "SELECT status, COALESCE(review_engine, 'peer'), ocr_status, ocr_worker_pid
+             FROM reviews WHERE id = ?1",
+            params![review_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .optional()?;
+    Ok(match row {
+        Some((status, engine, ocr_status, ocr_pid)) => {
+            matches!(status.as_str(), "pending" | "in_progress")
+                && engine == "ocr"
+                && ocr_status.as_deref() == Some("running")
+                && ocr_pid == Some(worker_pid)
+        }
+        None => false,
+    })
+}
+
+fn should_reap_ocr_lease(conn: &Connection, lease: &OcrChildLease) -> bool {
+    let worker_alive = lease.worker_pid > 0
+        && lease.worker_start_ticks > 0
+        && proc_util::is_process_alive(lease.worker_pid, lease.worker_start_ticks);
+    if !worker_alive {
+        return true;
+    }
+    matches!(
+        is_review_still_owned_by_ocr_worker(conn, lease.review_id, lease.worker_pid),
+        Ok(false)
+    )
+}
+
+fn reap_matching_ocr_leases(
+    ws: &Workspace,
+    conn: &Connection,
+    review_id_filter: Option<i64>,
+    grace: Duration,
+) -> usize {
+    let leases = list_ocr_child_leases(ws, review_id_filter);
+    let mut terminated = 0usize;
+    for (path, lease) in leases {
+        if !should_reap_ocr_lease(conn, &lease) {
+            continue;
+        }
+        let outcome = terminate_verified_ocr_lease(&lease, grace);
+        match outcome {
+            LeaseTeardownOutcome::Terminated => {
+                terminated += 1;
+                append_swarm_log(
+                    ws,
+                    "WARN",
+                    "ocr",
+                    &format!(
+                        "Terminated orphaned OCR child pid={} (pgid={}) for review #{} attempt a{}",
+                        lease.child_pid, lease.child_pgid, lease.review_id, lease.attempt_idx
+                    ),
+                );
+                let _ = fs::remove_file(&path);
+            }
+            LeaseTeardownOutcome::AlreadyGone | LeaseTeardownOutcome::PidReused => {
+                let _ = fs::remove_file(&path);
+            }
+            LeaseTeardownOutcome::SkippedInvalidIdentity => {
+                // Retain the lease file for diagnostics instead of silently deleting the only
+                // record of a potentially live child whose identity could not be safely verified.
+                append_swarm_log(
+                    ws,
+                    "WARN",
+                    "ocr",
+                    &format!(
+                        "Retaining OCR child lease '{}' for review #{} attempt a{}: refused teardown due to invalid/unverifiable child identity (pid={}, pgid={}, start_ticks={})",
+                        path.file_name().and_then(|n| n.to_str()).unwrap_or("<lease>"),
+                        lease.review_id,
+                        lease.attempt_idx,
+                        lease.child_pid,
+                        lease.child_pgid,
+                        lease.child_start_ticks,
+                    ),
+                );
+            }
+        }
+    }
+    terminated
+}
+
+/// Tear down any orphaned or superseded OCR child leases belonging strictly to `review_id`
+/// (e.g. after cancel, waive, manual submit, reroute, or fallback to peer). Never touches
+/// unrelated reviews.
+pub fn reap_orphaned_leases_for_review(ws: &Workspace, conn: &Connection, review_id: i64) -> usize {
+    reap_matching_ocr_leases(ws, conn, Some(review_id), Duration::from_millis(500))
+}
+
+/// Number of OCR child leases still on disk for `review_id` (a reap left them in place).
+pub fn ocr_child_lease_count_for_review(ws: &Workspace, review_id: i64) -> usize {
+    list_ocr_child_leases(ws, Some(review_id)).len()
+}
+
+/// Sweep all persisted OCR child leases and terminate any whose owning worker is dead OR whose
+/// DB review has already transitioned out of active OCR ownership (terminal/fallback/peer/rerouted).
+pub fn reclaim_orphaned_ocr_leases(ws: &Workspace, conn: &Connection) -> usize {
+    reap_matching_ocr_leases(ws, conn, None, Duration::from_millis(500))
+}
+
+/// Shutdown safety net: terminate any remaining OCR child leases owned by the current process
+/// before `peerswarm serve` exits if worker threads did not drain within the shutdown budget.
+fn reap_leases_owned_by_current_process(ws: &Workspace, grace: Duration) -> usize {
+    let (my_pid, my_ticks) = proc_util::current_pid_and_ticks();
+    let mut terminated = 0usize;
+    for (path, lease) in list_ocr_child_leases(ws, None) {
+        if lease.worker_pid != my_pid {
+            continue;
+        }
+        if my_ticks > 0 && lease.worker_start_ticks > 0 && lease.worker_start_ticks != my_ticks {
+            continue;
+        }
+        match terminate_verified_ocr_lease(&lease, grace) {
+            LeaseTeardownOutcome::Terminated => {
+                terminated += 1;
+                let _ = fs::remove_file(&path);
+            }
+            LeaseTeardownOutcome::AlreadyGone | LeaseTeardownOutcome::PidReused => {
+                let _ = fs::remove_file(&path);
+            }
+            LeaseTeardownOutcome::SkippedInvalidIdentity => {
+                append_swarm_log(
+                    ws,
+                    "WARN",
+                    "ocr",
+                    &format!(
+                        "Retaining OCR child lease '{}' during shutdown for review #{} attempt a{}: refused teardown due to invalid/unverifiable child identity (pid={}, pgid={}, start_ticks={})",
+                        path.file_name().and_then(|n| n.to_str()).unwrap_or("<lease>"),
+                        lease.review_id,
+                        lease.attempt_idx,
+                        lease.child_pid,
+                        lease.child_pgid,
+                        lease.child_start_ticks,
+                    ),
+                );
+            }
+        }
+    }
+    terminated
+}
+
+/// Handle returned by `spawn_ocr_worker_thread` so `peerswarm serve` can drain in-flight OCR
+/// children cleanly on shutdown instead of exiting and orphaning them to PID 1.
+pub struct OcrWorkerHandle {
+    ws: Workspace,
+    stop: Arc<AtomicBool>,
+    in_flight: Arc<AtomicUsize>,
+    loop_handle: Option<thread::JoinHandle<()>>,
+}
+
+impl OcrWorkerHandle {
+    pub fn wait_for_shutdown(mut self, timeout: Duration) {
+        self.stop.store(true, Ordering::SeqCst);
+        let deadline = Instant::now() + timeout;
+        while self.in_flight.load(Ordering::Acquire) > 0 && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(25));
+        }
+        if let Some(handle) = self.loop_handle.take() {
+            // Only join the worker loop once all in-flight reviews have drained; if the drain
+            // timeout expired with work still stuck, proceed directly to the shutdown lease
+            // backstop instead of blocking indefinitely on `join()`.
+            if self.in_flight.load(Ordering::Acquire) == 0 {
+                let _ = handle.join();
+                // The loop may have dispatched a review it claimed just before it saw `stop`;
+                // wait for that worker too (same deadline) so the reap below sees its lease.
+                while self.in_flight.load(Ordering::Acquire) > 0 && Instant::now() < deadline {
+                    thread::sleep(Duration::from_millis(25));
+                }
+            }
+        }
+        // Final backstop: if any child owned by this process somehow outlived the drain timeout,
+        // terminate it with verified identity before the server process exits.
+        let _ = reap_leases_owned_by_current_process(&self.ws, Duration::from_millis(250));
+    }
+}
+
+/// Decide whether a failed OCR attempt should advance to the next configured attempt in the
+/// fallback chain (`primary -> fallback:1 -> fallback:2`).
+///
+/// - Primary routes only enter the fallback chain on `BillingOrAuth` (never on transient errors or
+///   timeouts, which fall back to the designated peer agent).
+/// - Fallback chain hops (`fallback:1 -> fallback:2`, e.g. OpenRouter DeepSeek -> direct official
+///   DeepSeek API) trigger on billing/auth, HTTP 429 rate limits, and provider/network outages,
+///   but NOT on wall-clock or request timeouts — retrying a slow/huge review from scratch on the
+///   second API just burns another full timeout window and extra spend.
+fn should_try_next_ocr_attempt(
+    is_fallback: bool,
+    cancelled_by_stop: bool,
+    has_next_attempt: bool,
+    kind: &OcrFailureKind,
+    cat: &OcrOutwardCategory,
+) -> bool {
+    if cancelled_by_stop || !has_next_attempt {
+        return false;
+    }
+    if !is_fallback {
+        *kind == OcrFailureKind::BillingOrAuth
+    } else {
+        matches!(kind, OcrFailureKind::BillingOrAuth | OcrFailureKind::RateLimited)
+            && !matches!(
+                cat,
+                OcrOutwardCategory::WallClockTimeout | OcrOutwardCategory::Timeout
+            )
+    }
+}
+
 /// Run an OCR review synchronously for a review ID (used by both the background worker and `review ocr run`).
 pub fn execute_ocr_review(
     ws: &Workspace,
@@ -4200,6 +6283,29 @@ pub fn execute_ocr_review_with_wall_timeout(
     let rv = review::get_review(&conn, review_id)?;
     if matches!(rv.status.as_str(), "approved" | "changes_requested" | "commented" | "waived" | "cancelled") {
         return Ok(rv);
+    }
+    // Belt-and-suspenders guard: if the linked merge already landed or was rejected, cancel
+    // instead of spending OCR tokens on an obsolete branch.
+    if let Some(mid) = rv.merge_id {
+        if let Ok(mg) = crate::merge::get_merge(&conn, mid) {
+            if matches!(mg.status.as_str(), "merged" | "rejected") {
+                let now = now_iso();
+                let _ = conn.execute(
+                    "UPDATE reviews SET
+                        status = 'cancelled',
+                        ocr_status = 'cancelled',
+                        ocr_worker_pid = NULL,
+                        ocr_finished_at = COALESCE(ocr_finished_at, ?1),
+                        updated_at = ?1
+                     WHERE id = ?2 AND status IN ('pending', 'in_progress')",
+                    params![now, review_id],
+                );
+                if let Some(v) = version {
+                    v.fetch_add(1, Ordering::Relaxed);
+                }
+                return review::get_review(&conn, review_id);
+            }
+        }
     }
     if rv.ocr_status.as_deref() == Some("running") {
         let holder_pid: Option<i64> = conn
@@ -4260,7 +6366,7 @@ pub fn execute_ocr_review_with_wall_timeout(
         match ws
             .config
             .ocr
-            .route_for_peer(&rv.reviewer_peer, &vendor, &rv.requested_tier)
+            .route_for_peer_round(&rv.reviewer_peer, &vendor, &rv.requested_tier, rv.round)
         {
             Some(r) => match resolve_route_api_key(ws, r) {
                 Some(k) => attempts.push(OcrExecutionAttempt {
@@ -4333,6 +6439,37 @@ pub fn execute_ocr_review_with_wall_timeout(
 
     let bg_text = build_background_context(ws, &conn, &rv, Some(&git_target));
     let diff_file_count = git_diff_file_count(&git_target);
+    let effective_file_count = git_diff_effective_file_count(&git_target);
+    if let Some(primary_attempt) = attempts.first() {
+        let cap = primary_attempt
+            .route
+            .max_diff_files
+            .or(ws.config.ocr.max_diff_files)
+            .filter(|&n| n > 0);
+        if let (Some(max_files), Some(file_count)) = (cap, effective_file_count) {
+            if file_count > max_files {
+                append_swarm_log(
+                    ws,
+                    "INFO",
+                    "ocr",
+                    &format!(
+                        "Skipping OCR for review #{} ({}): {} changed file(s) exceeds max_diff_files={}; falling back to peer '{}'",
+                        rv.id, primary_attempt.route.model, file_count, max_files, rv.reviewer_peer
+                    ),
+                );
+                return fallback_review_to_peer_with_category(
+                    ws,
+                    &conn,
+                    review_id,
+                    &primary_attempt.cooldown_key,
+                    OcrFailureKind::LocalOrInput,
+                    OcrOutwardCategory::DiffTooLarge,
+                    OcrDiagSaveState::NotAttempted,
+                    version,
+                );
+            }
+        }
+    }
     let extra_secrets: Vec<String> = attempts.iter().map(|a| a.api_key.clone()).collect();
     let delta_tag = match (git_target.delta_mode.as_deref(), git_target.delta_from_review_id) {
         (Some("ancestor"), Some(pid)) => format!(
@@ -4459,19 +6596,29 @@ pub fn execute_ocr_review_with_wall_timeout(
         } = match prepare_ocr_run_dir(ws, &run_dir, &bg_text, route, use_openrouter_preset) {
             Ok(prep) => prep,
             Err(_e) => {
+                let (kind, cat) = if stop.is_some_and(|s| s.load(Ordering::Relaxed)) {
+                    (
+                        OcrFailureKind::LocalOrInput,
+                        OcrOutwardCategory::InterruptedByShutdown,
+                    )
+                } else {
+                    (
+                        OcrFailureKind::LocalOrInput,
+                        OcrOutwardCategory::LocalOrInputError,
+                    )
+                };
                 return fallback_review_to_peer_with_category(
                     ws,
                     &conn,
                     review_id,
                     &attempt.cooldown_key,
-                    OcrFailureKind::LocalOrInput,
-                    OcrOutwardCategory::LocalOrInputError,
+                    kind,
+                    cat,
                     OcrDiagSaveState::NotAttempted,
                     version,
                 );
             }
         };
-        drop(conn); // Release DB connection before long-running subprocess
 
         let mut cli_args: Vec<String> = vec![
             "review".to_string(),
@@ -4533,6 +6680,64 @@ pub fn execute_ocr_review_with_wall_timeout(
         diag_command_args.push(binary.display().to_string());
         diag_command_args.extend(cli_args.iter().cloned());
 
+        let git_wrapper = match prepare_ocr_git_wrapper(&run_dir) {
+            Ok(w) => w,
+            Err(err) => {
+                if stop.is_some_and(|s| s.load(Ordering::Relaxed)) {
+                    let _ = fs::remove_dir_all(&run_dir);
+                    return fallback_review_to_peer_with_category(
+                        ws,
+                        &conn,
+                        review_id,
+                        &attempt.cooldown_key,
+                        OcrFailureKind::LocalOrInput,
+                        OcrOutwardCategory::InterruptedByShutdown,
+                        OcrDiagSaveState::NotAttempted,
+                        version,
+                    );
+                }
+                let private_reason = format!("failed preparing OCR git wrapper: {err}");
+                let diag_state = if persist_ocr_failure_diagnostic(
+                    ws,
+                    &rv,
+                    &attempt.cooldown_key,
+                    route,
+                    &ocr_effort,
+                    &git_target,
+                    diff_file_count,
+                    &diag_command_args,
+                    None,
+                    false,
+                    false,
+                    0,
+                    &OcrFailureKind::LocalOrInput,
+                    &private_reason,
+                    "",
+                    None,
+                    None,
+                    &extra_secrets,
+                )
+                .is_some()
+                {
+                    OcrDiagSaveState::SavedLocally
+                } else {
+                    OcrDiagSaveState::SaveFailed
+                };
+                let _ = fs::remove_dir_all(&run_dir);
+                return fallback_review_to_peer_with_category(
+                    ws,
+                    &conn,
+                    review_id,
+                    &attempt.cooldown_key,
+                    OcrFailureKind::LocalOrInput,
+                    OcrOutwardCategory::LocalOrInputError,
+                    diag_state,
+                    version,
+                );
+            }
+        };
+        drop(conn); // Release DB connection before long-running subprocess
+
         let mut cmd = Command::new(&binary);
         cmd.args(&cli_args);
 
@@ -4558,23 +6763,43 @@ pub fn execute_ocr_review_with_wall_timeout(
                 .env_remove("OPENROUTER_API_KEY");
         }
 
+        if let Some(ref wrapper) = git_wrapper {
+            cmd.env("PATH", &wrapper.joined_path)
+                .env(OCR_REAL_GIT_ENV, &wrapper.real_git);
+        }
+
         cmd.stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::from(stderr_file));
 
-        // Put OCR in its own process group so timeouts or shutdown cleanly terminate child git/LLM helpers.
-        unsafe {
-            cmd.pre_exec(|| {
-                libc::setpgid(0, 0);
-                Ok(())
-            });
+        if stop.is_some_and(|s| s.load(Ordering::Relaxed)) {
+            drop(git_wrapper);
+            let _ = fs::remove_dir_all(&run_dir);
+            let conn = db::open_workspace_db(ws)?;
+            return fallback_review_to_peer_with_category(
+                ws,
+                &conn,
+                review_id,
+                &attempt.cooldown_key,
+                OcrFailureKind::LocalOrInput,
+                OcrOutwardCategory::InterruptedByShutdown,
+                OcrDiagSaveState::NotAttempted,
+                version,
+            );
         }
 
         let run_started = Instant::now();
 
-        let mut child = match cmd.spawn() {
+        let mut managed_child = match ManagedOcrChild::spawn(
+            ws,
+            review_id,
+            attempt_idx,
+            Some(&run_dir),
+            cmd,
+        ) {
             Ok(c) => c,
             Err(e) => {
+                drop(git_wrapper);
                 let private_reason = format!("failed spawning ocr: {e}");
                 let diag_state = if persist_ocr_failure_diagnostic(
                     ws,
@@ -4617,7 +6842,6 @@ pub fn execute_ocr_review_with_wall_timeout(
             }
         };
 
-        let child_pid = child.id() as i32;
         let effort_mult = match ocr_effort.as_str() {
             "low" => 1u64,
             "high" => 3u64,
@@ -4630,43 +6854,82 @@ pub fn execute_ocr_review_with_wall_timeout(
         let poll_sleep = if wall_timeout_override.is_some() {
             Duration::from_millis(50)
         } else {
-            Duration::from_millis(500)
+            Duration::from_millis(200)
         };
         let kill_grace = if wall_timeout_override.is_some() {
             Duration::from_millis(200)
         } else {
             Duration::from_secs(2)
         };
+        let stop_kill_grace = if wall_timeout_override.is_some() {
+            Duration::from_millis(200)
+        } else {
+            Duration::from_millis(500)
+        };
+        let db_check_interval = if wall_timeout_override.is_some() {
+            Duration::from_millis(100)
+        } else {
+            Duration::from_secs(1)
+        };
 
         let mut timed_out = false;
         let mut cancelled_by_stop = false;
+        let mut aborted_by_review_state = false;
+        let mut next_db_check = Instant::now() + db_check_interval;
+        let mut last_db_check_warn: Option<Instant> = None;
         let exit_code: i32 = loop {
-            match child.try_wait() {
+            match managed_child.poll_exited() {
                 Ok(Some(status)) => break status.code().unwrap_or(1),
                 Ok(None) => {
                     if stop.is_some_and(|s| s.load(Ordering::Relaxed)) {
                         cancelled_by_stop = true;
-                        proc_util::signal_process_group(child_pid, libc::SIGTERM);
-                        thread::sleep(Duration::from_millis(250));
-                        proc_util::signal_process_group(child_pid, libc::SIGKILL);
-                        let _ = child.kill();
-                        let _ = child.wait();
+                        managed_child.terminate_and_reap(stop_kill_grace);
                         break 143;
                     }
                     if Instant::now() >= hard_deadline {
                         timed_out = true;
-                        proc_util::signal_process_group(child_pid, libc::SIGTERM);
-                        thread::sleep(kill_grace);
-                        proc_util::signal_process_group(child_pid, libc::SIGKILL);
-                        let _ = child.kill();
-                        let _ = child.wait();
+                        managed_child.terminate_and_reap(kill_grace);
                         break 124;
+                    }
+                    if Instant::now() >= next_db_check {
+                        next_db_check = Instant::now() + db_check_interval;
+                        match open_readonly_ocr_ownership_conn(ws).and_then(|check_conn| {
+                            is_review_still_owned_by_ocr_worker(&check_conn, review_id, pid)
+                        }) {
+                            Ok(true) => {}
+                            Ok(false) => {
+                                aborted_by_review_state = true;
+                                managed_child.terminate_and_reap(stop_kill_grace);
+                                break 143;
+                            }
+                            Err(err) => {
+                                let now_inst = Instant::now();
+                                let should_log = last_db_check_warn.is_none_or(|prev| {
+                                    now_inst.duration_since(prev) >= Duration::from_secs(30)
+                                });
+                                if should_log {
+                                    last_db_check_warn = Some(now_inst);
+                                    append_swarm_log(
+                                        ws,
+                                        "WARN",
+                                        "ocr",
+                                        &format!(
+                                            "OCR review #{review_id} read-only ownership check failed (will retry): {err}"
+                                        ),
+                                    );
+                                }
+                            }
+                        }
                     }
                     thread::sleep(poll_sleep);
                 }
-                Err(_) => break 1,
+                Err(_) => {
+                    managed_child.terminate_and_reap(stop_kill_grace);
+                    break 1;
+                }
             }
         };
+        drop(managed_child);
 
         let duration_ms = run_started.elapsed().as_millis() as u64;
         let (raw_stderr, stderr_file_bytes, stderr_read_truncated) =
@@ -4681,17 +6944,23 @@ pub fn execute_ocr_review_with_wall_timeout(
                 Err(_) => (None, None),
             };
 
+        let conn = db::open_workspace_db(ws)?;
+        // Record exact per-request OpenRouter/model token & cache usage BEFORE deleting OCR_HOME.
+        let _ = usage::ingest_ocr_run_dir_usage(&conn, &run_dir, route_api_base, &route.model);
+
         // Always clean up temporary OCR_HOME scratch dir (bounded scrubbed diag is persisted separately on failure).
+        drop(git_wrapper);
         let _ = fs::remove_dir_all(&run_dir);
 
-        let conn = db::open_workspace_db(ws)?;
-
-        // Check if review was manually submitted/cancelled/waived/rerouted while OCR was running
+        // Check if review was manually submitted/cancelled/waived/rerouted/fallen-back while OCR was running
         let current = review::get_review(&conn, review_id)?;
-        if matches!(
-            current.status.as_str(),
-            "approved" | "changes_requested" | "commented" | "waived" | "cancelled"
-        ) || current.review_engine != "ocr"
+        if aborted_by_review_state
+            || matches!(
+                current.status.as_str(),
+                "approved" | "changes_requested" | "commented" | "waived" | "cancelled"
+            )
+            || current.review_engine != "ocr"
+            || current.ocr_status.as_deref() != Some("running")
         {
             return Ok(current);
         }
@@ -4790,7 +7059,9 @@ pub fn execute_ocr_review_with_wall_timeout(
                         .ok()
                         .map(|(rec, _)| rec.rel_path);
 
-                        let summary_text = build_ocr_summary(&route.model, &validated);
+                        let summary_text = build_ocr_summary(&route.model, &validated, &|s| {
+                            sessions::redact_secrets_for_workspace(ws, s)
+                        });
                         let finished_at = now_iso();
                         conn.execute(
                             "UPDATE reviews SET
@@ -4865,13 +7136,13 @@ pub fn execute_ocr_review_with_wall_timeout(
 
         if let Some((kind, cat, private_reason)) = attempt_failure {
             let diag_state = save_diag_state(&kind, &private_reason);
-            let should_try_next = if !attempt.is_fallback {
-                !cancelled_by_stop && has_next_attempt && kind == OcrFailureKind::BillingOrAuth
-            } else {
-                !cancelled_by_stop
-                    && has_next_attempt
-                    && matches!(kind, OcrFailureKind::BillingOrAuth | OcrFailureKind::RateLimited)
-            };
+            let should_try_next = should_try_next_ocr_attempt(
+                attempt.is_fallback,
+                cancelled_by_stop,
+                has_next_attempt,
+                &kind,
+                &cat,
+            );
 
             if should_try_next {
                 match kind {
@@ -5021,7 +7292,14 @@ fn fallback_review_to_peer_with_category(
             }
         }
         OcrFailureKind::RateLimited => {
-            if !vendor.is_empty() {
+            // Don't cool down a route on wall-clock timeout (huge diff, not a broken provider),
+            // and don't cool down a fallback route on request timeout either — otherwise the very
+            // next review would skip `fallback:1` (OpenRouter) and jump straight to `fallback:2`
+            // (official DeepSeek API).
+            let skip_cooldown = matches!(category, OcrOutwardCategory::WallClockTimeout)
+                || (vendor.starts_with("fallback:")
+                    && matches!(category, OcrOutwardCategory::Timeout));
+            if !vendor.is_empty() && !skip_cooldown {
                 set_vendor_cooldown_with_kind(
                     conn,
                     vendor,
@@ -5047,6 +7325,10 @@ fn fallback_review_to_peer_with_category(
          WHERE id = ?3 AND status IN ('pending', 'in_progress') AND review_engine = 'ocr'",
         params![stored_note, now, review_id],
     )?;
+
+    // Ensure any orphaned or superseded OCR child for this exact review is torn down before
+    // handing off to a peer reviewer (never touches unrelated reviews).
+    let _ = reap_orphaned_leases_for_review(ws, conn, review_id);
 
     let mut rv = review::get_review(conn, review_id)?;
     if changed == 0 {
@@ -5185,12 +7467,18 @@ pub fn fallback_all_queued_to_peer(
     Ok(count)
 }
 
-/// Reclaim any OCR reviews stuck in `running` whose worker PID is no longer alive (e.g., server restart).
+/// Reclaim any OCR reviews stuck in `running` whose worker PID is no longer alive (e.g., server
+/// restart) AND tear down any verified orphaned `ocr` child processes tracked in lease files
+/// (including leases whose DB review already reached terminal/fallback/peer state).
 pub fn reclaim_orphaned_ocr_runs(
     ws: &Workspace,
     conn: &Connection,
     version: Option<&AtomicU64>,
 ) -> Result<usize> {
+    // First tear down any orphaned child processes from crashed/restarted workers or reviews that
+    // already transitioned out of active OCR ownership.
+    let _ = reclaim_orphaned_ocr_leases(ws, conn);
+
     let mut stmt = conn.prepare(
         "SELECT id, reviewer_peer, ocr_worker_pid FROM reviews
          WHERE review_engine = 'ocr' AND ocr_status = 'running' AND status IN ('pending', 'in_progress')",
@@ -5254,29 +7542,62 @@ fn claim_next_queued_ocr_review(conn: &mut Connection) -> Result<Option<i64>> {
     Ok((changed > 0).then_some(id))
 }
 
+/// Claim queued OCR reviews while below `max_concurrent`, handing each claimed id to `dispatch`
+/// (which must count it in `in_flight`). Stops claiming as soon as `stop` is set, so shutdown
+/// never claims a review and starts an `ocr` child after the final lease reap.
+fn claim_queued_ocr_reviews(
+    conn: &mut Connection,
+    stop: &AtomicBool,
+    in_flight: &AtomicUsize,
+    max_concurrent: usize,
+    mut dispatch: impl FnMut(i64),
+) {
+    while !stop.load(Ordering::Relaxed) && in_flight.load(Ordering::Acquire) < max_concurrent {
+        let Ok(Some(review_id)) = claim_next_queued_ocr_review(conn) else {
+            break;
+        };
+        dispatch(review_id);
+    }
+}
+
+struct InFlightGuard(Arc<AtomicUsize>);
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Release);
+    }
+}
+
 /// Spawn the background OpenCodeReview worker loop inside `peerswarm serve`.
 /// Always runs when `[ocr]` has configured models so live UI toggling works without server restart.
 pub fn spawn_ocr_worker_thread(
     ws: Workspace,
     stop: Arc<AtomicBool>,
     version: Arc<AtomicU64>,
-) {
+) -> Option<OcrWorkerHandle> {
     if !ws.config.ocr.is_configured() {
-        return;
+        return None;
     }
     let max_concurrent = ws.config.ocr.max_concurrent.max(1);
     let in_flight = Arc::new(AtomicUsize::new(0));
+    let handle_ws = ws.clone();
+    let handle_stop = Arc::clone(&stop);
+    let handle_in_flight = Arc::clone(&in_flight);
 
-    thread::spawn(move || {
-        // Recover any interrupted OCR runs from a prior server process on startup.
+    let loop_handle = thread::spawn(move || {
+        // Recover any interrupted OCR runs and orphan child leases from a prior server process.
         if let Ok(conn) = db::open_workspace_db(&ws) {
             record_worker_heartbeat(&conn);
             let _ = reclaim_orphaned_ocr_runs(&ws, &conn, Some(&version));
         }
 
+        let mut tick: u64 = 0;
         while !stop.load(Ordering::Relaxed) {
+            tick = tick.wrapping_add(1);
             if let Ok(mut conn) = db::open_workspace_db(&ws) {
                 record_worker_heartbeat(&conn);
+                if tick % 6 == 0 {
+                    let _ = reclaim_orphaned_ocr_runs(&ws, &conn, Some(&version));
+                }
 
                 if !is_ocr_enabled(&ws, &conn) {
                     let _ = fallback_all_queued_to_peer(
@@ -5285,16 +7606,14 @@ pub fn spawn_ocr_worker_thread(
                         OcrOutwardCategory::ToggledOff,
                     );
                 } else {
-                    while in_flight.load(Ordering::Relaxed) < max_concurrent {
-                        let Ok(Some(review_id)) = claim_next_queued_ocr_review(&mut conn) else {
-                            break;
-                        };
+                    claim_queued_ocr_reviews(&mut conn, &stop, &in_flight, max_concurrent, |review_id| {
                         let ws_c = ws.clone();
                         let stop_c = Arc::clone(&stop);
                         let ver_c = Arc::clone(&version);
                         let inflight_c = Arc::clone(&in_flight);
-                        inflight_c.fetch_add(1, Ordering::Relaxed);
+                        inflight_c.fetch_add(1, Ordering::AcqRel);
                         thread::spawn(move || {
+                            let _guard = InFlightGuard(inflight_c);
                             let res = execute_ocr_review(
                                 &ws_c,
                                 review_id,
@@ -5309,20 +7628,26 @@ pub fn spawn_ocr_worker_thread(
                                     &format!("OCR worker error on review #{review_id}: {err}"),
                                 );
                             }
-                            inflight_c.fetch_sub(1, Ordering::Relaxed);
                         });
-                    }
+                    });
                 }
             }
 
-            for _ in 0..20 {
+            for _ in 0..50 {
                 if stop.load(Ordering::Relaxed) {
                     break;
                 }
-                thread::sleep(Duration::from_millis(250));
+                thread::sleep(Duration::from_millis(100));
             }
         }
     });
+
+    Some(OcrWorkerHandle {
+        ws: handle_ws,
+        stop: handle_stop,
+        in_flight: handle_in_flight,
+        loop_handle: Some(loop_handle),
+    })
 }
 
 #[cfg(test)]
@@ -5717,6 +8042,7 @@ Error: review failed: all 1 file review(s) failed — upstream timeout";
             item_id: Some(103),
             branch: Some("work/agy/demo".into()),
             head_sha: Some("abc1234".into()),
+            base_sha: None,
             summary: "test".into(),
             artifact_path: None,
             report_path: None,
@@ -5744,6 +8070,7 @@ Error: review failed: all 1 file review(s) failed — upstream timeout";
             protocol: None,
             api_key_env: None,
             api_key_file: None,
+            max_diff_files: None,
         };
         let gt = GitReviewTarget {
             repo_dir: root.to_path_buf(),
@@ -6259,6 +8586,7 @@ Error: review failed: all 1 file review(s) failed — upstream timeout";
             item_id: None,
             branch: Some("work/agy/ocr-diagnostics-and-fixes-103".into()),
             head_sha: Some(head_sha_40.into()),
+            base_sha: None,
             summary: format!("Verify SHA preservation; token={secret_sha_like_40}; {}", "S".repeat(9_000)),
             artifact_path: Some(big_artifact_rel.into()),
             report_path: None,
@@ -6564,6 +8892,7 @@ Error: review failed: all 1 file review(s) failed — upstream timeout";
             item_id: Some(103),
             branch: Some("work/agy/demo".into()),
             head_sha: Some("f58b0f382319cb9000d3df3e176b68a97b5b6278".into()),
+            base_sha: None,
             summary: "test".into(),
             artifact_path: None,
             report_path: None,
@@ -6591,6 +8920,7 @@ Error: review failed: all 1 file review(s) failed — upstream timeout";
             protocol: None,
             api_key_env: None,
             api_key_file: None,
+            max_diff_files: None,
         };
 
         // Case A: valid 40-hex SHAs in base_ref, head_ref, single_commit stay verbatim in diag JSON.
@@ -7151,6 +9481,394 @@ Error: review failed: all 1 file review(s) failed — check your LLM configurati
         assert_eq!(msg6, OcrOutwardCategory::FailedStatus.fixed_message());
     }
 
+    /// The random part of a made-up secret (item #160).
+    fn made_up(n: usize) -> String {
+        crate::auth::sha256_hex(format!("fake-{n}").as_bytes()).chars().take(36)
+            .map(|c| b"QZXJKVWYqzxjkvwy"[c.to_digit(16).unwrap() as usize] as char).collect()
+    }
+
+    /// Its known secret is `made_up(2)`.
+    fn made_up_workspace() -> (tempfile::TempDir, Workspace, Connection) {
+        let tmp = tempfile::tempdir().unwrap();
+        fs::write(tmp.path().join("peerswarm.toml"), "[project]\nname=\"demo\"\nmaster=\"agy\"\n[peers.agy]\ncli=\"agy\"\nvendor=\"google\"\nmodel=\"m\"\n").unwrap();
+        let mut ws = Workspace::discover(Some(tmp.path())).unwrap();
+        let key_file = tmp.path().join("example.key");
+        fs::write(&key_file, made_up(2)).unwrap();
+        ws.config.summarizer.api_key_file = Some(key_file.display().to_string());
+        fs::create_dir_all(ws.db_path.parent().unwrap()).unwrap();
+        let conn = db::open_db(&ws.db_path).unwrap();
+        (tmp, ws, conn)
+    }
+
+    /// The summary that's saved if a review's only finding has this text.
+    fn saved_highlight(ws: &Workspace, content: &str) -> String {
+        let finding = OcrJsonComment { path: "src/a.rs".into(), start_line: 7, content: content.into(), ..Default::default() };
+        let parsed = ParsedOcrVerdict {
+            verdict: "changes_requested".into(), blockers: vec![finding], important: vec![], nits: vec![],
+            summary: OcrJsonSummary::default(), analysis: None, message: String::new(),
+        };
+        build_ocr_summary("x/m", &parsed, &|s| sessions::redact_secrets_for_workspace(ws, s))
+    }
+
+    /// A later round's OCR request, if the earlier round's only finding has this text. The request includes the earlier
+    /// saved summary, or `old` if it's given.
+    fn later_request(content: &str, old: Option<&str>) -> String {
+        let (_tmp, ws, conn) = made_up_workspace();
+        let saved = saved_highlight(&ws, content);
+        for (round, status, summary) in [(1, "changes_requested", old.unwrap_or(&saved)), (2, "pending", "Fixed")] {
+            conn.execute(
+                "INSERT INTO reviews (kind, author_peer, reviewer_peer, requested_tier, branch, round, status, summary, created_at, updated_at)
+                 VALUES ('code', 'agy', 'claude', 'standard', 'b', ?1, ?2, ?3, '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z')",
+                params![round, status, summary],
+            )
+            .unwrap();
+        }
+        let later = review::get_review(&conn, conn.last_insert_rowid()).unwrap();
+        build_background_context(&ws, &conn, &later, None)
+    }
+
+    #[test]
+    fn redact_160_later_ocr_requests_never_have_part_of_a_secret() {
+        let words: String = "plain words ".chars().cycle().take(86).collect();
+        for secret in [format!("ghp_{}", made_up(1)), made_up(2)] {
+            // The highlight's cut is 12 characters into the secret.
+            let sent = later_request(&format!("{words} {secret} end"), None);
+            assert!(sent.contains("src/a.rs:7: plain words"), "the earlier summary is in the request");
+            let body = secret.strip_prefix("ghp_").unwrap_or(&secret).as_bytes();
+            let leaked = body.windows(5).any(|w| sent.as_bytes().windows(5).any(|t| t == w));
+            assert!(!leaked, "part of a secret is in the request");
+        }
+    }
+
+    /// A later round's OCR request, with this saved summary from the earlier round and this text in the linked item.
+    fn request_with(summary: &str, body: &str) -> String {
+        let (_tmp, ws, conn) = made_up_workspace();
+        request_in(&ws, &conn, summary, body)
+    }
+
+    fn request_in(ws: &Workspace, conn: &Connection, summary: &str, body: &str) -> String {
+        conn.execute("INSERT INTO items(id,title,body,kind,priority,status,created_at,updated_at) VALUES(1,'Example',?1,'bug','p1','open','2026-12-01T00:00:00Z','2026-12-01T00:00:00Z')", params![body]).unwrap();
+        for (round, status, summary) in [(1, "changes_requested", summary), (2, "pending", "Fixed")] {
+            conn.execute(
+                "INSERT INTO reviews (kind, item_id, author_peer, reviewer_peer, requested_tier, branch, round, status, summary, created_at, updated_at)
+                 VALUES ('code', 1, 'agy', 'claude', 'standard', 'b', ?1, ?2, ?3, '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z')",
+                params![round, status, summary],
+            )
+            .unwrap();
+        }
+        let later = review::get_review(&conn, conn.last_insert_rowid()).unwrap();
+        build_background_context(&ws, &conn, &later, None)
+    }
+
+    #[test]
+    fn redact_160_ocr_request_cuts_never_have_part_of_a_secret() {
+        for secret in [format!("ghp_{}", made_up(1)), made_up(2)] {
+            // Each cut also adds "…", and is 12 characters into the secret.
+            let across = |limit: usize| {
+                let words: String = "plain words ".chars().cycle().take(limit - 14).collect();
+                format!("{words} {secret} end\nsecond line")
+            };
+            for (name, sent) in [("earlier summary", request_with(&across(320), "Example")), ("linked item", request_with("Example", &across(2_500)))] {
+                assert!(sent.contains("plain words plain words"), "{name}: not in the request");
+                let body = secret.strip_prefix("ghp_").unwrap_or(&secret).as_bytes();
+                let leaked = body.windows(5).any(|w| sent.as_bytes().windows(5).any(|t| t == w));
+                assert!(!leaked, "{name}: part of a secret is in the request");
+            }
+        }
+    }
+
+    /// No other process or test sees this variable. The shared test process's environment never changes: this runs
+    /// `test` again in its own process, with `name` set to `value`. True in that process, which does the checks.
+    fn in_own_process(test: &str, name: &str, value: &str) -> bool {
+        if std::env::var("EXAMPLE_OWN_PROCESS").is_ok() {
+            return true;
+        }
+        let out = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", &format!("ocr::tests::{test}")])
+            .env("EXAMPLE_OWN_PROCESS", "1")
+            .env(name, value)
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&out.stdout);
+        // Only show the checks' own messages, which never have a secret.
+        let why: Vec<&str> = text.lines().filter(|l| l.contains("part of a secret")).collect();
+        assert!(out.status.success() && text.contains("1 passed"), "in its own process: {why:?}");
+        false
+    }
+
+    fn assert_no_part(text: &str, secrets: &[String], place: &str) {
+        assert!(text.contains("plain words plain words"), "{place}: the other text is missing");
+        let leaked = secrets.iter().any(|s| s.as_bytes().windows(5).any(|w| text.as_bytes().windows(5).any(|t| t == w)));
+        assert!(!leaked, "{place}: part of a secret is in the text");
+    }
+
+    /// The key that's only in a fallback route's own setting (`made_up(3)`), across one cut.
+    fn route_key_case(setting: &str, place: &str) {
+        let (tmp, mut ws, conn) = made_up_workspace();
+        let key = made_up(3);
+        assert_eq!(sessions::redact_secrets(&key, None), key, "no pattern may find this key");
+        let route_file = tmp.path().join("route.key");
+        if setting == "file" {
+            fs::write(&route_file, &key).unwrap();
+        }
+        let (env, file) = if setting == "file" { ("", route_file.display().to_string()) } else { ("EXAMPLE_ROUTE_KEY", String::new()) };
+        ws.config.ocr.fallbacks = vec![OcrModelRoute {
+            model: "m".into(), reasoning_effort: None, ocr_effort: None, api_base: Some("https://example.invalid/v1".into()), protocol: None,
+            api_key_env: Some(env.into()), api_key_file: Some(file).filter(|f| !f.is_empty()), max_diff_files: None,
+        }];
+        let across = |limit: usize| {
+            let words: String = "plain words ".chars().cycle().take(limit - 14).collect();
+            format!("{words} {key} end")
+        };
+        let text = match place {
+            "earlier summary" => request_in(&ws, &conn, &across(320), "Example"),
+            "linked item" => request_in(&ws, &conn, "Example", &across(2_500)),
+            _ => saved_highlight(&ws, &across(100)),
+        };
+        assert_no_part(&text, &[key], place);
+    }
+
+    #[test]
+    fn redact_160_route_key_file_across_the_earlier_summary_cut() { route_key_case("file", "earlier summary"); }
+    #[test]
+    fn redact_160_route_key_file_across_the_linked_item_cut() { route_key_case("file", "linked item"); }
+    #[test]
+    fn redact_160_route_key_file_across_the_highlight_cut() { route_key_case("file", "highlight"); }
+    #[test]
+    fn redact_160_route_key_env_across_the_earlier_summary_cut() {
+        if in_own_process("redact_160_route_key_env_across_the_earlier_summary_cut", "EXAMPLE_ROUTE_KEY", &made_up(3)) { route_key_case("env", "earlier summary"); }
+    }
+    #[test]
+    fn redact_160_route_key_env_across_the_linked_item_cut() {
+        if in_own_process("redact_160_route_key_env_across_the_linked_item_cut", "EXAMPLE_ROUTE_KEY", &made_up(3)) { route_key_case("env", "linked item"); }
+    }
+    #[test]
+    fn redact_160_route_key_env_across_the_highlight_cut() {
+        if in_own_process("redact_160_route_key_env_across_the_highlight_cut", "EXAMPLE_ROUTE_KEY", &made_up(3)) { route_key_case("env", "highlight"); }
+    }
+
+    /// Each place that can hold a route is included, by the same rules as when a key is used.
+    #[test]
+    fn redact_160_every_configured_ocr_key_is_found() {
+        let cfg: crate::config::OcrConfig = toml::from_str(r#"
+            api_base = "https://example.invalid/v1"
+            api_key_env = "MAIN"
+            [vendors.v]
+            fast = { model = "m", api_key_env = "V_FAST" }
+            standard = { model = "m", api_key_env = "V_STANDARD" }
+            premium = { model = "m", api_key_env = "V_PREMIUM" }
+            [peers.p]
+            fast = { model = "m", api_key_env = "P_FAST" }
+            standard = { model = "m", api_key_env = "P_STANDARD" }
+            premium = { model = "m", api_key_env = "P_PREMIUM" }
+            [[fallbacks]]
+            model = "m"
+            api_key_env = "FALLBACK"
+            [[fallbacks]]
+            model = "env lookup is off"
+            api_key_env = ""
+            [[fallbacks]]
+            model = "another provider's key"
+            api_key_env = "DEEPSEEK_API_KEY"
+        "#).unwrap();
+        let mut asked = Vec::new();
+        let mut keys = configured_api_keys_with_env(&cfg, |name| { asked.push(name.to_string()); Some(format!("key of {name}")) });
+        keys.sort();
+        let want = ["FALLBACK", "MAIN", "P_FAST", "P_PREMIUM", "P_STANDARD", "V_FAST", "V_PREMIUM", "V_STANDARD"];
+        assert_eq!(keys, want.map(|name| format!("key of {name}")));
+        asked.sort();
+        assert_eq!(asked, want);
+    }
+
+    /// Key files are read line by line, so only an environment variable can have a known secret with a newline in it.
+    fn newline_case(test: &str, place: &str) {
+        let parts = [made_up(4), made_up(5)];
+        let known = parts.join("\n");
+        // This variable is already one of the known secrets' sources.
+        if in_own_process(test, "HUGGING_FACE_HUB_TOKEN", &known) {
+            let content = format!("plain words plain words {known} end");
+            let text = if place == "highlight" { saved_highlight(&made_up_workspace().1, &content) } else { later_request(&content, None) };
+            assert_no_part(&text, &parts, place);
+        }
+    }
+
+    #[test]
+    fn redact_160_secret_across_a_findings_first_newline_is_not_in_the_highlight() {
+        newline_case("redact_160_secret_across_a_findings_first_newline_is_not_in_the_highlight", "highlight");
+    }
+    #[test]
+    fn redact_160_secret_across_a_findings_first_newline_is_not_in_a_later_request() {
+        newline_case("redact_160_secret_across_a_findings_first_newline_is_not_in_a_later_request", "later request");
+    }
+
+    /// The whole request has to be the same as it was when both texts were cut first.
+    #[test]
+    fn redact_160_plain_ocr_request_cuts_are_the_same_as_before() {
+        for text in ["Café ✓ plain words\n".repeat(300), "  Short text  ".to_string()] {
+            let cut = |s: &str, limit: usize| match s.chars().count() > limit {
+                true => format!("{}…", s.chars().take(limit - 1).collect::<String>().trim_end()),
+                false => s.to_string(),
+            };
+            let header = "# PeerSwarm Code Review Context (Review #2 R2)\n\n- Author: `agy`\n- Target Reviewer: `claude` (tier: `standard`)\n- Branch: `b`\n";
+            let earlier = format!("- R1 (review #1 by `claude` -> `changes_requested`, B=0 I=0 N=0): {}\n", cut(&text, 320));
+            let item = format!("## Linked Work Item #1: Example (bug | p1)\n\n{}", cut(text.trim(), 2_500));
+            let old = assemble_background_context_bounded(header, Some("Fixed"), Some(&earlier), Some(&item), None, None,
+                SEVERITY_CALIBRATION_INSTRUCTIONS, MAX_OCR_BACKGROUND_CHARS);
+            assert_eq!(request_with(&text, &text), old);
+        }
+    }
+
+    #[test]
+    fn redact_160_plain_later_ocr_requests_are_the_same_as_before() {
+        let plain = format!("Café ✓ {}\nsecond line", "plain words ".repeat(20));
+        let cut: String = plain.chars().take(99).collect();
+        let old = format!("[OCR m] 1 blocker(s), 0 important, 0 nit(s) across 0 file(s): [BLOCKER] src/a.rs:7: {}…", cut.trim_end());
+        assert_eq!(later_request(&plain, None), later_request(&plain, Some(&old)));
+    }
+
+    #[test]
+    fn test_exact_review_scope_request_persistence_and_delta_isolation() {
+        crate::tmux::enable_process_test_tmux_isolation();
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().to_path_buf();
+        let git = |args: &[&str]| -> String {
+            let out = Command::new("git")
+                .args(args)
+                .current_dir(&root)
+                .env("GIT_AUTHOR_NAME", "Test")
+                .env("GIT_AUTHOR_EMAIL", "test@local")
+                .env("GIT_COMMITTER_NAME", "Test")
+                .env("GIT_COMMITTER_EMAIL", "test@local")
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "git failed: {}", String::from_utf8_lossy(&out.stderr));
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        git(&["init", "-b", "dev"]);
+        fs::write(root.join("peerswarm.toml"), r#"
+[project]
+name = "exact-scope-test"
+integration_branch = "dev"
+master = "agy"
+
+[ocr]
+enabled = false
+delta_followups = true
+
+[peers.agy]
+cli = "agy"
+vendor = "google"
+model = "gemini"
+
+[peers.claude]
+cli = "claude"
+vendor = "anthropic"
+model = "opus"
+
+[peers.codex]
+cli = "codex"
+vendor = "openai"
+model = "sol"
+"#).unwrap();
+        git(&["add", "peerswarm.toml"]);
+        git(&["commit", "-m", "integration"]);
+        let integration = git(&["rev-parse", "HEAD"]);
+        git(&["checkout", "-b", "stack"]);
+        fs::write(root.join("parent.rs"), "fn parent() {}").unwrap();
+        git(&["add", "parent.rs"]);
+        git(&["commit", "-m", "parent"]);
+        let base = git(&["rev-parse", "HEAD"]);
+        fs::write(root.join("child.rs"), "fn child() {}").unwrap();
+        git(&["add", "child.rs"]);
+        git(&["commit", "-m", "child"]);
+        let head = git(&["rev-parse", "HEAD"]);
+        git(&["tag", "-a", "parent-tag", &base, "-m", "tag"]);
+        let tag = git(&["rev-parse", "parent-tag"]);
+        git(&["checkout", "dev"]);
+        git(&["commit", "--allow-empty", "-m", "divergent"]);
+        let divergent = git(&["rev-parse", "HEAD"]);
+        git(&["checkout", "stack"]);
+        fs::write(root.join("child.rs"), "fn child() { let _ = 1; }").unwrap();
+        git(&["add", "child.rs"]);
+        git(&["commit", "-m", "new tip"]);
+        let tip = git(&["rev-parse", "HEAD"]);
+        fs::write(root.join("later.rs"), "fn later() {}").unwrap();
+        git(&["add", "later.rs"]);
+        git(&["commit", "-m", "branch advances"]);
+        let advanced = git(&["rev-parse", "HEAD"]);
+
+        let ws = Workspace::load_from_root(root).unwrap();
+        let conn = db::open_workspace_db(&ws).unwrap();
+        let request = |kind, merge_id, base_sha, head_sha| {
+            review::request_review(&ws, &conn, review::RequestReviewInput {
+                kind, author_peer: "agy", reviewer_spec: "claude", requested_tier: "standard",
+                merge_id, item_id: None, branch: Some("stack"), head_sha, base_sha,
+                artifact_path: None, summary: "", engine: "peer", send_mail: false, no_probe: true,
+            })
+        };
+        let missing = "0".repeat(40);
+        for b in ["dev", &base[..8], &tag, &head, &divergent, &missing] {
+            assert!(request("code", None, Some(b), Some(&head)).is_err(), "bad base accepted: {b}");
+        }
+        assert!(request("code", None, Some(&base), Some(&missing)).is_err());
+        assert!(request("code", None, Some(&base), None).is_err());
+        assert!(request("design", None, Some(&base), Some(&head)).is_err());
+        assert!(request("code", Some(999), Some(&base), Some(&head)).is_err());
+        assert_eq!(conn.query_row("SELECT COUNT(*) FROM reviews", [], |r| r.get::<_, i64>(0)).unwrap(), 0);
+
+        // A previous implicit review would normally trigger delta narrowing.
+        let prior = request("code", None, None, Some(&head)).unwrap().reviews.remove(0);
+        conn.execute("UPDATE reviews SET status='approved' WHERE id=?1", params![prior.id]).unwrap();
+        let exact = request("code", None, Some(&base), Some(&tip)).unwrap().reviews.remove(0);
+        let exact = review::get_review(&conn, exact.id).unwrap();
+        assert_eq!(exact.base_sha.as_deref(), Some(base.as_str()));
+        assert_eq!(exact.head_sha.as_deref(), Some(tip.as_str()));
+        let targets = [
+            resolve_git_review_target(&ws, &exact).unwrap(),
+            resolve_git_review_target_with_conn(&ws, &conn, &exact).unwrap(),
+        ];
+        for t in targets {
+            assert_eq!(t.base_ref.as_deref(), Some(base.as_str()));
+            assert_eq!(t.head_ref, tip);
+            assert_eq!(git_diff_files(&t.repo_dir, &base, &tip), vec!["child.rs"]);
+            assert!(t.single_commit.is_none() && t.delta_mode.is_none() && t.extra_excludes.is_empty());
+        }
+        let parsed = parse_and_validate_ocr_output(&OcrJsonOutput {
+            status: "success".into(),
+            summary: Some(OcrJsonSummary { files_reviewed: 1, ..Default::default() }),
+            ..Default::default()
+        }).unwrap();
+        let target = resolve_git_review_target(&ws, &exact).unwrap();
+        let report = format_ocr_markdown_report(&exact, "fake", None, "medium", Some(&target), &parsed);
+        assert!(report.contains(&format!("**Diff Scope:** explicit `{base}..{tip}`")));
+        // Rerouting to a peer must carry the same pinned scope instructions.
+        let rerouted = review::reroute_review(&ws, &conn, exact.id, "codex", "agy", Some("test reroute"), true).unwrap();
+        assert_eq!(rerouted.reviewer_peer, "codex");
+        assert_eq!(rerouted.base_sha, exact.base_sha);
+        assert_eq!(rerouted.head_sha, exact.head_sha);
+        let body: String = conn.query_row(
+            "SELECT body FROM messages WHERE kind='review' AND to_peer='codex' ORDER BY id DESC LIMIT 1",
+            [], |r| r.get(0),
+        ).unwrap();
+        assert!(body.contains(&format!("Exact review scope: {base}..{tip}")));
+        assert!(body.contains("do not substitute the branch tip or integration merge-base"));
+        // An explicit review may not anchor a later broader implicit review.
+        conn.execute("UPDATE reviews SET status='cancelled' WHERE id=?1", params![prior.id]).unwrap();
+        conn.execute("UPDATE reviews SET status='approved' WHERE id=?1", params![exact.id]).unwrap();
+        let later = request("code", None, None, Some(&advanced)).unwrap().reviews.remove(0);
+        let t = resolve_git_review_target_with_conn(&ws, &conn, &later).unwrap();
+        assert_eq!(t.base_ref.as_deref(), Some(integration.as_str()));
+        assert!(t.delta_mode.is_none());
+
+        // A missing stored SHA may not switch to the existing branch tip.
+        let mut broken = exact.clone();
+        broken.head_sha = Some(missing);
+        assert!(resolve_git_review_target_with_conn(&ws, &conn, &broken).is_err());
+        assert_eq!(review::list_reviews(&conn, &review::ReviewFilter {
+            include_closed: true, ..Default::default()
+        }).unwrap().iter().find(|r| r.id == exact.id).unwrap().base_sha, exact.base_sha);
+    }
+
     #[test]
     fn test_delta_followup_ancestor_and_rebase_exclude_and_flagged_guard() {
         let tmp = tempfile::tempdir().unwrap();
@@ -7322,6 +10040,7 @@ model = "opus"
 
     #[test]
     fn test_fallback_all_queued_to_peer_uses_closed_category_messages() {
+        crate::tmux::enable_process_test_tmux_isolation();
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path().to_path_buf();
         fs::write(
@@ -7435,6 +10154,7 @@ model = "opus"
 
     #[test]
     fn test_execute_ocr_review_setup_failure_cleans_run_dir_and_falls_back_to_peer() {
+        crate::tmux::enable_process_test_tmux_isolation();
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path().to_path_buf();
         let git = |args: &[&str]| -> String {
@@ -7457,7 +10177,19 @@ model = "opus"
         };
 
         let fake_bin = root.join("fake-ocr");
-        fs::write(&fake_bin, "#!/bin/sh\nexit 0\n").unwrap();
+        let argv_path = root.join("fake-ocr-argv");
+        fs::write(&fake_bin, format!(r#"#!/bin/sh
+printf '%s\n' "$@" > '{}'
+while [ "$#" -gt 0 ]; do
+    if [ "$1" = "--output" ]; then
+        shift
+        printf '%s' '{{"status":"success","summary":{{"files_reviewed":1}}}}' > "$1"
+        exit 0
+    fi
+    shift
+done
+exit 1
+"#, argv_path.display())).unwrap();
         fs::set_permissions(&fake_bin, fs::Permissions::from_mode(0o755)).unwrap();
         let key_file = root.join("ocr.apikey");
         fs::write(&key_file, "sk-or-test-key-setup-fail\n").unwrap();
@@ -7501,6 +10233,7 @@ model = "opus"
         fs::write(root.join("a.rs"), "pub fn a() -> i32 { 1 }\n").unwrap();
         git(&["add", "peerswarm.toml", "a.rs"]);
         git(&["commit", "-m", "base"]);
+        let base_sha = git(&["rev-parse", "HEAD"]);
 
         git(&["checkout", "-b", "work/agy/setup-fail"]);
         fs::write(root.join("a.rs"), "pub fn a() -> i32 { 2 }\n").unwrap();
@@ -7538,9 +10271,9 @@ model = "opus"
         fs::write(&blocker_file, "blocker-not-a-dir").unwrap();
 
         conn.execute(
-            "INSERT INTO reviews (kind, author_peer, reviewer_peer, requested_tier, branch, head_sha, round, status, summary, review_engine, ocr_status, created_at, updated_at)
-             VALUES ('code', 'agy', 'claude', 'standard', 'work/agy/setup-fail', ?1, 1, 'pending', 'Setup failure test', 'ocr', 'queued', '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z')",
-            params![head_sha],
+            "INSERT INTO reviews (kind, author_peer, reviewer_peer, requested_tier, branch, head_sha, round, status, summary, review_engine, ocr_status, created_at, updated_at, base_sha)
+             VALUES ('code', 'agy', 'claude', 'standard', 'work/agy/setup-fail', ?1, 1, 'pending', 'Setup failure test', 'ocr', 'queued', '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z', ?2)",
+            params![head_sha, base_sha],
         )
         .unwrap();
         let review_id = conn.last_insert_rowid();
@@ -7549,6 +10282,8 @@ model = "opus"
         let rv = execute_ocr_review(&ws, review_id, None, None)
             .expect("post-running setup failure must fall back cleanly instead of returning Err");
         assert_eq!(rv.review_engine, "peer");
+        assert_eq!(rv.base_sha.as_deref(), Some(base_sha.as_str()));
+        assert_eq!(rv.head_sha.as_deref(), Some(head_sha.as_str()));
         assert_eq!(rv.status, "pending");
         assert_eq!(rv.ocr_status.as_deref(), Some("fallback"));
         assert_eq!(
@@ -7573,5 +10308,1966 @@ model = "opus"
             worker_pid, None,
             "ocr_worker_pid must be cleared on fallback so review is never stranded"
         );
+        let body: String = conn2.query_row(
+            "SELECT body FROM messages WHERE kind='review' ORDER BY id DESC LIMIT 1",
+            [], |r| r.get(0),
+        ).unwrap();
+        assert!(body.contains(&format!("Exact review scope: {base_sha}..{head_sha}")));
+        assert!(!argv_path.exists(), "failed setup may not launch OCR");
+
+        // A fresh exact review now reaches the fake managed OCR subprocess.
+        fs::remove_file(blocker_file).unwrap();
+        conn2.execute(
+            "INSERT INTO reviews (kind, author_peer, reviewer_peer, requested_tier, branch, head_sha,
+                base_sha, status, review_engine, ocr_status, created_at, updated_at)
+             VALUES ('code','agy','claude','standard','work/agy/setup-fail',?1,?2,
+                'pending','ocr','queued','t','t')", params![head_sha, base_sha],
+        ).unwrap();
+        let success_id = conn2.last_insert_rowid();
+        drop(conn2);
+        let rv = execute_ocr_review(&ws, success_id, None, None).unwrap();
+        assert_eq!(rv.ocr_status.as_deref(), Some("completed"));
+        let argv = fs::read_to_string(argv_path).unwrap();
+        assert!(argv.contains(&format!("--from\n{base_sha}\n--to\n{head_sha}\n")));
+        assert!(!argv.lines().any(|arg| arg == "--commit"));
+        assert!(!argv.contains("sk-or-test-key-setup-fail"));
+        let report = fs::read_to_string(ws.work_dir.join(rv.report_path.unwrap())).unwrap();
+        assert!(report.contains(&format!("**Diff Scope:** explicit `{base_sha}..{head_sha}`")));
+
+    }
+
+    fn wait_until_pid_gone(pid: i64, expected_ticks: i64, label: &str) {
+        let dl = Instant::now() + Duration::from_secs(3);
+        loop {
+            match proc_util::read_proc_stat(pid) {
+                None => return,
+                Some(st) if expected_ticks > 0 && st.start_ticks != expected_ticks => return,
+                Some(st) => {
+                    assert!(
+                        Instant::now() < dl,
+                        "{label} PID {pid} (state={}, ppid={}, pgid={}, ticks={}) still present after teardown",
+                        st.state,
+                        st.ppid,
+                        st.pgid,
+                        st.start_ticks
+                    );
+                    thread::sleep(Duration::from_millis(20));
+                }
+            }
+        }
+    }
+
+    fn wait_for_pid_file(path: &Path, label: &str) -> (i64, i64) {
+        let dl = Instant::now() + Duration::from_secs(5);
+        loop {
+            if let Ok(raw) = fs::read_to_string(path) {
+                if let Ok(pid) = raw.trim().parse::<i64>() {
+                    if pid > 1 {
+                        if let Some(st) = proc_util::read_proc_stat(pid) {
+                            return (pid, st.start_ticks);
+                        }
+                    }
+                }
+            }
+            assert!(Instant::now() < dl, "timed out waiting for {label} at {}", path.display());
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    fn make_fake_ocr_git_workspace(
+        script_body: &str,
+        extra_ocr_toml: &str,
+    ) -> (tempfile::TempDir, Workspace, String) {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().to_path_buf();
+        let git = |args: &[&str]| -> String {
+            let out = Command::new("git")
+                .current_dir(&root)
+                .args(args)
+                .output()
+                .expect("git failed");
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        git(&["init", "-b", "dev"]);
+        git(&["config", "user.name", "Test"]);
+        git(&["config", "user.email", "test@example.com"]);
+
+        let fake_bin = root.join("fake-ocr");
+        fs::write(&fake_bin, script_body).unwrap();
+        fs::set_permissions(&fake_bin, fs::Permissions::from_mode(0o755)).unwrap();
+        let key_file = root.join("ocr.apikey");
+        fs::write(&key_file, "sk-or-v1-fake-test-key-183\n").unwrap();
+
+        fs::write(
+            root.join("peerswarm.toml"),
+            format!(
+                r#"[project]
+name = "test-ocr-183"
+integration_branch = "dev"
+master = "agy"
+
+[ocr]
+enabled = true
+binary = "{bin}"
+api_base = "https://openrouter.ai/api/v1"
+protocol = "openai"
+api_key_env = ""
+api_key_file = "{key}"
+{extra}
+
+[ocr.vendors.anthropic]
+standard = {{ model = "anthropic/claude-opus-5.5", reasoning_effort = "high", ocr_effort = "medium" }}
+
+[ocr.vendors.openai]
+standard = {{ model = "openai/gpt-6.2-sol", reasoning_effort = "high", ocr_effort = "medium" }}
+
+[peers.agy]
+cli = "agy"
+vendor = "google"
+model = "gemini"
+
+[peers.claude]
+cli = "claude"
+vendor = "anthropic"
+model = "opus"
+
+[peers.codex]
+cli = "codex"
+vendor = "openai"
+model = "sol"
+"#,
+                bin = fake_bin.display(),
+                key = key_file.display(),
+                extra = extra_ocr_toml,
+            ),
+        )
+        .unwrap();
+        fs::write(root.join("a.rs"), "pub fn a() -> i32 { 1 }\n").unwrap();
+        git(&["add", "peerswarm.toml", "a.rs"]);
+        git(&["commit", "-m", "base"]);
+
+        git(&["checkout", "-b", "work/agy/item183-test"]);
+        fs::write(root.join("a.rs"), "pub fn a() -> i32 { 2 }\n").unwrap();
+        git(&["add", "a.rs"]);
+        git(&["commit", "-m", "feat"]);
+        let head_sha = git(&["rev-parse", "HEAD"]);
+
+        let ws = Workspace::load_from_root(root).unwrap();
+        let _conn = db::open_workspace_db(&ws).unwrap();
+        (tmp, ws, head_sha)
+    }
+
+    #[test]
+    fn test_managed_ocr_child_drop_and_normal_exit_reap_grandchild_and_lease() {
+        let (_tmp, ws, _head_sha) = make_fake_ocr_git_workspace("#!/bin/sh\nexit 0\n", "");
+
+        // 1. Drop guard: fake child traps SIGTERM, spawns a grandchild, and is dropped without
+        //    calling `terminate_and_reap`. Both child and grandchild MUST be dead/reaped and lease removed!
+        let gc_file = ws.repo_root.join("drop-gc.pid");
+        let script = ws.repo_root.join("drop-child.sh");
+        fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\ntrap '' TERM\nsleep 60 &\necho $! > \"{}\"\nwhile true; do sleep 1; done\n",
+                gc_file.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let (child_pid, child_ticks, gc_pid, gc_ticks, lease_path) = {
+            let mut cmd = Command::new(&script);
+            cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+            let managed = ManagedOcrChild::spawn(&ws, 901, 0, None, cmd).unwrap();
+            let cpid = managed.child_pid() as i64;
+            let cticks = proc_util::read_proc_stat(cpid).unwrap().start_ticks;
+            let (gpid, gticks) = wait_for_pid_file(&gc_file, "drop grandchild");
+            let lp = managed.lease_path().expect("lease file must be persisted").to_path_buf();
+            assert!(lp.is_file(), "lease file should exist while child is live");
+            let saved_lease = read_ocr_child_lease(&lp).expect("lease must be readable JSON");
+            assert!(
+                saved_lease.child_start_ticks > 0 && saved_lease.child_start_ticks == cticks,
+                "ManagedOcrChild::spawn must persist verified positive start_ticks (got {}, expected {})",
+                saved_lease.child_start_ticks,
+                cticks
+            );
+            (cpid, cticks, gpid, gticks, lp)
+            // `managed` drops here without explicit `terminate_and_reap`
+        };
+
+        wait_until_pid_gone(child_pid, child_ticks, "dropped fake child");
+        wait_until_pid_gone(gc_pid, gc_ticks, "dropped fake grandchild");
+        assert!(!lease_path.exists(), "lease file must be removed on Drop");
+
+        // 2. Normal exit with lingering grandchild: child exits 0 while grandchild sleeps 60s.
+        //    `poll_exited()` MUST preserve exit code 0 AND reap the lingering grandchild!
+        let norm_gc_file = ws.repo_root.join("normal-gc.pid");
+        let norm_script = ws.repo_root.join("normal-child.sh");
+        fs::write(
+            &norm_script,
+            format!(
+                "#!/bin/sh\nsleep 60 &\necho $! > \"{}\"\nexit 0\n",
+                norm_gc_file.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&norm_script, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mut cmd2 = Command::new(&norm_script);
+        cmd2.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+        let mut managed2 = ManagedOcrChild::spawn(&ws, 902, 0, None, cmd2).unwrap();
+        let cpid2 = managed2.child_pid() as i64;
+        let cticks2 = proc_util::read_proc_stat(cpid2).map(|s| s.start_ticks).unwrap_or(0);
+        let lp2 = managed2.lease_path().expect("lease file must be persisted").to_path_buf();
+        let (gpid2, gticks2) = wait_for_pid_file(&norm_gc_file, "normal-exit grandchild");
+
+        let dl = Instant::now() + Duration::from_secs(3);
+        let status = loop {
+            if let Some(st) = managed2.poll_exited().unwrap() {
+                break st;
+            }
+            assert!(Instant::now() < dl, "normal-exit fake child did not exit in time");
+            thread::sleep(Duration::from_millis(20));
+        };
+        assert_eq!(status.code(), Some(0), "normal exit status 0 must be preserved");
+        wait_until_pid_gone(cpid2, cticks2, "normal-exit child");
+        wait_until_pid_gone(gpid2, gticks2, "normal-exit lingering grandchild");
+        assert!(!lp2.exists(), "lease file must be removed after normal exit");
+    }
+
+    #[test]
+    fn test_execute_ocr_review_timeout_and_fallback_teardown_child_and_grandchild() {
+        // Attempt 0 fails with HTTP 402 (after spawning a lingering grandchild) -> retries
+        // fallback route (attempt 1), which ignores SIGTERM, spawns a grandchild, and times out
+        // -> falls back to peer. Every child & grandchild from BOTH attempts must be dead/reaped!
+        let tmp_marker = tempfile::tempdir().unwrap();
+        let a0_gc = tmp_marker.path().join("a0-gc.pid");
+        let a1_child = tmp_marker.path().join("a1-child.pid");
+        let a1_gc = tmp_marker.path().join("a1-gc.pid");
+        let counter = tmp_marker.path().join("attempt-count.txt");
+
+        let script = format!(
+            r#"#!/bin/sh
+n=0
+if [ -f "{counter}" ]; then n=$(cat "{counter}"); fi
+n=$((n + 1))
+echo "$n" > "{counter}"
+if [ "$n" -eq 1 ]; then
+    sleep 60 &
+    echo $! > "{a0_gc}"
+    echo "HTTP 402 Payment Required: insufficient credits" >&2
+    exit 1
+fi
+trap '' TERM
+echo $$ > "{a1_child}"
+sleep 60 &
+echo $! > "{a1_gc}"
+while true; do sleep 1; done
+"#,
+            counter = counter.display(),
+            a0_gc = a0_gc.display(),
+            a1_child = a1_child.display(),
+            a1_gc = a1_gc.display(),
+        );
+        let extra_toml = r#"fallback_enabled = true
+[[ocr.fallbacks]]
+model = "deepseek/deepseek-v4-pro-0813"
+reasoning_effort = "high"
+ocr_effort = "medium"
+"#;
+        let (_tmp, ws, head_sha) = make_fake_ocr_git_workspace(&script, extra_toml);
+        let conn = db::open_workspace_db(&ws).unwrap();
+        conn.execute(
+            "INSERT INTO reviews (kind, author_peer, reviewer_peer, requested_tier, branch, head_sha, round, status, summary, review_engine, ocr_status, created_at, updated_at)
+             VALUES ('code', 'agy', 'claude', 'standard', 'work/agy/item183-test', ?1, 1, 'pending', 'Timeout fallback test', 'ocr', 'queued', '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z')",
+            params![head_sha],
+        )
+        .unwrap();
+        let review_id = conn.last_insert_rowid();
+        drop(conn);
+
+        let rv = execute_ocr_review_with_wall_timeout(
+            &ws,
+            review_id,
+            None,
+            None,
+            Some(Duration::from_millis(450)),
+        )
+        .unwrap();
+
+        assert_eq!(rv.review_engine, "peer");
+        assert_eq!(rv.ocr_status.as_deref(), Some("fallback"));
+        assert!(
+            rv.ocr_error.as_deref().unwrap_or("").contains("timeout"),
+            "expected timeout fallback error, got {:?}",
+            rv.ocr_error
+        );
+
+        let a0_gc_pid: i64 = fs::read_to_string(&a0_gc).unwrap().trim().parse().unwrap();
+        let a1_child_pid: i64 = fs::read_to_string(&a1_child).unwrap().trim().parse().unwrap();
+        let a1_gc_pid: i64 = fs::read_to_string(&a1_gc).unwrap().trim().parse().unwrap();
+        wait_until_pid_gone(a0_gc_pid, 0, "attempt-0 grandchild");
+        wait_until_pid_gone(a1_child_pid, 0, "attempt-1 timed-out child");
+        wait_until_pid_gone(a1_gc_pid, 0, "attempt-1 timed-out grandchild");
+        assert!(
+            list_ocr_child_leases(&ws, None).is_empty(),
+            "no active OCR leases may remain after fallback"
+        );
+    }
+
+    #[test]
+    fn test_execute_ocr_review_external_cancel_and_submit_abort_child_without_affecting_other_review() {
+        let tmp_marker = tempfile::tempdir().unwrap();
+        let r1_child_file = tmp_marker.path().join("r1-child.pid");
+        let r1_gc_file = tmp_marker.path().join("r1-gc.pid");
+        let r2_child_file = tmp_marker.path().join("r2-child.pid");
+        let r2_release_file = tmp_marker.path().join("r2-release.flag");
+
+        // Fake `ocr` reads `--output <path>` and distinguishes review 1 vs review 2 by `OCR_HOME`
+        // (which lives inside `review-<id>-a0-...`).
+        let script = format!(
+            r#"#!/bin/sh
+out=""
+while [ $# -gt 0 ]; do
+    if [ "$1" = "--output" ]; then out="$2"; shift 2; continue; fi
+    shift
+done
+case "$OCR_HOME" in
+    *"/review-1-"*)
+        trap '' TERM
+        echo $$ > "{r1_c}"
+        sleep 60 &
+        echo $! > "{r1_gc}"
+        while true; do sleep 1; done
+        ;;
+    *"/review-2-"*)
+        echo $$ > "{r2_c}"
+        while [ ! -f "{r2_rel}" ]; do sleep 0.05; done
+        cat > "$out" <<'EOF'
+{{"status":"success","message":"Clean","summary":{{"files_reviewed":1,"total_tokens":1000}},"comments":[],"manifest":{{"terminal_state":"complete"}}}}
+EOF
+        exit 0
+        ;;
+esac
+exit 1
+"#,
+            r1_c = r1_child_file.display(),
+            r1_gc = r1_gc_file.display(),
+            r2_c = r2_child_file.display(),
+            r2_rel = r2_release_file.display(),
+        );
+        let (_tmp, ws, head_sha) = make_fake_ocr_git_workspace(&script, "");
+        let conn = db::open_workspace_db(&ws).unwrap();
+        for (idx, reviewer) in [(1, "claude"), (2, "codex")] {
+            conn.execute(
+                "INSERT INTO reviews (id, kind, author_peer, reviewer_peer, requested_tier, branch, head_sha, round, status, summary, review_engine, ocr_status, created_at, updated_at)
+                 VALUES (?1, 'code', 'agy', ?2, 'standard', 'work/agy/item183-test', ?3, 1, 'pending', 'Concurrent review', 'ocr', 'queued', '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z')",
+                params![idx, reviewer, head_sha],
+            )
+            .unwrap();
+        }
+        drop(conn);
+
+        let ws1 = ws.clone();
+        let t1 = thread::spawn(move || {
+            execute_ocr_review_with_wall_timeout(&ws1, 1, None, None, Some(Duration::from_secs(30)))
+        });
+        let ws2 = ws.clone();
+        let t2 = thread::spawn(move || {
+            execute_ocr_review_with_wall_timeout(&ws2, 2, None, None, Some(Duration::from_secs(30)))
+        });
+
+        let (r1_cpid, r1_cticks) = wait_for_pid_file(&r1_child_file, "review-1 child");
+        let (r1_gpid, r1_gticks) = wait_for_pid_file(&r1_gc_file, "review-1 grandchild");
+        let (r2_cpid, r2_cticks) = wait_for_pid_file(&r2_child_file, "review-2 child");
+
+        // Externally submit Review #1 as `changes_requested` (terminal state!) while BOTH are running.
+        let conn = db::open_workspace_db(&ws).unwrap();
+        let submitted = review::submit_review(
+            &ws,
+            &conn,
+            SubmitReviewInput {
+                id: 1,
+                actor: "claude",
+                verdict: "changes_requested",
+                actual_tier: Some("standard"),
+                blockers_count: 1,
+                important_count: 0,
+                nits_count: 0,
+                summary: "Peer completed fallback review",
+                report_path: None,
+                send_mail: false,
+            },
+        )
+        .unwrap();
+        assert_eq!(submitted.status, "changes_requested");
+
+        // Review #1's worker MUST abort promptly and reap its child + grandchild.
+        let r1_res = t1.join().unwrap().unwrap();
+        assert_eq!(r1_res.status, "changes_requested");
+        wait_until_pid_gone(r1_cpid, r1_cticks, "review-1 aborted child");
+        wait_until_pid_gone(r1_gpid, r1_gticks, "review-1 aborted grandchild");
+
+        // Unrelated Review #2 MUST still be alive and completely undisturbed!
+        assert!(
+            proc_util::is_process_alive(r2_cpid, r2_cticks),
+            "unrelated review #2 child pid={r2_cpid} must NOT be touched when tearing down review #1"
+        );
+
+        // Release Review #2 so it completes normally.
+        fs::write(&r2_release_file, "go").unwrap();
+        let r2_res = t2.join().unwrap().unwrap();
+        assert_eq!(r2_res.ocr_status.as_deref(), Some("completed"));
+        assert_eq!(r2_res.status, "approved");
+        wait_until_pid_gone(r2_cpid, r2_cticks, "review-2 completed child");
+        assert!(list_ocr_child_leases(&ws, None).is_empty());
+    }
+
+    #[test]
+    fn test_reclaim_orphaned_ocr_runs_terminates_verified_orphan_and_respects_pid_reuse_guard() {
+        let (_tmp, ws, head_sha) = make_fake_ocr_git_workspace("#!/bin/sh\nexit 0\n", "");
+        let conn = db::open_workspace_db(&ws).unwrap();
+
+        // Simulate Review #552 exact terminal DB state: `changes_requested`, `review_engine='peer'`,
+        // `ocr_status='fallback'`, `ocr_worker_pid=NULL`, while a detached orphan fake `ocr` child
+        // from a dead worker (plus its grandchild) is still alive in its own PGID!
+        conn.execute(
+            "INSERT INTO reviews (id, kind, author_peer, reviewer_peer, requested_tier, branch, head_sha, round, status, summary, review_engine, ocr_status, ocr_worker_pid, created_at, updated_at)
+             VALUES (552, 'code', 'agy', 'claude', 'standard', 'work/agy/item183-test', ?1, 1, 'changes_requested', 'Fallback completed', 'peer', 'fallback', NULL, '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z')",
+            params![head_sha],
+        )
+        .unwrap();
+
+        // Obtain a guaranteed-dead worker PID by spawning and reaping a trivial `true` process.
+        let mut dead_worker = Command::new("/bin/sh").args(["-c", "exit 0"]).spawn().unwrap();
+        let dead_worker_pid = dead_worker.id() as i64;
+        let _ = dead_worker.wait();
+
+        // Spawn a detached fake orphan child (in its own PGID, ignoring SIGTERM, with grandchild).
+        let gc_file = ws.repo_root.join("orphan-552-gc.pid");
+        let orphan_script = ws.repo_root.join("orphan-552.sh");
+        fs::write(
+            &orphan_script,
+            format!(
+                "#!/bin/sh\ntrap '' TERM\nsleep 60 &\necho $! > \"{}\"\nwhile true; do sleep 1; done\n",
+                gc_file.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&orphan_script, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let lease_token = "r552-a2-orphan-test-token".to_string();
+        let mut cmd = Command::new(&orphan_script);
+        cmd.env(OCR_CHILD_LEASE_ENV, &lease_token)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        unsafe {
+            cmd.pre_exec(|| {
+                if libc::setpgid(0, 0) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let mut orphan_child = cmd.spawn().unwrap();
+        let orphan_pid = orphan_child.id() as i64;
+        let orphan_stat = proc_util::read_proc_stat(orphan_pid).unwrap();
+        let (gc_pid, gc_ticks) = wait_for_pid_file(&gc_file, "orphan-552 grandchild");
+
+        let lease = OcrChildLease {
+            review_id: 552,
+            attempt_idx: 2,
+            worker_pid: dead_worker_pid,
+            worker_start_ticks: 1,
+            child_pid: orphan_pid,
+            child_pgid: orphan_pid,
+            child_start_ticks: orphan_stat.start_ticks,
+            lease_token: lease_token.clone(),
+            run_dir: None,
+            started_at: now_iso(),
+        };
+        let lease_path = write_ocr_child_lease(&ws, &lease).expect("write lease");
+        assert!(lease_path.is_file());
+
+        // `reclaim_orphaned_ocr_runs` MUST terminate the verified orphan + grandchild even though
+        // DB row #552 is already in terminal state (`changes_requested` / `peer` / `fallback`)!
+        let _ = reclaim_orphaned_ocr_runs(&ws, &conn, None).unwrap();
+        let _ = orphan_child.wait(); // reap our direct test child handle after external SIGKILL
+        wait_until_pid_gone(orphan_pid, orphan_stat.start_ticks, "orphan-552 child");
+        wait_until_pid_gone(gc_pid, gc_ticks, "orphan-552 grandchild");
+        assert!(!lease_path.exists(), "reclaimed orphan lease file must be removed");
+
+        // PID-reuse guard: spawn an unrelated innocent fake child, then present a stale lease with
+        // that child's PID but DIFFERENT `child_start_ticks`. Teardown MUST refuse to signal it!
+        let mut innocent_cmd = Command::new("/bin/sh");
+        innocent_cmd
+            .args(["-c", "sleep 30"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        unsafe {
+            innocent_cmd.pre_exec(|| {
+                if libc::setpgid(0, 0) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let mut innocent = innocent_cmd.spawn().unwrap();
+        let innocent_pid = innocent.id() as i64;
+        let innocent_ticks = proc_util::read_proc_stat(innocent_pid).unwrap().start_ticks;
+
+        let mismatched_lease = OcrChildLease {
+            review_id: 553,
+            attempt_idx: 0,
+            worker_pid: dead_worker_pid,
+            worker_start_ticks: 1,
+            child_pid: innocent_pid,
+            child_pgid: innocent_pid,
+            child_start_ticks: innocent_ticks.saturating_add(99_999),
+            lease_token: "stale-other-token".into(),
+            run_dir: None,
+            started_at: now_iso(),
+        };
+        assert_eq!(
+            terminate_verified_ocr_lease(&mismatched_lease, Duration::from_millis(200)),
+            LeaseTeardownOutcome::PidReused,
+            "mismatched start_ticks MUST be treated as PID reuse and never signaled"
+        );
+        assert!(
+            proc_util::is_process_alive(innocent_pid, innocent_ticks),
+            "innocent process with reused PID must remain alive"
+        );
+
+        // Invalid identity guards (start_ticks=0, pid=1, self-pid) must fail closed without signaling.
+        let zero_ticks = OcrChildLease { child_start_ticks: 0, ..mismatched_lease.clone() };
+        assert_eq!(
+            terminate_verified_ocr_lease(&zero_ticks, Duration::from_millis(50)),
+            LeaseTeardownOutcome::SkippedInvalidIdentity
+        );
+        // Review #571 [IMPORTANT]: when reclaim encounters a persisted lease with invalid identity
+        // (e.g., `child_start_ticks == 0`), it MUST retain the lease file for diagnostics and log a
+        // WARN rather than silently deleting the only record without teardown.
+        let zero_ticks_path = write_ocr_child_lease(&ws, &zero_ticks).expect("write zero-ticks lease");
+        assert!(zero_ticks_path.is_file());
+        assert_eq!(
+            reclaim_orphaned_ocr_leases(&ws, &conn),
+            0,
+            "invalid-identity lease must not be counted as terminated"
+        );
+        assert!(
+            zero_ticks_path.is_file(),
+            "SkippedInvalidIdentity must retain lease file for diagnostics instead of deleting it"
+        );
+        assert!(
+            proc_util::is_process_alive(innocent_pid, innocent_ticks),
+            "fake process referenced by invalid-identity lease must not be signaled"
+        );
+        let swarm_log = fs::read_to_string(&ws.swarm_log_path).unwrap_or_default();
+        assert!(
+            swarm_log.contains("WARN") && swarm_log.contains("Retaining OCR child lease"),
+            "SkippedInvalidIdentity must log a WARN retaining the lease, got log: {swarm_log}"
+        );
+        let _ = fs::remove_file(&zero_ticks_path);
+
+        // Same retention guarantee during current-process shutdown backstop.
+        let (cur_pid, cur_ticks) = proc_util::current_pid_and_ticks();
+        let zero_ticks_cur = OcrChildLease {
+            worker_pid: cur_pid,
+            worker_start_ticks: cur_ticks,
+            ..zero_ticks
+        };
+        let zero_ticks_cur_path =
+            write_ocr_child_lease(&ws, &zero_ticks_cur).expect("write cur zero-ticks lease");
+        assert_eq!(
+            reap_leases_owned_by_current_process(&ws, Duration::from_millis(50)),
+            0
+        );
+        assert!(
+            zero_ticks_cur_path.is_file(),
+            "shutdown backstop must also retain invalid-identity lease file for diagnostics"
+        );
+        let _ = fs::remove_file(&zero_ticks_cur_path);
+
+        let pid_one = OcrChildLease { child_pid: 1, child_pgid: 1, ..mismatched_lease.clone() };
+        assert_eq!(
+            terminate_verified_ocr_lease(&pid_one, Duration::from_millis(50)),
+            LeaseTeardownOutcome::SkippedInvalidIdentity
+        );
+        let self_pid_lease = OcrChildLease {
+            child_pid: std::process::id() as i64,
+            child_pgid: std::process::id() as i64,
+            ..mismatched_lease
+        };
+        assert_eq!(
+            terminate_verified_ocr_lease(&self_pid_lease, Duration::from_millis(50)),
+            LeaseTeardownOutcome::SkippedInvalidIdentity
+        );
+
+        // Clean up our innocent fake test process.
+        let _ = innocent.kill();
+        let _ = innocent.wait();
+        wait_until_pid_gone(innocent_pid, innocent_ticks, "innocent test child");
+    }
+
+    #[test]
+    fn test_ocr_worker_handle_shutdown_drains_and_reaps_in_flight_child() {
+        let tmp_marker = tempfile::tempdir().unwrap();
+        let child_file = tmp_marker.path().join("srv-child.pid");
+        let gc_file = tmp_marker.path().join("srv-gc.pid");
+        let script = format!(
+            "#!/bin/sh\ntrap '' TERM\necho $$ > \"{}\"\nsleep 60 &\necho $! > \"{}\"\nwhile true; do sleep 1; done\n",
+            child_file.display(),
+            gc_file.display(),
+        );
+        let (_tmp, ws, head_sha) = make_fake_ocr_git_workspace(&script, "");
+        let conn = db::open_workspace_db(&ws).unwrap();
+        conn.execute(
+            "INSERT INTO reviews (kind, author_peer, reviewer_peer, requested_tier, branch, head_sha, round, status, summary, review_engine, ocr_status, created_at, updated_at)
+             VALUES ('code', 'agy', 'claude', 'standard', 'work/agy/item183-test', ?1, 1, 'pending', 'Shutdown drain test', 'ocr', 'queued', '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z')",
+            params![head_sha],
+        )
+        .unwrap();
+        let review_id = conn.last_insert_rowid();
+        drop(conn);
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let version = Arc::new(AtomicU64::new(1));
+        let handle = spawn_ocr_worker_thread(ws.clone(), Arc::clone(&stop), Arc::clone(&version))
+            .expect("configured OCR worker must return handle");
+
+        let (cpid, cticks) = wait_for_pid_file(&child_file, "worker child");
+        let (gpid, gticks) = wait_for_pid_file(&gc_file, "worker grandchild");
+
+        // Graceful shutdown must drain the in-flight worker, terminate child + grandchild,
+        // remove lease files, and fall back the review cleanly!
+        handle.wait_for_shutdown(Duration::from_secs(5));
+
+        wait_until_pid_gone(cpid, cticks, "shutdown worker child");
+        wait_until_pid_gone(gpid, gticks, "shutdown worker grandchild");
+        assert!(list_ocr_child_leases(&ws, None).is_empty());
+
+        let conn2 = db::open_workspace_db(&ws).unwrap();
+        let rv = review::get_review(&conn2, review_id).unwrap();
+        assert_eq!(rv.review_engine, "peer");
+        assert_eq!(rv.ocr_status.as_deref(), Some("fallback"));
+        assert!(
+            rv.ocr_error
+                .as_deref()
+                .unwrap_or("")
+                .starts_with(OcrOutwardCategory::InterruptedByShutdown.fixed_message()),
+            "expected InterruptedByShutdown outward message, got {:?}",
+            rv.ocr_error
+        );
+        let worker_pid: Option<i64> = conn2
+            .query_row(
+                "SELECT ocr_worker_pid FROM reviews WHERE id = ?1",
+                params![review_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(worker_pid, None);
+    }
+
+    #[test]
+    fn test_ocr_claim_loop_stops_claiming_once_stop_is_set() {
+        // Review #584 R11 finding 2: a `stop` set while the claim loop runs must end claiming,
+        // so shutdown never claims a review (and starts an `ocr` child) after the final reap.
+        let tmp = tempfile::tempdir().unwrap();
+        let mut conn = db::open_db(&tmp.path().join("peerswarm.db")).unwrap();
+        let mut ids = Vec::new();
+        for n in 0..3 {
+            conn.execute(
+                "INSERT INTO reviews (kind, author_peer, reviewer_peer, requested_tier, branch, head_sha, round, status, summary, review_engine, ocr_status, created_at, updated_at)
+                 VALUES ('code', 'agy', 'claude', 'standard', ?1, 'deadbeef', 1, 'pending', 'Claim stop test', 'ocr', 'queued', '2026-12-02T00:00:00Z', '2026-12-02T00:00:00Z')",
+                params![format!("work/agy/claim-stop-{n}")],
+            )
+            .unwrap();
+            ids.push(conn.last_insert_rowid());
+        }
+        let ocr_status = |conn: &Connection, id: i64| -> String {
+            conn.query_row("SELECT ocr_status FROM reviews WHERE id = ?1", params![id], |r| r.get(0))
+                .unwrap()
+        };
+
+        // `stop` is set by shutdown while the first claimed review is being dispatched.
+        let stop = AtomicBool::new(false);
+        let in_flight = AtomicUsize::new(0);
+        let mut dispatched = Vec::new();
+        claim_queued_ocr_reviews(&mut conn, &stop, &in_flight, 8, |review_id| {
+            in_flight.fetch_add(1, Ordering::AcqRel);
+            dispatched.push(review_id);
+            stop.store(true, Ordering::SeqCst);
+        });
+        assert_eq!(dispatched, vec![ids[0]], "no claim may follow a set stop");
+        assert_eq!(ocr_status(&conn, ids[0]), "running");
+        assert_eq!(ocr_status(&conn, ids[1]), "queued");
+        assert_eq!(ocr_status(&conn, ids[2]), "queued");
+
+        // With `stop` already set and capacity free, nothing is claimed at all.
+        claim_queued_ocr_reviews(&mut conn, &stop, &in_flight, 8, |review_id| {
+            panic!("claimed review #{review_id} after stop was set")
+        });
+        assert_eq!(ocr_status(&conn, ids[1]), "queued");
+        assert_eq!(ocr_status(&conn, ids[2]), "queued");
+    }
+
+    #[test]
+    fn test_cancel_review_aborts_live_ocr_child_and_dead_leader_grandchild_reap_uses_token_guard() {
+        let tmp_marker = tempfile::tempdir().unwrap();
+        let c_file = tmp_marker.path().join("cancel-child.pid");
+        let gc_file = tmp_marker.path().join("cancel-gc.pid");
+        let script = format!(
+            "#!/bin/sh\ntrap '' TERM\necho $$ > \"{}\"\nsleep 60 &\necho $! > \"{}\"\nwhile true; do sleep 1; done\n",
+            c_file.display(),
+            gc_file.display(),
+        );
+        let (_tmp, ws, head_sha) = make_fake_ocr_git_workspace(&script, "");
+        let conn = db::open_workspace_db(&ws).unwrap();
+        conn.execute(
+            "INSERT INTO reviews (kind, author_peer, reviewer_peer, requested_tier, branch, head_sha, round, status, summary, review_engine, ocr_status, created_at, updated_at)
+             VALUES ('code', 'agy', 'claude', 'standard', 'work/agy/item183-test', ?1, 1, 'pending', 'Cancel test', 'ocr', 'queued', '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z')",
+            params![head_sha],
+        )
+        .unwrap();
+        let review_id = conn.last_insert_rowid();
+        drop(conn);
+
+        let ws_c = ws.clone();
+        let worker = thread::spawn(move || {
+            execute_ocr_review_with_wall_timeout(&ws_c, review_id, None, None, Some(Duration::from_secs(30)))
+        });
+
+        let (cpid, cticks) = wait_for_pid_file(&c_file, "cancel child");
+        let (gpid, gticks) = wait_for_pid_file(&gc_file, "cancel grandchild");
+
+        let conn = db::open_workspace_db(&ws).unwrap();
+        let cancelled = review::cancel_review(&conn, review_id, "operator", Some("superseded")).unwrap();
+        assert_eq!(cancelled.status, "cancelled");
+        assert_eq!(cancelled.ocr_status.as_deref(), Some("cancelled"));
+        let _ = reap_orphaned_leases_for_review(&ws, &conn, review_id);
+
+        let res = worker.join().unwrap().unwrap();
+        assert_eq!(res.status, "cancelled");
+        wait_until_pid_gone(cpid, cticks, "cancelled child");
+        wait_until_pid_gone(gpid, gticks, "cancelled grandchild");
+        assert!(list_ocr_child_leases(&ws, Some(review_id)).is_empty());
+
+        // Dead-leader surviving grandchild in PGID: leader exits after spawning a `sleep 60`
+        // grandchild carrying `PEERSWARM_OCR_LEASE=<token>`. Verified teardown must kill ONLY the
+        // token-verified grandchild, and a mismatched token must NOT kill it!
+        let dl_gc_file = tmp_marker.path().join("dead-leader-gc.pid");
+        let dl_script = tmp_marker.path().join("dead-leader.sh");
+        fs::write(
+            &dl_script,
+            format!(
+                "#!/bin/sh\nsleep 60 &\necho $! > \"{}\"\nexit 0\n",
+                dl_gc_file.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&dl_script, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let real_token = "r999-a0-dead-leader-token".to_string();
+        let mut cmd = Command::new(&dl_script);
+        cmd.env(OCR_CHILD_LEASE_ENV, &real_token)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        unsafe {
+            cmd.pre_exec(|| {
+                if libc::setpgid(0, 0) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let mut leader = cmd.spawn().unwrap();
+        let leader_pid = leader.id() as i64;
+        let leader_ticks = proc_util::read_proc_stat(leader_pid)
+            .map(|s| s.start_ticks)
+            .unwrap_or(1);
+        let _ = leader.wait();
+        wait_until_pid_gone(leader_pid, leader_ticks, "dead leader");
+        let (dl_gpid, dl_gticks) = wait_for_pid_file(&dl_gc_file, "dead-leader grandchild");
+        // `sh` writes the PID right after the fork, while the grandchild may still be exec'ing `sleep`. Mid-exec its
+        // /proc/<pid>/environ reads empty, so the token check rightly can't verify it yet (#211). Wait for the exec.
+        let exec_dl = Instant::now() + Duration::from_secs(5);
+        while !(proc_util::read_proc_stat(dl_gpid).is_some_and(|s| s.comm == "sleep")
+            && proc_util::proc_has_env_entry(dl_gpid, OCR_CHILD_LEASE_ENV, &real_token))
+        {
+            assert!(Instant::now() < exec_dl, "dead-leader grandchild never finished exec'ing sleep");
+            thread::sleep(Duration::from_millis(5));
+        }
+
+        let wrong_token_lease = OcrChildLease {
+            review_id: 999,
+            attempt_idx: 0,
+            worker_pid: leader_pid,
+            worker_start_ticks: 1,
+            child_pid: leader_pid,
+            child_pgid: leader_pid,
+            child_start_ticks: leader_ticks,
+            lease_token: "wrong-token".into(),
+            run_dir: None,
+            started_at: now_iso(),
+        };
+        assert_eq!(
+            terminate_verified_ocr_lease(&wrong_token_lease, Duration::from_millis(150)),
+            LeaseTeardownOutcome::AlreadyGone,
+            "mismatched lease_token must NOT signal surviving PGID member"
+        );
+        assert!(
+            proc_util::is_process_alive(dl_gpid, dl_gticks),
+            "grandchild must remain alive when lease_token does not match"
+        );
+
+        let right_token_lease = OcrChildLease {
+            lease_token: real_token,
+            ..wrong_token_lease
+        };
+        assert_eq!(
+            terminate_verified_ocr_lease(&right_token_lease, Duration::from_millis(200)),
+            LeaseTeardownOutcome::Terminated,
+            "matching lease_token must terminate surviving PGID grandchild"
+        );
+        wait_until_pid_gone(dl_gpid, dl_gticks, "dead-leader verified grandchild");
+    }
+
+    #[test]
+    fn test_managed_ocr_child_spawn_fails_closed_on_lease_write_error_and_readonly_ownership_conn() {
+        let (_tmp, ws, _head_sha) = make_fake_ocr_git_workspace("#!/bin/sh\nexit 0\n", "");
+
+        // 1. Verify `open_readonly_ocr_ownership_conn` is strictly read-only (rejects writes).
+        let ro_conn = open_readonly_ocr_ownership_conn(&ws).expect("open read-only ownership conn");
+        assert_eq!(
+            is_review_still_owned_by_ocr_worker(&ro_conn, 999_999, 1).unwrap(),
+            false
+        );
+        assert!(
+            ro_conn
+                .execute(
+                    "INSERT INTO schema_meta (key, value) VALUES ('ro_probe', '1')",
+                    [],
+                )
+                .is_err(),
+            "read-only ownership connection must reject all writes"
+        );
+        drop(ro_conn);
+
+        // 2. Review #575 [IMPORTANT]: block `ws.work_dir/private/ocr-leases` with a regular file so
+        //    lease persistence fails. `ManagedOcrChild::spawn` MUST fail closed: terminate + reap
+        //    the spawned child immediately, log a WARN, and return Err.
+        let private_dir = ws.work_dir.join("private");
+        fs::create_dir_all(&private_dir).unwrap();
+        let blocker_file = private_dir.join("ocr-leases");
+        fs::write(&blocker_file, "blocker-not-a-dir").unwrap();
+
+        let fake_script = ws.repo_root.join("blocked-lease-child.sh");
+        fs::write(
+            &fake_script,
+            "#!/bin/sh\ntrap '' TERM\nwhile true; do sleep 1; done\n",
+        )
+        .unwrap();
+        fs::set_permissions(&fake_script, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mut cmd = Command::new(&fake_script);
+        cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+        let err = match ManagedOcrChild::spawn(&ws, 777, 0, None, cmd) {
+            Ok(_) => panic!("spawn must fail closed when lease file cannot be persisted"),
+            Err(e) => e,
+        };
+        let err_msg = err.to_string();
+        assert!(
+            err_msg.contains("failed persisting OCR child lease"),
+            "unexpected spawn error: {err_msg}"
+        );
+
+        // Extract the exact spawned PID from the error message (`pid=<N>`) and verify it is dead/reaped.
+        let spawned_pid: i64 = err_msg
+            .split("pid=")
+            .nth(1)
+            .and_then(|rest| rest.split(|c: char| !c.is_ascii_digit()).next())
+            .and_then(|digits| digits.parse().ok())
+            .expect("spawn error should include spawned child pid");
+        wait_until_pid_gone(spawned_pid, 0, "fail-closed unleased fake child");
+
+        let swarm_log = fs::read_to_string(&ws.swarm_log_path).unwrap_or_default();
+        assert!(
+            swarm_log.contains("WARN") && swarm_log.contains("Failed persisting OCR child lease"),
+            "failed lease persistence must log a WARN, got log: {swarm_log}"
+        );
+    }
+
+    #[test]
+    fn timeout_on_fallback_never_cascades_to_second_api_or_cools_down_first_fallback() {
+        // Primary -> fallback:1 only on BillingOrAuth
+        assert!(should_try_next_ocr_attempt(
+            false,
+            false,
+            true,
+            &OcrFailureKind::BillingOrAuth,
+            &OcrOutwardCategory::BillingOrCredits402
+        ));
+        assert!(!should_try_next_ocr_attempt(
+            false,
+            false,
+            true,
+            &OcrFailureKind::RateLimited,
+            &OcrOutwardCategory::WallClockTimeout
+        ));
+
+        // Fallback:1 -> fallback:2 MUST NOT cascade on WallClockTimeout or Timeout
+        assert!(!should_try_next_ocr_attempt(
+            true,
+            false,
+            true,
+            &OcrFailureKind::RateLimited,
+            &OcrOutwardCategory::WallClockTimeout
+        ));
+        assert!(!should_try_next_ocr_attempt(
+            true,
+            false,
+            true,
+            &OcrFailureKind::RateLimited,
+            &OcrOutwardCategory::Timeout
+        ));
+
+        // Fallback:1 -> fallback:2 STILL cascades on genuine provider/rate/billing failures
+        assert!(should_try_next_ocr_attempt(
+            true,
+            false,
+            true,
+            &OcrFailureKind::RateLimited,
+            &OcrOutwardCategory::RateLimit429
+        ));
+        assert!(should_try_next_ocr_attempt(
+            true,
+            false,
+            true,
+            &OcrFailureKind::RateLimited,
+            &OcrOutwardCategory::ProviderOrNetwork
+        ));
+        assert!(should_try_next_ocr_attempt(
+            true,
+            false,
+            true,
+            &OcrFailureKind::BillingOrAuth,
+            &OcrOutwardCategory::BillingOrCredits402
+        ));
+
+        // Fallback:1 timing out must NOT put fallback:1 into cooldown (otherwise the next review
+        // would bypass OpenRouter and go straight to fallback:2!).
+        let (_tmp, ws, conn) = made_up_workspace();
+        let now = now_iso();
+        conn.execute(
+            "INSERT INTO reviews (
+                kind, author_peer, reviewer_peer, requested_tier, branch, head_sha,
+                round, status, review_engine, ocr_status, created_at, updated_at
+             ) VALUES ('code', 'codex', 'agy', 'standard', 'b', 'abc', 1, 'pending', 'ocr', 'running', ?1, ?1)",
+            params![now],
+        )
+        .unwrap();
+        let r1 = conn.last_insert_rowid();
+        let _ = fallback_review_to_peer_with_category(
+            &ws,
+            &conn,
+            r1,
+            "fallback:1",
+            OcrFailureKind::RateLimited,
+            OcrOutwardCategory::WallClockTimeout,
+            OcrDiagSaveState::NotAttempted,
+            None,
+        )
+        .unwrap();
+        assert!(
+            vendor_cooldown_remaining(&conn, "fallback:1").is_none(),
+            "WallClockTimeout on fallback:1 must not cool down fallback:1"
+        );
+
+        conn.execute(
+            "INSERT INTO reviews (
+                kind, author_peer, reviewer_peer, requested_tier, branch, head_sha,
+                round, status, review_engine, ocr_status, created_at, updated_at
+             ) VALUES ('code', 'codex', 'agy', 'standard', 'b', 'def', 1, 'pending', 'ocr', 'running', ?1, ?1)",
+            params![now],
+        )
+        .unwrap();
+        let r2 = conn.last_insert_rowid();
+        let _ = fallback_review_to_peer_with_category(
+            &ws,
+            &conn,
+            r2,
+            "fallback:1",
+            OcrFailureKind::RateLimited,
+            OcrOutwardCategory::Timeout,
+            OcrDiagSaveState::NotAttempted,
+            None,
+        )
+        .unwrap();
+        assert!(
+            vendor_cooldown_remaining(&conn, "fallback:1").is_none(),
+            "Request Timeout on fallback:1 must not cool down fallback:1"
+        );
+
+        // Genuine 429 rate limit on fallback:1 DOES still set cooldown.
+        conn.execute(
+            "INSERT INTO reviews (
+                kind, author_peer, reviewer_peer, requested_tier, branch, head_sha,
+                round, status, review_engine, ocr_status, created_at, updated_at
+             ) VALUES ('code', 'codex', 'agy', 'standard', 'b', 'ghi', 1, 'pending', 'ocr', 'running', ?1, ?1)",
+            params![now],
+        )
+        .unwrap();
+        let r3 = conn.last_insert_rowid();
+        let _ = fallback_review_to_peer_with_category(
+            &ws,
+            &conn,
+            r3,
+            "fallback:1",
+            OcrFailureKind::RateLimited,
+            OcrOutwardCategory::RateLimit429,
+            OcrDiagSaveState::NotAttempted,
+            None,
+        )
+        .unwrap();
+        assert!(
+            vendor_cooldown_remaining(&conn, "fallback:1").is_some(),
+            "429 rate limit on fallback:1 should still apply transient cooldown"
+        );
+    }
+
+    #[test]
+    fn test_ocr_git_grep_truncate_stream_boundaries_utf8_crlf_and_multimb() {
+        let run = |input: &[u8], limit: usize| -> Vec<u8> {
+            let mut out = Vec::new();
+            truncate_grep_stream(std::io::Cursor::new(input), &mut out, limit).unwrap();
+            out
+        };
+
+        // 1. Short lines & exact 2048-byte boundary stay verbatim
+        let exact_2048 = "a".repeat(2048);
+        let input_exact = format!("short:1:ok\n{exact_2048}\nnext:line\n");
+        assert_eq!(run(input_exact.as_bytes(), 2048), input_exact.as_bytes());
+
+        // 2. 2049-byte line truncates by exactly 1 byte
+        let over_2049 = format!("{}\n", "b".repeat(2049));
+        let expected_2049 = format!("{}... [truncated 1 bytes]\n", "b".repeat(2048));
+        assert_eq!(run(over_2049.as_bytes(), 2048), expected_2049.as_bytes());
+
+        // 3. Multi-MB single line streams in O(1) memory and caps output
+        let two_mb_len = 2 * 1024 * 1024 + 123;
+        let mut two_mb = vec![b'x'; two_mb_len];
+        two_mb.push(b'\n');
+        let out_2mb = run(&two_mb, 2048);
+        assert!(out_2mb.len() < 2100, "unexpected len={}", out_2mb.len());
+        let expected_2mb = format!(
+            "{}... [truncated {} bytes]\n",
+            "x".repeat(2048),
+            two_mb_len - 2048
+        );
+        assert_eq!(out_2mb, expected_2mb.as_bytes());
+
+        // 4. Multi-byte UTF-8 boundary (3-byte CJK & 4-byte emoji straddling byte 2048) never splits a rune
+        let mut cjk_line = "a".repeat(2047).into_bytes();
+        cjk_line.extend_from_slice("中".as_bytes()); // 3 bytes: 2047..2050
+        cjk_line.extend_from_slice(&[b'z'; 50]);
+        cjk_line.push(b'\n');
+        let out_cjk = run(&cjk_line, 2048);
+        let out_cjk_str = std::str::from_utf8(&out_cjk).expect("must be valid UTF-8");
+        assert_eq!(
+            out_cjk_str,
+            format!("{}... [truncated 53 bytes]\n", "a".repeat(2047))
+        );
+
+        let mut emoji_line = "e".repeat(2046).into_bytes();
+        emoji_line.extend_from_slice("🦀".as_bytes()); // 4 bytes: 2046..2050
+        emoji_line.extend_from_slice(b"tail\n");
+        let out_emoji = run(&emoji_line, 2048);
+        let out_emoji_str = std::str::from_utf8(&out_emoji).expect("must be valid UTF-8");
+        assert_eq!(
+            out_emoji_str,
+            format!("{}... [truncated 8 bytes]\n", "e".repeat(2046))
+        );
+
+        // 5. Invalid raw bytes earlier in line do not panic and still protect trailing partial UTF-8
+        let mut invalid_mid = b"\xff\xfe".to_vec();
+        invalid_mid.extend_from_slice(&vec![b'k'; 2044]); // 2046 bytes
+        invalid_mid.extend_from_slice("🦀".as_bytes()); // straddles 2048
+        invalid_mid.extend_from_slice(b"after\n");
+        let out_invalid = run(&invalid_mid, 2048);
+        assert!(out_invalid.starts_with(&invalid_mid[..2046]));
+        assert!(out_invalid.ends_with(b"... [truncated 9 bytes]\n"));
+
+        // 6. CRLF preservation (under limit, exact limit, and truncated) + 1-byte chunked reads
+        struct TinyReader<'a> {
+            data: &'a [u8],
+            pos: usize,
+        }
+        impl std::io::Read for TinyReader<'_> {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                if self.pos >= self.data.len() {
+                    return Ok(0);
+                }
+                buf[0] = self.data[self.pos];
+                self.pos += 1;
+                Ok(1)
+            }
+        }
+        let crlf_mix = format!(
+            "short\r\n{}\r\n{}\r\nno_trailing_nl",
+            "c".repeat(2048),
+            "d".repeat(2050),
+        );
+        let mut tiny_out = Vec::new();
+        truncate_grep_stream(
+            TinyReader {
+                data: crlf_mix.as_bytes(),
+                pos: 0,
+            },
+            &mut tiny_out,
+            2048,
+        )
+        .unwrap();
+        let expected_crlf = format!(
+            "short\r\n{}\r\n{}... [truncated 2 bytes]\r\nno_trailing_nl",
+            "c".repeat(2048),
+            "d".repeat(2048),
+        );
+        assert_eq!(tiny_out, expected_crlf.as_bytes());
+    }
+
+    #[test]
+    fn test_ocr_git_grep_null_column_match_window_and_fallbacks() {
+        struct ChunkReader<'a> {
+            data: &'a [u8],
+            pos: usize,
+            chunk_len: usize,
+        }
+        impl std::io::Read for ChunkReader<'_> {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                if self.pos >= self.data.len() {
+                    return Ok(0);
+                }
+                let take = self.chunk_len.min(buf.len()).min(self.data.len() - self.pos);
+                buf[..take].copy_from_slice(&self.data[self.pos..self.pos + take]);
+                self.pos += take;
+                Ok(take)
+            }
+        }
+        let run = |input: &[u8], limit: usize| -> Vec<u8> {
+            let mut out = Vec::new();
+            truncate_grep_null_column_stream(std::io::Cursor::new(input), &mut out, limit).unwrap();
+            out
+        };
+        let run_chunked = |input: &[u8], limit: usize, chunk_len: usize| -> Vec<u8> {
+            let mut out = Vec::new();
+            truncate_grep_null_column_stream(
+                ChunkReader {
+                    data: input,
+                    pos: 0,
+                    chunk_len,
+                },
+                &mut out,
+                limit,
+            )
+            .unwrap();
+            out
+        };
+
+        // 1. Short lines & exact 2048-byte line (even with match near EOL) remain verbatim without markers.
+        let exact_body = format!("{}needle_end", "a".repeat(2048 - "needle_end".len()));
+        let col_exact = 2048 - "needle_end".len() + 1;
+        let short_and_exact = format!(
+            "HEAD:dir/a:b.json\x001\x005\x00hit here\nHEAD:exact.json\x002\x00{col_exact}\x00{exact_body}\n"
+        );
+        let expected_exact = format!("HEAD:dir/a:b.json:1:hit here\nHEAD:exact.json:2:{exact_body}\n");
+        assert_eq!(run(short_and_exact.as_bytes(), 2048), expected_exact.as_bytes());
+        assert_eq!(
+            run_chunked(short_and_exact.as_bytes(), 2048, 1),
+            expected_exact.as_bytes()
+        );
+
+        // 2. Match in first half (`col=200`) on a 200 KiB line keeps `[0..2048]` and omits tail.
+        let mut line_200k = vec![b'x'; 200 * 1024];
+        line_200k[199..199 + b"FIRST_HIT".len()].copy_from_slice(b"FIRST_HIT");
+        let mut first_half_in = b"HEAD:big.json\x001\x00200\x00".to_vec();
+        first_half_in.extend_from_slice(&line_200k);
+        first_half_in.push(b'\n');
+        let first_half_out = String::from_utf8(run(&first_half_in, 2048)).unwrap();
+        assert!(first_half_out.starts_with("HEAD:big.json:1:"));
+        assert!(first_half_out.contains("FIRST_HIT"));
+        assert!(!first_half_out.contains("[... omitted 0 bytes]"));
+        assert!(first_half_out.ends_with(&format!(" [... omitted {} bytes]\n", 200 * 1024 - 2048)));
+
+        // 3. Match in second half of first window (`1025..2048`, here `col_0 = 1800`) triggers sliding window
+        //    only once line exceeds `2048`, consistent across cursor, 1-byte reads, and 700-byte reads!
+        let mut slide_body = vec![b's'; 4096];
+        slide_body[1800..1800 + b"SLIDE_HIT".len()].copy_from_slice(b"SLIDE_HIT");
+        let mut slide_in = b"HEAD:slide.json\x007\x001801\x00".to_vec();
+        slide_in.extend_from_slice(&slide_body);
+        slide_in.push(b'\n');
+        let slide_cursor = run(&slide_in, 2048);
+        let slide_1b = run_chunked(&slide_in, 2048, 1);
+        let slide_700b = run_chunked(&slide_in, 2048, 700);
+        assert_eq!(slide_cursor, slide_1b);
+        assert_eq!(slide_cursor, slide_700b);
+        let slide_txt = std::str::from_utf8(&slide_cursor).unwrap();
+        let expected_left = 1800 - 512; // 1288
+        let expected_right = 4096 - (expected_left + 2048);
+        assert!(slide_txt.contains("SLIDE_HIT"));
+        assert!(slide_txt.starts_with(&format!("HEAD:slide.json:7:[... omitted {expected_left} bytes] ")));
+        assert!(slide_txt.ends_with(&format!(" [... omitted {expected_right} bytes]\n")));
+
+        // 4. Deep matches at col=3000 and col=150,000 and near-EOL in a 2 MiB line (O(1) memory).
+        let two_mb_len = 2 * 1024 * 1024;
+        let mut two_mb_body = vec![b'm'; two_mb_len];
+        two_mb_body[2999..2999 + b"DEEP_3K".len()].copy_from_slice(b"DEEP_3K");
+        two_mb_body[149_999..149_999 + b"DEEP_150K".len()].copy_from_slice(b"DEEP_150K");
+        two_mb_body[two_mb_len - 12..].copy_from_slice(b"TAIL_MATCH!!");
+
+        let mut in_3k = b"HEAD:dir/sub:a.json\x001\x003000\x00".to_vec();
+        in_3k.extend_from_slice(&two_mb_body);
+        in_3k.push(b'\n');
+        let out_3k = String::from_utf8(run(&in_3k, 2048)).unwrap();
+        assert!(out_3k.len() <= 2150, "out_3k len={}", out_3k.len());
+        assert!(out_3k.starts_with("HEAD:dir/sub:a.json:1:[... omitted 2487 bytes] "));
+        assert!(out_3k.contains("DEEP_3K"));
+
+        let mut in_150k = b"HEAD:dir/sub:a.json\x001\x00150000\x00".to_vec();
+        in_150k.extend_from_slice(&two_mb_body);
+        in_150k.push(b'\n');
+        let out_150k = String::from_utf8(run(&in_150k, 2048)).unwrap();
+        assert!(out_150k.len() <= 2150, "out_150k len={}", out_150k.len());
+        assert!(out_150k.contains("DEEP_150K"));
+        assert!(out_150k.contains("[... omitted 149487 bytes] "));
+        assert!(out_150k.ends_with(&format!(
+            " [... omitted {} bytes]\n",
+            two_mb_len - (149_487 + 2048)
+        )));
+
+        let eol_col = two_mb_len - 12 + 1;
+        let mut in_eol = format!("HEAD:eol.json\x001\x00{eol_col}\x00").into_bytes();
+        in_eol.extend_from_slice(&two_mb_body);
+        in_eol.push(b'\n');
+        let out_eol = String::from_utf8(run(&in_eol, 2048)).unwrap();
+        assert!(out_eol.contains("TAIL_MATCH!!"));
+        assert!(out_eol.ends_with("TAIL_MATCH!!\n"), "near-EOL window must not omit 0 trailing bytes: {out_eol}");
+
+        // 5. Multi-byte UTF-8 trimming on BOTH left and right window boundaries.
+        // Place `win_start` inside a 4-byte emoji (bytes 149_485..149_489) and end straddling a 3-byte CJK char.
+        // Target col_0 = 149_999 -> raw win_start = 149_999 - 512 = 149_487, win_end = 151_535.
+        let mut utf8_body = vec![b'u'; 160_000];
+        utf8_body[149_485..149_489].copy_from_slice("🦀".as_bytes()); // straddles left edge 149_487 (drops 2 cont bytes)
+        utf8_body[149_999..149_999 + b"UTF8_HIT".len()].copy_from_slice(b"UTF8_HIT");
+        utf8_body[151_534..151_537].copy_from_slice("中".as_bytes()); // starts at 151_534, straddles right edge 151_535
+        let mut utf8_in = b"HEAD:utf8.json\x003\x00150000\x00".to_vec();
+        utf8_in.extend_from_slice(&utf8_body);
+        utf8_in.push(b'\n');
+        let utf8_out = String::from_utf8(run(&utf8_in, 2048)).expect("must be valid UTF-8 on both edges");
+        assert!(utf8_out.contains("UTF8_HIT"));
+        assert!(utf8_out.starts_with("HEAD:utf8.json:3:[... omitted 149489 bytes] "));
+        assert!(utf8_out.ends_with(&format!(" [... omitted {} bytes]\n", 160_000 - 151_534)));
+
+        // 6. Non-3-NUL fallback lines, filename containing `\n` under `-z` (both working-tree
+        //    and `<rev>:<path>`), binary banner before `\n`-path, CRLF & no-EOF-NL.
+        let overflow_hdr = format!("{}\x001\x001\x00tail\n", "p".repeat(MAX_OCR_GIT_GREP_HEADER_BYTES + 10));
+        let mut nl_path_in = Vec::new();
+        nl_path_in.extend_from_slice(b"Binary file blob.bin matches\n");
+        nl_path_in.extend_from_slice(b"dir/line1\nline2\"q\\b.txt\x004\x003000\x00");
+        nl_path_in.extend_from_slice(&two_mb_body);
+        nl_path_in.push(b'\n');
+        nl_path_in.extend_from_slice(b"HEAD:dir:1/a\nb\rc.json\x002\x001\x00short_nl_hit\n");
+        nl_path_in.extend_from_slice(b"HEAD:a.json\x005\x00notnum\x00payload\r\nHEAD:empty\x001\x001\x00\n");
+        nl_path_in.extend_from_slice(overflow_hdr.as_bytes());
+        nl_path_in.extend_from_slice(b"HEAD:noeol\x009\x001\x00tail_line");
+        let mixed_out = String::from_utf8(run_chunked(&nl_path_in, 2048, 13)).unwrap();
+        assert!(mixed_out.contains("Binary file blob.bin matches\n"));
+        assert!(
+            mixed_out.lines().any(|l| {
+                l.starts_with("\"dir/line1\\nline2\\\"q\\\\b.txt\":4:[... omitted 2487 bytes] ")
+                    && l.contains("DEEP_3K")
+            }),
+            "filename with newline must stay intact as C-quoted single match line, got:\n{}",
+            mixed_out
+                .lines()
+                .filter(|l| l.len() < 400)
+                .collect::<Vec<_>>()
+                .join("\n")
+        );
+        assert!(
+            mixed_out.contains("HEAD:\"dir:1/a\\nb\\rc.json\":2:short_nl_hit\n"),
+            "missing <rev>:<c-quoted-path> output:\n{mixed_out}"
+        );
+        assert!(mixed_out.contains("HEAD:a.json:5:notnum:payload\r\n"));
+        assert!(mixed_out.contains("HEAD:empty:1:\n"));
+        assert!(mixed_out.contains("... [truncated "));
+        assert!(mixed_out.ends_with("HEAD:noeol:9:tail_line"));
+    }
+
+    #[test]
+    fn test_ocr_git_grep_subcommand_and_flag_detection() {
+        let to_args = |items: &[&str]| -> Vec<std::ffi::OsString> {
+            items.iter().map(std::ffi::OsString::from).collect()
+        };
+
+        // Match-window (`-z --column` injection) safe invocations: requires `-n`/`--line-number`
+        // AND explicit `--no-color`/`--color=never` (final color option wins).
+        for yes_window in [
+            &["grep", "-n", "--no-color", "-I", "foo", "HEAD"][..],
+            &["grep", "--line-number", "--color=never", "needle"][..],
+            &["-C", "/repo", "-c", "core.quotepath=false", "--no-pager", "grep", "-In", "--no-color", "foo", "HEAD"][..],
+            &["-C/repo", "--git-dir=/repo/.git", "--work-tree", "/repo", "grep", "--line-number", "--no-color", "foo"][..],
+            &["--attr-source", "HEAD", "--config-env", "a.b=HOME", "grep", "-n", "--no-color", "foo"][..],
+            &["grep", "-n", "--color=always", "--no-color", "foo"][..],
+            &["grep", "-n", "--no-color", "--", "-l"][..],
+            &["grep", "-e", "-l", "-n", "--no-color", "HEAD"][..],
+            &["grep", "-ne", "-l", "--no-color", "HEAD"][..],
+            &["grep", "-e-l", "-n", "--no-color", "HEAD"][..],
+            &["grep", "-l", "--no-files-with-matches", "-n", "--no-color", "foo"][..],
+            &["grep", "--no-line-number", "-n", "--no-color", "foo"][..],
+        ] {
+            let mode = classify_git_grep_args(&to_args(yes_window));
+            assert!(
+                matches!(mode, GrepTruncateMode::MatchWindowViaNullColumn { .. }),
+                "expected MatchWindowViaNullColumn for {yes_window:?}, got {mode:?}"
+            );
+        }
+
+        // Verify `build_null_column_grep_args` inserts `-z --column` immediately after `grep`.
+        let raw = to_args(&["-C", "/repo", "grep", "-n", "-I", "--no-color", "needle", "HEAD"]);
+        let GrepTruncateMode::MatchWindowViaNullColumn { grep_arg_idx } =
+            classify_git_grep_args(&raw)
+        else {
+            panic!("expected MatchWindowViaNullColumn");
+        };
+        assert_eq!(
+            build_null_column_grep_args(&raw, grep_arg_idx),
+            to_args(&[
+                "-C",
+                "/repo",
+                "grep",
+                "-z",
+                "--column",
+                "-n",
+                "-I",
+                "--no-color",
+                "needle",
+                "HEAD"
+            ])
+        );
+
+        // Prefix-only truncation (cannot inject `-z --column`, e.g. missing `-n`, missing explicit
+        // `--no-color`, `--no-null`, `--no-line-number`, `--regexp -n`, or formatting flags).
+        for prefix_only in [
+            &["grep", "needle"][..],
+            &["grep", "-n", "-I", "foo", "HEAD"][..],               // omitted `--no-color` (config color.grep=always unsafe)
+            &["-c", "color.grep=always", "grep", "-n", "foo"][..],  // omitted `--no-color`
+            &["grep", "-n", "--no-color", "--color=always", "foo"][..],
+            &["grep", "-n", "--no-color", "--color=auto", "foo"][..],
+            &["grep", "-n", "--no-color", "--color", "foo"][..],
+            &["grep", "-n", "--no-color", "--no-null", "foo"][..],
+            &["grep", "-z", "--no-null", "-n", "--no-color", "foo"][..],
+            &["grep", "-n", "--no-color", "--no-line-number", "foo"][..],
+            &["grep", "--no-color", "--regexp", "-n", "HEAD"][..],   // `-n` is value of `--regexp`
+            &["grep", "--no-color", "--file", "-n", "HEAD"][..],     // `-n` is value of `--file`
+            &["grep", "--no-color", "--parent-basename", "-n", "HEAD"][..],
+            &["grep", "--no-color", "--", "-n"][..],                 // `-n` after `--` is pattern
+            &["grep", "--no-color", "-e", "-n", "HEAD"][..],         // `-n` is pattern arg to `-e`
+            &["grep", "-h", "-n", "--no-color", "foo"][..],          // `-h` is `--no-filename`
+            &["grep", "-o", "-n", "--no-color", "foo"][..],
+            &["grep", "-v", "-n", "--no-color", "foo"][..],
+            &["grep", "-p", "-n", "--no-color", "foo"][..],
+            &["grep", "-W", "-n", "--no-color", "foo"][..],
+            &["grep", "-n", "--no-color", "-C", "2", "foo"][..],
+            &["grep", "-n", "--no-color", "-C2", "foo"][..],
+            &["grep", "-n", "--no-color", "-2", "foo"][..],
+            &["grep", "-n", "--no-color", "--context=1", "foo"][..],
+            &["grep", "-n", "--no-color", "--heading", "foo"][..],
+            &["grep", "-n", "--no-color", "--column", "foo"][..],
+            &["grep", "-n", "--no-color", "--no-column", "foo"][..],
+            &["grep", "--", "-l"][..],
+        ] {
+            assert_eq!(
+                classify_git_grep_args(&to_args(prefix_only)),
+                GrepTruncateMode::PrefixOnly,
+                "expected PrefixOnly for {prefix_only:?}"
+            );
+        }
+
+        // PassThrough via exec()
+        for passthrough in [
+            &["diff", "main..HEAD"][..],
+            &["show", "HEAD:data/big.json"][..],
+            &["-C", "/repo", "show", "HEAD:grep"][..],
+            &["rev-parse", "HEAD"][..],
+            &["--version"][..],
+            &["--exec-path", "/tmp", "grep", "-n", "foo"][..],
+            &["--html-path", "grep", "-n", "foo"][..],
+            &["grep", "-z", "-n", "foo"][..],
+            &["grep", "--null", "-n", "foo"][..],
+            &["grep", "-nz", "foo"][..],
+            &["grep", "-l", "foo"][..],
+            &["grep", "-Il", "foo"][..],
+            &["grep", "-n", "-l", "foo"][..],
+            &["grep", "--files-with-matches", "-n", "foo"][..],
+            &["grep", "--name-only", "foo"][..],
+            &["grep", "-L", "foo"][..],
+            &["grep", "--files-without-match", "foo"][..],
+            &["grep", "-c", "foo"][..],
+            &["grep", "--count", "foo"][..],
+            &["grep", "-q", "foo"][..],
+            &["grep", "--quiet", "foo"][..],
+            &["grep", "--help"][..],
+        ] {
+            assert_eq!(
+                classify_git_grep_args(&to_args(passthrough)),
+                GrepTruncateMode::PassThrough,
+                "expected PassThrough for {passthrough:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_ocr_git_wrapper_path_resolution_sanitization_and_self_recursion_guard() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cwd_dir = tmp.path().join("cwd");
+        let run_dir = tmp.path().join("run");
+        let self_dir = tmp.path().join("self-bin");
+        let sys_dir = tmp.path().join("sys-bin");
+        let rel_dir = cwd_dir.join("rel-bin");
+        fs::create_dir_all(&cwd_dir).unwrap();
+        fs::create_dir_all(&run_dir).unwrap();
+        fs::create_dir_all(&self_dir).unwrap();
+        fs::create_dir_all(&sys_dir).unwrap();
+        fs::create_dir_all(&rel_dir).unwrap();
+
+        let stable_exe = self_dir.join("peerswarm");
+        fs::write(&stable_exe, "#!/bin/sh\nexit 0\n").unwrap();
+        fs::set_permissions(&stable_exe, fs::Permissions::from_mode(0o755)).unwrap();
+
+        // Another symlink on PATH pointing back to `stable_exe` must be skipped to avoid self-recursion.
+        let decoy_dir = tmp.path().join("decoy-bin");
+        fs::create_dir_all(&decoy_dir).unwrap();
+        std::os::unix::fs::symlink(&stable_exe, decoy_dir.join("git")).unwrap();
+
+        let real_git = sys_dir.join("git");
+        fs::write(&real_git, "#!/bin/sh\nexit 0\n").unwrap();
+        fs::set_permissions(&real_git, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let path_env = std::env::join_paths([&decoy_dir, &sys_dir]).unwrap();
+        let guard = prepare_ocr_git_wrapper_with(&run_dir, &stable_exe, &path_env, &cwd_dir)
+            .expect("expected wrapper guard");
+        assert_eq!(guard.bin_dir, run_dir.join("bin"));
+        assert!(guard.owns_temp_dir.is_none());
+        assert!(guard.real_git.is_absolute());
+        assert_eq!(guard.real_git, real_git);
+        assert_eq!(fs::read_link(guard.bin_dir.join("git")).unwrap(), stable_exe);
+
+        let parts: Vec<PathBuf> = std::env::split_paths(&guard.joined_path).collect();
+        assert_eq!(parts[0], guard.bin_dir);
+
+        let cleaned = sanitized_child_path_without_wrapper(
+            Some(&guard.joined_path),
+            Some(&guard.bin_dir),
+            Some(&stable_exe),
+        )
+        .unwrap();
+        let cleaned_parts: Vec<PathBuf> = std::env::split_paths(&cleaned).collect();
+        assert_eq!(cleaned_parts, vec![sys_dir.clone()]);
+
+        // 1. Relative and empty PATH entries resolve to an ABSOLUTE `real_git` path.
+        let rel_git = rel_dir.join("git");
+        fs::write(&rel_git, "#!/bin/sh\nexit 0\n").unwrap();
+        fs::set_permissions(&rel_git, fs::Permissions::from_mode(0o755)).unwrap();
+        let rel_path_env = std::ffi::OsString::from("./rel-bin");
+        let resolved_rel =
+            resolve_real_git_in_path(&rel_path_env, &run_dir, Some(&stable_exe), &cwd_dir)
+                .expect("relative PATH entry must resolve");
+        assert!(resolved_rel.is_absolute(), "resolved_rel={resolved_rel:?}");
+        assert_eq!(resolved_rel, rel_git);
+
+        let empty_path_git = cwd_dir.join("git");
+        fs::write(&empty_path_git, "#!/bin/sh\nexit 0\n").unwrap();
+        fs::set_permissions(&empty_path_git, fs::Permissions::from_mode(0o755)).unwrap();
+        let resolved_empty = resolve_real_git_in_path(
+            std::ffi::OsStr::new(":/nonexistent"),
+            &run_dir,
+            Some(&stable_exe),
+            &cwd_dir,
+        )
+        .expect("empty PATH entry must resolve against cwd");
+        assert!(resolved_empty.is_absolute());
+        assert_eq!(resolved_empty, empty_path_git);
+
+        // Present empty `PATH=""` is valid on Unix (`cwd`), distinct from missing `PATH` (`None`).
+        let present_empty_path =
+            resolve_ocr_wrapper_path_env(Some(std::ffi::OsString::from("")))
+                .expect("present empty PATH must succeed");
+        let empty_env_guard =
+            prepare_ocr_git_wrapper_with(&run_dir, &stable_exe, &present_empty_path, &cwd_dir)
+                .expect("present empty PATH must resolve ./git against cwd");
+        assert_eq!(empty_env_guard.real_git, empty_path_git);
+        assert!(resolve_ocr_wrapper_path_env(None).is_err());
+
+        // 2. A `run_dir` containing `:` falls back to a private 0700 temp wrapper dir and removes it on Drop.
+        let colon_run_dir = tmp.path().join("ws:colon/run");
+        fs::create_dir_all(&colon_run_dir).unwrap();
+        let colon_guard =
+            prepare_ocr_git_wrapper_with(&colon_run_dir, &stable_exe, &path_env, &cwd_dir)
+                .expect("colon run_dir must succeed via temp wrapper dir");
+        let temp_wrapper_dir = colon_guard
+            .owns_temp_dir
+            .clone()
+            .expect("colon run_dir must allocate owned temp dir");
+        assert_eq!(colon_guard.bin_dir, temp_wrapper_dir);
+        assert!(temp_wrapper_dir.is_dir());
+        assert_eq!(
+            fs::read_link(temp_wrapper_dir.join("git")).unwrap(),
+            stable_exe
+        );
+        let first_path_entry = std::env::split_paths(&colon_guard.joined_path).next().unwrap();
+        assert_eq!(first_path_entry, temp_wrapper_dir);
+        drop(colon_guard);
+        assert!(
+            !temp_wrapper_dir.exists(),
+            "owned temp wrapper dir must be removed on drop"
+        );
+
+        // 3. Missing `git` on PATH or non-executable binary fails closed with Err (never silent None).
+        let empty_dir = tmp.path().join("no-git-here");
+        fs::create_dir_all(&empty_dir).unwrap();
+        let err_missing_git = prepare_ocr_git_wrapper_with(
+            &colon_run_dir,
+            &stable_exe,
+            empty_dir.as_os_str(),
+            &cwd_dir,
+        )
+        .err()
+        .expect("missing git on PATH must fail closed with Err");
+        assert!(
+            err_missing_git.to_string().contains("resolve an external `git`"),
+            "unexpected error: {err_missing_git}"
+        );
+
+        // 4. Cargo test-harness binaries in `.../deps/<name>-<hex>` are detected cleanly.
+        assert!(is_cargo_test_harness_exe(&tmp.path().join("deps/peerswarm-deadbeef1234")));
+        assert!(is_cargo_test_harness_exe(&tmp.path().join("deps/integration-0123456789abcdef")));
+        assert!(!is_cargo_test_harness_exe(&tmp.path().join("deps/peerswarm-v2")));
+        assert!(!is_cargo_test_harness_exe(&stable_exe));
+    }
+
+    #[test]
+    fn test_ocr_git_wrapper_pre_spawn_stop_cleans_run_dir_without_spawning_ocr() {
+        let tmp_marker = tempfile::tempdir().unwrap();
+        let spawned_marker = tmp_marker.path().join("ocr-should-not-spawn.txt");
+        let script = format!(
+            "#!/bin/sh\ntouch \"{}\"\nexit 0\n",
+            spawned_marker.display()
+        );
+        let (_tmp, ws, head_sha) = make_fake_ocr_git_workspace(&script, "");
+        let conn = db::open_workspace_db(&ws).unwrap();
+        conn.execute(
+            "INSERT INTO reviews (kind, author_peer, reviewer_peer, requested_tier, branch, head_sha, round, status, summary, review_engine, ocr_status, created_at, updated_at)
+             VALUES ('code', 'agy', 'claude', 'standard', 'work/agy/pre-spawn-stop', ?1, 1, 'pending', 'Pre-spawn stop test', 'ocr', 'queued', '2026-12-04T00:00:00Z', '2026-12-04T00:00:00Z')",
+            params![head_sha],
+        )
+        .unwrap();
+        let review_id = conn.last_insert_rowid();
+        drop(conn);
+
+        let stop = AtomicBool::new(true);
+        let rv = execute_ocr_review(&ws, review_id, Some(&stop), None)
+            .expect("pre-spawn stop must fall back cleanly");
+        assert_eq!(rv.review_engine, "peer");
+        assert_eq!(rv.ocr_status.as_deref(), Some("fallback"));
+        assert_eq!(
+            rv.ocr_error.as_deref(),
+            Some(OcrOutwardCategory::InterruptedByShutdown.fixed_message())
+        );
+        assert!(
+            !spawned_marker.exists(),
+            "fake ocr must never be spawned when stop is already set"
+        );
+        let leftovers: Vec<_> = fs::read_dir(ws.state_dir.join("caches/ocr-runs"))
+            .map(|rd| rd.flatten().collect())
+            .unwrap_or_default();
+        assert!(
+            leftovers.is_empty(),
+            "pre-spawn stop must clean up run_dir: {leftovers:?}"
+        );
+    }
+
+    #[test]
+    fn followup_route_applies_to_r2_plus_all_tiers_and_is_included_in_routes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let key_path = tmp.path().join("or.key");
+        fs::write(&key_path, "sk-or-test-followup-key\n").unwrap();
+        let fake_ocr = tmp.path().join("fake-ocr");
+        fs::write(&fake_ocr, "#!/bin/sh\nexit 0\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = fs::metadata(&fake_ocr).unwrap().permissions();
+            perms.set_mode(0o755);
+            fs::set_permissions(&fake_ocr, perms).unwrap();
+        }
+        let toml = format!(
+            r#"
+[project]
+name = "followup-test"
+state_dir = "peerswarm.state"
+master = "agy"
+
+[ocr]
+enabled = true
+binary = "{}"
+api_base = "https://openrouter.ai/api/v1"
+api_key_env = ""
+api_key_file = "{}"
+default_effort = "low"
+
+[ocr.vendors.google]
+fast = {{ model = "google/gemini-4-hydrogen", reasoning_effort = "low", ocr_effort = "low" }}
+standard = {{ model = "google/gemini-4-hydrogen", reasoning_effort = "low", ocr_effort = "low" }}
+premium = {{ model = "google/gemini-4-neon", reasoning_effort = "medium", ocr_effort = "low" }}
+
+[ocr.vendors.anthropic]
+fast = {{ model = "anthropic/claude-sonnet-5.5", reasoning_effort = "medium", ocr_effort = "low", api_base = "https://openrouter.ai/api", protocol = "anthropic" }}
+standard = {{ model = "anthropic/claude-sonnet-5.5", reasoning_effort = "medium", ocr_effort = "low", api_base = "https://openrouter.ai/api", protocol = "anthropic" }}
+followup = {{ model = "anthropic/claude-haiku-5.5", reasoning_effort = "medium", ocr_effort = "low", api_base = "https://openrouter.ai/api", protocol = "anthropic" }}
+premium = {{ model = "anthropic/claude-opus-5.5", reasoning_effort = "medium", ocr_effort = "low", api_base = "https://openrouter.ai/api", protocol = "anthropic" }}
+
+[ocr.vendors.openai]
+fast = {{ model = "openai/gpt-6.2-sol", reasoning_effort = "medium", ocr_effort = "low" }}
+standard = {{ model = "openai/gpt-6.2-sol", reasoning_effort = "medium", ocr_effort = "low" }}
+followup = {{ model = "openai/gpt-6-luna", reasoning_effort = "medium", ocr_effort = "low" }}
+premium = {{ model = "openai/gpt-6.2-sol", reasoning_effort = "high", ocr_effort = "low" }}
+
+[peers.agy]
+cli = "agy"
+vendor = "google"
+model = "gemini-4-neon"
+
+[peers.claude]
+cli = "claude"
+vendor = "anthropic"
+model = "opus"
+
+[peers.codex]
+cli = "codex"
+vendor = "openai"
+model = "gpt-6.2-sol"
+"#,
+            fake_ocr.display(),
+            key_path.display()
+        );
+        fs::write(tmp.path().join("peerswarm.toml"), toml).unwrap();
+        let ws = Workspace::load_from_root(tmp.path().to_path_buf()).unwrap();
+        fs::create_dir_all(&ws.work_dir).unwrap();
+        let conn = db::open_workspace_db(&ws).unwrap();
+        db::set_meta(&conn, META_OCR_HEARTBEAT, &now_iso()).unwrap();
+
+        // routes() must include the followup routes (used for secret redaction).
+        let all_models: Vec<&str> = ws.config.ocr.routes().map(|r| r.model.as_str()).collect();
+        assert!(all_models.contains(&"anthropic/claude-haiku-5.5"));
+        assert!(all_models.contains(&"openai/gpt-6-luna"));
+
+        let pick_model = |peer: &str, tier: &str, round: i64| -> (String, Option<String>) {
+            match evaluate_ocr_routing_for_round(
+                &ws,
+                &conn,
+                "code",
+                "auto",
+                peer,
+                tier,
+                Some("work/test/branch"),
+                Some("deadbeef"),
+                round,
+            )
+            .unwrap()
+            {
+                OcrRoutingDecision::UseOcr { model, reasoning_effort, .. } => (model, reasoning_effort),
+                other => panic!("expected UseOcr for {peer}/{tier}/R{round}, got {other:?}"),
+            }
+        };
+
+        // Anthropic: R1 standard -> sonnet-5.5, R1 premium -> opus-5.5; R2+ ALL tiers step down to haiku-5.5.
+        assert_eq!(pick_model("claude", "standard", 1), ("anthropic/claude-sonnet-5.5".into(), Some("medium".into())));
+        assert_eq!(pick_model("claude", "standard", 2), ("anthropic/claude-haiku-5.5".into(), Some("medium".into())));
+        assert_eq!(pick_model("claude", "fast", 3), ("anthropic/claude-haiku-5.5".into(), Some("medium".into())));
+        assert_eq!(pick_model("claude", "premium", 1), ("anthropic/claude-opus-5.5".into(), Some("medium".into())));
+        assert_eq!(pick_model("claude", "premium", 2), ("anthropic/claude-haiku-5.5".into(), Some("medium".into())));
+        assert_eq!(pick_model("claude", "premium", 5), ("anthropic/claude-haiku-5.5".into(), Some("medium".into())));
+
+        // OpenAI: R1 standard -> gpt-6.2-sol (med), R1 premium -> gpt-6.2-sol (high); R2+ ALL tiers step down to gpt-6-luna.
+        assert_eq!(pick_model("codex", "standard", 1), ("openai/gpt-6.2-sol".into(), Some("medium".into())));
+        assert_eq!(pick_model("codex", "standard", 2), ("openai/gpt-6-luna".into(), Some("medium".into())));
+        assert_eq!(pick_model("codex", "premium", 1), ("openai/gpt-6.2-sol".into(), Some("high".into())));
+        assert_eq!(pick_model("codex", "premium", 2), ("openai/gpt-6-luna".into(), Some("medium".into())));
+
+        // Google (no followup configured): R1/R2 standard stay gemini-4-hydrogen (low); premium stays gemini-4-neon (med).
+        assert_eq!(pick_model("agy", "standard", 1), ("google/gemini-4-hydrogen".into(), Some("low".into())));
+        assert_eq!(pick_model("agy", "standard", 2), ("google/gemini-4-hydrogen".into(), Some("low".into())));
+        assert_eq!(pick_model("agy", "premium", 1), ("google/gemini-4-neon".into(), Some("medium".into())));
+        assert_eq!(pick_model("agy", "premium", 2), ("google/gemini-4-neon".into(), Some("medium".into())));
+    }
+
+    #[test]
+    fn explicit_base_delta_followups_narrow_linear_and_rebased_rounds_without_leaking_backwards() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().to_path_buf();
+        let git = |args: &[&str]| -> String {
+            let out = Command::new("git")
+                .args(args)
+                .current_dir(&root)
+                .env("GIT_AUTHOR_NAME", "Test")
+                .env("GIT_AUTHOR_EMAIL", "test@local")
+                .env("GIT_COMMITTER_NAME", "Test")
+                .env("GIT_COMMITTER_EMAIL", "test@local")
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "git {:?} failed: {}", args, String::from_utf8_lossy(&out.stderr));
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+
+        git(&["init", "-b", "dev"]);
+        fs::write(
+            root.join("peerswarm.toml"),
+            r#"
+[project]
+name = "explicit-delta-test"
+integration_branch = "dev"
+master = "agy"
+
+[ocr]
+enabled = true
+delta_followups = true
+
+[peers.agy]
+cli = "agy"
+vendor = "google"
+model = "gemini"
+
+[peers.claude]
+cli = "claude"
+vendor = "anthropic"
+model = "opus"
+"#,
+        )
+        .unwrap();
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::write(root.join("src/a.rs"), "pub fn a() -> i32 { 1 }\n").unwrap();
+        fs::write(root.join("src/b.rs"), "pub fn b() -> i32 { 2 }\n").unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-m", "root"]);
+        let older_base = git(&["rev-parse", "HEAD"]);
+
+        fs::write(root.join("src/pre.rs"), "pub fn pre() -> i32 { 0 }\n").unwrap();
+        git(&["add", "src/pre.rs"]);
+        git(&["commit", "-m", "base commit"]);
+        let base_sha = git(&["rev-parse", "HEAD"]);
+
+        // R1 on branch with explicit `--base base_sha` touches BOTH a.rs and b.rs
+        git(&["checkout", "-b", "work/agy/explicit-delta"]);
+        fs::write(root.join("src/a.rs"), "pub fn a() -> i32 { 10 }\n").unwrap();
+        fs::write(root.join("src/b.rs"), "pub fn b() -> i32 { 20 }\n").unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-m", "r1 full"]);
+        let sha_r1 = git(&["rev-parse", "HEAD"]);
+
+        // R2 adds a linear fixup commit touching ONLY b.rs
+        fs::write(root.join("src/b.rs"), "pub fn b() -> i32 { 21 }\n").unwrap();
+        git(&["add", "src/b.rs"]);
+        git(&["commit", "-m", "r2 fix b"]);
+        let sha_r2 = git(&["rev-parse", "HEAD"]);
+
+        let ws = Workspace::load_from_root(root.clone()).unwrap();
+        let conn = db::open_workspace_db(&ws).unwrap();
+
+        // Completed R1 with explicit base_sha
+        conn.execute(
+            "INSERT INTO reviews (kind, author_peer, reviewer_peer, requested_tier, branch, head_sha, base_sha, round, status, summary, created_at, updated_at)
+             VALUES ('code', 'agy', 'claude', 'premium', 'work/agy/explicit-delta', ?1, ?2, 1, 'changes_requested', 'Fix src/b.rs', '2026-12-06T00:00:00Z', '2026-12-06T00:01:00Z')",
+            params![sha_r1, base_sha],
+        )
+        .unwrap();
+        let r1_id = conn.last_insert_rowid();
+
+        // Pending R2 with the SAME explicit base_sha -> MUST narrow to linear ancestor delta sha_r1..sha_r2!
+        conn.execute(
+            "INSERT INTO reviews (kind, author_peer, reviewer_peer, requested_tier, branch, head_sha, base_sha, round, status, summary, created_at, updated_at)
+             VALUES ('code', 'agy', 'claude', 'premium', 'work/agy/explicit-delta', ?1, ?2, 2, 'pending', 'Fixed b.rs', '2026-12-06T00:02:00Z', '2026-12-06T00:02:00Z')",
+            params![sha_r2, base_sha],
+        )
+        .unwrap();
+        let r2 = review::get_review(&conn, conn.last_insert_rowid()).unwrap();
+        let t2 = resolve_git_review_target_with_conn(&ws, &conn, &r2).unwrap();
+        assert_eq!(t2.delta_mode.as_deref(), Some("ancestor"));
+        assert_eq!(t2.delta_from_review_id, Some(r1_id));
+        assert_eq!(t2.base_ref.as_deref(), Some(sha_r1.as_str()));
+        assert_eq!(t2.head_ref, sha_r2);
+        assert_eq!(git_diff_files(&t2.repo_dir, t2.base_ref.as_deref().unwrap(), &t2.head_ref), vec!["src/b.rs"]);
+
+        let parsed = parse_and_validate_ocr_output(&OcrJsonOutput {
+            status: "success".into(),
+            summary: Some(OcrJsonSummary { files_reviewed: 1, ..Default::default() }),
+            ..Default::default()
+        })
+        .unwrap();
+        let report = format_ocr_markdown_report(&r2, "anthropic/claude-haiku-5.5", Some("medium"), "low", Some(&t2), &parsed);
+        assert!(report.contains(&format!("**Diff Scope:** delta `{}..{}` (commits since Review #{r1_id})", short_sha(&sha_r1), short_sha(&sha_r2))));
+
+        // Expanding --base backwards to `older_base` (which includes unreviewed src/pre.rs) must NOT
+        // narrow via Pass 1 ancestor delta and skip src/pre.rs!
+        conn.execute(
+            "INSERT INTO reviews (kind, author_peer, reviewer_peer, requested_tier, branch, head_sha, base_sha, round, status, summary, created_at, updated_at)
+             VALUES ('code', 'agy', 'claude', 'premium', 'work/agy/explicit-delta', ?1, ?2, 3, 'pending', 'Expanded base', '2026-12-06T00:03:00Z', '2026-12-06T00:03:00Z')",
+            params![sha_r2, older_base],
+        )
+        .unwrap();
+        let r_back = review::get_review(&conn, conn.last_insert_rowid()).unwrap();
+        let t_back = resolve_git_review_target_with_conn(&ws, &conn, &r_back).unwrap();
+        assert_ne!(t_back.delta_mode.as_deref(), Some("ancestor"));
+        assert_eq!(t_back.base_ref.as_deref(), Some(older_base.as_str()));
+        assert!(!t_back.extra_excludes.contains(&"src/pre.rs".to_string()));
+
+        // Rebased explicit --base onto a newer dev commit (unrelated file src/c.rs): unchanged src/a.rs
+        // is excluded via rebase-exclude while flagged/edited src/b.rs stays in scope!
+        git(&["checkout", "dev"]);
+        fs::write(root.join("src/c.rs"), "pub fn c() -> i32 { 3 }\n").unwrap();
+        git(&["add", "src/c.rs"]);
+        git(&["commit", "-m", "advance dev"]);
+        let new_base = git(&["rev-parse", "HEAD"]);
+        git(&["checkout", "-B", "work/agy/explicit-delta", &new_base]);
+        fs::write(root.join("src/a.rs"), "pub fn a() -> i32 { 10 }\n").unwrap();
+        fs::write(root.join("src/b.rs"), "pub fn b() -> i32 { 22 }\n").unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-m", "rebased r3"]);
+        let sha_r3 = git(&["rev-parse", "HEAD"]);
+
+        conn.execute(
+            "INSERT INTO reviews (kind, author_peer, reviewer_peer, requested_tier, branch, head_sha, base_sha, round, status, summary, created_at, updated_at)
+             VALUES ('code', 'agy', 'claude', 'premium', 'work/agy/explicit-delta', ?1, ?2, 4, 'pending', 'Rebased fix', '2026-12-06T00:04:00Z', '2026-12-06T00:04:00Z')",
+            params![sha_r3, new_base],
+        )
+        .unwrap();
+        let r3 = review::get_review(&conn, conn.last_insert_rowid()).unwrap();
+        let t3 = resolve_git_review_target_with_conn(&ws, &conn, &r3).unwrap();
+        assert_eq!(t3.delta_mode.as_deref(), Some("rebase-exclude"));
+        assert_eq!(t3.delta_from_review_id, Some(r1_id));
+        assert_eq!(t3.extra_excludes, vec!["src/a.rs"]);
+    }
+
+    #[test]
+    fn ocr_max_diff_files_cap_falls_back_to_peer_without_vendor_cooldown_and_skips_already_merged() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path();
+        let git = |args: &[&str]| {
+            let out = Command::new("git")
+                .args(["-C", &repo.to_string_lossy()])
+                .args(args)
+                .env("GIT_AUTHOR_NAME", "t")
+                .env("GIT_AUTHOR_EMAIL", "t@t")
+                .env("GIT_COMMITTER_NAME", "t")
+                .env("GIT_COMMITTER_EMAIL", "t@t")
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "git {:?} failed: {}", args, String::from_utf8_lossy(&out.stderr));
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        git(&["init", "-b", "dev"]);
+        fs::write(repo.join("base.txt"), "base\n").unwrap();
+        git(&["add", "base.txt"]);
+        git(&["commit", "-m", "base"]);
+
+        git(&["checkout", "-b", "work/claude/big-diff"]);
+        for i in 0..4 {
+            fs::write(repo.join(format!("f{i}.rs")), format!("pub fn f{i}() {{}}\n")).unwrap();
+        }
+        git(&["add", "."]);
+        git(&["commit", "-m", "add 4 files"]);
+        let head_sha = git(&["rev-parse", "HEAD"]);
+
+        let fake_bin = repo.join("fake-ocr.sh");
+        let invoked_flag = repo.join("ocr-was-invoked");
+        fs::write(&fake_bin, format!("#!/bin/sh\ntouch {}\nexit 1\n", invoked_flag.display())).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&fake_bin, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let key_path = repo.join("or.key");
+        fs::write(&key_path, "sk-or-test-key\n").unwrap();
+
+        let toml = format!(
+            "[project]\nname = \"test\"\nintegration_branch = \"dev\"\nstate_dir = \"peerswarm.state\"\nmaster = \"claude\"\n\n\
+             [ocr]\nenabled = true\nbinary = \"{}\"\napi_key_env = \"\"\napi_key_file = \"{}\"\n\n\
+             [ocr.vendors.openai]\nstandard = {{ model = \"openai/gpt-6.2-sol\", reasoning_effort = \"low\", ocr_effort = \"low\", max_diff_files = 2 }}\n\n\
+             [peers.claude]\ncli = \"claude\"\nvendor = \"anthropic\"\nmodel = \"opus\"\n\n\
+             [peers.codex]\ncli = \"codex\"\nvendor = \"openai\"\nmodel = \"gpt-6.2-sol\"\n",
+            fake_bin.display(),
+            key_path.display(),
+        );
+        fs::write(repo.join("peerswarm.toml"), toml).unwrap();
+        let ws = Workspace::load_from_root(repo.to_path_buf()).unwrap();
+        fs::create_dir_all(&ws.work_dir).unwrap();
+        let conn = db::open_workspace_db(&ws).unwrap();
+        let now = now_iso();
+
+        // 1. 4 changed files > route max_diff_files=2 -> immediate fallback to peer, 0 binary invocations, 0 vendor cooldown.
+        conn.execute(
+            "INSERT INTO reviews (kind, author_peer, reviewer_peer, requested_tier, branch, head_sha, round, status, summary, review_engine, ocr_status, created_at, updated_at)
+             VALUES ('code', 'claude', 'codex', 'standard', 'work/claude/big-diff', ?1, 1, 'pending', 'big', 'ocr', 'queued', ?2, ?2)",
+            params![head_sha, now],
+        )
+        .unwrap();
+        let rv_id = conn.last_insert_rowid();
+        let out = execute_ocr_review(&ws, rv_id, None, None).unwrap();
+        assert_eq!(out.review_engine, "peer");
+        assert_eq!(out.ocr_status.as_deref(), Some("fallback"));
+        assert_eq!(out.ocr_error.as_deref(), Some(OcrOutwardCategory::DiffTooLarge.fixed_message()));
+        assert!(!invoked_flag.exists(), "ocr binary must not be spawned when diff exceeds max_diff_files");
+        assert!(vendor_cooldown_remaining(&conn, "openai").is_none(), "diff_too_large must not cool down vendor");
+
+        // 2. Effective file count respects extra_excludes (4 files - 2 excluded = 2 <= cap).
+        let gt_with_excludes = GitReviewTarget {
+            repo_dir: repo.to_path_buf(),
+            base_ref: Some("dev".into()),
+            head_ref: head_sha.clone(),
+            extra_excludes: vec!["f0.rs".into(), "f1.rs".into()],
+            ..Default::default()
+        };
+        assert_eq!(git_diff_file_count(&gt_with_excludes), Some(4));
+        assert_eq!(git_diff_effective_file_count(&gt_with_excludes), Some(2));
+
+        // 3. Queued OCR review linked to an already-merged merge cancels immediately without spawning binary.
+        let mg = crate::merge::enqueue_merge_with_options(
+            &conn, None, "work/claude/big-diff", "dev", Some(&head_sha), "claude", "standard", Some("codex"), false, "m", None,
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE merges SET status = 'merged', updated_at = ?1 WHERE id = ?2",
+            params![now, mg.id],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO reviews (kind, merge_id, author_peer, reviewer_peer, requested_tier, branch, head_sha, round, status, summary, review_engine, ocr_status, created_at, updated_at)
+             VALUES ('code', ?1, 'claude', 'codex', 'standard', 'work/claude/big-diff', ?2, 1, 'pending', 'late', 'ocr', 'queued', ?3, ?3)",
+            params![mg.id, head_sha, now],
+        )
+        .unwrap();
+        let late_id = conn.last_insert_rowid();
+        let late_out = execute_ocr_review(&ws, late_id, None, None).unwrap();
+        assert_eq!(late_out.status, "cancelled");
+        assert_eq!(late_out.ocr_status.as_deref(), Some("cancelled"));
+        assert!(!invoked_flag.exists());
     }
 }

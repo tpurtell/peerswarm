@@ -2,12 +2,14 @@ use crate::config::Workspace;
 use crate::db::log_event;
 use crate::mail;
 use crate::models::{now_iso, AccountRecord};
+use crate::sessions;
 use crate::tmux;
 use crate::usage::{self, account_past_reset, effective_remaining};
 use anyhow::{bail, Result};
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, Local, Utc};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::Serialize;
+use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, Serialize)]
 pub struct AccountSwitchOutcome {
@@ -171,7 +173,7 @@ pub fn switch_account(
     notify_master: bool,
 ) -> Result<AccountSwitchOutcome> {
     switch_account_impl(ws, conn, peer_id, target_account, reason, probe_after, notify_master, false)?
-        .ok_or_else(|| anyhow::anyhow!("peer input action already in progress"))
+        .ok_or_else(|| anyhow::anyhow!(tmux::INPUT_REFUSED))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -185,7 +187,7 @@ fn switch_account_impl(
     notify_master: bool,
     automatic: bool,
 ) -> Result<Option<AccountSwitchOutcome>> {
-    let Some(input_guard) = tmux::try_peer_input_lock(ws, peer_id)? else { return Ok(None); };
+    let Some(input_guard) = tmux::try_peer_input_lock(ws, conn, peer_id)? else { return Ok(None); };
     let peer_cfg = ws
         .config
         .peers
@@ -237,10 +239,12 @@ fn switch_account_impl(
         }
     };
 
-    // Re-evaluate immediately before committing to an automatic relaunch.
-    // A real quota diagnostic may block a peer while subagents are still
-    // running; only a trusted depleted reading AND safe idle pane permit it.
-    let expected_screen = if automatic {
+    // Re-evaluate immediately before committing to an automatic cutoff switch.
+    // Still require a trusted numerical depletion reading and healthy standby
+    // candidate, but act immediately at the cutoff for all peers (`kill -9` +
+    // relaunch on standby) without deferring behind active turns, subagents,
+    // shells, or waiters.
+    if automatic {
         let accounts = list_accounts(conn, Some(peer_id))?;
         let now = Utc::now();
         let Some(active) = accounts.iter().find(|a| a.is_active) else { return Ok(None); };
@@ -250,18 +254,19 @@ fn switch_account_impl(
                 ws.config.budget.failover_cooldown_secs, now).is_none_or(|a| a.account_id != chosen_id) {
             return Ok(None);
         }
-        let Ok(health) = tmux::probe_peer_health(ws, conn, peer_id) else { return Ok(None); };
-        if !health.pane_alive || health.waiter_alive || !matches!(health.status.as_str(), "idle" | "quota_exhausted") {
-            return Ok(None);
-        }
-        let Ok(screen) = tmux::capture_pane(&health.tmux_target, 0) else { return Ok(None); };
-        let screen_status = tmux::classify_screen(&peer_cfg.cli, &screen).0;
-        if !matches!(screen_status, "idle" | "quota_exhausted")
-            || !tmux::no_work_to_interrupt_proven(conn, peer_id, &peer_cfg.cli, &screen).unwrap_or(false) {
-            return Ok(None);
-        }
-        Some(screen)
-    } else { None };
+    }
+    let session_name = tmux::dated_session_name(ws, peer_id, peer_cfg, Some(&chosen_id));
+    let fresh_session = peer_cfg.session_id.is_none();
+    let handoff_snap = capture_switch_handoff(
+        ws,
+        conn,
+        peer_id,
+        &from_account,
+        &chosen_id,
+        reason,
+        &session_name,
+    );
+
     let now = now_iso();
     let tx = conn.unchecked_transaction()?;
     tx.execute(
@@ -272,31 +277,75 @@ fn switch_account_impl(
     )?;
     tx.execute(
         "UPDATE peers SET active_account_id = ?1,
+                          status_evidence = NULL,
+                          status_dismissed_status = NULL,
+                          status_dismissed_hash = NULL,
+                          status_dismissed_at = NULL,
                           breaker_state = CASE WHEN breaker_reason LIKE '%quota%' OR breaker_reason LIKE '%limit%' THEN 'closed' ELSE breaker_state END,
                           breaker_reason = CASE WHEN breaker_reason LIKE '%quota%' OR breaker_reason LIKE '%limit%' THEN NULL ELSE breaker_reason END
          WHERE id = ?2",
         params![chosen_id, peer_id],
     )?;
 
-    let relaunched = tmux::relaunch_peer_with_active_account_guarded(ws, &tx, peer_id, expected_screen.as_deref())?;
+    let mode = if automatic {
+        tmux::RelaunchMode::AutoImmediate
+    } else {
+        tmux::RelaunchMode::Manual
+    };
+    let relaunched =
+        tmux::relaunch_peer_with_active_account_mode(ws, &tx, peer_id, mode, fresh_session)?;
     if automatic && !relaunched { return Ok(None); } // rollback the tentative account switch
+    if relaunched {
+        for sub in &handoff_snap.interrupted_subagents {
+            let _ = tx.execute(
+                "UPDATE subagents
+                 SET status = 'interrupted', ended_at = COALESCE(ended_at, ?1)
+                 WHERE id = ?2 AND status = 'running'",
+                params![now, sub.id],
+            );
+        }
+    }
     tx.commit()?;
     drop(input_guard);
+    let handoff_path = if relaunched {
+        write_switch_handoff(ws, &handoff_snap).ok()
+    } else {
+        None
+    };
     let mut probed = false;
     if relaunched && probe_after {
-        std::thread::sleep(std::time::Duration::from_secs(7));
-        probed = usage::probe_peer_usage(ws, conn, peer_id, false)
-            .ok()
-            .flatten()
-            .is_some();
+        if peer_cfg.cli == "agy" {
+            probed = usage::probe_agy_cli_usage_for_account(ws, conn, peer_id, &chosen_id)
+                .ok()
+                .flatten()
+                .is_some();
+        }
+        if !probed {
+            std::thread::sleep(std::time::Duration::from_secs(7));
+            probed = usage::probe_peer_usage(ws, conn, peer_id, false)
+                .ok()
+                .flatten()
+                .is_some();
+        }
+    }
+    if relaunched {
+        tmux::schedule_account_switch_kickoff(
+            ws,
+            peer_id,
+            &from_account,
+            &chosen_id,
+            &session_name,
+            handoff_path.as_deref(),
+        );
     }
 
+    let handoff_path_str = handoff_path.as_ref().map(|p| p.display().to_string());
     log_event(
         conn,
         "account.switch",
         peer_id,
         &format!(
-            "Switched {peer_id} account {from_account} -> {chosen_id} ({reason}; relaunched={relaunched})"
+            "Switched {peer_id} account {from_account} -> {chosen_id} ({reason}; relaunched={relaunched}; fresh={fresh_session})"
         ),
         Some(&serde_json::json!({
             "peer_id": peer_id,
@@ -305,13 +354,21 @@ fn switch_account_impl(
             "reason": reason,
             "relaunched": relaunched,
             "probed": probed,
+            "fresh_session": fresh_session,
+            "session_name": session_name,
+            "handoff_path": handoff_path_str,
+            "interrupted_subagents": handoff_snap.interrupted_subagents.len(),
         })),
     )?;
 
     if notify_master && peer_id != ws.config.project.master {
         let subj = format!("Account switched: {peer_id} ({from_account} -> {chosen_id})");
+        let handoff_line = handoff_path_str
+            .as_deref()
+            .map(|p| format!("\nHandoff snapshot: `{p}`"))
+            .unwrap_or_default();
         let body = format!(
-            "Peer `{peer_id}` switched credentials from `{from_account}` to `{chosen_id}`.\nReason: {reason}\nPane relaunched with session resume: {relaunched}\nRun `peerswarm budget` for updated vendor headroom."
+            "Peer `{peer_id}` switched credentials from `{from_account}` to `{chosen_id}`.\nReason: {reason}\nPane relaunched into fresh session (`{session_name}`): {relaunched}{handoff_line}\nRun `peerswarm budget` for updated vendor headroom."
         );
         let _ = mail::send_mail(
             ws,
@@ -362,8 +419,8 @@ pub fn recheck_accounts(
 
     let mut outcomes = Vec::new();
     for peer_id in peer_ids {
-        let input_guard = tmux::try_peer_input_lock(ws, &peer_id)?
-            .ok_or_else(|| anyhow::anyhow!("peer input action already in progress"))?;
+        let input_guard = tmux::peer_input_lock_or_why(ws, conn, &peer_id)?
+            .map_err(|why| anyhow::anyhow!(why))?;
         let cleared = conn.execute(
             "UPDATE accounts SET exhausted = 0, exhausted_at = NULL, last_switched_at = NULL WHERE peer_id = ?1",
             params![peer_id],
@@ -433,7 +490,7 @@ pub fn recheck_accounts(
 fn confirmed_depleted(acc: &AccountRecord, threshold: f64, now: DateTime<Utc>) -> bool {
     // Only numerical provider readings or explicit operator calibration
     // authorize automatic quota failover, never a pane-classifier flag.
-    matches!(acc.source.as_deref(), Some("usage_cmd" | "jsonl" | "manual"))
+    matches!(acc.source.as_deref(), Some("usage_cmd" | "claude_cache" | "standby_probe" | "jsonl" | "manual"))
         && effective_remaining(acc, now).is_some_and(|remaining| remaining <= threshold)
 }
 
@@ -455,7 +512,7 @@ pub fn reconcile_legacy_quota_flags(conn: &Connection) -> Result<usize> {
                  WHERE peer_id=a.peer_id AND account_id=a.account_id ORDER BY id DESC LIMIT 1)
              WHERE a.exhausted=1 AND a.exhausted_at IS NOT NULL AND a.last_checked_at=a.exhausted_at
                AND s.created_at<=a.exhausted_at
-               AND a.source IN ('usage_cmd','jsonl','manual') AND s.source IN ('usage_cmd','jsonl','manual')
+               AND a.source IN ('usage_cmd','claude_cache','standby_probe','jsonl','manual') AND s.source IN ('usage_cmd','claude_cache','standby_probe','jsonl','manual')
                AND a.weekly_remaining_pct IS s.weekly_remaining_pct
                AND a.five_hour_remaining_pct IS s.five_hour_remaining_pct
                AND (a.weekly_remaining_pct IS NULL OR a.weekly_remaining_pct>0.5)
@@ -509,7 +566,7 @@ pub fn evaluate_auto_failover(ws: &Workspace, conn: &Connection) -> Result<Vec<A
                 format!("auto-failover: {} confirmed depleted", active.account_id)
             } else {
                 format!(
-                    "auto-failover: {} at {:.1}% <= {:.0}% threshold (idle)",
+                    "auto-failover: {} at {:.1}% <= {:.0}% cutoff (immediate switch)",
                     active.account_id,
                     eff_rem.unwrap_or(0.0),
                     ws.config.budget.failover_below_pct
@@ -526,14 +583,14 @@ pub fn evaluate_auto_failover(ws: &Workspace, conn: &Connection) -> Result<Vec<A
                 true,
             )?;
             let Some(sw) = result else {
-                // One actionable alert per active account/depletion episode,
-                // not a stream on every collector tick. No auto-relaunch
-                // without positive proof that work will not be interrupted.
+                // One alert per active account/depletion episode when switch could not run
+                // (e.g. operator currently holds terminal control, another input operation is
+                // holding the lock, or no owned peer tmux pane exists).
                 if crate::db::get_meta(conn, &deferred_key).as_deref() != Some(active.account_id.as_str()) {
-                    let message = format!("Automatic account failover deferred for {peer_id}[{}]: unable to confirm an idle, work-free terminal or another input operation is active. No session restarted; wait for work to finish or decide explicitly.", active.account_id);
+                    let message = format!("Automatic account failover deferred for {peer_id}[{}]: terminal input lock busy, operator holds terminal control, or peer tmux pane is missing/unowned. Will retry automatically once clear.", active.account_id);
                     log_event(conn, "account.failover_deferred", "system", &message, None)?;
                     mail::send_mail(ws, conn, mail::SendMailInput {
-                        from_peer: peer_id, to_target: "operator", subject: "Account failover deferred; active work protected",
+                        from_peer: peer_id, to_target: "operator", subject: "Account failover deferred; waiting on terminal lock or pane",
                         body: &message, kind: "chat", priority: "high", item_id: None,
                         tier_hint: None, thread_id: None, artifact_path: None, allow_nudge: true,
                     })?;
@@ -542,12 +599,642 @@ pub fn evaluate_auto_failover(ws: &Workspace, conn: &Connection) -> Result<Vec<A
                 continue;
             };
             crate::db::delete_meta(conn, &deferred_key)?;
-            let _ = crate::usage::emit_failover_notice(ws, conn, &sw);
+            if crate::usage::emit_failover_notice(ws, conn, &sw).is_err() {
+                crate::db::append_swarm_log(ws, "WARN", "failover",
+                    "Account switch succeeded, but its operator notice could not be saved");
+            }
             switches.push(sw);
         }
     }
 
     Ok(switches)
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct HandoffSubagent {
+    pub id: String,
+    pub name: String,
+    pub role: String,
+    pub model: String,
+    pub brief: String,
+    pub worktree_path: Option<String>,
+    pub started_at: String,
+    pub source_path: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct HandoffJob {
+    pub id: i64,
+    pub name: String,
+    pub status: String,
+    pub host: String,
+    pub item_id: Option<i64>,
+    pub locks_json: String,
+    pub workdir: String,
+    pub log_path: String,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct HandoffItem {
+    pub id: i64,
+    pub title: String,
+    pub status: String,
+    pub priority: String,
+    pub kind: String,
+    pub branch: Option<String>,
+    pub worktree_path: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct HandoffWorktree {
+    pub task_slug: String,
+    pub branch: String,
+    pub item_id: Option<i64>,
+    pub path: String,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct HandoffTurn {
+    pub ts: String,
+    pub role: String,
+    pub text: String,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct SwitchHandoffSnapshot {
+    pub peer_id: String,
+    pub cli: String,
+    pub from_account: String,
+    pub to_account: String,
+    pub reason: String,
+    pub session_name: String,
+    pub created_at_utc: String,
+    pub outgoing_session_id: Option<String>,
+    pub outgoing_transcript_path: Option<String>,
+    pub interrupted_subagents: Vec<HandoffSubagent>,
+    pub active_jobs: Vec<HandoffJob>,
+    pub active_items: Vec<HandoffItem>,
+    pub worktrees: Vec<HandoffWorktree>,
+    pub recent_turns: Vec<HandoffTurn>,
+}
+
+fn clip_single_line(raw: &str, max_chars: usize) -> String {
+    let mut collapsed = String::with_capacity(raw.len().min(max_chars + 16));
+    let mut in_ws = false;
+    for ch in raw.chars() {
+        if ch.is_whitespace() {
+            if !in_ws && !collapsed.is_empty() {
+                collapsed.push(' ');
+                in_ws = true;
+            }
+        } else {
+            collapsed.push(ch);
+            in_ws = false;
+        }
+    }
+    let trimmed = collapsed.trim();
+    if trimmed.chars().count() <= max_chars {
+        return trimmed.to_string();
+    }
+    let mut out: String = trimmed.chars().take(max_chars.saturating_sub(1)).collect();
+    out.push('…');
+    out
+}
+
+fn is_nudge_boilerplate(text: &str) -> bool {
+    let t = text.trim();
+    t.starts_with("You have ") && t.contains("unread peerswarm message(s)")
+}
+
+fn resolve_outgoing_transcript_fallback(
+    ws: &Workspace,
+    peer_id: &str,
+    cli: &str,
+    from_account: &str,
+    outgoing_sid: Option<&str>,
+) -> Option<String> {
+    let home = std::env::var("HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| PathBuf::from("/root"));
+    let peer_cfg = ws.config.peers.get(peer_id)?;
+    match cli {
+        "agy" => {
+            let from_acc = peer_cfg.find_account(from_account);
+            let prof_dir = usage::agy_profile_dir_for_account(&home, from_acc.as_ref());
+            let sid = outgoing_sid
+                .map(str::to_string)
+                .or_else(|| usage::resolve_agy_live_root_session_id_in(&prof_dir, ws, peer_id))?;
+            let path = usage::agy_transcript_path_in(&prof_dir, &sid);
+            path.is_file().then(|| path.display().to_string())
+        }
+        "claude" => {
+            let sid = outgoing_sid?;
+            let projects_dir = home.join(".claude").join("projects");
+            let peer_main = ws.peers_dir.join(peer_id).join("main");
+            let mut candidates = vec![peer_main.clone()];
+            if let Ok(canon) = std::fs::canonicalize(&peer_main) {
+                if canon != peer_main {
+                    candidates.push(canon);
+                }
+            }
+            for dir in candidates {
+                let encoded = usage::encode_claude_project_dir(&dir);
+                let path = projects_dir.join(encoded).join(format!("{sid}.jsonl"));
+                if path.is_file() {
+                    return Some(path.display().to_string());
+                }
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+pub(crate) fn capture_switch_handoff(
+    ws: &Workspace,
+    conn: &Connection,
+    peer_id: &str,
+    from_account: &str,
+    to_account: &str,
+    reason: &str,
+    session_name: &str,
+) -> SwitchHandoffSnapshot {
+    let cli = ws
+        .config
+        .peers
+        .get(peer_id)
+        .map(|p| p.cli.clone())
+        .unwrap_or_default();
+
+    let mut outgoing_session_id: Option<String> = conn
+        .query_row(
+            "SELECT session_id FROM peers WHERE id = ?1",
+            params![peer_id],
+            |r| r.get::<_, Option<String>>(0),
+        )
+        .ok()
+        .flatten()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    if outgoing_session_id.is_none() && cli == "agy" {
+        if let Some(peer_cfg) = ws.config.peers.get(peer_id) {
+            let home = std::env::var("HOME")
+                .map(PathBuf::from)
+                .unwrap_or_else(|_| PathBuf::from("/root"));
+            let from_acc = peer_cfg.find_account(from_account);
+            let prof_dir = usage::agy_profile_dir_for_account(&home, from_acc.as_ref());
+            outgoing_session_id = usage::resolve_agy_live_root_session_id_in(&prof_dir, ws, peer_id);
+        }
+    }
+
+    let mut interrupted_subagents = Vec::new();
+    if let Ok(mut stmt) = conn.prepare(
+        "SELECT id, name, role, model, brief, worktree_path, started_at, source_path
+         FROM subagents
+         WHERE peer_id = ?1 AND status = 'running'
+         ORDER BY last_seen_at DESC
+         LIMIT 20",
+    ) {
+        if let Ok(rows) = stmt.query_map(params![peer_id], |r| {
+            Ok(HandoffSubagent {
+                id: r.get(0)?,
+                name: r.get(1)?,
+                role: r.get(2)?,
+                model: r.get(3)?,
+                brief: r.get(4)?,
+                worktree_path: r.get(5)?,
+                started_at: r.get(6)?,
+                source_path: r.get(7)?,
+            })
+        }) {
+            for r in rows.flatten() {
+                interrupted_subagents.push(r);
+            }
+        }
+    }
+
+    let mut active_jobs = Vec::new();
+    if let Ok(mut stmt) = conn.prepare(
+        "SELECT id, name, status, host, item_id, locks_json, workdir, log_path
+         FROM jobs
+         WHERE peer_id = ?1 AND status IN ('running', 'queued')
+         ORDER BY id DESC
+         LIMIT 20",
+    ) {
+        if let Ok(rows) = stmt.query_map(params![peer_id], |r| {
+            Ok(HandoffJob {
+                id: r.get(0)?,
+                name: r.get(1)?,
+                status: r.get(2)?,
+                host: r.get(3)?,
+                item_id: r.get(4)?,
+                locks_json: r.get(5)?,
+                workdir: r.get(6)?,
+                log_path: r.get(7)?,
+            })
+        }) {
+            for r in rows.flatten() {
+                active_jobs.push(r);
+            }
+        }
+    }
+
+    let mut active_items = Vec::new();
+    if let Ok(mut stmt) = conn.prepare(
+        "SELECT id, title, status, priority, kind, branch, worktree_path
+         FROM items
+         WHERE owner_peer = ?1 AND status NOT IN ('done', 'closed', 'cancelled')
+         ORDER BY CASE priority WHEN 'p0' THEN 0 WHEN 'p1' THEN 1 WHEN 'p2' THEN 2 ELSE 3 END,
+                  updated_at DESC
+         LIMIT 25",
+    ) {
+        if let Ok(rows) = stmt.query_map(params![peer_id], |r| {
+            Ok(HandoffItem {
+                id: r.get(0)?,
+                title: r.get(1)?,
+                status: r.get(2)?,
+                priority: r.get(3)?,
+                kind: r.get(4)?,
+                branch: r.get(5)?,
+                worktree_path: r.get(6)?,
+            })
+        }) {
+            for r in rows.flatten() {
+                active_items.push(r);
+            }
+        }
+    }
+
+    let mut worktrees = Vec::new();
+    if let Ok(mut stmt) = conn.prepare(
+        "SELECT task_slug, branch, item_id, path
+         FROM worktrees
+         WHERE peer_id = ?1
+         ORDER BY created_at DESC
+         LIMIT 20",
+    ) {
+        if let Ok(rows) = stmt.query_map(params![peer_id], |r| {
+            Ok(HandoffWorktree {
+                task_slug: r.get(0)?,
+                branch: r.get(1)?,
+                item_id: r.get(2)?,
+                path: r.get(3)?,
+            })
+        }) {
+            for r in rows.flatten() {
+                worktrees.push(r);
+            }
+        }
+    }
+
+    let mut outgoing_transcript_path: Option<String> = None;
+    let mut recent_turns: Vec<HandoffTurn> = Vec::new();
+    let sessions_db_path = ws.state_dir.join("work").join("sessions.db");
+    if sessions_db_path.is_file() {
+        if let Ok(sconn) = sessions::open_sessions_db_at(&sessions_db_path) {
+            if let Some(ref sid) = outgoing_session_id {
+                outgoing_transcript_path = sconn
+                    .query_row(
+                        "SELECT file_path FROM session_events
+                         WHERE peer_id = ?1 AND session_id = ?2 AND agent = 'main' AND file_path != ''
+                         ORDER BY ts_ms DESC, rowid DESC LIMIT 1",
+                        params![peer_id, sid],
+                        |r| r.get::<_, String>(0),
+                    )
+                    .ok();
+            }
+            if outgoing_transcript_path.is_none() {
+                outgoing_transcript_path = sconn
+                    .query_row(
+                        "SELECT file_path FROM session_events
+                         WHERE peer_id = ?1 AND agent = 'main' AND file_path != ''
+                         ORDER BY ts_ms DESC, rowid DESC LIMIT 1",
+                        params![peer_id],
+                        |r| r.get::<_, String>(0),
+                    )
+                    .ok();
+            }
+
+            let collect_turns = |scoped_sid: Option<&str>| -> Vec<HandoffTurn> {
+                let mut collected = Vec::new();
+                let query = if scoped_sid.is_some() {
+                    "SELECT ts, role, text FROM session_events
+                     WHERE peer_id = ?1 AND session_id = ?2 AND agent = 'main'
+                       AND role IN ('user', 'assistant') AND kind = 'text' AND TRIM(text) != ''
+                     ORDER BY ts_ms DESC, rowid DESC LIMIT 24"
+                } else {
+                    "SELECT ts, role, text FROM session_events
+                     WHERE peer_id = ?1 AND agent = 'main'
+                       AND role IN ('user', 'assistant') AND kind = 'text' AND TRIM(text) != ''
+                     ORDER BY ts_ms DESC, rowid DESC LIMIT 24"
+                };
+                if let Ok(mut stmt) = sconn.prepare(query) {
+                    let map_row = |r: &rusqlite::Row<'_>| -> rusqlite::Result<(String, String, String)> {
+                        Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+                    };
+                    let mapped = if let Some(sid) = scoped_sid {
+                        stmt.query_map(params![peer_id, sid], map_row)
+                    } else {
+                        stmt.query_map(params![peer_id], map_row)
+                    };
+                    if let Ok(rows) = mapped {
+                        for (ts, role, text) in rows.flatten() {
+                            if is_nudge_boilerplate(&text) {
+                                continue;
+                            }
+                            let cleaned =
+                                clip_single_line(&sessions::redact_secrets_for_workspace(ws, &text), 280);
+                            if cleaned.is_empty() {
+                                continue;
+                            }
+                            collected.push(HandoffTurn {
+                                ts,
+                                role,
+                                text: cleaned,
+                            });
+                            if collected.len() >= 8 {
+                                break;
+                            }
+                        }
+                    }
+                }
+                collected.reverse();
+                collected
+            };
+
+            if let Some(ref sid) = outgoing_session_id {
+                recent_turns = collect_turns(Some(sid.as_str()));
+            }
+            if recent_turns.is_empty() {
+                recent_turns = collect_turns(None);
+            }
+        }
+    }
+
+    if outgoing_transcript_path.is_none() {
+        outgoing_transcript_path = resolve_outgoing_transcript_fallback(
+            ws,
+            peer_id,
+            &cli,
+            from_account,
+            outgoing_session_id.as_deref(),
+        );
+    }
+
+    SwitchHandoffSnapshot {
+        peer_id: peer_id.to_string(),
+        cli,
+        from_account: from_account.to_string(),
+        to_account: to_account.to_string(),
+        reason: reason.to_string(),
+        session_name: session_name.to_string(),
+        created_at_utc: now_iso(),
+        outgoing_session_id,
+        outgoing_transcript_path,
+        interrupted_subagents,
+        active_jobs,
+        active_items,
+        worktrees,
+        recent_turns,
+    }
+}
+
+pub(crate) fn render_switch_handoff_md(ws: &Workspace, snap: &SwitchHandoffSnapshot) -> String {
+    let redact = |s: &str| sessions::redact_secrets_for_workspace(ws, s);
+    let mut md = String::new();
+    md.push_str(&format!(
+        "# Account Switch Handoff: `{}` (`{}` -> `{}`)\n\n",
+        snap.peer_id, snap.from_account, snap.to_account
+    ));
+    md.push_str(&format!("- **Timestamp (UTC):** {}\n", snap.created_at_utc));
+    md.push_str(&format!("- **Fresh session name:** `{}`\n", snap.session_name));
+    md.push_str(&format!("- **Reason:** {}\n", clip_single_line(&redact(&snap.reason), 240)));
+    if let Some(ref sid) = snap.outgoing_session_id {
+        md.push_str(&format!("- **Previous session ID:** `{sid}`\n"));
+    }
+    if let Some(ref path) = snap.outgoing_transcript_path {
+        md.push_str(&format!("- **Previous transcript (read-only):** `{path}`\n"));
+    }
+
+    md.push_str("\n## Immediate Recovery Checklist\n");
+    if snap.cli == "agy" {
+        md.push_str(&format!(
+            "1. Rename this conversation to `{}` via the `conversations` skill (`ConversationService/UpdateConversation` using `$ANTIGRAVITY_LS_ADDRESS`, `$ANTIGRAVITY_CSRF_TOKEN`, `$ANTIGRAVITY_CONVERSATION_ID`).\n",
+            snap.session_name
+        ));
+    }
+    md.push_str(&format!(
+        "- Run `peerswarm activate --peer {}` and `peerswarm job list --all --peer {}`.\n",
+        snap.peer_id, snap.peer_id
+    ));
+    md.push_str("- Reattach to any surviving durable jobs below (do NOT re-launch already-running durable jobs).\n");
+    md.push_str("- Inspect worktrees / transcripts for interrupted subagents below and respawn only the work that is still needed.\n");
+
+    md.push_str(&format!(
+        "\n## Interrupted Subagents (Running Before Switch: {})\n",
+        snap.interrupted_subagents.len()
+    ));
+    if snap.interrupted_subagents.is_empty() {
+        md.push_str("_None recorded as running at switch time._\n");
+    } else {
+        for sub in &snap.interrupted_subagents {
+            let label = if sub.name.trim().is_empty() {
+                sub.id.as_str()
+            } else {
+                sub.name.as_str()
+            };
+            md.push_str(&format!(
+                "- **{}** (`id={}`, role=`{}`, model=`{}`, started=`{}`)\n",
+                clip_single_line(&redact(label), 140),
+                sub.id,
+                if sub.role.is_empty() { "subagent" } else { sub.role.as_str() },
+                if sub.model.is_empty() { "default" } else { sub.model.as_str() },
+                sub.started_at
+            ));
+            if let Some(ref wt) = sub.worktree_path {
+                if !wt.trim().is_empty() {
+                    md.push_str(&format!("  - worktree: `{wt}`\n"));
+                }
+            }
+            if !sub.brief.trim().is_empty() {
+                md.push_str(&format!(
+                    "  - brief: {}\n",
+                    clip_single_line(&redact(&sub.brief), 240)
+                ));
+            }
+            if let Some(ref src) = sub.source_path {
+                if !src.trim().is_empty() {
+                    md.push_str(&format!("  - transcript (read-only): `{src}`\n"));
+                }
+            }
+        }
+    }
+
+    md.push_str(&format!(
+        "\n## Active Durable Jobs ({})\n",
+        snap.active_jobs.len()
+    ));
+    if snap.active_jobs.is_empty() {
+        md.push_str("_No running or queued durable jobs for this peer._\n");
+    } else {
+        for job in &snap.active_jobs {
+            let item_part = job
+                .item_id
+                .map(|id| format!(" item=#{id}"))
+                .unwrap_or_default();
+            md.push_str(&format!(
+                "- **Job #{}** `{}` [{} | host=`{}`{} | locks=`{}`]\n  - workdir: `{}`\n  - log: `{}`\n",
+                job.id,
+                clip_single_line(&redact(&job.name), 120),
+                job.status,
+                job.host,
+                item_part,
+                job.locks_json,
+                job.workdir,
+                job.log_path
+            ));
+        }
+    }
+
+    md.push_str(&format!(
+        "\n## Owned Open / Active Items ({})\n",
+        snap.active_items.len()
+    ));
+    if snap.active_items.is_empty() {
+        md.push_str("_No open items owned by this peer._\n");
+    } else {
+        for it in &snap.active_items {
+            let mut extras = Vec::new();
+            if let Some(ref b) = it.branch {
+                if !b.trim().is_empty() {
+                    extras.push(format!("branch=`{b}`"));
+                }
+            }
+            if let Some(ref wt) = it.worktree_path {
+                if !wt.trim().is_empty() {
+                    extras.push(format!("worktree=`{wt}`"));
+                }
+            }
+            let extra_str = if extras.is_empty() {
+                String::new()
+            } else {
+                format!(" ({})", extras.join(", "))
+            };
+            md.push_str(&format!(
+                "- **#{}** [{} | {} | {}] {}{}\n",
+                it.id,
+                it.status,
+                it.priority,
+                it.kind,
+                clip_single_line(&redact(&it.title), 160),
+                extra_str
+            ));
+        }
+    }
+
+    md.push_str(&format!("\n## Active Worktrees ({})\n", snap.worktrees.len()));
+    if snap.worktrees.is_empty() {
+        md.push_str("_No registered task worktrees._\n");
+    } else {
+        for wt in &snap.worktrees {
+            let item_part = wt
+                .item_id
+                .map(|id| format!(" (item #{id})"))
+                .unwrap_or_default();
+            md.push_str(&format!(
+                "- `{}` -> branch `{}`{}: `{}`\n",
+                wt.task_slug, wt.branch, item_part, wt.path
+            ));
+        }
+    }
+
+    md.push_str(&format!(
+        "\n## Recent Outgoing Coordinator Turns ({})\n",
+        snap.recent_turns.len()
+    ));
+    if snap.recent_turns.is_empty() {
+        md.push_str("_No recent indexed coordinator text turns available._\n");
+    } else {
+        for turn in &snap.recent_turns {
+            md.push_str(&format!("- [{}] **{}**: {}\n", turn.ts, turn.role, turn.text));
+        }
+    }
+
+    md
+}
+
+fn prune_old_handoffs(dir: &Path, peer_prefix: &str, keep: usize) {
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let mut files: Vec<PathBuf> = rd
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            p.is_file()
+                && p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.starts_with(peer_prefix) && n.ends_with(".md"))
+        })
+        .collect();
+    if files.len() <= keep {
+        return;
+    }
+    files.sort();
+    for old in &files[..files.len() - keep] {
+        let _ = std::fs::remove_file(old);
+    }
+}
+
+pub(crate) fn write_switch_handoff(
+    ws: &Workspace,
+    snap: &SwitchHandoffSnapshot,
+) -> Result<PathBuf> {
+    let dir = ws.state_dir.join("work").join("handoffs");
+    std::fs::create_dir_all(&dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+    }
+
+    let safe_peer: String = snap
+        .peer_id
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
+        .collect();
+    let stamp = Local::now().format("%Y%m%d-%H%M%S").to_string();
+    let base_name = format!("{safe_peer}-{stamp}");
+    let mut target = dir.join(format!("{base_name}.md"));
+    if target.exists() {
+        let ms = Utc::now().timestamp_subsec_millis();
+        target = dir.join(format!("{base_name}-{ms:03}.md"));
+    }
+
+    let tmp_name = format!(
+        ".{base_name}.{}.{}.tmp",
+        std::process::id(),
+        Utc::now().timestamp_subsec_nanos()
+    );
+    let tmp_path = dir.join(tmp_name);
+    let content = render_switch_handoff_md(ws, snap);
+    {
+        use std::io::Write;
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut f = opts.open(&tmp_path)?;
+        f.write_all(content.as_bytes())?;
+        f.sync_all()?;
+    }
+    std::fs::rename(&tmp_path, &target)?;
+    prune_old_handoffs(&dir, &format!("{safe_peer}-"), 25);
+    Ok(target)
 }
 
 #[cfg(test)]
@@ -570,5 +1257,140 @@ mod tests {
         assert_eq!(reconcile_legacy_quota_flags(&conn).unwrap(), 0);
         let exhausted: i64 = conn.query_row("SELECT exhausted FROM accounts WHERE peer_id='fixture'", [], |r| r.get(0)).unwrap();
         assert_eq!(exhausted, 1);
+    }
+
+    #[test]
+    fn switch_handoff_captures_state_redacts_secrets_and_prunes_old_files() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        std::fs::write(
+            root.join("peerswarm.toml"),
+            r#"
+[project]
+name = "demo"
+integration_branch = "dev"
+state_dir = "peerswarm.state"
+master = "claude"
+
+[peers.claude]
+cli = "claude"
+vendor = "anthropic"
+model = "opus"
+remote_control_name = "demo-claude"
+
+[[peers.claude.accounts]]
+id = "acc1"
+plan_usd = 200
+
+[[peers.claude.accounts]]
+id = "acc2"
+plan_usd = 200
+"#,
+        )
+        .unwrap();
+        let ws = Workspace::discover(Some(root)).unwrap();
+        crate::state::init_workspace(&ws, true).unwrap();
+        let conn = crate::db::open_workspace_db(&ws).unwrap();
+
+        let now = now_iso();
+        conn.execute(
+            "UPDATE peers SET session_id = 'old-sess-uuid' WHERE id = 'claude'",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO subagents(id, peer_id, parent_session_id, name, role, model, brief, worktree_path, status, started_at, last_seen_at, source_path)
+             VALUES ('claude:s1', 'claude', 'old-sess-uuid', 'Kernel Fix', 'general-purpose', 'opus', 'Fix kernel with sk-ant-api03-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA', '/tmp/wt-k', 'running', ?1, ?1, '/tmp/sub-s1.jsonl')",
+            params![now],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO items(id, title, kind, status, priority, owner_peer, branch, worktree_path, created_at, updated_at)
+             VALUES (42, 'Fix flash attention', 'bug', 'in_progress', 'p1', 'claude', 'work/claude/flash', '/tmp/wt-k', ?1, ?1)",
+            params![now],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO jobs(name, unit_name, host, peer_id, item_id, workdir, locks_json, command, log_path, exit_file, status, started_at)
+             VALUES ('gpu-gate-42', 'ps-unit-42', 'raptor', 'claude', 42, '/tmp/wt-k', '[\"gpu0\"]', 'cargo test', '/tmp/job42.log', '/tmp/job42.exit', 'running', ?1)",
+            params![now],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO worktrees(path, peer_id, task_slug, branch, item_id, created_at)
+             VALUES ('/tmp/wt-k', 'claude', 'flash', 'work/claude/flash', 42, ?1)",
+            params![now],
+        )
+        .unwrap();
+
+        let sconn = sessions::open_sessions_db(&ws).unwrap();
+        sconn
+            .execute(
+                "INSERT INTO session_events(event_id, peer_id, session_id, agent, seq, ts, ts_ms, role, kind, text, full_text, file_path)
+                 VALUES
+                   ('e1', 'claude', 'old-sess-uuid', 'main', 1, '2026-12-07T10:00:00Z', 1000, 'user', 'text', 'You have 2 unread peerswarm message(s). Run inbox.', 'You have 2 unread peerswarm message(s).', '/tmp/old-sess-uuid.jsonl'),
+                   ('e2', 'claude', 'old-sess-uuid', 'main', 2, '2026-12-07T10:01:00Z', 2000, 'assistant', 'text', 'Dispatched subagent for #42 with token ghp_123456789012345678901234567890123456', 'Dispatched subagent for #42', '/tmp/old-sess-uuid.jsonl')",
+                [],
+            )
+            .unwrap();
+
+        let session_name = tmux::dated_session_name(
+            &ws,
+            "claude",
+            ws.config.peers.get("claude").unwrap(),
+            Some("acc2"),
+        );
+        let snap = capture_switch_handoff(
+            &ws,
+            &conn,
+            "claude",
+            "acc1",
+            "acc2",
+            "auto-failover: acc1 at 2.0% <= 3% cutoff",
+            &session_name,
+        );
+        assert_eq!(snap.outgoing_session_id.as_deref(), Some("old-sess-uuid"));
+        assert_eq!(
+            snap.outgoing_transcript_path.as_deref(),
+            Some("/tmp/old-sess-uuid.jsonl")
+        );
+        assert_eq!(snap.interrupted_subagents.len(), 1);
+        assert_eq!(snap.active_jobs.len(), 1);
+        assert_eq!(snap.active_items.len(), 1);
+        assert_eq!(snap.worktrees.len(), 1);
+        assert_eq!(snap.recent_turns.len(), 1, "boilerplate nudge must be filtered");
+
+        let handoff_file = write_switch_handoff(&ws, &snap).unwrap();
+        assert!(handoff_file.is_file());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&handoff_file).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+        let body = std::fs::read_to_string(&handoff_file).unwrap();
+        assert!(body.contains("`claude` (`acc1` -> `acc2`)"));
+        assert!(body.contains("Kernel Fix"));
+        assert!(body.contains("/tmp/sub-s1.jsonl"));
+        assert!(body.contains("gpu-gate-42"));
+        assert!(body.contains("#42"));
+        assert!(body.contains("work/claude/flash"));
+        assert!(body.contains("/tmp/old-sess-uuid.jsonl"));
+        assert!(body.contains("Dispatched subagent for #42"));
+        assert!(!body.contains("sk-ant-api03-AAAA"), "API key must be redacted");
+        assert!(!body.contains("ghp_1234567890"), "GitHub token must be redacted");
+
+        // Pruning keeps at most 25 files for the same peer.
+        let dir = handoff_file.parent().unwrap();
+        for i in 0..28 {
+            std::fs::write(dir.join(format!("claude-20250101-0000{i:02}.md")), "old").unwrap();
+        }
+        prune_old_handoffs(dir, "claude-", 25);
+        let remaining = std::fs::read_dir(dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().starts_with("claude-"))
+            .count();
+        assert_eq!(remaining, 25);
     }
 }

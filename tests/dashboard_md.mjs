@@ -23,7 +23,7 @@ function load(file) { // the renderer's functions, cut out of the page and given
   const cut = (a, b) => { const i = s.indexOf(a); if (i < 0) throw new Error('not found in ' + file + ': ' + a); const j = s.indexOf(b, i); if (j < 0) throw new Error('not found in ' + file + ': ' + b); return s.slice(i, j); };
   const src = [
     'const SNAP = { items: [{ id: 1 }, { id: 36 }], artifacts: [], github_repo: "example-org/example-engine" }; const peerOf = (p) => (p === "claude" ? {} : null); const relArtifact = (p) => p;',
-    'const chip = (t, id) => `<chip:${t}:${id}>`;',
+    'const chip = (t, id) => `<chip:${t}:${id}>`; const chatBodyRef = (_, read) => read();',
     'function urlHost(u) { try { return new URL(u).host; } catch { return ""; } }',
     cut('function esc(s) {', 'function fmtTok(n)'),
     cut('function extHtml(md) {', 'function renderGhInbound'),
@@ -314,6 +314,9 @@ if (md.mdBody) { // ---- messages: what the line, preview and cut forms produce 
   eq('same number: a bare number is never GitHub', plain('#36 #1899 #2942 #123456 (#2970)'), '#36 #1899 #2942 #123456 (#2970)');
   eq('same number: a bare number in an item\'s text is that item only when there is one', refs('#36 #1899 #2942'), '<chip:item:36> #1899 #2942');
   eq('real text: a landed pull request', plain('Landed PR #2970 (Merge #70, Item #117)'), 'Landed ' + ghA('/pull/2970', 'PR #2970') + ' (<chip:merge:70>, <chip:item:117>)');
+  // A failed job's alert (jobs.rs) carries no raw log chip since item #123: its subject and body must link the job itself.
+  check('real text: a failed job alert links its job', plain("Durable job #36 'gate' FAILED (exit=1)").includes('<chip:job:36>')
+    && md.mdBody('Detached job #36 (`gate` on `local`) exited with code 1.\nWorkdir: /w\nLog: data/2026/12/02/job-gate-20261202-101010.log\nRun `peerswarm job logs 36` to inspect.', CI).includes('<chip:job:36>'));
   eq('real text: a merge is never a pull request', plain('Merge #70 and merges #70/#71'), '<chip:merge:70> and <chip:merge:70>/<chip:merge:71>');
   eq('real text: a full address keeps its target', plain('https://github.com/example-org/example-engine/pull/2970 and https://github.com/example-org/other/issues/36'), '<a href="https://github.com/example-org/example-engine/pull/2970" target="_blank" rel="noopener">https://github.com/example-org/example-engine/pull/2970</a> and <a href="https://github.com/example-org/other/issues/36" target="_blank" rel="noopener">https://github.com/example-org/other/issues/36</a>');
   md.setRepo(''); const noRepo = plain('PR #2970, GH #36, item #36 and example-org/other#36'); md.setRepo('example-org/example-engine');

@@ -410,6 +410,108 @@ pub fn import_from_github(
     Ok(report)
 }
 
+/// Bounded GitHub JSON readback. Keep credential-like strings and raw remote
+/// stderr out of diagnostics; never retry a possibly successful mutation.
+fn safe_gh_error(bytes:&[u8])->Option<String>{
+    if bytes.len()>64*1024{return None;}
+    let value:serde_json::Value=serde_json::from_slice(bytes).ok()?;
+    let mut messages=Vec::new();
+    if let Some(message)=value["message"].as_str(){messages.push(message);}
+    if let Some(errors)=value["errors"].as_array(){
+        messages.extend(errors.iter().take(4).filter_map(|v|v.as_str().or_else(||v["message"].as_str())));
+    }
+    if messages.is_empty(){return None;}
+    let clean:String=messages.join("; ").chars().filter(|c|!matches!(c,'\u{061c}'|'\u{200b}'..='\u{200f}'|'\u{202a}'..='\u{202e}'|'\u{2060}'|'\u{2066}'..='\u{2069}'|'\u{feff}'))
+        .map(|c|if c.is_control()||matches!(c,'\u{2028}'|'\u{2029}'){' '}else{c}).collect();
+    static CREDENTIALS:std::sync::OnceLock<regex::Regex>=std::sync::OnceLock::new();
+    let re=CREDENTIALS.get_or_init(||regex::Regex::new(r#"(?i)(?:https?://[^\s/@]+(?::[^\s/@]+)?@|\b(?:authorization|bearer|token|api[_-]?key|password|secret)\s*[:=]?\s*[a-z0-9_.\-+/=]{8,}|\b(?:gh[pousr]_|github_pat_|sk-|xox[a-z]-)[a-z0-9_\-]+|\b[a-z0-9_+/=\-]{32,}\b)"#).expect("static error-redaction expression"));
+    Some(re.replace_all(&clean,"[redacted]").chars().take(1024).collect())
+}
+
+fn bounded_gh(args: &[&str], deadline:std::time::Instant)->Result<std::process::Output>{
+    let out=crate::jobs::run_local_cmd_bounded("gh",args,Some(deadline)).context("GitHub operation timed out or could not start")?;
+    if out.stdout.len()>16*1024*1024 {bail!("GitHub response exceeds proof size bound");}
+    if !out.status.success(){
+        // Parse only bounded structured response errors, never transport logs.
+        let detail=safe_gh_error(&out.stdout).unwrap_or_else(||format!("status {}",out.status));
+        bail!("GitHub operation failed: {detail}");
+    }
+    Ok(out)
+}
+
+fn gh_json(args:&[&str],deadline:std::time::Instant)->Result<serde_json::Value>{
+    Ok(serde_json::from_slice(&bounded_gh(args,deadline)?.stdout)?)
+}
+
+fn graphql_pr_snapshot(repo:&str,number:i64,deadline:std::time::Instant)->Result<serde_json::Value>{
+    let (owner,name)=repo.split_once('/').context("invalid repository")?;
+    let mut result=serde_json::json!({});
+    let number_arg=format!("number={number}");
+    let owner_arg=format!("owner={owner}");
+    let name_arg=format!("name={name}");
+    for (connection, key, fields) in [
+        ("timelineItems","timeline_pages","__typename ... on Node{id} ... on PullRequestCommit{commit{oid}} ... on MergedEvent{createdAt commit{oid}} ... on ClosedEvent{createdAt}"),
+        ("userContentEdits","edit_pages","id createdAt editedAt updatedAt deletedAt diff"),
+    ] {
+        let query=format!("query($owner:String!,$name:String!,$number:Int!,$after:String){{repository(owner:$owner,name:$name){{pullRequest(number:$number){{id number repository{{nameWithOwner}} updatedAt lastEditedAt headRefOid {connection}(first:100,after:$after){{totalCount pageInfo{{hasNextPage endCursor}} nodes{{{fields}}}}}}}}}}}");
+        let query_arg=format!("query={query}");
+        let mut pages=Vec::new(); let mut after=serde_json::Value::Null;
+        for _ in 0..100 {
+            let mut args=vec!["api","graphql","--include","-f",&query_arg,"-f",&owner_arg,"-f",&name_arg,"-F",&number_arg];
+            let cursor_arg=after.as_str().map(|v|format!("after={v}"));
+            if let Some(ref arg)=cursor_arg {args.extend(["-f",arg]);}
+            let out=bounded_gh(&args,deadline)?;
+            let raw=std::str::from_utf8(&out.stdout)?;
+            let (headers,body)=raw.split_once("\r\n\r\n").or_else(||raw.split_once("\n\n")).context("GraphQL response missing HTTP headers")?;
+            let date=headers.lines().find_map(|l|l.split_once(':').filter(|(name,_)|name.eq_ignore_ascii_case("date")).map(|(_,v)|v.trim())).context("GraphQL response missing server Date")?;
+            let server_at=chrono::DateTime::parse_from_rfc2822(date)?.with_timezone(&chrono::Utc).to_rfc3339();
+            let value:serde_json::Value=serde_json::from_str(body)?;
+            if value.get("errors").is_some() {bail!("GraphQL proof returned errors");}
+            let pr=&value["data"]["repository"]["pullRequest"];
+            let has_next=pr[connection]["pageInfo"]["hasNextPage"].as_bool().context("GraphQL missing pageInfo")?;
+            let end=pr[connection]["pageInfo"]["endCursor"].clone();
+            pages.push(serde_json::json!({"after":after,"server_at":server_at,"pr":pr}));
+            if !has_next {break;}
+            if end.as_str().is_none_or(|s|s.is_empty()) || end==after {bail!("GraphQL cursor gap");}
+            after=end;
+        }
+        if pages.last().and_then(|p|p["pr"][connection]["pageInfo"]["hasNextPage"].as_bool())!=Some(false) {
+            bail!("GraphQL proof exceeded page bound");
+        }
+        result[key]=serde_json::Value::Array(pages);
+    }
+    result["captured_at"]=serde_json::json!(chrono::Utc::now().to_rfc3339());
+    Ok(result)
+}
+
+/// Fetch the actual remote base identity before creation. The local dev
+/// convenience branch may be stale; use the exact server SHA and, only when
+/// missing locally, bounded fetch of its Git objects. Failure is link-only.
+fn intended_pr_commits(ws:&Workspace,repo:&str,branch:&str,base:&str)->Result<Vec<String>>{
+    let deadline=std::time::Instant::now()+std::time::Duration::from_secs(30);
+    let reference=format!("refs/heads/{base}");
+    let path=format!("repos/{repo}/git/ref/heads/{base}");
+    let remote=gh_json(&["api",&path],deadline)?;
+    let sha=remote["object"]["sha"].as_str().filter(|s|s.len()==40&&s.bytes().all(|b|b.is_ascii_hexdigit()))
+        .context("remote base ref missing commit SHA")?;
+    if remote["ref"].as_str()!=Some(reference.as_str()) || remote["object"]["type"].as_str()!=Some("commit"){
+        bail!("remote base ref identity mismatch");
+    }
+    let repo_root=ws.repo_root.to_str().context("non-UTF8 repo root")?;
+    let check=format!("{sha}^{{commit}}");
+    let have=||crate::jobs::run_local_cmd_bounded("git",&["-C",repo_root,"cat-file","-e",&check],Some(deadline)).is_some_and(|o|o.status.success());
+    if !have(){
+        let out=crate::jobs::run_local_cmd_bounded("git",&["-C",repo_root,"fetch","--refmap=","--no-recurse-submodules","--no-tags","--no-write-fetch-head","--no-auto-maintenance","origin",&reference],Some(deadline))
+            .context("remote base fetch timed out")?;
+        if !out.status.success() || !have(){bail!("remote base commit unavailable locally");}
+    }
+    let range=format!("{sha}..{branch}");
+    let out=crate::jobs::run_local_cmd_bounded("git",&["-C",repo_root,"rev-list","--reverse","--topo-order",&range],Some(deadline))
+        .context("could not enumerate intended PR commits")?;
+    if !out.status.success(){bail!("could not enumerate intended PR commits");}
+    Ok(String::from_utf8_lossy(&out.stdout).lines().map(str::to_owned).collect())
+}
+
 pub fn create_pr_for_item(
     ws: &Workspace,
     conn: &Connection,
@@ -421,7 +523,12 @@ pub fn create_pr_for_item(
     draft: bool,
 ) -> Result<(i64, String)> {
     let item = get_item(conn, item_id)?;
-    let repo = gh_repo(ws)?;
+    // Local-only intake content is not implicitly authorized for publication.
+    if crate::github_intake::is_intake_local_item(conn, item.id)?
+        && (title.map_or(true, |text| text.trim().is_empty()) || body_file.is_none())
+    {
+        bail!("local-only intake item: provide an explicit non-empty public --title and --body-file");
+    }
     let pr_title = title.unwrap_or(&item.title);
     let body = if let Some(p) = body_file {
         std::fs::read_to_string(p)?
@@ -437,34 +544,102 @@ pub fn create_pr_for_item(
         text
     };
 
-    let mut cmd = Command::new("gh");
-    cmd.args([
-        "pr", "create", "--repo", &repo, "--head", branch, "--base", base, "--title", pr_title,
-        "--body", &body,
-    ]);
-    if draft {
-        cmd.arg("--draft");
+    let repo = gh_repo(ws)?;
+    // Capture the intended commit before the mutation; a divergent remote
+    // head safely prevents the receipt, but does not prevent creating the PR.
+    let head_sha = Command::new("git").args(["rev-parse", "--verify", &format!("{branch}^{{commit}}")])
+        .current_dir(&ws.repo_root).output().ok().filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned());
+    let commit_oids=intended_pr_commits(ws,&repo,branch,base).unwrap_or_else(|e|{
+        eprintln!("warning: exact remote base unavailable; PR may be linked but cannot receive a create receipt: {e}");
+        Vec::new()
+    });
+    let endpoint=format!("repos/{repo}/pulls");
+    let title_arg=format!("title={pr_title}");
+    let body_arg=format!("body={body}");
+    let head_arg=format!("head={branch}");
+    let base_arg=format!("base={base}");
+    let draft_arg=format!("draft={draft}");
+    let started_at = chrono::Utc::now().to_rfc3339();
+    // POST returns causal mutation evidence. An ambiguous/failed call is never
+    // retried as a new create; callers can inspect GitHub manually.
+    let response=gh_json(&["api","--method","POST",&endpoint,"-f",&title_arg,"-f",&body_arg,"-f",&head_arg,"-f",&base_arg,"-F",&draft_arg],
+        std::time::Instant::now()+std::time::Duration::from_secs(120))
+        .context("PR create request did not return confirmed success; inspect GitHub before retrying")?;
+    let finished_at = chrono::Utc::now().to_rfc3339();
+    let pr_num = response["number"].as_i64().filter(|n| *n > 0)
+        .context("GitHub create returned success but no usable PR number; inspect GitHub before retrying")?;
+    let url = format!("https://github.com/{repo}/pull/{pr_num}");
+    if !response["html_url"].as_str().is_some_and(|returned| returned.eq_ignore_ascii_case(&url)) {
+        // The mutation already returned success. Do not claim a trusted local
+        // link/receipt from an inconsistent identity or print an arbitrary URL.
+        eprintln!("warning: PR #{pr_num} creation succeeded but response URL did not match {repo}; no local link or receipt saved; inspect GitHub before retrying");
+        return Ok((pr_num, url));
     }
-    let out = cmd.output().context("failed running gh pr create")?;
-    if !out.status.success() {
-        bail!(
-            "gh pr create failed: {}",
-            String::from_utf8_lossy(&out.stderr).trim()
-        );
+    let mut config=ws.config.github.clone();
+    // gh_repo may resolve a repository when github.repo is unset. Keep the
+    // explicit repo-scoped link, but do not persist or reinterpret an unscoped
+    // item PR number that could later be attributed to a different primary repo.
+    if !config.watch_repos.iter().any(|r|r.eq_ignore_ascii_case(&repo)) {config.watch_repos.push(repo.clone());}
+    let primary=config.repo.as_deref().is_some_and(|r|r.eq_ignore_ascii_case(&repo));
+    if primary {
+        if let Some(old)=item.gh_pr_number {
+            if let Err(e)=crate::github_intake::record_pr_link(conn,&config,&repo,old,Some(item.id),None) {
+                eprintln!("warning: previous PR association not persisted: {e}");
+            }
+        }
     }
-    let url = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    let pr_num = url
-        .rsplit('/')
-        .next()
-        .and_then(|s| s.parse::<i64>().ok())
-        .unwrap_or(0);
-    if pr_num > 0 {
-        conn.execute(
-            "UPDATE items SET gh_pr_number = ?1, branch = ?2, updated_at = ?3 WHERE id = ?4",
-            params![pr_num, branch, now_iso(), item.id],
-        )?;
+    match crate::github_intake::record_pr_link(conn,&config,&repo,pr_num,Some(item.id),None) {
+        Ok(()) => {
+            // Branch is local metadata; the PR convenience number is scoped
+            // implicitly by the explicitly configured primary repo.
+            let updated = if primary {
+                conn.execute("UPDATE items SET gh_pr_number=?1,branch=?2,updated_at=?3 WHERE id=?4",
+                    params![pr_num,branch,now_iso(),item.id])
+            } else {
+                conn.execute("UPDATE items SET branch=?1,updated_at=?2 WHERE id=?3",
+                    params![branch,now_iso(),item.id])
+            };
+            if let Err(error) = updated {
+                eprintln!("warning: PR #{pr_num} created and linked, but item metadata update failed: {error}; do not retry creation");
+            }
+        },
+        Err(e)=>eprintln!("warning: PR association not persisted: {e}"),
+    }
+    // Even a link conflict must not prevent independent receipt validation.
+    let result=(||->Result<crate::github_intake::ReceiptStatus>{
+        let head_sha=head_sha.context("could not establish intended PR head before creation")?;
+        let deadline=std::time::Instant::now()+std::time::Duration::from_secs(110);
+        let pull_path=format!("repos/{repo}/pulls/{pr_num}");
+        let issue_path=format!("repos/{repo}/issues/{pr_num}");
+        let pull=gh_json(&["api",&pull_path],deadline)?;
+        let issue=gh_json(&["api",&issue_path],deadline)?;
+        // Close the second-resolution update window before collecting proof.
+        std::thread::sleep(std::time::Duration::from_millis(1100));
+        let after=graphql_pr_snapshot(&repo,pr_num,deadline)?;
+        let confirmed_after=graphql_pr_snapshot(&repo,pr_num,deadline)?;
+        let confirmed_issue=gh_json(&["api",&issue_path],deadline)?;
+        let confirmed_pull=gh_json(&["api",&pull_path],deadline)?;
+        let receipt=crate::github_intake::PrOperationReceipt{
+            operation:"create".into(),started_at,finished_at,pull,issue,merge_sha:None,before_issue:None,
+            expected:crate::github_intake::PrOperationExpected{title:pr_title.into(),body,head_sha,head_ref:branch.into(),base_ref:base.into(),draft,commit_oids},
+            proof:Some(serde_json::json!({"before":null,"after":after,"confirmed_after":confirmed_after,
+                "confirmed_issue":confirmed_issue,"confirmed_pull":confirmed_pull,"operation":{"kind":"api_create","response":response}}))
+        };
+        crate::github_intake::record_pr_receipt(conn,&config,&repo,pr_num,&receipt)
+    })();
+    match result {
+        Ok(status)=>eprintln!("PR receipt: {status:?}"),
+        Err(e)=>eprintln!("warning: PR operation left unread: {e}"),
     }
     Ok((pr_num, url))
+}
+
+/// A comment's line in the mail. Secrets are removed from the whole comment before it's cut (item #160).
+pub fn comment_line(cm: &serde_json::Value, author: &str, scrub: &dyn Fn(&str) -> String) -> String {
+    let url = cm["html_url"].as_str().unwrap_or("");
+    let snippet: String = scrub(cm["body"].as_str().unwrap_or("")).replace('\n', " ").chars().take(140).collect();
+    format!("- [Comment] by @{author}: \"{snippet}\" ({url})")
 }
 
 /// Zero-LLM background GitHub watcher: polls `[github].watch_repos` via `gh api` using a
@@ -561,15 +736,7 @@ pub fn poll_watched_repos(ws: &Workspace, conn: &Connection) -> Result<usize> {
                         if ignore.iter().any(|ig| ig == &author.to_ascii_lowercase()) {
                             continue;
                         }
-                        let url = cm["html_url"].as_str().unwrap_or("");
-                        let snippet: String = cm["body"]
-                            .as_str()
-                            .unwrap_or("")
-                            .replace('\n', " ")
-                            .chars()
-                            .take(140)
-                            .collect();
-                        lines.push(format!("- [Comment] by @{author}: \"{snippet}\" ({url})"));
+                        lines.push(comment_line(&cm, author, &|s| crate::sessions::redact_secrets_for_workspace(ws, s)));
                     }
                 }
             }

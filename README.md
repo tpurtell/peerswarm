@@ -13,15 +13,15 @@ Drop `peerswarm` into your repository as a git submodule, configure `peerswarm.t
 - **Local-first PM & Agent Mail**: Milestones, work items (features/tasks/bugs/perf/duels), dependencies, threads, artifacts, and merge queues live in one WAL-mode SQLite database (`peerswarm.state/work/peerswarm.db`). If GitHub goes down, development continues uninterrupted; GitHub optionally mirrors milestones, major features (issues), and significant merges (PRs).
 - **Zero-spam Health Spy & Circuit Breaker**: `peerswarm` inspects tmux panes, child process trees, and unacked inbox depth to detect `idle`, `busy`, `waiting`, `rate_limited`, `quota_exhausted`, and `dead` peers. Coordinators wake reactively via zero-token `peerswarm wait`, with rate-limited idle nudges and automatic circuit breakers so no agent ever hammers an out-of-budget peer.
 - **Fair FIFO Resource & Lock Scheduler**: Built-in SQLite lease engine supporting exclusive mutexes, counting slots (e.g., CPU build slots or build-host pools), canonical lock ordering (deadlock-free), bounded backfill (`--max-run`), `--gate` scopes, nested-hold refusal, preflight checks, dead-PID auto-reaping, and graceful `SIGTERM` teardown.
-- **Contained Intermediates & Trash Visibility**: All peer worktrees, shared build caches, artifacts, and SQLite state live inside a single gitignored `peerswarm.state/` directory. `peerswarm disk` and `peerswarm gc` only report Rust `target/` bloat and merged/orphaned worktrees locally and across configured SSH build hosts (`peerswarm gc --apply` is disabled pending tracked-GC redesign).
+- **Contained Intermediates & Trash Visibility**: All peer worktrees, shared build caches, artifacts, and SQLite state live inside a single gitignored `peerswarm.state/` directory. `peerswarm disk` reports usage locally and across configured SSH build hosts; `peerswarm gc` plans and removes stale worktrees, task caches, builds, scratch and old kache entries on this host, skipping anything live and auditing every removal.
 
 ## Dashboard
 
 Phone-first PWA served by `peerswarm serve` (shown here with live data from the [CuteAFD](https://github.com/tpurtell/cuteafd) swarm it was built for): a Now tab with the swarm constellation and "needs you" items, tap-a-coordinator views, compact boards, and readable console mirrors. On the desktop the same tabs become a side rail, with a permanent Needs-you column.
 
 <p align="center">
-  <img src="docs/screenshots/phone-now.png" width="19%" alt="Now tab on a phone: swarm constellation, coordinator captions, host rack chips">
-  <img src="docs/screenshots/phone-coordinator.png" width="19%" alt="Coordinator sheet: current work, budget, message and console actions">
+  <img src="docs/screenshots/phone-now.png" width="19%" alt="Now tab on a phone: Just finished, eight one-line tickers for new items, landed merges and releases, with the jobs line under them">
+  <img src="docs/screenshots/phone-coordinator.png" width="19%" alt="Coordinator sheet: tabs for Work, Jobs, Reviews, Mail, Session and Account, with message and console actions">
   <img src="docs/screenshots/phone-work.png" width="19%" alt="Work board: milestone progress and compact item cards">
   <img src="docs/screenshots/phone-budget.png" width="19%" alt="Budget: weekly allowance left per vendor, pace, hours left at the current rate, and Codex credits on the same line">
   <img src="docs/screenshots/phone-consoles.png" width="19%" alt="Console mirror in Reader mode">
@@ -37,16 +37,19 @@ Rows read summary first. Reviews, mail, jobs, items and artifacts show a one-lin
   <img src="docs/screenshots/phone-settings.png" width="19%" alt="Settings: operator access, passkeys and the devices that are signed in">
 </p>
 
-Every board item has its own page: its status, what it waits on and blocks, its reviews, merges, jobs and artifacts, and a Discussion that gathers its comments and the chat messages about it. "Chat about this" on an item, job, review, merge or artifact opens Messages with that thing attached as a chip, so the coordinator knows what the question is about. GitHub Inbound lists the issues, pull requests and comments that arrive on the watched repositories, each marked as the owner's or a contributor's. GitHub remains read-only: no remote repository changes. The operator can explicitly create or link a local work item from a cached issue/PR, or request a proposal from a verified owner comment; merely opening a thread never creates work.
+Every board item has its own page: its status, what it waits on and blocks, its reviews, merges, jobs and artifacts, and a Discussion that gathers its comments and the chat messages about it. "Chat about this" on an item, job, review, merge or artifact opens Messages with that thing attached as a chip, so the coordinator knows what the question is about. GitHub Inbound lists the issues, pull requests and comments that arrive on the watched repositories, each marked as the owner's or a contributor's. GitHub remains read-only: no remote repository changes. The operator can explicitly create or link a local work item from a cached issue/PR, or request a proposal from a verified owner comment; merely opening a thread never creates work. A local PR can be associated with several merges or linked to an item without acknowledging activity; multiple PRs may belong to one item. If trusted local associations disagree, Inbound shows the available items and the operator can choose one, not create another. A single existing automatic association cannot be replaced in this flow. Operation-specific receipts acknowledge only exact proven local creation/merge revisions; manual, ambiguous or historical activity stays new.
+
+Hardware > Hosts is a grid of host tiles, and a tile opens that host's page: Now (CPU, memory, disks, GPUs), Storage (how much each PeerSwarm folder holds, measured by a background job and kept), Clean up (one press runs `peerswarm gc` for the chosen kinds and age as a background job and the tab keeps its result; an optional preview shows what would go; with the removals log) and Jobs (running jobs, the queue, locks and containers). Storage and Clean up work for the dashboard's own host.
 
 <p align="center">
   <img src="docs/screenshots/phone-item.png" width="19%" alt="Item page: the item's artifacts and its Discussion, with a Chat about this button">
   <img src="docs/screenshots/phone-chat-context.png" width="19%" alt="Messages: a draft with an item chip and a review chip attached above the message box">
   <img src="docs/screenshots/phone-github.png" width="19%" alt="GitHub Inbound: cached pull requests from the watched repositories, each tagged with who wrote it">
   <img src="docs/screenshots/phone-github-entry.png" width="19%" alt="GitHub Inbound entry: an owner comment shown as outside text, with Mark as read and Propose applying to swarm">
+  <img src="docs/screenshots/phone-host-storage.png" width="19%" alt="Host page, Storage tab: disk use and the size of each PeerSwarm folder, with links to Clean up">
 </p>
 <p align="center">
-  <img src="docs/screenshots/desktop-now.png" width="98%" alt="Desktop Now view with side rail and Needs-you column">
+  <img src="docs/screenshots/desktop-now.png" width="98%" alt="Desktop Now view: Pulse, Just finished and the jobs line, with the Needs-you column at the right">
 </p>
 
 ## Layout Inside Your Project
@@ -111,7 +114,7 @@ Every command supports `--help` for self-discovery and `--json` for structured o
 | `peerswarm activate --peer <id>` | Heartbeat + print role, unread mail, owned items, merges, running durable jobs, active subagents, resources, budgets & peer health |
 | `peerswarm status` | Live swarm dashboard across peers, budgets/GPUs, milestone, items, merge queue, and resources |
 | `peerswarm schedule --kind <k> --tier <t> [--exclude <p>]` | Auto-scheduling advisor ranking eligible vendors (respects `drain`/`pause`, multi-account pacing, WIP, review load & affinity) |
-| `peerswarm review request/claim/submit/waive/reroute/list` | Cross-vendor code review (Tier 1) & proactive 1-page design RFCs (Tier 2) with `[BLOCKER]`/`[IMPORTANT]`/`[NIT]` tracking and master override audit |
+| `peerswarm review request/claim/submit/waive/reroute/list` | Cross-vendor code review (Tier 1) & proactive 1-page design RFCs (Tier 2) with `[BLOCKER]`/`[IMPORTANT]`/`[NIT]` tracking and master override audit; standalone code requests may use `--base <40-hex SHA> --sha <40-hex SHA>` to pin a locally available strict ancestor range, bypassing automatic delta narrowing |
 | `peerswarm job run/list/logs/stop/wait/adopt/prune` | Restart-proof detached systemd background jobs (local & SSH remote hosts) with log capture & failure alerting |
 | `peerswarm budget [--probe]` | Subscription 5h/7d quotas, weekly pacing, incremental token burn, GPU utilization & Neon scheduling advice |
 | `peerswarm account list/switch/recheck` | Multi-account pool status, bidirectional `--resume` failover, and manual exhaustion recheck |
@@ -126,7 +129,8 @@ Every command supports `--help` for self-discovery and `--json` for structured o
 | `peerswarm artifact put/path/list` | Date-partitioned `data/YYYY/MM/DD/` cross-agent file exchange |
 | `peerswarm peer health/capture/nudge/reset-breaker` | Tmux pane + process-tree spy and circuit-breaker control |
 | `peerswarm gh status/sync/import/pr-create` | Optional GitHub mirror (graceful offline operation) |
-| `peerswarm disk [--remotes]` / `peerswarm gc` | Disk visibility and list-only preview of Rust target & merged-worktree candidates (`--apply` disabled pending tracked-GC redesign) |
+| `peerswarm gh record-pr-operation` | Trusted local PR-number/item association and optional exact, causal receipt; link-only never marks activity read |
+| `peerswarm disk [--remotes]` / `peerswarm gc --plan`, `--apply`, `audit` | Disk visibility; working-set GC of non-live worktrees, task caches, builds, scratch and kache, with an audit row per removal |
 
 ## Documentation
 

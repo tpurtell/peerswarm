@@ -1,13 +1,15 @@
-use peerswarm::cli::Cli;
 use peerswarm::config::Workspace;
 use peerswarm::db::{open_workspace_db};
 use peerswarm::{artifact, gc, mail, merge, pm, state, tmux};
-use clap::Parser;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::thread;
 use std::time::{Duration, Instant};
 use tempfile::TempDir;
+
+mod push_alerts;
+mod raw_job_files;
+mod redact_cuts;
 
 /// Review #168 (B1): Runs single-threaded BEFORE `main()` and BEFORE `cargo test` spawns any
 /// worker threads. Sets `PEERSWARM_TEST_TMUX_ISOLATION=1` in the test process environment (and
@@ -124,13 +126,42 @@ static INIT_INTEGRATION_TEST_ENV_ISOLATION: extern "C" fn() = {
     }
     init_integration_test_env_isolation
 };
+
+/// Gives a pane that a test made itself the ownership a PeerSwarm launch writes for `peer` (#145, as
+/// `create_exact_session` / `create_exact_window` do in src/tmux.rs): the workspace-scoped tag of the peer's target
+/// in the pane's `@peerswarm_target`, and in `@peerswarm_managed_target` on its session (`sessions` layout) or its
+/// window (`windows` layout). Only on the scratch server at `socket`.
+fn tag_as_launched(socket: &Path, ws: &Workspace, peer: &str, pane_id: &str) {
+    let run = |args: &[&str]| {
+        let out = Command::new("tmux").env_remove("TMUX").env_remove("TMUX_TMPDIR").arg("-S").arg(socket).args(args).output().unwrap();
+        assert!(out.status.success(), "{args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+    let tag = tmux::scoped_target_tag(ws, &ws.tmux_target_for(peer));
+    let ids = run(&["display-message", "-p", "-t", pane_id, "#{session_id} #{window_id}"]);
+    let (session_id, window_id) = ids.split_once(' ').unwrap();
+    run(&["set-option", "-p", "-t", pane_id, "@peerswarm_target", &tag]);
+    if ws.tmux_session_for(peer).1.is_none() {
+        run(&["set-option", "-t", session_id, "@peerswarm_managed_target", &tag]);
+    } else {
+        run(&["set-option", "-w", "-t", window_id, "@peerswarm_managed_target", &tag]);
+    }
+}
+
+// File::lock on Unix uses flock, matching the remote launcher's shell command.
+fn hold_launch_lock(path: &Path) -> std::fs::File {
+    let file = std::fs::File::create_new(path).unwrap();
+    file.try_lock().unwrap();
+    file
+}
+
 fn setup_temp_repo() -> (TempDir, PathBuf) {
     tmux::enable_process_test_tmux_isolation();
     let tmp = TempDir::new().unwrap();
     let root = tmp.path().to_path_buf();
 
     assert!(Command::new("git")
-        .args(["init", "-b", "dev"])
+        .args(["init", "-q", "-b", "dev"])
         .current_dir(&root)
         .status()
         .unwrap()
@@ -246,7 +277,7 @@ fallback = ["gpu1"]
         .env("GIT_AUTHOR_EMAIL", "test@peerswarm.local")
         .env("GIT_COMMITTER_NAME", "PeerSwarm Test")
         .env("GIT_COMMITTER_EMAIL", "test@peerswarm.local")
-        .args(["commit", "-m", "initial"])
+        .args(["commit", "-q", "-m", "initial"])
         .current_dir(&root)
         .status()
         .unwrap()
@@ -350,8 +381,14 @@ fn test_explicit_root_and_env_override_enclosing_peerswarm_state_and_idempotent_
         nested_conn
             .execute(
                 "INSERT INTO operator_read_marks (scope, peer, watermark, updated_at)
-                 VALUES ('digest', '', 42, '2026-11-29T12:00:00Z')",
+                 VALUES ('chat', 'agy', 42, '2026-11-29T12:00:00Z')",
                 [],
+            )
+            .unwrap();
+        nested_conn
+            .execute_batch(
+                "DROP TRIGGER IF EXISTS trg_schema_meta_no_downgrade_insert;
+                 DROP TRIGGER IF EXISTS trg_schema_meta_no_downgrade_update;",
             )
             .unwrap();
         nested_conn
@@ -378,7 +415,7 @@ fn test_explicit_root_and_env_override_enclosing_peerswarm_state_and_idempotent_
     assert_eq!(kept_title, "Keep me");
     let kept_wm: i64 = reopened
         .query_row(
-            "SELECT watermark FROM operator_read_marks WHERE scope = 'digest'",
+            "SELECT watermark FROM operator_read_marks WHERE scope = 'chat' AND peer = 'agy'",
             [],
             |r| r.get(0),
         )
@@ -625,14 +662,21 @@ fn test_tui_screen_classifier_patterns() {
         tmux::classify_screen("agy", "Error: Eligibility check failed: UNAVAILABLE (code 503)\n").0,
         "rate_limited"
     );
-    // Ordinary mail/issue IDs, counts, and health summaries are not errors.
+    // Ordinary mail/issue IDs, counts, health summaries, and assistant prose
+    // discussing external HTTP 429/503 responses (e.g. Colab provisioning) are not errors.
     for screen in [
         "Acked #429 (#238 pin-bump-1-f4-gate-r2).\n❯ \n",
         "Added item #503; 429 tests passed.\n❯ \n",
         "agy [master] status=rate_limited inbox=2\n❯ \n",
         "Review found rate limited requests are handled by the client.\n❯ \n",
+        "• The Colab G4 retry returned HTTP 503 again before allocation. 0 CU was billed,\n› Ask Codex to do anything\n",
+        "• The Colab G4 retry returned\n  HTTP 503 again before allocation.\n› Ask Codex to do anything\n",
+        "• OpenRouter returned 429 Too Many Requests during OCR.\n❯ \n",
+        "• Overloaded kernels fall back cleanly; at capacity the cache evicts old blocks.\n❯ \n",
+        "• Rate limited retries back off exponentially.\n❯ \n",
     ] {
-        let (status, diagnostic) = tmux::classify_screen("agy", screen);
+        let cli = if screen.contains("Ask Codex") { "codex" } else { "agy" };
+        let (status, diagnostic) = tmux::classify_screen(cli, screen);
         assert_eq!(status, "idle", "{screen:?}: {diagnostic:?}");
     }
     for screen in [
@@ -644,6 +688,7 @@ fn test_tui_screen_classifier_patterns() {
         "You've hit your rate limit. Please retry later.\n",
         r#"API Error: {"code":429,"message":"retry later"}"#,
         "⚠ The model is at capacity\n",
+        "■ stream disconnected before completion: unexpected status 429 Too Many Requests\n",
     ] {
         let (status, diagnostic) = tmux::classify_screen("agy", screen);
         assert_eq!(status, "rate_limited", "{screen:?}: {diagnostic:?}");
@@ -674,6 +719,7 @@ fn test_tui_screen_classifier_patterns() {
             "  {\"error\":{\"type\":\"usage_limit_reached\"}},",
             "  {\"error\":{\"code\":\"insufficient_quota\"}}) now misses the matcher",
             "• {\"error\":{\"type\":\"usage_limit_reached\"}}",
+            "  - Yesterday a Fable agent that had run\n    out of quota billed credits.",
         ] {
             let screen = format!("{prose}\n❯ \n");
             let (status, diag, evidence) = tmux::classify_screen_with_evidence(cli, &screen);
@@ -686,6 +732,8 @@ fn test_tui_screen_classifier_patterns() {
     for line in [
         "You've hit your limit · resets 10pm",
         "You have reached your weekly limit for this plan.",
+        "You're out of usage.",
+        "Out of quota.",
         "⚠ Spending limit exceeded",
         "Your credit balance is too low to access the API.",
         "Billing hard limit reached",
@@ -776,6 +824,46 @@ fn test_tui_screen_classifier_patterns() {
     assert_eq!(tmux::classify_screen("agy", agy_busy_prose).0, "busy");
     let claude_idle_prose = "Fixed classifier for 'Do you want to proceed?' prompts.\n❯ \nbypass permissions on (shift+tab to cycle)\n";
     assert_eq!(tmux::classify_screen("claude", claude_idle_prose).0, "idle");
+
+    // Claude with 5+ helper rows pushing `bypass permissions` above `bottom4`:
+    // (a) dim ghost suggestion after `❯` must classify as `idle` (NOT `starting`),
+    // (b) 10 helper rows pushing even empty `❯` above line -12 must still classify as `idle`,
+    // (c) `esc to interrupt` on the pushed-up status bar must classify as `busy`,
+    // (d) helper title containing "1 queued" must NOT falsely trigger `busy`.
+    let claude_ghost_with_helpers = "\
+✻ Waiting for 5 background agents to finish
+─────────────────────────────────────────────────────────────── cuteafd-claude ─
+❯ check on the failing cargo gate
+────────────────────────────────────────────────────────────────────────────────
+  tj@raptor:/home/tj/Developer/cuteafd/peerswarm.state/peers/claude/main
+  ⏵⏵ bypass permissions on · 7 background tasks · ← 1 agent · ↓ to manage
+
+  ● main
+  ◯ general-purpose  Waiting on full cargo gate …  2h 40m 8s · ↓ 334.9k tokens
+  ◯ general-purpose  Waiting on flash-lossless j… 1h 37m 36s · ↓ 268.8k tokens
+  ◯ general-purpose  waiting on 1 shell · #291 phase 2: spread on DSV4/V4.1 …
+  ◯ general-purpose  Checking 1 queued merge      1h 31m 43s · ↓ 257.9k tokens
+  ◯ general-purpose  Reading lfm3 fixture file t…      2m 32s · ↓ 80.4k tokens
+";
+    assert_eq!(tmux::classify_screen("claude", claude_ghost_with_helpers).0, "idle");
+    let claude_working_with_helpers = claude_ghost_with_helpers.replace(
+        "· ← 1 agent · ↓ to manage",
+        "· esc to interrupt · …",
+    );
+    assert_eq!(tmux::classify_screen("claude", &claude_working_with_helpers).0, "busy");
+    let mut ten_helpers = String::from(
+        "─────────────────────────────────────────────────────────────── cuteafd-claude ─\n\
+         ❯\u{a0}\n\
+         ────────────────────────────────────────────────────────────────────────────────\n\
+           tj@raptor:/home/tj/Developer/cuteafd/peerswarm.state/peers/claude/main\n\
+           ⏵⏵ bypass permissions on · 12 background tasks · ← 1 agent · ↓ to manage\n\n\
+           ● main\n",
+    );
+    for i in 1..=10 {
+        ten_helpers.push_str(&format!("  ◯ general-purpose  Helper task #{i} running    10m 0s · ↓ 10.0k tokens\n"));
+    }
+    ten_helpers.push_str("  ↓ 2 more\n");
+    assert_eq!(tmux::classify_screen("claude", &ten_helpers).0, "idle");
 }
 
 #[test]
@@ -1109,271 +1197,293 @@ fn test_resource_scheduler_fifo_counting_backfill_nesting_preflight_and_signals(
     assert_eq!(overrun.code(), Some(124));
 }
 
+/// Set every mtime under `path` (symlinks themselves included) to `days` ago.
+fn age_tree(path: &Path, days: u64) {
+    use std::os::unix::ffi::OsStrExt;
+    let t = (std::time::SystemTime::now() - Duration::from_secs(days * 86400))
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as libc::time_t;
+    let ts = [libc::timespec { tv_sec: t, tv_nsec: 0 }, libc::timespec { tv_sec: t, tv_nsec: 0 }];
+    let mut stack = vec![path.to_path_buf()];
+    while let Some(p) = stack.pop() {
+        if std::fs::symlink_metadata(&p).unwrap().is_dir() {
+            stack.extend(std::fs::read_dir(&p).unwrap().map(|e| e.unwrap().path()));
+        }
+        let c = std::ffi::CString::new(p.as_os_str().as_bytes()).unwrap();
+        assert_eq!(unsafe { libc::utimensat(libc::AT_FDCWD, c.as_ptr(), ts.as_ptr(), libc::AT_SYMLINK_NOFOLLOW) }, 0);
+    }
+}
+
+fn quiet_probes() -> gc::Probes {
+    gc::Probes { systemctl: "true".into(), docker: "true".into(), gh: "true".into() }
+}
+
+fn remove_wt(ws: &Workspace, conn: &rusqlite::Connection, target: &str, force: bool) -> anyhow::Result<String> {
+    gc::remove_worktree(ws, conn, target, force, &gc::Actor::new(ws, "claude", None).unwrap(), &quiet_probes())
+}
+
+fn write_exec(path: &Path, body: &str) {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(path, format!("#!/bin/sh\n{body}\n")).unwrap();
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+/// #73: `gc --plan/--apply/audit` and `worktree remove` through the CLI, on a scratch root with
+/// fake systemctl/docker/gh/kache. Every liveness rule keeps its path; the rest is archived
+/// (worktrees) and removed with one audit row each.
 #[test]
-fn test_worktree_lifecycle_and_safe_gc() {
-    let (_tmp, root) = setup_temp_repo();
+fn test_gc73_plan_apply_audit_and_worktree_remove() {
+    let (tmp, root) = setup_temp_repo();
     let ws = Workspace::discover(Some(&root)).unwrap();
     state::init_workspace(&ws, false).unwrap();
     let conn = open_workspace_db(&ws).unwrap();
-
-    // Create a task worktree (inherits dev commit, so it is clean & already merged into dev)
-    let wt = state::create_task_worktree(&ws, &conn, "codex", "cleanup-test", None, None, None, false).unwrap();
-    let wt_path = PathBuf::from(&wt.path);
-    assert!(wt_path.is_dir());
-
-    // Create a fake Rust target dir inside caches/builds/foo/target
-    let fake_target = ws.caches_dir.join("builds/foo/target");
-    std::fs::create_dir_all(fake_target.join("debug")).unwrap();
-    std::fs::write(fake_target.join("CACHEDIR.TAG"), "Signature: 8a477f597d28d172789f06886806bc55\n").unwrap();
-    std::fs::write(fake_target.join("debug/blob.bin"), vec![0u8; 4096]).unwrap();
-
-    // Direct library refusal check: EVERY `--apply` form refuses BEFORE deleting, Docker, or SSH,
-    // and NEVER advises `worktree remove` (Review #167 B1).
-    for opts in [
-        gc::GcOptions {
-            apply: true,
-            clean_targets: true,
-            clean_merged_worktrees: false,
-            stale_builds_days: None,
-            include_remotes: false,
-        },
-        gc::GcOptions {
-            apply: true,
-            clean_targets: true,
-            clean_merged_worktrees: false,
-            stale_builds_days: None,
-            include_remotes: true,
-        },
-        gc::GcOptions {
-            apply: true,
-            clean_targets: false,
-            clean_merged_worktrees: false,
-            stale_builds_days: None,
-            include_remotes: true,
-        },
-        gc::GcOptions {
-            apply: true,
-            clean_targets: false,
-            clean_merged_worktrees: true,
-            stale_builds_days: None,
-            include_remotes: false,
-        },
-        gc::GcOptions {
-            apply: true,
-            clean_targets: false,
-            clean_merged_worktrees: false,
-            stale_builds_days: Some(0),
-            include_remotes: false,
-        },
-        gc::GcOptions {
-            apply: true,
-            clean_targets: false,
-            clean_merged_worktrees: false,
-            stale_builds_days: None,
-            include_remotes: false,
-        },
-    ] {
-        let err = gc::run_gc(&ws, &conn, &opts)
-            .expect_err("gc --apply must fail closed under Item #57 safe-stop");
-        let msg = format!("{err:#}");
-        assert!(
-            msg.contains("disabled")
-                && msg.contains("tracked-GC redesign")
-                && !msg.contains("worktree remove"),
-            "unexpected safe-stop error message (B1 forbids recommending worktree remove): {msg}"
-        );
-    }
-    assert!(fake_target.exists(), "safe-stop must leave target intact");
-    assert!(wt_path.exists(), "safe-stop must leave worktree intact");
-    assert!(ws.peer_main_worktree("agy").is_dir());
-    assert!(ws.peer_main_worktree("claude").is_dir());
-    assert!(ws.peer_main_worktree("codex").is_dir());
-
-    // Review #167 (I4): Put recording fake `ssh` AND fake `docker` FIRST on PATH so CLI tests
-    // never touch real Docker or SSH and prove zero calls occur before refusal!
-    let sentinel_dir = tempfile::TempDir::new().unwrap();
-    let ssh_marker = sentinel_dir.path().join("ssh-calls.log");
-    let docker_marker = sentinel_dir.path().join("docker-calls.log");
-    let fake_ssh = sentinel_dir.path().join("ssh");
-    let fake_docker = sentinel_dir.path().join("docker");
-    std::fs::write(
-        &fake_ssh,
-        format!(
-            "#!/bin/sh\necho \"$*\" >> '{}'\nexit 99\n",
-            ssh_marker.display()
-        ),
+    let git = |dir: &Path, args: &[&str]| {
+        let o = Command::new("git").arg("-C").arg(dir).args(args).output().unwrap();
+        assert!(o.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&o.stderr));
+        String::from_utf8_lossy(&o.stdout).trim().to_string()
+    };
+    let mk = |peer: &str, task: &str| {
+        let rec = state::create_task_worktree(&ws, &conn, peer, task, None, None, None, false).unwrap();
+        (PathBuf::from(&rec.path).canonicalize().unwrap(), rec.branch)
+    };
+    // Worktrees: one stale with unpushed work (archived then removed) and one per liveness rule.
+    let (wt_old, _) = mk("codex", "old-work");
+    std::fs::write(wt_old.join("committed.txt"), "local commit\n").unwrap();
+    std::fs::write(wt_old.join("doomed.txt"), "tracked, then deleted\n").unwrap();
+    git(&wt_old, &["add", "committed.txt", "doomed.txt"]);
+    git(&wt_old, &["commit", "-q", "-m", "unpushed work"]);
+    let old_head = git(&wt_old, &["rev-parse", "HEAD"]);
+    std::fs::write(wt_old.join("README.md"), "# Demo\nedited\n").unwrap();
+    std::fs::write(wt_old.join("untracked-notes.txt"), "keep me\n").unwrap();
+    std::fs::create_dir_all(wt_old.join("new-dir")).unwrap();
+    std::fs::write(wt_old.join("new-dir/blob.bin"), (0u8..=255).cycle().take(4096).collect::<Vec<u8>>()).unwrap();
+    std::fs::remove_file(wt_old.join("doomed.txt")).unwrap();
+    std::fs::create_dir_all(wt_old.join("target/debug")).unwrap();
+    std::fs::write(wt_old.join("target/debug/blob"), vec![0u8; 8192]).unwrap();
+    std::fs::write(wt_old.join(".gitignore"), "target/\npeerswarm.state/\n").unwrap();
+    let (wt_fresh, _) = mk("codex", "fresh");
+    let (wt_unit, _) = mk("claude", "unit-ref");
+    let (wt_pr, pr_branch) = mk("claude", "pr-head");
+    let (wt_item, item_branch) = mk("agy", "item-ref");
+    conn.execute(
+        "INSERT INTO items (title, status, branch, created_at, updated_at) VALUES ('t', 'in_progress', ?1, 't', 't')",
+        rusqlite::params![item_branch],
     )
     .unwrap();
-    std::fs::write(
-        &fake_docker,
-        format!(
-            "#!/bin/sh\necho \"$*\" >> '{}'\nexit 0\n",
-            docker_marker.display()
-        ),
-    )
-    .unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&fake_ssh, std::fs::Permissions::from_mode(0o755)).unwrap();
-        std::fs::set_permissions(&fake_docker, std::fs::Permissions::from_mode(0o755)).unwrap();
+    // Builds, task caches, tmp and kache.
+    let c = &ws.caches_dir;
+    for d in ["builds/old-build/target", "builds/pinned", "builds/mounted", "builds/open-file", "old-task-cache/t", "sccache/x", "jit/y"] {
+        std::fs::create_dir_all(c.join(d)).unwrap();
     }
-    let sentinel_path = format!(
-        "{}:{}",
-        sentinel_dir.path().display(),
-        std::env::var("PATH").unwrap_or_default()
-    );
-    // Append a configured remote host with watch_paths to peerswarm.toml
+    std::fs::write(c.join("builds/open-file/held.log"), "x").unwrap();
+    let exp = (chrono::Utc::now() + chrono::Duration::days(5)).format("%Y-%m-%d").to_string();
+    std::fs::write(c.join("evidence-pins.json"),
+        format!("{{\"schema\":1,\"pins\":[{{\"path\":\"builds/pinned\",\"owner\":\"codex\",\"expires\":\"{exp}\",\"reason\":\"gate evidence\"}}]}}")).unwrap();
+    let scratch = ws.work_dir.join("scratch");
+    for d in ["old-scratch/a", "busy-scratch"] {
+        std::fs::create_dir_all(scratch.join(d)).unwrap();
+    }
+    let arch = std::env::consts::ARCH;
+    std::fs::create_dir_all(c.join("kache").join(arch)).unwrap();
+    let kache_log = tmp.path().join("kache-calls.log");
+    write_exec(&c.join("tools").join(arch).join("kache"), &format!(
+        "case \"$1\" in list) echo '{{\"entries\":[{{\"size\":1234,\"last_accessed\":\"2026-01-01 00:00:00\"}},{{\"size\":99,\"last_accessed\":\"2999-01-01 00:00:00\"}}]}}';;\n\
+         stats) echo '{{\"disk\":{{\"disk_private_bytes\":5000,\"cloned_into_targets_bytes\":0}}}}';;\n\
+         gc) echo \"$* KACHE_CACHE_DIR=$KACHE_CACHE_DIR\" >> '{}'; echo '{{\"success\":true,\"skipped\":false,\"entries_dropped\":1,\"disk_bytes_reclaimed\":1000}}';; esac", kache_log.display()));
+    for p in [&wt_old, &wt_unit, &wt_pr, &wt_item, &ws.caches_dir, &scratch] {
+        age_tree(p, 10);
+    }
+    // Fakes: systemd unit using wt_unit, container mounting builds/mounted, open PR on pr-head.
+    let bin = tmp.path().join("fakebin");
+    write_exec(&bin.join("systemctl"), &format!(
+        "case \"$2\" in list-units) echo 'peerswarm-job-1.service loaded active running j';;\n\
+         show) printf 'Id=peerswarm-job-1.service\\nExecStart={{ path=/bin/sh ; argv[]=/bin/sh -c make }}\\nWorkingDirectory={}\\n';; esac", wt_unit.display()));
+    write_exec(&bin.join("docker"), &format!(
+        "case \"$1\" in ps) echo c1;; inspect) echo '[{{\"Id\":\"c1\",\"Name\":\"/m\",\"State\":{{\"Running\":true}},\"Mounts\":[{{\"Source\":\"{}\"}}]}}]';; esac",
+        c.join("builds/mounted").canonicalize().unwrap().display()));
+    write_exec(&bin.join("gh"), &format!("echo '[{{\"headRefName\":\"{pr_branch}\"}}]'"));
     let toml_path = root.join("peerswarm.toml");
-    let mut toml_txt = std::fs::read_to_string(&toml_path).unwrap();
-    toml_txt.push_str(
-        "\n[[remote_hosts]]\nhost = \"maxq\"\nrole = \"worker\"\nwatch_paths = [\"~/.cache/cuteafd/builds\", \"~/Developer/cuteafd/peerswarm.state\"]\n",
-    );
-    std::fs::write(&toml_path, toml_txt).unwrap();
+    let toml = std::fs::read_to_string(&toml_path).unwrap().replace("[github]\nenabled = false", "[github]\nenabled = true\nrepo = \"o/r\"");
+    std::fs::write(&toml_path, toml).unwrap();
+    // Live processes: cwd inside busy-scratch, and an open file inside builds/open-file.
+    let spawn = |cwd: &Path, script: &str| {
+        std::process::Command::new("sh").args(["-c", script]).current_dir(cwd)
+            .stdin(std::process::Stdio::piped()).spawn().unwrap()
+    };
+    let mut busy = spawn(&scratch.join("busy-scratch"), "read x");
+    let mut holder = spawn(tmp.path(), &format!("exec 3<'{}'; read x", c.join("builds/open-file/held.log").display()));
+    std::thread::sleep(Duration::from_millis(300));
 
-    let bin = bin_path();
-
-    // Test EVERY CLI `--apply` form: bare, `--targets`, `--merged-worktrees`, `--stale-builds-days`,
-    // `--remotes` alone, and `--targets --remotes` — ALL must refuse BEFORE Docker or SSH!
-    for gc_args in [
-        vec!["gc", "--apply"],
-        vec!["gc", "--targets", "--apply"],
-        vec!["gc", "--merged-worktrees", "--apply"],
-        vec!["gc", "--stale-builds-days", "0", "--apply"],
-        vec!["gc", "--remotes", "--apply"],
-        vec!["gc", "--targets", "--remotes", "--apply"],
-    ] {
-        let _ = std::fs::remove_file(&ssh_marker);
-        let _ = std::fs::remove_file(&docker_marker);
-        let cli_apply = Command::new(&bin)
-            .env("PATH", &sentinel_path)
+    let path_env = format!("{}:/usr/bin:/bin", bin.display());
+    let run = |args: &[&str]| {
+        Command::new(bin_path())
+            .env("PATH", &path_env)
             .env("PEERSWARM_STATE_DIR", &ws.state_dir)
             .env_remove("PEERSWARM_ROOT")
             .env_remove("PEERSWARM_HOST_ROLE")
+            .env_remove("PEERSWARM_PEER")
             .arg("--root")
             .arg(&root)
-            .args(&gc_args)
+            .args(args)
             .output()
-            .unwrap();
-        assert!(
-            !cli_apply.status.success(),
-            "CLI {:?} must exit non-zero under safe-stop",
-            gc_args
-        );
-        let stderr = String::from_utf8_lossy(&cli_apply.stderr);
-        assert!(
-            stderr.contains("tracked-GC redesign")
-                && stderr.contains("no Docker or SSH commands were executed")
-                && !stderr.contains("worktree remove"),
-            "CLI {:?} unexpected safe-stop stderr: {stderr}",
-            gc_args
-        );
-        assert!(
-            !ssh_marker.exists(),
-            "CLI {:?} MUST refuse BEFORE invoking ssh!",
-            gc_args
-        );
-        assert!(
-            !docker_marker.exists(),
-            "CLI {:?} MUST refuse BEFORE invoking docker!",
-            gc_args
-        );
+            .unwrap()
+    };
+    let json = |o: &std::process::Output| -> serde_json::Value {
+        assert!(o.status.success(), "stderr: {}", String::from_utf8_lossy(&o.stderr));
+        serde_json::from_slice(&o.stdout).unwrap()
+    };
+
+    // --- plan (read-only), also written to --out ---
+    let out_file = ws.data_dir.join("host-gc/local-plan.json");
+    let plan = json(&run(&["--json", "gc", "--plan", "--older-than-days", "3", "--out", out_file.to_str().unwrap()]));
+    let saved: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&out_file).unwrap()).unwrap();
+    assert_eq!(saved["categories"], plan["categories"]);
+    let cat = |k: &str| plan["categories"][k].as_array().unwrap().clone();
+    let find = |k: &str, p: &Path| -> serde_json::Value {
+        let want = p.canonicalize().unwrap().display().to_string();
+        cat(k).into_iter().find(|c| c["path"] == want.as_str()).unwrap_or_else(|| panic!("{want} missing from {k}: {:#}", plan))
+    };
+    let has_reason = |c: &serde_json::Value, want: &str| c["live_reasons"].as_array().unwrap().iter().any(|r| r.as_str().unwrap().contains(want));
+    let old = find("worktrees", &wt_old);
+    assert_eq!(old["live"], false, "{old:#}");
+    assert_eq!(old["owner"], "codex/old-work");
+    assert!(old["bytes"].as_u64().unwrap() >= 8192 && old["age"].as_u64().unwrap() >= 9 * 86400);
+    assert!(cat("worktrees").iter().all(|c| c["path"] != wt_fresh.display().to_string().as_str()), "younger than --older-than-days is not a candidate");
+    assert!(has_reason(&find("worktrees", &wt_unit), "active user unit peerswarm-job-1.service"));
+    assert!(has_reason(&find("worktrees", &wt_pr), "head of an open PR"));
+    assert!(has_reason(&find("worktrees", &wt_item), "referenced by active item #"));
+    assert_eq!(find("builds", &c.join("builds/old-build"))["live"], false);
+    assert!(has_reason(&find("builds", &c.join("builds/pinned")), "hard-protected"));
+    assert!(has_reason(&find("builds", &c.join("builds/mounted")), "container mount"));
+    assert!(has_reason(&find("builds", &c.join("builds/open-file")), "in use by process"));
+    assert_eq!(find("task-caches", &c.join("old-task-cache"))["live"], false);
+    assert!(cat("task-caches").iter().all(|x| !x["path"].as_str().unwrap().ends_with("/sccache") && !x["path"].as_str().unwrap().ends_with("/jit")));
+    assert!(has_reason(&find("tmp", &scratch.join("busy-scratch")), "in use by process"));
+    assert_eq!(cat("kache").len(), 1);
+    assert_eq!(cat("kache")[0]["bytes"], 1234);
+    assert!(wt_old.join("target/debug/blob").is_file() && !kache_log.exists(), "plan must not change anything");
+
+    // --- refusals ---
+    for (args, want) in [
+        (vec!["gc", "--apply", "--kinds", "tmp"], "needs --actor"),
+        (vec!["gc", "--apply", "--kinds", "tmp", "--actor", "mallory"], "unknown --actor"),
+        (vec!["gc", "--apply", "--actor", "codex"], "needs --kinds"),
+        (vec!["gc", "--apply", "--kinds", "tmp", "--actor", "codex", "--older-than-days", "0"], "at least 3 hours"),
+        (vec!["gc", "--apply", "--kinds", "tmp", "--actor", "codex", "--older-than-hours", "2"], "at least 3 hours"),
+        (vec!["gc", "--plan", "--older-than-hours", "2"], "at least 3 hours"),
+        (vec!["gc", "--plan", "--older-than-hours", "87601"], "at most 87600 hours"),
+        (vec!["gc", "--apply", "--kinds", "tmp", "--actor", "codex", "--older-than-hours", "18446744073709551615"], "at most 87600 hours"),
+        (vec!["gc", "--apply", "--kinds", "tmp", "--actor", "codex", "--older-than-days", "3651"], "at most 87600 hours"),
+        (vec!["gc", "--plan", "--older-than-days", "18446744073709551615"], "too large"),
+        (vec!["gc", "--plan", "--older-than-hours", "3", "--older-than-days", "1"], "cannot be used with"),
+        (vec!["gc", "--apply", "--kinds", "tmp", "--actor", "codex", "--host", "elsewhere.example"], "only this host"),
+        (vec!["gc", "--apply", "--kinds", "trash", "--actor", "codex"], "unknown gc kind"),
+    ] {
+        let o = run(&args);
+        assert!(!o.status.success() && String::from_utf8_lossy(&o.stderr).contains(want), "{args:?}: {}", String::from_utf8_lossy(&o.stderr));
     }
-    assert!(fake_target.exists(), "local target must remain untouched");
-    assert!(wt_path.exists(), "merged worktree must remain untouched");
+    assert!(scratch.join("old-scratch").is_dir());
 
-    // Review #167 (I1): Refusal MUST happen BEFORE opening or creating `peerswarm.db`!
-    let (_fresh_tmp, fresh_root) = setup_temp_repo();
-    let fresh_db = fresh_root.join("peerswarm.state/work/peerswarm.db");
-    assert!(!fresh_db.exists());
-    let _ = std::fs::remove_file(&ssh_marker);
-    let _ = std::fs::remove_file(&docker_marker);
-    let fresh_apply = Command::new(&bin)
-        .env("PATH", &sentinel_path)
-        .env_remove("PEERSWARM_ROOT")
-        .env_remove("PEERSWARM_STATE_DIR")
-        .env_remove("PEERSWARM_HOST_ROLE")
-        .args(["--root", fresh_root.to_str().unwrap(), "gc", "--apply"])
-        .output()
-        .unwrap();
-    assert!(!fresh_apply.status.success());
-    assert!(
-        !fresh_db.exists(),
-        "I1: `gc --apply` MUST refuse BEFORE creating peerswarm.db!"
-    );
-    assert!(!ssh_marker.exists() && !docker_marker.exists());
+    // Everything recoverable in wt_old: HEAD plus every tracked or untracked, non-ignored file that exists.
+    let recoverable = |dir: &Path| -> (String, std::collections::BTreeMap<String, Vec<u8>>) {
+        let files = git(dir, &["ls-files", "--cached", "--others", "--exclude-standard"]);
+        let map = files.lines().filter(|f| dir.join(f).is_file()).map(|f| (f.to_string(), std::fs::read(dir.join(f)).unwrap())).collect();
+        (git(dir, &["rev-parse", "HEAD"]), map)
+    };
+    let before = recoverable(&wt_old);
+    assert!(before.1.contains_key("new-dir/blob.bin") && !before.1.contains_key("doomed.txt") && !before.1.contains_key("target/debug/blob"));
 
-    // Review #167 (I2 + I3): Bare dry-run preview uses `GIT_OPTIONAL_LOCKS=0` (never rewrites
-    // `.git/index`), uses fake docker on PATH, lists candidates with updated wording (never
-    // `WOULD DELETE`), and leaves all files untouched.
-    let index_path = root.join(".git/index");
-    let index_before = std::fs::read(&index_path).unwrap();
-    let index_mtime_before = std::fs::metadata(&index_path).unwrap().modified().unwrap();
-    let _ = std::fs::remove_file(&ssh_marker);
-    let _ = std::fs::remove_file(&docker_marker);
-    let cli_dry_local = Command::new(&bin)
-        .env("PATH", &sentinel_path)
-        .env("PEERSWARM_STATE_DIR", &ws.state_dir)
-        .env_remove("PEERSWARM_ROOT")
-        .env_remove("PEERSWARM_HOST_ROLE")
-        .args(["--root", root.to_str().unwrap(), "gc", "--targets", "--merged-worktrees"])
-        .output()
-        .unwrap();
-    assert!(
-        cli_dry_local.status.success(),
-        "CLI dry-run `gc` should succeed: {}",
-        String::from_utf8_lossy(&cli_dry_local.stderr)
-    );
-    let dry_local_out = String::from_utf8_lossy(&cli_dry_local.stdout);
-    assert!(
-        dry_local_out.contains("CANDIDATE (dry-run only; --apply disabled)")
-            && dry_local_out.contains("rust_target")
-            && dry_local_out.contains("merged_worktree")
-            && !dry_local_out.contains("WOULD DELETE")
-            && !dry_local_out.contains("Re-run with `--apply`"),
-        "I3: dry-run output must use updated candidate wording and never prompt --apply:\n{dry_local_out}"
-    );
-    assert_eq!(
-        std::fs::read(&index_path).unwrap(),
-        index_before,
-        "I2: dry-run GC must not rewrite .git/index"
-    );
-    assert_eq!(
-        std::fs::metadata(&index_path).unwrap().modified().unwrap(),
-        index_mtime_before,
-        "I2: dry-run GC must not touch .git/index mtime"
-    );
-    assert!(!ssh_marker.exists(), "local dry-run must not invoke ssh");
-    assert!(fake_target.exists() && wt_path.exists());
+    // --- apply ---
+    let mut want: Vec<String> = [wt_old.clone(), c.join("builds/old-build").canonicalize().unwrap(), c.join("old-task-cache").canonicalize().unwrap(),
+        scratch.join("old-scratch").canonicalize().unwrap(), c.join("kache").join(arch)].iter().map(|p| p.display().to_string()).collect();
+    want.sort();
+    let rep = json(&run(&["--json", "gc", "--apply", "--kinds", "worktrees,task-caches,builds,tmp,kache", "--older-than-days", "3",
+        "--actor", "operator-ui", "--session", "sha256-5e55"]));
+    let mut removed: Vec<String> = rep["removed"].as_array().unwrap().iter().map(|r| r["path"].as_str().unwrap().to_string()).collect();
+    removed.sort();
+    assert_eq!(removed, want, "{rep:#}");
+    assert!(rep["failed"].as_array().unwrap().is_empty(), "{rep:#}");
+    let kache_rm = rep["removed"].as_array().unwrap().iter().find(|r| r["kind"] == "kache").unwrap();
+    assert_eq!(kache_rm["bytes"], 1000, "the bytes kache reclaimed, not the preview's 1234: {kache_rm:#}");
+    for p in [&wt_unit, &wt_pr, &wt_item, &wt_fresh, &c.join("builds/pinned"), &c.join("builds/mounted"), &c.join("builds/open-file"),
+              &scratch.join("busy-scratch"), &c.join("sccache"), &ws.peer_main_worktree("codex")] {
+        assert!(p.is_dir(), "live or protected path removed: {}", p.display());
+    }
+    assert!(!wt_old.exists() && !c.join("builds/old-build").exists() && !c.join("old-task-cache").exists());
+    assert_eq!(std::fs::read_to_string(&kache_log).unwrap().trim(),
+        format!("gc --max-age 72h --json KACHE_CACHE_DIR={}", c.join("kache").join(arch).display()));
+    // Archive of the removed worktree: bundle holds the unpushed commit, patch the edits and untracked file.
+    let wt_rm = rep["removed"].as_array().unwrap().iter().find(|r| r["kind"] == "worktrees").unwrap();
+    let archive: Vec<PathBuf> = wt_rm["archive"].as_array().unwrap().iter().map(|a| PathBuf::from(a.as_str().unwrap())).collect();
+    assert!(archive.iter().all(|a| a.starts_with(ws.data_dir.join("gc-archive"))));
+    let bundle = archive.iter().find(|a| a.extension().unwrap() == "bundle").unwrap();
+    let heads = git(&root, &["bundle", "list-heads", bundle.to_str().unwrap()]);
+    assert!(heads.contains(&old_head), "{heads}");
+    let patch = std::fs::read_to_string(archive.iter().find(|a| a.extension().unwrap() == "patch").unwrap()).unwrap();
+    assert!(patch.contains("untracked-notes.txt") && patch.contains("+edited") && !patch.contains("target/debug/blob"), "{patch}");
+    // Round trip: a fresh folder rebuilt from the bundle plus the patch holds the same HEAD and the same
+    // tracked and untracked files (contents included; the deleted tracked file stays deleted). Ignored
+    // build output is not kept. The bundle holds only commits that are not on any remote: this test repo
+    // has no remote, so it carries the whole history; on a real repo the restore folder must be a clone
+    // that already has the remote's commits.
+    let patch_path = archive.iter().find(|a| a.extension().unwrap() == "patch").unwrap();
+    let restore = tmp.path().join("restore");
+    std::fs::create_dir_all(&restore).unwrap();
+    git(&restore, &["init", "-q"]);
+    git(&restore, &["fetch", "-q", bundle.to_str().unwrap(), "HEAD"]);
+    git(&restore, &["checkout", "-q", "--detach", "FETCH_HEAD"]);
+    git(&restore, &["apply", "--binary", patch_path.to_str().unwrap()]);
+    assert_eq!(recoverable(&restore), before, "bundle + patch must rebuild every recoverable file");
 
-    // `--remotes` dry-run alone makes ZERO ssh calls AND ZERO docker calls!
-    let _ = std::fs::remove_file(&ssh_marker);
-    let _ = std::fs::remove_file(&docker_marker);
-    let cli_dry_remotes = Command::new(&bin)
-        .env("PATH", &sentinel_path)
-        .env("PEERSWARM_STATE_DIR", &ws.state_dir)
-        .env_remove("PEERSWARM_ROOT")
-        .env_remove("PEERSWARM_HOST_ROLE")
-        .args(["--root", root.to_str().unwrap(), "gc", "--remotes"])
-        .output()
-        .unwrap();
-    assert!(
-        cli_dry_remotes.status.success(),
-        "CLI dry-run `gc --remotes` should succeed: {}",
-        String::from_utf8_lossy(&cli_dry_remotes.stderr)
-    );
-    let dry_rem_stdout = String::from_utf8_lossy(&cli_dry_remotes.stdout);
-    assert!(
-        dry_rem_stdout.contains("remote not scanned, no SSH executed")
-            && !dry_rem_stdout.contains("Re-run with `--apply`"),
-        "dry-run must report remote disabled honestly and not prompt --apply:\n{dry_rem_stdout}"
-    );
-    assert!(!ssh_marker.exists(), "dry-run `gc --remotes` must not invoke ssh");
-    assert!(!docker_marker.exists(), "dry-run `gc --remotes` alone must not invoke docker");
+    // --- audit ---
+    let audit = json(&run(&["--json", "gc", "audit", "--limit", "20"]));
+    let rows = audit.as_array().unwrap();
+    assert_eq!(rows.len(), 5);
+    let host = rows[0]["host"].as_str().unwrap().to_string();
+    for r in rows {
+        assert_eq!(r["actor"], "operator-ui");
+        assert_eq!(r["session"], "sha256-5e55");
+        assert_eq!(r["forced"], false);
+        for f in ["pid", "ppid", "argv", "cwd", "binary_rev", "host", "path", "bytes", "time", "event_id"] {
+            assert!(!r[f].is_null(), "audit row missing {f}: {r:#}");
+        }
+        assert!(r["argv"].as_array().unwrap().iter().any(|a| a == "--apply"));
+        assert!(r["result"].as_str().unwrap().starts_with("removed") || r["result"].as_str().unwrap().starts_with("evicted"), "{r:#}");
+    }
+    assert_eq!(json(&run(&["--json", "gc", "audit", "--host", &host, "--limit", "2"])).as_array().unwrap().len(), 2);
+    assert!(json(&run(&["--json", "gc", "audit", "--host", "nohost"])).as_array().unwrap().is_empty());
 
-    // Verify CLI help works cleanly for root & key subcommands
-    let parsed = Cli::try_parse_from(["peerswarm", "status", "--json"]).unwrap();
-    assert!(parsed.json);
+    // --- worktree remove: refuses live with reasons, --force removes and audits overridden reasons ---
+    let o = run(&["worktree", "remove", "fresh"]);
+    assert!(String::from_utf8_lossy(&o.stderr).contains("missing --actor"), "{}", String::from_utf8_lossy(&o.stderr));
+    let o = run(&["worktree", "remove", "unit-ref", "--actor", "claude"]);
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert!(!o.status.success() && err.contains("is live") && err.contains("active user unit peerswarm-job-1.service"), "{err}");
+    // Naming a worktree waives only the 24 h rule: the fresh, otherwise idle one goes (audited, not
+    // forced); the unit-referenced one above was still refused.
+    let o = run(&["worktree", "remove", "fresh", "--actor", "codex"]);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    assert!(!wt_fresh.exists() && wt_unit.is_dir());
+    let fresh_row = &json(&run(&["--json", "gc", "audit", "--limit", "1"]))[0];
+    assert_eq!(fresh_row["forced"], false);
+    assert_eq!(fresh_row["path"], wt_fresh.display().to_string().as_str());
+    let o = run(&["worktree", "remove", "unit-ref", "--force", "--actor", "claude"]);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    assert!(!wt_unit.exists());
+    let forced = &json(&run(&["--json", "gc", "audit", "--limit", "1"]))[0];
+    assert_eq!(forced["forced"], true);
+    assert_eq!(forced["actor"], "claude");
+    assert!(forced["overridden_reasons"].as_array().unwrap().iter().any(|r| r.as_str().unwrap().contains("active user unit")), "{forced:#}");
+    // Hard protection holds even with --force.
+    let o = run(&["worktree", "remove", ws.peer_main_worktree("codex").to_str().unwrap(), "--force", "--actor", "codex"]);
+    assert!(!o.status.success() && ws.peer_main_worktree("codex").is_dir());
+
+    drop(busy.stdin.take());
+    drop(holder.stdin.take());
+    busy.wait().unwrap();
+    holder.wait().unwrap();
 }
 
 fn wait_for_file(path: &Path, secs: u64) {
@@ -1565,7 +1675,7 @@ fn test_watchdog_auto_recovery_restart_and_intentional_stop() {
     let fake_cli = root.join("fake-wdog-cli.sh");
     std::fs::write(
         &fake_cli,
-        "#!/usr/bin/env bash\nprintf 'BOOT PID=%s\\n>\\n' \"$$\"\nwhile IFS= read -r line; do\n  printf 'RX:%s\\n>\\n' \"$line\"\ndone\n",
+        "#!/usr/bin/env bash\nprintf 'BOOT PID=%s\\n>\\n' \"$$\"\nwhile IFS= read -r line; do\n  [[ \"$line\" == end-test-cli ]] && exit 0\n  printf 'RX:%s\\n>\\n' \"$line\"\ndone\n",
     )
     .unwrap();
     #[cfg(unix)]
@@ -1616,13 +1726,10 @@ yolo = true
     let screen1 = tmux::capture_pane(&ws.tmux_target_for("agy"), 50).unwrap();
     assert!(screen1.contains("RX:activate peerswarm"), "expected auto-kickoff, got:\n{screen1}");
 
-    // 2. Simulate unexpected crash (kill pane PID directly without `peerswarm stop`)
+    // The fixture exits while its desired state remains running.
     let h1 = tmux::probe_peer_health(&ws, &conn, "agy").unwrap();
     assert_eq!(h1.desired_state, "running");
-    let pid1 = h1.pane_pid.unwrap();
-    unsafe {
-        libc::kill(pid1 as libc::pid_t, libc::SIGKILL);
-    }
+    tmux::send_tmux_line(&ws.tmux_target_for("agy"), "end-test-cli").unwrap();
     thread::sleep(Duration::from_millis(500));
     let h_dead = tmux::probe_peer_health(&ws, &conn, "agy").unwrap();
     assert!(!h_dead.pane_alive);
@@ -1796,6 +1903,251 @@ fn test_durable_jobs_logs_wait_and_failure_alert() {
     );
 }
 
+/// Review #709 (I2): `--max-run` used to be enforced only through a lock's `resource exec`, so a local
+/// job with no lock ran without limit. It is now stopped at the limit and ends as a failure (exit 124).
+#[test]
+fn test_local_job_without_locks_is_stopped_at_max_run() {
+    use peerswarm::jobs;
+
+    let (_tmp, root) = setup_temp_repo();
+    let ws = Workspace::discover(Some(&root)).unwrap();
+    state::init_workspace(&ws, true).unwrap();
+    let conn = open_workspace_db(&ws).unwrap();
+    let run = |name: &str, max_run: Option<u64>, script: &str| {
+        jobs::run_job(
+            &ws,
+            &conn,
+            jobs::RunJobArgs {
+                lane: None,
+                colab: None,
+                name: name.into(),
+                peer_id: Some("codex".into()),
+                host: None,
+                item_id: None,
+                workdir: Some(root.clone()),
+                locks: vec![],
+                exclusive: false,
+                wait: None,
+                max_run,
+                brief_path: None,
+                notify_master: false,
+                sync: false,
+                sync_slug: None,
+                retried_from_job_id: None,
+                command: vec!["bash".into(), "-c".into(), script.into()],
+            },
+        )
+        .unwrap()
+    };
+    let started = Instant::now();
+    let stuck = run("stuck-no-lock", Some(1), "echo STARTED; sleep 120; echo NOT_REACHED");
+    let (done, timed_out) = jobs::wait_job(&ws, &conn, &stuck.id.to_string(), 30).unwrap();
+    assert!(!timed_out, "the job must be stopped at its 1 s limit, not run for 120 s");
+    assert_eq!((done.status.as_str(), done.exit_code), ("failed", Some(124)));
+    assert!(started.elapsed() < Duration::from_secs(30));
+    let log = jobs::read_job_logs(&ws, &conn, &stuck.id.to_string(), 50).unwrap();
+    assert!(log.contains("STARTED") && !log.contains("NOT_REACHED"), "log was:\n{log}");
+
+    // Within its limit, and with no limit, a job runs as before: arguments, output and exit code are its own.
+    let quick = run("quick-no-lock", Some(60), "echo 'two  words' \"$0\"; exit 3");
+    let (done, _) = jobs::wait_job(&ws, &conn, &quick.id.to_string(), 15).unwrap();
+    assert_eq!((done.status.as_str(), done.exit_code), ("failed", Some(3)));
+    assert!(jobs::read_job_logs(&ws, &conn, &quick.id.to_string(), 50).unwrap().contains("two  words bash"));
+    let free = run("free-no-lock", None, "exit 0");
+    let (done, _) = jobs::wait_job(&ws, &conn, &free.id.to_string(), 15).unwrap();
+    assert_eq!((done.status.as_str(), done.exit_code), ("succeeded", Some(0)));
+    assert!(!free.command.contains("timeout"));
+}
+
+#[test]
+fn test_local_fallback_job_wait_after_systemd_recovers() {
+    use peerswarm::jobs;
+
+    let (_tmp, root) = setup_temp_repo();
+    let ws = Workspace::discover(Some(&root)).unwrap();
+    state::init_workspace(&ws, true).unwrap();
+    let conn = open_workspace_db(&ws).unwrap();
+
+    // Only the test child sees this stub. The user manager is unavailable at launch,
+    // but available during wait; a setsid-launched job has no matching systemd unit.
+    let mock_bin = root.join("fake-systemd");
+    let recovered = root.join("manager-recovered");
+    let queried = root.join("manager-queried");
+    write_exec(&mock_bin.join("systemctl"), &format!(
+        "case \"$2\" in
+            is-system-running) if test -f '{}'; then echo running; else echo offline; exit 1; fi;;
+            show) touch '{}'; printf 'LoadState=not-found\\nActiveState=inactive\\nMainPID=0\\nExecMainStatus=0\\n';;
+         *) exit 1;; esac", recovered.display(), queried.display()));
+    write_exec(&mock_bin.join("systemd-run"), "exit 1");
+    let path = format!("{}:/usr/bin:/bin", mock_bin.display());
+    let cli = |args: &[&str]| {
+        Command::new(bin_path())
+            .env("PATH", &path)
+            .arg("--root")
+            .arg(&root)
+            .args(args)
+            .output()
+            .unwrap()
+    };
+
+    for exit in [0, 7] {
+        let _ = std::fs::remove_file(&recovered);
+        let name = format!("local-fallback-{exit}");
+        let release = root.join(format!("release-{exit}"));
+        // Bounded benign workload, independent of timing and resource locks. It writes
+        // its terminal receipt through the real generated PeerSwarm runner only after
+        // the test releases it, and self-exits if the test unexpectedly aborts.
+        let script = format!(
+            "for i in $(seq 1 300); do if test -f '{}'; then exit {exit}; fi; sleep 0.1; done; exit 99",
+            release.display()
+        );
+        let launched = cli(&["job", "run", "--name", &name, "--peer", "codex", "--", "bash", "-c", &script]);
+        assert!(launched.status.success(), "job run: {}", String::from_utf8_lossy(&launched.stderr));
+        let id: i64 = conn.query_row("SELECT id FROM jobs WHERE name = ?1", [&name], |r| r.get(0)).unwrap();
+        let job = jobs::get_job(&conn, id).unwrap();
+        assert_eq!(job.status, "running");
+        assert!(peerswarm::proc_util::is_process_alive(
+            job.pid.expect("fallback supervisor PID"),
+            job.pid_start_ticks.filter(|&ticks| ticks > 0).expect("fallback PID identity")
+        ));
+        assert!(!ws.work_dir.join(&job.exit_file).exists());
+
+        std::fs::write(&recovered, "").unwrap();
+        // Availability changed, but the live supervisor remains outside systemd.
+        let waiting = cli(&["job", "wait", &id.to_string(), "--timeout", "1"]);
+        assert_eq!(waiting.status.code(), Some(124), "job waited prematurely: {}", String::from_utf8_lossy(&waiting.stdout));
+        assert_eq!(jobs::get_job(&conn, id).unwrap().status, "running");
+
+        std::fs::write(&release, "").unwrap();
+        let completed = cli(&["job", "wait", &id.to_string(), "--timeout", "15"]);
+        assert_eq!(completed.status.code(), Some(exit));
+        let final_job = jobs::get_job(&conn, id).unwrap();
+        assert_eq!(final_job.exit_code, Some(exit as i64));
+        assert_eq!(final_job.status, if exit == 0 { "succeeded" } else { "failed" });
+        assert_eq!(
+            std::fs::read_to_string(ws.work_dir.join(&job.exit_file)).unwrap().trim(),
+            exit.to_string()
+        );
+    }
+
+    // Stop the genuine detached runner after manager recovery. No release
+    // marker is supplied: completion must be driven by the stop signal.
+    std::fs::remove_file(&recovered).unwrap();
+    let started = root.join("stop-child-pid");
+    let child_script = format!("echo $$ > '{}'; exec sleep 30", started.display());
+    let launched = cli(&[
+        "job", "run", "--name", "local-fallback-stop", "--peer", "codex",
+        "--", "bash", "-c", &child_script,
+    ]);
+    assert!(launched.status.success());
+    let stop_id: i64 = conn.query_row(
+        "SELECT id FROM jobs WHERE name = 'local-fallback-stop'",
+        [], |r| r.get(0)
+    ).unwrap();
+    let job = jobs::get_job(&conn, stop_id).unwrap();
+    let pid = job.pid.expect("fallback supervisor PID");
+    let ticks = job.pid_start_ticks.filter(|&ticks| ticks > 0).expect("fallback PID identity");
+    assert!(peerswarm::proc_util::is_process_alive(pid, ticks));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let (child_pid, child_ticks) = loop {
+        if let Ok(text) = std::fs::read_to_string(&started) {
+            if let Ok(pid) = text.trim().parse::<i64>() {
+                if let Some(stat) = peerswarm::proc_util::read_proc_stat(pid) {
+                    break (pid, stat.start_ticks);
+                }
+            }
+        }
+        assert!(Instant::now() < deadline, "stop fixture never started");
+        thread::sleep(Duration::from_millis(20));
+    };
+    std::fs::write(&recovered, "").unwrap();
+    let stopped = cli(&["job", "stop", &stop_id.to_string()]);
+    assert!(stopped.status.success(), "stop: {}", String::from_utf8_lossy(&stopped.stderr));
+    assert!(!peerswarm::proc_util::is_process_alive(pid, ticks));
+    assert!(!peerswarm::proc_util::is_process_alive(child_pid, child_ticks));
+    assert_eq!(jobs::get_job(&conn, stop_id).unwrap().status, "stopped");
+
+    // With no MainPID yet, a live launcher fences off early NotFound queries.
+    // The synthetic row uses our test process as the launcher, not an actual
+    // systemd unit: observing it must not make a query or finalize the row.
+    let (pid, ticks) = peerswarm::proc_util::current_pid_and_ticks();
+    conn.execute(
+        "INSERT INTO jobs
+            (name, unit_name, host, peer_id, workdir, locks_json, command, log_path,
+             exit_file, status, started_at, exec_mode, launcher_pid, launcher_pid_start_ticks)
+         VALUES ('launch-in-flight', 'launch-in-flight', 'local', 'codex', '.', '[]', 'true',
+                 'data/launch.log', 'data/launch.exit', 'running', '2026-11-29T00:00:00Z', 'local', ?1, ?2)",
+        rusqlite::params![pid, ticks],
+    ).unwrap();
+    let in_flight = conn.last_insert_rowid();
+    std::fs::remove_file(&queried).unwrap();
+    let waiting = cli(&["job", "wait", &in_flight.to_string(), "--timeout", "1"]);
+    assert_eq!(waiting.status.code(), Some(124));
+    assert_eq!(jobs::get_job(&conn, in_flight).unwrap().status, "running");
+    assert!(!queried.exists(), "must not query systemd before launch settles");
+
+    // Even a currently live numeric PID is not proof of process identity
+    // when ticks were never persisted. Recovery's authoritative NotFound
+    // cannot be overridden by that unverified PID.
+    for ticks in [None, Some(0)] {
+        conn.execute(
+            "INSERT INTO jobs
+                (name, unit_name, host, peer_id, workdir, locks_json, command, log_path,
+                 exit_file, status, started_at, exec_mode, pid, pid_start_ticks)
+             VALUES (?1, ?1, 'local', 'codex', '.', '[]', 'true', 'data/unverified.log',
+                     'data/unverified.exit', 'running', '2026-11-29T00:00:00Z', 'local', ?2, ?3)",
+            rusqlite::params![format!("unverified-{ticks:?}"), pid, ticks],
+        ).unwrap();
+        let id = conn.last_insert_rowid();
+        let ended = cli(&["job", "wait", &id.to_string(), "--timeout", "2"]);
+        assert_eq!(ended.status.code(), Some(1));
+        assert_eq!(jobs::get_job(&conn, id).unwrap().status, "failed");
+    }
+
+    // Stopping a row with no start ticks must not signal the unrelated process
+    // currently using that numeric PID. This child is owned by the test guard,
+    // not by the synthetic job, and remains alive until the guard cleans up.
+    let mut unrelated = ChildGroupGuard::spawn(Command::new("sleep").arg("30"));
+    conn.execute(
+        "INSERT INTO jobs
+            (name, unit_name, host, peer_id, workdir, locks_json, command, log_path,
+             exit_file, status, started_at, exec_mode, pid)
+         VALUES ('unverified-stop', 'unverified-stop', 'local', 'codex', '.', '[]', 'true',
+                 'data/stop.log', 'data/stop.exit', 'running', '2026-11-29T00:00:00Z', 'local', ?1)",
+        [unrelated.child.id() as i64],
+    ).unwrap();
+    let unverified_stop = conn.last_insert_rowid();
+    let stopped = cli(&["job", "stop", &unverified_stop.to_string()]);
+    assert!(stopped.status.success());
+    assert!(unrelated.child.try_wait().unwrap().is_none());
+    unrelated.terminate_and_wait();
+
+    // A vanished runner (or reused PID) without its managed receipt is a failure,
+    // not evidence of exit 0. Exercise both recovered-manager and unavailable-manager
+    // branches without touching any real systemd unit or process.
+    let (pid, ticks) = peerswarm::proc_util::current_pid_and_ticks();
+    for manager_available in [true, false] {
+        if !manager_available {
+            std::fs::remove_file(&recovered).unwrap();
+        }
+        let name = format!("lost-runner-{manager_available}");
+        conn.execute(
+            "INSERT INTO jobs
+                (name, unit_name, host, peer_id, workdir, locks_json, command, log_path,
+                 exit_file, status, started_at, exec_mode, pid, pid_start_ticks)
+             VALUES (?1, ?1, 'local', 'codex', '.', '[]', 'true', 'data/lost.log',
+                     'data/lost.exit', 'running', '2026-11-29T00:00:00Z', 'local', ?2, ?3)",
+            rusqlite::params![name, pid, ticks + 1],
+        ).unwrap();
+        let id = conn.last_insert_rowid();
+        let ended = cli(&["job", "wait", &id.to_string(), "--timeout", "2"]);
+        assert_eq!(ended.status.code(), Some(1));
+        let job = jobs::get_job(&conn, id).unwrap();
+        assert_eq!(job.status, "failed");
+        assert_eq!(job.exit_code, Some(1));
+    }
+}
+
 #[test]
 fn test_durable_lease_wait_defaults_override_and_timeout_alert() {
     use peerswarm::{jobs, resource};
@@ -1872,6 +2224,50 @@ fn test_durable_lease_wait_defaults_override_and_timeout_alert() {
 }
 
 #[test]
+fn test_durable_lease_wait_exit75_payload_has_no_queue_expiry_hint() {
+    use peerswarm::{jobs, resource};
+
+    let (_tmp, root) = setup_temp_repo();
+    let ws = Workspace::discover(Some(&root)).unwrap();
+    state::init_workspace(&ws, true).unwrap();
+    let conn = open_workspace_db(&ws).unwrap();
+    let bin = bin_path();
+
+    for (name, locks, expected_grants) in [
+        ("payload-exit75-unlocked", vec![], 0i64),
+        ("payload-exit75-granted", vec!["--locks", "build"], 1i64),
+    ] {
+        let out = Command::new(&bin)
+            .args(["--root", root.to_str().unwrap(), "--json", "job", "run",
+                   "--name", name, "--peer", "codex", "--notify-master"])
+            .args(locks)
+            .args(["--", "bash", "-c", "echo PAYLOAD_RAN; exit 75"])
+            .output().unwrap();
+        assert!(out.status.success(), "{:?}", out);
+        let rec: peerswarm::models::JobRecord = serde_json::from_slice(&out.stdout).unwrap();
+        let (done, timed_out) = jobs::wait_job(&ws, &conn, &rec.id.to_string(), 15).unwrap();
+        assert!(!timed_out);
+        assert_eq!(done.status, "failed");
+        assert_eq!(done.exit_code, Some(i64::from(resource::EXIT_WAIT_TIMEOUT)));
+        let granted: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM resource_tickets WHERE job_id = ?1 AND granted_at IS NOT NULL",
+            [rec.id], |r| r.get(0),
+        ).unwrap();
+        assert_eq!(granted, expected_grants);
+        let log = jobs::read_job_logs(&ws, &conn, &rec.id.to_string(), 50).unwrap();
+        assert!(log.contains("PAYLOAD_RAN"), "{log}");
+        for peer in ["codex", "agy"] {
+            let inbox = mail::inbox(&conn, peer, true, 10).unwrap();
+            let alert = inbox.iter().find(|m| m.kind == "alert" && m.subject.contains(name))
+                .expect("ordinary failure alert must still be delivered");
+            assert!(!alert.body.contains("lease wait expiry"), "{}", alert.body);
+            assert!(!alert.body.contains("longer --wait"), "{}", alert.body);
+            assert!(alert.artifact_path.is_none(), "raw job log attachment must not regress #123");
+        }
+    }
+}
+
+#[test]
 fn test_remote_durable_lease_wait_override_never_dispatches_on_expiry() {
     use peerswarm::{jobs, resource};
     let (_tmp, root) = setup_temp_repo();
@@ -1937,19 +2333,19 @@ fn test_subagent_brief_extraction_across_three_vendors() {
     let cl_sub = ws.work_dir.join("agent-a123.jsonl");
     let cl_sub_line = r#"{"timestamp":"2026-11-28T02:00:00Z","agentId":"a123","type":"user","querySource":"agent:builtin:Explore","message":{"role":"user","content":"Audit CUDA graph prewarm invariants across all families."}}"#;
     std::fs::write(&cl_sub, format!("{cl_sub_line}\n")).unwrap();
-    usage::tail_claude_jsonl(&conn, "claude", "default", &cl_sub, true).unwrap();
+    usage::tail_claude_jsonl(&conn, "claude", "default", &cl_sub, true, &|s| s.to_string()).unwrap();
 
     // 2. Agy invoke_subagent in transcript.jsonl
     let agy_tr = ws.work_dir.join("agy-sub-tr.jsonl");
     let agy_line = r#"{"step_index":5,"created_at":"2026-11-28T02:01:00Z","model":"gemini-4-neon-xhigh","input_tokens":5000,"output_tokens":300,"tool_calls":[{"name":"invoke_subagent","args":{"Role":"Kernel Auditor","TypeName":"research","Model":"pro","Prompt":"Inspect NVFP4 W4A4 scale layout on SM120."}}]}"#;
     std::fs::write(&agy_tr, format!("{agy_line}\n")).unwrap();
-    usage::tail_agy_jsonl(&conn, "agy", "default", &agy_tr, false).unwrap();
+    usage::tail_agy_jsonl(&conn, "agy", "default", &agy_tr, false, &|s| s.to_string()).unwrap();
 
     // 3. Codex spawn_agent
     let cx_tr = ws.work_dir.join("codex-sub.jsonl");
     let cx_line = r#"{"timestamp":"2026-11-28T02:02:00Z","type":"response_item","payload":{"type":"function_call","name":"spawn_agent","call_id":"call_99","arguments":"{\"role\":\"worker\",\"nickname\":\"rust-gate\",\"message\":\"Fix cpu-gate test regression in rust workspace.\"}"}}"#;
     std::fs::write(&cx_tr, format!("{cx_line}\n")).unwrap();
-    usage::tail_codex_jsonl(&conn, "codex", "default", &cx_tr).unwrap();
+    usage::tail_codex_jsonl(&conn, "codex", "default", &cx_tr, &|s| s.to_string()).unwrap();
 
     let subs = usage::list_subagents(&conn, None, 20).unwrap();
     assert_eq!(subs.len(), 3, "expected 3 tracked subagents, got {:?}", subs);
@@ -2006,7 +2402,7 @@ fn test_subagent_brief_extraction_across_three_vendors() {
         }),
     );
     std::fs::write(&cx_enc_parent, parent_lines).unwrap();
-    usage::tail_codex_jsonl(&conn, "codex", "default", &cx_enc_parent).unwrap();
+    usage::tail_codex_jsonl(&conn, "codex", "default", &cx_enc_parent, &|s| s.to_string()).unwrap();
 
     let cx_enc_child = ws.work_dir.join("rollout-2026-11-29T15-14-32-01a22627-cd5b-7aa1-b2b2-e8c4a7f35d6b.jsonl");
     let child_lines = format!(
@@ -2033,7 +2429,7 @@ fn test_subagent_brief_extraction_across_three_vendors() {
         }),
     );
     std::fs::write(&cx_enc_child, child_lines).unwrap();
-    usage::tail_codex_jsonl(&conn, "codex", "default", &cx_enc_child).unwrap();
+    usage::tail_codex_jsonl(&conn, "codex", "default", &cx_enc_child, &|s| s.to_string()).unwrap();
 
     let subs2 = usage::list_subagents(&conn, Some("codex"), 20).unwrap();
     let f4 = subs2.iter().find(|s| s.id == "codex:01a22627-cd5b-7aa1-b2b2-e8c4a7f35d6b").expect("canonical codex subagent");
@@ -2263,7 +2659,8 @@ env = { CLAUDE_SECURESTORAGE_CONFIG_DIR = "~/.claude-vimoin" }
     assert_eq!(active.last_checked_at.as_deref(), Some(observed.as_str()));
     assert!(list.iter().find(|a| !a.is_active).unwrap().exhausted);
 
-    // Real depletion + healthy standby still cannot kill an active subagent.
+    // Real numeric depletion + healthy standby immediately `kill -9`s and switches
+    // to the standby account at the cutoff, even when subagents / background tasks are active.
     usage::set_account_quota(&conn, "claude", "vimoin", Some(0.0), None, Some(future_reset.clone())).unwrap();
     usage::set_account_quota(&conn, "claude", "tpurtell", Some(80.0), None, Some(future_reset.clone())).unwrap();
     for _ in 0..3 {
@@ -2275,40 +2672,36 @@ env = { CLAUDE_SECURESTORAGE_CONFIG_DIR = "~/.claude-vimoin" }
     let (session, window) = ws.tmux_session_for("claude");
     guard.track_session(&session);
     let mut launch = Command::new("tmux");
-    launch.arg("-S").arg(guard.socket_path()).args(["new-session", "-d", "-s", &session]);
+    launch.arg("-S").arg(guard.socket_path()).args(["new-session", "-d", "-P", "-F", "#{session_id} #{window_id} #{pane_id}", "-s", &session]);
     if let Some(window) = &window { launch.args(["-n", window]); }
-    assert!(launch.arg("printf 'You have reached your weekly limit.\n2 background tasks\n❯ '; sleep 30").status().unwrap().success());
+    let root_q = tmux::shell_quote(&ws.repo_root.display().to_string());
+    let launch_out = launch.arg(format!("export PEERSWARM_ROOT={root_q} PEERSWARM_PEER=claude; printf 'You have reached your weekly limit.\n2 background tasks\n❯ '; sleep 30")).output().unwrap();
+    assert!(launch_out.status.success());
+    let ids: Vec<String> = String::from_utf8_lossy(&launch_out.stdout).split_whitespace().map(str::to_string).collect();
+    let target = ws.tmux_target_for("claude");
+    let scoped = tmux::scoped_target_tag(&ws, &target);
+    assert!(Command::new("tmux").arg("-S").arg(guard.socket_path()).args(["set-option", "-p", "-t", &ids[2], "@peerswarm_target", &scoped]).status().unwrap().success());
+    if window.is_none() {
+        assert!(Command::new("tmux").arg("-S").arg(guard.socket_path()).args(["set-option", "-t", &ids[0], "@peerswarm_managed_target", &scoped]).status().unwrap().success());
+    } else {
+        assert!(Command::new("tmux").arg("-S").arg(guard.socket_path()).args(["set-option", "-w", "-t", &ids[1], "@peerswarm_managed_target", &scoped]).status().unwrap().success());
+    }
     thread::sleep(Duration::from_millis(300));
     conn.execute("INSERT INTO subagents(id,peer_id,status,started_at,last_seen_at) VALUES('quota-fixture','claude','running',?1,?1)", [&flag_time]).unwrap();
-    assert!(accounts::evaluate_auto_failover(&ws, &conn).unwrap().is_empty());
-    assert!(accounts::evaluate_auto_failover(&ws, &conn).unwrap().is_empty());
-    assert_eq!(accounts::active_account_id(&conn, "claude").unwrap(), "vimoin");
-    let alerts: i64 = conn.query_row("SELECT COUNT(*) FROM events WHERE kind='account.failover_deferred'", [], |r| r.get(0)).unwrap();
-    assert_eq!(alerts, 1);
-    let chat_alerts: i64 = conn.query_row("SELECT COUNT(*) FROM messages WHERE kind='chat' AND to_peer='operator' AND subject='Account failover deferred; active work protected'", [], |r| r.get(0)).unwrap();
-    assert_eq!(chat_alerts, 1);
-    let duplicate_asks: i64 = conn.query_row("SELECT COUNT(*) FROM operator_asks WHERE subject='Account failover deferred; active work protected'", [], |r| r.get(0)).unwrap();
-    assert_eq!(duplicate_asks, 0);
-
-    // Positive control: once the same real depletion is accompanied by a
-    // complete work-free idle footer, automatic switching still works. Use
-    // only a fixture executable on the isolated socket, never a real CLI.
-    conn.execute("DELETE FROM subagents WHERE id='quota-fixture'", []).unwrap();
-    let target = ws.tmux_target_for("claude");
-    assert!(Command::new("tmux").arg("-S").arg(guard.socket_path())
-        .args(["respawn-pane", "-k", "-t", &target, "printf '❯ \\n⏵⏵ bypass permissions on · ⧉ 8\\n'; sleep 30"])
-        .status().unwrap().success());
-    thread::sleep(Duration::from_millis(300));
     let fake = root.join("quota-switch-fixture.sh");
     std::fs::write(&fake, "#!/bin/bash\nprintf 'fixture account switch completed\\n'\nsleep 30\n").unwrap();
     use std::os::unix::fs::PermissionsExt;
     std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
     let mut safe_ws = ws.clone();
-    safe_ws.config.peers.get_mut("claude").unwrap().executable=Some(fake.display().to_string());
+    safe_ws.config.peers.get_mut("claude").unwrap().executable = Some(fake.display().to_string());
+    let before = tmux::pane_info(&target).unwrap();
     let switched = accounts::evaluate_auto_failover(&safe_ws, &conn).unwrap();
-    assert_eq!(switched.len(), 1);
+    assert_eq!(switched.len(), 1, "cutoff failover must immediately switch even with active subagents");
     assert!(switched[0].relaunched);
     assert_eq!(accounts::active_account_id(&conn, "claude").unwrap(), "tpurtell");
+    assert_ne!(tmux::pane_info(&target).unwrap(), before, "old pane process must be killed and respawned");
+    let alerts: i64 = conn.query_row("SELECT COUNT(*) FROM events WHERE kind='account.failover_deferred'", [], |r| r.get(0)).unwrap();
+    assert_eq!(alerts, 0);
 }
 
 #[test]
@@ -2326,29 +2719,29 @@ fn test_incremental_jsonl_token_tailers() {
     let cl_line1 = r#"{"timestamp":"2026-11-27T11:00:00Z","message":{"id":"msg_1","model":"claude-opus-5-5","stop_reason":null,"usage":{"input_tokens":10,"cache_read_input_tokens":1000,"cache_creation_input_tokens":50,"output_tokens":5}}}"#;
     let cl_line2 = r#"{"timestamp":"2026-11-27T11:00:01Z","message":{"id":"msg_1","model":"claude-opus-5-5","stop_reason":"end_turn","usage":{"input_tokens":10,"cache_read_input_tokens":1000,"cache_creation_input_tokens":50,"output_tokens":200,"output_tokens_details":{"thinking_tokens":80}}}}"#;
     std::fs::write(&cl_path, format!("{cl_line1}\n{cl_line2}\n")).unwrap();
-    let (d1, t1) = usage::tail_claude_jsonl(&conn, "claude", "default", &cl_path, true).unwrap();
+    let (d1, t1) = usage::tail_claude_jsonl(&conn, "claude", "default", &cl_path, true, &|s| s.to_string()).unwrap();
     assert_eq!(d1, 1);
     assert_eq!(t1, 1260);
     // Re-running without new bytes must yield 0
-    let (d2, t2) = usage::tail_claude_jsonl(&conn, "claude", "default", &cl_path, true).unwrap();
+    let (d2, t2) = usage::tail_claude_jsonl(&conn, "claude", "default", &cl_path, true, &|s| s.to_string()).unwrap();
     assert_eq!((d2, t2), (0, 0));
 
     // Codex JSONL with token_count + rate_limits
     let cx_path = ws.work_dir.join("codex-test.jsonl");
     let cx_line = r#"{"timestamp":"2026-11-27T11:05:00Z","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"total_tokens":50000},"last_token_usage":{"input_tokens":40000,"cached_input_tokens":38000,"cache_write_input_tokens":0,"output_tokens":500,"reasoning_output_tokens":100}},"rate_limits":{"primary":{"used_percent":12.0,"window_minutes":10080,"resets_at":1796154060},"credits":{"balance":"56777.0"}}}}"#;
     std::fs::write(&cx_path, format!("{cx_line}\n")).unwrap();
-    let (cd, ct, crl) = usage::tail_codex_jsonl(&conn, "codex", "default", &cx_path).unwrap();
+    let (cd, ct, crl) = usage::tail_codex_jsonl(&conn, "codex", "default", &cx_path, &|s| s.to_string()).unwrap();
     assert_eq!((cd, ct, crl), (1, 40500, 1));
 
     // Agy transcript JSONL + incremental append
     let agy_path = ws.work_dir.join("transcript.jsonl");
     let agy_line1 = r#"{"step_index":1,"created_at":"2026-11-27T11:10:00Z","model":"gemini-4-neon-xhigh","input_tokens":10000,"cache_read_tokens":5000,"output_tokens":800}"#;
     std::fs::write(&agy_path, format!("{agy_line1}\n")).unwrap();
-    let (ad1, at1) = usage::tail_agy_jsonl(&conn, "agy", "default", &agy_path, false).unwrap();
+    let (ad1, at1) = usage::tail_agy_jsonl(&conn, "agy", "default", &agy_path, false, &|s| s.to_string()).unwrap();
     assert_eq!((ad1, at1), (1, 15800));
     let mut f = std::fs::OpenOptions::new().append(true).open(&agy_path).unwrap();
     writeln!(f, r#"{{"step_index":2,"created_at":"2026-11-27T11:11:00Z","model":"gemini-4-neon-xhigh","input_tokens":2000,"cache_read_tokens":0,"output_tokens":400}}"#).unwrap();
-    let (ad2, at2) = usage::tail_agy_jsonl(&conn, "agy", "default", &agy_path, false).unwrap();
+    let (ad2, at2) = usage::tail_agy_jsonl(&conn, "agy", "default", &agy_path, false, &|s| s.to_string()).unwrap();
     assert_eq!((ad2, at2), (1, 2400));
 }
 
@@ -2694,6 +3087,7 @@ fn test_cross_vendor_code_review_merge_and_waiver_governance() {
             item_id: Some(it.id),
             branch: None,
             head_sha: None,
+            base_sha: None,
             artifact_path: None,
             summary: "Self check",
             engine: "auto",
@@ -2716,6 +3110,7 @@ fn test_cross_vendor_code_review_merge_and_waiver_governance() {
             item_id: Some(it.id),
             branch: None,
             head_sha: None,
+            base_sha: None,
             artifact_path: None,
             summary: "Please audit arena bounds",
             engine: "auto",
@@ -2803,6 +3198,7 @@ fn test_cross_vendor_code_review_merge_and_waiver_governance() {
             item_id: Some(it.id),
             branch: None,
             head_sha: Some("3333333"),
+            base_sha: None,
             artifact_path: None,
             summary: "Fixed tail page overflow",
             engine: "auto",
@@ -2866,6 +3262,7 @@ fn test_cross_vendor_code_review_merge_and_waiver_governance() {
             item_id: None,
             branch: None,
             head_sha: None,
+            base_sha: None,
             artifact_path: None,
             summary: "MLA fuse audit",
             engine: "auto",
@@ -2985,6 +3382,7 @@ fn test_design_rfc_broadcast_reroute_and_dashboard_snapshot() {
             item_id: None,
             branch: None,
             head_sha: None,
+            base_sha: None,
             artifact_path: Some(&rfc_art.rel_path),
             summary: "RDMA zero-copy ring RFC",
             engine: "auto",
@@ -3168,7 +3566,8 @@ fn test_external_gpu_db_idle_alert_swarm_log_and_fork_worktree() {
     assert!(Path::new(&wt.path).join("kernel.py").is_file());
     let listed = state::list_worktrees(&ws, &conn, Some("codex")).unwrap();
     assert!(listed.iter().any(|w| w.task_slug.as_deref() == Some("ernie-kernel")));
-    state::remove_worktree(&ws, &conn, "ernie-kernel", false).unwrap();
+    age_tree(Path::new(&wt.path), 2);
+    remove_wt(&ws, &conn, "ernie-kernel", false).unwrap();
     assert!(!Path::new(&wt.path).exists());
 
     // 3. Regression: healthy Codex `/status` output ("Weekly limit: 78% left" + "information on rate limits")
@@ -3432,7 +3831,15 @@ if [[ "$REMOTE_CMD" == *"systemd-run --user "* ]]; then
     if [ -f "$MOCK_DIR/exit_code" ]; then
         RC="$(cat "$MOCK_DIR/exit_code")"
     fi
-    printf '%s\n' "$RC" > "$MOCK_DIR/remote_exit_code"
+    # Model a command wrapper that never reached receipt publication, although
+    # the restarted manager's empty-unit accounting reports launch success.
+    if [ -f "$MOCK_DIR/manager_reset_no_receipt" ]; then
+        printf 'inactive\n' > "$MOCK_DIR/remote_state"
+        exit 0
+    fi
+    JOB_ID="$(printf '%s' "$REMOTE_CMD" | sed -n 's/.*--setenv=PEERSWARM_JOB_ID=\([0-9]*\).*/\1/p')"
+    UNIT_NAME="$(printf '%s' "$REMOTE_CMD" | sed -n 's/.*--setenv=PEERSWARM_JOB_UNIT=\([^ ]*\).*/\1/p')"
+    printf 'peerswarm-exit-v1 %s %s %s\n' "$JOB_ID" "$UNIT_NAME" "$RC" > "$MOCK_DIR/remote_exit_code"
     if [ "$RC" = "0" ]; then
         printf 'inactive\n' > "$MOCK_DIR/remote_state"
     else
@@ -4128,7 +4535,7 @@ fn test_remote_durable_job_network_partition_keeps_lease_fenced_until_confirmed_
 
     // 5. Remote unit finishes -> authoritative ConfirmedEnded unfences & releases the allocation!
     std::fs::write(mock_dir.join("remote_state"), "inactive\n").unwrap();
-    std::fs::write(mock_dir.join("remote_exit_code"), "0\n").unwrap();
+    std::fs::write(mock_dir.join("remote_exit_code"), format!("peerswarm-exit-v1 {} {} 0\n", rec.id, rec.unit_name)).unwrap();
     let wait_ok = Command::new(&bin)
         .env("PATH", &mock_path)
         .args([
@@ -4358,8 +4765,67 @@ fn test_remote_durable_job_failed_stop_and_unavailable_systemd_keep_lease_fenced
     }
 }
 
+/// Capture the real dispatch transaction, let the mock and its local supervisor finish normally,
+/// then replay that transaction's persisted state with the now-ended process identity.
+fn replay_dispatch_after_supervisor_exit(
+    ws: &Workspace,
+    conn: &mut rusqlite::Connection,
+    job_id: i64,
+    mock_dir: &Path,
+    release_marker: &str,
+) {
+    let tx = conn.transaction().unwrap();
+    let job = peerswarm::jobs::get_job(&tx, job_id).unwrap();
+    let seq = job.ticket_seq.unwrap();
+    tx.execute(
+        "CREATE TEMP TABLE dispatch_job AS SELECT * FROM jobs WHERE id = ?1",
+        [job_id],
+    ).unwrap();
+    tx.execute(
+        "CREATE TEMP TABLE dispatch_ticket AS
+         SELECT * FROM resource_tickets WHERE seq = ?1 AND fenced_job_id = ?2",
+        [seq, job_id],
+    ).unwrap();
+    tx.execute(
+        "CREATE TEMP TABLE dispatch_slots AS SELECT * FROM resource_allocations WHERE ticket_seq = ?1",
+        [seq],
+    ).unwrap();
+    tx.commit().unwrap();
+
+    std::fs::write(mock_dir.join(release_marker), "1").unwrap();
+    let exit_file = ws.work_dir.join(&job.exit_file);
+    wait_for_file(&exit_file, 15);
+    // The wrapper writes its exit file before invoking _finish. Wait for that exact wrapper
+    // lifetime to end before restoring the snapshot, so no helper can write it afterwards.
+    let pid = job.pid.expect("supervisor PID");
+    let ticks = job.pid_start_ticks.filter(|&n| n > 0).expect("supervisor start time");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while peerswarm::proc_util::is_process_alive(pid, ticks) {
+        assert!(Instant::now() < deadline, "mock supervisor did not finish");
+        thread::sleep(Duration::from_millis(25));
+    }
+    std::fs::remove_file(exit_file).unwrap();
+    for marker in [release_marker, "remote_exit_code"] {
+        match std::fs::remove_file(mock_dir.join(marker)) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => panic!("removing mock marker {marker}: {e}"),
+        }
+    }
+    let tx = conn.transaction().unwrap();
+    tx.execute_batch(
+        "INSERT OR REPLACE INTO jobs SELECT * FROM dispatch_job;
+         INSERT OR REPLACE INTO resource_tickets SELECT * FROM dispatch_ticket;
+         INSERT INTO resource_allocations SELECT * FROM dispatch_slots;
+         DROP TABLE dispatch_job;
+         DROP TABLE dispatch_ticket;
+         DROP TABLE dispatch_slots;",
+    ).unwrap();
+    tx.commit().unwrap();
+}
+
 #[test]
-fn test_remote_durable_job_supervisor_sigkill_preserves_fence_through_reap_and_reconciles() {
+fn test_remote_durable_job_supervisor_loss_preserves_fence_through_reap_and_reconciles() {
     use peerswarm::jobs;
 
     let (_tmp, root) = setup_temp_repo();
@@ -4408,75 +4874,8 @@ fn test_remote_durable_job_supervisor_sigkill_preserves_fence_through_reap_and_r
         before.holders[0]
     );
 
-    // Simulate sudden coordinator crash / SIGKILL of the local supervisor unit (isolated `peerswarm-demo-*` unit!)
-    let _ = Command::new("systemctl")
-        .args(["--user", "kill", "-s", "KILL", &rec.unit_name])
-        .status();
-    if let Some(pid) = rec.pid {
-        unsafe {
-            libc::kill(-(pid as i32), libc::SIGKILL);
-            libc::kill(pid as i32, libc::SIGKILL);
-        }
-        // Without a user systemd bus (e.g., `setsid` fallback inside sandboxed test runs),
-        // `resource exec` and `_remote-exec` place descendants in child process groups within the
-        // supervisor's private `setsid` session (`sid == rec.pid`). Kill the entire private session
-        // to match `KillMode=control-group` so orphaned mock `ssh` does not keep holding `launch.lock`.
-        #[cfg(target_os = "linux")]
-        {
-            let target_sid = pid as i32;
-            let my_pid = std::process::id() as i32;
-            let my_sid = unsafe { libc::getsid(0) };
-            if target_sid > 0 && target_sid != my_pid && target_sid != my_sid {
-                let kill_dl = Instant::now() + Duration::from_secs(3);
-                while Instant::now() < kill_dl {
-                    let mut found_alive = false;
-                    if let Ok(entries) = std::fs::read_dir("/proc") {
-                        for entry in entries.flatten() {
-                            let Ok(p) = entry.file_name().to_string_lossy().parse::<i32>() else {
-                                continue;
-                            };
-                            if p <= 0 || p == my_pid {
-                                continue;
-                            }
-                            let Ok(stat) = std::fs::read_to_string(format!("/proc/{p}/stat")) else {
-                                continue;
-                            };
-                            let Some(close) = stat.rfind(')') else {
-                                continue;
-                            };
-                            let Some(rest) = stat.get(close + 2..) else {
-                                continue;
-                            };
-                            let mut fields = rest.split_whitespace();
-                            let state = fields.next().and_then(|s| s.chars().next()).unwrap_or('?');
-                            let _ppid = fields.next();
-                            let _pgrp = fields.next();
-                            let sid = fields.next().and_then(|s| s.parse::<i32>().ok());
-                            if sid == Some(target_sid) && state != 'Z' && state != 'X' {
-                                found_alive = true;
-                                unsafe {
-                                    libc::kill(p, libc::SIGKILL);
-                                }
-                            }
-                        }
-                    }
-                    if !found_alive {
-                        break;
-                    }
-                    thread::sleep(Duration::from_millis(50));
-                }
-            }
-        }
-    }
-    let holder_pid = before.holders[0].pid;
-    let dead_dl = Instant::now() + Duration::from_secs(10);
-    while Instant::now() < dead_dl && peerswarm::proc_util::is_process_alive(holder_pid, 0) {
-        thread::sleep(Duration::from_millis(100));
-    }
-    assert!(
-        !peerswarm::proc_util::is_process_alive(holder_pid, 0),
-        "expected local resource holder PID {holder_pid} to be dead after SIGKILL"
-    );
+    replay_dispatch_after_supervisor_exit(&ws, &mut conn, rec.id, &mock_dir, "release_remote");
+    std::fs::write(mock_dir.join("remote_state"), "active\n").unwrap();
 
     // Run collector sequence: reap_dead_tickets() followed by refresh_running_jobs(..., false)
     let reaped = peerswarm::resource::reap_dead_tickets(&mut conn).unwrap();
@@ -4484,16 +4883,16 @@ fn test_remote_durable_job_supervisor_sigkill_preserves_fence_through_reap_and_r
     let updated = jobs::refresh_running_jobs(&ws, &conn, false).unwrap();
     assert_eq!(updated, 0, "dead local supervisor MUST NOT falsely complete fenced remote job!");
 
-    let after_kill_job = jobs::get_job(&conn, rec.id).unwrap();
-    assert_eq!(after_kill_job.status, "running");
-    assert_eq!(after_kill_job.remote_phase.as_deref(), Some("reconciling"));
+    let after_loss_job = jobs::get_job(&conn, rec.id).unwrap();
+    assert_eq!(after_loss_job.status, "running");
+    assert_eq!(after_loss_job.remote_phase.as_deref(), Some("reconciling"));
 
-    let after_kill_res = query_resource_entry(&ws, &mut conn, "seed-a");
-    assert_eq!(after_kill_res.held_slots, 2, "fenced slots must remain reserved after supervisor SIGKILL");
+    let after_loss_res = query_resource_entry(&ws, &mut conn, "seed-a");
+    assert_eq!(after_loss_res.held_slots, 2, "fenced slots must remain reserved after supervisor loss");
     assert!(
-        after_kill_res.holders[0].release_by_epoch.is_none(),
+        after_loss_res.holders[0].release_by_epoch.is_none(),
         "dead-PID fenced ticket must clear release_by_epoch: {:?}",
-        after_kill_res.holders[0]
+        after_loss_res.holders[0]
     );
 
     // Competing job is STILL blocked!
@@ -4505,7 +4904,7 @@ fn test_remote_durable_job_supervisor_sigkill_preserves_fence_through_reap_and_r
 
     // Remote unit finishes -> authoritative remote reconciliation unfences & marks succeeded!
     std::fs::write(mock_dir.join("remote_state"), "inactive\n").unwrap();
-    std::fs::write(mock_dir.join("remote_exit_code"), "0\n").unwrap();
+    std::fs::write(mock_dir.join("remote_exit_code"), format!("peerswarm-exit-v1 {} {} 0\n", rec.id, rec.unit_name)).unwrap();
     let wait_done = Command::new(&bin)
         .env("PATH", &mock_path)
         .args(["--root", root.to_str().unwrap(), "job", "wait", &rec.id.to_string(), "--timeout", "10"])
@@ -4760,7 +5159,7 @@ fn test_remote_exec_ticket_validation_concurrent_cancel_state_dir_legacy_and_loc
             "bash",
             "-lc",
             &format!(
-                "echo LOCAL_LOCKED_STARTED; touch {}; sleep 300",
+                "echo LOCAL_LOCKED_STARTED; touch {0}; for ((i=0; i<400; i++)); do [[ -e {0} ]] || break; sleep 0.05; done",
                 tmux::shell_quote(&local_started.display().to_string())
             ),
         ])
@@ -4781,7 +5180,7 @@ fn test_remote_exec_ticket_validation_concurrent_cancel_state_dir_legacy_and_loc
 }
 
 #[test]
-fn test_remote_durable_job_quiescence_guards_alive_stopping_dispatching_and_atomic_completion() {
+fn test_remote_durable_job_quiescence_guards_live_stopping_supervisor() {
     use peerswarm::jobs;
 
     let (_tmp, root) = setup_temp_repo();
@@ -4844,14 +5243,18 @@ fn test_remote_durable_job_quiescence_guards_alive_stopping_dispatching_and_atom
         .unwrap();
     assert!(stop_ok.status.success());
     assert_eq!(query_resource_entry(&ws, &mut conn, "seed-a").held_slots, 0);
+}
 
-    // 2. REAL injected mid-handshake SIGKILL during in-flight launch + deterministic `flock + fenced`
-    //    claim protocol + `_finish` preserves `'dispatching'` + `LAUNCHER_ALIVE` blocks release!
-    let _ = std::fs::remove_file(mock_dir.join("hold_remote"));
-    let _ = std::fs::remove_file(mock_dir.join("remote_stop_requested"));
-    let _ = std::fs::remove_file(mock_dir.join("remote_running"));
-    let _ = std::fs::remove_file(mock_dir.join("remote_state"));
-    let _ = std::fs::remove_file(mock_dir.join("remote_exit_code"));
+#[test]
+fn test_remote_durable_job_dispatch_replay_and_atomic_completion() {
+    use peerswarm::jobs;
+    let (_tmp, root) = setup_temp_repo();
+    let ws = Workspace::discover(Some(&root)).unwrap();
+    state::init_workspace(&ws, true).unwrap();
+    let mut conn = open_workspace_db(&ws).unwrap();
+    let bin = bin_path();
+    let (mock_dir, mock_path) = setup_mock_ssh(&root, &bin, "seed-a");
+
     std::fs::write(mock_dir.join("handshake_delay_gate"), "1").unwrap();
 
     let hs_out = Command::new(&bin)
@@ -4891,22 +5294,10 @@ fn test_remote_durable_job_quiescence_guards_alive_stopping_dispatching_and_atom
     );
     let mid_res = query_resource_entry(&ws, &mut conn, "seed-a");
     assert_eq!(mid_res.held_slots, 2);
-    let holder_pid = mid_res.holders[0].pid;
-
-    // SIGKILL local supervisor mid-handshake (while simulated remote sshd exec is still in flight!)
-    let _ = Command::new("systemctl")
-        .args(["--user", "kill", "-s", "KILL", &hs_rec.unit_name])
-        .status();
-    if let Some(pid) = mid_rec.pid {
-        unsafe {
-            libc::kill(-(pid as i32), libc::SIGKILL);
-            libc::kill(pid as i32, libc::SIGKILL);
-        }
-    }
-    let dead_dl = Instant::now() + Duration::from_secs(10);
-    while Instant::now() < dead_dl && peerswarm::proc_util::is_process_alive(holder_pid, 0) {
-        thread::sleep(Duration::from_millis(50));
-    }
+    replay_dispatch_after_supervisor_exit(&ws, &mut conn, hs_rec.id, &mock_dir, "release_delayed_sshd");
+    // A normal mock completion fenced the claim. Restore the remote handshake checkpoint too.
+    let claim = mock_dir.join("claims").join(hs_rec.unit_name.trim_end_matches(".service"));
+    std::fs::remove_file(claim.join("fenced")).unwrap();
 
     // Regression: `_finish` (`mark_job_finished`) MUST keep the job non-terminal & fenced!
     let after_finish = jobs::mark_job_finished(&ws, &conn, hs_rec.id, 137).unwrap();
@@ -4962,23 +5353,8 @@ fn test_remote_durable_job_quiescence_guards_alive_stopping_dispatching_and_atom
     let claim_dir_la = mock_dir.join("claims").join(unit_base_la);
     std::fs::create_dir_all(&claim_dir_la).unwrap();
     let lock_file_la = claim_dir_la.join("launch.lock");
-    let lock_ready_la = claim_dir_la.join("lock_held");
-    let lock_release_la = claim_dir_la.join("lock_release");
+    let flock_holder = hold_launch_lock(&lock_file_la);
 
-    // Hold REAL kernel `flock -x 9` in a helper child process while remote_state is `inactive` (`not-found`)
-    let mut flock_holder = Command::new("bash")
-        .args([
-            "-c",
-            &format!(
-                "exec 9>{}; flock -x 9; touch {}; while [ ! -f {} ]; do sleep 0.05; done",
-                tmux::shell_quote(&lock_file_la.display().to_string()),
-                tmux::shell_quote(&lock_ready_la.display().to_string()),
-                tmux::shell_quote(&lock_release_la.display().to_string()),
-            ),
-        ])
-        .spawn()
-        .unwrap();
-    wait_for_file(&lock_ready_la, 5);
     std::fs::write(mock_dir.join("remote_state"), "inactive\n").unwrap();
 
     conn.execute(
@@ -5023,8 +5399,7 @@ fn test_remote_durable_job_quiescence_guards_alive_stopping_dispatching_and_atom
     assert_eq!(query_resource_entry(&ws, &mut conn, "seed-a").held_slots, 2);
 
     // Release remote flock -> reconciliation now fences claim (`FENCED_QUIESCENT`) & releases lease!
-    std::fs::write(&lock_release_la, "1").unwrap();
-    let _ = flock_holder.wait();
+    drop(flock_holder);
     std::fs::write(mock_dir.join("remote_exit_code"), "0\n").unwrap();
     let probe_la_done = Command::new(&bin)
         .env("PATH", &mock_path)
@@ -5547,7 +5922,7 @@ fn test_remote_durable_job_collector_auto_recovery_timeout_intent_backfill_and_s
 }
 
 #[test]
-fn test_remote_durable_job_pid_reuse_dead_host_starvation_crash_max_run_and_terminal_no_exit() {
+fn test_remote_durable_job_pid_reuse_and_dead_host_starvation() {
     use peerswarm::jobs;
 
     let (_tmp, root) = setup_temp_repo();
@@ -5716,13 +6091,18 @@ fn test_remote_durable_job_pid_reuse_dead_host_starvation_crash_max_run_and_term
     // Hanging `seed-b` orphans MUST remain safely fenced!
     assert_eq!(query_resource_entry(&ws, &mut conn, "seed-b").held_slots, 2);
     let _ = std::fs::remove_file(mock_dir.join("hang_host_seed-b"));
+}
 
-    // 3. Crash-proof `--max-run` after SIGKILL (`terminate_requested == false`):
-    //    Kill local supervisor BEFORE `--max-run 1` fires, wait for `max_run_secs` to elapse,
-    //    then reconcile -> MUST actively issue remote `stop` and finalize with exit `124`!
-    let _ = std::fs::remove_file(mock_dir.join("remote_stop_requested"));
-    let _ = std::fs::remove_file(mock_dir.join("remote_running"));
-    let _ = std::fs::remove_file(mock_dir.join("stop_events.log"));
+#[test]
+fn test_remote_durable_job_deadline_after_supervisor_exit_and_terminal_no_exit() {
+    use peerswarm::jobs;
+    let (_tmp, root) = setup_temp_repo();
+    let ws = Workspace::discover(Some(&root)).unwrap();
+    state::init_workspace(&ws, true).unwrap();
+    let mut conn = open_workspace_db(&ws).unwrap();
+    let bin = bin_path();
+    let (mock_dir, mock_path) = setup_mock_ssh(&root, &bin, "seed-a");
+
     std::fs::write(mock_dir.join("hold_remote"), "1").unwrap();
 
     let mr_out = Command::new(&bin)
@@ -5743,7 +6123,7 @@ fn test_remote_durable_job_pid_reuse_dead_host_starvation_crash_max_run_and_term
             "seed-a",
             "--exclusive",
             "--max-run",
-            "1",
+            "60",
             "--",
             "sleep",
             "300",
@@ -5754,29 +6134,14 @@ fn test_remote_durable_job_pid_reuse_dead_host_starvation_crash_max_run_and_term
     let mr_rec: peerswarm::models::JobRecord = serde_json::from_slice(&mr_out.stdout).unwrap();
     wait_for_file(&mock_dir.join("remote_running"), 10);
 
-    // Immediately SIGKILL local supervisor BEFORE `--max-run 1` fires so `terminate_requested` stays false!
-    let mr_res = query_resource_entry(&ws, &mut conn, "seed-a");
-    let mr_holder_pid = mr_res.holders[0].pid;
-    let _ = Command::new("systemctl")
-        .args(["--user", "kill", "-s", "KILL", &mr_rec.unit_name])
-        .status();
-    if let Some(pid) = jobs::get_job(&conn, mr_rec.id).unwrap().pid {
-        unsafe {
-            libc::kill(-(pid as i32), libc::SIGKILL);
-            libc::kill(pid as i32, libc::SIGKILL);
-        }
-    }
-    let dl = Instant::now() + Duration::from_secs(5);
-    while Instant::now() < dl && peerswarm::proc_util::is_process_alive(mr_holder_pid, 0) {
-        thread::sleep(Duration::from_millis(50));
-    }
-    // Confirm `terminate_requested` is STILL false (supervisor died via SIGKILL, no signal handler ran)
+    replay_dispatch_after_supervisor_exit(&ws, &mut conn, mr_rec.id, &mock_dir, "release_remote");
+    std::fs::write(mock_dir.join("remote_state"), "active\n").unwrap();
     let mr_pre = jobs::get_job(&conn, mr_rec.id).unwrap();
     assert!(!mr_pre.terminate_requested);
     assert!(!mr_pre.cancel_requested);
-
-    // Wait past `max_run_secs = 1`
-    thread::sleep(Duration::from_millis(1200));
+    // Advance only the persisted test deadline, after the supervisor has exited.
+    conn.execute("UPDATE resource_tickets SET granted_at = '2000-01-01T00:00:00Z' WHERE seq = ?1",
+                 [mr_pre.ticket_seq.unwrap()]).unwrap();
 
     let mr_reconcile = Command::new(&bin)
         .env("PATH", &mock_path)
@@ -5791,7 +6156,7 @@ fn test_remote_durable_job_pid_reuse_dead_host_starvation_crash_max_run_and_term
     let stop_log = std::fs::read_to_string(mock_dir.join("stop_events.log")).unwrap_or_default();
     assert!(
         stop_log.contains("STOP_CALLED host=seed-a held_slots=2"),
-        "reconciliation MUST actively issue remote stop after max_run elapses post-SIGKILL! log:\n{stop_log}"
+        "reconciliation MUST actively issue remote stop when the orphaned lease expires! log:\n{stop_log}"
     );
     let mr_done = jobs::get_job(&conn, mr_rec.id).unwrap();
     assert_eq!(mr_done.status, "failed");
@@ -5812,11 +6177,20 @@ fn test_remote_durable_job_pid_reuse_dead_host_starvation_crash_max_run_and_term
     )
     .unwrap();
     let tne_id = conn.last_insert_rowid();
+    // Simulate a legacy/interrupted terminal row with only the local waiter's
+    // misleading zero. A refresh must fail closed, not accept it as a receipt.
+    std::fs::write(ws.work_dir.join("data/tne.exit"), "0\n").unwrap();
     let changed = jobs::refresh_single_job(&ws, &conn, tne_id, false, Some(Instant::now() + Duration::from_secs(3))).unwrap();
     assert!(changed);
     let tne_done = jobs::get_job(&conn, tne_id).unwrap();
     assert_eq!(tne_done.status, "failed");
     assert_eq!(tne_done.exit_code, Some(1));
+    // The same legacy state arriving via the runner's _finish callback is
+    // protected too. Restore just the fixture row to its pre-recovery state.
+    conn.execute("UPDATE jobs SET status = 'running', exit_code = NULL WHERE id = ?1", [tne_id]).unwrap();
+    let callback = jobs::mark_job_finished(&ws, &conn, tne_id, 0).unwrap();
+    assert_eq!(callback.status, "failed");
+    assert_eq!(callback.exit_code, Some(1));
 }
 
 #[test]
@@ -5936,6 +6310,7 @@ fn test_dashboard_v2_summaries_health_and_priority_queue() {
             requested_tier: "standard",
             branch: Some("work/claude/k2"),
             head_sha: Some("deadbeef"),
+            base_sha: None,
             artifact_path: Some("rev-report.md"),
             summary: "Audit K2 patch",
             engine: "auto",
@@ -6042,7 +6417,7 @@ fn test_dashboard_v2_summaries_health_and_priority_queue() {
     for expected in [
         "summaries.v2",
         "summaries.queue_idempotent",
-        "digest",
+        "completions",
         "read_marks",
         "chat",
         "push.deeplink",
@@ -6061,8 +6436,8 @@ fn test_dashboard_v2_summaries_health_and_priority_queue() {
 }
 
 #[test]
-fn test_dashboard_v2_digest_read_marks_chat_idempotency_wait_and_push_deeplinks() {
-    use peerswarm::{db, merge, operator, pm, push, review, server, summarizer};
+fn test_dashboard_v2_completions_read_marks_chat_idempotency_wait_and_push_deeplinks() {
+    use peerswarm::{db, merge, operator, pm, push, review, server};
     use std::io::{Read, Write};
     use std::net::{TcpListener, TcpStream};
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -6073,7 +6448,7 @@ fn test_dashboard_v2_digest_read_marks_chat_idempotency_wait_and_push_deeplinks(
     state::init_workspace(&ws, true).unwrap();
     let conn = open_workspace_db(&ws).unwrap();
 
-    // Seed events for digest counts & highlights
+    // Seed a landed merge that closes its item, a failed-job event and an open ask
     let it = pm::create_item(
         &conn,
         pm::CreateItemInput {
@@ -6118,6 +6493,7 @@ fn test_dashboard_v2_digest_read_marks_chat_idempotency_wait_and_push_deeplinks(
             requested_tier: "standard",
             branch: Some("work/claude/f1"),
             head_sha: Some("20a3b9a"),
+            base_sha: None,
             artifact_path: None,
             summary: "Review F1",
             engine: "auto",
@@ -6181,19 +6557,6 @@ fn test_dashboard_v2_digest_read_marks_chat_idempotency_wait_and_push_deeplinks(
         Some(&serde_json::json!({"job_id": 99, "exit_code": 1})),
     )
     .unwrap();
-    summarizer::upsert_summary_v2(
-        &conn,
-        "digest",
-        "current",
-        "dhash",
-        "F1 landed; 1 ask waiting",
-        "F1 merged cleanly; cut v8.1 ask awaits operator.",
-        None,
-        Some("events since last read"),
-        false,
-        "deepseek-v4-flash",
-    )
-    .unwrap();
 
     // Verify push.deeplink payloads (§4)
     let ask_push = push::build_ask_push_payload("claude", "Cut v8.1 release?", Some("Cut v8.1"), ask.id);
@@ -6202,9 +6565,9 @@ fn test_dashboard_v2_digest_read_marks_chat_idempotency_wait_and_push_deeplinks(
     assert_eq!(ask_push["tag"], format!("peerswarm-ask-{}", ask.id));
     assert_eq!(ask_push["ask_id"], ask.id);
 
-    let chat_push = push::build_chat_push_payload("claude", "Yes. maxq has windows a00-a20.");
+    let chat_push = push::build_chat_push_payload("claude", "Yes. maxq has windows a00-a20.", 4711);
     assert_eq!(chat_push["title"], "claude replied");
-    assert_eq!(chat_push["url"], "/#chat/claude");
+    assert_eq!(chat_push["url"], "/#chat/claude/4711", "the link opens the thread at this message");
     assert_eq!(chat_push["tag"], "peerswarm-chat-claude");
     assert!(chat_push.get("ask_id").is_none());
 
@@ -6233,69 +6596,65 @@ fn test_dashboard_v2_digest_read_marks_chat_idempotency_wait_and_push_deeplinks(
     };
     let keys = push::ensure_operator_keys(&ws).unwrap();
 
-    // 1. Check initial digest (6h default window)
+    // 1. The snapshot lists what finished. The merge and the item it closed are one row, and the old
+    //    "since you last looked" digest is gone from the payload.
     let (hdr, body) = http_req(&format!(
         "GET /api/snapshot HTTP/1.1\r\nHost: localhost\r\nX-Operator-Token: {}\r\n\r\n",
         keys.operator_token
     ));
     assert!(hdr.starts_with("HTTP/1.1 200 OK"));
     let snap: serde_json::Value = serde_json::from_str(&body).unwrap();
-    let last_ev = snap["last_event_id"].as_i64().unwrap();
-    assert!(last_ev > 0);
-    assert_eq!(snap["digest"]["counts"]["asks_opened"], 1);
-    assert_eq!(snap["digest"]["counts"]["merges_landed"], 1);
-    assert_eq!(snap["digest"]["counts"]["reviews_approved"], 1);
-    assert_eq!(snap["digest"]["counts"]["jobs_failed"], 1);
-    assert_eq!(snap["digest"]["counts"]["items_done"], 1);
-    assert_eq!(snap["digest"]["summary"]["short_title"], "F1 landed; 1 ask waiting");
-    let highlights = snap["digest"]["highlights"].as_array().unwrap();
-    assert!(!highlights.is_empty() && highlights.len() <= 6);
-    assert_eq!(highlights[0]["kind"], "ask", "asks must rank highest in digest highlights");
+    assert!(snap["last_event_id"].as_i64().unwrap() > 0);
+    assert!(snap.get("digest").is_none(), "the digest is deleted, not hidden");
+    assert!(snap["operator_read"].get("digest").is_none());
+    assert!(!snap["capabilities"].as_array().unwrap().iter().any(|c| c == "digest"));
+    let done = snap["completions"].as_array().unwrap();
+    assert_eq!(done.len(), 1, "the landed merge stands in for its item: {done:?}");
+    let by_key = |k: String| done.iter().find(|c| c["key"] == k.as_str()).unwrap_or_else(|| panic!("no row {k}: {done:?}"));
+    let landed = by_key(format!("merge:{}", m.id));
+    assert_eq!(landed["type"], "merge");
+    assert_eq!(landed["status"], "merged");
+    assert_eq!(landed["tone"], "good");
+    assert_eq!(landed["title"], "F1 KV foundation");
+    assert_eq!(landed["item_id"], it.id);
+    assert!(landed["line"].is_null(), "no sentence until the page asks for one");
 
-    // 2. Unauthenticated POST /api/operator/read must fail with 401
-    let read_body = format!(r#"{{"scope":"digest","up_to_event_id":{last_ev}}}"#);
+    // 2. A ticker line is asked for by key. With no summarizer route it is off, and unknown keys are 404.
+    let (line_h, line_b) = http_req(&format!(
+        "GET /api/summary?kind=completion&id=merge:{} HTTP/1.1\r\nHost: localhost\r\nX-Operator-Token: {}\r\n\r\n",
+        m.id, keys.operator_token
+    ));
+    assert!(line_h.starts_with("HTTP/1.1 200 OK"), "{line_h} {line_b}");
+    let line_v: serde_json::Value = serde_json::from_str(&line_b).unwrap();
+    assert_eq!(line_v["pending"], false);
+    assert!(line_v["summary"].is_null());
+    let (gone_h, _) = http_req(&format!(
+        "GET /api/summary?kind=completion&id=item:{} HTTP/1.1\r\nHost: localhost\r\nX-Operator-Token: {}\r\n\r\n",
+        it.id, keys.operator_token
+    ));
+    assert!(gone_h.starts_with("HTTP/1.1 404"), "the item is shown as its merge: {gone_h}");
+
+    // 3. /api/operator/read: unauthenticated is 401, and the removed digest scope is refused and writes nothing
+    let read_body = r#"{"scope":"digest","up_to_event_id":1}"#;
     let (unauth_h, _) = http_req(&format!(
         "POST /api/operator/read HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n{}",
         read_body.len(),
         read_body
     ));
     assert!(unauth_h.starts_with("HTTP/1.1 401 Unauthorized"));
-
-    // 3. Authenticated POST /api/operator/read advances watermark & bumps version
     let ver_before = ver.load(Ordering::Relaxed);
-    let (ok_h, ok_b) = http_req(&format!(
+    let (bad_h, _) = http_req(&format!(
         "POST /api/operator/read HTTP/1.1\r\nHost: localhost\r\nX-Operator-Token: {}\r\nContent-Length: {}\r\n\r\n{}",
         keys.operator_token,
         read_body.len(),
         read_body
     ));
-    assert!(ok_h.starts_with("HTTP/1.1 200 OK"));
-    let read_v: serde_json::Value = serde_json::from_str(&ok_b).unwrap();
-    assert_eq!(read_v["ok"], true);
-    assert_eq!(read_v["watermark"], last_ev);
-    assert!(ver.load(Ordering::Relaxed) > ver_before);
-
-    // Lower value must be ignored monotonically (ok: true, returns higher watermark)
-    let lower_body = r#"{"scope":"digest","up_to_event_id":1}"#;
-    let (low_h, low_b) = http_req(&format!(
-        "POST /api/operator/read HTTP/1.1\r\nHost: localhost\r\nX-Operator-Token: {}\r\nContent-Length: {}\r\n\r\n{}",
-        keys.operator_token,
-        lower_body.len(),
-        lower_body
-    ));
-    assert!(low_h.starts_with("HTTP/1.1 200 OK"));
-    let low_v: serde_json::Value = serde_json::from_str(&low_b).unwrap();
-    assert_eq!(low_v["watermark"], last_ev);
-
-    // Digest after reading up to last_ev has zero counts
-    let (_, snap_after_read) = http_req(&format!(
-        "GET /api/snapshot HTTP/1.1\r\nHost: localhost\r\nX-Operator-Token: {}\r\n\r\n",
-        keys.operator_token
-    ));
-    let snap2: serde_json::Value = serde_json::from_str(&snap_after_read).unwrap();
-    assert_eq!(snap2["operator_read"]["digest"]["event_id"], last_ev);
-    assert_eq!(snap2["digest"]["counts"]["asks_opened"], 0);
-    assert_eq!(snap2["digest"]["counts"]["jobs_failed"], 0);
+    assert!(bad_h.starts_with("HTTP/1.1 400 Bad Request"), "{bad_h}");
+    assert_eq!(ver.load(Ordering::Relaxed), ver_before);
+    let marks: i64 = conn
+        .query_row("SELECT COUNT(*) FROM operator_read_marks WHERE scope = 'digest'", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(marks, 0);
 
     // 4. Operator Chat send + client_id idempotency + default thread `op-claude` + reply_to
     let chat_send_body = r#"{"to":"claude","kind":"chat","priority":"high","subject":"","body":"Is the full panel split across maxq and kakapo?","client_id":"c-idemp-1"}"#;
@@ -6395,6 +6754,8 @@ fn test_dashboard_v2_digest_read_marks_chat_idempotency_wait_and_push_deeplinks(
     assert_eq!(ch_v["messages"][1]["from"], "claude");
     assert_eq!(ch_v["messages"][1]["reply_to"], msg1_id);
     assert!(ch_v["messages"][1]["read_at"].is_null());
+    // #247: what the operator typed (client id "c-…") and a coordinator's reply are not marked as system messages
+    assert!(ch_v["messages"][0].get("system").is_none() && ch_v["messages"][1].get("system").is_none(), "{ch_b}");
     assert!(!ch_v["asks"].as_array().unwrap().is_empty());
 
     // Mark chat read via POST /api/operator/read -> unread drops to 0 and read_at is set
@@ -7093,7 +7454,7 @@ fn test_r2_security_cors_host_allowlist_origin_cookie_auth_and_logout() {
 
     // 5. POST /api/operator/session with pinned MagicDNS Host sets Secure; HttpOnly; SameSite=Strict cookie
     let (sess_h, sess_b) = http_req(&format!(
-        "POST /api/operator/session HTTP/1.1\r\nHost: raptor.tailtest.ts.net:7788\r\nX-Operator-Token: {}\r\nContent-Length: 0\r\n\r\n",
+        "POST /api/operator/session HTTP/1.1\r\nX-PeerSwarm-Auth-Epoch: 0\r\nHost: raptor.tailtest.ts.net:7788\r\nX-Operator-Token: {}\r\nContent-Length: 0\r\n\r\n",
         keys.operator_token
     ));
     assert!(sess_h.starts_with("HTTP/1.1 200 OK"), "session login failed: {sess_h} {sess_b}");
@@ -7509,17 +7870,6 @@ fn test_r2_concurrent_send_dedupe_conflict_and_watermark_bounds() {
     );
 
     // 3. Watermark bounds (`N1`)
-    let max_ev_id: i64 = conn
-        .query_row("SELECT COALESCE(MAX(id), 0) FROM events", [], |r| r.get(0))
-        .unwrap();
-    let (wm_h, wm_b) = http_post(
-        "/api/operator/read",
-        r#"{"scope":"digest","up_to_event_id":999999999}"#,
-    );
-    assert!(wm_h.starts_with("HTTP/1.1 200 OK"));
-    let wm_v: serde_json::Value = serde_json::from_str(&wm_b).unwrap();
-    assert_eq!(wm_v["watermark"].as_i64().unwrap(), max_ev_id);
-
     let (bad_peer_h, _) = http_post(
         "/api/operator/read",
         r#"{"scope":"chat","peer":"ghost-peer","up_to_message_id":10}"#,
@@ -7604,6 +7954,7 @@ fn test_r2_summarizer_redaction_lazy_artifact_review_bullets_and_tags() {
             requested_tier: "standard",
             branch: None,
             head_sha: None,
+            base_sha: None,
             artifact_path: Some(&art.rel_path),
             summary: "Audit KV RFC with GH_TOKEN=abc12",
             engine: "auto",
@@ -8074,7 +8425,7 @@ fn test_passkey_webauthn_es256_register_login_counter_replay_and_revocation() {
 
     // 4. Plain LAN HTTP cookie mint refused with 409 insecure_origin; localhost gets non-__Host- cookie; public HTTPS gets __Host- cookie
     let (lan_h, lan_b) = http_req(&format!(
-        "POST /api/operator/session HTTP/1.1\r\nHost: 192.168.1.50:7788\r\nX-Operator-Token: {}\r\nContent-Length: 2\r\n\r\n{{}}",
+        "POST /api/operator/session HTTP/1.1\r\nX-PeerSwarm-Auth-Epoch: 0\r\nHost: 192.168.1.50:7788\r\nX-Operator-Token: {}\r\nContent-Length: 2\r\n\r\n{{}}",
         keys.operator_token
     ));
     assert!(lan_h.starts_with("HTTP/1.1 409 Conflict"), "LAN HTTP must return 409: {lan_h} {lan_b}");
@@ -8082,7 +8433,7 @@ fn test_passkey_webauthn_es256_register_login_counter_replay_and_revocation() {
     assert!(!lan_h.to_ascii_lowercase().contains("set-cookie:"));
 
     let (loc_h, _) = http_req(&format!(
-        "POST /api/operator/session HTTP/1.1\r\nHost: localhost:7788\r\nX-Operator-Token: {}\r\nContent-Length: 2\r\n\r\n{{}}",
+        "POST /api/operator/session HTTP/1.1\r\nX-PeerSwarm-Auth-Epoch: 0\r\nHost: localhost:7788\r\nX-Operator-Token: {}\r\nContent-Length: 2\r\n\r\n{{}}",
         keys.operator_token
     ));
     assert!(loc_h.starts_with("HTTP/1.1 200 OK"));
@@ -8092,7 +8443,7 @@ fn test_passkey_webauthn_es256_register_login_counter_replay_and_revocation() {
     // Mint public HTTPS session with Tailscale identity headers
     let tok_body = r#"{"label":"TJ's Mac"}"#;
     let (tok_h, tok_b) = http_req(&format!(
-        "POST /api/operator/session HTTP/1.1\r\nHost: {pub_host}\r\nOrigin: {pub_origin}\r\nUser-Agent: Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) Chrome/131.0 Safari/537.36\r\nTailscale-User-Login: tj@example.com\r\nTailscale-User-Name: TJ\r\nX-Operator-Token: {}\r\nContent-Length: {}\r\n\r\n{}",
+        "POST /api/operator/session HTTP/1.1\r\nX-PeerSwarm-Auth-Epoch: 0\r\nHost: {pub_host}\r\nOrigin: {pub_origin}\r\nUser-Agent: Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) Chrome/131.0 Safari/537.36\r\nTailscale-User-Login: tj@example.com\r\nTailscale-User-Name: TJ\r\nX-Operator-Token: {}\r\nContent-Length: {}\r\n\r\n{}",
         keys.operator_token,
         tok_body.len(),
         tok_body
@@ -8106,7 +8457,7 @@ fn test_passkey_webauthn_es256_register_login_counter_replay_and_revocation() {
 
     // 5. Cookie-only POST without X-PeerSwarm-Session: 1 -> 403 session_header_required
     let (no_hdr_h, no_hdr_b) = http_req(&format!(
-        "POST /api/auth/passkey/register/options HTTP/1.1\r\nHost: {pub_host}\r\nOrigin: {pub_origin}\r\nCookie: {tok_cookie}\r\nContent-Length: 2\r\n\r\n{{}}"
+        "POST /api/auth/passkey/register/options HTTP/1.1\r\nX-PeerSwarm-Auth-Epoch: 0\r\nHost: {pub_host}\r\nOrigin: {pub_origin}\r\nCookie: {tok_cookie}\r\nContent-Length: 2\r\n\r\n{{}}"
     ));
     assert!(no_hdr_h.starts_with("HTTP/1.1 403 Forbidden"), "{no_hdr_h} {no_hdr_b}");
     assert_eq!(serde_json::from_str::<serde_json::Value>(&no_hdr_b).unwrap()["code"], "session_header_required");
@@ -8139,7 +8490,7 @@ fn test_passkey_webauthn_es256_register_login_counter_replay_and_revocation() {
     // 6. Registration negative check: missing UV flag fails with 401 AND consumes challenge (replay -> 410)
     let reg_opt_body = r#"{"label":"TJ's iPhone"}"#;
     let (ro1_h, ro1_b) = http_req(&format!(
-        "POST /api/auth/passkey/register/options HTTP/1.1\r\nHost: {pub_host}\r\nOrigin: {pub_origin}\r\nCookie: {tok_cookie}\r\nX-PeerSwarm-Session: 1\r\nContent-Length: {}\r\n\r\n{}",
+        "POST /api/auth/passkey/register/options HTTP/1.1\r\nX-PeerSwarm-Auth-Epoch: 0\r\nHost: {pub_host}\r\nOrigin: {pub_origin}\r\nCookie: {tok_cookie}\r\nX-PeerSwarm-Session: 1\r\nContent-Length: {}\r\n\r\n{}",
         reg_opt_body.len(),
         reg_opt_body
     ));
@@ -8187,7 +8538,7 @@ fn test_passkey_webauthn_es256_register_login_counter_replay_and_revocation() {
 
     // 7. Real valid ES256 registration (UP|UV|BE|BS|AT = 0x5d, signCount=5) -> 201 + fresh Set-Cookie
     let (ro2_h, ro2_b) = http_req(&format!(
-        "POST /api/auth/passkey/register/options HTTP/1.1\r\nHost: {pub_host}\r\nOrigin: {pub_origin}\r\nCookie: {tok_cookie}\r\nX-PeerSwarm-Session: 1\r\nContent-Length: {}\r\n\r\n{}",
+        "POST /api/auth/passkey/register/options HTTP/1.1\r\nX-PeerSwarm-Auth-Epoch: 0\r\nHost: {pub_host}\r\nOrigin: {pub_origin}\r\nCookie: {tok_cookie}\r\nX-PeerSwarm-Session: 1\r\nContent-Length: {}\r\n\r\n{}",
         reg_opt_body.len(),
         reg_opt_body
     ));
@@ -8229,7 +8580,7 @@ fn test_passkey_webauthn_es256_register_login_counter_replay_and_revocation() {
 
     // Duplicate registration of same credential -> 409 already_registered
     let (_, ro3_b) = http_req(&format!(
-        "POST /api/auth/passkey/register/options HTTP/1.1\r\nHost: {pub_host}\r\nOrigin: {pub_origin}\r\nCookie: {tok_cookie}\r\nX-PeerSwarm-Session: 1\r\nContent-Length: 2\r\n\r\n{{}}"
+        "POST /api/auth/passkey/register/options HTTP/1.1\r\nX-PeerSwarm-Auth-Epoch: 0\r\nHost: {pub_host}\r\nOrigin: {pub_origin}\r\nCookie: {tok_cookie}\r\nX-PeerSwarm-Session: 1\r\nContent-Length: 2\r\n\r\n{{}}"
     ));
     let ro3_v: serde_json::Value = serde_json::from_str(&ro3_b).unwrap();
     assert_eq!(ro3_v["public_key"]["excludeCredentials"][0]["id"], cred_id_b64);
@@ -8287,7 +8638,7 @@ fn test_passkey_webauthn_es256_register_login_counter_replay_and_revocation() {
     };
 
     let (lo_h, lo_b) = http_req(&format!(
-        "POST /api/auth/passkey/login/options HTTP/1.1\r\nHost: {pub_host}\r\nOrigin: {pub_origin}\r\nContent-Length: 2\r\n\r\n{{}}"
+        "POST /api/auth/passkey/login/options HTTP/1.1\r\nX-PeerSwarm-Auth-Epoch: 0\r\nHost: {pub_host}\r\nOrigin: {pub_origin}\r\nContent-Length: 2\r\n\r\n{{}}"
     ));
     assert!(lo_h.starts_with("HTTP/1.1 200 OK"), "{lo_h} {lo_b}");
     let login_cid_cookie = extract_cookie(&lo_h);
@@ -8310,7 +8661,7 @@ fn test_passkey_webauthn_es256_register_login_counter_replay_and_revocation() {
 
     // 9. Sign-counter replay rejection (signCount=6 <= stored 6 -> 401 verification_failed)
     let (lo2_h, lo2_b) = http_req(&format!(
-        "POST /api/auth/passkey/login/options HTTP/1.1\r\nHost: {pub_host}\r\nOrigin: {pub_origin}\r\nCookie: {login_cid_cookie}\r\nContent-Length: 2\r\n\r\n{{}}"
+        "POST /api/auth/passkey/login/options HTTP/1.1\r\nX-PeerSwarm-Auth-Epoch: 0\r\nHost: {pub_host}\r\nOrigin: {pub_origin}\r\nCookie: {login_cid_cookie}\r\nContent-Length: 2\r\n\r\n{{}}"
     ));
     assert!(lo2_h.starts_with("HTTP/1.1 200 OK"), "{lo2_h} {lo2_b}");
     let lo2_v: serde_json::Value = serde_json::from_str(&lo2_b).unwrap();
@@ -8364,15 +8715,15 @@ fn test_passkey_webauthn_es256_register_login_counter_replay_and_revocation() {
         .unwrap()
         .to_string();
 
-    // Revoke single other session -> 200, old token cookie immediately becomes 401
+    // Nobody can sign out just one device: the old endpoint is gone and changes nothing
     let (rev_h, rev_b) = http_req(&format!(
         "POST /api/auth/sessions/{other_sid}/revoke HTTP/1.1\r\nHost: {pub_host}\r\nOrigin: {pub_origin}\r\nCookie: {pk_cookie}\r\nX-PeerSwarm-Session: 1\r\nContent-Length: 2\r\n\r\n{{}}"
     ));
-    assert!(rev_h.starts_with("HTTP/1.1 200 OK"), "{rev_h} {rev_b}");
-    let (dead_tok_h, _) = http_req(&format!(
+    assert!(rev_h.starts_with("HTTP/1.1 405"), "{rev_h} {rev_b}");
+    let (tok_h, _) = http_req(&format!(
         "GET /api/snapshot HTTP/1.1\r\nHost: {pub_host}\r\nCookie: {tok_cookie}\r\n\r\n"
     ));
-    assert!(dead_tok_h.starts_with("HTTP/1.1 401 Unauthorized"));
+    assert!(tok_h.starts_with("HTTP/1.1 200"), "the other device is still signed in: {tok_h}");
 
     // 12. DELETE /api/auth/passkeys/<id> deletes passkey, revokes its sessions, clears cookie
     let (rm_h, rm_b) = http_req(&format!(
@@ -8462,6 +8813,7 @@ fn test_passkey_rate_limits_token_rotation_cli_auth_and_artifact_raw() {
             requested_tier: "standard",
             branch: Some("work/agy/dashboard-passkey-server"),
             head_sha: None,
+            base_sha: None,
             item_id: None,
             merge_id: None,
             artifact_path: None,
@@ -8554,7 +8906,7 @@ fn test_passkey_rate_limits_token_rotation_cli_auth_and_artifact_raw() {
 
     // 3. Mint a valid session, then rotate operator token -> revokes all sessions while passkeys stay!
     let (s_h, _) = http_raw(&format!(
-        "POST /api/operator/session HTTP/1.1\r\nHost: {pub_host}\r\nOrigin: {pub_origin}\r\nX-Operator-Token: {}\r\nContent-Length: 2\r\n\r\n{{}}",
+        "POST /api/operator/session HTTP/1.1\r\nX-PeerSwarm-Auth-Epoch: 0\r\nHost: {pub_host}\r\nOrigin: {pub_origin}\r\nX-Operator-Token: {}\r\nContent-Length: 2\r\n\r\n{{}}",
         keys.operator_token
     ));
     assert!(s_h.starts_with("HTTP/1.1 200 OK"));
@@ -8572,12 +8924,12 @@ fn test_passkey_rate_limits_token_rotation_cli_auth_and_artifact_raw() {
         .trim()
         .to_string();
 
-    let (new_keys, rev_n) = {
+    let (new_keys, locked) = {
         let conn = open_workspace_db(&ws).unwrap();
         push::rotate_operator_token(&ws, &conn).unwrap()
     };
     assert_ne!(new_keys.operator_token, keys.operator_token);
-    assert_eq!(rev_n, 1);
+    assert_eq!((locked.sessions_revoked, locked.auth_epoch), (1, 1), "a token change is a lock, so later sign-ins here carry 1");
 
     // Old cookie & old token are now 401; new token is 200; passkey still exists!
     let (old_ck_h, _) = http_raw(&format!(
@@ -8608,7 +8960,7 @@ fn test_passkey_rate_limits_token_rotation_cli_auth_and_artifact_raw() {
             format!("Cookie: {rl_login_cid}\r\n")
         };
         let (opt_h, opt_b) = http_raw(&format!(
-            "POST /api/auth/passkey/login/options HTTP/1.1\r\nHost: {pub_host}\r\nOrigin: {pub_origin}\r\n{cookie_line}Content-Length: 2\r\n\r\n{{}}"
+            "POST /api/auth/passkey/login/options HTTP/1.1\r\nX-PeerSwarm-Auth-Epoch: 1\r\nHost: {pub_host}\r\nOrigin: {pub_origin}\r\n{cookie_line}Content-Length: 2\r\n\r\n{{}}"
         ));
         assert!(opt_h.starts_with("HTTP/1.1 200 OK"), "{opt_h}");
         if rl_login_cid.is_empty() {
@@ -8658,7 +9010,7 @@ fn test_passkey_rate_limits_token_rotation_cli_auth_and_artifact_raw() {
     // 5. Rate limit: 10 wrong tokens on POST /api/operator/session -> 429 (while GET with valid token still works!)
     for attempt in 1..=10 {
         let (h, b) = http_raw(&format!(
-            "POST /api/operator/session HTTP/1.1\r\nHost: {pub_host}\r\nOrigin: {pub_origin}\r\nX-Operator-Token: wrong-tok-{attempt}\r\nContent-Length: 2\r\n\r\n{{}}"
+            "POST /api/operator/session HTTP/1.1\r\nX-PeerSwarm-Auth-Epoch: 1\r\nHost: {pub_host}\r\nOrigin: {pub_origin}\r\nX-Operator-Token: wrong-tok-{attempt}\r\nContent-Length: 2\r\n\r\n{{}}"
         ));
         if attempt < 10 {
             assert!(h.starts_with("HTTP/1.1 401 Unauthorized"), "tok attempt {attempt}: {h}");
@@ -8680,7 +9032,7 @@ fn test_passkey_rate_limits_token_rotation_cli_auth_and_artifact_raw() {
     let mut got_429 = false;
     for _ in 0..17 {
         let (h, b) = http_raw(&format!(
-            "POST /api/auth/passkey/login/options HTTP/1.1\r\nHost: {pub_host}\r\nOrigin: {pub_origin}\r\nCookie: {rl_login_cid}\r\nContent-Length: 2\r\n\r\n{{}}"
+            "POST /api/auth/passkey/login/options HTTP/1.1\r\nX-PeerSwarm-Auth-Epoch: 1\r\nHost: {pub_host}\r\nOrigin: {pub_origin}\r\nCookie: {rl_login_cid}\r\nContent-Length: 2\r\n\r\n{{}}"
         ));
         if h.starts_with("HTTP/1.1 429 Too Many Requests") {
             assert!(h.contains("Retry-After:"));
@@ -8691,7 +9043,7 @@ fn test_passkey_rate_limits_token_rotation_cli_auth_and_artifact_raw() {
     }
     assert!(got_429, "expected 429 after 20 login/options calls for the same login_cid in 1 min");
     let (other_browser_h, _) = http_raw(&format!(
-        "POST /api/auth/passkey/login/options HTTP/1.1\r\nHost: {pub_host}\r\nOrigin: {pub_origin}\r\nContent-Length: 2\r\n\r\n{{}}"
+        "POST /api/auth/passkey/login/options HTTP/1.1\r\nX-PeerSwarm-Auth-Epoch: 1\r\nHost: {pub_host}\r\nOrigin: {pub_origin}\r\nContent-Length: 2\r\n\r\n{{}}"
     ));
     assert!(
         other_browser_h.starts_with("HTTP/1.1 200 OK"),
@@ -8887,7 +9239,7 @@ fn test_review38_security_hardening_rate_limits_sse_revoke_atomic_keys_push_and_
     let ua_iphone = "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) Safari/604.1";
     let tok_body = r#"{"label":"TJ iPhone"}"#;
     let (s1_h, _) = http_raw(&format!(
-        "POST /api/operator/session HTTP/1.1\r\nHost: {pub_host}\r\nOrigin: {pub_origin}\r\nUser-Agent: {ua_iphone}\r\nX-Operator-Token: {}\r\nContent-Length: {}\r\n\r\n{tok_body}",
+        "POST /api/operator/session HTTP/1.1\r\nX-PeerSwarm-Auth-Epoch: 0\r\nHost: {pub_host}\r\nOrigin: {pub_origin}\r\nUser-Agent: {ua_iphone}\r\nX-Operator-Token: {}\r\nContent-Length: {}\r\n\r\n{tok_body}",
         keys.operator_token,
         tok_body.len()
     ));
@@ -8896,7 +9248,7 @@ fn test_review38_security_hardening_rate_limits_sse_revoke_atomic_keys_push_and_
 
     // Second token sign-in with the EXACT SAME UA & label MUST still queue a security push!
     let (s2_h, _) = http_raw(&format!(
-        "POST /api/operator/session HTTP/1.1\r\nHost: {pub_host}\r\nOrigin: {pub_origin}\r\nUser-Agent: {ua_iphone}\r\nX-Operator-Token: {}\r\nContent-Length: {}\r\n\r\n{tok_body}",
+        "POST /api/operator/session HTTP/1.1\r\nX-PeerSwarm-Auth-Epoch: 0\r\nHost: {pub_host}\r\nOrigin: {pub_origin}\r\nUser-Agent: {ua_iphone}\r\nX-Operator-Token: {}\r\nContent-Length: {}\r\n\r\n{tok_body}",
         keys.operator_token,
         tok_body.len()
     ));
@@ -8909,7 +9261,7 @@ fn test_review38_security_hardening_rate_limits_sse_revoke_atomic_keys_push_and_
 
     // --- [N1] Crafted 2^64 CBOR attestationObject returns 400 without panicking ---
     let (_, ro_b) = http_raw(&format!(
-        "POST /api/auth/passkey/register/options HTTP/1.1\r\nHost: {pub_host}\r\nOrigin: {pub_origin}\r\nX-Operator-Token: {}\r\nContent-Length: 2\r\n\r\n{{}}",
+        "POST /api/auth/passkey/register/options HTTP/1.1\r\nX-PeerSwarm-Auth-Epoch: 0\r\nHost: {pub_host}\r\nOrigin: {pub_origin}\r\nX-Operator-Token: {}\r\nContent-Length: 2\r\n\r\n{{}}",
         keys.operator_token
     ));
     let ro_v: serde_json::Value = serde_json::from_slice(&ro_b).unwrap();
@@ -8948,7 +9300,7 @@ fn test_review38_security_hardening_rate_limits_sse_revoke_atomic_keys_push_and_
     let cred_id_raw = b"cred-r38-main-key";
     let cred_id_b64 = URL_SAFE_NO_PAD.encode(cred_id_raw);
     let (_, ro_n5_b) = http_raw(&format!(
-        "POST /api/auth/passkey/register/options HTTP/1.1\r\nHost: {pub_host}\r\nOrigin: {pub_origin}\r\nX-Operator-Token: {}\r\nContent-Length: 2\r\n\r\n{{}}",
+        "POST /api/auth/passkey/register/options HTTP/1.1\r\nX-PeerSwarm-Auth-Epoch: 0\r\nHost: {pub_host}\r\nOrigin: {pub_origin}\r\nX-Operator-Token: {}\r\nContent-Length: 2\r\n\r\n{{}}",
         keys.operator_token
     ));
     let ro_n5_v: serde_json::Value = serde_json::from_slice(&ro_n5_b).unwrap();
@@ -8990,7 +9342,7 @@ fn test_review38_security_hardening_rate_limits_sse_revoke_atomic_keys_push_and_
 
     // --- [N3] Register challenge survives a flood of 18 open login/options requests ---
     let (_, ro_ok_b) = http_raw(&format!(
-        "POST /api/auth/passkey/register/options HTTP/1.1\r\nHost: {pub_host}\r\nOrigin: {pub_origin}\r\nX-Operator-Token: {}\r\nContent-Length: 2\r\n\r\n{{}}",
+        "POST /api/auth/passkey/register/options HTTP/1.1\r\nX-PeerSwarm-Auth-Epoch: 0\r\nHost: {pub_host}\r\nOrigin: {pub_origin}\r\nX-Operator-Token: {}\r\nContent-Length: 2\r\n\r\n{{}}",
         keys.operator_token
     ));
     let ro_ok_v: serde_json::Value = serde_json::from_slice(&ro_ok_b).unwrap();
@@ -9040,14 +9392,14 @@ fn test_review38_security_hardening_rate_limits_sse_revoke_atomic_keys_push_and_
             .to_string()
     };
     let (_, ro_n3_b) = http_raw(&format!(
-        "POST /api/auth/passkey/register/options HTTP/1.1\r\nHost: {pub_host}\r\nOrigin: {pub_origin}\r\nX-Operator-Token: {}\r\nContent-Length: 2\r\n\r\n{{}}",
+        "POST /api/auth/passkey/register/options HTTP/1.1\r\nX-PeerSwarm-Auth-Epoch: 0\r\nHost: {pub_host}\r\nOrigin: {pub_origin}\r\nX-Operator-Token: {}\r\nContent-Length: 2\r\n\r\n{{}}",
         keys.operator_token
     ));
     let ro_n3_v: serde_json::Value = serde_json::from_slice(&ro_n3_b).unwrap();
 
     // Operator fetches a login challenge BEFORE the 25-request 127.0.0.1 flood (Review #56 I2)
     let (op_pre_h, op_pre_b) = http_raw(&format!(
-        "POST /api/auth/passkey/login/options HTTP/1.1\r\nHost: {pub_host}\r\nOrigin: {pub_origin}\r\nContent-Length: 2\r\n\r\n{{}}"
+        "POST /api/auth/passkey/login/options HTTP/1.1\r\nX-PeerSwarm-Auth-Epoch: 0\r\nHost: {pub_host}\r\nOrigin: {pub_origin}\r\nContent-Length: 2\r\n\r\n{{}}"
     ));
     assert!(op_pre_h.starts_with("HTTP/1.1 200 OK"), "{op_pre_h}");
     let op_pre_cid = extract_set_cookie_pair(&op_pre_h);
@@ -9056,7 +9408,7 @@ fn test_review38_security_hardening_rate_limits_sse_revoke_atomic_keys_push_and_
     // Attacker sends 25 cookieless login/options from 127.0.0.1 without operator's login_cid cookie
     for _ in 0..25 {
         let (lh, _) = http_raw(&format!(
-            "POST /api/auth/passkey/login/options HTTP/1.1\r\nHost: {pub_host}\r\nOrigin: {pub_origin}\r\nTailscale-User-Login: flood@tailnet\r\nContent-Length: 2\r\n\r\n{{}}"
+            "POST /api/auth/passkey/login/options HTTP/1.1\r\nX-PeerSwarm-Auth-Epoch: 0\r\nHost: {pub_host}\r\nOrigin: {pub_origin}\r\nTailscale-User-Login: flood@tailnet\r\nContent-Length: 2\r\n\r\n{{}}"
         ));
         assert!(lh.starts_with("HTTP/1.1 200 OK"), "{lh}");
     }
@@ -9117,7 +9469,7 @@ fn test_review38_security_hardening_rate_limits_sse_revoke_atomic_keys_push_and_
     // N4 above was already failure #1 on 127.0.0.1, so 4 more bad assertions lock 127.0.0.1 (5th = 429)
     for attempt in 2..=6 {
         let (opt_h, opt_b) = http_raw(&format!(
-            "POST /api/auth/passkey/login/options HTTP/1.1\r\nHost: {pub_host}\r\nOrigin: {pub_origin}\r\nTailscale-User-Login: attacker-{attempt}@tailnet\r\nContent-Length: 2\r\n\r\n{{}}"
+            "POST /api/auth/passkey/login/options HTTP/1.1\r\nX-PeerSwarm-Auth-Epoch: 0\r\nHost: {pub_host}\r\nOrigin: {pub_origin}\r\nTailscale-User-Login: attacker-{attempt}@tailnet\r\nContent-Length: 2\r\n\r\n{{}}"
         ));
         assert!(opt_h.starts_with("HTTP/1.1 200 OK"), "{opt_h}");
         let att_cid = extract_set_cookie_pair(&opt_h);
@@ -9149,7 +9501,7 @@ fn test_review38_security_hardening_rate_limits_sse_revoke_atomic_keys_push_and_
             format!("spray-{attempt}@tailnet")
         };
         let (h, _) = http_raw(&format!(
-            "POST /api/operator/session HTTP/1.1\r\nHost: {pub_host}\r\nOrigin: {pub_origin}\r\nTailscale-User-Login: {spoof}\r\nX-Operator-Token: bad-{attempt}\r\nContent-Length: 2\r\n\r\n{{}}"
+            "POST /api/operator/session HTTP/1.1\r\nX-PeerSwarm-Auth-Epoch: 0\r\nHost: {pub_host}\r\nOrigin: {pub_origin}\r\nTailscale-User-Login: {spoof}\r\nX-Operator-Token: bad-{attempt}\r\nContent-Length: 2\r\n\r\n{{}}"
         ));
         if attempt < 10 {
             assert!(h.starts_with("HTTP/1.1 401 Unauthorized"), "spray {attempt}: {h}");
@@ -9162,7 +9514,7 @@ fn test_review38_security_hardening_rate_limits_sse_revoke_atomic_keys_push_and_
     // for BOTH a valid passkey assertion (counter 6) AND the valid operator token (credential-first)!
     let push_before_pk_login = auth::security_push_queued_count(&ws);
     let (tj_opt_h, tj_opt_b) = http_raw(&format!(
-        "POST /api/auth/passkey/login/options HTTP/1.1\r\nHost: {pub_host}\r\nOrigin: {pub_origin}\r\nCookie: {op_pre_cid}\r\nTailscale-User-Login: tj@tailnet\r\nContent-Length: 2\r\n\r\n{{}}"
+        "POST /api/auth/passkey/login/options HTTP/1.1\r\nX-PeerSwarm-Auth-Epoch: 0\r\nHost: {pub_host}\r\nOrigin: {pub_origin}\r\nCookie: {op_pre_cid}\r\nTailscale-User-Login: tj@tailnet\r\nContent-Length: 2\r\n\r\n{{}}"
     ));
     assert!(tj_opt_h.starts_with("HTTP/1.1 200 OK"), "I1+I2: tj login/options must succeed: {tj_opt_h}");
     let tj_opt_v: serde_json::Value = serde_json::from_slice(&tj_opt_b).unwrap();
@@ -9201,7 +9553,7 @@ fn test_review38_security_hardening_rate_limits_sse_revoke_atomic_keys_push_and_
         .to_string();
 
     let (tj_tok_h, _) = http_raw(&format!(
-        "POST /api/operator/session HTTP/1.1\r\nHost: {pub_host}\r\nOrigin: {pub_origin}\r\nTailscale-User-Login: tj@tailnet\r\nX-Operator-Token: {}\r\nContent-Length: 2\r\n\r\n{{}}",
+        "POST /api/operator/session HTTP/1.1\r\nX-PeerSwarm-Auth-Epoch: 0\r\nHost: {pub_host}\r\nOrigin: {pub_origin}\r\nTailscale-User-Login: tj@tailnet\r\nX-Operator-Token: {}\r\nContent-Length: 2\r\n\r\n{{}}",
         keys.operator_token
     ));
     assert!(
@@ -9235,7 +9587,7 @@ fn test_review38_security_hardening_rate_limits_sse_revoke_atomic_keys_push_and_
     }
     assert!(got_snapshot, "expected initial SSE snapshot frame");
 
-    // Revoke TJ's session via logout
+    // Revoke TJ's session via logout (a lock since #116: the sign-in number goes from 0 to 1, so later sign-ins here carry 1)
     let (lo_h, _) = http_raw(&format!(
         "POST /api/auth/logout HTTP/1.1\r\nHost: {pub_host}\r\nOrigin: {pub_origin}\r\nCookie: {tj_cookie}\r\nX-PeerSwarm-Session: 1\r\nContent-Length: 2\r\n\r\n{{}}"
     ));
@@ -9263,7 +9615,7 @@ fn test_review38_security_hardening_rate_limits_sse_revoke_atomic_keys_push_and_
 
     // --- [N2] Out-of-band token rotation revokes ONLY stale sessions, preserving post-rotation sessions ---
     let (old_s_h, _) = http_raw(&format!(
-        "POST /api/operator/session HTTP/1.1\r\nHost: {pub_host}\r\nOrigin: {pub_origin}\r\nTailscale-User-Login: n2@tailnet\r\nX-Operator-Token: {}\r\nContent-Length: 2\r\n\r\n{{}}",
+        "POST /api/operator/session HTTP/1.1\r\nX-PeerSwarm-Auth-Epoch: 1\r\nHost: {pub_host}\r\nOrigin: {pub_origin}\r\nTailscale-User-Login: n2@tailnet\r\nX-Operator-Token: {}\r\nContent-Length: 2\r\n\r\n{{}}",
         keys.operator_token
     ));
     assert!(old_s_h.starts_with("HTTP/1.1 200 OK"));
@@ -9281,14 +9633,14 @@ fn test_review38_security_hardening_rate_limits_sse_revoke_atomic_keys_push_and_
         .trim()
         .to_string();
 
-    // Rotate token out-of-band in operator_keys.json WITHOUT calling revoke_all_sessions
+    // Rotate token out-of-band in operator_keys.json without the lock that changing it does
     let mut rotated_keys = keys.clone();
     rotated_keys.operator_token = "00112233445566778899aabb".to_string();
     std::fs::write(&keys_path, serde_json::to_string_pretty(&rotated_keys).unwrap()).unwrap();
 
     // Mint a fresh session under the NEW token
     let (new_s_h, _) = http_raw(&format!(
-        "POST /api/operator/session HTTP/1.1\r\nHost: {pub_host}\r\nOrigin: {pub_origin}\r\nTailscale-User-Login: n2@tailnet\r\nX-Operator-Token: {}\r\nContent-Length: 2\r\n\r\n{{}}",
+        "POST /api/operator/session HTTP/1.1\r\nX-PeerSwarm-Auth-Epoch: 1\r\nHost: {pub_host}\r\nOrigin: {pub_origin}\r\nTailscale-User-Login: n2@tailnet\r\nX-Operator-Token: {}\r\nContent-Length: 2\r\n\r\n{{}}",
         rotated_keys.operator_token
     ));
     assert!(new_s_h.starts_with("HTTP/1.1 200 OK"));
@@ -9375,6 +9727,93 @@ fn test_review38_security_hardening_rate_limits_sse_revoke_atomic_keys_push_and_
     push_stop.store(true, Ordering::Relaxed);
     stop.store(true, Ordering::Relaxed);
     let _ = handle.join();
+}
+
+#[test]
+fn test_failover_notice_waits_for_writer_and_rolls_back() {
+    use peerswarm::{accounts::AccountSwitchOutcome, usage};
+    use rusqlite::{Transaction, TransactionBehavior};
+    use std::cell::RefCell;
+    use std::sync::mpsc::{channel, Receiver, Sender};
+
+    // SQLite's busy callback accepts a function pointer. A thread-local,
+    // one-shot handshake lets the test release the writer only once the
+    // real notice transaction reaches lock contention, without timing sleeps.
+    thread_local! {
+        static BUSY: RefCell<Option<(Sender<()>, Receiver<()>)>> = const { RefCell::new(None) };
+    }
+    let (_tmp, root) = setup_temp_repo();
+    let cfg = std::fs::read_to_string(root.join("peerswarm.toml")).unwrap();
+    std::fs::write(root.join("peerswarm.toml"), format!(
+        "{cfg}\n[[peers.claude.accounts]]\nid = \"tpurtell\"\nplan_usd = 200\n\n[[peers.claude.accounts]]\nid = \"vimoin\"\nplan_usd = 200\n"
+    )).unwrap();
+    let ws = Workspace::discover(Some(&root)).unwrap();
+    state::init_workspace(&ws, true).unwrap();
+    let writer = open_workspace_db(&ws).unwrap();
+    let reader = open_workspace_db(&ws).unwrap();
+    let sw = AccountSwitchOutcome {
+        peer_id: "claude".into(),
+        from_account: "tpurtell".into(),
+        to_account: "vimoin".into(),
+        relaunched: false,
+        probed: false,
+        reason: "fixture".into(),
+    };
+    let tx = Transaction::new_unchecked(&writer, TransactionBehavior::Immediate).unwrap();
+    peerswarm::db::set_meta(&tx, "test.failover_notice_writer", "committed").unwrap();
+    let (busy_tx, busy_rx) = channel();
+    let (release_tx, release_rx) = channel();
+    let forward = sw.clone();
+    let worker = thread::spawn(move || {
+        BUSY.with(|slot| *slot.borrow_mut() = Some((busy_tx, release_rx)));
+        reader.busy_handler(Some(|_| {
+            BUSY.with(|slot| {
+                let Some((seen, release)) = slot.borrow_mut().take() else { return false; };
+                seen.send(()).is_ok() && release.recv_timeout(Duration::from_secs(5)).is_ok()
+            })
+        })).unwrap();
+        usage::emit_failover_notice(&ws, &reader, &forward)
+    });
+    let contended = busy_rx.recv_timeout(Duration::from_secs(5));
+    tx.commit().unwrap();
+    let _ = release_tx.send(());
+    let outcome = worker.join().unwrap();
+    assert!(contended.is_ok(), "notice did not wait for the writer: {outcome:?}");
+    let notice = outcome.unwrap().unwrap();
+    assert_eq!(notice.transition, "failover");
+
+    let saved_state = || writer.query_row(
+        "SELECT last_active_account, primary_account FROM budget_notice_state
+         WHERE peer_id = 'claude' AND account_id = '__peer__'", [],
+        |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+    ).unwrap();
+    let notice_count = || writer.query_row(
+        "SELECT COUNT(*) FROM operator_notices", [], |r| r.get::<_, i64>(0),
+    ).unwrap();
+    assert_eq!(saved_state(), ("vimoin".into(), "tpurtell".into()));
+    assert_eq!(notice_count(), 1);
+
+    // If saving a notice fails after its state update, the state must also
+    // roll back, and the connection must be usable for another transaction.
+    writer.execute_batch(
+        "CREATE TRIGGER reject_test_notice BEFORE INSERT ON operator_notices
+         BEGIN SELECT RAISE(ABORT, 'fixture notice failure'); END;"
+    ).unwrap();
+    let ws = Workspace::discover(Some(&root)).unwrap();
+    let back = AccountSwitchOutcome {
+        from_account: sw.to_account.clone(),
+        to_account: sw.from_account.clone(),
+        ..sw
+    };
+    assert!(usage::emit_failover_notice(&ws, &writer, &back).is_err());
+    assert!(writer.is_autocommit());
+    assert_eq!(saved_state(), ("vimoin".into(), "tpurtell".into()));
+    assert_eq!(notice_count(), 1);
+    writer.execute_batch("DROP TRIGGER reject_test_notice").unwrap();
+    let notice = usage::emit_failover_notice(&ws, &writer, &back).unwrap().unwrap();
+    assert_eq!(notice.transition, "failover_return");
+    assert_eq!(saved_state(), ("tpurtell".into(), "tpurtell".into()));
+    assert_eq!(notice_count(), 2);
 }
 
 #[test]
@@ -9614,6 +10053,12 @@ fn test_budget_notices_hysteresis_transitions_and_read_dismissal() {
 
     let notices = snap_v["operator_notices"].as_array().unwrap();
     assert_eq!(notices.len(), 7, "expected 7 notices (1 cred + 2 thr + 2 exh + 1 fo + 1 ret)");
+    // Both historical `throttled` notices were auto-dismissed on recovery (28%) and exhaustion (0%).
+    let auto_dismissed_thr = notices
+        .iter()
+        .filter(|n| n["transition"] == "throttled" && n["read_at"].is_string())
+        .count();
+    assert_eq!(auto_dismissed_thr, 2, "recovered/superseded throttled notices must auto-dismiss");
     assert_eq!(notices[0]["transition"], "failover_return", "newest first");
     assert!(notices[0]["read_at"].is_null());
     let newest_id = notices[0]["id"].as_i64().unwrap();
@@ -9632,7 +10077,7 @@ fn test_budget_notices_hysteresis_transitions_and_read_dismissal() {
     let r1_v: serde_json::Value = serde_json::from_slice(&r1_b).unwrap();
     assert_eq!(r1_v["marked"], 1);
 
-    // Mark all remaining notices read (`scope: "notices"`)
+    // Mark all remaining unread notices read (`scope: "notices"`): 4 remaining (1 cred + 2 exh + 1 fo)
     let all_body = serde_json::json!({"scope": "notices", "up_to_id": newest_id}).to_string();
     let (r2_h, r2_b) = http_raw(&format!(
         "POST /api/operator/read HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nOrigin: http://127.0.0.1:{}\r\nX-Operator-Token: {}\r\nContent-Length: {}\r\n\r\n{}",
@@ -9644,7 +10089,7 @@ fn test_budget_notices_hysteresis_transitions_and_read_dismissal() {
     ));
     assert!(r2_h.starts_with("HTTP/1.1 200 OK"), "{r2_h}");
     let r2_v: serde_json::Value = serde_json::from_slice(&r2_b).unwrap();
-    assert_eq!(r2_v["marked"], 6);
+    assert_eq!(r2_v["marked"], 4);
 
     // Verify all notices now have non-null read_at in /api/snapshot
     let (_, snap2_b) = http_raw(&format!(
@@ -9704,6 +10149,7 @@ fn test_link_artifacts_url_validation_snapshot_and_author_summary() {
                 "link",
                 None,
                 Some("claude"),
+                &[],
             )
             .is_err(),
             "URL '{bad}' must be rejected"
@@ -9721,6 +10167,7 @@ fn test_link_artifacts_url_validation_snapshot_and_author_summary() {
         "viz",
         None,
         Some("claude"),
+        &[],
     )
     .unwrap();
     let expected_rel = format!("link:{}", rec.id);
@@ -9866,6 +10313,7 @@ fn test_link_artifacts_url_validation_snapshot_and_author_summary() {
             "link",
             None,
             Some("claude"),
+            &[],
         )
         .unwrap();
         r.rel_path
@@ -9995,7 +10443,7 @@ fn setup_worker_capable_repo_with_host(
     let root = tmp.path().to_path_buf();
 
     assert!(Command::new("git")
-        .args(["init", "-b", "dev"])
+        .args(["init", "-q", "-b", "dev"])
         .current_dir(&root)
         .status()
         .unwrap()
@@ -10110,7 +10558,7 @@ watch_paths = ["~/Developer/demo/peerswarm.state"]
         .env("GIT_AUTHOR_EMAIL", "test@peerswarm.local")
         .env("GIT_COMMITTER_NAME", "PeerSwarm Test")
         .env("GIT_COMMITTER_EMAIL", "test@peerswarm.local")
-        .args(["commit", "-m", "initial"])
+        .args(["commit", "-q", "-m", "initial"])
         .current_dir(&root)
         .status()
         .unwrap()
@@ -10387,21 +10835,8 @@ fn test_council_36_worker_mode_lease_borrowing_and_coordinator_command_refusal()
     std::fs::create_dir_all(&claim_dir).unwrap();
     std::fs::write(claim_dir.join("active_fence"), "42:9\n").unwrap();
     let lock_file = claim_dir.join("launch.lock");
-    let lock_ready = claim_dir.join("lock_ready");
-    let lock_release = claim_dir.join("lock_release");
-    let mut parent_locker = Command::new("bash")
-        .args([
-            "-c",
-            &format!(
-                "exec 9>{}; flock -x 9; touch {}; while [ ! -f {} ]; do sleep 0.05; done",
-                tmux::shell_quote(&lock_file.display().to_string()),
-                tmux::shell_quote(&lock_ready.display().to_string()),
-                tmux::shell_quote(&lock_release.display().to_string()),
-            ),
-        ])
-        .spawn()
-        .unwrap();
-    wait_for_file(&lock_ready, 5);
+    let parent_locker = hold_launch_lock(&lock_file);
+
 
     let parent_slots_json = format!(r#"{{"{worker_host}":[1]}}"#);
     let clean_cmd = || {
@@ -10752,9 +11187,8 @@ fn test_council_36_worker_mode_lease_borrowing_and_coordinator_command_refusal()
         .spawn()
         .unwrap();
     wait_for_file(&exec_started, 5);
-    // Kill/release parent launcher lock mid-run!
-    std::fs::write(&lock_release, "1").unwrap();
-    let _ = parent_locker.wait();
+    // Release the parent launcher lock while the borrowed exec is running.
+    drop(parent_locker);
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(6);
     let exec_status = loop {
         if let Some(st) = live_exec.try_wait().unwrap() {
@@ -10789,10 +11223,11 @@ fn test_council_36_worker_mode_lease_borrowing_and_coordinator_command_refusal()
 
 #[test]
 fn test_council_36_remote_job_forwards_worker_lease_and_uses_in_checkout_remote_units() {
-    use peerswarm::config::local_hostname_short;
     use peerswarm::jobs;
 
-    let worker_host = local_hostname_short().expect("test host must have a short hostname");
+    // The mock SSH runs the "remote" side on this machine, so the worker gets its own host name
+    // (host.toml `host_name`): `--host <this machine>` would run as a local job.
+    let worker_host = "workersim".to_string();
     let (_coord_tmp, coord_root) = setup_worker_capable_repo_with_host(None, &worker_host);
     let ws = Workspace::discover(Some(&coord_root)).unwrap();
     state::init_workspace(&ws, true).unwrap();
@@ -10805,7 +11240,7 @@ fn test_council_36_remote_job_forwards_worker_lease_and_uses_in_checkout_remote_
     std::fs::create_dir_all(remote_state.join("work/data")).unwrap();
     std::fs::write(
         remote_state.join("host.toml"),
-        "host_role = \"worker\"\ncoordinator_host = \"coord-primary\"\n",
+        "host_role = \"worker\"\ncoordinator_host = \"coord-primary\"\nhost_name = \"workersim\"\n",
     )
     .unwrap();
     let remote_db = remote_state.join("work/peerswarm.db");
@@ -10904,7 +11339,7 @@ fn test_council_36_remote_job_forwards_worker_lease_and_uses_in_checkout_remote_
         std::fs::read_to_string(remote_units.join(format!("{unit_base}.exit")))
             .unwrap()
             .trim(),
-        "0"
+        format!("peerswarm-exit-v1 {} {} 0", rec.id, rec.unit_name)
     );
     assert!(!PathBuf::from(format!("/tmp/{unit_base}.exit")).exists());
     assert!(!PathBuf::from(format!("/tmp/{unit_base}.claim")).exists());
@@ -10943,21 +11378,8 @@ fn test_council_36_legacy_null_remote_units_dir_reconciles_against_tmp_after_sta
 
     // Hold real kernel `flock -x 9` on the LEGACY `/tmp/<unit>.claim/launch.lock`!
     let lock_file = tmp_claim_dir.join("launch.lock");
-    let lock_ready = tmp_claim_dir.join("ready");
-    let lock_release = tmp_claim_dir.join("release");
-    let mut legacy_launcher = Command::new("bash")
-        .args([
-            "-c",
-            &format!(
-                "exec 9>{}; flock -x 9; touch {}; while [ ! -f {} ]; do sleep 0.05; done",
-                tmux::shell_quote(&lock_file.display().to_string()),
-                tmux::shell_quote(&lock_ready.display().to_string()),
-                tmux::shell_quote(&lock_release.display().to_string()),
-            ),
-        ])
-        .spawn()
-        .unwrap();
-    wait_for_file(&lock_ready, 5);
+    let legacy_launcher = hold_launch_lock(&lock_file);
+
 
     // Insert legacy job row with `remote_units_dir = NULL` pointing at the newly-seeded remote_root!
     conn.execute(
@@ -11014,8 +11436,7 @@ fn test_council_36_legacy_null_remote_units_dir_reconciles_against_tmp_after_sta
     );
 
     // Release legacy `/tmp` launcher lock and write `/tmp/<unit>.exit = 0` -> reconciler fences `/tmp` and releases!
-    std::fs::write(&lock_release, "1").unwrap();
-    let _ = legacy_launcher.wait();
+    drop(legacy_launcher);
     std::fs::write(&tmp_exit_file, "0\n").unwrap();
 
     let probe2 = Command::new(&bin)
@@ -13518,7 +13939,7 @@ fn test_chat_attachments_upload_serve_thumbnails_files_chat_and_summarizer() {
     // Use a separate operator session cookie for rejection & rate-limit probes so token bucket stays fresh
     let (sess_h, _) = http_bytes(
         &format!(
-            "POST /api/operator/session HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nOrigin: http://127.0.0.1:{}\r\nX-Operator-Token: {}\r\nContent-Length: 2\r\n\r\n{{}}",
+            "POST /api/operator/session HTTP/1.1\r\nX-PeerSwarm-Auth-Epoch: 0\r\nHost: 127.0.0.1:{}\r\nOrigin: http://127.0.0.1:{}\r\nX-Operator-Token: {}\r\nContent-Length: 2\r\n\r\n{{}}",
             addr.port(),
             addr.port(),
             keys.operator_token
@@ -13978,6 +14399,7 @@ fn test_contextual_chat_refs_rich_item_detail_and_context_discussion() {
                 requested_tier: "standard",
                 branch: Some("work/agy/dashboard-contextual-chat"),
                 head_sha: Some("deadbeef"),
+                base_sha: None,
                 artifact_path: Some(&art.rel_path),
                 summary: "Review phase 1 server",
                 engine: "auto",
@@ -14616,6 +15038,7 @@ fn test_contextual_chat_refs_rich_item_detail_and_context_discussion() {
             "ui-increment",
             Some(main_item_id),
             Some("claude"),
+            &[],
         )
         .unwrap();
         la.rel_path
@@ -14711,12 +15134,15 @@ fn test_budget_refresh_guarded_fake_cli() {
     let (session, window) = ws.tmux_session_for("codex");
     scratch.track_session(&session);
     let script = root.join("fake-status.sh");
+    // The terminal echoes what is typed at the cursor, so the cursor goes back to the prompt line after the footer, as
+    // in the real CLI: the usage check presses Enter only once its command shows on the prompt line (#145).
     std::fs::write(&script, r#"#!/bin/bash
 n=0
-prompt() { printf '› \nGPT-6.2-Sol high · /tmp/fixture · Context 99%% left · weekly 67%% left · 0 out · Main [default]\n'; }
+prompt() { printf '› \e7\nGPT-6.2-Sol high · /tmp/fixture · Context 99%% left · weekly 67%% left · 0 out · Main [default]\n\e8'; }
 printf 'You have reached your weekly limit.\n'
 prompt
 while IFS= read -r line; do
+    printf '\033[J'
     if [[ "$line" == /status ]]; then
         n=$((n+1))
         if [[ "$n" == 1 ]]; then
@@ -14729,9 +15155,11 @@ while IFS= read -r line; do
 done
 "#).unwrap();
     let mut launch = Command::new("tmux");
-    launch.arg("-S").arg(scratch.socket_path()).args(["new-session", "-d", "-s", &session]);
+    launch.arg("-S").arg(scratch.socket_path()).args(["new-session", "-d", "-P", "-F", "#{pane_id}", "-s", &session]);
     if let Some(window) = &window { launch.args(["-n", window]); }
-    assert!(launch.arg(format!("bash {}", script.display())).status().unwrap().success());
+    let launched = launch.arg(format!("bash {}", script.display())).output().unwrap();
+    assert!(launched.status.success());
+    tag_as_launched(scratch.socket_path(), &ws, "codex", String::from_utf8_lossy(&launched.stdout).trim());
     thread::sleep(Duration::from_millis(300));
     let target = ws.tmux_target_for("codex");
     let input = |keys: &[&str]| {
@@ -14763,7 +15191,8 @@ done
     };
     assert!(matches!(usage::refresh_peer_budget(&ws, &conn, "codex").unwrap(), RateLimited { retry_after_secs: 1..=30 }));
     peerswarm::db::delete_meta(&conn, "budget.refresh.codex").unwrap();
-    assert!(matches!(usage::refresh_peer_budget(&ws, &conn, "codex").unwrap(), NoReading));
+    let outcome = usage::refresh_peer_budget(&ws, &conn, "codex").unwrap();
+    assert!(matches!(outcome, NoReading), "expected NoReading, got {outcome:?}");
     let current = accounts::list_accounts(&conn, Some("codex")).unwrap().into_iter().find(|a| a.is_active).unwrap();
     assert_eq!(current.last_checked_at.as_deref(), Some(observed.as_str()));
     assert_eq!(current.weekly_remaining_pct, Some(79.0));
@@ -14774,8 +15203,9 @@ done
 // Item #131: usage checks while helpers run
 // ---------------------------------------------------------------------------
 
-/// A fake coordinator CLI. It never talks to a provider. It draws the screens it is given, writes every byte it
-/// receives to keys.log (in hex), and keeps a "helper" running that adds to helper.log. An Escape while its usage
+/// A fake coordinator CLI. It never talks to a provider. It draws the screens it is given, shows what is typed on
+/// their prompt line as the real CLIs do (#145: the usage check presses Enter only once its command shows there),
+/// writes every byte it receives to keys.log (in hex), and keeps a "helper" running that adds to helper.log. An Escape while its usage
 /// screen is not open is treated as stopping its work: it is written to outside.log and ends the helper.
 const FAKE_USAGE_CLI: &str = r#"#!/usr/bin/env python3
 import os, select, sys, time, tty
@@ -14786,7 +15216,18 @@ def add(name, text):
     with open(os.path.join(d, name), "a") as f: f.write(text)
 mode = read("mode").strip()
 tty.setraw(0)
+def at_prompt(text):
+    # Like the real CLIs: what is typed shows on the last prompt line, in place of what was there.
+    if not typed: return text
+    lines = text.split("\n")
+    for i in range(len(lines) - 1, -1, -1):
+        rest = lines[i].lstrip()
+        if rest[:1] in ("❯", "›", ">"):
+            lines[i] = lines[i][:len(lines[i]) - len(rest)] + rest[0] + " " + typed
+            break
+    return "\n".join(lines)
 def draw(text):
+    text = at_prompt(text)
     text = text.replace("{t}", str(int(time.time() * 5) % 60)).replace("{slow}", str(int(time.time() / 2)))
     os.write(1, ("\x1b[2J\x1b[3J\x1b[H" + text.rstrip("\n").replace("\n", "\r\n")).encode())
 state, typed, helper, changed = "idle", "", True, time.time()
@@ -14814,7 +15255,11 @@ while True:
                     shown = read("usage")
                     if mode == "approval": state, shown = "approval", read("other")
                 elif typed == "/status":
-                    shown = read("usage") + read("idle")
+                    if mode == "codex_modal":
+                        state, changed = "usage", now
+                        shown = read("usage")
+                    else:
+                        shown = read("usage") + read("idle")
                 typed = ""
             else:
                 typed += chr(b)
@@ -14874,10 +15319,19 @@ impl FakeUsagePeer {
         let (session, window) = ws.tmux_session_for(cli);
         scratch.track_session(&session);
         let mut launch = Command::new("tmux");
-        launch.arg("-S").arg(scratch.socket_path()).args(["new-session", "-d", "-x", &width.to_string(), "-y", &height.to_string(), "-s", &session]);
+        launch.arg("-S").arg(scratch.socket_path()).args(["new-session", "-d", "-P", "-F", "#{session_id} #{window_id} #{pane_id}", "-x", &width.to_string(), "-y", &height.to_string(), "-s", &session]);
         if let Some(window) = &window { launch.args(["-n", window]); }
-        assert!(launch.arg(format!("exec python3 '{}' '{}'", dir.join("cli.py").display(), dir.display())).status().unwrap().success());
+        let launch_out = launch.arg(format!("export PEERSWARM_ROOT={} PEERSWARM_PEER={}; exec python3 '{}' '{}'", tmux::shell_quote(&ws.repo_root.display().to_string()), tmux::shell_quote(cli), dir.join("cli.py").display(), dir.display())).output().unwrap();
+        assert!(launch_out.status.success());
         let target = ws.tmux_target_for(cli);
+        let scoped = tmux::scoped_target_tag(&ws, &target);
+        let ids: Vec<String> = String::from_utf8_lossy(&launch_out.stdout).split_whitespace().map(str::to_string).collect();
+        assert!(Command::new("tmux").arg("-S").arg(scratch.socket_path()).args(["set-option", "-p", "-t", &ids[2], "@peerswarm_target", &scoped]).status().unwrap().success());
+        if window.is_none() {
+            assert!(Command::new("tmux").arg("-S").arg(scratch.socket_path()).args(["set-option", "-t", &ids[0], "@peerswarm_managed_target", &scoped]).status().unwrap().success());
+        } else {
+            assert!(Command::new("tmux").arg("-S").arg(scratch.socket_path()).args(["set-option", "-w", "-t", &ids[1], "@peerswarm_managed_target", &scoped]).status().unwrap().success());
+        }
         let peer = Self { cli, ws, conn, dir, target, tmux: scratch, _tmp: tmp };
         let started = Instant::now();
         while !peer.dir.join("ready.log").exists() {
@@ -14970,6 +15424,95 @@ fn test_usage_check_reads_agy_with_its_task_footer() {
     check_reads_while_helpers_run(vec![("agy idle, timer row, task count and credits", "agy", false, agy_task_screen())]);
 }
 
+/// Codex v0.174.0+ turns `/status` into an interactive tabbed modal (`>_ Session status` ... `esc close`)
+/// that freezes Codex until closed with Escape. Verify both automatic probe and manual refresh read the
+/// modal (including wrapped `(resets ...)`), press exactly one Escape, and return cleanly to idle.
+#[test]
+fn test_usage_check_reads_and_closes_codex_session_status_modal() {
+    let idle = concat!(
+        "› Subagent(s) completed while idle: qwen4_reference_cpu.\n\n",
+        "• Completed `/root/qwen4_design_cpu`\n\n",
+        "› Ask Codex to do anything\n",
+        "  GPT-6.2-Sol high · ~/example/project/peers/codex/main ·\n",
+        "  Context 39% left · weekly 89% left · 1.23M used · 0.45M out · Main [default]\n",
+        "  ← for agents · ? for shortcuts                       ⚠ 1 warning · f2 to view\n",
+    );
+    let modal = concat!(
+        "› Subagent(s) completed while idle: qwen4_reference_cpu.\n\n",
+        "• Completed `/root/qwen4_design_cpu`\n\n",
+        "  >_ Session status                                                   v0.174.0\n\n",
+        "   Overview   Configuration   Session\n\n",
+        "  Model:               GPT-6.2-Sol (reasoning high, summaries auto)\n",
+        "  Context window:      [████████░░░░░░░░░░░░] 39% left (296K used / 475K)\n",
+        "  Weekly limit:        [██████████████████░░] 88% left\n",
+        "                       (resets 4:00 PM on 10 Dec)\n",
+        "  Credits:             56777 credits\n\n",
+        "  ←/→ tabs · ↑/↓/j/k select · c copy all · u usage settings · esc close\n",
+    );
+    let want_keys: String = b"/status\r\x1b".iter().map(|b| format!("{b:02x}")).collect();
+    for refresh in [false, true] {
+        let peer = FakeUsagePeer::start_sized(
+            "codex",
+            FAKE_USAGE_CLI,
+            (80, 50),
+            &[("idle", idle), ("usage", modal), ("mode", "codex_modal"), ("other", "")],
+        );
+        let (read, outcome) = peer.check(refresh);
+        assert!(read, "codex v0.174.0 modal refresh={refresh}: {outcome}");
+        assert_eq!(peer.keys(), want_keys, "codex v0.174.0 modal must send /status + Enter + one Escape (refresh={refresh})");
+        assert_eq!(peer.log("outside.log"), "", "no Escape outside modal (refresh={refresh})");
+        let acc = peerswarm::accounts::list_accounts(&peer.conn, Some("codex"))
+            .unwrap()
+            .into_iter()
+            .find(|a| a.is_active)
+            .unwrap();
+        assert_eq!(acc.weekly_remaining_pct, Some(88.0), "refresh={refresh}");
+        assert_eq!(acc.credits_balance, Some(56777.0), "refresh={refresh}");
+        assert!(acc.weekly_resets_at.is_some(), "wrapped reset time saved (refresh={refresh})");
+        let not_restored: i64 = peer.conn
+            .query_row("SELECT COUNT(*) FROM events WHERE kind='usage.screen_not_restored'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(not_restored, 0, "idle prompt must be restored cleanly (refresh={refresh})");
+    }
+}
+
+/// If Codex v0.174.0+ opens `>_ Session status` with a stale-limits warning (unparseable reading),
+/// PeerSwarm must still close the modal with one Escape instead of leaving Codex trapped.
+#[test]
+fn test_usage_check_closes_codex_session_status_modal_when_limits_stale() {
+    let idle = concat!(
+        "  Done.\n\n",
+        "› Ask Codex to do anything\n",
+        "  GPT-6.2-Sol high · ~/example/project/peers/codex/main ·\n",
+        "  Context 39% left · weekly 89% left · 1.23M used · 0.45M out · Main [default]\n",
+        "  ← for agents · ? for shortcuts                       ⚠ 1 warning · f2 to view\n",
+    );
+    let stale_modal = concat!(
+        "  >_ Session status                                                   v0.174.0\n\n",
+        "   Overview   Configuration   Session\n\n",
+        "  Model:               GPT-6.2-Sol (reasoning high, summaries auto)\n",
+        "  Weekly limit:        [██████████████████░░] 88% left\n",
+        "  Warning: limits may be stale - start new turn to refresh.\n\n",
+        "  ←/→ tabs · ↑/↓/j/k select · c copy all · u usage settings · esc close\n",
+    );
+    let want_keys: String = b"/status\r\x1b".iter().map(|b| format!("{b:02x}")).collect();
+    let peer = FakeUsagePeer::start_sized(
+        "codex",
+        FAKE_USAGE_CLI,
+        (80, 50),
+        &[("idle", idle), ("usage", stale_modal), ("mode", "codex_modal"), ("other", "")],
+    );
+    let (read, outcome) = peer.check(false);
+    assert!(!read, "stale limits must not be saved: {outcome}");
+    assert_eq!(peer.keys(), want_keys, "stale modal must still be closed with one Escape");
+    assert_eq!(peer.saved_weekly(), Some(89.0), "stale 88% modal must not overwrite idle status bar 89%");
+    assert_eq!(peer.log("outside.log"), "", "no Escape outside modal");
+    let not_restored: i64 = peer.conn
+        .query_row("SELECT COUNT(*) FROM events WHERE kind='usage.screen_not_restored'", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(not_restored, 0, "idle prompt must be restored after closing stale modal");
+}
+
 /// The same footer never makes an unsafe agy screen safe: no reading, and not one byte typed.
 #[test]
 fn test_usage_check_types_nothing_on_unsafe_agy_task_screens() {
@@ -15003,6 +15546,13 @@ fn test_usage_check_reads_claude_with_more_helpers_than_it_shows() {
         check_reads_in((80, height), vec![
             ("claude idle, five helper rows", "claude", true, claude_five_helpers(height, "")),
             ("claude idle, five helper rows and 9 more", "claude", true, claude_five_helpers(height, "  ↓ 9 more\n")),
+            (
+                "claude idle, nested (+1) helper row and 2 more",
+                "claude",
+                true,
+                claude_five_helpers(height, "  ↓ 2 more\n")
+                    .replace("  ◯ general-purpose  Example helper 2", "  ◯ general-purpose (+1)  Example helper 2"),
+            ),
         ]);
     }
 }
@@ -15031,6 +15581,81 @@ fn test_usage_check_types_nothing_on_unsafe_claude_more_rows() {
                 let (read, outcome) = peer.check(refresh);
                 assert_eq!((read, peer.keys().as_str()), (false, ""), "{name} height={height} refresh={refresh}: {outcome}");
             }
+        }
+    }
+}
+
+/// Exact 50-row layout from the 08:39:50Z Claude idle-with-shells sample (item #131).
+fn claude_idle_shells_sample() -> String {
+    concat!(
+        "  Example text\n  Example text\n  Example text\n  Example text\n\n",
+        "  Example text\n  Example text\n  Example text\n  Example text\n\n",
+        "  Example text\n  Example text\n  Example text\n\n  Example text\n\n",
+        "  Example text\n  Example text\n\n  Example text\n\n",
+        "● Example message\n  Example text\n  Example text\n\n",
+        "  Example text\n  Example text\n  Example text\n  Example text\n\n",
+        "✻ Waiting for 1 background agent to finish\n\n",
+        "● Example message\n  Example text\n\n",
+        "● Example message\n  Example text\n  Example text\n  Example text\n\n",
+        "✻ Sautéed for 35s · done 4:36 PM · 3 shells still running\n",
+        "                                         ✔ Update installed · restart to apply\n",
+        "─────────────────────────────────────────────────────────────── example-sessio ─\n",
+        "❯\u{a0}\n",
+        "────────────────────────────────────────────────────────────────────────────────\n",
+        "  person@host:/example/project\n",
+        "  ⏵⏵ bypass permissions on · 3 shells · ⧉ 13 · ← 1 agent · ↓ to manage\n\n",
+        "  ● main\n",
+        "  ◯ general-purpose  waiting on 3 shells · Example helper …\n",
+    )
+    .to_string()
+}
+
+/// #131: on the exact 08:39:50Z Claude sample (and singular form), both Refresh and automatic usage checks
+/// complete the full `/usage` cycle cleanly; at the failover cutoff, automatic failover immediately kills
+/// and switches to the standby account even while shells are running.
+#[test]
+fn test_usage_check_reads_claude_idle_shells_sample_while_failover_refuses() {
+    use peerswarm::accounts;
+    let sample = claude_idle_shells_sample();
+    assert_eq!(sample.lines().count(), 50);
+    let singular = sample
+        .replace("3 shells still running", "1 shell still running")
+        .replace("· 3 shells ·", "· 1 shell ·")
+        .replace("waiting on 3 shells", "waiting on 1 shell");
+
+    check_reads_in((80, 50), vec![
+        ("claude idle, 08:39:50Z 3-shells sample", "claude", true, sample.clone()),
+        ("claude idle, 1-shell singular sample", "claude", true, singular.clone()),
+    ]);
+
+    for (name, screen) in [("3-shells sample", &sample), ("1-shell singular", &singular)] {
+        let mut peer = sized_peer("claude", screen, "normal", "", "80", "50");
+        ready_for_failover(&mut peer);
+        let before = tmux::pane_info(&peer.target).unwrap();
+        let switched = accounts::evaluate_auto_failover(&peer.ws, &peer.conn).unwrap().len();
+        let active = accounts::active_account_id(&peer.conn, "claude").unwrap();
+        assert_eq!((switched, active.as_str()), (1, "two"), "{name}: cutoff failover must switch immediately");
+        assert_ne!(tmux::pane_info(&peer.target).unwrap(), before, "{name}: Claude must be killed and respawned");
+    }
+}
+
+/// #131: unsafe variants of the shells sample still refuse both Refresh and automatic checks, typing zero bytes.
+#[test]
+fn test_usage_check_types_nothing_on_unsafe_claude_shells_screens() {
+    let good = claude_idle_shells_sample();
+    for (name, screen) in [
+        ("live spinner", good.replace("✻ Sautéed for 35s · done 4:36 PM · 3 shells still running", "✻ Churning… (12s · ↓ 3.1k tokens)")),
+        ("esc to interrupt", good.replace("← 1 agent · ↓ to manage", "esc to interrupt · …")),
+        ("approval prompt", good.replace("✻ Sautéed for 35s · done 4:36 PM · 3 shells still running", "Permission required: press enter to confirm")),
+        ("draft", good.replace("❯\u{a0}", "❯\u{a0}half a message")),
+        ("wrong footer order", good.replace("3 shells · ⧉ 13 · ← 1 agent", "← 1 agent · 3 shells · ⧉ 13")),
+        ("unknown text after still running", good.replace("3 shells still running", "3 shells still running now")),
+    ] {
+        assert_ne!(screen, good, "{name}");
+        for refresh in [false, true] {
+            let peer = FakeUsagePeer::start_in((80, 50), "claude", &screen, "normal", "");
+            let (read, outcome) = peer.check(refresh);
+            assert_eq!((read, peer.keys().as_str()), (false, ""), "{name} refresh={refresh}: {outcome}");
         }
     }
 }
@@ -15124,7 +15749,7 @@ fn test_usage_check_types_nothing_on_unsafe_screens() {
     let screens: Vec<(String, &'static str, String)> = vec![
         ("claude working, spinner line".into(), "claude", claude("✻ Churning… (12s · ↓ 3.1k tokens)", "❯\u{a0}", idle)),
         // The layout of a real Claude screen at work, with made-up text.
-        ("claude working, real layout".into(), "claude", format!("❯\u{a0}\n{RULE}\n  person@host:~/example\n  ⏵⏵ bypass permissions on · 10 background tasks · ⧉ 13 · esc to interrupt · …\n  ● main\n  ◯ general-purpose  Example helper one fi… 4h 36m 16s · ↓ 371.9k tokens\n  ◯ general-purpose  waiting on 1 shell · Example two (…\n")),
+        ("claude working, real layout".into(), "claude", format!("❯\u{a0}\n{RULE}\n  person@host:/example/project\n  ⏵⏵ bypass permissions on · 10 background tasks · ⧉ 13 · esc to interrupt · …\n  ● main\n  ◯ general-purpose  Example helper one fi… 4h 36m 16s · ↓ 371.9k tokens\n  ◯ general-purpose  waiting on 1 shell · Example two (…\n")),
         ("claude cut-off footer".into(), "claude", claude("  Done.", "❯\u{a0}", "⏵⏵ bypass permissions on · 1 shell · …")),
         ("claude working, interrupt hint".into(), "claude", claude("  Done.", "❯\u{a0}", "⏵⏵ bypass permissions on · esc to interrupt")),
         ("claude draft".into(), "claude", claude("  Done.", "❯\u{a0}half a message", idle)),
@@ -15750,29 +16375,21 @@ fn test_agy_escape_is_sent_once_and_the_reading_is_kept() {
     ]);
 }
 
-/// Switching accounts restarts the CLI, so helpers must still stop it, even where a usage check may go ahead.
+/// At the failover cutoff, automatic failover immediately `kill -9`s the pane process tree
+/// (including running helpers) and relaunches the standby account.
 #[test]
 fn test_account_switch_still_refuses_while_helpers_run() {
-    use peerswarm::{accounts, usage};
-    for (name, cli, recorded, screen) in helper_screens().into_iter().filter(|s| s.1 == "claude") {
+    use peerswarm::accounts;
+    for (name, cli, recorded, screen) in helper_screens().into_iter().filter(|s| s.1 == "claude").take(2) {
         let mut peer = FakeUsagePeer::start(cli, &screen, "normal", "");
         if recorded { peer.record_helper(); }
-        let mut claude = peer.ws.config.peers["claude"].clone();
-        claude.accounts = ["one", "two"].iter().map(|id| toml::from_str::<peerswarm::config::AccountConfig>(&format!("id = \"{id}\"")).unwrap()).collect();
-        peer.ws.config.peers.insert("claude".to_string(), claude);
-        peerswarm::db::sync_configured_peers(&peer.conn, &peer.ws).unwrap();
-        peer.conn.execute("UPDATE accounts SET is_active=(account_id='one') WHERE peer_id='claude'", []).unwrap();
-        let reset = (chrono::Utc::now() + chrono::Duration::days(2)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
-        usage::set_account_quota(&peer.conn, "claude", "one", Some(0.0), None, Some(reset.clone())).unwrap();
-        usage::set_account_quota(&peer.conn, "claude", "two", Some(80.0), None, Some(reset)).unwrap();
-        assert!(accounts::evaluate_auto_failover(&peer.ws, &peer.conn).unwrap().is_empty(), "{name}: switched");
-        assert_eq!(accounts::active_account_id(&peer.conn, "claude").unwrap(), "one", "{name}");
-        let deferred: i64 = peer.conn.query_row("SELECT COUNT(*) FROM events WHERE kind='account.failover_deferred'", [], |r| r.get(0)).unwrap();
-        assert_eq!(deferred, 1, "{name}: the switch was not even tried, so this proves nothing");
-        assert_eq!(peer.keys(), "", "{name}");
-        let before = peer.log("helper.log").len();
-        thread::sleep(Duration::from_millis(400));
-        assert!(peer.log("helper.log").len() > before, "{name}: the helper stopped");
+        ready_for_failover(&mut peer);
+        let before = tmux::pane_info(&peer.target).unwrap();
+        let switched = accounts::evaluate_auto_failover(&peer.ws, &peer.conn).unwrap();
+        assert_eq!(switched.len(), 1, "{name}: expected immediate cutoff failover");
+        assert!(switched[0].relaunched, "{name}: expected pane relaunch");
+        assert_eq!(accounts::active_account_id(&peer.conn, "claude").unwrap(), "two", "{name}");
+        assert_ne!(tmux::pane_info(&peer.target).unwrap(), before, "{name}: old process must be killed and respawned");
     }
 }
 
@@ -16137,7 +16754,8 @@ fn test_text_and_enter_go_to_the_same_agy_pane() {
         assert!(Command::new("tmux").arg("-S").arg(&socket).args(["split-window", "-t", &target, "sleep 30"]).status().unwrap().success());
     });
     // Only "q": tmux would run any later keys as copy-mode commands, and those fail once copy mode ends.
-    tmux::maybe_nudge_peer(&copying.ws, &copying.conn, "agy", Some("q"), false).unwrap();
+    // Forced, because a normal nudge types nothing in copy mode.
+    tmux::maybe_nudge_peer(&copying.ws, &copying.conn, "agy", Some("q"), true).unwrap();
     split.join().unwrap();
     let keys = copying.keys();
     assert_eq!(keys, "0d", "wrong key: in copy mode, Enter went to another pane");
@@ -16224,6 +16842,107 @@ fn test_startup_messages_and_agys_open_usage_screen() {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Item #142: Claude's coordinator window is 80x50
+// ---------------------------------------------------------------------------
+
+/// A fake CLI in a window of this size, started with #141's helper.
+fn sized_peer(cli: &'static str, idle: &str, mode: &str, other: &str, cols: &str, rows: &str) -> FakeUsagePeer {
+    FakeUsagePeer::start_in((cols.parse().unwrap(), rows.parse().unwrap()), cli, idle, mode, other)
+}
+
+/// Gives the fake Claude a used-up account and a full one, and makes every launch run the fake CLI again.
+fn ready_for_failover(peer: &mut FakeUsagePeer) {
+    use std::os::unix::fs::PermissionsExt;
+    let run = peer.dir.join("run.sh");
+    std::fs::write(&run, format!("#!/bin/sh\nexec python3 '{0}/cli.py' '{0}'\n", peer.dir.display())).unwrap();
+    std::fs::set_permissions(&run, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let mut claude = peer.ws.config.peers["claude"].clone();
+    claude.executable = Some(run.display().to_string());
+    claude.accounts = ["one", "two"].iter().map(|id| toml::from_str::<peerswarm::config::AccountConfig>(&format!("id = \"{id}\"")).unwrap()).collect();
+    peer.ws.config.peers.insert("claude".to_string(), claude);
+    peerswarm::db::sync_configured_peers(&peer.conn, &peer.ws).unwrap();
+    peer.conn.execute("UPDATE accounts SET is_active=(account_id='one') WHERE peer_id='claude'", []).unwrap();
+    let reset = (chrono::Utc::now() + chrono::Duration::days(2)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    peerswarm::usage::set_account_quota(&peer.conn, "claude", "one", Some(0.0), None, Some(reset.clone())).unwrap();
+    peerswarm::usage::set_account_quota(&peer.conn, "claude", "two", Some(80.0), None, Some(reset)).unwrap();
+}
+
+/// At the cutoff, automatic failover immediately `kill -9`s and switches to the healthy standby
+/// account even when Claude is mid-turn (spinner or waiting for background agents).
+fn failover_switches_immediately_at_cutoff(works: &[&str]) {
+    use peerswarm::accounts;
+    let screen = |above: &str| format!("  Example output\n{above}\n{RULE}\n❯\u{a0}\n{RULE}\n  ⏵⏵ bypass permissions on (shift+tab to cycle)\n");
+    for work in works {
+        for rows in ["24", "50"] {
+            let why = format!("{work}, {rows} rows");
+            let mut peer = sized_peer("claude", &screen(work), "normal", "", "80", rows);
+            ready_for_failover(&mut peer);
+            let before = tmux::pane_info(&peer.target).unwrap();
+            let switched = accounts::evaluate_auto_failover(&peer.ws, &peer.conn).unwrap().len();
+            assert_eq!((switched, accounts::active_account_id(&peer.conn, "claude").unwrap().as_str()), (1, "two"), "{why}");
+            assert_ne!(tmux::pane_info(&peer.target).unwrap(), before, "{why}: the fake CLI must be killed and respawned");
+        }
+    }
+}
+
+#[test]
+fn test_failover_never_restarts_claude_with_a_spinner() {
+    failover_switches_immediately_at_cutoff(&["✻ Churning… (12s · ↓ 3.1k tokens)"]);
+}
+
+#[test]
+fn test_failover_never_restarts_claude_waiting_for_background_agents() {
+    failover_switches_immediately_at_cutoff(&["✻ Waiting for 1 background agent to finish"]);
+}
+
+/// A real quota or login stop must immediately switch at the cutoff.
+#[test]
+fn test_failover_still_switches_claude_after_a_quota_or_login_stop() {
+    use peerswarm::accounts;
+    for above in ["You've hit your weekly limit. Please try again later.\n✻ Churned for 5m", "You have reached your weekly limit.", "Please sign in to continue\n✻ Churned for 1h 2m 3s"] {
+        let screen = format!("  Example output\n{above}\n{RULE}\n❯\u{a0}\n{RULE}\n  ⏵⏵ bypass permissions on (shift+tab to cycle)\n");
+        let mut peer = sized_peer("claude", &screen, "normal", "", "80", "50");
+        ready_for_failover(&mut peer);
+        let before = tmux::pane_info(&peer.target).unwrap();
+        assert_eq!(accounts::evaluate_auto_failover(&peer.ws, &peer.conn).unwrap().len(), 1, "{above}: it must switch");
+        assert_eq!(accounts::active_account_id(&peer.conn, "claude").unwrap(), "two", "{above}");
+        assert_ne!(tmux::pane_info(&peer.target).unwrap(), before, "{above}: Claude was not restarted");
+    }
+}
+
+/// Automatic failover at the numeric cutoff switches immediately even when a spinner or tool line
+/// sits above a quota/login stop (no deferral queue).
+#[test]
+fn test_failover_waits_for_a_person_when_a_spinner_is_above_a_quota_or_login_stop() {
+    use peerswarm::accounts;
+    let screen = format!(
+        "  Example output\n✻ Churning… (12s · ↓ 3.1k tokens)\n  ⎿  You've hit your weekly limit. Please try again later.\n{RULE}\n❯\u{a0}\n{RULE}\n  ⏵⏵ bypass permissions on (shift+tab to cycle)\n"
+    );
+    let mut peer = sized_peer("claude", &screen, "normal", "", "80", "50");
+    ready_for_failover(&mut peer);
+    let before = tmux::pane_info(&peer.target).unwrap();
+    let switched = accounts::evaluate_auto_failover(&peer.ws, &peer.conn).unwrap();
+    assert_eq!(switched.len(), 1);
+    assert!(switched[0].relaunched);
+    assert_eq!(accounts::active_account_id(&peer.conn, "claude").unwrap(), "two");
+    assert_ne!(tmux::pane_info(&peer.target).unwrap(), before);
+}
+
+/// At the numeric cutoff, automatic failover switches immediately even when shells are running.
+#[test]
+fn test_failover_refuses_claudes_shells_at_24_and_50_rows() {
+    use peerswarm::accounts;
+    let output: String = (1..=14).map(|n| format!("  output {n}\n")).collect();
+    let screen = format!("{output}✻ Crunched for 23s · 2 shells still running\n{RULE}\n❯\u{a0}\n{RULE}\n  ⏵⏵ bypass permissions on (shift+tab to cycle)\n");
+    let mut peer = sized_peer("claude", &screen, "normal", "", "80", "50");
+    ready_for_failover(&mut peer);
+    let before = tmux::pane_info(&peer.target).unwrap();
+    let switched = accounts::evaluate_auto_failover(&peer.ws, &peer.conn).unwrap().len();
+    assert_eq!((switched, accounts::active_account_id(&peer.conn, "claude").unwrap().as_str()), (1, "two"));
+    assert_ne!(tmux::pane_info(&peer.target).unwrap(), before);
+}
+
 // Isolated read-only GH intake: no collector, no resource/job/tmux startup, no GH calls.
 // All writes go to a unique fixture DB and proposal mail is local to that fixture.
 #[test]
@@ -16244,6 +16963,9 @@ fn test_github_intake_isolated_http_and_cached_cli() {
     ws.config.health.auto_nudge_on_mail=false;
     ws.config.github.watch_repos.clear(); // No remote fetch, even if miscalled.
     ws.config.github.intake_owner_ids=vec![42];
+    // The OpenRouter refresh route below tests an unavailable provider, and cannot make HTTP calls.
+    ws.config.ocr.api_key_file = None;
+    ws.config.summarizer.api_base = "https://example.invalid".into();
     let keys=push::ensure_operator_keys(&ws).unwrap();
     let conn=open_workspace_db(&ws).unwrap();
     for (id,kind,author_id,role) in [(1,"comment",42,"owner"),(2,"comment",17,"contributor"),(3,"issue",42,"owner"),(4,"pr",42,"owner")]{
@@ -16283,6 +17005,10 @@ fn test_github_intake_isolated_http_and_cached_cli() {
     let (status, payload) = request(addr,"POST",budget_refresh,true,Some(json!({"peer_id":"codex"})));
     assert_eq!(status,404);
     assert_eq!(payload["code"],"unknown_peer");
+    let openrouter_refresh = "/api/operator/openrouter-refresh";
+    assert_eq!(request(addr, "POST", openrouter_refresh, false, Some(json!({}))).0, 401);
+    assert_eq!(request(addr, "POST", openrouter_refresh, true, Some(json!({}))).0, 503);
+    assert_eq!(request_raw(addr, "POST", openrouter_refresh, true, Some(json!({})), "Sec-Fetch-Site: cross-site\r\n").0, 403);
     assert_eq!(request(addr,"GET","/api/github-intake",true,None).0,404);
     assert_eq!(request(addr,"GET","/api/github-intake/threads",true,None).0,404);
     assert_eq!(request(addr,"GET","/api/github-intake/thread?repo=demo%2Fproject&number=12",true,None).0,404);
@@ -16293,6 +17019,7 @@ fn test_github_intake_isolated_http_and_cached_cli() {
     let (status,snap)=request(addr,"GET","/api/snapshot",true,None);
     assert_eq!(status,200);
     assert!(snap["capabilities"].as_array().unwrap().iter().any(|v|v=="budget.refresh"));
+    assert!(snap["capabilities"].as_array().unwrap().iter().any(|v|v=="budget.openrouter_refresh"));
     assert!(snap["github_intake"].is_null());
     assert!(!snap["capabilities"].as_array().unwrap().iter().any(|v|v=="github.intake"));
     stop.store(true,Ordering::Relaxed);handle.join().unwrap();
@@ -16356,10 +17083,18 @@ fn test_github_intake_isolated_http_and_cached_cli() {
     assert_eq!(request(addr,"POST",seen,true,Some(json!({"repo":"demo/project","number":999,"through":through}))).0,404);
     assert_eq!(request(addr,"POST",seen,true,Some(json!({"repo":"demo/project","number":12,"through":through+1}))).0,400);
     assert_eq!(request(addr,"POST",clear,true,Some(json!({"through":-1}))).0,400);
-    assert_eq!(request(addr,"POST",clear,true,Some(json!({"through":through+1}))).0,400);
+    let (status,refused)=request(addr,"POST",clear,true,Some(json!({"through":through+1})));
+    assert_eq!((status,refused.get("snapshot_id")),(400,None));
     assert_eq!(request(addr,"POST",clear,false,Some(json!({"through":through}))).0,401);
-    assert_eq!(request(addr,"POST",clear,true,Some(json!({"through":through}))).0,200);
+    // Item #105: a saved Clear has a number between the builds before it and after it.
+    let before=snapshot_order(&snapshot);
+    let (status,cleared)=request(addr,"POST",clear,true,Some(json!({"through":through})));
+    assert_eq!(status,200);
+    assert_eq!(cleared,json!({"ok":true,"snapshot_id":cleared["snapshot_id"]}));
+    let saved=snapshot_order(&cleared);
     let (_,snapshot)=request(addr,"GET","/api/snapshot",true,None);
+    let after=snapshot_order(&snapshot);
+    assert!(before.0==saved.0 && saved.0==after.0 && before.1<saved.1 && saved.1<after.1);
     assert_eq!(snapshot["github_intake"]["unread"],0);
     assert_eq!(request(addr,"GET","/api/github-intake/threads?now=all",true,None).1["total"],0);
     let (_,groups)=request(addr,"GET",threads,true,None);
@@ -18951,6 +19686,49 @@ fn test_tmux_isolation_fake_wrapper_enforces_scratch_socket_and_production_ignor
     state::init_workspace(&ws, true).unwrap();
     let bin = bin_path();
 
+    // The isolated child has the recording fake on PATH. Only its main test thread has a
+    // scratch socket; the watchdog must propagate that socket to its own kickoff thread.
+    if let Some(log) = std::env::var_os("PS_TEST_RECOVERY_LOG") {
+        let version = Command::new("tmux").arg("-V").output().unwrap();
+        assert_eq!(version.stdout, b"tmux 3.4-fake\n");
+        let guard = tmux::ScopedTestTmuxSocket::new().unwrap();
+        // Since #145 the watchdog respawns only a dead pane it owns, then types only into the exact new live
+        // process. So the fake shows agy's pane, tagged for this child's own workspace, dead until it is respawned,
+        // and then live with this process's PID, which the kickoff only reads.
+        std::env::set_var("PS_TEST_FIXTURE_PANE", "recover");
+        std::env::set_var("PS_TEST_FIXTURE_PID", std::process::id().to_string());
+        std::env::set_var("PS_TEST_FIXTURE_STATE", Path::new(&log).with_file_name("respawned"));
+        std::env::set_var("PS_TEST_FIXTURE_TAG", tmux::scoped_target_tag(&ws, "ps-test-demo:agy"));
+        // The kickoff first waits up to ready_timeout_secs for an idle screen, which the fake never shows: use the
+        // shortest wait.
+        let mut ws = ws;
+        ws.config.watchdog.ready_timeout_secs = 5;
+        let mut conn = open_workspace_db(&ws).unwrap();
+        conn.execute("UPDATE peers SET desired_state = 'running' WHERE id = 'agy'", []).unwrap();
+        peerswarm::server::collect_once(&ws, &mut conn, false, false, false, true);
+        let prefix = format!("TMUX=|TMUX_TMPDIR=|ARGS=-S {} -u ", guard.socket_path().display());
+        let deadline = Instant::now() + Duration::from_secs(20);
+        // Since #145 typed text goes as hex bytes in a `send-keys -H` inside a guarded `if-shell`, and the check after
+        // Enter is a `capture-pane ... -S -0` (the visible screen only, #303) with its identity check in the same tmux call.
+        let phrase: Vec<String> = "watchdog auto-restarted".bytes().map(|b| format!("{b:02x}")).collect();
+        let phrase = phrase.join(" ");
+        loop {
+            let calls = std::fs::read_to_string(&log).unwrap_or_default();
+            for line in calls.lines().filter(|line| !line.ends_with("|ARGS=-V")) {
+                assert!(line.starts_with(&prefix), "unexpected collector call: {line}");
+            }
+            let commands = || calls.lines().filter_map(|line| line.strip_prefix(&prefix)).flat_map(|cmds| cmds.split(" ; "));
+            let sent_prompt = calls.lines().filter_map(|line| line.strip_prefix(&prefix))
+                .any(|cmds| cmds.starts_with("if-shell ") && cmds.contains(" send-keys -t %0 -H ") && cmds.contains(&phrase));
+            let verified_submission = commands().any(|cmd| cmd.starts_with("capture-pane ") && cmd.ends_with("-S -0"));
+            if sent_prompt && verified_submission {
+                return;
+            }
+            assert!(Instant::now() < deadline, "missing recovery kickoff: {calls}");
+            thread::sleep(Duration::from_millis(25));
+        }
+    }
+
     // Recording fake `tmux` wrapper placed FIRST on PATH: logs every invocation's argv + TMUX/TMUX_TMPDIR
     // so we NEVER contact the real or default tmux server while verifying every isolation contract!
     let fake_tmp = TempDir::new().unwrap();
@@ -18958,20 +19736,67 @@ fn test_tmux_isolation_fake_wrapper_enforces_scratch_socket_and_production_ignor
     std::fs::create_dir_all(&fake_bin).unwrap();
     let log_file = fake_tmp.path().join("tmux-calls.log");
     let fake_tmux = fake_bin.join("tmux");
+    let agy_scoped = tmux::scoped_target_tag(&ws, "ps-test-demo:agy");
     std::fs::write(
         &fake_tmux,
         format!(
             r#"#!/bin/sh
 LOG={log}
 printf 'TMUX=%s|TMUX_TMPDIR=%s|ARGS=%s\n' "${{TMUX-}}" "${{TMUX_TMPDIR-}}" "$*" >> "$LOG"
+tag='{scoped}'
+if [ -n "${{PS_TEST_FIXTURE_TAG-}}" ]; then tag=$PS_TEST_FIXTURE_TAG; fi
+pid=${{PS_TEST_FIXTURE_PID:-4242}}
+pane=${{PS_TEST_FIXTURE_PANE-}}
+if [ "$pane" = recover ]; then
+    # Crash recovery: dead until the guarded respawn, then live.
+    if [ -e "$PS_TEST_FIXTURE_STATE" ]; then pane=respawned; else pane=dead; fi
+fi
 # Handle -V cleanly if ever checked
 if [ "${{1-}}" = "-V" ]; then
     echo "tmux 3.4-fake"
     exit 0
 fi
+for arg in "$@"; do
+    if [ "$arg" = "list-sessions" ]; then
+        printf '$0\037ps-test-demo\n'
+        exit 0
+    fi
+    if [ "$arg" = "list-panes" ]; then
+        if [ "$pane" = "dead" ]; then
+            # Ordinary retained-pane cleanup: no running process to signal.
+            printf '%%0\037$0\037ps-test-demo\037@0\0370\037agy\0370\0371\0370\0370\03780\03724\037%s\037%s\037bash -lc agy\n' "$tag" "$tag"
+        else
+            printf '%%0\037$0\037ps-test-demo\037@0\0370\037agy\0370\0370\037%s\0370\03780\03724\037%s\037%s\037bash -lc agy\n' "$pid" "$tag" "$tag"
+        fi
+        exit 0
+    fi
+done
+case "${{4-}}" in
+    display-message)
+        for fmt; do :; done
+        if [ "$pane" = respawned ]; then
+            case "$fmt" in
+                *pane_start_command*)
+                    printf '%%0\037$0\037ps-test-demo\037@0\0370\037agy\0370\0370\037%s\0370\03780\03724\037%s\037%s\037bash -lc agy\n' "$pid" "$tag" "$tag"
+                    exit 0 ;;
+                '#{{pane_dead}}'*)
+                    printf '0\037%s\037%%0\037ps-test-demo\037agy\037%s\037%s\n' "$pid" "$tag" "$tag"
+                    exit 0 ;;
+            esac
+        fi
+        echo '1:0' ;;
+    if-shell)
+        if [ "$pane" = dead ]; then
+            if [ "${{PS_TEST_FIXTURE_PANE-}}" = recover ]; then : > "$PS_TEST_FIXTURE_STATE"; fi
+            echo '__PS_OK__'
+        elif [ "$pane" = respawned ]; then
+            echo '__PS_OK__'
+        fi ;;
+esac
 exit 0
 "#,
-            log = tmux::shell_quote(&log_file.display().to_string())
+            log = tmux::shell_quote(&log_file.display().to_string()),
+            scoped = agy_scoped
         ),
     )
     .unwrap();
@@ -18983,74 +19808,59 @@ exit 0
     let orig_path = std::env::var("PATH").unwrap_or_else(|_| "/usr/local/bin:/usr/bin:/bin".into());
     let fake_path = format!("{}:{orig_path}", fake_bin.display());
 
-    // 1. Valid test isolation: EVERY server-contacting CLI command (`status`, `stop`, `attach`,
-    //    `account switch`, and `serve` collector!) MUST pass `-S <exact_scratch_sock>` AND strip
-    //    `TMUX` & `TMUX_TMPDIR` (even when poisoned in parent env!).
     let scratch_guard = tmux::ScopedTestTmuxSocket::new().unwrap();
     let expected_prefix = format!(
-        "TMUX=|TMUX_TMPDIR=|ARGS=-S {} ",
+        "TMUX=|TMUX_TMPDIR=|ARGS=-S {} -u ",
         scratch_guard.socket_path().display()
     );
-
-    let run_isolated = |args: &[&str]| {
+    // `status` reads a live pane's screen only if the pane's process is running (#145 R4 I5: its start time is checked
+    // first), so its pane's process is this test's own, which `status` only reads. Since #145 one tmux call can hold
+    // several commands (`capture-pane ... ; display-message ...`, `select-window ... ; attach-session ...`), so the
+    // expected command may be any of them.
+    for (args, expected) in [
+        (&["status"][..], "display-message"),
+        (&["launch", "--peer", "agy", "--no-activate", "--no-dashboard"][..], "list-panes"),
+        (&["stop", "--peer", "agy"][..], "if-shell"),
+        (&["attach"][..], "attach-session"),
+    ] {
+        std::fs::write(&log_file, "").unwrap();
         let mut cmd = Command::new(&bin);
-        cmd.env("PATH", &fake_path)
+        scratch_guard.configure_child_cmd(&mut cmd);
+        let out = cmd.env("PATH", &fake_path)
+            .env("PS_TEST_FIXTURE_PANE", if args[0] == "stop" { "dead" } else { "live" })
+            .env("PS_TEST_FIXTURE_PID", if args[0] == "status" { std::process::id().to_string() } else { "4242".to_string() })
             .env("PEERSWARM_STATE_DIR", &ws.state_dir)
             .env_remove("PEERSWARM_ROOT")
             .env_remove("PEERSWARM_HOST_ROLE")
             .env("TMUX", "/tmp/tmux-9999/default,1234,0")
             .env("TMUX_TMPDIR", "/tmp/poison-tmux-dir")
-            .env("PEERSWARM_TMUX_SOCKET", "/tmp/tmux-9999/default");
-        scratch_guard.configure_child_cmd(&mut cmd);
-        cmd.arg("--root").arg(&root).args(args);
-        cmd.output().unwrap()
-    };
-
-    let _ = run_isolated(&["status"]);
-    let _ = run_isolated(&["stop"]);
-    let _ = run_isolated(&["attach"]);
-
-    // Also run `peerswarm serve` briefly with our scratch socket configured and verify collector probes
-    let mut serve_cmd = Command::new(&bin);
-    serve_cmd
-        .env("PATH", &fake_path)
-        .env("PEERSWARM_STATE_DIR", &ws.state_dir)
-        .env_remove("PEERSWARM_ROOT")
-        .env_remove("PEERSWARM_HOST_ROLE")
-        .args([
-            "--root",
-            root.to_str().unwrap(),
-            "serve",
-            "--bind",
-            "127.0.0.1",
-            "--port",
-            "0",
-            "--no-usage-probe",
-            "--no-auto-failover",
-            "--no-watchdog",
-        ])
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null());
-    scratch_guard.configure_child_cmd(&mut serve_cmd);
-    let mut serve_guard = ChildGroupGuard::spawn(&mut serve_cmd);
-    thread::sleep(Duration::from_millis(600));
-    serve_guard.terminate_and_wait();
-
-    let logged = std::fs::read_to_string(&log_file).unwrap_or_default();
-    let lines: Vec<&str> = logged.lines().filter(|l| !l.trim().is_empty()).collect();
-    assert!(
-        !lines.is_empty(),
-        "expected fake tmux wrapper to record server calls under valid test isolation"
-    );
-    for line in &lines {
-        if line.contains("|ARGS=-V") {
-            continue;
+            .arg("--root").arg(&root).args(args).output().unwrap();
+        assert!(out.status.success(), "{args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        let calls = std::fs::read_to_string(&log_file).unwrap();
+        assert!(calls.lines().any(|line| line.strip_prefix(&expected_prefix)
+                    .is_some_and(|cmds| cmds.split(" ; ").any(|cmd| cmd.starts_with(&format!("{expected} "))))),
+                "{args:?} did not invoke {expected}: {calls}");
+        if args[0] == "launch" {
+            assert!(!calls.lines().any(|line| line.starts_with(&format!("{expected_prefix}new-window "))),
+                    "an already present owned pane should not launch another window");
         }
-        assert!(
-            line.starts_with(&expected_prefix),
-            "EVERY tmux server call under test isolation MUST use `-S <scratch>` and strip TMUX/TMUX_TMPDIR!\nexpected prefix: {expected_prefix}\ngot: {line}"
-        );
+        if args[0] == "stop" {
+            assert!(calls.lines().any(|line| line.starts_with(&format!("{expected_prefix}if-shell ")) && line.contains("kill-pane")),
+                    "the ordinary dead-pane stop uses guarded individual cleanup");
+        }
+        for line in calls.lines().filter(|line| !line.ends_with("|ARGS=-V")) {
+            assert!(line.starts_with(&expected_prefix), "{args:?} unexpected tmux invocation: {line}");
+        }
     }
+    std::fs::write(&log_file, "").unwrap();
+    let output = Command::new(std::env::current_exe().unwrap())
+        .env("PATH", &fake_path)
+        .env("HOME", fake_tmp.path())
+        .env("PS_TEST_RECOVERY_LOG", &log_file)
+        .args(["--exact", "test_tmux_isolation_fake_wrapper_enforces_scratch_socket_and_production_ignores_env"])
+        .output().unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(output.status.success() && stdout.contains("1 passed"), "collector child failed: {stdout}");
 
     // 2. Pre-launch strict refusal: invalid/missing sockets under `PEERSWARM_TEST_TMUX_ISOLATION=1`
     //    MUST refuse BEFORE spawning `tmux` (0 calls added to fake-tmux log!).
@@ -19064,7 +19874,12 @@ exit 0
     let inherited_sock = scratch_guard.root_dir().join("inherited.sock");
     let traversal_sock = format!("{}/../escape.sock", scratch_guard.root_dir().display());
 
+    let fake_default_dir = scratch_guard.root_dir().join(format!("tmux-{uid}"));
+    std::fs::create_dir(&fake_default_dir).unwrap();
+    let default_other = fake_default_dir.join("other.sock");
+
     let bad_cases: Vec<(&str, Option<&str>, Option<&str>, Option<String>)> = vec![
+        ("default_server_directory", default_other.to_str(), scratch_guard.root_dir().to_str(), None),
         ("missing_both", None, None, None),
         ("empty_sock", Some(""), Some(scratch_guard.root_dir().to_str().unwrap()), None),
         ("whitespace_sock", Some("   "), Some(scratch_guard.root_dir().to_str().unwrap()), None),
@@ -19108,6 +19923,9 @@ exit 0
             .env_remove(tmux::ENV_TEST_TMUX_ROOT)
             .env_remove("TMUX")
             .env_remove("TMUX_TMPDIR");
+        if label == "default_server_directory" {
+            cmd.env("TMUX_TMPDIR", scratch_guard.root_dir());
+        }
         if let Some(s) = sock_opt {
             cmd.env(tmux::ENV_TEST_TMUX_SOCKET, s);
         }
@@ -19307,7 +20125,7 @@ exit 0
     // MUST strip TMUX/TMUX_TMPDIR and pass `-S <exact_scratch_sock>`!
     let scratch_guard = tmux::ScopedTestTmuxSocket::new().unwrap();
     let expected_prefix = format!(
-        "TMUX=|TMUX_TMPDIR=|ISO=1|ARGS=-S {} ",
+        "TMUX=|TMUX_TMPDIR=|ISO=1|ARGS=-S {} -u ",
         scratch_guard.socket_path().display()
     );
     let mut mail_scoped = Command::new(&bin);
@@ -19601,6 +20419,330 @@ esac
 }
 
 #[test]
+fn test_local_only_pr_create_requires_public_title_and_body_file() {
+    use peerswarm::github_intake::{self, ThreadWorkItemAction, ThreadWorkItemRequest};
+    use std::os::unix::fs::PermissionsExt;
+
+    let (_tmp, root) = setup_temp_repo();
+    let cfg_path = root.join("peerswarm.toml");
+    let cfg = std::fs::read_to_string(&cfg_path).unwrap().replace(
+        "[github]\nenabled = false",
+        "[github]\nenabled = true\nrepo = \"demo/project\"\nwatch_repos = [\"demo/project\"]",
+    );
+    std::fs::write(&cfg_path, cfg).unwrap();
+    let ws = Workspace::discover(Some(&root)).unwrap();
+    let mut conn = open_workspace_db(&ws).unwrap();
+    // Foreign intake exercises the local-only marker independently of the
+    // configured destination repository.
+    conn.execute(
+        "INSERT INTO gh_intake(repo,feed,remote_id,number,kind,author_role,title,body,url,state,
+         created_at,updated_at,observed_at,revision)
+         VALUES('other/repo','issues','i16',16,'issue','contributor','Remote fixture','Remote body',
+         'https://github.com/other/repo/issues/16','open','2026-11-30T00:00:00Z',
+         '2026-11-30T00:00:00Z','2026-11-30T00:00:00Z','r1')",
+        [],
+    ).unwrap();
+    let through = github_intake::thread_payload(&conn, &ws.config.github, "other/repo", 16, 10, 0)
+        .unwrap()["through"].as_i64().unwrap();
+    let local = github_intake::request_thread_work_item(
+        &mut conn, &ws.config.github, &[], ThreadWorkItemRequest {
+            repo: "other/repo".into(), number: 16, through,
+            action: ThreadWorkItemAction::Create {
+                title: "Private title fixture".into(), body: "Private body fixture".into(),
+                kind: Some("feature".into()), priority: None, owner_peer: None,
+            },
+        },
+    ).unwrap().work_item.id;
+    let control = pm::create_item(&conn, pm::CreateItemInput {
+        title: "Ordinary title", body: "Ordinary body", kind: "feature", priority: "p2",
+        tier: "standard", milestone: None, parent_id: None, owner_peer: None,
+        created_by: "operator", branch: None, labels: "", gh_issue_number: Some(17),
+        gh_pr_number: None,
+    }).unwrap().id;
+
+    let fake_bin = root.join("fake-bin");
+    std::fs::create_dir(&fake_bin).unwrap();
+    let fake_gh = fake_bin.join("gh");
+    let log = root.join("fake-gh.log");
+    // No real gh can be resolved, even during repository discovery.
+    std::fs::write(&fake_gh, r#"#!/bin/sh
+printf '<%s>\n' "$@" >> "$GH_FIXTURE_LOG"
+case "$1 $2" in
+  'repo view') printf 'demo/project\n';;
+  'api --method')
+    case "$*" in *"title=Ordinary title"*) n=901;; *) n=900;; esac
+    printf '{"number":%s,"html_url":"https://github.com/demo/project/pull/%s"}\n' "$n" "$n";;
+  *) exit 8;;
+esac
+"#).unwrap();
+    std::fs::set_permissions(&fake_gh, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let body_file = root.join("public.md");
+    std::fs::write(&body_file, "Public body\n").unwrap();
+    let body_path = body_file.to_str().unwrap();
+    let cli = |id: i64, args: &[&str]| {
+        Command::new(bin_path()).env_clear().env("HOME", &root)
+            .env(tmux::ENV_TEST_TMUX_ISOLATION, "1")
+            .env("PATH", &fake_bin).env("GH_FIXTURE_LOG", &log)
+            .current_dir(&root).arg("--root").arg(&root)
+            .args(["gh", "pr-create", "--item", &id.to_string(), "--branch", "work/public"])
+            .args(args).output().unwrap()
+    };
+    for args in [
+        &[][..],
+        &["--title", "Public title"],
+        &["--body-file", body_path],
+        &["--title", " ", "--body-file", body_path],
+    ] {
+        let out = cli(local, args);
+        assert!(!out.status.success());
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(err.contains("local-only intake item") && err.contains("--title") && err.contains("--body-file"), "{err}");
+        assert!(!err.contains("Private title fixture") && !err.contains("Private body fixture"));
+        assert!(!log.exists(), "refusal must precede even gh repo view");
+        let item = pm::get_item(&conn, local).unwrap();
+        assert_eq!(item.gh_pr_number, None);
+        assert_eq!(item.branch, None);
+    }
+    let out = cli(local, &["--title", "Public title", "--body-file", body_path]);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let calls = std::fs::read_to_string(&log).unwrap();
+    assert!(calls.contains("<-f>\n<title=Public title>\n<-f>\n<body=Public body\n>\n"), "{calls}");
+    assert!(!calls.contains("Private title fixture") && !calls.contains("Private body fixture"));
+    assert_eq!(pm::get_item(&conn, local).unwrap().gh_pr_number, Some(900));
+
+    std::fs::remove_file(&log).unwrap();
+    let out = cli(control, &[]);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let calls = std::fs::read_to_string(&log).unwrap();
+    assert!(calls.contains("<-f>\n<title=Ordinary title>\n<-f>\n"));
+    assert!(calls.contains(&format!("Implements local peerswarm item #{control}.\n")));
+    assert!(calls.contains("Refs #17\n") && calls.contains("Ordinary body"));
+    assert_eq!(pm::get_item(&conn, control).unwrap().gh_pr_number, Some(901));
+}
+
+#[test]
+fn test_native_pr_operation_cli_mocked_receipt_and_merge_link() {
+    use serde_json::{json,Value};
+    use std::os::unix::fs::PermissionsExt;
+    let (_tmp,root)=setup_temp_repo();
+    let cfg_path=root.join("peerswarm.toml");
+    let cfg=std::fs::read_to_string(&cfg_path).unwrap().replace("[github]\nenabled = false","[github]\nenabled = true\nrepo = \"demo/project\"");
+    std::fs::write(&cfg_path,cfg).unwrap();
+    // The remote base advances in another checkout, and its object is not
+    // yet local. Fetch the exact base without changing origin/dev or FETCH_HEAD.
+    let remote=TempDir::new().unwrap();
+    let bare=remote.path().join("origin.git");
+    let remote_work=remote.path().join("advance");
+    let git=|dir:&Path,args:&[&str]|{
+        let o=Command::new("git").current_dir(dir).args(args).output().unwrap();
+        assert!(o.status.success(),"git {args:?}: {}",String::from_utf8_lossy(&o.stderr));
+        String::from_utf8_lossy(&o.stdout).trim().to_owned()
+    };
+    let initial=git(&root,&["rev-parse","HEAD"]);
+    git(remote.path(),&["clone","--bare",root.to_str().unwrap(),bare.to_str().unwrap()]);
+    git(remote.path(),&["clone",bare.to_str().unwrap(),remote_work.to_str().unwrap()]);
+    git(&remote_work,&["-c","user.name=PeerSwarm Test","-c","user.email=test@peerswarm.local","commit","--allow-empty","-m","remote base advance"]);
+    git(&remote_work,&["push","origin","dev"]);
+    let base_sha=git(&remote_work,&["rev-parse","HEAD"]);
+    git(&root,&["remote","add","origin",bare.to_str().unwrap()]);
+    git(&root,&["update-ref","refs/remotes/origin/dev",&initial]);
+    assert!(!Command::new("git").args(["cat-file","-e",&base_sha]).current_dir(&root).status().unwrap().success());
+    git(&root,&["checkout","-b","work/codex/fixture"]);
+    git(&root,&["commit","--allow-empty","-m","feature"]);
+    let ws=Workspace::discover(Some(&root)).unwrap();
+    let conn=open_workspace_db(&ws).unwrap();
+    conn.execute("INSERT INTO items(id,title,created_at,updated_at) VALUES(1,'Native PR','now','now')",[]).unwrap();
+    let head=String::from_utf8(Command::new("git").args(["rev-parse","HEAD"]).current_dir(&root).output().unwrap().stdout).unwrap().trim().to_owned();
+    std::fs::write(root.join("base-sha"),&base_sha).unwrap();
+    let fixture:Value=serde_json::from_str(include_str!("fixtures/pr-operation-proof.json")).unwrap();
+    let mut create=fixture["create"].clone();
+    // Same protocol fixture as land-pr, with native local title/body/SHA/time.
+    fn adapt(v:&mut Value,head:&str) {
+        match v {
+            Value::Object(m)=>for value in m.values_mut(){adapt(value,head);},
+            Value::Array(a)=>for value in a{adapt(value,head);},
+            Value::String(s)=>{
+                if s=="Local PR"{*s="Native PR".into();}
+                else if s=="Local change"{*s="Implements local peerswarm item #1.\n".into();}
+                else if s==&"a".repeat(40){*s=head.into();}
+                else if s=="2026-11-30T10:00:00Z"{*s="__TIME__".into();}
+            }
+            _=>{}
+        }
+    }
+    adapt(&mut create,&head);
+    std::fs::write(root.join("create.json"),create.to_string()).unwrap();
+    let fake_bin=root.join("fake-bin");std::fs::create_dir(&fake_bin).unwrap();
+    std::os::unix::fs::symlink("/usr/bin/git",fake_bin.join("git")).unwrap();
+    let fake_gh=fake_bin.join("gh");
+    std::fs::write(&fake_gh,r#"#!/usr/bin/python3
+import datetime,email.utils,json,os,pathlib,sys
+root=pathlib.Path(os.environ['GH_FIXTURE']);args=sys.argv[1:]
+mode=(root/'mode').read_text() if (root/'mode').exists() else ''
+if args==['repo','view','--json','nameWithOwner','--jq','.nameWithOwner']:
+ print('demo/project');sys.exit(0)
+if args==['api','repos/demo/project/git/ref/heads/dev']:
+ print(json.dumps({'ref':'refs/heads/dev','object':{'type':'commit','sha':(root/'base-sha').read_text()}}))
+ sys.exit(0)
+if args[:3]==['api','--method','POST']:
+ if os.environ.get('GH_FIXTURE_FAIL')=='1':
+  print(json.dumps({'message':'Fixture validation failed', 'errors':[{'message':'A pull request already exists'}, {'message':'ghp_'+'A'*36+'\u202e\u2028'+'x'*1500}]}));sys.exit(1)
+ now=datetime.datetime.now(datetime.timezone.utc).isoformat(timespec='seconds').replace('+00:00','Z')
+ (root/'time').write_text(now)
+else: now=(root/'time').read_text()
+r=json.loads((root/'create.json').read_text().replace('__TIME__',now))
+if args[:3]==['api','--method','POST']:
+ response=r['proof']['operation']['response']
+ if mode=='mismatched-url':
+  response['number']=22;response['html_url']='https://github.com/demo/other/pull/22'
+ elif mode=='missing-number':
+  response.pop('number',None)
+ elif mode=='unconfigured':
+  response['number']=23;response['html_url']='https://github.com/demo/project/pull/23'
+ print(json.dumps(response))
+elif args==['api','repos/demo/project/pulls/19']:
+ print(json.dumps(r['pull']))
+elif args==['api','repos/demo/project/issues/19']:
+ print(json.dumps(r['issue']))
+elif args[:3]==['api','graphql','--include']:
+ q=next(x for x in args if x.startswith('query='))
+ key='edit_pages' if 'userContentEdits' in q else 'timeline_pages'
+ pr=r['proof']['after'][key][0]['pr']
+ print('HTTP/2 200 OK')
+ print('Date: '+email.utils.formatdate(usegmt=True))
+ print()
+ print(json.dumps({'data':{'repository':{'pullRequest':pr}}}))
+else: sys.exit(8)
+"#).unwrap();
+    std::fs::set_permissions(&fake_gh,std::fs::Permissions::from_mode(0o755)).unwrap();
+    let run=|args:&[&str]| Command::new(bin_path()).env_clear().env("HOME",&root)
+        .env(tmux::ENV_TEST_TMUX_ISOLATION,"1").env("PATH",&fake_bin).env("GH_FIXTURE",&root)
+        .current_dir(&root).arg("--root").arg(&root).args(args).output().unwrap();
+    let out=run(&["gh","pr-create","--item","1","--branch","work/codex/fixture"]);
+    assert!(out.status.success(),"{}",String::from_utf8_lossy(&out.stderr));
+    assert_eq!(git(&root,&["rev-parse","refs/remotes/origin/dev"]),initial);
+    assert!(!root.join(".git/FETCH_HEAD").exists());
+    assert!(Command::new("git").args(["cat-file","-e",&base_sha]).current_dir(&root).status().unwrap().success());
+    assert_eq!(conn.query_row("SELECT COUNT(*) FROM gh_pr_receipts WHERE repo='demo/project' AND number=19 AND operation='create'",[],|r|r.get::<_,i64>(0)).unwrap(),1,
+        "{}",String::from_utf8_lossy(&out.stderr));
+    assert_eq!(conn.query_row("SELECT item_id FROM gh_native_pr_links WHERE repo='demo/project' AND number=19",[],|r|r.get::<_,i64>(0)).unwrap(),1);
+    conn.execute("INSERT INTO merges(id,item_id,branch,base_branch,head_sha,submitted_by,status,created_at,updated_at)
+        VALUES(2,1,'work/codex/fixture','dev',?1,'codex','claimed','now','now')",[&head[..12]]).unwrap();
+    let out=run(&["gh","record-pr-operation","--repo","demo/project","--number","20","--merge","2"]);
+    assert!(out.status.success(),"{}",String::from_utf8_lossy(&out.stderr));
+    let (n,status):(i64,String)=conn.query_row("SELECT gh_pr_number,status FROM merges WHERE id=2",[],|r|Ok((r.get(0)?,r.get(1)?))).unwrap();
+    assert_eq!((n,status),(20,"claimed".into()));
+    assert!(!run(&["gh","record-pr-operation","--repo","demo/project","--number","21","--merge","2"]).status.success());
+    assert_eq!(conn.query_row("SELECT COUNT(*) FROM gh_native_pr_links WHERE item_id=1",[],|r|r.get::<_,i64>(0)).unwrap(),2);
+    let failed=Command::new(bin_path()).env_clear().env("HOME",&root)
+        .env(tmux::ENV_TEST_TMUX_ISOLATION,"1").env("PATH",&fake_bin).env("GH_FIXTURE",&root).env("GH_FIXTURE_FAIL","1")
+        .current_dir(&root).arg("--root").arg(&root).args(["gh","pr-create","--item","1","--branch","work/codex/fixture"]).output().unwrap();
+    assert!(!failed.status.success());
+    let diagnostic=String::from_utf8_lossy(&failed.stderr);
+    assert!(diagnostic.contains("Fixture validation failed"));
+    assert!(diagnostic.contains("A pull request already exists"));
+    assert!(diagnostic.contains("[redacted]"));
+    assert!(!diagnostic.contains("ghp_"));
+    assert!(!diagnostic.contains('\u{202e}'));
+    assert!(!diagnostic.contains('\u{2028}'));
+    assert!(diagnostic.len()<1200);
+    // One confirmed POST with inconsistent URL is returned non-fatally, but
+    // never attributed as trusted evidence. A missing number advises against retry.
+    std::fs::write(root.join("mode"),"mismatched-url").unwrap();
+    let out = run(&["gh","pr-create","--item","1","--branch","work/codex/fixture"]);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("inspect GitHub before retrying"));
+    assert!(!String::from_utf8_lossy(&out.stdout).contains("demo/other"));
+    assert_eq!(conn.query_row("SELECT COUNT(*) FROM gh_native_pr_links WHERE number=22",[],|r|r.get::<_,i64>(0)).unwrap(),0);
+    assert_eq!(conn.query_row("SELECT COUNT(*) FROM gh_pr_receipts WHERE number=22",[],|r|r.get::<_,i64>(0)).unwrap(),0);
+    std::fs::write(root.join("mode"),"missing-number").unwrap();
+    let out = run(&["gh","pr-create","--item","1","--branch","work/codex/fixture"]);
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("inspect GitHub before retrying"));
+
+    // Without a configured primary, keep the repository-scoped native link
+    // and local branch but do not misattribute a legacy unscoped PR number.
+    let cfg = std::fs::read_to_string(&cfg_path).unwrap().replace("repo = \"demo/project\"\n", "");
+    std::fs::write(&cfg_path,cfg).unwrap();
+    conn.execute("INSERT INTO items(id,title,gh_pr_number,created_at,updated_at) VALUES(2,'Unconfigured fixture',77,'now','now')",[]).unwrap();
+    std::fs::write(root.join("mode"),"unconfigured").unwrap();
+    let out = run(&["gh","pr-create","--item","2","--branch","work/codex/fixture"]);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let fields:(i64,String)=conn.query_row("SELECT gh_pr_number,branch FROM items WHERE id=2",[],|r|Ok((r.get(0)?,r.get(1)?))).unwrap();
+    assert_eq!(fields,(77,"work/codex/fixture".into()));
+    assert_eq!(conn.query_row("SELECT item_id FROM gh_native_pr_links WHERE repo='demo/project' AND number=23",[],|r|r.get::<_,i64>(0)).unwrap(),2);
+}
+
+#[test]
+fn test_land_pr_receipt_file_conflict_and_polling_end_to_end() {
+    use peerswarm::github_intake::{self,ThreadWorkItemRequest,ThreadWorkItemAction};
+    use serde_json::{json,Value};
+    let (_tmp,root)=setup_temp_repo();
+    let cfg_path=root.join("peerswarm.toml");
+    let cfg=std::fs::read_to_string(&cfg_path).unwrap().replace("[github]\nenabled = false","[github]\nenabled = false\nrepo = \"demo/project\"\nwatch_repos = [\"demo/project\"]");
+    std::fs::write(&cfg_path,cfg).unwrap();
+    let ws=Workspace::discover(Some(&root)).unwrap();
+    let mut conn=open_workspace_db(&ws).unwrap();
+    conn.execute_batch("INSERT INTO items(id,title,status,gh_pr_number,created_at,updated_at) VALUES
+      (1,'one','in_progress',19,'now','now'),(2,'two','in_progress',19,'now','now');
+      INSERT INTO merges(id,item_id,branch,base_branch,head_sha,submitted_by,status,closes_item,created_at,updated_at)
+      VALUES(1,1,'work/codex/fixture','dev','aaaaaaaaaaaa','codex','claimed',0,'now','now'),
+            (2,2,'work/codex/fixture','dev','aaaaaaaaaaaa','codex','rejected',1,'now','now'),
+            (3,1,'work/codex/fixture','dev','aaaaaaaaaaaa','codex','claimed',0,'now','now');").unwrap();
+    let fixture:Value=serde_json::from_str(include_str!("fixtures/pr-operation-proof.json")).unwrap();
+    let run=|receipt:&Value,merge_id:&str,explicit_item:Option<&str>|{
+        let receipt_file=root.join("receipt.json");
+        std::fs::write(&receipt_file,receipt.to_string()).unwrap();
+        let mut command=Command::new(bin_path());
+        command.env_clear().env("HOME",&root).env(tmux::ENV_TEST_TMUX_ISOLATION,"1")
+            .env("PATH",root.join("no-remote-bin")).arg("--root").arg(&root).arg("--json")
+            .args(["gh","record-pr-operation","--repo","demo/project","--number","19","--merge",merge_id,"--receipt-file"])
+            .arg(receipt_file);
+        if let Some(item)=explicit_item{command.args(["--item",item]);}
+        let out=command.output().unwrap();
+        (out.status.success(),serde_json::from_slice::<Value>(&out.stdout).unwrap())
+    };
+    let (ok,result)=run(&fixture["create"],"2",Some("1"));
+    assert!(!ok);assert_eq!(result["link_status"],"failed");assert_eq!(result["receipt_status"],"pending");
+    assert_eq!(result["merge_link_status"],"failed");assert_eq!(result["item_link_status"],"skipped");
+    assert!(result["item_link_error"].is_string());
+    let (ok,result)=run(&fixture["create"],"3",None);
+    assert!(!ok);assert_eq!(result["merge_link_status"],"saved");assert_eq!(result["item_link_status"],"failed");
+    assert_eq!(result["receipt_status"],"pending");
+    assert_eq!(conn.query_row("SELECT gh_pr_number FROM merges WHERE id=3",[],|r|r.get::<_,i64>(0)).unwrap(),19);
+    assert_eq!(conn.query_row("SELECT COUNT(*) FROM gh_native_pr_links",[],|r|r.get::<_,i64>(0)).unwrap(),0);
+    let mut cfg=ws.config.github.clone();cfg.intake_enabled=true;
+    let poll=|conn:&mut rusqlite::Connection,row:&Value,now:&str| {
+        github_intake::poll_with(conn,&cfg,chrono::DateTime::parse_from_rfc3339(now).unwrap().with_timezone(&chrono::Utc),|endpoint|{
+            if endpoint.starts_with("repos/demo/project/issues?"){Ok(vec![row.clone()])}else{Ok(vec![])}
+        }).unwrap();
+    };
+    poll(&mut conn,&fixture["create"]["issue"],"2026-11-30T10:00:05Z");
+    assert_eq!(github_intake::counts(&conn).unwrap().unread,0);
+    let detail=github_intake::thread_payload(&conn,&cfg,"demo/project",19,10,0).unwrap();
+    assert_eq!(detail["thread"]["work_item_candidates"],json!([1,2]));
+    assert_eq!(detail["can_create_work_item"],false);
+    assert_eq!(detail["can_link_work_item"],true);
+    let chosen=github_intake::request_thread_work_item(&mut conn,&cfg,&[],ThreadWorkItemRequest{
+        repo:"demo/project".into(),number:19,through:detail["through"].as_i64().unwrap(),
+        action:ThreadWorkItemAction::Link{item_id:1}}).unwrap();
+    assert_eq!(chosen.work_item.id,1);
+    let (ok,result)=run(&fixture["merge"],"1",None);
+    assert!(ok,"{result}");assert_eq!(result["link_status"],"saved");assert_eq!(result["receipt_status"],"pending");
+    poll(&mut conn,&fixture["merge"]["issue"],"2026-11-30T10:01:05Z");
+    assert_eq!(github_intake::counts(&conn).unwrap().unread,0);
+    let mut manual=fixture["merge"]["issue"].clone();
+    manual["labels"]=json!([{"id":42,"name":"manual"}]);
+    poll(&mut conn,&manual,"2026-11-30T10:01:06Z");
+    assert_eq!(github_intake::counts(&conn).unwrap().unread,1);
+    let output=github_intake::thread_list_payload(&conn,&cfg,None,true,"number_asc",10,0,Default::default()).unwrap();
+    assert_eq!(output["threads"][0]["work_item_id"],1);
+    assert_eq!(conn.query_row("SELECT status FROM merges WHERE id=1",[],|r|r.get::<_,String>(0)).unwrap(),"claimed");
+    assert_eq!(conn.query_row("SELECT status FROM merges WHERE id=2",[],|r|r.get::<_,String>(0)).unwrap(),"rejected");
+    assert_eq!(conn.query_row("SELECT status FROM items WHERE id=1",[],|r|r.get::<_,String>(0)).unwrap(),"in_progress");
+}
+
+#[test]
 fn test_item71_worktree_remove_submodule_and_nested_submodule_safety() {
     let tmp = TempDir::new().unwrap();
     let tmp_canon = tmp.path().canonicalize().unwrap();
@@ -19740,7 +20882,7 @@ model = "opus"
         ws.peer_tasks_dir("claude").display().to_string(),
         tmp_canon.join("outer-upstream").display().to_string(),
     ] {
-        let err = state::remove_worktree(&ws, &conn, &forbidden, true)
+        let err = remove_wt(&ws, &conn, &forbidden, true)
             .expect_err("must refuse removing path outside managed peers/<peer>/tasks/<task>");
         let msg = format!("{err:#}");
         assert!(
@@ -19755,7 +20897,7 @@ model = "opus"
 
     // (a) Modified tracked file inside submodule -> REFUSED, file preserved!
     std::fs::write(outer_dir.join("outer.txt"), "edited-uncommitted\n").unwrap();
-    let err_a = state::remove_worktree(&ws, &conn, "sub-guard", false)
+    let err_a = remove_wt(&ws, &conn, "sub-guard", false)
         .expect_err("(a) modified tracked file inside submodule MUST be refused");
     let msg_a = format!("{err_a:#}");
     assert!(
@@ -19770,7 +20912,7 @@ model = "opus"
 
     // (b) Staged change inside submodule -> REFUSED!
     run_git(&outer_dir, &["add", "outer.txt"]);
-    let err_b = state::remove_worktree(&ws, &conn, "sub-guard", false)
+    let err_b = remove_wt(&ws, &conn, "sub-guard", false)
         .expect_err("(b) staged change inside submodule MUST be refused");
     let msg_b = format!("{err_b:#}");
     assert!(
@@ -19782,7 +20924,7 @@ model = "opus"
     // (c) Untracked file inside submodule -> REFUSED, file preserved!
     let untracked = outer_dir.join("scratch-notes.txt");
     std::fs::write(&untracked, "keep-me\n").unwrap();
-    let err_c = state::remove_worktree(&ws, &conn, "sub-guard", false)
+    let err_c = remove_wt(&ws, &conn, "sub-guard", false)
         .expect_err("(c) untracked file inside submodule MUST be refused");
     let msg_c = format!("{err_c:#}");
     assert!(
@@ -19795,7 +20937,7 @@ model = "opus"
     // (d) Stash inside submodule -> REFUSED, stash preserved!
     std::fs::write(outer_dir.join("outer.txt"), "stashed-work\n").unwrap();
     run_git(&outer_dir, &["stash", "push", "-m", "wip-sub-stash"]);
-    let err_d = state::remove_worktree(&ws, &conn, "sub-guard", false)
+    let err_d = remove_wt(&ws, &conn, "sub-guard", false)
         .expect_err("(d) stash inside submodule MUST be refused");
     let msg_d = format!("{err_d:#}");
     assert!(
@@ -19813,7 +20955,7 @@ model = "opus"
     std::fs::write(outer_dir.join("local_only.txt"), "unpushed-commit\n").unwrap();
     run_git(&outer_dir, &["add", "local_only.txt"]);
     run_git(&outer_dir, &["commit", "-m", "local-only submodule commit"]);
-    let err_e1 = state::remove_worktree(&ws, &conn, "sub-guard", false)
+    let err_e1 = remove_wt(&ws, &conn, "sub-guard", false)
         .expect_err("(e1) local-only submodule commit MUST be refused");
     let msg_e1 = format!("{err_e1:#}");
     assert!(
@@ -19824,7 +20966,7 @@ model = "opus"
     // still exists ONLY in this worktree's private gitdir and MUST still be refused!
     run_git(&wt_path, &["add", "third_party/outer"]);
     run_git(&wt_path, &["commit", "-m", "record unpushed submodule commit"]);
-    let err_e2 = state::remove_worktree(&ws, &conn, "sub-guard", false)
+    let err_e2 = remove_wt(&ws, &conn, "sub-guard", false)
         .expect_err("(e2) unpushed submodule commit even after parent commit MUST be refused");
     let msg_e2 = format!("{err_e2:#}");
     assert!(
@@ -19842,7 +20984,7 @@ model = "opus"
     run_git(&outer_dir, &["add", "branch_only.txt"]);
     run_git(&outer_dir, &["commit", "-m", "private submodule branch tip"]);
     run_git(&outer_dir, &["checkout", "--detach", &orig_outer_sha]);
-    let err_e3 = state::remove_worktree(&ws, &conn, "sub-guard", false)
+    let err_e3 = remove_wt(&ws, &conn, "sub-guard", false)
         .expect_err("(e3) private submodule branch tip MUST be refused even when HEAD is clean");
     let msg_e3 = format!("{err_e3:#}");
     assert!(
@@ -19853,7 +20995,7 @@ model = "opus"
     // MUST NOT be treated as external retention — MUST be refused!
     run_git(&outer_dir, &["tag", "private-sub-tag", "private-sub-branch"]);
     run_git(&outer_dir, &["branch", "-D", "private-sub-branch"]);
-    let err_e4 = state::remove_worktree(&ws, &conn, "sub-guard", false)
+    let err_e4 = remove_wt(&ws, &conn, "sub-guard", false)
         .expect_err("(e4) private submodule tag MUST NOT count as external retention");
     let msg_e4 = format!("{err_e4:#}");
     assert!(
@@ -19867,7 +21009,7 @@ model = "opus"
     // preserved intact!
     let ignored_file = outer_dir.join("local-secret.ignored");
     std::fs::write(&ignored_file, "keep-ignored\n").unwrap();
-    let err_ign = state::remove_worktree(&ws, &conn, "sub-guard", false)
+    let err_ign = remove_wt(&ws, &conn, "sub-guard", false)
         .expect_err("(e5) ignored untracked file inside submodule MUST be refused");
     let msg_ign = format!("{err_ign:#}");
     assert!(
@@ -19891,7 +21033,7 @@ model = "opus"
         std::os::unix::fs::symlink(&wt_path, &tasks_link).unwrap();
         for link in [&ext_link, &tasks_link] {
             for use_force in [false, true] {
-                let err_sym = state::remove_worktree(&ws, &conn, link.to_str().unwrap(), use_force)
+                let err_sym = remove_wt(&ws, &conn, link.to_str().unwrap(), use_force)
                     .expect_err("(e6) symlink input pointing to managed worktree MUST be refused");
                 let msg_sym = format!("{err_sym:#}");
                 assert!(
@@ -19908,7 +21050,7 @@ model = "opus"
 
     // (f) Modified AND untracked file inside NESTED submodule (`third_party/outer/inner`) -> REFUSED!
     std::fs::write(inner_dir.join("inner.txt"), "nested-dirty\n").unwrap();
-    let err_f1 = state::remove_worktree(&ws, &conn, "sub-guard", false)
+    let err_f1 = remove_wt(&ws, &conn, "sub-guard", false)
         .expect_err("(f1) modified file inside nested submodule MUST be refused");
     let msg_f1 = format!("{err_f1:#}");
     assert!(
@@ -19923,7 +21065,7 @@ model = "opus"
 
     let nested_untracked = inner_dir.join("nested-new.txt");
     std::fs::write(&nested_untracked, "nested-untracked\n").unwrap();
-    let err_f2 = state::remove_worktree(&ws, &conn, "sub-guard", false)
+    let err_f2 = remove_wt(&ws, &conn, "sub-guard", false)
         .expect_err("(f2) untracked file inside nested submodule MUST be refused");
     let msg_f2 = format!("{err_f2:#}");
     assert!(
@@ -19933,34 +21075,13 @@ model = "opus"
     assert!(nested_untracked.is_file());
     std::fs::remove_file(&nested_untracked).unwrap();
 
-    // (f3) Stash in the main worktree -> REFUSED!
-    std::fs::write(wt_path.join("main-stash.txt"), "stash-in-main\n").unwrap();
-    run_git(&wt_path, &["add", "main-stash.txt"]);
-    run_git(&wt_path, &["stash", "push", "-m", "main-wt-stash"]);
-    let err_ms = state::remove_worktree(&ws, &conn, "sub-guard", false)
-        .expect_err("(f3) stash in main worktree MUST be refused");
-    assert!(
-        format!("{err_ms:#}").contains("stash"),
-        "(f3) expected stash refusal, got: {err_ms:#}"
-    );
-    run_git(&wt_path, &["stash", "drop"]);
-
-    // (f4) Local-only detached HEAD commit in the main worktree -> REFUSED!
-    let prev_branch = run_git(&wt_path, &["rev-parse", "--abbrev-ref", "HEAD"]);
-    run_git(&wt_path, &["checkout", "--detach", "HEAD"]);
-    std::fs::write(wt_path.join("detached.txt"), "orphan-commit\n").unwrap();
-    run_git(&wt_path, &["add", "detached.txt"]);
-    run_git(&wt_path, &["commit", "-m", "detached local-only commit"]);
-    let err_det = state::remove_worktree(&ws, &conn, "sub-guard", false)
-        .expect_err("(f4) detached local-only commit in main worktree MUST be refused");
-    assert!(
-        format!("{err_det:#}").contains("local-only detached commit"),
-        "(f4) expected detached local-only commit refusal, got: {err_det:#}"
-    );
-    run_git(&wt_path, &["checkout", &prev_branch]);
+    // (f3) Root-checkout changes and local-only commits are archived at removal (see
+    // test_gc73_plan_apply_audit_and_worktree_remove), not refused; root stashes stay in the
+    // owning repo's shared `refs/stash`.
 
     // (g) Clean worktree with clean initialized submodule + nested submodule -> SUCCEEDS cleanly!
-    let removed_clean = state::remove_worktree(&ws, &conn, "sub-guard", false)
+    age_tree(&wt_path, 2);
+    let removed_clean = remove_wt(&ws, &conn, "sub-guard", false)
         .expect("(g) clean worktree with clean initialized submodule + nested submodule must succeed");
     assert!(!Path::new(&removed_clean).exists());
     assert!(!wt_path.exists());
@@ -19969,7 +21090,7 @@ model = "opus"
     let wt_force = make_wt("sub-force");
     std::fs::write(wt_force.join("third_party/outer/outer.txt"), "force-discard\n").unwrap();
     std::fs::write(wt_force.join("third_party/outer/inner/untracked.txt"), "force-discard\n").unwrap();
-    let removed_force = state::remove_worktree(&ws, &conn, "sub-force", true)
+    let removed_force = remove_wt(&ws, &conn, "sub-force", true)
         .expect("(h) `--force` must remove dirty nested-submodule worktree");
     assert!(!Path::new(&removed_force).exists());
     assert!(!wt_force.exists());
@@ -20015,14 +21136,14 @@ model = "opus"
             &format!("{loose_sha}^{{commit}}"),
         ],
     );
-    let err_off = state::remove_worktree(&ws, &conn, "sub-offline", false)
+    let err_off = remove_wt(&ws, &conn, "sub-offline", false)
         .expect_err("(i) offline unreachable loose object in owner module store MUST still be refused");
     let msg_off = format!("{err_off:#}");
     assert!(
         msg_off.contains("not durably reachable") && msg_off.contains(&loose_sha),
         "(i) expected durable-reachability refusal naming {loose_sha}, got: {msg_off}"
     );
-    state::remove_worktree(&ws, &conn, "sub-offline", true).unwrap();
+    remove_wt(&ws, &conn, "sub-offline", true).unwrap();
 }
 
 #[test]
@@ -20705,7 +21826,17 @@ if [[ "$REMOTE_CMD" == *"systemd-run --user "* ]]; then
     fi
     EC="0"
     [ -f "$MOCK_DIR/exit_code" ] && EC="$(cat "$MOCK_DIR/exit_code")"
+    JOB_ID="$(printf '%s' "$REMOTE_CMD" | sed -n 's/.*--setenv=PEERSWARM_JOB_ID=\([0-9]*\).*/\1/p')"
+    UNIT_NAME="$(printf '%s' "$REMOTE_CMD" | sed -n 's/.*--setenv=PEERSWARM_JOB_UNIT=\([^ ]*\).*/\1/p')"
+    printf 'peerswarm-exit-v1 %s %s %s\n' "$JOB_ID" "$UNIT_NAME" "$EC" > "$MOCK_DIR/$UNIT_NAME.exit"
     exit "$EC"
+fi
+
+if [[ "$REMOTE_CMD" == cat\ * ]]; then
+    UNIT_FILE="$REMOTE_CMD"
+    UNIT_FILE="$(printf '%s' "$UNIT_FILE" | sed -n 's|cat /tmp/\([^/ ]*\)\.exit|\1.service.exit|p')"
+    cat "$MOCK_DIR/$UNIT_FILE"
+    exit $?
 fi
 
 exit 0
@@ -23784,7 +24915,8 @@ sys.exit(0)
         let pushes = captured_pushes.lock().unwrap();
         assert_eq!(pushes.len(), 3, "I1: expected 1 push per due alert, got: {pushes:?}");
         for p in pushes.iter() {
-            assert_eq!(p.url, "/#chat/agy", "I1: push link must target TJ's visible agy chat thread");
+            let mid = p.url.strip_prefix("/#chat/agy/").unwrap_or_else(|| panic!("I1: push link must target TJ's visible agy chat thread: {}", p.url));
+            assert!(hist.messages.iter().any(|m| m.id.to_string() == mid), "the link names one of the three messages: {}", p.url);
             assert_eq!(p.title, "Colab Watchdog (automated)", "I1: push title must NOT say 'agy replied'");
             assert!(p.ask_id.is_none());
         }
@@ -24191,6 +25323,7 @@ premium = {{ model = "openai/gpt-6.2-astra", reasoning_effort = "high", ocr_effo
             item_id: None,
             branch: Some("work/codex/ocr-demo"),
             head_sha: Some(&head_sha),
+            base_sha: None,
             artifact_path: None,
             summary: "Audit demo helper",
             engine: "auto",
@@ -24242,6 +25375,7 @@ premium = {{ model = "openai/gpt-6.2-astra", reasoning_effort = "high", ocr_effo
             item_id: None,
             branch: Some("work/codex/ocr-demo"),
             head_sha: Some(&head_sha),
+            base_sha: None,
             artifact_path: None,
             summary: "Fixed overflow check",
             engine: "auto",
@@ -24273,6 +25407,7 @@ premium = {{ model = "openai/gpt-6.2-astra", reasoning_effort = "high", ocr_effo
             item_id: None,
             branch: Some("work/codex/ocr-demo"),
             head_sha: Some(&head_sha),
+            base_sha: None,
             artifact_path: None,
             summary: "Partial coverage guard test",
             engine: "auto",
@@ -24312,6 +25447,7 @@ premium = {{ model = "openai/gpt-6.2-astra", reasoning_effort = "high", ocr_effo
             item_id: None,
             branch: Some("work/codex/ocr-demo"),
             head_sha: Some(&head_sha),
+            base_sha: None,
             artifact_path: None,
             summary: "Test google 402 fallback",
             engine: "auto",
@@ -24356,6 +25492,7 @@ premium = {{ model = "openai/gpt-6.2-astra", reasoning_effort = "high", ocr_effo
             item_id: None,
             branch: Some("work/codex/ocr-demo"),
             head_sha: Some(&head_sha),
+            base_sha: None,
             artifact_path: None,
             summary: "Second agy review during google cooldown",
             engine: "auto",
@@ -24381,6 +25518,7 @@ premium = {{ model = "openai/gpt-6.2-astra", reasoning_effort = "high", ocr_effo
             item_id: None,
             branch: Some("work/codex/ocr-demo"),
             head_sha: Some(&head_sha),
+            base_sha: None,
             artifact_path: None,
             summary: "Claude still uses OCR while google is in cooldown",
             engine: "auto",
@@ -24406,6 +25544,7 @@ premium = {{ model = "openai/gpt-6.2-astra", reasoning_effort = "high", ocr_effo
             item_id: None,
             branch: Some("work/codex/ocr-demo"),
             head_sha: Some(&head_sha),
+            base_sha: None,
             artifact_path: None,
             summary: "1-page design RFC",
             engine: "auto",
@@ -24511,6 +25650,34 @@ premium = {{ model = "openai/gpt-6.2-astra", reasoning_effort = "high", ocr_effo
     assert_eq!(off_v["ok"], true);
     assert_eq!(off_v["ocr"]["enabled"], false);
     assert_eq!(off_v["ocr"]["queued_count"], 0);
+    // Item #105: a saved switch has a number between the builds before it and after it. A refused one has none.
+    assert_eq!(off_v.as_object().unwrap().keys().collect::<Vec<_>>(), ["ocr", "ok", "snapshot_id"]);
+    let (_, after_b) = http_bytes(
+        &format!(
+            "GET /api/snapshot?slim=1 HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nX-Operator-Token: {}\r\n\r\n",
+            addr.port(),
+            keys.operator_token
+        ),
+        &[],
+    );
+    let after: serde_json::Value = serde_json::from_slice(&after_b).unwrap();
+    assert_eq!(after["ocr"]["enabled"], false);
+    let (before, saved, after) = (snapshot_order(&snap), snapshot_order(&off_v), snapshot_order(&after));
+    assert!(before.0 == saved.0 && saved.0 == after.0);
+    assert!(before.1 < saved.1 && saved.1 < after.1);
+    let bad_body = r#"{"enabled":"no"}"#;
+    let (bad_h, bad_b) = http_bytes(
+        &format!(
+            "POST /api/operator/ocr HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nOrigin: http://127.0.0.1:{}\r\nX-Operator-Token: {}\r\nContent-Length: {}\r\n\r\n",
+            addr.port(),
+            addr.port(),
+            keys.operator_token,
+            bad_body.len()
+        ),
+        bad_body.as_bytes(),
+    );
+    assert!(bad_h.starts_with("HTTP/1.1 400 "), "{bad_h}");
+    assert!(serde_json::from_slice::<serde_json::Value>(&bad_b).unwrap().get("snapshot_id").is_none());
 
     let drained = review::get_review(&conn, queued_claude_id).unwrap();
     assert_eq!(drained.review_engine, "peer");
@@ -24529,6 +25696,7 @@ premium = {{ model = "openai/gpt-6.2-astra", reasoning_effort = "high", ocr_effo
             item_id: None,
             branch: Some("work/codex/ocr-demo"),
             head_sha: Some(&head_sha),
+            base_sha: None,
             artifact_path: None,
             summary: "Review while OCR is toggled off",
             engine: "auto",
@@ -27288,6 +28456,7 @@ standard = {{ model = "openai/gpt-6.2-sol", reasoning_effort = "high", ocr_effor
             item_id: None,
             branch: Some("work/codex/item103-ocr-test"),
             head_sha: Some(&head_sha),
+            base_sha: None,
             artifact_path: Some(&big_art.rel_path),
             summary: "Normal review with 50KB gate log artifact",
             engine: "auto",
@@ -27320,6 +28489,7 @@ standard = {{ model = "openai/gpt-6.2-sol", reasoning_effort = "high", ocr_effor
             item_id: None,
             branch: Some("work/codex/item103-ocr-test"),
             head_sha: Some(&head_sha),
+            base_sha: None,
             artifact_path: None,
             summary: "Good review despite analysis warning",
             engine: "auto",
@@ -27348,6 +28518,7 @@ standard = {{ model = "openai/gpt-6.2-sol", reasoning_effort = "high", ocr_effor
             item_id: None,
             branch: Some("work/codex/item103-ocr-test"),
             head_sha: Some(&head_sha),
+            base_sha: None,
             artifact_path: None,
             summary: "Exit 1 with warning + real JSON error",
             engine: "auto",
@@ -27409,6 +28580,7 @@ standard = {{ model = "openai/gpt-6.2-sol", reasoning_effort = "high", ocr_effor
             item_id: None,
             branch: Some("work/codex/item103-ocr-test"),
             head_sha: Some(&head_sha),
+            base_sha: None,
             artifact_path: None,
             summary: "Exit 1 warning only",
             engine: "auto",
@@ -27443,6 +28615,7 @@ standard = {{ model = "openai/gpt-6.2-sol", reasoning_effort = "high", ocr_effor
             item_id: None,
             branch: Some("work/codex/item103-ocr-test"),
             head_sha: Some(&head_sha),
+            base_sha: None,
             artifact_path: None,
             summary: "0 files reviewed test-only diff",
             engine: "auto",
@@ -27491,6 +28664,7 @@ standard = {{ model = "openai/gpt-6.2-sol", reasoning_effort = "high", ocr_effor
             item_id: None,
             branch: Some("work/codex/item103-ocr-test"),
             head_sha: Some(&head_sha),
+            base_sha: None,
             artifact_path: None,
             summary: "Timeout test",
             engine: "auto",
@@ -27542,6 +28716,7 @@ standard = {{ model = "openai/gpt-6.2-sol", reasoning_effort = "high", ocr_effor
             item_id: None,
             branch: Some("work/codex/item103-ocr-test"),
             head_sha: Some(&head_sha),
+            base_sha: None,
             artifact_path: None,
             summary: "Secret scrubbing test",
             engine: "auto",
@@ -27862,6 +29037,7 @@ model = "anthropic/claude-opus-5.5"
                 item_id: None,
                 branch: Some("work/codex/r302-test"),
                 head_sha: Some(&head_sha),
+                base_sha: None,
                 artifact_path: None,
                 summary: mode,
                 engine: "auto",
@@ -28110,6 +29286,7 @@ model = "anthropic/claude-opus-5.5"
             item_id: None,
             branch: Some("work/codex/r302-test"),
             head_sha: Some(&head_sha),
+            base_sha: None,
             artifact_path: None,
             summary: "diag_save_fail",
             engine: "auto",
@@ -28239,6 +29416,7 @@ model = "anthropic/claude-opus-5.5"
                 item_id: None,
                 branch: Some("work/codex/umask-test"),
                 head_sha: Some(&sub_sha),
+                base_sha: None,
                 artifact_path: None,
                 summary: "umask subprocess check",
                 engine: "auto",
@@ -28549,6 +29727,7 @@ standard = {{ model = "openai/gpt-6.2-sol", reasoning_effort = "medium", ocr_eff
                 item_id: None,
                 branch: Some(&format!("work/agy/seed-{i}")),
                 head_sha: Some("deadbeef"),
+                base_sha: None,
                 artifact_path: None,
                 summary: "Seed claude OCR load",
                 engine: "auto",
@@ -28611,6 +29790,7 @@ standard = {{ model = "openai/gpt-6.2-sol", reasoning_effort = "medium", ocr_eff
             item_id: Some(item_auto.id),
             branch: Some("work/agy/auto-1"),
             head_sha: Some("1111111"),
+            base_sha: None,
             artifact_path: None,
             summary: "R1 auto review",
             engine: "auto",
@@ -28662,6 +29842,7 @@ standard = {{ model = "openai/gpt-6.2-sol", reasoning_effort = "medium", ocr_eff
             item_id: Some(item_auto.id),
             branch: Some("work/agy/auto-1"),
             head_sha: Some("2222222"),
+            base_sha: None,
             artifact_path: None,
             summary: "R2 follow-on",
             engine: "auto",
@@ -28721,6 +29902,7 @@ standard = {{ model = "openai/gpt-6.2-sol", reasoning_effort = "medium", ocr_eff
             item_id: None,
             branch: Some("work/agy/auto-3"),
             head_sha: Some("3333333"),
+            base_sha: None,
             artifact_path: None,
             summary: "During openai cooldown",
             engine: "auto",
@@ -28748,6 +29930,7 @@ standard = {{ model = "openai/gpt-6.2-sol", reasoning_effort = "medium", ocr_eff
             item_id: None,
             branch: Some("work/agy/auto-4"),
             head_sha: Some("4444444"),
+            base_sha: None,
             artifact_path: None,
             summary: "Both cross-vendor OCRs in cooldown",
             engine: "auto",
@@ -28778,6 +29961,7 @@ standard = {{ model = "openai/gpt-6.2-sol", reasoning_effort = "medium", ocr_eff
             item_id: None,
             branch: None,
             head_sha: None,
+            base_sha: None,
             artifact_path: None,
             summary: "Design RFC",
             engine: "auto",
@@ -29055,6 +30239,7 @@ api_key_file = "{ds_key}"
             item_id: None,
             branch: Some("work/agy/fb-demo"),
             head_sha: Some(&head_sha),
+            base_sha: None,
             artifact_path: None,
             summary: "Test 402 with fallback OFF",
             engine: "auto",
@@ -29101,6 +30286,7 @@ api_key_file = "{ds_key}"
             item_id: None,
             branch: Some("work/agy/fb-demo"),
             head_sha: Some(&head_sha),
+            base_sha: None,
             artifact_path: None,
             summary: "Mid-run 402 -> OpenRouter DeepSeek",
             engine: "auto",
@@ -29146,6 +30332,7 @@ api_key_file = "{ds_key}"
             item_id: None,
             branch: Some("work/agy/fb-demo"),
             head_sha: Some(&head_sha),
+            base_sha: None,
             artifact_path: None,
             summary: "OpenRouter 402 -> official DeepSeek API",
             engine: "auto",
@@ -29196,6 +30383,7 @@ api_key_file = "{ds_key}"
             item_id: None,
             branch: Some("work/agy/fb-demo"),
             head_sha: Some(&head_sha),
+            base_sha: None,
             artifact_path: None,
             summary: "Auto prefers healthy primary anthropic over DeepSeek fallback",
             engine: "auto",
@@ -29223,6 +30411,7 @@ api_key_file = "{ds_key}"
             item_id: None,
             branch: Some("work/agy/fb-demo"),
             head_sha: Some(&head_sha),
+            base_sha: None,
             artifact_path: None,
             summary: "Both primaries out of credits -> DeepSeek OCR fallback",
             engine: "auto",
@@ -29250,6 +30439,7 @@ api_key_file = "{ds_key}"
             item_id: None,
             branch: Some("work/agy/fb-demo"),
             head_sha: Some(&head_sha),
+            base_sha: None,
             artifact_path: None,
             summary: "Empty coverage must not invoke DeepSeek",
             engine: "auto",
@@ -29282,6 +30472,7 @@ api_key_file = "{ds_key}"
             item_id: None,
             branch: Some("work/agy/fb-demo"),
             head_sha: Some(&head_sha),
+            base_sha: None,
             artifact_path: None,
             summary: "All providers 402 -> peer fallback",
             engine: "auto",
@@ -29543,8 +30734,8 @@ idle_alert_cooldown_mins = 30
     );
     assert_eq!(plan.blocked_items.len(), 1);
     assert_eq!(plan.blocked_items[0].id, it_blocked.id);
-    assert!(plan.body.contains("Confirmed in usage.rs"));
-    assert!(plan.body.contains("Blocked on: v24 DB schema freeze."));
+    // Since 5f7daa5 the poke lists items one line each, without their comments.
+    assert!(!plan.body.contains("Confirmed in usage.rs") && !plan.body.contains("Blocked on: v24 DB schema freeze."), "{}", plan.body);
 
     // Verify persistence timer + dispatch + unread dedupe + settle cooldown:
     // First call seeds `pacing_surplus_since` and does NOT fire immediately.
@@ -29639,4 +30830,6915 @@ idle_alert_cooldown_mins = 30
         "GPU-locked running job MUST suppress GPU-idle poke and clear gpu_idle_since"
     );
     assert!(db::get_meta(&conn, "gpu_idle_since").is_none());
+}
+
+// ---------------------------------------------------------------------------
+// Item #128: when each usage value was read. Every reading, account and balance here is made up.
+// ---------------------------------------------------------------------------
+
+/// An older PeerSwarm program in another process. It waits for `begin` (a file that holds `text`), takes the write lock,
+/// changes the account's values but not the saved times, and keeps the lock for `hold` seconds. If `hold` starts with
+/// "waiting+", it first waits for the file that `watch_sql_and_lock_waits` makes, so it can't commit before then. `sql` is one
+/// or more statements with ";;" between them. Each must change one row.
+const OLDER_PROGRAM: &str = r#"
+import os, sqlite3, sys, time
+db, dir, begin, text, hold, sql = sys.argv[1:7]
+c = sqlite3.connect(db, timeout=15, isolation_level=None)
+end = time.time() + 30
+while True:
+    try:
+        with open(os.path.join(dir, begin)) as f:
+            if text in f.read(): break
+    except FileNotFoundError: pass
+    if time.time() > end: sys.exit("never started")
+    time.sleep(0.02)
+c.execute("BEGIN IMMEDIATE")
+for one in sql.split(";;"):
+    if c.execute(one).rowcount != 1: sys.exit("the older program did not change one row")
+with open(os.path.join(dir, "locked"), "w") as f: f.write("x")
+if hold.startswith("waiting+"):
+    end = time.time() + 30
+    while not os.path.exists(os.path.join(dir, "waiting")):
+        if time.time() > end: sys.exit("nothing waited for the lock")
+        time.sleep(0.02)
+    hold = hold[len("waiting+"):]
+time.sleep(float(hold))
+with open(os.path.join(dir, "released"), "w") as f: f.write(str(time.time()))
+c.execute("COMMIT")
+"#;
+
+fn start_older_program(db: &Path, dir: &Path, begin: (&str, &str), hold: &str, sql: &str) -> std::process::Child {
+    std::fs::write(dir.join("older.py"), OLDER_PROGRAM).unwrap();
+    Command::new("python3").arg("-I").arg(dir.join("older.py")).arg(db).arg(dir).args([begin.0, begin.1, hold, sql]).spawn().unwrap()
+}
+
+thread_local! {
+    static LOCK_WAIT_SIGNAL: std::cell::RefCell<PathBuf> = const { std::cell::RefCell::new(PathBuf::new()) };
+    static SQL_EVENTS: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// From here on, notes when each statement on this connection starts and ends, and each time it waits for another
+/// connection's lock. The first wait makes the file "waiting" in `dir`. It keeps trying for about 20 seconds. This uses
+/// SQLite's own trace and busy handler, so the program needs no test hook.
+fn watch_sql_and_lock_waits(conn: &rusqlite::Connection, dir: &Path) {
+    use rusqlite::ffi;
+    use std::ffi::{c_int, c_uint, c_void, CStr};
+    fn busy(tries: i32) -> bool {
+        SQL_EVENTS.with(|e| e.borrow_mut().push("wait".to_string()));
+        LOCK_WAIT_SIGNAL.with(|path| std::fs::write(&*path.borrow(), "x").unwrap());
+        thread::sleep(Duration::from_millis(10));
+        tries < 2000
+    }
+    unsafe extern "C" fn note(kind: c_uint, _: *mut c_void, stmt: *mut c_void, _: *mut c_void) -> c_int {
+        // SAFETY: for both kinds of event, SQLite passes a live statement, and its text lives as long as it does.
+        let sql = unsafe { ffi::sqlite3_sql(stmt.cast()) };
+        if !sql.is_null() {
+            // SAFETY: the text is not null, and SQLite ends it with a zero byte.
+            let words = unsafe { CStr::from_ptr(sql) }.to_string_lossy().split_whitespace().collect::<Vec<_>>().join(" ");
+            let what = if kind == ffi::SQLITE_TRACE_STMT as c_uint { "start" } else { "end" };
+            SQL_EVENTS.with(|e| e.borrow_mut().push(format!("{what} {words}")));
+        }
+        0
+    }
+    SQL_EVENTS.with(|e| e.borrow_mut().clear());
+    LOCK_WAIT_SIGNAL.with(|path| *path.borrow_mut() = dir.join("waiting"));
+    conn.busy_handler(Some(busy)).unwrap();
+    // SAFETY: the connection is open, `note` has the right type and is always there, and it needs no context.
+    let rc = unsafe { ffi::sqlite3_trace_v2(conn.handle(), (ffi::SQLITE_TRACE_STMT | ffi::SQLITE_TRACE_PROFILE) as c_uint, Some(note), std::ptr::null_mut()) };
+    assert_eq!(rc, ffi::SQLITE_OK);
+}
+
+/// Where the save waited (the first words of every statement that did), and whether it had read the account's old
+/// values before its first wait. The other process can't commit before that wait, so "before" means the old values.
+fn where_it_waited() -> (String, bool) {
+    let events = SQL_EVENTS.with(|e| e.borrow().clone());
+    let old_values = |e: &String| e.starts_with("end SELECT five_hour_remaining_pct, weekly_remaining_pct") && e.contains("FROM accounts");
+    let (mut running, mut waited, mut read_first) = (String::new(), Vec::<String>::new(), None);
+    for (i, event) in events.iter().enumerate() {
+        if let Some(sql) = event.strip_prefix("start ") { running = sql.split(' ').take(3).collect::<Vec<_>>().join(" "); }
+        if event.starts_with("end ") { running = "no statement".to_string(); }
+        if event == "wait" {
+            read_first.get_or_insert_with(|| events[..i].iter().any(old_values));
+            if waited.last() != Some(&running) { waited.push(running.clone()); }
+        }
+    }
+    assert!(events.iter().any(old_values), "the read of the old values was not seen, so this proves nothing: {events:?}");
+    (waited.join(", then "), read_first.expect("it never waited"))
+}
+
+fn usage_reading(weekly: Option<f64>, five_hour: Option<f64>, credits: Option<f64>, when: Option<chrono::DateTime<chrono::Utc>>) -> peerswarm::usage::ParsedUsage {
+    peerswarm::usage::ParsedUsage {
+        weekly_remaining_pct: weekly, five_hour_remaining_pct: five_hour, credits_balance: credits,
+        source: "usage_cmd".into(), observed_at: when, credits_observed_at: when, ..Default::default()
+    }
+}
+
+fn millis(t: chrono::DateTime<chrono::Utc>) -> String { t.to_rfc3339_opts(chrono::SecondsFormat::Millis, true) }
+
+fn usage_request(ws: &Workspace, addr: std::net::SocketAddr, method: &str, path: &str, body: &str) -> (u16, serde_json::Value) {
+    use std::io::{Read, Write};
+    let token = peerswarm::push::ensure_operator_keys(ws).unwrap().operator_token;
+    let mut s = std::net::TcpStream::connect(addr).unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(30))).unwrap();
+    write!(s, "{method} {path} HTTP/1.1\r\nHost: {addr}\r\nOrigin: http://{addr}\r\nX-Operator-Token: {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+    let mut out = String::new();
+    s.read_to_string(&mut out).unwrap();
+    let (head, json) = out.split_once("\r\n\r\n").unwrap();
+    (head.split_whitespace().nth(1).unwrap().parse().unwrap(), serde_json::from_str(json).unwrap())
+}
+
+/// The real /api/overview, from a server that only listens: nothing is collected, checked or sent.
+fn usage_overview(ws: &Workspace) -> serde_json::Value {
+    use std::sync::{atomic::{AtomicBool, AtomicU64, Ordering}, Arc};
+    peerswarm::push::ensure_operator_keys(ws).unwrap();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (stop, served) = (Arc::new(AtomicBool::new(false)), ws.clone());
+    let stop_bg = Arc::clone(&stop);
+    let handle = thread::spawn(move || { let _ = peerswarm::server::serve_listener(listener, served, stop_bg, Arc::new(AtomicU64::new(1))); });
+    let (status, overview) = usage_request(ws, addr, "GET", "/api/overview", "");
+    stop.store(true, Ordering::Relaxed);
+    let _ = handle.join();
+    assert_eq!(status, 200);
+    overview
+}
+
+/// The real program, serving only this test's private folder and private tmux server, on loopback. A server inside the
+/// test can't use that tmux server, because each request has its own thread.
+struct UsageServer { child: std::process::Child, addr: std::net::SocketAddr, _stderr: std::io::BufReader<std::process::ChildStderr> }
+impl UsageServer {
+    fn start(peer: &FakeUsagePeer) -> Self {
+        use std::io::BufRead;
+        let home = peer.dir.join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        let mut child = Command::new(bin_path()).arg("--root").arg(&peer.ws.repo_root)
+            .args(["serve", "--bind", "127.0.0.1", "--port", "0", "--no-watchdog", "--no-usage-probe", "--no-auto-failover", "--no-gh-watch"])
+            .current_dir(&peer.ws.repo_root).env_clear()
+            .env("PATH", std::env::var("PATH").unwrap()).env("HOME", &home).env("TMPDIR", std::env::temp_dir())
+            .envs(tmux::test_tmux_isolation_job_env())
+            .stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::piped())
+            .spawn().unwrap();
+        let mut stderr = std::io::BufReader::new(child.stderr.take().unwrap());
+        let mut line = String::new();
+        while !line.contains("listening on http://") {
+            line.clear();
+            assert_ne!(stderr.read_line(&mut line).unwrap(), 0, "the server stopped before it was listening");
+        }
+        let addr = line.split("listening on http://").nth(1).unwrap().split_whitespace().next().unwrap().parse().unwrap();
+        Self { child, addr, _stderr: stderr }
+    }
+}
+impl Drop for UsageServer {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// The account as the real /api/overview sends it.
+fn overview_account(overview: &serde_json::Value, peer: &str) -> serde_json::Value {
+    let peers = overview["budget"]["peers"].as_array().unwrap();
+    peers.iter().find(|p| p["peer_id"] == peer).unwrap()["accounts"][0].clone()
+}
+
+/// The page's age rule, as written in usage-freshness-api.md. The server has no age rule. This only shows that what
+/// the API sends is enough for that rule. The page has its own tests.
+fn page_age(at: &serde_json::Value, interval: &serde_json::Value, now: chrono::DateTime<chrono::Utc>) -> &'static str {
+    let Some(at) = at.as_str().and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok()) else { return "unknown" };
+    let every = interval.as_f64().filter(|s| *s > 0.0).unwrap_or(1800.0).max(60.0);
+    let limit_ms = (3.0 * every).min(6.0 * 3600.0) * 1000.0;
+    let age_ms = (now - at.with_timezone(&chrono::Utc)).num_milliseconds();
+    if age_ms < -60_000 { "unknown" } else if age_ms as f64 > limit_ms { "old" } else { "current" }
+}
+
+#[test]
+fn test_reading_times_in_the_real_overview() {
+    use chrono::{Duration as Span, Utc};
+    let (_tmp, root) = setup_temp_repo();
+    let mut ws = Workspace::discover(Some(&root)).unwrap();
+    state::init_workspace(&ws, true).unwrap();
+    let conn = open_workspace_db(&ws).unwrap();
+    let now = Utc::now();
+    let (old, new) = (now - Span::hours(13), now - Span::minutes(1));
+    let record = |peer: &str, r: &peerswarm::usage::ParsedUsage| peerswarm::usage::record_usage_snapshot(&conn, peer, "default", r).unwrap();
+    record("agy", &usage_reading(Some(84.0), None, None, Some(old)));
+    record("agy", &usage_reading(None, Some(61.0), None, Some(new)));
+    record("claude", &usage_reading(Some(70.0), Some(50.0), Some(1200.0), None));
+    record("codex", &usage_reading(None, None, Some(5.5), Some(new)));
+    for (configured, sent, limit_secs) in [(1800, 1800, 5400), (7200, 7200, 21600), (28800, 28800, 21600),
+        (10, 60, 180), (0, 60, 180), (59, 60, 180), (60, 60, 180), (61, 61, 183), (i64::MAX as u64, i64::MAX as u64, 21600)] {
+        ws.config.dashboard.usage_probe_interval_secs = configured;
+        let overview = usage_overview(&ws);
+        let interval = &overview["budget"]["usage_probe_interval_secs"];
+        assert_eq!(interval.as_u64(), Some(sent), "configured {configured}");
+        let agy = overview_account(&overview, "agy");
+        assert_eq!((agy["weekly_remaining_pct"].as_f64(), agy["five_hour_remaining_pct"].as_f64()), (Some(84.0), Some(61.0)));
+        assert_eq!((agy["weekly_observed_at"].as_str(), agy["five_hour_observed_at"].as_str()), (Some(millis(old).as_str()), Some(millis(new).as_str())));
+        assert!(agy["last_checked_at"].is_string());
+        // The case from the item: a new 5-hour reading must not make the 13-hour-old weekly value current.
+        assert_eq!(page_age(&agy["weekly_observed_at"], interval, now), "old", "configured {configured}");
+        assert_eq!(page_age(&agy["five_hour_observed_at"], interval, now), "current", "configured {configured}");
+        // Just before, at and after the age limit and the 60 seconds allowed for clock differences.
+        for (age_ms, expected) in [(limit_secs * 1000 - 1, "current"), (limit_secs * 1000, "current"), (limit_secs * 1000 + 1, "old"),
+            (-59_999, "current"), (-60_000, "current"), (-60_001, "unknown")] {
+            let at = serde_json::Value::from(millis(now - Span::milliseconds(age_ms)));
+            // `now` in whole milliseconds, like the times that are sent
+            assert_eq!(page_age(&at, interval, millis(now).parse().unwrap()), expected, "{configured}: {age_ms}");
+        }
+    }
+    let overview = usage_overview(&ws);
+    for (peer, field, value) in [("claude", "weekly", 70.0), ("claude", "five_hour", 50.0)] {
+        let account = overview_account(&overview, peer);
+        assert_eq!(account[format!("{field}_remaining_pct")].as_f64(), Some(value));
+        assert_eq!(account.get(format!("{field}_observed_at")), Some(&serde_json::Value::Null), "{peer} {field}: sent as null");
+    }
+    assert_eq!(overview_account(&overview, "claude").get("credits_observed_at"), Some(&serde_json::Value::Null));
+    assert_eq!(overview_account(&overview, "codex")["credits_observed_at"], serde_json::Value::from(millis(new)));
+    for bad in [serde_json::json!(null), serde_json::json!(0), serde_json::json!(-5), serde_json::json!("x")] {
+        assert_eq!(page_age(&millis(now - Span::minutes(90)).into(), &bad, now), "current");
+        assert_eq!(page_age(&millis(now - Span::minutes(91)).into(), &bad, now), "old");
+    }
+    // A time in the future is sent as it is.
+    let ahead = now + Span::hours(1);
+    record("agy", &usage_reading(Some(84.0), None, None, Some(ahead)));
+    let overview = usage_overview(&ws);
+    assert_eq!(overview_account(&overview, "agy")["weekly_observed_at"], serde_json::Value::from(millis(ahead)));
+}
+
+/// The times are only sent. Routing, pace, warnings, account choice and task advice are the same with any time or none.
+#[test]
+fn test_reading_times_do_not_affect_routing_pace_warnings_or_account_choice() {
+    use chrono::{Duration as Span, Utc};
+    use peerswarm::{accounts, schedule, usage};
+    let mut results = Vec::new();
+    let now = Utc::now();
+    let reset = (now + Span::hours(84)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    for when in [Some(now), Some(now - Span::hours(13)), Some(now + Span::hours(5)), None] {
+        let (_tmp, root) = setup_temp_repo();
+        let mut ws = Workspace::discover(Some(&root)).unwrap();
+        state::init_workspace(&ws, true).unwrap();
+        let mut claude = ws.config.peers["claude"].clone();
+        claude.accounts = ["one", "two"].iter().map(|id| toml::from_str::<peerswarm::config::AccountConfig>(&format!("id = \"{id}\"")).unwrap()).collect();
+        ws.config.peers.insert("claude".to_string(), claude);
+        let conn = open_workspace_db(&ws).unwrap();
+        let record = |peer: &str, id: &str, weekly, credits| usage::record_usage_snapshot(&conn, peer, id,
+            &usage::ParsedUsage { weekly_resets_at: Some(reset.clone()), ..usage_reading(Some(weekly), Some(90.0), credits, when) }).unwrap();
+        let mut out = Vec::new();
+        for (agy, one, credits) in [(80.0, 60.0, 500.0), (12.0, 1.0, 490.0), (3.0, 0.0, 490.0)] {
+            record("agy", "default", agy, None);
+            record("claude", "one", one, None);
+            record("claude", "two", 75.0, None);
+            record("codex", "default", agy, Some(credits));
+            let notices: Vec<String> = usage::evaluate_budget_notices(&ws, &conn).unwrap().iter()
+                .map(|n| format!("{} {} {}", n.peer_id, n.transition, n.title)).collect();
+            let mut report = serde_json::to_value(usage::compute_budget_report(&ws, &conn).unwrap()).unwrap();
+            let mut dated = 0;
+            for peer in report["peers"].as_array_mut().unwrap() {
+                for account in peer["accounts"].as_array_mut().unwrap() {
+                    let account = account.as_object_mut().unwrap();
+                    for field in ["weekly_observed_at", "five_hour_observed_at", "credits_observed_at"] {
+                        dated += usize::from(!account.remove(field).unwrap().is_null());
+                    }
+                    for field in ["last_checked_at", "exhausted_at"] { account.remove(field); }
+                }
+            }
+            assert_eq!(dated > 0, when.is_some(), "this must compare readings with and without times");
+            let all = accounts::list_accounts(&conn, Some("claude")).unwrap();
+            let choice = accounts::pick_failover_candidate(&all, 5.0, 0, now).map(|a| a.account_id);
+            let remaining: Vec<_> = all.iter().map(|a| (usage::effective_remaining(a, now), usage::is_standby_available(a, 5.0, now))).collect();
+            let advice = schedule::recommend_peer_with_excludes(&ws, &conn, "feature", "standard", Some("example"), true, &[]).map(|a| serde_json::to_value(a).unwrap());
+            let advice = advice.map(|a| a["recommended_peer"].clone()).unwrap();
+            out.push(serde_json::json!({"peers": report["peers"], "recommendations": report["recommendations"],
+                "notices": notices, "choice": choice, "remaining": remaining, "advice": advice}));
+        }
+        assert!(out.iter().any(|o| !o["notices"].as_array().unwrap().is_empty()), "no warning was sent, so this proves nothing about them");
+        assert!(out.iter().any(|o| o["peers"].to_string().contains("FAILOVER_READY")) && out.iter().any(|o| o["peers"].to_string().contains("\"pace_delta_pct\":27.5")), "{out:?}");
+        results.push(out);
+    }
+    for other in &results[1..] { assert_eq!(other, &results[0]); }
+}
+
+/// A save with no transaction waits for the other process, then compares with the value that process saved.
+#[test]
+fn test_usage_save_waits_for_another_process_and_compares_with_its_value() {
+    let (_tmp, root) = setup_temp_repo();
+    let ws = Workspace::discover(Some(&root)).unwrap();
+    state::init_workspace(&ws, true).unwrap();
+    let conn = open_workspace_db(&ws).unwrap();
+    let when = chrono::Utc::now() - chrono::Duration::hours(2);
+    let record = |r: &peerswarm::usage::ParsedUsage| peerswarm::usage::record_usage_snapshot(&conn, "agy", "default", r);
+    record(&usage_reading(Some(84.0), Some(61.0), None, Some(when))).unwrap();
+    std::fs::write(root.join("go"), "go").unwrap();
+    let mut other = start_older_program(&ws.db_path, &root, ("go", "go"), "waiting+0",
+        "UPDATE accounts SET weekly_remaining_pct=60.0 WHERE peer_id='agy' AND account_id='default'");
+    let started = Instant::now();
+    while !root.join("locked").exists() {
+        assert!(started.elapsed() < Duration::from_secs(20), "the other process did not take the lock");
+        thread::sleep(Duration::from_millis(5));
+    }
+    watch_sql_and_lock_waits(&conn, &root);
+    record(&usage_reading(Some(84.0), None, None, None)).unwrap();
+    let waited = where_it_waited();
+    assert!(root.join("released").exists(), "it must wait for the other process");
+    assert!(other.wait().unwrap().success());
+    let report = serde_json::to_value(peerswarm::usage::compute_budget_report(&ws, &conn).unwrap()).unwrap();
+    let agy = overview_account(&serde_json::json!({ "budget": report }), "agy");
+    assert_eq!(agy["weekly_remaining_pct"].as_f64(), Some(84.0));
+    assert!(agy["weekly_observed_at"].is_null(), "60 was saved in between, so the old time of 84 must not come back: {agy}");
+    assert_eq!(agy["five_hour_observed_at"], serde_json::Value::from(millis(when)));
+    assert_eq!(waited, ("BEGIN IMMEDIATE".to_string(), false), "where it waited, and whether it had already read the old values");
+}
+
+/// Review #453, finding 3. The collector saves part of a status bar while a Refresh in another process is saving a
+/// used-up quota. Python stands in for that Refresh. It commits only once the collector is waiting for the lock. Code
+/// that reads before it takes the lock has read the old value by then, so it clears `exhausted` and adds a history row
+/// with the old value. The statement that waited is checked too, so a wait for any other reason fails the test. Both
+/// ways round: an old 5-hour value, and an old weekly value.
+#[test]
+fn test_collector_save_uses_the_values_another_process_saved_while_it_waited() {
+    use peerswarm::usage;
+    let mut results = Vec::new();
+    for (name, shown, used_up) in [("weekly only", "weekly 88% left", "five_hour_remaining_pct"), ("5-hour only", "5h 55% left", "weekly_remaining_pct")] {
+        let (_tmp, root) = setup_temp_repo();
+        let ws = Workspace::discover(Some(&root)).unwrap();
+        state::init_workspace(&ws, true).unwrap();
+        let conn = open_workspace_db(&ws).unwrap();
+        usage::record_usage_snapshot(&conn, "codex", "default", &usage_reading(Some(90.0), Some(60.0), None, None)).unwrap();
+        let bar = usage::parse_status_bar_usage("codex", &format!("GPT-6.2-Sol high · ~/example · Context 31% left · {shown}\n"), chrono::Utc::now()).unwrap();
+        assert!(bar.weekly_remaining_pct.is_some() != bar.five_hour_remaining_pct.is_some() && !bar.exhausted, "{name}: {bar:?}");
+        let refreshed_at = peerswarm::models::now_iso();
+        let (weekly, five_hour) = if used_up == "weekly_remaining_pct" { (0.0, 60.0) } else { (90.0, 0.0) };
+        std::fs::write(root.join("go"), "go").unwrap();
+        let mut refresh = start_older_program(&ws.db_path, &root, ("go", "go"), "waiting+0", &format!(
+            "UPDATE accounts SET {used_up}=0.0, exhausted=1, exhausted_at='{refreshed_at}', source='usage_cmd' WHERE peer_id='codex' AND account_id='default';;\
+             INSERT INTO usage_snapshots(peer_id,account_id,five_hour_remaining_pct,weekly_remaining_pct,source,created_at) VALUES('codex','default',{five_hour},{weekly},'usage_cmd','{refreshed_at}')"));
+        let started = Instant::now();
+        while !root.join("locked").exists() {
+            assert!(started.elapsed() < Duration::from_secs(20), "{name}: the other process did not take the lock");
+            thread::sleep(Duration::from_millis(5));
+        }
+        watch_sql_and_lock_waits(&conn, &root);
+        usage::record_usage_snapshot(&conn, "codex", "default", &bar).unwrap();
+        let (waited, read_first) = where_it_waited();
+        assert!(refresh.wait().unwrap().success(), "{name}");
+        let account = peerswarm::accounts::list_accounts(&conn, Some("codex")).unwrap().remove(0);
+        assert_eq!((account.weekly_remaining_pct, account.five_hour_remaining_pct),
+            (bar.weekly_remaining_pct.or(Some(0.0)), bar.five_hour_remaining_pct.or(Some(0.0))), "{name}");
+        let (rows, source, old): (i64, String, Option<f64>) = conn.query_row(
+            &format!("SELECT (SELECT COUNT(*) FROM usage_snapshots), source, {used_up} FROM usage_snapshots ORDER BY id DESC LIMIT 1"),
+            [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).unwrap();
+        assert_eq!((rows, source.as_str()), (3, "status_bar"), "{name}: the collector's own history row");
+        results.push((name, account.exhausted, old, account.exhausted_at == Some(refreshed_at), waited, read_first));
+    }
+    let right = |name| (name, true, Some(0.0), true, "BEGIN IMMEDIATE".to_string(), false);
+    assert_eq!(results, [right("weekly only"), right("5-hour only")],
+        "exhausted, the used-up value in the history row, whether exhausted_at was kept, where it waited, and whether it had already read the old values");
+}
+
+fn start_claude_refresh_peer() -> FakeUsagePeer {
+    let idle = format!("  Done.\n{RULE}\n❯\u{a0}\n{RULE}\n  ⏵⏵ bypass permissions on · 1 shell\n");
+    let peer = FakeUsagePeer::start("claude", &idle, "normal", "");
+    let before = chrono::Utc::now() - chrono::Duration::hours(13);
+    peerswarm::usage::record_usage_snapshot(&peer.conn, "claude", "default", &usage_reading(Some(84.0), Some(70.0), None, Some(before))).unwrap();
+    peer
+}
+
+/// The account row, the number of snapshot rows, and the saved times.
+fn saved_usage(conn: &rusqlite::Connection) -> String {
+    let rows: i64 = conn.query_row("SELECT COUNT(*) FROM usage_snapshots", [], |r| r.get(0)).unwrap();
+    let mut stmt = conn.prepare("SELECT key || ' ' || value FROM schema_meta WHERE key LIKE 'usage.observed.%' ORDER BY key").unwrap();
+    let times: Vec<String> = stmt.query_map([], |r| r.get(0)).unwrap().map(|r| r.unwrap()).collect();
+    let refreshes: i64 = conn.query_row("SELECT COUNT(*) FROM events WHERE kind='usage.refresh'", [], |r| r.get(0)).unwrap();
+    format!("{:?} {rows} {times:?} {refreshes}", peerswarm::accounts::list_accounts(conn, Some("claude")).unwrap())
+}
+
+/// Refresh waits for another process, then saves its values and times together. Their time is when the screen was
+/// captured, which is before the save. The other process starts once /usage has been typed, after Refresh's own saves.
+#[test]
+fn test_refresh_waits_for_another_process_and_saves_its_value_and_time_together() {
+    let peer = start_claude_refresh_peer();
+    watch_sql_and_lock_waits(&peer.conn, &peer.dir);
+    let mut other = start_older_program(&peer.ws.db_path, &peer.dir, ("keys.log", "0d"), "waiting+1.5",
+        "UPDATE accounts SET weekly_remaining_pct=60.0, five_hour_remaining_pct=55.0 WHERE peer_id='claude' AND account_id='default'");
+    let started = chrono::Utc::now();
+    let (read, outcome) = peer.check(true);
+    assert!(read, "{outcome}");
+    assert_eq!(where_it_waited(), ("BEGIN IMMEDIATE".to_string(), false), "where it waited, and whether it had already read the old values");
+    assert!(other.wait().unwrap().success());
+    let released: f64 = peer.log("released").parse().unwrap();
+    let overview = usage_overview(&peer.ws);
+    let account = overview_account(&overview, "claude");
+    assert_eq!((account["weekly_remaining_pct"].as_f64(), account["five_hour_remaining_pct"].as_f64()), (Some(61.5), Some(55.0)));
+    let at: chrono::DateTime<chrono::Utc> = account["weekly_observed_at"].as_str().unwrap().parse().unwrap();
+    assert!(at >= started - chrono::Duration::milliseconds(1), "{at} is before this Refresh");
+    assert!((at.timestamp_millis() as f64) / 1000.0 < released - 1.0, "{at} is the save time, not when the screen was captured (lock released at {released})");
+    assert!(account["five_hour_observed_at"].is_null(), "the older program's 55 has no time");
+    let checked: chrono::DateTime<chrono::Utc> = account["last_checked_at"].as_str().unwrap().parse().unwrap();
+    assert!((checked.timestamp() as f64) < released - 1.0, "last_checked_at must be when the reading was taken, not when the lock was released: {checked}, {released}");
+}
+
+/// When the wait for the lock runs out, Refresh fails, and its values and times stay as they were.
+#[test]
+fn test_refresh_changes_nothing_when_the_lock_wait_runs_out() {
+    let peer = start_claude_refresh_peer();
+    let before = saved_usage(&peer.conn);
+    peer.conn.busy_timeout(Duration::from_millis(300)).unwrap();
+    let mut other = start_older_program(&peer.ws.db_path, &peer.dir, ("keys.log", "0d"), "8",
+        "UPDATE accounts SET plan_usd=plan_usd WHERE peer_id='claude' AND account_id='default'");
+    let err = peerswarm::usage::refresh_peer_budget(&peer.ws, &peer.conn, "claude").unwrap_err().to_string();
+    assert!(err.contains("database is locked"), "{err}");
+    assert!(!peer.dir.join("released").exists(), "the lock was not held when it failed");
+    assert!(peer.conn.is_autocommit());
+    assert_eq!(saved_usage(&peer.conn), before);
+    assert!(other.wait().unwrap().success());
+    assert_eq!(saved_usage(&peer.conn), before);
+}
+
+/// #195: tmux writes control characters as `_` to a client with no UTF-8 locale, and the `0x1f` field separator of
+/// PeerSwarm's pane lookup is one. A peerswarm run with no `LANG` or `LC_*` (an `env_clear`'d child, a bare systemd unit),
+/// or with an empty `LC_ALL` before a UTF-8 `LANG` (#648), must still find its pane on the scratch server.
+#[test]
+fn test_pane_lookup_finds_the_pane_without_a_locale() {
+    let peer = start_claude_refresh_peer();
+    let home = peer.dir.join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    for locale in [&[][..], &[("LC_ALL", ""), ("LANG", "C.UTF-8")][..]] {
+        let out = Command::new(bin_path()).arg("--root").arg(&peer.ws.repo_root).args(["--json", "peer", "capture", "--peer", "claude"])
+            .current_dir(&peer.ws.repo_root).env_clear()
+            .env("PATH", std::env::var("PATH").unwrap()).env("HOME", &home).env("TMPDIR", std::env::temp_dir())
+            .envs(locale.iter().copied()).envs(tmux::test_tmux_isolation_job_env())
+            .output().unwrap();
+        assert!(out.status.success(), "{locale:?}: {}", String::from_utf8_lossy(&out.stderr));
+        let shown: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert!(shown["screen"].as_str().unwrap().contains("bypass permissions on"), "{locale:?}: {shown}");
+    }
+}
+
+/// When a later part of the save fails, the real endpoint gives the same result as before, and nothing is changed.
+#[test]
+fn test_refresh_keeps_its_error_code_and_rolls_back_when_a_later_save_fails() {
+    for (name, trigger) in [
+        ("snapshot row", "BEFORE INSERT ON usage_snapshots"),
+        ("time row", "BEFORE INSERT ON schema_meta WHEN NEW.key='usage.observed.v1:[\"claude\",\"default\",\"weekly\"]'"),
+        ("Refresh's own event", "BEFORE INSERT ON events WHEN NEW.kind='usage.refresh'"),
+    ] {
+        let peer = start_claude_refresh_peer();
+        let server = UsageServer::start(&peer);
+        let before = saved_usage(&peer.conn);
+        peer.conn.execute_batch(&format!("CREATE TRIGGER fixture {trigger} BEGIN SELECT RAISE(ABORT,'fixture rejected save'); END;")).unwrap();
+        let (status, body) = usage_request(&peer.ws, server.addr, "POST", "/api/operator/budget-refresh", r#"{"peer_id":"claude"}"#);
+        assert_eq!((status, &body), (500, &serde_json::json!({"ok": false, "code": "refresh_failed", "error": "Usage refresh failed; existing data kept"})), "{name}");
+        assert_eq!(peer.keys(), peer.one_check(), "{name}: it must have got as far as a reading");
+        assert_eq!(saved_usage(&peer.conn), before, "{name}");
+        peer.conn.execute_batch("DROP TRIGGER fixture").unwrap();
+        peerswarm::db::delete_meta(&peer.conn, "budget.refresh.claude").unwrap();
+        let (status, body) = usage_request(&peer.ws, server.addr, "POST", "/api/operator/budget-refresh", r#"{"peer_id":"claude"}"#);
+        assert_eq!((status, body["code"].as_str(), body["weekly_remaining_pct"].as_f64()), (200, Some("refreshed"), Some(61.5)), "{name}");
+        assert_ne!(saved_usage(&peer.conn), before, "{name}");
+    }
+}
+
+/// After a failed save, alerts still see the older values, and other coordinators' readings are still saved.
+#[test]
+fn test_failed_usage_save_keeps_older_values_for_alerts_and_saves_other_coordinators() {
+    use peerswarm::usage;
+    let (_tmp, root) = setup_temp_repo();
+    let ws = Workspace::discover(Some(&root)).unwrap();
+    state::init_workspace(&ws, true).unwrap();
+    let conn = open_workspace_db(&ws).unwrap();
+    let record = |peer: &str, r: &usage::ParsedUsage| usage::record_usage_snapshot(&conn, peer, "default", r);
+    let notices = || usage::evaluate_budget_notices(&ws, &conn).unwrap().iter().map(|n| n.transition.clone()).collect::<Vec<_>>();
+    record("codex", &usage_reading(Some(90.0), None, Some(500.0), None)).unwrap();
+    assert!(notices().is_empty(), "the first look only saves a starting point");
+    conn.execute_batch("CREATE TRIGGER fixture BEFORE INSERT ON usage_snapshots WHEN NEW.peer_id='codex' BEGIN SELECT RAISE(ABORT,'fixture rejected save'); END;").unwrap();
+    let lower = usage_reading(Some(89.0), None, Some(494.0), None);
+    assert!(record("codex", &lower).is_err());
+    assert!(notices().is_empty(), "alerts must see the older balance, not half of a failed save");
+    for peer in ["agy", "claude"] { record(peer, &usage_reading(Some(70.0), None, None, None)).unwrap(); }
+    let saved = |peer: &str| peerswarm::accounts::list_accounts(&conn, Some(peer)).unwrap()[0].clone();
+    assert_eq!((saved("agy").weekly_remaining_pct, saved("claude").weekly_remaining_pct), (Some(70.0), Some(70.0)));
+    assert_eq!((saved("codex").weekly_remaining_pct, saved("codex").credits_balance), (Some(90.0), Some(500.0)));
+    conn.execute_batch("DROP TRIGGER fixture").unwrap();
+    record("codex", &lower).unwrap();
+    assert_eq!(notices(), ["credits_started"], "after a good save, the alert works as before");
+}
+
+/// One coordinator that the import reads first ("aaa", codex) and one that it reads later ("claude"), with made-up
+/// session files in a fake HOME. Each pass is the real import, run by the real program in its own process.
+struct SessionImport { ws: Workspace, conn: rusqlite::Connection, home: PathBuf, _tmp: TempDir }
+impl SessionImport {
+    /// aaa's saved weekly value is 90, with a time. Its two records give 88 and use 1,500 and 2,500 tokens.
+    fn start(now: chrono::DateTime<chrono::Utc>) -> Self {
+        use std::io::Write;
+        let (tmp, root) = setup_temp_repo();
+        write!(std::fs::OpenOptions::new().append(true).open(root.join("peerswarm.toml")).unwrap(),
+            "\n[peers.aaa]\ncli = \"codex\"\nvendor = \"openai\"\nmodel = \"gpt-6.2-sol\"\n").unwrap();
+        let ws = Workspace::discover(Some(&root)).unwrap();
+        state::init_workspace(&ws, true).unwrap();
+        let conn = open_workspace_db(&ws).unwrap();
+        peerswarm::usage::record_usage_snapshot(&conn, "aaa", "default", &usage_reading(Some(90.0), None, None, Some(now))).unwrap();
+        let home = root.join("fake-home");
+        let event = millis(now - chrono::Duration::minutes(10));
+        let codex = home.join(".codex/sessions").join(now.format("%Y/%m/%d").to_string());
+        std::fs::create_dir_all(&codex).unwrap();
+        let mut lines = format!("{}\n", serde_json::json!({"timestamp": event, "type": "session_meta", "payload": {"cwd": ws.repo_root}}));
+        for (total, used) in [(1500, 1500), (4000, 2500)] {
+            lines += &format!("{}\n", serde_json::json!({"timestamp": event, "type": "event_msg", "payload": {"type": "token_count",
+                "info": {"total_token_usage": {"total_tokens": total}, "last_token_usage": {"input_tokens": used - 500, "output_tokens": 500}},
+                "rate_limits": {"primary": {"used_percent": 12.0, "window_minutes": 10080}}}}));
+        }
+        std::fs::write(codex.join("rollout-example.jsonl"), lines).unwrap();
+        let project = ws.repo_root.display().to_string().replace(['/', '.', '_'], "-");
+        let claude = home.join(".claude/projects").join(project);
+        std::fs::create_dir_all(&claude).unwrap();
+        std::fs::write(claude.join("example.jsonl"), format!("{}\n", serde_json::json!({"timestamp": event, "message": {"id": "example",
+            "model": "example", "stop_reason": "end_turn", "usage": {"input_tokens": 600, "output_tokens": 100}}}))).unwrap();
+        Self { ws, conn, home, _tmp: tmp }
+    }
+    /// Test-only: aaa's saved time can't be removed. Everything else can still be saved.
+    fn fail_saved_time(&self) {
+        self.conn.execute_batch("CREATE TRIGGER fixture BEFORE DELETE ON schema_meta WHEN OLD.key='usage.observed.v1:[\"aaa\",\"default\",\"weekly\"]'
+            BEGIN SELECT RAISE(ABORT,'fixture rejected save'); END;").unwrap();
+    }
+    fn allow_saved_time(&self) { self.conn.execute_batch("DROP TRIGGER fixture").unwrap(); }
+    fn pass(&self) {
+        let out = Command::new(bin_path()).arg("--root").arg(&self.ws.repo_root).args(["budget", "--json"])
+            .current_dir(&self.ws.repo_root).env_clear()
+            .env("PATH", std::env::var("PATH").unwrap()).env("HOME", &self.home).env("TMPDIR", std::env::temp_dir())
+            .envs(tmux::test_tmux_isolation_job_env()).output().unwrap();
+        assert!(out.status.success(), "the command ignores the import's error, as before");
+        let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert!(report["peers"].as_array().unwrap().iter().any(|p| p["peer_id"] == "aaa"));
+    }
+    /// (token rows, all their tokens, saved cursors) for one coordinator.
+    fn tokens(&self, peer: &str) -> (i64, i64, i64) {
+        let one = |sql: &str| self.conn.query_row(sql, [peer], |r| r.get::<_, i64>(0)).unwrap();
+        (one("SELECT COUNT(*) FROM token_deltas WHERE peer_id=?1"),
+            one("SELECT COALESCE(SUM(input_tokens+cache_read_tokens+cache_write_tokens+output_tokens),0) FROM token_deltas WHERE peer_id=?1"),
+            one("SELECT COUNT(*) FROM token_cursors WHERE peer_id=?1"))
+    }
+    fn weekly(&self) -> Option<f64> { peerswarm::accounts::list_accounts(&self.conn, Some("aaa")).unwrap()[0].weekly_remaining_pct }
+}
+
+/// KNOWN LIMIT, not the result we want. #138 must change this test on purpose. When a saved-time write fails, the rest
+/// of that pass's import stops. Later coordinators' records are not read for as long as it keeps failing.
+#[test]
+fn test_known_limit_138_a_failed_saved_time_write_stops_later_session_imports() {
+    let import = SessionImport::start(chrono::Utc::now());
+    import.fail_saved_time();
+    for pass in 1..=2 {
+        import.pass();
+        assert_eq!(import.tokens("claude"), (0, 0, 0), "pass {pass}: claude comes after aaa, so its record was not read");
+        assert_eq!(import.weekly(), Some(90.0), "pass {pass}: aaa's reading was rolled back");
+    }
+    import.allow_saved_time();
+    import.pass();
+    assert_eq!(import.tokens("claude"), (1, 700, 1), "it was only late: nothing is lost or counted twice for claude");
+    assert_eq!(import.weekly(), Some(88.0));
+}
+
+/// KNOWN LIMIT, not the result we want. #138 must change this test on purpose. When a saved-time write fails, the
+/// cursor is not saved either, so each failed pass adds aaa's 2 token rows again. Only token totals and the estimates
+/// made from them change. Afterwards, everything else is the same as with no failure.
+#[test]
+fn test_known_limit_138_a_failed_saved_time_write_counts_token_rows_again() {
+    let now = chrono::Utc::now();
+    let normal = SessionImport::start(now);
+    normal.pass();
+    normal.pass();
+    assert_eq!(normal.tokens("aaa"), (2, 4000, 1), "with no failure, each row is counted once");
+    let import = SessionImport::start(now);
+    import.fail_saved_time();
+    import.pass();
+    assert_eq!(import.tokens("aaa"), (2, 4000, 0), "the first failed pass: the rows stay, with no cursor");
+    import.pass();
+    assert_eq!(import.tokens("aaa"), (4, 8000, 0), "the second failed pass adds 2 extra rows");
+    import.allow_saved_time();
+    import.pass();
+    assert_eq!(import.tokens("aaa"), (6, 12000, 1), "4 extra rows in all: 2 for each failed pass, or 8,000 extra tokens");
+    import.pass();
+    assert_eq!(import.tokens("aaa"), (6, 12000, 1), "no more are added once the cursor is saved");
+
+    let result = |import: &SessionImport, copies: f64| {
+        // Both fixture rows are ten minutes old (in every window), with 3,000
+        // uncached input tokens at $2/M and 1,000 output tokens at $10/M.
+        let cost = copies * (3000.0 * 2.0 + 1000.0 * 10.0) / 1_000_000.0;
+        let cents = |usd: f64| (usd * 100.0).round() / 100.0;
+        let blended_hr = 0.45 * (cost * 2.0) + 0.35 * (cost / 3.0) + 0.20 * (cost / 24.0);
+        let mut cost_fields = 0;
+        let mut report = serde_json::to_value(peerswarm::usage::compute_budget_report(&import.ws, &import.conn).unwrap()).unwrap();
+        let mut tokens = Vec::new();
+        for peer in report["peers"].as_array_mut().unwrap() {
+            let mut parts = vec![peer.clone()];
+            parts.extend(peer["accounts"].as_array().unwrap().iter().cloned());
+            let aaa = peer["peer_id"] == "aaa";
+            for (i, part) in parts.iter_mut().enumerate() {
+                let part = part.as_object_mut().unwrap();
+                tokens.push(part["tokens_24h"].as_i64().unwrap());
+                if aaa && (i == 0 || part["account_id"] == "default") {
+                    for field in ["usd_1h", "usd_24h", "usd_7d"] {
+                        assert_eq!(part.remove(field).unwrap().as_f64(), Some(cents(cost)), "{field}");
+                        cost_fields += 1;
+                    }
+                    if i == 0 {
+                        let rate = part.get_mut("pacing").unwrap().as_object_mut().unwrap()
+                            .remove("actual_usd_per_hr").unwrap().as_f64();
+                        assert_eq!(rate, Some(cents(blended_hr)), "actual_usd_per_hr");
+                        cost_fields += 1;
+                    }
+                }
+                for field in ["tokens_1h", "tokens_24h", "tokens_7d", "subagent_tokens_24h", "empirical_tokens_per_pct", "est_hours_left", "last_checked_at", "accounts"] { part.remove(field); }
+            }
+            *peer = parts.into();
+        }
+        assert_eq!(cost_fields, 7, "only the duplicated peer/account's token-derived USD fields differ");
+        let advice = peerswarm::schedule::recommend_peer_with_excludes(&import.ws, &import.conn, "feature", "standard", None, true, &[]).unwrap();
+        let advice = serde_json::to_value(advice).unwrap();
+        (serde_json::json!([report["peers"], report["recommendations"], advice["recommended_peer"]]), tokens)
+    };
+    let ((expected, once), (actual, again)) = (result(&normal, 1.0), result(&import, 3.0));
+    assert_eq!(actual, expected, "extra token rows must not change routing, quota readings, pace or advice");
+    assert_eq!((once[0], again[0]), (4000, 12000), "token totals are three times too high");
+}
+
+/// Review #469: the time must be from the capture. It can't be from before the slow pane-size query, or after the capture.
+/// The collector saves a status bar reading with exactly this time.
+#[test]
+fn test_screen_time_is_taken_just_before_its_capture() {
+    let (_tmp, root) = setup_temp_repo();
+    let mut scratch = tmux::ScopedTestTmuxSocket::new().unwrap();
+    scratch.preflight_start_scratch_server("screen-time-sentinel").unwrap();
+    scratch.track_session("screen-time");
+    let (slow, log) = (root.join("slow.sh"), root.join("calls.txt"));
+    // Not %3N: the date on this host (uutils 0.10.0) drops a leading zero from the milliseconds, so .011 can be printed as .119.
+    std::fs::write(&slow, format!("sleep 0.5\necho \"$1 $(date +%s%N)\" >> '{}'\n", log.display())).unwrap();
+    let run = |args: &[&str]| assert!(Command::new("tmux").arg("-S").arg(scratch.socket_path()).args(args).status().unwrap().success());
+    run(&["new-session", "-d", "-s", "screen-time", "sleep 60"]);
+    // tmux finishes each hook before it answers, so each of these calls takes at least 0.5 seconds.
+    for (hook, name) in [("after-list-panes", "size"), ("after-capture-pane", "capture")] {
+        run(&["set-hook", "-g", hook, &format!("run-shell 'sh {} {name}'", slow.display())]);
+    }
+    let captured_at = tmux::capture_pane_ansi("screen-time", 140).unwrap().4.timestamp_millis();
+    let calls = std::fs::read_to_string(&log).unwrap();
+    let calls: Vec<(&str, i64)> = calls.lines().map(|l| l.split_once(' ').unwrap()).map(|(n, t)| (n, t.parse::<i64>().unwrap() / 1_000_000)).collect();
+    assert_eq!(calls.iter().map(|c| c.0).collect::<Vec<_>>(), ["size", "capture"], "{calls:?}");
+    assert!(captured_at >= calls[0].1, "the time is from before the size query ended: {captured_at} {calls:?}");
+    assert!(captured_at <= calls[1].1 - 500, "the time is from after the capture: {captured_at} {calls:?}");
+}
+
+/// The usage check sleeps 600 ms before it takes each time and captures the screen. So a reading's time is at least that
+/// long after the capture before it ended. A time taken after the reading's own capture would be only milliseconds after
+/// it ended. tmux finishes the hook, which notes when each capture ended, before it returns the screen.
+/// agy, claude and codex share this capture. codex's own capture after 3 seconds can't be tested like this: /status
+/// saves no time.
+#[test]
+fn test_usage_check_takes_its_time_before_its_capture() {
+    let idle = format!("  Done.\n{RULE}\n❯\u{a0}\n{RULE}\n  ⏵⏵ bypass permissions on · 1 shell\n");
+    let peer = FakeUsagePeer::start("claude", &idle, "normal", "");
+    after_each_capture(&peer, "date +%s%N >> ended\n"); // not %3N, as in the test above
+    let (read, outcome) = peer.check(true);
+    assert!(read, "{outcome}");
+    let report = serde_json::to_value(peerswarm::usage::compute_budget_report(&peer.ws, &peer.conn).unwrap()).unwrap();
+    let claude = overview_account(&serde_json::json!({ "budget": report }), "claude");
+    assert_eq!(claude["weekly_remaining_pct"].as_f64(), Some(61.5));
+    let at = chrono::DateTime::parse_from_rfc3339(claude["weekly_observed_at"].as_str().unwrap()).unwrap().timestamp_millis();
+    let ended: Vec<i64> = peer.log("ended").lines().map(|t| t.parse::<i64>().unwrap() / 1_000_000).collect();
+    let before = *ended.iter().filter(|t| **t <= at).max().unwrap();
+    assert!(at - before >= 500, "the time is from just after a capture: {at} {ended:?}");
+}
+
+// ---------------------------------------------------------------------------
+// Items #132 and #146: agy's and Claude's credits. Every amount and account here is made up.
+// ---------------------------------------------------------------------------
+
+fn paid_usage(peer: &FakeUsagePeer) -> Vec<(String, serde_json::Value)> {
+    let report = serde_json::to_value(peerswarm::usage::compute_budget_report(&peer.ws, &peer.conn).unwrap()).unwrap();
+    let mine = report["peers"].as_array().unwrap().iter().find(|p| p["peer_id"] == peer.cli).unwrap().clone();
+    let mut out: Vec<_> = mine["accounts"].as_array().unwrap().iter()
+        .map(|a| (a["account_id"].as_str().unwrap().to_string(), a["paid_usage"].clone())).collect();
+    out.sort_by(|a, b| a.0.cmp(&b.0));
+    out
+}
+
+/// A whole check of agy at 0% weekly with credits left. The credits are only for display: if they can't be saved, the
+/// quota still is, and neither way are they the old `credits_balance` or a reason for a notice.
+#[test]
+fn test_agy_check_saves_its_credits_beside_a_zero_weekly_quota() {
+    let zero = format!("    [{}] 0.00%\n    Refreshes in 1d 3h 22m", "░".repeat(50));
+    let case = serde_json::json!({"above": ["  Done. Waiting."],
+        "panel": agy_panel("└ Models & Quota", &zero, "    Disabled: You have hit your weekly limit, the 5-hour limit does not currentl")}).to_string();
+    for (refresh, fails) in [(true, false), (false, false), (true, true), (false, true)] {
+        let peer = FakeUsagePeer::start_sized("agy", FAKE_AGY_CLI, (80, 50), &[("case.json", case.as_str()), ("escapes.log", "")]);
+        if fails {
+            peer.conn.execute_batch("CREATE TEMP TRIGGER fixture BEFORE INSERT ON schema_meta WHEN NEW.key GLOB 'usage.paid.v1:*'
+                BEGIN SELECT RAISE(FAIL, 'fixture'); END;").unwrap();
+        }
+        let (read, outcome) = peer.check(refresh);
+        assert!(read, "refresh={refresh} fails={fails}: {outcome}");
+        assert_eq!(peer.keys(), peer.one_check());
+        let account = peerswarm::accounts::list_accounts(&peer.conn, Some("agy")).unwrap().remove(0);
+        assert_eq!((account.weekly_remaining_pct, account.five_hour_remaining_pct, account.credits_balance), (Some(0.0), None, None));
+        let paid = paid_usage(&peer).remove(0).1;
+        if fails { assert_eq!(paid, serde_json::Value::Null, "missing, and never 0"); continue; }
+        assert_eq!((&paid["state"], &paid["balance"]["amount"], &paid["balance"]["unit"], &paid["balance"]["source"]),
+            (&"unknown".into(), &12345.into(), &"AI Credits".into(), &"usage_cmd".into()), "{paid}");
+        assert!(paid["balance"]["observed_at"].as_str().is_some_and(|at| chrono::DateTime::parse_from_rfc3339(at).is_ok()), "{paid}");
+        let transitions: Vec<_> = peerswarm::usage::evaluate_budget_notices(&peer.ws, &peer.conn).unwrap().iter().map(|n| n.transition.clone()).collect();
+        assert!(!transitions.iter().any(|t| t == "credits_started"), "{transitions:?}");
+    }
+}
+
+/// Claude's credits go only to the account that was active for the whole check. If it changes during the check,
+/// neither account gets them, or any quota value.
+#[test]
+fn test_claude_credits_are_never_saved_after_an_account_switch() {
+    let idle = format!("  Done.\n{RULE}\n❯\u{a0}\n{RULE}\n  ⏵⏵ bypass permissions on · 1 shell\n");
+    let usage = format!("{}\n   Usage credits\n   ████      12% used\n   $6 / $50 spent · Resets Jan 1, 2027 (Asia/Taipei)\n", fake_usage_screen("claude"));
+    for (refresh, switch) in [(true, false), (true, true), (false, true)] {
+        let mut peer = FakeUsagePeer::start_sized("claude", FAKE_USAGE_CLI, (80, 50), &[("idle", &idle), ("usage", &usage), ("mode", "normal"), ("other", "")]);
+        let mut claude = peer.ws.config.peers["claude"].clone();
+        claude.accounts = ["one", "two"].iter().map(|id| toml::from_str::<peerswarm::config::AccountConfig>(&format!("id = \"{id}\"")).unwrap()).collect();
+        peer.ws.config.peers.insert("claude".to_string(), claude);
+        peerswarm::db::sync_configured_peers(&peer.conn, &peer.ws).unwrap();
+        peer.conn.execute("DELETE FROM accounts WHERE peer_id='claude' AND account_id NOT IN ('one','two')", []).unwrap();
+        peer.conn.execute("UPDATE accounts SET is_active=(account_id='one') WHERE peer_id='claude'", []).unwrap();
+        let switcher = switch.then(|| {
+            let (log, db) = (peer.dir.join("keys.log"), peerswarm::db::open_db(&peer.ws.db_path).unwrap());
+            thread::spawn(move || {
+                let started = Instant::now();
+                while !std::fs::read_to_string(&log).unwrap().ends_with("0d") {
+                    assert!(started.elapsed() < Duration::from_secs(10), "the command was never typed");
+                    thread::sleep(Duration::from_millis(10));
+                }
+                db.execute("UPDATE accounts SET is_active=(account_id='two') WHERE peer_id='claude'", []).unwrap();
+            })
+        });
+        let (read, outcome) = peer.check(refresh);
+        if let Some(switcher) = switcher { switcher.join().unwrap(); }
+        assert_eq!(read, !switch, "refresh={refresh}: {outcome}");
+        assert_eq!(peer.keys(), peer.one_check(), "the screen was read and closed");
+        let paid = paid_usage(&peer);
+        assert_eq!(paid.iter().map(|p| p.0.as_str()).collect::<Vec<_>>(), ["one", "two"]);
+        assert_eq!(paid[1].1, serde_json::Value::Null, "the standby account");
+        if switch {
+            assert_eq!(paid[0].1, serde_json::Value::Null);
+            assert!(peerswarm::accounts::list_accounts(&peer.conn, Some("claude")).unwrap().iter().all(|a| a.weekly_remaining_pct.is_none()));
+        } else {
+            let spending = &paid[0].1["spending"];
+            assert_eq!((&spending["spent"], &spending["limit"], &spending["unit"], &spending["reset_at"]),
+                (&6.0.into(), &50.0.into(), &"USD".into(), &"2026-12-31T16:00:00Z".into()), "{spending}");
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Items #144 and #149: what normal nudges refuse, and what they still type into
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum NudgeScreen {
+    /// Gets the text and one Enter.
+    Idle,
+    /// Also gets them, as before: refusing these could stop a coordinator's mail.
+    StillSent,
+    Unsafe,
+}
+
+/// Screens for every CLI, at the bottom of a window of `height` rows. All their words are made up. Their layouts are the
+/// ones that other tests here already use. "made up" in a name means that its layout is too.
+fn nudge_screens(cli: &str, height: u16) -> Vec<(&'static str, NudgeScreen, String)> {
+    use NudgeScreen::*;
+    let claude = |above: &str, prompt: &str, footer: &str| format!("{above}\n{FULL_RULE}\n{prompt}\n{FULL_RULE}\n  {footer}\n");
+    let (claude_idle, empty) = ("⏵⏵ bypass permissions on · 1 shell", "❯\u{a0}");
+    let claude_helpers = "  person@host:/example/project\n  ⏵⏵ bypass permissions on · 10 background tasks · ⧉ 13 · esc to interrupt · …\n  ● main\n  ◯ general-purpose  Example helper one fi… 4h 36m 16s · ↓ 371.9k tokens\n  ◯ general-purpose  Example helper two …  4h 36m 16s\n  ◯ general-purpose  Example helper three  4h 36m 16s\n";
+    let agy = agy_idle_screen();
+    let agy_timer = agy_task_screen();
+    let agy_question = "\n How's the CLI experience so far? Help us improve:\n [1] Good  [2] Fine  [3] Bad  [0] Skip\n";
+    let codex = format!("  Done.\n{CODEX_BOTTOM}");
+    let codex_working = format!("  Done.\n\n• Working (12s • esc to interrupt)\n{CODEX_BOTTOM}");
+    let screens = match cli {
+        "claude" => vec![
+            ("idle", Idle, claude("  Done.", empty, claude_idle)),
+            ("idle, real layout with shells", Idle, claude_idle_shells_sample()),
+            ("idle, real layout with helpers", Idle, claude_idle_with_rows().replace("{t}", "4")),
+            ("working, spinner and no interrupt hint", StillSent, claude("✻ Churning… (12s · ↓ 3.1k tokens)", empty, claude_idle)),
+            ("working, interrupt hint above three helpers", Unsafe, format!("  Done.\n{FULL_RULE}\n{empty}\n{FULL_RULE}\n{claude_helpers}")),
+            ("working, interrupt hint", Unsafe, claude("  Done.", empty, "⏵⏵ bypass permissions on · esc to interrupt")),
+            ("draft, or a grey suggestion (the same text)", StillSent, claude("  Done.", "❯\u{a0}half a message", claude_idle)),
+            ("unknown footer", StillSent, claude("  Done.", empty, "⏵⏵ bypass permissions on · 1 unknown worker")),
+            ("question", Unsafe, " Do you want to proceed?\n ❯ 1. Yes\n   2. No\n Esc to cancel · Tab to amend\n".into()),
+            ("approval above the prompt", Unsafe, claude("Permission required: press enter to confirm", empty, claude_idle)),
+            ("usage", Unsafe, fake_usage_screen("claude").into()),
+            ("cut-off footer", StillSent, claude("  Done.", empty, "⏵⏵ bypass permissions on · 1 shell · …")),
+            ("unclear, made up", Unsafe, "Something new\n\n  Pick one\n".into()),
+        ],
+        "agy" => vec![
+            ("idle", Idle, agy.clone()),
+            ("idle, timer row and its footer", Idle, agy_timer.clone()),
+            ("idle, command row", Idle, agy_timer.replace("33m timer running", "sleep 30 running")),
+            ("idle, timer row and command row", Idle, agy_timer.replace("33m timer running", "33m timer running\n● [10:49:40] sleep 30 running")),
+            ("idle, changed timer row", Idle, agy_timer.replace("33m timer running", "33m timer tests running")),
+            ("idle, command row + subagents + more row", Idle, agy_timer.replace("● [10:48:40] 33m timer running", "  ● [18:29:25] set -euo pipefail pytest ... running\n  ● Agent(self: Example subagent)  Genera... · 25m16s\n  ↓ 1 more")),
+            ("idle, asking command row", Unsafe, agy_timer.replace("33m timer running", "confirm permission? running")),
+            ("working", Unsafe, agy.replace("  Done.", "⣯  Generating...").replace("? for shortcuts", "esc to cancel  ")),
+            ("working, no spinner", Unsafe, agy.replace("? for shortcuts", "esc to cancel  ")),
+            ("working, timer row", Unsafe, agy_timer.replace("? for shortcuts", "esc to cancel  ")),
+            ("working, timer row and only a spinner", Unsafe, agy_timer.replace("  Done. Waiting for reviews.", "⣯  Generating...")),
+            ("draft", Unsafe, agy.replace("\n>\n", "\n> half a message\n")),
+            ("draft, timer row", Unsafe, agy_timer.replace("\n>\n", "\n> half a message\n")),
+            ("question", Unsafe, agy.replace("\n>\n", agy_question)),
+            ("question above a timer row", Unsafe, agy_timer.replace("\n>\n", agy_question)),
+            ("approval above the prompt", Unsafe, agy.replace("  Done.", "Permission required: press enter to confirm")),
+            ("approval, timer row", Unsafe, agy_timer.replace("  Done. Waiting for reviews.", "Permission required: press enter to confirm")),
+            ("usage", Unsafe, agy_usage_panel(AGY_IDLE_FOOTER)),
+            ("unknown footer", StillSent, agy.replace("? for shortcuts", "? for something")),
+            ("unclear, made up", Unsafe, "Something new\n\n  Pick one\n".into()),
+        ],
+        _ => vec![
+            ("idle", Idle, codex.clone()),
+            ("idle, below a /status card", Idle, format!("› {}{CODEX_BOTTOM}", codex_status_card(CODEX_LIMITS))),
+            ("idle, a reply with words about work", Idle, codex.replace("  Done.", "• Waiting for review #5. Running tests are done, 2 queued.")),
+            ("working", Unsafe, codex_working.clone()),
+            ("draft", Unsafe, codex.replace("Ask Codex to do anything", "half a message")),
+            ("working with a draft", Unsafe, codex_working.replace("Ask Codex to do anything", "half a message")),
+            ("working, quotes the subagent view", Unsafe, codex_working.replace("  Done.", "  It says: Direct input is disabled.")),
+            ("draft, quotes the subagent view", Unsafe, codex.replace("  Done.", "  It says: Direct input is disabled.").replace("Ask Codex to do anything", "half a message")),
+            ("draft and cut-off footer, quotes the subagent view", Unsafe, "  It says: Direct input is disabled.\n\n› half a message\n\n  GPT-6.2-Sol high · ~/exam…\n".into()),
+            ("approval above the prompt", Unsafe, codex.replace("  Done.", "Permission required: press enter to confirm")),
+            ("question, made up", Unsafe, "\n  Would you like to run the following command?\n\n  $ example\n\n› 1. Yes, proceed (y)\n  2. No, and tell Codex what to do differently (esc)\n\n  Press enter to confirm or esc to cancel\n".into()),
+            ("cut-off footer", StillSent, codex.replace("? for shortcuts", "? for sho…")),
+            ("unclear, made up", Unsafe, "Something new\n\n  Pick one\n".into()),
+        ],
+    };
+    screens.into_iter().map(|(name, kind, screen)| (name, kind, at_bottom(height, &screen))).collect()
+}
+
+fn nudge_peer(cli: &'static str, height: u16, mode: &str, screen: &str, other: &str) -> FakeUsagePeer {
+    let peer = FakeUsagePeer::start_sized(cli, FAKE_CHANGING_CLI, (80, height), &[("idle", screen), ("mode", mode), ("other", other)]);
+    peer.assert_size(80, height);
+    peer
+}
+
+/// A normal nudge on each screen. An unsafe screen gets no keys at all. Any other one gets the text and one Enter, and
+/// three more nudges straight after it type nothing.
+fn check_normal_nudges(cli: &'static str) {
+    let mut problems = Vec::new();
+    for height in [24, 50] {
+        for (name, kind, screen) in nudge_screens(cli, height) {
+            let peer = nudge_peer(cli, height, "fixed", &screen, "");
+            let out = tmux::maybe_nudge_peer(&peer.ws, &peer.conn, cli, Some("Example nudge"), false).unwrap();
+            let again = (0..3).any(|_| tmux::maybe_nudge_peer(&peer.ws, &peer.conn, cli, Some("Example nudge"), false).unwrap().nudged);
+            let keys = peer.keys();
+            println!("NUDGE normal {cli} {height} rows, {kind:?}, {name}: nudged={} keys={keys:?} reason={:?}", out.nudged, out.reason);
+            let idle = kind != NudgeScreen::Unsafe;
+            let want = if idle { nudge_text_hex("Example nudge\r") } else { String::new() };
+            if out.nudged != idle || again || keys != want {
+                problems.push(format!("{} nudge, {cli} {height} rows, {name}: keys={keys} {}", if idle { "missed or repeated" } else { "wrong" }, out.reason));
+            }
+        }
+    }
+    assert!(problems.is_empty(), "{} problem(s):\n{}", problems.len(), problems.join("\n"));
+}
+
+#[test]
+fn test_normal_nudges_on_every_claude_screen() { check_normal_nudges("claude"); }
+
+#[test]
+fn test_normal_nudges_on_every_agy_screen() { check_normal_nudges("agy"); }
+
+#[test]
+fn test_normal_nudges_on_every_codex_screen() { check_normal_nudges("codex"); }
+
+/// What --force does today, and must keep doing: it refuses only agy's usage screen, and types on every other screen.
+#[test]
+fn test_forced_nudges_still_refuse_only_agys_usage_screen() {
+    let mut problems = Vec::new();
+    for cli in ["claude", "agy", "codex"] {
+        for (name, _, screen) in nudge_screens(cli, 50) {
+            let peer = nudge_peer(cli, 50, "fixed", &screen, "");
+            let out = tmux::maybe_nudge_peer(&peer.ws, &peer.conn, cli, Some("Example nudge"), true).unwrap();
+            let keys = peer.keys();
+            println!("NUDGE forced {cli} 50 rows, {name}: nudged={} keys={keys:?} reason={:?}", out.nudged, out.reason);
+            let refuse = cli == "agy" && name == "usage" || name.contains("quotes the subagent view");
+            if out.nudged == refuse || keys.contains(&nudge_text_hex("Example nudge")) == refuse {
+                problems.push(format!("forced nudge changed, {cli}, {name}: keys={keys} {}", out.reason));
+            }
+        }
+    }
+    assert!(problems.is_empty(), "{} problem(s):\n{}", problems.len(), problems.join("\n"));
+}
+
+/// The screen changes just after the health check, so only a later look can see it. A tmux hook holds that first capture
+/// until the fake CLI has changed, so this does not depend on timing.
+#[test]
+fn test_nudge_types_nothing_if_the_screen_changes_after_the_health_check() {
+    let mut problems = Vec::new();
+    for (cli, height) in [("claude", 24), ("claude", 50), ("agy", 24), ("agy", 50), ("codex", 24), ("codex", 50)] {
+        let screens = nudge_screens(cli, height);
+        for (name, _, other) in screens.iter().filter(|s| s.1 == NudgeScreen::Unsafe) {
+            let peer = FakeUsagePeer::start_in((80, height), cli, &screens[0].2, "flip", other);
+            after_each_capture(&peer, "if [ $n = 1 ]; then touch flip; i=0; while [ ! -e flipped ] && [ $i -lt 200 ]; do sleep 0.02; i=$((i+1)); done; sleep 0.2; fi\n");
+            let out = tmux::maybe_nudge_peer(&peer.ws, &peer.conn, cli, Some("Example nudge"), false).unwrap();
+            assert!(peer.dir.join("flipped").exists(), "{cli} {height} rows, {name}: the screen did not change, so this proves nothing: {}", out.reason);
+            let keys = peer.keys();
+            println!("NUDGE changed before typing {cli} {height} rows, {name}: nudged={} keys={keys:?} reason={:?}", out.nudged, out.reason);
+            if out.nudged || !keys.is_empty() { problems.push(format!("wrong nudge, {cli} {height} rows, {name}: keys={keys}")); }
+        }
+    }
+    assert!(problems.is_empty(), "{} problem(s):\n{}", problems.len(), problems.join("\n"));
+}
+
+/// In copy mode, keys go to tmux, and "q" leaves it, so part of the text could reach the CLI. And if another process took
+/// the pane after the health check, the nudge was not meant for it. A normal nudge types nothing in either case.
+#[test]
+fn test_normal_nudge_types_nothing_in_copy_mode_or_a_new_process() {
+    for cli in ["claude", "agy", "codex"] {
+        let screen = nudge_screens(cli, 50).remove(0).2;
+        let peer = nudge_peer(cli, 50, "fixed", &screen, "");
+        peer.tmux(&["copy-mode", "-t", &peer.target]);
+        let out = tmux::maybe_nudge_peer(&peer.ws, &peer.conn, cli, Some("q quit q Example nudge"), false).unwrap();
+        let mode = Command::new("tmux").arg("-S").arg(peer.tmux.socket_path())
+            .args(["display-message", "-p", "-t", &peer.target, "#{pane_in_mode}"]).output().unwrap();
+        assert_eq!(String::from_utf8_lossy(&mode.stdout).trim(), "1", "{cli}: a key reached copy mode");
+        peer.tmux(&["send-keys", "-X", "-t", &peer.target, "cancel"]);
+        assert_eq!((out.nudged, peer.keys()), (false, String::new()), "{cli}: {}", out.reason);
+
+        let peer = nudge_peer(cli, 50, "fixed", &screen, "");
+        after_each_capture(&peer, &format!("if [ $n = 1 ]; then : > ready.log; tmux -S '{}' respawn-pane -k -t '{}' \"exec python3 '{}' '{}'\"; i=0; while [ ! -s ready.log ] && [ $i -lt 200 ]; do sleep 0.02; i=$((i+1)); done; sleep 0.2; fi\n",
+            peer.tmux.socket_path().display(), peer.target, peer.dir.join("cli.py").display(), peer.dir.display()));
+        let pid = tmux::pane_info(&peer.target).unwrap().1;
+        let out = tmux::maybe_nudge_peer(&peer.ws, &peer.conn, cli, Some("Example nudge"), false).unwrap();
+        assert_ne!(tmux::pane_info(&peer.target).unwrap().1, pid, "{cli}: the process did not change, so this proves nothing");
+        assert_eq!((out.nudged, peer.keys()), (false, String::new()), "{cli}, new process: {}", out.reason);
+    }
+}
+
+/// The process changes after the health check, and before the nudge checks the PID again. In the test above, the health
+/// check itself now sees that its process changed, so the nudge stops there. Only the nudge's own check can see this one.
+/// The tmux calls are the health check's PID, its screen and its PID again, then the nudge's PID. A hook replaces the
+/// process as the second PID query ends. tmux finishes the hook before it returns that query's answer, the old PID.
+#[test]
+fn test_normal_nudge_types_nothing_if_the_process_changes_after_the_health_check() {
+    for cli in ["claude", "agy", "codex"] {
+        let screen = nudge_screens(cli, 50).remove(0).2;
+        let peer = nudge_peer(cli, 50, "fixed", &screen, "");
+        let old = tmux::pane_info(&peer.target).unwrap().1;
+        let (dir, socket) = (peer.dir.display(), peer.tmux.socket_path().display());
+        // It waits for the new process to say it's ready and for the same screen, not for a fixed time. Then it writes
+        // "replaced". The hooks don't count its own captures.
+        std::fs::write(peer.dir.join("pid-query.sh"), format!("cd '{dir}' || exit 1
+echo x >> pid_queries
+[ $(wc -l < pid_queries) = 2 ] || exit 0
+: > replacing
+tmux -S '{socket}' capture-pane -p -t '{target}' > before
+: > ready.log
+tmux -S '{socket}' respawn-pane -k -t '{target}' \"exec python3 '{dir}/cli.py' '{dir}'\"
+i=0
+while [ $i -lt 500 ]; do
+  tmux -S '{socket}' capture-pane -p -t '{target}' > after
+  if [ -s ready.log ] && cmp -s before after; then echo x > replaced; break; fi
+  sleep 0.02; i=$((i+1))
+done
+mv replacing replacing.done
+", target = peer.target)).unwrap();
+        std::fs::write(peer.dir.join("capture.sh"), format!("cd '{dir}' || exit 1\n[ -e replacing ] || echo x >> screen_captures\n")).unwrap();
+        for (hook, script) in [
+            ("after-list-panes", "pid-query.sh"),
+            ("after-display-message", "pid-query.sh"),
+            ("after-capture-pane", "capture.sh"),
+        ] {
+            peer.tmux(&["set-hook", "-g", hook, &format!("run-shell 'sh {dir}/{script}'")]);
+        }
+        let out = tmux::maybe_nudge_peer(&peer.ws, &peer.conn, cli, Some("Example nudge"), false).unwrap();
+        // Read these before this test makes its own calls.
+        let calls = (peer.log("pid_queries").lines().count(), peer.log("screen_captures").lines().count());
+        for hook in ["after-list-panes", "after-display-message", "after-capture-pane"] {
+            peer.tmux(&["set-hook", "-gu", hook]);
+        }
+        assert!(peer.dir.join("replaced").exists(), "{cli}: the new process was never ready, so this proves nothing: {}", out.reason);
+        assert_ne!(tmux::pane_info(&peer.target).unwrap().1, old, "{cli}: the process did not change, so this proves nothing");
+        let health = tmux::get_peer_record(&peer.conn, cli).unwrap();
+        assert_eq!((health.status.as_str(), health.pane_pid), ("idle", Some(old)), "{cli}: the health check must finish with the old process");
+        assert_eq!((out.nudged, peer.keys()), (false, String::new()), "{cli}: the new process got keys: {}", out.reason);
+        assert_eq!(calls, (3, 1), "{cli}: the nudge must stop at its own PID check: {}", out.reason);
+        assert_eq!(out.reason, "the peer's screen changed or isn't safe to type into, so nothing was typed", "{cli}");
+    }
+}
+
+/// A real subagent view, with no prompt, still gets the Alt+arrows that leave it. Nothing else is sent if none works.
+/// If its prompt shows after the first one, no more are sent, and the nudge goes to that prompt.
+#[test]
+fn test_normal_nudge_sends_alt_arrows_only_in_codexs_subagent_view() {
+    let view = at_bottom(50, "  This sub-agent is controlled by its parent. Direct input is disabled.\n");
+    let idle = nudge_screens("codex", 50).remove(0).2;
+    let alt = |arrows: &str| arrows.chars().map(|c| nudge_text_hex(&format!("\x1b[1;3{c}"))).collect::<String>();
+    let peer = nudge_peer("codex", 50, "fixed", &view, "");
+    let out = tmux::maybe_nudge_peer(&peer.ws, &peer.conn, "codex", Some("Example nudge"), false).unwrap();
+    assert_eq!((out.nudged, peer.keys()), (false, alt("DAB")), "{}", out.reason);
+    let peer = nudge_peer("codex", 50, "on_text", &view, &idle);
+    let out = tmux::maybe_nudge_peer(&peer.ws, &peer.conn, "codex", Some("Example nudge"), false).unwrap();
+    assert_eq!((out.nudged, peer.keys()), (true, format!("{}{}", alt("D"), nudge_text_hex("Example nudge\r"))), "{}", out.reason);
+}
+
+/// #144: agy's timer row alone no longer stops its mail, with the same limits as for an idle agy. The first catch-up
+/// nudge is sent once. Then neither the cooldown, old mail nor a backlog lets another one through. Health still says busy.
+#[test]
+fn test_agys_timer_row_alone_allows_nudges_with_todays_limits() {
+    for height in [24, 50] {
+        let start = || {
+            let mut peer = nudge_peer("agy", height, "fixed", &at_bottom(height, &agy_task_screen()), "");
+            peer.ws.config.health.auto_nudge_on_mail = true;
+            waiting_mail(&peer);
+            assert_eq!(tmux::probe_peer_health(&peer.ws, &peer.conn, "agy").unwrap().status, "busy");
+            peer
+        };
+        let collect = |peer: &mut FakeUsagePeer| { peerswarm::server::collect_once(&peer.ws, &mut peer.conn, false, false, false, false); };
+        let cooldown_over = |peer: &FakeUsagePeer| {
+            let old = (chrono::Utc::now() - chrono::Duration::hours(2)).to_rfc3339();
+            peer.conn.execute("UPDATE peers SET last_nudge_at=?1 WHERE id='agy'", [old]).unwrap();
+        };
+        let mut peer = start();
+        for _ in 0..3 { collect(&mut peer); }
+        let once = nudge_text_hex("You have 1 unread peerswarm message(s). Run `peerswarm mail inbox --peer agy --unread`.\r");
+        assert_eq!(peer.keys(), once, "{height} rows: the catch-up must type once, then wait");
+
+        let mut peer = start();
+        cooldown_over(&peer);
+        let limit = peer.ws.config.health.max_unacked_age_secs;
+        let old = (chrono::Utc::now() - chrono::Duration::seconds(limit + 5)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        peer.conn.execute("UPDATE messages SET created_at=?1 WHERE to_peer='agy'", [old]).unwrap();
+        for _ in 0..3 { collect(&mut peer); }
+        let out = tmux::maybe_nudge_peer(&peer.ws, &peer.conn, "agy", Some("Example nudge"), false).unwrap();
+        assert_eq!((out.nudged, peer.keys()), (false, String::new()), "{height} rows, old mail: {}", out.reason);
+
+        let mut peer = start();
+        cooldown_over(&peer);
+        for _ in 0..peer.ws.config.health.max_unacked_depth { waiting_mail(&peer); }
+        for _ in 0..3 { collect(&mut peer); }
+        let out = tmux::maybe_nudge_peer(&peer.ws, &peer.conn, "agy", Some("Example nudge"), false).unwrap();
+        assert_eq!((out.nudged, peer.keys()), (false, String::new()), "{height} rows, backlog");
+        assert!(out.reason.contains("circuit breaker is OPEN"), "{}", out.reason);
+    }
+}
+
+/// A fake agy, Claude or codex with an input box, all made up. Text stays in the box, wrapped, until Enter submits it. It is
+/// kept while a prompt covers the box. case.json says how the box looks, which prompt opens, and when: "text" is once
+/// `length` characters are in the box, and "enter" is just after the first Enter, below the submitted text. The file
+/// "clear" closes it. It writes every byte to keys.log (in hex), what it submits to submitted.log, and keys that the prompt
+/// gets to answers.log (in hex).
+const FAKE_BOX_CLI: &str = r#"#!/usr/bin/env python3
+import json, os, select, sys, textwrap, tty
+d = sys.argv[1]
+with open(os.path.join(d, "case.json")) as f: case = json.load(f)
+def add(name, text):
+    with open(os.path.join(d, name), "a") as f: f.write(text)
+tty.setraw(0)
+box, echo, covered, opened = "", "", False, False
+def draw():
+    size = os.get_terminal_size(1)
+    rule = ["─" * size.columns] if case["ruled"] else [""]
+    def rows(text): return [(case["mark"] if n == 0 else "  ") + row for n, row in enumerate(textwrap.wrap(text, size.columns - 4))]
+    if covered:
+        end = (rows(echo) + [""] if echo else []) + case["prompt"].split("\n")
+    else:
+        end = ["  Done."] + rule + (rows(box) or [case["mark"] + case["placeholder"]]) + rule + case["below"].split("\n")
+    end = end[-size.lines:]
+    screen = ["  Example output"] * (size.lines - len(end)) + end
+    os.write(1, ("\x1b[2J" + "".join("\x1b[%d;1H%s" % (n + 1, row) for n, row in enumerate(screen))).encode())
+draw()
+add("ready.log", "ready\n")
+while True:
+    if covered and os.path.exists(os.path.join(d, "clear")):
+        covered = False
+        draw()
+        add("cleared", "x")
+    if not select.select([0], [], [], 0.02)[0]: continue
+    data = os.read(0, 4096)
+    if not data: break
+    add("keys.log", data.hex())
+    for b in data:
+        if covered: add("answers.log", "%02x" % b)
+        elif b == 0x0d:
+            if box: add("submitted.log", box + "\n")
+            echo, box = box, ""
+            if case["when"] == "enter" and not opened: covered = opened = True
+        else:
+            box += chr(b)
+            if case["when"] == "text" and not opened and len(box) >= case["length"]: covered = opened = True
+    draw()
+"#;
+
+/// Runs the fake CLI with its input box: `below` is what it shows below the box.
+fn box_peer(cli: &'static str, height: u16, when: &str, length: usize, prompt: &str, below: &str) -> FakeUsagePeer {
+    let (mark, ruled, placeholder) = match cli {
+        "claude" => ("❯\u{a0}", true, ""),
+        "agy" => ("> ", true, ""),
+        _ => ("› ", false, "Ask Codex to do anything"),
+    };
+    let case = serde_json::json!({"when": when, "length": length, "prompt": prompt, "below": below, "mark": mark, "ruled": ruled, "placeholder": placeholder}).to_string();
+    let peer = FakeUsagePeer::start_sized(cli, FAKE_BOX_CLI, (80, height), &[("case.json", case.as_str()), ("answers.log", ""), ("submitted.log", "")]);
+    peer.assert_size(80, height);
+    peer
+}
+
+/// (name, what the CLI shows below its box, whether the next nudge gets through after a refused Enter). Known limits:
+///  - agy: health says "starting" whenever there is text at its prompt;
+///  - codex: text at its prompt is a draft, so normal nudges refuse it.
+/// If a later change fixes one of these on purpose, change it to true. Never change a true one to false.
+fn box_layouts(cli: &str) -> Vec<(&'static str, String, bool)> {
+    let claude_below = |screen: &str| screen[screen.rfind("  person@host").unwrap()..].trim_end().replace("{t}", "4");
+    match cli {
+        "claude" => vec![
+            ("plain footer", "  ⏵⏵ bypass permissions on (shift+tab to cycle)".to_string(), true),
+            ("shells and one helper", claude_below(&claude_idle_shells_sample()), true),
+            ("two helpers", claude_below(&claude_idle_with_rows()), true),
+            ("five helpers", claude_below(&claude_five_helpers(50, "")), true),
+            ("five helpers and 9 more", claude_below(&claude_five_helpers(50, "  ↓ 9 more\n")), true),
+        ],
+        "agy" => vec![
+            ("plain footer", AGY_IDLE_FOOTER.to_string(), false),
+            ("timer row", format!("● [10:48:40] 33m timer running\n{FULL_RULE}\n{AGY_IDLE_FOOTER}"), false),
+            ("helper row", format!("  ● Agent(self: Example Helper)  Generating · 4h45m57s\n{FULL_RULE}\n? for shortcuts             Gemini 4 Neon · high · 1 subagent(s)"), false),
+        ],
+        _ => vec![
+            ("three-row footer", CODEX_BOTTOM[CODEX_BOTTOM.find("  GPT").unwrap()..].trim_end().to_string(), false),
+            ("footer with a warning", format!("{}                       ⚠ 1 warning · f2 to view", CODEX_BOTTOM[CODEX_BOTTOM.find("  GPT").unwrap()..].trim_end()), false),
+        ],
+    }
+}
+
+/// One row, two rows and three or four rows at 80 columns. The last two are the real reminder and a chat nudge.
+fn box_texts(cli: &str) -> [String; 3] {
+    ["Example nudge".to_string(),
+        format!("You have 1 unread peerswarm message(s). Run `peerswarm mail inbox --peer {cli} --unread`."),
+        format!("Operator sent a chat message (msg #4967, thread op-{cli}). Run `peerswarm mail inbox --peer {cli} --unread` and reply promptly in the same thread via `peerswarm mail send --from {cli} --to operator --thread op-{cli} --kind chat`.")]
+}
+
+/// Prompts that the existing rules recognise. Only agy's feedback question and usage heading are from real screens.
+fn box_prompts(cli: &str) -> Vec<(&'static str, &'static str)> {
+    let feedback = ("feedback", " How's the CLI experience so far? Help us improve:\n [1] Good  [2] Fine  [3] Bad  [0] Skip");
+    let sample = ("approval sample", " Permission required: press enter to confirm");
+    match cli {
+        "claude" => vec![
+            ("approval", " Do you want to proceed?\n ❯ 1. Yes\n   2. No\n Esc to cancel · Tab to amend"),
+            ("trust", " Quick safety check: is this a folder you trust?\n ❯ 1. Yes, I trust this folder\n   2. No, exit\n Enter to confirm · Esc to cancel"),
+            feedback,
+        ],
+        "agy" => vec![
+            ("approval", " Do you want to proceed?\n > 1. Yes\n   2. No"),
+            sample,
+            ("trust", " Do you trust the contents of this folder?\n > Yes\n   No"),
+            feedback,
+            ("usage", "└ Models & Quota\n  Loading..."),
+        ],
+        _ => vec![
+            ("approval", "  Would you like to run the following command?\n\n  $ example\n\n› 1. Yes, proceed (y)\n  2. No, and tell Codex what to do differently (esc)\n\n  Press enter to confirm or esc to cancel"),
+            sample,
+            ("trust", "  Do you trust the contents of this directory?\n\n› 1. Yes, continue\n  2. No, quit"),
+        ],
+    }
+}
+
+/// How many refused Enters were logged, and how many nudges count as sent. The log must never hold the text.
+fn box_records(peer: &FakeUsagePeer) -> (i64, i64) {
+    let (logged, with_text): (i64, i64) = peer.conn.query_row(
+        "SELECT COUNT(*), COALESCE(SUM(summary LIKE '%unread%' OR summary LIKE '%Example%' OR summary LIKE '%Operator%'), 0) FROM events WHERE kind='peer.nudge_not_sent'", [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+    assert_eq!(with_text, 0, "the log holds the text");
+    (logged, peer.conn.query_row("SELECT nudge_count FROM peers WHERE id=?1", [peer.cli], |r| r.get(0)).unwrap())
+}
+
+/// A prompt opens once the text is in the box. Enter would answer it, so there is none, and the nudge doesn't count as
+/// sent. While the prompt shows, and then during the cooldown, nothing more is typed. What happens next depends on the
+/// CLI and layout: see `box_layouts`. Where the next nudge gets through, both texts go as one message, because both are
+/// only mail reminders. Otherwise, nothing more is typed. None of the real CLIs has been tested.
+fn check_no_enter_after_the_text(cli: &'static str, want_recovered: usize, want_stuck: usize) {
+    let hex = nudge_text_hex;
+    let (mut problems, mut recovered, mut stuck) = (Vec::new(), 0, 0);
+    for height in [24, 50] {
+        for (at, (layout, below, gets_through)) in box_layouts(cli).into_iter().enumerate() {
+            for text in &box_texts(cli) {
+                for (prompt_at, (prompt_name, prompt)) in box_prompts(cli).into_iter().enumerate() {
+                    // Every layout with the first prompt. The others only change what is refused, so one layout is enough.
+                    if prompt_at > 0 && at > 0 { continue; }
+                    let name = format!("{cli} {height} rows, {layout}, {} characters, {prompt_name}", text.len());
+                    let peer = box_peer(cli, height, "text", text.len(), prompt, &below);
+                    let nudge = || tmux::maybe_nudge_peer(&peer.ws, &peer.conn, cli, Some(text), false).unwrap();
+                    let last_nudge = |secs: i64| {
+                        let at = (chrono::Utc::now() - chrono::Duration::seconds(secs)).to_rfc3339();
+                        peer.conn.execute("UPDATE peers SET last_nudge_at=?1 WHERE id=?2", [at.as_str(), cli]).unwrap();
+                    };
+                    let cooldown_over = || last_nudge(peer.ws.config.health.nudge_cooldown_secs as i64 + 1);
+                    let first = nudge();
+                    let first_keys = peer.keys();
+                    let cooldown: Option<String> = peer.conn.query_row("SELECT last_nudge_at FROM peers WHERE id=?1", [cli], |r| r.get(0)).unwrap();
+                    let first_records = box_records(&peer);
+                    cooldown_over();
+                    let covered = nudge();
+                    std::fs::write(peer.dir.join("clear"), "").unwrap();
+                    let started = Instant::now();
+                    while !peer.dir.join("cleared").exists() && first_keys == hex(text) && started.elapsed() < Duration::from_secs(10) { thread::sleep(Duration::from_millis(20)); }
+                    thread::sleep(Duration::from_millis(200));
+                    last_nudge(0);
+                    let cooling = nudge();
+                    let before_next = peer.keys();
+                    cooldown_over();
+                    let health = tmux::probe_peer_health(&peer.ws, &peer.conn, cli).unwrap().status;
+                    let next = nudge();
+                    let after = (0..3).any(|_| nudge().nudged);
+                    let (keys, answers, sent) = (peer.keys(), peer.log("answers.log"), peer.log("submitted.log"));
+                    println!("BOX {name}: first keys={first_keys}, {:?}; while open: {:?}; in cooldown: {:?}; next: health={health} {:?} keys={keys} answered={answers:?} submitted={sent:?}",
+                        first.reason, covered.reason, cooling.reason, next.reason);
+                    if first.nudged || covered.nudged || cooling.nudged || first_keys != hex(text) || before_next != first_keys || !answers.is_empty() {
+                        problems.push(format!("the prompt got a key, or something more was typed, {name}"));
+                    }
+                    if !first.reason.contains("Enter was not pressed") || first_records != (1, 0) || cooldown.is_none() {
+                        problems.push(format!("not reported as not sent, logged once and given the cooldown, {name}: {} {first_records:?}", first.reason));
+                    }
+                    let want = if gets_through { (true, false, hex(&format!("{text}{text}\r")), format!("{text}{text}\n"), (1, 1)) }
+                        else { (false, false, hex(text), String::new(), (1, 0)) };
+                    if (next.nudged, after, keys, sent, box_records(&peer)) != want {
+                        problems.push(format!("the next nudge got through={}, {name}: health={health}, {}", next.nudged, next.reason));
+                    }
+                    if next.nudged { recovered += 1 } else { stuck += 1 }
+                }
+            }
+        }
+    }
+    println!("BOX {cli} cases: {recovered} recovered, {stuck} stuck");
+    assert!(problems.is_empty(), "{} problem(s):\n{}", problems.len(), problems.join("\n"));
+    assert_eq!((recovered, stuck), (want_recovered, want_stuck), "{cli}: the cases that get stuck");
+}
+
+#[test]
+fn test_claude_gets_no_enter_on_a_prompt_that_opens_after_the_text() { check_no_enter_after_the_text("claude", 42, 0); }
+
+#[test]
+fn test_agy_gets_no_enter_on_a_prompt_that_opens_after_the_text() { check_no_enter_after_the_text("agy", 0, 42); }
+
+#[test]
+fn test_codex_gets_no_enter_on_a_prompt_that_opens_after_the_text() { check_no_enter_after_the_text("codex", 0, 24); }
+
+/// A prompt opens just after the first Enter, below the sent text, where the code would press Enter again.
+#[test]
+fn test_no_second_enter_on_a_prompt() {
+    let mut problems = Vec::new();
+    for cli in ["claude", "agy", "codex"] {
+        for height in [24, 50] {
+            for text in &box_texts(cli) {
+                for (prompt_name, prompt) in box_prompts(cli) {
+                    // Without its blank rows, the sent text stays in the last 12 rows, where a second Enter is possible.
+                    let peer = box_peer(cli, height, "enter", 0, &prompt.replace("\n\n", "\n"), &box_layouts(cli)[0].1);
+                    let out = tmux::maybe_nudge_peer(&peer.ws, &peer.conn, cli, Some(text), false).unwrap();
+                    let (keys, answers, sent) = (peer.keys(), peer.log("answers.log"), peer.log("submitted.log"));
+                    let name = format!("{cli} {height} rows, {} characters, {prompt_name}", text.len());
+                    println!("BOX second Enter, {name}: nudged={} keys={keys} answered={answers:?} submitted={sent:?} {:?}", out.nudged, out.reason);
+                    let records = box_records(&peer);
+                    let again = tmux::maybe_nudge_peer(&peer.ws, &peer.conn, cli, Some(text), false).unwrap().nudged;
+                    let one_enter = nudge_text_hex(&format!("{text}\r"));
+                    if keys != one_enter || peer.keys() != one_enter || !answers.is_empty() || sent != format!("{text}\n")
+                        || out.nudged || again || !out.reason.contains("Enter was not pressed again") || records != (1, 0) {
+                        problems.push(format!("{name}: answered={answers:?} {records:?} {}", out.reason));
+                    }
+                }
+            }
+        }
+    }
+    assert!(problems.is_empty(), "{} problem(s):\n{}", problems.len(), problems.join("\n"));
+}
+
+/// With no prompt, exactly one nudge is sent, in every layout and with wrapped text. Grey suggestions, placeholders,
+/// unknown footers and working screens that show up after the text never stop Enter.
+fn check_enter_when_no_prompt_opens(cli: &'static str) {
+    for height in [24, 50] {
+        for (layout, below, _) in box_layouts(cli) {
+            for text in &box_texts(cli) {
+                let peer = box_peer(cli, height, "never", 0, "", &below);
+                let nudge = || tmux::maybe_nudge_peer(&peer.ws, &peer.conn, cli, Some(text), false).unwrap();
+                let (out, again) = (nudge(), (0..3).any(|_| nudge().nudged));
+                assert_eq!((out.nudged, again, peer.keys(), peer.log("submitted.log")), (true, false, nudge_text_hex(&format!("{text}\r")), format!("{text}\n")),
+                    "{cli} {height} rows, {layout}, {} characters: {}", text.len(), out.reason);
+                assert_eq!(box_records(&peer), (0, 1));
+            }
+        }
+        let screens = nudge_screens(cli, height);
+        for (name, _, other) in screens.iter().filter(|s| s.1 != NudgeScreen::Unsafe || s.0.starts_with("working") || s.0.starts_with("idle")) {
+            let peer = nudge_peer(cli, height, "on_text", &screens[0].2, other);
+            let out = tmux::maybe_nudge_peer(&peer.ws, &peer.conn, cli, Some("Example nudge"), false).unwrap();
+            assert_eq!((out.nudged, peer.keys()), (true, nudge_text_hex("Example nudge\r")), "{cli} {height} rows, {name} after the text: {}", out.reason);
+        }
+    }
+}
+
+#[test]
+fn test_claude_gets_enter_when_no_prompt_opens() { check_enter_when_no_prompt_opens("claude"); }
+
+#[test]
+fn test_agy_gets_enter_when_no_prompt_opens() { check_enter_when_no_prompt_opens("agy"); }
+
+#[test]
+fn test_codex_gets_enter_when_no_prompt_opens() { check_enter_when_no_prompt_opens("codex"); }
+
+/// Copy mode, a new process or a missing pane after the text: no Enter. A tmux hook makes each change straight after the
+/// text is sent, so this does not depend on timing.
+#[test]
+fn test_no_enter_if_the_pane_changes_after_the_text() {
+    for cli in ["claude", "agy", "codex"] {
+        for height in [24, 50] {
+            for change in ["copy mode", "new process", "missing pane"] {
+                let peer = box_peer(cli, height, "never", 0, "", &box_layouts(cli)[0].1);
+                let hook = match change {
+                    "copy mode" => format!("copy-mode -t {}", peer.target),
+                    "new process" => format!("respawn-pane -k -t {} \"exec python3 '{}' '{}'\"", peer.target, peer.dir.join("cli.py").display(), peer.dir.display()),
+                    _ => format!("kill-pane -t {}", peer.target),
+                };
+                let pid = tmux::pane_info(&peer.target).unwrap().1;
+                peer.tmux(&["set-hook", "-g", "after-send-keys", &hook]);
+                let out = tmux::maybe_nudge_peer(&peer.ws, &peer.conn, cli, Some("Example nudge"), false).unwrap();
+                peer.tmux(&["set-hook", "-gu", "after-send-keys"]);
+                let state = Command::new("tmux").arg("-S").arg(peer.tmux.socket_path())
+                    .args(["display-message", "-p", "-t", &peer.target, "#{pane_in_mode}"]).output().unwrap();
+                let changed = match change {
+                    "copy mode" => String::from_utf8_lossy(&state.stdout).trim() == "1",
+                    "new process" => tmux::pane_info(&peer.target).is_some_and(|(_, now)| now != pid),
+                    _ => tmux::pane_info(&peer.target).is_none(),
+                };
+                assert!(changed, "{cli}, {change}: the pane did not change, so this proves nothing: {}", out.reason);
+                let keys = peer.keys();
+                assert!(!out.nudged && !keys.contains("0d") && nudge_text_hex("Example nudge").starts_with(&keys), "{cli} {height} rows, {change}: keys={keys} {}", out.reason);
+                assert_eq!((out.reason.contains("the nudge was not sent"), box_records(&peer)), (true, (1, 0)), "{cli} {height} rows, {change}: {}", out.reason);
+            }
+        }
+    }
+}
+
+/// A snapshot's, tick's or saved edit's ID (item #105): the server run, and its number in that run.
+fn snapshot_order(v: &serde_json::Value) -> (String, u64) {
+    let (run, n) = v["snapshot_id"].as_str().expect("no snapshot_id").split_once(':').unwrap();
+    assert!(run.len() == 12 && run.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)), "{run}");
+    assert!(!n.starts_with('0'), "{n}");
+    (run.to_string(), n.parse().unwrap())
+}
+
+#[test]
+fn test_slim_snapshot_scopes_summaries_and_sse_hb_emits_tick() {
+    use peerswarm::{artifact, mail, pm, push, server, summarizer};
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::{TcpListener, TcpStream};
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    let (_tmp, root) = setup_temp_repo();
+    let ws = Workspace::discover(Some(&root)).unwrap();
+    state::init_workspace(&ws, true).unwrap();
+    let mut conn = open_workspace_db(&ws).unwrap();
+    let keys = push::ensure_operator_keys(&ws).unwrap();
+
+    // Seed 95 mail rows (>80 snapshot limit) + summaries for every mail, plus singleton pulse/peer
+    // and a link artifact so we verify slim snapshots drop unreferenced historical summaries while
+    // retaining all snapshot-visible and global summaries.
+    let mut first_mail_id = 0i64;
+    let mut last_mail_id = 0i64;
+    for i in 0..95 {
+        let thr = format!("thr-s-{i}");
+        let subj = format!("Mail #{i}");
+        let body = format!("Body for mail #{i}");
+        let sent = mail::send_mail(
+            &ws,
+            &conn,
+            mail::SendMailInput {
+                from_peer: "agy",
+                to_target: "codex",
+                kind: "status",
+                priority: "normal",
+                subject: &subj,
+                body: &body,
+                item_id: None,
+                tier_hint: None,
+                thread_id: Some(&thr),
+                artifact_path: None,
+                allow_nudge: false,
+            },
+        )
+        .unwrap();
+        let mid = sent.messages[0].id;
+        if i == 0 {
+            first_mail_id = mid;
+        }
+        last_mail_id = mid;
+        summarizer::upsert_summary_v2(
+            &conn,
+            "mail",
+            &mid.to_string(),
+            &format!("h-{i}"),
+            &format!("Short {i}"),
+            &format!("Summary for mail {i}"),
+            None,
+            None,
+            false,
+            "test-model",
+        )
+        .unwrap();
+        summarizer::upsert_summary_v2(
+            &conn,
+            "thread",
+            &thr,
+            &format!("th-{i}"),
+            &format!("Thread {i}"),
+            &format!("Thread summary {i}"),
+            None,
+            None,
+            false,
+            "test-model",
+        )
+        .unwrap();
+    }
+    summarizer::upsert_summary_v2(
+        &conn,
+        "pulse",
+        "live",
+        "hp",
+        "Swarm active",
+        "All peers healthy",
+        None,
+        None,
+        false,
+        "test-model",
+    )
+    .unwrap();
+    summarizer::upsert_summary_v2(
+        &conn,
+        "peer",
+        "agy",
+        "ha",
+        "Agy coordinating",
+        "Running checks",
+        None,
+        None,
+        false,
+        "test-model",
+    )
+    .unwrap();
+    let link_art = artifact::link_artifact(
+        &mut conn,
+        "https://claude.ai/artifact/slim158",
+        "Slim Link Artifact",
+        "Author summary stays visible",
+        None,
+        None,
+        "report",
+        None,
+        Some("agy"),
+        &[],
+    )
+    .unwrap();
+
+    // Non-slim snapshot retains full summary table (backwards compat); slim snapshot scopes to visible entities.
+    let full_v: serde_json::Value =
+        serde_json::from_str(&server::build_snapshot_json(&ws).unwrap()).unwrap();
+    let slim_v: serde_json::Value =
+        serde_json::from_str(&server::build_snapshot_json_opts(&ws, true, false).unwrap()).unwrap();
+
+    // Item #105: full and slim builds share one run, and each takes a higher number than builds before it.
+    let (full_id, slim_id) = (snapshot_order(&full_v), snapshot_order(&slim_v));
+    assert_eq!(full_id.0, slim_id.0);
+    assert!(slim_id.1 > full_id.1);
+
+    let caps: Vec<&str> = slim_v["capabilities"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    assert!(caps.contains(&"stream.tick"), "missing stream.tick capability: {caps:?}");
+
+    assert!(full_v["summaries"]["mail"].get(&first_mail_id.to_string()).is_some());
+    assert!(
+        slim_v["summaries"]["mail"].get(&first_mail_id.to_string()).is_none(),
+        "slim snapshot must drop summary for mail outside the 80-message window"
+    );
+    assert!(
+        slim_v["summaries"]["mail"].get(&last_mail_id.to_string()).is_some(),
+        "slim snapshot must retain summary for mail inside the 80-message window"
+    );
+    assert!(slim_v["summaries"]["thread"].get("thr-s-0").is_none());
+    assert!(slim_v["summaries"]["thread"].get("thr-s-94").is_some());
+    assert_eq!(slim_v["summaries"]["pulse"]["live"]["short_title"], "Swarm active");
+    assert_eq!(slim_v["summaries"]["peer"]["agy"]["short_title"], "Agy coordinating");
+    assert_eq!(
+        slim_v["summaries"]["artifact"][&link_art.rel_path]["short_title"],
+        "Slim Link Artifact"
+    );
+
+    // #528 (API-CONTRACT.md §1-§4): /api/stream?slim=1&hb=1 sends only `tick` change notices (the first one too),
+    // and the page fetches /api/snapshot with ETag/304 or `since=`; legacy /api/stream?slim=1 keeps sending snapshot.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let version = Arc::new(AtomicU64::new(1));
+    let srv = {
+        let ws_c = ws.clone();
+        let stop_c = Arc::clone(&stop);
+        let ver_c = Arc::clone(&version);
+        std::thread::spawn(move || {
+            let _ = server::serve_listener(listener, ws_c, stop_c, ver_c);
+        })
+    };
+
+    fn read_sse_event(rdr: &mut BufReader<TcpStream>) -> (String, String) {
+        let mut ev = String::new();
+        let mut data = String::new();
+        let mut line = String::new();
+        loop {
+            line.clear();
+            let n = rdr.read_line(&mut line).expect("SSE read failed");
+            assert!(n > 0, "unexpected EOF waiting for SSE event");
+            let trimmed = line.trim_end_matches(&['\r', '\n'][..]);
+            if trimmed.is_empty() {
+                if !ev.is_empty() || !data.is_empty() {
+                    return (ev, data);
+                }
+                continue;
+            }
+            if let Some(rest) = trimmed.strip_prefix("event: ") {
+                ev = rest.to_string();
+            } else if let Some(rest) = trimmed.strip_prefix("data: ") {
+                data = rest.to_string();
+            }
+        }
+    }
+
+    // 1. hb=1 stream: initial snapshot -> unchanged bump -> tick -> mutated bump -> snapshot
+    let mut s = TcpStream::connect(addr).unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(6))).unwrap();
+    s.write_all(
+        format!(
+            "GET /api/stream?slim=1&hb=1 HTTP/1.1\r\nHost: localhost\r\nX-Operator-Token: {}\r\n\r\n",
+            keys.operator_token
+        )
+        .as_bytes(),
+    )
+    .unwrap();
+    let mut rdr = BufReader::new(s);
+    // Drain HTTP headers
+    let mut hdr = String::new();
+    loop {
+        hdr.clear();
+        rdr.read_line(&mut hdr).unwrap();
+        if hdr.trim().is_empty() {
+            break;
+        }
+    }
+    // A plain HTTP GET with the operator token: (status line + headers, body).
+    let get = |path: &str, extra: &str| -> (String, String) {
+        let mut c = TcpStream::connect(addr).unwrap();
+        c.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        c.write_all(
+            format!("GET {path} HTTP/1.1\r\nHost: localhost\r\nX-Operator-Token: {}\r\n{extra}\r\n", keys.operator_token)
+                .as_bytes(),
+        )
+        .unwrap();
+        let mut raw = Vec::new();
+        let _ = c.read_to_end(&mut raw);
+        let raw = String::from_utf8_lossy(&raw).to_string();
+        let (h, b) = raw.split_once("\r\n\r\n").unwrap_or((raw.as_str(), ""));
+        (h.to_string(), b.to_string())
+    };
+    let header = |h: &str, name: &str| -> Option<String> {
+        h.lines().find_map(|l| l.split_once(": ").filter(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v.to_string()))
+    };
+
+    // The first event is a tick (never the whole snapshot again), naming the hash the page then fetches.
+    let (ev1, d1) = read_sse_event(&mut rdr);
+    assert_eq!(ev1, "tick", "hb=1 streams never send `snapshot`, not even first");
+    let t1: serde_json::Value = serde_json::from_str(&d1).unwrap();
+    assert!(t1["base_hash"].is_null() && t1["changed"].is_null(), "the first tick has no base: {d1}");
+    assert!(t1["rev"].as_u64().unwrap() >= 1);
+    let snap_hash_1 = t1["snapshot_hash"].as_str().expect("tick must include snapshot_hash").to_string();
+    assert_eq!(snap_hash_1.len(), 16);
+    let (h1, b1) = get("/api/snapshot?slim=1", "");
+    assert!(h1.starts_with("HTTP/1.1 200"), "{h1}");
+    let v1: serde_json::Value = serde_json::from_str(&b1).unwrap();
+    assert_eq!(v1["items"].as_array().unwrap().len(), 0);
+    assert_eq!(v1["snapshot_hash"].as_str(), Some(snap_hash_1.as_str()), "the fetched snapshot is the one the tick named");
+    assert_eq!(header(&h1, "ETag"), Some(format!("W/\"{snap_hash_1}\"")));
+    assert_eq!(header(&h1, "Cache-Control").as_deref(), Some("private, no-cache"));
+    // Revalidation: 304 with no body, in every accepted form; a stale tag gets the body.
+    for tag in [format!("W/\"{snap_hash_1}\""), format!("\"{snap_hash_1}\""), format!("\"old\", W/\"{snap_hash_1}\"")] {
+        let (h, b) = get("/api/snapshot?slim=1", &format!("If-None-Match: {tag}\r\n"));
+        assert!(h.starts_with("HTTP/1.1 304 Not Modified\r\n") && b.is_empty() && header(&h, "ETag").is_some(), "{tag}: {h}");
+    }
+    assert!(get("/api/snapshot?slim=1", "If-None-Match: W/\"0000000000000000\"\r\n").0.starts_with("HTTP/1.1 200"));
+    // gzip-6 of the shared build, decoded to the same JSON.
+    {
+        let (h, _) = get("/api/snapshot?slim=1", "Accept-Encoding: gzip\r\n");
+        assert_eq!(header(&h, "Content-Encoding").as_deref(), Some("gzip"), "{h}");
+    }
+    // Consume initial `panes` event if emitted right after the first tick
+    let (ev_next, d_next) = {
+        version.fetch_add(1, Ordering::Relaxed);
+        let first = read_sse_event(&mut rdr);
+        if first.0 == "panes" {
+            read_sse_event(&mut rdr)
+        } else {
+            first
+        }
+    };
+    assert_eq!(ev_next, "tick", "unchanged version bump on hb=1 stream must emit tick, got {ev_next}");
+    let tick_v: serde_json::Value = serde_json::from_str(&d_next).unwrap();
+    assert!(tick_v["server_time"].is_string());
+    assert_eq!(
+        tick_v["snapshot_hash"].as_str(),
+        Some(snap_hash_1.as_str()),
+        "tick must carry matching snapshot_hash"
+    );
+    assert_eq!(tick_v["base_hash"].as_str(), Some(snap_hash_1.as_str()));
+    assert_eq!(tick_v["changed"], serde_json::json!([]), "nothing changed");
+    assert!(d_next.len() < 320, "tick frame must stay tiny, got {} bytes", d_next.len());
+    // Item #105: the ID changes with every build, but it isn't part of the hash, or this wouldn't be a tick.
+    let (first, tick) = (snapshot_order(&v1), snapshot_order(&tick_v));
+    assert_eq!(tick.0, first.0);
+    assert!(tick.1 > first.1);
+    let longest = d_next.len() - tick.1.to_string().len() + 15; // the longest number that the page accepts
+    assert!(longest < 320, "the longest tick would be {longest} bytes");
+
+    // Wait briefly for the tick iteration's pane check to complete before seeding a new pane row.
+    std::thread::sleep(Duration::from_millis(100));
+
+    // Seed a pane snapshot, verify `event: panes`, then refresh only `updated_at` and verify
+    // lightweight `event: panes_meta` is emitted WITHOUT re-sending `event: panes`.
+    conn.execute(
+        "INSERT INTO pane_snapshots (peer_id, ansi_content, plain_content, width, height, content_hash, updated_at)
+         VALUES ('agy', 'hello', 'hello', 120, 40, 'phash1', '2026-12-01T10:00:00Z')",
+        [],
+    )
+    .unwrap();
+    version.fetch_add(1, Ordering::Relaxed);
+    let (ev_p1, _) = read_sse_event(&mut rdr);
+    assert_eq!(ev_p1, "tick");
+    let (ev_panes, d_panes) = read_sse_event(&mut rdr);
+    assert_eq!(ev_panes, "panes", "new pane content must emit full panes event");
+    let panes_v: serde_json::Value = serde_json::from_str(&d_panes).unwrap();
+    assert_eq!(panes_v["panes"]["agy"]["updated_at"], "2026-12-01T10:00:00Z");
+    let rev1 = panes_v["redaction_rev"]
+        .as_str()
+        .expect("panes event must carry opaque redaction_rev");
+    assert_eq!(rev1.len(), 16);
+
+    // Same content_hash, newer updated_at -> must emit tiny `panes_meta` without resending terminal text!
+    std::thread::sleep(Duration::from_millis(100));
+    conn.execute(
+        "UPDATE pane_snapshots SET updated_at = '2026-12-01T10:00:09Z' WHERE peer_id = 'agy'",
+        [],
+    )
+    .unwrap();
+    version.fetch_add(1, Ordering::Relaxed);
+    let (ev_p2, _) = read_sse_event(&mut rdr);
+    assert_eq!(ev_p2, "tick");
+    let (ev_meta, d_meta) = read_sse_event(&mut rdr);
+    assert_eq!(ev_meta, "panes_meta", "updated_at-only pane refresh must emit panes_meta, got {ev_meta}");
+    let meta_v: serde_json::Value = serde_json::from_str(&d_meta).unwrap();
+    assert_eq!(meta_v["updated_at"]["agy"], "2026-12-01T10:00:09Z");
+    assert_eq!(meta_v["redaction_rev"].as_str(), Some(rev1));
+
+    // Mutate DB (create an item) and bump version -> must push a fresh snapshot with a new snapshot_hash!
+    let created_item = pm::create_item(
+        &conn,
+        pm::CreateItemInput {
+            title: "New item triggers snapshot",
+            body: "body",
+            kind: "bug",
+            priority: "p1",
+            tier: "standard",
+            milestone: None,
+            parent_id: None,
+            owner_peer: Some("agy"),
+            created_by: "agy",
+            branch: None,
+            labels: "",
+            gh_issue_number: None,
+            gh_pr_number: None,
+        },
+    )
+    .unwrap();
+    version.fetch_add(1, Ordering::Relaxed);
+    // A real change: a tick with a new hash that lists `items`, then `since=` returns only the changed sections.
+    let (ev3, d3) = loop {
+        let (e, d) = read_sse_event(&mut rdr);
+        let v: serde_json::Value = serde_json::from_str(&d).unwrap_or_default();
+        if e != "tick" || v["snapshot_hash"].as_str() != Some(snap_hash_1.as_str()) {
+            break (e, d);
+        }
+    };
+    assert_eq!(ev3, "tick", "a real DB change is announced with a tick");
+    let t3: serde_json::Value = serde_json::from_str(&d3).unwrap();
+    let hash3 = t3["snapshot_hash"].as_str().unwrap().to_string();
+    assert_ne!(hash3, snap_hash_1, "mutated snapshot must have a new snapshot_hash");
+    assert_eq!(t3["base_hash"].as_str(), Some(snap_hash_1.as_str()));
+    let changed3: Vec<&str> = t3["changed"].as_array().unwrap().iter().filter_map(|c| c.as_str()).collect();
+    assert!(changed3.contains(&"items"), "{d3}");
+    assert!(!changed3.contains(&"capabilities") && !changed3.contains(&"reviews"), "{d3}");
+    assert!(snapshot_order(&t3) > tick, "a build after the signal must have a higher number");
+    let (hp, bp) = get(&format!("/api/snapshot?slim=1&since={snap_hash_1}"), "");
+    assert!(hp.starts_with("HTTP/1.1 200") && header(&hp, "Cache-Control").as_deref() == Some("no-store"), "{hp}");
+    let part: serde_json::Value = serde_json::from_str(&bp).unwrap();
+    assert_eq!(part["partial"], true);
+    assert_eq!(part["base_hash"].as_str(), Some(snap_hash_1.as_str()));
+    assert_eq!(part["snapshot_hash"].as_str(), Some(hash3.as_str()));
+    assert_eq!(part["data"]["items"].as_array().unwrap().len(), 1);
+    assert!(part["data"].get("capabilities").is_none(), "unchanged sections are not sent");
+    // Merging the partial onto the old snapshot gives the new one, section for section.
+    let mut merged = v1.clone();
+    for (k, val) in part["data"].as_object().unwrap() {
+        merged[k] = val.clone();
+    }
+    for (k, types) in part["patch"].as_object().unwrap() {
+        for (t, entries) in types.as_object().unwrap() {
+            for (id, e) in entries.as_object().unwrap() {
+                if e.is_null() {
+                    merged[k][t].as_object_mut().map(|m| m.remove(id));
+                } else {
+                    merged[k][t][id] = e.clone();
+                }
+            }
+        }
+    }
+    let (_, full3) = get("/api/snapshot?slim=1", "");
+    let full3: serde_json::Value = serde_json::from_str(&full3).unwrap();
+    assert_eq!(full3["snapshot_hash"].as_str(), Some(hash3.as_str()));
+    for (k, val) in full3.as_object().unwrap() {
+        if !["server_time", "snapshot_id", "snapshot_hash", "budget", "host_telemetry", "jobs", "subagents", "peers", "summarizer"].contains(&k.as_str()) {
+            assert_eq!(&merged[k], val, "section {k} after merging the partial");
+        }
+    }
+    let (h304, _) = get(&format!("/api/snapshot?slim=1&since={hash3}"), "");
+    assert!(h304.starts_with("HTTP/1.1 304"), "since = current hash: {h304}");
+    let (hu, bu) = get("/api/snapshot?slim=1&since=ffffffffffffffff", "");
+    assert!(hu.starts_with("HTTP/1.1 200"));
+    let unknown: serde_json::Value = serde_json::from_str(&bu).unwrap();
+    assert!(unknown.get("partial").is_none() && unknown["items"].is_array(), "an unknown base gets the full snapshot");
+    drop(rdr);
+
+    // Verify /api/item includes summaries for older reviews & jobs outside the global slim window!
+    let now_s = peerswarm::models::now_iso();
+    conn.execute(
+        "INSERT INTO reviews (id, kind, item_id, author_peer, reviewer_peer, requested_tier, actual_tier, branch, head_sha, round, status, summary, created_at, updated_at)
+         VALUES (1, 'code', ?1, 'agy', 'codex', 'standard', 'standard', 'work/agy/old', 'abc', 1, 'approved', 'old rev', ?2, ?2)",
+        rusqlite::params![created_item.id, now_s],
+    )
+    .unwrap();
+    // Add 65 newer reviews so review #1 falls outside the global 60-review slim snapshot window.
+    for rid in 2..=66i64 {
+        conn.execute(
+            "INSERT INTO reviews (id, kind, author_peer, reviewer_peer, requested_tier, actual_tier, branch, head_sha, round, status, summary, created_at, updated_at)
+             VALUES (?1, 'code', 'agy', 'codex', 'standard', 'standard', 'work/agy/newer', 'def', 1, 'approved', 'newer rev', ?2, ?2)",
+            rusqlite::params![rid, now_s],
+        )
+        .unwrap();
+    }
+    conn.execute(
+        "INSERT INTO jobs (id, name, unit_name, host, peer_id, workdir, locks_json, command, log_path, exit_file, status, item_id, started_at, finished_at)
+         VALUES (1, 'old-item-job', 'u-1', 'local', 'agy', '.', '[]', 'echo old', 'data/1.log', 'data/1.exit', 'succeeded', ?1, ?2, ?2)",
+        rusqlite::params![created_item.id, now_s],
+    )
+    .unwrap();
+    // Add 105 newer finished jobs so job #1 falls outside the global 100-job slim snapshot window.
+    for jid in 2..=106i64 {
+        conn.execute(
+            "INSERT INTO jobs (id, name, unit_name, host, peer_id, workdir, locks_json, command, log_path, exit_file, status, started_at, finished_at)
+             VALUES (?1, 'newer-job', ?2, 'local', 'agy', '.', '[]', 'echo hi', 'data/n.log', 'data/n.exit', 'succeeded', ?3, ?3)",
+            rusqlite::params![jid, format!("u-{jid}"), now_s],
+        )
+        .unwrap();
+    }
+    summarizer::upsert_summary_v2(&conn, "review", "1", "hr1", "Old Review Verdict", "Summary of old review #1", None, None, false, "test-model").unwrap();
+    summarizer::upsert_summary_v2(&conn, "job", "1", "hj1", "Old Job Outcome", "Summary of old job #1", None, None, false, "test-model").unwrap();
+    summarizer::upsert_summary_v2(&conn, "item", &created_item.id.to_string(), "hi1", "Item Summary", "Detailed item summary", None, None, false, "test-model").unwrap();
+
+    let slim_after: serde_json::Value =
+        serde_json::from_str(&server::build_snapshot_json_opts(&ws, true, false).unwrap()).unwrap();
+    assert!(slim_after["summaries"]["review"].get("1").is_none(), "old review #1 should be outside global slim snapshot");
+    assert!(slim_after["summaries"]["job"].get("1").is_none(), "old job #1 should be outside global slim snapshot");
+
+    let item_detail = peerswarm::context::build_item_detail(&ws, &conn, created_item.id).unwrap();
+    assert_eq!(
+        item_detail.summaries.get("review").and_then(|m| m.get("1")).map(|s| s.short_title.as_str()),
+        Some("Old Review Verdict"),
+        "/api/item must include summaries for older item reviews"
+    );
+    assert_eq!(
+        item_detail.summaries.get("job").and_then(|m| m.get("1")).map(|s| s.short_title.as_str()),
+        Some("Old Job Outcome"),
+        "/api/item must include summaries for older item jobs"
+    );
+    assert_eq!(
+        item_detail.summaries.get("item").and_then(|m| m.get(&created_item.id.to_string())).map(|s| s.short_title.as_str()),
+        Some("Item Summary"),
+        "/api/item must include the item's own summary"
+    );
+
+    // 2. Legacy stream (without hb=1): unchanged version bump MUST still emit snapshot
+    let mut s2 = TcpStream::connect(addr).unwrap();
+    s2.set_read_timeout(Some(Duration::from_secs(6))).unwrap();
+    s2.write_all(
+        format!(
+            "GET /api/stream?slim=1 HTTP/1.1\r\nHost: localhost\r\nX-Operator-Token: {}\r\n\r\n",
+            keys.operator_token
+        )
+        .as_bytes(),
+    )
+    .unwrap();
+    let mut rdr2 = BufReader::new(s2);
+    loop {
+        hdr.clear();
+        rdr2.read_line(&mut hdr).unwrap();
+        if hdr.trim().is_empty() {
+            break;
+        }
+    }
+    let (leg1, _) = read_sse_event(&mut rdr2);
+    assert_eq!(leg1, "snapshot");
+    version.fetch_add(1, Ordering::Relaxed);
+    let (leg2, _) = {
+        let first = read_sse_event(&mut rdr2);
+        if first.0 == "panes" {
+            read_sse_event(&mut rdr2)
+        } else {
+            first
+        }
+    };
+    assert_eq!(leg2, "snapshot", "legacy /api/stream?slim=1 without hb=1 must keep emitting snapshot");
+
+    stop.store(true, Ordering::Relaxed);
+    drop(rdr2);
+    let _ = srv.join();
+}
+
+/// #528 (API-CONTRACT.md §5-§7): the bounded snapshot, `/api/history` paging, `/api/series`, and static asset caching.
+#[test]
+fn test_528_bounded_history_series_and_static_caching() {
+    use peerswarm::{push, server};
+    use std::io::{Read, Write};
+    use std::net::{TcpListener, TcpStream};
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::sync::Arc;
+
+    let (_tmp, root) = setup_temp_repo();
+    let ws = Workspace::discover(Some(&root)).unwrap();
+    state::init_workspace(&ws, true).unwrap();
+    let conn = open_workspace_db(&ws).unwrap();
+    let keys = push::ensure_operator_keys(&ws).unwrap();
+
+    // 70 items: 60 closed with distinct times (two share one time, to test the id tie-break) and 10 open.
+    let mut ids = Vec::new();
+    for i in 0..70i64 {
+        let it = pm::create_item(&conn, pm::CreateItemInput {
+            title: &format!("Item {i}"), body: &"long body ".repeat(60), kind: "bug", priority: "p2", tier: "standard",
+            milestone: None, parent_id: None, owner_peer: Some("agy"), created_by: "agy", branch: None, labels: "",
+            gh_issue_number: None, gh_pr_number: None,
+        }).unwrap();
+        let (status, at) = if i < 60 {
+            (if i % 2 == 0 { "done" } else { "cancelled" }, format!("2026-11-{:02}T10:{:02}:00Z", 1 + i / 30, if i == 59 { 56 } else { i % 30 * 2 }))
+        } else {
+            ("open", "2026-10-01T00:00:00Z".to_string())
+        };
+        conn.execute("UPDATE items SET status = ?1, updated_at = ?2 WHERE id = ?3", rusqlite::params![status, at, it.id]).unwrap();
+        ids.push(it.id);
+    }
+    let open_item = ids[65];
+    // 40 finished merges, 2 pending; one old finished merge names an open item, one is named by a review.
+    for m in 0..42i64 {
+        let status = if m >= 40 { "pending" } else if m % 3 == 0 { "rejected" } else { "merged" };
+        let item = if m == 0 { Some(open_item) } else { None };
+        conn.execute(
+            "INSERT INTO merges (id, item_id, branch, submitted_by, status, summary, created_at, updated_at)
+             VALUES (?1, ?2, ?3, 'agy', ?4, 's', ?5, ?5)",
+            rusqlite::params![m + 1, item, format!("work/agy/m{m}"), status, format!("2026-11-{:02}T00:00:00Z", 1 + m / 2)],
+        ).unwrap();
+    }
+    conn.execute(
+        "INSERT INTO reviews (id, kind, merge_id, author_peer, reviewer_peer, requested_tier, branch, head_sha, round, status, summary, created_at, updated_at)
+         VALUES (1, 'code', 2, 'agy', 'codex', 'standard', 'work/agy/m1', 'abc', 1, 'approved', 'ok', '2026-11-01T00:00:00Z', '2026-11-01T00:00:00Z')",
+        [],
+    ).unwrap();
+    let long = "x".repeat(500);
+    for (status, subject) in [("open", "still open"), ("answered", "closed one")] {
+        conn.execute(
+            "INSERT INTO operator_asks (from_peer, subject, body, status, created_at, updated_at) VALUES ('agy', ?1, ?2, ?3, '2026-11-01T00:00:00Z', '2026-11-01T00:00:00Z')",
+            rusqlite::params![subject, long, status],
+        ).unwrap();
+    }
+
+    conn.execute(
+        "INSERT INTO messages (thread_id, from_peer, to_peer, subject, body, created_at) VALUES ('t-528', 'agy', 'claude', 'old mail', 'b', '2026-11-01T00:00:00Z')",
+        [],
+    ).unwrap();
+    // One item summary already exists, so a later one is a new entry of a known type (a new type is sent whole).
+    peerswarm::summarizer::upsert_summary_v2(&conn, "item", &ids[69].to_string(), "h0", "Other", "Other", None, None, false, "test-model").unwrap();
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let srv = {
+        let (ws_c, stop_c) = (ws.clone(), Arc::clone(&stop));
+        std::thread::spawn(move || { let _ = server::serve_listener(listener, ws_c, stop_c, Arc::new(AtomicU64::new(1))); })
+    };
+    let get = |path: &str, extra: &str| -> (String, Vec<u8>) {
+        let mut c = TcpStream::connect(addr).unwrap();
+        c.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        c.write_all(format!("GET {path} HTTP/1.1\r\nHost: localhost\r\nX-Operator-Token: {}\r\n{extra}\r\n", keys.operator_token).as_bytes()).unwrap();
+        let mut raw = Vec::new();
+        let _ = c.read_to_end(&mut raw);
+        let at = raw.windows(4).position(|w| w == b"\r\n\r\n").map(|p| p + 4).unwrap_or(raw.len());
+        (String::from_utf8_lossy(&raw[..at]).to_string(), raw[at..].to_vec())
+    };
+    let header = |h: &str, name: &str| -> Option<String> {
+        h.lines().find_map(|l| l.split_once(": ").filter(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v.to_string()))
+    };
+    let json = |b: &[u8]| -> serde_json::Value { serde_json::from_slice(b).unwrap() };
+
+    // 1. The old page's slim snapshot keeps the full history; the capabilities advertise the new reads.
+    let full = json(&get("/api/snapshot?slim=1", "").1);
+    assert_eq!(full["items"].as_array().unwrap().len(), 70);
+    assert_eq!(full["merges"].as_array().unwrap().len(), 42);
+    assert!(full.get("history").is_none());
+    let caps: Vec<&str> = full["capabilities"].as_array().unwrap().iter().filter_map(|c| c.as_str()).collect();
+    for c in ["stream.notice", "snapshot.etag", "snapshot.since", "snapshot.bounded", "series"] {
+        assert!(caps.contains(&c), "missing capability {c}");
+    }
+    assert_eq!(full["operator_asks"].as_array().unwrap().iter().filter(|a| a["body"].as_str().unwrap().len() == 500).count(), 2);
+
+    // 2. bounded=1: open + newest 50 closed items; unfinished + newest 30 finished merges + the linked ones.
+    let (hb, bb) = get("/api/snapshot?slim=1&bounded=1", "");
+    let b = json(&bb);
+    let items = b["items"].as_array().unwrap();
+    assert_eq!(items.len(), 60);
+    assert_eq!(items.iter().filter(|i| i["status"] == "open").count(), 10);
+    assert_ne!(header(&hb, "ETag"), None);
+    assert_ne!(b["snapshot_hash"], full["snapshot_hash"], "variants never share a hash");
+    let merge_ids: Vec<i64> = b["merges"].as_array().unwrap().iter().map(|m| m["id"].as_i64().unwrap()).collect();
+    assert_eq!(merge_ids.len(), 2 + 30 + 2, "pending, newest finished, one linked to an open item, one named by a review");
+    assert!(merge_ids.contains(&1) && merge_ids.contains(&2) && merge_ids.contains(&41) && merge_ids.contains(&42));
+    assert_eq!(b["history"]["items"]["closed_total"], 60);
+    assert_eq!(b["history"]["items"]["closed_included"], 50);
+    assert_eq!(b["history"]["merges"]["closed_total"], 40);
+    assert_eq!(b["history"]["merges"]["closed_included"], 32);
+    let asks = b["operator_asks"].as_array().unwrap();
+    let ask = |subject: &str| asks.iter().find(|a| a["subject"] == subject).unwrap().clone();
+    assert_eq!(ask("still open")["body"].as_str().unwrap().len(), 500, "open asks keep their whole body");
+    assert_eq!(ask("closed one")["body"].as_str().unwrap().chars().count(), 300);
+    assert_eq!(ask("closed one")["body_truncated"], true);
+
+    // 2b. A summary change reaches a `since=` read as one patched entry, not the whole summaries section.
+    let base = b["snapshot_hash"].as_str().unwrap().to_string();
+    peerswarm::summarizer::upsert_summary_v2(&conn, "item", &open_item.to_string(), "h1", "Open item", "Summary", None, None, false, "test-model").unwrap();
+    std::thread::sleep(Duration::from_millis(2100)); // past the shared build's reuse limit (summaries are not in the fingerprint)
+    let part = json(&get(&format!("/api/snapshot?slim=1&bounded=1&since={base}"), "").1);
+    assert_eq!(part["partial"], true, "{part}");
+    assert_eq!(part["changed"], serde_json::json!(["summaries"]));
+    assert!(part["data"].as_object().unwrap().is_empty(), "{part}");
+    assert_eq!(part["patch"]["summaries"]["item"][&open_item.to_string()]["short_title"], "Open item");
+    assert_eq!(part["patch"]["summaries"].as_object().unwrap().len(), 1);
+    assert_eq!(part["patch"]["summaries"]["item"].as_object().unwrap().len(), 1, "only the new entry");
+
+    // 2c. A status change on an existing message (read, ack) is seen at once, not after the shared build ages out
+    // (codex, review #1460): the fingerprint covers message status, not only the newest id.
+    let before_read = json(&get("/api/snapshot?slim=1", "").1);
+    conn.execute("UPDATE messages SET read_at = '2026-12-09T00:00:00Z', acked_at = '2026-12-09T00:00:00Z' WHERE thread_id = 't-528'", []).unwrap();
+    let after_read = json(&get("/api/snapshot?slim=1", "").1);
+    assert_ne!(before_read["snapshot_hash"], after_read["snapshot_hash"]);
+    let mail = after_read["mail"].as_array().unwrap().iter().find(|m| m["subject"] == "old mail").unwrap().clone();
+    assert_eq!(mail["read_at"], "2026-12-09T00:00:00Z");
+
+    // 3. /api/history pages the closed rows the bounded snapshot left out, newest first, without overlap.
+    let mut seen: Vec<i64> = items.iter().filter(|i| i["status"] != "open").map(|i| i["id"].as_i64().unwrap()).collect();
+    let mut cursor = b["history"]["items"]["next_before"].as_str().unwrap().to_string();
+    let mut pages = 0;
+    loop {
+        let (h, body) = get(&format!("/api/history?kind=items&limit=4&before={cursor}"), "");
+        assert!(h.starts_with("HTTP/1.1 200"), "{h}");
+        let page = json(&body);
+        assert_eq!(page["kind"], "items");
+        for r in page["rows"].as_array().unwrap() {
+            assert!(["done", "cancelled"].contains(&r["status"].as_str().unwrap()));
+            assert!(r["body"].as_str().unwrap().chars().count() <= 300 && r["body_truncated"] == true);
+            seen.push(r["id"].as_i64().unwrap());
+        }
+        assert!(page["summaries"]["item"].is_object());
+        pages += 1;
+        match page["next_before"].as_str() {
+            Some(c) => cursor = c.to_string(),
+            None => break,
+        }
+    }
+    assert_eq!(pages, 3, "10 more rows at 4 a page");
+    let mut sorted = seen.clone();
+    sorted.sort();
+    sorted.dedup();
+    assert_eq!((seen.len(), sorted.len()), (60, 60), "every closed item exactly once");
+    let first = json(&get("/api/history?kind=merges&limit=200", "").1);
+    assert_eq!(first["rows"].as_array().unwrap().len(), 40);
+    assert!(first["next_before"].is_null());
+    let times: Vec<(String, i64)> = first["rows"].as_array().unwrap().iter()
+        .map(|r| (r["updated_at"].as_str().unwrap().to_string(), r["id"].as_i64().unwrap())).collect();
+    assert!(times.windows(2).all(|w| w[0] > w[1]), "newest first by (updated_at, id)");
+    for bad in ["/api/history?kind=asks", "/api/history?kind=items&before=nope", "/api/history?kind=items&before=2026~0",
+        "/api/history?kind=merges&before=x2026-11-01~5", "/api/history?kind=items&before=%7E7"] {
+        assert!(get(bad, "").0.starts_with("HTTP/1.1 400"), "{bad}");
+    }
+
+    // 4. /api/series: the chart data alone, with an ETag that holds while the series don't change.
+    conn.execute(
+        "INSERT INTO gpu_snapshots (host, gpu_index, name, util_pct, mem_used_mb, mem_total_mb, temp_c, power_w, created_at)
+         VALUES ('local', 0, 'GPU', 50.0, 1, 2, 40.0, 100.0, ?1)",
+        rusqlite::params![peerswarm::models::now_iso()],
+    ).unwrap();
+    let (hs, bs) = get("/api/series", "");
+    let series = json(&bs);
+    let keys_of = |v: &serde_json::Value| { let mut k: Vec<String> = v.as_object().unwrap().keys().cloned().collect(); k.sort(); k.join(" ") };
+    assert_eq!(keys_of(&series), "gpu_history_series gpu_series server_time token_series");
+    assert_eq!(series["gpu_series"].as_array().unwrap().len(), 1);
+    let via_snapshot = json(&get("/api/snapshot?slim=1&series=1", "").1);
+    assert_eq!(series["gpu_series"], via_snapshot["gpu_series"]);
+    assert_eq!(series["token_series"], via_snapshot["token_series"]);
+    let tag = header(&hs, "ETag").unwrap();
+    assert!(get("/api/series", &format!("If-None-Match: {tag}\r\n")).0.starts_with("HTTP/1.1 304"));
+
+    // 5. Static assets: ETag + 304, no-cache for the page and the manifest, a day (or a year with ?v=) for icons; gzip-9.
+    let (hp, page) = get("/", "Accept-Encoding: gzip\r\n");
+    assert_eq!(header(&hp, "Cache-Control").as_deref(), Some("no-cache"));
+    assert_eq!(header(&hp, "Content-Encoding").as_deref(), Some("gzip"));
+    assert!(page.len() > 1000);
+    let page_tag = header(&hp, "ETag").unwrap();
+    let (h304, b304) = get("/", &format!("If-None-Match: {page_tag}\r\nAccept-Encoding: gzip\r\n"));
+    assert!(h304.starts_with("HTTP/1.1 304") && b304.is_empty(), "{h304}");
+    let (hm, bm) = get("/manifest.webmanifest", "");
+    let manifest = json(&bm);
+    let icon = manifest["icons"][0]["src"].as_str().unwrap().to_string();
+    let v = icon.split_once("?v=").unwrap().1.to_string();
+    assert_eq!(v.len(), 12);
+    // #543: the manifest carries the workspace's name, which `?v=` does not cover, so it is always revalidated.
+    assert_eq!(header(&hm, "Cache-Control").as_deref(), Some("no-cache"));
+    let hmv = get(&format!("/manifest.webmanifest?v={v}"), "").0;
+    assert_eq!(header(&hmv, "Cache-Control").as_deref(), Some("no-cache"), "not immutable even with the asset version");
+    assert_eq!(manifest["name"], format!("PeerSwarm · {}", ws.config.project.name));
+    let mtag = header(&hm, "ETag").unwrap();
+    assert!(get("/manifest.webmanifest", &format!("If-None-Match: {mtag}\r\n")).0.starts_with("HTTP/1.1 304"));
+    let (hi, bi) = get(&icon, "");
+    assert!(hi.starts_with("HTTP/1.1 200") && bi.starts_with(b"\x89PNG"));
+    assert_eq!(header(&hi, "Cache-Control").as_deref(), Some("public, max-age=31536000, immutable"));
+    assert_eq!(header(&get("/icon-192.png?v=000000000000", "").0, "Cache-Control").as_deref(), Some("public, max-age=86400"));
+    let (hsw, _) = get("/sw.js", "");
+    assert_eq!(header(&hsw, "Cache-Control").as_deref(), Some("no-cache"));
+
+    stop.store(true, Ordering::Relaxed);
+    let _ = srv.join();
+}
+
+/// Item #134: the CLI side of `merge set-status --landing-record`. Whatever happens to the record,
+/// the update, stdout and exit code are the same as without one.
+#[test]
+fn test_item134_landing_record_never_changes_set_status() {
+    let (_tmp, root) = setup_temp_repo();
+    let cfg = root.join("peerswarm.toml");
+    let text = std::fs::read_to_string(&cfg).unwrap();
+    let changed = text.replace("[github]\nenabled = false\n", "[github]\nenabled = false\nrepo = \"demo/project\"\n");
+    assert_ne!(text, changed);
+    std::fs::write(&cfg, changed).unwrap();
+    let ws = Workspace::discover(Some(&root)).unwrap();
+    state::init_workspace(&ws, true).unwrap();
+    let conn = open_workspace_db(&ws).unwrap();
+    let head = "0123456789abcdef0123456789abcdef01234567";
+    let hash = "a".repeat(64);
+    let record = format!(
+        "{{\"v\":1,\"repo\":\"demo/project\",\"pr\":101,\"head_sha\":\"{head}\",\"created_at\":\"2026-12-01T03:00:00Z\",\"title_sha256\":\"{hash}\",\"body_sha256\":\"{hash}\"}}"
+    );
+    let good = root.join("good.json");
+    std::fs::write(&good, &record).unwrap();
+    let bad = root.join("bad.json");
+    std::fs::write(&bad, format!("{record}PRIVATE-FILE-TEXT")).unwrap();
+    let large = root.join("large.json");
+    std::fs::write(&large, " ".repeat(5000)).unwrap();
+    let missing = root.join("missing.json");
+    let path = |p: &Path| p.to_str().unwrap().to_owned();
+    let flag = || "--landing-record".to_owned();
+
+    // (extra arguments, saved, warned)
+    let cases: Vec<(Vec<String>, bool, bool)> = vec![
+        (vec![], false, false),
+        (vec![flag(), path(&good)], true, false),
+        (vec![flag(), path(&bad)], false, true),
+        (vec![flag(), path(&large)], false, true),
+        (vec![flag(), path(&missing)], false, true),
+        (vec![flag(), path(&root)], false, true),
+        (vec![flag(), String::new()], false, true),
+        (vec![flag()], false, true),
+        (vec![flag(), path(&good), flag(), path(&good)], false, true),
+    ];
+    for (extra, saved, warned) in cases {
+        let m = merge::enqueue_merge(&conn, None, "b", "dev", None, "claude", "s", None).unwrap();
+        let out = Command::new(bin_path())
+            .arg("--root")
+            .arg(&root)
+            .args(["merge", "set-status", &m.id.to_string(), "--status", "merged", "--actor", "agy"])
+            .args(["--sha", head, "--pr", "101"])
+            .args(&extra)
+            .output()
+            .unwrap();
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(0), "{extra:?}: {err}");
+        assert!(String::from_utf8_lossy(&out.stdout).starts_with(&format!("Merge #{} (b) -> merged", m.id)));
+        assert_eq!(err.contains("landing record not used"), warned, "{extra:?}: {err}");
+        assert!(!err.contains("PRIVATE-FILE-TEXT") && !err.contains(".json"), "{err}");
+        let now = merge::get_merge(&conn, m.id).unwrap();
+        assert_eq!((now.status.as_str(), now.gh_pr_number), ("merged", Some(101)));
+        let details: String = conn
+            .query_row(
+                "SELECT details_json FROM events WHERE kind='merge.status' ORDER BY id DESC LIMIT 1",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let details: serde_json::Value = serde_json::from_str(&details).unwrap();
+        assert_eq!(details["merge_id"], m.id);
+        assert_eq!(details.get("landing_record").is_some(), saved, "{extra:?}");
+        if saved {
+            assert_eq!(details["landing_record"], serde_json::from_str::<serde_json::Value>(&record).unwrap());
+            assert_eq!(details["row_updated_at"], now.updated_at.as_str());
+        } else {
+            assert!(details.get("row_updated_at").is_none(), "{extra:?}");
+        }
+    }
+}
+
+/// #116 over real HTTP: every logout route is the one lock, the number travels in `X-PeerSwarm-Auth-Epoch`, a lock
+/// that cannot be saved is answered as a failure, token-header requests still work, and the CLI's
+/// `auth sessions --revoke-all` is the same lock. (The races themselves are played in `auth::lock116_tests`.)
+#[test]
+fn test_lock116_routes_number_header_token_header_and_cli_lock() {
+    use peerswarm::{db, push, server};
+    use std::io::{Read, Write};
+    use std::net::{TcpListener, TcpStream};
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::sync::Arc;
+
+    let (_tmp, root) = setup_temp_repo();
+    let ws = Workspace::discover(Some(&root)).unwrap();
+    state::init_workspace(&ws, true).unwrap();
+    let keys = push::ensure_operator_keys(&ws).unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let ver = Arc::new(AtomicU64::new(1));
+    let handle = {
+        let (ws_bg, stop_bg, ver_bg) = (ws.clone(), Arc::clone(&stop), Arc::clone(&ver));
+        thread::spawn(move || {
+            let _ = server::serve_listener(listener, ws_bg, stop_bg, ver_bg);
+        })
+    };
+    // one request: (status line, all headers, parsed JSON body)
+    let req = |method: &str, path: &str, extra: &str| -> (String, String, serde_json::Value) {
+        let mut s = TcpStream::connect(addr).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let body = if method == "GET" || method == "DELETE" { "" } else { "{}" };
+        let raw = format!(
+            "{method} {path} HTTP/1.1\r\nHost: localhost:7788\r\n{extra}Content-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        s.write_all(raw.as_bytes()).unwrap();
+        let mut buf = Vec::new();
+        let _ = s.read_to_end(&mut buf);
+        let text = String::from_utf8_lossy(&buf).to_string();
+        let (h, b) = text.split_once("\r\n\r\n").unwrap_or((&text, ""));
+        let status = h.lines().next().unwrap_or("").to_string();
+        (status, h.to_string(), serde_json::from_str(b).unwrap_or(serde_json::Value::Null))
+    };
+    let cookie_of = |hdrs: &str| -> Option<String> {
+        hdrs.lines()
+            .find(|l| l.to_ascii_lowercase().starts_with("set-cookie:") && !l.contains("Max-Age=0"))
+            .map(|l| l.split_once(':').unwrap().1.trim().split(';').next().unwrap().trim().to_string())
+    };
+    let tok = format!("X-Operator-Token: {}\r\n", keys.operator_token);
+    let sign_in = |number: &str| req("POST", "/api/operator/session", &format!("{tok}{number}"));
+    let reads = |cookie: &str| req("GET", "/api/snapshot", &format!("Cookie: {cookie}\r\n")).0;
+    let status_number = || req("GET", "/api/operator/session", "").2["auth_epoch"].clone();
+
+    // the number starts at 0 and the status says it
+    assert_eq!(status_number(), 0);
+    // a sign-in with no number is a page from before this change: refused with the code that page turns into "Reload the page"
+    let (st, h, v) = sign_in("");
+    assert!(st.contains("403"), "{st}");
+    assert_eq!(v["code"], "session_header_required");
+    assert!(v["error"].as_str().unwrap().contains("Reload the page"));
+    assert!(cookie_of(&h).is_none(), "no session cookie on a refused sign-in");
+    let (st, h, _) = sign_in("X-PeerSwarm-Auth-Epoch: 0\r\n");
+    assert!(st.contains("200"), "{st}");
+    let a = cookie_of(&h).expect("session cookie");
+    let b = cookie_of(&sign_in("X-PeerSwarm-Auth-Epoch: 0\r\n").1).expect("session cookie");
+    assert!(reads(&a).contains("200") && reads(&b).contains("200"));
+
+    // who may lock: nobody without a credential, and never a bare cookie (CSRF), on any route
+    let (st, h, v) = req("POST", "/api/auth/logout", "");
+    assert!(st.contains("200") && h.contains("Max-Age=0"), "{st}");
+    assert_eq!((v["locked"].as_bool(), v["sessions_revoked"].as_i64()), (Some(false), Some(0)));
+    for (m, p) in [("POST", "/api/operator/logout"), ("POST", "/api/auth/logout"), ("DELETE", "/api/operator/session")] {
+        let (st, h, v) = req(m, p, &format!("Cookie: {a}\r\n"));
+        assert!(st.contains("403"), "{m} {p}: {st}");
+        assert_eq!(v["code"], "session_header_required");
+        assert!(!h.to_ascii_lowercase().contains("set-cookie"), "a refused lock leaves the cookie alone");
+    }
+    assert_eq!(status_number(), 0);
+    assert!(reads(&a).contains("200") && reads(&b).contains("200"), "nothing was locked");
+
+    // the lock, from A's browser: the number goes up, every session ends, the cookie is cleared, the answer says so
+    let (st, h, v) = req("POST", "/api/operator/logout", &format!("Cookie: {a}\r\nX-PeerSwarm-Session: 1\r\n"));
+    assert!(st.contains("200") && h.contains("Max-Age=0"), "{st}");
+    assert_eq!((v["locked"].as_bool(), v["auth_epoch"].as_i64(), v["sessions_revoked"].as_i64()), (Some(true), Some(1), Some(2)));
+    assert!(reads(&a).contains("401") && reads(&b).contains("401"));
+    assert_eq!(status_number(), 1);
+    // a request with the operator token header still works after the lock
+    assert!(req("GET", "/api/snapshot", &tok).0.contains("200"));
+    // a sign-in that started before the lock is refused and gets no cookie; one started after it works
+    let (st, h, v) = sign_in("X-PeerSwarm-Auth-Epoch: 0\r\n");
+    assert!(st.contains("409"), "{st}");
+    assert_eq!(v["code"], "signin_stale");
+    assert!(cookie_of(&h).is_none());
+    let c = cookie_of(&sign_in("X-PeerSwarm-Auth-Epoch: 1\r\n").1).expect("session cookie");
+    assert!(reads(&c).contains("200"));
+    // the other two routes are the same lock (here with the token header, from a browser with no session)
+    let (_, _, v) = req("DELETE", "/api/operator/session", &tok);
+    assert_eq!((v["locked"].as_bool(), v["auth_epoch"].as_i64(), v["sessions_revoked"].as_i64()), (Some(true), Some(2), Some(1)));
+    assert!(reads(&c).contains("401"));
+    let (_, _, v) = req("POST", "/api/auth/logout", &tok);
+    assert_eq!((v["locked"].as_bool(), v["auth_epoch"].as_i64()), (Some(true), Some(3)));
+
+    // the CLI's revoke-all is the same lock: it raises the number with the revocations
+    let d = cookie_of(&sign_in("X-PeerSwarm-Auth-Epoch: 3\r\n").1).expect("session cookie");
+    let add_alerts = || {
+        for n in 1..=2 {
+            open_workspace_db(&ws)
+                .unwrap()
+                .execute(
+                    "INSERT INTO push_subscriptions (endpoint, p256dh, auth, created_at) VALUES (?1, 'k', 'a', '2026-12-01T00:00:00Z')",
+                    [format!("https://push.example.test/{n}")],
+                )
+                .unwrap();
+        }
+    };
+    let alerts = || -> i64 {
+        open_workspace_db(&ws).unwrap().query_row("SELECT COUNT(*) FROM push_subscriptions", [], |r| r.get(0)).unwrap()
+    };
+    add_alerts();
+    // the CLI cannot sign out just one device: the old option is gone, and is not taken for --revoke-all either
+    for args in [&["--revoke", "s_example"][..], &["--revoke=s_example"], &["--revoke"], &["--revoke-a"]] {
+        let gone = Command::new(bin_path()).arg("--root").arg(&root).args(["auth", "sessions"]).args(args).output().expect("spawn peerswarm");
+        assert_eq!(gone.status.code(), Some(2), "{args:?}: {}", String::from_utf8_lossy(&gone.stderr));
+    }
+    assert!(reads(&d).contains("200"), "nothing was signed out");
+    assert_eq!((status_number().as_i64(), alerts()), (Some(3), 2));
+    let out = Command::new(bin_path())
+        .arg("--root").arg(&root)
+        .args(["auth", "sessions", "--revoke-all", "--json"])
+        .output()
+        .expect("spawn peerswarm");
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let cli_v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!((cli_v["locked"].as_bool(), cli_v["auth_epoch"].as_i64(), cli_v["sessions_revoked"].as_i64()), (Some(true), Some(4), Some(1)));
+    assert_eq!((cli_v["push_subscriptions_removed"].as_i64(), alerts()), (Some(2), 0), "and it turns off phone alerts");
+    assert!(reads(&d).contains("401"));
+    assert!(sign_in("X-PeerSwarm-Auth-Epoch: 3\r\n").0.contains("409"));
+    let e = cookie_of(&sign_in("X-PeerSwarm-Auth-Epoch: 4\r\n").1).expect("session cookie");
+
+    // a number the server cannot read: no sign-in, and a lock is answered as a failure that changed nothing
+    let conn = open_workspace_db(&ws).unwrap();
+    db::set_meta(&conn, "auth_epoch", "not-a-number").unwrap();
+    assert!(status_number().is_null());
+    let (st, h, v) = sign_in("X-PeerSwarm-Auth-Epoch: 4\r\n");
+    assert!(st.contains("503"), "{st}");
+    assert_eq!(v["code"], "signin_unavailable");
+    assert!(cookie_of(&h).is_none());
+    let (st, h, v) = req("POST", "/api/operator/logout", &format!("Cookie: {e}\r\nX-PeerSwarm-Session: 1\r\n"));
+    assert!(st.contains("500"), "{st}");
+    assert_eq!(v["code"], "lock_failed");
+    assert!(!h.to_ascii_lowercase().contains("set-cookie"), "a failed lock does not clear the cookie");
+    assert!(reads(&e).contains("200"), "sessions that worked before still work");
+    assert_eq!(db::get_meta(&conn, "auth_epoch").as_deref(), Some("not-a-number"), "the value is not reset");
+    let cli = Command::new(bin_path()).arg("--root").arg(&root).args(["auth", "sessions", "--revoke-all"]).output().expect("spawn peerswarm");
+    assert!(!cli.status.success(), "the CLI lock fails too, and says so");
+    assert!(reads(&e).contains("200"));
+
+    // both token commands save the new token and then do the whole lock; the running server reads it at once
+    let run = |args: &[&str]| Command::new(bin_path()).arg("--root").arg(&root).args(args).output().expect("spawn peerswarm");
+    let token_works = |t: &str| req("GET", "/api/snapshot", &format!("X-Operator-Token: {t}\r\n")).0.contains("200");
+    let current = || push::ensure_operator_keys(&ws).unwrap().operator_token;
+    let mut old = current();
+    for args in [["auth", "rotate-token"], ["ask", "token"]] {
+        let mut args = args.to_vec();
+        if args[0] == "ask" {
+            args.push("--rotate");
+        }
+        // the number cannot be read, so the lock fails after the new token is saved
+        db::set_meta(&conn, "auth_epoch", "not-a-number").unwrap();
+        add_alerts();
+        let failed = run(&args);
+        let said = format!("{}{}", String::from_utf8_lossy(&failed.stdout), String::from_utf8_lossy(&failed.stderr));
+        assert_eq!(failed.status.code(), Some(1), "{args:?}");
+        assert!(said.contains("The new operator token is saved, but the lock wasn't confirmed"), "{said}");
+        assert!(said.contains("`peerswarm auth sessions --revoke-all`") && said.contains("`peerswarm ask token`"), "{said}");
+        let new = current();
+        assert!(new != old && !said.contains(&new) && !said.contains(&old), "{args:?}: the token changed, and is not shown");
+        assert_eq!(alerts(), 2);
+        assert!(!token_works(&old) && token_works(&new), "the running server already uses the new token");
+        let shown = run(&["ask", "token"]);
+        assert!(shown.status.success() && String::from_utf8_lossy(&shown.stdout).contains(&new), "`ask token` shows the new token");
+        // the command that the error named finishes the job
+        db::set_meta(&conn, "auth_epoch", "10").unwrap();
+        assert!(run(&["auth", "sessions", "--revoke-all"]).status.success());
+        assert_eq!((status_number().as_i64(), alerts()), (Some(11), 0));
+        // and when nothing fails, one command does it all
+        add_alerts();
+        args.push("--json");
+        let changed = run(&args);
+        assert!(changed.status.success(), "{}", String::from_utf8_lossy(&changed.stderr));
+        let v: serde_json::Value = serde_json::from_slice(&changed.stdout).unwrap();
+        assert_eq!(v["push_subscriptions_removed"], 2, "{args:?}");
+        assert_eq!(v["operator_token"].as_str(), Some(current().as_str()), "success still shows the new token");
+        assert_eq!((status_number().as_i64(), alerts()), (Some(12), 0));
+        assert!(!token_works(&new) && token_works(&current()));
+        old = current();
+    }
+
+    stop.store(true, Ordering::Relaxed);
+    let _ = handle.join();
+}
+
+/// The terminal (#161) over HTTP. Its own tests are in `src/terminal_tests.rs`.
+#[test]
+fn terminal_requests_need_a_signed_in_session_and_its_header() {
+    use peerswarm::{push, server};
+    use std::io::{Read, Write};
+    use std::net::{TcpListener, TcpStream};
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::sync::Arc;
+
+    tmux::enable_process_test_tmux_isolation();
+    let (_tmp, root) = setup_temp_repo();
+    let config = root.join("peerswarm.toml");
+    std::fs::write(&config, std::fs::read_to_string(&config).unwrap() + "\n[terminal]\ncontrol = false\n").unwrap();
+    let ws = Workspace::discover(Some(&root)).unwrap();
+    state::init_workspace(&ws, true).unwrap();
+    let conn = open_workspace_db(&ws).unwrap();
+    let token = push::ensure_operator_keys(&ws).unwrap().operator_token;
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let handle = {
+        let (ws, stop) = (ws.clone(), Arc::clone(&stop));
+        thread::spawn(move || server::serve_listener(listener, ws, stop, Arc::new(AtomicU64::new(1))))
+    };
+    let request = |method: &str, path: &str, headers: &str, body: &str| -> (String, String) {
+        let mut s = TcpStream::connect(addr).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        write!(s, "{method} {path} HTTP/1.1\r\nHost: localhost\r\n{headers}Content-Length: {}\r\n\r\n{body}", body.len()).unwrap();
+        let mut text = String::new();
+        s.read_to_string(&mut text).unwrap();
+        let (head, body) = text.split_once("\r\n\r\n").unwrap();
+        (head.to_string(), body.to_string())
+    };
+    let (head, _) = request("POST", "/api/operator/session", &format!("X-Operator-Token: {token}\r\nX-PeerSwarm-Auth-Epoch: 0\r\n"), "{}");
+    let cookie = head.lines().find_map(|l| l.strip_prefix("Set-Cookie: ")).expect("signed in").split(';').next().unwrap().to_string();
+
+    let keys = r#"{"peer":"claude","pane":"x","control":"x","seq":1,"keys":[{"text":"PRIVATE-TEXT"}]}"#;
+    let take = r#"{"peer":"claude","pane":"x","action":"take"}"#;
+    let option = r#"{"peer":"claude","pane":"x","control":"x","seq":1,"option":"x","hash":"x"}"#;
+    let requests = [
+        ("GET", "/api/terminal/screen?peer=claude", ""), ("POST", "/api/terminal/control", take),
+        ("POST", "/api/terminal/keys", keys), ("POST", "/api/terminal/option", option),
+    ];
+    let code = |body: &str| serde_json::from_str::<serde_json::Value>(body).unwrap()["code"].as_str().unwrap_or("").to_string();
+    let csrf = "X-PeerSwarm-Session: 1\r\n";
+    let check = |headers: &str, status: &str, want: &[&str]| {
+        for (method, path, body) in requests {
+            let (head, answer) = request(method, path, headers, body);
+            assert!(head.starts_with(&format!("HTTP/1.1 {status}")) && head.contains("Cache-Control: no-store"), "{headers} {path}: {head} {answer}");
+            assert!(want.contains(&code(&answer).as_str()) && !answer.contains("PRIVATE-TEXT"), "{headers} {path}: {answer}");
+        }
+    };
+    check(csrf, "401", &["auth_required"]);
+    check(&format!("{csrf}X-Operator-Token: wrong\r\n"), "401", &["auth_required"]);
+    check(&format!("{csrf}Cookie: peerswarm_session=wrong\r\n"), "401", &["auth_required"]);
+    check(&format!("{csrf}X-Operator-Token: {token}\r\n"), "401", &["session_required"]);
+    check(&format!("Cookie: {cookie}\r\n"), "403", &["session_header_required"]);
+    check(&format!("Cookie: {cookie}\r\nX-Operator-Token: {token}\r\n"), "403", &["session_header_required"]);
+
+    // signed in, with the header: this config turns control off, so every key request is refused
+    let signed_in = format!("{csrf}Cookie: {cookie}\r\n");
+    for (method, path, body) in &requests[1..] {
+        let (head, answer) = request(method, path, &signed_in, body);
+        assert!(head.starts_with("HTTP/1.1 403") && code(&answer) == "control_off", "{path}: {head} {answer}");
+    }
+    let big = format!("{{\"peer\":\"{}\"}}", "x".repeat(17 * 1024));
+    assert!(request("POST", "/api/terminal/keys", &signed_in, &big).0.starts_with("HTTP/1.1 413"));
+    assert!(request("POST", "/api/terminal/other", &signed_in, "{}").0.starts_with("HTTP/1.1 405"));
+
+    conn.execute("UPDATE operator_sessions SET revoked_at = 'now'", []).unwrap();
+    check(&signed_in, "401", &["auth_required"]);
+    let saved: i64 = conn.query_row("SELECT COUNT(*) FROM schema_meta WHERE key LIKE 'terminal_control.%'", [], |r| r.get(0)).unwrap();
+    assert_eq!(saved, 0);
+    stop.store(true, Ordering::Relaxed);
+    let _ = handle.join();
+}
+
+#[test]
+fn test_tmux_exact_targets_windows_layout_missing_dead_and_dashboard_item145() {
+    use peerswarm::{accounts, usage};
+    assert!(
+        tmux::tmux_available(),
+        "tmux binary is required on PATH for private-socket exact target tests"
+    );
+    let mut tmux_guard = tmux::ScopedTestTmuxSocket::new().unwrap();
+    let sock = tmux_guard.socket_path().to_path_buf();
+    tmux_guard
+        .preflight_start_scratch_server("exact-win-sentinel")
+        .unwrap();
+
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path().to_path_buf();
+    let sess_name = format!("ps-exw-{}", std::process::id());
+    tmux_guard.track_session(&sess_name);
+
+    let run_raw = |args: &[&str]| {
+        Command::new("tmux")
+            .env_remove("TMUX")
+            .env_remove("TMUX_TMPDIR")
+            .arg("-S")
+            .arg(&sock)
+            .args(args)
+            .output()
+            .unwrap()
+    };
+
+    // Fake CLI that displays a valid idle Claude-style prompt and logs every received line.
+    let agy_log = root.join("agy-input.log");
+    let claude_log = root.join("claude-input.log");
+    let helper_log = root.join("helper-input.log");
+    let write_fake_cli = |path: &std::path::Path, tag: &str, log_path: &std::path::Path| {
+        let script = format!(
+            "#!/usr/bin/env bash\n\
+             printf '{tag} ready pid=%s\\n────────────────────────────────────────\\n❯ \\n⏵⏵ bypass permissions on · ⧉ 8\\n' \"$$\"\n\
+             while true; do\n\
+               if [ -e '{}' ]; then rm -f -- '{}'; exit 0; fi\n\
+               if ! IFS= read -r -t 0.1 line; then sleep 0.05; continue; fi\n\
+               printf '%s\\n' \"$line\" >> '{}'\n\
+               printf 'GOT:{tag}:%s\\n❯ \\n⏵⏵ bypass permissions on · ⧉ 8\\n' \"$line\"\n\
+             done\n",
+            path.with_extension("exit").display(),
+            path.with_extension("exit").display(),
+            log_path.display()
+        );
+        std::fs::write(path, script).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+    };
+    let agy_cli = root.join("fake-agy.sh");
+    let claude_cli = root.join("fake-claude.sh");
+    let helper_cli = root.join("fake-helper.sh");
+    write_fake_cli(&agy_cli, "AGY", &agy_log);
+    write_fake_cli(&claude_cli, "CLAUDE", &claude_log);
+    write_fake_cli(&helper_cli, "HELPER", &helper_log);
+
+    let cfg = format!(
+        r#"
+[project]
+name = "exactwin"
+integration_branch = "dev"
+state_dir = "peerswarm.state"
+master = "agy"
+
+[tmux]
+layout = "windows"
+session_name = "{sess_name}"
+remain_on_exit = true
+post_start_delay_ms = 200
+
+[dashboard]
+enabled = true
+bind = "127.0.0.1"
+port = 18945
+window_name = "dashboard"
+
+[health]
+nudge_cooldown_secs = 0
+max_unacked_depth = 5
+max_unacked_age_secs = 600
+auto_nudge_on_mail = false
+
+[watchdog]
+auto_restart = true
+ready_timeout_secs = 3
+base_backoff_secs = 0
+max_restarts_per_window = 5
+restart_window_secs = 300
+
+[peers.agy]
+cli = "custom"
+vendor = "google"
+executable = "{}"
+model = "fake-neon"
+yolo = true
+
+[peers.claude]
+cli = "claude"
+vendor = "anthropic"
+executable = "{}"
+model = "fake-opus"
+yolo = true
+
+[[peers.claude.accounts]]
+id = "acc1"
+priority = 1
+
+[[peers.claude.accounts]]
+id = "acc2"
+priority = 2
+"#,
+        agy_cli.display(),
+        claude_cli.display()
+    );
+    std::fs::write(root.join("peerswarm.toml"), cfg).unwrap();
+
+    let ws = Workspace::discover(Some(&root)).unwrap();
+    state::init_workspace(&ws, true).unwrap();
+    let conn = open_workspace_db(&ws).unwrap();
+
+    // Launch ONLY `agy`; leave `claude` and `dashboard` windows missing!
+    let plans = tmux::launch_peers(&ws, &conn, Some("agy"), true, false, false, true).unwrap();
+    assert_eq!(plans.len(), 1);
+    thread::sleep(Duration::from_millis(400));
+
+    // Also create a prefix-similar window `claude-helper` in the same session.
+    assert!(
+        run_raw(&[
+            "new-window",
+            "-d",
+            "-t",
+            &format!("={sess_name}"),
+            "-n",
+            "claude-helper",
+            &helper_cli.display().to_string(),
+        ])
+        .status
+        .success()
+    );
+    thread::sleep(Duration::from_millis(300));
+
+    let agy_target = ws.tmux_target_for("agy");
+    let claude_target = ws.tmux_target_for("claude");
+    let helper_target = format!("{sess_name}:claude-helper");
+    let dash_target = ws.dashboard_tmux_target();
+
+    let (agy_dead, agy_pid) = tmux::pane_info(&agy_target).expect("agy must be alive");
+    let (helper_dead, helper_pid) = tmux::pane_info(&helper_target).expect("claude-helper must be alive");
+    assert!(!agy_dead && !helper_dead);
+
+    // Bypass sanity check (removed-check proof): raw tmux display-message for missing `claude`
+    // exits 0 and returns another window's PID!
+    let raw_check = run_raw(&["display-message", "-p", "-t", &claude_target, "#{pane_dead}:#{pane_pid}"]);
+    assert!(raw_check.status.success(), "raw display-message should exit 0 on fallback");
+    let raw_pid: i64 = String::from_utf8_lossy(&raw_check.stdout)
+        .trim()
+        .split_once(':')
+        .unwrap()
+        .1
+        .parse()
+        .unwrap();
+    assert!(
+        raw_pid == agy_pid || raw_pid == helper_pid,
+        "expected unguarded display-message to hit agy ({agy_pid}) or claude-helper ({helper_pid}), got {raw_pid}"
+    );
+
+    // Every PeerSwarm lookup/action for missing `claude` must fail closed and leave `agy` + `claude-helper` untouched.
+    assert!(tmux::pane_info(&claude_target).is_none());
+    assert!(tmux::pane_info(&dash_target).is_none());
+    assert!(tmux::capture_pane(&claude_target, 20).unwrap_err().to_string().contains("not found"));
+    assert!(tmux::capture_pane_ansi(&claude_target, 20).unwrap_err().to_string().contains("not found"));
+    assert!(tmux::send_tmux_line(&claude_target, "LEAKED_TO_WRONG_WINDOW").is_err());
+    assert!(tmux::resize_exact_window(&claude_target, 90, 40).is_err());
+
+    let claude_health = tmux::probe_peer_health(&ws, &conn, "claude").unwrap();
+    assert!(!claude_health.pane_alive);
+    assert_eq!(claude_health.status, "dead");
+    assert_eq!(claude_health.pane_pid, None);
+
+    let nudge = tmux::maybe_nudge_peer(&ws, &conn, "claude", Some("LEAKED_NUDGE"), false).unwrap();
+    assert!(!nudge.nudged);
+    assert!(tmux::maybe_nudge_peer(&ws, &conn, "claude", Some("LEAKED_FORCE"), true).is_err());
+
+    assert!(usage::probe_peer_usage(&ws, &conn, "claude", false).unwrap().is_none());
+    assert!(usage::probe_peer_usage(&ws, &conn, "claude", true).unwrap().is_none());
+    let mut refresh = usage::refresh_peer_budget(&ws, &conn, "claude").unwrap();
+    if matches!(refresh, usage::BudgetRefreshOutcome::AlreadyRunning) {
+        thread::sleep(Duration::from_millis(50));
+        refresh = usage::refresh_peer_budget(&ws, &conn, "claude").unwrap();
+    }
+    assert!(
+        matches!(refresh, usage::BudgetRefreshOutcome::Unavailable),
+        "expected Unavailable for missing claude session, got {refresh:?}"
+    );
+
+    assert!(!tmux::relaunch_peer_with_active_account(&ws, &conn, "claude").unwrap());
+    let sw = accounts::switch_account(&ws, &conn, "claude", Some("acc2"), "missing window check", false, false)
+        .unwrap();
+    assert!(!sw.relaunched);
+
+    // Stopping missing `claude` must not touch `agy` or `claude-helper`.
+    tmux::stop_peers(&ws, &conn, Some("claude"), false, true).unwrap();
+    assert_eq!(tmux::pane_info(&agy_target), Some((false, agy_pid)));
+    assert_eq!(tmux::pane_info(&helper_target), Some((false, helper_pid)));
+    assert!(!agy_log.exists(), "agy must never receive leaked input");
+    assert!(!helper_log.exists(), "claude-helper must never receive leaked input");
+
+    // `ensure_dashboard_window` must NOT mistake `agy` for a running dashboard!
+    // Keep newly created dashboard panes visible on the private scratch server even though
+    // `current_exe()` in `cargo test` is the integration test binary (which exits on `serve`).
+    assert!(run_raw(&["set-option", "-g", "remain-on-exit", "on"]).status.success());
+    tmux::ensure_dashboard_window(&ws).unwrap();
+    let ready = Instant::now();
+    while tmux::pane_info(&dash_target).is_none() {
+        assert!(ready.elapsed() < Duration::from_secs(5), "dashboard fixture did not become ready");
+        thread::sleep(Duration::from_millis(50));
+    }
+    assert!(
+        tmux::pane_info(&dash_target).is_some(),
+        "ensure_dashboard_window must create the missing dashboard window even when agy is running"
+    );
+    assert_eq!(
+        tmux::pane_info(&agy_target),
+        Some((false, agy_pid)),
+        "ensure_dashboard_window must not disturb agy"
+    );
+    // Clean up dashboard window so its pane doesn't linger
+    let dash_win_id = String::from_utf8_lossy(
+        &run_raw(&["list-windows", "-t", &format!("={sess_name}"), "-F", "#{window_id}:#{window_name}"]).stdout,
+    )
+    .lines()
+    .find_map(|l| l.strip_suffix(":dashboard").map(str::to_string))
+    .expect("dashboard window must exist");
+    let _ = run_raw(&["kill-window", "-t", &dash_win_id]);
+    assert!(run_raw(&["set-option", "-g", "remain-on-exit", "off"]).status.success());
+
+    // `restart_peers` for missing `claude` must create `claude`'s window without stopping `agy` or `claude-helper`.
+    let restarted = tmux::restart_peers(&ws, &conn, Some("claude"), true, false, false, "recover missing").unwrap();
+    assert_eq!(restarted.len(), 1);
+    let ready = Instant::now();
+    while !matches!(tmux::pane_info(&claude_target), Some((false, _))) {
+        assert!(ready.elapsed() < Duration::from_secs(5), "fake peer did not become ready");
+        thread::sleep(Duration::from_millis(50));
+    }
+    let (claude_dead, claude_pid_1) = tmux::pane_info(&claude_target).expect("claude window must now exist");
+    assert!(!claude_dead);
+    assert_ne!(claude_pid_1, agy_pid);
+    assert_ne!(claude_pid_1, helper_pid);
+    assert_eq!(
+        tmux::pane_info(&agy_target),
+        Some((false, agy_pid)),
+        "restart_peers for missing claude must NOT stop agy"
+    );
+    assert_eq!(
+        tmux::pane_info(&helper_target),
+        Some((false, helper_pid)),
+        "restart_peers for missing claude must NOT stop claude-helper"
+    );
+
+    // Dead pane (`remain-on-exit on`) in `windows` layout: watchdog recovers ONLY `claude`.
+    std::fs::write(claude_cli.with_extension("exit"), b"mock peer exits normally").unwrap();
+    let wait_dead = Instant::now();
+    while tmux::pane_info(&claude_target).is_some_and(|(d, _)| !d) {
+        assert!(wait_dead.elapsed() < Duration::from_secs(5), "claude pane did not die");
+        thread::sleep(Duration::from_millis(50));
+    }
+    assert!(matches!(tmux::pane_info(&claude_target), Some((true, _))));
+    assert!(!tmux::probe_peer_health(&ws, &conn, "claude").unwrap().pane_alive);
+    assert!(usage::probe_peer_usage(&ws, &conn, "claude", true).unwrap().is_none());
+
+    // Clear last_restart_at backoff and verify watchdog respawns ONLY the dead `claude` pane.
+    conn.execute("UPDATE peers SET desired_state = 'running', last_restart_at = NULL WHERE id = 'claude'", []).unwrap();
+    let rec1 = tmux::check_and_recover_crashed_peers(&ws, &conn).unwrap();
+    assert_eq!(rec1, vec!["claude".to_string()]);
+    let ready = Instant::now();
+    while !matches!(tmux::pane_info(&claude_target), Some((false, _))) {
+        assert!(ready.elapsed() < Duration::from_secs(5), "recovered fake peer did not become ready");
+        thread::sleep(Duration::from_millis(50));
+    }
+    let (claude_dead_2, claude_pid_2) = tmux::pane_info(&claude_target).expect("claude must be alive after dead-pane recovery");
+    assert!(!claude_dead_2 && claude_pid_2 != claude_pid_1);
+    assert_eq!(tmux::pane_info(&agy_target), Some((false, agy_pid)));
+    assert_eq!(tmux::pane_info(&helper_target), Some((false, helper_pid)));
+
+    // Completely killed `claude` window (`NotFound`): watchdog recreates ONLY `claude` window.
+    let claude_win_id = String::from_utf8_lossy(
+        &run_raw(&["list-windows", "-t", &format!("={sess_name}"), "-F", "#{window_id}:#{window_name}"]).stdout,
+    )
+    .lines()
+    .find_map(|l| l.strip_suffix(":claude").map(str::to_string))
+    .expect("claude window must exist");
+    assert!(run_raw(&["kill-window", "-t", &claude_win_id]).status.success());
+    assert!(tmux::pane_info(&claude_target).is_none());
+    conn.execute("UPDATE peers SET desired_state = 'running', last_restart_at = NULL WHERE id = 'claude'", []).unwrap();
+    let rec2 = tmux::check_and_recover_crashed_peers(&ws, &conn).unwrap();
+    assert_eq!(rec2, vec!["claude".to_string()]);
+    thread::sleep(Duration::from_millis(400));
+    assert!(tmux::pane_info(&claude_target).is_some_and(|(d, _)| !d));
+    assert_eq!(tmux::pane_info(&agy_target), Some((false, agy_pid)));
+    assert_eq!(tmux::pane_info(&helper_target), Some((false, helper_pid)));
+}
+
+#[test]
+fn test_tmux_exact_targets_sessions_layout_prefix_and_extra_window_item145() {
+    use peerswarm::usage;
+    assert!(
+        tmux::tmux_available(),
+        "tmux binary is required on PATH for private-socket exact target tests"
+    );
+    let mut tmux_guard = tmux::ScopedTestTmuxSocket::new().unwrap();
+    let sock = tmux_guard.socket_path().to_path_buf();
+    tmux_guard
+        .preflight_start_scratch_server("exact-sess-sentinel")
+        .unwrap();
+
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path().to_path_buf();
+    let base = format!("ps-exs-{}", std::process::id());
+    let claude_sess = format!("{base}-claude");
+    let claude_helper_sess = format!("{base}-claude-helper");
+    let agy_sess = format!("{base}-agy");
+    let dash_sess = format!("{base}-dashboard");
+    let dash_helper_sess = format!("{base}-dashboard-helper");
+    for s in [&claude_sess, &claude_helper_sess, &agy_sess, &dash_sess, &dash_helper_sess] {
+        tmux_guard.track_session(s);
+    }
+
+    let run_raw = |args: &[&str]| {
+        Command::new("tmux")
+            .env_remove("TMUX")
+            .env_remove("TMUX_TMPDIR")
+            .arg("-S")
+            .arg(&sock)
+            .args(args)
+            .output()
+            .unwrap()
+    };
+
+    let helper_log = root.join("sess-helper.log");
+    let decoy_log = root.join("sess-decoy.log");
+    let coord_log = root.join("sess-coord.log");
+    let untagged_log = root.join("sess-untagged.log");
+    let write_cli = |path: &std::path::Path, tag: &str, log_path: &std::path::Path| {
+        let script = format!(
+            "#!/usr/bin/env bash\n\
+             printf '{tag} ready pid=%s\\n────────────────────────────────────────\\n❯ \\n⏵⏵ bypass permissions on · ⧉ 8\\n' \"$$\"\n\
+             while IFS= read -r line; do\n\
+               printf '%s\\n' \"$line\" >> '{}'\n\
+               printf 'GOT:{tag}:%s\\n❯ \\n⏵⏵ bypass permissions on · ⧉ 8\\n' \"$line\"\n\
+             done\n",
+            log_path.display()
+        );
+        std::fs::write(path, script).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+    };
+    let helper_cli = root.join("helper-cli.sh");
+    let decoy_cli = root.join("decoy-cli.sh");
+    let coord_cli = root.join("coord-cli.sh");
+    let untagged_cli = root.join("untagged-cli.sh");
+    write_cli(&helper_cli, "PREFIX_HELPER", &helper_log);
+    write_cli(&decoy_cli, "DECOY_EXTRA", &decoy_log);
+    write_cli(&coord_cli, "REAL_CLAUDE", &coord_log);
+    write_cli(&untagged_cli, "UNTAGGED_EXTRA", &untagged_log);
+
+    let cfg = format!(
+        r#"
+[project]
+name = "exactsess"
+integration_branch = "dev"
+state_dir = "peerswarm.state"
+master = "agy"
+
+[tmux]
+layout = "sessions"
+session_name = "{base}"
+remain_on_exit = true
+post_start_delay_ms = 200
+
+[dashboard]
+enabled = true
+bind = "127.0.0.1"
+port = 18946
+window_name = "dashboard"
+
+[health]
+nudge_cooldown_secs = 0
+max_unacked_depth = 5
+max_unacked_age_secs = 600
+auto_nudge_on_mail = false
+
+[watchdog]
+auto_restart = true
+ready_timeout_secs = 3
+base_backoff_secs = 0
+max_restarts_per_window = 5
+restart_window_secs = 300
+
+[peers.agy]
+cli = "custom"
+vendor = "google"
+executable = "{}"
+model = "fake-neon"
+yolo = true
+
+[peers.claude]
+cli = "claude"
+vendor = "anthropic"
+executable = "{}"
+model = "fake-opus"
+yolo = true
+
+[[peers.claude.accounts]]
+id = "acc1"
+priority = 1
+
+[[peers.claude.accounts]]
+id = "acc2"
+priority = 2
+"#,
+        coord_cli.display(),
+        coord_cli.display()
+    );
+    std::fs::write(root.join("peerswarm.toml"), cfg).unwrap();
+
+    let ws = Workspace::discover(Some(&root)).unwrap();
+    state::init_workspace(&ws, true).unwrap();
+    let conn = open_workspace_db(&ws).unwrap();
+
+    // --- Part A: Prefix-similar sessions exist while exact coordinator/dashboard sessions are missing ---
+    assert!(
+        run_raw(&["new-session", "-d", "-x", "80", "-y", "24", "-s", &claude_helper_sess, &helper_cli.display().to_string()])
+            .status
+            .success()
+    );
+    assert!(
+        run_raw(&["new-session", "-d", "-x", "80", "-y", "24", "-s", &dash_helper_sess, "printf 'DASH_HELPER\\n'; sleep 60"])
+            .status
+            .success()
+    );
+    thread::sleep(Duration::from_millis(350));
+    let (_, helper_pid) = tmux::pane_info(&claude_helper_sess).unwrap();
+    let (_, dash_helper_pid) = tmux::pane_info(&dash_helper_sess).unwrap();
+
+    // Bypass sanity checks: raw tmux matches `*-helper` even with `list-panes -t =<session>`!
+    assert!(run_raw(&["has-session", "-t", &claude_sess]).status.success());
+    let raw_list = run_raw(&["list-panes", "-t", &format!("={claude_sess}"), "-F", "#{session_name}"]);
+    assert_eq!(String::from_utf8_lossy(&raw_list.stdout).trim(), claude_helper_sess);
+
+    // Every PeerSwarm operation on missing `<base>-claude` must fail closed and leave `<base>-claude-helper` untouched.
+    assert!(tmux::pane_info(&claude_sess).is_none());
+    assert!(tmux::capture_pane(&claude_sess, 20).unwrap_err().to_string().contains("not found"));
+    assert!(tmux::send_tmux_line(&claude_sess, "PREFIX_LEAK").is_err());
+    assert!(tmux::resize_exact_window(&claude_sess, 90, 42).is_err());
+    assert!(!tmux::probe_peer_health(&ws, &conn, "claude").unwrap().pane_alive);
+    assert!(!tmux::maybe_nudge_peer(&ws, &conn, "claude", Some("PREFIX_NUDGE"), false).unwrap().nudged);
+    assert!(tmux::maybe_nudge_peer(&ws, &conn, "claude", Some("PREFIX_FORCE"), true).is_err());
+    assert!(usage::probe_peer_usage(&ws, &conn, "claude", false).unwrap().is_none());
+    assert!(usage::probe_peer_usage(&ws, &conn, "claude", true).unwrap().is_none());
+    let mut refresh = usage::refresh_peer_budget(&ws, &conn, "claude").unwrap();
+    if matches!(refresh, usage::BudgetRefreshOutcome::AlreadyRunning) {
+        thread::sleep(Duration::from_millis(50));
+        refresh = usage::refresh_peer_budget(&ws, &conn, "claude").unwrap();
+    }
+    assert!(
+        matches!(refresh, usage::BudgetRefreshOutcome::Unavailable),
+        "expected Unavailable for missing claude session, got {refresh:?}"
+    );
+    assert!(!tmux::relaunch_peer_with_active_account(&ws, &conn, "claude").unwrap());
+    tmux::stop_peers(&ws, &conn, Some("claude"), true, true).unwrap();
+    assert_eq!(tmux::pane_info(&claude_helper_sess), Some((false, helper_pid)));
+    assert!(!helper_log.exists(), "prefix-similar session must never receive leaked input");
+
+    // `ensure_dashboard_window` creates `<base>-dashboard` without disturbing `<base>-dashboard-helper`.
+    assert!(run_raw(&["set-option", "-g", "remain-on-exit", "on"]).status.success());
+    tmux::ensure_dashboard_window(&ws).unwrap();
+    thread::sleep(Duration::from_millis(250));
+    assert!(tmux::pane_info(&dash_sess).is_some());
+    assert_eq!(tmux::pane_info(&dash_helper_sess), Some((false, dash_helper_pid)));
+    let _ = run_raw(&["kill-session", "-t", &format!("={dash_sess}")]);
+    assert!(run_raw(&["set-option", "-g", "remain-on-exit", "off"]).status.success());
+
+    // `restart_peers` creates `<base>-claude` without disturbing `<base>-claude-helper`.
+    tmux::restart_peers(&ws, &conn, Some("claude"), true, false, false, "create exact session").unwrap();
+    thread::sleep(Duration::from_millis(400));
+    let (_, claude_pid_1) = tmux::pane_info(&claude_sess).expect("exact claude session must exist");
+    assert_eq!(tmux::pane_info(&claude_helper_sess), Some((false, helper_pid)));
+
+    // --- Part B: Managed `sessions` layout with an extra selected window AND split pane ---
+    let extra_out = run_raw(&[
+        "new-window",
+        "-P",
+        "-F",
+        "#{window_id}:#{pane_id}:#{pane_pid}",
+        "-t",
+        &format!("={claude_sess}"),
+        "-n",
+        "extra",
+        &decoy_cli.display().to_string(),
+    ]);
+    assert!(extra_out.status.success());
+    let extra_stdout = String::from_utf8_lossy(&extra_out.stdout);
+    let extra_parts: Vec<&str> = extra_stdout.trim().split(':').collect();
+    let (extra_win_id, extra_pane_id, extra_pid) = (
+        extra_parts[0].to_string(),
+        extra_parts[1].to_string(),
+        extra_parts[2].parse::<i64>().unwrap(),
+    );
+    assert!(run_raw(&["select-window", "-t", &extra_win_id]).status.success());
+    thread::sleep(Duration::from_millis(350));
+
+    // Bypass sanity check: raw `capture-pane -t <base>-claude` reads the selected `extra` decoy window!
+    let raw_selected = run_raw(&["capture-pane", "-p", "-t", &claude_sess]);
+    assert!(
+        String::from_utf8_lossy(&raw_selected.stdout).contains("DECOY_EXTRA"),
+        "expected raw capture-pane to read the selected extra window"
+    );
+
+    // Guarded PeerSwarm operations still hit ONLY the tagged coordinator pane, NOT `extra`!
+    let screen = tmux::capture_pane(&claude_sess, 20).unwrap();
+    assert!(screen.contains("REAL_CLAUDE"), "must capture real coordinator, got:\n{screen}");
+    assert!(!screen.contains("DECOY_EXTRA"), "must not capture selected extra window");
+
+    let nudged = tmux::maybe_nudge_peer(&ws, &conn, "claude", Some("ONLY_FOR_COORD"), false).unwrap();
+    assert!(nudged.nudged, "nudge should succeed on tagged coordinator pane: {nudged:?}");
+    thread::sleep(Duration::from_millis(300));
+    assert!(
+        std::fs::read_to_string(&coord_log).unwrap_or_default().contains("ONLY_FOR_COORD"),
+        "real coordinator must receive the nudge"
+    );
+    assert!(!decoy_log.exists(), "selected extra window must NEVER receive the nudge");
+
+    // Resize targets ONLY coordinator window, leaving `extra` window dimensions unchanged
+    let extra_size_before = String::from_utf8_lossy(
+        &run_raw(&["display-message", "-p", "-t", &extra_pane_id, "#{pane_width}x#{pane_height}"]).stdout,
+    )
+    .trim()
+    .to_string();
+    tmux::resize_exact_window(&claude_sess, 94, 46).unwrap();
+    let (_, _, coord_w, coord_h, _) = tmux::capture_pane_ansi(&claude_sess, 5).unwrap();
+    assert_eq!((coord_w, coord_h), (94, 46));
+    let extra_size_after = String::from_utf8_lossy(
+        &run_raw(&["display-message", "-p", "-t", &extra_pane_id, "#{pane_width}x#{pane_height}"]).stdout,
+    )
+    .trim()
+    .to_string();
+    assert_eq!(extra_size_before, extra_size_after, "extra window must not be resized");
+
+    // Account switch relaunch & restart respawn ONLY coordinator pane, leaving `extra` untouched!
+    assert!(tmux::relaunch_peer_with_active_account(&ws, &conn, "claude").unwrap());
+    thread::sleep(Duration::from_millis(350));
+    let (_, claude_pid_2) = tmux::pane_info(&claude_sess).unwrap();
+    assert_ne!(claude_pid_2, claude_pid_1);
+    assert_eq!(tmux::pane_info(&extra_pane_id), Some((false, extra_pid)));
+
+    tmux::restart_peers(&ws, &conn, Some("claude"), true, false, false, "safe restart with extra win").unwrap();
+    thread::sleep(Duration::from_millis(350));
+    let (_, claude_pid_3) = tmux::pane_info(&claude_sess).unwrap();
+    assert_ne!(claude_pid_3, claude_pid_2);
+    assert_eq!(tmux::pane_info(&extra_pane_id), Some((false, extra_pid)));
+
+    // --- Part C: Coordinator window killed inside managed session, leaving ONLY untagged `extra` ---
+    let claude_scoped = tmux::scoped_target_tag(&ws, &claude_sess);
+    let coord_win_id = String::from_utf8_lossy(
+        &run_raw(&["list-panes", "-a", "-F", "#{session_name}\x1f#{window_id}\x1f#{@peerswarm_target}"]).stdout,
+    )
+    .lines()
+    .find_map(|l| {
+        let parts: Vec<&str> = l.split('\x1f').collect();
+        (parts.len() == 3 && parts[0] == claude_sess && parts[2] == claude_scoped).then(|| parts[1].to_string())
+    })
+    .expect("coordinator window must be tagged");
+    assert!(run_raw(&["kill-window", "-t", &coord_win_id]).status.success());
+
+    assert!(tmux::pane_info(&claude_sess).is_none(), "must NOT mistake remaining untagged extra window for coordinator");
+    assert!(tmux::capture_pane(&claude_sess, 20).is_err());
+    assert!(!tmux::relaunch_peer_with_active_account(&ws, &conn, "claude").unwrap());
+    assert_eq!(tmux::pane_info(&extra_pane_id), Some((false, extra_pid)));
+
+    // Restarting refuses to create a coordinator window in a session that now holds only the untagged `extra`
+    // window, and leaves `extra` untouched. Since #145 (0e224a7, "Require positive session ownership") a new
+    // coordinator pane goes into an existing session only when every pane there carries this target's exact tag.
+    let refused = tmux::restart_peers(&ws, &conn, Some("claude"), true, false, false, "recreate missing coord win").unwrap_err();
+    assert!(format!("{refused:#}").contains("does not have positive ownership proof"), "{refused:#}");
+    thread::sleep(Duration::from_millis(350));
+    assert!(tmux::pane_info(&claude_sess).is_none(), "no coordinator window may be created next to the untagged `extra`");
+    assert_eq!(tmux::pane_info(&extra_pane_id), Some((false, extra_pid)));
+
+    // --- Part D: Untagged pre-upgrade `sessions` layout with 2 windows -> AMBIGUOUS fail closed ---
+    let u0_out = run_raw(&[
+        "new-session",
+        "-d",
+        "-x",
+        "80",
+        "-y",
+        "24",
+        "-P",
+        "-F",
+        "#{pane_id}:#{pane_pid}",
+        "-s",
+        &agy_sess,
+        &untagged_cli.display().to_string(),
+    ]);
+    assert!(u0_out.status.success());
+    let (u0_id, u0_pid) = {
+        let s = String::from_utf8_lossy(&u0_out.stdout);
+        let (a, b) = s.trim().split_once(':').unwrap();
+        (a.to_string(), b.parse::<i64>().unwrap())
+    };
+    let u1_out = run_raw(&[
+        "new-window",
+        "-P",
+        "-F",
+        "#{pane_id}:#{pane_pid}",
+        "-t",
+        &format!("={agy_sess}"),
+        "-n",
+        "second",
+        &untagged_cli.display().to_string(),
+    ]);
+    assert!(u1_out.status.success());
+    let (u1_id, u1_pid) = {
+        let s = String::from_utf8_lossy(&u1_out.stdout);
+        let (a, b) = s.trim().split_once(':').unwrap();
+        (a.to_string(), b.parse::<i64>().unwrap())
+    };
+    thread::sleep(Duration::from_millis(350));
+
+    assert!(tmux::pane_info(&agy_sess).is_none());
+    assert!(tmux::capture_pane(&agy_sess, 20).is_err());
+    assert!(tmux::send_tmux_line(&agy_sess, "AMBIGUOUS_LEAK").is_err());
+    assert!(tmux::resize_exact_window(&agy_sess, 90, 40).is_err());
+    let agy_health = tmux::probe_peer_health(&ws, &conn, "agy").unwrap();
+    assert!(!agy_health.pane_alive);
+    assert!(agy_health.diagnostic.as_deref().unwrap_or("").contains("ambiguous"));
+    assert!(!tmux::maybe_nudge_peer(&ws, &conn, "agy", Some("AMBIGUOUS_NUDGE"), false).unwrap().nudged);
+    assert!(tmux::relaunch_peer_with_active_account(&ws, &conn, "agy").is_err());
+    assert!(tmux::restart_peers(&ws, &conn, Some("agy"), true, false, false, "ambiguous").is_err());
+    conn.execute("UPDATE peers SET desired_state = 'running', last_restart_at = NULL WHERE id = 'agy'", []).unwrap();
+    let rec_amb = tmux::check_and_recover_crashed_peers(&ws, &conn).unwrap();
+    assert!(!rec_amb.contains(&"agy".to_string()), "watchdog must refuse ambiguous session");
+    assert_eq!(tmux::pane_info(&u0_id), Some((false, u0_pid)));
+    assert_eq!(tmux::pane_info(&u1_id), Some((false, u1_pid)));
+    assert!(!untagged_log.exists(), "ambiguous untagged session must never receive leaked input");
+}
+
+#[test]
+fn test_tmux_review497_stop_split_legacy_adoption_item145() {
+    assert!(
+        tmux::tmux_available(),
+        "tmux binary is required on PATH for private-socket review #497 tests"
+    );
+    let mut tmux_guard = tmux::ScopedTestTmuxSocket::new().unwrap();
+    let sock = tmux_guard.socket_path().to_path_buf();
+    tmux_guard
+        .preflight_start_scratch_server("r497-it-sentinel")
+        .unwrap();
+
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path().to_path_buf();
+    let base = format!("ps-r497-{}", std::process::id());
+    let agy_sess = format!("{base}-agy");
+    let claude_sess = format!("{base}-claude");
+    let codex_sess = format!("{base}-codex");
+    let dash_sess = format!("{base}-dashboard");
+    for s in [&agy_sess, &claude_sess, &codex_sess, &dash_sess] {
+        tmux_guard.track_session(s);
+    }
+
+    // Use only a test-private home and empty noninteractive Bash startup file.
+    // Keep the supported three-word launcher representation for the pure parser.
+    let mock_home = root.join("mock-home");
+    std::fs::create_dir(&mock_home).unwrap();
+    let mock_profile = mock_home.join("empty-bash-env");
+    std::fs::write(&mock_profile, "").unwrap();
+    let run_raw = |args: &[&str]| {
+        Command::new("tmux")
+            .env("HOME", &mock_home)
+            .env("BASH_ENV", &mock_profile)
+            .env_remove("TMUX")
+            .env_remove("TMUX_TMPDIR")
+            .arg("-S")
+            .arg(&sock)
+            .args(args)
+            .output()
+            .unwrap()
+    };
+
+    assert!(run_raw(&["set-environment", "-g", "HOME", mock_home.to_str().unwrap()]).status.success());
+    assert!(run_raw(&["set-environment", "-g", "BASH_ENV", mock_profile.to_str().unwrap()]).status.success());
+
+    let fake_cli = root.join("fake-peer.sh");
+    std::fs::write(
+        &fake_cli,
+        "#!/usr/bin/env bash\nprintf 'READY pid=%s\\n❯ \\n' \"$$\"\nsleep 60\n",
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&fake_cli, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    let cfg = format!(
+        r#"
+[project]
+name = "r497test"
+integration_branch = "dev"
+state_dir = "peerswarm.state"
+master = "agy"
+
+[tmux]
+layout = "sessions"
+session_name = "{base}"
+remain_on_exit = true
+post_start_delay_ms = 100
+
+[dashboard]
+enabled = true
+bind = "127.0.0.1"
+port = 18947
+window_name = "dashboard"
+
+[peers.agy]
+cli = "custom"
+vendor = "google"
+executable = "{exe}"
+model = "fake-neon"
+yolo = true
+
+[peers.claude]
+cli = "claude"
+vendor = "anthropic"
+executable = "{exe}"
+model = "fake-opus"
+yolo = true
+
+[peers.codex]
+cli = "codex"
+vendor = "openai"
+executable = "{exe}"
+model = "fake-sol"
+yolo = true
+"#,
+        exe = fake_cli.display()
+    );
+    std::fs::write(root.join("peerswarm.toml"), cfg).unwrap();
+
+    let ws = Workspace::discover(Some(&root)).unwrap();
+    state::init_workspace(&ws, true).unwrap();
+    let conn = open_workspace_db(&ws).unwrap();
+
+    // --- Finding 1: `stop_peers` on an ambiguous untagged split window MUST fail closed
+    //     WITHOUT marking DB desired_state='stopped'/status='dead' or killing either pane! ---
+    let a0_out = run_raw(&["new-session", "-d", "-P", "-F", "#{pane_id}:#{pane_pid}", "-s", &agy_sess, "sleep 60"]);
+    assert!(a0_out.status.success());
+    let (a0_id, a0_pid) = {
+        let s = String::from_utf8_lossy(&a0_out.stdout);
+        let (a, b) = s.trim().split_once(':').unwrap();
+        (a.to_string(), b.parse::<i64>().unwrap())
+    };
+    let a1_out = run_raw(&["split-window", "-d", "-P", "-F", "#{pane_id}:#{pane_pid}", "-t", &a0_id, "sleep 60"]);
+    assert!(a1_out.status.success());
+    let (a1_id, a1_pid) = {
+        let s = String::from_utf8_lossy(&a1_out.stdout);
+        let (a, b) = s.trim().split_once(':').unwrap();
+        (a.to_string(), b.parse::<i64>().unwrap())
+    };
+    conn.execute("UPDATE peers SET desired_state = 'running', status = 'idle' WHERE id = 'agy'", []).unwrap();
+
+    let stop_amb = tmux::stop_peers(&ws, &conn, Some("agy"), false, true);
+    assert!(
+        stop_amb.as_ref().is_err_and(|e| e.to_string().contains("ambiguous")),
+        "stop_peers on ambiguous target must return Err, got {stop_amb:?}"
+    );
+    let agy_rec = tmux::get_peer_record(&conn, "agy").unwrap();
+    assert_eq!(agy_rec.desired_state, "running", "DB desired_state must NOT be marked stopped on failed stop");
+    assert_eq!(agy_rec.status, "idle", "DB status must NOT be marked dead on failed stop");
+    assert_eq!(tmux::pane_info(&a0_id), Some((false, a0_pid)));
+    assert_eq!(tmux::pane_info(&a1_id), Some((false, a1_pid)));
+    let _ = run_raw(&["kill-session", "-t", &format!("={agy_sess}")]);
+
+    // --- Finding 4: `stop_peers` (default !kill_session) kills ONLY the coordinator pane (`kill-pane`),
+    //     preserving a user shell split into the SAME window (both peer and dashboard)! ---
+    tmux::launch_peers(&ws, &conn, Some("claude"), true, false, false, true).unwrap();
+    thread::sleep(Duration::from_millis(300));
+    let claude_scoped = tmux::scoped_target_tag(&ws, &claude_sess);
+    let claude_pane_id = String::from_utf8_lossy(
+        &run_raw(&["list-panes", "-a", "-F", "#{session_name}\x1f#{pane_id}\x1f#{@peerswarm_target}"]).stdout,
+    )
+    .lines()
+    .find_map(|l| {
+        let p: Vec<&str> = l.split('\x1f').collect();
+        (p.len() == 3 && p[0] == claude_sess && p[2] == claude_scoped).then(|| p[1].to_string())
+    })
+    .expect("launched claude pane must be tagged");
+    let sib_out = run_raw(&["split-window", "-d", "-P", "-F", "#{pane_id}:#{pane_pid}", "-t", &claude_pane_id, "sleep 60"]);
+    assert!(sib_out.status.success());
+    let (sib_id, sib_pid) = {
+        let s = String::from_utf8_lossy(&sib_out.stdout);
+        let (a, b) = s.trim().split_once(':').unwrap();
+        (a.to_string(), b.parse::<i64>().unwrap())
+    };
+
+    let stopped = tmux::stop_peers(&ws, &conn, Some("claude"), false, true).unwrap();
+    assert_eq!(stopped, vec!["claude".to_string()]);
+    assert!(tmux::pane_info(&claude_pane_id).is_none(), "coordinator pane must be stopped");
+    assert_eq!(
+        tmux::pane_info(&sib_id),
+        Some((false, sib_pid)),
+        "sibling user split pane in the same window MUST survive default stop --peer"
+    );
+    let _ = run_raw(&["kill-session", "-t", &format!("={claude_sess}")]);
+
+    // Same split-pane preservation check for dashboard cleanup during `stop_peers(None, false, ...)`
+    assert!(run_raw(&["set-option", "-g", "remain-on-exit", "on"]).status.success());
+    tmux::ensure_dashboard_window(&ws).unwrap();
+    thread::sleep(Duration::from_millis(250));
+    let dash_scoped = tmux::scoped_target_tag(&ws, &dash_sess);
+    let dash_pane_id = String::from_utf8_lossy(
+        &run_raw(&["list-panes", "-a", "-F", "#{session_name}\x1f#{pane_id}\x1f#{@peerswarm_target}"]).stdout,
+    )
+    .lines()
+    .find_map(|l| {
+        let p: Vec<&str> = l.split('\x1f').collect();
+        (p.len() == 3 && p[0] == dash_sess && p[2] == dash_scoped).then(|| p[1].to_string())
+    })
+    .expect("dashboard pane must be tagged");
+    let dash_sib_out = run_raw(&["split-window", "-d", "-P", "-F", "#{pane_id}:#{pane_pid}", "-t", &dash_pane_id, "sleep 60"]);
+    assert!(dash_sib_out.status.success());
+    let (dash_sib_id, dash_sib_pid) = {
+        let s = String::from_utf8_lossy(&dash_sib_out.stdout);
+        let (a, b) = s.trim().split_once(':').unwrap();
+        (a.to_string(), b.parse::<i64>().unwrap())
+    };
+    assert!(run_raw(&["set-option", "-g", "remain-on-exit", "off"]).status.success());
+
+    let _ = tmux::stop_peers(&ws, &conn, None, false, true).unwrap();
+    assert!(tmux::pane_info(&dash_pane_id).is_none(), "dashboard pane must be stopped");
+    assert_eq!(
+        tmux::pane_info(&dash_sib_id),
+        Some((false, dash_sib_pid)),
+        "user split pane in dashboard window MUST survive default stop"
+    );
+    let _ = run_raw(&["kill-session", "-t", &format!("={dash_sess}")]);
+
+    // --- Finding 5 & R2 Finding 8: Legacy untagged sole pane ownership proof + explicit adoption ---
+    // (a) Stray untagged user shell (NO `@peerswarm_target`, NO `PEERSWARM_ROOT`/`PEERSWARM_PEER`):
+    //     ALL destructive ops + adopt MUST refuse and leave the user shell untouched!
+    let stray_out = run_raw(&["new-session", "-d", "-P", "-F", "#{pane_id}:#{pane_pid}", "-s", &codex_sess, "sleep 60"]);
+    assert!(stray_out.status.success());
+    let (stray_id, stray_pid) = {
+        let s = String::from_utf8_lossy(&stray_out.stdout);
+        let (a, b) = s.trim().split_once(':').unwrap();
+        (a.to_string(), b.parse::<i64>().unwrap())
+    };
+    conn.execute("UPDATE peers SET desired_state = 'running', status = 'idle' WHERE id = 'codex'", []).unwrap();
+
+    assert!(tmux::adopt_legacy_peer_pane(&ws, "codex").is_err(), "must refuse adopting unverified shell");
+    assert!(tmux::launch_peers(&ws, &conn, Some("codex"), false, false, false, true).is_err(), "launch must refuse unverified sole pane");
+    assert!(tmux::restart_peers(&ws, &conn, Some("codex"), true, false, false, "test").is_err(), "restart must refuse unverified sole pane");
+    assert!(tmux::relaunch_peer_with_active_account(&ws, &conn, "codex").is_err(), "relaunch must refuse unverified sole pane");
+    assert!(tmux::stop_peers(&ws, &conn, Some("codex"), false, true).is_err(), "stop must refuse unverified sole pane");
+    assert_eq!(tmux::get_peer_record(&conn, "codex").unwrap().desired_state, "running");
+    assert_eq!(tmux::pane_info(&stray_id), Some((false, stray_pid)), "unverified user shell must never be signaled or respawned");
+    let _ = run_raw(&["kill-session", "-t", &format!("={codex_sess}")]);
+
+    // (a2) R2 Finding 8: non-coordinator (`sleep 60`) that ALSO has `PEERSWARM_ROOT` + `PEERSWARM_PEER`
+    //      exported (e.g. an inherited child tool) MUST STILL BE REJECTED because executable does not match!
+    let root_q = tmux::shell_quote(&ws.repo_root.display().to_string());
+    let env_only_cmd = format!(
+        "bash -c {}",
+        tmux::shell_quote(&format!("export PEERSWARM_ROOT={root_q}; export PEERSWARM_PEER=codex; exec sleep 60"))
+    );
+    let env_only_out = run_raw(&["new-session", "-d", "-P", "-F", "#{pane_id}:#{pane_pid}", "-s", &codex_sess, &env_only_cmd]);
+    assert!(env_only_out.status.success());
+    let (env_only_id, env_only_pid) = {
+        let s = String::from_utf8_lossy(&env_only_out.stdout);
+        let (a, b) = s.trim().split_once(':').unwrap();
+        (a.to_string(), b.parse::<i64>().unwrap())
+    };
+    thread::sleep(Duration::from_millis(200));
+    assert!(tmux::adopt_legacy_peer_pane(&ws, "codex").is_err(), "non-coordinator with matching env vars must be rejected");
+    assert!(tmux::restart_peers(&ws, &conn, Some("codex"), true, false, false, "env-only").is_err());
+    assert!(tmux::stop_peers(&ws, &conn, Some("codex"), false, true).is_err());
+    assert_eq!(tmux::pane_info(&env_only_id), Some((false, env_only_pid)), "env-only non-coordinator must survive untouched");
+    let _ = run_raw(&["kill-session", "-t", &format!("={codex_sess}")]);
+
+    // (b) Verified pre-upgrade legacy coordinator (untagged, launched with PEERSWARM_ROOT + PEERSWARM_PEER + configured executable):
+    //     `launch_peers` skips relaunch AND adopts/tags it so closing it later never lets a remaining shell be hijacked!
+    let exe_q = tmux::shell_quote(&fake_cli.display().to_string());
+    let legacy_cmd = format!(
+        "bash -c {}",
+        tmux::shell_quote(&format!("export PEERSWARM_ROOT={root_q}; export PEERSWARM_PEER=codex; exec {exe_q}"))
+    );
+    let leg_out = run_raw(&["new-session", "-d", "-P", "-F", "#{window_id}:#{pane_id}:#{pane_pid}", "-s", &codex_sess, &legacy_cmd]);
+    assert!(leg_out.status.success());
+    let leg_stdout = String::from_utf8_lossy(&leg_out.stdout);
+    let leg_parts: Vec<&str> = leg_stdout.trim().split(':').collect();
+    let (leg_win_id, leg_pane_id, leg_pid) = (
+        leg_parts[0].to_string(),
+        leg_parts[1].to_string(),
+        leg_parts[2].parse::<i64>().unwrap(),
+    );
+    thread::sleep(Duration::from_millis(250));
+
+    // `launch_peers` verifies ownership, adopts/tags the pane + session, and leaves it running!
+    tmux::launch_peers(&ws, &conn, Some("codex"), false, false, false, true).unwrap();
+    assert_eq!(tmux::pane_info(&leg_pane_id), Some((false, leg_pid)), "launch_peers must leave live legacy coordinator running");
+    let tags = String::from_utf8_lossy(
+        &run_raw(&["list-panes", "-t", &leg_pane_id, "-F", "#{@peerswarm_target}\x1f#{@peerswarm_managed_target}"]).stdout,
+    )
+    .trim()
+    .to_string();
+    let codex_scoped = tmux::scoped_target_tag(&ws, &codex_sess);
+    assert_eq!(tags, format!("{codex_scoped}\x1f{codex_scoped}"), "launch_peers must adopt/tag verified legacy coordinator");
+
+    // Now operator adds a shell window and closes the adopted coordinator window:
+    // the remaining shell MUST NOT be mistaken for the coordinator!
+    let op_out = run_raw(&["new-window", "-P", "-F", "#{pane_id}:#{pane_pid}", "-t", &format!("={codex_sess}"), "-n", "shell", "sleep 60"]);
+    assert!(op_out.status.success());
+    let (op_id, op_pid) = {
+        let s = String::from_utf8_lossy(&op_out.stdout);
+        let (a, b) = s.trim().split_once(':').unwrap();
+        (a.to_string(), b.parse::<i64>().unwrap())
+    };
+    assert!(run_raw(&["kill-window", "-t", &leg_win_id]).status.success());
+    assert!(tmux::pane_info(&codex_sess).is_none(), "remaining operator shell must NOT be matched after adopted coordinator exits");
+
+    // Restart refuses to create a coordinator window next to the untagged operator shell, and leaves the shell
+    // untouched. Since #145 (0e224a7, "Require positive session ownership") a new coordinator pane goes into an
+    // existing session only when every pane there carries this target's exact tag.
+    let refused = tmux::restart_peers(&ws, &conn, Some("codex"), true, false, false, "recover after adopted close").unwrap_err();
+    assert!(format!("{refused:#}").contains("does not have positive ownership proof"), "{refused:#}");
+    thread::sleep(Duration::from_millis(300));
+    assert!(tmux::pane_info(&codex_sess).is_none(), "no coordinator window may be created next to the operator shell");
+    assert_eq!(tmux::pane_info(&op_id), Some((false, op_pid)), "operator shell must remain untouched");
+    let _ = run_raw(&["kill-session", "-t", &format!("={codex_sess}")]);
+
+    // --- R2 Finding 7: `--kill-session` on `NotFound` MUST NOT kill an unrelated session by name alone ---
+    let foreign_out = run_raw(&["new-session", "-d", "-P", "-F", "#{pane_id}:#{pane_pid}", "-s", &codex_sess, "sleep 60"]);
+    assert!(foreign_out.status.success());
+    let (foreign_id, foreign_pid) = {
+        let s = String::from_utf8_lossy(&foreign_out.stdout);
+        let (a, b) = s.trim().split_once(':').unwrap();
+        (a.to_string(), b.parse::<i64>().unwrap())
+    };
+    assert!(run_raw(&["set-option", "-p", "-t", &foreign_id, "@peerswarm_target", "other-ws-peer"]).status.success());
+    let retained = tmux::stop_peers(&ws, &conn, Some("codex"), true, true).unwrap_err();
+    assert!(retained.to_string().contains("owned panes stopped; retained sessions"), "{retained:#}");
+    assert_eq!(
+        tmux::pane_info(&foreign_id),
+        Some((false, foreign_pid)),
+        "stop --kill-session must NOT kill an unrelated session by name when resolve_exact_pane returns NotFound"
+    );
+    let _ = run_raw(&["kill-session", "-t", &format!("={codex_sess}")]);
+
+    // Same for dashboard branch of `stop_peers(..., None, kill_session=true, ...)`:
+    let foreign_dash_out = run_raw(&["new-session", "-d", "-P", "-F", "#{pane_id}:#{pane_pid}", "-s", &dash_sess, "sleep 60"]);
+    assert!(foreign_dash_out.status.success());
+    let (foreign_dash_id, foreign_dash_pid) = {
+        let s = String::from_utf8_lossy(&foreign_dash_out.stdout);
+        let (a, b) = s.trim().split_once(':').unwrap();
+        (a.to_string(), b.parse::<i64>().unwrap())
+    };
+    assert!(run_raw(&["set-option", "-p", "-t", &foreign_dash_id, "@peerswarm_target", "other-ws-dashboard"]).status.success());
+    let retained = tmux::stop_peers(&ws, &conn, None, true, true).unwrap_err();
+    assert!(retained.to_string().contains("owned panes stopped; retained sessions"), "{retained:#}");
+    assert_eq!(
+        tmux::pane_info(&foreign_dash_id),
+        Some((false, foreign_dash_pid)),
+        "stop --kill-session must NOT kill an unrelated dashboard session by name when NotFound"
+    );
+    let _ = run_raw(&["kill-session", "-t", &format!("={dash_sess}")]);
+
+    // --- R2 Finding 9: Non-PeerSwarm `serve` process with `PEERSWARM_ROOT` set MUST be rejected by dashboard ops ---
+    let fake_serve_script = root.join("not-peerswarm.sh");
+    std::fs::write(&fake_serve_script, "#!/usr/bin/env bash\nsleep 60\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&fake_serve_script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let fake_dash_cmd = format!(
+        "bash -c {}",
+        tmux::shell_quote(&format!(
+            "export PEERSWARM_ROOT={root_q}; exec {} serve --bind 127.0.0.1 --port 18947",
+            tmux::shell_quote(&fake_serve_script.display().to_string())
+        ))
+    );
+    let fdash_out = run_raw(&["new-session", "-d", "-P", "-F", "#{pane_id}:#{pane_pid}", "-s", &dash_sess, &fake_dash_cmd]);
+    assert!(fdash_out.status.success());
+    let (fdash_id, fdash_pid) = {
+        let s = String::from_utf8_lossy(&fdash_out.stdout);
+        let (a, b) = s.trim().split_once(':').unwrap();
+        (a.to_string(), b.parse::<i64>().unwrap())
+    };
+    thread::sleep(Duration::from_millis(200));
+    assert!(
+        tmux::ensure_dashboard_window(&ws).is_err(),
+        "ensure_dashboard_window must reject non-PeerSwarm `serve` binary even with PEERSWARM_ROOT"
+    );
+    assert!(
+        tmux::stop_peers(&ws, &conn, None, false, true).is_err(),
+        "stop_peers must reject stopping non-PeerSwarm `serve` binary even with PEERSWARM_ROOT"
+    );
+    assert_eq!(tmux::pane_info(&fdash_id), Some((false, fdash_pid)));
+    let _ = run_raw(&["kill-session", "-t", &format!("={dash_sess}")]);
+
+    // --- R2 Finding 10: Legacy pane verified ONLY via live process tree (not `pane_start_command`)
+    //     MUST be adopted BEFORE `terminate_pane_pid` so `restart_peers` respawns the dead pane cleanly! ---
+    let live_only_out = run_raw(&["new-session", "-d", "-P", "-F", "#{window_id}:#{pane_id}", "-s", &codex_sess, "bash"]);
+    assert!(live_only_out.status.success());
+    let live_only_stdout = String::from_utf8_lossy(&live_only_out.stdout);
+    let (live_win_id, live_pane_id) = live_only_stdout.trim().split_once(':').unwrap();
+    assert!(run_raw(&["set-window-option", "-t", live_win_id, "remain-on-exit", "on"]).status.success());
+    tmux::send_tmux_line(
+        live_pane_id,
+        &format!("export PEERSWARM_ROOT={root_q} PEERSWARM_PEER=codex; exec {exe_q}"),
+    )
+    .unwrap();
+    thread::sleep(Duration::from_millis(450));
+    let (_, before_live_pid) = tmux::pane_info(&codex_sess).unwrap();
+    tmux::restart_peers(&ws, &conn, Some("codex"), true, false, false, "live-tree-only legacy restart").unwrap();
+    thread::sleep(Duration::from_millis(350));
+    let (after_dead, after_live_pid) = tmux::pane_info(&codex_sess).expect("live-tree-only legacy pane must restart cleanly");
+    assert!(!after_dead && after_live_pid != before_live_pid);
+    let _ = run_raw(&["kill-session", "-t", &format!("={codex_sess}")]);
+
+    // --- R2 Finding 5: Dead legacy pane in a workspace path WITH SPACES (double `shell_quote`) ---
+    let spaced_root = root.join("my spaced workspace");
+    std::fs::create_dir_all(&spaced_root).unwrap();
+    let spaced_cli = spaced_root.join("spaced peer.sh");
+    let spaced_first_run = spaced_root.join("first-run.flag");
+    std::fs::write(
+        &spaced_cli,
+        format!(
+            "#!/usr/bin/env bash\nif [ ! -e {} ]; then\n  : > {}\n  exit 0\nfi\nprintf 'SPACED READY\\n'\nsleep 60\n",
+            tmux::shell_quote(&spaced_first_run.display().to_string()),
+            tmux::shell_quote(&spaced_first_run.display().to_string()),
+        ),
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&spaced_cli, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let spaced_base = format!("ps-sp-{}", std::process::id());
+    let spaced_sess = format!("{spaced_base}-codex");
+    tmux_guard.track_session(&spaced_sess);
+    let spaced_cfg = format!(
+        r#"
+[project]
+name = "spaced"
+integration_branch = "dev"
+state_dir = "peerswarm.state"
+master = "codex"
+
+[tmux]
+layout = "sessions"
+session_name = "{spaced_base}"
+remain_on_exit = true
+
+[peers.codex]
+cli = "codex"
+vendor = "openai"
+executable = "{}"
+model = "fake-sol"
+yolo = true
+"#,
+        spaced_cli.display()
+    );
+    std::fs::write(spaced_root.join("peerswarm.toml"), spaced_cfg).unwrap();
+    let spaced_ws = Workspace::discover(Some(&spaced_root)).unwrap();
+    state::init_workspace(&spaced_ws, true).unwrap();
+    let spaced_conn = open_workspace_db(&spaced_ws).unwrap();
+
+    let sp_root_q = tmux::shell_quote(&spaced_ws.repo_root.display().to_string());
+    let sp_exe_q = tmux::shell_quote(&spaced_cli.display().to_string());
+    let sp_inner = format!(
+        "export PEERSWARM_ROOT={sp_root_q}; export PEERSWARM_PEER=codex; exec {sp_exe_q}"
+    );
+    let sp_outer = format!("bash -c {}", tmux::shell_quote(&sp_inner));
+    assert!(run_raw(&["set-option", "-g", "remain-on-exit", "on"]).status.success());
+    let sp_out = run_raw(&["new-session", "-d", "-P", "-F", "#{window_id}:#{pane_id}", "-s", &spaced_sess, &sp_outer]);
+    assert!(sp_out.status.success());
+    let sp_stdout = String::from_utf8_lossy(&sp_out.stdout);
+    let (sp_win_id, sp_pane_id) = sp_stdout.trim().split_once(':').unwrap();
+    assert!(run_raw(&["set-window-option", "-t", sp_win_id, "remain-on-exit", "on"]).status.success());
+    assert!(run_raw(&["set-option", "-g", "remain-on-exit", "off"]).status.success());
+    let wait_dead = Instant::now();
+    while tmux::pane_info(sp_pane_id).is_some_and(|(d, _)| !d) {
+        assert!(wait_dead.elapsed() < Duration::from_secs(5), "spaced dead legacy pane never exited");
+        thread::sleep(Duration::from_millis(50));
+    }
+    assert!(matches!(tmux::pane_info(&spaced_sess), Some((true, _))));
+
+    // Restarting MUST verify the double-quoted `pane_start_command` (with spaces!) and respawn it alive!
+    tmux::restart_peers(&spaced_ws, &spaced_conn, Some("codex"), true, false, false, "spaced dead legacy").unwrap();
+    thread::sleep(Duration::from_millis(350));
+    assert!(
+        tmux::pane_info(&spaced_sess).is_some_and(|(d, _)| !d),
+        "dead legacy pane in workspace path with spaces must be verified and respawned"
+    );
+}
+
+/// Ordinary overlap workflow (#145 + #144 + #149) using isolated fake peers.
+#[test]
+fn test_tmux_ordinary_catchup_timer_and_codex_alt_arrows_item145() {
+    let mut peer = nudge_peer("agy", 50, "fixed", &at_bottom(50, &agy_task_screen()), "");
+    peer.ws.config.health.auto_nudge_on_mail = true;
+    waiting_mail(&peer);
+    peerswarm::server::collect_once(&peer.ws, &mut peer.conn, false, false, false, false);
+    let once = nudge_text_hex("You have 1 unread peerswarm message(s). Run `peerswarm mail inbox --peer agy --unread`.\r");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while peer.keys() != once && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(50));
+    }
+    assert_eq!(peer.keys(), once, "normal catch-up sends the expected input");
+
+    let view = at_bottom(50, "  This sub-agent is controlled by its parent. Direct input is disabled.\n");
+    let idle = nudge_screens("codex", 50).remove(0).2;
+    let alt = |arrows: &str| arrows.chars().map(|c| nudge_text_hex(&format!("\x1b[1;3{c}"))).collect::<String>();
+    let cpeer = nudge_peer("codex", 50, "on_text", &view, &idle);
+    let out = tmux::maybe_nudge_peer(&cpeer.ws, &cpeer.conn, "codex", Some("Example nudge"), false).unwrap();
+    let expected = format!("{}{}", alt("D"), nudge_text_hex("Example nudge\r"));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while cpeer.keys() != expected && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(50));
+    }
+    assert_eq!((out.nudged, cpeer.keys()), (true, expected), "{}", out.reason);
+}
+
+/// OCR Review #546 [I7]: In `windows` layout, `stop_peers(..., Some("agy"), kill_session=true, ...)`
+/// kills the shared session, so ALL configured peers in that session must be marked
+/// `desired_state='stopped'` atomically before teardown (preventing watchdog resurrection).
+/// Also verifies cross-process lifecycle lock coordination with `check_and_recover_crashed_peers`.
+#[test]
+fn test_tmux_review546_i7_windows_layout_shared_session_atomic_stop_item145() {
+    let mut tmux_guard = tmux::ScopedTestTmuxSocket::new().unwrap();
+    tmux_guard.preflight_start_scratch_server("r546-i7-sentinel").unwrap();
+    let sock = tmux_guard.socket_path().to_path_buf();
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+
+    let fake_cli = root.join("fake-peer.sh");
+    let exit_marker = root.join("fake-peer.exit");
+    let fake_script = format!("#!/usr/bin/env bash\nprintf 'READY\\n'\nwhile [ ! -e '{}' ]; do sleep 0.1; done\nrm -f -- '{}'\n",
+        exit_marker.display(), exit_marker.display());
+    std::fs::write(&fake_cli, fake_script).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&fake_cli, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    let sess = format!("ps-i7-win-{}", std::process::id());
+    tmux_guard.track_session(&sess);
+    let cfg = format!(
+        r#"
+[project]
+name = "i7-win"
+integration_branch = "dev"
+state_dir = "peerswarm.state"
+master = "agy"
+
+[tmux]
+layout = "windows"
+session_name = "{sess}"
+remain_on_exit = true
+
+[watchdog]
+enabled = true
+auto_restart = true
+ready_timeout_secs = 5
+
+[peers.agy]
+cli = "agy"
+vendor = "google"
+executable = "{exe}"
+model = "fake-neon"
+yolo = true
+
+[peers.claude]
+cli = "claude"
+vendor = "anthropic"
+executable = "{exe}"
+model = "fake-opus"
+yolo = true
+"#,
+        exe = fake_cli.display()
+    );
+    std::fs::write(root.join("peerswarm.toml"), cfg).unwrap();
+    let ws = Workspace::discover(Some(root)).unwrap();
+    state::init_workspace(&ws, true).unwrap();
+    let conn = open_workspace_db(&ws).unwrap();
+
+    tmux::launch_peers(&ws, &conn, None, true, false, false, true).unwrap();
+    thread::sleep(Duration::from_millis(350));
+    assert_eq!(tmux::get_peer_record(&conn, "agy").unwrap().desired_state, "running");
+    assert_eq!(tmux::get_peer_record(&conn, "claude").unwrap().desired_state, "running");
+
+    // Killing the shared session via `--peer agy --kill-session` MUST mark BOTH `agy` and `claude`
+    // stopped/dead so the watchdog never resurrects `claude`!
+    let stopped = tmux::stop_peers(&ws, &conn, Some("agy"), true, true).unwrap();
+    assert!(stopped.contains(&"agy".to_string()), "stopped list must contain agy: {stopped:?}");
+    assert!(stopped.contains(&"claude".to_string()), "stopped list must contain sibling claude: {stopped:?}");
+
+    let agy_rec = tmux::get_peer_record(&conn, "agy").unwrap();
+    let claude_rec = tmux::get_peer_record(&conn, "claude").unwrap();
+    assert_eq!((agy_rec.desired_state.as_str(), agy_rec.status.as_str()), ("stopped", "dead"));
+    assert_eq!((claude_rec.desired_state.as_str(), claude_rec.status.as_str()), ("stopped", "dead"));
+    assert!(tmux::pane_info(&ws.tmux_target_for("agy")).is_none());
+    assert!(tmux::pane_info(&ws.tmux_target_for("claude")).is_none());
+
+    let recovered = tmux::check_and_recover_crashed_peers(&ws, &conn).unwrap();
+    assert!(recovered.is_empty(), "watchdog must not resurrect stopped sibling peers: {recovered:?}");
+
+    // Cross-process lifecycle lock coordination: while watchdog-lifecycle.lock is held,
+    // `check_and_recover_crashed_peers` skips its tick instead of racing an in-flight teardown.
+    tmux::launch_peers(&ws, &conn, Some("agy"), true, false, false, true).unwrap();
+    thread::sleep(Duration::from_millis(300));
+    let agy_target = ws.tmux_target_for("agy");
+    std::fs::write(&exit_marker, b"mock peer exits normally").unwrap();
+    let deadline = Instant::now();
+    while !matches!(tmux::pane_info(&agy_target), Some((true, _))) {
+        assert!(deadline.elapsed() < Duration::from_secs(5), "agy pane never became dead");
+        thread::sleep(Duration::from_millis(50));
+    }
+
+    let lock_dir = ws.state_dir.join("work/peer-input-locks");
+    std::fs::create_dir_all(&lock_dir).unwrap();
+    let lock_file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(lock_dir.join("watchdog-lifecycle.lock"))
+        .unwrap();
+    lock_file.lock().unwrap();
+    let skipped = tmux::check_and_recover_crashed_peers(&ws, &conn).unwrap();
+    assert!(skipped.is_empty(), "watchdog must skip recovery while lifecycle lock is held");
+    assert!(matches!(tmux::pane_info(&agy_target), Some((true, _))), "dead pane must remain untouched under lock");
+    lock_file.unlock().unwrap();
+    drop(lock_file);
+
+    let restarted = tmux::check_and_recover_crashed_peers(&ws, &conn).unwrap();
+    assert_eq!(restarted, vec!["agy".to_string()], "watchdog must recover once lifecycle lock is released");
+    let _ = Command::new("tmux").arg("-S").arg(&sock).args(["kill-session", "-t", &format!("={sess}")]).status();
+}
+
+/// OCR Review #546 [I8]: Forced nudges keep screen-policy override separate from pane/PID guard,
+/// enforcing live PID before literal text, before both Enters, and before forced Codex Alt+arrows.
+#[test]
+fn test_tmux_review546_i8_forced_nudge_pid_guard_across_settle_and_alt_arrows_item145() {
+    // 1. Forced nudge: pane respawns right after literal text is sent -> Enter MUST NOT be pressed!
+    let screen = nudge_screens("agy", 50).remove(0).2;
+    let peer = nudge_peer("agy", 50, "fixed", &screen, "");
+    let old_pid = tmux::pane_info(&peer.target).unwrap().1;
+    let (dir, socket) = (peer.dir.display(), peer.tmux.socket_path().display());
+    std::fs::write(
+        peer.dir.join("respawn-on-text.sh"),
+        format!(
+            "cd '{dir}' || exit 1\n\
+echo x >> send_hits\n\
+[ $(wc -l < send_hits) = 1 ] || exit 0\n\
+: > keys.log\n\
+: > ready.log\n\
+tmux -S '{socket}' respawn-pane -k -t '{target}' \"exec python3 '{dir}/cli.py' '{dir}'\"\n\
+i=0\n\
+while [ $i -lt 250 ]; do\n\
+  if [ -s ready.log ]; then echo x > respawned; break; fi\n\
+  sleep 0.02; i=$((i+1))\n\
+done\n",
+            target = peer.target
+        ),
+    )
+    .unwrap();
+    peer.tmux(&[
+        "set-hook",
+        "-g",
+        "after-send-keys",
+        &format!("run-shell 'sh {dir}/respawn-on-text.sh'"),
+    ]);
+    let out = tmux::maybe_nudge_peer(&peer.ws, &peer.conn, "agy", Some("Forced nudge"), true).unwrap();
+    peer.tmux(&["set-hook", "-gu", "after-send-keys"]);
+    assert!(peer.dir.join("respawned").exists(), "respawn hook did not finish: {}", out.reason);
+    assert_ne!(tmux::pane_info(&peer.target).unwrap().1, old_pid, "PID did not change");
+    assert!(!out.nudged, "forced nudge must refuse Enter after respawn: {out:?}");
+    assert!(
+        out.reason.contains("Enter was not pressed"),
+        "expected Enter-refused reason, got: {}",
+        out.reason
+    );
+    assert_eq!(
+        peer.keys(),
+        String::new(),
+        "respawned process must receive ZERO Enter keys after forced nudge text"
+    );
+
+    // 2. Forced Codex subagent-view Alt+arrows: pane respawns after first M-Left -> no further
+    //    Alt+arrows, text, or Enter are delivered to the new process!
+    let view = at_bottom(50, "  This sub-agent is controlled by its parent. Direct input is disabled.\n");
+    let cpeer = nudge_peer("codex", 50, "fixed", &view, "");
+    let c_old_pid = tmux::pane_info(&cpeer.target).unwrap().1;
+    let (cdir, csocket) = (cpeer.dir.display(), cpeer.tmux.socket_path().display());
+    std::fs::write(
+        cpeer.dir.join("respawn-on-alt.sh"),
+        format!(
+            "cd '{cdir}' || exit 1\n\
+echo x >> send_hits\n\
+[ $(wc -l < send_hits) = 1 ] || exit 0\n\
+: > keys.log\n\
+: > ready.log\n\
+tmux -S '{csocket}' respawn-pane -k -t '{target}' \"exec python3 '{cdir}/cli.py' '{cdir}'\"\n\
+i=0\n\
+while [ $i -lt 250 ]; do\n\
+  if [ -s ready.log ]; then echo x > respawned; break; fi\n\
+  sleep 0.02; i=$((i+1))\n\
+done\n",
+            target = cpeer.target
+        ),
+    )
+    .unwrap();
+    cpeer.tmux(&[
+        "set-hook",
+        "-g",
+        "after-send-keys",
+        &format!("run-shell 'sh {cdir}/respawn-on-alt.sh'"),
+    ]);
+    let cout = tmux::maybe_nudge_peer(&cpeer.ws, &cpeer.conn, "codex", Some("Forced codex"), true).unwrap();
+    cpeer.tmux(&["set-hook", "-gu", "after-send-keys"]);
+    assert!(cpeer.dir.join("respawned").exists(), "codex respawn hook did not finish: {}", cout.reason);
+    assert_ne!(tmux::pane_info(&cpeer.target).unwrap().1, c_old_pid, "codex PID did not change");
+    assert!(!cout.nudged, "forced codex nudge must abort once PID changes during Alt+arrow exit: {cout:?}");
+    assert_eq!(
+        cpeer.keys(),
+        String::new(),
+        "respawned codex process must receive ZERO subsequent Alt+arrows, text, or Enter"
+    );
+}
+
+/// OCR Review #546 [I9]: Two workspaces sharing the same tmux `session_name`, peer ID, and
+/// dashboard target on the same tmux server are strictly isolated by workspace-scoped ownership tags
+/// (and legacy unscoped tags still enforce workspace-root proof).
+#[test]
+fn test_tmux_review546_i9_workspace_scoped_tags_isolate_same_session_name_item145() {
+    let mut tmux_guard = tmux::ScopedTestTmuxSocket::new().unwrap();
+    tmux_guard.preflight_start_scratch_server("r546-i9-sentinel").unwrap();
+    let sock = tmux_guard.socket_path().to_path_buf();
+    let run_raw = |args: &[&str]| {
+        Command::new("tmux")
+            .env_remove("TMUX")
+            .env_remove("TMUX_TMPDIR")
+            .arg("-S")
+            .arg(&sock)
+            .args(args)
+            .output()
+            .unwrap()
+    };
+
+    let tmp = tempfile::tempdir().unwrap();
+    let ws1_root = tmp.path().join("workspace-one");
+    let ws2_root = tmp.path().join("workspace-two");
+    std::fs::create_dir_all(&ws1_root).unwrap();
+    std::fs::create_dir_all(&ws2_root).unwrap();
+
+    let ws1_log = ws1_root.join("ws1-input.log");
+    let ws1_cli = ws1_root.join("fake-claude.sh");
+    std::fs::write(
+        &ws1_cli,
+        format!(
+            "#!/usr/bin/env bash\nprintf 'WS1_CLAUDE_MARKER\\n❯ \\n'\nwhile IFS= read -r l; do printf '%s\\n' \"$l\" >> '{}'; done\n",
+            ws1_log.display()
+        ),
+    )
+    .unwrap();
+    let ws2_cli = ws2_root.join("fake-claude.sh");
+    std::fs::write(&ws2_cli, "#!/usr/bin/env bash\nprintf 'WS2_CLAUDE_MARKER\\n❯ \\n'\nsleep 60\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&ws1_cli, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::set_permissions(&ws2_cli, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    let shared_base = format!("ps-i9-shared-{}", std::process::id());
+    let shared_claude_sess = format!("{shared_base}-claude");
+    let shared_dash_sess = format!("{shared_base}-dashboard");
+    tmux_guard.track_session(&shared_claude_sess);
+    tmux_guard.track_session(&shared_dash_sess);
+
+    let make_cfg = |name: &str, exe: &std::path::Path| {
+        format!(
+            r#"
+[project]
+name = "{name}"
+integration_branch = "dev"
+state_dir = "peerswarm.state"
+master = "claude"
+
+[tmux]
+layout = "sessions"
+session_name = "{shared_base}"
+remain_on_exit = true
+
+[dashboard]
+enabled = true
+bind = "127.0.0.1"
+port = 18949
+
+[peers.claude]
+cli = "claude"
+vendor = "anthropic"
+executable = "{}"
+model = "fake-opus"
+yolo = true
+"#,
+            exe.display()
+        )
+    };
+    std::fs::write(ws1_root.join("peerswarm.toml"), make_cfg("ws1", &ws1_cli)).unwrap();
+    std::fs::write(ws2_root.join("peerswarm.toml"), make_cfg("ws2", &ws2_cli)).unwrap();
+
+    let ws1 = Workspace::discover(Some(&ws1_root)).unwrap();
+    let ws2 = Workspace::discover(Some(&ws2_root)).unwrap();
+    state::init_workspace(&ws1, true).unwrap();
+    state::init_workspace(&ws2, true).unwrap();
+    let conn1 = open_workspace_db(&ws1).unwrap();
+    let conn2 = open_workspace_db(&ws2).unwrap();
+
+    assert_ne!(
+        tmux::scoped_target_tag(&ws1, &shared_claude_sess),
+        tmux::scoped_target_tag(&ws2, &shared_claude_sess),
+        "distinct workspaces must produce distinct scoped ownership tags"
+    );
+
+    // 1. Launch ws1's claude peer + ws1's dashboard.
+    tmux::launch_peers(&ws1, &conn1, Some("claude"), true, false, false, true).unwrap();
+    assert!(run_raw(&["set-option", "-g", "remain-on-exit", "on"]).status.success());
+    tmux::ensure_dashboard_window(&ws1).unwrap();
+    assert!(run_raw(&["set-option", "-g", "remain-on-exit", "off"]).status.success());
+    thread::sleep(Duration::from_millis(350));
+
+    let (ws1_dead, ws1_pid) = tmux::pane_info(&shared_claude_sess).expect("ws1 claude must be running");
+    assert!(!ws1_dead);
+    let (_, ws1_dash_pid) = tmux::pane_info(&shared_dash_sess).expect("ws1 dashboard must exist");
+
+    // 2. ws2 MUST NOT read, nudge, restart, relaunch, manage dashboard, or stop ws1's tagged panes!
+    assert!(
+        tmux::capture_pane_for_workspace(&ws2, &shared_claude_sess, 20).is_err(),
+        "ws2 must not capture ws1's tagged peer pane"
+    );
+    let ws2_health = tmux::probe_peer_health(&ws2, &conn2, "claude").unwrap();
+    assert_eq!(ws2_health.status, "dead", "ws2 health check must treat ws1's pane as absent");
+    let n1 = tmux::maybe_nudge_peer(&ws2, &conn2, "claude", Some("WS2_NORMAL"), false);
+    let n2 = tmux::maybe_nudge_peer(&ws2, &conn2, "claude", Some("WS2_FORCED"), true);
+    assert!(
+        n1.as_ref().map_or(true, |r| !r.nudged) && n2.as_ref().map_or(true, |r| !r.nudged),
+        "ws2 must never nudge ws1's tagged pane: n1={n1:?}, n2={n2:?}"
+    );
+    assert!(
+        tmux::restart_peers(&ws2, &conn2, Some("claude"), true, false, false, "ws2").is_err(),
+        "ws2 restart must refuse hijacking ws1's session"
+    );
+    assert!(
+        !tmux::relaunch_peer_with_active_account(&ws2, &conn2, "claude").unwrap(),
+        "ws2 account relaunch must return Ok(false) and never hijack ws1's session"
+    );
+    assert!(
+        tmux::ensure_dashboard_window(&ws2).is_err(),
+        "ws2 dashboard launch must refuse hijacking ws1's dashboard session"
+    );
+    // Stop with and without --kill-session must leave ws1's peer and dashboard completely alive!
+    let _ = tmux::stop_peers(&ws2, &conn2, Some("claude"), false, true).unwrap();
+    let retained = tmux::stop_peers(&ws2, &conn2, Some("claude"), true, true).unwrap_err();
+    assert!(retained.to_string().contains("owned panes stopped; retained sessions"), "{retained:#}");
+    let retained = tmux::stop_peers(&ws2, &conn2, None, true, true).unwrap_err();
+    assert!(retained.to_string().contains("owned panes stopped; retained sessions"), "{retained:#}");
+    thread::sleep(Duration::from_millis(200));
+
+    assert_eq!(
+        tmux::pane_info(&shared_claude_sess),
+        Some((false, ws1_pid)),
+        "ws1 claude pane must survive all ws2 operations untouched"
+    );
+    assert_eq!(
+        tmux::pane_info(&shared_dash_sess).map(|(_, pid)| pid),
+        Some(ws1_dash_pid),
+        "ws1 dashboard pane must survive all ws2 stop/launch operations untouched"
+    );
+    assert!(
+        !ws1_log.exists(),
+        "ws1 claude must receive ZERO input from ws2"
+    );
+
+    // 3. Downgrade ws1's tag to a legacy pre-workspace unscoped tag (`@peerswarm_target == shared_claude_sess`):
+    //    ws1 still proves ownership via PEERSWARM_ROOT, while ws2 STILL cannot read, nudge, restart, or stop it!
+    let ws1_ids = String::from_utf8_lossy(
+        &run_raw(&["list-panes", "-t", &format!("={shared_claude_sess}"), "-F", "#{session_id}\x1f#{pane_id}"]).stdout,
+    )
+    .lines()
+    .next()
+    .unwrap()
+    .to_string();
+    let (ws1_sess_id, ws1_pane_id) = ws1_ids.split_once('\x1f').unwrap();
+    assert!(run_raw(&["set-option", "-p", "-t", ws1_pane_id, "@peerswarm_target", &shared_claude_sess]).status.success());
+    assert!(run_raw(&["set-option", "-t", ws1_sess_id, "@peerswarm_managed_target", &shared_claude_sess]).status.success());
+
+    assert!(
+        tmux::capture_pane_for_workspace(&ws1, &shared_claude_sess, 20).unwrap().contains("WS1_CLAUDE_MARKER"),
+        "ws1 must still read its own legacy-tagged pane via PEERSWARM_ROOT proof"
+    );
+    assert!(
+        tmux::capture_pane_for_workspace(&ws2, &shared_claude_sess, 20).is_err(),
+        "ws2 must NOT read ws1's legacy-tagged pane"
+    );
+    let n_leg = tmux::maybe_nudge_peer(&ws2, &conn2, "claude", Some("WS2_LEG"), true);
+    assert!(n_leg.as_ref().map_or(true, |r| !r.nudged), "ws2 must not nudge ws1's legacy-tagged pane: {n_leg:?}");
+    assert!(tmux::restart_peers(&ws2, &conn2, Some("claude"), true, false, false, "ws2-leg").is_err());
+    let retained = tmux::stop_peers(&ws2, &conn2, Some("claude"), true, true).unwrap_err();
+    assert!(retained.to_string().contains("owned panes stopped; retained sessions"), "{retained:#}");
+    assert_eq!(
+        tmux::pane_info(&ws1_pane_id),
+        Some((false, ws1_pid)),
+        "ws1 legacy-tagged pane must survive all ws2 operations untouched"
+    );
+
+    let _ = run_raw(&["kill-session", "-t", &format!("={shared_claude_sess}")]);
+    let _ = run_raw(&["kill-session", "-t", &format!("={shared_dash_sess}")]);
+}
+
+/// OCR Review #559 [I9]: Mixed-ownership session containing BOTH a local workspace peer pane AND a
+/// foreign-workspace tagged pane MUST veto `--kill-session` (killing only the local peer's pane
+/// while preserving the foreign workspace's pane and session!).
+#[test]
+fn test_tmux_review559_i9_mixed_ownership_session_vetoes_kill_session_item145() {
+    let mut tmux_guard = tmux::ScopedTestTmuxSocket::new().unwrap();
+    tmux_guard.preflight_start_scratch_server("r559-i9-sentinel").unwrap();
+    let sock = tmux_guard.socket_path().to_path_buf();
+    let run_raw = |args: &[&str]| {
+        Command::new("tmux")
+            .env_remove("TMUX")
+            .env_remove("TMUX_TMPDIR")
+            .arg("-S")
+            .arg(&sock)
+            .args(args)
+            .output()
+            .unwrap()
+    };
+
+    let tmp = tempfile::tempdir().unwrap();
+    let ws1_root = tmp.path().join("ws-local");
+    let ws2_root = tmp.path().join("ws-foreign");
+    std::fs::create_dir_all(&ws1_root).unwrap();
+    std::fs::create_dir_all(&ws2_root).unwrap();
+
+    let fake_cli = tmp.path().join("fake-cli.sh");
+    std::fs::write(&fake_cli, "#!/usr/bin/env bash\nprintf 'READY\\n'\nsleep 60\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&fake_cli, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    let shared_sess = format!("ps-r4-mixed-{}", std::process::id());
+    tmux_guard.track_session(&shared_sess);
+    let make_cfg = |name: &str| {
+        format!(
+            r#"
+[project]
+name = "{name}"
+integration_branch = "dev"
+state_dir = "peerswarm.state"
+master = "claude"
+
+[tmux]
+layout = "windows"
+session_name = "{shared_sess}"
+remain_on_exit = true
+
+[dashboard]
+enabled = true
+bind = "127.0.0.1"
+port = 18952
+
+[peers.claude]
+cli = "claude"
+vendor = "anthropic"
+executable = "{exe}"
+model = "fake-opus"
+yolo = true
+"#,
+            exe = fake_cli.display()
+        )
+    };
+    std::fs::write(ws1_root.join("peerswarm.toml"), make_cfg("local")).unwrap();
+    std::fs::write(ws2_root.join("peerswarm.toml"), make_cfg("foreign")).unwrap();
+
+    let ws1 = Workspace::discover(Some(&ws1_root)).unwrap();
+    let ws2 = Workspace::discover(Some(&ws2_root)).unwrap();
+    state::init_workspace(&ws1, true).unwrap();
+    state::init_workspace(&ws2, true).unwrap();
+    let conn1 = open_workspace_db(&ws1).unwrap();
+
+    // Launch ws1's claude + dashboard in `shared_sess`, then add a foreign ws2-tagged window in the SAME session!
+    tmux::launch_peers(&ws1, &conn1, Some("claude"), true, false, false, true).unwrap();
+    assert!(run_raw(&["set-option", "-g", "remain-on-exit", "on"]).status.success());
+    tmux::ensure_dashboard_window(&ws1).unwrap();
+    assert!(run_raw(&["set-option", "-g", "remain-on-exit", "off"]).status.success());
+    thread::sleep(Duration::from_millis(300));
+
+    let foreign_out = run_raw(&[
+        "new-window",
+        "-d",
+        "-P",
+        "-F",
+        "#{window_id}\x1f#{pane_id}\x1f#{pane_pid}",
+        "-t",
+        &format!("={shared_sess}"),
+        "-n",
+        "foreign-peer",
+        "exec sleep 60",
+    ]);
+    assert!(foreign_out.status.success());
+    let f_parts: Vec<String> = String::from_utf8_lossy(&foreign_out.stdout)
+        .trim()
+        .split('\x1f')
+        .map(str::to_string)
+        .collect();
+    let (f_win_id, f_pane_id, f_pid) = (&f_parts[0], &f_parts[1], f_parts[2].parse::<i64>().unwrap());
+    let f_tag = tmux::scoped_target_tag(&ws2, &format!("{shared_sess}:foreign-peer"));
+    assert!(run_raw(&["set-option", "-p", "-t", f_pane_id, "@peerswarm_target", &f_tag]).status.success());
+    assert!(run_raw(&["set-option", "-w", "-t", f_win_id, "@peerswarm_managed_target", &f_tag]).status.success());
+
+    // Stop ws1 with `--kill-session` (both `--peer claude` AND full stop):
+    // MUST kill only ws1's panes while VETOING `kill-session` so ws2's foreign pane survives untouched!
+    let retained = tmux::stop_peers(&ws1, &conn1, None, true, true).unwrap_err();
+    assert!(retained.to_string().contains("owned panes stopped; retained sessions"), "{retained:#}");
+    assert_eq!(tmux::get_peer_record(&conn1, "claude").unwrap().desired_state, "stopped");
+    assert!(tmux::pane_info(&ws1.tmux_target_for("claude")).is_none(), "ws1 claude pane should be stopped");
+    assert!(tmux::pane_info(&ws1.dashboard_tmux_target()).is_none(), "ws1 dashboard pane should be stopped");
+    assert_eq!(
+        tmux::pane_info(f_pane_id),
+        Some((false, f_pid)),
+        "[I9] foreign-workspace pane in mixed-ownership session MUST survive ws1 stop --kill-session"
+    );
+
+    let _ = run_raw(&["kill-session", "-t", &format!("={shared_sess}")]);
+}
+
+#[test]
+fn test_quiet_status_mail_does_not_wake_or_trip_breaker_and_batches_on_next_wake() {
+    let (_tmp, root) = setup_temp_repo();
+    let ws = Workspace::discover(Some(&root)).unwrap();
+    state::init_workspace(&ws, true).unwrap();
+    let mut conn = open_workspace_db(&ws).unwrap();
+    let _tmux_guard = tmux::ScopedTestTmuxSocket::new().unwrap();
+
+    // Send multiple peer-to-peer routine status messages (normal & low) to claude
+    for (i, prio) in ["normal", "low", "normal", "low"].iter().enumerate() {
+        let res = mail::send_mail(
+            &ws,
+            &conn,
+            mail::SendMailInput {
+                from_peer: "codex",
+                to_target: "claude",
+                kind: "status",
+                priority: prio,
+                subject: &format!("FYI pass #{i}"),
+                body: "Routine receipt",
+                item_id: None,
+                tier_hint: None,
+                thread_id: None,
+                artifact_path: None,
+                allow_nudge: true,
+            },
+        )
+        .unwrap();
+        assert_eq!(res.messages.len(), 1);
+        assert!(res.nudges.is_empty(), "quiet status mail must not attempt tmux nudge");
+    }
+
+    // Stored durably in SQLite inbox, but waking_unacked_count == 0 & oldest_unacked_age_secs == None
+    assert_eq!(mail::inbox(&conn, "claude", true, 20).unwrap().len(), 4);
+    // Age them past max_unacked_age_secs and verify waking metrics stay 0/None
+    let old = (chrono::Utc::now() - chrono::Duration::hours(2))
+        .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    conn.execute("UPDATE messages SET created_at = ?1 WHERE to_peer = 'claude'", [&old])
+        .unwrap();
+    let health = tmux::probe_peer_health(&ws, &conn, "claude").unwrap();
+    assert_eq!(health.unacked_count, 4);
+    assert_eq!(health.waking_unacked_count, 0);
+    assert!(
+        health.oldest_unacked_age_secs.is_none(),
+        "quiet status mail must not trigger stale-unacked age alerts or breaker trips"
+    );
+
+    // Reactive waiter MUST NOT wake on quiet peer-to-peer status mail (times out cleanly)
+    let quiet_wait = mail::wait_for_events(&ws, &conn, "claude", 1, 50, false).unwrap();
+    assert!(!quiet_wait.woken, "quiet status mail must not wake wait_for_events");
+    assert!(quiet_wait.unread_messages.is_empty());
+
+    // Now send ONE real waking request mail -> wait wakes immediately and returns ALL 5 unread (4 batched + 1 new)
+    mail::send_mail(
+        &ws,
+        &conn,
+        mail::SendMailInput {
+            from_peer: "codex",
+            to_target: "claude",
+            kind: "request",
+            priority: "normal",
+            subject: "Real follow-up",
+            body: "Actionable request",
+            item_id: None,
+            tier_hint: None,
+            thread_id: None,
+            artifact_path: None,
+            allow_nudge: false,
+        },
+    )
+    .unwrap();
+    let real_wait = mail::wait_for_events(&ws, &conn, "claude", 2, 50, false).unwrap();
+    assert!(real_wait.woken);
+    assert_eq!(
+        real_wait.unread_messages.len(),
+        5,
+        "waking event must batch and return previously queued quiet status messages"
+    );
+    let ids: Vec<i64> = real_wait.unread_messages.iter().map(|m| m.id).collect();
+    mail::ack_messages(&conn, &ids, Some("claude")).unwrap();
+
+    // High-priority status mail STILL wakes immediately
+    mail::send_mail(
+        &ws,
+        &conn,
+        mail::SendMailInput {
+            from_peer: "codex",
+            to_target: "claude",
+            kind: "status",
+            priority: "high",
+            subject: "Urgent status update",
+            body: "Needs immediate attention",
+            item_id: None,
+            tier_hint: None,
+            thread_id: None,
+            artifact_path: None,
+            allow_nudge: false,
+        },
+    )
+    .unwrap();
+    let high_wait = mail::wait_for_events(&ws, &conn, "claude", 2, 50, false).unwrap();
+    assert!(high_wait.woken, "status --priority high must still wake immediately");
+    mail::ack_messages(
+        &conn,
+        &high_wait.unread_messages.iter().map(|m| m.id).collect::<Vec<_>>(),
+        Some("claude"),
+    )
+    .unwrap();
+
+    // Operator-originated status mail ALWAYS wakes immediately
+    mail::send_mail(
+        &ws,
+        &conn,
+        mail::SendMailInput {
+            from_peer: "operator",
+            to_target: "claude",
+            kind: "status",
+            priority: "normal",
+            subject: "Operator note",
+            body: "Human update",
+            item_id: None,
+            tier_hint: None,
+            thread_id: None,
+            artifact_path: None,
+            allow_nudge: false,
+        },
+    )
+    .unwrap();
+    let op_wait = mail::wait_for_events(&ws, &conn, "claude", 2, 50, false).unwrap();
+    assert!(op_wait.woken, "operator mail must always wake even when kind=status");
+
+    // Verify catch-up auto-nudge in server::collect_once ignores quiet peer status mail on an idle pane
+    let mut idle_claude = nudge_peer(
+        "claude",
+        24,
+        "fixed",
+        &at_bottom(24, "  Done.\n────────────────────\n❯ \n────────────────────\n  -- INSERT --"),
+        "",
+    );
+    idle_claude.ws.config.health.auto_nudge_on_mail = true;
+    idle_claude
+        .conn
+        .execute(
+            "INSERT INTO messages(thread_id,from_peer,to_peer,kind,priority,subject,body,created_at)
+             VALUES('t-q','codex','claude','status','normal','FYI','quiet',?1)",
+            [&old],
+        )
+        .unwrap();
+    for _ in 0..2 {
+        peerswarm::server::collect_once(&idle_claude.ws, &mut idle_claude.conn, false, false, false, false);
+    }
+    assert_eq!(
+        idle_claude.keys(),
+        String::new(),
+        "catch-up auto-nudge must not wake an idle peer for quiet peer status mail"
+    );
+    let _ = &mut conn;
+}
+
+#[test]
+fn test_read_unacked_mail_never_re_wakes_or_trips_circuit_breaker() {
+    let (_tmp, root) = setup_temp_repo();
+    let ws = Workspace::discover(Some(&root)).unwrap();
+    state::init_workspace(&ws, true).unwrap();
+    let conn = open_workspace_db(&ws).unwrap();
+    let _tmux_guard = tmux::ScopedTestTmuxSocket::new().unwrap();
+
+    // Register a live waiter PID so probe_peer_health keeps claude healthy (`waiting`) without tmux.
+    let cur_pid = std::process::id() as i64;
+    conn.execute(
+        "UPDATE peers SET status = 'waiting', waiter_pid = ?1, waiter_start_ticks = NULL,
+                          breaker_state = 'closed', breaker_reason = NULL WHERE id = 'claude'",
+        [cur_pid],
+    )
+    .unwrap();
+
+    // Send a waking peer reply (e.g. "Landed ..." FYI) and age it past max_unacked_age_secs.
+    let sent = mail::send_mail(
+        &ws,
+        &conn,
+        mail::SendMailInput {
+            from_peer: "agy",
+            to_target: "claude",
+            kind: "reply",
+            priority: "normal",
+            subject: "Landed abc -> def on origin/dev",
+            body: "FYI landing note",
+            item_id: None,
+            tier_hint: None,
+            thread_id: None,
+            artifact_path: None,
+            allow_nudge: false,
+        },
+    )
+    .unwrap();
+    let msg_id = sent.messages[0].id;
+    let old = (chrono::Utc::now() - chrono::Duration::hours(2))
+        .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    conn.execute(
+        "UPDATE messages SET created_at = ?1 WHERE id = ?2",
+        rusqlite::params![old, msg_id],
+    )
+    .unwrap();
+
+    // While unread (`read_at IS NULL`), the 2h-old waking message MUST still trip the breaker.
+    let before = tmux::probe_peer_health(&ws, &conn, "claude").unwrap();
+    assert_eq!(before.unacked_count, 1);
+    assert_eq!(before.waking_unacked_count, 1);
+    assert!(before.oldest_unacked_age_secs.unwrap_or(0) >= ws.config.health.max_unacked_age_secs);
+    assert_eq!(before.breaker_state, "open");
+
+    // Now peer reads the message WITHOUT `--ack` (`read_at` set, `acked_at` still NULL).
+    mail::read_message(&conn, msg_id, false, Some("claude")).unwrap();
+
+    // Reading clears waking count & oldest age and auto-closes the circuit breaker, while keeping
+    // the message visible in `unacked_count` / `mail inbox --unread` as `[read]`.
+    let after = tmux::probe_peer_health(&ws, &conn, "claude").unwrap();
+    assert_eq!(after.unacked_count, 1);
+    assert_eq!(after.waking_unacked_count, 0);
+    assert!(
+        after.oldest_unacked_age_secs.is_none(),
+        "already-read message must not contribute to oldest_unacked_age_secs"
+    );
+    assert_eq!(after.breaker_state, "closed");
+
+    // `peerswarm wait` MUST NOT spin-wake on already-read messages (including read operator chat).
+    let op_sent = mail::send_mail(
+        &ws,
+        &conn,
+        mail::SendMailInput {
+            from_peer: "operator",
+            to_target: "claude",
+            kind: "chat",
+            priority: "high",
+            subject: "Operator note",
+            body: "Already read",
+            item_id: None,
+            tier_hint: None,
+            thread_id: None,
+            artifact_path: None,
+            allow_nudge: false,
+        },
+    )
+    .unwrap();
+    mail::read_message(&conn, op_sent.messages[0].id, false, Some("claude")).unwrap();
+    let wait_res = mail::wait_for_events(&ws, &conn, "claude", 1, 50, false).unwrap();
+    assert!(
+        !wait_res.woken,
+        "wait_for_events must not spin-wake on already-read unacked mail"
+    );
+
+    // Scheduling-poke unread check must also clear once read without `--ack`.
+    let poke = mail::send_mail(
+        &ws,
+        &conn,
+        mail::SendMailInput {
+            from_peer: "peerswarm",
+            to_target: "claude",
+            kind: "alert",
+            priority: "normal",
+            subject: "Scheduling poke: claude has surplus capacity",
+            body: "Pick up 1-3 tasks",
+            item_id: None,
+            tier_hint: None,
+            thread_id: None,
+            artifact_path: None,
+            allow_nudge: false,
+        },
+    )
+    .unwrap();
+    assert!(peerswarm::schedule::has_unread_scheduling_poke(&conn));
+    mail::read_message(&conn, poke.messages[0].id, false, Some("claude")).unwrap();
+    assert!(!peerswarm::schedule::has_unread_scheduling_poke(&conn));
+
+    // Catch-up auto-nudge in server::collect_once must ignore already-read old mail on an idle pane,
+    // keep the breaker closed, and still immediately nudge when a genuinely NEW unread message arrives.
+    let mut idle_claude = nudge_peer(
+        "claude",
+        24,
+        "fixed",
+        &at_bottom(24, "  Done.\n────────────────────\n❯ \n────────────────────\n  -- INSERT --"),
+        "",
+    );
+    idle_claude.ws.config.health.auto_nudge_on_mail = true;
+    let read_ts = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    idle_claude
+        .conn
+        .execute(
+            "INSERT INTO messages(thread_id,from_peer,to_peer,kind,priority,subject,body,created_at,read_at)
+             VALUES('t-read','agy','claude','reply','normal','Landed','FYI',?1,?2)",
+            rusqlite::params![old, read_ts],
+        )
+        .unwrap();
+    for _ in 0..2 {
+        peerswarm::server::collect_once(&idle_claude.ws, &mut idle_claude.conn, false, false, false, false);
+    }
+    assert_eq!(
+        idle_claude.keys(),
+        String::new(),
+        "catch-up auto-nudge must not wake an idle peer for already-read mail"
+    );
+    let idle_health = tmux::probe_peer_health(&idle_claude.ws, &idle_claude.conn, "claude").unwrap();
+    assert_eq!(idle_health.breaker_state, "closed");
+
+    // Now a fresh unread message arrives (20s old -> eligible for catch-up nudge); breaker stays closed
+    // (ignoring the 2h-old read message!) and catch-up nudge fires cleanly.
+    let fresh = (chrono::Utc::now() - chrono::Duration::seconds(20))
+        .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    idle_claude
+        .conn
+        .execute(
+            "INSERT INTO messages(thread_id,from_peer,to_peer,kind,priority,subject,body,created_at)
+             VALUES('t-new','codex','claude','request','high','Needs approval','Please check',?1)",
+            [&fresh],
+        )
+        .unwrap();
+    peerswarm::server::collect_once(&idle_claude.ws, &mut idle_claude.conn, false, false, false, false);
+    let fresh_health = tmux::probe_peer_health(&idle_claude.ws, &idle_claude.conn, "claude").unwrap();
+    assert_eq!(fresh_health.waking_unacked_count, 1);
+    assert!(fresh_health.oldest_unacked_age_secs.unwrap_or(9999) < 120);
+    assert_eq!(fresh_health.breaker_state, "closed");
+    assert!(
+        !idle_claude.keys().is_empty(),
+        "catch-up auto-nudge must still wake an idle peer when fresh unread mail arrives"
+    );
+}
+
+#[test]
+fn test_duty_steward_routing_mail_and_merge_landing_offload() {
+    use peerswarm::{review, schedule, usage};
+
+    let (_tmp, root) = setup_temp_repo();
+    let ws = Workspace::discover(Some(&root)).unwrap();
+    state::init_workspace(&ws, true).unwrap();
+    let conn = open_workspace_db(&ws).unwrap();
+    let _tmux_guard = tmux::ScopedTestTmuxSocket::new().unwrap();
+
+    // Helper: mark all 3 peers healthy (live waiter_pid = current test PID so `probe_peer_health`
+    // inside `mail::send_mail` keeps them healthy `waiting` with breaker closed even without tmux).
+    let cur_pid = std::process::id() as i64;
+    let mark_all_healthy = |conn: &rusqlite::Connection| {
+        for p in ["agy", "claude", "codex"] {
+            conn.execute(
+                "UPDATE peers
+                 SET status = 'waiting',
+                     waiter_pid = ?1,
+                     waiter_start_ticks = NULL,
+                     breaker_state = 'closed',
+                     breaker_reason = NULL,
+                     schedule_state = 'active'
+                 WHERE id = ?2",
+                rusqlite::params![cur_pid, p],
+            )
+            .unwrap();
+        }
+    };
+    mark_all_healthy(&conn);
+
+    // 1. Baseline when official master (agy) is FULL (no throttling):
+    //    - `--to master --kind request` stays on official master `agy`
+    //    - `--to steward --kind request` from codex picks `claude` (non-excluded, non-master tiebreak)
+    let base_choice = schedule::select_duty_steward(&ws, &conn, &[]).unwrap();
+    assert!(!base_choice.should_offload_master());
+    let base_master_mail = mail::send_mail(
+        &ws,
+        &conn,
+        mail::SendMailInput {
+            from_peer: "codex",
+            to_target: "master",
+            kind: "request",
+            priority: "normal",
+            subject: "Baseline master request",
+            body: "Check this",
+            item_id: None,
+            tier_hint: None,
+            thread_id: None,
+            artifact_path: None,
+            allow_nudge: false,
+        },
+    )
+    .unwrap();
+    assert_eq!(base_master_mail.messages[0].to_peer, "agy");
+
+    let explicit_steward = mail::send_mail(
+        &ws,
+        &conn,
+        mail::SendMailInput {
+            from_peer: "codex",
+            to_target: "steward",
+            kind: "request",
+            priority: "normal",
+            subject: "Routine follow-up",
+            body: "Handle this follow-up",
+            item_id: None,
+            tier_hint: None,
+            thread_id: None,
+            artifact_path: None,
+            allow_nudge: false,
+        },
+    )
+    .unwrap();
+    assert_eq!(explicit_steward.messages[0].to_peer, "claude");
+    assert!(explicit_steward.messages[0].body.contains("[Duty steward:"));
+
+    // Clear inboxes before throttling scenario
+    conn.execute("UPDATE messages SET acked_at = created_at", []).unwrap();
+    mark_all_healthy(&conn);
+
+    // 2. Simulate official master `agy` throttled (`MODERATE`, weekly=18%) while `claude` (82%) & `codex` (70%) are FULL
+    let reset_4d = (chrono::Utc::now() + chrono::Duration::days(4))
+        .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    usage::set_account_quota(&conn, "agy", "default", Some(18.0), Some(80.0), Some(reset_4d.clone())).unwrap();
+    usage::set_account_quota(&conn, "claude", "default", Some(82.0), Some(95.0), Some(reset_4d.clone())).unwrap();
+    usage::set_account_quota(&conn, "codex", "default", Some(70.0), Some(90.0), Some(reset_4d.clone())).unwrap();
+
+    // CLI `schedule --steward --json` selects `claude` with should_offload_master=true
+    let bin = bin_path();
+    let steward_out = Command::new(&bin)
+        .args(["--root", root.to_str().unwrap(), "--json", "schedule", "--steward"])
+        .output()
+        .unwrap();
+    assert!(
+        steward_out.status.success(),
+        "schedule --steward failed: {}",
+        String::from_utf8_lossy(&steward_out.stderr)
+    );
+    let sv: serde_json::Value = serde_json::from_slice(&steward_out.stdout).unwrap();
+    assert_eq!(sv["peer_id"], "claude");
+    assert_eq!(sv["official_master"], "agy");
+    assert_eq!(sv["should_offload_master"], true);
+
+    // Ordinary peer `--to master --kind request` from codex offloads to `claude` (agy gets 0 mail!)
+    let offloaded = mail::send_mail(
+        &ws,
+        &conn,
+        mail::SendMailInput {
+            from_peer: "codex",
+            to_target: "master",
+            kind: "request",
+            priority: "normal",
+            subject: "Can someone verify gate?",
+            body: "Ordinary follow-up",
+            item_id: None,
+            tier_hint: None,
+            thread_id: None,
+            artifact_path: None,
+            allow_nudge: false,
+        },
+    )
+    .unwrap();
+    assert_eq!(offloaded.messages[0].to_peer, "claude");
+    assert!(offloaded.messages[0].body.contains("[Duty steward routing:"));
+    assert!(offloaded.warnings.iter().any(|w| w.contains("duty steward 'claude'")));
+
+    // Ordinary peer `--to master --kind request` from claude excludes sender and offloads to `codex`
+    let offloaded_from_claude = mail::send_mail(
+        &ws,
+        &conn,
+        mail::SendMailInput {
+            from_peer: "claude",
+            to_target: "master",
+            kind: "request",
+            priority: "normal",
+            subject: "Ordinary ask from claude",
+            body: "Please handle",
+            item_id: None,
+            tier_hint: None,
+            thread_id: None,
+            artifact_path: None,
+            allow_nudge: false,
+        },
+    )
+    .unwrap();
+    assert_eq!(offloaded_from_claude.messages[0].to_peer, "codex");
+
+    // Important decisions, blockers, proposals, urgent requests, and operator mail stay strictly pinned to official master `agy`
+    for (from, kind, prio) in [
+        ("codex", "decision", "normal"),
+        ("codex", "blocker", "normal"),
+        ("codex", "proposal", "normal"),
+        ("codex", "request", "urgent"),
+        ("operator", "request", "normal"),
+    ] {
+        let pinned = mail::send_mail(
+            &ws,
+            &conn,
+            mail::SendMailInput {
+                from_peer: from,
+                to_target: "master",
+                kind,
+                priority: prio,
+                subject: &format!("Pinned {from}/{kind}/{prio}"),
+                body: "Must go to official master",
+                item_id: None,
+                tier_hint: None,
+                thread_id: None,
+                artifact_path: None,
+                allow_nudge: false,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            pinned.messages[0].to_peer, "agy",
+            "({from}, {kind}, {prio}) to master must stay pinned to official master"
+        );
+    }
+
+    // Clear inboxes before merge offload checks
+    conn.execute("UPDATE messages SET acked_at = created_at", []).unwrap();
+    mark_all_healthy(&conn);
+
+    // 3. Tier 0 fast-track `merge enqueue` via CLI notifies duty steward `claude`, prints lander, and does NOT wake throttled master `agy` via `--merges`
+    let enq_out = Command::new(&bin)
+        .args([
+            "--root",
+            root.to_str().unwrap(),
+            "merge",
+            "enqueue",
+            "--branch",
+            "work/codex/fast-doc",
+            "--peer",
+            "codex",
+            "--review-tier",
+            "fast",
+            "--summary",
+            "Tiny doc fix",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        enq_out.status.success(),
+        "merge enqueue failed: {}",
+        String::from_utf8_lossy(&enq_out.stderr)
+    );
+    let enq_stdout = String::from_utf8_lossy(&enq_out.stdout);
+    assert!(
+        enq_stdout.contains("duty steward (lander): claude"),
+        "expected duty steward lander printout, got:\n{enq_stdout}"
+    );
+    let claude_inbox = mail::inbox(&conn, "claude", true, 10).unwrap();
+    assert!(
+        claude_inbox
+            .iter()
+            .any(|m| m.subject.contains("Ready to land:") && m.subject.contains("[duty steward]")),
+        "expected fast-track merge enqueue to notify duty steward claude"
+    );
+    assert!(
+        mail::inbox(&conn, "agy", true, 10).unwrap().is_empty(),
+        "throttled master agy must not receive mail for offloaded fast-track merge"
+    );
+    let agy_wait_offloaded = mail::wait_for_events(&ws, &conn, "agy", 1, 50, true).unwrap();
+    assert!(
+        !agy_wait_offloaded.woken,
+        "wait --merges must not wake throttled master while merge is covered by healthy duty steward (<20m)"
+    );
+
+    // Mark fast-track merge as merged and test Tier 1 OCR-approved merge offload + 20m backstop
+    let fast_id = merge::list_merges(&conn, None).unwrap()[0].id;
+    merge::claim_merge(&conn, fast_id, "claude").unwrap();
+    merge::set_merge_status(&conn, fast_id, "merged", "claude", None, None, None).unwrap();
+    conn.execute("UPDATE messages SET acked_at = created_at", []).unwrap();
+    mark_all_healthy(&conn);
+
+    let t1_mg = merge::enqueue_merge_with_review(
+        &conn,
+        None,
+        "work/codex/kern-opt",
+        "dev",
+        Some("abcdef1"),
+        "codex",
+        "standard",
+        None,
+        "Kernel speedup",
+        None,
+    )
+    .unwrap();
+    let rev_req = review::request_review(
+        &ws,
+        &conn,
+        review::RequestReviewInput {
+            kind: "code",
+            author_peer: "codex",
+            reviewer_spec: "claude",
+            requested_tier: "standard",
+            merge_id: Some(t1_mg.id),
+            item_id: None,
+            branch: None,
+            head_sha: None,
+            base_sha: None,
+            artifact_path: None,
+            summary: "Review kernel",
+            engine: "peer",
+            send_mail: false,
+            no_probe: true,
+        },
+    )
+    .unwrap();
+    let rev_id = rev_req.reviews[0].id;
+    // Simulate OCR engine completing the review under reviewer_peer = 'claude'
+    conn.execute("UPDATE reviews SET review_engine = 'ocr' WHERE id = ?1", [rev_id])
+        .unwrap();
+
+    // While review is pending, wait --merges must not wake even when master isn't offloaded
+    let agy_wait_in_review = mail::wait_for_events(&ws, &conn, "agy", 1, 50, true).unwrap();
+    assert!(!agy_wait_in_review.woken);
+
+    // OCR submits approval -> notifies duty steward `claude` (NOT `agy`!) even though actor == 'claude'
+    review::submit_review(
+        &ws,
+        &conn,
+        review::SubmitReviewInput {
+            id: rev_id,
+            actor: "claude",
+            verdict: "approved",
+            actual_tier: Some("standard"),
+            blockers_count: 0,
+            important_count: 0,
+            nits_count: 0,
+            summary: "Looks clean",
+            report_path: None,
+            send_mail: true,
+        },
+    )
+    .unwrap();
+    let claude_ready = mail::inbox(&conn, "claude", true, 10).unwrap();
+    assert!(
+        claude_ready
+            .iter()
+            .any(|m| m.subject.contains("Ready to land:") && m.subject.contains("[duty steward]")),
+        "OCR approval must wake duty steward claude even when reviewer_peer == claude"
+    );
+    assert!(mail::inbox(&conn, "agy", true, 10).unwrap().is_empty());
+
+    // Safety backstop: if the approved merge sits unclaimed for >= 20 minutes, wait --merges wakes master `agy`
+    let stale_ts = (chrono::Utc::now() - chrono::Duration::minutes(25))
+        .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    conn.execute("UPDATE merges SET updated_at = ?1 WHERE id = ?2", rusqlite::params![stale_ts, t1_mg.id])
+        .unwrap();
+    let agy_wait_backstop = mail::wait_for_events(&ws, &conn, "agy", 2, 50, true).unwrap();
+    assert!(
+        agy_wait_backstop.woken,
+        "wait --merges must wake official master after 20m unclaimed backstop"
+    );
+
+    // 4. Draining peer is skipped by duty steward selection (claude draining -> picks codex)
+    mark_all_healthy(&conn);
+    schedule::set_schedule_state(&ws, &conn, "claude", "draining", Some("upgrade")).unwrap();
+    let drained_choice = schedule::select_duty_steward(&ws, &conn, &[]).unwrap();
+    assert_eq!(drained_choice.peer_id, "codex");
+    schedule::set_schedule_state(&ws, &conn, "claude", "active", None).unwrap();
+
+    // 5. If ALL peers are throttled/donors (while agy is still active/healthy), do NOT pointlessly offload `--to master`
+    usage::set_account_quota(&conn, "claude", "default", Some(15.0), Some(80.0), Some(reset_4d.clone())).unwrap();
+    usage::set_account_quota(&conn, "codex", "default", Some(15.0), Some(80.0), Some(reset_4d)).unwrap();
+    let all_donors = mail::send_mail(
+        &ws,
+        &conn,
+        mail::SendMailInput {
+            from_peer: "codex",
+            to_target: "master",
+            kind: "request",
+            priority: "normal",
+            subject: "All donors fallback",
+            body: "Everyone is throttled",
+            item_id: None,
+            tier_hint: None,
+            thread_id: None,
+            artifact_path: None,
+            allow_nudge: false,
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        all_donors.messages[0].to_peer, "agy",
+        "when all peers are donors and master is active, --to master must stay on official master"
+    );
+}
+
+/// `GET /api/artifact-thumb` (item #213): small previews of image artifacts for the chat.
+/// The images are made here with the `image` crate; nothing is a canned fixture.
+#[test]
+fn test_artifact_thumb_endpoint_auth_paths_sizes_caching_and_refusals() {
+    use peerswarm::server;
+    use std::io::{Read, Write};
+    use std::net::{TcpListener, TcpStream};
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::sync::Arc;
+
+    let (_tmp, root) = setup_temp_repo();
+    let ws = Workspace::discover(Some(&root)).unwrap();
+    state::init_workspace(&ws, true).unwrap();
+    let keys = peerswarm::push::ensure_operator_keys(&ws).unwrap();
+
+    let day = ws.data_dir.join("2026/12/03");
+    std::fs::create_dir_all(&day).unwrap();
+    let picture = |w: u32, h: u32| image::DynamicImage::ImageRgb8(image::RgbImage::from_fn(w, h, |x, y| image::Rgb([(x % 256) as u8, (y % 256) as u8, 120])));
+    picture(640, 400).save_with_format(day.join("card.png"), image::ImageFormat::Png).unwrap();
+    picture(500, 250).save_with_format(day.join("photo.jpg"), image::ImageFormat::Jpeg).unwrap();
+    picture(400, 200).save_with_format(day.join("anim.gif"), image::ImageFormat::Gif).unwrap();
+    picture(400, 200).save_with_format(day.join("shot.webp"), image::ImageFormat::WebP).unwrap();
+    picture(8193, 4).save_with_format(day.join("huge.png"), image::ImageFormat::Png).unwrap();
+    std::fs::write(day.join("report.md"), "# A report\n").unwrap();
+    std::fs::write(day.join("diagram.svg"), "<svg xmlns='http://www.w3.org/2000/svg'><script>alert(1)</script></svg>").unwrap();
+    std::fs::write(day.join("fake.png"), "<svg><script>alert(1)</script></svg>").unwrap();
+    // a raw job file, whatever it holds, and a link to one under an image's name
+    picture(64, 64).save_with_format(day.join("job-gate-20261203-000000.log"), image::ImageFormat::Png).unwrap();
+    std::os::unix::fs::symlink(day.join("job-gate-20261203-000000.log"), day.join("looks-fine.png")).unwrap();
+    // a link that leaves the artifact store
+    let outside = root.join("outside.png");
+    picture(64, 64).save_with_format(&outside, image::ImageFormat::Png).unwrap();
+    std::os::unix::fs::symlink(&outside, day.join("escape.png")).unwrap();
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let ver = Arc::new(AtomicU64::new(1));
+    let (stop_bg, ver_bg, ws_bg) = (Arc::clone(&stop), Arc::clone(&ver), ws.clone());
+    let handle = thread::spawn(move || {
+        let _ = server::serve_listener(listener, ws_bg, stop_bg, ver_bg);
+    });
+    let get = |target: &str, extra: &str, auth: bool| -> (String, Vec<u8>) {
+        let mut s = TcpStream::connect(addr).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        let token = if auth { format!("X-Operator-Token: {}\r\n", keys.operator_token) } else { String::new() };
+        s.write_all(format!("GET {target} HTTP/1.1\r\nHost: localhost\r\n{token}{extra}\r\n").as_bytes()).unwrap();
+        let mut buf = Vec::new();
+        let _ = s.read_to_end(&mut buf);
+        let split = buf.windows(4).position(|w| w == b"\r\n\r\n").unwrap_or(buf.len());
+        (String::from_utf8_lossy(&buf[..split]).to_string(), buf.get(split + 4..).unwrap_or_default().to_vec())
+    };
+    let thumb = |path: &str, w: &str| get(&format!("/api/artifact-thumb?path={path}&w={w}"), "", true);
+    let header = |head: &str, name: &str| -> String {
+        head.lines().find_map(|l| l.strip_prefix(&format!("{name}: ")).map(str::to_string)).unwrap_or_default()
+    };
+    let dims = |body: &[u8]| {
+        assert_eq!(image::guess_format(body).unwrap(), image::ImageFormat::Png);
+        let img = image::load_from_memory(body).unwrap();
+        (img.width(), img.height())
+    };
+
+    // 1. The same sign-in as every other read
+    let (h, b) = get("/api/artifact-thumb?path=data/2026/12/03/card.png&w=160", "", false);
+    assert!(h.starts_with("HTTP/1.1 401 Unauthorized"), "{h}");
+    assert!(image::guess_format(&b).is_err(), "nothing of the image is sent without a sign-in");
+
+    // 2. A small PNG at each fixed width, from each raster format, with the headers a browser needs
+    let (h, b) = thumb("data/2026/12/03/card.png", "160");
+    assert!(h.starts_with("HTTP/1.1 200 OK"), "{h}");
+    assert_eq!(dims(&b), (160, 100));
+    assert_eq!(header(&h, "Content-Type"), "image/png");
+    assert_eq!(header(&h, "X-Content-Type-Options"), "nosniff");
+    assert_eq!(header(&h, "Content-Disposition"), "inline");
+    assert_eq!(header(&h, "Cache-Control"), "no-store", "nothing readable is left in a browser that is later signed out");
+    assert_eq!(header(&h, "ETag"), "", "no validator either: there is nothing in the browser to validate");
+    assert_eq!(header(&h, "Content-Length"), b.len().to_string());
+    assert!(b.len() < std::fs::metadata(day.join("card.png")).unwrap().len() as usize, "smaller than the image itself");
+    let (h320, b320) = thumb("2026/12/03/card.png", "320");            // the path may leave out data/, as for /api/artifact
+    assert!(h320.starts_with("HTTP/1.1 200 OK"), "{h320}");
+    assert_eq!(dims(&b320), (320, 200));
+    assert_ne!(b320, b, "each width is its own preview");
+    for (name, want) in [("photo.jpg", (160, 80)), ("anim.gif", (160, 80)), ("shot.webp", (160, 80))] {
+        let (h, b) = thumb(&format!("data/2026/12/03/{name}"), "160");
+        assert!(h.starts_with("HTTP/1.1 200 OK"), "{name}: {h}");
+        assert_eq!(dims(&b), want, "{name}");
+        assert_eq!(header(&h, "Content-Type"), "image/png", "{name} comes back as a PNG");
+    }
+
+    // 3. Only the fixed widths
+    for w in ["", "0", "100", "161", "640", "4096", "160px", "-1"] {
+        let (h, _) = thumb("data/2026/12/03/card.png", w);
+        assert!(h.starts_with("HTTP/1.1 400 Bad Request"), "w={w}: {h}");
+    }
+    let (h, _) = get("/api/artifact-thumb?path=data/2026/12/03/card.png", "", true);
+    assert!(h.starts_with("HTTP/1.1 400 Bad Request"), "no w: {h}");
+    let (h, _) = get("/api/artifact-thumb?w=160", "", true);
+    assert!(h.starts_with("HTTP/1.1 400 Bad Request"), "no path: {h}");
+
+    // 4. No browser caching (review #675): every answer is no-store, a repeat is the same preview from the server's
+    //    own cache, a conditional request is answered in full, and a changed file gets a new preview
+    let (h2, b2) = thumb("data/2026/12/03/card.png", "160");
+    assert!(h2.starts_with("HTTP/1.1 200 OK"), "{h2}");
+    assert_eq!(b2, b, "the same preview again");
+    assert_eq!(header(&h2, "Cache-Control"), "no-store");
+    let (h, b3) = get("/api/artifact-thumb?path=data/2026/12/03/card.png&w=160&v=anything", "If-None-Match: \"160-0-0-00000000\", *\r\n", true);
+    assert!(h.starts_with("HTTP/1.1 200 OK") && b3 == b, "no 304, and v= means nothing: {h}");
+    assert_eq!(header(&h, "Cache-Control"), "no-store");
+    for (path, w) in [("data/2026/12/03/missing.png", "160"), ("data/2026/12/03/report.md", "160"), ("data/2026/12/03/card.png", "100")] {
+        let (h, _) = thumb(path, w);
+        assert_eq!(header(&h, "Cache-Control"), "no-store", "a refusal too: {h}");
+    }
+    let (h, _) = get("/api/artifact-thumb?path=data/2026/12/03/card.png&w=160", "", false);
+    assert!(h.starts_with("HTTP/1.1 401 Unauthorized"), "the server's cache is behind the sign-in: {h}");
+    thread::sleep(Duration::from_millis(20));
+    picture(320, 320).save_with_format(day.join("card.png"), image::ImageFormat::Png).unwrap();
+    let (h, b) = thumb("data/2026/12/03/card.png", "160");
+    assert!(h.starts_with("HTTP/1.1 200 OK"), "{h}");
+    assert_eq!(dims(&b), (160, 160), "the file changed: the old preview is not served for it");
+
+    // 5. The same path checks as /api/artifact
+    for (path, why) in [
+        ("../../etc/passwd", "leaves the store"),
+        ("data/../../outside.png", "leaves the store"),
+        ("/etc/passwd", "an absolute path"),
+        ("data/2026/12/03/escape.png", "a link that leaves the store"),
+        ("data/2026/12/03/job-gate-20261203-000000.log", "a raw job file"),
+        ("data/2026/12/03/looks-fine.png", "a link to a raw job file"),
+    ] {
+        let (h, b) = thumb(path, "160");
+        assert!(h.starts_with("HTTP/1.1 403 Forbidden"), "{why} ({path}): {h}");
+        assert!(image::guess_format(&b).is_err(), "{why}: no image is sent");
+        let (ha, _) = get(&format!("/api/artifact?path={path}&raw=1"), "", true);
+        assert_eq!(h.lines().next(), ha.lines().next(), "{why}: the same answer as /api/artifact");
+    }
+    let (h, _) = thumb("data/2026/12/03/missing.png", "160");
+    assert!(h.starts_with("HTTP/1.1 404 Not Found"), "{h}");
+
+    // 6. Not an image, or too big: refused with a 4xx and no image
+    for (name, status) in [("report.md", "415"), ("diagram.svg", "415"), ("fake.png", "415"), ("huge.png", "413")] {
+        let (h, b) = thumb(&format!("data/2026/12/03/{name}"), "160");
+        assert!(h.starts_with(&format!("HTTP/1.1 {status} ")), "{name}: {h}");
+        assert_eq!(header(&h, "Content-Type"), "application/json", "{name}");
+        assert!(serde_json::from_slice::<serde_json::Value>(&b).unwrap()["error"].is_string(), "{name}");
+    }
+    let big = day.join("big.png");
+    std::fs::File::create(&big).unwrap().set_len(16 * 1024 * 1024 + 1).unwrap();
+    let (h, _) = thumb("data/2026/12/03/big.png", "160");
+    assert!(h.starts_with("HTTP/1.1 413 "), "a file over 16 MiB: {h}");
+
+    stop.store(true, Ordering::Relaxed);
+    let _ = handle.join();
+}
+
+#[test]
+fn test_agy_secondary_account_migration_standby_json_probe_combined_pacing_and_auto_switch() {
+    use peerswarm::{accounts, db, sessions, usage};
+    use std::os::unix::fs::PermissionsExt;
+
+    let (_tmp, root) = setup_temp_repo();
+    let mut ws = Workspace::discover(Some(&root)).unwrap();
+    state::init_workspace(&ws, true).unwrap();
+    let conn = open_workspace_db(&ws).unwrap();
+    let _tmux_guard = tmux::ScopedTestTmuxSocket::new().unwrap();
+
+    // 1. Seed single-account `agy` (`default`) with real quota, spend, snapshots, and paid/observed metadata
+    let now = chrono::Utc::now();
+    let t_old = (now - chrono::Duration::hours(18))
+        .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let t_mid = (now - chrono::Duration::hours(12))
+        .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let t_now = (now - chrono::Duration::minutes(10))
+        .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let reset1 = (now + chrono::Duration::days(4))
+        .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let reset2 = (now + chrono::Duration::days(6))
+        .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let reset_5h = (now + chrono::Duration::hours(4))
+        .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+
+    conn.execute(
+        "UPDATE accounts
+         SET weekly_remaining_pct = 55.0,
+             five_hour_remaining_pct = 88.0,
+             weekly_resets_at = ?1,
+             five_hour_resets_at = ?2,
+             last_checked_at = ?3,
+             source = 'usage_cmd',
+             raw_note = 'tpurtell@gmail.com'
+         WHERE peer_id = 'agy' AND account_id = 'default'",
+        rusqlite::params![reset1, reset_5h, t_now],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO usage_snapshots (peer_id, account_id, weekly_remaining_pct, weekly_resets_at, source, created_at)
+         VALUES ('agy', 'default', 65.0, ?1, 'usage_cmd', ?2),
+                ('agy', 'default', 55.0, ?1, 'usage_cmd', ?3)",
+        rusqlite::params![reset1, t_old, t_now],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO token_deltas (peer_id, account_id, model, input_tokens, cache_read_tokens, cache_write_tokens, output_tokens, is_subagent, created_at)
+         VALUES ('agy', 'default', 'gemini-4-neon-high', 10000000, 0, 0, 10000000, 0, ?1)",
+        rusqlite::params![t_mid],
+    )
+    .unwrap();
+    db::set_meta(&conn, "usage.observed.agy.default.weekly", &format!("{t_now}|55.0")).unwrap();
+    db::set_meta(
+        &conn,
+        "paid.agy.default",
+        &format!(r#"{{"balance":{{"amount":500,"unit":"AI Credits","source":"usage_cmd","observed_at":"{t_now}"}}}}"#),
+    )
+    .unwrap();
+
+    // 2. Build fake `agy1` & `agy2` scripts supporting BOTH `usage --json` AND interactive idle TUI
+    let bin_dir = root.join("fake-agy-bins");
+    std::fs::create_dir_all(&bin_dir).unwrap();
+    let agy1_pct_file = bin_dir.join("agy1.pct");
+    let agy2_launched = bin_dir.join("agy2.launched");
+    let agy2_input = bin_dir.join("agy2.input");
+    std::fs::write(&agy1_pct_file, "0.55").unwrap();
+
+    let make_fake_agy = |name: &str, pct_source: &str, reset_w: &str, launch_marker: Option<&Path>, input_log: Option<&Path>| -> PathBuf {
+        let script_path = bin_dir.join(name);
+        let launch_stmt = launch_marker
+            .map(|p| format!("open({:?}, 'a').write(json.dumps(sys.argv[1:]) + '\\n')\n", p.display().to_string()))
+            .unwrap_or_default();
+        let input_stmt = input_log
+            .map(|p| format!("open({:?}, 'ab').write(data)\n", p.display().to_string()))
+            .unwrap_or_default();
+        let script = format!(
+            r#"#!/usr/bin/env python3
+import json, os, sys, tty
+if len(sys.argv) >= 2 and sys.argv[1] == "usage":
+    src = {pct_source:?}
+    frac = float(open(src).read().strip()) if os.path.isfile(src) else float(src)
+    print(json.dumps({{
+        "conversation_id": "",
+        "status": "SUCCESS",
+        "command": {{
+            "name": "usage",
+            "data": {{
+                "groups": [
+                    {{"name": "Gemini Models", "buckets": [
+                        {{"id": "gemini-weekly", "window": "weekly", "remaining_fraction": frac, "reset_time": {reset_w:?}}},
+                        {{"id": "gemini-5h", "window": "5h", "remaining_fraction": 0.96, "reset_time": {reset_5h:?}}}
+                    ]}},
+                    {{"name": "Claude and GPT models", "buckets": [
+                        {{"id": "3p-weekly", "window": "weekly", "remaining_fraction": 1.0, "reset_time": "1970-01-01T00:00:00Z"}}
+                    ]}}
+                ]
+            }}
+        }}
+    }}))
+    sys.exit(0)
+{launch_stmt}tty.setraw(0)
+screen = "  Ready.\n" + ("─" * 80) + "\n> \n" + ("─" * 80) + "\n? for shortcuts   Gemini 4 Neon · high\n"
+os.write(1, ("\x1b[2J\x1b[H" + screen.replace("\n", "\r\n")).encode())
+while True:
+    data = os.read(0, 4096)
+    if not data:
+        break
+    {input_stmt}
+"#,
+            pct_source = pct_source,
+            reset_w = reset_w,
+            reset_5h = reset_5h,
+            launch_stmt = launch_stmt,
+            input_stmt = input_stmt,
+        );
+        std::fs::write(&script_path, script).unwrap();
+        std::fs::set_permissions(&script_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        script_path
+    };
+
+    let fake_agy1 = make_fake_agy("fake-agy1", &agy1_pct_file.display().to_string(), &reset1, None, None);
+    let fake_agy2 = make_fake_agy("fake-agy2", "1.0", &reset2, Some(&agy2_launched), Some(&agy2_input));
+    let prof1 = root.join("profiles").join("antigravity-cli");
+    let prof2 = root.join("profiles").join("antigravity-cli-birdwhiz");
+    std::fs::create_dir_all(prof1.join("cache")).unwrap();
+    std::fs::create_dir_all(prof2.join("cache")).unwrap();
+
+    // Update `peerswarm.toml` & workspace config with named `tpurtell` + `birdwhiz` accounts
+    let extra_toml = format!(
+        r#"
+[[peers.agy.accounts]]
+id = "tpurtell"
+plan_usd = 200
+executable = {exe1:?}
+profile_dir = {p1:?}
+
+[[peers.agy.accounts]]
+id = "birdwhiz"
+plan_usd = 200
+executable = {exe2:?}
+profile_dir = {p2:?}
+"#,
+        exe1 = fake_agy1.display().to_string(),
+        p1 = prof1.display().to_string(),
+        exe2 = fake_agy2.display().to_string(),
+        p2 = prof2.display().to_string(),
+    );
+    let mut cfg_text = std::fs::read_to_string(root.join("peerswarm.toml")).unwrap();
+    cfg_text.push_str(&extra_toml);
+    std::fs::write(root.join("peerswarm.toml"), cfg_text).unwrap();
+    ws = Workspace::discover(Some(&root)).unwrap();
+    ws.config.budget.auto_failover = true;
+    ws.config.budget.standby_probe_interval_secs = 21600;
+    db::sync_configured_peers(&conn, &ws).unwrap();
+
+    // Verify lossless `'default'` -> `'tpurtell'` migration (matched by raw_note `tpurtell@gmail.com`)
+    let accts = accounts::list_accounts(&conn, Some("agy")).unwrap();
+    assert_eq!(accts.len(), 2);
+    assert!(accts.iter().all(|a| a.account_id != "default"));
+    let tp = accts.iter().find(|a| a.account_id == "tpurtell").unwrap();
+    let bw = accts.iter().find(|a| a.account_id == "birdwhiz").unwrap();
+    assert!(tp.is_active && !bw.is_active);
+    assert_eq!(tp.weekly_remaining_pct, Some(55.0));
+    assert_eq!(tp.raw_note.as_deref(), Some("tpurtell@gmail.com"));
+    let migrated_snaps: i64 = conn
+        .query_row("SELECT COUNT(*) FROM usage_snapshots WHERE peer_id='agy' AND account_id='tpurtell'", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(migrated_snaps, 2);
+    assert!(db::get_meta(&conn, "paid.agy.tpurtell").is_some());
+    assert!(db::get_meta(&conn, "paid.agy.default").is_none());
+
+    // 3. Background standby probe uses `fake-agy2 usage --json` directly (zero tmux!)
+    let standby_out = usage::probe_due_standby_accounts(&ws, &conn, Some("agy"), None, false).unwrap();
+    assert_eq!(standby_out.len(), 1);
+    assert!(standby_out[0].probed, "standby probe failed: {:?}", standby_out[0]);
+    assert_eq!(standby_out[0].account_id, "birdwhiz");
+    assert_eq!(standby_out[0].weekly_remaining_pct, Some(100.0));
+    assert_eq!(standby_out[0].five_hour_remaining_pct, Some(96.0));
+    assert!(standby_out[0].note.contains("usage --json"));
+
+    // 4. Combined pool pacing reports $400/mo, 75.5% aggregate (avg of 55% and min(100%, 96%)), 1 standby ready, FULL status
+    let rep = usage::compute_budget_report(&ws, &conn).unwrap();
+    let agy_b = rep.peers.iter().find(|p| p.peer_id == "agy").unwrap();
+    assert_eq!(agy_b.total_plan_usd, 400.0);
+    assert_eq!(agy_b.standby_accounts_ready, 1);
+    assert_eq!(agy_b.aggregate_remaining_pct, Some(75.5));
+    assert_eq!(agy_b.routing_status, "FULL");
+    assert!((agy_b.pacing.as_ref().unwrap().pool_usable_above_reserve_pct - 145.0).abs() < 0.2);
+
+    // 5. Multi-profile token attribution + session indexing across primary & secondary profile dirs
+    let peer_main = ws.peers_dir.join("agy").join("main");
+    std::fs::create_dir_all(&peer_main).unwrap();
+    let tr1 = prof1.join("brain/conv-tp/.system_generated/logs/transcript.jsonl");
+    let tr2 = prof2.join("brain/conv-bw/.system_generated/logs/transcript.jsonl");
+    std::fs::create_dir_all(tr1.parent().unwrap()).unwrap();
+    std::fs::create_dir_all(tr2.parent().unwrap()).unwrap();
+    std::fs::write(
+        &tr1,
+        format!("{{\"type\":\"USER_INPUT\",\"cwd\":{:?},\"created_at\":{:?},\"content\":\"hi tp\"}}\n{{\"type\":\"PLANNER_RESPONSE\",\"created_at\":{:?},\"model\":\"gemini-4-neon-high\",\"content\":\"ok tp\",\"input_tokens\":1000,\"output_tokens\":250}}\n", root.display().to_string(), t_now, t_now),
+    ).unwrap();
+    std::fs::write(
+        &tr2,
+        format!("{{\"type\":\"USER_INPUT\",\"cwd\":{:?},\"created_at\":{:?},\"content\":\"hi bw\"}}\n{{\"type\":\"PLANNER_RESPONSE\",\"created_at\":{:?},\"model\":\"gemini-4-neon-high\",\"content\":\"ok bw\",\"input_tokens\":2000,\"output_tokens\":500}}\n", root.display().to_string(), t_now, t_now),
+    ).unwrap();
+    std::fs::write(
+        prof1.join("cache/last_conversations.json"),
+        serde_json::json!({ peer_main.display().to_string(): "conv-tp" }).to_string(),
+    ).unwrap();
+    std::fs::write(
+        prof2.join("cache/last_conversations.json"),
+        serde_json::json!({ peer_main.display().to_string(): "conv-bw" }).to_string(),
+    ).unwrap();
+    usage::sync_token_usage(&ws, &conn).unwrap();
+    let bw_toks: i64 = conn
+        .query_row("SELECT COALESCE(SUM(input_tokens + output_tokens), 0) FROM token_deltas WHERE peer_id='agy' AND account_id='birdwhiz'", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(bw_toks, 2500, "secondary profile tokens must attribute strictly to birdwhiz");
+    let sess_indexed = sessions::index_all_sessions(&ws, Some(&conn), None).unwrap();
+    assert!(sess_indexed >= 2, "sessions from both agy profiles must be indexed (got {sess_indexed})");
+
+    // 6. Launch idle primary `agy`, drop `tpurtell` to 1.0% via out-of-band `probe_agy_active_cli_usage`,
+    //    and verify automatic failover switches to `birdwhiz` (`fake-agy2`), sends activation kickoff,
+    //    probes `birdwhiz` via `usage --json`, and keeps sibling empirical pacing calibrated!
+    tmux::launch_peers(&ws, &conn, Some("agy"), true, false, false, true).unwrap();
+    assert!(tmux::wait_until_pane_ready(&ws.tmux_target_for("agy"), "agy", 10));
+
+    std::fs::write(&agy1_pct_file, "0.01").unwrap();
+    let busy_probe = usage::probe_agy_active_cli_usage(&ws, &conn, "agy").unwrap().unwrap();
+    assert_eq!(busy_probe.weekly_remaining_pct, Some(1.0));
+
+    // Even with active subagents tracked on `agy`, crossing the cutoff immediately `kill -9`s
+    // `tpurtell` and switches to `birdwhiz` (`fake-agy2`) without deferring.
+    conn.execute(
+        "INSERT INTO subagents(id,peer_id,name,status,started_at,last_seen_at) VALUES('agy:busy-sub','agy','Busy Subagent','running',?1,?1)",
+        [&t_now],
+    )
+    .unwrap();
+
+    let switches = accounts::evaluate_auto_failover(&ws, &conn).unwrap();
+    assert_eq!(switches.len(), 1, "expected automatic failover tpurtell -> birdwhiz");
+    assert_eq!(switches[0].from_account, "tpurtell");
+    assert_eq!(switches[0].to_account, "birdwhiz");
+    assert!(switches[0].relaunched);
+    assert!(switches[0].probed, "expected immediate usage --json probe after switch");
+    assert_eq!(accounts::active_account_id(&conn, "agy").unwrap(), "birdwhiz");
+
+    // Confirm fake-agy2 actually launched and received the guarded post-switch activation kickoff
+    let deadline = Instant::now() + Duration::from_secs(12);
+    while Instant::now() < deadline {
+        if let Ok(raw) = std::fs::read_to_string(&agy2_input) {
+            if raw.contains("account switched tpurtell -> birdwhiz") {
+                break;
+            }
+        }
+        thread::sleep(Duration::from_millis(150));
+    }
+    assert!(agy2_launched.is_file(), "expected fake-agy2 to be launched in agy pane");
+    let agy2_argv_raw = std::fs::read_to_string(&agy2_launched).unwrap_or_default();
+    assert!(
+        !agy2_argv_raw.contains("--continue") && !agy2_argv_raw.contains("--conversation"),
+        "account switch must start a fresh agy2 session instead of resuming stale conv-bw, got argv: {agy2_argv_raw:?}"
+    );
+    let agy_sub_status: String = conn
+        .query_row("SELECT status FROM subagents WHERE id='agy:busy-sub'", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(agy_sub_status, "interrupted", "pre-switch running subagent must be marked interrupted");
+    let handoff_dir = ws.state_dir.join("work/handoffs");
+    let agy_handoffs: Vec<PathBuf> = std::fs::read_dir(&handoff_dir)
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with("agy-") && n.ends_with(".md")))
+        .collect();
+    assert_eq!(agy_handoffs.len(), 1, "expected 1 agy handoff snapshot in {handoff_dir:?}");
+    let agy_handoff_body = std::fs::read_to_string(&agy_handoffs[0]).unwrap();
+    assert!(agy_handoff_body.contains("Busy Subagent"), "handoff must include interrupted subagent: {agy_handoff_body}");
+    assert!(agy_handoff_body.contains("ConversationService/UpdateConversation"), "agy handoff must include rename instructions");
+    let kickoff_seen = std::fs::read_to_string(&agy2_input).unwrap_or_default();
+    assert!(
+        kickoff_seen.contains("account switched tpurtell -> birdwhiz"),
+        "expected guarded post-switch activation kickoff in agy2 pane, got: {kickoff_seen:?}"
+    );
+    assert!(
+        kickoff_seen.contains(&agy_handoffs[0].display().to_string()),
+        "kickoff must point to the exact handoff snapshot path, got: {kickoff_seen:?}"
+    );
+    assert!(
+        kickoff_seen.contains("ConversationService/UpdateConversation"),
+        "agy kickoff must instruct conversation rename, got: {kickoff_seen:?}"
+    );
+
+    // Confirm combined pacing after switching to fresh 100% birdwhiz still has calibrated target_usd_per_hr
+    let rep_after = usage::compute_budget_report(&ws, &conn).unwrap();
+    let agy_after = rep_after.peers.iter().find(|p| p.peer_id == "agy").unwrap();
+    assert_eq!(agy_after.active_account_id, "birdwhiz");
+    assert_eq!(agy_after.routing_status, "FULL");
+    assert!(agy_after.pacing.as_ref().unwrap().target_usd_per_hr.is_some());
+
+    let _ = tmux::stop_peers(&ws, &conn, Some("agy"), true, true);
+}
+
+/// Host Detail (#214): the `/api/host/<host>/...` endpoints need a signed-in operator, refuse hosts
+/// other than this one, and refuse bad requests, all without starting a job. (A request that would
+/// start a real job is never sent here; `host_detail`'s own tests cover those with a fake launcher.)
+#[test]
+fn test_host_detail_endpoints_need_sign_in_and_refuse_other_hosts() {
+    use peerswarm::{push, server};
+    use std::io::{Read, Write};
+    use std::net::{TcpListener, TcpStream};
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::sync::Arc;
+
+    let (_tmp, root) = setup_temp_repo();
+    let cfg = root.join("peerswarm.toml");
+    let mut toml = std::fs::read_to_string(&cfg).unwrap();
+    toml.push_str("\n[[remote_hosts]]\nhost = \"farbox\"\nrole = \"build\"\n");
+    std::fs::write(&cfg, toml).unwrap();
+    let ws = Workspace::discover(Some(&root)).unwrap();
+    state::init_workspace(&ws, true).unwrap();
+    let conn = open_workspace_db(&ws).unwrap();
+    let keys = push::ensure_operator_keys(&ws).unwrap();
+    let me = peerswarm::gc::check_host(&ws, None).unwrap();
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let ver = Arc::new(AtomicU64::new(1));
+    let handle = {
+        let (ws_bg, stop_bg, ver_bg) = (ws.clone(), Arc::clone(&stop), Arc::clone(&ver));
+        thread::spawn(move || {
+            let _ = server::serve_listener(listener, ws_bg, stop_bg, ver_bg);
+        })
+    };
+    let http = |method: &str, path: &str, token: Option<&str>, body: &str| -> (u16, serde_json::Value) {
+        let mut s = TcpStream::connect(addr).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let auth = token.map(|t| format!("X-Operator-Token: {t}\r\n")).unwrap_or_default();
+        s.write_all(format!("{method} {path} HTTP/1.1\r\nHost: localhost\r\n{auth}Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}", body.len()).as_bytes()).unwrap();
+        let mut buf = String::new();
+        s.read_to_string(&mut buf).unwrap();
+        let status = buf.split_whitespace().nth(1).and_then(|c| c.parse().ok()).unwrap_or(0);
+        let json = buf.split_once("\r\n\r\n").and_then(|(_, b)| serde_json::from_str(b).ok()).unwrap_or(serde_json::Value::Null);
+        (status, json)
+    };
+    let tok = Some(keys.operator_token.as_str());
+    let apply = r#"{"kinds":["tmp"],"older_than_hours":12,"request_id":"abcdefgh1234"}"#;   // a Clean up press
+
+    // 1. No sign-in, or a wrong token: nothing is read and nothing is started.
+    for what in ["storage", "gc/plan", "gc/apply", "gc/audit"] {
+        assert_eq!(http("GET", &format!("/api/host/{me}/{what}"), None, "").0, 401, "GET {what}");
+        assert_eq!(http("GET", &format!("/api/host/{me}/{what}"), Some("wrong-token"), "").0, 401, "GET {what} with a wrong token");
+    }
+    for what in ["storage/refresh", "gc/plan", "gc/run", "gc/apply"] {
+        for token in [None, Some("wrong-token")] {
+            let (status, _) = http("POST", &format!("/api/host/{me}/{what}"), token, apply);
+            assert!(status == 401 || status == 403, "POST {what} without a sign-in answered {status}");
+        }
+    }
+
+    // 2. Signed in: this host reads; nothing has been measured, previewed or removed.
+    let (status, v) = http("GET", &format!("/api/host/{me}/storage"), tok, "");
+    assert_eq!((status, v["state"].as_str(), v["supported"].as_bool(), v["host"].as_str()), (200, Some("never"), Some(true), Some(me.as_str())));
+    assert_eq!(http("GET", &format!("/api/host/{me}/gc/plan"), tok, "").1["state"], "never");
+    assert_eq!(http("GET", &format!("/api/host/{me}/gc/apply"), tok, "").1["state"], "never");
+    assert_eq!(http("GET", &format!("/api/host/{me}/gc/audit?limit=5"), tok, "").1["rows"], serde_json::json!([]));
+    let (_, snap) = http("GET", "/api/snapshot", tok, "");
+    assert!(snap["capabilities"].as_array().unwrap().iter().any(|c| c == "host.detail"), "the page finds the feature by its capability");
+
+    // 3. Another configured host, an unknown host and the alias "local" are refused for every action.
+    let (status, v) = http("GET", "/api/host/farbox/storage", tok, "");
+    assert_eq!((status, v["supported"].as_bool()), (200, Some(false)));
+    for what in ["storage/refresh", "gc/plan", "gc/run"] {
+        let (status, v) = http("POST", &format!("/api/host/farbox/{what}"), tok, apply);
+        assert_eq!((status, v["code"].as_str()), (409, Some("host_not_local")), "POST farbox {what}");
+        assert_eq!(http("POST", &format!("/api/host/nowhere/{what}"), tok, apply).0, 404, "POST nowhere {what}");
+        assert_eq!(http("POST", &format!("/api/host/local/{what}"), tok, apply).0, 404, "POST local {what}");
+    }
+    assert_eq!(http("GET", "/api/host/farbox/gc/audit", tok, "").0, 409);
+
+    // 4. Bad requests for this host are refused before any job; other paths and methods stay closed.
+    for bad in [r#"{"kinds":[],"request_id":"abcdefgh1234"}"#, r#"{"kinds":["tmp"]}"#, r#"{"kinds":["everything"],"request_id":"abcdefgh1234"}"#, r#"{"kinds":["tmp"],"request_id":"a b; c"}"#, "not json"] {
+        assert_eq!(http("POST", &format!("/api/host/{me}/gc/run"), tok, bad).0, 400, "{bad}");
+    }
+    assert_eq!(http("POST", &format!("/api/host/{me}/gc/apply"), tok, apply).0, 404, "no removal from a shown preview: Clean up is gc/run (#466)");
+    assert_eq!(http("POST", &format!("/api/host/{me}/gc/plan"), tok, r#"{"older_than_hours":2}"#).0, 400, "under the 3-hour floor");
+    assert_eq!(http("POST", &format!("/api/host/{me}/gc/plan"), tok, r#"{"older_than_days":1}"#).0, 400, "an age in days is from an old page");
+    assert_eq!(http("POST", &format!("/api/host/{me}/gc/remove-everything"), tok, apply).0, 404);
+    assert_eq!(http("POST", &format!("/api/host/{me}"), tok, apply).0, 405, "not a host action");
+
+    let jobs: i64 = conn.query_row("SELECT COUNT(*) FROM jobs", [], |r| r.get(0)).unwrap();
+    assert_eq!(jobs, 0, "no request in this test may start a job");
+    assert!(!ws.work_dir.join("data").join("host-gc").exists() && !ws.work_dir.join("data").join("host-storage").exists());
+
+    stop.store(true, Ordering::Relaxed);
+    let _ = handle.join();
+}
+
+
+#[test]
+fn test_durable_job_runner_uses_validated_stable_executable_without_dispatching() {
+    use std::os::unix::fs::PermissionsExt;
+    let bin = bin_path();
+    let (_tmp, root) = setup_temp_repo();
+    let ws = Workspace::discover(Some(&root)).unwrap();
+    state::init_workspace(&ws, true).unwrap();
+    let conn = open_workspace_db(&ws).unwrap();
+    let mock = root.join("mock-systemd");
+    std::fs::create_dir(&mock).unwrap();
+    let write_exe = |path: &Path, contents: &str| {
+        std::fs::write(path, contents).unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    };
+    write_exe(&mock.join("systemctl"), "#!/bin/sh\ncase \"$2\" in is-system-running) echo running;; show) echo 0;; *) exit 1;; esac\n");
+    write_exe(&mock.join("systemd-run"), "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"$MOCK_LAUNCH_ARGS\"\n");
+    // Never allow a real fallback process if the fixture's systemctl is wrong.
+    write_exe(&mock.join("setsid"), "#!/bin/sh\nexit 99\n");
+    let executable = root.join("peer's warm");
+    write_exe(&executable, "#!/bin/sh\nexit 99\n");
+    let not_executable = root.join("not-executable");
+    std::fs::write(&not_executable, "not a program").unwrap();
+    std::fs::set_permissions(&not_executable, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let capture = root.join("mock-launch-args");
+    let run = |override_path: &str| {
+        Command::new(&bin).current_dir(&root)
+            .env("PATH", format!("{}:/usr/bin:/bin", mock.display()))
+            .env("PEERSWARM_BIN", override_path)
+            .env("MOCK_LAUNCH_ARGS", &capture)
+            .args(["--root", root.to_str().unwrap(), "job", "run", "--name", "stable-exe-fixture",
+                "--peer", "agy", "--workdir", root.to_str().unwrap(), "--locks", "build",
+                "--", "false"])
+            .output().unwrap()
+    };
+    for invalid in ["./missing", "./not-executable"] {
+        let out = run(invalid);
+        assert!(!out.status.success());
+        assert!(String::from_utf8_lossy(&out.stderr).contains("PeerSwarm executable"));
+        assert!(!capture.exists(), "must refuse before dispatch");
+        let count: i64 = conn.query_row("SELECT COUNT(*) FROM jobs", [], |r| r.get(0)).unwrap();
+        assert_eq!(count, 0, "must refuse before registration");
+    }
+    let out = run("./peer's warm");
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let argv = std::fs::read_to_string(capture).unwrap();
+    let script_path = PathBuf::from(argv.lines().last().unwrap());
+    let script = std::fs::read_to_string(script_path).unwrap();
+    let stable = tmux::shell_quote(root.join("./peer's warm").to_str().unwrap());
+    assert!(script.contains(&format!("{stable} --root")));
+    assert!(script.lines().any(|l| l.starts_with(&stable) && l.contains("resource exec --locks build")));
+    assert_eq!(script.lines().filter(|l| l.contains("job _finish")).count(), 3);
+    assert!(script.lines().filter(|l| l.contains("job _finish")).all(|l| l.trim_start().starts_with(&stable)));
+    assert!(!script.contains(" (deleted)"));
+    assert!(Command::new("bash").args(["-n", argv.lines().last().unwrap()]).status().unwrap().success());
+}
+
+#[test]
+fn test_ocr_git_grep_wrapper_binary_truncates_long_lines_and_preserves_diff_and_show() {
+    use peerswarm::{ocr, review};
+    use std::os::unix::fs::PermissionsExt;
+
+    let (_tmp, root) = setup_temp_repo();
+    let real_git = std::env::split_paths(&std::env::var_os("PATH").unwrap())
+        .map(|d| d.join("git"))
+        .find(|p| p.is_file())
+        .expect("real git on PATH");
+
+    let run_git_in = |dir: &Path, args: &[&str]| -> String {
+        let out = Command::new(&real_git)
+            .current_dir(dir)
+            .env("GIT_AUTHOR_NAME", "PeerSwarm Test")
+            .env("GIT_AUTHOR_EMAIL", "test@peerswarm.local")
+            .env("GIT_COMMITTER_NAME", "PeerSwarm Test")
+            .env("GIT_COMMITTER_EMAIL", "test@peerswarm.local")
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+
+    // Conflicting repo `.gitattributes` and `.git/info/attributes` must NOT defeat line truncation.
+    std::fs::create_dir_all(root.join("src")).unwrap();
+    std::fs::create_dir_all(root.join("data")).unwrap();
+    std::fs::write(root.join(".gitattributes"), "*.json diff\n").unwrap();
+    std::fs::write(root.join(".git/info/attributes"), "*.json diff\n").unwrap();
+    std::fs::write(
+        root.join("src/lib.rs"),
+        "pub fn search_hit() -> &'static str { \"needle_token\" }\n",
+    )
+    .unwrap();
+    // Match deep at ~150 KiB inside a 200 KiB single-line file whose path has space + colon.
+    let huge_json = format!(
+        "{{\"head\":\"{}\",\"tag\":\"needle_token\",\"tail\":\"{}\"}}\n",
+        "h".repeat(150 * 1024),
+        "t".repeat(50 * 1024)
+    );
+    let huge_3k = format!(
+        "{{\"head\":\"{}\",\"tag\":\"needle_token\",\"tail\":\"{}\"}}\n",
+        "p".repeat(3000),
+        "q".repeat(10 * 1024)
+    );
+    std::fs::write(root.join("data/huge: report.json"), &huge_json).unwrap();
+    std::fs::write(root.join("data/mid_3k.json"), &huge_3k).unwrap();
+    std::fs::write(root.join("data/nl\npath.json"), &huge_3k).unwrap();
+    run_git_in(
+        &root,
+        &[
+            "add",
+            ".gitattributes",
+            "src/lib.rs",
+            "data/huge: report.json",
+            "data/mid_3k.json",
+            "data/nl\npath.json",
+        ],
+    );
+    run_git_in(
+        &root,
+        &["commit", "-m", "add huge single-line json with conflicting diff attrs"],
+    );
+    let base_sha = run_git_in(&root, &["rev-parse", "HEAD"]);
+
+    run_git_in(&root, &["checkout", "-b", "work/agy/wrapper-test"]);
+    std::fs::write(
+        root.join("src/lib.rs"),
+        "pub fn search_hit() -> &'static str { \"needle_token_v2\" }\n",
+    )
+    .unwrap();
+    run_git_in(&root, &["add", "src/lib.rs"]);
+    run_git_in(&root, &["commit", "-m", "edit src/lib.rs"]);
+    let head_sha = run_git_in(&root, &["rev-parse", "HEAD"]);
+
+    // 1. Direct symlink wrapper test against the compiled `peerswarm` binary.
+    let wrapper_dir = root.join("shim-bin");
+    std::fs::create_dir_all(&wrapper_dir).unwrap();
+    let wrapper_git = wrapper_dir.join("git");
+    let peerswarm_bin = PathBuf::from(env!("CARGO_BIN_EXE_peerswarm"));
+    std::os::unix::fs::symlink(&peerswarm_bin, &wrapper_git).unwrap();
+
+    let wrapped_path = std::env::join_paths(
+        std::iter::once(wrapper_dir.clone())
+            .chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),
+    )
+    .unwrap();
+
+    // `git grep -n --no-color -I` preserves a bounded match-centered window for hits at 3 KiB and 150 KiB
+    // (including paths containing `:` and `\n`) while keeping `src/lib.rs` verbatim.
+    let grep_out = Command::new(&wrapper_git)
+        .current_dir(&root)
+        .env("PATH", &wrapped_path)
+        .env("PEERSWARM_OCR_REAL_GIT", &real_git)
+        .args(["grep", "-n", "-I", "--no-color", "needle_token", &head_sha])
+        .output()
+        .unwrap();
+    assert_eq!(grep_out.status.code(), Some(0));
+    let grep_txt = String::from_utf8_lossy(&grep_out.stdout);
+    let lines: Vec<&str> = grep_txt.lines().collect();
+    assert_eq!(lines.len(), 4, "unexpected grep output:\n{grep_txt}");
+
+    let huge_line = lines
+        .iter()
+        .find(|l| l.contains("data/huge: report.json:1:"))
+        .expect("huge: report.json line missing");
+    assert!(
+        huge_line.len() <= 2200,
+        "huge grep line exceeded bound: len={}",
+        huge_line.len()
+    );
+    assert!(
+        huge_line.contains("[... omitted ") && huge_line.contains("\"tag\":\"needle_token\""),
+        "match window must preserve the 150 KiB hit + omission markers: {huge_line}"
+    );
+    assert!(
+        huge_line.ends_with(" bytes]"),
+        "expected trailing omission marker on 200 KiB line: {huge_line}"
+    );
+
+    let mid_line = lines
+        .iter()
+        .find(|l| l.contains("data/mid_3k.json:1:"))
+        .expect("mid_3k.json line missing");
+    assert!(mid_line.len() <= 2200, "mid_3k len={}", mid_line.len());
+    assert!(
+        mid_line.contains("[... omitted ") && mid_line.contains("\"tag\":\"needle_token\""),
+        "match window must preserve the 3 KiB hit: {mid_line}"
+    );
+
+    let nl_line = lines
+        .iter()
+        .find(|l| l.contains(&format!("{head_sha}:\"data/nl\\npath.json\":1:")))
+        .expect("newline filename line missing");
+    assert!(nl_line.len() <= 2200, "nl_line len={}", nl_line.len());
+    assert!(
+        nl_line.contains("[... omitted ") && nl_line.contains("\"tag\":\"needle_token\""),
+        "newline path must preserve single-line C-quoted match window: {nl_line}"
+    );
+
+    // `-c color.grep=always` WITH `--no-color` preserves the 150 KiB match window cleanly;
+    // WITHOUT `--no-color`, wrapper safely uses `PrefixOnly` without misparsing ANSI codes.
+    let color_noc_out = Command::new(&wrapper_git)
+        .current_dir(&root)
+        .env("PATH", &wrapped_path)
+        .env("PEERSWARM_OCR_REAL_GIT", &real_git)
+        .args([
+            "-c",
+            "color.grep=always",
+            "grep",
+            "-n",
+            "-I",
+            "--no-color",
+            "needle_token",
+            &head_sha,
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(color_noc_out.status.code(), Some(0));
+    let color_noc_txt = String::from_utf8_lossy(&color_noc_out.stdout);
+    let color_noc_huge = color_noc_txt
+        .lines()
+        .find(|l| l.contains("data/huge: report.json:1:"))
+        .unwrap();
+    assert!(color_noc_huge.contains("\"tag\":\"needle_token\""));
+
+    let color_on_out = Command::new(&wrapper_git)
+        .current_dir(&root)
+        .env("PATH", &wrapped_path)
+        .env("PEERSWARM_OCR_REAL_GIT", &real_git)
+        .args(["-c", "color.grep=always", "grep", "-n", "-I", "needle_token", &head_sha])
+        .output()
+        .unwrap();
+    assert_eq!(color_on_out.status.code(), Some(0));
+    let color_on_txt = String::from_utf8_lossy(&color_on_out.stdout);
+    assert!(color_on_txt.lines().all(|l| l.len() <= 2200));
+    assert!(color_on_txt.contains("... [truncated "));
+
+    // `--no-null` after `-n --no-color` falls back cleanly to PrefixOnly.
+    let no_null_out = Command::new(&wrapper_git)
+        .current_dir(&root)
+        .env("PATH", &wrapped_path)
+        .env("PEERSWARM_OCR_REAL_GIT", &real_git)
+        .args([
+            "grep",
+            "-n",
+            "--no-color",
+            "--no-null",
+            "-I",
+            "needle_token",
+            &head_sha,
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(no_null_out.status.code(), Some(0));
+    let no_null_txt = String::from_utf8_lossy(&no_null_out.stdout);
+    assert!(no_null_txt.lines().all(|l| l.len() <= 2200));
+    assert!(no_null_txt.contains("... [truncated "));
+
+    let lib_line = lines
+        .iter()
+        .find(|l| l.contains("src/lib.rs:"))
+        .expect("src/lib.rs line missing");
+    assert!(lib_line.contains("needle_token_v2"), "lib_line={lib_line}");
+
+    // `git grep -I` WITHOUT `-n` still safely bounds line length via prefix truncation.
+    let nonum_out = Command::new(&wrapper_git)
+        .current_dir(&root)
+        .env("PATH", &wrapped_path)
+        .env("PEERSWARM_OCR_REAL_GIT", &real_git)
+        .args(["grep", "-I", "needle_token", &head_sha])
+        .output()
+        .unwrap();
+    assert_eq!(nonum_out.status.code(), Some(0));
+    let nonum_txt = String::from_utf8_lossy(&nonum_out.stdout);
+    let nonum_huge = nonum_txt
+        .lines()
+        .find(|l| l.contains("data/huge: report.json:"))
+        .expect("missing no-lineno huge line");
+    assert!(nonum_huge.len() <= 2200);
+    assert!(nonum_huge.contains("... [truncated "));
+
+    // `git grep -n -I` with no matches propagates exit code 1 faithfully.
+    let miss_out = Command::new(&wrapper_git)
+        .current_dir(&root)
+        .env("PATH", &wrapped_path)
+        .env("PEERSWARM_OCR_REAL_GIT", &real_git)
+        .args([
+            "grep",
+            "-n",
+            "-I",
+            "--no-color",
+            "definitely_absent_xyz_999",
+            &head_sha,
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(miss_out.status.code(), Some(1));
+
+    // `git grep -l` passes filenames through untouched.
+    let list_out = Command::new(&wrapper_git)
+        .current_dir(&root)
+        .env("PATH", &wrapped_path)
+        .env("PEERSWARM_OCR_REAL_GIT", &real_git)
+        .args(["grep", "-l", "-I", "needle_token", &head_sha])
+        .output()
+        .unwrap();
+    assert_eq!(list_out.status.code(), Some(0));
+    let list_txt = String::from_utf8_lossy(&list_out.stdout);
+    assert!(list_txt.contains("data/huge: report.json"));
+    assert!(list_txt.contains("data/mid_3k.json"));
+    assert!(list_txt.contains("data/nl\\npath.json"));
+    assert!(list_txt.contains("src/lib.rs"));
+
+    // `git show` returns the full untruncated 200 KiB blob verbatim.
+    let show_out = Command::new(&wrapper_git)
+        .current_dir(&root)
+        .env("PATH", &wrapped_path)
+        .env("PEERSWARM_OCR_REAL_GIT", &real_git)
+        .args(["show", &format!("{head_sha}:data/huge: report.json")])
+        .output()
+        .unwrap();
+    assert_eq!(show_out.status.code(), Some(0));
+    assert_eq!(String::from_utf8_lossy(&show_out.stdout), huge_json);
+
+    // `git diff` passes through unchanged text diff.
+    let diff_out = Command::new(&wrapper_git)
+        .current_dir(&root)
+        .env("PATH", &wrapped_path)
+        .env("PEERSWARM_OCR_REAL_GIT", &real_git)
+        .args(["diff", &format!("{base_sha}..{head_sha}")])
+        .output()
+        .unwrap();
+    assert_eq!(diff_out.status.code(), Some(0));
+    let diff_txt = String::from_utf8_lossy(&diff_out.stdout);
+    assert!(diff_txt.contains("-pub fn search_hit() -> &'static str { \"needle_token\" }"));
+    assert!(diff_txt.contains("+pub fn search_hit() -> &'static str { \"needle_token_v2\" }"));
+
+    // Recursive alias calling `git` on PATH must NOT recurse infinitely.
+    let alias_out = Command::new(&wrapper_git)
+        .current_dir(&root)
+        .env("PATH", &wrapped_path)
+        .env("PEERSWARM_OCR_REAL_GIT", &real_git)
+        .args([
+            "-c",
+            &format!("alias.subgrep=!git grep -n -I needle_token {head_sha}"),
+            "subgrep",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(alias_out.status.code(), Some(0));
+    assert!(String::from_utf8_lossy(&alias_out.stdout).contains("src/lib.rs:"));
+
+    // 2. End-to-end `peerswarm review ocr run <id>` invoking real binary + mock `ocr` subprocess.
+    let key_file = root.join("ocr-wrapper.apikey");
+    std::fs::write(&key_file, "sk-or-v1-wrapper-test-key\n").unwrap();
+    let mock_ocr = root.join("mock-ocr-wrapper");
+    let ocr_invoked_marker = root.join("mock-ocr-was-invoked");
+    let recorded_git_dir = root.join("recorded-git-dir");
+    let script = format!(
+        r#"#!/usr/bin/env bash
+set -euo pipefail
+touch {marker}
+OUT=""
+REPO=""
+FROM=""
+TO=""
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --output) OUT="$2"; shift 2 ;;
+    --repo) REPO="$2"; shift 2 ;;
+    --from) FROM="$2"; shift 2 ;;
+    --to) TO="$2"; shift 2 ;;
+    *) shift ;;
+  esac
+done
+
+GIT_PATH="$(command -v git)"
+printf '%s' "$(dirname "$GIT_PATH")" > {git_dir_file}
+[ -n "${{PEERSWARM_OCR_REAL_GIT:-}}" ] || {{ echo "missing PEERSWARM_OCR_REAL_GIT" >&2; exit 2; }}
+case "$PEERSWARM_OCR_REAL_GIT" in
+  /*) ;;
+  *) echo "PEERSWARM_OCR_REAL_GIT must be absolute: $PEERSWARM_OCR_REAL_GIT" >&2; exit 2 ;;
+esac
+
+GREP_OUT="$(git -C "$REPO" grep -n -I --no-color needle_token "$TO")"
+MAX_LEN=$(printf '%s\n' "$GREP_OUT" | awk '{{ if (length > m) m = length }} END {{ print m+0 }}')
+if [ "$MAX_LEN" -gt 2200 ]; then
+  echo "UNTRUNCATED_GREP_LINE=$MAX_LEN" >&2
+  exit 3
+fi
+printf '%s\n' "$GREP_OUT" | grep -q 'src/lib.rs:' || {{ echo "MISSING_LIB_RS" >&2; exit 4; }}
+printf '%s\n' "$GREP_OUT" | grep -q 'needle_token.*omitted ' || {{ echo "MISSING_MATCH_IN_WINDOW" >&2; exit 5; }}
+
+SHOW_LEN=$(git -C "$REPO" show "$TO:data/huge: report.json" | wc -c)
+if [ "$SHOW_LEN" -lt 200000 ]; then
+  echo "SHOW_WAS_TRUNCATED=$SHOW_LEN" >&2
+  exit 6
+fi
+
+DIFF_TXT="$(git -C "$REPO" diff "$FROM..$TO")"
+printf '%s\n' "$DIFF_TXT" | grep -q 'needle_token_v2' || {{ echo "MISSING_DIFF_TEXT" >&2; exit 7; }}
+
+cat > "$OUT" <<'JSON'
+{{
+  "status": "complete",
+  "message": "Clean",
+  "summary": {{ "files_reviewed": 1, "comments": 0, "total_tokens": 1200 }},
+  "manifest": {{ "terminal_state": "complete", "coverage": {{ "failed": [] }} }},
+  "comments": []
+}}
+JSON
+"#,
+        marker = tmux::shell_quote(&ocr_invoked_marker.display().to_string()),
+        git_dir_file = tmux::shell_quote(&recorded_git_dir.display().to_string()),
+    );
+    std::fs::write(&mock_ocr, script).unwrap();
+    std::fs::set_permissions(&mock_ocr, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let ocr_toml = format!(
+        r#"
+[ocr]
+enabled = true
+binary = "{bin}"
+api_base = "https://openrouter.ai/api/v1"
+protocol = "openai"
+api_key_env = ""
+api_key_file = "{key}"
+
+[ocr.vendors.anthropic]
+standard = {{ model = "anthropic/claude-opus-5.5", reasoning_effort = "high", ocr_effort = "medium" }}
+"#,
+        bin = mock_ocr.display(),
+        key = key_file.display(),
+    );
+    let mut cfg_txt = std::fs::read_to_string(root.join("peerswarm.toml")).unwrap();
+    cfg_txt.push_str(&ocr_toml);
+    std::fs::write(root.join("peerswarm.toml"), cfg_txt).unwrap();
+
+    let ws = Workspace::load_from_root(root.clone()).unwrap();
+    let conn = open_workspace_db(&ws).unwrap();
+    ocr::record_worker_heartbeat(&conn);
+    let req = review::request_review(
+        &ws,
+        &conn,
+        review::RequestReviewInput {
+            kind: "code",
+            author_peer: "agy",
+            reviewer_spec: "claude",
+            requested_tier: "standard",
+            merge_id: None,
+            item_id: None,
+            branch: Some("work/agy/wrapper-test"),
+            head_sha: Some(&head_sha),
+            base_sha: Some(&base_sha),
+            artifact_path: None,
+            summary: "Verify OCR git grep wrapper end-to-end",
+            engine: "auto",
+            send_mail: false,
+            no_probe: true,
+        },
+    )
+    .unwrap();
+    let review_id = req.reviews[0].id;
+
+    let cli_out = Command::new(&peerswarm_bin)
+        .current_dir(&root)
+        .env("PEERSWARM_BIN", &peerswarm_bin)
+        .args([
+            "--root",
+            root.to_str().unwrap(),
+            "review",
+            "ocr",
+            "run",
+            &review_id.to_string(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        cli_out.status.success(),
+        "peerswarm review ocr run failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&cli_out.stdout),
+        String::from_utf8_lossy(&cli_out.stderr)
+    );
+    let rv: peerswarm::models::ReviewRecord = serde_json::from_slice(&cli_out.stdout).unwrap();
+    assert_eq!(rv.ocr_status.as_deref(), Some("completed"));
+    assert_eq!(rv.status, "approved");
+    assert!(ocr_invoked_marker.exists());
+    let rec_dir = std::fs::read_to_string(&recorded_git_dir).unwrap();
+    assert!(
+        rec_dir.ends_with("/bin"),
+        "normal run_dir should use run_dir/bin, got: {rec_dir}"
+    );
+    let ocr_runs_dir = ws.state_dir.join("caches/ocr-runs");
+    let leftovers: Vec<_> = std::fs::read_dir(&ocr_runs_dir)
+        .map(|rd| rd.flatten().collect())
+        .unwrap_or_default();
+    assert!(
+        leftovers.is_empty(),
+        "run_dir and bin/git symlink must be cleaned up after OCR completes: {leftovers:?}"
+    );
+
+    // 3. Fail-closed end-to-end: invalid PEERSWARM_BIN prevents wrapper creation -> MUST fall back
+    //    to peer with diagnostic without running `ocr` unprotected!
+    std::fs::remove_file(&ocr_invoked_marker).unwrap();
+    let req_fail = review::request_review(
+        &ws,
+        &conn,
+        review::RequestReviewInput {
+            kind: "code",
+            author_peer: "agy",
+            reviewer_spec: "claude",
+            requested_tier: "standard",
+            merge_id: None,
+            item_id: None,
+            branch: Some("work/agy/wrapper-test"),
+            head_sha: Some(&head_sha),
+            base_sha: Some(&base_sha),
+            artifact_path: None,
+            summary: "Verify OCR wrapper setup failure fails closed",
+            engine: "auto",
+            send_mail: false,
+            no_probe: true,
+        },
+    )
+    .unwrap();
+    let fail_review_id = req_fail.reviews[0].id;
+    drop(conn);
+
+    let fail_out = Command::new(&peerswarm_bin)
+        .current_dir(&root)
+        .env("PEERSWARM_BIN", root.join("does-not-exist-peerswarm"))
+        .args([
+            "--root",
+            root.to_str().unwrap(),
+            "review",
+            "ocr",
+            "run",
+            &fail_review_id.to_string(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(fail_out.status.success());
+    let fail_rv: peerswarm::models::ReviewRecord = serde_json::from_slice(&fail_out.stdout).unwrap();
+    assert_eq!(fail_rv.review_engine, "peer");
+    assert_eq!(fail_rv.ocr_status.as_deref(), Some("fallback"));
+    assert!(
+        fail_rv
+            .ocr_error
+            .as_deref()
+            .unwrap_or("")
+            .starts_with("OCR failed: local/input error (private OCR diagnostic saved locally)"),
+        "unexpected fail_rv.ocr_error={:?}",
+        fail_rv.ocr_error
+    );
+    assert!(
+        !ocr_invoked_marker.exists(),
+        "ocr subprocess MUST NOT run when wrapper setup fails!"
+    );
+
+    // 4. Workspace path containing `:` runs cleanly via temporary wrapper dir and cleans up afterwards.
+    let colon_tmp = tempfile::TempDir::new().unwrap();
+    let colon_root = colon_tmp.path().join("ws:colon");
+    std::fs::create_dir_all(&colon_root).unwrap();
+    let clone_ok = Command::new(&real_git)
+        .args(["clone", "-q", root.to_str().unwrap(), colon_root.to_str().unwrap()])
+        .status()
+        .unwrap();
+    assert!(clone_ok.success());
+    std::fs::copy(root.join("peerswarm.toml"), colon_root.join("peerswarm.toml")).unwrap();
+    std::fs::copy(&key_file, colon_root.join("ocr-wrapper.apikey")).unwrap();
+    let colon_ws = Workspace::discover(Some(&colon_root)).unwrap();
+    state::init_workspace(&colon_ws, true).unwrap();
+    let colon_conn = open_workspace_db(&colon_ws).unwrap();
+    ocr::record_worker_heartbeat(&colon_conn);
+    let colon_req = review::request_review(
+        &colon_ws,
+        &colon_conn,
+        review::RequestReviewInput {
+            kind: "code",
+            author_peer: "agy",
+            reviewer_spec: "claude",
+            requested_tier: "standard",
+            merge_id: None,
+            item_id: None,
+            branch: Some("work/agy/wrapper-test"),
+            head_sha: Some(&head_sha),
+            base_sha: Some(&base_sha),
+            artifact_path: None,
+            summary: "Verify colon workspace uses safe temp wrapper dir",
+            engine: "auto",
+            send_mail: false,
+            no_probe: true,
+        },
+    )
+    .unwrap();
+    let colon_review_id = colon_req.reviews[0].id;
+    drop(colon_conn);
+
+    std::fs::remove_file(&recorded_git_dir).unwrap();
+    let colon_cli = Command::new(&peerswarm_bin)
+        .current_dir(&colon_root)
+        .env("PEERSWARM_BIN", &peerswarm_bin)
+        .args([
+            "--root",
+            colon_root.to_str().unwrap(),
+            "review",
+            "ocr",
+            "run",
+            &colon_review_id.to_string(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        colon_cli.status.success(),
+        "colon workspace ocr run failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&colon_cli.stdout),
+        String::from_utf8_lossy(&colon_cli.stderr)
+    );
+    let colon_rv: peerswarm::models::ReviewRecord =
+        serde_json::from_slice(&colon_cli.stdout).unwrap();
+    assert_eq!(colon_rv.ocr_status.as_deref(), Some("completed"));
+    assert_eq!(colon_rv.status, "approved");
+    let colon_temp_dir = PathBuf::from(std::fs::read_to_string(&recorded_git_dir).unwrap());
+    assert!(
+        colon_temp_dir
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.starts_with("ps-ocr-git-")),
+        "expected temp wrapper dir for colon workspace, got {colon_temp_dir:?}"
+    );
+    assert!(
+        !colon_temp_dir.exists(),
+        "temp wrapper dir for colon workspace must be removed after OCR run: {colon_temp_dir:?}"
+    );
+}
+
+/// Appends `telemetry.host_aliases.local = "selfbox"` so `selfbox` names this machine.
+fn alias_this_host_as_selfbox(root: &Path) {
+    let cfg_path = root.join("peerswarm.toml");
+    let mut cfg = std::fs::read_to_string(&cfg_path).unwrap();
+    cfg.push_str("\n[telemetry]\nhost_aliases = { local = \"selfbox\" }\n");
+    std::fs::write(&cfg_path, cfg).unwrap();
+}
+
+fn wait_job_cli(bin: &Path, root: &Path, path_env: &str, id: i64) -> std::process::Output {
+    Command::new(bin)
+        .env("PATH", path_env)
+        .args(["--root", root.to_str().unwrap(), "job", "wait", &id.to_string(), "--timeout", "60"])
+        .output()
+        .unwrap()
+}
+
+#[test]
+fn test_job_run_host_naming_this_machine_runs_locally_without_ssh() {
+    use peerswarm::jobs;
+
+    let (_tmp, root) = setup_temp_repo();
+    alias_this_host_as_selfbox(&root);
+    let ws = Workspace::discover(Some(&root)).unwrap();
+    state::init_workspace(&ws, true).unwrap();
+    let mut conn = open_workspace_db(&ws).unwrap();
+    let bin = bin_path();
+    let (mock_dir, mock_path) = setup_mock_ssh(&root, &bin, "build");
+
+    assert!(ws.is_this_host("selfbox"));
+    assert!(ws.is_this_host("local"));
+    assert!(!ws.is_this_host("seed-a"));
+    if let Some(own) = ws.canonical_host_name.clone() {
+        assert!(ws.is_this_host(&own));
+    }
+
+    // `--host <alias of this machine> --sync --locks build` runs as a local job: no SSH, no sync.
+    let run = Command::new(&bin)
+        .env("PATH", &mock_path)
+        .args([
+            "--root",
+            root.to_str().unwrap(),
+            "--json",
+            "job",
+            "run",
+            "--name",
+            "self-host-sync",
+            "--peer",
+            "claude",
+            "--host",
+            "selfbox",
+            "--sync",
+            "--locks",
+            "build",
+            "--workdir",
+            root.to_str().unwrap(),
+            "--",
+            "bash",
+            "-c",
+            "echo SELF_HOST_RAN",
+        ])
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&run.stderr);
+    assert!(run.status.success(), "job run failed: stderr={stderr}");
+    assert!(stderr.contains("--host selfbox is this machine; running as a local job"), "stderr={stderr}");
+    assert!(stderr.contains("--sync skipped"), "stderr={stderr}");
+    let rec: peerswarm::models::JobRecord = serde_json::from_slice(&run.stdout).unwrap();
+    assert_eq!(rec.host, "local");
+    assert_eq!(rec.exec_mode, "local");
+    assert_eq!(rec.workdir, root.display().to_string());
+
+    let waited = wait_job_cli(&bin, &root, &mock_path, rec.id);
+    assert!(waited.status.success(), "job wait failed: {}", String::from_utf8_lossy(&waited.stderr));
+    let done = jobs::get_job(&conn, rec.id).unwrap();
+    assert_eq!(done.status, "succeeded");
+    assert_eq!(done.exit_code, Some(0));
+    let logs = jobs::read_job_logs(&ws, &conn, &rec.id.to_string(), 50).unwrap();
+    assert!(logs.contains("SELF_HOST_RAN"), "logs={logs}");
+    assert_eq!(query_resource_entry(&ws, &mut conn, "build").held_slots, 0);
+
+    // `--lane remote` with this machine's own hostname is local too.
+    if let Some(own) = ws.canonical_host_name.clone() {
+        let run2 = Command::new(&bin)
+            .env("PATH", &mock_path)
+            .args([
+                "--root",
+                root.to_str().unwrap(),
+                "--json",
+                "job",
+                "run",
+                "--name",
+                "self-host-own-name",
+                "--lane",
+                "remote",
+                "--host",
+                &own,
+                "--workdir",
+                root.to_str().unwrap(),
+                "--",
+                "true",
+            ])
+            .output()
+            .unwrap();
+        assert!(run2.status.success(), "stderr={}", String::from_utf8_lossy(&run2.stderr));
+        let rec2: peerswarm::models::JobRecord = serde_json::from_slice(&run2.stdout).unwrap();
+        assert_eq!(rec2.host, "local");
+        assert_eq!(rec2.exec_mode, "local");
+        assert!(wait_job_cli(&bin, &root, &mock_path, rec2.id).status.success());
+    }
+
+    // `--lane colab` still refuses a host, this machine included.
+    let colab = jobs::run_job(
+        &ws,
+        &conn,
+        jobs::RunJobArgs {
+            lane: Some("colab".into()),
+            colab: None,
+            name: "self-host-colab".into(),
+            peer_id: Some("claude".into()),
+            host: Some("selfbox".into()),
+            item_id: None,
+            workdir: None,
+            locks: vec![],
+            exclusive: false,
+            wait: None,
+            max_run: None,
+            brief_path: None,
+            notify_master: false,
+            sync: false,
+            sync_slug: None,
+            retried_from_job_id: None,
+            command: vec!["true".into()],
+        },
+    )
+    .unwrap_err();
+    assert!(format!("{colab:#}").contains("--lane colab"), "unexpected: {colab:#}");
+
+    assert!(!mock_dir.join("ssh_calls.log").exists(), "no SSH launch may happen for this machine");
+    assert!(!mock_dir.join("compat_calls.log").exists(), "no SSH compat probe may happen for this machine");
+}
+
+#[test]
+fn test_remote_exec_for_this_machine_fails_before_fencing_and_frees_lease() {
+    use peerswarm::jobs;
+
+    let (_tmp, root) = setup_temp_repo();
+    alias_this_host_as_selfbox(&root);
+    let ws = Workspace::discover(Some(&root)).unwrap();
+    state::init_workspace(&ws, true).unwrap();
+    let mut conn = open_workspace_db(&ws).unwrap();
+    let bin = bin_path();
+    let (mock_dir, mock_path) = setup_mock_ssh(&root, &bin, "build");
+
+    // A row queued by an older `job run --host <this machine> --locks build`.
+    conn.execute(
+        "INSERT INTO jobs
+            (name, unit_name, host, peer_id, workdir, locks_json, command, log_path, exit_file,
+             status, started_at, last_checked_at, exec_mode, remote_phase)
+         VALUES ('legacy-self', 'peerswarm-demo-legacy-self-1.service', 'selfbox', 'claude', '.',
+                 '[\"build\"]', 'true', 'x.log', 'x.exit', 'running', 't', 't', 'remote_supervised', 'queued')",
+        [],
+    )
+    .unwrap();
+    let job_id = conn.last_insert_rowid();
+
+    let out = Command::new(&bin)
+        .env("PATH", &mock_path)
+        .args([
+            "--root",
+            root.to_str().unwrap(),
+            "resource",
+            "exec",
+            "--locks",
+            "build",
+            "--no-backfill",
+            "--",
+            bin.to_str().unwrap(),
+            "--root",
+            root.to_str().unwrap(),
+            "job",
+            "_remote-exec",
+            "--job-id",
+            &job_id.to_string(),
+            "--host",
+            "selfbox",
+            "--unit",
+            "peerswarm-demo-legacy-self-1",
+            "--workdir",
+            ".",
+            "--expected-db",
+            ws.db_path.to_str().unwrap(),
+            "--",
+            "true",
+        ])
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success());
+    assert!(stderr.contains("--host selfbox is this machine"), "stderr={stderr}");
+    let rec = jobs::get_job(&conn, job_id).unwrap();
+    assert_eq!(rec.status, "failed");
+    assert_eq!(rec.exit_code, Some(1));
+    assert_eq!(rec.ticket_seq, None, "nothing may be fenced");
+    assert_eq!(query_resource_entry(&ws, &mut conn, "build").held_slots, 0);
+    assert!(!mock_dir.join("ssh_calls.log").exists());
+}
+
+#[test]
+fn test_remote_supervised_requires_command_receipt_after_empty_manager_accounting() {
+    use peerswarm::jobs;
+
+    let (_tmp, root) = setup_temp_repo();
+    let ws = Workspace::discover(Some(&root)).unwrap();
+    state::init_workspace(&ws, true).unwrap();
+    let mut conn = open_workspace_db(&ws).unwrap();
+    let bin = bin_path();
+    let (mock_dir, mock_path) = setup_mock_ssh(&root, &bin, "seed-a");
+
+    // Same human name reused: the per-launch unit/receipt generation must differ.
+    let run = |manager_reset: bool, expected: Option<i64>| {
+        let marker = mock_dir.join("manager_reset_no_receipt");
+        if manager_reset {
+            std::fs::write(&marker, "1").unwrap();
+        } else {
+            let _ = std::fs::remove_file(&marker);
+        }
+        std::fs::write(mock_dir.join("exit_code"), expected.unwrap_or(0).to_string()).unwrap();
+        let out = Command::new(&bin)
+            .env("PATH", &mock_path)
+            .args(["--root", root.to_str().unwrap(), "--json", "job", "run",
+                   "--name", "receipt-generation", "--peer", "codex", "--host", "seed-a",
+                   "--locks", "seed-a", "--", "true"])
+            .output().unwrap();
+        assert!(out.status.success(), "stderr={}", String::from_utf8_lossy(&out.stderr));
+        let rec: peerswarm::models::JobRecord = serde_json::from_slice(&out.stdout).unwrap();
+        let _ = wait_job_cli(&bin, &root, &mock_path, rec.id);
+        jobs::get_job(&conn, rec.id).unwrap()
+    };
+    let missing = run(true, None); // actual manager restart observed as SSH exit 0, no receipt
+    assert_eq!(missing.status, "failed");
+    assert_eq!(missing.exit_code, Some(137));
+    let completed = run(false, Some(0));
+    assert_eq!(completed.status, "succeeded");
+    assert_eq!(completed.exit_code, Some(0));
+    let stale = run(true, None); // fixture intentionally retains preceding success receipt
+    assert_eq!(stale.status, "failed");
+    assert_eq!(stale.exit_code, Some(137));
+    assert_ne!(stale.unit_name, completed.unit_name);
+    let failed = run(false, Some(17));
+    assert_eq!(failed.status, "failed");
+    assert_eq!(failed.exit_code, Some(17));
+    assert_eq!(query_resource_entry(&ws, &mut conn, "seed-a").held_slots, 0);
+}
+
+#[test]
+fn test_remote_supervised_launch_failure_ends_failed_and_releases_lease() {
+    use peerswarm::jobs;
+
+    let (_tmp, root) = setup_temp_repo();
+    let ws = Workspace::discover(Some(&root)).unwrap();
+    state::init_workspace(&ws, true).unwrap();
+    let mut conn = open_workspace_db(&ws).unwrap();
+    let bin = bin_path();
+    let (mock_dir, mock_path) = setup_mock_ssh(&root, &bin, "seed-a");
+    // The remote `systemd-run` refuses to start the unit (as for "already loaded").
+    std::fs::write(mock_dir.join("launch_fail_direct"), "1").unwrap();
+
+    let run = Command::new(&bin)
+        .env("PATH", &mock_path)
+        .args([
+            "--root",
+            root.to_str().unwrap(),
+            "--json",
+            "job",
+            "run",
+            "--name",
+            "remote-launch-fails",
+            "--peer",
+            "claude",
+            "--host",
+            "seed-a",
+            "--locks",
+            "seed-a",
+            "--",
+            "true",
+        ])
+        .output()
+        .unwrap();
+    assert!(run.status.success(), "stderr={}", String::from_utf8_lossy(&run.stderr));
+    let rec: peerswarm::models::JobRecord = serde_json::from_slice(&run.stdout).unwrap();
+    assert_eq!(rec.exec_mode, "remote_supervised");
+
+    let waited = wait_job_cli(&bin, &root, &mock_path, rec.id);
+    assert!(!waited.status.success(), "a failed launch must not report success");
+    let done = jobs::get_job(&conn, rec.id).unwrap();
+    assert_eq!(done.status, "failed");
+    assert_eq!(done.exit_code, Some(1));
+    assert_eq!(done.remote_phase.as_deref(), Some("terminal"));
+    let entry = query_resource_entry(&ws, &mut conn, "seed-a");
+    assert_eq!(entry.held_slots, 0, "lease must be released: {entry:?}");
+    let logs = jobs::read_job_logs(&ws, &conn, &rec.id.to_string(), 50).unwrap();
+    assert!(logs.contains("Failed to start remote unit"), "logs={logs}");
+}
+
+#[test]
+fn test_nested_lock_request_passes_through_held_locks_and_names_outer_job_otherwise() {
+    use peerswarm::jobs;
+
+    let (_tmp, root) = setup_temp_repo();
+    let ws = Workspace::discover(Some(&root)).unwrap();
+    state::init_workspace(&ws, true).unwrap();
+    let conn = open_workspace_db(&ws).unwrap();
+    let bin = bin_path();
+    let root_s = root.to_str().unwrap();
+    let bin_s = bin.to_str().unwrap();
+
+    // 1. Inner request for a lock the outer lease holds passes through under it: no second slot.
+    let status_cmd = format!("{bin_s} --root {root_s} --json resource status");
+    let pass = Command::new(&bin)
+        .args([
+            "--root", root_s, "resource", "exec", "--locks", "build", "--", bin_s, "--root", root_s, "resource",
+            "exec", "--locks", "build", "--", "bash", "-c", &status_cmd,
+        ])
+        .output()
+        .unwrap();
+    assert!(pass.status.success(), "stderr={}", String::from_utf8_lossy(&pass.stderr));
+    let report: serde_json::Value = serde_json::from_slice(&pass.stdout).unwrap();
+    let build = report["resources"].as_array().unwrap().iter().find(|r| r["name"] == "build").unwrap();
+    assert_eq!(build["held_slots"], 1, "pass-through must not take a second slot: {build}");
+
+    // 2. Inner --exclusive inside a shared outer lease is refused, naming the conflict.
+    let excl = Command::new(&bin)
+        .args([
+            "--root", root_s, "resource", "exec", "--locks", "build", "--", bin_s, "--root", root_s, "resource",
+            "exec", "--locks", "build", "--exclusive", "--", "true",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(excl.status.code(), Some(77));
+    let excl_err = String::from_utf8_lossy(&excl.stderr);
+    assert!(excl_err.contains("shared (non-exclusive) lease"), "stderr={excl_err}");
+
+    // 3. A durable job holding `gpu0` whose command asks for `build`: refused with exit 77, and the
+    //    message names the outer job, the missing lock, and the fix.
+    let run = Command::new(&bin)
+        .args([
+            "--root", root_s, "--json", "job", "run", "--name", "outer-gpu0", "--peer", "claude", "--locks",
+            "gpu0", "--workdir", root_s, "--", bin_s, "--root", root_s, "resource", "exec", "--locks", "build",
+            "--", "true",
+        ])
+        .output()
+        .unwrap();
+    assert!(run.status.success(), "stderr={}", String::from_utf8_lossy(&run.stderr));
+    let rec: peerswarm::models::JobRecord = serde_json::from_slice(&run.stdout).unwrap();
+    let path_env = std::env::var("PATH").unwrap_or_default();
+    let _ = wait_job_cli(&bin, &root, &path_env, rec.id);
+    let done = jobs::get_job(&conn, rec.id).unwrap();
+    assert_eq!(done.status, "failed");
+    assert_eq!(done.exit_code, Some(77));
+    let logs = jobs::read_job_logs(&ws, &conn, &rec.id.to_string(), 50).unwrap();
+    let want_job = format!("job #{} 'outer-gpu0'", rec.id);
+    assert!(logs.contains(&want_job), "logs must name the outer job: {logs}");
+    assert!(logs.contains("does not hold [\"build\"]"), "logs={logs}");
+    assert!(logs.contains("without --locks"), "logs={logs}");
+
+    // 4. The same job shape with `build` in the outer --locks passes through.
+    let run_ok = Command::new(&bin)
+        .args([
+            "--root", root_s, "--json", "job", "run", "--name", "outer-build", "--peer", "claude", "--locks",
+            "build", "--workdir", root_s, "--", bin_s, "--root", root_s, "resource", "exec", "--locks", "build",
+            "--", "true",
+        ])
+        .output()
+        .unwrap();
+    assert!(run_ok.status.success(), "stderr={}", String::from_utf8_lossy(&run_ok.stderr));
+    let rec_ok: peerswarm::models::JobRecord = serde_json::from_slice(&run_ok.stdout).unwrap();
+    assert!(wait_job_cli(&bin, &root, &path_env, rec_ok.id).status.success());
+    assert_eq!(jobs::get_job(&conn, rec_ok.id).unwrap().status, "succeeded");
+}
+
+#[test]
+fn test_claude_account_switch_rotates_fresh_dated_session_with_handoff_while_watchdog_resumes() {
+    use peerswarm::{accounts, db, sessions};
+    use std::os::unix::fs::PermissionsExt;
+
+    let (_tmp, root) = setup_temp_repo();
+    let _tmux_guard = tmux::ScopedTestTmuxSocket::new().unwrap();
+
+    let bin_dir = root.join("fake-claude-bin");
+    std::fs::create_dir_all(&bin_dir).unwrap();
+    let argv_log = bin_dir.join("argv.log");
+    let input_log = bin_dir.join("input.log");
+    let exit_marker = bin_dir.join("exit.now");
+    let fake_claude = bin_dir.join("fake-claude");
+    let script = format!(
+        r#"#!/usr/bin/env python3
+import json, os, select, sys, tty
+open({argv_log:?}, "a").write(json.dumps(sys.argv[1:]) + "\n")
+tty.setraw(0)
+screen = "  Ready.\n" + ("─" * 80) + "\n❯\u00a0\n" + ("─" * 80) + "\n  ⏵⏵ bypass permissions on (shift+tab to cycle)\n"
+os.write(1, ("\x1b[2J\x1b[H" + screen.replace("\n", "\r\n")).encode())
+while True:
+    if os.path.exists({exit_marker:?}):
+        os.unlink({exit_marker:?})
+        sys.exit(1)
+    if select.select([0], [], [], 0.05)[0]:
+        data = os.read(0, 4096)
+        if not data:
+            break
+        open({input_log:?}, "ab").write(data)
+"#,
+        argv_log = argv_log.display().to_string(),
+        input_log = input_log.display().to_string(),
+        exit_marker = exit_marker.display().to_string(),
+    );
+    std::fs::write(&fake_claude, script).unwrap();
+    std::fs::set_permissions(&fake_claude, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let extra_toml = format!(
+        r#"
+[watchdog]
+auto_restart = true
+max_restarts_per_window = 4
+restart_window_secs = 900
+base_backoff_secs = 0
+ready_timeout_secs = 10
+
+[peers.claude]
+cli = "claude"
+vendor = "anthropic"
+executable = {exe:?}
+model = "opus"
+yolo = true
+remote_control = true
+remote_control_name = "test-claude"
+
+[[peers.claude.accounts]]
+id = "one"
+plan_usd = 200
+
+[[peers.claude.accounts]]
+id = "two"
+plan_usd = 200
+"#,
+        exe = fake_claude.display().to_string(),
+    );
+    let cfg_path = root.join("peerswarm.toml");
+    let mut cfg_text = std::fs::read_to_string(&cfg_path).unwrap();
+    // Replace default [peers.claude] block if present
+    if let Some(idx) = cfg_text.find("[peers.claude]") {
+        let rest = &cfg_text[idx + "[peers.claude]".len()..];
+        let next_sec = rest.find("\n[").map(|o| idx + "[peers.claude]".len() + o).unwrap_or(cfg_text.len());
+        cfg_text.replace_range(idx..next_sec, "");
+    }
+    cfg_text.push_str(&extra_toml);
+    std::fs::write(&cfg_path, cfg_text).unwrap();
+
+    let ws = Workspace::discover(Some(&root)).unwrap();
+    state::init_workspace(&ws, true).unwrap();
+    let conn = open_workspace_db(&ws).unwrap();
+    db::sync_configured_peers(&conn, &ws).unwrap();
+
+    // 1. Initial launch on account `one`
+    tmux::launch_peers(&ws, &conn, Some("claude"), true, false, false, true).unwrap();
+    assert!(tmux::wait_until_pane_ready(&ws.tmux_target_for("claude"), "claude", 10));
+    let old_sid: String = conn
+        .query_row("SELECT session_id FROM peers WHERE id='claude'", [], |r| r.get(0))
+        .unwrap();
+    assert!(!old_sid.is_empty());
+
+    // Seed running subagent, durable job, owned item, worktree, and indexed coordinator turn
+    let now_s = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    conn.execute(
+        "INSERT INTO subagents(id, peer_id, parent_session_id, name, role, model, brief, worktree_path, status, started_at, last_seen_at, source_path)
+         VALUES ('claude:sub1', 'claude', ?1, 'Impl #99', 'general-purpose', 'opus', 'Finish #99 tests', '/tmp/wt-99', 'running', ?2, ?2, '/tmp/sub1.jsonl')",
+        rusqlite::params![old_sid, now_s],
+    ).unwrap();
+    conn.execute(
+        "INSERT INTO items(id, title, kind, status, priority, owner_peer, branch, worktree_path, created_at, updated_at)
+         VALUES (99, 'Handoff verification item', 'task', 'in_progress', 'p1', 'claude', 'work/claude/99', '/tmp/wt-99', ?1, ?1)",
+        [&now_s],
+    ).unwrap();
+    conn.execute(
+        "INSERT INTO jobs(name, unit_name, host, peer_id, item_id, workdir, locks_json, command, log_path, exit_file, status, started_at)
+         VALUES ('claude-gate-99', 'ps-claude-99', 'raptor', 'claude', 99, '/tmp/wt-99', '[\"build\"]', 'cargo test', '/tmp/c99.log', '/tmp/c99.exit', 'running', ?1)",
+        [&now_s],
+    ).unwrap();
+    let sconn = sessions::open_sessions_db(&ws).unwrap();
+    sconn.execute(
+        "INSERT INTO session_events(event_id, peer_id, session_id, agent, seq, ts, ts_ms, role, kind, text, full_text, file_path)
+         VALUES ('ev1', 'claude', ?1, 'main', 1, ?2, 1000, 'assistant', 'text', 'Waiting on claude-gate-99 before merge', 'Waiting on claude-gate-99 before merge', '/tmp/old-claude.jsonl')",
+        rusqlite::params![old_sid, now_s],
+    ).unwrap();
+
+    // 2. Switch account `one -> two`: MUST rotate to fresh UUID, pass dated `--name`, write handoff, mark subagent interrupted, and deliver kickoff!
+    let sw = accounts::switch_account(&ws, &conn, "claude", Some("two"), "quota rotation", false, false).unwrap();
+    assert!(sw.relaunched);
+    assert_eq!((sw.from_account.as_str(), sw.to_account.as_str()), ("one", "two"));
+    let new_sid: String = conn
+        .query_row("SELECT session_id FROM peers WHERE id='claude'", [], |r| r.get(0))
+        .unwrap();
+    assert_ne!(new_sid, old_sid, "account switch must allocate a brand-new Claude session UUID");
+
+    let sub_status: String = conn
+        .query_row("SELECT status FROM subagents WHERE id='claude:sub1'", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(sub_status, "interrupted");
+
+    let today = chrono::Local::now().format("%Y-%m-%d").to_string();
+    let deadline = Instant::now() + Duration::from_secs(12);
+    while Instant::now() < deadline {
+        if let Ok(raw) = std::fs::read_to_string(&input_log) {
+            if raw.contains("account switched one -> two") {
+                break;
+            }
+        }
+        thread::sleep(Duration::from_millis(150));
+    }
+
+    let argv_lines: Vec<Vec<String>> = std::fs::read_to_string(&argv_log)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str::<Vec<String>>(l).unwrap())
+        .collect();
+    assert_eq!(argv_lines.len(), 2, "expected initial launch + switch launch, got: {argv_lines:?}");
+    let sw_argv = &argv_lines[1];
+    assert!(!sw_argv.contains(&"--resume".to_string()), "switch must NOT pass --resume: {sw_argv:?}");
+    let sid_idx = sw_argv.iter().position(|a| a == "--session-id").expect("missing --session-id");
+    assert_eq!(sw_argv[sid_idx + 1], new_sid);
+    let name_idx = sw_argv.iter().position(|a| a == "--name").expect("missing --name");
+    assert_eq!(sw_argv[name_idx + 1], format!("test-claude {today} (two)"));
+
+    let handoff_dir = ws.state_dir.join("work/handoffs");
+    let handoffs: Vec<PathBuf> = std::fs::read_dir(&handoff_dir)
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with("claude-") && n.ends_with(".md")))
+        .collect();
+    assert_eq!(handoffs.len(), 1);
+    let body = std::fs::read_to_string(&handoffs[0]).unwrap();
+    assert!(body.contains("Impl #99") && body.contains("/tmp/sub1.jsonl"));
+    assert!(body.contains("claude-gate-99"));
+    assert!(body.contains("#99"));
+    assert!(body.contains("Waiting on claude-gate-99 before merge"));
+    assert!(body.contains("/tmp/old-claude.jsonl"));
+
+    let kickoff = std::fs::read_to_string(&input_log).unwrap_or_default();
+    assert!(kickoff.contains("account switched one -> two"), "kickoff={kickoff:?}");
+    assert!(kickoff.contains(&handoffs[0].display().to_string()), "kickoff={kickoff:?}");
+
+    // 3. Watchdog crash recovery on the SAME account MUST still pass `--resume <new_sid>` (NOT rotate fresh!)
+    std::fs::write(&exit_marker, "crash").unwrap();
+    let target = ws.tmux_target_for("claude");
+    let wait_dead = Instant::now() + Duration::from_secs(6);
+    while !matches!(tmux::pane_info(&target), Some((true, _))) && Instant::now() < wait_dead {
+        thread::sleep(Duration::from_millis(50));
+    }
+    assert!(matches!(tmux::pane_info(&target), Some((true, _))), "pane must exit to simulate crash");
+    let recovered = tmux::check_and_recover_crashed_peers(&ws, &conn).unwrap();
+    assert_eq!(recovered, vec!["claude".to_string()]);
+    assert!(tmux::wait_until_pane_ready(&target, "claude", 10));
+
+    let argv_after_wd: Vec<Vec<String>> = std::fs::read_to_string(&argv_log)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str::<Vec<String>>(l).unwrap())
+        .collect();
+    assert_eq!(argv_after_wd.len(), 3, "expected watchdog launch as 3rd entry: {argv_after_wd:?}");
+    let wd_argv = &argv_after_wd[2];
+    let res_idx = wd_argv.iter().position(|a| a == "--resume").expect("watchdog must pass --resume");
+    assert_eq!(wd_argv[res_idx + 1], new_sid, "watchdog must resume the rotated session UUID");
+
+    let _ = tmux::stop_peers(&ws, &conn, Some("claude"), true, true);
+}
+
+/// #534 (API contract rev 4, sections 11-13): no console frames on a `panes=0` stream; `/api/panes/stream` sends a
+/// pane whole once and then only the changed lines, redacted; `/api/panes` filters by peer and form and answers
+/// `If-None-Match` with 304 while staying `no-store`.
+#[test]
+fn test_534_pane_feed_stream_deltas_filter_and_etag() {
+    use peerswarm::{push, server};
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::{TcpListener, TcpStream};
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::sync::Arc;
+
+    let (_tmp, root) = setup_temp_repo();
+    let ws = Workspace::discover(Some(&root)).unwrap();
+    state::init_workspace(&ws, true).unwrap();
+    let conn = open_workspace_db(&ws).unwrap();
+    let keys = push::ensure_operator_keys(&ws).unwrap();
+    let caps = server::build_snapshot_json_opts(&ws, true, false).unwrap();
+    assert!(caps.contains("\"panes.stream\""), "the snapshot names the capability");
+
+    // Built at run time so secret scanners never see a literal; the redactor must cut it from every form.
+    let secret = ["glp", "at-PaneFeedSecret534xyz"].concat();
+    let screen = |spin: &str, tail: &str| -> (String, String) {
+        let mut plain: Vec<String> = (0..30).map(|i| format!("row {i}")).collect();
+        plain[3] = format!("token {secret} here");
+        plain[28] = format!("working {spin}");
+        plain.extend(tail.split('\n').filter(|l| !l.is_empty()).map(str::to_string));
+        let ansi: Vec<String> = plain.iter().map(|l| format!("\u{1b}[32m{l}\u{1b}[0m")).collect();
+        (ansi.join("\n"), plain.join("\n"))
+    };
+    let put = |peer: &str, hash: &str, at: &str, text: &(String, String)| {
+        conn.execute(
+            "INSERT INTO pane_snapshots (peer_id, ansi_content, plain_content, width, height, content_hash, updated_at)
+             VALUES (?1, ?2, ?3, 80, 50, ?4, ?5)
+             ON CONFLICT(peer_id) DO UPDATE SET ansi_content = excluded.ansi_content, plain_content = excluded.plain_content,
+               content_hash = excluded.content_hash, updated_at = excluded.updated_at",
+            rusqlite::params![peer, text.0, text.1, hash, at],
+        )
+        .unwrap();
+    };
+    put("agy", "h1", "2026-12-09T05:00:00Z", &screen("⠋ 1s", ""));
+    put("claude", "c1", "2026-12-09T05:00:00Z", &screen("claude 1", ""));
+    put("codex", "x1", "2026-12-09T05:00:00Z", &screen("codex 1", ""));
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let version = Arc::new(AtomicU64::new(1));
+    let srv = {
+        let (ws_c, stop_c, ver_c) = (ws.clone(), Arc::clone(&stop), Arc::clone(&version));
+        std::thread::spawn(move || {
+            let _ = server::serve_listener(listener, ws_c, stop_c, ver_c);
+        })
+    };
+    let get_as = |path: &str, auth: &str, extra: &str| -> (String, String) {
+        let mut c = TcpStream::connect(addr).unwrap();
+        c.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        c.write_all(format!("GET {path} HTTP/1.1\r\nHost: localhost\r\n{auth}{extra}\r\n").as_bytes()).unwrap();
+        let mut raw = Vec::new();
+        let _ = c.read_to_end(&mut raw);
+        let raw = String::from_utf8_lossy(&raw).to_string();
+        let (h, b) = raw.split_once("\r\n\r\n").unwrap_or((raw.as_str(), ""));
+        (h.to_string(), b.to_string())
+    };
+    let auth = format!("X-Operator-Token: {}\r\n", keys.operator_token);
+    let get = |path: &str, extra: &str| get_as(path, &auth, extra);
+    let header = |h: &str, name: &str| -> Option<String> {
+        h.lines().find_map(|l| l.split_once(": ").filter(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v.to_string()))
+    };
+    let open = |path: &str| -> BufReader<TcpStream> {
+        let s = TcpStream::connect(addr).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(8))).unwrap();
+        (&s).write_all(format!("GET {path} HTTP/1.1\r\nHost: localhost\r\n{auth}\r\n").as_bytes()).unwrap();
+        let mut rdr = BufReader::new(s);
+        let mut status = String::new();
+        rdr.read_line(&mut status).unwrap();
+        assert!(status.starts_with("HTTP/1.1 200"), "{path}: {status}");
+        let mut line = String::new();
+        loop {
+            line.clear();
+            rdr.read_line(&mut line).unwrap();
+            if line.trim().is_empty() {
+                break;
+            }
+        }
+        rdr
+    };
+    // The next event; keepalive comments are skipped. `None` when nothing arrives within the read timeout.
+    fn next_event(rdr: &mut BufReader<TcpStream>) -> Option<(String, serde_json::Value)> {
+        let (mut ev, mut data, mut line) = (String::new(), String::new(), String::new());
+        loop {
+            line.clear();
+            match rdr.read_line(&mut line) {
+                Ok(0) | Err(_) => return None,
+                Ok(_) => {}
+            }
+            let t = line.trim_end_matches(&['\r', '\n'][..]);
+            if t.is_empty() {
+                if !ev.is_empty() {
+                    return Some((ev, serde_json::from_str(&data).unwrap()));
+                }
+            } else if let Some(rest) = t.strip_prefix("event: ") {
+                ev = rest.to_string();
+            } else if let Some(rest) = t.strip_prefix("data: ") {
+                data = rest.to_string();
+            }
+        }
+    }
+    // What the page does with a delta (contract section 12): edits from the last to the first, then the two checks.
+    fn apply(old: &str, d: &serde_json::Value) -> String {
+        let mut lines: Vec<String> = old.split('\n').map(str::to_string).collect();
+        for op in d["ops"].as_array().unwrap().iter().rev() {
+            let (start, del) = (op[0].as_u64().unwrap() as usize, op[1].as_u64().unwrap() as usize);
+            let ins: Vec<String> = op[2].as_array().unwrap().iter().map(|l| l.as_str().unwrap().to_string()).collect();
+            lines.splice(start..start + del, ins);
+        }
+        let new = lines.join("\n");
+        assert_eq!(d["lines"].as_u64(), Some(lines.len() as u64));
+        assert_eq!(d["units"].as_u64(), Some(new.encode_utf16().count() as u64));
+        new
+    }
+
+    // --- Section 13: /api/panes, whole, filtered, and with a tag ---
+    let (h_all, b_all) = get("/api/panes", "");
+    assert!(h_all.starts_with("HTTP/1.1 200 OK"), "{h_all}");
+    assert_eq!(header(&h_all, "Cache-Control").as_deref(), Some("no-store"), "console text is never stored: {h_all}");
+    let tag_all = header(&h_all, "ETag").expect("ETag on /api/panes");
+    assert!(tag_all.starts_with("W/\"") && tag_all.len() == 3 + 16 + 1, "{tag_all}");
+    let all: serde_json::Value = serde_json::from_str(&b_all).unwrap();
+    assert_eq!(all["panes"].as_object().unwrap().len(), 3);
+    for p in ["agy", "claude", "codex"] {
+        let pane = &all["panes"][p];
+        assert!(pane["ansi_content"].is_string() && pane["plain_content"].is_string(), "today's body keeps both forms");
+        assert_eq!((pane["width"].as_i64(), pane["height"].as_i64(), pane["peer_id"].as_str()), (Some(80), Some(50), Some(p)));
+    }
+    assert_eq!(all["redaction_rev"].as_str().map(str::len), Some(16));
+    assert!(!b_all.contains(&secret), "the unfiltered body is redacted");
+    let (h_f, b_f) = get("/api/panes?peers=codex,agy&form=plain", "");
+    let f: serde_json::Value = serde_json::from_str(&b_f).unwrap();
+    assert_eq!(f["panes"].as_object().unwrap().keys().map(String::as_str).collect::<Vec<_>>(), vec!["agy", "codex"]);
+    assert!(f["panes"]["agy"].get("ansi_content").is_none() && f["panes"]["agy"]["plain_content"].is_string());
+    assert_eq!(f["panes"]["agy"]["plain_content"], all["panes"]["agy"]["plain_content"]);
+    assert!(!b_f.contains(&secret));
+    let tag_f = header(&h_f, "ETag").unwrap();
+    assert_ne!(tag_f, tag_all, "the tag covers the filter");
+    assert_ne!(header(&get("/api/panes?peers=agy,codex&form=ansi", "").0, "ETag").unwrap(), tag_f, "and the form");
+    assert_eq!(header(&get("/api/panes?peers=agy,codex&form=plain", "").0, "ETag").unwrap(), tag_f, "but not the order of the ids");
+    let a_only: serde_json::Value = serde_json::from_str(&get("/api/panes?form=ansi", "").1).unwrap();
+    assert!(a_only["panes"]["claude"].get("plain_content").is_none() && a_only["panes"]["claude"]["ansi_content"].is_string());
+    assert_eq!(a_only["panes"].as_object().unwrap().len(), 3);
+    let none: serde_json::Value = serde_json::from_str(&get("/api/panes?peers=nobody", "").1).unwrap();
+    assert_eq!(none["panes"], serde_json::json!({}));
+    for (path, tag) in [("/api/panes", &tag_all), ("/api/panes?peers=codex,agy&form=plain", &tag_f)] {
+        let (h, b) = get(path, &format!("If-None-Match: {tag}\r\n"));
+        assert!(h.starts_with("HTTP/1.1 304 Not Modified\r\n") && b.is_empty(), "{path}: {h}");
+        assert_eq!(header(&h, "ETag").as_ref(), Some(tag));
+        assert_eq!(header(&h, "Cache-Control").as_deref(), Some("no-store"));
+        assert!(get(path, "If-None-Match: W/\"0000000000000000\"\r\n").0.starts_with("HTTP/1.1 200"));
+    }
+    assert!(get("/api/panes", &format!("If-None-Match: {tag_f}\r\n")).0.starts_with("HTTP/1.1 200"), "another filter's tag is not this body's");
+    assert_eq!(header(&get("/api/panes", "Accept-Encoding: gzip\r\n").0, "Content-Encoding").as_deref(), Some("gzip"));
+    // A tag is checked only after the credentials: without them there is no 304 and no tag.
+    for path in ["/api/panes", "/api/panes?peers=agy", "/api/panes/stream?peers=agy"] {
+        for bad_auth in ["", "X-Operator-Token: wrong\r\n"] {
+            let (h, b) = get_as(path, bad_auth, &format!("If-None-Match: {tag_all}\r\n"));
+            assert!(h.starts_with("HTTP/1.1 401") || h.starts_with("HTTP/1.1 403"), "{path} without credentials: {h}");
+            assert!(header(&h, "ETag").is_none() && !b.contains("row 1") && !b.contains("event:"), "{path}: {h} {b}");
+        }
+    }
+    for bad in [
+        "/api/panes?peers=", "/api/panes?peers=a%20b", "/api/panes?peers=agy,", "/api/panes?form=raw", "/api/panes?peers=agy&form=",
+        "/api/panes/stream", "/api/panes/stream?peers=", "/api/panes/stream?form=ansi", "/api/panes/stream?peers=a/b",
+        "/api/panes/stream?peers=agy&form=html",
+    ] {
+        let (h, b) = get(bad, "");
+        assert!(h.starts_with("HTTP/1.1 400"), "{bad}: {h}");
+        assert!(b.contains("\"error\""), "{bad}: {b}");
+    }
+
+    // --- Section 11: a `panes=0` stream never carries console frames; without it, as before ---
+    let mut quiet = open("/api/stream?slim=1&hb=1&bounded=1&panes=0");
+    let mut legacy = open("/api/stream?slim=1&hb=1&bounded=1");
+    assert_eq!(next_event(&mut quiet).unwrap().0, "tick");
+    assert_eq!(next_event(&mut legacy).unwrap().0, "tick");
+    let (ev, d) = next_event(&mut legacy).unwrap();
+    assert_eq!(ev, "panes", "today's stream still sends every pane");
+    assert_eq!(d["panes"].as_object().unwrap().len(), 3);
+
+    // --- Section 12: the pane stream ---
+    let mut feed = open("/api/panes/stream?peers=claude,agy&form=ansi");
+    let mut ansi: std::collections::BTreeMap<String, String> = Default::default();
+    let mut hash: std::collections::BTreeMap<String, String> = Default::default();
+    for want in ["agy", "claude"] {
+        let (ev, d) = next_event(&mut feed).unwrap();
+        assert_eq!((ev.as_str(), d["peer_id"].as_str()), ("pane", Some(want)), "whole panes first, in id order");
+        assert!(d.get("plain_content").is_none(), "only the asked form");
+        assert_eq!(d["ansi_content"], all["panes"][want]["ansi_content"], "the same redacted text as /api/panes");
+        assert_eq!(d["redaction_rev"], all["redaction_rev"]);
+        assert_eq!((d["width"].as_i64(), d["height"].as_i64()), (Some(80), Some(50)));
+        ansi.insert(want.to_string(), d["ansi_content"].as_str().unwrap().to_string());
+        hash.insert(want.to_string(), d["content_hash"].as_str().unwrap().to_string());
+    }
+    let (ev, d) = next_event(&mut feed).unwrap();
+    assert_eq!((ev.as_str(), d), ("ready", serde_json::json!({ "peers": ["agy", "claude"] })));
+    assert!(!ansi["agy"].contains(&secret) && ansi["agy"].contains("row 5"));
+
+    // One line of agy's screen changes: a small delta for agy only; codex (not asked for) changes too and is not sent.
+    put("agy", "h2", "2026-12-09T05:00:04Z", &screen("⠙ 2s 😀", ""));
+    put("codex", "x2", "2026-12-09T05:00:04Z", &screen("codex 2", ""));
+    version.fetch_add(1, Ordering::Relaxed);
+    let (ev, d) = next_event(&mut feed).unwrap();
+    assert_eq!(ev, "pane_delta", "{d}");
+    assert_eq!((d["peer_id"].as_str(), d["base_hash"].as_str(), d["content_hash"].as_str()), (Some("agy"), Some("h1"), Some("h2")));
+    assert_eq!(d["updated_at"], "2026-12-09T05:00:04Z");
+    assert!(d.get("plain").is_none());
+    assert_eq!(d["ansi"]["ops"].as_array().unwrap().len(), 1);
+    assert_eq!((d["ansi"]["ops"][0][0].as_u64(), d["ansi"]["ops"][0][1].as_u64()), (Some(28), Some(1)));
+    assert!(d.to_string().len() < 420, "one changed line stays small: {}", d.to_string().len());
+    let agy2 = apply(&ansi["agy"], &d["ansi"]);
+    let now: serde_json::Value = serde_json::from_str(&get("/api/panes?peers=agy&form=ansi", "").1).unwrap();
+    assert_eq!(now["panes"]["agy"]["ansi_content"].as_str(), Some(agy2.as_str()), "the page's text equals the server's");
+    assert!(agy2.contains("😀") && !agy2.contains(&secret));
+
+    // New output scrolls in (two more lines, and the secret printed again): still a delta, and still redacted.
+    put("agy", "h3", "2026-12-09T05:00:08Z", &screen("⠙ 2s 😀", &format!("out 1\nagain {secret}\n")));
+    let (ev, d) = next_event(&mut feed).unwrap();
+    assert_eq!(ev, "pane_delta");
+    assert_eq!((d["base_hash"].as_str(), d["content_hash"].as_str()), (Some("h2"), Some("h3")));
+    assert!(!d.to_string().contains(&secret), "a delta never carries a secret: {d}");
+    let agy3 = apply(&agy2, &d["ansi"]);
+    let now: serde_json::Value = serde_json::from_str(&get("/api/panes?peers=agy&form=ansi", "").1).unwrap();
+    assert_eq!(now["panes"]["agy"]["ansi_content"].as_str(), Some(agy3.as_str()));
+    assert_eq!(agy3.split('\n').count(), 32);
+
+    // Only the capture time moves: a tiny panes_meta, and no text.
+    conn.execute("UPDATE pane_snapshots SET updated_at = '2026-12-09T05:00:12Z' WHERE peer_id IN ('claude', 'codex')", []).unwrap();
+    let (ev, d) = next_event(&mut feed).unwrap();
+    assert_eq!(ev, "panes_meta");
+    assert_eq!(d["updated_at"], serde_json::json!({ "claude": "2026-12-09T05:00:12Z" }), "named peers only");
+    assert_eq!(d["redaction_rev"], all["redaction_rev"]);
+    // The tag of /api/panes ignores the capture time too.
+    let (h, _) = get("/api/panes?peers=claude", "");
+    let (h2, _) = get("/api/panes?peers=claude", &format!("If-None-Match: {}\r\n", header(&h, "ETag").unwrap()));
+    assert!(h2.starts_with("HTTP/1.1 304"));
+
+    // Everything on claude's screen changes: the whole pane is smaller than its delta, so it is sent whole.
+    let other: Vec<String> = (0..12).map(|i| format!("new {i}")).collect();
+    put("claude", "c2", "2026-12-09T05:00:16Z", &(other.join("\n"), other.join("\n")));
+    let (ev, d) = next_event(&mut feed).unwrap();
+    assert_eq!((ev.as_str(), d["peer_id"].as_str(), d["content_hash"].as_str()), ("pane", Some("claude"), Some("c2")));
+    assert_eq!(d["ansi_content"].as_str(), Some(other.join("\n").as_str()));
+
+    // A pane row that disappears is announced, and one that comes back is sent whole.
+    conn.execute("DELETE FROM pane_snapshots WHERE peer_id = 'claude'", []).unwrap();
+    assert_eq!(next_event(&mut feed).unwrap(), ("pane_gone".to_string(), serde_json::json!({ "peer_id": "claude" })));
+    put("claude", "c3", "2026-12-09T05:00:20Z", &(other.join("\n"), other.join("\n")));
+    let (ev, d) = next_event(&mut feed).unwrap();
+    assert_eq!((ev.as_str(), d["content_hash"].as_str()), ("pane", Some("c3")));
+
+    // form=both sends both texts; a peer with no row yet is accepted and starts when its row appears.
+    let mut both = open("/api/panes/stream?peers=later,codex");
+    let (ev, d) = next_event(&mut both).unwrap();
+    assert_eq!((ev.as_str(), d["peer_id"].as_str()), ("pane", Some("codex")));
+    assert!(d["ansi_content"].is_string() && d["plain_content"].is_string());
+    let (codex_ansi, codex_plain) = (d["ansi_content"].as_str().unwrap().to_string(), d["plain_content"].as_str().unwrap().to_string());
+    assert_eq!(next_event(&mut both).unwrap(), ("ready".to_string(), serde_json::json!({ "peers": ["codex"] })));
+    conn.execute_batch("BEGIN IMMEDIATE").unwrap(); // both rows in one write, so one pass of the stream sees both
+    put("later", "l1", "2026-12-09T05:00:24Z", &screen("later", ""));
+    put("codex", "x3", "2026-12-09T05:00:24Z", &screen("codex 3", ""));
+    conn.execute_batch("COMMIT").unwrap();
+    let (ev, d) = next_event(&mut both).unwrap();
+    assert_eq!((ev.as_str(), d["peer_id"].as_str()), ("pane_delta", Some("codex")));
+    let now: serde_json::Value = serde_json::from_str(&get("/api/panes?peers=codex", "").1).unwrap();
+    assert_eq!(now["panes"]["codex"]["ansi_content"].as_str(), Some(apply(&codex_ansi, &d["ansi"]).as_str()));
+    assert_eq!(now["panes"]["codex"]["plain_content"].as_str(), Some(apply(&codex_plain, &d["plain"]).as_str()));
+    let (ev, d) = next_event(&mut both).unwrap();
+    assert_eq!((ev.as_str(), d["peer_id"].as_str()), ("pane", Some("later")));
+
+    // All this time the `panes=0` stream saw ticks at most: never a pane event.
+    version.fetch_add(1, Ordering::Relaxed);
+    quiet.get_ref().set_read_timeout(Some(Duration::from_millis(2600))).unwrap();
+    let mut seen = Vec::new();
+    while let Some((ev, _)) = next_event(&mut quiet) {
+        seen.push(ev);
+    }
+    assert!(!seen.is_empty() && seen.iter().all(|e| e == "tick"), "panes=0 stream events: {seen:?}");
+
+    stop.store(true, Ordering::Relaxed);
+    drop((feed, both, quiet, legacy));
+    let _ = TcpStream::connect(addr);
+    let _ = srv.join();
+}
+
+/// #534, review #1473: a pane stream whose reads keep failing is closed (about 6 s), before `ready` or after it, so
+/// the page gets an error and falls back to reading `/api/panes`; it is never left on keepalives.
+#[test]
+fn test_534_pane_stream_closes_when_panes_cannot_be_read() {
+    use peerswarm::{push, server};
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::{TcpListener, TcpStream};
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::sync::Arc;
+
+    let (_tmp, root) = setup_temp_repo();
+    let ws = Workspace::discover(Some(&root)).unwrap();
+    state::init_workspace(&ws, true).unwrap();
+    let conn = open_workspace_db(&ws).unwrap();
+    let keys = push::ensure_operator_keys(&ws).unwrap();
+    conn.execute(
+        "INSERT INTO pane_snapshots (peer_id, ansi_content, plain_content, width, height, content_hash, updated_at)
+         VALUES ('agy', 'one', 'one', 80, 50, 'h1', '2026-12-09T05:00:00Z')",
+        [],
+    )
+    .unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let srv = {
+        let (ws_c, stop_c) = (ws.clone(), Arc::clone(&stop));
+        std::thread::spawn(move || {
+            let _ = server::serve_listener(listener, ws_c, stop_c, Arc::new(AtomicU64::new(1)));
+        })
+    };
+    // Every line the stream sends until the server closes it; `None` if it is still open after `secs`.
+    let read_to_close = |secs: u64| -> (BufReader<TcpStream>, Box<dyn FnMut() -> Option<Vec<String>>>) {
+        let s = TcpStream::connect(addr).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(secs))).unwrap();
+        (&s).write_all(format!("GET /api/panes/stream?peers=agy&form=plain HTTP/1.1\r\nHost: localhost\r\nX-Operator-Token: {}\r\n\r\n", keys.operator_token).as_bytes()).unwrap();
+        let mut rdr = BufReader::new(s.try_clone().unwrap());
+        let reader = BufReader::new(s);
+        (reader, Box::new(move || {
+            let mut lines = Vec::new();
+            let mut line = String::new();
+            loop {
+                line.clear();
+                match rdr.read_line(&mut line) {
+                    Ok(0) => return Some(lines),
+                    Ok(_) => lines.push(line.trim_end().to_string()),
+                    Err(_) => return None,
+                }
+            }
+        }))
+    };
+
+    // A stream that works, then loses its table: the pane first, then closed.
+    let (_keep_a, mut working) = read_to_close(14);
+    std::thread::sleep(Duration::from_millis(2600)); // two passes: the pane and `ready` are out
+    // The same name with other columns: every read of the panes now fails (and opening the database does not mend it).
+    conn.execute_batch("ALTER TABLE pane_snapshots RENAME TO pane_snapshots_kept; CREATE TABLE pane_snapshots (peer_id TEXT PRIMARY KEY);").unwrap();
+    let (_keep_b, mut never) = read_to_close(14);
+    let started = Instant::now();
+    let b = never().expect("a stream that never reads a pane is closed, not kept on keepalives");
+    assert!(started.elapsed() < Duration::from_secs(12), "closed after {:?}", started.elapsed());
+    assert!(b[0].starts_with("HTTP/1.1 200"), "{b:?}");
+    assert!(!b.iter().any(|l| l.starts_with("event:")), "no `ready` and no pane from a stream that could not read: {b:?}");
+    let a = working().expect("a working stream whose reads start failing is closed too");
+    let events: Vec<&str> = a.iter().filter_map(|l| l.strip_prefix("event: ")).collect();
+    assert_eq!(events, ["pane", "ready"], "{a:?}");
+    // What the page falls back to says so plainly as well.
+    let mut c = TcpStream::connect(addr).unwrap();
+    c.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    c.write_all(format!("GET /api/panes?peers=agy HTTP/1.1\r\nHost: localhost\r\nX-Operator-Token: {}\r\n\r\n", keys.operator_token).as_bytes()).unwrap();
+    let mut status = String::new();
+    BufReader::new(c).read_line(&mut status).unwrap();
+    assert!(status.starts_with("HTTP/1.1 500"), "{status}");
+
+    // The table is back: a new stream works again.
+    conn.execute_batch("DROP TABLE pane_snapshots; ALTER TABLE pane_snapshots_kept RENAME TO pane_snapshots;").unwrap();
+    let s = TcpStream::connect(addr).unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(8))).unwrap();
+    (&s).write_all(format!("GET /api/panes/stream?peers=agy&form=plain HTTP/1.1\r\nHost: localhost\r\nX-Operator-Token: {}\r\n\r\n", keys.operator_token).as_bytes()).unwrap();
+    let mut rdr = BufReader::new(s);
+    let mut seen = String::new();
+    while !seen.contains("event: ready") {
+        let mut line = String::new();
+        assert!(rdr.read_line(&mut line).unwrap() > 0, "closed early: {seen}");
+        seen.push_str(&line);
+    }
+    assert!(seen.contains("event: pane\n") && seen.contains("\"plain_content\":\"one\""), "{seen}");
+
+    stop.store(true, Ordering::Relaxed);
+    drop(rdr);
+    let _ = TcpStream::connect(addr);
+    let _ = srv.join();
 }

@@ -1,5 +1,6 @@
 use crate::db::log_event;
 use crate::models::{now_iso, MergeEntry};
+use crate::own_pr::LandingRecord;
 use anyhow::{bail, Result};
 use rusqlite::{params, Connection, OptionalExtension};
 
@@ -224,6 +225,25 @@ pub fn list_merges(conn: &Connection, status_filter: Option<&str>) -> Result<Vec
     Ok(out)
 }
 
+/// One `/api/history` page of merges (#543): status in `statuses`, `(updated_at, id)` below `before`, newest first, at
+/// most `limit`; filtered, ordered and limited by SQLite (see [`crate::db::history_page_sql`]).
+pub fn list_merges_page(
+    conn: &Connection,
+    statuses: &[&str],
+    before: Option<(&str, i64)>,
+    limit: usize,
+) -> Result<Vec<MergeEntry>> {
+    let (tail, values) = crate::db::history_page_sql("merges", "", statuses, before, limit);
+    let sql = format!(
+        "SELECT id, item_id, branch, base_branch, head_sha, submitted_by, claimed_by,
+                status, review_tier, reviewer_peer, closes_item, summary, note, gh_pr_number, created_at, updated_at
+         FROM merges {tail}"
+    );
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt.query_map(rusqlite::params_from_iter(values), map_merge)?;
+    Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+}
+
 pub fn list_merges_for_item(conn: &Connection, item_id: i64, limit: i64) -> Result<Vec<MergeEntry>> {
     let mut stmt = conn.prepare(
         "SELECT id, item_id, branch, base_branch, head_sha, submitted_by, claimed_by,
@@ -266,6 +286,21 @@ pub fn set_merge_status(
     head_sha: Option<&str>,
     gh_pr_number: Option<i64>,
 ) -> Result<MergeEntry> {
+    set_merge_status_with_record(conn, id, status, actor, note, head_sha, gh_pr_number, None)
+}
+
+/// Same as `set_merge_status`. A landing record is only added to the event saved after the update.
+#[allow(clippy::too_many_arguments)]
+pub fn set_merge_status_with_record(
+    conn: &Connection,
+    id: i64,
+    status: &str,
+    actor: &str,
+    note: Option<&str>,
+    head_sha: Option<&str>,
+    gh_pr_number: Option<i64>,
+    landing_record: Option<&LandingRecord>,
+) -> Result<MergeEntry> {
     if !VALID_MERGE_STATUSES.contains(&status) {
         bail!(
             "invalid merge status '{}' (expected one of: {})",
@@ -291,6 +326,27 @@ pub fn set_merge_status(
              WHERE id = ?6",
             params![status, note, head_sha, gh_pr_number, now, id],
         )?;
+        // Once a merge lands or is rejected, any still-open pre-merge reviews attached to it
+        // are obsolete — cancel them immediately so in-flight OCR workers terminate within 1s
+        // instead of burning tokens on an already-landed branch.
+        if matches!(status, "merged" | "rejected") {
+            conn.execute(
+                "UPDATE reviews SET
+                    status = 'cancelled',
+                    ocr_status = CASE
+                        WHEN review_engine = 'ocr' AND ocr_status IN ('queued', 'running') THEN 'cancelled'
+                        ELSE ocr_status
+                    END,
+                    ocr_worker_pid = NULL,
+                    ocr_finished_at = CASE
+                        WHEN review_engine = 'ocr' AND ocr_finished_at IS NULL THEN ?1
+                        ELSE ocr_finished_at
+                    END,
+                    updated_at = ?1
+                 WHERE merge_id = ?2 AND status IN ('pending', 'in_progress')",
+                params![now, id],
+            )?;
+        }
         if let Some(iid) = existing.item_id {
             if status == "merged" {
                 if existing.closes_item {
@@ -337,6 +393,19 @@ pub fn set_merge_status(
         tx.commit()?;
         existing
     };
+    let mut details = serde_json::json!({
+        "merge_id": id,
+        "item_id": existing.item_id,
+        "branch": existing.branch,
+        "status": status,
+        "head_sha": head_sha,
+        "closes_item": existing.closes_item,
+    });
+    if let Some(record) = landing_record.and_then(|r| serde_json::to_value(r).ok()) {
+        details["landing_record"] = record;
+        // Ties this event to its own status write: the row must still have exactly this time.
+        details["row_updated_at"] = serde_json::json!(now);
+    }
     log_event(
         conn,
         "merge.status",
@@ -350,14 +419,7 @@ pub fn set_merge_status(
                 .unwrap_or_default(),
             existing.closes_item
         ),
-        Some(&serde_json::json!({
-            "merge_id": id,
-            "item_id": existing.item_id,
-            "branch": existing.branch,
-            "status": status,
-            "head_sha": head_sha,
-            "closes_item": existing.closes_item,
-        })),
+        Some(&details),
     )?;
     get_merge(conn, id)
 }
@@ -446,7 +508,7 @@ mod tests {
             .unwrap();
         }
 
-        // Open via open_db -> migrates 21 -> 22 additively, defaulting existing rows to closes_item = false.
+        // Open via open_db -> migrates 21 -> current additively, defaulting existing rows to closes_item = false.
         let conn = open_db(&db_path).unwrap();
         assert_eq!(db::get_meta(&conn, "version").as_deref(), Some(db::SCHEMA_VERSION));
         let legacy = get_merge(&conn, 45).unwrap();
@@ -729,5 +791,71 @@ mod tests {
             "review",
             "I1: concurrent enqueue of M2 during M1 landing MUST keep item in `review` (never clobbered to `in_progress`)"
         );
+    }
+
+    #[test]
+    fn landing_or_rejecting_merge_cancels_open_linked_reviews_but_preserves_closed_ones() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db_path = tmp.path().join("peerswarm.db");
+        let conn = open_db(&db_path).unwrap();
+        let now = now_iso();
+
+        let mg = enqueue_merge_with_options(
+            &conn,
+            None,
+            "work/agy/v8-pin",
+            "dev",
+            Some("34795a8fce2dd4b7aff072a55de143042b890382"),
+            "agy",
+            "standard",
+            Some("codex"),
+            false,
+            "pin bump",
+            None,
+        )
+        .unwrap();
+
+        // One running OCR review + one already-approved historical review on the same merge.
+        conn.execute(
+            "INSERT INTO reviews (
+                kind, merge_id, author_peer, reviewer_peer, requested_tier, round, status,
+                summary, review_engine, ocr_status, ocr_worker_pid, created_at, updated_at
+             ) VALUES ('code', ?1, 'agy', 'codex', 'standard', 1, 'in_progress', 'running ocr', 'ocr', 'running', 99999, ?2, ?2)",
+            params![mg.id, now],
+        )
+        .unwrap();
+        let open_id = conn.last_insert_rowid();
+        conn.execute(
+            "INSERT INTO reviews (
+                kind, merge_id, author_peer, reviewer_peer, requested_tier, round, status,
+                summary, review_engine, ocr_status, created_at, updated_at
+             ) VALUES ('code', ?1, 'agy', 'claude', 'standard', 1, 'approved', 'done', 'ocr', 'completed', ?2, ?2)",
+            params![mg.id, now],
+        )
+        .unwrap();
+        let closed_id = conn.last_insert_rowid();
+
+        set_merge_status(&conn, mg.id, "merged", "agy", Some("landed"), None, None).unwrap();
+
+        let (open_st, open_ocr, open_pid): (String, Option<String>, Option<i64>) = conn
+            .query_row(
+                "SELECT status, ocr_status, ocr_worker_pid FROM reviews WHERE id = ?1",
+                params![open_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(open_st, "cancelled");
+        assert_eq!(open_ocr.as_deref(), Some("cancelled"));
+        assert_eq!(open_pid, None);
+
+        let (closed_st, closed_ocr): (String, Option<String>) = conn
+            .query_row(
+                "SELECT status, ocr_status FROM reviews WHERE id = ?1",
+                params![closed_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(closed_st, "approved");
+        assert_eq!(closed_ocr.as_deref(), Some("completed"));
     }
 }

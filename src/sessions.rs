@@ -393,6 +393,15 @@ pub fn collect_known_secret_literals(ws: &Workspace) -> Vec<String> {
         harvest_secrets_from_file(&mut set, Path::new(&expanded));
     }
 
+    // 2c. Every key OCR can use, including each route's own (item #160)
+    for key in crate::ocr::configured_api_keys(ws) {
+        push_secret_literal(&mut set, &key);
+    }
+    for raw_path in ws.config.ocr.routes().filter_map(|r| r.api_key_file.as_deref()) {
+        let expanded = crate::config::expand_env_value(raw_path);
+        harvest_secrets_from_file(&mut set, Path::new(&expanded));
+    }
+
     // 3. Common secret env vars
     for var in [
         "DEEPSEEK_API_KEY",
@@ -425,9 +434,10 @@ pub fn collect_known_secret_literals(ws: &Workspace) -> Vec<String> {
         }
     }
 
-    // Sort longest first so substring collisions redact cleanly
+    // Sort longest first so substring collisions redact cleanly, with lexicographic tie-breaker
+    // so equal-length literals stay in deterministic order across 60s cache reloads.
     let mut literals: Vec<String> = set.into_iter().collect();
-    literals.sort_by(|a, b| b.len().cmp(&a.len()));
+    literals.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
 
     if let Ok(mut guard) = secret_cache().lock() {
         guard.insert(
@@ -2055,9 +2065,14 @@ fn discover_peer_files(
             }
         }
         "agy" => {
-            for (path, is_sub) in
-                usage::discover_agy_jsonl_files(home, &repo_str, session_id.as_deref())
-            {
+            for (path, is_sub) in usage::discover_all_agy_coordinator_jsonl_files(
+                home,
+                ws,
+                peer_id,
+                peer_cfg,
+                &repo_str,
+                session_id.as_deref(),
+            ) {
                 let sid = path
                     .parent()
                     .and_then(|p| p.parent())
@@ -2170,6 +2185,7 @@ fn flush_session_chunk(
             started_at, last_model, tail_seeded, updated_at
          ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
          ON CONFLICT(file_path) DO UPDATE SET
+           agent = excluded.agent,
            inode = excluded.inode,
            file_size = excluded.file_size,
            byte_offset = excluded.byte_offset,
@@ -2257,9 +2273,9 @@ pub fn index_session_file_bounded(
     let cur_inode = file_inode(&meta);
     let file_key = path.display().to_string();
 
-    let existing: Option<(i64, i64, i64, i64, String, String)> = conn
+    let existing: Option<(i64, i64, i64, i64, String, String, String)> = conn
         .query_row(
-            "SELECT inode, file_size, byte_offset, next_seq, started_at, last_model
+            "SELECT inode, file_size, byte_offset, next_seq, started_at, last_model, agent
              FROM session_file_offsets WHERE file_path = ?1",
             params![file_key],
             |r| {
@@ -2270,13 +2286,14 @@ pub fn index_session_file_bounded(
                     r.get(3)?,
                     r.get(4)?,
                     r.get(5)?,
+                    r.get(6)?,
                 ))
             },
         )
         .optional()?;
 
     let (mut offset, mut next_seq, mut started_at, mut last_model, is_new_file) = match existing {
-        Some((saved_inode, _saved_size, saved_off, seq, st, lm)) => {
+        Some((saved_inode, _saved_size, saved_off, seq, st, lm, saved_agent)) => {
             let off_u64 = saved_off.max(0) as u64;
             let inode_changed = saved_inode != 0 && cur_inode != 0 && saved_inode != cur_inode;
             let file_shrank = cur_size < off_u64;
@@ -2294,6 +2311,20 @@ pub fn index_session_file_bounded(
                 tx.commit()?;
                 (0u64, 0i64, String::new(), String::new(), true)
             } else {
+                // Re-classify existing rows if this file's agent identity changed (e.g. an agy
+                // root coordinator previously misclassified under its UUID instead of "main").
+                if saved_agent != agent {
+                    let tx = conn.transaction()?;
+                    tx.execute(
+                        "UPDATE session_events SET agent = ?1 WHERE file_path = ?2 AND agent != ?1",
+                        params![agent, file_key],
+                    )?;
+                    tx.execute(
+                        "UPDATE session_file_offsets SET agent = ?1 WHERE file_path = ?2",
+                        params![agent, file_key],
+                    )?;
+                    tx.commit()?;
+                }
                 (off_u64, seq.max(0), st, lm, false)
             }
         }
@@ -3571,5 +3602,37 @@ mod tests {
         assert_eq!(cnt, 2);
         assert!(snip.contains("<<placement-inputs>>"), "snippet: {snip}");
         assert!(!snip.contains("<mark>"));
+    }
+
+    #[test]
+    fn test_index_session_file_migrates_agent_when_reclassified_to_main() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db_path = tmp.path().join("sessions.db");
+        let mut conn = open_sessions_db_at(&db_path).unwrap();
+        let tr = tmp.path().join("transcript.jsonl");
+        std::fs::write(
+            &tr,
+            "{\"step_index\":0,\"source\":\"USER_EXPLICIT\",\"type\":\"USER_INPUT\",\"status\":\"DONE\",\"created_at\":\"2026-12-01T10:00:00Z\",\"content\":\"Hello agy\"}\n",
+        )
+        .unwrap();
+
+        // First indexed with wrong UUID agent (reproduces stale peers.session_id bug).
+        let n1 = index_session_file(&mut conn, "agy", "agy", "0a523128", "0a523128", &tr, None).unwrap();
+        assert!(n1 >= 1);
+        let main_before: i64 = conn
+            .query_row("SELECT COUNT(*) FROM session_events WHERE peer_id='agy' AND agent='main'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(main_before, 0);
+
+        // Re-running with corrected agent="main" (even with 0 new bytes) migrates existing rows.
+        let _ = index_session_file(&mut conn, "agy", "agy", "0a523128", "main", &tr, None).unwrap();
+        let main_after: i64 = conn
+            .query_row("SELECT COUNT(*) FROM session_events WHERE peer_id='agy' AND agent='main'", [], |r| r.get(0))
+            .unwrap();
+        let old_after: i64 = conn
+            .query_row("SELECT COUNT(*) FROM session_events WHERE peer_id='agy' AND agent='0a523128'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(main_after, n1 as i64);
+        assert_eq!(old_after, 0);
     }
 }

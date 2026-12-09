@@ -348,6 +348,8 @@ pub struct ReviewRecord {
     pub actual_tier: Option<String>,
     pub branch: Option<String>,
     pub head_sha: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_sha: Option<String>,
     pub artifact_path: Option<String>,
     pub round: i64,
     pub status: String,

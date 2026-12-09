@@ -109,6 +109,188 @@ pub fn set_schedule_state(
     Ok(())
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct DutyStewardChoice {
+    pub peer_id: String,
+    pub official_master: String,
+    pub delegated_from_master: bool,
+    pub master_routing_status: String,
+    pub master_throttled: bool,
+    pub master_ineligible: bool,
+    pub steward_routing_status: String,
+    pub steward_is_donor: bool,
+    pub reason: String,
+}
+
+impl DutyStewardChoice {
+    /// True when ordinary operational work addressed to `master` (or routine merge landings)
+    /// should offload to `self.peer_id` instead of waking the official master.
+    ///
+    /// Offloads only when a non-master peer was chosen AND either official master is unavailable
+    /// (draining/paused/dead/exhausted/breaker-open) or official master is over-burning/throttled
+    /// while the chosen steward is a healthy non-donor peer.
+    pub fn should_offload_master(&self) -> bool {
+        self.delegated_from_master
+            && (self.master_ineligible || (self.master_throttled && !self.steward_is_donor))
+    }
+}
+
+/// Select the duty steward for ordinary operational follow-ups and routine merge landings.
+///
+/// Reuses `usage::compute_budget_report` and cached SQLite peer records (no live tmux probing)
+/// to pick the eligible non-excluded peer with the healthiest pacing headroom:
+/// - Excludes peers in `exclude_peers` (sender/author), plus `draining`/`paused`,
+///   `dead`/`quota_exhausted`, open circuit-breaker, or `EXHAUSTED` peers.
+/// - Strictly prefers healthy non-`DONOR` peers (`FULL` / `FAILOVER_READY`, not over-burning)
+///   over `DONOR` / throttled (`MODERATE` / `CONSERVE`) peers.
+/// - Within the same pacing tier, ranks by `budget_execution_bias`, projected reset headroom,
+///   WIP balance, idle/waiting readiness, and a small non-master tiebreak so `--to steward`
+///   naturally spreads routine duties off the official master.
+/// - Falls back to `project.master` if no other eligible peer exists.
+pub fn select_duty_steward(
+    ws: &Workspace,
+    conn: &Connection,
+    exclude_peers: &[&str],
+) -> Result<DutyStewardChoice> {
+    let official_master = ws.config.project.master.clone();
+    let budget = usage::compute_budget_report(ws, conn)?;
+    let max_wip = ws.config.budget.max_concurrent_wip_per_peer.max(1);
+    let min_surplus = ws.config.budget.pacing_poke_min_surplus_pct.max(1.0);
+    let conserve_below = ws.config.budget.conserve_below_pct;
+
+    struct StewardCandidate {
+        peer_id: String,
+        tier: u8,
+        score: f64,
+        routing_status: String,
+        is_donor: bool,
+        reason: String,
+    }
+
+    let mut master_routing_status = "FULL".to_string();
+    let mut master_throttled = false;
+    let mut master_ineligible = false;
+    let mut candidates: Vec<StewardCandidate> = Vec::new();
+
+    for peer_id in ws.config.peers.keys() {
+        let rec = match tmux::get_peer_record(conn, peer_id) {
+            Ok(r) => r,
+            Err(_) => continue,
+        };
+        let peer_budget = budget.peers.iter().find(|p| &p.peer_id == peer_id);
+        let routing_status = peer_budget
+            .map(|b| b.routing_status.clone())
+            .unwrap_or_else(|| "FULL".to_string());
+        let standby_ready = peer_budget.map(|b| b.standby_accounts_ready).unwrap_or(0);
+        let throttle_override = peer_budget.map(|b| b.throttle_override).unwrap_or(false);
+        let active_acc = peer_budget.and_then(|b| b.accounts.iter().find(|a| a.is_active));
+        let weekly_rem = active_acc.and_then(|a| a.weekly_remaining_pct);
+        let projected_leftover = peer_budget
+            .and_then(|b| b.pacing.as_ref())
+            .and_then(|p| p.projected_excess_above_reserve_pct);
+        let wip = *budget.cluster.active_wip_by_peer.get(peer_id).unwrap_or(&0);
+
+        let ineligible = rec.schedule_state != "active"
+            || rec.breaker_state == "open"
+            || matches!(rec.status.as_str(), "dead" | "quota_exhausted")
+            || routing_status == "EXHAUSTED";
+        let at_hard_floor = !throttle_override
+            && weekly_rem.is_some_and(|w| w <= conserve_below)
+            && standby_ready == 0;
+        let is_donor = !throttle_override
+            && (matches!(routing_status.as_str(), "MODERATE" | "CONSERVE" | "EXHAUSTED")
+                || at_hard_floor
+                || (standby_ready == 0 && projected_leftover.is_some_and(|l| l <= -min_surplus)));
+
+        if peer_id == &official_master {
+            master_routing_status = routing_status.clone();
+            master_ineligible = ineligible;
+            master_throttled = ineligible || is_donor;
+        }
+
+        if ineligible || exclude_peers.iter().any(|e| *e == peer_id.as_str()) {
+            continue;
+        }
+
+        let tier: u8 = if !is_donor { 2 } else { 1 };
+        let execution_bias = peer_budget
+            .map(|b| b.execution_bias)
+            .unwrap_or_else(|| budget_execution_bias(1.0, None, 0));
+        let excess_bonus = projected_leftover
+            .map(|e| (e * 0.25).clamp(-10.0, 15.0))
+            .unwrap_or(0.0);
+        let wip_penalty = (wip.min(max_wip) as f64 / max_wip as f64) * 12.0;
+        let status_bonus = match rec.status.as_str() {
+            "idle" | "waiting" => 4.0,
+            "rate_limited" => -18.0,
+            _ => 0.0,
+        };
+        let non_master_bonus = if peer_id != &official_master { 3.0 } else { 0.0 };
+        let score = ((execution_bias.total_score
+            + excess_bonus
+            - wip_penalty
+            + status_bonus
+            + non_master_bonus)
+            * 10.0)
+            .round()
+            / 10.0;
+
+        let mut parts = vec![routing_status.clone()];
+        if let Some(ex) = projected_leftover {
+            parts.push(format!("excess {ex:+.1}%"));
+        } else if let Some(d) = active_acc.and_then(|a| a.pace_delta_pct) {
+            parts.push(format!("pace {d:+.1}%"));
+        }
+        parts.push(format!("wip {wip}/{max_wip}"));
+        if is_donor {
+            parts.push("donor".to_string());
+        }
+
+        candidates.push(StewardCandidate {
+            peer_id: peer_id.clone(),
+            tier,
+            score,
+            routing_status,
+            is_donor,
+            reason: parts.join(", "),
+        });
+    }
+
+    candidates.sort_by(|a, b| {
+        b.tier
+            .cmp(&a.tier)
+            .then_with(|| b.score.partial_cmp(&a.score).unwrap_or(std::cmp::Ordering::Equal))
+            .then_with(|| a.peer_id.cmp(&b.peer_id))
+    });
+
+    if let Some(best) = candidates.into_iter().next() {
+        let delegated_from_master = best.peer_id != official_master;
+        return Ok(DutyStewardChoice {
+            peer_id: best.peer_id,
+            official_master,
+            delegated_from_master,
+            master_routing_status,
+            master_throttled,
+            master_ineligible,
+            steward_routing_status: best.routing_status,
+            steward_is_donor: best.is_donor,
+            reason: best.reason,
+        });
+    }
+
+    Ok(DutyStewardChoice {
+        peer_id: official_master.clone(),
+        official_master,
+        delegated_from_master: false,
+        master_routing_status: master_routing_status.clone(),
+        master_throttled,
+        master_ineligible,
+        steward_routing_status: master_routing_status,
+        steward_is_donor: master_throttled,
+        reason: "fallback to official master (no other eligible peer)".to_string(),
+    })
+}
+
 /// Auto-scheduling helper consulted by the master coordinator (e.g. Neon) before assigning a new task.
 /// Weighs: drain/pause state, live health & circuit breaker, multi-account budget headroom & weekly
 /// pacing, WIP load vs cap, task-kind affinity, and cluster merge-queue/GPU state.
@@ -489,14 +671,264 @@ pub fn item_is_held(labels: &str) -> bool {
         .any(|t| matches!(t.as_str(), "hold" | "paused" | "do-not-schedule"))
 }
 
+/// Hardware payload bucket declared via item labels (or inferred from kind).
+/// Keeps scheduling lightweight around the 3 real hardware shapes:
+/// - `rtx`: single local RTX GPU (`gpu0` or `gpu1`)
+/// - `2rtx`: both local RTX GPUs (`gpu0` + `gpu1`)
+/// - `sparks`: Sparks-only (fits when `sparks` OR any off-grid Spark node has free capacity)
+/// - `none`: CPU / non-GPU coding, review, docs, or tests
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GpuPayload {
+    None,
+    Rtx,
+    TwoRtx,
+    Sparks,
+}
+
+impl GpuPayload {
+    pub fn as_tag(self) -> &'static str {
+        match self {
+            Self::None => "",
+            Self::Rtx => "rtx",
+            Self::TwoRtx => "2rtx",
+            Self::Sparks => "sparks",
+        }
+    }
+
+    pub fn display_label(self) -> &'static str {
+        match self {
+            Self::None => "CPU",
+            Self::Rtx => "RTX",
+            Self::TwoRtx => "2RTX",
+            Self::Sparks => "SPARKS",
+        }
+    }
+}
+
+/// Resolve an item's hardware payload bucket from its labels and kind.
+/// Explicit labels win: `cpu`/`cpu-only`/`no-gpu`, `2rtx`/`rtx2`/`tp2`, `sparks`/`spark`/`sparks-only`/`gb10`, `rtx`/`1rtx`.
+/// Otherwise falls back to generic GPU affinity (`perf`/`duel` or `gpu`/`bench`/`kernel`/`quant`/`cuda`) -> `Rtx`.
+pub fn item_gpu_payload(kind: &str, labels: &str) -> GpuPayload {
+    let tags = parse_item_labels(labels);
+    if tags
+        .iter()
+        .any(|t| matches!(t.as_str(), "cpu" | "cpu-only" | "no-gpu" | "hw:cpu" | "gpu:none"))
+    {
+        return GpuPayload::None;
+    }
+    if tags.iter().any(|t| {
+        matches!(
+            t.as_str(),
+            "2rtx" | "rtx2" | "gpu:2rtx" | "hw:2rtx" | "2x-rtx" | "tp2" | "gpu:tp2"
+        )
+    }) {
+        return GpuPayload::TwoRtx;
+    }
+    if tags.iter().any(|t| {
+        matches!(
+            t.as_str(),
+            "sparks" | "spark" | "sparks-only" | "spark-only" | "gpu:sparks" | "hw:sparks" | "gb10"
+        )
+    }) {
+        return GpuPayload::Sparks;
+    }
+    if tags.iter().any(|t| {
+        matches!(
+            t.as_str(),
+            "rtx" | "1rtx" | "1x-rtx" | "gpu:rtx" | "hw:rtx" | "gpu0" | "gpu1"
+        )
+    }) {
+        return GpuPayload::Rtx;
+    }
+    if matches!(kind.trim().to_ascii_lowercase().as_str(), "perf" | "duel")
+        || tags
+            .iter()
+            .any(|t| matches!(t.as_str(), "gpu" | "duel" | "bench" | "kernel" | "quant" | "cuda"))
+    {
+        GpuPayload::Rtx
+    } else {
+        GpuPayload::None
+    }
+}
+
 /// Whether an item has GPU/hardware affinity for GPU-idle scheduling pokes.
 pub fn item_has_gpu_affinity(kind: &str, labels: &str) -> bool {
-    if matches!(kind.trim().to_ascii_lowercase().as_str(), "perf" | "duel") {
-        return true;
+    item_gpu_payload(kind, labels) != GpuPayload::None
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct LiveHardwareAvailability {
+    pub rtx_total: usize,
+    pub rtx_free: usize,
+    pub rtx_queued: usize,
+    pub sparks_configured: bool,
+    pub sparks_free_locks: Vec<String>,
+}
+
+impl LiveHardwareAvailability {
+    pub fn fits_now(&self, payload: GpuPayload) -> bool {
+        match payload {
+            GpuPayload::None => true,
+            GpuPayload::Rtx => self.rtx_total == 0 || self.rtx_free >= 1,
+            GpuPayload::TwoRtx => self.rtx_total == 0 || (self.rtx_free >= 2 && self.rtx_queued == 0),
+            GpuPayload::Sparks => !self.sparks_configured || !self.sparks_free_locks.is_empty(),
+        }
     }
-    parse_item_labels(labels)
-        .iter()
-        .any(|t| matches!(t.as_str(), "gpu" | "duel" | "bench" | "kernel" | "quant" | "cuda"))
+
+    pub fn summary(&self) -> String {
+        let mut parts = Vec::new();
+        if self.rtx_total > 0 {
+            if self.rtx_queued > 0 {
+                parts.push(format!(
+                    "rtx={}/{} (q={})",
+                    self.rtx_free, self.rtx_total, self.rtx_queued
+                ));
+            } else {
+                parts.push(format!("rtx={}/{} free", self.rtx_free, self.rtx_total));
+            }
+        }
+        if self.sparks_configured {
+            if self.sparks_free_locks.is_empty() {
+                parts.push("sparks=busy".to_string());
+            } else {
+                parts.push(format!("sparks=free [{}]", self.sparks_free_locks.join(",")));
+            }
+        }
+        if parts.is_empty() {
+            "hw=untracked".to_string()
+        } else {
+            parts.join(", ")
+        }
+    }
+}
+
+fn is_local_rtx_lock_name(name: &str) -> bool {
+    name.strip_prefix("gpu")
+        .is_some_and(|rest| !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit()))
+}
+
+/// Read-only snapshot of live RTX (`gpu0`/`gpu1`) and Sparks/off-grid Spark lock headroom.
+pub fn live_hardware_availability(ws: &Workspace, conn: &Connection) -> LiveHardwareAvailability {
+    use std::collections::{BTreeSet, HashMap};
+
+    let mut held_by_res: HashMap<String, usize> = HashMap::new();
+    if let Ok(mut stmt) = conn.prepare(
+        "SELECT resource, COUNT(*) FROM resource_allocations GROUP BY resource",
+    ) {
+        if let Ok(rows) = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))) {
+            for (res, cnt) in rows.flatten() {
+                held_by_res.insert(res, cnt.max(0) as usize);
+            }
+        }
+    }
+
+    let mut queued_by_res: HashMap<String, usize> = HashMap::new();
+    if let Ok(mut stmt) = conn.prepare(
+        "SELECT resources_json FROM resource_tickets WHERE state = 'queued'",
+    ) {
+        if let Ok(rows) = stmt.query_map([], |r| r.get::<_, String>(0)) {
+            for raw in rows.flatten() {
+                if let Ok(locks) = serde_json::from_str::<Vec<String>>(&raw) {
+                    for lock in locks {
+                        *queued_by_res.entry(lock).or_insert(0) += 1;
+                    }
+                }
+            }
+        }
+    }
+
+    let mut all_res: BTreeSet<String> = BTreeSet::new();
+    for r in &ws.config.resources.order {
+        all_res.insert(r.clone());
+    }
+    for r in ws.config.resources.definitions.keys() {
+        all_res.insert(r.clone());
+    }
+
+    // Collect off-grid Spark / LAN-seed pool locks (members + fallback) alongside `sparks`.
+    let mut spark_locks: Vec<String> = Vec::new();
+    let mut push_spark = |name: &str| {
+        if !spark_locks.iter().any(|x| x == name) {
+            spark_locks.push(name.to_string());
+        }
+    };
+    if all_res.contains("sparks") {
+        push_spark("sparks");
+    }
+    for (pool_name, pool) in &ws.config.resources.pools {
+        let lp = pool_name.to_ascii_lowercase();
+        if lp.contains("spark") || lp.contains("lan_seed") || lp.contains("offgrid") {
+            for m in &pool.members {
+                if all_res.contains(m) {
+                    push_spark(m);
+                }
+            }
+            for f in &pool.fallback {
+                if all_res.contains(f) {
+                    push_spark(f);
+                }
+            }
+        }
+    }
+    for name in &all_res {
+        if is_local_rtx_lock_name(name)
+            || matches!(name.as_str(), "build" | "cpu-gate" | "maxq" | "maxq-build")
+        {
+            continue;
+        }
+        let desc = ws
+            .config
+            .resources
+            .definitions
+            .get(name)
+            .map(|d| d.description.to_ascii_lowercase())
+            .unwrap_or_default();
+        let lname = name.to_ascii_lowercase();
+        if lname.contains("spark") || desc.contains("spark") || desc.contains("gb10") {
+            push_spark(name);
+        }
+    }
+
+    let mut avail = LiveHardwareAvailability::default();
+    for name in &all_res {
+        if is_local_rtx_lock_name(name) {
+            let cap = ws
+                .config
+                .resources
+                .definitions
+                .get(name)
+                .map(|d| d.capacity.max(1))
+                .unwrap_or(1);
+            let held = *held_by_res.get(name).unwrap_or(&0);
+            let queued = *queued_by_res.get(name).unwrap_or(&0);
+            avail.rtx_total += cap;
+            avail.rtx_queued += queued;
+            if queued == 0 {
+                avail.rtx_free += cap.saturating_sub(held);
+            }
+        }
+    }
+
+    if !spark_locks.is_empty() {
+        avail.sparks_configured = true;
+        for name in spark_locks {
+            let cap = ws
+                .config
+                .resources
+                .definitions
+                .get(&name)
+                .map(|d| d.capacity.max(1))
+                .unwrap_or(1);
+            let held = *held_by_res.get(&name).unwrap_or(&0);
+            let queued = *queued_by_res.get(&name).unwrap_or(&0);
+            if held < cap && queued == 0 {
+                avail.sparks_free_locks.push(name);
+            }
+        }
+    }
+
+    avail
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -504,6 +936,17 @@ pub fn item_has_gpu_affinity(kind: &str, labels: &str) -> bool {
 pub enum SchedulingPokeKind {
     PacingSurplus,
     GpuIdle,
+    Burst,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct BurstDispatchOutcome {
+    pub peer_id: String,
+    pub mail_id: i64,
+    pub subject: String,
+    pub throttle_override: bool,
+    pub candidates_count: usize,
+    pub nudged: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -514,6 +957,8 @@ pub struct PeerPacingSnapshot {
     pub schedule_state: String,
     pub routing_status: String,
     pub active_wip: usize,
+    pub in_progress_items: usize,
+    pub live_exec: usize,
     pub max_wip: usize,
     pub running_subagents: i64,
     pub running_jobs: i64,
@@ -537,10 +982,38 @@ pub struct PokeCandidateItem {
     pub kind: String,
     pub tier: String,
     pub owner_peer: Option<String>,
+    pub milestone_title: Option<String>,
+    pub is_active_milestone: bool,
     pub pinned_target: Option<String>,
     pub gpu_affinity: bool,
+    pub gpu_payload: String,
+    pub hw_fits_now: bool,
     pub donor_owned: bool,
     pub active_worktrees: i64,
+    #[serde(skip)]
+    pub worktree_peers: Vec<String>,
+    #[serde(skip)]
+    pub activity_fp: String,
+    pub title: String,
+    pub latest_comment: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct PokeStalledItem {
+    pub id: i64,
+    pub priority: String,
+    pub kind: String,
+    pub owner_peer: Option<String>,
+    pub milestone_title: Option<String>,
+    pub is_active_milestone: bool,
+    pub gpu_affinity: bool,
+    pub gpu_payload: String,
+    pub hw_fits_now: bool,
+    pub idle_mins: i64,
+    pub peer_running_subagents: i64,
+    pub peer_running_jobs: i64,
+    #[serde(skip)]
+    pub activity_fp: String,
     pub title: String,
     pub latest_comment: Option<String>,
 }
@@ -550,9 +1023,34 @@ pub struct PokeBlockedItem {
     pub id: i64,
     pub priority: String,
     pub owner_peer: Option<String>,
+    pub milestone_title: Option<String>,
+    pub is_active_milestone: bool,
     pub open_sql_deps: Vec<i64>,
+    #[serde(default)]
+    pub cpu_prep_eligible: bool,
+    #[serde(default)]
+    pub hard_blocked: bool,
+    #[serde(skip)]
+    pub activity_fp: String,
     pub title: String,
     pub latest_comment: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct PokeStaleLandedItem {
+    pub id: i64,
+    pub owner_peer: Option<String>,
+    pub title: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct PokeOrphanedReviewItem {
+    pub id: i64,
+    pub priority: String,
+    pub owner_peer: Option<String>,
+    pub idle_mins: i64,
+    pub latest_review: Option<String>,
+    pub title: String,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -562,14 +1060,242 @@ pub struct SchedulingPokePlan {
     pub surplus_peers: Vec<String>,
     pub donor_peers: Vec<String>,
     pub peers: Vec<PeerPacingSnapshot>,
+    pub active_milestone_title: Option<String>,
     pub held_hw_locks: i64,
     pub running_gpu_jobs: i64,
+    pub hw_summary: String,
     pub gpu_avg_util_pct: Option<f64>,
     pub rebase_risk: String,
+    pub stalled_in_progress: Vec<PokeStalledItem>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub stale_landed_items: Vec<PokeStaleLandedItem>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub orphaned_review_items: Vec<PokeOrphanedReviewItem>,
     pub candidates: Vec<PokeCandidateItem>,
     pub blocked_items: Vec<PokeBlockedItem>,
+    #[serde(skip)]
+    pub suggested_items: Vec<(i64, String)>,
     pub subject: String,
     pub body: String,
+}
+
+/// Number of subsequent pokes to demote an unchanged item after it was already shown to a peer.
+const POKE_HISTORY_COOLDOWN_ROUNDS: u64 = 3;
+/// Cap stored per-peer suggestion history entries in `schema_meta`.
+const POKE_HISTORY_MAX_ENTRIES: usize = 48;
+
+#[derive(Debug, Clone, Default, Serialize, serde::Deserialize)]
+struct RecentSuggestedItem {
+    id: i64,
+    fp: String,
+    poke: u64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, serde::Deserialize)]
+struct PeerPokeHistory {
+    poke_count: u64,
+    recent: Vec<RecentSuggestedItem>,
+}
+
+fn peer_poke_history_key(peer_id: &str) -> String {
+    format!("scheduling_poke_history.{peer_id}")
+}
+
+fn load_peer_poke_history(conn: &Connection, peer_id: &str) -> PeerPokeHistory {
+    get_meta(conn, &peer_poke_history_key(peer_id))
+        .and_then(|raw| serde_json::from_str::<PeerPokeHistory>(&raw).ok())
+        .unwrap_or_default()
+}
+
+fn record_peer_poke_history(
+    conn: &Connection,
+    peer_id: &str,
+    shown: &[(i64, String)],
+) -> Result<()> {
+    let mut hist = load_peer_poke_history(conn, peer_id);
+    hist.poke_count = hist.poke_count.saturating_add(1);
+    let cur = hist.poke_count;
+    for (id, fp) in shown {
+        if let Some(existing) = hist.recent.iter_mut().find(|e| e.id == *id) {
+            existing.fp = fp.clone();
+            existing.poke = cur;
+        } else {
+            hist.recent.push(RecentSuggestedItem {
+                id: *id,
+                fp: fp.clone(),
+                poke: cur,
+            });
+        }
+    }
+    hist.recent
+        .retain(|e| cur.saturating_sub(e.poke) < POKE_HISTORY_COOLDOWN_ROUNDS.saturating_mul(2));
+    if hist.recent.len() > POKE_HISTORY_MAX_ENTRIES {
+        hist.recent.sort_by(|a, b| b.poke.cmp(&a.poke).then_with(|| a.id.cmp(&b.id)));
+        hist.recent.truncate(POKE_HISTORY_MAX_ENTRIES);
+    }
+    set_meta(conn, &peer_poke_history_key(peer_id), &serde_json::to_string(&hist)?)?;
+    Ok(())
+}
+
+/// Returns `Some(last_shown_poke)` if `item_id` was recently suggested to this peer with the exact
+/// same `activity_fp` (meaning the peer saw it unchanged and passed on it). Returns `None` if the
+/// item is unseen, cooled down past `POKE_HISTORY_COOLDOWN_ROUNDS`, or updated/commented since.
+fn item_recently_passed(history: &PeerPokeHistory, item_id: i64, current_fp: &str) -> Option<u64> {
+    if history.poke_count == 0 {
+        return None;
+    }
+    let entry = history.recent.iter().find(|e| e.id == item_id)?;
+    if entry.fp == current_fp && history.poke_count.saturating_sub(entry.poke) < POKE_HISTORY_COOLDOWN_ROUNDS {
+        Some(entry.poke)
+    } else {
+        None
+    }
+}
+
+/// Deterministic tie-break key within equal-rank candidate buckets:
+/// - `poke_count == 0`: `item_id` ascending (clean deterministic first-poke order).
+/// - `poke_count > 0`: SplitMix64 mix of `(item_id, poke_count, peer_id)` so repeated pokes
+///   explore different ties and multiple peers naturally fan out across distinct unowned items.
+fn splitmix64_tie_key(item_id: i64, poke_count: u64, peer_id: &str) -> u64 {
+    if poke_count == 0 {
+        return item_id.max(0) as u64;
+    }
+    let mut peer_hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in peer_id.as_bytes() {
+        peer_hash ^= *b as u64;
+        peer_hash = peer_hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    let mut z = (item_id as u64)
+        .wrapping_add(poke_count.wrapping_mul(0x9e37_79b9_7f4a_7c15))
+        ^ peer_hash;
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    z ^ (z >> 31)
+}
+
+/// Returns `true` if `item_id` currently has live execution or review/merge activity
+/// (running/queued durable jobs, open code/design reviews, or open merge queue entries).
+fn item_has_live_work(conn: &Connection, item_id: i64) -> bool {
+    let live_jobs: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM jobs WHERE item_id = ?1 AND status IN ('running', 'queued')",
+            params![item_id],
+            |r| r.get(0),
+        )
+        .unwrap_or(0);
+    if live_jobs > 0 {
+        return true;
+    }
+    let open_reviews: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM reviews r
+             LEFT JOIN merges rm ON rm.id = r.merge_id
+             WHERE (r.item_id = ?1 OR (r.item_id IS NULL AND rm.item_id = ?1))
+               AND r.status IN ('pending', 'in_progress')",
+            params![item_id],
+            |r| r.get(0),
+        )
+        .unwrap_or(0);
+    if open_reviews > 0 {
+        return true;
+    }
+    let open_merges: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM merges
+             WHERE item_id = ?1 AND status IN ('pending', 'testing', 'approved')",
+            params![item_id],
+            |r| r.get(0),
+        )
+        .unwrap_or(0);
+    open_merges > 0
+}
+
+/// Strict per-peer eligibility for an `open` candidate:
+/// - respects explicit `pin:<peer|vendor>` labels;
+/// - excludes items owned by another active (non-donor) peer;
+/// - excludes items where another peer currently has an active worktree checked out.
+fn candidate_eligible_for_peer(c: &PokeCandidateItem, target_peer: &str, target_vendor: &str) -> bool {
+    if let Some(ref pin) = c.pinned_target {
+        if !item_matches_peer_pin(pin, target_peer, target_vendor) {
+            return false;
+        }
+    }
+    let owner_ok = c.owner_peer.is_none()
+        || c.owner_peer.as_deref() == Some(target_peer)
+        || c.donor_owned;
+    if !owner_ok {
+        return false;
+    }
+    if c.worktree_peers.iter().any(|wp| wp != target_peer) {
+        return false;
+    }
+    true
+}
+
+fn item_is_hard_blocked(labels: &str, latest_comment: Option<&str>) -> bool {
+    if item_is_held(labels) {
+        return true;
+    }
+    if parse_item_labels(labels).iter().any(|l| {
+        matches!(
+            l.as_str(),
+            "hard-blocked" | "hard_blocked" | "external-blocked" | "awaiting-operator"
+        )
+    }) {
+        return true;
+    }
+    if let Some(cmt) = latest_comment {
+        let low = cmt.to_ascii_lowercase();
+        if low.contains("hard-blocked")
+            || low.contains("hard blocked")
+            || low.contains("waiting for the community")
+            || low.contains("user authorized one attempt only")
+            || low.contains("no further paid")
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Detect `in_progress` items whose latest comment clearly shows they already landed on the
+/// integration/upstream branch or are a sealed duel waiting on symmetric exchange, so they don't
+/// pollute `Stalled In-Progress Lanes` for another peer.
+fn stalled_item_non_actionable_reason(title: &str, latest_comment: Option<&str>) -> Option<&'static str> {
+    let cmt = latest_comment?.to_ascii_lowercase();
+    if cmt.contains("landed on ")
+        || cmt.contains("landed duel #")
+        || cmt.contains("merged onto ")
+        || cmt.contains("fast-forward from ")
+    {
+        return Some("landed");
+    }
+    let title_low = title.to_ascii_lowercase();
+    if (title_low.contains("duel") || cmt.contains("duel") || cmt.contains("symmetric exchange"))
+        && cmt.contains("sealed")
+        && (cmt.contains("awaiting")
+            || cmt.contains("hold private")
+            || cmt.contains("until ")
+            || cmt.contains("symmetric exchange")
+            || cmt.contains("ready for lockstep"))
+    {
+        return Some("sealed_duel");
+    }
+    None
+}
+
+fn format_milestone_tag(title: Option<&str>, is_active: bool, has_active_milestone: bool) -> String {
+    if is_active {
+        format!("ms:{} (active)", title.unwrap_or("active"))
+    } else if let Some(t) = title {
+        if has_active_milestone {
+            format!("ms:{t} (other)")
+        } else {
+            format!("ms:{t}")
+        }
+    } else {
+        "ms:none".to_string()
+    }
 }
 
 fn compact_snippet(ws: &Workspace, raw: &str, max_chars: usize) -> String {
@@ -594,11 +1320,12 @@ fn priority_rank(p: &str) -> u8 {
     }
 }
 
-/// Returns true if any peer currently has an unacknowledged scheduling or GPU-idle poke in inbox.
+/// Returns true if any peer currently has an unread scheduling or GPU-idle poke in inbox.
 pub fn has_unread_scheduling_poke(conn: &Connection) -> bool {
     conn.query_row(
         "SELECT COUNT(*) FROM messages
          WHERE acked_at IS NULL
+           AND read_at IS NULL
            AND kind = 'alert'
            AND (subject LIKE 'Scheduling poke:%' OR subject LIKE 'GPU idle alert%')",
         [],
@@ -606,6 +1333,39 @@ pub fn has_unread_scheduling_poke(conn: &Connection) -> bool {
     )
     .unwrap_or(0)
         > 0
+}
+
+/// Returns true if `peer_id` currently has an unread scheduling or GPU-idle poke in inbox.
+fn has_unread_scheduling_poke_for_peer(conn: &Connection, peer_id: &str) -> bool {
+    conn.query_row(
+        "SELECT COUNT(*) FROM messages
+         WHERE to_peer = ?1
+           AND acked_at IS NULL
+           AND read_at IS NULL
+           AND kind = 'alert'
+           AND (subject LIKE 'Scheduling poke:%' OR subject LIKE 'GPU idle alert%')",
+        params![peer_id],
+        |r| r.get::<_, i64>(0),
+    )
+    .unwrap_or(0)
+        > 0
+}
+
+fn pacing_poke_last_sent_key(peer_id: &str) -> String {
+    format!("schedule.pacing_poke_last_sent_at.{peer_id}")
+}
+
+fn last_pacing_poke_for_peer(conn: &Connection, peer_id: &str) -> Option<DateTime<Utc>> {
+    get_meta(conn, &pacing_poke_last_sent_key(peer_id))
+        .and_then(|s| DateTime::parse_from_rfc3339(&s).ok())
+        .map(|dt| dt.with_timezone(&Utc))
+}
+
+fn any_per_peer_pacing_poke_recorded(ws: &Workspace, conn: &Connection) -> bool {
+    ws.config
+        .peers
+        .keys()
+        .any(|peer_id| last_pacing_poke_for_peer(conn, peer_id).is_some())
 }
 
 /// Returns true if a scheduling poke (pacing or GPU) was sent more recently than `cooldown_mins`.
@@ -646,6 +1406,8 @@ pub fn build_scheduling_poke_plan_at(
     let conserve_below = ws.config.budget.conserve_below_pct;
     let max_candidates = ws.config.budget.pacing_poke_max_candidates.max(1);
     let (held_hw_locks, running_gpu_jobs) = count_active_gpu_or_hw_work(conn);
+    let hw_avail = live_hardware_availability(ws, conn);
+    let hw_summary = hw_avail.summary();
 
     let cutoff_3h = (now - chrono::Duration::hours(3))
         .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
@@ -659,6 +1421,14 @@ pub fn build_scheduling_poke_plan_at(
             .unwrap_or_else(|| "FULL".to_string());
         let standby_ready = peer_budget.map(|b| b.standby_accounts_ready).unwrap_or(0);
         let active_wip = *budget.cluster.active_wip_by_peer.get(peer_id).unwrap_or(&0);
+        let in_progress_items: usize = conn
+            .query_row(
+                "SELECT COUNT(*) FROM items WHERE owner_peer = ?1 AND status = 'in_progress'",
+                params![peer_id],
+                |r| r.get::<_, i64>(0),
+            )
+            .unwrap_or(0)
+            .max(0) as usize;
         let running_subagents: i64 = conn
             .query_row(
                 "SELECT COUNT(*) FROM subagents WHERE peer_id = ?1 AND status = 'running'",
@@ -673,6 +1443,9 @@ pub fn build_scheduling_poke_plan_at(
                 |r| r.get(0),
             )
             .unwrap_or(0);
+        // Detached shell jobs (builds, long quant runs, watchdogs) consume 0 LLM tokens;
+        // live LLM execution concurrency is tracked by active subagents only.
+        let live_exec = running_subagents.max(0) as usize;
         let tokens_3h: i64 = conn
             .query_row(
                 "SELECT COALESCE(SUM(input_tokens + cache_read_tokens + output_tokens), 0)
@@ -686,108 +1459,167 @@ pub fn build_scheduling_poke_plan_at(
         let active_acc = peer_budget.and_then(|b| b.accounts.iter().find(|a| a.is_active));
         let weekly_rem = active_acc.and_then(|a| a.weekly_remaining_pct);
         let pace_delta = active_acc.and_then(|a| a.pace_delta_pct);
-        let hours_to_reset = active_acc
-            .and_then(|a| a.weekly_resets_at.as_deref())
-            .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
-            .map(|dt| (dt.with_timezone(&Utc) - now).num_seconds() as f64 / 3600.0)
-            .filter(|h| *h > 0.25);
+        let pool_pacing = peer_budget.and_then(|b| b.pacing.as_ref());
+        let routing_weight = peer_budget.map(|b| b.routing_weight).unwrap_or(1.0);
+        let target_reserve = ws.config.budget.target_reserve_pct.clamp(0.0, 40.0);
 
-        let target_pct_per_hr = match (weekly_rem, hours_to_reset) {
-            (Some(rem), Some(hrs)) if hrs > 0.25 => Some(rem / hrs),
-            _ => None,
-        };
-        let actual_pct_per_hr = if let Some(acc) = active_acc {
-            if let Some(emp) = acc.empirical_tokens_per_pct.filter(|e| *e > 0.0) {
-                Some((tokens_3h as f64 / 3.0) / emp)
-            } else if let (Some(rem), Some(est_h)) = (weekly_rem, acc.est_hours_left.filter(|h| *h > 0.0)) {
-                Some(rem / est_h)
-            } else if tokens_3h == 0 && running_subagents == 0 && running_jobs == 0 {
-                Some(0.0)
-            } else {
-                None
-            }
-        } else {
-            None
-        };
-        let projected_leftover = match (weekly_rem, actual_pct_per_hr, hours_to_reset) {
-            (Some(rem), Some(rate), Some(hrs)) => Some((rem - rate * hrs).clamp(-200.0, 100.0)),
-            _ => None,
-        };
+        // Pull pool-wide EDF staggered-reset pacing directly from `usage::compute_budget_report`
+        // so throttling and auto-scheduling always share ONE unified 5%-reserve calculation.
+        let hours_to_reset = pool_pacing
+            .and_then(|p| p.next_reset_hours)
+            .filter(|h| *h > 0.25)
+            .or_else(|| {
+                active_acc
+                    .and_then(|a| a.weekly_resets_at.as_deref())
+                    .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+                    .map(|dt| (dt.with_timezone(&Utc) - now).num_seconds() as f64 / 3600.0)
+                    .filter(|h| *h > 0.25)
+            });
+
+        let target_pct_per_hr = pool_pacing
+            .and_then(|p| p.target_rate_pct_per_hr)
+            .or_else(|| match (weekly_rem, hours_to_reset) {
+                (Some(rem), Some(hrs)) if hrs > 0.25 => {
+                    Some(((rem - target_reserve).max(0.0)) / hrs)
+                }
+                _ => None,
+            });
+
+        let actual_pct_per_hr = pool_pacing
+            .and_then(|p| p.actual_rate_pct_per_hr)
+            .or_else(|| {
+                // Detached shell jobs do not consume LLM tokens; 0 tokens in 3h with 0 active
+                // subagents means live LLM quota burn is genuinely 0.0%/hr.
+                if tokens_3h == 0 && running_subagents == 0 {
+                    Some(0.0)
+                } else {
+                    None
+                }
+            });
+
+        // Excess % projected ABOVE `target_reserve` (~5%) at the binding reset checkpoint.
+        let projected_leftover = pool_pacing
+            .and_then(|p| p.projected_excess_above_reserve_pct)
+            .or_else(|| match (weekly_rem, actual_pct_per_hr, hours_to_reset) {
+                (Some(rem), Some(rate), Some(hrs)) => {
+                    Some(((rem - target_reserve) - rate * hrs).clamp(-200.0, 200.0))
+                }
+                _ => None,
+            });
+        let projected_waste = pool_pacing
+            .and_then(|p| p.projected_waste_at_next_reset_pct)
+            .unwrap_or(0.0);
 
         let ineligible_reason = if rec.schedule_state != "active" {
             Some(format!("schedule_state={}", rec.schedule_state))
         } else if rec.breaker_state == "open" {
             Some("breaker open".to_string())
-        } else if routing_status == "EXHAUSTED" {
-            Some("exhausted".to_string())
-        } else if weekly_rem.is_some_and(|w| w <= conserve_below) && standby_ready == 0 {
-            Some(format!("weekly <= {:.0}% conserve floor", conserve_below))
         } else {
             None
         };
 
+        // Strictly aligned with budget throttling: any throttled/exhausted/hard-floor peer
+        // (MODERATE/CONSERVE/EXHAUSTED) is a DONOR (non-pinned open items reclaimable by SURPLUS
+        // peers), never a SURPLUS or selector target — unless the operator enabled throttle override.
+        let throttle_override = peer_budget.map(|b| b.throttle_override).unwrap_or(false);
+        let at_hard_floor =
+            !throttle_override && weekly_rem.is_some_and(|w| w <= conserve_below) && standby_ready == 0;
         let is_donor = ineligible_reason.is_none()
-            && standby_ready == 0
-            && (pace_delta.is_some_and(|d| d <= -min_surplus)
-                || projected_leftover.is_some_and(|l| l <= -min_surplus));
+            && !throttle_override
+            && (matches!(routing_status.as_str(), "MODERATE" | "CONSERVE" | "EXHAUSTED")
+                || at_hard_floor
+                || (standby_ready == 0 && projected_leftover.is_some_and(|l| l <= -min_surplus)));
 
         let under_target_rate = match (actual_pct_per_hr, target_pct_per_hr) {
-            (Some(act), Some(tgt)) if tgt > 0.0 => act < tgt * 0.75,
+            (Some(act), Some(tgt)) if tgt > 0.0 => act < tgt * 0.85,
             _ => false,
         };
 
-        // Closed-loop reset-projection rule: when we have a valid burn-rate projection
-        // (`projected_leftover`), use it directly so once a peer's burn rate climbs enough to
-        // consume its remaining quota before reset (`proj_left < min_surplus`), it transitions
-        // to `balanced` and stops getting poked even if historical `pace_delta` is still positive!
-        // Fall back to `pace_delta` only when empirical burn rate is unavailable.
+        // Closed-loop reset-projection rule targeting `target_reserve` (~5% remaining at reset):
+        // qualify as surplus when projected excess above reserve (or expiring waste on the soonest
+        // staggered account) >= `min_surplus` AND current burn rate is below 85% of target rate.
         let will_outlast_reset = match projected_leftover {
-            Some(left) => left >= min_surplus && under_target_rate,
+            Some(excess) => (excess >= min_surplus || projected_waste >= min_surplus) && under_target_rate,
             None => pace_delta.is_some_and(|d| d >= min_surplus),
         };
 
+        let urgent_expiring = hours_to_reset.is_some_and(|h| h <= 12.0)
+            && (projected_leftover.is_some_and(|l| l >= min_surplus) || projected_waste >= min_surplus);
+        let eff_max_wip = if urgent_expiring { max_wip + 2 } else { max_wip };
+
+        // Check live LLM execution headroom (`running_subagents < eff_max_wip`), NOT raw
+        // ticket-board `active_wip` (`in_progress + review`) or detached shell jobs: parked
+        // `in_progress` tickets and unattended builds/quants consume 0 LLM tokens and must
+        // NEVER strip an under-burning peer of SURPLUS status!
         let is_surplus = ineligible_reason.is_none()
             && !is_donor
-            && active_wip < max_wip
+            && live_exec < eff_max_wip
             && (will_outlast_reset
-                || (standby_ready > 0 && running_subagents == 0 && running_jobs == 0));
+                || (standby_ready > 0 && running_subagents == 0));
+
+        let parked_tag = if active_wip >= eff_max_wip && live_exec < eff_max_wip {
+            format!(" [parked_wip={active_wip}, exec={live_exec}]")
+        } else {
+            String::new()
+        };
 
         let (role, note) = if let Some(why) = ineligible_reason {
             ("ineligible".to_string(), why)
         } else if is_donor {
-            (
-                "donor".to_string(),
-                "over-burning relative to reset — do not add work; non-pinned open items reclaimable".to_string(),
-            )
-        } else if is_surplus {
-            let reason = if let (Some(rem), Some(hrs)) = (weekly_rem, hours_to_reset) {
+            let donor_why = if routing_status == "EXHAUSTED" {
+                "exhausted — non-pinned open items reclaimable".to_string()
+            } else if at_hard_floor {
                 format!(
-                    "will outlast reset ({:.1}% left, {:.1}h to reset, wip={}/{}, subs={}, jobs={})",
-                    rem, hrs, active_wip, max_wip, running_subagents, running_jobs
+                    "{} (w={:.2}) — <= {:.0}% hard floor; non-pinned open items reclaimable",
+                    routing_status, routing_weight, conserve_below
                 )
             } else {
                 format!(
-                    "spare capacity (standby={}, wip={}/{}, subs={}, jobs={})",
-                    standby_ready, active_wip, max_wip, running_subagents, running_jobs
+                    "{} (w={:.2}) — over-burning vs {:.0}% reserve target; non-pinned open items reclaimable",
+                    routing_status, routing_weight, target_reserve
+                )
+            };
+            ("donor".to_string(), donor_why)
+        } else if is_surplus {
+            let rate_str = match (actual_pct_per_hr, target_pct_per_hr) {
+                (Some(a), Some(t)) => format!("burn {a:.2}%/h vs {t:.2}%/h target"),
+                _ => "idle/under-burning".to_string(),
+            };
+            let urgent_tag = if urgent_expiring { "URGENT <12h reset: " } else { "" };
+            let reason = if let (Some(rem), Some(hrs)) = (weekly_rem, hours_to_reset) {
+                format!(
+                    "{urgent_tag}will waste above {:.0}% reserve ({:.1}% left, {:.1}h to next reset, {}, wip={}/{}, subs={}, jobs={}){parked_tag}",
+                    target_reserve, rem, hrs, rate_str, active_wip, eff_max_wip, running_subagents, running_jobs
+                )
+            } else {
+                format!(
+                    "spare capacity (standby={}, {}, wip={}/{}, subs={}, jobs={}){parked_tag}",
+                    standby_ready, rate_str, active_wip, eff_max_wip, running_subagents, running_jobs
                 )
             };
             ("surplus".to_string(), reason)
         } else {
             (
                 "balanced".to_string(),
-                format!("wip={}/{}, subs={}, jobs={}", active_wip, max_wip, running_subagents, running_jobs),
+                format!(
+                    "{} (w={:.2}) wip={}/{}, subs={}, jobs={}{parked_tag}",
+                    routing_status, routing_weight, active_wip, max_wip, running_subagents, running_jobs
+                ),
             )
         };
 
         let urgency_bonus = match (hours_to_reset, projected_leftover) {
-            (Some(hrs), Some(left)) if left >= min_surplus && hrs <= 24.0 => 10.0,
-            (Some(hrs), Some(left)) if left >= min_surplus && hrs <= 48.0 => 5.0,
+            (Some(hrs), Some(left)) if (left >= min_surplus || projected_waste >= min_surplus) && hrs <= 12.0 => 15.0,
+            (Some(hrs), Some(left)) if (left >= min_surplus || projected_waste >= min_surplus) && hrs <= 24.0 => 10.0,
+            (Some(hrs), Some(left)) if (left >= min_surplus || projected_waste >= min_surplus) && hrs <= 48.0 => 5.0,
             _ => 0.0,
         };
         let standby_bonus = if standby_ready > 0 { 8.0 } else { 0.0 };
-        let wip_pen = (active_wip as f64 / max_wip as f64) * 10.0;
+        let exec_pen = (live_exec.min(eff_max_wip) as f64 / eff_max_wip as f64) * 10.0;
+        let parked_pen = (active_wip.min(eff_max_wip) as f64 / eff_max_wip as f64) * 2.0;
+        let wip_pen = exec_pen + parked_pen;
         let surplus_score = pace_delta.unwrap_or(0.0)
-            + (projected_leftover.unwrap_or(0.0) * 0.25).clamp(-10.0, 20.0)
+            + (projected_leftover.unwrap_or(0.0).max(projected_waste) * 0.25).clamp(-10.0, 20.0)
             + urgency_bonus
             + standby_bonus
             - wip_pen;
@@ -799,7 +1631,9 @@ pub fn build_scheduling_poke_plan_at(
             schedule_state: rec.schedule_state,
             routing_status,
             active_wip,
-            max_wip,
+            in_progress_items,
+            live_exec,
+            max_wip: eff_max_wip,
             running_subagents,
             running_jobs,
             weekly_remaining_pct: weekly_rem,
@@ -834,8 +1668,9 @@ pub fn build_scheduling_poke_plan_at(
         .collect();
 
     // Pick selector peer: largest pacing surplus (preferring idle/waiting over busy),
-    // never choosing an over-burning donor or ineligible peer. For GPU-idle pokes when
-    // no peer has a positive pacing reading yet, fall back to master if eligible.
+    // never choosing an over-burning donor or ineligible peer when any surplus/balanced
+    // peer is available. For GPU-idle pokes with no surplus peer, prefer balanced peers
+    // before falling back to master.
     let selector_peer = {
         let mut surplus_ranked: Vec<&PeerPacingSnapshot> =
             peers.iter().filter(|p| p.role == "surplus").collect();
@@ -844,6 +1679,7 @@ pub fn build_scheduling_poke_plan_at(
             let b_busy = !matches!(b.status.as_str(), "idle" | "waiting");
             a_busy
                 .cmp(&b_busy)
+                .then_with(|| a.running_subagents.cmp(&b.running_subagents))
                 .then_with(|| {
                     b.surplus_score
                         .partial_cmp(&a.surplus_score)
@@ -854,15 +1690,27 @@ pub fn build_scheduling_poke_plan_at(
         if let Some(best) = surplus_ranked.first() {
             Some(best.peer_id.clone())
         } else if kind == SchedulingPokeKind::GpuIdle {
-            let master_ok = peers
-                .iter()
-                .find(|p| p.peer_id == ws.config.project.master && p.role != "ineligible");
-            master_ok
+            let mut balanced_ranked: Vec<&PeerPacingSnapshot> =
+                peers.iter().filter(|p| p.role == "balanced").collect();
+            balanced_ranked.sort_by(|a, b| {
+                let a_busy = !matches!(a.status.as_str(), "idle" | "waiting");
+                let b_busy = !matches!(b.status.as_str(), "idle" | "waiting");
+                a_busy
+                    .cmp(&b_busy)
+                    .then_with(|| {
+                        b.surplus_score
+                            .partial_cmp(&a.surplus_score)
+                            .unwrap_or(std::cmp::Ordering::Equal)
+                    })
+                    .then_with(|| a.peer_id.cmp(&b.peer_id))
+            });
+            balanced_ranked
+                .first()
                 .map(|p| p.peer_id.clone())
                 .or_else(|| {
                     peers
                         .iter()
-                        .find(|p| p.role == "balanced")
+                        .find(|p| p.peer_id == ws.config.project.master && p.role != "ineligible")
                         .map(|p| p.peer_id.clone())
                 })
                 .or_else(|| Some(ws.config.project.master.clone()))
@@ -871,44 +1719,307 @@ pub fn build_scheduling_poke_plan_at(
         }
     };
 
-    // Active milestone filter (prefer the active open milestone if one exists).
-    let active_milestone_id: Option<i64> = conn
-        .query_row(
-            "SELECT id FROM milestones WHERE status = 'open' ORDER BY is_active DESC, id ASC LIMIT 1",
-            [],
-            |r| r.get(0),
-        )
-        .optional()
-        .unwrap_or(None);
+    // Load all open milestones so active-milestone items rank first while non-active open
+    // milestones (e.g., backlog) ALWAYS fill remaining candidate slots clearly marked.
+    let mut open_milestones: std::collections::HashMap<i64, (String, bool)> =
+        std::collections::HashMap::new();
+    let mut active_milestone_id: Option<i64> = None;
+    let mut active_milestone_title: Option<String> = None;
+    {
+        let mut mstmt = conn.prepare(
+            "SELECT id, title, is_active FROM milestones WHERE status = 'open' ORDER BY is_active DESC, id ASC",
+        )?;
+        let mrows = mstmt
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, i64>(2)? != 0,
+                ))
+            })?
+            .filter_map(|r| r.ok())
+            .collect::<Vec<_>>();
+        for (mid, mtitle, is_act) in mrows {
+            if active_milestone_id.is_none() {
+                active_milestone_id = Some(mid);
+                active_milestone_title = Some(mtitle.clone());
+            }
+            open_milestones.insert(mid, (mtitle, is_act));
+        }
+    }
 
-    // Pre-filter unblocked `open` items from SQLite (zero LLM tokens).
+    // Detect stalled `in_progress` items (0 running jobs and idle >= 10m with 0 owner subagents,
+    // or idle >= 30m regardless, or GPU-affinity item with 0 running jobs idle >= 10m on GpuIdle).
+    // Filter out already-landed items (tracked in `stale_landed_items` for owner cleanup) and, on
+    // pacing pokes, sealed duels waiting on symmetric exchange so they don't crowd out real work.
+    let mut stalled_in_progress = Vec::new();
+    let mut stale_landed_items = Vec::new();
+    {
+        let mut sstmt = conn.prepare(
+            "SELECT i.id, i.priority, i.kind, i.owner_peer, i.labels, i.title, i.body, i.milestone_id, i.updated_at
+             FROM items i
+             LEFT JOIN milestones m ON m.id = i.milestone_id
+             WHERE i.status = 'in_progress'
+               AND (i.milestone_id IS NULL OR m.status = 'open')
+             ORDER BY i.id ASC",
+        )?;
+        let srows = sstmt
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, Option<String>>(3)?,
+                    r.get::<_, String>(4)?,
+                    r.get::<_, String>(5)?,
+                    r.get::<_, String>(6)?,
+                    r.get::<_, Option<i64>>(7)?,
+                    r.get::<_, String>(8)?,
+                ))
+            })?
+            .filter_map(|r| r.ok())
+            .collect::<Vec<_>>();
+
+        for (id, priority, item_kind, owner_peer, labels, title, body, milestone_id, updated_at) in srows {
+            if item_is_held(&labels) || item_has_live_work(conn, id) {
+                continue;
+            }
+            let latest_cmt: Option<(i64, String, String, String)> = conn
+                .query_row(
+                    "SELECT id, author, body, created_at FROM item_comments WHERE item_id = ?1 ORDER BY id DESC LIMIT 1",
+                    params![id],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                )
+                .optional()
+                .unwrap_or(None);
+            let latest_job_fin: Option<String> = conn
+                .query_row(
+                    "SELECT MAX(COALESCE(finished_at, started_at)) FROM jobs WHERE item_id = ?1",
+                    params![id],
+                    |r| r.get(0),
+                )
+                .optional()
+                .unwrap_or(None)
+                .flatten();
+
+            let mut last_ts = DateTime::parse_from_rfc3339(&updated_at)
+                .ok()
+                .map(|d| d.with_timezone(&Utc));
+            if let Some((_, _, _, ref cts)) = latest_cmt {
+                if let Ok(dt) = DateTime::parse_from_rfc3339(cts) {
+                    let dt = dt.with_timezone(&Utc);
+                    if last_ts.map(|cur| dt > cur).unwrap_or(true) {
+                        last_ts = Some(dt);
+                    }
+                }
+            }
+            if let Some(ref jts) = latest_job_fin {
+                if let Ok(dt) = DateTime::parse_from_rfc3339(jts) {
+                    let dt = dt.with_timezone(&Utc);
+                    if last_ts.map(|cur| dt > cur).unwrap_or(true) {
+                        last_ts = Some(dt);
+                    }
+                }
+            }
+            let idle_mins = last_ts
+                .map(|dt| (now - dt).num_minutes().max(0))
+                .unwrap_or(0);
+
+            let owner_snap = owner_peer
+                .as_deref()
+                .and_then(|op| peers.iter().find(|p| p.peer_id == op));
+            let peer_running_subagents = owner_snap.map(|p| p.running_subagents).unwrap_or(0);
+            let peer_running_jobs = owner_snap.map(|p| p.running_jobs).unwrap_or(0);
+            let payload = item_gpu_payload(&item_kind, &labels);
+            let gpu_affinity = payload != GpuPayload::None;
+            let hw_fits_now = hw_avail.fits_now(payload);
+
+            let is_stalled = (peer_running_subagents == 0 && idle_mins >= 10)
+                || idle_mins >= 30
+                || (kind == SchedulingPokeKind::GpuIdle && gpu_affinity && idle_mins >= 10);
+            if !is_stalled {
+                continue;
+            }
+
+            let milestone_title = milestone_id
+                .and_then(|mid| open_milestones.get(&mid).map(|(t, _)| t.clone()));
+            let is_active_milestone =
+                active_milestone_id.is_some() && milestone_id == active_milestone_id;
+            let latest_cmt_id = latest_cmt.as_ref().map(|(cid, _, _, _)| *cid).unwrap_or(0);
+            let activity_fp = format!("{updated_at}|{latest_cmt_id}");
+            let latest_comment = match latest_cmt {
+                Some((_, author, cbody, _)) => Some(format!("{author}: {}", compact_snippet(ws, &cbody, 150))),
+                None if !body.trim().is_empty() => Some(compact_snippet(ws, &body, 140)),
+                None => None,
+            };
+
+            match stalled_item_non_actionable_reason(&title, latest_comment.as_deref()) {
+                Some("landed") => {
+                    stale_landed_items.push(PokeStaleLandedItem {
+                        id,
+                        owner_peer,
+                        title: compact_snippet(ws, &title, 80),
+                    });
+                    continue;
+                }
+                Some("sealed_duel") if kind == SchedulingPokeKind::PacingSurplus => {
+                    continue;
+                }
+                _ => {}
+            }
+
+            stalled_in_progress.push(PokeStalledItem {
+                id,
+                priority,
+                kind: item_kind,
+                owner_peer,
+                milestone_title,
+                is_active_milestone,
+                gpu_affinity,
+                gpu_payload: payload.as_tag().to_string(),
+                hw_fits_now,
+                idle_mins,
+                peer_running_subagents,
+                peer_running_jobs,
+                activity_fp,
+                title: compact_snippet(ws, &title, 96),
+                latest_comment,
+            });
+        }
+
+        let sel_ref = selector_peer.as_deref();
+        stalled_in_progress.sort_by(|a, b| {
+            let gpu_cmp = if kind == SchedulingPokeKind::GpuIdle {
+                b.gpu_affinity
+                    .cmp(&a.gpu_affinity)
+                    .then_with(|| b.hw_fits_now.cmp(&a.hw_fits_now))
+            } else {
+                std::cmp::Ordering::Equal
+            };
+            let a_sel_owned = sel_ref.is_some() && a.owner_peer.as_deref() == sel_ref;
+            let b_sel_owned = sel_ref.is_some() && b.owner_peer.as_deref() == sel_ref;
+            gpu_cmp
+                .then_with(|| b_sel_owned.cmp(&a_sel_owned))
+                .then_with(|| b.is_active_milestone.cmp(&a.is_active_milestone))
+                .then_with(|| b.hw_fits_now.cmp(&a.hw_fits_now))
+                .then_with(|| priority_rank(&a.priority).cmp(&priority_rank(&b.priority)))
+                .then_with(|| b.idle_mins.cmp(&a.idle_mins))
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        stalled_in_progress.truncate(10);
+    }
+
+    // Detect orphaned `review` items: `status = 'review'` for >= 30m with 0 open reviews
+    // (`pending`/`in_progress`) and 0 open merges (`pending`/`testing`/`approved`). These can
+    // silently rot out of active WIP when peers manually park items in `review` or land directly.
+    let mut orphaned_review_items = Vec::new();
+    {
+        let mut rstmt = conn.prepare(
+            "SELECT i.id, i.priority, i.owner_peer, i.labels, i.title, i.updated_at
+             FROM items i
+             LEFT JOIN milestones m ON m.id = i.milestone_id
+             WHERE i.status = 'review'
+               AND (i.milestone_id IS NULL OR m.status = 'open')
+               AND NOT EXISTS (
+                   SELECT 1 FROM reviews r
+                   LEFT JOIN merges rm ON rm.id = r.merge_id
+                   WHERE (r.item_id = i.id OR (r.item_id IS NULL AND rm.item_id = i.id))
+                     AND r.status IN ('pending', 'in_progress')
+               )
+               AND NOT EXISTS (
+                   SELECT 1 FROM merges mg
+                   WHERE mg.item_id = i.id
+                     AND mg.status IN ('pending', 'testing', 'approved')
+               )
+             ORDER BY i.id ASC",
+        )?;
+        let rrows = rstmt
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, Option<String>>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, String>(4)?,
+                    r.get::<_, String>(5)?,
+                ))
+            })?
+            .filter_map(|r| r.ok())
+            .collect::<Vec<_>>();
+
+        for (id, priority, owner_peer, labels, title, updated_at) in rrows {
+            if item_is_held(&labels) {
+                continue;
+            }
+            let latest_rev: Option<(i64, String, String)> = conn
+                .query_row(
+                    "SELECT r.id, r.status, r.updated_at
+                     FROM reviews r
+                     LEFT JOIN merges rm ON rm.id = r.merge_id
+                     WHERE r.item_id = ?1 OR (r.item_id IS NULL AND rm.item_id = ?1)
+                     ORDER BY r.id DESC LIMIT 1",
+                    params![id],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .optional()
+                .unwrap_or(None);
+            let mut last_ts = DateTime::parse_from_rfc3339(&updated_at)
+                .ok()
+                .map(|d| d.with_timezone(&Utc));
+            if let Some((_, _, ref rts)) = latest_rev {
+                if let Ok(dt) = DateTime::parse_from_rfc3339(rts) {
+                    let dt = dt.with_timezone(&Utc);
+                    if last_ts.map(|cur| dt > cur).unwrap_or(true) {
+                        last_ts = Some(dt);
+                    }
+                }
+            }
+            let idle_mins = last_ts.map(|dt| (now - dt).num_minutes().max(0)).unwrap_or(0);
+            if idle_mins < 30 {
+                continue;
+            }
+            orphaned_review_items.push(PokeOrphanedReviewItem {
+                id,
+                priority,
+                owner_peer,
+                idle_mins,
+                latest_review: latest_rev.map(|(rid, st, _)| format!("#{rid} {st}")),
+                title: compact_snippet(ws, &title, 88),
+            });
+        }
+        let sel_ref = selector_peer.as_deref();
+        orphaned_review_items.sort_by(|a, b| {
+            let a_sel = sel_ref.is_some() && a.owner_peer.as_deref() == sel_ref;
+            let b_sel = sel_ref.is_some() && b.owner_peer.as_deref() == sel_ref;
+            b_sel
+                .cmp(&a_sel)
+                .then_with(|| priority_rank(&a.priority).cmp(&priority_rank(&b.priority)))
+                .then_with(|| b.idle_mins.cmp(&a.idle_mins))
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        orphaned_review_items.truncate(8);
+    }
+
+    // Pre-filter unblocked `open` items from ALL open milestones (+ unmilestoned), ranking
+    // active-milestone items first and clearly marking overflow milestones.
+    // Exclude any item that already has live execution or review/merge work (even if its status
+    // was never flipped from `open` to `in_progress`).
     let mut raw_candidates = Vec::new();
-    let sql = if active_milestone_id.is_some() {
-        "SELECT id, priority, kind, tier, owner_peer, labels, title, body
-         FROM items
-         WHERE status = 'open'
-           AND (milestone_id = ?1 OR milestone_id IS NULL)
-           AND NOT EXISTS (
-               SELECT 1 FROM item_deps d
-               JOIN items b ON b.id = d.blocker_id
-               WHERE d.blocked_id = items.id AND b.status != 'done'
-           )
-         ORDER BY id ASC"
-    } else {
-        "SELECT id, priority, kind, tier, owner_peer, labels, title, body
-         FROM items
-         WHERE status = 'open'
-           AND NOT EXISTS (
-               SELECT 1 FROM item_deps d
-               JOIN items b ON b.id = d.blocker_id
-               WHERE d.blocked_id = items.id AND b.status != 'done'
-           )
-         ORDER BY id ASC"
-    };
+    let sql = "SELECT i.id, i.priority, i.kind, i.tier, i.owner_peer, i.labels, i.title, i.body, i.milestone_id, i.updated_at
+               FROM items i
+               LEFT JOIN milestones m ON m.id = i.milestone_id
+               WHERE i.status = 'open'
+                 AND (i.milestone_id IS NULL OR m.status = 'open')
+                 AND NOT EXISTS (
+                     SELECT 1 FROM item_deps d
+                     JOIN items b ON b.id = d.blocker_id
+                     WHERE d.blocked_id = i.id AND b.status NOT IN ('done', 'cancelled')
+                 )
+               ORDER BY i.id ASC";
 
     let mut stmt = conn.prepare(sql)?;
-    let rows_iter = if let Some(ms_id) = active_milestone_id {
-        stmt.query_map(params![ms_id], |r| {
+    let rows_iter = stmt
+        .query_map([], |r| {
             Ok((
                 r.get::<_, i64>(0)?,
                 r.get::<_, String>(1)?,
@@ -918,29 +2029,15 @@ pub fn build_scheduling_poke_plan_at(
                 r.get::<_, String>(5)?,
                 r.get::<_, String>(6)?,
                 r.get::<_, String>(7)?,
+                r.get::<_, Option<i64>>(8)?,
+                r.get::<_, String>(9)?,
             ))
         })?
         .filter_map(|r| r.ok())
-        .collect::<Vec<_>>()
-    } else {
-        stmt.query_map([], |r| {
-            Ok((
-                r.get::<_, i64>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, String>(2)?,
-                r.get::<_, String>(3)?,
-                r.get::<_, Option<String>>(4)?,
-                r.get::<_, String>(5)?,
-                r.get::<_, String>(6)?,
-                r.get::<_, String>(7)?,
-            ))
-        })?
-        .filter_map(|r| r.ok())
-        .collect::<Vec<_>>()
-    };
+        .collect::<Vec<_>>();
 
-    for (id, priority, item_kind, tier, owner_peer, labels, title, body) in rows_iter {
-        if item_is_held(&labels) {
+    for (id, priority, item_kind, tier, owner_peer, labels, title, body, milestone_id, updated_at) in rows_iter {
+        if item_is_held(&labels) || item_has_live_work(conn, id) {
             continue;
         }
         let pinned_target = item_pinned_target(&labels);
@@ -959,7 +2056,13 @@ pub fn build_scheduling_poke_plan_at(
         let donor_owned = owner_peer
             .as_deref()
             .is_some_and(|o| donor_peers.iter().any(|d| d == o));
-        let gpu_affinity = item_has_gpu_affinity(&item_kind, &labels);
+        let payload = item_gpu_payload(&item_kind, &labels);
+        let gpu_affinity = payload != GpuPayload::None;
+        let hw_fits_now = hw_avail.fits_now(payload);
+        let milestone_title = milestone_id
+            .and_then(|mid| open_milestones.get(&mid).map(|(t, _)| t.clone()));
+        let is_active_milestone =
+            active_milestone_id.is_some() && milestone_id == active_milestone_id;
         let active_worktrees: i64 = conn
             .query_row(
                 "SELECT COUNT(*) FROM worktrees WHERE item_id = ?1",
@@ -967,16 +2070,30 @@ pub fn build_scheduling_poke_plan_at(
                 |r| r.get(0),
             )
             .unwrap_or(0);
-        let latest_cmt: Option<(String, String)> = conn
+        let worktree_peers: Vec<String> = if active_worktrees > 0 {
+            conn.prepare("SELECT DISTINCT peer_id FROM worktrees WHERE item_id = ?1 ORDER BY peer_id ASC")
+                .ok()
+                .and_then(|mut s| {
+                    s.query_map(params![id], |r| r.get::<_, String>(0))
+                        .ok()
+                        .map(|rows| rows.filter_map(|r| r.ok()).collect())
+                })
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        let latest_cmt: Option<(i64, String, String)> = conn
             .query_row(
-                "SELECT author, body FROM item_comments WHERE item_id = ?1 ORDER BY id DESC LIMIT 1",
+                "SELECT id, author, body FROM item_comments WHERE item_id = ?1 ORDER BY id DESC LIMIT 1",
                 params![id],
-                |r| Ok((r.get(0)?, r.get(1)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
             .optional()
             .unwrap_or(None);
+        let latest_cmt_id = latest_cmt.as_ref().map(|(cid, _, _)| *cid).unwrap_or(0);
+        let activity_fp = format!("{updated_at}|{latest_cmt_id}");
         let latest_comment = match latest_cmt {
-            Some((author, cbody)) => Some(format!("{author}: {}", compact_snippet(ws, &cbody, 150))),
+            Some((_, author, cbody)) => Some(format!("{author}: {}", compact_snippet(ws, &cbody, 150))),
             None if !body.trim().is_empty() => Some(compact_snippet(ws, &body, 140)),
             None => None,
         };
@@ -987,10 +2104,16 @@ pub fn build_scheduling_poke_plan_at(
             kind: item_kind,
             tier,
             owner_peer,
+            milestone_title,
+            is_active_milestone,
             pinned_target,
             gpu_affinity,
+            gpu_payload: payload.as_tag().to_string(),
+            hw_fits_now,
             donor_owned,
             active_worktrees,
+            worktree_peers,
+            activity_fp,
             title: compact_snippet(ws, &title, 96),
             latest_comment,
         });
@@ -998,7 +2121,9 @@ pub fn build_scheduling_poke_plan_at(
 
     raw_candidates.sort_by(|a, b| {
         let gpu_cmp = if kind == SchedulingPokeKind::GpuIdle {
-            b.gpu_affinity.cmp(&a.gpu_affinity)
+            b.gpu_affinity
+                .cmp(&a.gpu_affinity)
+                .then_with(|| b.hw_fits_now.cmp(&a.hw_fits_now))
         } else {
             std::cmp::Ordering::Equal
         };
@@ -1014,234 +2139,1200 @@ pub fn build_scheduling_poke_plan_at(
                 .is_some_and(|o| surplus_peers.iter().any(|s| s == o));
 
         gpu_cmp
+            .then_with(|| b.is_active_milestone.cmp(&a.is_active_milestone))
+            .then_with(|| b.hw_fits_now.cmp(&a.hw_fits_now))
             .then_with(|| priority_rank(&a.priority).cmp(&priority_rank(&b.priority)))
             .then_with(|| b_pref.cmp(&a_pref))
             .then_with(|| a.active_worktrees.cmp(&b.active_worktrees))
             .then_with(|| a.id.cmp(&b.id))
     });
-    raw_candidates.truncate(max_candidates);
+    // Keep a generous cross-peer pool so per-peer ownership/recency filtering never gets starved
+    // by another peer's items before `render_compact_work_shortlist` selects the top 4 for a peer.
+    raw_candidates.truncate(max_candidates.max(48));
 
-    // Fetch up to 8 blocked items so the selector can release any whose real blocker cleared.
+    // Fetch up to 24 blocked items across open milestones (prioritizing selector's own
+    // CPU-preparable lanes and active milestone first) so the selector can release cleared
+    // blockers OR launch unblocked CPU/design/test prep when open candidates are thin.
     let mut blocked_items = Vec::new();
-    let blocked_sql = if active_milestone_id.is_some() {
-        "SELECT id, priority, owner_peer, title FROM items
-         WHERE status = 'blocked' AND (milestone_id = ?1 OR milestone_id IS NULL)
-         ORDER BY id ASC LIMIT 8"
-    } else {
-        "SELECT id, priority, owner_peer, title FROM items
-         WHERE status = 'blocked'
-         ORDER BY id ASC LIMIT 8"
-    };
+    let blocked_sql = "SELECT i.id, i.priority, i.owner_peer, i.labels, i.title, i.milestone_id, i.updated_at
+                       FROM items i
+                       LEFT JOIN milestones m ON m.id = i.milestone_id
+                       WHERE i.status = 'blocked'
+                         AND (i.milestone_id IS NULL OR m.status = 'open')
+                       ORDER BY i.id ASC";
     let mut bstmt = conn.prepare(blocked_sql)?;
-    let blocked_rows = if let Some(ms_id) = active_milestone_id {
-        bstmt
-            .query_map(params![ms_id], |r| {
-                Ok((
-                    r.get::<_, i64>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, Option<String>>(2)?,
-                    r.get::<_, String>(3)?,
-                ))
-            })?
-            .filter_map(|r| r.ok())
-            .collect::<Vec<_>>()
-    } else {
-        bstmt
-            .query_map([], |r| {
-                Ok((
-                    r.get::<_, i64>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, Option<String>>(2)?,
-                    r.get::<_, String>(3)?,
-                ))
-            })?
-            .filter_map(|r| r.ok())
-            .collect::<Vec<_>>()
-    };
+    let blocked_rows = bstmt
+        .query_map([], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, Option<String>>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, String>(4)?,
+                r.get::<_, Option<i64>>(5)?,
+                r.get::<_, String>(6)?,
+            ))
+        })?
+        .filter_map(|r| r.ok())
+        .collect::<Vec<_>>();
 
-    for (id, priority, owner_peer, title) in blocked_rows {
+    for (id, priority, owner_peer, labels, title, milestone_id, updated_at) in blocked_rows {
         let mut dstmt = conn.prepare(
             "SELECT b.id FROM item_deps d JOIN items b ON b.id = d.blocker_id
-             WHERE d.blocked_id = ?1 AND b.status != 'done' ORDER BY b.id ASC",
+             WHERE d.blocked_id = ?1 AND b.status NOT IN ('done', 'cancelled') ORDER BY b.id ASC",
         )?;
         let open_sql_deps: Vec<i64> = dstmt
             .query_map(params![id], |r| r.get(0))?
             .filter_map(|r| r.ok())
             .collect();
-        let latest_comment = conn
+        let latest_cmt: Option<(i64, String, String)> = conn
             .query_row(
-                "SELECT author, body FROM item_comments WHERE item_id = ?1 ORDER BY id DESC LIMIT 1",
+                "SELECT id, author, body FROM item_comments WHERE item_id = ?1 ORDER BY id DESC LIMIT 1",
                 params![id],
-                |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+                |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?)),
             )
             .optional()
-            .unwrap_or(None)
-            .map(|(a, b)| format!("{a}: {}", compact_snippet(ws, &b, 160)));
+            .unwrap_or(None);
+        let latest_cmt_id = latest_cmt.as_ref().map(|(cid, _, _)| *cid).unwrap_or(0);
+        let activity_fp = format!("{updated_at}|{latest_cmt_id}");
+        let latest_comment = latest_cmt
+            .map(|(_, a, b)| format!("{a}: {}", compact_snippet(ws, &b, 160)));
+        let milestone_title = milestone_id
+            .and_then(|mid| open_milestones.get(&mid).map(|(t, _)| t.clone()));
+        let is_active_milestone =
+            active_milestone_id.is_some() && milestone_id == active_milestone_id;
+        let hard_blocked = item_is_hard_blocked(&labels, latest_comment.as_deref());
+        let cpu_prep_eligible = open_sql_deps.is_empty() && !hard_blocked;
         blocked_items.push(PokeBlockedItem {
             id,
             priority,
             owner_peer,
+            milestone_title,
+            is_active_milestone,
             open_sql_deps,
+            cpu_prep_eligible,
+            hard_blocked,
+            activity_fp,
             title: compact_snippet(ws, &title, 90),
             latest_comment,
         });
     }
+    let sel_ref = selector_peer.as_deref();
+    blocked_items.sort_by(|a, b| {
+        let a_sel_prep = a.cpu_prep_eligible && sel_ref.is_some() && a.owner_peer.as_deref() == sel_ref;
+        let b_sel_prep = b.cpu_prep_eligible && sel_ref.is_some() && b.owner_peer.as_deref() == sel_ref;
+        b_sel_prep
+            .cmp(&a_sel_prep)
+            .then_with(|| b.is_active_milestone.cmp(&a.is_active_milestone))
+            .then_with(|| b.cpu_prep_eligible.cmp(&a.cpu_prep_eligible))
+            .then_with(|| priority_rank(&a.priority).cmp(&priority_rank(&b.priority)))
+            .then_with(|| a.id.cmp(&b.id))
+    });
+    blocked_items.truncate(24);
 
     let gpu_avg = budget.cluster.gpu_avg_util_pct;
-    let subject = match kind {
-        SchedulingPokeKind::GpuIdle => format!(
-            "GPU idle alert (scheduling poke): {}m idle ({} ready candidates, {} blocked)",
-            gpu_idle_mins.unwrap_or(0),
-            raw_candidates.len(),
-            blocked_items.len()
-        ),
-        SchedulingPokeKind::PacingSurplus => format!(
-            "Scheduling poke: pacing surplus on [{}] ({} ready candidates)",
-            if surplus_peers.is_empty() {
-                "none".to_string()
-            } else {
-                surplus_peers.join(",")
-            },
-            raw_candidates.len()
-        ),
+    let mut plan = SchedulingPokePlan {
+        kind,
+        selector_peer,
+        surplus_peers,
+        donor_peers,
+        peers,
+        active_milestone_title,
+        held_hw_locks,
+        running_gpu_jobs,
+        hw_summary,
+        gpu_avg_util_pct: gpu_avg,
+        rebase_risk: budget.cluster.rebase_risk,
+        stalled_in_progress,
+        stale_landed_items,
+        orphaned_review_items,
+        candidates: raw_candidates,
+        blocked_items,
+        suggested_items: Vec::new(),
+        subject: String::new(),
+        body: String::new(),
     };
+    render_scheduling_poke_text(ws, conn, &mut plan, gpu_idle_mins);
+    Ok(plan)
+}
 
-    // Build compact, high-signal selector digest
-    let mut body = String::new();
-    match kind {
-        SchedulingPokeKind::GpuIdle => {
-            body.push_str(&format!(
-                "Zero-token GPU-idle scheduling poke (GPUs idle {}m, avg util={}, held_hw_locks={}, running_gpu_jobs={}, rebase_risk={}).\n\n",
-                gpu_idle_mins.unwrap_or(0),
-                gpu_avg.map(|u| format!("{u:.0}%")).unwrap_or_else(|| "?".to_string()),
-                held_hw_locks,
-                running_gpu_jobs,
-                budget.cluster.rebase_risk
-            ));
+/// Render a compact, 1-line-per-item work shortlist (zero 160-char comment spam, zero hard-blocked
+/// backlog clutter) tailored to `target_peer`, applying per-peer ownership/live-work filtering,
+/// recency demotion for unchanged items recently shown to `target_peer`, and deterministic
+/// tie-jitter across equal-rank items. Returns `(markdown, shown_items)` so `dispatch_scheduling_poke`
+/// can record only the items actually rendered into the poke message.
+fn render_compact_work_shortlist(
+    ws: &Workspace,
+    plan: &SchedulingPokePlan,
+    target_peer: Option<&str>,
+    history: &PeerPokeHistory,
+    include_cpu_prep: bool,
+) -> (String, Vec<(i64, String)>) {
+    let mut out = String::new();
+    let mut shown_items: Vec<(i64, String)> = Vec::new();
+    let mut record_shown = |id: i64, fp: &str| {
+        if !shown_items.iter().any(|(eid, _)| *eid == id) {
+            shown_items.push((id, fp.to_string()));
         }
-        SchedulingPokeKind::PacingSurplus => {
-            body.push_str(&format!(
-                "Zero-token pacing-surplus scheduling poke (held_hw_locks={}, running_gpu_jobs={}, gpu_avg={}, rebase_risk={}).\n\n",
-                held_hw_locks,
-                running_gpu_jobs,
-                gpu_avg.map(|u| format!("{u:.0}%")).unwrap_or_else(|| "?".to_string()),
-                budget.cluster.rebase_risk
-            ));
-        }
-    }
+    };
+    let has_active_ms = plan.active_milestone_title.is_some();
+    let target_peer_str = target_peer.unwrap_or("");
+    let target_vendor = target_peer
+        .and_then(|pid| ws.config.peers.get(pid))
+        .map(|p| p.vendor.as_str())
+        .unwrap_or("");
 
-    body.push_str("### Peer Pacing & Capacity\n");
-    for p in &peers {
-        let w = p
-            .weekly_remaining_pct
-            .map(|v| format!("{v:.1}%"))
-            .unwrap_or_else(|| "-".to_string());
-        let hrs = p
-            .hours_to_reset
-            .map(|h| format!("{h:.1}h"))
-            .unwrap_or_else(|| "-".to_string());
-        let pace = p
-            .pace_delta_pct
-            .map(|d| format!("{d:+.1}%"))
-            .unwrap_or_else(|| "-".to_string());
-        let left = p
-            .projected_leftover_pct
-            .map(|l| format!("{l:+.0}%"))
-            .unwrap_or_else(|| "-".to_string());
-        body.push_str(&format!(
-            "- **{}** [{}|{}]: weekly={} reset={} pace={} proj_left={} wip={}/{} subs={} jobs={} ({})\n",
-            p.peer_id,
-            p.role.to_ascii_uppercase(),
-            p.status,
-            w,
-            hrs,
-            pace,
-            left,
-            p.active_wip,
-            p.max_wip,
-            p.running_subagents,
-            p.running_jobs,
-            p.note
-        ));
-    }
-
-    body.push_str("\n### Unblocked Open Candidates\n");
-    if raw_candidates.is_empty() {
-        body.push_str("- (none)\n");
-    } else {
-        for c in &raw_candidates {
+    // 1. Stalled in-progress lanes (strictly recipient's own or unowned when target_peer is known,
+    // rotated by recency so unchanged parked lanes don't monopolize every poke)
+    let mut stalled: Vec<&PokeStalledItem> = plan
+        .stalled_in_progress
+        .iter()
+        .filter(|s| match target_peer {
+            Some(tp) => s.owner_peer.is_none() || s.owner_peer.as_deref() == Some(tp),
+            None => true,
+        })
+        .collect();
+    if !stalled.is_empty() {
+        stalled.sort_by(|a, b| {
+            let a_passed = item_recently_passed(history, a.id, &a.activity_fp);
+            let b_passed = item_recently_passed(history, b.id, &b.activity_fp);
+            let a_own = target_peer.is_some() && a.owner_peer.as_deref() == target_peer;
+            let b_own = target_peer.is_some() && b.owner_peer.as_deref() == target_peer;
+            a_passed
+                .is_some()
+                .cmp(&b_passed.is_some())
+                .then_with(|| a_passed.cmp(&b_passed))
+                .then_with(|| b_own.cmp(&a_own))
+                .then_with(|| {
+                    if plan.kind == SchedulingPokeKind::GpuIdle {
+                        b.gpu_affinity.cmp(&a.gpu_affinity)
+                    } else {
+                        std::cmp::Ordering::Equal
+                    }
+                })
+                .then_with(|| b.hw_fits_now.cmp(&a.hw_fits_now))
+                .then_with(|| b.is_active_milestone.cmp(&a.is_active_milestone))
+                .then_with(|| priority_rank(&a.priority).cmp(&priority_rank(&b.priority)))
+                .then_with(|| b.idle_mins.cmp(&a.idle_mins))
+                .then_with(|| {
+                    splitmix64_tie_key(a.id, history.poke_count, target_peer_str).cmp(
+                        &splitmix64_tie_key(b.id, history.poke_count, target_peer_str),
+                    )
+                })
+        });
+        out.push_str("\n### Stalled In-Progress Lanes\n");
+        let show = 3usize;
+        for s in stalled.iter().take(show) {
+            record_shown(s.id, &s.activity_fp);
+            let ms_tag = format_milestone_tag(
+                s.milestone_title.as_deref(),
+                s.is_active_milestone,
+                has_active_ms,
+            );
             let mut tags = Vec::new();
-            if c.gpu_affinity {
-                tags.push("GPU".to_string());
+            if s.gpu_affinity {
+                let p = if s.gpu_payload.is_empty() { "rtx" } else { s.gpu_payload.as_str() };
+                if s.hw_fits_now {
+                    tags.push(format!("GPU:{p}"));
+                } else {
+                    tags.push(format!("GPU:{p}:busy"));
+                }
             }
-            if let Some(ref pin) = c.pinned_target {
-                tags.push(format!("pin:{pin}"));
-            }
-            if c.donor_owned {
-                tags.push(format!(
-                    "reclaimable-from-donor:{}",
-                    c.owner_peer.as_deref().unwrap_or("-")
-                ));
+            if item_recently_passed(history, s.id, &s.activity_fp).is_some() {
+                tags.push("shown earlier".to_string());
             }
             let tag_str = if tags.is_empty() {
                 String::new()
             } else {
                 format!(" [{}]", tags.join(", "))
             };
-            body.push_str(&format!(
-                "- #{} [{}|{}|{}|owner={}]{}: {}\n",
+            out.push_str(&format!(
+                "- #{} [{}|{}|owner={}|idle={}m]{}: {}\n",
+                s.id,
+                s.priority,
+                ms_tag,
+                s.owner_peer.as_deref().unwrap_or("-"),
+                s.idle_mins,
+                tag_str,
+                s.title
+            ));
+        }
+        if stalled.len() > show {
+            out.push_str(&format!(
+                "  _(+{} more — run `peerswarm item list --status in_progress`)_\n",
+                stalled.len() - show
+            ));
+        }
+    }
+
+    // 2. Orphaned review items (compact 1-line pointers, capped at 3)
+    if !plan.orphaned_review_items.is_empty() {
+        out.push_str("\n### Orphaned Review Items (status=review with 0 open reviews/merges)\n");
+        let show = 3usize;
+        for o in plan.orphaned_review_items.iter().take(show) {
+            out.push_str(&format!(
+                "- #{} [{}|owner={}|idle={}m|last_rev={}]: {}\n",
+                o.id,
+                o.priority,
+                o.owner_peer.as_deref().unwrap_or("-"),
+                o.idle_mins,
+                o.latest_review.as_deref().unwrap_or("none"),
+                o.title
+            ));
+        }
+        if plan.orphaned_review_items.len() > show {
+            out.push_str(&format!(
+                "  _(+{} more — run `peerswarm item list --status review`)_\n",
+                plan.orphaned_review_items.len() - show
+            ));
+        }
+    }
+
+    // 3. Top ready open items strictly eligible for this peer (never showing another active peer's
+    // owned items or active worktrees; demoting unchanged items recently shown to this peer;
+    // rotating ties across pokes)
+    let mut matching_cands: Vec<&PokeCandidateItem> = plan
+        .candidates
+        .iter()
+        .filter(|c| match target_peer {
+            Some(tp) => candidate_eligible_for_peer(c, tp, target_vendor),
+            None => true,
+        })
+        .collect();
+    matching_cands.sort_by(|a, b| {
+        let a_passed = item_recently_passed(history, a.id, &a.activity_fp);
+        let b_passed = item_recently_passed(history, b.id, &b.activity_fp);
+        let a_own = target_peer.is_some()
+            && (a.owner_peer.as_deref() == target_peer || a.owner_peer.is_none() || a.donor_owned);
+        let b_own = target_peer.is_some()
+            && (b.owner_peer.as_deref() == target_peer || b.owner_peer.is_none() || b.donor_owned);
+        a_passed
+            .is_some()
+            .cmp(&b_passed.is_some())
+            .then_with(|| a_passed.cmp(&b_passed))
+            .then_with(|| {
+                if plan.kind == SchedulingPokeKind::GpuIdle {
+                    b.gpu_affinity
+                        .cmp(&a.gpu_affinity)
+                        .then_with(|| b.hw_fits_now.cmp(&a.hw_fits_now))
+                } else {
+                    std::cmp::Ordering::Equal
+                }
+            })
+            .then_with(|| b.is_active_milestone.cmp(&a.is_active_milestone))
+            .then_with(|| b.hw_fits_now.cmp(&a.hw_fits_now))
+            .then_with(|| b_own.cmp(&a_own))
+            .then_with(|| priority_rank(&a.priority).cmp(&priority_rank(&b.priority)))
+            .then_with(|| {
+                splitmix64_tie_key(a.id, history.poke_count, target_peer_str).cmp(
+                    &splitmix64_tie_key(b.id, history.poke_count, target_peer_str),
+                )
+            })
+    });
+    let fresh_matching_count = matching_cands
+        .iter()
+        .filter(|c| item_recently_passed(history, c.id, &c.activity_fp).is_none())
+        .count();
+    let all_recently_shown = !matching_cands.is_empty() && fresh_matching_count == 0;
+    if !matching_cands.is_empty() {
+        if all_recently_shown {
+            let master = &ws.config.project.master;
+            if target_peer != Some(master.as_str()) {
+                out.push_str(&format!(
+                    "\n### Ready Open Items (all recently suggested unchanged — consider splitting active work or asking `{master}` for subtasks)\n"
+                ));
+            } else {
+                out.push_str(
+                    "\n### Ready Open Items (all recently suggested unchanged — consider splitting active work or creating subtasks)\n",
+                );
+            }
+        } else if let Some(ref act_ms) = plan.active_milestone_title {
+            out.push_str(&format!(
+                "\n### Ready Open Items (`{act_ms}` first; overflow milestones allowed)\n"
+            ));
+        } else {
+            out.push_str("\n### Ready Open Items\n");
+        }
+        let show = 4usize;
+        for c in matching_cands.iter().take(show) {
+            record_shown(c.id, &c.activity_fp);
+            let ms_tag = format_milestone_tag(
+                c.milestone_title.as_deref(),
+                c.is_active_milestone,
+                has_active_ms,
+            );
+            let mut tags = Vec::new();
+            if c.gpu_affinity {
+                let p = if c.gpu_payload.is_empty() { "rtx" } else { c.gpu_payload.as_str() };
+                tags.push(if c.hw_fits_now {
+                    format!("GPU:{p}")
+                } else {
+                    format!("GPU:{p}:busy")
+                });
+            }
+            if c.donor_owned {
+                tags.push(format!(
+                    "reclaimable:{}",
+                    c.owner_peer.as_deref().unwrap_or("-")
+                ));
+            }
+            if item_recently_passed(history, c.id, &c.activity_fp).is_some() {
+                tags.push("shown earlier".to_string());
+            }
+            let tag_str = if tags.is_empty() {
+                String::new()
+            } else {
+                format!(" [{}]", tags.join(", "))
+            };
+            out.push_str(&format!(
+                "- #{} [{}|{}|owner={}]{}: {}\n",
                 c.id,
                 c.priority,
-                c.kind,
-                c.tier,
+                ms_tag,
                 c.owner_peer.as_deref().unwrap_or("-"),
                 tag_str,
                 c.title
             ));
-            if let Some(ref cmt) = c.latest_comment {
-                body.push_str(&format!("  latest: {cmt}\n"));
-            }
+        }
+        if matching_cands.len() > show {
+            out.push_str(&format!(
+                "  _(+{} more — run `peerswarm item list --status open`)_\n",
+                matching_cands.len() - show
+            ));
         }
     }
 
-    if !blocked_items.is_empty() {
-        body.push_str("\n### Blocked Items (check if any blocker cleared)\n");
-        for b in &blocked_items {
-            body.push_str(&format!(
-                "- #{} [{}|owner={}|sql_deps={:?}]: {}\n",
+    // 4. CPU-preparable work inside blocked lanes (when fresh open backlog is thin & peer has subs=0)
+    let cpu_prep_candidates: Vec<&PokeBlockedItem> = if include_cpu_prep
+        && fresh_matching_count <= 1
+        && plan.peers.iter().any(|p| {
+            p.role == "surplus"
+                && p.running_subagents == 0
+                && target_peer.map_or(true, |tp| p.peer_id == tp)
+        }) {
+        plan.blocked_items
+            .iter()
+            .filter(|b| {
+                b.cpu_prep_eligible
+                    && (target_peer.is_some_and(|s| b.owner_peer.as_deref() == Some(s))
+                        || b.owner_peer.is_none())
+            })
+            .take(3)
+            .collect()
+    } else {
+        Vec::new()
+    };
+    if !cpu_prep_candidates.is_empty() {
+        out.push_str("\n### CPU-Preparable Work Inside Blocked Lanes\n");
+        for b in &cpu_prep_candidates {
+            record_shown(b.id, &b.activity_fp);
+            let ms_tag = format_milestone_tag(
+                b.milestone_title.as_deref(),
+                b.is_active_milestone,
+                has_active_ms,
+            );
+            out.push_str(&format!(
+                "- #{} [{}|{}|owner={}|CPU-prep]: {}\n",
                 b.id,
                 b.priority,
+                ms_tag,
                 b.owner_peer.as_deref().unwrap_or("-"),
-                b.open_sql_deps,
                 b.title
             ));
-            if let Some(ref cmt) = b.latest_comment {
-                body.push_str(&format!("  latest: {cmt}\n"));
+        }
+        out.push_str("  _(Launch 1–3 CPU/design/test/rebase subagents if only GPU/external gates are blocked.)_\n");
+    }
+
+    // 5. Checkable blocked items (non-hard-blocked, owned by recipient/unowned/donor when targeted,
+    // rotated by recency and capped at 3 lines)
+    let mut checkable_blocked: Vec<&PokeBlockedItem> = plan
+        .blocked_items
+        .iter()
+        .filter(|b| {
+            !b.hard_blocked
+                && match target_peer {
+                    Some(tp) => {
+                        b.owner_peer.is_none()
+                            || b.owner_peer.as_deref() == Some(tp)
+                            || b.owner_peer
+                                .as_deref()
+                                .is_some_and(|o| plan.donor_peers.iter().any(|d| d == o))
+                    }
+                    None => true,
+                }
+        })
+        .collect();
+    checkable_blocked.sort_by(|a, b| {
+        let a_passed = item_recently_passed(history, a.id, &a.activity_fp);
+        let b_passed = item_recently_passed(history, b.id, &b.activity_fp);
+        let a_own = target_peer.is_some() && a.owner_peer.as_deref() == target_peer;
+        let b_own = target_peer.is_some() && b.owner_peer.as_deref() == target_peer;
+        a_passed
+            .is_some()
+            .cmp(&b_passed.is_some())
+            .then_with(|| a_passed.cmp(&b_passed))
+            .then_with(|| b_own.cmp(&a_own))
+            .then_with(|| b.is_active_milestone.cmp(&a.is_active_milestone))
+            .then_with(|| b.cpu_prep_eligible.cmp(&a.cpu_prep_eligible))
+            .then_with(|| priority_rank(&a.priority).cmp(&priority_rank(&b.priority)))
+            .then_with(|| {
+                splitmix64_tie_key(a.id, history.poke_count, target_peer_str).cmp(
+                    &splitmix64_tie_key(b.id, history.poke_count, target_peer_str),
+                )
+            })
+    });
+    if !checkable_blocked.is_empty() {
+        out.push_str("\n### Blocked Items Worth Checking\n");
+        let show = 3usize;
+        for b in checkable_blocked.iter().take(show) {
+            record_shown(b.id, &b.activity_fp);
+            let ms_tag = format_milestone_tag(
+                b.milestone_title.as_deref(),
+                b.is_active_milestone,
+                has_active_ms,
+            );
+            let deps = if b.open_sql_deps.is_empty() {
+                "no open deps".to_string()
+            } else {
+                format!("deps={:?}", b.open_sql_deps)
+            };
+            let shown_tag = if item_recently_passed(history, b.id, &b.activity_fp).is_some() {
+                " [shown earlier]"
+            } else {
+                ""
+            };
+            out.push_str(&format!(
+                "- #{} [{}|{}|owner={}|{}]{}: {}\n",
+                b.id,
+                b.priority,
+                ms_tag,
+                b.owner_peer.as_deref().unwrap_or("-"),
+                deps,
+                shown_tag,
+                b.title
+            ));
+        }
+        let remaining = checkable_blocked.len().saturating_sub(show);
+        if remaining > 0 {
+            out.push_str(&format!(
+                "  _(+{remaining} more blocked — run `peerswarm item list --status blocked`)_\n"
+            ));
+        }
+    }
+
+    (out, shown_items)
+}
+
+fn render_scheduling_poke_text(
+    ws: &Workspace,
+    conn: &Connection,
+    plan: &mut SchedulingPokePlan,
+    gpu_idle_mins: Option<i64>,
+) {
+    let target = plan.selector_peer.as_deref();
+    let history = target
+        .map(|tp| load_peer_poke_history(conn, tp))
+        .unwrap_or_default();
+    let target_snap = target.and_then(|t| plan.peers.iter().find(|p| p.peer_id == t));
+
+    let stalled_prefix = if plan.stalled_in_progress.is_empty() {
+        String::new()
+    } else {
+        format!("{} stalled WIP, ", plan.stalled_in_progress.len())
+    };
+    plan.subject = match plan.kind {
+        SchedulingPokeKind::GpuIdle => format!(
+            "GPU idle alert (scheduling poke): {}m idle ({}{} ready candidates, {} blocked)",
+            gpu_idle_mins.unwrap_or(0),
+            stalled_prefix,
+            plan.candidates.len(),
+            plan.blocked_items.len()
+        ),
+        SchedulingPokeKind::PacingSurplus | SchedulingPokeKind::Burst => {
+            if let Some(p) = target_snap {
+                format!(
+                    "Scheduling poke: {} has surplus quota — grab 1–3 more tasks (subs={}/{})",
+                    p.peer_id, p.running_subagents, p.max_wip
+                )
+            } else {
+                format!(
+                    "Scheduling poke: pacing surplus on [{}] ({}{} ready candidates)",
+                    if plan.surplus_peers.is_empty() {
+                        "none".to_string()
+                    } else {
+                        plan.surplus_peers.join(",")
+                    },
+                    stalled_prefix,
+                    plan.candidates.len()
+                )
+            }
+        }
+    };
+
+    let mut body = String::new();
+    let suggested_items;
+    match plan.kind {
+        SchedulingPokeKind::GpuIdle => {
+            body.push_str(&format!(
+                "GPUs have been idle **{}m** (avg util={}, hw=[{}], held_hw_locks={}, running_gpu_jobs={}, rebase_risk={}).\n",
+                gpu_idle_mins.unwrap_or(0),
+                plan.gpu_avg_util_pct
+                    .map(|u| format!("{u:.0}%"))
+                    .unwrap_or_else(|| "?".to_string()),
+                plan.hw_summary,
+                plan.held_hw_locks,
+                plan.running_gpu_jobs,
+                plan.rebase_risk
+            ));
+            if let Some(p) = target_snap {
+                let w = p
+                    .weekly_remaining_pct
+                    .map(|v| format!("{v:.1}%"))
+                    .unwrap_or_else(|| "-".to_string());
+                let hrs = p
+                    .hours_to_reset
+                    .map(|h| format!("{h:.1}h"))
+                    .unwrap_or_else(|| "-".to_string());
+                body.push_str(&format!(
+                    "Routed to **`{}`** ({} weekly left, {} to reset, `subs={}/{}`).\n",
+                    p.peer_id, w, hrs, p.running_subagents, p.max_wip
+                ));
+            }
+            body.push_str("\n### Action\n");
+            body.push_str("- **GPU-idle action required (do NOT silently ack)**: launch/queue at least one `[GPU]` job from your stalled lanes or ready items below (or grab **1–3 parallel tasks** including a GPU lane), or reply to `operator` / master stating the exact blocker on each `[GPU]` item.\n");
+            let (shortlist, shown) =
+                render_compact_work_shortlist(ws, plan, target, &history, false);
+            body.push_str(&shortlist);
+            suggested_items = shown;
+        }
+        SchedulingPokeKind::PacingSurplus | SchedulingPokeKind::Burst => {
+            if let Some(p) = target_snap {
+                let w = p
+                    .weekly_remaining_pct
+                    .map(|v| format!("{v:.1}%"))
+                    .unwrap_or_else(|| "-".to_string());
+                let hrs = p
+                    .hours_to_reset
+                    .map(|h| format!("{h:.1}h"))
+                    .unwrap_or_else(|| "-".to_string());
+                let rate_str = match (p.actual_pct_per_hr, p.target_pct_per_hr) {
+                    (Some(a), Some(t)) => format!(", burn {a:.2}/{t:.2}%/h"),
+                    _ => String::new(),
+                };
+                let urgent_tag = if p.note.contains("URGENT <12h reset") {
+                    " (**URGENT <12h reset**)"
+                } else {
+                    ""
+                };
+                body.push_str(&format!(
+                    "Pacing surplus on **`{}`**{urgent_tag}: `{w}` weekly left (`{hrs}` to reset{rate_str}), `subs={}/{}` | HW: `{}`.\n",
+                    p.peer_id, p.running_subagents, p.max_wip, plan.hw_summary
+                ));
+            } else {
+                body.push_str(&format!(
+                    "Pacing surplus across `[{}]` | HW: `{}`.\n",
+                    plan.surplus_peers.join(", "),
+                    plan.hw_summary
+                ));
+            }
+            if !plan.donor_peers.is_empty() {
+                let donors: Vec<String> = plan
+                    .peers
+                    .iter()
+                    .filter(|p| p.role == "donor")
+                    .map(|p| format!("`{}` [{}]", p.peer_id, p.routing_status))
+                    .collect();
+                if !donors.is_empty() {
+                    body.push_str(&format!(
+                        "Throttled peers (non-pinned open items reclaimable): {}.\n",
+                        donors.join(", ")
+                    ));
+                }
+            }
+            body.push_str("\n**Goal:** get yourself **1–3 more parallel tasks right now** in worker subagents — don't code sequentially inline, and don't try to centrally plan everyone else.\n");
+
+            let master = &ws.config.project.master;
+            body.push_str("\n### Ways to grab 1–3 more tasks right now\n");
+            body.push_str("1. **Split a large `in_progress` item into parallel subtasks**: break your active work into independent non-overlapping subagent slices (separate kernels/files/layers, unit/fidelity tests, benchmarks, or docs/configs) and launch 1–3 workers now.\n");
+            body.push_str("2. **Pick up ready items or unstick stalled lanes**: claim unblocked `open` items (`peerswarm item list --status open` — active milestone first; overflow milestones and non-pinned items from throttled peers are fair game), or launch workers for your stalled `in_progress` items (and move parked ones back to `open`/`blocked`).\n");
+            body.push_str("3. **Check `blocked` items for cleared blockers or CPU prep**: run `peerswarm item list --status blocked` — unblock anything whose dependency/gate already cleared, or peel off CPU-only implementation, unit tests, RFCs, or rebase prep while GPU/external blockers wait.\n");
+            if target != Some(master.as_str()) {
+                body.push_str(&format!(
+                    "4. **Ask `{master}` for subtasks**: if open/blocked items are still thin, message `{master}` asking for 2–3 concrete subtasks broken out of existing milestone items.\n"
+                ));
+            }
+
+            let (shortlist, shown) =
+                render_compact_work_shortlist(ws, plan, target, &history, true);
+            body.push_str(&shortlist);
+            suggested_items = shown;
+        }
+    }
+
+    plan.suggested_items = suggested_items;
+    plan.body = body;
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SoftPacingItem {
+    pub id: i64,
+    pub priority: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub milestone: Option<String>,
+    pub is_active_milestone: bool,
+    pub hw_tag: String,
+    pub hw_fits_now: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub idle_mins: Option<i64>,
+    pub title: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SoftPacingHint {
+    pub peer_id: String,
+    pub role: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub weekly_remaining_pct: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hours_to_reset: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub actual_pct_per_hr: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub target_pct_per_hr: Option<f64>,
+    pub running_subagents: i64,
+    pub max_wip: usize,
+    pub hw_summary: String,
+    pub stalled: Vec<SoftPacingItem>,
+    pub candidates: Vec<SoftPacingItem>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub cpu_prep: Vec<SoftPacingItem>,
+    pub guidance: String,
+}
+
+fn hw_tag_for_payload(gpu_affinity: bool, gpu_payload: &str) -> &'static str {
+    if !gpu_affinity {
+        return "CPU";
+    }
+    match gpu_payload {
+        "2rtx" => "2RTX",
+        "sparks" => "SPARKS",
+        _ => "RTX",
+    }
+}
+
+/// Build a compact soft pacing hint for `peer_id` suitable for piggybacking on `mail inbox` and
+/// `peerswarm wait`. Returns `Ok(None)` unless `peer_id` currently has `SURPLUS` LLM headroom
+/// (`running_subagents < eff_max_wip` and under-burning vs reserve) and at least one actionable
+/// stalled/ready item exists.
+pub fn build_soft_pacing_hint(
+    ws: &Workspace,
+    conn: &Connection,
+    peer_id: &str,
+) -> Result<Option<SoftPacingHint>> {
+    build_soft_pacing_hint_at(ws, conn, peer_id, Utc::now())
+}
+
+pub fn build_soft_pacing_hint_at(
+    ws: &Workspace,
+    conn: &Connection,
+    peer_id: &str,
+    now: DateTime<Utc>,
+) -> Result<Option<SoftPacingHint>> {
+    build_soft_pacing_hint_inner(ws, conn, peer_id, now, false)
+}
+
+fn build_soft_pacing_hint_inner(
+    ws: &Workspace,
+    conn: &Connection,
+    peer_id: &str,
+    now: DateTime<Utc>,
+    allow_full_with_free_slots: bool,
+) -> Result<Option<SoftPacingHint>> {
+    let Some(peer_cfg) = ws.config.peers.get(peer_id) else {
+        return Ok(None);
+    };
+    let plan = build_scheduling_poke_plan_at(ws, conn, SchedulingPokeKind::PacingSurplus, now, None)?;
+    let Some(peer_snap) = plan.peers.iter().find(|p| p.peer_id == peer_id) else {
+        return Ok(None);
+    };
+    let eligible = peer_snap.role == "surplus"
+        || (allow_full_with_free_slots
+            && peer_snap.routing_status == "FULL"
+            && peer_snap.schedule_state == "active"
+            && (peer_snap.running_subagents.max(0) as usize) < peer_snap.max_wip);
+    if !eligible {
+        return Ok(None);
+    }
+
+    let hw = live_hardware_availability(ws, conn);
+    let rtx_idle = hw.rtx_total > 0 && hw.rtx_free > 0;
+    let history = load_peer_poke_history(conn, peer_id);
+
+    let mut stalled_src: Vec<&PokeStalledItem> = plan
+        .stalled_in_progress
+        .iter()
+        .filter(|s| s.owner_peer.as_deref() == Some(peer_id))
+        .collect();
+    stalled_src.sort_by(|a, b| {
+        let a_passed = item_recently_passed(&history, a.id, &a.activity_fp);
+        let b_passed = item_recently_passed(&history, b.id, &b.activity_fp);
+        a_passed
+            .is_some()
+            .cmp(&b_passed.is_some())
+            .then_with(|| a_passed.cmp(&b_passed))
+            .then_with(|| b.hw_fits_now.cmp(&a.hw_fits_now))
+            .then_with(|| {
+                if rtx_idle {
+                    b.gpu_affinity.cmp(&a.gpu_affinity)
+                } else {
+                    std::cmp::Ordering::Equal
+                }
+            })
+            .then_with(|| b.is_active_milestone.cmp(&a.is_active_milestone))
+            .then_with(|| priority_rank(&a.priority).cmp(&priority_rank(&b.priority)))
+            .then_with(|| b.idle_mins.cmp(&a.idle_mins))
+            .then_with(|| {
+                splitmix64_tie_key(a.id, history.poke_count, peer_id)
+                    .cmp(&splitmix64_tie_key(b.id, history.poke_count, peer_id))
+            })
+    });
+    let stalled: Vec<SoftPacingItem> = stalled_src
+        .into_iter()
+        .take(2)
+        .map(|s| SoftPacingItem {
+            id: s.id,
+            priority: s.priority.clone(),
+            milestone: s.milestone_title.clone(),
+            is_active_milestone: s.is_active_milestone,
+            hw_tag: hw_tag_for_payload(s.gpu_affinity, &s.gpu_payload).to_string(),
+            hw_fits_now: s.hw_fits_now,
+            idle_mins: Some(s.idle_mins),
+            title: s.title.clone(),
+        })
+        .collect();
+
+    let mut cand_src: Vec<&PokeCandidateItem> = plan
+        .candidates
+        .iter()
+        .filter(|c| candidate_eligible_for_peer(c, peer_id, &peer_cfg.vendor))
+        .collect();
+    cand_src.sort_by(|a, b| {
+        let a_passed = item_recently_passed(&history, a.id, &a.activity_fp);
+        let b_passed = item_recently_passed(&history, b.id, &b.activity_fp);
+        let a_self_or_free = a.owner_peer.is_none()
+            || a.owner_peer.as_deref() == Some(peer_id)
+            || a.donor_owned;
+        let b_self_or_free = b.owner_peer.is_none()
+            || b.owner_peer.as_deref() == Some(peer_id)
+            || b.donor_owned;
+        a_passed
+            .is_some()
+            .cmp(&b_passed.is_some())
+            .then_with(|| a_passed.cmp(&b_passed))
+            .then_with(|| b.hw_fits_now.cmp(&a.hw_fits_now))
+            .then_with(|| {
+                if rtx_idle {
+                    b.gpu_affinity.cmp(&a.gpu_affinity)
+                } else {
+                    std::cmp::Ordering::Equal
+                }
+            })
+            .then_with(|| b.is_active_milestone.cmp(&a.is_active_milestone))
+            .then_with(|| priority_rank(&a.priority).cmp(&priority_rank(&b.priority)))
+            .then_with(|| b_self_or_free.cmp(&a_self_or_free))
+            .then_with(|| a.active_worktrees.cmp(&b.active_worktrees))
+            .then_with(|| {
+                splitmix64_tie_key(a.id, history.poke_count, peer_id)
+                    .cmp(&splitmix64_tie_key(b.id, history.poke_count, peer_id))
+            })
+    });
+    let candidates: Vec<SoftPacingItem> = cand_src
+        .into_iter()
+        .take(3)
+        .map(|c| SoftPacingItem {
+            id: c.id,
+            priority: c.priority.clone(),
+            milestone: c.milestone_title.clone(),
+            is_active_milestone: c.is_active_milestone,
+            hw_tag: hw_tag_for_payload(c.gpu_affinity, &c.gpu_payload).to_string(),
+            hw_fits_now: c.hw_fits_now,
+            idle_mins: None,
+            title: c.title.clone(),
+        })
+        .collect();
+
+    let cpu_prep: Vec<SoftPacingItem> = if peer_snap.role == "surplus"
+        && stalled.is_empty()
+        && candidates.len() <= 1
+    {
+        let mut own_prep: Vec<&PokeBlockedItem> = plan
+            .blocked_items
+            .iter()
+            .filter(|b| b.cpu_prep_eligible && b.owner_peer.as_deref() == Some(peer_id))
+            .collect();
+        if own_prep.is_empty() {
+            own_prep = plan
+                .blocked_items
+                .iter()
+                .filter(|b| b.cpu_prep_eligible && b.owner_peer.is_none())
+                .collect();
+        }
+        own_prep
+            .into_iter()
+            .take(2)
+            .map(|b| SoftPacingItem {
+                id: b.id,
+                priority: b.priority.clone(),
+                milestone: b.milestone_title.clone(),
+                is_active_milestone: b.is_active_milestone,
+                hw_tag: "CPU-prep".to_string(),
+                hw_fits_now: true,
+                idle_mins: None,
+                title: b.title.clone(),
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+
+    if stalled.is_empty() && candidates.is_empty() && cpu_prep.is_empty() {
+        return Ok(None);
+    }
+
+    let guidance = if !cpu_prep.is_empty() && candidates.len() <= 1 {
+        "Open backlog is thin — grab 1–3 parallel tasks (split an active item into subtasks, peel off CPU/test prep on blocked items below, or ask master for subtasks).".to_string()
+    } else {
+        "Grab 1–3 more parallel tasks in worker subagents (split an active item into subtasks, claim ready/stalled items below, or check blocked items).".to_string()
+    };
+
+    Ok(Some(SoftPacingHint {
+        peer_id: peer_id.to_string(),
+        role: peer_snap.role.clone(),
+        weekly_remaining_pct: peer_snap.weekly_remaining_pct,
+        hours_to_reset: peer_snap.hours_to_reset,
+        actual_pct_per_hr: peer_snap.actual_pct_per_hr,
+        target_pct_per_hr: peer_snap.target_pct_per_hr,
+        running_subagents: peer_snap.running_subagents,
+        max_wip: peer_snap.max_wip,
+        hw_summary: plan.hw_summary,
+        stalled,
+        candidates,
+        cpu_prep,
+        guidance,
+    }))
+}
+
+pub fn format_soft_pacing_hint(hint: &SoftPacingHint) -> String {
+    let mut meta = Vec::new();
+    if let Some(w) = hint.weekly_remaining_pct {
+        meta.push(format!("{w:.0}% left"));
+    }
+    if let Some(h) = hint.hours_to_reset {
+        meta.push(format!("{h:.0}h to reset"));
+    }
+    if let (Some(a), Some(t)) = (hint.actual_pct_per_hr, hint.target_pct_per_hr) {
+        meta.push(format!("burn {a:.2}/{t:.2}%/h"));
+    }
+    meta.push(format!("subs={}/{}", hint.running_subagents, hint.max_wip));
+
+    let mut out = format!(
+        "[pacing] {} is {} ({} | HW: {})\n  {}\n",
+        hint.peer_id,
+        hint.role.to_ascii_uppercase(),
+        meta.join(", "),
+        hint.hw_summary,
+        hint.guidance
+    );
+
+    let fmt_item = |it: &SoftPacingItem| {
+        let ms = it
+            .milestone
+            .as_deref()
+            .map(|m| if it.is_active_milestone { format!("|{m}") } else { format!("|{m}:other") })
+            .unwrap_or_default();
+        let hw = if it.hw_fits_now {
+            it.hw_tag.clone()
+        } else {
+            format!("{}:busy", it.hw_tag)
+        };
+        let idle = it
+            .idle_mins
+            .map(|m| {
+                if m >= 120 {
+                    format!(" (idle {}h)", m / 60)
+                } else {
+                    format!(" (idle {m}m)")
+                }
+            })
+            .unwrap_or_default();
+        format!("#{} [{}{}|{}] {}{}", it.id, it.priority, ms, hw, it.title, idle)
+    };
+
+    for (idx, it) in hint.stalled.iter().enumerate() {
+        let prefix = if idx == 0 { "  stalled: " } else { "           " };
+        out.push_str(&format!("{prefix}{}\n", fmt_item(it)));
+    }
+    for (idx, it) in hint.candidates.iter().enumerate() {
+        let prefix = if idx == 0 { "  ready:   " } else { "           " };
+        out.push_str(&format!("{prefix}{}\n", fmt_item(it)));
+    }
+    for (idx, it) in hint.cpu_prep.iter().enumerate() {
+        let prefix = if idx == 0 { "  cpu-prep:" } else { "           " };
+        out.push_str(&format!("{prefix} {}\n", fmt_item(it)));
+    }
+    out.trim_end().to_string()
+}
+
+/// Compact single-line pacing suffix appended to idle subagent-completion wakeups so tmux
+/// `type_line_in_pane` submits cleanly without long multiline paste delays.
+pub fn format_compact_wakeup_pacing_suffix(hint: &SoftPacingHint) -> String {
+    let mut picks = Vec::new();
+    for it in hint.stalled.iter().take(2) {
+        let hw = if it.hw_fits_now {
+            it.hw_tag.clone()
+        } else {
+            format!("{}:busy", it.hw_tag)
+        };
+        picks.push(format!("#{}({},stalled,{})", it.id, it.priority, hw));
+    }
+    let rem = 3usize.saturating_sub(picks.len());
+    for it in hint.candidates.iter().take(rem) {
+        let hw = if it.hw_fits_now {
+            it.hw_tag.clone()
+        } else {
+            format!("{}:busy", it.hw_tag)
+        };
+        picks.push(format!("#{}({},{})", it.id, it.priority, hw));
+    }
+    let rem2 = 3usize.saturating_sub(picks.len());
+    for it in hint.cpu_prep.iter().take(rem2) {
+        picks.push(format!("#{}({},cpu-prep)", it.id, it.priority));
+    }
+    let state = if hint.role == "surplus" {
+        "SURPLUS"
+    } else {
+        "FULL"
+    };
+    let rate = match (hint.actual_pct_per_hr, hint.target_pct_per_hr) {
+        (Some(a), Some(t)) => format!(" burn {a:.2}/{t:.2}%/h"),
+        _ => String::new(),
+    };
+    format!(
+        "[pacing: {} {}{} subs={}/{} | HW: {} | next: {} — launch 1-2 parallel workers if capacity allows]",
+        hint.peer_id,
+        state,
+        rate,
+        hint.running_subagents,
+        hint.max_wip,
+        hint.hw_summary,
+        picks.join(", "),
+    )
+}
+
+#[derive(Debug, Clone)]
+pub struct SubagentWakeupCandidate {
+    pub peer_id: String,
+    pub completed_names: Vec<String>,
+    pub newest_ended_at: String,
+    pub nudge_text: String,
+    pub has_pacing_hint: bool,
+}
+
+const SUBAGENT_WAKEUP_DEBOUNCE_SECS: i64 = 25;
+const SUBAGENT_WAKEUP_MAX_AGE_MINS: i64 = 30;
+
+fn subagent_wakeup_meta_key(peer_id: &str) -> String {
+    format!("subagent_wakeup_seen_at_{peer_id}")
+}
+
+/// Pure decision helper for waking an idle Codex coordinator whose background subagents finished
+/// while it sat at the prompt. Codex CLI prints `• Completed` without starting a follow-up turn,
+/// causing long 20-50m dead valleys until unrelated external mail arrives.
+pub fn check_subagent_completion_wakeup_at(
+    ws: &Workspace,
+    conn: &Connection,
+    peer_id: &str,
+    health: &tmux::PeerHealth,
+    now: DateTime<Utc>,
+) -> Result<Option<SubagentWakeupCandidate>> {
+    let Some(peer_cfg) = ws.config.peers.get(peer_id) else {
+        return Ok(None);
+    };
+    if peer_cfg.cli != "codex" || !ws.config.health.auto_nudge_on_mail {
+        return Ok(None);
+    }
+
+    let meta_key = subagent_wakeup_meta_key(peer_id);
+    let now_s = now.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let Some(watermark) = get_meta(conn, &meta_key) else {
+        // Seed on first sight so server startup/upgrade never wakes on historical completions.
+        set_meta(conn, &meta_key, &now_s)?;
+        return Ok(None);
+    };
+
+    let mut stmt = conn.prepare(
+        "SELECT name, status, ended_at
+         FROM subagents
+         WHERE peer_id = ?1
+           AND status IN ('completed', 'failed')
+           AND ended_at IS NOT NULL
+           AND ended_at > ?2
+         ORDER BY ended_at ASC",
+    )?;
+    let rows = stmt
+        .query_map(params![peer_id, watermark], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    if rows.is_empty() {
+        return Ok(None);
+    }
+
+    let newest_ended_at = rows
+        .last()
+        .map(|(_, _, e)| e.clone())
+        .unwrap_or_else(|| now_s.clone());
+    let newest_dt = DateTime::parse_from_rfc3339(&newest_ended_at)
+        .map(|dt| dt.with_timezone(&Utc))
+        .unwrap_or(now);
+
+    // Stale guard: never wake on completions older than 30 minutes (e.g. after long pause/downtime).
+    if (now - newest_dt).num_minutes() > SUBAGENT_WAKEUP_MAX_AGE_MINS {
+        set_meta(conn, &meta_key, &newest_ended_at)?;
+        return Ok(None);
+    }
+
+    // Respect desired/schedule state: if stopped, paused, or draining, advance watermark silently.
+    if let Ok(rec) = tmux::get_peer_record(conn, peer_id) {
+        if rec.desired_state != "running" || rec.schedule_state != "active" {
+            set_meta(conn, &meta_key, &newest_ended_at)?;
+            return Ok(None);
+        }
+    }
+
+    if health.breaker_state == "open" || !health.pane_alive || health.waiter_alive {
+        return Ok(None);
+    }
+
+    // If the peer was already nudged AFTER the latest subagent finished, it already woke up.
+    if let Some(ref last_nudge) = health.last_nudge_at {
+        if let Ok(nudge_dt) = DateTime::parse_from_rfc3339(last_nudge) {
+            if nudge_dt.with_timezone(&Utc) >= newest_dt {
+                set_meta(conn, &meta_key, &newest_ended_at)?;
+                return Ok(None);
             }
         }
     }
 
-    body.push_str("\n### Selector Playbook (batch decisions in one turn, then let rates settle)\n");
-    body.push_str("1. Make a small batch of high-value decisions in this single turn: pick **1-2 clean items per SURPLUS peer** (prioritizing GPU-ready work if GPUs are idle), then stop so burn rates can climb and settle before the next poke.\n");
-    body.push_str("2. You may reassign non-executing `open` items away from `DONOR` (over-burning) peers via `peerswarm item update <id> --owner <peer>` + a 1-line comment + `peerswarm mail send --kind assign` — **except** items pinned to a specific vendor (`pin:<peer>`, Fable UX -> `claude`, Astra kernels -> `codex`, duels/RFCs).\n");
-    body.push_str("3. Skip items whose latest comment shows a soft-hold, pause, or already-landed state (tag them with `--labels hold` or close stale items so future pokes stay clean); never disturb `DONOR` peers.\n");
-    body.push_str("4. If any `blocked` item's blocker has cleared, move it back to `open` (or claim/assign it).\n");
+    // Let unread waking mail drive the wake if one is already pending.
+    if health.waking_unacked_count > 0 {
+        return Ok(None);
+    }
 
-    Ok(SchedulingPokePlan {
-        kind,
-        selector_peer,
-        surplus_peers,
-        donor_peers,
-        peers,
-        held_hw_locks,
-        running_gpu_jobs,
-        gpu_avg_util_pct: gpu_avg,
-        rebase_risk: budget.cluster.rebase_risk,
-        candidates: raw_candidates,
-        blocked_items,
-        subject,
-        body,
-    })
+    // Only wake once the coordinator is idle at the prompt.
+    if !tmux::idle_for_nudge(ws, health) {
+        return Ok(None);
+    }
+
+    // Brief debounce so simultaneous completions batch into one clean wake.
+    if (now - newest_dt).num_seconds() < SUBAGENT_WAKEUP_DEBOUNCE_SECS {
+        return Ok(None);
+    }
+
+    let mut completed_names = Vec::new();
+    for (name, status, _) in &rows {
+        let label = if name.trim().is_empty() {
+            "worker".to_string()
+        } else if status == "failed" {
+            format!("{} (failed)", name.trim())
+        } else {
+            name.trim().to_string()
+        };
+        if !completed_names.contains(&label) {
+            completed_names.push(label);
+        }
+    }
+    let display_names = if completed_names.len() > 4 {
+        format!(
+            "{} (+{} more)",
+            completed_names[..4].join(", "),
+            completed_names.len() - 4
+        )
+    } else {
+        completed_names.join(", ")
+    };
+
+    let pacing_hint = build_soft_pacing_hint_inner(ws, conn, peer_id, now, true)
+        .ok()
+        .flatten();
+    let has_pacing_hint = pacing_hint.is_some();
+    let mut nudge_text = format!(
+        "Subagent(s) completed while idle: {display_names}. Collect their results, advance/review/close items, and check unread mail."
+    );
+    if let Some(ref hint) = pacing_hint {
+        nudge_text.push(' ');
+        nudge_text.push_str(&format_compact_wakeup_pacing_suffix(hint));
+    }
+
+    Ok(Some(SubagentWakeupCandidate {
+        peer_id: peer_id.to_string(),
+        completed_names,
+        newest_ended_at,
+        nudge_text,
+        has_pacing_hint,
+    }))
+}
+
+/// Evaluate and dispatch an event-driven tmux wakeup if any Codex subagents finished while the
+/// coordinator was idle. Advances the watermark only once the nudge actually lands.
+pub fn evaluate_subagent_completion_wakeup(
+    ws: &Workspace,
+    conn: &Connection,
+    peer_id: &str,
+    health: &tmux::PeerHealth,
+) -> Result<bool> {
+    let Some(cand) = check_subagent_completion_wakeup_at(ws, conn, peer_id, health, Utc::now())? else {
+        return Ok(false);
+    };
+    let outcome = tmux::maybe_nudge_peer(ws, conn, peer_id, Some(&cand.nudge_text), false)?;
+    if !outcome.nudged {
+        return Ok(false);
+    }
+    set_meta(conn, &subagent_wakeup_meta_key(peer_id), &cand.newest_ended_at)?;
+    let _ = log_event(
+        conn,
+        "peer.subagent_wakeup",
+        peer_id,
+        &format!(
+            "Woke idle '{}' after {} subagent completion(s): {}",
+            peer_id,
+            cand.completed_names.len(),
+            cand.completed_names.join(", ")
+        ),
+        Some(&serde_json::json!({
+            "peer_id": peer_id,
+            "completed": cand.completed_names,
+            "newest_ended_at": cand.newest_ended_at,
+            "has_pacing_hint": cand.has_pacing_hint,
+        })),
+    );
+    append_swarm_log(
+        ws,
+        "INFO",
+        "subagent-wakeup",
+        &format!(
+            "Woke idle '{}' after {} subagent completion(s) [pacing={}]: {}",
+            peer_id,
+            cand.completed_names.len(),
+            cand.has_pacing_hint,
+            cand.completed_names.join(", ")
+        ),
+    );
+    Ok(true)
 }
 
 /// Dispatch a built scheduling poke plan to `plan.selector_peer`, recording shared settle cooldown.
@@ -1256,8 +3347,12 @@ pub fn dispatch_scheduling_poke(
     };
     let now_s = now.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
     let priority = match plan.kind {
-        SchedulingPokeKind::GpuIdle => "high",
+        SchedulingPokeKind::GpuIdle | SchedulingPokeKind::Burst => "high",
         SchedulingPokeKind::PacingSurplus => "normal",
+    };
+    let mail_kind = match plan.kind {
+        SchedulingPokeKind::Burst => "assign",
+        _ => "alert",
     };
     let _ = mail::send_mail(
         ws,
@@ -1265,7 +3360,7 @@ pub fn dispatch_scheduling_poke(
         SendMailInput {
             from_peer: "operator",
             to_target: target,
-            kind: "alert",
+            kind: mail_kind,
             priority,
             subject: &plan.subject,
             body: &plan.body,
@@ -1276,8 +3371,29 @@ pub fn dispatch_scheduling_poke(
             allow_nudge: true,
         },
     )?;
-    set_meta(conn, "scheduling_poke_last_sent_at", &now_s)?;
+    if plan.kind != SchedulingPokeKind::Burst {
+        set_meta(conn, "scheduling_poke_last_sent_at", &now_s)?;
+    }
+    let _ = record_peer_poke_history(conn, target, &plan.suggested_items);
     match plan.kind {
+        SchedulingPokeKind::Burst => {
+            let _ = log_event(
+                conn,
+                "schedule.burst_poke",
+                "operator",
+                &format!("{} -> {}", plan.subject, target),
+                Some(&serde_json::json!({
+                    "target_peer": target,
+                    "candidates": plan.candidates.len(),
+                })),
+            );
+            append_swarm_log(
+                ws,
+                "INFO",
+                "schedule-burst",
+                &format!("{} -> target '{}'", plan.subject, target),
+            );
+        }
         SchedulingPokeKind::GpuIdle => {
             set_meta(conn, "gpu_idle_last_alert", &now_s)?;
             let _ = log_event(
@@ -1299,6 +3415,7 @@ pub fn dispatch_scheduling_poke(
             );
         }
         SchedulingPokeKind::PacingSurplus => {
+            set_meta(conn, &pacing_poke_last_sent_key(target), &now_s)?;
             let _ = delete_meta(conn, "pacing_surplus_since");
             let _ = log_event(
                 conn,
@@ -1323,6 +3440,204 @@ pub fn dispatch_scheduling_poke(
     Ok(true)
 }
 
+/// Build an operator-initiated Burst Mode scheduling directive targeting `target_peer`.
+/// Raises concurrency guidance explicitly (up to `max_wip + 4`) and optionally incorporates
+/// free-text operator `goal` instructions to steer how the coordinator uses `peerswarm schedule`
+/// and spawns parallel subagents/lanes to burn available quota productively.
+pub fn build_burst_poke_plan_at(
+    ws: &Workspace,
+    conn: &Connection,
+    target_peer: &str,
+    goal: Option<&str>,
+    now: DateTime<Utc>,
+) -> Result<SchedulingPokePlan> {
+    if !ws.config.peers.contains_key(target_peer) {
+        anyhow::bail!("unknown peer '{target_peer}'");
+    }
+    let rec = tmux::get_peer_record(conn, target_peer)?;
+    if rec.desired_state == "stopped" || rec.status == "dead" {
+        anyhow::bail!(
+            "peer '{target_peer}' is {} (desired_state={}); start it before sending a burst directive",
+            rec.status,
+            rec.desired_state
+        );
+    }
+
+    let mut plan = build_scheduling_poke_plan_at(ws, conn, SchedulingPokeKind::PacingSurplus, now, None)?;
+    plan.kind = SchedulingPokeKind::Burst;
+    plan.selector_peer = Some(target_peer.to_string());
+
+    let burst_wip = ws.config.budget.max_concurrent_wip_per_peer.max(1) + 4;
+    let override_on = usage::is_throttle_override_enabled(conn, target_peer);
+    let mut target_summary = String::new();
+    for p in &mut plan.peers {
+        if p.peer_id == target_peer {
+            p.max_wip = burst_wip;
+            p.role = "burst".to_string();
+            let rem_s = p
+                .weekly_remaining_pct
+                .map(|v| format!("{v:.1}%"))
+                .unwrap_or_else(|| "-".to_string());
+            let hrs_s = p
+                .hours_to_reset
+                .map(|h| format!("{h:.1}h"))
+                .unwrap_or_else(|| "-".to_string());
+            let rate_s = match (p.actual_pct_per_hr, p.target_pct_per_hr) {
+                (Some(a), Some(t)) => format!("burn {a:.2}%/h vs {t:.2}%/h target"),
+                _ => "rate calibrating".to_string(),
+            };
+            target_summary = format!(
+                "weekly={rem_s}, next_reset={hrs_s}, {rate_s}, wip={}/{burst_wip}, throttle_override={}",
+                p.active_wip,
+                if override_on { "ON" } else { "off" }
+            );
+            p.note = format!("OPERATOR BURST TARGET ({target_summary})");
+        }
+    }
+
+    let clean_goal: Option<String> = goal
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.chars().take(1200).collect());
+
+    let subject = match &clean_goal {
+        Some(g) => {
+            let short: String = g.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(64).collect();
+            format!("Burst mode for {target_peer}: {short}")
+        }
+        None => format!(
+            "Burst mode for {target_peer}: raise concurrency ({} ready candidates)",
+            plan.candidates.len()
+        ),
+    };
+
+    let mut body = String::new();
+    body.push_str(&format!(
+        "### Operator BURST Directive for `{target_peer}` (raise concurrency)\n\
+         The operator manually triggered **Burst Mode** on `{target_peer}` to accelerate quota usage and throughput ({target_summary}; held_hw_locks={}, running_gpu_jobs={}, gpu_avg={}, rebase_risk={}).\n\n",
+        plan.held_hw_locks,
+        plan.running_gpu_jobs,
+        plan.gpu_avg_util_pct
+            .map(|u| format!("{u:.0}%"))
+            .unwrap_or_else(|| "?".to_string()),
+        plan.rebase_risk
+    ));
+
+    if let Some(ref g) = clean_goal {
+        body.push_str("### Operator Burst Goal (HIGHEST PRIORITY)\n");
+        for line in g.lines() {
+            body.push_str(&format!("> {line}\n"));
+        }
+        body.push_str(&format!(
+            "\nPrioritize work that directly advances the goal above FIRST (split into parallel non-overlapping subagents/worktrees or create/claim sub-items as needed), then fill any remaining concurrency headroom up to `wip={burst_wip}` using `peerswarm schedule` and the candidates below.\n\n"
+        ));
+    } else {
+        body.push_str(&format!(
+            "No specific goal was restricted — raise active concurrency aggressively on `{target_peer}` (launch **2–4+ parallel non-overlapping lanes/subagents**, up to `wip={burst_wip}`) using `peerswarm schedule` and the highest-priority candidates below.\n\n"
+        ));
+    }
+
+    let burst_history = load_peer_poke_history(conn, target_peer);
+    let (shortlist, shown) =
+        render_compact_work_shortlist(ws, &plan, Some(target_peer), &burst_history, true);
+    body.push_str(&shortlist);
+    plan.suggested_items = shown;
+
+    body.push_str("\n### Burst Playbook\n");
+    body.push_str(&format!(
+        "1. **Raise concurrency now via parallel subagents** on `{target_peer}`: spawn **2–4 parallel non-overlapping worker subagents/worktrees** (up to `wip={burst_wip}`) in this single turn — do NOT serialize implementation inline on the coordinator thread.\n"
+    ));
+    body.push_str(
+        "2. Clear any `Stalled In-Progress Lanes` first (spawn workers / launch GPU jobs, or return parked ones to `open`/`blocked`), then use `peerswarm schedule --kind <kind> --tier <tier>` or claim/reassign unblocked open items (`ms:<active>` first, clearly marked overflow milestones allowed) — including non-pinned items from `DONOR` peers — respecting vendor pins (`pin:<peer>`, Fable UX -> `claude`, Astra kernels -> `codex`, duels/RFCs).\n",
+    );
+    body.push_str(
+        "3. Parallelize large in-progress items into independent read-only audits, test harnesses, benchmarks, or disjoint file slices (separate worktrees; respect hardware locks).\n",
+    );
+    body.push_str(
+        "4. Check the Blocked Items list for any cleared blockers, skip items whose latest comment indicates hold/paused, and report back briefly with the lanes you launched.\n",
+    );
+
+    plan.subject = subject;
+    plan.body = body;
+    Ok(plan)
+}
+
+/// Optionally enable throttle override and immediately dispatch an operator Burst Mode directive
+/// to `target_peer` (nudging it via tmux).
+pub fn dispatch_burst_poke(
+    ws: &Workspace,
+    conn: &Connection,
+    target_peer: &str,
+    goal: Option<&str>,
+    enable_ignore_throttle: bool,
+) -> Result<BurstDispatchOutcome> {
+    if !ws.config.peers.contains_key(target_peer) {
+        anyhow::bail!("unknown peer '{target_peer}'");
+    }
+    let rec = tmux::get_peer_record(conn, target_peer)?;
+    if rec.desired_state == "stopped" || rec.status == "dead" {
+        anyhow::bail!(
+            "peer '{target_peer}' is {} (desired_state={}); start it before sending a burst directive",
+            rec.status,
+            rec.desired_state
+        );
+    }
+    if enable_ignore_throttle {
+        usage::set_throttle_override(ws, conn, target_peer, true, Some("burst mode"))?;
+    }
+    let now = Utc::now();
+    let plan = build_burst_poke_plan_at(ws, conn, target_peer, goal, now)?;
+    let sent = mail::send_mail(
+        ws,
+        conn,
+        SendMailInput {
+            from_peer: "operator",
+            to_target: target_peer,
+            kind: "assign",
+            priority: "high",
+            subject: &plan.subject,
+            body: &plan.body,
+            item_id: None,
+            tier_hint: None,
+            thread_id: None,
+            artifact_path: None,
+            allow_nudge: true,
+        },
+    )?;
+    let mail_id = sent.messages.first().map(|m| m.id).unwrap_or(0);
+    let nudged = sent.nudges.iter().any(|n| n.nudged);
+    let throttle_override = usage::is_throttle_override_enabled(conn, target_peer);
+    let _ = log_event(
+        conn,
+        "schedule.burst_poke",
+        "operator",
+        &format!("{} -> {} (mail #{mail_id})", plan.subject, target_peer),
+        Some(&serde_json::json!({
+            "target_peer": target_peer,
+            "mail_id": mail_id,
+            "throttle_override": throttle_override,
+            "has_goal": goal.map(str::trim).is_some_and(|s| !s.is_empty()),
+            "candidates": plan.candidates.len(),
+        })),
+    );
+    append_swarm_log(
+        ws,
+        "INFO",
+        "schedule-burst",
+        &format!(
+            "Operator burst sent to '{target_peer}' (mail #{mail_id}, override={throttle_override}, nudged={nudged})"
+        ),
+    );
+    Ok(BurstDispatchOutcome {
+        peer_id: target_peer.to_string(),
+        mail_id,
+        subject: plan.subject,
+        throttle_override,
+        candidates_count: plan.candidates.len(),
+        nudged,
+    })
+}
+
 /// Zero-token pacing-surplus watchdog called from `peerswarm serve`.
 ///
 /// Fires at most once per `budget.pacing_poke_cooldown_mins` after a pacing surplus persists for
@@ -1330,6 +3645,164 @@ pub fn dispatch_scheduling_poke(
 /// pacing surplus. Skips cleanly if an unread poke already exists or merge rebase risk is high.
 pub fn evaluate_pacing_poke(ws: &Workspace, conn: &Connection) -> Result<Option<SchedulingPokePlan>> {
     evaluate_pacing_poke_at(ws, conn, Utc::now())
+}
+
+const MASTER_BACKLOG_STARVED_COOLDOWN_MINS: i64 = 120;
+
+fn noop_surplus_pokes_key(peer_id: &str) -> String {
+    format!("schedule.noop_surplus_pokes.{peer_id}")
+}
+
+fn has_unread_master_backlog_alert(conn: &Connection, master: &str) -> bool {
+    conn.query_row(
+        "SELECT COUNT(*) FROM messages
+         WHERE to_peer = ?1
+           AND acked_at IS NULL
+           AND read_at IS NULL
+           AND subject LIKE 'Backlog starved:%'",
+        params![master],
+        |r| r.get::<_, i64>(0),
+    )
+    .unwrap_or(0)
+        > 0
+}
+
+/// Conservatively notify `master` (at most once every 2 hours, and never while an unread alert
+/// already sits in master's inbox) ONLY after a strongly-SURPLUS non-master peer has stayed at
+/// `subs=0` across >=2 consecutive pacing pokes with <=1 open candidate available to it.
+fn maybe_send_master_backlog_starved_alert(
+    ws: &Workspace,
+    conn: &Connection,
+    plan: &SchedulingPokePlan,
+    starved_peer: &str,
+    noop_streak: u64,
+    pre_dispatch_history: &PeerPokeHistory,
+    now: DateTime<Utc>,
+) -> Result<bool> {
+    let master = ws.config.project.master.as_str();
+    if starved_peer == master || noop_streak < 2 {
+        return Ok(false);
+    }
+    let Some(peer_snap) = plan.peers.iter().find(|p| p.peer_id == starved_peer) else {
+        return Ok(false);
+    };
+    let strong_surplus = peer_snap.weekly_remaining_pct.is_some_and(|w| w >= 50.0)
+        || peer_snap.projected_leftover_pct.is_some_and(|l| l >= 25.0);
+    if !strong_surplus || peer_snap.running_subagents > 0 {
+        return Ok(false);
+    }
+    let peer_vendor = ws
+        .config
+        .peers
+        .get(starved_peer)
+        .map(|p| p.vendor.as_str())
+        .unwrap_or("");
+    let matching_open = plan
+        .candidates
+        .iter()
+        .filter(|c| {
+            candidate_eligible_for_peer(c, starved_peer, peer_vendor)
+                && item_recently_passed(pre_dispatch_history, c.id, &c.activity_fp).is_none()
+        })
+        .count();
+    if matching_open > 1 {
+        return Ok(false);
+    }
+    let master_alive = plan.peers.iter().any(|p| {
+        p.peer_id == master
+            && !matches!(p.status.as_str(), "dead" | "stopped")
+            && p.routing_status != "EXHAUSTED"
+    });
+    if !master_alive || has_unread_master_backlog_alert(conn, master) {
+        return Ok(false);
+    }
+    if let Some(last_s) = get_meta(conn, "schedule.master_backlog_starved_at") {
+        if let Ok(dt) = DateTime::parse_from_rfc3339(&last_s) {
+            if (now - dt.with_timezone(&Utc)).num_minutes() < MASTER_BACKLOG_STARVED_COOLDOWN_MINS {
+                return Ok(false);
+            }
+        }
+    }
+
+    let weekly_str = peer_snap
+        .weekly_remaining_pct
+        .map(|w| format!("{w:.0}%"))
+        .unwrap_or_else(|| "SURPLUS".to_string());
+    let subject = format!(
+        "Backlog starved: {starved_peer} at {weekly_str} SURPLUS (subs=0 across {noop_streak} pokes, ready={matching_open})"
+    );
+    let mut body = format!(
+        "`{starved_peer}` has stayed idle with `subs=0` across {noop_streak} consecutive pacing pokes ({weekly_str} weekly left, only {matching_open} open candidate(s) available; HW: [{}]).\n\n",
+        plan.hw_summary
+    );
+    body.push_str(&format!(
+        "Please decompose/unblock **2–3 CPU or Spark work items** (or launch a CPU/Spark duel) for `{starved_peer}` when convenient so its surplus quota doesn't sit idle.\n"
+    ));
+    let splittable: Vec<&PokeBlockedItem> = plan
+        .blocked_items
+        .iter()
+        .filter(|b| b.cpu_prep_eligible && b.owner_peer.as_deref() == Some(starved_peer))
+        .take(4)
+        .collect();
+    if !splittable.is_empty() {
+        body.push_str(&format!("\nBlocked `{starved_peer}` items that may have splittable CPU/design prep:\n"));
+        for b in splittable {
+            body.push_str(&format!("- #{} [{}]: {}\n", b.id, b.priority, b.title));
+        }
+    }
+    let master_landed: Vec<&PokeStaleLandedItem> = plan
+        .stale_landed_items
+        .iter()
+        .filter(|s| s.owner_peer.as_deref() == Some(master))
+        .take(5)
+        .collect();
+    if !master_landed.is_empty() {
+        let ids: Vec<String> = master_landed.iter().map(|s| format!("#{}", s.id)).collect();
+        body.push_str(&format!(
+            "\nBoard hygiene: these `in_progress` items owned by `{master}` look already landed and can likely be closed: {}.\n",
+            ids.join(", ")
+        ));
+    }
+    body.push_str("\n_(Throttled: at most once every 2 hours while starved.)_\n");
+
+    let _ = mail::send_mail(
+        ws,
+        conn,
+        SendMailInput {
+            from_peer: "operator",
+            to_target: master,
+            kind: "request",
+            priority: "normal",
+            subject: &subject,
+            body: &body,
+            item_id: None,
+            tier_hint: None,
+            thread_id: None,
+            artifact_path: None,
+            allow_nudge: true,
+        },
+    )?;
+    let now_s = now.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    set_meta(conn, "schedule.master_backlog_starved_at", &now_s)?;
+    let _ = log_event(
+        conn,
+        "schedule.master_backlog_starved",
+        "operator",
+        &format!("{subject} -> {master}"),
+        Some(&serde_json::json!({
+            "master": master,
+            "starved_peer": starved_peer,
+            "noop_streak": noop_streak,
+            "matching_open": matching_open,
+        })),
+    );
+    append_swarm_log(
+        ws,
+        "INFO",
+        "pacing-poke",
+        &format!("{subject} -> master '{master}'"),
+    );
+    Ok(true)
 }
 
 pub fn evaluate_pacing_poke_at(
@@ -1342,21 +3815,86 @@ pub fn evaluate_pacing_poke_at(
         return Ok(None);
     }
 
-    let plan = build_scheduling_poke_plan_at(ws, conn, SchedulingPokeKind::PacingSurplus, now, None)?;
+    let mut plan = build_scheduling_poke_plan_at(ws, conn, SchedulingPokeKind::PacingSurplus, now, None)?;
+    // Reset consecutive empty-idle no-op counters for any peer that currently has running subagents.
+    for p in &plan.peers {
+        if p.running_subagents > 0 {
+            let _ = delete_meta(conn, &noop_surplus_pokes_key(&p.peer_id));
+        }
+    }
     if plan.surplus_peers.is_empty()
         || plan.selector_peer.is_none()
         || plan.rebase_risk == "high"
-        || (plan.candidates.is_empty() && plan.blocked_items.is_empty())
+        || (plan.candidates.is_empty()
+            && plan.blocked_items.is_empty()
+            && plan.stalled_in_progress.is_empty())
     {
         let _ = delete_meta(conn, "pacing_surplus_since");
         return Ok(None);
     }
 
-    // Never pile up duplicate unread pokes or violate the settle cooldown window.
-    if has_unread_scheduling_poke(conn)
-        || recent_poke_cooldown_active(conn, now, cfg.pacing_poke_cooldown_mins)
-    {
+    // Pick the eligible SURPLUS peer most in need of work:
+    // - skip any peer that already has an unread poke in its own inbox or is within its own
+    //   per-peer settle cooldown (15m safety net when `subs == 0 && idle`, else full cooldown);
+    // - prefer idle/waiting peers with the fewest running subagents, then least-recently-poked
+    //   so multiple SURPLUS peers rotate cleanly instead of starving low-concurrency peers.
+    let has_per_peer_history = any_per_peer_pacing_poke_recorded(ws, conn);
+    let mut eligible_surplus: Vec<(&PeerPacingSnapshot, Option<DateTime<Utc>>)> = plan
+        .peers
+        .iter()
+        .filter(|p| p.role == "surplus")
+        .filter_map(|p| {
+            if has_unread_scheduling_poke_for_peer(conn, &p.peer_id) {
+                return None;
+            }
+            let empty_idle = p.running_subagents == 0 && p.status == "idle";
+            let peer_cd = if empty_idle {
+                (cfg.pacing_poke_cooldown_mins / 2)
+                    .max(15)
+                    .min(cfg.pacing_poke_cooldown_mins)
+            } else {
+                cfg.pacing_poke_cooldown_mins
+            };
+            let peer_last = last_pacing_poke_for_peer(conn, &p.peer_id);
+            let cd_active = if let Some(last_dt) = peer_last {
+                (now - last_dt).num_minutes() < peer_cd as i64
+            } else if !has_per_peer_history {
+                recent_poke_cooldown_active(conn, now, peer_cd)
+            } else {
+                false
+            };
+            if cd_active {
+                return None;
+            }
+            Some((p, peer_last))
+        })
+        .collect();
+
+    if eligible_surplus.is_empty() {
         return Ok(None);
+    }
+
+    eligible_surplus.sort_by(|(a, a_last), (b, b_last)| {
+        let a_busy = !matches!(a.status.as_str(), "idle" | "waiting");
+        let b_busy = !matches!(b.status.as_str(), "idle" | "waiting");
+        a_busy
+            .cmp(&b_busy)
+            .then_with(|| a.running_subagents.cmp(&b.running_subagents))
+            .then_with(|| a_last.cmp(b_last))
+            .then_with(|| {
+                b.surplus_score
+                    .partial_cmp(&a.surplus_score)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            })
+            .then_with(|| a.peer_id.cmp(&b.peer_id))
+    });
+
+    let chosen_peer = eligible_surplus[0].0.peer_id.clone();
+    let selector_empty_idle = eligible_surplus[0].0.running_subagents == 0
+        && eligible_surplus[0].0.status == "idle";
+    if plan.selector_peer.as_deref() != Some(chosen_peer.as_str()) {
+        plan.selector_peer = Some(chosen_peer);
+        render_scheduling_poke_text(ws, conn, &mut plan, None);
     }
 
     let now_s = now.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
@@ -1376,11 +3914,749 @@ pub fn evaluate_pacing_poke_at(
         return Ok(None);
     }
 
+    let mut noop_streak = 0u64;
+    if let Some(ref sel) = plan.selector_peer {
+        let key = noop_surplus_pokes_key(sel);
+        if selector_empty_idle {
+            let prev: u64 = get_meta(conn, &key)
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(0);
+            noop_streak = prev + 1;
+            if noop_streak >= 2 {
+                let master = &ws.config.project.master;
+                plan.body.push_str(&format!(
+                    "\n### Escalation (empty-idle poke #{noop_streak}, `subs=0` across consecutive pokes — do NOT silently ack)\n\
+                     - You have stayed `SURPLUS` with `subs=0` across **{noop_streak} consecutive pokes**.\n\
+                     - Either launch **1–3 parallel worker subagents** right now (split an active item, claim ready work, or peel off CPU/design/test/Spark prep from blocked items), OR send a `request` mail to `{master}` listing why nothing is runnable and asking for 2–3 concrete subtasks.\n"
+                ));
+            }
+        } else {
+            let _ = delete_meta(conn, &key);
+        }
+    }
+
+    let pre_dispatch_history = plan
+        .selector_peer
+        .as_deref()
+        .map(|sel| load_peer_poke_history(conn, sel))
+        .unwrap_or_default();
+
     if dispatch_scheduling_poke(ws, conn, &plan, now)? {
+        if let Some(ref sel) = plan.selector_peer {
+            if selector_empty_idle {
+                let _ = set_meta(conn, &noop_surplus_pokes_key(sel), &noop_streak.to_string());
+                let _ = maybe_send_master_backlog_starved_alert(
+                    ws,
+                    conn,
+                    &plan,
+                    sel,
+                    noop_streak,
+                    &pre_dispatch_history,
+                    now,
+                );
+            }
+        }
         Ok(Some(plan))
     } else {
         Ok(None)
     }
+}
+
+// ---------------------------------------------------------------------------
+// Item Completion Follow-ups, Donor-Skip Pacing Reassignment & DeepSeek Filter
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Serialize)]
+pub struct FollowupItemHint {
+    pub id: i64,
+    pub status: String,
+    pub priority: String,
+    pub kind: String,
+    pub owner_peer: Option<String>,
+    pub recommended_peer: Option<String>,
+    pub reassigned_from_donor: Option<String>,
+    pub gpu_affinity: bool,
+    pub reason: String,
+    pub title: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct FollowupMailSent {
+    pub mail_id: i64,
+    pub to_peer: String,
+    pub subject: String,
+    pub item_ids: Vec<i64>,
+    pub via_deepseek: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Default)]
+pub struct ItemCompletionFollowupReport {
+    pub closed_item_id: i64,
+    pub closed_status: String,
+    pub newly_unblocked: Vec<FollowupItemHint>,
+    pub partially_unblocked: Vec<FollowupItemHint>,
+    pub parent_ready: Option<FollowupItemHint>,
+    pub prose_hints: Vec<FollowupItemHint>,
+    pub mails_sent: Vec<FollowupMailSent>,
+    pub used_deepseek: bool,
+}
+
+fn best_non_donor_pacing_peer(
+    plan: &SchedulingPokePlan,
+    pin: Option<&str>,
+    exclude_peer: Option<&str>,
+) -> Option<String> {
+    let mut eligible: Vec<&PeerPacingSnapshot> = plan
+        .peers
+        .iter()
+        .filter(|p| matches!(p.role.as_str(), "surplus" | "balanced"))
+        .filter(|p| exclude_peer.map(|ex| p.peer_id != ex).unwrap_or(true))
+        .filter(|p| {
+            pin.map(|target| item_matches_peer_pin(target, &p.peer_id, &p.vendor))
+                .unwrap_or(true)
+        })
+        .collect();
+    eligible.sort_by(|a, b| {
+        let a_surplus = a.role == "surplus";
+        let b_surplus = b.role == "surplus";
+        let a_busy = !matches!(a.status.as_str(), "idle" | "waiting");
+        let b_busy = !matches!(b.status.as_str(), "idle" | "waiting");
+        b_surplus
+            .cmp(&a_surplus)
+            .then_with(|| a_busy.cmp(&b_busy))
+            .then_with(|| {
+                b.surplus_score
+                    .partial_cmp(&a.surplus_score)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            })
+            .then_with(|| a.live_exec.cmp(&b.live_exec))
+            .then_with(|| a.peer_id.cmp(&b.peer_id))
+    });
+    eligible.first().map(|p| p.peer_id.clone())
+}
+
+/// Choose the pacing-aware recipient peer for a follow-up item:
+/// - Keep an eligible non-donor owner as-is.
+/// - If owned by a DONOR (or ineligible) and NOT pinned exclusively to them, skip the donor and
+///   reassign according to pacing (`surplus` -> `balanced`), never blindly overloading `master`.
+/// - If unowned, pick the best pacing peer (`surplus` -> `balanced`).
+fn pick_pacing_target_for_item(
+    plan: &SchedulingPokePlan,
+    owner_peer: Option<&str>,
+    labels: &str,
+) -> (Option<String>, Option<String>) {
+    let pin = item_pinned_target(labels);
+    if let Some(owner) = owner_peer {
+        if let Some(snap) = plan.peers.iter().find(|p| p.peer_id == owner) {
+            if matches!(snap.role.as_str(), "surplus" | "balanced") {
+                return (Some(owner.to_string()), None);
+            }
+            // Owner is DONOR or ineligible -> skip donor; reassign by pacing if another non-donor
+            // matches any vendor pin (never overload master or wake a donor).
+            let alt = best_non_donor_pacing_peer(plan, pin.as_deref(), Some(owner));
+            return match alt {
+                Some(new_peer) => (Some(new_peer), Some(owner.to_string())),
+                None => (None, None),
+            };
+        }
+    }
+    (best_non_donor_pacing_peer(plan, pin.as_deref(), None), None)
+}
+
+fn text_mentions_item_wait(text: &str, closed_id: i64) -> bool {
+    let needle = format!("#{closed_id}");
+    let mut found_exact = false;
+    for (idx, _) in text.match_indices(&needle) {
+        let after = &text[idx + needle.len()..];
+        let next_digit = after.chars().next().is_some_and(|c| c.is_ascii_digit());
+        if !next_digit {
+            found_exact = true;
+            break;
+        }
+    }
+    if !found_exact {
+        return false;
+    }
+    let lower = text.to_ascii_lowercase();
+    [
+        "block", "wait", "await", "pending", "after", "hold", "freeze", "unblock", "depend",
+        "pause", "once", "post-",
+    ]
+    .iter()
+    .any(|kw| lower.contains(kw))
+}
+
+/// Evaluate SQL dependencies, parent rollups, and prose-linked follow-ups when `closed_item_id`
+/// transitions to `done` or `cancelled`.
+///
+/// - Applies donor-skip pacing reassignment for non-executing newly unblocked items.
+/// - Optionally asks the shared DeepSeek utility engine (`area = "followups"`) to decide whether
+///   any real direct wake-up message should be sent (preferring none!).
+/// - Falls back deterministically to SQL-verified newly-unblocked auto-mail when DeepSeek is
+///   unavailable/disabled (never auto-mailing prose-only hints without DeepSeek, and never waking
+///   DONOR peers or the `actor` who just closed the item).
+pub fn handle_item_completion_followups(
+    ws: &Workspace,
+    conn: &Connection,
+    closed_item_id: i64,
+    actor: &str,
+    use_llm: bool,
+) -> Result<ItemCompletionFollowupReport> {
+    let closed = crate::pm::get_item(conn, closed_item_id)?;
+    let mut report = ItemCompletionFollowupReport {
+        closed_item_id,
+        closed_status: closed.status.clone(),
+        ..Default::default()
+    };
+    if !matches!(closed.status.as_str(), "done" | "cancelled") {
+        return Ok(report);
+    }
+
+    let now = Utc::now();
+    let plan = build_scheduling_poke_plan_at(ws, conn, SchedulingPokeKind::PacingSurplus, now, None)?;
+    let mut dep_ids_seen: std::collections::HashSet<i64> = std::collections::HashSet::new();
+    let mut item_comments_map: std::collections::HashMap<i64, String> = std::collections::HashMap::new();
+
+    let load_latest_cmt = |iid: i64, fallback_body: &str| -> String {
+        conn.query_row(
+            "SELECT author, body FROM item_comments WHERE item_id = ?1 ORDER BY id DESC LIMIT 1",
+            params![iid],
+            |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+        )
+        .optional()
+        .ok()
+        .flatten()
+        .map(|(a, b)| format!("{a}: {}", compact_snippet(ws, &b, 200)))
+        .unwrap_or_else(|| compact_snippet(ws, fallback_body, 160))
+    };
+
+    // 1. SQL `item_deps` dependents of `closed_item_id`.
+    let mut dstmt = conn.prepare(
+        "SELECT i.id, i.status, i.priority, i.kind, i.owner_peer, i.labels, i.title, i.body
+         FROM item_deps d
+         JOIN items i ON i.id = d.blocked_id
+         WHERE d.blocker_id = ?1
+           AND i.status NOT IN ('done', 'cancelled')
+         ORDER BY i.id ASC",
+    )?;
+    let dep_rows = dstmt
+        .query_map(params![closed_item_id], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, Option<String>>(4)?,
+                r.get::<_, String>(5)?,
+                r.get::<_, String>(6)?,
+                r.get::<_, String>(7)?,
+            ))
+        })?
+        .filter_map(|r| r.ok())
+        .collect::<Vec<_>>();
+
+    for (id, status, priority, kind, owner_peer, labels, title, body) in dep_rows {
+        dep_ids_seen.insert(id);
+        if item_is_held(&labels) {
+            continue;
+        }
+        let mut rstmt = conn.prepare(
+            "SELECT b.id FROM item_deps d JOIN items b ON b.id = d.blocker_id
+             WHERE d.blocked_id = ?1 AND b.status NOT IN ('done', 'cancelled') ORDER BY b.id ASC",
+        )?;
+        let remaining: Vec<i64> = rstmt
+            .query_map(params![id], |r| r.get(0))?
+            .filter_map(|r| r.ok())
+            .collect();
+        let gpu_affinity = item_has_gpu_affinity(&kind, &labels);
+        item_comments_map.insert(id, load_latest_cmt(id, &body));
+
+        if remaining.is_empty() {
+            let (rec_peer, reassigned_from) =
+                pick_pacing_target_for_item(&plan, owner_peer.as_deref(), &labels);
+            let mut effective_owner = owner_peer.clone();
+            let mut did_reassign: Option<String> = None;
+            // Apply pacing reassignment automatically for non-executing items (`open` / `blocked`)
+            // when the previous owner is a DONOR (or ineligible) and a non-donor peer is available.
+            if let (Some(ref new_p), Some(ref old_p)) = (&rec_peer, &reassigned_from) {
+                if matches!(status.as_str(), "open" | "blocked") {
+                    let now_s = now.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+                    if conn
+                        .execute(
+                            "UPDATE items SET owner_peer = ?1, updated_at = ?2 WHERE id = ?3 AND status IN ('open', 'blocked')",
+                            params![new_p, now_s, id],
+                        )
+                        .is_ok()
+                    {
+                        let _ = crate::pm::add_comment(
+                            conn,
+                            id,
+                            "system",
+                            &format!(
+                                "Auto-reassigned from donor '{old_p}' to '{new_p}' by pacing after #{closed_item_id} became {}.",
+                                closed.status
+                            ),
+                        );
+                        effective_owner = Some(new_p.clone());
+                        did_reassign = Some(old_p.clone());
+                    }
+                }
+            }
+            let reason = if status == "blocked" {
+                "all SQL blockers resolved (still marked blocked — review & move to open/claim)"
+                    .to_string()
+            } else if let Some(ref old_p) = did_reassign {
+                format!("all SQL blockers resolved (reassigned from donor '{old_p}' by pacing)")
+            } else {
+                "all SQL blockers resolved — ready to schedule".to_string()
+            };
+            report.newly_unblocked.push(FollowupItemHint {
+                id,
+                status,
+                priority,
+                kind,
+                owner_peer: effective_owner,
+                recommended_peer: rec_peer,
+                reassigned_from_donor: did_reassign,
+                gpu_affinity,
+                reason,
+                title: compact_snippet(ws, &title, 90),
+            });
+        } else {
+            report.partially_unblocked.push(FollowupItemHint {
+                id,
+                status,
+                priority,
+                kind,
+                owner_peer,
+                recommended_peer: None,
+                reassigned_from_donor: None,
+                gpu_affinity,
+                reason: format!("still waiting on SQL blockers {remaining:?}"),
+                title: compact_snippet(ws, &title, 90),
+            });
+        }
+    }
+
+    // 2. Parent rollup readiness check (`parent_id`).
+    if let Some(pid) = closed.parent_id {
+        if let Ok(parent) = crate::pm::get_item(conn, pid) {
+            if !matches!(parent.status.as_str(), "done" | "cancelled") && !item_is_held(&parent.labels) {
+                let open_kids: i64 = conn
+                    .query_row(
+                        "SELECT COUNT(*) FROM items WHERE parent_id = ?1 AND status NOT IN ('done', 'cancelled')",
+                        params![pid],
+                        |r| r.get(0),
+                    )
+                    .unwrap_or(1);
+                if open_kids == 0 {
+                    let (rec_peer, reassigned_from) =
+                        pick_pacing_target_for_item(&plan, parent.owner_peer.as_deref(), &parent.labels);
+                    item_comments_map.insert(pid, load_latest_cmt(pid, &parent.body));
+                    report.parent_ready = Some(FollowupItemHint {
+                        id: pid,
+                        status: parent.status,
+                        priority: parent.priority,
+                        kind: parent.kind.clone(),
+                        owner_peer: parent.owner_peer,
+                        recommended_peer: rec_peer,
+                        reassigned_from_donor: reassigned_from,
+                        gpu_affinity: item_has_gpu_affinity(&parent.kind, &parent.labels),
+                        reason: "all child items are done/cancelled — ready to verify & close".to_string(),
+                        title: compact_snippet(ws, &parent.title, 90),
+                    });
+                }
+            }
+        }
+    }
+
+    // 3. Prose-linked follow-up scan (latest comment mentions `#{closed_item_id}` with wait/block cues).
+    let like_pat = format!("%#{closed_item_id}%");
+    let mut pstmt = conn.prepare(
+        "SELECT i.id, i.status, i.priority, i.kind, i.owner_peer, i.labels, i.title, c.author, c.body
+         FROM items i
+         JOIN item_comments c ON c.id = (
+             SELECT id FROM item_comments WHERE item_id = i.id ORDER BY id DESC LIMIT 1
+         )
+         WHERE i.id != ?1
+           AND i.status NOT IN ('done', 'cancelled')
+           AND c.body LIKE ?2
+         ORDER BY i.id ASC
+         LIMIT 12",
+    )?;
+    let prose_rows = pstmt
+        .query_map(params![closed_item_id, like_pat], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, Option<String>>(4)?,
+                r.get::<_, String>(5)?,
+                r.get::<_, String>(6)?,
+                r.get::<_, String>(7)?,
+                r.get::<_, String>(8)?,
+            ))
+        })?
+        .filter_map(|r| r.ok())
+        .collect::<Vec<_>>();
+
+    for (id, status, priority, kind, owner_peer, labels, title, cauthor, cbody) in prose_rows {
+        if dep_ids_seen.contains(&id)
+            || report.parent_ready.as_ref().is_some_and(|p| p.id == id)
+            || item_is_held(&labels)
+            || !text_mentions_item_wait(&cbody, closed_item_id)
+        {
+            continue;
+        }
+        let (rec_peer, reassigned_from) =
+            pick_pacing_target_for_item(&plan, owner_peer.as_deref(), &labels);
+        item_comments_map.insert(id, format!("{cauthor}: {}", compact_snippet(ws, &cbody, 200)));
+        report.prose_hints.push(FollowupItemHint {
+            id,
+            status,
+            priority,
+            kind: kind.clone(),
+            owner_peer,
+            recommended_peer: rec_peer,
+            reassigned_from_donor: reassigned_from,
+            gpu_affinity: item_has_gpu_affinity(&kind, &labels),
+            reason: format!("latest comment mentions #{closed_item_id} with a wait/block cue"),
+            title: compact_snippet(ws, &title, 90),
+        });
+    }
+
+    // Collect candidate item IDs and allowed non-donor recipients (excluding `actor`).
+    let mut allowed_ids: std::collections::HashSet<i64> = std::collections::HashSet::new();
+    for h in &report.newly_unblocked {
+        allowed_ids.insert(h.id);
+    }
+    if let Some(ref p) = report.parent_ready {
+        allowed_ids.insert(p.id);
+    }
+    for h in &report.prose_hints {
+        allowed_ids.insert(h.id);
+    }
+    if allowed_ids.is_empty() {
+        return Ok(report);
+    }
+
+    let eligible_peers: std::collections::HashSet<String> = plan
+        .peers
+        .iter()
+        .filter(|p| matches!(p.role.as_str(), "surplus" | "balanced") && p.peer_id != actor)
+        .map(|p| p.peer_id.clone())
+        .collect();
+
+    if eligible_peers.is_empty() {
+        return Ok(report);
+    }
+
+    // 4. Ask shared DeepSeek utility engine to decide which real direct message(s), if any,
+    //    should be sent (explicitly preferring NONE to avoid spam).
+    let mut llm_decided = false;
+    if use_llm && ws.config.summarizer.enabled {
+        let closed_cmt = load_latest_cmt(closed_item_id, &closed.body);
+        let mut user_prompt = format!(
+            "Closed item: #{closed_item_id} [{}|owner={}] {}\nLatest note: {}\nActor who just closed it (do NOT message this peer): {}\n\n",
+            closed.status,
+            closed.owner_peer.as_deref().unwrap_or("-"),
+            compact_snippet(ws, &closed.title, 100),
+            closed_cmt,
+            actor
+        );
+        user_prompt.push_str("Eligible non-donor recipient peers (ONLY message peers in this list; donors and actor are excluded):\n");
+        for p in &plan.peers {
+            if eligible_peers.contains(&p.peer_id) {
+                user_prompt.push_str(&format!(
+                    "- {} [{}|{}|weekly={}|exec={}|subs={}|jobs={}]\n",
+                    p.peer_id,
+                    p.role.to_ascii_uppercase(),
+                    p.status,
+                    p.weekly_remaining_pct
+                        .map(|v| format!("{v:.0}%"))
+                        .unwrap_or_else(|| "-".to_string()),
+                    p.live_exec,
+                    p.running_subagents,
+                    p.running_jobs
+                ));
+            }
+        }
+        let mut append_section = |heading: &str, list: &[FollowupItemHint]| {
+            if list.is_empty() {
+                return;
+            }
+            user_prompt.push_str(&format!("\n{heading}:\n"));
+            for h in list {
+                let cmt = item_comments_map
+                    .get(&h.id)
+                    .map(String::as_str)
+                    .unwrap_or("");
+                user_prompt.push_str(&format!(
+                    "- #{} [{}|{}|{}|owner={}|suggested_target={}{}{}]: {}\n  reason: {}\n  latest: {}\n",
+                    h.id,
+                    h.status,
+                    h.priority,
+                    h.kind,
+                    h.owner_peer.as_deref().unwrap_or("-"),
+                    h.recommended_peer.as_deref().unwrap_or("skip"),
+                    if h.gpu_affinity { "|GPU" } else { "" },
+                    h.reassigned_from_donor
+                        .as_deref()
+                        .map(|d| format!("|reassigned_from_donor:{d}"))
+                        .unwrap_or_default(),
+                    h.title,
+                    h.reason,
+                    cmt
+                ));
+            }
+        };
+        append_section("SQL Newly Unblocked Items (0 remaining SQL blockers)", &report.newly_unblocked);
+        if let Some(ref p) = report.parent_ready {
+            append_section("Parent Rollup Ready (all children done)", std::slice::from_ref(p));
+        }
+        append_section("Prose-Mentioned Wait Candidates (verify if wait actually cleared)", &report.prose_hints);
+
+        let sys_prompt = "You are PeerSwarm's internal dependency follow-up dispatcher. \
+Given one item that just closed and candidate related items from SQL, decide for each eligible non-donor peer whether a real, actionable direct wake-up message should be sent NOW. \
+Sending NO messages ({\"messages\": []}) is STRONGLY preferred unless a specific peer genuinely needs to unblock, claim, or resume concrete work right now because the closed item cleared their blocker. \
+Never message a donor peer, never message the closing actor, never message on soft-held/already-in-progress/already-handled items, and emit at most ONE concise message per recipient peer. \
+Reply ONLY with JSON: {\"messages\": [{\"to_peer\": \"codex\", \"item_ids\": [26], \"subject\": \"short subject\", \"body\": \"1-2 crisp sentences with concrete next step\"}]}.";
+
+        if let Ok(parsed) = crate::summarizer::call_utility_json_with_fallback(
+            ws,
+            conn,
+            "followups",
+            "followup",
+            sys_prompt,
+            &user_prompt,
+            520,
+            12,
+        ) {
+            llm_decided = true;
+            report.used_deepseek = true;
+            let mut sent_peers: std::collections::HashSet<String> = std::collections::HashSet::new();
+            if let Some(msgs) = parsed.get("messages").and_then(|m| m.as_array()) {
+                for m in msgs {
+                    let Some(to_peer) = m.get("to_peer").and_then(|x| x.as_str()).map(str::trim) else {
+                        continue;
+                    };
+                    if !eligible_peers.contains(to_peer) || !sent_peers.insert(to_peer.to_string()) {
+                        continue;
+                    }
+                    let item_ids: Vec<i64> = m
+                        .get("item_ids")
+                        .and_then(|x| x.as_array())
+                        .map(|arr| {
+                            arr.iter()
+                                .filter_map(|v| v.as_i64())
+                                .filter(|id| allowed_ids.contains(id))
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    if item_ids.is_empty() {
+                        continue;
+                    }
+                    let subject = m
+                        .get("subject")
+                        .and_then(|x| x.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(|s| s.chars().take(120).collect::<String>())
+                        .unwrap_or_else(|| format!("Unblocked by #{closed_item_id}: {}", item_ids.iter().map(|i| format!("#{i}")).collect::<Vec<_>>().join(", ")));
+                    let body = m
+                        .get("body")
+                        .and_then(|x| x.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(|s| s.chars().take(1200).collect::<String>());
+                    let Some(body) = body else {
+                        continue;
+                    };
+                    if let Ok(sent) = mail::send_mail(
+                        ws,
+                        conn,
+                        SendMailInput {
+                            from_peer: "operator",
+                            to_target: to_peer,
+                            kind: "assign",
+                            priority: "normal",
+                            subject: &subject,
+                            body: &body,
+                            item_id: item_ids.first().copied(),
+                            tier_hint: None,
+                            thread_id: None,
+                            artifact_path: None,
+                            allow_nudge: true,
+                        },
+                    ) {
+                        let mail_id = sent.messages.first().map(|x| x.id).unwrap_or(0);
+                        report.mails_sent.push(FollowupMailSent {
+                            mail_id,
+                            to_peer: to_peer.to_string(),
+                            subject,
+                            item_ids,
+                            via_deepseek: true,
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    // 5. Deterministic fallback (only SQL-verified `newly_unblocked` items; never prose-only).
+    if !llm_decided && !report.newly_unblocked.is_empty() {
+        let mut by_peer: std::collections::BTreeMap<String, Vec<&FollowupItemHint>> =
+            std::collections::BTreeMap::new();
+        for h in &report.newly_unblocked {
+            if let Some(ref target) = h.recommended_peer {
+                if eligible_peers.contains(target) {
+                    by_peer.entry(target.clone()).or_default().push(h);
+                }
+            }
+        }
+        for (to_peer, items) in by_peer {
+            let item_ids: Vec<i64> = items.iter().map(|h| h.id).collect();
+            let id_list = item_ids
+                .iter()
+                .map(|i| format!("#{i}"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let subject = format!("Unblocked by #{closed_item_id}: {id_list}");
+            let mut body = format!(
+                "Item #{closed_item_id} ({}) just completed, clearing all SQL blockers on:\n",
+                closed.status
+            );
+            for h in &items {
+                let re_note = h
+                    .reassigned_from_donor
+                    .as_deref()
+                    .map(|d| format!(" [reassigned from donor {d} by pacing]"))
+                    .unwrap_or_default();
+                let gpu_note = if h.gpu_affinity { " [GPU]" } else { "" };
+                body.push_str(&format!(
+                    "- #{} [{}|{}]{}{}: {} ({})\n",
+                    h.id, h.status, h.priority, gpu_note, re_note, h.title, h.reason
+                ));
+            }
+            body.push_str("\nSpawn a parallel worker subagent / launch job if ready, or tag `--labels hold` if parked.");
+            if let Ok(sent) = mail::send_mail(
+                ws,
+                conn,
+                SendMailInput {
+                    from_peer: "operator",
+                    to_target: &to_peer,
+                    kind: "assign",
+                    priority: "normal",
+                    subject: &subject,
+                    body: &body,
+                    item_id: item_ids.first().copied(),
+                    tier_hint: None,
+                    thread_id: None,
+                    artifact_path: None,
+                    allow_nudge: true,
+                },
+            ) {
+                let mail_id = sent.messages.first().map(|x| x.id).unwrap_or(0);
+                report.mails_sent.push(FollowupMailSent {
+                    mail_id,
+                    to_peer,
+                    subject,
+                    item_ids,
+                    via_deepseek: false,
+                });
+            }
+        }
+    }
+
+    let _ = log_event(
+        conn,
+        "item.followups",
+        actor,
+        &format!(
+            "Item #{closed_item_id} ({}): {} unblocked, {} prose hints, {} follow-up mail(s)",
+            closed.status,
+            report.newly_unblocked.len(),
+            report.prose_hints.len(),
+            report.mails_sent.len()
+        ),
+        serde_json::to_value(&report).ok().as_ref(),
+    );
+
+    Ok(report)
+}
+
+/// Format concise CLI follow-up lines for stdout on `item update --status done|cancelled` or `merge`.
+pub fn format_followup_cli_lines(report: &ItemCompletionFollowupReport) -> Vec<String> {
+    let mut lines = Vec::new();
+    if report.newly_unblocked.is_empty()
+        && report.partially_unblocked.is_empty()
+        && report.parent_ready.is_none()
+        && report.prose_hints.is_empty()
+        && report.mails_sent.is_empty()
+    {
+        return lines;
+    }
+    lines.push(format!("Follow-ups unlocked by #{}:", report.closed_item_id));
+    for h in &report.newly_unblocked {
+        let gpu = if h.gpu_affinity { " [GPU]" } else { "" };
+        let re = h
+            .reassigned_from_donor
+            .as_deref()
+            .map(|d| format!(" (reassigned from donor {d} -> {})", h.recommended_peer.as_deref().unwrap_or("-")))
+            .unwrap_or_default();
+        lines.push(format!(
+            "  [UNBLOCKED] #{} [{}|{}|owner={}]{}{}: {} — {}",
+            h.id,
+            h.status,
+            h.priority,
+            h.owner_peer.as_deref().unwrap_or("-"),
+            gpu,
+            re,
+            h.title,
+            h.reason
+        ));
+    }
+    if let Some(ref p) = report.parent_ready {
+        lines.push(format!(
+            "  [PARENT READY] #{} [{}|owner={}]: {} — {}",
+            p.id,
+            p.status,
+            p.owner_peer.as_deref().unwrap_or("-"),
+            p.title,
+            p.reason
+        ));
+    }
+    for h in &report.partially_unblocked {
+        lines.push(format!(
+            "  [PARTIAL] #{} [{}|owner={}]: {} — {}",
+            h.id,
+            h.status,
+            h.owner_peer.as_deref().unwrap_or("-"),
+            h.title,
+            h.reason
+        ));
+    }
+    for h in &report.prose_hints {
+        lines.push(format!(
+            "  [PROSE HINT] #{} [{}|owner={}]: {} — {}",
+            h.id,
+            h.status,
+            h.owner_peer.as_deref().unwrap_or("-"),
+            h.title,
+            h.reason
+        ));
+    }
+    for m in &report.mails_sent {
+        lines.push(format!(
+            "  [AUTO-MAIL #{}] -> {} ({}): {}",
+            m.mail_id,
+            m.to_peer,
+            if m.via_deepseek { "DeepSeek" } else { "SQL" },
+            m.subject
+        ));
+    }
+    lines
 }
 
 #[cfg(test)]
@@ -1430,5 +4706,1725 @@ mod tests {
         assert!(!is_cpu_only_resource_lock("gpu0"));
         assert!(!is_cpu_only_resource_lock("sparks"));
         assert!(!is_cpu_only_resource_lock("maxq"));
+    }
+
+    #[test]
+    fn pacing_poke_aligned_with_5pct_reserve_and_urgent_expiring_quota() {
+        let tmp = tempfile::tempdir().unwrap();
+        let toml = r#"[project]
+name = "test"
+state_dir = "peerswarm.state"
+master = "agy"
+
+[peers.agy]
+cli = "agy"
+vendor = "google"
+model = "gemini-4-neon-high"
+
+[peers.claude]
+cli = "claude"
+vendor = "anthropic"
+model = "opus"
+
+[peers.codex]
+cli = "codex"
+vendor = "openai"
+model = "gpt-6.2-sol"
+"#;
+        std::fs::write(tmp.path().join("peerswarm.toml"), toml).unwrap();
+        let ws = Workspace::load_from_root(tmp.path().to_path_buf()).unwrap();
+        std::fs::create_dir_all(&ws.work_dir).unwrap();
+        let conn = crate::db::open_workspace_db(&ws).unwrap();
+
+        let now = Utc::now();
+        let soon_reset = (now + chrono::Duration::hours(5)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let long_reset = (now + chrono::Duration::hours(100)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let now_s = now.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+
+        // Codex: 18% left, resets in 5h (previously falsely throttled at <= 20%!) -> FULL + URGENT SURPLUS!
+        conn.execute(
+            "UPDATE accounts SET weekly_remaining_pct = 18.0, five_hour_remaining_pct = 90.0, weekly_resets_at = ?1, last_checked_at = ?2 WHERE peer_id = 'codex' AND account_id = 'default'",
+            params![soon_reset, now_s],
+        ).unwrap();
+        // Claude: 4% left, resets in 100h -> CONSERVE + DONOR!
+        conn.execute(
+            "UPDATE accounts SET weekly_remaining_pct = 4.0, five_hour_remaining_pct = 80.0, weekly_resets_at = ?1, last_checked_at = ?2 WHERE peer_id = 'claude' AND account_id = 'default'",
+            params![long_reset, now_s],
+        ).unwrap();
+        // Agy: 60% left, resets in 100h (ideal 61.5%) -> balanced, neither surplus nor donor.
+        conn.execute(
+            "UPDATE accounts SET weekly_remaining_pct = 60.0, five_hour_remaining_pct = 90.0, weekly_resets_at = ?1, last_checked_at = ?2 WHERE peer_id = 'agy' AND account_id = 'default'",
+            params![long_reset, now_s],
+        ).unwrap();
+        // Mark all peers healthy/idle and add one open candidate item so poke plan builds cleanly.
+        for peer in ["agy", "claude", "codex"] {
+            conn.execute(
+                "UPDATE peers SET status = 'idle', desired_state = 'running', schedule_state = 'active', last_seen_at = ?2 WHERE id = ?1",
+                params![peer, now_s],
+            ).unwrap();
+        }
+        conn.execute(
+            "INSERT INTO items (title, kind, status, priority, tier, owner_peer, created_at, updated_at) VALUES ('Urgent kernel task', 'perf', 'open', 'p1', 'standard', 'claude', ?1, ?1)",
+            params![now_s],
+        ).unwrap();
+
+        let plan = build_scheduling_poke_plan_at(&ws, &conn, SchedulingPokeKind::PacingSurplus, now, None).unwrap();
+        assert!(
+            plan.surplus_peers.contains(&"codex".to_string()),
+            "codex at 18% / 5h left must be SURPLUS: {:?}",
+            plan.peers
+        );
+        assert!(
+            !plan.donor_peers.contains(&"codex".to_string()),
+            "codex must NOT be DONOR while SURPLUS"
+        );
+        assert!(
+            plan.donor_peers.contains(&"claude".to_string()),
+            "claude at 4% hard floor must be DONOR: {:?}",
+            plan.peers
+        );
+        assert!(
+            !plan.surplus_peers.contains(&"claude".to_string()),
+            "DONOR peer can never also be SURPLUS"
+        );
+        assert_eq!(plan.selector_peer.as_deref(), Some("codex"));
+        assert!(
+            plan.body.contains("URGENT <12h reset"),
+            "poke digest should flag expiring <12h quota: {}",
+            plan.body
+        );
+    }
+
+    #[test]
+    fn burst_mode_dispatches_high_concurrency_directive_with_optional_goal_and_override() {
+        let tmp = tempfile::tempdir().unwrap();
+        let toml = r#"[project]
+name = "test"
+state_dir = "peerswarm.state"
+master = "agy"
+
+[peers.agy]
+cli = "agy"
+vendor = "google"
+model = "gemini-4-neon-high"
+
+[peers.claude]
+cli = "claude"
+vendor = "anthropic"
+model = "opus"
+"#;
+        std::fs::write(tmp.path().join("peerswarm.toml"), toml).unwrap();
+        let ws = Workspace::load_from_root(tmp.path().to_path_buf()).unwrap();
+        std::fs::create_dir_all(&ws.work_dir).unwrap();
+        let conn = crate::db::open_workspace_db(&ws).unwrap();
+
+        let now = Utc::now();
+        let now_s = now.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let reset = (now + chrono::Duration::hours(24)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        conn.execute(
+            "UPDATE accounts SET weekly_remaining_pct = 4.0, five_hour_remaining_pct = 80.0, weekly_resets_at = ?1, last_checked_at = ?2 WHERE peer_id = 'claude' AND account_id = 'default'",
+            params![reset, now_s],
+        ).unwrap();
+        conn.execute(
+            "UPDATE peers SET status = 'idle', desired_state = 'running', schedule_state = 'active', last_seen_at = ?1 WHERE id = 'claude'",
+            params![now_s],
+        ).unwrap();
+        conn.execute(
+            "UPDATE peers SET status = 'dead', desired_state = 'stopped', schedule_state = 'active', last_seen_at = ?1 WHERE id = 'agy'",
+            params![now_s],
+        ).unwrap();
+
+        // Refuses dead/stopped peer cleanly without mutating throttle_override.
+        assert!(dispatch_burst_poke(&ws, &conn, "agy", Some("test"), true).is_err());
+        assert!(!usage::is_throttle_override_enabled(&conn, "agy"));
+
+        // Without goal: builds default burst directive raising WIP ceiling (+4 => 10).
+        let no_goal = build_burst_poke_plan_at(&ws, &conn, "claude", None, now).unwrap();
+        assert_eq!(no_goal.kind, SchedulingPokeKind::Burst);
+        assert_eq!(no_goal.selector_peer.as_deref(), Some("claude"));
+        assert!(no_goal.body.contains("wip=10"));
+        assert!(!no_goal.body.contains("Operator Burst Goal"));
+
+        // With goal + ignore_throttle: enables override and sends high-priority assign mail.
+        let out = dispatch_burst_poke(
+            &ws,
+            &conn,
+            "claude",
+            Some("Burn remaining quota on #69 Hy4-flash audit and P1 bug queue"),
+            true,
+        )
+        .unwrap();
+        assert_eq!(out.peer_id, "claude");
+        assert!(out.mail_id > 0);
+        assert!(out.throttle_override);
+        assert!(usage::is_throttle_override_enabled(&conn, "claude"));
+
+        let (kind, priority, subject, body): (String, String, String, String) = conn
+            .query_row(
+                "SELECT kind, priority, subject, body FROM messages WHERE id = ?1",
+                params![out.mail_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .unwrap();
+        assert_eq!(kind, "assign");
+        assert_eq!(priority, "high");
+        assert!(subject.contains("Burst mode for claude"));
+        assert!(body.contains("Operator Burst Goal (HIGHEST PRIORITY)"));
+        assert!(body.contains("#69 Hy4-flash audit"));
+        assert!(body.contains("throttle_override=ON"));
+    }
+
+    #[test]
+    fn parked_wip_does_not_hide_surplus_and_pokes_surface_stalled_and_overflow_milestones() {
+        let tmp = tempfile::tempdir().unwrap();
+        let toml = r#"[project]
+name = "test"
+state_dir = "peerswarm.state"
+master = "agy"
+
+[budget]
+max_concurrent_wip_per_peer = 6
+
+[peers.agy]
+cli = "agy"
+vendor = "google"
+model = "gemini-4-neon-high"
+
+[peers.codex]
+cli = "codex"
+vendor = "openai"
+model = "gpt-6.2-sol"
+"#;
+        std::fs::write(tmp.path().join("peerswarm.toml"), toml).unwrap();
+        let ws = Workspace::load_from_root(tmp.path().to_path_buf()).unwrap();
+        std::fs::create_dir_all(&ws.work_dir).unwrap();
+        let conn = crate::db::open_workspace_db(&ws).unwrap();
+
+        let now = Utc::now();
+        let now_s = now.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let stale_s = (now - chrono::Duration::minutes(90))
+            .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let reset_codex = (now + chrono::Duration::hours(160))
+            .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let reset_agy = (now + chrono::Duration::hours(120))
+            .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+
+        // Codex: 98% left, 0 subs, 0 jobs -> massive surplus, even though it owns 8 parked WIP items!
+        conn.execute(
+            "UPDATE accounts SET weekly_remaining_pct = 98.0, five_hour_remaining_pct = 100.0, weekly_resets_at = ?1, last_checked_at = ?2 WHERE peer_id = 'codex' AND account_id = 'default'",
+            params![reset_codex, now_s],
+        ).unwrap();
+        // Agy (master): 4% left -> DONOR!
+        conn.execute(
+            "UPDATE accounts SET weekly_remaining_pct = 4.0, five_hour_remaining_pct = 80.0, weekly_resets_at = ?1, last_checked_at = ?2 WHERE peer_id = 'agy' AND account_id = 'default'",
+            params![reset_agy, now_s],
+        ).unwrap();
+        for peer in ["agy", "codex"] {
+            conn.execute(
+                "UPDATE peers SET status = 'idle', desired_state = 'running', schedule_state = 'active', last_seen_at = ?2 WHERE id = ?1",
+                params![peer, now_s],
+            ).unwrap();
+        }
+
+        // Create two open milestones: `v8` (active) and `backlog` (non-active open) + one closed `v7`.
+        conn.execute(
+            "INSERT INTO milestones (title, status, is_active, created_at, updated_at) VALUES ('v8', 'open', 1, ?1, ?1), ('backlog', 'open', 0, ?1, ?1), ('v7', 'closed', 0, ?1, ?1)",
+            params![now_s],
+        ).unwrap();
+        let ms_v8: i64 = conn.query_row("SELECT id FROM milestones WHERE title='v8'", [], |r| r.get(0)).unwrap();
+        let ms_backlog: i64 = conn.query_row("SELECT id FROM milestones WHERE title='backlog'", [], |r| r.get(0)).unwrap();
+        let ms_v7: i64 = conn.query_row("SELECT id FROM milestones WHERE title='v7'", [], |r| r.get(0)).unwrap();
+
+        // Give codex 7 parked `in_progress` items (including 1 GPU stalled 90m + 1 with a running job) + 2 `review` items => active_wip = 9 > 6!
+        conn.execute(
+            "INSERT INTO items (title, kind, status, priority, tier, milestone_id, owner_peer, labels, created_at, updated_at) VALUES ('ERNIE E3 GPU stalled', 'feature', 'in_progress', 'p1', 'standard', ?1, 'codex', 'gpu', ?2, ?2)",
+            params![ms_v8, stale_s],
+        ).unwrap();
+        let stalled_gpu_id = conn.last_insert_rowid();
+
+        conn.execute(
+            "INSERT INTO items (title, kind, status, priority, tier, milestone_id, owner_peer, labels, created_at, updated_at) VALUES ('Active running job lane', 'task', 'in_progress', 'p1', 'standard', ?1, 'codex', '', ?2, ?2)",
+            params![ms_v8, stale_s],
+        ).unwrap();
+        let active_job_item_id = conn.last_insert_rowid();
+        conn.execute(
+            "INSERT INTO jobs (name, unit_name, host, peer_id, item_id, workdir, locks_json, command, log_path, exit_file, status, started_at) VALUES ('codex-live', 'unit-live-1', 'local', 'codex', ?1, '/tmp', '[]', 'echo hi', '/tmp/j.log', '/tmp/j.exit', 'running', ?2)",
+            params![active_job_item_id, now_s],
+        ).unwrap();
+
+        for i in 0..5 {
+            conn.execute(
+                "INSERT INTO items (title, kind, status, priority, tier, milestone_id, owner_peer, labels, created_at, updated_at) VALUES (?1, 'task', 'in_progress', 'p2', 'standard', ?2, 'codex', '', ?3, ?3)",
+                params![format!("Parked lane {i}"), ms_backlog, stale_s],
+            ).unwrap();
+        }
+        for i in 0..2 {
+            conn.execute(
+                "INSERT INTO items (title, kind, status, priority, tier, milestone_id, owner_peer, labels, created_at, updated_at) VALUES (?1, 'bug', 'review', 'p2', 'standard', ?2, 'codex', '', ?3, ?3)",
+                params![format!("In review {i}"), ms_v8, stale_s],
+            ).unwrap();
+        }
+
+        // Open candidates: 1 in active `v8`, 1 in `backlog` (overflow!), 1 in closed `v7` (must be excluded).
+        conn.execute(
+            "INSERT INTO items (title, kind, status, priority, tier, milestone_id, owner_peer, labels, created_at, updated_at) VALUES ('Active v8 bug', 'bug', 'open', 'p2', 'standard', ?1, 'codex', '', ?2, ?2)",
+            params![ms_v8, now_s],
+        ).unwrap();
+        let open_v8_id = conn.last_insert_rowid();
+        conn.execute(
+            "INSERT INTO items (title, kind, status, priority, tier, milestone_id, owner_peer, labels, created_at, updated_at) VALUES ('Backlog P1 feature', 'feature', 'open', 'p1', 'standard', ?1, NULL, '', ?2, ?2)",
+            params![ms_backlog, now_s],
+        ).unwrap();
+        let open_backlog_id = conn.last_insert_rowid();
+        conn.execute(
+            "INSERT INTO items (title, kind, status, priority, tier, milestone_id, owner_peer, labels, created_at, updated_at) VALUES ('Closed v7 leftover', 'task', 'open', 'p0', 'standard', ?1, NULL, '', ?2, ?2)",
+            params![ms_v7, now_s],
+        ).unwrap();
+        let open_v7_id = conn.last_insert_rowid();
+
+        let gpu_plan = build_scheduling_poke_plan_at(
+            &ws,
+            &conn,
+            SchedulingPokeKind::GpuIdle,
+            now,
+            Some(45),
+        )
+        .unwrap();
+
+        // 1. Codex MUST still be SURPLUS & selector (not disqualified by wip=9/6 when live_exec=1 < 6!).
+        assert!(
+            gpu_plan.surplus_peers.contains(&"codex".to_string()),
+            "codex with 9 parked WIP and live_exec=1 must remain SURPLUS: {:?}",
+            gpu_plan.peers
+        );
+        assert_eq!(
+            gpu_plan.selector_peer.as_deref(),
+            Some("codex"),
+            "GPU poke must route to surplus codex, not donor master agy"
+        );
+        // 2. Stalled GPU in_progress item surfaces #1; item with running job is NOT marked stalled!
+        assert!(
+            !gpu_plan.stalled_in_progress.is_empty(),
+            "stalled in_progress items must be surfaced"
+        );
+        assert_eq!(
+            gpu_plan.stalled_in_progress[0].id, stalled_gpu_id,
+            "stalled GPU in_progress item must rank #1 on GpuIdle poke"
+        );
+        assert!(
+            !gpu_plan
+                .stalled_in_progress
+                .iter()
+                .any(|s| s.id == active_job_item_id),
+            "in_progress item with an active running job must NOT appear as stalled"
+        );
+        assert!(gpu_plan.body.contains("### Stalled In-Progress Lanes"));
+        assert!(gpu_plan.body.contains("GPU-idle action required"));
+
+        // 3. Candidates include BOTH active `v8` (first!) AND clearly marked `backlog` overflow, excluding closed `v7`.
+        let cand_ids: Vec<i64> = gpu_plan.candidates.iter().map(|c| c.id).collect();
+        assert_eq!(
+            cand_ids,
+            vec![open_v8_id, open_backlog_id],
+            "active v8 candidate must rank before backlog overflow, and closed v7 must be excluded"
+        );
+        assert!(!cand_ids.contains(&open_v7_id));
+        assert!(gpu_plan.body.contains("ms:v8 (active)"));
+        assert!(gpu_plan.body.contains("ms:backlog (other)"));
+    }
+
+    #[test]
+    fn item_completion_followups_skip_donor_reassign_by_pacing_handle_cancelled_and_prose() {
+        let tmp = tempfile::tempdir().unwrap();
+        let toml = r#"[project]
+name = "test"
+state_dir = "peerswarm.state"
+master = "agy"
+
+[peers.agy]
+cli = "agy"
+vendor = "google"
+model = "gemini-4-neon-high"
+
+[peers.claude]
+cli = "claude"
+vendor = "anthropic"
+model = "opus"
+
+[peers.codex]
+cli = "codex"
+vendor = "openai"
+model = "gpt-6.2-sol"
+"#;
+        std::fs::write(tmp.path().join("peerswarm.toml"), toml).unwrap();
+        let ws = Workspace::load_from_root(tmp.path().to_path_buf()).unwrap();
+        std::fs::create_dir_all(&ws.work_dir).unwrap();
+        let conn = crate::db::open_workspace_db(&ws).unwrap();
+
+        let now = Utc::now();
+        let now_s = now.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let reset = (now + chrono::Duration::hours(120))
+            .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        // Codex: 96% left -> SURPLUS (and NOT master!)
+        conn.execute(
+            "UPDATE accounts SET weekly_remaining_pct = 96.0, five_hour_remaining_pct = 100.0, weekly_resets_at = ?1, last_checked_at = ?2 WHERE peer_id = 'codex' AND account_id = 'default'",
+            params![reset, now_s],
+        ).unwrap();
+        // Claude: 3% left -> DONOR!
+        conn.execute(
+            "UPDATE accounts SET weekly_remaining_pct = 3.0, five_hour_remaining_pct = 80.0, weekly_resets_at = ?1, last_checked_at = ?2 WHERE peer_id = 'claude' AND account_id = 'default'",
+            params![reset, now_s],
+        ).unwrap();
+        // Agy (master): 70% left -> balanced/lower surplus than codex
+        conn.execute(
+            "UPDATE accounts SET weekly_remaining_pct = 70.0, five_hour_remaining_pct = 90.0, weekly_resets_at = ?1, last_checked_at = ?2 WHERE peer_id = 'agy' AND account_id = 'default'",
+            params![reset, now_s],
+        ).unwrap();
+        for peer in ["agy", "claude", "codex"] {
+            conn.execute(
+                "UPDATE peers SET status = 'idle', desired_state = 'running', schedule_state = 'active', last_seen_at = ?2 WHERE id = ?1",
+                params![peer, now_s],
+            ).unwrap();
+        }
+
+        // Parent umbrella + two blockers (one cancelled, one just done!)
+        conn.execute(
+            "INSERT INTO items (title, kind, status, priority, tier, owner_peer, created_at, updated_at) VALUES ('Umbrella', 'feature', 'blocked', 'p1', 'standard', 'agy', ?1, ?1)",
+            params![now_s],
+        ).unwrap();
+        let parent_id = conn.last_insert_rowid();
+        conn.execute(
+            "INSERT INTO items (title, kind, status, priority, tier, parent_id, owner_peer, created_at, updated_at) VALUES ('Cancelled dep', 'task', 'cancelled', 'p2', 'standard', ?1, 'agy', ?2, ?2)",
+            params![parent_id, now_s],
+        ).unwrap();
+        let cancelled_id = conn.last_insert_rowid();
+        conn.execute(
+            "INSERT INTO items (title, kind, status, priority, tier, parent_id, owner_peer, created_at, updated_at) VALUES ('Blocker just merged', 'feature', 'done', 'p1', 'standard', ?1, 'agy', ?2, ?2)",
+            params![parent_id, now_s],
+        ).unwrap();
+        let closed_id = conn.last_insert_rowid();
+
+        // 1. Unpinned dependent owned by DONOR claude (blocked by both `closed_id` and `cancelled_id`):
+        //    must be unblocked (cancelled doesn't block!), donor-skipped, auto-reassigned to SURPLUS codex (NOT master agy!), and emailed to codex!
+        conn.execute(
+            "INSERT INTO items (title, kind, status, priority, tier, owner_peer, labels, created_at, updated_at) VALUES ('Follow-up GPU kernel', 'perf', 'open', 'p1', 'standard', 'claude', 'gpu', ?1, ?1)",
+            params![now_s],
+        ).unwrap();
+        let unpinned_dep = conn.last_insert_rowid();
+        conn.execute("INSERT INTO item_deps (blocker_id, blocked_id) VALUES (?1, ?2), (?3, ?2)", params![closed_id, unpinned_dep, cancelled_id]).unwrap();
+
+        // 2. Pinned dependent owned by DONOR claude (`pin:claude`): must NOT be reassigned and must NOT email donor claude!
+        conn.execute(
+            "INSERT INTO items (title, kind, status, priority, tier, owner_peer, labels, created_at, updated_at) VALUES ('Fable UX tweak', 'feature', 'open', 'p2', 'premium', 'claude', 'pin:claude', ?1, ?1)",
+            params![now_s],
+        ).unwrap();
+        let pinned_dep = conn.last_insert_rowid();
+        conn.execute("INSERT INTO item_deps (blocker_id, blocked_id) VALUES (?1, ?2)", params![closed_id, pinned_dep]).unwrap();
+
+        // 3. Prose-linked item mentioning `#{closed_id}` with wait cue (no SQL dep)
+        conn.execute(
+            "INSERT INTO items (title, kind, status, priority, tier, owner_peer, created_at, updated_at) VALUES ('Informal wait item', 'bug', 'open', 'p2', 'standard', 'codex', ?1, ?1)",
+            params![now_s],
+        ).unwrap();
+        let prose_id = conn.last_insert_rowid();
+        crate::pm::add_comment(&conn, prose_id, "codex", &format!("Waiting on #{closed_id} to land before starting.")).unwrap();
+
+        let rep = handle_item_completion_followups(&ws, &conn, closed_id, "agy", false).unwrap();
+        assert_eq!(rep.newly_unblocked.len(), 2);
+        let u = rep.newly_unblocked.iter().find(|h| h.id == unpinned_dep).unwrap();
+        assert_eq!(u.recommended_peer.as_deref(), Some("codex"), "must reassign donor item to surplus codex, not master agy");
+        assert_eq!(u.reassigned_from_donor.as_deref(), Some("claude"));
+        assert_eq!(crate::pm::get_item(&conn, unpinned_dep).unwrap().owner_peer.as_deref(), Some("codex"));
+
+        let p = rep.newly_unblocked.iter().find(|h| h.id == pinned_dep).unwrap();
+        assert_eq!(p.recommended_peer, None, "pinned donor item must stay skipped");
+        assert_eq!(crate::pm::get_item(&conn, pinned_dep).unwrap().owner_peer.as_deref(), Some("claude"));
+
+        assert_eq!(rep.parent_ready.as_ref().map(|x| x.id), Some(parent_id), "parent with all children done/cancelled must surface");
+        assert_eq!(rep.prose_hints.len(), 1);
+        assert_eq!(rep.prose_hints[0].id, prose_id);
+
+        // Exactly 1 auto-mail sent — to `codex` ONLY (never donor `claude`, never actor `agy`)!
+        assert_eq!(rep.mails_sent.len(), 1);
+        assert_eq!(rep.mails_sent[0].to_peer, "codex");
+        assert_eq!(rep.mails_sent[0].item_ids, vec![unpinned_dep]);
+        assert!(mail::inbox(&conn, "claude", true, 10).unwrap().is_empty());
+        assert!(mail::inbox(&conn, "agy", true, 10).unwrap().is_empty());
+    }
+
+    #[test]
+    fn detached_shell_jobs_do_not_disqualify_under_burning_peer_from_surplus() {
+        let tmp = tempfile::tempdir().unwrap();
+        let toml = r#"[project]
+name = "test"
+state_dir = "peerswarm.state"
+master = "agy"
+
+[budget]
+max_concurrent_wip_per_peer = 6
+pacing_poke_min_surplus_pct = 5.0
+
+[peers.agy]
+cli = "agy"
+vendor = "google"
+model = "gemini-4-neon-high"
+
+[peers.codex]
+cli = "codex"
+vendor = "openai"
+model = "gpt-6.2-sol"
+plan_usd = 500
+"#;
+        std::fs::write(tmp.path().join("peerswarm.toml"), toml).unwrap();
+        let ws = crate::config::Workspace::load_from_root(tmp.path().to_path_buf()).unwrap();
+        std::fs::create_dir_all(&ws.work_dir).unwrap();
+        let conn = crate::db::open_workspace_db(&ws).unwrap();
+
+        let now = Utc::now();
+        let now_s = now.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let reset_far = (now + chrono::Duration::hours(160)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+
+        // Codex is under-burning at 98% weekly with 0 subagents, but has 10 running detached shell jobs (> max_wip=6).
+        conn.execute(
+            "UPDATE accounts SET weekly_remaining_pct = 98.0, weekly_resets_at = ?1, last_checked_at = ?2 WHERE peer_id = 'codex'",
+            params![reset_far, now_s],
+        ).unwrap();
+        // Agy is low/donor at 4% weekly.
+        conn.execute(
+            "UPDATE accounts SET weekly_remaining_pct = 4.0, weekly_resets_at = ?1, last_checked_at = ?2 WHERE peer_id = 'agy'",
+            params![reset_far, now_s],
+        ).unwrap();
+        for i in 0..10 {
+            conn.execute(
+                "INSERT INTO jobs (name, unit_name, host, peer_id, workdir, locks_json, command, log_path, exit_file, status, started_at)
+                 VALUES (?1, ?2, 'maxq', 'codex', '/tmp', '[]', 'sleep 999', '/tmp/j.log', 'maxq:/tmp/j.exit', 'running', ?3)",
+                params![format!("detached-{i}"), format!("unit-detached-{i}.service"), now_s],
+            ).unwrap();
+        }
+        conn.execute(
+            "INSERT INTO items (title, kind, status, priority, tier, created_at, updated_at) VALUES ('Open feature', 'feature', 'open', 'p1', 'standard', ?1, ?1)",
+            params![now_s],
+        ).unwrap();
+
+        let plan = build_scheduling_poke_plan_at(&ws, &conn, SchedulingPokeKind::PacingSurplus, now, None).unwrap();
+        let cx = plan.peers.iter().find(|p| p.peer_id == "codex").unwrap();
+        assert_eq!(cx.running_jobs, 10);
+        assert_eq!(cx.running_subagents, 0);
+        assert_eq!(cx.live_exec, 0, "detached shell jobs consume 0 LLM tokens and must not inflate live_exec");
+        assert_eq!(cx.role, "surplus", "under-burning codex with 0 subagents must remain SURPLUS despite 10 shell jobs: {:?}", cx);
+        assert_eq!(plan.selector_peer.as_deref(), Some("codex"));
+
+        // Once codex actually has 6 running LLM subagents (== max_wip), it IS capped out of surplus.
+        for i in 0..6 {
+            conn.execute(
+                "INSERT INTO subagents (id, peer_id, parent_session_id, name, role, model, brief, status, started_at, last_seen_at)
+                 VALUES (?1, 'codex', 'main', ?2, 'worker', 'gpt-6.2-sol', 'work', 'running', ?3, ?3)",
+                params![format!("codex:sub-{i}"), format!("sub-{i}"), now_s],
+            ).unwrap();
+        }
+        let plan_busy = build_scheduling_poke_plan_at(&ws, &conn, SchedulingPokeKind::PacingSurplus, now, None).unwrap();
+        let cx_busy = plan_busy.peers.iter().find(|p| p.peer_id == "codex").unwrap();
+        assert_eq!(cx_busy.live_exec, 6);
+        assert_eq!(cx_busy.role, "balanced", "codex with 6/6 live subagents must leave SURPLUS");
+    }
+
+    #[test]
+    fn gpu_payload_labels_and_live_hw_fit_distinguish_rtx_2rtx_sparks_offgrid_and_cpu() {
+        assert_eq!(item_gpu_payload("perf", "cpu-only"), GpuPayload::None);
+        assert_eq!(item_gpu_payload("feature", ""), GpuPayload::None);
+        assert_eq!(item_gpu_payload("feature", "rtx"), GpuPayload::Rtx);
+        assert_eq!(item_gpu_payload("perf", ""), GpuPayload::Rtx);
+        assert_eq!(item_gpu_payload("feature", "2rtx,v8"), GpuPayload::TwoRtx);
+        assert_eq!(item_gpu_payload("perf", "tp2"), GpuPayload::TwoRtx);
+        assert_eq!(item_gpu_payload("feature", "sparks"), GpuPayload::Sparks);
+        assert_eq!(item_gpu_payload("perf", "sparks-only"), GpuPayload::Sparks);
+        assert_eq!(item_gpu_payload("task", "gb10"), GpuPayload::Sparks);
+
+        let tmp = tempfile::tempdir().unwrap();
+        let toml = r#"[project]
+name = "test"
+state_dir = "peerswarm.state"
+master = "agy"
+
+[peers.agy]
+cli = "agy"
+vendor = "google"
+model = "gemini-4-neon-high"
+
+[resources]
+order = ["sparks", "gpu0", "gpu1", "kakapo", "cassowary"]
+
+[resources.definitions.sparks]
+capacity = 1
+description = "Serving Spark pool"
+
+[resources.definitions.gpu0]
+capacity = 1
+description = "raptor RTX GPU 0"
+
+[resources.definitions.gpu1]
+capacity = 1
+description = "raptor RTX GPU 1"
+
+[resources.definitions.kakapo]
+capacity = 1
+description = "LAN-only GB10 build seed"
+
+[resources.definitions.cassowary]
+capacity = 2
+description = "LAN-only GB10 build seed"
+
+[resources.pools.lan_seeds]
+members = ["kakapo", "cassowary"]
+"#;
+        std::fs::write(tmp.path().join("peerswarm.toml"), toml).unwrap();
+        let ws = crate::config::Workspace::load_from_root(tmp.path().to_path_buf()).unwrap();
+        std::fs::create_dir_all(&ws.work_dir).unwrap();
+        let conn = crate::db::open_workspace_db(&ws).unwrap();
+        let now_s = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+
+        // Hold gpu0, gpu1, sparks, and kakapo — leave only off-grid cassowary free!
+        conn.execute(
+            "INSERT INTO resource_tickets (seq, owner, pid, pid_start_ticks, resources_json, state, created_at)
+             VALUES (1, 'agy', 1, 1, '[\"gpu0\",\"gpu1\",\"sparks\",\"kakapo\"]', 'held', ?1)",
+            params![now_s],
+        ).unwrap();
+        for res in ["gpu0", "gpu1", "sparks", "kakapo"] {
+            conn.execute(
+                "INSERT INTO resource_allocations (ticket_seq, resource, slot_index) VALUES (1, ?1, 0)",
+                params![res],
+            ).unwrap();
+        }
+        let hw1 = live_hardware_availability(&ws, &conn);
+        assert_eq!((hw1.rtx_free, hw1.rtx_total), (0, 2));
+        assert!(!hw1.fits_now(GpuPayload::Rtx));
+        assert!(!hw1.fits_now(GpuPayload::TwoRtx));
+        assert!(hw1.fits_now(GpuPayload::Sparks), "off-grid cassowary free must allow sparks-only work: {:?}", hw1);
+        assert_eq!(hw1.sparks_free_locks, vec!["cassowary".to_string()]);
+        assert!(hw1.fits_now(GpuPayload::None));
+
+        // Free gpu0 -> 1x RTX fits, 2x RTX still does not.
+        conn.execute("DELETE FROM resource_allocations WHERE resource = 'gpu0'", []).unwrap();
+        let hw2 = live_hardware_availability(&ws, &conn);
+        assert_eq!(hw2.rtx_free, 1);
+        assert!(hw2.fits_now(GpuPayload::Rtx));
+        assert!(!hw2.fits_now(GpuPayload::TwoRtx));
+
+        // Free gpu1 -> 2x RTX fits, until a queued waiter appears on gpu1.
+        conn.execute("DELETE FROM resource_allocations WHERE resource = 'gpu1'", []).unwrap();
+        let hw3 = live_hardware_availability(&ws, &conn);
+        assert_eq!(hw3.rtx_free, 2);
+        assert!(hw3.fits_now(GpuPayload::TwoRtx));
+        conn.execute(
+            "INSERT INTO resource_tickets (seq, owner, pid, pid_start_ticks, resources_json, state, created_at)
+             VALUES (2, 'claude', 2, 2, '[\"gpu1\"]', 'queued', ?1)",
+            params![now_s],
+        ).unwrap();
+        let hw4 = live_hardware_availability(&ws, &conn);
+        assert_eq!((hw4.rtx_free, hw4.rtx_queued), (1, 1));
+        assert!(hw4.fits_now(GpuPayload::Rtx));
+        assert!(!hw4.fits_now(GpuPayload::TwoRtx));
+    }
+
+    #[test]
+    fn soft_pacing_hint_fires_only_for_surplus_peers_and_ranks_by_free_hw() {
+        let tmp = tempfile::tempdir().unwrap();
+        let toml = r#"[project]
+name = "test"
+state_dir = "peerswarm.state"
+master = "agy"
+
+[budget]
+max_concurrent_wip_per_peer = 6
+pacing_poke_min_surplus_pct = 5.0
+
+[peers.agy]
+cli = "agy"
+vendor = "google"
+model = "gemini-4-neon-high"
+
+[peers.codex]
+cli = "codex"
+vendor = "openai"
+model = "gpt-6.2-sol"
+plan_usd = 500
+
+[resources]
+order = ["sparks", "gpu0", "gpu1", "cassowary"]
+
+[resources.definitions.sparks]
+capacity = 1
+description = "Serving Spark pool"
+
+[resources.definitions.gpu0]
+capacity = 1
+description = "raptor RTX GPU 0"
+
+[resources.definitions.gpu1]
+capacity = 1
+description = "raptor RTX GPU 1"
+
+[resources.definitions.cassowary]
+capacity = 2
+description = "LAN-only GB10 build seed"
+
+[resources.pools.lan_seeds]
+members = ["cassowary"]
+"#;
+        std::fs::write(tmp.path().join("peerswarm.toml"), toml).unwrap();
+        let ws = crate::config::Workspace::load_from_root(tmp.path().to_path_buf()).unwrap();
+        std::fs::create_dir_all(&ws.work_dir).unwrap();
+        let conn = crate::db::open_workspace_db(&ws).unwrap();
+
+        let now = Utc::now();
+        let now_s = now.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let reset_far = (now + chrono::Duration::hours(160)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+
+        conn.execute(
+            "UPDATE accounts SET weekly_remaining_pct = 98.0, weekly_resets_at = ?1, last_checked_at = ?2 WHERE peer_id = 'codex'",
+            params![reset_far, now_s],
+        ).unwrap();
+        conn.execute(
+            "UPDATE accounts SET weekly_remaining_pct = 4.0, weekly_resets_at = ?1, last_checked_at = ?2 WHERE peer_id = 'agy'",
+            params![reset_far, now_s],
+        ).unwrap();
+
+        // Occupy both RTX GPUs; leave cassowary (off-grid Spark) free.
+        conn.execute(
+            "INSERT INTO resource_tickets (seq, owner, pid, pid_start_ticks, resources_json, state, created_at)
+             VALUES (1, 'agy', 1, 1, '[\"gpu0\",\"gpu1\",\"sparks\"]', 'held', ?1)",
+            params![now_s],
+        ).unwrap();
+        for res in ["gpu0", "gpu1", "sparks"] {
+            conn.execute(
+                "INSERT INTO resource_allocations (ticket_seq, resource, slot_index) VALUES (1, ?1, 0)",
+                params![res],
+            ).unwrap();
+        }
+
+        // Open candidates: P0 2rtx (busy), P1 sparks-only (fits!), P1 cpu-only (fits!), P0 pinned to agy (excluded).
+        conn.execute(
+            "INSERT INTO items (title, kind, status, priority, tier, labels, created_at, updated_at) VALUES ('Dual RTX sweep', 'perf', 'open', 'p0', 'standard', '2rtx', ?1, ?1)",
+            params![now_s],
+        ).unwrap();
+        let id_2rtx = conn.last_insert_rowid();
+        conn.execute(
+            "INSERT INTO items (title, kind, status, priority, tier, labels, created_at, updated_at) VALUES ('Spark off-grid kernel check', 'perf', 'open', 'p1', 'standard', 'sparks', ?1, ?1)",
+            params![now_s],
+        ).unwrap();
+        let id_sparks = conn.last_insert_rowid();
+        conn.execute(
+            "INSERT INTO items (title, kind, status, priority, tier, labels, created_at, updated_at) VALUES ('CPU parser cleanup', 'feature', 'open', 'p1', 'standard', 'cpu-only', ?1, ?1)",
+            params![now_s],
+        ).unwrap();
+        let id_cpu = conn.last_insert_rowid();
+        conn.execute(
+            "INSERT INTO items (title, kind, status, priority, tier, labels, created_at, updated_at) VALUES ('Agy exclusive', 'feature', 'open', 'p0', 'standard', 'pin:agy', ?1, ?1)",
+            params![now_s],
+        ).unwrap();
+        let id_agy_pin = conn.last_insert_rowid();
+
+        // Donor peer gets NO soft pacing hint.
+        assert!(build_soft_pacing_hint_at(&ws, &conn, "agy", now).unwrap().is_none());
+
+        // Surplus codex gets soft pacing hint with fitting items (sparks + cpu) ranked BEFORE busy 2rtx, excluding pin:agy.
+        let hint = build_soft_pacing_hint_at(&ws, &conn, "codex", now)
+            .unwrap()
+            .expect("surplus codex must receive soft pacing hint");
+        let ids: Vec<i64> = hint.candidates.iter().map(|c| c.id).collect();
+        assert!(!ids.contains(&id_agy_pin), "pin:agy must not be suggested to codex: {ids:?}");
+        assert_eq!(ids, vec![id_sparks, id_cpu, id_2rtx], "fitting sparks+cpu items must rank ahead of busy 2rtx: {:?}", hint.candidates);
+        let txt = format_soft_pacing_hint(&hint);
+        assert!(txt.contains("[pacing] codex is SURPLUS"), "txt:\n{txt}");
+        assert!(txt.contains("|SPARKS]"), "txt:\n{txt}");
+        assert!(txt.contains("|CPU]"), "txt:\n{txt}");
+        assert!(txt.contains("|2RTX:busy]"), "txt:\n{txt}");
+
+        // Once codex saturates 6/6 subagents, hint disappears cleanly.
+        for i in 0..6 {
+            conn.execute(
+                "INSERT INTO subagents (id, peer_id, parent_session_id, name, role, model, brief, status, started_at, last_seen_at)
+                 VALUES (?1, 'codex', 'main', ?2, 'worker', 'gpt-6.2-sol', 'work', 'running', ?3, ?3)",
+                params![format!("codex:s-{i}"), format!("s-{i}"), now_s],
+            ).unwrap();
+        }
+        assert!(build_soft_pacing_hint_at(&ws, &conn, "codex", now).unwrap().is_none());
+    }
+
+    #[test]
+    fn test_codex_subagent_completion_wakeup_debounce_batch_and_pacing() {
+        let dir = tempfile::tempdir().unwrap();
+        let toml = r#"[project]
+name = "subagent-wakeup"
+state_dir = "peerswarm.state"
+master = "agy"
+
+[peers.agy]
+cli = "agy"
+vendor = "google"
+model = "gemini-4-neon-high"
+plan_usd = 200
+
+[peers.claude]
+cli = "claude"
+vendor = "anthropic"
+model = "opus"
+plan_usd = 200
+
+[peers.codex]
+cli = "codex"
+vendor = "openai"
+model = "gpt-6.2-sol"
+plan_usd = 500
+"#;
+        std::fs::write(dir.path().join("peerswarm.toml"), toml).unwrap();
+        let ws = crate::config::Workspace::load_from_root(dir.path().to_path_buf()).unwrap();
+        std::fs::create_dir_all(&ws.work_dir).unwrap();
+        let conn = crate::db::open_workspace_db(&ws).unwrap();
+
+        let now = Utc::now();
+        let now_s = now.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let reset_far = (now + chrono::Duration::hours(150))
+            .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+
+        for peer in ["agy", "claude", "codex"] {
+            conn.execute(
+                "UPDATE peers SET desired_state = 'running', schedule_state = 'active', status = 'idle', breaker_state = 'closed' WHERE id = ?1",
+                params![peer],
+            )
+            .unwrap();
+        }
+        conn.execute(
+            "UPDATE accounts SET weekly_remaining_pct = 97.0, weekly_resets_at = ?1, last_checked_at = ?2 WHERE peer_id = 'codex'",
+            params![reset_far, now_s],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO items (title, kind, status, priority, tier, labels, created_at, updated_at)
+             VALUES ('CPU parser follow-up', 'feature', 'open', 'p1', 'standard', 'cpu-only', ?1, ?1)",
+            params![now_s],
+        )
+        .unwrap();
+        let open_id = conn.last_insert_rowid();
+
+        let make_health = |peer: &str, cli: &str, status: &str, waking: i64, last_nudge: Option<String>| tmux::PeerHealth {
+            id: peer.to_string(),
+            vendor: if cli == "codex" { "openai" } else { "anthropic" }.to_string(),
+            role: "coordinator".to_string(),
+            cli: cli.to_string(),
+            model: if cli == "codex" { "gpt-6.2-sol" } else { "opus" }.to_string(),
+            active_account_id: Some("default".to_string()),
+            desired_state: "running".to_string(),
+            schedule_state: "active".to_string(),
+            schedule_note: None,
+            restart_count: 0,
+            last_restart_at: None,
+            tmux_target: format!("test-{peer}"),
+            pane_alive: true,
+            pane_pid: Some(12345),
+            child_count: 0,
+            waiter_alive: false,
+            status: status.to_string(),
+            breaker_state: "closed".to_string(),
+            breaker_reason: None,
+            unacked_count: waking,
+            waking_unacked_count: waking,
+            oldest_unacked_age_secs: if waking > 0 { Some(30) } else { None },
+            last_heartbeat_at: Some(now_s.clone()),
+            last_nudge_at: last_nudge,
+            nudge_count: 1,
+            active_item_id: None,
+            diagnostic: None,
+            status_evidence: None,
+            status_evidence_hash: None,
+            status_dismissed: false,
+        };
+
+        // Historical completion before initial watermark seed must NOT trigger wakeup.
+        let t_old = (now - chrono::Duration::minutes(2)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        conn.execute(
+            "INSERT INTO subagents (id, peer_id, parent_session_id, name, role, model, brief, status, started_at, last_seen_at, ended_at)
+             VALUES ('codex:old', 'codex', 'main', 'old_worker', 'worker', 'gpt-6.2-sol', 'done', 'completed', ?1, ?1, ?1)",
+            params![t_old],
+        )
+        .unwrap();
+        let h_idle = make_health("codex", "codex", "idle", 0, Some(t_old.clone()));
+        assert!(
+            check_subagent_completion_wakeup_at(&ws, &conn, "codex", &h_idle, now)
+                .unwrap()
+                .is_none(),
+            "first check should seed watermark without waking on historical subagents"
+        );
+
+        // Two subagents complete 10s apart AFTER watermark.
+        let t1 = now + chrono::Duration::seconds(10);
+        let t2 = now + chrono::Duration::seconds(20);
+        let t1_s = t1.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let t2_s = t2.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        conn.execute(
+            "INSERT INTO subagents (id, peer_id, parent_session_id, name, role, model, brief, status, started_at, last_seen_at, ended_at)
+             VALUES ('codex:w1', 'codex', 'main', 'ergo_kernels237', 'worker', 'gpt-6.2-astra', 'done', 'completed', ?1, ?1, ?1)",
+            params![t1_s],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO subagents (id, peer_id, parent_session_id, name, role, model, brief, status, started_at, last_seen_at, ended_at)
+             VALUES ('codex:w2', 'codex', 'main', 'ernie_union224', 'worker', 'gpt-6.2-sol', 'err', 'failed', ?1, ?1, ?1)",
+            params![t2_s],
+        )
+        .unwrap();
+
+        // Within 25s debounce (t2 + 10s) -> waits cleanly.
+        assert!(
+            check_subagent_completion_wakeup_at(&ws, &conn, "codex", &h_idle, t2 + chrono::Duration::seconds(10))
+                .unwrap()
+                .is_none()
+        );
+
+        // Non-codex peer (claude) -> never uses Codex wakeup.
+        let h_claude = make_health("claude", "claude", "idle", 0, None);
+        assert!(
+            check_subagent_completion_wakeup_at(&ws, &conn, "claude", &h_claude, t2 + chrono::Duration::seconds(35))
+                .unwrap()
+                .is_none()
+        );
+
+        // Busy coordinator or pending waking mail -> defers cleanly.
+        let h_busy = make_health("codex", "codex", "busy", 0, Some(t_old.clone()));
+        assert!(
+            check_subagent_completion_wakeup_at(&ws, &conn, "codex", &h_busy, t2 + chrono::Duration::seconds(35))
+                .unwrap()
+                .is_none()
+        );
+        let h_mail = make_health("codex", "codex", "idle", 1, Some(t_old.clone()));
+        assert!(
+            check_subagent_completion_wakeup_at(&ws, &conn, "codex", &h_mail, t2 + chrono::Duration::seconds(35))
+                .unwrap()
+                .is_none()
+        );
+
+        // Idle with >=25s debounce elapsed -> batches both workers + attaches single-line [pacing: ...] suffix!
+        let cand = check_subagent_completion_wakeup_at(&ws, &conn, "codex", &h_idle, t2 + chrono::Duration::seconds(35))
+            .unwrap()
+            .expect("idle codex must wake after 25s debounce");
+        assert_eq!(cand.completed_names, vec!["ergo_kernels237", "ernie_union224 (failed)"]);
+        assert_eq!(cand.newest_ended_at, t2_s);
+        assert!(cand.has_pacing_hint);
+        assert!(!cand.nudge_text.contains('\n'), "tmux nudge must be single-line: {}", cand.nudge_text);
+        assert!(cand.nudge_text.contains("ergo_kernels237, ernie_union224 (failed)"));
+        assert!(cand.nudge_text.contains(&format!("#{open_id}(")), "nudge: {}", cand.nudge_text);
+
+        // When codex is already nudged AFTER newest_ended_at, watermark advances and skips wakeup.
+        let t_nudged = (t2 + chrono::Duration::seconds(5)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let h_already = make_health("codex", "codex", "idle", 0, Some(t_nudged));
+        assert!(
+            check_subagent_completion_wakeup_at(&ws, &conn, "codex", &h_already, t2 + chrono::Duration::seconds(35))
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(get_meta(&conn, &subagent_wakeup_meta_key("codex")).as_deref(), Some(t2_s.as_str()));
+    }
+
+    #[test]
+    fn test_pacing_poke_zero_subagent_idle_safety_net_cooldown() {
+        let dir = tempfile::tempdir().unwrap();
+        let toml = r#"[project]
+name = "poke-empty-safety"
+state_dir = "peerswarm.state"
+master = "agy"
+
+[budget]
+pacing_poke_cooldown_mins = 30
+pacing_poke_idle_mins = 10
+
+[peers.agy]
+cli = "agy"
+vendor = "google"
+model = "gemini-4-neon-high"
+plan_usd = 200
+
+[peers.codex]
+cli = "codex"
+vendor = "openai"
+model = "gpt-6.2-sol"
+plan_usd = 500
+"#;
+        std::fs::write(dir.path().join("peerswarm.toml"), toml).unwrap();
+        let ws = crate::config::Workspace::load_from_root(dir.path().to_path_buf()).unwrap();
+        std::fs::create_dir_all(&ws.work_dir).unwrap();
+        let conn = crate::db::open_workspace_db(&ws).unwrap();
+
+        let now = Utc::now();
+        let now_s = now.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let reset_far = (now + chrono::Duration::hours(150))
+            .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+
+        conn.execute(
+            "UPDATE peers SET desired_state = 'running', schedule_state = 'active', status = 'idle', breaker_state = 'closed' WHERE id = 'codex'",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE accounts SET weekly_remaining_pct = 98.0, weekly_resets_at = ?1, last_checked_at = ?2 WHERE peer_id = 'codex'",
+            params![reset_far, now_s],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO items (title, kind, status, priority, tier, labels, created_at, updated_at)
+             VALUES ('CPU backlog work', 'feature', 'open', 'p1', 'standard', 'cpu-only', ?1, ?1)",
+            params![now_s],
+        )
+        .unwrap();
+
+        // Simulate a prior pacing poke dispatched 16m ago (with 30m default cooldown) and already acked.
+        let t_prev = (now - chrono::Duration::minutes(16)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        set_meta(&conn, "scheduling_poke_last_sent_at", &t_prev).unwrap();
+        let t_since = (now - chrono::Duration::minutes(12)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        set_meta(&conn, "pacing_surplus_since", &t_since).unwrap();
+
+        // With 1 running subagent, full 30m cooldown still holds at 16m.
+        conn.execute(
+            "INSERT INTO subagents (id, peer_id, parent_session_id, name, role, model, brief, status, started_at, last_seen_at)
+             VALUES ('codex:busy-1', 'codex', 'main', 'worker-1', 'worker', 'gpt-6.2-sol', 'work', 'running', ?1, ?1)",
+            params![now_s],
+        )
+        .unwrap();
+        assert!(
+            evaluate_pacing_poke_at(&ws, &conn, now).unwrap().is_none(),
+            "with running subagent, full 30m cooldown must hold at 16m"
+        );
+
+        // Once subagent finishes (0 running subagents & idle), 15m safety net allows firing at 16m!
+        conn.execute("UPDATE subagents SET status = 'completed', ended_at = ?1 WHERE id = 'codex:busy-1'", params![now_s])
+            .unwrap();
+        let fired = evaluate_pacing_poke_at(&ws, &conn, now)
+            .unwrap()
+            .expect("empty idle SURPLUS peer must fire after 15m safety-net cooldown");
+        assert_eq!(fired.selector_peer.as_deref(), Some("codex"));
+    }
+
+    #[test]
+    fn test_cpu_prep_blocked_surfacing_lane_filtering_noop_escalation_and_2h_master_throttle() {
+        let dir = tempfile::tempdir().unwrap();
+        let toml = r#"
+[project]
+name = "test"
+integration_branch = "dev"
+state_dir = "peerswarm.state"
+master = "agy"
+
+[budget]
+pacing_poke_cooldown_mins = 30
+pacing_poke_idle_mins = 5
+
+[health]
+auto_nudge_on_mail = false
+
+[peers.agy]
+cli = "agy"
+vendor = "google"
+model = "gemini-4-neon-xhigh"
+plan_usd = 200
+
+[peers.codex]
+cli = "codex"
+vendor = "openai"
+model = "gpt-6.2-sol"
+plan_usd = 500
+"#;
+        std::fs::write(dir.path().join("peerswarm.toml"), toml).unwrap();
+        let ws = crate::config::Workspace::load_from_root(dir.path().to_path_buf()).unwrap();
+        std::fs::create_dir_all(&ws.work_dir).unwrap();
+        let conn = crate::db::open_workspace_db(&ws).unwrap();
+
+        let t0 = Utc::now();
+        let t0_s = t0.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let old_s = (t0 - chrono::Duration::hours(3)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let reset_far = (t0 + chrono::Duration::hours(150)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+
+        conn.execute(
+            "UPDATE peers SET desired_state='running', schedule_state='active', status='idle', breaker_state='closed'",
+            [],
+        )
+        .unwrap();
+        // agy balanced (tight weekly: 9% left vs 5% reserve -> 4% excess < 5% min_surplus),
+        // codex strongly SURPLUS (92% left, 0 subs)
+        conn.execute(
+            "UPDATE accounts SET weekly_remaining_pct=9.0, weekly_resets_at=?1, last_checked_at=?2 WHERE peer_id='agy'",
+            params![(t0 + chrono::Duration::hours(24)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true), t0_s],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE accounts SET weekly_remaining_pct=92.0, weekly_resets_at=?1, last_checked_at=?2 WHERE peer_id='codex'",
+            params![reset_far, t0_s],
+        )
+        .unwrap();
+
+        // 1. agy has an already-landed in_progress item + a sealed duel awaiting exchange: BOTH must be filtered out of stalled_in_progress.
+        conn.execute(
+            "INSERT INTO items (id, title, kind, status, priority, tier, owner_peer, labels, created_at, updated_at)
+             VALUES (206, '[Backlog Duel] ERNIE MoE', 'feature', 'in_progress', 'p2', 'standard', 'agy', '', ?1, ?1),
+                    (241, '[Duel #9] MLA-DSA prefill', 'perf', 'in_progress', 'p1', 'premium', 'agy', '', ?1, ?1)",
+            params![old_s],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO item_comments (item_id, author, body, created_at)
+             VALUES (206, 'agy', 'Landed Duel #5 (#206) onto sparkinfer-glmrt origin/master @ abc123', ?1),
+                    (241, 'codex', 'Astra R2 sealed SHA123; hold private until Neon sealed for symmetric exchange', ?1)",
+            params![old_s],
+        )
+        .unwrap();
+
+        // 2. Open backlog has only 1 p3 item; codex owns 1 CPU-preparable blocked item + 1 hard-blocked item.
+        conn.execute(
+            "INSERT INTO items (id, title, kind, status, priority, tier, owner_peer, labels, created_at, updated_at)
+             VALUES (162, 'Tiny p3 follow-up', 'bug', 'open', 'p3', 'standard', 'agy', '', ?1, ?1),
+                    (237, '[Ergo E2] Native MXFP4 FFN kernels', 'feature', 'blocked', 'p1', 'premium', 'codex', '', ?1, ?1),
+                    (90,  'Kimi K3.1 MC feasibility', 'research', 'blocked', 'p1', 'premium', 'codex', 'hard-blocked', ?1, ?1)",
+            params![old_s],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO item_comments (item_id, author, body, created_at)
+             VALUES (237, 'codex', 'Waiting on GPU qualification; CPU tests ready', ?1),
+                    (90,  'agy',   'Blocked on: waiting for the community checkpoint release', ?1)",
+            params![old_s],
+        )
+        .unwrap();
+
+        // Verify filtering & CPU-prep surfacing in plan + soft pacing hint.
+        let plan = build_scheduling_poke_plan_at(&ws, &conn, SchedulingPokeKind::PacingSurplus, t0, None).unwrap();
+        assert!(plan.stalled_in_progress.is_empty(), "landed #206 and sealed duel #241 must be filtered out: {:?}", plan.stalled_in_progress);
+        assert_eq!(plan.stale_landed_items.len(), 1);
+        assert_eq!(plan.stale_landed_items[0].id, 206);
+        assert!(plan.body.contains("CPU-Preparable Work Inside Blocked Lanes"), "body should surface CPU-prep blocked items:\n{}", plan.body);
+        assert!(plan.body.contains("#237") && !plan.body.contains("#90 [p1|ms:none|owner=codex|CPU-prep]"));
+
+        let hint = build_soft_pacing_hint_at(&ws, &conn, "codex", t0).unwrap().expect("soft hint for codex");
+        assert_eq!(hint.cpu_prep.len(), 1);
+        assert_eq!(hint.cpu_prep[0].id, 237);
+        let formatted = format_soft_pacing_hint(&hint);
+        assert!(formatted.contains("cpu-prep: #237"), "{formatted}");
+        let compact = format_compact_wakeup_pacing_suffix(&hint);
+        assert!(compact.contains("#237(p1,cpu-prep)"), "{compact}");
+
+        let master_alerts = |c: &Connection| -> i64 {
+            c.query_row(
+                "SELECT COUNT(*) FROM messages WHERE to_peer='agy' AND subject LIKE 'Backlog starved:%'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap()
+        };
+
+        let ack_and_idle = |c: &Connection, at: DateTime<Utc>| {
+            let s = at.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+            c.execute("UPDATE messages SET acked_at=?1", params![s]).unwrap();
+            c.execute(
+                "UPDATE peers SET status='idle', breaker_state='closed'",
+                [],
+            )
+            .unwrap();
+        };
+
+        // Poke #1 (subs=0): fires to codex, NO escalation yet, NO master alert yet.
+        set_meta(&conn, "pacing_surplus_since", &(t0 - chrono::Duration::minutes(10)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true)).unwrap();
+        let p1 = evaluate_pacing_poke_at(&ws, &conn, t0).unwrap().expect("poke #1");
+        assert_eq!(p1.selector_peer.as_deref(), Some("codex"));
+        assert!(!p1.body.contains("Escalation (empty-idle poke"), "first poke must not escalate");
+        assert_eq!(master_alerts(&conn), 0, "master must NOT be alerted on poke #1");
+
+        // Ack poke #1; 20m later codex STILL has subs=0 -> Poke #2 escalates AND sends 1 master alert!
+        ack_and_idle(&conn, t0);
+        let t2 = t0 + chrono::Duration::minutes(20);
+        set_meta(&conn, "pacing_surplus_since", &(t2 - chrono::Duration::minutes(10)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true)).unwrap();
+        let p2 = evaluate_pacing_poke_at(&ws, &conn, t2).unwrap().expect("poke #2");
+        assert!(p2.body.contains("Escalation (empty-idle poke #2"), "poke #2 must escalate:\n{}", p2.body);
+        assert_eq!(master_alerts(&conn), 1, "master must get 1 backlog-starved alert on poke #2");
+        let master_body: String = conn
+            .query_row(
+                "SELECT body FROM messages WHERE to_peer='agy' AND subject LIKE 'Backlog starved:%' ORDER BY id DESC LIMIT 1",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(master_body.contains("#237"), "master alert lists splittable blocked item #237");
+        assert!(master_body.contains("#206"), "master alert mentions landed item #206 for cleanup");
+
+        // Ack both messages; 30m later (still < 2h cooldown!) -> Poke #3 escalates to #3, but master is NOT poked again!
+        ack_and_idle(&conn, t2);
+        let t3 = t2 + chrono::Duration::minutes(30);
+        set_meta(&conn, "pacing_surplus_since", &(t3 - chrono::Duration::minutes(10)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true)).unwrap();
+        let p3 = evaluate_pacing_poke_at(&ws, &conn, t3).unwrap().expect("poke #3");
+        assert!(p3.body.contains("Escalation (empty-idle poke #3"));
+        assert_eq!(master_alerts(&conn), 1, "2-hour cooldown must prevent poking master again after 30m");
+
+        // 125m after t2 (> 2h cooldown!) -> master gets notified again.
+        ack_and_idle(&conn, t3);
+        let t4 = t2 + chrono::Duration::minutes(125);
+        set_meta(&conn, "pacing_surplus_since", &(t4 - chrono::Duration::minutes(10)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true)).unwrap();
+        let _p4 = evaluate_pacing_poke_at(&ws, &conn, t4).unwrap().expect("poke #4");
+        assert_eq!(master_alerts(&conn), 2, "master may be alerted again once >=2h cooldown elapsed");
+
+        // Once codex launches a running subagent, no-op streak resets cleanly.
+        conn.execute(
+            "INSERT INTO subagents (id, peer_id, parent_session_id, name, role, model, brief, status, started_at, last_seen_at)
+             VALUES ('codex:w1', 'codex', 'main', 'ergo_cpu', 'worker', 'gpt-6.2-sol', 'work', 'running', ?1, ?1)",
+            params![t4.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)],
+        )
+        .unwrap();
+        let _ = evaluate_pacing_poke_at(&ws, &conn, t4 + chrono::Duration::minutes(1)).unwrap();
+        assert!(get_meta(&conn, &noop_surplus_pokes_key("codex")).is_none(), "running subagent must clear noop streak");
+    }
+
+    #[test]
+    fn orphaned_review_items_surfaced_only_when_no_open_review_or_merge() {
+        crate::tmux::enable_process_test_tmux_isolation();
+        let tmp = tempfile::tempdir().unwrap();
+        let toml = r#"
+[project]
+name = "orphan-rev"
+state_dir = "peerswarm.state"
+master = "agy"
+
+[peers.agy]
+cli = "agy"
+vendor = "google"
+model = "gemini-4-neon"
+
+[peers.claude]
+cli = "claude"
+vendor = "anthropic"
+model = "opus"
+
+[peers.codex]
+cli = "codex"
+vendor = "openai"
+model = "gpt-6.2-sol"
+"#;
+        std::fs::write(tmp.path().join("peerswarm.toml"), toml).unwrap();
+        let ws = Workspace::load_from_root(tmp.path().to_path_buf()).unwrap();
+        std::fs::create_dir_all(&ws.work_dir).unwrap();
+        let conn = crate::db::open_workspace_db(&ws).unwrap();
+
+        let t0 = DateTime::parse_from_rfc3339("2026-12-04T06:00:00Z").unwrap().with_timezone(&Utc);
+        let old = (t0 - chrono::Duration::hours(2)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let fresh = (t0 - chrono::Duration::minutes(5)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+
+        // #1: orphaned review item (2h old, last review approved, 0 open merges) -> MUST surface.
+        conn.execute(
+            "INSERT INTO items (id, title, body, kind, status, priority, tier, owner_peer, labels, created_at, updated_at)
+             VALUES (1, 'Orphaned parked review', '', 'feature', 'review', 'p0', 'standard', 'claude', '', ?1, ?1)",
+            params![old],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO reviews (id, kind, item_id, author_peer, reviewer_peer, requested_tier, round, status, summary, created_at, updated_at)
+             VALUES (101, 'code', 1, 'claude', 'codex', 'standard', 1, 'approved', 'ok', ?1, ?1)",
+            params![old],
+        )
+        .unwrap();
+
+        // #2: genuinely in review (has a pending review) -> must NOT surface.
+        conn.execute(
+            "INSERT INTO items (id, title, body, kind, status, priority, tier, owner_peer, labels, created_at, updated_at)
+             VALUES (2, 'Active pending review', '', 'feature', 'review', 'p0', 'standard', 'claude', '', ?1, ?1)",
+            params![old],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO reviews (id, kind, item_id, author_peer, reviewer_peer, requested_tier, round, status, summary, created_at, updated_at)
+             VALUES (102, 'code', 2, 'claude', 'codex', 'standard', 1, 'pending', 'waiting', ?1, ?1)",
+            params![old],
+        )
+        .unwrap();
+
+        // #3: waiting on an open merge -> must NOT surface.
+        conn.execute(
+            "INSERT INTO items (id, title, body, kind, status, priority, tier, owner_peer, labels, created_at, updated_at)
+             VALUES (3, 'Waiting on merge queue', '', 'feature', 'review', 'p0', 'standard', 'claude', '', ?1, ?1)",
+            params![old],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO merges (id, item_id, branch, base_branch, submitted_by, status, summary, created_at, updated_at)
+             VALUES (201, 3, 'work/claude/m3', 'dev', 'claude', 'approved', 'ready', ?1, ?1)",
+            params![old],
+        )
+        .unwrap();
+
+        // #4: freshly moved to review (5m ago < 30m grace) -> must NOT surface.
+        conn.execute(
+            "INSERT INTO items (id, title, body, kind, status, priority, tier, owner_peer, labels, created_at, updated_at)
+             VALUES (4, 'Fresh review item', '', 'feature', 'review', 'p1', 'standard', 'claude', '', ?1, ?1)",
+            params![fresh],
+        )
+        .unwrap();
+
+        // #5: held review item -> must NOT surface.
+        conn.execute(
+            "INSERT INTO items (id, title, body, kind, status, priority, tier, owner_peer, labels, created_at, updated_at)
+             VALUES (5, 'Held review item', '', 'feature', 'review', 'p1', 'standard', 'claude', 'hold', ?1, ?1)",
+            params![old],
+        )
+        .unwrap();
+
+        let plan = build_scheduling_poke_plan_at(&ws, &conn, SchedulingPokeKind::PacingSurplus, t0, None).unwrap();
+        assert_eq!(plan.orphaned_review_items.len(), 1, "only #1 is orphaned: {:?}", plan.orphaned_review_items);
+        assert_eq!(plan.orphaned_review_items[0].id, 1);
+        assert_eq!(plan.orphaned_review_items[0].latest_review.as_deref(), Some("#101 approved"));
+        assert!(plan.body.contains("### Orphaned Review Items"), "{}", plan.body);
+        assert!(plan.body.contains("#1 [p0|owner=claude|idle=120m|last_rev=#101 approved]"), "{}", plan.body);
+    }
+
+    #[test]
+    fn pacing_poke_is_compact_actionable_and_rotates_lowest_concurrency_surplus_peers() {
+        let tmp = tempfile::tempdir().unwrap();
+        let toml = r#"[project]
+name = "test"
+state_dir = "peerswarm.state"
+master = "agy"
+
+[budget]
+pacing_poke_cooldown_mins = 30
+pacing_poke_idle_mins = 10
+
+[health]
+auto_nudge_on_mail = false
+
+[peers.agy]
+cli = "agy"
+vendor = "google"
+model = "gemini-4-neon-xhigh"
+plan_usd = 200
+
+[peers.claude]
+cli = "claude"
+vendor = "anthropic"
+model = "opus"
+plan_usd = 200
+
+[peers.codex]
+cli = "codex"
+vendor = "openai"
+model = "gpt-6.2-sol"
+plan_usd = 500
+"#;
+        std::fs::write(tmp.path().join("peerswarm.toml"), toml).unwrap();
+        let ws = Workspace::load_from_root(tmp.path().to_path_buf()).unwrap();
+        std::fs::create_dir_all(&ws.work_dir).unwrap();
+        let conn = crate::db::open_workspace_db(&ws).unwrap();
+
+        let t0 = Utc::now();
+        let t0_s = t0.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let old_s = (t0 - chrono::Duration::hours(4)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let reset_soon = (t0 + chrono::Duration::hours(60)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let reset_far = (t0 + chrono::Duration::hours(120)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+
+        conn.execute(
+            "UPDATE peers SET desired_state='running', schedule_state='active', status='idle', breaker_state='closed'",
+            [],
+        )
+        .unwrap();
+        // All 3 peers are SURPLUS: agy has higher surplus_score (sooner reset) + 3 subs,
+        // claude has 1 sub, codex has 0 subs.
+        conn.execute(
+            "UPDATE accounts SET weekly_remaining_pct=85.0, weekly_resets_at=?1, last_checked_at=?2 WHERE peer_id='agy'",
+            params![reset_soon, t0_s],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE accounts SET weekly_remaining_pct=88.0, weekly_resets_at=?1, last_checked_at=?2 WHERE peer_id='claude'",
+            params![reset_far, t0_s],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE accounts SET weekly_remaining_pct=70.0, weekly_resets_at=?1, last_checked_at=?2 WHERE peer_id='codex'",
+            params![reset_far, t0_s],
+        )
+        .unwrap();
+        for i in 0..3 {
+            conn.execute(
+                "INSERT INTO subagents (id, peer_id, parent_session_id, name, role, model, brief, status, started_at, last_seen_at)
+                 VALUES (?1, 'agy', 'main', ?2, 'worker', 'neon', 'w', 'running', ?3, ?3)",
+                params![format!("agy:s{i}"), format!("s{i}"), t0_s],
+            )
+            .unwrap();
+        }
+        conn.execute(
+            "INSERT INTO subagents (id, peer_id, parent_session_id, name, role, model, brief, status, started_at, last_seen_at)
+             VALUES ('claude:s0', 'claude', 'main', 's0', 'worker', 'opus', 'w', 'running', ?1, ?1)",
+            params![t0_s],
+        )
+        .unwrap();
+
+        // Populate 6 open items, 5 stalled in_progress items, and 5 blocked items (including 2 hard-blocked)
+        // each with verbose 200-char comments that must NOT bloat the poke body.
+        let noisy_comment = "VERBOSE_COMMENT_WALL ".repeat(12);
+        for i in 1..=6 {
+            conn.execute(
+                "INSERT INTO items (id, title, kind, status, priority, tier, owner_peer, labels, created_at, updated_at)
+                 VALUES (?1, ?2, 'feature', 'open', 'p1', 'standard', 'codex', '', ?3, ?3)",
+                params![100 + i, format!("Open task {i}"), old_s],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO item_comments (item_id, author, body, created_at) VALUES (?1, 'agy', ?2, ?3)",
+                params![100 + i, noisy_comment, old_s],
+            )
+            .unwrap();
+        }
+        for i in 1..=5 {
+            conn.execute(
+                "INSERT INTO items (id, title, kind, status, priority, tier, owner_peer, labels, created_at, updated_at)
+                 VALUES (?1, ?2, 'task', 'in_progress', 'p1', 'standard', 'agy', '', ?3, ?3)",
+                params![200 + i, format!("Stalled lane {i}"), old_s],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO item_comments (item_id, author, body, created_at) VALUES (?1, 'agy', ?2, ?3)",
+                params![200 + i, noisy_comment, old_s],
+            )
+            .unwrap();
+        }
+        for i in 1..=3 {
+            conn.execute(
+                "INSERT INTO items (id, title, kind, status, priority, tier, owner_peer, labels, created_at, updated_at)
+                 VALUES (?1, ?2, 'feature', 'blocked', 'p1', 'standard', 'codex', '', ?3, ?3)",
+                params![300 + i, format!("Checkable blocked {i}"), old_s],
+            )
+            .unwrap();
+        }
+        conn.execute(
+            "INSERT INTO items (id, title, kind, status, priority, tier, owner_peer, labels, created_at, updated_at)
+             VALUES (399, 'Permanent external checkpoint wait', 'research', 'blocked', 'p1', 'premium', 'agy', 'hard-blocked', ?1, ?1)",
+            params![old_s],
+        )
+        .unwrap();
+
+        // 1. Lowest-concurrency SURPLUS peer (codex, subs=0) is poked FIRST, NOT agy (subs=3)!
+        set_meta(&conn, "pacing_surplus_since", &(t0 - chrono::Duration::minutes(12)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true)).unwrap();
+        let p1 = evaluate_pacing_poke_at(&ws, &conn, t0).unwrap().expect("poke #1 -> codex");
+        assert_eq!(p1.selector_peer.as_deref(), Some("codex"));
+        assert!(p1.body.len() < 2600, "pacing poke must stay compact (<2.6KB), got {} chars:\n{}", p1.body.len(), p1.body);
+        assert!(p1.body.contains("1–3 more parallel tasks"), "{}", p1.body);
+        assert!(p1.body.contains("Split a large `in_progress` item into parallel subtasks"), "{}", p1.body);
+        assert!(p1.body.contains("Check `blocked` items for cleared blockers"), "{}", p1.body);
+        assert!(!p1.body.contains("VERBOSE_COMMENT_WALL"), "must not spam comment walls:\n{}", p1.body);
+        assert!(!p1.body.contains("#399"), "must omit hard-blocked noise from shortlist:\n{}", p1.body);
+
+        // 2. 11m later, even while codex's poke is still UNREAD, claude (subs=1) gets poked next!
+        let t1 = t0 + chrono::Duration::minutes(11);
+        set_meta(&conn, "pacing_surplus_since", &(t1 - chrono::Duration::minutes(11)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true)).unwrap();
+        let p2 = evaluate_pacing_poke_at(&ws, &conn, t1).unwrap().expect("poke #2 -> claude");
+        assert_eq!(p2.selector_peer.as_deref(), Some("claude"));
+        assert!(p2.body.contains("Pacing surplus on **`claude`**"), "body must re-render for rotated peer:\n{}", p2.body);
+
+        // 3. 11m later, agy (subs=3) gets poked third — clean rotation across all SURPLUS peers!
+        let t2 = t1 + chrono::Duration::minutes(11);
+        set_meta(&conn, "pacing_surplus_since", &(t2 - chrono::Duration::minutes(11)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true)).unwrap();
+        let p3 = evaluate_pacing_poke_at(&ws, &conn, t2).unwrap().expect("poke #3 -> agy");
+        assert_eq!(p3.selector_peer.as_deref(), Some("agy"));
+        assert!(p3.body.contains("Pacing surplus on **`agy`**"), "{}", p3.body);
+    }
+
+    #[test]
+    fn scheduling_pokes_exclude_live_work_foreign_worktrees_and_active_owners() {
+        let tmp = tempfile::tempdir().unwrap();
+        let toml = r#"[project]
+name = "live-filter"
+state_dir = "peerswarm.state"
+master = "agy"
+
+[budget]
+pacing_poke_cooldown_mins = 30
+pacing_poke_idle_mins = 10
+
+[health]
+auto_nudge_on_mail = false
+
+[peers.agy]
+cli = "agy"
+vendor = "google"
+model = "gemini-4-neon-xhigh"
+plan_usd = 200
+
+[peers.claude]
+cli = "claude"
+vendor = "anthropic"
+model = "opus"
+plan_usd = 200
+
+[peers.codex]
+cli = "codex"
+vendor = "openai"
+model = "gpt-6.2-sol"
+plan_usd = 500
+"#;
+        std::fs::write(tmp.path().join("peerswarm.toml"), toml).unwrap();
+        let ws = Workspace::load_from_root(tmp.path().to_path_buf()).unwrap();
+        std::fs::create_dir_all(&ws.work_dir).unwrap();
+        let conn = crate::db::open_workspace_db(&ws).unwrap();
+
+        let t0 = Utc::now();
+        let t0_s = t0.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let old_s = (t0 - chrono::Duration::hours(3)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let reset_far = (t0 + chrono::Duration::hours(150)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+
+        conn.execute(
+            "UPDATE peers SET desired_state='running', schedule_state='active', status='idle', breaker_state='closed'",
+            [],
+        )
+        .unwrap();
+        // codex & claude are both SURPLUS (claude has 2 subs, codex has 0 subs -> codex is selector); agy is DONOR (3%).
+        conn.execute(
+            "UPDATE accounts SET weekly_remaining_pct=94.0, weekly_resets_at=?1, last_checked_at=?2 WHERE peer_id='codex'",
+            params![reset_far, t0_s],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE accounts SET weekly_remaining_pct=88.0, weekly_resets_at=?1, last_checked_at=?2 WHERE peer_id='claude'",
+            params![reset_far, t0_s],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE accounts SET weekly_remaining_pct=3.0, weekly_resets_at=?1, last_checked_at=?2 WHERE peer_id='agy'",
+            params![reset_far, t0_s],
+        )
+        .unwrap();
+        for i in 0..2 {
+            conn.execute(
+                "INSERT INTO subagents (id, peer_id, parent_session_id, name, role, model, brief, status, started_at, last_seen_at)
+                 VALUES (?1, 'claude', 'main', ?2, 'worker', 'opus', 'w', 'running', ?3, ?3)",
+                params![format!("claude:s{i}"), format!("s{i}"), t0_s],
+            )
+            .unwrap();
+        }
+
+        // #601: open item owned by active non-donor `claude` -> MUST NOT appear in codex shortlist.
+        conn.execute(
+            "INSERT INTO items (id, title, kind, status, priority, tier, owner_peer, labels, created_at, updated_at)
+             VALUES (601, 'Claude active open item', 'feature', 'open', 'p1', 'standard', 'claude', '', ?1, ?1)",
+            params![old_s],
+        )
+        .unwrap();
+        // #602: open item (unowned) with a RUNNING durable job -> MUST be excluded globally.
+        conn.execute(
+            "INSERT INTO items (id, title, kind, status, priority, tier, owner_peer, labels, created_at, updated_at)
+             VALUES (602, 'Open item with running job', 'feature', 'open', 'p0', 'standard', NULL, '', ?1, ?1)",
+            params![old_s],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO jobs (name, unit_name, host, peer_id, item_id, workdir, locks_json, command, log_path, exit_file, status, started_at)
+             VALUES ('live-602', 'unit-602.service', 'local', 'claude', 602, '/tmp', '[]', 'true', '/tmp/602.log', '/tmp/602.exit', 'running', ?1)",
+            params![t0_s],
+        )
+        .unwrap();
+        // #603: open item (unowned) with an OPEN review -> MUST be excluded globally.
+        conn.execute(
+            "INSERT INTO items (id, title, kind, status, priority, tier, owner_peer, labels, created_at, updated_at)
+             VALUES (603, 'Open item under active review', 'feature', 'open', 'p0', 'standard', NULL, '', ?1, ?1)",
+            params![old_s],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO reviews (id, kind, item_id, author_peer, reviewer_peer, requested_tier, round, status, summary, created_at, updated_at)
+             VALUES (6030, 'code', 603, 'claude', 'codex', 'standard', 1, 'pending', 'checking', ?1, ?1)",
+            params![t0_s],
+        )
+        .unwrap();
+        // #604: donor-owned (`agy`) open item WITH an active `agy` worktree -> MUST NOT be suggested to codex!
+        conn.execute(
+            "INSERT INTO items (id, title, kind, status, priority, tier, owner_peer, labels, created_at, updated_at)
+             VALUES (604, 'Donor item with live agy worktree', 'feature', 'open', 'p0', 'standard', 'agy', '', ?1, ?1)",
+            params![old_s],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO worktrees (path, peer_id, task_slug, branch, item_id, created_at)
+             VALUES ('/tmp/wt-agy-604', 'agy', 'wt604', 'work/agy/wt604', 604, ?1)",
+            params![old_s],
+        )
+        .unwrap();
+        // #605: clean donor-owned (`agy`) open item with 0 worktrees -> MUST appear for codex as reclaimable!
+        conn.execute(
+            "INSERT INTO items (id, title, kind, status, priority, tier, owner_peer, labels, created_at, updated_at)
+             VALUES (605, 'Clean reclaimable donor item', 'feature', 'open', 'p1', 'standard', 'agy', '', ?1, ?1)",
+            params![old_s],
+        )
+        .unwrap();
+        // #606: in_progress item owned by codex with a QUEUED job -> MUST NOT be flagged as stalled!
+        conn.execute(
+            "INSERT INTO items (id, title, kind, status, priority, tier, owner_peer, labels, created_at, updated_at)
+             VALUES (606, 'Codex queued job lane', 'task', 'in_progress', 'p1', 'standard', 'codex', '', ?1, ?1)",
+            params![old_s],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO jobs (name, unit_name, host, peer_id, item_id, workdir, locks_json, command, log_path, exit_file, status, started_at)
+             VALUES ('queued-606', 'unit-606.service', 'local', 'codex', 606, '/tmp', '[]', 'true', '/tmp/606.log', '/tmp/606.exit', 'queued', ?1)",
+            params![t0_s],
+        )
+        .unwrap();
+        // #607: stalled in_progress item owned by `claude` -> MUST NOT show in codex's Stalled section!
+        conn.execute(
+            "INSERT INTO items (id, title, kind, status, priority, tier, owner_peer, labels, created_at, updated_at)
+             VALUES (607, 'Claude stalled lane', 'task', 'in_progress', 'p1', 'standard', 'claude', '', ?1, ?1)",
+            params![old_s],
+        )
+        .unwrap();
+
+        let plan = build_scheduling_poke_plan_at(&ws, &conn, SchedulingPokeKind::PacingSurplus, t0, None).unwrap();
+        assert_eq!(plan.selector_peer.as_deref(), Some("codex"));
+        assert!(!plan.candidates.iter().any(|c| c.id == 602), "#602 with running job must be excluded");
+        assert!(!plan.candidates.iter().any(|c| c.id == 603), "#603 with open review must be excluded");
+        assert!(!plan.stalled_in_progress.iter().any(|s| s.id == 606), "#606 with queued job is not stalled");
+        assert!(plan.body.contains("#605"), "clean donor item #605 must appear for codex:\n{}", plan.body);
+        assert!(!plan.body.contains("#601"), "active non-donor claude item #601 must NOT appear for codex:\n{}", plan.body);
+        assert!(!plan.body.contains("#604"), "donor item #604 with active agy worktree must NOT appear for codex:\n{}", plan.body);
+        assert!(!plan.body.contains("#607"), "claude's stalled lane #607 must NOT appear in codex poke:\n{}", plan.body);
+
+        // Soft pacing hint for codex applies the exact same live-work/owner filter.
+        let hint = build_soft_pacing_hint_at(&ws, &conn, "codex", t0).unwrap().expect("codex hint");
+        let hint_ids: Vec<i64> = hint.candidates.iter().map(|c| c.id).collect();
+        assert_eq!(hint_ids, vec![605], "only clean eligible #605 may appear in codex soft pacing hint: {hint_ids:?}");
+    }
+
+    #[test]
+    fn scheduling_pokes_rotate_suggestions_repromote_on_comment_and_flag_exhausted_pool() {
+        let tmp = tempfile::tempdir().unwrap();
+        let toml = r#"[project]
+name = "poke-rotate"
+state_dir = "peerswarm.state"
+master = "agy"
+
+[budget]
+pacing_poke_cooldown_mins = 30
+pacing_poke_idle_mins = 10
+
+[health]
+auto_nudge_on_mail = false
+
+[peers.agy]
+cli = "agy"
+vendor = "google"
+model = "gemini-4-neon-xhigh"
+plan_usd = 200
+
+[peers.codex]
+cli = "codex"
+vendor = "openai"
+model = "gpt-6.2-sol"
+plan_usd = 500
+"#;
+        std::fs::write(tmp.path().join("peerswarm.toml"), toml).unwrap();
+        let ws = Workspace::load_from_root(tmp.path().to_path_buf()).unwrap();
+        std::fs::create_dir_all(&ws.work_dir).unwrap();
+        let conn = crate::db::open_workspace_db(&ws).unwrap();
+
+        let t0 = Utc::now();
+        let t0_s = t0.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let reset_far = (t0 + chrono::Duration::hours(150)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        conn.execute(
+            "UPDATE peers SET desired_state='running', schedule_state='active', status='idle', breaker_state='closed'",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE accounts SET weekly_remaining_pct=94.0, weekly_resets_at=?1, last_checked_at=?2 WHERE peer_id='codex'",
+            params![reset_far, t0_s],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE accounts SET weekly_remaining_pct=4.0, weekly_resets_at=?1, last_checked_at=?2 WHERE peer_id='agy'",
+            params![reset_far, t0_s],
+        )
+        .unwrap();
+
+        // Seed 8 equal-priority unowned open items (#501..#508).
+        for id in 501..=508 {
+            conn.execute(
+                "INSERT INTO items (id, title, kind, status, priority, tier, owner_peer, labels, created_at, updated_at)
+                 VALUES (?1, ?2, 'feature', 'open', 'p1', 'standard', NULL, '', ?3, ?3)",
+                params![id, format!("Unowned task {id}"), t0_s],
+            )
+            .unwrap();
+        }
+
+        let ack_codex = |conn: &Connection| {
+            conn.execute(
+                "UPDATE messages SET read_at = ?1, acked_at = ?1 WHERE to_peer = 'codex' AND acked_at IS NULL",
+                params![t0_s],
+            )
+            .unwrap();
+            conn.execute(
+                "UPDATE peers SET status = 'idle', breaker_state = 'closed'",
+                [],
+            )
+            .unwrap();
+        };
+
+        // Poke #1: shows 4 items (#501..#504); must NOT alert master yet because 4 more unseen items remain!
+        set_meta(&conn, "pacing_surplus_since", &(t0 - chrono::Duration::minutes(12)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true)).unwrap();
+        let p1 = evaluate_pacing_poke_at(&ws, &conn, t0).unwrap().expect("poke #1");
+        let shown1: Vec<i64> = p1.suggested_items.iter().map(|(id, _)| *id).collect();
+        assert_eq!(shown1, vec![501, 502, 503, 504], "first poke shows deterministic top 4: {shown1:?}");
+        assert!(!p1.body.contains("all recently suggested unchanged"));
+
+        // Poke #2 (20m later): demotes unchanged #501..#504 and surfaces the OTHER 4 unseen items (#505..#508)!
+        // Must NOT trigger master backlog-starved alert because 4 fresh items were available before dispatch!
+        ack_codex(&conn);
+        let t1 = t0 + chrono::Duration::minutes(20);
+        set_meta(&conn, "pacing_surplus_since", &(t1 - chrono::Duration::minutes(12)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true)).unwrap();
+        let p2 = evaluate_pacing_poke_at(&ws, &conn, t1).unwrap().expect("poke #2");
+        let shown2: Vec<i64> = p2.suggested_items.iter().map(|(id, _)| *id).collect();
+        let mut shown2_sorted = shown2.clone();
+        shown2_sorted.sort();
+        assert_eq!(shown2_sorted, vec![505, 506, 507, 508], "poke #2 must rotate to unseen #505..#508: {shown2:?}");
+        assert!(!p2.body.contains("[shown earlier]"), "fresh items must not be tagged shown earlier:\n{}", p2.body);
+        let starved_after_p2: i64 = conn
+            .query_row("SELECT COUNT(*) FROM messages WHERE to_peer='agy' AND subject LIKE 'Backlog starved:%'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(starved_after_p2, 0, "must not alert master while fresh unseen items were just delivered");
+
+        // Poke #3 (40m later): ALL 8 items were already suggested unchanged -> flags exhausted pool,
+        // LRU-shows poke #1's batch tagged `[shown earlier]`, AND alerts master `agy` (`Backlog starved:`)!
+        ack_codex(&conn);
+        let t2 = t1 + chrono::Duration::minutes(20);
+        set_meta(&conn, "pacing_surplus_since", &(t2 - chrono::Duration::minutes(12)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true)).unwrap();
+        let p3 = evaluate_pacing_poke_at(&ws, &conn, t2).unwrap().expect("poke #3");
+        assert!(p3.body.contains("all recently suggested unchanged"), "exhausted pool must call out unchanged suggestions:\n{}", p3.body);
+        assert!(p3.body.contains("[shown earlier]"), "re-shown items must be tagged:\n{}", p3.body);
+        let starved_after_p3: i64 = conn
+            .query_row("SELECT COUNT(*) FROM messages WHERE to_peer='agy' AND subject LIKE 'Backlog starved:%'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(starved_after_p3, 1, "master must be alerted once all eligible open items were passed unchanged");
+
+        // Add a fresh comment on #502 -> its activity fingerprint changes -> #502 immediately jumps back to #1 as fresh!
+        ack_codex(&conn);
+        conn.execute(
+            "INSERT INTO item_comments (item_id, author, body, created_at) VALUES (502, 'agy', 'Unblocked — ready now!', ?1)",
+            params![t2.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)],
+        )
+        .unwrap();
+        let p4 = build_scheduling_poke_plan_at(&ws, &conn, SchedulingPokeKind::PacingSurplus, t2 + chrono::Duration::minutes(1), None).unwrap();
+        assert_eq!(p4.selector_peer.as_deref(), Some("codex"));
+        assert_eq!(p4.suggested_items.first().map(|(id, _)| *id), Some(502), "commented #502 must jump back to front: {:?}", p4.suggested_items);
+        assert!(!p4.body.contains("all recently suggested unchanged"), "freshly updated #502 must clear exhausted banner:\n{}", p4.body);
+
+        // Verify peer-distinct deterministic tie jitter when poke_count > 0.
+        let codex_order: Vec<i64> = {
+            let mut ids: Vec<i64> = (501..=508).collect();
+            ids.sort_by_key(|&id| splitmix64_tie_key(id, 2, "codex"));
+            ids
+        };
+        let claude_order: Vec<i64> = {
+            let mut ids: Vec<i64> = (501..=508).collect();
+            ids.sort_by_key(|&id| splitmix64_tie_key(id, 2, "claude"));
+            ids
+        };
+        assert_ne!(codex_order, claude_order, "different peers should fan out across different tie orders");
     }
 }
