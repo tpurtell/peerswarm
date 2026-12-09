@@ -11853,7 +11853,12 @@ function syncPaneFeed() {
   const form = ansi && plain ? 'both' : plain ? 'plain' : 'ansi';
   const key = peers.length ? peers.join(',') + ':' + form : '';
   if ((PANE_FEED ? PANE_FEED.key : '') === key) return;
-  if (key && !PANE_FEED && PANE_FEED_HOLD && PANE_FEED_HOLD.key === key && Date.now() < PANE_FEED_HOLD.until) return;   // these just failed: their retry is already set
+  if (key && PANE_FEED_HOLD && PANE_FEED_HOLD.key === key && Date.now() < PANE_FEED_HOLD.until) {   // these just failed: not before their time
+    // Reached by way of another view (its feed is open, and opening it dropped the retry): that feed is closed, and
+    // these consoles still wait out the rest of their time. Otherwise the retry is already set.
+    if (PANE_FEED) { paneFeedClose(); PANE_FEED_RETRY = setTimeout(syncPaneFeed, PANE_FEED_HOLD.until - Date.now()); }
+    return;
+  }
   paneFeedClose();
   if (key) paneFeedOpen(key, peers, form);
 }
@@ -11862,7 +11867,7 @@ function paneFeedOpen(key, peers, form) {
   // console is read from /api/panes instead (all of them, with its tag), so none on screen goes without.
   const all = peers.length > PANE_STREAM_MAX || peers.some(p => !PANE_PEER_OK.test(p));
   const f = PANE_FEED = { key, peers, form, all, es: null, poll: 0, ready: false, tag: '' };
-  PANE_FEED_HOLD = null;
+  if (PANE_FEED_HOLD && PANE_FEED_HOLD.key === key) PANE_FEED_HOLD = null;   // a wait for other consoles stays: leaving and coming back does not shorten it
   if (PANE_FEED_POLLS || all) { paneFeedPoll(f); return; }
   const es = f.es = new EventSource(`/api/panes/stream?peers=${encodeURIComponent(peers.join(','))}&form=${form}`, { withCredentials: false });
   const on = (name, fn) => es.addEventListener(name, (e) => {

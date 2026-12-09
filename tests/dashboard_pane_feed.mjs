@@ -306,6 +306,17 @@ await test('while one console waits to be retried, another console opens at once
   a.grid.dataset.shape = 'claude:screen'; a.net();
   assert.equal(a.feed.length, 1); assert.equal(a.es.url, '/api/panes/stream?peers=claude&form=ansi');
   assert.equal(a.timers.filter((t) => t.fn).length, 0, 'the old retry is dropped');
+  // Back to the first console inside its 3 s (review #1475): the other feed is closed, and the first still waits out its time.
+  a.ctx.NOW += 1000; a.grid.dataset.shape = 'agy:screen'; a.net(); a.sync();
+  assert.equal(a.feed.length, 0, 'not reopened early by leaving and coming back'); assert.equal(a.streams.length, 2);
+  assert.equal(a.timers.filter((t) => t.fn).length, 1); assert.equal(a.timers.find((t) => t.fn).ms, 2000, 'the rest of the 3 s');
+  a.ctx.NOW += 1900; a.net(); assert.equal(a.feed.length, 0);
+  a.ctx.NOW += 100; a.timers.splice(0).forEach((t) => t.fn && t.fn());
+  assert.equal(a.feed.length, 1); assert.equal(a.es.url, '/api/panes/stream?peers=agy&form=ansi'); assert.equal(a.run('PANE_FEED_HOLD'), null);
+  // Away and not back: the wait for the first console does not hold up any other.
+  const o = app(); o.sync(); o.send(o.es, 'ready', { peers: [] }); o.es.onerror();
+  o.grid.dataset.shape = 'claude:screen'; o.net(); o.grid.dataset.shape = 'codex:screen'; o.net();
+  assert.equal(o.es.url, '/api/panes/stream?peers=codex&form=ansi'); assert.equal(o.feed.length, 1);
   // Hidden during the wait (the retry timer is cleared with the streams): once the time has passed, the net opens it.
   const b = app(); b.sync(); b.send(b.es, 'ready', { peers: [] }); b.es.onerror();
   b.run('disconnectSse()'); b.net(); assert.equal(b.feed.length, 0);
