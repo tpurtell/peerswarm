@@ -305,6 +305,13 @@ await test('saved copy: stored once per hash with the loaded older rows left out
   assert.deepEqual(JSON.parse(await s.store.get('/api/snapshot').text()).items.map((i) => i.id), [1]); assert.equal(s.a.run('SNAP_SAVED'), H1);
   s.a.run('saveSnapshotCopy()'); await settle(); assert.equal(s.gates.length, 0, 'the same hash is not stored again');
 });
+await test('saved copy: stored as soon as a read changes what is shown (closing a tab gives no time), not again for a 304', async () => {
+  const s = saver(snap(H1, 1)); s.a.run('SNAP_SAVED = SNAP.snapshot_hash');   // H1 is what is stored
+  await s.a.read().reply(304, null); assert.equal(s.gates.length, 0, 'a 304 stores nothing');
+  await s.a.read().reply(200, { partial: true, base_hash: H1, snapshot_hash: H2, snapshot_id: `${RUN}:2`, server_time: 't', changed: ['peers'], removed: [], data: { peers: [{ id: 'agy' }] }, patch: {} });
+  assert.equal(s.gates.length, 1, 'the merged snapshot is being stored'); await s.go(); await s.go();
+  const kept = JSON.parse(await s.store.get('/api/snapshot').text()); assert.equal(kept.snapshot_hash, H2); assert.equal(kept.peers[0].id, 'agy'); assert.equal('partial' in kept, false);
+});
 await test('saved copy: a sign-out while the cache is being opened: nothing is written', async () => {
   const s = saver(snap(H1, 1)); s.a.run('saveSnapshotCopy()'); await settle();
   s.a.run('AUTH.gen++; AUTH.locked = true'); await s.go(); await s.go();

@@ -11189,6 +11189,7 @@ async function refreshSnapshot() {
           if (snapId(data) ? isOlder(data, asked) : SSE_SEQ !== startSeq) return;
           applySnapshot(data);
         }
+        if (typeof saveSnapshotCopy === 'function') saveSnapshotCopy();   // keep the copy for the next open current: closing a tab gives no time to store it
         if (typeof recheckAuthAfterReconnect === 'function') recheckAuthAfterReconnect();
         return;
       }
@@ -11915,6 +11916,7 @@ async function bootstrap() {
         if (s && !SNAP && !AUTH.locked) {
           CACHE_GRACE_UNTIL = Date.now() + 6000;
           applySnapshot(s, { cached: true });
+          SNAP_SAVED = snapHash(s);   // this hash is what is stored: confirming it must not store it again
           setTimeout(() => { if (SNAP_FROM_CACHE) renderConn(); }, 6100);   // still not confirmed: the banner says so
         }
       } catch {}
@@ -11939,6 +11941,7 @@ async function bootstrap() {
         if (!isOlder(snap, asked)) applySnapshot(snap);
       }
     }
+    if (live && typeof saveSnapshotCopy === 'function') saveSnapshotCopy();   // the first live data is stored at once (a service worker that does not control this page yet stores nothing)
     if (pRes.ok) { applyPanesPayload(await pRes.json(), { seqAtStart: paneSeqAtStart }); if (UI.tab === 'swarm' && UI.seg.swarm !== 'consoles') renderSwarm(); }
   } catch (e) {
     if (!AUTH.locked) console.warn('initial load failed', e);
