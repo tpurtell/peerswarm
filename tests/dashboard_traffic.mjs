@@ -486,11 +486,28 @@ await test('worker: a newer navigation whose write fails does not shut out an ol
 await test('worker: the manifest is never final: refreshed behind its cached copy, kept under its plain path, older ?v= copies dropped', async () => {
   let n = 0; const w = worker({ net: async () => { n++; return new Response(`{"name":"PeerSwarm · p${n}"}`, { status: 200 }); } }); const st = w.store('peerswarm-shell-v5');
   await st.put('/manifest.webmanifest?v=aaaaaaaaaaaa', new Response('{"name":"old"}', { status: 200 }));   // stored as final by the previous worker
-  let g = w.get('/manifest.webmanifest'); assert.equal(await (await g.answer).text(), '{"name":"PeerSwarm · p1"}'); await g.done();
+  let g = w.get('/manifest.webmanifest'); assert.equal(await (await g.answer).text(), '{"name":"old"}', 'the older worker\'s copy answers at once'); await g.done();
+  assert.deepEqual([...w.stores.get('peerswarm-shell-v5').keys()], ['https://ps.test/manifest.webmanifest'], 'replaced by the plain copy, then dropped');
   g = w.get('/manifest.webmanifest'); assert.equal(await (await g.answer).text(), '{"name":"PeerSwarm · p1"}', 'the cached copy at once'); await g.done();
   g = w.get('/manifest.webmanifest?v=aaaaaaaaaaaa'); assert.equal(await (await g.answer).text(), '{"name":"PeerSwarm · p2"}', 'an older page\'s ?v= address is not final either'); await g.done();
-  assert.equal(n, 3, 'fetched again on every open'); assert.deepEqual([...w.stores.get('peerswarm-shell-v5').keys()], ['https://ps.test/manifest.webmanifest']);
-  assert.equal(await (await st.match('/manifest.webmanifest')).text(), '{"name":"PeerSwarm · p3"}');
+  assert.equal(n, 3, 'fetched again on every open'); assert.equal(await (await st.match('/manifest.webmanifest')).text(), '{"name":"PeerSwarm · p3"}');
+});
+await test('worker: after an upgrade, offline, the manifest kept under an old ?v= still answers; it is dropped only once the plain copy is written', async () => {
+  let online = false; const w = worker({ net: async () => { if (!online) throw new Error('offline'); return new Response('{"name":"new"}', { status: 200 }); } }); const st = w.store('peerswarm-shell-v5');
+  await st.put('/manifest.webmanifest?v=aaaaaaaaaaaa', new Response('{"name":"old"}', { status: 200 }));
+  let g = w.get('/manifest.webmanifest'); assert.equal(await (await g.answer).text(), '{"name":"old"}', 'offline: the old copy, not an error'); await g.done();
+  online = true; const m = w.stores.get('peerswarm-shell-v5'), realSet = m.set.bind(m); m.set = () => { throw new Error('QuotaExceededError'); };
+  g = w.get('/manifest.webmanifest'); await g.answer; await g.done(); m.set = realSet;
+  assert.deepEqual([...m.keys()], ['https://ps.test/manifest.webmanifest?v=aaaaaaaaaaaa'], 'a failed write keeps the old copy');
+  online = false; g = w.get('/manifest.webmanifest'); assert.equal(await (await g.answer).text(), '{"name":"old"}'); await g.done();
+});
+await test('worker: overlapping manifest refreshes: a slow, older answer never replaces a newer name', async () => {
+  const answers = []; const w = worker({ net: () => new Promise((r) => answers.push(r)) }); const st = w.store('peerswarm-shell-v5');
+  await st.put('/manifest.webmanifest', new Response('{"name":"v1"}', { status: 200 }));
+  const first = w.get('/manifest.webmanifest'), second = w.get('/manifest.webmanifest'); await first.answer; await second.answer; await settle();
+  answers[1](new Response('{"name":"v3"}', { status: 200 })); await second.done(); await settle();   // the later refresh answers first, after a rename
+  answers[0](new Response('{"name":"v2"}', { status: 200 })); await first.done(); await settle();    // the earlier one answers late
+  assert.equal(await (await st.match('/manifest.webmanifest')).text(), '{"name":"v3"}');
 });
 await test('worker: a cache that cannot be written (quota) never turns a good network page into an error', async () => {
   for (const seeded of [false, true]) {

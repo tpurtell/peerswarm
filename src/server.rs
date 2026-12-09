@@ -2514,25 +2514,31 @@ fn handle_session_sse_stream(
 }
 
 /// What a stream last read the shared build for: the server version, the change fingerprint and the newest saved
-/// edit. They advance only when the build was read, so a build that fails is tried again on the next pass instead of
-/// using up the change that called for it (#543, review #1495 finding 7).
+/// edit, and whether a read is still owed. The marks advance only when the build was read; a failed read leaves one
+/// owed, whatever called for it (a moved mark, new chat or the first pass), so it is tried again on the next pass
+/// instead of using up the change (#543, reviews #1495 finding 7 and #1510 finding 1).
 #[derive(Default)]
 struct StreamMarks {
     ver: u64,
     fingerprint: String,
     edit: u64,
+    owed: bool,
 }
 
 impl StreamMarks {
-    /// Did anything the shared build depends on move since the stream last read it?
-    fn moved(&self, (ver, fingerprint, edit): (u64, &str, u64)) -> bool {
-        ver != self.ver || fingerprint != self.fingerprint || edit != self.edit
+    /// Is a read due: did anything the shared build depends on move since the stream last read it, or did the last
+    /// read fail?
+    fn due(&self, (ver, fingerprint, edit): (u64, &str, u64)) -> bool {
+        self.owed || ver != self.ver || fingerprint != self.fingerprint || edit != self.edit
     }
 
-    /// Read the build for `cur`; the marks move to `cur` only if it succeeds.
+    /// Read the build for `cur`; the marks move to `cur` only if it succeeds, else a read stays owed.
     fn look<T>(&mut self, (ver, fingerprint, edit): (u64, &str, u64), build: impl FnOnce() -> Result<T>) -> Option<T> {
-        let got = build().ok()?;
-        *self = StreamMarks { ver, fingerprint: fingerprint.to_string(), edit };
+        let Ok(got) = build() else {
+            self.owed = true;
+            return None;
+        };
+        *self = StreamMarks { ver, fingerprint: fingerprint.to_string(), edit, owed: false };
         Some(got)
     }
 }
@@ -2685,7 +2691,7 @@ fn handle_sse_stream(
         // A version bump (collector pass or saved edit), a saved edit's snapshot id, or a write to chat, mail, events,
         // items, merges, reviews or asks (the fingerprint) all mean: look at the shared build now.
         let cur = (cur_ver, fingerprint.as_str(), cur_edit);
-        if marks.moved(cur) || chat_changed || ticks == 0 {
+        if marks.due(cur) || chat_changed || ticks == 0 {
             if !sse_session_still_active(ws, sse_auth) {
                 break;
             }
@@ -6733,12 +6739,27 @@ mod tests {
     fn a_failed_stream_build_is_retried_on_the_next_pass() {
         let mut marks = StreamMarks::default();
         let cur = (1, "fp-1", 0);
-        assert!(marks.moved(cur));
+        assert!(marks.due(cur));
         assert_eq!(marks.look(cur, || Err::<u8, _>(anyhow::anyhow!("database is locked"))), None);
-        assert!(marks.moved(cur), "the change is still pending after a failed build");
+        assert!(marks.due(cur), "the change is still pending after a failed build");
         assert_eq!(marks.look(cur, || Ok(7)), Some(7));
-        assert!(!marks.moved(cur), "read once it succeeded");
-        assert!(marks.moved((1, "fp-2", 0)) && marks.moved((2, "fp-1", 0)) && marks.moved((1, "fp-1", 3)));
+        assert!(!marks.due(cur), "read once it succeeded");
+        assert!(marks.due((1, "fp-2", 0)) && marks.due((2, "fp-1", 0)) && marks.due((1, "fp-1", 3)));
+    }
+
+    /// #543 (review #1510 finding 1): a read called for by new chat or the first pass, with the marks unchanged,
+    /// stays owed after it fails, and is no longer owed once one succeeds.
+    #[test]
+    fn a_failed_stream_build_with_unchanged_marks_stays_owed() {
+        let mut marks = StreamMarks::default();
+        let cur = (1, "fp-1", 0);
+        assert_eq!(marks.look(cur, || Ok(())), Some(()));
+        assert!(!marks.due(cur), "nothing moved");
+        // New chat (or the first pass) calls for a read although no mark moved; the build fails.
+        assert_eq!(marks.look(cur, || Err::<(), _>(anyhow::anyhow!("database is locked"))), None);
+        assert!(marks.due(cur), "the failed read is still owed on the next pass, with no new chat");
+        assert_eq!(marks.look(cur, || Ok(())), Some(()));
+        assert!(!marks.due(cur));
     }
 
     #[test]

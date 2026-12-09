@@ -47,24 +47,31 @@ async function tellClients(msg) {
 // answer into an error.
 // Writes go one after another through a single chain: the "is a later one seen?" check, the comparison and the
 // write of one navigation all finish before the next navigation's begin, so two writes can never complete out of order.
-let SHELL_SEQ = 0, SHELL_SEEN = 0, SHELL_WRITES = Promise.resolve();
-function storeShell(cache, seq, res) {
-  const run = SHELL_WRITES.then(() => storeShellNow(cache, seq, res));
-  SHELL_WRITES = run.catch(() => {});
-  return run;
+// The same ordering keeps the manifest's refreshes in order.
+function orderedWrites() {
+  let seq = 0, seen = 0, chain = Promise.resolve();
+  return {
+    next: () => ++seq,
+    // Runs write() for request number n unless a later one has already been seen; n is seen once write() succeeds.
+    store(n, write) {
+      const run = chain.then(async () => { if (n < seen) return; await write(); seen = n; });
+      chain = run.catch(() => {});
+      return chain;
+    },
+  };
 }
-async function storeShellNow(cache, seq, res) {
-  try {
-    if (seq < SHELL_SEEN) return;
+const SHELL_WRITES = orderedWrites();
+function storeShell(cache, seq, res) {
+  let tell = false;
+  return SHELL_WRITES.store(seq, async () => {
     const stored = await cache.match('/');
     const changed = stored ? await shellChanged(stored, res.clone()) : true;
     if (changed) await cache.put('/', res);
-    SHELL_SEEN = seq;
-    if (changed && stored) await tellClients({ type: 'shell-updated' });
-  } catch (_) {}
+    tell = changed && !!stored;
+  }).then(() => (tell ? tellClients({ type: 'shell-updated' }).catch(() => {}) : undefined));
 }
 async function shellResponse(event) {
-  const seq = ++SHELL_SEQ;
+  const seq = SHELL_WRITES.next();
   const cache = await caches.open(SHELL_CACHE);
   const cached = await cache.match('/');
   const live = fetch(event.request).then((res) => {
@@ -108,26 +115,43 @@ async function snapshotResponse(event) {
   }
 }
 
-// Cached first, refreshed behind it. `key` is where the copy is kept: the request itself, or a plain path; a copy
-// kept under a plain path drops any copy of that path stored under a query (an older ?v=).
-async function staticResponse(event, key = event.request) {
+// Cached first, refreshed behind it.
+async function staticResponse(event) {
   const request = event.request;
   const cache = await caches.open(SHELL_CACHE);
-  const cached = await cache.match(key);
+  const cached = await cache.match(request);
   const live = fetch(request).then((res) => {
-    if (res && res.ok) {
-      const copy = res.clone();
-      event.waitUntil((async () => {
-        if (typeof key === 'string') {
-          for (const k of await cache.keys()) { const u = new URL(k.url); if (u.pathname === key && u.search) await cache.delete(k); }
-        }
-        await cache.put(key, copy);
-      })().catch(() => {}));
-    }
+    if (res && res.ok) { const copy = res.clone(); event.waitUntil(Promise.resolve().then(() => cache.put(request, copy)).catch(() => {})); }
     return res;
   });
   if (!cached) return live;
   event.waitUntil(live.catch(() => {})); // refresh in the background; offline is not an error here
+  return cached;
+}
+
+// The manifest carries the workspace's name, which can change without a new build: it is never final. It is kept
+// under its plain path, cached first and refreshed behind it. A copy that an older worker kept under a ?v= address
+// still answers until the plain one is written, and is dropped only after that write succeeded. Refreshes are
+// numbered and written in order, so a slow, older answer never replaces a newer name.
+const MANIFEST = '/manifest.webmanifest', MANIFEST_WRITES = orderedWrites();
+async function manifestResponse(event) {
+  const n = MANIFEST_WRITES.next();
+  const cache = await caches.open(SHELL_CACHE);
+  const versioned = async () => (await cache.keys()).filter((k) => { const u = new URL(k.url); return u.pathname === MANIFEST && u.search; });
+  let cached = await cache.match(MANIFEST);
+  if (!cached) { const old = (await versioned())[0]; if (old) cached = await cache.match(old); }
+  const live = fetch(event.request).then((res) => {
+    if (res && res.ok) {
+      const copy = res.clone();
+      event.waitUntil(MANIFEST_WRITES.store(n, async () => {
+        await cache.put(MANIFEST, copy);
+        for (const k of await versioned()) await cache.delete(k);
+      }));
+    }
+    return res;
+  });
+  if (!cached) return live;
+  event.waitUntil(live.catch(() => {}));
   return cached;
 }
 
@@ -174,7 +198,7 @@ self.addEventListener('fetch', (event) => {
     event.respondWith(snapshotResponse(event)); // kept under one key whichever shape the page asked for
   } else if (url.pathname === '/manifest.webmanifest') {
     // It carries the workspace's name, which can change without a new build: never final, kept under its plain path.
-    event.respondWith(staticResponse(event, url.pathname));
+    event.respondWith(manifestResponse(event));
   } else if (/^\/(icon-\d+|apple-touch-icon)\.png$/.test(url.pathname)) {
     event.respondWith(/^\?v=[0-9a-f]{12}$/.test(url.search) ? versionedResponse(event) : staticResponse(event));
   }
