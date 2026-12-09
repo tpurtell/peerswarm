@@ -131,21 +131,27 @@ async function staticResponse(event) {
 
 // The manifest carries the workspace's name, which can change without a new build: it is never final. It is kept
 // under its plain path, cached first and refreshed behind it. A copy that an older worker kept under a ?v= address
-// still answers until the plain one is written, and is dropped only after that write succeeded. Refreshes are
-// numbered and written in order, so a slow, older answer never replaces a newer name.
+// still answers until the plain one is written, and is dropped only after that write succeeded (best effort: only a
+// failed write of the plain copy keeps a refresh from counting as seen). Refreshes are numbered and written in order,
+// so a slow, older answer never replaces a newer name.
 const MANIFEST = '/manifest.webmanifest', MANIFEST_WRITES = orderedWrites();
 async function manifestResponse(event) {
   const n = MANIFEST_WRITES.next();
   const cache = await caches.open(SHELL_CACHE);
   const versioned = async () => (await cache.keys()).filter((k) => { const u = new URL(k.url); return u.pathname === MANIFEST && u.search; });
   let cached = await cache.match(MANIFEST);
-  if (!cached) { const old = (await versioned())[0]; if (old) cached = await cache.match(old); }
+  if (!cached) {
+    const old = (await versioned())[0];
+    if (old) cached = await cache.match(old);
+    // Another refresh may have written the plain copy and dropped the old one meanwhile.
+    if (!cached) cached = await cache.match(MANIFEST);
+  }
   const live = fetch(event.request).then((res) => {
     if (res && res.ok) {
       const copy = res.clone();
       event.waitUntil(MANIFEST_WRITES.store(n, async () => {
         await cache.put(MANIFEST, copy);
-        for (const k of await versioned()) await cache.delete(k);
+        try { for (const k of await versioned()) await cache.delete(k); } catch (_) {}
       }));
     }
     return res;

@@ -501,6 +501,24 @@ await test('worker: after an upgrade, offline, the manifest kept under an old ?v
   assert.deepEqual([...m.keys()], ['https://ps.test/manifest.webmanifest?v=aaaaaaaaaaaa'], 'a failed write keeps the old copy');
   online = false; g = w.get('/manifest.webmanifest'); assert.equal(await (await g.answer).text(), '{"name":"old"}'); await g.done();
 });
+await test('worker: a newer manifest that was written counts even if dropping the old ?v= copy fails', async () => {
+  const answers = []; const w = worker({ net: () => new Promise((r) => answers.push(r)) }); const st = w.store('peerswarm-shell-v5');
+  await st.put('/manifest.webmanifest?v=aaaaaaaaaaaa', new Response('{"name":"v1"}', { status: 200 }));
+  const m = w.stores.get('peerswarm-shell-v5'); m.delete = () => { throw new Error('delete failed'); };
+  const first = w.get('/manifest.webmanifest'), second = w.get('/manifest.webmanifest'); await first.answer; await second.answer; await settle();
+  answers[1](new Response('{"name":"v3"}', { status: 200 })); await second.done(); await settle();   // written; the cleanup fails
+  answers[0](new Response('{"name":"v2"}', { status: 200 })); await first.done(); await settle();    // the earlier one answers late
+  assert.equal(await (await st.match('/manifest.webmanifest')).text(), '{"name":"v3"}');
+});
+await test('worker: offline, a manifest written by another refresh while this one looked for the old ?v= copy still answers', async () => {
+  const w = worker({ net: async () => { throw new Error('offline'); } }); const st = w.store('peerswarm-shell-v5');
+  await st.put('/manifest.webmanifest?v=aaaaaaaaaaaa', new Response('{"name":"old"}', { status: 200 }));
+  const m = w.stores.get('peerswarm-shell-v5'), realKeys = m.keys.bind(m);
+  // Between this request's miss on the plain path and its look for the old copy, another refresh writes the plain
+  // copy and drops the old one.
+  m.keys = () => { m.keys = realKeys; m.set('https://ps.test/manifest.webmanifest', new Response('{"name":"new"}', { status: 200 })); m.delete('https://ps.test/manifest.webmanifest?v=aaaaaaaaaaaa'); return realKeys(); };
+  const g = w.get('/manifest.webmanifest'); assert.equal(await (await g.answer).text(), '{"name":"new"}'); await g.done();
+});
 await test('worker: overlapping manifest refreshes: a slow, older answer never replaces a newer name', async () => {
   const answers = []; const w = worker({ net: () => new Promise((r) => answers.push(r)) }); const st = w.store('peerswarm-shell-v5');
   await st.put('/manifest.webmanifest', new Response('{"name":"v1"}', { status: 200 }));
