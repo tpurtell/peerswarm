@@ -37095,3 +37095,295 @@ plan_usd = 200
 
     let _ = tmux::stop_peers(&ws, &conn, Some("claude"), true, true);
 }
+
+/// #534 (API contract rev 4, sections 11-13): no console frames on a `panes=0` stream; `/api/panes/stream` sends a
+/// pane whole once and then only the changed lines, redacted; `/api/panes` filters by peer and form and answers
+/// `If-None-Match` with 304 while staying `no-store`.
+#[test]
+fn test_534_pane_feed_stream_deltas_filter_and_etag() {
+    use peerswarm::{push, server};
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::{TcpListener, TcpStream};
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::sync::Arc;
+
+    let (_tmp, root) = setup_temp_repo();
+    let ws = Workspace::discover(Some(&root)).unwrap();
+    state::init_workspace(&ws, true).unwrap();
+    let conn = open_workspace_db(&ws).unwrap();
+    let keys = push::ensure_operator_keys(&ws).unwrap();
+    let caps = server::build_snapshot_json_opts(&ws, true, false).unwrap();
+    assert!(caps.contains("\"panes.stream\""), "the snapshot names the capability");
+
+    // Built at run time so secret scanners never see a literal; the redactor must cut it from every form.
+    let secret = ["glp", "at-PaneFeedSecret534xyz"].concat();
+    let screen = |spin: &str, tail: &str| -> (String, String) {
+        let mut plain: Vec<String> = (0..30).map(|i| format!("row {i}")).collect();
+        plain[3] = format!("token {secret} here");
+        plain[28] = format!("working {spin}");
+        plain.extend(tail.split('\n').filter(|l| !l.is_empty()).map(str::to_string));
+        let ansi: Vec<String> = plain.iter().map(|l| format!("\u{1b}[32m{l}\u{1b}[0m")).collect();
+        (ansi.join("\n"), plain.join("\n"))
+    };
+    let put = |peer: &str, hash: &str, at: &str, text: &(String, String)| {
+        conn.execute(
+            "INSERT INTO pane_snapshots (peer_id, ansi_content, plain_content, width, height, content_hash, updated_at)
+             VALUES (?1, ?2, ?3, 80, 50, ?4, ?5)
+             ON CONFLICT(peer_id) DO UPDATE SET ansi_content = excluded.ansi_content, plain_content = excluded.plain_content,
+               content_hash = excluded.content_hash, updated_at = excluded.updated_at",
+            rusqlite::params![peer, text.0, text.1, hash, at],
+        )
+        .unwrap();
+    };
+    put("agy", "h1", "2026-12-09T05:00:00Z", &screen("⠋ 1s", ""));
+    put("claude", "c1", "2026-12-09T05:00:00Z", &screen("claude 1", ""));
+    put("codex", "x1", "2026-12-09T05:00:00Z", &screen("codex 1", ""));
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let version = Arc::new(AtomicU64::new(1));
+    let srv = {
+        let (ws_c, stop_c, ver_c) = (ws.clone(), Arc::clone(&stop), Arc::clone(&version));
+        std::thread::spawn(move || {
+            let _ = server::serve_listener(listener, ws_c, stop_c, ver_c);
+        })
+    };
+    let get_as = |path: &str, auth: &str, extra: &str| -> (String, String) {
+        let mut c = TcpStream::connect(addr).unwrap();
+        c.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        c.write_all(format!("GET {path} HTTP/1.1\r\nHost: localhost\r\n{auth}{extra}\r\n").as_bytes()).unwrap();
+        let mut raw = Vec::new();
+        let _ = c.read_to_end(&mut raw);
+        let raw = String::from_utf8_lossy(&raw).to_string();
+        let (h, b) = raw.split_once("\r\n\r\n").unwrap_or((raw.as_str(), ""));
+        (h.to_string(), b.to_string())
+    };
+    let auth = format!("X-Operator-Token: {}\r\n", keys.operator_token);
+    let get = |path: &str, extra: &str| get_as(path, &auth, extra);
+    let header = |h: &str, name: &str| -> Option<String> {
+        h.lines().find_map(|l| l.split_once(": ").filter(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v.to_string()))
+    };
+    let open = |path: &str| -> BufReader<TcpStream> {
+        let s = TcpStream::connect(addr).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(8))).unwrap();
+        (&s).write_all(format!("GET {path} HTTP/1.1\r\nHost: localhost\r\n{auth}\r\n").as_bytes()).unwrap();
+        let mut rdr = BufReader::new(s);
+        let mut status = String::new();
+        rdr.read_line(&mut status).unwrap();
+        assert!(status.starts_with("HTTP/1.1 200"), "{path}: {status}");
+        let mut line = String::new();
+        loop {
+            line.clear();
+            rdr.read_line(&mut line).unwrap();
+            if line.trim().is_empty() {
+                break;
+            }
+        }
+        rdr
+    };
+    // The next event; keepalive comments are skipped. `None` when nothing arrives within the read timeout.
+    fn next_event(rdr: &mut BufReader<TcpStream>) -> Option<(String, serde_json::Value)> {
+        let (mut ev, mut data, mut line) = (String::new(), String::new(), String::new());
+        loop {
+            line.clear();
+            match rdr.read_line(&mut line) {
+                Ok(0) | Err(_) => return None,
+                Ok(_) => {}
+            }
+            let t = line.trim_end_matches(&['\r', '\n'][..]);
+            if t.is_empty() {
+                if !ev.is_empty() {
+                    return Some((ev, serde_json::from_str(&data).unwrap()));
+                }
+            } else if let Some(rest) = t.strip_prefix("event: ") {
+                ev = rest.to_string();
+            } else if let Some(rest) = t.strip_prefix("data: ") {
+                data = rest.to_string();
+            }
+        }
+    }
+    // What the page does with a delta (contract section 12): edits from the last to the first, then the two checks.
+    fn apply(old: &str, d: &serde_json::Value) -> String {
+        let mut lines: Vec<String> = old.split('\n').map(str::to_string).collect();
+        for op in d["ops"].as_array().unwrap().iter().rev() {
+            let (start, del) = (op[0].as_u64().unwrap() as usize, op[1].as_u64().unwrap() as usize);
+            let ins: Vec<String> = op[2].as_array().unwrap().iter().map(|l| l.as_str().unwrap().to_string()).collect();
+            lines.splice(start..start + del, ins);
+        }
+        let new = lines.join("\n");
+        assert_eq!(d["lines"].as_u64(), Some(lines.len() as u64));
+        assert_eq!(d["units"].as_u64(), Some(new.encode_utf16().count() as u64));
+        new
+    }
+
+    // --- Section 13: /api/panes, whole, filtered, and with a tag ---
+    let (h_all, b_all) = get("/api/panes", "");
+    assert!(h_all.starts_with("HTTP/1.1 200 OK"), "{h_all}");
+    assert_eq!(header(&h_all, "Cache-Control").as_deref(), Some("no-store"), "console text is never stored: {h_all}");
+    let tag_all = header(&h_all, "ETag").expect("ETag on /api/panes");
+    assert!(tag_all.starts_with("W/\"") && tag_all.len() == 3 + 16 + 1, "{tag_all}");
+    let all: serde_json::Value = serde_json::from_str(&b_all).unwrap();
+    assert_eq!(all["panes"].as_object().unwrap().len(), 3);
+    for p in ["agy", "claude", "codex"] {
+        let pane = &all["panes"][p];
+        assert!(pane["ansi_content"].is_string() && pane["plain_content"].is_string(), "today's body keeps both forms");
+        assert_eq!((pane["width"].as_i64(), pane["height"].as_i64(), pane["peer_id"].as_str()), (Some(80), Some(50), Some(p)));
+    }
+    assert_eq!(all["redaction_rev"].as_str().map(str::len), Some(16));
+    assert!(!b_all.contains(&secret), "the unfiltered body is redacted");
+    let (h_f, b_f) = get("/api/panes?peers=codex,agy&form=plain", "");
+    let f: serde_json::Value = serde_json::from_str(&b_f).unwrap();
+    assert_eq!(f["panes"].as_object().unwrap().keys().map(String::as_str).collect::<Vec<_>>(), vec!["agy", "codex"]);
+    assert!(f["panes"]["agy"].get("ansi_content").is_none() && f["panes"]["agy"]["plain_content"].is_string());
+    assert_eq!(f["panes"]["agy"]["plain_content"], all["panes"]["agy"]["plain_content"]);
+    assert!(!b_f.contains(&secret));
+    let tag_f = header(&h_f, "ETag").unwrap();
+    assert_ne!(tag_f, tag_all, "the tag covers the filter");
+    assert_ne!(header(&get("/api/panes?peers=agy,codex&form=ansi", "").0, "ETag").unwrap(), tag_f, "and the form");
+    assert_eq!(header(&get("/api/panes?peers=agy,codex&form=plain", "").0, "ETag").unwrap(), tag_f, "but not the order of the ids");
+    let a_only: serde_json::Value = serde_json::from_str(&get("/api/panes?form=ansi", "").1).unwrap();
+    assert!(a_only["panes"]["claude"].get("plain_content").is_none() && a_only["panes"]["claude"]["ansi_content"].is_string());
+    assert_eq!(a_only["panes"].as_object().unwrap().len(), 3);
+    let none: serde_json::Value = serde_json::from_str(&get("/api/panes?peers=nobody", "").1).unwrap();
+    assert_eq!(none["panes"], serde_json::json!({}));
+    for (path, tag) in [("/api/panes", &tag_all), ("/api/panes?peers=codex,agy&form=plain", &tag_f)] {
+        let (h, b) = get(path, &format!("If-None-Match: {tag}\r\n"));
+        assert!(h.starts_with("HTTP/1.1 304 Not Modified\r\n") && b.is_empty(), "{path}: {h}");
+        assert_eq!(header(&h, "ETag").as_ref(), Some(tag));
+        assert_eq!(header(&h, "Cache-Control").as_deref(), Some("no-store"));
+        assert!(get(path, "If-None-Match: W/\"0000000000000000\"\r\n").0.starts_with("HTTP/1.1 200"));
+    }
+    assert!(get("/api/panes", &format!("If-None-Match: {tag_f}\r\n")).0.starts_with("HTTP/1.1 200"), "another filter's tag is not this body's");
+    assert_eq!(header(&get("/api/panes", "Accept-Encoding: gzip\r\n").0, "Content-Encoding").as_deref(), Some("gzip"));
+    // A tag is checked only after the credentials: without them there is no 304 and no tag.
+    for path in ["/api/panes", "/api/panes?peers=agy", "/api/panes/stream?peers=agy"] {
+        for bad_auth in ["", "X-Operator-Token: wrong\r\n"] {
+            let (h, b) = get_as(path, bad_auth, &format!("If-None-Match: {tag_all}\r\n"));
+            assert!(h.starts_with("HTTP/1.1 401") || h.starts_with("HTTP/1.1 403"), "{path} without credentials: {h}");
+            assert!(header(&h, "ETag").is_none() && !b.contains("row 1") && !b.contains("event:"), "{path}: {h} {b}");
+        }
+    }
+    for bad in [
+        "/api/panes?peers=", "/api/panes?peers=a%20b", "/api/panes?peers=agy,", "/api/panes?form=raw", "/api/panes?peers=agy&form=",
+        "/api/panes/stream", "/api/panes/stream?peers=", "/api/panes/stream?form=ansi", "/api/panes/stream?peers=a/b",
+        "/api/panes/stream?peers=agy&form=html",
+    ] {
+        let (h, b) = get(bad, "");
+        assert!(h.starts_with("HTTP/1.1 400"), "{bad}: {h}");
+        assert!(b.contains("\"error\""), "{bad}: {b}");
+    }
+
+    // --- Section 11: a `panes=0` stream never carries console frames; without it, as before ---
+    let mut quiet = open("/api/stream?slim=1&hb=1&bounded=1&panes=0");
+    let mut legacy = open("/api/stream?slim=1&hb=1&bounded=1");
+    assert_eq!(next_event(&mut quiet).unwrap().0, "tick");
+    assert_eq!(next_event(&mut legacy).unwrap().0, "tick");
+    let (ev, d) = next_event(&mut legacy).unwrap();
+    assert_eq!(ev, "panes", "today's stream still sends every pane");
+    assert_eq!(d["panes"].as_object().unwrap().len(), 3);
+
+    // --- Section 12: the pane stream ---
+    let mut feed = open("/api/panes/stream?peers=claude,agy&form=ansi");
+    let mut ansi: std::collections::BTreeMap<String, String> = Default::default();
+    let mut hash: std::collections::BTreeMap<String, String> = Default::default();
+    for want in ["agy", "claude"] {
+        let (ev, d) = next_event(&mut feed).unwrap();
+        assert_eq!((ev.as_str(), d["peer_id"].as_str()), ("pane", Some(want)), "whole panes first, in id order");
+        assert!(d.get("plain_content").is_none(), "only the asked form");
+        assert_eq!(d["ansi_content"], all["panes"][want]["ansi_content"], "the same redacted text as /api/panes");
+        assert_eq!(d["redaction_rev"], all["redaction_rev"]);
+        assert_eq!((d["width"].as_i64(), d["height"].as_i64()), (Some(80), Some(50)));
+        ansi.insert(want.to_string(), d["ansi_content"].as_str().unwrap().to_string());
+        hash.insert(want.to_string(), d["content_hash"].as_str().unwrap().to_string());
+    }
+    let (ev, d) = next_event(&mut feed).unwrap();
+    assert_eq!((ev.as_str(), d), ("ready", serde_json::json!({ "peers": ["agy", "claude"] })));
+    assert!(!ansi["agy"].contains(&secret) && ansi["agy"].contains("row 5"));
+
+    // One line of agy's screen changes: a small delta for agy only; codex (not asked for) changes too and is not sent.
+    put("agy", "h2", "2026-12-09T05:00:04Z", &screen("⠙ 2s 😀", ""));
+    put("codex", "x2", "2026-12-09T05:00:04Z", &screen("codex 2", ""));
+    version.fetch_add(1, Ordering::Relaxed);
+    let (ev, d) = next_event(&mut feed).unwrap();
+    assert_eq!(ev, "pane_delta", "{d}");
+    assert_eq!((d["peer_id"].as_str(), d["base_hash"].as_str(), d["content_hash"].as_str()), (Some("agy"), Some("h1"), Some("h2")));
+    assert_eq!(d["updated_at"], "2026-12-09T05:00:04Z");
+    assert!(d.get("plain").is_none());
+    assert_eq!(d["ansi"]["ops"].as_array().unwrap().len(), 1);
+    assert_eq!((d["ansi"]["ops"][0][0].as_u64(), d["ansi"]["ops"][0][1].as_u64()), (Some(28), Some(1)));
+    assert!(d.to_string().len() < 420, "one changed line stays small: {}", d.to_string().len());
+    let agy2 = apply(&ansi["agy"], &d["ansi"]);
+    let now: serde_json::Value = serde_json::from_str(&get("/api/panes?peers=agy&form=ansi", "").1).unwrap();
+    assert_eq!(now["panes"]["agy"]["ansi_content"].as_str(), Some(agy2.as_str()), "the page's text equals the server's");
+    assert!(agy2.contains("😀") && !agy2.contains(&secret));
+
+    // New output scrolls in (two more lines, and the secret printed again): still a delta, and still redacted.
+    put("agy", "h3", "2026-12-09T05:00:08Z", &screen("⠙ 2s 😀", &format!("out 1\nagain {secret}\n")));
+    let (ev, d) = next_event(&mut feed).unwrap();
+    assert_eq!(ev, "pane_delta");
+    assert_eq!((d["base_hash"].as_str(), d["content_hash"].as_str()), (Some("h2"), Some("h3")));
+    assert!(!d.to_string().contains(&secret), "a delta never carries a secret: {d}");
+    let agy3 = apply(&agy2, &d["ansi"]);
+    let now: serde_json::Value = serde_json::from_str(&get("/api/panes?peers=agy&form=ansi", "").1).unwrap();
+    assert_eq!(now["panes"]["agy"]["ansi_content"].as_str(), Some(agy3.as_str()));
+    assert_eq!(agy3.split('\n').count(), 32);
+
+    // Only the capture time moves: a tiny panes_meta, and no text.
+    conn.execute("UPDATE pane_snapshots SET updated_at = '2026-12-09T05:00:12Z' WHERE peer_id IN ('claude', 'codex')", []).unwrap();
+    let (ev, d) = next_event(&mut feed).unwrap();
+    assert_eq!(ev, "panes_meta");
+    assert_eq!(d["updated_at"], serde_json::json!({ "claude": "2026-12-09T05:00:12Z" }), "named peers only");
+    assert_eq!(d["redaction_rev"], all["redaction_rev"]);
+    // The tag of /api/panes ignores the capture time too.
+    let (h, _) = get("/api/panes?peers=claude", "");
+    let (h2, _) = get("/api/panes?peers=claude", &format!("If-None-Match: {}\r\n", header(&h, "ETag").unwrap()));
+    assert!(h2.starts_with("HTTP/1.1 304"));
+
+    // Everything on claude's screen changes: the whole pane is smaller than its delta, so it is sent whole.
+    let other: Vec<String> = (0..12).map(|i| format!("new {i}")).collect();
+    put("claude", "c2", "2026-12-09T05:00:16Z", &(other.join("\n"), other.join("\n")));
+    let (ev, d) = next_event(&mut feed).unwrap();
+    assert_eq!((ev.as_str(), d["peer_id"].as_str(), d["content_hash"].as_str()), ("pane", Some("claude"), Some("c2")));
+    assert_eq!(d["ansi_content"].as_str(), Some(other.join("\n").as_str()));
+
+    // A pane row that disappears is announced, and one that comes back is sent whole.
+    conn.execute("DELETE FROM pane_snapshots WHERE peer_id = 'claude'", []).unwrap();
+    assert_eq!(next_event(&mut feed).unwrap(), ("pane_gone".to_string(), serde_json::json!({ "peer_id": "claude" })));
+    put("claude", "c3", "2026-12-09T05:00:20Z", &(other.join("\n"), other.join("\n")));
+    let (ev, d) = next_event(&mut feed).unwrap();
+    assert_eq!((ev.as_str(), d["content_hash"].as_str()), ("pane", Some("c3")));
+
+    // form=both sends both texts; a peer with no row yet is accepted and starts when its row appears.
+    let mut both = open("/api/panes/stream?peers=later,codex");
+    let (ev, d) = next_event(&mut both).unwrap();
+    assert_eq!((ev.as_str(), d["peer_id"].as_str()), ("pane", Some("codex")));
+    assert!(d["ansi_content"].is_string() && d["plain_content"].is_string());
+    let (codex_ansi, codex_plain) = (d["ansi_content"].as_str().unwrap().to_string(), d["plain_content"].as_str().unwrap().to_string());
+    assert_eq!(next_event(&mut both).unwrap(), ("ready".to_string(), serde_json::json!({ "peers": ["codex"] })));
+    conn.execute_batch("BEGIN IMMEDIATE").unwrap(); // both rows in one write, so one pass of the stream sees both
+    put("later", "l1", "2026-12-09T05:00:24Z", &screen("later", ""));
+    put("codex", "x3", "2026-12-09T05:00:24Z", &screen("codex 3", ""));
+    conn.execute_batch("COMMIT").unwrap();
+    let (ev, d) = next_event(&mut both).unwrap();
+    assert_eq!((ev.as_str(), d["peer_id"].as_str()), ("pane_delta", Some("codex")));
+    let now: serde_json::Value = serde_json::from_str(&get("/api/panes?peers=codex", "").1).unwrap();
+    assert_eq!(now["panes"]["codex"]["ansi_content"].as_str(), Some(apply(&codex_ansi, &d["ansi"]).as_str()));
+    assert_eq!(now["panes"]["codex"]["plain_content"].as_str(), Some(apply(&codex_plain, &d["plain"]).as_str()));
+    let (ev, d) = next_event(&mut both).unwrap();
+    assert_eq!((ev.as_str(), d["peer_id"].as_str()), ("pane", Some("later")));
+
+    // All this time the `panes=0` stream saw ticks at most: never a pane event.
+    version.fetch_add(1, Ordering::Relaxed);
+    quiet.get_ref().set_read_timeout(Some(Duration::from_millis(2600))).unwrap();
+    let mut seen = Vec::new();
+    while let Some((ev, _)) = next_event(&mut quiet) {
+        seen.push(ev);
+    }
+    assert!(!seen.is_empty() && seen.iter().all(|e| e == "tick"), "panes=0 stream events: {seen:?}");
+
+    stop.store(true, Ordering::Relaxed);
+    drop((feed, both, quiet, legacy));
+    let _ = TcpStream::connect(addr);
+    let _ = srv.join();
+}

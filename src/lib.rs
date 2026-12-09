@@ -23,6 +23,7 @@ pub mod models;
 pub mod ocr;
 pub mod operator;
 pub mod own_pr;
+pub mod pane_feed;
 pub mod pm;
 pub mod proc_util;
 pub mod prompt_alerts;

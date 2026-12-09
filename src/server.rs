@@ -11,6 +11,7 @@ use crate::mail;
 use crate::merge;
 use crate::models::{now_iso, GpuSnapshotRecord, PaneSnapshotRecord};
 use crate::operator;
+use crate::pane_feed;
 use crate::pm;
 use crate::prompt_alerts;
 use crate::push;
@@ -33,7 +34,7 @@ use flate2::Compression;
 use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
 use serde::Serialize;
 use std::collections::hash_map::DefaultHasher;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::hash::{Hash, Hasher};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -2182,18 +2183,15 @@ pub(crate) fn handle_connection(
             ),
             Err(e) => write_json_error(&mut stream, 500, &e.to_string()),
         },
-        "/api/panes" => match build_panes_json(&ws) {
-            Ok(body) => write_response_with_opt_cookie(
-                &mut stream,
-                200,
-                "OK",
-                "application/json",
-                body.as_bytes(),
-                accept_gzip,
-                renew_cookie.as_deref(),
-            ),
-            Err(e) => write_json_error(&mut stream, 500, &e.to_string()),
-        },
+        "/api/panes" => serve_panes(&mut stream, &ws, query, &if_none_match_hdr, accept_gzip, renew_cookie.as_deref()),
+        "/api/panes/stream" => {
+            let (peers, form) = match pane_query(query) {
+                Ok((Some(peers), form)) => (peers, form),
+                Ok((None, _)) => return write_json_error(&mut stream, 400, "missing ?peers= parameter"),
+                Err(msg) => return write_json_error(&mut stream, 400, msg),
+            };
+            handle_panes_sse_stream(&mut stream, &ws, &stop, &peers, form, renew_cookie.as_deref(), sse_auth.as_ref())
+        }
         "/api/budget" => match build_budget_json(&ws) {
             Ok(body) => write_response_with_opt_cookie(
                 &mut stream,
@@ -2253,6 +2251,8 @@ pub(crate) fn handle_connection(
         "/api/stream" => {
             let variant = snapshot_variant(query);
             let tick_mode = parse_bool_param(query, "hb");
+            // Contract rev 4 §11 (#534): `panes=0` means this stream carries no console frames.
+            let with_panes = parse_query_param(query, "panes").as_deref() != Some("0");
             handle_sse_stream(
                 &mut stream,
                 &ws,
@@ -2260,6 +2260,7 @@ pub(crate) fn handle_connection(
                 &version,
                 variant,
                 tick_mode,
+                with_panes,
                 renew_cookie.as_deref(),
                 sse_auth.as_ref(),
             )
@@ -2520,6 +2521,7 @@ fn handle_sse_stream(
     version: &Arc<AtomicU64>,
     variant: snapshot_hub::Variant,
     tick_mode: bool,
+    with_panes: bool,
     renew_cookie: Option<&str>,
     sse_auth: Option<&SseStreamAuth>,
 ) -> Result<()> {
@@ -2698,11 +2700,12 @@ fn handle_sse_stream(
                     break;
                 }
             }
-            if let Ok(delta) = poll_panes_delta(
-                ws,
-                last_pane_hash.as_deref(),
-                last_pane_updated_at.as_ref(),
-            ) {
+            let pane_delta = if with_panes {
+                poll_panes_delta(ws, last_pane_hash.as_deref(), last_pane_updated_at.as_ref()).ok()
+            } else {
+                None // `panes=0`: the pane rows are not even read
+            };
+            if let Some(delta) = pane_delta {
                 match delta {
                     PanesDelta::Unchanged => {}
                     PanesDelta::MetaOnly {
@@ -3376,6 +3379,7 @@ fn build_snapshot_variant(ws: &Workspace, variant: snapshot_hub::Variant) -> Res
         "session",
         "search",
         "auth.session",
+        "panes.stream",
         "budget.notices",
         "budget.refresh",
         "budget.openrouter_refresh",
@@ -4888,6 +4892,50 @@ fn serialize_pane_rows(
     }))?)
 }
 
+fn read_pane_meta(tx: &Transaction<'_>) -> Result<Vec<PaneMetaRow>> {
+    let mut stmt = tx.prepare(
+        "SELECT peer_id, content_hash, width, height, updated_at
+         FROM pane_snapshots ORDER BY peer_id",
+    )?;
+    let iter = stmt.query_map([], |r| {
+        Ok(PaneMetaRow {
+            peer_id: r.get(0)?,
+            content_hash: r.get(1)?,
+            width: r.get(2)?,
+            height: r.get(3)?,
+            updated_at: r.get(4)?,
+        })
+    })?;
+    let mut out = Vec::new();
+    for r in iter {
+        out.push(r?);
+    }
+    Ok(out)
+}
+
+fn read_pane_bodies(tx: &Transaction<'_>) -> Result<Vec<PaneSnapshotRecord>> {
+    let mut stmt = tx.prepare(
+        "SELECT peer_id, ansi_content, plain_content, width, height, content_hash, updated_at
+         FROM pane_snapshots ORDER BY peer_id",
+    )?;
+    let iter = stmt.query_map([], |r| {
+        Ok(PaneSnapshotRecord {
+            peer_id: r.get(0)?,
+            ansi_content: r.get(1)?,
+            plain_content: r.get(2)?,
+            width: r.get(3)?,
+            height: r.get(4)?,
+            content_hash: r.get(5)?,
+            updated_at: r.get(6)?,
+        })
+    })?;
+    let mut out = Vec::new();
+    for r in iter {
+        out.push(r?);
+    }
+    Ok(out)
+}
+
 /// Two-phase pane check inside ONE SQLite `BEGIN DEFERRED` read transaction:
 /// 1. Read lightweight metadata (`peer_id, content_hash, width, height, updated_at`) and hash
 ///    with the deterministic `redaction_rev` of active secret literals.
@@ -4900,26 +4948,7 @@ fn poll_panes_delta(
 ) -> Result<PanesDelta> {
     let mut conn = db::open_workspace_db(ws)?;
     let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Deferred)?;
-    let meta_rows: Vec<PaneMetaRow> = {
-        let mut stmt = tx.prepare(
-            "SELECT peer_id, content_hash, width, height, updated_at
-             FROM pane_snapshots ORDER BY peer_id",
-        )?;
-        let iter = stmt.query_map([], |r| {
-            Ok(PaneMetaRow {
-                peer_id: r.get(0)?,
-                content_hash: r.get(1)?,
-                width: r.get(2)?,
-                height: r.get(3)?,
-                updated_at: r.get(4)?,
-            })
-        })?;
-        let mut out = Vec::new();
-        for r in iter {
-            out.push(r?);
-        }
-        out
-    };
+    let meta_rows = read_pane_meta(&tx)?;
     let mut updated_at = BTreeMap::new();
     for m in &meta_rows {
         updated_at.insert(m.peer_id.clone(), m.updated_at.clone());
@@ -4940,28 +4969,7 @@ fn poll_panes_delta(
 
     // Full push required: read bodies inside the exact same read transaction so fingerprint and
     // serialized payload can never diverge across concurrent collector writes.
-    let body_rows: Vec<PaneSnapshotRecord> = {
-        let mut stmt = tx.prepare(
-            "SELECT peer_id, ansi_content, plain_content, width, height, content_hash, updated_at
-             FROM pane_snapshots ORDER BY peer_id",
-        )?;
-        let iter = stmt.query_map([], |r| {
-            Ok(PaneSnapshotRecord {
-                peer_id: r.get(0)?,
-                ansi_content: r.get(1)?,
-                plain_content: r.get(2)?,
-                width: r.get(3)?,
-                height: r.get(4)?,
-                content_hash: r.get(5)?,
-                updated_at: r.get(6)?,
-            })
-        })?;
-        let mut out = Vec::new();
-        for r in iter {
-            out.push(r?);
-        }
-        out
-    };
+    let body_rows = read_pane_bodies(&tx)?;
     let json = serialize_pane_rows(&body_rows, &literals, &redaction_rev)?;
     Ok(PanesDelta::Full {
         fingerprint,
@@ -4975,6 +4983,223 @@ pub fn build_panes_json(ws: &Workspace) -> Result<String> {
         PanesDelta::Full { json, .. } => Ok(json),
         _ => unreachable!("poll_panes_delta(None, None) always returns Full"),
     }
+}
+
+/// `peers=` and `form=` of `/api/panes` and `/api/panes/stream` (contract rev 4 §12-13). `Err` is the 400 text.
+fn pane_query(query: Option<&str>) -> std::result::Result<(Option<Vec<String>>, pane_feed::Form), &'static str> {
+    let peers = match parse_query_param(query, "peers") {
+        Some(v) => Some(pane_feed::parse_peers(&v)?),
+        None => None,
+    };
+    let form = pane_feed::Form::parse(parse_query_param(query, "form").as_deref())?;
+    Ok((peers, form))
+}
+
+/// What `/api/panes` answers: `None` body when the client's `If-None-Match` already names this tag.
+struct PanesAnswer {
+    tag: String,
+    body: Option<String>,
+}
+
+/// `/api/panes[?peers=][&form=]` (contract rev 4 §13): the named panes (all when `peers` is `None`) with the asked
+/// form's text, and a tag made from what the page would draw: content hashes, sizes, the redaction revision and the
+/// filter. `updated_at` alone does not change it. The text is read only when the tag does not match, in the same read
+/// transaction as the tag.
+fn build_panes_answer(
+    ws: &Workspace,
+    peers: Option<&[String]>,
+    form: pane_feed::Form,
+    if_none_match: &str,
+) -> Result<PanesAnswer> {
+    let mut conn = db::open_workspace_db(ws)?;
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Deferred)?;
+    let named = |id: &String| peers.map_or(true, |p| p.contains(id));
+    let meta_rows: Vec<PaneMetaRow> = read_pane_meta(&tx)?.into_iter().filter(|m| named(&m.peer_id)).collect();
+    let literals = sessions::collect_known_secret_literals(ws);
+    let redaction_rev = compute_redaction_rev(&literals);
+    let mut h = DefaultHasher::new();
+    compute_panes_meta_fingerprint(&meta_rows, &redaction_rev).hash(&mut h);
+    form.as_str().hash(&mut h);
+    peers.map(|p| p.join(",")).hash(&mut h);
+    let tag = format!("{:016x}", h.finish());
+    if etag_matches(if_none_match, &tag) {
+        return Ok(PanesAnswer { tag, body: None });
+    }
+    let mut panes = serde_json::Map::new();
+    for mut rec in read_pane_bodies(&tx)?.into_iter().filter(|r| named(&r.peer_id)) {
+        rec.ansi_content = sessions::redact_secrets_with_literals(&rec.ansi_content, &literals);
+        rec.plain_content = sessions::redact_secrets_with_literals(&rec.plain_content, &literals);
+        let id = rec.peer_id.clone();
+        let mut v = serde_json::to_value(rec)?;
+        if let Some(o) = v.as_object_mut() {
+            if !form.ansi() {
+                o.remove("ansi_content");
+            }
+            if !form.plain() {
+                o.remove("plain_content");
+            }
+        }
+        panes.insert(id, v);
+    }
+    let body = serde_json::to_string(&serde_json::json!({
+        "server_time": now_iso(),
+        "redaction_rev": redaction_rev,
+        "panes": panes,
+    }))?;
+    Ok(PanesAnswer { tag, body: Some(body) })
+}
+
+/// `GET /api/panes`: the answer above with `ETag`, `If-None-Match` -> 304, and `Cache-Control: no-store` always
+/// (console text is never kept on the device's disk, so the page sends the tag of the copy it holds in memory).
+fn serve_panes(
+    stream: &mut TcpStream,
+    ws: &Workspace,
+    query: Option<&str>,
+    if_none_match: &str,
+    accept_gzip: bool,
+    cookie: Option<&str>,
+) -> Result<()> {
+    let (peers, form) = match pane_query(query) {
+        Ok(q) => q,
+        Err(msg) => return write_json_error(stream, 400, msg),
+    };
+    let answer = match build_panes_answer(ws, peers.as_deref(), form, if_none_match) {
+        Ok(a) => a,
+        Err(e) => return write_json_error(stream, 500, &e.to_string()),
+    };
+    let etag = format!("W/\"{}\"", answer.tag);
+    let mut h = CacheHeaders { etag: Some(&etag), cache_control: "no-store", encoding: None, vary_encoding: true, cookie };
+    let Some(body) = answer.body else {
+        return write_cacheable(stream, 304, "application/json", b"", &h);
+    };
+    if accept_gzip && body.len() >= 512 {
+        let mut enc = GzEncoder::new(Vec::new(), Compression::fast());
+        if enc.write_all(body.as_bytes()).is_ok() {
+            if let Ok(gz) = enc.finish() {
+                if gz.len() < body.len() {
+                    h.encoding = Some("gzip");
+                    return write_cacheable(stream, 200, "application/json", &gz, &h);
+                }
+            }
+        }
+    }
+    write_cacheable(stream, 200, "application/json", body.as_bytes(), &h)
+}
+
+/// One pass of `/api/panes/stream` (contract rev 4 §12): the SSE frames to send now for the named peers, given what
+/// this stream sent before (`sent`, `sent_rev`), which it updates. Metadata first; the text is read and redacted
+/// only for panes whose screen changed, inside the same read transaction.
+fn pane_feed_pass(
+    ws: &Workspace,
+    peers: &[String],
+    form: pane_feed::Form,
+    sent: &mut BTreeMap<String, pane_feed::PaneText>,
+    sent_rev: &mut Option<String>,
+) -> Result<Vec<String>> {
+    let mut conn = db::open_workspace_db(ws)?;
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Deferred)?;
+    let meta_rows: Vec<PaneMetaRow> = read_pane_meta(&tx)?.into_iter().filter(|m| peers.contains(&m.peer_id)).collect();
+    let literals = sessions::collect_known_secret_literals(ws);
+    let redaction_rev = compute_redaction_rev(&literals);
+    // A new redaction set: nothing sent before can be built on, so every named pane goes whole.
+    let rev_changed = sent_rev.as_deref() != Some(redaction_rev.as_str());
+    let screen_changed =
+        |m: &PaneMetaRow| rev_changed || !sent.get(&m.peer_id).is_some_and(|s| s.same_screen(&m.content_hash, m.width, m.height));
+    let changed: BTreeSet<&str> = meta_rows.iter().filter(|m| screen_changed(m)).map(|m| m.peer_id.as_str()).collect();
+    let bodies = if changed.is_empty() { Vec::new() } else { read_pane_bodies(&tx)? };
+    // Nothing below can fail, so `sent` is either left as it was (an error above) or matches the frames returned.
+    let mut frames = Vec::new();
+
+    let present: BTreeSet<&str> = meta_rows.iter().map(|m| m.peer_id.as_str()).collect();
+    let gone: Vec<String> = sent.keys().filter(|p| !present.contains(p.as_str())).cloned().collect();
+    for peer in gone {
+        sent.remove(&peer);
+        frames.push(format!("event: pane_gone\ndata: {}\n\n", serde_json::json!({ "peer_id": peer })));
+    }
+    for rec in bodies.into_iter().filter(|r| changed.contains(r.peer_id.as_str())) {
+        let cur = pane_feed::PaneText {
+            content_hash: rec.content_hash,
+            width: rec.width,
+            height: rec.height,
+            updated_at: rec.updated_at,
+            ansi: if form.ansi() { sessions::redact_secrets_with_literals(&rec.ansi_content, &literals) } else { String::new() },
+            plain: if form.plain() { sessions::redact_secrets_with_literals(&rec.plain_content, &literals) } else { String::new() },
+        };
+        let prev = if rev_changed { None } else { sent.get(&rec.peer_id) };
+        let (name, data) = pane_feed::event(&rec.peer_id, prev, &cur, form, &redaction_rev);
+        frames.push(format!("event: {name}\ndata: {data}\n\n"));
+        sent.insert(rec.peer_id, cur);
+    }
+    let mut meta_only: BTreeMap<String, String> = BTreeMap::new();
+    for m in meta_rows.iter().filter(|m| !changed.contains(m.peer_id.as_str())) {
+        if let Some(s) = sent.get_mut(&m.peer_id) {
+            if s.updated_at != m.updated_at {
+                s.updated_at = m.updated_at.clone();
+                meta_only.insert(m.peer_id.clone(), m.updated_at.clone());
+            }
+        }
+    }
+    if !meta_only.is_empty() {
+        let meta = serde_json::json!({ "updated_at": meta_only, "redaction_rev": redaction_rev });
+        frames.push(format!("event: panes_meta\ndata: {meta}\n\n"));
+    }
+    *sent_rev = Some(redaction_rev);
+    Ok(frames)
+}
+
+/// `GET /api/panes/stream?peers=&form=` (contract rev 4 §12, #534): the consoles a page has on screen, whole once
+/// and then as line deltas. Same authentication and session re-checks as `/api/stream`.
+fn handle_panes_sse_stream(
+    stream: &mut TcpStream,
+    ws: &Workspace,
+    stop: &Arc<AtomicBool>,
+    peers: &[String],
+    form: pane_feed::Form,
+    renew_cookie: Option<&str>,
+    sse_auth: Option<&SseStreamAuth>,
+) -> Result<()> {
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
+    let cookie_line = renew_cookie
+        .map(|c| format!("Set-Cookie: {c}\r\n"))
+        .unwrap_or_default();
+    let headers = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\n{cookie_line}Connection: keep-alive\r\n\r\n"
+    );
+    stream.write_all(headers.as_bytes())?;
+    stream.flush()?;
+
+    let mut sent: BTreeMap<String, pane_feed::PaneText> = BTreeMap::new();
+    let mut sent_rev: Option<String> = None;
+    let mut ready = false;
+    let mut quiet = 0u64;
+    while !stop.load(Ordering::Relaxed) {
+        if !sse_session_still_active(ws, sse_auth) {
+            break;
+        }
+        let mut frames = pane_feed_pass(ws, peers, form, &mut sent, &mut sent_rev).unwrap_or_default();
+        if !ready && sent_rev.is_some() {
+            ready = true;
+            let have: Vec<&String> = sent.keys().collect();
+            frames.push(format!("event: ready\ndata: {}\n\n", serde_json::json!({ "peers": have })));
+        }
+        if !frames.is_empty() {
+            // The text was read after the check above: check again before any of it is written.
+            if !sse_session_still_active(ws, sse_auth) {
+                break;
+            }
+            quiet = 0;
+            if stream.write_all(frames.concat().as_bytes()).is_err() || stream.flush().is_err() {
+                break;
+            }
+        } else {
+            quiet += 1;
+            if quiet % 5 == 0 && (stream.write_all(b": keepalive\n\n").is_err() || stream.flush().is_err()) {
+                break;
+            }
+        }
+        thread::sleep(Duration::from_millis(1200));
+    }
+    Ok(())
 }
 
 pub fn build_budget_json(ws: &Workspace) -> Result<String> {

@@ -4905,7 +4905,7 @@ mod lock116_tests {
 
     #[test]
     fn a_sign_in_under_way_with_the_old_token_and_a_guessed_number_gets_a_session_that_opens_nothing() {
-        let streams = ["/api/stream", "/api/session/agy/stream"];
+        let streams = ["/api/stream", "/api/session/agy/stream", "/api/panes/stream?peers=agy"];
         let reads = ["/api/snapshot", "/api/panes", "/api/auth/passkeys"];
         let json = [
             ("POST", "/api/operator/chat", r#"{"to":"agy","body":"EXAMPLE"}"#.to_string()),

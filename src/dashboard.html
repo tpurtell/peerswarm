@@ -2419,6 +2419,7 @@ function statusDoc(peer) {
 function openStatusEvidence(peer) { // #status/<peer>
   if (!SNAP || !peerOf(peer)) { toast(`No coordinator named ${peer}`, { error: true }); return; }
   openDoc(statusDoc(peer));
+  if (typeof syncPaneFeed === 'function') syncPaneFeed();   // the sheet quotes the terminal: read it now (#534)
   history.replaceState(history.state, '', '#status/' + encodeURIComponent(peer));
 }
 let DISMISSED_ALERTS = [];
@@ -3389,6 +3390,7 @@ function applyPanesPayload(d, opts = {}) {
   return true;
 }
 function refreshPanes() {
+  if (typeof paneFeedOn === 'function' && paneFeedOn()) { syncPaneFeed(); return Promise.resolve(false); }   // #534: only the consoles on screen, by their own stream
   const seqAtStart = SSE_PANE_SEQ;
   return api('/api/panes')
     .then(r => (r && r.ok ? r.json() : null))
@@ -3430,6 +3432,7 @@ function renderConsoles(force) {
     const s = PANES[p.id], el = $('term-' + p.id), key = `term:${p.id}:${mode}`;
     $('termst-' + p.id).textContent = String(p.status).replace(/_/g, ' ');
     $('termat-' + p.id).textContent = s ? `${s.width}×${s.height} · ${agoWords(s.updated_at)}` : 'offline';
+    if (s && s[mode === 'reader' ? 'plain_content' : 'ansi_content'] == null) return;   // held in the other form only (#534): this form is on its way, so what is drawn stays
     const rendered = !s ? '' : (mode === 'reader' ? String(s.plain_content ?? '') : String(s.ansi_content ?? ''));
     const sig = s ? `${s.content_hash}|${PANE_REDACTION_REV || ''}|${s.width}x${s.height}|${rendered}` : '-';
     if (el._sig === sig) return;
@@ -3445,6 +3448,7 @@ function renderConsoles(force) {
     streamRender(key, el, el, !s ? ['<span style="color:#9aa8bc">(pane not running, or waiting for the first capture)</span>']
       : mode === 'reader' ? readerText(s.plain_content).split('\n').map(esc) : ansiLines(s.ansi_content));
   });
+  if (typeof syncPaneFeed === 'function') syncPaneFeed();   // the consoles now on screen are the ones to follow (#534)
 }
 function updateConsoleFreshness() {
   if (UI.tab !== 'swarm' || UI.seg.swarm !== 'consoles' || PANES_FROZEN || !SNAP) return;
@@ -9598,6 +9602,7 @@ function openReading(peer, from) {
   $('rdTitle').textContent = peer;
   openSheet('readSheet');
   READ_VIEW.clear(); READ_VIEW.mode = 'width';
+  if (typeof syncPaneFeed === 'function') syncPaneFeed();   // this console's screen is followed while it is read (#534)
   readDraw();
   if (from === 'console') READ.tick = setInterval(() => { if (!document.hidden) readDraw(); }, 1000);   // the terminal has its own
   // The whole page is already filled, so it makes no difference if the browser refuses or has no full screen.
@@ -9615,7 +9620,7 @@ function readDraw() {
   } else {
     const s = PANES[READ.peer];
     const sig = s ? `${s.content_hash}|${PANE_REDACTION_REV || ''}|${s.width}x${s.height}|${s.ansi_content}` : '';   // as in Consoles
-    if (s && READ.sig !== sig && !(PANES_FROZEN && READ.sig && READ.rev === PANE_REDACTION_REV)) { READ.sig = sig; READ.rev = PANE_REDACTION_REV; READ_VIEW.draw(consoleScreen(s)); }
+    if (s && s.ansi_content != null && READ.sig !== sig && !(PANES_FROZEN && READ.sig && READ.rev === PANE_REDACTION_REV)) { READ.sig = sig; READ.rev = PANE_REDACTION_REV; READ_VIEW.draw(consoleScreen(s)); }
     live = !!s && CONN === 'live' && !PANES_FROZEN;
     text = live ? 'Live' : !s ? 'No screen' : PANES_FROZEN ? 'Frozen' : `Not live · ${agoWords(s.updated_at)}`;
   }
@@ -11724,7 +11729,11 @@ function connectSse() {
   const asked = snapId(SNAP)?.run;
   // The same shape as SNAPSHOT_URL (slim, bounded): the stream's hashes are for that shape. With hb=1 a #528 server sends
   // only small notices (`tick`); an older one may still send a whole `snapshot`, which is handled as before.
-  const es = ES = new EventSource('/api/stream?slim=1&hb=1&bounded=1', { withCredentials: false });   // same-origin: the session cookie goes with it
+  // On a server with the console feed (#534) this stream carries no console frames (`panes=0`): the consoles on
+  // screen have a stream of their own, further down.
+  const noPanes = typeof paneFeedOn === 'function' && paneFeedOn();
+  const es = ES = new EventSource('/api/stream?slim=1&hb=1&bounded=1' + (noPanes ? '&panes=0' : ''), { withCredentials: false });   // same-origin: the session cookie goes with it
+  es._noPanes = noPanes;
   es.addEventListener('snapshot', (e) => {
     CONN = 'live';
     let snap; try { snap = JSON.parse(e.data); } catch { return; }
@@ -11800,7 +11809,150 @@ function connectSse() {
     }, 3000);
   };
 }
-function disconnectSse() { if (ES) { ES.close(); ES = null; } clearTimeout(ES_RETRY); }
+function disconnectSse() { if (ES) { ES.close(); ES = null; } clearTimeout(ES_RETRY); paneFeedClose(); }
+
+// ---------- The console feed (#534, API contract rev 4) ----------
+// Console text is most of what an open page used to receive: every coordinator's screen, in both forms, each time any
+// of them changed. On a server that says `panes.stream`, the main stream carries none of it. Instead, while a console
+// is on screen (and only then), `/api/panes/stream` sends just those consoles, in just the form drawn: whole once,
+// then the lines that changed. Away from a console, frozen, hidden or locked, nothing is read at all.
+// If that stream cannot be opened here, the same consoles are read from `/api/panes` every few seconds, with the tag
+// of the copy held so that an unchanged screen costs no body. An older server gets today's behaviour throughout.
+let PANE_FEED = null;          // { key, peers, form, es, poll, ready, tag } while consoles are being followed
+let PANE_FEED_RETRY = 0, PANE_FEED_FAILS = 0, PANE_FEED_POLLS = false;
+const PANE_PEER_OK = /^[A-Za-z0-9_.-]{1,64}$/;
+function paneFeedOn() { return cap('panes.stream'); }
+// Which consoles are on screen, and in which form: Map of peer -> { ansi, plain }.
+function paneNeeds() {
+  const need = new Map();
+  const add = (peer, form) => { if (!PANE_PEER_OK.test(peer || '') || (need.size >= 16 && !need.has(peer))) return; const n = need.get(peer) || {}; n[form] = true; need.set(peer, n); };
+  if (!SNAP || document.hidden || !isUnlocked() || AUTH.locked || AUTH.lockAll || AUTH.locking) return need;
+  if (UI.tab === 'swarm' && UI.seg.swarm === 'consoles' && !PANES_FROZEN) {
+    const [ids, mode] = String($('consolesGrid')?.dataset.shape || '').split(':');   // what renderConsoles built: "<id>|<id>:<mode>"
+    for (const id of ids.split('|')) add(id, mode === 'reader' ? 'plain' : 'ansi');
+  }
+  if (READ && READ.from === 'console' && !PANES_FROZEN) add(READ.peer, 'ansi');
+  if (PEER_OPEN && PEER_MODE === 'session' && !cap('session')) add(PEER_OPEN, 'plain');
+  if (DOC && DOC.statusPeer && SHEETS.includes('artifactModal')) add(DOC.statusPeer, 'plain');   // the evidence sheet quotes the terminal
+  return need;
+}
+function paneFeedClose() {
+  clearTimeout(PANE_FEED_RETRY);
+  const f = PANE_FEED; if (!f) return;
+  PANE_FEED = null;
+  if (f.es) f.es.close();
+  clearTimeout(f.poll);
+}
+// Called whenever what is on screen may have changed (and once a second, as a net): opens, changes or closes the feed.
+function syncPaneFeed() {
+  if (ES && !!ES._noPanes !== paneFeedOn()) { disconnectSse(); connectSse(); }   // the server gained or lost the feed (a deploy, a rollback): the main stream follows
+  if (!paneFeedOn()) { paneFeedClose(); return; }
+  const need = paneNeeds(), peers = [...need.keys()].sort();
+  const ansi = peers.some(p => need.get(p).ansi), plain = peers.some(p => need.get(p).plain);
+  const form = ansi && plain ? 'both' : plain ? 'plain' : 'ansi';
+  const key = peers.length ? peers.join(',') + ':' + form : '';
+  if ((PANE_FEED ? PANE_FEED.key : '') === key) return;
+  paneFeedClose();
+  if (key) paneFeedOpen(key, peers, form);
+}
+function paneFeedOpen(key, peers, form) {
+  const f = PANE_FEED = { key, peers, form, es: null, poll: 0, ready: false, tag: '' };
+  if (PANE_FEED_POLLS) { paneFeedPoll(f); return; }
+  const es = f.es = new EventSource(`/api/panes/stream?peers=${encodeURIComponent(peers.join(','))}&form=${form}`, { withCredentials: false });
+  const on = (name, fn) => es.addEventListener(name, (e) => {
+    if (PANE_FEED !== f) return;
+    let d; try { d = JSON.parse(e.data); } catch { return; }
+    if (d && typeof d === 'object') fn(d);
+  });
+  on('pane', (d) => { if (paneFeedWhole(d)) paneViewsChanged(); });
+  on('pane_delta', (d) => { if (paneFeedDelta(d)) paneViewsChanged(); else paneFeedAgain(f); });
+  on('pane_gone', (d) => { if (PANES[d.peer_id]) { SSE_PANE_SEQ++; delete PANES[d.peer_id]; paneViewsChanged(); } });
+  on('panes_meta', (d) => { SSE_PANE_SEQ++; if (applyPanesMeta(d)) paneViewsChanged(); else updateConsoleFreshness(); });
+  on('ready', (d) => {
+    f.ready = true; PANE_FEED_FAILS = 0;
+    const have = Array.isArray(d.peers) ? d.peers : [];
+    let gone = false;
+    for (const p of f.peers) if (!have.includes(p) && PANES[p]) { delete PANES[p]; gone = true; }   // no screen for it now
+    if (gone) { SSE_PANE_SEQ++; paneViewsChanged(); }
+  });
+  es.onerror = () => {
+    if (PANE_FEED !== f) return;
+    // Never opened, twice, while the main stream is live: this path does not carry the stream. Read /api/panes instead.
+    if (!f.ready && CONN === 'live' && ++PANE_FEED_FAILS >= 2) PANE_FEED_POLLS = true;
+    paneFeedAgain(f, PANE_FEED_POLLS ? 0 : 3000);
+  };
+}
+function paneFeedAgain(f, ms = 300) { // close it and open it again: it starts with whole panes
+  if (PANE_FEED !== f) return;
+  paneFeedClose();
+  PANE_FEED_RETRY = setTimeout(syncPaneFeed, ms);
+}
+function paneFeedWhole(d) {
+  if (!PANE_PEER_OK.test(d.peer_id || '')) return false;
+  SSE_PANE_SEQ++;   // a /api/panes read that started before this is older
+  applyPaneRedactionRev(d.redaction_rev);
+  PANES[d.peer_id] = d;   // only the asked form's text: the other form, if held, was of an older screen
+  return true;
+}
+// Changed lines only (contract §12). False: it does not fit the screen held here, so the stream is opened again.
+function paneFeedDelta(d) {
+  const cur = PANES[d.peer_id];
+  if (!cur || cur.content_hash !== d.base_hash || !d.redaction_rev || d.redaction_rev !== PANE_REDACTION_REV) return false;
+  const next = { peer_id: cur.peer_id, width: d.width, height: d.height, content_hash: d.content_hash, updated_at: d.updated_at };
+  for (const [form, key] of [['ansi', 'ansi_content'], ['plain', 'plain_content']]) {
+    const part = d[form];
+    if (!part) continue;
+    if (typeof cur[key] !== 'string' || !Array.isArray(part.ops)) return false;
+    let lines = cur[key].split('\n');
+    for (let i = part.ops.length - 1; i >= 0; i--) {   // positions are in the old text: from the last edit to the first
+      const op = part.ops[i];
+      if (!Array.isArray(op)) return false;
+      const [start, del, ins] = op;
+      if (!Number.isInteger(start) || !Number.isInteger(del) || !Array.isArray(ins) || start < 0 || del < 0 || start + del > lines.length) return false;
+      lines = lines.slice(0, start).concat(ins, lines.slice(start + del));
+    }
+    const text = lines.join('\n');
+    if (lines.length !== part.lines || text.length !== part.units) return false;
+    next[key] = text;
+  }
+  SSE_PANE_SEQ++;
+  PANES[d.peer_id] = next;
+  return true;
+}
+function applyPanesMeta(d) { // capture times only; true if the redaction set changed, so every console is drawn again
+  const revChanged = applyPaneRedactionRev(d.redaction_rev);
+  const upd = d.updated_at && typeof d.updated_at === 'object' ? d.updated_at : null;
+  if (upd) for (const [pid, ts] of Object.entries(upd)) if (PANES[pid] && typeof ts === 'string') PANES[pid].updated_at = ts;
+  return revChanged;
+}
+function paneViewsChanged() { // every view that shows console text
+  if (UI.tab === 'swarm' && UI.seg.swarm === 'consoles') renderConsoles();
+  if (PEER_OPEN && PEER_MODE === 'session' && !cap('session')) renderSession();
+  if (READ) readDraw();
+  if (DOC && DOC.statusPeer && SHEETS.includes('artifactModal')) { const doc = statusDoc(DOC.statusPeer); if (doc.html !== DOC.html) { Object.assign(DOC, doc); renderDoc(); } }
+}
+// The fallback: the same consoles from /api/panes, every 4 s, sending the tag of the copy held (304: nothing changed).
+async function paneFeedPoll(f) {
+  if (PANE_FEED !== f) return;
+  try {
+    const seq = SSE_PANE_SEQ;
+    const r = await api(`/api/panes?peers=${encodeURIComponent(f.peers.join(','))}&form=${f.form}`, f.tag ? { headers: { 'If-None-Match': f.tag } } : undefined);
+    if (PANE_FEED !== f) return;
+    if (r.status === 200) {
+      const d = await r.json();
+      if (PANE_FEED !== f) return;
+      if (d && d.panes && typeof d.panes === 'object' && SSE_PANE_SEQ === seq) {
+        f.tag = r.headers.get('ETag') || '';
+        applyPaneRedactionRev(d.redaction_rev);
+        for (const p of f.peers) { if (d.panes[p]) PANES[p] = d.panes[p]; else delete PANES[p]; }
+        SSE_PANE_SEQ++;
+        paneViewsChanged();
+      }
+    }
+  } catch {}
+  if (PANE_FEED === f) f.poll = setTimeout(() => paneFeedPoll(f), 4000);
+}
+setInterval(() => { if (!document.hidden) syncPaneFeed(); }, 1000);
 // The copy for the next open. The service worker stores whole snapshots as they pass; changed-sections replies never
 // pass as a whole, so the page stores what it has merged: at most every 30 s, and when it goes to the background.
 // Nothing is stored on a device that is signed out or locking, and a copy that lands during a sign-out is deleted.
@@ -11844,7 +11996,7 @@ document.addEventListener('visibilitychange', () => {
     disconnectSse(); sessStop();
   } else {
     if (typeof recheckAuthAfterReconnect === 'function') recheckAuthAfterReconnect();
-    connectSse(); refreshSnapshot(); mapVisibilityChanged();
+    connectSse(); refreshSnapshot(); mapVisibilityChanged(); syncPaneFeed();
     if (PEER_OPEN && PEER_MODE === 'session') sessTail(PEER_OPEN);
     if (CHAT_PEER) loadChat(CHAT_PEER, true);
   }
@@ -11924,7 +12076,9 @@ async function bootstrap() {
   }
   try {
     const paneSeqAtStart = SSE_PANE_SEQ, asked = snapId(SNAP)?.run, ask = snapshotAsk();
-    const [sRes, pRes] = await Promise.all([api(ask.url, ask.opts), api('/api/panes').catch(() => ({ ok: false }))]);
+    // A saved copy from a server with the console feed (#534): no console is read here; one on screen has its own stream already.
+    const feed = !!SNAP && typeof paneFeedOn === 'function' && paneFeedOn();
+    const [sRes, pRes] = await Promise.all([api(ask.url, ask.opts), feed ? { ok: false } : api('/api/panes').catch(() => ({ ok: false }))]);
     if (sRes.status === 304) { live = true; confirmSnapshot(ask.base); }   // the saved copy is current
     else {
       if (!sRes.ok) throw new Error(`snapshot: HTTP ${sRes.status}`);
