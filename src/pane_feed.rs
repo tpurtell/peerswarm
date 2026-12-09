@@ -39,6 +39,9 @@ impl Form {
 }
 
 pub const MAX_PEERS: usize = 16;
+/// `/api/panes/stream` closes after this many passes in a row that could not read the panes (about 6 s), so the page
+/// gets an error it can act on instead of keepalives.
+pub const MAX_FAILED_PASSES: u32 = 5;
 pub const MAX_PEER_ID_LEN: usize = 64;
 
 /// `peers=`: 1 to 16 ids separated by commas, each 1-64 of `A-Z a-z 0-9 _ . -`. Returned sorted, without repeats.

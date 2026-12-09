@@ -59,6 +59,7 @@ function app({ caps = ['panes.stream', 'session'], tab = 'swarm', seg = 'console
   });
   vm.runInContext(code, ctx);
   const run = (s) => vm.runInContext(s, ctx);
+  ctx.NOW = 1_800_000_000_000; run('Date.now = () => NOW');   // the page's clock, moved by hand
   const a = {
     ctx, grid, streams, gets, timers, count, run,
     sync: () => run('syncPaneFeed()'),
@@ -66,7 +67,9 @@ function app({ caps = ['panes.stream', 'session'], tab = 'swarm', seg = 'console
     get es() { return a.feed[a.feed.length - 1]; },
     send: (es, ev, d) => es.on[ev]({ data: JSON.stringify(d) }),
     get panes() { return run('PANES'); },
-    runTimers: () => { const due = timers.splice(0); for (const t of due) if (t.fn) t.fn(); },
+    // Lets every waiting timer's time pass, then runs them.
+    runTimers: () => { const due = timers.splice(0); ctx.NOW += Math.max(0, ...due.filter((t) => t.fn).map((t) => t.ms || 0)); for (const t of due) if (t.fn) t.fn(); },
+    net: () => ctx.NET.fn(),
   };
   return a;
 }
@@ -133,11 +136,31 @@ await test('reading mode, the evidence sheet and the old session tail each follo
   old.run("PEER_OPEN = 'agy'; PEER_MODE = 'session'"); old.sync();
   assert.equal(old.es.url, '/api/panes/stream?peers=agy&form=plain');
 });
-await test('ids the server would refuse are never asked for', async () => {
-  const a = app({ shape: 'agy|bad id|../x|:screen' }); a.sync();
-  assert.equal(a.es.url, '/api/panes/stream?peers=agy&form=ansi');
-  const none = app({ shape: 'bad id:screen' }); none.sync();
-  assert.equal(none.streams.length, 0);
+await test('more consoles on screen than the stream takes: every one is read from /api/panes, none is left out', async () => {
+  const ids = Array.from({ length: 17 }, (_, i) => `p${String(i).padStart(2, '0')}`);
+  const sixteen = app({ shape: ids.slice(0, 16).join('|') + ':screen' }); sixteen.sync();
+  assert.equal(sixteen.feed.length, 1, '16 consoles: still the stream'); assert.equal(sixteen.gets.length, 0);
+  assert.equal(decodeURIComponent(sixteen.es.url), `/api/panes/stream?peers=${ids.slice(0, 16).join(',')}&form=ansi`);
+  const a = app({ shape: ids.join('|') + ':screen' }); a.sync();
+  assert.equal(a.streams.length, 0, '17 consoles: no stream that would leave one out');
+  assert.equal(a.gets.length, 1); assert.equal(a.gets[0].url, '/api/panes?form=ansi', 'every pane, in the form drawn');
+  const panes = Object.fromEntries(ids.map((p) => [p, whole(p, 'h-' + p, 'text ' + p)]));
+  await a.gets[0].reply(200, { redaction_rev: 'rev1', panes: { ...panes, elsewhere: whole('elsewhere', 'h', 'not on screen') } }, { ETag: 'W/"aaaaaaaaaaaaaaaa"' });
+  assert.deepEqual(Object.keys(a.panes).sort(), ids, 'all 17 on screen are held, and only those');
+  assert.equal(a.panes.p16.ansi_content, 'text p16'); assert.equal(a.count.consoles, 1);
+  a.runTimers(); assert.equal(JSON.stringify(a.gets[1].opts), JSON.stringify({ headers: { 'If-None-Match': 'W/"aaaaaaaaaaaaaaaa"' } }));
+  assert.equal(a.run('PANE_FEED_POLLS'), false, 'only this view reads; a smaller one uses the stream again');
+  a.grid.dataset.shape = 'p00:screen'; a.sync();
+  assert.equal(a.feed.length, 1); assert.equal(a.es.url, '/api/panes/stream?peers=p00&form=ansi');
+  // Reading mode for the 17th console while all are shown: it is among those read.
+  const r = app({ shape: ids.join('|') + ':reader' }); r.run("READ = { peer: 'p16', from: 'console' }"); r.sync();
+  assert.equal(r.gets[0].url, '/api/panes?form=both'); assert.ok(r.run('PANE_FEED.peers').includes('p16'));
+});
+await test('an id the stream would refuse: those consoles are read from /api/panes too, not dropped', async () => {
+  const a = app({ shape: 'agy|odd id:screen' }); a.sync();
+  assert.equal(a.streams.length, 0); assert.equal(a.gets[0].url, '/api/panes?form=ansi');
+  await a.gets[0].reply(200, { redaction_rev: 'rev1', panes: { agy: whole('agy', 'h1', 'one'), 'odd id': whole('odd id', 'h2', 'two') } }, {});
+  assert.equal(a.panes['odd id'].ansi_content, 'two'); assert.equal(a.panes.agy.ansi_content, 'one');
 });
 
 // ---------- an older server, and a server that changes ----------
@@ -260,7 +283,7 @@ await test('capture times alone: the label is refreshed, nothing is drawn again;
   assert.equal(a.count.consoles, 3, 'a new redaction set draws the consoles again');
   a.send(es, 'pane_gone', { peer_id: 'agy' });
   assert.equal(a.panes.agy, undefined); assert.equal(a.count.consoles, 4);
-  es.on.pane({ data: 'not json' }); a.send(es, 'pane', null); a.send(es, 'pane', { peer_id: 'bad id', ansi_content: 'x' });
+  es.on.pane({ data: 'not json' }); a.send(es, 'pane', null); a.send(es, 'pane', { peer_id: 'bad id', ansi_content: 'x' }); a.send(es, 'pane', { peer_id: 7, ansi_content: 'x' });
   assert.deepEqual(Object.keys(a.panes), [], 'malformed events are ignored');
 });
 
@@ -270,8 +293,26 @@ await test('the stream drops after working: opened again after 3 s, still as a s
   a.send(es, 'pane', whole('agy', 'h1', 'x')); a.send(es, 'ready', { peers: ['agy'] });
   es.onerror(); es.onerror();
   assert.ok(es.closed); assert.equal(a.timers.filter((t) => t.fn).length, 1); assert.equal(a.timers.find((t) => t.fn).ms, 3000);
-  a.runTimers();
-  assert.equal(a.feed.length, 1); assert.equal(a.gets.length, 0); assert.equal(a.run('PANE_FEED_POLLS'), false);
+  // The 3 s are kept: neither the once-a-second net nor a redraw opens the same consoles sooner (review #1473).
+  a.net(); a.sync(); a.ctx.NOW += 1000; a.net(); a.ctx.NOW += 1900; a.net(); a.run('refreshPanes()');
+  assert.equal(a.feed.length, 0, 'nothing opened in the first 2.9 s'); assert.equal(a.streams.length, 1);
+  assert.equal(a.timers.filter((t) => t.fn).length, 1, 'and the retry is still set');
+  a.ctx.NOW += 100; a.timers.splice(0).forEach((t) => t.fn && t.fn());
+  assert.equal(a.feed.length, 1, 'at 3 s it is opened again'); assert.equal(a.streams.length, 2);
+  assert.equal(a.gets.length, 0); assert.equal(a.run('PANE_FEED_POLLS'), false);
+});
+await test('while one console waits to be retried, another console opens at once; a lost retry is picked up by the net', async () => {
+  const a = app(); a.sync(); a.send(a.es, 'ready', { peers: [] }); a.es.onerror();
+  a.grid.dataset.shape = 'claude:screen'; a.net();
+  assert.equal(a.feed.length, 1); assert.equal(a.es.url, '/api/panes/stream?peers=claude&form=ansi');
+  assert.equal(a.timers.filter((t) => t.fn).length, 0, 'the old retry is dropped');
+  // Hidden during the wait (the retry timer is cleared with the streams): once the time has passed, the net opens it.
+  const b = app(); b.sync(); b.send(b.es, 'ready', { peers: [] }); b.es.onerror();
+  b.run('disconnectSse()'); b.net(); assert.equal(b.feed.length, 0);
+  b.ctx.NOW += 3000; b.net(); assert.equal(b.feed.length, 1);
+  // A delta that does not fit: the short wait (300 ms) is kept as well.
+  const c = app(); c.sync(); c.send(c.es, 'pane', whole('agy', 'h1', 'x')); c.send(c.es, 'pane_delta', delta('agy', 'h0', 'h2', 'x', 'y'));
+  c.net(); assert.equal(c.feed.length, 0); c.ctx.NOW += 300; c.net(); assert.equal(c.feed.length, 1);
 });
 await test('the stream never opens, twice, while the main stream is live: /api/panes is read instead, with its tag', async () => {
   const a = app({ shape: 'agy|claude:screen' }); a.sync();

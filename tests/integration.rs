@@ -37387,3 +37387,96 @@ fn test_534_pane_feed_stream_deltas_filter_and_etag() {
     let _ = TcpStream::connect(addr);
     let _ = srv.join();
 }
+
+/// #534, review #1473: a pane stream whose reads keep failing is closed (about 6 s), before `ready` or after it, so
+/// the page gets an error and falls back to reading `/api/panes`; it is never left on keepalives.
+#[test]
+fn test_534_pane_stream_closes_when_panes_cannot_be_read() {
+    use peerswarm::{push, server};
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::{TcpListener, TcpStream};
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::sync::Arc;
+
+    let (_tmp, root) = setup_temp_repo();
+    let ws = Workspace::discover(Some(&root)).unwrap();
+    state::init_workspace(&ws, true).unwrap();
+    let conn = open_workspace_db(&ws).unwrap();
+    let keys = push::ensure_operator_keys(&ws).unwrap();
+    conn.execute(
+        "INSERT INTO pane_snapshots (peer_id, ansi_content, plain_content, width, height, content_hash, updated_at)
+         VALUES ('agy', 'one', 'one', 80, 50, 'h1', '2026-12-09T05:00:00Z')",
+        [],
+    )
+    .unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let srv = {
+        let (ws_c, stop_c) = (ws.clone(), Arc::clone(&stop));
+        std::thread::spawn(move || {
+            let _ = server::serve_listener(listener, ws_c, stop_c, Arc::new(AtomicU64::new(1)));
+        })
+    };
+    // Every line the stream sends until the server closes it; `None` if it is still open after `secs`.
+    let read_to_close = |secs: u64| -> (BufReader<TcpStream>, Box<dyn FnMut() -> Option<Vec<String>>>) {
+        let s = TcpStream::connect(addr).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(secs))).unwrap();
+        (&s).write_all(format!("GET /api/panes/stream?peers=agy&form=plain HTTP/1.1\r\nHost: localhost\r\nX-Operator-Token: {}\r\n\r\n", keys.operator_token).as_bytes()).unwrap();
+        let mut rdr = BufReader::new(s.try_clone().unwrap());
+        let reader = BufReader::new(s);
+        (reader, Box::new(move || {
+            let mut lines = Vec::new();
+            let mut line = String::new();
+            loop {
+                line.clear();
+                match rdr.read_line(&mut line) {
+                    Ok(0) => return Some(lines),
+                    Ok(_) => lines.push(line.trim_end().to_string()),
+                    Err(_) => return None,
+                }
+            }
+        }))
+    };
+
+    // A stream that works, then loses its table: the pane first, then closed.
+    let (_keep_a, mut working) = read_to_close(14);
+    std::thread::sleep(Duration::from_millis(2600)); // two passes: the pane and `ready` are out
+    // The same name with other columns: every read of the panes now fails (and opening the database does not mend it).
+    conn.execute_batch("ALTER TABLE pane_snapshots RENAME TO pane_snapshots_kept; CREATE TABLE pane_snapshots (peer_id TEXT PRIMARY KEY);").unwrap();
+    let (_keep_b, mut never) = read_to_close(14);
+    let started = Instant::now();
+    let b = never().expect("a stream that never reads a pane is closed, not kept on keepalives");
+    assert!(started.elapsed() < Duration::from_secs(12), "closed after {:?}", started.elapsed());
+    assert!(b[0].starts_with("HTTP/1.1 200"), "{b:?}");
+    assert!(!b.iter().any(|l| l.starts_with("event:")), "no `ready` and no pane from a stream that could not read: {b:?}");
+    let a = working().expect("a working stream whose reads start failing is closed too");
+    let events: Vec<&str> = a.iter().filter_map(|l| l.strip_prefix("event: ")).collect();
+    assert_eq!(events, ["pane", "ready"], "{a:?}");
+    // What the page falls back to says so plainly as well.
+    let mut c = TcpStream::connect(addr).unwrap();
+    c.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    c.write_all(format!("GET /api/panes?peers=agy HTTP/1.1\r\nHost: localhost\r\nX-Operator-Token: {}\r\n\r\n", keys.operator_token).as_bytes()).unwrap();
+    let mut status = String::new();
+    BufReader::new(c).read_line(&mut status).unwrap();
+    assert!(status.starts_with("HTTP/1.1 500"), "{status}");
+
+    // The table is back: a new stream works again.
+    conn.execute_batch("DROP TABLE pane_snapshots; ALTER TABLE pane_snapshots_kept RENAME TO pane_snapshots;").unwrap();
+    let s = TcpStream::connect(addr).unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(8))).unwrap();
+    (&s).write_all(format!("GET /api/panes/stream?peers=agy&form=plain HTTP/1.1\r\nHost: localhost\r\nX-Operator-Token: {}\r\n\r\n", keys.operator_token).as_bytes()).unwrap();
+    let mut rdr = BufReader::new(s);
+    let mut seen = String::new();
+    while !seen.contains("event: ready") {
+        let mut line = String::new();
+        assert!(rdr.read_line(&mut line).unwrap() > 0, "closed early: {seen}");
+        seen.push_str(&line);
+    }
+    assert!(seen.contains("event: pane\n") && seen.contains("\"plain_content\":\"one\""), "{seen}");
+
+    stop.store(true, Ordering::Relaxed);
+    drop(rdr);
+    let _ = TcpStream::connect(addr);
+    let _ = srv.join();
+}

@@ -4913,12 +4913,19 @@ fn read_pane_meta(tx: &Transaction<'_>) -> Result<Vec<PaneMetaRow>> {
     Ok(out)
 }
 
-fn read_pane_bodies(tx: &Transaction<'_>) -> Result<Vec<PaneSnapshotRecord>> {
-    let mut stmt = tx.prepare(
+/// The panes with their text: every pane, or with `only` just those ids (by the primary key), so one changed console
+/// never loads the text of the others (review #1473).
+fn read_pane_bodies(tx: &Transaction<'_>, only: Option<&[&str]>) -> Result<Vec<PaneSnapshotRecord>> {
+    let filter = match only {
+        None => String::new(),
+        Some([]) => return Ok(Vec::new()),
+        Some(ids) => format!(" WHERE peer_id IN ({})", vec!["?"; ids.len()].join(", ")),
+    };
+    let mut stmt = tx.prepare(&format!(
         "SELECT peer_id, ansi_content, plain_content, width, height, content_hash, updated_at
-         FROM pane_snapshots ORDER BY peer_id",
-    )?;
-    let iter = stmt.query_map([], |r| {
+         FROM pane_snapshots{filter} ORDER BY peer_id"
+    ))?;
+    let iter = stmt.query_map(rusqlite::params_from_iter(only.unwrap_or(&[]).iter()), |r| {
         Ok(PaneSnapshotRecord {
             peer_id: r.get(0)?,
             ansi_content: r.get(1)?,
@@ -4969,7 +4976,7 @@ fn poll_panes_delta(
 
     // Full push required: read bodies inside the exact same read transaction so fingerprint and
     // serialized payload can never diverge across concurrent collector writes.
-    let body_rows = read_pane_bodies(&tx)?;
+    let body_rows = read_pane_bodies(&tx, None)?;
     let json = serialize_pane_rows(&body_rows, &literals, &redaction_rev)?;
     Ok(PanesDelta::Full {
         fingerprint,
@@ -5026,7 +5033,9 @@ fn build_panes_answer(
         return Ok(PanesAnswer { tag, body: None });
     }
     let mut panes = serde_json::Map::new();
-    for mut rec in read_pane_bodies(&tx)?.into_iter().filter(|r| named(&r.peer_id)) {
+    // Only the panes asked for are read: the ids that exist among the named ones (all of them without `peers`).
+    let ids: Vec<&str> = meta_rows.iter().map(|m| m.peer_id.as_str()).collect();
+    for mut rec in read_pane_bodies(&tx, peers.map(|_| ids.as_slice()))? {
         rec.ansi_content = sessions::redact_secrets_with_literals(&rec.ansi_content, &literals);
         rec.plain_content = sessions::redact_secrets_with_literals(&rec.plain_content, &literals);
         let id = rec.peer_id.clone();
@@ -5106,7 +5115,8 @@ fn pane_feed_pass(
     let screen_changed =
         |m: &PaneMetaRow| rev_changed || !sent.get(&m.peer_id).is_some_and(|s| s.same_screen(&m.content_hash, m.width, m.height));
     let changed: BTreeSet<&str> = meta_rows.iter().filter(|m| screen_changed(m)).map(|m| m.peer_id.as_str()).collect();
-    let bodies = if changed.is_empty() { Vec::new() } else { read_pane_bodies(&tx)? };
+    let changed_ids: Vec<&str> = changed.iter().copied().collect();
+    let bodies = read_pane_bodies(&tx, Some(&changed_ids))?; // only the changed panes' text is loaded
     // Nothing below can fail, so `sent` is either left as it was (an error above) or matches the frames returned.
     let mut frames = Vec::new();
 
@@ -5116,7 +5126,7 @@ fn pane_feed_pass(
         sent.remove(&peer);
         frames.push(format!("event: pane_gone\ndata: {}\n\n", serde_json::json!({ "peer_id": peer })));
     }
-    for rec in bodies.into_iter().filter(|r| changed.contains(r.peer_id.as_str())) {
+    for rec in bodies {
         let cur = pane_feed::PaneText {
             content_hash: rec.content_hash,
             width: rec.width,
@@ -5172,11 +5182,26 @@ fn handle_panes_sse_stream(
     let mut sent_rev: Option<String> = None;
     let mut ready = false;
     let mut quiet = 0u64;
+    let mut failed = 0u32;
     while !stop.load(Ordering::Relaxed) {
         if !sse_session_still_active(ws, sse_auth) {
             break;
         }
-        let mut frames = pane_feed_pass(ws, peers, form, &mut sent, &mut sent_rev).unwrap_or_default();
+        // A pass that cannot read the panes sends nothing. After a few in a row the stream is closed, so the page
+        // sees an error and falls back to reading /api/panes, instead of waiting on keepalives (review #1473).
+        let mut frames = match pane_feed_pass(ws, peers, form, &mut sent, &mut sent_rev) {
+            Ok(frames) => {
+                failed = 0;
+                frames
+            }
+            Err(_) => {
+                failed += 1;
+                if failed >= pane_feed::MAX_FAILED_PASSES {
+                    break;
+                }
+                Vec::new()
+            }
+        };
         if !ready && sent_rev.is_some() {
             ready = true;
             let have: Vec<&String> = sent.keys().collect();
@@ -6952,6 +6977,31 @@ mod tests {
             snapshot_content_hash(&status_changed),
             "real state change must invalidate snapshot content hash"
         );
+    }
+
+    #[test]
+    fn test_534_pane_bodies_are_read_only_for_the_ids_asked() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE pane_snapshots (peer_id TEXT PRIMARY KEY, ansi_content TEXT NOT NULL, plain_content TEXT NOT NULL,
+               width INTEGER NOT NULL, height INTEGER NOT NULL, content_hash TEXT NOT NULL, updated_at TEXT NOT NULL);
+             INSERT INTO pane_snapshots VALUES ('agy', 'a-ansi', 'a-plain', 80, 50, 'ha', 't1'), ('claude', 'c-ansi', 'c-plain', 80, 50, 'hc', 't2'),
+               ('codex', 'x-ansi', 'x-plain', 120, 40, 'hx', 't3');",
+        )
+        .unwrap();
+        let tx = conn.transaction().unwrap();
+        let ids = |rows: &[PaneSnapshotRecord]| rows.iter().map(|r| r.peer_id.clone()).collect::<Vec<_>>();
+        assert_eq!(ids(&read_pane_bodies(&tx, None).unwrap()), ["agy", "claude", "codex"]);
+        let one = read_pane_bodies(&tx, Some(&["claude"])).unwrap();
+        assert_eq!(ids(&one), ["claude"]);
+        assert_eq!((one[0].ansi_content.as_str(), one[0].plain_content.as_str(), one[0].content_hash.as_str()), ("c-ansi", "c-plain", "hc"));
+        assert_eq!(ids(&read_pane_bodies(&tx, Some(&["codex", "agy", "nobody", "a' OR 1=1 --"])).unwrap()), ["agy", "codex"]);
+        assert!(read_pane_bodies(&tx, Some(&[])).unwrap().is_empty(), "no id asked: no row, and no query");
+        // The query itself names only the ids asked (by the primary key), not every row.
+        let plan: String = tx
+            .query_row("EXPLAIN QUERY PLAN SELECT ansi_content FROM pane_snapshots WHERE peer_id IN (?1) ORDER BY peer_id", ["claude"], |r| r.get(3))
+            .unwrap();
+        assert!(plan.contains("SEARCH") && !plan.contains("SCAN"), "{plan}");
     }
 
     #[test]
