@@ -9551,6 +9551,26 @@ pub fn upsert_subagent(
 
 /// List recent & active subagents tracked from JSONL tailing. Marks subagents idle >10m without
 /// updates as `idle`/`completed` dynamically so counts stay realistic.
+/// `list_subagents` with no peer filter: running rows first, then the rest, each newest first (#531). Two LIMITed arms
+/// each read one index in order instead of sorting the whole table: the running arm the partial index
+/// `idx_subagents_running`, the other arm `idx_subagents_seen` (last_seen_at DESC, status).
+const LIST_SUBAGENTS_ALL_SQL: &str = "SELECT id, peer_id, parent_session_id, name, role, model, brief, worktree_path,
+        status, started_at, last_seen_at, ended_at, total_tokens, source_path
+ FROM (
+     SELECT * FROM (
+         SELECT id, peer_id, parent_session_id, name, role, model, brief, worktree_path,
+                status, started_at, last_seen_at, ended_at, total_tokens, source_path, 0 AS grp
+         FROM subagents WHERE status = 'running'
+         ORDER BY last_seen_at DESC LIMIT ?1)
+     UNION ALL
+     SELECT * FROM (
+         SELECT id, peer_id, parent_session_id, name, role, model, brief, worktree_path,
+                status, started_at, last_seen_at, ended_at, total_tokens, source_path, 1 AS grp
+         FROM subagents WHERE status <> 'running'
+         ORDER BY last_seen_at DESC LIMIT ?1))
+ ORDER BY grp, last_seen_at DESC
+ LIMIT ?1";
+
 pub fn list_subagents(
     conn: &Connection,
     peer_filter: Option<&str>,
@@ -9572,24 +9592,7 @@ pub fn list_subagents(
          ORDER BY CASE WHEN status = 'running' THEN 0 ELSE 1 END, last_seen_at DESC
          LIMIT ?2"
     } else {
-        // Running rows first, then the rest, each newest first. Two LIMITed arms walk `idx_subagents_seen`
-        // (last_seen_at DESC, status) instead of sorting the whole table (#531).
-        "SELECT id, peer_id, parent_session_id, name, role, model, brief, worktree_path,
-                status, started_at, last_seen_at, ended_at, total_tokens, source_path
-         FROM (
-             SELECT * FROM (
-                 SELECT id, peer_id, parent_session_id, name, role, model, brief, worktree_path,
-                        status, started_at, last_seen_at, ended_at, total_tokens, source_path, 0 AS grp
-                 FROM subagents WHERE status = 'running'
-                 ORDER BY last_seen_at DESC LIMIT ?1)
-             UNION ALL
-             SELECT * FROM (
-                 SELECT id, peer_id, parent_session_id, name, role, model, brief, worktree_path,
-                        status, started_at, last_seen_at, ended_at, total_tokens, source_path, 1 AS grp
-                 FROM subagents WHERE status <> 'running'
-                 ORDER BY last_seen_at DESC LIMIT ?1))
-         ORDER BY grp, last_seen_at DESC
-         LIMIT ?1"
+        LIST_SUBAGENTS_ALL_SQL
     };
     let mut stmt = conn.prepare(sql)?;
     let map_row = |r: &rusqlite::Row<'_>| -> rusqlite::Result<SubagentRecord> {
@@ -11255,6 +11258,38 @@ mod token_rollup_tests {
         let running: i64 =
             conn.query_row("SELECT COUNT(*) FROM subagents WHERE status = 'running'", [], |r| r.get(0)).unwrap();
         assert!(running > 0 && running < 400, "the fixture needs both groups: {running} running");
+    }
+
+    /// Review #1495 finding 6: with many old rows and few or no running ones, each arm must read its own index in order
+    /// (the running arm the partial index), never scan the table or sort it.
+    #[test]
+    fn list_subagents_arms_read_their_indexes_on_a_sparse_fixture() {
+        let tmp = tempfile::tempdir().unwrap();
+        let conn = crate::db::open_db(&tmp.path().join("sparse.db")).unwrap();
+        let now = Utc::now();
+        for i in 0..3000i64 {
+            let seen = (now - ChronoDuration::seconds(i * 60)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+            let status = if i == 7 { "running" } else { "completed" };
+            conn.execute(
+                "INSERT INTO subagents (id, peer_id, status, started_at, last_seen_at) VALUES (?1, 'claude', ?2, ?3, ?3)",
+                params![format!("s{i}"), status, seen],
+            )
+            .unwrap();
+        }
+        let plan: Vec<String> = conn
+            .prepare(&format!("EXPLAIN QUERY PLAN {LIST_SUBAGENTS_ALL_SQL}"))
+            .unwrap()
+            .query_map(params![80i64], |r| r.get::<_, String>(3))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap();
+        let plan = plan.join(" | ");
+        assert!(plan.contains("USING INDEX idx_subagents_running"), "{plan}");
+        assert!(plan.contains("INDEX idx_subagents_seen"), "{plan}");
+        assert!(!plan.contains("SCAN subagents |") && !plan.ends_with("SCAN subagents"), "a table scan: {plan}");
+        assert_eq!(plan.matches("TEMP B-TREE").count(), 1, "only the outer merge of at most 2 x limit rows may sort: {plan}");
+        let got = list_subagents(&conn, None, 3).unwrap();
+        assert_eq!(got.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(), ["s7", "s0", "s1"]);
     }
 }
 

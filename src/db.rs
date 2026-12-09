@@ -768,6 +768,7 @@ END;
 
 CREATE INDEX IF NOT EXISTS idx_jobs_started ON jobs(started_at DESC, id DESC);
 CREATE INDEX IF NOT EXISTS idx_subagents_seen ON subagents(last_seen_at DESC, status);
+CREATE INDEX IF NOT EXISTS idx_subagents_running ON subagents(last_seen_at DESC) WHERE status = 'running';
 CREATE INDEX IF NOT EXISTS idx_messages_from_to ON messages(from_peer, to_peer, id);
 "#;
 
@@ -1991,17 +1992,18 @@ mod exact_review_scope_migration_tests {
 
 #[cfg(test)]
 mod token_rollup_migration_tests {
-    //! #531 (v26): the rollup table, its triggers and three read indexes arrive in one migration transaction, filled
+    //! #531 (v26): the rollup table, its triggers and four read indexes arrive in one migration transaction, filled
     //! once from the existing `token_deltas` rows. Window sums against raw rows are tested in `usage::token_rollup_tests`.
     use super::*;
 
-    const V26_OBJECTS: [(&str, &str); 7] = [
+    const V26_OBJECTS: [(&str, &str); 8] = [
         ("table", "token_rollup_hourly"),
         ("trigger", "trg_token_rollup_insert"),
         ("trigger", "trg_token_rollup_delete"),
         ("trigger", "trg_token_rollup_update"),
         ("index", "idx_jobs_started"),
         ("index", "idx_subagents_seen"),
+        ("index", "idx_subagents_running"),
         ("index", "idx_messages_from_to"),
     ];
 
@@ -2065,6 +2067,7 @@ mod token_rollup_migration_tests {
              DROP TRIGGER trg_schema_meta_no_downgrade_update;
              DROP INDEX idx_jobs_started;
              DROP INDEX idx_subagents_seen;
+             DROP INDEX idx_subagents_running;
              DROP INDEX idx_messages_from_to;
              UPDATE schema_meta SET value = '25' WHERE key = 'version';",
         )
