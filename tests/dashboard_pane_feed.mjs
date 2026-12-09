@@ -44,7 +44,7 @@ function app({ caps = ['panes.stream', 'session'], tab = 'swarm', seg = 'console
   const ctx = vm.createContext({
     EventSource: class { constructor(url) { this.url = url; this.on = {}; this.closed = false; streams.push(this); } addEventListener(ev, fn) { this.on[ev] = fn; } close() { this.closed = true; } },
     document: { hidden: false, querySelectorAll: () => [] }, console: { warn: nop }, encodeURIComponent,
-    setTimeout: (fn, ms) => { timers.push({ fn, ms }); return timers.length; }, clearTimeout: (id) => { if (timers[id - 1]) timers[id - 1].fn = null; }, setInterval: (fn, ms) => { ctx.NET = { fn, ms }; return 1; },
+    setTimeout: (fn, ms) => { const id = ++ctx.TIMER_N; timers.push({ fn, ms, id }); return id; }, clearTimeout: (id) => { const t = timers.find((x) => x.id === id); if (t) t.fn = null; }, TIMER_N: 0, setInterval: (fn, ms) => { ctx.NET = { fn, ms }; return 1; },
     AUTH: { lockAll: false, locked: false, locking: false }, isUnlocked: () => ctx.UNLOCKED !== false,
     SNAP: { capabilities: caps, peers: [{ id: 'agy' }, { id: 'claude' }, { id: 'codex' }] }, CONN: 'live',
     cap: (name) => !!ctx.SNAP && ctx.SNAP.capabilities.includes(name),
@@ -301,6 +301,23 @@ await test('the stream drops after working: opened again after 3 s, still as a s
   assert.equal(a.feed.length, 1, 'at 3 s it is opened again'); assert.equal(a.streams.length, 2);
   assert.equal(a.gets.length, 0); assert.equal(a.run('PANE_FEED_POLLS'), false);
 });
+await test('A fails, B opens and fails, back to A inside its wait: each feed keeps its own retry time', async () => {
+  // Review #1475: retry times are kept per feed, and opening another feed never clears one.
+  const m = app(); m.sync(); m.send(m.es, 'ready', { peers: [] }); m.es.onerror();            // A (agy) fails at 0 s: not before 3 s
+  m.ctx.NOW += 1000; m.grid.dataset.shape = 'claude:screen'; m.net(); const bEs = m.es;
+  assert.equal(bEs.url, '/api/panes/stream?peers=claude&form=ansi', 'B opens at once');
+  m.send(bEs, 'ready', { peers: [] }); bEs.onerror();                                          // B fails at 1 s: not before 4 s
+  assert.equal(JSON.stringify([...m.run('PANE_FEED_HOLDS').keys()]), JSON.stringify(['agy:ansi', 'claude:ansi']), "B's wait did not replace A's");
+  m.ctx.NOW += 1000; m.grid.dataset.shape = 'agy:screen'; m.net(); m.sync();                   // back to A at 2 s
+  assert.equal(m.feed.length, 0, 'A is not opened inside its 3 s'); assert.equal(m.streams.length, 2);
+  assert.equal(m.timers.filter((t) => t.fn).length, 1); assert.equal(m.timers.filter((t) => t.fn)[0].ms, 1000, "the rest of A's time");
+  m.ctx.NOW += 1000; m.timers.splice(0).forEach((t) => t.fn && t.fn());                        // 3 s
+  assert.equal(m.feed.length, 1); assert.equal(m.es.url, '/api/panes/stream?peers=agy&form=ansi');
+  m.grid.dataset.shape = 'claude:screen'; m.net();                                             // B again at 3 s: still inside its own wait
+  assert.equal(m.feed.length, 0, 'B waits for its own time, and A\'s feed is closed'); assert.equal(m.timers.filter((t) => t.fn)[0].ms, 1000);
+  m.ctx.NOW += 1000; m.net();
+  assert.equal(m.es.url, '/api/panes/stream?peers=claude&form=ansi'); assert.equal(m.run('PANE_FEED_HOLDS.size'), 0);
+});
 await test('while one console waits to be retried, another console opens at once; a lost retry is picked up by the net', async () => {
   const a = app(); a.sync(); a.send(a.es, 'ready', { peers: [] }); a.es.onerror();
   a.grid.dataset.shape = 'claude:screen'; a.net();
@@ -309,10 +326,10 @@ await test('while one console waits to be retried, another console opens at once
   // Back to the first console inside its 3 s (review #1475): the other feed is closed, and the first still waits out its time.
   a.ctx.NOW += 1000; a.grid.dataset.shape = 'agy:screen'; a.net(); a.sync();
   assert.equal(a.feed.length, 0, 'not reopened early by leaving and coming back'); assert.equal(a.streams.length, 2);
-  assert.equal(a.timers.filter((t) => t.fn).length, 1); assert.equal(a.timers.find((t) => t.fn).ms, 2000, 'the rest of the 3 s');
+  assert.equal(a.timers.filter((t) => t.fn).length, 1); assert.equal(a.timers.filter((t) => t.fn)[0].ms, 2000, 'the rest of the 3 s');
   a.ctx.NOW += 1900; a.net(); assert.equal(a.feed.length, 0);
   a.ctx.NOW += 100; a.timers.splice(0).forEach((t) => t.fn && t.fn());
-  assert.equal(a.feed.length, 1); assert.equal(a.es.url, '/api/panes/stream?peers=agy&form=ansi'); assert.equal(a.run('PANE_FEED_HOLD'), null);
+  assert.equal(a.feed.length, 1); assert.equal(a.es.url, '/api/panes/stream?peers=agy&form=ansi'); assert.equal(a.run('PANE_FEED_HOLDS.size'), 0, 'its time passed: the wait is gone');
   // Away and not back: the wait for the first console does not hold up any other.
   const o = app(); o.sync(); o.send(o.es, 'ready', { peers: [] }); o.es.onerror();
   o.grid.dataset.shape = 'claude:screen'; o.net(); o.grid.dataset.shape = 'codex:screen'; o.net();
