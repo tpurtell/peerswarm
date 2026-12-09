@@ -1734,6 +1734,7 @@ fn test_durable_jobs_logs_wait_and_failure_alert() {
             workdir: Some(root.clone()),
             locks: vec![],
             exclusive: false,
+            wait: None,
             max_run: None,
             brief_path: None,
             notify_master: false,
@@ -1765,6 +1766,7 @@ fn test_durable_jobs_logs_wait_and_failure_alert() {
             workdir: Some(root.clone()),
             locks: vec![],
             exclusive: false,
+            wait: None,
             max_run: None,
             brief_path: None,
             notify_master: true,
@@ -1792,6 +1794,134 @@ fn test_durable_jobs_logs_wait_and_failure_alert() {
         "expected failure alert mail to master agy, got: {:?}",
         master_inbox
     );
+}
+
+#[test]
+fn test_durable_lease_wait_defaults_override_and_timeout_alert() {
+    use peerswarm::{jobs, resource};
+
+    let (_tmp, root) = setup_temp_repo();
+    let ws = Workspace::discover(Some(&root)).unwrap();
+    state::init_workspace(&ws, true).unwrap();
+    let mut conn = open_workspace_db(&ws).unwrap();
+    let bin = bin_path();
+    let run = |name: &str, extra: &[&str]| {
+        Command::new(&bin)
+            .args(["--root", root.to_str().unwrap(), "--json", "job", "run",
+                   "--name", name, "--peer", "codex", "--workdir", root.to_str().unwrap()])
+            .args(extra)
+            .args(["--", "echo", "PAYLOAD_RAN"])
+            .output()
+            .unwrap()
+    };
+
+    let no_lock = run("bad-wait", &["--wait", "0"]);
+    assert!(!no_lock.status.success());
+    let overflow = run("overflow-wait", &["--locks", "build", "--wait", &u64::MAX.to_string()]);
+    assert!(!overflow.status.success());
+    assert!(jobs::list_jobs_raw(&conn, true, None, None).unwrap().is_empty());
+
+    // No hardware is accessed: the build lease and all job rows are in the
+    // test's isolated workspace/SQLite DB.
+    let out = run("wait-default", &["--locks", "build", "--max-run", "15"]);
+    assert!(out.status.success(), "{:?}", out);
+    assert!(String::from_utf8_lossy(&out.stderr).contains("resource lease wait 86400s"));
+    let rec: peerswarm::models::JobRecord = serde_json::from_slice(&out.stdout).unwrap();
+    let (done, timed_out) = jobs::wait_job(&ws, &conn, &rec.id.to_string(), 15).unwrap();
+    assert!(!timed_out);
+    assert_eq!(done.exit_code, Some(0));
+    let log = jobs::read_job_logs(&ws, &conn, &rec.id.to_string(), 50).unwrap();
+    assert!(log.contains("lease_wait_secs=86400"));
+    assert!(log.contains("PAYLOAD_RAN"));
+    let script = std::fs::read_to_string(ws.work_dir.join(&rec.log_path).with_extension("sh")).unwrap();
+    assert!(script.contains("--wait 86400 --max-run 15"), "{script}");
+    let start: String = conn.query_row(
+        "SELECT details_json FROM events WHERE kind='job.start' AND json_extract(details_json,'$.job_id')=?1",
+        [rec.id], |row| row.get(0),
+    ).unwrap();
+    let event: serde_json::Value = serde_json::from_str(&start).unwrap();
+    assert_eq!(event["lease_wait_secs"], 86400);
+
+    // Hold the isolated build capacity, then prove wait=0 terminates without
+    // running the payload or dropping the existing holder.
+    let held = resource::acquire_ticket(&ws, &mut conn, &["build".into()], true, false, 0,
+        None, false, 80, "agy", "test-holder").unwrap().unwrap();
+    let expired = run("wait-expired", &["--locks", "build", "--wait", "0", "--notify-master"]);
+    assert!(expired.status.success(), "{:?}", expired);
+    assert!(String::from_utf8_lossy(&expired.stderr).contains("resource lease wait 0s"));
+    let rec: peerswarm::models::JobRecord = serde_json::from_slice(&expired.stdout).unwrap();
+    let (done, timed_out) = jobs::wait_job(&ws, &conn, &rec.id.to_string(), 15).unwrap();
+    let entry = query_resource_entry(&ws, &mut conn, "build");
+    resource::release_ticket(&mut conn, held.ticket_seq).unwrap();
+    assert!(!timed_out);
+    assert_eq!(done.status, "failed");
+    assert_eq!(done.exit_code, Some(i64::from(resource::EXIT_WAIT_TIMEOUT)));
+    assert!(entry.queued.is_empty());
+    assert_eq!(entry.holders.len(), 1);
+    assert_eq!(entry.holders[0].owner, "agy");
+    let log = jobs::read_job_logs(&ws, &conn, &rec.id.to_string(), 50).unwrap();
+    assert!(log.contains("lease_wait_secs=0"));
+    assert!(log.contains("timed out after 0s waiting"));
+    assert!(!log.contains("PAYLOAD_RAN"));
+    for peer in ["codex", "agy"] {
+        let inbox = mail::inbox(&conn, peer, true, 10).unwrap();
+        assert!(inbox.iter().any(|m| m.kind == "alert" &&
+            m.subject.contains("wait-expired") &&
+            m.body.contains("Exit 75 can indicate lease wait expiry")));
+    }
+}
+
+#[test]
+fn test_remote_durable_lease_wait_override_never_dispatches_on_expiry() {
+    use peerswarm::{jobs, resource};
+    let (_tmp, root) = setup_temp_repo();
+    let ws = Workspace::discover(Some(&root)).unwrap();
+    state::init_workspace(&ws, true).unwrap();
+    let mut conn = open_workspace_db(&ws).unwrap();
+    let bin = bin_path();
+    let (mock_dir, mock_path) = setup_mock_ssh(&root, &bin, "seed-a");
+    let holder = resource::acquire_ticket(&ws, &mut conn, &["seed-a".into()], true, false,
+        0, None, false, 80, "agy", "test-holder").unwrap().unwrap();
+
+    let out = Command::new(&bin)
+        .env("PATH", &mock_path)
+        .args(["--root", root.to_str().unwrap(), "--json", "job", "run",
+               "--name", "remote-wait-expired", "--peer", "codex", "--host", "seed-a",
+               "--locks", "seed-a", "--wait", "1", "--max-run", "15", "--", "true"])
+        .output().unwrap();
+    assert!(out.status.success(), "{:?}", out);
+    assert!(String::from_utf8_lossy(&out.stderr).contains("resource lease wait 1s"));
+    let rec: peerswarm::models::JobRecord = serde_json::from_slice(&out.stdout).unwrap();
+    let (done, timed_out) = jobs::wait_job(&ws, &conn, &rec.id.to_string(), 15).unwrap();
+    let entry = query_resource_entry(&ws, &mut conn, "seed-a");
+    resource::release_ticket(&mut conn, holder.ticket_seq).unwrap();
+    assert!(!timed_out);
+    assert_eq!(done.status, "failed");
+    assert_eq!(done.exit_code, Some(i64::from(resource::EXIT_WAIT_TIMEOUT)));
+    assert_eq!(done.remote_phase.as_deref(), Some("terminal"));
+    assert!(entry.queued.is_empty());
+    assert_eq!(entry.holders.len(), 1);
+    let script = std::fs::read_to_string(ws.work_dir.join(&rec.log_path).with_extension("sh")).unwrap();
+    assert!(script.contains("--wait 1 --max-run 15 --no-backfill"), "{script}");
+    let log = jobs::read_job_logs(&ws, &conn, &rec.id.to_string(), 50).unwrap();
+    assert!(log.contains("lease_wait_secs=1"));
+    assert!(log.contains("timed out after 1s waiting"));
+    assert!(!mock_dir.join("ssh_calls.log").exists(), "expired queue must not invoke remote SSH");
+}
+
+#[test]
+fn test_resource_wait_defaults_unchanged() {
+    use peerswarm::cli::{Commands, ResourceCmd};
+    let exec = Cli::try_parse_from(["peerswarm", "resource", "exec", "--locks", "build", "--", "true"]).unwrap();
+    match exec.command {
+        Commands::Resource { cmd: ResourceCmd::Exec(args) } => assert_eq!(args.wait, 7200),
+        _ => panic!("expected resource exec"),
+    }
+    let hold = Cli::try_parse_from(["peerswarm", "resource", "hold", "--locks", "build"]).unwrap();
+    match hold.command {
+        Commands::Resource { cmd: ResourceCmd::Hold(args) } => assert_eq!(args.wait, 7200),
+        _ => panic!("expected resource hold"),
+    }
 }
 
 #[test]
@@ -3368,6 +3498,7 @@ fn test_remote_durable_job_exclusive_validation_fails_closed() {
             workdir: None,
             locks: vec![],
             exclusive: true,
+            wait: None,
             max_run: None,
             brief_path: None,
             notify_master: false,
@@ -3396,6 +3527,7 @@ fn test_remote_durable_job_exclusive_validation_fails_closed() {
             workdir: None,
             locks: vec!["  ".into()],
             exclusive: true,
+            wait: None,
             max_run: None,
             brief_path: None,
             notify_master: false,
@@ -12470,6 +12602,7 @@ fn test_job_retry_chain_explicit_link_inference_and_snapshot_api() {
             workdir: Some(root.clone()),
             locks: vec![],
             exclusive: false,
+            wait: None,
             max_run: None,
             brief_path: None,
             notify_master: false,
@@ -12499,6 +12632,7 @@ fn test_job_retry_chain_explicit_link_inference_and_snapshot_api() {
             workdir: Some(root.clone()),
             locks: vec![],
             exclusive: false,
+            wait: None,
             max_run: None,
             brief_path: None,
             notify_master: false,
@@ -12525,6 +12659,7 @@ fn test_job_retry_chain_explicit_link_inference_and_snapshot_api() {
             workdir: Some(root.clone()),
             locks: vec![],
             exclusive: false,
+            wait: None,
             max_run: None,
             brief_path: None,
             notify_master: false,
@@ -12865,6 +13000,7 @@ fn test_review77_retry_chain_cross_peer_beyond_100_window_and_duplicate_rejectio
             workdir: Some(root.clone()),
             locks: vec![],
             exclusive: false,
+            wait: None,
             max_run: None,
             brief_path: None,
             notify_master: false,

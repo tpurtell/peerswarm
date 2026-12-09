@@ -1356,7 +1356,10 @@ pub enum JobCmd {
         /// Acquire counting locks exclusively
         #[arg(long)]
         exclusive: bool,
-        /// Optional max-run seconds passed to `peerswarm resource exec`
+        /// Maximum seconds to queue for --locks (default 86400; 0 means try once, exit 75 on timeout)
+        #[arg(long, requires = "locks")]
+        wait: Option<u64>,
+        /// Optional max-run seconds passed to `peerswarm resource exec` (separate from --wait)
         #[arg(long)]
         max_run: Option<u64>,
         /// Optional related brief artifact path

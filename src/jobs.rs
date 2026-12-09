@@ -229,6 +229,7 @@ pub struct RunJobArgs {
     pub workdir: Option<PathBuf>,
     pub locks: Vec<String>,
     pub exclusive: bool,
+    pub wait: Option<u64>,
     pub max_run: Option<u64>,
     pub brief_path: Option<String>,
     pub notify_master: bool,
@@ -486,6 +487,26 @@ pub fn fail_remote_direct_dispatch(conn: &Connection, job_id: i64) -> Result<boo
     Ok(n > 0)
 }
 
+/// Durable jobs are meant to survive a long resource backlog. Keep this separate
+/// from the shorter interactive resource exec/hold defaults.
+const DEFAULT_DURABLE_LEASE_WAIT_SECS: u64 = 24 * 60 * 60;
+
+fn durable_lease_wait(locks: &[String], requested: Option<u64>) -> Result<Option<u64>> {
+    if locks.is_empty() {
+        if requested.is_some() {
+            bail!("--wait requires at least one lock via --locks");
+        }
+        return Ok(None);
+    }
+    let seconds = requested.unwrap_or(DEFAULT_DURABLE_LEASE_WAIT_SECS);
+    // resource exec uses a monotonic Instant deadline; reject overflow before
+    // creating a durable job or resource ticket.
+    if Instant::now().checked_add(Duration::from_secs(seconds)).is_none() {
+        bail!("--wait is too large to represent a monotonic deadline");
+    }
+    Ok(Some(seconds))
+}
+
 /// Launch a crash-proof detached background job (using `systemd-run --user --collect` in its own
 /// cgroup slice, locally or over SSH on a cluster host), capturing logs & exit status in SQLite
 /// and alerting the owning peer (and optionally master) on failure.
@@ -687,6 +708,8 @@ pub fn run_job_with_compat_policy(
     } else {
         Vec::new()
     };
+
+    let lease_wait_secs = durable_lease_wait(&canonical_locks, args.wait)?;
 
     // Item #85 (N6): `--lane colab` manages its own concurrency via `[colab] max_concurrent_jobs`
     // and does not accept local/SSH resource locks.
@@ -1150,7 +1173,7 @@ pub fn run_job_with_compat_policy(
         };
 
         let mut exec_line = base_exec.clone();
-        if !canonical_locks.is_empty() {
+        if let Some(wait_secs) = lease_wait_secs {
             let mut r_args = vec![
                 shell_quote(&ps_exe),
                 "--root".to_string(),
@@ -1159,6 +1182,8 @@ pub fn run_job_with_compat_policy(
                 "exec".to_string(),
                 "--locks".to_string(),
                 shell_quote(&canonical_locks.join(",")),
+                "--wait".to_string(),
+                wait_secs.to_string(),
             ];
             if args.exclusive {
                 r_args.push("--exclusive".to_string());
@@ -1230,6 +1255,9 @@ pub fn run_job_with_compat_policy(
         } else {
             ""
         };
+        let lease_wait_start_tag = lease_wait_secs
+            .map(|seconds| format!(" lease_wait_secs={seconds}"))
+            .unwrap_or_default();
         let script = format!(
             r#"#!/usr/bin/env bash
 set -uo pipefail
@@ -1252,7 +1280,7 @@ if ! ( mkdir -p {log_dir} && : >>{log_file} ) 2>/dev/null; then
     exit 1
 fi
 exec >>{log_file} 2>&1
-_START_LINE="$(printf '[peerswarm-job #%s %s] started %s host=%s workdir=%s%s' {job_id} {unit_q} "$(date -Is)" {host_q} {wd_q} {compat_start_tag_q})"
+_START_LINE="$(printf '[peerswarm-job #%s %s] started %s host=%s workdir=%s%s%s' {job_id} {unit_q} "$(date -Is)" {host_q} {wd_q} {compat_start_tag_q} {lease_wait_start_tag_q})"
 printf '%s\n' "$_START_LINE"
 printf '%s\n' "$_START_LINE" >&3 2>/dev/null || true
 CHILD_PID=""
@@ -1326,6 +1354,7 @@ exit "$STATUS"
             host_q = shell_quote(&host),
             wd_q = shell_quote(&workdir),
             compat_start_tag_q = shell_quote(compat_start_tag),
+            lease_wait_start_tag_q = shell_quote(&lease_wait_start_tag),
             exec_line = exec_line,
             ps_exe = shell_quote(&ps_exe),
         );
@@ -1587,10 +1616,17 @@ exit "$STATUS"
             "host": host,
             "exec_mode": exec_mode,
             "locks": canonical_locks,
+            "lease_wait_secs": lease_wait_secs,
             "item_id": args.item_id,
         })),
     )?;
 
+    if let Some(seconds) = lease_wait_secs {
+        // Keep JSON stdout compatible; submission visibility also works for
+        // callers using --json. The runner startup line and job.start event
+        // retain the effective wait as a durable receipt.
+        eprintln!("Durable job #{job_id}: resource lease wait {seconds}s (separate from --max-run)");
+    }
     Ok((get_job(conn, job_id)?, remote_compat_policy))
 }
 
@@ -4053,6 +4089,13 @@ fn emit_job_terminal_notifications(
             "Detached job #{} (`{}` on `{}`) exited with code {}.\nWorkdir: {}\nLog: {}\nRun `peerswarm job logs {}` to inspect.",
             rec.id, rec.name, rec.host, exit_code, rec.workdir, rec.log_path, rec.id
         );
+        // Exit 75 is also a valid payload exit code. Do not falsely label it
+        // a queue timeout; the resource wrapper's timeout diagnostic is authoritative.
+        let body = if exit_code == i64::from(crate::resource::EXIT_WAIT_TIMEOUT) {
+            format!("{body}\nExit 75 can indicate lease wait expiry; check the log for the resource timeout diagnostic and effective wait. For a confirmed expiry of a job with --locks, choose a longer --wait if needed and explicitly resubmit (no automatic retry).")
+        } else {
+            body
+        };
         let _ = mail::send_mail(
             ws,
             conn,
@@ -6994,6 +7037,18 @@ pub fn enrich_single_job(conn: &Connection, job: &mut JobRecord) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn durable_lease_wait_default_override_and_bounds() {
+        let locks = vec!["build".to_string()];
+        assert_eq!(durable_lease_wait(&locks, None).unwrap(), Some(86400));
+        assert_eq!(durable_lease_wait(&locks, Some(0)).unwrap(), Some(0));
+        assert_eq!(durable_lease_wait(&locks, Some(7200)).unwrap(), Some(7200));
+        assert_eq!(durable_lease_wait(&locks, Some(172800)).unwrap(), Some(172800));
+        assert!(durable_lease_wait(&locks, Some(u64::MAX)).is_err());
+        assert_eq!(durable_lease_wait(&[], None).unwrap(), None);
+        assert!(durable_lease_wait(&[], Some(0)).is_err());
+    }
 
     fn mk_job(
         id: i64,
