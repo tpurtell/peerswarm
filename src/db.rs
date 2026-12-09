@@ -2138,7 +2138,7 @@ mod token_rollup_migration_tests {
         drop(conn);
         assert!(open_db(&path).is_err());
         let conn = Connection::open(&path).unwrap();
-        assert_eq!(get_meta(&conn, "version").as_deref(), Some(SCHEMA_VERSION));
+        assert_eq!(get_meta(&conn, "version").as_deref(), Some("25"));
         for (kind, name) in V26_OBJECTS {
             assert!(!object_exists(&conn, kind, name), "{kind} {name} survived a rolled-back migration");
         }
