@@ -107,6 +107,42 @@ await test('changed sections are merged: named keys replaced, removed keys gone,
   assert.equal(a.count.draw, 1);
   assert.equal(a.read().url, `/api/snapshot?slim=1&bounded=1&since=${H2}`);   // the next read starts from the merged one
 });
+await test('patch: entries of a map section are set, replaced and (null) deleted; a missing type is made; everything else is kept', async () => {
+  const sums = { item: { 1: { s: 'a' }, 2: { s: 'b' } }, peer: { agy: { s: 'busy' } }, job: { 9: { s: 'j' } } };
+  const a = app(snap(H1, 1, { summaries: sums })); const before = a.snap, keptJob = before.summaries.job, keptOne = before.summaries.item[1];
+  await a.read().reply(200, { partial: true, base_hash: H1, snapshot_hash: H2, snapshot_id: `${RUN}:2`, server_time: 't2', rev: 2, changed: ['summaries'], removed: [], data: {},
+    patch: { summaries: { item: { 3: { s: 'c' }, 2: null, 404: null }, peer: { agy: { s: 'idle' } }, thread: { 7: { s: 'new type' } } } } });
+  const s = a.snap.summaries;
+  assert.deepEqual(JSON.parse(JSON.stringify(s)), { item: { 1: { s: 'a' }, 3: { s: 'c' } }, peer: { agy: { s: 'idle' } }, job: { 9: { s: 'j' } }, thread: { 7: { s: 'new type' } } });
+  assert.equal(s.job, keptJob, 'an untouched type is the same object'); assert.equal(s.item[1], keptOne, 'an untouched entry is the same object');
+  assert.equal(a.snap.snapshot_hash, H2); assert.equal(a.count.draw, 1);
+  assert.deepEqual(JSON.parse(JSON.stringify(before.summaries.item)), { 1: { s: 'a' }, 2: { s: 'b' } }, 'the snapshot that was on screen is not changed in place');
+  assert.equal(before.summaries.peer.agy.s, 'busy');
+});
+await test('patch: an empty patch changes nothing; a section also sent whole wins; a patch for a section the page lacks makes it', async () => {
+  const a = app(snap(H1, 1, { summaries: { item: { 1: { s: 'a' } } } })); const same = a.snap.summaries;
+  await a.read().reply(200, { partial: true, base_hash: H1, snapshot_hash: H2, snapshot_id: `${RUN}:2`, server_time: 't', changed: ['peers'], removed: [], data: { peers: [] }, patch: {} });
+  assert.equal(a.snap.summaries, same); assert.equal(a.snap.snapshot_hash, H2);
+  await a.read().reply(200, { partial: true, base_hash: H2, snapshot_hash: H3, snapshot_id: `${RUN}:3`, server_time: 't', changed: ['summaries'], removed: [], data: { summaries: { item: { 5: { s: 'whole' } } } }, patch: { summaries: { item: { 6: { s: 'ignored' } } } } });
+  assert.deepEqual(JSON.parse(JSON.stringify(a.snap.summaries)), { item: { 5: { s: 'whole' } } });
+  const b = app(snap(H1, 1));
+  await b.read().reply(200, { partial: true, base_hash: H1, snapshot_hash: H2, snapshot_id: `${RUN}:2`, server_time: 't', changed: ['summaries'], removed: [], data: {}, patch: { summaries: { item: { 1: { s: 'a' }, 2: null } } } });
+  assert.deepEqual(JSON.parse(JSON.stringify(b.snap.summaries)), { item: { 1: { s: 'a' } } });
+});
+await test('patch: malformed parts and "__proto__" keys are skipped without touching the rest', async () => {
+  const a = app(snap(H1, 1, { summaries: { item: { 1: { s: 'a' } } } }));
+  await a.read().reply(200, JSON.parse(`{"partial":true,"base_hash":"${H1}","snapshot_hash":"${H2}","snapshot_id":"${RUN}:2","server_time":"t","removed":[],"data":{},
+    "patch":{"__proto__":{"x":{"y":1}},"mail":[1,2],"events":"no","summaries":{"__proto__":{"polluted":1},"peer":"no","job":[1],"item":{"__proto__":{"polluted":1},"2":{"s":"b"}}}}}`));
+  assert.deepEqual(JSON.parse(JSON.stringify(a.snap.summaries)), { item: { 1: { s: 'a' }, 2: { s: 'b' } } });
+  assert.equal(a.run('({}).polluted === undefined && ({}).x === undefined && Object.getPrototypeOf(SNAP.summaries) === Object.prototype && Object.getPrototypeOf(SNAP.summaries.item) === Object.prototype'), true);
+  assert.deepEqual(JSON.parse(JSON.stringify(a.snap.mail)), []); assert.equal(a.snap.snapshot_hash, H2);
+});
+await test('patch: a partial for another base applies none of its patch', async () => {
+  const a = app(snap(H1, 1, { summaries: { item: { 1: { s: 'a' } } } })); const g = a.read();
+  a.run(`SNAP = ${JSON.stringify(snap(H2, 2, { summaries: { item: { 1: { s: 'a' } } } }))}`);
+  await g.reply(200, { partial: true, base_hash: H1, snapshot_hash: H3, snapshot_id: `${RUN}:3`, server_time: 't', changed: ['summaries'], removed: [], data: {}, patch: { summaries: { item: { 1: null } } } });
+  assert.equal(a.snap.snapshot_hash, H2); assert.equal(a.snap.summaries.item[1].s, 'a'); assert.equal(a.gets.length, 2);
+});
 await test('a partial made from another snapshot is not applied: the page asks again, from what it shows', async () => {
   const a = app(snap(H1, 1)); const g = a.read();
   a.run(`SNAP = ${JSON.stringify(snap(H2, 2))}`);

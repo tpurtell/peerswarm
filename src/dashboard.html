@@ -11129,10 +11129,24 @@ function snapshotAsk() {
   return { url: SNAPSHOT_URL, base: null };
 }
 // A reply with changed sections only: the snapshot on screen with those sections replaced. Only ever applied to the
-// snapshot it was made from (`base_hash`).
+// snapshot it was made from (`base_hash`). A map-of-maps section (today `summaries`) may come entry by entry in
+// `patch[section][type][id]` instead: the new entry, or null for one that was deleted. The snapshot on screen is not
+// changed in place: the patched section and each patched type are copied first.
 function mergePartial(base, part) {
-  const next = Object.assign({}, base), data = part.data && typeof part.data === 'object' ? part.data : {};
-  for (const k of Object.keys(data)) if (k !== '__proto__') next[k] = data[k];
+  const isMap = (x) => !!x && typeof x === 'object' && !Array.isArray(x), safe = (k) => k !== '__proto__';
+  const next = Object.assign({}, base), data = isMap(part.data) ? part.data : {}, patch = isMap(part.patch) ? part.patch : {};
+  for (const k of Object.keys(data)) if (safe(k)) next[k] = data[k];
+  for (const k of Object.keys(patch)) {
+    if (!safe(k) || !isMap(patch[k]) || k in data) continue;   // a section sent whole is already the new one
+    const sec = Object.assign({}, isMap(next[k]) ? next[k] : {});
+    for (const t of Object.keys(patch[k])) {
+      if (!safe(t) || !isMap(patch[k][t])) continue;
+      const m = Object.assign({}, isMap(sec[t]) ? sec[t] : {});
+      for (const id of Object.keys(patch[k][t])) { if (!safe(id)) continue; if (patch[k][t][id] === null) delete m[id]; else m[id] = patch[k][t][id]; }
+      sec[t] = m;
+    }
+    next[k] = sec;
+  }
   for (const k of (Array.isArray(part.removed) ? part.removed : [])) delete next[k];
   next.snapshot_hash = part.snapshot_hash; next.snapshot_id = part.snapshot_id; next.server_time = part.server_time;
   return next;
