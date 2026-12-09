@@ -393,16 +393,24 @@ fn is_known_empty_sessions_marker(line: &str) -> bool {
     )
 }
 
+fn is_known_colab_update_notice(line: &str) -> bool {
+    let norm = line.trim().to_ascii_lowercase();
+    norm.starts_with("[colab] a new version of colab cli is available:")
+        || norm == "[colab] run 'colab update' to update."
+        || norm.starts_with("[colab] to silence this check, set \"enable_update_check\": false")
+}
+
 /// Fail-closed parser for `colab sessions` stdout:
+/// - Known harmless `colab-cli` version update notice lines are stripped first.
 /// - Known empty marker (`[colab] No active sessions found on server.`) -> `Ok(vec![])`
 /// - Valid session lines: `[name] endpoint | Hardware: G4 | Shape: STANDARD | Variant: GPU[ | Status: IDLE]`
 ///   (endpoint MUST be non-empty; every non-empty line MUST parse validly).
-/// - Empty stdout or ANY unrecognized/malformed line -> `Err(...)` (NEVER silently returns empty!).
+/// - Empty stdout (including notice-only output) or ANY unrecognized/malformed line -> `Err(...)` (NEVER silently returns empty!).
 pub fn parse_colab_sessions(stdout: &str) -> Result<Vec<ColabSessionInfo>> {
     let lines: Vec<&str> = stdout
         .lines()
         .map(str::trim)
-        .filter(|l| !l.is_empty())
+        .filter(|l| !l.is_empty() && !is_known_colab_update_notice(l))
         .collect();
 
     if lines.is_empty() {
@@ -4069,6 +4077,26 @@ mod tests {
             parse_colab_sessions("[ps-j1] m-s-abc | malformed-no-colon").is_err(),
             "malformed metadata segment must fail closed"
         );
+
+        // Known colab-cli version update notice banner is tolerated alongside a valid marker or sessions,
+        // but update-notice-only output with no marker or sessions MUST still fail closed!
+        let update_banner = "\
+[colab] A new version of Colab CLI is available: 0.8.1 (current: 0.8.0)
+[colab] Run 'colab update' to update.
+[colab] To silence this check, set \"enable_update_check\": false in ~/.config/colab-cli/settings.json
+";
+        assert!(
+            parse_colab_sessions(update_banner).is_err(),
+            "update notice alone without empty marker or sessions must fail closed"
+        );
+        assert!(
+            parse_colab_sessions(&format!("{update_banner}\n{empty}"))
+                .unwrap()
+                .is_empty()
+        );
+        let with_banner = parse_colab_sessions(&format!("{update_banner}\n{sample}")).unwrap();
+        assert_eq!(with_banner.len(), 3);
+        assert_eq!(with_banner[0].name, "ps-j42-oracle");
     }
 
     #[test]
