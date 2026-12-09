@@ -890,7 +890,16 @@ pub fn run_job_with_compat_policy(
         .display()
         .to_string();
 
-    let stamp = Utc::now().format("%Y%m%d-%H%M%S");
+    let stamp = Utc::now().format("%Y%m%d-%H%M%S").to_string();
+    // The remote receipt is bound to a fresh launch generation, including across a
+    // restored coordinator DB or reuse of the same name within a timestamp second.
+    // The suffix also version-marks receipts without changing the DB schema or worker
+    // protocol. Already queued/running pre-upgrade units retain their old format.
+    let stamp = if !is_local && !is_colab {
+        format!("{stamp}-r1-{}", uuid::Uuid::new_v4().simple())
+    } else {
+        stamp
+    };
     let proj_slug = sanitize_tmux_name(&ws.config.project.name);
     let unit_base = format!("peerswarm-{proj_slug}-{slug}-{stamp}");
     let unit_name = format!("{unit_base}.service");
@@ -1876,6 +1885,18 @@ pub(crate) fn build_remote_unit_command(
     let remote_log = format!("{rdir}/{unit_base}.log");
     let remote_exit = format!("{rdir}/{unit_base}.exit");
     let wait_flags = if wait_pipe { "--wait --pipe " } else { "" };
+    let publish_exit = if has_remote_receipt_generation(unit_base) {
+        // Literal launch identity, not environment or systemd manager metadata.
+        format!(
+            "printf 'peerswarm-exit-v1 %s %s %s\\n' {job_id} {} \"$ST\"",
+            shell_quote(&format!("{unit_base}.service")),
+        )
+    } else {
+        "printf '%s\\n' \"$ST\"".to_string()
+    };
+    let publish_exit = format!(
+        "{publish_exit} > \"${{PEERSWARM_REMOTE_EXIT}}.tmp\" && mv -f \"${{PEERSWARM_REMOTE_EXIT}}.tmp\" \"$PEERSWARM_REMOTE_EXIT\""
+    );
     // Council #36 Pre-B1 / Review #267 I1 & I2:
     // - Under `Required` (default): verify worker compatibility at remote unit startup with an
     //   exact positive verification line + timeout + bounded read BEFORE running the payload.
@@ -1904,12 +1925,12 @@ pub(crate) fn build_remote_unit_command(
     //   stdout/stderr directly to `"$PEERSWARM_REMOTE_LOG"` (closing FD 3 in the payload).
     let body = if wait_pipe {
         format!(
-            "set +e; ( {cmd} ) 2>&1 | tee -a \"$PEERSWARM_REMOTE_LOG\"; _PS=(\"${{PIPESTATUS[@]}}\"); ST=\"${{_PS[0]:-1}}\"; TEE_ST=\"${{_PS[1]:-1}}\"; if [ \"$ST\" -eq 0 ] && [ \"$TEE_ST\" -ne 0 ]; then ST=\"$TEE_ST\"; fi; if ! ( printf '%s\\n' \"$ST\" > \"${{PEERSWARM_REMOTE_EXIT}}.tmp\" && mv -f \"${{PEERSWARM_REMOTE_EXIT}}.tmp\" \"$PEERSWARM_REMOTE_EXIT\" ); then echo \"[peerswarm-remote] ERROR: failed publishing remote exit file $PEERSWARM_REMOTE_EXIT\" >&2; exit 1; fi; exit \"$ST\"",
+            "set +e; ( {cmd} ) 2>&1 | tee -a \"$PEERSWARM_REMOTE_LOG\"; _PS=(\"${{PIPESTATUS[@]}}\"); ST=\"${{_PS[0]:-1}}\"; TEE_ST=\"${{_PS[1]:-1}}\"; if [ \"$ST\" -eq 0 ] && [ \"$TEE_ST\" -ne 0 ]; then ST=\"$TEE_ST\"; fi; if ! ( {publish_exit} ); then echo \"[peerswarm-remote] ERROR: failed publishing remote exit file $PEERSWARM_REMOTE_EXIT\" >&2; exit 1; fi; exit \"$ST\"",
             cmd = guarded_cmd,
         )
     } else {
         format!(
-            "exec 3>&1; set +e; if ! ( : >>\"$PEERSWARM_REMOTE_LOG\" ) 2>/dev/null; then ST=1; printf '[peerswarm-remote #%s] ERROR: failed opening remote log %s\\n' \"${{PEERSWARM_JOB_ID:-?}}\" \"$PEERSWARM_REMOTE_LOG\" >&3 2>/dev/null || true; ( printf '%s\\n' \"$ST\" > \"${{PEERSWARM_REMOTE_EXIT}}.tmp\" && mv -f \"${{PEERSWARM_REMOTE_EXIT}}.tmp\" \"$PEERSWARM_REMOTE_EXIT\" ) 2>/dev/null || true; exec 3>&-; exit \"$ST\"; fi; exec >>\"$PEERSWARM_REMOTE_LOG\" 2>&1; printf '[peerswarm-remote #%s] started %s\\n' \"${{PEERSWARM_JOB_ID:-?}}\" \"$(date -Is)\" >&3 2>/dev/null || true; ( {cmd} ) 3>&-; ST=$?; if ! ( printf '%s\\n' \"$ST\" > \"${{PEERSWARM_REMOTE_EXIT}}.tmp\" && mv -f \"${{PEERSWARM_REMOTE_EXIT}}.tmp\" \"$PEERSWARM_REMOTE_EXIT\" ); then printf '[peerswarm-remote #%s] ERROR: failed publishing remote exit file %s\\n' \"${{PEERSWARM_JOB_ID:-?}}\" \"$PEERSWARM_REMOTE_EXIT\" >&3 2>/dev/null || true; echo \"[peerswarm-remote] ERROR: failed publishing remote exit file $PEERSWARM_REMOTE_EXIT\" >&2 || true; exec 3>&-; exit 1; fi; printf '[peerswarm-remote #%s] finished %s exit=%s\\n' \"${{PEERSWARM_JOB_ID:-?}}\" \"$(date -Is)\" \"$ST\" >&3 2>/dev/null || true; exec 3>&-; exit \"$ST\"",
+            "exec 3>&1; set +e; if ! ( : >>\"$PEERSWARM_REMOTE_LOG\" ) 2>/dev/null; then ST=1; printf '[peerswarm-remote #%s] ERROR: failed opening remote log %s\\n' \"${{PEERSWARM_JOB_ID:-?}}\" \"$PEERSWARM_REMOTE_LOG\" >&3 2>/dev/null || true; ( {publish_exit} ) 2>/dev/null || true; exec 3>&-; exit \"$ST\"; fi; exec >>\"$PEERSWARM_REMOTE_LOG\" 2>&1; printf '[peerswarm-remote #%s] started %s\\n' \"${{PEERSWARM_JOB_ID:-?}}\" \"$(date -Is)\" >&3 2>/dev/null || true; ( {cmd} ) 3>&-; ST=$?; if ! ( {publish_exit} ); then printf '[peerswarm-remote #%s] ERROR: failed publishing remote exit file %s\\n' \"${{PEERSWARM_JOB_ID:-?}}\" \"$PEERSWARM_REMOTE_EXIT\" >&3 2>/dev/null || true; echo \"[peerswarm-remote] ERROR: failed publishing remote exit file $PEERSWARM_REMOTE_EXIT\" >&2 || true; exec 3>&-; exit 1; fi; printf '[peerswarm-remote #%s] finished %s exit=%s\\n' \"${{PEERSWARM_JOB_ID:-?}}\" \"$(date -Is)\" \"$ST\" >&3 2>/dev/null || true; exec 3>&-; exit \"$ST\"",
             cmd = guarded_cmd,
         )
     };
@@ -3021,16 +3042,17 @@ fn resolve_remote_after_ssh_exit(
 
     match initial {
         RemoteUnitCheck::ConfirmedEnded { active_state } => {
-            let final_code = match observed_ssh_code {
-                Some(c) => c,
-                None => read_remote_exit_code_for_unit(
-                    host,
-                    remote_units_dir,
-                    unit_base,
-                    Instant::now() + Duration::from_secs(8),
-                )
-                .unwrap_or(if active_state == "failed" { 1 } else { 255 }),
-            };
+            // systemd-run --wait can report zero when the user manager dies and
+            // its unit accounting is lost. Only the command wrapper's receipt can
+            // establish successful completion, even on a normal SSH return.
+            let receipt = read_remote_exit_code_for_unit(
+                host,
+                remote_units_dir,
+                unit_base,
+                job_id,
+                Instant::now() + Duration::from_secs(8),
+            );
+            let final_code = remote_completion_code(receipt, observed_ssh_code, &active_state);
             let cancel_req: bool = conn
                 .query_row(
                     "SELECT cancel_requested FROM jobs WHERE id = ?1",
@@ -3089,9 +3111,7 @@ fn resolve_remote_after_ssh_exit(
                             ("failed", 128 + sig)
                         }
                     } else {
-                        let c = exit_opt
-                            .or(observed_ssh_code)
-                            .unwrap_or(if active_state == "failed" { 1 } else { 255 });
+                        let c = remote_completion_code(exit_opt, observed_ssh_code, &active_state);
                         let st = if cancel_req {
                             "stopped"
                         } else if c == 0 {
@@ -3151,7 +3171,7 @@ fn resolve_remote_after_ssh_exit(
                             ("failed", 128 + sig)
                         }
                     } else {
-                        let c = exit_opt.unwrap_or(if active_state == "failed" { 1 } else { 255 });
+                        let c = remote_completion_code(exit_opt, None, &active_state);
                         let st = if cancel_req {
                             "stopped"
                         } else if c == 0 {
@@ -3753,8 +3773,51 @@ pub fn query_remote_unit_authoritative(
     }
 }
 
+/// New remote unit identities carry a receipt-format suffix; old units still
+/// running during a rolling coordinator upgrade use the legacy integer file.
+fn has_remote_receipt_generation(unit_base: &str) -> bool {
+    unit_base.rsplit_once("-r1-").is_some_and(|(_, generation)| {
+        generation.len() == 32 && generation.bytes().all(|b| b.is_ascii_hexdigit())
+    })
+}
+
+fn parse_remote_exit_receipt(raw: &str, job_id: i64, unit_name: &str) -> Option<i32> {
+    let unit_base = unit_name.strip_suffix(".service").unwrap_or(unit_name);
+    let raw = raw.trim();
+    let code = if has_remote_receipt_generation(unit_base) {
+        let mut fields = raw.split_ascii_whitespace();
+        if fields.next()? != "peerswarm-exit-v1"
+            || fields.next()?.parse::<i64>().ok()? != job_id
+            || fields.next()? != unit_name
+        {
+            return None;
+        }
+        let code = fields.next()?.parse::<i32>().ok()?;
+        if fields.next().is_some() {
+            return None;
+        }
+        code
+    } else {
+        // Existing jobs keep their exact persisted path and old shell receipt.
+        raw.parse::<i32>().ok()?
+    };
+    (0..=255).contains(&code).then_some(code)
+}
+
+/// A missing/malformed/stale command receipt can retain a nonzero SSH diagnostic,
+/// but must never promote a zero launcher return to job success. The remote unit
+/// must already be verified ended; this does not authorize releasing a fence.
+fn remote_completion_code(receipt: Option<i32>, observed_ssh_code: Option<i32>, active_state: &str) -> i32 {
+    receipt.unwrap_or_else(|| {
+        let code = observed_ssh_code.filter(|&c| c != 0)
+            .unwrap_or(if active_state == "failed" { 1 } else { 137 });
+        eprintln!("[peerswarm-remote] no matching command completion receipt; remote unit ended ({active_state}), launcher exit={observed_ssh_code:?}; failing closed (exit {code})");
+        code
+    })
+}
+
 /// Read remote exit file ONLY as exit-code evidence AFTER `ConfirmedEnded`.
-fn read_remote_exit_code(host: &str, remote_exit: &str, deadline: Instant) -> Option<i32> {
+fn read_remote_exit_code(host: &str, remote_exit: &str, job_id: i64, unit_name: &str, deadline: Instant) -> Option<i32> {
     if remote_exit.is_empty() {
         return None;
     }
@@ -3763,7 +3826,7 @@ fn read_remote_exit_code(host: &str, remote_exit: &str, deadline: Instant) -> Op
     if !out.status.success() {
         return None;
     }
-    String::from_utf8_lossy(&out.stdout).trim().parse::<i32>().ok()
+    parse_remote_exit_receipt(std::str::from_utf8(&out.stdout).ok()?, job_id, unit_name)
 }
 
 /// Read remote exit file for a unit from its EXACT persisted `remote_units_dir`
@@ -3772,10 +3835,11 @@ fn read_remote_exit_code_for_unit(
     host: &str,
     remote_units_dir: &str,
     unit_base: &str,
+    job_id: i64,
     deadline: Instant,
 ) -> Option<i32> {
     let remote_exit = format!("{remote_units_dir}/{unit_base}.exit");
-    read_remote_exit_code(host, &remote_exit, deadline)
+    read_remote_exit_code(host, &remote_exit, job_id, &format!("{unit_base}.service"), deadline)
 }
 
 fn configured_remote_stop_grace_secs() -> u64 {
@@ -4008,6 +4072,7 @@ fn wait_remote_unit_until_ended(
                             host,
                             remote_units_dir,
                             unit_base,
+                            job_id,
                             Instant::now() + Duration::from_secs(8),
                         );
                         return (RemoteUnitCheck::ConfirmedEnded { active_state }, code);
@@ -4206,7 +4271,7 @@ pub fn mark_job_finished(
     ws: &Workspace,
     conn: &Connection,
     job_id: i64,
-    exit_code: i64,
+    mut exit_code: i64,
 ) -> Result<JobRecord> {
     let tx = ImmediateTx::begin(conn)?;
     let rec = get_job(conn, job_id)?;
@@ -4228,6 +4293,10 @@ pub fn mark_job_finished(
             }
             Some("starting") | Some("queued") if rec.ticket_seq.is_none() => {
                 // Never dispatched remotely (e.g., lock wait timeout or canceled before grant).
+                // A local waiter exiting 0 is not command completion.
+                if exit_code == 0 && !rec.cancel_requested {
+                    exit_code = 1;
+                }
                 conn.execute(
                     "UPDATE jobs SET remote_phase = 'terminal' WHERE id = ?1",
                     params![job_id],
@@ -4340,7 +4409,7 @@ fn reconcile_fenced_remote_job(
             // Strict overall deadline: never extend past `deadline`!
             let exit_dl = deadline.min(Instant::now() + Duration::from_secs(5));
             let remote_code =
-                read_remote_exit_code_for_unit(&job.host, remote_units_dir, unit_base, exit_dl);
+                read_remote_exit_code_for_unit(&job.host, remote_units_dir, unit_base, job.id, exit_dl);
             let (status, exit_code): (&str, i64) = if job.cancel_requested {
                 ("stopped", remote_code.unwrap_or(143) as i64)
             } else if max_run_overran {
@@ -4498,7 +4567,7 @@ fn probe_remote_direct_job(
             let remote_exit = job.exit_file.split_once(':').map(|(_, p)| p).unwrap_or("");
             let exit_dl = deadline.min(Instant::now() + Duration::from_secs(5));
             // Never treat missing/unreadable remote exit evidence as exit=0 success!
-            let code = read_remote_exit_code(&job.host, remote_exit, exit_dl)
+            let code = read_remote_exit_code(&job.host, remote_exit, job.id, &job.unit_name, exit_dl)
                 .map(|c| c as i64)
                 .unwrap_or(if active_state == "failed" { 1 } else { 137 });
             let _ = mark_job_finished(ws, conn, job.id, code);
@@ -4736,13 +4805,13 @@ pub fn refresh_single_job(
             RemoteUnitCheck::ConfirmedEnded { active_state } => {
                 let remote_exit = job.exit_file.split_once(':').map(|(_, p)| p).unwrap_or("");
                 let exit_dl = dl.min(Instant::now() + Duration::from_secs(5));
-                let code = read_remote_exit_code(&job.host, remote_exit, exit_dl)
+                let code = read_remote_exit_code(&job.host, remote_exit, job.id, &job.unit_name, exit_dl)
                     .map(|c| c as i64)
                     .unwrap_or(if active_state == "failed" { 1 } else { 137 });
-                let status = if code == 0 {
-                    "succeeded"
-                } else if job.cancel_requested {
+                let status = if job.cancel_requested {
                     "stopped"
+                } else if code == 0 {
+                    "succeeded"
                 } else {
                     "failed"
                 };
@@ -4844,7 +4913,7 @@ pub fn refresh_single_job(
                     // `remote_phase='terminal'` with `status='running'` and no exit code.
                     let code = job
                         .exit_code
-                        .or_else(|| read_local_exit_code(ws, &job))
+                        .or_else(|| read_local_exit_code(ws, &job).filter(|&c| c != 0))
                         .unwrap_or(if job.cancel_requested { 143 } else { 1 });
                     let _ = mark_job_finished(ws, conn, job.id, code);
                     Ok(true)
@@ -7402,6 +7471,39 @@ pub fn enrich_single_job(conn: &Connection, job: &mut JobRecord) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn remote_exit_receipt_requires_exact_job_and_generation() {
+        let unit = "peerswarm-p-job-r1-0123456789abcdef0123456789abcdef.service";
+        let old = "peerswarm-p-job-20261209-060926.service";
+        let good = format!("peerswarm-exit-v1 541 {unit} 0\n");
+        assert_eq!(parse_remote_exit_receipt(&good, 541, unit), Some(0));
+        assert_eq!(parse_remote_exit_receipt(&good, 542, unit), None);
+        assert_eq!(parse_remote_exit_receipt(&good, 541, "peerswarm-p-job-r1-11111111111111111111111111111111.service"), None);
+        for raw in ["0", "", "peerswarm-exit-v1 541", "137", "junk"] {
+            assert_eq!(parse_remote_exit_receipt(raw, 541, unit), None);
+        }
+        for code in [-1, 256] {
+            assert_eq!(parse_remote_exit_receipt(&format!("peerswarm-exit-v1 541 {unit} {code}"), 541, unit), None);
+        }
+        assert_eq!(parse_remote_exit_receipt(&format!("peerswarm-exit-v1 541 {unit} 17"), 541, unit), Some(17));
+        assert_eq!(parse_remote_exit_receipt("0\n", 541, old), Some(0));
+        assert_eq!(parse_remote_exit_receipt("143\n", 541, old), Some(143));
+        assert_eq!(parse_remote_exit_receipt(&good, 541, old), None);
+    }
+
+    #[test]
+    fn remote_completion_code_never_infers_success_from_launcher() {
+        for state in ["not-found", "inactive", "failed"] {
+            for observed in [None, Some(0), Some(17), Some(255)] {
+                assert_ne!(remote_completion_code(None, observed, state), 0);
+                assert_eq!(remote_completion_code(Some(0), observed, state), 0);
+                assert_eq!(remote_completion_code(Some(17), observed, state), 17);
+            }
+        }
+        assert_eq!(remote_completion_code(None, Some(1), "not-found"), 1);
+        assert_eq!(remote_completion_code(None, Some(0), "not-found"), 137);
+    }
 
     /// #528 (SQLite audit finding 4): the UNION ALL query returns exactly the rows, in exactly the order, of the
     /// single-scan query it replaced, for every filter combination.

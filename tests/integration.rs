@@ -3656,7 +3656,15 @@ if [[ "$REMOTE_CMD" == *"systemd-run --user "* ]]; then
     if [ -f "$MOCK_DIR/exit_code" ]; then
         RC="$(cat "$MOCK_DIR/exit_code")"
     fi
-    printf '%s\n' "$RC" > "$MOCK_DIR/remote_exit_code"
+    # Model a command wrapper that never reached receipt publication, although
+    # the restarted manager's empty-unit accounting reports launch success.
+    if [ -f "$MOCK_DIR/manager_reset_no_receipt" ]; then
+        printf 'inactive\n' > "$MOCK_DIR/remote_state"
+        exit 0
+    fi
+    JOB_ID="$(printf '%s' "$REMOTE_CMD" | sed -n 's/.*--setenv=PEERSWARM_JOB_ID=\([0-9]*\).*/\1/p')"
+    UNIT_NAME="$(printf '%s' "$REMOTE_CMD" | sed -n 's/.*--setenv=PEERSWARM_JOB_UNIT=\([^ ]*\).*/\1/p')"
+    printf 'peerswarm-exit-v1 %s %s %s\n' "$JOB_ID" "$UNIT_NAME" "$RC" > "$MOCK_DIR/remote_exit_code"
     if [ "$RC" = "0" ]; then
         printf 'inactive\n' > "$MOCK_DIR/remote_state"
     else
@@ -4350,7 +4358,7 @@ fn test_remote_durable_job_network_partition_keeps_lease_fenced_until_confirmed_
 
     // 5. Remote unit finishes -> authoritative ConfirmedEnded unfences & releases the allocation!
     std::fs::write(mock_dir.join("remote_state"), "inactive\n").unwrap();
-    std::fs::write(mock_dir.join("remote_exit_code"), "0\n").unwrap();
+    std::fs::write(mock_dir.join("remote_exit_code"), format!("peerswarm-exit-v1 {} {} 0\n", rec.id, rec.unit_name)).unwrap();
     let wait_ok = Command::new(&bin)
         .env("PATH", &mock_path)
         .args([
@@ -4719,7 +4727,7 @@ fn test_remote_durable_job_supervisor_loss_preserves_fence_through_reap_and_reco
 
     // Remote unit finishes -> authoritative remote reconciliation unfences & marks succeeded!
     std::fs::write(mock_dir.join("remote_state"), "inactive\n").unwrap();
-    std::fs::write(mock_dir.join("remote_exit_code"), "0\n").unwrap();
+    std::fs::write(mock_dir.join("remote_exit_code"), format!("peerswarm-exit-v1 {} {} 0\n", rec.id, rec.unit_name)).unwrap();
     let wait_done = Command::new(&bin)
         .env("PATH", &mock_path)
         .args(["--root", root.to_str().unwrap(), "job", "wait", &rec.id.to_string(), "--timeout", "10"])
@@ -11145,7 +11153,7 @@ fn test_council_36_remote_job_forwards_worker_lease_and_uses_in_checkout_remote_
         std::fs::read_to_string(remote_units.join(format!("{unit_base}.exit")))
             .unwrap()
             .trim(),
-        "0"
+        format!("peerswarm-exit-v1 {} {} 0", rec.id, rec.unit_name)
     );
     assert!(!PathBuf::from(format!("/tmp/{unit_base}.exit")).exists());
     assert!(!PathBuf::from(format!("/tmp/{unit_base}.claim")).exists());
@@ -21628,7 +21636,17 @@ if [[ "$REMOTE_CMD" == *"systemd-run --user "* ]]; then
     fi
     EC="0"
     [ -f "$MOCK_DIR/exit_code" ] && EC="$(cat "$MOCK_DIR/exit_code")"
+    JOB_ID="$(printf '%s' "$REMOTE_CMD" | sed -n 's/.*--setenv=PEERSWARM_JOB_ID=\([0-9]*\).*/\1/p')"
+    UNIT_NAME="$(printf '%s' "$REMOTE_CMD" | sed -n 's/.*--setenv=PEERSWARM_JOB_UNIT=\([^ ]*\).*/\1/p')"
+    printf 'peerswarm-exit-v1 %s %s %s\n' "$JOB_ID" "$UNIT_NAME" "$EC" > "$MOCK_DIR/$UNIT_NAME.exit"
     exit "$EC"
+fi
+
+if [[ "$REMOTE_CMD" == cat\ * ]]; then
+    UNIT_FILE="$REMOTE_CMD"
+    UNIT_FILE="$(printf '%s' "$UNIT_FILE" | sed -n 's|cat /tmp/\([^/ ]*\)\.exit|\1.service.exit|p')"
+    cat "$MOCK_DIR/$UNIT_FILE"
+    exit $?
 fi
 
 exit 0
@@ -36772,6 +36790,53 @@ fn test_remote_exec_for_this_machine_fails_before_fencing_and_frees_lease() {
     assert_eq!(rec.ticket_seq, None, "nothing may be fenced");
     assert_eq!(query_resource_entry(&ws, &mut conn, "build").held_slots, 0);
     assert!(!mock_dir.join("ssh_calls.log").exists());
+}
+
+#[test]
+fn test_remote_supervised_requires_command_receipt_after_empty_manager_accounting() {
+    use peerswarm::jobs;
+
+    let (_tmp, root) = setup_temp_repo();
+    let ws = Workspace::discover(Some(&root)).unwrap();
+    state::init_workspace(&ws, true).unwrap();
+    let mut conn = open_workspace_db(&ws).unwrap();
+    let bin = bin_path();
+    let (mock_dir, mock_path) = setup_mock_ssh(&root, &bin, "seed-a");
+
+    // Same human name reused: the per-launch unit/receipt generation must differ.
+    let run = |manager_reset: bool, expected: Option<i64>| {
+        let marker = mock_dir.join("manager_reset_no_receipt");
+        if manager_reset {
+            std::fs::write(&marker, "1").unwrap();
+        } else {
+            let _ = std::fs::remove_file(&marker);
+        }
+        std::fs::write(mock_dir.join("exit_code"), expected.unwrap_or(0).to_string()).unwrap();
+        let out = Command::new(&bin)
+            .env("PATH", &mock_path)
+            .args(["--root", root.to_str().unwrap(), "--json", "job", "run",
+                   "--name", "receipt-generation", "--peer", "codex", "--host", "seed-a",
+                   "--locks", "seed-a", "--", "true"])
+            .output().unwrap();
+        assert!(out.status.success(), "stderr={}", String::from_utf8_lossy(&out.stderr));
+        let rec: peerswarm::models::JobRecord = serde_json::from_slice(&out.stdout).unwrap();
+        let _ = wait_job_cli(&bin, &root, &mock_path, rec.id);
+        jobs::get_job(&conn, rec.id).unwrap()
+    };
+    let missing = run(true, None); // actual manager restart observed as SSH exit 0, no receipt
+    assert_eq!(missing.status, "failed");
+    assert_eq!(missing.exit_code, Some(137));
+    let completed = run(false, Some(0));
+    assert_eq!(completed.status, "succeeded");
+    assert_eq!(completed.exit_code, Some(0));
+    let stale = run(true, None); // fixture intentionally retains preceding success receipt
+    assert_eq!(stale.status, "failed");
+    assert_eq!(stale.exit_code, Some(137));
+    assert_ne!(stale.unit_name, completed.unit_name);
+    let failed = run(false, Some(17));
+    assert_eq!(failed.status, "failed");
+    assert_eq!(failed.exit_code, Some(17));
+    assert_eq!(query_resource_entry(&ws, &mut conn, "seed-a").held_slots, 0);
 }
 
 #[test]
