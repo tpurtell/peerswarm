@@ -32344,6 +32344,17 @@ fn test_slim_snapshot_scopes_summaries_and_sse_hb_emits_tick() {
     for (k, val) in part["data"].as_object().unwrap() {
         merged[k] = val.clone();
     }
+    for (k, types) in part["patch"].as_object().unwrap() {
+        for (t, entries) in types.as_object().unwrap() {
+            for (id, e) in entries.as_object().unwrap() {
+                if e.is_null() {
+                    merged[k][t].as_object_mut().map(|m| m.remove(id));
+                } else {
+                    merged[k][t][id] = e.clone();
+                }
+            }
+        }
+    }
     let (_, full3) = get("/api/snapshot?slim=1", "");
     let full3: serde_json::Value = serde_json::from_str(&full3).unwrap();
     assert_eq!(full3["snapshot_hash"].as_str(), Some(hash3.as_str()));
@@ -32510,6 +32521,9 @@ fn test_528_bounded_history_series_and_static_caching() {
         ).unwrap();
     }
 
+    // One item summary already exists, so a later one is a new entry of a known type (a new type is sent whole).
+    peerswarm::summarizer::upsert_summary_v2(&conn, "item", &ids[69].to_string(), "h0", "Other", "Other", None, None, false, "test-model").unwrap();
+
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
     let stop = Arc::new(AtomicBool::new(false));
@@ -32562,6 +32576,18 @@ fn test_528_bounded_history_series_and_static_caching() {
     assert_eq!(ask("still open")["body"].as_str().unwrap().len(), 500, "open asks keep their whole body");
     assert_eq!(ask("closed one")["body"].as_str().unwrap().chars().count(), 300);
     assert_eq!(ask("closed one")["body_truncated"], true);
+
+    // 2b. A summary change reaches a `since=` read as one patched entry, not the whole summaries section.
+    let base = b["snapshot_hash"].as_str().unwrap().to_string();
+    peerswarm::summarizer::upsert_summary_v2(&conn, "item", &open_item.to_string(), "h1", "Open item", "Summary", None, None, false, "test-model").unwrap();
+    std::thread::sleep(Duration::from_millis(2100)); // past the shared build's reuse limit (summaries are not in the fingerprint)
+    let part = json(&get(&format!("/api/snapshot?slim=1&bounded=1&since={base}"), "").1);
+    assert_eq!(part["partial"], true, "{part}");
+    assert_eq!(part["changed"], serde_json::json!(["summaries"]));
+    assert!(part["data"].as_object().unwrap().is_empty(), "{part}");
+    assert_eq!(part["patch"]["summaries"]["item"][&open_item.to_string()]["short_title"], "Open item");
+    assert_eq!(part["patch"]["summaries"].as_object().unwrap().len(), 1);
+    assert_eq!(part["patch"]["summaries"]["item"].as_object().unwrap().len(), 1, "only the new entry");
 
     // 3. /api/history pages the closed rows the bounded snapshot left out, newest first, without overlap.
     let mut seen: Vec<i64> = items.iter().filter(|i| i["status"] != "open").map(|i| i["id"].as_i64().unwrap()).collect();

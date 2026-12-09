@@ -2674,8 +2674,9 @@ fn handle_sse_stream(
                     let changed = match last_sent_hash.as_deref() {
                         None => None,
                         Some(base) if base == built.hash => Some(Vec::new()),
-                        Some(base) => hub.changes_since(variant, base, &built).map(|(mut c, r)| {
-                            c.extend(r);
+                        Some(base) => hub.changes_since(variant, base, &built).map(|ch| {
+                            let mut c = ch.changed;
+                            c.extend(ch.removed);
                             c
                         }),
                     };
@@ -3600,6 +3601,47 @@ fn write_json_with_etag(
     }
 }
 
+/// The `since=` answer (contract §4): changed sections whole in `data`, except patchable map sections, which go entry
+/// by entry in `patch` (`null` deletes an entry).
+pub fn partial_snapshot_json(base: &str, built: &snapshot_hub::Built, ch: &snapshot_hub::Changes) -> String {
+    let mut data = serde_json::Map::new();
+    let mut patch = serde_json::Map::new();
+    for k in &ch.changed {
+        let Some(v) = built.value.get(k) else { continue };
+        match ch.patches.get(k) {
+            Some((set, del)) => {
+                let mut by_type: serde_json::Map<String, serde_json::Value> = serde_json::Map::new();
+                for (t, id) in set {
+                    let entry = v.get(t).and_then(|m| m.get(id)).cloned().unwrap_or(serde_json::Value::Null);
+                    let m = by_type.entry(t.clone()).or_insert_with(|| serde_json::json!({}));
+                    m[id] = entry;
+                }
+                for (t, id) in del {
+                    let m = by_type.entry(t.clone()).or_insert_with(|| serde_json::json!({}));
+                    m[id] = serde_json::Value::Null;
+                }
+                patch.insert(k.clone(), serde_json::Value::Object(by_type));
+            }
+            None => {
+                data.insert(k.clone(), v.clone());
+            }
+        }
+    }
+    serde_json::json!({
+        "partial": true,
+        "base_hash": base,
+        "snapshot_hash": built.hash,
+        "snapshot_id": built.snapshot_id,
+        "server_time": built.server_time,
+        "rev": built.rev,
+        "changed": ch.changed,
+        "removed": ch.removed,
+        "data": data,
+        "patch": patch,
+    })
+    .to_string()
+}
+
 /// `GET /api/snapshot` (contract §3-§5): the shared build, with ETag/304, and `since=` partial reads.
 fn serve_snapshot(
     stream: &mut TcpStream,
@@ -3621,23 +3663,8 @@ fn serve_snapshot(
             let h = CacheHeaders { etag: Some(&etag), cache_control: "private, no-cache", encoding: None, vary_encoding: true, cookie };
             return write_cacheable(stream, 304, "application/json", b"", &h);
         }
-        if let Some((changed, removed)) = hub.changes_since(variant, &since, &built) {
-            let data: serde_json::Map<String, serde_json::Value> = changed
-                .iter()
-                .filter_map(|k| built.value.get(k).map(|v| (k.clone(), v.clone())))
-                .collect();
-            let body = serde_json::json!({
-                "partial": true,
-                "base_hash": since,
-                "snapshot_hash": built.hash,
-                "snapshot_id": built.snapshot_id,
-                "server_time": built.server_time,
-                "rev": built.rev,
-                "changed": changed,
-                "removed": removed,
-                "data": data,
-            })
-            .to_string();
+        if let Some(ch) = hub.changes_since(variant, &since, &built) {
+            let body = partial_snapshot_json(&since, &built, &ch);
             let gz = snapshot_hub::gzip6(body.as_bytes());
             let mut h = CacheHeaders { etag: None, cache_control: "no-store", encoding: None, vary_encoding: true, cookie };
             if accept_gzip && !gz.is_empty() && gz.len() < body.len() {

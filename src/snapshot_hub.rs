@@ -34,6 +34,24 @@ pub const HISTORY_LEN: usize = 32;
 pub const MAX_REUSE: Duration = Duration::from_secs(2);
 /// Root keys that are never part of any hash.
 const UNHASHED_ROOT_KEYS: [&str; 3] = ["server_time", "snapshot_hash", "snapshot_id"];
+/// Map-shaped sections (`{type: {id: entry}}`) that a `since=` read sends entry by entry instead of whole (contract
+/// §4): `summaries` is about a third of the snapshot and some of its entries change on most passes.
+pub const PATCHABLE_SECTIONS: [&str; 1] = ["summaries"];
+
+/// Entry hashes of the patchable sections: `(section, type, id)`, plus `(section, type, "")` for each type key.
+pub type EntryHashes = BTreeMap<(String, String, String), u64>;
+
+/// What changed since a published hash.
+#[derive(Debug, Default, PartialEq)]
+pub struct Changes {
+    /// Top-level keys that changed or were added, in key order.
+    pub changed: Vec<String>,
+    /// Top-level keys that were removed.
+    pub removed: Vec<String>,
+    /// For a changed patchable section whose type keys did not change: the `(type, id)` entries to set, and those to
+    /// delete. A changed section not listed here is sent whole.
+    pub patches: BTreeMap<String, (Vec<(String, String)>, Vec<(String, String)>)>,
+}
 
 /// Which snapshot: the same query parameters must give the same hashes in `/api/snapshot` and `/api/stream`.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -79,6 +97,7 @@ pub struct Built {
     pub server_time: String,
     /// Published hash of each section of this build.
     pub sections: Arc<BTreeMap<String, u64>>,
+    entries: Arc<EntryHashes>,
     freshness: Freshness,
     built_at: Instant,
     body: OnceLock<String>,
@@ -115,7 +134,7 @@ struct SlotState {
     latest: Option<Arc<Built>>,
     sections: BTreeMap<String, SectionPub>,
     coalesced_pub_at: Option<Instant>,
-    history: VecDeque<(String, Arc<BTreeMap<String, u64>>)>,
+    history: VecDeque<(String, Arc<BTreeMap<String, u64>>, Arc<EntryHashes>)>,
     rev: u64,
 }
 
@@ -143,11 +162,65 @@ pub fn hub_for(db: &Path, version: &Arc<AtomicU64>) -> Arc<Hub> {
     hub
 }
 
-/// The sections that differ between two published section maps: (changed or added, removed).
-fn diff_sections(old: &BTreeMap<String, u64>, new: &BTreeMap<String, u64>) -> (Vec<String>, Vec<String>) {
-    let changed = new.iter().filter(|(k, h)| old.get(*k) != Some(*h)).map(|(k, _)| k.clone()).collect();
+/// What differs between two publications.
+fn diff(old: &BTreeMap<String, u64>, old_entries: &EntryHashes, new: &BTreeMap<String, u64>, new_entries: &EntryHashes) -> Changes {
+    let changed: Vec<String> = new.iter().filter(|(k, h)| old.get(*k) != Some(*h)).map(|(k, _)| k.clone()).collect();
     let removed = old.keys().filter(|k| !new.contains_key(*k)).cloned().collect();
-    (changed, removed)
+    let mut patches = BTreeMap::new();
+    for section in changed.iter().filter(|c| PATCHABLE_SECTIONS.contains(&c.as_str()) && old.contains_key(*c)) {
+        let of = |m: &EntryHashes| -> BTreeMap<(String, String), u64> {
+            m.iter().filter(|((s, _, _), _)| s == section).map(|((_, t, id), h)| ((t.clone(), id.clone()), *h)).collect()
+        };
+        let (o, n) = (of(old_entries), of(new_entries));
+        let types = |m: &BTreeMap<(String, String), u64>| m.keys().filter(|(_, id)| id.is_empty()).cloned().collect::<Vec<_>>();
+        if o.is_empty() || n.is_empty() || types(&o) != types(&n) {
+            continue; // not map-shaped, or a type appeared or went: send the section whole
+        }
+        let set: Vec<(String, String)> = n.iter().filter(|(k, h)| !k.1.is_empty() && o.get(*k) != Some(*h)).map(|(k, _)| k.clone()).collect();
+        let del: Vec<(String, String)> = o.keys().filter(|k| !k.1.is_empty() && !n.contains_key(*k)).cloned().collect();
+        patches.insert(section.clone(), (set, del));
+    }
+    Changes { changed, removed, patches }
+}
+
+/// Entry hashes of the patchable sections of a snapshot (see [`EntryHashes`]). A section that is not an object of
+/// objects has none, and is always sent whole.
+fn entry_hashes(value: &Value) -> EntryHashes {
+    let mut out = EntryHashes::new();
+    for section in PATCHABLE_SECTIONS {
+        let Some(types) = value.get(section).and_then(|v| v.as_object()) else { continue };
+        if !types.values().all(|t| t.is_object()) {
+            continue;
+        }
+        for (t, entries) in types {
+            out.insert((section.to_string(), t.clone(), String::new()), 0);
+            for (id, entry) in entries.as_object().into_iter().flatten() {
+                let mut h = DefaultHasher::new();
+                hash_value(entry, &mut h);
+                out.insert((section.to_string(), t.clone(), id.clone()), h.finish());
+            }
+        }
+    }
+    out
+}
+
+fn hash_value(v: &Value, h: &mut DefaultHasher) {
+    match v {
+        Value::Array(arr) => {
+            4u8.hash(h);
+            arr.len().hash(h);
+            arr.iter().for_each(|x| hash_value(x, h));
+        }
+        Value::Object(map) => {
+            5u8.hash(h);
+            for (k, x) in map {
+                k.hash(h);
+                hash_value(x, h);
+            }
+            0xffu8.hash(h);
+        }
+        leaf => hash_leaf(leaf, h),
+    }
 }
 
 impl Hub {
@@ -184,11 +257,12 @@ impl Hub {
         let Fresh { mut value, snapshot_id, server_time } = build()?;
         let at = now();
         let sections = Arc::new(publish(&mut st, &value, at));
+        let entries = Arc::new(entry_hashes(&value));
         let hash = combined_hash(variant, &sections);
-        let changed = st.history.back().is_none_or(|(h, _)| *h != hash);
+        let changed = st.history.back().is_none_or(|(h, _, _)| *h != hash);
         if changed {
             st.rev += 1;
-            st.history.push_back((hash.clone(), Arc::clone(&sections)));
+            st.history.push_back((hash.clone(), Arc::clone(&sections), Arc::clone(&entries)));
             while st.history.len() > HISTORY_LEN {
                 st.history.pop_front();
             }
@@ -203,6 +277,7 @@ impl Hub {
             snapshot_id,
             server_time,
             sections,
+            entries,
             freshness: fresh,
             built_at: at,
             body: OnceLock::new(),
@@ -214,11 +289,11 @@ impl Hub {
 
     /// What changed between the published hash `base` and `cur` (a build of `variant`): `None` when `base` is not
     /// among the last [`HISTORY_LEN`] published hashes.
-    pub fn changes_since(&self, variant: Variant, base: &str, cur: &Built) -> Option<(Vec<String>, Vec<String>)> {
+    pub fn changes_since(&self, variant: Variant, base: &str, cur: &Built) -> Option<Changes> {
         let slot = self.slot(variant);
         let st = slot.lock().unwrap_or_else(|e| e.into_inner());
-        let (_, old) = st.history.iter().rev().find(|(h, _)| h == base)?;
-        Some(diff_sections(old, &cur.sections))
+        let (_, old, old_entries) = st.history.iter().rev().find(|(h, _, _)| h == base)?;
+        Some(diff(old, old_entries, &cur.sections, &cur.entries))
     }
 }
 
@@ -343,6 +418,21 @@ fn walk<'a>(
     let subtree_coalesced = section == "host_telemetry"
         || (section == "budget" && path.len() >= 2 && path[0] == "cluster" && path[1] == "gpus");
     match v {
+        // `subagents` is sorted by `last_seen_at`, so its order is liveness: the rows count as a set (by id), and the
+        // order goes with the coalesced part.
+        Value::Array(arr) if section == "subagents" && path.is_empty() => {
+            let mut rows: Vec<(String, u64)> = Vec::with_capacity(arr.len());
+            for item in arr {
+                let id = item.get("id").map(|i| i.to_string()).unwrap_or_default();
+                id.hash(&mut *co);
+                let mut one = DefaultHasher::new();
+                walk(section, path, key, item, &mut one, co);
+                rows.push((id, one.finish()));
+            }
+            rows.sort();
+            4u8.hash(&mut *sig);
+            rows.hash(&mut *sig);
+        }
         Value::Array(arr) => {
             let h = if subtree_coalesced { &mut *co } else { &mut *sig };
             4u8.hash(h);
@@ -434,20 +524,19 @@ mod tests {
         let c = put(&hub, 3, t0 + Duration::from_secs(8), snap("10:00:08", "done", 9.5, 190, "MODERATE"));
         assert_ne!(b.hash, c.hash);
         assert_eq!(c.rev, 2);
-        assert_eq!(hub.changes_since(V, &b.hash, &c), Some((vec!["items".to_string()], vec![])));
+        assert_eq!(hub.changes_since(V, &b.hash, &c).unwrap().changed, vec!["items".to_string()]);
         // A budget state change is immediate too, and carries the budget's counters with it.
         let d = put(&hub, 4, t0 + Duration::from_secs(12), snap("10:00:12", "done", 9.5, 250, "CONSERVE"));
         assert_ne!(c.hash, d.hash);
-        assert_eq!(hub.changes_since(V, &c.hash, &d), Some((vec!["budget".to_string()], vec![])));
+        assert_eq!(hub.changes_since(V, &c.hash, &d).unwrap().changed, vec!["budget".to_string()]);
         // Pure liveness keeps the hash until 30 s after the last coalesced publish, then publishes once.
         let e = put(&hub, 5, t0 + Duration::from_secs(20), snap("10:00:20", "done", 1.0, 250, "CONSERVE"));
         assert_eq!(d.hash, e.hash);
         let f = put(&hub, 6, t0 + Duration::from_secs(31), snap("10:00:31", "done", 2.0, 260, "CONSERVE"));
         assert_ne!(e.hash, f.hash);
-        let (mut changed, removed) = hub.changes_since(V, &e.hash, &f).unwrap();
-        changed.sort();
-        assert_eq!(changed, vec!["budget", "host_telemetry", "jobs"]);
-        assert!(removed.is_empty());
+        let ch = hub.changes_since(V, &e.hash, &f).unwrap();
+        assert_eq!(ch.changed, vec!["budget", "host_telemetry", "jobs"]);
+        assert!(ch.removed.is_empty());
         let g = put(&hub, 7, t0 + Duration::from_secs(35), snap("10:00:35", "done", 3.0, 270, "CONSERVE"));
         assert_eq!(f.hash, g.hash, "the next liveness change waits for the next window");
         assert_eq!(g.value["snapshot_hash"], g.hash.as_str());
@@ -524,7 +613,38 @@ mod tests {
         let t0 = Instant::now();
         let a = put(&hub, 1, t0, json!({ "items": [], "github_intake": { "n": 1 } }));
         let b = put(&hub, 2, t0, json!({ "items": [] }));
-        assert_eq!(hub.changes_since(V, &a.hash, &b), Some((vec![], vec!["github_intake".to_string()])));
-        assert_eq!(hub.changes_since(V, &b.hash, &b), Some((vec![], vec![])));
+        assert_eq!(hub.changes_since(V, &a.hash, &b), Some(Changes { removed: vec!["github_intake".to_string()], ..Default::default() }));
+        assert_eq!(hub.changes_since(V, &b.hash, &b), Some(Changes::default()));
+    }
+
+    #[test]
+    fn subagent_order_is_liveness_but_their_rows_are_not() {
+        let a = json!([{ "id": "x", "status": "running", "last_seen_at": "1" }, { "id": "y", "status": "running", "last_seen_at": "2" }]);
+        let reordered = json!([{ "id": "y", "status": "running", "last_seen_at": "3" }, { "id": "x", "status": "running", "last_seen_at": "1" }]);
+        let ended = json!([{ "id": "y", "status": "running", "last_seen_at": "3" }, { "id": "x", "status": "done", "last_seen_at": "1" }]);
+        assert_eq!(section_hashes("subagents", &a).0, section_hashes("subagents", &reordered).0);
+        assert_ne!(section_hashes("subagents", &a).1, section_hashes("subagents", &reordered).1);
+        assert_ne!(section_hashes("subagents", &reordered).0, section_hashes("subagents", &ended).0);
+        let one = json!([{ "id": "x", "status": "running", "last_seen_at": "1" }]);
+        assert_ne!(section_hashes("subagents", &a).0, section_hashes("subagents", &one).0, "a row that went is a change");
+    }
+
+    #[test]
+    fn summaries_are_patched_entry_by_entry_unless_a_type_comes_or_goes() {
+        let hub = Hub::new_detached();
+        let t0 = Instant::now();
+        let s1 = json!({ "summaries": { "item": { "1": { "s": "a" }, "2": { "s": "b" } }, "peer": { "agy": { "s": "busy" } } } });
+        let s2 = json!({ "summaries": { "item": { "1": { "s": "a" }, "3": { "s": "c" } }, "peer": { "agy": { "s": "idle" } } } });
+        let s3 = json!({ "summaries": { "item": { "1": { "s": "a" } }, "peer": { "agy": { "s": "idle" } }, "job": {} } });
+        let a = put(&hub, 1, t0, s1);
+        let b = put(&hub, 2, t0, s2);
+        let c = put(&hub, 3, t0, s3);
+        let ab = hub.changes_since(V, &a.hash, &b).unwrap();
+        assert_eq!(ab.changed, vec!["summaries"]);
+        let (set, del) = &ab.patches["summaries"];
+        let pair = |t: &str, id: &str| (t.to_string(), id.to_string());
+        assert_eq!(set, &vec![pair("item", "3"), pair("peer", "agy")]);
+        assert_eq!(del, &vec![pair("item", "2")]);
+        assert!(hub.changes_since(V, &b.hash, &c).unwrap().patches.is_empty(), "a new type key: sent whole");
     }
 }
