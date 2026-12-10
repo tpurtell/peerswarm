@@ -503,6 +503,8 @@
   #hostsFleet:empty { display: none; }
   .seg.hfl > #hostsFleet { grid-column: span 2; align-self: start; min-width: 0; }
   @media (max-width: 359px) { .seg.hfl > #hostsFleet { grid-column: 1 / -1; } }   /* one column of tiles: no second one to span */
+  .seg.hfl > #hostsFleet.hfx { align-self: stretch; display: flex; } #hostsFleet.hfx > .card { flex: 1; }
+  .hfc .card-h { flex-wrap: wrap; row-gap: 6px; } .hfc .card-t { white-space: nowrap; }   /* a long state goes under the title, never into it */
   .hfc .hpad { padding-top: 0; }
   .hfc .chips { flex-wrap: wrap; overflow: visible; }
   .hfc .chip { min-height: 44px; padding: 0 16px; font-size: 14.5px; }
@@ -4561,15 +4563,19 @@ function fleetCard() {
   return `<div class="card hfc" role="group" aria-label="Clean up all hosts">${head(b ? fleetBatchPill(b, rows) : '')}<div class="card-b hpad">${ctl}</div>${b ? fleetBatch(b, rows) : ''}</div>`;
 }
 function fleetFit() { // beside a wide grid's tiles the card takes as many tile rows as it is tall, so no tile is stretched to its height
-  const box = $('hostsFleet'), seg = box && box.parentElement; if (!seg || !box.style || typeof getComputedStyle !== 'function') return;
-  let rows = 1; box.style.gridRow = '';
-  if (box.firstElementChild && getComputedStyle(seg).gridTemplateColumns.split(' ').length > 2) {
+  const box = $('hostsFleet'), seg = box && box.parentElement; if (!seg || !box.style || !box.classList || typeof getComputedStyle !== 'function') return;
+  let rows = 1, fill = false; box.style.gridRow = ''; box.classList.remove('hfx');
+  const cols = box.firstElementChild ? getComputedStyle(seg).gridTemplateColumns.split(' ').length : 0;
+  if (cols > 2) {
     const h = box.offsetHeight; box.style.height = '0px'; box.style.overflow = 'hidden';   // without the card, a row is as tall as its tiles
-    const th = Math.max(0, ...Array.from(seg.querySelectorAll('.htile'), t => t.offsetHeight));
+    const tiles = Array.from(seg.querySelectorAll('.htile')), th = Math.max(0, ...tiles.map(t => t.offsetHeight));
     box.style.height = ''; box.style.overflow = '';
     if (th) rows = Math.max(1, Math.ceil((h + 8) / (th + 8)));
+    const left = tiles.length - rows * (cols - 2);   // tiles that do not fit beside the card
+    if (th && left > 0 && left <= cols - 2) { rows++; fill = true; }   // a last few would sit alone under it: one more row beside it instead, and the card reaches down to them
   }
   if (rows > 1) box.style.gridRow = `span ${rows}`;
+  box.classList.toggle('hfx', fill);
 }
 function fleetDraw(focus) { // draws the card; the keyboard stays on the control it was on, or goes to `focus`
   const box = $('hostsFleet'); if (!box) return;
