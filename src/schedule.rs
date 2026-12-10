@@ -594,25 +594,30 @@ fn default_kind_affinity(vendor: &str, kind: &str, tier: &str) -> bool {
     }
 }
 
-/// CPU-only resource lock names that do NOT occupy GPU/compute hardware.
+/// CPU/memory-only resource lock names that do NOT occupy GPU/compute hardware.
 pub fn is_cpu_only_resource_lock(resource: &str) -> bool {
     matches!(
         resource.trim().to_ascii_lowercase().as_str(),
-        "build" | "cpu-gate" | "maxq-build"
+        "build" | "cpu-gate" | "maxq-build" | "export-mem"
     )
 }
 
 /// Count currently held non-CPU hardware locks plus any running durable jobs declaring
-/// non-CPU locks in `locks_json` (preventing CPU-only compiles/tests from masking GPU idle).
+/// non-CPU locks in `locks_json` (preventing CPU/memory-only compiles/tests/exports from
+/// masking GPU idle).
 pub fn count_active_gpu_or_hw_work(conn: &Connection) -> (i64, i64) {
-    let held_hw: i64 = conn
-        .query_row(
-            "SELECT COUNT(DISTINCT resource) FROM resource_allocations
-             WHERE LOWER(resource) NOT IN ('build', 'cpu-gate', 'maxq-build')",
-            [],
-            |r| r.get(0),
-        )
-        .unwrap_or(0);
+    let mut held_hw_resources: std::collections::HashSet<String> = std::collections::HashSet::new();
+    if let Ok(mut stmt) = conn.prepare("SELECT DISTINCT resource FROM resource_allocations") {
+        if let Ok(rows) = stmt.query_map([], |r| r.get::<_, String>(0)) {
+            for res in rows.flatten() {
+                let norm = res.trim().to_ascii_lowercase();
+                if !norm.is_empty() && !is_cpu_only_resource_lock(&norm) {
+                    held_hw_resources.insert(norm);
+                }
+            }
+        }
+    }
+    let held_hw = held_hw_resources.len() as i64;
 
     let mut running_gpu_jobs: i64 = 0;
     if let Ok(mut stmt) = conn.prepare("SELECT locks_json FROM jobs WHERE status = 'running'") {
@@ -873,7 +878,8 @@ pub fn live_hardware_availability(ws: &Workspace, conn: &Connection) -> LiveHard
     }
     for name in &all_res {
         if is_local_rtx_lock_name(name)
-            || matches!(name.as_str(), "build" | "cpu-gate" | "maxq" | "maxq-build")
+            || is_cpu_only_resource_lock(name)
+            || name == "maxq"
         {
             continue;
         }
@@ -4703,9 +4709,67 @@ mod tests {
         assert!(is_cpu_only_resource_lock("build"));
         assert!(is_cpu_only_resource_lock("cpu-gate"));
         assert!(is_cpu_only_resource_lock("maxq-build"));
+        assert!(is_cpu_only_resource_lock("export-mem"));
+        assert!(is_cpu_only_resource_lock("EXPORT-MEM"));
         assert!(!is_cpu_only_resource_lock("gpu0"));
         assert!(!is_cpu_only_resource_lock("sparks"));
         assert!(!is_cpu_only_resource_lock("maxq"));
+    }
+
+    #[test]
+    fn count_active_gpu_or_hw_work_ignores_export_mem_and_cpu_locks() {
+        let tmp = tempfile::tempdir().unwrap();
+        let toml = r#"[project]
+name = "test"
+state_dir = "peerswarm.state"
+master = "agy"
+
+[peers.agy]
+cli = "agy"
+vendor = "google"
+model = "gemini-4-neon-xhigh"
+"#;
+        std::fs::write(tmp.path().join("peerswarm.toml"), toml).unwrap();
+        let ws = Workspace::load_from_root(tmp.path().to_path_buf()).unwrap();
+        std::fs::create_dir_all(&ws.work_dir).unwrap();
+        let conn = crate::db::open_workspace_db(&ws).unwrap();
+        let now = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+
+        // Held CPU/memory-only locks + running export-mem job must NOT count as GPU/HW work.
+        conn.execute(
+            "INSERT INTO resource_tickets (seq, resources_json, exclusive, is_gate, state, pid, pid_start_ticks, owner, command, created_at, granted_at)
+             VALUES (1, '[\"export-mem\",\"build\"]', 0, 0, 'held', 1, 1, 'agy', 'export', ?1, ?1)",
+            params![now],
+        )
+        .unwrap();
+        for res in ["build", "cpu-gate", "maxq-build", "export-mem"] {
+            conn.execute(
+                "INSERT INTO resource_allocations (ticket_seq, resource, slot_index) VALUES (1, ?1, 0)",
+                params![res],
+            )
+            .unwrap();
+        }
+        conn.execute(
+            "INSERT INTO jobs (id, name, unit_name, host, peer_id, workdir, locks_json, command, log_path, exit_file, status, notify_master, started_at)
+             VALUES (1, 'aot-export', 'u1.service', 'local', 'agy', '.', '[\"export-mem\", \"build\"]', 'true', 'l', 'e', 'running', 0, ?1)",
+            params![now],
+        )
+        .unwrap();
+        assert_eq!(count_active_gpu_or_hw_work(&conn), (0, 0));
+
+        // Adding a real GPU allocation and GPU-locked running job must count as (1, 1).
+        conn.execute(
+            "INSERT INTO resource_allocations (ticket_seq, resource, slot_index) VALUES (1, 'gpu0', 0)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO jobs (id, name, unit_name, host, peer_id, workdir, locks_json, command, log_path, exit_file, status, notify_master, started_at)
+             VALUES (2, 'gpu-bench', 'u2.service', 'local', 'agy', '.', '[\"gpu0\", \"export-mem\"]', 'true', 'l', 'e', 'running', 0, ?1)",
+            params![now],
+        )
+        .unwrap();
+        assert_eq!(count_active_gpu_or_hw_work(&conn), (1, 1));
     }
 
     #[test]

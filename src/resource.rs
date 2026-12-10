@@ -54,14 +54,14 @@ const MAX_UNREADABLE_PSI_RETRIES: u32 = 2;
 /// Bounded retry limits for transient SQLITE_BUSY/SQLITE_LOCKED during ticket release/reap.
 const RELEASE_BUSY_MAX_RETRIES: u32 = 8;
 const RELEASE_BUSY_MAX_WAIT: Duration = Duration::from_secs(10);
-const REAP_BUSY_MAX_RETRIES: u32 = 5;
-const REAP_BUSY_MAX_WAIT: Duration = Duration::from_secs(5);
+const REAP_BUSY_MAX_RETRIES: u32 = 10;
+const REAP_BUSY_MAX_WAIT: Duration = Duration::from_secs(15);
 /// Short cleanup retry budget when a wait-loop deadline expires while DB is still locked.
 const TIMEOUT_CLEANUP_MAX_RETRIES: u32 = 2;
 const TIMEOUT_CLEANUP_MAX_WAIT: Duration = Duration::from_millis(500);
-/// Short busy_timeout floor for single-shot `--wait 0` attempts so a brief unrelated writer
-/// does not cause spurious SQLITE_BUSY while a persistent lock still fails promptly.
-const SINGLE_SHOT_BUSY_CAP: Duration = Duration::from_millis(100);
+/// Short busy_timeout cap for single-shot `--wait 0` attempts so a brief unrelated writer or
+/// filesystem stall does not cause spurious SQLITE_BUSY while a persistent lock still fails promptly.
+pub(crate) const SINGLE_SHOT_BUSY_CAP: Duration = Duration::from_secs(2);
 /// Minimum interval between repeated stderr logs for transient SQLite busy retries.
 const BUSY_LOG_INTERVAL: Duration = Duration::from_secs(15);
 
@@ -4138,7 +4138,7 @@ max_mem_psi_avg10 = 100.0
                 .unwrap();
             let mut conn = crate::db::open_db(&ws.db_path).unwrap();
             assert_eq!(
-                crate::db::current_busy_timeout(&conn),
+                crate::db::current_busy_timeout(&conn).unwrap(),
                 crate::db::DEFAULT_SQLITE_BUSY_TIMEOUT
             );
             let started = Instant::now();
@@ -4162,7 +4162,7 @@ max_mem_psi_avg10 = 100.0
             assert_eq!(code, EXIT_WAIT_TIMEOUT);
             assert_eq!(code, 75);
             assert_eq!(
-                crate::db::current_busy_timeout(&conn),
+                crate::db::current_busy_timeout(&conn).unwrap(),
                 crate::db::DEFAULT_SQLITE_BUSY_TIMEOUT,
                 "busy_timeout must be restored to 15s after enqueue timeout"
             );
@@ -4214,7 +4214,7 @@ max_mem_psi_avg10 = 100.0
                     "cmd",
                     &TicketMeta::default(),
                 );
-                let restored_timeout = crate::db::current_busy_timeout(&conn);
+                let restored_timeout = crate::db::current_busy_timeout(&conn).unwrap();
                 let _ = tx.send((res, restored_timeout, Instant::now()));
             });
 
@@ -4280,7 +4280,7 @@ max_mem_psi_avg10 = 100.0
                 rel_started.elapsed()
             );
             assert_eq!(
-                crate::db::current_busy_timeout(&rel_conn),
+                crate::db::current_busy_timeout(&rel_conn).unwrap(),
                 crate::db::DEFAULT_SQLITE_BUSY_TIMEOUT,
                 "release_ticket_with_budget must restore 15s busy_timeout on exit"
             );
@@ -4620,5 +4620,55 @@ max_mem_psi_avg10 = 100.0
             .unwrap();
         assert_eq!(state, "queued");
         assert_eq!(allocs, 0);
+    }
+
+    #[test]
+    fn test_single_shot_wait_zero_survives_brief_busy_stall() {
+        let (_tmp, ws) = make_item85_test_workspace();
+        let mut locker = crate::db::open_workspace_db(&ws).unwrap();
+
+        let write_tx = locker
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .unwrap();
+        let ws_worker = Workspace::load_from_root(ws.repo_root.clone()).unwrap();
+        let db_path = ws.db_path.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let h = thread::spawn(move || {
+            let mut conn = crate::db::open_db(&db_path).unwrap();
+            let res = acquire_ticket_with_meta(
+                &ws_worker,
+                &mut conn,
+                &["gpu0".to_string()],
+                true,
+                false,
+                0,
+                Some(60),
+                false,
+                5,
+                "single-shot-waiter",
+                "cmd",
+                &TicketMeta::default(),
+            );
+            let restored = crate::db::current_busy_timeout(&conn).unwrap();
+            let _ = tx.send((res, restored));
+        });
+
+        // Hold the write lock for 250ms (past the old 100ms cap, well within the 2s cap).
+        let early = rx.recv_timeout(Duration::from_millis(250));
+        assert!(
+            matches!(early, Err(std::sync::mpsc::RecvTimeoutError::Timeout)),
+            "--wait 0 must tolerate a brief 250ms DB stall instead of failing at 100ms: {early:?}"
+        );
+        write_tx.commit().unwrap();
+
+        let (res, restored) = rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("--wait 0 acquire should finish promptly after writer commits");
+        h.join().unwrap();
+        let grant = res
+            .expect("--wait 0 acquire must not error after brief DB stall")
+            .expect("--wait 0 acquire must receive GrantInfo after brief DB stall");
+        assert_eq!(restored, crate::db::DEFAULT_SQLITE_BUSY_TIMEOUT);
+        release_ticket(&mut locker, grant.ticket_seq).unwrap();
     }
 }

@@ -2492,7 +2492,7 @@ pub fn run(cli: Cli) -> Result<i32> {
                 db::SQLITE_BUSY_RETRY_MAX,
                 || {
                     let cap = if open_single_shot {
-                        std::time::Duration::from_millis(100)
+                        resource::SINGLE_SHOT_BUSY_CAP
                     } else {
                         open_deadline.saturating_duration_since(std::time::Instant::now())
                     };
@@ -4853,6 +4853,113 @@ mod test_env_isolation_tests {
         assert!(
             format!("{err7b:#}").contains("outside a temporary test directory"),
             "unexpected error for DB directly inside shared TMPDIR: {err7b:#}"
+        );
+    }
+
+    #[test]
+    fn test_resource_cmd_db_open_busy_returns_exit_wait_timeout() {
+        use clap::Parser;
+        use std::time::{Duration, Instant};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        std::fs::create_dir_all(repo.join("peerswarm.state/work")).unwrap();
+        let base_toml = r#"
+[project]
+name = "resource-open-busy-test"
+integration_branch = "dev"
+state_dir = "peerswarm.state"
+master = "agy"
+
+[peers.agy]
+cli = "agy"
+vendor = "google"
+model = "gemini-4-neon-xhigh"
+
+[resources]
+order = ["gpu0"]
+
+[resources.definitions.gpu0]
+capacity = 1
+exclusive_default = true
+"#;
+        std::fs::write(repo.join("peerswarm.toml"), base_toml).unwrap();
+        let ws = config::Workspace::load_from_root(repo.clone()).unwrap();
+        let mut locker = db::open_workspace_db(&ws).unwrap();
+
+        // Add a new peer in peerswarm.toml so Commands::Resource DB open must take BEGIN IMMEDIATE
+        // inside sync_configured_peers and hit SQLITE_BUSY against locker's active write tx.
+        let updated_toml = format!(
+            "{base_toml}\n[peers.codex]\ncli = \"codex\"\nvendor = \"openai\"\nmodel = \"gpt-6.2-sol\"\n"
+        );
+        std::fs::write(repo.join("peerswarm.toml"), &updated_toml).unwrap();
+
+        let _write_tx = locker
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .unwrap();
+
+        for (label, argv) in [
+            (
+                "exec",
+                vec![
+                    "peerswarm",
+                    "--root",
+                    repo.to_str().unwrap(),
+                    "resource",
+                    "exec",
+                    "--locks",
+                    "gpu0",
+                    "--wait",
+                    "1",
+                    "--",
+                    "true",
+                ],
+            ),
+            (
+                "hold",
+                vec![
+                    "peerswarm",
+                    "--root",
+                    repo.to_str().unwrap(),
+                    "resource",
+                    "hold",
+                    "--locks",
+                    "gpu0",
+                    "--wait",
+                    "1",
+                ],
+            ),
+        ] {
+            let cli = Cli::try_parse_from(argv).expect("resource CLI args must parse");
+            let started = Instant::now();
+            let code = run(cli).expect("Commands::Resource DB-open BUSY past --wait must return Ok(75)");
+            let elapsed = started.elapsed();
+            assert_eq!(
+                code,
+                resource::EXIT_WAIT_TIMEOUT,
+                "resource {label} DB-open BUSY timeout must return EXIT_WAIT_TIMEOUT (75)"
+            );
+            assert_eq!(code, 75);
+            assert!(
+                elapsed >= Duration::from_millis(850) && elapsed < Duration::from_secs(4),
+                "resource {label} DB-open BUSY timeout should expire near --wait 1s (not 15s), took {:?}",
+                elapsed
+            );
+        }
+
+        // Verify sync_configured_peers never committed, confirming exit 75 came from the
+        // Commands::Resource DB-open path rather than acquire_ticket.
+        drop(_write_tx);
+        let codex_count: i64 = locker
+            .query_row(
+                "SELECT COUNT(*) FROM peers WHERE id = 'codex'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            codex_count, 0,
+            "codex peer must remain unsynced after DB-open BUSY timeout"
         );
     }
 }

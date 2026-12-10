@@ -64,37 +64,71 @@ pub fn sqlite_busy_backoff_delay(
     Duration::from_millis(chosen_ms)
 }
 
-/// Read the current SQLite `PRAGMA busy_timeout` on `conn`, falling back to
-/// [`DEFAULT_SQLITE_BUSY_TIMEOUT`] if unavailable.
-pub fn current_busy_timeout(conn: &Connection) -> Duration {
-    conn.query_row("PRAGMA busy_timeout", [], |r| r.get::<_, i64>(0))
-        .ok()
-        .filter(|&ms| ms >= 0)
-        .map(|ms| Duration::from_millis(ms as u64))
-        .unwrap_or(DEFAULT_SQLITE_BUSY_TIMEOUT)
+/// Read the current SQLite `PRAGMA busy_timeout` on `conn`.
+/// Propagates PRAGMA read failures (or negative values) instead of silently fabricating a default.
+pub fn current_busy_timeout(conn: &Connection) -> Result<Duration> {
+    let ms: i64 = conn
+        .query_row("PRAGMA busy_timeout", [], |r| r.get(0))
+        .context("failed reading SQLite PRAGMA busy_timeout")?;
+    if ms < 0 {
+        bail!("invalid negative SQLite PRAGMA busy_timeout: {ms}");
+    }
+    Ok(Duration::from_millis(ms as u64))
+}
+
+fn clamp_connection_busy_timeout(
+    conn: &Connection,
+    prior_res: Result<Duration>,
+    max_timeout: Duration,
+) -> Option<Duration> {
+    let prior = match prior_res {
+        Ok(d) => d,
+        Err(err) => {
+            eprintln!(
+                "peerswarm db: warning: failed reading SQLite busy_timeout before clamping to {:?}; leaving timeout unchanged ({err:#})",
+                max_timeout
+            );
+            return None;
+        }
+    };
+    let effective = prior.min(max_timeout);
+    if effective == prior {
+        return None;
+    }
+    match conn.busy_timeout(effective) {
+        Ok(()) => Some(prior),
+        Err(err) => {
+            eprintln!(
+                "peerswarm db: warning: failed clamping SQLite busy_timeout from {:?} to {:?} ({err})",
+                prior, effective
+            );
+            None
+        }
+    }
 }
 
 /// RAII scope guard that temporarily clamps `&mut Connection`'s SQLite `busy_timeout` to
 /// `prior.min(max_timeout)` (never raising a shorter timeout) and restores `prior` on drop.
+/// If reading the prior timeout fails, logs a warning and leaves the connection's timeout
+/// unchanged rather than guessing a default or panicking in `Drop`.
 pub struct BusyTimeoutGuard<'a> {
     conn: &'a mut Connection,
-    restore: Duration,
-    changed: bool,
+    restore: Option<Duration>,
 }
 
 impl<'a> BusyTimeoutGuard<'a> {
     pub fn clamp(conn: &'a mut Connection, max_timeout: Duration) -> Self {
-        let prior = current_busy_timeout(conn);
-        let effective = prior.min(max_timeout);
-        let changed = effective != prior;
-        if changed {
-            let _ = conn.busy_timeout(effective);
-        }
-        Self {
-            conn,
-            restore: prior,
-            changed,
-        }
+        let prior_res = current_busy_timeout(conn);
+        Self::clamp_with_prior(conn, prior_res, max_timeout)
+    }
+
+    fn clamp_with_prior(
+        conn: &'a mut Connection,
+        prior_res: Result<Duration>,
+        max_timeout: Duration,
+    ) -> Self {
+        let restore = clamp_connection_busy_timeout(conn, prior_res, max_timeout);
+        Self { conn, restore }
     }
 
     pub fn conn(&mut self) -> &mut Connection {
@@ -104,8 +138,13 @@ impl<'a> BusyTimeoutGuard<'a> {
 
 impl Drop for BusyTimeoutGuard<'_> {
     fn drop(&mut self) {
-        if self.changed {
-            let _ = self.conn.busy_timeout(self.restore);
+        if let Some(prior) = self.restore {
+            if let Err(err) = self.conn.busy_timeout(prior) {
+                eprintln!(
+                    "peerswarm db: warning: failed restoring SQLite busy_timeout to {:?} ({err})",
+                    prior
+                );
+            }
         }
     }
 }
@@ -113,30 +152,34 @@ impl Drop for BusyTimeoutGuard<'_> {
 /// Shared-reference variant of [`BusyTimeoutGuard`] for `&Connection` call sites (e.g. `ImmediateTx`).
 pub struct BusyTimeoutRefGuard<'a> {
     conn: &'a Connection,
-    restore: Duration,
-    changed: bool,
+    restore: Option<Duration>,
 }
 
 impl<'a> BusyTimeoutRefGuard<'a> {
     pub fn clamp(conn: &'a Connection, max_timeout: Duration) -> Self {
-        let prior = current_busy_timeout(conn);
-        let effective = prior.min(max_timeout);
-        let changed = effective != prior;
-        if changed {
-            let _ = conn.busy_timeout(effective);
-        }
-        Self {
-            conn,
-            restore: prior,
-            changed,
-        }
+        let prior_res = current_busy_timeout(conn);
+        Self::clamp_with_prior(conn, prior_res, max_timeout)
+    }
+
+    fn clamp_with_prior(
+        conn: &'a Connection,
+        prior_res: Result<Duration>,
+        max_timeout: Duration,
+    ) -> Self {
+        let restore = clamp_connection_busy_timeout(conn, prior_res, max_timeout);
+        Self { conn, restore }
     }
 }
 
 impl Drop for BusyTimeoutRefGuard<'_> {
     fn drop(&mut self) {
-        if self.changed {
-            let _ = self.conn.busy_timeout(self.restore);
+        if let Some(prior) = self.restore {
+            if let Err(err) = self.conn.busy_timeout(prior) {
+                eprintln!(
+                    "peerswarm db: warning: failed restoring SQLite busy_timeout to {:?} ({err})",
+                    prior
+                );
+            }
         }
     }
 }
@@ -2820,26 +2863,74 @@ accounts = [{ id = "acc1", plan_usd = 250.0 }, { id = "acc2", plan_usd = 250.0 }
         let tmp = tempfile::tempdir().unwrap();
         let path = tmp.path().join("guard.db");
         let mut conn = open_db(&path).unwrap();
-        assert_eq!(current_busy_timeout(&conn), DEFAULT_SQLITE_BUSY_TIMEOUT);
+        assert_eq!(current_busy_timeout(&conn).unwrap(), DEFAULT_SQLITE_BUSY_TIMEOUT);
 
         {
             let mut g = BusyTimeoutGuard::clamp(&mut conn, Duration::from_millis(350));
-            assert_eq!(current_busy_timeout(g.conn()), Duration::from_millis(350));
+            assert_eq!(
+                current_busy_timeout(g.conn()).unwrap(),
+                Duration::from_millis(350)
+            );
         }
-        assert_eq!(current_busy_timeout(&conn), DEFAULT_SQLITE_BUSY_TIMEOUT);
+        assert_eq!(current_busy_timeout(&conn).unwrap(), DEFAULT_SQLITE_BUSY_TIMEOUT);
 
         // Must never raise an already-shorter busy_timeout.
         conn.busy_timeout(Duration::from_millis(25)).unwrap();
         {
             let _g = BusyTimeoutRefGuard::clamp(&conn, Duration::from_secs(5));
-            assert_eq!(current_busy_timeout(&conn), Duration::from_millis(25));
+            assert_eq!(
+                current_busy_timeout(&conn).unwrap(),
+                Duration::from_millis(25)
+            );
         }
-        assert_eq!(current_busy_timeout(&conn), Duration::from_millis(25));
+        assert_eq!(
+            current_busy_timeout(&conn).unwrap(),
+            Duration::from_millis(25)
+        );
 
         {
             let _g = BusyTimeoutRefGuard::clamp(&conn, Duration::from_millis(10));
-            assert_eq!(current_busy_timeout(&conn), Duration::from_millis(10));
+            assert_eq!(
+                current_busy_timeout(&conn).unwrap(),
+                Duration::from_millis(10)
+            );
         }
-        assert_eq!(current_busy_timeout(&conn), Duration::from_millis(25));
+        assert_eq!(
+            current_busy_timeout(&conn).unwrap(),
+            Duration::from_millis(25)
+        );
+
+        // If reading PRAGMA busy_timeout fails, guards must leave a custom shorter timeout
+        // untouched rather than assuming 15s and overwriting it on clamp or Drop.
+        {
+            let mut g = BusyTimeoutGuard::clamp_with_prior(
+                &mut conn,
+                Err(anyhow::anyhow!("simulated PRAGMA read failure")),
+                Duration::from_secs(1),
+            );
+            assert_eq!(
+                current_busy_timeout(g.conn()).unwrap(),
+                Duration::from_millis(25)
+            );
+        }
+        assert_eq!(
+            current_busy_timeout(&conn).unwrap(),
+            Duration::from_millis(25)
+        );
+        {
+            let _g = BusyTimeoutRefGuard::clamp_with_prior(
+                &conn,
+                Err(anyhow::anyhow!("simulated PRAGMA read failure")),
+                Duration::from_secs(1),
+            );
+            assert_eq!(
+                current_busy_timeout(&conn).unwrap(),
+                Duration::from_millis(25)
+            );
+        }
+        assert_eq!(
+            current_busy_timeout(&conn).unwrap(),
+            Duration::from_millis(25)
+        );
     }
 }

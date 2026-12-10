@@ -217,7 +217,47 @@ pub fn send_mail_with_attachments_and_context(
     let mut nudges = Vec::new();
     let wakes_recipient = mail_is_waking(input.from_peer, input.kind, input.priority);
 
+    let attachments_json: Option<String> = if attachment_ids.is_empty() {
+        None
+    } else {
+        Some(serde_json::to_string(attachment_ids)?)
+    };
+    let context_refs_json: Option<String> = if context_refs.is_empty() {
+        None
+    } else {
+        Some(serde_json::to_string(context_refs)?)
+    };
+
+    enum RecipientPlan {
+        Existing {
+            id: i64,
+        },
+        Insert {
+            recipient: String,
+            initial_delivered_at: Option<String>,
+        },
+    }
+
+    let mut plan: Vec<RecipientPlan> = Vec::with_capacity(recipients.len());
+    let mut has_new_inserts = false;
+
     for recipient in &recipients {
+        // Idempotent retry deduplication (Review #1747 N1): when callers supply a fixed `client_id`,
+        // skip re-inserting and re-nudging any `(client_id, to_peer)` row already committed.
+        if let Some(cid) = clean_client_id {
+            if let Some(existing_id) = conn
+                .query_row(
+                    "SELECT id FROM messages WHERE client_id = ?1 AND to_peer = ?2 ORDER BY id ASC LIMIT 1",
+                    params![cid, recipient],
+                    |r| r.get::<_, i64>(0),
+                )
+                .optional()?
+            {
+                plan.push(RecipientPlan::Existing { id: existing_id });
+                continue;
+            }
+        }
+
         let mut peer_waiter_alive = false;
         if ws.config.peers.contains_key(recipient) {
             if let Ok(health) = probe_peer_health(ws, conn, recipient) {
@@ -246,67 +286,75 @@ pub fn send_mail_with_attachments_and_context(
         }
 
         let initial_delivered_at = if peer_waiter_alive && wakes_recipient {
-            Some(now.as_str())
+            Some(now.clone())
         } else {
             None
         };
+        has_new_inserts = true;
+        plan.push(RecipientPlan::Insert {
+            recipient: recipient.clone(),
+            initial_delivered_at,
+        });
+    }
 
-        let attachments_json: Option<String> = if attachment_ids.is_empty() {
-            None
-        } else {
-            Some(serde_json::to_string(attachment_ids)?)
-        };
-        let context_refs_json: Option<String> = if context_refs.is_empty() {
-            None
-        } else {
-            Some(serde_json::to_string(context_refs)?)
-        };
-
-        // Atomic message + message_context_refs persistence (Review #109 I1):
-        // use a SAVEPOINT so both standalone and nested transactions remain atomic and any
-        // join-table insert failure rolls back the message row completely before nudges/response.
+    // Atomic message + message_context_refs persistence (Review #109 I1):
+    // use a SAVEPOINT so both standalone and nested transactions remain atomic and any
+    // join-table insert failure rolls back the message row(s) completely before nudges/response.
+    let mut inserted_ids: Vec<i64> = Vec::new();
+    if has_new_inserts {
         conn.execute_batch("SAVEPOINT ps_mail_insert")?;
-        let insert_res: Result<i64> = (|| {
-            conn.execute(
-                "INSERT INTO messages (
-                    thread_id, from_peer, to_peer, kind, priority, subject, body,
-                    item_id, tier_hint, artifact_path, created_at, delivered_at, reply_to, client_id,
-                    attachments_json, context_refs_json, send_group_id
-                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
-                params![
-                    thread_id,
-                    input.from_peer,
+        let insert_res: Result<Vec<i64>> = (|| {
+            let mut ids = Vec::new();
+            for entry in &plan {
+                let RecipientPlan::Insert {
                     recipient,
-                    input.kind,
-                    input.priority,
-                    input.subject,
-                    effective_body.as_ref(),
-                    input.item_id,
-                    input.tier_hint,
-                    input.artifact_path,
-                    now,
                     initial_delivered_at,
-                    reply_to,
-                    clean_client_id,
-                    attachments_json,
-                    context_refs_json,
-                    send_group_id
-                ],
-            )?;
-            let msg_id = conn.last_insert_rowid();
-            for cref in context_refs {
+                } = entry
+                else {
+                    continue;
+                };
                 conn.execute(
-                    "INSERT OR IGNORE INTO message_context_refs (message_id, ref_kind, ref_id)
-                     VALUES (?1, ?2, ?3)",
-                    params![msg_id, cref.kind, cref.id],
+                    "INSERT INTO messages (
+                        thread_id, from_peer, to_peer, kind, priority, subject, body,
+                        item_id, tier_hint, artifact_path, created_at, delivered_at, reply_to, client_id,
+                        attachments_json, context_refs_json, send_group_id
+                    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
+                    params![
+                        thread_id,
+                        input.from_peer,
+                        recipient,
+                        input.kind,
+                        input.priority,
+                        input.subject,
+                        effective_body.as_ref(),
+                        input.item_id,
+                        input.tier_hint,
+                        input.artifact_path,
+                        now,
+                        initial_delivered_at.as_deref(),
+                        reply_to,
+                        clean_client_id,
+                        attachments_json,
+                        context_refs_json,
+                        send_group_id
+                    ],
                 )?;
+                let msg_id = conn.last_insert_rowid();
+                for cref in context_refs {
+                    conn.execute(
+                        "INSERT OR IGNORE INTO message_context_refs (message_id, ref_kind, ref_id)
+                         VALUES (?1, ?2, ?3)",
+                        params![msg_id, cref.kind, cref.id],
+                    )?;
+                }
+                ids.push(msg_id);
             }
-            Ok(msg_id)
+            Ok(ids)
         })();
-        let id = match insert_res {
-            Ok(msg_id) => {
+        inserted_ids = match insert_res {
+            Ok(ids) => {
                 conn.execute_batch("RELEASE SAVEPOINT ps_mail_insert")?;
-                msg_id
+                ids
             }
             Err(err) => {
                 let _ = conn.execute_batch(
@@ -315,105 +363,167 @@ pub fn send_mail_with_attachments_and_context(
                 return Err(err);
             }
         };
+    }
 
-        if input.allow_nudge
-            && wakes_recipient
-            && ws.config.health.auto_nudge_on_mail
-            && ws.config.peers.contains_key(recipient)
-        {
-            let chat_prompt = if input.kind == "chat" && input.from_peer == "operator" {
-                if !context_refs.is_empty() {
-                    Some(format!(
-                        "Operator sent a contextual chat message (msg #{id}, thread {thread_id}). Run `peerswarm mail inbox --peer {recipient} --unread` and reply promptly via `peerswarm mail send --from {recipient} --to operator --thread {thread_id} --reply-to {id} --kind chat`."
-                    ))
-                } else {
-                    Some(format!(
-                        "Operator sent a chat message (msg #{id}, thread {thread_id}). Run `peerswarm mail inbox --peer {recipient} --unread` and reply promptly in the same thread via `peerswarm mail send --from {recipient} --to operator --thread {thread_id} --kind chat`."
-                    ))
-                }
-            } else {
-                None
-            };
-            if let Ok(outcome) = maybe_nudge_peer(ws, conn, recipient, chat_prompt.as_deref(), false) {
-                if outcome.nudged {
-                    let _ = conn.execute(
-                        "UPDATE messages SET delivered_at = COALESCE(delivered_at, ?1) WHERE id = ?2",
-                        params![now_iso(), id],
-                    );
-                }
-                nudges.push(outcome);
+    let mut inserted_iter = inserted_ids.iter().copied();
+    for entry in plan {
+        match entry {
+            RecipientPlan::Existing { id } => {
+                messages.push(get_message(conn, id)?);
             }
-        }
+            RecipientPlan::Insert {
+                recipient,
+                initial_delivered_at,
+            } => {
+                let id = inserted_iter
+                    .next()
+                    .ok_or_else(|| anyhow::anyhow!("internal error: missing inserted message id"))?;
+                let mut effective_delivered_at = initial_delivered_at;
 
-        messages.push(get_message(conn, id)?);
-
-        // Sending mail directly to `operator`:
-        // - `kind == "chat"` routes cleanly into the operator chat thread and fires a deep-linked
-        //   chat Web Push without creating a duplicate OperatorAsk decision card (§3.3, §4).
-        // - Other kinds keep existing Operator Inbox Ask + ticket mirroring + Web Push behavior.
-        if recipient == "operator" && input.from_peer != "operator" {
-            if input.kind == "chat" {
-                if input.allow_nudge {
-                    let preview = if input.subject.starts_with("[Colab Watchdog") {
-                        input.subject
-                    } else if input.body.trim().is_empty() {
-                        input.subject
+                if input.allow_nudge
+                    && wakes_recipient
+                    && ws.config.health.auto_nudge_on_mail
+                    && ws.config.peers.contains_key(&recipient)
+                {
+                    let chat_prompt = if input.kind == "chat" && input.from_peer == "operator" {
+                        if !context_refs.is_empty() {
+                            Some(format!(
+                                "Operator sent a contextual chat message (msg #{id}, thread {thread_id}). Run `peerswarm mail inbox --peer {recipient} --unread` and reply promptly via `peerswarm mail send --from {recipient} --to operator --thread {thread_id} --reply-to {id} --kind chat`."
+                            ))
+                        } else {
+                            Some(format!(
+                                "Operator sent a chat message (msg #{id}, thread {thread_id}). Run `peerswarm mail inbox --peer {recipient} --unread` and reply promptly in the same thread via `peerswarm mail send --from {recipient} --to operator --thread {thread_id} --kind chat`."
+                            ))
+                        }
                     } else {
-                        input.body
+                        None
                     };
-                    let payload = crate::push::build_chat_push_payload(input.from_peer, preview, id);
-                    crate::push::notify_async(
-                        ws,
-                        payload["title"].as_str().unwrap_or("Peer replied").to_string(),
-                        payload["body"].as_str().unwrap_or("").to_string(),
-                        payload["url"].as_str().unwrap_or("/#chat").to_string(),
-                        payload["tag"].as_str().unwrap_or("peerswarm-chat").to_string(),
-                        None,
-                    );
+                    if let Ok(outcome) =
+                        maybe_nudge_peer(ws, conn, &recipient, chat_prompt.as_deref(), false)
+                    {
+                        if outcome.nudged {
+                            let delivered_ts = now_iso();
+                            let _ = conn.execute(
+                                "UPDATE messages SET delivered_at = COALESCE(delivered_at, ?1) WHERE id = ?2",
+                                params![delivered_ts, id],
+                            );
+                            if effective_delivered_at.is_none() {
+                                effective_delivered_at = Some(delivered_ts);
+                            }
+                        }
+                        nudges.push(outcome);
+                    }
                 }
-            } else {
-                let ask_priority = match input.priority {
-                    "urgent" => "urgent",
-                    "high" => "high",
-                    _ => "normal",
+
+                let msg = match get_message(conn, id) {
+                    Ok(m) => m,
+                    Err(_) => {
+                        // Message row is already committed; avoid returning an error after commit
+                        // and nudge on a transient post-commit read failure (Review #1747 N1).
+                        let mut m = MailMessage {
+                            id,
+                            thread_id: thread_id.clone(),
+                            from_peer: input.from_peer.to_string(),
+                            to_peer: recipient.clone(),
+                            kind: input.kind.to_string(),
+                            priority: input.priority.to_string(),
+                            subject: input.subject.to_string(),
+                            body: effective_body.as_ref().to_string(),
+                            item_id: input.item_id,
+                            tier_hint: input.tier_hint.map(str::to_string),
+                            artifact_path: input.artifact_path.map(str::to_string),
+                            created_at: now.clone(),
+                            read_at: None,
+                            acked_at: None,
+                            delivered_at: effective_delivered_at,
+                            reply_to,
+                            client_id: clean_client_id.map(str::to_string),
+                            attachments: Vec::new(),
+                            context_refs: Vec::new(),
+                        };
+                        hydrate_message_meta(
+                            conn,
+                            &mut m,
+                            attachments_json.as_deref(),
+                            context_refs_json.as_deref(),
+                        );
+                        m
+                    }
                 };
-                let _ = crate::operator::create_ask(
-                    ws,
-                    conn,
-                    crate::operator::CreateAskInput {
-                        from_peer: input.from_peer,
-                        subject: input.subject,
-                        body: input.body,
-                        recommendation: None,
-                        options: Vec::new(),
-                        item_id: input.item_id,
-                        gh_issue_number: None,
-                        priority: ask_priority,
-                        artifact_path: input.artifact_path,
-                        mirror_github: true,
-                        send_push: input.allow_nudge,
-                    },
-                );
+                messages.push(msg);
+
+                // Sending mail directly to `operator`:
+                // - `kind == "chat"` routes cleanly into the operator chat thread and fires a deep-linked
+                //   chat Web Push without creating a duplicate OperatorAsk decision card (§3.3, §4).
+                // - Other kinds keep existing Operator Inbox Ask + ticket mirroring + Web Push behavior.
+                if recipient == "operator" && input.from_peer != "operator" {
+                    if input.kind == "chat" {
+                        if input.allow_nudge {
+                            let preview = if input.subject.starts_with("[Colab Watchdog") {
+                                input.subject
+                            } else if input.body.trim().is_empty() {
+                                input.subject
+                            } else {
+                                input.body
+                            };
+                            let payload =
+                                crate::push::build_chat_push_payload(input.from_peer, preview, id);
+                            crate::push::notify_async(
+                                ws,
+                                payload["title"].as_str().unwrap_or("Peer replied").to_string(),
+                                payload["body"].as_str().unwrap_or("").to_string(),
+                                payload["url"].as_str().unwrap_or("/#chat").to_string(),
+                                payload["tag"].as_str().unwrap_or("peerswarm-chat").to_string(),
+                                None,
+                            );
+                        }
+                    } else {
+                        let ask_priority = match input.priority {
+                            "urgent" => "urgent",
+                            "high" => "high",
+                            _ => "normal",
+                        };
+                        let _ = crate::operator::create_ask(
+                            ws,
+                            conn,
+                            crate::operator::CreateAskInput {
+                                from_peer: input.from_peer,
+                                subject: input.subject,
+                                body: input.body,
+                                recommendation: None,
+                                options: Vec::new(),
+                                item_id: input.item_id,
+                                gh_issue_number: None,
+                                priority: ask_priority,
+                                artifact_path: input.artifact_path,
+                                mirror_github: true,
+                                send_push: input.allow_nudge,
+                            },
+                        );
+                    }
+                }
             }
         }
     }
 
-    log_event(
-        conn,
-        "mail.send",
-        input.from_peer,
-        &format!(
-            "[{}] {} -> {}: {}",
-            input.kind, input.from_peer, input.to_target, input.subject
-        ),
-        Some(&serde_json::json!({
-            "kind": input.kind,
-            "from": input.from_peer,
-            "to": input.to_target,
-            "thread_id": thread_id,
-            "message_ids": messages.iter().map(|m| m.id).collect::<Vec<_>>(),
-        })),
-    )?;
+    if !inserted_ids.is_empty() {
+        log_event(
+            conn,
+            "mail.send",
+            input.from_peer,
+            &format!(
+                "[{}] {} -> {}: {}",
+                input.kind, input.from_peer, input.to_target, input.subject
+            ),
+            Some(&serde_json::json!({
+                "kind": input.kind,
+                "from": input.from_peer,
+                "to": input.to_target,
+                "thread_id": thread_id,
+                "message_ids": inserted_ids,
+            })),
+        )?;
+    }
 
     Ok(SendMailResult {
         messages,
@@ -985,5 +1095,127 @@ model = "gemini-4-neon-xhigh"
         h.join().unwrap();
         assert!(payload.woken);
         assert_eq!(payload.unread_messages.len(), 1);
+    }
+
+    #[test]
+    fn test_send_mail_ext_deduplicates_fixed_client_id_per_recipient() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        std::fs::create_dir_all(repo.join("peerswarm.state/work")).unwrap();
+        std::fs::write(
+            repo.join("peerswarm.toml"),
+            r#"
+[project]
+name = "mail-dedup-test"
+master = "agy"
+
+[health]
+auto_nudge_on_mail = false
+
+[peers.agy]
+cli = "agy"
+vendor = "google"
+model = "gemini-4-neon-xhigh"
+
+[peers.codex]
+cli = "codex"
+vendor = "openai"
+model = "gpt-6.2-sol"
+"#,
+        )
+        .unwrap();
+        let ws = Workspace::load_from_root(repo).unwrap();
+        let conn = crate::db::open_workspace_db(&ws).unwrap();
+
+        let make_input = || SendMailInput {
+            from_peer: "operator",
+            to_target: "all",
+            kind: "alert",
+            priority: "high",
+            subject: "Job #42 FAILED",
+            body: "check logs",
+            item_id: None,
+            tier_hint: None,
+            thread_id: None,
+            artifact_path: None,
+            allow_nudge: true,
+        };
+
+        let first = send_mail_ext(&ws, &conn, make_input(), None, Some("job-42-failed-all"))
+            .expect("initial send_mail_ext must succeed");
+        assert_eq!(first.messages.len(), 2);
+
+        let second = send_mail_ext(&ws, &conn, make_input(), None, Some("job-42-failed-all"))
+            .expect("retried send_mail_ext must succeed idempotently");
+        assert_eq!(second.messages.len(), 2);
+        assert_eq!(
+            first.messages.iter().map(|m| m.id).collect::<Vec<_>>(),
+            second.messages.iter().map(|m| m.id).collect::<Vec<_>>(),
+            "retried send_mail_ext with same client_id must return existing rows"
+        );
+        assert!(
+            second.nudges.is_empty(),
+            "deduped retry must not trigger a second nudge"
+        );
+
+        let msg_count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM messages WHERE client_id = 'job-42-failed-all'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(msg_count, 2, "must have exactly 1 row per recipient");
+
+        let ev_count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM events WHERE kind = 'mail.send'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(ev_count, 1, "deduped retry must not emit a duplicate mail.send event");
+
+        // Simulate a post-commit failure (e.g. SQLITE_BUSY in log_event after RELEASE SAVEPOINT)
+        // followed by a retry with the same fixed client_id: must never insert a duplicate row.
+        conn.execute_batch(
+            "CREATE TRIGGER fail_mail_send_event BEFORE INSERT ON events
+             WHEN NEW.kind = 'mail.send'
+             BEGIN SELECT RAISE(ABORT, 'simulated post-commit failure'); END",
+        )
+        .unwrap();
+        let make_single = || SendMailInput {
+            from_peer: "operator",
+            to_target: "codex",
+            kind: "alert",
+            priority: "high",
+            subject: "Job #99 FAILED",
+            body: "check logs",
+            item_id: None,
+            tier_hint: None,
+            thread_id: None,
+            artifact_path: None,
+            allow_nudge: true,
+        };
+        let err = send_mail_ext(&ws, &conn, make_single(), None, Some("job-99-failed-codex"))
+            .expect_err("trigger must fail log_event after message commit");
+        assert!(format!("{err:#}").contains("simulated post-commit failure"));
+        conn.execute_batch("DROP TRIGGER fail_mail_send_event").unwrap();
+
+        let retry_res = send_mail_ext(&ws, &conn, make_single(), None, Some("job-99-failed-codex"))
+            .expect("retry after post-commit failure must succeed idempotently");
+        assert_eq!(retry_res.messages.len(), 1);
+        assert!(retry_res.nudges.is_empty());
+        let single_count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM messages WHERE client_id = 'job-99-failed-codex'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            single_count, 1,
+            "retry after post-commit failure must not create a duplicate message row"
+        );
     }
 }

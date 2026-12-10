@@ -2155,6 +2155,7 @@ fn paths_match(a: &Path, b: &Path) -> bool {
     }
 }
 
+#[derive(Debug)]
 enum PreCheckTransition {
     CanceledBeforeDispatch,
     ReadyToDispatch {
@@ -2195,16 +2196,24 @@ where
 }
 
 fn open_remote_exec_db(ws: &Workspace) -> Result<Connection> {
-    let deadline = Instant::now() + REMOTE_EXEC_BUSY_MAX_WAIT;
+    open_remote_exec_db_with_cap(ws, REMOTE_EXEC_BUSY_MAX_WAIT, db::DEFAULT_SQLITE_BUSY_TIMEOUT)
+}
+
+fn open_remote_exec_db_with_cap(
+    ws: &Workspace,
+    max_wait: Duration,
+    per_attempt_cap: Duration,
+) -> Result<Connection> {
+    let deadline = Instant::now() + max_wait;
     db::retry_sqlite_busy_bounded_with_sleep(
         REMOTE_EXEC_BUSY_MAX_RETRIES,
-        REMOTE_EXEC_BUSY_MAX_WAIT,
+        max_wait,
         db::SQLITE_BUSY_RETRY_BASE,
         db::SQLITE_BUSY_RETRY_MAX,
         |dur| db::sleep_interruptible_flag(dur, &REMOTE_RECEIVED_SIGNAL),
         || {
             let remaining = deadline.saturating_duration_since(Instant::now());
-            db::open_workspace_db_with_busy_cap(ws, remaining)
+            db::open_workspace_db_with_busy_cap(ws, remaining.min(per_attempt_cap))
         },
     )
 }
@@ -2240,7 +2249,15 @@ fn precheck_remote_dispatch(
         .trim()
         .parse()
         .with_context(|| format!("invalid PEERSWARM_RESOURCE_TICKET '{}'", ticket_raw))?;
+    precheck_remote_dispatch_with_ticket(ws, conn, args, ticket_seq)
+}
 
+fn precheck_remote_dispatch_with_ticket(
+    ws: &Workspace,
+    conn: &Connection,
+    args: &RemoteExecArgs,
+    ticket_seq: i64,
+) -> Result<PreCheckTransition> {
     let expected_unit = format!("{}.service", args.unit_base);
     let ancestors: HashSet<(i64, i64)> = ancestor_pids(std::process::id() as i64).into_iter().collect();
 
@@ -4425,8 +4442,9 @@ fn emit_job_terminal_notifications(
         } else {
             body
         };
+        let owner_client_id = format!("job-{}-{}-{}", rec.id, status, recipient);
         let _ = retry_terminal_notify_write(conn, || {
-            mail::send_mail(
+            mail::send_mail_ext(
                 ws,
                 conn,
                 mail::SendMailInput {
@@ -4444,11 +4462,15 @@ fn emit_job_terminal_notifications(
                     artifact_path: None,
                     allow_nudge: true,
                 },
+                None,
+                Some(&owner_client_id),
             )
         });
         if rec.notify_master && recipient != ws.config.project.master {
+            let master_client_id =
+                format!("job-{}-{}-{}", rec.id, status, ws.config.project.master);
             let _ = retry_terminal_notify_write(conn, || {
-                mail::send_mail(
+                mail::send_mail_ext(
                     ws,
                     conn,
                     mail::SendMailInput {
@@ -4464,6 +4486,8 @@ fn emit_job_terminal_notifications(
                         artifact_path: None,
                         allow_nudge: true,
                     },
+                    None,
+                    Some(&master_client_id),
                 )
             });
         }
@@ -9339,13 +9363,14 @@ model = "gpt-6.2-sol"
         let ws_worker = Workspace::discover(Some(&root)).unwrap();
         let db_path = ws.db_path.clone();
         let (tx, rx) = mpsc::channel();
+        let rec_worker = rec.clone();
         let h = thread::spawn(move || {
             let conn = crate::db::open_db(&db_path).unwrap();
             conn.busy_timeout(Duration::from_millis(25)).unwrap();
             let res = emit_job_terminal_notifications(
                 &ws_worker,
                 &conn,
-                &rec,
+                &rec_worker,
                 "failed",
                 i64::from(resource::EXIT_WAIT_TIMEOUT),
             );
@@ -9366,15 +9391,334 @@ model = "gpt-6.2-sol"
 
         for peer in ["codex", "agy"] {
             let inbox = mail::inbox(&locker, peer, true, 10).unwrap();
-            let alert = inbox
+            let alerts: Vec<_> = inbox
                 .iter()
-                .find(|m| m.kind == "alert" && m.subject.contains("busy-timeout-job"))
-                .unwrap_or_else(|| panic!("missing failure alert for peer '{peer}'"));
-            assert!(
-                alert.body.contains("Exit 75 can indicate lease wait expiry"),
-                "expected exit-75 lease wait expiry hint in alert for '{peer}': {}",
-                alert.body
+                .filter(|m| m.kind == "alert" && m.subject.contains("busy-timeout-job"))
+                .collect();
+            assert_eq!(
+                alerts.len(),
+                1,
+                "expected exactly 1 failure alert for peer '{peer}', got {}",
+                alerts.len()
             );
+            assert!(
+                alerts[0]
+                    .body
+                    .contains("Exit 75 can indicate lease wait expiry"),
+                "expected exit-75 lease wait expiry hint in alert for '{peer}': {}",
+                alerts[0].body
+            );
+        }
+
+        // Repeating emit_job_terminal_notifications (e.g. a post-commit retry) must remain
+        // strictly idempotent with zero duplicate alerts per peer (Review #1747 N1).
+        emit_job_terminal_notifications(
+            &ws,
+            &locker,
+            &rec,
+            "failed",
+            i64::from(resource::EXIT_WAIT_TIMEOUT),
+        )
+        .expect("repeat emit_job_terminal_notifications must succeed idempotently");
+        for peer in ["codex", "agy"] {
+            let inbox = mail::inbox(&locker, peer, true, 10).unwrap();
+            let alerts: Vec<_> = inbox
+                .iter()
+                .filter(|m| m.kind == "alert" && m.subject.contains("busy-timeout-job"))
+                .collect();
+            assert_eq!(
+                alerts.len(),
+                1,
+                "repeat emit_job_terminal_notifications must not duplicate alert for peer '{peer}'"
+            );
+        }
+    }
+
+    #[test]
+    fn test_open_remote_exec_db_survives_transient_sqlite_busy() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let root = tmp.path().join("repo");
+        std::fs::create_dir_all(root.join("peerswarm.state/work")).unwrap();
+        let base_toml = r#"
+[project]
+name = "remote-open-busy-test"
+integration_branch = "dev"
+state_dir = "peerswarm.state"
+master = "agy"
+
+[peers.agy]
+cli = "agy"
+vendor = "google"
+model = "gemini-4-neon-xhigh"
+"#;
+        std::fs::write(root.join("peerswarm.toml"), base_toml).unwrap();
+        let ws_init = Workspace::discover(Some(&root)).unwrap();
+        let mut locker = crate::db::open_workspace_db(&ws_init).unwrap();
+
+        // Add a new peer in peerswarm.toml so sync_configured_peers must take BEGIN IMMEDIATE on open.
+        let updated_toml = format!(
+            "{base_toml}\n[peers.codex]\ncli = \"codex\"\nvendor = \"openai\"\nmodel = \"gpt-6.2-sol\"\n"
+        );
+        std::fs::write(root.join("peerswarm.toml"), &updated_toml).unwrap();
+
+        // Subtest A: Force multiple SQLITE_BUSY retries through open_remote_exec_db_with_cap
+        // (25ms per-attempt cap < 400ms writer lock) and verify recovery + 15s busy_timeout restore.
+        {
+            let write_tx = locker
+                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+                .unwrap();
+            let ws_worker = Workspace::discover(Some(&root)).unwrap();
+            let (tx, rx) = mpsc::channel();
+            let h = thread::spawn(move || {
+                let res = open_remote_exec_db_with_cap(
+                    &ws_worker,
+                    Duration::from_secs(5),
+                    Duration::from_millis(25),
+                );
+                let timeout = res
+                    .as_ref()
+                    .ok()
+                    .and_then(|c| crate::db::current_busy_timeout(c).ok());
+                let _ = tx.send((res.map(|_| ()), timeout));
+            });
+
+            let early = rx.recv_timeout(Duration::from_millis(400));
+            assert!(
+                matches!(early, Err(mpsc::RecvTimeoutError::Timeout)),
+                "open_remote_exec_db_with_cap must retry SQLITE_BUSY past 25ms cap: {early:?}"
+            );
+            write_tx.commit().unwrap();
+
+            let (res, restored_timeout) = rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("open_remote_exec_db_with_cap should finish after writer commits");
+            res.expect("open_remote_exec_db_with_cap must survive transient SQLITE_BUSY");
+            h.join().unwrap();
+            assert_eq!(
+                restored_timeout,
+                Some(crate::db::DEFAULT_SQLITE_BUSY_TIMEOUT),
+                "opened connection must restore default 15s busy_timeout"
+            );
+            let codex_present: i64 = locker
+                .query_row(
+                    "SELECT COUNT(*) FROM peers WHERE id = 'codex'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(codex_present, 1);
+        }
+
+        // Subtest B: Direct production open_remote_exec_db survives a transient lock when another
+        // peer is added, and bounded open_remote_exec_db_with_cap fails cleanly on persistent lock.
+        let third_toml = format!(
+            "{updated_toml}\n[peers.claude]\ncli = \"claude\"\nvendor = \"anthropic\"\nmodel = \"claude-opus-5.5\"\n"
+        );
+        std::fs::write(root.join("peerswarm.toml"), &third_toml).unwrap();
+        {
+            let write_tx = locker
+                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+                .unwrap();
+            let ws_fail = Workspace::discover(Some(&root)).unwrap();
+            let started = Instant::now();
+            let err = open_remote_exec_db_with_cap(
+                &ws_fail,
+                Duration::from_millis(250),
+                Duration::from_millis(50),
+            )
+            .expect_err("persistent lock past max_wait must fail with SQLITE_BUSY");
+            assert!(crate::db::is_sqlite_busy_or_locked(&err));
+            assert!(
+                started.elapsed() < Duration::from_secs(2),
+                "bounded open_remote_exec_db_with_cap must not stall 15s: {:?}",
+                started.elapsed()
+            );
+
+            let ws_direct = Workspace::discover(Some(&root)).unwrap();
+            let (tx, rx) = mpsc::channel();
+            let h = thread::spawn(move || {
+                let res = open_remote_exec_db(&ws_direct).map(|_| ());
+                let _ = tx.send(res);
+            });
+            let early = rx.recv_timeout(Duration::from_millis(250));
+            assert!(
+                matches!(early, Err(mpsc::RecvTimeoutError::Timeout)),
+                "open_remote_exec_db must wait while write lock is held: {early:?}"
+            );
+            write_tx.commit().unwrap();
+            rx.recv_timeout(Duration::from_secs(5))
+                .expect("open_remote_exec_db should finish after writer commits")
+                .expect("open_remote_exec_db must succeed after transient SQLITE_BUSY");
+            h.join().unwrap();
+
+            let claude_present: i64 = locker
+                .query_row(
+                    "SELECT COUNT(*) FROM peers WHERE id = 'claude'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(claude_present, 1);
+        }
+    }
+
+    #[test]
+    fn test_precheck_remote_dispatch_survives_transient_sqlite_busy() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let root = tmp.path().join("repo");
+        std::fs::create_dir_all(root.join("peerswarm.state/work")).unwrap();
+        std::fs::write(
+            root.join("peerswarm.toml"),
+            r#"
+[project]
+name = "remote-precheck-busy-test"
+integration_branch = "dev"
+state_dir = "peerswarm.state"
+master = "agy"
+
+[peers.agy]
+cli = "agy"
+vendor = "google"
+model = "gemini-4-neon-xhigh"
+
+[resources]
+order = ["maxq"]
+
+[resources.definitions.maxq]
+capacity = 1
+exclusive_default = true
+ssh_host = "maxq"
+"#,
+        )
+        .unwrap();
+        let ws = Workspace::discover(Some(&root)).unwrap();
+        let mut locker = crate::db::open_workspace_db(&ws).unwrap();
+        let (pid, ticks) = current_pid_and_ticks();
+        let now = now_iso();
+
+        locker
+            .execute(
+                "INSERT INTO jobs (id, name, unit_name, host, peer_id, workdir, locks_json, command, log_path, exit_file, status, notify_master, started_at, exec_mode, remote_phase, remote_units_dir)
+                 VALUES (1, 'remote-precheck-job', 'peerswarm-rp.service', 'maxq', 'agy', '.', '[\"maxq\"]', 'true', 'log', 'exit', 'running', 0, ?1, 'remote_supervised', 'starting', '/tmp/precheck-units')",
+                params![now],
+            )
+            .unwrap();
+        locker
+            .execute(
+                "INSERT INTO resource_tickets (seq, resources_json, exclusive, is_gate, state, pid, pid_start_ticks, owner, command, created_at, granted_at)
+                 VALUES (10, '[\"maxq\"]', 1, 0, 'held', ?1, ?2, 'agy', 'cmd', ?3, ?3)",
+                params![pid, ticks, now],
+            )
+            .unwrap();
+        locker
+            .execute(
+                "INSERT INTO resource_allocations (ticket_seq, resource, slot_index) VALUES (10, 'maxq', 0)",
+                [],
+            )
+            .unwrap();
+
+        let make_args = || RemoteExecArgs {
+            job_id: 1,
+            host: "maxq".to_string(),
+            unit_base: "peerswarm-rp".to_string(),
+            workdir: ".".to_string(),
+            expected_db: ws.db_path.clone(),
+            exclusive: true,
+            stop_grace_secs: 30,
+            command: vec!["true".to_string()],
+        };
+
+        // Subtest A: ReadyToDispatch under transient SQLITE_BUSY past 25ms busy_timeout.
+        {
+            let write_tx = locker
+                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+                .unwrap();
+            let ws_worker = Workspace::discover(Some(&root)).unwrap();
+            let db_path = ws.db_path.clone();
+            let args_worker = make_args();
+            let (tx, rx) = mpsc::channel();
+            let h = thread::spawn(move || {
+                let conn = crate::db::open_db(&db_path).unwrap();
+                conn.busy_timeout(Duration::from_millis(25)).unwrap();
+                let res = precheck_remote_dispatch_with_ticket(&ws_worker, &conn, &args_worker, 10);
+                let _ = tx.send(res);
+            });
+
+            let early = rx.recv_timeout(Duration::from_millis(400));
+            assert!(
+                matches!(early, Err(mpsc::RecvTimeoutError::Timeout)),
+                "precheck_remote_dispatch must retry SQLITE_BUSY instead of failing early: {early:?}"
+            );
+            write_tx.commit().unwrap();
+
+            let transition = rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("precheck_remote_dispatch should finish after writer commits")
+                .expect("precheck_remote_dispatch must survive transient SQLITE_BUSY");
+            h.join().unwrap();
+
+            match transition {
+                PreCheckTransition::ReadyToDispatch {
+                    ticket_seq,
+                    existing_remote_units_dir,
+                } => {
+                    assert_eq!(ticket_seq, 10);
+                    assert_eq!(
+                        existing_remote_units_dir.as_deref(),
+                        Some("/tmp/precheck-units")
+                    );
+                }
+                PreCheckTransition::CanceledBeforeDispatch => {
+                    panic!("expected ReadyToDispatch transition");
+                }
+            }
+        }
+
+        // Subtest B: Cancellation committed by the blocking writer is observed cleanly after retry.
+        {
+            let write_tx = locker
+                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+                .unwrap();
+            write_tx
+                .execute("UPDATE jobs SET cancel_requested = 1 WHERE id = 1", [])
+                .unwrap();
+            let ws_worker = Workspace::discover(Some(&root)).unwrap();
+            let db_path = ws.db_path.clone();
+            let args_worker = make_args();
+            let (tx, rx) = mpsc::channel();
+            let h = thread::spawn(move || {
+                let conn = crate::db::open_db(&db_path).unwrap();
+                conn.busy_timeout(Duration::from_millis(25)).unwrap();
+                let res = precheck_remote_dispatch_with_ticket(&ws_worker, &conn, &args_worker, 10);
+                let _ = tx.send(res);
+            });
+
+            let early = rx.recv_timeout(Duration::from_millis(400));
+            assert!(
+                matches!(early, Err(mpsc::RecvTimeoutError::Timeout)),
+                "precheck_remote_dispatch must retry SQLITE_BUSY before checking cancellation: {early:?}"
+            );
+            write_tx.commit().unwrap();
+
+            let transition = rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("precheck_remote_dispatch should finish after cancellation commits")
+                .expect("precheck_remote_dispatch must survive SQLITE_BUSY on cancel path");
+            h.join().unwrap();
+
+            assert!(
+                matches!(transition, PreCheckTransition::CanceledBeforeDispatch),
+                "expected CanceledBeforeDispatch, got {transition:?}"
+            );
+            let (status, phase): (String, Option<String>) = locker
+                .query_row(
+                    "SELECT status, remote_phase FROM jobs WHERE id = 1",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .unwrap();
+            assert_eq!(status, "stopped");
+            assert_eq!(phase.as_deref(), Some("terminal"));
         }
     }
 }
