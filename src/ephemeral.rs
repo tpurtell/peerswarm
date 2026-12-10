@@ -10,6 +10,8 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 const SCRIPT: &str = include_str!("ephemeral_cleanup.sh");
+pub(crate) const HOOK_TOTAL_SECS: u64 = 25;
+const HOOK_KILL_GRACE_SECS: u64 = 2;
 const HOOK_TIMEOUT: &str = "23s"; // +2s timeout kill grace: <=25s total.
 const SWEEP_INTERVAL: Duration = Duration::from_secs(15);
 
@@ -38,17 +40,18 @@ pub(crate) fn workspace_id(ws: &Workspace) -> String {
     )
 }
 
-/// systemd's command line parser is not a shell parser. Quote literal argv,
-/// double specifier `%`, and use the `:` executable prefix to suppress variable
-/// substitution. The entire fixed script remains one argv string for bash.
+/// systemd-run transient ExecStopPost properties are split with
+/// EXTRACT_UNQUOTE|EXTRACT_CUNESCAPE and stored as literal argv over D-Bus.
+/// Unlike textual unit files, these properties do not expand percent specifiers.
+/// The `:` executable prefix suppresses environment substitution; the complete
+/// fixed script is one literal argv for bash.
 fn unit_quote(value: &str) -> String {
     let text = value
         .replace('\\', "\\\\")
         .replace('"', "\\\"")
         .replace('\n', "\\n")
         .replace('\r', "\\r")
-        .replace('\t', "\\t")
-        .replace('%', "%%");
+        .replace('\t', "\\t");
     format!("\"{text}\"")
 }
 
@@ -58,15 +61,37 @@ pub(crate) fn stop_post_property(
     unit: &str,
     receipt: &str,
 ) -> Option<String> {
+    stop_post_property_with_budget(ws, job_id, unit, receipt, HOOK_TOTAL_SECS)
+}
+
+pub(crate) fn stop_post_property_with_budget(
+    ws: &Workspace,
+    job_id: i64,
+    unit: &str,
+    receipt: &str,
+    total_secs: u64,
+) -> Option<String> {
     if crate::config::is_test_env_isolation_active() || crate::tmux::is_test_tmux_isolation_active()
     {
         return None;
     }
-    stop_post_argv(&workspace_id(ws), job_id, unit, receipt)
+    stop_post_argv(&workspace_id(ws), job_id, unit, receipt, total_secs)
 }
 
-fn stop_post_argv(workspace: &str, job_id: i64, unit: &str, receipt: &str) -> Option<String> {
+fn stop_post_argv(
+    workspace: &str,
+    job_id: i64,
+    unit: &str,
+    receipt: &str,
+    total_secs: u64,
+) -> Option<String> {
     let gen = generation(unit)?;
+    let timeout_secs = total_secs
+        .min(HOOK_TOTAL_SECS)
+        .checked_sub(HOOK_KILL_GRACE_SECS)?;
+    if timeout_secs == 0 {
+        return None;
+    }
     let fields = [
         workspace.to_string(),
         job_id.to_string(),
@@ -79,7 +104,7 @@ fn stop_post_argv(workspace: &str, job_id: i64, unit: &str, receipt: &str) -> Op
         .map(|v| unit_quote(v))
         .collect::<Vec<_>>()
         .join(" ");
-    Some(format!("--property=ExecStopPost=-:/usr/bin/env timeout --kill-after=2s {HOOK_TIMEOUT} bash -c {} peerswarm-ephemeral cleanup {args}", unit_quote(SCRIPT)))
+    Some(format!("--property=ExecStopPost=-:/usr/bin/env timeout --kill-after=2s {timeout_secs}s bash -c {} peerswarm-ephemeral cleanup {args}", unit_quote(SCRIPT)))
 }
 
 #[derive(Debug, Clone, Eq, PartialEq, Ord, PartialOrd)]
@@ -189,8 +214,17 @@ fn warn_once(ws: &Workspace, key: String, reason: &str) {
 }
 
 fn sweep_host(ws: &Workspace, host: &str) {
+    sweep_host_with(ws, host, scan_command, jobs::ephemeral_cleanup_job_ended);
+}
+
+fn sweep_host_with(
+    ws: &Workspace,
+    host: &str,
+    mut scan: impl FnMut(&str, &str, &str, Option<&Identity>) -> std::io::Result<Output>,
+    job_ended: impl FnOnce(&crate::models::JobRecord, Instant) -> bool,
+) {
     let workspace = workspace_id(ws);
-    let result = scan_command(host, "list", &workspace, None);
+    let result = scan(host, "list", &workspace, None);
     let key = format!("host {host}");
     let Ok(output) = result else {
         warn_once(ws, key, "managed-container discovery unavailable");
@@ -203,6 +237,14 @@ fn sweep_host(ws: &Workspace, host: &str) {
             "managed-container discovery failed or identity mismatch; no stop attempted",
         );
         return;
+    }
+    if !output.stderr.is_empty() {
+        // Do not include daemon-controlled labels/strings in logs.
+        warn_once(
+            ws,
+            key.clone(),
+            "discovery skipped an invalid or unavailable container",
+        );
     }
     let Ok(text) = std::str::from_utf8(&output.stdout) else {
         warn_once(ws, key, "invalid Docker inventory");
@@ -260,10 +302,10 @@ fn sweep_host(ws: &Workspace, host: &str) {
         return;
     }
     drop(conn);
-    if !jobs::ephemeral_cleanup_job_ended(&job, Instant::now() + Duration::from_secs(4)) {
+    if !job_ended(&job, Instant::now() + Duration::from_secs(4)) {
         return;
     }
-    match scan_command(host, "cleanup", &workspace, Some(&id)) {
+    match scan(host, "cleanup", &workspace, Some(&id)) {
         Ok(out) if out.status.success() => db::append_swarm_log(
             ws,
             "INFO",
@@ -364,7 +406,14 @@ mod tests {
 
     #[test]
     fn stop_post_literal_identity_and_bounded_nonfatal_argv() {
-        let prop = stop_post_argv(WS, 99, &unit(), "/x/with space-%x-\"/receipt").unwrap();
+        let prop = stop_post_argv(
+            WS,
+            99,
+            &unit(),
+            "/x/with space-%x-\"/receipt",
+            HOOK_TOTAL_SECS,
+        )
+        .unwrap();
         assert!(prop.starts_with(
             "--property=ExecStopPost=-:/usr/bin/env timeout --kill-after=2s 23s bash -c "
         ));
@@ -372,16 +421,67 @@ mod tests {
             "peerswarm-ephemeral cleanup \"{WS}\" \"99\" \"{}\" \"{GEN}\"",
             unit()
         )));
-        assert!(prop.contains("/x/with space-%%x-\\\"/receipt"));
-        assert!(stop_post_argv(WS, 99, "old.service", "/receipt").is_none());
+        assert!(prop.contains("/x/with space-%x-\\\"/receipt"));
+        assert!(stop_post_argv(WS, 99, "old.service", "/receipt", HOOK_TOTAL_SECS).is_none());
     }
 
     // Mock Docker exclusively: path contains a private executable named docker;
     // no real Docker daemon, systemd invocation or live registry is accessed.
     fn mock(case: &str, mode: &str) -> (Output, bool, bool) {
+        let (out, called, receipt) = mock_impl(case, mode, false);
+        (out, called, receipt.is_some())
+    }
+
+    // Decode the emitted subset of systemd's EXTRACT_UNQUOTE|EXTRACT_CUNESCAPE:
+    // words, double quotes and C-escapes. Percent is a literal byte, not an
+    // expansion. Reject unsupported escape sequences instead of hiding defects.
+    fn decode_transient_property(property: &str) -> Vec<String> {
+        let source = property.strip_prefix("--property=ExecStopPost=-:").unwrap();
+        let mut args = Vec::new();
+        let mut word = String::new();
+        let mut quoted = false;
+        let mut started = false;
+        let mut chars = source.chars();
+        while let Some(ch) = chars.next() {
+            match ch {
+                '"' => {
+                    quoted = !quoted;
+                    started = true;
+                }
+                '\\' => {
+                    word.push(match chars.next().unwrap() {
+                        'n' => '\n',
+                        'r' => '\r',
+                        't' => '\t',
+                        '\\' => '\\',
+                        '"' => '"',
+                        other => panic!("unexpected C escape {other}"),
+                    });
+                    started = true;
+                }
+                ch if ch.is_ascii_whitespace() && !quoted => {
+                    if started {
+                        args.push(std::mem::take(&mut word));
+                        started = false;
+                    }
+                }
+                ch => {
+                    word.push(ch);
+                    started = true;
+                }
+            }
+        }
+        assert!(!quoted);
+        if started {
+            args.push(word);
+        }
+        args
+    }
+
+    fn mock_impl(case: &str, mode: &str, decode_hook: bool) -> (Output, bool, Option<String>) {
         let root = tempfile::tempdir().unwrap();
         let path = root.path().join("docker");
-        let receipt = root.path().join("receipt");
+        let receipt = root.path().join("receipt %x-\"\\ end");
         fs::write(
             &path,
             r#"#!/bin/bash
@@ -391,7 +491,10 @@ shift 2
 case "$1" in
   ps)
     [[ "$CASE" != daemon_down ]] || exit 1
-    if [[ ! -e "$ROOT/stopped" ]]; then echo "$ID"; fi ;;
+    if [[ ! -e "$ROOT/stopped" ]]; then
+      if [[ "$CASE" == mixed_inventory ]]; then echo invalid-id; fi
+      echo "$ID"
+    fi ;;
   inspect)
     [[ "${@: -1}" == "$ID" ]] || exit 72
     [[ "$CASE" != inspect_fail ]] || exit 1
@@ -417,8 +520,44 @@ esac
         )
         .unwrap();
         fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
-        let out = Command::new("/bin/bash")
-            .args([
+        let mut command = if decode_hook {
+            assert_eq!(mode, "cleanup");
+            let prop = stop_post_argv(WS, 99, &unit(), receipt.to_str().unwrap(), HOOK_TOTAL_SECS)
+                .unwrap();
+            // The remote systemd-run property traverses one shell-quoted argv
+            // first. Decode that layer with a local shell, no SSH/systemd.
+            let encoded = Command::new("/bin/bash")
+                .args(["-c", &format!("printf '%s' {}", shell_quote(&prop))])
+                .output()
+                .unwrap();
+            assert!(encoded.status.success());
+            assert_eq!(encoded.stdout, prop.as_bytes());
+            let decoded = decode_transient_property(std::str::from_utf8(&encoded.stdout).unwrap());
+            assert_eq!(
+                decoded,
+                [
+                    "/usr/bin/env",
+                    "timeout",
+                    "--kill-after=2s",
+                    "23s",
+                    "bash",
+                    "-c",
+                    SCRIPT,
+                    "peerswarm-ephemeral",
+                    "cleanup",
+                    WS,
+                    "99",
+                    &unit(),
+                    GEN,
+                    receipt.to_str().unwrap(),
+                ]
+            );
+            let mut command = Command::new(&decoded[0]);
+            command.args(&decoded[1..]);
+            command
+        } else {
+            let mut command = Command::new("/bin/bash");
+            command.args([
                 "-c",
                 SCRIPT,
                 "test",
@@ -428,7 +567,10 @@ esac
                 &unit(),
                 GEN,
                 receipt.to_str().unwrap(),
-            ])
+            ]);
+            command
+        };
+        let out = command
             .env_clear()
             .env("PATH", format!("{}:/usr/bin:/bin", root.path().display()))
             .env("ROOT", root.path())
@@ -442,8 +584,121 @@ esac
         (
             out,
             root.path().join("stop-called").exists(),
-            receipt.exists(),
+            fs::read_to_string(receipt).ok(),
         )
+    }
+
+    #[test]
+    fn decoded_transient_property_writes_exact_literal_receipt() {
+        let (out, called, receipt) = mock_impl("normal", "cleanup", true);
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(called);
+        assert_eq!(
+            receipt.unwrap(),
+            format!(
+                "peerswarm-ephemeral-observation-v1 {WS} 99 {} {GEN} no-running-observed\n",
+                unit()
+            )
+        );
+        assert!(String::from_utf8_lossy(&out.stderr).contains(&format!("job 99 generation {GEN}")));
+    }
+
+    #[test]
+    fn list_skips_malformed_container_but_cleanup_fails_closed() {
+        let (out, called, receipt) = mock("mixed_inventory", "list");
+        assert!(out.status.success() && !called && !receipt);
+        assert!(String::from_utf8_lossy(&out.stderr).contains("non-full Docker ID"));
+        assert_eq!(
+            parse_inventory(std::str::from_utf8(&out.stdout).unwrap())
+                .unwrap()
+                .len(),
+            1
+        );
+        let (out, called, receipt) = mock("mixed_inventory", "cleanup");
+        assert!(!out.status.success() && !called && !receipt);
+        let (out, called, receipt) = mock("foreign", "list");
+        assert!(out.status.success() && !called && !receipt && out.stdout.is_empty());
+    }
+
+    #[test]
+    fn sweep_host_db_gate_refuses_missing_row_wrong_host_and_generation() {
+        use std::cell::Cell;
+        use std::os::unix::process::ExitStatusExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("repo");
+        fs::create_dir_all(root.join("peerswarm.state/work")).unwrap();
+        fs::write(
+            root.join("peerswarm.toml"),
+            r#"
+[project]
+name = "ephemeral-sweep-fixture"
+integration_branch = "dev"
+state_dir = "peerswarm.state"
+master = "agy"
+[peers.agy]
+cli = "agy"
+vendor = "google"
+model = "gemini-4-neon-high"
+"#,
+        )
+        .unwrap();
+        let ws = Workspace::discover(Some(&root)).unwrap();
+        let conn = db::open_workspace_db(&ws).unwrap();
+        let run = |row_present: bool,
+                   host: &str,
+                   row_unit: &str,
+                   ended: bool,
+                   expected_gate: bool,
+                   expected_cleanup: bool| {
+            conn.execute("DELETE FROM jobs WHERE id=99", []).unwrap();
+            if row_present {
+                conn.execute("INSERT INTO jobs (id,name,unit_name,host,workdir,command,log_path,exit_file,started_at,status,exec_mode) VALUES (99,'fixture',?1,?2,'.','true','log','exit',CURRENT_TIMESTAMP,'failed','local')", rusqlite::params![row_unit, host]).unwrap();
+            }
+            let calls = Cell::new(0);
+            let gate = Cell::new(false);
+            sweep_host_with(
+                &ws,
+                "local",
+                |h, mode, workspace, identity| {
+                    assert_eq!(h, "local");
+                    assert_eq!(workspace, workspace_id(&ws));
+                    calls.set(calls.get() + 1);
+                    let stdout = if mode == "list" {
+                        assert!(identity.is_none());
+                        format!("99|{}|{GEN}\n", unit()).into_bytes()
+                    } else {
+                        assert_eq!(mode, "cleanup");
+                        let id = identity.unwrap();
+                        assert_eq!(id.id, 99);
+                        assert_eq!(id.unit, unit());
+                        assert_eq!(id.generation, GEN);
+                        Vec::new()
+                    };
+                    Ok(Output {
+                        status: std::process::ExitStatus::from_raw(0),
+                        stdout,
+                        stderr: Vec::new(),
+                    })
+                },
+                |job, _deadline| {
+                    assert_eq!(job.id, 99);
+                    gate.set(true);
+                    ended
+                },
+            );
+            assert_eq!(gate.get(), expected_gate);
+            assert_eq!(calls.get(), if expected_cleanup { 2 } else { 1 });
+        };
+        run(false, "local", &unit(), true, false, false);
+        run(true, "foreign", &unit(), true, false, false);
+        let wrong = unit().replace(GEN, "dddddddddddddddddddddddddddddddd");
+        run(true, "local", &wrong, true, false, false);
+        run(true, "local", &unit(), false, true, false);
+        run(true, "local", &unit(), true, true, true);
     }
 
     #[test]

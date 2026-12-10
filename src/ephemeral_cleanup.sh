@@ -24,9 +24,15 @@ fmt='{{.Id}}|{{index .Config.Labels "io.peerswarm.managed"}}|{{index .Config.Lab
 ids=$(list_ids) || { echo 'ephemeral cleanup pending: Docker inventory failed' >&2; exit 1; }
 while IFS= read -r id; do
   [[ -n "$id" ]] || continue
-  [[ "$id" =~ ^[0-9a-f]{64}$ ]] || { echo 'ephemeral cleanup pending: non-full Docker ID' >&2; exit 1; }
+  if [[ ! "$id" =~ ^[0-9a-f]{64}$ ]]; then
+    echo 'ephemeral cleanup pending: non-full Docker ID' >&2
+    [[ "$mode" == list ]] && continue
+    exit 1
+  fi
   if ! inspected=$("${D[@]}" inspect --type container --format "$fmt" "$id"); then
-    echo 'ephemeral cleanup pending: Docker inspect failed' >&2; exit 1
+    echo 'ephemeral cleanup pending: Docker inspect failed' >&2
+    [[ "$mode" == list ]] && continue
+    exit 1
   fi
   IFS='|' read -r actual kind space jobid jobunit jobgen restart running extra <<<"$inspected"
   [[ "$actual" == "$id" && "$kind" == ephemeral-job && "$space" == "$ws" &&
@@ -34,7 +40,9 @@ while IFS= read -r id; do
      "$jobunit" =~ ^[a-zA-Z0-9_.-]+-r1-${jobgen}\.service$ &&
      ( -z "$restart" || "$restart" == no ) && "$running" == true && -z "$extra" &&
      "$inspected" != *$'\n'* ]] || {
-    echo 'ephemeral cleanup pending: container identity, state or restart mismatch' >&2; exit 1;
+    echo 'ephemeral cleanup pending: container identity, state or restart mismatch' >&2
+    [[ "$mode" == list ]] && continue
+    exit 1
   }
   if [[ "$mode" == list ]]; then
     printf '%s|%s|%s\n' "$jobid" "$jobunit" "$jobgen"

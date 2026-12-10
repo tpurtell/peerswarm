@@ -1648,7 +1648,7 @@ exit "$STATUS"
             &unit_base,
             &cmd_str,
             false,
-            90,
+            managed_remote_stop_budget(configured_remote_stop_grace_secs()),
             None,
             job_id,
             args.item_id,
@@ -1914,6 +1914,26 @@ fn probe_remote_layout(
     })
 }
 
+// Preserve the original outer stop budget; reserve time for the cleanup hook
+// within it. Explicit very short grace periods may leave no safe hook budget;
+// in that case discovery backstop remains available and no release is inferred.
+fn managed_remote_stop_budget(grace: u64) -> u64 {
+    if grace >= 15 {
+        grace.saturating_sub(10).min(60)
+    } else {
+        grace.saturating_sub(1).max(1)
+    }
+}
+
+fn managed_remote_hook_budget(stop_budget: u64) -> u64 {
+    // Leave a minimum of five seconds for stopping the payload and reserve
+    // at least one second plus the two-second outer timeout kill grace.
+    let hook = stop_budget
+        .saturating_sub(5)
+        .min(crate::ephemeral::HOOK_TOTAL_SECS);
+    if hook >= 3 { hook } else { 0 }
+}
+
 /// Build the remote shell command that launches `systemd-run --user` on the target host using
 /// the EXACT persisted `layout.remote_units_dir` (no runtime filesystem guessing!).
 /// When `wait_pipe` is true (used for `remote_supervised` fenced jobs):
@@ -1999,14 +2019,21 @@ pub(crate) fn build_remote_unit_command(
         shell_quote(&format!("--setenv=PEERSWARM_JOB_UNIT={unit_base}.service")),
     );
     let unit_name = format!("{unit_base}.service");
+    let mut actual_stop_timeout_secs = stop_timeout_secs;
     let cleanup_property = if let Some(gen) = crate::ephemeral::generation(&unit_name) {
         for (key, value) in [("PEERSWARM_JOB_GEN", gen.to_string()),
                              ("PEERSWARM_JOB_WORKSPACE", crate::ephemeral::workspace_id(ws))] {
             extra_setenv.push(' ');
             extra_setenv.push_str(&shell_quote(&format!("--setenv={key}={value}")));
         }
-        crate::ephemeral::stop_post_property(ws, job_id, &unit_name, &format!("{remote_exit}.ephemeral"))
-            .map(|property| format!("{} ", shell_quote(&property)))
+        let hook_budget = managed_remote_hook_budget(stop_timeout_secs);
+        crate::ephemeral::stop_post_property_with_budget(
+            ws, job_id, &unit_name, &format!("{remote_exit}.ephemeral"), hook_budget,
+        )
+            .map(|property| {
+                actual_stop_timeout_secs = stop_timeout_secs - hook_budget;
+                format!("{} ", shell_quote(&property))
+            })
             .unwrap_or_default()
     } else {
         // No generation on queued pre-upgrade remote jobs: explicitly clear any
@@ -2082,7 +2109,7 @@ pub(crate) fn build_remote_unit_command(
         wd = shell_quote(workdir),
         unit = shell_quote(unit_base),
         wait_flags = wait_flags,
-        stop_to = stop_timeout_secs,
+        stop_to = actual_stop_timeout_secs,
         cleanup_property = cleanup_property,
         rlog_env = shell_quote(&format!("--setenv=PEERSWARM_REMOTE_LOG={remote_log}")),
         rexit_env = shell_quote(&format!("--setenv=PEERSWARM_REMOTE_EXIT={remote_exit}")),
@@ -2855,7 +2882,11 @@ pub fn exec_remote_supervised(ws: &Workspace, args: RemoteExecArgs) -> Result<i3
     let stop_grace = Duration::from_secs(args.stop_grace_secs.max(1));
     // Remote unit TimeoutStopSec sits strictly below our stop_grace so `systemctl --user stop`
     // completes before `peerswarm resource exec` hits its outer stop-grace SIGKILL.
-    let remote_stop_timeout = args.stop_grace_secs.saturating_sub(10).clamp(5, 60);
+    let remote_stop_timeout = if crate::ephemeral::generation(&unit_name).is_some() {
+        managed_remote_stop_budget(args.stop_grace_secs)
+    } else {
+        args.stop_grace_secs.saturating_sub(10).clamp(5, 60)
+    };
     let locks_csv = fenced_locks.join(",");
     let fence_id = format!("{}:{}", args.job_id, ticket_seq);
     let claim_dir = format!("{}/{}.claim", layout.remote_units_dir, args.unit_base);
@@ -4877,18 +4908,29 @@ fn check_local_supervisor_state(
 /// existing resource or job finalization. Require terminal registry state AND
 /// authoritative unit quiescence, never a label/name alone.
 pub(crate) fn ephemeral_cleanup_job_ended(job: &JobRecord, deadline: Instant) -> bool {
-    if !matches!(job.status.as_str(), "succeeded" | "failed" | "stopped")
-        || local_launch_in_flight(job)
-        || verified_live_pid(job.pid, job.pid_start_ticks).is_some()
-    {
+    ephemeral_cleanup_job_ended_with(
+        job, deadline,
+        |j| local_launch_in_flight(j) || verified_live_pid(j.pid, j.pid_start_ticks).is_some(),
+        query_local_systemd_state, query_remote_unit_authoritative,
+    )
+}
+
+fn ephemeral_cleanup_job_ended_with(
+    job: &JobRecord,
+    deadline: Instant,
+    live: impl FnOnce(&JobRecord) -> bool,
+    local: impl FnOnce(&str, Option<Instant>) -> LocalUnitState,
+    remote: impl FnOnce(&str, &str, Instant) -> RemoteUnitCheck,
+) -> bool {
+    if !matches!(job.status.as_str(), "succeeded" | "failed" | "stopped") || live(job) {
         return false;
     }
     match effective_exec_mode(job) {
-        "local" => matches!(query_local_systemd_state(&job.unit_name, Some(deadline)),
+        "local" => matches!(local(&job.unit_name, Some(deadline)),
             LocalUnitState::Failed { .. } | LocalUnitState::Inactive { .. } | LocalUnitState::NotFound),
         "remote_supervised" => job.remote_phase.as_deref() == Some("terminal")
-            && matches!(query_remote_unit_authoritative(&job.host, &job.unit_name, deadline), RemoteUnitCheck::ConfirmedEnded { .. }),
-        "remote_direct" => matches!(query_remote_unit_authoritative(&job.host, &job.unit_name, deadline), RemoteUnitCheck::ConfirmedEnded { .. }),
+            && matches!(remote(&job.host, &job.unit_name, deadline), RemoteUnitCheck::ConfirmedEnded { .. }),
+        "remote_direct" => matches!(remote(&job.host, &job.unit_name, deadline), RemoteUnitCheck::ConfirmedEnded { .. }),
         _ => false,
     }
 }
@@ -5363,7 +5405,7 @@ fn remote_log_shell_cmd(job: &JobRecord, lines: usize) -> String {
 }
 
 /// Item #123: raw job files hold unredacted commands and output: `job-*.sh`, `job-*.log`, `job-*.exit`,
-/// `job-*.exit.tmp` (any case), and anything in a `remote-units` folder. `/api/artifact` never serves them and
+/// `job-*.exit.tmp`, `job-*.exit.ephemeral` and its tmp receipts (any case), and anything in a `remote-units` folder. `/api/artifact` never serves them and
 /// artifact summaries never read them; a job's log is opened through `/api/job-log`, which redacts it. Reports
 /// that only have "job" in their name (`job-audit.md`, `job-summary.json`) don't match.
 pub fn is_raw_job_file_rel(rel: &str) -> bool {
@@ -5372,7 +5414,10 @@ pub fn is_raw_job_file_rel(rel: &str) -> bool {
         return true;
     }
     let name = norm.trim_end_matches('/').rsplit('/').next().unwrap_or("");
-    name.starts_with("job-") && [".sh", ".log", ".exit", ".exit.tmp"].iter().any(|ext| name.ends_with(ext))
+    name.starts_with("job-") && (
+        [".sh", ".log", ".exit", ".exit.tmp", ".exit.ephemeral"].iter().any(|ext| name.ends_with(ext))
+        || name.rsplit_once(".exit.ephemeral.tmp.").is_some_and(|(_, suffix)| !suffix.is_empty())
+    )
 }
 
 /// `is_raw_job_file_rel` for a filesystem path: the path as given, where it leads after following links, and
@@ -7982,6 +8027,86 @@ mod tests {
     }
 
     #[test]
+    fn managed_remote_stop_budgets_reserve_cleanup_within_existing_grace() {
+        assert_eq!(managed_remote_stop_budget(70), 60);
+        assert_eq!(managed_remote_hook_budget(60), 25);
+        assert_eq!(managed_remote_stop_budget(70) - managed_remote_hook_budget(60), 35);
+        for grace in 2..=180 {
+            let total = managed_remote_stop_budget(grace);
+            let hook = managed_remote_hook_budget(total);
+            assert!(total < grace, "grace={grace}");
+            assert!(hook == 0 || (3..=25).contains(&hook));
+            assert!(total > hook);
+            if hook > 0 {
+                assert!(total - hook >= 5);
+            }
+        }
+        assert_eq!(managed_remote_hook_budget(managed_remote_stop_budget(2)), 0);
+        assert_eq!(managed_remote_stop_budget(1), 1);
+        assert_eq!(managed_remote_hook_budget(1), 0);
+    }
+
+    #[test]
+    fn ephemeral_cleanup_job_ended_requires_terminal_and_authoritative_quiescence() {
+        let mut job = mk_job(99, "fixture", None, ".", "running", "", None, None);
+        let deadline = Instant::now() + Duration::from_secs(4);
+        // Actual public entrypoint exits before any live probe for a nonterminal
+        // job, or a confirmed live PID/launcher even if registry is terminal.
+        assert!(!ephemeral_cleanup_job_ended(&job, deadline));
+        job.status = "failed".into();
+        let (pid, ticks) = current_pid_and_ticks();
+        job.pid = Some(pid);
+        job.pid_start_ticks = Some(ticks);
+        assert!(!ephemeral_cleanup_job_ended(&job, deadline));
+        job.pid = None;
+        job.pid_start_ticks = None;
+        job.launcher_pid = Some(pid);
+        job.launcher_pid_start_ticks = Some(ticks);
+        assert!(!ephemeral_cleanup_job_ended(&job, deadline));
+        job.launcher_pid = None;
+        job.launcher_pid_start_ticks = None;
+        for (state, expected) in [
+            (LocalUnitState::Active { pid: None }, false),
+            (LocalUnitState::Unknown, false),
+            (LocalUnitState::NotFound, true),
+            (LocalUnitState::Failed { code: None }, true),
+            (LocalUnitState::Inactive { code: Some(0) }, true),
+        ] {
+            assert_eq!(ephemeral_cleanup_job_ended_with(
+                &job, deadline, |_| false,
+                |unit, d| { assert_eq!(unit, job.unit_name); assert_eq!(d, Some(deadline)); state },
+                |_, _, _| panic!("local job must never probe remote"),
+            ), expected);
+        }
+        job.host = "fixture-host".into();
+        job.exec_mode = "remote_supervised".into();
+        job.remote_phase = Some("reconciling".into());
+        assert!(!ephemeral_cleanup_job_ended_with(
+            &job, deadline, |_| false, |_, _| panic!("remote"),
+            |_, _, _| panic!("not terminal phase"),
+        ));
+        job.remote_phase = Some("terminal".into());
+        for mode in ["remote_supervised", "remote_direct"] {
+            job.exec_mode = mode.into();
+            for (verdict, expected) in [
+                (RemoteUnitCheck::ConfirmedEnded { active_state: "inactive".into() }, true),
+                (RemoteUnitCheck::StillActive { active_state: "deactivating".into() }, false),
+                (RemoteUnitCheck::Unknown { reason: "fixture unreachable".into() }, false),
+            ] {
+                assert_eq!(ephemeral_cleanup_job_ended_with(
+                    &job, deadline, |_| false, |_, _| panic!("remote"),
+                    |host, unit, d| { assert_eq!(host, job.host); assert_eq!(unit, job.unit_name); assert_eq!(d, deadline); verdict },
+                ), expected);
+            }
+        }
+        job.exec_mode = "colab".into();
+        assert!(!ephemeral_cleanup_job_ended_with(
+            &job, deadline, |_| false,
+            |_, _| panic!("colab must not probe"), |_, _, _| panic!("colab must not probe"),
+        ));
+    }
+
+    #[test]
     fn test_normalize_job_retry_key_strict_explicit_markers_only() {
         // Positive cases: explicit trailing retry markers strip cleanly
         assert_eq!(
@@ -8969,6 +9094,9 @@ mod tests {
         // A trailing slash doesn't hide the name.
         assert!(is_raw_job_file_rel("data/2026/12/02/job-foo.log/"));
         assert!(!is_raw_job_file_rel("data/2026/12/02/job-audit.md/"));
+        assert!(is_raw_job_file_rel("data/2026/12/02/job-foo.exit.ephemeral"));
+        assert!(is_raw_job_file_rel("data/2026/12/02/JOB-foo.EXIT.EPHEMERAL.TMP.123abc"));
+        assert!(!is_raw_job_file_rel("data/2026/12/02/report.exit.ephemeral"));
     }
 
     #[test]
