@@ -8629,10 +8629,6 @@ fn simulate_edf_pool_detail(
         .iter()
         .map(|e| e.remaining_pct.clamp(0.0, 100.0) * e.weight)
         .collect();
-    let base_floor: Vec<f64> = entries
-        .iter()
-        .map(|e| e.remaining_pct.clamp(0.0, reserve_pct) * e.weight)
-        .collect();
     let mut deadlines: Vec<f64> = entries
         .iter()
         .map(|e| e.reset_hours.unwrap_or(168.0).clamp(0.1, 168.0))
@@ -8732,7 +8728,7 @@ fn simulate_edf_pool_detail(
         if waste_here > 0.5 {
             last_waste_reset_hours = Some(r_k);
         }
-        cycle_unused_sum += base_floor[acc_idx] + waste_here;
+        cycle_unused_sum += waste_here;
         dated_seen[acc_idx] = true;
 
         // 2. Raw 0%-depletion EDF drain (tracks exact time all accounts hit 0%).
@@ -8766,7 +8762,7 @@ fn simulate_edf_pool_detail(
 
     for i in 0..entries.len() {
         if !dated_seen[i] {
-            cycle_unused_sum += base_floor[i] + bal[i].max(0.0);
+            cycle_unused_sum += bal[i].max(0.0);
         }
     }
 
@@ -8784,11 +8780,19 @@ fn simulate_edf_pool_detail(
         }
     });
     let surplus_reset_hours = last_waste_reset_hours.or_else(|| events.last().map(|&(_, r)| r));
+    // Pool-normalized remaining % across current cycles: `reserve_pct + expiring_waste / norm_weight`
+    // so `proj_unused >= reserve_pct` always holds whenever `min_margin >= 0` (even when one
+    // standby account already sits below `reserve_pct` with 0% usable waste).
+    let total_cycle_unused_pct = if final_min_margin >= 0.0 {
+        (reserve_pct + cycle_unused_sum / norm_weight).clamp(reserve_pct, 100.0)
+    } else {
+        (reserve_pct + final_min_margin).clamp(0.0, reserve_pct)
+    };
 
     EdfPoolSimulation {
         min_margin_pct: final_min_margin,
         next_reset_waste_pct: next_reset_waste,
-        total_cycle_unused_pct: (cycle_unused_sum / norm_weight).clamp(0.0, 100.0),
+        total_cycle_unused_pct,
         breach_hours: final_breach,
         depletion_hours: pool_depletion_hours,
         surplus_reset_hours,
@@ -15733,6 +15737,16 @@ premium = "gpt-6.2-astra"
         let sim_b = simulate_edf_pool_detail(&pool_b, 0.90, 5.0);
         assert!(sim_b.min_margin_pct >= 0.0);
         assert!((sim_b.surplus_reset_hours.unwrap() - 48.0).abs() < 0.1, "got {:?}", sim_b.surplus_reset_hours);
+
+        // 4. Tight surplus with one standby already below 5% floor (53.7% @ 130h + 3.8% @ 56h, burn 0.85%/h):
+        // min_margin >= 0 -> total_cycle_unused_pct MUST stay >= 5.0% (never printing "proj 4.4% >= 5%").
+        let pool_c = vec![
+            PoolAccountInput { weight: 1.0, remaining_pct: 53.7, reset_hours: Some(130.0) },
+            PoolAccountInput { weight: 1.0, remaining_pct: 3.8, reset_hours: Some(56.0) },
+        ];
+        let sim_c = simulate_edf_pool_detail(&pool_c, 0.85, 5.0);
+        assert!(sim_c.min_margin_pct >= 0.0);
+        assert!(sim_c.total_cycle_unused_pct >= 5.0, "got {}", sim_c.total_cycle_unused_pct);
     }
 }
 
