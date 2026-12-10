@@ -29687,9 +29687,20 @@ standard = {{ model = "openai/gpt-6.2-sol", reasoning_effort = "medium", ocr_eff
     let conn = open_workspace_db(&ws).unwrap();
     ocr::record_worker_heartbeat(&conn);
 
-    // Load codex down with 10 active WIP items AND mark codex draining (which Tier-2 hard-excludes),
-    // reproducing the live starvation scenario where `schedule.rs` scored codex way below claude.
-    for i in 0..10 {
+    // Load codex to the most WIP load Tier-2 scores AND mark codex draining (which Tier-2
+    // hard-excludes), reproducing the live starvation scenario where `schedule.rs` scored codex
+    // way below claude. Tier-2 weighs live subagents first and caps parked items (ab125e7), so
+    // codex runs 6 live subagents (its whole max_concurrent_wip_per_peer) with 12 more claimed
+    // items parked: 18 WIP items in all.
+    let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    for i in 0..6 {
+        conn.execute(
+            "INSERT INTO subagents (id, peer_id, status, started_at, last_seen_at) VALUES (?1, 'codex', 'running', ?2, ?2)",
+            rusqlite::params![format!("codex-live-{i}"), now],
+        )
+        .unwrap();
+    }
+    for i in 0..18 {
         let title = format!("Heavy codex task #{i}");
         let item = pm::create_item(
             &conn,
@@ -29758,8 +29769,9 @@ standard = {{ model = "openai/gpt-6.2-sol", reasoning_effort = "medium", ocr_eff
     }
 
     // 1. Tier-1 OCR routing: agy authors a code review with `--to auto`.
-    // Even though codex has 10 WIP items AND schedule_state=draining, codex's OpenAI OCR route
-    // has credits and 0 recent OCR reviews vs claude's 3, so Tier-1 MUST pick codex!
+    // Even though codex runs 6 live subagents with 18 WIP items AND schedule_state=draining,
+    // codex's OpenAI OCR route has credits and 0 recent OCR reviews vs claude's 3, so Tier-1 MUST
+    // pick codex!
     let item_auto = pm::create_item(
         &conn,
         pm::CreateItemInput {
@@ -29917,7 +29929,8 @@ standard = {{ model = "openai/gpt-6.2-sol", reasoning_effort = "medium", ocr_eff
 
     // 4. Tier-2 fallback when ALL cross-vendor OCR vendors are out of credits:
     // Put anthropic into cooldown too -> now pacing/WIP scheduler governs allocation!
-    // Since codex has 10 WIP items and claude has 0 WIP items, Tier-2 MUST pick claude (peer)!
+    // Since codex runs 6 live subagents with 18 WIP items and claude has none, Tier-2 MUST pick
+    // claude (peer)!
     ocr::set_vendor_cooldown(&conn, "anthropic", 1800, "HTTP 402 billing/credits");
     let auto4 = review::request_review(
         &ws,
