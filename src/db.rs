@@ -4,7 +4,228 @@ use anyhow::{bail, Context, Result};
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
-use std::time::Duration;
+use std::sync::atomic::{AtomicI32, Ordering};
+use std::time::{Duration, Instant};
+
+pub const DEFAULT_SQLITE_BUSY_TIMEOUT: Duration = Duration::from_secs(15);
+pub const SQLITE_BUSY_RETRY_BASE: Duration = Duration::from_millis(100);
+pub const SQLITE_BUSY_RETRY_MAX: Duration = Duration::from_secs(2);
+
+/// True when `err` is SQLite's transient busy/locked status (`SQLITE_BUSY` / `SQLITE_LOCKED`,
+/// including extended codes such as `SQLITE_BUSY_RECOVERY`, `SQLITE_BUSY_SNAPSHOT`, and
+/// `SQLITE_LOCKED_SHAREDCACHE`).
+pub fn is_rusqlite_busy_or_locked(err: &rusqlite::Error) -> bool {
+    matches!(
+        err,
+        rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error {
+                code: rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked,
+                ..
+            },
+            _,
+        )
+    )
+}
+
+/// True when `err` or any wrapped cause in its `anyhow` chain is SQLite's transient
+/// `SQLITE_BUSY` or `SQLITE_LOCKED` error. Non-busy errors (constraint violations, trigger
+/// aborts, corrupt DBs, I/O errors) return `false` so callers fail closed.
+pub fn is_sqlite_busy_or_locked(err: &anyhow::Error) -> bool {
+    err.chain().any(|cause| {
+        cause
+            .downcast_ref::<rusqlite::Error>()
+            .is_some_and(is_rusqlite_busy_or_locked)
+    })
+}
+
+/// Compute bounded jittered exponential backoff for 0-based retry `attempt`.
+/// Always stays within `[base.min(max_delay), max_delay]`, doubling each attempt
+/// with uniform jitter to desynchronize concurrent waiters.
+pub fn sqlite_busy_backoff_delay(
+    attempt: u32,
+    base: Duration,
+    max_delay: Duration,
+) -> Duration {
+    if max_delay.is_zero() {
+        return Duration::ZERO;
+    }
+    let min_floor = base.min(max_delay);
+    let shift = attempt.min(16);
+    let high = min_floor
+        .saturating_mul(2u32.saturating_pow(shift.saturating_add(1)))
+        .min(max_delay);
+    let low = (high / 2).max(min_floor);
+    let low_ms = low.as_millis().min(u128::from(u64::MAX)) as u64;
+    let high_ms = high.as_millis().min(u128::from(u64::MAX)) as u64;
+    if high_ms <= low_ms {
+        return Duration::from_millis(low_ms);
+    }
+    let chosen_ms = rand::Rng::gen_range(&mut rand::thread_rng(), low_ms..=high_ms);
+    Duration::from_millis(chosen_ms)
+}
+
+/// Read the current SQLite `PRAGMA busy_timeout` on `conn`, falling back to
+/// [`DEFAULT_SQLITE_BUSY_TIMEOUT`] if unavailable.
+pub fn current_busy_timeout(conn: &Connection) -> Duration {
+    conn.query_row("PRAGMA busy_timeout", [], |r| r.get::<_, i64>(0))
+        .ok()
+        .filter(|&ms| ms >= 0)
+        .map(|ms| Duration::from_millis(ms as u64))
+        .unwrap_or(DEFAULT_SQLITE_BUSY_TIMEOUT)
+}
+
+/// RAII scope guard that temporarily clamps `&mut Connection`'s SQLite `busy_timeout` to
+/// `prior.min(max_timeout)` (never raising a shorter timeout) and restores `prior` on drop.
+pub struct BusyTimeoutGuard<'a> {
+    conn: &'a mut Connection,
+    restore: Duration,
+    changed: bool,
+}
+
+impl<'a> BusyTimeoutGuard<'a> {
+    pub fn clamp(conn: &'a mut Connection, max_timeout: Duration) -> Self {
+        let prior = current_busy_timeout(conn);
+        let effective = prior.min(max_timeout);
+        let changed = effective != prior;
+        if changed {
+            let _ = conn.busy_timeout(effective);
+        }
+        Self {
+            conn,
+            restore: prior,
+            changed,
+        }
+    }
+
+    pub fn conn(&mut self) -> &mut Connection {
+        self.conn
+    }
+}
+
+impl Drop for BusyTimeoutGuard<'_> {
+    fn drop(&mut self) {
+        if self.changed {
+            let _ = self.conn.busy_timeout(self.restore);
+        }
+    }
+}
+
+/// Shared-reference variant of [`BusyTimeoutGuard`] for `&Connection` call sites (e.g. `ImmediateTx`).
+pub struct BusyTimeoutRefGuard<'a> {
+    conn: &'a Connection,
+    restore: Duration,
+    changed: bool,
+}
+
+impl<'a> BusyTimeoutRefGuard<'a> {
+    pub fn clamp(conn: &'a Connection, max_timeout: Duration) -> Self {
+        let prior = current_busy_timeout(conn);
+        let effective = prior.min(max_timeout);
+        let changed = effective != prior;
+        if changed {
+            let _ = conn.busy_timeout(effective);
+        }
+        Self {
+            conn,
+            restore: prior,
+            changed,
+        }
+    }
+}
+
+impl Drop for BusyTimeoutRefGuard<'_> {
+    fn drop(&mut self) {
+        if self.changed {
+            let _ = self.conn.busy_timeout(self.restore);
+        }
+    }
+}
+
+/// Sleep up to `dur` in short increments, returning `true` immediately if `stop_flag` becomes
+/// non-zero (e.g., SIGTERM/SIGINT/SIGHUP received).
+pub fn sleep_interruptible_flag(dur: Duration, stop_flag: &AtomicI32) -> bool {
+    let end = Instant::now() + dur;
+    loop {
+        if stop_flag.load(Ordering::SeqCst) != 0 {
+            return true;
+        }
+        let remaining = end.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return false;
+        }
+        std::thread::sleep(remaining.min(Duration::from_millis(50)));
+    }
+}
+
+/// Retry `op` on transient `SQLITE_BUSY`/`SQLITE_LOCKED` with bounded jittered exponential
+/// backoff up to `max_retries` retries and `max_total_wait` wall time. Non-busy errors fail
+/// immediately without retrying.
+///
+/// `sleep_fn(dur)` sleeps for `dur` and returns `true` to abort further retries immediately
+/// (for example when a stop signal such as SIGTERM/SIGINT is received).
+pub fn retry_sqlite_busy_bounded_with_sleep<T, F, S>(
+    max_retries: u32,
+    max_total_wait: Duration,
+    base_delay: Duration,
+    max_delay: Duration,
+    mut sleep_fn: S,
+    mut op: F,
+) -> Result<T>
+where
+    F: FnMut() -> Result<T>,
+    S: FnMut(Duration) -> bool,
+{
+    let deadline = Instant::now() + max_total_wait;
+    let mut attempt: u32 = 0;
+    loop {
+        match op() {
+            Ok(val) => return Ok(val),
+            Err(err) => {
+                if !is_sqlite_busy_or_locked(&err) || attempt >= max_retries {
+                    return Err(err);
+                }
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    return Err(err);
+                }
+                let sleep_dur =
+                    sqlite_busy_backoff_delay(attempt, base_delay, max_delay).min(remaining);
+                if sleep_fn(sleep_dur) {
+                    return Err(err);
+                }
+                attempt = attempt.saturating_add(1);
+            }
+        }
+    }
+}
+
+/// Retry `op` on transient `SQLITE_BUSY`/`SQLITE_LOCKED` with bounded jittered exponential
+/// backoff up to `max_retries` retries and `max_total_wait` wall time. Non-busy errors fail
+/// immediately without retrying.
+pub fn retry_sqlite_busy_bounded<T, F>(
+    max_retries: u32,
+    max_total_wait: Duration,
+    base_delay: Duration,
+    max_delay: Duration,
+    op: F,
+) -> Result<T>
+where
+    F: FnMut() -> Result<T>,
+{
+    retry_sqlite_busy_bounded_with_sleep(
+        max_retries,
+        max_total_wait,
+        base_delay,
+        max_delay,
+        |dur| {
+            if !dur.is_zero() {
+                std::thread::sleep(dur);
+            }
+            false
+        },
+        op,
+    )
+}
 
 // Forward-only schema rule: every schema or column change (including any ensure_column) MUST bump SCHEMA_VERSION.
 // Keep migrations strictly additive while pre-guard v23 binaries may still open the DB: pre-guard v23 runs
@@ -945,7 +1166,8 @@ fn apply_connection_pragmas(conn: &Connection) -> Result<()> {
     conn.execute_batch(
         "PRAGMA synchronous = NORMAL;
          PRAGMA foreign_keys = ON;
-         PRAGMA temp_store = MEMORY;",
+         PRAGMA temp_store = MEMORY;
+         PRAGMA journal_size_limit = 67108864;",
     )?;
     Ok(())
 }
@@ -1004,6 +1226,14 @@ pub fn open_db(path: &Path) -> Result<Connection> {
 }
 
 fn open_db_for_version(path: &Path, target_version: &str) -> Result<Connection> {
+    open_db_for_version_with_busy_timeout(path, target_version, DEFAULT_SQLITE_BUSY_TIMEOUT)
+}
+
+fn open_db_for_version_with_busy_timeout(
+    path: &Path,
+    target_version: &str,
+    open_busy_timeout: Duration,
+) -> Result<Connection> {
     // Review #178 `[I2]`: enforce test-only DB path confinement BEFORE creating any parent
     // directory or opening SQLite so low-level `open_db` callers cannot bypass isolation.
     crate::config::ensure_test_db_path_is_isolated(path)?;
@@ -1014,7 +1244,7 @@ fn open_db_for_version(path: &Path, target_version: &str) -> Result<Connection> 
     }
     let mut conn = Connection::open(path)
         .with_context(|| format!("failed opening sqlite DB {}", path.display()))?;
-    conn.busy_timeout(Duration::from_secs(15))?;
+    conn.busy_timeout(open_busy_timeout)?;
 
     let expected_ver = parse_target_schema_version(target_version);
     if let Some(db_ver) = read_schema_version(&conn)? {
@@ -1058,6 +1288,13 @@ fn open_db_for_version(path: &Path, target_version: &str) -> Result<Connection> 
 }
 
 pub fn open_workspace_db(ws: &Workspace) -> Result<Connection> {
+    open_workspace_db_with_busy_cap(ws, DEFAULT_SQLITE_BUSY_TIMEOUT)
+}
+
+/// Open the workspace database while clamping SQLite's `busy_timeout` during open/migration/peer-sync
+/// to `DEFAULT_SQLITE_BUSY_TIMEOUT.min(max_busy)` so callers with a tight deadline never stall 15s
+/// inside SQLite on a single open attempt. Restores [`DEFAULT_SQLITE_BUSY_TIMEOUT`] before returning.
+pub fn open_workspace_db_with_busy_cap(ws: &Workspace, max_busy: Duration) -> Result<Connection> {
     crate::config::ensure_test_workspace_paths_isolated(
         &ws.repo_root,
         &ws.state_dir,
@@ -1065,8 +1302,12 @@ pub fn open_workspace_db(ws: &Workspace) -> Result<Connection> {
         &ws.db_path,
     )?;
     ws.ensure_coordinator("open workspace database")?;
-    let conn = open_db(&ws.db_path)?;
+    let clamped = DEFAULT_SQLITE_BUSY_TIMEOUT.min(max_busy);
+    let conn = open_db_for_version_with_busy_timeout(&ws.db_path, SCHEMA_VERSION, clamped)?;
     sync_configured_peers(&conn, ws)?;
+    if clamped != DEFAULT_SQLITE_BUSY_TIMEOUT {
+        conn.busy_timeout(DEFAULT_SQLITE_BUSY_TIMEOUT)?;
+    }
     Ok(conn)
 }
 
@@ -1082,7 +1323,7 @@ pub fn open_existing_workspace_db(ws: &Workspace) -> Result<Connection> {
     ws.ensure_coordinator("open workspace database")?;
     ensure_not_worker_for_db_path(&ws.db_path)?;
     let conn = Connection::open_with_flags(&ws.db_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)?;
-    conn.busy_timeout(Duration::from_secs(15))?;
+    conn.busy_timeout(DEFAULT_SQLITE_BUSY_TIMEOUT)?;
     let expected_ver = parse_target_schema_version(SCHEMA_VERSION);
     if let Some(db_ver) = read_schema_version(&conn)? {
         if db_ver > expected_ver {
@@ -1094,7 +1335,116 @@ pub fn open_existing_workspace_db(ws: &Workspace) -> Result<Connection> {
     Ok(conn)
 }
 
+fn configured_peers_in_sync(conn: &Connection, ws: &Workspace) -> Result<bool> {
+    for (id, peer) in &ws.config.peers {
+        let role = if id == &ws.config.project.master {
+            "master"
+        } else {
+            "coordinator"
+        };
+        let target = ws.tmux_target_for(id);
+        let accounts = peer.effective_accounts();
+
+        let peer_row: Option<(String, String, Option<String>, Option<String>, Option<String>)> = conn
+            .query_row(
+                "SELECT vendor, role, tmux_target, session_id, active_account_id
+                 FROM peers WHERE id = ?1",
+                params![id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            )
+            .optional()?;
+        let Some((db_vendor, db_role, db_target, db_session_id, db_active_acc)) = peer_row else {
+            return Ok(false);
+        };
+        if db_vendor != peer.vendor
+            || db_role != role
+            || db_target.as_deref() != Some(target.as_str())
+        {
+            return Ok(false);
+        }
+        if db_session_id.is_none() && peer.session_id.is_some() {
+            return Ok(false);
+        }
+
+        let mut stmt = conn.prepare(
+            "SELECT account_id, plan_usd, is_active FROM accounts WHERE peer_id = ?1",
+        )?;
+        let db_accounts: Vec<(String, f64, i64)> = stmt
+            .query_map(params![id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+
+        if !peer.accounts.is_empty()
+            && !peer.accounts.iter().any(|a| a.id == "default")
+            && db_accounts.iter().any(|(aid, _, _)| aid == "default")
+        {
+            return Ok(false);
+        }
+
+        for acc in &accounts {
+            let expected_plan = acc.plan_usd.or(peer.plan_usd).unwrap_or(0.0);
+            let Some((_, db_plan, _)) = db_accounts.iter().find(|(aid, _, _)| aid == &acc.id)
+            else {
+                return Ok(false);
+            };
+            if *db_plan != expected_plan {
+                return Ok(false);
+            }
+        }
+
+        let mut active_id: Option<&str> = None;
+        for (aid, _, is_active) in &db_accounts {
+            if *is_active == 1 {
+                if active_id.is_some() {
+                    return Ok(false);
+                }
+                active_id = Some(aid.as_str());
+            } else if *is_active != 0 {
+                return Ok(false);
+            }
+        }
+        let Some(chosen) = active_id else {
+            return Ok(false);
+        };
+        if !accounts.iter().any(|cfg| cfg.id == chosen) {
+            return Ok(false);
+        }
+        if db_active_acc.as_deref() != Some(chosen) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 pub fn sync_configured_peers(conn: &Connection, ws: &Workspace) -> Result<()> {
+    // Fast read-only path: when peers and accounts already match peerswarm.toml, skip all writes
+    // so read-heavy callers (dashboard snapshots, resource status/exec, mail wait) take zero
+    // write locks on open.
+    if configured_peers_in_sync(conn, ws)? {
+        return Ok(());
+    }
+    let tx = if conn.is_autocommit() {
+        Some(rusqlite::Transaction::new_unchecked(
+            conn,
+            TransactionBehavior::Immediate,
+        )?)
+    } else {
+        None
+    };
+    let db_conn: &Connection = match tx.as_ref() {
+        Some(t) => t,
+        None => conn,
+    };
+    if configured_peers_in_sync(db_conn, ws)? {
+        return Ok(());
+    }
+    sync_configured_peers_writes(db_conn, ws)?;
+    if let Some(t) = tx {
+        t.commit()?;
+    }
+    Ok(())
+}
+
+fn sync_configured_peers_writes(conn: &Connection, ws: &Workspace) -> Result<()> {
     for (id, peer) in &ws.config.peers {
         let role = if id == &ws.config.project.master {
             "master"
@@ -2187,5 +2537,190 @@ mod token_rollup_migration_tests {
         drop(conn);
         let err = open_db(&path).unwrap_err().to_string();
         assert!(err.contains("missing expected trigger 'trg_token_rollup_update'"), "{err}");
+    }
+}
+
+#[cfg(test)]
+mod sqlite_busy_retry_tests {
+    use super::*;
+
+    #[test]
+    fn sqlite_busy_or_locked_detection_and_backoff_bounds() {
+        let busy = rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_BUSY),
+            Some("database is locked".into()),
+        );
+        let busy_snapshot = rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_BUSY_SNAPSHOT),
+            None,
+        );
+        let locked = rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_LOCKED),
+            Some("database table is locked".into()),
+        );
+        let constraint = rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_CONSTRAINT),
+            None,
+        );
+        let full = rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_FULL),
+            None,
+        );
+
+        assert!(is_rusqlite_busy_or_locked(&busy));
+        assert!(is_rusqlite_busy_or_locked(&busy_snapshot));
+        assert!(is_rusqlite_busy_or_locked(&locked));
+        assert!(!is_rusqlite_busy_or_locked(&constraint));
+        assert!(!is_rusqlite_busy_or_locked(&full));
+
+        let wrapped_busy: anyhow::Error = Err::<(), _>(busy)
+            .context("outer layer")
+            .context("top layer")
+            .unwrap_err();
+        let wrapped_locked: anyhow::Error = Err::<(), _>(locked)
+            .context("outer layer")
+            .unwrap_err();
+        let wrapped_constraint: anyhow::Error = Err::<(), _>(constraint)
+            .context("outer layer")
+            .unwrap_err();
+        let plain_str = anyhow::anyhow!("database is locked");
+
+        assert!(is_sqlite_busy_or_locked(&wrapped_busy));
+        assert!(is_sqlite_busy_or_locked(&wrapped_locked));
+        assert!(!is_sqlite_busy_or_locked(&wrapped_constraint));
+        assert!(!is_sqlite_busy_or_locked(&plain_str));
+
+        for attempt in 0..=20 {
+            let d = sqlite_busy_backoff_delay(
+                attempt,
+                SQLITE_BUSY_RETRY_BASE,
+                SQLITE_BUSY_RETRY_MAX,
+            );
+            assert!(
+                d >= SQLITE_BUSY_RETRY_BASE && d <= SQLITE_BUSY_RETRY_MAX,
+                "attempt {attempt}: delay {d:?} outside [{:?}, {:?}]",
+                SQLITE_BUSY_RETRY_BASE,
+                SQLITE_BUSY_RETRY_MAX
+            );
+        }
+    }
+
+    #[test]
+    fn open_workspace_db_is_write_free_when_peers_already_in_sync() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        std::fs::create_dir_all(repo.join("peerswarm.state/work")).unwrap();
+        std::fs::write(
+            repo.join("peerswarm.toml"),
+            r#"
+[project]
+name = "sync-ro-test"
+master = "agy"
+
+[peers.agy]
+cli = "agy"
+vendor = "google"
+model = "gemini-4-neon-xhigh"
+accounts = [{ id = "acc1", plan_usd = 250.0 }, { id = "acc2", plan_usd = 250.0 }]
+"#,
+        )
+        .unwrap();
+        let ws = Workspace::load_from_root(repo).unwrap();
+
+        // First open initializes schema and syncs configured peers.
+        let first = open_workspace_db(&ws).unwrap();
+        let dv_before: i64 = first
+            .query_row("PRAGMA data_version", [], |r| r.get(0))
+            .unwrap();
+
+        // Hold an active BEGIN IMMEDIATE write lock on a separate connection.
+        // A repeat open_workspace_db must do ZERO writes and return immediately without blocking.
+        let mut lock_holder = Connection::open(&ws.db_path).unwrap();
+        let tx = lock_holder
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .unwrap();
+
+        let started = Instant::now();
+        let second = open_workspace_db(&ws).unwrap();
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "repeat open_workspace_db blocked behind active writer: {:?}",
+            started.elapsed()
+        );
+        drop(second);
+        drop(tx);
+        drop(lock_holder);
+
+        let dv_after: i64 = first
+            .query_row("PRAGMA data_version", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(
+            dv_after, dv_before,
+            "repeat open_workspace_db must not commit any write transaction when peers match config"
+        );
+    }
+
+    #[test]
+    fn retry_sqlite_busy_bounded_with_sleep_respects_stop_flag() {
+        let stop = std::sync::Arc::new(AtomicI32::new(0));
+        let stop_setter = stop.clone();
+        let setter = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(80));
+            stop_setter.store(libc::SIGTERM, Ordering::SeqCst);
+        });
+        let started = Instant::now();
+        let mut attempts = 0u32;
+        let err = retry_sqlite_busy_bounded_with_sleep(
+            10,
+            Duration::from_secs(10),
+            Duration::from_secs(2),
+            Duration::from_secs(2),
+            |dur| sleep_interruptible_flag(dur, &stop),
+            || -> Result<()> {
+                attempts += 1;
+                Err(rusqlite::Error::SqliteFailure(
+                    rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_BUSY),
+                    Some("database is locked".into()),
+                )
+                .into())
+            },
+        )
+        .unwrap_err();
+        setter.join().unwrap();
+        assert!(is_sqlite_busy_or_locked(&err));
+        assert_eq!(attempts, 1, "stop flag must abort before sleeping full backoff");
+        assert!(
+            started.elapsed() < Duration::from_millis(600),
+            "interruptible retry sleep took too long: {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    fn busy_timeout_guards_clamp_and_restore() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("guard.db");
+        let mut conn = open_db(&path).unwrap();
+        assert_eq!(current_busy_timeout(&conn), DEFAULT_SQLITE_BUSY_TIMEOUT);
+
+        {
+            let mut g = BusyTimeoutGuard::clamp(&mut conn, Duration::from_millis(350));
+            assert_eq!(current_busy_timeout(g.conn()), Duration::from_millis(350));
+        }
+        assert_eq!(current_busy_timeout(&conn), DEFAULT_SQLITE_BUSY_TIMEOUT);
+
+        // Must never raise an already-shorter busy_timeout.
+        conn.busy_timeout(Duration::from_millis(25)).unwrap();
+        {
+            let _g = BusyTimeoutRefGuard::clamp(&conn, Duration::from_secs(5));
+            assert_eq!(current_busy_timeout(&conn), Duration::from_millis(25));
+        }
+        assert_eq!(current_busy_timeout(&conn), Duration::from_millis(25));
+
+        {
+            let _g = BusyTimeoutRefGuard::clamp(&conn, Duration::from_millis(10));
+            assert_eq!(current_busy_timeout(&conn), Duration::from_millis(10));
+        }
+        assert_eq!(current_busy_timeout(&conn), Duration::from_millis(25));
     }
 }

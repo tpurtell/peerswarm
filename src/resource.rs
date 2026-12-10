@@ -51,6 +51,41 @@ const PRESSURE_PROBE_MAX_TIMEOUT: Duration = Duration::from_secs(6);
 const PRESSURE_PROBE_MAX_BYTES: usize = 16 * 1024;
 /// Number of retries after an initial unreadable PSI probe before granting with a warning (I3).
 const MAX_UNREADABLE_PSI_RETRIES: u32 = 2;
+/// Bounded retry limits for transient SQLITE_BUSY/SQLITE_LOCKED during ticket release/reap.
+const RELEASE_BUSY_MAX_RETRIES: u32 = 8;
+const RELEASE_BUSY_MAX_WAIT: Duration = Duration::from_secs(10);
+const REAP_BUSY_MAX_RETRIES: u32 = 5;
+const REAP_BUSY_MAX_WAIT: Duration = Duration::from_secs(5);
+/// Short cleanup retry budget when a wait-loop deadline expires while DB is still locked.
+const TIMEOUT_CLEANUP_MAX_RETRIES: u32 = 2;
+const TIMEOUT_CLEANUP_MAX_WAIT: Duration = Duration::from_millis(500);
+/// Short busy_timeout floor for single-shot `--wait 0` attempts so a brief unrelated writer
+/// does not cause spurious SQLITE_BUSY while a persistent lock still fails promptly.
+const SINGLE_SHOT_BUSY_CAP: Duration = Duration::from_millis(100);
+/// Minimum interval between repeated stderr logs for transient SQLite busy retries.
+const BUSY_LOG_INTERVAL: Duration = Duration::from_secs(15);
+
+fn sleep_interruptible(dur: Duration) {
+    let _ = crate::db::sleep_interruptible_flag(dur, &RECEIVED_SIGNAL);
+}
+
+/// Build an interruptible retry sleeper for bounded DB retries in `resource.rs`:
+/// - When no signal has been received yet, a fresh SIGTERM/SIGINT/SIGHUP aborts retries promptly.
+/// - When a signal was already received before cleanup began, bounded teardown retries still run
+///   within their short budget instead of immediately aborting and leaking the ticket.
+fn make_resource_retry_sleep() -> impl FnMut(Duration) -> bool {
+    let stop_on_signal = RECEIVED_SIGNAL.load(Ordering::SeqCst) == 0;
+    move |dur: Duration| {
+        if stop_on_signal {
+            crate::db::sleep_interruptible_flag(dur, &RECEIVED_SIGNAL)
+        } else {
+            if !dur.is_zero() {
+                thread::sleep(dur);
+            }
+            false
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct PsiSample {
@@ -603,6 +638,7 @@ pub struct ExecOptions<'a> {
     pub locks: Vec<String>,
     pub exclusive: bool,
     pub wait_secs: u64,
+    pub wait_deadline: Option<Instant>,
     pub max_run_secs: Option<u64>,
     pub no_backfill: bool,
     pub stop_grace_secs: u64,
@@ -627,6 +663,7 @@ pub struct HoldOptions<'a> {
     pub probe_ssh: bool,
     pub exclusive: bool,
     pub wait_secs: u64,
+    pub wait_deadline: Option<Instant>,
     pub max_run_secs: Option<u64>,
     pub stop_grace_secs: u64,
     pub is_gate: bool,
@@ -638,12 +675,84 @@ pub struct HoldOptions<'a> {
     pub sha: Option<&'a str>,
 }
 
-/// Remove tickets and allocations belonging to dead or PID-recycled processes.
-pub fn reap_dead_tickets(conn: &mut Connection) -> Result<usize> {
+fn ticket_needs_reap(
+    pid: i64,
+    ticks: i64,
+    state: &str,
+    fenced_job_id: Option<i64>,
+    release_by_epoch: Option<f64>,
+) -> bool {
+    if is_process_alive(pid, ticks) {
+        return false;
+    }
+    if state == "held" && fenced_job_id.is_some() {
+        return release_by_epoch.is_some();
+    }
+    true
+}
+
+fn has_reapable_dead_ticket_rows(conn: &Connection) -> Result<bool> {
+    let mut stmt = conn.prepare(
+        "SELECT pid, pid_start_ticks, state, fenced_job_id, release_by_epoch
+         FROM resource_tickets WHERE state IN ('queued', 'held')",
+    )?;
+    let rows = stmt.query_map([], |r| {
+        Ok((
+            r.get::<_, i64>(0)?,
+            r.get::<_, i64>(1)?,
+            r.get::<_, String>(2)?,
+            r.get::<_, Option<i64>>(3)?,
+            r.get::<_, Option<f64>>(4)?,
+        ))
+    })?;
+    for row in rows {
+        let (pid, ticks, state, fenced_job_id, release_by_epoch) = row?;
+        if ticket_needs_reap(pid, ticks, &state, fenced_job_id, release_by_epoch) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn has_reapable_dead_in_slices(held: &[ResourceTicket], queued: &[ResourceTicket]) -> bool {
+    held.iter().chain(queued.iter()).any(|t| {
+        ticket_needs_reap(
+            t.pid,
+            t.pid_start_ticks,
+            &t.state,
+            t.fenced_job_id,
+            t.release_by_epoch,
+        )
+    })
+}
+
+fn reap_dead_tickets_once(conn: &mut Connection) -> Result<usize> {
+    // Fast read-only path: when every active ticket belongs to a live process (the 99.9% steady
+    // state), avoid taking a BEGIN IMMEDIATE write lock on dashboard snapshots and collector ticks.
+    if !has_reapable_dead_ticket_rows(conn)? {
+        return Ok(0);
+    }
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let count = reap_dead_in_tx(&tx)?;
     tx.commit()?;
     Ok(count)
+}
+
+/// Remove tickets and allocations belonging to dead or PID-recycled processes.
+pub fn reap_dead_tickets(conn: &mut Connection) -> Result<usize> {
+    let deadline = Instant::now() + REAP_BUSY_MAX_WAIT;
+    crate::db::retry_sqlite_busy_bounded_with_sleep(
+        REAP_BUSY_MAX_RETRIES,
+        REAP_BUSY_MAX_WAIT,
+        crate::db::SQLITE_BUSY_RETRY_BASE,
+        crate::db::SQLITE_BUSY_RETRY_MAX,
+        make_resource_retry_sleep(),
+        || {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            let mut guard = crate::db::BusyTimeoutGuard::clamp(conn, remaining);
+            reap_dead_tickets_once(guard.conn())
+        },
+    )
 }
 
 fn reap_dead_in_tx(tx: &rusqlite::Transaction<'_>) -> Result<usize> {
@@ -1287,6 +1396,40 @@ pub fn acquire_ticket_with_meta(
     command_label: &str,
     meta: &TicketMeta<'_>,
 ) -> Result<std::result::Result<GrantInfo, i32>> {
+    let deadline = Instant::now() + Duration::from_secs(wait_secs);
+    acquire_ticket_with_meta_deadline(
+        ws,
+        conn,
+        locks,
+        exclusive,
+        is_gate,
+        wait_secs,
+        deadline,
+        max_run_secs,
+        no_backfill,
+        stop_grace_secs,
+        owner,
+        command_label,
+        meta,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn acquire_ticket_with_meta_deadline(
+    ws: &Workspace,
+    conn: &mut Connection,
+    locks: &[String],
+    exclusive: bool,
+    is_gate: bool,
+    wait_secs: u64,
+    deadline: Instant,
+    max_run_secs: Option<u64>,
+    no_backfill: bool,
+    stop_grace_secs: u64,
+    owner: &str,
+    command_label: &str,
+    meta: &TicketMeta<'_>,
+) -> Result<std::result::Result<GrantInfo, i32>> {
     let canonical = ws.canonicalize_resources(locks)?;
     // Item #85 / Review #216 (I1): refuse multi-lock requests combining a pressure-checked
     // resource with any other lock BEFORE inserting any ticket row into SQLite.
@@ -1303,67 +1446,152 @@ pub fn acquire_ticket_with_meta(
     let rec_sha = clean_opt_meta(meta.sha)
         .or_else(|| clean_opt_meta(std::env::var("PEERSWARM_SHA").ok().as_deref()));
 
-    // Enqueue atomically after checking nesting
+    let single_shot = wait_secs == 0;
+    let enforce_deadline = if single_shot { None } else { Some(deadline) };
+
+    // Enqueue atomically after checking nesting, retrying transient SQLITE_BUSY/SQLITE_LOCKED
+    // with bounded jittered exponential backoff within `--wait`.
     let (seq, enclosing_gate_seq) = {
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        reap_dead_in_tx(&tx)?;
-        let gate_seq = match check_nesting_in_tx(&tx, &canonical, exclusive)? {
-            NestCheck::Clean => None,
-            NestCheck::Enclosed(g) => Some(g),
-            NestCheck::Refused(msg) => {
-                eprintln!("peerswarm resource: {msg}");
-                return Ok(Err(EXIT_NESTED_REFUSED));
+        let mut enqueue_attempt: u32 = 0;
+        let mut last_enqueue_busy_log: Option<Instant> = None;
+        loop {
+            let sig = RECEIVED_SIGNAL.load(Ordering::SeqCst);
+            if sig != 0 {
+                return Ok(Err(128 + sig));
             }
-        };
-        // Validate PEERSWARM_JOB_ID against existing active rows in `jobs` so fabricated/stale
-        // env values cannot spoof job attribution (Review #56 N2).
-        let rec_job_id: Option<i64> = match raw_job_id {
-            Some(jid) => {
-                let valid_job: bool = tx
-                    .query_row(
-                        "SELECT 1 FROM jobs
-                         WHERE id = ?1
-                           AND status IN ('running', 'queued', 'staging', 'dispatching')",
-                        params![jid],
-                        |_| Ok(true),
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if !single_shot && remaining.is_zero() {
+                eprintln!(
+                    "peerswarm resource: timed out after {}s enqueuing resource ticket for {:?} while database remained locked",
+                    wait_secs, canonical
+                );
+                return Ok(Err(EXIT_WAIT_TIMEOUT));
+            }
+            let busy_cap = if single_shot {
+                SINGLE_SHOT_BUSY_CAP
+            } else {
+                remaining
+            };
+            let res: Result<std::result::Result<(i64, Option<i64>), i32>> = {
+                let mut busy_guard = crate::db::BusyTimeoutGuard::clamp(conn, busy_cap);
+                (|| {
+                    let tx = busy_guard
+                        .conn()
+                        .transaction_with_behavior(TransactionBehavior::Immediate)?;
+                    if enforce_deadline.is_some_and(|dl| Instant::now() >= dl) {
+                        eprintln!(
+                            "peerswarm resource: timed out after {}s enqueuing resource ticket for {:?}",
+                            wait_secs, canonical
+                        );
+                        return Ok(Err(EXIT_WAIT_TIMEOUT));
+                    }
+                    reap_dead_in_tx(&tx)?;
+                    let gate_seq = match check_nesting_in_tx(&tx, &canonical, exclusive)? {
+                        NestCheck::Clean => None,
+                        NestCheck::Enclosed(g) => Some(g),
+                        NestCheck::Refused(msg) => {
+                            eprintln!("peerswarm resource: {msg}");
+                            return Ok(Err(EXIT_NESTED_REFUSED));
+                        }
+                    };
+                    // Validate PEERSWARM_JOB_ID against existing active rows in `jobs` so fabricated/stale
+                    // env values cannot spoof job attribution (Review #56 N2).
+                    let rec_job_id: Option<i64> = match raw_job_id {
+                        Some(jid) => {
+                            let valid_job: bool = tx
+                                .query_row(
+                                    "SELECT 1 FROM jobs
+                                     WHERE id = ?1
+                                       AND status IN ('running', 'queued', 'staging', 'dispatching')",
+                                    params![jid],
+                                    |_| Ok(true),
+                                )
+                                .optional()?
+                                .unwrap_or(false);
+                            if valid_job { Some(jid) } else { None }
+                        }
+                        None => None,
+                    };
+                    let res_json = serde_json::to_string(&canonical)?;
+                    tx.execute(
+                        "INSERT INTO resource_tickets (
+                            resources_json, exclusive, is_gate, state, pid, pid_start_ticks,
+                            owner, command, max_run_secs, stop_grace_secs, enclosing_gate_seq,
+                            job_id, task, branch, sha, created_at
+                        ) VALUES (?1, ?2, ?3, 'queued', ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
+                        params![
+                            res_json,
+                            if exclusive { 1 } else { 0 },
+                            if is_gate { 1 } else { 0 },
+                            pid,
+                            ticks,
+                            owner,
+                            command_label,
+                            max_run_secs.map(|v| v as i64),
+                            stop_grace_secs as i64,
+                            gate_seq,
+                            rec_job_id,
+                            rec_task,
+                            rec_branch,
+                            rec_sha,
+                            now_iso()
+                        ],
+                    )?;
+                    let seq = tx.last_insert_rowid();
+                    if enforce_deadline.is_some_and(|dl| Instant::now() >= dl) {
+                        eprintln!(
+                            "peerswarm resource: timed out after {}s enqueuing resource ticket for {:?}",
+                            wait_secs, canonical
+                        );
+                        return Ok(Err(EXIT_WAIT_TIMEOUT));
+                    }
+                    tx.commit()?;
+                    Ok(Ok((seq, gate_seq)))
+                })()
+            };
+            match res {
+                Ok(Ok(pair)) => break pair,
+                Ok(Err(code)) => return Ok(Err(code)),
+                Err(err) if crate::db::is_sqlite_busy_or_locked(&err) => {
+                    let sig = RECEIVED_SIGNAL.load(Ordering::SeqCst);
+                    if sig != 0 {
+                        return Ok(Err(128 + sig));
+                    }
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    if remaining.is_zero() {
+                        eprintln!(
+                            "peerswarm resource: timed out after {}s enqueuing resource ticket for {:?} while database remained locked ({err:#})",
+                            wait_secs, canonical
+                        );
+                        return Ok(Err(EXIT_WAIT_TIMEOUT));
+                    }
+                    let should_log = last_enqueue_busy_log
+                        .map(|t| t.elapsed() >= BUSY_LOG_INTERVAL)
+                        .unwrap_or(true);
+                    if should_log {
+                        last_enqueue_busy_log = Some(Instant::now());
+                        eprintln!(
+                            "peerswarm resource: transient SQLite lock while enqueuing {:?} (attempt {}); retrying within --wait ({err:#})",
+                            canonical,
+                            enqueue_attempt + 1
+                        );
+                    }
+                    let sleep_dur = crate::db::sqlite_busy_backoff_delay(
+                        enqueue_attempt,
+                        crate::db::SQLITE_BUSY_RETRY_BASE,
+                        crate::db::SQLITE_BUSY_RETRY_MAX,
                     )
-                    .optional()?
-                    .unwrap_or(false);
-                if valid_job { Some(jid) } else { None }
+                    .min(remaining);
+                    enqueue_attempt = enqueue_attempt.saturating_add(1);
+                    if !sleep_dur.is_zero() {
+                        sleep_interruptible(sleep_dur);
+                    }
+                }
+                Err(err) => return Err(err),
             }
-            None => None,
-        };
-        let res_json = serde_json::to_string(&canonical)?;
-        tx.execute(
-            "INSERT INTO resource_tickets (
-                resources_json, exclusive, is_gate, state, pid, pid_start_ticks,
-                owner, command, max_run_secs, stop_grace_secs, enclosing_gate_seq,
-                job_id, task, branch, sha, created_at
-            ) VALUES (?1, ?2, ?3, 'queued', ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
-            params![
-                res_json,
-                if exclusive { 1 } else { 0 },
-                if is_gate { 1 } else { 0 },
-                pid,
-                ticks,
-                owner,
-                command_label,
-                max_run_secs.map(|v| v as i64),
-                stop_grace_secs as i64,
-                gate_seq,
-                rec_job_id,
-                rec_task,
-                rec_branch,
-                rec_sha,
-                now_iso()
-            ],
-        )?;
-        let seq = tx.last_insert_rowid();
-        tx.commit()?;
-        (seq, gate_seq)
+        }
     };
 
-    let deadline = Instant::now() + Duration::from_secs(wait_secs);
     let gate_ancestors: HashSet<i64> = std::env::var("PEERSWARM_GATE_TICKETS")
         .or_else(|_| std::env::var("CUTEAFD_HW_GATE_TICKETS"))
         .unwrap_or_default()
@@ -1384,31 +1612,88 @@ pub fn acquire_ticket_with_meta(
     let mut last_pressure_probe: Option<Instant> = None;
     let mut last_pressure_log: Option<Instant> = None;
     let mut unreadable_attempts: u32 = 0;
+    let mut poll_busy_attempt: u32 = 0;
+    let mut grant_busy_attempt: u32 = 0;
+    let mut last_busy_log: Option<Instant> = None;
 
     loop {
         let sig = RECEIVED_SIGNAL.load(Ordering::SeqCst);
         if sig != 0 {
-            let _ = release_ticket(conn, seq);
+            let _ = release_ticket_with_budget(
+                conn,
+                seq,
+                TIMEOUT_CLEANUP_MAX_RETRIES,
+                TIMEOUT_CLEANUP_MAX_WAIT,
+            );
             return Ok(Err(128 + sig));
         }
 
         let mut pressure_delayed = false;
         let mut probed_this_iter = false;
         if needs_pressure_check {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if !single_shot && remaining.is_zero() {
+                let _ = release_ticket_with_budget(
+                    conn,
+                    seq,
+                    TIMEOUT_CLEANUP_MAX_RETRIES,
+                    TIMEOUT_CLEANUP_MAX_WAIT,
+                );
+                eprintln!(
+                    "peerswarm resource: timed out after {}s waiting for {:?}",
+                    wait_secs, canonical
+                );
+                return Ok(Err(EXIT_WAIT_TIMEOUT));
+            }
+            let busy_cap = if single_shot {
+                SINGLE_SHOT_BUSY_CAP
+            } else {
+                remaining
+            };
             // Only probe host PSI when slots are physically free & FIFO/backfill allows this
             // ticket to grant right now (zero SSH traffic while queued behind held slots!).
-            let ready_for_grant = can_ticket_grant_now(
-                ws,
-                conn,
-                seq,
-                &canonical,
-                exclusive,
-                is_gate,
-                max_run_secs,
-                no_backfill,
-                stop_grace_secs,
-                &gate_ancestors,
-            )?;
+            let ready_res = {
+                let mut busy_guard = crate::db::BusyTimeoutGuard::clamp(conn, busy_cap);
+                can_ticket_grant_now(
+                    ws,
+                    busy_guard.conn(),
+                    seq,
+                    &canonical,
+                    exclusive,
+                    is_gate,
+                    max_run_secs,
+                    no_backfill,
+                    stop_grace_secs,
+                    &gate_ancestors,
+                )
+            };
+            let ready_for_grant = match ready_res {
+                Ok(ready) => {
+                    poll_busy_attempt = 0;
+                    ready
+                }
+                Err(err) if crate::db::is_sqlite_busy_or_locked(&err) => {
+                    match handle_wait_loop_sqlite_busy(
+                        conn,
+                        seq,
+                        &canonical,
+                        wait_secs,
+                        deadline,
+                        "polling",
+                        err,
+                        &mut poll_busy_attempt,
+                        &mut last_busy_log,
+                    ) {
+                        BusyWaitAction::Retry => continue,
+                        BusyWaitAction::Interrupted(code) => return Ok(Err(code)),
+                        BusyWaitAction::TimedOut => return Ok(Err(EXIT_WAIT_TIMEOUT)),
+                    }
+                }
+                Err(err) => {
+                    let _ = release_ticket(conn, seq);
+                    return Err(err);
+                }
+            };
             if ready_for_grant {
                 let probe_due = last_pressure_probe
                     .map(|t| t.elapsed() >= PRESSURE_PROBE_INTERVAL)
@@ -1421,7 +1706,12 @@ pub fn acquire_ticket_with_meta(
                             unreadable_attempts = 0;
                         }
                         PressureVerdict::Interrupted(sig) => {
-                            let _ = release_ticket(conn, seq);
+                            let _ = release_ticket_with_budget(
+                                conn,
+                                seq,
+                                TIMEOUT_CLEANUP_MAX_RETRIES,
+                                TIMEOUT_CLEANUP_MAX_WAIT,
+                            );
                             return Ok(Err(128 + sig));
                         }
                         PressureVerdict::Delayed {
@@ -1481,7 +1771,12 @@ pub fn acquire_ticket_with_meta(
         // Review #216 (I2): ALWAYS re-check interrupt signal AFTER any probe and BEFORE granting!
         let sig_after_probe = RECEIVED_SIGNAL.load(Ordering::SeqCst);
         if sig_after_probe != 0 {
-            let _ = release_ticket(conn, seq);
+            let _ = release_ticket_with_budget(
+                conn,
+                seq,
+                TIMEOUT_CLEANUP_MAX_RETRIES,
+                TIMEOUT_CLEANUP_MAX_WAIT,
+            );
             return Ok(Err(128 + sig_after_probe));
         }
 
@@ -1489,7 +1784,12 @@ pub fn acquire_ticket_with_meta(
         // a slow probe can never grant a lease after `--wait` has already expired (while preserving
         // single-shot `--wait 0` semantics for non-probed locks).
         if probed_this_iter && Instant::now() >= deadline {
-            let _ = release_ticket(conn, seq);
+            let _ = release_ticket_with_budget(
+                conn,
+                seq,
+                TIMEOUT_CLEANUP_MAX_RETRIES,
+                TIMEOUT_CLEANUP_MAX_WAIT,
+            );
             eprintln!(
                 "peerswarm resource: timed out after {}s waiting for {:?}",
                 wait_secs, canonical
@@ -1498,26 +1798,81 @@ pub fn acquire_ticket_with_meta(
         }
 
         if !pressure_delayed {
-            let attempt = try_grant_ticket(
-                ws,
-                conn,
-                seq,
-                &canonical,
-                exclusive,
-                is_gate,
-                max_run_secs,
-                no_backfill,
-                stop_grace_secs,
-                &gate_ancestors,
-                enclosing_gate_seq,
-            )?;
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if !single_shot && remaining.is_zero() {
+                let _ = release_ticket_with_budget(
+                    conn,
+                    seq,
+                    TIMEOUT_CLEANUP_MAX_RETRIES,
+                    TIMEOUT_CLEANUP_MAX_WAIT,
+                );
+                eprintln!(
+                    "peerswarm resource: timed out after {}s waiting for {:?}",
+                    wait_secs, canonical
+                );
+                return Ok(Err(EXIT_WAIT_TIMEOUT));
+            }
+            let busy_cap = if single_shot {
+                SINGLE_SHOT_BUSY_CAP
+            } else {
+                remaining
+            };
+            let grant_res = {
+                let mut busy_guard = crate::db::BusyTimeoutGuard::clamp(conn, busy_cap);
+                try_grant_ticket(
+                    ws,
+                    busy_guard.conn(),
+                    seq,
+                    &canonical,
+                    exclusive,
+                    is_gate,
+                    max_run_secs,
+                    no_backfill,
+                    stop_grace_secs,
+                    &gate_ancestors,
+                    enclosing_gate_seq,
+                    enforce_deadline,
+                )
+            };
+            let attempt = match grant_res {
+                Ok(grant) => {
+                    grant_busy_attempt = 0;
+                    grant
+                }
+                Err(err) if crate::db::is_sqlite_busy_or_locked(&err) => {
+                    match handle_wait_loop_sqlite_busy(
+                        conn,
+                        seq,
+                        &canonical,
+                        wait_secs,
+                        deadline,
+                        "waiting",
+                        err,
+                        &mut grant_busy_attempt,
+                        &mut last_busy_log,
+                    ) {
+                        BusyWaitAction::Retry => continue,
+                        BusyWaitAction::Interrupted(code) => return Ok(Err(code)),
+                        BusyWaitAction::TimedOut => return Ok(Err(EXIT_WAIT_TIMEOUT)),
+                    }
+                }
+                Err(err) => {
+                    let _ = release_ticket(conn, seq);
+                    return Err(err);
+                }
+            };
             if let Some(grant) = attempt {
                 return Ok(Ok(grant));
             }
         }
 
         if Instant::now() >= deadline {
-            let _ = release_ticket(conn, seq);
+            let _ = release_ticket_with_budget(
+                conn,
+                seq,
+                TIMEOUT_CLEANUP_MAX_RETRIES,
+                TIMEOUT_CLEANUP_MAX_WAIT,
+            );
             eprintln!(
                 "peerswarm resource: timed out after {}s waiting for {:?}",
                 wait_secs, canonical
@@ -1528,13 +1883,177 @@ pub fn acquire_ticket_with_meta(
             .saturating_duration_since(Instant::now())
             .min(Duration::from_millis(250));
         if !sleep_dur.is_zero() {
-            thread::sleep(sleep_dur);
+            sleep_interruptible(sleep_dur);
         }
     }
 }
 
-/// Fast read-only eligibility check (mirrors `try_grant_ticket` without mutating SQLite) so
-/// pressure-checked tickets only probe local/remote PSI when a slot is actually ready to grant.
+enum BusyWaitAction {
+    Retry,
+    Interrupted(i32),
+    TimedOut,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_wait_loop_sqlite_busy(
+    conn: &mut Connection,
+    seq: i64,
+    canonical: &[String],
+    wait_secs: u64,
+    deadline: Instant,
+    phase: &str,
+    err: anyhow::Error,
+    busy_attempt: &mut u32,
+    last_busy_log: &mut Option<Instant>,
+) -> BusyWaitAction {
+    let sig = RECEIVED_SIGNAL.load(Ordering::SeqCst);
+    if sig != 0 {
+        let _ = release_ticket_with_budget(
+            conn,
+            seq,
+            TIMEOUT_CLEANUP_MAX_RETRIES,
+            TIMEOUT_CLEANUP_MAX_WAIT,
+        );
+        return BusyWaitAction::Interrupted(128 + sig);
+    }
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
+        let _ = release_ticket_with_budget(
+            conn,
+            seq,
+            TIMEOUT_CLEANUP_MAX_RETRIES,
+            TIMEOUT_CLEANUP_MAX_WAIT,
+        );
+        eprintln!(
+            "peerswarm resource: timed out after {}s waiting for {:?} (ticket #{seq}) while database remained locked ({err:#})",
+            wait_secs, canonical
+        );
+        return BusyWaitAction::TimedOut;
+    }
+    let should_log = last_busy_log
+        .map(|t| t.elapsed() >= BUSY_LOG_INTERVAL)
+        .unwrap_or(true);
+    if should_log {
+        *last_busy_log = Some(Instant::now());
+        eprintln!(
+            "peerswarm resource: transient SQLite lock while {phase} for {:?} (ticket #{seq}, retry {}); preserving FIFO position and retrying ({err:#})",
+            canonical,
+            *busy_attempt + 1
+        );
+    }
+    let sleep_dur = crate::db::sqlite_busy_backoff_delay(
+        *busy_attempt,
+        crate::db::SQLITE_BUSY_RETRY_BASE,
+        crate::db::SQLITE_BUSY_RETRY_MAX,
+    )
+    .min(remaining);
+    *busy_attempt = busy_attempt.saturating_add(1);
+    if !sleep_dur.is_zero() {
+        sleep_interruptible(sleep_dur);
+    }
+    BusyWaitAction::Retry
+}
+
+fn ticket_is_canceled_local_hardware(
+    conn: &Connection,
+    seq: i64,
+    canonical: &[String],
+) -> Result<bool> {
+    if !canonical
+        .iter()
+        .any(|r| matches!(r.as_str(), "gpu0" | "gpu1" | "sparks"))
+    {
+        return Ok(false);
+    }
+    let canceled = conn.query_row(
+        "SELECT EXISTS(
+            SELECT 1 FROM resource_tickets t JOIN jobs j ON j.id = t.job_id
+            WHERE t.seq = ?1 AND j.cancel_requested = 1
+              AND (j.exec_mode = 'local' OR (j.exec_mode = '' AND j.host = 'local'))
+        )",
+        [seq],
+        |r| r.get::<_, bool>(0),
+    )?;
+    Ok(canceled)
+}
+
+/// Evaluate whether `seq` can be granted right now given a consistent snapshot of `held`,
+/// `queued`, and `allocs`. Returns `Some((chosen_slots, backfilled_ahead_of, release_by))` if
+/// grantable, or `None` if blocked by active allocations or older FIFO waiters.
+#[allow(clippy::too_many_arguments)]
+fn evaluate_grant_eligibility(
+    ws: &Workspace,
+    seq: i64,
+    canonical: &[String],
+    exclusive: bool,
+    is_gate: bool,
+    max_run_secs: Option<u64>,
+    no_backfill: bool,
+    stop_grace_secs: u64,
+    gate_ancestors: &HashSet<i64>,
+    held: &[ResourceTicket],
+    queued: &[ResourceTicket],
+    allocs: &HashMap<i64, HashMap<String, Vec<i64>>>,
+) -> Option<(BTreeMap<String, Vec<i64>>, Option<i64>, Option<f64>)> {
+    let mut chosen_slots: BTreeMap<String, Vec<i64>> = BTreeMap::new();
+    for res in canonical {
+        let cap = ws.resource_capacity(res) as i64;
+        let used: HashSet<i64> = allocs
+            .values()
+            .filter_map(|m| m.get(res))
+            .flatten()
+            .copied()
+            .collect();
+        if exclusive {
+            if !used.is_empty() {
+                return None;
+            }
+            chosen_slots.insert(res.clone(), (0..cap).collect());
+        } else {
+            let free = (0..cap).find(|s| !used.contains(s))?;
+            chosen_slots.insert(res.clone(), vec![free]);
+        }
+    }
+
+    let older_overlapping: Vec<&ResourceTicket> = queued
+        .iter()
+        .filter(|t| {
+            t.seq < seq
+                && !gate_ancestors.contains(&t.seq)
+                && t.resources.iter().any(|r| canonical.contains(r))
+        })
+        .collect();
+
+    let now_ep = now_epoch();
+    let hard_margin = stop_grace_secs as f64 + 5.0;
+    let release_by = if no_backfill {
+        None
+    } else {
+        max_run_secs.map(|m| now_ep + m as f64 + hard_margin)
+    };
+    let mut backfilled_ahead_of: Option<i64> = None;
+
+    if !older_overlapping.is_empty() {
+        let my_rel = release_by?;
+        if is_gate {
+            return None;
+        }
+        let w_map = compute_blocking_deadlines(ws, held, queued, allocs, seq, now_ep);
+        for older in &older_overlapping {
+            match w_map.get(&older.seq).copied().flatten() {
+                Some(deadline) if my_rel <= deadline => {}
+                _ => return None,
+            }
+        }
+        backfilled_ahead_of = Some(older_overlapping[0].seq);
+    }
+
+    Some((chosen_slots, backfilled_ahead_of, release_by))
+}
+
+/// Fast read-only eligibility check (mirrors `try_grant_ticket` without mutating SQLite unless a
+/// dead ticket must be reaped) so pressure-checked tickets only probe local/remote PSI when a
+/// slot is actually ready to grant, and idle waiters take zero SQLite write locks.
 #[allow(clippy::too_many_arguments)]
 fn can_ticket_grant_now(
     ws: &Workspace,
@@ -1548,57 +2067,48 @@ fn can_ticket_grant_now(
     stop_grace_secs: u64,
     gate_ancestors: &HashSet<i64>,
 ) -> Result<bool> {
-    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    reap_dead_in_tx(&tx)?;
-    let held = load_tickets_by_state_in_tx(&tx, "held")?;
-    let queued = load_tickets_by_state_in_tx(&tx, "queued")?;
-    let allocs = load_allocations_in_tx(&tx)?;
-    tx.commit()?;
-
-    for res in canonical {
-        let cap = ws.resource_capacity(res) as i64;
-        let used: HashSet<i64> = allocs
-            .values()
-            .filter_map(|m| m.get(res))
-            .flatten()
-            .copied()
-            .collect();
-        if exclusive {
-            if !used.is_empty() {
-                return Ok(false);
-            }
-        } else if (0..cap).all(|s| used.contains(&s)) {
+    let (canceled, held, queued, allocs) = {
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Deferred)?;
+        let canceled = ticket_is_canceled_local_hardware(&tx, seq, canonical)?;
+        if canceled {
             return Ok(false);
         }
-    }
-
-    let older_overlapping: Vec<&ResourceTicket> = queued
-        .iter()
-        .filter(|t| {
-            t.seq < seq
-                && !gate_ancestors.contains(&t.seq)
-                && t.resources.iter().any(|r| canonical.contains(r))
-        })
-        .collect();
-    if older_overlapping.is_empty() {
-        return Ok(true);
-    }
-    if is_gate || no_backfill {
-        return Ok(false);
-    }
-    let now_ep = now_epoch();
-    let hard_margin = stop_grace_secs as f64 + 5.0;
-    let Some(my_rel) = max_run_secs.map(|m| now_ep + m as f64 + hard_margin) else {
-        return Ok(false);
+        let held = load_tickets_by_state_in_tx(&tx, "held")?;
+        let queued = load_tickets_by_state_in_tx(&tx, "queued")?;
+        let allocs = load_allocations_in_tx(&tx)?;
+        (canceled, held, queued, allocs)
     };
-    let w_map = compute_blocking_deadlines(ws, &held, &queued, &allocs, seq, now_ep);
-    for older in &older_overlapping {
-        match w_map.get(&older.seq).copied().flatten() {
-            Some(deadline) if my_rel <= deadline => {}
-            _ => return Ok(false),
+    let _ = canceled;
+
+    let (held, queued, allocs) = if has_reapable_dead_in_slices(&held, &queued) {
+        let _ = reap_dead_tickets_once(conn)?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Deferred)?;
+        if ticket_is_canceled_local_hardware(&tx, seq, canonical)? {
+            return Ok(false);
         }
-    }
-    Ok(true)
+        let held = load_tickets_by_state_in_tx(&tx, "held")?;
+        let queued = load_tickets_by_state_in_tx(&tx, "queued")?;
+        let allocs = load_allocations_in_tx(&tx)?;
+        (held, queued, allocs)
+    } else {
+        (held, queued, allocs)
+    };
+
+    Ok(evaluate_grant_eligibility(
+        ws,
+        seq,
+        canonical,
+        exclusive,
+        is_gate,
+        max_run_secs,
+        no_backfill,
+        stop_grace_secs,
+        gate_ancestors,
+        &held,
+        &queued,
+        &allocs,
+    )
+    .is_some())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1614,26 +2124,52 @@ fn try_grant_ticket(
     stop_grace_secs: u64,
     gate_ancestors: &HashSet<i64>,
     enclosing_gate_seq: Option<i64>,
+    grant_deadline: Option<Instant>,
 ) -> Result<Option<GrantInfo>> {
+    // Read-only precheck (DEFERRED snapshot -> zero write lock in WAL mode!): avoid taking
+    // BEGIN IMMEDIATE every 250ms while slots are held by live holders or older FIFO waiters.
+    {
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Deferred)?;
+        if ticket_is_canceled_local_hardware(&tx, seq, canonical)? {
+            return Ok(None);
+        }
+        if enclosing_gate_seq.is_none() {
+            let held = load_tickets_by_state_in_tx(&tx, "held")?;
+            let queued = load_tickets_by_state_in_tx(&tx, "queued")?;
+            let allocs = load_allocations_in_tx(&tx)?;
+            if !has_reapable_dead_in_slices(&held, &queued)
+                && evaluate_grant_eligibility(
+                    ws,
+                    seq,
+                    canonical,
+                    exclusive,
+                    is_gate,
+                    max_run_secs,
+                    no_backfill,
+                    stop_grace_secs,
+                    gate_ancestors,
+                    &held,
+                    &queued,
+                    &allocs,
+                )
+                .is_none()
+            {
+                return Ok(None);
+            }
+        }
+    }
+
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    if grant_deadline.is_some_and(|dl| Instant::now() >= dl) {
+        return Ok(None);
+    }
     reap_dead_in_tx(&tx)?;
 
     // Serialize a local durable hardware grant with job stop. A canceled job must
     // not acquire a fresh hardware allocation after the stop transaction.
-    if canonical.iter().any(|r| matches!(r.as_str(), "gpu0" | "gpu1" | "sparks")) {
-        let canceled = tx.query_row(
-            "SELECT EXISTS(
-                SELECT 1 FROM resource_tickets t JOIN jobs j ON j.id = t.job_id
-                WHERE t.seq = ?1 AND j.cancel_requested = 1
-                  AND (j.exec_mode = 'local' OR (j.exec_mode = '' AND j.host = 'local'))
-            )",
-            [seq],
-            |r| r.get::<_, bool>(0),
-        )?;
-        if canceled {
-            tx.commit()?;
-            return Ok(None);
-        }
+    if ticket_is_canceled_local_hardware(&tx, seq, canonical)? {
+        tx.commit()?;
+        return Ok(None);
     }
 
     // Inside an enclosing gate or an ancestor lease that already holds these resources, that
@@ -1649,6 +2185,9 @@ fn try_grant_ticket(
             "UPDATE resource_tickets SET state = 'held', granted_at = ?1, release_by_epoch = ?2 WHERE seq = ?3",
             params![granted_at, release_by, seq],
         )?;
+        if grant_deadline.is_some_and(|dl| Instant::now() >= dl) {
+            return Ok(None);
+        }
         tx.commit()?;
         return Ok(Some(GrantInfo {
             ticket_seq: seq,
@@ -1673,81 +2212,26 @@ fn try_grant_ticket(
     let queued = load_tickets_by_state_in_tx(&tx, "queued")?;
     let allocs = load_allocations_in_tx(&tx)?;
 
-    // 1. Check whether slots are physically available for every requested resource right now.
-    let mut chosen_slots: BTreeMap<String, Vec<i64>> = BTreeMap::new();
-    for res in canonical {
-        let cap = ws.resource_capacity(res) as i64;
-        let used: HashSet<i64> = allocs
-            .values()
-            .filter_map(|m| m.get(res))
-            .flatten()
-            .copied()
-            .collect();
-        if exclusive {
-            if !used.is_empty() {
-                tx.commit()?;
-                return Ok(None);
-            }
-            chosen_slots.insert(res.clone(), (0..cap).collect());
-        } else {
-            let free = (0..cap).find(|s| !used.contains(s));
-            match free {
-                Some(slot) => {
-                    chosen_slots.insert(res.clone(), vec![slot]);
-                }
-                None => {
-                    tx.commit()?;
-                    return Ok(None);
-                }
-            }
-        }
-    }
-
-    // 2. Check older overlapping queued tickets (FIFO + bounded backfill).
-    let older_overlapping: Vec<&ResourceTicket> = queued
-        .iter()
-        .filter(|t| {
-            t.seq < seq
-                && !gate_ancestors.contains(&t.seq)
-                && t.resources.iter().any(|r| canonical.contains(r))
-        })
-        .collect();
-
-    let now_ep = now_epoch();
-    let hard_margin = stop_grace_secs as f64 + 5.0;
-    let release_by = if no_backfill {
-        None
-    } else {
-        max_run_secs.map(|m| now_ep + m as f64 + hard_margin)
+    // 1-2. Authoritative check under BEGIN IMMEDIATE: physical slots + FIFO/bounded backfill.
+    let Some((chosen_slots, backfilled_ahead_of, release_by)) = evaluate_grant_eligibility(
+        ws,
+        seq,
+        canonical,
+        exclusive,
+        is_gate,
+        max_run_secs,
+        no_backfill,
+        stop_grace_secs,
+        gate_ancestors,
+        &held,
+        &queued,
+        &allocs,
+    ) else {
+        tx.commit()?;
+        return Ok(None);
     };
-    let mut backfilled_ahead_of: Option<i64> = None;
 
-    if !older_overlapping.is_empty() {
-        // Only bounded, non-gate requests may backfill ahead of older tickets.
-        let Some(my_rel) = release_by else {
-            tx.commit()?;
-            return Ok(None);
-        };
-        if is_gate {
-            tx.commit()?;
-            return Ok(None);
-        }
-
-        // Compute blocking deadline W(T) in ticket order for all older queued tickets
-        let w_map = compute_blocking_deadlines(ws, &held, &queued, &allocs, seq, now_ep);
-        for older in &older_overlapping {
-            match w_map.get(&older.seq).copied().flatten() {
-                Some(deadline) if my_rel <= deadline => {}
-                _ => {
-                    tx.commit()?;
-                    return Ok(None);
-                }
-            }
-        }
-        backfilled_ahead_of = Some(older_overlapping[0].seq);
-    }
-
-    // 3. Grant atomically!
+    // 3. Grant atomically (never committing past `--wait` deadline)!
     let granted_at = now_iso();
     for (res, slots) in &chosen_slots {
         for slot in slots {
@@ -1771,6 +2255,9 @@ fn try_grant_ticket(
         params![seq],
         |r| r.get(0),
     )?;
+    if grant_deadline.is_some_and(|dl| Instant::now() >= dl) {
+        return Ok(None);
+    }
     tx.commit()?;
 
     Ok(Some(GrantInfo {
@@ -1865,7 +2352,7 @@ fn compute_blocking_deadlines(
     w
 }
 
-pub fn release_ticket(conn: &mut Connection, seq: i64) -> Result<()> {
+fn release_ticket_once(conn: &mut Connection, seq: i64) -> Result<()> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let fenced: Option<i64> = tx
         .query_row(
@@ -1892,6 +2379,31 @@ pub fn release_ticket(conn: &mut Connection, seq: i64) -> Result<()> {
     )?;
     tx.commit()?;
     Ok(())
+}
+
+fn release_ticket_with_budget(
+    conn: &mut Connection,
+    seq: i64,
+    max_retries: u32,
+    max_total_wait: Duration,
+) -> Result<()> {
+    let deadline = Instant::now() + max_total_wait;
+    crate::db::retry_sqlite_busy_bounded_with_sleep(
+        max_retries,
+        max_total_wait,
+        crate::db::SQLITE_BUSY_RETRY_BASE,
+        crate::db::SQLITE_BUSY_RETRY_MAX,
+        make_resource_retry_sleep(),
+        || {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            let mut guard = crate::db::BusyTimeoutGuard::clamp(conn, remaining);
+            release_ticket_once(guard.conn(), seq)
+        },
+    )
+}
+
+pub fn release_ticket(conn: &mut Connection, seq: i64) -> Result<()> {
+    release_ticket_with_budget(conn, seq, RELEASE_BUSY_MAX_RETRIES, RELEASE_BUSY_MAX_WAIT)
 }
 
 /// Unfence and release a coordinator ticket inside an active SQLite write transaction.
@@ -1952,13 +2464,17 @@ pub fn exec_with_locks(ws: &Workspace, conn: &mut Connection, opts: ExecOptions<
         branch: opts.branch,
         sha: opts.sha,
     };
-    let grant = match acquire_ticket_with_meta(
+    let deadline = opts
+        .wait_deadline
+        .unwrap_or_else(|| Instant::now() + Duration::from_secs(opts.wait_secs));
+    let grant = match acquire_ticket_with_meta_deadline(
         ws,
         conn,
         &opts.locks,
         opts.exclusive,
         opts.is_gate,
         opts.wait_secs,
+        deadline,
         opts.max_run_secs,
         opts.no_backfill,
         opts.stop_grace_secs,
@@ -2041,7 +2557,9 @@ pub fn exec_with_locks(ws: &Workspace, conn: &mut Connection, opts: ExecOptions<
         None,
     )?;
 
-    let _ = release_ticket(conn, seq);
+    if let Err(err) = release_ticket(conn, seq) {
+        eprintln!("peerswarm resource: warning: failed releasing ticket #{seq}: {err:#}");
+    }
     Ok(exit_code)
 }
 
@@ -2144,13 +2662,17 @@ pub fn hold_locks(ws: &Workspace, conn: &mut Connection, opts: HoldOptions<'_>) 
         branch: opts.branch,
         sha: opts.sha,
     };
-    let grant = match acquire_ticket_with_meta(
+    let deadline = opts
+        .wait_deadline
+        .unwrap_or_else(|| Instant::now() + Duration::from_secs(opts.wait_secs));
+    let grant = match acquire_ticket_with_meta_deadline(
         ws,
         conn,
         &resolved_locks,
         opts.exclusive,
         opts.is_gate,
         opts.wait_secs,
+        deadline,
         opts.max_run_secs,
         false,
         opts.stop_grace_secs,
@@ -2204,7 +2726,12 @@ pub fn hold_locks(ws: &Workspace, conn: &mut Connection, opts: HoldOptions<'_>) 
         stop_container_best_effort(container, ssh_host);
     }
 
-    let _ = release_ticket(conn, grant.ticket_seq);
+    if let Err(err) = release_ticket(conn, grant.ticket_seq) {
+        eprintln!(
+            "peerswarm resource: warning: failed releasing ticket #{}: {err:#}",
+            grant.ticket_seq
+        );
+    }
     Ok(exit_code)
 }
 
@@ -2748,54 +3275,68 @@ fn stop_container_best_effort(container: &str, ssh_host: Option<&str>) {
 }
 
 pub fn manual_release(conn: &mut Connection, seq: i64, force: bool) -> Result<()> {
-    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let row: Option<(String, i64, i64, Option<i64>, String)> = tx
-        .query_row(
-            "SELECT state, pid, pid_start_ticks, fenced_job_id, resources_json FROM resource_tickets WHERE seq = ?1",
-            params![seq],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
-        )
-        .optional()?;
-    let Some((state, pid, ticks, fenced_job_id, resources_json)) = row else {
-        bail!("resource ticket #{seq} not found");
-    };
-    if state == "released" {
-        tx.commit()?;
-        return Ok(());
-    }
-    if let Some(job_id) = fenced_job_id {
-        if !force {
-            bail!(
-                "ticket #{seq} is durably fenced to job #{job_id}; verify cleanup before authorizing a forced release"
-            );
-        }
-    }
-    if is_process_alive(pid, ticks) && !force {
-        bail!(
-            "ticket #{seq} is still owned by live PID {pid}; pass --force to forcibly release"
-        );
-    }
-    tx.execute("DELETE FROM resource_allocations WHERE ticket_seq = ?1", params![seq])?;
-    tx.execute(
-        "UPDATE resource_tickets SET fenced_job_id = NULL, state = 'released', released_at = ?1, release_by_epoch = NULL WHERE seq = ?2",
-        params![now_iso(), seq],
-    )?;
-    log_event(
-        &tx,
-        "resource.release",
-        "operator",
-        &format!("Manually released resource ticket #{seq}"),
-        Some(&serde_json::json!({
-            "ticket_seq": seq,
-            "forced": force,
-            "fenced_job_id": fenced_job_id,
-            "resources": serde_json::from_str::<serde_json::Value>(&resources_json)
-                .unwrap_or(serde_json::Value::String(resources_json)),
-            "cleanup_verified_by_peerswarm": false,
-        })),
-    )?;
-    tx.commit()?;
-    Ok(())
+    let deadline = Instant::now() + RELEASE_BUSY_MAX_WAIT;
+    crate::db::retry_sqlite_busy_bounded_with_sleep(
+        RELEASE_BUSY_MAX_RETRIES,
+        RELEASE_BUSY_MAX_WAIT,
+        crate::db::SQLITE_BUSY_RETRY_BASE,
+        crate::db::SQLITE_BUSY_RETRY_MAX,
+        make_resource_retry_sleep(),
+        || {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            let mut guard = crate::db::BusyTimeoutGuard::clamp(conn, remaining);
+            let tx = guard
+                .conn()
+                .transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let row: Option<(String, i64, i64, Option<i64>, String)> = tx
+                .query_row(
+                    "SELECT state, pid, pid_start_ticks, fenced_job_id, resources_json FROM resource_tickets WHERE seq = ?1",
+                    params![seq],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+                )
+                .optional()?;
+            let Some((state, pid, ticks, fenced_job_id, resources_json)) = row else {
+                bail!("resource ticket #{seq} not found");
+            };
+            if state == "released" {
+                tx.commit()?;
+                return Ok(());
+            }
+            if let Some(job_id) = fenced_job_id {
+                if !force {
+                    bail!(
+                        "ticket #{seq} is durably fenced to job #{job_id}; verify cleanup before authorizing a forced release"
+                    );
+                }
+            }
+            if is_process_alive(pid, ticks) && !force {
+                bail!(
+                    "ticket #{seq} is still owned by live PID {pid}; pass --force to forcibly release"
+                );
+            }
+            tx.execute("DELETE FROM resource_allocations WHERE ticket_seq = ?1", params![seq])?;
+            tx.execute(
+                "UPDATE resource_tickets SET fenced_job_id = NULL, state = 'released', released_at = ?1, release_by_epoch = NULL WHERE seq = ?2",
+                params![now_iso(), seq],
+            )?;
+            log_event(
+                &tx,
+                "resource.release",
+                "operator",
+                &format!("Manually released resource ticket #{seq}"),
+                Some(&serde_json::json!({
+                    "ticket_seq": seq,
+                    "forced": force,
+                    "fenced_job_id": fenced_job_id,
+                    "resources": serde_json::from_str::<serde_json::Value>(&resources_json)
+                        .unwrap_or(serde_json::Value::String(resources_json)),
+                    "cleanup_verified_by_peerswarm": false,
+                })),
+            )?;
+            tx.commit()?;
+            Ok(())
+        },
+    )
 }
 
 fn merge_held_env(var: &str, added: &[String]) -> String {
@@ -3019,7 +3560,7 @@ capacity = 3
         ).unwrap();
         assert!(try_grant_ticket(
             &ws, &mut conn, 1, &["gpu0".into()], true, false, Some(30),
-            false, 5, &HashSet::new(), None,
+            false, 5, &HashSet::new(), None, None,
         ).unwrap().is_none());
         let allocations: i64 = conn.query_row(
             "SELECT COUNT(*) FROM resource_allocations", [], |r| r.get(0),
@@ -3185,5 +3726,899 @@ capacity = 3
         assert!(parse_remote_psi_output("CPU:some avg10=1.00 total=1\n").is_err());
         assert!(parse_remote_psi_output("CPU:some avg10=NaN total=1\nMEM:some avg10=1.00 total=1\n").is_err());
         assert!(parse_remote_psi_output("CPU:some avg10=1.00 total=1\nMEM:some avg10=-0.1 total=1\n").is_err());
+    }
+
+    struct SleepChildGuard {
+        child: Option<std::process::Child>,
+        pid: i64,
+        ticks: i64,
+    }
+
+    impl SleepChildGuard {
+        fn spawn() -> Self {
+            let child = Command::new("sleep")
+                .arg("60")
+                .spawn()
+                .expect("spawn sleep child for resource lock test");
+            let pid = child.id() as i64;
+            let ticks = crate::proc_util::read_proc_stat(pid)
+                .map(|s| s.start_ticks)
+                .unwrap_or(0);
+            Self {
+                child: Some(child),
+                pid,
+                ticks,
+            }
+        }
+
+        fn kill_and_wait(&mut self) {
+            if let Some(mut c) = self.child.take() {
+                let _ = c.kill();
+                let _ = c.wait();
+            }
+        }
+    }
+
+    impl Drop for SleepChildGuard {
+        fn drop(&mut self) {
+            self.kill_and_wait();
+        }
+    }
+
+    fn open_short_busy_conn(path: &Path, timeout_ms: u64) -> Connection {
+        let conn = crate::db::open_db(path).unwrap();
+        conn.busy_timeout(Duration::from_millis(timeout_ms)).unwrap();
+        conn
+    }
+
+    #[test]
+    fn test_lease_wait_polling_survives_sqlite_busy_and_preserves_fifo_position() {
+        let (_tmp, ws) = make_item85_test_workspace();
+        let conn = crate::db::open_workspace_db(&ws).unwrap();
+
+        let mut holder_child = SleepChildGuard::spawn();
+        let later_waiter_child = SleepChildGuard::spawn();
+
+        // Ticket #1 holds gpu0 via a live non-ancestor process.
+        conn.execute(
+            "INSERT INTO resource_tickets (
+                seq, resources_json, exclusive, is_gate, state, pid, pid_start_ticks,
+                owner, command, created_at, granted_at
+             ) VALUES (1, '[\"gpu0\"]', 1, 0, 'held', ?1, ?2, 'holder-1', 'sleep', ?3, ?3)",
+            params![holder_child.pid, holder_child.ticks, now_iso()],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO resource_allocations (ticket_seq, resource, slot_index) VALUES (1, 'gpu0', 0)",
+            [],
+        )
+        .unwrap();
+        drop(conn);
+
+        // Waiter thread uses a short 25ms busy_timeout so any >25ms write lock triggers SQLITE_BUSY.
+        let ws_waiter = Workspace::load_from_root(ws.repo_root.clone()).unwrap();
+        let db_path_waiter = ws.db_path.clone();
+        let (tx_res, rx_res) = std::sync::mpsc::channel();
+        let waiter_handle = thread::spawn(move || {
+            let mut wconn = open_short_busy_conn(&db_path_waiter, 25);
+            let res = acquire_ticket_with_meta(
+                &ws_waiter,
+                &mut wconn,
+                &["gpu0".to_string()],
+                true,
+                false,
+                10,
+                Some(60),
+                false,
+                5,
+                "fifo-waiter",
+                "cmd-waiter",
+                &TicketMeta::default(),
+            );
+            let _ = tx_res.send(res);
+        });
+
+        // Deterministically wait for the waiter to enqueue FIFO ticket #2.
+        let mut locker = crate::db::open_db(&ws.db_path).unwrap();
+        let wait_enq_deadline = Instant::now() + Duration::from_secs(5);
+        let waiter_seq: i64 = loop {
+            let found: Option<i64> = locker
+                .query_row(
+                    "SELECT seq FROM resource_tickets WHERE owner = 'fifo-waiter' AND state = 'queued'",
+                    [],
+                    |r| r.get(0),
+                )
+                .optional()
+                .unwrap();
+            if let Some(seq) = found {
+                break seq;
+            }
+            assert!(Instant::now() < wait_enq_deadline, "waiter never enqueued");
+            thread::sleep(Duration::from_millis(20));
+        };
+        assert_eq!(waiter_seq, 2);
+
+        // Insert a newer queued ticket #3 behind ticket #2 to prove FIFO order is never lost.
+        locker
+            .execute(
+                "INSERT INTO resource_tickets (
+                    seq, resources_json, exclusive, is_gate, state, pid, pid_start_ticks,
+                    owner, command, created_at
+                 ) VALUES (3, '[\"gpu0\"]', 1, 0, 'queued', ?1, ?2, 'later-waiter', 'later', ?3)",
+                params![later_waiter_child.pid, later_waiter_child.ticks, now_iso()],
+            )
+            .unwrap();
+
+        // Hold an explicit BEGIN IMMEDIATE write lock longer than waiter's 25ms busy_timeout,
+        // and kill holder_child while holding the lock so waiter's read precheck detects a
+        // reapable dead holder and enters BEGIN IMMEDIATE -> guaranteed SQLITE_BUSY retries!
+        let write_tx = locker
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .unwrap();
+        holder_child.kill_and_wait();
+
+        let early = rx_res.recv_timeout(Duration::from_millis(500));
+        assert!(
+            matches!(early, Err(std::sync::mpsc::RecvTimeoutError::Timeout)),
+            "waiter must survive transient SQLITE_BUSY instead of failing early: {early:?}"
+        );
+        write_tx.commit().unwrap();
+
+        let grant = rx_res
+            .recv_timeout(Duration::from_secs(5))
+            .expect("waiter should acquire lease promptly after writer commits")
+            .expect("acquire_ticket_with_meta must succeed after transient SQLITE_BUSY")
+            .expect("waiter must receive GrantInfo");
+        waiter_handle.join().unwrap();
+
+        // Exact FIFO ticket #2 preserved, never re-enqueued behind #3!
+        assert_eq!(grant.ticket_seq, 2);
+        let total_tickets: i64 = locker
+            .query_row("SELECT COUNT(*) FROM resource_tickets", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(total_tickets, 3, "waiter must never create duplicate tickets on SQLITE_BUSY");
+        let later_state: String = locker
+            .query_row("SELECT state FROM resource_tickets WHERE seq = 3", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(later_state, "queued", "FIFO order must keep ticket #3 queued behind #2");
+
+        release_ticket(&mut locker, grant.ticket_seq).unwrap();
+    }
+
+    #[test]
+    fn test_ticket_enqueue_and_release_survive_sqlite_busy() {
+        let (_tmp, ws) = make_item85_test_workspace();
+        let mut locker = crate::db::open_workspace_db(&ws).unwrap();
+
+        // 1. Hold BEGIN IMMEDIATE while a waiter tries to enqueue with 25ms busy_timeout.
+        let write_tx = locker
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .unwrap();
+        let ws_enq = Workspace::load_from_root(ws.repo_root.clone()).unwrap();
+        let db_path_enq = ws.db_path.clone();
+        let (tx_enq, rx_enq) = std::sync::mpsc::channel();
+        let enq_handle = thread::spawn(move || {
+            let mut conn = open_short_busy_conn(&db_path_enq, 25);
+            let res = acquire_ticket_with_meta(
+                &ws_enq,
+                &mut conn,
+                &["gpu0".to_string()],
+                true,
+                false,
+                5,
+                Some(60),
+                false,
+                5,
+                "enqueue-under-busy",
+                "cmd",
+                &TicketMeta::default(),
+            );
+            let _ = tx_enq.send(res);
+        });
+
+        let early_enq = rx_enq.recv_timeout(Duration::from_millis(400));
+        assert!(
+            matches!(early_enq, Err(std::sync::mpsc::RecvTimeoutError::Timeout)),
+            "enqueue must retry SQLITE_BUSY instead of failing early: {early_enq:?}"
+        );
+        write_tx.commit().unwrap();
+
+        let grant = rx_enq
+            .recv_timeout(Duration::from_secs(5))
+            .expect("enqueue should succeed once writer commits")
+            .expect("acquire_ticket_with_meta must succeed after enqueue SQLITE_BUSY")
+            .expect("must grant ticket");
+        enq_handle.join().unwrap();
+        let seq = grant.ticket_seq;
+
+        // 2. Hold BEGIN IMMEDIATE while release_ticket runs with 25ms busy_timeout.
+        let write_tx2 = locker
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .unwrap();
+        let db_path_rel = ws.db_path.clone();
+        let (tx_rel, rx_rel) = std::sync::mpsc::channel();
+        let rel_handle = thread::spawn(move || {
+            let mut conn = open_short_busy_conn(&db_path_rel, 25);
+            let _ = tx_rel.send(release_ticket(&mut conn, seq));
+        });
+
+        let early_rel = rx_rel.recv_timeout(Duration::from_millis(400));
+        assert!(
+            matches!(early_rel, Err(std::sync::mpsc::RecvTimeoutError::Timeout)),
+            "release_ticket must retry SQLITE_BUSY instead of failing early: {early_rel:?}"
+        );
+        write_tx2.commit().unwrap();
+
+        rx_rel
+            .recv_timeout(Duration::from_secs(5))
+            .expect("release_ticket should finish after writer commits")
+            .expect("release_ticket must succeed after transient SQLITE_BUSY");
+        rel_handle.join().unwrap();
+
+        let state: String = locker
+            .query_row("SELECT state FROM resource_tickets WHERE seq = ?1", params![seq], |r| r.get(0))
+            .unwrap();
+        let allocs: i64 = locker
+            .query_row("SELECT COUNT(*) FROM resource_allocations WHERE ticket_seq = ?1", params![seq], |r| r.get(0))
+            .unwrap();
+        assert_eq!(state, "released");
+        assert_eq!(allocs, 0);
+    }
+
+    #[test]
+    fn test_reap_dead_tickets_fast_path_and_busy_retry() {
+        let (_tmp, ws) = make_item85_test_workspace();
+        let mut locker = crate::db::open_workspace_db(&ws).unwrap();
+        let mut child = SleepChildGuard::spawn();
+        locker
+            .execute(
+                "INSERT INTO resource_tickets (
+                    seq, resources_json, exclusive, is_gate, state, pid, pid_start_ticks,
+                    owner, command, created_at, granted_at
+                 ) VALUES (1, '[\"gpu0\"]', 1, 0, 'held', ?1, ?2, 'live-holder', 'sleep', ?3, ?3)",
+                params![child.pid, child.ticks, now_iso()],
+            )
+            .unwrap();
+        locker
+            .execute(
+                "INSERT INTO resource_allocations (ticket_seq, resource, slot_index) VALUES (1, 'gpu0', 0)",
+                [],
+            )
+            .unwrap();
+
+        // While all tickets are alive, reap_dead_tickets takes ZERO write lock even when
+        // another connection holds BEGIN IMMEDIATE.
+        let write_tx = locker
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .unwrap();
+        let mut ro_conn = open_short_busy_conn(&ws.db_path, 25);
+        assert_eq!(reap_dead_tickets(&mut ro_conn).unwrap(), 0);
+
+        // Kill holder while BEGIN IMMEDIATE is still held -> reap_dead_tickets retries SQLITE_BUSY
+        // and reaps the dead ticket as soon as the writer commits.
+        child.kill_and_wait();
+        let db_path_reap = ws.db_path.clone();
+        let (tx_reap, rx_reap) = std::sync::mpsc::channel();
+        let reap_handle = thread::spawn(move || {
+            let mut rconn = open_short_busy_conn(&db_path_reap, 25);
+            let _ = tx_reap.send(reap_dead_tickets(&mut rconn));
+        });
+
+        let early = rx_reap.recv_timeout(Duration::from_millis(350));
+        assert!(matches!(early, Err(std::sync::mpsc::RecvTimeoutError::Timeout)));
+        write_tx.commit().unwrap();
+
+        let reaped = rx_reap
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap()
+            .expect("reap_dead_tickets must succeed after transient SQLITE_BUSY");
+        reap_handle.join().unwrap();
+        assert_eq!(reaped, 1);
+    }
+
+    #[test]
+    fn test_pressure_check_wait_polling_survives_sqlite_busy() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        std::fs::create_dir_all(repo.join("peerswarm.state/work")).unwrap();
+        std::fs::write(
+            repo.join("peerswarm.toml"),
+            r#"
+[project]
+name = "psi-busy-unit"
+master = "agy"
+
+[peers.agy]
+cli = "agy"
+vendor = "google"
+model = "gemini-4-neon-xhigh"
+
+[resources]
+order = ["local-psi"]
+
+[resources.definitions.local-psi]
+capacity = 1
+pressure_check = true
+max_cpu_psi_avg10 = 100.0
+max_mem_psi_avg10 = 100.0
+"#,
+        )
+        .unwrap();
+        let ws = Workspace::load_from_root(repo).unwrap();
+        let mut locker = crate::db::open_workspace_db(&ws).unwrap();
+
+        let mut holder = SleepChildGuard::spawn();
+        locker
+            .execute(
+                "INSERT INTO resource_tickets (
+                    seq, resources_json, exclusive, is_gate, state, pid, pid_start_ticks,
+                    owner, command, created_at, granted_at
+                 ) VALUES (1, '[\"local-psi\"]', 1, 0, 'held', ?1, ?2, 'psi-holder', 'sleep', ?3, ?3)",
+                params![holder.pid, holder.ticks, now_iso()],
+            )
+            .unwrap();
+        locker
+            .execute(
+                "INSERT INTO resource_allocations (ticket_seq, resource, slot_index) VALUES (1, 'local-psi', 0)",
+                [],
+            )
+            .unwrap();
+
+        let ws_waiter = Workspace::load_from_root(ws.repo_root.clone()).unwrap();
+        let db_path = ws.db_path.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let h = thread::spawn(move || {
+            let mut conn = open_short_busy_conn(&db_path, 25);
+            let res = acquire_ticket_with_meta(
+                &ws_waiter,
+                &mut conn,
+                &["local-psi".to_string()],
+                true,
+                false,
+                10,
+                Some(60),
+                false,
+                5,
+                "psi-waiter",
+                "cmd",
+                &TicketMeta::default(),
+            );
+            let _ = tx.send(res);
+        });
+
+        let wait_enq_dl = Instant::now() + Duration::from_secs(5);
+        loop {
+            let found: Option<i64> = locker
+                .query_row(
+                    "SELECT seq FROM resource_tickets WHERE owner = 'psi-waiter' AND state = 'queued'",
+                    [],
+                    |r| r.get(0),
+                )
+                .optional()
+                .unwrap();
+            if found.is_some() {
+                break;
+            }
+            assert!(Instant::now() < wait_enq_dl);
+            thread::sleep(Duration::from_millis(20));
+        }
+
+        // Hold BEGIN IMMEDIATE and kill holder so can_ticket_grant_now's reap_dead_tickets_once
+        // hits SQLITE_BUSY past 25ms and must retry without failing or losing ticket #2.
+        let write_tx = locker
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .unwrap();
+        holder.kill_and_wait();
+
+        let early = rx.recv_timeout(Duration::from_millis(400));
+        assert!(matches!(early, Err(std::sync::mpsc::RecvTimeoutError::Timeout)));
+        write_tx.commit().unwrap();
+
+        let grant = rx
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap()
+            .expect("pressure-checked waiter must survive SQLITE_BUSY")
+            .expect("pressure-checked waiter must receive GrantInfo");
+        h.join().unwrap();
+        assert_eq!(grant.ticket_seq, 2);
+        release_ticket(&mut locker, grant.ticket_seq).unwrap();
+    }
+
+    #[test]
+    fn test_acquire_ticket_hard_deadline_expires_cleanly_under_persistent_sqlite_busy() {
+        let (_tmp, ws) = make_item85_test_workspace();
+        let mut locker = crate::db::open_workspace_db(&ws).unwrap();
+
+        // Subtest A: Enqueue hard deadline expiration under persistent BEGIN IMMEDIATE using a
+        // production default 15s busy_timeout connection -> must clamp busy_timeout to remaining
+        // `--wait`, exit with EXIT_WAIT_TIMEOUT (75), and restore 15s busy_timeout.
+        {
+            let _write_tx = locker
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .unwrap();
+            let mut conn = crate::db::open_db(&ws.db_path).unwrap();
+            assert_eq!(
+                crate::db::current_busy_timeout(&conn),
+                crate::db::DEFAULT_SQLITE_BUSY_TIMEOUT
+            );
+            let started = Instant::now();
+            let code = acquire_ticket_with_meta(
+                &ws,
+                &mut conn,
+                &["gpu0".to_string()],
+                true,
+                false,
+                1,
+                Some(60),
+                false,
+                5,
+                "deadline-enq",
+                "cmd",
+                &TicketMeta::default(),
+            )
+            .expect("enqueue BUSY timeout must return Ok(Err(EXIT_WAIT_TIMEOUT))")
+            .expect_err("persistent lock past --wait must exit with EXIT_WAIT_TIMEOUT");
+            let elapsed = started.elapsed();
+            assert_eq!(code, EXIT_WAIT_TIMEOUT);
+            assert_eq!(code, 75);
+            assert_eq!(
+                crate::db::current_busy_timeout(&conn),
+                crate::db::DEFAULT_SQLITE_BUSY_TIMEOUT,
+                "busy_timeout must be restored to 15s after enqueue timeout"
+            );
+            assert!(
+                elapsed >= Duration::from_millis(850) && elapsed < Duration::from_secs(3),
+                "enqueue deadline should expire promptly near 1s (not 15s), took {:?}",
+                elapsed
+            );
+        }
+
+        // Subtest B: Wait-loop hard deadline expiration under persistent BEGIN IMMEDIATE with a
+        // production default 15s busy_timeout connection -> must clamp BOTH poll BEGIN IMMEDIATE
+        // AND TIMEOUT_CLEANUP_MAX_WAIT (500ms), exit with EXIT_WAIT_TIMEOUT (75), and restore 15s.
+        {
+            let mut holder = SleepChildGuard::spawn();
+            locker
+                .execute(
+                    "INSERT INTO resource_tickets (
+                        seq, resources_json, exclusive, is_gate, state, pid, pid_start_ticks,
+                        owner, command, created_at, granted_at
+                     ) VALUES (1, '[\"gpu0\"]', 1, 0, 'held', ?1, ?2, 'dl-holder', 'sleep', ?3, ?3)",
+                    params![holder.pid, holder.ticks, now_iso()],
+                )
+                .unwrap();
+            locker
+                .execute(
+                    "INSERT INTO resource_allocations (ticket_seq, resource, slot_index) VALUES (1, 'gpu0', 0)",
+                    [],
+                )
+                .unwrap();
+
+            let ws_waiter = Workspace::load_from_root(ws.repo_root.clone()).unwrap();
+            let db_path = ws.db_path.clone();
+            let (tx, rx) = std::sync::mpsc::channel();
+            let started = Instant::now();
+            let h = thread::spawn(move || {
+                let mut conn = crate::db::open_db(&db_path).unwrap();
+                let res = acquire_ticket_with_meta(
+                    &ws_waiter,
+                    &mut conn,
+                    &["gpu0".to_string()],
+                    true,
+                    false,
+                    1,
+                    Some(60),
+                    false,
+                    5,
+                    "deadline-wait",
+                    "cmd",
+                    &TicketMeta::default(),
+                );
+                let restored_timeout = crate::db::current_busy_timeout(&conn);
+                let _ = tx.send((res, restored_timeout, Instant::now()));
+            });
+
+            let wait_enq_dl = Instant::now() + Duration::from_secs(5);
+            loop {
+                let found: Option<i64> = locker
+                    .query_row(
+                        "SELECT seq FROM resource_tickets WHERE owner = 'deadline-wait' AND state = 'queued'",
+                        [],
+                        |r| r.get(0),
+                    )
+                    .optional()
+                    .unwrap();
+                if found.is_some() {
+                    break;
+                }
+                assert!(Instant::now() < wait_enq_dl);
+                thread::sleep(Duration::from_millis(10));
+            }
+
+            // Hold BEGIN IMMEDIATE and kill holder until the waiter's 1s deadline expires.
+            let write_tx = locker
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .unwrap();
+            holder.kill_and_wait();
+
+            let (res, restored_timeout, finished_at) = rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("waiter must expire cleanly and never stall 15s or infinite-loop");
+            h.join().unwrap();
+            let code = res
+                .expect("wait-loop BUSY timeout must return Ok(Err(EXIT_WAIT_TIMEOUT))")
+                .expect_err("persistent lock past --wait must exit with EXIT_WAIT_TIMEOUT");
+            assert_eq!(code, EXIT_WAIT_TIMEOUT);
+            assert_eq!(code, 75);
+            assert_eq!(
+                restored_timeout,
+                crate::db::DEFAULT_SQLITE_BUSY_TIMEOUT,
+                "busy_timeout must be restored to 15s after wait-loop timeout"
+            );
+            let elapsed = finished_at.saturating_duration_since(started);
+            assert!(
+                elapsed >= Duration::from_millis(850) && elapsed < Duration::from_secs(3),
+                "wait-loop deadline + 500ms cleanup should finish well under 3s (not 15s), took {:?}",
+                elapsed
+            );
+
+            // Subtest C: Direct check that release_ticket_with_budget genuinely respects
+            // TIMEOUT_CLEANUP_MAX_WAIT (500ms) on a default 15s busy_timeout connection.
+            let mut rel_conn = crate::db::open_db(&ws.db_path).unwrap();
+            let rel_started = Instant::now();
+            let rel_err = release_ticket_with_budget(
+                &mut rel_conn,
+                2,
+                TIMEOUT_CLEANUP_MAX_RETRIES,
+                TIMEOUT_CLEANUP_MAX_WAIT,
+            )
+            .expect_err("cleanup release under persistent write lock must time out");
+            assert!(crate::db::is_sqlite_busy_or_locked(&rel_err));
+            assert!(
+                rel_started.elapsed() < Duration::from_millis(1500),
+                "TIMEOUT_CLEANUP_MAX_WAIT (500ms) must not block for 15s; took {:?}",
+                rel_started.elapsed()
+            );
+            assert_eq!(
+                crate::db::current_busy_timeout(&rel_conn),
+                crate::db::DEFAULT_SQLITE_BUSY_TIMEOUT,
+                "release_ticket_with_budget must restore 15s busy_timeout on exit"
+            );
+            write_tx.commit().unwrap();
+        }
+    }
+
+    #[test]
+    fn test_live_competing_waiter_never_grants_ahead_of_busy_backed_off_fifo_ticket() {
+        let (_tmp, ws) = make_item85_test_workspace();
+        let conn = crate::db::open_workspace_db(&ws).unwrap();
+        let mut holder_child = SleepChildGuard::spawn();
+
+        // Ticket #1 holds gpu0 via a live non-ancestor process.
+        conn.execute(
+            "INSERT INTO resource_tickets (
+                seq, resources_json, exclusive, is_gate, state, pid, pid_start_ticks,
+                owner, command, created_at, granted_at
+             ) VALUES (1, '[\"gpu0\"]', 1, 0, 'held', ?1, ?2, 'holder-1', 'sleep', ?3, ?3)",
+            params![holder_child.pid, holder_child.ticks, now_iso()],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO resource_allocations (ticket_seq, resource, slot_index) VALUES (1, 'gpu0', 0)",
+            [],
+        )
+        .unwrap();
+        drop(conn);
+
+        let mut locker = crate::db::open_db(&ws.db_path).unwrap();
+
+        // Spawn live Waiter #2 first and wait until it is queued at seq #2.
+        let ws2 = Workspace::load_from_root(ws.repo_root.clone()).unwrap();
+        let db2 = ws.db_path.clone();
+        let (tx2, rx2) = std::sync::mpsc::channel();
+        let h2 = thread::spawn(move || {
+            let mut wconn = open_short_busy_conn(&db2, 25);
+            let res = acquire_ticket_with_meta(
+                &ws2,
+                &mut wconn,
+                &["gpu0".to_string()],
+                true,
+                false,
+                10,
+                Some(60),
+                false,
+                5,
+                "live-fifo-2",
+                "cmd-2",
+                &TicketMeta::default(),
+            );
+            let _ = tx2.send(res);
+        });
+
+        let enq_dl = Instant::now() + Duration::from_secs(5);
+        loop {
+            let seq2: Option<i64> = locker
+                .query_row(
+                    "SELECT seq FROM resource_tickets WHERE owner = 'live-fifo-2' AND state = 'queued'",
+                    [],
+                    |r| r.get(0),
+                )
+                .optional()
+                .unwrap();
+            if let Some(s) = seq2 {
+                assert_eq!(s, 2);
+                break;
+            }
+            assert!(Instant::now() < enq_dl, "waiter #2 never enqueued");
+            thread::sleep(Duration::from_millis(10));
+        }
+
+        // Spawn live competing Waiter #3 actively polling behind #2 (no backfill eligible).
+        let ws3 = Workspace::load_from_root(ws.repo_root.clone()).unwrap();
+        let db3 = ws.db_path.clone();
+        let (tx3, rx3) = std::sync::mpsc::channel();
+        let h3 = thread::spawn(move || {
+            let mut wconn = open_short_busy_conn(&db3, 25);
+            let res = acquire_ticket_with_meta(
+                &ws3,
+                &mut wconn,
+                &["gpu0".to_string()],
+                true,
+                false,
+                10,
+                None,
+                true,
+                5,
+                "live-fifo-3",
+                "cmd-3",
+                &TicketMeta::default(),
+            );
+            let _ = tx3.send(res);
+        });
+
+        let enq_dl3 = Instant::now() + Duration::from_secs(5);
+        loop {
+            let seq3: Option<i64> = locker
+                .query_row(
+                    "SELECT seq FROM resource_tickets WHERE owner = 'live-fifo-3' AND state = 'queued'",
+                    [],
+                    |r| r.get(0),
+                )
+                .optional()
+                .unwrap();
+            if let Some(s) = seq3 {
+                assert_eq!(s, 3);
+                break;
+            }
+            assert!(Instant::now() < enq_dl3, "waiter #3 never enqueued");
+            thread::sleep(Duration::from_millis(10));
+        }
+
+        // Hold BEGIN IMMEDIATE longer than 25ms and kill holder #1 so BOTH #2 and #3 actively
+        // detect the dead holder, enter BEGIN IMMEDIATE, and hit SQLITE_BUSY backoff.
+        let write_tx = locker
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .unwrap();
+        holder_child.kill_and_wait();
+
+        assert!(
+            matches!(rx2.recv_timeout(Duration::from_millis(500)), Err(std::sync::mpsc::RecvTimeoutError::Timeout)),
+            "waiter #2 must survive BUSY backoff"
+        );
+        assert!(
+            matches!(rx3.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty)),
+            "waiter #3 must not finish while DB is locked"
+        );
+        write_tx.commit().unwrap();
+
+        // Waiter #2 MUST win first once the lock clears, and live competing Waiter #3 MUST NOT
+        // be granted ahead of #2 while #2 holds the lease!
+        let grant2 = rx2
+            .recv_timeout(Duration::from_secs(5))
+            .expect("waiter #2 must acquire lease first once lock clears")
+            .expect("waiter #2 must succeed")
+            .expect("waiter #2 must get GrantInfo");
+        h2.join().unwrap();
+        assert_eq!(grant2.ticket_seq, 2);
+
+        // Confirm live Waiter #3 is STILL queued while #2 holds gpu0.
+        assert!(
+            matches!(rx3.recv_timeout(Duration::from_millis(400)), Err(std::sync::mpsc::RecvTimeoutError::Timeout)),
+            "live competing waiter #3 must never grant ahead of #2"
+        );
+        let state3: String = locker
+            .query_row("SELECT state FROM resource_tickets WHERE seq = 3", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(state3, "queued");
+
+        // Now release #2 and confirm Waiter #3 wins second!
+        release_ticket(&mut locker, grant2.ticket_seq).unwrap();
+        let grant3 = rx3
+            .recv_timeout(Duration::from_secs(5))
+            .expect("waiter #3 must acquire lease once #2 releases")
+            .expect("waiter #3 must succeed")
+            .expect("waiter #3 must get GrantInfo");
+        h3.join().unwrap();
+        assert_eq!(grant3.ticket_seq, 3);
+        release_ticket(&mut locker, grant3.ticket_seq).unwrap();
+    }
+
+    #[test]
+    fn test_idle_wait_polling_does_not_bump_data_version_or_take_write_locks() {
+        let (_tmp, ws) = make_item85_test_workspace();
+        let observer = crate::db::open_workspace_db(&ws).unwrap();
+        let mut holder = SleepChildGuard::spawn();
+
+        // Ticket #1 holds gpu0 via a live non-ancestor process.
+        observer
+            .execute(
+                "INSERT INTO resource_tickets (
+                    seq, resources_json, exclusive, is_gate, state, pid, pid_start_ticks,
+                    owner, command, created_at, granted_at
+                 ) VALUES (1, '[\"gpu0\"]', 1, 0, 'held', ?1, ?2, 'idle-holder', 'sleep', ?3, ?3)",
+                params![holder.pid, holder.ticks, now_iso()],
+            )
+            .unwrap();
+        observer
+            .execute(
+                "INSERT INTO resource_allocations (ticket_seq, resource, slot_index) VALUES (1, 'gpu0', 0)",
+                [],
+            )
+            .unwrap();
+
+        // Spawn live waiter #2 that polls every 250ms while #1 holds gpu0.
+        let ws_wait = Workspace::load_from_root(ws.repo_root.clone()).unwrap();
+        let db_wait = ws.db_path.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let h = thread::spawn(move || {
+            let mut wconn = crate::db::open_db(&db_wait).unwrap();
+            let res = acquire_ticket_with_meta(
+                &ws_wait,
+                &mut wconn,
+                &["gpu0".to_string()],
+                true,
+                false,
+                10,
+                Some(60),
+                false,
+                5,
+                "idle-poll-waiter",
+                "cmd",
+                &TicketMeta::default(),
+            );
+            let _ = tx.send(res);
+        });
+
+        // Wait until ticket #2 is enqueued in SQLite.
+        let enq_dl = Instant::now() + Duration::from_secs(5);
+        loop {
+            let found: Option<i64> = observer
+                .query_row(
+                    "SELECT seq FROM resource_tickets WHERE owner = 'idle-poll-waiter' AND state = 'queued'",
+                    [],
+                    |r| r.get(0),
+                )
+                .optional()
+                .unwrap();
+            if found.is_some() {
+                break;
+            }
+            assert!(Instant::now() < enq_dl, "idle waiter never enqueued");
+            thread::sleep(Duration::from_millis(10));
+        }
+
+        // Snapshot PRAGMA data_version after enqueue and let the waiter run across >=3 idle
+        // 250ms poll ticks -> data_version must remain completely unchanged!
+        let dv_before: i64 = observer
+            .query_row("PRAGMA data_version", [], |r| r.get(0))
+            .unwrap();
+        thread::sleep(Duration::from_millis(900));
+        let dv_after_idle: i64 = observer
+            .query_row("PRAGMA data_version", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(
+            dv_after_idle, dv_before,
+            "PRAGMA data_version must not change across multiple idle poll ticks"
+        );
+
+        // Also prove zero write locks are taken on idle poll checks while another connection
+        // holds an active BEGIN IMMEDIATE write lock (busy_timeout = 0ms!).
+        let mut locker = crate::db::open_db(&ws.db_path).unwrap();
+        let write_tx = locker
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .unwrap();
+        let mut zero_busy_conn = open_short_busy_conn(&ws.db_path, 0);
+        for _ in 0..5 {
+            assert!(!can_ticket_grant_now(
+                &ws,
+                &mut zero_busy_conn,
+                2,
+                &["gpu0".to_string()],
+                true,
+                false,
+                Some(60),
+                false,
+                5,
+                &HashSet::new(),
+            )
+            .expect("idle can_ticket_grant_now must not take a write lock"));
+            assert!(try_grant_ticket(
+                &ws,
+                &mut zero_busy_conn,
+                2,
+                &["gpu0".to_string()],
+                true,
+                false,
+                Some(60),
+                false,
+                5,
+                &HashSet::new(),
+                None,
+                None,
+            )
+            .expect("idle try_grant_ticket must not take a write lock")
+            .is_none());
+        }
+        drop(write_tx);
+        let dv_after_locked: i64 = observer
+            .query_row("PRAGMA data_version", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(dv_after_locked, dv_before);
+
+        // Clean up by releasing holder #1 so waiter #2 completes cleanly.
+        holder.kill_and_wait();
+        let grant = rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("waiter should acquire after holder dies")
+            .expect("acquire must succeed")
+            .expect("must get GrantInfo");
+        h.join().unwrap();
+        assert_eq!(grant.ticket_seq, 2);
+        release_ticket(&mut locker, grant.ticket_seq).unwrap();
+    }
+
+    #[test]
+    fn test_grant_never_commits_after_wait_deadline_expires() {
+        let (_tmp, ws) = make_item85_test_workspace();
+        let locker = crate::db::open_workspace_db(&ws).unwrap();
+        let (pid, ticks) = current_pid_and_ticks();
+        locker
+            .execute(
+                "INSERT INTO resource_tickets (
+                    seq, resources_json, exclusive, is_gate, state, pid, pid_start_ticks,
+                    owner, command, created_at
+                 ) VALUES (1, '[\"gpu0\"]', 1, 0, 'queued', ?1, ?2, 'late-grant', 'cmd', ?3)",
+                params![pid, ticks, now_iso()],
+            )
+            .unwrap();
+
+        // Slot is physically free, but grant_deadline is already in the past -> try_grant_ticket
+        // MUST NOT commit a grant!
+        let expired = Instant::now() - Duration::from_millis(1);
+        let mut conn = crate::db::open_db(&ws.db_path).unwrap();
+        let grant = try_grant_ticket(
+            &ws,
+            &mut conn,
+            1,
+            &["gpu0".to_string()],
+            true,
+            false,
+            Some(60),
+            false,
+            5,
+            &HashSet::new(),
+            None,
+            Some(expired),
+        )
+        .unwrap();
+        assert!(grant.is_none(), "grant must never commit once deadline has expired");
+        let state: String = locker
+            .query_row("SELECT state FROM resource_tickets WHERE seq = 1", [], |r| r.get(0))
+            .unwrap();
+        let allocs: i64 = locker
+            .query_row("SELECT COUNT(*) FROM resource_allocations", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(state, "queued");
+        assert_eq!(allocs, 0);
     }
 }

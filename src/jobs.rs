@@ -29,6 +29,10 @@ const JOB_SELECT_COLS: &str = "id, name, unit_name, host, peer_id, item_id, work
                 remote_units_dir, retried_from_job_id";
 
 const EXIT_REMOTE_CLAIM_FENCED: i32 = 85;
+const REMOTE_EXEC_BUSY_MAX_RETRIES: u32 = 16;
+const REMOTE_EXEC_BUSY_MAX_WAIT: Duration = Duration::from_secs(30);
+const TERMINAL_NOTIFY_BUSY_MAX_RETRIES: u32 = 8;
+const TERMINAL_NOTIFY_BUSY_MAX_WAIT: Duration = Duration::from_secs(10);
 static REMOTE_RECEIVED_SIGNAL: AtomicI32 = AtomicI32::new(0);
 static C1_COMPAT_SIGNAL: AtomicI32 = AtomicI32::new(0);
 static COLLECTOR_ROTATE_IDX: AtomicUsize = AtomicUsize::new(0);
@@ -2102,6 +2106,7 @@ enum PreCheckTransition {
     },
 }
 
+#[derive(Debug)]
 enum FenceTransition {
     CanceledBeforeDispatch,
     Fenced {
@@ -2111,6 +2116,58 @@ enum FenceTransition {
         exclusive: bool,
         release_by_epoch: Option<f64>,
     },
+}
+
+fn retry_remote_exec_db_op<T, F>(conn: &Connection, mut op: F) -> Result<T>
+where
+    F: FnMut() -> Result<T>,
+{
+    let deadline = Instant::now() + REMOTE_EXEC_BUSY_MAX_WAIT;
+    db::retry_sqlite_busy_bounded_with_sleep(
+        REMOTE_EXEC_BUSY_MAX_RETRIES,
+        REMOTE_EXEC_BUSY_MAX_WAIT,
+        db::SQLITE_BUSY_RETRY_BASE,
+        db::SQLITE_BUSY_RETRY_MAX,
+        |dur| db::sleep_interruptible_flag(dur, &REMOTE_RECEIVED_SIGNAL),
+        || {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            let _busy_guard = db::BusyTimeoutRefGuard::clamp(conn, remaining);
+            op()
+        },
+    )
+}
+
+fn open_remote_exec_db(ws: &Workspace) -> Result<Connection> {
+    let deadline = Instant::now() + REMOTE_EXEC_BUSY_MAX_WAIT;
+    db::retry_sqlite_busy_bounded_with_sleep(
+        REMOTE_EXEC_BUSY_MAX_RETRIES,
+        REMOTE_EXEC_BUSY_MAX_WAIT,
+        db::SQLITE_BUSY_RETRY_BASE,
+        db::SQLITE_BUSY_RETRY_MAX,
+        |dur| db::sleep_interruptible_flag(dur, &REMOTE_RECEIVED_SIGNAL),
+        || {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            db::open_workspace_db_with_busy_cap(ws, remaining)
+        },
+    )
+}
+
+fn retry_terminal_notify_write<T, F>(conn: &Connection, mut op: F) -> Result<T>
+where
+    F: FnMut() -> Result<T>,
+{
+    let deadline = Instant::now() + TERMINAL_NOTIFY_BUSY_MAX_WAIT;
+    db::retry_sqlite_busy_bounded(
+        TERMINAL_NOTIFY_BUSY_MAX_RETRIES,
+        TERMINAL_NOTIFY_BUSY_MAX_WAIT,
+        db::SQLITE_BUSY_RETRY_BASE,
+        db::SQLITE_BUSY_RETRY_MAX,
+        || {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            let _busy_guard = db::BusyTimeoutRefGuard::clamp(conn, remaining);
+            op()
+        },
+    )
 }
 
 /// Pre-dispatch validation (ZERO SSH): verify held ticket ownership, slot allocations, and
@@ -2130,121 +2187,123 @@ fn precheck_remote_dispatch(
     let expected_unit = format!("{}.service", args.unit_base);
     let ancestors: HashSet<(i64, i64)> = ancestor_pids(std::process::id() as i64).into_iter().collect();
 
-    let tx = ImmediateTx::begin(conn)?;
-    let job = get_job(conn, args.job_id)?;
-    if effective_exec_mode(&job) != "remote_supervised" {
-        bail!(
-            "refusing _remote-exec for job #{}: exec_mode is '{}', expected 'remote_supervised'",
-            job.id,
-            effective_exec_mode(&job)
-        );
-    }
-    if job.host != args.host || job.unit_name != expected_unit {
-        bail!(
-            "refusing _remote-exec for job #{}: expected host='{}' unit='{}', got host='{}' unit='{}'",
-            job.id,
-            job.host,
-            job.unit_name,
-            args.host,
-            expected_unit
-        );
-    }
-    let required_locks: Vec<String> = serde_json::from_str(&job.locks_json)
-        .with_context(|| format!("invalid locks_json for job #{}", job.id))?;
-    if required_locks.is_empty() {
-        bail!("refusing _remote-exec for job #{}: no required locks recorded", job.id);
-    }
-
-    let ticket_row: Option<(String, i64, i64, i64, Option<i64>)> = conn
-        .query_row(
-            "SELECT state, pid, pid_start_ticks, exclusive, fenced_job_id
-               FROM resource_tickets
-              WHERE seq = ?1",
-            params![ticket_seq],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
-        )
-        .optional()?;
-    let Some((t_state, t_pid, t_ticks, t_excl_i, t_fenced)) = ticket_row else {
-        bail!("refusing _remote-exec: resource ticket #{ticket_seq} not found");
-    };
-    if t_state != "held" {
-        bail!(
-            "refusing _remote-exec: resource ticket #{ticket_seq} is in state '{t_state}', expected 'held'"
-        );
-    }
-    if !ancestors.contains(&(t_pid, t_ticks)) {
-        bail!(
-            "refusing _remote-exec: ticket #{ticket_seq} belongs to PID {t_pid} which is not a live ancestor of this process"
-        );
-    }
-    if let Some(other_job) = t_fenced {
-        if other_job != job.id {
+    retry_remote_exec_db_op(conn, || {
+        let tx = ImmediateTx::begin(conn)?;
+        let job = get_job(conn, args.job_id)?;
+        if effective_exec_mode(&job) != "remote_supervised" {
             bail!(
-                "refusing _remote-exec: ticket #{ticket_seq} is already fenced to job #{other_job}"
+                "refusing _remote-exec for job #{}: exec_mode is '{}', expected 'remote_supervised'",
+                job.id,
+                effective_exec_mode(&job)
             );
         }
-    }
-    let t_exclusive = t_excl_i != 0;
-    if args.exclusive && !t_exclusive {
-        bail!(
-            "refusing _remote-exec: job #{} requires exclusive hold but ticket #{ticket_seq} is non-exclusive",
-            job.id
-        );
-    }
-
-    let mut alloc_counts: HashMap<String, usize> = HashMap::new();
-    {
-        let mut stmt = conn.prepare(
-            "SELECT resource, COUNT(*) FROM resource_allocations WHERE ticket_seq = ?1 GROUP BY resource",
-        )?;
-        let rows = stmt.query_map(params![ticket_seq], |r| {
-            Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)? as usize))
-        })?;
-        for row in rows {
-            let (res, cnt) = row?;
-            alloc_counts.insert(res, cnt);
+        if job.host != args.host || job.unit_name != expected_unit {
+            bail!(
+                "refusing _remote-exec for job #{}: expected host='{}' unit='{}', got host='{}' unit='{}'",
+                job.id,
+                job.host,
+                job.unit_name,
+                args.host,
+                expected_unit
+            );
         }
-    }
-    for req in &required_locks {
-        let held_cnt = alloc_counts.get(req).copied().unwrap_or(0);
-        let needed = if args.exclusive {
-            ws.resource_capacity(req)
-        } else {
-            1
+        let required_locks: Vec<String> = serde_json::from_str(&job.locks_json)
+            .with_context(|| format!("invalid locks_json for job #{}", job.id))?;
+        if required_locks.is_empty() {
+            bail!("refusing _remote-exec for job #{}: no required locks recorded", job.id);
+        }
+
+        let ticket_row: Option<(String, i64, i64, i64, Option<i64>)> = conn
+            .query_row(
+                "SELECT state, pid, pid_start_ticks, exclusive, fenced_job_id
+                   FROM resource_tickets
+                  WHERE seq = ?1",
+                params![ticket_seq],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            )
+            .optional()?;
+        let Some((t_state, t_pid, t_ticks, t_excl_i, t_fenced)) = ticket_row else {
+            bail!("refusing _remote-exec: resource ticket #{ticket_seq} not found");
         };
-        if held_cnt < needed {
+        if t_state != "held" {
             bail!(
-                "refusing _remote-exec: ticket #{ticket_seq} holds {held_cnt} slot(s) on '{req}', requires {needed}"
+                "refusing _remote-exec: resource ticket #{ticket_seq} is in state '{t_state}', expected 'held'"
             );
         }
-    }
+        if !ancestors.contains(&(t_pid, t_ticks)) {
+            bail!(
+                "refusing _remote-exec: ticket #{ticket_seq} belongs to PID {t_pid} which is not a live ancestor of this process"
+            );
+        }
+        if let Some(other_job) = t_fenced {
+            if other_job != job.id {
+                bail!(
+                    "refusing _remote-exec: ticket #{ticket_seq} is already fenced to job #{other_job}"
+                );
+            }
+        }
+        let t_exclusive = t_excl_i != 0;
+        if args.exclusive && !t_exclusive {
+            bail!(
+                "refusing _remote-exec: job #{} requires exclusive hold but ticket #{ticket_seq} is non-exclusive",
+                job.id
+            );
+        }
 
-    let canceled = job.cancel_requested
-        || job.status != "running"
-        || matches!(
-            job.remote_phase.as_deref(),
-            Some("stopping") | Some("terminal")
-        )
-        || REMOTE_RECEIVED_SIGNAL.load(Ordering::SeqCst) != 0;
-    if canceled {
-        let now = now_iso();
-        conn.execute(
-            "UPDATE jobs
-                SET status = CASE WHEN status = 'running' THEN 'stopped' ELSE status END,
-                    remote_phase = 'terminal',
-                    finished_at = COALESCE(finished_at, ?1),
-                    last_checked_at = ?1
-              WHERE id = ?2",
-            params![now, job.id],
-        )?;
+        let mut alloc_counts: HashMap<String, usize> = HashMap::new();
+        {
+            let mut stmt = conn.prepare(
+                "SELECT resource, COUNT(*) FROM resource_allocations WHERE ticket_seq = ?1 GROUP BY resource",
+            )?;
+            let rows = stmt.query_map(params![ticket_seq], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)? as usize))
+            })?;
+            for row in rows {
+                let (res, cnt) = row?;
+                alloc_counts.insert(res, cnt);
+            }
+        }
+        for req in &required_locks {
+            let held_cnt = alloc_counts.get(req).copied().unwrap_or(0);
+            let needed = if args.exclusive {
+                ws.resource_capacity(req)
+            } else {
+                1
+            };
+            if held_cnt < needed {
+                bail!(
+                    "refusing _remote-exec: ticket #{ticket_seq} holds {held_cnt} slot(s) on '{req}', requires {needed}"
+                );
+            }
+        }
+
+        let canceled = job.cancel_requested
+            || job.status != "running"
+            || matches!(
+                job.remote_phase.as_deref(),
+                Some("stopping") | Some("terminal")
+            )
+            || REMOTE_RECEIVED_SIGNAL.load(Ordering::SeqCst) != 0;
+        if canceled {
+            let now = now_iso();
+            conn.execute(
+                "UPDATE jobs
+                    SET status = CASE WHEN status = 'running' THEN 'stopped' ELSE status END,
+                        remote_phase = 'terminal',
+                        finished_at = COALESCE(finished_at, ?1),
+                        last_checked_at = ?1
+                  WHERE id = ?2",
+                params![now, job.id],
+            )?;
+            tx.commit()?;
+            return Ok(PreCheckTransition::CanceledBeforeDispatch);
+        }
+
         tx.commit()?;
-        return Ok(PreCheckTransition::CanceledBeforeDispatch);
-    }
-
-    tx.commit()?;
-    Ok(PreCheckTransition::ReadyToDispatch {
-        ticket_seq,
-        existing_remote_units_dir: job.remote_units_dir,
+        Ok(PreCheckTransition::ReadyToDispatch {
+            ticket_seq,
+            existing_remote_units_dir: job.remote_units_dir,
+        })
     })
 }
 
@@ -2263,150 +2322,152 @@ fn validate_and_fence_remote_dispatch(
     let expected_unit = format!("{}.service", args.unit_base);
     let ancestors: HashSet<(i64, i64)> = ancestor_pids(std::process::id() as i64).into_iter().collect();
 
-    let tx = ImmediateTx::begin(conn)?;
-    let job = get_job(conn, args.job_id)?;
-    if effective_exec_mode(&job) != "remote_supervised" {
-        bail!(
-            "refusing _remote-exec for job #{}: exec_mode is '{}', expected 'remote_supervised'",
-            job.id,
-            effective_exec_mode(&job)
-        );
-    }
-    if job.host != args.host || job.unit_name != expected_unit {
-        bail!(
-            "refusing _remote-exec for job #{}: expected host='{}' unit='{}', got host='{}' unit='{}'",
-            job.id,
-            job.host,
-            job.unit_name,
-            args.host,
-            expected_unit
-        );
-    }
-    let required_locks: Vec<String> = serde_json::from_str(&job.locks_json)
-        .with_context(|| format!("invalid locks_json for job #{}", job.id))?;
-    if required_locks.is_empty() {
-        bail!("refusing _remote-exec for job #{}: no required locks recorded", job.id);
-    }
-
-    // Validate live held ticket, ancestor ownership, fencing exclusivity, and slot allocations.
-    let ticket_row: Option<(String, i64, i64, i64, Option<i64>, Option<f64>)> = conn
-        .query_row(
-            "SELECT state, pid, pid_start_ticks, exclusive, fenced_job_id, release_by_epoch
-               FROM resource_tickets
-              WHERE seq = ?1",
-            params![ticket_seq],
-            |r| {
-                Ok((
-                    r.get(0)?,
-                    r.get(1)?,
-                    r.get(2)?,
-                    r.get(3)?,
-                    r.get(4)?,
-                    r.get(5)?,
-                ))
-            },
-        )
-        .optional()?;
-    let Some((t_state, t_pid, t_ticks, t_excl_i, t_fenced, t_release_by)) = ticket_row else {
-        bail!("refusing _remote-exec: resource ticket #{ticket_seq} not found");
-    };
-    if t_state != "held" {
-        bail!(
-            "refusing _remote-exec: resource ticket #{ticket_seq} is in state '{t_state}', expected 'held'"
-        );
-    }
-    if !ancestors.contains(&(t_pid, t_ticks)) {
-        bail!(
-            "refusing _remote-exec: ticket #{ticket_seq} belongs to PID {t_pid} which is not a live ancestor of this process"
-        );
-    }
-    if let Some(other_job) = t_fenced {
-        if other_job != job.id {
+    retry_remote_exec_db_op(conn, || {
+        let tx = ImmediateTx::begin(conn)?;
+        let job = get_job(conn, args.job_id)?;
+        if effective_exec_mode(&job) != "remote_supervised" {
             bail!(
-                "refusing _remote-exec: ticket #{ticket_seq} is already fenced to job #{other_job}"
+                "refusing _remote-exec for job #{}: exec_mode is '{}', expected 'remote_supervised'",
+                job.id,
+                effective_exec_mode(&job)
             );
         }
-    }
-    let t_exclusive = t_excl_i != 0;
-    if args.exclusive && !t_exclusive {
-        bail!(
-            "refusing _remote-exec: job #{} requires exclusive hold but ticket #{ticket_seq} is non-exclusive",
-            job.id
-        );
-    }
-
-    let mut alloc_slots: BTreeMap<String, Vec<i64>> = BTreeMap::new();
-    {
-        let mut stmt = conn.prepare(
-            "SELECT resource, slot_index FROM resource_allocations WHERE ticket_seq = ?1 ORDER BY resource, slot_index",
-        )?;
-        let rows = stmt.query_map(params![ticket_seq], |r| {
-            Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
-        })?;
-        for row in rows {
-            let (res, slot) = row?;
-            alloc_slots.entry(res).or_default().push(slot);
+        if job.host != args.host || job.unit_name != expected_unit {
+            bail!(
+                "refusing _remote-exec for job #{}: expected host='{}' unit='{}', got host='{}' unit='{}'",
+                job.id,
+                job.host,
+                job.unit_name,
+                args.host,
+                expected_unit
+            );
         }
-    }
-    for req in &required_locks {
-        let held_cnt = alloc_slots.get(req).map(Vec::len).unwrap_or(0);
-        let needed = if args.exclusive {
-            ws.resource_capacity(req)
-        } else {
-            1
+        let required_locks: Vec<String> = serde_json::from_str(&job.locks_json)
+            .with_context(|| format!("invalid locks_json for job #{}", job.id))?;
+        if required_locks.is_empty() {
+            bail!("refusing _remote-exec for job #{}: no required locks recorded", job.id);
+        }
+
+        // Validate live held ticket, ancestor ownership, fencing exclusivity, and slot allocations.
+        let ticket_row: Option<(String, i64, i64, i64, Option<i64>, Option<f64>)> = conn
+            .query_row(
+                "SELECT state, pid, pid_start_ticks, exclusive, fenced_job_id, release_by_epoch
+                   FROM resource_tickets
+                  WHERE seq = ?1",
+                params![ticket_seq],
+                |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        r.get(5)?,
+                    ))
+                },
+            )
+            .optional()?;
+        let Some((t_state, t_pid, t_ticks, t_excl_i, t_fenced, t_release_by)) = ticket_row else {
+            bail!("refusing _remote-exec: resource ticket #{ticket_seq} not found");
         };
-        if held_cnt < needed {
+        if t_state != "held" {
             bail!(
-                "refusing _remote-exec: ticket #{ticket_seq} holds {held_cnt} slot(s) on '{req}', requires {needed}"
+                "refusing _remote-exec: resource ticket #{ticket_seq} is in state '{t_state}', expected 'held'"
             );
         }
-    }
+        if !ancestors.contains(&(t_pid, t_ticks)) {
+            bail!(
+                "refusing _remote-exec: ticket #{ticket_seq} belongs to PID {t_pid} which is not a live ancestor of this process"
+            );
+        }
+        if let Some(other_job) = t_fenced {
+            if other_job != job.id {
+                bail!(
+                    "refusing _remote-exec: ticket #{ticket_seq} is already fenced to job #{other_job}"
+                );
+            }
+        }
+        let t_exclusive = t_excl_i != 0;
+        if args.exclusive && !t_exclusive {
+            bail!(
+                "refusing _remote-exec: job #{} requires exclusive hold but ticket #{ticket_seq} is non-exclusive",
+                job.id
+            );
+        }
 
-    // Atomic cancel check BEFORE fencing or spawning remote unit!
-    let canceled = job.cancel_requested
-        || job.status != "running"
-        || matches!(
-            job.remote_phase.as_deref(),
-            Some("stopping") | Some("terminal")
-        )
-        || REMOTE_RECEIVED_SIGNAL.load(Ordering::SeqCst) != 0;
-    if canceled {
+        let mut alloc_slots: BTreeMap<String, Vec<i64>> = BTreeMap::new();
+        {
+            let mut stmt = conn.prepare(
+                "SELECT resource, slot_index FROM resource_allocations WHERE ticket_seq = ?1 ORDER BY resource, slot_index",
+            )?;
+            let rows = stmt.query_map(params![ticket_seq], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
+            })?;
+            for row in rows {
+                let (res, slot) = row?;
+                alloc_slots.entry(res).or_default().push(slot);
+            }
+        }
+        for req in &required_locks {
+            let held_cnt = alloc_slots.get(req).map(Vec::len).unwrap_or(0);
+            let needed = if args.exclusive {
+                ws.resource_capacity(req)
+            } else {
+                1
+            };
+            if held_cnt < needed {
+                bail!(
+                    "refusing _remote-exec: ticket #{ticket_seq} holds {held_cnt} slot(s) on '{req}', requires {needed}"
+                );
+            }
+        }
+
+        // Atomic cancel check BEFORE fencing or spawning remote unit!
+        let canceled = job.cancel_requested
+            || job.status != "running"
+            || matches!(
+                job.remote_phase.as_deref(),
+                Some("stopping") | Some("terminal")
+            )
+            || REMOTE_RECEIVED_SIGNAL.load(Ordering::SeqCst) != 0;
+        if canceled {
+            let now = now_iso();
+            conn.execute(
+                "UPDATE jobs
+                    SET status = CASE WHEN status = 'running' THEN 'stopped' ELSE status END,
+                        remote_phase = 'terminal',
+                        finished_at = COALESCE(finished_at, ?1),
+                        last_checked_at = ?1
+                  WHERE id = ?2",
+                params![now, job.id],
+            )?;
+            tx.commit()?;
+            return Ok(FenceTransition::CanceledBeforeDispatch);
+        }
+
+        // Atomically fence the held ticket and persist the immutable remote_units_dir BEFORE spawning SSH.
         let now = now_iso();
         conn.execute(
+            "UPDATE resource_tickets SET fenced_job_id = ?1 WHERE seq = ?2 AND state = 'held'",
+            params![job.id, ticket_seq],
+        )?;
+        conn.execute(
             "UPDATE jobs
-                SET status = CASE WHEN status = 'running' THEN 'stopped' ELSE status END,
-                    remote_phase = 'terminal',
-                    finished_at = COALESCE(finished_at, ?1),
-                    last_checked_at = ?1
-              WHERE id = ?2",
-            params![now, job.id],
+                SET ticket_seq = ?1,
+                    remote_phase = 'dispatching',
+                    remote_units_dir = COALESCE(remote_units_dir, ?2),
+                    last_checked_at = ?3
+              WHERE id = ?4",
+            params![ticket_seq, remote_units_dir, now, job.id],
         )?;
         tx.commit()?;
-        return Ok(FenceTransition::CanceledBeforeDispatch);
-    }
-
-    // Atomically fence the held ticket and persist the immutable remote_units_dir BEFORE spawning SSH.
-    let now = now_iso();
-    conn.execute(
-        "UPDATE resource_tickets SET fenced_job_id = ?1 WHERE seq = ?2 AND state = 'held'",
-        params![job.id, ticket_seq],
-    )?;
-    conn.execute(
-        "UPDATE jobs
-            SET ticket_seq = ?1,
-                remote_phase = 'dispatching',
-                remote_units_dir = COALESCE(remote_units_dir, ?2),
-                last_checked_at = ?3
-          WHERE id = ?4",
-        params![ticket_seq, remote_units_dir, now, job.id],
-    )?;
-    tx.commit()?;
-    Ok(FenceTransition::Fenced {
-        ticket_seq,
-        locks: required_locks,
-        alloc_slots,
-        exclusive: t_exclusive,
-        release_by_epoch: t_release_by,
+        Ok(FenceTransition::Fenced {
+            ticket_seq,
+            locks: required_locks,
+            alloc_slots,
+            exclusive: t_exclusive,
+            release_by_epoch: t_release_by,
+        })
     })
 }
 
@@ -2529,7 +2590,7 @@ pub fn exec_remote_supervised(ws: &Workspace, args: RemoteExecArgs) -> Result<i3
         // A row queued before `job run` mapped `--host <this machine>` to a local job: launching it
         // would reuse this supervisor's own unit name and wait on itself. Fail it now, before any
         // fence, so `resource exec` releases the lease when we exit.
-        let conn = db::open_workspace_db(ws)?;
+        let conn = open_remote_exec_db(ws)?;
         let _ = finalize_fenced_remote_job_atomic(ws, &conn, args.job_id, None, "failed", 1);
         bail!(
             "job #{}: --host {} is this machine; rerun it without --host (a local job) instead of over SSH",
@@ -2544,7 +2605,16 @@ pub fn exec_remote_supervised(ws: &Workspace, args: RemoteExecArgs) -> Result<i3
     // `reconcile_fenced_remote_job` (matching systemd `KillMode=control-group` crash semantics).
     let initial_ppid = unsafe { libc::getppid() };
 
-    let conn = db::open_workspace_db(ws)?;
+    let conn = match open_remote_exec_db(ws) {
+        Ok(c) => c,
+        Err(err) => {
+            let sig = REMOTE_RECEIVED_SIGNAL.load(Ordering::SeqCst);
+            if sig != 0 {
+                return Ok(128 + sig);
+            }
+            return Err(err);
+        }
+    };
     let (pre_ticket_seq, existing_remote_units_dir) =
         match precheck_remote_dispatch(ws, &conn, &args)? {
             PreCheckTransition::CanceledBeforeDispatch => {
@@ -4247,27 +4317,27 @@ fn emit_job_terminal_notifications(
     status: &str,
     exit_code: i64,
 ) -> Result<()> {
-    log_event(
-        conn,
-        match status {
-            "succeeded" => "job.succeeded",
-            "stopped" => "job.stopped",
-            _ => "job.failed",
-        },
-        rec.peer_id.as_deref().unwrap_or("operator"),
-        &format!(
-            "Job #{} '{}' {} (exit={})",
-            rec.id, rec.name, status, exit_code
-        ),
-        Some(&serde_json::json!({
-            "job_id": rec.id,
-            "name": rec.name,
-            "host": rec.host,
-            "exit_code": exit_code,
-            "status": status,
-            "log_path": rec.log_path,
-        })),
-    )?;
+    let event_kind = match status {
+        "succeeded" => "job.succeeded",
+        "stopped" => "job.stopped",
+        _ => "job.failed",
+    };
+    let actor = rec.peer_id.as_deref().unwrap_or("operator");
+    let event_summary = format!(
+        "Job #{} '{}' {} (exit={})",
+        rec.id, rec.name, status, exit_code
+    );
+    let event_details = serde_json::json!({
+        "job_id": rec.id,
+        "name": rec.name,
+        "host": rec.host,
+        "exit_code": exit_code,
+        "status": status,
+        "log_path": rec.log_path,
+    });
+    retry_terminal_notify_write(conn, || {
+        log_event(conn, event_kind, actor, &event_summary, Some(&event_details))
+    })?;
 
     // Silent failures MUST wake their owner (and master if requested) so GPUs never sit idle!
     if status == "failed" {
@@ -4294,32 +4364,13 @@ fn emit_job_terminal_notifications(
         } else {
             body
         };
-        let _ = mail::send_mail(
-            ws,
-            conn,
-            mail::SendMailInput {
-                from_peer: "operator",
-                to_target: recipient,
-                kind: "alert",
-                priority: "high",
-                subject: &subj,
-                body: &body,
-                item_id: rec.item_id,
-                tier_hint: None,
-                thread_id: None,
-                // Item #123: no raw log chip. The subject and body name `job #<id>`, which the dashboard opens as the
-                // redacted job log.
-                artifact_path: None,
-                allow_nudge: true,
-            },
-        );
-        if rec.notify_master && recipient != ws.config.project.master {
-            let _ = mail::send_mail(
+        let _ = retry_terminal_notify_write(conn, || {
+            mail::send_mail(
                 ws,
                 conn,
                 mail::SendMailInput {
-                    from_peer: recipient,
-                    to_target: "master",
+                    from_peer: "operator",
+                    to_target: recipient,
                     kind: "alert",
                     priority: "high",
                     subject: &subj,
@@ -4327,10 +4378,33 @@ fn emit_job_terminal_notifications(
                     item_id: rec.item_id,
                     tier_hint: None,
                     thread_id: None,
+                    // Item #123: no raw log chip. The subject and body name `job #<id>`, which the dashboard opens as the
+                    // redacted job log.
                     artifact_path: None,
                     allow_nudge: true,
                 },
-            );
+            )
+        });
+        if rec.notify_master && recipient != ws.config.project.master {
+            let _ = retry_terminal_notify_write(conn, || {
+                mail::send_mail(
+                    ws,
+                    conn,
+                    mail::SendMailInput {
+                        from_peer: recipient,
+                        to_target: "master",
+                        kind: "alert",
+                        priority: "high",
+                        subject: &subj,
+                        body: &body,
+                        item_id: rec.item_id,
+                        tier_hint: None,
+                        thread_id: None,
+                        artifact_path: None,
+                        allow_nudge: true,
+                    },
+                )
+            });
         }
     }
     Ok(())
@@ -8869,5 +8943,242 @@ mod tests {
             "fresh/staging/dispatching remote_direct jobs must skip without invoking SSH (took {:?})",
             t0.elapsed()
         );
+    }
+
+    #[test]
+    fn test_validate_and_fence_remote_dispatch_survives_transient_sqlite_busy() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let root = tmp.path().join("repo");
+        std::fs::create_dir_all(root.join("peerswarm.state/work")).unwrap();
+        std::fs::write(
+            root.join("peerswarm.toml"),
+            r#"
+[project]
+name = "fence-busy-test"
+integration_branch = "dev"
+state_dir = "peerswarm.state"
+master = "agy"
+
+[peers.agy]
+cli = "agy"
+vendor = "google"
+model = "gemini-4-neon-xhigh"
+
+[resources]
+order = ["maxq"]
+
+[resources.definitions.maxq]
+capacity = 1
+ssh_host = "maxq"
+"#,
+        )
+        .unwrap();
+        let ws = Workspace::discover(Some(&root)).unwrap();
+        let mut locker = crate::db::open_workspace_db(&ws).unwrap();
+        let (pid, ticks) = current_pid_and_ticks();
+        let now = now_iso();
+
+        locker
+            .execute(
+                "INSERT INTO jobs (id, name, unit_name, host, peer_id, workdir, locks_json, command, log_path, exit_file, status, exec_mode, remote_phase, started_at)
+                 VALUES (1, 'remote-fence', 'peerswarm-rf.service', 'maxq', 'agy', '.', '[\"maxq\"]', 'true', 'log', 'exit', 'running', 'remote_supervised', 'starting', ?1)",
+                params![now],
+            )
+            .unwrap();
+        locker
+            .execute(
+                "INSERT INTO resource_tickets (seq, resources_json, exclusive, is_gate, state, pid, pid_start_ticks, owner, command, job_id, created_at, granted_at)
+                 VALUES (10, '[\"maxq\"]', 1, 0, 'held', ?1, ?2, 'agy', 'cmd', 1, ?3, ?3)",
+                params![pid, ticks, now],
+            )
+            .unwrap();
+        locker
+            .execute(
+                "INSERT INTO resource_allocations (ticket_seq, resource, slot_index) VALUES (10, 'maxq', 0)",
+                [],
+            )
+            .unwrap();
+
+        let args = RemoteExecArgs {
+            job_id: 1,
+            host: "maxq".to_string(),
+            unit_base: "peerswarm-rf".to_string(),
+            workdir: ".".to_string(),
+            expected_db: ws.db_path.clone(),
+            exclusive: true,
+            stop_grace_secs: 30,
+            command: vec!["true".to_string()],
+        };
+
+        // Hold BEGIN IMMEDIATE longer than the worker connection's 25ms busy_timeout.
+        let write_tx = locker
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .unwrap();
+        let ws_worker = Workspace::discover(Some(&root)).unwrap();
+        let db_path = ws.db_path.clone();
+        let args_worker = RemoteExecArgs {
+            job_id: args.job_id,
+            host: args.host.clone(),
+            unit_base: args.unit_base.clone(),
+            workdir: args.workdir.clone(),
+            expected_db: args.expected_db.clone(),
+            exclusive: args.exclusive,
+            stop_grace_secs: args.stop_grace_secs,
+            command: args.command.clone(),
+        };
+        let (tx, rx) = mpsc::channel();
+        let h = thread::spawn(move || {
+            let conn = crate::db::open_db(&db_path).unwrap();
+            conn.busy_timeout(Duration::from_millis(25)).unwrap();
+            let res = validate_and_fence_remote_dispatch(
+                &ws_worker,
+                &conn,
+                &args_worker,
+                10,
+                "/tmp/remote-units",
+            );
+            let _ = tx.send(res);
+        });
+
+        let early = rx.recv_timeout(Duration::from_millis(400));
+        assert!(
+            matches!(early, Err(mpsc::RecvTimeoutError::Timeout)),
+            "validate_and_fence_remote_dispatch must retry SQLITE_BUSY instead of failing early: {early:?}"
+        );
+        write_tx.commit().unwrap();
+
+        let transition = rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("validate_and_fence_remote_dispatch should finish after writer commits")
+            .expect("validate_and_fence_remote_dispatch must survive transient SQLITE_BUSY");
+        h.join().unwrap();
+
+        match transition {
+            FenceTransition::Fenced {
+                ticket_seq,
+                locks,
+                exclusive,
+                ..
+            } => {
+                assert_eq!(ticket_seq, 10);
+                assert_eq!(locks, vec!["maxq".to_string()]);
+                assert!(exclusive);
+            }
+            FenceTransition::CanceledBeforeDispatch => panic!("expected Fenced transition"),
+        }
+
+        let fenced_job_id: Option<i64> = locker
+            .query_row(
+                "SELECT fenced_job_id FROM resource_tickets WHERE seq = 10",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let (phase, units_dir): (Option<String>, Option<String>) = locker
+            .query_row(
+                "SELECT remote_phase, remote_units_dir FROM jobs WHERE id = 1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(fenced_job_id, Some(1));
+        assert_eq!(phase.as_deref(), Some("dispatching"));
+        assert_eq!(units_dir.as_deref(), Some("/tmp/remote-units"));
+    }
+
+    #[test]
+    fn test_emit_job_terminal_notifications_survives_transient_sqlite_busy() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let root = tmp.path().join("repo");
+        std::fs::create_dir_all(root.join("peerswarm.state/work")).unwrap();
+        std::fs::write(
+            root.join("peerswarm.toml"),
+            r#"
+[project]
+name = "notify-busy-test"
+integration_branch = "dev"
+state_dir = "peerswarm.state"
+master = "agy"
+
+[health]
+auto_nudge_on_mail = false
+
+[peers.agy]
+cli = "agy"
+vendor = "google"
+model = "gemini-4-neon-xhigh"
+
+[peers.codex]
+cli = "codex"
+vendor = "openai"
+model = "gpt-6.2-sol"
+"#,
+        )
+        .unwrap();
+        let ws = Workspace::discover(Some(&root)).unwrap();
+        let mut locker = crate::db::open_workspace_db(&ws).unwrap();
+        let (pid, ticks) = current_pid_and_ticks();
+        let now = now_iso();
+
+        locker
+            .execute(
+                "INSERT INTO jobs (id, name, unit_name, host, peer_id, workdir, locks_json, command, log_path, exit_file, status, notify_master, started_at)
+                 VALUES (1, 'busy-timeout-job', 'peerswarm-bt.service', 'local', 'codex', '.', '[\"gpu0\"]', 'true', 'log', 'exit', 'failed', 1, ?1)",
+                params![now],
+            )
+            .unwrap();
+        // Record an ungranted released ticket for job #1 so exit 75 attaches the lease-wait hint.
+        locker
+            .execute(
+                "INSERT INTO resource_tickets (seq, resources_json, exclusive, is_gate, state, pid, pid_start_ticks, owner, command, job_id, created_at, released_at)
+                 VALUES (5, '[\"gpu0\"]', 1, 0, 'released', ?1, ?2, 'codex', 'cmd', 1, ?3, ?3)",
+                params![pid, ticks, now],
+            )
+            .unwrap();
+        let rec = get_job(&locker, 1).unwrap();
+
+        let write_tx = locker
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .unwrap();
+        let ws_worker = Workspace::discover(Some(&root)).unwrap();
+        let db_path = ws.db_path.clone();
+        let (tx, rx) = mpsc::channel();
+        let h = thread::spawn(move || {
+            let conn = crate::db::open_db(&db_path).unwrap();
+            conn.busy_timeout(Duration::from_millis(25)).unwrap();
+            let res = emit_job_terminal_notifications(
+                &ws_worker,
+                &conn,
+                &rec,
+                "failed",
+                i64::from(resource::EXIT_WAIT_TIMEOUT),
+            );
+            let _ = tx.send(res);
+        });
+
+        let early = rx.recv_timeout(Duration::from_millis(400));
+        assert!(
+            matches!(early, Err(mpsc::RecvTimeoutError::Timeout)),
+            "emit_job_terminal_notifications must retry SQLITE_BUSY instead of dropping alerts: {early:?}"
+        );
+        write_tx.commit().unwrap();
+
+        rx.recv_timeout(Duration::from_secs(5))
+            .expect("emit_job_terminal_notifications should finish after writer commits")
+            .expect("emit_job_terminal_notifications must succeed after transient SQLITE_BUSY");
+        h.join().unwrap();
+
+        for peer in ["codex", "agy"] {
+            let inbox = mail::inbox(&locker, peer, true, 10).unwrap();
+            let alert = inbox
+                .iter()
+                .find(|m| m.kind == "alert" && m.subject.contains("busy-timeout-job"))
+                .unwrap_or_else(|| panic!("missing failure alert for peer '{peer}'"));
+            assert!(
+                alert.body.contains("Exit 75 can indicate lease wait expiry"),
+                "expected exit-75 lease wait expiry hint in alert for '{peer}': {}",
+                alert.body
+            );
+        }
     }
 }

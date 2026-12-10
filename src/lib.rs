@@ -85,6 +85,7 @@ fn run_worker(ws: &Workspace, json_mode: bool, command: Commands) -> Result<i32>
                         locks: a.locks,
                         exclusive: a.exclusive,
                         wait_secs: a.wait,
+                        wait_deadline: None,
                         max_run_secs: a.max_run,
                         no_backfill: a.no_backfill,
                         stop_grace_secs: a.stop_grace,
@@ -120,6 +121,7 @@ fn run_worker(ws: &Workspace, json_mode: bool, command: Commands) -> Result<i32>
                         probe_ssh: a.probe_ssh,
                         exclusive: a.exclusive,
                         wait_secs: a.wait,
+                        wait_deadline: None,
                         max_run_secs: a.max_run,
                         stop_grace_secs: a.stop_grace,
                         is_gate: a.gate,
@@ -2467,7 +2469,48 @@ pub fn run(cli: Cli) -> Result<i32> {
                 }
                 return Ok(0);
             }
-            let mut conn = db::open_workspace_db(&ws)?;
+            let wait_secs_opt: Option<u64> = match &cmd {
+                ResourceCmd::Exec(a) => Some(a.wait),
+                ResourceCmd::Hold(a) => Some(a.wait),
+                _ => None,
+            };
+            let wait_deadline = wait_secs_opt
+                .map(|secs| std::time::Instant::now() + std::time::Duration::from_secs(secs));
+            let open_wait_budget = match wait_deadline {
+                Some(dl) => dl
+                    .saturating_duration_since(std::time::Instant::now())
+                    .min(std::time::Duration::from_secs(60)),
+                None => std::time::Duration::from_secs(10),
+            };
+            let open_deadline = std::time::Instant::now() + open_wait_budget;
+            let open_single_shot = wait_secs_opt == Some(0);
+            let mut conn = match db::retry_sqlite_busy_bounded(
+                16,
+                open_wait_budget,
+                db::SQLITE_BUSY_RETRY_BASE,
+                db::SQLITE_BUSY_RETRY_MAX,
+                || {
+                    let cap = if open_single_shot {
+                        std::time::Duration::from_millis(100)
+                    } else {
+                        open_deadline.saturating_duration_since(std::time::Instant::now())
+                    };
+                    db::open_workspace_db_with_busy_cap(&ws, cap)
+                },
+            ) {
+                Ok(c) => c,
+                Err(err) if wait_secs_opt.is_some() && db::is_sqlite_busy_or_locked(&err) => {
+                    if wait_deadline.is_some_and(|dl| std::time::Instant::now() >= dl) {
+                        eprintln!(
+                            "peerswarm resource: timed out after {}s opening workspace database while database remained locked ({err:#})",
+                            wait_secs_opt.unwrap_or(0)
+                        );
+                        return Ok(resource::EXIT_WAIT_TIMEOUT);
+                    }
+                    return Err(err);
+                }
+                Err(err) => return Err(err),
+            };
             match cmd {
                 ResourceCmd::Status => {
                     let rep = resource::resource_status(&ws, &mut conn)?;
@@ -2492,6 +2535,7 @@ pub fn run(cli: Cli) -> Result<i32> {
                             locks: a.locks,
                             exclusive: a.exclusive,
                             wait_secs: a.wait,
+                            wait_deadline,
                             max_run_secs: a.max_run,
                             no_backfill: a.no_backfill,
                             stop_grace_secs: a.stop_grace,
@@ -2528,6 +2572,7 @@ pub fn run(cli: Cli) -> Result<i32> {
                             probe_ssh: a.probe_ssh,
                             exclusive: a.exclusive,
                             wait_secs: a.wait,
+                            wait_deadline,
                             max_run_secs: a.max_run,
                             stop_grace_secs: a.stop_grace,
                             is_gate: a.gate,
