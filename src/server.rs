@@ -394,6 +394,8 @@ fn collect_pass(
     //    tick budgets.
     let _ = resource::reap_dead_tickets(conn);
     let _ = jobs::refresh_running_jobs(ws, conn, false);
+    // #585: what a stopped server left half-written in a cleanup's records, from facts only.
+    let _ = crate::host_gc::reconcile(ws, conn);
     let _ = jobs::reconcile_fenced_remote_jobs(ws, conn, Duration::from_secs(5));
     crate::ephemeral::schedule_sweep(ws);
     let _ = jobs::reconcile_remote_direct_jobs(
@@ -1638,7 +1640,7 @@ pub(crate) fn handle_connection(
             let session = caller.session_token_hash.as_deref().map(|h| format!("ui-{}", &h[..h.len().min(16)]));
             let (status, body) = match serde_json::from_slice::<serde_json::Value>(if body_buf.is_empty() { b"{}" } else { &body_buf }) {
                 Ok(v) => host_detail::post(&ws, &conn, &host, what, &v, session.as_deref(), &mut |name, cmd, max_run| host_detail::launch_job(&ws, &conn, name, cmd, max_run),
-                                           &mut || crate::host_gc::live_in_use(&ws)),
+                                           &mut |ignore: &[i64]| crate::host_gc::live_in_use(&ws, ignore)),
                 Err(e) => (400, serde_json::json!({ "error": format!("invalid JSON body: {e}"), "code": "bad_request" })),
             };
             return write_response_with_opt_cookie(&mut stream, status, status_reason(status), "application/json", body.to_string().as_bytes(), accept_gzip, renew_cookie.as_deref());
@@ -1648,7 +1650,7 @@ pub(crate) fn handle_connection(
             let session = caller.session_token_hash.as_deref().map(|h| format!("ui-{}", &h[..h.len().min(16)]));
             let (status, body) = match serde_json::from_slice::<serde_json::Value>(if body_buf.is_empty() { b"{}" } else { &body_buf }) {
                 Ok(v) => crate::host_gc::post_batch(&ws, &conn, &v, session.as_deref(), &mut |name, cmd, max_run| host_detail::launch_job(&ws, &conn, name, cmd, max_run),
-                                                    &mut || crate::host_gc::live_in_use(&ws)),
+                                                    &mut |ignore: &[i64]| crate::host_gc::live_in_use(&ws, ignore)),
                 Err(e) => (400, serde_json::json!({ "error": format!("invalid JSON body: {e}"), "code": "bad_request" })),
             };
             return write_response_with_opt_cookie(&mut stream, status, status_reason(status), "application/json", body.to_string().as_bytes(), accept_gzip, renew_cookie.as_deref());

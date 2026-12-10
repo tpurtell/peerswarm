@@ -2992,7 +2992,7 @@ pub fn run(cli: Cli) -> Result<i32> {
 
         Commands::Disk { scan_out: Some(out), host: Some(host), .. } => {
             let ssh = std::env::var("PEERSWARM_SSH").ok().filter(|s| !s.trim().is_empty()).unwrap_or_else(|| "ssh".into());
-            host_gc::scan_remote(&ws, &host, &out, &mut || host_gc::live_in_use(&ws), &ssh)?;
+            host_gc::scan_remote(&ws, &host, &out, &mut |ignore: &[i64]| host_gc::live_in_use(&ws, ignore), &ssh)?;
             println!("Wrote {}", out.display());
             Ok(0)
         }
@@ -3067,39 +3067,30 @@ pub fn run(cli: Cli) -> Result<i32> {
             Ok(0)
         }
 
-        Commands::Gc { cmd: None, plan: _, apply, kinds, older_than_days, older_than_hours, actor, session, host, out, from_plan, plan_out, request } => {
+        Commands::Gc { cmd: None, plan, apply, kinds, older_than_days, older_than_hours, actor, session, host, out, from_plan, plan_out, request } => {
             let raw_kinds: Vec<String> = kinds.iter().flat_map(|k| k.split(',')).map(|k| k.trim().to_string()).filter(|k| !k.is_empty()).collect();
             if host_gc::wants_cli(&ws, host.as_deref(), &raw_kinds, request.is_some()) {
-                // #585: the dashboard's cleanup and preview on any configured host.
-                let older_hours = older_than_hours.unwrap_or(24);
-                if older_than_days.is_some() || !(gc::MIN_AGE_HOURS..=gc::MAX_AGE_HOURS).contains(&older_hours) {
-                    anyhow::bail!("this cleanup takes --older-than-hours {} to {}", gc::MIN_AGE_HOURS, gc::MAX_AGE_HOURS);
-                }
-                let hosts: Vec<String> = host.as_deref().unwrap_or("").split(',').map(|h| h.trim().to_string()).filter(|h| !h.is_empty()).collect();
-                if hosts.is_empty() {
-                    anyhow::bail!("this cleanup needs --host <host>[,<host>...]");
-                }
+                // #585: the dashboard's cleanup and preview on any configured host. Every argument is
+                // checked before the database is opened or anything is contacted.
+                let run = host_gc::cli_args(&ws, host_gc::CliArgs {
+                    apply, plan, host, kinds, older_than_days, older_than_hours, actor, session, out, from_plan, plan_out, request,
+                    job_id: std::env::var("PEERSWARM_JOB_ID").ok(),
+                })?;
                 let eng = host_gc::Engine {
                     program: host_gc::fleet_program(&ws).ok(),
                     peerswarm: crate::jobs::resolve_peerswarm_exe().ok(),
                     probes: gc::Probes::default(),
                 };
-                let actor = gc::Actor::new(&ws, actor.as_deref().unwrap_or("operator-ui"), session)?;
                 let mut conn = db::open_workspace_db(&ws)?;
-                if apply {
-                    let rid = request.ok_or_else(|| anyhow::anyhow!("gc --apply on another host, or with an engine kind, needs --request <id>"))?;
-                    if !(8..=40).contains(&rid.len()) || !rid.chars().all(|c| c.is_ascii_alphanumeric()) {
-                        anyhow::bail!("--request must be 8 to 40 letters and digits");
+                let mut in_use = |ignore: &[i64]| host_gc::live_in_use(&ws, ignore);
+                return match run {
+                    host_gc::CliRun::Apply(args) => host_gc::run_apply(&ws, &mut conn, &args, &eng, &mut in_use),
+                    host_gc::CliRun::Preview { host, kinds, hours, actor, out } => {
+                        host_gc::run_preview(&ws, &mut conn, &host, &kinds, hours, &eng, &actor, &out, &mut in_use)?;
+                        println!("Wrote {}", out.display());
+                        Ok(0)
                     }
-                    let args = host_gc::ApplyArgs { hosts, kinds: raw_kinds, older_than_hours: older_hours, request_id: rid, actor };
-                    return host_gc::run_apply(&ws, &mut conn, &args, &eng, &mut || host_gc::live_in_use(&ws));
-                }
-                let [one] = hosts.as_slice() else { anyhow::bail!("a preview takes one --host") };
-                let out = out.ok_or_else(|| anyhow::anyhow!("this preview needs --out <file>"))?;
-                let kinds = if raw_kinds.is_empty() { host_gc::host_kinds(&ws, one).keys } else { raw_kinds };
-                host_gc::run_preview(&ws, &conn, one, &kinds, older_hours, &eng, &actor, &out, &mut || host_gc::live_in_use(&ws))?;
-                println!("Wrote {}", out.display());
-                return Ok(0);
+                };
             }
             let host = gc::check_host(&ws, host.as_deref())?;
             let older_hours = match (older_than_hours, older_than_days) {

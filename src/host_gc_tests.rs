@@ -1,12 +1,14 @@
 use super::*;
 
 /// A fake engine (`[gc] fleet_command`): logs its argv, then writes a schema-1 report for `--hosts`
-/// to `--plan-out`. A file `st-<host>-<class>-<plan|apply>` beside it sets that run's status
-/// (`noreport`: write nothing), and `sr-...` its skip reason.
+/// to `--plan-out`, echoing what it was asked for as the engine does, and exits as the engine does.
+/// A file `st-<host>-<class>-<plan|apply>` beside it sets that run's status (`noreport`: exit 2 and
+/// write nothing), `sr-...` its skip reason, and `bad-...` one wrong thing about its report
+/// (`host`, `mode`, `stale`, `plan`, `session`) or its exit (`exit`).
 const FAKE_ENGINE: &str = r#"#!/bin/sh
 D=$(dirname "$0")
 printf '%s\n' "$*" >> "$D/calls.log"
-H=; C=; M=; OUT=
+H=; C=; M=; OUT=; NK=false; AGE=0; ACT=; SES=; PIN=
 while [ $# -gt 0 ]; do
   case "$1" in
     --hosts) H=$2; shift 2;;
@@ -14,15 +16,28 @@ while [ $# -gt 0 ]; do
     --plan) M=plan; shift;;
     --apply) M=apply; shift;;
     --plan-out) OUT=$2; shift 2;;
+    --plan-in) PIN=$2; shift 2;;
+    --no-kache) NK=true; shift;;
+    --older-than-hours) AGE=$2; shift 2;;
+    --actor) ACT=$2; shift 2;;
+    --session) SES=$2; shift 2;;
     *) shift;;
   esac
 done
 S=ok; [ -f "$D/st-$H-$C-$M" ] && S=$(cat "$D/st-$H-$C-$M")
 R=; [ -f "$D/sr-$H-$C-$M" ] && R=$(cat "$D/sr-$H-$C-$M")
+B=; [ -f "$D/bad-$H-$C-$M" ] && B=$(cat "$D/bad-$H-$C-$M")
 [ "$S" = noreport ] && exit 2
 if [ "$M" = plan ]; then L=candidates; else L=removed; fi
-printf '{"schema":1,"peerswarm_db":"/home/someone/x/peerswarm.db","hosts":[{"host":"%s","status":"%s","skip_reason":"%s","detail":"ticket #4 command=/home/someone/secret run","applicable_classes":["scraps","build-caches"],"present_build_caches":["kache/aarch64","sccache","jit"],"%s":[{"kind":"build_dir","cleanup_class":"%s","target":"/home/someone/Developer/x/peerswarm.state/caches/builds/wip-%s","rel":"builds/wip-%s","bytes":1000,"age_hours":5,"command":"rm -rf secret","meta":{"cwd":"/home/someone"}},{"kind":"wip_container","cleanup_class":"scraps","target":"wip-c1","bytes":0,"argv":["docker","rm"]}],"kept":[{"kind":"build_dir","reasons":["active job #7"],"reason_keys":["active_peerswarm_job"]},{"reason_keys":["Bad Key!"]}],"errors":[],"warnings":[],"totals":{"reclaimable_containers":1,"reclaimable_paths":1,"reclaimable_bytes":1000,"reclaimed_bytes_allocated":1000}}]}\n' "$H" "$S" "$R" "$L" "$C" "$H" "$H" > "$OUT"
-[ "$S" = ok ] || exit 1
+T=$(date -u +%Y-%m-%dT%H:%M:%SZ); RH=$H; RM=$M; PJ=null
+[ -n "$PIN" ] && PJ="\"$PIN\""
+case "$B" in
+  host) RH=elsewhere;; mode) RM=other;; stale) T=2001-01-01T00:00:00Z;; plan) PJ='"/tmp/another-plan.json"';; session) SES=ui-ffffffffffffffff;;
+esac
+SJ=null; [ -n "$SES" ] && SJ="\"$SES\""
+printf '{"schema":1,"mode":"%s","cleanup_class":"%s","class":"%s","no_kache":%s,"older_than_hours":%s,"actor":"%s","session":%s,"hosts_requested":["%s"],"plan_in":%s,"generated_at_utc":"%s","peerswarm_db":"/home/someone/x/peerswarm.db","hosts":[{"host":"%s","status":"%s","skip_reason":"%s","detail":"ticket #4 command=/home/someone/secret run","applicable_classes":["scraps","build-caches"],"present_build_caches":["kache/aarch64","sccache","jit"],"%s":[{"kind":"build_dir","cleanup_class":"%s","target":"/home/someone/Developer/x/peerswarm.state/caches/builds/wip-%s","rel":"builds/wip-%s","bytes":1000,"age_hours":5,"command":"rm -rf secret","meta":{"cwd":"/home/someone"}},{"kind":"wip_container","cleanup_class":"scraps","target":"wip-c1","bytes":0,"argv":["docker","rm"]}],"kept":[{"kind":"build_dir","reasons":["active job #7"],"reason_keys":["active_peerswarm_job"]},{"reason_keys":["Bad Key!"]}],"errors":[],"warnings":[],"totals":{"reclaimable_containers":1,"reclaimable_paths":1,"reclaimable_bytes":1000,"reclaimed_bytes_allocated":1000}}]}\n' "$RM" "$C" "$C" "$NK" "$AGE" "$ACT" "$SJ" "$H" "$PJ" "$T" "$RH" "$S" "$R" "$L" "$C" "$H" "$H" > "$OUT"
+[ "$B" = exit ] && exit 1
+case "$S" in ok|skipped|lock_busy) exit 0;; apply_timeout_deletions_unknown) exit 2;; *) exit 1;; esac
 "#;
 
 const SPARKS: [&str; 3] = ["ostrich", "dodo", "emu"];
@@ -38,9 +53,11 @@ fn scratch(fleet: bool) -> (tempfile::TempDir, Workspace, Connection) {
     std::fs::set_permissions(&engine, std::fs::Permissions::from_mode(0o755)).unwrap();
     let gc_cfg = if fleet { "\n[gc]\nfleet_command = \"scripts/fake-gc\"\n" } else { "" };
     let hosts: String = ["maxq", "kakapo", "ostrich", "dodo", "emu"].iter().map(|h| format!("\n[[remote_hosts]]\nhost = \"{h}\"\nrole = \"build\"\n")).collect();
+    // The locks a cleanup reserves: this host's build lock, a lock per remote host, the Sparks' shared one.
+    let locks = "\n[resources.definitions.build]\ncapacity = 5\n\n[resources.definitions.maxq]\ncapacity = 1\nssh_host = \"maxq\"\n\n[resources.definitions.kakapo]\ncapacity = 3\nssh_host = \"kakapo\"\n\n[resources.definitions.sparks]\ncapacity = 1\nhosts = [\"ostrich\", \"dodo\", \"emu\"]\n";
     std::fs::write(
         repo.join("peerswarm.toml"),
-        format!("[project]\nname = \"host585\"\nmaster = \"agy\"\n\n[peers.agy]\ncli = \"agy\"\nvendor = \"google\"\nmodel = \"neon\"\n{gc_cfg}{hosts}"),
+        format!("[project]\nname = \"host585\"\nmaster = \"agy\"\n\n[peers.agy]\ncli = \"agy\"\nvendor = \"google\"\nmodel = \"neon\"\n{gc_cfg}{hosts}{locks}"),
     )
     .unwrap();
     let ws = Workspace::load_from_root(repo).unwrap();
@@ -84,7 +101,7 @@ fn engine(ws: &Workspace) -> Engine {
 }
 
 fn actor(ws: &Workspace) -> gc::Actor {
-    gc::Actor::new(ws, "operator-ui", Some("ui-0123456789abcdef".into())).unwrap()
+    gc::Actor::new(ws, "operator-ui", Some(SESSION.into())).unwrap()
 }
 
 fn engine_log(ws: &Workspace) -> String {
@@ -96,6 +113,28 @@ fn set_status(ws: &Workspace, host: &str, class: &str, mode: &str, status: &str,
     if let Some(r) = reason {
         std::fs::write(ws.repo_root.join("scripts").join(format!("sr-{host}-{class}-{mode}")), r).unwrap();
     }
+}
+
+const SESSION: &str = "ui-0123456789abcdef";
+
+/// What the server records for one cleanup before its job runs (one host, or a group in order),
+/// with the job row; returns the job's arguments as `gc --apply` would build them.
+fn launched(ws: &Workspace, conn: &Connection, hosts: &[&str], kinds: &[&str], rid: &str, group: bool) -> ApplyArgs {
+    let name = if group { format!("host-gc-apply-group-sparks-{rid}") } else { format!("host-gc-apply-{}-{rid}", slug(hosts[0])) };
+    let job = add_job(conn, &name, "running");
+    let kinds: Vec<String> = kinds.iter().map(|k| k.to_string()).collect();
+    for h in hosts {
+        let mine: Vec<String> = host_kinds(ws, h).keys.into_iter().filter(|k| kinds.contains(k)).collect();
+        let mut m = meta_for(h, rid, &name, &mine, 3, None, group.then_some("sparks"), Some(SESSION), 3600);
+        m.state = "launched".into();
+        m.job_id = Some(job);
+        write_json(&meta_path(ws, h, rid), &m).unwrap();
+    }
+    ApplyArgs { hosts: hosts.iter().map(|h| h.to_string()).collect(), kinds, older_than_hours: 3, request_id: rid.into(), actor: actor(ws), job_id: job }
+}
+
+fn held_tickets(conn: &Connection) -> i64 {
+    conn.query_row("SELECT COUNT(*) FROM resource_tickets WHERE state IN ('held', 'queued')", [], |r| r.get(0)).unwrap()
 }
 
 fn keys(v: &[Value]) -> Vec<String> {
@@ -165,16 +204,16 @@ fn hosts_in_use_get_no_job_and_no_ssh_for_every_reason() {
         };
         for host in ["kakapo", local.as_str()] {
             let map = with_used(&ws, host, reason);
-            let (s, v) = post_run(&ws, &conn, host, &json!({ "kinds": ["scraps"], "request_id": format!("r{reason}").replace('_', "") }), None, &mut launch, &mut || Ok(map.clone()));
+            let (s, v) = post_run(&ws, &conn, host, &json!({ "kinds": ["scraps"], "request_id": format!("r{reason}").replace('_', "") }), None, &mut launch, &mut |_: &[i64]| Ok(map.clone()));
             assert_eq!((s, v["code"].as_str(), v["reason"].as_str()), (409, Some("host_in_use"), Some(reason)), "{host} {reason}");
-            let (s, _) = post_plan(&ws, host, &json!({ "kinds": ["scraps"] }), &mut launch, &mut || Ok(map.clone()), false);
+            let (s, _) = post_plan(&ws, host, &json!({ "kinds": ["scraps"] }), &mut launch, &mut |_: &[i64]| Ok(map.clone()), false);
             assert_eq!(s, 409, "preview {host} {reason}");
         }
         assert_eq!(calls, 0, "{reason}");
     }
     // The in-use source cannot be read: nothing starts.
     let mut launch = |_: &str, _: Vec<String>, _: u64| -> Result<i64> { panic!("launched") };
-    let (s, v) = post_run(&ws, &conn, "kakapo", &json!({ "kinds": ["scraps"], "request_id": "abcdefgh0001" }), None, &mut launch, &mut || anyhow::bail!("db locked"));
+    let (s, v) = post_run(&ws, &conn, "kakapo", &json!({ "kinds": ["scraps"], "request_id": "abcdefgh0001" }), None, &mut launch, &mut |_: &[i64]| anyhow::bail!("db locked"));
     assert_eq!((s, v["code"].as_str()), (503, Some("in_use_unknown")));
     // A host the source does not name counts as in use.
     assert!(use_of(&InUseMap::new(), "kakapo").in_use);
@@ -194,7 +233,7 @@ fn cleanup_all_is_one_job_per_host_and_one_serialized_sparks_job() {
     let local = local_host(&ws);
     // maxq is already cleaning; kakapo is in use.
     let maxq_job = add_job(&conn, "host-gc-apply-maxq-earlier0001", "running");
-    let mut m = meta_for("maxq", "earlier0001", "host-gc-apply-maxq-earlier0001", &["scraps".into()], 3, None, None);
+    let mut m = meta_for("maxq", "earlier0001", "host-gc-apply-maxq-earlier0001", &["scraps".into()], 3, None, None, None, 3600);
     m.state = "launched".into();
     m.job_id = Some(maxq_job);
     write_json(&meta_path(&ws, "maxq", "earlier0001"), &m).unwrap();
@@ -208,7 +247,7 @@ fn cleanup_all_is_one_job_per_host_and_one_serialized_sparks_job() {
             calls.push((name.to_string(), cmd, max));
             Ok(add_job(&conn, name, "running"))
         };
-        post_batch(&ws, &conn, &body, Some("ui-0123456789abcdef"), &mut launch, &mut || Ok(map.clone()))
+        post_batch(&ws, &conn, &body, Some("ui-0123456789abcdef"), &mut launch, &mut |_: &[i64]| Ok(map.clone()))
     };
     assert_eq!(s, 200, "{v}");
     let names: Vec<&str> = calls.iter().map(|c| c.0.as_str()).collect();
@@ -230,12 +269,12 @@ fn cleanup_all_is_one_job_per_host_and_one_serialized_sparks_job() {
     // The same press again is the same batch; other contents under that id are refused; a second batch waits.
     let n = calls.len();
     let mut launch = |_: &str, _: Vec<String>, _: u64| -> Result<i64> { panic!("a second launch") };
-    let (s, again) = post_batch(&ws, &conn, &body, None, &mut launch, &mut || Ok(map.clone()));
+    let (s, again) = post_batch(&ws, &conn, &body, None, &mut launch, &mut |_: &[i64]| Ok(map.clone()));
     assert_eq!((s, again["already_received"].as_bool(), again["batch_id"].as_str()), (200, Some(true), Some("batch00000001")));
     let changed = json!({ "scopes": ["scraps", "build_caches"], "older_than_hours": 3, "request_id": "batch00000001", "confirm": "build_caches" });
-    assert_eq!(post_batch(&ws, &conn, &changed, None, &mut launch, &mut || Ok(map.clone())).1["code"], "request_id_conflict");
+    assert_eq!(post_batch(&ws, &conn, &changed, None, &mut launch, &mut |_: &[i64]| Ok(map.clone())).1["code"], "request_id_conflict");
     let next = json!({ "scopes": ["scraps"], "older_than_hours": 3, "request_id": "batch00000002" });
-    assert_eq!(post_batch(&ws, &conn, &next, None, &mut launch, &mut || Ok(map.clone())).1["code"], "busy");
+    assert_eq!(post_batch(&ws, &conn, &next, None, &mut launch, &mut |_: &[i64]| Ok(map.clone())).1["code"], "busy");
     assert_eq!(calls.len(), n);
     // Waiting members are queued; the newest batch, the snapshot and a single press all find them through their meta.
     let (_, g) = get_batch(&ws, &conn);
@@ -244,10 +283,10 @@ fn cleanup_all_is_one_job_per_host_and_one_serialized_sparks_job() {
     assert_eq!((snap["dodo"]["state"].as_str(), snap["dodo"]["job_id"].as_i64(), snap["dodo"]["batch_id"].as_str()), (Some("queued"), row("dodo")["job_id"].as_i64(), Some("batch00000001")));
     assert_eq!((snap["kakapo"]["state"].as_str(), snap["kakapo"]["in_use"].as_bool(), snap["kakapo"]["in_use_reason"].as_str()), (Some("idle"), Some(true), Some("exclusive_held")));
     assert_eq!(get_apply(&ws, &conn, "emu").1["group"], "sparks");
-    let (s, b) = post_run(&ws, &conn, "dodo", &json!({ "kinds": ["scraps"], "request_id": "single000001" }), None, &mut launch, &mut || Ok(free_map(&ws)));
+    let (s, b) = post_run(&ws, &conn, "dodo", &json!({ "kinds": ["scraps"], "request_id": "single000001" }), None, &mut launch, &mut |_: &[i64]| Ok(free_map(&ws)));
     assert_eq!((s, b["code"].as_str(), b["job_id"].as_i64()), (409, Some("busy"), row("dodo")["job_id"].as_i64()));
     // The group reaches dodo: it runs, the rest still wait.
-    write_json(&progress_path(&ws, "dodo", "batch00000001"), &json!({ "step_started": now_iso(), "steps": [{ "key": "engine_scraps", "scope": "scraps", "status": "running" }] })).unwrap();
+    write_json(&progress_path(&ws, "dodo", "batch00000001"), &json!({ "host": "dodo", "request_id": "batch00000001", "job_id": row("dodo")["job_id"], "step_started": now_iso(), "steps": [{ "key": "engine_scraps", "scope": "scraps", "status": "running" }] })).unwrap();
     assert_eq!(snapshot_section(&ws, &conn, Ok(map.clone()))["dodo"]["state"], "running");
     assert_eq!(get_apply(&ws, &conn, "dodo").1["steps"][0]["status"], "running");
     // The group job is stopped: dodo was the active host (unknown), emu never started (not run).
@@ -275,11 +314,11 @@ fn cleanup_all_checks_its_body_and_build_caches_need_the_confirm() {
         (json!({ "scopes": ["build_caches"], "older_than_hours": 3, "request_id": "batch00000001" }), "confirm_required"),
         (json!({ "scopes": ["scraps", "build_caches"], "older_than_hours": 3, "request_id": "batch00000001", "confirm": true }), "confirm_required"),
     ] {
-        let (s, v) = post_batch(&ws, &conn, &body, None, &mut launch, &mut || Ok(free_map(&ws)));
+        let (s, v) = post_batch(&ws, &conn, &body, None, &mut launch, &mut |_: &[i64]| Ok(free_map(&ws)));
         assert_eq!((s, v["code"].as_str()), (400, Some(code)), "{body}");
     }
     for body in [json!({ "kinds": ["build_caches"], "request_id": "abcdefgh0001" }), json!({ "kinds": ["scraps", "build_caches"], "request_id": "abcdefgh0001", "confirm": "yes" })] {
-        assert_eq!(post_run(&ws, &conn, "maxq", &body, None, &mut launch, &mut || Ok(free_map(&ws))).1["code"], "confirm_required");
+        assert_eq!(post_run(&ws, &conn, "maxq", &body, None, &mut launch, &mut |_: &[i64]| Ok(free_map(&ws))).1["code"], "confirm_required");
     }
     assert!(!batch_path(&ws, "batch00000001").exists() && !meta_path(&ws, "maxq", "abcdefgh0001").exists(), "a refusal writes nothing");
     // With the confirm the build caches run, in order after scraps; a preview of them never needs it.
@@ -288,13 +327,13 @@ fn cleanup_all_checks_its_body_and_build_caches_need_the_confirm() {
         calls.push((name.to_string(), cmd, max));
         Ok(add_job(&conn, name, "running"))
     };
-    let (s, _) = post_run(&ws, &conn, "maxq", &json!({ "kinds": ["build_caches", "scraps"], "request_id": "abcdefgh0001", "confirm": "build_caches" }), None, &mut rec, &mut || Ok(free_map(&ws)));
+    let (s, _) = post_run(&ws, &conn, "maxq", &json!({ "kinds": ["build_caches", "scraps"], "request_id": "abcdefgh0001", "confirm": "build_caches" }), None, &mut rec, &mut |_: &[i64]| Ok(free_map(&ws)));
     assert_eq!(s, 200);
-    let (s, _) = post_plan(&ws, "kakapo", &json!({ "kinds": ["build_caches"], "older_than_hours": 3 }), &mut rec, &mut || Ok(free_map(&ws)), false);
+    let (s, _) = post_plan(&ws, "kakapo", &json!({ "kinds": ["build_caches"], "older_than_hours": 3 }), &mut rec, &mut |_: &[i64]| Ok(free_map(&ws)), false);
     assert_eq!(s, 200);
     // An age outside 3 hours..10 years is refused on a host; every age in it is accepted.
     for (h, ok) in [(2, false), (3, true), (gc::MAX_AGE_HOURS, true), (gc::MAX_AGE_HOURS + 1, false)] {
-        let (s, _) = post_plan(&ws, "kakapo", &json!({ "kinds": ["scraps"], "older_than_hours": h }), &mut rec, &mut || Ok(free_map(&ws)), false);
+        let (s, _) = post_plan(&ws, "kakapo", &json!({ "kinds": ["scraps"], "older_than_hours": h }), &mut rec, &mut |_: &[i64]| Ok(free_map(&ws)), false);
         assert_eq!(s == 200, ok, "{h}");
     }
     assert!(calls[0].1.contains(&"scraps,build_caches".to_string()) && calls[0].2 == 3900, "{:?}", calls[0]);
@@ -324,8 +363,9 @@ fn the_job_runs_each_host_in_turn_and_stops_a_host_at_its_first_bad_step() {
     let who = actor(&ws);
     set_status(&ws, "dodo", "scraps", "plan", "unreachable", None);
     let map = with_used(&ws, "emu", "serving_lock_held");
-    let args = ApplyArgs { hosts: SPARKS.iter().map(|s| s.to_string()).collect(), kinds: vec!["scraps".into(), "build_caches".into()], older_than_hours: 3, request_id: "group0000001".into(), actor: who.clone() };
-    assert_eq!(run_apply(&ws, &mut conn, &args, &eng, &mut || Ok(map.clone())).unwrap(), 0);
+    let args = launched(&ws, &conn, &SPARKS, &["scraps", "build_caches"], "group0000001", true);
+    let _ = &who;
+    assert_eq!(run_apply(&ws, &mut conn, &args, &eng, &mut |_: &[i64]| Ok(map.clone())).unwrap(), 0);
     let res = |h: &str| read_json(&summary_path(&ws, h, "group0000001")).unwrap()["result"].clone();
     let o = res("ostrich");
     assert_eq!((o["status"].as_str(), o["steps"][0]["status"].as_str(), o["steps"][1]["status"].as_str()), (Some("ok"), Some("ok"), Some("ok")), "{o}");
@@ -356,6 +396,7 @@ fn the_job_runs_each_host_in_turn_and_stops_a_host_at_its_first_bad_step() {
     for bad in ["command", "argv", "cwd", "peerswarm_db", "/home/", "secret"] {
         assert!(!text.contains(bad), "{bad} in {text}");
     }
+    assert_eq!(held_tickets(&conn), 0, "every host's reservation is released");
     // The report taught the server this host's classes and stores.
     let k = host_kinds(&ws, "ostrich");
     assert_eq!((k.probed, k.kinds[1]["stores"].clone()), (true, json!(["kache/aarch64", "sccache", "jit"])));
@@ -385,13 +426,9 @@ fn every_engine_status_maps_to_its_host_result() {
         }
         set_status(&ws, "kakapo", "scraps", mode, st, reason);
         let rid = format!("status00000{i}");
-        let args = ApplyArgs { hosts: vec!["kakapo".into()], kinds: vec!["scraps".into(), "build_caches".into()], older_than_hours: 3, request_id: rid.clone(), actor: actor(&ws) };
-        let mut m = meta_for("kakapo", &rid, &format!("host-gc-apply-kakapo-{rid}"), &args.kinds, 3, None, None);
-        let job = add_job(&conn, &m.job_name.clone(), "running");
-        m.state = "launched".into();
-        m.job_id = Some(job);
-        write_json(&meta_path(&ws, "kakapo", &rid), &m).unwrap();
-        run_apply(&ws, &mut conn, &args, &eng, &mut || Ok(free_map(&ws))).unwrap();
+        let args = launched(&ws, &conn, &["kakapo"], &["scraps", "build_caches"], &rid, false);
+        let job = args.job_id;
+        run_apply(&ws, &mut conn, &args, &eng, &mut |_: &[i64]| Ok(free_map(&ws))).unwrap();
         conn.execute("UPDATE jobs SET status = 'succeeded' WHERE id = ?1", params![job]).unwrap();
         let r = read_json(&summary_path(&ws, "kakapo", &rid)).unwrap()["result"].clone();
         assert_eq!((r["status"].as_str(), r["skip_reason"].as_str()), (Some(want), want_reason), "{st}: {r}");
@@ -421,14 +458,17 @@ fn this_hosts_own_steps_take_both_locks_and_stop_cleanly_at_their_deadline() {
     std::fs::create_dir_all(&ws.caches_dir).unwrap();
     let held = File::options().create(true).append(true).open(ws.caches_dir.join("cache-gc.lock")).unwrap();
     held.try_lock().unwrap();
-    let args = |rid: &str| ApplyArgs { hosts: vec![local.clone()], kinds: vec!["tmp".into(), "kache".into()], older_than_hours: 3, request_id: rid.into(), actor: actor(&ws) };
-    run_apply(&ws, &mut conn, &args("native000001"), &eng, &mut || Ok(free_map(&ws))).unwrap();
+    let args = |conn: &Connection, rid: &str| launched(&ws, conn, &[local.as_str()], &["tmp", "kache"], rid, false);
+    let a = args(&conn, "native000001");
+    run_apply(&ws, &mut conn, &a, &eng, &mut |_: &[i64]| Ok(free_map(&ws))).unwrap();
     let r = read_json(&summary_path(&ws, &local, "native000001")).unwrap()["result"].clone();
     assert_eq!((r["status"].as_str(), r["skip_reason"].as_str(), r["steps"][1]["status"].as_str()), (Some("lock_busy"), Some("cache_gc_lock_held"), Some("not_run")), "{r}");
     assert!(scratch_dir.exists());
     drop(held);
     // Free: the old scratch folder goes, kache (no store here) after it.
-    run_apply(&ws, &mut conn, &args("native000002"), &eng, &mut || Ok(free_map(&ws))).unwrap();
+    let a = args(&conn, "native000002");
+    run_apply(&ws, &mut conn, &a, &eng, &mut |_: &[i64]| Ok(free_map(&ws))).unwrap();
+    assert_eq!(held_tickets(&conn), 0, "its reservation is released");
     let r = read_json(&summary_path(&ws, &local, "native000002")).unwrap()["result"].clone();
     assert_eq!((r["status"].as_str(), r["steps"][0]["key"].as_str(), r["steps"][1]["key"].as_str()), (Some("ok"), Some("native_scraps"), Some("native_kache")), "{r}");
     assert!(!scratch_dir.exists(), "{r}");
@@ -451,17 +491,24 @@ fn this_hosts_own_steps_take_both_locks_and_stop_cleanly_at_their_deadline() {
 }
 
 fn meta_case(ws: &Workspace, conn: &Connection, rid: &str, job: Option<&str>, group: bool, progress_started: bool, summary: Option<Value>) -> View {
-    let mut m = meta_for("maxq", rid, "j", &["scraps".into()], 3, None, group.then_some("sparks"));
+    let mut m = meta_for("maxq", rid, "j", &["scraps".into()], 3, None, group.then_some("sparks"), None, 3600);
     if let Some(st) = job {
         m.job_id = Some(add_job(conn, &format!("host-gc-apply-maxq-{rid}"), st));
         m.state = "launched".into();
     }
     write_json(&meta_path(ws, "maxq", rid), &m).unwrap();
+    let ids = json!({ "host": "maxq", "request_id": rid, "job_id": m.job_id });
     if progress_started {
-        write_json(&progress_path(ws, "maxq", rid), &json!({ "step_started": now_iso(), "steps": [] })).unwrap();
+        let mut p = ids.clone();
+        p["step_started"] = now_iso().into();
+        p["steps"] = json!([]);
+        write_json(&progress_path(ws, "maxq", rid), &p).unwrap();
     }
     if let Some(r) = summary {
-        write_json(&summary_path(ws, "maxq", rid), &json!({ "result": r, "finished_at": now_iso() })).unwrap();
+        let mut v = ids.clone();
+        v["result"] = r;
+        v["finished_at"] = now_iso().into();
+        write_json(&summary_path(ws, "maxq", rid), &v).unwrap();
     }
     let job = m.job_id.and_then(|id| job_by_id(conn, id));
     view(ws, &Run { rid: rid.into(), meta: Some(m), job }, "maxq")
@@ -489,11 +536,14 @@ fn every_state_of_one_cleanup() {
         ("case000014", Some("failed"), false, false, None, "failed"),
         ("case000015", Some("succeeded"), false, true, Some(json!({ "status": "error" })), "failed"),
         ("case000016", Some("succeeded"), false, true, Some(json!({ "nonsense": true })), "unknown"),
+        ("case000018", Some("succeeded"), false, true, Some(r("error", 3)), "ready"),
     ] {
         assert_eq!(meta_case(&ws, &conn, rid, job, group, started, summary).state, want, "{rid}");
     }
+    // An error after removals is partly done: the card's partial_error, never an unknown card.
+    assert_eq!(get_apply(&ws, &conn, "maxq").1["result"]["status"], "partial_error", "case000018 is the newest");
     // A meta left at launching with no job after a restart reads as failed (was not started).
-    let mut m = meta_for("maxq", "case000017", "j", &["scraps".into()], 3, None, None);
+    let mut m = meta_for("maxq", "case000017", "j", &["scraps".into()], 3, None, None, None, 3600);
     m.created_at = "2026-01-01T00:00:00Z".into();
     write_json(&meta_path(&ws, "maxq", "case000017"), &m).unwrap();
     assert_eq!(view(&ws, &Run { rid: "case000017".into(), meta: Some(m.clone()), job: None }, "maxq").state, "failed");
@@ -522,11 +572,13 @@ fn summaries_stay_bounded_and_carry_no_commands_or_home_paths() {
     assert!(res["removed"].as_array().unwrap().len() <= 50 && res["removed"][0]["bytes"] == 4999, "largest first");
     assert!(res["warnings"].as_array().unwrap().len() <= 20 && res["warnings"][0].as_str().unwrap().chars().count() <= 200);
     // The whole gc/apply reply stays under 32 KiB.
-    write_json(&summary_path(&ws, "kakapo", "big0000001"), &json!({ "result": res })).unwrap();
-    let mut m = meta_for("kakapo", "big0000001", "j", &["scraps".into()], 3, None, None);
+    let mut m = meta_for("kakapo", "big0000001", "j", &["scraps".into()], 3, None, None, None, 3600);
     m.job_id = Some(add_job(&conn, "host-gc-apply-kakapo-big0000001", "succeeded"));
     write_json(&meta_path(&ws, "kakapo", "big0000001"), &m).unwrap();
-    assert!(serde_json::to_vec(&get_apply(&ws, &conn, "kakapo").1).unwrap().len() <= REPLY_MAX);
+    write_json(&summary_path(&ws, "kakapo", "big0000001"), &json!({ "host": "kakapo", "request_id": "big0000001", "job_id": m.job_id, "result": res })).unwrap();
+    let reply = get_apply(&ws, &conn, "kakapo").1;
+    assert_eq!(reply["state"], "ready");
+    assert!(serde_json::to_vec(&reply).unwrap().len() <= REPLY_MAX);
     // gc/audit drops argv and cwd, which peerswarm gc records.
     conn.execute(
         "INSERT INTO events (kind, actor, summary, details_json, created_at) VALUES ('gc.remove', 'operator-ui', 'x', ?1, ?2)",
@@ -568,9 +620,10 @@ fn another_host_is_measured_over_one_ssh_call_and_never_while_in_use() {
     std::fs::write(&ssh, format!("#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\ncat <<'X'\n@@df\n 983000000000 212000000000\n@@du\n800\tbuilds/wip-a/\n200\tbuilds/wip-b/\n5000\tkache/\n70\tmodels/\n@@mt\n1765400000\tbuilds/\n1765400000\tkache/\n@@docker\nwip-codex\tcuteafd-dev:cpu\tUp 3 hours\n@@end\nX\n", log.display())).unwrap();
     std::fs::set_permissions(&ssh, std::fs::Permissions::from_mode(0o755)).unwrap();
     let out = ws.work_dir.join("data").join("host-storage").join("kakapo.json");
-    scan_remote(&ws, "kakapo", &out, &mut || Ok(free_map(&ws)), &ssh.display().to_string()).unwrap();
+    scan_remote(&ws, "kakapo", &out, &mut |_: &[i64]| Ok(free_map(&ws)), &ssh.display().to_string()).unwrap();
     let call = std::fs::read_to_string(&log).unwrap();
-    assert!(call.starts_with("-o BatchMode=yes -o ConnectTimeout=8 -- kakapo R=\"$HOME\"/'Developer/host585/peerswarm.state/caches';"), "{call}");
+    assert!(call.starts_with("-T -o BatchMode=yes -o ConnectTimeout=8 -o ServerAliveInterval=15 -o ServerAliveCountMax=3 -- kakapo R=\"$HOME\"/'Developer/host585/peerswarm.state/caches';"), "{call}");
+    assert_eq!(held_tickets(&conn), 0, "the scan's reservation is released");
     let v = read_json(&out).unwrap();
     let cat = |k: &str| v["categories"].as_array().unwrap().iter().find(|c| c["key"] == k).cloned().unwrap();
     assert_eq!((cat("kache")["gc_kind"].as_str(), cat("builds")["gc_kind"].as_str(), cat("models")["gc_kind"].clone()), (Some("build_caches"), Some("scraps"), Value::Null));
@@ -578,20 +631,409 @@ fn another_host_is_measured_over_one_ssh_call_and_never_while_in_use() {
     assert_eq!((v["disk"]["total_bytes"].as_u64(), v["disk"]["free_bytes"].as_u64(), v["containers"][0]["name"].as_str()), (Some(983000000000), Some(212000000000), Some("wip-codex")));
     assert!(!v.to_string().contains("/home/"));
     // In use: no SSH, the cached numbers stay, and the page is told it was skipped.
-    scan_remote(&ws, "kakapo", &out, &mut || Ok(with_used(&ws, "kakapo", "exclusive_held")), &ssh.display().to_string()).unwrap();
+    scan_remote(&ws, "kakapo", &out, &mut |_: &[i64]| Ok(with_used(&ws, "kakapo", "exclusive_held")), &ssh.display().to_string()).unwrap();
     assert_eq!(std::fs::read_to_string(&log).unwrap().lines().count(), 1, "no second ssh");
     let cached = read_json(&out).unwrap();
     assert_eq!((cached["disk"].clone(), cached["categories"].clone()), (v["disk"].clone(), v["categories"].clone()));
     let page = storage_view(&ws, &conn, "kakapo", Some(cached), "ready", Some(7));
     assert_eq!((page["state"].as_str(), page["skip_reason"].as_str(), page["stale"].as_bool()), (Some("skipped"), Some("exclusive_held"), Some(false)));
     // A cleanup that removed something after the measurement makes it stale.
-    let mut m = meta_for("kakapo", "after00001", "j", &["scraps".into()], 3, None, None);
+    let mut m = meta_for("kakapo", "after00001", "j", &["scraps".into()], 3, None, None, None, 3600);
     m.job_id = Some(add_job(&conn, "host-gc-apply-kakapo-after00001", "succeeded"));
     write_json(&meta_path(&ws, "kakapo", "after00001"), &m).unwrap();
     std::thread::sleep(Duration::from_millis(1100));
-    write_json(&summary_path(&ws, "kakapo", "after00001"), &json!({ "finished_at": now_iso(), "result": { "status": "ok", "removed_total": 2, "freed_bytes": 9 } })).unwrap();
+    write_json(&summary_path(&ws, "kakapo", "after00001"), &json!({ "host": "kakapo", "request_id": "after00001", "job_id": m.job_id, "finished_at": now_iso(), "result": { "status": "ok", "removed_total": 2, "freed_bytes": 9 } })).unwrap();
     let page = storage_view(&ws, &conn, "kakapo", read_json(&out), "ready", Some(7));
     assert_eq!(page["stale_reason"], "cleanup_since");
     // Not a configured remote host: refused before anything runs.
-    assert!(scan_remote(&ws, "nowhere", &out, &mut || Ok(free_map(&ws)), "/bin/false").is_err());
+    assert!(scan_remote(&ws, "nowhere", &out, &mut |_: &[i64]| Ok(free_map(&ws)), "/bin/false").is_err());
+}
+
+fn no_trace(ws: &Workspace, conn: &Connection) {
+    assert!(engine_log(ws).is_empty(), "the engine was run: {}", engine_log(ws));
+    assert_eq!(held_tickets(conn), 0, "a lease is left");
+    let removals: i64 = conn.query_row("SELECT COUNT(*) FROM events WHERE kind = 'gc.remove'", [], |r| r.get(0)).unwrap();
+    assert_eq!(removals, 0);
+}
+
+#[test]
+fn the_command_line_refuses_what_it_does_not_bind_before_anything_runs() {
+    let (_tmp, ws, conn) = scratch(true);
+    let apply = CliArgs {
+        apply: true, host: Some("kakapo".into()), kinds: vec!["scraps".into()], older_than_hours: Some(3), actor: Some("operator-ui".into()),
+        session: Some(SESSION.into()), request: Some("abcdefgh0001".into()), job_id: Some("7".into()), ..Default::default()
+    };
+    let CliRun::Apply(a) = cli_args(&ws, apply.clone()).unwrap() else { panic!("an apply") };
+    assert_eq!((a.hosts, a.kinds, a.older_than_hours, a.job_id, a.actor.session.as_deref()), (vec!["kakapo".to_string()], vec!["scraps".to_string()], 3, 7, Some(SESSION)));
+    let preview = CliArgs { apply: false, request: None, job_id: None, out: Some(ws.work_dir.join("p.json")), ..apply.clone() };
+    assert!(matches!(cli_args(&ws, preview.clone()), Ok(CliRun::Preview { .. })));
+    let bad: Vec<(&str, CliArgs)> = vec![
+        ("a saved plan", CliArgs { from_plan: Some("/tmp/p.json".into()), ..apply.clone() }),
+        ("a plan to save", CliArgs { plan_out: Some("/tmp/p.json".into()), ..apply.clone() }),
+        ("days", CliArgs { older_than_days: Some(1), ..apply.clone() }),
+        ("no age", CliArgs { older_than_hours: None, ..apply.clone() }),
+        ("under 3 hours", CliArgs { older_than_hours: Some(2), ..apply.clone() }),
+        ("no host", CliArgs { host: None, ..apply.clone() }),
+        ("an unknown host", CliArgs { host: Some("nowhere".into()), ..apply.clone() }),
+        ("an alias", CliArgs { host: Some("local".into()), ..apply.clone() }),
+        ("a host twice", CliArgs { host: Some("kakapo,kakapo".into()), ..apply.clone() }),
+        ("no kinds", CliArgs { kinds: vec![], ..apply.clone() }),
+        ("an unknown kind", CliArgs { kinds: vec!["everything".into()], ..apply.clone() }),
+        ("a kind twice", CliArgs { kinds: vec!["scraps,scraps".into()], ..apply.clone() }),
+        ("no actor", CliArgs { actor: None, ..apply.clone() }),
+        ("an unknown actor", CliArgs { actor: Some("mallory".into()), ..apply.clone() }),
+        ("no request", CliArgs { request: None, ..apply.clone() }),
+        ("a bad request", CliArgs { request: Some("a b".into()), ..apply.clone() }),
+        ("not a job", CliArgs { job_id: None, ..apply.clone() }),
+        ("a bad job id", CliArgs { job_id: Some("7; x".into()), ..apply.clone() }),
+        ("--out with --apply", CliArgs { out: Some("/tmp/x.json".into()), ..apply.clone() }),
+        ("--plan with --apply", CliArgs { plan: true, ..apply.clone() }),
+        ("a preview of two hosts", CliArgs { host: Some("kakapo,maxq".into()), ..preview.clone() }),
+        ("a preview with no file", CliArgs { out: None, ..preview.clone() }),
+        ("a preview with a request", CliArgs { request: Some("abcdefgh0001".into()), ..preview.clone() }),
+    ];
+    for (why, args) in bad {
+        let e = cli_args(&ws, args).err().unwrap_or_else(|| panic!("{why} was accepted"));
+        assert!(format!("{e:#}").contains("nothing was run") || why == "an unknown actor", "{why}: {e:#}");
+    }
+    assert!(!dir(&ws).exists(), "nothing was written");
+    no_trace(&ws, &conn);
+}
+
+#[test]
+fn the_job_runs_only_as_the_cleanup_recorded_for_it() {
+    let (_tmp, ws, mut conn) = scratch(true);
+    let eng = engine(&ws);
+    let base = launched(&ws, &conn, &["kakapo"], &["scraps"], "bind00000001", false);
+    let other_job = add_job(&conn, "host-gc-apply-kakapo-other0000001", "running");
+    let copy = |f: &dyn Fn(&mut ApplyArgs)| {
+        let mut a = ApplyArgs { hosts: base.hosts.clone(), kinds: base.kinds.clone(), older_than_hours: 3, request_id: base.request_id.clone(), actor: actor(&ws), job_id: base.job_id };
+        f(&mut a);
+        a
+    };
+    let cases: Vec<(&str, ApplyArgs)> = vec![
+        ("another job", copy(&|a| a.job_id = other_job)),
+        ("no such job", copy(&|a| a.job_id = 999_999)),
+        ("another session", copy(&|a| a.actor = gc::Actor::new(&ws, "operator-ui", Some("ui-ffffffffffffffff".into())).unwrap())),
+        ("another actor", copy(&|a| a.actor = gc::Actor::new(&ws, "operator", Some(SESSION.into())).unwrap())),
+        ("another age", copy(&|a| a.older_than_hours = 4)),
+        ("other kinds", copy(&|a| a.kinds = vec!["scraps".into(), "build_caches".into()])),
+        ("a host twice", copy(&|a| a.hosts = vec!["kakapo".into(), "kakapo".into()])),
+        ("a host with no record", copy(&|a| a.hosts = vec!["maxq".into()])),
+        ("another request", copy(&|a| a.request_id = "bind00000002".into())),
+    ];
+    for (why, a) in cases {
+        let e = run_apply(&ws, &mut conn, &a, &eng, &mut |_: &[i64]| Ok(free_map(&ws))).err().unwrap_or_else(|| panic!("{why} ran"));
+        assert!(format!("{e:#}").contains("nothing was run"), "{why}: {e:#}");
+        assert!(read_json(&summary_path(&ws, "kakapo", "bind00000001")).is_none() && read_json(&progress_path(&ws, "kakapo", "bind00000001")).is_none(), "{why} wrote a file");
+        no_trace(&ws, &conn);
+    }
+    // A record that is not launched, or a file of another run: refused the same way.
+    let mut m = read_meta(&ws, "kakapo", "bind00000001").unwrap();
+    m.state = "launch_failed".into();
+    write_json(&meta_path(&ws, "kakapo", "bind00000001"), &m).unwrap();
+    assert!(run_apply(&ws, &mut conn, &base, &eng, &mut |_: &[i64]| Ok(free_map(&ws))).is_err());
+    m.state = "launched".into();
+    write_json(&meta_path(&ws, "kakapo", "bind00000001"), &m).unwrap();
+    write_json(&progress_path(&ws, "kakapo", "bind00000001"), &json!({ "host": "kakapo", "request_id": "bind00000001", "job_id": other_job })).unwrap();
+    assert!(run_apply(&ws, &mut conn, &base, &eng, &mut |_: &[i64]| Ok(free_map(&ws))).is_err());
+    std::fs::remove_file(progress_path(&ws, "kakapo", "bind00000001")).unwrap();
+    no_trace(&ws, &conn);
+    // The recorded job itself runs.
+    run_apply(&ws, &mut conn, &base, &eng, &mut |_: &[i64]| Ok(free_map(&ws))).unwrap();
+    assert_eq!(read_json(&summary_path(&ws, "kakapo", "bind00000001")).unwrap()["result"]["status"], "ok");
+}
+
+#[test]
+fn engine_reports_count_only_for_the_run_that_asked() {
+    let (_tmp, ws, mut conn) = scratch(true);
+    let eng = engine(&ws);
+    let reset = |ws: &Workspace| {
+        for f in std::fs::read_dir(ws.repo_root.join("scripts")).unwrap().flatten() {
+            let n = f.file_name().to_string_lossy().into_owned();
+            if n.starts_with("st-") || n.starts_with("sr-") || n.starts_with("bad-") || n == "calls.log" {
+                std::fs::remove_file(f.path()).unwrap();
+            }
+        }
+    };
+    let audit = |conn: &Connection| -> i64 { conn.query_row("SELECT COUNT(*) FROM events WHERE kind = 'gc.remove'", [], |r| r.get(0)).unwrap() };
+    // A preview that is not this run's: nothing is removed and the removal is never asked for.
+    for (i, bad) in ["host", "mode", "stale", "session", "exit"].into_iter().enumerate() {
+        reset(&ws);
+        std::fs::write(ws.repo_root.join("scripts").join("bad-kakapo-scraps-plan"), bad).unwrap();
+        let a = launched(&ws, &conn, &["kakapo"], &["scraps"], &format!("badplan000{i}"), false);
+        run_apply(&ws, &mut conn, &a, &eng, &mut |_: &[i64]| Ok(free_map(&ws))).unwrap();
+        let r = read_json(&summary_path(&ws, "kakapo", &a.request_id)).unwrap()["result"].clone();
+        assert_eq!(r["status"], "error", "{bad}: {r}");
+        assert!(!engine_log(&ws).contains("--apply"), "{bad}: removal asked for after a preview that is not this run's");
+        assert_eq!(get_apply(&ws, &conn, "kakapo").1["state"], "failed", "{bad}: nothing was removed");
+    }
+    // A removal report that is not this run's: what was removed is unknown, nothing is mirrored.
+    for (i, bad) in ["host", "stale", "plan", "exit"].into_iter().enumerate() {
+        reset(&ws);
+        std::fs::write(ws.repo_root.join("scripts").join("bad-kakapo-scraps-apply"), bad).unwrap();
+        let before = audit(&conn);
+        let a = launched(&ws, &conn, &["kakapo"], &["scraps"], &format!("badapply00{i}"), false);
+        run_apply(&ws, &mut conn, &a, &eng, &mut |_: &[i64]| Ok(free_map(&ws))).unwrap();
+        let r = read_json(&summary_path(&ws, "kakapo", &a.request_id)).unwrap()["result"].clone();
+        assert_eq!(r["status"], "unknown", "{bad}: {r}");
+        assert_eq!(audit(&conn), before, "{bad}: removals mirrored from a report that is not this run's");
+    }
+    // An earlier run's report at the same path is never read for a run that wrote none.
+    reset(&ws);
+    let a = launched(&ws, &conn, &["kakapo"], &["scraps"], "stale0000001", false);
+    run_apply(&ws, &mut conn, &a, &eng, &mut |_: &[i64]| Ok(free_map(&ws))).unwrap();
+    let kept = std::fs::read(raw_path(&ws, "kakapo", "stale0000001", "engine_scraps")).unwrap();
+    set_status(&ws, "kakapo", "scraps", "apply", "noreport", None);
+    let b = launched(&ws, &conn, &["kakapo"], &["scraps"], "stale0000002", false);
+    std::fs::write(raw_path(&ws, "kakapo", "stale0000002", "engine_scraps"), &kept).unwrap();
+    run_apply(&ws, &mut conn, &b, &eng, &mut |_: &[i64]| Ok(free_map(&ws))).unwrap();
+    assert_eq!(read_json(&summary_path(&ws, "kakapo", "stale0000002")).unwrap()["result"]["status"], "unknown");
+    // A preview job: the second one exits 2 with no report, and leaves no preview at all.
+    reset(&ws);
+    let out = plan_path(&ws, "kakapo");
+    let kinds = vec!["scraps".to_string()];
+    run_preview(&ws, &mut conn, "kakapo", &kinds, 3, &eng, &actor(&ws), &out, &mut |_: &[i64]| Ok(free_map(&ws))).unwrap();
+    assert_eq!(read_json(&out).unwrap()["reclaimable_paths"], 1);
+    set_status(&ws, "kakapo", "scraps", "plan", "noreport", None);
+    let e = run_preview(&ws, &mut conn, "kakapo", &kinds, 3, &eng, &actor(&ws), &out, &mut |_: &[i64]| Ok(free_map(&ws))).unwrap_err();
+    assert!(format!("{e:#}").contains("wrote no report"), "{e:#}");
+    assert!(!out.exists(), "the first preview's file is not served as the second's");
+    // Exit 0 with a report that is not ok, or a report of another host: the preview fails too.
+    reset(&ws);
+    std::fs::write(ws.repo_root.join("scripts").join("bad-kakapo-scraps-plan"), "host").unwrap();
+    assert!(run_preview(&ws, &mut conn, "kakapo", &kinds, 3, &eng, &actor(&ws), &out, &mut |_: &[i64]| Ok(free_map(&ws))).is_err() && !out.exists());
+    assert_eq!(held_tickets(&conn), 0);
+}
+
+#[test]
+fn a_stop_after_removals_is_partial_error_and_messages_hide_home() {
+    let (_tmp, ws, mut conn) = scratch(true);
+    let eng = engine(&ws);
+    set_status(&ws, "kakapo", "build-caches", "apply", "error", None);
+    let a = launched(&ws, &conn, &["kakapo"], &["scraps", "build_caches"], "partial00001", false);
+    run_apply(&ws, &mut conn, &a, &eng, &mut |_: &[i64]| Ok(free_map(&ws))).unwrap();
+    conn.execute("UPDATE jobs SET status = 'succeeded' WHERE id = ?1", params![a.job_id]).unwrap();
+    let v = get_apply(&ws, &conn, "kakapo").1;
+    assert_eq!((v["state"].as_str(), v["result"]["status"].as_str(), v["result"]["steps"][1]["status"].as_str()), (Some("ready"), Some("partial_error"), Some("error")), "{v}");
+    assert!(v["result"]["warnings"][0].as_str().unwrap().starts_with("Stopped at engine_build_caches (error)"), "{v}");
+    for (text, want) in [
+        ("failed (/home/tj/x/y)", "failed (~/x/y)"),
+        ("kakapo:/home/tj/peerswarm.state", "kakapo:~/peerswarm.state"),
+        ("command=/home/someone/run", "command=~/run"),
+        ("'/home/u/a' and \"/home/u\"", "'~/a' and \"~\""),
+        ("/home/ alone", "/home/ alone"),
+    ] {
+        assert_eq!(home_rel_text(text), want);
+    }
+    let o = engine_out(&json!({ "host": "kakapo", "status": "error", "detail": "", "error": "no root (/home/tj/caches)" }), true);
+    assert_eq!(o.warnings, vec!["no root (~/caches)".to_string()], "an empty detail does not hide the error");
+}
+
+#[test]
+fn recovery_reads_uncertain_state_as_busy_and_never_runs_again() {
+    let (_tmp, ws, mut conn) = scratch(true);
+    let eng = engine(&ws);
+    let mut launches = 0;
+    let body = |rid: &str| json!({ "kinds": ["scraps"], "older_than_hours": 3, "request_id": rid });
+    // 1. The server stopped after queueing the job, before writing its id: the job is found by its exact name.
+    let m = meta_for("kakapo", "recov0000001", "host-gc-apply-kakapo-recov0000001", &["scraps".into()], 3, None, None, Some(SESSION), 3600);
+    write_json(&meta_path(&ws, "kakapo", "recov0000001"), &m).unwrap();
+    let j = add_job(&conn, &m.job_name, "running");
+    let v = get_apply(&ws, &conn, "kakapo").1;
+    assert_eq!((v["state"].as_str(), v["job_id"].as_i64()), (Some("queued"), Some(j)));
+    {
+        let mut launch = |_: &str, _: Vec<String>, _: u64| -> Result<i64> { launches += 1; Ok(1) };
+        assert_eq!(post_run(&ws, &conn, "kakapo", &body("recov0000002"), None, &mut launch, &mut |_: &[i64]| Ok(free_map(&ws))).1["code"], "busy");
+    }
+    assert!(reconcile(&ws, &conn) >= 1);
+    let m = read_meta(&ws, "kakapo", "recov0000001").unwrap();
+    assert_eq!((m.state.as_str(), m.job_id, m.reconciled_at.is_some()), ("launched", Some(j), true));
+    // 2. Its job's row is gone: it may still run, so the host is busy until its run limit has passed.
+    conn.execute("DELETE FROM jobs WHERE id = ?1", params![j]).unwrap();
+    assert_eq!(get_apply(&ws, &conn, "kakapo").1["state"], "unknown");
+    {
+        let mut launch = |_: &str, _: Vec<String>, _: u64| -> Result<i64> { launches += 1; Ok(1) };
+        let (s, v) = post_run(&ws, &conn, "kakapo", &body("recov0000002"), None, &mut launch, &mut |_: &[i64]| Ok(free_map(&ws)));
+        assert_eq!((s, v["code"].as_str()), (409, Some("busy")));
+        assert!(v["error"].as_str().unwrap().contains("may still be running"), "{v}");
+    }
+    assert_eq!(launches, 0);
+    let mut m = read_meta(&ws, "kakapo", "recov0000001").unwrap();
+    m.created_at = "2020-01-01T00:00:00Z".into();
+    write_json(&meta_path(&ws, "kakapo", "recov0000001"), &m).unwrap();
+    {
+        let mut launch = |name: &str, _: Vec<String>, _: u64| -> Result<i64> { launches += 1; Ok(add_job(&conn, name, "running")) };
+        assert_eq!(post_run(&ws, &conn, "kakapo", &body("recov0000002"), None, &mut launch, &mut |_: &[i64]| Ok(free_map(&ws))).0, 200);
+    }
+    assert_eq!(launches, 1, "past its run limit the old job has certainly ended");
+    // 3. A meta left launching with no job under its name: launch_failed, and a retry of that press says so.
+    let mut m = meta_for("maxq", "recov0000003", "host-gc-apply-maxq-recov0000003", &["scraps".into()], 3, None, None, Some(SESSION), 3600);
+    m.created_at = "2020-01-01T00:00:00Z".into();
+    write_json(&meta_path(&ws, "maxq", "recov0000003"), &m).unwrap();
+    reconcile(&ws, &conn);
+    assert_eq!(read_meta(&ws, "maxq", "recov0000003").unwrap().state, "launch_failed");
+    {
+        let mut launch = |_: &str, _: Vec<String>, _: u64| -> Result<i64> { panic!("relaunched") };
+        let (s, v) = post_run(&ws, &conn, "maxq", &body("recov0000003"), None, &mut launch, &mut |_: &[i64]| Ok(free_map(&ws)));
+        assert_eq!((s, v["code"].as_str()), (500, Some("launch_failed")), "{v}");
+        // An id one host already used is not a batch's.
+        let (s, v) = post_batch(&ws, &conn, &json!({ "scopes": ["scraps"], "older_than_hours": 3, "request_id": "recov0000003" }), None, &mut launch, &mut |_: &[i64]| Ok(free_map(&ws)));
+        assert_eq!((s, v["code"].as_str()), (409, Some("request_id_conflict")));
+    }
+    // 4. A batch whose server stopped inside its launch loop: its rows say what was started.
+    let gj = add_job(&conn, "host-gc-apply-group-sparks-recov0000004", "running");
+    let mut om = meta_for("ostrich", "recov0000004", "host-gc-apply-group-sparks-recov0000004", &["scraps".into()], 3, Some("recov0000004"), Some("sparks"), Some(SESSION), 7000);
+    om.created_at = "2020-01-01T00:00:00Z".into();
+    write_json(&meta_path(&ws, "ostrich", "recov0000004"), &om).unwrap();
+    let row = |h: &str, st: &str| json!({ "host": h, "group": if SPARKS.contains(&h) { Some("sparks") } else { None }, "state": st, "job_id": null });
+    write_json(&batch_path(&ws, "recov0000004"), &json!({ "batch_id": "recov0000004", "scopes": ["scraps"], "older_than_hours": 3, "started_at": "2020-01-01T00:00:00Z",
+        "status": "launching", "hosts": [row("ostrich", "queued"), row("dodo", "queued"), row("maxq", "skipped")] })).unwrap();
+    let g = get_batch(&ws, &conn).1;
+    let st = |g: &Value, h: &str| g["hosts"].as_array().unwrap().iter().find(|r| r["host"] == h).unwrap()["state"].clone();
+    assert_eq!((g["state"].as_str(), st(&g, "ostrich"), st(&g, "dodo")), (Some("running"), json!("queued"), json!("launch_failed")), "{g}");
+    {
+        let mut launch = |_: &str, _: Vec<String>, _: u64| -> Result<i64> { panic!("a second batch") };
+        assert_eq!(post_batch(&ws, &conn, &json!({ "scopes": ["scraps"], "older_than_hours": 3, "request_id": "recov0000005" }), None, &mut launch, &mut |_: &[i64]| Ok(free_map(&ws))).1["code"], "busy");
+    }
+    reconcile(&ws, &conn);
+    let b = read_json(&batch_path(&ws, "recov0000004")).unwrap();
+    assert_eq!((b["status"].as_str(), b["hosts"][1]["state"].as_str(), b["reconciled_at"].is_string()), (Some("launched"), Some("launch_failed"), true));
+    assert_eq!(read_meta(&ws, "ostrich", "recov0000004").unwrap().job_id, Some(gj), "found by its exact name");
+    // 5. A job started again never runs a host twice.
+    let a = launched(&ws, &conn, &["kakapo"], &["scraps"], "recov0000006", false);
+    write_json(&progress_path(&ws, "kakapo", "recov0000006"), &json!({ "host": "kakapo", "request_id": "recov0000006", "job_id": a.job_id, "step_started": now_iso(), "steps": [] })).unwrap();
+    run_apply(&ws, &mut conn, &a, &eng, &mut |_: &[i64]| Ok(free_map(&ws))).unwrap();
+    let r = read_json(&summary_path(&ws, "kakapo", "recov0000006")).unwrap();
+    assert_eq!(r["result"]["status"], "unknown");
+    run_apply(&ws, &mut conn, &a, &eng, &mut |_: &[i64]| Ok(free_map(&ws))).unwrap();
+    assert_eq!(read_json(&summary_path(&ws, "kakapo", "recov0000006")).unwrap(), r, "a finished host is left as it is");
+    assert!(engine_log(&ws).is_empty(), "nothing ran again: {}", engine_log(&ws));
+    // 6. Evidence of another run under this request is not this run's.
+    let mut s = r.clone();
+    s["job_id"] = json!(a.job_id + 1000);
+    s["result"]["status"] = "ok".into();
+    write_json(&summary_path(&ws, "kakapo", "recov0000006"), &s).unwrap();
+    conn.execute("UPDATE jobs SET status = 'succeeded' WHERE id = ?1", params![a.job_id]).unwrap();
+    assert_eq!(get_apply(&ws, &conn, "kakapo").1["state"], "unknown");
+}
+
+/// A live process that is not this test or its ancestors, to hold a lease as another program would.
+fn other_process() -> (std::process::Child, i64, i64) {
+    let child = std::process::Command::new("sleep").arg("60").spawn().unwrap();
+    let pid = child.id() as i64;
+    let ticks = crate::proc_util::read_proc_stat(pid).unwrap().start_ticks;
+    (child, pid, ticks)
+}
+
+fn hand_to(conn: &Connection, seq: i64, pid: i64, ticks: i64) {
+    conn.execute("UPDATE resource_tickets SET pid = ?1, pid_start_ticks = ?2 WHERE seq = ?3", params![pid, ticks, seq]).unwrap();
+}
+
+#[test]
+fn the_reservation_closes_the_gap_between_the_check_and_the_job() {
+    let (_tmp, ws, mut conn) = scratch(true);
+    let eng = engine(&ws);
+    let (mut other, pid, ticks) = other_process();
+    // The server's check found kakapo free and queued the job; before it starts, another run takes
+    // kakapo exclusively. The job's in-use source still says free (it is the server's earlier view).
+    let args = launched(&ws, &conn, &["kakapo"], &["scraps"], "race00000001", false);
+    let theirs = crate::resource::acquire_ticket(&ws, &mut conn, &["kakapo".into()], true, false, 0, Some(600), false, 30, "codex", "an exclusive run").unwrap().unwrap();
+    hand_to(&conn, theirs.ticket_seq, pid, ticks);
+    run_apply(&ws, &mut conn, &args, &eng, &mut |_: &[i64]| Ok(free_map(&ws))).unwrap();
+    let r = read_json(&summary_path(&ws, "kakapo", "race00000001")).unwrap()["result"].clone();
+    assert_eq!((r["status"].as_str(), r["skip_reason"].as_str()), (Some("skipped"), Some("lease_busy")), "{r}");
+    assert!(engine_log(&ws).is_empty(), "nothing was contacted");
+    crate::resource::release_ticket(&mut conn, theirs.ticket_seq).unwrap();
+    // Held: a non-exclusive gate on kakapo's lock, and no exclusive run can start there until it goes.
+    let Reserve::Held(mine) = reserve(&ws, &mut conn, "kakapo", 600, "operator-ui", "host-gc-test", &mut |_: &[i64]| Ok(free_map(&ws))).unwrap() else { panic!("not reserved") };
+    let (gate, excl, res): (i64, i64, String) = conn.query_row("SELECT is_gate, exclusive, resources_json FROM resource_tickets WHERE seq = ?1", params![mine.seq], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).unwrap();
+    assert_eq!((gate, excl, res.as_str()), (1, 0, "[\"kakapo\"]"));
+    hand_to(&conn, mine.seq, pid, ticks);
+    let blocked = crate::resource::acquire_ticket(&ws, &mut conn, &["kakapo".into()], true, false, 0, Some(600), false, 30, "codex", "an exclusive run").unwrap();
+    assert!(blocked.is_err(), "an exclusive run waits for the cleanup's reservation");
+    // One Spark's reservation holds the Sparks' serving lock: another Spark's cleanup waits for it.
+    let Reserve::Held(spark) = reserve(&ws, &mut conn, "ostrich", 600, "operator-ui", "host-gc-test", &mut |_: &[i64]| Ok(free_map(&ws))).unwrap() else { panic!("not reserved") };
+    hand_to(&conn, spark.seq, pid, ticks);
+    assert!(matches!(reserve(&ws, &mut conn, "dodo", 600, "operator-ui", "host-gc-test", &mut |_: &[i64]| Ok(free_map(&ws))).unwrap(), Reserve::Refused(u) if u.reason.as_deref() == Some("lease_busy")));
+    release(&mut conn, mine);
+    release(&mut conn, spark);
+    assert_eq!(held_tickets(&conn), 0);
+    // Checked before every step with its own lease left out: busy between steps, it stops there.
+    let args = launched(&ws, &conn, &["kakapo"], &["scraps", "build_caches"], "race00000002", false);
+    let mut seen: Vec<Vec<i64>> = Vec::new();
+    run_apply(&ws, &mut conn, &args, &eng, &mut |ignore: &[i64]| {
+        seen.push(ignore.to_vec());
+        if seen.len() >= 3 { Ok(with_used(&ws, "kakapo", "exclusive_held")) } else { Ok(free_map(&ws)) }
+    })
+    .unwrap();
+    let r = read_json(&summary_path(&ws, "kakapo", "race00000002")).unwrap()["result"].clone();
+    assert_eq!((r["status"].as_str(), r["steps"][0]["status"].as_str(), r["steps"][1]["status"].as_str()), (Some("partial_error"), Some("ok"), Some("skipped")), "{r}");
+    assert!(!engine_log(&ws).contains("build-caches"), "the step after the host became busy never ran");
+    assert!(seen[0].is_empty() && !seen[1].is_empty() && seen[2] == seen[1], "{seen:?}");
+    assert_eq!(held_tickets(&conn), 0);
+    // This host: the same before each of its own steps.
+    let local = local_host(&ws);
+    let old = std::time::SystemTime::now() - Duration::from_secs(10 * 3600);
+    let d = ws.work_dir.join("scratch").join("old-race");
+    std::fs::create_dir_all(&d).unwrap();
+    std::fs::write(d.join("f"), b"x").unwrap();
+    std::fs::File::options().write(true).open(d.join("f")).unwrap().set_modified(old).unwrap();
+    std::fs::File::open(&d).unwrap().set_modified(old).unwrap();
+    let args = launched(&ws, &conn, &[local.as_str()], &["tmp", "kache"], "race00000003", false);
+    let mut n = 0;
+    run_apply(&ws, &mut conn, &args, &eng, &mut |_: &[i64]| {
+        n += 1;
+        if n >= 3 { Ok(with_used(&ws, &local, "exclusive_held")) } else { Ok(free_map(&ws)) }
+    })
+    .unwrap();
+    let r = read_json(&summary_path(&ws, &local, "race00000003")).unwrap()["result"].clone();
+    assert_eq!((r["status"].as_str(), r["steps"][1]["key"].as_str(), r["steps"][1]["status"].as_str()), (Some("partial_error"), Some("native_kache"), Some("skipped")), "{r}");
+    let _ = other.kill();
+    let _ = other.wait();
+}
+
+#[test]
+fn the_snapshot_section_stays_small_while_running_and_in_use() {
+    let (_tmp, ws, conn) = scratch(true);
+    let args = launched(&ws, &conn, &["dodo"], &["scraps", "build_caches"], "snap00000001", false);
+    write_json(&progress_path(&ws, "dodo", "snap00000001"), &json!({ "host": "dodo", "request_id": "snap00000001", "job_id": args.job_id, "step_started": now_iso(), "steps": [] })).unwrap();
+    write_json(&classes_path(&ws, "dodo"), &json!({ "applicable_classes": ["scraps", "build-caches"], "present_build_caches": ["kache/aarch64-unknown-linux-gnu", "sccache-very-long-name", "jit-cache-store", "cargo-home", "export-cache"] })).unwrap();
+    let mut map = with_used(&ws, "dodo", "serving_lock_held");
+    map.get_mut("dodo").unwrap().holder = Some("ü".repeat(200));
+    let s = snapshot_section(&ws, &conn, Ok(map));
+    let v = &s["dodo"];
+    assert!(serde_json::to_vec(v).unwrap().len() <= HOST_SECTION_MAX, "{} bytes: {v}", serde_json::to_vec(v).unwrap().len());
+    assert_eq!((v["state"].as_str(), v["in_use"].as_bool(), v["in_use_reason"].as_str(), v["job_id"].as_i64()), (Some("running"), Some(true), Some("serving_lock_held"), Some(args.job_id)));
+    assert_eq!(v["running_scopes"], json!(["scraps", "build_caches"]));
+}
+
+#[test]
+fn busy_comes_before_in_use_and_the_newest_record_is_found_by_its_time() {
+    let (_tmp, ws, conn) = scratch(true);
+    let args = launched(&ws, &conn, &["kakapo"], &["scraps"], "busy00000001", false);
+    let mut launch = |_: &str, _: Vec<String>, _: u64| -> Result<i64> { panic!("launched") };
+    let used = with_used(&ws, "kakapo", "exclusive_held");
+    let (s, v) = post_run(&ws, &conn, "kakapo", &json!({ "kinds": ["scraps"], "request_id": "busy00000002" }), None, &mut launch, &mut |_: &[i64]| Ok(used.clone()));
+    assert_eq!((s, v["code"].as_str(), v["job_id"].as_i64()), (409, Some("busy"), Some(args.job_id)));
+    // Two records made in the same second: the later job is the newer.
+    let t = "2026-12-11T00:00:00Z";
+    for (rid, job) in [("tie000000009", 9), ("tie000000005", 5)] {
+        let mut m = meta_for("maxq", rid, "j", &["scraps".into()], 3, None, None, None, 3600);
+        m.created_at = t.into();
+        m.job_id = Some(job);
+        write_json(&meta_path(&ws, "maxq", rid), &m).unwrap();
+    }
+    assert_eq!(newest_meta(&ws, "maxq").unwrap().request_id, "tie000000009");
+    // No engine configured: another host's cleanup and preview say so.
+    let (_t2, ws2, conn2) = scratch(false);
+    for what in ["run", "plan"] {
+        let body = json!({ "kinds": ["scraps"], "request_id": "abcdefgh0001" });
+        let (s, v) = if what == "run" {
+            post_run(&ws2, &conn2, "kakapo", &body, None, &mut launch, &mut |_: &[i64]| Ok(free_map(&ws2)))
+        } else {
+            post_plan(&ws2, "kakapo", &body, &mut launch, &mut |_: &[i64]| Ok(free_map(&ws2)), false)
+        };
+        assert_eq!((s, v["code"].as_str()), (503, Some("fleet_unavailable")), "{what}");
+    }
 }

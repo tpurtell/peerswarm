@@ -36121,8 +36121,8 @@ fn test_host_detail_endpoints_need_sign_in_and_serve_every_configured_host() {
     let (_, snap) = http("GET", "/api/snapshot", tok, "");
     assert!(snap["capabilities"].as_array().unwrap().iter().any(|c| c == "host.detail"), "the page finds the feature by its capability");
 
-    // 3. Another configured host is served too (#585 Rev 4): it reads, and a kind it does not list is refused
-    //    before any job. (Its Measure starts one SSH scan job; host_gc's unit tests cover that.) An unknown host
+    // 3. Another configured host is served too (#585 Rev 4): it reads, and with no engine configured a
+    //    cleanup or preview there is refused as fleet_unavailable before any job. (Its Measure starts one SSH scan job; host_gc's unit tests cover that.) An unknown host
     //    and the alias "local" are refused for every action.
     let (status, v) = http("GET", "/api/host/farbox/storage", tok, "");
     assert_eq!((status, v["state"].as_str(), v["supported"].as_bool()), (200, Some("never"), Some(true)));
@@ -36133,7 +36133,7 @@ fn test_host_detail_endpoints_need_sign_in_and_serve_every_configured_host() {
     assert_eq!(http("GET", "/api/host/farbox/gc/audit", tok, ""), (200, serde_json::json!({ "host": "farbox", "rows": [] })));
     for what in ["gc/plan", "gc/run"] {
         let (status, v) = http("POST", &format!("/api/host/farbox/{what}"), tok, apply);
-        assert_eq!((status, v["code"].as_str()), (400, Some("bad_request")), "POST farbox {what}: tmp is this host's own kind only");
+        assert_eq!((status, v["code"].as_str()), (503, Some("fleet_unavailable")), "POST farbox {what}: no engine is configured, so another host has nothing to run");
     }
     for what in ["storage/refresh", "gc/plan", "gc/run"] {
         assert_eq!(http("POST", &format!("/api/host/nowhere/{what}"), tok, apply).0, 404, "POST nowhere {what}");

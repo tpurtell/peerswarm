@@ -138,7 +138,7 @@ pub fn get(ws: &Workspace, conn: &Connection, host: &str, what: &str, limit: Opt
                 None => (Value::Null, Value::Null),
             };
             let kinds = host_gc::host_kinds(ws, &host);
-            let in_use = host_gc::live_in_use(ws).map(|m| host_gc::use_of(&m, &host).in_use).unwrap_or(true);
+            let in_use = host_gc::live_in_use(ws, &[]).map(|m| host_gc::use_of(&m, &host).in_use).unwrap_or(true);
             (200, json!({ "host": host, "state": state, "job_id": job.map(|j| j.id), "plan": plan, "summary": summary,
                           "kinds": kinds.kinds, "kinds_probed": kinds.probed, "in_use": in_use }))
         }
@@ -175,7 +175,7 @@ pub fn post(ws: &Workspace, conn: &Connection, host: &str, what: &str, body: &Va
                 return queued(base(&["disk", "--scan-out", &out]).and_then(|cmd| launch(&name, cmd, MAX_RUN_SECS)));
             }
             // Another host: not while it is in use (zero SSH); the cached numbers stay.
-            match in_use() {
+            match in_use(&[]) {
                 Ok(m) => {
                     let u = host_gc::use_of(&m, &host);
                     if u.in_use {
@@ -369,11 +369,11 @@ mod tests {
     }
 
     /// Every configured host free (the in-use source's answer when nothing is leased).
-    fn free(ws: &Workspace) -> impl FnMut() -> Result<host_gc::InUseMap> + '_ {
-        move || Ok(host_gc::fleet_hosts(ws).into_iter().map(|h| (h, host_gc::HostUse::default())).collect())
+    fn free(ws: &Workspace) -> impl FnMut(&[i64]) -> Result<host_gc::InUseMap> + '_ {
+        move |_| Ok(host_gc::fleet_hosts(ws).into_iter().map(|h| (h, host_gc::HostUse::default())).collect())
     }
-    fn used<'a>(ws: &'a Workspace, host: &'a str) -> impl FnMut() -> Result<host_gc::InUseMap> + 'a {
-        move || Ok(host_gc::fleet_hosts(ws).into_iter().map(|h| {
+    fn used<'a>(ws: &'a Workspace, host: &'a str) -> impl FnMut(&[i64]) -> Result<host_gc::InUseMap> + 'a {
+        move |_| Ok(host_gc::fleet_hosts(ws).into_iter().map(|h| {
             let u = if h == host { host_gc::HostUse { in_use: true, reason: Some("exclusive_held".into()), holder: Some("codex job #7".into()), group: None } } else { host_gc::HostUse::default() };
             (h, u)
         }).collect())
@@ -418,7 +418,10 @@ mod tests {
         // With no engine configured, another host lists nothing to clean up.
         let (_, v) = get(&ws, &conn, "farbox", "gc/plan", None);
         assert_eq!((v["kinds"].clone(), v["kinds_probed"].as_bool()), (json!([]), Some(true)));
-        assert_eq!(post(&ws, &conn, "farbox", "gc/run", &json!({ "kinds": ["scraps"], "request_id": "abcdefgh1234" }), None, &mut recorder(&mut calls), &mut free(&ws)).0, 400);
+        for what in ["gc/run", "gc/plan"] {
+            let (status, v) = post(&ws, &conn, "farbox", what, &json!({ "kinds": ["scraps"], "request_id": "abcdefgh1234" }), None, &mut recorder(&mut calls), &mut free(&ws));
+            assert_eq!((status, v["code"].as_str()), (503, Some("fleet_unavailable")), "{what}: another host's kinds all need the engine");
+        }
         // Another host is measured by its own job over SSH, and never while it is in use (nothing is started).
         let (status, v) = post(&ws, &conn, "farbox", "storage/refresh", &json!({}), None, &mut recorder(&mut calls), &mut used(&ws, "farbox"));
         assert_eq!((status, v["code"].as_str(), v["reason"].as_str(), calls.len()), (409, Some("host_in_use"), Some("exclusive_held"), 0));
@@ -519,11 +522,11 @@ mod tests {
         assert_eq!(post(&ws, &conn, &host, "gc/plan", &body, Some("ui-abc"), &mut recorder(&mut calls), &mut free(&ws)).0, 200, "a preview never needs the confirm");
         let plan_out = gc_file(&ws, &host, "plan").display().to_string();
         assert_eq!(calls[0].0, format!("host-gc-plan-{h}"));
-        assert_eq!(calls[0].1[3..], ["gc", "--plan", "--host", &host, "--kinds", "worktrees,kache", "--older-than-hours", "3", "--out", &plan_out].map(String::from));
-        assert!(!calls[0].1.iter().any(|a| a == "--apply" || a == "--actor"), "a preview never removes");
+        assert_eq!(calls[0].1[3..], ["gc", "--plan", "--host", &host, "--kinds", "worktrees,kache", "--older-than-hours", "3", "--actor", "operator-ui", "--out", &plan_out].map(String::from));
+        assert!(!calls[0].1.iter().any(|a| a == "--apply"), "a preview never removes");
         // No kinds: preview everything this host lists; no age: 12 hours. Remove needs a choice.
         post(&ws, &conn, &host, "gc/plan", &json!({}), None, &mut recorder(&mut calls), &mut free(&ws));
-        assert!(calls[1].1.contains(&"builds,worktrees,task-caches,tmp,kache".to_string()) && calls[1].1.ends_with(&["--older-than-hours".into(), "12".into(), "--out".into(), plan_out.clone()]), "{:?}", calls[1]);
+        assert!(calls[1].1.contains(&"builds,worktrees,task-caches,tmp,kache".to_string()) && calls[1].1.ends_with(&["--older-than-hours".into(), "12".into(), "--actor".into(), "operator-ui".into(), "--out".into(), plan_out.clone()]), "{:?}", calls[1]);
 
         for (bad, why) in [
             (json!({ "kinds": [], "request_id": "abcdefgh1234" }), "no kinds"),
@@ -531,7 +534,6 @@ mod tests {
             (json!({ "kinds": ["tmp"], "request_id": "short" }), "short request id"),
             (json!({ "kinds": ["tmp"], "request_id": "abc; rm -rf" }), "bad request id"),
             (json!({ "kinds": ["tmp", "everything"], "request_id": "abcdefgh1234" }), "unknown kind"),
-            (json!({ "kinds": ["tmp", "scraps"], "request_id": "abcdefgh1234" }), "a kind this host does not list (no engine)"),
             (json!({ "kinds": "tmp", "request_id": "abcdefgh1234" }), "kinds not a list"),
             (json!({ "kinds": ["tmp"], "older_than_hours": 0, "request_id": "abcdefgh1234" }), "zero hours"),
             (json!({ "kinds": ["tmp"], "older_than_hours": 2, "request_id": "abcdefgh1234" }), "under the 3-hour floor"),
@@ -549,6 +551,9 @@ mod tests {
             }
         }
         assert_eq!(post(&ws, &conn, &host, "gc/run", &json!({ "kinds": ["kache"], "request_id": "abcdefgh1234" }), None, &mut recorder(&mut calls), &mut free(&ws)).1["code"], "confirm_required");
+        // An engine kind with no engine configured: the fleet is not set up, said as such.
+        let (status, v) = post(&ws, &conn, &host, "gc/run", &json!({ "kinds": ["tmp", "scraps"], "request_id": "abcdefgh1234" }), None, &mut recorder(&mut calls), &mut free(&ws));
+        assert_eq!((status, v["code"].as_str()), (503, Some("fleet_unavailable")));
         assert_eq!(calls.len(), 2);
         // The old two-step removal from a shown preview is gone: no request removes without being gc/run.
         let (status, v) = post(&ws, &conn, &host, "gc/apply", &json!({ "kinds": ["tmp"], "request_id": "abcdefgh1234" }), None, &mut recorder(&mut calls), &mut free(&ws));
