@@ -6993,6 +6993,7 @@ pub(crate) fn idle_footer_proven(cli: &str, screen: &str) -> bool {
                 *piece == "shift+tab to cycle" || *piece == "? for shortcuts"
                     || *piece == "← 1 agent" || *piece == "← for agents"
                     || piece.strip_prefix('⧉').is_some_and(|n| n.trim().parse::<u32>().is_ok())
+                    || (!piece.contains('…') && is_claude_named_pane_badge(piece))
             })
         }
         "agy" => {
@@ -7198,12 +7199,26 @@ fn without_known_background_text(cli: &str, screen: &str) -> Option<String> {
             }
         }
         out.push(if cli == "claude" && line.contains("bypass permissions on") {
-            // Claude's permissions footer also counts its background work and
-            // shows the idle fleet-switcher badge (`← 1 agent` / `← for agents`),
-            // which may change independently of this session during the stability check.
+            // Claude's permissions footer also counts its background work, shows the
+            // idle fleet-switcher badge (`← 1 agent` / `← for agents`), and may show a
+            // named plan/tab badge (`⧉ Hosts cleanup UI increm…`) which can push the
+            // separator right to column 80 and change independently during the stability check.
             static COUNT: OnceLock<Regex> = OnceLock::new();
             let count = COUNT.get_or_init(|| Regex::new(r"^(?:[1-9]\d* (?:shells?|local agents?)|← 1 agent|← for agents)$").unwrap());
-            line.split('·').map(str::trim).filter(|piece| !count.is_match(piece)).collect::<Vec<_>>().join(" · ")
+            let raw_parts: Vec<&str> = line.split('·').map(str::trim).collect();
+            let clipped_named_badge = line.chars().count() >= 74
+                && raw_parts.iter().any(|p| is_claude_named_pane_badge(p));
+            raw_parts
+                .into_iter()
+                .enumerate()
+                .filter(|&(i, piece)| {
+                    !count.is_match(piece)
+                        && !is_claude_named_pane_badge(piece)
+                        && !(clipped_named_badge && piece.is_empty() && i > 0)
+                })
+                .map(|(_, piece)| piece)
+                .collect::<Vec<_>>()
+                .join(" · ")
         } else {
             line.to_string()
         });
@@ -7211,16 +7226,34 @@ fn without_known_background_text(cli: &str, screen: &str) -> Option<String> {
     Some(out.join("\n"))
 }
 
+/// Claude's named `⧉ <title>` badge (e.g. `⧉ Hosts cleanup UI increm…`), distinct from the
+/// numeric tab-count badge `⧉ 13`. Refuses empty/purely-numeric strings and any interrupt,
+/// queue, or approval cues so working/modal text can never masquerade as a badge title.
+fn is_claude_named_pane_badge(piece: &str) -> bool {
+    let Some(rest) = piece.strip_prefix("⧉ ") else { return false; };
+    let rest = rest.trim();
+    if rest.is_empty() || rest.chars().all(|c| c.is_ascii_digit()) {
+        return false;
+    }
+    static UNSAFE: OnceLock<Regex> = OnceLock::new();
+    let unsafe_re = UNSAFE.get_or_init(|| {
+        Regex::new(r"(?i)\besc\b|interrupt|cancel|ctrl\+c|\bqueued\b|approv|permission|your input|needs you|\[y/n\]").unwrap()
+    });
+    rest.chars().any(|c| c.is_alphanumeric()) && !unsafe_re.is_match(rest)
+}
+
 /// Claude's idle footer with its list of helpers, from real idle screens:
 ///   ⏵⏵ bypass permissions on · 14 background tasks · ⧉ 13 · ← 1 agent · ↓ to ma…
 ///   ⏵⏵ bypass permissions on · 3 shells · ⧉ 13 · ← 1 agent · ↓ to manage
 ///   ⏵⏵ bypass permissions on · 3 background tasks · ← 1 agent · ↓ to manage
+///   ⏵⏵ bypass permissions on · 7 background tasks · ⧉ Hosts cleanup UI increm… ·
 ///   ● main
 ///   ◯ general-purpose  Example helper …  4h 38m 4s · ↓ 396.0k tokens
-/// On a real working screen, "esc to interrupt" comes where "← 1 agent" is.
+/// On a real working screen, "esc to interrupt" comes where "← 1 agent" is (and when a long
+/// named `⧉ <title>…` clips column 80, active turns still show a live spinner above the prompt
+/// box which `claude_shows_no_work_above_prompt` strictly refuses).
 ///   ↓ 9 more
-/// Every required part must be there, in this order (`counts` and `⧉ N` are optional).
-/// Only "↓ to manage" may be cut off.
+/// Every required part must be there, in this order (`counts` and `⧉ ...` are optional).
 /// "↓ 9 more" (item #141) counts helpers that are not shown. It is optional,
 /// and only allowed as the very last row, after at least one helper row.
 /// KNOWN LIMIT: what those helpers are doing, or asking for, cannot be seen.
@@ -7246,16 +7279,23 @@ fn claude_idle_with_helper_rows(below: &[&str]) -> Option<Vec<String>> {
     let asks = ASKS.get_or_init(|| Regex::new(r"(?i)approv|permission|your input|needs you|\[y/n\]").unwrap());
     let at = below.iter().position(|l| l.contains("bypass permissions on"))?;
     let parts: Vec<&str> = below[at].split('·').map(str::trim).collect();
+    let is_badge = |p: &str| panes_re.is_match(p) || is_claude_named_pane_badge(p);
+    let width_clipped = below[at].chars().count() >= 74;
+    let clipped_tail_ok = |tail: &str| {
+        tail.is_empty()
+            || agent_re.is_match(tail)
+            || (tail.starts_with("← ") && tail.ends_with('…') && tail.len() <= "← 1 agent…".len())
+    };
     let panes_idx = match parts.len() {
         5 if mode_re.is_match(parts[0])
             && counts_re.is_match(parts[1])
-            && panes_re.is_match(parts[2])
+            && is_badge(parts[2])
             && agent_re.is_match(parts[3])
-            && manage_re.is_match(parts[4]) => Some(2),
+            && manage_re.is_match(parts[4]) => panes_re.is_match(parts[2]).then_some(2),
         4 if mode_re.is_match(parts[0])
-            && panes_re.is_match(parts[1])
+            && is_badge(parts[1])
             && agent_re.is_match(parts[2])
-            && manage_re.is_match(parts[3]) => Some(1),
+            && manage_re.is_match(parts[3]) => panes_re.is_match(parts[1]).then_some(1),
         // Real idle footer without `⧉ N` panes badge (e.g. fresh/post-reboot session):
         //   ⏵⏵ bypass permissions on · 3 background tasks · ← 1 agent · ↓ to manage
         4 if mode_re.is_match(parts[0])
@@ -7267,6 +7307,25 @@ fn claude_idle_with_helper_rows(below: &[&str]) -> Option<Vec<String>> {
         3 if mode_re.is_match(parts[0])
             && agent_re.is_match(parts[1])
             && manage_re.is_match(parts[2]) => None,
+        // Real 80-col idle footer where a long named `⧉ <title>…` badge fills the row and clips
+        // `← 1 agent · ↓ to manage` past column 80:
+        //   ⏵⏵ bypass permissions on · 7 background tasks · ⧉ Hosts cleanup UI increm… ·
+        4 if width_clipped
+            && mode_re.is_match(parts[0])
+            && counts_re.is_match(parts[1])
+            && is_claude_named_pane_badge(parts[2])
+            && clipped_tail_ok(parts[3]) => None,
+        3 if width_clipped
+            && mode_re.is_match(parts[0])
+            && counts_re.is_match(parts[1])
+            && is_claude_named_pane_badge(parts[2]) => None,
+        3 if width_clipped
+            && mode_re.is_match(parts[0])
+            && is_claude_named_pane_badge(parts[1])
+            && clipped_tail_ok(parts[2]) => None,
+        2 if width_clipped
+            && mode_re.is_match(parts[0])
+            && is_claude_named_pane_badge(parts[1]) => None,
         _ => return None,
     };
     let mut rows = below[at + 1..].iter().filter(|l| !l.trim().is_empty());
@@ -9212,6 +9271,63 @@ esc to cancel                            Gemini 4 Neon · high · AI Credits: 88
         ] {
             assert!(usage_read_screen("claude", &bad).is_none(), "must refuse {why}:\n{bad}");
             assert!(!idle_footer_proven("claude", &bad), "idle_footer_proven must refuse {why}:\n{bad}");
+        }
+
+        // Real live 80x50 idle Claude 2.1.337 screen where a named `⧉ <title>…` badge fills
+        // the 80-col footer and clips `← 1 agent · ↓ to manage` right after ` ·`:
+        let claude_named_badge_clipped = "\
+● Still waiting on you:
+  - the #585 UI ask: does it look right?
+
+✻ Waiting for 4 background agents to finish
+                                         ✔ Update installed · restart to apply
+─────────────────────────────────────────── cuteafd-claude 2026-12-10 (vimoin) ─
+❯\u{a0}
+────────────────────────────────────────────────────────────────────────────────
+  tj@raptor:/home/tj/Developer/cuteafd
+  ⏵⏵ bypass permissions on · 7 background tasks · ⧉ Hosts cleanup UI increm… ·
+
+  ● main
+  ◯ general-purpose  Waiting on fidelity job 102… 5h 56m 27s · ↓ 194.1k tokens
+  ◯ general-purpose  Waiting on part-02 test job  2h 32m 56s · ↓ 372.4k tokens
+  ◯ general-purpose  Waiting on SM121 kernel tes… 1h 38m 29s · ↓ 100.3k tokens
+  ◯ general-purpose  Checking AGENTS.md size and…         56s · ↓ 56.6k tokens
+";
+        assert!(
+            usage_read_screen("claude", claude_named_badge_clipped).is_some(),
+            "live 80-col Claude idle screen with width-clipped named `⧉` badge must pass usage_read_screen"
+        );
+        assert!(
+            !no_work_to_interrupt_proven(&conn_sw, "claude", "claude", claude_named_badge_clipped).unwrap(),
+            "switch/relaunch must still refuse active helper rows with named `⧉` badge"
+        );
+        // Same named badge without helper rows (once background agents finish) also passes usage read:
+        let claude_named_badge_plain = "\
+● Done.
+
+✻ Worked for 1m 2s · done 4:40 AM
+─────────────────────────────────────────── cuteafd-claude 2026-12-10 (vimoin) ─
+❯\u{a0}
+────────────────────────────────────────────────────────────────────────────────
+  tj@raptor:/home/tj/Developer/cuteafd
+  ⏵⏵ bypass permissions on (shift+tab to cycle) · ⧉ Hosts cleanup UI increm… ·
+";
+        assert!(
+            usage_read_screen("claude", claude_named_badge_plain).is_some(),
+            "plain idle Claude with width-clipped named `⧉` badge must pass usage_read_screen"
+        );
+        // Safety negatives: live spinner, esc to interrupt, short non-clipped named badge missing hints,
+        // or dangerous text inside `⧉` MUST still refuse!
+        for (why, bad) in [
+            ("live spinner above prompt", claude_named_badge_clipped.replace("✻ Waiting for 4 background agents to finish", "✶ Ruminating… (3s · ↓ 166 tokens)")),
+            ("esc to interrupt after named badge", claude_named_badge_clipped.replace("⧉ Hosts cleanup UI increm… ·", "⧉ Hosts cleanup UI increm… · esc to interrupt")),
+            ("short named badge missing hints", claude_named_badge_clipped.replace("⧉ Hosts cleanup UI increm… ·", "⧉ Short")),
+            ("unsafe interrupt keyword in badge", claude_named_badge_clipped.replace("⧉ Hosts cleanup UI increm… ·", "⧉ esc to interrupt long title… ·")),
+        ] {
+            assert!(
+                usage_read_screen("claude", &bad).is_none(),
+                "must refuse {why}:\n{bad}"
+            );
         }
     }
 
