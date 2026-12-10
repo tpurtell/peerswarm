@@ -4084,6 +4084,14 @@ pub(crate) fn relaunch_peer_with_active_account_guarded(
     relaunch_peer_with_active_account_mode(ws, conn, peer_id, mode, false)
 }
 
+/// A confirmed respawn, ready for the caller's short SQLite publication transaction.
+/// The actual tmux operation and lifecycle lock acquisition never need a write transaction.
+pub(crate) struct AccountRelaunchReceipt {
+    pub account_id: String,
+    pub session_id: Option<String>,
+    pub pane_pid: Option<i64>,
+}
+
 pub(crate) fn relaunch_peer_with_active_account_mode(
     ws: &Workspace,
     conn: &Connection,
@@ -4091,10 +4099,69 @@ pub(crate) fn relaunch_peer_with_active_account_mode(
     mode: RelaunchMode<'_>,
     fresh_session: bool,
 ) -> Result<bool> {
-    if !tmux_available() {
-        return Ok(false);
+    relaunch_peer_account_mode(ws, conn, peer_id, mode, fresh_session, None, |receipt| {
+        if let Some(receipt) = receipt {
+            conn.execute(
+                "UPDATE peers SET session_id = ?1, pane_pid = ?2, active_account_id = ?3,
+                                  status = 'starting', last_seen_at = ?4 WHERE id = ?5",
+                params![receipt.session_id, receipt.pane_pid, receipt.account_id, now_iso(), peer_id],
+            )?;
+        }
+        Ok(())
+    })
+}
+
+/// Relaunch using an explicit selected account without first writing it to the DB.
+/// Keep the lifecycle fence until the caller publishes the result, including on a
+/// missing pane (manual account selection remains allowed when nothing is running).
+pub(crate) fn relaunch_peer_account_mode(
+    ws: &Workspace,
+    conn: &Connection,
+    peer_id: &str,
+    mode: RelaunchMode<'_>,
+    fresh_session: bool,
+    selected_account: Option<(&str, &str)>,
+    publish: impl FnOnce(Option<&AccountRelaunchReceipt>) -> Result<()>,
+) -> Result<bool> {
+    if !conn.is_autocommit() {
+        bail!("account relaunch requires an autocommit connection");
     }
     let _lifecycle_guard = acquire_peer_lifecycle_lock(ws, Duration::from_secs(15))?;
+    // Recheck after waiting for the lifecycle lock, before touching the pane.
+    if let Some((from, to)) = selected_account {
+        crate::accounts::require_switch_source(conn, peer_id, from, to)?;
+    }
+    let launched = if tmux_available() {
+        relaunch_peer_account_locked(ws, conn, peer_id, mode, fresh_session, selected_account.map(|(_, to)| to))?
+    } else {
+        None
+    };
+    if let Some((receipt, sessions)) = launched {
+        // Respawn is irreversible. Publish the account and SQLite session identity
+        // even if persisting the filesystem session marker subsequently fails.
+        publish(Some(&receipt)).with_context(|| format!(
+            "pane for {peer_id} respawned on {}, but database publication failed; reconcile the actual account before retrying",
+            receipt.account_id
+        ))?;
+        sessions.save(&ws.sessions_path).with_context(|| format!(
+            "pane and database for {peer_id} switched to {}, but session marker persistence failed",
+            receipt.account_id
+        ))?;
+        Ok(true)
+    } else {
+        publish(None)?;
+        Ok(false)
+    }
+}
+
+fn relaunch_peer_account_locked(
+    ws: &Workspace,
+    conn: &Connection,
+    peer_id: &str,
+    mode: RelaunchMode<'_>,
+    fresh_session: bool,
+    selected_account: Option<&str>,
+) -> Result<Option<(AccountRelaunchReceipt, SessionsStore)>> {
     let peer = ws
         .config
         .peers
@@ -4108,7 +4175,7 @@ pub(crate) fn relaunch_peer_with_active_account_mode(
         ExactPaneLookup::Found(pane) => {
             if let Err(err) = verify_peer_pane_ownership(ws, peer_id, &pane, "relaunch") {
                 if fail_silent {
-                    return Ok(false);
+                    return Ok(None);
                 }
                 return Err(err);
             }
@@ -4118,21 +4185,24 @@ pub(crate) fn relaunch_peer_with_active_account_mode(
             // Automatic paths decline whoever holds the target without turning the decline into
             // an error. An explicit relaunch reports absent only if nothing unverified holds it.
             if fail_silent {
-                return Ok(false);
+                return Ok(None);
             }
-            let Some(pane_id) = unverified_target_occupant(ws, &target)? else { return Ok(false) };
+            let Some(pane_id) = unverified_target_occupant(ws, &target)? else { return Ok(None) };
             bail!("refusing to relaunch {peer_id}: pane {pane_id} in tmux target '{target}' has no verified PeerSwarm ownership");
         }
         ExactPaneLookup::Ambiguous(msg) => {
             if fail_silent {
-                return Ok(false);
+                return Ok(None);
             }
             bail!("refusing to relaunch {peer_id}: {msg}");
         }
     };
 
     let mut sessions = SessionsStore::load(&ws.sessions_path);
-    let active_acc_id = crate::accounts::active_account_id(conn, peer_id)?;
+    let active_acc_id = match selected_account {
+        Some(id) => id.to_owned(),
+        None => crate::accounts::active_account_id(conn, peer_id)?,
+    };
     let active_acc = peer.find_account(&active_acc_id);
     // Account switches rotate to a brand-new session (`fresh_session = true`) for all CLIs
     // unless `peer.session_id` is explicitly pinned in peerswarm.toml. Same-account relaunches
@@ -4164,16 +4234,16 @@ pub(crate) fn relaunch_peer_with_active_account_mode(
         RelaunchMode::Guarded(ev) => {
             let resolved_proc = PaneProcess::from_resolved(&pane, &target);
             if pane.dead || resolved_proc != ev.pane {
-                return Ok(false);
+                return Ok(None);
             }
             // Reobserve the same live, owned pane and refuse changed/non-idle
             // evidence. This is a readiness check, not a claim that the vendor UI
             // cannot change between capture and the identity-guarded operation.
             let Ok(current) = capture_pane_for_pane(&ev.pane, 0) else {
-                return Ok(false);
+                return Ok(None);
             };
             if current != ev.screen || !no_work_to_interrupt_proven(conn, peer_id, &peer.cli, &current).unwrap_or(false) {
-                return Ok(false);
+                return Ok(None);
             }
             RespawnExpectation::LivePid(ev.pane.pid)
         }
@@ -4213,7 +4283,13 @@ pub(crate) fn relaunch_peer_with_active_account_mode(
         let _ = tmux_cmd(&["set-window-option", "-t", &pane.window_id, "remain-on-exit", "off"]);
     }
     if !respawned {
-        return Ok(false);
+        // A manual selection may proceed when no pane exists, but a refused
+        // respawn of an existing pane is not an absence. Keep the old account
+        // rather than reporting a switch while the old pane may still run.
+        if !fail_silent && selected_account.is_some() {
+            bail!("account relaunch for {peer_id} was refused; selection unchanged");
+        }
+        return Ok(None);
     }
 
     // For `agy` and fresh `codex` switches, the CLI allocates its own conversation/rollout ID once
@@ -4234,21 +4310,12 @@ pub(crate) fn relaunch_peer_with_active_account_mode(
     sessions
         .peers
         .insert(plan.peer_id.clone(), stored_session_marker);
-    sessions.save(&ws.sessions_path)?;
-
     let pane_pid = pane_info(&pane.pane_id).and_then(|(dead, pid)| (!dead).then_some(pid));
-    conn.execute(
-        "UPDATE peers SET
-            session_id = ?1,
-            pane_pid = ?2,
-            active_account_id = ?3,
-            status = 'starting',
-            last_seen_at = ?4
-         WHERE id = ?5",
-        params![effective_session_id, pane_pid, active_acc_id, now_iso(), peer_id],
-    )?;
-
-    Ok(true)
+    Ok(Some((AccountRelaunchReceipt {
+        account_id: active_acc_id,
+        session_id: effective_session_id,
+        pane_pid,
+    }, sessions)))
 }
 
 pub(crate) fn build_account_switch_kickoff_prompt(
