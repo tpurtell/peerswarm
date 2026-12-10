@@ -395,6 +395,7 @@ fn collect_pass(
     let _ = resource::reap_dead_tickets(conn);
     let _ = jobs::refresh_running_jobs(ws, conn, false);
     let _ = jobs::reconcile_fenced_remote_jobs(ws, conn, Duration::from_secs(5));
+    crate::ephemeral::schedule_sweep(ws);
     let _ = jobs::reconcile_remote_direct_jobs(
         ws,
         conn,

@@ -928,11 +928,11 @@ pub fn run_job_with_compat_policy(
     // restored coordinator DB or reuse of the same name within a timestamp second.
     // The suffix also version-marks receipts without changing the DB schema or worker
     // protocol. Already queued/running pre-upgrade units retain their old format.
-    let stamp = if !is_local && !is_colab {
-        format!("{stamp}-r1-{}", uuid::Uuid::new_v4().simple())
-    } else {
-        stamp
-    };
+    // The generation is persisted as part of every new job's unit identity.
+    // Remote receipt format already uses this suffix; local integer receipts
+    // stay unchanged. Never reuse a generation for a retry or DB restore.
+    let job_generation = uuid::Uuid::new_v4().simple().to_string();
+    let stamp = format!("{stamp}-r1-{job_generation}");
     let proj_slug = sanitize_tmux_name(&ws.config.project.name);
     let unit_base = format!("peerswarm-{proj_slug}-{slug}-{stamp}");
     let unit_name = format!("{unit_base}.service");
@@ -1372,6 +1372,7 @@ export PEERSWARM_STATE_DIR={state_dir}
 export PEERSWARM_CACHES={caches}
 export PEERSWARM_JOB_ID={job_id}
 export PEERSWARM_JOB_UNIT={unit_q}
+{ephemeral_export}
 {peer_export}
 {item_export}
 {build_jobs_export}
@@ -1457,6 +1458,12 @@ exit "$STATUS"
             exit_file = shell_quote(&exit_full.display().to_string()),
             job_id = job_id,
             unit_q = shell_quote(&unit_name),
+            // For a remote supervisor this local script only dispatches; the
+            // actual worker environment is generated in build_remote_unit_command.
+            ephemeral_export = if is_local && !is_colab {
+                format!("export PEERSWARM_JOB_GEN={}\nexport PEERSWARM_JOB_WORKSPACE={}",
+                    shell_quote(&job_generation), shell_quote(&crate::ephemeral::workspace_id(ws)))
+            } else { "unset PEERSWARM_JOB_GEN PEERSWARM_JOB_WORKSPACE".to_string() },
             host_q = shell_quote(&host),
             wd_q = shell_quote(&workdir),
             compat_start_tag_q = shell_quote(compat_start_tag),
@@ -1525,6 +1532,12 @@ exit "$STATUS"
                 format!("--setenv=PEERSWARM_JOB_ID={job_id}"),
                 format!("--setenv=PEERSWARM_JOB_UNIT={unit_name}"),
             ];
+            if is_local && !is_colab {
+                let receipt = format!("{}.ephemeral", exit_full.display());
+                if let Some(property) = crate::ephemeral::stop_post_property(ws, job_id, &unit_name, &receipt) {
+                    srun_args.push(property);
+                }
+            }
             if let Some(iid) = args.item_id {
                 srun_args.push(format!("--setenv=PEERSWARM_ITEM_ID={iid}"));
             }
@@ -1985,6 +1998,22 @@ pub(crate) fn build_remote_unit_command(
         shell_quote(&format!("--setenv=PEERSWARM_JOB_ID={job_id}")),
         shell_quote(&format!("--setenv=PEERSWARM_JOB_UNIT={unit_base}.service")),
     );
+    let unit_name = format!("{unit_base}.service");
+    let cleanup_property = if let Some(gen) = crate::ephemeral::generation(&unit_name) {
+        for (key, value) in [("PEERSWARM_JOB_GEN", gen.to_string()),
+                             ("PEERSWARM_JOB_WORKSPACE", crate::ephemeral::workspace_id(ws))] {
+            extra_setenv.push(' ');
+            extra_setenv.push_str(&shell_quote(&format!("--setenv={key}={value}")));
+        }
+        crate::ephemeral::stop_post_property(ws, job_id, &unit_name, &format!("{remote_exit}.ephemeral"))
+            .map(|property| format!("{} ", shell_quote(&property)))
+            .unwrap_or_default()
+    } else {
+        // No generation on queued pre-upgrade remote jobs: explicitly clear any
+        // stale inherited environment and do not install a cleanup hook.
+        extra_setenv.push_str(" --setenv=PEERSWARM_JOB_GEN= --setenv=PEERSWARM_JOB_WORKSPACE=");
+        String::new()
+    };
     if let Some(iid) = item_id {
         extra_setenv.push(' ');
         extra_setenv.push_str(&shell_quote(&format!("--setenv=PEERSWARM_ITEM_ID={iid}")));
@@ -2049,11 +2078,12 @@ pub(crate) fn build_remote_unit_command(
         }
     }
     let launch_part = format!(
-        "cd {wd} && systemd-run --user --unit={unit} --collect {wait_flags}--expand-environment=no --property=KillMode=control-group --property=TimeoutStopSec={stop_to}s --setenv=PATH=\"$PATH\" --setenv=HOME=\"$HOME\" {rlog_env} {rexit_env}{extra_setenv} --working-directory=\"$PWD\" -- /usr/bin/env bash -lc {body}",
+        "cd {wd} && systemd-run --user --unit={unit} --collect {wait_flags}--expand-environment=no --property=KillMode=control-group --property=TimeoutStopSec={stop_to}s {cleanup_property}--setenv=PATH=\"$PATH\" --setenv=HOME=\"$HOME\" {rlog_env} {rexit_env}{extra_setenv} --working-directory=\"$PWD\" -- /usr/bin/env bash -lc {body}",
         wd = shell_quote(workdir),
         unit = shell_quote(unit_base),
         wait_flags = wait_flags,
         stop_to = stop_timeout_secs,
+        cleanup_property = cleanup_property,
         rlog_env = shell_quote(&format!("--setenv=PEERSWARM_REMOTE_LOG={remote_log}")),
         rexit_env = shell_quote(&format!("--setenv=PEERSWARM_REMOTE_EXIT={remote_exit}")),
         extra_setenv = extra_setenv,
@@ -4843,6 +4873,26 @@ fn check_local_supervisor_state(
     }
 }
 
+/// Authorization for PR1's best-effort ephemeral backstop; does not alter
+/// existing resource or job finalization. Require terminal registry state AND
+/// authoritative unit quiescence, never a label/name alone.
+pub(crate) fn ephemeral_cleanup_job_ended(job: &JobRecord, deadline: Instant) -> bool {
+    if !matches!(job.status.as_str(), "succeeded" | "failed" | "stopped")
+        || local_launch_in_flight(job)
+        || verified_live_pid(job.pid, job.pid_start_ticks).is_some()
+    {
+        return false;
+    }
+    match effective_exec_mode(job) {
+        "local" => matches!(query_local_systemd_state(&job.unit_name, Some(deadline)),
+            LocalUnitState::Failed { .. } | LocalUnitState::Inactive { .. } | LocalUnitState::NotFound),
+        "remote_supervised" => job.remote_phase.as_deref() == Some("terminal")
+            && matches!(query_remote_unit_authoritative(&job.host, &job.unit_name, deadline), RemoteUnitCheck::ConfirmedEnded { .. }),
+        "remote_direct" => matches!(query_remote_unit_authoritative(&job.host, &job.unit_name, deadline), RemoteUnitCheck::ConfirmedEnded { .. }),
+        _ => false,
+    }
+}
+
 fn read_local_exit_code(ws: &Workspace, job: &JobRecord) -> Option<i64> {
     resolve_local_exit_path(ws, job)
         .and_then(|p| std::fs::read_to_string(p).ok())
@@ -5671,7 +5721,9 @@ pub fn stop_job(ws: &Workspace, conn: &Connection, target: &str) -> Result<JobRe
     };
 
     let remote_stop_grace = Duration::from_secs(configured_remote_stop_grace_secs());
-    let local_stop_deadline = Instant::now() + Duration::from_secs(95);
+    // Local managed unit may execute a bounded <=25s StopPost hook after
+    // the existing 90s stop grace. Do not mistake hook-in-progress for exit.
+    let local_stop_deadline = Instant::now() + Duration::from_secs(120);
     match plan {
         StopPlan::StopStaging { job } => {
             log_event(

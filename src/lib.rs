@@ -11,6 +11,7 @@ pub mod completions;
 pub mod config;
 pub mod context;
 pub mod db;
+mod ephemeral;
 pub mod gc;
 pub mod host_detail;
 pub mod github;
