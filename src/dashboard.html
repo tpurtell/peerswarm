@@ -382,8 +382,12 @@
   select.chip { font-size: 16px; }   /* iOS zooms the page when a focused control is under 16 px */
   .meter { position: relative; height: 8px; border-radius: 999px; background: var(--mute-bg); min-width: 0; }
   .meter > i { position: absolute; left: 0; top: 0; bottom: 0; border-radius: 999px; background: var(--mc, var(--accent)); max-width: 100%; }
-  .meter > u { position: absolute; top: -3px; bottom: -3px; width: 2px; margin-left: -1px; background: var(--tx); border-radius: 2px; box-shadow: 0 0 0 2px var(--surf); }
+  .meter > i.split { border-radius: 999px 0 0 999px; }
+  .meter > em.sb { position: absolute; top: 0; bottom: 0; box-sizing: border-box; border: 1.5px solid var(--mc, var(--accent)); background: color-mix(in srgb, var(--mc, var(--accent)) 18%, transparent); border-radius: 999px; max-width: 100%; }
+  .meter > em.sb.join { border-radius: 0 999px 999px 0; border-left: 0; }
+  .meter > u { position: absolute; top: -3px; bottom: -3px; width: 2px; margin-left: -1px; z-index: 2; background: var(--tx); border-radius: 2px; box-shadow: 0 0 0 2px var(--surf); }
   .meter.thin { height: 5px; }
+  .meter.thin > em.sb { border-width: 1px; }
 
   /* ---------- Needs you ---------- */
   .needs-h { display: flex; align-items: center; gap: 10px; padding: 12px 14px; }
@@ -1960,7 +1964,19 @@ function flushPendingHtml() {
 document.addEventListener('focusout', () => setTimeout(flushPendingHtml, 0));
 function meter(v, color, mark, thin) {
   const w = v == null ? 0 : Math.max(0, Math.min(100, v));
-  return `<div class="meter${thin ? ' thin' : ''}" style="--mc:${color || 'var(--accent)'}"><i style="width:${w}%"></i>${mark != null ? `<u style="left:${Math.max(0, Math.min(100, mark))}%" title="Even pace"></u>` : ''}</div>`;
+  return `<div class="meter${thin ? ' thin' : ''}" style="--mc:${color || 'var(--accent)'}"><i style="width:${w}%"></i>${mark != null ? `<u style="left:${Math.max(0, Math.min(100, mark))}%" title="Even pace (${Math.round(mark)}%)"></u>` : ''}</div>`;
+}
+function meterStacked(activePct, standbyPct, color, mark, thin, tip) {
+  const a = activePct == null ? 0 : Math.max(0, Math.min(100, activePct));
+  const s = standbyPct == null ? 0 : Math.max(0, Math.min(100 - a, standbyPct));
+  const hasA = a > 0, hasS = s > 0;
+  const markHtml = mark != null
+    ? `<u style="left:${Math.max(0, Math.min(100, mark))}%" title="Even pace (${Math.round(mark)}%)"></u>`
+    : '';
+  const tipAttr = tip ? ` title="${esc(tip)}"` : '';
+  const aHtml = hasA ? `<i${hasS ? ' class="split"' : ''} style="width:${a}%"></i>` : '';
+  const sHtml = hasS ? `<em class="sb${hasA ? ' join' : ''}" style="left:${a}%;width:${s}%"></em>` : '';
+  return `<div class="meter${thin ? ' thin' : ''}" style="--mc:${color || 'var(--accent)'}"${tipAttr}>${aHtml}${sHtml}${markHtml}</div>`;
 }
 function quotaColor(v, base) { return v == null ? 'var(--tx3)' : v <= 10 ? 'var(--crit-solid)' : v <= 20 ? '#d97706' : base; }
 // ---------- Link artifacts (contract 9.3, "artifact.link") ----------
@@ -4497,6 +4513,70 @@ function peerPoolPace(p, a) {
   }
   return { pace: wSum > 0 ? Math.round((pSum / wSum) * 10) / 10 : null, multi: cur.length > 1 || accts.length > 1 };
 }
+// Horizontal stacked pool bar model for collapsed peer headers:
+// solid segment = active account's share of total pool, outlined segment = standby share,
+// tick = plan-weighted pool even-pace target (so bar end - tick == pool pace delta).
+function peerPoolBar(p, a, wl) {
+  const accts = p && Array.isArray(p.accounts) ? p.accounts : [];
+  const baseW = wl ? wl.w : (a && a.weekly_remaining_pct != null ? a.weekly_remaining_pct : null);
+  const baseUndated = wl ? wl.wk.state === 'undated' : false;
+  const baseUnknown = wl ? wl.unknown : false;
+  const baseSaid = wl ? wl.said : (baseW == null ? '– left' : `${Math.round(baseW)}% left`);
+  if (accts.length <= 1 || baseUnknown) {
+    return {
+      multi: false,
+      activePct: baseW,
+      standbyPct: 0,
+      totalPct: baseW,
+      idealPct: a && a.ideal_weekly_remaining_pct != null ? a.ideal_weekly_remaining_pct : null,
+      undated: baseUndated,
+      said: baseSaid,
+      tip: '',
+    };
+  }
+  const cur = accts.filter(x => x.weekly_remaining_pct != null);
+  if (cur.length <= 1) {
+    return {
+      multi: false,
+      activePct: baseW,
+      standbyPct: 0,
+      totalPct: baseW,
+      idealPct: a && a.ideal_weekly_remaining_pct != null ? a.ideal_weekly_remaining_pct : null,
+      undated: baseUndated,
+      said: baseSaid,
+      tip: '',
+    };
+  }
+  let totalW = 0, actShare = 0, sbShare = 0, idealW = 0, idealSum = 0;
+  for (const x of cur) {
+    const w = x.plan_usd > 0 ? x.plan_usd : 1;
+    totalW += w;
+    if (x.is_active) actShare += x.weekly_remaining_pct * w;
+    else sbShare += x.weekly_remaining_pct * w;
+    if (x.ideal_weekly_remaining_pct != null) {
+      idealSum += x.ideal_weekly_remaining_pct * w;
+      idealW += w;
+    }
+  }
+  const activePct = totalW > 0 ? Math.round((actShare / totalW) * 10) / 10 : 0;
+  const standbyPct = totalW > 0 ? Math.round((sbShare / totalW) * 10) / 10 : 0;
+  const totalPct = Math.round((activePct + standbyPct) * 10) / 10;
+  const idealPct = idealW > 0 ? Math.round((idealSum / idealW) * 10) / 10 : null;
+  const actTip = a && a.weekly_remaining_pct != null ? `${Math.round(a.weekly_remaining_pct)}% ${a.account_id || 'active'} (solid)` : null;
+  const sbTip = cur.filter(x => !x.is_active).map(x => `${Math.round(x.weekly_remaining_pct)}% ${x.account_id || 'standby'} (outlined)`);
+  const tip = [actTip, ...sbTip].filter(Boolean).join(' + ');
+  const pctText = typeof pct === 'function' ? pct(totalPct) : `${Math.round(totalPct)}%`;
+  return {
+    multi: true,
+    activePct,
+    standbyPct,
+    totalPct,
+    idealPct,
+    undated: baseUndated,
+    said: pctText + ' left',
+    tip,
+  };
+}
 function peerPoolRate(p, a) {
   const accts = p && Array.isArray(p.accounts) ? p.accounts : [];
   if (accts.length <= 1) return accountRate(a || {});
@@ -5060,14 +5140,16 @@ function budgetRow(p, inSheet) {
   if (!p.accounts || !(p.accounts[0] || {}).now) p = budgetView(p);   // as the readings can be used now
   const act = activeAccount(p);
   const kind = paidKind(p), mine = (p.accounts || []).find(a => a.is_active), paid = kind ? (mine && mine.now && mine.now.paid) || paidNow(kind, mine, Date.now(), readLimitMs()) : null;   // never another account's
-  const { n, wk, w, unknown, said: left } = weeklyLeft(p, act);
+  const wl = weeklyLeft(p, act);
+  const { n, wk, unknown } = wl;
+  const bar = peerPoolBar(p, act, wl);
   const stCls = p.routing_status === 'EXHAUSTED' ? 'crit' : (p.routing_status === 'CONSERVE' || p.routing_status === 'MODERATE') ? 'warn' : p.routing_status === 'FAILOVER_READY' ? 'viol' : 'good';
   const poolRem = peerPoolRemaining(p, act);
   const poolPace = peerPoolPace(p, act);
   const pace = poolPace.pace;
   const state = budgetState(p), routing = String(p.routing_status || '').replace('_', ' ').toLowerCase();
   const bits = [];
-  if (poolRem.multi && poolRem.pct != null && poolRem.detail) bits.push(`pool ${pct(poolRem.pct)} (${poolRem.detail})`);
+  if (bar.multi && poolRem.detail) bits.push(poolRem.detail);
   if (pace != null) bits.push(`<span style="color:${pace < -5 ? 'var(--warn)' : 'inherit'}">${Math.abs(pace).toFixed(1)} pts ${pace >= 0 ? 'ahead of' : 'behind'} pace</span>`);
   const hl = hoursLeftText(peerPoolRate(p, act));
   if (hl) bits.push(hl);
@@ -5076,9 +5158,13 @@ function budgetRow(p, inSheet) {
   if (wk.state !== 'reset') { const rs = resetText(wk, 'resets '); if (rs) bits.push(esc(rs)); }
   if (h && h.restart_count > 0) bits.push(`<span title="Restarts and failovers">↻${h.restart_count}</span>`);
   if (p.standby_accounts_ready > 0) bits.push(`${p.standby_accounts_ready} standby`);
+  const barCol = bar.undated ? 'var(--tx3)' : quotaColor(bar.totalPct, col);
+  const barHtml = bar.multi
+    ? meterStacked(bar.activePct, bar.standbyPct, barCol, bar.idealPct, false, bar.tip)
+    : meter(bar.totalPct, barCol, bar.idealPct);
   const head = `<div class="xp-main">
       <div class="meta nowrap"><span class="pn" style="--pc:${col};font-size:16px;letter-spacing:.03em"><i></i>${esc(p.peer_id.toUpperCase())}</span><span class="clamp1" style="min-width:0">${esc(p.model)}</span><span class="spacer"></span>${p.throttle_override ? pill('Throttle off', 'viol') : ''}${state ? pill(state[1], state[0]) : `<span class="pill ${stCls === 'good' ? 'rt-ok' : stCls}">Routing: ${esc(routing)}</span>`}</div>
-      <div class="meta nowrap"><span style="flex:1;min-width:0">${meter(w, wk.state === 'undated' ? 'var(--tx3)' : quotaColor(w, col), act.ideal_weekly_remaining_pct)}</span><b class="num" style="color:var(--tx);font-size:15px;flex:none">${left}</b></div>
+      <div class="meta nowrap"><span style="flex:1;min-width:0">${barHtml}</span><b class="num" style="color:var(--tx);font-size:15px;flex:none">${bar.said}</b></div>
       <div class="meta nowrap" style="align-items:flex-start${paid ? ';flex-wrap:wrap' : ''}"><span class="t3 dots" style="flex:1${paid ? ' 1 9em' : ''}">${bits.join(' · ') || 'awaiting the first usage probe'}</span>${paid ? `<span class="t3 num" style="flex:0 1 auto;margin-left:auto;text-align:right;color:var(--tx${paid.current && !paid.passed ? '2' : '3'})">${esc(paidTile(paid))}</span>` : act.credits_balance != null ? `<span class="t3 num" style="flex:none;white-space:nowrap;color:var(--tx2)">${creditsText(act)}</span>` : ''}</div>
     </div>`;
   // The server's routing reason, when it can be shown (routingSaid). Its "awaiting first /usage probe", said while a
@@ -5431,7 +5517,7 @@ function renderPeer() {
   $('peerSheetTitle').textContent = 'Coordinator';
   put('peerTabs', peers.map(q => `<button class="peertab" role="tab" aria-selected="${q.id === id}" style="--pc:${pvar(q.id)}" data-act="peer" data-id="${esc(q.id)}"><i></i>${esc(q.id.toUpperCase())}</button>`).join(''));
   const d = peerData(id), a = peerActivity(id), b = d.budget;
-  const act = b ? activeAccount(b) : {}, wl = weeklyLeft(b || {}, act), rem = wl.w;   // as on the Budget card
+  const act = b ? activeAccount(b) : {}, wl = weeklyLeft(b || {}, act), bar = peerPoolBar(b || {}, act, wl), rem = bar.totalPct;   // as on the Budget card
   const col = pvar(id);
   const unread = SNAP.operator_chat?.threads?.[id]?.unread || 0;
   const seg = UI.peerSeg, sess = seg === 'session';
@@ -5442,9 +5528,13 @@ function renderPeer() {
   put('peerSegbar', PEER_SEGS.map(([k, label]) =>
     `<button class="segbtn" role="tab" aria-selected="${seg === k}" data-act="peer-seg" data-seg="${k}">${label}${counts[k] ? `<span class="ct">${counts[k]}</span>` : ''}</button>`).join(''));
   segbarFit($('peerSegbar'), 'peer', seg);
+  const peerBarCol = bar.undated ? 'var(--tx3)' : quotaColor(bar.totalPct, col);
+  const peerBarHtml = bar.multi
+    ? meterStacked(bar.activePct, bar.standbyPct, peerBarCol, bar.idealPct, true, bar.tip)
+    : meter(bar.totalPct, peerBarCol, bar.idealPct, true);
   put('peerHead', `<section class="card hero" style="--pc:${col}">
     <div class="hero-top"><h3><i></i>${esc(id.toUpperCase())}</h3>${statusPill(p)}${p.role === 'master' ? tag('master', 'info') : ''}<span class="spacer"></span><span class="t3">heartbeat ${agoWords(p.last_heartbeat_at)}</span></div>
-    <div class="meta nowrap"><span class="clamp1" style="min-width:0">${esc(p.model)}${b && b.accounts && b.accounts.length > 1 ? ' · ' + esc(b.active_account_id) : ''}</span><span style="flex:1;min-width:40px">${meter(rem, wl.wk.state === 'undated' ? 'var(--tx3)' : quotaColor(rem, col), act.ideal_weekly_remaining_pct, true)}</span><b class="num" style="color:var(--tx);flex:none">${wl.said}</b></div>
+    <div class="meta nowrap"><span class="clamp1" style="min-width:0">${esc(p.model)}${b && b.accounts && b.accounts.length > 1 ? ' · ' + esc(b.active_account_id) : ''}</span><span style="flex:1;min-width:40px">${peerBarHtml}</span><b class="num" style="color:var(--tx);flex:none">${bar.said}</b></div>
     <div class="acts"><button class="btn primary" data-act="chat" data-id="${esc(id)}"><svg class="ic"><use href="#i-mail"/></svg>Message${unread ? ` (${unread})` : ''}</button>
       <button class="btn" data-act="peer-console" data-id="${esc(id)}">Console</button></div>
   </section>`);

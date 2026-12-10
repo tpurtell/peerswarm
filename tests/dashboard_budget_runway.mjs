@@ -18,12 +18,13 @@ class FixedDate extends Date { static now() { return NOW; } }
 const ctx = vm.createContext({ Date: FixedDate, UI: { burnUnit: 'tok' }, READ_AHEAD_MS: 60e3, isFinite, Math, Object, String });
 vm.runInContext([
   cut('function ms(iso)', '\n'),
-  'const fmtTok = (n) => String(n); const fmtUsd = (n) => "$" + n; const esc = (s) => String(s);',
+  'const fmtTok = (n) => String(n); const fmtUsd = (n) => "$" + n; const esc = (s) => String(s); const pct = (v) => v == null ? "–" : Math.round(v) + "%";',
+  cut('function meter(v,', 'function quotaColor('),
   cut('function accountRate(a)', 'function creditsText(a)'),
   cut('function winNow(', 'function acctNow('), 'const acctNow = (a, now) => ({ weekly: winNow(a.weekly_remaining_pct, a.weekly_observed_at, a.weekly_resets_at, now, 90 * 60e3), five: winNow(null, null, null, now, 90 * 60e3) });',
   cut('function acctView(', '// A reading that is there but is not current'),
   cut('function rateText(a)', '// ---------- Budget: ask the server'),
-  'globalThis.T = { accountRate, peerPoolRemaining, peerPoolPace, peerPoolRate, spanText, runwayOf, hoursLeftText, shortestRunway, rateText, acctView };',
+  'globalThis.T = { meter, meterStacked, accountRate, peerPoolRemaining, peerPoolPace, peerPoolBar, peerPoolRate, spanText, runwayOf, hoursLeftText, shortestRunway, rateText, acctView };',
 ].join('\n'), ctx);
 const T = ctx.T;
 
@@ -221,6 +222,23 @@ test('multi-account pool awareness for Tightest, Shortest runway, and Furthest b
   assert.ok(rFallback.multi);
   assert.ok(rFallback.hours > 600, `expected combined ~687h runway, got ${rFallback.hours}`);
   assert.equal(T.runwayOf(rFallback).kind, 'over');
+
+  // Horizontal stacked pool bar: solid active share + outlined standby share, pool even-pace tick
+  const clA = Object.assign({}, claudeActive, { ideal_weekly_remaining_pct: 25.8 });
+  const clB = Object.assign({}, claudeStandby, { ideal_weekly_remaining_pct: 33.2 });
+  const bar = T.peerPoolBar({ peer_id: 'claude', accounts: [clA, clB] }, clA);
+  assert.equal(bar.multi, true);
+  assert.equal(bar.activePct, 5.0);
+  assert.equal(bar.standbyPct, 50.0);
+  assert.equal(bar.totalPct, 55.0);
+  assert.equal(bar.idealPct, 29.5);
+  assert.equal(bar.said, '55% left');
+  // bar end (55.0) - even-pace tick (29.5) == +25.5 pts (exact match with peerPoolPace!)
+  assert.equal(Math.round((bar.totalPct - bar.idealPct) * 10) / 10, paceClaude.pace);
+  const html = T.meterStacked(bar.activePct, bar.standbyPct, '#d97706', bar.idealPct, false, bar.tip);
+  assert.ok(html.includes('<i class="split" style="width:5%"></i>'));
+  assert.ok(html.includes('<em class="sb join" style="left:5%;width:50%"></em>'));
+  assert.ok(html.includes('left:29.5%" title="Even pace (30%)"'));
 });
 
 for (const [name, fn] of cases) {
