@@ -113,6 +113,12 @@ extra_roots = []
 subdir = "caches"
 extra_paths = []
 
+[gc]
+# The multi-host cleanup engine run for the dashboard's cleanup on every build host (relative to the repository
+# root, run directly, never through a shell). Empty: the dashboard cleans only its own host.
+# fleet_command = "scripts/dev/cache-gc"
+fleet_command = ""
+
 # ---------------------------------------------------------------------------
 # Coordinator Peers (each runs its official first-party CLI natively in tmux)
 # ---------------------------------------------------------------------------

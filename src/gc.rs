@@ -240,7 +240,7 @@ fn walk_for_targets(
     }
 }
 
-fn shell_quote_remote_path(raw: &str) -> String {
+pub(crate) fn shell_quote_remote_path(raw: &str) -> String {
     let quote_lit = |s: &str| -> String { format!("'{}'", s.replace('\'', "'\"'\"'")) };
     if raw == "~" {
         "\"$HOME\"".to_string()
@@ -486,6 +486,10 @@ pub struct ApplyReport {
     /// `{kind, path, status, error}`; `status` is `unknown` when a subprocess timed out (what it
     /// removed is not known), else `error`.
     pub failed: Vec<serde_json::Value>,
+    /// The step's deadline (#585: 1,500 s) came between two removals, so the rest was left for the
+    /// next cleanup. Everything removed before it has its audit row.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub deadline_reached: bool,
 }
 
 /// The host name GC acts on; any other `--host` is refused (local-only first release).
@@ -1200,7 +1204,7 @@ fn failure_status(e: &anyhow::Error) -> &'static str {
 }
 
 /// Run `cmd` to completion with captured output, or kill its whole process group after `limit`.
-fn output_within(mut cmd: Command, limit: Duration) -> Result<std::process::Output> {
+pub(crate) fn output_within(mut cmd: Command, limit: Duration) -> Result<std::process::Output> {
     use std::io::Read;
     use std::os::unix::process::CommandExt;
     use std::process::Stdio;
@@ -1262,7 +1266,7 @@ pub fn plan(ws: &Workspace, conn: &Connection, host: &str, kinds: &[&str], older
 
 /// Removes non-live candidates, rechecking each one right before it goes.
 pub fn apply(ws: &Workspace, conn: &Connection, host: &str, kinds: &[&str], older_hours: u64, actor: &Actor, probes: &Probes) -> Result<ApplyReport> {
-    apply_only(ws, conn, host, kinds, older_hours, actor, probes, None)
+    apply_only(ws, conn, host, kinds, older_hours, actor, probes, None, None)
 }
 
 /// `gc --apply --from-plan <file>`: removes only paths that a saved `gc --plan` listed as removable.
@@ -1283,7 +1287,7 @@ pub fn apply_from_plan(ws: &Workspace, conn: &Connection, host: &str, kinds: &[&
     let listed: HashSet<(String, String)> = plan.categories.iter()
         .flat_map(|(kind, cs)| cs.iter().filter(|c| !c.live).map(move |c| (kind.clone(), c.path.clone())))
         .collect();
-    apply_only(ws, conn, host, kinds, older_hours, actor, probes, Some(&listed))
+    apply_only(ws, conn, host, kinds, older_hours, actor, probes, Some(&listed), None)
 }
 
 /// `gc --apply --plan-out <file>` (#466, the host page's one-press Clean up): makes a preview for
@@ -1292,12 +1296,23 @@ pub fn apply_from_plan(ws: &Workspace, conn: &Connection, host: &str, kinds: &[&
 /// every path is still checked again right before it goes, with an audit row for each removal.
 #[allow(clippy::too_many_arguments)]
 pub fn plan_then_apply(ws: &Workspace, conn: &Connection, host: &str, kinds: &[&str], older_hours: u64, actor: &Actor, probes: &Probes, plan_file: &Path) -> Result<ApplyReport> {
+    plan_then_apply_until(ws, conn, host, kinds, older_hours, actor, probes, plan_file, None)
+}
+
+/// `plan_then_apply` that stops cleanly between two removals once `deadline` has passed (#585: a
+/// native step's 1,500 s), saying so in `deadline_reached`.
+#[allow(clippy::too_many_arguments)]
+pub fn plan_then_apply_until(ws: &Workspace, conn: &Connection, host: &str, kinds: &[&str], older_hours: u64, actor: &Actor, probes: &Probes, plan_file: &Path,
+                             deadline: Option<std::time::Instant>) -> Result<ApplyReport> {
     if kinds.is_empty() {
         bail!("gc --apply needs --kinds ({})", KINDS.join(","));
     }
     let preview = plan(ws, conn, host, kinds, older_hours, probes)?;
     write_atomic(plan_file, &serde_json::to_vec_pretty(&preview)?)?;
-    apply_from_plan(ws, conn, host, kinds, older_hours, actor, probes, plan_file)
+    let listed: HashSet<(String, String)> = preview.categories.iter()
+        .flat_map(|(kind, cs)| cs.iter().filter(|c| !c.live).map(move |c| (kind.clone(), c.path.clone())))
+        .collect();
+    apply_only(ws, conn, host, kinds, older_hours, actor, probes, Some(&listed), deadline)
 }
 
 /// Writes `out` whole or not at all (a temporary file beside it, then a rename).
@@ -1314,7 +1329,7 @@ pub fn write_atomic(out: &Path, bytes: &[u8]) -> Result<()> {
 
 #[allow(clippy::too_many_arguments)]
 fn apply_only(ws: &Workspace, conn: &Connection, host: &str, kinds: &[&str], older_hours: u64, actor: &Actor, probes: &Probes,
-              only: Option<&HashSet<(String, String)>>) -> Result<ApplyReport> {
+              only: Option<&HashSet<(String, String)>>, deadline: Option<std::time::Instant>) -> Result<ApplyReport> {
     check_age(older_hours)?;
     if kinds.is_empty() {
         bail!("gc --apply needs --kinds ({})", KINDS.join(","));
@@ -1324,6 +1339,10 @@ fn apply_only(ws: &Workspace, conn: &Connection, host: &str, kinds: &[&str], old
     let mut rep = ApplyReport::default();
     for kind in kinds {
         for mut c in candidates(ws, conn, &ctx, kind, older_hours) {
+            if rep.deadline_reached || deadline.is_some_and(|d| std::time::Instant::now() >= d) {
+                rep.deadline_reached = true;
+                break;
+            }
             // In use: kept, with its own reasons (a preview never lists a path in use as removable).
             if c.live {
                 rep.skipped.push(c);

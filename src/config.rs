@@ -399,6 +399,8 @@ pub struct Config {
     #[serde(default)]
     pub caches: CacheConfig,
     #[serde(default)]
+    pub gc: GcConfig,
+    #[serde(default)]
     pub peers: BTreeMap<String, PeerConfig>,
     #[serde(default)]
     pub resources: ResourcesConfig,
@@ -1286,6 +1288,16 @@ pub struct CacheConfig {
 
 fn default_caches_subdir() -> String {
     "caches".to_string()
+}
+
+/// Cleanup on every build host (#585).
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct GcConfig {
+    /// The multi-host cleanup engine (CuteAFD `scripts/dev/cache-gc`, #584), relative to the repository
+    /// root and run by direct argv (no shell). Empty: only this host's own `peerswarm gc` kinds are offered,
+    /// and the Clean up all hosts card says fleet cleanup is not configured.
+    #[serde(default)]
+    pub fleet_command: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -1261,7 +1261,8 @@ pub(crate) fn handle_connection(
             || host_detail::route(path).is_some()
             || matches!(
                 path,
-                "/api/operator/session"
+                "/api/hosts/cleanup/run"
+                    | "/api/operator/session"
                     | "/api/operator/logout"
                     | "/api/auth/logout"
                     | "/api/auth/passkey/register/options"
@@ -1636,7 +1637,18 @@ pub(crate) fn handle_connection(
             // Host Detail (#214). The audit row gets an opaque id made from the session's hash, never a token.
             let session = caller.session_token_hash.as_deref().map(|h| format!("ui-{}", &h[..h.len().min(16)]));
             let (status, body) = match serde_json::from_slice::<serde_json::Value>(if body_buf.is_empty() { b"{}" } else { &body_buf }) {
-                Ok(v) => host_detail::post(&ws, &conn, &host, what, &v, session.as_deref(), &mut |name, cmd, max_run| host_detail::launch_job(&ws, &conn, name, cmd, max_run)),
+                Ok(v) => host_detail::post(&ws, &conn, &host, what, &v, session.as_deref(), &mut |name, cmd, max_run| host_detail::launch_job(&ws, &conn, name, cmd, max_run),
+                                           &mut || crate::host_gc::live_in_use(&ws)),
+                Err(e) => (400, serde_json::json!({ "error": format!("invalid JSON body: {e}"), "code": "bad_request" })),
+            };
+            return write_response_with_opt_cookie(&mut stream, status, status_reason(status), "application/json", body.to_string().as_bytes(), accept_gzip, renew_cookie.as_deref());
+        }
+        if path == "/api/hosts/cleanup/run" {
+            // Clean up all hosts (#585): the same operator-only rules as one host's Clean up.
+            let session = caller.session_token_hash.as_deref().map(|h| format!("ui-{}", &h[..h.len().min(16)]));
+            let (status, body) = match serde_json::from_slice::<serde_json::Value>(if body_buf.is_empty() { b"{}" } else { &body_buf }) {
+                Ok(v) => crate::host_gc::post_batch(&ws, &conn, &v, session.as_deref(), &mut |name, cmd, max_run| host_detail::launch_job(&ws, &conn, name, cmd, max_run),
+                                                    &mut || crate::host_gc::live_in_use(&ws)),
                 Err(e) => (400, serde_json::json!({ "error": format!("invalid JSON body: {e}"), "code": "bad_request" })),
             };
             return write_response_with_opt_cookie(&mut stream, status, status_reason(status), "application/json", body.to_string().as_bytes(), accept_gzip, renew_cookie.as_deref());
@@ -1705,6 +1717,11 @@ pub(crate) fn handle_connection(
                 ),
             );
         }
+    }
+
+    if path == "/api/hosts/cleanup" {
+        let (status, body) = crate::host_gc::get_batch(&ws, &conn);
+        return write_response_with_opt_cookie(&mut stream, status, status_reason(status), "application/json", body.to_string().as_bytes(), accept_gzip, renew_cookie.as_deref());
     }
 
     if let Some((host, what)) = host_detail::route(path) {
@@ -3350,6 +3367,12 @@ fn build_snapshot_variant(ws: &Workspace, variant: snapshot_hub::Variant) -> Res
         Arc::new(Vec::new())
     };
     let host_telemetry = usage::read_external_host_telemetry(ws);
+    // #585: cleanup state and in-use per configured host, from the same lease report as `resources`.
+    let host_cleanup = crate::host_gc::snapshot_section(
+        ws,
+        &conn,
+        Ok(crate::host_gc::in_use_map(ws, &crate::exclusive_hosts::exclusive_hosts_from_status(ws, &resources, &Default::default(), now_iso()))),
+    );
 
     let mut tier_map: BTreeMap<String, &crate::config::TierModels> = BTreeMap::new();
     for (id, p) in &ws.config.peers {
@@ -3423,6 +3446,8 @@ fn build_snapshot_variant(ws: &Workspace, variant: snapshot_hub::Variant) -> Res
         "peer.health_dismiss",
         "job.retry_chain",
         "host.detail",
+        "host.cleanup.remote",
+        "host.cleanup.fleet",
         "chat.attachments",
         "chat.context",
         "item.detail",
@@ -3506,6 +3531,7 @@ fn build_snapshot_variant(ws: &Workspace, variant: snapshot_hub::Variant) -> Res
         "summarizer": summarizer_health,
         "ocr": ocr_overview,
     });
+    payload["host_cleanup"] = host_cleanup;
     if slim {
         apply_slim_transform(&mut payload, include_series);
     }
@@ -3522,7 +3548,8 @@ fn build_snapshot_variant(ws: &Workspace, variant: snapshot_hub::Variant) -> Res
 }
 
 /// The rows whose changes must reach the page at once (agy's guard on #528: operator chat and asks, item, merge and
-/// review status), plus mail and events. Cheap (under 10 ms on the live database): max ids; count + newest
+/// review status), plus mail and events, and job and lease-ticket transitions (#585: a cleanup starting or ending,
+/// and a host going in or out of use, reach the Hosts page at once). Cheap (under 10 ms on the live database): max ids; count + newest
 /// `updated_at`; and for messages, how many are read, acked and delivered and the newest of each time, so a status
 /// change on an old message counts too (codex, review #1460). A shared build is never reused once this moves, and an open stream re-checks it every 1.2 s, so CLI
 /// writes show without waiting for the collector's next pass.
@@ -3535,7 +3562,10 @@ fn change_fingerprint(conn: &Connection) -> String {
                 (SELECT COUNT(*) || ':' || COALESCE(MAX(updated_at), '') FROM items) || '/' ||
                 (SELECT COUNT(*) || ':' || COALESCE(MAX(updated_at), '') FROM merges) || '/' ||
                 (SELECT COUNT(*) || ':' || COALESCE(MAX(updated_at), '') FROM reviews) || '/' ||
-                (SELECT COUNT(*) || ':' || COALESCE(MAX(updated_at), '') FROM operator_asks)",
+                (SELECT COUNT(*) || ':' || COALESCE(MAX(updated_at), '') FROM operator_asks) || '/' ||
+                (SELECT COUNT(*) || ':' || COALESCE(MAX(id), 0) || ':' || COUNT(finished_at) || ':' || COALESCE(MAX(finished_at), '') || ':' ||
+                        COALESCE(SUM(status = 'running'), 0) || ':' || COALESCE(SUM(status = 'queued'), 0) FROM jobs) || '/' ||
+                (SELECT COALESCE(MAX(seq), 0) || ':' || COUNT(granted_at) || ':' || COUNT(released_at) FROM resource_tickets)",
         [],
         |r| r.get::<_, String>(0),
     )
@@ -6671,6 +6701,27 @@ fn hostname_string() -> String {
 mod tests {
     use super::*;
     use std::io::Cursor;
+
+    /// #585: a cleanup job queued, starting or ending, and a lease ticket taken, granted or released, move the change
+    /// fingerprint, so the Hosts page's sweep icons and in-use marks reach an open stream without waiting for the collector.
+    #[test]
+    fn job_and_ticket_transitions_move_the_change_fingerprint() {
+        let tmp = tempfile::tempdir().unwrap();
+        let conn = db::open_db(&tmp.path().join("fp.db")).unwrap();
+        let mut seen = vec![change_fingerprint(&conn)];
+        let mut step = |sql: &str| {
+            conn.execute(sql, []).unwrap();
+            let fp = change_fingerprint(&conn);
+            assert!(!seen.contains(&fp), "{sql} did not change the fingerprint");
+            seen.push(fp);
+        };
+        step("INSERT INTO jobs (name, unit_name, workdir, command, log_path, exit_file, status, started_at) VALUES ('host-gc-apply-kakapo-r1', 'u1', '.', 'x', 'l', 'e', 'queued', 'a')");
+        step("UPDATE jobs SET status = 'running' WHERE unit_name = 'u1'");
+        step("UPDATE jobs SET status = 'succeeded', finished_at = 'b' WHERE unit_name = 'u1'");
+        step("INSERT INTO resource_tickets (resources_json, state, pid, pid_start_ticks, created_at) VALUES ('[\"sparks\"]', 'queued', 1, 1, 'a')");
+        step("UPDATE resource_tickets SET state = 'held', granted_at = 'b'");
+        step("UPDATE resource_tickets SET state = 'released', released_at = 'c'");
+    }
 
     /// #543 (reviews #1495 finding 8, #1496 finding 2): `/api/history` pages come from SQLite (status, cursor, order and
     /// limit in the query) and are exactly the pages the old in-memory filter made, ties on `updated_at` included.

@@ -2,12 +2,14 @@
 //!
 //! Anything slow (sizing folders, the cleanup preview, the cleanup itself) runs as a durable job
 //! that writes one JSON file under `work/data`. The endpoints only queue those jobs and read the
-//! files, so no request waits and there is no schema change. Cleanup runs #73's `peerswarm gc`
-//! and nothing else; like #73 it works on this host only. One press of Clean up (#466) is one job
-//! that previews and then removes from that same preview (`gc --apply --plan-out`).
+//! files, so no request waits and there is no schema change. Every configured host has these pages
+//! (#585): this host's own sizes come from `disk --scan-out`, another host's from one SSH scan, and
+//! cleanup on any host goes through `host_gc` (one press of Clean up is one job that previews and then
+//! removes only what that preview listed).
 
 use crate::config::Workspace;
 use crate::gc;
+use crate::host_gc;
 use crate::models::now_iso;
 use anyhow::{Context, Result};
 use rusqlite::{params, Connection, OptionalExtension};
@@ -15,8 +17,7 @@ use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-/// Starts a durable job (name, command, max run seconds) and returns its id. Tests pass a fake.
-pub type Launch<'a> = &'a mut dyn FnMut(&str, Vec<String>, u64) -> Result<i64>;
+pub use crate::host_gc::{InUse, Launch};
 
 /// The real launcher: a local `peerswarm job` with no lock, so it pauses nothing.
 pub fn launch_job(ws: &Workspace, conn: &Connection, name: &str, command: Vec<String>, max_run: u64) -> Result<i64> {
@@ -32,30 +33,25 @@ type Reply = (u16, Value);
 
 /// Each of these jobs is stopped after 30 minutes (`--max-run`), so a stuck one cannot block the next.
 const MAX_RUN_SECS: u64 = 1800;
-/// One request at a time looks for a running job and starts one. There is one server process, so
-/// two presses (a double tap, two tabs) cannot both find nothing running and both start a job.
-static START: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 fn err(status: u16, code: &str, msg: &str) -> Reply {
     (status, json!({ "error": msg, "code": code }))
 }
 
 /// Job names and file names take the host name with only `[A-Za-z0-9_-]` (what a job name keeps).
-fn slug(s: &str) -> String {
+pub(crate) fn slug(s: &str) -> String {
     s.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '-' }).collect()
 }
 
-/// `Ok(name)` for this host, `Err(reply)` for another configured host (409) or an unknown one (404).
-fn local_host(ws: &Workspace, host: &str) -> std::result::Result<String, Reply> {
-    if host != "local" {
-        if let Ok(name) = gc::check_host(ws, Some(host)) {
-            return Ok(name);
+/// `Ok((name, is this host))` for a configured host, `Err(404)` for anything else.
+fn known_host(ws: &Workspace, host: &str) -> std::result::Result<(String, bool), Reply> {
+    match host_gc::resolve_host(ws, host) {
+        Some(h) => {
+            let local = h == host_gc::local_host(ws);
+            Ok((h, local))
         }
+        None => Err(err(404, "unknown_host", "No such host.")),
     }
-    if ws.config.remote_hosts.iter().any(|r| r.host == host) {
-        return Err(err(409, "host_not_local", "Storage sizes and cleanup work on the dashboard's own host only for now."));
-    }
-    Err(err(404, "unknown_host", "No such host."))
 }
 
 fn storage_file(ws: &Workspace, host: &str) -> PathBuf {
@@ -72,27 +68,23 @@ fn read_json(path: &Path) -> Option<Value> {
 
 struct Job {
     id: i64,
-    name: String,
     active: bool,
     failed: bool,
     started_at: String,
 }
 
-/// The newest job whose name is `name`, or starts with it when `prefix`.
-fn last_job(conn: &Connection, name: &str, prefix: bool) -> Option<Job> {
+/// The newest job whose name is `name`.
+fn last_job(conn: &Connection, name: &str) -> Option<Job> {
     conn.query_row(
-        "SELECT id, name, status, started_at FROM jobs
-          WHERE (?2 = 0 AND name = ?1) OR (?2 = 1 AND substr(name, 1, length(?1)) = ?1)
-          ORDER BY id DESC LIMIT 1",
-        params![name, prefix as i64],
+        "SELECT id, status, started_at FROM jobs WHERE name = ?1 ORDER BY id DESC LIMIT 1",
+        params![name],
         |r| {
-            let status: String = r.get(2)?;
+            let status: String = r.get(1)?;
             Ok(Job {
                 id: r.get(0)?,
-                name: r.get(1)?,
                 active: !matches!(status.as_str(), "succeeded" | "failed" | "stopped"),
                 failed: status != "succeeded",
-                started_at: r.get(3)?,
+                started_at: r.get(2)?,
             })
         },
     )
@@ -115,18 +107,19 @@ fn job_state(job: Option<&Job>, file: Option<&Value>, written_at: &str) -> &'sta
 
 /// `GET /api/host/<host>/<what>`: storage | gc/plan | gc/apply | gc/audit.
 pub fn get(ws: &Workspace, conn: &Connection, host: &str, what: &str, limit: Option<i64>) -> Reply {
-    let host = match local_host(ws, host) {
-        Ok(h) => h,
-        // Another configured host has no sizes yet: say so, so the page can show that plainly.
-        Err((409, _)) if what == "storage" => return (200, json!({ "host": host, "supported": false, "state": "unsupported" })),
+    let (host, local) = match known_host(ws, host) {
+        Ok(x) => x,
         Err(reply) => return reply,
     };
     let h = slug(&host);
     match what {
         "storage" => {
-            let job = last_job(conn, &format!("host-storage-{h}"), false);
+            let job = last_job(conn, &format!("host-storage-{h}"));
             let file = read_json(&storage_file(ws, &host));
             let state = job_state(job.as_ref(), file.as_ref(), "measured_at");
+            if !local {
+                return (200, host_gc::storage_view(ws, conn, &host, file, state, job.map(|j| j.id)));
+            }
             let mut v = file.unwrap_or_else(|| json!({}));
             v["host"] = host.into();
             v["supported"] = true.into();
@@ -135,71 +128,34 @@ pub fn get(ws: &Workspace, conn: &Connection, host: &str, what: &str, limit: Opt
             (200, v)
         }
         "gc/plan" => {
-            let job = last_job(conn, &format!("host-gc-plan-{h}"), false);
+            let job = last_job(conn, &format!("host-gc-plan-{h}"));
             let file = read_json(&gc_file(ws, &host, "plan"));
             let state = job_state(job.as_ref(), file.as_ref(), "generated_at");
-            (200, json!({ "host": host, "state": state, "job_id": job.map(|j| j.id), "plan": file, "kinds": gc::KINDS }))
-        }
-        "gc/apply" => {
-            let prefix = format!("host-gc-apply-{h}-");
-            let Some(job) = last_job(conn, &prefix, true) else {
-                return (200, json!({ "host": host, "state": "never" }));
+            // This host's own preview is gc's plan (every path); an engine preview is a bounded summary.
+            let (plan, summary) = match file {
+                Some(f) if f.get("categories").is_some() => (f, Value::Null),
+                Some(f) => (Value::Null, f),
+                None => (Value::Null, Value::Null),
             };
-            let request_id = job.name[prefix.len()..].to_string();
-            let result = read_json(&gc_file(ws, &host, &format!("apply-{request_id}")));
-            let state = if job.active { "running" } else if job.failed || result.is_none() { "failed" } else { "ready" };
-            // The choices it ran with, from the preview it removed from (there once that preview is made).
-            let plan = read_json(&gc_file(ws, &host, &format!("apply-{request_id}.plan")));
-            let kinds: Option<Vec<&str>> = plan.as_ref().map(|p| gc::KINDS.iter().copied().filter(|k| p["categories"].get(*k).is_some()).collect());
-            let hours = plan.as_ref().and_then(|p| p["older_than_hours"].as_u64());
-            (200, json!({ "host": host, "state": state, "job_id": job.id, "request_id": request_id, "started_at": job.started_at,
-                          "kinds": kinds, "older_than_hours": hours, "result": result }))
+            let kinds = host_gc::host_kinds(ws, &host);
+            let in_use = host_gc::live_in_use(ws).map(|m| host_gc::use_of(&m, &host).in_use).unwrap_or(true);
+            (200, json!({ "host": host, "state": state, "job_id": job.map(|j| j.id), "plan": plan, "summary": summary,
+                          "kinds": kinds.kinds, "kinds_probed": kinds.probed, "in_use": in_use }))
         }
-        "gc/audit" => match gc::audit(conn, Some(&host), limit.unwrap_or(20).clamp(1, 100)) {
-            Ok(rows) => (200, json!({ "host": host, "rows": rows })),
-            Err(e) => err(500, "audit_failed", &format!("{e:#}")),
-        },
+        "gc/apply" => host_gc::get_apply(ws, conn, &host),
+        "gc/audit" => host_gc::get_audit(ws, conn, &host, limit.unwrap_or(20).clamp(1, 100)),
         _ => err(404, "not_found", "No such host page."),
     }
 }
 
-/// A cleanup with no age chosen: paths untouched for 12 hours (#466).
-const DEFAULT_AGE_HOURS: u64 = 12;
-
-/// The kinds and age (hours) of a cleanup request, checked by #73's own parser and gc's floor.
-fn gc_request(body: &Value, need_kinds: bool) -> std::result::Result<(String, String), Reply> {
-    let raw: Vec<String> = match &body["kinds"] {
-        Value::Null => Vec::new(),
-        Value::Array(a) if a.iter().all(|k| k.is_string()) => a.iter().map(|k| k.as_str().unwrap_or("").to_string()).collect(),
-        _ => return Err(err(400, "bad_request", "kinds must be a list of names")),
-    };
-    let kinds = gc::parse_kinds(&raw).map_err(|e| err(400, "bad_request", &e.to_string()))?;
-    let kinds: Vec<&str> = if kinds.is_empty() && !need_kinds { gc::KINDS.to_vec() } else { gc::KINDS.iter().copied().filter(|k| kinds.contains(k)).collect() };
-    if kinds.is_empty() {
-        return Err(err(400, "bad_request", "choose at least one kind to remove"));
-    }
-    // An age in days comes from a page older than #466's hours: refuse it rather than guess.
-    if !body["older_than_days"].is_null() {
-        return Err(err(400, "stale_page", "This page is out of date. Reload it, then choose the age again."));
-    }
-    let hours = match &body["older_than_hours"] {
-        Value::Null => DEFAULT_AGE_HOURS,
-        h => h.as_u64().filter(|h| (gc::MIN_AGE_HOURS..=gc::MAX_AGE_HOURS).contains(h)).ok_or_else(|| {
-            err(400, "bad_request", &format!("older_than_hours must be {} to {}", gc::MIN_AGE_HOURS, gc::MAX_AGE_HOURS))
-        })?,
-    };
-    Ok((kinds.join(","), hours.to_string()))
-}
-
 /// `POST /api/host/<host>/<what>`: storage/refresh | gc/plan | gc/run. The caller is already a
 /// signed-in operator. `session` is an opaque id for the audit row, never a token.
-pub fn post(ws: &Workspace, conn: &Connection, host: &str, what: &str, body: &Value, session: Option<&str>, launch: Launch) -> Reply {
-    let host = match local_host(ws, host) {
-        Ok(h) => h,
+pub fn post(ws: &Workspace, conn: &Connection, host: &str, what: &str, body: &Value, session: Option<&str>, launch: Launch, in_use: InUse) -> Reply {
+    let (host, local) = match known_host(ws, host) {
+        Ok(x) => x,
         Err(reply) => return reply,
     };
     let h = slug(&host);
-    let _one_at_a_time = START.lock().unwrap_or_else(|e| e.into_inner());
     let base = |sub: &[&str]| -> Result<Vec<String>> {
         Ok([crate::jobs::resolve_peerswarm_exe()?, "--root".into(), ws.repo_root.display().to_string()].into_iter().chain(sub.iter().map(|s| s.to_string())).collect())
     };
@@ -209,55 +165,33 @@ pub fn post(ws: &Workspace, conn: &Connection, host: &str, what: &str, body: &Va
     };
     match what {
         "storage/refresh" => {
+            let _one_at_a_time = host_gc::START.lock().unwrap_or_else(|e| e.into_inner());
             let name = format!("host-storage-{h}");
-            if let Some(j) = last_job(conn, &name, false).filter(|j| j.active) {
+            if let Some(j) = last_job(conn, &name).filter(|j| j.active) {
                 return (200, json!({ "job_id": j.id, "already_running": true }));
             }
             let out = storage_file(ws, &host).display().to_string();
-            queued(base(&["disk", "--scan-out", &out]).and_then(|cmd| launch(&name, cmd, MAX_RUN_SECS)))
+            if local {
+                return queued(base(&["disk", "--scan-out", &out]).and_then(|cmd| launch(&name, cmd, MAX_RUN_SECS)));
+            }
+            // Another host: not while it is in use (zero SSH); the cached numbers stay.
+            match in_use() {
+                Ok(m) => {
+                    let u = host_gc::use_of(&m, &host);
+                    if u.in_use {
+                        return (409, json!({ "error": format!("{host} is in use, so it was not measured."), "code": "host_in_use", "reason": u.reason, "holder": u.holder }));
+                    }
+                }
+                Err(e) => return err(503, "in_use_unknown", &format!("Which hosts are in use could not be read, so nothing was started: {e:#}")),
+            }
+            queued(base(&["disk", "--scan-out", &out, "--host", &host]).and_then(|cmd| launch(&name, cmd, MAX_RUN_SECS)))
         }
         "gc/plan" => {
-            let (kinds, hours) = match gc_request(body, false) {
-                Ok(x) => x,
-                Err(reply) => return reply,
-            };
-            let name = format!("host-gc-plan-{h}");
-            if last_job(conn, &name, false).is_some_and(|j| j.active) {
-                return err(409, "busy", "A preview is already being worked out for this host.");
-            }
-            let out = gc_file(ws, &host, "plan").display().to_string();
-            queued(base(&["gc", "--plan", "--host", &host, "--kinds", &kinds, "--older-than-hours", &hours, "--out", &out]).and_then(|cmd| launch(&name, cmd, MAX_RUN_SECS)))
+            let _one_at_a_time = host_gc::START.lock().unwrap_or_else(|e| e.into_inner());
+            let busy = last_job(conn, &format!("host-gc-plan-{h}")).is_some_and(|j| j.active);
+            host_gc::post_plan(ws, &host, body, launch, in_use, busy)
         }
-        "gc/run" => {
-            let (kinds, hours) = match gc_request(body, true) {
-                Ok(x) => x,
-                Err(reply) => return reply,
-            };
-            let rid = body["request_id"].as_str().unwrap_or("");
-            if !(8..=40).contains(&rid.len()) || !rid.chars().all(|c| c.is_ascii_alphanumeric()) {
-                return err(400, "bad_request", "request_id must be 8 to 40 letters and digits");
-            }
-            let name = format!("host-gc-apply-{h}-{rid}");
-            // The same press sent twice never starts a second cleanup, even after a restart: the job row stays.
-            if let Some(j) = last_job(conn, &name, false) {
-                return (200, json!({ "job_id": j.id, "already_received": true }));
-            }
-            if last_job(conn, &format!("host-gc-apply-{h}-"), true).is_some_and(|j| j.active) {
-                return err(409, "busy", "A cleanup is already running on this host.");
-            }
-            // One job: a fresh preview for these choices, saved beside the result, then removal of only
-            // what that preview listed, each path checked again just before it goes (`gc --plan-out`).
-            let plan = gc_file(ws, &host, &format!("apply-{rid}.plan")).display().to_string();
-            let out = gc_file(ws, &host, &format!("apply-{rid}")).display().to_string();
-            let mut cmd = match base(&["gc", "--apply", "--plan-out", &plan, "--host", &host, "--kinds", &kinds, "--older-than-hours", &hours, "--actor", "operator-ui", "--out", &out]) {
-                Ok(cmd) => cmd,
-                Err(e) => return queued(Err(e)),
-            };
-            if let Some(s) = session {
-                cmd.extend(["--session".to_string(), s.to_string()]);
-            }
-            queued(launch(&name, cmd, MAX_RUN_SECS))
-        }
+        "gc/run" => host_gc::post_run(ws, conn, &host, body, session, launch, in_use),
         _ => err(404, "not_found", "No such host action."),
     }
 }
@@ -434,6 +368,17 @@ mod tests {
         conn.last_insert_rowid()
     }
 
+    /// Every configured host free (the in-use source's answer when nothing is leased).
+    fn free(ws: &Workspace) -> impl FnMut() -> Result<host_gc::InUseMap> + '_ {
+        move || Ok(host_gc::fleet_hosts(ws).into_iter().map(|h| (h, host_gc::HostUse::default())).collect())
+    }
+    fn used<'a>(ws: &'a Workspace, host: &'a str) -> impl FnMut() -> Result<host_gc::InUseMap> + 'a {
+        move || Ok(host_gc::fleet_hosts(ws).into_iter().map(|h| {
+            let u = if h == host { host_gc::HostUse { in_use: true, reason: Some("exclusive_held".into()), holder: Some("codex job #7".into()), group: None } } else { host_gc::HostUse::default() };
+            (h, u)
+        }).collect())
+    }
+
     type Calls = Vec<(String, Vec<String>)>;
     fn recorder(calls: &mut Calls) -> impl FnMut(&str, Vec<String>, u64) -> Result<i64> + '_ {
         |name, cmd, _| {
@@ -452,25 +397,34 @@ mod tests {
     }
 
     #[test]
-    fn other_hosts_are_refused_and_never_start_a_job() {
+    fn every_configured_host_is_known_and_others_are_refused() {
         let (_tmp, ws, conn) = scratch_ws();
         let mut calls = Calls::new();
         for what in ["storage/refresh", "gc/plan", "gc/run"] {
             let body = json!({ "kinds": ["tmp"], "request_id": "abcdefgh1234" });
-            let (status, v) = post(&ws, &conn, "farbox", what, &body, None, &mut recorder(&mut calls));
-            assert_eq!((status, v["code"].as_str()), (409, Some("host_not_local")), "{what}");
-            let (status, v) = post(&ws, &conn, "nowhere", what, &body, None, &mut recorder(&mut calls));
+            let (status, v) = post(&ws, &conn, "nowhere", what, &body, None, &mut recorder(&mut calls), &mut free(&ws));
             assert_eq!((status, v["code"].as_str()), (404, Some("unknown_host")), "{what}");
             // "local" is not a host name the page uses, and must not reach gc as an alias.
-            assert_eq!(post(&ws, &conn, "local", what, &body, None, &mut recorder(&mut calls)).0, 404, "{what}");
+            assert_eq!(post(&ws, &conn, "local", what, &body, None, &mut recorder(&mut calls), &mut free(&ws)).0, 404, "{what}");
         }
         assert!(calls.is_empty(), "{calls:?}");
+        // Another configured host has every page now (#585).
         let (status, v) = get(&ws, &conn, "farbox", "storage", None);
-        assert_eq!((status, v["supported"].as_bool(), v["state"].as_str()), (200, Some(false), Some("unsupported")));
+        assert_eq!((status, v["supported"].as_bool(), v["state"].as_str(), v["stale"].as_bool()), (200, Some(true), Some("never"), Some(false)));
         for what in ["gc/plan", "gc/apply", "gc/audit"] {
-            assert_eq!(get(&ws, &conn, "farbox", what, None).0, 409, "{what}");
+            assert_eq!(get(&ws, &conn, "farbox", what, None).0, 200, "{what}");
             assert_eq!(get(&ws, &conn, "nowhere", what, None).0, 404, "{what}");
         }
+        // With no engine configured, another host lists nothing to clean up.
+        let (_, v) = get(&ws, &conn, "farbox", "gc/plan", None);
+        assert_eq!((v["kinds"].clone(), v["kinds_probed"].as_bool()), (json!([]), Some(true)));
+        assert_eq!(post(&ws, &conn, "farbox", "gc/run", &json!({ "kinds": ["scraps"], "request_id": "abcdefgh1234" }), None, &mut recorder(&mut calls), &mut free(&ws)).0, 400);
+        // Another host is measured by its own job over SSH, and never while it is in use (nothing is started).
+        let (status, v) = post(&ws, &conn, "farbox", "storage/refresh", &json!({}), None, &mut recorder(&mut calls), &mut used(&ws, "farbox"));
+        assert_eq!((status, v["code"].as_str(), v["reason"].as_str(), calls.len()), (409, Some("host_in_use"), Some("exclusive_held"), 0));
+        let (status, _) = post(&ws, &conn, "farbox", "storage/refresh", &json!({}), None, &mut recorder(&mut calls), &mut free(&ws));
+        assert_eq!((status, calls[0].0.as_str()), (200, "host-storage-farbox"));
+        assert_eq!(calls[0].1[3..], ["disk", "--scan-out", &storage_file(&ws, "farbox").display().to_string(), "--host", "farbox"].map(String::from));
     }
 
     #[test]
@@ -480,7 +434,7 @@ mod tests {
         let h = slug(&host);
         assert_eq!(get(&ws, &conn, &host, "storage", None).1["state"], "never");
         let mut calls = Calls::new();
-        let (status, v) = post(&ws, &conn, &host, "storage/refresh", &json!({}), None, &mut recorder(&mut calls));
+        let (status, v) = post(&ws, &conn, &host, "storage/refresh", &json!({}), None, &mut recorder(&mut calls), &mut free(&ws));
         assert_eq!((status, v["job_id"].as_i64()), (200, Some(101)));
         let (name, cmd) = calls[0].clone();
         let name = name.as_str();
@@ -491,7 +445,7 @@ mod tests {
 
         // A running scan is returned, not doubled.
         let id = add_job(&conn, name, "running", "2026-12-03T10:00:00Z");
-        let (_, v) = post(&ws, &conn, &host, "storage/refresh", &json!({}), None, &mut recorder(&mut calls));
+        let (_, v) = post(&ws, &conn, &host, "storage/refresh", &json!({}), None, &mut recorder(&mut calls), &mut free(&ws));
         assert_eq!((v["job_id"].as_i64(), v["already_running"].as_bool(), calls.len()), (Some(id), Some(true), 1));
         assert_eq!(get(&ws, &conn, &host, "storage", None).1["state"], "running");
 
@@ -562,14 +516,14 @@ mod tests {
         let h = slug(&host);
         let mut calls = Calls::new();
         let body = json!({ "kinds": ["worktrees", "kache"], "older_than_hours": 3 });
-        assert_eq!(post(&ws, &conn, &host, "gc/plan", &body, Some("ui-abc"), &mut recorder(&mut calls)).0, 200);
+        assert_eq!(post(&ws, &conn, &host, "gc/plan", &body, Some("ui-abc"), &mut recorder(&mut calls), &mut free(&ws)).0, 200, "a preview never needs the confirm");
         let plan_out = gc_file(&ws, &host, "plan").display().to_string();
         assert_eq!(calls[0].0, format!("host-gc-plan-{h}"));
         assert_eq!(calls[0].1[3..], ["gc", "--plan", "--host", &host, "--kinds", "worktrees,kache", "--older-than-hours", "3", "--out", &plan_out].map(String::from));
         assert!(!calls[0].1.iter().any(|a| a == "--apply" || a == "--actor"), "a preview never removes");
-        // No kinds: preview everything; no age: 12 hours. Remove needs a choice.
-        post(&ws, &conn, &host, "gc/plan", &json!({}), None, &mut recorder(&mut calls));
-        assert!(calls[1].1.contains(&gc::KINDS.join(",")) && calls[1].1.ends_with(&["--older-than-hours".into(), "12".into(), "--out".into(), plan_out.clone()]), "{:?}", calls[1]);
+        // No kinds: preview everything this host lists; no age: 12 hours. Remove needs a choice.
+        post(&ws, &conn, &host, "gc/plan", &json!({}), None, &mut recorder(&mut calls), &mut free(&ws));
+        assert!(calls[1].1.contains(&"builds,worktrees,task-caches,tmp,kache".to_string()) && calls[1].1.ends_with(&["--older-than-hours".into(), "12".into(), "--out".into(), plan_out.clone()]), "{:?}", calls[1]);
 
         for (bad, why) in [
             (json!({ "kinds": [], "request_id": "abcdefgh1234" }), "no kinds"),
@@ -577,6 +531,7 @@ mod tests {
             (json!({ "kinds": ["tmp"], "request_id": "short" }), "short request id"),
             (json!({ "kinds": ["tmp"], "request_id": "abc; rm -rf" }), "bad request id"),
             (json!({ "kinds": ["tmp", "everything"], "request_id": "abcdefgh1234" }), "unknown kind"),
+            (json!({ "kinds": ["tmp", "scraps"], "request_id": "abcdefgh1234" }), "a kind this host does not list (no engine)"),
             (json!({ "kinds": "tmp", "request_id": "abcdefgh1234" }), "kinds not a list"),
             (json!({ "kinds": ["tmp"], "older_than_hours": 0, "request_id": "abcdefgh1234" }), "zero hours"),
             (json!({ "kinds": ["tmp"], "older_than_hours": 2, "request_id": "abcdefgh1234" }), "under the 3-hour floor"),
@@ -585,59 +540,64 @@ mod tests {
             (json!({ "kinds": ["tmp"], "older_than_hours": "12; x", "request_id": "abcdefgh1234" }), "hours not a number"),
             (json!({ "kinds": ["tmp"], "older_than_hours": 2.5, "request_id": "abcdefgh1234" }), "hours not whole"),
             (json!({ "kinds": ["tmp"], "older_than_days": 3, "request_id": "abcdefgh1234" }), "days from an old page"),
+            (json!({ "kinds": ["tmp", "kache"], "request_id": "abcdefgh1234" }), "kache without the confirm (TJ #207)"),
+            (json!({ "kinds": ["kache"], "request_id": "abcdefgh1234", "confirm": "yes" }), "kache with a wrong confirm"),
         ] {
-            assert_eq!(post(&ws, &conn, &host, "gc/run", &bad, None, &mut recorder(&mut calls)).0, 400, "{why}");
+            assert_eq!(post(&ws, &conn, &host, "gc/run", &bad, None, &mut recorder(&mut calls), &mut free(&ws)).0, 400, "{why}");
             if bad.get("older_than_hours").is_some() || bad.get("older_than_days").is_some() {
-                assert_eq!(post(&ws, &conn, &host, "gc/plan", &bad, None, &mut recorder(&mut calls)).0, 400, "preview: {why}");
+                assert_eq!(post(&ws, &conn, &host, "gc/plan", &bad, None, &mut recorder(&mut calls), &mut free(&ws)).0, 400, "preview: {why}");
             }
         }
+        assert_eq!(post(&ws, &conn, &host, "gc/run", &json!({ "kinds": ["kache"], "request_id": "abcdefgh1234" }), None, &mut recorder(&mut calls), &mut free(&ws)).1["code"], "confirm_required");
         assert_eq!(calls.len(), 2);
         // The old two-step removal from a shown preview is gone: no request removes without being gc/run.
-        let (status, v) = post(&ws, &conn, &host, "gc/apply", &json!({ "kinds": ["tmp"], "request_id": "abcdefgh1234" }), None, &mut recorder(&mut calls));
+        let (status, v) = post(&ws, &conn, &host, "gc/apply", &json!({ "kinds": ["tmp"], "request_id": "abcdefgh1234" }), None, &mut recorder(&mut calls), &mut free(&ws));
         assert_eq!((status, v["code"].as_str(), calls.len()), (404, Some("not_found"), 2));
+        // In use: nothing starts, preview or cleanup.
+        for what in ["gc/plan", "gc/run"] {
+            let (status, v) = post(&ws, &conn, &host, what, &json!({ "kinds": ["tmp"], "request_id": "abcdefgh1234" }), None, &mut recorder(&mut calls), &mut used(&ws, &host));
+            assert_eq!((status, v["code"].as_str(), calls.len()), (409, Some("host_in_use"), 2), "{what}");
+        }
 
-        // One press needs no preview: one job previews and removes from that same preview (#466).
-        // A preview being worked out, or an old one on file, changes nothing about it.
+        // One press is one job: the cleanup wrapper, which previews and removes from that same preview.
         let planning = add_job(&conn, &format!("host-gc-plan-{h}"), "running", "2026-12-03T10:00:00Z");
         let body = json!({ "kinds": ["tmp", "builds"], "older_than_hours": 12, "request_id": "abcdefgh1234" });
-        let (status, v) = post(&ws, &conn, &host, "gc/run", &body, Some("ui-0123abcd"), &mut recorder(&mut calls));
-        assert_eq!((status, v["job_id"].as_i64()), (200, Some(103)), "{v}");
+        let mut jobs = |name: &str, cmd: Vec<String>, max: u64| -> Result<i64> {
+            let m = host_gc::read_meta(&ws, &host, "abcdefgh1234").expect("the meta is written before the job");
+            assert_eq!((m.state.as_str(), m.job_id), ("launching", None));
+            calls.push((format!("{name} {max}"), cmd));
+            Ok(add_job(&conn, name, "running", "2026-12-03T10:00:00Z"))
+        };
+        let (status, v) = post(&ws, &conn, &host, "gc/run", &body, Some("ui-0123abcd"), &mut jobs, &mut free(&ws));
+        let id = v["job_id"].as_i64().unwrap();
+        assert_eq!((status, v["already_received"].as_bool()), (200, Some(false)), "{v}");
         conn.execute("UPDATE jobs SET status = 'succeeded' WHERE id = ?1", params![planning]).unwrap();
         let (name, cmd) = calls[2].clone();
-        assert_eq!(name, format!("host-gc-apply-{h}-abcdefgh1234"));
-        let out = gc_file(&ws, &host, "apply-abcdefgh1234").display().to_string();
-        let plan = gc_file(&ws, &host, "apply-abcdefgh1234.plan");
+        let name_only = format!("host-gc-apply-{h}-abcdefgh1234");
+        assert_eq!(name, format!("{name_only} 1800"), "one native step: 1,500 s + 300 s");
         assert_eq!(cmd[1..3], ["--root".to_string(), ws.repo_root.display().to_string()]);
-        assert_eq!(cmd[3..], ["gc", "--apply", "--plan-out", &plan.display().to_string(), "--host", &host, "--kinds", "builds,tmp", "--older-than-hours", "12", "--actor", "operator-ui", "--out", &out, "--session", "ui-0123abcd"].map(String::from));
-        assert!(!cmd.iter().any(|a| a == "--force" || a == "--from-plan"), "{cmd:?}");
-        assert!(plan.starts_with(&ws.work_dir) && !plan.exists(), "the job writes its own preview; the server writes nothing");
+        assert_eq!(cmd[3..], ["gc", "--apply", "--host", &host, "--kinds", "builds,tmp", "--older-than-hours", "12", "--request", "abcdefgh1234", "--actor", "operator-ui", "--session", "ui-0123abcd"].map(String::from));
+        assert!(!cmd[3..].iter().any(|a| a == "--force" || a == "--from-plan" || a.contains("cache")), "no build-cache kind without the confirm: {cmd:?}");
+        let m = host_gc::read_meta(&ws, &host, "abcdefgh1234").unwrap();
+        assert_eq!((m.state.as_str(), m.job_id, m.scopes.clone()), ("launched", Some(id), vec!["scraps".to_string()]));
 
-        // The same press again (a double tap, a resend, after a restart) is the same job, running or done;
-        // another press while it runs is refused.
-        let id = add_job(&conn, &name, "running", "2026-12-03T10:00:00Z");
-        let (_, v) = post(&ws, &conn, &host, "gc/run", &body, None, &mut recorder(&mut calls));
+        // The same press again is the same job; the same id with other choices is refused; another press while it runs is busy.
+        let (_, v) = post(&ws, &conn, &host, "gc/run", &body, None, &mut recorder(&mut calls), &mut free(&ws));
         assert_eq!((v["job_id"].as_i64(), v["already_received"].as_bool()), (Some(id), Some(true)));
+        let changed = json!({ "kinds": ["tmp"], "older_than_hours": 12, "request_id": "abcdefgh1234" });
+        assert_eq!(post(&ws, &conn, &host, "gc/run", &changed, None, &mut recorder(&mut calls), &mut free(&ws)).1["code"], "request_id_conflict");
         let other = json!({ "kinds": ["tmp"], "request_id": "zzzzzzzz9999" });
-        assert_eq!(post(&ws, &conn, &host, "gc/run", &other, None, &mut recorder(&mut calls)).1["code"], "busy");
+        let (status, v) = post(&ws, &conn, &host, "gc/run", &other, None, &mut recorder(&mut calls), &mut free(&ws));
+        assert_eq!((status, v["code"].as_str(), v["job_id"].as_i64()), (409, Some("busy"), Some(id)));
         assert_eq!(calls.len(), 3);
         let (_, v) = get(&ws, &conn, &host, "gc/apply", None);
-        assert_eq!((v["state"].as_str(), v["request_id"].as_str(), v["started_at"].as_str()), (Some("running"), Some("abcdefgh1234"), Some("2026-12-03T10:00:00Z")));
-        assert!(v["kinds"].is_null() && v["older_than_hours"].is_null(), "no choices until the job saved its preview: {v}");
-
-        // Done: the job's own result and preview are returned, so the page shows them on a later visit.
-        conn.execute("UPDATE jobs SET status = 'succeeded' WHERE id = ?1", params![id]).unwrap();
-        assert_eq!(get(&ws, &conn, &host, "gc/apply", None).1["state"], "failed", "no result file is not a success");
-        std::fs::create_dir_all(plan.parent().unwrap()).unwrap();
-        std::fs::write(&plan, json!({ "host": host, "generated_at": now_iso(), "older_than_hours": 12, "duration_ms": 1, "categories": { "tmp": [], "builds": [] } }).to_string()).unwrap();
-        std::fs::write(&out, r#"{"removed":[{"kind":"tmp","path":"/x","bytes":5}],"skipped":[{"kind":"tmp","path":"/y","live":true,"live_reasons":["active job #7"]}],"failed":[]}"#).unwrap();
-        let (_, v) = get(&ws, &conn, &host, "gc/apply", None);
-        assert_eq!((v["state"].as_str(), v["result"]["removed"][0]["bytes"].as_u64(), v["result"]["skipped"][0]["live_reasons"][0].as_str()), (Some("ready"), Some(5), Some("active job #7")));
+        assert_eq!((v["state"].as_str(), v["request_id"].as_str(), v["job_id"].as_i64()), (Some("queued"), Some("abcdefgh1234"), Some(id)), "not started yet: {v}");
         assert_eq!((v["kinds"].clone(), v["older_than_hours"].as_u64()), (json!(["builds", "tmp"]), Some(12)));
-        let (_, v) = post(&ws, &conn, &host, "gc/run", &body, None, &mut recorder(&mut calls));
-        assert_eq!((v["job_id"].as_i64(), v["already_received"].as_bool(), calls.len()), (Some(id), Some(true), 3), "a finished press sent again starts nothing");
 
         // A new press once it is done is a new cleanup.
-        let (status, _) = post(&ws, &conn, &host, "gc/run", &other, None, &mut recorder(&mut calls));
+        conn.execute("UPDATE jobs SET status = 'failed' WHERE id = ?1", params![id]).unwrap();
+        assert_eq!(get(&ws, &conn, &host, "gc/apply", None).1["state"], "failed", "a job that ended without starting this host is not a success");
+        let (status, _) = post(&ws, &conn, &host, "gc/run", &other, None, &mut recorder(&mut calls), &mut free(&ws));
         assert_eq!((status, calls.len(), calls[3].0.clone()), (200, 4, format!("host-gc-apply-{h}-zzzzzzzz9999")));
     }
 
@@ -681,7 +641,7 @@ mod tests {
                 std::thread::sleep(std::time::Duration::from_millis(150));
                 Ok(add_job(&conn, name, "running", &now_iso()))
             };
-            post(&ws, &conn, &host, what, &body, None, &mut launch)
+            post(&ws, &conn, &host, what, &body, None, &mut launch, &mut free(&ws))
         };
         for (what, body) in [
             ("storage/refresh", json!({})),

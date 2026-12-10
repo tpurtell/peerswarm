@@ -205,6 +205,9 @@ pub enum Commands {
         /// Size PeerSwarm's folders on this host and write the result to this JSON file (the dashboard's Host Detail job)
         #[arg(long, conflicts_with = "remotes")]
         scan_out: Option<PathBuf>,
+        /// With --scan-out: measure this configured remote host over one SSH call instead (skipped, with the cached numbers kept, while it is in use)
+        #[arg(long, requires = "scan_out")]
+        host: Option<String>,
     },
 
     /// Subscription quota budgets, token burn telemetry, GPU utilization, and scheduling advice
@@ -366,7 +369,7 @@ pub enum Commands {
         /// Opaque session/device id (a hash, never a token) recorded with --actor
         #[arg(long)]
         session: Option<String>,
-        /// Host to act on (only this host in this release)
+        /// Host to act on: this host, or with --request (or the scraps/build_caches kinds) any configured host, comma-separated for a group run in order
         #[arg(long)]
         host: Option<String>,
         /// Also write the JSON result to this file (atomically), e.g. work/data/host-gc/<host>-plan.json
@@ -378,6 +381,9 @@ pub enum Commands {
         /// With --apply: first make a preview for these choices and save it to this file, then remove only what it listed as removable (as --from-plan does)
         #[arg(long, requires = "apply", conflicts_with = "from_plan")]
         plan_out: Option<PathBuf>,
+        /// With --apply: the dashboard cleanup this run is (#585): per-host steps, summaries under work/data/host-gc, kinds also scraps and build_caches
+        #[arg(long, requires = "apply", conflicts_with_all = ["from_plan", "plan_out"])]
+        request: Option<String>,
     },
 }
 

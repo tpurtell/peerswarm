@@ -583,6 +583,15 @@ mod tests {
     }
 
     #[test]
+    fn host_cleanup_is_significant() {
+        // #585: a cleanup starting on a host, or a host going into use, is published at once, never coalesced.
+        let h = |state: &str, in_use: bool| section_hashes("host_cleanup", &json!({ "kakapo": { "state": state, "in_use": in_use, "started_at": "t" } }));
+        assert_ne!(h("idle", false).0, h("running", false).0);
+        assert_ne!(h("idle", false).0, h("idle", true).0);
+        assert!(!is_coalesced_leaf("host_cleanup", &["kakapo", "state"], "state", &json!("running")));
+    }
+
+    #[test]
     fn old_buckets_still_apply() {
         let p = |secs: i64| section_hashes("peers", &json!([{ "id": "agy", "oldest_unacked_age_secs": secs }])).0;
         assert_eq!(p(120), p(900));

@@ -37753,3 +37753,87 @@ fn test_534_pane_stream_closes_when_panes_cannot_be_read() {
     let _ = TcpStream::connect(addr);
     let _ = srv.join();
 }
+
+/// #585: the cleanup endpoints for every host and for all hosts sit behind the same sign-in, session header and
+/// origin rules as every other write, and refuse before starting anything (no engine configured here).
+#[test]
+fn test_hosts_cleanup_endpoints_follow_the_write_rules() {
+    use peerswarm::{push, server};
+    use std::io::{Read, Write};
+    use std::net::{TcpListener, TcpStream};
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::sync::Arc;
+
+    let (_tmp, root) = setup_temp_repo();
+    let ws = Workspace::discover(Some(&root)).unwrap();
+    let keys = push::ensure_operator_keys(&ws).unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let handle = {
+        let (ws_bg, stop_bg, ver_bg) = (ws.clone(), Arc::clone(&stop), Arc::new(AtomicU64::new(1)));
+        thread::spawn(move || {
+            let _ = server::serve_listener(listener, ws_bg, stop_bg, ver_bg);
+        })
+    };
+    let http = |req: String| -> (String, serde_json::Value) {
+        let mut s = TcpStream::connect(addr).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+        s.write_all(req.as_bytes()).unwrap();
+        let mut buf = Vec::new();
+        let _ = s.read_to_end(&mut buf);
+        let text = String::from_utf8_lossy(&buf).to_string();
+        let (h, b) = text.split_once("\r\n\r\n").unwrap_or((&text, ""));
+        (h.to_string(), serde_json::from_str(b).unwrap_or(serde_json::Value::Null))
+    };
+    let port = addr.port();
+    let tok = keys.operator_token.clone();
+
+    let (h, snap) = http(format!("GET /api/snapshot HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-Operator-Token: {tok}\r\n\r\n"));
+    assert!(h.starts_with("HTTP/1.1 200"), "{h}");
+    let caps: Vec<&str> = snap["capabilities"].as_array().unwrap().iter().filter_map(|c| c.as_str()).collect();
+    assert!(caps.contains(&"host.cleanup.remote") && caps.contains(&"host.cleanup.fleet"), "{caps:?}");
+    let section = snap["host_cleanup"].as_object().expect("host_cleanup section");
+    assert!(!section.is_empty() && section.values().all(|v| v["supported"] == true && v["state"] == "idle"), "{section:?}");
+
+    let (sess_h, _) = http(format!(
+        "POST /api/operator/session HTTP/1.1\r\nX-PeerSwarm-Auth-Epoch: 0\r\nHost: 127.0.0.1:{port}\r\nOrigin: http://127.0.0.1:{port}\r\nX-Operator-Token: {tok}\r\nContent-Length: 2\r\n\r\n{{}}"
+    ));
+    let cookie = sess_h.lines().find(|l| l.to_ascii_lowercase().starts_with("set-cookie:")).unwrap().split_once(':').unwrap().1.trim().split(';').next().unwrap().to_string();
+    let post = |path: &str, origin: &str, session_header: bool, body: &str| {
+        http(format!(
+            "POST {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: {origin}\r\nCookie: {cookie}\r\n{}Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+            if session_header { "X-PeerSwarm-Session: 1\r\n" } else { "" },
+            body.len()
+        ))
+    };
+    let me = format!("http://127.0.0.1:{port}");
+    let local = section.keys().next().unwrap().clone();
+    let scraps = r#"{"scopes":["scraps"],"older_than_hours":3,"request_id":"press0000001"}"#;
+    for path in ["/api/hosts/cleanup/run".to_string(), format!("/api/host/{local}/gc/run")] {
+        let (h, v) = post(&path, &me, false, scraps);
+        assert!(h.starts_with("HTTP/1.1 403"), "{path} without the session header: {h} {v}");
+        let (h, v) = post(&path, "https://evil.example", true, scraps);
+        assert!(h.starts_with("HTTP/1.1 403"), "{path} from a foreign origin: {h} {v}");
+    }
+    let (h, v) = post("/api/hosts/cleanup/run", &me, true, r#"{"scopes":["build_caches"],"older_than_hours":3,"request_id":"press0000001"}"#);
+    assert!(h.starts_with("HTTP/1.1 400"), "{h}");
+    assert_eq!(v["code"], "confirm_required");
+    let (h, v) = post("/api/hosts/cleanup/run", &me, true, scraps);
+    assert!(h.starts_with("HTTP/1.1 503"), "{h}");
+    assert_eq!(v["code"], "fleet_unavailable");
+    let (h, v) = post(&format!("/api/host/{local}/gc/run"), &me, true, r#"{"kinds":["kache"],"older_than_hours":3,"request_id":"press0000002"}"#);
+    assert!(h.starts_with("HTTP/1.1 400"), "{h}");
+    assert_eq!(v["code"], "confirm_required", "TJ #207: kache asks first");
+    let (h, v) = http(format!("GET /api/hosts/cleanup HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-Operator-Token: {tok}\r\n\r\n"));
+    assert!(h.starts_with("HTTP/1.1 503") && v["code"] == "fleet_unavailable", "{h} {v}");
+    let (h, v) = http(format!("GET /api/host/{local}/gc/plan HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-Operator-Token: {tok}\r\n\r\n"));
+    assert!(h.starts_with("HTTP/1.1 200"), "{h}");
+    let kache = v["kinds"].as_array().unwrap().iter().find(|k| k["key"] == "kache").cloned().unwrap();
+    assert_eq!((kache["confirm"].as_bool(), kache["scope"].as_str()), (Some(true), Some("build_caches")));
+    let jobs: i64 = open_workspace_db(&ws).unwrap().query_row("SELECT COUNT(*) FROM jobs", [], |r| r.get(0)).unwrap();
+    assert_eq!(jobs, 0, "nothing was started");
+    stop.store(true, Ordering::SeqCst);
+    let _ = TcpStream::connect(addr);
+    let _ = handle.join();
+}
