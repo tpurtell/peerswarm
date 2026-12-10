@@ -499,3 +499,81 @@ fn json_shape_matches_the_a10_contract() {
     assert!(v["hosts"]["raptor"]["conflict_group"].is_null());
     assert_eq!(v["hosts"]["kiwi"]["reason"], "serving_lock_held");
 }
+
+
+#[test]
+fn swarm576_pr2_contract_host_projection_keeps_independent_fenced_holders() {
+    use crate::resource::{HolderSummary, ResourceStatusEntry};
+
+    let (_tmp, ws) = workspace(CLUSTER_TOML);
+    // Inject a status snapshot rather than calling resource_status (which reaps).
+    // One held shared Spark ticket carries only the existing fenced_job_id;
+    // ignoring an independent caller's lease must not make that pool free.
+    let holder = |seq, fence, job_id, exclusive| HolderSummary {
+        seq,
+        slots: vec![0],
+        exclusive,
+        is_gate: false,
+        pid: 1,
+        owner: "fixture".into(),
+        owner_peer: None,
+        job_id,
+        job_host: None,
+        command: "fixture".into(),
+        granted_at: Some("2026-12-10T14:00:00Z".into()),
+        release_by_epoch: None,
+        fenced_job_id: fence,
+        holder: LeaseHolderAttribution {
+            kind: "unknown".into(),
+            job_id: None,
+            job_name: None,
+            host: None,
+            item_id: None,
+            peer: None,
+            task: None,
+            branch: None,
+            sha: None,
+            source: "none".into(),
+        },
+    };
+    let entry = |name: &str, host: &str, h: HolderSummary| ResourceStatusEntry {
+        name: name.into(),
+        host: host.into(),
+        ssh_host: None,
+        default_build_jobs: None,
+        pressure_check: false,
+        capacity: 1,
+        held_slots: 1,
+        description: "fixture".into(),
+        holders: vec![h],
+        queued: vec![],
+    };
+    let status = ResourceStatusReport {
+        reaped: 0,
+        resources: vec![
+            entry("sparks", "raptor", holder(1, Some(101), None, false)),
+            entry("maxq", "maxq", holder(2, None, Some(202), true)),
+        ],
+    };
+    let project = |opts: &ExclusiveHostsOptions| {
+        exclusive_hosts_from_status(&ws, &status, opts, "2026-12-10T14:00:00Z".into())
+    };
+    let rep = project(&ExclusiveHostsOptions::default());
+    assert!(rep.hosts["maxq"].in_use);
+    for opts in [
+        ExclusiveHostsOptions { ignore_tickets: vec![2], ignore_jobs: vec![] },
+        ExclusiveHostsOptions { ignore_tickets: vec![], ignore_jobs: vec![202] },
+    ] {
+        let rep = project(&opts);
+        assert!(!rep.hosts["maxq"].in_use);
+        for host in SPARKS {
+            let h = &rep.hosts[host];
+            assert!(h.in_use, "{host} still covered by the independent held ticket");
+            assert_eq!(h.ticket_seq, Some(1));
+            assert_eq!(h.reason.as_deref(), Some(REASON_SERVING_LOCK_HELD));
+            assert_eq!(h.holder.as_deref(), Some("fixture job #101"));
+        }
+    }
+    // The injected report is unchanged; a projection is never lease authority.
+    assert!(project(&ExclusiveHostsOptions::default()).hosts["maxq"].in_use);
+}

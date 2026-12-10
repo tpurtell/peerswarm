@@ -4675,4 +4675,116 @@ max_mem_psi_avg10 = 100.0
         assert_eq!(restored, crate::db::DEFAULT_SQLITE_BUSY_TIMEOUT);
         release_ticket(&mut locker, grant.ticket_seq).unwrap();
     }
+
+    // These fixtures codify the current single-fence contract, not the proposed
+    // PR2 reason ledger. They do not query processes or run resource commands.
+    fn swarm576_pr2_fixture() -> (tempfile::TempDir, Connection) {
+        let tmp = tempfile::tempdir().unwrap();
+        let conn = crate::db::open_db(&tmp.path().join("contract.db")).unwrap();
+        for (seq, owner_job, resource) in [(1, 101, "gpu0"), (2, 202, "gpu1")] {
+            conn.execute(
+                "INSERT INTO resource_tickets (seq, resources_json, exclusive, state, pid,
+                    pid_start_ticks, owner, command, job_id, fenced_job_id, release_by_epoch,
+                    created_at, granted_at)
+                 VALUES (?1, ?2, 1, 'held', 1, 1, 'fixture', 'fixture', ?3, ?3, 123.0,
+                    '2026-12-10T14:00:00Z', '2026-12-10T14:00:00Z')",
+                params![seq, serde_json::to_string(&[resource]).unwrap(), owner_job],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO resource_allocations (ticket_seq, resource, slot_index)
+                 VALUES (?1, ?2, 0)",
+                params![seq, resource],
+            )
+            .unwrap();
+        }
+        (tmp, conn)
+    }
+
+    fn swarm576_pr2_ticket_state(
+        conn: &Connection,
+        seq: i64,
+    ) -> (String, Option<i64>, Option<f64>, i64) {
+        conn.query_row(
+            "SELECT state, fenced_job_id, release_by_epoch,
+                (SELECT COUNT(*) FROM resource_allocations WHERE ticket_seq = ?1)
+             FROM resource_tickets WHERE seq = ?1",
+            [seq],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn swarm576_pr2_contract_existing_fence_survives_release_and_wrong_owner() {
+        let (_tmp, mut conn) = swarm576_pr2_fixture();
+        let unrelated = swarm576_pr2_ticket_state(&conn, 2);
+
+        // A normal release of a fenced ticket only clears its promised deadline.
+        release_ticket_once(&mut conn, 1).unwrap();
+        let retained = ("held".to_string(), Some(101), None, 1);
+        assert_eq!(swarm576_pr2_ticket_state(&conn, 1), retained);
+        assert!(conn.is_autocommit());
+
+        // A different owner is not allowed to clear this existing fence.
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).unwrap();
+        assert!(unfence_and_release_ticket_raw(&tx, 1, 202).is_err());
+        assert_eq!(swarm576_pr2_ticket_state(&tx, 1), retained);
+        assert_eq!(swarm576_pr2_ticket_state(&tx, 2), unrelated);
+        tx.rollback().unwrap();
+        assert!(conn.is_autocommit());
+        assert_eq!(swarm576_pr2_ticket_state(&conn, 1), retained);
+        assert_eq!(swarm576_pr2_ticket_state(&conn, 2), unrelated);
+    }
+
+    #[test]
+    fn swarm576_pr2_contract_unfence_is_part_of_callers_transaction() {
+        let (_tmp, mut conn) = swarm576_pr2_fixture();
+        let before = swarm576_pr2_ticket_state(&conn, 1);
+        let unrelated = swarm576_pr2_ticket_state(&conn, 2);
+        let released = ("released".to_string(), None, None, 0);
+        {
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).unwrap();
+            // The fixture represents the existing caller's already-authorized
+            // remote lifecycle completion; no lifecycle probe is performed.
+            unfence_and_release_ticket_raw(&tx, 1, 101).unwrap();
+            assert_eq!(swarm576_pr2_ticket_state(&tx, 1), released);
+            assert_eq!(swarm576_pr2_ticket_state(&tx, 2), unrelated);
+            // Simulate an abandoned transaction before the caller can finish
+            // its other writes. Both ticket state and slot must roll back.
+        }
+        assert!(conn.is_autocommit());
+        assert_eq!(swarm576_pr2_ticket_state(&conn, 1), before);
+        assert_eq!(swarm576_pr2_ticket_state(&conn, 2), unrelated);
+
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).unwrap();
+        unfence_and_release_ticket_raw(&tx, 1, 101).unwrap();
+        tx.commit().unwrap();
+        assert!(conn.is_autocommit());
+        assert_eq!(swarm576_pr2_ticket_state(&conn, 1), released);
+        assert_eq!(swarm576_pr2_ticket_state(&conn, 2), unrelated);
+    }
+
+    #[test]
+    fn swarm576_pr2_contract_busy_scope_keeps_fence_and_restores_timeout() {
+        let (tmp, mut locker) = swarm576_pr2_fixture();
+        let mut contender = crate::db::open_db(&tmp.path().join("contract.db")).unwrap();
+        let before = swarm576_pr2_ticket_state(&contender, 1);
+        let prior = Duration::from_millis(37);
+        contender.busy_timeout(prior).unwrap();
+        let tx = locker.transaction_with_behavior(TransactionBehavior::Immediate).unwrap();
+        {
+            let mut guard = crate::db::BusyTimeoutGuard::clamp(&mut contender, Duration::ZERO);
+            assert_eq!(crate::db::current_busy_timeout(guard.conn()).unwrap(), Duration::ZERO);
+            // One deterministic admission attempt under a competing DB writer;
+            // no sleeping, retry loop, liveness check or external operation.
+            let err = release_ticket_once(guard.conn(), 1).unwrap_err();
+            assert!(crate::db::is_sqlite_busy_or_locked(&err));
+            assert!(guard.conn().is_autocommit());
+        }
+        assert_eq!(crate::db::current_busy_timeout(&contender).unwrap(), prior);
+        tx.rollback().unwrap();
+        assert_eq!(swarm576_pr2_ticket_state(&contender, 1), before);
+        assert!(contender.is_autocommit());
+    }
 }
