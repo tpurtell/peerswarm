@@ -199,6 +199,13 @@ description = "Concurrent CPU compile slots"
 members = ["gpu0", "gpu1"]
 fallback = []
 
+# Optional lock shared by several hosts (one capacity-1 serving pool across machines). `hosts`
+# tells `peerswarm resource exclusive-hosts` which hosts a held or queued ticket puts in use.
+# [resources.definitions.cluster]
+# capacity = 1
+# description = "Serving pool across node-a and node-b"
+# hosts = ["node-a", "node-b"]
+
 # Optional SSH build/worker hosts monitored by `peerswarm disk --remotes` / `gc --remotes`
 # [[remote_hosts]]
 # host = "build-box"

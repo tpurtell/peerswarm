@@ -1442,6 +1442,12 @@ pub struct ResourceDef {
     /// Used for host-scoped lock validation, `resource pick --probe-ssh`, remote PSI gating,
     /// and `resource status` host display.
     pub ssh_host: Option<String>,
+    /// Optional hosts this lock covers when two or more hosts share it (e.g. the `sparks` serving
+    /// pool covers every Spark). Read by `peerswarm resource exclusive-hosts`; empty = `ssh_host`,
+    /// else the local coordinator host (`sparks` alone defaults to remote hosts whose role starts
+    /// with `spark`).
+    #[serde(default)]
+    pub hosts: Vec<String>,
     /// Optional default `CARGO_BUILD_JOBS` environment cap per slot (e.g. `8` for `maxq-build`).
     /// Applied as a default env cap across coordinator `resource exec`, durable jobs, and nested
     /// worker `resource exec` (using the parent's held locks), preserving a lower positive caller

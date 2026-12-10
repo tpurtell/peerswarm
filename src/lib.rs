@@ -12,6 +12,7 @@ pub mod config;
 pub mod context;
 pub mod db;
 mod ephemeral;
+pub mod exclusive_hosts;
 pub mod gc;
 pub mod host_detail;
 pub mod github;
@@ -146,6 +147,10 @@ fn run_worker(ws: &Workspace, json_mode: bool, command: Commands) -> Result<i32>
             }
             ResourceCmd::Status => {
                 ws.ensure_coordinator("resource status")?;
+                unreachable!()
+            }
+            ResourceCmd::ExclusiveHosts { .. } => {
+                ws.ensure_coordinator("resource exclusive-hosts")?;
                 unreachable!()
             }
             ResourceCmd::Pick { .. } => {
@@ -2523,6 +2528,22 @@ pub fn run(cli: Cli) -> Result<i32> {
                     }
                     Ok(0)
                 }
+                ResourceCmd::ExclusiveHosts { ignore_ticket, ignore_job } => {
+                    let rep = resource::exclusive_hosts(
+                        &ws,
+                        &mut conn,
+                        &resource::ExclusiveHostsOptions {
+                            ignore_tickets: ignore_ticket,
+                            ignore_jobs: ignore_job,
+                        },
+                    )?;
+                    if json_mode {
+                        println!("{}", serde_json::to_string_pretty(&rep)?);
+                    } else {
+                        print_exclusive_hosts_table(&rep);
+                    }
+                    Ok(0)
+                }
                 ResourceCmd::Exec(a) => {
                     let owner = a
                         .owner
@@ -4469,6 +4490,39 @@ fn print_peer_table(peers: &[tmux::PeerHealth]) {
             sched,
             rst,
             p.active_item_id.map(|i| format!(" item=#{i}")).unwrap_or_default()
+        );
+    }
+}
+
+fn print_exclusive_hosts_table(rep: &resource::ExclusiveHostsReport) {
+    println!(
+        "Hosts in use (reaped {} dead tickets{}):",
+        rep.reaped,
+        if rep.unmapped_exclusive { "; an exclusive ticket maps to no host, so every host is in use" } else { "" }
+    );
+    println!(
+        "{:<12} {:<6} {:<20} {:<12} {:<9} {:<10} {}",
+        "HOST", "IN USE", "REASON", "SHARED LOCK", "TICKET", "GROUP", "HOLDER"
+    );
+    for h in rep.hosts.values() {
+        println!(
+            "{:<12} {:<6} {:<20} {:<12} {:<9} {:<10} {}",
+            h.host,
+            if h.in_use { "yes" } else { "no" },
+            h.reason.as_deref().unwrap_or("-"),
+            h.shared_lock.as_deref().unwrap_or("-"),
+            h.ticket_seq.map(|s| format!("#{s}")).unwrap_or_else(|| "-".to_string()),
+            h.conflict_group.as_deref().unwrap_or("-"),
+            h.holder.as_deref().unwrap_or("-"),
+        );
+    }
+    for t in &rep.unmapped_tickets {
+        println!(
+            "unmapped ticket #{} ({}{}): {}",
+            t.seq,
+            t.state,
+            if t.exclusive { ", exclusive" } else { "" },
+            t.resources.join(",")
         );
     }
 }

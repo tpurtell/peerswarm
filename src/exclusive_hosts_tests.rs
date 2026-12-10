@@ -1,0 +1,501 @@
+use super::*;
+use crate::proc_util::current_pid_and_ticks;
+use rusqlite::params;
+
+const CLUSTER_TOML: &str = r#"
+[project]
+name = "exclusive-hosts-unit"
+master = "agy"
+
+[telemetry]
+host_aliases = { local = "raptor" }
+
+[peers.agy]
+cli = "agy"
+vendor = "google"
+model = "gemini-4-neon-high"
+
+[peers.codex]
+cli = "codex"
+vendor = "openai"
+model = "gpt-6.2-sol"
+
+[resources]
+order = ["sparks", "gpu0", "gpu1", "rhea", "moa", "kakapo", "cassowary", "maxq", "maxq-build", "build", "export-mem", "cpu-gate"]
+
+[resources.definitions.sparks]
+capacity = 1
+description = "Serving Spark pool"
+
+[resources.definitions.gpu0]
+capacity = 1
+
+[resources.definitions.gpu1]
+capacity = 1
+
+[resources.definitions.rhea]
+capacity = 1
+ssh_host = "rhea"
+
+[resources.definitions.moa]
+capacity = 1
+ssh_host = "moa"
+
+[resources.definitions.kakapo]
+capacity = 3
+ssh_host = "kakapo"
+
+[resources.definitions.cassowary]
+capacity = 3
+ssh_host = "cassowary"
+
+[resources.definitions.maxq]
+capacity = 1
+ssh_host = "maxq"
+
+[resources.definitions.maxq-build]
+capacity = 3
+ssh_host = "maxq"
+default_build_jobs = 8
+pressure_check = true
+
+[resources.definitions.build]
+capacity = 5
+
+[resources.definitions.export-mem]
+capacity = 1
+
+[resources.definitions.cpu-gate]
+capacity = 3
+
+[resources.pools.lan_seeds]
+members = ["kakapo", "cassowary"]
+fallback = ["rhea", "moa"]
+
+[[remote_hosts]]
+host = "maxq"
+role = "quant-and-cpu-gate"
+
+[[remote_hosts]]
+host = "kakapo"
+role = "lan-build-seed"
+
+[[remote_hosts]]
+host = "cassowary"
+role = "lan-build-seed"
+
+[[remote_hosts]]
+host = "ostrich"
+role = "spark-rank-0"
+
+[[remote_hosts]]
+host = "dodo"
+role = "spark-rank-1"
+
+[[remote_hosts]]
+host = "emu"
+role = "spark-rank-2"
+
+[[remote_hosts]]
+host = "kiwi"
+role = "spark-rank-3"
+
+[[remote_hosts]]
+host = "rhea"
+role = "spark-rank-4"
+
+[[remote_hosts]]
+host = "moa"
+role = "spark-rank-5"
+"#;
+
+const SPARKS: [&str; 6] = ["ostrich", "dodo", "emu", "kiwi", "rhea", "moa"];
+const ALL_HOSTS: [&str; 10] = ["raptor", "maxq", "kakapo", "cassowary", "ostrich", "dodo", "emu", "kiwi", "rhea", "moa"];
+
+fn workspace(toml: &str) -> (tempfile::TempDir, Workspace) {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    std::fs::create_dir_all(repo.join("peerswarm.state/work")).unwrap();
+    std::fs::write(repo.join("peerswarm.toml"), toml).unwrap();
+    let ws = Workspace::load_from_root(repo).unwrap();
+    (tmp, ws)
+}
+
+struct Ticket<'a> {
+    seq: i64,
+    resources: &'a [&'a str],
+    held: bool,
+    exclusive: bool,
+    owner: &'a str,
+    command: &'a str,
+    job_id: Option<i64>,
+    task: Option<&'a str>,
+}
+
+impl<'a> Ticket<'a> {
+    fn new(seq: i64, resources: &'a [&'a str], held: bool, exclusive: bool) -> Self {
+        Ticket { seq, resources, held, exclusive, owner: "claude", command: "true", job_id: None, task: None }
+    }
+}
+
+fn insert(conn: &Connection, t: &Ticket<'_>) {
+    let (pid, ticks) = current_pid_and_ticks();
+    conn.execute(
+        "INSERT INTO resource_tickets (seq, resources_json, exclusive, state, pid, pid_start_ticks,
+            owner, command, job_id, task, created_at, granted_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, '2026-12-10T14:00:00Z', ?11)",
+        params![
+            t.seq,
+            serde_json::to_string(t.resources).unwrap(),
+            t.exclusive as i64,
+            if t.held { "held" } else { "queued" },
+            pid,
+            ticks,
+            t.owner,
+            t.command,
+            t.job_id,
+            t.task,
+            if t.held { Some("2026-12-10T14:00:01Z") } else { None },
+        ],
+    )
+    .unwrap();
+}
+
+fn insert_job(conn: &Connection, id: i64, peer: &str, ticket_seq: i64) {
+    conn.execute(
+        "INSERT INTO jobs (id, name, unit_name, host, peer_id, workdir, command, log_path, exit_file,
+            started_at, status, ticket_seq)
+         VALUES (?1, 'fixture', ?2, 'local', ?3, '.', 'secret-cmd --token abc', 'log', 'exit',
+            '2026-12-10T14:00:00Z', 'running', ?4)",
+        params![id, format!("peerswarm-job-fixture-{id}.service"), peer, ticket_seq],
+    )
+    .unwrap();
+}
+
+fn report(ws: &Workspace, conn: &mut Connection, opts: ExclusiveHostsOptions) -> ExclusiveHostsReport {
+    exclusive_hosts(ws, conn, &opts).unwrap()
+}
+
+fn reason<'a>(rep: &'a ExclusiveHostsReport, host: &str) -> Option<&'a str> {
+    rep.hosts[host].reason.as_deref()
+}
+
+#[test]
+fn idle_cluster_maps_every_host_with_locks_and_groups() {
+    let (_tmp, ws) = workspace(CLUSTER_TOML);
+    let mut conn = crate::db::open_workspace_db(&ws).unwrap();
+    let rep = report(&ws, &mut conn, ExclusiveHostsOptions::default());
+    assert_eq!(rep.schema, 1);
+    assert_eq!(rep.reaped, 0);
+    assert!(!rep.unmapped_exclusive);
+    assert!(rep.unmapped_tickets.is_empty());
+    let mut names: Vec<&str> = rep.hosts.keys().map(String::as_str).collect();
+    names.sort();
+    let mut want = ALL_HOSTS.to_vec();
+    want.sort();
+    assert_eq!(names, want);
+    for h in rep.hosts.values() {
+        assert!(!h.in_use, "{} idle", h.host);
+        assert!(h.reason.is_none() && h.holder.is_none() && h.ticket_seq.is_none());
+        assert!(h.blocking_resources.is_empty());
+        assert_eq!(h.is_local, h.host == "raptor");
+    }
+    let lock = |h: &str| (rep.hosts[h].shared_lock.as_deref(), rep.hosts[h].capacity);
+    assert_eq!(lock("raptor"), (Some("build"), 5));
+    assert_eq!(lock("maxq"), (Some("maxq-build"), 3));
+    assert_eq!(lock("kakapo"), (Some("kakapo"), 3));
+    assert_eq!(lock("cassowary"), (Some("cassowary"), 3));
+    for s in ["ostrich", "dodo", "emu", "kiwi"] {
+        assert_eq!(lock(s), (Some("sparks"), 1));
+    }
+    assert_eq!(lock("rhea"), (Some("rhea"), 1));
+    assert_eq!(lock("moa"), (Some("moa"), 1));
+    assert!(rep.hosts["maxq"].pressure_check);
+    assert!(!rep.hosts["raptor"].pressure_check);
+}
+
+#[test]
+fn conflict_group_is_sparks_for_all_six_sparks_only() {
+    let (_tmp, ws) = workspace(CLUSTER_TOML);
+    let mut conn = crate::db::open_workspace_db(&ws).unwrap();
+    let rep = report(&ws, &mut conn, ExclusiveHostsOptions::default());
+    for s in SPARKS {
+        assert_eq!(rep.hosts[s].conflict_group.as_deref(), Some("sparks"), "{s}");
+    }
+    for h in ["raptor", "maxq", "kakapo", "cassowary"] {
+        assert_eq!(rep.hosts[h].conflict_group, None, "{h}");
+    }
+}
+
+#[test]
+fn explicit_hosts_override_the_spark_role_default() {
+    let toml = CLUSTER_TOML.replace(
+        "description = \"Serving Spark pool\"",
+        "description = \"Serving Spark pool\"\nhosts = [\"ostrich\", \"dodo\"]",
+    );
+    let (_tmp, ws) = workspace(&toml);
+    let mut conn = crate::db::open_workspace_db(&ws).unwrap();
+    insert(&conn, &Ticket::new(1, &["sparks"], true, false));
+    let rep = report(&ws, &mut conn, ExclusiveHostsOptions::default());
+    assert_eq!(reason(&rep, "ostrich"), Some(REASON_SERVING_LOCK_HELD));
+    assert_eq!(reason(&rep, "dodo"), Some(REASON_SERVING_LOCK_HELD));
+    for h in ["emu", "kiwi", "rhea", "moa", "raptor"] {
+        assert!(!rep.hosts[h].in_use, "{h}");
+    }
+    assert_eq!(rep.hosts["emu"].shared_lock, None);
+    assert_eq!(rep.hosts["emu"].capacity, 0);
+    assert_eq!(rep.hosts["emu"].conflict_group, None);
+}
+
+#[test]
+fn non_exclusive_sparks_ticket_is_a_serving_lock_on_all_six_sparks() {
+    // The live DB's sparks tickets are all exclusive=0: they must still put every Spark in use.
+    let (_tmp, ws) = workspace(CLUSTER_TOML);
+    let mut conn = crate::db::open_workspace_db(&ws).unwrap();
+    insert(&conn, &Ticket::new(7, &["sparks", "gpu0", "gpu1"], true, false));
+    let rep = report(&ws, &mut conn, ExclusiveHostsOptions::default());
+    for s in SPARKS {
+        let h = &rep.hosts[s];
+        assert!(h.in_use, "{s}");
+        assert_eq!(h.reason.as_deref(), Some(REASON_SERVING_LOCK_HELD));
+        assert_eq!(h.ticket_seq, Some(7));
+        assert_eq!(h.blocking_resources, vec!["sparks".to_string()]);
+    }
+    // gpu0/gpu1 are capacity-1 but not raptor's shared lock: raptor stays free.
+    assert!(!rep.hosts["raptor"].in_use);
+}
+
+#[test]
+fn queued_serving_lock_and_own_capacity_one_lock() {
+    let (_tmp, ws) = workspace(CLUSTER_TOML);
+    let mut conn = crate::db::open_workspace_db(&ws).unwrap();
+    insert(&conn, &Ticket::new(3, &["rhea"], false, false));
+    let rep = report(&ws, &mut conn, ExclusiveHostsOptions::default());
+    assert_eq!(reason(&rep, "rhea"), Some(REASON_SERVING_LOCK_QUEUED));
+    assert_eq!(rep.hosts["rhea"].blocking_resources, vec!["rhea".to_string()]);
+    for h in ["moa", "ostrich", "raptor"] {
+        assert!(!rep.hosts[h].in_use, "{h}");
+    }
+}
+
+#[test]
+fn non_exclusive_counting_and_secondary_locks_do_not_mark_a_host() {
+    let (_tmp, ws) = workspace(CLUSTER_TOML);
+    let mut conn = crate::db::open_workspace_db(&ws).unwrap();
+    insert(&conn, &Ticket::new(1, &["build", "export-mem"], true, false));
+    insert(&conn, &Ticket::new(2, &["maxq"], true, false));
+    insert(&conn, &Ticket::new(3, &["maxq-build"], true, false));
+    insert(&conn, &Ticket::new(4, &["kakapo"], false, false));
+    let rep = report(&ws, &mut conn, ExclusiveHostsOptions::default());
+    for h in rep.hosts.values() {
+        assert!(!h.in_use, "{} must stay free", h.host);
+    }
+}
+
+#[test]
+fn exclusive_held_and_queued_map_to_their_host() {
+    let (_tmp, ws) = workspace(CLUSTER_TOML);
+    let mut conn = crate::db::open_workspace_db(&ws).unwrap();
+    insert(&conn, &Ticket::new(10, &["kakapo"], true, true));
+    insert(&conn, &Ticket::new(11, &["cassowary"], false, true));
+    insert(&conn, &Ticket::new(12, &["gpu0", "gpu1"], true, true));
+    let rep = report(&ws, &mut conn, ExclusiveHostsOptions::default());
+    assert_eq!(reason(&rep, "kakapo"), Some(REASON_EXCLUSIVE_HELD));
+    assert_eq!(rep.hosts["kakapo"].ticket_seq, Some(10));
+    assert_eq!(reason(&rep, "cassowary"), Some(REASON_EXCLUSIVE_QUEUED));
+    assert_eq!(rep.hosts["cassowary"].ticket_seq, Some(11));
+    assert_eq!(reason(&rep, "raptor"), Some(REASON_EXCLUSIVE_HELD));
+    assert_eq!(rep.hosts["raptor"].blocking_resources, vec!["gpu0".to_string(), "gpu1".to_string()]);
+    for h in ["maxq", "ostrich", "rhea"] {
+        assert!(!rep.hosts[h].in_use, "{h}");
+    }
+}
+
+#[test]
+fn reason_precedence_on_one_host() {
+    let (_tmp, ws) = workspace(CLUSTER_TOML);
+    let mut conn = crate::db::open_workspace_db(&ws).unwrap();
+    // rhea: serving_lock_queued (seq 1) < exclusive_queued (2) < serving_lock_held (3) < exclusive_held (4).
+    insert(&conn, &Ticket::new(1, &["rhea"], false, false));
+    let r = |conn: &mut Connection| report(&ws, conn, ExclusiveHostsOptions::default());
+    assert_eq!(reason(&r(&mut conn), "rhea"), Some(REASON_SERVING_LOCK_QUEUED));
+    insert(&conn, &Ticket::new(2, &["moa", "rhea"], false, true));
+    assert_eq!(reason(&r(&mut conn), "rhea"), Some(REASON_EXCLUSIVE_QUEUED));
+    insert(&conn, &Ticket::new(3, &["sparks"], true, false));
+    let rep = r(&mut conn);
+    assert_eq!(reason(&rep, "rhea"), Some(REASON_SERVING_LOCK_HELD));
+    assert_eq!(rep.hosts["rhea"].ticket_seq, Some(3));
+    assert_eq!(rep.hosts["rhea"].blocking_resources, vec!["sparks".to_string(), "rhea".to_string()]);
+    insert(&conn, &Ticket::new(4, &["rhea"], true, true));
+    let rep = r(&mut conn);
+    assert_eq!(reason(&rep, "rhea"), Some(REASON_EXCLUSIVE_HELD));
+    assert_eq!(rep.hosts["rhea"].ticket_seq, Some(4));
+    // An unmapped exclusive ticket outranks everything, on every host.
+    insert(&conn, &Ticket::new(5, &["seed-a"], false, true));
+    let rep = r(&mut conn);
+    for h in ALL_HOSTS {
+        assert_eq!(reason(&rep, h), Some(REASON_UNMAPPED_EXCLUSIVE), "{h}");
+        assert_eq!(rep.hosts[h].ticket_seq, Some(5), "{h}");
+    }
+    assert!(rep.hosts["rhea"].blocking_resources.contains(&"seed-a".to_string()));
+    assert!(rep.hosts["rhea"].blocking_resources.contains(&"rhea".to_string()));
+}
+
+#[test]
+fn oldest_ticket_wins_within_one_reason() {
+    let (_tmp, ws) = workspace(CLUSTER_TOML);
+    let mut conn = crate::db::open_workspace_db(&ws).unwrap();
+    insert(&conn, &Ticket::new(21, &["sparks"], true, false));
+    insert(&conn, &Ticket::new(20, &["sparks", "gpu1"], false, false));
+    let rep = report(&ws, &mut conn, ExclusiveHostsOptions::default());
+    assert_eq!(reason(&rep, "emu"), Some(REASON_SERVING_LOCK_HELD));
+    assert_eq!(rep.hosts["emu"].ticket_seq, Some(21));
+}
+
+#[test]
+fn unmapped_tickets_are_listed_and_only_exclusive_ones_block() {
+    let (_tmp, ws) = workspace(CLUSTER_TOML);
+    let mut conn = crate::db::open_workspace_db(&ws).unwrap();
+    insert(&conn, &Ticket::new(30, &["seed-legacy", "build"], true, false));
+    let rep = report(&ws, &mut conn, ExclusiveHostsOptions::default());
+    assert!(!rep.unmapped_exclusive);
+    assert_eq!(rep.unmapped_tickets.len(), 1);
+    let u = &rep.unmapped_tickets[0];
+    assert_eq!((u.seq, u.state.as_str(), u.exclusive), (30, "held", false));
+    assert_eq!(u.resources, vec!["seed-legacy".to_string()]);
+    assert_eq!(u.holder.as_deref(), Some("claude"));
+    assert!(rep.hosts.values().all(|h| !h.in_use));
+
+    insert(&conn, &Ticket::new(31, &["seed-a"], false, true));
+    let rep = report(&ws, &mut conn, ExclusiveHostsOptions::default());
+    assert!(rep.unmapped_exclusive);
+    assert_eq!(rep.unmapped_tickets.iter().map(|t| t.seq).collect::<Vec<_>>(), vec![30, 31]);
+    assert!(rep.hosts.values().all(|h| h.in_use && h.reason.as_deref() == Some(REASON_UNMAPPED_EXCLUSIVE)));
+}
+
+#[test]
+fn lock_named_after_a_known_host_is_mapped() {
+    let (_tmp, ws) = workspace(CLUSTER_TOML);
+    let mut conn = crate::db::open_workspace_db(&ws).unwrap();
+    // `ostrich` is not a configured lock, but names a configured host.
+    insert(&conn, &Ticket::new(40, &["ostrich"], true, true));
+    let rep = report(&ws, &mut conn, ExclusiveHostsOptions::default());
+    assert!(!rep.unmapped_exclusive);
+    assert!(rep.unmapped_tickets.is_empty());
+    assert_eq!(reason(&rep, "ostrich"), Some(REASON_EXCLUSIVE_HELD));
+    assert!(!rep.hosts["dodo"].in_use);
+}
+
+#[test]
+fn ignore_ticket_and_ignore_job_skip_the_callers_own_lease() {
+    let (_tmp, ws) = workspace(CLUSTER_TOML);
+    let mut conn = crate::db::open_workspace_db(&ws).unwrap();
+    insert(&conn, &Ticket::new(50, &["sparks"], true, false));
+    insert(&conn, &Ticket::new(51, &["kakapo"], true, true));
+    insert_job(&conn, 9001, "agy", 51);
+    insert(&conn, &Ticket::new(52, &["seed-a"], true, true));
+
+    let rep = report(&ws, &mut conn, ExclusiveHostsOptions::default());
+    assert!(rep.unmapped_exclusive);
+
+    let rep = report(
+        &ws,
+        &mut conn,
+        ExclusiveHostsOptions { ignore_tickets: vec![52], ignore_jobs: vec![] },
+    );
+    assert!(!rep.unmapped_exclusive);
+    assert!(rep.unmapped_tickets.is_empty());
+    assert_eq!(reason(&rep, "kakapo"), Some(REASON_EXCLUSIVE_HELD));
+    assert_eq!(rep.hosts["kakapo"].holder.as_deref(), Some("agy job #9001"));
+    assert_eq!(reason(&rep, "ostrich"), Some(REASON_SERVING_LOCK_HELD));
+
+    let rep = report(
+        &ws,
+        &mut conn,
+        ExclusiveHostsOptions { ignore_tickets: vec![52, 50], ignore_jobs: vec![9001] },
+    );
+    assert!(rep.hosts.values().all(|h| !h.in_use));
+
+    // A job id that matches nothing ignores nothing.
+    let rep = report(
+        &ws,
+        &mut conn,
+        ExclusiveHostsOptions { ignore_tickets: vec![52], ignore_jobs: vec![1] },
+    );
+    assert!(rep.hosts["kakapo"].in_use);
+}
+
+#[test]
+fn holder_is_sanitized_and_never_the_command() {
+    let (_tmp, ws) = workspace(CLUSTER_TOML);
+    let mut conn = crate::db::open_workspace_db(&ws).unwrap();
+    let long_owner = format!("wip\tcards\n{}", "x".repeat(200));
+    let t = Ticket {
+        owner: &long_owner,
+        command: "docker run --env HF_TOKEN=hunter2 serve-secret",
+        task: Some("glmf-serve-585 extra words"),
+        ..Ticket::new(60, &["sparks"], true, false)
+    };
+    insert(&conn, &t);
+    let t2 = Ticket {
+        owner: "",
+        command: "ssh moa rm -rf /secret-path",
+        ..Ticket::new(61, &["moa"], true, true)
+    };
+    insert(&conn, &t2);
+    let rep = report(&ws, &mut conn, ExclusiveHostsOptions::default());
+    let h = rep.hosts["ostrich"].holder.clone().unwrap();
+    assert!(h.chars().count() <= 80, "{h}");
+    assert!(h.starts_with("wip cards xxx"), "{h}");
+    assert!(!h.chars().any(char::is_control), "{h}");
+    assert_eq!(rep.hosts["moa"].holder, None);
+    let json = serde_json::to_string(&rep).unwrap();
+    for leak in ["hunter2", "HF_TOKEN", "docker", "secret", "rm -rf"] {
+        assert!(!json.contains(leak), "{leak} leaked: {json}");
+    }
+
+    // Peer + task slug when there is no job.
+    let t3 = Ticket { owner: "codex", task: Some("kv-sweep-12 --flag"), ..Ticket::new(62, &["cassowary"], false, true) };
+    insert(&conn, &t3);
+    let rep = report(&ws, &mut conn, ExclusiveHostsOptions::default());
+    assert_eq!(rep.hosts["cassowary"].holder.as_deref(), Some("codex task kv-sweep-12"));
+}
+
+#[test]
+fn dead_tickets_are_reaped_and_counted() {
+    let (_tmp, ws) = workspace(CLUSTER_TOML);
+    let mut conn = crate::db::open_workspace_db(&ws).unwrap();
+    insert(&conn, &Ticket::new(70, &["kakapo"], true, true));
+    conn.execute("UPDATE resource_tickets SET pid = 999999999, pid_start_ticks = 1 WHERE seq = 70", []).unwrap();
+    let rep = report(&ws, &mut conn, ExclusiveHostsOptions::default());
+    assert_eq!(rep.reaped, 1);
+    assert!(!rep.hosts["kakapo"].in_use);
+}
+
+#[test]
+fn json_shape_matches_the_a10_contract() {
+    let (_tmp, ws) = workspace(CLUSTER_TOML);
+    let mut conn = crate::db::open_workspace_db(&ws).unwrap();
+    insert(&conn, &Ticket::new(80, &["sparks"], true, false));
+    let rep = report(&ws, &mut conn, ExclusiveHostsOptions::default());
+    let v = serde_json::to_value(&rep).unwrap();
+    let mut top: Vec<&str> = v.as_object().unwrap().keys().map(String::as_str).collect();
+    top.sort();
+    assert_eq!(top, ["generated_at", "hosts", "reaped", "schema", "unmapped_exclusive", "unmapped_tickets"]);
+    assert_eq!(v["schema"], 1);
+    assert!(v["generated_at"].as_str().unwrap().ends_with('Z'));
+    let kiwi = v["hosts"]["kiwi"].as_object().unwrap();
+    let mut keys: Vec<&str> = kiwi.keys().map(String::as_str).collect();
+    keys.sort();
+    assert_eq!(
+        keys,
+        [
+            "blocking_resources", "capacity", "conflict_group", "holder", "host", "in_use", "is_local",
+            "pressure_check", "reason", "shared_lock", "ticket_seq",
+        ]
+    );
+    // Free hosts carry explicit nulls, not missing keys.
+    assert!(v["hosts"]["raptor"]["reason"].is_null());
+    assert!(v["hosts"]["raptor"]["conflict_group"].is_null());
+    assert_eq!(v["hosts"]["kiwi"]["reason"], "serving_lock_held");
+}

@@ -16,6 +16,10 @@ use std::sync::atomic::{AtomicI32, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
+pub use crate::exclusive_hosts::{
+    exclusive_hosts, ExclusiveHostEntry, ExclusiveHostsOptions, ExclusiveHostsReport,
+};
+
 pub const EXIT_WAIT_TIMEOUT: i32 = 75;
 pub const EXIT_NESTED_REFUSED: i32 = 77;
 pub const EXIT_WORKER_LEASE_REFUSED: i32 = EXIT_NESTED_REFUSED;

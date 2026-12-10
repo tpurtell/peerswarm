@@ -1067,6 +1067,15 @@ pub enum OcrCmd {
 pub enum ResourceCmd {
     /// Show all configured resources, active lease holders, and queued FIFO tickets
     Status,
+    /// Show which hosts are in use (exclusive tickets, capacity-1 serving locks, unmapped exclusive tickets)
+    ExclusiveHosts {
+        /// Leave out this ticket seq (repeatable), e.g. the caller's own lease
+        #[arg(long = "ignore-ticket", value_delimiter = ',')]
+        ignore_ticket: Vec<i64>,
+        /// Leave out tickets of this durable job id (repeatable)
+        #[arg(long = "ignore-job", value_delimiter = ',')]
+        ignore_job: Vec<i64>,
+    },
     /// Acquire resource lock(s) fairly via SQLite FIFO queue (with optional backfill) and run CMD
     Exec(ResourceExecArgs),
     /// Hold resource lease(s) until signaled or parent exits (writes grant JSON to --ready-file)
