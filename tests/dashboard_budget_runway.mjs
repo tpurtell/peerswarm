@@ -23,7 +23,7 @@ vm.runInContext([
   cut('function winNow(', 'function acctNow('), 'const acctNow = (a, now) => ({ weekly: winNow(a.weekly_remaining_pct, a.weekly_observed_at, a.weekly_resets_at, now, 90 * 60e3), five: winNow(null, null, null, now, 90 * 60e3) });',
   cut('function acctView(', '// A reading that is there but is not current'),
   cut('function rateText(a)', '// ---------- Budget: ask the server'),
-  'globalThis.T = { accountRate, spanText, runwayOf, hoursLeftText, shortestRunway, rateText, acctView };',
+  'globalThis.T = { accountRate, peerPoolRemaining, peerPoolPace, peerPoolRate, spanText, runwayOf, hoursLeftText, shortestRunway, rateText, acctView };',
 ].join('\n'), ctx);
 const T = ctx.T;
 
@@ -175,6 +175,52 @@ test('the tile uses the shared wording and warns on a shortfall', () => {
   assert.ok(line.includes("runway.w.kind === 'short' ||"));
   assert.ok(page.includes('const runway = shortestRunway(act);'));
   assert.ok(!/Math\.round\(runway\.r\.hours\)\} h/.test(page));
+});
+
+test('multi-account pool awareness for Tightest, Shortest runway, and Furthest behind', () => {
+  // Claude: active 10% (pace -15.8) + standby 100% (pace +66.8) -> pool 55%, +25.5 pts ahead, huge runway
+  const claudeActive = acct(62.5, 36.8, { account_id: 'tpurtell', is_active: true, plan_usd: 200, weekly_remaining_pct: 10.0, pace_delta_pct: -15.8 });
+  const claudeStandby = acct(null, 49.8, { account_id: 'vimoin', is_active: false, plan_usd: 200, weekly_remaining_pct: 100.0, pace_delta_pct: 66.8 });
+  const claudePeer = {
+    peer_id: 'claude',
+    accounts: [claudeActive, claudeStandby],
+    pacing: { pool_runway_hours: 687.5, pool_runway_reset_hours: 36.8, actual_rate_pct_per_hr: 0.16 },
+  };
+  // Agy: active 53.9% (pace -24.4) + standby 3.8% (pace -33.2) -> pool 28.9%, -28.8 pts behind, 55.5h vs 56.7h reset (-1h short)
+  const agyActive = acct(51.8, 130.9, { account_id: 'tpurtell', is_active: true, plan_usd: 200, weekly_remaining_pct: 53.9, pace_delta_pct: -24.4 });
+  const agyStandby = acct(null, 56.7, { account_id: 'birdwhiz', is_active: false, plan_usd: 200, weekly_remaining_pct: 3.8, pace_delta_pct: -33.2 });
+  const agyPeer = {
+    peer_id: 'agy',
+    accounts: [agyActive, agyStandby],
+    pacing: { pool_runway_hours: 55.5, pool_runway_reset_hours: 56.7, actual_rate_pct_per_hr: 1.04 },
+  };
+  // Tightest must pick agy pool (28.9%), NOT claude's active 10% (pool 55.0%)
+  const remClaude = T.peerPoolRemaining(claudePeer, claudeActive);
+  const remAgy = T.peerPoolRemaining(agyPeer, agyActive);
+  assert.equal(remClaude.pct, 55.0);
+  assert.equal(remClaude.detail, '10% + 100%');
+  assert.equal(remAgy.pct, 28.9);
+  assert.equal(remAgy.detail, '54% + 4%');
+  assert.ok(remAgy.pct < remClaude.pct);
+
+  // Furthest behind must pick agy pool (-28.8 pts), while claude pool is +25.5 pts ahead
+  const paceClaude = T.peerPoolPace(claudePeer, claudeActive);
+  const paceAgy = T.peerPoolPace(agyPeer, agyActive);
+  assert.equal(paceClaude.pace, 25.5);
+  assert.equal(paceAgy.pace, -28.8);
+
+  // Shortest runway picks agy (-1h shortfall) using pool runway, not active-only (-3d 7h)
+  const pick = T.shortestRunway([{ p: claudePeer, a: claudeActive }, { p: agyPeer, a: agyActive }]);
+  assert.equal(pick.p.peer_id, 'agy');
+  assert.equal(pick.w.kind, 'short');
+  assert.equal(pick.w.num, `${MINUS}1h`);
+
+  // Client-side multi-account fallback (when server pacing is omitted) still pools accounts
+  const claudeNoPacing = { peer_id: 'claude', accounts: [claudeActive, claudeStandby] };
+  const rFallback = T.peerPoolRate(claudeNoPacing, claudeActive);
+  assert.ok(rFallback.multi);
+  assert.ok(rFallback.hours > 600, `expected combined ~687h runway, got ${rFallback.hours}`);
+  assert.equal(T.runwayOf(rFallback).kind, 'over');
 });
 
 for (const [name, fn] of cases) {

@@ -25,13 +25,43 @@ pub struct BudgetExecutionBias {
     pub delta: f64,
 }
 
-pub fn budget_execution_bias(routing_weight: f64, pace_delta_pct: Option<f64>, standby_accounts_ready: usize) -> BudgetExecutionBias {
+pub fn budget_execution_bias_with_standby_pct(
+    routing_weight: f64,
+    pace_signal_pct: Option<f64>,
+    standby_usable_pct: f64,
+) -> BudgetExecutionBias {
     let neutral_score = 50.0;
     let base_score = neutral_score * routing_weight;
-    let pace_bonus = pace_delta_pct.map(|delta| (delta * 0.25).clamp(-12.0, 15.0)).unwrap_or(0.0);
-    let standby_bonus = if standby_accounts_ready > 0 { 8.0 } else { 0.0 };
+    let pace_bonus = pace_signal_pct
+        .map(|delta| (delta * 0.25).clamp(-12.0, 15.0))
+        .unwrap_or(0.0);
+    // Scale standby bonus smoothly by actual usable standby capacity above the reserve floor
+    // (0% -> 0.0, >=50% -> full +8.0) so a nearly-empty standby (e.g. 3.8%) never scores the
+    // same +8.0 as a fresh 100% standby account.
+    let standby_bonus =
+        (((standby_usable_pct.max(0.0) / 50.0).clamp(0.0, 1.0) * 8.0) * 10.0).round() / 10.0;
     let total_score = base_score + pace_bonus + standby_bonus;
-    BudgetExecutionBias { routing_weight, base_score, pace_bonus, standby_bonus, total_score, neutral_score, delta: total_score - neutral_score }
+    BudgetExecutionBias {
+        routing_weight,
+        base_score,
+        pace_bonus,
+        standby_bonus,
+        total_score,
+        neutral_score,
+        delta: total_score - neutral_score,
+    }
+}
+
+pub fn budget_execution_bias(
+    routing_weight: f64,
+    pace_delta_pct: Option<f64>,
+    standby_accounts_ready: usize,
+) -> BudgetExecutionBias {
+    budget_execution_bias_with_standby_pct(
+        routing_weight,
+        pace_delta_pct,
+        if standby_accounts_ready > 0 { 100.0 } else { 0.0 },
+    )
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -216,8 +246,10 @@ pub fn select_duty_steward(
         let execution_bias = peer_budget
             .map(|b| b.execution_bias)
             .unwrap_or_else(|| budget_execution_bias(1.0, None, 0));
-        let excess_bonus = projected_leftover
-            .map(|e| (e * 0.25).clamp(-10.0, 15.0))
+        // `execution_bias` already includes pool excess via `pace_bonus`; keep a light excess
+        // tie-breaker so peers with larger projected surplus still win within the same tier.
+        let excess_tiebreak = projected_leftover
+            .map(|e| (e * 0.1).clamp(-5.0, 5.0))
             .unwrap_or(0.0);
         let wip_penalty = (wip.min(max_wip) as f64 / max_wip as f64) * 12.0;
         let status_bonus = match rec.status.as_str() {
@@ -227,7 +259,7 @@ pub fn select_duty_steward(
         };
         let non_master_bonus = if peer_id != &official_master { 3.0 } else { 0.0 };
         let score = ((execution_bias.total_score
-            + excess_bonus
+            + excess_tiebreak
             - wip_penalty
             + status_bonus
             + non_master_bonus)
@@ -236,9 +268,12 @@ pub fn select_duty_steward(
             / 10.0;
 
         let mut parts = vec![routing_status.clone()];
+        let pool_pace = peer_budget
+            .and_then(|b| b.pacing.as_ref())
+            .and_then(|p| p.pool_pace_delta_pct);
         if let Some(ex) = projected_leftover {
             parts.push(format!("excess {ex:+.1}%"));
-        } else if let Some(d) = active_acc.and_then(|a| a.pace_delta_pct) {
+        } else if let Some(d) = pool_pace.or_else(|| active_acc.and_then(|a| a.pace_delta_pct)) {
             parts.push(format!("pace {d:+.1}%"));
         }
         parts.push(format!("wip {wip}/{max_wip}"));
@@ -345,6 +380,14 @@ pub fn recommend_peer_with_excludes(
         let routing_weight = peer_budget.map(|b| b.routing_weight).unwrap_or(1.0);
         let agg_rem = peer_budget.and_then(|b| b.aggregate_remaining_pct);
         let wip = *budget.cluster.active_wip_by_peer.get(peer_id).unwrap_or(&0);
+        let running_subagents: usize = conn
+            .query_row(
+                "SELECT COUNT(*) FROM subagents WHERE peer_id = ?1 AND status = 'running'",
+                params![peer_id],
+                |r| r.get::<_, i64>(0),
+            )
+            .unwrap_or(0)
+            .max(0) as usize;
 
         let tier_model = match tier {
             "fast" => peer_cfg
@@ -420,27 +463,59 @@ pub fn recommend_peer_with_excludes(
                 reasons.push("same vendor as excluded (-25)".to_string());
             }
 
-            // Weekly pacing bonus: prefer vendors that are under-burning relative to reset clock
+            // Multi-account pool pacing bonus: prefer vendors whose combined pool is under-burning
+            // relative to reset deadlines (using the exact same precedence as `execution_bias`).
             if let Some(b) = peer_budget {
-                if let Some(active_acc) = b.accounts.iter().find(|a| a.is_active) {
-                    if let Some(delta) = active_acc.pace_delta_pct {
-                        let pace_bonus = execution_bias.pace_bonus;
-                        score += pace_bonus;
-                        reasons.push(format!("pace={delta:+.1}% ({pace_bonus:+.1})"));
-                    }
+                let pool_excess = b
+                    .pacing
+                    .as_ref()
+                    .and_then(|p| p.projected_excess_above_reserve_pct);
+                let pool_pace = b
+                    .pacing
+                    .as_ref()
+                    .and_then(|p| p.pool_pace_delta_pct);
+                let active_pace = b
+                    .accounts
+                    .iter()
+                    .find(|a| a.is_active)
+                    .and_then(|a| a.pace_delta_pct);
+                let pace_bonus = execution_bias.pace_bonus;
+                if let Some(excess) = pool_excess {
+                    score += pace_bonus;
+                    reasons.push(format!("pool_excess={excess:+.1}% ({pace_bonus:+.1})"));
+                } else if let Some(delta) = pool_pace {
+                    score += pace_bonus;
+                    let label = if b.accounts.len() > 1 { "pool_pace" } else { "pace" };
+                    reasons.push(format!("{label}={delta:+.1}% ({pace_bonus:+.1})"));
+                } else if let Some(delta) = active_pace {
+                    score += pace_bonus;
+                    reasons.push(format!("pace={delta:+.1}% ({pace_bonus:+.1})"));
                 }
-                // Extra capacity bonus when multi-account standby is still fresh
-                if b.standby_accounts_ready > 0 {
+                // Extra capacity bonus scaled by actual usable standby capacity
+                if execution_bias.standby_bonus > 0.0 {
                     score += execution_bias.standby_bonus;
-                    reasons.push(format!("+{} standby acct", b.standby_accounts_ready));
+                    reasons.push(format!(
+                        "+{} standby ({:+.1})",
+                        b.standby_accounts_ready, execution_bias.standby_bonus
+                    ));
                 }
             }
 
-            // WIP balance penalty
-            let wip_ratio = wip as f64 / max_wip as f64;
-            let wip_penalty = wip_ratio * 24.0;
+            // Live-concurrency-first WIP penalty: weight active subagents primarily and cap the
+            // penalty for parked `in_progress`/`review` tickets (which burn 0 tokens) so parked
+            // items never route work onto an over-burning MODERATE peer over an idle FULL peer.
+            let exec_pen = (running_subagents.min(max_wip) as f64 / max_wip as f64) * 18.0;
+            let parked_wip = wip.saturating_sub(running_subagents);
+            let parked_pen = (parked_wip.min(max_wip * 2) as f64 / max_wip as f64) * 3.0;
+            let wip_penalty = exec_pen + parked_pen;
             score -= wip_penalty;
-            reasons.push(format!("wip={wip}/{max_wip} (-{wip_penalty:.1})"));
+            if running_subagents > 0 || parked_wip > 0 {
+                reasons.push(format!(
+                    "exec={running_subagents}/{max_wip}, wip={wip} (-{wip_penalty:.1})"
+                ));
+            } else {
+                reasons.push(format!("wip={wip}/{max_wip} (-{wip_penalty:.1})"));
+            }
 
             // Pending review load penalty when choosing a reviewer
             if matches!(kind, "review" | "design") {
@@ -969,6 +1044,11 @@ pub struct PeerPacingSnapshot {
     pub running_subagents: i64,
     pub running_jobs: i64,
     pub weekly_remaining_pct: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub aggregate_remaining_pct: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub standby_remaining_pct: Option<f64>,
+    pub account_count: usize,
     pub hours_to_reset: Option<f64>,
     pub pace_delta_pct: Option<f64>,
     pub target_pct_per_hr: Option<f64>,
@@ -1071,6 +1151,7 @@ pub struct SchedulingPokePlan {
     pub running_gpu_jobs: i64,
     pub hw_summary: String,
     pub gpu_avg_util_pct: Option<f64>,
+    pub pending_merges: usize,
     pub rebase_risk: String,
     pub stalled_in_progress: Vec<PokeStalledItem>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -1464,9 +1545,29 @@ pub fn build_scheduling_poke_plan_at(
 
         let active_acc = peer_budget.and_then(|b| b.accounts.iter().find(|a| a.is_active));
         let weekly_rem = active_acc.and_then(|a| a.weekly_remaining_pct);
-        let pace_delta = active_acc.and_then(|a| a.pace_delta_pct);
+        let account_count = peer_budget.map(|b| b.accounts.len()).unwrap_or(1).max(1);
+        let aggregate_rem = peer_budget.and_then(|b| b.aggregate_remaining_pct);
+        let standby_rem = peer_budget.and_then(|b| {
+            let mut sum = 0.0;
+            let mut any = false;
+            for a in &b.accounts {
+                if !a.is_active {
+                    if let Some(r) = a.weekly_remaining_pct {
+                        sum += r.clamp(0.0, 100.0);
+                        any = true;
+                    }
+                }
+            }
+            any.then_some((sum * 10.0).round() / 10.0)
+        });
         let pool_pacing = peer_budget.and_then(|b| b.pacing.as_ref());
+        let pace_delta = pool_pacing
+            .and_then(|p| p.pool_pace_delta_pct)
+            .or_else(|| active_acc.and_then(|a| a.pace_delta_pct));
         let routing_weight = peer_budget.map(|b| b.routing_weight).unwrap_or(1.0);
+        let standby_exec_bonus = peer_budget
+            .map(|b| b.execution_bias.standby_bonus)
+            .unwrap_or(0.0);
         let target_reserve = ws.config.budget.target_reserve_pct.clamp(0.0, 40.0);
 
         // Pull pool-wide EDF staggered-reset pacing directly from `usage::compute_budget_report`
@@ -1561,7 +1662,7 @@ pub fn build_scheduling_poke_plan_at(
             && !is_donor
             && live_exec < eff_max_wip
             && (will_outlast_reset
-                || (standby_ready > 0 && running_subagents == 0));
+                || (standby_exec_bonus > 0.0 && running_subagents == 0));
 
         let parked_tag = if active_wip >= eff_max_wip && live_exec < eff_max_wip {
             format!(" [parked_wip={active_wip}, exec={live_exec}]")
@@ -1592,15 +1693,23 @@ pub fn build_scheduling_poke_plan_at(
                 _ => "idle/under-burning".to_string(),
             };
             let urgent_tag = if urgent_expiring { "URGENT <12h reset: " } else { "" };
-            let reason = if let (Some(rem), Some(hrs)) = (weekly_rem, hours_to_reset) {
+            let quota_s = format_peer_quota_summary(
+                weekly_rem,
+                standby_rem,
+                aggregate_rem,
+                account_count,
+                standby_ready,
+                projected_leftover,
+            );
+            let reason = if let Some(hrs) = hours_to_reset {
                 format!(
-                    "{urgent_tag}will waste above {:.0}% reserve ({:.1}% left, {:.1}h to next reset, {}, wip={}/{}, subs={}, jobs={}){parked_tag}",
-                    target_reserve, rem, hrs, rate_str, active_wip, eff_max_wip, running_subagents, running_jobs
+                    "{urgent_tag}will waste above {:.0}% reserve ({quota_s}, {:.1}h to reset, {}, wip={}/{}, subs={}, jobs={}){parked_tag}",
+                    target_reserve, hrs, rate_str, active_wip, eff_max_wip, running_subagents, running_jobs
                 )
             } else {
                 format!(
-                    "spare capacity (standby={}, {}, wip={}/{}, subs={}, jobs={}){parked_tag}",
-                    standby_ready, rate_str, active_wip, eff_max_wip, running_subagents, running_jobs
+                    "spare capacity ({quota_s}, {}, wip={}/{}, subs={}, jobs={}){parked_tag}",
+                    rate_str, active_wip, eff_max_wip, running_subagents, running_jobs
                 )
             };
             ("surplus".to_string(), reason)
@@ -1620,7 +1729,7 @@ pub fn build_scheduling_poke_plan_at(
             (Some(hrs), Some(left)) if (left >= min_surplus || projected_waste >= min_surplus) && hrs <= 48.0 => 5.0,
             _ => 0.0,
         };
-        let standby_bonus = if standby_ready > 0 { 8.0 } else { 0.0 };
+        let standby_bonus = standby_exec_bonus;
         let exec_pen = (live_exec.min(eff_max_wip) as f64 / eff_max_wip as f64) * 10.0;
         let parked_pen = (active_wip.min(eff_max_wip) as f64 / eff_max_wip as f64) * 2.0;
         let wip_pen = exec_pen + parked_pen;
@@ -1643,6 +1752,9 @@ pub fn build_scheduling_poke_plan_at(
             running_subagents,
             running_jobs,
             weekly_remaining_pct: weekly_rem,
+            aggregate_remaining_pct: aggregate_rem,
+            standby_remaining_pct: standby_rem,
+            account_count,
             hours_to_reset,
             pace_delta_pct: pace_delta,
             target_pct_per_hr,
@@ -2248,6 +2360,7 @@ pub fn build_scheduling_poke_plan_at(
         running_gpu_jobs,
         hw_summary,
         gpu_avg_util_pct: gpu_avg,
+        pending_merges: budget.cluster.pending_merges,
         rebase_risk: budget.cluster.rebase_risk,
         stalled_in_progress,
         stale_landed_items,
@@ -2629,6 +2742,47 @@ fn render_compact_work_shortlist(
     (out, shown_items)
 }
 
+fn format_peer_quota_summary(
+    weekly_rem: Option<f64>,
+    standby_rem: Option<f64>,
+    aggregate_rem: Option<f64>,
+    account_count: usize,
+    standby_ready: usize,
+    projected_excess: Option<f64>,
+) -> String {
+    let excess_str = projected_excess.map(|e| format!("{e:+.1}% excess"));
+    if account_count > 1 {
+        let act_s = weekly_rem
+            .map(|v| format!("{v:.1}% active"))
+            .unwrap_or_else(|| "- active".to_string());
+        let sb_s = match standby_rem {
+            Some(v) => format!("{v:.1}% standby"),
+            None if standby_ready > 0 => format!("{standby_ready} fresh standby"),
+            None => "0% standby".to_string(),
+        };
+        let mut extras = Vec::new();
+        if let Some(agg) = aggregate_rem {
+            extras.push(format!("pool {agg:.1}%"));
+        }
+        if let Some(ex) = excess_str {
+            extras.push(ex);
+        }
+        if extras.is_empty() {
+            format!("{act_s} + {sb_s}")
+        } else {
+            format!("{act_s} + {sb_s} ({})", extras.join(", "))
+        }
+    } else {
+        let w = weekly_rem
+            .map(|v| format!("{v:.1}% weekly left"))
+            .unwrap_or_else(|| "- weekly".to_string());
+        match excess_str {
+            Some(ex) => format!("{w} ({ex})"),
+            None => w,
+        }
+    }
+}
+
 fn render_scheduling_poke_text(
     ws: &Workspace,
     conn: &Connection,
@@ -2691,17 +2845,21 @@ fn render_scheduling_poke_text(
                 plan.rebase_risk
             ));
             if let Some(p) = target_snap {
-                let w = p
-                    .weekly_remaining_pct
-                    .map(|v| format!("{v:.1}%"))
-                    .unwrap_or_else(|| "-".to_string());
+                let quota_s = format_peer_quota_summary(
+                    p.weekly_remaining_pct,
+                    p.standby_remaining_pct,
+                    p.aggregate_remaining_pct,
+                    p.account_count,
+                    p.standby_accounts_ready,
+                    p.projected_leftover_pct,
+                );
                 let hrs = p
                     .hours_to_reset
-                    .map(|h| format!("{h:.1}h"))
-                    .unwrap_or_else(|| "-".to_string());
+                    .map(|h| format!(", {h:.1}h to reset"))
+                    .unwrap_or_default();
                 body.push_str(&format!(
-                    "Routed to **`{}`** ({} weekly left, {} to reset, `subs={}/{}`).\n",
-                    p.peer_id, w, hrs, p.running_subagents, p.max_wip
+                    "Routed to **`{}`** (`{quota_s}`{hrs}, `subs={}/{}`).\n",
+                    p.peer_id, p.running_subagents, p.max_wip
                 ));
             }
             body.push_str("\n### Action\n");
@@ -2713,16 +2871,16 @@ fn render_scheduling_poke_text(
         }
         SchedulingPokeKind::PacingSurplus | SchedulingPokeKind::Burst => {
             if let Some(p) = target_snap {
-                let w = p
-                    .weekly_remaining_pct
-                    .map(|v| format!("{v:.1}%"))
-                    .unwrap_or_else(|| "-".to_string());
-                let hrs = p
-                    .hours_to_reset
-                    .map(|h| format!("{h:.1}h"))
-                    .unwrap_or_else(|| "-".to_string());
+                let quota_s = format_peer_quota_summary(
+                    p.weekly_remaining_pct,
+                    p.standby_remaining_pct,
+                    p.aggregate_remaining_pct,
+                    p.account_count,
+                    p.standby_accounts_ready,
+                    p.projected_leftover_pct,
+                );
                 let rate_str = match (p.actual_pct_per_hr, p.target_pct_per_hr) {
-                    (Some(a), Some(t)) => format!(", burn {a:.2}/{t:.2}%/h"),
+                    (Some(a), Some(t)) => format!("burn {a:.2}/{t:.2}%/h"),
                     _ => String::new(),
                 };
                 let urgent_tag = if p.note.contains("URGENT <12h reset") {
@@ -2730,8 +2888,13 @@ fn render_scheduling_poke_text(
                 } else {
                     ""
                 };
+                let rate_sep = if rate_str.is_empty() {
+                    String::new()
+                } else {
+                    format!(", {rate_str}")
+                };
                 body.push_str(&format!(
-                    "Pacing surplus on **`{}`**{urgent_tag}: `{w}` weekly left (`{hrs}` to reset{rate_str}), `subs={}/{}` | HW: `{}`.\n",
+                    "Pacing surplus on **`{}`**{urgent_tag}: `{quota_s}`{rate_sep}, `subs={}/{}` | HW: `{}`.\n",
                     p.peer_id, p.running_subagents, p.max_wip, plan.hw_summary
                 ));
             } else {
@@ -2739,6 +2902,12 @@ fn render_scheduling_poke_text(
                     "Pacing surplus across `[{}]` | HW: `{}`.\n",
                     plan.surplus_peers.join(", "),
                     plan.hw_summary
+                ));
+            }
+            if plan.rebase_risk == "high" {
+                body.push_str(&format!(
+                    "**High merge queue (`{}` pending, `rebase_risk=high`)**: prioritize reviewing/rebasing/landing pending merges (`peerswarm merge list`) and non-overlapping work (GPU benchmarks/duels/evals, isolated subsystems, tests, RFCs) rather than opening overlapping branches on hot files.\n",
+                    plan.pending_merges
                 ));
             }
             if !plan.donor_peers.is_empty() {
@@ -2799,6 +2968,14 @@ pub struct SoftPacingHint {
     pub role: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub weekly_remaining_pct: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub aggregate_remaining_pct: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub standby_remaining_pct: Option<f64>,
+    pub account_count: usize,
+    pub standby_accounts_ready: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub projected_leftover_pct: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub hours_to_reset: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -3015,6 +3192,11 @@ fn build_soft_pacing_hint_inner(
         peer_id: peer_id.to_string(),
         role: peer_snap.role.clone(),
         weekly_remaining_pct: peer_snap.weekly_remaining_pct,
+        aggregate_remaining_pct: peer_snap.aggregate_remaining_pct,
+        standby_remaining_pct: peer_snap.standby_remaining_pct,
+        account_count: peer_snap.account_count,
+        standby_accounts_ready: peer_snap.standby_accounts_ready,
+        projected_leftover_pct: peer_snap.projected_leftover_pct,
         hours_to_reset: peer_snap.hours_to_reset,
         actual_pct_per_hr: peer_snap.actual_pct_per_hr,
         target_pct_per_hr: peer_snap.target_pct_per_hr,
@@ -3030,11 +3212,15 @@ fn build_soft_pacing_hint_inner(
 
 pub fn format_soft_pacing_hint(hint: &SoftPacingHint) -> String {
     let mut meta = Vec::new();
-    if let Some(w) = hint.weekly_remaining_pct {
-        meta.push(format!("{w:.0}% left"));
-    }
-    if let Some(h) = hint.hours_to_reset {
-        meta.push(format!("{h:.0}h to reset"));
+    if hint.account_count > 1 || hint.weekly_remaining_pct.is_some() {
+        meta.push(format_peer_quota_summary(
+            hint.weekly_remaining_pct,
+            hint.standby_remaining_pct,
+            hint.aggregate_remaining_pct,
+            hint.account_count,
+            hint.standby_accounts_ready,
+            hint.projected_leftover_pct,
+        ));
     }
     if let (Some(a), Some(t)) = (hint.actual_pct_per_hr, hint.target_pct_per_hr) {
         meta.push(format!("burn {a:.2}/{t:.2}%/h"));
@@ -3480,20 +3666,20 @@ pub fn build_burst_poke_plan_at(
         if p.peer_id == target_peer {
             p.max_wip = burst_wip;
             p.role = "burst".to_string();
-            let rem_s = p
-                .weekly_remaining_pct
-                .map(|v| format!("{v:.1}%"))
-                .unwrap_or_else(|| "-".to_string());
-            let hrs_s = p
-                .hours_to_reset
-                .map(|h| format!("{h:.1}h"))
-                .unwrap_or_else(|| "-".to_string());
+            let quota_s = format_peer_quota_summary(
+                p.weekly_remaining_pct,
+                p.standby_remaining_pct,
+                p.aggregate_remaining_pct,
+                p.account_count,
+                p.standby_accounts_ready,
+                p.projected_leftover_pct,
+            );
             let rate_s = match (p.actual_pct_per_hr, p.target_pct_per_hr) {
                 (Some(a), Some(t)) => format!("burn {a:.2}%/h vs {t:.2}%/h target"),
                 _ => "rate calibrating".to_string(),
             };
             target_summary = format!(
-                "weekly={rem_s}, next_reset={hrs_s}, {rate_s}, wip={}/{burst_wip}, throttle_override={}",
+                "{quota_s}, {rate_s}, wip={}/{burst_wip}, throttle_override={}",
                 p.active_wip,
                 if override_on { "ON" } else { "off" }
             );
@@ -3830,10 +4016,10 @@ pub fn evaluate_pacing_poke_at(
     }
     if plan.surplus_peers.is_empty()
         || plan.selector_peer.is_none()
-        || plan.rebase_risk == "high"
         || (plan.candidates.is_empty()
             && plan.blocked_items.is_empty()
-            && plan.stalled_in_progress.is_empty())
+            && plan.stalled_in_progress.is_empty()
+            && plan.pending_merges == 0)
     {
         let _ = delete_meta(conn, "pacing_surplus_since");
         return Ok(None);
@@ -6490,5 +6676,154 @@ plan_usd = 500
             ids
         };
         assert_ne!(codex_order, claude_order, "different peers should fan out across different tie orders");
+    }
+
+    #[test]
+    fn multi_account_scheduler_and_pokes_use_pool_capacity_and_survive_high_rebase_risk() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = r#"
+[project]
+name = "multi-acct-sched"
+master = "agy"
+
+[budget]
+pacing_poke_cooldown_mins = 30
+pacing_poke_idle_mins = 5
+pacing_poke_min_surplus_pct = 5.0
+max_concurrent_wip_per_peer = 6
+max_pending_merges_before_throttle = 5
+
+[peers.agy]
+cli = "agy"
+vendor = "google"
+model = "gemini-4-neon-xhigh"
+[[peers.agy.accounts]]
+id = "tpurtell"
+plan_usd = 200
+[[peers.agy.accounts]]
+id = "birdwhiz"
+plan_usd = 200
+
+[peers.claude]
+cli = "claude"
+vendor = "anthropic"
+model = "opus"
+[[peers.claude.accounts]]
+id = "tpurtell"
+plan_usd = 200
+[[peers.claude.accounts]]
+id = "vimoin"
+plan_usd = 200
+"#;
+        std::fs::write(dir.path().join("peerswarm.toml"), cfg).unwrap();
+        let ws = Workspace::discover(Some(dir.path())).unwrap();
+        crate::state::init_workspace(&ws, true).unwrap();
+        let conn = crate::db::open_db(&ws.db_path).unwrap();
+
+        let now = Utc::now();
+        let now_s = now.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let old_s = (now - chrono::Duration::hours(24)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let r_cl1 = (now + chrono::Duration::hours(36)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let r_cl2 = (now + chrono::Duration::hours(50)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let r_ag1 = (now + chrono::Duration::hours(130)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let r_ag2 = (now + chrono::Duration::hours(56)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+
+        conn.execute(
+            "UPDATE peers SET desired_state='running', schedule_state='active', status='idle', breaker_state='closed'",
+            [],
+        )
+        .unwrap();
+        // Claude: active tpurtell low (10%, negative active pace) + standby vimoin 100% -> strong positive pool!
+        conn.execute(
+            "UPDATE accounts SET weekly_remaining_pct=10.0, weekly_resets_at=?1, last_checked_at=?2 WHERE peer_id='claude' AND account_id='tpurtell'",
+            params![r_cl1, now_s],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE accounts SET weekly_remaining_pct=100.0, weekly_resets_at=?1, last_checked_at=?2 WHERE peer_id='claude' AND account_id='vimoin'",
+            params![r_cl2, now_s],
+        )
+        .unwrap();
+        // Agy: active tpurtell 53.9% + nearly-empty standby birdwhiz 3.8% (below 5% floor -> 0 standby bonus!)
+        conn.execute(
+            "UPDATE accounts SET weekly_remaining_pct=53.9, weekly_resets_at=?1, last_checked_at=?2 WHERE peer_id='agy' AND account_id='tpurtell'",
+            params![r_ag1, now_s],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE accounts SET weekly_remaining_pct=3.8, weekly_resets_at=?1, last_checked_at=?2 WHERE peer_id='agy' AND account_id='birdwhiz'",
+            params![r_ag2, now_s],
+        )
+        .unwrap();
+
+        // Give Claude 17 parked `in_progress` tickets (0 running subagents) vs Agy 10 parked tickets.
+        for i in 1..=17 {
+            conn.execute(
+                "INSERT INTO items (id, title, kind, status, priority, tier, owner_peer, labels, created_at, updated_at)
+                 VALUES (?1, 'Claude parked', 'feature', 'in_progress', 'p2', 'standard', 'claude', '', ?2, ?2)",
+                params![100 + i, old_s],
+            )
+            .unwrap();
+        }
+        for i in 1..=10 {
+            conn.execute(
+                "INSERT INTO items (id, title, kind, status, priority, tier, owner_peer, labels, created_at, updated_at)
+                 VALUES (?1, 'Agy parked', 'feature', 'in_progress', 'p2', 'standard', 'agy', '', ?2, ?2)",
+                params![200 + i, old_s],
+            )
+            .unwrap();
+        }
+        // Plus one open item for pacing poke candidates.
+        conn.execute(
+            "INSERT INTO items (id, title, kind, status, priority, tier, owner_peer, labels, created_at, updated_at)
+             VALUES (301, 'Fresh feature work', 'feature', 'open', 'p1', 'standard', NULL, '', ?1, ?1)",
+            params![old_s],
+        )
+        .unwrap();
+
+        // Check execution_bias: Claude gets positive pool pace bonus & full +8 standby bonus,
+        // while Agy gets 0.0 standby bonus (birdwhiz 3.8% <= 5% floor) and negative pool pace!
+        let rep = usage::compute_budget_report(&ws, &conn).unwrap();
+        let cl_b = rep.peers.iter().find(|p| p.peer_id == "claude").unwrap();
+        let ag_b = rep.peers.iter().find(|p| p.peer_id == "agy").unwrap();
+        assert!(cl_b.execution_bias.pace_bonus > 0.0, "claude pool pace must be positive: {:?}", cl_b.execution_bias);
+        assert_eq!(cl_b.execution_bias.standby_bonus, 8.0);
+        assert_eq!(ag_b.execution_bias.standby_bonus, 0.0, "3.8% standby must get 0 bonus: {:?}", ag_b.execution_bias);
+        assert!(ag_b.execution_bias.pace_bonus < 0.0, "agy pool pace must be negative: {:?}", ag_b.execution_bias);
+
+        // `peerswarm schedule` must recommend Claude over Agy despite 17 vs 10 parked tickets!
+        let adv = recommend_peer_with_excludes(&ws, &conn, "feature", "standard", None, true, &[]).unwrap();
+        assert_eq!(adv.recommended_peer.as_deref(), Some("claude"), "advice={adv:?}");
+
+        // Seed 6 pending merges -> rebase_risk == "high".
+        for i in 1..=6 {
+            conn.execute(
+                "INSERT INTO merges (branch, head_sha, submitted_by, status, summary, created_at, updated_at)
+                 VALUES (?1, 'deadbeef', 'agy', 'pending', 'm', ?2, ?2)",
+                params![format!("work/agy/m-{i}"), old_s],
+            )
+            .unwrap();
+        }
+        set_meta(
+            &conn,
+            "pacing_surplus_since",
+            &(now - chrono::Duration::minutes(15)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        )
+        .unwrap();
+        let poke = evaluate_pacing_poke_at(&ws, &conn, now)
+            .unwrap()
+            .expect("pacing poke must still fire under high rebase_risk");
+        assert_eq!(poke.selector_peer.as_deref(), Some("claude"));
+        assert_eq!(poke.rebase_risk, "high");
+        assert!(
+            poke.body.contains("10.0% active + 100.0% standby"),
+            "poke must disclose full multi-account pool:\n{}",
+            poke.body
+        );
+        assert!(
+            poke.body.contains("High merge queue"),
+            "poke under high rebase_risk must steer toward merge draining / non-overlapping work:\n{}",
+            poke.body
+        );
     }
 }

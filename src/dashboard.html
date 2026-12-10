@@ -4460,11 +4460,100 @@ function hoursLeftText(r) { // short form for the compact row
   const w = runwayOf(r);
   return w ? runwayHtml(w) : '';
 }
-// The account to worry about first: one that runs out before its reset (the biggest shortfall first), then one with no
-// reset to compare (the fewest hours first), then the one that outlasts its reset by least. Zero burn is never listed.
+// Multi-account pool helpers for budget summary tiles and peer headers.
+// Single-account peers delegate directly to per-account values; multi-account peers aggregate
+// across all accounts with current readings (weighted by plan_usd) so a low active account
+// backed by a fresh standby never looks tight, short on runway, or behind pace.
+function peerPoolRemaining(p, a) {
+  const accts = p && Array.isArray(p.accounts) ? p.accounts : [];
+  if (accts.length <= 1) {
+    const v = a && a.weekly_remaining_pct != null ? a.weekly_remaining_pct : null;
+    return { pct: v, multi: false, detail: '' };
+  }
+  const cur = accts.filter(x => x.weekly_remaining_pct != null);
+  if (!cur.length) return { pct: null, multi: true, detail: '' };
+  let wSum = 0, vSum = 0;
+  for (const x of cur) {
+    const w = x.plan_usd > 0 ? x.plan_usd : 1;
+    vSum += x.weekly_remaining_pct * w;
+    wSum += w;
+  }
+  const agg = wSum > 0 ? Math.round((vSum / wSum) * 10) / 10 : null;
+  const parts = cur.map(x => `${Math.round(x.weekly_remaining_pct)}%`).join(' + ');
+  return { pct: agg, multi: cur.length > 1 || accts.length > 1, detail: cur.length > 1 ? parts : '' };
+}
+function peerPoolPace(p, a) {
+  const accts = p && Array.isArray(p.accounts) ? p.accounts : [];
+  if (accts.length <= 1) {
+    return { pace: a && a.pace_delta_pct != null ? a.pace_delta_pct : null, multi: false };
+  }
+  const cur = accts.filter(x => x.pace_delta_pct != null);
+  if (!cur.length) return { pace: null, multi: true };
+  let wSum = 0, pSum = 0;
+  for (const x of cur) {
+    const w = x.plan_usd > 0 ? x.plan_usd : 1;
+    pSum += x.pace_delta_pct * w;
+    wSum += w;
+  }
+  return { pace: wSum > 0 ? Math.round((pSum / wSum) * 10) / 10 : null, multi: cur.length > 1 || accts.length > 1 };
+}
+function peerPoolRate(p, a) {
+  const accts = p && Array.isArray(p.accounts) ? p.accounts : [];
+  if (accts.length <= 1) return accountRate(a || {});
+  const doubt = typeof quotaDoubt === 'function' ? quotaDoubt(p) : null;
+  const pc = !doubt && p.pacing ? p.pacing : null;
+  if (pc && pc.pool_runway_hours != null) {
+    const untilReset = pc.pool_runway_reset_hours != null ? pc.pool_runway_reset_hours : (pc.next_reset_hours != null ? pc.next_reset_hours : null);
+    return {
+      hours: pc.pool_runway_hours,
+      perPct: a && a.empirical_tokens_per_pct || null,
+      pctPerHour: pc.actual_rate_pct_per_hr != null ? pc.actual_rate_pct_per_hr : null,
+      derived: false,
+      untilReset,
+      outlasts: untilReset != null && untilReset > 0 && pc.pool_runway_hours > untilReset,
+      multi: true,
+    };
+  }
+  if (pc && pc.actual_rate_pct_per_hr === 0) {
+    const untilReset = pc.pool_runway_reset_hours != null ? pc.pool_runway_reset_hours : (pc.next_reset_hours != null ? pc.next_reset_hours : null);
+    return { hours: Infinity, perPct: null, pctPerHour: 0, derived: false, untilReset, outlasts: true, multi: true };
+  }
+  // Client-side multi-account fallback when server pool_runway_hours is absent.
+  const cur = accts.filter(x => x.weekly_remaining_pct != null);
+  if (!cur.length) return accountRate(a || {});
+  const actRate = accountRate(a || cur[0]);
+  const basePlan = a && a.plan_usd > 0 ? a.plan_usd : (cur[0].plan_usd > 0 ? cur[0].plan_usd : 200);
+  let totalRem = 0, minReset = Infinity, anyDerived = actRate.derived;
+  for (const x of cur) {
+    const w = x.plan_usd > 0 ? x.plan_usd / basePlan : 1;
+    totalRem += x.weekly_remaining_pct * w;
+    const xr = accountRate(x);
+    if (xr.untilReset != null && xr.untilReset > 0 && xr.untilReset < minReset) minReset = xr.untilReset;
+  }
+  const untilReset = isFinite(minReset) ? minReset : actRate.untilReset;
+  let burnRate = null;
+  if (a && a.weekly_remaining_pct != null && actRate.hours != null && isFinite(actRate.hours) && actRate.hours > 0) {
+    burnRate = a.weekly_remaining_pct / actRate.hours;
+  } else if (actRate.pctPerHour != null) {
+    burnRate = actRate.pctPerHour;
+    anyDerived = true;
+  }
+  const hours = burnRate == null ? null : burnRate > 0 ? totalRem / burnRate : Infinity;
+  return {
+    hours,
+    perPct: actRate.perPct,
+    pctPerHour: burnRate,
+    derived: anyDerived,
+    untilReset,
+    outlasts: hours != null && untilReset != null && untilReset > 0 && hours > untilReset,
+    multi: true,
+  };
+}
+// The peer to worry about first: one whose pool runs out before its bottleneck reset (the biggest shortfall first),
+// then one with no reset to compare (the fewest hours first), then the one that outlasts its reset by least. Zero burn is never listed.
 function shortestRunway(act) {
   const rank = { short: 0, left: 1, over: 2 };
-  return act.map(x => { const r = accountRate(x.a); return Object.assign({ r, w: runwayOf(r) }, x); })
+  return act.map(x => { const r = peerPoolRate(x.p, x.a); return Object.assign({ r, w: runwayOf(r) }, x); })
     .filter(x => x.w && isFinite(x.w.margin))
     .sort((x, y) => rank[x.w.kind] - rank[y.w.kind] || x.w.margin - y.w.margin)[0] || null;
 }
@@ -4973,11 +5062,14 @@ function budgetRow(p, inSheet) {
   const kind = paidKind(p), mine = (p.accounts || []).find(a => a.is_active), paid = kind ? (mine && mine.now && mine.now.paid) || paidNow(kind, mine, Date.now(), readLimitMs()) : null;   // never another account's
   const { n, wk, w, unknown, said: left } = weeklyLeft(p, act);
   const stCls = p.routing_status === 'EXHAUSTED' ? 'crit' : (p.routing_status === 'CONSERVE' || p.routing_status === 'MODERATE') ? 'warn' : p.routing_status === 'FAILOVER_READY' ? 'viol' : 'good';
-  const pace = act.pace_delta_pct;
+  const poolRem = peerPoolRemaining(p, act);
+  const poolPace = peerPoolPace(p, act);
+  const pace = poolPace.pace;
   const state = budgetState(p), routing = String(p.routing_status || '').replace('_', ' ').toLowerCase();
   const bits = [];
+  if (poolRem.multi && poolRem.pct != null && poolRem.detail) bits.push(`pool ${pct(poolRem.pct)} (${poolRem.detail})`);
   if (pace != null) bits.push(`<span style="color:${pace < -5 ? 'var(--warn)' : 'inherit'}">${Math.abs(pace).toFixed(1)} pts ${pace >= 0 ? 'ahead of' : 'behind'} pace</span>`);
-  const hl = hoursLeftText(accountRate(act));
+  const hl = hoursLeftText(peerPoolRate(p, act));
   if (hl) bits.push(hl);
   if (unknown) bits.push(`<span class="acct-old">${wk.state === 'reset' ? 'the week has reset since the last reading' : 'old reading'}</span>`, esc(wasText(wk).replace(/^was /, 'it was ')));
   if (wk.state === 'undated') bits.push(esc(ageText(wk)));
@@ -5020,20 +5112,30 @@ function renderBudget() {
   const hasUsd = peers.some(p => typeof p.usd_24h === 'number');
   const useUsd = (UI.burnUnit || 'usd') !== 'tok' && hasUsd;
   const act = peers.map(p => ({ p, a: (p.accounts || []).find(a => a.is_active) })).filter(x => x.a);
-  const tight = act.filter(x => x.a.weekly_remaining_pct != null).sort((x, y) => x.a.weekly_remaining_pct - y.a.weekly_remaining_pct)[0];
+  const tight = act
+    .map(x => Object.assign({ rem: peerPoolRemaining(x.p, x.a) }, x))
+    .filter(x => x.rem.pct != null)
+    .sort((x, y) => x.rem.pct - y.rem.pct)[0];
   const runway = shortestRunway(act);
-  // Pace: only from accounts that have one now (a current weekly value with its reset ahead). None is "not known", never
-  // "On track"; when only some have one, the line names the rest as not known.
-  const paced = act.filter(x => x.a.pace_delta_pct != null), behind = paced.slice().sort((x, y) => x.a.pace_delta_pct - y.a.pace_delta_pct)[0];
-  const unpaced = act.filter(x => x.a.pace_delta_pct == null).map(x => esc(x.p.peer_id)), rest = unpaced.length ? `; ${unpaced.join(', ')} not known` : '';
+  // Pace: pool-weighted across accounts that have a current weekly reading with a reset ahead.
+  // None is "not known", never "On track"; when only some peers have one, the line names the rest as not known.
+  const pacedAll = act.map(x => Object.assign({ pp: peerPoolPace(x.p, x.a) }, x));
+  const paced = pacedAll.filter(x => x.pp.pace != null), behind = paced.slice().sort((x, y) => x.pp.pace - y.pp.pace)[0];
+  const unpaced = pacedAll.filter(x => x.pp.pace == null).map(x => esc(x.p.peer_id)), rest = unpaced.length ? `; ${unpaced.join(', ')} not known` : '';
   const anyRead = act.some(x => x.a.now && x.a.now.has);
   const tile = (k, v, s, cls = '') => `<div class="tile ${cls}"><span class="k">${k}</span><span class="v">${v}</span><span class="s">${s}</span></div>`;
+  const tightSub = tight
+    ? (tight.rem.detail ? `${esc(tight.p.peer_id)} pool (${tight.rem.detail})` : `${esc(tight.p.peer_id)} weekly left`)
+    : (anyRead ? 'no current reading' : 'no probe yet');
+  const tightCls = !tight ? '' : (tight.rem.pct <= 10 || tight.p.routing_status === 'EXHAUSTED') ? 'crit' : (tight.rem.pct <= 20 || tight.p.routing_status === 'CONSERVE' || tight.p.routing_status === 'MODERATE') ? 'warn' : '';
+  const runwayWho = runway ? `${esc(runway.p.peer_id)}${runway.r.multi ? ' pool' : ''}` : '';
+  const behindWho = behind ? `${esc(behind.p.peer_id)}${behind.pp.multi ? ' pool' : ''}` : '';
   put('budgetTiles',
-    tile('Tightest', tight ? pct(tight.a.weekly_remaining_pct) : '–', tight ? `${esc(tight.p.peer_id)} weekly left` : anyRead ? 'no current reading' : 'no probe yet', tight && tight.a.weekly_remaining_pct <= 10 ? 'crit' : tight && tight.a.weekly_remaining_pct <= 20 ? 'warn' : '') +
-    tile('Shortest runway', runway ? `<span title="${runway.w.long}">${runway.w.num}</span>` : '–', runway ? `${esc(runway.p.peer_id)} ${runway.w.kind === 'short' ? 'runs out before its reset, ' : runway.w.kind === 'over' ? 'lasts past its reset, ' : ''}at ${runway.r.derived ? "this week's average" : 'this burn'}` : '', runway && (runway.w.kind === 'short' || (runway.w.kind === 'left' && runway.r.hours < 24)) ? 'warn' : '') +
+    tile('Tightest', tight ? pct(tight.rem.pct) : '–', tightSub, tightCls) +
+    tile('Shortest runway', runway ? `<span title="${runway.w.long}">${runway.w.num}</span>` : '–', runway ? `${runwayWho} ${runway.w.kind === 'short' ? 'runs out before its reset, ' : runway.w.kind === 'over' ? 'lasts past its reset, ' : ''}at ${runway.r.derived ? "this week's average" : 'this burn'}` : '', runway && (runway.w.kind === 'short' || (runway.w.kind === 'left' && runway.r.hours < 24)) ? 'warn' : '') +
     (!behind ? tile('Pace', 'not known', anyRead ? 'no current reading gives a pace' : 'no reading yet')
-      : behind.a.pace_delta_pct < 0
-      ? tile('Furthest behind', `${Math.abs(behind.a.pace_delta_pct).toFixed(1)} pts`, `${esc(behind.p.peer_id)}, burning faster than an even week${rest}`, behind.a.pace_delta_pct < -10 ? 'warn' : '')
+      : behind.pp.pace < 0
+      ? tile('Furthest behind', `${Math.abs(behind.pp.pace).toFixed(1)} pts`, `${behindWho}, burning faster than an even week${rest}`, behind.pp.pace < -10 ? 'warn' : '')
       : unpaced.length ? tile('Pace', 'On track', `${paced.map(x => esc(x.p.peer_id)).join(', ')}: not faster than an even week${rest}`)
       : tile('Pace', 'On track', 'nobody is burning faster than an even week', 'good')) +
     tile('24 h burn', useUsd ? fmtUsd(totUsd24) : fmtTok(tot24), useUsd

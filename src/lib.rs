@@ -4321,14 +4321,21 @@ fn print_budget_full(rep: &usage::BudgetReport) {
             } else {
                 String::new()
             };
-            let next_h = pc
-                .next_reset_hours
-                .map(|h| format!("{h:.1}h"))
-                .unwrap_or_else(|| "-".to_string());
-            let proj_min = pc
-                .projected_min_remaining_pct
-                .map(|v| format!("{v:.1}%"))
-                .unwrap_or_else(|| "-".to_string());
+            let proj_str = if pc.projected_excess_above_reserve_pct.is_some_and(|e| e < 0.0) {
+                let min_v = pc
+                    .projected_min_remaining_pct
+                    .map(|v| format!("{v:.1}%"))
+                    .unwrap_or_else(|| "-".to_string());
+                format!("proj_min={min_v}")
+            } else if let Some(u) = pc.projected_unused_pct {
+                format!("proj_unused={u:.1}%")
+            } else {
+                let min_v = pc
+                    .projected_min_remaining_pct
+                    .map(|v| format!("{v:.1}%"))
+                    .unwrap_or_else(|| "-".to_string());
+                format!("proj_min={min_v}")
+            };
             let excess = pc
                 .projected_excess_above_reserve_pct
                 .map(|v| format!("{v:+.1}%"))
@@ -4346,8 +4353,12 @@ fn print_budget_full(rep: &usage::BudgetReport) {
                 (Some(a), None) => format!(" (${a:.1}/h)"),
                 _ => String::new(),
             };
+            let runway = pc
+                .pool_runway_hours
+                .map(|h| format!(" | pool_runway={h:.1}h"))
+                .unwrap_or_default();
             println!(
-                "  pacing: mode={} reserve={:.0}%{} | rate={}/{}%/h{} (conf={:.0}%) | next_reset={} | proj_min={} excess={}",
+                "  pacing: mode={} reserve={:.0}%{} | rate={}/{}%/h{} (conf={:.0}%) | {} excess={}{}",
                 pc.throttle_mode,
                 pc.target_reserve_pct,
                 mult,
@@ -4355,9 +4366,9 @@ fn print_budget_full(rep: &usage::BudgetReport) {
                 target_r,
                 usd_r,
                 pc.confidence * 100.0,
-                next_h,
-                proj_min,
+                proj_str,
                 excess,
+                runway,
             );
         }
         for a in &p.accounts {

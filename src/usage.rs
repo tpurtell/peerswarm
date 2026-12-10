@@ -137,8 +137,20 @@ pub struct PoolPacingSummary {
     pub actual_usd_per_hr: Option<f64>,
     pub confidence: f64,
     pub projected_min_remaining_pct: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub projected_unused_pct: Option<f64>,
     pub projected_excess_above_reserve_pct: Option<f64>,
     pub projected_waste_at_next_reset_pct: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub projected_breach_at: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub projected_surplus_reset_at: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pool_runway_hours: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pool_runway_reset_hours: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pool_pace_delta_pct: Option<f64>,
     pub throttle_mode: String,
 }
 
@@ -7442,6 +7454,48 @@ fn compute_budget_report_fresh(ws: &Workspace, conn: &Connection) -> Result<Budg
             ));
         }
 
+        // Plan-weighted weekly pace delta across all accounts that have a valid pace reading.
+        let pool_pace_delta_pct = {
+            let mut w_sum = 0.0;
+            let mut p_sum = 0.0;
+            for av in &acc_views {
+                if let Some(pd) = av.pace_delta_pct {
+                    let w = if av.plan_usd > 0.0 { av.plan_usd } else { 1.0 };
+                    p_sum += pd * w;
+                    w_sum += w;
+                }
+            }
+            if w_sum > 0.0 {
+                Some(((p_sum / w_sum) * 10.0).round() / 10.0)
+            } else {
+                None
+            }
+        };
+        pool_pacing.pool_pace_delta_pct = pool_pace_delta_pct;
+
+        // Multi-account pool-aware execution bias:
+        // - use pool projected excess above reserve (falling back to pool weekly pace delta,
+        //   then active pace delta) so a low active account backed by a fresh standby gets a
+        //   positive surplus bias instead of an active-only pace penalty;
+        // - scale standby bonus by actual usable standby capacity above the reserve floor so a
+        //   nearly-empty standby (e.g. 3.8%) never scores the same +8 as a fresh 100% standby.
+        let base_plan = active_acc
+            .map(|a| a.plan_usd)
+            .filter(|&p| p > 0.0)
+            .unwrap_or(200.0);
+        let standby_usable_pct: f64 = standby_ready
+            .iter()
+            .map(|a| {
+                let w = if a.plan_usd > 0.0 { a.plan_usd / base_plan } else { 1.0 };
+                let rem = effective_remaining(a, now).unwrap_or(100.0); // unchecked standby assumed fresh
+                (rem - hard_floor).max(0.0) * w
+            })
+            .sum();
+        let pool_pace_signal = pool_pacing
+            .projected_excess_above_reserve_pct
+            .or(pool_pace_delta_pct)
+            .or_else(|| acc_views.iter().find(|a| a.is_active).and_then(|a| a.pace_delta_pct));
+
         peer_summaries.push(PeerBudgetSummary {
             peer_id: peer_id.clone(),
             vendor: peer_cfg.vendor.clone(),
@@ -7453,8 +7507,11 @@ fn compute_budget_report_fresh(ws: &Workspace, conn: &Connection) -> Result<Budg
             routing_status,
             routing_weight,
             throttle_override,
-            execution_bias: crate::schedule::budget_execution_bias(routing_weight,
-                acc_views.iter().find(|a| a.is_active).and_then(|a| a.pace_delta_pct), standby_ready.len()),
+            execution_bias: crate::schedule::budget_execution_bias_with_standby_pct(
+                routing_weight,
+                pool_pace_signal,
+                standby_usable_pct,
+            ),
             standby_accounts_ready: standby_ready.len(),
             routing_reason,
             pacing: Some(pool_pacing),
@@ -8542,28 +8599,45 @@ fn blended_tokens_per_hr(tokens_30m: i64, tokens_3h: i64, tokens_24h: i64) -> f6
     )
 }
 
+#[derive(Debug, Clone)]
+struct EdfPoolSimulation {
+    min_margin_pct: f64,
+    next_reset_waste_pct: f64,
+    total_cycle_unused_pct: f64,
+    breach_hours: Option<f64>,
+    depletion_hours: Option<f64>,
+    surplus_reset_hours: Option<f64>,
+    bottleneck_reset_hours: Option<f64>,
+}
+
 /// Simulate draining a multi-account staggered-reset pool at constant burn rate `rate_pct_per_hr`
 /// (in active-account-equivalent %/hr) using Earliest-Deadline-First (burn the soonest-resetting
 /// account first so expiring quota is consumed before reset).
-///
-/// Returns `(min_margin_pct, next_reset_waste_pct)`:
-/// - `min_margin_pct`: lowest pool slack above `reserve_pct` right before any reset in the pool
-///   (positive = pool stays above `reserve_pct` everywhere; negative = runs below `reserve_pct`).
-/// - `next_reset_waste_pct`: usable quota above `reserve_pct` on the soonest-resetting account
-///   that expires unused at `r_1`.
-fn simulate_edf_pool(
+fn simulate_edf_pool_detail(
     entries: &[PoolAccountInput],
     rate_pct_per_hr: f64,
     reserve_pct: f64,
-) -> (f64, f64) {
+) -> EdfPoolSimulation {
+    let total_weight: f64 = entries.iter().map(|e| e.weight.max(0.0)).sum();
+    let norm_weight = if total_weight > 0.0 { total_weight } else { 1.0 };
+
     let mut bal: Vec<f64> = entries
         .iter()
         .map(|e| (e.remaining_pct - reserve_pct).max(0.0) * e.weight)
+        .collect();
+    let mut raw_bal: Vec<f64> = entries
+        .iter()
+        .map(|e| e.remaining_pct.clamp(0.0, 100.0) * e.weight)
+        .collect();
+    let base_floor: Vec<f64> = entries
+        .iter()
+        .map(|e| e.remaining_pct.clamp(0.0, reserve_pct) * e.weight)
         .collect();
     let mut deadlines: Vec<f64> = entries
         .iter()
         .map(|e| e.reset_hours.unwrap_or(168.0).clamp(0.1, 168.0))
         .collect();
+    let mut raw_deadlines = deadlines.clone();
     let mut events: Vec<(usize, f64)> = entries
         .iter()
         .enumerate()
@@ -8571,18 +8645,63 @@ fn simulate_edf_pool(
         .collect();
     events.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
 
+    let rate = rate_pct_per_hr.max(0.0);
     if events.is_empty() {
-        return (bal.iter().sum(), 0.0);
+        let total_usable: f64 = bal.iter().sum();
+        let total_raw: f64 = raw_bal.iter().sum();
+        let depletion_hours = if total_raw <= 0.0 {
+            Some(0.0)
+        } else if rate > 0.0 {
+            Some(total_raw / rate)
+        } else {
+            None
+        };
+        let breach_hours = if total_usable <= 0.0 {
+            Some(0.0)
+        } else if rate > 0.0 {
+            Some(total_usable / rate)
+        } else {
+            None
+        };
+        return EdfPoolSimulation {
+            min_margin_pct: total_usable,
+            next_reset_waste_pct: 0.0,
+            total_cycle_unused_pct: (total_raw / norm_weight).clamp(0.0, 100.0),
+            breach_hours,
+            depletion_hours,
+            surplus_reset_hours: None,
+            bottleneck_reset_hours: None,
+        };
     }
 
+    let initial_raw_sum: f64 = raw_bal.iter().sum();
     let mut t = 0.0;
     let mut min_margin = f64::INFINITY;
     let mut next_reset_waste = 0.0;
+    let mut breach_hours: Option<f64> = if bal.iter().sum::<f64>() <= 0.0 {
+        Some(0.0)
+    } else {
+        None
+    };
+    let mut depletion_hours: Option<f64> = if initial_raw_sum <= 0.0 {
+        Some(0.0)
+    } else {
+        None
+    };
+    let mut bottleneck_reset_hours: Option<f64> = None;
+    let mut last_waste_reset_hours: Option<f64> = None;
+    let mut cycle_unused_sum = 0.0;
+    let mut dated_seen = vec![false; entries.len()];
 
     for (ev_idx, &(acc_idx, r_k)) in events.iter().enumerate() {
         let dt = (r_k - t).max(0.0);
-        let mut rem_need = rate_pct_per_hr.max(0.0) * dt;
-        // Drain accounts in ascending order of their current reset deadline (EDF).
+
+        // 1. Reserve-aware EDF drain (tracks min_margin, breach_hours, expiring waste).
+        let avail_usable: f64 = bal.iter().sum();
+        let mut rem_need = rate * dt;
+        if breach_hours.is_none() && rate > 0.0 && rem_need > avail_usable {
+            breach_hours = Some((t + avail_usable / rate).max(0.0));
+        }
         let mut order: Vec<usize> = (0..bal.len()).collect();
         order.sort_by(|&a, &b| {
             deadlines[a]
@@ -8604,17 +8723,94 @@ fn simulate_edf_pool(
         };
         if slack < min_margin {
             min_margin = slack;
+            bottleneck_reset_hours = Some(r_k);
         }
+        let waste_here = bal[acc_idx].max(0.0);
         if ev_idx == 0 {
-            next_reset_waste = bal[acc_idx].max(0.0);
+            next_reset_waste = waste_here;
         }
-        // Account `acc_idx` resets at `r_k`: leftover expires, fresh `(100 - reserve)` enters.
+        if waste_here > 0.5 {
+            last_waste_reset_hours = Some(r_k);
+        }
+        cycle_unused_sum += base_floor[acc_idx] + waste_here;
+        dated_seen[acc_idx] = true;
+
+        // 2. Raw 0%-depletion EDF drain (tracks exact time all accounts hit 0%).
+        let avail_raw: f64 = raw_bal.iter().sum();
+        let mut raw_need = rate * dt;
+        if depletion_hours.is_none() && rate > 0.0 && raw_need > avail_raw {
+            depletion_hours = Some((t + avail_raw / rate).max(0.0));
+        }
+        let mut raw_order: Vec<usize> = (0..raw_bal.len()).collect();
+        raw_order.sort_by(|&a, &b| {
+            raw_deadlines[a]
+                .partial_cmp(&raw_deadlines[b])
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+        for i in raw_order {
+            if raw_need <= 0.0 {
+                break;
+            }
+            let take = raw_bal[i].min(raw_need);
+            raw_bal[i] -= take;
+            raw_need -= take;
+        }
+
+        // Account `acc_idx` resets at `r_k`: leftover expires, fresh capacity enters.
         bal[acc_idx] = (100.0 - reserve_pct).max(0.0) * entries[acc_idx].weight;
         deadlines[acc_idx] = r_k + 168.0;
+        raw_bal[acc_idx] = 100.0 * entries[acc_idx].weight;
+        raw_deadlines[acc_idx] = r_k + 168.0;
         t = r_k;
     }
 
-    (if min_margin.is_finite() { min_margin } else { 0.0 }, next_reset_waste)
+    for i in 0..entries.len() {
+        if !dated_seen[i] {
+            cycle_unused_sum += base_floor[i] + bal[i].max(0.0);
+        }
+    }
+
+    let final_min_margin = if min_margin.is_finite() { min_margin } else { 0.0 };
+    let final_breach = if final_min_margin < 0.0 {
+        breach_hours
+    } else {
+        None
+    };
+    let pool_depletion_hours = depletion_hours.or_else(|| {
+        if rate > 0.0 {
+            Some(initial_raw_sum / rate)
+        } else {
+            None
+        }
+    });
+    let surplus_reset_hours = last_waste_reset_hours.or_else(|| events.last().map(|&(_, r)| r));
+
+    EdfPoolSimulation {
+        min_margin_pct: final_min_margin,
+        next_reset_waste_pct: next_reset_waste,
+        total_cycle_unused_pct: (cycle_unused_sum / norm_weight).clamp(0.0, 100.0),
+        breach_hours: final_breach,
+        depletion_hours: pool_depletion_hours,
+        surplus_reset_hours,
+        bottleneck_reset_hours,
+    }
+}
+
+/// Returns `(min_margin_pct, next_reset_waste_pct)` from `simulate_edf_pool_detail`.
+fn simulate_edf_pool(
+    entries: &[PoolAccountInput],
+    rate_pct_per_hr: f64,
+    reserve_pct: f64,
+) -> (f64, f64) {
+    let sim = simulate_edf_pool_detail(entries, rate_pct_per_hr, reserve_pct);
+    (sim.min_margin_pct, sim.next_reset_waste_pct)
+}
+
+fn fmt_proj_local_dt(dt: DateTime<Utc>, now: DateTime<Utc>) -> String {
+    if (dt - now).num_seconds() <= 60 {
+        return "now".to_string();
+    }
+    dt.with_timezone(&Local).format("%b %-d %H:%M").to_string()
 }
 
 /// Binary-search the exact maximum constant burn rate `R_safe` (%/hr) that keeps the staggered
@@ -8807,16 +9003,57 @@ fn evaluate_pool_pacing_and_throttle(
         0.0
     };
 
-    let (proj_min_rem, proj_excess, proj_waste) = match (actual_rate, next_reset_hours) {
-        (Some(rate), Some(_)) => {
-            let (margin, waste) = simulate_edf_pool(&entries, rate, target_reserve);
+    let sim_opt = match (actual_rate, next_reset_hours) {
+        (Some(rate), Some(_)) => Some(simulate_edf_pool_detail(&entries, rate, target_reserve)),
+        (Some(rate), None) if rate > 0.0 && !entries.is_empty() => {
+            Some(simulate_edf_pool_detail(&entries, rate, target_reserve))
+        }
+        _ => None,
+    };
+    let (
+        proj_min_rem,
+        proj_unused,
+        proj_excess,
+        proj_waste,
+        proj_breach_dt,
+        proj_surplus_dt,
+        pool_runway_hours,
+        pool_runway_reset_hours,
+    ) = match sim_opt {
+        Some(ref sim) if next_reset_hours.is_some() => {
+            let breach_dt = sim
+                .breach_hours
+                .map(|h| now + ChronoDuration::seconds((h * 3600.0).round() as i64));
+            let surplus_dt = if sim.min_margin_pct >= 0.0 {
+                sim.surplus_reset_hours
+                    .map(|h| now + ChronoDuration::seconds((h * 3600.0).round() as i64))
+            } else {
+                None
+            };
             (
-                Some((target_reserve + margin).clamp(0.0, 100.0)),
-                Some(margin.clamp(-200.0, 200.0)),
-                Some(waste.max(0.0)),
+                Some((target_reserve + sim.min_margin_pct).clamp(0.0, 100.0)),
+                Some(sim.total_cycle_unused_pct.clamp(0.0, 100.0)),
+                Some(sim.min_margin_pct.clamp(-200.0, 200.0)),
+                Some(sim.next_reset_waste_pct.max(0.0)),
+                breach_dt,
+                surplus_dt,
+                sim.depletion_hours,
+                sim.bottleneck_reset_hours.or(next_reset_hours),
             )
         }
-        _ => (None, None, None),
+        Some(ref sim) => (None, None, None, None, None, None, sim.depletion_hours, None),
+        None => (None, None, None, None, None, None, None, next_reset_hours),
+    };
+    let proj_breach_at = proj_breach_dt
+        .map(|dt| dt.to_rfc3339_opts(chrono::SecondsFormat::Secs, true));
+    let proj_surplus_reset_at = proj_surplus_dt
+        .map(|dt| dt.to_rfc3339_opts(chrono::SecondsFormat::Secs, true));
+
+    let pool_avg_rem = if entries.len() > 1 && total_weight > 0.0 {
+        let sum: f64 = entries.iter().map(|e| e.remaining_pct * e.weight).sum();
+        Some(sum / total_weight)
+    } else {
+        None
     };
 
     let r2 = |v: f64| (v * 100.0).round() / 100.0;
@@ -8835,8 +9072,14 @@ fn evaluate_pool_pacing_and_throttle(
         actual_usd_per_hr: actual_usd_hr.map(r2),
         confidence: r2(confidence),
         projected_min_remaining_pct: proj_min_rem.map(r1),
+        projected_unused_pct: proj_unused.map(r1),
         projected_excess_above_reserve_pct: proj_excess.map(r1),
         projected_waste_at_next_reset_pct: proj_waste.map(r1),
+        projected_breach_at: proj_breach_at.clone(),
+        projected_surplus_reset_at: proj_surplus_reset_at.clone(),
+        pool_runway_hours: pool_runway_hours.map(r1),
+        pool_runway_reset_hours: pool_runway_reset_hours.map(r1),
+        pool_pace_delta_pct: None,
         throttle_mode: mode.to_string(),
     };
 
@@ -8907,21 +9150,32 @@ fn evaluate_pool_pacing_and_throttle(
     }
 
     // 3. Predictive confidence-scaled throttle (aligned with target_reserve_pct ~5% at reset)
-    if let (Some(tgt), Some(safe), Some(next_h)) = (r_target, r_safe, next_reset_hours) {
+    let pool_label = match pool_avg_rem {
+        Some(avg) => format!("pool {:.1}%", avg),
+        None => format!("{} {:.1}%", active_id, rem),
+    };
+    if let (Some(tgt), Some(safe), Some(_next_h)) = (r_target, r_safe, next_reset_hours) {
         if let (Some(act), Some(excess)) = (actual_rate, proj_excess) {
+            let proj_clause = if excess >= 0.0 {
+                let unused_val = proj_unused.or(proj_min_rem).unwrap_or(rem);
+                let at_str = proj_surplus_dt
+                    .map(|dt| format!(" @ {}", fmt_proj_local_dt(dt, now)))
+                    .unwrap_or_default();
+                format!("proj {:.1}% >= {:.0}%{}", unused_val, target_reserve, at_str)
+            } else {
+                let min_val = proj_min_rem.unwrap_or(0.0);
+                let at_str = proj_breach_dt
+                    .map(|dt| format!(" @ {}", fmt_proj_local_dt(dt, now)))
+                    .unwrap_or_default();
+                format!("proj {:.1}% < {:.0}%{}", min_val, target_reserve, at_str)
+            };
             if excess >= 0.0 || act <= tgt {
                 return PoolThrottleDecision {
                     routing_status: "FULL".to_string(),
                     routing_weight: 1.0,
                     routing_reason: format!(
-                        "{} at {:.1}% (next reset {:.1}h; proj {:.1}% >= {:.0}% target; burn {:.2}%/h vs {:.2}%/h target)",
-                        active_id,
-                        rem,
-                        next_h,
-                        proj_min_rem.unwrap_or(rem),
-                        target_reserve,
-                        act,
-                        tgt
+                        "{} — {} (burn {:.2} vs {:.2}%/h target)",
+                        pool_label, proj_clause, act, tgt
                     ),
                     pacing: make_pacing("none"),
                 };
@@ -8940,10 +9194,9 @@ fn evaluate_pool_pacing_and_throttle(
                     routing_status: "FULL".to_string(),
                     routing_weight: 1.0,
                     routing_reason: format!(
-                        "{} at {:.1}% (next reset {:.1}h; burn {:.2}%/h vs {:.2}%/h target, conf {:.0}%)",
-                        active_id,
-                        rem,
-                        next_h,
+                        "{} — {} (burn {:.2} vs {:.2}%/h target, conf {:.0}%)",
+                        pool_label,
+                        proj_clause,
                         act,
                         tgt,
                         confidence * 100.0
@@ -8956,10 +9209,8 @@ fn evaluate_pool_pacing_and_throttle(
                 routing_status: status.to_string(),
                 routing_weight: scaled,
                 routing_reason: format!(
-                    "projected {:.1}% < {:.0}% reserve before reset ({:.1}h): burn {:.2}%/h vs {:.2}%/h target (conf {:.0}%, weight {:.2})",
-                    proj_min_rem.unwrap_or(0.0),
-                    target_reserve,
-                    next_h,
+                    "{} (burn {:.2} vs {:.2}%/h target; conf {:.0}%, w={:.2})",
+                    proj_clause,
                     act,
                     tgt,
                     confidence * 100.0,
@@ -8976,8 +9227,8 @@ fn evaluate_pool_pacing_and_throttle(
                 routing_status: "FULL".to_string(),
                 routing_weight: 1.0,
                 routing_reason: format!(
-                    "{} at {:.1}% left; standby account available (pool sustainable {:.2}%/h)",
-                    active_id, rem, safe
+                    "{}; standby account available (pool sustainable {:.2}%/h)",
+                    pool_label, safe
                 ),
                 pacing: make_pacing("none"),
             };
@@ -8988,8 +9239,8 @@ fn evaluate_pool_pacing_and_throttle(
                 routing_status: "FULL".to_string(),
                 routing_weight: 1.0,
                 routing_reason: format!(
-                    "{} healthy at {:.1}% ({:.1}h to reset; sustainable {:.2}%/h >= {:.2}%/h steady)",
-                    active_id, rem, next_h, safe, steady_target
+                    "{} healthy (sustainable {:.2} vs {:.2}%/h steady)",
+                    pool_label, safe, steady_target
                 ),
                 pacing: make_pacing("none"),
             };
@@ -9006,8 +9257,8 @@ fn evaluate_pool_pacing_and_throttle(
                 routing_status: "FULL".to_string(),
                 routing_weight: 1.0,
                 routing_reason: format!(
-                    "{} at {:.1}% ({:.1}h to reset; sustainable {:.2}%/h)",
-                    active_id, rem, next_h, safe
+                    "{} (sustainable {:.2}%/h)",
+                    pool_label, safe
                 ),
                 pacing: make_pacing("none"),
             };
@@ -9017,8 +9268,8 @@ fn evaluate_pool_pacing_and_throttle(
             routing_status: status.to_string(),
             routing_weight: scaled,
             routing_reason: format!(
-                "behind pace for {:.0}% reserve ({:.1}h to reset; sustainable {:.2}%/h vs {:.2}%/h steady, weight {:.2})",
-                target_reserve, next_h, safe, steady_target, scaled
+                "behind pace for {:.0}% reserve (sustainable {:.2} vs {:.2}%/h steady, w={:.2})",
+                target_reserve, safe, steady_target, scaled
             ),
             pacing: make_pacing("predictive"),
         };
@@ -15374,6 +15625,114 @@ premium = "gpt-6.2-astra"
         let mut ws_off = ws.clone();
         ws_off.config.budget.prime_standby_on_reset = false;
         assert!(!standby_account_due(&ws_off, &conn, "agy", "birdwhiz", now));
+    }
+
+    #[test]
+    fn edf_projection_detail_reports_breach_date_on_deficit_and_unused_reset_on_surplus() {
+        let now = Utc.with_ymd_and_hms(2026, 12, 10, 13, 10, 0).unwrap();
+
+        // 1. Deficit case (agy: tpurtell 53.9% @ 130.9h, birdwhiz 3.8% @ 56.7h, burn 1.04%/h)
+        // Usable above 5% reserve = 48.9% -> breaches 5% reserve at 48.9 / 1.04 = ~47.0h from now.
+        // Total raw quota = 57.7% -> hits 0% at 57.7 / 1.04 = ~55.5h (< 56.7h birdwhiz reset).
+        let r_t = (now + ChronoDuration::minutes((130.9 * 60.0) as i64))
+            .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let r_b = (now + ChronoDuration::minutes((56.7 * 60.0) as i64))
+            .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let agy_t = mk_acct("agy", "tpurtell", 200.0, true, Some(53.9), Some(r_t), Some(82.7), None);
+        let agy_b = mk_acct("agy", "birdwhiz", 200.0, false, Some(3.8), Some(r_b), Some(100.0), None);
+        let emp = EmpiricalRate {
+            tokens_per_pct: 80_000_000.0,
+            usd_per_pct: 20.0,
+            net_pct_drop: 12.0,
+            sample_hours: 24.0,
+        };
+        // 1.04%/h * $20/1% = $20.8/h -> 30m=$10.4, 3h=$62.4, 24h=$499.2
+        let dec_def = evaluate_pool_pacing_and_throttle(
+            &[agy_t.clone(), agy_b.clone()],
+            Some(&agy_t),
+            Some(53.9),
+            false,
+            &[&agy_b],
+            false,
+            Some(&emp),
+            41_600_000,
+            249_600_000,
+            1_996_800_000,
+            10.4,
+            62.4,
+            499.2,
+            5.0,
+            5.0,
+            15.0,
+            3.0,
+            1.0,
+            now,
+        );
+        assert_eq!(dec_def.routing_status, "MODERATE", "{dec_def:?}");
+        assert!(dec_def.routing_reason.contains("proj 0.0% < 5% @ "), "reason={}", dec_def.routing_reason);
+        assert!(!dec_def.routing_reason.contains("next reset"), "must drop duplicated next reset: {}", dec_def.routing_reason);
+        let breach_dt = DateTime::parse_from_rfc3339(dec_def.pacing.projected_breach_at.as_deref().unwrap())
+            .unwrap()
+            .with_timezone(&Utc);
+        let breach_h = (breach_dt - now).num_seconds() as f64 / 3600.0;
+        assert!((breach_h - 47.0).abs() < 0.6, "expected breach ~47.0h, got {breach_h:.2}h");
+        assert!(dec_def.pacing.projected_surplus_reset_at.is_none());
+        let runway_h = dec_def.pacing.pool_runway_hours.unwrap();
+        assert!((runway_h - 55.5).abs() < 0.6, "expected pool runway ~55.5h, got {runway_h:.2}h");
+        assert!((dec_def.pacing.pool_runway_reset_hours.unwrap() - 56.7).abs() < 0.2);
+
+        // 2. Surplus case A (claude: tpurtell 10% @ 36.8h, vimoin 100% @ 49.8h, burn 0.16%/h)
+        // tpurtell clears cleanly at 36.8h; vimoin expires with ~97% unused at 49.8h -> surplus date = vimoin reset!
+        let r_c1 = (now + ChronoDuration::minutes((36.8 * 60.0) as i64))
+            .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let r_c2 = (now + ChronoDuration::minutes((49.8 * 60.0) as i64))
+            .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let cl_t = mk_acct("claude", "tpurtell", 200.0, true, Some(10.0), Some(r_c1), None, None);
+        let cl_v = mk_acct("claude", "vimoin", 200.0, false, Some(100.0), Some(r_c2.clone()), None, None);
+        // 0.16%/h * $20/1% = $3.2/h -> 30m=$1.6, 3h=$9.6, 24h=$76.8
+        let dec_sur = evaluate_pool_pacing_and_throttle(
+            &[cl_t.clone(), cl_v.clone()],
+            Some(&cl_t),
+            Some(10.0),
+            false,
+            &[&cl_v],
+            true,
+            Some(&emp),
+            6_400_000,
+            38_400_000,
+            307_200_000,
+            1.6,
+            9.6,
+            76.8,
+            5.0,
+            5.0,
+            15.0,
+            3.0,
+            1.0,
+            now,
+        );
+        assert_eq!(dec_sur.routing_status, "FULL", "{dec_sur:?}");
+        assert!(dec_sur.routing_reason.contains("pool 55.0%"), "reason={}", dec_sur.routing_reason);
+        assert!(dec_sur.routing_reason.contains(">= 5% @ "), "reason={}", dec_sur.routing_reason);
+        assert!(!dec_sur.routing_reason.contains("next reset"), "must drop duplicated next reset: {}", dec_sur.routing_reason);
+        assert!(dec_sur.pacing.projected_breach_at.is_none());
+        let sur_dt = DateTime::parse_from_rfc3339(dec_sur.pacing.projected_surplus_reset_at.as_deref().unwrap())
+            .unwrap()
+            .with_timezone(&Utc);
+        let sur_h = (sur_dt - now).num_seconds() as f64 / 3600.0;
+        assert!((sur_h - 49.8).abs() < 0.2, "surplus reset must point to vimoin (49.8h), got {sur_h:.2}h");
+        let unused = dec_sur.pacing.projected_unused_pct.unwrap();
+        assert!((unused - 51.0).abs() < 1.0, "expected ~51% pool unused across both accounts, got {unused}");
+
+        // 3. Surplus case B (acct1 80% @ 48h wastes ~32%, acct2 40% @ 132h clears to 5% at 0.90%/h)
+        // Binding unused reset must point to acct1's 48h reset (not acct2's 132h reset)!
+        let pool_b = vec![
+            PoolAccountInput { weight: 1.0, remaining_pct: 80.0, reset_hours: Some(48.0) },
+            PoolAccountInput { weight: 1.0, remaining_pct: 40.0, reset_hours: Some(132.0) },
+        ];
+        let sim_b = simulate_edf_pool_detail(&pool_b, 0.90, 5.0);
+        assert!(sim_b.min_margin_pct >= 0.0);
+        assert!((sim_b.surplus_reset_hours.unwrap() - 48.0).abs() < 0.1, "got {:?}", sim_b.surplus_reset_hours);
     }
 }
 
