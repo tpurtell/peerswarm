@@ -1497,6 +1497,26 @@ fn wait_for_file(path: &Path, secs: u64) {
     panic!("timed out waiting for {}", path.display());
 }
 
+/// The unacked alert to `peer` whose subject contains `subject_part`, waiting up to `secs` for it.
+///
+/// A job's terminal status is committed before its failure alerts are written, and usually by
+/// another process (the runner's `job _finish` callback or the remote supervisor). So
+/// `jobs::wait_job` can return `failed` while the owner and master copies are still being sent.
+/// Gates #10136 and #10145 read the inbox in that gap and missed the master copy.
+fn wait_for_alert(conn: &rusqlite::Connection, peer: &str, subject_part: &str, secs: u64) -> peerswarm::models::MailMessage {
+    let deadline = Instant::now() + Duration::from_secs(secs);
+    loop {
+        let inbox = mail::inbox(conn, peer, true, 50).unwrap();
+        if let Some(m) = inbox.iter().find(|m| m.kind == "alert" && m.subject.contains(subject_part)) {
+            return m.clone();
+        }
+        if Instant::now() >= deadline {
+            panic!("no alert to {peer} with '{subject_part}' in its subject after {secs}s; unacked inbox: {inbox:?}");
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+}
+
 /// The supervisors of this test's remote jobs that are still running: `(ticket, pid, command)`.
 ///
 /// `job run --host <h> --locks <l>` returns as soon as its supervisor is launched. The supervisor
@@ -1889,18 +1909,8 @@ fn test_durable_jobs_logs_wait_and_failure_alert() {
     assert_eq!(done_fail.status, "failed");
     assert_eq!(done_fail.exit_code, Some(7));
 
-    let codex_inbox = mail::inbox(&conn, "codex", true, 10).unwrap();
-    assert!(
-        codex_inbox.iter().any(|m| m.kind == "alert" && m.subject.contains("smoke-fail")),
-        "expected failure alert mail to codex, got: {:?}",
-        codex_inbox
-    );
-    let master_inbox = mail::inbox(&conn, "agy", true, 10).unwrap();
-    assert!(
-        master_inbox.iter().any(|m| m.kind == "alert" && m.subject.contains("smoke-fail")),
-        "expected failure alert mail to master agy, got: {:?}",
-        master_inbox
-    );
+    wait_for_alert(&conn, "codex", "smoke-fail", 15);
+    wait_for_alert(&conn, "agy", "smoke-fail", 15);
 }
 
 /// Review #709 (I2): `--max-run` used to be enforced only through a lock's `resource exec`, so a local
@@ -2216,10 +2226,8 @@ fn test_durable_lease_wait_defaults_override_and_timeout_alert() {
     assert!(log.contains("timed out after 0s waiting"));
     assert!(!log.contains("PAYLOAD_RAN"));
     for peer in ["codex", "agy"] {
-        let inbox = mail::inbox(&conn, peer, true, 10).unwrap();
-        assert!(inbox.iter().any(|m| m.kind == "alert" &&
-            m.subject.contains("wait-expired") &&
-            m.body.contains("Exit 75 can indicate lease wait expiry")));
+        let alert = wait_for_alert(&conn, peer, "wait-expired", 15);
+        assert!(alert.body.contains("Exit 75 can indicate lease wait expiry"), "{}", alert.body);
     }
 }
 
@@ -2257,9 +2265,8 @@ fn test_durable_lease_wait_exit75_payload_has_no_queue_expiry_hint() {
         let log = jobs::read_job_logs(&ws, &conn, &rec.id.to_string(), 50).unwrap();
         assert!(log.contains("PAYLOAD_RAN"), "{log}");
         for peer in ["codex", "agy"] {
-            let inbox = mail::inbox(&conn, peer, true, 10).unwrap();
-            let alert = inbox.iter().find(|m| m.kind == "alert" && m.subject.contains(name))
-                .expect("ordinary failure alert must still be delivered");
+            // The ordinary failure alert must still be delivered.
+            let alert = wait_for_alert(&conn, peer, name, 15);
             assert!(!alert.body.contains("lease wait expiry"), "{}", alert.body);
             assert!(!alert.body.contains("longer --wait"), "{}", alert.body);
             assert!(alert.artifact_path.is_none(), "raw job log attachment must not regress #123");
@@ -4155,18 +4162,8 @@ fn test_remote_durable_job_acquires_exclusive_lease_blocks_ssh_and_handles_failu
     assert_eq!(after_fail.held_slots, 0, "lease must be released after remote failure: {:?}", after_fail);
     assert!(after_fail.queued.is_empty());
 
-    let codex_inbox = mail::inbox(&conn, "codex", true, 10).unwrap();
-    assert!(
-        codex_inbox.iter().any(|m| m.kind == "alert" && m.subject.contains("remote-excl-fail")),
-        "expected failure alert mail to codex, got: {:?}",
-        codex_inbox
-    );
-    let master_inbox = mail::inbox(&conn, "agy", true, 10).unwrap();
-    assert!(
-        master_inbox.iter().any(|m| m.kind == "alert" && m.subject.contains("remote-excl-fail")),
-        "expected failure alert mail to master, got: {:?}",
-        master_inbox
-    );
+    wait_for_alert(&conn, "codex", "remote-excl-fail", 20);
+    wait_for_alert(&conn, "agy", "remote-excl-fail", 20);
 }
 
 #[test]
