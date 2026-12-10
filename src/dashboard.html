@@ -496,14 +496,9 @@
   .btn.solid-crit { background: var(--crit-solid); border-color: var(--crit-solid); color: #fff; }
   #hostSheet .sheet-h h2 { font-size: 20px; font-weight: 800; }
   @media (min-width: 900px) { #hostSheet .sheet { width: min(760px, 100%); } }
-  /* Cleanup on every host (#585). Nothing here applies unless the server offers it: the card at the top of Hosts (two
-     tiles wide; the tiles then lay out in the same grid), the sweep icon on a tile, and the block that asks first. */
-  .seg.on.hfl { display: grid; grid-template-columns: repeat(auto-fill, minmax(158px, 1fr)); gap: 8px; }
-  .seg.hfl > .hgrid { display: contents; }
+  /* Cleanup on every host (#585). Nothing here applies unless the server offers it: the card at the bottom of Hosts, under
+     the tiles and the full width (it grows a row per host while it runs), the sweep icon on a tile, and the block that asks first. */
   #hostsFleet:empty { display: none; }
-  .seg.hfl > #hostsFleet { grid-column: span 2; align-self: start; min-width: 0; }
-  @media (max-width: 359px) { .seg.hfl > #hostsFleet { grid-column: 1 / -1; } }   /* one column of tiles: no second one to span */
-  .seg.hfl > #hostsFleet.hfx { align-self: stretch; display: flex; } #hostsFleet.hfx > .card { flex: 1; }
   .hfc .card-h { flex-wrap: wrap; row-gap: 6px; } .hfc .card-t { white-space: nowrap; }   /* a long state goes under the title, never into it */
   .hfc .hpad { padding-top: 0; }
   .hfc .chips { flex-wrap: wrap; overflow: visible; }
@@ -1279,7 +1274,7 @@
         <div class="chips" id="jobFilters"></div>
         <div class="card"><div class="list" id="jobsFeed"></div></div>
       </div>
-      <div class="seg" data-seg="hosts"><div id="hostsFleet"></div><div class="hgrid" id="hostsList"></div></div>
+      <div class="seg" data-seg="hosts"><div class="hgrid" id="hostsList"></div><div id="hostsFleet"></div></div>
     </section>
 
     <!-- BUDGET -->
@@ -4221,7 +4216,7 @@ function renderHw() {
       || `<div class="empty">${f === 'running' ? 'No durable jobs are running.' : 'No jobs match.'}</div>`);
   } else if (seg === 'hosts') {
     put('hostsList', (SNAP.host_telemetry || []).map(hostTile).join('') || '<div class="empty">No host telemetry yet.</div>');
-    fleetDraw(); fleetSync();   // #585: the card above the tiles, on a server that offers it
+    fleetDraw(); fleetSync();   // #585: the card under the tiles, on a server that offers it
   }
 }
 
@@ -4437,7 +4432,7 @@ function hostClean(h) {
 }
 // ---------- Cleanup on every host (#585) ----------
 // A server that can clean other hosts says so: `host.cleanup.remote` (every host's Clean up tab, drawn from the kinds
-// that host lists), `host.cleanup.fleet` (the card at the top of Hosts) and the snapshot's `host_cleanup` (the sweep
+// that host lists), `host.cleanup.fleet` (the card at the bottom of Hosts) and the snapshot's `host_cleanup` (the sweep
 // icon on a tile, and which hosts are in use). Without them none of this is drawn and the page is as it was.
 // Build caches are cleared only on a second press, in place, that says what it costs; nothing else sends `confirm`.
 // A state this page does not know is shown as unknown, never as clean.
@@ -4476,7 +4471,7 @@ function hostSweep(h) { // a tile's icon while a cleanup is queued or running th
   return { queued: c.state === 'queued', text: c.state === 'queued' ? `Cleanup queued on ${h}` : `${what} running on ${h}${ms(c.started_at) > 0 ? `, started ${agoWords(c.started_at)}` : ''}` };
 }
 
-// The card at the top of Hosts: Scraps and Build Caches at 3 hours, on every host that lists them. Its choices are
+// The card at the bottom of Hosts: Scraps and Build Caches at 3 hours, on every host that lists them. Its choices are
 // never remembered: each visit starts with Scraps on and Build Caches off. The newest batch is read when Hosts is
 // opened and every 3 seconds while it runs and the page is being looked at.
 const FLEET = { batch: null, at: 0, loading: false, timer: null, scraps: true, caches: false, ask: 0, busy: false, err: '', rid: null, off: false };
@@ -4562,29 +4557,12 @@ function fleetCard() {
   }
   return `<div class="card hfc" role="group" aria-label="Clean up all hosts">${head(b ? fleetBatchPill(b, rows) : '')}<div class="card-b hpad">${ctl}</div>${b ? fleetBatch(b, rows) : ''}</div>`;
 }
-function fleetFit() { // beside a wide grid's tiles the card takes as many tile rows as it is tall, so no tile is stretched to its height
-  const box = $('hostsFleet'), seg = box && box.parentElement; if (!seg || !box.style || !box.classList || typeof getComputedStyle !== 'function') return;
-  let rows = 1, fill = false; box.style.gridRow = ''; box.classList.remove('hfx');
-  const cols = box.firstElementChild ? getComputedStyle(seg).gridTemplateColumns.split(' ').length : 0;
-  if (cols > 2) {
-    const h = box.offsetHeight; box.style.height = '0px'; box.style.overflow = 'hidden';   // without the card, a row is as tall as its tiles
-    const tiles = Array.from(seg.querySelectorAll('.htile')), th = Math.max(0, ...tiles.map(t => t.offsetHeight));
-    box.style.height = ''; box.style.overflow = '';
-    if (th) rows = Math.max(1, Math.ceil((h + 8) / (th + 8)));
-    const left = tiles.length - rows * (cols - 2);   // tiles that do not fit beside the card
-    if (th && left > 0 && left <= cols - 2) { rows++; fill = true; }   // a last few would sit alone under it: one more row beside it instead, and the card reaches down to them
-  }
-  if (rows > 1) box.style.gridRow = `span ${rows}`;
-  box.classList.toggle('hfx', fill);
-}
 function fleetDraw(focus) { // draws the card; the keyboard stays on the control it was on, or goes to `focus`
   const box = $('hostsFleet'); if (!box) return;
-  if (box.parentElement && box.parentElement.classList) box.parentElement.classList.toggle('hfl', fleetOn());
   const a = typeof document !== 'undefined' ? document.activeElement : null;
   const key = focus || (a && a.dataset && box.contains && box.contains(a) ? a.dataset.fk : '') || '';
   const drawn = put('hostsFleet', fleetCard());
   if (key && (drawn || focus) && box.querySelectorAll) for (const el of box.querySelectorAll('[data-fk]')) if (el.dataset.fk === key && !el.disabled) { el.focus({ preventScroll: true }); break; }
-  fleetFit();
 }
 function fleetPoll() { clearTimeout(FLEET.timer); FLEET.timer = null; if (fleetLive() && fleetShown()) FLEET.timer = setTimeout(fleetLoad, 3000); }
 async function fleetLoad() { // the newest batch, or that there has been none
@@ -12151,7 +12129,6 @@ const ACT = {
 };
 Object.assign(ACT, TERM_ACT, HOST_ACT);
 document.addEventListener('visibilitychange', () => { if (!document.hidden && UI.tab === 'hw' && UI.seg.hw === 'hosts') fleetSync(); });   // #585: the card reads again when the page is looked at again
-window.addEventListener('resize', () => { if (UI.tab === 'hw' && UI.seg.hw === 'hosts') fleetFit(); });
 document.addEventListener('click', (ev) => {
   if (ev.target.closest('a')) return;
   const el = ev.target.closest('[data-act]');

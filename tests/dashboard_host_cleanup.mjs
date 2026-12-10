@@ -1,4 +1,4 @@
-// Cleanup on every host (#585) in src/dashboard.html: the "Clean up all hosts" card at the top of Hardware > Hosts, the
+// Cleanup on every host (#585) in src/dashboard.html: the "Clean up all hosts" card at the bottom of Hardware > Hosts, the
 // sweep icon on a host tile, and each host's Clean up tab drawn from the kinds that host lists.
 // Runs the page's own host code in node:vm with a stub snapshot and a stub server whose replies follow the #585 contract.
 // Covers: a server without the capabilities (nothing changes), the icon and its words, the card's choices and its
@@ -94,8 +94,11 @@ const open = async (c, h) => { c.app.openHost(h, 'clean'); await settle(); retur
   assert.match(r.app.fleetCard(), /Clean up all hosts/);
   for (const w of ['plan', 'apply', 'audit']) r.server.get[`kakapo/gc/${w}`] = { status: 409, body: { error: 'own host only', code: 'host_not_local' } };
   assert.match(await open(r, 'kakapo'), /own host only for now/, 'no host.cleanup.remote: today\'s text');
-  assert.match(page, /put\('hostsList', \(SNAP\.host_telemetry \|\| \[\]\)\.map\(hostTile\)[^\n]*\n\s*fleetDraw\(\); fleetSync\(\);/, 'Hosts draws the card above its tiles');
-  assert.match(page, /<div id="hostsFleet"><\/div><div class="hgrid" id="hostsList"><\/div>/); assert.match(page, /#hostsFleet:empty \{ display: none; \}/);
+  assert.match(page, /put\('hostsList', \(SNAP\.host_telemetry \|\| \[\]\)\.map\(hostTile\)[^\n]*\n\s*fleetDraw\(\); fleetSync\(\);/, 'Hosts draws its tiles, then the card');
+  // TJ #209: the card is under the tiles, outside their grid, so it is the full width at every size and its rows never move a tile.
+  assert.match(page, /<div class="seg" data-seg="hosts"><div class="hgrid" id="hostsList"><\/div><div id="hostsFleet"><\/div><\/div>/, 'the card comes after the tiles, outside their grid');
+  assert.match(page, /#hostsFleet:empty \{ display: none; \}/);
+  assert.doesNotMatch(page, /\.hfl\b|\bhfx\b|fleetFit|#hostsFleet[^{\n]*\{[^}]*grid-(column|row)/, 'nothing fits the card among the tiles any more');
 }
 
 // ---- 2. The tile's sweep icon: only while queued or running, no text, with a tooltip and a label ----
