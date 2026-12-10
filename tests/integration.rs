@@ -36058,7 +36058,7 @@ profile_dir = {p2:?}
 /// other than this one, and refuse bad requests, all without starting a job. (A request that would
 /// start a real job is never sent here; `host_detail`'s own tests cover those with a fake launcher.)
 #[test]
-fn test_host_detail_endpoints_need_sign_in_and_refuse_other_hosts() {
+fn test_host_detail_endpoints_need_sign_in_and_serve_every_configured_host() {
     use peerswarm::{push, server};
     use std::io::{Read, Write};
     use std::net::{TcpListener, TcpStream};
@@ -36121,16 +36121,27 @@ fn test_host_detail_endpoints_need_sign_in_and_refuse_other_hosts() {
     let (_, snap) = http("GET", "/api/snapshot", tok, "");
     assert!(snap["capabilities"].as_array().unwrap().iter().any(|c| c == "host.detail"), "the page finds the feature by its capability");
 
-    // 3. Another configured host, an unknown host and the alias "local" are refused for every action.
+    // 3. Another configured host is served too (#585 Rev 4): it reads, and a kind it does not list is refused
+    //    before any job. (Its Measure starts one SSH scan job; host_gc's unit tests cover that.) An unknown host
+    //    and the alias "local" are refused for every action.
     let (status, v) = http("GET", "/api/host/farbox/storage", tok, "");
-    assert_eq!((status, v["supported"].as_bool()), (200, Some(false)));
-    for what in ["storage/refresh", "gc/plan", "gc/run"] {
+    assert_eq!((status, v["state"].as_str(), v["supported"].as_bool()), (200, Some("never"), Some(true)));
+    let (status, v) = http("GET", "/api/host/farbox/gc/plan", tok, "");
+    assert_eq!((status, v["state"].as_str(), v["in_use"].as_bool()), (200, Some("never"), Some(false)));
+    assert_eq!(v["kinds"], serde_json::json!([]), "no fleet engine configured: the host lists no kind");
+    assert_eq!(http("GET", "/api/host/farbox/gc/apply", tok, "").1["state"], "never");
+    assert_eq!(http("GET", "/api/host/farbox/gc/audit", tok, ""), (200, serde_json::json!({ "host": "farbox", "rows": [] })));
+    for what in ["gc/plan", "gc/run"] {
         let (status, v) = http("POST", &format!("/api/host/farbox/{what}"), tok, apply);
-        assert_eq!((status, v["code"].as_str()), (409, Some("host_not_local")), "POST farbox {what}");
+        assert_eq!((status, v["code"].as_str()), (400, Some("bad_request")), "POST farbox {what}: tmp is this host's own kind only");
+    }
+    for what in ["storage/refresh", "gc/plan", "gc/run"] {
         assert_eq!(http("POST", &format!("/api/host/nowhere/{what}"), tok, apply).0, 404, "POST nowhere {what}");
         assert_eq!(http("POST", &format!("/api/host/local/{what}"), tok, apply).0, 404, "POST local {what}");
     }
-    assert_eq!(http("GET", "/api/host/farbox/gc/audit", tok, "").0, 409);
+    for what in ["storage", "gc/plan", "gc/apply", "gc/audit"] {
+        assert_eq!(http("GET", &format!("/api/host/nowhere/{what}"), tok, "").0, 404, "GET nowhere {what}");
+    }
 
     // 4. Bad requests for this host are refused before any job; other paths and methods stay closed.
     for bad in [r#"{"kinds":[],"request_id":"abcdefgh1234"}"#, r#"{"kinds":["tmp"]}"#, r#"{"kinds":["everything"],"request_id":"abcdefgh1234"}"#, r#"{"kinds":["tmp"],"request_id":"a b; c"}"#, "not json"] {
