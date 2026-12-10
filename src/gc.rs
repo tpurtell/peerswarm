@@ -1092,24 +1092,71 @@ fn candidates(ws: &Workspace, conn: &Connection, ctx: &LiveContext, kind: &str, 
     out
 }
 
-/// Release the lock explicitly: a child forked by another thread may still own a copy
-/// of this file description before exec, even with close-on-exec set (#273).
-struct GcGuard(std::fs::File);
+/// Release the locks explicitly: a child forked by another thread may still own a copy
+/// of these file descriptions before exec, even with close-on-exec set (#273).
+struct GcGuard {
+    cache_gc: std::fs::File,
+    work: std::fs::File,
+}
 
 impl Drop for GcGuard {
     fn drop(&mut self) {
-        let _ = self.0.unlock();
+        let _ = self.work.unlock();
+        let _ = self.cache_gc.unlock();
     }
 }
 
-/// Exclusive `work/gc.lock` for the whole apply/remove; a second GC or removal is refused.
+/// Another cleanup holds one of the two cleanup locks. `key` is `cache_gc_lock_held`
+/// (`caches/cache-gc.lock`) or `gc_lock_held` (`work/gc.lock`); the caller reports `lock_busy`.
+#[derive(Debug)]
+pub struct GcLockBusy {
+    pub key: &'static str,
+    pub path: PathBuf,
+}
+
+impl std::fmt::Display for GcLockBusy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "lock_busy ({}): another cache-gc, gc --apply or worktree remove holds {}", self.key, self.path.display())
+    }
+}
+
+impl std::error::Error for GcLockBusy {}
+
+fn open_lock_file(path: &Path) -> Result<std::fs::File> {
+    Ok(std::fs::OpenOptions::new().create(true).append(true).open(path)?)
+}
+
+/// Both cleanup locks for the whole apply/remove, non-blocking, in the order CuteAFD's
+/// `scripts/dev/cache-gc` takes them (#584): `caches/cache-gc.lock` first, then `work/gc.lock`.
+/// If the second is held the first is released at once, so the two engines exclude each other
+/// without either one waiting while holding a lock.
 fn gc_lock(ws: &Workspace) -> Result<GcGuard> {
-    let f = std::fs::OpenOptions::new().create(true).append(true).open(ws.work_dir.join("gc.lock"))?;
-    match f.try_lock() {
-        Ok(()) => Ok(GcGuard(f)),
-        Err(std::fs::TryLockError::WouldBlock) =>
-            bail!("another gc --apply or worktree remove holds {}", ws.work_dir.join("gc.lock").display()),
-        Err(std::fs::TryLockError::Error(e)) => Err(e.into()),
+    let busy = |key, path: PathBuf| -> anyhow::Error { GcLockBusy { key, path }.into() };
+    std::fs::create_dir_all(&ws.caches_dir)?;
+    let cache_gc_path = ws.caches_dir.join("cache-gc.lock");
+    let cache_gc = open_lock_file(&cache_gc_path)?;
+    match cache_gc.try_lock() {
+        Ok(()) => {}
+        Err(std::fs::TryLockError::WouldBlock) => return Err(busy("cache_gc_lock_held", cache_gc_path)),
+        Err(std::fs::TryLockError::Error(e)) => return Err(e.into()),
+    }
+    let work_path = ws.work_dir.join("gc.lock");
+    let work = match open_lock_file(&work_path) {
+        Ok(f) => f,
+        Err(e) => {
+            let _ = cache_gc.unlock();
+            return Err(e);
+        }
+    };
+    match work.try_lock() {
+        Ok(()) => Ok(GcGuard { cache_gc, work }),
+        Err(e) => {
+            let _ = cache_gc.unlock();
+            match e {
+                std::fs::TryLockError::WouldBlock => Err(busy("gc_lock_held", work_path)),
+                std::fs::TryLockError::Error(e) => Err(e.into()),
+            }
+        }
     }
 }
 
@@ -1810,9 +1857,11 @@ mod tests {
         use std::sync::atomic::{AtomicBool, Ordering};
         let (_t, ws, _conn) = scratch_ws(false);
         let guard = gc_lock(&ws).unwrap();
-        // SAFETY: fcntl reads descriptor flags, without changing the file or its lock.
-        let flags = unsafe { libc::fcntl(guard.0.as_raw_fd(), libc::F_GETFD) };
-        assert!(flags >= 0 && flags & libc::FD_CLOEXEC != 0);
+        for fd in [guard.cache_gc.as_raw_fd(), guard.work.as_raw_fd()] {
+            // SAFETY: fcntl reads descriptor flags, without changing the file or its lock.
+            let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+            assert!(flags >= 0 && flags & libc::FD_CLOEXEC != 0);
+        }
         let (mut parent, child_socket) = UnixStream::pair().unwrap();
         parent.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
         child_socket.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
@@ -1853,6 +1902,40 @@ mod tests {
             misses
         });
         assert_eq!(misses, 0, "dropped GC locks still held during concurrent child spawn");
+    }
+
+    #[test]
+    fn gc_lock_takes_cache_gc_lock_first_then_work_lock() {
+        let _serial = one_at_a_time();
+        let (_t, ws, _conn) = scratch_ws(false);
+        std::fs::create_dir_all(&ws.caches_dir).unwrap();
+        let open = |p: PathBuf| std::fs::OpenOptions::new().create(true).append(true).open(p).unwrap();
+        let cache_gc = ws.caches_dir.join("cache-gc.lock");
+        let work = ws.work_dir.join("gc.lock");
+        let key = |e: anyhow::Error| e.downcast_ref::<GcLockBusy>().map(|b| b.key);
+        let busy = |f: std::fs::File| matches!(f.try_lock(), Err(std::fs::TryLockError::WouldBlock));
+
+        // cache-gc (#584) holds caches/cache-gc.lock: refused at once, work/gc.lock never taken.
+        let engine = open(cache_gc.clone());
+        engine.try_lock().unwrap();
+        assert_eq!(key(gc_lock(&ws).err().unwrap()), Some("cache_gc_lock_held"));
+        assert!(!busy(open(work.clone())), "work/gc.lock must stay free when the first lock is busy");
+        engine.unlock().unwrap();
+
+        // Someone holds only work/gc.lock: refused, and caches/cache-gc.lock is released again.
+        let other = open(work.clone());
+        other.try_lock().unwrap();
+        let err = gc_lock(&ws).err().unwrap();
+        assert!(format!("{err:#}").starts_with("lock_busy (gc_lock_held)"), "{err:#}");
+        assert_eq!(key(err), Some("gc_lock_held"));
+        assert!(!busy(open(cache_gc.clone())), "caches/cache-gc.lock must be released when work/gc.lock is busy");
+        other.unlock().unwrap();
+
+        // gc holds both: cache-gc's own non-blocking attempt on its first lock is refused.
+        let guard = gc_lock(&ws).unwrap();
+        assert!(busy(open(cache_gc.clone())) && busy(open(work.clone())));
+        drop(guard);
+        assert!(!busy(open(cache_gc)) && !busy(open(work)));
     }
 
     #[test]
