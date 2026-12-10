@@ -483,6 +483,8 @@ pub struct Removal {
 pub struct ApplyReport {
     pub removed: Vec<Removal>,
     pub skipped: Vec<Candidate>,
+    /// `{kind, path, status, error}`; `status` is `unknown` when a subprocess timed out (what it
+    /// removed is not known), else `error`.
     pub failed: Vec<serde_json::Value>,
 }
 
@@ -1160,6 +1162,77 @@ fn gc_lock(ws: &Workspace) -> Result<GcGuard> {
     }
 }
 
+/// `kache gc` subprocess limit (#585 R2-N3). A run stopped here may already have evicted entries.
+pub const KACHE_GC_TIMEOUT_SECS: u64 = 600;
+#[cfg(test)]
+static KACHE_GC_TIMEOUT_OVERRIDE_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn kache_gc_timeout() -> Duration {
+    #[cfg(test)]
+    {
+        let ms = KACHE_GC_TIMEOUT_OVERRIDE_MS.load(std::sync::atomic::Ordering::SeqCst);
+        if ms > 0 {
+            return Duration::from_millis(ms);
+        }
+    }
+    Duration::from_secs(KACHE_GC_TIMEOUT_SECS)
+}
+
+/// A subprocess outlived its limit and was killed: what it removed is unknown, so the caller
+/// reports `unknown`, never `partial_error` or a count.
+#[derive(Debug)]
+pub struct SubprocessTimeout {
+    pub what: String,
+    pub after: Duration,
+}
+
+impl std::fmt::Display for SubprocessTimeout {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "unknown: {} did not finish within {} s and was stopped; what it removed is unknown", self.what, self.after.as_secs())
+    }
+}
+
+impl std::error::Error for SubprocessTimeout {}
+
+/// Status of one failed removal: `unknown` after a subprocess timeout, else `error`.
+fn failure_status(e: &anyhow::Error) -> &'static str {
+    if e.downcast_ref::<SubprocessTimeout>().is_some() { "unknown" } else { "error" }
+}
+
+/// Run `cmd` to completion with captured output, or kill its whole process group after `limit`.
+fn output_within(mut cmd: Command, limit: Duration) -> Result<std::process::Output> {
+    use std::io::Read;
+    use std::os::unix::process::CommandExt;
+    use std::process::Stdio;
+    let what = format!("{} {}", Path::new(cmd.get_program()).file_name().unwrap_or_default().to_string_lossy(),
+                       cmd.get_args().next().map(|a| a.to_string_lossy().into_owned()).unwrap_or_default());
+    cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).process_group(0);
+    let mut child = cmd.spawn()?;
+    let drain = |pipe: Option<Box<dyn Read + Send>>| std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut p) = pipe {
+            let _ = p.read_to_end(&mut buf);
+        }
+        buf
+    });
+    let out = drain(child.stdout.take().map(|p| Box::new(p) as Box<dyn Read + Send>));
+    let err = drain(child.stderr.take().map(|p| Box::new(p) as Box<dyn Read + Send>));
+    let deadline = std::time::Instant::now() + limit;
+    let status = loop {
+        if let Some(st) = child.try_wait()? {
+            break st;
+        }
+        if std::time::Instant::now() >= deadline {
+            crate::proc_util::signal_process_group(child.id() as i32, libc::SIGKILL);
+            let _ = child.wait();
+            let _ = (out.join(), err.join());
+            return Err(SubprocessTimeout { what: what.trim().to_string(), after: limit }.into());
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    Ok(std::process::Output { status, stdout: out.join().unwrap_or_default(), stderr: err.join().unwrap_or_default() })
+}
+
 fn check_age(older_hours: u64) -> Result<()> {
     if older_hours < MIN_AGE_HOURS {
         bail!("the age must be at least {MIN_AGE_HOURS} hours (--older-than-hours {MIN_AGE_HOURS} or --older-than-days 1)");
@@ -1265,7 +1338,7 @@ fn apply_only(ws: &Workspace, conn: &Connection, host: &str, kinds: &[&str], old
             let fresh = match LiveContext::load(ws, conn, probes, c.kind == "worktrees") {
                 Ok(f) => f.for_age(older_hours),
                 Err(e) => {
-                    rep.failed.push(serde_json::json!({"kind": c.kind, "path": c.path, "error": format!("{e:#}")}));
+                    rep.failed.push(serde_json::json!({"kind": c.kind, "path": c.path, "status": failure_status(&e), "error": format!("{e:#}")}));
                     continue;
                 }
             };
@@ -1282,7 +1355,7 @@ fn apply_only(ws: &Workspace, conn: &Connection, host: &str, kinds: &[&str], old
                 // kache freed nothing: it is listed as skipped, with kache's own result, not as removed.
                 Ok(r) if r.kind == "kache" && r.bytes == 0 => rep.skipped.push(Candidate { bytes: 0, notes: r.notes, ..c }),
                 Ok(r) => rep.removed.push(r),
-                Err(e) => rep.failed.push(serde_json::json!({"kind": c.kind, "path": c.path, "error": format!("{e:#}")})),
+                Err(e) => rep.failed.push(serde_json::json!({"kind": c.kind, "path": c.path, "status": failure_status(&e), "error": format!("{e:#}")})),
             }
         }
     }
@@ -1542,7 +1615,9 @@ fn remove_candidate(ws: &Workspace, conn: &Connection, host: &str, c: &Candidate
         })(),
         "kache" => (|| {
             let bin = ws.caches_dir.join("tools").join(std::env::consts::ARCH).join("kache");
-            let o = Command::new(&bin).args(["gc", "--max-age", &format!("{older_hours}h"), "--json"]).env("KACHE_CACHE_DIR", &path).output()?;
+            let mut cmd = Command::new(&bin);
+            cmd.args(["gc", "--max-age", &format!("{older_hours}h"), "--json"]).env("KACHE_CACHE_DIR", &path);
+            let o = output_within(cmd, kache_gc_timeout())?;
             if !o.status.success() {
                 bail!("kache gc failed: {}", String::from_utf8_lossy(&o.stderr).trim());
             }
@@ -1936,6 +2011,52 @@ mod tests {
         assert!(busy(open(cache_gc.clone())) && busy(open(work.clone())));
         drop(guard);
         assert!(!busy(open(cache_gc)) && !busy(open(work)));
+    }
+
+    #[test]
+    fn kache_gc_timeout_reports_unknown_not_error() {
+        let _serial = one_at_a_time();
+        struct Restore;
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                KACHE_GC_TIMEOUT_OVERRIDE_MS.store(0, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+        let (_t, ws, conn) = scratch_ws(false);
+        let arch = std::env::consts::ARCH;
+        std::fs::create_dir_all(ws.caches_dir.join("kache").join(arch)).unwrap();
+        let tools = ws.caches_dir.join("tools").join(arch);
+        std::fs::create_dir_all(&tools).unwrap();
+        let set_gc = |gc: &str| {
+            fake(&tools, "kache", &format!(r#"case "$1" in list) echo '{{"entries":[{{"size":7,"last_accessed":"2026-01-01 00:00:00"}}]}}';; stats) echo '{{"disk":{{"disk_private_bytes":7}}}}';; gc) {gc};; esac"#));
+        };
+        let actor = Actor::new(&ws, "operator-ui", None).unwrap();
+        assert_eq!(KACHE_GC_TIMEOUT_SECS, 600);
+
+        // A hung kache gc (its child keeps the pipes open) is killed with its group at the limit.
+        set_gc(r#"sleep 60; echo '{"success":true,"disk_bytes_reclaimed":7}'"#);
+        let _restore = Restore;
+        KACHE_GC_TIMEOUT_OVERRIDE_MS.store(300, std::sync::atomic::Ordering::SeqCst);
+        let started = std::time::Instant::now();
+        let rep = apply(&ws, &conn, "h", &["kache"], 72, &actor, &quiet()).unwrap();
+        assert!(started.elapsed() < Duration::from_secs(20), "kache gc was not stopped: {:?}", started.elapsed());
+        assert!(rep.removed.is_empty() && rep.failed.len() == 1, "{:?} {:?}", rep.removed, rep.failed);
+        assert_eq!(rep.failed[0]["status"], "unknown", "{:?}", rep.failed);
+        assert!(rep.failed[0]["error"].as_str().unwrap().contains("kache gc did not finish within"), "{:?}", rep.failed);
+        let row = &audit(&conn, Some("h"), 1).unwrap()[0];
+        assert!(row["result"].as_str().unwrap().starts_with("failed: unknown: kache gc"), "{row:#}");
+
+        // A kache gc that fails on its own is an ordinary error.
+        set_gc("echo boom >&2; exit 3");
+        let rep = apply(&ws, &conn, "h", &["kache"], 72, &actor, &quiet()).unwrap();
+        assert_eq!(rep.failed.len(), 1);
+        assert_eq!(rep.failed[0]["status"], "error", "{:?}", rep.failed);
+        assert!(rep.failed[0]["error"].as_str().unwrap().contains("kache gc failed: boom"));
+
+        // Within the limit the output is read in full.
+        set_gc(r#"echo '{"success":true,"skipped":false,"entries_dropped":1,"disk_bytes_reclaimed":7}'"#);
+        let rep = apply(&ws, &conn, "h", &["kache"], 72, &actor, &quiet()).unwrap();
+        assert_eq!(rep.removed.iter().map(|r| r.bytes).collect::<Vec<_>>(), vec![7], "{:?}", rep.failed);
     }
 
     #[test]
