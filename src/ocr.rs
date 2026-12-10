@@ -792,7 +792,19 @@ pub fn set_ocr_fallback_enabled(
 }
 
 pub fn record_worker_heartbeat(conn: &Connection) {
-    let _ = db::set_meta(conn, META_OCR_HEARTBEAT, &now_iso());
+    let budget = std::time::Duration::from_secs(2);
+    let deadline = std::time::Instant::now() + budget;
+    let _ = db::retry_sqlite_busy_bounded(
+        3,
+        budget,
+        db::SQLITE_BUSY_RETRY_BASE,
+        db::SQLITE_BUSY_RETRY_MAX,
+        || {
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            let _busy_guard = db::BusyTimeoutRefGuard::clamp(conn, remaining);
+            db::set_meta(conn, META_OCR_HEARTBEAT, &now_iso())
+        },
+    );
 }
 
 pub fn is_worker_alive(conn: &Connection) -> bool {

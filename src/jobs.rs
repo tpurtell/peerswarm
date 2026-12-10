@@ -5931,9 +5931,25 @@ pub fn wait_job(
     } else {
         Some(Instant::now() + Duration::from_secs(timeout_secs))
     };
+    let mut busy_attempt: u32 = 0;
     loop {
         let _ = refresh_single_job(ws, conn, job.id, true, deadline);
-        let cur = get_job(conn, job.id)?;
+        let cur = match get_job(conn, job.id) {
+            Ok(c) => {
+                busy_attempt = 0;
+                c
+            }
+            Err(err) if crate::db::is_sqlite_busy_or_locked(&err) => {
+                crate::db::sleep_poll_loop_sqlite_busy(deadline, &mut busy_attempt, err, || {
+                    format!(
+                        "timed out waiting for job #{} while database remained locked",
+                        job.id
+                    )
+                })?;
+                continue;
+            }
+            Err(err) => return Err(err),
+        };
         if !matches!(cur.status.as_str(), "running" | "staging" | "dispatching") {
             return Ok((cur, false));
         }

@@ -630,20 +630,40 @@ pub fn wait_for_events(
         bail!("unknown peer '{}'", peer_id);
     }
     let (pid, ticks) = current_pid_and_ticks();
-    let now = now_iso();
-    conn.execute(
-        "UPDATE peers SET
-            waiter_pid = ?1,
-            waiter_start_ticks = ?2,
-            status = 'waiting',
-            status_evidence = NULL,
-            status_dismissed_status = NULL,
-            status_dismissed_hash = NULL,
-            status_dismissed_at = NULL,
-            last_heartbeat_at = ?3,
-            last_seen_at = ?3
-         WHERE id = ?4",
-        params![pid, ticks, now, peer_id],
+    let deadline = if timeout_secs > 0 {
+        Some(Instant::now() + Duration::from_secs(timeout_secs))
+    } else {
+        None
+    };
+    let register_max_wait = deadline
+        .map(|dl| dl.saturating_duration_since(Instant::now()).min(Duration::from_secs(10)))
+        .unwrap_or_else(|| Duration::from_secs(10));
+    let register_deadline = Instant::now() + register_max_wait;
+    crate::db::retry_sqlite_busy_bounded(
+        8,
+        register_max_wait,
+        crate::db::SQLITE_BUSY_RETRY_BASE,
+        crate::db::SQLITE_BUSY_RETRY_MAX,
+        || {
+            let remaining = register_deadline.saturating_duration_since(Instant::now());
+            let _busy_guard = crate::db::BusyTimeoutRefGuard::clamp(conn, remaining);
+            let now = now_iso();
+            conn.execute(
+                "UPDATE peers SET
+                    waiter_pid = ?1,
+                    waiter_start_ticks = ?2,
+                    status = 'waiting',
+                    status_evidence = NULL,
+                    status_dismissed_status = NULL,
+                    status_dismissed_hash = NULL,
+                    status_dismissed_at = NULL,
+                    last_heartbeat_at = ?3,
+                    last_seen_at = ?3
+                 WHERE id = ?4",
+                params![pid, ticks, now, peer_id],
+            )?;
+            Ok(())
+        },
     )?;
 
     struct WaiterGuard<'a> {
@@ -653,9 +673,22 @@ pub fn wait_for_events(
     }
     impl Drop for WaiterGuard<'_> {
         fn drop(&mut self) {
-            let _ = self.conn.execute(
-                "UPDATE peers SET waiter_pid = NULL, waiter_start_ticks = NULL WHERE id = ?1 AND waiter_pid = ?2",
-                params![self.peer_id, self.pid],
+            let drop_budget = Duration::from_secs(2);
+            let drop_deadline = Instant::now() + drop_budget;
+            let _ = crate::db::retry_sqlite_busy_bounded(
+                3,
+                drop_budget,
+                crate::db::SQLITE_BUSY_RETRY_BASE,
+                crate::db::SQLITE_BUSY_RETRY_MAX,
+                || {
+                    let remaining = drop_deadline.saturating_duration_since(Instant::now());
+                    let _busy_guard = crate::db::BusyTimeoutRefGuard::clamp(self.conn, remaining);
+                    self.conn.execute(
+                        "UPDATE peers SET waiter_pid = NULL, waiter_start_ticks = NULL WHERE id = ?1 AND waiter_pid = ?2",
+                        params![self.peer_id, self.pid],
+                    )?;
+                    Ok(())
+                },
             );
         }
     }
@@ -665,45 +698,72 @@ pub fn wait_for_events(
         pid,
     };
 
-    let deadline = if timeout_secs > 0 {
-        Some(Instant::now() + Duration::from_secs(timeout_secs))
-    } else {
-        None
-    };
     let sleep_dur = Duration::from_millis(poll_ms.clamp(50, 5000));
     let mut last_hb = Instant::now();
+    let mut busy_attempt: u32 = 0;
 
     loop {
-        let unread = inbox(conn, peer_id, true, 50)?;
-        let unread_operator_chat: i64 = conn
-            .query_row(
-                "SELECT COUNT(*) FROM messages
-                 WHERE to_peer = ?1 AND from_peer = 'operator' AND kind = 'chat'
-                   AND acked_at IS NULL AND read_at IS NULL",
+        let poll_res: Result<(Vec<MailMessage>, i64, i64, i64, i64, i64)> = (|| {
+            let unread = inbox(conn, peer_id, true, 50)?;
+            let unread_operator_chat: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM messages
+                     WHERE to_peer = ?1 AND from_peer = 'operator' AND kind = 'chat'
+                       AND acked_at IS NULL AND read_at IS NULL",
+                    params![peer_id],
+                    |r| r.get(0),
+                )
+                .unwrap_or(0);
+            let pending_merges: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM merges WHERE status = 'pending'",
+                [],
+                |r| r.get(0),
+            )?;
+            let approved_merges: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM merges WHERE status = 'approved'",
+                [],
+                |r| r.get(0),
+            )?;
+            let pending_reviews: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM reviews WHERE reviewer_peer = ?1 AND status = 'pending'",
                 params![peer_id],
                 |r| r.get(0),
-            )
-            .unwrap_or(0);
-        let pending_merges: i64 = conn.query_row(
-            "SELECT COUNT(*) FROM merges WHERE status = 'pending'",
-            [],
-            |r| r.get(0),
-        )?;
-        let approved_merges: i64 = conn.query_row(
-            "SELECT COUNT(*) FROM merges WHERE status = 'approved'",
-            [],
-            |r| r.get(0),
-        )?;
-        let pending_reviews: i64 = conn.query_row(
-            "SELECT COUNT(*) FROM reviews WHERE reviewer_peer = ?1 AND status = 'pending'",
-            params![peer_id],
-            |r| r.get(0),
-        )?;
-        let open_assigned_items: i64 = conn.query_row(
-            "SELECT COUNT(*) FROM items WHERE owner_peer = ?1 AND status IN ('open', 'in_progress')",
-            params![peer_id],
-            |r| r.get(0),
-        )?;
+            )?;
+            let open_assigned_items: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM items WHERE owner_peer = ?1 AND status IN ('open', 'in_progress')",
+                params![peer_id],
+                |r| r.get(0),
+            )?;
+            Ok((
+                unread,
+                unread_operator_chat,
+                pending_merges,
+                approved_merges,
+                pending_reviews,
+                open_assigned_items,
+            ))
+        })();
+
+        let (
+            unread,
+            unread_operator_chat,
+            pending_merges,
+            approved_merges,
+            pending_reviews,
+            open_assigned_items,
+        ) = match poll_res {
+            Ok(v) => {
+                busy_attempt = 0;
+                v
+            }
+            Err(err) if crate::db::is_sqlite_busy_or_locked(&err) => {
+                crate::db::sleep_poll_loop_sqlite_busy(deadline, &mut busy_attempt, err, || {
+                    "wait timed out while database remained locked".to_string()
+                })?;
+                continue;
+            }
+            Err(err) => return Err(err),
+        };
 
         let has_waking_mail = unread
             .iter()
@@ -751,9 +811,22 @@ pub fn wait_for_events(
         }
 
         if last_hb.elapsed() >= Duration::from_secs(30) {
-            let _ = conn.execute(
-                "UPDATE peers SET last_heartbeat_at = ?1, last_seen_at = ?1 WHERE id = ?2",
-                params![now_iso(), peer_id],
+            let hb_budget = Duration::from_secs(2);
+            let hb_deadline = Instant::now() + hb_budget;
+            let _ = crate::db::retry_sqlite_busy_bounded(
+                3,
+                hb_budget,
+                crate::db::SQLITE_BUSY_RETRY_BASE,
+                crate::db::SQLITE_BUSY_RETRY_MAX,
+                || {
+                    let remaining = hb_deadline.saturating_duration_since(Instant::now());
+                    let _busy_guard = crate::db::BusyTimeoutRefGuard::clamp(conn, remaining);
+                    conn.execute(
+                        "UPDATE peers SET last_heartbeat_at = ?1, last_seen_at = ?1 WHERE id = ?2",
+                        params![now_iso(), peer_id],
+                    )?;
+                    Ok(())
+                },
             );
             last_hb = Instant::now();
         }
@@ -847,4 +920,70 @@ fn map_message_with_meta_json(
     let att_json: Option<String> = r.get(17)?;
     let ctx_json: Option<String> = r.get(18)?;
     Ok((msg, att_json, ctx_json))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_wait_for_events_survives_transient_sqlite_busy() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        std::fs::create_dir_all(repo.join("peerswarm.state/work")).unwrap();
+        std::fs::write(
+            repo.join("peerswarm.toml"),
+            r#"
+[project]
+name = "mail-wait-busy-test"
+master = "agy"
+
+[peers.agy]
+cli = "agy"
+vendor = "google"
+model = "gemini-4-neon-xhigh"
+"#,
+        )
+        .unwrap();
+        let ws = Workspace::load_from_root(repo).unwrap();
+        let mut locker = crate::db::open_workspace_db(&ws).unwrap();
+
+        // Hold BEGIN IMMEDIATE longer than the waiter's 25ms busy_timeout while wait_for_events
+        // registers its waiter_pid + initial heartbeat.
+        let write_tx = locker
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .unwrap();
+        let ws_wait = Workspace::load_from_root(ws.repo_root.clone()).unwrap();
+        let db_path = ws.db_path.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let h = thread::spawn(move || {
+            let conn = crate::db::open_db(&db_path).unwrap();
+            conn.busy_timeout(Duration::from_millis(25)).unwrap();
+            let _ = tx.send(wait_for_events(&ws_wait, &conn, "agy", 5, 50, false));
+        });
+
+        let early = rx.recv_timeout(Duration::from_millis(400));
+        assert!(
+            matches!(early, Err(std::sync::mpsc::RecvTimeoutError::Timeout)),
+            "wait_for_events must retry SQLITE_BUSY during registration: {early:?}"
+        );
+
+        // Insert a waking message inside the same write transaction and commit.
+        write_tx
+            .execute(
+                "INSERT INTO messages (thread_id, from_peer, to_peer, kind, priority, subject, body, created_at)
+                 VALUES ('thr-busy', 'operator', 'agy', 'request', 'normal', 'wake', 'hi', ?1)",
+                params![now_iso()],
+            )
+            .unwrap();
+        write_tx.commit().unwrap();
+
+        let payload = rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("wait_for_events should finish after writer commits")
+            .expect("wait_for_events must survive transient SQLITE_BUSY");
+        h.join().unwrap();
+        assert!(payload.woken);
+        assert_eq!(payload.unread_messages.len(), 1);
+    }
 }

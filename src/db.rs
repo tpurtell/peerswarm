@@ -227,6 +227,32 @@ where
     )
 }
 
+/// Sleep with jittered exponential backoff inside a poll loop that hit `SQLITE_BUSY`/`SQLITE_LOCKED`.
+/// Returns `Ok(())` when the caller should retry the next poll iteration, or `Err(err.context(...))`
+/// when `deadline` has already expired.
+pub fn sleep_poll_loop_sqlite_busy(
+    deadline: Option<Instant>,
+    busy_attempt: &mut u32,
+    err: anyhow::Error,
+    timeout_context: impl FnOnce() -> String,
+) -> Result<()> {
+    let backoff = if let Some(dl) = deadline {
+        let remaining = dl.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(err.context(timeout_context()));
+        }
+        sqlite_busy_backoff_delay(*busy_attempt, SQLITE_BUSY_RETRY_BASE, SQLITE_BUSY_RETRY_MAX)
+            .min(remaining)
+    } else {
+        sqlite_busy_backoff_delay(*busy_attempt, SQLITE_BUSY_RETRY_BASE, SQLITE_BUSY_RETRY_MAX)
+    };
+    *busy_attempt = busy_attempt.saturating_add(1);
+    if !backoff.is_zero() {
+        std::thread::sleep(backoff);
+    }
+    Ok(())
+}
+
 // Forward-only schema rule: every schema or column change (including any ensure_column) MUST bump SCHEMA_VERSION.
 // Keep migrations strictly additive while pre-guard v23 binaries may still open the DB: pre-guard v23 runs
 // CREATE/ALTER in autocommit before writing schema_meta.version, so destructive drops require retiring pre-guard binaries first.

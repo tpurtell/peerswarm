@@ -7549,21 +7549,35 @@ pub fn reset_breaker(conn: &Connection, peer_id: &str) -> Result<()> {
     Ok(())
 }
 
+const HEARTBEAT_BUSY_MAX_RETRIES: u32 = 6;
+const HEARTBEAT_BUSY_MAX_WAIT: Duration = Duration::from_secs(10);
+
 pub fn record_heartbeat(conn: &Connection, peer_id: &str, note: Option<&str>) -> Result<()> {
-    let now = now_iso();
-    let changed = conn.execute(
-        "UPDATE peers SET
-            last_heartbeat_at = ?1,
-            last_seen_at = ?1,
-            note = COALESCE(?2, note),
-            breaker_state = CASE WHEN status NOT IN ('quota_exhausted') THEN 'closed' ELSE breaker_state END
-         WHERE id = ?3",
-        params![now, note, peer_id],
-    )?;
-    if changed == 0 {
-        bail!("peer '{}' not found", peer_id);
-    }
-    Ok(())
+    let deadline = std::time::Instant::now() + HEARTBEAT_BUSY_MAX_WAIT;
+    crate::db::retry_sqlite_busy_bounded(
+        HEARTBEAT_BUSY_MAX_RETRIES,
+        HEARTBEAT_BUSY_MAX_WAIT,
+        crate::db::SQLITE_BUSY_RETRY_BASE,
+        crate::db::SQLITE_BUSY_RETRY_MAX,
+        || {
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            let _busy_guard = crate::db::BusyTimeoutRefGuard::clamp(conn, remaining);
+            let now = now_iso();
+            let changed = conn.execute(
+                "UPDATE peers SET
+                    last_heartbeat_at = ?1,
+                    last_seen_at = ?1,
+                    note = COALESCE(?2, note),
+                    breaker_state = CASE WHEN status NOT IN ('quota_exhausted') THEN 'closed' ELSE breaker_state END
+                 WHERE id = ?3",
+                params![now, note, peer_id],
+            )?;
+            if changed == 0 {
+                bail!("peer '{}' not found", peer_id);
+            }
+            Ok(())
+        },
+    )
 }
 
 pub fn set_session_id(ws: &Workspace, conn: &Connection, peer_id: &str, session_id: &str) -> Result<()> {
@@ -9380,5 +9394,66 @@ model = "gpt-6.2-sol"
         assert!(claude_kickoff.contains("/tmp/handoff-claude.md"));
         assert!(!claude_kickoff.contains("ConversationService/UpdateConversation"));
         assert!(!claude_kickoff.contains('\n'));
+    }
+
+    #[test]
+    fn test_record_heartbeat_survives_transient_sqlite_busy() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        std::fs::create_dir_all(repo.join("peerswarm.state/work")).unwrap();
+        std::fs::write(
+            repo.join("peerswarm.toml"),
+            r#"
+[project]
+name = "hb-busy-test"
+master = "agy"
+
+[peers.agy]
+cli = "agy"
+vendor = "google"
+model = "gemini-4-neon-xhigh"
+"#,
+        )
+        .unwrap();
+        let ws = Workspace::load_from_root(repo).unwrap();
+        let mut locker = crate::db::open_workspace_db(&ws).unwrap();
+
+        // Missing peer fails immediately (non-busy error must not retry).
+        let err = record_heartbeat(&locker, "missing-peer", None).unwrap_err();
+        assert!(!crate::db::is_sqlite_busy_or_locked(&err));
+
+        // Hold BEGIN IMMEDIATE longer than the worker connection's 25ms busy_timeout.
+        let write_tx = locker
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .unwrap();
+        let db_path = ws.db_path.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let h = std::thread::spawn(move || {
+            let conn = crate::db::open_db(&db_path).unwrap();
+            conn.busy_timeout(Duration::from_millis(25)).unwrap();
+            let _ = tx.send(record_heartbeat(&conn, "agy", Some("hb-after-busy")));
+        });
+
+        let early = rx.recv_timeout(Duration::from_millis(400));
+        assert!(
+            matches!(early, Err(std::sync::mpsc::RecvTimeoutError::Timeout)),
+            "record_heartbeat must retry transient SQLITE_BUSY instead of failing early: {early:?}"
+        );
+        write_tx.commit().unwrap();
+
+        rx.recv_timeout(Duration::from_secs(5))
+            .expect("record_heartbeat should complete once writer commits")
+            .expect("record_heartbeat must succeed after transient SQLITE_BUSY");
+        h.join().unwrap();
+
+        let (hb, note): (Option<String>, Option<String>) = locker
+            .query_row(
+                "SELECT last_heartbeat_at, note FROM peers WHERE id = 'agy'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert!(hb.is_some());
+        assert_eq!(note.as_deref(), Some("hb-after-busy"));
     }
 }
