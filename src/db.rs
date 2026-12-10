@@ -1316,8 +1316,16 @@ pub fn sync_configured_peers(conn: &Connection, ws: &Workspace) -> Result<()> {
         // Normalize both account pointers in one short write transaction. A
         // concurrent account switch must not be undone by this configuring
         // connection reading an old selection and writing it back later.
-        let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
-        let active_valid: Option<String> = tx
+        // A caller may already own a transaction (e.g. synchronizing changed
+        // configuration atomically). Use that transaction without starting or
+        // committing a nested one.
+        let tx = if conn.is_autocommit() {
+            Some(rusqlite::Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?)
+        } else {
+            None
+        };
+        let db_conn = tx.as_deref().unwrap_or(conn);
+        let active_valid: Option<String> = db_conn
             .query_row(
                 "SELECT account_id FROM accounts WHERE peer_id = ?1 AND is_active = 1 LIMIT 1",
                 params![id],
@@ -1327,17 +1335,98 @@ pub fn sync_configured_peers(conn: &Connection, ws: &Workspace) -> Result<()> {
             .filter(|a| accounts.iter().any(|cfg| &cfg.id == a));
 
         let chosen = active_valid.unwrap_or(default_acc_id);
-        tx.execute(
+        db_conn.execute(
             "UPDATE accounts SET is_active = CASE WHEN account_id = ?2 THEN 1 ELSE 0 END WHERE peer_id = ?1",
             params![id, chosen],
         )?;
-        tx.execute(
+        db_conn.execute(
             "UPDATE peers SET active_account_id = ?1 WHERE id = ?2",
             params![chosen, id],
         )?;
-        tx.commit()?;
+        if let Some(tx) = tx {
+            tx.commit()?;
+        }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod configured_account_transaction_tests {
+    use super::*;
+
+    fn selected(conn: &Connection) -> (String, String) {
+        let from_accounts = conn.query_row(
+            "SELECT account_id FROM accounts WHERE peer_id='claude' AND is_active=1",
+            [], |r| r.get(0),
+        ).unwrap();
+        let from_peer = conn.query_row(
+            "SELECT active_account_id FROM peers WHERE id='claude'",
+            [], |r| r.get(0),
+        ).unwrap();
+        (from_accounts, from_peer)
+    }
+
+    #[test]
+    fn configured_account_sync_respects_caller_immediate_transaction() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("repo");
+        std::fs::create_dir_all(root.join("peerswarm.state/work")).unwrap();
+        std::fs::write(root.join("peerswarm.toml"), r#"
+[project]
+name = "account-tx-test"
+master = "claude"
+
+[peers.claude]
+cli = "claude"
+vendor = "anthropic"
+model = "opus"
+accounts = [{ id = "one", plan_usd = 100.0 }, { id = "two", plan_usd = 200.0 }]
+"#).unwrap();
+        let ws = Workspace::load_from_root(root).unwrap();
+        let conn = open_db(&ws.db_path).unwrap();
+        let observer = Connection::open(&ws.db_path).unwrap();
+        let first = ("one".to_string(), "one".to_string());
+        let second = ("two".to_string(), "two".to_string());
+
+        // Fresh initialization inside a caller-owned transaction must not
+        // create a nested transaction or commit the caller's changes.
+        let tx = rusqlite::Transaction::new_unchecked(&conn, TransactionBehavior::Immediate).unwrap();
+        sync_configured_peers(&tx, &ws).unwrap();
+        assert!(!conn.is_autocommit());
+        assert_eq!(selected(&conn), first);
+        let seen: i64 = observer.query_row("SELECT COUNT(*) FROM peers", [], |r| r.get(0)).unwrap();
+        assert_eq!(seen, 0);
+        tx.rollback().unwrap();
+        let rows: (i64,i64) = conn.query_row(
+            "SELECT (SELECT COUNT(*) FROM peers),(SELECT COUNT(*) FROM accounts)",
+            [], |r| Ok((r.get(0)?,r.get(1)?)),
+        ).unwrap();
+        assert_eq!(rows,(0,0));
+
+        // Ordinary autocommit callers still publish the pair.
+        sync_configured_peers(&conn, &ws).unwrap();
+        assert!(conn.is_autocommit());
+        assert_eq!(selected(&observer), first);
+
+        // Changed configuration/state in another caller-owned transaction:
+        // repair the peer pointer to agree with the selected account, but do
+        // not prematurely commit it. Exercise both rollback and commit.
+        for commit in [false, true] {
+            let tx = rusqlite::Transaction::new_unchecked(&conn, TransactionBehavior::Immediate).unwrap();
+            tx.execute("UPDATE accounts SET is_active=(account_id='two') WHERE peer_id='claude'", []).unwrap();
+            sync_configured_peers(&tx, &ws).unwrap();
+            assert!(!conn.is_autocommit());
+            assert_eq!(selected(&conn), second);
+            assert_eq!(selected(&observer), first);
+            if commit {
+                tx.commit().unwrap();
+                assert_eq!(selected(&observer), second);
+            } else {
+                tx.rollback().unwrap();
+                assert_eq!(selected(&observer), first);
+            }
+        }
+    }
 }
 
 pub fn get_meta(conn: &Connection, key: &str) -> Option<String> {
