@@ -1313,25 +1313,29 @@ pub fn sync_configured_peers(conn: &Connection, ws: &Workspace) -> Result<()> {
             }
         }
 
-        // Ensure exactly one configured account is active for this peer
-        let active_valid: Option<String> = conn
+        // Normalize both account pointers in one short write transaction. A
+        // concurrent account switch must not be undone by this configuring
+        // connection reading an old selection and writing it back later.
+        let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
+        let active_valid: Option<String> = tx
             .query_row(
                 "SELECT account_id FROM accounts WHERE peer_id = ?1 AND is_active = 1 LIMIT 1",
                 params![id],
                 |r| r.get(0),
             )
-            .ok()
+            .optional()?
             .filter(|a| accounts.iter().any(|cfg| &cfg.id == a));
 
         let chosen = active_valid.unwrap_or(default_acc_id);
-        conn.execute(
+        tx.execute(
             "UPDATE accounts SET is_active = CASE WHEN account_id = ?2 THEN 1 ELSE 0 END WHERE peer_id = ?1",
             params![id, chosen],
         )?;
-        conn.execute(
+        tx.execute(
             "UPDATE peers SET active_account_id = ?1 WHERE id = ?2",
             params![chosen, id],
         )?;
+        tx.commit()?;
     }
     Ok(())
 }

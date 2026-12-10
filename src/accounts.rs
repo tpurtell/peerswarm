@@ -7,7 +7,7 @@ use crate::tmux;
 use crate::usage::{self, account_past_reset, effective_remaining};
 use anyhow::{bail, Result};
 use chrono::{DateTime, Local, Utc};
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
 use serde::Serialize;
 use std::path::{Path, PathBuf};
 
@@ -267,45 +267,25 @@ fn switch_account_impl(
         &session_name,
     );
 
-    let now = now_iso();
-    let tx = conn.unchecked_transaction()?;
-    tx.execute(
-        "UPDATE accounts SET is_active = CASE WHEN account_id = ?2 THEN 1 ELSE 0 END,
-                             last_switched_at = CASE WHEN account_id IN (?2, ?3) THEN ?4 ELSE last_switched_at END
-         WHERE peer_id = ?1",
-        params![peer_id, chosen_id, from_account, now],
-    )?;
-    tx.execute(
-        "UPDATE peers SET active_account_id = ?1,
-                          status_evidence = NULL,
-                          status_dismissed_status = NULL,
-                          status_dismissed_hash = NULL,
-                          status_dismissed_at = NULL,
-                          breaker_state = CASE WHEN breaker_reason LIKE '%quota%' OR breaker_reason LIKE '%limit%' THEN 'closed' ELSE breaker_state END,
-                          breaker_reason = CASE WHEN breaker_reason LIKE '%quota%' OR breaker_reason LIKE '%limit%' THEN NULL ELSE breaker_reason END
-         WHERE id = ?2",
-        params![chosen_id, peer_id],
-    )?;
-
     let mode = if automatic {
         tmux::RelaunchMode::AutoImmediate
     } else {
         tmux::RelaunchMode::Manual
     };
-    let relaunched =
-        tmux::relaunch_peer_with_active_account_mode(ws, &tx, peer_id, mode, fresh_session)?;
-    if automatic && !relaunched { return Ok(None); } // rollback the tentative account switch
-    if relaunched {
-        for sub in &handoff_snap.interrupted_subagents {
-            let _ = tx.execute(
-                "UPDATE subagents
-                 SET status = 'interrupted', ended_at = COALESCE(ended_at, ?1)
-                 WHERE id = ?2 AND status = 'running'",
-                params![now, sub.id],
-            );
-        }
-    }
-    tx.commit()?;
+    // Keep the input lock (and tmux's lifecycle fence) but do not hold a
+    // SQLite transaction during respawn, session file I/O or process cleanup.
+    let relaunched = switch_with_relaunch(
+        conn,
+        peer_id,
+        &from_account,
+        &chosen_id,
+        automatic,
+        &handoff_snap.interrupted_subagents,
+        |publish| tmux::relaunch_peer_account_mode(
+            ws, conn, peer_id, mode, fresh_session, Some((&from_account, &chosen_id)), publish,
+        ),
+    )?;
+    if automatic && !relaunched { return Ok(None); }
     drop(input_guard);
     let handoff_path = if relaunched {
         write_switch_handoff(ws, &handoff_snap).ok()
@@ -397,6 +377,93 @@ fn switch_account_impl(
         probed,
         reason: reason.to_string(),
     }))
+}
+
+/// Confirm the account rows and peer pointer agree with the source account,
+/// and that the selected account still exists. Do not overwrite newer state.
+pub(crate) fn require_switch_source(conn: &Connection, peer_id: &str, from: &str, to: &str) -> Result<()> {
+    let (active_count, source_count, target_count): (i64, i64, i64) = conn.query_row(
+        "SELECT COUNT(CASE WHEN is_active=1 THEN 1 END),
+                COUNT(CASE WHEN is_active=1 AND account_id=?2 THEN 1 END),
+                COUNT(CASE WHEN account_id=?3 THEN 1 END)
+         FROM accounts WHERE peer_id=?1",
+        params![peer_id, from, to],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+    )?;
+    let peer_account: Option<String> = conn.query_row(
+        "SELECT active_account_id FROM peers WHERE id=?1", [peer_id], |r| r.get(0),
+    ).optional()?.flatten();
+    if (active_count, source_count, target_count) != (1, 1, 1)
+        || peer_account.as_deref() != Some(from)
+    {
+        bail!("account selection changed for {peer_id}; refusing stale switch {from} -> {to}");
+    }
+    Ok(())
+}
+
+/// The relaunch contract calls publish only after a confirmed respawn or a
+/// benign absence. A failed relaunch publishes nothing; an automatic absence
+/// preserves the old selection. Publish while lifecycle and input locks still
+/// fence the peer, in a short read/check/write transaction.
+fn switch_with_relaunch(
+    conn: &Connection,
+    peer_id: &str,
+    from: &str,
+    to: &str,
+    automatic: bool,
+    interrupted: &[HandoffSubagent],
+    relaunch: impl FnOnce(&dyn Fn(Option<&tmux::AccountRelaunchReceipt>) -> Result<()>) -> Result<bool>,
+) -> Result<bool> {
+    if !conn.is_autocommit() {
+        bail!("account switch requires an autocommit connection");
+    }
+    // Preflight before touching tmux. Repeat the check *inside* the publishing
+    // transaction after the slow external operation.
+    require_switch_source(conn, peer_id, from, to)?;
+    relaunch(&|receipt| {
+        if automatic && receipt.is_none() {
+            return Ok(());
+        }
+        if receipt.is_some_and(|r| r.account_id != to) {
+            bail!("account relaunch receipt did not match the selected account for {peer_id}");
+        }
+        let now = now_iso();
+        let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+        require_switch_source(&tx, peer_id, from, to)?;
+        tx.execute(
+            "UPDATE accounts SET is_active = CASE WHEN account_id = ?2 THEN 1 ELSE 0 END,
+                                 last_switched_at = CASE WHEN account_id IN (?2, ?3) THEN ?4 ELSE last_switched_at END
+             WHERE peer_id = ?1",
+            params![peer_id, to, from, now],
+        )?;
+        tx.execute(
+            "UPDATE peers SET active_account_id = ?1,
+                              status_evidence = NULL,
+                              status_dismissed_status = NULL,
+                              status_dismissed_hash = NULL,
+                              status_dismissed_at = NULL,
+                              breaker_state = CASE WHEN breaker_reason LIKE '%quota%' OR breaker_reason LIKE '%limit%' THEN 'closed' ELSE breaker_state END,
+                              breaker_reason = CASE WHEN breaker_reason LIKE '%quota%' OR breaker_reason LIKE '%limit%' THEN NULL ELSE breaker_reason END
+             WHERE id = ?2",
+            params![to, peer_id],
+        )?;
+        if let Some(receipt) = receipt {
+            tx.execute(
+                "UPDATE peers SET session_id = ?1, pane_pid = ?2, status = 'starting', last_seen_at = ?3
+                 WHERE id = ?4",
+                params![receipt.session_id, receipt.pane_pid, now, peer_id],
+            )?;
+            for sub in interrupted {
+                tx.execute(
+                    "UPDATE subagents SET status = 'interrupted', ended_at = COALESCE(ended_at, ?1)
+                     WHERE id = ?2 AND peer_id = ?3 AND status = 'running'",
+                    params![now, sub.id, peer_id],
+                )?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    })
 }
 
 /// Clear exhaustion/cooldown flags (e.g., after operator redeems a reset or switches manually),
@@ -1240,6 +1307,152 @@ pub(crate) fn write_switch_handoff(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn switch_fixture() -> (tempfile::TempDir, Connection) {
+        let tmp = tempfile::tempdir().unwrap();
+        let conn = crate::db::open_db(&tmp.path().join("switch.db")).unwrap();
+        conn.execute(
+            "INSERT INTO peers(id,vendor,role,active_account_id,session_id,pane_pid,status,breaker_state,breaker_reason)
+             VALUES ('peer','anthropic','coordinator','old','old-session',123,'quota_exhausted','open','quota exhausted')",
+            [],
+        ).unwrap();
+        conn.execute(
+            "INSERT INTO accounts(peer_id,account_id,is_active,last_switched_at)
+             VALUES ('peer','old',1,'old-time'),('peer','new',0,NULL),('peer','other',0,NULL)",
+            [],
+        ).unwrap();
+        conn.execute(
+            "INSERT INTO subagents(id,peer_id,status,started_at,last_seen_at)
+             VALUES ('sub','peer','running','start','seen')",
+            [],
+        ).unwrap();
+        (tmp, conn)
+    }
+
+    fn switch_state(conn: &Connection) -> (String, String, Option<i64>, String, String) {
+        conn.query_row(
+            "SELECT active_account_id,session_id,pane_pid,status,breaker_state FROM peers WHERE id='peer'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+        ).unwrap()
+    }
+
+    fn fake_receipt() -> tmux::AccountRelaunchReceipt {
+        tmux::AccountRelaunchReceipt {
+            account_id: "new".into(),
+            session_id: Some("new-session".into()),
+            pane_pid: Some(456),
+        }
+    }
+
+    #[test]
+    fn switch_relaunch_leaves_sqlite_writable_then_publishes_account_and_session_together() {
+        let (tmp, conn) = switch_fixture();
+        let other = Connection::open(tmp.path().join("switch.db")).unwrap();
+        other.busy_timeout(std::time::Duration::ZERO).unwrap();
+        let interrupted = vec![HandoffSubagent {
+            id: "sub".into(), name: "sub".into(), role: String::new(),
+            model: String::new(), brief: String::new(), worktree_path: None,
+            started_at: "start".into(), source_path: None,
+        }];
+        assert!(switch_with_relaunch(&conn, "peer", "old", "new", true, &interrupted, |publish| {
+            // This closure stands in for the slow lifecycle operation. A zero-timeout
+            // independent writer must succeed before invoking the publication callback.
+            assert!(conn.is_autocommit());
+            assert_eq!(active_account_id(&other, "peer")?, "old");
+            assert_eq!(switch_state(&other).0, "old");
+            let tx = Transaction::new_unchecked(&other, TransactionBehavior::Immediate)?;
+            tx.execute("UPDATE accounts SET weekly_remaining_pct=42 WHERE peer_id='peer' AND account_id='other'", [])?;
+            tx.commit()?;
+            publish(Some(&fake_receipt()))?;
+            assert!(conn.is_autocommit());
+            assert_eq!(active_account_id(&other, "peer")?, "new");
+            assert_eq!(switch_state(&other), ("new".into(), "new-session".into(), Some(456), "starting".into(), "closed".into()));
+            Ok(true)
+        }).unwrap());
+        let quota: f64 = other.query_row(
+            "SELECT weekly_remaining_pct FROM accounts WHERE peer_id='peer' AND account_id='other'", [], |r| r.get(0)
+        ).unwrap();
+        assert_eq!(quota, 42.0);
+        let state: String = other.query_row("SELECT status FROM subagents WHERE id='sub'", [], |r| r.get(0)).unwrap();
+        assert_eq!(state, "interrupted");
+    }
+
+    #[test]
+    fn switch_relaunch_decline_and_error_leave_old_selection_and_session() {
+        let (_tmp, conn) = switch_fixture();
+        let before = switch_state(&conn);
+        assert!(!switch_with_relaunch(&conn, "peer", "old", "new", true, &[], |publish| {
+            publish(None)?;
+            Ok(false)
+        }).unwrap());
+        assert!(switch_with_relaunch(&conn, "peer", "old", "new", false, &[], |_publish| {
+            bail!("injected relaunch error")
+        }).is_err());
+        assert_eq!(switch_state(&conn), before);
+        assert_eq!(active_account_id(&conn, "peer").unwrap(), "old");
+        let stamp: Option<String> = conn.query_row(
+            "SELECT last_switched_at FROM accounts WHERE peer_id='peer' AND account_id='old'", [], |r| r.get(0),
+        ).unwrap();
+        assert_eq!(stamp.as_deref(), Some("old-time"));
+    }
+
+    #[test]
+    fn switch_manual_absent_pane_preserves_offline_selection_semantics() {
+        let (_tmp, conn) = switch_fixture();
+        assert!(!switch_with_relaunch(&conn, "peer", "old", "new", false, &[], |publish| {
+            publish(None)?;
+            Ok(false)
+        }).unwrap());
+        assert_eq!(active_account_id(&conn, "peer").unwrap(), "new");
+        assert_eq!(switch_state(&conn), ("new".into(), "old-session".into(), Some(123), "quota_exhausted".into(), "closed".into()));
+    }
+
+    #[test]
+    fn switch_relaunch_publication_refuses_stale_selection_and_never_clobbers_newer_state() {
+        let (tmp, conn) = switch_fixture();
+        let other = Connection::open(tmp.path().join("switch.db")).unwrap();
+        other.busy_timeout(std::time::Duration::ZERO).unwrap();
+        let err = switch_with_relaunch(&conn, "peer", "old", "new", false, &[], |publish| {
+            let tx = Transaction::new_unchecked(&other, TransactionBehavior::Immediate)?;
+            tx.execute("UPDATE accounts SET is_active=(account_id='other') WHERE peer_id='peer'", [])?;
+            tx.execute("UPDATE peers SET active_account_id='other', session_id='other-session' WHERE id='peer'", [])?;
+            tx.commit()?;
+            publish(Some(&fake_receipt()))?;
+            Ok(true)
+        }).unwrap_err();
+        assert!(err.to_string().contains("account selection changed"));
+        assert_eq!(active_account_id(&conn, "peer").unwrap(), "other");
+        assert_eq!(switch_state(&conn).1, "other-session");
+        assert!(conn.is_autocommit());
+        // A bad source or missing target refuses *before* invoking any lifecycle work.
+        assert!(switch_with_relaunch(&conn, "peer", "old", "new", false, &[], |_| {
+            panic!("must not relaunch a stale switch")
+        }).is_err());
+        assert!(switch_with_relaunch(&conn, "peer", "other", "missing", false, &[], |_| {
+            panic!("must not relaunch a missing target")
+        }).is_err());
+    }
+
+    #[test]
+    fn switch_relaunch_post_publication_error_does_not_roll_back_actual_account() {
+        let (_tmp, conn) = switch_fixture();
+        assert!(switch_with_relaunch(&conn, "peer", "old", "new", false, &[], |publish| {
+            publish(Some(&fake_receipt()))?;
+            bail!("injected session marker I/O error after respawn")
+        }).is_err());
+        assert_eq!(active_account_id(&conn, "peer").unwrap(), "new");
+        assert_eq!(switch_state(&conn).1, "new-session");
+    }
+
+    #[test]
+    fn switch_relaunch_refuses_an_ambient_transaction() {
+        let (_tmp, conn) = switch_fixture();
+        let _tx = Transaction::new_unchecked(&conn, TransactionBehavior::Immediate).unwrap();
+        assert!(switch_with_relaunch(&conn, "peer", "old", "new", false, &[], |_| {
+            panic!("must not relaunch with an open transaction")
+        }).is_err());
+    }
 
     #[test]
     fn legacy_quota_repair_zero_mark_run_is_still_one_time() {
