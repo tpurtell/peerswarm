@@ -35,7 +35,7 @@ function snapshot(caps, host_cleanup) {
 function makeApp({ caps = NEW, host_cleanup = cleanup() } = {}) {
   const html = {}, els = {}, sent = [], timers = [];
   const server = { get: {}, post: () => ({ status: 200, body: { job_id: 900 } }) };
-  const reply = (status, body) => ({ ok: status >= 200 && status < 300, status, json: async () => body });
+  const reply = (status, body) => ({ ok: status >= 200 && status < 300, status, json: async () => { if (body === null) throw new Error('not JSON'); return body; } });
   const answer = (url) => { const v = server.get[url.replace(/^\/api\/host\//, '').replace(/^\/api\//, '')]; return v ? reply(v.status || 200, v.body || v) : reply(404, { error: 'No such page.', code: 'not_found' }); };
   const ctx = {
     html, sent, server, timers, now: 0,
@@ -227,6 +227,48 @@ const open = async (c, h) => { c.app.openHost(h, 'clean'); await settle(); retur
   assert.match(g.html.hostsFleet, /Fleet cleanup is not configured on this server\./);
 }
 
+// ---- 5b. A press with no confirmed answer keeps its request id, whatever happens before the next press ----
+{
+  // The card: no answer, another page and back, press again: the same id. Another choice: still the same id; the
+  // server's refusal of it (the first copy did arrive) frees it. A gateway's error page is no answer either.
+  const c = makeApp(); c.server.get['hosts/cleanup'] = { state: 'never' }; c.app.fleetDraw(); c.app.fleetSync(); await settle();
+  const press = async () => { c.app.ACT['fleet-run'](); later(c, c.app.HOST_ASK_MS); await c.app.ACT['fleet-go'](); await settle(); };
+  c.server.post = () => 'offline'; await press();
+  const rid = posts(c)[0].body.request_id; assert.equal(c.app.FLEET.rid, rid);
+  c.app.fleetVisit(); c.app.fleetDraw(); c.app.fleetSync(); await settle();
+  assert.equal(c.app.FLEET.rid, rid, 'a visit to another page and back does not forget it');
+  c.server.post = () => ({ status: 502, body: null }); await press();
+  assert.equal(posts(c)[1].body.request_id, rid, 'pressed again after the visit: the same id'); assert.equal(c.app.FLEET.rid, rid, 'a reply that is not the server\'s own is no answer');
+  c.app.ACT['fleet-scope']({ scope: 'build_caches' });
+  c.server.post = () => ({ status: 409, body: { error: 'That request was already sent with other choices.', code: 'request_id_conflict' } }); await press();
+  assert.deepEqual([posts(c)[2].body.request_id, Array.from(posts(c)[2].body.scopes)], [rid, BOTH], 'another choice does not free it either');
+  assert.equal(c.app.FLEET.rid, null, 'the server\'s own refusal does'); assert.match(c.html.hostsFleet, /already sent with other choices/);
+  c.server.post = (url, body) => ({ status: 200, body: { batch_id: BATCH, scopes: body.scopes, older_than_hours: 3, hosts: [] } }); c.app.ACT['fleet-scope']({ scope: 'build_caches' }); await press();
+  assert.notEqual(posts(c)[3].body.request_id, rid); assert.equal(c.app.FLEET.rid, null, 'and a batch id ends it');
+  // In flight when the person leaves and comes back: the id is still the one that was sent.
+  const f = makeApp(); f.server.get['hosts/cleanup'] = { state: 'never' }; f.app.fleetDraw(); f.app.fleetSync(); await settle();
+  let answer; f.fetch = (url, opts) => { f.sent.push({ method: 'POST', url, body: JSON.parse(opts.body) }); return new Promise((_, no) => { answer = no; }); };
+  f.app.ACT['fleet-run'](); later(f, f.app.HOST_ASK_MS); const going = f.app.ACT['fleet-go'](); await settle();
+  const sentId = posts(f)[0].body.request_id; f.app.fleetVisit(); assert.equal(f.app.FLEET.rid, sentId, 'kept while in flight');
+  answer(new Error('lost')); await going; await settle(); assert.equal(f.app.FLEET.rid, sentId, 'and when its answer never comes');
+  assert.doesNotMatch(page.slice(page.indexOf('function fleetVisit()'), page.indexOf('function fleetPrev(')), /FLEET\.rid = null/, 'a visit never clears the id');
+  // A host's tab, the same rule: no answer, the sheet closed and opened, another kind and age chosen: the same id.
+  const h = makeApp(); tab(h, 'kakapo', REMOTE()); await open(h, 'kakapo');
+  h.server.post = () => 'offline'; await h.app.ACT['host-go'](); await settle();
+  const hid = posts(h)[0].body.request_id; assert.match(h.html.hostBody, /The server did not answer\. If the job did start, it will show here\./); assert.equal(h.app.hostState('kakapo').rid, hid);
+  h.app.openHost('raptor'); await settle(); await open(h, 'kakapo'); h.app.setHostTab('storage'); h.app.setHostTab('clean'); await settle();
+  await h.app.ACT['host-go'](); await settle();
+  assert.equal(posts(h)[1].body.request_id, hid, 'pressed again after leaving and coming back: the same id');
+  h.app.ACT['host-hours']({ hours: '3' }); h.app.ACT['host-pick']({ kind: 'build_caches' }); assert.equal(h.app.hostState('kakapo').rid, hid, 'other choices keep it');
+  h.server.post = () => ({ status: 502, body: null }); await h.app.ACT['host-go'](); later(h, h.app.HOST_ASK_MS); await h.app.ACT['host-yes'](); await settle();
+  assert.deepEqual([posts(h)[2].body.request_id, posts(h)[2].body.older_than_hours, posts(h)[2].body.confirm], [hid, 3, 'build_caches']); assert.equal(h.app.hostState('kakapo').rid, hid);
+  h.server.post = () => ({ status: 409, body: { error: 'That request was already sent with other choices.', code: 'request_id_conflict' } });
+  await h.app.ACT['host-go'](); later(h, h.app.HOST_ASK_MS); await h.app.ACT['host-yes'](); await settle();
+  assert.equal(posts(h)[3].body.request_id, hid); assert.equal(h.app.hostState('kakapo').rid, null, 'the server\'s own refusal frees it');
+  h.server.post = () => ({ status: 200, body: { job_id: 7, already_received: true } }); h.app.ACT['host-pick']({ kind: 'build_caches' }); await h.app.ACT['host-go'](); await settle();
+  assert.notEqual(posts(h)[4].body.request_id, hid); assert.equal(h.app.hostState('kakapo').rid, null);
+}
+
 // ---- 6. Every row state of a batch, and when the card reads ----
 {
   const c = makeApp({ host_cleanup: cleanup({ cassowary: { ...idle(), in_use: true, in_use_reason: 'exclusive_held', in_use_holder: 'claude job #10290' } }) });
@@ -256,6 +298,7 @@ const open = async (c, h) => { c.app.openHost(h, 'clean'); await settle(); retur
   c.app.FLEET.batch = { batch_id: 'b2', state: 'odd', scopes: ['scraps'], hosts: [row('a', 'ok')] }; assert.match(c.app.fleetCard(), /<pill crit>unknown<\/pill>/);
   c.app.FLEET.batch = { batch_id: 'b3', state: 'finished', scopes: ['build_caches'], hosts: [row('a', 'ok', { freed_bytes: 41 * GIB, kept_total: 3 })] };
   assert.match(c.app.fleetCard(), /41 GiB freed · 3 kept, in use or used recently/); assert.doesNotMatch(c.app.fleetCard(), /cleaned one after another/);
+  for (const sc of ['build_caches', ['build_caches', 'scraps'], null, [['build_caches']]]) { c.app.FLEET.batch = { ...c.app.FLEET.batch, scopes: sc }; assert.match(c.app.fleetCard(), /<span class="t3 clamp1">0 removed · 41 GiB</, `only a list of exactly that one scope reads as a Build Caches batch: ${JSON.stringify(sc)}`); }
   // Polling: only while it runs AND Hosts is the page being looked at.
   const p = makeApp(); p.server.get['hosts/cleanup'] = { batch_id: BATCH, state: 'running', scopes: ['scraps'], hosts: [row('raptor', 'running')] };
   p.UI.seg.hw = 'gpus'; p.app.fleetLoad(); await settle();

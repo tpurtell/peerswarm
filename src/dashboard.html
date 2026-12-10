@@ -4238,7 +4238,7 @@ const HOST_HOURS = [3, 12, 24];   // untouched for at least: the server refuses 
 function hostAge(h) { h = Number(h) || 0; return h % 24 === 0 ? `${h / 24} day${h === 24 ? '' : 's'}` : `${h} hours`; }
 let HOST_OPEN = null, HOST_TAB = 'now', HOST_TIMER = null;
 const HOSTD = {};   // what the server said about each host, and what is chosen on its Clean up tab
-function hostState(h) { return HOSTD[h] ||= { storage: null, plan: null, apply: null, audit: null, kinds: HOST_KINDS.map(k => k[0]), hours: 12, busy: '', err: '', stale: false, rid: null, sel: null, ask: 0 }; }
+function hostState(h) { return HOSTD[h] ||= { storage: null, plan: null, apply: null, audit: null, kinds: HOST_KINDS.map(k => k[0]), hours: 12, busy: '', err: '', stale: false, rid: null, sel: null, ask: 0, refused: false }; }
 function hostSize(b) { b = Number(b) || 0; const u = ['B', 'KiB', 'MiB', 'GiB', 'TiB']; let i = 0; while (b >= 1024 && i < 4) { b /= 1024; i++; } return (i === 0 || b >= 10 ? Math.round(b) : b.toFixed(1)) + ' ' + u[i]; }
 function hostIsLocal(h) { const n = String(SNAP?.hostname || ''); return !!h && (h === n || h === n.split('.')[0]); }
 function hostTele(h) { return (SNAP?.host_telemetry || []).find(x => x.host === h) || null; }
@@ -4306,14 +4306,14 @@ async function hostLoad() { // read what the open tab shows; while a job is runn
 function hostRid() { const a = new Uint8Array(12); crypto.getRandomValues(a); return Array.from(a, x => (x % 36).toString(36)).join(''); }
 async function hostPost(what, body) { // sent once; the sign-in travels in the cookie and headers, never in the address
   const h = HOST_OPEN, s = hostState(h); if (!h || s.busy) return null;
-  s.busy = what; s.err = ''; renderHost();
+  s.busy = what; s.err = ''; s.refused = false; renderHost();
   let out = null;
   try {
     const headers = { 'Content-Type': 'application/json', 'X-PeerSwarm-Session': '1' };
     if (tokenForRequests()) headers['X-Operator-Token'] = tokenForRequests();
     const r = await fetch(`/api/host/${encodeURIComponent(h)}/${what}`, { method: 'POST', credentials: 'same-origin', cache: 'no-store', headers, body: JSON.stringify(body || {}) });
     const d = await r.json().catch(() => null);
-    if (r.ok && d) out = d; else s.err = d?.error || `The server answered ${r.status}. Nothing was started.`;
+    if (r.ok && d) out = d; else { s.err = d?.error || `The server answered ${r.status}. Nothing was started.`; s.refused = !!(d && (d.code || d.error)); }   // refused: the server's own answer, not a gateway's error page
   } catch { s.err = 'The server did not answer. If the job did start, it will show here.'; }
   s.busy = '';
   await hostLoad();
@@ -4488,7 +4488,7 @@ function fleetHosts() { const c = SNAP && SNAP.host_cleanup; return c && typeof 
 function fleetScopes() { const hs = fleetHosts(); return HOST_SCOPES.filter(([k]) => hs.some(x => x.scopes.includes(k))); }
 function fleetChosen() { const sc = fleetScopes().map(x => x[0]); return sc.length === 1 && sc[0] === 'scraps' ? sc : sc.filter(k => (k === 'scraps' ? FLEET.scraps : FLEET.caches)); }
 function fleetLive() { const b = FLEET.batch; return !!b && (b.state === 'launching' || b.state === 'running'); }
-function fleetVisit() { FLEET.scraps = true; FLEET.caches = false; FLEET.ask = 0; FLEET.err = ''; FLEET.rid = null; FLEET.at = 0; }
+function fleetVisit() { FLEET.scraps = true; FLEET.caches = false; FLEET.ask = 0; FLEET.err = ''; FLEET.at = 0; }   // the request id of a press with no confirmed answer is kept: see fleetRun
 function fleetPrev(b, host) { // the host a waiting one comes after: the nearest earlier member of its group that is not finished
   const hs = b && Array.isArray(b.hosts) ? b.hosts : [], me = hs.find(x => x.host === host); if (!me || !me.group) return null;
   const g = hs.filter(x => x.group === me.group);
@@ -4501,7 +4501,7 @@ function fleetRow(b, x) {
   const d = !known ? `the server said "${String(x.state)}"`
     : x.state === 'queued' ? (fleetPrev(b, x.host) ? `after ${fleetPrev(b, x.host)}` : job)
     : x.state === 'running' ? (job || (ms(x.started_at) > 0 ? `started ${agoWords(x.started_at)}` : ''))
-    : x.state === 'ok' ? (String(b.scopes || '') === 'build_caches' ? `${hostSize(x.freed_bytes)} freed${n(x.kept_total) ? ` · ${n(x.kept_total)} kept, in use or used recently` : ''}` : nums)
+    : x.state === 'ok' ? (Array.isArray(b.scopes) && b.scopes.length === 1 && b.scopes[0] === 'build_caches' ? `${hostSize(x.freed_bytes)} freed${n(x.kept_total) ? ` · ${n(x.kept_total)} kept, in use or used recently` : ''}` : nums)
     : x.state === 'partial_error' ? `${n(x.failed_total)} failed · ${nums}`
     : x.state === 'skipped' ? hostUse(x.host, x.reason, x.detail || (hostCl(x.host) && hostCl(x.host).in_use_reason === x.reason ? hostCl(x.host).in_use_holder : ''), true)
     : x.state === 'busy' ? (job || 'another cleanup holds this host')
@@ -4611,7 +4611,11 @@ function fleetSync() { // Hosts was just drawn: read once per visit, keep follow
   const mine = FLEET.batch && FLEET.batch.batch_id;
   if (Date.now() - FLEET.at > 3000 && fleetHosts().some(x => (x.state === 'queued' || x.state === 'running') && x.batch_id && x.batch_id !== mine)) fleetLoad();
 }
-async function fleetRun() { // the confirmed press: sent once, and sent again with the same id if the answer never came
+// The confirmed press. Its request id is kept until the server itself answers it, with a batch or with a refusal of
+// its own: a press still in flight, or one whose answer never came, is sent again under the same id whatever happened
+// in between (another page and back, another choice), so it cannot start a second batch. If the first copy did arrive
+// and the choice has changed since, the server refuses the id (`request_id_conflict`), and that refusal frees it.
+async function fleetRun() {
   const chosen = fleetChosen();
   if (!FLEET.ask || Date.now() - FLEET.ask < HOST_ASK_MS || FLEET.busy || fleetLive() || !chosen.length) return;
   FLEET.busy = true; FLEET.err = ''; FLEET.ask = 0; FLEET.rid ||= hostRid(); fleetDraw();
@@ -4624,7 +4628,7 @@ async function fleetRun() { // the confirmed press: sent once, and sent again wi
     const d = await r.json().catch(() => null);
     if (r.ok && d && d.batch_id) { FLEET.rid = null; FLEET.batch = { state: 'launching', ...d, last: FLEET.batch && FLEET.batch.last }; FLEET.caches = false; }
     else if (d && d.code === 'fleet_unavailable') { FLEET.off = true; FLEET.rid = null; }
-    else { FLEET.err = (d && d.error) || `The server answered ${r.status}. Nothing was started.`; FLEET.rid = null; }   // refused: the next press is a new one
+    else { FLEET.err = (d && d.error) || `The server answered ${r.status}. Nothing was started.`; if (d && (d.code || d.error)) FLEET.rid = null; }   // the server's own refusal: the next press is a new one. Anything else (a gateway's error page) is no answer
   } catch { FLEET.err = 'The server did not answer. Nothing was started.'; }   // the id is kept, so pressing again cannot start a second batch
   FLEET.busy = false; fleetDraw('run');
   if (!FLEET.off) fleetLoad();
@@ -4778,6 +4782,7 @@ async function hostGo(confirmed) { // Clean up on such a server: one press for s
   if (need) body.confirm = 'build_caches';   // only ever from the press that was asked
   const out = await hostPost('gc/run', body);
   if (out && out.job_id != null) { s.rid = null; s.sel = s.sel.filter(key => ks.some(k => k.key === key && k.confirm !== true)); if (HOST_OPEN === h) renderHost(); }
+  else if (!out && s.refused) s.rid = null;   // the server's own refusal frees the id; a press with no answer keeps it through any later visit or choice, as on the card
 }
 // ---------- /cleanup on every host ----------
 function hostJobsTab(h) {
@@ -4808,7 +4813,7 @@ const HOST_ACT = {
   'host-tab'(d) { setHostTab(d.tab); },
   'host-scan'() { if (!HOST_OPEN) return; hostState(HOST_OPEN).stale = false; hostPost('storage/refresh'); },
   'host-kind'(d) { if (!HOST_OPEN) return; const s = hostState(HOST_OPEN); s.kinds = s.kinds.includes(d.kind) ? s.kinds.filter(k => k !== d.kind) : s.kinds.concat(d.kind); renderHost(); },
-  'host-hours'(d) { if (!HOST_OPEN) return; const s = hostState(HOST_OPEN); if (HOST_HOURS.includes(Number(d.hours))) s.hours = Number(d.hours); if (cap('host.cleanup.remote')) { s.ask = 0; s.rid = null; } renderHost(); },
+  'host-hours'(d) { if (!HOST_OPEN) return; const s = hostState(HOST_OPEN); if (HOST_HOURS.includes(Number(d.hours))) s.hours = Number(d.hours); if (cap('host.cleanup.remote')) s.ask = 0; renderHost(); },
   'host-plan'() { if (!HOST_OPEN) return; const s = hostState(HOST_OPEN); if (!s.kinds.length) return; hostPost('gc/plan', { kinds: HOST_KINDS.map(k => k[0]).filter(k => s.kinds.includes(k)), older_than_hours: s.hours }); },
   async 'host-run'() { // one press: the server previews and removes from that preview in one job; there is nothing more to confirm
     if (!HOST_OPEN) return; const s = hostState(HOST_OPEN);
@@ -4818,7 +4823,7 @@ const HOST_ACT = {
     if (out && out.job_id != null) s.rid = null;   // taken: the next press is a new cleanup
   },
   // #585, a server that cleans every host: the chips are that host's own kinds, and a build-cache kind asks first.
-  'host-pick'(d) { if (!HOST_OPEN) return; const s = hostState(HOST_OPEN); if (!s.sel || s.busy) return; s.sel = s.sel.includes(d.kind) ? s.sel.filter(k => k !== d.kind) : s.sel.concat(d.kind); s.ask = 0; s.rid = null; renderHost(); hostFocus('k-' + d.kind); },
+  'host-pick'(d) { if (!HOST_OPEN) return; const s = hostState(HOST_OPEN); if (!s.sel || s.busy) return; s.sel = s.sel.includes(d.kind) ? s.sel.filter(k => k !== d.kind) : s.sel.concat(d.kind); s.ask = 0; renderHost(); hostFocus('k-' + d.kind); },
   'host-look'() { // Preview never asks and never sends `confirm`: it removes nothing
     if (!HOST_OPEN) return; const s = hostState(HOST_OPEN), ks = hostKindList(s);
     if (!ks || !s.sel || hostUseNow(HOST_OPEN, s)) return;
@@ -4828,7 +4833,7 @@ const HOST_ACT = {
   'host-go'() { return hostGo(false); },
   'host-yes'() { return hostGo(true); },
   'host-no'() { if (!HOST_OPEN) return; hostState(HOST_OPEN).ask = 0; renderHost(); hostFocus('go'); },
-  'fleet-scope'(d) { if (FLEET.busy || fleetLive()) return; if (d.scope === 'scraps') FLEET.scraps = !FLEET.scraps; else if (d.scope === 'build_caches') FLEET.caches = !FLEET.caches; FLEET.ask = 0; FLEET.err = ''; FLEET.rid = null; fleetDraw('s-' + d.scope); },
+  'fleet-scope'(d) { if (FLEET.busy || fleetLive()) return; if (d.scope === 'scraps') FLEET.scraps = !FLEET.scraps; else if (d.scope === 'build_caches') FLEET.caches = !FLEET.caches; FLEET.ask = 0; FLEET.err = ''; fleetDraw('s-' + d.scope); },
   'fleet-run'() { if (FLEET.busy || fleetLive() || !fleetChosen().length) return; FLEET.ask = Date.now(); FLEET.err = ''; fleetDraw('cancel'); },
   'fleet-cancel'() { FLEET.ask = 0; fleetDraw('run'); },
   'fleet-go'() { return fleetRun(); },
