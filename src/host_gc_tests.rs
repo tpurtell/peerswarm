@@ -30,13 +30,16 @@ R=; [ -f "$D/sr-$H-$C-$M" ] && R=$(cat "$D/sr-$H-$C-$M")
 B=; [ -f "$D/bad-$H-$C-$M" ] && B=$(cat "$D/bad-$H-$C-$M")
 [ "$S" = noreport ] && exit 2
 if [ "$M" = plan ]; then L=candidates; else L=removed; fi
+TB=1000
+# empty-<host>-<class>-<mode>: nothing found; a skipped or busy removal lists nothing either.
+if [ -f "$D/empty-$H-$C-$M" ] || { [ "$M" = apply ] && { [ "$S" = skipped ] || [ "$S" = lock_busy ]; }; }; then L=none; TB=0; fi
 T=$(date -u +%Y-%m-%dT%H:%M:%SZ); RH=$H; RM=$M; PJ=null
 [ -n "$PIN" ] && PJ="\"$PIN\""
 case "$B" in
   host) RH=elsewhere;; mode) RM=other;; stale) T=2001-01-01T00:00:00Z;; plan) PJ='"/tmp/another-plan.json"';; session) SES=ui-ffffffffffffffff;;
 esac
 SJ=null; [ -n "$SES" ] && SJ="\"$SES\""
-printf '{"schema":1,"mode":"%s","cleanup_class":"%s","class":"%s","no_kache":%s,"older_than_hours":%s,"actor":"%s","session":%s,"hosts_requested":["%s"],"plan_in":%s,"generated_at_utc":"%s","peerswarm_db":"/home/someone/x/peerswarm.db","hosts":[{"host":"%s","status":"%s","skip_reason":"%s","detail":"ticket #4 command=/home/someone/secret run","applicable_classes":["scraps","build-caches"],"present_build_caches":["kache/aarch64","sccache","jit"],"%s":[{"kind":"build_dir","cleanup_class":"%s","target":"/home/someone/Developer/x/peerswarm.state/caches/builds/wip-%s","rel":"builds/wip-%s","bytes":1000,"age_hours":5,"command":"rm -rf secret","meta":{"cwd":"/home/someone"}},{"kind":"wip_container","cleanup_class":"scraps","target":"wip-c1","bytes":0,"argv":["docker","rm"]}],"kept":[{"kind":"build_dir","reasons":["active job #7"],"reason_keys":["active_peerswarm_job"]},{"reason_keys":["Bad Key!"]}],"errors":[],"warnings":[],"totals":{"reclaimable_containers":1,"reclaimable_paths":1,"reclaimable_bytes":1000,"reclaimed_bytes_allocated":1000}}]}\n' "$RM" "$C" "$C" "$NK" "$AGE" "$ACT" "$SJ" "$H" "$PJ" "$T" "$RH" "$S" "$R" "$L" "$C" "$H" "$H" > "$OUT"
+printf '{"schema":1,"mode":"%s","cleanup_class":"%s","class":"%s","no_kache":%s,"older_than_hours":%s,"actor":"%s","session":%s,"hosts_requested":["%s"],"plan_in":%s,"generated_at_utc":"%s","peerswarm_db":"/home/someone/x/peerswarm.db","hosts":[{"host":"%s","status":"%s","skip_reason":"%s","detail":"ticket #4 command=/home/someone/secret run","applicable_classes":["scraps","build-caches"],"present_build_caches":["kache/aarch64","sccache","jit"],"%s":[{"kind":"build_dir","cleanup_class":"%s","target":"/home/someone/Developer/x/peerswarm.state/caches/builds/wip-%s","rel":"builds/wip-%s","bytes":1000,"age_hours":5,"command":"rm -rf secret","meta":{"cwd":"/home/someone"}},{"kind":"wip_container","cleanup_class":"scraps","target":"wip-c1","bytes":0,"argv":["docker","rm"]}],"kept":[{"kind":"build_dir","reasons":["active job #7"],"reason_keys":["active_peerswarm_job"]},{"reason_keys":["Bad Key!"]}],"errors":[],"warnings":[],"totals":{"reclaimable_containers":1,"reclaimable_paths":1,"reclaimable_bytes":%s,"reclaimed_bytes_allocated":%s}}]}\n' "$RM" "$C" "$C" "$NK" "$AGE" "$ACT" "$SJ" "$H" "$PJ" "$T" "$RH" "$S" "$R" "$L" "$C" "$H" "$H" "$TB" "$TB" > "$OUT"
 [ "$B" = exit ] && exit 1
 case "$S" in ok|skipped|lock_busy) exit 0;; apply_timeout_deletions_unknown) exit 2;; *) exit 1;; esac
 "#;
@@ -51,6 +54,11 @@ fn scratch(fleet: bool) -> (tempfile::TempDir, Workspace, Connection) {
 }
 
 fn scratch_with(fleet: bool, locks: &str) -> (tempfile::TempDir, Workspace, Connection) {
+    let hosts: Vec<(&str, &str)> = ["maxq", "kakapo", "ostrich", "dodo", "emu"].iter().map(|h| (*h, "build")).collect();
+    scratch_hosts(fleet, &hosts, locks)
+}
+
+fn scratch_hosts(fleet: bool, remote: &[(&str, &str)], locks: &str) -> (tempfile::TempDir, Workspace, Connection) {
     use std::os::unix::fs::PermissionsExt;
     let tmp = tempfile::tempdir().unwrap();
     let repo = tmp.path().join("repo");
@@ -60,7 +68,7 @@ fn scratch_with(fleet: bool, locks: &str) -> (tempfile::TempDir, Workspace, Conn
     std::fs::write(&engine, FAKE_ENGINE).unwrap();
     std::fs::set_permissions(&engine, std::fs::Permissions::from_mode(0o755)).unwrap();
     let gc_cfg = if fleet { "\n[gc]\nfleet_command = \"scripts/fake-gc\"\n" } else { "" };
-    let hosts: String = ["maxq", "kakapo", "ostrich", "dodo", "emu"].iter().map(|h| format!("\n[[remote_hosts]]\nhost = \"{h}\"\nrole = \"build\"\n")).collect();
+    let hosts: String = remote.iter().map(|(h, role)| format!("\n[[remote_hosts]]\nhost = \"{h}\"\nrole = \"{role}\"\n")).collect();
     std::fs::write(
         repo.join("peerswarm.toml"),
         format!("[project]\nname = \"host585\"\nmaster = \"agy\"\n\n[peers.agy]\ncli = \"agy\"\nvendor = \"google\"\nmodel = \"neon\"\n{gc_cfg}{hosts}{locks}"),
@@ -1278,6 +1286,8 @@ fn records_that_cannot_be_read_stay_unknown_past_the_run_limit() {
     let k = v["hosts"].as_array().unwrap().iter().find(|r| r["host"] == "kakapo").unwrap().clone();
     assert_eq!(k["state"], "busy", "{v}");
     assert!(calls.iter().all(|c| !c.1.join(" ").contains("--host kakapo")));
+    let snap = snapshot_section(&ws, &conn, Ok(free_map(&ws)));
+    assert_eq!((snap["kakapo"]["in_use"].as_bool(), snap["kakapo"]["in_use_reason"].as_str()), (Some(true), Some("state_unknown")), "{snap}");
     // Readable again and settled: the host is free.
     std::fs::remove_file(progress_path(&ws, "kakapo", "limit0000001")).unwrap();
     assert_eq!(get_apply(&ws, &conn, "kakapo").1["state"], "failed");
@@ -1334,4 +1344,106 @@ fn build_caches_are_handed_over_only_to_a_lease_that_covers_the_whole_domain() {
     run_apply(&ws, &mut conn, &d, &eng, &mut |_: &[i64]| Ok(free_map(&ws))).unwrap();
     let req = std::fs::read_to_string(ws.repo_root.join("scripts").join("required.log")).unwrap_or_default();
     assert!(!req.contains("ostrich"), "{req}");
+}
+
+/// The live cluster's hosts and locks (peerswarm.toml), with the go-live `gc_reserve = false` on
+/// maxq, gpu0 and gpu1.
+const CLUSTER_HOSTS: [(&str, &str); 9] = [("maxq", "quant-and-cpu-gate"), ("kakapo", "lan-build-seed"), ("cassowary", "lan-build-seed"), ("ostrich", "spark-rank-0"),
+    ("dodo", "spark-rank-1"), ("emu", "spark-rank-2"), ("kiwi", "spark-rank-3"), ("rhea", "spark-rank-4"), ("moa", "spark-rank-5")];
+const CLUSTER_LOCKS: &str = "\n[resources]\norder = [\"sparks\", \"gpu0\", \"gpu1\", \"rhea\", \"moa\", \"kakapo\", \"cassowary\", \"maxq\", \"maxq-build\", \"build\", \"export-mem\", \"cpu-gate\"]\n\
+\n[resources.definitions.sparks]\ncapacity = 1\nhosts = [\"ostrich\", \"dodo\", \"emu\", \"kiwi\", \"rhea\", \"moa\"]\n\
+\n[resources.definitions.gpu0]\ncapacity = 1\ngc_reserve = false\n\
+\n[resources.definitions.gpu1]\ncapacity = 1\ngc_reserve = false\n\
+\n[resources.definitions.rhea]\ncapacity = 1\nssh_host = \"rhea\"\n\
+\n[resources.definitions.moa]\ncapacity = 1\nssh_host = \"moa\"\n\
+\n[resources.definitions.kakapo]\ncapacity = 3\nssh_host = \"kakapo\"\n\
+\n[resources.definitions.cassowary]\ncapacity = 3\nssh_host = \"cassowary\"\n\
+\n[resources.definitions.maxq]\ncapacity = 1\nssh_host = \"maxq\"\ngc_reserve = false\n\
+\n[resources.definitions.maxq-build]\ncapacity = 3\nssh_host = \"maxq\"\ndefault_build_jobs = 8\npressure_check = true\n\
+\n[resources.definitions.build]\ncapacity = 5\n\
+\n[resources.definitions.export-mem]\ncapacity = 1\n\
+\n[resources.definitions.cpu-gate]\ncapacity = 3\n";
+
+#[test]
+fn the_live_cluster_layout_reserves_every_host_and_hands_over_only_covered_domains() {
+    let (_tmp, ws, mut conn) = scratch_hosts(true, &CLUSTER_HOSTS, CLUSTER_LOCKS);
+    let v = |x: &[&str]| x.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+    let local = local_host(&ws);
+    let expect: Vec<(String, Vec<String>, bool, bool)> = vec![
+        (local.clone(), v(&["build", "export-mem", "cpu-gate"]), false, true),
+        ("maxq".into(), v(&["maxq-build"]), true, true),
+        ("kakapo".into(), v(&["kakapo"]), false, true),
+        ("cassowary".into(), v(&["cassowary"]), false, true),
+        ("ostrich".into(), v(&["sparks"]), false, false),
+        ("dodo".into(), v(&["sparks"]), false, false),
+        ("emu".into(), v(&["sparks"]), false, false),
+        ("kiwi".into(), v(&["sparks"]), false, false),
+        ("rhea".into(), v(&["sparks", "rhea"]), false, false),
+        ("moa".into(), v(&["sparks", "moa"]), false, false),
+    ];
+    assert_eq!(fleet_hosts(&ws).len(), 10);
+    for (h, locks, pressured, hand_over) in &expect {
+        assert_eq!(reservation_locks(&ws, h).map_err(|u| u.reason), Ok((locks.clone(), *pressured)), "{h}");
+        let Reserve::Held(r) = reserve(&ws, &mut conn, h, 600, "operator-ui", "host-gc-test", &mut |_: &[i64]| Ok(free_map(&ws))).unwrap() else { panic!("{h} not reserved") };
+        assert_eq!((&r.locks, r.hand_over), (locks, *hand_over), "{h}");
+        let held: String = conn.query_row("SELECT resources_json FROM resource_tickets WHERE seq = ?1", params![r.seq], |x| x.get(0)).unwrap();
+        assert_eq!(serde_json::from_str::<Vec<String>>(&held).unwrap(), *locks, "{h}: one ticket on the whole domain");
+        release(&mut conn, r);
+        if *hand_over {
+            let e = engine_build_locks(&ws, h).unwrap_or_default();
+            assert!(locks.iter().all(|l| e.contains(l)), "{h}: the engine's exclusive lease {e:?} covers {locks:?}");
+        }
+    }
+    assert_eq!(held_tickets(&conn), 0);
+}
+
+#[test]
+fn nothing_to_remove_keeps_the_reservation_and_a_busy_engine_is_not_a_lease_error() {
+    let (_tmp, ws, mut conn) = scratch(true);
+    let mut eng = engine(&ws);
+    eng.check_hand_over = true;
+    let local = local_host(&ws);
+    let flag = |name: &str| std::fs::write(ws.repo_root.join("scripts").join(name), "").unwrap();
+    let required = || std::fs::read_to_string(ws.repo_root.join("scripts").join("required.log")).unwrap_or_default();
+    // The steady state: build caches with nothing old enough. No hand-over and no exclusive lease;
+    // the step is ok, and this host goes on to its own kache step.
+    flag(&format!("empty-{local}-build-caches-plan"));
+    flag(&format!("empty-{local}-build-caches-apply"));
+    let a = launched(&ws, &conn, &[&local], &["scraps", "build_caches", "kache"], "none00000001", false);
+    run_apply(&ws, &mut conn, &a, &eng, &mut |_: &[i64]| Ok(free_map(&ws))).unwrap();
+    let r = read_json(&summary_path(&ws, &local, "none00000001")).unwrap()["result"].clone();
+    assert_eq!(r["status"], "ok", "{r}");
+    let keys: Vec<&str> = r["steps"].as_array().unwrap().iter().map(|x| x["key"].as_str().unwrap_or("")).collect();
+    assert!(keys.contains(&"native_kache") && r["steps"].as_array().unwrap().iter().all(|x| x["status"] == "ok"), "{r}");
+    assert!(!r.to_string().contains("did not cover") && required().is_empty(), "{r}");
+    // Found nothing, removed something anyway: never ok.
+    flag("empty-kakapo-build-caches-plan");
+    let b = launched(&ws, &conn, &["kakapo"], &["build_caches"], "none00000002", false);
+    run_apply(&ws, &mut conn, &b, &eng, &mut |_: &[i64]| Ok(free_map(&ws))).unwrap();
+    let r = read_json(&summary_path(&ws, "kakapo", "none00000002")).unwrap()["result"].clone();
+    assert!(r["status"] != "ok" && r.to_string().contains("although the preview found none"), "{r}");
+    std::fs::remove_file(ws.repo_root.join("scripts").join("empty-kakapo-build-caches-plan")).unwrap();
+    // Handed over, and the engine was busy or skipped: it removed nothing and took no lease, so
+    // no lease warning.
+    for (st, rid) in [("lock_busy", "none00000003"), ("skipped", "none00000004")] {
+        std::fs::write(ws.repo_root.join("scripts").join("st-kakapo-build-caches-apply"), st).unwrap();
+        let c = launched(&ws, &conn, &["kakapo"], &["build_caches"], rid, false);
+        run_apply(&ws, &mut conn, &c, &eng, &mut |_: &[i64]| Ok(free_map(&ws))).unwrap();
+        let r = read_json(&summary_path(&ws, "kakapo", rid)).unwrap()["result"].clone();
+        assert!(!r.to_string().contains("did not cover"), "{st}: {r}");
+        assert_eq!(r["removed_total"].as_u64().unwrap_or(0), 0, "{st}: {r}");
+    }
+    assert_eq!(held_tickets(&conn), 0);
+    // One exclusive ticket must hold the whole domain: two tickets with a part each do not.
+    let ins = |locks: &str| conn.execute(
+        "INSERT INTO resource_tickets (resources_json, exclusive, is_gate, state, pid, pid_start_ticks, owner, command, job_id, granted_at, created_at)
+         VALUES (?1, 1, 0, 'released', 1, 1, 'operator-ui', 'cache-gc apply', 4242, '2099-01-01T00:00:00Z', '2099-01-01T00:00:00Z')",
+        params![locks],
+    ).unwrap();
+    ins("[\"build\"]");
+    ins("[\"cpu-gate\"]");
+    let both = vec!["build".to_string(), "cpu-gate".to_string()];
+    assert!(!engine_lease_covered(&conn, 4242, "2026-01-01T00:00:00Z", &both).unwrap());
+    ins("[\"build\",\"cpu-gate\",\"export-mem\"]");
+    assert!(engine_lease_covered(&conn, 4242, "2026-01-01T00:00:00Z", &both).unwrap());
 }

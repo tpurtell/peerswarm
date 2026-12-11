@@ -1193,23 +1193,27 @@ pub fn engine_build_locks(ws: &Workspace, host: &str) -> Option<Vec<String>> {
 pub enum HandOff {
     /// Held: the engine's lease nests in it.
     Keep,
+    /// Held although a removal here would be handed over: the preview found nothing, so the
+    /// engine removes nothing and takes no exclusive lease. Anything removed anyway is an error.
+    Withheld,
     /// Released to the engine's exclusive lease, which covers these locks (the domain).
     Handed(Vec<String>),
     /// Not handed over and nothing is removed: why.
     Refused(String),
 }
 
-/// After a handed-over build-cache removal: the engine's exclusive tickets under this job, granted
-/// since `since`, cover every lock of `locks`.
+/// After a handed-over build-cache removal: one exclusive ticket under this job, granted since
+/// `since`, held every lock of `locks` together.
 pub fn engine_lease_covered(conn: &Connection, job_id: i64, since: &str, locks: &[String]) -> Result<bool> {
     let mut st = conn.prepare("SELECT resources_json FROM resource_tickets WHERE job_id = ?1 AND exclusive = 1 AND granted_at IS NOT NULL AND granted_at >= ?2")?;
     let rows = st.query_map(params![job_id, since], |r| r.get::<_, String>(0))?;
-    let mut held: Vec<String> = Vec::new();
     for r in rows {
-        let v: Vec<String> = serde_json::from_str(&r?).unwrap_or_default();
-        held.extend(v);
+        let held: Vec<String> = serde_json::from_str(&r?).unwrap_or_default();
+        if locks.iter().all(|l| held.contains(l)) {
+            return Ok(true);
+        }
     }
-    Ok(locks.iter().all(|l| held.contains(l)))
+    Ok(false)
 }
 
 pub fn release(conn: &mut Connection, r: Reservation) {
@@ -1331,7 +1335,7 @@ fn engine_common(program: &str, host: &str, class: &str, no_kache: bool, hours: 
 /// Before a build-cache removal the reservation is kept, handed over to a lease known to cover the
 /// whole domain, or the removal is refused (`hand_off`, see `Reservation`).
 #[allow(clippy::too_many_arguments)]
-fn engine_step(ws: &Workspace, conn: &mut Connection, eng: &Engine, host: &str, step: Step, hours: u64, rid: &str, actor: &gc::Actor, job: i64, hand_off: &mut dyn FnMut(&mut Connection) -> HandOff) -> StepOut {
+fn engine_step(ws: &Workspace, conn: &mut Connection, eng: &Engine, host: &str, step: Step, hours: u64, rid: &str, actor: &gc::Actor, job: i64, hand_off: &mut dyn FnMut(&mut Connection, bool) -> HandOff) -> StepOut {
     let Some(program) = eng.program.as_deref() else {
         return StepOut { status: "error".into(), warnings: vec!["Fleet cleanup is not configured on this server.".into()], ..Default::default() };
     };
@@ -1360,9 +1364,12 @@ fn engine_step(ws: &Workspace, conn: &mut Connection, eng: &Engine, host: &str, 
         // Nothing was removed: the preview's own status (skipped, busy, unreachable, error) stops the host.
         return StepOut { removed: Vec::new(), removed_containers: 0, removed_paths: 0, freed_bytes: 0, kache_freed_bytes: 0, stores: Vec::new(), ..po };
     }
-    let handed = match if class == "build-caches" { hand_off(conn) } else { HandOff::Keep } {
-        HandOff::Keep => None,
-        HandOff::Handed(locks) => Some(locks),
+    // `hand_off` is told whether the preview found anything: with nothing to remove the engine takes
+    // no exclusive lease, so the reservation stays held.
+    let (handed, withheld) = match if class == "build-caches" { hand_off(conn, !po.removed.is_empty()) } else { HandOff::Keep } {
+        HandOff::Keep => (None, false),
+        HandOff::Withheld => (None, true),
+        HandOff::Handed(locks) => (Some(locks), false),
         HandOff::Refused(why) => return StepOut { status: "error".into(), warnings: vec![cut(&why, 200)], ..Default::default() },
     };
     let required = handed.as_ref().map(|l| l.join(","));
@@ -1392,7 +1399,14 @@ fn engine_step(ws: &Workspace, conn: &mut Connection, eng: &Engine, host: &str, 
     }
     remember_classes(ws, host, &ae);
     let mut out = engine_out(&ae, true);
-    if let (Some(locks), true) = (&handed, eng.check_hand_over) {
+    let removed_any = !out.removed.is_empty() || out.freed_bytes > 0;
+    if withheld && removed_any {
+        out.warnings.insert(0, cut("Build caches were removed although the preview found none, without the engine's exclusive lease.", 200));
+        out.status = "error".into();
+    }
+    // A skipped or busy engine removed nothing and took no lease: nothing to check.
+    let acted = matches!(out.status.as_str(), "ok" | "partial_error") || removed_any;
+    if let (Some(locks), true, true) = (&handed, eng.check_hand_over, acted) {
         match engine_lease_covered(conn, job, &handed_at, locks) {
             Ok(true) => {}
             Ok(false) | Err(_) => {
@@ -1646,14 +1660,23 @@ pub fn run_apply(ws: &Workspace, conn: &mut Connection, args: &ApplyArgs, eng: &
                 }
                 break;
             }
-            progress(ws, &host, rid, job, &started, &all, &done, Some(*s))?;
+            if let Err(e) = progress(ws, &host, rid, job, &started, &all, &done, Some(*s)) {
+                if let Some(r) = held.take() {
+                    release(conn, r);
+                }
+                return Err(e);
+            }
             let out = match s.key {
                 "native_scraps" | "native_kache" => native_step(ws, conn, eng, &host, *s, &kinds, args.older_than_hours, rid, &args.actor),
-                _ => engine_step(ws, conn, eng, &host, *s, args.older_than_hours, rid, &args.actor, job, &mut |c: &mut Connection| {
+                _ => engine_step(ws, conn, eng, &host, *s, args.older_than_hours, rid, &args.actor, job, &mut |c: &mut Connection, candidates: bool| {
                     // One-slot locks stay held, and the engine's exclusive lease nests in them. With a
                     // lock that has spare slots, handed over only to an engine lease that covers the
                     // whole domain; otherwise refused while still held, before anything is removed.
+                    // With nothing to remove it stays held: the engine takes no lease then.
                     let Some(r) = held.as_ref().filter(|r| r.hand_over) else { return HandOff::Keep };
+                    if !candidates {
+                        return HandOff::Withheld;
+                    }
                     let engine = engine_build_locks(ws, &host);
                     let missing: Vec<String> = r.locks.iter().filter(|l| !engine.as_ref().is_some_and(|e| e.contains(l))).cloned().collect();
                     if !missing.is_empty() {
@@ -1892,7 +1915,8 @@ fn peerswarm_cmd(ws: &Workspace, sub: &[String]) -> Result<Vec<String>> {
 ///
 /// A driver's targets are its `--host` list; one whose targets do not include the coordinator is
 /// not work on the coordinator. Its lease on a target is a held ticket with `is_gate = 1`,
-/// `exclusive = 0`, `resources_json = [<that host's shared lock>]`, `task` `host-gc-<rid>`,
+/// `exclusive = 0`, `resources_json` = that host's cleanup domain (`reservation_locks`: every lock
+/// covering it but `gc_reserve = false` ones), `task` `host-gc-<rid>`,
 /// `host-gc-plan-<host>` or `host-storage-<host>`, and `job_id` the driver's job.
 fn apply_cmd(ws: &Workspace, hosts: &[String], kinds: &[String], hours: u64, rid: &str, session: Option<&str>) -> Result<Vec<String>> {
     let mut sub: Vec<String> = ["gc", "--apply", "--host", &hosts.join(","), "--kinds", &kinds.join(","), "--older-than-hours", &hours.to_string(),
@@ -2560,7 +2584,11 @@ pub fn snapshot_section(ws: &Workspace, conn: &Connection, map: std::result::Res
         };
         if let Some(run) = run {
             let vw = view(ws, &run, &h);
-            if vw.active() {
+            if vw.state == "unknown" && vw.blocking {
+                // Whether its last cleanup still runs is not known: in use, so nothing is offered there.
+                v["in_use"] = true.into();
+                v["in_use_reason"] = "state_unknown".into();
+            } else if vw.active() {
                 v["state"] = if vw.state == "running" { "running" } else { "queued" }.into();
                 v["running_scopes"] = json!(vw.scopes);
                 v["job_id"] = json!(vw.job_id);
