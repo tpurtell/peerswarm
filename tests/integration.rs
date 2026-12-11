@@ -1197,6 +1197,461 @@ fn test_resource_scheduler_fifo_counting_backfill_nesting_preflight_and_signals(
     assert_eq!(overrun.code(), Some(124));
 }
 
+#[test]
+fn test_swarm626_multiresource_backfill_counting_surplus_and_hol_status() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path().join("repo");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(
+        root.join("peerswarm.toml"),
+        r#"
+[project]
+name = "swarm626-int"
+master = "agy"
+
+[telemetry]
+host_aliases = { local = "raptor" }
+
+[peers.agy]
+cli = "agy"
+vendor = "google"
+model = "gemini-4-neon-xhigh"
+
+[resources]
+order = ["sparks", "gpu0", "gpu1", "kakapo", "build", "export-mem"]
+
+[resources.definitions.sparks]
+capacity = 1
+
+[resources.definitions.gpu0]
+capacity = 1
+
+[resources.definitions.gpu1]
+capacity = 1
+
+[resources.definitions.kakapo]
+capacity = 3
+ssh_host = "kakapo"
+
+[resources.definitions.build]
+capacity = 5
+
+[resources.definitions.export-mem]
+capacity = 1
+"#,
+    )
+    .unwrap();
+    let ws = Workspace::discover(Some(&root)).unwrap();
+    state::init_workspace(&ws, true).unwrap();
+    let mut conn = open_workspace_db(&ws).unwrap();
+    let bin = bin_path();
+
+    let wait_queued = |conn: &mut rusqlite::Connection, res: &str, owner: &str| {
+        let dl = Instant::now() + Duration::from_secs(10);
+        loop {
+            let rep = peerswarm::resource::resource_status(&ws, conn).unwrap();
+            if rep
+                .resources
+                .iter()
+                .find(|r| r.name == res)
+                .is_some_and(|r| r.queued.iter().any(|q| q.owner == owner))
+            {
+                break;
+            }
+            assert!(
+                Instant::now() < dl,
+                "timed out waiting for '{owner}' to enqueue on '{res}'"
+            );
+            thread::sleep(Duration::from_millis(50));
+        }
+    };
+
+    // 1. Hold sparks with --max-run 3600 (rel_in ~3685s).
+    let sparks_ready = root.join("sparks-3600.json");
+    let mut h_sparks = ChildGroupGuard::spawn(Command::new(&bin).args([
+        "--root",
+        root.to_str().unwrap(),
+        "resource",
+        "hold",
+        "--locks",
+        "sparks",
+        "--max-run",
+        "3600",
+        "--owner",
+        "claude",
+        "--ready-file",
+        sparks_ready.to_str().unwrap(),
+    ]));
+    wait_for_file(&sparks_ready, 10);
+
+    // Queue multi-resource heads on sparks+kakapo and sparks+gpu0.
+    let mut q_kakapo_head = ChildGroupGuard::spawn(Command::new(&bin).args([
+        "--root",
+        root.to_str().unwrap(),
+        "resource",
+        "exec",
+        "--locks",
+        "sparks,kakapo",
+        "--max-run",
+        "600",
+        "--wait",
+        "60",
+        "--owner",
+        "wip-distribute",
+        "--",
+        "true",
+    ]));
+    wait_queued(&mut conn, "kakapo", "wip-distribute");
+
+    let mut q_gpu0_head = ChildGroupGuard::spawn(Command::new(&bin).args([
+        "--root",
+        root.to_str().unwrap(),
+        "resource",
+        "exec",
+        "--locks",
+        "sparks,gpu0",
+        "--max-run",
+        "2400",
+        "--wait",
+        "60",
+        "--owner",
+        "agy-head",
+        "--",
+        "true",
+    ]));
+    wait_queued(&mut conn, "gpu0", "agy-head");
+
+    // (f) resource status (human + JSON) MUST annotate idle kakapo and gpu0 as HOL-blocked waiting on sparks!
+    let status_txt = Command::new(&bin)
+        .args(["--root", root.to_str().unwrap(), "resource", "status"])
+        .output()
+        .unwrap();
+    assert!(status_txt.status.success());
+    let stdout_txt = String::from_utf8_lossy(&status_txt.stdout);
+    let kakapo_line = stdout_txt
+        .lines()
+        .find(|l| l.trim_start().starts_with("kakapo "))
+        .expect("kakapo row in resource status");
+    let gpu0_line = stdout_txt
+        .lines()
+        .find(|l| l.trim_start().starts_with("gpu0 "))
+        .expect("gpu0 row in resource status");
+    assert!(
+        kakapo_line.contains("0/3") && kakapo_line.contains("HOL-blocked by #") && kakapo_line.contains("waiting on sparks"),
+        "expected HOL-blocked annotation on idle kakapo:\n{stdout_txt}"
+    );
+    assert!(
+        gpu0_line.contains("0/1") && gpu0_line.contains("HOL-blocked by #") && gpu0_line.contains("waiting on sparks"),
+        "expected HOL-blocked annotation on idle gpu0:\n{stdout_txt}"
+    );
+
+    let status_json_out = Command::new(&bin)
+        .args(["--root", root.to_str().unwrap(), "--json", "resource", "status"])
+        .output()
+        .unwrap();
+    assert!(status_json_out.status.success());
+    let status_json: serde_json::Value = serde_json::from_slice(&status_json_out.stdout).unwrap();
+    let res_arr = status_json["resources"].as_array().unwrap();
+    let gpu0_json = res_arr.iter().find(|r| r["name"] == "gpu0").unwrap();
+    assert_eq!(gpu0_json["hol_blocked"]["waiting_on"], serde_json::json!(["sparks"]));
+
+    // (a) kakapo --exclusive --max-run 1800 backfills immediately on idle kakapo!
+    let bf_kakapo = Command::new(&bin)
+        .args([
+            "--root",
+            root.to_str().unwrap(),
+            "resource",
+            "exec",
+            "--locks",
+            "kakapo",
+            "--exclusive",
+            "--max-run",
+            "1800",
+            "--wait",
+            "3",
+            "--owner",
+            "codex",
+            "--",
+            "true",
+        ])
+        .status()
+        .unwrap();
+    assert!(bf_kakapo.success(), "(a) kakapo --exclusive --max-run 1800 must backfill immediately");
+
+    // (b) gpu0 --max-run 1800 backfills immediately on idle gpu0!
+    let bf_gpu0 = Command::new(&bin)
+        .args([
+            "--root",
+            root.to_str().unwrap(),
+            "resource",
+            "exec",
+            "--locks",
+            "gpu0",
+            "--max-run",
+            "1800",
+            "--wait",
+            "3",
+            "--owner",
+            "claude",
+            "--",
+            "true",
+        ])
+        .status()
+        .unwrap();
+    assert!(bf_gpu0.success(), "(b) gpu0 --max-run 1800 must backfill immediately");
+
+    // (d) --no-backfill negative: gpu0 --max-run 60 --no-backfill MUST NOT backfill (exits 75)!
+    let no_bf = Command::new(&bin)
+        .args([
+            "--root",
+            root.to_str().unwrap(),
+            "resource",
+            "exec",
+            "--locks",
+            "gpu0",
+            "--max-run",
+            "60",
+            "--no-backfill",
+            "--wait",
+            "1",
+            "--owner",
+            "no-bf-test",
+            "--",
+            "true",
+        ])
+        .status()
+        .unwrap();
+    assert_eq!(no_bf.code(), Some(75), "(d) --no-backfill must NOT backfill");
+
+    q_gpu0_head.terminate_and_wait();
+    q_kakapo_head.terminate_and_wait();
+    h_sparks.terminate_and_wait();
+    let _ = peerswarm::resource::reap_dead_tickets(&mut conn).unwrap();
+
+    // (c) Starvation-freedom negative: sparks held only 600s, H queued on sparks+gpu0,
+    //     T (gpu0 --max-run 1800) exceeds rel_in -> MUST NOT jump ahead (exits 75)!
+    let sparks_short_ready = root.join("sparks-600.json");
+    let mut h_sparks_short = ChildGroupGuard::spawn(Command::new(&bin).args([
+        "--root",
+        root.to_str().unwrap(),
+        "resource",
+        "hold",
+        "--locks",
+        "sparks",
+        "--max-run",
+        "600",
+        "--owner",
+        "claude-short",
+        "--ready-file",
+        sparks_short_ready.to_str().unwrap(),
+    ]));
+    wait_for_file(&sparks_short_ready, 10);
+
+    let mut q_gpu0_head2 = ChildGroupGuard::spawn(Command::new(&bin).args([
+        "--root",
+        root.to_str().unwrap(),
+        "resource",
+        "exec",
+        "--locks",
+        "sparks,gpu0",
+        "--max-run",
+        "1200",
+        "--wait",
+        "60",
+        "--owner",
+        "agy-short-head",
+        "--",
+        "true",
+    ]));
+    wait_queued(&mut conn, "gpu0", "agy-short-head");
+
+    let too_long = Command::new(&bin)
+        .args([
+            "--root",
+            root.to_str().unwrap(),
+            "resource",
+            "exec",
+            "--locks",
+            "gpu0",
+            "--max-run",
+            "1800",
+            "--wait",
+            "1",
+            "--owner",
+            "claude-too-long",
+            "--",
+            "true",
+        ])
+        .status()
+        .unwrap();
+    assert_eq!(
+        too_long.code(),
+        Some(75),
+        "(c) ticket whose max_run exceeds bottleneck rel_in must NOT backfill"
+    );
+
+    q_gpu0_head2.terminate_and_wait();
+    h_sparks_short.terminate_and_wait();
+    let _ = peerswarm::resource::reap_dead_tickets(&mut conn).unwrap();
+
+    // (e) Counting-pool surplus: build (cap=5) + export-mem (cap=1):
+    //     #1 holds build+export-mem (rel_in=3600s); H1 & H2 queued on build+export-mem (reserve 2 slots).
+    let em_ready = root.join("build-em.json");
+    let mut h_em = ChildGroupGuard::spawn(Command::new(&bin).args([
+        "--root",
+        root.to_str().unwrap(),
+        "resource",
+        "hold",
+        "--locks",
+        "build,export-mem",
+        "--max-run",
+        "3600",
+        "--owner",
+        "claude-em",
+        "--ready-file",
+        em_ready.to_str().unwrap(),
+    ]));
+    wait_for_file(&em_ready, 10);
+
+    let mut q_em1 = ChildGroupGuard::spawn(Command::new(&bin).args([
+        "--root",
+        root.to_str().unwrap(),
+        "resource",
+        "exec",
+        "--locks",
+        "build,export-mem",
+        "--wait",
+        "60",
+        "--owner",
+        "agy-em1",
+        "--",
+        "true",
+    ]));
+    wait_queued(&mut conn, "build", "agy-em1");
+
+    let mut q_em2 = ChildGroupGuard::spawn(Command::new(&bin).args([
+        "--root",
+        root.to_str().unwrap(),
+        "resource",
+        "exec",
+        "--locks",
+        "build,export-mem",
+        "--wait",
+        "60",
+        "--owner",
+        "agy-em2",
+        "--",
+        "true",
+    ]));
+    wait_queued(&mut conn, "build", "agy-em2");
+
+    // Verify `build` (1/5) shows HOL-blocked waiting on export-mem!
+    let build_status = Command::new(&bin)
+        .args(["--root", root.to_str().unwrap(), "resource", "status"])
+        .output()
+        .unwrap();
+    let build_stdout = String::from_utf8_lossy(&build_status.stdout);
+    let build_line = build_stdout
+        .lines()
+        .find(|l| l.trim_start().starts_with("build "))
+        .expect("build row in resource status");
+    assert!(
+        build_line.contains("1/5") && build_line.contains("HOL-blocked by #") && build_line.contains("waiting on export-mem"),
+        "expected HOL-blocked annotation on build 1/5:\n{build_stdout}"
+    );
+
+    // Two unbounded build holds (NO --max-run!) grant immediately on surplus slots (leaves 2 free == 2 reserved)!
+    let s1_ready = root.join("build-surplus-1.json");
+    let mut h_s1 = ChildGroupGuard::spawn(Command::new(&bin).args([
+        "--root",
+        root.to_str().unwrap(),
+        "resource",
+        "hold",
+        "--locks",
+        "build",
+        "--wait",
+        "3",
+        "--owner",
+        "surplus-1",
+        "--ready-file",
+        s1_ready.to_str().unwrap(),
+    ]));
+    wait_for_file(&s1_ready, 5);
+
+    let s2_ready = root.join("build-surplus-2.json");
+    let mut h_s2 = ChildGroupGuard::spawn(Command::new(&bin).args([
+        "--root",
+        root.to_str().unwrap(),
+        "resource",
+        "hold",
+        "--locks",
+        "build",
+        "--wait",
+        "3",
+        "--owner",
+        "surplus-2",
+        "--ready-file",
+        s2_ready.to_str().unwrap(),
+    ]));
+    wait_for_file(&s2_ready, 5);
+
+    // Now build is 3/5 held (2 free == 2 reserved for agy-em1 + agy-em2).
+    // A third unbounded build exec (no --max-run) MUST block (exits 75)!
+    let unbounded_blocked = Command::new(&bin)
+        .args([
+            "--root",
+            root.to_str().unwrap(),
+            "resource",
+            "exec",
+            "--locks",
+            "build",
+            "--wait",
+            "1",
+            "--owner",
+            "unbounded-3",
+            "--",
+            "true",
+        ])
+        .status()
+        .unwrap();
+    assert_eq!(
+        unbounded_blocked.code(),
+        Some(75),
+        "(e) unbounded build request must block once no surplus slots remain"
+    );
+
+    // A bounded build exec (--max-run 60) STILL backfills into a reserved slot while export-mem is held 3600s!
+    let bounded_bf = Command::new(&bin)
+        .args([
+            "--root",
+            root.to_str().unwrap(),
+            "resource",
+            "exec",
+            "--locks",
+            "build",
+            "--max-run",
+            "60",
+            "--wait",
+            "3",
+            "--owner",
+            "bounded-bf",
+            "--",
+            "true",
+        ])
+        .status()
+        .unwrap();
+    assert!(
+        bounded_bf.success(),
+        "(e) bounded build request must backfill into reserved slot while export-mem is held"
+    );
+
+    h_s2.terminate_and_wait();
+    h_s1.terminate_and_wait();
+    q_em2.terminate_and_wait();
+    q_em1.terminate_and_wait();
+    h_em.terminate_and_wait();
+}
+
 /// Set every mtime under `path` (symlinks themselves included) to `days` ago.
 fn age_tree(path: &Path, days: u64) {
     use std::os::unix::ffi::OsStrExt;

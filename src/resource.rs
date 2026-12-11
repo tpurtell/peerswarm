@@ -524,6 +524,18 @@ fn check_resources_pressure(
     PressureVerdict::Clear
 }
 
+/// Head-of-line (HOL) blocking summary for an idle or partially-free resource whose FIFO head is
+/// a multi-resource ticket waiting on one or more other busy/contended resources (#626).
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct HolBlockerInfo {
+    pub head_seq: i64,
+    pub head_owner: String,
+    pub waiting_on: Vec<String>,
+    pub blocked_behind: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub earliest_start_epoch: Option<i64>,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct ResourceStatusEntry {
     pub name: String,
@@ -540,6 +552,8 @@ pub struct ResourceStatusEntry {
     pub description: String,
     pub holders: Vec<HolderSummary>,
     pub queued: Vec<QueueSummary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hol_blocked: Option<HolBlockerInfo>,
 }
 
 /// §9.4 (`lease.holder`): structured attribution linking a held/queued lease row to its owning
@@ -1061,6 +1075,18 @@ pub fn resource_status(ws: &Workspace, conn: &mut Connection) -> Result<Resource
         }
     }
 
+    let held_tickets: Vec<ResourceTicket> = active_tickets
+        .iter()
+        .filter(|t| t.state == "held")
+        .cloned()
+        .collect();
+    let queued_tickets: Vec<ResourceTicket> = active_tickets
+        .iter()
+        .filter(|t| t.state == "queued")
+        .cloned()
+        .collect();
+    let hol_by_res = compute_hol_blockers(ws, &held_tickets, &queued_tickets, &allocs, now_epoch());
+
     let mut entries = Vec::new();
     for name in names {
         let cap = ws.resource_capacity(&name);
@@ -1126,6 +1152,7 @@ pub fn resource_status(ws: &Workspace, conn: &mut Connection) -> Result<Resource
             }
         }
 
+        let hol_blocked = hol_by_res.get(&name).cloned();
         entries.push(ResourceStatusEntry {
             name,
             host,
@@ -1137,6 +1164,7 @@ pub fn resource_status(ws: &Workspace, conn: &mut Connection) -> Result<Resource
             description: desc,
             holders,
             queued,
+            hol_blocked,
         });
     }
 
@@ -1981,6 +2009,14 @@ fn ticket_is_canceled_local_hardware(
     Ok(canceled)
 }
 
+fn slots_needed(exclusive: bool, cap: usize) -> usize {
+    if exclusive {
+        cap.max(1)
+    } else {
+        1
+    }
+}
+
 /// Evaluate whether `seq` can be granted right now given a consistent snapshot of `held`,
 /// `queued`, and `allocs`. Returns `Some((chosen_slots, backfilled_ahead_of, release_by))` if
 /// grantable, or `None` if blocked by active allocations or older FIFO waiters.
@@ -1999,36 +2035,96 @@ fn evaluate_grant_eligibility(
     queued: &[ResourceTicket],
     allocs: &HashMap<i64, HashMap<String, Vec<i64>>>,
 ) -> Option<(BTreeMap<String, Vec<i64>>, Option<i64>, Option<f64>)> {
+    evaluate_grant_eligibility_at(
+        ws,
+        seq,
+        canonical,
+        exclusive,
+        is_gate,
+        max_run_secs,
+        no_backfill,
+        stop_grace_secs,
+        gate_ancestors,
+        held,
+        queued,
+        allocs,
+        now_epoch(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn evaluate_grant_eligibility_at(
+    ws: &Workspace,
+    seq: i64,
+    canonical: &[String],
+    exclusive: bool,
+    is_gate: bool,
+    max_run_secs: Option<u64>,
+    no_backfill: bool,
+    stop_grace_secs: u64,
+    gate_ancestors: &HashSet<i64>,
+    held: &[ResourceTicket],
+    queued: &[ResourceTicket],
+    allocs: &HashMap<i64, HashMap<String, Vec<i64>>>,
+    now_ep: f64,
+) -> Option<(BTreeMap<String, Vec<i64>>, Option<i64>, Option<f64>)> {
     let mut chosen_slots: BTreeMap<String, Vec<i64>> = BTreeMap::new();
+    let mut free_by_res: HashMap<&str, usize> = HashMap::new();
     for res in canonical {
-        let cap = ws.resource_capacity(res) as i64;
+        let cap = ws.resource_capacity(res);
         let used: HashSet<i64> = allocs
             .values()
             .filter_map(|m| m.get(res))
             .flatten()
             .copied()
             .collect();
+        let free_count = cap.saturating_sub(used.len());
         if exclusive {
             if !used.is_empty() {
                 return None;
             }
-            chosen_slots.insert(res.clone(), (0..cap).collect());
+            chosen_slots.insert(res.clone(), (0..cap as i64).collect());
         } else {
-            let free = (0..cap).find(|s| !used.contains(s))?;
+            let free = (0..cap as i64).find(|s| !used.contains(s))?;
             chosen_slots.insert(res.clone(), vec![free]);
         }
+        free_by_res.insert(res.as_str(), free_count);
     }
 
-    let older_overlapping: Vec<&ResourceTicket> = queued
-        .iter()
-        .filter(|t| {
-            t.seq < seq
-                && !gate_ancestors.contains(&t.seq)
-                && t.resources.iter().any(|r| canonical.contains(r))
-        })
-        .collect();
+    // Per-resource contention check (#626):
+    // On a counting pool (e.g. `build` 1/5 or `kakapo` 0/3), if remaining free slots AFTER
+    // granting this ticket still cover the full slot demand of EVERY earlier queued ticket on
+    // that resource (`free_count >= my_need + reserved_by_older`), granting this ticket can NEVER
+    // delay any earlier waiter — even if this ticket has no `--max-run`. Only resources without
+    // surplus free capacity create contention requiring time-bounded conservative backfill.
+    let mut contending_older: Vec<&ResourceTicket> = Vec::new();
+    for res in canonical {
+        let cap = ws.resource_capacity(res);
+        let free_count = *free_by_res.get(res.as_str()).unwrap_or(&0);
+        let my_need = slots_needed(exclusive, cap);
+        let older_on_res: Vec<&ResourceTicket> = queued
+            .iter()
+            .filter(|t| {
+                t.seq < seq
+                    && !gate_ancestors.contains(&t.seq)
+                    && t.resources.contains(res)
+            })
+            .collect();
+        if older_on_res.is_empty() {
+            continue;
+        }
+        let reserved_by_older: usize = older_on_res
+            .iter()
+            .map(|t| slots_needed(t.exclusive, cap))
+            .fold(0usize, usize::saturating_add);
+        if free_count >= my_need.saturating_add(reserved_by_older) {
+            continue;
+        }
+        contending_older.extend(older_on_res);
+    }
+    contending_older.sort_by_key(|t| t.seq);
+    contending_older.dedup_by_key(|t| t.seq);
 
-    let now_ep = now_epoch();
     let hard_margin = stop_grace_secs as f64 + 5.0;
     let release_by = if no_backfill {
         None
@@ -2037,19 +2133,19 @@ fn evaluate_grant_eligibility(
     };
     let mut backfilled_ahead_of: Option<i64> = None;
 
-    if !older_overlapping.is_empty() {
+    if !contending_older.is_empty() {
         let my_rel = release_by?;
         if is_gate {
             return None;
         }
         let w_map = compute_blocking_deadlines(ws, held, queued, allocs, seq, now_ep);
-        for older in &older_overlapping {
+        for older in &contending_older {
             match w_map.get(&older.seq).copied().flatten() {
                 Some(deadline) if my_rel <= deadline => {}
                 _ => return None,
             }
         }
-        backfilled_ahead_of = Some(older_overlapping[0].seq);
+        backfilled_ahead_of = Some(contending_older[0].seq);
     }
 
     Some((chosen_slots, backfilled_ahead_of, release_by))
@@ -2283,8 +2379,107 @@ fn try_grant_ticket(
     }))
 }
 
-/// Compute W(T), the earliest time an older queued ticket T could possibly start,
-/// preserving the strict no-delay guarantee for bounded backfill.
+fn sort_dedup_times(times: &mut Vec<f64>) {
+    times.sort_by(|a, b| a.total_cmp(b));
+    times.dedup_by(|a, b| (*a - *b).abs() == 0.0);
+}
+
+/// Map each resource -> effective release epoch for every currently allocated slot (one entry per
+/// slot in `resource_allocations`). Zero-slot enclosed child tickets contribute nothing, while an
+/// exclusive holder spanning `cap` slots contributes `cap` entries. Unbounded or overdue holders
+/// clamp to `now_ep` (could release at any moment).
+fn build_held_slot_deadlines(
+    held: &[ResourceTicket],
+    allocs: &HashMap<i64, HashMap<String, Vec<i64>>>,
+    now_ep: f64,
+) -> HashMap<String, Vec<f64>> {
+    let held_rel: HashMap<i64, f64> = held
+        .iter()
+        .map(|h| {
+            let eff = h
+                .release_by_epoch
+                .filter(|v| v.is_finite())
+                .unwrap_or(now_ep)
+                .max(now_ep);
+            (h.seq, eff)
+        })
+        .collect();
+    let mut by_res: HashMap<String, Vec<f64>> = HashMap::new();
+    for (ticket_seq, res_map) in allocs {
+        let eff_rel = held_rel.get(ticket_seq).copied().unwrap_or(now_ep);
+        for (res, slots) in res_map {
+            let entry = by_res.entry(res.clone()).or_default();
+            for _ in 0..slots.len() {
+                entry.push(eff_rel);
+            }
+        }
+    }
+    by_res
+}
+
+/// Earliest time `t >= now_ep` when `cap - still_held(t) >= need` on a single resource.
+/// Automatically yields `min` across held slots for non-exclusive waiters on full pools and `max`
+/// across held slots for exclusive waiters.
+fn held_ready_time_on_res(
+    cap: usize,
+    need: usize,
+    held_slot_rels: &[f64],
+    now_ep: f64,
+) -> f64 {
+    let mut times = Vec::with_capacity(held_slot_rels.len() + 1);
+    times.push(now_ep);
+    times.extend_from_slice(held_slot_rels);
+    sort_dedup_times(&mut times);
+    for t in times {
+        let still_held = held_slot_rels.iter().filter(|&&r| r > t).count();
+        if cap.saturating_sub(still_held) >= need {
+            return t;
+        }
+    }
+    now_ep
+}
+
+/// Earliest time `t >= now_ep` when a single resource can satisfy `need` in FIFO order after
+/// currently-held slots and earlier queued waiters `(need_prev, W(prev))`.
+fn fifo_ready_time_on_res(
+    cap: usize,
+    need: usize,
+    held_slot_rels: &[f64],
+    prev_waits: &[(usize, f64)],
+    now_ep: f64,
+) -> f64 {
+    let mut times = Vec::with_capacity(held_slot_rels.len() + prev_waits.len() + 1);
+    times.push(now_ep);
+    times.extend_from_slice(held_slot_rels);
+    times.extend(prev_waits.iter().map(|&(_, w_prev)| w_prev));
+    sort_dedup_times(&mut times);
+    for t in times {
+        let still_held = held_slot_rels.iter().filter(|&&r| r > t).count();
+        let free_at = cap.saturating_sub(still_held);
+        let still_ahead = prev_waits
+            .iter()
+            .filter(|&&(_, w_prev)| w_prev > t)
+            .map(|&(n, _)| n)
+            .fold(0usize, usize::saturating_add);
+        if free_at >= need.saturating_add(still_ahead) {
+            return t;
+        }
+    }
+    now_ep
+}
+
+/// Compute W(T), the conservative backfill shadow start time for every older queued ticket
+/// `T.seq < before_seq`, preserving strict starvation-freedom (#626):
+/// - Across all resources in `T.resources`, takes the **maximum** ready time (T needs ALL of its
+///   resources simultaneously, so a bounded bottleneck like `sparks` or `export-mem` bounds T even
+///   if another resource is free or held by an unbounded/shorter lease).
+/// - Within a single resource, uses actual slot allocations in `allocs` (ignoring enclosed
+///   zero-slot child tickets) and honors `exclusive` vs counting-pool slots.
+/// - Accounts for earlier queued waiters on each resource without falsely treating surplus
+///   counting slots as blocking, and checks whether T itself could backfill ahead of earlier
+///   queued waiters at `t_held_all` so later tickets never steal a backfillable waiter's turn.
+/// - Returns `Some(deadline)` iff `deadline > now_ep`, or `None` when T could start immediately
+///   (or is blocked only by unbounded leases -> no conservative backfill past T).
 fn compute_blocking_deadlines(
     ws: &Workspace,
     held: &[ResourceTicket],
@@ -2293,67 +2488,230 @@ fn compute_blocking_deadlines(
     before_seq: i64,
     now_ep: f64,
 ) -> HashMap<i64, Option<f64>> {
+    let mut w_num: HashMap<i64, f64> = HashMap::new();
     let mut w: HashMap<i64, Option<f64>> = HashMap::new();
-    let mut older_queued: Vec<&ResourceTicket> = queued.iter().filter(|t| t.seq < before_seq).collect();
+    let held_by_res = build_held_slot_deadlines(held, allocs, now_ep);
+
+    let mut older_queued: Vec<&ResourceTicket> =
+        queued.iter().filter(|t| t.seq < before_seq).collect();
     older_queued.sort_by_key(|t| t.seq);
 
     for t in &older_queued {
-        // Check if any of T's required resources lack free capacity because of held leases
-        let mut blocker_deadlines: Vec<Option<f64>> = Vec::new();
+        let mut t_held_all = now_ep;
+        let mut t_fifo_all = now_ep;
+        let mut per_res_prev: Vec<(&str, Vec<(usize, f64)>)> =
+            Vec::with_capacity(t.resources.len());
+
         for res in &t.resources {
             let cap = ws.resource_capacity(res);
-            let used_count: usize = allocs
-                .values()
-                .filter_map(|m| m.get(res))
-                .map(Vec::len)
-                .sum();
-            let needs_wait = if t.exclusive { used_count > 0 } else { used_count >= cap };
-            if needs_wait {
-                for h in held {
-                    if h.resources.contains(res) {
-                        blocker_deadlines.push(h.release_by_epoch);
+            let need = slots_needed(t.exclusive, cap);
+            let rels = held_by_res.get(res.as_str()).map(Vec::as_slice).unwrap_or(&[]);
+
+            let r_held = held_ready_time_on_res(cap, need, rels, now_ep);
+            if r_held > t_held_all {
+                t_held_all = r_held;
+            }
+
+            let mut prev_waits: Vec<(usize, f64)> = Vec::new();
+            for prev in &older_queued {
+                if prev.seq >= t.seq {
+                    break;
+                }
+                if t.enclosing_gate_seq == Some(prev.seq) {
+                    continue;
+                }
+                if prev.resources.contains(res) {
+                    let prev_w = w_num.get(&prev.seq).copied().unwrap_or(now_ep);
+                    prev_waits.push((slots_needed(prev.exclusive, cap), prev_w));
+                }
+            }
+
+            let r_fifo = fifo_ready_time_on_res(cap, need, rels, &prev_waits, now_ep);
+            if r_fifo > t_fifo_all {
+                t_fifo_all = r_fifo;
+            }
+            per_res_prev.push((res.as_str(), prev_waits));
+        }
+
+        // If earlier queued waiters push T's FIFO start past T's held-slot ready time, check
+        // whether T itself could conservatively backfill ahead of those queued waiters earlier.
+        let mut w_val = t_fifo_all;
+        if t_fifo_all > t_held_all && !t.is_gate {
+            if let Some(m) = t.max_run_secs.filter(|&m| m >= 0) {
+                let dur = (m as f64) + (t.stop_grace_secs.max(0) as f64) + 5.0;
+                let mut cand_times = vec![t_held_all];
+                for (res, prev_waits) in &per_res_prev {
+                    if let Some(rels) = held_by_res.get(*res) {
+                        for &r in rels {
+                            if r > t_held_all && r < t_fifo_all {
+                                cand_times.push(r);
+                            }
+                        }
+                    }
+                    for &(_, w_prev) in prev_waits {
+                        if w_prev > t_held_all && w_prev < t_fifo_all {
+                            cand_times.push(w_prev);
+                        }
+                    }
+                }
+                sort_dedup_times(&mut cand_times);
+                for cand_t in cand_times {
+                    let can_bf_at_t = per_res_prev.iter().all(|(res, prev_waits)| {
+                        let cap = ws.resource_capacity(res);
+                        let need = slots_needed(t.exclusive, cap);
+                        let rels = held_by_res.get(*res).map(Vec::as_slice).unwrap_or(&[]);
+                        let still_held = rels.iter().filter(|&&r| r > cand_t).count();
+                        let free_at = cap.saturating_sub(still_held);
+                        let still_ahead: usize = prev_waits
+                            .iter()
+                            .filter(|&&(_, w_prev)| w_prev > cand_t)
+                            .map(|&(n, _)| n)
+                            .fold(0usize, usize::saturating_add);
+                        if free_at >= need.saturating_add(still_ahead) {
+                            return true;
+                        }
+                        prev_waits
+                            .iter()
+                            .filter(|&&(_, w_prev)| w_prev > cand_t)
+                            .all(|&(_, w_prev)| cand_t + dur <= w_prev)
+                    });
+                    if can_bf_at_t {
+                        w_val = cand_t;
+                        break;
                     }
                 }
             }
         }
-        if !blocker_deadlines.is_empty() {
-            // If any blocker is unbounded (None), T may wake any moment -> None (no backfill past T)
-            if blocker_deadlines.iter().any(Option::is_none) {
-                w.insert(t.seq, None);
-            } else {
-                let earliest = blocker_deadlines
-                    .into_iter()
-                    .flatten()
-                    .fold(f64::INFINITY, f64::min);
-                w.insert(t.seq, Some(earliest));
-            }
-            continue;
-        }
 
-        // All T's resources are physically free; check older queued tickets blocking T
-        let mut prev_blockers = Vec::new();
-        for prev in &older_queued {
-            if prev.seq >= t.seq {
-                break;
-            }
-            if prev.resources.iter().any(|r| t.resources.contains(r)) {
-                prev_blockers.push(w.get(&prev.seq).copied().flatten());
-            }
-        }
-        if prev_blockers.is_empty() {
-            // T could start right now
-            w.insert(t.seq, Some(now_ep));
-        } else if prev_blockers.iter().any(Option::is_none) {
-            w.insert(t.seq, None);
+        w_num.insert(t.seq, w_val);
+        if w_val > now_ep {
+            w.insert(t.seq, Some(w_val));
         } else {
-            let earliest = prev_blockers
-                .into_iter()
-                .flatten()
-                .fold(f64::INFINITY, f64::min);
-            w.insert(t.seq, Some(earliest));
+            w.insert(t.seq, None);
         }
     }
     w
+}
+
+/// Detect resources with free capacity whose FIFO head is a multi-resource ticket waiting on one
+/// or more other busy or contended resources (#626 Option c).
+fn compute_hol_blockers(
+    ws: &Workspace,
+    held: &[ResourceTicket],
+    queued: &[ResourceTicket],
+    allocs: &HashMap<i64, HashMap<String, Vec<i64>>>,
+    now_ep: f64,
+) -> HashMap<String, HolBlockerInfo> {
+    let mut out: HashMap<String, HolBlockerInfo> = HashMap::new();
+    if queued.is_empty() {
+        return out;
+    }
+
+    let mut used_by_res: HashMap<&str, usize> = HashMap::new();
+    for res_map in allocs.values() {
+        for (res, slots) in res_map {
+            *used_by_res.entry(res.as_str()).or_insert(0) += slots.len();
+        }
+    }
+
+    let mut sorted_queued: Vec<&ResourceTicket> = queued.iter().collect();
+    sorted_queued.sort_by_key(|t| t.seq);
+
+    let w_map = compute_blocking_deadlines(ws, held, queued, allocs, i64::MAX, now_ep);
+
+    let mut queued_by_res: HashMap<&str, Vec<&ResourceTicket>> = HashMap::new();
+    for t in &sorted_queued {
+        for r in &t.resources {
+            queued_by_res.entry(r.as_str()).or_default().push(*t);
+        }
+    }
+
+    for (res_name, q_list) in queued_by_res {
+        let cap = ws.resource_capacity(res_name);
+        let used = *used_by_res.get(res_name).unwrap_or(&0);
+        let free = cap.saturating_sub(used);
+        if free == 0 {
+            continue;
+        }
+        let Some(&head) = q_list.first() else {
+            continue;
+        };
+        if head.resources.len() <= 1 {
+            continue;
+        }
+        // Only flag HOL blocking on `res_name` when `res_name` itself has enough free capacity
+        // for `head`, so the reason `head` cannot start is genuinely another resource.
+        if free < slots_needed(head.exclusive, cap) {
+            continue;
+        }
+
+        let mut waiting_on = Vec::new();
+        for other in &head.resources {
+            if other == res_name {
+                continue;
+            }
+            let other_cap = ws.resource_capacity(other);
+            let other_used = *used_by_res.get(other.as_str()).unwrap_or(&0);
+            let other_free = other_cap.saturating_sub(other_used);
+            let head_need_other = slots_needed(head.exclusive, other_cap);
+            let reserved_before_head: usize = sorted_queued
+                .iter()
+                .take_while(|prev| prev.seq < head.seq)
+                .filter(|prev| {
+                    head.enclosing_gate_seq != Some(prev.seq) && prev.resources.contains(other)
+                })
+                .map(|prev| slots_needed(prev.exclusive, other_cap))
+                .fold(0usize, usize::saturating_add);
+            if other_free < head_need_other.saturating_add(reserved_before_head) {
+                waiting_on.push(other.clone());
+            }
+        }
+        if waiting_on.is_empty() {
+            continue;
+        }
+
+        let earliest_start_epoch = w_map
+            .get(&head.seq)
+            .copied()
+            .flatten()
+            .map(|ep| ep.ceil() as i64);
+        out.insert(
+            res_name.to_string(),
+            HolBlockerInfo {
+                head_seq: head.seq,
+                head_owner: head.owner.clone(),
+                waiting_on,
+                blocked_behind: q_list.len().saturating_sub(1),
+                earliest_start_epoch,
+            },
+        );
+    }
+
+    out
+}
+
+/// Read-only HOL-blocking snapshot for scheduling pokes (never writes or reaps SQLite).
+pub(crate) fn hol_blockers_readonly(
+    ws: &Workspace,
+    conn: &Connection,
+) -> HashMap<String, HolBlockerInfo> {
+    let Ok(active) = load_active_tickets(conn) else {
+        return HashMap::new();
+    };
+    let Ok(allocs) = load_allocations(conn) else {
+        return HashMap::new();
+    };
+    let held: Vec<ResourceTicket> = active
+        .iter()
+        .filter(|t| t.state == "held")
+        .cloned()
+        .collect();
+    let queued: Vec<ResourceTicket> = active
+        .iter()
+        .filter(|t| t.state == "queued")
+        .cloned()
+        .collect();
+    compute_hol_blockers(ws, &held, &queued, &allocs, now_epoch())
 }
 
 fn release_ticket_once(conn: &mut Connection, seq: i64) -> Result<()> {
@@ -4786,5 +5144,516 @@ max_mem_psi_avg10 = 100.0
         tx.rollback().unwrap();
         assert_eq!(swarm576_pr2_ticket_state(&contender, 1), before);
         assert!(contender.is_autocommit());
+    }
+
+    fn make_swarm626_workspace() -> (tempfile::TempDir, Workspace) {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        std::fs::create_dir_all(repo.join("peerswarm.state/work")).unwrap();
+        std::fs::write(
+            repo.join("peerswarm.toml"),
+            r#"
+[project]
+name = "swarm626-unit"
+master = "agy"
+
+[telemetry]
+host_aliases = { local = "raptor" }
+
+[peers.agy]
+cli = "agy"
+vendor = "google"
+model = "gemini-4-neon-xhigh"
+
+[resources]
+order = ["sparks", "gpu0", "gpu1", "kakapo", "build", "export-mem"]
+
+[resources.definitions.sparks]
+capacity = 1
+
+[resources.definitions.gpu0]
+capacity = 1
+
+[resources.definitions.gpu1]
+capacity = 1
+
+[resources.definitions.kakapo]
+capacity = 3
+ssh_host = "kakapo"
+
+[resources.definitions.build]
+capacity = 5
+
+[resources.definitions.export-mem]
+capacity = 1
+"#,
+        )
+        .unwrap();
+        let ws = Workspace::load_from_root(repo).unwrap();
+        (tmp, ws)
+    }
+
+    fn make_ticket(
+        seq: i64,
+        resources: &[&str],
+        exclusive: bool,
+        state: &str,
+        owner: &str,
+        max_run_secs: Option<i64>,
+        stop_grace_secs: i64,
+        release_by_epoch: Option<f64>,
+    ) -> ResourceTicket {
+        ResourceTicket {
+            seq,
+            resources: resources.iter().map(|s| (*s).to_string()).collect(),
+            exclusive,
+            is_gate: false,
+            state: state.to_string(),
+            pid: 1,
+            pid_start_ticks: 1,
+            owner: owner.to_string(),
+            command: "test-cmd".to_string(),
+            max_run_secs,
+            stop_grace_secs,
+            release_by_epoch,
+            backfilled_ahead_of: None,
+            enclosing_gate_seq: None,
+            fenced_job_id: None,
+            job_id: None,
+            task: None,
+            branch: None,
+            sha: None,
+            created_at: "2026-12-11T12:00:00Z".to_string(),
+            granted_at: (state == "held").then(|| "2026-12-11T12:00:00Z".to_string()),
+            released_at: None,
+        }
+    }
+
+    fn alloc_slots(
+        allocs: &mut HashMap<i64, HashMap<String, Vec<i64>>>,
+        seq: i64,
+        res: &str,
+        slots: Vec<i64>,
+    ) {
+        allocs
+            .entry(seq)
+            .or_default()
+            .insert(res.to_string(), slots);
+    }
+
+    #[test]
+    fn swarm626_multiresource_backfill_kakapo_and_gpu0_and_starvation_bounds() {
+        let (_tmp, ws) = make_swarm626_workspace();
+        let now = 1_800_000_000.0;
+
+        // (a) Incident 1: sparks held (rel_in=3600s), H (#2, #3) queued on sparks+kakapo,
+        //     T (#4) requests kakapo --exclusive --max-run 1800 -> backfills immediately!
+        let h_sparks = make_ticket(1, &["sparks"], false, "held", "claude", Some(3600), 80, Some(now + 3600.0));
+        let q_dist1 = make_ticket(2, &["sparks", "kakapo"], false, "queued", "wip-distribute", Some(600), 80, None);
+        let q_dist2 = make_ticket(3, &["sparks", "kakapo"], false, "queued", "wip-distribute", Some(600), 80, None);
+        let q_kakapo_excl = make_ticket(4, &["kakapo"], true, "queued", "codex", Some(1800), 80, None);
+        let mut allocs = HashMap::new();
+        alloc_slots(&mut allocs, 1, "sparks", vec![0]);
+
+        let (slots, bf, rel) = evaluate_grant_eligibility_at(
+            &ws,
+            4,
+            &["kakapo".into()],
+            true,
+            false,
+            Some(1800),
+            false,
+            80,
+            &HashSet::new(),
+            &[h_sparks.clone()],
+            &[q_dist1.clone(), q_dist2.clone(), q_kakapo_excl],
+            &allocs,
+            now,
+        )
+        .expect("(a) kakapo --exclusive --max-run 1800 must backfill ahead of sparks+kakapo");
+        assert_eq!(slots.get("kakapo"), Some(&vec![0, 1, 2]));
+        assert_eq!(bf, Some(2));
+        assert_eq!(rel, Some(now + 1885.0));
+
+        // (b) Incident 2: sparks held (rel_in=3600s), H (#2) queued on sparks+gpu0,
+        //     T (#3) requests gpu0 --max-run 1800 -> backfills immediately on idle gpu0!
+        let q_sparks_gpu0 = make_ticket(2, &["sparks", "gpu0"], false, "queued", "agy", Some(2400), 80, None);
+        let q_gpu0 = make_ticket(3, &["gpu0"], false, "queued", "claude", Some(1800), 80, None);
+        let (slots_g, bf_g, _) = evaluate_grant_eligibility_at(
+            &ws,
+            3,
+            &["gpu0".into()],
+            false,
+            false,
+            Some(1800),
+            false,
+            80,
+            &HashSet::new(),
+            &[h_sparks.clone()],
+            &[q_sparks_gpu0.clone(), q_gpu0.clone()],
+            &allocs,
+            now,
+        )
+        .expect("(b) gpu0 --max-run 1800 must backfill ahead of sparks+gpu0");
+        assert_eq!(slots_g.get("gpu0"), Some(&vec![0]));
+        assert_eq!(bf_g, Some(2));
+
+        // (c) Starvation-freedom negative: sparks held only rel_in=600s, H queued sparks+gpu0,
+        //     T (gpu0 --max-run 1800) exceeds rel_in -> MUST NOT jump ahead of H!
+        let h_short_sparks = make_ticket(1, &["sparks"], false, "held", "claude", Some(600), 80, Some(now + 600.0));
+        assert!(
+            evaluate_grant_eligibility_at(
+                &ws,
+                3,
+                &["gpu0".into()],
+                false,
+                false,
+                Some(1800),
+                false,
+                80,
+                &HashSet::new(),
+                &[h_short_sparks],
+                &[q_sparks_gpu0.clone(), q_gpu0.clone()],
+                &allocs,
+                now,
+            )
+            .is_none(),
+            "(c) max_run exceeding bottleneck rel_in must NOT backfill"
+        );
+
+        // Exact boundary check: stop_grace=80 + 5 = 85; max_run=1800 -> rel_by=now+1885.
+        let h_exact = make_ticket(1, &["sparks"], false, "held", "claude", Some(1800), 80, Some(now + 1885.0));
+        assert!(
+            evaluate_grant_eligibility_at(
+                &ws, 3, &["gpu0".into()], false, false, Some(1800), false, 80,
+                &HashSet::new(), &[h_exact], &[q_sparks_gpu0.clone(), q_gpu0.clone()], &allocs, now,
+            )
+            .is_some(),
+            "exact boundary my_rel == earliest_start must fit"
+        );
+        let h_one_short = make_ticket(1, &["sparks"], false, "held", "claude", Some(1800), 80, Some(now + 1884.0));
+        assert!(
+            evaluate_grant_eligibility_at(
+                &ws, 3, &["gpu0".into()], false, false, Some(1800), false, 80,
+                &HashSet::new(), &[h_one_short], &[q_sparks_gpu0.clone(), q_gpu0.clone()], &allocs, now,
+            )
+            .is_none(),
+            "1s past earliest_start must NOT backfill"
+        );
+
+        // (d) --no-backfill negative: T with no_backfill=true MUST NOT backfill!
+        assert!(
+            evaluate_grant_eligibility_at(
+                &ws,
+                3,
+                &["gpu0".into()],
+                false,
+                false,
+                Some(60),
+                true,
+                80,
+                &HashSet::new(),
+                &[h_sparks.clone()],
+                &[q_sparks_gpu0.clone(), q_gpu0.clone()],
+                &allocs,
+                now,
+            )
+            .is_none(),
+            "(d) --no-backfill must never backfill into a contended slot"
+        );
+        // Gates also must not backfill.
+        assert!(
+            evaluate_grant_eligibility_at(
+                &ws,
+                3,
+                &["gpu0".into()],
+                false,
+                true,
+                Some(60),
+                false,
+                80,
+                &HashSet::new(),
+                &[h_sparks],
+                &[q_sparks_gpu0, q_gpu0],
+                &allocs,
+                now,
+            )
+            .is_none(),
+            "gate must never backfill into a contended slot"
+        );
+    }
+
+    #[test]
+    fn swarm626_counting_pool_surplus_grants_without_max_run_and_protects_reserved_slots() {
+        let (_tmp, ws) = make_swarm626_workspace();
+        let now = 1_800_000_000.0;
+
+        // (e) Incident 3: build (cap=5) + export-mem (cap=1):
+        //     #1 holds build+export-mem (rel_in=7h); #2, #3 queued on build+export-mem.
+        //     build has 4 free slots; #2+#3 need 2 slots -> 2 surplus slots available!
+        let h1 = make_ticket(
+            1,
+            &["build", "export-mem"],
+            false,
+            "held",
+            "claude",
+            Some(25200),
+            80,
+            Some(now + 25200.0),
+        );
+        let q2 = make_ticket(2, &["build", "export-mem"], false, "queued", "agy", Some(21600), 80, None);
+        let q3 = make_ticket(3, &["build", "export-mem"], false, "queued", "agy", Some(21600), 80, None);
+        let q4 = make_ticket(4, &["build"], false, "queued", "agy", None, 80, None);
+
+        let mut held = vec![h1];
+        let mut allocs = HashMap::new();
+        alloc_slots(&mut allocs, 1, "build", vec![0]);
+        alloc_slots(&mut allocs, 1, "export-mem", vec![0]);
+
+        // Unbounded T (#4) granted on surplus slot 1 (leaves 3 free >= 2 reserved)!
+        let (slots4, bf4, rel4) = evaluate_grant_eligibility_at(
+            &ws, 4, &["build".into()], false, false, None, false, 80,
+            &HashSet::new(), &held, &[q2.clone(), q3.clone(), q4], &allocs, now,
+        )
+        .expect("surplus build slot must grant immediately even without --max-run");
+        assert_eq!(slots4.get("build"), Some(&vec![1]));
+        assert_eq!(bf4, None, "surplus grant does not borrow from earlier waiters");
+        assert_eq!(rel4, None);
+
+        // Commit #4 as held, then unbounded #5 also fits on surplus slot 2 (leaves 2 free == 2 reserved)!
+        held.push(make_ticket(4, &["build"], false, "held", "agy", None, 80, None));
+        alloc_slots(&mut allocs, 4, "build", vec![1]);
+        let q5 = make_ticket(5, &["build"], false, "queued", "agy", None, 80, None);
+        let (slots5, bf5, _) = evaluate_grant_eligibility_at(
+            &ws, 5, &["build".into()], false, false, None, false, 80,
+            &HashSet::new(), &held, &[q2.clone(), q3.clone(), q5], &allocs, now,
+        )
+        .expect("second surplus build slot must still grant without --max-run");
+        assert_eq!(slots5.get("build"), Some(&vec![2]));
+        assert_eq!(bf5, None);
+
+        // Commit #5 as held -> now 3/5 held (2 free == 2 reserved for #2+#3).
+        // Unbounded #6 MUST BE BLOCKED so #2 and #3's slots stay reserved!
+        held.push(make_ticket(5, &["build"], false, "held", "agy", None, 80, None));
+        alloc_slots(&mut allocs, 5, "build", vec![2]);
+        let q6 = make_ticket(6, &["build"], false, "queued", "agy", None, 80, None);
+        assert!(
+            evaluate_grant_eligibility_at(
+                &ws, 6, &["build".into()], false, false, None, false, 80,
+                &HashSet::new(), &held, &[q2.clone(), q3.clone(), q6], &allocs, now,
+            )
+            .is_none(),
+            "unbounded build request MUST block once only reserved slots remain"
+        );
+
+        // Yet a bounded #7 (--max-run 1800) CAN still backfill into slot 3 because export-mem
+        // won't free for 7h!
+        let q7 = make_ticket(7, &["build"], false, "queued", "codex", Some(1800), 80, None);
+        let (slots7, bf7, _) = evaluate_grant_eligibility_at(
+            &ws, 7, &["build".into()], false, false, Some(1800), false, 80,
+            &HashSet::new(), &held, &[q2.clone(), q3.clone(), q7], &allocs, now,
+        )
+        .expect("bounded build request must backfill into reserved slot while export-mem is held 7h");
+        assert_eq!(slots7.get("build"), Some(&vec![3]));
+        assert_eq!(bf7, Some(2));
+
+        // Exclusive earlier waiter on a counting pool leaves ZERO surplus slots.
+        let q_excl = make_ticket(2, &["sparks", "kakapo"], true, "queued", "codex", Some(600), 80, None);
+        let q_shared = make_ticket(3, &["kakapo"], false, "queued", "agy", None, 80, None);
+        let mut allocs_k = HashMap::new();
+        let h_sparks = make_ticket(1, &["sparks"], false, "held", "claude", Some(3600), 80, Some(now + 3600.0));
+        alloc_slots(&mut allocs_k, 1, "sparks", vec![0]);
+        assert!(
+            evaluate_grant_eligibility_at(
+                &ws, 3, &["kakapo".into()], false, false, None, false, 80,
+                &HashSet::new(), &[h_sparks], &[q_excl, q_shared], &allocs_k, now,
+            )
+            .is_none(),
+            "exclusive earlier waiter reserves all counting-pool slots (no unbounded surplus)"
+        );
+    }
+
+    #[test]
+    fn swarm626_multi_bottleneck_max_enclosed_child_and_backfillable_waiter_soundness() {
+        let (_tmp, ws) = make_swarm626_workspace();
+        let now = 1_800_000_000.0;
+
+        // 1. Multi-bottleneck MAX across resources:
+        //    sparks held bounded (3600s), gpu1 held UNBOUNDED (None) or short (60s),
+        //    H (#3) wants sparks+gpu0+gpu1 -> H cannot start before sparks (3600s)!
+        //    Also include an enclosed zero-slot child (#4) on sparks with release_by=None ->
+        //    MUST NOT poison W(#3)!
+        let h_sparks = make_ticket(1, &["sparks"], false, "held", "claude", Some(3600), 80, Some(now + 3600.0));
+        let h_gpu1_unbounded = make_ticket(2, &["gpu1"], false, "held", "codex", None, 80, None);
+        let mut h_child = make_ticket(4, &["sparks"], false, "held", "child", None, 80, None);
+        h_child.enclosing_gate_seq = Some(1);
+        let q_multi = make_ticket(3, &["sparks", "gpu0", "gpu1"], false, "queued", "agy", Some(1200), 80, None);
+        let q_gpu0 = make_ticket(5, &["gpu0"], false, "queued", "claude", Some(1800), 80, None);
+
+        let mut allocs = HashMap::new();
+        alloc_slots(&mut allocs, 1, "sparks", vec![0]);
+        alloc_slots(&mut allocs, 2, "gpu1", vec![0]);
+        // Note: h_child (#4) intentionally has ZERO rows in `allocs` (enclosed child!).
+
+        let w = compute_blocking_deadlines(
+            &ws,
+            &[h_sparks.clone(), h_gpu1_unbounded.clone(), h_child.clone()],
+            &[q_multi.clone(), q_gpu0.clone()],
+            &allocs,
+            5,
+            now,
+        );
+        assert_eq!(w.get(&3), Some(&Some(now + 3600.0)));
+        assert!(
+            evaluate_grant_eligibility_at(
+                &ws, 5, &["gpu0".into()], false, false, Some(1800), false, 80,
+                &HashSet::new(),
+                &[h_sparks, h_gpu1_unbounded, h_child],
+                &[q_multi, q_gpu0],
+                &allocs,
+                now,
+            )
+            .is_some(),
+            "bounded sparks bottleneck (3600s) dominates unbounded gpu1 + enclosed child on sparks"
+        );
+
+        // 2. Backfillable queued waiter protection:
+        //    #1 holds gpu1 (3600s); sparks & gpu0 are FREE.
+        //    #2 queued on sparks+gpu1 (W=#2 = now+3600).
+        //    #3 queued on sparks+gpu0 with max_run=600 (CAN backfill ahead of #2 RIGHT NOW!).
+        //    #4 (gpu0, max_run=1800) MUST NOT steal gpu0 from #3!
+        let h_gpu1 = make_ticket(1, &["gpu1"], false, "held", "claude", Some(3600), 80, Some(now + 3600.0));
+        let mut allocs2 = HashMap::new();
+        alloc_slots(&mut allocs2, 1, "gpu1", vec![0]);
+        let q2 = make_ticket(2, &["sparks", "gpu1"], false, "queued", "agy", Some(1200), 80, None);
+        let q3_short = make_ticket(3, &["sparks", "gpu0"], false, "queued", "codex", Some(600), 80, None);
+        let q4 = make_ticket(4, &["gpu0"], false, "queued", "claude", Some(1800), 80, None);
+        assert!(
+            evaluate_grant_eligibility_at(
+                &ws, 4, &["gpu0".into()], false, false, Some(1800), false, 80,
+                &HashSet::new(), &[h_gpu1.clone()], &[q2.clone(), q3_short, q4.clone()], &allocs2, now,
+            )
+            .is_none(),
+            "must NOT steal gpu0 from queued #3 that can itself backfill right now"
+        );
+
+        // Whereas if #3 has max_run=7200 (CANNOT backfill ahead of #2), #4 CAN safely backfill!
+        let q3_long = make_ticket(3, &["sparks", "gpu0"], false, "queued", "codex", Some(7200), 80, None);
+        assert!(
+            evaluate_grant_eligibility_at(
+                &ws, 4, &["gpu0".into()], false, false, Some(1800), false, 80,
+                &HashSet::new(), &[h_gpu1], &[q2, q3_long, q4], &allocs2, now,
+            )
+            .is_some(),
+            "when #3 cannot backfill ahead of #2 (7200s > 3600s), #4 may safely backfill on gpu0"
+        );
+
+        // 3. Counting-pool non-blocking prev protection:
+        //    #1 holds export-mem (3600s); build (cap=5) and gpu0 are FREE.
+        //    #2 queued on build+export-mem (W=#2 = now+3600).
+        //    #3 queued on build+gpu0 (does NOT wait on #2 because build has 5 free slots!).
+        //    #4 (gpu0, max_run=1800) MUST NOT falsely think #3 is blocked by #2!
+        let h_em = make_ticket(1, &["export-mem"], false, "held", "claude", Some(3600), 80, Some(now + 3600.0));
+        let mut allocs3 = HashMap::new();
+        alloc_slots(&mut allocs3, 1, "export-mem", vec![0]);
+        let q_em = make_ticket(2, &["build", "export-mem"], false, "queued", "agy", Some(1200), 80, None);
+        let q_bg = make_ticket(3, &["build", "gpu0"], false, "queued", "codex", None, 80, None);
+        let q_g = make_ticket(4, &["gpu0"], false, "queued", "claude", Some(1800), 80, None);
+        assert!(
+            evaluate_grant_eligibility_at(
+                &ws, 4, &["gpu0".into()], false, false, Some(1800), false, 80,
+                &HashSet::new(), &[h_em], &[q_em, q_bg, q_g], &allocs3, now,
+            )
+            .is_none(),
+            "must NOT steal gpu0 from #3 when build has surplus slots so #3 is runnable now"
+        );
+    }
+
+    #[test]
+    fn swarm626_hol_blocked_observability_in_resource_status() {
+        let (_tmp, ws) = make_swarm626_workspace();
+        let mut conn = crate::db::open_workspace_db(&ws).unwrap();
+        let live_child = SleepChildGuard::spawn();
+        let rel_ep = now_epoch() + 3600.0;
+
+        // #1 holds sparks (bounded 3600s) + #2 holds build+export-mem (unbounded).
+        conn.execute(
+            "INSERT INTO resource_tickets (
+                seq, resources_json, exclusive, is_gate, state, pid, pid_start_ticks,
+                owner, command, max_run_secs, stop_grace_secs, release_by_epoch, created_at, granted_at
+             ) VALUES (1, '[\"sparks\"]', 0, 0, 'held', ?1, ?2, 'claude', 'run', 3600, 80, ?3, ?4, ?4)",
+            params![live_child.pid, live_child.ticks, rel_ep, now_iso()],
+        ).unwrap();
+        conn.execute(
+            "INSERT INTO resource_allocations (ticket_seq, resource, slot_index) VALUES (1, 'sparks', 0)",
+            [],
+        ).unwrap();
+
+        conn.execute(
+            "INSERT INTO resource_tickets (
+                seq, resources_json, exclusive, is_gate, state, pid, pid_start_ticks,
+                owner, command, created_at, granted_at
+             ) VALUES (2, '[\"build\",\"export-mem\"]', 0, 0, 'held', ?1, ?2, 'claude', 'export', ?3, ?3)",
+            params![live_child.pid, live_child.ticks, now_iso()],
+        ).unwrap();
+        conn.execute(
+            "INSERT INTO resource_allocations (ticket_seq, resource, slot_index) VALUES (2, 'build', 0)",
+            [],
+        ).unwrap();
+        conn.execute(
+            "INSERT INTO resource_allocations (ticket_seq, resource, slot_index) VALUES (2, 'export-mem', 0)",
+            [],
+        ).unwrap();
+
+        // Queued multi-resource heads + followers:
+        // #3: sparks+kakapo (HOL-blocks idle kakapo 0/3)
+        // #4: kakapo exclusive (queued behind #3)
+        // #5: sparks+gpu0 (HOL-blocks idle gpu0 0/1)
+        // #6: build+export-mem (HOL-blocks build 1/5)
+        // #7: gpu1 single-resource queued (NOT multi-resource -> must NOT flag HOL-blocked)
+        for (seq, res_json, excl, owner) in [
+            (3, r#"["sparks","kakapo"]"#, 0, "wip-distribute"),
+            (4, r#"["kakapo"]"#, 1, "codex"),
+            (5, r#"["sparks","gpu0"]"#, 0, "agy"),
+            (6, r#"["build","export-mem"]"#, 0, "agy"),
+            (7, r#"["gpu1"]"#, 0, "claude"),
+        ] {
+            conn.execute(
+                "INSERT INTO resource_tickets (
+                    seq, resources_json, exclusive, is_gate, state, pid, pid_start_ticks,
+                    owner, command, created_at
+                 ) VALUES (?1, ?2, ?3, 0, 'queued', ?4, ?5, ?6, 'cmd', ?7)",
+                params![seq, res_json, excl, live_child.pid, live_child.ticks, owner, now_iso()],
+            ).unwrap();
+        }
+
+        let rep = resource_status(&ws, &mut conn).unwrap();
+        let by_name: HashMap<&str, &ResourceStatusEntry> =
+            rep.resources.iter().map(|r| (r.name.as_str(), r)).collect();
+
+        // kakapo (0/3): HOL-blocked by #3 waiting on sparks, 1 queued behind, finite earliest_start
+        let kakapo_hol = by_name["kakapo"].hol_blocked.as_ref().expect("kakapo must report HOL-blocked");
+        assert_eq!(kakapo_hol.head_seq, 3);
+        assert_eq!(kakapo_hol.waiting_on, vec!["sparks".to_string()]);
+        assert_eq!(kakapo_hol.blocked_behind, 1);
+        assert!(kakapo_hol.earliest_start_epoch.is_some());
+
+        // gpu0 (0/1): HOL-blocked by #5 waiting on sparks, 0 queued behind
+        let gpu0_hol = by_name["gpu0"].hol_blocked.as_ref().expect("gpu0 must report HOL-blocked");
+        assert_eq!(gpu0_hol.head_seq, 5);
+        assert_eq!(gpu0_hol.waiting_on, vec!["sparks".to_string()]);
+        assert_eq!(gpu0_hol.blocked_behind, 0);
+        assert!(gpu0_hol.earliest_start_epoch.is_some());
+
+        // build (1/5): HOL-blocked by #6 waiting on export-mem (unbounded -> earliest_start None)
+        let build_hol = by_name["build"].hol_blocked.as_ref().expect("build must report HOL-blocked");
+        assert_eq!(build_hol.head_seq, 6);
+        assert_eq!(build_hol.waiting_on, vec!["export-mem".to_string()]);
+        assert_eq!(build_hol.earliest_start_epoch, None);
+
+        // Full or single-resource queues must NOT report HOL-blocked!
+        assert!(by_name["sparks"].hol_blocked.is_none());
+        assert!(by_name["export-mem"].hol_blocked.is_none());
+        assert!(by_name["gpu1"].hol_blocked.is_none());
     }
 }

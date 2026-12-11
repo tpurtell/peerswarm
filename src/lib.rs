@@ -4621,7 +4621,9 @@ fn print_exclusive_hosts_table(rep: &resource::ExclusiveHostsReport) {
     }
 }
 
-fn print_resource_table(rep: &resource::ResourceStatusReport) {
+fn format_resource_table(rep: &resource::ResourceStatusReport) -> String {
+    let mut out = String::new();
+    let now_ep = models::now_epoch();
     for r in &rep.resources {
         let host_tag = format!("[{}]", r.host);
         let holders: Vec<String> = r
@@ -4630,7 +4632,7 @@ fn print_resource_table(rep: &resource::ResourceStatusReport) {
             .map(|h| {
                 let bound = h
                     .release_by_epoch
-                    .map(|e| format!(" rel_in={}s", (e - models::now_epoch()).max(0.0) as i64))
+                    .map(|e| format!(" rel_in={}s", (e - now_ep).max(0.0) as i64))
                     .unwrap_or_default();
                 // N4: show `@host` only when the owning job's host is actually known; never
                 // attribute an ad-hoc coordinator-side holder to the remote resource's host.
@@ -4661,16 +4663,40 @@ fn print_resource_table(rep: &resource::ResourceStatusReport) {
                 format!("#{}({}{})", q.seq, q.owner, host_suffix)
             })
             .collect();
-        println!(
-            "  {:<12} {:<11} {}/{} held=[{}] queued=[{}]",
+        let hol_suffix = match &r.hol_blocked {
+            Some(hol) => {
+                let mut detail = format!(
+                    "HOL-blocked by #{} waiting on {}",
+                    hol.head_seq,
+                    hol.waiting_on.join("+")
+                );
+                if let Some(ep) = hol.earliest_start_epoch {
+                    let rem = (ep as f64 - now_ep).max(0.0) as i64;
+                    detail.push_str(&format!(" (backfill window ~{}s)", rem));
+                }
+                if hol.blocked_behind > 0 {
+                    detail.push_str(&format!(", {} queued behind", hol.blocked_behind));
+                }
+                format!(" [{detail}]")
+            }
+            None => String::new(),
+        };
+        out.push_str(&format!(
+            "  {:<12} {:<11} {}/{} held=[{}] queued=[{}]{}\n",
             r.name,
             host_tag,
             r.held_slots,
             r.capacity,
             holders.join(", "),
-            queued.join(", ")
-        );
+            queued.join(", "),
+            hol_suffix
+        ));
     }
+    out
+}
+
+fn print_resource_table(rep: &resource::ResourceStatusReport) {
+    print!("{}", format_resource_table(rep));
 }
 
 /// Item #72 (`[N1]` / Review #182 `[N2]`): Runs single-threaded BEFORE `main()` and BEFORE
@@ -5119,6 +5145,59 @@ exclusive_default = true
         assert_eq!(
             codex_count, 0,
             "codex peer must remain unsynced after DB-open BUSY timeout"
+        );
+    }
+
+    #[test]
+    fn format_resource_table_surfaces_hol_blocked_annotation() {
+        let now_ep = models::now_epoch();
+        let rep = resource::ResourceStatusReport {
+            reaped: 0,
+            resources: vec![
+                resource::ResourceStatusEntry {
+                    name: "sparks".into(),
+                    host: "raptor".into(),
+                    ssh_host: None,
+                    default_build_jobs: None,
+                    pressure_check: false,
+                    capacity: 1,
+                    held_slots: 1,
+                    description: String::new(),
+                    holders: vec![],
+                    queued: vec![],
+                    hol_blocked: None,
+                },
+                resource::ResourceStatusEntry {
+                    name: "kakapo".into(),
+                    host: "kakapo".into(),
+                    ssh_host: Some("kakapo".into()),
+                    default_build_jobs: None,
+                    pressure_check: false,
+                    capacity: 3,
+                    held_slots: 0,
+                    description: String::new(),
+                    holders: vec![],
+                    queued: vec![],
+                    hol_blocked: Some(resource::HolBlockerInfo {
+                        head_seq: 15086,
+                        head_owner: "wip-distribute".into(),
+                        waiting_on: vec!["sparks".into()],
+                        blocked_behind: 1,
+                        earliest_start_epoch: Some((now_ep + 3600.0) as i64),
+                    }),
+                },
+            ],
+        };
+        let rendered = format_resource_table(&rep);
+        let lines: Vec<&str> = rendered.lines().collect();
+        assert_eq!(lines.len(), 2);
+        assert!(!lines[0].contains("HOL-blocked"), "busy sparks line must stay clean: {}", lines[0]);
+        assert!(
+            lines[1].contains("HOL-blocked by #15086 waiting on sparks")
+                && lines[1].contains("backfill window ~")
+                && lines[1].contains("1 queued behind"),
+            "idle HOL-blocked line must explain head, bottleneck, backfill window, and depth: {}",
+            lines[1]
         );
     }
 }
