@@ -20989,17 +20989,18 @@ model = "opus"
         msg_e3.contains("third_party/outer") && msg_e3.contains("local-only commit"),
         "(e3) expected private branch refusal, got: {msg_e3}"
     );
-    // (e4 - Review #175 B1) Private local tag inside submodule (no branch, HEAD back at upstream!)
-    // MUST NOT be treated as external retention — MUST be refused!
+    // (e4 - Review #175 B1 + Item #621) Private local tag inside submodule MUST NOT count as
+    // external retention (`--tags` is never on the `--not` side) — tagging an unpushed local
+    // branch MUST STILL be refused!
     run_git(&outer_dir, &["tag", "private-sub-tag", "private-sub-branch"]);
-    run_git(&outer_dir, &["branch", "-D", "private-sub-branch"]);
     let err_e4 = remove_wt(&ws, &conn, "sub-guard", false)
         .expect_err("(e4) private submodule tag MUST NOT count as external retention");
     let msg_e4 = format!("{err_e4:#}");
     assert!(
         msg_e4.contains("third_party/outer") && msg_e4.contains("local-only commit"),
-        "(e4) expected private tag refusal, got: {msg_e4}"
+        "(e4) expected private tag non-exemption refusal, got: {msg_e4}"
     );
+    run_git(&outer_dir, &["branch", "-D", "private-sub-branch"]);
     run_git(&outer_dir, &["tag", "-d", "private-sub-tag"]);
 
     // (e5 - Review #175 I1) Ignored untracked file inside submodule MUST be refused without
@@ -21142,6 +21143,339 @@ model = "opus"
         "(i) expected durable-reachability refusal naming {loose_sha}, got: {msg_off}"
     );
     remove_wt(&ws, &conn, "sub-offline", true).unwrap();
+}
+
+#[test]
+fn test_item621_worktree_remove_and_gc_ignore_stale_and_offbranch_submodule_tags() {
+    let tmp = TempDir::new().unwrap();
+    let tmp_canon = tmp.path().canonicalize().unwrap();
+    let fixture_home = tmp_canon.join("fixture-home");
+    std::fs::create_dir_all(&fixture_home).unwrap();
+
+    let sub_upstream = tmp_canon.join("tool-eval-bench-upstream");
+    let root = tmp_canon.join("super-repo");
+
+    let run_git = |dir: &Path, args: &[&str]| -> String {
+        let out = Command::new("git")
+            .env("HOME", &fixture_home)
+            .env("GIT_AUTHOR_NAME", "PeerSwarm Test")
+            .env("GIT_AUTHOR_EMAIL", "test@peerswarm.local")
+            .env("GIT_COMMITTER_NAME", "PeerSwarm Test")
+            .env("GIT_COMMITTER_EMAIL", "test@peerswarm.local")
+            .args(args)
+            .current_dir(dir)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {:?} in {} failed:\nstdout={}\nstderr={}",
+            args,
+            dir.display(),
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+
+    // 1. Build submodule upstream with:
+    //    - `base_sha` on `main`
+    //    - `old_v240_sha` on a release branch `v2.4-release` tagged `v2.4.0`; later upstream
+    //      retags `v2.4.0` to `pinned_sha` on `main` and deletes `v2.4-release`, leaving existing
+    //      clones with a stale local `refs/tags/v2.4.0 -> old_v240_sha` unreachable from `--remotes`
+    //    - `offbranch_sha`: commit branching from `base_sha` pointed to ONLY by annotated tag
+    //      `v2.4.0-offbranch` after its release branch is deleted (exact `tool-eval-bench` graph)
+    //    - `pinned_sha` on `main` (what superproject pins!)
+    std::fs::create_dir_all(&sub_upstream).unwrap();
+    run_git(&sub_upstream, &["init", "-b", "main"]);
+    std::fs::write(sub_upstream.join("bench.txt"), "base\n").unwrap();
+    run_git(&sub_upstream, &["add", "."]);
+    run_git(&sub_upstream, &["commit", "-m", "base commit"]);
+    let base_sha = run_git(&sub_upstream, &["rev-parse", "HEAD"]);
+
+    // Commit on `v2.4-release` initially tagged `v2.4.0` before upstream retags it and deletes the branch
+    run_git(&sub_upstream, &["checkout", "-b", "v2.4-release"]);
+    std::fs::write(sub_upstream.join("CHANGELOG.md"), "fold v2.4.0 (old)\n").unwrap();
+    run_git(&sub_upstream, &["add", "."]);
+    run_git(&sub_upstream, &["commit", "-m", "chore: fold CHANGELOG under v2.4.0"]);
+    let old_v240_sha = run_git(&sub_upstream, &["rev-parse", "HEAD"]);
+    run_git(&sub_upstream, &["tag", "-a", "v2.4.0", "-m", "release v2.4.0 (old)"]);
+    run_git(&sub_upstream, &["checkout", "main"]);
+
+    // Superproject adds submodule while `v2.4.0` points at `old_v240_sha`, pinned at `base_sha`
+    std::fs::create_dir_all(&root).unwrap();
+    run_git(&root, &["init", "-b", "dev"]);
+    std::fs::write(root.join(".gitignore"), "peerswarm.state/\n").unwrap();
+    std::fs::write(
+        root.join("peerswarm.toml"),
+        r#"[project]
+name = "wt621"
+integration_branch = "dev"
+state_dir = "peerswarm.state"
+master = "agy"
+
+[peers.agy]
+cli = "agy"
+vendor = "google"
+model = "gemini-4-neon-xhigh"
+
+[peers.claude]
+cli = "claude"
+vendor = "anthropic"
+model = "opus"
+"#,
+    )
+    .unwrap();
+    run_git(
+        &root,
+        &[
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "add",
+            sub_upstream.to_str().unwrap(),
+            "third_party/tool-eval-bench",
+        ],
+    );
+    // Pin submodule at `base_sha` (on `origin/main`)
+    run_git(&root.join("third_party/tool-eval-bench"), &["checkout", "--detach", &base_sha]);
+    run_git(&root, &["add", "."]);
+    run_git(&root, &["commit", "-m", "pin tool-eval-bench at base"]);
+
+    let ws = Workspace::discover(Some(&root)).unwrap();
+    state::init_workspace(&ws, false).unwrap();
+    let conn = open_workspace_db(&ws).unwrap();
+
+    let make_wt = |slug: &str| -> PathBuf {
+        let wt = state::create_task_worktree(&ws, &conn, "claude", slug, None, None, None, false)
+            .unwrap();
+        let wt_path = PathBuf::from(&wt.path);
+        run_git(
+            &wt_path,
+            &[
+                "-c",
+                "protocol.file.allow=always",
+                "submodule",
+                "update",
+                "--init",
+                "--recursive",
+            ],
+        );
+        wt_path
+    };
+
+    // Create `wt_retag` BEFORE upstream retags `v2.4.0`, so its submodule clone holds the old
+    // `refs/tags/v2.4.0 -> old_v240_sha`.
+    let wt_retag = make_wt("retag-clean");
+    let sub_retag = wt_retag.join("third_party/tool-eval-bench");
+
+    // 2. Now upstream advances `main` to `pinned_sha`, retags `v2.4.0` to `pinned_sha`, deletes
+    //    `v2.4-release` (orphaning `old_v240_sha`), AND creates an off-branch annotated release
+    //    tag `v2.4.0-offbranch` (deleted release branch — exact `tool-eval-bench` shape!).
+    std::fs::write(sub_upstream.join("bench.txt"), "pinned-main\n").unwrap();
+    run_git(&sub_upstream, &["add", "."]);
+    run_git(&sub_upstream, &["commit", "-m", "feat: auto-detect tokenizer"]);
+    let pinned_sha = run_git(&sub_upstream, &["rev-parse", "HEAD"]);
+    run_git(&sub_upstream, &["tag", "-fa", "v2.4.0", "-m", "release v2.4.0 (retagged)", &pinned_sha]);
+    run_git(&sub_upstream, &["branch", "-D", "v2.4-release"]);
+
+    // Also add an off-branch release commit tagged `v2.4.0-offbranch` and delete its branch
+    run_git(&sub_upstream, &["checkout", "-b", "tmp-release", &base_sha]);
+    std::fs::write(sub_upstream.join("RELEASE_NOTES.md"), "off-branch tag commit\n").unwrap();
+    run_git(&sub_upstream, &["add", "."]);
+    run_git(&sub_upstream, &["commit", "-m", "chore: release notes only on tag"]);
+    let offbranch_sha = run_git(&sub_upstream, &["rev-parse", "HEAD"]);
+    run_git(&sub_upstream, &["tag", "-a", "v2.4.0-offbranch", "-m", "off-branch annotated tag"]);
+    run_git(&sub_upstream, &["checkout", "main"]);
+    run_git(&sub_upstream, &["branch", "-D", "tmp-release"]);
+
+    // (a) Retagged upstream tag in existing worktree:
+    //     `git fetch --prune origin` updates `refs/remotes/origin/main` to `pinned_sha` and
+    //     prunes `origin/v2.4-release` (dropping `old_v240_sha` from `--remotes`) while leaving
+    //     local `refs/tags/v2.4.0` pointing at orphaned `old_v240_sha`!
+    run_git(&sub_retag, &["-c", "protocol.file.allow=always", "fetch", "--prune", "origin"]);
+    // Prove the fixture reproduces the exact old `--branches --tags HEAD --not --remotes` bug!
+    let stale_tag_hits = run_git(
+        &sub_retag,
+        &["rev-list", "--branches", "--tags", "HEAD", "--not", "--remotes"],
+    );
+    assert!(
+        stale_tag_hits.contains(&old_v240_sha),
+        "fixture must reproduce stale retagged commit {old_v240_sha} under --tags; got: {stale_tag_hits}"
+    );
+    assert!(
+        run_git(&sub_retag, &["rev-list", "--branches", "HEAD", "--not", "--remotes"]).is_empty(),
+        "HEAD and local branches are cleanly on origin/main"
+    );
+
+    // Both `gc::plan` AND `worktree remove` MUST treat `wt_retag` as clean / removable!
+    age_tree(&wt_retag, 2);
+    let plan_retag = gc::plan(&ws, &conn, "test-host", &["worktrees"], 24, &quiet_probes()).unwrap();
+    let cand_retag = plan_retag.categories["worktrees"]
+        .iter()
+        .find(|c| Path::new(&c.path) == wt_retag)
+        .expect("wt_retag must appear in gc::plan");
+    assert!(
+        !cand_retag.live && cand_retag.live_reasons.is_empty(),
+        "(a) gc::plan must NOT mark retagged-submodule worktree live: {:?}",
+        cand_retag.live_reasons
+    );
+    let removed_retag = remove_wt(&ws, &conn, "retag-clean", false)
+        .expect("(a) worktree remove must allow clean removal with stale retagged upstream tag");
+    assert!(!Path::new(&removed_retag).exists());
+
+    // (b) Off-branch annotated upstream tag on a FRESH worktree (exact `tool-eval-bench` shape):
+    //     Update superproject pin to `pinned_sha` and create a fresh worktree.
+    run_git(&root.join("third_party/tool-eval-bench"), &["-c", "protocol.file.allow=always", "fetch", "origin"]);
+    run_git(&root.join("third_party/tool-eval-bench"), &["checkout", "--detach", &pinned_sha]);
+    run_git(&root, &["add", "third_party/tool-eval-bench"]);
+    run_git(&root, &["commit", "-m", "bump tool-eval-bench to pinned_sha"]);
+    let wt_offbranch = make_wt("offbranch-tag");
+    let sub_offbranch = wt_offbranch.join("third_party/tool-eval-bench");
+    let offbranch_hits = run_git(
+        &sub_offbranch,
+        &["rev-list", "--branches", "--tags", "HEAD", "--not", "--remotes"],
+    );
+    assert!(
+        offbranch_hits.contains(&offbranch_sha),
+        "fresh clone must reproduce off-branch upstream tag commit {offbranch_sha}; got: {offbranch_hits}"
+    );
+    age_tree(&wt_offbranch, 2);
+    let actor = gc::Actor::new(&ws, "agy", None).unwrap();
+    let apply_rep = gc::apply(&ws, &conn, "test-host", &["worktrees"], 24, &actor, &quiet_probes()).unwrap();
+    assert!(
+        apply_rep.removed.iter().any(|r| Path::new(&r.path) == wt_offbranch),
+        "(b) gc::apply must cleanly remove aged worktree with off-branch upstream tag: skipped={:?} failed={:?}",
+        apply_rep.skipped,
+        apply_rep.failed
+    );
+    assert!(!wt_offbranch.exists());
+
+    // (c) Offline submodule (no `refs/remotes/*`) with a stale tag not in `owner_mod`, while HEAD
+    //     IS durably reachable in `owner_mod` -> MUST ALLOW clean removal!
+    let wt_offline_tag = make_wt("offline-stale-tag");
+    let sub_offline_tag = wt_offline_tag.join("third_party/tool-eval-bench");
+    run_git(&sub_offline_tag, &["remote", "remove", "origin"]);
+    // Create a tag pointing to an orphan commit not in `owner_mod`, while HEAD stays at `pinned_sha`
+    run_git(&sub_offline_tag, &["checkout", "-b", "tmp-stale"]);
+    std::fs::write(sub_offline_tag.join("stale.txt"), "stale-tag-only\n").unwrap();
+    run_git(&sub_offline_tag, &["add", "stale.txt"]);
+    run_git(&sub_offline_tag, &["commit", "-m", "stale tag commit"]);
+    run_git(&sub_offline_tag, &["tag", "v0.0.0-stale"]);
+    run_git(&sub_offline_tag, &["checkout", "--detach", &pinned_sha]);
+    run_git(&sub_offline_tag, &["branch", "-D", "tmp-stale"]);
+    remove_wt(&ws, &conn, "offline-stale-tag", false)
+        .expect("(c) offline submodule with stale tag and durably-retained HEAD must allow removal");
+    assert!(!wt_offline_tag.exists());
+
+    // (d) Real unpushed local commit on submodule detached HEAD -> STILL REFUSES (fail-closed) in
+    //     both `worktree remove` AND `gc::plan` (even when locally tagged and even after parent commit)!
+    let wt_guard = make_wt("real-local-work");
+    let sub_guard = wt_guard.join("third_party/tool-eval-bench");
+    std::fs::write(sub_guard.join("local_head.txt"), "unpushed-head\n").unwrap();
+    run_git(&sub_guard, &["add", "local_head.txt"]);
+    run_git(&sub_guard, &["commit", "-m", "unpushed detached HEAD commit"]);
+    run_git(&sub_guard, &["tag", "local-head-tag"]);
+    let err_head_uncommitted = remove_wt(&ws, &conn, "real-local-work", false)
+        .expect_err("(d1) unpushed detached HEAD commit in submodule MUST be refused");
+    assert!(
+        format!("{err_head_uncommitted:#}").contains("third_party/tool-eval-bench"),
+        "(d1) expected submodule path in error, got: {err_head_uncommitted:#}"
+    );
+    // Even after recording the gitlink in the parent worktree (so HEAD == parent gitlink!),
+    // the detached HEAD commit is NOT on `--remotes` and MUST STILL be refused!
+    run_git(&wt_guard, &["add", "third_party/tool-eval-bench"]);
+    run_git(&wt_guard, &["commit", "-m", "record unpushed submodule HEAD"]);
+    age_tree(&wt_guard, 2);
+    let err_head_committed = remove_wt(&ws, &conn, "real-local-work", false)
+        .expect_err("(d2) unpushed detached HEAD commit (even after parent commit & local tag) MUST be refused");
+    let msg_d2 = format!("{err_head_committed:#}");
+    assert!(
+        msg_d2.contains("third_party/tool-eval-bench") && msg_d2.contains("local-only commit"),
+        "(d2) expected local-only commit refusal, got: {msg_d2}"
+    );
+    let plan_d2 = gc::plan(&ws, &conn, "test-host", &["worktrees"], 24, &quiet_probes()).unwrap();
+    let cand_d2 = plan_d2.categories["worktrees"]
+        .iter()
+        .find(|c| Path::new(&c.path) == wt_guard)
+        .expect("wt_guard must appear in gc::plan");
+    assert!(
+        cand_d2.live && cand_d2.live_reasons.iter().any(|r| r.contains("local-only commit")),
+        "(d2) gc::plan must keep worktree with unpushed submodule HEAD: {:?}",
+        cand_d2.live_reasons
+    );
+    // Restore parent & submodule back to `pinned_sha`
+    run_git(&wt_guard, &["reset", "--hard", "HEAD~1"]);
+    run_git(&sub_guard, &["checkout", "--detach", &pinned_sha]);
+    run_git(&sub_guard, &["tag", "-d", "local-head-tag"]);
+
+    // (e) Real unpushed local commit on a submodule local branch `refs/heads/foo` (with HEAD back
+    //     on `origin/main` AND even with a local tag!) -> STILL REFUSES in `worktree remove` and `gc::plan`!
+    run_git(&sub_guard, &["checkout", "-b", "foo"]);
+    std::fs::write(sub_guard.join("branch_foo.txt"), "unpushed-branch\n").unwrap();
+    run_git(&sub_guard, &["add", "branch_foo.txt"]);
+    run_git(&sub_guard, &["commit", "-m", "unpushed local branch commit"]);
+    run_git(&sub_guard, &["tag", "local-foo-tag"]);
+    run_git(&sub_guard, &["checkout", "--detach", &pinned_sha]);
+    age_tree(&wt_guard, 2);
+    let err_branch = remove_wt(&ws, &conn, "real-local-work", false)
+        .expect_err("(e) unpushed commit on submodule local branch refs/heads/foo MUST be refused");
+    let msg_e = format!("{err_branch:#}");
+    assert!(
+        msg_e.contains("third_party/tool-eval-bench") && msg_e.contains("local-only commit"),
+        "(e) expected local-only commit refusal for refs/heads/foo, got: {msg_e}"
+    );
+    let plan_e = gc::plan(&ws, &conn, "test-host", &["worktrees"], 24, &quiet_probes()).unwrap();
+    let cand_e = plan_e.categories["worktrees"]
+        .iter()
+        .find(|c| Path::new(&c.path) == wt_guard)
+        .expect("wt_guard must appear in gc::plan");
+    assert!(
+        cand_e.live && cand_e.live_reasons.iter().any(|r| r.contains("local-only commit")),
+        "(e) gc::plan must keep worktree with unpushed submodule local branch: {:?}",
+        cand_e.live_reasons
+    );
+    run_git(&sub_guard, &["branch", "-D", "foo"]);
+    run_git(&sub_guard, &["tag", "-d", "local-foo-tag"]);
+
+    // (f) Dirty / untracked submodule state alongside the off-branch upstream tag -> STILL REFUSES!
+    std::fs::write(sub_guard.join("bench.txt"), "modified-tracked\n").unwrap();
+    let err_dirty = remove_wt(&ws, &conn, "real-local-work", false)
+        .expect_err("(f1) modified tracked file inside submodule MUST be refused");
+    assert!(
+        format!("{err_dirty:#}").contains("third_party/tool-eval-bench")
+            && format!("{err_dirty:#}").contains("modified"),
+        "(f1) expected modified refusal, got: {err_dirty:#}"
+    );
+    run_git(&sub_guard, &["checkout", "--", "bench.txt"]);
+
+    let untracked = sub_guard.join("untracked_work.txt");
+    std::fs::write(&untracked, "keep-me\n").unwrap();
+    age_tree(&wt_guard, 2);
+    let err_untracked = remove_wt(&ws, &conn, "real-local-work", false)
+        .expect_err("(f2) untracked file inside submodule MUST be refused");
+    assert!(
+        format!("{err_untracked:#}").contains("third_party/tool-eval-bench")
+            && format!("{err_untracked:#}").contains("untracked"),
+        "(f2) expected untracked refusal, got: {err_untracked:#}"
+    );
+    let plan_f2 = gc::plan(&ws, &conn, "test-host", &["worktrees"], 24, &quiet_probes()).unwrap();
+    let cand_f2 = plan_f2.categories["worktrees"]
+        .iter()
+        .find(|c| Path::new(&c.path) == wt_guard)
+        .expect("wt_guard must appear in gc::plan");
+    assert!(
+        cand_f2.live && cand_f2.live_reasons.iter().any(|r| r.contains("untracked")),
+        "(f2) gc::plan must keep worktree with untracked submodule file: {:?}",
+        cand_f2.live_reasons
+    );
+    std::fs::remove_file(&untracked).unwrap();
+
+    // Once all real local work is cleaned up, the off-branch upstream tag alone does NOT block
+    // removal (even when `refs/heads/` is completely empty on a detached-HEAD submodule).
+    run_git(&sub_guard, &["branch", "-D", "main"]);
+    remove_wt(&ws, &conn, "real-local-work", false)
+        .expect("clean worktree with off-branch upstream tag must now remove cleanly");
+    assert!(!wt_guard.exists());
 }
 
 #[test]

@@ -972,16 +972,29 @@ fn verify_checkout_tree_recursive(
             }
         }
 
-        // B1: NEVER treat checkout-local `--tags` as external retention!
-        // Check EVERY local branch tip (`--branches`), EVERY local tag tip (`--tags`), AND `HEAD`
-        // against genuine external retention (`--remotes`, or durable external ref reachability
-        // in the owning repo's independent `.git/modules/...` store when offline).
+        // Check EVERY local branch tip (`--branches`) AND `HEAD` against genuine external
+        // retention (`--remotes`, or durable external ref reachability in the owning repo's
+        // independent `.git/modules/...` store when offline).
+        //
+        // - Review #175 B1: NEVER put checkout-local `--tags` on the `--not` side — a private
+        //   local tag MUST NOT count as external retention for an unpushed commit on HEAD or a
+        //   local branch.
+        // - Item #621: Do NOT put `--tags` on the positive side either. Git has no separate
+        //   `refs/remotes/*/tags/*` namespace — fetched upstream tags land directly in
+        //   `refs/tags/*`. Upstream tags pointing to off-branch release commits (e.g. annotated
+        //   tag `v2.4.0` on a commit not reachable from `origin/main`), retagged upstream tags
+        //   whose old local ref still points at an orphaned commit, or tags from deleted release
+        //   branches are not reachable from `--remotes` and would otherwise make every clean
+        //   worktree look live to `worktree remove` and `gc`. Tradeoff: a commit pointed to ONLY
+        //   by a bare local tag (not on HEAD and not on any `refs/heads/*` branch) is not flagged
+        //   because Git cannot distinguish bare local tags from upstream fetched/retagged/deleted
+        //   tags offline.
         let remotes_out = run_git_readonly(dir, &["for-each-ref", "refs/remotes"])?;
         let has_remote_refs = !String::from_utf8_lossy(&remotes_out.stdout).trim().is_empty();
         if has_remote_refs {
             let unpushed_out = run_git_readonly(
                 dir,
-                &["rev-list", "--branches", "--tags", "HEAD", "--not", "--remotes"],
+                &["rev-list", "--branches", "HEAD", "--not", "--remotes"],
             )?;
             let unpushed: Vec<String> = String::from_utf8_lossy(&unpushed_out.stdout)
                 .lines()
@@ -991,16 +1004,18 @@ fn verify_checkout_tree_recursive(
                 .collect();
             if !unpushed.is_empty() {
                 bail!(
-                    "refusing removal: {label} has {} local-only commit(s) (on HEAD, local branch, or local tag) not reachable from any remote-tracking ref (e.g. {}) (push or pass --force)",
+                    "refusing removal: {label} has {} local-only commit(s) (on HEAD or local branch) not reachable from any remote-tracking ref (e.g. {}) (push or pass --force)",
                     unpushed.len(),
                     unpushed[0]
                 );
             }
         } else {
-            // Review #176 (I3): Offline submodule with no remote-tracking refs. Mere `cat-file -e`
-            // object existence does NOT prove durable retention (loose/unreachable objects can be
-            // GC'd). Require every local commit (HEAD, branches, tags) to be durably REACHABLE
-            // from an external branch/remote/tag ref in the independent owning module store!
+            // Review #176 (I3) + Item #621: Offline submodule with no remote-tracking refs. Mere
+            // `cat-file -e` object existence does NOT prove durable retention (loose/unreachable
+            // objects can be GC'd). Require every local commit (HEAD and local branches; skip
+            // `refs/tags` for the same Item #621 upstream-tag reason as the online check) to be
+            // durably REACHABLE from an external branch/remote/tag ref in the independent owning
+            // module store!
             let cur_gitdir = current_sub_gitdir.ok_or_else(|| {
                 anyhow::anyhow!("internal error: missing canonical gitdir for {label}")
             })?;
@@ -1018,7 +1033,6 @@ fn verify_checkout_tree_recursive(
                     "for-each-ref",
                     "--format=%(objectname)^{commit} %(refname)",
                     "refs/heads",
-                    "refs/tags",
                 ],
             )?;
             let mut to_check: Vec<(String, String)> = vec![(head_sha.clone(), "HEAD".to_string())];
