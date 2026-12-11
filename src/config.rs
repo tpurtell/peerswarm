@@ -1471,6 +1471,12 @@ pub struct ResourceDef {
     /// Delays new grants when CPU/memory PSI exceeds threshold; never stops running jobs.
     #[serde(default)]
     pub pressure_check: Option<bool>,
+    /// A host cleanup or storage scan (#585) reserves every lock that covers its host, in one gate
+    /// ticket held for the whole operation. `false` leaves this lock out: a device lock (a GPU)
+    /// that a cleanup never touches. The in-use check before every cleanup step still sees an
+    /// exclusive or serving lease on it.
+    #[serde(default = "default_true")]
+    pub gc_reserve: bool,
     /// Optional CPU PSI `some avg10` threshold (default: 10.0) when `pressure_check = true`.
     #[serde(default)]
     pub max_cpu_psi_avg10: Option<f64>,

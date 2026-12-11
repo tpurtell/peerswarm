@@ -401,6 +401,26 @@ pub fn exclusive_hosts_from_status(
 
 /// Shared in-process entry point for the CLI, the dashboard server and `disk --scan-out --host`.
 /// Reaps dead tickets like `resource status` (count in `reaped`); otherwise read-only.
+/// The locks a cleanup of `host` reserves (#585): every lock covering it (its own locks, and each
+/// lock it shares with other hosts, its conflict group) except locks marked `gc_reserve = false`,
+/// in canonical order. `is_local`: `host` is the coordinator.
+pub fn cleanup_domain(ws: &Workspace, host: &str, is_local: bool) -> Vec<String> {
+    let map = HostMap::build(ws, &[]);
+    let host = if is_local { map.local.clone() } else { host.to_string() };
+    map.locks_for(&host)
+        .into_iter()
+        .filter(|l| ws.config.resources.definitions.get(*l).is_none_or(|d| d.gc_reserve))
+        .map(str::to_string)
+        .collect()
+}
+
+/// The lock a cleanup of `host` takes for its own work (see `HostMap::shared_lock`).
+pub fn cleanup_shared_lock(ws: &Workspace, host: &str, is_local: bool) -> Option<String> {
+    let map = HostMap::build(ws, &[]);
+    let host = if is_local { map.local.clone() } else { host.to_string() };
+    map.shared_lock(ws, &host).map(str::to_string)
+}
+
 pub fn exclusive_hosts(ws: &Workspace, conn: &mut Connection, opts: &ExclusiveHostsOptions) -> Result<ExclusiveHostsReport> {
     let rep = resource_status(ws, conn)?;
     Ok(exclusive_hosts_from_status(ws, &rep, opts, now_iso()))
