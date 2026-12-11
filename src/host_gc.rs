@@ -138,13 +138,15 @@ pub struct CliArgs {
     pub from_plan: Option<PathBuf>,
     pub plan_out: Option<PathBuf>,
     pub request: Option<String>,
-    /// `PEERSWARM_JOB_ID` of the process.
+    /// `PEERSWARM_JOB_ID` and `PEERSWARM_JOB_UNIT` of the process.
     pub job_id: Option<String>,
+    pub job_unit: Option<String>,
 }
 
 pub enum CliRun {
     Apply(ApplyArgs),
-    Preview { host: String, kinds: Vec<String>, hours: u64, actor: gc::Actor, out: PathBuf },
+    /// `job`: the preview job the dashboard started; `None` for a preview typed at a terminal.
+    Preview { host: String, kinds: Vec<String>, hours: u64, actor: gc::Actor, out: PathBuf, job: Option<i64> },
 }
 
 /// The #585 `gc` command checked before anything is read, contacted or written: every argument it
@@ -194,7 +196,11 @@ pub fn cli_args(ws: &Workspace, a: CliArgs) -> Result<CliRun> {
         }
         let [host] = hosts.as_slice() else { bail!("a preview takes one --host; nothing was run") };
         let out = a.out.context("this preview needs --out <file>; nothing was run")?;
-        return Ok(CliRun::Preview { host: host.clone(), kinds, hours, actor, out });
+        let job = match a.job_id.as_deref().map(str::trim).filter(|j| !j.is_empty()) {
+            None => None,
+            Some(j) => Some(j.parse::<i64>().ok().filter(|j| *j > 0).context("PEERSWARM_JOB_ID is not a job id; nothing was run")?),
+        };
+        return Ok(CliRun::Preview { host: host.clone(), kinds, hours, actor, out, job });
     }
     if a.plan {
         return refuse("--plan with --apply");
@@ -208,7 +214,7 @@ pub fn cli_args(ws: &Workspace, a: CliArgs) -> Result<CliRun> {
     }
     let job_id = a.job_id.as_deref().map(str::trim).and_then(|j| j.parse::<i64>().ok()).filter(|j| *j > 0)
         .context("this cleanup runs only as the job the dashboard started (PEERSWARM_JOB_ID); nothing was run")?;
-    Ok(CliRun::Apply(ApplyArgs { hosts, kinds, older_than_hours: hours, request_id: rid, actor, job_id }))
+    Ok(CliRun::Apply(ApplyArgs { hosts, kinds, older_than_hours: hours, request_id: rid, actor, job_id, unit: a.job_unit.filter(|u| !u.trim().is_empty()) }))
 }
 
 pub fn scope_of(kind: &str) -> &'static str {
@@ -422,28 +428,53 @@ pub struct Meta {
 /// The only actor a dashboard cleanup runs as.
 pub const UI_ACTOR: &str = "operator-ui";
 
-pub fn read_meta(ws: &Workspace, host: &str, rid: &str) -> Option<Meta> {
-    serde_json::from_value(read_json(&meta_path(ws, host, rid))?).ok()
+/// A record file as it is on disk: `Ok(None)` only when it is not there. A file that cannot be
+/// read, or is not JSON, is an error: never taken for "no record".
+fn read_record(path: &Path) -> Result<Option<Value>> {
+    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    match std::fs::read(path) {
+        Ok(b) => serde_json::from_slice(&b).map(Some).with_context(|| format!("{name} is not readable JSON")),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(anyhow::Error::from(e).context(format!("{name} could not be read"))),
+    }
 }
 
-/// Every meta of a host.
-fn metas_of(ws: &Workspace, host: &str) -> Vec<Meta> {
+/// A host's record of one cleanup: `Ok(None)` only when there is none.
+pub fn read_meta(ws: &Workspace, host: &str, rid: &str) -> Result<Option<Meta>> {
+    let Some(v) = read_record(&meta_path(ws, host, rid))? else { return Ok(None) };
+    let m: Meta = serde_json::from_value(v).with_context(|| format!("the record of cleanup {rid} on {host} is not a cleanup record"))?;
+    if m.host != host || m.request_id != rid {
+        bail!("the record of cleanup {rid} on {host} names another cleanup");
+    }
+    Ok(Some(m))
+}
+
+/// Every meta of a host. One that cannot be read makes the whole answer unreadable.
+fn metas_of(ws: &Workspace, host: &str) -> Result<Vec<Meta>> {
     let prefix = format!("{}-apply-", slug(host));
-    let Ok(rd) = std::fs::read_dir(dir(ws)) else { return Vec::new() };
-    rd.flatten()
-        .filter_map(|e| {
-            let name = e.file_name().to_string_lossy().into_owned();
-            let rid = name.strip_prefix(&prefix)?.strip_suffix(".meta.json")?.to_string();
-            (!rid.is_empty() && rid.chars().all(|c| c.is_ascii_alphanumeric())).then_some(())?;
-            serde_json::from_value::<Meta>(read_json(&e.path())?).ok().filter(|m| m.request_id == rid && m.host == host)
-        })
-        .collect()
+    let rd = match std::fs::read_dir(dir(ws)) {
+        Ok(rd) => rd,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(anyhow::Error::from(e).context("the cleanup records could not be listed")),
+    };
+    let mut out = Vec::new();
+    for e in rd {
+        let name = e.context("the cleanup records could not be listed")?.file_name().to_string_lossy().into_owned();
+        let Some(rid) = name.strip_prefix(&prefix).and_then(|r| r.strip_suffix(".meta.json")) else { continue };
+        if rid.is_empty() || !rid.chars().all(|c| c.is_ascii_alphanumeric()) {
+            continue;
+        }
+        if let Some(m) = read_meta(ws, host, rid)? {
+            out.push(m);
+        }
+    }
+    Ok(out)
 }
 
 /// The newest meta of a host: by when it was made, then by job id (never by file time, which a
 /// rewrite moves).
-fn newest_meta(ws: &Workspace, host: &str) -> Option<Meta> {
-    metas_of(ws, host).into_iter().max_by(|a, b| (a.created_at.as_str(), a.job_id, a.request_id.as_str()).cmp(&(b.created_at.as_str(), b.job_id, b.request_id.as_str())))
+fn newest_meta(ws: &Workspace, host: &str) -> Result<Option<Meta>> {
+    Ok(metas_of(ws, host)?.into_iter().max_by(|a, b| (a.created_at.as_str(), a.job_id, a.request_id.as_str()).cmp(&(b.created_at.as_str(), b.job_id, b.request_id.as_str()))))
 }
 
 // ---------- jobs ----------
@@ -466,32 +497,32 @@ fn job_from(r: &rusqlite::Row) -> rusqlite::Result<JobRow> {
     Ok(JobRow { id: r.get(0)?, name: r.get(1)?, status: r.get(2)?, started_at: r.get(3)? })
 }
 
-fn job_by_id(conn: &Connection, id: i64) -> Option<JobRow> {
-    conn.query_row("SELECT id, name, status, started_at FROM jobs WHERE id = ?1", params![id], job_from).optional().ok().flatten()
+/// Job lookups: `Ok(None)` only when the jobs table answered that there is no such job.
+fn job_by_id(conn: &Connection, id: i64) -> Result<Option<JobRow>> {
+    conn.query_row("SELECT id, name, status, started_at FROM jobs WHERE id = ?1", params![id], job_from).optional().context("the jobs table could not be read")
 }
 
-fn job_named(conn: &Connection, name: &str) -> Option<JobRow> {
-    conn.query_row("SELECT id, name, status, started_at FROM jobs WHERE name = ?1 ORDER BY id DESC LIMIT 1", params![name], job_from).optional().ok().flatten()
+fn job_named(conn: &Connection, name: &str) -> Result<Option<JobRow>> {
+    conn.query_row("SELECT id, name, status, started_at FROM jobs WHERE name = ?1 ORDER BY id DESC LIMIT 1", params![name], job_from).optional().context("the jobs table could not be read")
 }
 
 /// The job a meta names: by id once its launch was recorded, else by its exact name (a server that
 /// stopped between queueing the job and writing its id down).
-fn job_for(conn: &Connection, m: &Meta) -> Option<JobRow> {
+fn job_for(conn: &Connection, m: &Meta) -> Result<Option<JobRow>> {
     match m.job_id {
         Some(id) => job_by_id(conn, id),
         None => job_named(conn, &m.job_name),
     }
 }
 
-fn newest_job_with_prefix(conn: &Connection, prefix: &str) -> Option<JobRow> {
+fn newest_job_with_prefix(conn: &Connection, prefix: &str) -> Result<Option<JobRow>> {
     conn.query_row(
         "SELECT id, name, status, started_at FROM jobs WHERE substr(name, 1, length(?1)) = ?1 ORDER BY id DESC LIMIT 1",
         params![prefix],
         job_from,
     )
     .optional()
-    .ok()
-    .flatten()
+    .context("the jobs table could not be read")
 }
 
 // ---------- what a host's newest cleanup is doing ----------
@@ -507,35 +538,45 @@ pub struct Run {
 
 /// The newest cleanup of a host, found the same way for `gc/apply`, `host_cleanup` and the busy
 /// check: the newest of its meta files (which also finds it inside a group job) and of its own jobs.
-pub fn newest_run(ws: &Workspace, conn: &Connection, host: &str) -> Option<Run> {
+/// `Err` when a record or the jobs table cannot be read: not "no cleanup".
+pub fn newest_run(ws: &Workspace, conn: &Connection, host: &str) -> Result<Option<Run>> {
     let prefix = format!("host-gc-apply-{}-", slug(host));
-    let by_job = newest_job_with_prefix(conn, &prefix).map(|j| {
-        let rid = j.name[prefix.len()..].to_string();
-        (read_meta(ws, host, &rid), j, rid)
-    });
-    let by_meta = newest_meta(ws, host);
-    let meta_run = |m: Meta| {
-        let job = job_for(conn, &m);
-        Run { rid: m.request_id.clone(), meta: Some(m), job }
+    let by_job = match newest_job_with_prefix(conn, &prefix)? {
+        Some(j) => {
+            let rid = j.name[prefix.len()..].to_string();
+            let meta = if !rid.is_empty() && rid.chars().all(|c| c.is_ascii_alphanumeric()) { read_meta(ws, host, &rid)? } else { None };
+            Some((meta, j, rid))
+        }
+        None => None,
     };
-    match (by_meta, by_job) {
+    let by_meta = newest_meta(ws, host)?;
+    let meta_run = |m: Meta| -> Result<Run> {
+        let job = job_for(conn, &m)?;
+        Ok(Run { rid: m.request_id.clone(), meta: Some(m), job })
+    };
+    Ok(match (by_meta, by_job) {
         (None, None) => None,
-        (Some(m), None) => Some(meta_run(m)),
+        (Some(m), None) => Some(meta_run(m)?),
         (None, Some((meta, j, rid))) => Some(match meta {
-            Some(m) => meta_run(m),
+            Some(m) => meta_run(m)?,
             None => Run { rid, meta: None, job: Some(j) },
         }),
         (Some(m), Some((jm, j, rid))) => {
             if m.request_id == rid || m.created_at.as_str() >= j.started_at.as_str() {
-                Some(meta_run(m))
+                Some(meta_run(m)?)
             } else {
                 Some(match jm {
-                    Some(jm) => meta_run(jm),
+                    Some(jm) => meta_run(jm)?,
                     None => Run { rid, meta: None, job: Some(j) },
                 })
             }
         }
-    }
+    })
+}
+
+/// A cleanup state that cannot be read: every mutation of the host waits (503).
+fn unreadable(host: &str, e: &anyhow::Error) -> Reply {
+    err(503, "state_unknown", &cut(&home_rel_text(&format!("The cleanup records of {host} could not be read, so nothing was started: {e:#}")), 200))
 }
 
 /// A launching meta with no job after this long was never started (a restart between the two writes).
@@ -592,9 +633,10 @@ pub fn view(ws: &Workspace, run: &Run, host: &str) -> View {
     let job_id = m.job_id.or(job.map(|j| j.id));
     // Evidence counts only when it names this host, this request and this run's job.
     let own = |v: &Value| job_id.is_some() && v["host"] == host && v["request_id"] == run.rid.as_str() && v["job_id"].as_i64() == job_id;
-    let summary_raw = read_json(&summary_path(ws, host, &run.rid));
-    let progress_raw = read_json(&progress_path(ws, host, &run.rid));
-    let foreign = summary_raw.as_ref().is_some_and(|v| !own(v)) || progress_raw.as_ref().is_some_and(|v| !own(v));
+    // A record that cannot be read is not "no record": the state is unknown until it can be.
+    let (summary_raw, unread_s) = match read_record(&summary_path(ws, host, &run.rid)) { Ok(v) => (v, false), Err(_) => (None, true) };
+    let (progress_raw, unread_p) = match read_record(&progress_path(ws, host, &run.rid)) { Ok(v) => (v, false), Err(_) => (None, true) };
+    let foreign = unread_s || unread_p || summary_raw.as_ref().is_some_and(|v| !own(v)) || progress_raw.as_ref().is_some_and(|v| !own(v));
     let summary = summary_raw.filter(|v| own(v));
     let progress = progress_raw.filter(|v| own(v));
     let result = summary.as_ref().and_then(summary_result);
@@ -926,6 +968,8 @@ pub struct ApplyArgs {
     pub actor: gc::Actor,
     /// This job (`PEERSWARM_JOB_ID`): the run must be the job its metas record.
     pub job_id: i64,
+    /// This job's unit (`PEERSWARM_JOB_UNIT`): the job row's unit, and its process an ancestor of this one.
+    pub unit: Option<String>,
 }
 
 pub struct Engine {
@@ -935,6 +979,10 @@ pub struct Engine {
     pub peerswarm: Option<String>,
     /// The probes this host's own `peerswarm gc` steps use (tests pass fakes).
     pub probes: gc::Probes,
+    /// After a handed-over build-cache removal, check that the engine's exclusive ticket covered
+    /// the whole domain (`engine_lease_covered`). Always on outside tests, whose fake engine takes
+    /// no lease.
+    pub check_hand_over: bool,
 }
 
 fn run_capped(argv: &[String], env: &[(&str, &str)], limit: Duration) -> Result<std::process::Output> {
@@ -991,6 +1039,9 @@ fn exit_agrees(o: &std::process::Output, status: &str) -> bool {
 
 /// Runs the engine for one report: the old file is removed first, so only this run's can be read.
 fn engine_run(argv: &[String], env: &[(&str, &str)], limit: Duration, report: &Path) -> Result<std::process::Output> {
+    if let Some(parent) = report.parent() {
+        std::fs::create_dir_all(parent).context("the cleanup records folder could not be made")?;
+    }
     match std::fs::remove_file(report) {
         Ok(()) => {}
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -1001,15 +1052,34 @@ fn engine_run(argv: &[String], env: &[(&str, &str)], limit: Duration, report: &P
 
 // ---------- the scheduler reservation for one host ----------
 
-/// A lease on one host for a whole cleanup or storage scan there: a non-exclusive gate ticket on
-/// the lock a cleanup takes on that host (`exclusive-hosts` `shared_lock`), granted at once or not
-/// at all. While it is held no exclusive lease and no serving run can start on the host. The
-/// engine's own shared lease on the same lock nests in it (its process descends from this one)
-/// and the engine leaves out tickets of its own job that are not exclusive. Only the engine's
-/// exclusive build-cache lease cannot nest in it: that step is handed over to the engine (see
-/// `engine_step`) and the reservation is taken again for any step after it.
+/// A lease on one host for a whole cleanup or storage scan there. The guarantee:
+///
+/// From the host's first step to its last, every lock of its *cleanup domain*
+/// (`exclusive_hosts::cleanup_domain`: each lock that covers the host, its own locks and each lock
+/// it shares with other hosts, except locks marked `gc_reserve = false`) is held for this cleanup,
+/// in one non-exclusive gate ticket granted at once or not at all. While it is held no exclusive
+/// lease, and no lease at all on a lock with one slot, can start on any lock of the domain; leases
+/// already held are seen by the in-use check, which runs again with this ticket left out right
+/// after the grant and before every step. The domain must contain the host's own cleanup lock and
+/// may hold a pressure-checked lock only alone (one ticket); otherwise the host is refused
+/// (`lock_config`).
+///
+/// The engine's leases nest in the gate (its processes descend from this one; the engine leaves
+/// out non-exclusive tickets of its own job). With one-slot locks only, holding the gate is
+/// already exclusive, and the engine's exclusive build-cache lease nests in it for the whole
+/// removal. One exception: when the domain has a lock with more than one slot, a lease nested in a
+/// shared gate would not be exclusive, so a build-cache removal is handed over. The gate is
+/// released (a lease the job kept would be the engine's ancestor and refuse its request), the
+/// engine takes its exclusive lease itself and skips the host if anything took a lock in between,
+/// and afterwards the job checks that the engine's exclusive ticket, under this job, covered every
+/// lock of the domain with more than one slot; if it did not, the step is an error. For that one
+/// step the domain's one-slot locks (on the coordinator: its GPUs and export-mem) are not held:
+/// only the in-use check right before it covers them. The gate is taken again for any later step.
 pub struct Reservation {
     pub seq: i64,
+    pub locks: Vec<String>,
+    /// A lock of the domain has more than one slot: a build-cache removal is handed over.
+    pub hand_over: bool,
 }
 
 pub enum Reserve {
@@ -1020,23 +1090,43 @@ pub enum Reserve {
 /// A pressure-checked lock may wait this long for its probe, as the engine's does.
 const PRESSURE_WAIT_SECS: u64 = 8;
 
+/// The locks a cleanup of `host` reserves, checked against the rules above.
+pub fn reservation_locks(ws: &Workspace, host: &str) -> std::result::Result<(Vec<String>, bool), HostUse> {
+    let local = is_local(ws, host);
+    let refuse = |reason: &str, why: String| HostUse { in_use: true, reason: Some(reason.into()), holder: Some(cut(&why, 120)), group: None };
+    let domain = crate::exclusive_hosts::cleanup_domain(ws, host, local);
+    let Some(own) = crate::exclusive_hosts::cleanup_shared_lock(ws, host, local) else {
+        return Err(refuse("no_host_lock", format!("no configured lock covers {host}")));
+    };
+    if !domain.contains(&own) {
+        return Err(refuse("lock_config", format!("{own}, {host}'s own cleanup lock, is marked gc_reserve = false")));
+    }
+    let defs = &ws.config.resources.definitions;
+    let pressured: Vec<&String> = domain.iter().filter(|l| defs.get(*l).and_then(|d| d.pressure_check).unwrap_or(false)).collect();
+    if !pressured.is_empty() && domain.len() > 1 {
+        return Err(refuse("lock_config", format!("{} is pressure-checked and cannot be reserved with {}; mark the others gc_reserve = false",
+            pressured.iter().map(|s| s.as_str()).collect::<Vec<_>>().join(", "), domain.iter().filter(|l| !pressured.contains(l)).cloned().collect::<Vec<_>>().join(", "))));
+    }
+    let wait = !pressured.is_empty();
+    Ok((domain, wait))
+}
+
 pub fn reserve(ws: &Workspace, conn: &mut Connection, host: &str, max_run: u64, owner: &str, task: &str, in_use: InUse) -> Result<Reserve> {
-    let refused = |reason: &str, holder: Option<String>| Ok(Reserve::Refused(HostUse { in_use: true, reason: Some(reason.into()), holder, group: None }));
     // In use already: its own reason and holder, and no ticket is asked for.
     let u = use_of(&in_use(&[])?, host);
     if u.in_use {
         return Ok(Reserve::Refused(u));
     }
-    let rep = crate::exclusive_hosts::exclusive_hosts(ws, conn, &Default::default())?;
-    let local = local_host(ws);
-    let Some(e) = rep.hosts.values().find(|e| if e.is_local { local == host } else { e.host == host }) else { return refused("in_use_unknown", None) };
-    let Some(lock) = e.shared_lock.clone() else { return refused("no_host_lock", None) };
-    let wait = if e.pressure_check { PRESSURE_WAIT_SECS } else { 0 };
+    let (locks, pressured) = match reservation_locks(ws, host) {
+        Ok(x) => x,
+        Err(u) => return Ok(Reserve::Refused(u)),
+    };
+    let wait = if pressured { PRESSURE_WAIT_SECS } else { 0 };
     let label = cut(&format!("peerswarm {task} on {host}"), 120);
     let meta = crate::resource::TicketMeta { task: Some(task), branch: None, sha: None };
-    let grant = match crate::resource::acquire_ticket_with_meta(ws, conn, std::slice::from_ref(&lock), false, true, wait, Some(max_run), false, 30, owner, &label, &meta)? {
+    let grant = match crate::resource::acquire_ticket_with_meta(ws, conn, &locks, false, true, wait, Some(max_run), false, 30, owner, &label, &meta)? {
         Ok(g) => g,
-        Err(_) => return refused("lease_busy", Some(format!("its {lock} lease is taken or waited for"))),
+        Err(_) => return Ok(Reserve::Refused(HostUse { in_use: true, reason: Some("lease_busy".into()), holder: Some(cut(&format!("{} is taken or waited for", locks.join(", ")), 80)), group: None })),
     };
     // Granted: whether the host is in use is read again with this lease left out.
     match in_use(&[grant.ticket_seq]) {
@@ -1046,13 +1136,27 @@ pub fn reserve(ws: &Workspace, conn: &mut Connection, host: &str, max_run: u64, 
                 let _ = crate::resource::release_ticket(conn, grant.ticket_seq);
                 return Ok(Reserve::Refused(u));
             }
-            Ok(Reserve::Held(Reservation { seq: grant.ticket_seq }))
+            let hand_over = locks.iter().any(|l| ws.resource_capacity(l) > 1);
+            Ok(Reserve::Held(Reservation { seq: grant.ticket_seq, locks, hand_over }))
         }
         Err(err) => {
             let _ = crate::resource::release_ticket(conn, grant.ticket_seq);
             Err(err)
         }
     }
+}
+
+/// After a handed-over build-cache removal: the engine's exclusive tickets under this job, granted
+/// since `since`, cover every lock of `locks`.
+pub fn engine_lease_covered(conn: &Connection, job_id: i64, since: &str, locks: &[String]) -> Result<bool> {
+    let mut st = conn.prepare("SELECT resources_json FROM resource_tickets WHERE job_id = ?1 AND exclusive = 1 AND granted_at IS NOT NULL AND granted_at >= ?2")?;
+    let rows = st.query_map(params![job_id, since], |r| r.get::<_, String>(0))?;
+    let mut held: Vec<String> = Vec::new();
+    for r in rows {
+        let v: Vec<String> = serde_json::from_str(&r?).unwrap_or_default();
+        held.extend(v);
+    }
+    Ok(locks.iter().all(|l| held.contains(l)))
 }
 
 pub fn release(conn: &mut Connection, r: Reservation) {
@@ -1171,10 +1275,10 @@ fn engine_common(program: &str, host: &str, class: &str, no_kache: bool, hours: 
 
 /// One engine class on one host: the engine's preview, then removal of only what it listed
 /// (`--plan-in`), each with its own time limit and each report bound to its run (`bound_entry`).
-/// Before a build-cache removal the reservation is handed over (`hand_off`): the engine takes its
-/// own exclusive build lease, which cannot nest in a shared one.
+/// Before a build-cache removal the reservation may be handed over (`hand_off` returns the locks
+/// it released, see `Reservation`): the engine's exclusive ticket must then have covered them all.
 #[allow(clippy::too_many_arguments)]
-fn engine_step(ws: &Workspace, conn: &mut Connection, eng: &Engine, host: &str, step: Step, hours: u64, rid: &str, actor: &gc::Actor, hand_off: &mut dyn FnMut(&mut Connection)) -> StepOut {
+fn engine_step(ws: &Workspace, conn: &mut Connection, eng: &Engine, host: &str, step: Step, hours: u64, rid: &str, actor: &gc::Actor, job: i64, hand_off: &mut dyn FnMut(&mut Connection) -> Option<Vec<String>>) -> StepOut {
     let Some(program) = eng.program.as_deref() else {
         return StepOut { status: "error".into(), warnings: vec!["Fleet cleanup is not configured on this server.".into()], ..Default::default() };
     };
@@ -1203,9 +1307,9 @@ fn engine_step(ws: &Workspace, conn: &mut Connection, eng: &Engine, host: &str, 
         // Nothing was removed: the preview's own status (skipped, busy, unreachable, error) stops the host.
         return StepOut { removed: Vec::new(), removed_containers: 0, removed_paths: 0, freed_bytes: 0, kache_freed_bytes: 0, stores: Vec::new(), ..po };
     }
-    if class == "build-caches" {
-        hand_off(conn);
-    }
+    let handed = if class == "build-caches" { hand_off(conn) } else { None };
+    let handed: Option<Vec<String>> = handed.map(|l| l.into_iter().filter(|l| ws.resource_capacity(l) > 1).collect());
+    let handed_at = now_iso();
     let apply_raw = raw_path(ws, host, rid, step.key);
     let mut apply = engine_common(program, host, class, no_kache, hours, actor);
     apply.extend(["--apply".into(), "--plan-in".into(), plan_raw.display().to_string(), "--remote-timeout".into(), ENGINE_PLAN_SECS.to_string(),
@@ -1226,7 +1330,18 @@ fn engine_step(ws: &Workspace, conn: &mut Connection, eng: &Engine, host: &str, 
         return unknown(format!("The engine exited {:?} with a {} report.", ran.status.code(), ae["status"].as_str().unwrap_or("?")));
     }
     remember_classes(ws, host, &ae);
-    let out = engine_out(&ae, true);
+    let mut out = engine_out(&ae, true);
+    if let (Some(locks), true) = (&handed, eng.check_hand_over) {
+        match engine_lease_covered(conn, job, &handed_at, locks) {
+            Ok(true) => {}
+            Ok(false) | Err(_) => {
+                out.warnings.insert(0, cut(&format!("The engine's exclusive lease did not cover all of {} while it removed build caches.", locks.join(", ")), 200));
+                if out.status == "ok" {
+                    out.status = "error".into();
+                }
+            }
+        }
+    }
     if let Err(e) = mirror(conn, host, actor, &out.removed) {
         let mut out = out;
         out.warnings.push(cut(&format!("Removals could not be added to the audit list: {e:#}"), 200));
@@ -1308,12 +1423,50 @@ fn skipped_result(reason: &str, holder: Option<&str>) -> Value {
     r
 }
 
-/// Before anything is contacted, reserved or written: this job must be the cleanup recorded for
-/// each of its hosts (its meta names this job, request, age, actor, session and kinds), and no
-/// file of this request may belong to another run. Anything else refuses the whole job.
+/// How long a job may wait for its launcher to record the job's process (it is written right
+/// after the job starts).
+const JOB_PID_TRIES: u32 = if cfg!(test) { 3 } else { 50 };
+
+/// This process must be the job: its row running (active), named by this process's unit, and the
+/// row's process this one or an ancestor of it (or this process inside that systemd unit).
+fn is_this_job(conn: &Connection, job: &JobRow, unit: Option<&str>) -> Result<()> {
+    if !job.active() || job.status != "running" {
+        bail!("job #{} is {}, not running; nothing was run", job.id, job.status);
+    }
+    let unit = unit.filter(|u| !u.is_empty()).with_context(|| format!("this process is not job #{}'s (no PEERSWARM_JOB_UNIT); nothing was run", job.id))?;
+    let mine = std::fs::read_to_string("/proc/self/cgroup").ok().and_then(|t| crate::resource::parse_cgroup_systemd_unit(&t));
+    let ancestors = crate::proc_util::ancestor_pids(std::process::id() as i64);
+    for attempt in 0..JOB_PID_TRIES {
+        let (row_unit, pid, ticks): (String, Option<i64>, Option<i64>) = conn
+            .query_row("SELECT unit_name, pid, pid_start_ticks FROM jobs WHERE id = ?1", params![job.id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .context("the jobs table could not be read")?;
+        if row_unit != unit {
+            bail!("this process's unit is not job #{}'s; nothing was run", job.id);
+        }
+        if mine.as_deref() == Some(row_unit.as_str()) {
+            return Ok(());
+        }
+        if let Some(p) = pid {
+            if ancestors.iter().any(|(ap, at)| *ap == p && ticks.is_none_or(|t| t == *at)) {
+                return Ok(());
+            }
+            bail!("job #{}'s process is not this one or an ancestor of it; nothing was run", job.id);
+        }
+        if attempt + 1 < JOB_PID_TRIES {
+            std::thread::sleep(Duration::from_millis(200));
+        }
+    }
+    bail!("job #{} has no recorded process; nothing was run", job.id)
+}
+
+/// Before anything is contacted, reserved or written: this process must be the running job, and
+/// that job the cleanup recorded for each of its hosts (its meta names this job, request, age,
+/// actor, session and kinds), and no file of this request may belong to another run. A record
+/// or the jobs table that cannot be read refuses the job too. Anything else refuses the whole job.
 fn bind(ws: &Workspace, conn: &Connection, args: &ApplyArgs) -> Result<Vec<(String, Meta)>> {
     let rid = &args.request_id;
-    let job = job_by_id(conn, args.job_id).with_context(|| format!("job #{} is not a known job; nothing was run", args.job_id))?;
+    let job = job_by_id(conn, args.job_id)?.with_context(|| format!("job #{} is not a known job; nothing was run", args.job_id))?;
+    is_this_job(conn, &job, args.unit.as_deref())?;
     let mut out: Vec<(String, Meta)> = Vec::new();
     let mut union: Vec<String> = Vec::new();
     for h in &args.hosts {
@@ -1321,10 +1474,8 @@ fn bind(ws: &Workspace, conn: &Connection, args: &ApplyArgs) -> Result<Vec<(Stri
         if out.iter().any(|(x, _)| *x == host) {
             bail!("--host names {host} twice; nothing was run");
         }
-        let m = read_meta(ws, &host, rid).with_context(|| format!("no cleanup {rid} is recorded for {host}; nothing was run"))?;
-        let differs = if m.host != host || m.request_id != *rid {
-            Some("host or request")
-        } else if m.job_name != job.name || m.job_id.is_some_and(|id| id != args.job_id) {
+        let m = read_meta(ws, &host, rid).with_context(|| format!("{host}: nothing was run"))?.with_context(|| format!("no cleanup {rid} is recorded for {host}; nothing was run"))?;
+        let differs = if m.job_name != job.name || m.job_id.is_some_and(|id| id != args.job_id) {
             Some("job")
         } else if !matches!(m.state.as_str(), "launching" | "launched") {
             Some("launch state")
@@ -1341,7 +1492,8 @@ fn bind(ws: &Workspace, conn: &Connection, args: &ApplyArgs) -> Result<Vec<(Stri
             bail!("{host}: this job's {what} is not the cleanup recorded for request {rid}; nothing was run");
         }
         for f in [progress_path(ws, &host, rid), summary_path(ws, &host, rid)] {
-            if read_json(&f).is_some_and(|v| v["job_id"].as_i64() != Some(args.job_id) || v["host"] != host.as_str()) {
+            let v = read_record(&f).with_context(|| format!("{host}: nothing was run"))?;
+            if v.is_some_and(|v| v["job_id"].as_i64() != Some(args.job_id) || v["host"] != host.as_str()) {
                 bail!("{host}: {} belongs to another run; nothing was run", f.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default());
             }
         }
@@ -1396,10 +1548,11 @@ pub fn run_apply(ws: &Workspace, conn: &mut Connection, args: &ApplyArgs, eng: &
     let rid = args.request_id.as_str();
     let job = args.job_id;
     for (host, m) in bind(ws, conn, args)? {
-        if read_json(&summary_path(ws, &host, rid)).is_some() {
+        // Read strictly: a summary or progress file that cannot be read is never "not started".
+        if read_record(&summary_path(ws, &host, rid))?.is_some() {
             continue;
         }
-        if read_json(&progress_path(ws, &host, rid)).is_some() {
+        if read_record(&progress_path(ws, &host, rid))?.is_some() {
             let mut r = compose(&[], &[], true);
             r["status"] = "unknown".into();
             r["warnings"] = json!(["An earlier start of this cleanup stopped part-way on this host. It was not run again; some things may have been removed."]);
@@ -1435,10 +1588,16 @@ pub fn run_apply(ws: &Workspace, conn: &mut Connection, args: &ApplyArgs, eng: &
             progress(ws, &host, rid, job, &started, &all, &done, Some(*s))?;
             let out = match s.key {
                 "native_scraps" | "native_kache" => native_step(ws, conn, eng, &host, *s, &kinds, args.older_than_hours, rid, &args.actor),
-                _ => engine_step(ws, conn, eng, &host, *s, args.older_than_hours, rid, &args.actor, &mut |c: &mut Connection| {
-                    if let Some(r) = held.take() {
+                _ => engine_step(ws, conn, eng, &host, *s, args.older_than_hours, rid, &args.actor, job, &mut |c: &mut Connection| {
+                    // Handed over only when a lock has spare slots; one-slot locks stay held, and the
+                    // engine's exclusive lease nests in them.
+                    if held.as_ref().is_some_and(|r| r.hand_over) {
+                        let r = held.take()?;
+                        let locks = r.locks.clone();
                         release(c, r);
+                        return Some(locks);
                     }
+                    None
                 }),
             };
             let go_on = matches!(out.status.as_str(), "ok" | "partial_error");
@@ -1462,8 +1621,13 @@ pub fn run_apply(ws: &Workspace, conn: &mut Connection, args: &ApplyArgs, eng: &
 /// The preview job for engine kinds or another host: a bounded summary in `out`, nothing removed.
 /// The last preview is removed first, so a preview that fails leaves none; every engine report
 /// must be this run's (`bound_entry`) with an exit that agrees, or the preview fails.
+///
+/// The dashboard's preview job (`job`) holds the host's reservation for the preview. A preview
+/// typed at a terminal (no job) holds none: it removes nothing, and a ticket with no job would be
+/// taken by the engine for another run's lease (on a Spark, a serving lock) and skip the host.
+/// It still checks that the host is not in use, and the engine still takes its own shared lease.
 #[allow(clippy::too_many_arguments)]
-pub fn run_preview(ws: &Workspace, conn: &mut Connection, host: &str, kinds: &[String], hours: u64, eng: &Engine, actor: &gc::Actor, out: &Path, in_use: InUse) -> Result<()> {
+pub fn run_preview(ws: &Workspace, conn: &mut Connection, host: &str, kinds: &[String], hours: u64, eng: &Engine, actor: &gc::Actor, out: &Path, job: Option<i64>, in_use: InUse) -> Result<()> {
     let host = resolve_host(ws, host).filter(|c| c == host).with_context(|| format!("gc --host {host}: not a configured host's own name"))?;
     match std::fs::remove_file(out) {
         Ok(()) => {}
@@ -1475,12 +1639,17 @@ pub fn run_preview(ws: &Workspace, conn: &mut Connection, host: &str, kinds: &[S
         bail!("{host} is in use ({}); nothing was contacted", u.reason.as_deref().unwrap_or("in use"));
     }
     let all = steps(is_local(ws, &host), kinds);
-    let r = match reserve(ws, conn, &host, ENGINE_STEP_SECS, &actor.name, &format!("host-gc-plan-{}", slug(&host)), in_use)? {
-        Reserve::Held(r) => r,
-        Reserve::Refused(u) => bail!("{host} is in use ({}); nothing was contacted", u.reason.as_deref().unwrap_or("in use")),
+    let r = match job {
+        None => None,
+        Some(_) => match reserve(ws, conn, &host, ENGINE_STEP_SECS, &actor.name, &format!("host-gc-plan-{}", slug(&host)), in_use)? {
+            Reserve::Held(r) => Some(r),
+            Reserve::Refused(u) => bail!("{host} is in use ({}); nothing was contacted", u.reason.as_deref().unwrap_or("in use")),
+        },
     };
     let res = preview_parts(ws, conn, &host, &all, kinds, hours, eng, actor);
-    release(conn, r);
+    if let Some(r) = r {
+        release(conn, r);
+    }
     let (parts, candidates, containers, paths) = res?;
     write_preview(&host, kinds, hours, parts, candidates, containers, paths, out)
 }
@@ -1644,8 +1813,9 @@ fn peerswarm_cmd(ws: &Workspace, sub: &[String]) -> Result<Vec<String>> {
 /// The job's command for one cleanup of `hosts` (one host, or a group in order).
 ///
 /// Driver-job contract (what the fleet engine may rely on to tell these jobs apart, #585 I4):
-/// every cleanup, preview and storage-scan job runs on the coordinator (`jobs.host` NULL) and
-/// names its target hosts with `--host` in `jobs.command`:
+/// every cleanup, preview and storage-scan job runs on the coordinator (`jobs.host = 'local'`,
+/// `jobs.exec_mode = 'local'`) and names its target hosts with `--host` in `jobs.command` (one
+/// argument, comma-separated):
 ///   - `host-gc-apply-<host>-<rid>` or `host-gc-apply-group-<group>-<rid>`:
 ///     `<peerswarm> --root <repo> gc --apply --host <h1>[,<h2>...] --kinds <k,...> --older-than-hours <n> --request <rid> --actor operator-ui [--session ui-<16 hex>]`
 ///   - `host-gc-plan-<host>`: `<peerswarm> --root <repo> gc --plan --host <h> --kinds <k,...> --older-than-hours <n> --actor operator-ui --out <file>`
@@ -1674,7 +1844,11 @@ fn meta_for(host: &str, rid: &str, job_name: &str, kinds: &[String], hours: u64,
 
 /// A cleanup this host must wait for (409 busy), checked before whether the host is in use.
 fn busy_reply(ws: &Workspace, conn: &Connection, host: &str) -> Option<Reply> {
-    let v = newest_run(ws, conn, host).map(|r| view(ws, &r, host)).filter(|v| v.blocking)?;
+    let run = match newest_run(ws, conn, host) {
+        Ok(r) => r,
+        Err(e) => return Some(unreadable(host, &e)),
+    };
+    let v = run.map(|r| view(ws, &r, host)).filter(|v| v.blocking)?;
     let msg = if v.state == "unknown" {
         format!("The last cleanup on {host} may still be running (its job cannot be found). Try again later.")
     } else {
@@ -1734,18 +1908,30 @@ pub fn post_run(ws: &Workspace, conn: &Connection, host: &str, body: &Value, ses
     let _one = START.lock().unwrap_or_else(|e| e.into_inner());
     let name = format!("host-gc-apply-{}-{rid}", slug(host));
     // The same press sent again (a double tap, a resend, after a restart) is the same cleanup.
-    if let Some(m) = read_meta(ws, host, &rid) {
+    let existing = match read_meta(ws, host, &rid) {
+        Ok(m) => m,
+        Err(e) => return unreadable(host, &e),
+    };
+    if let Some(m) = existing {
         if m.kinds != kinds || m.older_than_hours != hours || m.batch_id.is_some() {
             return err(409, "request_id_conflict", "This request id was already used for another cleanup. Press Clean up again.");
         }
         if m.state == "launch_failed" {
             return err(500, "launch_failed", &cut(m.error.as_deref().unwrap_or("The job could not be started."), 200));
         }
-        let id = m.job_id.or_else(|| job_named(conn, &m.job_name).map(|j| j.id));
+        let id = match m.job_id {
+            Some(id) => Some(id),
+            None => match job_named(conn, &m.job_name) {
+                Ok(j) => j.map(|j| j.id),
+                Err(e) => return unreadable(host, &e),
+            },
+        };
         return (200, json!({ "job_id": id, "already_received": true }));
     }
-    if let Some(j) = job_named(conn, &name) {
-        return (200, json!({ "job_id": j.id, "already_received": true }));
+    match job_named(conn, &name) {
+        Ok(Some(j)) => return (200, json!({ "job_id": j.id, "already_received": true })),
+        Ok(None) => {}
+        Err(e) => return unreadable(host, &e),
     }
     if let Some(r) = busy_reply(ws, conn, host) {
         return r;
@@ -1805,8 +1991,9 @@ pub fn post_plan(ws: &Workspace, host: &str, body: &Value, launch: Launch, in_us
 /// `GET gc/apply` for any configured host.
 pub fn get_apply(ws: &Workspace, conn: &Connection, host: &str) -> Reply {
     match newest_run(ws, conn, host) {
-        None => (200, json!({ "host": host, "state": "never" })),
-        Some(run) => (200, view(ws, &run, host).to_json(host)),
+        Ok(None) => (200, json!({ "host": host, "state": "never" })),
+        Ok(Some(run)) => (200, view(ws, &run, host).to_json(host)),
+        Err(e) => unreadable(host, &e),
     }
 }
 
@@ -1822,7 +2009,7 @@ pub fn get_audit(ws: &Workspace, conn: &Connection, host: &str, limit: i64) -> R
         "result": cut(r["result"].as_str().unwrap_or(""), 200), "forced": r["forced"].as_bool().unwrap_or(false), "event_id": r["event_id"],
     })).collect();
     let mut v = json!({ "host": host, "rows": rows });
-    if let Some(run) = newest_run(ws, conn, host) {
+    if let Ok(Some(run)) = newest_run(ws, conn, host) {
         let vw = view(ws, &run, host);
         if vw.state == "unknown" {
             v["incomplete_after_job"] = json!(vw.job_id);
@@ -1861,15 +2048,33 @@ struct Batch {
     reconciled_at: Option<String>,
 }
 
-fn batches(ws: &Workspace) -> Vec<Batch> {
-    let mut out: Vec<Batch> = std::fs::read_dir(dir(ws))
-        .map(|rd| rd.flatten().filter(|e| e.file_name().to_string_lossy().starts_with("all-") && e.file_name().to_string_lossy().ends_with(".json")).collect::<Vec<_>>())
-        .unwrap_or_default()
-        .iter()
-        .filter_map(|e| serde_json::from_value(read_json(&e.path())?).ok())
-        .collect();
+/// One batch record: `Ok(None)` only when there is none.
+fn read_batch(ws: &Workspace, rid: &str) -> Result<Option<Batch>> {
+    let Some(v) = read_record(&batch_path(ws, rid))? else { return Ok(None) };
+    let b: Batch = serde_json::from_value(v).with_context(|| format!("the record of cleanup {rid} of all hosts is not a batch record"))?;
+    if b.batch_id != rid {
+        bail!("the record of cleanup {rid} of all hosts names another batch");
+    }
+    Ok(Some(b))
+}
+
+/// Every batch, newest first. One that cannot be read makes the whole answer unreadable.
+fn batches(ws: &Workspace) -> Result<Vec<Batch>> {
+    let rd = match std::fs::read_dir(dir(ws)) {
+        Ok(rd) => rd,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(anyhow::Error::from(e).context("the cleanup records could not be listed")),
+    };
+    let mut out = Vec::new();
+    for e in rd {
+        let name = e.context("the cleanup records could not be listed")?.file_name().to_string_lossy().into_owned();
+        let Some(rid) = name.strip_prefix("all-").and_then(|r| r.strip_suffix(".json")) else { continue };
+        if let Some(b) = read_batch(ws, rid)? {
+            out.push(b);
+        }
+    }
     out.sort_by(|a, b| b.started_at.cmp(&a.started_at).then(b.batch_id.cmp(&a.batch_id)));
-    out
+    Ok(out)
 }
 
 /// A batch row now: launch-time states as they were, launched hosts from their own cleanup.
@@ -1885,7 +2090,17 @@ fn live_row(ws: &Workspace, conn: &Connection, b: &Batch, r: &BatchRow) -> Value
     if r.state != "queued" {
         return v;
     }
-    let Some(m) = read_meta(ws, &r.host, &b.batch_id).filter(|m| m.batch_id.as_deref() == Some(b.batch_id.as_str())) else {
+    let meta = match read_meta(ws, &r.host, &b.batch_id) {
+        Ok(m) => m,
+        Err(e) => {
+            // Not readable: not "never started". Unknown, and the next batch waits.
+            v["state"] = "unknown".into();
+            v["error"] = cut(&home_rel_text(&format!("{e:#}")), 200).into();
+            v["_blocking"] = true.into();
+            return v;
+        }
+    };
+    let Some(m) = meta.filter(|m| m.batch_id.as_deref() == Some(b.batch_id.as_str())) else {
         // Metas are written before their job is queued: none means no job was, once the launch is over.
         let launching = b.status == "launching" && secs_since(&b.started_at).is_some_and(|s| s <= LAUNCHING_GRACE_SECS);
         if !launching {
@@ -1900,7 +2115,15 @@ fn live_row(ws: &Workspace, conn: &Connection, b: &Batch, r: &BatchRow) -> Value
         v["_blocking"] = json!(secs_since(&m.created_at).is_none_or(|s| s <= (m.max_run_secs + RUN_SLACK_SECS) as i64));
         return v;
     }
-    let job = job_for(conn, &m);
+    let job = match job_for(conn, &m) {
+        Ok(j) => j,
+        Err(e) => {
+            v["state"] = "unknown".into();
+            v["error"] = cut(&format!("{e:#}"), 200).into();
+            v["_blocking"] = true.into();
+            return v;
+        }
+    };
     let vw = view(ws, &Run { rid: b.batch_id.clone(), meta: Some(m), job }, &r.host);
     v["_blocking"] = json!(vw.blocking);
     let res = vw.result.clone().unwrap_or(Value::Null);
@@ -1974,7 +2197,10 @@ pub fn get_batch(ws: &Workspace, conn: &Connection) -> Reply {
     if let Err(r) = fleet_program(ws) {
         return r;
     }
-    let all = batches(ws);
+    let all = match batches(ws) {
+        Ok(b) => b,
+        Err(e) => return err(503, "state_unknown", &cut(&home_rel_text(&format!("The cleanup records could not be read: {e:#}")), 200)),
+    };
     let Some(newest) = all.first() else { return (200, json!({ "state": "never" })) };
     let mut v = batch_json(ws, conn, newest);
     let mut last = serde_json::Map::new();
@@ -2018,20 +2244,36 @@ pub fn post_batch(ws: &Workspace, conn: &Connection, body: &Value, session: Opti
     }
     let hours = gc::MIN_AGE_HOURS;
     let _one = START.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(b) = read_json(&batch_path(ws, &rid)).and_then(|v| serde_json::from_value::<Batch>(v).ok()) {
+    let all_unreadable = |e: anyhow::Error| err(503, "state_unknown", &cut(&home_rel_text(&format!("The cleanup records could not be read, so nothing was started: {e:#}")), 200));
+    let same = match read_batch(ws, &rid) {
+        Ok(b) => b,
+        Err(e) => return all_unreadable(e),
+    };
+    if let Some(b) = same {
         if b.scopes != scopes {
             return err(409, "request_id_conflict", "This request id was already used for another cleanup. Press Clean up again.");
         }
         return (200, launch_reply(&b, true));
     }
     // An id one host's own cleanup already used is not this batch's.
-    if fleet_hosts(ws).iter().any(|h| read_meta(ws, h, &rid).is_some_and(|m| m.batch_id.as_deref() != Some(rid.as_str()))) {
-        return err(409, "request_id_conflict", "This request id was already used for another cleanup. Press Clean up again.");
-    }
-    if let Some(b) = batches(ws).first() {
-        if batch_json(ws, conn, b)["state"] != "finished" {
-            return err(409, "busy", "A cleanup of all hosts is already running.");
+    for h in fleet_hosts(ws) {
+        match read_meta(ws, &h, &rid) {
+            Ok(Some(m)) if m.batch_id.as_deref() != Some(rid.as_str()) => {
+                return err(409, "request_id_conflict", "This request id was already used for another cleanup. Press Clean up again.");
+            }
+            Ok(_) => {}
+            Err(e) => return all_unreadable(e),
         }
+    }
+    match batches(ws) {
+        Ok(all) => {
+            if let Some(b) = all.first() {
+                if batch_json(ws, conn, b)["state"] != "finished" {
+                    return err(409, "busy", "A cleanup of all hosts is already running.");
+                }
+            }
+        }
+        Err(e) => return all_unreadable(e),
     }
     let map = match in_use(&[]) {
         Ok(m) => m,
@@ -2047,7 +2289,12 @@ pub fn post_batch(ws: &Workspace, conn: &Connection, body: &Value, session: Opti
         let mut row = BatchRow { host: h.clone(), group: u.group.clone(), ..Default::default() };
         if kinds.is_empty() {
             row.state = "not_applicable".into();
-        } else if let Some(v) = newest_run(ws, conn, &h).map(|r| view(ws, &r, &h)).filter(|v| v.blocking) {
+        } else if let Err(e) = newest_run(ws, conn, &h) {
+            // Its records cannot be read: whether it is cleaning is unknown, so it is left alone.
+            row.state = "busy".into();
+            row.reason = Some("state_unknown".into());
+            row.error = Some(cut(&home_rel_text(&format!("{e:#}")), 200));
+        } else if let Some(v) = newest_run(ws, conn, &h).ok().flatten().map(|r| view(ws, &r, &h)).filter(|v| v.blocking) {
             row.state = "busy".into();
             row.job_id = v.job_id;
         } else if u.in_use {
@@ -2136,11 +2383,14 @@ pub fn reconcile(ws: &Workspace, conn: &Connection) -> usize {
         if !e.file_name().to_string_lossy().ends_with(".meta.json") {
             continue;
         }
-        let Some(mut m) = read_json(&e.path()).and_then(|v| serde_json::from_value::<Meta>(v).ok()) else { continue };
+        // Unreadable records are left as they are: never rewritten from a guess.
+        let Ok(Some(v)) = read_record(&e.path()) else { continue };
+        let Ok(mut m) = serde_json::from_value::<Meta>(v) else { continue };
         if m.state != "launching" || m.job_id.is_some() {
             continue;
         }
-        if let Some(j) = job_named(conn, &m.job_name) {
+        let Ok(found) = job_named(conn, &m.job_name) else { continue };
+        if let Some(j) = found {
             m.state = "launched".into();
             m.job_id = Some(j.id);
         } else if past_grace(&m.created_at) {
@@ -2154,13 +2404,22 @@ pub fn reconcile(ws: &Workspace, conn: &Connection) -> usize {
             n += 1;
         }
     }
-    for mut b in batches(ws) {
+    let Ok(all) = batches(ws) else { return n };
+    'batch: for mut b in all {
         if b.status != "launching" || !past_grace(&b.started_at) {
             continue;
         }
         for r in b.hosts.iter_mut().filter(|r| r.state == "queued") {
-            match read_meta(ws, &r.host, &b.batch_id).filter(|m| m.batch_id.as_deref() == Some(b.batch_id.as_str())) {
-                Some(m) => r.job_id = m.job_id,
+            let Ok(meta) = read_meta(ws, &r.host, &b.batch_id) else { continue 'batch };
+            match meta.filter(|m| m.batch_id.as_deref() == Some(b.batch_id.as_str())) {
+                // Its meta, settled by the loop above: launched with its job, or launch_failed.
+                // One still launching (its own grace not over) leaves the batch for a later pass.
+                Some(m) if m.state == "launched" && m.job_id.is_some() => r.job_id = m.job_id,
+                Some(m) if m.state == "launch_failed" => {
+                    r.state = "launch_failed".into();
+                    r.error = Some(m.error.clone().unwrap_or_else(|| "The job could not be started.".into()));
+                }
+                Some(_) => continue 'batch,
                 None => {
                     r.state = "launch_failed".into();
                     r.error = Some("The server stopped before this host's job was queued. Nothing ran here.".into());
@@ -2199,7 +2458,16 @@ pub fn snapshot_section(ws: &Workspace, conn: &Connection, map: std::result::Res
         if let Some(stores) = hk.kinds.iter().find(|k| k["key"] == "build_caches").and_then(|k| k["stores"].as_array()) {
             v["stores"] = Value::Array(stores.iter().take(8).cloned().collect());
         }
-        if let Some(run) = newest_run(ws, conn, &h) {
+        let run = match newest_run(ws, conn, &h) {
+            Ok(r) => r,
+            Err(_) => {
+                // Its records cannot be read: shown in use, so nothing is offered there.
+                v["in_use"] = true.into();
+                v["in_use_reason"] = "state_unknown".into();
+                None
+            }
+        };
+        if let Some(run) = run {
             let vw = view(ws, &run, &h);
             if vw.active() {
                 v["state"] = if vw.state == "running" { "running" } else { "queued" }.into();
@@ -2401,7 +2669,8 @@ pub fn storage_view(ws: &Workspace, conn: &Connection, host: &str, file: Option<
     let measured = v["measured_at"].as_str().map(String::from);
     let mut stale = None;
     if let Some(m) = &measured {
-        let cleaned = newest_run(ws, conn, host).and_then(|r| {
+        // Display only: records that cannot be read leave the numbers as measured.
+        let cleaned = newest_run(ws, conn, host).ok().flatten().and_then(|r| {
             let vw = view(ws, &r, host);
             vw.finished_at.filter(|f| f > m && vw.result.as_ref().is_some_and(|x| x["freed_bytes"].as_u64().unwrap_or(0) > 0 || x["removed_total"].as_u64().unwrap_or(0) > 0))
         });

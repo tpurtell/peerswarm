@@ -3075,18 +3075,20 @@ pub fn run(cli: Cli) -> Result<i32> {
                 let run = host_gc::cli_args(&ws, host_gc::CliArgs {
                     apply, plan, host, kinds, older_than_days, older_than_hours, actor, session, out, from_plan, plan_out, request,
                     job_id: std::env::var("PEERSWARM_JOB_ID").ok(),
+                    job_unit: std::env::var("PEERSWARM_JOB_UNIT").ok(),
                 })?;
                 let eng = host_gc::Engine {
                     program: host_gc::fleet_program(&ws).ok(),
                     peerswarm: crate::jobs::resolve_peerswarm_exe().ok(),
                     probes: gc::Probes::default(),
+                    check_hand_over: true,
                 };
                 let mut conn = db::open_workspace_db(&ws)?;
                 let mut in_use = |ignore: &[i64]| host_gc::live_in_use(&ws, ignore);
                 return match run {
                     host_gc::CliRun::Apply(args) => host_gc::run_apply(&ws, &mut conn, &args, &eng, &mut in_use),
-                    host_gc::CliRun::Preview { host, kinds, hours, actor, out } => {
-                        host_gc::run_preview(&ws, &mut conn, &host, &kinds, hours, &eng, &actor, &out, &mut in_use)?;
+                    host_gc::CliRun::Preview { host, kinds, hours, actor, out, job } => {
+                        host_gc::run_preview(&ws, &mut conn, &host, &kinds, hours, &eng, &actor, &out, job, &mut in_use)?;
                         println!("Wrote {}", out.display());
                         Ok(0)
                     }

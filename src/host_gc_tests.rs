@@ -42,7 +42,14 @@ case "$S" in ok|skipped|lock_busy) exit 0;; apply_timeout_deletions_unknown) exi
 
 const SPARKS: [&str; 3] = ["ostrich", "dodo", "emu"];
 
+/// The locks a cleanup reserves: this host's build lock, a lock per remote host, the Sparks' shared one.
+const LOCKS: &str = "\n[resources.definitions.build]\ncapacity = 5\n\n[resources.definitions.maxq]\ncapacity = 1\nssh_host = \"maxq\"\n\n[resources.definitions.kakapo]\ncapacity = 3\nssh_host = \"kakapo\"\n\n[resources.definitions.sparks]\ncapacity = 1\nhosts = [\"ostrich\", \"dodo\", \"emu\"]\n";
+
 fn scratch(fleet: bool) -> (tempfile::TempDir, Workspace, Connection) {
+    scratch_with(fleet, LOCKS)
+}
+
+fn scratch_with(fleet: bool, locks: &str) -> (tempfile::TempDir, Workspace, Connection) {
     use std::os::unix::fs::PermissionsExt;
     let tmp = tempfile::tempdir().unwrap();
     let repo = tmp.path().join("repo");
@@ -53,8 +60,6 @@ fn scratch(fleet: bool) -> (tempfile::TempDir, Workspace, Connection) {
     std::fs::set_permissions(&engine, std::fs::Permissions::from_mode(0o755)).unwrap();
     let gc_cfg = if fleet { "\n[gc]\nfleet_command = \"scripts/fake-gc\"\n" } else { "" };
     let hosts: String = ["maxq", "kakapo", "ostrich", "dodo", "emu"].iter().map(|h| format!("\n[[remote_hosts]]\nhost = \"{h}\"\nrole = \"build\"\n")).collect();
-    // The locks a cleanup reserves: this host's build lock, a lock per remote host, the Sparks' shared one.
-    let locks = "\n[resources.definitions.build]\ncapacity = 5\n\n[resources.definitions.maxq]\ncapacity = 1\nssh_host = \"maxq\"\n\n[resources.definitions.kakapo]\ncapacity = 3\nssh_host = \"kakapo\"\n\n[resources.definitions.sparks]\ncapacity = 1\nhosts = [\"ostrich\", \"dodo\", \"emu\"]\n";
     std::fs::write(
         repo.join("peerswarm.toml"),
         format!("[project]\nname = \"host585\"\nmaster = \"agy\"\n\n[peers.agy]\ncli = \"agy\"\nvendor = \"google\"\nmodel = \"neon\"\n{gc_cfg}{hosts}{locks}"),
@@ -97,7 +102,7 @@ fn add_job(conn: &Connection, name: &str, status: &str) -> i64 {
 type Calls = Vec<(String, Vec<String>, u64)>;
 
 fn engine(ws: &Workspace) -> Engine {
-    Engine { program: fleet_program(ws).ok(), peerswarm: None, probes: gc::Probes { systemctl: "true".into(), docker: "true".into(), gh: "true".into() } }
+    Engine { program: fleet_program(ws).ok(), peerswarm: None, probes: gc::Probes { systemctl: "true".into(), docker: "true".into(), gh: "true".into() }, check_hand_over: false }
 }
 
 fn actor(ws: &Workspace) -> gc::Actor {
@@ -122,6 +127,11 @@ const SESSION: &str = "ui-0123456789abcdef";
 fn launched(ws: &Workspace, conn: &Connection, hosts: &[&str], kinds: &[&str], rid: &str, group: bool) -> ApplyArgs {
     let name = if group { format!("host-gc-apply-group-sparks-{rid}") } else { format!("host-gc-apply-{}-{rid}", slug(hosts[0])) };
     let job = add_job(conn, &name, "running");
+    // The launcher records the job's process: here, this test process stands for it.
+    let me = std::process::id() as i64;
+    let ticks = crate::proc_util::read_proc_stat(me).unwrap().start_ticks;
+    conn.execute("UPDATE jobs SET pid = ?1, pid_start_ticks = ?2 WHERE id = ?3", params![me, ticks, job]).unwrap();
+    let unit: String = conn.query_row("SELECT unit_name FROM jobs WHERE id = ?1", params![job], |r| r.get(0)).unwrap();
     let kinds: Vec<String> = kinds.iter().map(|k| k.to_string()).collect();
     for h in hosts {
         let mine: Vec<String> = host_kinds(ws, h).keys.into_iter().filter(|k| kinds.contains(k)).collect();
@@ -130,7 +140,7 @@ fn launched(ws: &Workspace, conn: &Connection, hosts: &[&str], kinds: &[&str], r
         m.job_id = Some(job);
         write_json(&meta_path(ws, h, rid), &m).unwrap();
     }
-    ApplyArgs { hosts: hosts.iter().map(|h| h.to_string()).collect(), kinds, older_than_hours: 3, request_id: rid.into(), actor: actor(ws), job_id: job }
+    ApplyArgs { hosts: hosts.iter().map(|h| h.to_string()).collect(), kinds, older_than_hours: 3, request_id: rid.into(), actor: actor(ws), job_id: job, unit: Some(unit) }
 }
 
 fn held_tickets(conn: &Connection) -> i64 {
@@ -263,7 +273,7 @@ fn cleanup_all_is_one_job_per_host_and_one_serialized_sparks_job() {
     assert_eq!((row("kakapo")["state"].as_str(), row("kakapo")["reason"].as_str(), row("kakapo")["detail"].as_str()), (Some("skipped"), Some("exclusive_held"), Some("claude job #10290")));
     for h in SPARKS {
         assert_eq!((row(h)["state"].as_str(), row(h)["group"].as_str(), row(h)["job_id"].as_i64()), (Some("queued"), Some("sparks"), row("ostrich")["job_id"].as_i64()));
-        let m = read_meta(&ws, h, "batch00000001").unwrap();
+        let m = read_meta(&ws, h, "batch00000001").unwrap().unwrap();
         assert_eq!((m.state.as_str(), m.group.as_deref(), m.batch_id.as_deref()), ("launched", Some("sparks"), Some("batch00000001")));
     }
     // The same press again is the same batch; other contents under that id are refused; a second batch waits.
@@ -510,7 +520,7 @@ fn meta_case(ws: &Workspace, conn: &Connection, rid: &str, job: Option<&str>, gr
         v["finished_at"] = now_iso().into();
         write_json(&summary_path(ws, "maxq", rid), &v).unwrap();
     }
-    let job = m.job_id.and_then(|id| job_by_id(conn, id));
+    let job = m.job_id.and_then(|id| job_by_id(conn, id).unwrap());
     view(ws, &Run { rid: rid.into(), meta: Some(m), job }, "maxq")
 }
 
@@ -707,7 +717,7 @@ fn the_job_runs_only_as_the_cleanup_recorded_for_it() {
     let base = launched(&ws, &conn, &["kakapo"], &["scraps"], "bind00000001", false);
     let other_job = add_job(&conn, "host-gc-apply-kakapo-other0000001", "running");
     let copy = |f: &dyn Fn(&mut ApplyArgs)| {
-        let mut a = ApplyArgs { hosts: base.hosts.clone(), kinds: base.kinds.clone(), older_than_hours: 3, request_id: base.request_id.clone(), actor: actor(&ws), job_id: base.job_id };
+        let mut a = ApplyArgs { hosts: base.hosts.clone(), kinds: base.kinds.clone(), older_than_hours: 3, request_id: base.request_id.clone(), actor: actor(&ws), job_id: base.job_id, unit: base.unit.clone() };
         f(&mut a);
         a
     };
@@ -729,7 +739,7 @@ fn the_job_runs_only_as_the_cleanup_recorded_for_it() {
         no_trace(&ws, &conn);
     }
     // A record that is not launched, or a file of another run: refused the same way.
-    let mut m = read_meta(&ws, "kakapo", "bind00000001").unwrap();
+    let mut m = read_meta(&ws, "kakapo", "bind00000001").unwrap().unwrap();
     m.state = "launch_failed".into();
     write_json(&meta_path(&ws, "kakapo", "bind00000001"), &m).unwrap();
     assert!(run_apply(&ws, &mut conn, &base, &eng, &mut |_: &[i64]| Ok(free_map(&ws))).is_err());
@@ -793,16 +803,16 @@ fn engine_reports_count_only_for_the_run_that_asked() {
     reset(&ws);
     let out = plan_path(&ws, "kakapo");
     let kinds = vec!["scraps".to_string()];
-    run_preview(&ws, &mut conn, "kakapo", &kinds, 3, &eng, &actor(&ws), &out, &mut |_: &[i64]| Ok(free_map(&ws))).unwrap();
+    run_preview(&ws, &mut conn, "kakapo", &kinds, 3, &eng, &actor(&ws), &out, Some(1), &mut |_: &[i64]| Ok(free_map(&ws))).unwrap();
     assert_eq!(read_json(&out).unwrap()["reclaimable_paths"], 1);
     set_status(&ws, "kakapo", "scraps", "plan", "noreport", None);
-    let e = run_preview(&ws, &mut conn, "kakapo", &kinds, 3, &eng, &actor(&ws), &out, &mut |_: &[i64]| Ok(free_map(&ws))).unwrap_err();
+    let e = run_preview(&ws, &mut conn, "kakapo", &kinds, 3, &eng, &actor(&ws), &out, Some(1), &mut |_: &[i64]| Ok(free_map(&ws))).unwrap_err();
     assert!(format!("{e:#}").contains("wrote no report"), "{e:#}");
     assert!(!out.exists(), "the first preview's file is not served as the second's");
     // Exit 0 with a report that is not ok, or a report of another host: the preview fails too.
     reset(&ws);
     std::fs::write(ws.repo_root.join("scripts").join("bad-kakapo-scraps-plan"), "host").unwrap();
-    assert!(run_preview(&ws, &mut conn, "kakapo", &kinds, 3, &eng, &actor(&ws), &out, &mut |_: &[i64]| Ok(free_map(&ws))).is_err() && !out.exists());
+    assert!(run_preview(&ws, &mut conn, "kakapo", &kinds, 3, &eng, &actor(&ws), &out, Some(1), &mut |_: &[i64]| Ok(free_map(&ws))).is_err() && !out.exists());
     assert_eq!(held_tickets(&conn), 0);
 }
 
@@ -847,7 +857,7 @@ fn recovery_reads_uncertain_state_as_busy_and_never_runs_again() {
         assert_eq!(post_run(&ws, &conn, "kakapo", &body("recov0000002"), None, &mut launch, &mut |_: &[i64]| Ok(free_map(&ws))).1["code"], "busy");
     }
     assert!(reconcile(&ws, &conn) >= 1);
-    let m = read_meta(&ws, "kakapo", "recov0000001").unwrap();
+    let m = read_meta(&ws, "kakapo", "recov0000001").unwrap().unwrap();
     assert_eq!((m.state.as_str(), m.job_id, m.reconciled_at.is_some()), ("launched", Some(j), true));
     // 2. Its job's row is gone: it may still run, so the host is busy until its run limit has passed.
     conn.execute("DELETE FROM jobs WHERE id = ?1", params![j]).unwrap();
@@ -859,7 +869,7 @@ fn recovery_reads_uncertain_state_as_busy_and_never_runs_again() {
         assert!(v["error"].as_str().unwrap().contains("may still be running"), "{v}");
     }
     assert_eq!(launches, 0);
-    let mut m = read_meta(&ws, "kakapo", "recov0000001").unwrap();
+    let mut m = read_meta(&ws, "kakapo", "recov0000001").unwrap().unwrap();
     m.created_at = "2020-01-01T00:00:00Z".into();
     write_json(&meta_path(&ws, "kakapo", "recov0000001"), &m).unwrap();
     {
@@ -872,7 +882,7 @@ fn recovery_reads_uncertain_state_as_busy_and_never_runs_again() {
     m.created_at = "2020-01-01T00:00:00Z".into();
     write_json(&meta_path(&ws, "maxq", "recov0000003"), &m).unwrap();
     reconcile(&ws, &conn);
-    assert_eq!(read_meta(&ws, "maxq", "recov0000003").unwrap().state, "launch_failed");
+    assert_eq!(read_meta(&ws, "maxq", "recov0000003").unwrap().unwrap().state, "launch_failed");
     {
         let mut launch = |_: &str, _: Vec<String>, _: u64| -> Result<i64> { panic!("relaunched") };
         let (s, v) = post_run(&ws, &conn, "maxq", &body("recov0000003"), None, &mut launch, &mut |_: &[i64]| Ok(free_map(&ws)));
@@ -899,7 +909,7 @@ fn recovery_reads_uncertain_state_as_busy_and_never_runs_again() {
     reconcile(&ws, &conn);
     let b = read_json(&batch_path(&ws, "recov0000004")).unwrap();
     assert_eq!((b["status"].as_str(), b["hosts"][1]["state"].as_str(), b["reconciled_at"].is_string()), (Some("launched"), Some("launch_failed"), true));
-    assert_eq!(read_meta(&ws, "ostrich", "recov0000004").unwrap().job_id, Some(gj), "found by its exact name");
+    assert_eq!(read_meta(&ws, "ostrich", "recov0000004").unwrap().unwrap().job_id, Some(gj), "found by its exact name");
     // 5. A job started again never runs a host twice.
     let a = launched(&ws, &conn, &["kakapo"], &["scraps"], "recov0000006", false);
     write_json(&progress_path(&ws, "kakapo", "recov0000006"), &json!({ "host": "kakapo", "request_id": "recov0000006", "job_id": a.job_id, "step_started": now_iso(), "steps": [] })).unwrap();
@@ -1024,7 +1034,7 @@ fn busy_comes_before_in_use_and_the_newest_record_is_found_by_its_time() {
         m.job_id = Some(job);
         write_json(&meta_path(&ws, "maxq", rid), &m).unwrap();
     }
-    assert_eq!(newest_meta(&ws, "maxq").unwrap().request_id, "tie000000009");
+    assert_eq!(newest_meta(&ws, "maxq").unwrap().unwrap().request_id, "tie000000009");
     // No engine configured: another host's cleanup and preview say so.
     let (_t2, ws2, conn2) = scratch(false);
     for what in ["run", "plan"] {
@@ -1036,4 +1046,209 @@ fn busy_comes_before_in_use_and_the_newest_record_is_found_by_its_time() {
         };
         assert_eq!((s, v["code"].as_str()), (503, Some("fleet_unavailable")), "{what}");
     }
+}
+
+#[test]
+fn records_that_cannot_be_read_block_every_mutation() {
+    let (_tmp, ws, mut conn) = scratch(true);
+    let eng = engine(&ws);
+    let mut launch = |_: &str, _: Vec<String>, _: u64| -> Result<i64> { panic!("launched") };
+    let body = json!({ "kinds": ["scraps"], "older_than_hours": 3, "request_id": "unread000002" });
+    // A meta that is not JSON: not "no cleanup".
+    std::fs::create_dir_all(dir(&ws)).unwrap();
+    std::fs::write(meta_path(&ws, "kakapo", "unread000001"), "{ not json").unwrap();
+    assert!(read_meta(&ws, "kakapo", "unread000001").is_err() && newest_run(&ws, &conn, "kakapo").is_err());
+    let (s, v) = post_run(&ws, &conn, "kakapo", &body, None, &mut launch, &mut |_: &[i64]| Ok(free_map(&ws)));
+    assert_eq!((s, v["code"].as_str()), (503, Some("state_unknown")), "{v}");
+    assert_eq!(get_apply(&ws, &conn, "kakapo").0, 503);
+    let snap = snapshot_section(&ws, &conn, Ok(free_map(&ws)));
+    assert_eq!((snap["kakapo"]["in_use"].as_bool(), snap["kakapo"]["in_use_reason"].as_str()), (Some(true), Some("state_unknown")));
+    {
+        let mut calls = Calls::new();
+        let mut rec = |name: &str, cmd: Vec<String>, max: u64| -> Result<i64> { calls.push((name.to_string(), cmd, max)); Ok(add_job(&conn, name, "running")) };
+        let (s, v) = post_batch(&ws, &conn, &json!({ "scopes": ["scraps"], "older_than_hours": 3, "request_id": "unreadall001" }), None, &mut rec, &mut |_: &[i64]| Ok(free_map(&ws)));
+        let k = v["hosts"].as_array().unwrap().iter().find(|r| r["host"] == "kakapo").unwrap().clone();
+        assert_eq!((s, k["state"].as_str(), k["reason"].as_str()), (200, Some("busy"), Some("state_unknown")), "{v}");
+        assert!(calls.iter().all(|c| !c.1.join(" ").contains("--host kakapo")), "no job for a host whose records cannot be read");
+    }
+    reconcile(&ws, &conn);
+    assert_eq!(std::fs::read_to_string(meta_path(&ws, "kakapo", "unread000001")).unwrap(), "{ not json", "never rewritten from a guess");
+    std::fs::remove_file(meta_path(&ws, "kakapo", "unread000001")).unwrap();
+    // A batch record that is not readable: no batch starts and none is reported.
+    std::fs::write(batch_path(&ws, "unreadall002"), "[]").unwrap();
+    assert_eq!(get_batch(&ws, &conn).0, 503);
+    assert_eq!(post_batch(&ws, &conn, &json!({ "scopes": ["scraps"], "older_than_hours": 3, "request_id": "unreadall003" }), None, &mut launch, &mut |_: &[i64]| Ok(free_map(&ws))).1["code"], "state_unknown");
+    std::fs::remove_file(batch_path(&ws, "unreadall002")).unwrap();
+    // A progress file that cannot be read: the cleanup may still be going, so the host is busy.
+    let a = launched(&ws, &conn, &["maxq"], &["scraps"], "unread000003", false);
+    conn.execute("UPDATE jobs SET status = 'failed' WHERE id = ?1", params![a.job_id]).unwrap();
+    std::fs::write(progress_path(&ws, "maxq", "unread000003"), "\u{0}\u{1}").unwrap();
+    assert_eq!(get_apply(&ws, &conn, "maxq").1["state"], "unknown");
+    let (s, v) = post_run(&ws, &conn, "maxq", &json!({ "kinds": ["scraps"], "request_id": "unread000004" }), None, &mut launch, &mut |_: &[i64]| Ok(free_map(&ws)));
+    assert_eq!((s, v["code"].as_str()), (409, Some("busy")), "{v}");
+    // The job refuses a record it cannot read, before anything runs.
+    conn.execute("UPDATE jobs SET status = 'running' WHERE id = ?1", params![a.job_id]).unwrap();
+    assert!(run_apply(&ws, &mut conn, &a, &eng, &mut |_: &[i64]| Ok(free_map(&ws))).is_err());
+    no_trace(&ws, &conn);
+    // The jobs table cannot be read (here: gone): not "no job".
+    conn.execute_batch("ALTER TABLE jobs RENAME TO jobs_away").unwrap();
+    let (s, v) = post_run(&ws, &conn, "kakapo", &body, None, &mut launch, &mut |_: &[i64]| Ok(free_map(&ws)));
+    assert_eq!((s, v["code"].as_str()), (503, Some("state_unknown")), "{v}");
+    conn.execute_batch("ALTER TABLE jobs_away RENAME TO jobs").unwrap();
+}
+
+/// Locks shaped like the real cluster's: this host's GPU (left out), build, export and gate locks;
+/// the Sparks' shared serving lock; emu with its own lock too (like rhea); maxq's device lock and
+/// its pressure-checked build lock.
+fn cluster_locks(maxq_device_reserved: bool, kakapo_reserved: bool) -> String {
+    format!(
+        "\n[resources]\norder = [\"sparks\", \"gpu0\", \"emu\", \"kakapo\", \"maxq\", \"maxq-build\", \"build\", \"export-mem\", \"cpu-gate\"]\n\
+         \n[resources.definitions.gpu0]\ncapacity = 1\ngc_reserve = false\n\
+         \n[resources.definitions.build]\ncapacity = 5\n\
+         \n[resources.definitions.export-mem]\ncapacity = 1\n\
+         \n[resources.definitions.cpu-gate]\ncapacity = 3\n\
+         \n[resources.definitions.sparks]\ncapacity = 1\nhosts = [\"ostrich\", \"dodo\", \"emu\"]\n\
+         \n[resources.definitions.emu]\ncapacity = 1\nssh_host = \"emu\"\n\
+         \n[resources.definitions.kakapo]\ncapacity = 3\nssh_host = \"kakapo\"\ngc_reserve = {kakapo_reserved}\n\
+         \n[resources.definitions.maxq]\ncapacity = 1\nssh_host = \"maxq\"\ngc_reserve = {maxq_device_reserved}\n\
+         \n[resources.definitions.maxq-build]\ncapacity = 3\nssh_host = \"maxq\"\npressure_check = true\n"
+    )
+}
+
+#[test]
+fn the_reservation_covers_the_hosts_whole_conflict_domain() {
+    let (_tmp, ws, mut conn) = scratch_with(true, &cluster_locks(false, true));
+    let local = local_host(&ws);
+    let locks = |h: &str| reservation_locks(&ws, h).map(|(l, p)| (l, p)).map_err(|u| u.reason);
+    let v = |x: &[&str]| x.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+    assert_eq!(locks(&local), Ok((v(&["build", "export-mem", "cpu-gate"]), false)), "every lock of this host but its GPU");
+    assert_eq!(locks("emu"), Ok((v(&["sparks", "emu"]), false)), "a Spark with its own lock: its conflict group too");
+    assert_eq!(locks("ostrich"), Ok((v(&["sparks"]), false)));
+    assert_eq!(locks("kakapo"), Ok((v(&["kakapo"]), false)));
+    assert_eq!(locks("maxq"), Ok((v(&["maxq-build"]), true)), "the device lock left out; the pressure-checked lock alone");
+    // A domain that cannot be held as one ticket, or without the host's own lock: refused, never narrowed.
+    let (_t2, ws2, _c2) = scratch_with(true, &cluster_locks(true, false));
+    assert_eq!(reservation_locks(&ws2, "maxq").map(|_| ()).map_err(|u| u.reason), Err(Some("lock_config".into())));
+    assert_eq!(reservation_locks(&ws2, "kakapo").map(|_| ()).map_err(|u| u.reason), Err(Some("lock_config".into())));
+    let (_t3, ws3, _c3) = scratch_with(true, "\n[resources.definitions.build]\ncapacity = 5\n");
+    assert_eq!(reservation_locks(&ws3, "kakapo").map(|_| ()).map_err(|u| u.reason), Err(Some("no_host_lock".into())));
+    // Held for emu: one gate ticket on sparks and emu, so a serving run on any Spark, or work on emu, waits.
+    let (mut other, pid, ticks) = other_process();
+    let Reserve::Held(r) = reserve(&ws, &mut conn, "emu", 600, "operator-ui", "host-gc-test", &mut |_: &[i64]| Ok(free_map(&ws))).unwrap() else { panic!("not reserved") };
+    assert_eq!((r.locks.clone(), r.hand_over), (v(&["sparks", "emu"]), false), "one-slot locks: held is exclusive, nothing is handed over");
+    hand_to(&conn, r.seq, pid, ticks);
+    for lock in ["sparks", "emu"] {
+        let t = crate::resource::acquire_ticket(&ws, &mut conn, &[lock.into()], false, false, 0, Some(600), false, 30, "codex", "a serving run").unwrap();
+        assert!(t.is_err(), "{lock} was granted while emu's cleanup holds its domain");
+    }
+    release(&mut conn, r);
+    let Reserve::Held(r) = reserve(&ws, &mut conn, &local, 600, "operator-ui", "host-gc-test", &mut |_: &[i64]| Ok(free_map(&ws))).unwrap() else { panic!("not reserved") };
+    assert!(r.hand_over, "build and cpu-gate have spare slots: a build-cache removal is handed over");
+    hand_to(&conn, r.seq, pid, ticks);
+    let gpu = crate::resource::acquire_ticket(&ws, &mut conn, &["gpu0".into()], true, false, 0, Some(600), false, 30, "codex", "a GPU run").unwrap();
+    assert!(gpu.is_ok(), "the GPU is not part of a cleanup's domain");
+    crate::resource::release_ticket(&mut conn, gpu.unwrap().ticket_seq).unwrap();
+    release(&mut conn, r);
+    let _ = other.kill();
+    let _ = other.wait();
+}
+
+#[test]
+fn a_handed_over_removal_must_have_been_covered_by_the_engines_own_lease() {
+    let (_tmp, ws, mut conn) = scratch(true);
+    let mut eng = engine(&ws);
+    eng.check_hand_over = true;
+    // kakapo's lock has spare slots: its build-cache removal is handed over. The fake engine takes
+    // no lease, so the removal ran without the domain reserved: that is an error, said as such.
+    let a = launched(&ws, &conn, &["kakapo"], &["scraps", "build_caches"], "hand00000001", false);
+    run_apply(&ws, &mut conn, &a, &eng, &mut |_: &[i64]| Ok(free_map(&ws))).unwrap();
+    let r = read_json(&summary_path(&ws, "kakapo", "hand00000001")).unwrap()["result"].clone();
+    assert_eq!((r["status"].as_str(), r["steps"][1]["status"].as_str()), (Some("partial_error"), Some("error")), "{r}");
+    assert!(r.to_string().contains("did not cover all of kakapo"), "{r}");
+    // The engine's exclusive ticket under this job, granted during the removal: covered.
+    let b = launched(&ws, &conn, &["kakapo"], &["scraps", "build_caches"], "hand00000002", false);
+    conn.execute(
+        "INSERT INTO resource_tickets (resources_json, exclusive, is_gate, state, pid, pid_start_ticks, owner, command, job_id, granted_at, created_at)
+         VALUES ('[\"kakapo\"]', 1, 0, 'released', 1, 1, 'operator-ui', 'cache-gc apply', ?1, '2099-01-01T00:00:00Z', '2099-01-01T00:00:00Z')",
+        params![b.job_id],
+    )
+    .unwrap();
+    run_apply(&ws, &mut conn, &b, &eng, &mut |_: &[i64]| Ok(free_map(&ws))).unwrap();
+    assert_eq!(read_json(&summary_path(&ws, "kakapo", "hand00000002")).unwrap()["result"]["status"], "ok");
+    assert!(engine_lease_covered(&conn, b.job_id, "2026-01-01T00:00:00Z", &["kakapo".into()]).unwrap());
+    assert!(!engine_lease_covered(&conn, b.job_id, "2026-01-01T00:00:00Z", &["kakapo".into(), "build".into()]).unwrap());
+    assert!(!engine_lease_covered(&conn, a.job_id, "2026-01-01T00:00:00Z", &["kakapo".into()]).unwrap(), "another job's lease is not this one's");
+    // One-slot locks are not handed over: the Sparks' removal needs no engine ticket of its own.
+    let c = launched(&ws, &conn, &["ostrich"], &["scraps", "build_caches"], "hand00000003", false);
+    run_apply(&ws, &mut conn, &c, &eng, &mut |_: &[i64]| Ok(free_map(&ws))).unwrap();
+    assert_eq!(read_json(&summary_path(&ws, "ostrich", "hand00000003")).unwrap()["result"]["status"], "ok");
+    assert_eq!(held_tickets(&conn), 0);
+}
+
+#[test]
+fn only_the_running_job_itself_may_act() {
+    let (_tmp, ws, mut conn) = scratch(true);
+    let eng = engine(&ws);
+    let a = launched(&ws, &conn, &["kakapo"], &["scraps"], "self00000001", false);
+    let refused = |conn: &mut Connection, a: &ApplyArgs, why: &str| {
+        let e = run_apply(&ws, conn, a, &eng, &mut |_: &[i64]| Ok(free_map(&ws))).err().unwrap_or_else(|| panic!("{why} ran"));
+        assert!(format!("{e:#}").contains("nothing was run"), "{why}: {e:#}");
+        no_trace(&ws, conn);
+    };
+    for status in ["queued", "succeeded", "stopped"] {
+        conn.execute("UPDATE jobs SET status = ?1 WHERE id = ?2", params![status, a.job_id]).unwrap();
+        refused(&mut conn, &a, status);
+    }
+    conn.execute("UPDATE jobs SET status = 'running' WHERE id = ?1", params![a.job_id]).unwrap();
+    let mut b = ApplyArgs { unit: Some("peerswarm-other.service".into()), ..launched(&ws, &conn, &["kakapo"], &["scraps"], "self00000002", false) };
+    refused(&mut conn, &b, "another unit");
+    b.unit = None;
+    refused(&mut conn, &b, "no unit");
+    let (mut other, pid, ticks) = other_process();
+    conn.execute("UPDATE jobs SET pid = ?1, pid_start_ticks = ?2 WHERE id = ?3", params![pid, ticks, a.job_id]).unwrap();
+    refused(&mut conn, &a, "a process that is not this one or an ancestor");
+    conn.execute("UPDATE jobs SET pid = NULL, pid_start_ticks = NULL WHERE id = ?1", params![a.job_id]).unwrap();
+    refused(&mut conn, &a, "no recorded process");
+    let _ = other.kill();
+    let _ = other.wait();
+    // Recorded and running as this process: it runs, and run again it does not run twice.
+    let me = std::process::id() as i64;
+    conn.execute("UPDATE jobs SET pid = ?1, pid_start_ticks = ?2 WHERE id = ?3", params![me, crate::proc_util::read_proc_stat(me).unwrap().start_ticks, a.job_id]).unwrap();
+    run_apply(&ws, &mut conn, &a, &eng, &mut |_: &[i64]| Ok(free_map(&ws))).unwrap();
+    let first = read_json(&summary_path(&ws, "kakapo", "self00000001")).unwrap();
+    let calls = engine_log(&ws).lines().count();
+    run_apply(&ws, &mut conn, &a, &eng, &mut |_: &[i64]| Ok(free_map(&ws))).unwrap();
+    assert_eq!((read_json(&summary_path(&ws, "kakapo", "self00000001")).unwrap(), engine_log(&ws).lines().count()), (first, calls));
+}
+
+#[test]
+fn a_preview_typed_at_a_terminal_takes_no_lease_and_a_crashed_batch_settles() {
+    let (_tmp, ws, mut conn) = scratch(true);
+    let eng = engine(&ws);
+    let out = plan_path(&ws, "ostrich");
+    let tickets = |conn: &Connection| -> i64 { conn.query_row("SELECT COUNT(*) FROM resource_tickets", [], |r| r.get(0)).unwrap() };
+    let before = tickets(&conn);
+    let mut calls = 0;
+    run_preview(&ws, &mut conn, "ostrich", &["scraps".into()], 3, &eng, &actor(&ws), &out, None, &mut |_: &[i64]| { calls += 1; Ok(free_map(&ws)) }).unwrap();
+    assert_eq!((calls, tickets(&conn)), (1, before), "checked once for use, and no ticket the engine could take for a serving lock");
+    let mut calls = 0;
+    run_preview(&ws, &mut conn, "ostrich", &["scraps".into()], 3, &eng, &actor(&ws), &out, Some(1), &mut |_: &[i64]| { calls += 1; Ok(free_map(&ws)) }).unwrap();
+    assert!(calls >= 3 && tickets(&conn) == before + 1 && held_tickets(&conn) == 0, "the dashboard's preview job reserves the host");
+    assert!(matches!(cli_args(&ws, CliArgs { host: Some("ostrich".into()), kinds: vec!["scraps".into()], older_than_hours: Some(3), actor: Some("operator".into()), out: Some(out.clone()), ..Default::default() }), Ok(CliRun::Preview { job: None, .. })));
+    // A batch stopped inside its launch loop: a host whose launch failed settles to launch_failed,
+    // never stays queued; one whose own launch could still be under way leaves the batch for later.
+    let mut m = meta_for("kakapo", "settle000001", "host-gc-apply-kakapo-settle000001", &["scraps".into()], 3, Some("settle000001"), None, Some(SESSION), 3600);
+    m.state = "launch_failed".into();
+    m.error = Some("systemd-run failed".into());
+    write_json(&meta_path(&ws, "kakapo", "settle000001"), &m).unwrap();
+    let row = |h: &str| json!({ "host": h, "group": null, "state": "queued", "job_id": null });
+    write_json(&batch_path(&ws, "settle000001"), &json!({ "batch_id": "settle000001", "scopes": ["scraps"], "older_than_hours": 3, "started_at": "2020-01-01T00:00:00Z", "status": "launching", "hosts": [row("kakapo")] })).unwrap();
+    reconcile(&ws, &conn);
+    let b = read_json(&batch_path(&ws, "settle000001")).unwrap();
+    assert_eq!((b["status"].as_str(), b["hosts"][0]["state"].as_str(), b["hosts"][0]["error"].as_str()), (Some("launched"), Some("launch_failed"), Some("systemd-run failed")), "{b}");
+    let m = meta_for("maxq", "settle000002", "host-gc-apply-maxq-settle000002", &["scraps".into()], 3, Some("settle000002"), None, Some(SESSION), 3600);
+    write_json(&meta_path(&ws, "maxq", "settle000002"), &m).unwrap();
+    write_json(&batch_path(&ws, "settle000002"), &json!({ "batch_id": "settle000002", "scopes": ["scraps"], "older_than_hours": 3, "started_at": "2020-01-01T00:00:00Z", "status": "launching", "hosts": [row("maxq")] })).unwrap();
+    reconcile(&ws, &conn);
+    assert_eq!(read_json(&batch_path(&ws, "settle000002")).unwrap()["status"], "launching", "its host's own launch may still be under way");
 }

@@ -568,7 +568,7 @@ mod tests {
         let planning = add_job(&conn, &format!("host-gc-plan-{h}"), "running", "2026-12-03T10:00:00Z");
         let body = json!({ "kinds": ["tmp", "builds"], "older_than_hours": 12, "request_id": "abcdefgh1234" });
         let mut jobs = |name: &str, cmd: Vec<String>, max: u64| -> Result<i64> {
-            let m = host_gc::read_meta(&ws, &host, "abcdefgh1234").expect("the meta is written before the job");
+            let m = host_gc::read_meta(&ws, &host, "abcdefgh1234").unwrap().expect("the meta is written before the job");
             assert_eq!((m.state.as_str(), m.job_id), ("launching", None));
             calls.push((format!("{name} {max}"), cmd));
             Ok(add_job(&conn, name, "running", "2026-12-03T10:00:00Z"))
@@ -583,7 +583,7 @@ mod tests {
         assert_eq!(cmd[1..3], ["--root".to_string(), ws.repo_root.display().to_string()]);
         assert_eq!(cmd[3..], ["gc", "--apply", "--host", &host, "--kinds", "builds,tmp", "--older-than-hours", "12", "--request", "abcdefgh1234", "--actor", "operator-ui", "--session", "ui-0123abcd"].map(String::from));
         assert!(!cmd[3..].iter().any(|a| a == "--force" || a == "--from-plan" || a.contains("cache")), "no build-cache kind without the confirm: {cmd:?}");
-        let m = host_gc::read_meta(&ws, &host, "abcdefgh1234").unwrap();
+        let m = host_gc::read_meta(&ws, &host, "abcdefgh1234").unwrap().unwrap();
         assert_eq!((m.state.as_str(), m.job_id, m.scopes.clone()), ("launched", Some(id), vec!["scraps".to_string()]));
 
         // The same press again is the same job; the same id with other choices is refused; another press while it runs is busy.
