@@ -505,6 +505,8 @@
   .hfc .chip { min-height: 44px; padding: 0 16px; font-size: 14.5px; }
   .hfc .hfo { display: flex; flex-direction: column; gap: 3px; }
   .hfc .hfo b { color: var(--tx2); font-weight: 650; }
+  .hfc .hfsw { align-self: flex-start; min-height: 44px; padding: 0 8px 0 16px; font-size: 14.5px; max-width: 100%; }
+  .hfc .hfsw:disabled { cursor: default; }
   .hq { display: flex; flex-direction: column; gap: 8px; padding: 12px; border-radius: 12px; border: 1px solid var(--line2); background: var(--surf2); min-width: 0; }
   .hq .acts { justify-content: flex-end; }   /* the button that goes ahead sits at the far side from Clean up, so a double tap cannot reach it */
   .hq .acts .btn, #hostBody .hq .acts .btn { flex: 0 1 auto; min-width: 0; white-space: normal; text-align: center; padding-top: 6px; padding-bottom: 6px; }
@@ -4357,8 +4359,9 @@ function hostStorage(h) {
   if (v.state === 'unsupported' || v.state === 'error') return `<div class="card"><div class="card-b hpad">
     <div class="t2">${v.state === 'error' ? esc(v.error) : 'Folder sizes are measured on the dashboard\'s own host only for now. Free space below is live.'}</div>${v.state === 'error' ? '' : bar}</div></div>`;
   const running = v.state === 'running', old = v.measured_at && Date.now() - ms(v.measured_at) > 86400e3;
-  // #585, a server that measures every host: it says when its numbers are out of date, and it does not measure a host in use.
-  const far = cap('host.cleanup.remote'), used = far && !running ? hostUseNow(h, null) : null, passed = far && v.state === 'skipped', dim = running || s.stale || (far && v.stale === true);
+  // #585, a server that measures every host: it says when its numbers are out of date. Unless it says a host in use can
+  // still be measured (`host.cleanup.allow_busy`), Measure is off while the host is in use.
+  const far = cap('host.cleanup.remote'), free = far && hostBusyOk(), used = far && !running ? hostUseNow(h, null) : null, passed = far && v.state === 'skipped', dim = running || s.stale || (far && v.stale === true);
   const head = running ? `<span class="t2">Measuring… ${v.job_id != null ? chip('job', v.job_id) : ''}</span>`
     : v.state === 'never' ? pill('', 'not measured yet')
     : s.stale || (far && v.stale === true && v.stale_reason === 'cleanup_since') ? pill('warn', 'out of date after cleanup')
@@ -4370,9 +4373,11 @@ function hostStorage(h) {
       ${meter((c.bytes || 0) / max * 100, 'var(--accent)', null, true)}
       <div class="meta t3"><span class="mono">${esc(hostPath(c.path))}</span>${c.newest_mtime ? `<span>changed ${esc(agoWords(c.newest_mtime))}</span>` : ''}${c.gc_kind ? `<button class="tag info" data-act="host-tab" data-tab="clean">can be cleaned up ›</button>` : ''}</div>
       ${(c.largest || []).length > 1 ? `<div class="t3">Largest: ${c.largest.slice(0, 3).map(x => `${esc(x.name)} ${esc(hostSize(x.bytes))}`).join(', ')}</div>` : ''}</div>`).join('');
-  return `<div class="card"><div class="card-h"${far ? ' style="flex-wrap:wrap"' : ''}>${head}<span class="spacer"></span><button class="btn sm" data-act="host-scan" ${running || s.busy || used ? 'disabled' : ''}>${v.state === 'never' ? 'Measure' : 'Refresh'}</button></div>
+  return `<div class="card"><div class="card-h"${far ? ' style="flex-wrap:wrap"' : ''}>${head}<span class="spacer"></span><button class="btn sm" data-act="host-scan" ${running || s.busy || (used && !free) ? 'disabled' : ''}>${v.state === 'never' ? 'Measure' : 'Refresh'}</button></div>
     <div class="card-b hpad" style="padding-top:0">${s.err ? `<div class="t2" style="color:var(--crit)">${esc(s.err)}</div>` : ''}
-      ${used || passed ? `<div class="t2">Not measured while ${esc(h)} is in use${used && used.holder ? ` by ${esc(used.holder)}` : ''}.${(v.categories || []).length ? ' The sizes below are from the last time it was.' : ''}</div>` : ''}
+      ${free ? (used ? `<div class="t2" role="status">${esc(hostSent(hostUse(h, used.reason, used.holder), h))}. Measuring still works: it only reads folder sizes and changes nothing. Disk activity may briefly affect running benchmarks.</div>`
+          : passed ? `<div class="t2">${esc(h)} was in use at the last try, so it was not measured.${(v.categories || []).length ? ' The sizes below are from before that.' : ''}</div>` : '')
+        : used || passed ? `<div class="t2">Not measured while ${esc(h)} is in use${used && used.holder ? ` by ${esc(used.holder)}` : ''}.${(v.categories || []).length ? ' The sizes below are from the last time it was.' : ''}</div>` : ''}
       ${v.state === 'never' && !running ? '<div class="t2">Folder sizes take a while to add up, so a background job measures them and the result is kept. Free space below is live.</div>' : ''}
       ${disk ? `<div class="t3 mono">${esc(disk.path || '')}</div>` : ''}<div class="${dim ? 'hdim' : ''}" style="display:flex;flex-direction:column;gap:10px">${bar}</div></div>
     ${rows ? `<div class="list hlist ${dim ? 'hdim' : ''}">${rows}</div>` : ''}</div>`;
@@ -4434,6 +4439,8 @@ function hostClean(h) {
 // A server that can clean other hosts says so: `host.cleanup.remote` (every host's Clean up tab, drawn from the kinds
 // that host lists), `host.cleanup.fleet` (the card at the bottom of Hosts) and the snapshot's `host_cleanup` (the sweep
 // icon on a tile, and which hosts are in use). Without them none of this is drawn and the page is as it was.
+// With `host.cleanup.allow_busy` a host in use is never a reason to turn a button off: its own tab says what is running
+// and what stays protected, and the card has a "Skip busy hosts" switch, off on every visit, sent as `skip_busy`.
 // Build caches are cleared only on a second press, in place, that says what it costs; nothing else sends `confirm`.
 // A state this page does not know is shown as unknown, never as clean.
 const HOST_SCOPES = [['scraps', 'Scraps'], ['build_caches', 'Build Caches']];
@@ -4441,6 +4448,8 @@ const HOST_SCOPE_WORDS = { scraps: 'stale containers, build leftovers, old workt
 const HOST_STORES = ['sccache', 'jit', 'cargo-home', 'export-cache'];   // the folder stores the card names; a host's own tab names the ones that host has
 const HOST_STEPS = { engine_scraps: 'Scraps, containers and build leftovers', native_scraps: 'Scraps, worktrees, builds, task caches and scratch', engine_build_caches: 'Build caches', native_kache: 'kache' };
 const HOST_KEPT = { active_peerswarm_job: 'in use by a running job', within_grace_window: 'used within the chosen time', other: 'for another reason' };
+const HOST_BUSY_OK = 'Live files, running containers and anything used recently stay protected. Disk activity may briefly affect running benchmarks.';
+function hostBusyOk() { return cap('host.cleanup.allow_busy'); }   // TJ #18543: such a server cleans, previews and measures a host that is in use; without it the page is as it was
 const HOST_ASK_MS = 500;   // a press this soon after the question appeared is the same double tap that asked it
 function hostCl(h) { const c = SNAP && SNAP.host_cleanup; return c && typeof c === 'object' && c[h] && typeof c[h] === 'object' ? c[h] : null; }
 function hostWords(list) { const a = list.map(String); return a.length < 2 ? a.join('') : a.slice(0, -1).join(', ') + ' and ' + a[a.length - 1]; }
@@ -4474,7 +4483,7 @@ function hostSweep(h) { // a tile's icon while a cleanup is queued or running th
 // The card at the bottom of Hosts: Scraps and Build Caches at 3 hours, on every host that lists them. Its choices are
 // never remembered: each visit starts with Scraps on and Build Caches off. The newest batch is read when Hosts is
 // opened and every 3 seconds while it runs and the page is being looked at.
-const FLEET = { batch: null, at: 0, loading: false, timer: null, scraps: true, caches: false, ask: 0, busy: false, err: '', rid: null, off: false };
+const FLEET = { batch: null, at: 0, loading: false, timer: null, scraps: true, caches: false, ask: 0, busy: false, err: '', rid: null, off: false, skipBusy: false };
 const FLEET_ROW = { queued: ['', 'queued'], running: ['info', 'running'], ok: ['good', 'done'], partial_error: ['warn', 'partly failed'], skipped: ['', 'skipped'], busy: ['info', 'already cleaning'],
   not_run: ['', 'not run'], unreachable: ['crit', 'unreachable'], error: ['crit', 'error'], launch_failed: ['crit', 'launch failed'], unknown: ['crit', 'unknown'] };
 function fleetOn() { return cap('host.cleanup.fleet'); }
@@ -4483,7 +4492,7 @@ function fleetHosts() { const c = SNAP && SNAP.host_cleanup; return c && typeof 
 function fleetScopes() { const hs = fleetHosts(); return HOST_SCOPES.filter(([k]) => hs.some(x => x.scopes.includes(k))); }
 function fleetChosen() { const sc = fleetScopes().map(x => x[0]); return sc.length === 1 && sc[0] === 'scraps' ? sc : sc.filter(k => (k === 'scraps' ? FLEET.scraps : FLEET.caches)); }
 function fleetLive() { const b = FLEET.batch; return !!b && (b.state === 'launching' || b.state === 'running'); }
-function fleetVisit() { FLEET.scraps = true; FLEET.caches = false; FLEET.ask = 0; FLEET.err = ''; FLEET.at = 0; }   // the request id of a press with no confirmed answer is kept: see fleetRun
+function fleetVisit() { FLEET.scraps = true; FLEET.caches = false; FLEET.skipBusy = false; FLEET.ask = 0; FLEET.err = ''; FLEET.at = 0; }   // the request id of a press with no confirmed answer is kept: see fleetRun
 function fleetPrev(b, host) { // the host a waiting one comes after: the nearest earlier member of its group that is not finished
   const hs = b && Array.isArray(b.hosts) ? b.hosts : [], me = hs.find(x => x.host === host); if (!me || !me.group) return null;
   const g = hs.filter(x => x.group === me.group);
@@ -4520,7 +4529,7 @@ function fleetBatch(b, rows) { // the newest batch: one line of progress and one
   const what = sc.includes('scraps') && sc.includes('build_caches') ? 'Scraps, then Build Caches' : sc.includes('build_caches') ? 'Build Caches' : 'Scraps';
   const group = rows.some(x => x.group && (x.state === 'queued' || x.state === 'running'));
   return `<div class="card-b hpad" style="border-top:1px solid var(--line);padding-top:12px">
-      <div class="t3">${what} · untouched ${hostAge(b.older_than_hours || 3)}${ms(b.started_at) > 0 ? ` · started ${esc(agoWords(b.started_at))}` : ''}</div>
+      <div class="t3">${what} · untouched ${hostAge(b.older_than_hours || 3)}${ms(b.started_at) > 0 ? ` · started ${esc(agoWords(b.started_at))}` : ''}${typeof b.skip_busy === 'boolean' ? (b.skip_busy ? ' · busy hosts skipped' : ' · busy hosts included') : ''}</div>
       ${meter(n ? (n - open) / n * 100 : 0, 'var(--accent)', null, true)}
       <div class="t2 num">${done} of ${hostCount(n, 'host')} done${skipped ? ` · ${skipped} skipped` : ''} · ${esc(hostSize(freed))} freed</div></div>
     <div class="hfrows">${rows.map(x => fleetRow(b, x)).join('')}</div>
@@ -4528,13 +4537,13 @@ function fleetBatch(b, rows) { // the newest batch: one line of progress and one
 }
 function fleetAsk(hs, chosen) { // the second press, in place; never a browser dialog
   const mine = hs.filter(x => x.scopes.some(k => chosen.includes(k))), used = mine.filter(x => x.in_use === true).map(x => x.host);
-  const caches = chosen.includes('build_caches'), both = caches && chosen.includes('scraps');
+  const caches = chosen.includes('build_caches'), both = caches && chosen.includes('scraps'), free = hostBusyOk(), skip = !free || FLEET.skipBusy;
   const lines = caches ? [both ? 'Scraps run first on each host, then build caches.' : '', 'kache: entries unused for 3 hours are removed.',
       `${hostWords(HOST_STORES)}: each is emptied completely if nothing in it was used in the last 3 hours, and left alone otherwise.`,
       'The next builds on these hosts will be slower (cold rebuilds). Anything in use is kept.']
     : ['Stale containers, build leftovers, old worktrees and scratch untouched for 3 hours.'];
-  if (used.length) lines.push(`${hostWords(used)} will be skipped (in use).`);
-  return `<div class="hq" role="alertdialog" aria-labelledby="fleetAskT" aria-describedby="fleetAskD"><b class="t1" id="fleetAskT">${caches ? 'Clear build caches' : 'Clean up scraps'} on ${hostCount(mine.length, 'host')}?</b>
+  if (used.length) lines.push(skip ? `${hostWords(used)} will be skipped (in use).` : `${hostWords(used)} ${used.length === 1 ? 'is' : 'are'} in use and will be cleaned too. ${HOST_BUSY_OK}`);
+  return `<div class="hq" role="alertdialog" aria-labelledby="fleetAskT" aria-describedby="fleetAskD"><b class="t1" id="fleetAskT">${caches ? 'Clear build caches' : 'Clean up scraps'} on ${free && skip && used.length ? `${mine.length - used.length} of ` : ''}${hostCount(mine.length, 'host')}?</b>
       <div id="fleetAskD" style="display:flex;flex-direction:column;gap:4px">${lines.filter(Boolean).map(l => `<div class="t2">${esc(l)}</div>`).join('')}</div>
       <div class="acts"><button class="btn" data-act="fleet-cancel" data-fk="cancel">Cancel</button><button class="btn ${caches ? 'solid-crit' : 'primary'}" data-act="fleet-go" data-fk="go">${caches ? 'Clear build caches' : 'Clean up'}</button></div></div>`;
 }
@@ -4552,8 +4561,19 @@ function fleetCard() {
     const about = `<div class="hfo">${scopes.map(([k, label]) => `<div class="t3"><b>${label}</b>: ${HOST_SCOPE_WORDS[k]}${esc(last(k))}</div>`).join('')}</div>`;
     const act = FLEET.ask && !off && chosen.length ? fleetAsk(hs, chosen)
       : `<div class="acts"><button class="btn primary" data-act="fleet-run" data-fk="run" ${off || !chosen.length ? 'disabled' : ''}>${FLEET.busy ? 'Starting…' : 'Clean up'}</button></div>`;
-    ctl = `<div class="t2">Removes what has been untouched for 3 hours or more and is not in use.</div>${opts}${about}${act}
-      ${FLEET.err ? `<div class="t2" style="color:var(--crit)" role="alert">${esc(FLEET.err)}</div>` : ''}<div class="t3">Hosts in use are skipped.</div>`;
+    const err = FLEET.err ? `<div class="t2" style="color:var(--crit)" role="alert">${esc(FLEET.err)}</div>` : '';
+    if (!hostBusyOk()) ctl = `<div class="t2">Removes what has been untouched for 3 hours or more and is not in use.</div>${opts}${about}${act}
+      ${err}<div class="t3">Hosts in use are skipped.</div>`;
+    else {   // the switch shows what a running batch was started with; otherwise this visit's choice, off to begin with. Its line gives way to the question, which says the same
+      const lb = live && FLEET.batch && typeof FLEET.batch.skip_busy === 'boolean' ? FLEET.batch.skip_busy : null, skip = lb != null ? lb : FLEET.skipBusy;
+      const mine = hs.filter(x => x.scopes.some(k => chosen.includes(k))), used = mine.filter(x => x.in_use === true).map(x => x.host), n = mine.length, u = used.length;
+      const say = live || (FLEET.ask && !off && n) ? '' : !n ? (skip ? 'Hosts in use are skipped.' : 'Hosts in use are cleaned too.')
+        : skip ? (u ? `${n - u} of ${hostCount(n, 'host')} will be cleaned. ${u} in use now will be skipped: ${hostWords(used)}.` : `All ${hostCount(n, 'host')} are free now. A host that is in use when the cleanup starts is skipped.`)
+        : `All ${hostCount(n, 'host')} will be cleaned${u ? `, including ${u} in use now (${hostWords(used)})` : ''}. On a host in use, live files, running containers and anything used recently stay protected. Disk activity may briefly affect running benchmarks.`;
+      ctl = `<div class="t2">Removes what has been untouched for 3 hours or more and is not in use.</div>${opts}${about}
+      <button class="sw hfsw" role="switch" aria-checked="${skip}" data-act="fleet-skip" data-fk="skip"${say ? ' aria-describedby="fleetSkipD"' : ''} ${off ? 'disabled' : ''}><span>Skip busy hosts</span><span class="sw-tr" aria-hidden="true"></span></button>
+      ${say ? `<div class="t3" id="fleetSkipD">${esc(say)}</div>` : ''}${act}${err}`;
+    }
   }
   return `<div class="card hfc" role="group" aria-label="Clean up all hosts">${head(b ? fleetBatchPill(b, rows) : '')}<div class="card-b hpad">${ctl}</div>${b ? fleetBatch(b, rows) : ''}</div>`;
 }
@@ -4599,12 +4619,13 @@ async function fleetRun() {
   FLEET.busy = true; FLEET.err = ''; FLEET.ask = 0; FLEET.rid ||= hostRid(); fleetDraw();
   const body = { scopes: chosen, older_than_hours: 3, request_id: FLEET.rid };
   if (chosen.includes('build_caches')) body.confirm = 'build_caches';   // only ever from this press
+  if (hostBusyOk()) body.skip_busy = !!FLEET.skipBusy;   // only to a server that knows the word; without it that server skips hosts in use, as before
   try {
     const headers = { 'Content-Type': 'application/json', 'X-PeerSwarm-Session': '1' };
     if (tokenForRequests()) headers['X-Operator-Token'] = tokenForRequests();
     const r = await fetch('/api/hosts/cleanup/run', { method: 'POST', credentials: 'same-origin', cache: 'no-store', headers, body: JSON.stringify(body) });
     const d = await r.json().catch(() => null);
-    if (r.ok && d && d.batch_id) { FLEET.rid = null; FLEET.batch = { state: 'launching', ...d, last: FLEET.batch && FLEET.batch.last }; FLEET.caches = false; }
+    if (r.ok && d && d.batch_id) { FLEET.rid = null; FLEET.batch = { state: 'launching', ...('skip_busy' in body ? { skip_busy: body.skip_busy } : {}), ...d, last: FLEET.batch && FLEET.batch.last }; FLEET.caches = false; }
     else if (d && d.code === 'fleet_unavailable') { FLEET.off = true; FLEET.rid = null; }
     else { FLEET.err = (d && d.error) || `The server answered ${r.status}. Nothing was started.`; if (d && (d.code || d.error)) FLEET.rid = null; }   // the server's own refusal: the next press is a new one. Anything else (a gateway's error page) is no answer
   } catch { FLEET.err = 'The server did not answer. Nothing was started.'; }   // the id is kept, so pressing again cannot start a second batch
@@ -4701,7 +4722,7 @@ function hostApplyCard(h, s, ks) { // the newest cleanup on this host, whichever
   } else if (st === 'ready' && status === 'unreachable') { word = 'unreachable'; body = t2(`${h} could not be reached. Nothing was removed.`) + stepLines; }
   else if (st === 'skipped') {
     const c = hostCl(h), reason = res && res.skip_reason, who = c && c.in_use === true && c.in_use_reason === reason ? c.in_use_holder : '';
-    cls = ''; word = 'skipped'; body = t2(`Skipped: ${hostUse(h, reason, who)}. Nothing was contacted or removed. Try again when it is free.`) + stepLines;
+    cls = ''; word = 'skipped'; body = t2(`Skipped: ${hostUse(h, reason, who)}. Nothing was contacted or removed. ${hostBusyOk() ? 'Clean up on this page works while it is in use.' : 'Try again when it is free.'}`) + stepLines;
   } else if (st === 'busy') { cls = 'info'; word = 'busy'; body = t2(`Another cleanup is already running on ${h}.`) + stepLines; }
   else if (st === 'not_run') { cls = ''; word = 'not run'; body = t2(`The cleanup job was stopped before it reached ${h}. Nothing was removed here.`); }
   else if (st === 'unknown') body = t2(`The cleanup stopped before it reported. Some things may have been removed. Open the job; the full list is in the audit file on ${h}.`) + stepLines;
@@ -4727,7 +4748,7 @@ function hostCleanNew(h) {
   if (!ks.length) return `<div class="card"><div class="empty">Nothing to clean up on this host.</div></div>${hostApplyCard(h, s, ks)}${hostAuditCard(s)}`;
   if (!s.sel) hostSelInit(s, ks);
   const sel = ks.filter(k => s.sel.includes(k.key)), need = sel.some(k => k.confirm === true), v = hostPlanView(s);
-  const planning = s.plan.state === 'running', busy = planning || hostActive(s) || !!s.busy, use = hostUseNow(h, s), stop = busy || !sel.length || !!use;
+  const planning = s.plan.state === 'running', busy = planning || hostActive(s) || !!s.busy, use = hostUseNow(h, s), free = hostBusyOk(), stop = busy || !sel.length || (!!use && !free);
   const chipOf = (k) => `<button class="chip" aria-pressed="${s.sel.includes(k.key)}" data-act="host-pick" data-kind="${esc(k.key)}" data-fk="k-${esc(k.key)}" ${busy ? 'disabled' : ''}>${esc(k.label || k.key)}</button>`;
   const row = (label, inner, aria) => `<div class="hkr"><span class="t2">${label}</span><div class="chips" role="group" aria-label="${aria || label}">${inner}</div></div>`;
   const known = HOST_SCOPES.map(x => x[0]), groups = HOST_SCOPES.map(([k, label]) => [label, ks.filter(x => x.scope === k)]).concat([['Other', ks.filter(x => !known.includes(x.scope))]]).filter(g => g[1].length);
@@ -4743,7 +4764,7 @@ function hostCleanNew(h) {
   else if (v.summary) plan = hostSummaryHtml(v, ks);
   else if (v.plan) plan = hostPlanHtml(v);
   return `<div class="card"><div class="card-b hpad">${pick}${ages}${acts}${order}
-      ${use ? `<div class="t2" role="status">${esc(hostSent(hostUse(h, use.reason, use.holder), h))}. Nothing is contacted or removed while it is in use. Try again when it is free.</div>` : ''}
+      ${use ? `<div class="t2" role="status">${esc(hostSent(hostUse(h, use.reason, use.holder), h))}. ${free ? `Clean up and Preview still work. ${HOST_BUSY_OK}` : 'Nothing is contacted or removed while it is in use. Try again when it is free.'}</div>` : ''}
       <div class="t3">${ks.some(k => k.key === 'scraps') ? `Scraps: idle build containers and build leftovers that nothing is using on ${esc(h)}. ` : ''}Clean up removes only what is not in use (anything changed within the chosen time counts as in use), in the background, and keeps the result here. Preview shows what would go and removes nothing.</div>
       ${s.err ? `<div class="t2" style="color:var(--crit)" role="alert">${esc(s.err)}</div>` : ''}</div>
     ${plan ? `<div class="list hlist">${plan}</div>` : ''}</div>${hostApplyCard(h, s, ks)}${hostAuditCard(s)}`;
@@ -4752,7 +4773,7 @@ async function hostGo(confirmed) { // Clean up on such a server: one press for s
   const h = HOST_OPEN; if (!h) return;
   const s = hostState(h), ks = hostKindList(s); if (!ks || !s.sel) return;
   const sel = ks.filter(k => s.sel.includes(k.key)), need = sel.some(k => k.confirm === true);
-  if (!sel.length || s.busy || hostActive(s) || (s.plan && s.plan.state === 'running') || hostUseNow(h, s)) return;
+  if (!sel.length || s.busy || hostActive(s) || (s.plan && s.plan.state === 'running') || (hostUseNow(h, s) && !hostBusyOk())) return;
   if (need && !confirmed) { s.ask = Date.now(); s.err = ''; renderHost(); hostFocus('no'); return; }
   if (need && !(s.ask && Date.now() - s.ask >= HOST_ASK_MS)) return;
   s.ask = 0; s.rid ||= hostRid();
@@ -4804,7 +4825,7 @@ const HOST_ACT = {
   'host-pick'(d) { if (!HOST_OPEN) return; const s = hostState(HOST_OPEN); if (!s.sel || s.busy) return; s.sel = s.sel.includes(d.kind) ? s.sel.filter(k => k !== d.kind) : s.sel.concat(d.kind); s.ask = 0; renderHost(); hostFocus('k-' + d.kind); },
   'host-look'() { // Preview never asks and never sends `confirm`: it removes nothing
     if (!HOST_OPEN) return; const s = hostState(HOST_OPEN), ks = hostKindList(s);
-    if (!ks || !s.sel || hostUseNow(HOST_OPEN, s)) return;
+    if (!ks || !s.sel || (hostUseNow(HOST_OPEN, s) && !hostBusyOk())) return;
     const kinds = ks.filter(k => s.sel.includes(k.key)).map(k => k.key);
     if (kinds.length) { s.ask = 0; hostPost('gc/plan', { kinds, older_than_hours: s.hours }); }
   },
@@ -4812,6 +4833,7 @@ const HOST_ACT = {
   'host-yes'() { return hostGo(true); },
   'host-no'() { if (!HOST_OPEN) return; hostState(HOST_OPEN).ask = 0; renderHost(); hostFocus('go'); },
   'fleet-scope'(d) { if (FLEET.busy || fleetLive()) return; if (d.scope === 'scraps') FLEET.scraps = !FLEET.scraps; else if (d.scope === 'build_caches') FLEET.caches = !FLEET.caches; FLEET.ask = 0; FLEET.err = ''; fleetDraw('s-' + d.scope); },
+  'fleet-skip'() { if (FLEET.busy || fleetLive() || !hostBusyOk()) return; FLEET.skipBusy = !FLEET.skipBusy; FLEET.ask = 0; FLEET.err = ''; fleetDraw('skip'); },
   'fleet-run'() { if (FLEET.busy || fleetLive() || !fleetChosen().length) return; FLEET.ask = Date.now(); FLEET.err = ''; fleetDraw('cancel'); },
   'fleet-cancel'() { FLEET.ask = 0; fleetDraw('run'); },
   'fleet-go'() { return fleetRun(); },

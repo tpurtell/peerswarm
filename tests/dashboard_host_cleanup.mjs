@@ -3,7 +3,8 @@
 // Runs the page's own host code in node:vm with a stub snapshot and a stub server whose replies follow the #585 contract.
 // Covers: a server without the capabilities (nothing changes), the icon and its words, the card's choices and its
 // in-place question, what is sent (and that `confirm` goes only with the asked press), every batch row state, every
-// state of a host's cleanup, the kinds lists (remote, raptor, not looked at yet, none), in-use hosts, and Storage.
+// state of a host's cleanup, the kinds lists (remote, raptor, not looked at yet, none), in-use hosts, Storage, and a
+// server that cleans hosts in use (`host.cleanup.allow_busy`): no button off for that, and the card's "Skip busy hosts".
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import vm from 'node:vm';
@@ -483,6 +484,91 @@ const open = async (c, h) => { c.app.openHost(h, 'clean'); await settle(); retur
   // Going from a Storage row to Clean up never chooses a build-cache chip.
   c.SNAP.host_cleanup.kakapo = idle(); tab(c, 'kakapo', REMOTE()); c.app.ACT['host-tab']({ tab: 'clean' }); await settle();
   assert.match(c.html.hostBody, /aria-pressed="false" data-act="host-pick" data-kind="build_caches"/);
+}
+
+// ---- 10. `host.cleanup.allow_busy` (TJ #18543): a host in use never turns a button off, and the card can skip busy hosts ----
+{
+  const BUSY = NEW.concat('host.cleanup.allow_busy');
+  const held = { ...idle(), in_use: true, in_use_reason: 'exclusive_held', in_use_holder: 'claude job #10290' };
+  const OKW = 'Live files, running containers and anything used recently stay protected. Disk activity may briefly affect running benchmarks.';
+  // A host's Clean up tab: both buttons work, and one calm line says who is on the host and what stays protected.
+  const i = makeApp({ caps: BUSY, host_cleanup: cleanup({ kakapo: held }) }); tab(i, 'kakapo', REMOTE());
+  let b = await open(i, 'kakapo');
+  assert.match(b, /data-act="host-go" data-fk="go" >Clean up<\/button><button class="btn" data-act="host-look" data-fk="look" >Preview</);
+  assert.ok(b.includes(`<div class="t2" role="status">kakapo is in use by claude job #10290. Clean up and Preview still work. ${OKW}</div>`)); assert.doesNotMatch(b, /Try again when it is free|Nothing is contacted/);
+  i.app.ACT['host-look'](); await settle(); assert.deepEqual(posts(i).map(x => x.url), ['/api/host/kakapo/gc/plan'], 'Preview is sent while the host is in use');
+  await i.app.ACT['host-go'](); await settle();
+  assert.equal(posts(i)[1].url, '/api/host/kakapo/gc/run'); assert.deepEqual(Object.keys(posts(i)[1].body).sort(), ['kinds', 'older_than_hours', 'request_id'], 'nothing new is sent for one host: the server always runs it');
+  // Build caches still ask first, on a second press.
+  const k = makeApp({ caps: BUSY, host_cleanup: cleanup({ kakapo: held }) }); tab(k, 'kakapo', REMOTE()); await open(k, 'kakapo');
+  k.app.ACT['host-pick']({ kind: 'build_caches' }); await k.app.ACT['host-go']();
+  assert.match(k.html.hostBody, /alertdialog/); assert.equal(posts(k).length, 0, 'the first press only asks');
+  later(k, k.app.HOST_ASK_MS); await k.app.ACT['host-yes'](); await settle(); assert.equal(posts(k)[0].body.confirm, 'build_caches');
+  // A cleanup already running on the host still turns both buttons off.
+  const r = makeApp({ caps: BUSY, host_cleanup: cleanup({ kakapo: held }) }); tab(r, 'kakapo', REMOTE());
+  r.server.get['kakapo/gc/apply'] = { host: 'kakapo', state: 'running', job_id: 10311, kinds: ['scraps'], scopes: ['scraps'], older_than_hours: 12, started_at: 'T1', result: null };
+  b = await open(r, 'kakapo'); assert.match(b, /data-act="host-go" data-fk="go" disabled.*data-act="host-look" data-fk="look" disabled/s);
+  await r.app.ACT['host-go'](); await settle(); assert.equal(posts(r).length, 0);
+  r.server.get['kakapo/gc/apply'] = { host: 'kakapo', state: 'skipped', job_id: 10311, kinds: ['scraps'], scopes: ['scraps'], older_than_hours: 3, started_at: 'T1', finished_at: 'T2', result: { status: 'skipped', skip_reason: 'exclusive_held', steps: [] } };
+  b = await open(r, 'kakapo'); assert.match(b, /Skipped: kakapo is in use by claude job #10290\. Nothing was contacted or removed\. Clean up on this page works while it is in use\./);
+  // Storage: Measure and Refresh work, with the same kind of line.
+  const ready = { host: 'kakapo', supported: true, state: 'ready', job_id: 9, measured_at: 'M', duration_secs: 44, disk: { path: '~/caches', total_bytes: 916 * GIB, free_bytes: 212 * GIB },
+    categories: [{ key: 'builds', label: 'Build folders', path: 'builds', bytes: 388 * GIB, entries: 2, group: true, newest_mtime: 'N', gc_kind: 'scraps', largest: [] }], stale: false };
+  const s = makeApp({ caps: BUSY, host_cleanup: cleanup({ kakapo: held }) }); s.ms = () => s.Date.now() - 60e3;
+  const show = async (v) => { s.server.get['kakapo/storage'] = v; s.app.openHost('kakapo', 'storage'); await settle(); return s.html.hostBody; };
+  b = await show(ready);
+  assert.match(b, /data-act="host-scan" >Refresh.*role="status">kakapo is in use by claude job #10290\. Measuring still works: it only reads folder sizes and changes nothing\. Disk activity may briefly affect running benchmarks\.<\/div>/s); assert.doesNotMatch(b, /Not measured while/);
+  b = await show({ host: 'kakapo', supported: true, state: 'never', job_id: null }); assert.match(b, /data-act="host-scan" >Measure/);
+  s.app.ACT['host-scan'](); await settle(); assert.equal(posts(s)[0].url, '/api/host/kakapo/storage/refresh');
+  s.SNAP.host_cleanup.kakapo = idle(); b = await show({ ...ready, state: 'skipped', skip_reason: 'exclusive_held' });
+  assert.match(b, /<pill >not measured: in use<\/pill>.*kakapo was in use at the last try, so it was not measured\. The sizes below are from before that\./s); assert.match(b, /data-act="host-scan" >Refresh/);
+
+  // The card: a switch, off on every visit; the copy counts the hosts; `skip_busy` is sent either way.
+  const c = makeApp({ caps: BUSY, host_cleanup: cleanup({ dodo: { ...idle(), in_use: true, in_use_reason: 'serving_lock_held' }, rhea: held }) });
+  c.server.get['hosts/cleanup'] = { state: 'never' };
+  c.app.fleetDraw(); c.app.fleetSync(); await settle();
+  let h = c.html.hostsFleet;
+  assert.match(h, /<button class="sw hfsw" role="switch" aria-checked="false" data-act="fleet-skip" data-fk="skip" aria-describedby="fleetSkipD" ><span>Skip busy hosts<\/span>/);
+  assert.ok(text(h).includes(`All 10 hosts will be cleaned, including 2 in use now (dodo and rhea). On a host in use, live files, running containers and anything used recently stay protected. Disk activity may briefly affect running benchmarks. Clean up`)); assert.doesNotMatch(h, /Hosts in use are skipped/);
+  assert.ok(h.indexOf('data-act="fleet-skip"') < h.indexOf('data-act="fleet-run"'), 'the switch comes before the button');
+  c.app.ACT['fleet-run'](); h = c.html.hostsFleet; assert.doesNotMatch(h, /fleetSkipD|All 10 hosts will be cleaned/, 'the question takes the line\'s place: it says the same');
+  assert.ok(text(h).includes(`Clean up scraps on 10 hosts? Stale containers, build leftovers, old worktrees and scratch untouched for 3 hours. dodo and rhea are in use and will be cleaned too. ${OKW} Cancel Clean up`));
+  c.app.ACT['fleet-skip'](); h = c.html.hostsFleet;
+  assert.doesNotMatch(h, /alertdialog/, 'changing the switch takes the question away'); assert.match(h, /role="switch" aria-checked="true"/);
+  assert.ok(text(h).includes('8 of 10 hosts will be cleaned. 2 in use now will be skipped: dodo and rhea. Clean up'));
+  c.app.ACT['fleet-run'](); assert.ok(text(c.html.hostsFleet).includes('Clean up scraps on 8 of 10 hosts? Stale containers, build leftovers, old worktrees and scratch untouched for 3 hours. dodo and rhea will be skipped (in use). Cancel Clean up'));
+  later(c, c.app.HOST_ASK_MS);
+  c.server.post = (url, body) => ({ status: 200, body: { batch_id: BATCH, scopes: body.scopes, older_than_hours: 3, started_at: 'T0', already_received: false, hosts: [{ host: 'raptor', state: 'queued', job_id: 10310 }, { host: 'rhea', state: 'skipped', reason: 'exclusive_held' }] } });
+  c.server.get['hosts/cleanup'] = { batch_id: BATCH, scopes: ['scraps'], older_than_hours: 3, started_at: 'T0', state: 'running', skip_busy: true, hosts: [row('raptor', 'running', { job_id: 10310 }), row('rhea', 'skipped', { reason: 'exclusive_held' })] };
+  await c.app.ACT['fleet-go'](); await settle();
+  assert.deepEqual(Object.keys(posts(c)[0].body).sort(), ['older_than_hours', 'request_id', 'scopes', 'skip_busy']); assert.equal(posts(c)[0].body.skip_busy, true);
+  h = c.html.hostsFleet;
+  assert.match(h, /role="switch" aria-checked="true" data-act="fleet-skip" data-fk="skip" disabled/, 'while it runs the switch shows what the batch was started with, and is off');
+  assert.match(text(h), /Scraps · untouched 3 hours · started T0 ago · busy hosts skipped 0 of 2 hosts done · 1 skipped/);
+  c.app.ACT['fleet-skip'](); assert.match(c.html.hostsFleet, /aria-checked="true"/, 'and cannot be changed');
+  // A batch someone else started without skipping: the running card says so whatever this page had chosen.
+  c.server.get['hosts/cleanup'] = { ...c.server.get['hosts/cleanup'], skip_busy: false }; c.timers.at(-1).fn(); await settle();
+  assert.match(c.html.hostsFleet, /role="switch" aria-checked="false"[^>]*disabled/); assert.match(text(c.html.hostsFleet), /· busy hosts included/);
+  // Finished: the words stay with the rows, and the switch is this visit's own again. A new visit starts with it off.
+  c.server.get['hosts/cleanup'] = { ...c.server.get['hosts/cleanup'], state: 'finished', skip_busy: true, hosts: [row('raptor', 'ok', { job_id: 10310 }), row('rhea', 'skipped', { reason: 'exclusive_held' })] }; c.timers.at(-1).fn(); await settle();
+  h = c.html.hostsFleet; assert.match(text(h), /· busy hosts skipped 1 of 2 hosts done · 1 skipped/); assert.match(h, /role="switch" aria-checked="true" data-act="fleet-skip" data-fk="skip" aria-describedby="fleetSkipD" >/);
+  c.app.fleetVisit(); assert.equal(c.app.FLEET.skipBusy, false); assert.match(c.app.fleetCard(), /role="switch" aria-checked="false"/);
+  // Off is sent as false, never left out.
+  const d = makeApp({ caps: BUSY }); d.server.get['hosts/cleanup'] = { state: 'never' }; d.app.fleetDraw(); d.app.fleetSync(); await settle();
+  assert.ok(text(d.html.hostsFleet).includes('All 10 hosts will be cleaned. On a host in use, live files'));
+  d.app.ACT['fleet-skip'](); assert.ok(text(d.html.hostsFleet).includes('All 10 hosts are free now. A host that is in use when the cleanup starts is skipped.')); d.app.ACT['fleet-skip']();
+  d.server.post = (url, body) => ({ status: 200, body: { batch_id: BATCH, scopes: body.scopes, older_than_hours: 3, started_at: 'T0', already_received: false, hosts: [{ host: 'raptor', state: 'queued', job_id: 10310 }] } });
+  d.server.get['hosts/cleanup'] = { status: 502, body: null };   // the read after the press fails: what the press said stays
+  d.app.ACT['fleet-run'](); later(d, d.app.HOST_ASK_MS); await d.app.ACT['fleet-go'](); await settle();
+  assert.equal(posts(d)[0].body.skip_busy, false); assert.match(text(d.app.fleetCard()), /· busy hosts included/, 'said from the press until the server\'s own word arrives');
+  // A batch from before the server knew the word says nothing about it.
+  d.app.FLEET.batch = { batch_id: BATCH, scopes: ['scraps'], older_than_hours: 3, started_at: 'T0', state: 'finished', hosts: [row('raptor', 'ok')] }; assert.doesNotMatch(d.app.fleetCard(), /busy hosts (skipped|included)/);
+  // Without the capability: no switch, the old words, and `skip_busy` is never sent.
+  const o = makeApp({ host_cleanup: cleanup({ rhea: held }) }); o.server.get['hosts/cleanup'] = { state: 'never' }; o.app.fleetDraw(); o.app.fleetSync(); await settle();
+  assert.doesNotMatch(o.html.hostsFleet, /fleet-skip|role="switch"|will be cleaned/); assert.match(o.html.hostsFleet, /<div class="t3">Hosts in use are skipped\.<\/div>/);
+  o.app.ACT['fleet-skip'](); assert.equal(o.app.FLEET.skipBusy, false);
+  o.server.post = d.server.post; o.app.ACT['fleet-run'](); later(o, o.app.HOST_ASK_MS); await o.app.ACT['fleet-go'](); await settle();
+  assert.ok(!('skip_busy' in posts(o)[0].body));
 }
 
 console.log('dashboard_host_cleanup: ok');
