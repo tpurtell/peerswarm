@@ -5660,18 +5660,51 @@ fn retain_local_hardware_on_stop(conn: &Connection, job_id: i64) -> Result<usize
     Ok(held)
 }
 
+/// A read-only snapshot for the alert and the idempotent stop warning. Being
+/// listed here is not a cleanup proof or permission to release a fence.
+fn local_hardware_cleanup_message(conn: &Connection, job_id: i64) -> Result<Option<String>> {
+    let mut stmt = conn.prepare(
+        "SELECT seq FROM resource_tickets WHERE fenced_job_id = ?1 AND state = 'held' ORDER BY seq",
+    )?;
+    let tickets = stmt
+        .query_map([job_id], |r| r.get::<_, i64>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    if tickets.is_empty() {
+        return Ok(None);
+    }
+    let ticket_ids = tickets
+        .iter()
+        .map(|seq| format!("#{seq}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let commands = tickets
+        .iter()
+        .map(|seq| format!("  peerswarm resource release {seq} --force"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    Ok(Some(format!(
+        "Hardware ticket(s) {ticket_ids} are still held and fenced to local job #{job_id} as of this check. No automatic local-job fence reconciler will release these tickets. Before any release, an authorized operator must manually verify the job and local supervisor have ended and no job-owned containers or GPU processes remain on any host. Re-check that each ticket is still held, owned by and fenced to this job. Only after verification and explicit release authorization may the operator manually run the applicable command(s):\n{commands}"
+    )))
+}
+
+fn local_hardware_cleanup_alert(conn: &Connection, job_id: i64, newly_held: usize) -> String {
+    // An alert-only read must not change the stop result if the read fails
+    // or another operator has already released the listed tickets.
+    match local_hardware_cleanup_message(conn, job_id) {
+        Ok(Some(message)) => message,
+        Ok(None) => format!(
+            "Local stop fenced {newly_held} hardware ticket(s) for job #{job_id}, but none are held in the current fence snapshot. No automatic local-job fence reconciler releases these tickets. Verify current resource status and job-owned cleanup on every host manually; this alert is not release authorization."
+        ),
+        Err(err) => format!(
+            "Local stop fenced {newly_held} hardware ticket(s) for job #{job_id}, but the current ticket sequences could not be read: {err}. No automatic local-job fence reconciler releases these tickets. An authorized operator must check resource status and verify job-owned cleanup on every host manually; do not release any ticket based on this alert alone."
+        ),
+    }
+}
+
 fn warn_local_hardware_cleanup(conn: &Connection, job: &JobRecord) -> Result<()> {
     if effective_exec_mode(job) == "local" {
-        let held: i64 = conn.query_row(
-            "SELECT COUNT(*) FROM resource_tickets WHERE fenced_job_id = ?1 AND state = 'held'",
-            [job.id],
-            |r| r.get(0),
-        )?;
-        if held > 0 {
-            eprintln!(
-                "Job #{} stopped, but {held} hardware ticket(s) remain held: verify job-owned server cleanup on every host before authorizing release (see resource status)",
-                job.id,
-            );
+        if let Some(message) = local_hardware_cleanup_message(conn, job.id)? {
+            eprintln!("{message}");
         }
     }
     Ok(())
@@ -5943,9 +5976,7 @@ pub fn stop_job(ws: &Workspace, conn: &Connection, target: &str) -> Result<JobRe
             let stop_result = stop_local_supervisor_unit(&job, local_stop_deadline);
             if newly_held > 0 {
                 let subject = format!("Job #{}: hardware lease retained pending cleanup", job.id);
-                let body = format!(
-                    "{newly_held} hardware ticket(s) remain held pending verification that this job's servers are gone on every host."
-                );
+                let body = local_hardware_cleanup_alert(conn, job.id, newly_held);
                 if let Err(err) = mail::send_mail(ws, conn, mail::SendMailInput {
                     from_peer: "operator",
                     to_target: job.peer_id.as_deref().unwrap_or(&ws.config.project.master),
@@ -7926,6 +7957,76 @@ mod tests {
         assert!(resolve(Some("./missing")).is_err()); // never fall back on explicit failure
         assert!(resolve(Some("missing")).is_err());
         assert!(resolve(Some(tmp.path().to_str().unwrap())).is_err()); // directory isn't executable file
+    }
+
+    #[test]
+    fn local_hardware_cleanup_alert_names_only_held_fences_and_requires_manual_proof() {
+        let tmp = tempfile::tempdir().unwrap();
+        let conn = crate::db::open_db(&tmp.path().join("cleanup-alert.db")).unwrap();
+        for id in [1, 2] {
+            conn.execute(
+                "INSERT INTO jobs (id, name, unit_name, workdir, command, log_path,
+                    exit_file, started_at, exec_mode)
+                 VALUES (?1, 'fixture', 'unit-' || ?1, '.', 'true', 'log', 'exit',
+                         CURRENT_TIMESTAMP, 'local')",
+                [id],
+            ).unwrap();
+        }
+        for (seq, job, state, fenced_job_id) in [
+            (42, 1, "held", Some(1)),
+            (17, 1, "held", Some(1)),
+            (43, 1, "held", None),
+            (44, 1, "released", Some(1)),
+            (45, 1, "queued", Some(1)),
+            (46, 2, "held", Some(2)),
+        ] {
+            conn.execute(
+                "INSERT INTO resource_tickets (seq, job_id, resources_json, state,
+                    pid, pid_start_ticks, fenced_job_id, created_at)
+                 VALUES (?1, ?2, '[\"gpu0\"]', ?3, 1, 1, ?4, CURRENT_TIMESTAMP)",
+                params![seq, job, state, fenced_job_id],
+            ).unwrap();
+        }
+        // Message construction is strictly read-only, even if the DB permits writes elsewhere.
+        conn.execute_batch("PRAGMA query_only=ON").unwrap();
+        let warning = local_hardware_cleanup_message(&conn, 1).unwrap().unwrap();
+        let alert = local_hardware_cleanup_alert(&conn, 1, 1);
+        assert_eq!(alert, warning);
+        assert!(alert.contains("Hardware ticket(s) #17, #42 are still held and fenced to local job #1"));
+        assert!(alert.contains("No automatic local-job fence reconciler will release these tickets"));
+        assert!(alert.contains("manually verify the job and local supervisor have ended and no job-owned containers or GPU processes remain on any host"));
+        assert!(alert.contains("Re-check that each ticket is still held, owned by and fenced to this job"));
+        assert!(alert.contains("Only after verification and explicit release authorization"));
+        assert_eq!(
+            alert.lines().skip(1).collect::<Vec<_>>(),
+            ["  peerswarm resource release 17 --force", "  peerswarm resource release 42 --force"],
+        );
+        // Parse only, never execute: the sequence is a positional CLI argument.
+        use clap::Parser;
+        for (line, expected_seq) in alert.lines().skip(1).zip([17, 42]) {
+            let parsed = crate::cli::Cli::try_parse_from(line.split_ascii_whitespace()).unwrap();
+            assert!(matches!(parsed.command,
+                crate::cli::Commands::Resource {
+                    cmd: crate::cli::ResourceCmd::Release { seq, force: true }
+                } if seq == expected_seq));
+        }
+    }
+
+    #[test]
+    fn local_hardware_cleanup_alert_never_guesses_missing_ticket_sequences() {
+        let tmp = tempfile::tempdir().unwrap();
+        let conn = crate::db::open_db(&tmp.path().join("cleanup-alert.db")).unwrap();
+        assert!(local_hardware_cleanup_message(&conn, 1).unwrap().is_none());
+        let absent = local_hardware_cleanup_alert(&conn, 1, 1);
+        assert!(absent.contains("none are held in the current fence snapshot"));
+        assert!(absent.contains("this alert is not release authorization"));
+        assert!(!absent.contains("--force"));
+
+        let missing_table = Connection::open_in_memory().unwrap();
+        let failed_read = local_hardware_cleanup_alert(&missing_table, 1, 1);
+        assert!(failed_read.contains("the current ticket sequences could not be read"));
+        assert!(failed_read.contains("do not release any ticket based on this alert alone"));
+        assert!(!failed_read.contains("--force"));
     }
 
     #[test]
