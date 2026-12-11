@@ -2386,8 +2386,25 @@ fn sort_dedup_times(times: &mut Vec<f64>) {
 
 /// Map each resource -> effective release epoch for every currently allocated slot (one entry per
 /// slot in `resource_allocations`). Zero-slot enclosed child tickets contribute nothing, while an
-/// exclusive holder spanning `cap` slots contributes `cap` entries. Unbounded or overdue holders
-/// clamp to `now_ep` (could release at any moment).
+/// exclusive holder spanning `cap` slots contributes `cap` entries.
+///
+/// Unbounded (`release_by_epoch = None`, e.g. interactive holds or fenced jobs) and overdue holders
+/// clamp to `now_ep`, modeling the worst-case (earliest possible) release time:
+/// - **Conservative-backfill soundness (monotonicity)**: `held_ready_time_on_res` and
+///   `fifo_ready_time_on_res` are monotonically non-decreasing in every held slot's release time.
+///   Treating an unbounded slot as already free at `now_ep` therefore yields a strict lower bound
+///   on `T`'s shadow reservation `W(T)`:
+///   - If `T` needs 1 slot on a counting pool holding `[bounded(3600s), unbounded(None)]`, clamping
+///     the unbounded slot to `now_ep` gives `r_held = now_ep` (`W(T) = None`), refusing backfill
+///     because the unbounded holder could free `T`'s slot at any instant.
+///   - If `T` requires ALL of `[sparks(bounded 3600s), gpu1(unbounded), gpu0(free)]` (or an
+///     exclusive lock spanning a bounded + unbounded slot), an extra unbounded blocker can only
+///     delay `T` further than if that resource were already free (`max(T_sparks, T_gpu1) >=
+///     T_sparks`). Any backfill `K` on `gpu0` finishing by `<= release_by(sparks)` guarantees `T`
+///     is never delayed past `max(release_by(sparks), actual_finish(gpu1))` — the exact same
+///     bounded-reservation guarantee as when `gpu1` is free or bounded.
+/// - **Strict starvation-freedom**: the instant all bounded blockers clear (leaving only unbounded
+///   holders), `W(T)` drops to `now_ep` (`None`), so no new backfill can ever jump ahead of `T`.
 fn build_held_slot_deadlines(
     held: &[ResourceTicket],
     allocs: &HashMap<i64, HashMap<String, Vec<i64>>>,
@@ -2471,8 +2488,10 @@ fn fifo_ready_time_on_res(
 /// Compute W(T), the conservative backfill shadow start time for every older queued ticket
 /// `T.seq < before_seq`, preserving strict starvation-freedom (#626):
 /// - Across all resources in `T.resources`, takes the **maximum** ready time (T needs ALL of its
-///   resources simultaneously, so a bounded bottleneck like `sparks` or `export-mem` bounds T even
-///   if another resource is free or held by an unbounded/shorter lease).
+///   resources simultaneously, so a bounded bottleneck like `sparks` or `export-mem` bounds T's
+///   shadow reservation `max(bounded_release_by, actual_unbounded_release)` even if another
+///   resource is free or held by a shorter/unbounded lease — see `build_held_slot_deadlines` for
+///   the monotonicity & starvation-freedom proof).
 /// - Within a single resource, uses actual slot allocations in `allocs` (ignoring enclosed
 ///   zero-slot child tickets) and honors `exclusive` vs counting-pool slots.
 /// - Accounts for earlier queued waiters on each resource without falsely treating surplus
@@ -5508,13 +5527,82 @@ capacity = 1
             evaluate_grant_eligibility_at(
                 &ws, 5, &["gpu0".into()], false, false, Some(1800), false, 80,
                 &HashSet::new(),
-                &[h_sparks, h_gpu1_unbounded, h_child],
-                &[q_multi, q_gpu0],
+                &[h_sparks, h_gpu1_unbounded.clone(), h_child],
+                &[q_multi.clone(), q_gpu0.clone()],
                 &allocs,
                 now,
             )
             .is_some(),
             "bounded sparks bottleneck (3600s) dominates unbounded gpu1 + enclosed child on sparks"
+        );
+
+        // 1b. Starvation-freedom once bounded sparks exits leaving ONLY unbounded gpu1:
+        //     W(#3) MUST drop to None so no new backfill can jump ahead of #3!
+        let mut allocs_only_unbounded = HashMap::new();
+        alloc_slots(&mut allocs_only_unbounded, 2, "gpu1", vec![0]);
+        let w_unbounded_only = compute_blocking_deadlines(
+            &ws,
+            &[h_gpu1_unbounded.clone()],
+            &[q_multi.clone(), q_gpu0.clone()],
+            &allocs_only_unbounded,
+            5,
+            now,
+        );
+        assert_eq!(w_unbounded_only.get(&3), Some(&None));
+        assert!(
+            evaluate_grant_eligibility_at(
+                &ws, 5, &["gpu0".into()], false, false, Some(1800), false, 80,
+                &HashSet::new(),
+                &[h_gpu1_unbounded],
+                &[q_multi, q_gpu0],
+                &allocs_only_unbounded,
+                now,
+            )
+            .is_none(),
+            "once bounded sparks exits, unbounded-only gpu1 yields W=None (no starvation)"
+        );
+
+        // 1c. Counting pool with mixed bounded + unbounded holders (kakapo cap=3):
+        //     slots 0,1 held bounded (3600s), slot 2 held unbounded (None).
+        //     - Non-exclusive H (needs 1 kakapo + gpu0): unbounded slot 2 could free at any moment,
+        //       so W(H) MUST be None (refuse backfill on gpu0).
+        //     - Exclusive H (needs all 3 kakapo + gpu0): MUST wait for bounded slots 0,1 regardless
+        //       of slot 2, so W(H) = now + 3600 (safe backfill on gpu0).
+        let hk0 = make_ticket(10, &["kakapo"], false, "held", "claude", Some(3600), 80, Some(now + 3600.0));
+        let hk1 = make_ticket(11, &["kakapo"], false, "held", "codex", Some(3600), 80, Some(now + 3600.0));
+        let hk2_unb = make_ticket(12, &["kakapo"], false, "held", "agy", None, 80, None);
+        let mut allocs_k = HashMap::new();
+        alloc_slots(&mut allocs_k, 10, "kakapo", vec![0]);
+        alloc_slots(&mut allocs_k, 11, "kakapo", vec![1]);
+        alloc_slots(&mut allocs_k, 12, "kakapo", vec![2]);
+        let qk_shared = make_ticket(13, &["kakapo", "gpu0"], false, "queued", "agy", Some(1200), 80, None);
+        let qk_excl = make_ticket(13, &["kakapo", "gpu0"], true, "queued", "agy", Some(1200), 80, None);
+        let qk_bf = make_ticket(14, &["gpu0"], false, "queued", "claude", Some(1800), 80, None);
+        assert_eq!(
+            compute_blocking_deadlines(
+                &ws,
+                &[hk0.clone(), hk1.clone(), hk2_unb.clone()],
+                &[qk_shared, qk_bf.clone()],
+                &allocs_k,
+                14,
+                now,
+            )
+            .get(&13),
+            Some(&None),
+            "non-exclusive waiter behind mixed bounded+unbounded counting pool must NOT allow backfill"
+        );
+        assert_eq!(
+            compute_blocking_deadlines(
+                &ws,
+                &[hk0, hk1, hk2_unb],
+                &[qk_excl, qk_bf],
+                &allocs_k,
+                14,
+                now,
+            )
+            .get(&13),
+            Some(&Some(now + 3600.0)),
+            "exclusive waiter spanning bounded+unbounded slots is bounded by the bounded holders"
         );
 
         // 2. Backfillable queued waiter protection:
