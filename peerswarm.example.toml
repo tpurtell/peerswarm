@@ -55,6 +55,13 @@ pacing_poke_cooldown_mins = 30
 pacing_poke_min_surplus_pct = 5.0
 pacing_poke_idle_mins = 10
 pacing_poke_max_candidates = 12
+# Hybrid zero-token board hygiene & PM audit pokes (data-driven drift + activity-gated periodic sweep)
+board_audit_enabled = true
+board_audit_stale_wip_hours = 4
+board_audit_drift_cooldown_mins = 120
+board_audit_periodic_hours = 6
+board_audit_min_churn_events = 5
+board_audit_aged_item_hours = 48
 
 [dashboard]
 # Auto-launched in a tmux window whenever `peerswarm launch` runs (read-only LAN web UI + collector)

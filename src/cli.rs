@@ -272,6 +272,16 @@ pub enum Commands {
         steward: bool,
     },
 
+    /// Zero-token board hygiene & PM drift audit (bottlenecks, parked WIP, phase/dep mismatches, handoffs)
+    Audit {
+        /// Override inactivity hours before an `in_progress` item or bottleneck is flagged as stalled
+        #[arg(long)]
+        stale_hours: Option<u64>,
+        /// Evaluate hybrid drift/periodic triggers and dispatch an audit poke if due
+        #[arg(long)]
+        poke: bool,
+    },
+
     /// Restart-proof durable detached background jobs (systemd-run --user locally or over SSH)
     Job {
         #[command(subcommand)]

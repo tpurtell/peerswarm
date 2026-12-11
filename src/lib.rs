@@ -1,6 +1,7 @@
 pub mod accounts;
 pub mod alert_key;
 pub mod artifact;
+pub mod audit;
 pub mod auth;
 #[cfg(test)]
 #[allow(dead_code)]
@@ -253,6 +254,10 @@ fn run_worker(ws: &Workspace, json_mode: bool, command: Commands) -> Result<i32>
         }
         Commands::Schedule { .. } => {
             ws.ensure_coordinator("schedule")?;
+            unreachable!()
+        }
+        Commands::Audit { .. } => {
+            ws.ensure_coordinator("audit")?;
             unreachable!()
         }
         Commands::Job { .. } => {
@@ -3315,6 +3320,56 @@ pub fn run(cli: Cli) -> Result<i32> {
                             );
                         }
                     }
+                }
+            }
+            Ok(0)
+        }
+
+        Commands::Audit { stale_hours, poke } => {
+            let conn = db::open_workspace_db(&ws)?;
+            let _ = usage::sync_token_usage(&ws, &conn);
+            if poke {
+                match audit::evaluate_board_audit_poke(&ws, &conn)? {
+                    Some(res) => {
+                        if json_mode {
+                            println!("{}", serde_json::to_string_pretty(&res)?);
+                        } else {
+                            println!(
+                                "Dispatched {:?} audit poke (mail #{}) -> {}: {}",
+                                res.trigger, res.mail_id, res.target_peer, res.subject
+                            );
+                        }
+                    }
+                    None => {
+                        if json_mode {
+                            println!(
+                                "{}",
+                                serde_json::to_string_pretty(&serde_json::json!({
+                                    "dispatched": false,
+                                    "reason": "no drift or periodic audit due (or cooldown/dedupe active)"
+                                }))?
+                            );
+                        } else {
+                            println!("No board audit poke due (board clean, fingerprint unchanged, or cooldown active).");
+                        }
+                    }
+                }
+                return Ok(0);
+            }
+            let rep = audit::audit_board(&ws, &conn, stale_hours)?;
+            if json_mode {
+                println!("{}", serde_json::to_string_pretty(&rep)?);
+            } else {
+                println!("=== PeerSwarm Board Hygiene & PM Audit ===");
+                print!("{}", audit::format_board_audit_text(&rep));
+                if rep.drift_triggers_poke {
+                    println!(
+                        "\nDrift status: ACTIONABLE (score={}, reasons=[{}])",
+                        rep.drift_score,
+                        rep.drift_reasons.join("; ")
+                    );
+                } else {
+                    println!("\nDrift status: OK (score={})", rep.drift_score);
                 }
             }
             Ok(0)

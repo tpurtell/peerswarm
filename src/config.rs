@@ -656,6 +656,26 @@ pub struct BudgetConfig {
     /// Maximum unblocked open items included in a scheduling poke candidate shortlist (default 12).
     #[serde(default = "default_pacing_poke_max_candidates")]
     pub pacing_poke_max_candidates: usize,
+    /// Enable zero-token board hygiene & PM audit pokes from `peerswarm serve` (default true).
+    #[serde(default = "default_true")]
+    pub board_audit_enabled: bool,
+    /// Hours of inactivity with zero live jobs/subagents/reviews/merges before an `in_progress`
+    /// item or stalled bottleneck is flagged by `peerswarm audit` (default 4).
+    #[serde(default = "default_board_audit_stale_wip_hours")]
+    pub board_audit_stale_wip_hours: u64,
+    /// Minimum cooldown minutes between data-driven board-drift audit pokes (default 120; 0 disables drift trigger).
+    #[serde(default = "default_board_audit_drift_cooldown_mins")]
+    pub board_audit_drift_cooldown_mins: u64,
+    /// Hours between activity-gated periodic PM audit sweeps (default 6; 0 disables periodic sweep).
+    #[serde(default = "default_board_audit_periodic_hours")]
+    pub board_audit_periodic_hours: u64,
+    /// Minimum item/merge/review updates since the previous PM audit required before firing an
+    /// activity-gated periodic sweep (default 5; keeps idle/overnight repos at zero tokens).
+    #[serde(default = "default_board_audit_min_churn_events")]
+    pub board_audit_min_churn_events: usize,
+    /// Hours of inactivity before an active-milestone `p0`/`p1` item is surfaced as aged (default 48).
+    #[serde(default = "default_board_audit_aged_item_hours")]
+    pub board_audit_aged_item_hours: u64,
 }
 
 impl Default for BudgetConfig {
@@ -676,6 +696,12 @@ impl Default for BudgetConfig {
             pacing_poke_min_surplus_pct: default_pacing_poke_min_surplus_pct(),
             pacing_poke_idle_mins: default_pacing_poke_idle_mins(),
             pacing_poke_max_candidates: default_pacing_poke_max_candidates(),
+            board_audit_enabled: true,
+            board_audit_stale_wip_hours: default_board_audit_stale_wip_hours(),
+            board_audit_drift_cooldown_mins: default_board_audit_drift_cooldown_mins(),
+            board_audit_periodic_hours: default_board_audit_periodic_hours(),
+            board_audit_min_churn_events: default_board_audit_min_churn_events(),
+            board_audit_aged_item_hours: default_board_audit_aged_item_hours(),
         }
     }
 }
@@ -715,6 +741,21 @@ fn default_pacing_poke_idle_mins() -> u64 {
 }
 fn default_pacing_poke_max_candidates() -> usize {
     12
+}
+fn default_board_audit_stale_wip_hours() -> u64 {
+    4
+}
+fn default_board_audit_drift_cooldown_mins() -> u64 {
+    120
+}
+fn default_board_audit_periodic_hours() -> u64 {
+    6
+}
+fn default_board_audit_min_churn_events() -> usize {
+    5
+}
+fn default_board_audit_aged_item_hours() -> u64 {
+    48
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

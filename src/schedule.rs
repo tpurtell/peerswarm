@@ -751,6 +751,19 @@ pub fn item_is_held(labels: &str) -> bool {
         .any(|t| matches!(t.as_str(), "hold" | "paused" | "do-not-schedule"))
 }
 
+/// Returns `true` when an item is explicitly marked as waiting on an external/operator gate
+/// rather than internal SQL `item_deps` blockers (e.g. upstream API, hardware delivery, operator
+/// decision). Prevents auto-unblock or contradictory-blocked audit flags on legitimate external holds.
+pub fn item_is_externally_blocked(labels: &str) -> bool {
+    item_is_held(labels)
+        || parse_item_labels(labels).iter().any(|t| {
+            matches!(
+                t.as_str(),
+                "external" | "external-blocker" | "upstream" | "operator-hold" | "awaiting-operator"
+            )
+        })
+}
+
 /// Hardware payload bucket declared via item labels (or inferred from kind).
 /// Keeps scheduling lightweight around the 3 real hardware shapes:
 /// - `rtx`: single local RTX GPU (`gpu0` or `gpu1`)
@@ -1260,9 +1273,86 @@ fn splitmix64_tie_key(item_id: i64, poke_count: u64, peer_id: &str) -> u64 {
     z ^ (z >> 31)
 }
 
+/// Extract `#<id>` item references from free-text subagent names/briefs using strict
+/// non-alphanumeric boundaries so `#58` never falsely matches `#585`.
+pub(crate) fn extract_hash_item_ids(text: &str) -> Vec<i64> {
+    let bytes = text.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'#' {
+            let prev_ok = i == 0 || !bytes[i - 1].is_ascii_alphanumeric();
+            if prev_ok {
+                let start = i + 1;
+                let mut end = start;
+                while end < bytes.len() && bytes[end].is_ascii_digit() {
+                    end += 1;
+                }
+                if end > start && (end - start) <= 7 {
+                    let next_ok = end == bytes.len() || !bytes[end].is_ascii_alphanumeric();
+                    if next_ok {
+                        if let Ok(id) = text[start..end].parse::<i64>() {
+                            if id > 0 && !out.contains(&id) {
+                                out.push(id);
+                            }
+                        }
+                    }
+                }
+                i = end;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    out
+}
+
+/// Preload the set of item IDs actively referenced by any `status = 'running'` subagent
+/// (via `#<id>` in `name`/`brief` or trailing `-<id>` / `_<id>` slug in `worktree_path`).
+pub(crate) fn running_subagent_item_ids(conn: &Connection) -> std::collections::HashSet<i64> {
+    let mut set = std::collections::HashSet::new();
+    let Ok(mut stmt) = conn.prepare(
+        "SELECT COALESCE(name, ''), COALESCE(brief, ''), COALESCE(worktree_path, '')
+         FROM subagents
+         WHERE status = 'running'",
+    ) else {
+        return set;
+    };
+    let Ok(rows) = stmt.query_map([], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, String>(2)?,
+        ))
+    }) else {
+        return set;
+    };
+    for (name, brief, wt) in rows.flatten() {
+        for id in extract_hash_item_ids(&name) {
+            set.insert(id);
+        }
+        for id in extract_hash_item_ids(&brief) {
+            set.insert(id);
+        }
+        if let Some(slug) = wt.trim().trim_end_matches('/').rsplit('/').next() {
+            if let Some(tail) = slug.rsplit(['-', '_']).next() {
+                if !tail.is_empty() && tail.len() <= 7 && tail.bytes().all(|b| b.is_ascii_digit()) {
+                    if let Ok(id) = tail.parse::<i64>() {
+                        if id > 0 {
+                            set.insert(id);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    set
+}
+
 /// Returns `true` if `item_id` currently has live execution or review/merge activity
-/// (running/queued durable jobs, open code/design reviews, or open merge queue entries).
-fn item_has_live_work(conn: &Connection, item_id: i64) -> bool {
+/// (running/queued durable jobs, running subagents referencing the item, open code/design
+/// reviews, or open merge queue entries).
+pub(crate) fn item_has_live_work(conn: &Connection, item_id: i64) -> bool {
     let live_jobs: i64 = conn
         .query_row(
             "SELECT COUNT(*) FROM jobs WHERE item_id = ?1 AND status IN ('running', 'queued')",
@@ -1271,6 +1361,9 @@ fn item_has_live_work(conn: &Connection, item_id: i64) -> bool {
         )
         .unwrap_or(0);
     if live_jobs > 0 {
+        return true;
+    }
+    if running_subagent_item_ids(conn).contains(&item_id) {
         return true;
     }
     let open_reviews: i64 = conn
@@ -1348,7 +1441,7 @@ fn item_is_hard_blocked(labels: &str, latest_comment: Option<&str>) -> bool {
 /// Detect `in_progress` items whose latest comment clearly shows they already landed on the
 /// integration/upstream branch or are a sealed duel waiting on symmetric exchange, so they don't
 /// pollute `Stalled In-Progress Lanes` for another peer.
-fn stalled_item_non_actionable_reason(title: &str, latest_comment: Option<&str>) -> Option<&'static str> {
+pub(crate) fn stalled_item_non_actionable_reason(title: &str, latest_comment: Option<&str>) -> Option<&'static str> {
     let cmt = latest_comment?.to_ascii_lowercase();
     if cmt.contains("landed on ")
         || cmt.contains("landed duel #")
@@ -1385,7 +1478,7 @@ fn format_milestone_tag(title: Option<&str>, is_active: bool, has_active_milesto
     }
 }
 
-fn compact_snippet(ws: &Workspace, raw: &str, max_chars: usize) -> String {
+pub(crate) fn compact_snippet(ws: &Workspace, raw: &str, max_chars: usize) -> String {
     let scrubbed = sessions::redact_secrets_for_workspace(ws, raw);
     let collapsed = scrubbed.split_whitespace().collect::<Vec<_>>().join(" ");
     let mut chars = collapsed.chars();
@@ -1397,7 +1490,7 @@ fn compact_snippet(ws: &Workspace, raw: &str, max_chars: usize) -> String {
     }
 }
 
-fn priority_rank(p: &str) -> u8 {
+pub(crate) fn priority_rank(p: &str) -> u8 {
     match p.trim().to_ascii_lowercase().as_str() {
         "p0" => 0,
         "p1" => 1,
@@ -4364,6 +4457,34 @@ pub fn handle_item_completion_followups(
         item_comments_map.insert(id, load_latest_cmt(id, &body));
 
         if remaining.is_empty() {
+            let now_s = now.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+            let mut effective_status = status.clone();
+            let mut auto_unblocked = false;
+            // Automatically flip `blocked -> open` when the last SQL blocker resolves (unless
+            // explicitly marked as externally blocked / held), so cleared tickets never rot in
+            // `blocked` waiting for someone to manually flip status.
+            if status == "blocked" && !item_is_externally_blocked(&labels) {
+                if conn
+                    .execute(
+                        "UPDATE items SET status = 'open', updated_at = ?1 WHERE id = ?2 AND status = 'blocked'",
+                        params![now_s, id],
+                    )
+                    .unwrap_or(0)
+                    > 0
+                {
+                    let _ = crate::pm::add_comment(
+                        conn,
+                        id,
+                        "system",
+                        &format!(
+                            "Auto-unblocked (blocked -> open) after last SQL blocker #{closed_item_id} became {}.",
+                            closed.status
+                        ),
+                    );
+                    effective_status = "open".to_string();
+                    auto_unblocked = true;
+                }
+            }
             let (rec_peer, reassigned_from) =
                 pick_pacing_target_for_item(&plan, owner_peer.as_deref(), &labels);
             let mut effective_owner = owner_peer.clone();
@@ -4371,8 +4492,7 @@ pub fn handle_item_completion_followups(
             // Apply pacing reassignment automatically for non-executing items (`open` / `blocked`)
             // when the previous owner is a DONOR (or ineligible) and a non-donor peer is available.
             if let (Some(ref new_p), Some(ref old_p)) = (&rec_peer, &reassigned_from) {
-                if matches!(status.as_str(), "open" | "blocked") {
-                    let now_s = now.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+                if matches!(effective_status.as_str(), "open" | "blocked") {
                     if conn
                         .execute(
                             "UPDATE items SET owner_peer = ?1, updated_at = ?2 WHERE id = ?3 AND status IN ('open', 'blocked')",
@@ -4394,8 +4514,14 @@ pub fn handle_item_completion_followups(
                     }
                 }
             }
-            let reason = if status == "blocked" {
-                "all SQL blockers resolved (still marked blocked — review & move to open/claim)"
+            let reason = if auto_unblocked {
+                if let Some(ref old_p) = did_reassign {
+                    format!("all SQL blockers resolved (auto-unblocked to open & reassigned from donor '{old_p}')")
+                } else {
+                    "all SQL blockers resolved (auto-unblocked blocked -> open)".to_string()
+                }
+            } else if effective_status == "blocked" {
+                "all SQL blockers resolved (still marked blocked — external/held label present)"
                     .to_string()
             } else if let Some(ref old_p) = did_reassign {
                 format!("all SQL blockers resolved (reassigned from donor '{old_p}' by pacing)")
@@ -4404,7 +4530,7 @@ pub fn handle_item_completion_followups(
             };
             report.newly_unblocked.push(FollowupItemHint {
                 id,
-                status,
+                status: effective_status,
                 priority,
                 kind,
                 owner_peer: effective_owner,

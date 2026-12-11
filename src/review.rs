@@ -1640,8 +1640,12 @@ fn sync_item_on_review_requested(conn: &Connection, item_id: Option<i64>, now: &
 }
 
 /// When a review closes (`submit_review`, `waive_review`, `cancel_review`, including OCR
-/// completions), move a linked `review` item back to `in_progress` once no open reviews and no
-/// open merges remain. Never overwrites `done`, `cancelled`, `blocked`, or `open` items.
+/// completions):
+/// - If an open merge (`pending`/`testing`/`approved`) still exists for the item while the item
+///   was left in `in_progress`, advance it to `review` so approved branches waiting to land do
+///   not linger as fake active WIP.
+/// - Otherwise, once no open reviews and no open merges remain, move a linked `review` item back
+///   to `in_progress`. Never overwrites `done`, `cancelled`, `blocked`, or `open` items.
 fn sync_item_after_review_closed(
     conn: &Connection,
     item_id: Option<i64>,
@@ -1651,6 +1655,18 @@ fn sync_item_after_review_closed(
     let Some(iid) = resolve_review_item_id(conn, item_id, merge_id) else {
         return;
     };
+    let _ = conn.execute(
+        "UPDATE items
+         SET status = 'review', updated_at = ?1
+         WHERE id = ?2
+           AND status = 'in_progress'
+           AND EXISTS (
+               SELECT 1 FROM merges m
+               WHERE m.item_id = ?2
+                 AND m.status IN ('pending', 'testing', 'approved')
+           )",
+        params![now, iid],
+    );
     let _ = conn.execute(
         "UPDATE items
          SET status = 'in_progress', updated_at = ?1

@@ -566,11 +566,12 @@ fn collect_pass(
     let _ = sessions::index_all_sessions(ws, Some(conn), Some(Duration::from_millis(400)));
 
     // 5. Fleet GPU sampling (external gpu-powerd-webui DB if configured, else local nvidia-smi) +
-    //    zero-token GPU-idle and pacing-surplus scheduling pokes
+    //    zero-token GPU-idle, pacing-surplus, and hybrid board-audit PM pokes
     if sample_gpus {
         let _ = usage::sample_gpus(ws, conn);
         let _ = usage::evaluate_gpu_idle_alert(ws, conn);
         let _ = schedule::evaluate_pacing_poke(ws, conn);
+        let _ = crate::audit::evaluate_board_audit_poke(ws, conn);
     }
 
     // 6. Idle-gated `/usage` probe
