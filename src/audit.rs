@@ -1418,8 +1418,17 @@ model = "gpt-6.2-sol"
     #[test]
     fn hash_item_id_extractor_respects_word_boundaries() {
         assert_eq!(extract_hash_item_ids("#585 Hosts cleanup (#58)"), vec![585, 58]);
-        assert_eq!(extract_hash_item_ids("foo#585 bar #58a #12345678 #0"), Vec::<i64>::new());
+        assert_eq!(
+            extract_hash_item_ids("foo#585 bar #58a #12345678 #0 mybrief-590 brief-590a rht128 w55 sm120"),
+            Vec::<i64>::new()
+        );
         assert_eq!(extract_hash_item_ids("Working on #591, #592."), vec![591, 592]);
+        assert_eq!(
+            extract_hash_item_ids(
+                "Your brief is /tmp/claude-fanout/brief-590.md and brief-573-pr4.md; Task: item 593 / Item-596"
+            ),
+            vec![590, 573, 593, 596]
+        );
     }
 
     #[test]

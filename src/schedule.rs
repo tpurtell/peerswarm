@@ -1273,33 +1273,61 @@ fn splitmix64_tie_key(item_id: i64, poke_count: u64, peer_id: &str) -> u64 {
     z ^ (z >> 31)
 }
 
-/// Extract `#<id>` item references from free-text subagent names/briefs using strict
-/// non-alphanumeric boundaries so `#58` never falsely matches `#585`.
+/// Extract item IDs referenced in free-text subagent names/briefs using strict
+/// non-alphanumeric boundaries:
+/// - `#<id>` (e.g. `#574`, `Item #581`, `#593`)
+/// - `brief-<id>` / `brief_<id>` (e.g. `claude-fanout/brief-590.md`, `brief-573-pr4.md`)
+/// - `item <id>` / `item-<id>` / `item_<id>` (e.g. `item 593`, `Item #581`, `item-596`)
+///
+/// Strict boundaries ensure `#58` never falsely matches `#585` and `rht128` / `w55` never match.
 pub(crate) fn extract_hash_item_ids(text: &str) -> Vec<i64> {
     let bytes = text.as_bytes();
+    let lower = text.to_ascii_lowercase();
+    let lbytes = lower.as_bytes();
     let mut out = Vec::new();
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'#' {
-            let prev_ok = i == 0 || !bytes[i - 1].is_ascii_alphanumeric();
-            if prev_ok {
-                let start = i + 1;
-                let mut end = start;
-                while end < bytes.len() && bytes[end].is_ascii_digit() {
-                    end += 1;
-                }
-                if end > start && (end - start) <= 7 {
-                    let next_ok = end == bytes.len() || !bytes[end].is_ascii_alphanumeric();
-                    if next_ok {
-                        if let Ok(id) = text[start..end].parse::<i64>() {
-                            if id > 0 && !out.contains(&id) {
-                                out.push(id);
-                            }
-                        }
+    let mut push_digits = |start: usize| -> usize {
+        let mut end = start;
+        while end < bytes.len() && bytes[end].is_ascii_digit() {
+            end += 1;
+        }
+        if end > start && (end - start) <= 7 {
+            let next_ok = end == bytes.len() || !bytes[end].is_ascii_alphanumeric();
+            if next_ok {
+                if let Ok(id) = text[start..end].parse::<i64>() {
+                    if id > 0 && !out.contains(&id) {
+                        out.push(id);
                     }
                 }
-                i = end;
+            }
+        }
+        end
+    };
+
+    let mut i = 0;
+    while i < bytes.len() {
+        let prev_ok = i == 0 || !bytes[i - 1].is_ascii_alphanumeric();
+        if prev_ok && bytes[i] == b'#' {
+            i = push_digits(i + 1);
+            continue;
+        }
+        if prev_ok && lbytes[i..].starts_with(b"brief") {
+            let sep = i + 5;
+            if sep < bytes.len() && matches!(bytes[sep], b'-' | b'_') {
+                i = push_digits(sep + 1);
                 continue;
+            }
+        }
+        if prev_ok && lbytes[i..].starts_with(b"item") {
+            let sep = i + 4;
+            if sep < bytes.len() && matches!(bytes[sep], b'-' | b'_' | b' ') {
+                let mut dstart = sep + 1;
+                if dstart < bytes.len() && bytes[dstart] == b'#' {
+                    dstart += 1;
+                }
+                if dstart < bytes.len() && bytes[dstart].is_ascii_digit() {
+                    i = push_digits(dstart);
+                    continue;
+                }
             }
         }
         i += 1;
