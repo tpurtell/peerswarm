@@ -154,7 +154,7 @@ pub fn get(ws: &Workspace, conn: &Connection, host: &str, what: &str, limit: Opt
 
 /// `POST /api/host/<host>/<what>`: storage/refresh | gc/plan | gc/run. The caller is already a
 /// signed-in operator. `session` is an opaque id for the audit row, never a token.
-pub fn post(ws: &Workspace, conn: &Connection, host: &str, what: &str, body: &Value, session: Option<&str>, launch: Launch, in_use: InUse) -> Reply {
+pub fn post(ws: &Workspace, conn: &Connection, host: &str, what: &str, body: &Value, session: Option<&str>, launch: Launch) -> Reply {
     let (host, local) = match known_host(ws, host) {
         Ok(x) => x,
         Err(reply) => return reply,
@@ -180,26 +180,17 @@ pub fn post(ws: &Workspace, conn: &Connection, host: &str, what: &str, body: &Va
             if local {
                 return queued(base(&["disk", "--scan-out", &out]).and_then(|cmd| launch(&name, cmd, MAX_RUN_SECS)));
             }
-            // Another host: not while it is in use (zero SSH); the cached numbers stay.
-            match in_use(&[]) {
-                Ok(m) => {
-                    let u = host_gc::use_of(&m, &host);
-                    if u.in_use {
-                        return (409, json!({ "error": format!("{host} is in use, so it was not measured."), "code": "host_in_use", "reason": u.reason, "holder": u.holder }));
-                    }
-                }
-                Err(e) => return err(503, "in_use_unknown", &format!("Which hosts are in use could not be read, so nothing was started: {e:#}")),
-            }
-            queued(base(&["disk", "--scan-out", &out, "--host", &host]).and_then(|cmd| launch(&name, cmd, MAX_RUN_SECS)))
+            // Another host: measured busy or not (#18543), by one read-only SSH call.
+            queued(base(&["disk", "--scan-out", &out, "--host", &host, "--allow-busy"]).and_then(|cmd| launch(&name, cmd, MAX_RUN_SECS)))
         }
         "gc/plan" => {
             let _one_at_a_time = host_gc::START.lock().unwrap_or_else(|e| e.into_inner());
             match last_job_checked(conn, &format!("host-gc-plan-{h}")) {
-                Ok(j) => host_gc::post_plan(ws, &host, body, launch, in_use, j.is_some_and(|j| j.active)),
+                Ok(j) => host_gc::post_plan(ws, &host, body, launch, j.is_some_and(|j| j.active)),
                 Err(e) => err(503, "state_unknown", &format!("Whether a preview of {host} is running could not be read, so nothing was started: {e:#}")),
             }
         }
-        "gc/run" => host_gc::post_run(ws, conn, &host, body, session, launch, in_use),
+        "gc/run" => host_gc::post_run(ws, conn, &host, body, session, launch),
         _ => err(404, "not_found", "No such host action."),
     }
 }
@@ -410,10 +401,10 @@ mod tests {
         let mut calls = Calls::new();
         for what in ["storage/refresh", "gc/plan", "gc/run"] {
             let body = json!({ "kinds": ["tmp"], "request_id": "abcdefgh1234" });
-            let (status, v) = post(&ws, &conn, "nowhere", what, &body, None, &mut recorder(&mut calls), &mut free(&ws));
+            let (status, v) = post(&ws, &conn, "nowhere", what, &body, None, &mut recorder(&mut calls));
             assert_eq!((status, v["code"].as_str()), (404, Some("unknown_host")), "{what}");
             // "local" is not a host name the page uses, and must not reach gc as an alias.
-            assert_eq!(post(&ws, &conn, "local", what, &body, None, &mut recorder(&mut calls), &mut free(&ws)).0, 404, "{what}");
+            assert_eq!(post(&ws, &conn, "local", what, &body, None, &mut recorder(&mut calls)).0, 404, "{what}");
         }
         assert!(calls.is_empty(), "{calls:?}");
         // Another configured host has every page now (#585).
@@ -427,15 +418,13 @@ mod tests {
         let (_, v) = get(&ws, &conn, "farbox", "gc/plan", None);
         assert_eq!((v["kinds"].clone(), v["kinds_probed"].as_bool()), (json!([]), Some(true)));
         for what in ["gc/run", "gc/plan"] {
-            let (status, v) = post(&ws, &conn, "farbox", what, &json!({ "kinds": ["scraps"], "request_id": "abcdefgh1234" }), None, &mut recorder(&mut calls), &mut free(&ws));
+            let (status, v) = post(&ws, &conn, "farbox", what, &json!({ "kinds": ["scraps"], "request_id": "abcdefgh1234" }), None, &mut recorder(&mut calls));
             assert_eq!((status, v["code"].as_str()), (503, Some("fleet_unavailable")), "{what}: another host's kinds all need the engine");
         }
-        // Another host is measured by its own job over SSH, and never while it is in use (nothing is started).
-        let (status, v) = post(&ws, &conn, "farbox", "storage/refresh", &json!({}), None, &mut recorder(&mut calls), &mut used(&ws, "farbox"));
-        assert_eq!((status, v["code"].as_str(), v["reason"].as_str(), calls.len()), (409, Some("host_in_use"), Some("exclusive_held"), 0));
-        let (status, _) = post(&ws, &conn, "farbox", "storage/refresh", &json!({}), None, &mut recorder(&mut calls), &mut free(&ws));
+        // Another host is measured by its own job over SSH, busy or not (#18543).
+        let (status, _) = post(&ws, &conn, "farbox", "storage/refresh", &json!({}), None, &mut recorder(&mut calls));
         assert_eq!((status, calls[0].0.as_str()), (200, "host-storage-farbox"));
-        assert_eq!(calls[0].1[3..], ["disk", "--scan-out", &storage_file(&ws, "farbox").display().to_string(), "--host", "farbox"].map(String::from));
+        assert_eq!(calls[0].1[3..], ["disk", "--scan-out", &storage_file(&ws, "farbox").display().to_string(), "--host", "farbox", "--allow-busy"].map(String::from));
     }
 
     #[test]
@@ -445,7 +434,7 @@ mod tests {
         let h = slug(&host);
         assert_eq!(get(&ws, &conn, &host, "storage", None).1["state"], "never");
         let mut calls = Calls::new();
-        let (status, v) = post(&ws, &conn, &host, "storage/refresh", &json!({}), None, &mut recorder(&mut calls), &mut free(&ws));
+        let (status, v) = post(&ws, &conn, &host, "storage/refresh", &json!({}), None, &mut recorder(&mut calls));
         assert_eq!((status, v["job_id"].as_i64()), (200, Some(101)));
         let (name, cmd) = calls[0].clone();
         let name = name.as_str();
@@ -456,7 +445,7 @@ mod tests {
 
         // A running scan is returned, not doubled.
         let id = add_job(&conn, name, "running", "2026-12-03T10:00:00Z");
-        let (_, v) = post(&ws, &conn, &host, "storage/refresh", &json!({}), None, &mut recorder(&mut calls), &mut free(&ws));
+        let (_, v) = post(&ws, &conn, &host, "storage/refresh", &json!({}), None, &mut recorder(&mut calls));
         assert_eq!((v["job_id"].as_i64(), v["already_running"].as_bool(), calls.len()), (Some(id), Some(true), 1));
         assert_eq!(get(&ws, &conn, &host, "storage", None).1["state"], "running");
 
@@ -527,7 +516,7 @@ mod tests {
         let mut calls = Calls::new();
         conn.execute_batch("ALTER TABLE jobs RENAME TO jobs_away").unwrap();
         for what in ["gc/plan", "storage/refresh"] {
-            let (s, v) = post(&ws, &conn, &host, what, &json!({ "kinds": ["tmp"], "older_than_hours": 3 }), None, &mut recorder(&mut calls), &mut free(&ws));
+            let (s, v) = post(&ws, &conn, &host, what, &json!({ "kinds": ["tmp"], "older_than_hours": 3 }), None, &mut recorder(&mut calls));
             assert_eq!((s, v["code"].as_str()), (503, Some("state_unknown")), "{what}: {v}");
         }
         assert!(calls.is_empty(), "nothing was launched: {calls:?}");
@@ -541,13 +530,13 @@ mod tests {
         let h = slug(&host);
         let mut calls = Calls::new();
         let body = json!({ "kinds": ["worktrees", "kache"], "older_than_hours": 3 });
-        assert_eq!(post(&ws, &conn, &host, "gc/plan", &body, Some("ui-abc"), &mut recorder(&mut calls), &mut free(&ws)).0, 200, "a preview never needs the confirm");
+        assert_eq!(post(&ws, &conn, &host, "gc/plan", &body, Some("ui-abc"), &mut recorder(&mut calls)).0, 200, "a preview never needs the confirm");
         let plan_out = gc_file(&ws, &host, "plan").display().to_string();
         assert_eq!(calls[0].0, format!("host-gc-plan-{h}"));
         assert_eq!(calls[0].1[3..], ["gc", "--plan", "--host", &host, "--kinds", "worktrees,kache", "--older-than-hours", "3", "--actor", "operator-ui", "--out", &plan_out].map(String::from));
         assert!(!calls[0].1.iter().any(|a| a == "--apply"), "a preview never removes");
         // No kinds: preview everything this host lists; no age: 12 hours. Remove needs a choice.
-        post(&ws, &conn, &host, "gc/plan", &json!({}), None, &mut recorder(&mut calls), &mut free(&ws));
+        post(&ws, &conn, &host, "gc/plan", &json!({}), None, &mut recorder(&mut calls));
         assert!(calls[1].1.contains(&"builds,worktrees,task-caches,tmp,kache".to_string()) && calls[1].1.ends_with(&["--older-than-hours".into(), "12".into(), "--actor".into(), "operator-ui".into(), "--out".into(), plan_out.clone()]), "{:?}", calls[1]);
 
         for (bad, why) in [
@@ -567,24 +556,19 @@ mod tests {
             (json!({ "kinds": ["tmp", "kache"], "request_id": "abcdefgh1234" }), "kache without the confirm (TJ #207)"),
             (json!({ "kinds": ["kache"], "request_id": "abcdefgh1234", "confirm": "yes" }), "kache with a wrong confirm"),
         ] {
-            assert_eq!(post(&ws, &conn, &host, "gc/run", &bad, None, &mut recorder(&mut calls), &mut free(&ws)).0, 400, "{why}");
+            assert_eq!(post(&ws, &conn, &host, "gc/run", &bad, None, &mut recorder(&mut calls)).0, 400, "{why}");
             if bad.get("older_than_hours").is_some() || bad.get("older_than_days").is_some() {
-                assert_eq!(post(&ws, &conn, &host, "gc/plan", &bad, None, &mut recorder(&mut calls), &mut free(&ws)).0, 400, "preview: {why}");
+                assert_eq!(post(&ws, &conn, &host, "gc/plan", &bad, None, &mut recorder(&mut calls)).0, 400, "preview: {why}");
             }
         }
-        assert_eq!(post(&ws, &conn, &host, "gc/run", &json!({ "kinds": ["kache"], "request_id": "abcdefgh1234" }), None, &mut recorder(&mut calls), &mut free(&ws)).1["code"], "confirm_required");
+        assert_eq!(post(&ws, &conn, &host, "gc/run", &json!({ "kinds": ["kache"], "request_id": "abcdefgh1234" }), None, &mut recorder(&mut calls)).1["code"], "confirm_required");
         // An engine kind with no engine configured: the fleet is not set up, said as such.
-        let (status, v) = post(&ws, &conn, &host, "gc/run", &json!({ "kinds": ["tmp", "scraps"], "request_id": "abcdefgh1234" }), None, &mut recorder(&mut calls), &mut free(&ws));
+        let (status, v) = post(&ws, &conn, &host, "gc/run", &json!({ "kinds": ["tmp", "scraps"], "request_id": "abcdefgh1234" }), None, &mut recorder(&mut calls));
         assert_eq!((status, v["code"].as_str()), (503, Some("fleet_unavailable")));
         assert_eq!(calls.len(), 2);
         // The old two-step removal from a shown preview is gone: no request removes without being gc/run.
-        let (status, v) = post(&ws, &conn, &host, "gc/apply", &json!({ "kinds": ["tmp"], "request_id": "abcdefgh1234" }), None, &mut recorder(&mut calls), &mut free(&ws));
+        let (status, v) = post(&ws, &conn, &host, "gc/apply", &json!({ "kinds": ["tmp"], "request_id": "abcdefgh1234" }), None, &mut recorder(&mut calls));
         assert_eq!((status, v["code"].as_str(), calls.len()), (404, Some("not_found"), 2));
-        // In use: nothing starts, preview or cleanup.
-        for what in ["gc/plan", "gc/run"] {
-            let (status, v) = post(&ws, &conn, &host, what, &json!({ "kinds": ["tmp"], "request_id": "abcdefgh1234" }), None, &mut recorder(&mut calls), &mut used(&ws, &host));
-            assert_eq!((status, v["code"].as_str(), calls.len()), (409, Some("host_in_use"), 2), "{what}");
-        }
 
         // One press is one job: the cleanup wrapper, which previews and removes from that same preview.
         let planning = add_job(&conn, &format!("host-gc-plan-{h}"), "running", "2026-12-03T10:00:00Z");
@@ -595,7 +579,7 @@ mod tests {
             calls.push((format!("{name} {max}"), cmd));
             Ok(add_job(&conn, name, "running", "2026-12-03T10:00:00Z"))
         };
-        let (status, v) = post(&ws, &conn, &host, "gc/run", &body, Some("ui-0123abcd"), &mut jobs, &mut free(&ws));
+        let (status, v) = post(&ws, &conn, &host, "gc/run", &body, Some("ui-0123abcd"), &mut jobs);
         let id = v["job_id"].as_i64().unwrap();
         assert_eq!((status, v["already_received"].as_bool()), (200, Some(false)), "{v}");
         conn.execute("UPDATE jobs SET status = 'succeeded' WHERE id = ?1", params![planning]).unwrap();
@@ -603,18 +587,18 @@ mod tests {
         let name_only = format!("host-gc-apply-{h}-abcdefgh1234");
         assert_eq!(name, format!("{name_only} 1800"), "one native step: 1,500 s + 300 s");
         assert_eq!(cmd[1..3], ["--root".to_string(), ws.repo_root.display().to_string()]);
-        assert_eq!(cmd[3..], ["gc", "--apply", "--host", &host, "--kinds", "builds,tmp", "--older-than-hours", "12", "--request", "abcdefgh1234", "--actor", "operator-ui", "--session", "ui-0123abcd"].map(String::from));
+        assert_eq!(cmd[3..], ["gc", "--apply", "--host", &host, "--kinds", "builds,tmp", "--older-than-hours", "12", "--request", "abcdefgh1234", "--actor", "operator-ui", "--session", "ui-0123abcd", "--allow-busy"].map(String::from));
         assert!(!cmd[3..].iter().any(|a| a == "--force" || a == "--from-plan" || a.contains("cache")), "no build-cache kind without the confirm: {cmd:?}");
         let m = host_gc::read_meta(&ws, &host, "abcdefgh1234").unwrap().unwrap();
         assert_eq!((m.state.as_str(), m.job_id, m.scopes.clone()), ("launched", Some(id), vec!["scraps".to_string()]));
 
         // The same press again is the same job; the same id with other choices is refused; another press while it runs is busy.
-        let (_, v) = post(&ws, &conn, &host, "gc/run", &body, None, &mut recorder(&mut calls), &mut free(&ws));
+        let (_, v) = post(&ws, &conn, &host, "gc/run", &body, None, &mut recorder(&mut calls));
         assert_eq!((v["job_id"].as_i64(), v["already_received"].as_bool()), (Some(id), Some(true)));
         let changed = json!({ "kinds": ["tmp"], "older_than_hours": 12, "request_id": "abcdefgh1234" });
-        assert_eq!(post(&ws, &conn, &host, "gc/run", &changed, None, &mut recorder(&mut calls), &mut free(&ws)).1["code"], "request_id_conflict");
+        assert_eq!(post(&ws, &conn, &host, "gc/run", &changed, None, &mut recorder(&mut calls)).1["code"], "request_id_conflict");
         let other = json!({ "kinds": ["tmp"], "request_id": "zzzzzzzz9999" });
-        let (status, v) = post(&ws, &conn, &host, "gc/run", &other, None, &mut recorder(&mut calls), &mut free(&ws));
+        let (status, v) = post(&ws, &conn, &host, "gc/run", &other, None, &mut recorder(&mut calls));
         assert_eq!((status, v["code"].as_str(), v["job_id"].as_i64()), (409, Some("busy"), Some(id)));
         assert_eq!(calls.len(), 3);
         let (_, v) = get(&ws, &conn, &host, "gc/apply", None);
@@ -624,7 +608,7 @@ mod tests {
         // A new press once it is done is a new cleanup.
         conn.execute("UPDATE jobs SET status = 'failed' WHERE id = ?1", params![id]).unwrap();
         assert_eq!(get(&ws, &conn, &host, "gc/apply", None).1["state"], "failed", "a job that ended without starting this host is not a success");
-        let (status, _) = post(&ws, &conn, &host, "gc/run", &other, None, &mut recorder(&mut calls), &mut free(&ws));
+        let (status, _) = post(&ws, &conn, &host, "gc/run", &other, None, &mut recorder(&mut calls));
         assert_eq!((status, calls.len(), calls[3].0.clone()), (200, 4, format!("host-gc-apply-{h}-zzzzzzzz9999")));
     }
 
@@ -668,7 +652,7 @@ mod tests {
                 std::thread::sleep(std::time::Duration::from_millis(150));
                 Ok(add_job(&conn, name, "running", &now_iso()))
             };
-            post(&ws, &conn, &host, what, &body, None, &mut launch, &mut free(&ws))
+            post(&ws, &conn, &host, what, &body, None, &mut launch)
         };
         for (what, body) in [
             ("storage/refresh", json!({})),

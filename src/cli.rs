@@ -208,6 +208,9 @@ pub enum Commands {
         /// With --scan-out: measure this configured remote host over one SSH call instead (skipped, with the cached numbers kept, while it is in use)
         #[arg(long, requires = "scan_out")]
         host: Option<String>,
+        /// With --host: measure it even while it is in use, with no host reservation (#18543)
+        #[arg(long, requires = "host")]
+        allow_busy: bool,
     },
 
     /// Subscription quota budgets, token burn telemetry, GPU utilization, and scheduling advice
@@ -384,6 +387,11 @@ pub enum Commands {
         /// With --apply: the dashboard cleanup this run is (#585): per-host steps, summaries under work/data/host-gc, kinds also scraps and build_caches
         #[arg(long, requires = "apply", conflicts_with_all = ["from_plan", "plan_out"])]
         request: Option<String>,
+        /// The dashboard cleanup or preview (#585) runs while its host is in use, with no host
+        /// reservation: the engine's per-entry guards (live processes, mounts, jobs, units, open PRs,
+        /// age) decide what is removed (#18543)
+        #[arg(long)]
+        allow_busy: bool,
     },
 }
 
