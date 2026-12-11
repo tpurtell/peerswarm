@@ -28,6 +28,8 @@ while [ $# -gt 0 ]; do
 done
 # As the engine does: a run while busy takes no lease, so it cannot be held to a lock set.
 if [ "$AB" = true ] && [ -n "$CACHE_GC_REQUIRED_LOCKS" ]; then echo allow_busy_conflicts_required_locks >&2; exit 2; fi
+[ -f "$D/cfgerr-$H-$C-$M" ] && { echo "cache-gc: config error: --plan-in allow_busy does not match" >&2; exit 2; }
+HL='{"lock":"x","ticket_seq":4}'; [ "$AB" = true ] && HL='{"skipped_allow_busy":true}'
 S=ok; [ -f "$D/st-$H-$C-$M" ] && S=$(cat "$D/st-$H-$C-$M")
 R=; [ -f "$D/sr-$H-$C-$M" ] && R=$(cat "$D/sr-$H-$C-$M")
 B=; [ -f "$D/bad-$H-$C-$M" ] && B=$(cat "$D/bad-$H-$C-$M")
@@ -43,7 +45,7 @@ case "$B" in
   busy) if [ "$AB" = true ]; then AB=false; else AB=true; fi;;
 esac
 SJ=null; [ -n "$SES" ] && SJ="\"$SES\""
-printf '{"schema":1,"allow_busy":%s,"mode":"%s","cleanup_class":"%s","class":"%s","no_kache":%s,"older_than_hours":%s,"actor":"%s","session":%s,"hosts_requested":["%s"],"plan_in":%s,"generated_at_utc":"%s","peerswarm_db":"/home/someone/x/peerswarm.db","hosts":[{"host":"%s","status":"%s","skip_reason":"%s","detail":"ticket #4 command=/home/someone/secret run","applicable_classes":["scraps","build-caches"],"present_build_caches":["kache/aarch64","sccache","jit"],"%s":[{"kind":"build_dir","cleanup_class":"%s","target":"/home/someone/Developer/x/peerswarm.state/caches/builds/wip-%s","rel":"builds/wip-%s","bytes":1000,"age_hours":5,"command":"rm -rf secret","meta":{"cwd":"/home/someone"}},{"kind":"wip_container","cleanup_class":"scraps","target":"wip-c1","bytes":0,"argv":["docker","rm"]}],"kept":[{"kind":"build_dir","reasons":["active job #7"],"reason_keys":["active_peerswarm_job"]},{"reason_keys":["Bad Key!"]}],"errors":[],"warnings":[],"totals":{"reclaimable_containers":1,"reclaimable_paths":1,"reclaimable_bytes":%s,"reclaimed_bytes_allocated":%s}}]}\n' "$AB" "$RM" "$C" "$C" "$NK" "$AGE" "$ACT" "$SJ" "$H" "$PJ" "$T" "$RH" "$S" "$R" "$L" "$C" "$H" "$H" "$TB" "$TB" > "$OUT"
+printf '{"schema":1,"allow_busy":%s,"mode":"%s","cleanup_class":"%s","class":"%s","no_kache":%s,"older_than_hours":%s,"actor":"%s","session":%s,"hosts_requested":["%s"],"plan_in":%s,"generated_at_utc":"%s","peerswarm_db":"/home/someone/x/peerswarm.db","hosts":[{"host":"%s","host_lease":%s,"status":"%s","skip_reason":"%s","detail":"ticket #4 command=/home/someone/secret run","applicable_classes":["scraps","build-caches"],"present_build_caches":["kache/aarch64","sccache","jit"],"%s":[{"kind":"build_dir","cleanup_class":"%s","target":"/home/someone/Developer/x/peerswarm.state/caches/builds/wip-%s","rel":"builds/wip-%s","bytes":1000,"age_hours":5,"command":"rm -rf secret","meta":{"cwd":"/home/someone"}},{"kind":"wip_container","cleanup_class":"scraps","target":"wip-c1","bytes":0,"argv":["docker","rm"]}],"kept":[{"kind":"build_dir","reasons":["active job #7"],"reason_keys":["active_peerswarm_job"]},{"reason_keys":["Bad Key!"]}],"errors":[],"warnings":[],"totals":{"reclaimable_containers":1,"reclaimable_paths":1,"reclaimable_bytes":%s,"reclaimed_bytes_allocated":%s}}]}\n' "$AB" "$RM" "$C" "$C" "$NK" "$AGE" "$ACT" "$SJ" "$H" "$PJ" "$T" "$RH" "$HL" "$S" "$R" "$L" "$C" "$H" "$H" "$TB" "$TB" > "$OUT"
 [ "$B" = exit ] && exit 1
 case "$S" in ok|skipped|lock_busy) exit 0;; apply_timeout_deletions_unknown) exit 2;; *) exit 1;; esac
 "#;
@@ -1059,11 +1061,10 @@ fn the_snapshot_section_stays_small_while_running_and_in_use() {
 }
 
 #[test]
-fn busy_comes_before_in_use_and_the_newest_record_is_found_by_its_time() {
+fn a_running_cleanup_is_busy_and_the_newest_record_is_found_by_its_time() {
     let (_tmp, ws, conn) = scratch(true);
     let args = launched(&ws, &conn, &["kakapo"], &["scraps"], "busy00000001", false);
     let mut launch = |_: &str, _: Vec<String>, _: u64| -> Result<i64> { panic!("launched") };
-    let used = with_used(&ws, "kakapo", "exclusive_held");
     let (s, v) = post_run(&ws, &conn, "kakapo", &json!({ "kinds": ["scraps"], "request_id": "busy00000002" }), None, &mut launch);
     assert_eq!((s, v["code"].as_str(), v["job_id"].as_i64()), (409, Some("busy"), Some(args.job_id)));
     // Two records made in the same second: the later job is the newer.
@@ -1651,4 +1652,33 @@ fn the_command_line_carries_the_busy_choice_to_the_run() {
     assert!(matches!(cli_args(&ws, plan).unwrap(), CliRun::Preview { allow_busy: false, .. }));
     let apply = CliArgs { apply: true, request: Some("clibusy00001".into()), job_id: Some("7".into()), allow_busy: true, ..base };
     assert!(matches!(cli_args(&ws, apply).unwrap(), CliRun::Apply(ApplyArgs { allow_busy: true, .. })));
+}
+
+#[test]
+fn engine_errors_under_allow_busy_are_clean_and_its_lease_shape_is_accepted() {
+    let (_tmp, ws, mut conn) = scratch(true);
+    let eng = engine(&ws);
+    // The report's host_lease under --allow-busy ({"skipped_allow_busy": true}) is fine.
+    let a = launched_busy(&ws, &conn, &["kakapo"], &["scraps"], "wire00000001");
+    run_apply(&ws, &mut conn, &a, &eng, &mut |_: &[i64]| Ok(free_map(&ws))).unwrap();
+    assert_eq!(read_json(&summary_path(&ws, "kakapo", "wire00000001")).unwrap()["result"]["status"], "ok");
+    // An inherited CACHE_GC_REQUIRED_LOCKS never reaches the engine: it would refuse --allow-busy.
+    std::env::set_var("CACHE_GC_REQUIRED_LOCKS", "kakapo");
+    let b = launched_busy(&ws, &conn, &["kakapo"], &["scraps"], "wire00000002");
+    run_apply(&ws, &mut conn, &b, &eng, &mut |_: &[i64]| Ok(free_map(&ws))).unwrap();
+    std::env::remove_var("CACHE_GC_REQUIRED_LOCKS");
+    assert_eq!(read_json(&summary_path(&ws, "kakapo", "wire00000002")).unwrap()["result"]["status"], "ok");
+    // A config error (exit 2, a line on stderr, no report): an error that says why, nothing removed.
+    std::fs::write(ws.repo_root.join("scripts").join("cfgerr-kakapo-scraps-plan"), "").unwrap();
+    let c = launched_busy(&ws, &conn, &["kakapo"], &["scraps"], "wire00000003");
+    run_apply(&ws, &mut conn, &c, &eng, &mut |_: &[i64]| Ok(free_map(&ws))).unwrap();
+    let r = read_json(&summary_path(&ws, "kakapo", "wire00000003")).unwrap()["result"].clone();
+    assert!(r["status"] == "error" && r.to_string().contains("allow_busy does not match") && r["removed_total"].as_u64().unwrap_or(0) == 0, "{r}");
+    // The same at the removal: no report, so what it removed is unknown (it may have stopped part way).
+    std::fs::remove_file(ws.repo_root.join("scripts").join("cfgerr-kakapo-scraps-plan")).unwrap();
+    std::fs::write(ws.repo_root.join("scripts").join("cfgerr-kakapo-scraps-apply"), "").unwrap();
+    let d = launched_busy(&ws, &conn, &["kakapo"], &["scraps"], "wire00000004");
+    run_apply(&ws, &mut conn, &d, &eng, &mut |_: &[i64]| Ok(free_map(&ws))).unwrap();
+    let r = read_json(&summary_path(&ws, "kakapo", "wire00000004")).unwrap()["result"].clone();
+    assert!(r["status"] == "unknown" && r.to_string().contains("allow_busy does not match"), "{r}");
 }
