@@ -1001,10 +1001,23 @@ pub struct Engine {
 fn run_capped(argv: &[String], env: &[(&str, &str)], limit: Duration) -> Result<std::process::Output> {
     let mut cmd = std::process::Command::new(&argv[0]);
     cmd.args(&argv[1..]);
+    // The engine's required lock set comes only from this run (a hand-over), never from the job's
+    // own environment: the engine refuses --allow-busy alongside it.
+    cmd.env_remove("CACHE_GC_REQUIRED_LOCKS");
     for (k, v) in env {
         cmd.env(k, v);
     }
     gc::output_within(cmd, limit)
+}
+
+/// Why a run wrote no usable report, from its error output (an engine config error writes no
+/// report and says why on stderr): its last line, home paths hidden.
+fn said(o: &std::process::Output) -> String {
+    let err = String::from_utf8_lossy(&o.stderr);
+    match err.lines().map(str::trim).rfind(|l| !l.is_empty()) {
+        Some(l) => format!(" (it said: {})", cut(&home_rel_text(l), 120)),
+        None => String::new(),
+    }
 }
 
 /// What one engine run was asked for; its report must say the same, or it is not this run's.
@@ -1368,7 +1381,7 @@ fn engine_step(ws: &Workspace, conn: &mut Connection, eng: &Engine, host: &str, 
     };
     let pe = match bound_entry(&plan_raw, host, &expect("plan", None, since)) {
         Ok(e) => e,
-        Err(why) => return StepOut { status: "error".into(), warnings: vec![cut(&format!("The engine's preview cannot be used: {why}. Nothing was removed."), 200)], ..Default::default() },
+        Err(why) => return StepOut { status: "error".into(), warnings: vec![cut(&format!("The engine's preview cannot be used: {why}{}. Nothing was removed.", said(&ran)), 200)], ..Default::default() },
     };
     remember_classes(ws, host, &pe);
     let po = engine_out(&pe, false);
@@ -1408,7 +1421,7 @@ fn engine_step(ws: &Workspace, conn: &mut Connection, eng: &Engine, host: &str, 
     };
     let ae = match bound_entry(&apply_raw, host, &expect("apply", Some(&plan_raw), since)) {
         Ok(e) => e,
-        Err(why) => return unknown(format!("The engine's removal cannot be read: {why}.")),
+        Err(why) => return unknown(format!("The engine's removal cannot be read: {why}{}.", said(&ran))),
     };
     if !exit_agrees(&ran, ae["status"].as_str().unwrap_or("")) {
         return unknown(format!("The engine exited {:?} with a {} report.", ran.status.code(), ae["status"].as_str().unwrap_or("?")));
@@ -1789,7 +1802,7 @@ fn preview_parts(ws: &Workspace, conn: &Connection, host: &str, all: &[Step], ki
             let since = chrono::Utc::now();
             let ran = engine_run(&argv, &env, Duration::from_secs(ENGINE_PLAN_SECS + 30), &raw)?;
             let e = bound_entry(&raw, host, &Expect { mode: "plan", class, no_kache, hours, actor, plan_in: None, since, allow_busy })
-                .map_err(|why| anyhow::anyhow!("the engine's preview of {} cannot be used: {why} (exit {:?})", s.key, ran.status.code()))?;
+                .map_err(|why| anyhow::anyhow!("the engine's preview of {} cannot be used: {why} (exit {:?}){}", s.key, ran.status.code(), said(&ran)))?;
             let o = engine_out(&e, false);
             if !exit_agrees(&ran, &o.status) {
                 bail!("the engine's preview of {} exited {:?} with a {} report", s.key, ran.status.code(), o.status);
