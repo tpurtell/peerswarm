@@ -857,6 +857,10 @@ pub struct LiveHardwareAvailability {
     pub rtx_queued: usize,
     pub sparks_configured: bool,
     pub sparks_free_locks: Vec<String>,
+    /// Idle/partially-free hardware resources whose FIFO head is a multi-resource ticket waiting
+    /// on another busy resource (#626 Option c), e.g. `gpu0(#15064->sparks)`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hol_blocked: Vec<String>,
 }
 
 impl LiveHardwareAvailability {
@@ -887,6 +891,9 @@ impl LiveHardwareAvailability {
             } else {
                 parts.push(format!("sparks=free [{}]", self.sparks_free_locks.join(",")));
             }
+        }
+        if !self.hol_blocked.is_empty() {
+            parts.push(format!("HOL-blocked=[{}]", self.hol_blocked.join(", ")));
         }
         if parts.is_empty() {
             "hw=untracked".to_string()
@@ -984,6 +991,18 @@ pub fn live_hardware_availability(ws: &Workspace, conn: &Connection) -> LiveHard
         }
     }
 
+    let hol_map = crate::resource::hol_blockers_readonly(ws, conn);
+    let now_ep = crate::models::now_epoch();
+    let format_hol = |name: &str, hol: &crate::resource::HolBlockerInfo| -> String {
+        let wait = hol.waiting_on.join("+");
+        if let Some(ep) = hol.earliest_start_epoch {
+            let rem = (ep as f64 - now_ep).max(0.0) as i64;
+            format!("{name}(#{}->{wait},~{rem}s)", hol.head_seq)
+        } else {
+            format!("{name}(#{}->{wait})", hol.head_seq)
+        }
+    };
+
     let mut avail = LiveHardwareAvailability::default();
     for name in &all_res {
         if is_local_rtx_lock_name(name) {
@@ -1000,6 +1019,8 @@ pub fn live_hardware_availability(ws: &Workspace, conn: &Connection) -> LiveHard
             avail.rtx_queued += queued;
             if queued == 0 {
                 avail.rtx_free += cap.saturating_sub(held);
+            } else if let Some(hol) = hol_map.get(name) {
+                avail.hol_blocked.push(format_hol(name, hol));
             }
         }
     }
@@ -1018,6 +1039,11 @@ pub fn live_hardware_availability(ws: &Workspace, conn: &Connection) -> LiveHard
             let queued = *queued_by_res.get(&name).unwrap_or(&0);
             if held < cap && queued == 0 {
                 avail.sparks_free_locks.push(name);
+            } else if let Some(hol) = hol_map.get(&name) {
+                let tag = format_hol(&name, hol);
+                if !avail.hol_blocked.contains(&tag) {
+                    avail.hol_blocked.push(tag);
+                }
             }
         }
     }
@@ -5728,6 +5754,35 @@ members = ["kakapo", "cassowary"]
         assert_eq!((hw4.rtx_free, hw4.rtx_queued), (1, 1));
         assert!(hw4.fits_now(GpuPayload::Rtx));
         assert!(!hw4.fits_now(GpuPayload::TwoRtx));
+        assert!(
+            hw4.hol_blocked.is_empty(),
+            "single-resource queued waiter must not flag HOL-blocked: {:?}",
+            hw4.hol_blocked
+        );
+
+        // Replace single-resource gpu1 waiter with multi-resource sparks+gpu1 head while sparks is held:
+        // live_hardware_availability + summary() must surface HOL-blocked!
+        let rel_ep = crate::models::now_epoch() + 3600.0;
+        conn.execute(
+            "UPDATE resource_tickets SET release_by_epoch = ?1 WHERE seq = 1",
+            params![rel_ep],
+        ).unwrap();
+        conn.execute(
+            "UPDATE resource_tickets SET resources_json = '[\"sparks\",\"gpu1\"]' WHERE seq = 2",
+            [],
+        ).unwrap();
+        let hw5 = live_hardware_availability(&ws, &conn);
+        assert_eq!(hw5.hol_blocked.len(), 1, "expected gpu1 HOL-blocked: {:?}", hw5);
+        assert!(
+            hw5.hol_blocked[0].starts_with("gpu1(#2->sparks,~"),
+            "unexpected hol_blocked tag: {:?}",
+            hw5.hol_blocked
+        );
+        assert!(
+            hw5.summary().contains("HOL-blocked=[gpu1(#2->sparks,~"),
+            "scheduling poke hw_summary must surface HOL-blocked: {}",
+            hw5.summary()
+        );
     }
 
     #[test]

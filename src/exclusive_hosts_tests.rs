@@ -547,6 +547,7 @@ fn swarm576_pr2_contract_host_projection_keeps_independent_fenced_holders() {
         description: "fixture".into(),
         holders: vec![h],
         queued: vec![],
+        hol_blocked: None,
     };
     let status = ResourceStatusReport {
         reaped: 0,
