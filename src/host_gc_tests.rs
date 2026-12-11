@@ -1384,11 +1384,18 @@ fn the_live_cluster_layout_reserves_every_host_and_hands_over_only_covered_domai
     assert_eq!(fleet_hosts(&ws).len(), 10);
     for (h, locks, pressured, hand_over) in &expect {
         assert_eq!(reservation_locks(&ws, h).map_err(|u| u.reason), Ok((locks.clone(), *pressured)), "{h}");
+        if *pressured {
+            // A pressure-checked lock is probed over SSH when it is taken: its one lock is checked
+            // above, and no ticket is taken here.
+            continue;
+        }
         let Reserve::Held(r) = reserve(&ws, &mut conn, h, 600, "operator-ui", "host-gc-test", &mut |_: &[i64]| Ok(free_map(&ws))).unwrap() else { panic!("{h} not reserved") };
         assert_eq!((&r.locks, r.hand_over), (locks, *hand_over), "{h}");
         let held: String = conn.query_row("SELECT resources_json FROM resource_tickets WHERE seq = ?1", params![r.seq], |x| x.get(0)).unwrap();
         assert_eq!(serde_json::from_str::<Vec<String>>(&held).unwrap(), *locks, "{h}: one ticket on the whole domain");
         release(&mut conn, r);
+    }
+    for (h, locks, _, hand_over) in &expect {
         if *hand_over {
             let e = engine_build_locks(&ws, h).unwrap_or_default();
             assert!(locks.iter().all(|l| e.contains(l)), "{h}: the engine's exclusive lease {e:?} covers {locks:?}");
