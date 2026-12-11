@@ -73,8 +73,13 @@ struct Job {
     started_at: String,
 }
 
-/// The newest job whose name is `name`.
+/// The newest job whose name is `name`, for display (a read error shows as none).
 fn last_job(conn: &Connection, name: &str) -> Option<Job> {
+    last_job_checked(conn, name).ok().flatten()
+}
+
+/// The newest job whose name is `name`: `Ok(None)` only when the jobs table says there is none.
+fn last_job_checked(conn: &Connection, name: &str) -> Result<Option<Job>> {
     conn.query_row(
         "SELECT id, status, started_at FROM jobs WHERE name = ?1 ORDER BY id DESC LIMIT 1",
         params![name],
@@ -89,8 +94,7 @@ fn last_job(conn: &Connection, name: &str) -> Option<Job> {
         },
     )
     .optional()
-    .ok()
-    .flatten()
+    .context("the jobs table could not be read")
 }
 
 /// A job result: `running` while its job is, `ready` with the file, `failed` when the newest job
@@ -167,8 +171,10 @@ pub fn post(ws: &Workspace, conn: &Connection, host: &str, what: &str, body: &Va
         "storage/refresh" => {
             let _one_at_a_time = host_gc::START.lock().unwrap_or_else(|e| e.into_inner());
             let name = format!("host-storage-{h}");
-            if let Some(j) = last_job(conn, &name).filter(|j| j.active) {
-                return (200, json!({ "job_id": j.id, "already_running": true }));
+            match last_job_checked(conn, &name) {
+                Ok(Some(j)) if j.active => return (200, json!({ "job_id": j.id, "already_running": true })),
+                Ok(_) => {}
+                Err(e) => return err(503, "state_unknown", &format!("Whether {host} is being measured could not be read, so nothing was started: {e:#}")),
             }
             let out = storage_file(ws, &host).display().to_string();
             if local {
@@ -188,8 +194,10 @@ pub fn post(ws: &Workspace, conn: &Connection, host: &str, what: &str, body: &Va
         }
         "gc/plan" => {
             let _one_at_a_time = host_gc::START.lock().unwrap_or_else(|e| e.into_inner());
-            let busy = last_job(conn, &format!("host-gc-plan-{h}")).is_some_and(|j| j.active);
-            host_gc::post_plan(ws, &host, body, launch, in_use, busy)
+            match last_job_checked(conn, &format!("host-gc-plan-{h}")) {
+                Ok(j) => host_gc::post_plan(ws, &host, body, launch, in_use, j.is_some_and(|j| j.active)),
+                Err(e) => err(503, "state_unknown", &format!("Whether a preview of {host} is running could not be read, so nothing was started: {e:#}")),
+            }
         }
         "gc/run" => host_gc::post_run(ws, conn, &host, body, session, launch, in_use),
         _ => err(404, "not_found", "No such host action."),
@@ -510,6 +518,20 @@ mod tests {
         // No docker: the list is unknown, not empty.
         scan(&ws, &out, "/nonexistent/docker", None).unwrap();
         assert!(read_json(&out).unwrap()["containers"].is_null());
+    }
+
+    #[test]
+    fn a_jobs_table_that_cannot_be_read_starts_no_preview_and_no_scan() {
+        let (_tmp, ws, conn) = scratch_ws();
+        let host = gc::check_host(&ws, None).unwrap();
+        let mut calls = Calls::new();
+        conn.execute_batch("ALTER TABLE jobs RENAME TO jobs_away").unwrap();
+        for what in ["gc/plan", "storage/refresh"] {
+            let (s, v) = post(&ws, &conn, &host, what, &json!({ "kinds": ["tmp"], "older_than_hours": 3 }), None, &mut recorder(&mut calls), &mut free(&ws));
+            assert_eq!((s, v["code"].as_str()), (503, Some("state_unknown")), "{what}: {v}");
+        }
+        assert!(calls.is_empty(), "nothing was launched: {calls:?}");
+        conn.execute_batch("ALTER TABLE jobs_away RENAME TO jobs").unwrap();
     }
 
     #[test]

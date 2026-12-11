@@ -636,7 +636,8 @@ pub fn view(ws: &Workspace, run: &Run, host: &str) -> View {
     // A record that cannot be read is not "no record": the state is unknown until it can be.
     let (summary_raw, unread_s) = match read_record(&summary_path(ws, host, &run.rid)) { Ok(v) => (v, false), Err(_) => (None, true) };
     let (progress_raw, unread_p) = match read_record(&progress_path(ws, host, &run.rid)) { Ok(v) => (v, false), Err(_) => (None, true) };
-    let foreign = unread_s || unread_p || summary_raw.as_ref().is_some_and(|v| !own(v)) || progress_raw.as_ref().is_some_and(|v| !own(v));
+    let unreadable = unread_s || unread_p;
+    let foreign = summary_raw.as_ref().is_some_and(|v| !own(v)) || progress_raw.as_ref().is_some_and(|v| !own(v));
     let summary = summary_raw.filter(|v| own(v));
     let progress = progress_raw.filter(|v| own(v));
     let result = summary.as_ref().and_then(summary_result);
@@ -644,7 +645,11 @@ pub fn view(ws: &Workspace, run: &Run, host: &str) -> View {
     let job_active = job.is_some_and(JobRow::active);
     let over = secs_since(&m.created_at).is_none_or(|s| s > (m.max_run_secs + RUN_SLACK_SECS) as i64);
     let mut uncertain = false;
-    let state: &'static str = if foreign {
+    let state: &'static str = if unreadable {
+        // Not readable: unknown, and it blocks until it can be read (no run limit makes it absent).
+        uncertain = true;
+        "unknown"
+    } else if foreign {
         // A summary or progress of another run under this request: not this run's evidence.
         uncertain = !over;
         "unknown"
@@ -1067,14 +1072,19 @@ fn engine_run(argv: &[String], env: &[(&str, &str)], limit: Duration, report: &P
 /// The engine's leases nest in the gate (its processes descend from this one; the engine leaves
 /// out non-exclusive tickets of its own job). With one-slot locks only, holding the gate is
 /// already exclusive, and the engine's exclusive build-cache lease nests in it for the whole
-/// removal. One exception: when the domain has a lock with more than one slot, a lease nested in a
-/// shared gate would not be exclusive, so a build-cache removal is handed over. The gate is
-/// released (a lease the job kept would be the engine's ancestor and refuse its request), the
-/// engine takes its exclusive lease itself and skips the host if anything took a lock in between,
-/// and afterwards the job checks that the engine's exclusive ticket, under this job, covered every
-/// lock of the domain with more than one slot; if it did not, the step is an error. For that one
-/// step the domain's one-slot locks (on the coordinator: its GPUs and export-mem) are not held:
-/// only the in-use check right before it covers them. The gate is taken again for any later step.
+/// removal. When the domain has a lock with more than one slot, a lease nested in a shared gate
+/// would not be exclusive, so a build-cache removal is handed over, and only to a lease known
+/// before anything is removed to cover the whole domain: the engine (#584) removes build caches
+/// only after it holds `--exclusive` on its build lock set (`engine_build_locks`, the engine's
+/// `host_exclusive_build_lock` rule over the same config), and the job hands over only when that
+/// set contains every lock of the domain. Otherwise the build-cache step is refused before the
+/// gate is released, and nothing is removed (on the coordinator that means its GPUs need
+/// `gc_reserve = false`). Handed over, the gate is released (a lease the job kept would be the
+/// engine's ancestor and refuse its request); the engine takes its exclusive lease with no wait
+/// and skips the host if anything took a lock in between, then removes. The job also passes the
+/// domain to the engine (`CACHE_GC_REQUIRED_LOCKS`), and afterwards checks that the engine's
+/// exclusive ticket under this job held it all (a contract check: a mismatch is an error). The
+/// gate is taken again for any later step.
 pub struct Reservation {
     pub seq: i64,
     pub locks: Vec<String>,
@@ -1144,6 +1154,49 @@ pub fn reserve(ws: &Workspace, conn: &mut Connection, host: &str, max_run: u64, 
             Err(err)
         }
     }
+}
+
+/// The locks the engine (#584) takes `--exclusive` before it removes build caches on `host`: its
+/// `host_exclusive_build_lock` rule over the same config. `None` when that rule does not name one
+/// set (the engine's choice would depend on file order): never handed over then.
+pub fn engine_build_locks(ws: &Workspace, host: &str) -> Option<Vec<String>> {
+    const BLOCKING: [&str; 9] = ["build", "maxq-build", "cpu-gate", "export-mem", "kakapo", "cassowary", "rhea", "moa", "sparks"];
+    let defs = &ws.config.resources.definitions;
+    let ssh = |d: &crate::config::ResourceDef| d.ssh_host.as_deref().map(str::trim).filter(|h| !h.is_empty()).map(str::to_string);
+    if is_local(ws, host) {
+        let local: Vec<&String> = defs.iter().filter(|(n, d)| ssh(d).is_none() && n.as_str() != "sparks").map(|(n, _)| n).collect();
+        let build: Vec<String> = local.iter().filter(|n| BLOCKING.contains(&n.as_str()) || n.ends_with("-build")).map(|n| n.to_string()).collect();
+        if !build.is_empty() {
+            return Some(build);
+        }
+        return ["build", "cpu-gate"].iter().find(|n| defs.contains_key(**n)).map(|n| vec![n.to_string()]);
+    }
+    let mapped: Vec<&String> = defs.iter().filter(|(_, d)| ssh(d).as_deref() == Some(host)).map(|(n, _)| n).collect();
+    let build: Vec<String> = mapped.iter().filter(|n| n.ends_with("-build")).map(|n| n.to_string()).collect();
+    if !build.is_empty() {
+        return Some(build);
+    }
+    if mapped.iter().any(|n| n.as_str() == host) {
+        return Some(vec![host.to_string()]);
+    }
+    let spark = ws.config.remote_hosts.iter().any(|r| r.host.trim() == host && r.role.trim().starts_with("spark-rank-"));
+    if spark && defs.contains_key("sparks") {
+        return Some(vec!["sparks".into()]);
+    }
+    match mapped.as_slice() {
+        [one] => Some(vec![one.to_string()]),
+        _ => None,
+    }
+}
+
+/// What the job does with its reservation before a build-cache removal.
+pub enum HandOff {
+    /// Held: the engine's lease nests in it.
+    Keep,
+    /// Released to the engine's exclusive lease, which covers these locks (the domain).
+    Handed(Vec<String>),
+    /// Not handed over and nothing is removed: why.
+    Refused(String),
 }
 
 /// After a handed-over build-cache removal: the engine's exclusive tickets under this job, granted
@@ -1275,10 +1328,10 @@ fn engine_common(program: &str, host: &str, class: &str, no_kache: bool, hours: 
 
 /// One engine class on one host: the engine's preview, then removal of only what it listed
 /// (`--plan-in`), each with its own time limit and each report bound to its run (`bound_entry`).
-/// Before a build-cache removal the reservation may be handed over (`hand_off` returns the locks
-/// it released, see `Reservation`): the engine's exclusive ticket must then have covered them all.
+/// Before a build-cache removal the reservation is kept, handed over to a lease known to cover the
+/// whole domain, or the removal is refused (`hand_off`, see `Reservation`).
 #[allow(clippy::too_many_arguments)]
-fn engine_step(ws: &Workspace, conn: &mut Connection, eng: &Engine, host: &str, step: Step, hours: u64, rid: &str, actor: &gc::Actor, job: i64, hand_off: &mut dyn FnMut(&mut Connection) -> Option<Vec<String>>) -> StepOut {
+fn engine_step(ws: &Workspace, conn: &mut Connection, eng: &Engine, host: &str, step: Step, hours: u64, rid: &str, actor: &gc::Actor, job: i64, hand_off: &mut dyn FnMut(&mut Connection) -> HandOff) -> StepOut {
     let Some(program) = eng.program.as_deref() else {
         return StepOut { status: "error".into(), warnings: vec!["Fleet cleanup is not configured on this server.".into()], ..Default::default() };
     };
@@ -1307,8 +1360,16 @@ fn engine_step(ws: &Workspace, conn: &mut Connection, eng: &Engine, host: &str, 
         // Nothing was removed: the preview's own status (skipped, busy, unreachable, error) stops the host.
         return StepOut { removed: Vec::new(), removed_containers: 0, removed_paths: 0, freed_bytes: 0, kache_freed_bytes: 0, stores: Vec::new(), ..po };
     }
-    let handed = if class == "build-caches" { hand_off(conn) } else { None };
-    let handed: Option<Vec<String>> = handed.map(|l| l.into_iter().filter(|l| ws.resource_capacity(l) > 1).collect());
+    let handed = match if class == "build-caches" { hand_off(conn) } else { HandOff::Keep } {
+        HandOff::Keep => None,
+        HandOff::Handed(locks) => Some(locks),
+        HandOff::Refused(why) => return StepOut { status: "error".into(), warnings: vec![cut(&why, 200)], ..Default::default() },
+    };
+    let required = handed.as_ref().map(|l| l.join(","));
+    let mut env = env;
+    if let Some(r) = &required {
+        env.push(("CACHE_GC_REQUIRED_LOCKS", r.as_str()));
+    }
     let handed_at = now_iso();
     let apply_raw = raw_path(ws, host, rid, step.key);
     let mut apply = engine_common(program, host, class, no_kache, hours, actor);
@@ -1589,15 +1650,23 @@ pub fn run_apply(ws: &Workspace, conn: &mut Connection, args: &ApplyArgs, eng: &
             let out = match s.key {
                 "native_scraps" | "native_kache" => native_step(ws, conn, eng, &host, *s, &kinds, args.older_than_hours, rid, &args.actor),
                 _ => engine_step(ws, conn, eng, &host, *s, args.older_than_hours, rid, &args.actor, job, &mut |c: &mut Connection| {
-                    // Handed over only when a lock has spare slots; one-slot locks stay held, and the
-                    // engine's exclusive lease nests in them.
-                    if held.as_ref().is_some_and(|r| r.hand_over) {
-                        let r = held.take()?;
-                        let locks = r.locks.clone();
-                        release(c, r);
-                        return Some(locks);
+                    // One-slot locks stay held, and the engine's exclusive lease nests in them. With a
+                    // lock that has spare slots, handed over only to an engine lease that covers the
+                    // whole domain; otherwise refused while still held, before anything is removed.
+                    let Some(r) = held.as_ref().filter(|r| r.hand_over) else { return HandOff::Keep };
+                    let engine = engine_build_locks(ws, &host);
+                    let missing: Vec<String> = r.locks.iter().filter(|l| !engine.as_ref().is_some_and(|e| e.contains(l))).cloned().collect();
+                    if !missing.is_empty() {
+                        return HandOff::Refused(format!(
+                            "Build caches on {host} were not removed: the engine's exclusive lease ({}) would not cover {}. Nothing was removed.",
+                            engine.map(|e| e.join(", ")).unwrap_or_else(|| "not known".into()),
+                            missing.join(", ")
+                        ));
                     }
-                    None
+                    let Some(r) = held.take() else { return HandOff::Keep };
+                    let locks = r.locks.clone();
+                    release(c, r);
+                    HandOff::Handed(locks)
                 }),
             };
             let go_on = matches!(out.status.as_str(), "ok" | "partial_error");
@@ -1843,12 +1912,34 @@ fn meta_for(host: &str, rid: &str, job_name: &str, kinds: &[String], hours: u64,
 }
 
 /// A cleanup this host must wait for (409 busy), checked before whether the host is in use.
-fn busy_reply(ws: &Workspace, conn: &Connection, host: &str) -> Option<Reply> {
-    let run = match newest_run(ws, conn, host) {
-        Ok(r) => r,
-        Err(e) => return Some(unreadable(host, &e)),
+/// What a host's records say before a cleanup is launched there, read once: this request's meta
+/// (with its job id), a job already queued under this request's name, and the newest cleanup's
+/// view. `Err` when any of it cannot be read; the launch decision uses only this.
+struct Prior {
+    same: Option<(Meta, Option<i64>)>,
+    named: Option<JobRow>,
+    newest: Option<View>,
+}
+
+fn prior(ws: &Workspace, conn: &Connection, host: &str, rid: &str, name: &str) -> Result<Prior> {
+    let same = match read_meta(ws, host, rid)? {
+        Some(m) => {
+            let id = match m.job_id {
+                Some(id) => Some(id),
+                None => job_named(conn, &m.job_name)?.map(|j| j.id),
+            };
+            Some((m, id))
+        }
+        None => None,
     };
-    let v = run.map(|r| view(ws, &r, host)).filter(|v| v.blocking)?;
+    let named = job_named(conn, name)?;
+    let newest = newest_run(ws, conn, host)?.map(|r| view(ws, &r, host));
+    Ok(Prior { same, named, newest })
+}
+
+/// 409 when the newest cleanup of a host blocks another.
+fn busy_reply(newest: Option<&View>, host: &str) -> Option<Reply> {
+    let v = newest.filter(|v| v.blocking)?;
     let msg = if v.state == "unknown" {
         format!("The last cleanup on {host} may still be running (its job cannot be found). Try again later.")
     } else {
@@ -1907,33 +1998,25 @@ pub fn post_run(ws: &Workspace, conn: &Connection, host: &str, body: &Value, ses
     }
     let _one = START.lock().unwrap_or_else(|e| e.into_inner());
     let name = format!("host-gc-apply-{}-{rid}", slug(host));
-    // The same press sent again (a double tap, a resend, after a restart) is the same cleanup.
-    let existing = match read_meta(ws, host, &rid) {
-        Ok(m) => m,
+    // One checked read of everything the decision needs; unreadable is never taken for absent.
+    let p = match prior(ws, conn, host, &rid, &name) {
+        Ok(p) => p,
         Err(e) => return unreadable(host, &e),
     };
-    if let Some(m) = existing {
+    // The same press sent again (a double tap, a resend, after a restart) is the same cleanup.
+    if let Some((m, id)) = p.same {
         if m.kinds != kinds || m.older_than_hours != hours || m.batch_id.is_some() {
             return err(409, "request_id_conflict", "This request id was already used for another cleanup. Press Clean up again.");
         }
         if m.state == "launch_failed" {
             return err(500, "launch_failed", &cut(m.error.as_deref().unwrap_or("The job could not be started."), 200));
         }
-        let id = match m.job_id {
-            Some(id) => Some(id),
-            None => match job_named(conn, &m.job_name) {
-                Ok(j) => j.map(|j| j.id),
-                Err(e) => return unreadable(host, &e),
-            },
-        };
         return (200, json!({ "job_id": id, "already_received": true }));
     }
-    match job_named(conn, &name) {
-        Ok(Some(j)) => return (200, json!({ "job_id": j.id, "already_received": true })),
-        Ok(None) => {}
-        Err(e) => return unreadable(host, &e),
+    if let Some(j) = p.named {
+        return (200, json!({ "job_id": j.id, "already_received": true }));
     }
-    if let Some(r) = busy_reply(ws, conn, host) {
+    if let Some(r) = busy_reply(p.newest.as_ref(), host) {
         return r;
     }
     let map = match in_use(&[]) {
@@ -2289,21 +2372,29 @@ pub fn post_batch(ws: &Workspace, conn: &Connection, body: &Value, session: Opti
         let mut row = BatchRow { host: h.clone(), group: u.group.clone(), ..Default::default() };
         if kinds.is_empty() {
             row.state = "not_applicable".into();
-        } else if let Err(e) = newest_run(ws, conn, &h) {
-            // Its records cannot be read: whether it is cleaning is unknown, so it is left alone.
-            row.state = "busy".into();
-            row.reason = Some("state_unknown".into());
-            row.error = Some(cut(&home_rel_text(&format!("{e:#}")), 200));
-        } else if let Some(v) = newest_run(ws, conn, &h).ok().flatten().map(|r| view(ws, &r, &h)).filter(|v| v.blocking) {
-            row.state = "busy".into();
-            row.job_id = v.job_id;
-        } else if u.in_use {
-            row.state = "skipped".into();
-            row.reason = u.reason.clone();
-            row.detail = u.holder.clone();
         } else {
-            row.state = "queued".into();
-            todo.push((h.clone(), kinds, u.group.clone()));
+            // One checked read of the host's newest cleanup decides it.
+            match newest_run(ws, conn, &h).map(|r| r.map(|r| view(ws, &r, &h))) {
+                Err(e) => {
+                    // Its records cannot be read: whether it is cleaning is unknown, so it is left alone.
+                    row.state = "busy".into();
+                    row.reason = Some("state_unknown".into());
+                    row.error = Some(cut(&home_rel_text(&format!("{e:#}")), 200));
+                }
+                Ok(Some(v)) if v.blocking => {
+                    row.state = "busy".into();
+                    row.job_id = v.job_id;
+                }
+                Ok(_) if u.in_use => {
+                    row.state = "skipped".into();
+                    row.reason = u.reason.clone();
+                    row.detail = u.holder.clone();
+                }
+                Ok(_) => {
+                    row.state = "queued".into();
+                    todo.push((h.clone(), kinds, u.group.clone()));
+                }
+            }
         }
         batch.hosts.push(row);
     }

@@ -8,6 +8,7 @@ use super::*;
 const FAKE_ENGINE: &str = r#"#!/bin/sh
 D=$(dirname "$0")
 printf '%s\n' "$*" >> "$D/calls.log"
+[ -n "$CACHE_GC_REQUIRED_LOCKS" ] && printf '%s %s\n' "$CACHE_GC_REQUIRED_LOCKS" "$*" >> "$D/required.log"
 H=; C=; M=; OUT=; NK=false; AGE=0; ACT=; SES=; PIN=
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -1119,7 +1120,7 @@ fn cluster_locks(maxq_device_reserved: bool, kakapo_reserved: bool) -> String {
 fn the_reservation_covers_the_hosts_whole_conflict_domain() {
     let (_tmp, ws, mut conn) = scratch_with(true, &cluster_locks(false, true));
     let local = local_host(&ws);
-    let locks = |h: &str| reservation_locks(&ws, h).map(|(l, p)| (l, p)).map_err(|u| u.reason);
+    let locks = |h: &str| reservation_locks(&ws, h).map_err(|u| u.reason);
     let v = |x: &[&str]| x.iter().map(|s| s.to_string()).collect::<Vec<_>>();
     assert_eq!(locks(&local), Ok((v(&["build", "export-mem", "cpu-gate"]), false)), "every lock of this host but its GPU");
     assert_eq!(locks("emu"), Ok((v(&["sparks", "emu"]), false)), "a Spark with its own lock: its conflict group too");
@@ -1251,4 +1252,86 @@ fn a_preview_typed_at_a_terminal_takes_no_lease_and_a_crashed_batch_settles() {
     write_json(&batch_path(&ws, "settle000002"), &json!({ "batch_id": "settle000002", "scopes": ["scraps"], "older_than_hours": 3, "started_at": "2020-01-01T00:00:00Z", "status": "launching", "hosts": [row("maxq")] })).unwrap();
     reconcile(&ws, &conn);
     assert_eq!(read_json(&batch_path(&ws, "settle000002")).unwrap()["status"], "launching", "its host's own launch may still be under way");
+}
+
+#[test]
+fn records_that_cannot_be_read_stay_unknown_past_the_run_limit() {
+    let (_tmp, ws, conn) = scratch(true);
+    let mut launch = |_: &str, _: Vec<String>, _: u64| -> Result<i64> { panic!("launched") };
+    // A cleanup long past its run limit whose progress file cannot be read: still unknown, still
+    // blocking. Time never turns "cannot be read" into "not there".
+    let a = launched(&ws, &conn, &["kakapo"], &["scraps"], "limit0000001", false);
+    let mut m = read_meta(&ws, "kakapo", "limit0000001").unwrap().unwrap();
+    m.created_at = "2020-01-01T00:00:00Z".into();
+    m.max_run_secs = 60;
+    write_json(&meta_path(&ws, "kakapo", "limit0000001"), &m).unwrap();
+    conn.execute("UPDATE jobs SET status = 'failed' WHERE id = ?1", params![a.job_id]).unwrap();
+    std::fs::write(progress_path(&ws, "kakapo", "limit0000001"), "{ torn").unwrap();
+    let v = get_apply(&ws, &conn, "kakapo").1;
+    assert_eq!(v["state"], "unknown", "{v}");
+    let body = json!({ "kinds": ["scraps"], "older_than_hours": 3, "request_id": "limit0000002" });
+    let (s, v) = post_run(&ws, &conn, "kakapo", &body, None, &mut launch, &mut |_: &[i64]| Ok(free_map(&ws)));
+    assert_eq!((s, v["code"].as_str()), (409, Some("busy")), "{v}");
+    let mut calls = Calls::new();
+    let mut rec = |name: &str, cmd: Vec<String>, max: u64| -> Result<i64> { calls.push((name.to_string(), cmd, max)); Ok(add_job(&conn, name, "running")) };
+    let (_, v) = post_batch(&ws, &conn, &json!({ "scopes": ["scraps"], "older_than_hours": 3, "request_id": "limitall0001" }), None, &mut rec, &mut |_: &[i64]| Ok(free_map(&ws)));
+    let k = v["hosts"].as_array().unwrap().iter().find(|r| r["host"] == "kakapo").unwrap().clone();
+    assert_eq!(k["state"], "busy", "{v}");
+    assert!(calls.iter().all(|c| !c.1.join(" ").contains("--host kakapo")));
+    // Readable again and settled: the host is free.
+    std::fs::remove_file(progress_path(&ws, "kakapo", "limit0000001")).unwrap();
+    assert_eq!(get_apply(&ws, &conn, "kakapo").1["state"], "failed");
+}
+
+#[test]
+fn build_caches_are_handed_over_only_to_a_lease_that_covers_the_whole_domain() {
+    let v = |x: &[&str]| x.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+    let sorted = |mut x: Vec<String>| { x.sort(); x };
+    // The engine's exclusive build-lock set, by its own rule, on a layout like the cluster's.
+    let (_t, ws, _c) = scratch_with(true, &cluster_locks(false, true));
+    let local = local_host(&ws);
+    assert_eq!(engine_build_locks(&ws, &local).map(sorted), Some(v(&["build", "cpu-gate", "export-mem"])));
+    assert_eq!(engine_build_locks(&ws, "maxq"), Some(v(&["maxq-build"])));
+    assert_eq!(engine_build_locks(&ws, "kakapo"), Some(v(&["kakapo"])));
+    assert_eq!(engine_build_locks(&ws, "emu"), Some(v(&["emu"])));
+    // Go-live layout (GPU and maxq device locks left out): every handed-over domain is covered.
+    for h in [local.as_str(), "maxq", "kakapo"] {
+        let (d, _) = reservation_locks(&ws, h).unwrap();
+        let e = engine_build_locks(&ws, h).unwrap();
+        assert!(d.iter().all(|l| e.contains(l)), "{h}: {d:?} not in {e:?}");
+    }
+
+    // A domain the engine's lease would not cover: refused while held, before anything is removed.
+    let extra = format!("{LOCKS}\n[resources.definitions.kakapo-gpu]\ncapacity = 2\nssh_host = \"kakapo\"\n\n[resources.definitions.gpu1]\ncapacity = 1\n");
+    let (_tmp, ws, mut conn) = scratch_with(true, &extra);
+    let eng = engine(&ws);
+    let local = local_host(&ws);
+    assert_eq!(reservation_locks(&ws, "kakapo").unwrap().0, v(&["kakapo", "kakapo-gpu"]));
+    let a = launched(&ws, &conn, &["kakapo"], &["scraps", "build_caches"], "cover0000001", false);
+    run_apply(&ws, &mut conn, &a, &eng, &mut |_: &[i64]| Ok(free_map(&ws))).unwrap();
+    let r = read_json(&summary_path(&ws, "kakapo", "cover0000001")).unwrap()["result"].clone();
+    assert_eq!((r["steps"][0]["status"].as_str(), r["steps"][1]["status"].as_str()), (Some("ok"), Some("error")), "{r}");
+    assert!(r.to_string().contains("would not cover kakapo-gpu"), "{r}");
+    assert!(!engine_log(&ws).lines().any(|l| l.contains("--class build-caches") && l.contains("--apply")), "the engine never removed build caches: {}", engine_log(&ws));
+    assert_eq!(held_tickets(&conn), 0);
+    // The coordinator with a GPU still reserved: its build caches are refused the same way.
+    let _ = std::fs::remove_file(ws.repo_root.join("scripts").join("calls.log"));
+    let b = launched(&ws, &conn, &[&local], &["build_caches"], "cover0000002", false);
+    run_apply(&ws, &mut conn, &b, &eng, &mut |_: &[i64]| Ok(free_map(&ws))).unwrap();
+    let r = read_json(&summary_path(&ws, &local, "cover0000002")).unwrap()["result"].clone();
+    assert!(r.to_string().contains("would not cover gpu1"), "{r}");
+    assert!(!engine_log(&ws).lines().any(|l| l.contains("--apply")), "{}", engine_log(&ws));
+
+    // Covered: handed over, and the engine is told the whole domain it must hold.
+    let (_tmp2, ws, mut conn) = scratch(true);
+    let eng = engine(&ws);
+    let c = launched(&ws, &conn, &["kakapo"], &["build_caches"], "cover0000003", false);
+    run_apply(&ws, &mut conn, &c, &eng, &mut |_: &[i64]| Ok(free_map(&ws))).unwrap();
+    let req = std::fs::read_to_string(ws.repo_root.join("scripts").join("required.log")).unwrap_or_default();
+    assert!(req.lines().any(|l| l.starts_with("kakapo ") && l.contains("--apply")) && !req.contains("--plan "), "{req}");
+    // One-slot locks are kept, never handed over: nothing to tell.
+    let d = launched(&ws, &conn, &["ostrich"], &["build_caches"], "cover0000004", false);
+    run_apply(&ws, &mut conn, &d, &eng, &mut |_: &[i64]| Ok(free_map(&ws))).unwrap();
+    let req = std::fs::read_to_string(ws.repo_root.join("scripts").join("required.log")).unwrap_or_default();
+    assert!(!req.contains("ostrich"), "{req}");
 }
