@@ -1640,8 +1640,7 @@ pub(crate) fn handle_connection(
             // Host Detail (#214). The audit row gets an opaque id made from the session's hash, never a token.
             let session = caller.session_token_hash.as_deref().map(|h| format!("ui-{}", &h[..h.len().min(16)]));
             let (status, body) = match serde_json::from_slice::<serde_json::Value>(if body_buf.is_empty() { b"{}" } else { &body_buf }) {
-                Ok(v) => host_detail::post(&ws, &conn, &host, what, &v, session.as_deref(), &mut |name, cmd, max_run| host_detail::launch_job(&ws, &conn, name, cmd, max_run),
-                                           &mut |ignore: &[i64]| crate::host_gc::live_in_use(&ws, ignore)),
+                Ok(v) => host_detail::post(&ws, &conn, &host, what, &v, session.as_deref(), &mut |name, cmd, max_run| host_detail::launch_job(&ws, &conn, name, cmd, max_run)),
                 Err(e) => (400, serde_json::json!({ "error": format!("invalid JSON body: {e}"), "code": "bad_request" })),
             };
             return write_response_with_opt_cookie(&mut stream, status, status_reason(status), "application/json", body.to_string().as_bytes(), accept_gzip, renew_cookie.as_deref());
@@ -3451,6 +3450,7 @@ fn build_snapshot_variant(ws: &Workspace, variant: snapshot_hub::Variant) -> Res
         "host.detail",
         "host.cleanup.remote",
         "host.cleanup.fleet",
+        "host.cleanup.allow_busy",
         "chat.attachments",
         "chat.context",
         "item.detail",

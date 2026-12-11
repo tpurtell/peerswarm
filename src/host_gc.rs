@@ -141,12 +141,15 @@ pub struct CliArgs {
     /// `PEERSWARM_JOB_ID` and `PEERSWARM_JOB_UNIT` of the process.
     pub job_id: Option<String>,
     pub job_unit: Option<String>,
+    /// `--allow-busy` (#18543): run while the host is in use, with no host reservation; the
+    /// engine's own per-entry guards (live processes, mounts, jobs, units, open PRs, age) decide.
+    pub allow_busy: bool,
 }
 
 pub enum CliRun {
     Apply(ApplyArgs),
     /// `job`: the preview job the dashboard started; `None` for a preview typed at a terminal.
-    Preview { host: String, kinds: Vec<String>, hours: u64, actor: gc::Actor, out: PathBuf, job: Option<i64> },
+    Preview { host: String, kinds: Vec<String>, hours: u64, actor: gc::Actor, out: PathBuf, job: Option<i64>, allow_busy: bool },
 }
 
 /// The #585 `gc` command checked before anything is read, contacted or written: every argument it
@@ -200,7 +203,7 @@ pub fn cli_args(ws: &Workspace, a: CliArgs) -> Result<CliRun> {
             None => None,
             Some(j) => Some(j.parse::<i64>().ok().filter(|j| *j > 0).context("PEERSWARM_JOB_ID is not a job id; nothing was run")?),
         };
-        return Ok(CliRun::Preview { host: host.clone(), kinds, hours, actor, out, job });
+        return Ok(CliRun::Preview { host: host.clone(), kinds, hours, actor, out, job, allow_busy: a.allow_busy });
     }
     if a.plan {
         return refuse("--plan with --apply");
@@ -214,7 +217,7 @@ pub fn cli_args(ws: &Workspace, a: CliArgs) -> Result<CliRun> {
     }
     let job_id = a.job_id.as_deref().map(str::trim).and_then(|j| j.parse::<i64>().ok()).filter(|j| *j > 0)
         .context("this cleanup runs only as the job the dashboard started (PEERSWARM_JOB_ID); nothing was run")?;
-    Ok(CliRun::Apply(ApplyArgs { hosts, kinds, older_than_hours: hours, request_id: rid, actor, job_id, unit: a.job_unit.filter(|u| !u.trim().is_empty()) }))
+    Ok(CliRun::Apply(ApplyArgs { hosts, kinds, older_than_hours: hours, request_id: rid, actor, job_id, unit: a.job_unit.filter(|u| !u.trim().is_empty()), allow_busy: a.allow_busy }))
 }
 
 pub fn scope_of(kind: &str) -> &'static str {
@@ -422,7 +425,10 @@ pub struct Meta {
     pub max_run_secs: u64,
     /// Set when `reconcile` recorded what a stopped server left half-written.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub reconciled_at: Option<String>,
+    pub reconciled_at: Option<String>,    /// Launched to run while its host is in use (#18543). Written only when true, so a cleanup that
+    /// waits for a free host has the same record as before.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub allow_busy: bool,
 }
 
 /// The only actor a dashboard cleanup runs as.
@@ -975,6 +981,8 @@ pub struct ApplyArgs {
     pub job_id: i64,
     /// This job's unit (`PEERSWARM_JOB_UNIT`): the job row's unit, and its process an ancestor of this one.
     pub unit: Option<String>,
+    /// `--allow-busy`: as its metas record it.
+    pub allow_busy: bool,
 }
 
 pub struct Engine {
@@ -1008,6 +1016,7 @@ struct Expect<'a> {
     actor: &'a gc::Actor,
     plan_in: Option<&'a Path>,
     since: chrono::DateTime<chrono::Utc>,
+    allow_busy: bool,
 }
 
 /// The one host entry of an engine report, only when the report is the one this run asked for:
@@ -1023,6 +1032,9 @@ fn bound_entry(path: &Path, host: &str, x: &Expect) -> std::result::Result<Value
     check("age", v["older_than_hours"].as_f64() == Some(x.hours as f64))?;
     check("actor", v["actor"] == x.actor.name.as_str() && v["session"].as_str() == x.actor.session.as_deref())?;
     check("hosts", v["hosts_requested"] == json!([host]))?;
+    // Run while busy: the report must say so. Otherwise it says false, or an engine from before
+    // --allow-busy says nothing.
+    check("busy choice", if x.allow_busy { v["allow_busy"] == true } else { v["allow_busy"].is_null() || v["allow_busy"] == false })?;
     let canon = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
     check("plan", match x.plan_in {
         None => v["plan_in"].is_null(),
@@ -1317,7 +1329,7 @@ fn mirror(conn: &mut Connection, host: &str, actor: &gc::Actor, rows: &[Row]) ->
     Ok(())
 }
 
-fn engine_common(program: &str, host: &str, class: &str, no_kache: bool, hours: u64, actor: &gc::Actor) -> Vec<String> {
+fn engine_common(program: &str, host: &str, class: &str, no_kache: bool, hours: u64, actor: &gc::Actor, allow_busy: bool) -> Vec<String> {
     let mut v: Vec<String> = [program, "--hosts", host, "--class", class].iter().map(|s| s.to_string()).collect();
     if no_kache {
         v.push("--no-kache".into());
@@ -1325,6 +1337,9 @@ fn engine_common(program: &str, host: &str, class: &str, no_kache: bool, hours: 
     v.extend(["--older-than-hours".into(), hours.to_string(), "--actor".into(), actor.name.clone()]);
     if let Some(s) = &actor.session {
         v.extend(["--session".into(), s.clone()]);
+    }
+    if allow_busy {
+        v.push("--allow-busy".into());
     }
     v.push("--json".into());
     v
@@ -1335,7 +1350,7 @@ fn engine_common(program: &str, host: &str, class: &str, no_kache: bool, hours: 
 /// Before a build-cache removal the reservation is kept, handed over to a lease known to cover the
 /// whole domain, or the removal is refused (`hand_off`, see `Reservation`).
 #[allow(clippy::too_many_arguments)]
-fn engine_step(ws: &Workspace, conn: &mut Connection, eng: &Engine, host: &str, step: Step, hours: u64, rid: &str, actor: &gc::Actor, job: i64, hand_off: &mut dyn FnMut(&mut Connection, bool) -> HandOff) -> StepOut {
+fn engine_step(ws: &Workspace, conn: &mut Connection, eng: &Engine, host: &str, step: Step, hours: u64, rid: &str, actor: &gc::Actor, job: i64, allow_busy: bool, hand_off: &mut dyn FnMut(&mut Connection, bool) -> HandOff) -> StepOut {
     let Some(program) = eng.program.as_deref() else {
         return StepOut { status: "error".into(), warnings: vec!["Fleet cleanup is not configured on this server.".into()], ..Default::default() };
     };
@@ -1343,9 +1358,9 @@ fn engine_step(ws: &Workspace, conn: &mut Connection, eng: &Engine, host: &str, 
     let no_kache = is_local(ws, host) && step.scope == "build_caches";
     let env: Vec<(&str, &str)> = eng.peerswarm.as_deref().map(|p| vec![("PEERSWARM_BIN", p)]).unwrap_or_default();
     let plan_raw = raw_path(ws, host, rid, &format!("{}-plan", step.key));
-    let mut plan = engine_common(program, host, class, no_kache, hours, actor);
+    let mut plan = engine_common(program, host, class, no_kache, hours, actor, allow_busy);
     plan.extend(["--plan".into(), "--remote-timeout".into(), ENGINE_PLAN_SECS.to_string(), "--plan-out".into(), plan_raw.display().to_string()]);
-    let expect = |mode, plan_in, since| Expect { mode, class, no_kache, hours, actor, plan_in, since };
+    let expect = |mode, plan_in, since| Expect { mode, class, no_kache, hours, actor, plan_in, since, allow_busy };
     let since = chrono::Utc::now();
     let ran = match engine_run(&plan, &env, Duration::from_secs(ENGINE_PLAN_SECS + 30), &plan_raw) {
         Ok(o) => o,
@@ -1366,7 +1381,8 @@ fn engine_step(ws: &Workspace, conn: &mut Connection, eng: &Engine, host: &str, 
     }
     // `hand_off` is told whether the preview found anything: with nothing to remove the engine takes
     // no exclusive lease, so the reservation stays held.
-    let (handed, withheld) = match if class == "build-caches" { hand_off(conn, !po.removed.is_empty()) } else { HandOff::Keep } {
+    // Run while busy: no reservation, so nothing is handed over or checked against a lease.
+    let (handed, withheld) = match if class == "build-caches" && !allow_busy { hand_off(conn, !po.removed.is_empty()) } else { HandOff::Keep } {
         HandOff::Keep => (None, false),
         HandOff::Withheld => (None, true),
         HandOff::Handed(locks) => (Some(locks), false),
@@ -1379,7 +1395,7 @@ fn engine_step(ws: &Workspace, conn: &mut Connection, eng: &Engine, host: &str, 
     }
     let handed_at = now_iso();
     let apply_raw = raw_path(ws, host, rid, step.key);
-    let mut apply = engine_common(program, host, class, no_kache, hours, actor);
+    let mut apply = engine_common(program, host, class, no_kache, hours, actor, allow_busy);
     apply.extend(["--apply".into(), "--plan-in".into(), plan_raw.display().to_string(), "--remote-timeout".into(), ENGINE_PLAN_SECS.to_string(),
                   "--apply-timeout".into(), ENGINE_APPLY_SECS.to_string(), "--plan-out".into(), apply_raw.display().to_string()]);
     let since = chrono::Utc::now();
@@ -1558,6 +1574,8 @@ fn bind(ws: &Workspace, conn: &Connection, args: &ApplyArgs) -> Result<Vec<(Stri
             Some("age")
         } else if m.actor != args.actor.name || m.session != args.actor.session {
             Some("actor or session")
+        } else if m.allow_busy != args.allow_busy {
+            Some("busy choice (--allow-busy)")
         } else if m.kinds.is_empty() || m.kinds.iter().any(|k| !args.kinds.contains(k)) {
             Some("kinds")
         } else {
@@ -1646,7 +1664,8 @@ pub fn run_apply(ws: &Workspace, conn: &mut Connection, args: &ApplyArgs, eng: &
         let mut held: Option<Reservation> = None;
         let mut done: Vec<(Step, StepOut)> = Vec::new();
         for (i, s) in all.iter().enumerate() {
-            if let Err((out, holder)) = turn(ws, conn, &host, budget, args, &mut held, in_use) {
+            // Run while busy: no reservation and no in-use check; the engine's own guards decide.
+            if let Err((out, holder)) = if args.allow_busy { Ok(()) } else { turn(ws, conn, &host, budget, args, &mut held, in_use) } {
                 if i == 0 {
                     // Nothing was contacted: the host's result is the reason it was left alone.
                     let r = if out.status == "skipped" { skipped_result(out.skip_reason.as_deref().unwrap_or("in_use_unknown"), holder.as_deref()) } else { error_result(out.warnings.first().map(String::as_str).unwrap_or("")) };
@@ -1668,7 +1687,7 @@ pub fn run_apply(ws: &Workspace, conn: &mut Connection, args: &ApplyArgs, eng: &
             }
             let out = match s.key {
                 "native_scraps" | "native_kache" => native_step(ws, conn, eng, &host, *s, &kinds, args.older_than_hours, rid, &args.actor),
-                _ => engine_step(ws, conn, eng, &host, *s, args.older_than_hours, rid, &args.actor, job, &mut |c: &mut Connection, candidates: bool| {
+                _ => engine_step(ws, conn, eng, &host, *s, args.older_than_hours, rid, &args.actor, job, args.allow_busy, &mut |c: &mut Connection, candidates: bool| {
                     // One-slot locks stay held, and the engine's exclusive lease nests in them. With a
                     // lock that has spare slots, handed over only to an engine lease that covers the
                     // whole domain; otherwise refused while still held, before anything is removed.
@@ -1719,26 +1738,30 @@ pub fn run_apply(ws: &Workspace, conn: &mut Connection, args: &ApplyArgs, eng: &
 /// taken by the engine for another run's lease (on a Spark, a serving lock) and skip the host.
 /// It still checks that the host is not in use, and the engine still takes its own shared lease.
 #[allow(clippy::too_many_arguments)]
-pub fn run_preview(ws: &Workspace, conn: &mut Connection, host: &str, kinds: &[String], hours: u64, eng: &Engine, actor: &gc::Actor, out: &Path, job: Option<i64>, in_use: InUse) -> Result<()> {
+pub fn run_preview(ws: &Workspace, conn: &mut Connection, host: &str, kinds: &[String], hours: u64, eng: &Engine, actor: &gc::Actor, out: &Path, job: Option<i64>, allow_busy: bool, in_use: InUse) -> Result<()> {
     let host = resolve_host(ws, host).filter(|c| c == host).with_context(|| format!("gc --host {host}: not a configured host's own name"))?;
     match std::fs::remove_file(out) {
         Ok(()) => {}
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => return Err(anyhow::Error::from(e).context("the last preview could not be removed")),
     }
-    let u = use_of(&in_use(&[])?, &host);
-    if u.in_use {
-        bail!("{host} is in use ({}); nothing was contacted", u.reason.as_deref().unwrap_or("in use"));
+    // Run while busy: no in-use check and no reservation (a preview removes nothing).
+    if !allow_busy {
+        let u = use_of(&in_use(&[])?, &host);
+        if u.in_use {
+            bail!("{host} is in use ({}); nothing was contacted", u.reason.as_deref().unwrap_or("in use"));
+        }
     }
     let all = steps(is_local(ws, &host), kinds);
     let r = match job {
+        _ if allow_busy => None,
         None => None,
         Some(_) => match reserve(ws, conn, &host, ENGINE_STEP_SECS, &actor.name, &format!("host-gc-plan-{}", slug(&host)), in_use)? {
             Reserve::Held(r) => Some(r),
             Reserve::Refused(u) => bail!("{host} is in use ({}); nothing was contacted", u.reason.as_deref().unwrap_or("in use")),
         },
     };
-    let res = preview_parts(ws, conn, &host, &all, kinds, hours, eng, actor);
+    let res = preview_parts(ws, conn, &host, &all, kinds, hours, eng, actor, allow_busy);
     if let Some(r) = r {
         release(conn, r);
     }
@@ -1749,7 +1772,7 @@ pub fn run_preview(ws: &Workspace, conn: &mut Connection, host: &str, kinds: &[S
 type Parts = (Vec<(Step, StepOut)>, Vec<Value>, u64, u64);
 
 #[allow(clippy::too_many_arguments)]
-fn preview_parts(ws: &Workspace, conn: &Connection, host: &str, all: &[Step], kinds: &[String], hours: u64, eng: &Engine, actor: &gc::Actor) -> Result<Parts> {
+fn preview_parts(ws: &Workspace, conn: &Connection, host: &str, all: &[Step], kinds: &[String], hours: u64, eng: &Engine, actor: &gc::Actor, allow_busy: bool) -> Result<Parts> {
     let mut parts: Vec<(Step, StepOut)> = Vec::new();
     let mut candidates: Vec<Value> = Vec::new();
     let mut containers = 0u64;
@@ -1760,12 +1783,12 @@ fn preview_parts(ws: &Workspace, conn: &Connection, host: &str, all: &[Step], ki
             let class = if s.scope == "scraps" { "scraps" } else { "build-caches" };
             let no_kache = is_local(ws, host) && s.scope == "build_caches";
             let raw = dir(ws).join(format!("{}-plan.raw-{}.json", slug(host), s.key));
-            let mut argv = engine_common(program, host, class, no_kache, hours, actor);
+            let mut argv = engine_common(program, host, class, no_kache, hours, actor, allow_busy);
             argv.extend(["--plan".into(), "--remote-timeout".into(), ENGINE_PLAN_SECS.to_string(), "--plan-out".into(), raw.display().to_string()]);
             let env: Vec<(&str, &str)> = eng.peerswarm.as_deref().map(|p| vec![("PEERSWARM_BIN", p)]).unwrap_or_default();
             let since = chrono::Utc::now();
             let ran = engine_run(&argv, &env, Duration::from_secs(ENGINE_PLAN_SECS + 30), &raw)?;
-            let e = bound_entry(&raw, host, &Expect { mode: "plan", class, no_kache, hours, actor, plan_in: None, since })
+            let e = bound_entry(&raw, host, &Expect { mode: "plan", class, no_kache, hours, actor, plan_in: None, since, allow_busy })
                 .map_err(|why| anyhow::anyhow!("the engine's preview of {} cannot be used: {why} (exit {:?})", s.key, ran.status.code()))?;
             let o = engine_out(&e, false);
             if !exit_agrees(&ran, &o.status) {
@@ -1889,11 +1912,6 @@ fn confirm_required() -> Reply {
     err(400, "confirm_required", "This page is out of date. Reload it, then try again.")
 }
 
-fn host_in_use(host: &str, u: &HostUse) -> Reply {
-    (409, json!({ "error": format!("{host} is in use, so nothing was started or contacted. Try again when it is free."), "code": "host_in_use",
-                  "reason": u.reason, "holder": u.holder }))
-}
-
 fn in_use_unreadable(e: &anyhow::Error) -> Reply {
     err(503, "in_use_unknown", &cut(&format!("Which hosts are in use could not be read, so nothing was started: {e:#}"), 200))
 }
@@ -1918,21 +1936,24 @@ fn peerswarm_cmd(ws: &Workspace, sub: &[String]) -> Result<Vec<String>> {
 /// `exclusive = 0`, `resources_json` = that host's cleanup domain (`reservation_locks`: every lock
 /// covering it but `gc_reserve = false` ones), `task` `host-gc-<rid>`,
 /// `host-gc-plan-<host>` or `host-storage-<host>`, and `job_id` the driver's job.
-fn apply_cmd(ws: &Workspace, hosts: &[String], kinds: &[String], hours: u64, rid: &str, session: Option<&str>) -> Result<Vec<String>> {
+fn apply_cmd(ws: &Workspace, hosts: &[String], kinds: &[String], hours: u64, rid: &str, session: Option<&str>, allow_busy: bool) -> Result<Vec<String>> {
     let mut sub: Vec<String> = ["gc", "--apply", "--host", &hosts.join(","), "--kinds", &kinds.join(","), "--older-than-hours", &hours.to_string(),
                                 "--request", rid, "--actor", UI_ACTOR].iter().map(|s| s.to_string()).collect();
     if let Some(s) = session {
         sub.extend(["--session".into(), s.into()]);
     }
+    if allow_busy {
+        sub.push("--allow-busy".into());
+    }
     peerswarm_cmd(ws, &sub)
 }
 
 #[allow(clippy::too_many_arguments)]
-fn meta_for(host: &str, rid: &str, job_name: &str, kinds: &[String], hours: u64, batch: Option<&str>, group: Option<&str>, session: Option<&str>, max_run: u64) -> Meta {
+fn meta_for(host: &str, rid: &str, job_name: &str, kinds: &[String], hours: u64, batch: Option<&str>, group: Option<&str>, session: Option<&str>, max_run: u64, allow_busy: bool) -> Meta {
     let scopes = SCOPES.iter().filter(|s| kinds.iter().any(|k| scope_of(k) == **s)).map(|s| s.to_string()).collect();
     Meta { host: host.into(), request_id: rid.into(), state: "launching".into(), job_id: None, job_name: job_name.into(), kinds: kinds.to_vec(), scopes,
            older_than_hours: hours, batch_id: batch.map(String::from), group: group.map(String::from), created_at: now_iso(), error: None,
-           actor: UI_ACTOR.into(), session: session.map(String::from), max_run_secs: max_run, reconciled_at: None }
+           actor: UI_ACTOR.into(), session: session.map(String::from), max_run_secs: max_run, reconciled_at: None, allow_busy }
 }
 
 /// A cleanup this host must wait for (409 busy), checked before whether the host is in use.
@@ -2004,7 +2025,9 @@ fn launch_metas(ws: &Workspace, metas: &mut [Meta], name: &str, cmd: Result<Vec<
 }
 
 /// `POST /api/host/<host>/gc/run`.
-pub fn post_run(ws: &Workspace, conn: &Connection, host: &str, body: &Value, session: Option<&str>, launch: Launch, in_use: InUse) -> Reply {
+/// One host's cleanup always runs, busy or not (#18543): 409 only while a cleanup of this host is
+/// already running or its state cannot be read. The job runs with `--allow-busy`.
+pub fn post_run(ws: &Workspace, conn: &Connection, host: &str, body: &Value, session: Option<&str>, launch: Launch) -> Reply {
     if let Some(r) = fleet_needed(ws, host, true, body) {
         return r;
     }
@@ -2043,25 +2066,20 @@ pub fn post_run(ws: &Workspace, conn: &Connection, host: &str, body: &Value, ses
     if let Some(r) = busy_reply(p.newest.as_ref(), host) {
         return r;
     }
-    let map = match in_use(&[]) {
-        Ok(m) => m,
-        Err(e) => return in_use_unreadable(&e),
-    };
-    let u = use_of(&map, host);
-    if u.in_use {
-        return host_in_use(host, &u);
-    }
     let all = steps(is_local(ws, host), &kinds);
     let max_run = host_max_run(&all);
-    let mut metas = [meta_for(host, &rid, &name, &kinds, hours, None, None, session, max_run)];
-    match launch_metas(ws, &mut metas, &name, apply_cmd(ws, &[host.to_string()], &kinds, hours, &rid, session), max_run, launch) {
+    let mut metas = [meta_for(host, &rid, &name, &kinds, hours, None, None, session, max_run, true)];
+    match launch_metas(ws, &mut metas, &name, apply_cmd(ws, &[host.to_string()], &kinds, hours, &rid, session, true), max_run, launch) {
         Ok(id) => (200, json!({ "job_id": id, "already_received": false })),
         Err(e) => err(500, "launch_failed", &e),
     }
 }
 
 /// `POST /api/host/<host>/gc/plan`: a preview never needs `confirm` and removes nothing.
-pub fn post_plan(ws: &Workspace, host: &str, body: &Value, launch: Launch, in_use: InUse, busy: bool) -> Reply {
+/// A preview always runs, busy or not (#18543): 409 only while a preview of this host is already
+/// being worked out. A #585 preview runs with `--allow-busy`; this host's own kinds alone run the
+/// native preview, which takes no host lease.
+pub fn post_plan(ws: &Workspace, host: &str, body: &Value, launch: Launch, busy: bool) -> Reply {
     if let Some(r) = fleet_needed(ws, host, true, body) {
         return r;
     }
@@ -2079,16 +2097,11 @@ pub fn post_plan(ws: &Workspace, host: &str, body: &Value, launch: Launch, in_us
     if busy {
         return err(409, "busy", "A preview is already being worked out for this host.");
     }
-    let map = match in_use(&[]) {
-        Ok(m) => m,
-        Err(e) => return in_use_unreadable(&e),
-    };
-    let u = use_of(&map, host);
-    if u.in_use {
-        return host_in_use(host, &u);
-    }
     let out = plan_path(ws, host).display().to_string();
-    let sub: Vec<String> = ["gc", "--plan", "--host", host, "--kinds", &kinds.join(","), "--older-than-hours", &hours.to_string(), "--actor", UI_ACTOR, "--out", &out].iter().map(|s| s.to_string()).collect();
+    let mut sub: Vec<String> = ["gc", "--plan", "--host", host, "--kinds", &kinds.join(","), "--older-than-hours", &hours.to_string(), "--actor", UI_ACTOR, "--out", &out].iter().map(|s| s.to_string()).collect();
+    if wants_cli(ws, Some(host), &kinds, false) {
+        sub.push("--allow-busy".into());
+    }
     match peerswarm_cmd(ws, &sub).and_then(|cmd| launch(&format!("host-gc-plan-{}", slug(host)), cmd, ENGINE_STEP_SECS)) {
         Ok(id) => (200, json!({ "job_id": id })),
         Err(e) => err(500, "launch_failed", &format!("The job could not be started: {e:#}")),
@@ -2153,6 +2166,14 @@ struct Batch {
     hosts: Vec<BatchRow>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     reconciled_at: Option<String>,
+    /// Hosts in use were left out (`skip_busy: true`, the behaviour before #18543); otherwise every
+    /// applicable host ran with `--allow-busy`. A record from before the choice existed skipped.
+    #[serde(default = "skipped_busy_before")]
+    skip_busy: bool,
+}
+
+fn skipped_busy_before() -> bool {
+    true
 }
 
 /// One batch record: `Ok(None)` only when there is none.
@@ -2296,7 +2317,7 @@ fn batch_json(ws: &Workspace, conn: &Connection, b: &Batch) -> Value {
         }
         r
     }).collect();
-    json!({ "batch_id": b.batch_id, "scopes": b.scopes, "older_than_hours": b.older_than_hours, "started_at": b.started_at, "state": state, "totals": totals, "hosts": rows })
+    json!({ "batch_id": b.batch_id, "scopes": b.scopes, "older_than_hours": b.older_than_hours, "skip_busy": b.skip_busy, "started_at": b.started_at, "state": state, "totals": totals, "hosts": rows })
 }
 
 /// `GET /api/hosts/cleanup`: the newest batch (or `never`), and when each scope last finished.
@@ -2343,6 +2364,11 @@ pub fn post_batch(ws: &Workspace, conn: &Connection, body: &Value, session: Opti
         Ok(r) => r,
         Err(r) => return r,
     };
+    let skip_busy = match &body["skip_busy"] {
+        Value::Null => false,
+        Value::Bool(b) => *b,
+        _ => return err(400, "bad_request", "skip_busy must be true or false"),
+    };
     if scopes.iter().any(|s| s == "build_caches") && !confirmed(body) {
         return confirm_required();
     }
@@ -2357,7 +2383,7 @@ pub fn post_batch(ws: &Workspace, conn: &Connection, body: &Value, session: Opti
         Err(e) => return all_unreadable(e),
     };
     if let Some(b) = same {
-        if b.scopes != scopes {
+        if b.scopes != scopes || b.skip_busy != skip_busy {
             return err(409, "request_id_conflict", "This request id was already used for another cleanup. Press Clean up again.");
         }
         return (200, launch_reply(&b, true));
@@ -2386,7 +2412,7 @@ pub fn post_batch(ws: &Workspace, conn: &Connection, body: &Value, session: Opti
         Ok(m) => m,
         Err(e) => return in_use_unreadable(&e),
     };
-    let mut batch = Batch { batch_id: rid.clone(), scopes: scopes.clone(), older_than_hours: hours, started_at: now_iso(), status: "launching".into(), hosts: Vec::new(), reconciled_at: None };
+    let mut batch = Batch { batch_id: rid.clone(), scopes: scopes.clone(), older_than_hours: hours, started_at: now_iso(), status: "launching".into(), hosts: Vec::new(), reconciled_at: None, skip_busy };
     // Which hosts run, and with which kinds; the rest get their row now.
     let mut todo: Vec<(String, Vec<String>, Option<String>)> = Vec::new();
     for h in fleet_hosts(ws) {
@@ -2409,7 +2435,8 @@ pub fn post_batch(ws: &Workspace, conn: &Connection, body: &Value, session: Opti
                     row.state = "busy".into();
                     row.job_id = v.job_id;
                 }
-                Ok(_) if u.in_use => {
+                // Skipping busy hosts: one in use is left out. Otherwise it runs, busy or not.
+                Ok(_) if skip_busy && u.in_use => {
                     row.state = "skipped".into();
                     row.reason = u.reason.clone();
                     row.detail = u.holder.clone();
@@ -2450,8 +2477,8 @@ pub fn post_batch(ws: &Workspace, conn: &Connection, body: &Value, session: Opti
             }
         }
         let max_run = members.iter().map(|(h, ks)| host_max_run(&steps(is_local(ws, h), ks))).sum::<u64>() + if g.is_some() { RUN_SLACK_SECS } else { 0 };
-        let mut metas: Vec<Meta> = members.iter().map(|(h, ks)| meta_for(h, &rid, &name, ks, hours, Some(&rid), g.as_deref(), session, max_run)).collect();
-        let res = launch_metas(ws, &mut metas, &name, apply_cmd(ws, &hosts, &union, hours, &rid, session), max_run, launch);
+        let mut metas: Vec<Meta> = members.iter().map(|(h, ks)| meta_for(h, &rid, &name, ks, hours, Some(&rid), g.as_deref(), session, max_run, !skip_busy)).collect();
+        let res = launch_metas(ws, &mut metas, &name, apply_cmd(ws, &hosts, &union, hours, &rid, session, !skip_busy), max_run, launch);
         for row in batch.hosts.iter_mut().filter(|r| hosts.contains(&r.host)) {
             match &res {
                 Ok(id) => row.job_id = Some(*id),
@@ -2470,7 +2497,7 @@ pub fn post_batch(ws: &Workspace, conn: &Connection, body: &Value, session: Opti
 }
 
 fn launch_reply(b: &Batch, again: bool) -> Value {
-    json!({ "batch_id": b.batch_id, "scopes": b.scopes, "older_than_hours": b.older_than_hours, "started_at": b.started_at, "already_received": again,
+    json!({ "batch_id": b.batch_id, "scopes": b.scopes, "older_than_hours": b.older_than_hours, "skip_busy": b.skip_busy, "started_at": b.started_at, "already_received": again,
             "hosts": b.hosts.iter().map(|r| {
                 let mut v = json!({ "host": r.host, "state": r.state });
                 if let Some(id) = r.job_id { v["job_id"] = id.into(); }
@@ -2736,7 +2763,7 @@ fn parse_scan(host: &str, root: &str, out: &str, secs: u64) -> Result<Value> {
 
 /// Measures another host: re-checks in-use first (on a skip the cached numbers stay and only the
 /// skip is recorded), then one `ssh` with a fixed low-priority command; no remote binary.
-pub fn scan_remote(ws: &Workspace, host: &str, out: &Path, in_use: InUse, ssh: &str) -> Result<()> {
+pub fn scan_remote(ws: &Workspace, host: &str, out: &Path, in_use: InUse, ssh: &str, allow_busy: bool) -> Result<()> {
     let host = resolve_host(ws, host).filter(|h| !is_local(ws, h)).with_context(|| format!("disk --host {host}: not a configured remote host"))?;
     let root = remote_cache_root(ws, &host)?;
     let skipped = |u: HostUse| -> Result<()> {
@@ -2745,11 +2772,16 @@ pub fn scan_remote(ws: &Workspace, host: &str, out: &Path, in_use: InUse, ssh: &
         v["skipped_at"] = now_iso().into();
         write_json(out, &v)
     };
-    // The scan runs under the same reservation as a cleanup of this host.
+    // The scan runs under the same reservation as a cleanup of this host, unless it runs while
+    // busy (one read-only `du` over SSH).
     let mut conn = crate::db::open_workspace_db(ws)?;
-    let r = match reserve(ws, &mut conn, &host, NATIVE_STEP_SECS + 60, "host-storage", &format!("host-storage-{}", slug(&host)), in_use)? {
-        Reserve::Held(r) => r,
-        Reserve::Refused(u) => return skipped(u),
+    let r = if allow_busy {
+        None
+    } else {
+        match reserve(ws, &mut conn, &host, NATIVE_STEP_SECS + 60, "host-storage", &format!("host-storage-{}", slug(&host)), in_use)? {
+            Reserve::Held(r) => Some(r),
+            Reserve::Refused(u) => return skipped(u),
+        }
     };
     let scanned = (|| -> Result<Value> {
         let started = Instant::now();
@@ -2761,7 +2793,9 @@ pub fn scan_remote(ws: &Workspace, host: &str, out: &Path, in_use: InUse, ssh: &
         }
         parse_scan(&host, &root, &String::from_utf8_lossy(&o.stdout), started.elapsed().as_secs())
     })();
-    release(&mut conn, r);
+    if let Some(r) = r {
+        release(&mut conn, r);
+    }
     write_json(out, &scanned?)
 }
 

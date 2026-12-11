@@ -37803,7 +37803,7 @@ fn test_hosts_cleanup_endpoints_follow_the_write_rules() {
     let (h, snap) = http(format!("GET /api/snapshot HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-Operator-Token: {tok}\r\n\r\n"));
     assert!(h.starts_with("HTTP/1.1 200"), "{h}");
     let caps: Vec<&str> = snap["capabilities"].as_array().unwrap().iter().filter_map(|c| c.as_str()).collect();
-    assert!(caps.contains(&"host.cleanup.remote") && caps.contains(&"host.cleanup.fleet"), "{caps:?}");
+    assert!(caps.contains(&"host.cleanup.remote") && caps.contains(&"host.cleanup.fleet") && caps.contains(&"host.cleanup.allow_busy"), "{caps:?}");
     let section = snap["host_cleanup"].as_object().expect("host_cleanup section");
     assert!(!section.is_empty() && section.values().all(|v| v["supported"] == true && v["state"] == "idle"), "{section:?}");
 

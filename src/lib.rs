@@ -2995,9 +2995,9 @@ pub fn run(cli: Cli) -> Result<i32> {
             Ok(0)
         }
 
-        Commands::Disk { scan_out: Some(out), host: Some(host), .. } => {
+        Commands::Disk { scan_out: Some(out), host: Some(host), allow_busy, .. } => {
             let ssh = std::env::var("PEERSWARM_SSH").ok().filter(|s| !s.trim().is_empty()).unwrap_or_else(|| "ssh".into());
-            host_gc::scan_remote(&ws, &host, &out, &mut |ignore: &[i64]| host_gc::live_in_use(&ws, ignore), &ssh)?;
+            host_gc::scan_remote(&ws, &host, &out, &mut |ignore: &[i64]| host_gc::live_in_use(&ws, ignore), &ssh, allow_busy)?;
             println!("Wrote {}", out.display());
             Ok(0)
         }
@@ -3072,15 +3072,20 @@ pub fn run(cli: Cli) -> Result<i32> {
             Ok(0)
         }
 
-        Commands::Gc { cmd: None, plan, apply, kinds, older_than_days, older_than_hours, actor, session, host, out, from_plan, plan_out, request } => {
+        Commands::Gc { cmd: None, plan, apply, kinds, older_than_days, older_than_hours, actor, session, host, out, from_plan, plan_out, request, allow_busy } => {
             let raw_kinds: Vec<String> = kinds.iter().flat_map(|k| k.split(',')).map(|k| k.trim().to_string()).filter(|k| !k.is_empty()).collect();
-            if host_gc::wants_cli(&ws, host.as_deref(), &raw_kinds, request.is_some()) {
+            let dashboard = host_gc::wants_cli(&ws, host.as_deref(), &raw_kinds, request.is_some());
+            if allow_busy && !dashboard {
+                anyhow::bail!("--allow-busy is for the dashboard cleanup and preview (#585: --request, another host, or scraps/build_caches); nothing was run");
+            }
+            if dashboard {
                 // #585: the dashboard's cleanup and preview on any configured host. Every argument is
                 // checked before the database is opened or anything is contacted.
                 let run = host_gc::cli_args(&ws, host_gc::CliArgs {
                     apply, plan, host, kinds, older_than_days, older_than_hours, actor, session, out, from_plan, plan_out, request,
                     job_id: std::env::var("PEERSWARM_JOB_ID").ok(),
                     job_unit: std::env::var("PEERSWARM_JOB_UNIT").ok(),
+                    allow_busy,
                 })?;
                 let eng = host_gc::Engine {
                     program: host_gc::fleet_program(&ws).ok(),
@@ -3092,8 +3097,8 @@ pub fn run(cli: Cli) -> Result<i32> {
                 let mut in_use = |ignore: &[i64]| host_gc::live_in_use(&ws, ignore);
                 return match run {
                     host_gc::CliRun::Apply(args) => host_gc::run_apply(&ws, &mut conn, &args, &eng, &mut in_use),
-                    host_gc::CliRun::Preview { host, kinds, hours, actor, out, job } => {
-                        host_gc::run_preview(&ws, &mut conn, &host, &kinds, hours, &eng, &actor, &out, job, &mut in_use)?;
+                    host_gc::CliRun::Preview { host, kinds, hours, actor, out, job, allow_busy } => {
+                        host_gc::run_preview(&ws, &mut conn, &host, &kinds, hours, &eng, &actor, &out, job, allow_busy, &mut in_use)?;
                         println!("Wrote {}", out.display());
                         Ok(0)
                     }
