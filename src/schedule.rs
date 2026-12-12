@@ -1894,11 +1894,21 @@ pub fn build_scheduling_poke_plan_at(
         // ticket-board `active_wip` (`in_progress + review`) or detached shell jobs: parked
         // `in_progress` tickets and unattended builds/quants consume 0 LLM tokens and must
         // NEVER strip an under-burning peer of SURPLUS status!
+        // Also wake any completely asleep (`subs=0, jobs=0, idle`) peer that is `FULL` with
+        // non-negative reserve headroom (or explicit `[THROTTLE OVERRIDE]`), instead of leaving
+        // it idle for an hour waiting for rolling burn to decay below 85% / +5% excess.
+        let empty_idle_full = rec.status == "idle"
+            && running_subagents == 0
+            && running_jobs == 0
+            && routing_status == "FULL"
+            && (throttle_override || projected_leftover.is_none_or(|l| l >= 0.0));
+
         let is_surplus = ineligible_reason.is_none()
             && !is_donor
             && live_exec < eff_max_wip
             && (will_outlast_reset
-                || (standby_exec_bonus > 0.0 && running_subagents == 0));
+                || (standby_exec_bonus > 0.0 && running_subagents == 0)
+                || empty_idle_full);
 
         let parked_tag = if active_wip >= eff_max_wip && live_exec < eff_max_wip {
             format!(" [parked_wip={active_wip}, exec={live_exec}]")
@@ -1937,7 +1947,13 @@ pub fn build_scheduling_poke_plan_at(
                 standby_ready,
                 projected_leftover,
             );
-            let reason = if let Some(hrs) = hours_to_reset {
+            let reason = if empty_idle_full && !will_outlast_reset {
+                let ov = if throttle_override { " [throttle override]" } else { "" };
+                format!(
+                    "empty-idle FULL{ov} ({quota_s}, {}, wip={}/{}, subs=0, jobs=0){parked_tag}",
+                    rate_str, active_wip, eff_max_wip
+                )
+            } else if let Some(hrs) = hours_to_reset {
                 format!(
                     "{urgent_tag}will waste above {:.0}% reserve ({quota_s}, {:.1}h to reset, {}, wip={}/{}, subs={}, jobs={}){parked_tag}",
                     target_reserve, hrs, rate_str, active_wip, eff_max_wip, running_subagents, running_jobs
@@ -3661,12 +3677,51 @@ pub fn check_subagent_completion_wakeup_at(
         return Ok(None);
     }
 
-    // If the peer was already nudged AFTER the latest subagent finished, it already woke up.
+    // If the peer already moved on AFTER the latest subagent finished (spawned a new subagent,
+    // started a new durable job, or already received a `peer.subagent_wakeup`), advance watermark.
+    let acted_since_completion: bool = conn
+        .query_row(
+            "SELECT EXISTS(
+                 SELECT 1 FROM subagents WHERE peer_id = ?1 AND started_at > ?2
+             ) OR EXISTS(
+                 SELECT 1 FROM jobs WHERE peer_id = ?1 AND started_at > ?2
+             ) OR EXISTS(
+                 SELECT 1 FROM events WHERE actor = ?1 AND kind = 'peer.subagent_wakeup' AND created_at >= ?2
+             )",
+            params![peer_id, newest_ended_at],
+            |r| r.get(0),
+        )
+        .unwrap_or(false);
+    if acted_since_completion {
+        set_meta(conn, &meta_key, &newest_ended_at)?;
+        return Ok(None);
+    }
+
+    let running_sa_now: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM subagents WHERE peer_id = ?1 AND status = 'running'",
+            params![peer_id],
+            |r| r.get(0),
+        )
+        .unwrap_or(0);
+
+    // If an unrelated nudge (e.g. plain unread mail) arrived after the completion:
+    // - when other subagents are still running, treat that wake as sufficient and advance watermark;
+    // - when `subs == 0`, do NOT swallow the completion! A plain mail nudge never mentions the
+    //   finished subagent, so Codex often acks the mail and falls right back asleep. Wait one
+    //   debounce window after that nudge, then still fire the completion wakeup if it stayed idle.
+    let mut effective_debounce_anchor = newest_dt;
     if let Some(ref last_nudge) = health.last_nudge_at {
         if let Ok(nudge_dt) = DateTime::parse_from_rfc3339(last_nudge) {
-            if nudge_dt.with_timezone(&Utc) >= newest_dt {
-                set_meta(conn, &meta_key, &newest_ended_at)?;
-                return Ok(None);
+            let nudge_utc = nudge_dt.with_timezone(&Utc);
+            if nudge_utc >= newest_dt {
+                if running_sa_now > 0 {
+                    set_meta(conn, &meta_key, &newest_ended_at)?;
+                    return Ok(None);
+                }
+                if nudge_utc > effective_debounce_anchor {
+                    effective_debounce_anchor = nudge_utc;
+                }
             }
         }
     }
@@ -3681,8 +3736,8 @@ pub fn check_subagent_completion_wakeup_at(
         return Ok(None);
     }
 
-    // Brief debounce so simultaneous completions batch into one clean wake.
-    if (now - newest_dt).num_seconds() < SUBAGENT_WAKEUP_DEBOUNCE_SECS {
+    // Brief debounce so simultaneous completions (or a just-delivered mail nudge) batch/settle cleanly.
+    if (now - effective_debounce_anchor).num_seconds() < SUBAGENT_WAKEUP_DEBOUNCE_SECS {
         return Ok(None);
     }
 
@@ -6177,15 +6232,105 @@ plan_usd = 500
         assert!(cand.nudge_text.contains("ergo_kernels237, ernie_union224 (failed)"));
         assert!(cand.nudge_text.contains(&format!("#{open_id}(")), "nudge: {}", cand.nudge_text);
 
-        // When codex is already nudged AFTER newest_ended_at, watermark advances and skips wakeup.
+        // When a plain mail nudge arrives AFTER newest_ended_at while codex is at subs=0 and did
+        // NOT start any new subagent/job, it must NOT swallow the completion! Wait 25s after the
+        // mail nudge, then still wake codex to collect its completed subagent.
         let t_nudged = (t2 + chrono::Duration::seconds(5)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
-        let h_already = make_health("codex", "codex", "idle", 0, Some(t_nudged));
+        let h_mail_nudged = make_health("codex", "codex", "idle", 0, Some(t_nudged));
+        // Only 10s after the mail nudge -> still inside post-nudge settle debounce.
         assert!(
-            check_subagent_completion_wakeup_at(&ws, &conn, "codex", &h_already, t2 + chrono::Duration::seconds(35))
+            check_subagent_completion_wakeup_at(&ws, &conn, "codex", &h_mail_nudged, t2 + chrono::Duration::seconds(15))
+                .unwrap()
+                .is_none()
+        );
+        // 30s after the mail nudge with subs=0 -> MUST still wake so completed subagents aren't dropped!
+        let still_wakes = check_subagent_completion_wakeup_at(&ws, &conn, "codex", &h_mail_nudged, t2 + chrono::Duration::seconds(35))
+            .unwrap()
+            .expect("plain mail nudge at subs=0 must not swallow uncollected subagent completion");
+        assert_eq!(still_wakes.completed_names, vec!["ergo_kernels237", "ernie_union224 (failed)"]);
+
+        // Once another subagent is running (or codex spawns a new subagent after t2), watermark advances silently.
+        let t_spawned = (t2 + chrono::Duration::seconds(8)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        conn.execute(
+            "INSERT INTO subagents (id, peer_id, parent_session_id, name, role, model, brief, status, started_at, last_seen_at)
+             VALUES ('codex:w3', 'codex', 'main', 'next_worker', 'worker', 'gpt-6.3-astra', 'go', 'running', ?1, ?1)",
+            params![t_spawned],
+        )
+        .unwrap();
+        assert!(
+            check_subagent_completion_wakeup_at(&ws, &conn, "codex", &h_mail_nudged, t2 + chrono::Duration::seconds(35))
                 .unwrap()
                 .is_none()
         );
         assert_eq!(get_meta(&conn, &subagent_wakeup_meta_key("codex")).as_deref(), Some(t2_s.as_str()));
+    }
+
+    #[test]
+    fn empty_idle_full_or_override_peer_qualifies_for_safety_net_while_moderate_stays_donor() {
+        let dir = tempfile::tempdir().unwrap();
+        let toml = r#"[project]
+name = "empty-idle-full"
+state_dir = "peerswarm.state"
+master = "agy"
+
+[budget]
+pacing_poke_cooldown_mins = 30
+pacing_poke_min_surplus_pct = 5.0
+pacing_poke_idle_mins = 10
+
+[peers.agy]
+cli = "agy"
+vendor = "google"
+model = "gemini-4-neon-xhigh"
+plan_usd = 200
+
+[peers.codex]
+cli = "codex"
+vendor = "openai"
+model = "gpt-6.3-astra"
+plan_usd = 500
+"#;
+        std::fs::write(dir.path().join("peerswarm.toml"), toml).unwrap();
+        let ws = crate::config::Workspace::load_from_root(dir.path().to_path_buf()).unwrap();
+        std::fs::create_dir_all(&ws.work_dir).unwrap();
+        let conn = crate::db::open_workspace_db(&ws).unwrap();
+
+        let now = Utc::now();
+        let now_s = now.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let reset_codex = (now + chrono::Duration::hours(60)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let reset_agy = (now + chrono::Duration::hours(80)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+
+        conn.execute(
+            "UPDATE peers SET desired_state = 'running', schedule_state = 'active', status = 'idle', breaker_state = 'closed'",
+            [],
+        )
+        .unwrap();
+        // Codex: 34% remaining with 60h left, throttle override ON -> FULL even if burn rate is right on target (excess < +5%)!
+        conn.execute(
+            "UPDATE accounts SET weekly_remaining_pct = 34.0, weekly_resets_at = ?1, last_checked_at = ?2 WHERE peer_id = 'codex'",
+            params![reset_codex, now_s],
+        )
+        .unwrap();
+        // Agy: low remaining (8% with 80h left -> MODERATE/donor) -> must stay donor even at subs=0!
+        conn.execute(
+            "UPDATE accounts SET weekly_remaining_pct = 8.0, weekly_resets_at = ?1, last_checked_at = ?2 WHERE peer_id = 'agy'",
+            params![reset_agy, now_s],
+        )
+        .unwrap();
+        crate::usage::set_throttle_override(&ws, &conn, "codex", true, Some("test override")).unwrap();
+
+        conn.execute(
+            "INSERT INTO items (title, kind, status, priority, tier, labels, created_at, updated_at)
+             VALUES ('Ready CPU task', 'task', 'open', 'p1', 'standard', 'cpu-only', ?1, ?1)",
+            params![now_s],
+        )
+        .unwrap();
+
+        let plan = build_scheduling_poke_plan_at(&ws, &conn, SchedulingPokeKind::PacingSurplus, now, None).unwrap();
+        let codex = plan.peers.iter().find(|p| p.peer_id == "codex").unwrap();
+        let agy = plan.peers.iter().find(|p| p.peer_id == "agy").unwrap();
+        assert_eq!(codex.role, "surplus", "empty-idle FULL/override codex must qualify for safety-net wakeup: {}", codex.note);
+        assert_eq!(agy.role, "donor", "throttled/MODERATE agy must stay donor even at subs=0: {}", agy.note);
     }
 
     #[test]
