@@ -95,6 +95,30 @@ const tagOf = (b) => { const m = /<(div|span) class="bub-w">([\s\S]*?)<\/\1>/.ex
   assert.deepEqual(blue, MESSAGES.filter(m => m.from === 'operator' && !m.system).map(m => m.id));
 }
 
+// ---- 1a. Item #700: automated alerts now come from "system", not in the operator's name ----
+// The server sends them as from "system" with system: true. They are drawn exactly as the system messages above, are
+// never the first new message from the other side, and never raise a toast.
+{
+  const fromSystem = [
+    { ...base, id: 9101, from: 'codex', to: 'operator', kind: 'chat', body: 'On it.', created_at: at(1) },
+    { ...base, id: 9102, from: 'system', to: 'codex', kind: 'alert', system: true, subject: "Durable job #4300 'gate' FAILED (exit=1)", body: "Durable job #4300 'gate' FAILED (exit=1)", created_at: at(2) },
+    { ...base, id: 9103, from: 'system', to: 'codex', kind: 'request', system: true, body: 'Wake trigger fired: gpu0 free', created_at: at(3) },
+    { ...base, id: 9104, from: 'codex', to: 'operator', kind: 'chat', body: 'Rerunning it.', created_at: at(4) },
+  ];
+  const b = draw(fromSystem);
+  assert.equal(b.get(9102).cls, 'bub me sys open', 'a system alert is on the system side');
+  assert.equal(tagOf(b.get(9102)), 'System · alert');
+  assert.equal(tagOf(b.get(9103)), 'System · request');
+  assert.ok(!b.get(9102).inner.includes('bub-t'), 'never drawn as typed text');
+  const closed = draw(fromSystem, []);
+  assert.equal(closed.get(9103).cls, 'bub me sys', 'closed until pressed, as any system message');
+  assert.equal(closed.get(9101).cls, 'bub them');
+  const newId = (mark) => vm.runInNewContext(cut('function chatNewId(peer, messages) {', 'function chatPlace(') + '\nchatNewId("codex", MSGS)', { CHAT_NEW: { codex: mark }, MSGS: fromSystem, Number });
+  assert.equal(newId(9101), 9104, 'a system alert is not the first new message from the coordinator');
+  assert.equal(newId(9100), 9101);
+  assert.match(page, /if \(CHAT_PEER !== peer && m\.from !== 'operator' && m\.system !== true\) toast\(/, 'no toast for a system alert');
+}
+
 // ---- 1b. A system message is closed until its strip is pressed (TJ #20486) ----
 {
   const SYS = [9047, 9050, 9052, 9054, 9055];

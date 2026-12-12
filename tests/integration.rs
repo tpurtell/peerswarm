@@ -2364,8 +2364,9 @@ fn test_durable_jobs_logs_wait_and_failure_alert() {
     assert_eq!(done_fail.status, "failed");
     assert_eq!(done_fail.exit_code, Some(7));
 
-    wait_for_alert(&conn, "codex", "smoke-fail", 15);
-    wait_for_alert(&conn, "agy", "smoke-fail", 15);
+    // #700: automated alerts come from `system`, never in the operator's name.
+    assert_eq!(wait_for_alert(&conn, "codex", "smoke-fail", 15).from_peer, "system");
+    assert_eq!(wait_for_alert(&conn, "agy", "smoke-fail", 15).from_peer, "system");
 }
 
 /// Review #709 (I2): `--max-run` used to be enforced only through a lock's `resource exec`, so a local
@@ -38763,4 +38764,134 @@ fn test_hosts_cleanup_endpoints_follow_the_write_rules() {
     stop.store(true, Ordering::SeqCst);
     let _ = TcpStream::connect(addr);
     let _ = handle.join();
+}
+
+/// Item #700: twelve spurious Operator Inbox Asks (#238-#249) came from codex answering automated
+/// alerts, which were sent in the operator's name, with `mail send --to operator --kind reply`, and
+/// every non-chat mail to operator became an Ask. Mail to operator is now chat only and never makes
+/// an Ask, automated alerts come from `system`, and `system` takes no replies. Asks are made only by
+/// `ask create`.
+#[test]
+fn test_item700_operator_mail_is_chat_only_and_system_alerts_take_no_replies() {
+    use peerswarm::operator;
+    let (_tmp, root) = setup_temp_repo();
+    let ws = Workspace::discover(Some(&root)).unwrap();
+    state::init_workspace(&ws, true).unwrap();
+    let conn = open_workspace_db(&ws).unwrap();
+    let count = |sql: &str| -> i64 { conn.query_row(sql, [], |r| r.get(0)).unwrap() };
+    let input = |from: &'static str, to: &'static str, kind: &'static str| mail::SendMailInput {
+        from_peer: from,
+        to_target: to,
+        kind,
+        priority: "normal",
+        subject: "Re: Durable job #4299 FAILED",
+        body: "Looked at it; rerunning.",
+        item_id: None,
+        tier_hint: None,
+        thread_id: None,
+        artifact_path: None,
+        allow_nudge: false,
+    };
+
+    // 1. Every kind but chat to operator is refused, with the way to an Ask or an item comment.
+    for kind in ["reply", "status", "request", "decision", "alert", "blocker"] {
+        let err = mail::send_mail(&ws, &conn, input("codex", "operator", kind))
+            .expect_err("non-chat mail to operator must be refused")
+            .to_string();
+        assert!(err.contains("--kind chat"), "{kind}: {err}");
+        assert!(err.contains("peerswarm ask create"), "{kind}: {err}");
+        assert!(err.contains("peerswarm item comment"), "{kind}: {err}");
+    }
+    assert_eq!(count("SELECT COUNT(*) FROM messages WHERE to_peer = 'operator'"), 0, "a refused mail is not stored");
+    assert_eq!(count("SELECT COUNT(*) FROM operator_asks"), 0, "a refused mail makes no Ask");
+
+    // The CLI refuses it the same way and exits non-zero.
+    let out = Command::new(bin_path())
+        .env_remove("PEERSWARM_ROOT")
+        .env_remove("PEERSWARM_PEER")
+        .arg("--root")
+        .arg(&root)
+        .args(["mail", "send", "--from", "codex", "--to", "operator", "--kind", "reply", "--subject", "Re: alert", "--body", "ack"])
+        .output()
+        .unwrap();
+    assert!(!out.status.success(), "CLI must refuse non-chat mail to operator");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("peerswarm ask create"), "{stderr}");
+    assert_eq!(count("SELECT COUNT(*) FROM operator_asks"), 0);
+
+    // 2. Chat to operator is accepted on the op-<peer> thread and makes no Ask.
+    let chat = mail::send_mail(&ws, &conn, input("codex", "operator", "chat")).unwrap();
+    assert_eq!(chat.messages.len(), 1);
+    assert_eq!(chat.messages[0].to_peer, "operator");
+    assert_eq!(chat.messages[0].thread_id, "op-codex");
+    assert_eq!(count("SELECT COUNT(*) FROM operator_asks"), 0, "chat to operator makes no Ask");
+
+    // 3. Mail to the automated senders is refused: nobody reads replies to alerts.
+    for to in ["system", "watchdog"] {
+        let err = mail::send_mail(&ws, &conn, input("codex", to, "reply"))
+            .expect_err("mail to an automated sender must be refused")
+            .to_string();
+        assert!(err.contains("automated sender"), "{to}: {err}");
+        assert!(err.contains("peerswarm ask create"), "{to}: {err}");
+        let err = mail::send_mail(&ws, &conn, input("codex", to, "chat")).expect_err("chat too").to_string();
+        assert!(err.contains("automated sender"), "{to}: {err}");
+    }
+    assert_eq!(count("SELECT COUNT(*) FROM messages WHERE to_peer IN ('system', 'watchdog')"), 0);
+
+    // 4. A `system` alert wakes like operator mail did, even as routine status, stays pinned to the
+    //    official master, and the recipient can list, read and ack it.
+    let alert = mail::send_mail(
+        &ws,
+        &conn,
+        mail::SendMailInput { priority: "normal", ..input(mail::SYSTEM_SENDER, "claude", "status") },
+    )
+    .unwrap();
+    assert_eq!(alert.messages[0].from_peer, "system");
+    assert!(mail::mail_is_waking("system", "status", "normal"));
+    assert!(!mail::mail_allows_steward_routing("system", "request", "normal"));
+    let woke = mail::wait_for_events(&ws, &conn, "claude", 2, 50, false).unwrap();
+    assert!(woke.woken, "system mail must wake even when kind=status");
+    assert_eq!(woke.unread_messages[0].from_peer, "system");
+    let inbox = mail::inbox(&conn, "claude", true, 20).unwrap();
+    assert_eq!(inbox.len(), 1);
+    assert_eq!(inbox[0].from_peer, "system");
+    let read = mail::read_message(&conn, inbox[0].id, true, Some("claude")).unwrap();
+    assert_eq!(read.from_peer, "system");
+    assert!(read.acked_at.is_some());
+    assert!(mail::inbox(&conn, "claude", true, 20).unwrap().is_empty());
+
+    // The operator's chat with claude still shows the alert, marked as a system message, and it
+    // does not leave the thread waiting on claude.
+    let hist = operator::load_chat_history(&ws, &conn, "claude", 50, None).unwrap();
+    let shown = hist.messages.iter().find(|m| m.id == alert.messages[0].id).expect("system alert is in the chat");
+    assert!(shown.system, "a system alert is shown as a system message");
+    let overview = operator::load_operator_chat_overview(&ws, &conn).unwrap();
+    let th = &overview.threads["claude"];
+    assert_eq!(th.last_message_id, Some(alert.messages[0].id));
+    assert!(!th.awaiting_reply, "an automated alert is not the operator waiting on a reply");
+
+    // 5. `ask create` still makes a real Ask.
+    let ask = operator::create_ask(
+        &ws,
+        &conn,
+        operator::CreateAskInput {
+            from_peer: "codex",
+            subject: "Cut v9?",
+            body: "All release cards are green.",
+            recommendation: Some("Cut v9"),
+            options: vec!["Cut v9".into(), "Wait".into()],
+            item_id: None,
+            gh_issue_number: None,
+            priority: "high",
+            artifact_path: None,
+            mirror_github: false,
+            send_push: false,
+        },
+    )
+    .unwrap();
+    assert_eq!(ask.status, "open");
+    let asks = operator::list_asks(&conn, None, 40).unwrap();
+    assert_eq!(asks.len(), 1);
+    assert_eq!(asks[0].id, ask.id);
+    assert_eq!(asks[0].from_peer, "codex");
 }

@@ -2615,7 +2615,7 @@ fn handle_sse_stream(
         .ok()
         .and_then(|c| {
             c.query_row(
-                "SELECT COALESCE(MAX(id), 0) FROM messages WHERE from_peer = 'operator' OR to_peer = 'operator'",
+                "SELECT COALESCE(MAX(id), 0) FROM messages WHERE from_peer IN ('operator', 'system') OR to_peer = 'operator'",
                 [],
                 |r| r.get(0),
             )
@@ -2637,7 +2637,7 @@ fn handle_sse_stream(
                             item_id, tier_hint, artifact_path, created_at, read_at, acked_at,
                             delivered_at, reply_to, attachments_json, context_refs_json, client_id
                      FROM messages
-                     WHERE (from_peer = 'operator' OR to_peer = 'operator') AND id > ?1
+                     WHERE (from_peer IN ('operator', 'system') OR to_peer = 'operator') AND id > ?1
                      ORDER BY id ASC LIMIT 20",
                 )
                 .ok()
@@ -2691,7 +2691,7 @@ fn handle_sse_stream(
                 let system = operator::is_system_message(&from, client_id.as_deref());
                 last_chat_msg_id = last_chat_msg_id.max(id);
                 chat_changed = true;
-                let peer = if from == "operator" { to.clone() } else { from.clone() };
+                let peer = if from == "operator" || from == crate::mail::SYSTEM_SENDER { to.clone() } else { from.clone() };
                 let att_ids = artifact::parse_attachment_ids_json(attachments_json.as_deref());
                 let attachments = artifact::load_attachments_by_ids(&conn, &att_ids);
                 let context_refs =

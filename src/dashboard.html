@@ -6493,7 +6493,7 @@ const CHAT_NEW_PEEK = 56;  // px of the last message seen that stay in view abov
 function chatNewId(peer, messages) { // the first message from the other side that is newer than the mark
   const mark = CHAT_NEW[peer];
   if (mark == null) return null;
-  const m = messages.find(x => x.from !== 'operator' && Number(x.id) > mark);
+  const m = messages.find(x => x.from !== 'operator' && x.system !== true && Number(x.id) > mark);
   return m ? m.id : null;
 }
 function chatPlace() { // true: there are new messages and the view is at the first of them
@@ -6648,7 +6648,7 @@ function renderChat(toEnd) {
       return sep + `<div class="bub ask-b" role="button" tabindex="0" data-act="ask" data-id="${a.id}"><div class="meta"><span class="t3" style="font-weight:700;letter-spacing:.05em;text-transform:uppercase">Decision</span>${chip('ask', a.id)}</div>
         <div class="t1" style="font-size:15.5px">${fmtRefs(a.subject, C1)}</div>${a.answer ? `<div class="t2">→ ${askAnswer(a, C1)}</div>` : (a.status === 'open' ? '<div class="t2" style="color:var(--accent)">Tap to answer ›</div>' : '')}<div class="bub-m">${clock(a.created_at)}</div></div>`;
     }
-    const m = r.m, me = m.from === 'operator', sys = me && m.system === true;   // sys: sent in the operator's name by PeerSwarm, not typed (#247)
+    const m = r.m, sys = m.system === true && (m.from === 'operator' || m.from === 'system'), me = m.from === 'operator' || sys;   // sys: sent by PeerSwarm (from system since #700, before it in the operator's name), not typed (#247)
     if (newId != null && m.id === newId) sep += '<div class="ev-notice newsince" id="chatNew" role="separator">New since you last looked</div>';
     const state = me ? (m.read_at ? 'read' : m.delivered_at ? 'delivered' : 'sent') : '';
     const body = ctxBody(m, attBody(m));
@@ -9777,7 +9777,7 @@ function computeLayout(w, h) {
 function resolvePos(id) {
   if (!id) return null;
   if (NODE_POS[id]) return NODE_POS[id];
-  if ((id === 'master' || id === 'all' || id === 'operator') && SNAP && NODE_POS[SNAP.master]) return NODE_POS[SNAP.master];
+  if ((id === 'master' || id === 'all' || id === 'operator' || id === 'system') && SNAP && NODE_POS[SNAP.master]) return NODE_POS[SNAP.master];
   return null;
 }
 function spawnPacket(fromId, toId, color, label) {
@@ -12513,7 +12513,7 @@ function connectSse() {
       c.messages.push(m); c._last = m.id;
       if (CHAT_PEER === peer) { renderChat(true); markChatRead(peer); }
     }
-    if (CHAT_PEER !== peer && m.from !== 'operator') toast(`${m.from}: ${mdPlain(mdFirst(m.body || m.subject || '')).slice(0, 90)}`, { action: 'Open', ms: 6000, onAction: () => openChat(peer) });
+    if (CHAT_PEER !== peer && m.from !== 'operator' && m.system !== true) toast(`${m.from}: ${mdPlain(mdFirst(m.body || m.subject || '')).slice(0, 90)}`, { action: 'Open', ms: 6000, onAction: () => openChat(peer) });
   });
   es.onerror = () => {
     es.close(); if (ES === es) ES = null;

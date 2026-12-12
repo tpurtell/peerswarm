@@ -1416,7 +1416,7 @@ pub fn evaluate_watches_at(
             ws,
             conn,
             SendMailInput {
-                from_peer: "operator",
+                from_peer: crate::mail::SYSTEM_SENDER,
                 to_target: &peer_id,
                 kind: "request",
                 priority: "normal",
@@ -1957,6 +1957,10 @@ capacity = 1
         let ev1 = evaluate_watches_at(&ws, &conn, t1).unwrap();
         assert_eq!(ev1.fired_batches.len(), 1);
         assert_eq!(ev1.fired_batches[0].peer_id, "claude");
+        let wake_from: String = conn
+            .query_row("SELECT from_peer FROM messages WHERE id = ?1", params![ev1.fired_batches[0].mail_id], |r| r.get(0))
+            .unwrap();
+        assert_eq!(wake_from, "system", "#700: a wake trigger is sent from system, not operator");
         assert_eq!(ev1.held_by_collision, 1);
         assert_eq!(get_watch(&conn, w_claude.watch.id).unwrap().status, "fired");
         assert_eq!(get_watch(&conn, w_codex.watch.id).unwrap().status, "armed");

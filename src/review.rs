@@ -1237,7 +1237,8 @@ pub fn waive_review(
                 SendMailInput {
                     from_peer: input.actor,
                     to_target: &target,
-                    kind: "decision",
+                    // Mail to the operator is chat only (#700): a waiver is a notice, not an Ask.
+                    kind: if target == "operator" { "chat" } else { "decision" },
                     priority: if target == "operator" { "high" } else { "normal" },
                     subject: &format!("Review #{} waived by {}", updated.id, input.actor),
                     body: &format!(
@@ -1871,7 +1872,7 @@ pub fn evaluate_pending_review_reminders_at(
                  WHERE to_peer = ?1
                    AND read_at IS NULL
                    AND acked_at IS NULL
-                   AND (from_peer = 'operator' OR kind != 'status' OR priority IN ('high', 'urgent'))",
+                   AND (from_peer IN ('operator', 'system') OR kind != 'status' OR priority IN ('high', 'urgent'))",
             )?;
             let rows = stmt
                 .query_map(params![peer_id], |r| {
@@ -1972,7 +1973,7 @@ pub fn evaluate_pending_review_reminders_at(
             ws,
             conn,
             SendMailInput {
-                from_peer: "operator",
+                from_peer: crate::mail::SYSTEM_SENDER,
                 to_target: peer_id,
                 kind: "review",
                 priority: "high",

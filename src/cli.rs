@@ -618,7 +618,7 @@ pub enum MailCmd {
     Send {
         #[arg(long)]
         from: Option<String>,
-        /// Recipient peer ID, `master`, `steward` (pacing-selected duty steward), `operator`, or `all`
+        /// Recipient peer ID, `master`, `steward` (pacing-selected duty steward), `operator` (`--kind chat` only; decisions go through `ask create`), or `all`. `system` (automated alerts) takes no replies
         #[arg(long)]
         to: String,
         #[arg(long)]

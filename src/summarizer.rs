@@ -3218,7 +3218,7 @@ pub fn collect_all_pending_jobs(
         let count: i64 = conn
             .query_row(
                 "SELECT COUNT(*) FROM messages
-                 WHERE (from_peer = 'operator' AND to_peer = ?1)
+                 WHERE (from_peer IN ('operator', 'system') AND to_peer = ?1)
                     OR (from_peer = ?1 AND to_peer = 'operator')",
                 params![peer_id],
                 |r| r.get(0),
@@ -3231,7 +3231,7 @@ pub fn collect_all_pending_jobs(
         let mut msgs = Vec::new();
         if let Ok(mut stmt) = conn.prepare(
             "SELECT from_peer, subject, body, attachments_json FROM messages
-             WHERE (from_peer = 'operator' AND to_peer = ?1)
+             WHERE (from_peer IN ('operator', 'system') AND to_peer = ?1)
                 OR (from_peer = ?1 AND to_peer = 'operator')
              ORDER BY id DESC LIMIT 16",
         ) {

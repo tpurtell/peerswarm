@@ -4490,7 +4490,7 @@ fn emit_job_terminal_notifications(
                 ws,
                 conn,
                 mail::SendMailInput {
-                    from_peer: "operator",
+                    from_peer: crate::mail::SYSTEM_SENDER,
                     to_target: recipient,
                     kind: "alert",
                     priority: "high",
@@ -6020,7 +6020,7 @@ pub fn stop_job(ws: &Workspace, conn: &Connection, target: &str) -> Result<JobRe
                 let subject = format!("Job #{}: hardware lease retained pending cleanup", job.id);
                 let body = local_hardware_cleanup_alert(conn, job.id, newly_held);
                 if let Err(err) = mail::send_mail(ws, conn, mail::SendMailInput {
-                    from_peer: "operator",
+                    from_peer: crate::mail::SYSTEM_SENDER,
                     to_target: job.peer_id.as_deref().unwrap_or(&ws.config.project.master),
                     kind: "alert", priority: "high", subject: &subject, body: &body,
                     item_id: job.item_id, tier_hint: None, thread_id: None,

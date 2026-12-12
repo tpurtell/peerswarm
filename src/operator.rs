@@ -661,7 +661,7 @@ pub fn advance_read_mark(
             let peer_max: i64 = conn
                 .query_row(
                     "SELECT COALESCE(MAX(id), 0) FROM messages
-                     WHERE (from_peer = 'operator' AND to_peer = ?1)
+                     WHERE (from_peer IN ('operator', 'system') AND to_peer = ?1)
                         OR (from_peer = ?1 AND to_peer = 'operator')",
                     params![pid],
                     |r| r.get(0),
@@ -765,10 +765,12 @@ pub struct OperatorChatMessage {
     pub context_refs: Vec<crate::models::ContextRefView>,
 }
 
-/// True for a message from `operator` that the operator did not type. What the operator types in the dashboard is
-/// sent with a client id that starts with `c-`; everything PeerSwarm sends in the operator's name has none.
+/// True for a chat-thread message the operator did not type: one from `system` (every automated alert, #700), or one
+/// from `operator` without a dashboard client id (what the operator types there starts with `c-`), such as a relayed
+/// Ask answer or an alert sent before #700.
 pub fn is_system_message(from_peer: &str, client_id: Option<&str>) -> bool {
-    from_peer == "operator" && !client_id.is_some_and(|c| c.starts_with("c-"))
+    from_peer == crate::mail::SYSTEM_SENDER
+        || (from_peer == "operator" && !client_id.is_some_and(|c| c.starts_with("c-")))
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -929,7 +931,7 @@ pub fn load_chat_history(
                     item_id, tier_hint, artifact_path, created_at, read_at, acked_at,
                     delivered_at, reply_to, client_id, attachments_json, context_refs_json
              FROM messages
-             WHERE ((from_peer = 'operator' AND to_peer = ?1)
+             WHERE ((from_peer IN ('operator', 'system') AND to_peer = ?1)
                  OR (from_peer = ?1 AND to_peer = 'operator'))
                AND id < ?2
              ORDER BY id DESC
@@ -939,7 +941,7 @@ pub fn load_chat_history(
                     item_id, tier_hint, artifact_path, created_at, read_at, acked_at,
                     delivered_at, reply_to, client_id, attachments_json, context_refs_json
              FROM messages
-             WHERE ((from_peer = 'operator' AND to_peer = ?1)
+             WHERE ((from_peer IN ('operator', 'system') AND to_peer = ?1)
                  OR (from_peer = ?1 AND to_peer = 'operator'))
              ORDER BY id DESC
              LIMIT ?2"
@@ -1106,6 +1108,8 @@ pub fn load_operator_chat_overview(
                  FROM messages
                  WHERE id = (SELECT MAX(m) FROM (
                      SELECT MAX(id) AS m FROM messages WHERE from_peer = 'operator' AND to_peer = ?1
+                     UNION ALL
+                     SELECT MAX(id) FROM messages WHERE from_peer = 'system' AND to_peer = ?1
                      UNION ALL
                      SELECT MAX(id) FROM messages WHERE from_peer = ?1 AND to_peer = 'operator'))",
                 params![peer_id],

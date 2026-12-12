@@ -3930,7 +3930,7 @@ pub fn dispatch_scheduling_poke(
         ws,
         conn,
         SendMailInput {
-            from_peer: "operator",
+            from_peer: crate::mail::SYSTEM_SENDER,
             to_target: target,
             kind: mail_kind,
             priority,
@@ -4165,7 +4165,7 @@ pub fn dispatch_burst_poke(
         ws,
         conn,
         SendMailInput {
-            from_peer: "operator",
+            from_peer: crate::mail::SYSTEM_SENDER,
             to_target: target_peer,
             kind: "assign",
             priority: "high",
@@ -4343,7 +4343,7 @@ fn maybe_send_master_backlog_starved_alert(
         ws,
         conn,
         SendMailInput {
-            from_peer: "operator",
+            from_peer: crate::mail::SYSTEM_SENDER,
             to_target: master,
             kind: "request",
             priority: "normal",
@@ -5115,7 +5115,7 @@ Reply ONLY with JSON: {\"messages\": [{\"to_peer\": \"codex\", \"item_ids\": [26
                         ws,
                         conn,
                         SendMailInput {
-                            from_peer: "operator",
+                            from_peer: crate::mail::SYSTEM_SENDER,
                             to_target: to_peer,
                             kind: "assign",
                             priority: "normal",
@@ -5182,7 +5182,7 @@ Reply ONLY with JSON: {\"messages\": [{\"to_peer\": \"codex\", \"item_ids\": [26
                 ws,
                 conn,
                 SendMailInput {
-                    from_peer: "operator",
+                    from_peer: crate::mail::SYSTEM_SENDER,
                     to_target: &to_peer,
                     kind: "assign",
                     priority: "normal",
@@ -5564,6 +5564,10 @@ model = "opus"
             .unwrap();
         assert_eq!(kind, "assign");
         assert_eq!(priority, "high");
+        let burst_from: String = conn
+            .query_row("SELECT from_peer FROM messages WHERE id = ?1", params![out.mail_id], |r| r.get(0))
+            .unwrap();
+        assert_eq!(burst_from, "system", "#700: a burst poke is sent from system, not operator");
         assert!(subject.contains("Burst mode for claude"));
         assert!(body.contains("Operator Burst Goal (HIGHEST PRIORITY)"));
         assert!(body.contains("#69 Hy4-flash audit"));
@@ -5843,6 +5847,10 @@ model = "gpt-6.2-sol"
         // Exactly 1 auto-mail sent — to `codex` ONLY (never donor `claude`, never actor `agy`)!
         assert_eq!(rep.mails_sent.len(), 1);
         assert_eq!(rep.mails_sent[0].to_peer, "codex");
+        let unblocked_from: String = conn
+            .query_row("SELECT from_peer FROM messages WHERE id = ?1", params![rep.mails_sent[0].mail_id], |r| r.get(0))
+            .unwrap();
+        assert_eq!(unblocked_from, "system", "#700: an unblocked notice is sent from system");
         assert_eq!(rep.mails_sent[0].item_ids, vec![unpinned_dep]);
         assert!(mail::inbox(&conn, "claude", true, 10).unwrap().is_empty());
         assert!(mail::inbox(&conn, "agy", true, 10).unwrap().is_empty());

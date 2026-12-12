@@ -1834,7 +1834,7 @@ pub fn dispatch_proposal(ws: &Workspace, conn: &Connection, id: i64) -> Result<(
             ws,
             conn,
             crate::mail::SendMailInput {
-                from_peer: "operator",
+                from_peer: crate::mail::SYSTEM_SENDER,
                 to_target: "master",
                 kind: "request",
                 priority: "normal",

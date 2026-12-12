@@ -3862,7 +3862,7 @@ pub fn check_and_recover_crashed_peers(ws: &Workspace, conn: &Connection) -> Res
                     ws,
                     conn,
                     crate::mail::SendMailInput {
-                        from_peer: "operator",
+                        from_peer: crate::mail::SYSTEM_SENDER,
                         to_target: "master",
                         kind: "alert",
                         priority: "urgent",
@@ -4020,7 +4020,7 @@ pub fn check_and_recover_crashed_peers(ws: &Workspace, conn: &Connection) -> Res
                 ws,
                 conn,
                 crate::mail::SendMailInput {
-                    from_peer: "operator",
+                    from_peer: crate::mail::SYSTEM_SENDER,
                     to_target: "master",
                     kind: "alert",
                     priority: "high",

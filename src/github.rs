@@ -756,7 +756,7 @@ pub fn poll_watched_repos(ws: &Workspace, conn: &Connection) -> Result<usize> {
                 ws,
                 conn,
                 SendMailInput {
-                    from_peer: "operator",
+                    from_peer: crate::mail::SYSTEM_SENDER,
                     to_target: "master",
                     kind: "alert",
                     priority: "normal",

@@ -20,19 +20,41 @@ pub const VALID_MAIL_PRIORITIES: &[&str] = &["low", "normal", "high", "urgent"];
 /// (paired with `acked_at IS NULL AND read_at IS NULL` so already-read messages never re-wake
 /// or trip the unresponsive-peer circuit breaker).
 ///
-/// Peer-to-peer routine `status` updates (`priority IN ('low', 'normal')` and
-/// `from_peer != 'operator'`) are **quiet**: they are persisted in SQLite and delivered in full
+/// Peer-to-peer routine `status` updates (`priority IN ('low', 'normal')` and a sender other
+/// than `operator` or `system`) are **quiet**: they are persisted in SQLite and delivered in full
 /// on the recipient's next real wake or `mail inbox`, avoiding wasteful FYI/ACK wakeups.
 pub const SQL_WAKING_MAIL_PREDICATE: &str =
-    "(from_peer = 'operator' OR kind != 'status' OR priority IN ('high', 'urgent'))";
+    "(from_peer IN ('operator', 'system') OR kind != 'status' OR priority IN ('high', 'urgent'))";
+
+/// The sender of every mail PeerSwarm writes by itself (job alerts, wake triggers, scheduling
+/// pokes, audits, reminders). Nobody replies to it: `send_mail` refuses mail addressed to it.
+pub const SYSTEM_SENDER: &str = "system";
+
+/// Senders of automated mail that nobody may reply to: `system`, and the Colab and telemetry
+/// `watchdog`.
+const AUTOMATED_SENDERS: &[&str] = &[SYSTEM_SENDER, "watchdog"];
 
 /// Whether a mail message should actively wake a waiting peer, trigger auto-nudges, or count
 /// toward unacked circuit-breaker / stale-mail thresholds.
 pub fn mail_is_waking(from_peer: &str, kind: &str, priority: &str) -> bool {
-    if from_peer == "operator" {
+    if from_peer == "operator" || from_peer == SYSTEM_SENDER {
         return true;
     }
     !(kind == "status" && !matches!(priority, "high" | "urgent"))
+}
+
+/// Mail to `operator` is chat only. Any other kind used to become an Operator Inbox Ask, which
+/// filled TJ's inbox with status replies to automated alerts (#700).
+fn operator_mail_refusal(kind: &str) -> String {
+    format!(
+        "mail to 'operator' must be --kind chat (got --kind {kind}). Mail to operator is a chat reply on your op-<peer> thread and never becomes an Operator Inbox Ask. For a decision the operator must make, use `peerswarm ask create --from <peer> --item <id> --subject ... --body-file ... --options 'A|B'`; for a progress update, use `peerswarm item comment <id> --body-file ...`; to answer the operator in chat, use `peerswarm mail send --to operator --kind chat`."
+    )
+}
+
+fn automated_sender_refusal(to: &str) -> String {
+    format!(
+        "'{to}' is PeerSwarm's automated sender and cannot receive mail: nobody reads replies to automated alerts. Act on the alert instead. For a decision the operator must make, use `peerswarm ask create`; for a progress update, use `peerswarm item comment <id>`; to tell the operator something, use `peerswarm mail send --to operator --kind chat`."
+    )
 }
 
 /// Whether ordinary operational mail addressed to `master` may be routed to a healthy non-donor
@@ -41,7 +63,10 @@ pub fn mail_is_waking(from_peer: &str, kind: &str, priority: &str) -> bool {
 /// Important decisions (`decision`, `blocker`, `proposal`), human operator mail, `chat`, `alert`,
 /// and `urgent` mail always stay pinned strictly to official `project.master`.
 pub fn mail_allows_steward_routing(from_peer: &str, kind: &str, priority: &str) -> bool {
-    from_peer != "operator" && matches!(kind, "request" | "assign") && priority != "urgent"
+    from_peer != "operator"
+        && from_peer != SYSTEM_SENDER
+        && matches!(kind, "request" | "assign")
+        && priority != "urgent"
 }
 
 #[derive(Debug, Clone)]
@@ -113,6 +138,13 @@ pub fn send_mail_with_attachments_and_context(
             input.priority,
             VALID_MAIL_PRIORITIES.join(", ")
         );
+    }
+
+    if AUTOMATED_SENDERS.contains(&input.to_target) {
+        bail!("{}", automated_sender_refusal(input.to_target));
+    }
+    if input.to_target == "operator" && input.kind != "chat" {
+        bail!("{}", operator_mail_refusal(input.kind));
     }
 
     let mut warnings = Vec::new();
@@ -452,57 +484,27 @@ pub fn send_mail_with_attachments_and_context(
                 };
                 messages.push(msg);
 
-                // Sending mail directly to `operator`:
-                // - `kind == "chat"` routes cleanly into the operator chat thread and fires a deep-linked
-                //   chat Web Push without creating a duplicate OperatorAsk decision card (§3.3, §4).
-                // - Other kinds keep existing Operator Inbox Ask + ticket mirroring + Web Push behavior.
-                if recipient == "operator" && input.from_peer != "operator" {
-                    if input.kind == "chat" {
-                        if input.allow_nudge {
-                            let preview = if input.subject.starts_with("[Colab Watchdog")
-                                || crate::telemetry_cadence::source_of(input.subject).is_some()
-                            {
-                                input.subject
-                            } else if input.body.trim().is_empty() {
-                                input.subject
-                            } else {
-                                input.body
-                            };
-                            let payload =
-                                crate::push::build_chat_push_payload(input.from_peer, preview, id);
-                            crate::push::notify_async(
-                                ws,
-                                payload["title"].as_str().unwrap_or("Peer replied").to_string(),
-                                payload["body"].as_str().unwrap_or("").to_string(),
-                                payload["url"].as_str().unwrap_or("/#chat").to_string(),
-                                payload["tag"].as_str().unwrap_or("peerswarm-chat").to_string(),
-                                None,
-                            );
-                        }
+                // Mail to `operator` is always chat (checked above): it goes to the operator chat
+                // thread with a deep-linked chat Web Push and never becomes an Operator Inbox Ask.
+                if recipient == "operator" && input.from_peer != "operator" && input.allow_nudge {
+                    let preview = if input.subject.starts_with("[Colab Watchdog")
+                        || crate::telemetry_cadence::source_of(input.subject).is_some()
+                    {
+                        input.subject
+                    } else if input.body.trim().is_empty() {
+                        input.subject
                     } else {
-                        let ask_priority = match input.priority {
-                            "urgent" => "urgent",
-                            "high" => "high",
-                            _ => "normal",
-                        };
-                        let _ = crate::operator::create_ask(
-                            ws,
-                            conn,
-                            crate::operator::CreateAskInput {
-                                from_peer: input.from_peer,
-                                subject: input.subject,
-                                body: input.body,
-                                recommendation: None,
-                                options: Vec::new(),
-                                item_id: input.item_id,
-                                gh_issue_number: None,
-                                priority: ask_priority,
-                                artifact_path: input.artifact_path,
-                                mirror_github: true,
-                                send_push: input.allow_nudge,
-                            },
-                        );
-                    }
+                        input.body
+                    };
+                    let payload = crate::push::build_chat_push_payload(input.from_peer, preview, id);
+                    crate::push::notify_async(
+                        ws,
+                        payload["title"].as_str().unwrap_or("Peer replied").to_string(),
+                        payload["body"].as_str().unwrap_or("").to_string(),
+                        payload["url"].as_str().unwrap_or("/#chat").to_string(),
+                        payload["tag"].as_str().unwrap_or("peerswarm-chat").to_string(),
+                        None,
+                    );
                 }
             }
         }

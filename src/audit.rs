@@ -1156,7 +1156,7 @@ fn has_unread_board_audit_mail(conn: &Connection, peer_id: &str) -> bool {
         "SELECT COUNT(*) FROM messages
          WHERE to_peer = ?1
            AND acked_at IS NULL
-           AND from_peer = 'operator'
+           AND from_peer = 'system'
            AND (subject LIKE 'Board drift audit:%' OR subject LIKE 'Periodic PM audit:%')",
         params![peer_id],
         |r| r.get::<_, i64>(0),
@@ -1322,7 +1322,7 @@ pub fn evaluate_board_audit_poke_at(
         ws,
         conn,
         SendMailInput {
-            from_peer: "operator",
+            from_peer: crate::mail::SYSTEM_SENDER,
             to_target: &target_peer,
             kind: "request",
             priority: if report
@@ -1678,6 +1678,10 @@ model = "gpt-6.2-sol"
         assert_eq!(per.trigger, BoardAuditPokeTrigger::Periodic);
         assert_eq!(per.target_peer, "agy");
         assert_eq!(per.churn_events, 3);
+        let audit_from: String = conn
+            .query_row("SELECT from_peer FROM messages WHERE id = ?1", params![per.mail_id], |r| r.get(0))
+            .unwrap();
+        assert_eq!(audit_from, "system", "#700: a board audit is sent from system, not operator");
         conn.execute("UPDATE messages SET acked_at = ?1 WHERE id = ?2", params![iso(t_active), per.mail_id]).unwrap();
 
         // Now introduce a stalled critical-path bottleneck (#600 blocking #601 & #602) AND put master `agy`
