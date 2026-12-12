@@ -4511,17 +4511,19 @@ fn emit_job_terminal_notifications(
         if rec.notify_master && recipient != ws.config.project.master {
             let master_client_id =
                 format!("job-{}-{}-{}", rec.id, status, ws.config.project.master);
+            // Sent from system like the owner's copy (#700); the body names the owner instead.
+            let master_body = format!("{body}\nOwner: {recipient}");
             let _ = retry_terminal_notify_write(conn, || {
                 mail::send_mail_ext(
                     ws,
                     conn,
                     mail::SendMailInput {
-                        from_peer: recipient,
+                        from_peer: crate::mail::SYSTEM_SENDER,
                         to_target: "master",
                         kind: "alert",
                         priority: "high",
                         subject: &subj,
-                        body: &body,
+                        body: &master_body,
                         item_id: rec.item_id,
                         tier_hint: None,
                         thread_id: None,

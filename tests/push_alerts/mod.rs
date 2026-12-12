@@ -204,7 +204,7 @@ fn cli_alerts_are_sent_before_the_command_exits() {
     conn.execute("INSERT INTO operator_passkeys(id,label,credential_id,public_key_spki,public_key_sec1,created_at) VALUES('pk_example1','example-label','c','s','p','2026-01-01T00:00:00Z')", []).unwrap();
     let (chat, status) = (mail_args("chat"), mail_args("status"));
     let passkey: &[&str] = &["--json", "auth", "passkeys", "remove", "pk_example1"];
-    for (n, (args, name)) in [(ASK, "ask #2:"), (&chat[..], "chat:"), (&status[..], "ask #3:"), (passkey, "auth:")].into_iter().enumerate() {
+    for (n, (args, name)) in [(ASK, "ask #2:"), (&chat[..], "chat:"), (ASK, "ask #3:"), (passkey, "auth:")].into_iter().enumerate() {
         let ran = cli(&ws, true, args);
         assert_eq!(ran.code, Some(0), "{args:?}: {}", ran.err);
         serde_json::from_str::<serde_json::Value>(&ran.out).expect("the output must still be JSON");
@@ -213,11 +213,16 @@ fn cli_alerts_are_sent_before_the_command_exits() {
         assert_eq!(log.len(), n + 1, "{log:?}");
         assert!(log[n].contains(&format!("Web Push {name} accepted=1/1 expired=0 failed=0 unknown=0")), "{}", log[n]);
     }
+    // #700: mail to operator other than chat is refused, so it makes no Ask, no message and no push.
+    let refused = cli(&ws, true, &status);
+    assert_eq!(refused.code, Some(1), "{}", refused.out);
+    assert!(refused.err.contains("peerswarm ask create"), "{}", refused.err);
+    assert_eq!((receiver.paths().len(), push_log(&ws).len()), (4, 4));
     // The existing switches still work, and still save the message.
     let quiet = |args: &[&str], flag| cli(&ws, true, &[args, &[flag]].concat()).code;
-    assert_eq!((quiet(ASK, "--no-push"), quiet(&chat, "--no-nudge"), quiet(&status, "--no-nudge")), (Some(0), Some(0), Some(0)));
+    assert_eq!((quiet(ASK, "--no-push"), quiet(&chat, "--no-nudge")), (Some(0), Some(0)));
     assert_eq!((receiver.paths().len(), push_log(&ws).len()), (4, 4));
-    assert_eq!((count(&conn, "SELECT COUNT(*) FROM operator_asks"), count(&conn, "SELECT COUNT(*) FROM messages WHERE to_peer='operator'")), (5, 4));
+    assert_eq!((count(&conn, "SELECT COUNT(*) FROM operator_asks"), count(&conn, "SELECT COUNT(*) FROM messages WHERE to_peer='operator'")), (4, 2));
 }
 
 #[test]
