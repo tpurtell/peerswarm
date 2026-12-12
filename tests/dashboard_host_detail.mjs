@@ -3,6 +3,7 @@
 // Covers: the tiles, the sheet's name and tabs, Now and Jobs from the snapshot (running, queue, locks, containers),
 // Storage (measure, running, ready, another host), and Clean up (one press, what is sent, the job and its kept result,
 // the optional preview, the removals log), plus the #host link.
+// #676: the "telemetry degraded" and "telemetry missing" badge on a tile and in the sheet, only when the server sends it.
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import vm from 'node:vm';
@@ -18,7 +19,7 @@ function cut(from, to) {
 const code = [
   cut('// ---------- HOST DETAIL (#214) ----------', '// ---------- /HOST DETAIL ----------'),
   cut('function applyRoute() {', '// An alert\'s link, #terminal/<peer>.'),
-  'this.app = { openHost, setHostTab, renderHost, hostLoad, hostTile, hostQueue, hostSize, hostPlanView, hostState, applyRoute, ACT: HOST_ACT, HOSTD, open: () => HOST_OPEN, tab: () => HOST_TAB, timer: () => HOST_TIMER };',
+  'this.app = { openHost, setHostTab, renderHost, hostLoad, hostTile, hostCadence, hostQueue, hostSize, hostPlanView, hostState, applyRoute, ACT: HOST_ACT, HOSTD, open: () => HOST_OPEN, tab: () => HOST_TAB, timer: () => HOST_TIMER };',
 ].join('\n');
 
 const GIB = 1073741824;
@@ -63,7 +64,7 @@ function makeApp({ caps, hash = '' } = {}) {
     tokenForRequests: () => '', crypto: { getRandomValues: (a) => { for (let i = 0; i < a.length; i++) a[i] = i * 7 + 3; return a; } },
     setTimeout: (fn, ms) => { timers.push({ fn, ms }); return timers.length; }, clearTimeout: () => {},
     esc, pct: (v) => (v == null ? '–' : Math.round(v) + '%'), meter: (v) => `<meter v="${Math.round(v)}"/>`, pill: (c, t) => `<pill ${c}>${esc(t)}</pill>`, tag: (t) => `<tag>${esc(t)}</tag>`,
-    chip: (type, id) => `<chip ${type} ${id}/>`, agoWords: (iso) => `${iso} ago`, fmtSecs: (s) => `${s}s`, ms: (iso) => Date.parse(iso),
+    chip: (type, id) => `<chip ${type} ${id}/>`, agoWords: (iso) => `${iso} ago`, clock: (iso) => `at ${iso}`, fmtSecs: (s) => `${s}s`, ms: (iso) => Date.parse(iso),
     jobRow: (j) => `<job ${j.id}/>`, leaseLine: (t, waiting) => `<ticket ${t.seq} ${t.names.join('+')} ${waiting ? 'waiting' : 'held'}/>`, holderHtml: (h) => `<holder ${h.owner}/>`,
     sparkline: () => '<spark/>', gpuSeriesBy: () => ({}), gpuKey: (g) => `${g.host}:${g.gpu_index}`, shortGpu: (n) => String(n || '').replace(/^NVIDIA\s+/, ''), isLocalGpu: (g) => g.host === 'raptor',
     setTab: (...a) => log.push(['tab', ...a]), focusBudget: () => {}, openPeer: () => {}, openChat: () => {}, openChatAt: () => {}, focusAsk: () => {}, openSettingsAt: () => {}, openStatusEvidence: () => {},
@@ -376,6 +377,63 @@ const PLAN = (over = {}) => ({ state: 'ready', job_id: 40, kinds: ['worktrees', 
   l.app.applyRoute(); await settle();
   assert.deepEqual(l.log.filter(x => x[0] === 'tab')[0].slice(0, 3), ['tab', 'hw', 'hosts']);
   assert.equal(l.app.open(), 'raptor'); assert.equal(l.app.tab(), 'clean');
+}
+
+// ---- #676. A host whose GPU samples slow down or stop: a badge on its tile and in its sheet, only when the server says so ----
+{
+  const LAST = Date.UTC(2026, 11, 12, 10, 3, 11), LAST_ISO = new Date(LAST).toISOString(), SINCE = '2026-12-12T05:10:00Z';
+  const badge = (h) => (/<span class="pill hbadge (\w+)" title="([^"]*)">([^<]*)<\/span>/.exec(h) || []).slice(1);
+  // A server that does not send the field (an older one, or one with no telemetry DB): nothing new anywhere.
+  const old = makeApp();
+  for (const t of old.SNAP.host_telemetry.map(old.app.hostTile)) assert.doesNotMatch(t, /hbadge|telemetry/);
+  old.app.ACT.host({ host: 'maxq' }); await settle();
+  assert.equal(old.html.hostHead, '<pill good>reporting</pill>');
+  assert.doesNotMatch(old.html.hostBody, /hnote|GPU samples/);
+  assert.deepEqual({ ...old.app.hostCadence(old.SNAP.host_telemetry[0]) }, { status: null, label: '', cls: 'warn', text: '', known: false, last: null });
+
+  const c = makeApp({ caps: ['host.detail', 'host.telemetry_status'] });
+  const [raptor, maxq, kiwi] = c.SNAP.host_telemetry;
+  Object.assign(raptor, { telemetry_status: 'ok', telemetry_cadence: { rate_per_hour: 181.9, baseline_per_hour: 180, window_mins: 30, last_sample_ts_ms: LAST } });
+  Object.assign(maxq, { telemetry_status: 'degraded', telemetry_cadence: { rate_per_hour: 48, baseline_per_hour: 144.4, window_mins: 30, last_sample_ts_ms: LAST, since: SINCE } });
+  Object.assign(kiwi, { telemetry_status: 'ok', telemetry_cadence: { rate_per_hour: 60, window_mins: 30, last_sample_ts_ms: LAST } });   // too new for a usual rate
+  // A missing host has no numbers: the server sends its name and when it was last heard from.
+  c.SNAP.host_telemetry.push({ host: 'emu', cpu_pct: null, ram_available_gib: null, ram_total_gib: null, disks: [], updated_ts_ms: LAST, telemetry_status: 'missing', telemetry_cadence: { rate_per_hour: 0, baseline_per_hour: 180, window_mins: 30, last_sample_ts_ms: LAST, since: SINCE } });
+  const tiles = c.SNAP.host_telemetry.map(c.app.hostTile);
+  // ok: the tile is as before.
+  assert.doesNotMatch(tiles[0], /hbadge|telemetry/); assert.match(tiles[0], /^<button class="htile" data-act="host" data-host="raptor" aria-label="Open raptor">/);
+  assert.doesNotMatch(tiles[2], /hbadge|telemetry/);
+  // degraded: an amber badge under the name, said in the tile's label too; the numbers stay.
+  assert.deepEqual(badge(tiles[1]), ['warn', `48 GPU samples an hour over the last 30 minutes, usually 144. Slow since at ${SINCE} (${SINCE} ago).`, 'telemetry degraded']);
+  assert.match(tiles[1], /^<button class="htile" data-act="host" data-host="maxq" aria-label="Open maxq\. telemetry degraded">/);
+  assert.match(tiles[1], /CPU 64%.*hbadge.*RAM.*215 GiB free · 1 job</s);
+  // missing: a red badge, when it was last heard from, and no meters or CPU made up from nothing.
+  assert.deepEqual(badge(tiles[3]), ['crit', `No GPU sample from this host since at ${LAST_ISO} (${LAST_ISO} ago).`, 'telemetry missing']);
+  assert.match(tiles[3], /aria-label="Open emu\. telemetry missing"/);
+  assert.match(tiles[3], new RegExp(`last sample ${LAST_ISO} ago`));
+  assert.doesNotMatch(tiles[3], /<meter|CPU|NaN|undefined|disk not reported/);
+  assert.match(tiles[3], />no jobs</);
+  for (const t of tiles) assert.ok(t.replace(/<[^>]+>/g, ' ').trim().split(/\s+/).length <= 16, `a tile stays short: ${t.replace(/<[^>]+>/g, ' ')}`);
+
+  // The sheet: the head says it instead of "reporting", and Now explains it with the measured and usual rates.
+  c.app.ACT.host({ host: 'maxq' }); await settle();
+  assert.equal(c.html.hostHead, '<pill warn>telemetry degraded</pill>');
+  assert.match(c.html.hostBody, new RegExp(`^<div class="card"><div class="card-b hpad"><div class="hnote warn" role="status"><b>Telemetry degraded\\.</b> 48 GPU samples an hour over the last 30 minutes, usually 144\\. Slow since at ${SINCE} \\(${SINCE} ago\\)\\.</div><div class="hkv wide"><span>CPU</span>`));
+  c.app.ACT.host({ host: 'emu' }); await settle();
+  assert.equal(c.html.hostHead, '<pill crit>telemetry missing</pill>');
+  assert.match(c.html.hostBody, /<div class="hnote crit" role="status"><b>Telemetry missing\.<\/b> No GPU sample from this host since at /);
+  assert.doesNotMatch(c.html.hostBody, /NaN|undefined|<span>CPU<\/span>|<span>RAM<\/span>/, 'no CPU or memory rows without numbers');
+  c.app.ACT.host({ host: 'raptor' }); await settle();
+  assert.equal(c.html.hostHead, '<pill good>reporting</pill>');
+  assert.doesNotMatch(c.html.hostBody, /hnote/);
+  assert.match(c.html.hostBody, /<div class="t3 num">182 GPU samples an hour over the last 30 minutes, usually 180\.<\/div>/, 'an ok host: one quiet line');
+  c.app.ACT.host({ host: 'kiwi' }); await settle();
+  assert.match(c.html.hostBody, /<div class="t3 num">60 GPU samples an hour over the last 30 minutes\.<\/div>/, 'no usual rate yet: only the measured one');
+
+  // Only the two states the page knows get a badge; anything else from a server is drawn as text nowhere.
+  const odd = { host: 'x', cpu_pct: 1, ram_available_gib: 1, ram_total_gib: 2, disks: [], telemetry_status: '<img src=x onerror=1>', telemetry_cadence: { rate_per_hour: '<b>', baseline_per_hour: 'x', window_mins: '<i>', last_sample_ts_ms: 0, since: null } };
+  assert.doesNotMatch(c.app.hostTile(odd), /hbadge|<img|<b>\W*</);
+  assert.equal(c.app.hostCadence(odd).text, '');
+  assert.match(page, /\.pill\.hbadge \{[^}]*max-width: 100%;[^}]*text-overflow: ellipsis;/, 'the badge cannot widen a tile');
 }
 
 console.log('dashboard_host_detail: ok');

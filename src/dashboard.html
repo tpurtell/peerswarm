@@ -519,6 +519,11 @@
   .hfr b { font-size: 14.5px; color: var(--tx); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
   .hfnote { padding: 8px 14px 12px; border-top: 1px solid var(--line); }
   .htile.cl { position: relative; }
+  /* #676: "telemetry degraded" or "telemetry missing" on a host's tile: a pill small enough for the narrowest tile */
+  .pill.hbadge { align-self: flex-start; max-width: 100%; height: 20px; padding: 0 7px; font-size: 11.5px; overflow: hidden; text-overflow: ellipsis; display: inline-block; line-height: 20px; }
+  .pill.hbadge::before { display: inline-block; margin-right: 5px; vertical-align: 1px; }
+  .hnote { padding: 9px 11px; border-radius: 10px; font-size: 14px; line-height: 1.35; background: var(--warn-bg); color: var(--warn); }
+  .hnote.crit { background: var(--crit-bg); color: var(--crit); }
   .hsweep { display: inline-flex; flex: none; color: var(--accent); }
   .hsweep svg.ic { width: 16px; height: 16px; stroke-width: 2; }
   .hsweep.q { opacity: 0.5; }
@@ -4261,15 +4266,28 @@ function hostQueue(h) { // what waits on this host: jobs that have not started, 
   for (const r of hostLocks(h)) for (const q of (r.queued || [])) if (!tickets.some(x => x.seq === q.seq && q.seq != null)) tickets.push({ ...q, names: q.resources || [r.name] });
   return { jobs, tickets };
 }
+// #676: how often a host's GPU samples arrive. The server says "ok", "degraded" or "missing" (telemetry_status) with the
+// measured and usual rates (telemetry_cadence). A server that sends neither gets no badge and no line.
+function hostCadence(t) {
+  const st = t && (t.telemetry_status === 'degraded' || t.telemetry_status === 'missing') ? t.telemetry_status : null, c = (t && t.telemetry_cadence) || null;
+  const n = (v) => v == null || !Number.isFinite(Number(v)) ? null : Math.round(Number(v));
+  const rate = c ? n(c.rate_per_hour) : null, usual = c ? n(c.baseline_per_hour) : null, last = c && c.last_sample_ts_ms ? new Date(Number(c.last_sample_ts_ms)).toISOString() : null;
+  const rates = rate == null ? '' : `${rate} GPU samples an hour over the last ${n(c.window_mins) || 30} minutes${usual == null ? '' : `, usually ${usual}`}`;
+  const text = st === 'missing' ? `No GPU sample from this host${last ? ` since ${clock(last)} (${agoWords(last)})` : ''}.`
+    : st === 'degraded' ? `${rates}.${c && c.since ? ` Slow since ${clock(c.since)} (${agoWords(c.since)}).` : ''}` : rates ? rates + '.' : '';
+  return { status: st, label: st ? 'telemetry ' + st : '', cls: st === 'missing' ? 'crit' : 'warn', text, known: !!(t && t.telemetry_status), last };
+}
+function hostBadge(t) { const c = hostCadence(t); return c.status ? `<span class="pill hbadge ${c.cls}" title="${esc(c.text)}">${esc(c.label)}</span>` : ''; }
 function hostTile(h) {
+  const tc = hostCadence(h), bare = h.cpu_pct == null && h.ram_total_gib == null && !(h.disks || []).length;   // a missing host's entry has no numbers
   const ramPct = h.ram_total_gib ? (h.ram_total_gib - h.ram_available_gib) / h.ram_total_gib * 100 : 0;
   const d = (h.disks || [])[0], diskPct = d && d.total_gib ? (1 - d.available_gib / d.total_gib) * 100 : null;
   const run = hostJobs(h.host).filter(j => j.status === 'running').length, sw = hostSweep(h.host);   // #585: an icon, and no text, while a cleanup is queued or running here
-  return `<button class="htile${sw ? ' cl' : ''}" data-act="host" data-host="${esc(h.host)}" aria-label="Open ${esc(h.host)}${sw ? '. ' + esc(sw.text) : ''}">
-    <div class="meta nowrap"><b>${esc(h.host)}</b>${sw ? `<span class="hsweep${sw.queued ? ' q' : ''}" role="img" aria-label="${esc(sw.text)}" title="${esc(sw.text)}"><svg class="ic" aria-hidden="true"><use href="#i-sweep"/></svg></span>` : ''}<span class="spacer"></span><span class="num">CPU ${pct(h.cpu_pct)}</span></div>
-    <div class="hkv"><span>RAM</span>${meter(ramPct, ramPct > 92 ? 'var(--crit-solid)' : 'var(--accent)', null, true)}</div>
-    ${diskPct != null ? `<div class="hkv"><span>Disk</span>${meter(diskPct, diskPct > 90 ? 'var(--crit-solid)' : 'var(--tx3)', null, true)}</div>` : ''}
-    <div class="t3 num">${d ? esc(hostSize(d.available_gib * 1073741824)) + ' free' : 'disk not reported'} · ${run ? `${run} job${run === 1 ? '' : 's'}` : 'no jobs'}</div>${sw ? `<span class="htip" aria-hidden="true">${esc(sw.text)}</span>` : ''}</button>`;
+  return `<button class="htile${sw ? ' cl' : ''}" data-act="host" data-host="${esc(h.host)}" aria-label="Open ${esc(h.host)}${tc.status ? '. ' + esc(tc.label) : ''}${sw ? '. ' + esc(sw.text) : ''}">
+    <div class="meta nowrap"><b>${esc(h.host)}</b>${sw ? `<span class="hsweep${sw.queued ? ' q' : ''}" role="img" aria-label="${esc(sw.text)}" title="${esc(sw.text)}"><svg class="ic" aria-hidden="true"><use href="#i-sweep"/></svg></span>` : ''}<span class="spacer"></span>${bare ? '' : `<span class="num">CPU ${pct(h.cpu_pct)}</span>`}</div>${hostBadge(h)}
+    ${bare ? `<div class="t3">${tc.last ? `last sample ${esc(agoWords(tc.last))}` : 'nothing reported'}</div>` : `<div class="hkv"><span>RAM</span>${meter(ramPct, ramPct > 92 ? 'var(--crit-solid)' : 'var(--accent)', null, true)}</div>
+    ${diskPct != null ? `<div class="hkv"><span>Disk</span>${meter(diskPct, diskPct > 90 ? 'var(--crit-solid)' : 'var(--tx3)', null, true)}</div>` : ''}`}
+    <div class="t3 num">${bare ? '' : (d ? esc(hostSize(d.available_gib * 1073741824)) + ' free' : 'disk not reported') + ' · '}${run ? `${run} job${run === 1 ? '' : 's'}` : 'no jobs'}</div>${sw ? `<span class="htip" aria-hidden="true">${esc(sw.text)}</span>` : ''}</button>`;
 }
 function hostTabs() { return HOST_TABS.filter(([k]) => cap('host.detail') || k === 'now' || k === 'jobs'); }
 function hostHash(h) { return '#host/' + encodeURIComponent(h) + (HOST_TAB === 'now' ? '' : '/' + HOST_TAB); }
@@ -4349,14 +4367,16 @@ function hostNow(h) {
   const t = hostTele(h), gp = (SNAP.budget?.cluster?.gpus || []).filter(g => g.host === h || (hostIsLocal(h) && isLocalGpu(g))), by = gp.length ? gpuSeriesBy() : {};
   if (!t && !gp.length) return '<div class="card"><div class="empty">No telemetry from this host in the last 3 minutes.</div></div>';
   const row = (label, p, color, text) => `<div class="hkv wide"><span>${label}</span>${meter(p, color, null, true)}<span class="num">${text}</span></div>`;
-  let out = '';
-  if (t) {
+  const tc = hostCadence(t);
+  let out = tc.status ? `<div class="hnote ${tc.cls}" role="status"><b>${esc(tc.label[0].toUpperCase() + tc.label.slice(1))}.</b> ${esc(tc.text)}</div>` : '';
+  if (t && !(t.cpu_pct == null && t.ram_total_gib == null && !(t.disks || []).length)) {
     const ramUsed = t.ram_total_gib - t.ram_available_gib, ramPct = t.ram_total_gib ? ramUsed / t.ram_total_gib * 100 : 0;
     out += row('CPU', t.cpu_pct || 0, 'var(--accent)', pct(t.cpu_pct));
     out += row('RAM', ramPct, ramPct > 92 ? 'var(--crit-solid)' : 'var(--accent)', `${ramUsed.toFixed(0)}/${Number(t.ram_total_gib || 0).toFixed(0)} GiB`);
     for (const d of (t.disks || [])) { const p = d.total_gib ? (1 - d.available_gib / d.total_gib) * 100 : 0;
       out += row('Disk', p, p > 90 ? 'var(--crit-solid)' : 'var(--tx3)', `${esc(hostSize(d.available_gib * 1073741824))} free`) + `<div class="t3 mono">${esc(d.path || '')} · ${esc(hostSize(d.total_gib * 1073741824))} in all</div>`; }
   }
+  if (tc.known && !tc.status && tc.text) out += `<div class="t3 num">${esc(tc.text)}</div>`;
   const gpus = gp.map(g => `<div class="hrow"><div class="meta nowrap"><b class="t1 clamp1" style="min-width:0">${esc(shortGpu(g.name) || 'GPU')}${gp.length > 1 ? ` <span class="mono">#${g.gpu_index}</span>` : ''}</b><span class="spacer"></span><span style="width:72px;flex:none">${sparkline((by[gpuKey(g)] || []).map(x => x.util_pct), 'var(--tx3)')}</span><b class="num" style="font-size:17px;color:var(--tx)">${Math.round(g.util_pct || 0)}%</b></div>
     <div class="t3 num">${Math.round((g.mem_used_mb || 0) / 1024)}/${Math.round((g.mem_total_mb || 0) / 1024)} GB · ${Math.round(g.temp_c || 0)}° · ${Math.round(g.power_w || 0)} W · last 4 hours</div></div>`).join('');
   return `<div class="card"><div class="card-b hpad">${out || '<div class="t3">No CPU, memory or disk numbers from this host.</div>'}</div>${gpus ? `<div class="list hlist">${gpus}</div>` : ''}</div>`;
@@ -4818,7 +4838,8 @@ function renderHost() {
   if (!hostTabs().some(([k]) => k === HOST_TAB)) HOST_TAB = 'now';
   const t = hostTele(h), q = hostQueue(h), nJobs = hostJobs(h).filter(j => j.status === 'running').length + q.jobs.length + q.tickets.length;
   $('hostTitle').textContent = h;
-  put('hostHead', t ? pill('good', 'reporting') : pill('warn', 'no telemetry'));
+  const tc = hostCadence(t);
+  put('hostHead', tc.status ? pill(tc.cls, tc.label) : t ? pill('good', 'reporting') : pill('warn', 'no telemetry'));
   put('hostSegbar', hostTabs().map(([k, label]) => `<button class="segbtn" role="tab" aria-selected="${HOST_TAB === k}" data-act="host-tab" data-tab="${k}">${label}${k === 'jobs' && nJobs ? `<span class="ct">${nJobs}</span>` : ''}</button>`).join(''));
   put('hostBody', HOST_TAB === 'storage' ? hostStorage(h) : HOST_TAB === 'clean' ? hostClean(h) : HOST_TAB === 'jobs' ? hostJobsTab(h) : hostNow(h));
 }

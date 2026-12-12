@@ -6537,9 +6537,14 @@ pub struct ExternalHostTelemetry {
     pub ram_total_gib: Option<f64>,
     pub disks: Vec<ExternalHostDisk>,
     pub updated_ts_ms: i64,
+    /// #676: `ok`, `degraded` or `missing`, from how often the host's GPU samples arrive. Absent when not checked.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub telemetry_status: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub telemetry_cadence: Option<crate::telemetry_cadence::CadenceView>,
 }
 
-fn expand_tilde(raw: &str) -> PathBuf {
+pub(crate) fn expand_tilde(raw: &str) -> PathBuf {
     if let Some(rest) = raw.strip_prefix("~/") {
         if let Ok(home) = std::env::var("HOME") {
             return PathBuf::from(home).join(rest);
@@ -6548,7 +6553,7 @@ fn expand_tilde(raw: &str) -> PathBuf {
     PathBuf::from(raw)
 }
 
-fn alias_host(ws: &Workspace, raw_host: &str) -> String {
+pub(crate) fn alias_host(ws: &Workspace, raw_host: &str) -> String {
     ws.config
         .telemetry
         .host_aliases
@@ -6704,6 +6709,8 @@ pub fn read_external_host_telemetry(ws: &Workspace) -> Vec<ExternalHostTelemetry
                         ram_total_gib: r.3,
                         disks: Vec::new(),
                         updated_ts_ms: r.4,
+                        telemetry_status: None,
+                        telemetry_cadence: None,
                     },
                 );
             }
@@ -6735,6 +6742,8 @@ pub fn read_external_host_telemetry(ws: &Workspace) -> Vec<ExternalHostTelemetry
                     ram_total_gib: None,
                     disks: Vec::new(),
                     updated_ts_ms: r.4,
+                    telemetry_status: None,
+                    telemetry_cadence: None,
                 });
                 entry.disks.push(ExternalHostDisk {
                     path: r.1,

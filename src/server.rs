@@ -570,6 +570,7 @@ fn collect_pass(
     if sample_gpus {
         let _ = usage::sample_gpus(ws, conn);
         let _ = usage::evaluate_gpu_idle_alert(ws, conn);
+        let _ = crate::telemetry_cadence::evaluate(ws, conn);
         let _ = schedule::evaluate_pacing_poke(ws, conn);
         let _ = crate::audit::evaluate_board_audit_poke(ws, conn);
         let _ = crate::watch::evaluate_watches(ws, conn);
@@ -1720,6 +1721,12 @@ pub(crate) fn handle_connection(
                 ),
             );
         }
+    }
+
+    if path == "/api/hosts" {
+        // #676: the snapshot's `host_telemetry`, each host with `telemetry_status` and `telemetry_cadence`.
+        let body = serde_json::json!({ "hosts": crate::telemetry_cadence::host_telemetry(&ws, &conn), "generated_at": now_iso() });
+        return write_response_with_opt_cookie(&mut stream, 200, "OK", "application/json", body.to_string().as_bytes(), accept_gzip, renew_cookie.as_deref());
     }
 
     if path == "/api/hosts/cleanup" {
@@ -3369,7 +3376,7 @@ fn build_snapshot_variant(ws: &Workspace, variant: snapshot_hub::Variant) -> Res
     } else {
         Arc::new(Vec::new())
     };
-    let host_telemetry = usage::read_external_host_telemetry(ws);
+    let host_telemetry = crate::telemetry_cadence::host_telemetry(ws, &conn);
     // #585: cleanup state and in-use per configured host, from the same lease report as `resources`.
     let host_cleanup = crate::host_gc::snapshot_section(
         ws,
@@ -3449,6 +3456,7 @@ fn build_snapshot_variant(ws: &Workspace, variant: snapshot_hub::Variant) -> Res
         "peer.health_dismiss",
         "job.retry_chain",
         "host.detail",
+        "host.telemetry_status",
         "host.cleanup.remote",
         "host.cleanup.fleet",
         "host.cleanup.allow_busy",

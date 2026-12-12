@@ -44,6 +44,7 @@ pub mod situations;
 pub mod snapshot_hub;
 pub mod state;
 pub mod summarizer;
+pub mod telemetry_cadence;
 pub(crate) mod terminal;
 pub mod tmux;
 pub mod usage;

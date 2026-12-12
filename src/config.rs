@@ -1245,6 +1245,10 @@ pub struct TelemetryConfig {
     /// Minimum minutes between consecutive GPU-idle alert mails to master (default 60).
     #[serde(default = "default_idle_alert_cooldown_mins")]
     pub idle_alert_cooldown_mins: u64,
+    /// Watch how often each host's GPU samples arrive in `external_gpu_db`, and alert the operator and the duty
+    /// steward when a host slows to under half its usual rate or stops (default true; needs `external_gpu_db`).
+    #[serde(default = "default_true")]
+    pub cadence_alert: bool,
 }
 
 impl Default for TelemetryConfig {
@@ -1257,6 +1261,7 @@ impl Default for TelemetryConfig {
             idle_alert_mins: 0,
             idle_util_threshold_pct: default_idle_util_threshold_pct(),
             idle_alert_cooldown_mins: default_idle_alert_cooldown_mins(),
+            cadence_alert: true,
         }
     }
 }
