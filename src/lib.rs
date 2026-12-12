@@ -47,6 +47,7 @@ pub mod summarizer;
 pub(crate) mod terminal;
 pub mod tmux;
 pub mod usage;
+pub mod watch;
 pub mod worker_compat;
 
 use anyhow::{bail, Result};
@@ -260,6 +261,10 @@ fn run_worker(ws: &Workspace, json_mode: bool, command: Commands) -> Result<i32>
             ws.ensure_coordinator("audit")?;
             unreachable!()
         }
+        Commands::Watch { .. } => {
+            ws.ensure_coordinator("watch")?;
+            unreachable!()
+        }
         Commands::Job { .. } => {
             ws.ensure_coordinator("job")?;
             unreachable!()
@@ -408,10 +413,14 @@ pub fn run(cli: Cli) -> Result<i32> {
                 pending_merges: Vec<models::MergeEntry>,
                 running_jobs: Vec<models::JobRecord>,
                 recent_subagents: Vec<models::SubagentRecord>,
+                active_watches: Vec<watch::WakeWatchRecord>,
                 peers: Vec<tmux::PeerHealth>,
                 resources: resource::ResourceStatusReport,
                 budget: usage::BudgetReport,
             }
+
+            let active_watches = watch::list_watches(&conn, Some(&peer_id), Some("armed"), 20)
+                .unwrap_or_default();
 
             let snap = ActivateSnapshot {
                 project: &ws.config.project.name,
@@ -430,6 +439,7 @@ pub fn run(cli: Cli) -> Result<i32> {
                 pending_merges: merges.clone(),
                 running_jobs: running_jobs.clone(),
                 recent_subagents: recent_subagents.clone(),
+                active_watches: active_watches.clone(),
                 peers: peers.clone(),
                 resources: resources.clone(),
                 budget: budget.clone(),
@@ -590,6 +600,13 @@ pub fn run(cli: Cli) -> Result<i32> {
                     for s in active_subs {
                         println!("  [{}] {} ({}) tokens={}", s.role, s.name, s.model, usage::fmt_tokens(s.total_tokens));
                     }
+                }
+                if !active_watches.is_empty() {
+                    println!(
+                        "\n{}",
+                        watch::render_active_watches_section(&conn, &peer_id, chrono::Utc::now())
+                            .trim_end()
+                    );
                 }
                 println!("\n-- Subscription Budgets & Cluster Advice --");
                 print_budget_brief(&budget);
@@ -3378,6 +3395,142 @@ pub fn run(cli: Cli) -> Result<i32> {
                 }
             }
             Ok(0)
+        }
+
+        Commands::Watch { cmd } => {
+            let conn = db::open_workspace_db(&ws)?;
+            match cmd {
+                WatchCmd::Add {
+                    peer,
+                    on,
+                    item,
+                    reason,
+                    ttl,
+                } => {
+                    let peer_id = resolve_peer_arg(peer)?;
+                    let res = watch::add_watch(
+                        &ws,
+                        &conn,
+                        watch::AddWatchInput {
+                            peer_id: &peer_id,
+                            on_predicate: &on,
+                            intended_item_id: item,
+                            reason: &reason,
+                            ttl: ttl.as_deref(),
+                        },
+                    )?;
+                    if json_mode {
+                        println!("{}", serde_json::to_string_pretty(&res)?);
+                    } else {
+                        let action = if res.deduplicated { "Updated" } else { "Armed" };
+                        let item_s = res
+                            .watch
+                            .intended_item_id
+                            .map(|i| format!(" item=#{i}"))
+                            .unwrap_or_default();
+                        println!(
+                            "{action} wake watch #{} [{}]: `{}`{item_s} (expires {}) — {}",
+                            res.watch.id,
+                            res.watch.peer_id,
+                            res.watch.predicate,
+                            res.watch.expires_at,
+                            res.watch.reason
+                        );
+                        if let Some(note) = &res.already_satisfied_note {
+                            println!("  Note: {note}");
+                        }
+                    }
+                    Ok(0)
+                }
+                WatchCmd::List {
+                    peer,
+                    all,
+                    status,
+                    limit,
+                } => {
+                    let peer_filter = if all {
+                        None
+                    } else if let Some(p) = peer {
+                        Some(p)
+                    } else {
+                        std::env::var("PEERSWARM_PEER")
+                            .ok()
+                            .filter(|s| !s.trim().is_empty())
+                    };
+                    let rows = watch::list_watches(
+                        &conn,
+                        peer_filter.as_deref(),
+                        Some(&status),
+                        limit,
+                    )?;
+                    if json_mode {
+                        println!("{}", serde_json::to_string_pretty(&rows)?);
+                    } else {
+                        print!("{}", watch::format_watch_list_text(&rows, chrono::Utc::now()));
+                    }
+                    Ok(0)
+                }
+                WatchCmd::Cancel { id, peer } => {
+                    let rec = watch::cancel_watch(&conn, id, peer.as_deref())?;
+                    if json_mode {
+                        println!("{}", serde_json::to_string_pretty(&rec)?);
+                    } else {
+                        println!(
+                            "Cancelled wake watch #{} [{}] ({})",
+                            rec.id, rec.peer_id, rec.predicate
+                        );
+                    }
+                    Ok(0)
+                }
+                WatchCmd::Clear { peer, item } => {
+                    let peer_id = resolve_peer_arg(peer)?;
+                    let cleared = watch::clear_watches(&conn, &peer_id, item)?;
+                    if json_mode {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&serde_json::json!({
+                                "peer_id": peer_id,
+                                "item_id": item,
+                                "cleared": cleared,
+                            }))?
+                        );
+                    } else {
+                        println!("Cleared {cleared} armed wake watch(es) for {peer_id}.");
+                    }
+                    Ok(0)
+                }
+                WatchCmd::Stats { hours } => {
+                    let rep = watch::watch_stats_at(&conn, chrono::Utc::now(), hours)?;
+                    if json_mode {
+                        println!("{}", serde_json::to_string_pretty(&rep)?);
+                    } else {
+                        print!("{}", watch::format_watch_stats_text(&rep));
+                    }
+                    Ok(0)
+                }
+                WatchCmd::Eval => {
+                    let rep = watch::evaluate_watches(&ws, &conn)?;
+                    if json_mode {
+                        println!("{}", serde_json::to_string_pretty(&rep)?);
+                    } else {
+                        println!(
+                            "Watch eval: fired={} batch(es) | expired={} | auto_resolved={} | acted={} | held_by_collision={}",
+                            rep.fired_batches.len(),
+                            rep.expired,
+                            rep.auto_resolved,
+                            rep.acted_credited,
+                            rep.held_by_collision
+                        );
+                        for b in &rep.fired_batches {
+                            println!(
+                                "  -> {} (mail #{}, watches {:?}): {}",
+                                b.peer_id, b.mail_id, b.watch_ids, b.subject
+                            );
+                        }
+                    }
+                    Ok(0)
+                }
+            }
         }
 
         Commands::Schedule {

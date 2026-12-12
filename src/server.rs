@@ -572,6 +572,7 @@ fn collect_pass(
         let _ = usage::evaluate_gpu_idle_alert(ws, conn);
         let _ = schedule::evaluate_pacing_poke(ws, conn);
         let _ = crate::audit::evaluate_board_audit_poke(ws, conn);
+        let _ = crate::watch::evaluate_watches(ws, conn);
     }
 
     // 6. Idle-gated `/usage` probe

@@ -299,7 +299,7 @@ pub fn sleep_poll_loop_sqlite_busy(
 // Forward-only schema rule: every schema or column change (including any ensure_column) MUST bump SCHEMA_VERSION.
 // Keep migrations strictly additive while pre-guard v23 binaries may still open the DB: pre-guard v23 runs
 // CREATE/ALTER in autocommit before writing schema_meta.version, so destructive drops require retiring pre-guard binaries first.
-pub const SCHEMA_VERSION: &str = "26";
+pub const SCHEMA_VERSION: &str = "27";
 
 const SCHEMA_SQL: &str = r#"
 CREATE TABLE IF NOT EXISTS schema_meta (
@@ -1158,6 +1158,7 @@ fn declared_table_names() -> Vec<&'static str> {
         SCHEMA_SQL,
         crate::github_intake::SCHEMA,
         crate::colab::SCHEMA,
+        crate::watch::SCHEMA,
         TRAILING_SCHEMA_SQL,
         TOKEN_ROLLUP_SQL,
     ] {
@@ -1270,6 +1271,7 @@ fn run_schema_migrations(conn: &Connection) -> Result<()> {
     conn.execute_batch(crate::github_intake::SCHEMA)?;
     crate::github_intake::verify_receipt_schema(conn)?;
     conn.execute_batch(crate::colab::SCHEMA)?;
+    conn.execute_batch(crate::watch::SCHEMA)?;
     for &(table, column, col_def) in ENSURED_COLUMNS {
         ensure_column(conn, table, column, col_def)?;
     }

@@ -285,6 +285,12 @@ pub enum Commands {
         poke: bool,
     },
 
+    /// Register, inspect, or clear reactive wake triggers when deferring work behind a blocker
+    Watch {
+        #[command(subcommand)]
+        cmd: WatchCmd,
+    },
+
     /// Restart-proof durable detached background jobs (systemd-run --user locally or over SSH)
     Job {
         #[command(subcommand)]
@@ -1635,4 +1641,66 @@ pub enum ColabCmd {
         #[arg(last = true, required = true)]
         command: Vec<String>,
     },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum WatchCmd {
+    /// Register a one-shot reactive wake trigger when deferring work behind a specific blocker
+    Add {
+        /// Coordinator peer ID (defaults to $PEERSWARM_PEER)
+        #[arg(long)]
+        peer: Option<String>,
+        /// Deterministic predicate: resource_queue_le:<res>:<N> | item_change:<id>[:<status>] | merge_queue_le:<N> | job_done:<id> | new_ready_item[:<label>] | milestone_change
+        #[arg(long)]
+        on: String,
+        /// Optional intended work item ID to claim/launch once this trigger fires
+        #[arg(long)]
+        item: Option<i64>,
+        /// Short explanation of why work was deferred (required for stall analytics)
+        #[arg(long)]
+        reason: String,
+        /// Expiry TTL (e.g. 30m, 2h, 4h, 12h; default 4h, clamped 15m..12h)
+        #[arg(long)]
+        ttl: Option<String>,
+    },
+    /// List wake watches (defaults to armed watches for $PEERSWARM_PEER, or --all across peers)
+    List {
+        /// Filter to a specific peer ID (defaults to $PEERSWARM_PEER unless --all is passed)
+        #[arg(long)]
+        peer: Option<String>,
+        /// List watches across all peers
+        #[arg(long)]
+        all: bool,
+        /// Filter by status: armed | fired | expired | cancelled | resolved | all
+        #[arg(long, default_value = "armed")]
+        status: String,
+        /// Maximum rows to display
+        #[arg(long, default_value_t = 50)]
+        limit: usize,
+    },
+    /// Cancel a single armed wake watch by ID
+    Cancel {
+        /// Watch ID to cancel
+        id: i64,
+        /// Optional peer ownership guard
+        #[arg(long)]
+        peer: Option<String>,
+    },
+    /// Clear all armed wake watches for a peer (optionally scoped to one --item)
+    Clear {
+        /// Coordinator peer ID (defaults to $PEERSWARM_PEER)
+        #[arg(long)]
+        peer: Option<String>,
+        /// Only clear armed watches targeting this intended item ID
+        #[arg(long)]
+        item: Option<i64>,
+    },
+    /// Show post-hoc wake watch analytics (trigger conversion rate & top stall blockers)
+    Stats {
+        /// Lookback window in hours
+        #[arg(long, default_value_t = 24)]
+        hours: u64,
+    },
+    /// Evaluate armed wake watches right now (same zero-token pass run by `peerswarm serve`)
+    Eval,
 }

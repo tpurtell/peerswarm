@@ -1777,6 +1777,13 @@ exit "$STATUS"
                 );
             }
         }
+        crate::watch::auto_resolve_watches_for_item_action(
+            conn,
+            args.peer_id.as_deref(),
+            item_id,
+            "job start",
+            false,
+        );
     }
 
     if let Some(seconds) = lease_wait_secs {

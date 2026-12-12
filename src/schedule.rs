@@ -3099,10 +3099,17 @@ fn render_scheduling_poke_text(
                 ));
             }
             body.push_str("\n### Action\n");
-            body.push_str("- **GPU-idle action required (do NOT silently ack)**: launch/queue at least one `[GPU]` job from your stalled lanes or ready items below (or grab **1–3 parallel tasks** including a GPU lane), or reply to `operator` / master stating the exact blocker on each `[GPU]` item.\n");
+            body.push_str("- **GPU-idle action required (do NOT silently ack)**: launch/queue at least one `[GPU]` job from your stalled lanes or ready items below (or grab **1–3 parallel tasks** including a GPU lane), or register explicit wake trigger(s) with `peerswarm watch add --on <resource_queue_le:gpu0:1|item_change:ID[:done]|job_done:ID|merge_queue_le:3|new_ready_item[:label]> [--item ID] --reason \"...\"` explaining the exact blocker.\n");
             let (shortlist, shown) =
                 render_compact_work_shortlist(ws, plan, target, &history, false);
             body.push_str(&shortlist);
+            if let Some(tp) = target {
+                let w_sec = crate::watch::render_active_watches_section(conn, tp, Utc::now());
+                if !w_sec.is_empty() {
+                    body.push('\n');
+                    body.push_str(&w_sec);
+                }
+            }
             suggested_items = shown;
         }
         SchedulingPokeKind::PacingSurplus | SchedulingPokeKind::Burst => {
@@ -3172,10 +3179,18 @@ fn render_scheduling_poke_text(
                     "4. **Ask `{master}` for subtasks**: if open/blocked items are still thin, message `{master}` asking for 2–3 concrete subtasks broken out of existing milestone items.\n"
                 ));
             }
+            body.push_str("- **If genuinely blocked instead of starting now**, register 1–3 explicit wake triggers (`peerswarm watch add --on <resource_queue_le:gpu0:1|item_change:ID[:done]|merge_queue_le:3|job_done:ID|new_ready_item[:label]> [--item ID] --reason \"...\"`) so PeerSwarm wakes you the moment the blocker clears (and clear obsolete ones with `peerswarm watch cancel <id>` / `clear`).\n");
 
             let (shortlist, shown) =
                 render_compact_work_shortlist(ws, plan, target, &history, true);
             body.push_str(&shortlist);
+            if let Some(tp) = target {
+                let w_sec = crate::watch::render_active_watches_section(conn, tp, Utc::now());
+                if !w_sec.is_empty() {
+                    body.push('\n');
+                    body.push_str(&w_sec);
+                }
+            }
             suggested_items = shown;
         }
     }

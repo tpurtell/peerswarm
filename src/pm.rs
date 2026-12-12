@@ -385,6 +385,32 @@ pub fn update_item(conn: &Connection, id: i64, upd: UpdateItemInput<'_>) -> Resu
             "owner_peer": upd.owner_peer,
         })),
     )?;
+    if let Some(st) = upd.status {
+        if matches!(st, "done" | "cancelled") {
+            crate::watch::auto_resolve_watches_for_item_action(conn, None, id, st, true);
+        } else if st == "in_progress" {
+            let actor = owner_peer
+                .as_deref()
+                .or((!upd.actor.is_empty()).then_some(upd.actor));
+            crate::watch::auto_resolve_watches_for_item_action(
+                conn,
+                actor,
+                id,
+                "item in_progress",
+                false,
+            );
+        }
+    } else if upd.owner_peer.is_some() {
+        if let Some(ref new_owner) = owner_peer {
+            crate::watch::auto_resolve_watches_for_item_action(
+                conn,
+                Some(new_owner.as_str()),
+                id,
+                "item claimed",
+                false,
+            );
+        }
+    }
     get_item(conn, id)
 }
 
