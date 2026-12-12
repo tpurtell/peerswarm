@@ -37037,7 +37037,9 @@ fn test_host_detail_endpoints_need_sign_in_and_serve_every_configured_host() {
     assert_eq!((status, v["state"].as_str(), v["in_use"].as_bool()), (200, Some("never"), Some(false)));
     assert_eq!(v["kinds"], serde_json::json!([]), "no fleet engine configured: the host lists no kind");
     assert_eq!(http("GET", "/api/host/farbox/gc/apply", tok, "").1["state"], "never");
-    assert_eq!(http("GET", "/api/host/farbox/gc/audit", tok, ""), (200, serde_json::json!({ "host": "farbox", "rows": [] })));
+    let (status, v) = http("GET", "/api/host/farbox/gc/audit", tok, "");
+    assert_eq!((status, &v["host"], &v["rows"]), (200, &serde_json::json!("farbox"), &serde_json::json!([])));
+    assert_eq!((v["cleanup"]["state"].as_str(), v["cleanup"]["cleanup_in_progress"].as_bool(), v["cleanup"]["in_use"].as_bool()), (Some("idle"), Some(false), Some(false)), "#585: every host page carries the host's cleanup state: {v}");
     for what in ["gc/plan", "gc/run"] {
         let (status, v) = http("POST", &format!("/api/host/farbox/{what}"), tok, apply);
         assert_eq!((status, v["code"].as_str()), (503, Some("fleet_unavailable")), "POST farbox {what}: no engine is configured, so another host has nothing to run");
