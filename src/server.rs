@@ -1007,7 +1007,49 @@ fn collector_loop(
     }
 }
 
+/// How long, and how many bytes, [`lingering_close`] reads after a response before it closes anyway.
+const LINGER_LIMIT: Duration = Duration::from_secs(2);
+const LINGER_MAX_BYTES: usize = 1024 * 1024;
+
 pub(crate) fn handle_connection(
+    stream: TcpStream,
+    ws: Arc<Workspace>,
+    stop: Arc<AtomicBool>,
+    version: Arc<AtomicU64>,
+) -> Result<()> {
+    let closer = stream.try_clone()?;
+    let result = handle_request(stream, ws, stop, version);
+    lingering_close(closer);
+    result
+}
+
+/// Close a connection without a reset. A response sent before the whole request was read (a 403 from the origin check,
+/// a 405, a 413, a rejected upload) leaves request bytes unread, and closing a socket with unread bytes makes the
+/// kernel send a reset instead of a FIN. The client may then lose the response or read it and get "connection reset"
+/// after it (#704: the intake test's 403 failed this way under load). So: send the FIN first, then read and drop
+/// what the client still sends until it closes its side, for at most [`LINGER_LIMIT`] and [`LINGER_MAX_BYTES`].
+fn lingering_close(stream: TcpStream) {
+    use std::net::Shutdown;
+    if stream.shutdown(Shutdown::Write).is_err() {
+        return;
+    }
+    let deadline = Instant::now() + LINGER_LIMIT;
+    let mut buf = [0u8; 8192];
+    let mut drained = 0usize;
+    let mut reader = &stream;
+    while drained < LINGER_MAX_BYTES {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() || reader.set_read_timeout(Some(left)).is_err() {
+            return;
+        }
+        match reader.read(&mut buf) {
+            Ok(0) | Err(_) => return,
+            Ok(n) => drained += n,
+        }
+    }
+}
+
+fn handle_request(
     mut stream: TcpStream,
     ws: Arc<Workspace>,
     stop: Arc<AtomicBool>,

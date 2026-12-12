@@ -2247,7 +2247,11 @@ fn tag_managed_pane(
     {
         bail!("refusing to tag pane {pane_id}: prior ownership or container changed");
     }
-    let identity = PaneIdentity::from_resolved(&pane, &format!("{}:{}", pane.session_name, pane.window_name));
+    // An unnamed window (the `sessions` layout) keeps tmux's automatic-rename, so its name is not pinned (#704).
+    let identity_target = |p: &TmuxPane| {
+        if is_sessions_layout { p.session_name.clone() } else { format!("{}:{}", p.session_name, p.window_name) }
+    };
+    let identity = PaneIdentity::from_resolved(&pane, &identity_target(&pane));
     let mut conds = identity.format_conditions().context("could not verify ownership tag target")?;
     conds.push(format!("#{{==:#{{session_id}},{session_id}}}"));
     conds.push(format!("#{{==:#{{window_id}},{window_id}}}"));
@@ -2269,7 +2273,7 @@ fn tag_managed_pane(
         if wrote_pane_tag {
             let mut after = pane.clone();
             after.owner_tag = target_tag.to_owned();
-            let rollback_identity = PaneIdentity::from_resolved(&after, &format!("{}:{}", after.session_name, after.window_name));
+            let rollback_identity = PaneIdentity::from_resolved(&after, &identity_target(&after));
             if let Some(mut rollback_conds) = rollback_identity.format_conditions() {
                 rollback_conds.push(format!("#{{==:#{{session_id}},{session_id}}}"));
                 rollback_conds.push(format!("#{{==:#{{window_id}},{window_id}}}"));
@@ -2556,7 +2560,8 @@ fn respawn_exact_pane_guarded(
 /// that exact `@window_id` only). Fails closed if `target` is missing or ambiguous.
 pub fn resize_exact_window(target: &str, width: u16, height: u16) -> Result<()> {
     let pane = require_exact_pane(target)?;
-    let identity = PaneIdentity::from_resolved(&pane, &format!("{}:{}", pane.session_name, pane.window_name));
+    // Like every other guarded command: the window name is pinned only when `target` names the window (#704).
+    let identity = PaneIdentity::from_resolved(&pane, target);
     let mut conds = identity.format_conditions().context("could not verify resize identity")?;
     conds.push(format!("#{{==:#{{session_id}},{}}}", pane.session_id));
     conds.push(format!("#{{==:#{{window_id}},{}}}", pane.window_id));
@@ -3267,7 +3272,11 @@ fn wait_for_verified_pane_exit(verified: &VerifiedPaneProcess, limit: Duration) 
     }
 }
 
-fn capture_verified_pane_process(pane: &TmuxPane) -> Option<VerifiedPaneProcess> {
+/// `target` is the tmux target `pane` was resolved from. Its window name is pinned only when `target` names a window:
+/// a window PeerSwarm made without a name (the `sessions` layout) keeps tmux's automatic-rename, which renames it after
+/// its running command about 0.5 s after launch and whenever that command changes, so pinning that name refused stops
+/// and restarts at random (#704). The pane id, session id, window id, ownership tags, PID and start ticks still pin it.
+fn capture_verified_pane_process(pane: &TmuxPane, target: &str) -> Option<VerifiedPaneProcess> {
     if pane.dead || pane.pid <= 0 {
         return None;
     }
@@ -3276,7 +3285,7 @@ fn capture_verified_pane_process(pane: &TmuxPane) -> Option<VerifiedPaneProcess>
         pane_id: pane.pane_id.clone(),
         pid: pane.pid,
         start_ticks,
-        identity: PaneIdentity::from_resolved(pane, &format!("{}:{}", pane.session_name, pane.window_name)),
+        identity: PaneIdentity::from_resolved(pane, target),
         session_id: pane.session_id.clone(),
         window_id: pane.window_id.clone(),
     };
@@ -3513,7 +3522,7 @@ pub fn restart_peers(
                     pane.managed_tag = scoped_tag.clone();
                 }
                 if !pane.dead {
-                    let verified = capture_verified_pane_process(&pane)
+                    let verified = capture_verified_pane_process(&pane, &target)
                         .with_context(|| format!("refusing to restart {peer_id}: live pane could not be revalidated"))?;
                     if !terminate_verified_pane_process(peer_cfg, &verified, force_kill, true) {
                         bail!("refusing to restart {peer_id}: original process/ownership changed");
@@ -4260,7 +4269,7 @@ fn relaunch_peer_account_locked(
             if !ws.config.tmux.remain_on_exit {
                 temp_remain_on_exit = true;
             }
-            if let Some(verified) = capture_verified_pane_process(&pane) {
+            if let Some(verified) = capture_verified_pane_process(&pane, &target) {
                 let _ = terminate_verified_pane_process(peer, &verified, true, true);
             }
             RespawnExpectation::DeadOrPid(pane.pid)
@@ -4601,7 +4610,7 @@ pub fn stop_peers(
                 bail!("refusing to stop {id}: {msg}");
             }
         };
-        let verified_proc = exact_pane.as_ref().and_then(capture_verified_pane_process);
+        let verified_proc = exact_pane.as_ref().and_then(|pane| capture_verified_pane_process(pane, &target));
         if exact_pane.as_ref().is_some_and(|pane| !pane.dead) && verified_proc.is_none() {
             bail!("refusing to stop {id}: live pane process could not be revalidated");
         }
@@ -8805,7 +8814,7 @@ mod tests {
         let ExactPaneLookup::Found(i6_pane) = resolve_exact_pane(&i6_created.pane_id).unwrap() else {
             panic!("expected i6 pane");
         };
-        let verified = capture_verified_pane_process(&i6_pane).expect("must capture verified pid + start_ticks");
+        let verified = capture_verified_pane_process(&i6_pane, "i6-proc").expect("must capture verified pid + start_ticks");
         let dummy_cfg: PeerConfig = toml::from_str(
             "cli = \"codex\"\nvendor = \"openai\"\nexecutable = \"sleep\"\nmodel = \"test\"\nstop_signal = \"SIGKILL\"\n",
         )
@@ -8838,12 +8847,44 @@ mod tests {
         let ExactPaneLookup::Found(i6_pane2) = resolve_exact_pane(&i6_created.pane_id).unwrap() else {
             panic!("expected fresh i6 pane");
         };
-        let fresh_verified = capture_verified_pane_process(&i6_pane2).expect("must capture fresh start_ticks");
+        let fresh_verified = capture_verified_pane_process(&i6_pane2, "i6-proc").expect("must capture fresh start_ticks");
         assert!(terminate_verified_pane_process(&dummy_cfg, &fresh_verified, true, true));
         assert!(
             matches!(pane_info(&fresh_verified.pane_id), Some((true, _)) | None),
             "verified matching process must be terminated"
         );
+    }
+
+    /// #704: tmux renames an unnamed window after its running command (about 0.5 s after launch, and whenever that
+    /// command changes). A stop that landed on that rename was refused with "live pane process could not be
+    /// revalidated". The rename is done by hand here, so the result does not depend on when tmux gets to it.
+    #[test]
+    fn verified_pane_process_survives_tmux_renaming_an_unnamed_window_item704() {
+        assert!(tmux_available(), "tmux is required for private-socket tests");
+        let mut guard = ScopedTestTmuxSocket::new().unwrap();
+        guard.preflight_start_scratch_server("r704-sentinel").unwrap();
+        guard.track_session("r704");
+        let created = create_exact_session("r704", None, "/tmp", "exec sleep 60", "ws1|r704", false, None, "r704").unwrap();
+        let ExactPaneLookup::Found(pane) = resolve_exact_pane(&created.pane_id).unwrap() else {
+            panic!("expected the r704 pane");
+        };
+        assert_eq!(pane.owner_tag, "ws1|r704");
+
+        // The `sessions` layout target names no window, so the window's name is not part of the identity.
+        let verified = capture_verified_pane_process(&pane, "r704").expect("must capture the live pane");
+        assert!(tmux_cmd(&["rename-window", "-t", &created.window_id, "renamed-by-tmux"]).unwrap().status.success());
+        assert!(verified.still_owned(), "a renamed unnamed window must still be the same pane");
+
+        // A target that names the window still pins the name: renaming it fails closed.
+        let ExactPaneLookup::Found(pane) = resolve_exact_pane(&created.pane_id).unwrap() else {
+            panic!("expected the r704 pane");
+        };
+        let pinned = capture_verified_pane_process(&pane, "r704:renamed-by-tmux").expect("must capture the live pane");
+        assert!(tmux_cmd(&["rename-window", "-t", &created.window_id, "other"]).unwrap().status.success());
+        assert!(!pinned.still_owned(), "a target that names its window must refuse a renamed window");
+        // The rest of the identity is still checked for an unnamed window: another window id fails closed.
+        let moved = VerifiedPaneProcess { window_id: "@999999".into(), ..verified.clone() };
+        assert!(!moved.still_owned(), "a different window id must fail closed");
     }
 
     #[test]

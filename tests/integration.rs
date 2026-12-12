@@ -17500,6 +17500,51 @@ fn test_failover_refuses_claudes_shells_at_24_and_50_rows() {
     assert_ne!(tmux::pane_info(&peer.target).unwrap(), before);
 }
 
+// #704: a response sent before the request body is read (403 from the origin check, 405 for an unknown POST) must
+// reach the client and end in a clean close. Closing with unread request bytes made the kernel send a reset, which
+// failed the intake test below at random with "connection reset by peer". A body bigger than the server's read buffer
+// is always left unread, so without the lingering close this fails every time.
+#[test]
+fn test_server_early_response_never_resets_the_connection() {
+    use peerswarm::server;
+    use std::io::{Read, Write};
+    use std::net::{TcpListener, TcpStream};
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::sync::Arc;
+
+    let (_tmp, root) = setup_temp_repo();
+    let mut ws = Workspace::discover(Some(&root)).unwrap();
+    ws.config.peers.clear();
+    ws.config.health.auto_nudge_on_mail = false;
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_bg = Arc::clone(&stop);
+    let handle = thread::spawn(move || server::serve_listener(listener, ws, stop_bg, Arc::new(AtomicU64::new(1))).unwrap());
+
+    let body = vec![b' '; 256 * 1024];
+    for (path, extra, want) in [
+        ("/api/operator/openrouter-refresh", "Sec-Fetch-Site: cross-site\r\n", 403),
+        ("/api/not-a-route", "", 405),
+    ] {
+        let mut stream = TcpStream::connect(addr).unwrap();
+        stream.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        stream.set_write_timeout(Some(Duration::from_secs(10))).unwrap();
+        let head = format!(
+            "POST {path} HTTP/1.1\r\nHost: {addr}\r\nOrigin: http://{addr}\r\n{extra}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        );
+        stream.write_all(head.as_bytes()).unwrap_or_else(|e| panic!("{path}: writing the head: {e}"));
+        stream.write_all(&body).unwrap_or_else(|e| panic!("{path}: the server reset the connection while the body was sent: {e}"));
+        let mut response = Vec::new();
+        stream.read_to_end(&mut response).unwrap_or_else(|e| panic!("{path}: the response did not end in a clean close: {e}"));
+        let text = String::from_utf8_lossy(&response);
+        assert!(text.starts_with(&format!("HTTP/1.1 {want} ")), "{path}: {text}");
+    }
+    stop.store(true, Ordering::Relaxed);
+    handle.join().unwrap();
+}
+
 // Isolated read-only GH intake: no collector, no resource/job/tmux startup, no GH calls.
 // All writes go to a unique fixture DB and proposal mail is local to that fixture.
 #[test]
