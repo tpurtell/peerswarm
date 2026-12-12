@@ -665,7 +665,7 @@ fn canned_host(dir: &Path) -> String {
     write_exe(
         &ssh,
         &format!(
-            "#!/bin/sh\nfor a; do cmd=$a; done\nd='{}'\n[ -f \"$d/delay\" ] && sleep \"$(cat \"$d/delay\")\"\necho \"$1 $cmd\" | cut -c1-40 >> \"$d/calls\"\ncase \"$cmd\" in *--bench-check) cat \"$d/check.json\";; *--bench) cat \"$d/bench.json\";; *) cat \"$d/probe.json\";; esac\n",
+            "#!/bin/sh\nfor a; do cmd=$a; done\nd='{}'\n[ -f \"$d/delay\" ] && sleep \"$(cat \"$d/delay\")\"\ncase \"$cmd\" in *--bench-check) m=check;; *--bench) m=bench;; *) m=probe;; esac\necho $m >> \"$d/calls\"\ncat \"$d/$m.json\"\n",
             dir.display()
         ),
     );
@@ -702,6 +702,7 @@ fn the_lock_is_kept_until_no_benchmark_process_is_left() {
     assert!(held.is_empty() && !lock_in_use(&conn, "maxq").unwrap());
     let calls = std::fs::read_to_string(dir.path().join("calls")).unwrap();
     assert_eq!(calls.lines().count(), 3, "{calls}");
+    assert_eq!(calls.lines().collect::<Vec<_>>(), ["bench", "check", "check"]);
     // A benchmark whose report counts none left gives the lock back at once.
     let (_d2, ws2, conn2) = test_ws("");
     put(dir.path(), "bench.json", &Report { bench_alive: Some(0), ..b });
@@ -726,4 +727,98 @@ fn hosts_are_probed_side_by_side() {
     let saved = load(&conn);
     assert_eq!(saved.hosts.len(), 6);
     assert!(saved.hosts.values().all(|h| h.checked_ms > 0 && h.findings.is_empty()));
+}
+
+/// Make `host`'s last probe `mins` minutes old, so its next probe is due.
+fn age_probe(conn: &Connection, host: &str, mins: i64) {
+    let mut saved = load(conn);
+    let st = saved.hosts.get_mut(host).unwrap();
+    st.checked_ms -= mins * MIN_MS;
+    save(conn, &saved).unwrap();
+}
+
+#[test]
+fn a_held_host_gets_one_check_per_pass_and_it_counts_as_its_probe() {
+    let (_d, ws, conn) = test_ws("");
+    let dir = tempdir().unwrap();
+    let ssh = canned_host(dir.path());
+    put(dir.path(), "bench.json", &Report { bench: Some(bench(42.0, 1190.0, 25.0)), bench_alive: Some(1), ..fresh_boot() });
+    put(dir.path(), "probe.json", &fresh_boot());
+    put(dir.path(), "check.json", &Report { bench_alive: Some(2), ..Report::default() });
+    let mut held = BTreeMap::new();
+    let mut send = |c: &Outgoing| cadence::send_copy(&ws, &conn, c);
+    tick(&ws, &conn, &ssh, &mut held, &mut send).unwrap();
+    assert!(held.contains_key("maxq"));
+    let calls = |want: &[&str]| {
+        let c = std::fs::read_to_string(dir.path().join("calls")).unwrap();
+        assert_eq!(c.lines().collect::<Vec<_>>(), want);
+    };
+    calls(&["bench"]);
+    // The probe is due while the lock is held: still one SSH call (the check), and no GPU call.
+    age_probe(&conn, "maxq", 6);
+    tick(&ws, &conn, &ssh, &mut held, &mut send).unwrap();
+    calls(&["bench", "check"]);
+    let st = &load(&conn).hosts["maxq"];
+    assert_eq!(st.bad_streak, 2, "the bench probe and the check are two bad probes in a row");
+    assert_eq!(st.status, "degraded");
+    assert_eq!(texts(&st.findings)[0], "probe: the probe failed: 2 benchmark process(es) from the last benchmark still alive, so no GPU call was made");
+    assert_eq!(st.bench_note.as_deref(), Some("the maxq lock is held until no benchmark process is left on the host"));
+    // Not due: the check runs, nothing is recorded.
+    let before = load(&conn).hosts["maxq"].clone();
+    tick(&ws, &conn, &ssh, &mut held, &mut send).unwrap();
+    calls(&["bench", "check", "check"]);
+    assert_eq!(load(&conn).hosts["maxq"], before);
+    // Gone: released; the next due pass probes as usual.
+    put(dir.path(), "check.json", &Report { bench_alive: Some(0), ..Report::default() });
+    age_probe(&conn, "maxq", 6);
+    tick(&ws, &conn, &ssh, &mut held, &mut send).unwrap();
+    calls(&["bench", "check", "check", "check"]);
+    assert!(held.is_empty() && !lock_in_use(&conn, "maxq").unwrap());
+    tick(&ws, &conn, &ssh, &mut held, &mut send).unwrap();
+    calls(&["bench", "check", "check", "check", "probe"]);
+}
+
+#[test]
+fn the_benchmark_runs_only_on_a_gpu_known_to_be_idle() {
+    if !Path::new("/usr/bin/python3").exists() {
+        eprintln!("no /usr/bin/python3 here; the gate is not run");
+        return;
+    }
+    let dir = tempdir().unwrap();
+    let script = dir.path().join("probe.py");
+    std::fs::write(&script, PROBE_PY).unwrap();
+    let u = "GPU-dcda7720-c43b-766b-3613-82bec7e0d578";
+    let cases = serde_json::json!([
+        [{"ok": true, "gpus": [{"uuid": u, "util_pct": 0.0, "mem_used_mib": 600.0}]}, {"ok": true, "uuid": u}],
+        [{"ok": true, "gpus": [{"uuid": u, "util_pct": 0.0, "mem_used_mib": null}]}, {"ok": true, "uuid": u}],
+        [{"ok": true, "gpus": [{"uuid": u, "util_pct": null, "mem_used_mib": 600.0}]}, {"ok": true, "uuid": u}],
+        [{"ok": true, "gpus": [{"uuid": u, "util_pct": 81.0, "mem_used_mib": 36914.0}]}, {"ok": true, "uuid": u}],
+        [{"ok": true, "gpus": [{"uuid": u, "util_pct": 2.0, "mem_used_mib": 9000.0}]}, {"ok": true, "uuid": u}],
+        [{"ok": true, "gpus": [{"uuid": "GPU-other", "util_pct": 0.0, "mem_used_mib": 0.0}, {"uuid": u, "util_pct": 99.0, "mem_used_mib": 90000.0}]}, {"ok": true, "uuid": u}],
+        [{"ok": true, "gpus": [{"uuid": "GPU-other", "util_pct": 0.0, "mem_used_mib": 0.0}]}, {"ok": true, "uuid": u}],
+        [{"ok": true, "gpus": [{"uuid": u, "util_pct": 0.0, "mem_used_mib": 0.0}]}, {"ok": false}],
+    ]);
+    let code = format!(
+        "import json, sys\nexec(open(sys.argv[1]).read())\nprint(json.dumps([bench_gate(nv, cu) for nv, cu in json.loads(sys.argv[2])]))"
+    );
+    let out = Command::new("/usr/bin/python3")
+        .args(["-I", "-c", &code, &script.display().to_string(), &cases.to_string()])
+        .env("PEERSWARM_HOST_HEALTH_NO_MAIN", "1")
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let got: Vec<Option<String>> = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(
+        got,
+        [
+            None,
+            Some(format!("nvidia-smi gives no memory use for {u}, so it is not known to be idle")),
+            Some(format!("nvidia-smi gives no GPU use for {u}, so it is not known to be idle")),
+            Some("GPU busy (81.0% used, 36914.0 MiB)".to_string()),
+            Some("GPU busy (2.0% used, 9000.0 MiB)".to_string()),
+            Some("GPU busy (99.0% used, 90000.0 MiB)".to_string()),
+            Some(format!("CUDA device 0 ({u}) is not a GPU nvidia-smi lists")),
+            Some("an earlier step failed".to_string()),
+        ]
+    );
 }

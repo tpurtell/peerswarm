@@ -283,6 +283,22 @@ def dmesg(now_up):
     return res
 
 
+def bench_gate(nv, cu):
+    """Why the benchmark must not run, or None. Only a GPU known to be idle is used: the nvidia-smi row of CUDA
+    device 0 (by UUID) with a known use of at most 10% and a known memory use of at most 4 GiB."""
+    if not (nv.get("ok") and cu.get("ok")):
+        return "an earlier step failed"
+    gpu = [g for g in nv.get("gpus", []) if cu.get("uuid") and g["uuid"] == cu["uuid"]]
+    if not gpu:
+        return "CUDA device 0 (%s) is not a GPU nvidia-smi lists" % cu.get("uuid")
+    util, mem = gpu[0]["util_pct"], gpu[0]["mem_used_mib"]
+    if util is None or mem is None:
+        return "nvidia-smi gives no %s for %s, so it is not known to be idle" % ("GPU use" if util is None else "memory use", cu["uuid"])
+    if util > BENCH_MAX_UTIL_PCT or mem > BENCH_MAX_MEM_MIB:
+        return "GPU busy (%s%% used, %s MiB)" % (util, mem)
+    return None
+
+
 def main():
     bench = "--bench" in sys.argv[1:]
     up = uptime()
@@ -304,17 +320,11 @@ def main():
         out["cuda_init"] = child_json(CUINIT, CUINIT_TIMEOUT)
     out["dmesg"] = dmesg(up)
     if bench:
-        nv, cu = out["nvidia_smi"], out["cuda_init"]
-        gpu = [g for g in nv.get("gpus", []) if cu.get("uuid") and g["uuid"] == cu.get("uuid")]
-        if not (nv.get("ok") and cu.get("ok")):
-            out["bench"] = {"ok": False, "skipped": "an earlier step failed"}
-        elif not gpu:
-            out["bench"] = {"ok": False, "skipped": "CUDA device 0 (%s) is not a GPU nvidia-smi lists" % cu.get("uuid")}
-        elif gpu[0]["util_pct"] is None:
-            out["bench"] = {"ok": False, "skipped": "nvidia-smi gives no GPU use for %s" % cu["uuid"]}
-        elif gpu[0]["util_pct"] > BENCH_MAX_UTIL_PCT or (gpu[0]["mem_used_mib"] or 0) > BENCH_MAX_MEM_MIB:
-            out["bench"] = {"ok": False, "skipped": "GPU busy (%s%% used, %s MiB)" % (gpu[0]["util_pct"], gpu[0]["mem_used_mib"])}
+        why = bench_gate(out["nvidia_smi"], out["cuda_init"])
+        if why:
+            out["bench"] = {"ok": False, "skipped": why}
         else:
+            cu = out["cuda_init"]
             out["bench"] = child_json(BENCH, BENCH_TIMEOUT, [cu["uuid"]], bench=True)
             out["bench"]["uuid"] = cu["uuid"]
         # The caller releases the GPU lock only when no benchmark process is left.
@@ -323,4 +333,6 @@ def main():
     sys.stdout.flush()
 
 
-main()
+# Tests load the functions without running the probe.
+if os.environ.get("PEERSWARM_HOST_HEALTH_NO_MAIN") != "1":
+    main()

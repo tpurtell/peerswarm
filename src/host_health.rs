@@ -30,10 +30,13 @@
 //! named like the host) has no holder and nothing queued. It asks the normal resource queue for every slot of the
 //! lock in one try with no backfill; the queue grants that in one transaction only when no slot is held and no earlier
 //! ticket waits, so it never takes a GPU from a job or jumps a queued one. The script runs it only on CUDA device 0,
-//! and only if nvidia-smi shows that same GPU (matched by UUID) at most 10% busy with at most 4 GiB in use. The lock
+//! and only if nvidia-smi shows that same GPU (matched by UUID) at most 10% busy with at most 4 GiB in use; a use or
+//! memory value nvidia-smi does not report means not known to be idle, so no benchmark. The lock
 //! is released once the report counts no benchmark process left on the host; if that is not confirmed (SSH failed or
 //! timed out, or a process survived its kill), the lease is kept and `--bench-check` runs every pass until none is
-//! left, for at most `BENCH_HOLD_MAX`. A serve restart drops such a lease (its ticket dies with the process). It measures a small memset plus
+//! left, for at most `BENCH_HOLD_MAX`. That check is the host's only SSH call while the lease is held, and when the
+//! host's probe is due it stands in for it (a process still alive, or no answer, is a bad probe). A serve restart
+//! drops such a lease (its ticket dies with the process). It measures a small memset plus
 //! synchronize round trip (median of 300), a 256 MiB device-to-device copy and a 64 MiB pinned host-to-device copy,
 //! in about a second.
 //!
@@ -947,10 +950,13 @@ pub fn tick(ws: &Workspace, conn: &Connection, ssh: &str, held: &mut BTreeMap<St
         if !probe_due(&st, now_ms) {
             continue;
         }
+        // A host whose benchmark end is not confirmed gets only its `--bench-check` (one SSH call, and no GPU call while
+        // a benchmark process may be alive); that check stands in for its due probe below.
+        if held.contains_key(&host) {
+            continue;
+        }
         let mut mode = Mode::Probe;
-        if let Some(h) = held.get(&host) {
-            notes.insert(host.clone(), format!("the {} lock is held until no benchmark process is left on the host", h.lock));
-        } else if bench_due(&st, now_ms) {
+        if bench_due(&st, now_ms) {
             match &lock {
                 None => {
                     notes.insert(host.clone(), "no GPU lock is configured for this host".into());
@@ -973,12 +979,31 @@ pub fn tick(ws: &Workspace, conn: &Connection, ssh: &str, held: &mut BTreeMap<St
     for ((host, mode), outcome) in jobs.iter().zip(outcomes) {
         if *mode == Mode::BenchCheck {
             let Some(h) = held.get(host) else { continue };
+            let lock = h.lock.clone();
             if bench_done(&outcome) {
-                append_swarm_log(ws, "INFO", SOURCE.log_area, &format!("{host}: no benchmark process left; released the {} lock", h.lock));
+                append_swarm_log(ws, "INFO", SOURCE.log_area, &format!("{host}: no benchmark process left; released the {lock} lock"));
                 held.remove(host);
-            } else if h.since.elapsed() >= BENCH_HOLD_MAX {
-                append_swarm_log(ws, "WARN", SOURCE.log_area, &format!("{host}: benchmark end still not confirmed after {} min; released the {} lock anyway", BENCH_HOLD_MAX.as_secs() / 60, h.lock));
+                continue; // The next pass probes it as usual.
+            }
+            if h.since.elapsed() >= BENCH_HOLD_MAX {
+                append_swarm_log(ws, "WARN", SOURCE.log_area, &format!("{host}: benchmark end still not confirmed after {} min; released the {lock} lock anyway", BENCH_HOLD_MAX.as_secs() / 60));
                 held.remove(host);
+            }
+            // When the host's probe is due, the check is its probe: a benchmark process still alive, or no answer, is a
+            // bad probe (it fails closed), so an episode can start while the lock is held.
+            let due = probe_hosts(ws).iter().any(|(h, _)| h == host) && probe_due(&saved.hosts.get(host).cloned().unwrap_or_default(), now_ms);
+            if due {
+                let stand_in = match outcome {
+                    Outcome::Report(r) => Outcome::Failed(format!(
+                        "{} benchmark process(es) from the last benchmark still alive, so no GPU call was made",
+                        r.bench_alive.map(|n| n.to_string()).unwrap_or_else(|| "an unknown number of".into())
+                    )),
+                    failed => failed,
+                };
+                let note = Some(format!("the {lock} lock is held until no benchmark process is left on the host"));
+                if let Some(t) = record(ws, conn, host, &stand_in, note, Utc::now().timestamp_millis(), send)? {
+                    changes.push(t);
+                }
             }
             continue;
         }
