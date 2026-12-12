@@ -178,16 +178,16 @@ unset_env = ["CLAUDE_SECURESTORAGE_CONFIG_DIR", "CLAUDE_CONFIG_DIR", "CLAUDE_COD
 [peers.codex]
 cli = "codex"
 vendor = "openai"
-model = "gpt-6.2-sol"
-effort = "high"
+model = "gpt-6.3-astra"
+effort = "low"
 plan_usd = 500
 yolo = true
 post_start_commands = []
 
 [peers.codex.tiers]
 fast = "gpt-6.2-sol"
-standard = "gpt-6.2-sol"
-premium = "gpt-6.2-astra"
+standard = "gpt-6.3-astra (low)"
+premium = "gpt-6.3-astra (high)"
 
 # ---------------------------------------------------------------------------
 # Shared Resources & Build Slots (fair FIFO SQLite leases with backfill)
