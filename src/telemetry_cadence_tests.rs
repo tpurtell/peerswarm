@@ -396,15 +396,57 @@ fn a_host_that_left_the_db_is_dropped_from_the_state() {
 #[test]
 fn a_saved_value_that_is_not_this_form_is_logged_once_and_replaced() {
     // No earlier form of this value was ever deployed, so none is converted. Whatever is not this form is dropped.
+    // Nor is a value read in part (review 2246): every field must be there, and no other.
+    const HOST: &str = r#"{"status":"degraded","since_ms":5,"baseline":180.0,"turning_since_ms":0,"turning_seen_ms":0,"missing_alerted":false,"alerted_peer":"claude"}"#;
+    const OWED: &str = r#"{"key":"k","peer":"claude","alert":true,"subject":"s","body":"b","created_ms":1,"peer_sent":true,"operator_sent":false}"#;
+    let whole = format!(r#"{{"version":1,"hosts":{{"h":{HOST}}},"outbox":[{OWED}]}}"#);
+    let read = parse_saved(&whole).expect("the whole form is read");
+    assert_eq!(read.hosts["h"], HostState { status: "degraded".into(), since_ms: 5, baseline: Some(180.0), alerted_peer: Some("claude".into()), ..Default::default() });
+    assert_eq!((read.outbox.len(), read.outbox[0].peer_sent, read.outbox[0].operator_sent), (1, true, false));
+    assert_eq!(serde_json::from_str::<serde_json::Value>(&serde_json::to_string(&read).unwrap()).unwrap(), serde_json::from_str::<serde_json::Value>(&whole).unwrap(), "and written back with every field");
+    assert!(parse_saved(&whole.replace(r#""baseline":180.0"#, r#""baseline":null"#).replace(r#""alerted_peer":"claude""#, r#""alerted_peer":null"#)).is_ok(), "none is written as null");
+    let mut partial: Vec<String> = Vec::new();
+    // Each field of the value, of a host and of an owed message taken out in turn; then one unknown field in each.
+    for (name, _) in [("version", ()), ("hosts", ()), ("outbox", ())] {
+        let mut v: serde_json::Value = serde_json::from_str(&whole).unwrap();
+        v.as_object_mut().unwrap().remove(name).unwrap();
+        partial.push(v.to_string());
+    }
+    for name in ["status", "since_ms", "baseline", "turning_since_ms", "turning_seen_ms", "missing_alerted", "alerted_peer"] {
+        let mut v: serde_json::Value = serde_json::from_str(&whole).unwrap();
+        v["hosts"]["h"].as_object_mut().unwrap().remove(name).unwrap();
+        partial.push(v.to_string());
+    }
+    for name in ["key", "peer", "alert", "subject", "body", "created_ms", "peer_sent", "operator_sent"] {
+        let mut v: serde_json::Value = serde_json::from_str(&whole).unwrap();
+        v["outbox"][0].as_object_mut().unwrap().remove(name).unwrap();
+        partial.push(v.to_string());
+    }
+    for path in ["/", "/hosts/h", "/outbox/0"] {
+        let mut v: serde_json::Value = serde_json::from_str(&whole).unwrap();
+        let at = if path == "/" { &mut v } else { v.pointer_mut(path).unwrap() };
+        at.as_object_mut().unwrap().insert("extra".into(), serde_json::json!(1));
+        partial.push(v.to_string());
+    }
+    assert_eq!(partial.len(), 3 + 7 + 8 + 3);
+    for bad in &partial {
+        assert!(parse_saved(bad).is_err(), "{bad}");
+    }
     let unreadable = [
         "not json", "", "[]", "7", "null", "{}",
-        r#"{"version":1,"hosts":7}"#,
-        r#"{"version":1,"hosts":{"h":{"status":7}}}"#,
-        r#"{"version":2,"hosts":{"h":{"status":"degraded","since_ms":5}},"outbox":[]}"#,
+        r#"{"version":1}"#,
+        r#"{"version":1,"hosts":{}}"#,
+        r#"{"version":1,"outbox":[]}"#,
+        r#"{"version":1,"hosts":7,"outbox":[]}"#,
+        r#"{"version":1,"hosts":{"h":{"status":"degraded","since_ms":5}},"outbox":[]}"#,
+        r#"{"version":2,"hosts":{},"outbox":[]}"#,
         // Forms this branch had before review: the hosts map alone, and hosts with an outbox but no version.
         r#"{"oliver":{"status":"degraded","since_ms":1000,"baseline":180.0,"missing_alerted":false,"alerted_peer":"claude"}}"#,
         r#"{"hosts":{"oliver":{"status":"degraded","since_ms":1000}},"outbox":[]}"#,
+        // A whole value with its outbox key lost: the owed message must not vanish without a word.
+        partial[2].as_str(),
     ];
+    assert!(partial[2].contains("hosts") && !partial[2].contains("outbox"));
     for bad in unreadable {
         assert!(parse_saved(bad).is_err(), "{bad}");
     }

@@ -78,39 +78,40 @@ pub struct HostSamples {
     pub hourly: Vec<u32>,
 }
 
+/// One host's saved state. Like every part of the saved value it is written whole and read whole: a missing or
+/// unknown field makes the whole value unreadable (see `Saved`).
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct HostState {
     /// `ok`, `degraded` or `missing`.
     pub status: String,
     /// When this episode started (unix ms). 0 while ok.
-    #[serde(default)]
     pub since_ms: i64,
     /// The baseline the host was judged against when the episode started. It is used until the episode ends.
-    #[serde(default)]
+    #[serde(deserialize_with = "present")]
     pub baseline: Option<f64>,
     /// Since when every pass has found the host on the other side of its limit: under `DEGRADED_BELOW` while ok, at
     /// `RECOVERED_AT` or over during an episode (unix ms). 0 when the last pass did not.
-    #[serde(default, skip_serializing_if = "is_zero")]
     pub turning_since_ms: i64,
-    /// The last pass that found it so.
-    #[serde(default, skip_serializing_if = "is_zero")]
+    /// The last pass that found it so. 0 when the last pass did not.
     pub turning_seen_ms: i64,
     /// A "missing" alert was sent in this episode.
-    #[serde(default)]
     pub missing_alerted: bool,
     /// The coordinator this episode's alert went to. The note that it cleared goes to the same one.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(deserialize_with = "present")]
     pub alerted_peer: Option<String>,
 }
 
-fn is_zero(v: &i64) -> bool {
-    *v == 0
+/// An optional value whose key must still be there (`null` for none). Without this, serde reads a missing key as none.
+fn present<'de, T: Deserialize<'de>, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Option<T>, D::Error> {
+    Option::<T>::deserialize(d)
 }
 
 pub type State = BTreeMap<String, HostState>;
 
 /// One message that is owed: the coordinator's mail and the operator's copy, each sent once.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Owed {
     /// Fixed for this message. Each copy's mail id is made from it, so sending a copy again adds nothing.
     pub key: String,
@@ -119,21 +120,20 @@ pub struct Owed {
     pub subject: String,
     pub body: String,
     pub created_ms: i64,
-    #[serde(default)]
     pub peer_sent: bool,
-    #[serde(default)]
     pub operator_sent: bool,
 }
 
 /// Everything kept between passes, as one `schema_meta` value: `{"version": 1, "hosts": {..}, "outbox": [..]}`.
-/// Only this form is read. A value that is not this form (damaged, or from another version) is not converted: the
-/// check logs it once and starts from nothing, which costs at most one new 30 minute wait and one repeated alert.
+/// Only this exact form is read: every field of it, of each host and of each owed message must be there, and no
+/// other. A value that is not this form (damaged, incomplete, or from another version) is not converted or read in
+/// part: the check logs it once and starts from nothing, which costs at most one new 30 minute wait and one repeated
+/// alert. This state has never been deployed in any other form, so there is nothing to convert.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Saved {
     pub version: u32,
-    #[serde(default)]
     pub hosts: State,
-    #[serde(default)]
     pub outbox: Vec<Owed>,
 }
 
