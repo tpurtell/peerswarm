@@ -14952,6 +14952,7 @@ fn test_contextual_chat_refs_rich_item_detail_and_context_discussion() {
         .collect();
     assert!(caps.contains(&"chat.context"), "missing chat.context: {caps:?}");
     assert!(caps.contains(&"item.detail"), "missing item.detail: {caps:?}");
+    assert!(caps.contains(&"chat.context.pr"), "missing chat.context.pr: {caps:?}");
 
     // 2. Auth gate: unauthenticated GET /api/item & /api/context/discussion -> 401 Unauthorized
     for ep in [
@@ -15476,6 +15477,101 @@ fn test_contextual_chat_refs_rich_item_detail_and_context_discussion() {
         assert_eq!(ad_v["ref"]["id"], art_rel);
         assert_eq!(ad_v["messages"].as_array().unwrap().len(), 2);
         assert_eq!(ad_v["messages"][0]["id"], msg_id);
+    }
+
+    // 7a. A GitHub pull request as what a message is about (contract `chat.context.pr`): no item is made.
+    {
+        let conn = open_workspace_db(&ws).unwrap();
+        conn.execute(
+            "INSERT INTO gh_intake(repo,feed,remote_id,number,kind,author_role,title,body,url,state,
+             created_at,updated_at,observed_at,revision)
+             VALUES('demo/project','pr','demo/project:123:pr',123,'pr','contributor','OUTSIDE_TITLE_NEVER_SENT',
+             'OUTSIDE_BODY_NEVER_SENT','https://github.com/demo/project/pull/123','open',
+             '2026-12-12T00:00:00Z','2026-12-12T00:00:00Z','2026-12-12T00:00:00Z','r1')",
+            [],
+        )
+        .unwrap();
+    }
+    let items_before_pr = {
+        let conn = open_workspace_db(&ws).unwrap();
+        conn.query_row("SELECT COUNT(*) FROM items", [], |r| r.get::<_, i64>(0)).unwrap()
+    };
+    let post_chat = |payload: &serde_json::Value| {
+        let body = payload.to_string();
+        http_bytes(
+            &format!(
+                "POST /api/operator/chat HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nOrigin: http://127.0.0.1:{}\r\nX-Operator-Token: {}\r\nContent-Length: {}\r\n\r\n",
+                addr.port(),
+                addr.port(),
+                keys.operator_token,
+                body.len()
+            ),
+            body.as_bytes(),
+        )
+    };
+    let (pr_h, pr_b) = post_chat(&serde_json::json!({
+        "client_id": "c-ctx-pr-1", "to": "claude", "body": "Is this a good idea, or should it be closed?",
+        "context_refs": [{ "kind": "pr", "id": "demo/project#123" }]
+    }));
+    assert!(pr_h.starts_with("HTTP/1.1 200 OK"), "{pr_h}");
+    let pr_v: serde_json::Value = serde_json::from_slice(&pr_b).unwrap();
+    let pr_msg = &pr_v["messages"][0];
+    let pr_msg_id = pr_msg["id"].as_i64().unwrap();
+    assert_eq!(pr_msg["thread_id"], "op-claude");
+    assert!(pr_msg["item_id"].is_null(), "a pull request reference makes and links no item");
+    assert_eq!(
+        pr_msg["context_refs"],
+        serde_json::json!([{ "kind": "pr", "id": "demo/project#123", "label": "demo/project#123", "status": "open" }])
+    );
+    let pr_body = pr_msg["body"].as_str().unwrap();
+    assert!(
+        pr_body.starts_with("Context: GitHub PR demo/project#123 [open]\n\nIs this a good idea"),
+        "{pr_body}"
+    );
+    assert!(!pr_v.to_string().contains("OUTSIDE_"), "nothing GitHub wrote is in the message");
+    // refused: an id of another shape, dot segments, an issue or an unknown pull request; nothing is stored
+    for (n, bad) in ["demo/..#123", "./project#123", "demo/project#0123", "demo/project", "demo/project#124", "demo/project%23123"].iter().enumerate() {
+        let (h, _) = post_chat(&serde_json::json!({
+            "client_id": format!("c-ctx-pr-bad-{n}"), "to": "claude", "body": "x",
+            "context_refs": [{ "kind": "pr", "id": bad }]
+        }));
+        assert!(h.starts_with("HTTP/1.1 400"), "{bad}: {h}");
+    }
+    // the discussion, asked for with the id as a browser sends it (# as %23, / as it is or as %2F)
+    for qid in ["demo/project%23123", "demo%2Fproject%23123"] {
+        let (h, b) = http_bytes(
+            &format!(
+                "GET /api/context/discussion?kind=pr&id={qid} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nX-Operator-Token: {}\r\n\r\n",
+                addr.port(),
+                keys.operator_token
+            ),
+            &[],
+        );
+        assert!(h.starts_with("HTTP/1.1 200 OK"), "qid={qid}: {h}");
+        let v: serde_json::Value = serde_json::from_slice(&b).unwrap();
+        assert_eq!(v["ref"], serde_json::json!({ "kind": "pr", "id": "demo/project#123", "label": "demo/project#123", "status": "open" }));
+        assert_eq!(v["messages"].as_array().unwrap().len(), 1, "{v}");
+        assert_eq!(v["messages"][0]["id"], pr_msg_id);
+        assert!(!v.to_string().contains("OUTSIDE_"));
+    }
+    for (qid, code) in [("demo/project%23124", "404"), ("demo/..%23123", "400"), ("demo/project", "400"), ("demo/project%2523123", "400")] {
+        let (h, _) = http_bytes(
+            &format!(
+                "GET /api/context/discussion?kind=pr&id={qid} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nX-Operator-Token: {}\r\n\r\n",
+                addr.port(),
+                keys.operator_token
+            ),
+            &[],
+        );
+        assert!(h.starts_with(&format!("HTTP/1.1 {code}")), "qid={qid}: {h}");
+    }
+    {
+        let conn = open_workspace_db(&ws).unwrap();
+        assert_eq!(conn.query_row("SELECT COUNT(*) FROM items", [], |r| r.get::<_, i64>(0)).unwrap(), items_before_pr);
+        assert_eq!(
+            conn.query_row("SELECT COUNT(*) FROM message_context_refs WHERE ref_kind='pr'", [], |r| r.get::<_, i64>(0)).unwrap(),
+            1
+        );
     }
 
     // 7b. Verify `link:<id>` AND unregistered viewable `work/data/...` artifact refs over HTTP (Review #109 I3)

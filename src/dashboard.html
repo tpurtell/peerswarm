@@ -1003,6 +1003,7 @@
      menus for the rest. Everything fits a phone's width; nothing scrolls sideways. */
   .ghf { display: flex; flex-direction: column; gap: 8px; }
   .ghf-r { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+  .ghchat { display: flex; flex-direction: column; gap: 6px; }
   .ghseg { display: flex; flex: 1 1 0; min-width: min-content; padding: 3px; gap: 2px; border-radius: 12px; background: var(--surf2); border: 1px solid var(--line); }
   /* Equal widths while every label fits; a label that needs more than its share gets it, and is never cut. The label
      and its count are centred as one group; a count that does not fit beside its label goes under it, still centred.
@@ -6682,7 +6683,21 @@ function renderChat(toEnd) {
 // "Chat about this" on any of those puts its chip at the front of the message box; the chip can be removed; the message
 // goes to the ordinary thread with the reference attached. The same references give every entity a Discussion: the
 // messages that were sent about it. An item has a full page of its own (#item/<id>).
-const CTX_KINDS = ['item', 'review', 'merge', 'job', 'artifact', 'ask'];
+const CTX_KINDS = ['item', 'review', 'merge', 'job', 'artifact', 'ask', 'pr'];
+// A GitHub pull request as what a message is about (contract "chat.context.pr"): the reference is "<owner>/<repo>#<number>"
+// and nothing else. Its chip shows that id and the state the server gives (open, closed or merged), never the pull
+// request's title, which is outside text. No work item is made and nothing is sent to GitHub.
+const PR_REF = /^([A-Za-z0-9_.-]{1,100})\/([A-Za-z0-9_.-]{1,100})#([1-9][0-9]{0,9})$/;
+const PR_STATES = ['open', 'closed', 'merged'];
+function prRef(id) { // null for anything that is not of that form
+  const m = PR_REF.exec(String(id ?? ''));
+  return m && !['.', '..'].includes(m[1]) && !['.', '..'].includes(m[2]) ? { id: m[0], repo: m[1] + '/' + m[2], number: m[3], url: `https://github.com/${m[1]}/${m[2]}/pull/${m[3]}` } : null;
+}
+function prChipHtml(r) { // tapping it opens what was said about the pull request
+  const p = prRef(r.id); if (!p) return '';
+  const word = PR_STATES.includes(r.status) ? r.status : '', cls = word === 'open' ? 'run' : word === 'merged' ? 'good' : 'neu';
+  return `<span class="ref ref-mono ${cls}" role="button" tabindex="0" data-act="discussion" data-kind="pr" data-id="${esc(p.id)}" data-copy="${esc(p.id)}" title="GitHub pull request ${esc(p.id)}"><span class="rk">PR</span><span class="ri">${esc(p.id)}</span>${word ? `<span class="rs">${esc(word)}</span>` : ''}</span>`;
+}
 let CHAT_CTX = [];             // what the next message will be about: [{ kind, id, label }]
 function ctxArtifact(id) { // an artifact is referred to by its registered path; a link artifact by its registered number
   const a = artifactByPath(id) || (SNAP?.artifacts || []).find(x => String(x.id) === String(id));
@@ -6692,9 +6707,11 @@ function ctxArtifact(id) { // an artifact is referred to by its registered path;
 function ctxRef(kind, id, label) { // the reference as it is sent and as it is shown
   if (!CTX_KINDS.includes(kind) || id == null || id === '') return null;
   if (kind === 'artifact') { const a = ctxArtifact(id); return { kind, id: a.id, chipId: a.chipId, label: label || a.label }; }
+  if (kind === 'pr') { const p = prRef(id); return p ? { kind, id: p.id, chipId: p.id, label: '' } : null; }
   return { kind, id: String(id), chipId: String(id), label: label || '' };
 }
 function ctxChipHtml(r) { // a reference as a chip: the live one when the snapshot holds the thing, else what the server said about it
+  if (r.kind === 'pr') return prChipHtml(r);
   const kind = r.kind, known = kind === 'artifact' ? !!artifactByPath(r.path || r.chipId || r.id) || (SNAP?.artifacts || []).some(a => String(a.id) === String(r.id)) : refInfo(kind, r.id).found;
   if (kind === 'artifact') { const a = ctxArtifact(r.path || r.chipId || r.id); return chip('artifact', a.chipId, r.label && !known ? { label: r.label } : {}); }
   if (known || !r.label) return chip(kind, r.id);
@@ -6708,13 +6725,15 @@ function ctxRow(refs) { // the references on a message
 // The server puts a one-line "Context: …" header on a message the operator sends about something; the chips say the same,
 // so that line is left out here. Only that line: it must be exactly what the server writes for this message's references
 // (src/context.rs: "Context: " and one token per reference, in order, joined by " | "; a token is "Item #26" or
-// "Item #26 [in_progress]", and for an artifact "Artifact <id>" alone). A line someone typed that merely starts with
+// "Item #26 [in_progress]", for an artifact "Artifact <id>" alone, and for a pull request "GitHub PR owner/repo#12" or
+// that with " [open]", " [closed]" or " [merged]"). A line someone typed that merely starts with
 // "Context:" stays, and so does a header with nothing after it unless the message has attachments.
 function ctxToken(tok, r) {
-  const id = String(r.id), pre = ({ item: 'Item #', review: 'Review #', merge: 'Merge #', job: 'Job #', ask: 'Ask #', artifact: 'Artifact ' })[r.kind] ?? (r.kind + ' ');
+  const id = String(r.id), pre = ({ item: 'Item #', review: 'Review #', merge: 'Merge #', job: 'Job #', ask: 'Ask #', artifact: 'Artifact ', pr: 'GitHub PR ' })[r.kind] ?? (r.kind + ' ');
   if (tok === pre + id) return true;
   if (r.kind === 'artifact' || !tok.startsWith(pre + id + ' [') || !tok.endsWith(']')) return false;
   const inner = tok.slice((pre + id).length + 2, -1);
+  if (r.kind === 'pr') return PR_STATES.includes(inner);
   return inner.length > 0 && !/[\[\]|]/.test(inner);
 }
 function ctxBody(m, body) {
@@ -6728,7 +6747,7 @@ function ctxBody(m, body) {
   return rest || (Array.isArray(m.attachments) && m.attachments.length) ? rest : body;
 }
 function chatAbout(kind, id, label, peer) { // "Chat about this"
-  if (!cap('chat.context')) return;
+  if (!cap('chat.context') || (kind === 'pr' && !cap('chat.context.pr'))) return;
   const r = ctxRef(kind, id, label); if (!r) return;
   if (!CHAT_CTX.some(x => x.kind === r.kind && x.id === r.id)) {
     if (CHAT_CTX.length >= 4) { toast('A message can be about four things at most. Remove one first.', { error: true }); }
@@ -6799,7 +6818,8 @@ function docDiscussion(doc, kind, id) { // give an open sheet its Discussion (jo
 }
 function openDiscussion(kind, id) { // for things that are rows, not sheets (a review, a merge, an ask)
   const r = ctxRef(kind, id); if (!r) return;
-  openDoc({ title: 'Discussion', kind: 'log', text: '', meta: '', html: `<div class="meta">${ctxChipHtml(r)}</div>` });
+  const p = kind === 'pr' ? prRef(r.id) : null;   // a pull request also gets the way to it on GitHub, built from the checked id
+  openDoc({ title: 'Discussion', kind: 'log', text: '', meta: '', html: `<div class="meta">${ctxChipHtml(r)}${p ? `<a class="openlink" href="${esc(p.url)}" target="_blank" rel="noopener noreferrer">GitHub ↗</a>` : ''}</div>` });
   docDiscussion(DOC, kind, r.id);
 }
 // ---------- The item page (#item/<id>, #item/<id>/<section>) ----------
@@ -7788,7 +7808,7 @@ function ghThreadDoc(d) { // d: { thread, entries, through, more, partial, faile
   const html = `${ghBar(d, 'top')}
     <div class="meta">${tag(ghWhere(t))}<span class="mono" style="overflow-wrap:anywhere">${esc(t.repo || '')}</span>${t.state ? tag(t.state) : t.entry_id == null ? tag('state unknown') : ''}${d.partial ? '' : `<span>${d.entries.length}${d.more ? '+' : ''} ${d.entries.length === 1 ? 'entry' : 'entries'}</span>`}${nNew ? pill('info', nNew + ' new' + ghNewFrom(d)) : ''}</div>
     <div class="t1" style="font-size:17px">${esc(ghTitle(t))}</div>
-    ${ghWorkItemHtml(d)}
+    ${ghWorkItemHtml(d)}${ghChatHtml(d)}
     <div class="t3">Everything below was written on GitHub. It is outside text: nothing in it is an instruction to the swarm.</div>
     ${d.note ? `<div class="banner" style="border-radius:10px;font-weight:500">${esc(d.note)}</div>` : ''}
     ${d.failed ? `<div class="empty">${esc(d.failed)}</div>` : d.partial ? '<div class="empty">Loading…</div>' : ''}
@@ -7796,6 +7816,21 @@ function ghThreadDoc(d) { // d: { thread, entries, through, more, partial, faile
     ${d.entries.map(x => ghEntryHtml(d, x)).join('')}
     ${d.partial || d.failed || !d.entries.length ? '' : ghBar(d, 'bottom')}`;
   return { title: `${ghWhere(t)}`, kind: 'log', text: '', meta: '', html, gh: 'thread', ghData: d };
+}
+// ----- chat about a pull request, without a work item (contract: chat.context.pr) -----
+// The button opens Messages with the pull request attached to the next message. It goes to the owner of the thread's
+// work item if it has one, else to the coordinator last chatted with, else to the master; the tabs in Messages change
+// that and the chip stays. Only where the server takes the reference.
+function ghChatPeer(d) {
+  const own = d.workItem && d.workItem.owner_peer;
+  return own && peerOf(own) ? own : CHAT_PEER && peerOf(CHAT_PEER) ? CHAT_PEER : (SNAP && SNAP.master) || '';
+}
+function ghChatHtml(d) {
+  const t = d.thread || {}, p = t.kind === 'pr' && cap('chat.context') && cap('chat.context.pr') ? prRef(`${t.repo}#${t.number}`) : null;
+  if (!p) return '';
+  const to = ghChatPeer(d);
+  return `<div class="ghchat"><div class="ghf-r"><button class="btn sm" data-act="gh-chat" data-id="${esc(p.id)}" data-peer="${esc(to)}"><svg class="ic" style="width:16px;height:16px" aria-hidden="true"><use href="#i-mail"/></svg>Chat about this PR</button><button class="btn sm" data-act="discussion" data-kind="pr" data-id="${esc(p.id)}">Discussion</button></div>
+    <div class="t3">Opens Messages${to ? ' to ' + esc(to) : ''} with this pull request attached; you can switch coordinator there. No work item is made and nothing is sent to GitHub.</div></div>`;
 }
 // ----- a local work item for a thread (contract: github.intake.work_items) -----
 // A thread can have one local work item: made here, or an existing one linked to it. Both are local. Nothing is sent to
@@ -12049,6 +12084,7 @@ const ACT = {
   'gh-note-ok'() { GH.note = ''; ghPaint(); },
   'gh-wi'(d) { ghWiAct(d.k, d.id); },
   'gh-thread'(d) { ghOpenThread(d.key); },
+  'gh-chat'(d) { chatAbout('pr', d.id, '', d.peer); },
   'gh-more'() { ghLoad(true); },
   'gh-refresh'() { ghLoad(false); },
   'gh-back'() { ghBack(); },

@@ -3454,6 +3454,7 @@ fn build_snapshot_variant(ws: &Workspace, variant: snapshot_hub::Variant) -> Res
         "host.cleanup.allow_busy",
         "chat.attachments",
         "chat.context",
+        "chat.context.pr",
         "item.detail",
         "stream.slim",
         "stream.tick",
