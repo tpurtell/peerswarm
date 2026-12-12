@@ -125,13 +125,23 @@ pub struct Owed {
     pub operator_sent: bool,
 }
 
-/// Everything kept between passes, as one `schema_meta` value.
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+/// Everything kept between passes, as one `schema_meta` value: `{"version": 2, "hosts": {..}, "outbox": [..]}`.
+/// The first form of this value was the hosts map alone, with no version. `load_saved` reads both.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Saved {
+    pub version: u32,
     #[serde(default)]
     pub hosts: State,
     #[serde(default)]
     pub outbox: Vec<Owed>,
+}
+
+pub const SAVED_VERSION: u32 = 2;
+
+impl Default for Saved {
+    fn default() -> Self {
+        Saved { version: SAVED_VERSION, hosts: State::new(), outbox: Vec::new() }
+    }
 }
 
 /// One copy of a message, as it is handed to the mail system.
@@ -342,7 +352,23 @@ fn open_read_only(path: &Path) -> Result<Connection> {
 }
 
 fn load_saved(conn: &Connection) -> Saved {
-    get_meta(conn, STATE_KEY).and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default()
+    get_meta(conn, STATE_KEY).map(|s| parse_saved(&s)).unwrap_or_default()
+}
+
+/// Read the saved value in either form. This form is told by its version number, never by its keys, because the
+/// first form's keys are host names (a host could be called "hosts"). The first form keeps its open episodes and who
+/// was alerted, with nothing owed. Anything else that cannot be read starts empty.
+pub fn parse_saved(raw: &str) -> Saved {
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(raw) else { return Saved::default() };
+    if v.get("version").and_then(|n| n.as_u64()) == Some(SAVED_VERSION as u64) {
+        if let Ok(saved) = serde_json::from_value::<Saved>(v.clone()) {
+            return saved;
+        }
+    }
+    match serde_json::from_value::<State>(v) {
+        Ok(hosts) => Saved { hosts, ..Default::default() },
+        Err(_) => Saved::default(),
+    }
 }
 
 struct Cached {
@@ -386,13 +412,14 @@ pub fn evaluate_with(ws: &Workspace, conn: &Connection, ext_path: &Path, now_ms:
     let samples = read_samples(&open_read_only(ext_path)?, now_ms)?;
     let prev = load_saved(conn);
     let (hosts, health, changes) = step(&samples, &prev.hosts, now_ms);
-    let mut next = Saved { hosts, outbox: prev.outbox.clone() };
+    let mut next = Saved { version: SAVED_VERSION, hosts, outbox: prev.outbox.clone() };
     if !changes.is_empty() {
-        for owed in messages(ws, conn, &changes, samples.len(), now_ms) {
+        for (owed, about) in messages(ws, conn, &changes, samples.len(), now_ms) {
+            // Only the hosts this alert is about are marked with the coordinator it goes to.
             if owed.alert {
-                for t in changes.iter().filter(|t| t.change != Change::Recovered) {
-                    if let Some(s) = next.hosts.get_mut(&t.health.host) {
-                        s.alerted_peer.get_or_insert_with(|| owed.peer.clone());
+                for host in &about {
+                    if let Some(s) = next.hosts.get_mut(host) {
+                        s.alerted_peer = Some(owed.peer.clone());
                     }
                 }
             }
@@ -594,8 +621,8 @@ fn subject(ws: &Workspace, changes: &[&Transition], word: &str) -> String {
 
 /// The messages for one pass: one alert for the hosts that left `ok`, to the duty steward, and one message per
 /// coordinator for the hosts already in an episode (degraded to missing, or back to ok), to the coordinator that got
-/// that episode's alert.
-fn messages(ws: &Workspace, conn: &Connection, changes: &[Transition], hosts_seen: usize, now_ms: i64) -> Vec<Owed> {
+/// that episode's alert. Each message comes with the hosts (by the DB's names) it is about.
+fn messages(ws: &Workspace, conn: &Connection, changes: &[Transition], hosts_seen: usize, now_ms: i64) -> Vec<(Owed, Vec<String>)> {
     let steward = crate::schedule::select_duty_steward(ws, conn, &[])
         .map(|c| c.peer_id)
         .unwrap_or_else(|_| ws.config.project.master.clone());
@@ -629,7 +656,7 @@ fn messages(ws: &Workspace, conn: &Connection, changes: &[Transition], hosts_see
                 DEGRADED_BELOW * 100.0
             ));
         }
-        out.push(Owed {
+        let owed = Owed {
             key: format!("{now_ms}-{}-{peer}", if alert { "alert" } else { "clear" }),
             subject: subject(ws, &group, word),
             peer,
@@ -638,7 +665,8 @@ fn messages(ws: &Workspace, conn: &Connection, changes: &[Transition], hosts_see
             created_ms: now_ms,
             peer_sent: false,
             operator_sent: false,
-        });
+        };
+        out.push((owed, group.iter().map(|t| t.health.host.clone()).collect()));
     }
     out
 }

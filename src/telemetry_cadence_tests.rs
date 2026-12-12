@@ -394,15 +394,103 @@ fn a_host_that_left_the_db_is_dropped_from_the_state() {
 }
 
 #[test]
-fn the_saved_state_reads_what_an_earlier_version_or_a_damaged_value_left() {
-    let (_d, _ws, conn, _ext) = test_ws_and_db();
+fn the_saved_state_reads_its_first_form_and_survives_a_damaged_value() {
+    let (_d, ws, conn, ext) = test_ws_and_db();
     assert_eq!(saved_state(&conn), Saved::default());
-    set_meta(&conn, STATE_KEY, "not json").unwrap();
-    assert_eq!(saved_state(&conn), Saved::default());
-    set_meta(&conn, STATE_KEY, r#"{"hosts":{"h":{"status":"degraded","since_ms":5}}}"#).unwrap();
+    assert_eq!(Saved::default().version, SAVED_VERSION);
+    for bad in ["not json", "[]", "7", "null", r#"{"version":2,"hosts":7}"#, r#"{"h":7}"#, r#"{"version":99,"hosts":{"h":{"status":"degraded"}}}"#] {
+        set_meta(&conn, STATE_KEY, bad).unwrap();
+        assert_eq!(saved_state(&conn), Saved::default(), "{bad}");
+    }
+    // This form.
+    set_meta(&conn, STATE_KEY, r#"{"version":2,"hosts":{"h":{"status":"degraded","since_ms":5}}}"#).unwrap();
     let s = saved_state(&conn);
     assert_eq!(s.hosts["h"], HostState { status: "degraded".into(), since_ms: 5, ..Default::default() });
     assert!(s.outbox.is_empty());
+    assert_eq!(parse_saved(&serde_json::to_string(&s).unwrap()), s, "what is written is read back the same");
+
+    // The first form was the hosts map alone (review 2238). Its open episodes, their baselines and who was alerted
+    // are kept, even for a host called "hosts" or "version".
+    let first = r#"{"oliver":{"status":"degraded","since_ms":1000,"baseline":180.0,"missing_alerted":false,"alerted_peer":"claude"},
+        "hosts":{"status":"missing","since_ms":2000,"baseline":null,"missing_alerted":true},
+        "version":{"status":"ok","since_ms":0,"baseline":null,"missing_alerted":false}}"#;
+    let s = parse_saved(first);
+    assert_eq!(s.version, SAVED_VERSION);
+    assert_eq!(s.hosts.keys().map(String::as_str).collect::<Vec<_>>(), ["hosts", "oliver", "version"]);
+    assert_eq!(s.hosts["oliver"], HostState { status: "degraded".into(), since_ms: 1000, baseline: Some(180.0), alerted_peer: Some("claude".into()), ..Default::default() });
+    assert!(s.hosts["hosts"].missing_alerted && s.outbox.is_empty());
+
+    // An upgrade in the middle of an episode: oliver was already degraded and alerted under the first form. The first
+    // pass of this version keeps the episode (no second alert, no new 30 minute wait) and writes this form.
+    slow_oliver(&ext);
+    set_meta(&conn, STATE_KEY, &format!(r#"{{"oliver":{{"status":"degraded","since_ms":{},"baseline":180.0,"missing_alerted":false,"alerted_peer":"claude"}}}}"#, NOW - 20 * MIN_MS)).unwrap();
+    assert!(evaluate_at(&ws, &conn, &ext, NOW).unwrap().is_empty());
+    assert!(mail_rows(&conn).is_empty());
+    assert_eq!(status_of(&health(&ws, &conn), "oliver"), "degraded");
+    let raw: serde_json::Value = serde_json::from_str(&get_meta(&conn, STATE_KEY).unwrap()).unwrap();
+    assert_eq!(raw["version"], 2);
+    assert_eq!((&raw["hosts"]["oliver"]["status"], &raw["hosts"]["oliver"]["since_ms"], &raw["hosts"]["oliver"]["alerted_peer"]), (&serde_json::json!("degraded"), &serde_json::json!(NOW - 20 * MIN_MS), &serde_json::json!("claude")));
+    // Its recovery note then goes to the coordinator the first form recorded.
+    for m in [45, 50, 55, 60, 65, 70] {
+        evaluate_at(&ws, &conn, &ext, NOW + m * MIN_MS).unwrap();
+    }
+    let rows = mail_rows(&conn);
+    assert_eq!(rows.iter().map(|r| (r.0.as_str(), r.1.as_str(), r.4.as_str())).collect::<Vec<_>>(), [("watchdog", "claude", "GPU telemetry recovered: maxq"), ("claude", "operator", "[GPU telemetry — automated] GPU telemetry recovered: maxq")]);
+}
+
+#[test]
+fn each_alert_marks_only_its_own_hosts_with_its_coordinator() {
+    // One pass finds two things: emu, new, goes missing (to the duty steward), and oliver, degraded since earlier and
+    // alerted to `first`, goes missing too (to `first`). Run it with each coordinator as `first`, so that in one of
+    // the two runs `first` is not the duty steward (review 2238).
+    let mut differed = 0;
+    for first in ["agy", "claude"] {
+        let (_d, ws, conn, ext) = test_ws_and_db();
+        steady(&ext, &["local", "kiwi"], NOW);
+        steady(&ext, &["emu", "oliver"], NOW - 10 * MIN_MS);
+        let before = Saved { hosts: State::from([("oliver".to_string(), HostState { status: "degraded".into(), since_ms: NOW - HOUR_MS, baseline: Some(180.0), alerted_peer: Some(first.to_string()), ..Default::default() })]), ..Default::default() };
+        set_meta(&conn, STATE_KEY, &serde_json::to_string(&before).unwrap()).unwrap();
+        let changes = evaluate_at(&ws, &conn, &ext, NOW).unwrap();
+        assert_eq!(changes.iter().map(|c| (c.health.host.as_str(), c.change, c.was.as_str())).collect::<Vec<_>>(), [("emu", Change::Missing, "ok"), ("oliver", Change::Missing, "degraded")]);
+        let rows = mail_rows(&conn);
+        let to_peers: Vec<(String, String)> = rows.iter().filter(|r| r.0 == "watchdog").map(|r| (r.1.clone(), r.4.clone())).collect();
+        let s = saved_state(&conn);
+        let steward = s.hosts["emu"].alerted_peer.clone().expect("emu's alert went to someone");
+        assert_eq!(s.hosts["oliver"].alerted_peer.as_deref(), Some(first), "oliver stays with the coordinator that got its first alert");
+        if steward == first {
+            // Same coordinator: one message about both.
+            assert_eq!(to_peers, [(first.to_string(), "GPU telemetry missing: emu, maxq".to_string())]);
+            assert_eq!(rows.len(), 2);
+        } else {
+            differed += 1;
+            // Two coordinators: each gets a message about its own host only, and so does the operator in each thread.
+            let mut want = vec![(steward.clone(), "GPU telemetry missing: emu".to_string()), (first.to_string(), "GPU telemetry missing: maxq".to_string())];
+            want.sort();
+            let mut got = to_peers.clone();
+            got.sort();
+            assert_eq!(got, want);
+            assert_eq!(rows.len(), 4, "{rows:?}");
+            for (peer, host, other) in [(steward.as_str(), "- emu: missing.", "maxq"), (first, "- maxq (oliver in the telemetry DB): missing.", "emu:")] {
+                let bodies: Vec<String> = { let mut st = conn.prepare("SELECT body FROM messages WHERE to_peer = ?1 OR from_peer = ?1").unwrap(); st.query_map([peer], |r| r.get(0)).unwrap().map(|r| r.unwrap()).collect() };
+                assert_eq!(bodies.len(), 2);
+                assert!(bodies.iter().all(|b| b.contains(host) && !b.contains(other)), "{peer}: {bodies:?}");
+            }
+        }
+        // Both come back. Each note goes where that host's alert went.
+        for h in ["local", "kiwi", "emu", "oliver"] {
+            fill(&ext, h, NOW, NOW + 60 * MIN_MS, 20, 1);
+        }
+        for m in [35, 40, 45, 50] {
+            evaluate_at(&ws, &conn, &ext, NOW + m * MIN_MS).unwrap();
+        }
+        let notes: Vec<(String, String)> = mail_rows(&conn).into_iter().filter(|r| r.0 == "watchdog" && r.2 == "status").map(|r| (r.1, r.4)).collect();
+        let mut want = if steward == first { vec![(first.to_string(), "GPU telemetry recovered: emu, maxq".to_string())] } else { vec![(steward.clone(), "GPU telemetry recovered: emu".to_string()), (first.to_string(), "GPU telemetry recovered: maxq".to_string())] };
+        want.sort();
+        let mut got = notes;
+        got.sort();
+        assert_eq!(got, want);
+    }
+    assert_eq!(differed, 1, "one of the two runs had two coordinators");
 }
 
 /// The three-host fixture of the 2026-12-12 case: "oliver" (maxq) slows to one sample every 75 s from 40 minutes
