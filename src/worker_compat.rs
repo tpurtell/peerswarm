@@ -35,7 +35,12 @@ use std::time::{Duration, Instant};
 pub const REMOTE_PROTOCOL_VERSION: u32 = 1;
 
 /// Capabilities implemented by this binary when acting as a remote worker.
-pub const WORKER_COMPAT_FEATURES: &[&str] = &["remote_unit_v1", "worker_startup_verify_v1"];
+pub const WORKER_COMPAT_FEATURES: &[&str] = &[
+    "remote_unit_v1",
+    "worker_startup_verify_v1",
+    // Optional seeding preflight (#670), independent of remote job dispatch.
+    "gc_placement_freeze_v1",
+];
 
 /// Capabilities required by this coordinator before dispatching any remote durable job.
 pub const REQUIRED_WORKER_FEATURES: &[&str] = &["remote_unit_v1", "worker_startup_verify_v1"];

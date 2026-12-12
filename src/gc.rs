@@ -391,12 +391,14 @@ pub(crate) const SHARED_CACHE_STORES: &[&str] = &[
     "wip-run", "wip-slots", "git-mirrors", "gate-venv", "export-cache", "export-workers",
     "native-store", "ocr-runs", "run-config", "targets", "tests", "tmp", "hwq", "bench",
     "fidelity", "fidelity-publications", "console", "instances", "placement-inputs", "v4-placement-inputs",
+    "placement-groups", "placement-sets",
 ];
 /// Shared stores under `caches/builds/` (from cache-gc, prune-placement-inputs, wip.sh, cuteafd-dev.sh
 /// and the corpus/release scripts): hard-protected, never a `builds` candidate. `wip-<instance>`
 /// (wip.sh `WIP_INSTANCE`) is protected too.
 const PROTECTED_BUILD_STORES: &[&str] = &[
-    "compiler-cache", "codex-runs", "placement-inputs", "v4-placement-inputs", "wip", "wip-dev-image",
+    "compiler-cache", "codex-runs", "placement-inputs", "v4-placement-inputs",
+    "placement-groups", "placement-sets", "wip", "wip-dev-image",
     "dev-cache-fallback", "long-context-bank", "release-inventory",
 ];
 /// A recent-change reason, which naming a worktree to remove waives (and only that reason).
@@ -657,6 +659,8 @@ const RECORDED_FILE_MAX_BYTES: u64 = 64 << 20;
 struct PublicationRefs {
     /// Absolute path under the cache root -> the publication naming it.
     paths: Vec<(PathBuf, String)>,
+    /// Full SparkInfer revisions recorded by frozen sets (#670).
+    revisions: HashSet<String>,
     /// sha256 -> what records it.
     shas: std::collections::HashMap<String, String>,
 }
@@ -668,6 +672,13 @@ impl PublicationRefs {
         for (p, by) in &self.paths {
             if p.starts_with(canon) {
                 add(format!("used by placement-inputs publication {by} (it names {})", p.display()));
+            }
+        }
+        if let Some(name) = canon.file_name() {
+            for token in name.to_string_lossy().to_ascii_lowercase().split(|c: char| !c.is_ascii_hexdigit()) {
+                if (8..=40).contains(&token.len()) && self.revisions.iter().any(|rev| rev.starts_with(token)) {
+                    add(format!("placement-sets references SparkInfer revision {token}"));
+                }
             }
         }
         if !self.shas.is_empty() {
@@ -739,8 +750,12 @@ fn load_publication_refs(caches: &Path) -> Result<PublicationRefs, String> {
             }
         }
     }
+    frozen_sets::collect(&caches.join("builds"), &mut refs)
+        .map_err(|e| format!("cannot establish frozen placement references: {e:#}"))?;
     Ok(refs)
 }
+
+mod frozen_sets;
 
 /// `p` with its longest existing prefix resolved through symlinks and the rest appended unchanged, so
 /// `<alias>/missing-file` (alias a symlink to a packet) still points into the packet. `None` when no
@@ -942,6 +957,9 @@ fn hard_protected(ws: &Workspace, pins: &Result<Vec<PathBuf>, String>, p: &Path)
     whole.extend(PROTECTED_BUILD_STORES.iter().map(|s| caches.join("builds").join(s)));
     whole.extend(SHARED_CACHE_STORES.iter().filter(|s| !matches!(**s, "builds" | "wip-run" | "kache")).map(|s| caches.join(s)));
     if let Ok(rel) = p.strip_prefix(caches.join("builds")) {
+        if rel.components().next().is_some_and(|c| c.as_os_str().to_string_lossy().starts_with("pmul399-")) {
+            return Some("protects frozen PMUL packet (#670)".into());
+        }
         if rel.components().next().is_some_and(|c| c.as_os_str().to_string_lossy().starts_with("wip-")) {
             return Some("protects a wip.sh instance root (builds/wip-<instance>)".into());
         }
@@ -2527,6 +2545,74 @@ mod tests {
         }
         // Paths outside the cache root are not affected by it.
         assert!(why(&ws.work_dir).iter().all(|r| !r.contains("placement-inputs")));
+    }
+
+    #[test]
+    fn test_item670_freeze_and_external_evidence() {
+        use sha2::{Digest, Sha256};
+        use std::fs;
+        let _serial = one_at_a_time();
+        let (_t, ws, conn) = scratch_ws(false);
+        let builds = ws.caches_dir.join("builds");
+        let sets = builds.join("placement-sets/sets");
+        let pending = sets.join(".pending-x");
+        let key = "a".repeat(32);
+        let worker = builds.join("custom-worker");
+        let fork = builds.join("fork-ABCDEF01-objects");
+        let stale = builds.join("unrelated");
+        for dir in [&pending, &worker, &fork, &stale] {
+            fs::create_dir_all(dir).unwrap();
+            age(dir, 10);
+        }
+        for name in ["placement-inputs", "v4-placement-inputs", "placement-groups", "placement-sets", "pmul399-packet"] {
+            let path = builds.join(name);
+            fs::create_dir_all(&path).unwrap();
+            assert!(hard_protected(&ws, &Ok(vec![]), &path.join("staging/child")).is_some(), "{name}");
+        }
+        let marker = pending.join("SET.json");
+        let digest = format!("{:x}", Sha256::digest(b"{}"));
+        let manifest = worker.join("PROGRAMS.json");
+        fs::write(&manifest, "{}").unwrap();
+        age(&manifest, 10);
+        age(&worker, 10);
+        let data = serde_json::json!({
+            "schema": 1, "required_features": [], "revision": "abcdef01".repeat(5),
+            "set_xxh128": key, "pmul_aot_inputs": {
+                "sm120": "b".repeat(64), "sm121": "c".repeat(64), "worker_union": digest
+            }
+        });
+        let load = || load_publication_refs(&ws.caches_dir);
+        fs::write(sets.join(format!(".{key}.lock")), "").unwrap();
+        assert!(load().unwrap().shas.is_empty());
+        fs::write(&marker, "{").unwrap();
+        assert!(load().unwrap().shas.is_empty());
+        fs::write(&marker, data.to_string()).unwrap();
+        let refs = load().unwrap();
+        assert!(refs.reasons(&worker).iter().any(|r| r.contains(".pending-x") && r.contains("worker_union")));
+        assert!(!refs.reasons(&fork).is_empty());
+        fs::rename(&pending, sets.join(&key)).unwrap();
+        let actor = Actor::new(&ws, "operator-ui", None).unwrap();
+        apply(&ws, &conn, "h", &["builds"], 3, &actor, &quiet()).unwrap();
+        assert!(worker.exists() && fork.exists() && !stale.exists());
+
+        let sealed = sets.join(key).join("SET.json");
+        let valid = data.to_string();
+        for bad in [valid.replace("{", r#"{"schema":1,"schema":1,"#),
+                    valid.replace(r#""schema":1"#, r#""schema":2"#),
+                    valid.replace("worker_union", "other"), valid.replace(&digest, "abc"),
+                    valid.replace(&"a".repeat(32), &"b".repeat(32)),
+                    valid.replace("[]", r#"["unknown"]"#)] {
+            fs::write(&sealed, &bad).unwrap();
+            assert!(load().is_err(), "{bad}");
+        }
+        fs::remove_file(&sealed).unwrap();
+        assert!(load().is_err());
+        std::os::unix::fs::symlink(&manifest, &sealed).unwrap();
+        assert!(load().is_err());
+        fs::create_dir(&stale).unwrap();
+        age(&stale, 10);
+        apply(&ws, &conn, "h", &["builds"], 3, &actor, &quiet()).unwrap();
+        assert!(stale.exists());
     }
 
     /// Container mounts: a mount of the repo, state or cache root (or above them) is broad context and
