@@ -227,3 +227,5 @@ fallback = []
 # host = "build-box"
 # role = "build-worker"
 # watch_paths = ["~/Developer/my-project/peerswarm.state"]
+# health_probe = true   # probe the GPU driver path every 5 min over SSH and alert once per episode (never restarts)
+# gpu_lock = "build-box" # the [resources] lock the hourly GPU benchmark waits for (default: the lock named like the host)

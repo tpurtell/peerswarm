@@ -470,7 +470,7 @@ pub fn build_chat_push_payload(from_peer: &str, preview: &str, message_id: i64) 
         .join(" ");
     let is_colab_watchdog = clean.starts_with("[Colab Watchdog")
         || clean.starts_with("[Automated alert from PeerSwarm Colab Watchdog");
-    let is_gpu_telemetry = clean.starts_with(crate::telemetry_cadence::OPERATOR_SUBJECT_TAG);
+    let automated = crate::telemetry_cadence::source_of(&clean);
     let body = if clean.chars().count() > 140 {
         let cut: String = clean.chars().take(139).collect();
         format!("{}…", cut.trim_end())
@@ -479,8 +479,8 @@ pub fn build_chat_push_payload(from_peer: &str, preview: &str, message_id: i64) 
     };
     let title = if is_colab_watchdog {
         "Colab Watchdog (automated)".to_string()
-    } else if is_gpu_telemetry {
-        "GPU telemetry (automated)".to_string()
+    } else if let Some(src) = automated {
+        src.push_title.to_string()
     } else {
         format!("{from_peer} replied")
     };

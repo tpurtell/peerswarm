@@ -17,6 +17,7 @@ pub mod exclusive_hosts;
 pub mod gc;
 pub mod host_detail;
 pub mod host_gc;
+pub mod host_health;
 pub mod github;
 pub mod github_intake;
 mod github_pr_proof;
@@ -244,6 +245,10 @@ fn run_worker(ws: &Workspace, json_mode: bool, command: Commands) -> Result<i32>
         }
         Commands::Disk { .. } => {
             ws.ensure_coordinator("disk")?;
+            unreachable!()
+        }
+        Commands::HostHealth { .. } => {
+            ws.ensure_coordinator("host-health")?;
             unreachable!()
         }
         Commands::Budget { .. } => {
@@ -3114,6 +3119,77 @@ pub fn run(cli: Cli) -> Result<i32> {
                         }
                     }
                 }
+            }
+            Ok(0)
+        }
+
+        Commands::HostHealth { probe: Some(host), bench } => {
+            let conn = db::open_workspace_db(&ws)?;
+            let Some((_, lock)) = host_health::probe_hosts(&ws).into_iter().find(|(h, _)| *h == host) else {
+                anyhow::bail!("'{host}' is not a [[remote_hosts]] entry with health_probe = true");
+            };
+            let mut note = None;
+            let lease = if bench {
+                match lock.as_deref().map(|l| host_health::try_lease(&ws, l)) {
+                    Some(Ok(lease)) => Some(lease),
+                    Some(Err(why)) => {
+                        note = Some(why);
+                        None
+                    }
+                    None => {
+                        note = Some("no GPU lock is configured for this host".into());
+                        None
+                    }
+                }
+            } else {
+                None
+            };
+            let ssh = std::env::var("PEERSWARM_SSH").ok().filter(|s| !s.trim().is_empty()).unwrap_or_else(|| "ssh".into());
+            let outcome = host_health::run_probe(&ssh, &host, lease.is_some(), std::time::Instant::now() + std::time::Duration::from_secs(110));
+            drop(lease);
+            let prev = host_health::load(&conn).hosts.get(&host).cloned().unwrap_or_default();
+            let (findings, metrics, bench_rec, _) = host_health::assess(&prev, &outcome, chrono::Utc::now().timestamp_millis());
+            let report = match &outcome {
+                host_health::Outcome::Report(r) => serde_json::to_value(r)?,
+                host_health::Outcome::Failed(why) => serde_json::json!({ "failed": why }),
+            };
+            let out = serde_json::json!({
+                "host": host, "bad": !findings.is_empty(), "findings": findings.iter().map(|f| &f.text).collect::<Vec<_>>(),
+                "metrics": metrics, "bench": bench_rec, "bench_note": note, "report": report,
+            });
+            println!("{}", serde_json::to_string_pretty(&out)?);
+            Ok(if findings.is_empty() { 0 } else { 1 })
+        }
+
+        Commands::HostHealth { .. } => {
+            let conn = db::open_workspace_db(&ws)?;
+            let saved = host_health::load(&conn);
+            let now_ms = chrono::Utc::now().timestamp_millis();
+            let hosts: Vec<serde_json::Value> = host_health::probe_hosts(&ws)
+                .into_iter()
+                .map(|(h, lock)| {
+                    let st = saved.hosts.get(&h).cloned().unwrap_or_default();
+                    let (status, v) = host_health::view(&st, now_ms);
+                    if json_mode {
+                        serde_json::json!({ "host": h, "gpu_lock": lock, "status": if st.checked_ms > 0 { status } else { "not probed yet".into() }, "health": v })
+                    } else {
+                        let lock = lock.as_deref().unwrap_or("none");
+                        if st.checked_ms == 0 {
+                            println!("{h}: not probed yet (GPU lock {lock})");
+                        } else {
+                            println!("{h}: {status} (last probe {}, GPU lock {lock})", v.checked_at);
+                        }
+                        for e in &v.evidence {
+                            println!("  - {e}");
+                        }
+                        serde_json::Value::Null
+                    }
+                })
+                .collect();
+            if json_mode {
+                println!("{}", serde_json::to_string_pretty(&serde_json::json!({ "hosts": hosts, "outbox": saved.outbox.len() }))?);
+            } else if hosts.is_empty() {
+                println!("No [[remote_hosts]] entry has health_probe = true.");
             }
             Ok(0)
         }

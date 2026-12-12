@@ -719,7 +719,7 @@ fn a_missing_host_alerts_once_and_keeps_a_place_on_the_page() {
     // samples only: each still gets an entry, with its status and no numbers, so neither is dropped (review 2230).
     let reporting = vec![ExternalHostTelemetry {
         host: "raptor".into(), cpu_pct: Some(12.0), ram_available_gib: Some(100.0), ram_total_gib: Some(252.0),
-        disks: Vec::new(), updated_ts_ms: NOW, telemetry_status: None, telemetry_cadence: None,
+        disks: Vec::new(), updated_ts_ms: NOW, telemetry_status: None, telemetry_cadence: None, host_health_status: None, host_health: None,
     }];
     let hosts = annotate(&ws, reporting, &health(&ws, &conn));
     let v = serde_json::to_value(&hosts).unwrap();
@@ -767,7 +767,7 @@ fn nothing_is_checked_when_it_is_turned_off_or_there_is_no_db() {
     assert!(evaluate(&ws, &conn).unwrap().is_empty());
     assert!(mail_rows(&conn).is_empty());
     // An entry with nothing checked serializes with no telemetry fields at all.
-    let plain = ExternalHostTelemetry { host: "raptor".into(), cpu_pct: None, ram_available_gib: None, ram_total_gib: None, disks: Vec::new(), updated_ts_ms: 1, telemetry_status: None, telemetry_cadence: None };
+    let plain = ExternalHostTelemetry { host: "raptor".into(), cpu_pct: None, ram_available_gib: None, ram_total_gib: None, disks: Vec::new(), updated_ts_ms: 1, telemetry_status: None, telemetry_cadence: None, host_health_status: None, host_health: None };
     let v = serde_json::to_value(&plain).unwrap();
     assert!(v.get("telemetry_status").is_none() && v.get("telemetry_cadence").is_none(), "{v}");
 }

@@ -6542,6 +6542,11 @@ pub struct ExternalHostTelemetry {
     pub telemetry_status: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub telemetry_cadence: Option<crate::telemetry_cadence::CadenceView>,
+    /// #677: `ok` or `degraded`, from the host health probe (`[[remote_hosts]] health_probe`). Absent when not probed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub host_health_status: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub host_health: Option<crate::host_health::HealthView>,
 }
 
 pub(crate) fn expand_tilde(raw: &str) -> PathBuf {
@@ -6711,6 +6716,8 @@ pub fn read_external_host_telemetry(ws: &Workspace) -> Vec<ExternalHostTelemetry
                         updated_ts_ms: r.4,
                         telemetry_status: None,
                         telemetry_cadence: None,
+                        host_health_status: None,
+                        host_health: None,
                     },
                 );
             }
@@ -6744,6 +6751,8 @@ pub fn read_external_host_telemetry(ws: &Workspace) -> Vec<ExternalHostTelemetry
                     updated_ts_ms: r.4,
                     telemetry_status: None,
                     telemetry_cadence: None,
+                    host_health_status: None,
+                    host_health: None,
                 });
                 entry.disks.push(ExternalHostDisk {
                     path: r.1,

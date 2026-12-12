@@ -67,6 +67,37 @@ const MIN_MS: i64 = 60_000;
 /// The subject of the operator's copy starts with this. `push::build_chat_push_payload` titles the alert from it.
 pub const OPERATOR_SUBJECT_TAG: &str = "[GPU telemetry — automated]";
 
+/// A check that sends automated host messages through the outbox below: this one, and the host health probe (#677).
+#[derive(Debug, PartialEq, Eq)]
+pub struct AlertSource {
+    /// The operator's copy's subject starts with this.
+    pub tag: &'static str,
+    /// The push title for the operator's copy.
+    pub push_title: &'static str,
+    /// Named in the operator's copy: "[Automated alert from PeerSwarm's {check}, ...]".
+    pub check: &'static str,
+    /// Each copy's fixed mail id starts with this.
+    pub id_prefix: &'static str,
+    /// The swarm log area.
+    pub log_area: &'static str,
+}
+
+pub const CADENCE: AlertSource = AlertSource {
+    tag: OPERATOR_SUBJECT_TAG,
+    push_title: "GPU telemetry (automated)",
+    check: "GPU telemetry check",
+    id_prefix: "telemetry-cadence",
+    log_area: "telemetry",
+};
+
+/// Every source, for the mail preview and the push title.
+pub const SOURCES: [&AlertSource; 2] = [&CADENCE, &crate::host_health::SOURCE];
+
+/// The source whose operator subject tag starts `subject`, if any.
+pub fn source_of(subject: &str) -> Option<&'static AlertSource> {
+    SOURCES.into_iter().find(|s| subject.starts_with(s.tag))
+}
+
 /// What the telemetry DB holds for one host, by the name the DB uses.
 #[derive(Debug, Clone, PartialEq)]
 pub struct HostSamples {
@@ -429,26 +460,30 @@ pub fn evaluate_with(ws: &Workspace, conn: &Connection, ext_path: &Path, now_ms:
             next.outbox.push(owed);
         }
     }
-    next.outbox.retain(|o| {
-        let keep = now_ms - o.created_ms <= RETRY_HOURS * HOUR_MS;
-        if !keep {
-            append_swarm_log(ws, "WARN", "telemetry", &format!("gave up sending '{}' after {RETRY_HOURS} h", o.subject));
-        }
-        keep
-    });
+    expire_outbox(ws, &CADENCE, &mut next.outbox, now_ms);
     // The new state and what is owed are saved before anything is sent. If this fails, nothing was sent and the next
     // pass finds the same changes again.
     if next != prev || unreadable {
         set_meta(conn, STATE_KEY, &serde_json::to_string(&next)?)?;
     }
     save(ws, &health, true);
-    deliver(ws, conn, &mut next, send);
+    if deliver_outbox(ws, &CADENCE, &mut next.outbox, send) {
+        if let Err(err) = serde_json::to_string(&next).map_err(anyhow::Error::from).and_then(|s| set_meta(conn, STATE_KEY, &s)) {
+            append_swarm_log(ws, "WARN", "telemetry", &format!("cadence state not saved after sending: {err}"));
+        }
+    }
     Ok(changes)
 }
 
 /// The two copies of one owed message. Their ids are fixed, and the mail system keeps one row per id and recipient.
 pub fn copies(o: &Owed) -> [Outgoing; 2] {
+    copies_from(&CADENCE, o)
+}
+
+/// `copies` for any source.
+pub fn copies_from(src: &AlertSource, o: &Owed) -> [Outgoing; 2] {
     let Owed { peer, alert, subject, body, key, .. } = o;
+    let AlertSource { tag, check, id_prefix, .. } = src;
     [
         // The coordinator is woken by the alert; the note that it cleared is quiet status mail.
         Outgoing {
@@ -459,22 +494,22 @@ pub fn copies(o: &Owed) -> [Outgoing; 2] {
             subject: subject.clone(),
             body: body.clone(),
             push: *alert,
-            client_id: format!("telemetry-cadence-{key}-peer"),
+            client_id: format!("{id_prefix}-{key}-peer"),
         },
         Outgoing {
             from: peer.clone(),
             to: "operator".into(),
             kind: "chat",
             priority: if *alert { "high" } else { "normal" },
-            subject: format!("{OPERATOR_SUBJECT_TAG} {subject}"),
-            body: format!("[Automated alert from PeerSwarm's GPU telemetry check, sent through {peer}'s chat thread. {peer} did not write it.]\n\n{body}"),
+            subject: format!("{tag} {subject}"),
+            body: format!("[Automated alert from PeerSwarm's {check}, sent through {peer}'s chat thread. {peer} did not write it.]\n\n{body}"),
             push: *alert,
-            client_id: format!("telemetry-cadence-{key}-operator"),
+            client_id: format!("{id_prefix}-{key}-operator"),
         },
     ]
 }
 
-fn send_copy(ws: &Workspace, conn: &Connection, c: &Outgoing) -> Result<()> {
+pub(crate) fn send_copy(ws: &Workspace, conn: &Connection, c: &Outgoing) -> Result<()> {
     mail::send_mail_ext(
         ws,
         conn,
@@ -497,28 +532,41 @@ fn send_copy(ws: &Workspace, conn: &Connection, c: &Outgoing) -> Result<()> {
     .map(|_| ())
 }
 
-/// Send every copy that is still owed, and save which arrived. A copy that fails stays owed for the next pass. If the
-/// save fails, the next pass sends the copy again under the same id, which adds nothing.
-fn deliver(ws: &Workspace, conn: &Connection, saved: &mut Saved, send: &mut dyn FnMut(&Outgoing) -> Result<()>) {
-    let before = saved.outbox.clone();
-    for o in saved.outbox.iter_mut() {
-        let [to_peer, to_operator] = copies(o);
+/// Send every copy that is still owed and mark which arrived. A copy that fails stays owed for the next pass. Returns
+/// whether the outbox changed, so the caller saves it. If that save fails, the next pass sends the copy again under the
+/// same id, which adds nothing.
+pub(crate) fn deliver_outbox(ws: &Workspace, src: &AlertSource, outbox: &mut Vec<Owed>, send: &mut dyn FnMut(&Outgoing) -> Result<()>) -> bool {
+    let before = outbox.clone();
+    for o in outbox.iter_mut() {
+        let [to_peer, to_operator] = copies_from(src, o);
         for (copy, sent) in [(to_peer, &mut o.peer_sent), (to_operator, &mut o.operator_sent)] {
             if *sent {
                 continue;
             }
             match send(&copy) {
                 Ok(()) => *sent = true,
-                Err(err) => append_swarm_log(ws, "WARN", "telemetry", &format!("cadence mail to {} failed, will retry: {err}", copy.to)),
+                Err(err) => append_swarm_log(ws, "WARN", src.log_area, &format!("{} mail to {} failed, will retry: {err}", src.check, copy.to)),
             }
         }
     }
-    saved.outbox.retain(|o| !(o.peer_sent && o.operator_sent));
-    if saved.outbox != before {
-        if let Err(err) = serde_json::to_string(&*saved).map_err(anyhow::Error::from).and_then(|s| set_meta(conn, STATE_KEY, &s)) {
-            append_swarm_log(ws, "WARN", "telemetry", &format!("cadence state not saved after sending: {err}"));
+    outbox.retain(|o| !(o.peer_sent && o.operator_sent));
+    *outbox != before
+}
+
+/// Drop owed messages older than `RETRY_HOURS`, with a log line for each.
+pub(crate) fn expire_outbox(ws: &Workspace, src: &AlertSource, outbox: &mut Vec<Owed>, now_ms: i64) {
+    outbox.retain(|o| {
+        let keep = now_ms - o.created_ms <= RETRY_HOURS * HOUR_MS;
+        if !keep {
+            append_swarm_log(ws, "WARN", src.log_area, &format!("gave up sending '{}' after {RETRY_HOURS} h", o.subject));
         }
-    }
+        keep
+    });
+}
+
+/// The duty steward, or master when none can be picked. A new episode's alert goes to it.
+pub(crate) fn duty_steward(ws: &Workspace, conn: &Connection) -> String {
+    crate::schedule::select_duty_steward(ws, conn, &[]).map(|c| c.peer_id).unwrap_or_else(|_| ws.config.project.master.clone())
 }
 
 /// Each host's result for the dashboard: the saved one while it is fresh, otherwise a new reading that changes no
@@ -568,6 +616,8 @@ pub fn annotate(ws: &Workspace, mut hosts: Vec<ExternalHostTelemetry>, health: &
                 updated_ts_ms: h.last_sample_ts_ms,
                 telemetry_status: Some(h.status.clone()),
                 telemetry_cadence: Some(view),
+                host_health_status: None,
+                host_health: None,
             });
         }
     }
@@ -575,9 +625,9 @@ pub fn annotate(ws: &Workspace, mut hosts: Vec<ExternalHostTelemetry>, health: &
     hosts
 }
 
-/// `host_telemetry` as the snapshot and `GET /api/hosts` serve it.
+/// `host_telemetry` as the snapshot and `GET /api/hosts` serve it, with the host health probe's fields (#677).
 pub fn host_telemetry(ws: &Workspace, conn: &Connection) -> Vec<ExternalHostTelemetry> {
-    annotate(ws, crate::usage::read_external_host_telemetry(ws), &health(ws, conn))
+    crate::host_health::annotate(ws, conn, annotate(ws, crate::usage::read_external_host_telemetry(ws), &health(ws, conn)))
 }
 
 fn span(ms: i64) -> String {
@@ -625,9 +675,7 @@ fn subject(ws: &Workspace, changes: &[&Transition], word: &str) -> String {
 /// coordinator for the hosts already in an episode (degraded to missing, or back to ok), to the coordinator that got
 /// that episode's alert. Each message comes with the hosts (by the DB's names) it is about.
 fn messages(ws: &Workspace, conn: &Connection, changes: &[Transition], hosts_seen: usize, now_ms: i64) -> Vec<(Owed, Vec<String>)> {
-    let steward = crate::schedule::select_duty_steward(ws, conn, &[])
-        .map(|c| c.peer_id)
-        .unwrap_or_else(|_| ws.config.project.master.clone());
+    let steward = duty_steward(ws, conn);
     let source = ws.config.telemetry.external_gpu_db.clone().unwrap_or_default();
     let mut groups: BTreeMap<(bool, String), Vec<&Transition>> = BTreeMap::new();
     for t in changes {

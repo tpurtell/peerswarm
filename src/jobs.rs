@@ -3532,7 +3532,7 @@ fn child_exited_without_reaping(pid: u32) -> std::io::Result<bool> {
 /// - When `abort_on_overflow` is true and either stream reaches `max_bytes` (passed as `MAX + 1`),
 ///   immediately kills `-pgid`, reaps `child`, and returns `BoundedSshOutcome::OutputExceeded`.
 #[allow(clippy::too_many_arguments)]
-fn wait_child_with_output_bounded_inner(
+pub(crate) fn wait_child_with_output_bounded_inner(
     mut child: Child,
     pgid: i32,
     deadline: Instant,

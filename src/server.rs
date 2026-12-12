@@ -218,6 +218,14 @@ pub fn run_server(ws: Workspace, opts: ServeOptions) -> Result<()> {
         thread::spawn(move || crate::colab::run_poller_loop(&colab_ws, &colab_stop, &colab_ver));
     }
 
+    // #677: the host health probe, for `[[remote_hosts]]` with `health_probe = true`. SSH calls take seconds, so it has
+    // its own thread instead of a step in the collector's pass.
+    if ws.config.remote_hosts.iter().any(|h| h.health_probe) {
+        let hh_ws = ws.clone();
+        let hh_stop = Arc::clone(&stop);
+        thread::spawn(move || crate::host_health::run_loop(&hh_ws, &hh_stop));
+    }
+
     let ocr_worker = spawn_background_models(&ws, &opts, &stop, &version);
 
     let host = hostname_string();
@@ -1725,7 +1733,8 @@ pub(crate) fn handle_connection(
     }
 
     if path == "/api/hosts" {
-        // #676: the snapshot's `host_telemetry`, each host with `telemetry_status` and `telemetry_cadence`.
+        // #676: the snapshot's `host_telemetry`, each host with `telemetry_status` and `telemetry_cadence`, and (#677) the
+        // probed hosts with `host_health_status` and `host_health`.
         let body = serde_json::json!({ "hosts": crate::telemetry_cadence::host_telemetry(&ws, &conn), "generated_at": now_iso() });
         return write_response_with_opt_cookie(&mut stream, 200, "OK", "application/json", body.to_string().as_bytes(), accept_gzip, renew_cookie.as_deref());
     }
@@ -3458,6 +3467,7 @@ fn build_snapshot_variant(ws: &Workspace, variant: snapshot_hub::Variant) -> Res
         "job.retry_chain",
         "host.detail",
         "host.telemetry_status",
+        "host.health_status",
         "host.cleanup.remote",
         "host.cleanup.fleet",
         "host.cleanup.allow_busy",

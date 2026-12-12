@@ -460,7 +460,7 @@ pub fn send_mail_with_attachments_and_context(
                     if input.kind == "chat" {
                         if input.allow_nudge {
                             let preview = if input.subject.starts_with("[Colab Watchdog")
-                                || input.subject.starts_with(crate::telemetry_cadence::OPERATOR_SUBJECT_TAG)
+                                || crate::telemetry_cadence::source_of(input.subject).is_some()
                             {
                                 input.subject
                             } else if input.body.trim().is_empty() {

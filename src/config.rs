@@ -1732,6 +1732,15 @@ pub struct RemoteHostConfig {
     /// or explicit `"legacy"` for hosts without a worker binary until their approved cutover).
     #[serde(default)]
     pub worker_compat: WorkerCompatPolicy,
+    /// #677: `peerswarm serve` probes this host's GPU driver path every 5 minutes over SSH (nvidia-smi and CUDA init
+    /// times, dmesg hang lines, stuck nvidia-smi) and, at most hourly while its GPU lock is free, runs a ~1 s GPU
+    /// benchmark. It alerts once per episode and never restarts anything. Default false.
+    #[serde(default)]
+    pub health_probe: bool,
+    /// The `[resources]` lock that guards this host's GPU, for the benchmark. Default: the lock named like the host,
+    /// if there is one; with no lock there is no benchmark.
+    #[serde(default)]
+    pub gpu_lock: Option<String>,
 }
 
 #[derive(Debug, Clone)]

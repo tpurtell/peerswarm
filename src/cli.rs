@@ -213,6 +213,17 @@ pub enum Commands {
         allow_busy: bool,
     },
 
+    /// Host health probe (#677): show each probed host's state, or probe one now (`--probe`; changes no state and
+    /// sends nothing). Hosts are `[[remote_hosts]]` with `health_probe = true`.
+    HostHealth {
+        /// Probe this host now and print what it found
+        #[arg(long)]
+        probe: Option<String>,
+        /// With --probe: also run the GPU benchmark, only if the host's GPU lock is free right now
+        #[arg(long, requires = "probe")]
+        bench: bool,
+    },
+
     /// Subscription quota budgets, token burn telemetry, GPU utilization, and scheduling advice
     Budget {
         /// Sync token JSONLs, sample local GPUs, and probe idle peers' `/usage` before reporting
