@@ -4269,13 +4269,15 @@ function hostQueue(h) { // what waits on this host: jobs that have not started, 
 // #676: how often a host's GPU samples arrive. The server says "ok", "degraded" or "missing" (telemetry_status) with the
 // measured and usual rates (telemetry_cadence). A server that sends neither gets no badge and no line.
 function hostCadence(t) {
-  const st = t && (t.telemetry_status === 'degraded' || t.telemetry_status === 'missing') ? t.telemetry_status : null, c = (t && t.telemetry_cadence) || null;
-  const n = (v) => v == null || !Number.isFinite(Number(v)) ? null : Math.round(Number(v));
-  const rate = c ? n(c.rate_per_hour) : null, usual = c ? n(c.baseline_per_hour) : null, last = c && c.last_sample_ts_ms ? new Date(Number(c.last_sample_ts_ms)).toISOString() : null;
+  const st = t && (t.telemetry_status === 'degraded' || t.telemetry_status === 'missing') ? t.telemetry_status : null, c = t && t.telemetry_cadence && typeof t.telemetry_cadence === 'object' ? t.telemetry_cadence : null;
+  // Every number and time from the server is checked before it is used: one bad value must not stop the Hosts page drawing.
+  const n = (v) => typeof v !== 'number' || !Number.isFinite(v) || v < 0 || v > 1e6 ? null : Math.round(v);
+  const when = (v) => { if (v == null || v === '' || typeof v === 'boolean') return null; const d = new Date(typeof v === 'number' ? v : String(v)); return Number.isNaN(d.getTime()) || d.getTime() <= 0 ? null : d.toISOString(); };
+  const rate = c ? n(c.rate_per_hour) : null, usual = c ? n(c.baseline_per_hour) : null, last = c ? when(typeof c.last_sample_ts_ms === 'string' ? Number(c.last_sample_ts_ms) : c.last_sample_ts_ms) : null, since = c && typeof c.since === 'string' ? when(c.since) : null;
   const rates = rate == null ? '' : `${rate} GPU samples an hour over the last ${n(c.window_mins) || 30} minutes${usual == null ? '' : `, usually ${usual}`}`;
   const text = st === 'missing' ? `No GPU sample from this host${last ? ` since ${clock(last)} (${agoWords(last)})` : ''}.`
-    : st === 'degraded' ? `${rates}.${c && c.since ? ` Slow since ${clock(c.since)} (${agoWords(c.since)}).` : ''}` : rates ? rates + '.' : '';
-  return { status: st, label: st ? 'telemetry ' + st : '', cls: st === 'missing' ? 'crit' : 'warn', text, known: !!(t && t.telemetry_status), last };
+    : st === 'degraded' ? `${rates || 'GPU samples from this host are arriving slowly'}.${since ? ` Slow since ${clock(since)} (${agoWords(since)}).` : ''}` : rates ? rates + '.' : '';
+  return { status: st, label: st ? 'telemetry ' + st : '', cls: st === 'missing' ? 'crit' : 'warn', text, known: !!(t && typeof t.telemetry_status === 'string'), last };
 }
 function hostBadge(t) { const c = hostCadence(t); return c.status ? `<span class="pill hbadge ${c.cls}" title="${esc(c.text)}">${esc(c.label)}</span>` : ''; }
 function hostTile(h) {

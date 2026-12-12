@@ -1,7 +1,8 @@
 //! GPU telemetry cadence (#676): notice when one host's samples slow down or stop.
 //!
 //! The external telemetry DB (`telemetry.external_gpu_db`, written by gpu-powerd-webui) is read only. For each host
-//! in its `samples` table this counts sample times (one per collector round, whatever the number of GPUs):
+//! in its `samples` table this counts sample times (one per collector round, whatever the number of GPUs). Samples
+//! dated after the time of the check are not read, so a wrong clock cannot add to a rate or hide a host that stopped.
 //!
 //! - **rate**: sample times in the last 30 minutes, as samples per hour.
 //! - **baseline**: the median of the host's own hourly counts over the 24 hours before that window (hours with no
@@ -9,16 +10,25 @@
 //!   baseline is capped at what the other hosts manage right now (the median of their rates, when at least two
 //!   others report). A slow collector is then not blamed on every host.
 //! - **missing**: no sample for more than 5 minutes.
-//! - **degraded**: the rate is under 50% of the baseline. It clears at 70% or more.
+//! - **degraded**: the rate has been under 50% of the baseline on every pass for 30 minutes. One pass at or over 50%
+//!   starts that count again, and so does a break of more than 10 minutes between passes (a stopped server).
 //!
-//! An episode starts when a host leaves `ok` and ends when it is back. One alert goes out when it starts (and one
-//! more if a degraded host then goes missing); one note goes out when it ends. Changes found in the same pass share
-//! one message. While an episode is open the host's baseline is the one from when it started, so a long episode
-//! cannot become the new normal. The state is one JSON value in `schema_meta`, so a restart sends nothing twice.
+//! An episode starts when a host leaves `ok`. From then on the host is judged against the baseline it had at that
+//! moment, whatever its own later hours or the other hosts do, so neither a long episode nor a slower fleet can make
+//! it look recovered. The episode ends when the host has reported at 70% of that baseline or more (or, with no
+//! baseline, has simply reported) on every pass for 10 minutes. Until then a host that reports is `degraded`.
+//!
+//! One alert goes out when an episode starts (and one more if a degraded host then goes missing); one note goes out
+//! when it ends, to the coordinator that got the alert. Changes found in the same pass share one message. Each
+//! message is saved with the state before it is sent, each recipient's copy is sent under its own fixed id, and a
+//! copy that fails is tried again on every pass for a day. So a failed send is not lost and a retry cannot repeat a
+//! copy that arrived. The state is one JSON value in `schema_meta`.
 //!
 //! Known limits: a host that degrades slowly for most of a day lowers its own baseline before it is flagged, unless
-//! the other hosts stay faster. If every host slows together, nothing is flagged. A host that leaves the DB's
-//! history (24 hours) while missing drops out with no note.
+//! the other hosts stay faster. If every host slows together, nothing is flagged. During an episode, if the whole
+//! fleet slows to under 70% of the baseline the episode started with, the host stays degraded until the fleet speeds
+//! up. A host whose clock is more than 5 minutes behind looks missing. A host that leaves the DB's history
+//! (24 hours) while missing drops out with no note.
 
 use crate::config::Workspace;
 use crate::db::{append_swarm_log, get_meta, set_meta};
@@ -39,6 +49,14 @@ pub const MIN_BASELINE_HOURS: usize = 3;
 pub const MISSING_AFTER_MINS: i64 = 5;
 pub const DEGRADED_BELOW: f64 = 0.5;
 pub const RECOVERED_AT: f64 = 0.7;
+/// A host is degraded once it has been under `DEGRADED_BELOW` for this long, and ok again once it has been at
+/// `RECOVERED_AT` or over for `RECOVER_HOLD_MINS`.
+pub const DEGRADE_HOLD_MINS: i64 = 30;
+pub const RECOVER_HOLD_MINS: i64 = 10;
+/// Two passes further apart than this are not one continuous run.
+pub const MAX_PASS_GAP_MINS: i64 = 10;
+/// A message that could not be sent is tried again for this long.
+pub const RETRY_HOURS: i64 = 24;
 /// The checks run at most this often; the dashboard is served the saved result in between.
 pub const CHECK_EVERY: Duration = Duration::from_secs(60);
 const SERVE_SAVED_FOR: Duration = Duration::from_secs(150);
@@ -67,9 +85,16 @@ pub struct HostState {
     /// When this episode started (unix ms). 0 while ok.
     #[serde(default)]
     pub since_ms: i64,
-    /// The host's own baseline when the episode started.
+    /// The baseline the host was judged against when the episode started. It is used until the episode ends.
     #[serde(default)]
     pub baseline: Option<f64>,
+    /// Since when every pass has found the host on the other side of its limit: under `DEGRADED_BELOW` while ok, at
+    /// `RECOVERED_AT` or over during an episode (unix ms). 0 when the last pass did not.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub turning_since_ms: i64,
+    /// The last pass that found it so.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub turning_seen_ms: i64,
     /// A "missing" alert was sent in this episode.
     #[serde(default)]
     pub missing_alerted: bool,
@@ -78,7 +103,49 @@ pub struct HostState {
     pub alerted_peer: Option<String>,
 }
 
+fn is_zero(v: &i64) -> bool {
+    *v == 0
+}
+
 pub type State = BTreeMap<String, HostState>;
+
+/// One message that is owed: the coordinator's mail and the operator's copy, each sent once.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Owed {
+    /// Fixed for this message. Each copy's mail id is made from it, so sending a copy again adds nothing.
+    pub key: String,
+    pub peer: String,
+    pub alert: bool,
+    pub subject: String,
+    pub body: String,
+    pub created_ms: i64,
+    #[serde(default)]
+    pub peer_sent: bool,
+    #[serde(default)]
+    pub operator_sent: bool,
+}
+
+/// Everything kept between passes, as one `schema_meta` value.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct Saved {
+    #[serde(default)]
+    pub hosts: State,
+    #[serde(default)]
+    pub outbox: Vec<Owed>,
+}
+
+/// One copy of a message, as it is handed to the mail system.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Outgoing {
+    pub from: String,
+    pub to: String,
+    pub kind: &'static str,
+    pub priority: &'static str,
+    pub subject: String,
+    pub body: String,
+    pub push: bool,
+    pub client_id: String,
+}
 
 /// One host's result, by the name the DB uses.
 #[derive(Debug, Clone, PartialEq)]
@@ -132,7 +199,10 @@ fn median(v: &[f64]) -> Option<f64> {
     Some(if n % 2 == 1 { s[n / 2] } else { (s[n / 2 - 1] + s[n / 2]) / 2.0 })
 }
 
-/// Read every host's counts for the 24 hours and 30 minutes before `now_ms`. One indexed range scan.
+/// Read every host's counts for the 24 hours and 30 minutes up to `now_ms`. One indexed range scan. The window is the
+/// 30 minutes from `now_ms - 30 min` up to but not including `now_ms`, so two passes 30 minutes apart count no sample
+/// twice. A sample dated at or after `now_ms` is not read: it would add to the rate and, as the newest sample, hide a
+/// host that has stopped.
 pub fn read_samples(ext: &Connection, now_ms: i64) -> Result<Vec<HostSamples>> {
     let window_start = now_ms - WINDOW_MINS * MIN_MS;
     let start = window_start - BASELINE_HOURS * HOUR_MS;
@@ -141,11 +211,11 @@ pub fn read_samples(ext: &Connection, now_ms: i64) -> Result<Vec<HostSamples>> {
                 CASE WHEN ts >= ?1 THEN -1 ELSE (?1 - 1 - ts) / 3600000 END AS bucket,
                 COUNT(DISTINCT ts), MAX(ts)
          FROM samples
-         WHERE ts >= ?2
+         WHERE ts >= ?2 AND ts < ?3
          GROUP BY host, bucket
          ORDER BY host, bucket",
     )?;
-    let rows = stmt.query_map(params![window_start, start], |r| {
+    let rows = stmt.query_map(params![window_start, start, now_ms], |r| {
         Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?, r.get::<_, i64>(3)?))
     })?;
     let mut out: Vec<HostSamples> = Vec::new();
@@ -176,29 +246,35 @@ pub fn step(samples: &[HostSamples], prev: &State, now_ms: i64) -> (State, Vec<H
         let old = prev.get(&h.host);
         let old_status = old.map(|o| o.status.as_str()).unwrap_or("ok");
         let in_episode = old_status != "ok";
-        let own = if in_episode && old.and_then(|o| o.baseline).is_some() {
+        // During an episode: the baseline it started with. Otherwise: the host's own, capped by the other hosts' rate.
+        let baseline = if in_episode {
             old.and_then(|o| o.baseline)
-        } else if h.hourly.len() >= MIN_BASELINE_HOURS {
-            median(&h.hourly.iter().map(|&c| c as f64).collect::<Vec<_>>())
         } else {
-            None
-        };
-        let others: Vec<f64> = samples.iter().filter(|o| o.host != h.host && !is_missing(o)).map(rate).collect();
-        let fleet = if others.len() >= 2 { median(&others) } else { None };
-        let baseline = match (own, fleet) {
-            (Some(o), Some(f)) => Some(o.min(f)),
-            (Some(o), None) => Some(o),
-            (None, _) => None,
+            let own = (h.hourly.len() >= MIN_BASELINE_HOURS).then(|| median(&h.hourly.iter().map(|&c| c as f64).collect::<Vec<_>>())).flatten();
+            let others: Vec<f64> = samples.iter().filter(|o| o.host != h.host && !is_missing(o)).map(rate).collect();
+            let fleet = if others.len() >= 2 { median(&others) } else { None };
+            match (own, fleet) {
+                (Some(o), Some(f)) => Some(o.min(f)),
+                (own, _) => own,
+            }
         };
         let ratio = baseline.filter(|b| *b > 0.0).map(|b| rate(h) / b);
-        let status = if is_missing(h) {
-            "missing"
-        } else if in_episode {
-            if ratio.map(|r| r >= RECOVERED_AT).unwrap_or(true) { "ok" } else { "degraded" }
-        } else if ratio.map(|r| r < DEGRADED_BELOW).unwrap_or(false) {
-            "degraded"
+        let missing = is_missing(h);
+        // Is the host on the other side of its limit on this pass, and for how long has every pass found it so?
+        let turning = !missing && if in_episode { ratio.map(|r| r >= RECOVERED_AT).unwrap_or(true) } else { ratio.map(|r| r < DEGRADED_BELOW).unwrap_or(false) };
+        let turning_since_ms = if !turning {
+            0
         } else {
-            "ok"
+            old.filter(|o| o.turning_since_ms > 0 && o.turning_since_ms <= o.turning_seen_ms && now_ms >= o.turning_seen_ms && now_ms - o.turning_seen_ms <= MAX_PASS_GAP_MINS * MIN_MS)
+                .map(|o| o.turning_since_ms)
+                .unwrap_or(now_ms)
+        };
+        let hold = if in_episode { RECOVER_HOLD_MINS } else { DEGRADE_HOLD_MINS } * MIN_MS;
+        let turned = turning && now_ms - turning_since_ms >= hold;
+        let status = match (missing, in_episode, turned) {
+            (true, _, _) => "missing",
+            (false, true, true) | (false, false, false) => "ok",
+            (false, true, false) | (false, false, true) => "degraded",
         };
         let since_ms = match (in_episode, status) {
             (_, "ok") => 0,
@@ -231,12 +307,16 @@ pub fn step(samples: &[HostSamples], prev: &State, now_ms: i64) -> (State, Vec<H
                 alerted_peer: old.and_then(|o| o.alerted_peer.clone()).filter(|_| in_episode),
             });
         }
+        // The count starts again whenever the host changes sides (ok to an episode, or back).
+        let same_side = in_episode == (status != "ok");
         state.insert(
             h.host.clone(),
             HostState {
                 status: status.to_string(),
                 since_ms,
-                baseline: if status == "ok" { None } else if in_episode { old.and_then(|o| o.baseline) } else { own },
+                baseline: if status == "ok" { None } else { baseline },
+                turning_since_ms: if same_side { turning_since_ms } else { 0 },
+                turning_seen_ms: if same_side && turning { now_ms } else { 0 },
                 missing_alerted: status != "ok" && (already_missing || status == "missing"),
                 alerted_peer: old.and_then(|o| o.alerted_peer.clone()).filter(|_| in_episode && status != "ok"),
             },
@@ -261,26 +341,26 @@ fn open_read_only(path: &Path) -> Result<Connection> {
     Ok(ext)
 }
 
-fn load_state(conn: &Connection) -> State {
+fn load_saved(conn: &Connection) -> Saved {
     get_meta(conn, STATE_KEY).and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default()
 }
 
-struct Saved {
+struct Cached {
     at: Instant,
     checked: Option<Instant>,
     health: Vec<HostHealth>,
 }
 
-fn saved() -> &'static Mutex<HashMap<PathBuf, Saved>> {
-    static SAVED: OnceLock<Mutex<HashMap<PathBuf, Saved>>> = OnceLock::new();
-    SAVED.get_or_init(|| Mutex::new(HashMap::new()))
+fn cache() -> &'static Mutex<HashMap<PathBuf, Cached>> {
+    static CACHE: OnceLock<Mutex<HashMap<PathBuf, Cached>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
 fn save(ws: &Workspace, health: &[HostHealth], checked: bool) {
-    let mut map = saved().lock().unwrap_or_else(|e| e.into_inner());
+    let mut map = cache().lock().unwrap_or_else(|e| e.into_inner());
     let now = Instant::now();
     let before = map.get(&ws.db_path).and_then(|s| s.checked);
-    map.insert(ws.db_path.clone(), Saved { at: now, checked: if checked { Some(now) } else { before }, health: health.to_vec() });
+    map.insert(ws.db_path.clone(), Cached { at: now, checked: if checked { Some(now) } else { before }, health: health.to_vec() });
 }
 
 /// The collector's step: check, save the state, and send what changed. At most once a minute; in between it does
@@ -288,7 +368,7 @@ fn save(ws: &Workspace, health: &[HostHealth], checked: bool) {
 pub fn evaluate(ws: &Workspace, conn: &Connection) -> Result<Vec<Transition>> {
     let Some(path) = external_db(ws) else { return Ok(Vec::new()) };
     {
-        let map = saved().lock().unwrap_or_else(|e| e.into_inner());
+        let map = cache().lock().unwrap_or_else(|e| e.into_inner());
         if map.get(&ws.db_path).and_then(|s| s.checked).is_some_and(|t| t.elapsed() < CHECK_EVERY) {
             return Ok(Vec::new());
         }
@@ -298,22 +378,118 @@ pub fn evaluate(ws: &Workspace, conn: &Connection) -> Result<Vec<Transition>> {
 
 /// `evaluate` with no rate limit, for a given DB and time.
 pub fn evaluate_at(ws: &Workspace, conn: &Connection, ext_path: &Path, now_ms: i64) -> Result<Vec<Transition>> {
+    evaluate_with(ws, conn, ext_path, now_ms, &mut |c| send_copy(ws, conn, c))
+}
+
+/// `evaluate_at` with the mail system given by the caller.
+pub fn evaluate_with(ws: &Workspace, conn: &Connection, ext_path: &Path, now_ms: i64, send: &mut dyn FnMut(&Outgoing) -> Result<()>) -> Result<Vec<Transition>> {
     let samples = read_samples(&open_read_only(ext_path)?, now_ms)?;
-    let prev = load_state(conn);
-    let (mut state, health, changes) = step(&samples, &prev, now_ms);
+    let prev = load_saved(conn);
+    let (hosts, health, changes) = step(&samples, &prev.hosts, now_ms);
+    let mut next = Saved { hosts, outbox: prev.outbox.clone() };
     if !changes.is_empty() {
-        let steward = notify(ws, conn, &changes, samples.len(), now_ms);
-        for t in changes.iter().filter(|t| t.change != Change::Recovered) {
-            if let Some(s) = state.get_mut(&t.health.host) {
-                s.alerted_peer.get_or_insert_with(|| steward.clone());
+        for owed in messages(ws, conn, &changes, samples.len(), now_ms) {
+            if owed.alert {
+                for t in changes.iter().filter(|t| t.change != Change::Recovered) {
+                    if let Some(s) = next.hosts.get_mut(&t.health.host) {
+                        s.alerted_peer.get_or_insert_with(|| owed.peer.clone());
+                    }
+                }
+            }
+            append_swarm_log(ws, if owed.alert { "WARN" } else { "INFO" }, "telemetry", &format!("{}: {}", owed.subject, owed.body.replace('\n', " ")));
+            next.outbox.push(owed);
+        }
+    }
+    next.outbox.retain(|o| {
+        let keep = now_ms - o.created_ms <= RETRY_HOURS * HOUR_MS;
+        if !keep {
+            append_swarm_log(ws, "WARN", "telemetry", &format!("gave up sending '{}' after {RETRY_HOURS} h", o.subject));
+        }
+        keep
+    });
+    // The new state and what is owed are saved before anything is sent. If this fails, nothing was sent and the next
+    // pass finds the same changes again.
+    if next != prev {
+        set_meta(conn, STATE_KEY, &serde_json::to_string(&next)?)?;
+    }
+    save(ws, &health, true);
+    deliver(ws, conn, &mut next, send);
+    Ok(changes)
+}
+
+/// The two copies of one owed message. Their ids are fixed, and the mail system keeps one row per id and recipient.
+pub fn copies(o: &Owed) -> [Outgoing; 2] {
+    let Owed { peer, alert, subject, body, key, .. } = o;
+    [
+        // The coordinator is woken by the alert; the note that it cleared is quiet status mail.
+        Outgoing {
+            from: "watchdog".into(),
+            to: peer.clone(),
+            kind: if *alert { "alert" } else { "status" },
+            priority: if *alert { "high" } else { "normal" },
+            subject: subject.clone(),
+            body: body.clone(),
+            push: *alert,
+            client_id: format!("telemetry-cadence-{key}-peer"),
+        },
+        Outgoing {
+            from: peer.clone(),
+            to: "operator".into(),
+            kind: "chat",
+            priority: if *alert { "high" } else { "normal" },
+            subject: format!("{OPERATOR_SUBJECT_TAG} {subject}"),
+            body: format!("[Automated alert from PeerSwarm's GPU telemetry check, sent through {peer}'s chat thread. {peer} did not write it.]\n\n{body}"),
+            push: *alert,
+            client_id: format!("telemetry-cadence-{key}-operator"),
+        },
+    ]
+}
+
+fn send_copy(ws: &Workspace, conn: &Connection, c: &Outgoing) -> Result<()> {
+    mail::send_mail_ext(
+        ws,
+        conn,
+        SendMailInput {
+            from_peer: &c.from,
+            to_target: &c.to,
+            kind: c.kind,
+            priority: c.priority,
+            subject: &c.subject,
+            body: &c.body,
+            item_id: None,
+            tier_hint: None,
+            thread_id: None,
+            artifact_path: None,
+            allow_nudge: c.push,
+        },
+        None,
+        Some(&c.client_id),
+    )
+    .map(|_| ())
+}
+
+/// Send every copy that is still owed, and save which arrived. A copy that fails stays owed for the next pass. If the
+/// save fails, the next pass sends the copy again under the same id, which adds nothing.
+fn deliver(ws: &Workspace, conn: &Connection, saved: &mut Saved, send: &mut dyn FnMut(&Outgoing) -> Result<()>) {
+    let before = saved.outbox.clone();
+    for o in saved.outbox.iter_mut() {
+        let [to_peer, to_operator] = copies(o);
+        for (copy, sent) in [(to_peer, &mut o.peer_sent), (to_operator, &mut o.operator_sent)] {
+            if *sent {
+                continue;
+            }
+            match send(&copy) {
+                Ok(()) => *sent = true,
+                Err(err) => append_swarm_log(ws, "WARN", "telemetry", &format!("cadence mail to {} failed, will retry: {err}", copy.to)),
             }
         }
     }
-    if state != prev {
-        set_meta(conn, STATE_KEY, &serde_json::to_string(&state)?)?;
+    saved.outbox.retain(|o| !(o.peer_sent && o.operator_sent));
+    if saved.outbox != before {
+        if let Err(err) = serde_json::to_string(&*saved).map_err(anyhow::Error::from).and_then(|s| set_meta(conn, STATE_KEY, &s)) {
+            append_swarm_log(ws, "WARN", "telemetry", &format!("cadence state not saved after sending: {err}"));
+        }
     }
-    save(ws, &health, true);
-    Ok(changes)
 }
 
 /// Each host's result for the dashboard: the saved one while it is fresh, otherwise a new reading that changes no
@@ -321,14 +497,14 @@ pub fn evaluate_at(ws: &Workspace, conn: &Connection, ext_path: &Path, now_ms: i
 pub fn health(ws: &Workspace, conn: &Connection) -> Vec<HostHealth> {
     let Some(path) = external_db(ws) else { return Vec::new() };
     {
-        let map = saved().lock().unwrap_or_else(|e| e.into_inner());
+        let map = cache().lock().unwrap_or_else(|e| e.into_inner());
         if let Some(s) = map.get(&ws.db_path).filter(|s| s.at.elapsed() < SERVE_SAVED_FOR) {
             return s.health.clone();
         }
     }
     let now_ms = Utc::now().timestamp_millis();
     let Ok(samples) = open_read_only(&path).and_then(|ext| read_samples(&ext, now_ms)) else { return Vec::new() };
-    let (_, health, _) = step(&samples, &load_state(conn), now_ms);
+    let (_, health, _) = step(&samples, &load_saved(conn).hosts, now_ms);
     save(ws, &health, false);
     health
 }
@@ -337,8 +513,9 @@ fn iso(ms: i64) -> String {
     Utc.timestamp_millis_opt(ms).single().map(|t| t.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)).unwrap_or_default()
 }
 
-/// Put `telemetry_status` and `telemetry_cadence` on each host's entry. A host with no entry (nothing from it in the
-/// last 3 minutes) gets one when it is missing, so it stays on the page.
+/// Put `telemetry_status` and `telemetry_cadence` on each host's entry. A host with no entry (no CPU, memory or disk
+/// row in the last 3 minutes: a host that has stopped, or one that only sends GPU samples) gets one with no numbers,
+/// so its status is never dropped.
 pub fn annotate(ws: &Workspace, mut hosts: Vec<ExternalHostTelemetry>, health: &[HostHealth]) -> Vec<ExternalHostTelemetry> {
     for h in health {
         let name = crate::usage::alias_host(ws, &h.host);
@@ -352,7 +529,7 @@ pub fn annotate(ws: &Workspace, mut hosts: Vec<ExternalHostTelemetry>, health: &
         if let Some(entry) = hosts.iter_mut().find(|e| e.host == name) {
             entry.telemetry_status = Some(h.status.clone());
             entry.telemetry_cadence = Some(view);
-        } else if h.status == "missing" {
+        } else {
             hosts.push(ExternalHostTelemetry {
                 host: name,
                 cpu_pct: None,
@@ -390,9 +567,10 @@ fn line(ws: &Workspace, t: &Transition, now_ms: i64) -> String {
     let usual = h.baseline_per_hour.map(|b| format!(", against a usual {b:.0}/h")).unwrap_or_default();
     match t.change {
         Change::Degraded => format!(
-            "- {label}: degraded. {:.0} samples/h over the last {WINDOW_MINS} min{usual}{}.",
+            "- {label}: degraded. {:.0} samples/h over the last {WINDOW_MINS} min{usual}{}, and under {:.0}% of it for {DEGRADE_HOLD_MINS} min.",
             h.rate_per_hour,
-            h.baseline_per_hour.filter(|b| *b > 0.0).map(|b| format!(" ({:.0}%)", h.rate_per_hour / b * 100.0)).unwrap_or_default()
+            h.baseline_per_hour.filter(|b| *b > 0.0).map(|b| format!(" ({:.0}%)", h.rate_per_hour / b * 100.0)).unwrap_or_default(),
+            DEGRADED_BELOW * 100.0
         ),
         Change::Missing => format!(
             "- {label}: missing. No GPU sample for {} (last at {}).{}",
@@ -414,10 +592,10 @@ fn subject(ws: &Workspace, changes: &[&Transition], word: &str) -> String {
     if names.len() <= 3 { format!("GPU telemetry {word}: {}", names.join(", ")) } else { format!("GPU telemetry {word}: {} hosts", names.len()) }
 }
 
-/// Send one alert for the hosts that left `ok` (or went from degraded to missing) and one note for the hosts that came
-/// back: mail to the duty steward, and a labelled chat message to the operator in that coordinator's thread. Only the
-/// alert sends a push. A note goes to the coordinator that got the episode's alert. Returns the duty steward.
-fn notify(ws: &Workspace, conn: &Connection, changes: &[Transition], hosts_seen: usize, now_ms: i64) -> String {
+/// The messages for one pass: one alert for the hosts that left `ok`, to the duty steward, and one message per
+/// coordinator for the hosts already in an episode (degraded to missing, or back to ok), to the coordinator that got
+/// that episode's alert.
+fn messages(ws: &Workspace, conn: &Connection, changes: &[Transition], hosts_seen: usize, now_ms: i64) -> Vec<Owed> {
     let steward = crate::schedule::select_duty_steward(ws, conn, &[])
         .map(|c| c.peer_id)
         .unwrap_or_else(|_| ws.config.project.master.clone());
@@ -425,9 +603,11 @@ fn notify(ws: &Workspace, conn: &Connection, changes: &[Transition], hosts_seen:
     let mut groups: BTreeMap<(bool, String), Vec<&Transition>> = BTreeMap::new();
     for t in changes {
         let alert = t.change != Change::Recovered;
-        let peer = t.alerted_peer.clone().filter(|p| !alert && ws.config.peers.contains_key(p)).unwrap_or_else(|| steward.clone());
+        // Everything about one episode goes to the coordinator that got its first alert, while that coordinator exists.
+        let peer = t.alerted_peer.clone().filter(|p| ws.config.peers.contains_key(p)).unwrap_or_else(|| steward.clone());
         groups.entry((!alert, peer)).or_default().push(t);
     }
+    let mut out = Vec::new();
     for ((cleared, peer), group) in groups {
         let alert = !cleared;
         let word = if !alert {
@@ -439,53 +619,28 @@ fn notify(ws: &Workspace, conn: &Connection, changes: &[Transition], hosts_seen:
         } else {
             "degraded or missing"
         };
-        let subj = subject(ws, &group, word);
         let mut body = group.iter().map(|t| line(ws, t, now_ms)).collect::<Vec<_>>().join("\n");
         if alert {
             if hosts_seen > 1 && group.len() == hosts_seen && word == "missing" {
                 body.push_str("\n\nNo host has a new sample, so the collector (gpu-powerd-webui) may have stopped.");
             }
             body.push_str(&format!(
-                "\n\nSource: {source} (read only). Degraded is under {:.0}% of the usual rate over {WINDOW_MINS} min; missing is no sample for over {MISSING_AFTER_MINS} min. One alert per episode; a note follows when it clears.",
+                "\n\nSource: {source} (read only). Degraded is under {:.0}% of the usual rate for {DEGRADE_HOLD_MINS} min; missing is no sample for over {MISSING_AFTER_MINS} min. One alert per episode; a note follows when it clears.",
                 DEGRADED_BELOW * 100.0
             ));
         }
-        append_swarm_log(ws, if alert { "WARN" } else { "INFO" }, "telemetry", &format!("{subj}: {}", body.replace('\n', " ")));
-        let send = |from: &str, to: &str, kind: &str, priority: &str, subject: &str, body: &str, push: bool| {
-            let sent = mail::send_mail(
-                ws,
-                conn,
-                SendMailInput {
-                    from_peer: from,
-                    to_target: to,
-                    kind,
-                    priority,
-                    subject,
-                    body,
-                    item_id: None,
-                    tier_hint: None,
-                    thread_id: None,
-                    artifact_path: None,
-                    allow_nudge: push,
-                },
-            );
-            if let Err(err) = sent {
-                append_swarm_log(ws, "WARN", "telemetry", &format!("cadence mail to {to} failed: {err}"));
-            }
-        };
-        // The coordinator is woken by the alert; the note that it cleared is quiet status mail.
-        if alert {
-            send("watchdog", &peer, "alert", "high", &subj, &body, true);
-        } else {
-            send("watchdog", &peer, "status", "normal", &subj, &body, false);
-        }
-        let op_subj = format!("{OPERATOR_SUBJECT_TAG} {subj}");
-        let op_body = format!(
-            "[Automated alert from PeerSwarm's GPU telemetry check, sent through {peer}'s chat thread. {peer} did not write it.]\n\n{body}"
-        );
-        send(&peer, "operator", "chat", if alert { "high" } else { "normal" }, &op_subj, &op_body, alert);
+        out.push(Owed {
+            key: format!("{now_ms}-{}-{peer}", if alert { "alert" } else { "clear" }),
+            subject: subject(ws, &group, word),
+            peer,
+            alert,
+            body,
+            created_ms: now_ms,
+            peer_sent: false,
+            operator_sent: false,
+        });
     }
-    steward
+    out
 }
 
 #[cfg(test)]

@@ -381,7 +381,7 @@ const PLAN = (over = {}) => ({ state: 'ready', job_id: 40, kinds: ['worktrees', 
 
 // ---- #676. A host whose GPU samples slow down or stop: a badge on its tile and in its sheet, only when the server says so ----
 {
-  const LAST = Date.UTC(2026, 11, 12, 10, 3, 11), LAST_ISO = new Date(LAST).toISOString(), SINCE = '2026-12-12T05:10:00Z';
+  const LAST = Date.UTC(2026, 11, 12, 10, 3, 11), LAST_ISO = new Date(LAST).toISOString(), SINCE_IN = '2026-12-12T05:10:00Z', SINCE = new Date(SINCE_IN).toISOString();
   const badge = (h) => (/<span class="pill hbadge (\w+)" title="([^"]*)">([^<]*)<\/span>/.exec(h) || []).slice(1);
   // A server that does not send the field (an older one, or one with no telemetry DB): nothing new anywhere.
   const old = makeApp();
@@ -394,10 +394,10 @@ const PLAN = (over = {}) => ({ state: 'ready', job_id: 40, kinds: ['worktrees', 
   const c = makeApp({ caps: ['host.detail', 'host.telemetry_status'] });
   const [raptor, maxq, kiwi] = c.SNAP.host_telemetry;
   Object.assign(raptor, { telemetry_status: 'ok', telemetry_cadence: { rate_per_hour: 181.9, baseline_per_hour: 180, window_mins: 30, last_sample_ts_ms: LAST } });
-  Object.assign(maxq, { telemetry_status: 'degraded', telemetry_cadence: { rate_per_hour: 48, baseline_per_hour: 144.4, window_mins: 30, last_sample_ts_ms: LAST, since: SINCE } });
+  Object.assign(maxq, { telemetry_status: 'degraded', telemetry_cadence: { rate_per_hour: 48, baseline_per_hour: 144.4, window_mins: 30, last_sample_ts_ms: LAST, since: SINCE_IN } });
   Object.assign(kiwi, { telemetry_status: 'ok', telemetry_cadence: { rate_per_hour: 60, window_mins: 30, last_sample_ts_ms: LAST } });   // too new for a usual rate
   // A missing host has no numbers: the server sends its name and when it was last heard from.
-  c.SNAP.host_telemetry.push({ host: 'emu', cpu_pct: null, ram_available_gib: null, ram_total_gib: null, disks: [], updated_ts_ms: LAST, telemetry_status: 'missing', telemetry_cadence: { rate_per_hour: 0, baseline_per_hour: 180, window_mins: 30, last_sample_ts_ms: LAST, since: SINCE } });
+  c.SNAP.host_telemetry.push({ host: 'emu', cpu_pct: null, ram_available_gib: null, ram_total_gib: null, disks: [], updated_ts_ms: LAST, telemetry_status: 'missing', telemetry_cadence: { rate_per_hour: 0, baseline_per_hour: 180, window_mins: 30, last_sample_ts_ms: LAST, since: SINCE_IN } });
   const tiles = c.SNAP.host_telemetry.map(c.app.hostTile);
   // ok: the tile is as before.
   assert.doesNotMatch(tiles[0], /hbadge|telemetry/); assert.match(tiles[0], /^<button class="htile" data-act="host" data-host="raptor" aria-label="Open raptor">/);
@@ -429,10 +429,47 @@ const PLAN = (over = {}) => ({ state: 'ready', job_id: 40, kinds: ['worktrees', 
   c.app.ACT.host({ host: 'kiwi' }); await settle();
   assert.match(c.html.hostBody, /<div class="t3 num">60 GPU samples an hour over the last 30 minutes\.<\/div>/, 'no usual rate yet: only the measured one');
 
+  // A host that sends GPU samples but no CPU or memory row (the server gives it an entry with no numbers): no badge while ok.
+  const gpuOnly = { host: 'gpuonly', cpu_pct: null, ram_available_gib: null, ram_total_gib: null, disks: [], updated_ts_ms: LAST, telemetry_status: 'ok', telemetry_cadence: { rate_per_hour: 180, baseline_per_hour: 180, window_mins: 30, last_sample_ts_ms: LAST } };
+  assert.doesNotMatch(c.app.hostTile(gpuOnly), /hbadge|<meter|CPU|NaN|undefined/);
+  assert.match(c.app.hostTile(gpuOnly), new RegExp(`last sample ${LAST_ISO} ago`));
+  c.SNAP.host_telemetry.push(gpuOnly); c.app.ACT.host({ host: 'gpuonly' }); await settle();
+  assert.equal(c.html.hostHead, '<pill good>reporting</pill>');
+  assert.match(c.html.hostBody, /180 GPU samples an hour over the last 30 minutes, usually 180\./);
+  assert.doesNotMatch(c.html.hostBody, /NaN|undefined|<span>CPU<\/span>/);
+
   // Only the two states the page knows get a badge; anything else from a server is drawn as text nowhere.
   const odd = { host: 'x', cpu_pct: 1, ram_available_gib: 1, ram_total_gib: 2, disks: [], telemetry_status: '<img src=x onerror=1>', telemetry_cadence: { rate_per_hour: '<b>', baseline_per_hour: 'x', window_mins: '<i>', last_sample_ts_ms: 0, since: null } };
+  assert.equal(c.app.hostCadence({ telemetry_status: 'degraded', telemetry_cadence: { rate_per_hour: '48', baseline_per_hour: 1e7, window_mins: 1e9 } }).text, 'GPU samples from this host are arriving slowly.', 'a rate is a number in a sane range, or it is not shown');
   assert.doesNotMatch(c.app.hostTile(odd), /hbadge|<img|<b>\W*</);
   assert.equal(c.app.hostCadence(odd).text, '');
+
+  // Times and numbers that cannot be used (review 2230): the badge and the note are still drawn, with no date and no
+  // rate, and nothing throws. 9e18 is a truthy number no Date can hold; new Date(9e18).toISOString() throws.
+  assert.throws(() => new Date(9e18).toISOString(), RangeError);
+  const BAD_TIMES = [9e18, -9e18, 8.64e15 + 1, -5, 0, NaN, Infinity, '9e18', 'soon', '', true, {}, [], null, undefined];
+  for (const bad of BAD_TIMES) for (const status of ['missing', 'degraded', 'ok']) {
+    const h = { host: 'emu', cpu_pct: null, ram_available_gib: null, ram_total_gib: null, disks: [], updated_ts_ms: bad, telemetry_status: status,
+      telemetry_cadence: { rate_per_hour: bad, baseline_per_hour: bad, window_mins: bad, last_sample_ts_ms: bad, since: bad } };
+    const why = `${status} with ${String(JSON.stringify(bad))}`;
+    let tile; assert.doesNotThrow(() => { tile = c.app.hostTile(h); }, why);
+    assert.doesNotMatch(tile, /NaN|undefined|Invalid|Infinity|\[object|1970|275760/, why);
+    const tc = c.app.hostCadence(h);
+    assert.equal(tc.last, null, why);
+    if (status === 'missing') { assert.deepEqual(badge(tile), ['crit', 'No GPU sample from this host.', 'telemetry missing'], why); assert.match(tile, />nothing reported</, why); }
+    const slow = bad === 0 ? '0 GPU samples an hour over the last 30 minutes, usually 0.' : 'GPU samples from this host are arriving slowly.';   // 0 is a rate; nothing else here is
+    if (status === 'degraded') assert.deepEqual(badge(tile), ['warn', slow, 'telemetry degraded'], why);
+    if (status === 'ok') assert.doesNotMatch(tile, /hbadge/, why);
+    c.SNAP.host_telemetry = [h]; c.app.ACT.host({ host: 'emu' }); await settle();
+    assert.equal(c.html.hostHead, status === 'ok' ? '<pill good>reporting</pill>' : `<pill ${status === 'missing' ? 'crit' : 'warn'}>telemetry ${status}</pill>`, why);
+    assert.doesNotMatch(c.html.hostBody, /NaN|undefined|Invalid|Infinity|\[object|1970|275760/, why);
+    if (status === 'missing') assert.match(c.html.hostBody, /<div class="hnote crit" role="status"><b>Telemetry missing\.<\/b> No GPU sample from this host\.<\/div>/, why);
+    if (status === 'degraded') assert.ok(c.html.hostBody.includes(`<div class="hnote warn" role="status"><b>Telemetry degraded.</b> ${slow}</div>`), why);
+  }
+  // A good time beside a bad rate, and the other way round: each part is used or left out on its own.
+  const mixed = c.app.hostCadence({ telemetry_status: 'degraded', telemetry_cadence: { rate_per_hour: 48, baseline_per_hour: -1, window_mins: 0, last_sample_ts_ms: 9e18, since: SINCE_IN } });
+  assert.equal(mixed.text, `48 GPU samples an hour over the last 30 minutes. Slow since at ${SINCE} (${SINCE} ago).`);
+  for (const cad of [null, undefined, 'x', 7, [], true]) assert.doesNotThrow(() => c.app.hostTile({ host: 'y', cpu_pct: 1, ram_available_gib: 1, ram_total_gib: 2, disks: [], telemetry_status: 'missing', telemetry_cadence: cad }));
   assert.match(page, /\.pill\.hbadge \{[^}]*max-width: 100%;[^}]*text-overflow: ellipsis;/, 'the badge cannot widen a tile');
 }
 

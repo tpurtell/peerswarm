@@ -3959,9 +3959,16 @@ fn test_external_gpu_db_idle_alert_swarm_log_and_fork_worktree() {
     let snap_raw = server::build_snapshot_json(&ws).unwrap();
     let snap_v: serde_json::Value = serde_json::from_str(&snap_raw).unwrap();
     let ht = snap_v["host_telemetry"].as_array().unwrap();
-    assert_eq!(ht.len(), 1);
-    assert_eq!(ht[0]["host"], "raptor");
-    assert_eq!(ht[0]["disks"][0]["path"], "/");
+    // #676: maxq ("oliver") has GPU samples but no CPU, memory or disk row. It keeps an entry with its telemetry status
+    // and no numbers; raptor's entry has both.
+    assert_eq!(ht.len(), 2);
+    assert_eq!(ht[0]["host"], "maxq");
+    assert_eq!((&ht[0]["telemetry_status"], &ht[0]["cpu_pct"], ht[0]["disks"].as_array().map(|d| d.len())), (&serde_json::json!("ok"), &serde_json::Value::Null, Some(0)));
+    assert_eq!(ht[1]["host"], "raptor");
+    assert_eq!(ht[1]["disks"][0]["path"], "/");
+    assert_eq!(ht[1]["telemetry_status"], "ok");
+    assert!(ht[1]["telemetry_cadence"]["rate_per_hour"].is_number());
+    assert!(snap_v["capabilities"].as_array().unwrap().iter().any(|c| c == "host.telemetry_status"));
 
     // Open an item, backdate gpu_idle_since to 30m ago -> idle alert mails master once & logs to swarm.log
     pm::create_item(

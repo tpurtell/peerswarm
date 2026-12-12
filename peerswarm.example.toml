@@ -95,8 +95,8 @@ enabled = false
 idle_alert_mins = 0
 idle_util_threshold_pct = 10.0
 idle_alert_cooldown_mins = 60
-# With external_gpu_db set: alert the operator and the duty steward when a host's GPU samples slow to under half its
-# usual rate over 30 minutes, or stop for more than 5 minutes. One alert per episode, one note when it clears.
+# With external_gpu_db set: alert the operator and the duty steward when a host's GPU samples stay under half its
+# usual rate for 30 minutes, or stop for more than 5 minutes. One alert per episode, one note when it clears.
 cadence_alert = true
 
 [github]
