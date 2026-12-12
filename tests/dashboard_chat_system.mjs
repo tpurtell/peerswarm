@@ -151,7 +151,88 @@ const tagOf = (b) => { const m = /<(div|span) class="bub-w">([\s\S]*?)<\/\1>/.ex
   assert.match(cut('if (sys) {', 'return sep +'), /const mid = String\(m\.id \?\? ''\), open = SYS_OPEN\.has\(mid\)/);
   assert.match(page, /LS\.set\('ps_sys_open', \[\.\.\.SYS_OPEN\]\.slice\(-300\)\);/);
   assert.match(page, /'sys-toggle'\(d\) \{ sysToggle\(d\.id\); \},/);
-  assert.match(cut('function sysToggle(', 'function chatThread(peer) {'), /h\.focus\(\{ preventScroll: true \}\)/);
+}
+
+// ---- 1c. Pressing the strip: the page's own sysToggle, run on a small model of the thread box (review 2214) ----
+// Every bubble is a row of the box: a closed system message 50 px, an open one 250 px, any other 100 px; the box shows
+// 400 px. renderChat here redraws that model from SYS_OPEN, as the real one redraws the thread from it.
+{
+  function box(kinds, { open = [], scrollTop = null, follow = true } = {}) {
+    const saved = [], state = { follow, top: 0, held: null }, focused = [];
+    const SYS_OPEN = new Set(open);
+    let rows = [], total = 0;
+    const cb = {
+      clientHeight: 400, scrollTop: 0, get scrollHeight() { return total; },
+      getBoundingClientRect: () => ({ top: 60 }),
+      querySelectorAll: (sel) => (sel === '.bub.sys' ? rows.filter(r => r.sys) : rows).map(r => r.el),
+    };
+    const clamp = () => { cb.scrollTop = Math.max(0, Math.min(cb.scrollTop, Math.max(0, total - cb.clientHeight))); };
+    const layout = () => {
+      let y = 0;
+      rows = kinds.map((k, i) => {
+        const id = String(100 + i), sys = k === 's', isOpen = sys && SYS_OPEN.has(id), h = sys ? (isOpen ? 250 : 50) : 100, top = y; y += h;
+        const head = { expanded: String(isOpen), focus: (o) => focused.push([id, o]) };
+        return { id, sys, top, h, head, el: { dataset: { mid: id }, getBoundingClientRect: () => ({ top: 60 + top - cb.scrollTop, bottom: 60 + top + h - cb.scrollTop }), querySelector: (q) => (q === '.sys-h' && sys ? head : null) } };
+      });
+      total = y; clamp();   // a box that got shorter cannot stay scrolled past its end
+    };
+    const ctx = {
+      SYS_OPEN, LS: { set: (k, v) => saved.push([k, v]) }, $: (id) => (id === 'chatBody' ? cb : null), String, Math,
+      streamState: () => state, chatKey: () => 'chat:codex',
+      renderChat: () => { layout(); if (state.follow) cb.scrollTop = Math.max(0, total - cb.clientHeight); },   // a pinned thread goes to its end on a redraw
+      setScroll: (el, top) => { el.scrollTop = top; clamp(); }, endGap: (el) => el.scrollHeight - el.scrollTop - el.clientHeight,
+      chatPin: (on) => { if (on != null) state.follow = on; if (state.follow) cb.scrollTop = Math.max(0, total - cb.clientHeight); return state; },
+      chatHold: () => [['held', cb.scrollTop]],
+    };
+    layout(); cb.scrollTop = scrollTop == null ? Math.max(0, total - cb.clientHeight) : scrollTop; clamp();
+    vm.runInNewContext(cut('function sysToggle(', 'function chatThread(peer) {') + '\nthis.sysToggle = sysToggle;', ctx);
+    const row = (id) => rows.find(r => r.id === String(id));
+    return { toggle: (id) => ctx.sysToggle(id), at: (id) => row(id).top - cb.scrollTop, head: (id) => row(id).head, gap: () => total - cb.scrollTop - cb.clientHeight, cb, state, saved, focused, SYS_OPEN };
+  }
+  // A pinned thread; the message pressed is 300 px below the top of the view and opening it adds 200 px. Going to the
+  // end would leave its strip in view 200 px higher: it must not move.
+  {
+    const t = box(['c', 'c', 'c', 'c', 'c', 'c', 's', 's']);   // 700 px: the view shows 300..700, #106 at 600 and #107 at 650
+    assert.equal(t.gap(), 0); assert.equal(t.at(106), 300);
+    t.toggle(106);
+    assert.equal(t.head(106).expanded, 'true', 'it is open (aria-expanded)');
+    assert.equal(t.at(106), 300, 'its strip is where it was pressed');
+    assert.equal(t.gap(), 200, 'the thread grew below the view');
+    assert.equal(t.state.follow, false, 'and is no longer pinned: the reader is reading this message');
+    assert.deepEqual(t.state.held, [['held', t.cb.scrollTop]], 'the place is kept for the next redraw');
+    assert.equal(t.state.top, t.cb.scrollTop);
+    assert.equal(JSON.stringify(t.saved.at(-1)), JSON.stringify(['ps_sys_open', ['106']]));
+    assert.equal(JSON.stringify(t.focused.at(-1)), JSON.stringify(['106', { preventScroll: true }]), 'the keyboard is on the new button, without a scroll');
+    // closing it again: the strip still does not move, the view is at the end again, and the thread is pinned again
+    t.toggle(106);
+    assert.equal(t.head(106).expanded, 'false'); assert.equal(t.at(106), 300); assert.equal(t.gap(), 0);
+    assert.equal(t.state.follow, true, 'pinned again only because the view is at the end');
+    assert.equal(JSON.stringify(t.saved.at(-1)), JSON.stringify(['ps_sys_open', []])); assert.deepEqual(t.focused.at(-1)[0], '106');
+  }
+  // The newest message of a pinned thread: it opens downwards, the strip stays, the thread is not pinned.
+  {
+    const t = box(['c', 'c', 'c', 'c', 'c', 'c', 's', 's']);
+    t.toggle(107);
+    assert.equal(t.at(107), 350); assert.equal(t.gap(), 200); assert.equal(t.state.follow, false); assert.equal(t.head(107).expanded, 'true');
+  }
+  // Reading back in the middle of a thread, not pinned: opening and closing never move the strip or pin the thread.
+  {
+    const t = box(['c', 's', 'c', 'c', 's', 'c', 'c', 'c', 'c', 'c'], { scrollTop: 100, follow: false });   // #104 at 350, 250 px into the view
+    assert.equal(t.at(104), 250);
+    t.toggle(104); assert.equal(t.at(104), 250); assert.equal(t.state.follow, false); assert.equal(t.head(104).expanded, 'true');
+    t.toggle(104); assert.equal(t.at(104), 250); assert.equal(t.state.follow, false); assert.equal(t.head(104).expanded, 'false');
+    // one above the view was open; closing the one in view still keeps its place
+    const u = box(['c', 's', 'c', 'c', 's', 'c', 'c', 'c', 'c', 'c'], { open: ['101'], scrollTop: 300, follow: false });
+    assert.equal(u.at(104), 250); u.toggle(104); assert.equal(u.at(104), 250); assert.equal(JSON.stringify(u.saved.at(-1)), JSON.stringify(['ps_sys_open', ['101', '104']]));
+  }
+  // A message closed at the end of a thread too short to keep its place: the box clamps, and the thread is pinned.
+  {
+    const t = box(['c', 'c', 'c', 's'], { open: ['103'], follow: false });   // 550 px, the view at its end (150..550)
+    t.toggle(103);
+    assert.equal(t.cb.scrollHeight, 350); assert.equal(t.cb.scrollTop, 0); assert.equal(t.state.follow, true);
+  }
+  // an id that is not in the thread changes what is saved and nothing else
+  { const t = box(['c', 's']); const top = t.cb.scrollTop; t.toggle(999); assert.equal(t.cb.scrollTop, top); assert.equal(t.focused.length, 0); }
 }
 
 // ---- 2. Only the server's flag decides, and only for the operator's side ----

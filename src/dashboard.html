@@ -6401,7 +6401,7 @@ function sysLine(m) { // the one line: the subject, else the first line of the t
   return mdPlain(s.replace(/^#{1,6}\s+/, '').replace(/^[-*]\s+/, '')).slice(0, 240);
 }
 function sysToggle(mid) {
-  const cb = $('chatBody'), id = String(mid), st = streamState(chatKey()), pinned = st.follow;
+  const cb = $('chatBody'), id = String(mid), st = streamState(chatKey());
   const find = () => [...cb.querySelectorAll('.bub.sys')].find(b => b.dataset.mid === id);
   const at = (b) => b.getBoundingClientRect().top - cb.getBoundingClientRect().top;
   const before = find(), was = before ? at(before) : null;
@@ -6411,8 +6411,9 @@ function sysToggle(mid) {
   renderChat();
   const b = find();
   if (b && was != null) { const off = at(b) - was; if (Math.abs(off) > 0.5) setScroll(cb, cb.scrollTop + off); }
-  // Still at the newest message, or pinned there before and the strip stays in view from the end: the thread stays pinned.
-  if (endGap(cb) <= 1 || (pinned && b && at(b) - endGap(cb) >= 0)) chatPin(true);
+  // The strip never moves under the finger. The thread is pinned to the newest message again only if that is where
+  // the view is now (a message closed at the end); a message opened at the end grows downwards and is read by scrolling.
+  if (endGap(cb) <= 1) chatPin(true);
   else { st.top = cb.scrollTop; st.held = chatHold(cb); }
   const h = b && b.querySelector('.sys-h'); if (h) h.focus({ preventScroll: true });   // the button was drawn again: the keyboard stays on it
 }
