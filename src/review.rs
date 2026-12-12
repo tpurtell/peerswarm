@@ -1751,7 +1751,7 @@ pub fn format_pending_peer_reviews_footer(
         return None;
     }
     let mut out = format!(
-        "[pending-reviews] {} assigned peer review(s) awaiting your action (`peerswarm review list --reviewer {} --open`):\n",
+        "[pending-reviews] {} assigned peer review(s) awaiting your action (`peerswarm review list --reviewer {} --status pending`):\n",
         pending.len(),
         peer_id
     );
@@ -1964,7 +1964,7 @@ pub fn evaluate_pending_review_reminders_at(
             body.push('\n');
         }
         body.push_str(&format!(
-            "\nInspect & claim: `peerswarm review show <id>` then `peerswarm review claim <id> --peer {}` (or `peerswarm review list --reviewer {} --open`).",
+            "\nInspect & claim: `peerswarm review show <id>` then `peerswarm review claim <id> --peer {}` (or `peerswarm review list --reviewer {} --status pending`).",
             peer_id, peer_id
         ));
 
