@@ -1,6 +1,8 @@
 // Item #247 (TJ #9057): in a chat thread, what PeerSwarm sent in the operator's name (job alerts, relayed decisions,
 // burst and scheduling notes) looks different from what the operator typed. The page's own renderChat is run here on
 // messages shaped as GET /api/operator/chat returns them.
+// TJ #20486: a system message is drawn closed, as its tag and one line, with a button that opens it; what was opened
+// is kept by message id. What the operator typed and what a coordinator wrote are never closed.
 //   node tests/dashboard_chat_system.mjs
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
@@ -30,7 +32,7 @@ const MESSAGES = [
   { ...base, id: 9057, from: 'operator', to: 'codex', kind: 'chat', body: 'Thanks. <b>Go ahead</b>.', created_at: at(9) },
 ];
 
-function draw(messages) {
+function draw(messages, open = messages.map(m => String(m.id))) {   // open: the system messages the reader has opened (all of them unless given)
   const HTML_CACHE = {};
   const ctx = {
     SNAP: { peers: [{ id: 'codex', role: 'peer', status: 'busy' }], operator_chat: { threads: { codex: { last_message_id: messages.at(-1).id, unread: 0, awaiting_reply: false } } } },
@@ -44,13 +46,19 @@ function draw(messages) {
     ctxBody: (_m, b) => b, attBody: (m) => m.body, attStrip: () => '', ctxRow: () => '', chip: () => '', fmtRefs: (s) => ctx.esc(s), askAnswer: () => '', mdLine: (s) => s, aiTag: () => '',
     artAttached: () => '', peerOf: () => ({ id: 'codex', status: 'busy' }), streamState: () => ({ follow: true }), chatKey: () => 'chat:codex', chatHold: () => [], chatPin: () => ({ follow: true }),
     chatRestore: () => true, setScroll() {}, typingIn: () => true, isUnlocked: () => true, renderTray() {}, Array, Date, String,
+    SYS_OPEN: new Set(open), mdPlain: (t) => String(t ?? '').replace(/\*\*|`/g, ''),
   };
-  vm.runInNewContext(cut('function renderChat(toEnd) {', '// ---------- Context:') + '\nrenderChat("open");', ctx);
+  vm.runInNewContext(cut('function sysLine(m) {', 'function sysToggle(') + cut('function renderChat(toEnd) {', '// ---------- Context:') + '\nrenderChat("open");', ctx);
   const out = new Map();
-  for (const m of HTML_CACHE.chatInner.matchAll(/<div class="(bub [^"]*)" data-mid="(\d+)"[^>]*>([\s\S]*?)<div class="bub-m">([^<]*)<\/div><\/div>/g)) out.set(Number(m[2]), { cls: m[1], inner: m[3], foot: m[4] });
+  for (const part of HTML_CACHE.chatInner.split(/(?=<div class="bub )/)) {   // one piece for each bubble
+    const m = /^<div class="(bub [^"]*)" data-mid="(\d+)"[^>]*>([\s\S]*)$/.exec(part); if (!m) continue;
+    const foot = /<div class="bub-m">([^<]*)<\/div>/.exec(m[3]);
+    out.set(Number(m[2]), { cls: m[1], inner: m[3], foot: foot ? foot[1] : null });
+  }
   return out;
 }
-const tagOf = (b) => { const m = /<div class="bub-w">([\s\S]*?)<\/div>/.exec(b.inner); return m ? m[1].replace(/<svg[\s\S]*?<\/svg>/, '').trim() : null; };
+const ctxEsc = (s) => String(s ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+const tagOf = (b) => { const m = /<(div|span) class="bub-w">([\s\S]*?)<\/\1>/.exec(b.inner); return m ? m[2].replace(/<svg[\s\S]*?<\/svg>/, '').trim() : null; };
 
 // ---- 1. Each kind of message ----
 {
@@ -74,7 +82,7 @@ const tagOf = (b) => { const m = /<div class="bub-w">([\s\S]*?)<\/div>/.exec(b.i
   const want = { 9047: 'System · alert', 9050: 'System · decision', 9052: 'System · assign', 9054: 'System · status · to everyone', 9055: 'System' };
   for (const [id, tag] of Object.entries(want)) {
     const x = b.get(Number(id));
-    assert.equal(x.cls, 'bub me sys', `#${id} is a system message`);
+    assert.equal(x.cls, 'bub me sys open', `#${id} is a system message (opened here)`);
     assert.equal(tagOf(x), tag, `#${id} says what it is`);
     assert.ok(x.inner.includes('<svg class="ic" aria-hidden="true"><use href="#i-gear"/></svg>'), 'with the small icon');
     assert.ok(x.inner.includes('doc msg bub-md') && !x.inner.includes('bub-t'), 'its text is Markdown the machine wrote, not typed text');
@@ -85,6 +93,58 @@ const tagOf = (b) => { const m = /<div class="bub-w">([\s\S]*?)<\/div>/.exec(b.i
   // scrolling by: the blue bubbles are exactly the ones the operator typed
   const blue = [...b].filter(([, x]) => x.cls === 'bub me').map(([id]) => id);
   assert.deepEqual(blue, MESSAGES.filter(m => m.from === 'operator' && !m.system).map(m => m.id));
+}
+
+// ---- 1b. A system message is closed until its strip is pressed (TJ #20486) ----
+{
+  const SYS = [9047, 9050, 9052, 9054, 9055];
+  const b = draw(MESSAGES, ['9050']);   // the reader has opened one
+  assert.equal(b.size, MESSAGES.length);
+  for (const id of SYS.filter(id => id !== 9050)) {
+    const x = b.get(id), msg = MESSAGES.find(m => m.id === id);
+    assert.equal(x.cls, 'bub me sys', `#${id} is closed`);
+    const btn = /^\s*<button class="sys-h" data-act="sys-toggle" data-id="(\d+)" aria-expanded="false">([\s\S]*)<\/button>\s*<\/div>\s*$/.exec(x.inner);
+    assert.ok(btn, `#${id}: the whole of a closed message is one button, marked as not expanded`);
+    assert.equal(Number(btn[1]), id);
+    assert.ok(!/<(div|a|button)\b/.test(btn[2]), 'only text and icons inside the button');
+    assert.ok(tagOf(x).startsWith('System'), 'the tag stays');
+    assert.ok(btn[2].includes('<span class="sys-tm">10:'), 'with the time');
+    assert.ok(btn[2].includes('<svg class="ic"><use href="#i-chev"/></svg>'), 'and the arrow');
+    const line = /<span class="sys-l">([^<]*)<\/span>/.exec(btn[2]);
+    assert.ok(line && line[1], 'and one line');
+    assert.ok(!line[1].includes('\n') && !/[`*]/.test(line[1]), 'one line, without the Markdown marks');
+    assert.ok(msg.body.replace(/[`*]/g, '').startsWith(line[1].replace(/&#39;|&quot;|&amp;/g, m => ({ '&#39;': "'", '&quot;': '"', '&amp;': '&' }[m]))) || line[1] === ctxEsc(msg.subject), 'the subject, or the first line of the text');
+    assert.ok(!x.inner.includes('doc msg') && !x.inner.includes('sys-b') && x.foot === null, 'its text is not drawn');
+  }
+  assert.ok(b.get(9047).inner.includes('<span class="sys-l">Durable job #4299 &#39;ergo178-fidelity-consumer-gate&#39; FAILED (exit=101)</span>') || b.get(9047).inner.includes("<span class=\"sys-l\">Durable job #4299 'ergo178-fidelity-consumer-gate' FAILED (exit=101)</span>"), 'the line is the subject');
+  // the opened one: the same button, marked expanded and tied to its text; the line and the time are in the text now
+  const o = b.get(9050);
+  assert.equal(o.cls, 'bub me sys open');
+  assert.match(o.inner, /^\s*<button class="sys-h" data-act="sys-toggle" data-id="9050" aria-expanded="true" aria-controls="sysb-9050">/);
+  assert.ok(!o.inner.includes('sys-l') && !o.inner.includes('sys-tm'));
+  assert.match(o.inner, /<\/button>\s*<div class="sys-b" id="sysb-9050">[\s\S]*doc msg bub-md[\s\S]*<div class="bub-m">10:04 · delivered<\/div><\/div><\/div>\s*$/);
+  // nothing else is ever closed
+  for (const id of MESSAGES.map(m => m.id).filter(id => !SYS.includes(id))) {
+    const x = b.get(id);
+    assert.ok(!x.cls.includes('sys') && !x.inner.includes('sys-h') && x.foot, `#${id} is drawn in full`);
+    assert.ok(x.inner.includes('bub-t') || x.inner.includes('doc msg'), 'with its text');
+  }
+  // closed by default; a line with Markdown marks, a heading or a list mark is cleaned; no text at all still draws
+  const odd = draw([
+    { ...base, id: 1, from: 'operator', to: 'codex', kind: 'alert', system: true, body: '\n\n### Action Required (`codex`: **launch 2** now)\n- more', created_at: at(1) },
+    { ...base, id: 2, from: 'operator', to: 'codex', kind: 'alert', system: true, body: '- <b>first</b> point\nsecond', created_at: at(2) },
+    { ...base, id: 3, from: 'operator', to: 'codex', kind: 'alert', system: true, body: '', created_at: at(3) },
+    { ...base, id: 4, from: 'codex', to: 'operator', kind: 'status', body: 'a status from a coordinator\nstays open', created_at: at(4) },
+  ], []);
+  assert.ok(odd.get(1).inner.includes('<span class="sys-l">Action Required (codex: launch 2 now)</span>'));
+  assert.ok(odd.get(2).inner.includes('<span class="sys-l">&lt;b&gt;first&lt;/b&gt; point</span>'), 'escaped');
+  assert.ok(odd.get(3).inner.includes('<span class="sys-l"></span>') && odd.get(3).cls === 'bub me sys');
+  assert.ok(odd.get(4).cls === 'bub them' && odd.get(4).inner.includes('doc msg') && !odd.get(4).inner.includes('sys-h'));
+  // the page: what is opened is kept in this browser, the action is wired, and the press keeps the keyboard on the button
+  assert.match(page, /const SYS_OPEN = new Set\(LS\.get\('ps_sys_open', \[\]\)\.map\(String\)\);/);
+  assert.match(page, /LS\.set\('ps_sys_open', \[\.\.\.SYS_OPEN\]\.slice\(-300\)\);/);
+  assert.match(page, /'sys-toggle'\(d\) \{ sysToggle\(d\.id\); \},/);
+  assert.match(cut('function sysToggle(', 'function chatThread(peer) {'), /h\.focus\(\{ preventScroll: true \}\)/);
 }
 
 // ---- 2. Only the server's flag decides, and only for the operator's side ----

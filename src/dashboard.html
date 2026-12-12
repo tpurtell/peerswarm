@@ -841,6 +841,20 @@
   .bub.me.sys .bub-w .ic { width: 13px; height: 13px; flex: none; }
   .bub.me.sys a { color: var(--accent); }
   .bub.me.sys .doc.msg code, .bub.me.sys .doc.msg .md-code { background: var(--surf); color: inherit; }
+  /* A system message starts as its heading and one line of text; the strip with the arrow opens and closes it (TJ #20486).
+     The strip carries the bubble's padding, so all of it can be tapped. */
+  .bub.me.sys { padding: 0; }
+  .sys-h { display: grid; grid-template-columns: minmax(0, 1fr) auto auto; align-items: center; column-gap: 8px; row-gap: 1px; width: 100%; min-height: 40px; padding: 7px 8px 7px 12px; border-radius: 15px; text-align: left; -webkit-tap-highlight-color: transparent; }
+  .sys-h:focus-visible { outline-offset: -2px; border-radius: 15px; }
+  .sys-h .bub-w { margin: 0; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .sys-h .xp-chev { grid-column: 3; grid-row: 1 / span 2; margin: 0; display: flex; }
+  .sys-tm { font-size: 11.5px; color: var(--tx3); white-space: nowrap; }
+  .sys-l { grid-column: 1 / span 2; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .sys-h:hover .sys-l, .sys-h:hover .xp-chev { color: var(--tx); }
+  .bub.sys.open .sys-h .xp-chev { transform: rotate(90deg); }
+  .bub.sys.open .sys-h { min-height: 34px; padding-bottom: 4px; border-radius: 15px 15px 6px 6px; }
+  .sys-b { padding: 0 12px 9px; }
+  @media (prefers-reduced-motion: reduce) { .sys-h .xp-chev { transition: none; } }
   .bub-t { white-space: pre-wrap; overflow-wrap: anywhere; } .bub-t.scrolly { max-height: 60vh; overflow-y: auto; }
   .bub-m { font-size: 11.5px; margin-top: 3px; opacity: 0.85; text-align: right; }
   #chatBody { padding-bottom: 12px; overflow-anchor: none; }
@@ -6379,6 +6393,29 @@ function renderSearch() {
 }
 
 // ---------- Messages: a thread per coordinator ----------
+// A system message (sent in the operator's name by PeerSwarm) is drawn closed: its tag and one line. The ones the
+// reader opened are kept by message id, in this browser, so a redraw or a reload shows them as they were left.
+const SYS_OPEN = new Set(LS.get('ps_sys_open', []).map(String));
+function sysLine(m) { // the one line: the subject, else the first line of the text, without the Markdown marks
+  const s = String(m.subject || '').trim() || String(m.body || '').split('\n').map(x => x.trim()).find(Boolean) || '';
+  return mdPlain(s.replace(/^#{1,6}\s+/, '').replace(/^[-*]\s+/, '')).slice(0, 240);
+}
+function sysToggle(mid) {
+  const cb = $('chatBody'), id = String(mid), st = streamState(chatKey()), pinned = st.follow;
+  const find = () => [...cb.querySelectorAll('.bub.sys')].find(b => b.dataset.mid === id);
+  const at = (b) => b.getBoundingClientRect().top - cb.getBoundingClientRect().top;
+  const before = find(), was = before ? at(before) : null;
+  if (!SYS_OPEN.delete(id)) SYS_OPEN.add(id);
+  LS.set('ps_sys_open', [...SYS_OPEN].slice(-300));
+  st.follow = false;   // the strip that was pressed stays where it is; the redraw does not go to the newest message
+  renderChat();
+  const b = find();
+  if (b && was != null) { const off = at(b) - was; if (Math.abs(off) > 0.5) setScroll(cb, cb.scrollTop + off); }
+  // Still at the newest message, or pinned there before and the strip stays in view from the end: the thread stays pinned.
+  if (endGap(cb) <= 1 || (pinned && b && at(b) - endGap(cb) >= 0)) chatPin(true);
+  else { st.top = cb.scrollTop; st.held = chatHold(cb); }
+  const h = b && b.querySelector('.sys-h'); if (h) h.focus({ preventScroll: true });   // the button was drawn again: the keyboard stays on it
+}
 function chatThread(peer) {
   // With the chat capability the server returns the thread; without it, assemble what the snapshot holds.
   const c = CHAT[peer];
@@ -6592,11 +6629,18 @@ function renderChat(toEnd) {
     const body = ctxBody(m, attBody(m));
     const hasAtt = Array.isArray(m.attachments) && m.attachments.length > 0;
     const showSubj = m.subject && body && !body.startsWith(m.subject.slice(0, 40)) && !/^re:/i.test(m.subject) && !(hasAtt && /^\[\d+ (screenshots?|files?|attachments?)/.test(m.subject));
-    return sep + `<div class="bub ${me ? 'me' : 'them'}${sys ? ' sys' : ''}" data-mid="${esc(m.id ?? '')}" ${me ? '' : `style="--pc:${pvar(m.from)}"`}>
-      ${!me ? `<div class="bub-w">${esc(m.from)}${m.kind && m.kind !== 'chat' ? ' · ' + esc(m.kind) : ''}</div>` : sys ? `<div class="bub-w"><svg class="ic" aria-hidden="true"><use href="#i-gear"/></svg>System${m.kind && m.kind !== 'chat' ? ' · ' + esc(m.kind) : ''}${m.to === 'all' && peer !== 'all' ? ' · to everyone' : ''}</div>` : (m.to === 'all' && peer !== 'all' ? '<div class="bub-w">to everyone</div>' : '')}
-      ${showSubj ? `<div style="font-weight:700">${fmtRefs(m.subject)}</div>` : ''}${body && !(hasAtt && /^\[\d+ (screenshots?|files?|attachments?)/.test(body)) ? renderBody(body, me && !sys) : ''}${attStrip(m.attachments)}${m.artifact_path ? `<div class="arts">${artAttached(m.artifact_path)}</div>` : ''}
+    const tail = () => `${showSubj ? `<div style="font-weight:700">${fmtRefs(m.subject)}</div>` : ''}${body && !(hasAtt && /^\[\d+ (screenshots?|files?|attachments?)/.test(body)) ? renderBody(body, me && !sys) : ''}${attStrip(m.attachments)}${m.artifact_path ? `<div class="arts">${artAttached(m.artifact_path)}</div>` : ''}
       ${Array.isArray(m.context_refs) && m.context_refs.length ? ctxRow(m.context_refs) : (m.item_id ? `<div class="meta">${chip('item', m.item_id)}</div>` : '')}
-      <div class="bub-m">${clock(m.created_at)}${state ? ' · ' + state : ''}</div></div>`;
+      <div class="bub-m">${clock(m.created_at)}${state ? ' · ' + state : ''}</div>`;
+    if (sys) { // closed until its strip is pressed; the text is only drawn (and its Markdown only read) once it is open
+      const open = SYS_OPEN.has(String(m.id)), bid = 'sysb-' + esc(m.id ?? '');
+      return sep + `<div class="bub me sys${open ? ' open' : ''}" data-mid="${esc(m.id ?? '')}">
+      <button class="sys-h" data-act="sys-toggle" data-id="${esc(m.id ?? '')}" aria-expanded="${open}"${open ? ` aria-controls="${bid}"` : ''}><span class="bub-w"><svg class="ic" aria-hidden="true"><use href="#i-gear"/></svg>System${m.kind && m.kind !== 'chat' ? ' · ' + esc(m.kind) : ''}${m.to === 'all' && peer !== 'all' ? ' · to everyone' : ''}</span>${open ? '' : `<span class="sys-tm">${clock(m.created_at)}</span>`}<span class="xp-chev" aria-hidden="true"><svg class="ic"><use href="#i-chev"/></svg></span>${open ? '' : `<span class="sys-l">${esc(sysLine(m))}</span>`}</button>
+      ${open ? `<div class="sys-b" id="${bid}">${tail()}</div>` : ''}</div>`;
+    }
+    return sep + `<div class="bub ${me ? 'me' : 'them'}" data-mid="${esc(m.id ?? '')}" ${me ? '' : `style="--pc:${pvar(m.from)}"`}>
+      ${!me ? `<div class="bub-w">${esc(m.from)}${m.kind && m.kind !== 'chat' ? ' · ' + esc(m.kind) : ''}</div>` : (m.to === 'all' && peer !== 'all' ? '<div class="bub-w">to everyone</div>' : '')}
+      ${tail()}</div>`;
   }).join('');
   const awaiting = threads[peer]?.awaiting_reply;
   const pe = peerOf(peer);
@@ -11994,6 +12038,7 @@ const ACT = {
   'jl-open'() { doneToggle(JOBS_KEY); const b = $('jobLineTitle'); if (b) b.focus({ preventScroll: true }); },
   'peer-console'(d) { UI.pane = d.id; saveUI(); go('swarm', 'consoles'); },
   chat(d) { openChat(d.id || null); },
+  'sys-toggle'(d) { sysToggle(d.id); },
   'chat-quick'(d) { const ta = $('composeBody'); if (!ta) return; ta.value = (ta.value ? ta.value.replace(/\s*$/, ' ') : '') + d.text; saveDraft(ta.dataset.draft, ta.value); ta.focus(); },
   'chat-send'() { sendChat(); },
   'gh-open'(d) { openGhInbound(d.now); },
