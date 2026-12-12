@@ -1075,7 +1075,7 @@ fn a_running_cleanup_is_busy_and_the_newest_record_is_found_by_its_time() {
         m.job_id = Some(job);
         write_json(&meta_path(&ws, "maxq", rid), &m).unwrap();
     }
-    assert_eq!(newest_meta(&ws, "maxq").unwrap().unwrap().request_id, "tie000000009");
+    assert_eq!(newest_of(Records::load(&ws).metas(&ws, "maxq").unwrap()).unwrap().request_id, "tie000000009");
     // No engine configured: another host's cleanup and preview say so.
     let (_t2, ws2, conn2) = scratch(false);
     for what in ["run", "plan"] {
@@ -1730,4 +1730,43 @@ fn the_hosts_api_body_adds_cleanup_to_configured_hosts_and_lists_every_host() {
     assert_eq!(all.len(), fleet_hosts(&ws).len(), "every configured host, with or without telemetry");
     assert!(all.values().all(|v| v.get("cleanup_in_progress").is_some()));
     assert_eq!(body["generated_at"], "2026-12-13T00:00:00Z");
+}
+
+#[test]
+fn one_hosts_request_lists_the_cleanup_records_once() {
+    let (_tmp, ws, conn) = scratch(true);
+    // Records for several hosts, a group run among them, and an unreadable meta on one host.
+    launched(&ws, &conn, &["dodo"], &["scraps"], "once00000001", false);
+    launched(&ws, &conn, &["ostrich", "emu"], &["scraps"], "once00000002", true);
+    launched(&ws, &conn, &["kakapo"], &["scraps"], "once00000003", false);
+    std::fs::write(meta_path(&ws, "maxq", "once00000004"), "{ not json").unwrap();
+    let hosts = fleet_hosts(&ws).len();
+    assert_eq!(hosts, 6, "this host and five others");
+    let listings = || RECORD_LISTINGS.with(|c| c.get());
+    let before = listings();
+    let body = hosts_api_body(&ws, &conn, Vec::<Value>::new(), "t".into());
+    assert_eq!(listings() - before, 1, "one /api/hosts body lists the records folder once, not once per host");
+    let all = body["host_cleanup"].as_object().unwrap();
+    assert_eq!(all.len(), hosts);
+    // The shared listing keeps each host's own answer: running hosts, the group members, and a
+    // host with an unreadable meta fails closed on its own without touching the others.
+    for h in ["dodo", "ostrich", "emu", "kakapo"] {
+        assert!(matches!(all[h]["state"].as_str(), Some("queued" | "running")) && all[h]["cleanup_in_progress"] == true, "{h}: {}", all[h]);
+    }
+    assert_eq!((all["maxq"]["cleanup_in_progress"].is_null(), all["maxq"]["in_use_reason"].as_str()), (true, Some("state_unknown")));
+    let me = local_host(&ws);
+    assert_eq!((all[&me]["state"].as_str(), all[&me]["cleanup_in_progress"].as_bool()), (Some("idle"), Some(false)), "{}", all[&me]);
+    // Each host alone gives the same answer as the shared listing.
+    let map = live_in_use(&ws, &[]).map_err(|e| format!("{e:#}"));
+    for h in fleet_hosts(&ws) {
+        let mut one = cleanup_status(&ws, &conn, &h, &map);
+        let mut shared = all[&h].clone();
+        one["age_s"] = Value::Null;
+        shared["age_s"] = Value::Null;
+        assert_eq!(one, shared, "{h}");
+    }
+    // The snapshot section also lists once.
+    let before = listings();
+    let _ = snapshot_section(&ws, &conn, Ok(free_map(&ws)));
+    assert_eq!(listings() - before, 1, "the snapshot section lists the records folder once");
 }

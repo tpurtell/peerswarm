@@ -455,9 +455,16 @@ pub fn read_meta(ws: &Workspace, host: &str, rid: &str) -> Result<Option<Meta>> 
     Ok(Some(m))
 }
 
-/// Every meta of a host. One that cannot be read makes the whole answer unreadable.
-fn metas_of(ws: &Workspace, host: &str) -> Result<Vec<Meta>> {
-    let prefix = format!("{}-apply-", slug(host));
+#[cfg(test)]
+thread_local! {
+    /// How many times this thread listed the cleanup records folder (tests count the listings of one request).
+    pub(crate) static RECORD_LISTINGS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// The file names in the cleanup records folder, from one listing (none when there is no folder).
+fn record_names(ws: &Workspace) -> Result<Vec<String>> {
+    #[cfg(test)]
+    RECORD_LISTINGS.with(|c| c.set(c.get() + 1));
     let rd = match std::fs::read_dir(dir(ws)) {
         Ok(rd) => rd,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
@@ -465,7 +472,16 @@ fn metas_of(ws: &Workspace, host: &str) -> Result<Vec<Meta>> {
     };
     let mut out = Vec::new();
     for e in rd {
-        let name = e.context("the cleanup records could not be listed")?.file_name().to_string_lossy().into_owned();
+        out.push(e.context("the cleanup records could not be listed")?.file_name().to_string_lossy().into_owned());
+    }
+    Ok(out)
+}
+
+/// The metas of a host among `names`. One that cannot be read makes the whole answer unreadable.
+fn metas_in(ws: &Workspace, host: &str, names: &[String]) -> Result<Vec<Meta>> {
+    let prefix = format!("{}-apply-", slug(host));
+    let mut out = Vec::new();
+    for name in names {
         let Some(rid) = name.strip_prefix(&prefix).and_then(|r| r.strip_suffix(".meta.json")) else { continue };
         if rid.is_empty() || !rid.chars().all(|c| c.is_ascii_alphanumeric()) {
             continue;
@@ -477,10 +493,28 @@ fn metas_of(ws: &Workspace, host: &str) -> Result<Vec<Meta>> {
     Ok(out)
 }
 
-/// The newest meta of a host: by when it was made, then by job id (never by file time, which a
-/// rewrite moves).
-fn newest_meta(ws: &Workspace, host: &str) -> Result<Option<Meta>> {
-    Ok(metas_of(ws, host)?.into_iter().max_by(|a, b| (a.created_at.as_str(), a.job_id, a.request_id.as_str()).cmp(&(b.created_at.as_str(), b.job_id, b.request_id.as_str()))))
+/// One listing of the cleanup records folder, shared by every host a request looks at, so a
+/// request lists the folder once and reads each host's metas once. A listing that failed makes
+/// every host's records unreadable; an unreadable meta makes only its own host's unreadable.
+pub struct Records {
+    names: std::result::Result<Vec<String>, String>,
+}
+
+impl Records {
+    pub fn load(ws: &Workspace) -> Records {
+        Records { names: record_names(ws).map_err(|e| format!("{e:#}")) }
+    }
+    fn metas(&self, ws: &Workspace, host: &str) -> Result<Vec<Meta>> {
+        match &self.names {
+            Ok(names) => metas_in(ws, host, names),
+            Err(e) => Err(anyhow::anyhow!("{e}")),
+        }
+    }
+}
+
+/// The newest of `metas`: by when it was made, then by job id (never by file time, which a rewrite moves).
+fn newest_of(metas: Vec<Meta>) -> Option<Meta> {
+    metas.into_iter().max_by(|a, b| (a.created_at.as_str(), a.job_id, a.request_id.as_str()).cmp(&(b.created_at.as_str(), b.job_id, b.request_id.as_str())))
 }
 
 // ---------- jobs ----------
@@ -546,6 +580,11 @@ pub struct Run {
 /// check: the newest of its meta files (which also finds it inside a group job) and of its own jobs.
 /// `Err` when a record or the jobs table cannot be read: not "no cleanup".
 pub fn newest_run(ws: &Workspace, conn: &Connection, host: &str) -> Result<Option<Run>> {
+    newest_run_in(ws, conn, host, &Records::load(ws))
+}
+
+/// `newest_run` from an earlier listing of the records folder.
+fn newest_run_in(ws: &Workspace, conn: &Connection, host: &str, records: &Records) -> Result<Option<Run>> {
     let prefix = format!("host-gc-apply-{}-", slug(host));
     let by_job = match newest_job_with_prefix(conn, &prefix)? {
         Some(j) => {
@@ -555,7 +594,7 @@ pub fn newest_run(ws: &Workspace, conn: &Connection, host: &str) -> Result<Optio
         }
         None => None,
     };
-    let by_meta = newest_meta(ws, host)?;
+    let by_meta = newest_of(records.metas(ws, host)?);
     let meta_run = |m: Meta| -> Result<Run> {
         let job = job_for(conn, &m)?;
         Ok(Run { rid: m.request_id.clone(), meta: Some(m), job })
@@ -2597,7 +2636,7 @@ pub const HOST_SECTION_MAX: usize = 320;
 
 /// One host's cleanup state, uncapped: what `host_cleanup` holds for it before its byte cap. An
 /// unreadable in-use source (`map` is `Err`) makes the host in use, never free.
-fn cleanup_entry(ws: &Workspace, conn: &Connection, h: &str, map: &std::result::Result<InUseMap, String>) -> Value {
+fn cleanup_entry(ws: &Workspace, conn: &Connection, h: &str, map: &std::result::Result<InUseMap, String>, records: &Records) -> Value {
     let hk = host_kinds(ws, h);
     let u = match map {
         Ok(m) => use_of(m, h),
@@ -2611,7 +2650,7 @@ fn cleanup_entry(ws: &Workspace, conn: &Connection, h: &str, map: &std::result::
     if let Some(stores) = hk.kinds.iter().find(|k| k["key"] == "build_caches").and_then(|k| k["stores"].as_array()) {
         v["stores"] = Value::Array(stores.iter().take(8).cloned().collect());
     }
-    let run = match newest_run(ws, conn, h) {
+    let run = match newest_run_in(ws, conn, h, records) {
         Ok(r) => r,
         Err(_) => {
             // Its records cannot be read: shown in use, so nothing is offered there.
@@ -2642,8 +2681,9 @@ fn cleanup_entry(ws: &Workspace, conn: &Connection, h: &str, map: &std::result::
 /// in-use source makes every host in use, never free.
 pub fn snapshot_section(ws: &Workspace, conn: &Connection, map: std::result::Result<InUseMap, String>) -> Value {
     let mut out = serde_json::Map::new();
+    let records = Records::load(ws);
     for h in fleet_hosts(ws) {
-        let mut v = cleanup_entry(ws, conn, &h, &map);
+        let mut v = cleanup_entry(ws, conn, &h, &map, &records);
         // At most HOST_SECTION_MAX bytes a host, by bytes: the store names go first, then the
         // holder's words are cut by bytes, then the holder and the started time go.
         let size = |v: &Value| serde_json::to_vec(v).map_or(usize::MAX, |b| b.len());
@@ -2680,7 +2720,11 @@ pub fn snapshot_section(ws: &Workspace, conn: &Connection, map: std::result::Res
 /// `age_s` (seconds since that cleanup started, only while one is in progress). `in_use` with
 /// `in_use_reason` and `in_use_holder` says why Clean up all hosts with `skip_busy` would skip it.
 pub fn cleanup_status(ws: &Workspace, conn: &Connection, host: &str, map: &std::result::Result<InUseMap, String>) -> Value {
-    let mut v = cleanup_entry(ws, conn, host, map);
+    cleanup_status_in(ws, conn, host, map, &Records::load(ws))
+}
+
+fn cleanup_status_in(ws: &Workspace, conn: &Connection, host: &str, map: &std::result::Result<InUseMap, String>, records: &Records) -> Value {
+    let mut v = cleanup_entry(ws, conn, host, map, records);
     let in_progress = matches!(v["state"].as_str(), Some("running" | "queued"));
     v["cleanup_in_progress"] = if in_progress {
         true.into()
@@ -2693,11 +2737,13 @@ pub fn cleanup_status(ws: &Workspace, conn: &Connection, host: &str, map: &std::
     v
 }
 
-/// `cleanup_status` for every configured host, keyed by host, from one read of the in-use source.
+/// `cleanup_status` for every configured host, keyed by host, from one read of the in-use source
+/// and one listing of the cleanup records folder.
 pub fn cleanup_statuses(ws: &Workspace, conn: &Connection) -> serde_json::Map<String, Value> {
     let map = live_in_use(ws, &[]).map_err(|e| format!("{e:#}"));
+    let records = Records::load(ws);
     fleet_hosts(ws).into_iter().map(|h| {
-        let v = cleanup_status(ws, conn, &h, &map);
+        let v = cleanup_status_in(ws, conn, &h, &map, &records);
         (h, v)
     }).collect()
 }
