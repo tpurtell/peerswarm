@@ -1744,6 +1744,41 @@ exit "$STATUS"
         })),
     )?;
 
+    // Keep board phase honest: starting a durable job attached to an `open` item
+    // automatically promotes it to `in_progress` (leaving `review`/`blocked`/`done`/
+    // `cancelled` untouched and preserving any existing owner).
+    if let Some(item_id) = args.item_id {
+        let now = now_iso();
+        if let Ok(tx) = ImmediateTx::begin(conn) {
+            let promoted = conn
+                .execute(
+                    "UPDATE items
+                     SET status = 'in_progress',
+                         owner_peer = COALESCE(owner_peer, ?1),
+                         updated_at = ?2
+                     WHERE id = ?3 AND status = 'open'",
+                    params![args.peer_id.as_deref(), now, item_id],
+                )
+                .unwrap_or(0);
+            if tx.commit().is_ok() && promoted > 0 {
+                let _ = log_event(
+                    conn,
+                    "item.update",
+                    args.peer_id.as_deref().unwrap_or("system"),
+                    &format!(
+                        "Auto-promoted item #{item_id} open -> in_progress on durable job #{job_id} start"
+                    ),
+                    Some(&serde_json::json!({
+                        "item_id": item_id,
+                        "job_id": job_id,
+                        "status": "in_progress",
+                        "auto_promoted": true,
+                    })),
+                );
+            }
+        }
+    }
+
     if let Some(seconds) = lease_wait_secs {
         // Keep JSON stdout compatible; submission visibility also works for
         // callers using --json. The runner startup line and job.start event

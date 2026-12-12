@@ -800,9 +800,9 @@ pub fn audit_board_at(
 
     // Deterministic ordering for every bucket
     stalled_bottlenecks.sort_by(|a, b| {
-        b.transitive_dependents
-            .cmp(&a.transitive_dependents)
-            .then_with(|| b.is_active_milestone.cmp(&a.is_active_milestone))
+        b.is_active_milestone
+            .cmp(&a.is_active_milestone)
+            .then_with(|| b.transitive_dependents.cmp(&a.transitive_dependents))
             .then_with(|| priority_rank(&a.priority).cmp(&priority_rank(&b.priority)))
             .then_with(|| b.idle_hours.partial_cmp(&a.idle_hours).unwrap_or(std::cmp::Ordering::Equal))
             .then_with(|| a.id.cmp(&b.id))
@@ -841,7 +841,25 @@ pub fn audit_board_at(
             .then_with(|| a.id.cmp(&b.id))
     });
 
-    // Evaluate data-driven drift trigger & stable fingerprint
+    // Evaluate data-driven drift trigger & stable fingerprint.
+    // Only bottlenecks in the active milestone (or unmilestoned p0/p1 items, or all bottlenecks
+    // if no active milestone exists) trigger urgent data-driven drift pokes; future/deferred
+    // milestone bottlenecks stay visible in `peerswarm audit` and periodic 6h sweeps without
+    // re-poking master every 2 hours.
+    let has_any_active_milestone = open_milestones.values().any(|(_, act)| *act);
+    let is_actionable_bottleneck = |b: &AuditBottleneckItem| -> bool {
+        if !has_any_active_milestone {
+            return true;
+        }
+        b.is_active_milestone
+            || (b.milestone.is_none() && matches!(b.priority.as_str(), "p0" | "p1"))
+    };
+    let actionable_bottleneck_ids: BTreeSet<i64> = stalled_bottlenecks
+        .iter()
+        .filter(|b| is_actionable_bottleneck(b))
+        .map(|b| b.id)
+        .collect();
+
     let cleared_blocked_cnt = contradictory_blocked
         .iter()
         .filter(|b| b.kind == "cleared")
@@ -857,10 +875,10 @@ pub fn audit_board_at(
         + orphaned_reviews.len();
 
     let mut drift_reasons = Vec::new();
-    if !stalled_bottlenecks.is_empty() {
+    if !actionable_bottleneck_ids.is_empty() {
         drift_reasons.push(format!(
             "{} stalled critical-path bottleneck(s)",
-            stalled_bottlenecks.len()
+            actionable_bottleneck_ids.len()
         ));
     }
     if phase_contradictions >= 2 {
@@ -887,7 +905,7 @@ pub fn audit_board_at(
         ));
     }
 
-    let drift_score = stalled_bottlenecks.len()
+    let drift_score = actionable_bottleneck_ids.len()
         + phase_contradictions
         + in_progress_parked.len()
         + unlinked_blocked_stale_cnt;
@@ -900,7 +918,7 @@ pub fn audit_board_at(
             parts.push(format!("{tag}:{}", list.join(",")));
         }
     };
-    push_ids(&mut fp_parts, "bn", stalled_bottlenecks.iter().map(|x| x.id).collect());
+    push_ids(&mut fp_parts, "bn", actionable_bottleneck_ids);
     push_ids(&mut fp_parts, "rev", in_progress_should_be_review.iter().map(|x| x.id).collect());
     push_ids(&mut fp_parts, "blk", in_progress_should_be_blocked.iter().map(|x| x.id).collect());
     push_ids(&mut fp_parts, "lnd", in_progress_stale_landed.iter().map(|x| x.id).collect());
@@ -964,7 +982,13 @@ pub fn format_board_audit_text(rep: &BoardAuditReport) -> String {
             let ms = b
                 .milestone
                 .as_deref()
-                .map(|m| if b.is_active_milestone { format!("|ms:{m}*") } else { format!("|ms:{m}") })
+                .map(|m| {
+                    if b.is_active_milestone {
+                        format!("|ms:{m}*")
+                    } else {
+                        format!("|ms:{m} deferred")
+                    }
+                })
                 .unwrap_or_default();
             out.push_str(&format!(
                 "- #{} [{}|{}{}|owner={}] blocks {} item(s) ({} direct), idle {:.1}h: {}\n",
@@ -1301,7 +1325,11 @@ pub fn evaluate_board_audit_poke_at(
             from_peer: "operator",
             to_target: &target_peer,
             kind: "request",
-            priority: if !report.stalled_bottlenecks.is_empty() {
+            priority: if report
+                .drift_reasons
+                .iter()
+                .any(|r| r.contains("bottleneck"))
+            {
                 "high"
             } else {
                 "normal"
@@ -1712,5 +1740,69 @@ model = "gpt-6.2-sol"
             "blocked",
             "external-labeled blocked item must stay blocked"
         );
+    }
+
+    #[test]
+    fn non_active_milestone_bottlenecks_do_not_trigger_drift_and_codex_slugs_count_as_live() {
+        let (_dir, ws, conn) = test_ws_and_db();
+        let now = Utc::now();
+        let iso = |dt: DateTime<Utc>| dt.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let t_now = iso(now);
+        let t_8h = iso(now - ChronoDuration::hours(8));
+
+        // Active milestone v9 (id=4) + deferred milestone v10 (id=5)
+        conn.execute(
+            "INSERT INTO milestones (id, title, status, is_active, created_at, updated_at)
+             VALUES (4, 'v9', 'open', 1, ?1, ?1), (5, 'v10', 'open', 0, ?1, ?1)",
+            params![t_8h],
+        )
+        .unwrap();
+
+        // Deferred v10 bottleneck #505 blocking 2 v10 items -> visible in report, must NOT trigger drift poke!
+        // Active v9 bottleneck #420 blocking 2 v9 items, BUT Codex has running subagent `kimi420_529_postb15_launchpacket`
+        // -> must be recognized as live work so #420 is NOT flagged as a stalled bottleneck!
+        // Unrelated open items #15 (postb15), #128 (rht128), #2035 (review2035) must NOT match via denylisted prefixes.
+        conn.execute(
+            "INSERT INTO items (id, title, kind, status, priority, tier, milestone_id, owner_peer, labels, created_at, updated_at)
+             VALUES (505, '[Ling L7c] deferred v10 root', 'feature', 'open', 'p2', 'standard', 5, 'codex', '', ?1, ?1),
+                    (506, 'v10 child A', 'task', 'blocked', 'p2', 'standard', 5, 'codex', '', ?1, ?1),
+                    (507, 'v10 child B', 'task', 'blocked', 'p2', 'standard', 5, 'codex', '', ?1, ?1),
+                    (420, '[BMS B5-kimi] active v9 root', 'feature', 'open', 'p2', 'standard', 4, 'codex', '', ?1, ?1),
+                    (421, 'v9 child A', 'task', 'blocked', 'p2', 'standard', 4, 'codex', '', ?1, ?1),
+                    (422, 'v9 child B', 'task', 'blocked', 'p2', 'standard', 4, 'codex', '', ?1, ?1),
+                    (529, 'Kimi K3.1 chunked prefill', 'bug', 'open', 'p1', 'standard', 4, 'codex', '', ?1, ?1),
+                    (15, 'Unrelated old ticket 15', 'task', 'open', 'p3', 'standard', 4, 'codex', '', ?1, ?1),
+                    (128, 'Unrelated ticket 128', 'task', 'open', 'p3', 'standard', 4, 'codex', '', ?1, ?1),
+                    (2035, 'Unrelated ticket 2035', 'task', 'open', 'p3', 'standard', 4, 'codex', '', ?1, ?1)",
+            params![t_8h],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO item_deps (blocker_id, blocked_id) VALUES (505, 506), (505, 507), (420, 421), (420, 422)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO subagents (id, peer_id, parent_session_id, name, role, model, brief, status, started_at, last_seen_at)
+             VALUES ('codex:s1', 'codex', 'main', 'kimi420_529_postb15_launchpacket', 'worker', 'gpt-6.3-astra', 'encrypted', 'running', ?1, ?1),
+                    ('codex:s2', 'codex', 'main', 'rht128_review2035_sm120', 'worker', 'gpt-6.3-astra', 'encrypted', 'running', ?1, ?1)",
+            params![t_now],
+        )
+        .unwrap();
+
+        let live = crate::schedule::running_subagent_item_ids(&conn);
+        assert!(live.contains(&420), "kimi420 slug must match active item #420");
+        assert!(live.contains(&529), "_529_ token must match active item #529");
+        assert!(!live.contains(&15), "postb15 must be rejected by denylist");
+        assert!(!live.contains(&128), "rht128 must be rejected by denylist");
+        assert!(!live.contains(&2035), "review2035 must be rejected by denylist");
+
+        let rep = audit_board_at(&ws, &conn, now, Some(4)).unwrap();
+        assert_eq!(rep.stalled_bottlenecks.len(), 1, "only deferred v10 #505 should remain; active #420 is live");
+        assert_eq!(rep.stalled_bottlenecks[0].id, 505);
+        assert!(!rep.stalled_bottlenecks[0].is_active_milestone);
+        assert!(!rep.drift_triggers_poke, "deferred v10 bottleneck must not trigger fast drift poke");
+        assert_eq!(rep.drift_score, 0);
+        assert!(format_board_audit_text(&rep).contains("ms:v10 deferred"));
     }
 }

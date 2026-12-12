@@ -1361,32 +1361,121 @@ pub(crate) fn extract_hash_item_ids(text: &str) -> Vec<i64> {
     out
 }
 
+/// Extract `(prefix, item_id)` candidates from an identifier-style subagent slug
+/// (no whitespace, e.g. Codex's `kimi420_529_postb15_launchpacket`, `lfm440_capacity`, `astra654`),
+/// excluding hardware/quant/wave/review prefixes so `sm120`, `rht128`, `postb15`, `w76`, and
+/// `review2035` never match. Callers still validate against active items in SQLite.
+pub(crate) fn extract_slug_item_candidates(name: &str) -> Vec<(String, i64)> {
+    let trimmed = name.trim();
+    if trimmed.is_empty() || trimmed.len() > 96 || trimmed.bytes().any(|b| b.is_ascii_whitespace())
+    {
+        return Vec::new();
+    }
+    const DENY_PREFIXES: &[&str] = &[
+        "sm", "rht", "fp", "bf", "int", "mxfp", "nvfp", "exl", "w", "b", "r", "v", "k", "g", "t",
+        "m", "p", "l", "c", "d", "s", "a", "i", "q", "pr", "tp", "dp", "ep", "pp", "bs", "seq",
+        "ctx", "tok", "gb", "mb", "mib", "gib", "gpu", "cpu", "rtx", "kv", "row", "rows", "step",
+        "round", "wave", "batch", "cut", "postb", "preb", "rev", "review", "worker", "agent",
+        "subagent", "slot", "part", "phase", "pass", "run", "attempt", "job", "shard", "rank",
+        "node", "host",
+    ];
+    let mut out = Vec::new();
+    for raw_tok in trimmed.split(['_', '-', '/']) {
+        if raw_tok.is_empty() {
+            continue;
+        }
+        let bytes = raw_tok.as_bytes();
+        let mut split_idx = 0;
+        while split_idx < bytes.len() && bytes[split_idx].is_ascii_alphabetic() {
+            split_idx += 1;
+        }
+        let digit_part = &raw_tok[split_idx..];
+        if digit_part.is_empty()
+            || digit_part.len() > 7
+            || !digit_part.bytes().all(|b| b.is_ascii_digit())
+        {
+            continue;
+        }
+        let prefix = raw_tok[..split_idx].to_ascii_lowercase();
+        if !prefix.is_empty() && DENY_PREFIXES.contains(&prefix.as_str()) {
+            continue;
+        }
+        if let Ok(id) = digit_part.parse::<i64>() {
+            // Single-digit numbers inside bare slugs are almost always ordinals/versions (`v3`, `part-2`).
+            if id >= 10 && !out.iter().any(|(_, existing)| *existing == id) {
+                out.push((prefix, id));
+            }
+        }
+    }
+    out
+}
+
 /// Preload the set of item IDs actively referenced by any `status = 'running'` subagent
-/// (via `#<id>` in `name`/`brief` or trailing `-<id>` / `_<id>` slug in `worktree_path`).
+/// (via `#<id>` / `brief-<id>` / `item <id>` in `name`/`brief`, trailing `-<id>` / `_<id>` slug
+/// in `worktree_path`, or identifier-style subagent slugs like `kimi420_529_...` validated against
+/// active items).
 pub(crate) fn running_subagent_item_ids(conn: &Connection) -> std::collections::HashSet<i64> {
     let mut set = std::collections::HashSet::new();
     let Ok(mut stmt) = conn.prepare(
-        "SELECT COALESCE(name, ''), COALESCE(brief, ''), COALESCE(worktree_path, '')
+        "SELECT COALESCE(peer_id, ''), COALESCE(name, ''), COALESCE(brief, ''), COALESCE(worktree_path, '')
          FROM subagents
          WHERE status = 'running'",
     ) else {
         return set;
     };
-    let Ok(rows) = stmt.query_map([], |r| {
+    let rows: Vec<(String, String, String, String)> = match stmt.query_map([], |r| {
         Ok((
             r.get::<_, String>(0)?,
             r.get::<_, String>(1)?,
             r.get::<_, String>(2)?,
+            r.get::<_, String>(3)?,
         ))
-    }) else {
-        return set;
+    }) {
+        Ok(it) => it.flatten().collect(),
+        Err(_) => return set,
     };
-    for (name, brief, wt) in rows.flatten() {
+    if rows.is_empty() {
+        return set;
+    }
+
+    // Active items indexed by ID for validating identifier-style subagent slugs (e.g. `kimi420_529_*`).
+    let mut active_items: std::collections::HashMap<i64, (String, String, String)> =
+        std::collections::HashMap::new();
+    if let Ok(mut istmt) = conn.prepare(
+        "SELECT id, COALESCE(owner_peer, ''), LOWER(title), LOWER(COALESCE(branch, ''))
+         FROM items
+         WHERE status IN ('open', 'in_progress', 'review')",
+    ) {
+        if let Ok(irows) = istmt.query_map([], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+            ))
+        }) {
+            for (id, owner, title, branch) in irows.flatten() {
+                active_items.insert(id, (owner, title, branch));
+            }
+        }
+    }
+
+    for (peer_id, name, brief, wt) in rows {
         for id in extract_hash_item_ids(&name) {
             set.insert(id);
         }
         for id in extract_hash_item_ids(&brief) {
             set.insert(id);
+        }
+        for (prefix, id) in extract_slug_item_candidates(&name) {
+            if let Some((owner, title, branch)) = active_items.get(&id) {
+                let owner_matches = !owner.is_empty() && owner == &peer_id;
+                let text_matches =
+                    prefix.len() >= 3 && (title.contains(&prefix) || branch.contains(&prefix));
+                if owner_matches || text_matches {
+                    set.insert(id);
+                }
+            }
         }
         if let Some(slug) = wt.trim().trim_end_matches('/').rsplit('/').next() {
             if let Some(tail) = slug.rsplit(['-', '_']).next() {
