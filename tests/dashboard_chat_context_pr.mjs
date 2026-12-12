@@ -100,7 +100,15 @@ const ALL = ['chat', 'chat.context', 'chat.context.pr'];
   for (const caps of [[], ['chat', 'chat.context'], ['chat', 'chat.context.pr']]) assert.equal(load(caps).ghChatHtml(thread()), '', `no button with ${JSON.stringify(caps)}`);
   // it is drawn on the thread page, after the work-item card, and its press is wired
   assert.ok(page.includes('${ghWorkItemHtml(d)}${ghChatHtml(d)}'));
-  assert.ok(page.includes("'gh-chat'(d) { chatAbout('pr', d.id, '', d.peer); },"));
+  assert.ok(page.includes("'gh-chat'(d, el) { if (!el.disabled) chatAbout('pr', d.id, '', d.peer); },"));
+  // while the thread is still loading, the work item's owner is not known: the button waits and names nobody (review 2201)
+  const loading = p.ghChatHtml({ ...thread(), partial: true });
+  assert.ok(loading.includes('data-act="gh-chat" data-id="demo/project#123" data-peer="" disabled>'), loading);
+  assert.ok(loading.includes('Loading who this goes to… Opens Messages with this pull request attached;') && !loading.includes('to agy'));
+  assert.ok(loading.includes('data-act="discussion" data-kind="pr" data-id="demo/project#123">Discussion</button>'), 'the discussion does not depend on it');
+  const loaded = p.ghChatHtml({ ...thread(), partial: false, workItem: { id: 4, owner_peer: 'codex' } });
+  assert.ok(loaded.includes('data-peer="codex">') && !loaded.includes('disabled') && loaded.includes('Opens Messages to codex with'));
+  assert.ok(page.includes("Object.assign(d, { entries: got.entries, through: got.through, more: got.more, partial: false, failed: '', workItem: got.workItem || null,"), 'the load that ends the wait is the one that brings the work item');
 }
 
 // ---- 5. Pressing it: Messages opens to that coordinator with the pull request on the next message ----

@@ -7828,9 +7828,11 @@ function ghChatPeer(d) {
 function ghChatHtml(d) {
   const t = d.thread || {}, p = t.kind === 'pr' && cap('chat.context') && cap('chat.context.pr') ? prRef(`${t.repo}#${t.number}`) : null;
   if (!p) return '';
-  const to = ghChatPeer(d);
-  return `<div class="ghchat"><div class="ghf-r"><button class="btn sm" data-act="gh-chat" data-id="${esc(p.id)}" data-peer="${esc(to)}"><svg class="ic" style="width:16px;height:16px" aria-hidden="true"><use href="#i-mail"/></svg>Chat about this PR</button><button class="btn sm" data-act="discussion" data-kind="pr" data-id="${esc(p.id)}">Discussion</button></div>
-    <div class="t3">Opens Messages${to ? ' to ' + esc(to) : ''} with this pull request attached; you can switch coordinator there. No work item is made and nothing is sent to GitHub.</div></div>`;
+  // While the thread is still loading, its work item (and so who the message should go to) is not known yet: the
+  // button waits for it rather than open Messages to someone else.
+  const wait = d.partial === true, to = wait ? '' : ghChatPeer(d);
+  return `<div class="ghchat"><div class="ghf-r"><button class="btn sm" data-act="gh-chat" data-id="${esc(p.id)}" data-peer="${esc(to)}"${wait ? ' disabled' : ''}><svg class="ic" style="width:16px;height:16px" aria-hidden="true"><use href="#i-mail"/></svg>Chat about this PR</button><button class="btn sm" data-act="discussion" data-kind="pr" data-id="${esc(p.id)}">Discussion</button></div>
+    <div class="t3">${wait ? 'Loading who this goes to… ' : ''}Opens Messages${to ? ' to ' + esc(to) : ''} with this pull request attached; you can switch coordinator there. No work item is made and nothing is sent to GitHub.</div></div>`;
 }
 // ----- a local work item for a thread (contract: github.intake.work_items) -----
 // A thread can have one local work item: made here, or an existing one linked to it. Both are local. Nothing is sent to
@@ -12084,7 +12086,7 @@ const ACT = {
   'gh-note-ok'() { GH.note = ''; ghPaint(); },
   'gh-wi'(d) { ghWiAct(d.k, d.id); },
   'gh-thread'(d) { ghOpenThread(d.key); },
-  'gh-chat'(d) { chatAbout('pr', d.id, '', d.peer); },
+  'gh-chat'(d, el) { if (!el.disabled) chatAbout('pr', d.id, '', d.peer); },
   'gh-more'() { ghLoad(true); },
   'gh-refresh'() { ghLoad(false); },
   'gh-back'() { ghBack(); },

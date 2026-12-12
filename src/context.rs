@@ -432,7 +432,7 @@ pub fn hydrate_context_refs(conn: &Connection, refs: &[ContextRef]) -> Vec<Conte
         .filter_map(|r| match resolve_context_ref(None, conn, &r.kind, &r.id) {
             Ok(view) => Some(view),
             // A stored `pr` reference whose id is not of the validated shape is not shown at all.
-            Err(_) if r.kind == "pr" => None,
+            Err(_) if r.kind.trim().eq_ignore_ascii_case("pr") => None,
             Err(_) => Some(ContextRefView {
                 kind: r.kind.clone(),
                 id: r.id.clone(),
@@ -1303,6 +1303,12 @@ mod tests {
         let back = hydrate_context_refs(&conn, &[pr("demo/project#7"), pr("gone/repo#5"), pr("gone/..#5"), pr("x | Item #1 [done]"),
             ContextRef { kind: "item".into(), id: "999".into() }]);
         assert_eq!(back.len(), 3);
+        // the kind is compared the way the resolver reads it: spaces and capitals do not get a malformed id through
+        for kind in [" PR ", "Pr", "pr\t"] {
+            assert!(hydrate_context_refs(&conn, &[ContextRef { kind: kind.into(), id: "gone/..#5".into() }]).is_empty(), "{kind:?}");
+            let ok = hydrate_context_refs(&conn, &[ContextRef { kind: kind.into(), id: "demo/project#7".into() }]);
+            assert_eq!((ok[0].kind.as_str(), ok[0].id.as_str()), ("pr", "demo/project#7"), "{kind:?}");
+        }
         assert_eq!((back[0].id.as_str(), back[0].status.as_deref()), ("demo/project#7", Some("open")));
         assert_eq!((back[1].id.as_str(), back[1].label.as_deref(), back[1].status.as_deref()), ("gone/repo#5", Some("gone/repo#5"), None));
         assert_eq!((back[2].kind.as_str(), back[2].id.as_str()), ("item", "999"), "other kinds keep their plain fallback");
