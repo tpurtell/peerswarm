@@ -8,7 +8,9 @@
 //! as "blocked for more than"; the probe counts stuck nvidia-smi processes itself.
 //!
 //! For each `[[remote_hosts]]` entry with `health_probe = true`, `peerswarm serve` runs `host_health_probe.py` on the
-//! host over SSH every `PROBE_EVERY_MINS`, with hard time limits on the host and here. A probe is **bad** when any of
+//! host over SSH every `PROBE_EVERY_MINS`, with hard time limits on the host and here, up to `MAX_PARALLEL` hosts at a
+//! time (so slow hosts never stretch the gap between one host's probes). The host needs `python3` and `timeout` on the
+//! SSH account's PATH; without them the probe fails, which counts as bad. A probe is **bad** when any of
 //! these hold (each one is a finding, with its numbers):
 //!
 //! - nvidia-smi or CUDA init (`cuInit` through libcuda) fails, does not answer in 20 s, or takes longer than
@@ -21,10 +23,17 @@
 //!   host reboots, and it is retried on every probe while the lock is free;
 //! - the probe itself failed: no SSH connection, no answer in time, or no report. It fails closed.
 //!
+//! A check the host does not allow (dmesg under `kernel.dmesg_restrict` for the SSH account) is neither: it is listed
+//! in `metrics.unavailable`, and hang lines are then not checked on that host.
+//!
 //! **Benchmark**: at most every `BENCH_EVERY_MINS`, and only when the host's GPU lock (`gpu_lock`, default the lock
-//! named like the host) has no holder and nothing queued. It takes the lock through the normal resource queue in one
-//! try with no backfill, so it never takes a GPU from a job or jumps a queued one, and releases it right after. The
-//! script then runs it only if the GPU shows at most 10% use and 4 GiB in use. It measures a small memset plus
+//! named like the host) has no holder and nothing queued. It asks the normal resource queue for every slot of the
+//! lock in one try with no backfill; the queue grants that in one transaction only when no slot is held and no earlier
+//! ticket waits, so it never takes a GPU from a job or jumps a queued one. The script runs it only on CUDA device 0,
+//! and only if nvidia-smi shows that same GPU (matched by UUID) at most 10% busy with at most 4 GiB in use. The lock
+//! is released once the report counts no benchmark process left on the host; if that is not confirmed (SSH failed or
+//! timed out, or a process survived its kill), the lease is kept and `--bench-check` runs every pass until none is
+//! left, for at most `BENCH_HOLD_MAX`. A serve restart drops such a lease (its ticket dies with the process). It measures a small memset plus
 //! synchronize round trip (median of 300), a 256 MiB device-to-device copy and a 64 MiB pinned host-to-device copy,
 //! in about a second.
 //!
@@ -121,6 +130,23 @@ pub struct StepResult {
     pub dtod_gbps: Option<f64>,
     #[serde(default)]
     pub htod_gbps: Option<f64>,
+    /// nvidia-smi: every GPU it lists.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub gpus: Vec<GpuRow>,
+    /// CUDA init and the benchmark: CUDA device 0's UUID.
+    #[serde(default)]
+    pub uuid: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct GpuRow {
+    pub uuid: String,
+    #[serde(default)]
+    pub util_pct: Option<f64>,
+    #[serde(default)]
+    pub mem_used_mib: Option<f64>,
+    #[serde(default)]
+    pub mem_total_mib: Option<f64>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -161,6 +187,9 @@ pub struct Report {
     pub dmesg: Option<DmesgResult>,
     #[serde(default)]
     pub bench: Option<StepResult>,
+    /// After a benchmark (or with `--bench-check`): benchmark processes still alive on the host.
+    #[serde(default)]
+    pub bench_alive: Option<u32>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -248,6 +277,9 @@ pub struct Metrics {
     pub hung_nvidia_smi: u32,
     #[serde(default)]
     pub dmesg_noise: u32,
+    /// Checks this host does not allow (a restricted dmesg): unknown, so neither healthy nor degraded evidence.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unavailable: Vec<String>,
 }
 
 fn ok_status() -> String {
@@ -460,6 +492,7 @@ pub fn assess(prev: &HostState, outcome: &Outcome, now_ms: i64) -> (Vec<Finding>
     }
     let mut hang = Vec::new();
     let mut noise = 0;
+    let mut unavailable = Vec::new();
     match &r.dmesg {
         Some(d) if d.ok => {
             hang = hang_lines(&d.lines, r.uptime_s);
@@ -468,10 +501,10 @@ pub fn assess(prev: &HostState, outcome: &Outcome, now_ms: i64) -> (Vec<Finding>
                 out.push(finding("dmesg", format!("{} dmesg hang line(s) in the last hour, the latest: {first}", hang.len())));
             }
         }
-        Some(d) => out.push(finding(
-            "dmesg",
-            if d.timed_out { "dmesg did not answer in time".to_string() } else { format!("dmesg could not be read: {}", d.error.as_deref().unwrap_or("no reason given")) },
-        )),
+        // No answer in time is evidence. A dmesg the account may not read (kernel.dmesg_restrict) is not: that check is
+        // unknown on this host, and says so.
+        Some(d) if d.timed_out => out.push(finding("dmesg", "dmesg did not answer in time".to_string())),
+        Some(d) => unavailable.push(format!("dmesg could not be read, so hang lines are not checked: {}", d.error.as_deref().unwrap_or("no reason given"))),
         None => out.push(finding("dmesg", "dmesg: no result".into())),
     }
     let ran = r.bench.as_ref().filter(|b| b.skipped.is_none());
@@ -482,7 +515,10 @@ pub fn assess(prev: &HostState, outcome: &Outcome, now_ms: i64) -> (Vec<Finding>
     if let Some(b) = bench.as_ref().filter(|b| !b.bad.is_empty()) {
         out.push(finding("bench", format!("benchmark at {}: {}", clock(b.at_ms), b.bad.join("; "))));
     }
-    let metrics = Metrics { nvidia_smi_ms, cuda_init_ms, hang_lines_1h: hang.len() as u32, hung_nvidia_smi: r.hung_nvidia_smi.len() as u32, dmesg_noise: noise };
+    if r.bench.as_ref().is_some_and(|b| b.skipped.is_none()) && r.bench_alive.unwrap_or(1) > 0 {
+        out.push(finding("bench", format!("{} benchmark process(es) still alive on the host after the benchmark", r.bench_alive.map(|n| n.to_string()).unwrap_or_else(|| "unknown".into()))));
+    }
+    let metrics = Metrics { nvidia_smi_ms, cuda_init_ms, hang_lines_1h: hang.len() as u32, hung_nvidia_smi: r.hung_nvidia_smi.len() as u32, dmesg_noise: noise, unavailable };
     (out, Some(metrics), bench, ran.is_some())
 }
 
@@ -622,16 +658,24 @@ impl Drop for Lease {
     }
 }
 
-/// Take `lock` only if nobody holds or waits for it, in one try with no backfill. `Err` says why not.
+/// Take `lock` only if nobody holds or waits for it. `Err` says why not. The read first only saves a ticket row
+/// when the lock is plainly busy; `grant_exclusive` is what makes it safe.
 pub fn try_lease(ws: &Workspace, lock: &str) -> std::result::Result<Lease, String> {
-    let mut conn = crate::db::open_workspace_db(ws).map_err(|e| format!("no database: {e}"))?;
+    let conn = crate::db::open_workspace_db(ws).map_err(|e| format!("no database: {e}"))?;
     match lock_in_use(&conn, lock) {
         Ok(false) => {}
         Ok(true) => return Err(format!("the {lock} lock is in use")),
         Err(e) => return Err(format!("could not read the {lock} lock: {e}")),
     }
+    grant_exclusive(ws, conn, lock)
+}
+
+/// Ask the resource queue for every slot of `lock` in one try, with no backfill. The queue grants that in one
+/// transaction only when no slot is held and no earlier ticket waits for the lock, so whatever happens between any
+/// earlier read and this call, a job's GPU is never taken and no waiting job is passed.
+pub fn grant_exclusive(ws: &Workspace, mut conn: Connection, lock: &str) -> std::result::Result<Lease, String> {
     let meta = crate::resource::TicketMeta { task: Some("host-health-bench"), branch: None, sha: None };
-    match crate::resource::acquire_ticket_with_meta(ws, &mut conn, &[lock.to_string()], false, false, 0, Some(BENCH_LEASE_SECS), true, 10, "host-health", "host health benchmark", &meta) {
+    match crate::resource::acquire_ticket_with_meta(ws, &mut conn, &[lock.to_string()], true, false, 0, Some(BENCH_LEASE_SECS), true, 10, "host-health", "host health benchmark", &meta) {
         Ok(Ok(grant)) => Ok(Lease { conn, seq: grant.ticket_seq }),
         Ok(Err(code)) => Err(format!("the {lock} lock was not granted at once (exit {code})")),
         Err(e) => Err(format!("could not ask for the {lock} lock: {e}")),
@@ -641,13 +685,31 @@ pub fn try_lease(ws: &Workspace, lock: &str) -> std::result::Result<Lease, Strin
 // ---------------------------------------------------------------------------------------------------------------
 // Running the probe.
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Mode {
+    Probe,
+    /// The probe and the benchmark (the caller holds the GPU lock).
+    Bench,
+    /// Only count benchmark processes still alive.
+    BenchCheck,
+}
+
 /// The command run on the host. The script goes as base64, so no quoting can break it.
-pub fn remote_command(bench: bool) -> String {
+pub fn remote_command(mode: Mode) -> String {
     let b64 = base64::engine::general_purpose::STANDARD.encode(PROBE_PY);
     format!(
         "timeout -k 5 {REMOTE_TIMEOUT_SECS} python3 -I -c 'import base64; exec(base64.b64decode(\"{b64}\"))'{}",
-        if bench { " --bench" } else { "" }
+        match mode {
+            Mode::Probe => "",
+            Mode::Bench => " --bench",
+            Mode::BenchCheck => " --bench-check",
+        }
     )
+}
+
+/// Did this probe leave no benchmark process on the host? Only a report that counted none says so.
+pub fn bench_done(outcome: &Outcome) -> bool {
+    matches!(outcome, Outcome::Report(r) if r.bench_alive == Some(0))
 }
 
 fn tail(b: &[u8]) -> String {
@@ -670,9 +732,9 @@ pub fn parse_output(code: Option<i32>, stdout: &[u8], stderr: &[u8]) -> Outcome 
 }
 
 /// Run the probe on `host` with `ssh` (a program name or path), and wait at most until `deadline`.
-pub fn run_probe(ssh: &str, host: &str, bench: bool, deadline: Instant) -> Outcome {
+pub fn run_probe(ssh: &str, host: &str, mode: Mode, deadline: Instant) -> Outcome {
     let mut cmd = Command::new(ssh);
-    cmd.args(["-n", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", host, &remote_command(bench)])
+    cmd.args(["-n", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", host, &remote_command(mode)])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -838,43 +900,130 @@ pub fn record(
     Ok(change)
 }
 
-/// One pass: probe each configured host that is due, with the benchmark when it is due and its lock is free.
-pub fn tick(ws: &Workspace, conn: &Connection, ssh: &str, send: &mut dyn FnMut(&Outgoing) -> Result<()>) -> Result<Vec<Transition>> {
-    let mut changes = Vec::new();
+/// A GPU lease kept after a benchmark whose end was not confirmed (the SSH call failed or timed out, or the report
+/// counted a benchmark process still alive). It is released once a `--bench-check` counts none, or after
+/// `BENCH_HOLD_MAX`, whichever comes first.
+pub struct Held {
+    pub lease: Lease,
+    pub lock: String,
+    pub since: Instant,
+}
+
+/// How long a lease is kept waiting for a benchmark's end to be confirmed.
+pub const BENCH_HOLD_MAX: Duration = Duration::from_secs(30 * 60);
+/// Probes run at the same time, at most.
+pub const MAX_PARALLEL: usize = 8;
+const CHECK_WAIT: Duration = Duration::from_secs(30);
+
+/// Run `jobs` (host, mode) over SSH, at most `MAX_PARALLEL` at a time. Nothing here touches the database.
+fn run_all(ssh: &str, jobs: &[(String, Mode)]) -> Vec<Outcome> {
+    let mut out = Vec::with_capacity(jobs.len());
+    for chunk in jobs.chunks(MAX_PARALLEL) {
+        let got: Vec<Outcome> = std::thread::scope(|sc| {
+            let handles: Vec<_> = chunk
+                .iter()
+                .map(|(host, mode)| {
+                    let wait = if *mode == Mode::BenchCheck { CHECK_WAIT } else { SSH_WAIT };
+                    sc.spawn(move || run_probe(ssh, host, *mode, Instant::now() + wait))
+                })
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap_or_else(|_| Outcome::Failed("the probe thread panicked".into()))).collect()
+        });
+        out.extend(got);
+    }
+    out
+}
+
+/// One pass: check held leases, and probe each configured host that is due (with the benchmark when it is due and
+/// its lock is free), all at the same time up to `MAX_PARALLEL`. States are then saved one host at a time.
+pub fn tick(ws: &Workspace, conn: &Connection, ssh: &str, held: &mut BTreeMap<String, Held>, send: &mut dyn FnMut(&Outgoing) -> Result<()>) -> Result<Vec<Transition>> {
+    let now_ms = Utc::now().timestamp_millis();
+    let saved = load(conn);
+    let mut jobs: Vec<(String, Mode)> = held.keys().map(|h| (h.clone(), Mode::BenchCheck)).collect();
+    let mut leases: BTreeMap<String, Lease> = BTreeMap::new();
+    let mut notes: BTreeMap<String, String> = BTreeMap::new();
     for (host, lock) in probe_hosts(ws) {
-        let st = load(conn).hosts.get(&host).cloned().unwrap_or_default();
-        let now_ms = Utc::now().timestamp_millis();
+        let st = saved.hosts.get(&host).cloned().unwrap_or_default();
         if !probe_due(&st, now_ms) {
             continue;
         }
-        let (lease, note) = match (&lock, bench_due(&st, now_ms)) {
-            (_, false) => (None, None),
-            (None, true) => (None, Some("no GPU lock is configured for this host".to_string())),
-            (Some(l), true) => match try_lease(ws, l) {
-                Ok(lease) => (Some(lease), None),
-                Err(why) => (None, Some(why)),
-            },
-        };
-        let outcome = run_probe(ssh, &host, lease.is_some(), Instant::now() + SSH_WAIT);
-        drop(lease);
+        let mut mode = Mode::Probe;
+        if let Some(h) = held.get(&host) {
+            notes.insert(host.clone(), format!("the {} lock is held until no benchmark process is left on the host", h.lock));
+        } else if bench_due(&st, now_ms) {
+            match &lock {
+                None => {
+                    notes.insert(host.clone(), "no GPU lock is configured for this host".into());
+                }
+                Some(l) => match try_lease(ws, l) {
+                    Ok(lease) => {
+                        leases.insert(host.clone(), lease);
+                        mode = Mode::Bench;
+                    }
+                    Err(why) => {
+                        notes.insert(host.clone(), why);
+                    }
+                },
+            }
+        }
+        jobs.push((host, mode));
+    }
+    let outcomes = run_all(ssh, &jobs);
+    let mut changes = Vec::new();
+    for ((host, mode), outcome) in jobs.iter().zip(outcomes) {
+        if *mode == Mode::BenchCheck {
+            let Some(h) = held.get(host) else { continue };
+            if bench_done(&outcome) {
+                append_swarm_log(ws, "INFO", SOURCE.log_area, &format!("{host}: no benchmark process left; released the {} lock", h.lock));
+                held.remove(host);
+            } else if h.since.elapsed() >= BENCH_HOLD_MAX {
+                append_swarm_log(ws, "WARN", SOURCE.log_area, &format!("{host}: benchmark end still not confirmed after {} min; released the {} lock anyway", BENCH_HOLD_MAX.as_secs() / 60, h.lock));
+                held.remove(host);
+            }
+            continue;
+        }
+        let mut note = notes.remove(host);
+        if let Some(lease) = leases.remove(host) {
+            if !bench_done(&outcome) {
+                let lock = probe_hosts(ws).into_iter().find(|(h, _)| h == host).and_then(|(_, l)| l).unwrap_or_default();
+                append_swarm_log(ws, "WARN", SOURCE.log_area, &format!("{host}: the benchmark's end is not confirmed; keeping the {lock} lock until it is"));
+                note = Some(format!("the {lock} lock is held until no benchmark process is left on the host"));
+                held.insert(host.clone(), Held { lease, lock, since: Instant::now() });
+            }
+        }
         let note = note.or_else(|| match &outcome {
             Outcome::Report(r) => r.bench.as_ref().and_then(|b| b.skipped.clone()),
             Outcome::Failed(_) => None,
         });
-        if let Some(t) = record(ws, conn, &host, &outcome, note, Utc::now().timestamp_millis(), send)? {
+        if let Some(t) = record(ws, conn, host, &outcome, note, Utc::now().timestamp_millis(), send)? {
             changes.push(t);
         }
     }
     Ok(changes)
 }
 
+/// Wait up to `max` for `host` to have no benchmark process left, checking every 10 s. True when confirmed.
+pub fn wait_bench_gone(ssh: &str, host: &str, max: Duration) -> bool {
+    let end = Instant::now() + max;
+    loop {
+        if bench_done(&run_probe(ssh, host, Mode::BenchCheck, Instant::now() + CHECK_WAIT)) {
+            return true;
+        }
+        if Instant::now() + Duration::from_secs(10) >= end {
+            return false;
+        }
+        std::thread::sleep(Duration::from_secs(10));
+    }
+}
+
 /// The serve thread: a pass every 20 s until `stop`.
 pub fn run_loop(ws: &Workspace, stop: &AtomicBool) {
     let ssh = std::env::var("PEERSWARM_SSH").ok().filter(|s| !s.trim().is_empty()).unwrap_or_else(|| "ssh".into());
+    let mut held = BTreeMap::new();
     while !stop.load(Ordering::Relaxed) {
         match crate::db::open_workspace_db(ws) {
             Ok(conn) => {
-                if let Err(err) = tick(ws, &conn, &ssh, &mut |c| cadence::send_copy(ws, &conn, c)) {
+                if let Err(err) = tick(ws, &conn, &ssh, &mut held, &mut |c| cadence::send_copy(ws, &conn, c)) {
                     append_swarm_log(ws, "WARN", SOURCE.log_area, &format!("pass failed: {err}"));
                 }
             }

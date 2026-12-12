@@ -1,13 +1,15 @@
 # PeerSwarm host health probe (#677). `peerswarm serve` runs it on a host over SSH:
-#   python3 -I -c <this file> [--bench]
+#   python3 -I -c <this file> [--bench | --bench-check]
 # and reads the one JSON object it prints. It only reads: nvidia-smi, CUDA init through libcuda, dmesg and /proc.
-# With --bench it also runs a ~1 s copy and sync benchmark on GPU 0, only if the GPU looks idle (the caller holds
-# the host's GPU lock for it).
+# With --bench it also runs a ~1 s copy and sync benchmark on CUDA device 0, only if nvidia-smi shows that same GPU
+# (matched by UUID) idle; the caller holds the host's GPU lock for it. --bench-check only counts benchmark processes
+# still alive (the caller keeps the lock until that is 0).
 #
 # Each step has its own time limit. A child that does not finish in time is killed and left behind (a process stuck
 # in the kernel cannot be waited for), and the step is reported as timed out. Children carry PEERSWARM_HOST_HEALTH=1
 # in their environment; if a child of an earlier probe is still alive after a minute, no new GPU call is made (so
 # stuck probes never pile up) and that is reported instead.
+# The benchmark child also carries PEERSWARM_HOST_HEALTH_BENCH=1, so its end can be confirmed.
 # PEERSWARM_HOST_HEALTH_LIBCUDA names another libcuda, for tests.
 import json
 import os
@@ -17,6 +19,7 @@ import sys
 import time
 
 MARK = b"PEERSWARM_HOST_HEALTH=1"
+BENCH_MARK = b"PEERSWARM_HOST_HEALTH_BENCH=1"
 NVSMI_TIMEOUT = 20
 CUINIT_TIMEOUT = 20
 BENCH_TIMEOUT = 30
@@ -40,7 +43,16 @@ rc = lib.cuInit(0)
 n = ctypes.c_int(0)
 if rc == 0:
     rc = lib.cuDeviceGetCount(ctypes.byref(n))
-print(json.dumps({"rc": rc, "devices": n.value, "ms": (time.monotonic() - t0) * 1e3}))
+ms = (time.monotonic() - t0) * 1e3
+uuid = None
+if rc == 0 and n.value > 0:
+    dev, raw = ctypes.c_int(0), (ctypes.c_ubyte * 16)()
+    if lib.cuDeviceGet(ctypes.byref(dev), 0) == 0:
+        get = getattr(lib, "cuDeviceGetUuid_v2", None) or lib.cuDeviceGetUuid
+        if get(raw, dev) == 0:
+            h = bytes(raw).hex()
+            uuid = "GPU-%s-%s-%s-%s-%s" % (h[:8], h[8:12], h[12:16], h[16:20], h[20:])
+print(json.dumps({"rc": rc, "devices": n.value, "ms": ms, "uuid": uuid}))
 """
 
 BENCH = r"""
@@ -61,6 +73,14 @@ t0 = time.monotonic()
 ck(c.cuInit(0), "cuInit")
 dev, ctx = I(0), VP()
 ck(c.cuDeviceGet(ctypes.byref(dev), 0), "cuDeviceGet")
+# Benchmark only the GPU whose idle state was checked.
+raw = (ctypes.c_ubyte * 16)()
+ck((getattr(c, "cuDeviceGetUuid_v2", None) or c.cuDeviceGetUuid)(raw, dev), "cuDeviceGetUuid")
+h = bytes(raw).hex()
+uuid = "GPU-%s-%s-%s-%s-%s" % (h[:8], h[8:12], h[12:16], h[16:20], h[20:])
+if uuid != sys.argv[1]:
+    print(json.dumps({"error": "CUDA device 0 is %s, not the GPU checked idle (%s)" % (uuid, sys.argv[1])}))
+    sys.exit(0)
 ck(c.cuDevicePrimaryCtxRetain(ctypes.byref(ctx), dev), "cuDevicePrimaryCtxRetain")
 ck(c.cuCtxSetCurrent(ctx), "cuCtxSetCurrent")
 ctx_ms = (time.monotonic() - t0) * 1e3
@@ -75,9 +95,11 @@ for _ in range(20):
 lat = []
 for _ in range(300):
     s = time.perf_counter()
-    c.cuMemsetD32_v2(a, 1, 1)
-    c.cuCtxSynchronize()
+    r1 = c.cuMemsetD32_v2(a, 1, 1)
+    r2 = c.cuCtxSynchronize()
     lat.append(time.perf_counter() - s)
+    ck(r1, "cuMemsetD32")
+    ck(r2, "cuCtxSynchronize")
 lat.sort()
 ck(c.cuMemcpyDtoD_v2(b, a, D), "cuMemcpyDtoD")
 ck(c.cuCtxSynchronize(), "cuCtxSynchronize")
@@ -118,10 +140,12 @@ def ms_since(t0):
     return round((time.monotonic() - t0) * 1e3, 1)
 
 
-def run(argv, timeout):
+def run(argv, timeout, bench=False):
     """Run a child with a time limit. On time out, kill its group and do not wait for it."""
     env = dict(os.environ)
     env["PEERSWARM_HOST_HEALTH"] = "1"
+    if bench:
+        env["PEERSWARM_HOST_HEALTH_BENCH"] = "1"
     t0 = time.monotonic()
     try:
         p = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
@@ -141,6 +165,30 @@ def run(argv, timeout):
         tail = err.decode("utf-8", "replace").strip()[-300:]
         res["error"] = tail or "exit status %d" % p.returncode
     return res, out.decode("utf-8", "replace")
+
+
+def environ_has(pid, mark):
+    try:
+        with open("/proc/%s/environ" % pid, "rb") as f:
+            return mark in f.read().split(b"\0")
+    except OSError:
+        return False
+
+
+def bench_alive():
+    """Benchmark children still alive (zombies are gone for the GPU and do not count)."""
+    n = 0
+    for pid in os.listdir("/proc"):
+        if not pid.isdigit() or int(pid) == os.getpid():
+            continue
+        try:
+            with open("/proc/%s/stat" % pid) as f:
+                st = f.read()
+        except OSError:
+            continue
+        if st[st.rfind(")") + 2:].split()[:1] != ["Z"] and environ_has(pid, BENCH_MARK):
+            n += 1
+    return n
 
 
 def scan_procs(now_up):
@@ -165,30 +213,40 @@ def scan_procs(now_up):
             continue
         if comm == "nvidia-smi" and fields[0] == "D" and age >= HUNG_AGE_S:
             hung.append(round(age, 1))
-        if age >= STUCK_AGE_S:
-            try:
-                with open("/proc/%s/environ" % pid, "rb") as f:
-                    if MARK in f.read().split(b"\0"):
-                        stuck += 1
-            except OSError:
-                pass
+        if age >= STUCK_AGE_S and environ_has(pid, MARK):
+            stuck += 1
     return sorted(hung, reverse=True), stuck
 
 
+def num(x):
+    """A number, or None for what nvidia-smi prints when it has none ([N/A], [Not Supported])."""
+    try:
+        return float(x)
+    except ValueError:
+        return None
+
+
 def nvidia_smi():
-    res, out = run(["nvidia-smi", "--query-gpu=utilization.gpu,memory.used,memory.total",
+    res, out = run(["nvidia-smi", "--query-gpu=uuid,utilization.gpu,memory.used,memory.total",
                     "--format=csv,noheader,nounits"], NVSMI_TIMEOUT)
     if res["ok"]:
         try:
-            util, used, total = [float(x) for x in out.strip().splitlines()[0].split(",")[:3]]
-            res.update({"util_pct": util, "mem_used_mib": used, "mem_total_mib": total})
-        except (IndexError, ValueError):
+            gpus = []
+            for row in out.strip().splitlines():
+                uuid, util, used, total = [x.strip() for x in row.split(",")[:4]]
+                if not uuid.startswith("GPU-"):
+                    raise ValueError("no UUID")
+                gpus.append({"uuid": uuid, "util_pct": num(util), "mem_used_mib": num(used), "mem_total_mib": num(total)})
+            if not gpus:
+                raise ValueError("no GPU")
+            res["gpus"] = gpus
+        except ValueError:
             res.update({"ok": False, "error": "unreadable output: %r" % out[:120]})
     return res
 
 
-def child_json(code, timeout):
-    res, out = run([sys.executable, "-I", "-c", code], timeout)
+def child_json(code, timeout, args=(), bench=False):
+    res, out = run([sys.executable, "-I", "-c", code] + list(args), timeout, bench)
     if res["ok"]:
         try:
             got = json.loads(out.strip().splitlines()[-1])
@@ -230,6 +288,10 @@ def main():
     up = uptime()
     out = {"v": 1, "uptime_s": round(up, 1), "boot_id": read("/proc/sys/kernel/random/boot_id"),
            "kernel": read("/proc/sys/kernel/osrelease")}
+    if "--bench-check" in sys.argv[1:]:
+        out["bench_alive"] = bench_alive()
+        sys.stdout.write(json.dumps(out) + "\n")
+        return
     hung, stuck = scan_procs(up)
     out["hung_nvidia_smi"] = hung
     out["stuck_probe_procs"] = stuck
@@ -242,13 +304,21 @@ def main():
         out["cuda_init"] = child_json(CUINIT, CUINIT_TIMEOUT)
     out["dmesg"] = dmesg(up)
     if bench:
-        nv = out["nvidia_smi"]
-        if not (nv.get("ok") and out["cuda_init"].get("ok")):
+        nv, cu = out["nvidia_smi"], out["cuda_init"]
+        gpu = [g for g in nv.get("gpus", []) if cu.get("uuid") and g["uuid"] == cu.get("uuid")]
+        if not (nv.get("ok") and cu.get("ok")):
             out["bench"] = {"ok": False, "skipped": "an earlier step failed"}
-        elif nv.get("util_pct", 100) > BENCH_MAX_UTIL_PCT or nv.get("mem_used_mib", 1e9) > BENCH_MAX_MEM_MIB:
-            out["bench"] = {"ok": False, "skipped": "GPU busy (%s%% used, %s MiB)" % (nv.get("util_pct"), nv.get("mem_used_mib"))}
+        elif not gpu:
+            out["bench"] = {"ok": False, "skipped": "CUDA device 0 (%s) is not a GPU nvidia-smi lists" % cu.get("uuid")}
+        elif gpu[0]["util_pct"] is None:
+            out["bench"] = {"ok": False, "skipped": "nvidia-smi gives no GPU use for %s" % cu["uuid"]}
+        elif gpu[0]["util_pct"] > BENCH_MAX_UTIL_PCT or (gpu[0]["mem_used_mib"] or 0) > BENCH_MAX_MEM_MIB:
+            out["bench"] = {"ok": False, "skipped": "GPU busy (%s%% used, %s MiB)" % (gpu[0]["util_pct"], gpu[0]["mem_used_mib"])}
         else:
-            out["bench"] = child_json(BENCH, BENCH_TIMEOUT)
+            out["bench"] = child_json(BENCH, BENCH_TIMEOUT, [cu["uuid"]], bench=True)
+            out["bench"]["uuid"] = cu["uuid"]
+        # The caller releases the GPU lock only when no benchmark process is left.
+        out["bench_alive"] = bench_alive()
     sys.stdout.write(json.dumps(out) + "\n")
     sys.stdout.flush()
 

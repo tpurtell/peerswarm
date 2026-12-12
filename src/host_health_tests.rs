@@ -164,8 +164,19 @@ fn dmesg_hang_lines_and_unreadable_dmesg_are_findings() {
     assert_eq!(m.unwrap().hang_lines_1h, 1);
     let r = Report { dmesg: Some(DmesgResult { ok: false, timed_out: true, ..DmesgResult::default() }), ..fresh_boot() };
     assert_eq!(texts(&assess(&with_baseline(), &Outcome::Report(r), NOW).0), ["dmesg: dmesg did not answer in time"]);
+    // A restricted dmesg (kernel.dmesg_restrict on a plain SSH account) is unknown: not a finding, and shown as such.
     let r = Report { dmesg: Some(DmesgResult { ok: false, error: Some("dmesg: read kernel buffer failed: Operation not permitted".into()), ..DmesgResult::default() }), ..fresh_boot() };
-    assert_eq!(texts(&assess(&with_baseline(), &Outcome::Report(r), NOW).0), ["dmesg: dmesg could not be read: dmesg: read kernel buffer failed: Operation not permitted"]);
+    let (f, m, _, _) = assess(&with_baseline(), &Outcome::Report(r.clone()), NOW);
+    assert!(f.is_empty(), "{:?}", texts(&f));
+    assert_eq!(m.unwrap().unavailable, ["dmesg could not be read, so hang lines are not checked: dmesg: read kernel buffer failed: Operation not permitted"]);
+    // Such a host is never degraded by it, and the page lists it.
+    let mut st = with_baseline();
+    for i in 0..4 {
+        let (next, t) = step("maxq", &st, &Outcome::Report(r.clone()), NOW + i * 5 * MIN_MS);
+        assert!(t.is_none());
+        st = next;
+    }
+    assert_eq!(view(&st, NOW + 15 * MIN_MS).1.metrics.unavailable.len(), 1);
 }
 
 #[test]
@@ -210,7 +221,7 @@ fn the_benchmark_is_judged_against_the_fresh_boot_baseline_and_sticks() {
     assert!(judge_bench(&bench(400.0, 1.0, 1.0), &Baseline::default(), NOW, None).bad.is_empty());
 
     // A slow benchmark is a finding on its probe and on later ones without a benchmark, on the same boot.
-    let slow = Outcome::Report(Report { bench: Some(bench(100.0, 1150.0, 24.0)), ..fresh_boot() });
+    let slow = Outcome::Report(Report { bench: Some(bench(100.0, 1150.0, 24.0)), bench_alive: Some(0), ..fresh_boot() });
     let (st, _) = step("maxq", &base, &slow, NOW);
     assert_eq!(st.bench_ran_ms, NOW);
     assert_eq!(texts(&st.findings), ["bench: benchmark at 14:40Z: sync round trip 100 µs against a fresh-boot 40 µs (2.5x)"]);
@@ -223,7 +234,7 @@ fn the_benchmark_is_judged_against_the_fresh_boot_baseline_and_sticks() {
     let (st3, _) = step("maxq", &st, &Outcome::Failed("x".into()), NOW + 5 * MIN_MS);
     assert_eq!(st3.findings.iter().map(|f| f.signal.as_str()).collect::<Vec<_>>(), ["probe", "bench"]);
     // A newer benchmark that passes clears it.
-    let good = Outcome::Report(Report { bench: Some(bench(42.0, 1190.0, 25.0)), ..fresh_boot() });
+    let good = Outcome::Report(Report { bench: Some(bench(42.0, 1190.0, 25.0)), bench_alive: Some(0), ..fresh_boot() });
     let (st4, _) = step("maxq", &st2, &good, NOW + 10 * MIN_MS);
     assert!(st4.findings.is_empty());
     assert!(!bench_due(&st4, NOW + 30 * MIN_MS) && bench_due(&st4, NOW + 70 * MIN_MS), "hourly once it passes");
@@ -236,6 +247,16 @@ fn the_benchmark_is_judged_against_the_fresh_boot_baseline_and_sticks() {
     let skipped = Outcome::Report(Report { bench: Some(StepResult { skipped: Some("GPU busy (81% used, 36914 MiB)".into()), ..StepResult::default() }), ..fresh_boot() });
     let (st6, _) = step("maxq", &HostState::default(), &skipped, NOW);
     assert_eq!((st6.bench_ran_ms, st6.bench.clone()), (0, None));
+    // A benchmark process left alive on the host (or a report that does not say) is a finding, and the lease is not
+    // given back on that report.
+    for alive in [Some(1), None] {
+        let o = Outcome::Report(Report { bench: Some(bench(42.0, 1190.0, 25.0)), bench_alive: alive, ..fresh_boot() });
+        assert!(!bench_done(&o));
+        let f = texts(&assess(&base, &o, NOW).0);
+        assert_eq!(f.len(), 1);
+        assert!(f[0].starts_with("bench: ") && f[0].ends_with("benchmark process(es) still alive on the host after the benchmark"), "{f:?}");
+    }
+    assert!(bench_done(&good) && !bench_done(&Outcome::Failed("x".into())));
     // A clean benchmark early in a boot joins the baseline.
     let (st7, _) = step("maxq", &HostState::default(), &good, NOW);
     assert_eq!((st7.baseline.sync_us.clone(), st7.baseline.dtod_gbps.clone(), st7.baseline.htod_gbps.clone()), (vec![42.0], vec![1190.0], vec![25.0]));
@@ -514,12 +535,13 @@ fn the_operator_copy_has_its_own_push_title() {
 
 #[test]
 fn the_remote_command_carries_the_script_intact() {
-    let cmd = remote_command(true);
+    let cmd = remote_command(Mode::Bench);
     assert!(cmd.starts_with("timeout -k 5 90 python3 -I -c 'import base64; exec(base64.b64decode(\"") && cmd.ends_with("\"))' --bench"));
     let b64 = cmd.split('"').nth(1).unwrap();
     assert!(!b64.contains('\''));
     assert_eq!(base64::engine::general_purpose::STANDARD.decode(b64).unwrap(), PROBE_PY.as_bytes());
-    assert!(!remote_command(false).contains("--bench"));
+    assert!(!remote_command(Mode::Probe).contains("--bench"));
+    assert!(remote_command(Mode::BenchCheck).ends_with("\"))' --bench-check"));
 }
 
 fn write_exe(path: &Path, body: &str) {
@@ -532,7 +554,7 @@ fn write_exe(path: &Path, body: &str) {
 fn fake_host(dir: &Path) -> String {
     let bin = dir.join("bin");
     std::fs::create_dir_all(&bin).unwrap();
-    write_exe(&bin.join("nvidia-smi"), "#!/bin/sh\necho '3, 512, 97887'\n");
+    write_exe(&bin.join("nvidia-smi"), "#!/bin/sh\necho 'GPU-dcda7720-c43b-766b-3613-82bec7e0d578, 3, 512, 97887'\necho 'GPU-00000000-0000-0000-0000-000000000001, [N/A], [N/A], [N/A]'\n");
     write_exe(
         &bin.join("dmesg"),
         "#!/bin/sh\nup=$(cut -d' ' -f1 /proc/uptime)\nawk -v up=\"$up\" 'BEGIN {\n\
@@ -561,10 +583,12 @@ fn the_probe_script_runs_end_to_end() {
     }
     let dir = tempdir().unwrap();
     let ssh = fake_host(dir.path());
-    let outcome = run_probe(&ssh, "maxq", true, Instant::now() + Duration::from_secs(60));
+    let outcome = run_probe(&ssh, "maxq", Mode::Bench, Instant::now() + Duration::from_secs(60));
     let Outcome::Report(r) = &outcome else { panic!("{outcome:?}") };
     let nv = r.nvidia_smi.as_ref().unwrap();
-    assert!(nv.ok && nv.util_pct == Some(3.0) && nv.mem_used_mib == Some(512.0), "{nv:?}");
+    assert!(nv.ok && nv.gpus.len() == 2, "{nv:?}");
+    assert_eq!((nv.gpus[0].uuid.as_str(), nv.gpus[0].util_pct, nv.gpus[0].mem_used_mib), ("GPU-dcda7720-c43b-766b-3613-82bec7e0d578", Some(3.0), Some(512.0)));
+    assert_eq!((nv.gpus[1].util_pct, nv.gpus[1].mem_used_mib), (None, None), "[N/A] is no number, not a failure");
     let cu = r.cuda_init.as_ref().unwrap();
     assert!(!cu.ok && !cu.timed_out && cu.error.as_deref().unwrap_or("").contains("nonexistent"), "{cu:?}");
     let d = r.dmesg.as_ref().unwrap();
@@ -573,6 +597,12 @@ fn the_probe_script_runs_end_to_end() {
     assert!(r.boot_id.is_some() && r.uptime_s > 0.0);
     // The benchmark was asked for, but CUDA init failed first, so it was skipped and does not count as a run.
     assert_eq!(r.bench.as_ref().unwrap().skipped.as_deref(), Some("an earlier step failed"));
+    assert_eq!(r.bench_alive, Some(0));
+    assert!(bench_done(&outcome));
+    // --bench-check only counts benchmark processes.
+    let check = run_probe(&ssh, "maxq", Mode::BenchCheck, Instant::now() + Duration::from_secs(30));
+    let Outcome::Report(c) = &check else { panic!("{check:?}") };
+    assert_eq!((c.bench_alive, c.nvidia_smi.is_none()), (Some(0), true));
     let (f, m, _, ran) = assess(&HostState::default(), &outcome, NOW);
     assert!(!ran);
     assert_eq!(f.iter().map(|f| f.signal.as_str()).collect::<Vec<_>>(), ["cuda_init", "dmesg"], "{:?}", texts(&f));
@@ -586,7 +616,7 @@ fn a_probe_that_does_not_answer_is_cut_off_and_counts_as_bad() {
     let pidfile = dir.path().join("pid");
     write_exe(&ssh, &format!("#!/bin/sh\necho $$ > '{}'\nexec sleep 60\n", pidfile.display()));
     let started = Instant::now();
-    let outcome = run_probe(&ssh.display().to_string(), "maxq", false, Instant::now() + Duration::from_secs(2));
+    let outcome = run_probe(&ssh.display().to_string(), "maxq", Mode::Probe, Instant::now() + Duration::from_secs(2));
     assert!(started.elapsed() < Duration::from_secs(10));
     assert_eq!(outcome, Outcome::Failed("no answer over SSH in 1 s".into()));
     let pid: i32 = std::fs::read_to_string(&pidfile).unwrap().trim().parse().unwrap();
@@ -596,6 +626,104 @@ fn a_probe_that_does_not_answer_is_cut_off_and_counts_as_bad() {
     let (st, _) = step("maxq", &HostState::default(), &outcome, NOW);
     assert_eq!(st.bad_streak, 1);
     // A program that cannot start fails closed too.
-    let gone = run_probe("/nonexistent/ssh", "maxq", false, Instant::now() + Duration::from_secs(2));
+    let gone = run_probe("/nonexistent/ssh", "maxq", Mode::Probe, Instant::now() + Duration::from_secs(2));
     assert!(matches!(gone, Outcome::Failed(ref why) if why.starts_with("could not start /nonexistent/ssh")), "{gone:?}");
+}
+
+#[test]
+fn the_grant_itself_refuses_a_held_slot_or_an_earlier_waiter() {
+    // No read first: whatever changed after an earlier read, the queue's own transaction decides.
+    let (_d, ws, conn) = test_ws("");
+    let db = || crate::db::open_workspace_db(&ws).unwrap();
+    // One slot of a three-slot lock is held by a job: the benchmark wants every slot, so it gets none.
+    let mut job = db();
+    let meta = crate::resource::TicketMeta::default();
+    let slot = crate::resource::acquire_ticket_with_meta(&ws, &mut job, &["maxq-build".to_string()], false, false, 0, None, true, 10, "job", "a build", &meta).unwrap().unwrap();
+    let refused = grant_exclusive(&ws, db(), "maxq-build").err().expect("a slot is held");
+    assert!(refused.starts_with("the maxq-build lock was not granted at once"), "{refused}");
+    crate::resource::release_ticket(&mut job, slot.ticket_seq).unwrap();
+    // A job already waiting for the lock is never passed.
+    let (pid, ticks) = crate::proc_util::current_pid_and_ticks();
+    conn.execute(
+        "INSERT INTO resource_tickets (resources_json, state, pid, pid_start_ticks, owner, created_at) VALUES ('[\"maxq\"]', 'queued', ?1, ?2, 'quant', '2026-12-12T00:00:00Z')",
+        params![pid, ticks],
+    )
+    .unwrap();
+    assert!(grant_exclusive(&ws, db(), "maxq").is_err(), "an earlier waiter");
+    conn.execute("DELETE FROM resource_tickets WHERE owner = 'quant'", []).unwrap();
+    // Free: granted, holding every slot, released when dropped.
+    let lease = grant_exclusive(&ws, db(), "maxq-build").expect("free");
+    let slots: i64 = conn.query_row("SELECT COUNT(*) FROM resource_allocations WHERE ticket_seq = ?1", params![lease.seq], |r| r.get(0)).unwrap();
+    assert_eq!(slots, 3);
+    drop(lease);
+    assert!(!lock_in_use(&conn, "maxq-build").unwrap());
+}
+
+/// A fake `ssh` that prints `<dir>/<mode>.json` for the mode in the remote command, after `<dir>/delay` seconds.
+fn canned_host(dir: &Path) -> String {
+    let ssh = dir.join("ssh");
+    write_exe(
+        &ssh,
+        &format!(
+            "#!/bin/sh\nfor a; do cmd=$a; done\nd='{}'\n[ -f \"$d/delay\" ] && sleep \"$(cat \"$d/delay\")\"\necho \"$1 $cmd\" | cut -c1-40 >> \"$d/calls\"\ncase \"$cmd\" in *--bench-check) cat \"$d/check.json\";; *--bench) cat \"$d/bench.json\";; *) cat \"$d/probe.json\";; esac\n",
+            dir.display()
+        ),
+    );
+    ssh.display().to_string()
+}
+
+fn put(dir: &Path, name: &str, r: &Report) {
+    std::fs::write(dir.join(name), serde_json::to_string(r).unwrap() + "\n").unwrap();
+}
+
+#[test]
+fn the_lock_is_kept_until_no_benchmark_process_is_left() {
+    let (_d, ws, conn) = test_ws("");
+    let dir = tempdir().unwrap();
+    let ssh = canned_host(dir.path());
+    let b = Report { bench: Some(bench(42.0, 1190.0, 25.0)), bench_alive: Some(1), ..fresh_boot() };
+    put(dir.path(), "bench.json", &b);
+    put(dir.path(), "probe.json", &fresh_boot());
+    put(dir.path(), "check.json", &Report { bench_alive: Some(1), ..Report::default() });
+    let mut held = BTreeMap::new();
+    let mut send = |c: &Outgoing| cadence::send_copy(&ws, &conn, c);
+    tick(&ws, &conn, &ssh, &mut held, &mut send).unwrap();
+    assert!(held.contains_key("maxq"), "the report counted a benchmark process still alive");
+    assert!(lock_in_use(&conn, "maxq").unwrap());
+    let st = &load(&conn).hosts["maxq"];
+    assert_eq!(st.bench_note.as_deref(), Some("the maxq lock is held until no benchmark process is left on the host"));
+    assert!(st.findings.iter().any(|f| f.text.contains("still alive on the host")));
+    // Still alive at the next pass: kept. The probe is not due yet, so only the check runs.
+    tick(&ws, &conn, &ssh, &mut held, &mut send).unwrap();
+    assert!(held.contains_key("maxq") && lock_in_use(&conn, "maxq").unwrap());
+    // Gone: released.
+    put(dir.path(), "check.json", &Report { bench_alive: Some(0), ..Report::default() });
+    tick(&ws, &conn, &ssh, &mut held, &mut send).unwrap();
+    assert!(held.is_empty() && !lock_in_use(&conn, "maxq").unwrap());
+    let calls = std::fs::read_to_string(dir.path().join("calls")).unwrap();
+    assert_eq!(calls.lines().count(), 3, "{calls}");
+    // A benchmark whose report counts none left gives the lock back at once.
+    let (_d2, ws2, conn2) = test_ws("");
+    put(dir.path(), "bench.json", &Report { bench_alive: Some(0), ..b });
+    let mut held2 = BTreeMap::new();
+    tick(&ws2, &conn2, &ssh, &mut held2, &mut |c: &Outgoing| cadence::send_copy(&ws2, &conn2, c)).unwrap();
+    assert!(held2.is_empty() && !lock_in_use(&conn2, "maxq").unwrap());
+    assert_eq!(load(&conn2).hosts["maxq"].bench_ran_ms > 0, true);
+}
+
+#[test]
+fn hosts_are_probed_side_by_side() {
+    let extra: String = (1..=5).map(|i| format!("[[remote_hosts]]\nhost = \"box{i}\"\nhealth_probe = true\n\n")).collect();
+    let (_d, ws, conn) = test_ws(&extra);
+    let dir = tempdir().unwrap();
+    let ssh = canned_host(dir.path());
+    put(dir.path(), "probe.json", &fresh_boot());
+    put(dir.path(), "bench.json", &Report { bench: Some(bench(42.0, 1190.0, 25.0)), bench_alive: Some(0), ..fresh_boot() });
+    std::fs::write(dir.path().join("delay"), "2").unwrap();
+    let started = Instant::now();
+    tick(&ws, &conn, &ssh, &mut BTreeMap::new(), &mut |c: &Outgoing| cadence::send_copy(&ws, &conn, c)).unwrap();
+    assert!(started.elapsed() < Duration::from_secs(6), "6 hosts at 2 s each took {:?}", started.elapsed());
+    let saved = load(&conn);
+    assert_eq!(saved.hosts.len(), 6);
+    assert!(saved.hosts.values().all(|h| h.checked_ms > 0 && h.findings.is_empty()));
 }

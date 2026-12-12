@@ -3145,7 +3145,12 @@ pub fn run(cli: Cli) -> Result<i32> {
                 None
             };
             let ssh = std::env::var("PEERSWARM_SSH").ok().filter(|s| !s.trim().is_empty()).unwrap_or_else(|| "ssh".into());
-            let outcome = host_health::run_probe(&ssh, &host, lease.is_some(), std::time::Instant::now() + std::time::Duration::from_secs(110));
+            let mode = if lease.is_some() { host_health::Mode::Bench } else { host_health::Mode::Probe };
+            let outcome = host_health::run_probe(&ssh, &host, mode, std::time::Instant::now() + std::time::Duration::from_secs(110));
+            // The lock is released only when no benchmark process is left on the host, or after 5 minutes of checking.
+            if lease.is_some() && !host_health::bench_done(&outcome) && !host_health::wait_bench_gone(&ssh, &host, std::time::Duration::from_secs(300)) {
+                note = Some("the benchmark's end was not confirmed in 5 minutes; the lock is released as this command ends".into());
+            }
             drop(lease);
             let prev = host_health::load(&conn).hosts.get(&host).cloned().unwrap_or_default();
             let (findings, metrics, bench_rec, _) = host_health::assess(&prev, &outcome, chrono::Utc::now().timestamp_millis());
