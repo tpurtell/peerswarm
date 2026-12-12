@@ -141,7 +141,14 @@ const tagOf = (b) => { const m = /<(div|span) class="bub-w">([\s\S]*?)<\/\1>/.ex
   assert.ok(odd.get(3).inner.includes('<span class="sys-l"></span>') && odd.get(3).cls === 'bub me sys');
   assert.ok(odd.get(4).cls === 'bub them' && odd.get(4).inner.includes('doc msg') && !odd.get(4).inner.includes('sys-h'));
   // the page: what is opened is kept in this browser, the action is wired, and the press keeps the keyboard on the button
-  assert.match(page, /const SYS_OPEN = new Set\(LS\.get\('ps_sys_open', \[\]\)\.map\(String\)\);/);
+  // what was saved is read with care: anything but a list counts as nothing opened, and never stops the page
+  const read = (saved) => vm.runInNewContext(cut('const SYS_OPEN = new Set(', '\n') + '\n[...SYS_OPEN]', { LS: { get: (k, d) => (k === 'ps_sys_open' ? saved : d) }, Array, String });
+  assert.deepEqual([...read([20488, '7'])], ['20488', '7']);
+  for (const bad of [null, 'x', { a: 1 }, 5, true]) assert.deepEqual([...read(bad)], []);
+  // a message without an id is looked up under the same key its button sends
+  const noId = draw([{ ...base, id: 5, from: 'operator', to: 'codex', kind: 'alert', system: true, body: 'has an id', created_at: at(1) }], ['']);
+  assert.equal(noId.get(5).cls, 'bub me sys');
+  assert.match(cut('if (sys) {', 'return sep +'), /const mid = String\(m\.id \?\? ''\), open = SYS_OPEN\.has\(mid\)/);
   assert.match(page, /LS\.set\('ps_sys_open', \[\.\.\.SYS_OPEN\]\.slice\(-300\)\);/);
   assert.match(page, /'sys-toggle'\(d\) \{ sysToggle\(d\.id\); \},/);
   assert.match(cut('function sysToggle(', 'function chatThread(peer) {'), /h\.focus\(\{ preventScroll: true \}\)/);

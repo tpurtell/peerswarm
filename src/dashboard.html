@@ -6395,7 +6395,7 @@ function renderSearch() {
 // ---------- Messages: a thread per coordinator ----------
 // A system message (sent in the operator's name by PeerSwarm) is drawn closed: its tag and one line. The ones the
 // reader opened are kept by message id, in this browser, so a redraw or a reload shows them as they were left.
-const SYS_OPEN = new Set(LS.get('ps_sys_open', []).map(String));
+const SYS_OPEN = new Set((v => Array.isArray(v) ? v.map(String) : [])(LS.get('ps_sys_open', [])));   // anything else saved under that name counts as nothing opened
 function sysLine(m) { // the one line: the subject, else the first line of the text, without the Markdown marks
   const s = String(m.subject || '').trim() || String(m.body || '').split('\n').map(x => x.trim()).find(Boolean) || '';
   return mdPlain(s.replace(/^#{1,6}\s+/, '').replace(/^[-*]\s+/, '')).slice(0, 240);
@@ -6633,9 +6633,9 @@ function renderChat(toEnd) {
       ${Array.isArray(m.context_refs) && m.context_refs.length ? ctxRow(m.context_refs) : (m.item_id ? `<div class="meta">${chip('item', m.item_id)}</div>` : '')}
       <div class="bub-m">${clock(m.created_at)}${state ? ' · ' + state : ''}</div>`;
     if (sys) { // closed until its strip is pressed; the text is only drawn (and its Markdown only read) once it is open
-      const open = SYS_OPEN.has(String(m.id)), bid = 'sysb-' + esc(m.id ?? '');
-      return sep + `<div class="bub me sys${open ? ' open' : ''}" data-mid="${esc(m.id ?? '')}">
-      <button class="sys-h" data-act="sys-toggle" data-id="${esc(m.id ?? '')}" aria-expanded="${open}"${open ? ` aria-controls="${bid}"` : ''}><span class="bub-w"><svg class="ic" aria-hidden="true"><use href="#i-gear"/></svg>System${m.kind && m.kind !== 'chat' ? ' · ' + esc(m.kind) : ''}${m.to === 'all' && peer !== 'all' ? ' · to everyone' : ''}</span>${open ? '' : `<span class="sys-tm">${clock(m.created_at)}</span>`}<span class="xp-chev" aria-hidden="true"><svg class="ic"><use href="#i-chev"/></svg></span>${open ? '' : `<span class="sys-l">${esc(sysLine(m))}</span>`}</button>
+      const mid = String(m.id ?? ''), open = SYS_OPEN.has(mid), bid = 'sysb-' + esc(mid);
+      return sep + `<div class="bub me sys${open ? ' open' : ''}" data-mid="${esc(mid)}">
+      <button class="sys-h" data-act="sys-toggle" data-id="${esc(mid)}" aria-expanded="${open}"${open ? ` aria-controls="${bid}"` : ''}><span class="bub-w"><svg class="ic" aria-hidden="true"><use href="#i-gear"/></svg>System${m.kind && m.kind !== 'chat' ? ' · ' + esc(m.kind) : ''}${m.to === 'all' && peer !== 'all' ? ' · to everyone' : ''}</span>${open ? '' : `<span class="sys-tm">${clock(m.created_at)}</span>`}<span class="xp-chev" aria-hidden="true"><svg class="ic"><use href="#i-chev"/></svg></span>${open ? '' : `<span class="sys-l">${esc(sysLine(m))}</span>`}</button>
       ${open ? `<div class="sys-b" id="${bid}">${tail()}</div>` : ''}</div>`;
     }
     return sep + `<div class="bub ${me ? 'me' : 'them'}" data-mid="${esc(m.id ?? '')}" ${me ? '' : `style="--pc:${pvar(m.from)}"`}>
