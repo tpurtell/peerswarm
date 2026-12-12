@@ -38710,7 +38710,7 @@ fn test_hosts_cleanup_endpoints_follow_the_write_rules() {
     let (h, snap) = http(format!("GET /api/snapshot HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-Operator-Token: {tok}\r\n\r\n"));
     assert!(h.starts_with("HTTP/1.1 200"), "{h}");
     let caps: Vec<&str> = snap["capabilities"].as_array().unwrap().iter().filter_map(|c| c.as_str()).collect();
-    assert!(caps.contains(&"host.cleanup.remote") && caps.contains(&"host.cleanup.fleet") && caps.contains(&"host.cleanup.allow_busy"), "{caps:?}");
+    assert!(caps.contains(&"host.cleanup.remote") && caps.contains(&"host.cleanup.fleet") && caps.contains(&"host.cleanup.allow_busy") && caps.contains(&"host.cleanup.status"), "{caps:?}");
     let section = snap["host_cleanup"].as_object().expect("host_cleanup section");
     assert!(!section.is_empty() && section.values().all(|v| v["supported"] == true && v["state"] == "idle"), "{section:?}");
 
@@ -38749,6 +38749,13 @@ fn test_hosts_cleanup_endpoints_follow_the_write_rules() {
     assert!(h.starts_with("HTTP/1.1 200"), "{h}");
     let kache = v["kinds"].as_array().unwrap().iter().find(|k| k["key"] == "kache").cloned().unwrap();
     assert_eq!((kache["confirm"].as_bool(), kache["scope"].as_str()), (Some(true), Some("build_caches")));
+    assert_eq!((v["cleanup"]["state"].as_str(), v["cleanup"]["cleanup_in_progress"].as_bool()), (Some("idle"), Some(false)), "#585: the host page carries its cleanup state: {v}");
+    let (h, v) = http(format!("GET /api/hosts HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-Operator-Token: {tok}\r\n\r\n"));
+    assert!(h.starts_with("HTTP/1.1 200"), "{h}");
+    let all = v["host_cleanup"].as_object().expect("#585: /api/hosts lists every configured host's cleanup state");
+    assert_eq!(all.keys().collect::<Vec<_>>(), section.keys().collect::<Vec<_>>(), "the same hosts as the snapshot");
+    assert!(all.values().all(|c| c["cleanup_in_progress"] == false && c["age_s"].is_null()), "{v}");
+    assert!(v["hosts"].is_array(), "#676's telemetry entries stay: {v}");
     let jobs: i64 = open_workspace_db(&ws).unwrap().query_row("SELECT COUNT(*) FROM jobs", [], |r| r.get(0)).unwrap();
     assert_eq!(jobs, 0, "nothing was started");
     stop.store(true, Ordering::SeqCst);

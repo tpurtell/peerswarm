@@ -1682,3 +1682,52 @@ fn engine_errors_under_allow_busy_are_clean_and_its_lease_shape_is_accepted() {
     let r = read_json(&summary_path(&ws, "kakapo", "wire00000004")).unwrap()["result"].clone();
     assert!(r["status"] == "unknown" && r.to_string().contains("allow_busy does not match"), "{r}");
 }
+
+#[test]
+fn the_api_cleanup_status_says_in_progress_age_timeframe_and_skip_reason() {
+    let (_tmp, ws, conn) = scratch(true);
+    let args = launched(&ws, &conn, &["dodo"], &["scraps", "build_caches"], "api000000001", false);
+    write_json(&progress_path(&ws, "dodo", "api000000001"), &json!({ "host": "dodo", "request_id": "api000000001", "job_id": args.job_id, "step_started": now_iso(), "steps": [] })).unwrap();
+    write_json(&classes_path(&ws, "dodo"), &json!({ "applicable_classes": ["scraps", "build-caches"], "present_build_caches": ["kache/aarch64-unknown-linux-gnu", "sccache-very-long-name", "jit-cache-store", "cargo-home", "export-cache"] })).unwrap();
+    let mut map = with_used(&ws, "kakapo", "exclusive_held");
+    map.get_mut("kakapo").unwrap().holder = Some("h".repeat(300));
+    let map = Ok(map);
+    // A running cleanup: in progress, its job, age and timeframe; nothing is cut (no byte cap here).
+    let v = cleanup_status(&ws, &conn, "dodo", &map);
+    assert_eq!((v["state"].as_str(), v["cleanup_in_progress"].as_bool(), v["job_id"].as_i64(), v["older_than_hours"].as_u64()), (Some("running"), Some(true), Some(args.job_id), Some(3)), "{v}");
+    assert!(v["age_s"].as_i64().is_some_and(|a| a >= 0), "{v}");
+    assert!(v["started_at"].is_string() && v["stores"].as_array().is_some_and(|s| s.len() == 5), "{v}");
+    // An idle host in use: not in progress, no age; why Clean up all hosts with skip_busy would skip it, uncut.
+    let k = cleanup_status(&ws, &conn, "kakapo", &map);
+    assert_eq!((k["cleanup_in_progress"].as_bool(), k["age_s"].is_null(), k["in_use"].as_bool(), k["in_use_reason"].as_str()), (Some(false), true, Some(true), Some("exclusive_held")), "{k}");
+    assert_eq!(k["in_use_holder"].as_str().unwrap().chars().count(), 80);
+    // The snapshot entry is unchanged by this: no new keys, still at most HOST_SECTION_MAX bytes.
+    let s = snapshot_section(&ws, &conn, map.clone());
+    assert!(s.as_object().unwrap().values().all(|e| e.get("cleanup_in_progress").is_none() && e.get("age_s").is_none()));
+    assert!(serde_json::to_vec(&s["dodo"]).unwrap().len() <= HOST_SECTION_MAX);
+    // Records that cannot be read: whether a cleanup runs is not known (null), and the host is in use.
+    std::fs::write(meta_path(&ws, "maxq", "api000000002"), "{ not json").unwrap();
+    let m = cleanup_status(&ws, &conn, "maxq", &map);
+    assert_eq!((m["cleanup_in_progress"].is_null(), m["in_use"].as_bool(), m["in_use_reason"].as_str()), (true, Some(true), Some("state_unknown")), "{m}");
+    // The in-use source could not be read: in use, never free.
+    let e = cleanup_status(&ws, &conn, "emu", &Err("db locked".into()));
+    assert_eq!((e["in_use"].as_bool(), e["in_use_reason"].as_str(), e["cleanup_in_progress"].as_bool()), (Some(true), Some("in_use_unknown"), Some(false)));
+}
+
+#[test]
+fn the_hosts_api_body_adds_cleanup_to_configured_hosts_and_lists_every_host() {
+    let (_tmp, ws, conn) = scratch(true);
+    let local = local_host(&ws);
+    let telemetry = vec![json!({ "host": "dodo", "cpu_pct": 3.0, "telemetry_status": "ok" }), json!({ "host": "elsewhere", "cpu_pct": 1.0 }), json!({ "host": local, "cpu_pct": 9.0 })];
+    let body = hosts_api_body(&ws, &conn, telemetry, "2026-12-13T00:00:00Z".into());
+    let hosts = body["hosts"].as_array().unwrap();
+    assert_eq!(hosts.len(), 3, "every telemetry entry, in order");
+    assert_eq!((hosts[0]["telemetry_status"].as_str(), hosts[0]["cleanup"]["supported"].as_bool()), (Some("ok"), Some(true)), "telemetry fields kept: {}", hosts[0]);
+    assert!(hosts[0]["cleanup"]["cleanup_in_progress"].is_boolean());
+    assert!(hosts[1].get("cleanup").is_none(), "not a configured host: no cleanup");
+    assert!(hosts[2]["cleanup"].is_object(), "this host by its own name");
+    let all = body["host_cleanup"].as_object().unwrap();
+    assert_eq!(all.len(), fleet_hosts(&ws).len(), "every configured host, with or without telemetry");
+    assert!(all.values().all(|v| v.get("cleanup_in_progress").is_some()));
+    assert_eq!(body["generated_at"], "2026-12-13T00:00:00Z");
+}

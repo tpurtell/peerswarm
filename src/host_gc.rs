@@ -2595,48 +2595,55 @@ pub fn reconcile(ws: &Workspace, conn: &Connection) -> usize {
 /// The most one host's `host_cleanup` entry may take, in bytes of JSON.
 pub const HOST_SECTION_MAX: usize = 320;
 
+/// One host's cleanup state, uncapped: what `host_cleanup` holds for it before its byte cap. An
+/// unreadable in-use source (`map` is `Err`) makes the host in use, never free.
+fn cleanup_entry(ws: &Workspace, conn: &Connection, h: &str, map: &std::result::Result<InUseMap, String>) -> Value {
+    let hk = host_kinds(ws, h);
+    let u = match map {
+        Ok(m) => use_of(m, h),
+        Err(_) => HostUse { in_use: true, reason: Some("in_use_unknown".into()), holder: None, group: None },
+    };
+    let mut v = json!({ "supported": true, "scopes": hk.scopes(), "state": "idle", "in_use": u.in_use });
+    if u.in_use {
+        v["in_use_reason"] = json!(u.reason);
+        v["in_use_holder"] = json!(u.holder.as_deref().map(|x| cut(x, 80)));
+    }
+    if let Some(stores) = hk.kinds.iter().find(|k| k["key"] == "build_caches").and_then(|k| k["stores"].as_array()) {
+        v["stores"] = Value::Array(stores.iter().take(8).cloned().collect());
+    }
+    let run = match newest_run(ws, conn, h) {
+        Ok(r) => r,
+        Err(_) => {
+            // Its records cannot be read: shown in use, so nothing is offered there.
+            v["in_use"] = true.into();
+            v["in_use_reason"] = "state_unknown".into();
+            None
+        }
+    };
+    if let Some(run) = run {
+        let vw = view(ws, &run, h);
+        if vw.state == "unknown" && vw.blocking {
+            // Whether its last cleanup still runs is not known: in use, so nothing is offered there.
+            v["in_use"] = true.into();
+            v["in_use_reason"] = "state_unknown".into();
+        } else if vw.active() {
+            v["state"] = if vw.state == "running" { "running" } else { "queued" }.into();
+            v["running_scopes"] = json!(vw.scopes);
+            v["job_id"] = json!(vw.job_id);
+            v["started_at"] = json!(vw.started_at.clone().or_else(|| run.meta.as_ref().map(|m| m.created_at.clone())));
+            v["older_than_hours"] = json!(vw.older_than_hours);
+            v["batch_id"] = json!(vw.batch_id);
+        }
+    }
+    v
+}
+
 /// `host_cleanup`: one key per configured host, with or without telemetry (RFC 3.1). An unreadable
 /// in-use source makes every host in use, never free.
 pub fn snapshot_section(ws: &Workspace, conn: &Connection, map: std::result::Result<InUseMap, String>) -> Value {
     let mut out = serde_json::Map::new();
     for h in fleet_hosts(ws) {
-        let hk = host_kinds(ws, &h);
-        let u = match &map {
-            Ok(m) => use_of(m, &h),
-            Err(_) => HostUse { in_use: true, reason: Some("in_use_unknown".into()), holder: None, group: None },
-        };
-        let mut v = json!({ "supported": true, "scopes": hk.scopes(), "state": "idle", "in_use": u.in_use });
-        if u.in_use {
-            v["in_use_reason"] = json!(u.reason);
-            v["in_use_holder"] = json!(u.holder.as_deref().map(|x| cut(x, 80)));
-        }
-        if let Some(stores) = hk.kinds.iter().find(|k| k["key"] == "build_caches").and_then(|k| k["stores"].as_array()) {
-            v["stores"] = Value::Array(stores.iter().take(8).cloned().collect());
-        }
-        let run = match newest_run(ws, conn, &h) {
-            Ok(r) => r,
-            Err(_) => {
-                // Its records cannot be read: shown in use, so nothing is offered there.
-                v["in_use"] = true.into();
-                v["in_use_reason"] = "state_unknown".into();
-                None
-            }
-        };
-        if let Some(run) = run {
-            let vw = view(ws, &run, &h);
-            if vw.state == "unknown" && vw.blocking {
-                // Whether its last cleanup still runs is not known: in use, so nothing is offered there.
-                v["in_use"] = true.into();
-                v["in_use_reason"] = "state_unknown".into();
-            } else if vw.active() {
-                v["state"] = if vw.state == "running" { "running" } else { "queued" }.into();
-                v["running_scopes"] = json!(vw.scopes);
-                v["job_id"] = json!(vw.job_id);
-                v["started_at"] = json!(vw.started_at.clone().or_else(|| run.meta.as_ref().map(|m| m.created_at.clone())));
-                v["older_than_hours"] = json!(vw.older_than_hours);
-                v["batch_id"] = json!(vw.batch_id);
-            }
-        }
+        let mut v = cleanup_entry(ws, conn, &h, &map);
         // At most HOST_SECTION_MAX bytes a host, by bytes: the store names go first, then the
         // holder's words are cut by bytes, then the holder and the started time go.
         let size = |v: &Value| serde_json::to_vec(v).map_or(usize::MAX, |b| b.len());
@@ -2665,6 +2672,52 @@ pub fn snapshot_section(ws: &Workspace, conn: &Connection, map: std::result::Res
         out.insert(h, v);
     }
     Value::Object(out)
+}
+
+/// One host's cleanup state for `GET /api/hosts` and the host detail replies: the uncapped
+/// `host_cleanup` entry plus `cleanup_in_progress` (`true` while a cleanup of the host is queued or
+/// running, `null` when that is not known because its records cannot be read, else `false`) and
+/// `age_s` (seconds since that cleanup started, only while one is in progress). `in_use` with
+/// `in_use_reason` and `in_use_holder` says why Clean up all hosts with `skip_busy` would skip it.
+pub fn cleanup_status(ws: &Workspace, conn: &Connection, host: &str, map: &std::result::Result<InUseMap, String>) -> Value {
+    let mut v = cleanup_entry(ws, conn, host, map);
+    let in_progress = matches!(v["state"].as_str(), Some("running" | "queued"));
+    v["cleanup_in_progress"] = if in_progress {
+        true.into()
+    } else if v["in_use_reason"] == "state_unknown" {
+        Value::Null
+    } else {
+        false.into()
+    };
+    v["age_s"] = if in_progress { json!(v["started_at"].as_str().and_then(secs_since).map(|s| s.max(0))) } else { Value::Null };
+    v
+}
+
+/// `cleanup_status` for every configured host, keyed by host, from one read of the in-use source.
+pub fn cleanup_statuses(ws: &Workspace, conn: &Connection) -> serde_json::Map<String, Value> {
+    let map = live_in_use(ws, &[]).map_err(|e| format!("{e:#}"));
+    fleet_hosts(ws).into_iter().map(|h| {
+        let v = cleanup_status(ws, conn, &h, &map);
+        (h, v)
+    }).collect()
+}
+
+/// The `GET /api/hosts` body: the telemetry entries, each configured host's with its `cleanup`
+/// (`cleanup_status`), and `host_cleanup` for every configured host.
+pub fn hosts_api_body<T: Serialize>(ws: &Workspace, conn: &Connection, telemetry: Vec<T>, generated_at: String) -> Value {
+    let cleanup = cleanup_statuses(ws, conn);
+    let hosts: Vec<Value> = telemetry
+        .iter()
+        .map(|t| {
+            let mut v = serde_json::to_value(t).unwrap_or(Value::Null);
+            let name = v["host"].as_str().and_then(|h| resolve_host(ws, h));
+            if let Some(c) = name.and_then(|h| cleanup.get(&h)) {
+                v["cleanup"] = c.clone();
+            }
+            v
+        })
+        .collect();
+    json!({ "hosts": hosts, "host_cleanup": cleanup, "generated_at": generated_at })
 }
 
 // ---------- remote storage (`peerswarm disk --scan-out FILE --host <h>`) ----------

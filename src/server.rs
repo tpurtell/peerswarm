@@ -1734,8 +1734,9 @@ pub(crate) fn handle_connection(
 
     if path == "/api/hosts" {
         // #676: the snapshot's `host_telemetry`, each host with `telemetry_status` and `telemetry_cadence`, and (#677) the
-        // probed hosts with `host_health_status` and `host_health`.
-        let body = serde_json::json!({ "hosts": crate::telemetry_cadence::host_telemetry(&ws, &conn), "generated_at": now_iso() });
+        // probed hosts with `host_health_status` and `host_health`. #585: each configured host's cleanup state, as
+        // `cleanup` on its telemetry entry and in `host_cleanup` for every configured host (with or without telemetry).
+        let body = crate::host_gc::hosts_api_body(&ws, &conn, crate::telemetry_cadence::host_telemetry(&ws, &conn), now_iso());
         return write_response_with_opt_cookie(&mut stream, 200, "OK", "application/json", body.to_string().as_bytes(), accept_gzip, renew_cookie.as_deref());
     }
 
@@ -3471,6 +3472,7 @@ fn build_snapshot_variant(ws: &Workspace, variant: snapshot_hub::Variant) -> Res
         "host.cleanup.remote",
         "host.cleanup.fleet",
         "host.cleanup.allow_busy",
+        "host.cleanup.status",
         "chat.attachments",
         "chat.context",
         "chat.context.pr",

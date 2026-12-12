@@ -109,12 +109,25 @@ fn job_state(job: Option<&Job>, file: Option<&Value>, written_at: &str) -> &'sta
     }
 }
 
-/// `GET /api/host/<host>/<what>`: storage | gc/plan | gc/apply | gc/audit.
+/// `GET /api/host/<host>/<what>`: storage | gc/plan | gc/apply | gc/audit. Every 200 reply also
+/// carries the host's `cleanup` state (`host_gc::cleanup_status`, #585).
 pub fn get(ws: &Workspace, conn: &Connection, host: &str, what: &str, limit: Option<i64>) -> Reply {
     let (host, local) = match known_host(ws, host) {
         Ok(x) => x,
         Err(reply) => return reply,
     };
+    let (status, mut v) = get_page(ws, conn, &host, local, what, limit);
+    if status == 200 {
+        if let Some(o) = v.as_object_mut() {
+            let map = host_gc::live_in_use(ws, &[]).map_err(|e| format!("{e:#}"));
+            o.insert("cleanup".into(), host_gc::cleanup_status(ws, conn, &host, &map));
+        }
+    }
+    (status, v)
+}
+
+fn get_page(ws: &Workspace, conn: &Connection, host: &str, local: bool, what: &str, limit: Option<i64>) -> Reply {
+    let host = host.to_string();
     let h = slug(&host);
     match what {
         "storage" => {
