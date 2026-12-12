@@ -185,7 +185,6 @@ pub fn select_duty_steward(
     let official_master = ws.config.project.master.clone();
     let budget = usage::compute_budget_report(ws, conn)?;
     let max_wip = ws.config.budget.max_concurrent_wip_per_peer.max(1);
-    let min_surplus = ws.config.budget.pacing_poke_min_surplus_pct.max(1.0);
     let conserve_below = ws.config.budget.conserve_below_pct;
 
     struct StewardCandidate {
@@ -229,8 +228,7 @@ pub fn select_duty_steward(
             && standby_ready == 0;
         let is_donor = !throttle_override
             && (matches!(routing_status.as_str(), "MODERATE" | "CONSERVE" | "EXHAUSTED")
-                || at_hard_floor
-                || (standby_ready == 0 && projected_leftover.is_some_and(|l| l <= -min_surplus)));
+                || at_hard_floor);
 
         if peer_id == &official_master {
             master_routing_status = routing_status.clone();
@@ -1682,6 +1680,10 @@ fn pacing_poke_last_sent_key(peer_id: &str) -> String {
     format!("schedule.pacing_poke_last_sent_at.{peer_id}")
 }
 
+fn pacing_surplus_since_key(peer_id: &str) -> String {
+    format!("schedule.pacing_surplus_since.{peer_id}")
+}
+
 fn last_pacing_poke_for_peer(conn: &Connection, peer_id: &str) -> Option<DateTime<Utc>> {
     get_meta(conn, &pacing_poke_last_sent_key(peer_id))
         .and_then(|s| DateTime::parse_from_rfc3339(&s).ok())
@@ -1865,17 +1867,18 @@ pub fn build_scheduling_poke_plan_at(
             None
         };
 
-        // Strictly aligned with budget throttling: any throttled/exhausted/hard-floor peer
-        // (MODERATE/CONSERVE/EXHAUSTED) is a DONOR (non-pinned open items reclaimable by SURPLUS
-        // peers), never a SURPLUS or selector target — unless the operator enabled throttle override.
+        // Strictly aligned with budget throttling (`usage.rs` confidence-weighted `routing_status`):
+        // only throttled/exhausted/hard-floor peers (MODERATE/CONSERVE/EXHAUSTED or `<= conserve_below`)
+        // are DONORs. Do NOT override a `FULL` peer to `donor` on raw `projected_leftover <= -min_surplus`,
+        // because early-cycle low-confidence bursts (e.g. Day 1 at 97% with conf=8%) extrapolate noisy 1h
+        // rates across ~165h while `usage.rs` explicitly keeps the peer `FULL`.
         let throttle_override = peer_budget.map(|b| b.throttle_override).unwrap_or(false);
         let at_hard_floor =
             !throttle_override && weekly_rem.is_some_and(|w| w <= conserve_below) && standby_ready == 0;
         let is_donor = ineligible_reason.is_none()
             && !throttle_override
             && (matches!(routing_status.as_str(), "MODERATE" | "CONSERVE" | "EXHAUSTED")
-                || at_hard_floor
-                || (standby_ready == 0 && projected_leftover.is_some_and(|l| l <= -min_surplus)));
+                || at_hard_floor);
 
         let under_target_rate = match (actual_pct_per_hr, target_pct_per_hr) {
             (Some(act), Some(tgt)) if tgt > 0.0 => act < tgt * 0.85,
@@ -1898,14 +1901,13 @@ pub fn build_scheduling_poke_plan_at(
         // ticket-board `active_wip` (`in_progress + review`) or detached shell jobs: parked
         // `in_progress` tickets and unattended builds/quants consume 0 LLM tokens and must
         // NEVER strip an under-burning peer of SURPLUS status!
-        // Also wake any completely asleep (`subs=0, jobs=0, idle`) peer that is `FULL` with
-        // non-negative reserve headroom (or explicit `[THROTTLE OVERRIDE]`), instead of leaving
-        // it idle for an hour waiting for rolling burn to decay below 85% / +5% excess.
+        // Also wake any completely asleep (`subs=0, jobs=0, idle`) peer that `usage.rs` keeps
+        // in `FULL` (confidence-gated; genuine over-burn already transitions `FULL -> MODERATE`),
+        // instead of leaving it idle for 30+ minutes waiting for rolling 1h burn to decay.
         let empty_idle_full = rec.status == "idle"
             && running_subagents == 0
             && running_jobs == 0
-            && routing_status == "FULL"
-            && (throttle_override || projected_leftover.is_none_or(|l| l >= 0.0));
+            && routing_status == "FULL";
 
         let is_surplus = ineligible_reason.is_none()
             && !is_donor
@@ -3352,7 +3354,14 @@ fn build_soft_pacing_hint_inner(
     let Some(peer_snap) = plan.peers.iter().find(|p| p.peer_id == peer_id) else {
         return Ok(None);
     };
+    let empty_full = peer_snap.role != "donor"
+        && peer_snap.role != "ineligible"
+        && peer_snap.routing_status == "FULL"
+        && peer_snap.schedule_state == "active"
+        && peer_snap.running_subagents == 0
+        && peer_snap.running_jobs == 0;
     let eligible = peer_snap.role == "surplus"
+        || empty_full
         || (allow_full_with_free_slots
             && peer_snap.routing_status == "FULL"
             && peer_snap.schedule_state == "active"
@@ -3469,7 +3478,7 @@ fn build_soft_pacing_hint_inner(
         })
         .collect();
 
-    let cpu_prep: Vec<SoftPacingItem> = if peer_snap.role == "surplus"
+    let cpu_prep: Vec<SoftPacingItem> = if (peer_snap.role == "surplus" || empty_full)
         && stalled.is_empty()
         && candidates.len() <= 1
     {
@@ -3979,6 +3988,7 @@ pub fn dispatch_scheduling_poke(
         }
         SchedulingPokeKind::PacingSurplus => {
             set_meta(conn, &pacing_poke_last_sent_key(target), &now_s)?;
+            let _ = delete_meta(conn, &pacing_surplus_since_key(target));
             let _ = delete_meta(conn, "pacing_surplus_since");
             let _ = log_event(
                 conn,
@@ -4380,19 +4390,21 @@ pub fn evaluate_pacing_poke_at(
     }
 
     let mut plan = build_scheduling_poke_plan_at(ws, conn, SchedulingPokeKind::PacingSurplus, now, None)?;
-    // Reset consecutive empty-idle no-op counters for any peer that currently has running subagents.
+    let has_work = !plan.candidates.is_empty()
+        || !plan.blocked_items.is_empty()
+        || !plan.stalled_in_progress.is_empty()
+        || plan.pending_merges > 0;
+    // Reset consecutive empty-idle no-op counters for any peer with running subagents,
+    // and clear per-peer surplus sustain timers for any peer no longer in SURPLUS (or empty backlog).
     for p in &plan.peers {
         if p.running_subagents > 0 {
             let _ = delete_meta(conn, &noop_surplus_pokes_key(&p.peer_id));
         }
+        if !has_work || p.role != "surplus" {
+            let _ = delete_meta(conn, &pacing_surplus_since_key(&p.peer_id));
+        }
     }
-    if plan.surplus_peers.is_empty()
-        || plan.selector_peer.is_none()
-        || (plan.candidates.is_empty()
-            && plan.blocked_items.is_empty()
-            && plan.stalled_in_progress.is_empty()
-            && plan.pending_merges == 0)
-    {
+    if plan.surplus_peers.is_empty() || plan.selector_peer.is_none() || !has_work {
         let _ = delete_meta(conn, "pacing_surplus_since");
         return Ok(None);
     }
@@ -4403,7 +4415,7 @@ pub fn evaluate_pacing_poke_at(
     // - prefer idle/waiting peers with the fewest running subagents, then least-recently-poked
     //   so multiple SURPLUS peers rotate cleanly instead of starving low-concurrency peers.
     let has_per_peer_history = any_per_peer_pacing_poke_recorded(ws, conn);
-    let mut eligible_surplus: Vec<(&PeerPacingSnapshot, Option<DateTime<Utc>>)> = plan
+    let eligible_surplus: Vec<(&PeerPacingSnapshot, Option<DateTime<Utc>>)> = plan
         .peers
         .iter()
         .filter(|p| p.role == "surplus")
@@ -4438,7 +4450,53 @@ pub fn evaluate_pacing_poke_at(
         return Ok(None);
     }
 
-    eligible_surplus.sort_by(|(a, a_last), (b, b_last)| {
+    let now_s = now.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let legacy_since_dt = get_meta(conn, "pacing_surplus_since")
+        .and_then(|s| DateTime::parse_from_rfc3339(&s).ok())
+        .map(|dt| dt.with_timezone(&Utc));
+    let empty_idle_grace_mins = (cfg.pacing_poke_idle_mins / 2)
+        .max(5)
+        .min(cfg.pacing_poke_idle_mins);
+
+    // Track sustain timers independently per peer so poking one peer (e.g. claude) does NOT
+    // reset another surplus peer's timer (e.g. codex), and use a shorter 5m grace when a peer
+    // is completely asleep (`subs=0, jobs=0, idle`).
+    let mut matured_surplus: Vec<(&PeerPacingSnapshot, Option<DateTime<Utc>>)> = Vec::new();
+    for (p, peer_last) in eligible_surplus {
+        let since_key = pacing_surplus_since_key(&p.peer_id);
+        let since_dt = match get_meta(conn, &since_key)
+            .and_then(|s| DateTime::parse_from_rfc3339(&s).ok())
+            .map(|dt| dt.with_timezone(&Utc))
+        {
+            Some(dt) => dt,
+            None => {
+                if let Some(legacy_dt) = legacy_since_dt {
+                    let legacy_s = legacy_dt.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+                    set_meta(conn, &since_key, &legacy_s)?;
+                    legacy_dt
+                } else {
+                    set_meta(conn, &since_key, &now_s)?;
+                    now
+                }
+            }
+        };
+        let is_empty_idle =
+            p.running_subagents == 0 && p.running_jobs == 0 && p.status == "idle";
+        let required_idle_mins = if is_empty_idle {
+            empty_idle_grace_mins
+        } else {
+            cfg.pacing_poke_idle_mins
+        };
+        if (now - since_dt).num_minutes() >= required_idle_mins as i64 {
+            matured_surplus.push((p, peer_last));
+        }
+    }
+
+    if matured_surplus.is_empty() {
+        return Ok(None);
+    }
+
+    matured_surplus.sort_by(|(a, a_last), (b, b_last)| {
         let a_busy = !matches!(a.status.as_str(), "idle" | "waiting");
         let b_busy = !matches!(b.status.as_str(), "idle" | "waiting");
         a_busy
@@ -4453,29 +4511,12 @@ pub fn evaluate_pacing_poke_at(
             .then_with(|| a.peer_id.cmp(&b.peer_id))
     });
 
-    let chosen_peer = eligible_surplus[0].0.peer_id.clone();
-    let selector_empty_idle = eligible_surplus[0].0.running_subagents == 0
-        && eligible_surplus[0].0.status == "idle";
+    let chosen_peer = matured_surplus[0].0.peer_id.clone();
+    let selector_empty_idle = matured_surplus[0].0.running_subagents == 0
+        && matured_surplus[0].0.status == "idle";
     if plan.selector_peer.as_deref() != Some(chosen_peer.as_str()) {
         plan.selector_peer = Some(chosen_peer);
         render_scheduling_poke_text(ws, conn, &mut plan, None);
-    }
-
-    let now_s = now.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
-    let since_dt = match get_meta(conn, "pacing_surplus_since")
-        .and_then(|s| DateTime::parse_from_rfc3339(&s).ok())
-        .map(|dt| dt.with_timezone(&Utc))
-    {
-        Some(dt) => dt,
-        None => {
-            set_meta(conn, "pacing_surplus_since", &now_s)?;
-            return Ok(None);
-        }
-    };
-
-    let surplus_mins = (now - since_dt).num_minutes();
-    if surplus_mins < cfg.pacing_poke_idle_mins as i64 {
-        return Ok(None);
     }
 
     let mut noop_streak = 0u64;
@@ -7397,5 +7438,168 @@ plan_usd = 200
             "poke under high rebase_risk must steer toward merge draining / non-overlapping work:\n{}",
             poke.body
         );
+    }
+
+    #[test]
+    fn day1_low_confidence_burst_full_peer_not_donor_and_per_peer_5m_empty_idle_grace() {
+        let dir = tempfile::tempdir().unwrap();
+        let toml = r#"[project]
+name = "day1-burst-and-5m-grace"
+state_dir = "peerswarm.state"
+master = "agy"
+
+[budget]
+pacing_poke_cooldown_mins = 30
+pacing_poke_min_surplus_pct = 5.0
+pacing_poke_idle_mins = 10
+
+[peers.agy]
+cli = "agy"
+vendor = "google"
+model = "gemini-4-neon-xhigh"
+plan_usd = 200
+
+[peers.claude]
+cli = "claude"
+vendor = "anthropic"
+model = "opus"
+plan_usd = 200
+
+[peers.codex]
+cli = "codex"
+vendor = "openai"
+model = "gpt-6.3-astra"
+plan_usd = 500
+"#;
+        std::fs::write(dir.path().join("peerswarm.toml"), toml).unwrap();
+        let ws = Workspace::load_from_root(dir.path().to_path_buf()).unwrap();
+        std::fs::create_dir_all(&ws.work_dir).unwrap();
+        let conn = crate::db::open_workspace_db(&ws).unwrap();
+
+        let t0 = Utc::now();
+        let t0_s = t0.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let t_40m_ago = (t0 - chrono::Duration::minutes(40)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let t_20m_ago = (t0 - chrono::Duration::minutes(20)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let t_5m_ago = (t0 - chrono::Duration::minutes(5)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let reset_codex = (t0 + chrono::Duration::hours(164)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let reset_claude = (t0 + chrono::Duration::hours(120)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let reset_agy = (t0 + chrono::Duration::hours(80)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+
+        conn.execute(
+            "UPDATE peers SET desired_state = 'running', schedule_state = 'active', status = 'idle', breaker_state = 'closed'",
+            [],
+        )
+        .unwrap();
+        // Agy: 4% left -> CONSERVE/donor (must stay donor).
+        conn.execute(
+            "UPDATE accounts SET weekly_remaining_pct = 4.0, five_hour_remaining_pct = 90.0, weekly_resets_at = ?1, last_checked_at = ?2 WHERE peer_id = 'agy'",
+            params![reset_agy, t0_s],
+        )
+        .unwrap();
+        // Claude: 95% left with 120h left & 1 running subagent -> SURPLUS (busy idle grace = 10m).
+        conn.execute(
+            "UPDATE accounts SET weekly_remaining_pct = 95.0, five_hour_remaining_pct = 95.0, weekly_resets_at = ?1, last_checked_at = ?2 WHERE peer_id = 'claude'",
+            params![reset_claude, t0_s],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO subagents (id, peer_id, parent_session_id, name, role, model, brief, status, started_at, last_seen_at)
+             VALUES ('claude:w-1', 'claude', 'main', 'claude_worker', 'worker', 'opus', 'work', 'running', ?1, ?1)",
+            params![t_40m_ago],
+        )
+        .unwrap();
+        // Codex: fresh Day-1 reset (97% left, 164h to reset) right after a 35m xhigh burst (100% -> 97%):
+        // low confidence keeps usage.rs `routing_status == FULL`, even though raw 1h projection < -5%.
+        conn.execute(
+            "UPDATE accounts SET weekly_remaining_pct = 97.0, five_hour_remaining_pct = 88.0, weekly_resets_at = ?1, last_checked_at = ?2 WHERE peer_id = 'codex'",
+            params![reset_codex, t0_s],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO usage_snapshots (peer_id, account_id, weekly_remaining_pct, five_hour_remaining_pct, weekly_resets_at, source, created_at)
+             VALUES ('codex', 'default', 100.0, 100.0, ?1, 'usage_cmd', ?2),
+                    ('codex', 'default', 97.0, 88.0, ?1, 'usage_cmd', ?3)",
+            params![reset_codex, t_40m_ago, t_5m_ago],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO token_deltas (peer_id, account_id, model, session_id, is_subagent, input_tokens, cache_read_tokens, cache_write_tokens, output_tokens, thinking_tokens, created_at)
+             VALUES ('codex', 'default', 'gpt-6.3-astra', 's1', 1, 2000000, 45000000, 0, 500000, 0, ?1),
+                    ('codex', 'default', 'gpt-6.3-astra', 's2', 1, 2000000, 40000000, 0, 500000, 0, ?2)",
+            params![t_20m_ago, t_5m_ago],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO items (id, title, kind, status, priority, tier, labels, created_at, updated_at)
+             VALUES (701, 'Ready engineering task', 'feature', 'open', 'p1', 'standard', 'cpu-only', ?1, ?1)",
+            params![t_40m_ago],
+        )
+        .unwrap();
+
+        // Confirm fixture reproduces exact Day-1 state: FULL routing_status AND raw projected excess <= -5%.
+        let rep = usage::compute_budget_report(&ws, &conn).unwrap();
+        let codex_b = rep.peers.iter().find(|p| p.peer_id == "codex").unwrap();
+        assert_eq!(codex_b.routing_status, "FULL", "Day-1 low-confidence burst must remain FULL: {:?}", codex_b.routing_reason);
+        let codex_excess = codex_b
+            .pacing
+            .as_ref()
+            .and_then(|p| p.projected_excess_above_reserve_pct)
+            .expect("codex pacing projection");
+        assert!(
+            codex_excess <= -5.0,
+            "fixture must produce noisy negative raw projection <= -5%, got {codex_excess}"
+        );
+
+        // 1. Codex must NOT be misclassified as DONOR, and at subs=0/jobs=0/idle qualifies as SURPLUS!
+        let plan = build_scheduling_poke_plan_at(&ws, &conn, SchedulingPokeKind::PacingSurplus, t0, None).unwrap();
+        let codex_p = plan.peers.iter().find(|p| p.peer_id == "codex").unwrap();
+        let agy_p = plan.peers.iter().find(|p| p.peer_id == "agy").unwrap();
+        assert_eq!(codex_p.role, "surplus", "Day-1 FULL empty-idle codex must be surplus, not donor: {}", codex_p.note);
+        assert!(!plan.donor_peers.contains(&"codex".to_string()));
+        assert_eq!(agy_p.role, "donor", "hard-floor agy must stay donor: {}", agy_p.note);
+
+        // Duty steward must also trust FULL routing_status (codex is NOT a donor).
+        let steward = select_duty_steward(&ws, &conn, &["claude"]).unwrap();
+        assert_eq!(steward.peer_id, "codex");
+        assert!(!steward.steward_is_donor, "Day-1 FULL codex must not be marked donor steward: {steward:?}");
+
+        // 2. While Codex is awake (`status='busy'`) reading a review approval mail with subs=0 & jobs=0,
+        // `build_soft_pacing_hint_at` must STILL attach the [pacing] hint!
+        conn.execute("UPDATE peers SET status = 'busy' WHERE id = 'codex'", []).unwrap();
+        let hint_while_busy = build_soft_pacing_hint_at(&ws, &conn, "codex", t0)
+            .unwrap()
+            .expect("busy FULL peer with subs=0/jobs=0 must receive soft pacing hint on inbox read");
+        assert!(hint_while_busy.candidates.iter().any(|c| c.id == 701));
+        conn.execute("UPDATE peers SET status = 'idle' WHERE id = 'codex'", []).unwrap();
+
+        // 3. Per-peer sustain timers + 5m empty-idle grace (with NO global legacy `pacing_surplus_since`):
+        // t0: starts independent timers for codex and claude, neither fires yet.
+        assert!(evaluate_pacing_poke_at(&ws, &conn, t0).unwrap().is_none());
+        assert!(get_meta(&conn, &pacing_surplus_since_key("codex")).is_some());
+        assert!(get_meta(&conn, &pacing_surplus_since_key("claude")).is_some());
+
+        // t0 + 4m: still < 5m empty-idle grace -> neither fires.
+        assert!(evaluate_pacing_poke_at(&ws, &conn, t0 + chrono::Duration::minutes(4)).unwrap().is_none());
+
+        // t0 + 5m: empty-idle codex fires right at 5m! Claude's timer MUST remain untouched at t0.
+        let p_codex = evaluate_pacing_poke_at(&ws, &conn, t0 + chrono::Duration::minutes(5))
+            .unwrap()
+            .expect("empty-idle FULL codex must fire after 5m grace");
+        assert_eq!(p_codex.selector_peer.as_deref(), Some("codex"));
+        assert!(get_meta(&conn, &pacing_surplus_since_key("codex")).is_none());
+        assert_eq!(
+            get_meta(&conn, &pacing_surplus_since_key("claude")).as_deref(),
+            Some(t0_s.as_str()),
+            "poking codex must NOT reset claude's per-peer surplus timer"
+        );
+
+        // t0 + 9m: codex has unread poke, claude has 9m < 10m -> None.
+        assert!(evaluate_pacing_poke_at(&ws, &conn, t0 + chrono::Duration::minutes(9)).unwrap().is_none());
+
+        // t0 + 10m: claude (subs=1) matures at 10m and fires immediately without waiting an extra 5m!
+        let p_claude = evaluate_pacing_poke_at(&ws, &conn, t0 + chrono::Duration::minutes(10))
+            .unwrap()
+            .expect("claude's independent 10m timer must mature right at t0+10m");
+        assert_eq!(p_claude.selector_peer.as_deref(), Some("claude"));
     }
 }
