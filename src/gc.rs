@@ -683,7 +683,7 @@ impl PublicationRefs {
         }
         if !self.shas.is_empty() {
             match recorded_files(canon, &self.shas) {
-                Ok(hits) => hits.into_iter().for_each(|(file, by)| add(format!("holds {}, which placement-inputs publication {by} records by sha256", file.display()))),
+                Ok(hits) => hits.into_iter().for_each(|(file, by)| add(format!("holds {}, which placement publication or set {by} records by sha256", file.display()))),
                 Err(e) => add(format!("could not check it against the placement-inputs publications (fail closed): {e}")),
             }
         }
@@ -2586,9 +2586,22 @@ mod tests {
         assert!(load().unwrap().shas.is_empty());
         fs::write(&marker, "{").unwrap();
         assert!(load().unwrap().shas.is_empty());
+        fs::write(&marker, "{broken").unwrap();
+        assert!(load().unwrap().shas.is_empty());
+        for bad in [data.to_string().replace(r#""schema":1"#, r#""schema":2"#),
+                    data.to_string().replace("worker_union", "unknown"),
+                    data.to_string().replace(&digest, "abc"),
+                    data.to_string().replace(r#""schema":1"#, r#""schema":1,"schema":1"#)] {
+            fs::write(&marker, &bad).unwrap();
+            assert!(load().is_err(), "{bad}");
+        }
+        fs::remove_file(&marker).unwrap();
+        std::os::unix::fs::symlink(&manifest, &marker).unwrap();
+        assert!(load().is_err());
+        fs::remove_file(&marker).unwrap();
         fs::write(&marker, data.to_string()).unwrap();
         let refs = load().unwrap();
-        assert!(refs.reasons(&worker).iter().any(|r| r.contains(".pending-x") && r.contains("worker_union")));
+        assert!(refs.reasons(&worker).iter().any(|r| r.contains("placement publication or set placement-sets/sets/.pending-x") && r.contains("worker_union")));
         assert!(!refs.reasons(&fork).is_empty());
         fs::rename(&pending, sets.join(&key)).unwrap();
         let actor = Actor::new(&ws, "operator-ui", None).unwrap();

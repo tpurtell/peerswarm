@@ -61,7 +61,15 @@ pub(super) fn collect(builds: &Path, refs: &mut PublicationRefs) -> Result<()> {
                 path.display()
             );
             if let Err(err) = read_set(&path, name, pending, refs) {
-                if !pending {
+                // Only an absent or still-being-written marker is inconclusive.
+                // A parsed but unknown identity must keep all cache candidates.
+                let incomplete = err
+                    .downcast_ref::<std::io::Error>()
+                    .is_some_and(|e| e.kind() == ErrorKind::NotFound)
+                    || err
+                        .downcast_ref::<serde_json::Error>()
+                        .is_some_and(|e| e.is_eof() || e.is_syntax());
+                if !pending || !incomplete {
                     return Err(err).with_context(|| path.join("SET.json").display().to_string());
                 }
                 let age = meta
