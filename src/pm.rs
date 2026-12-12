@@ -1,4 +1,6 @@
+use crate::config::Workspace;
 use crate::db::log_event;
+use crate::mail::{self, SendMailInput};
 use crate::models::{now_iso, ItemComment, Milestone, WorkItem};
 use anyhow::{bail, Result};
 use rusqlite::{params, Connection, OptionalExtension};
@@ -547,4 +549,503 @@ fn validate_enum(field: &str, val: &str, allowed: &[&str]) -> Result<()> {
         );
     }
     Ok(())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ItemNotification {
+    pub peer_id: String,
+    pub mail_id: i64,
+    pub kind: String,
+    pub waking: bool,
+}
+
+fn clip_item_excerpt(body: &str, max_chars: usize) -> String {
+    let trimmed = body.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let mut chars = trimmed.chars();
+    let clipped: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{clipped}…")
+    } else {
+        clipped
+    }
+}
+
+/// Automatically notify the assigned peer when a new work item is created with `--owner <peer>`
+/// by another actor (`actor != owner`). Never sends self-mail or wakes on already-closed items.
+pub fn notify_item_created(
+    ws: &Workspace,
+    conn: &Connection,
+    item: &WorkItem,
+    actor: &str,
+) -> Vec<ItemNotification> {
+    let Some(owner) = item.owner_peer.as_deref() else {
+        return Vec::new();
+    };
+    if owner == actor
+        || !ws.config.peers.contains_key(owner)
+        || matches!(item.status.as_str(), "done" | "cancelled")
+    {
+        return Vec::new();
+    }
+    let priority = if matches!(item.priority.as_str(), "p0" | "p1") {
+        "high"
+    } else {
+        "normal"
+    };
+    let ms = item.milestone_title.as_deref().unwrap_or("-");
+    let subject = format!(
+        "Assigned item #{} [{}|{}|tier={}]: {}",
+        item.id, item.priority, item.kind, item.tier, item.title
+    );
+    let excerpt = clip_item_excerpt(&item.body, 400);
+    let mut body = format!(
+        "Item #{} was created and assigned to you by {}.\n\
+         Title: {}\n\
+         Status: {} | Priority: {} | Kind: {} | Tier: {} | Milestone: {}",
+        item.id, actor, item.title, item.status, item.priority, item.kind, item.tier, ms
+    );
+    if !excerpt.is_empty() {
+        body.push_str(&format!("\n\nDetails:\n{excerpt}"));
+    }
+    body.push_str(&format!("\n\nInspect with: `peerswarm item show {}`", item.id));
+
+    match mail::send_mail(
+        ws,
+        conn,
+        SendMailInput {
+            from_peer: actor,
+            to_target: owner,
+            kind: "assign",
+            priority,
+            subject: &subject,
+            body: &body,
+            item_id: Some(item.id),
+            tier_hint: Some(&item.tier),
+            thread_id: None,
+            artifact_path: None,
+            allow_nudge: true,
+        },
+    ) {
+        Ok(res) => res
+            .messages
+            .into_iter()
+            .map(|m| ItemNotification {
+                peer_id: m.to_peer,
+                mail_id: m.id,
+                kind: m.kind,
+                waking: true,
+            })
+            .collect(),
+        Err(_) => Vec::new(),
+    }
+}
+
+/// Automatically notify affected peers when another actor (`actor != owner`) reassigns an item
+/// or changes the status of an assigned item.
+/// - Reassignment to a new owner sends a waking `assign` mail (combining any simultaneous status
+///   change into that single mail) and notifies the displaced prior owner (waking if `in_progress`,
+///   otherwise quiet `status`).
+/// - Cross-actor status changes on an unchanged owner send a waking `request` mail when the item
+///   becomes `open`, when an `in_progress` item is moved to `blocked`/`cancelled`, or when updated
+///   by `operator`; otherwise a quiet `status` FYI mail.
+pub fn notify_item_updated(
+    ws: &Workspace,
+    conn: &Connection,
+    prev: &WorkItem,
+    updated: &WorkItem,
+    actor: &str,
+) -> Vec<ItemNotification> {
+    let owner_changed = prev.owner_peer != updated.owner_peer;
+    let status_changed = prev.status != updated.status;
+    if !owner_changed && !status_changed {
+        return Vec::new();
+    }
+
+    let mut out = Vec::new();
+    let ms = updated.milestone_title.as_deref().unwrap_or("-");
+
+    if owner_changed {
+        if let Some(new_owner) = updated.owner_peer.as_deref() {
+            if new_owner != actor
+                && ws.config.peers.contains_key(new_owner)
+                && !matches!(updated.status.as_str(), "done" | "cancelled")
+            {
+                let priority = if matches!(updated.priority.as_str(), "p0" | "p1") {
+                    "high"
+                } else {
+                    "normal"
+                };
+                let prev_owner_label = prev.owner_peer.as_deref().unwrap_or("unassigned");
+                let status_line = if status_changed {
+                    format!("{} -> {}", prev.status, updated.status)
+                } else {
+                    updated.status.clone()
+                };
+                let subject = format!(
+                    "Assigned item #{} [{}|{}|tier={}]: {}",
+                    updated.id, updated.priority, updated.status, updated.tier, updated.title
+                );
+                let excerpt = clip_item_excerpt(&updated.body, 400);
+                let mut body = format!(
+                    "Item #{} was assigned to you by {} (previous owner: {}).\n\
+                     Title: {}\n\
+                     Status: {} | Priority: {} | Kind: {} | Tier: {} | Milestone: {}",
+                    updated.id,
+                    actor,
+                    prev_owner_label,
+                    updated.title,
+                    status_line,
+                    updated.priority,
+                    updated.kind,
+                    updated.tier,
+                    ms
+                );
+                if !excerpt.is_empty() {
+                    body.push_str(&format!("\n\nDetails:\n{excerpt}"));
+                }
+                body.push_str(&format!(
+                    "\n\nInspect with: `peerswarm item show {}`",
+                    updated.id
+                ));
+                if let Ok(res) = mail::send_mail(
+                    ws,
+                    conn,
+                    SendMailInput {
+                        from_peer: actor,
+                        to_target: new_owner,
+                        kind: "assign",
+                        priority,
+                        subject: &subject,
+                        body: &body,
+                        item_id: Some(updated.id),
+                        tier_hint: Some(&updated.tier),
+                        thread_id: None,
+                        artifact_path: None,
+                        allow_nudge: true,
+                    },
+                ) {
+                    for m in res.messages {
+                        out.push(ItemNotification {
+                            peer_id: m.to_peer,
+                            mail_id: m.id,
+                            kind: m.kind,
+                            waking: true,
+                        });
+                    }
+                }
+            }
+        }
+
+        if let Some(old_owner) = prev.owner_peer.as_deref() {
+            if old_owner != actor
+                && ws.config.peers.contains_key(old_owner)
+                && !matches!(prev.status.as_str(), "done" | "cancelled")
+            {
+                let new_owner_label = updated.owner_peer.as_deref().unwrap_or("unassigned");
+                let was_active = prev.status == "in_progress";
+                let (kind, priority, allow_nudge) = if was_active {
+                    ("request", "high", true)
+                } else {
+                    ("status", "low", false)
+                };
+                let waking = mail::mail_is_waking(actor, kind, priority);
+                let subject = format!(
+                    "Item #{} reassigned: {} -> {} ({})",
+                    updated.id, old_owner, new_owner_label, updated.title
+                );
+                let mut body = format!(
+                    "Item #{} ('{}') was reassigned from {} to {} by {} (status: {}).",
+                    updated.id, updated.title, old_owner, new_owner_label, actor, updated.status
+                );
+                if was_active {
+                    body.push_str(
+                        "\nThis item was previously in_progress under you — stop active work on it unless coordinated.",
+                    );
+                }
+                if let Ok(res) = mail::send_mail(
+                    ws,
+                    conn,
+                    SendMailInput {
+                        from_peer: actor,
+                        to_target: old_owner,
+                        kind,
+                        priority,
+                        subject: &subject,
+                        body: &body,
+                        item_id: Some(updated.id),
+                        tier_hint: None,
+                        thread_id: None,
+                        artifact_path: None,
+                        allow_nudge,
+                    },
+                ) {
+                    for m in res.messages {
+                        out.push(ItemNotification {
+                            peer_id: m.to_peer,
+                            mail_id: m.id,
+                            kind: m.kind,
+                            waking,
+                        });
+                    }
+                }
+            }
+        }
+    } else if status_changed {
+        if let Some(owner) = updated.owner_peer.as_deref() {
+            if owner != actor && ws.config.peers.contains_key(owner) {
+                let became_open = updated.status == "open";
+                let halted_active = prev.status == "in_progress"
+                    && matches!(updated.status.as_str(), "blocked" | "cancelled");
+                let waking_change = became_open || halted_active || actor == "operator";
+                let (kind, priority, allow_nudge) = if waking_change {
+                    let prio = if halted_active || matches!(updated.priority.as_str(), "p0" | "p1")
+                    {
+                        "high"
+                    } else {
+                        "normal"
+                    };
+                    ("request", prio, true)
+                } else {
+                    ("status", "normal", false)
+                };
+                let waking = mail::mail_is_waking(actor, kind, priority);
+                let subject = format!(
+                    "Item #{} status: {} -> {} ({})",
+                    updated.id, prev.status, updated.status, updated.title
+                );
+                let mut body = format!(
+                    "Item #{} ('{}') status changed from `{}` to `{}` by {}.\n\
+                     Priority: {} | Kind: {} | Tier: {} | Milestone: {}",
+                    updated.id,
+                    updated.title,
+                    prev.status,
+                    updated.status,
+                    actor,
+                    updated.priority,
+                    updated.kind,
+                    updated.tier,
+                    ms
+                );
+                if halted_active {
+                    body.push_str(
+                        "\nThis item was previously `in_progress` — halt or pause active work on it.",
+                    );
+                } else if became_open {
+                    body.push_str("\nThis item is now `open` and ready for action.");
+                }
+                body.push_str(&format!(
+                    "\n\nInspect with: `peerswarm item show {}`",
+                    updated.id
+                ));
+                if let Ok(res) = mail::send_mail(
+                    ws,
+                    conn,
+                    SendMailInput {
+                        from_peer: actor,
+                        to_target: owner,
+                        kind,
+                        priority,
+                        subject: &subject,
+                        body: &body,
+                        item_id: Some(updated.id),
+                        tier_hint: Some(&updated.tier),
+                        thread_id: None,
+                        artifact_path: None,
+                        allow_nudge,
+                    },
+                ) {
+                    for m in res.messages {
+                        out.push(ItemNotification {
+                            peer_id: m.to_peer,
+                            mail_id: m.id,
+                            kind: m.kind,
+                            waking,
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::db;
+
+    fn test_ws() -> (tempfile::TempDir, Workspace, Connection) {
+        let dir = tempfile::tempdir().unwrap();
+        let toml = r#"[project]
+name = "pm-notify"
+state_dir = "peerswarm.state"
+master = "agy"
+
+[peers.agy]
+cli = "agy"
+vendor = "google"
+model = "gemini-4-neon-xhigh"
+
+[peers.claude]
+cli = "claude"
+vendor = "anthropic"
+model = "opus"
+
+[peers.codex]
+cli = "codex"
+vendor = "openai"
+model = "gpt-6.3-astra"
+"#;
+        std::fs::write(dir.path().join("peerswarm.toml"), toml).unwrap();
+        let ws = Workspace::load_from_root(dir.path().to_path_buf()).unwrap();
+        std::fs::create_dir_all(&ws.work_dir).unwrap();
+        let conn = db::open_workspace_db(&ws).unwrap();
+        (dir, ws, conn)
+    }
+
+    #[test]
+    fn item_assignment_and_status_change_notifications_route_cleanly_without_self_spam() {
+        let (_dir, ws, conn) = test_ws();
+
+        // 1. Self-assigned item creation must NOT notify self.
+        let self_item = create_item(
+            &conn,
+            CreateItemInput {
+                title: "Codex own task",
+                body: "internal",
+                kind: "task",
+                priority: "p1",
+                tier: "standard",
+                milestone: None,
+                parent_id: None,
+                owner_peer: Some("codex"),
+                created_by: "codex",
+                branch: None,
+                labels: "",
+                gh_issue_number: None,
+                gh_pr_number: None,
+            },
+        )
+        .unwrap();
+        assert!(notify_item_created(&ws, &conn, &self_item, "codex").is_empty());
+
+        // 2. Cross-actor item creation with --owner notifies the assignee with waking assign mail.
+        let it = create_item(
+            &conn,
+            CreateItemInput {
+                title: "Design placement redesign",
+                body: "Content-addressed shard split",
+                kind: "feature",
+                priority: "p1",
+                tier: "premium",
+                milestone: None,
+                parent_id: None,
+                owner_peer: Some("claude"),
+                created_by: "agy",
+                branch: None,
+                labels: "",
+                gh_issue_number: None,
+                gh_pr_number: None,
+            },
+        )
+        .unwrap();
+        let created_notifs = notify_item_created(&ws, &conn, &it, "agy");
+        assert_eq!(created_notifs.len(), 1);
+        assert_eq!(created_notifs[0].peer_id, "claude");
+        assert_eq!(created_notifs[0].kind, "assign");
+        assert!(created_notifs[0].waking);
+
+        // 3. Cross-actor status change `blocked -> open` sends waking `request` mail to owner.
+        let blocked = update_item(
+            &conn,
+            it.id,
+            UpdateItemInput {
+                status: Some("blocked"),
+                actor: "claude",
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(
+            notify_item_updated(&ws, &conn, &it, &blocked, "claude").is_empty(),
+            "self status change must not mail self"
+        );
+        let reopened = update_item(
+            &conn,
+            it.id,
+            UpdateItemInput {
+                status: Some("open"),
+                actor: "agy",
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let reopen_notifs = notify_item_updated(&ws, &conn, &blocked, &reopened, "agy");
+        assert_eq!(reopen_notifs.len(), 1);
+        assert_eq!(reopen_notifs[0].peer_id, "claude");
+        assert_eq!(reopen_notifs[0].kind, "request");
+        assert!(reopen_notifs[0].waking);
+
+        // 4. Reassigning an `in_progress` item notifies new owner (`assign`, waking) AND old owner (`request`, waking).
+        let active = update_item(
+            &conn,
+            it.id,
+            UpdateItemInput {
+                status: Some("in_progress"),
+                actor: "claude",
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let reassigned = update_item(
+            &conn,
+            it.id,
+            UpdateItemInput {
+                owner_peer: Some("codex"),
+                status: Some("open"),
+                actor: "agy",
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let reass_notifs = notify_item_updated(&ws, &conn, &active, &reassigned, "agy");
+        assert_eq!(reass_notifs.len(), 2);
+        let to_codex = reass_notifs.iter().find(|n| n.peer_id == "codex").unwrap();
+        let to_claude = reass_notifs.iter().find(|n| n.peer_id == "claude").unwrap();
+        assert_eq!(to_codex.kind, "assign");
+        assert!(to_codex.waking);
+        assert_eq!(to_claude.kind, "request");
+        assert!(to_claude.waking);
+
+        // 5. Cross-actor non-urgent completion (`review -> done`) sends quiet non-waking `status` mail.
+        let in_rev = update_item(
+            &conn,
+            it.id,
+            UpdateItemInput {
+                status: Some("review"),
+                actor: "codex",
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let done_it = update_item(
+            &conn,
+            it.id,
+            UpdateItemInput {
+                status: Some("done"),
+                actor: "agy",
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let done_notifs = notify_item_updated(&ws, &conn, &in_rev, &done_it, "agy");
+        assert_eq!(done_notifs.len(), 1);
+        assert_eq!(done_notifs[0].peer_id, "codex");
+        assert_eq!(done_notifs[0].kind, "status");
+        assert!(!done_notifs[0].waking);
+    }
 }

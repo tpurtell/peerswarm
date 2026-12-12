@@ -859,8 +859,8 @@ pub enum MergeCmd {
         /// Optional report/brief artifact path attached to the review request
         #[arg(long)]
         artifact: Option<String>,
-        /// Suppress automatic review notification mail when --reviewer is set
-        #[arg(long)]
+        /// Deprecated (ignored for peer-assigned reviews; reviewers are always notified)
+        #[arg(long, hide = true)]
         no_mail: bool,
         /// Mark the linked --item as done when this merge lands (default: false; leave item open for partial/multi-PR work)
         #[arg(long)]
@@ -946,8 +946,8 @@ pub enum ReviewCmd {
         /// Review engine: auto (prefer OpenCodeReview when enabled, fallback to peer), ocr (force OCR), or peer (normal coordinator review)
         #[arg(long, default_value = "auto")]
         engine: String,
-        /// Do not send automatic peer mail notification
-        #[arg(long)]
+        /// Deprecated (ignored for peer-assigned reviews; reviewers are always notified)
+        #[arg(long, hide = true)]
         no_mail: bool,
         /// Pick reviewer from cached DB state without live tmux probing
         #[arg(long)]

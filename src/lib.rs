@@ -1225,6 +1225,11 @@ pub fn run(cli: Cli) -> Result<i32> {
                                 );
                             }
                         }
+                        if let Ok(pending_revs) = review::list_pending_peer_reviews_for_reviewer(&conn, &p) {
+                            if let Some(footer) = review::format_pending_peer_reviews_footer(&p, &pending_revs, chrono::Utc::now()) {
+                                println!("\n{footer}");
+                            }
+                        }
                         if let Ok(Some(hint)) = schedule::build_soft_pacing_hint(&ws, &conn, &p) {
                             println!("\n{}", schedule::format_soft_pacing_hint(&hint));
                         }
@@ -1326,6 +1331,13 @@ pub fn run(cli: Cli) -> Result<i32> {
                     );
                     for m in &wake.unread_messages {
                         println!("  mail #{} [{}|{}] from={}: {}", m.id, m.priority, m.kind, m.from_peer, m.subject);
+                    }
+                    if wake.pending_reviews > 0 {
+                        if let Ok(pending_revs) = review::list_pending_peer_reviews_for_reviewer(&conn, &p) {
+                            if let Some(footer) = review::format_pending_peer_reviews_footer(&p, &pending_revs, chrono::Utc::now()) {
+                                println!("\n{footer}");
+                            }
+                        }
                     }
                 } else {
                     println!("Wait timed out for '{}' after {}s", wake.peer, timeout);
@@ -1461,6 +1473,7 @@ pub fn run(cli: Cli) -> Result<i32> {
                             gh_pr_number: None,
                         },
                     )?;
+                    let notifs = pm::notify_item_created(&ws, &conn, &it, &creator);
                     if json_mode {
                         println!("{}", serde_json::to_string_pretty(&it)?);
                     } else {
@@ -1473,6 +1486,9 @@ pub fn run(cli: Cli) -> Result<i32> {
                             it.milestone_title.as_deref().unwrap_or("-"),
                             it.title
                         );
+                        for n in &notifs {
+                            println!("  notified {} (mail #{}, kind={})", n.peer_id, n.mail_id, n.kind);
+                        }
                     }
                 }
                 ItemCmd::List {
@@ -1578,7 +1594,8 @@ pub fn run(cli: Cli) -> Result<i32> {
                     let actor_s = actor
                         .or_else(|| std::env::var("PEERSWARM_PEER").ok().filter(|s| !s.is_empty()))
                         .unwrap_or_else(|| "operator".to_string());
-                    let prev_status = pm::get_item(&conn, id).ok().map(|i| i.status);
+                    let prev_item = pm::get_item(&conn, id).ok();
+                    let prev_status = prev_item.as_ref().map(|i| i.status.clone());
                     let it = pm::update_item(
                         &conn,
                         id,
@@ -1598,6 +1615,10 @@ pub fn run(cli: Cli) -> Result<i32> {
                             actor: &actor_s,
                         },
                     )?;
+                    let notifs = prev_item
+                        .as_ref()
+                        .map(|prev| pm::notify_item_updated(&ws, &conn, prev, &it, &actor_s))
+                        .unwrap_or_default();
                     let followups = if matches!(it.status.as_str(), "done" | "cancelled")
                         && !matches!(prev_status.as_deref(), Some("done" | "cancelled"))
                     {
@@ -1609,6 +1630,9 @@ pub fn run(cli: Cli) -> Result<i32> {
                         println!("{}", serde_json::to_string_pretty(&it)?);
                     } else {
                         println!("Updated item #{} [{}|owner={}] {}", it.id, it.status, it.owner_peer.as_deref().unwrap_or("-"), it.title);
+                        for n in &notifs {
+                            println!("  notified {} (mail #{}, kind={})", n.peer_id, n.mail_id, n.kind);
+                        }
                         if let Some(ref fu) = followups {
                             for line in schedule::format_followup_cli_lines(fu) {
                                 println!("{line}");
@@ -1712,10 +1736,23 @@ pub fn run(cli: Cli) -> Result<i32> {
                                 artifact_path: artifact.as_deref(),
                                 summary: &summary,
                                 engine: "auto",
-                                send_mail: !no_mail,
+                                // Peer-assigned reviews always notify the reviewer so pending reviews
+                                // cannot silently ghost coordinators (OCR-routed reviews skip mail automatically).
+                                send_mail: true,
                                 no_probe: false,
                             },
                         )?;
+                        if no_mail
+                            && req
+                                .review
+                                .as_ref()
+                                .is_some_and(|rv| rv.review_engine != "ocr")
+                        {
+                            warnings.push(
+                                "--no-mail ignored for peer-assigned review so reviewer is notified."
+                                    .to_string(),
+                            );
+                        }
                         warnings.extend(req.warnings);
                         created_review = req.review;
                         reused_review = req.reused;
@@ -2050,10 +2087,19 @@ pub fn run(cli: Cli) -> Result<i32> {
                             artifact_path: artifact.as_deref(),
                             summary: &summary,
                             engine: &engine,
-                            send_mail: !no_mail,
+                            // Peer-assigned reviews always notify the reviewer so pending reviews
+                            // cannot silently ghost coordinators (OCR-routed reviews skip mail automatically).
+                            send_mail: true,
                             no_probe,
                         },
                     )?;
+                    let mut res = res;
+                    if no_mail && res.reviews.iter().any(|rv| rv.review_engine != "ocr") {
+                        res.warnings.push(
+                            "--no-mail ignored for peer-assigned review(s) so reviewers are always notified."
+                                .to_string(),
+                        );
+                    }
                     if json_mode {
                         println!("{}", serde_json::to_string_pretty(&res)?);
                     } else {

@@ -1,10 +1,11 @@
 use crate::config::Workspace;
-use crate::db::log_event;
+use crate::db::{append_swarm_log, get_meta, log_event, set_meta};
 use crate::mail::{self, SendMailInput};
 use crate::merge;
 use crate::models::{now_iso, ReviewRecord};
 use crate::schedule;
 use anyhow::{bail, Result};
+use chrono::{DateTime, Utc};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::Serialize;
 
@@ -1687,6 +1688,329 @@ fn sync_item_after_review_closed(
     );
 }
 
+fn format_review_age(created_at: &str, now: DateTime<Utc>) -> String {
+    let Ok(dt) = DateTime::parse_from_rfc3339(created_at) else {
+        return "-".to_string();
+    };
+    let mins = (now - dt.with_timezone(&Utc)).num_minutes().max(0);
+    if mins >= 120 {
+        format!("{}h", mins / 60)
+    } else {
+        format!("{mins}m")
+    }
+}
+
+fn clip_review_line(text: &str, max_chars: usize) -> String {
+    let one_line = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut chars = one_line.chars();
+    let clipped: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{clipped}…")
+    } else {
+        clipped
+    }
+}
+
+/// List all unclaimed (`status = 'pending'`) peer-assigned reviews for `reviewer_peer`
+/// (excluding OCR-engine reviews), ordered with `design` and `premium` first, then oldest first.
+pub fn list_pending_peer_reviews_for_reviewer(
+    conn: &Connection,
+    reviewer_peer: &str,
+) -> Result<Vec<ReviewRecord>> {
+    let mut stmt = conn.prepare(
+        "SELECT id, kind, merge_id, item_id, author_peer, reviewer_peer, requested_tier, actual_tier,
+                branch, head_sha, artifact_path, round, status, blockers_count, important_count, nits_count,
+                summary, report_path, waived_by, waive_reason,
+                review_engine, ocr_status, ocr_model, ocr_effort, ocr_error,
+                ocr_started_at, ocr_finished_at, ocr_tokens,
+                created_at, updated_at, base_sha
+         FROM reviews
+         WHERE reviewer_peer = ?1
+           AND status = 'pending'
+           AND review_engine != 'ocr'
+         ORDER BY
+           CASE WHEN kind = 'design' THEN 0 ELSE 1 END ASC,
+           CASE requested_tier WHEN 'premium' THEN 0 WHEN 'standard' THEN 1 ELSE 2 END ASC,
+           id ASC",
+    )?;
+    let mut out = Vec::new();
+    for r in stmt.query_map(params![reviewer_peer], map_review)? {
+        out.push(r?);
+    }
+    Ok(out)
+}
+
+/// Format a compact `[pending-reviews]` reminder block for `mail inbox` and `wait` output
+/// so coordinators immediately see unclaimed peer reviews even if a mail was missed or acked.
+pub fn format_pending_peer_reviews_footer(
+    peer_id: &str,
+    pending: &[ReviewRecord],
+    now: DateTime<Utc>,
+) -> Option<String> {
+    if pending.is_empty() {
+        return None;
+    }
+    let mut out = format!(
+        "[pending-reviews] {} assigned peer review(s) awaiting your action (`peerswarm review list --reviewer {} --open`):\n",
+        pending.len(),
+        peer_id
+    );
+    for rv in pending.iter().take(6) {
+        let item_tag = rv
+            .item_id
+            .map(|i| format!("|item=#{i}"))
+            .unwrap_or_default();
+        let merge_tag = rv
+            .merge_id
+            .map(|m| format!("|merge=#{m}"))
+            .unwrap_or_default();
+        let age = format_review_age(&rv.created_at, now);
+        let detail = if !rv.summary.trim().is_empty() {
+            clip_review_line(&rv.summary, 90)
+        } else if let Some(ref b) = rv.branch {
+            b.clone()
+        } else if let Some(ref a) = rv.artifact_path {
+            a.clone()
+        } else {
+            "(no summary)".to_string()
+        };
+        out.push_str(&format!(
+            "  #{} [{}|{}|R{}{}{}|age={}] from={}: {}\n",
+            rv.id, rv.kind, rv.requested_tier, rv.round, item_tag, merge_tag, age, rv.author_peer, detail
+        ));
+    }
+    if pending.len() > 6 {
+        out.push_str(&format!("  (+{} more)\n", pending.len() - 6));
+    }
+    out.push_str(&format!(
+        "  Claim & start with: `peerswarm review claim <id> --peer {}`",
+        peer_id
+    ));
+    Some(out)
+}
+
+fn text_mentions_id_token(text: &str, id: i64) -> bool {
+    let needle = format!("#{id}");
+    let bytes = text.as_bytes();
+    let mut start = 0usize;
+    while let Some(pos) = text[start..].find(&needle) {
+        let abs = start + pos;
+        let end = abs + needle.len();
+        let next_is_digit = bytes.get(end).is_some_and(|b| b.is_ascii_digit());
+        if !next_is_digit {
+            return true;
+        }
+        start = abs + 1;
+    }
+    false
+}
+
+fn pending_review_reminder_key(peer_id: &str) -> String {
+    format!("review.pending_reminder_last_sent.{peer_id}")
+}
+
+/// Periodic server-side safety net: send one consolidated waking reminder mail per reviewer
+/// when peer-assigned reviews sit unclaimed (`status = 'pending'`, `review_engine != 'ocr'`)
+/// past 10m (`design`/`premium`) or 20m (`standard`/`fast` code) with no unread waking mail
+/// already waiting in their inbox. Rate-limited to once per 45m per reviewer.
+pub fn evaluate_pending_review_reminders(
+    ws: &Workspace,
+    conn: &Connection,
+) -> Result<Vec<(String, i64, Vec<i64>)>> {
+    evaluate_pending_review_reminders_at(ws, conn, Utc::now())
+}
+
+pub fn evaluate_pending_review_reminders_at(
+    ws: &Workspace,
+    conn: &Connection,
+    now: DateTime<Utc>,
+) -> Result<Vec<(String, i64, Vec<i64>)>> {
+    const REMINDER_COOLDOWN_MINS: i64 = 45;
+    const DESIGN_OR_PREMIUM_STALE_MINS: i64 = 10;
+    const STANDARD_CODE_STALE_MINS: i64 = 20;
+
+    let mut sent = Vec::new();
+    let now_s = now.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+
+    for peer_id in ws.config.peers.keys() {
+        let peer_ok: bool = conn
+            .query_row(
+                "SELECT schedule_state = 'active'
+                    AND breaker_state != 'open'
+                    AND status NOT IN ('dead', 'quota_exhausted')
+                 FROM peers WHERE id = ?1",
+                params![peer_id],
+                |r| r.get::<_, i64>(0),
+            )
+            .unwrap_or(0)
+            != 0;
+        if !peer_ok {
+            continue;
+        }
+
+        let cd_key = pending_review_reminder_key(peer_id);
+        if let Some(last_dt) = get_meta(conn, &cd_key)
+            .and_then(|s| DateTime::parse_from_rfc3339(&s).ok())
+            .map(|dt| dt.with_timezone(&Utc))
+        {
+            if (now - last_dt).num_minutes() < REMINDER_COOLDOWN_MINS {
+                continue;
+            }
+        }
+
+        let pending = list_pending_peer_reviews_for_reviewer(conn, peer_id)?;
+        if pending.is_empty() {
+            continue;
+        }
+
+        // Load unread waking mails for this peer once so we never duplicate a review mail
+        // that is still sitting unread in their inbox (handled by serve's 15s catch-up nudge).
+        let unread_waking: Vec<(String, String)> = {
+            let mut stmt = conn.prepare(
+                "SELECT subject, body FROM messages
+                 WHERE to_peer = ?1
+                   AND read_at IS NULL
+                   AND acked_at IS NULL
+                   AND (from_peer = 'operator' OR kind != 'status' OR priority IN ('high', 'urgent'))",
+            )?;
+            let rows = stmt
+                .query_map(params![peer_id], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                })?
+                .filter_map(|r| r.ok())
+                .collect();
+            rows
+        };
+
+        let stale: Vec<ReviewRecord> = pending
+            .into_iter()
+            .filter(|rv| {
+                let Ok(created_dt) = DateTime::parse_from_rfc3339(&rv.created_at) else {
+                    return false;
+                };
+                let age_mins = (now - created_dt.with_timezone(&Utc)).num_minutes();
+                let threshold = if rv.kind == "design" || rv.requested_tier == "premium" {
+                    DESIGN_OR_PREMIUM_STALE_MINS
+                } else {
+                    STANDARD_CODE_STALE_MINS
+                };
+                if age_mins < threshold {
+                    return false;
+                }
+                let already_unread = unread_waking.iter().any(|(subj, body)| {
+                    text_mentions_id_token(subj, rv.id) || text_mentions_id_token(body, rv.id)
+                });
+                !already_unread
+            })
+            .collect();
+
+        if stale.is_empty() {
+            continue;
+        }
+
+        let ids: Vec<i64> = stale.iter().map(|r| r.id).collect();
+        let id_list = ids
+            .iter()
+            .map(|id| format!("#{id}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let subject = if stale.len() == 1 {
+            let rv = &stale[0];
+            format!(
+                "Reminder: pending {} review #{} ({}|R{}|age={}) awaiting your action",
+                rv.kind,
+                rv.id,
+                rv.requested_tier,
+                rv.round,
+                format_review_age(&rv.created_at, now)
+            )
+        } else {
+            format!(
+                "Reminder: {} pending peer reviews awaiting your action ({})",
+                stale.len(),
+                id_list
+            )
+        };
+
+        let mut body = format!(
+            "You have {} unclaimed peer review(s) still `pending` with no unread notification in your inbox.\n\
+             Prioritize assigned reviews ahead of new feature work:\n",
+            stale.len()
+        );
+        for rv in &stale {
+            let item_tag = rv
+                .item_id
+                .map(|i| format!(" item=#{i}"))
+                .unwrap_or_default();
+            let merge_tag = rv
+                .merge_id
+                .map(|m| format!(" merge=#{m}"))
+                .unwrap_or_default();
+            let age = format_review_age(&rv.created_at, now);
+            let target_info = rv
+                .artifact_path
+                .as_deref()
+                .map(|a| format!(" artifact={a}"))
+                .or_else(|| rv.branch.as_deref().map(|b| format!(" branch={b}")))
+                .unwrap_or_default();
+            let summary = clip_review_line(&rv.summary, 140);
+            body.push_str(&format!(
+                "- #{} [{}|{}|R{}|age={}] from={}{}{}{}",
+                rv.id, rv.kind, rv.requested_tier, rv.round, age, rv.author_peer, item_tag, merge_tag, target_info
+            ));
+            if !summary.is_empty() {
+                body.push_str(&format!(" — {summary}"));
+            }
+            body.push('\n');
+        }
+        body.push_str(&format!(
+            "\nInspect & claim: `peerswarm review show <id>` then `peerswarm review claim <id> --peer {}` (or `peerswarm review list --reviewer {} --open`).",
+            peer_id, peer_id
+        ));
+
+        let send_res = mail::send_mail(
+            ws,
+            conn,
+            SendMailInput {
+                from_peer: "operator",
+                to_target: peer_id,
+                kind: "review",
+                priority: "high",
+                subject: &subject,
+                body: &body,
+                item_id: stale.first().and_then(|r| r.item_id),
+                tier_hint: stale.first().map(|r| r.requested_tier.as_str()),
+                thread_id: None,
+                artifact_path: stale.first().and_then(|r| r.artifact_path.as_deref()),
+                allow_nudge: true,
+            },
+        )?;
+        if let Some(msg) = send_res.messages.first() {
+            set_meta(conn, &cd_key, &now_s)?;
+            let _ = log_event(
+                conn,
+                "review.pending_reminder",
+                "operator",
+                &format!("Reminded '{peer_id}' of {} stale pending peer review(s): {id_list}", stale.len()),
+                Some(&serde_json::json!({
+                    "reviewer": peer_id,
+                    "mail_id": msg.id,
+                    "review_ids": ids,
+                })),
+            );
+            append_swarm_log(
+                ws,
+                "INFO",
+                "review-reminder",
+                &format!("Sent mail #{} to '{}' for stale pending reviews {}", msg.id, peer_id, id_list),
+            );
+            sent.push((peer_id.clone(), msg.id, ids));
+        }
+    }
+
+    Ok(sent)
+}
+
 fn map_review(r: &rusqlite::Row<'_>) -> rusqlite::Result<ReviewRecord> {
     Ok(ReviewRecord {
         id: r.get(0)?,
@@ -2261,5 +2585,78 @@ model = "gpt-6.2-sol"
         .unwrap();
         assert!(!res3.reused);
         assert!(res3.review.is_some());
+    }
+
+    #[test]
+    fn pending_peer_review_footer_and_stale_reminder_watchdog_cover_missed_reviews() {
+        let (_tmp, ws, conn) = test_ws_and_db();
+        let now = Utc::now();
+        let t_30m_ago = (now - chrono::Duration::minutes(30))
+            .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let t_5m_ago = (now - chrono::Duration::minutes(5))
+            .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+
+        conn.execute(
+            "UPDATE peers SET desired_state = 'running', schedule_state = 'active', status = 'idle', breaker_state = 'closed'",
+            [],
+        )
+        .unwrap();
+
+        // 1. Stale unclaimed premium design review (#1) created 30m ago with NO mail (e.g. --no-mail).
+        conn.execute(
+            "INSERT INTO reviews (id, kind, item_id, author_peer, reviewer_peer, requested_tier, round, status, review_engine, summary, created_at, updated_at)
+             VALUES (101, 'design', NULL, 'codex', 'claude', 'premium', 1, 'pending', 'peer', 'RFC #670 placement redesign', ?1, ?1)",
+            params![t_30m_ago],
+        )
+        .unwrap();
+        // 2. Fresh standard code review (#102) created 5m ago -> not yet stale (<20m), still listed in footer!
+        conn.execute(
+            "INSERT INTO reviews (id, kind, item_id, author_peer, reviewer_peer, requested_tier, round, status, review_engine, summary, created_at, updated_at)
+             VALUES (102, 'code', NULL, 'codex', 'claude', 'standard', 1, 'pending', 'peer', 'Fresh standard diff', ?1, ?1)",
+            params![t_5m_ago],
+        )
+        .unwrap();
+        // 3. OCR-engine pending review (#103) -> must be excluded from both peer footer and reminders!
+        conn.execute(
+            "INSERT INTO reviews (id, kind, item_id, author_peer, reviewer_peer, requested_tier, round, status, review_engine, ocr_status, summary, created_at, updated_at)
+             VALUES (103, 'code', NULL, 'codex', 'claude', 'standard', 1, 'pending', 'ocr', 'queued', 'OCR review', ?1, ?1)",
+            params![t_30m_ago],
+        )
+        .unwrap();
+
+        let pending = list_pending_peer_reviews_for_reviewer(&conn, "claude").unwrap();
+        let ids: Vec<i64> = pending.iter().map(|r| r.id).collect();
+        assert_eq!(ids, vec![101, 102], "OCR review #103 must be excluded and design #101 ordered first");
+        let footer = format_pending_peer_reviews_footer("claude", &pending, now).unwrap();
+        assert!(footer.contains("#101 [design|premium|R1|age=30m]"), "{footer}");
+        assert!(footer.contains("#102 [code|standard|R1|age=5m]"), "{footer}");
+        assert!(!footer.contains("#103"), "{footer}");
+
+        // Stale reminder fires ONCE for #101 only (not fresh #102, not OCR #103).
+        let sent = evaluate_pending_review_reminders_at(&ws, &conn, now).unwrap();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].0, "claude");
+        assert_eq!(sent[0].2, vec![101]);
+
+        // Cooldown (45m) prevents immediate re-reminding.
+        assert!(
+            evaluate_pending_review_reminders_at(&ws, &conn, now + chrono::Duration::minutes(20))
+                .unwrap()
+                .is_empty()
+        );
+
+        // Keep test peer marked idle (isolated test tmux has no live pane, so send_mail's nudge check
+        // updates status='dead' after firing). Even after 50m, if reminder mail is STILL unread in
+        // Claude's inbox, #101 is NOT duplicated, while #102 (now 55m old with no unread mail) IS reminded!
+        conn.execute("UPDATE peers SET status = 'idle', breaker_state = 'closed' WHERE id = 'claude'", [])
+            .unwrap();
+        let sent2 = evaluate_pending_review_reminders_at(&ws, &conn, now + chrono::Duration::minutes(50)).unwrap();
+        assert_eq!(sent2.len(), 1);
+        assert_eq!(sent2[0].2, vec![102], "still-unread #101 must not duplicate; newly stale #102 must remind");
+
+        // Once Claude claims #101 and #102, pending list becomes empty.
+        claim_review(&conn, 101, "claude").unwrap();
+        claim_review(&conn, 102, "claude").unwrap();
+        assert!(list_pending_peer_reviews_for_reviewer(&conn, "claude").unwrap().is_empty());
     }
 }

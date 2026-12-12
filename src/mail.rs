@@ -837,7 +837,7 @@ pub fn wait_for_events(
                 |r| r.get(0),
             )?;
             let pending_reviews: i64 = conn.query_row(
-                "SELECT COUNT(*) FROM reviews WHERE reviewer_peer = ?1 AND status = 'pending'",
+                "SELECT COUNT(*) FROM reviews WHERE reviewer_peer = ?1 AND status = 'pending' AND review_engine != 'ocr'",
                 params![peer_id],
                 |r| r.get(0),
             )?;

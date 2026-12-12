@@ -574,6 +574,7 @@ fn collect_pass(
         let _ = schedule::evaluate_pacing_poke(ws, conn);
         let _ = crate::audit::evaluate_board_audit_poke(ws, conn);
         let _ = crate::watch::evaluate_watches(ws, conn);
+        let _ = crate::review::evaluate_pending_review_reminders(ws, conn);
     }
 
     // 6. Idle-gated `/usage` probe
@@ -4271,6 +4272,11 @@ fn handle_operator_post(
             let peers: Vec<String> = ws.config.peers.keys().cloned().collect();
             match crate::github_intake::request_thread_work_item(&mut conn, &ws.config.github, &peers, request) {
                 Ok(payload) => {
+                    if payload.created {
+                        if let Ok(it) = crate::pm::get_item(&conn, payload.work_item.id) {
+                            let _ = crate::pm::notify_item_created(ws, &conn, &it, "operator");
+                        }
+                    }
                     version.fetch_add(1, Ordering::Relaxed);
                     let body = serde_json::to_string(&payload)?;
                     write_response_with_opt_cookie(stream, 200, "OK", "application/json", body.as_bytes(), accept_gzip, renew_cookie)
