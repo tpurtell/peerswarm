@@ -31540,9 +31540,9 @@ idle_alert_cooldown_mins = 30
     // Verify persistence timer + dispatch + unread dedupe + settle cooldown:
     // First call seeds `pacing_surplus_since` and does NOT fire immediately.
     assert!(schedule::evaluate_pacing_poke_at(&ws, &conn, now).unwrap().is_none());
-    // 5m later (< 10m persistence) -> still does NOT fire.
+    // 4m later (< 5m empty-idle grace) -> still does NOT fire.
     assert!(
-        schedule::evaluate_pacing_poke_at(&ws, &conn, now + chrono::Duration::minutes(5))
+        schedule::evaluate_pacing_poke_at(&ws, &conn, now + chrono::Duration::minutes(4))
             .unwrap()
             .is_none()
     );
@@ -31555,21 +31555,36 @@ idle_alert_cooldown_mins = 30
     assert_eq!(codex_inbox.len(), 1);
     assert!(codex_inbox[0].subject.starts_with("Scheduling poke:"));
 
-    // While poke is unread, even 60m later -> MUST NOT send a duplicate poke!
+    // While codex's poke is unread, 13m later -> rotates ONCE to SURPLUS #2 (`agy`), without stacking on codex!
+    let rotated = schedule::evaluate_pacing_poke_at(&ws, &conn, now + chrono::Duration::minutes(13))
+        .unwrap()
+        .expect("pacing poke should rotate to second surplus peer agy while codex poke is unread");
+    assert_eq!(rotated.selector_peer.as_deref(), Some("agy"));
+    assert_eq!(
+        mail::inbox(&conn, "codex", true, 10).unwrap().len(),
+        1,
+        "codex must not receive a duplicate poke while prior poke is unread"
+    );
+    let agy_inbox = mail::inbox(&conn, "agy", true, 10).unwrap();
+    assert_eq!(agy_inbox.len(), 1);
+    assert!(agy_inbox[0].subject.starts_with("Scheduling poke:"));
+
+    // While both surplus peers' pokes are unread, even 60m later -> MUST NOT send a duplicate poke!
     assert!(
         schedule::evaluate_pacing_poke_at(&ws, &conn, now + chrono::Duration::minutes(72))
             .unwrap()
             .is_none(),
-        "must not stack a second poke while prior poke is unread"
+        "must not stack a second poke while prior pokes are unread"
     );
 
-    // Ack the poke, then check 10m later (< 30m settle cooldown) -> MUST NOT fire yet!
+    // Ack both pokes, then check 10m after codex / 9m after agy (< 15m empty-idle settle cooldown) -> MUST NOT fire yet!
     mail::ack_messages(&conn, &[codex_inbox[0].id], Some("codex")).unwrap();
+    mail::ack_messages(&conn, &[agy_inbox[0].id], Some("agy")).unwrap();
     assert!(
         schedule::evaluate_pacing_poke_at(&ws, &conn, now + chrono::Duration::minutes(22))
             .unwrap()
             .is_none(),
-        "settle cooldown must hold for 30m after dispatch"
+        "settle cooldown must hold after dispatch"
     );
 
     // Verify GPU-idle CPU-job bug fix:
