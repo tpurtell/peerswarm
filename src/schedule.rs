@@ -2646,6 +2646,7 @@ fn render_compact_work_shortlist(
     plan: &SchedulingPokePlan,
     target_peer: Option<&str>,
     history: &PeerPokeHistory,
+    watched_items: &std::collections::HashSet<i64>,
     include_cpu_prep: bool,
 ) -> (String, Vec<(i64, String)>) {
     let mut out = String::new();
@@ -2663,10 +2664,11 @@ fn render_compact_work_shortlist(
         .unwrap_or("");
 
     // 1. Stalled in-progress lanes (strictly recipient's own or unowned when target_peer is known,
-    // rotated by recency so unchanged parked lanes don't monopolize every poke)
+    // excluding items already parked on an armed watch by this peer)
     let mut stalled: Vec<&PokeStalledItem> = plan
         .stalled_in_progress
         .iter()
+        .filter(|s| !watched_items.contains(&s.id))
         .filter(|s| match target_peer {
             Some(tp) => s.owner_peer.is_none() || s.owner_peer.as_deref() == Some(tp),
             None => true,
@@ -2769,9 +2771,10 @@ fn render_compact_work_shortlist(
     }
 
     // 3. Top ready open items strictly eligible for this peer (never showing another active peer's
-    // owned items or active worktrees; demoting unchanged items recently shown to this peer;
+    // owned items or active worktrees; excluding items already parked on an armed wake watch by
+    // this peer unless nothing else is available; demoting unchanged items recently shown;
     // rotating ties across pokes)
-    let mut matching_cands: Vec<&PokeCandidateItem> = plan
+    let all_eligible_cands: Vec<&PokeCandidateItem> = plan
         .candidates
         .iter()
         .filter(|c| match target_peer {
@@ -2779,6 +2782,16 @@ fn render_compact_work_shortlist(
             None => true,
         })
         .collect();
+    let unwatched_cands: Vec<&PokeCandidateItem> = all_eligible_cands
+        .iter()
+        .copied()
+        .filter(|c| !watched_items.contains(&c.id))
+        .collect();
+    let mut matching_cands: Vec<&PokeCandidateItem> = if !unwatched_cands.is_empty() {
+        unwatched_cands
+    } else {
+        all_eligible_cands
+    };
     matching_cands.sort_by(|a, b| {
         let a_passed = item_recently_passed(history, a.id, &a.activity_fp);
         let b_passed = item_recently_passed(history, b.id, &b.activity_fp);
@@ -3054,6 +3067,9 @@ fn render_scheduling_poke_text(
     let history = target
         .map(|tp| load_peer_poke_history(conn, tp))
         .unwrap_or_default();
+    let watched_items = target
+        .map(|tp| crate::watch::armed_watched_item_ids_for_peer(conn, tp))
+        .unwrap_or_default();
     let target_snap = target.and_then(|t| plan.peers.iter().find(|p| p.peer_id == t));
 
     let stalled_prefix = if plan.stalled_in_progress.is_empty() {
@@ -3094,6 +3110,11 @@ fn render_scheduling_poke_text(
     let suggested_items;
     match plan.kind {
         SchedulingPokeKind::GpuIdle => {
+            body.push_str("### Action Required (GPU idle — do NOT silently ack)\n");
+            body.push_str("- **Launch or queue at least one `[GPU]` job now** from the candidates below (plus 1–2 parallel end-to-end engineering workers if you have open subagent slots; avoid 1–2m read-only status checks).\n");
+            body.push_str("- **If every `[GPU]` lane is genuinely blocked**, register an explicit wake trigger (`peerswarm watch add --on <resource_queue_le:gpu0:1|item_change:ID[:done]|job_done:ID|merge_queue_le:3|new_ready_item[:label]> [--item ID] --reason \"...\"`) explaining the exact blocker.\n");
+
+            body.push_str("\n### Reference & Candidates (Appendix)\n");
             body.push_str(&format!(
                 "GPUs have been idle **{}m** (avg util={}, hw=[{}], held_hw_locks={}, running_gpu_jobs={}, rebase_risk={}).\n",
                 gpu_idle_mins.unwrap_or(0),
@@ -3123,10 +3144,8 @@ fn render_scheduling_poke_text(
                     p.peer_id, p.running_subagents, p.max_wip
                 ));
             }
-            body.push_str("\n### Action\n");
-            body.push_str("- **GPU-idle action required (do NOT silently ack)**: launch/queue at least one `[GPU]` job from your stalled lanes or ready items below (or grab **1–3 parallel tasks** including a GPU lane), or register explicit wake trigger(s) with `peerswarm watch add --on <resource_queue_le:gpu0:1|item_change:ID[:done]|job_done:ID|merge_queue_le:3|new_ready_item[:label]> [--item ID] --reason \"...\"` explaining the exact blocker.\n");
             let (shortlist, shown) =
-                render_compact_work_shortlist(ws, plan, target, &history, false);
+                render_compact_work_shortlist(ws, plan, target, &history, &watched_items, false);
             body.push_str(&shortlist);
             if let Some(tp) = target {
                 let w_sec = crate::watch::render_active_watches_section(conn, tp, Utc::now());
@@ -3138,6 +3157,38 @@ fn render_scheduling_poke_text(
             suggested_items = shown;
         }
         SchedulingPokeKind::PacingSurplus | SchedulingPokeKind::Burst => {
+            // 1. Short, direct action requirement right up front (before any telemetry/warnings)
+            if let Some(p) = target_snap {
+                let cap = p.max_wip as i64;
+                let target_floor = if p.running_subagents <= 1 {
+                    cap.min(4)
+                } else {
+                    (p.running_subagents + 2).min(cap)
+                };
+                let need = (target_floor - p.running_subagents).clamp(1, 3);
+                body.push_str(&format!(
+                    "### Action Required (`{}`: `subs={}/{}` -> target **>={target_floor} active workers**; launch **{need}** now)\n",
+                    p.peer_id, p.running_subagents, p.max_wip
+                ));
+                body.push_str(&format!(
+                    "- **Before ending this turn, have at least {target_floor} substantial, end-to-end engineering workers running simultaneously** (each in its own isolated worktree: **implement + unit/CPU tests + verification + review submission**, ~10–30m of real work — **do NOT spawn 1–2m read-only `scope`/`check`/`delta` probes**).\n"
+                ));
+            } else {
+                body.push_str("### Action Required (launch **2–3 substantial end-to-end engineering workers** now)\n");
+                body.push_str("- **Assign each worker a complete, self-contained engineering deliverable** in its own isolated worktree (**implement + unit/CPU tests + verification + review submission**, ~10–30m of real work — **do NOT spawn 1–2m read-only `scope`/`check`/`delta` probes**).\n");
+            }
+            body.push_str("- **Skip hardware-blocked tickets for this wave**: pick independent implementation, kernel/CPU/unit-test, refactor, or review-prep slices (splitting a large active item or claiming unowned/reclaimable work is encouraged; don't code sequentially inline or centrally plan everyone else).\n");
+            let master = &ws.config.project.master;
+            if target != Some(master.as_str()) {
+                body.push_str(&format!(
+                    "- **If a ticket is genuinely blocked** (GPU/grant/upstream wait), register a wake trigger (`peerswarm watch add --on <resource_queue_le:gpu0:1|item_change:ID[:done]|merge_queue_le:3|job_done:ID|new_ready_item[:label]> [--item ID] --reason \"...\"`) so it drops off your shortlist until unblocked, and pick another implementable ticket instead (or ask `{master}` for 2–3 concrete subtasks if open work is thin).\n"
+                ));
+            } else {
+                body.push_str("- **If a ticket is genuinely blocked** (GPU/grant/upstream wait), register a wake trigger (`peerswarm watch add --on <resource_queue_le:gpu0:1|item_change:ID[:done]|merge_queue_le:3|job_done:ID|new_ready_item[:label]> [--item ID] --reason \"...\"`) so it drops off your shortlist until unblocked, and pick another implementable ticket instead.\n");
+            }
+
+            // 2. Reference context & candidate shortlist as a clean appendix below the action block
+            body.push_str("\n### Reference & Candidates (Appendix)\n");
             if let Some(p) = target_snap {
                 let quota_s = format_peer_quota_summary(
                     p.weekly_remaining_pct,
@@ -3174,7 +3225,7 @@ fn render_scheduling_poke_text(
             }
             if plan.rebase_risk == "high" {
                 body.push_str(&format!(
-                    "**High merge queue (`{}` pending, `rebase_risk=high`)**: prioritize reviewing/rebasing/landing pending merges (`peerswarm merge list`) and non-overlapping work (GPU benchmarks/duels/evals, isolated subsystems, tests, RFCs) rather than opening overlapping branches on hot files.\n",
+                    "Note — **High merge queue (`{}` pending, `rebase_risk=high`)**: keep landing/reviewing merges (`peerswarm merge list`), and isolate new implementation workers in clean worktrees on non-overlapping files/subsystems (still ship full code+tests, not read-only checks).\n",
                     plan.pending_merges
                 ));
             }
@@ -3192,22 +3243,9 @@ fn render_scheduling_poke_text(
                     ));
                 }
             }
-            body.push_str("\n**Goal:** get yourself **1–3 more parallel tasks right now** in worker subagents — don't code sequentially inline, and don't try to centrally plan everyone else.\n");
-
-            let master = &ws.config.project.master;
-            body.push_str("\n### Ways to grab 1–3 more tasks right now\n");
-            body.push_str("1. **Split a large `in_progress` item into parallel subtasks**: break your active work into independent non-overlapping subagent slices (separate kernels/files/layers, unit/fidelity tests, benchmarks, or docs/configs) and launch 1–3 workers now.\n");
-            body.push_str("2. **Pick up ready items or unstick stalled lanes**: claim unblocked `open` items (`peerswarm item list --status open` — active milestone first; overflow milestones and non-pinned items from throttled peers are fair game), or launch workers for your stalled `in_progress` items (and move parked ones back to `open`/`blocked`).\n");
-            body.push_str("3. **Check `blocked` items for cleared blockers or CPU prep**: run `peerswarm item list --status blocked` — unblock anything whose dependency/gate already cleared, or peel off CPU-only implementation, unit tests, RFCs, or rebase prep while GPU/external blockers wait.\n");
-            if target != Some(master.as_str()) {
-                body.push_str(&format!(
-                    "4. **Ask `{master}` for subtasks**: if open/blocked items are still thin, message `{master}` asking for 2–3 concrete subtasks broken out of existing milestone items.\n"
-                ));
-            }
-            body.push_str("- **If genuinely blocked instead of starting now**, register 1–3 explicit wake triggers (`peerswarm watch add --on <resource_queue_le:gpu0:1|item_change:ID[:done]|merge_queue_le:3|job_done:ID|new_ready_item[:label]> [--item ID] --reason \"...\"`) so PeerSwarm wakes you the moment the blocker clears (and clear obsolete ones with `peerswarm watch cancel <id>` / `clear`).\n");
 
             let (shortlist, shown) =
-                render_compact_work_shortlist(ws, plan, target, &history, true);
+                render_compact_work_shortlist(ws, plan, target, &history, &watched_items, true);
             body.push_str(&shortlist);
             if let Some(tp) = target {
                 let w_sec = crate::watch::render_active_watches_section(conn, tp, Utc::now());
@@ -3326,11 +3364,12 @@ fn build_soft_pacing_hint_inner(
     let hw = live_hardware_availability(ws, conn);
     let rtx_idle = hw.rtx_total > 0 && hw.rtx_free > 0;
     let history = load_peer_poke_history(conn, peer_id);
+    let watched_items = crate::watch::armed_watched_item_ids_for_peer(conn, peer_id);
 
     let mut stalled_src: Vec<&PokeStalledItem> = plan
         .stalled_in_progress
         .iter()
-        .filter(|s| s.owner_peer.as_deref() == Some(peer_id))
+        .filter(|s| s.owner_peer.as_deref() == Some(peer_id) && !watched_items.contains(&s.id))
         .collect();
     stalled_src.sort_by(|a, b| {
         let a_passed = item_recently_passed(&history, a.id, &a.activity_fp);
@@ -3370,11 +3409,21 @@ fn build_soft_pacing_hint_inner(
         })
         .collect();
 
-    let mut cand_src: Vec<&PokeCandidateItem> = plan
+    let all_cand_src: Vec<&PokeCandidateItem> = plan
         .candidates
         .iter()
         .filter(|c| candidate_eligible_for_peer(c, peer_id, &peer_cfg.vendor))
         .collect();
+    let unwatched_cand_src: Vec<&PokeCandidateItem> = all_cand_src
+        .iter()
+        .copied()
+        .filter(|c| !watched_items.contains(&c.id))
+        .collect();
+    let mut cand_src: Vec<&PokeCandidateItem> = if !unwatched_cand_src.is_empty() {
+        unwatched_cand_src
+    } else {
+        all_cand_src
+    };
     cand_src.sort_by(|a, b| {
         let a_passed = item_recently_passed(&history, a.id, &a.activity_fp);
         let b_passed = item_recently_passed(&history, b.id, &b.activity_fp);
@@ -3585,15 +3634,22 @@ pub fn format_compact_wakeup_pacing_suffix(hint: &SoftPacingHint) -> String {
         (Some(a), Some(t)) => format!(" burn {a:.2}/{t:.2}%/h"),
         _ => String::new(),
     };
+    let action = if hint.running_subagents < 3 {
+        let floor = (hint.max_wip as i64).min(4).max(3);
+        format!("LAUNCH end-to-end engineering workers NOW to keep >={floor} running (skip 1-2m read-only checks)")
+    } else {
+        "launch 1-2 end-to-end engineering workers (avoid short read-only checks)".to_string()
+    };
     format!(
-        "[pacing: {} {}{} subs={}/{} | HW: {} | next: {} — launch 1-2 parallel workers if capacity allows]",
+        "[pacing: {} {}{} subs={}/{} | {} | next: {} | HW: {}]",
         hint.peer_id,
         state,
         rate,
         hint.running_subagents,
         hint.max_wip,
-        hint.hw_summary,
+        action,
         picks.join(", "),
+        hint.hw_summary,
     )
 }
 
@@ -4045,8 +4101,9 @@ pub fn build_burst_poke_plan_at(
     }
 
     let burst_history = load_peer_poke_history(conn, target_peer);
+    let burst_watched = crate::watch::armed_watched_item_ids_for_peer(conn, target_peer);
     let (shortlist, shown) =
-        render_compact_work_shortlist(ws, &plan, Some(target_peer), &burst_history, true);
+        render_compact_work_shortlist(ws, &plan, Some(target_peer), &burst_history, &burst_watched, true);
     body.push_str(&shortlist);
     plan.suggested_items = shown;
 
@@ -5617,7 +5674,7 @@ model = "gpt-6.2-sol"
             "in_progress item with an active running job must NOT appear as stalled"
         );
         assert!(gpu_plan.body.contains("### Stalled In-Progress Lanes"));
-        assert!(gpu_plan.body.contains("GPU-idle action required"));
+        assert!(gpu_plan.body.contains("### Action Required (GPU idle"));
 
         // 3. Candidates include BOTH active `v8` (first!) AND clearly marked `backlog` overflow, excluding closed `v7`.
         let cand_ids: Vec<i64> = gpu_plan.candidates.iter().map(|c| c.id).collect();
@@ -6870,9 +6927,12 @@ plan_usd = 500
         let p1 = evaluate_pacing_poke_at(&ws, &conn, t0).unwrap().expect("poke #1 -> codex");
         assert_eq!(p1.selector_peer.as_deref(), Some("codex"));
         assert!(p1.body.len() < 2600, "pacing poke must stay compact (<2.6KB), got {} chars:\n{}", p1.body.len(), p1.body);
-        assert!(p1.body.contains("1–3 more parallel tasks"), "{}", p1.body);
-        assert!(p1.body.contains("Split a large `in_progress` item into parallel subtasks"), "{}", p1.body);
-        assert!(p1.body.contains("Check `blocked` items for cleared blockers"), "{}", p1.body);
+        let action_idx = p1.body.find("### Action Required").expect("action block must be present");
+        let appendix_idx = p1.body.find("### Reference & Candidates (Appendix)").expect("appendix must be present");
+        assert!(action_idx < appendix_idx, "action requirement must appear BEFORE appendix:\n{}", p1.body);
+        assert!(p1.body.contains("end-to-end engineering workers"), "{}", p1.body);
+        assert!(p1.body.contains("do NOT spawn 1–2m read-only"), "{}", p1.body);
+        assert!(p1.body.contains("peerswarm watch add"), "{}", p1.body);
         assert!(!p1.body.contains("VERBOSE_COMMENT_WALL"), "must not spam comment walls:\n{}", p1.body);
         assert!(!p1.body.contains("#399"), "must omit hard-blocked noise from shortlist:\n{}", p1.body);
 

@@ -2,7 +2,6 @@ use crate::config::Workspace;
 use crate::db::{get_meta, log_event, set_meta};
 use crate::mail::{self, SendMailInput};
 use crate::models::now_iso;
-use crate::schedule::running_subagent_item_ids;
 use crate::usage;
 use anyhow::{bail, Context, Result};
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
@@ -1116,8 +1115,49 @@ pub fn evaluate_watches_at(
         return Ok(summary);
     }
 
-    // 3. Auto-resolve watches whose intended item is now closed, claimed by another peer, or already live
-    let live_sa_items = running_subagent_item_ids(conn);
+    // 3. Auto-resolve watches whose intended item is now closed, claimed by another peer, or had
+    //    NEW live work started strictly after the watch was created.
+    //    - Never auto-resolve a `job_done:<jid>` watch because `<jid>` itself (or existing work on
+    //      `intended_item_id`) is running — waiting for that running job is the whole point!
+    //    - Never auto-resolve a peer's own watch because of a pre-existing subagent/job that was
+    //      already running before `w.created_at`.
+    let live_sa_items_after = |since_ts: &str, peer: &str, item_id: i64| -> bool {
+        let Ok(mut stmt) = conn.prepare(
+            "SELECT COALESCE(name, ''), COALESCE(brief, ''), COALESCE(worktree_path, '')
+             FROM subagents
+             WHERE status = 'running' AND peer_id = ?1 AND started_at > ?2",
+        ) else {
+            return false;
+        };
+        let Ok(rows) = stmt.query_map(params![peer, since_ts], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+            ))
+        }) else {
+            return false;
+        };
+        for (name, brief, wt) in rows.flatten() {
+            if crate::schedule::extract_hash_item_ids(&name).contains(&item_id)
+                || crate::schedule::extract_hash_item_ids(&brief).contains(&item_id)
+                || crate::schedule::extract_slug_item_candidates(&name)
+                    .iter()
+                    .any(|(_, cid)| *cid == item_id)
+            {
+                return true;
+            }
+            if let Some(slug) = wt.trim().trim_end_matches('/').rsplit('/').next() {
+                if let Some(tail) = slug.rsplit(['-', '_']).next() {
+                    if tail.parse::<i64>().ok() == Some(item_id) {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    };
+
     let mut active_armed = Vec::with_capacity(armed.len());
     for w in armed {
         if let Some(iid) = w.intended_item_id {
@@ -1138,19 +1178,25 @@ pub fn evaluate_watches_at(
                 Some((ref st, Some(ref owner))) if st == "in_progress" && owner != &w.peer_id => {
                     Some(format!("intended item #{iid} is now in_progress by `{owner}`"))
                 }
-                Some((ref st, Some(ref owner))) if st == "in_progress" && owner == &w.peer_id => {
-                    Some(format!("intended item #{iid} already in_progress by `{}`", w.peer_id))
-                }
+                _ if w.predicate_kind == "job_done" => None,
                 _ => {
-                    let has_live_job: bool = conn
+                    // Only resolve for live jobs/subagents started STRICTLY AFTER `w.created_at`
+                    // (or live jobs owned by another peer on the same intended item).
+                    let has_new_or_foreign_job: bool = conn
                         .query_row(
-                            "SELECT EXISTS(SELECT 1 FROM jobs WHERE item_id = ?1 AND status IN ('queued', 'running'))",
-                            params![iid],
+                            "SELECT EXISTS(
+                                 SELECT 1 FROM jobs
+                                 WHERE item_id = ?1
+                                   AND status IN ('queued', 'running')
+                                   AND (started_at > ?2 OR COALESCE(peer_id, '') != ?3)
+                             )",
+                            params![iid, w.created_at, w.peer_id],
                             |r| r.get(0),
                         )
                         .unwrap_or(false);
-                    if has_live_job || live_sa_items.contains(&iid) {
-                        Some(format!("intended item #{iid} already has live execution"))
+                    if has_new_or_foreign_job || live_sa_items_after(&w.created_at, &w.peer_id, iid)
+                    {
+                        Some(format!("new live execution started on intended item #{iid}"))
                     } else {
                         None
                     }
@@ -1408,6 +1454,34 @@ pub fn evaluate_watches_at(
 
 pub fn evaluate_watches(ws: &Workspace, conn: &Connection) -> Result<WatchEvalSummary> {
     evaluate_watches_at(ws, conn, Utc::now())
+}
+
+/// Return the set of item IDs that `peer_id` currently has an `armed` wake watch on
+/// (via `intended_item_id` or `target_item_id`), so scheduling shortlists skip items the peer
+/// explicitly parked on a watch and surface fresh, immediately implementable tickets instead.
+pub fn armed_watched_item_ids_for_peer(conn: &Connection, peer_id: &str) -> HashSet<i64> {
+    let mut set = HashSet::new();
+    let Ok(mut stmt) = conn.prepare(
+        "SELECT intended_item_id, target_item_id
+         FROM wake_watches
+         WHERE peer_id = ?1 AND status = 'armed'",
+    ) else {
+        return set;
+    };
+    let Ok(rows) = stmt.query_map(params![peer_id], |r| {
+        Ok((r.get::<_, Option<i64>>(0)?, r.get::<_, Option<i64>>(1)?))
+    }) else {
+        return set;
+    };
+    for (intended, target) in rows.flatten() {
+        if let Some(id) = intended {
+            set.insert(id);
+        }
+        if let Some(id) = target {
+            set.insert(id);
+        }
+    }
+    set
 }
 
 /// Render a compact markdown block listing a peer's currently armed wake watches
@@ -1955,7 +2029,7 @@ capacity = 1
             AddWatchInput {
                 peer_id: "claude",
                 on_predicate: "job_done:300",
-                intended_item_id: None,
+                intended_item_id: Some(200),
                 reason: "waiting for codex build",
                 ttl: Some("2h"),
             },
@@ -1976,13 +2050,30 @@ capacity = 1
         )
         .unwrap();
 
+        // While job #300 is still running on item #200 (which is also owned by codex / open),
+        // watch #w_job (`job_done:300` with `intended_item_id=200`) MUST stay armed and NOT auto-resolve!
+        let ev_mid = evaluate_watches_at(&ws, &conn, now + ChronoDuration::seconds(10)).unwrap();
+        assert!(ev_mid.fired_batches.is_empty());
+        assert_eq!(
+            get_watch(&conn, w_job.watch.id).unwrap().status,
+            "armed",
+            "job_done watch targeting same item as the running job must stay armed"
+        );
+
         // Active watches section includes both claude watches
         let section = render_active_watches_section(&conn, "claude", now);
         assert!(section.contains("item_change:200:done"));
         assert!(section.contains("job_done:300"));
         assert!(section.contains("peerswarm watch cancel"));
 
-        // Pacing poke body surfaces claude's active wake watches and registration hint
+        // Pacing poke body surfaces claude's active wake watches, puts Action Required first,
+        // and skips watched item #201 from Ready Open Items when another ready item (#203) exists.
+        conn.execute(
+            "INSERT INTO items (id, title, kind, status, priority, tier, labels, created_at, updated_at)
+             VALUES (203, 'Fresh implementable task', 'feature', 'open', 'p1', 'standard', 'cpu-only', ?1, ?1)",
+            params![now_s],
+        )
+        .unwrap();
         let reset_far = (now + ChronoDuration::hours(120)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
         conn.execute(
             "UPDATE accounts SET weekly_remaining_pct=95.0, weekly_resets_at=?1, last_checked_at=?2 WHERE peer_id='claude'",
@@ -2001,6 +2092,12 @@ capacity = 1
         assert!(plan.body.contains("### Your Active Wake Watches (2)"));
         assert!(plan.body.contains("item_change:200:done"));
         assert!(plan.body.contains("peerswarm watch add"));
+        assert!(plan.body.contains("#203"), "unwatched ready item #203 should be surfaced:\n{}", plan.body);
+        assert!(
+            !plan.body.contains("- #201 ["),
+            "item #201 parked on an armed watch must be omitted from Ready Open Items:\n{}",
+            plan.body
+        );
 
         // If agy starts item #201, claude's watch targeting #201 auto-resolves!
         auto_resolve_watches_for_item_action(&conn, Some("agy"), 201, "item.update", false);
