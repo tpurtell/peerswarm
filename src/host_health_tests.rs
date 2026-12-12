@@ -156,14 +156,32 @@ fn stuck_nvidia_smi_and_stuck_earlier_probes() {
 }
 
 #[test]
-fn dmesg_hang_lines_and_unreadable_dmesg_are_findings() {
+fn dmesg_is_context_and_never_evidence() {
+    // TJ 2026-12-12: dxg wait_for_completion lines show up on a healthy maxq whenever builds run there. A probe
+    // whose GPU signals are fine is clean, whatever dmesg says; the lines are counted and kept as context.
     let mut r = fresh_boot();
-    r.dmesg.as_mut().unwrap().lines.push("[ 3100.000000] misc dxg: dxgk: dxgvmb_send_sync_msg: wait_for_completion failed: fffffe00".into());
-    let (f, m, _, _) = assess(&with_baseline(), &Outcome::Report(r), NOW);
-    assert_eq!(texts(&f), ["dmesg: 1 dmesg hang line(s) in the last hour, the latest: [ 3100.000000] misc dxg: dxgk: dxgvmb_send_sync_msg: wait_for_completion failed: fffffe00"]);
-    assert_eq!(m.unwrap().hang_lines_1h, 1);
+    for i in 0..5 {
+        r.dmesg.as_mut().unwrap().lines.push(format!("[ {}.000000] misc dxg: dxgk: dxgvmb_send_sync_msg: wait_for_completion failed: fffffe00", 3100 + i));
+    }
+    let (f, m, _, _) = assess(&with_baseline(), &Outcome::Report(r.clone()), NOW);
+    assert!(f.is_empty(), "{:?}", texts(&f));
+    let m = m.unwrap();
+    assert_eq!(m.hang_lines_1h, 5);
+    assert_eq!(m.hang_latest.len(), 3, "the latest three");
+    assert!(m.hang_latest[2].starts_with("[ 3104.000000]"));
+    // Probe after probe with hang lines: never degraded, never an alert.
+    let mut st = with_baseline();
+    for i in 0..12 {
+        let (next, t) = step("maxq", &st, &Outcome::Report(r.clone()), NOW + i * 5 * MIN_MS);
+        assert!(t.is_none());
+        st = next;
+    }
+    assert_eq!((st.status.as_str(), st.bad_streak), ("ok", 0));
+    // A dmesg that does not answer is context too.
     let r = Report { dmesg: Some(DmesgResult { ok: false, timed_out: true, ..DmesgResult::default() }), ..fresh_boot() };
-    assert_eq!(texts(&assess(&with_baseline(), &Outcome::Report(r), NOW).0), ["dmesg: dmesg did not answer in time"]);
+    let (f, m, _, _) = assess(&with_baseline(), &Outcome::Report(r), NOW);
+    assert!(f.is_empty());
+    assert_eq!(m.unwrap().unavailable, ["dmesg did not answer in time"]);
     // A restricted dmesg (kernel.dmesg_restrict on a plain SSH account) is unknown: not a finding, and shown as such.
     let r = Report { dmesg: Some(DmesgResult { ok: false, error: Some("dmesg: read kernel buffer failed: Operation not permitted".into()), ..DmesgResult::default() }), ..fresh_boot() };
     let (f, m, _, _) = assess(&with_baseline(), &Outcome::Report(r.clone()), NOW);
@@ -187,9 +205,26 @@ fn a_failed_probe_fails_closed() {
         (Some(1), "Traceback (most recent call last):\n", "SyntaxError: bad\n", "no report (exit 1): SyntaxError: bad"),
         (None, "{not json", "", "no report (exit by signal): no output"),
     ];
+    // Only a probe that ran out of time counts as bad (its time limits cover the GPU calls). No connection or no
+    // report says nothing about the GPU: unknown.
     for (code, out, err, want) in cases {
-        assert_eq!(parse_output(code, out.as_bytes(), err.as_bytes()), Outcome::Failed(want.into()));
+        let want = if code == Some(124) { Outcome::Failed(want.into()) } else { Outcome::Unknown(want.into()) };
+        assert_eq!(parse_output(code, out.as_bytes(), err.as_bytes()), want);
     }
+    // Unknown probes move no streak: they neither start nor end an episode, and are shown.
+    let degraded = HostState { status: "degraded".into(), since_ms: NOW - 30 * MIN_MS, good_streak: 2, checked_ms: NOW - 5 * MIN_MS, ..with_baseline() };
+    let (st, t) = step("maxq", &degraded, &Outcome::Unknown("ssh failed: no route".into()), NOW);
+    assert!(t.is_none());
+    assert_eq!((st.status.as_str(), st.good_streak, st.bad_streak, st.checked_ms), ("degraded", 2, 0, NOW - 5 * MIN_MS));
+    assert_eq!((st.tried_ms, view(&st, NOW).1.unknown.as_deref()), (NOW, Some("ssh failed: no route")));
+    assert!(!probe_due(&st, NOW + 2 * MIN_MS), "an unknown probe is not retried at once");
+    let mut ok = with_baseline();
+    for i in 0..4 {
+        let (next, t) = step("maxq", &ok, &Outcome::Unknown("ssh failed".into()), NOW + i * 5 * MIN_MS);
+        assert!(t.is_none());
+        ok = next;
+    }
+    assert_eq!((ok.status.as_str(), ok.bad_streak), ("ok", 0));
     let (st, _) = step("maxq", &with_baseline(), &Outcome::Failed("no answer over SSH in 110 s".into()), NOW);
     assert_eq!(texts(&st.findings), ["probe: the probe failed: no answer over SSH in 110 s"]);
     assert_eq!(st.bad_streak, 1);
@@ -605,7 +640,7 @@ fn the_probe_script_runs_end_to_end() {
     assert_eq!((c.bench_alive, c.nvidia_smi.is_none()), (Some(0), true));
     let (f, m, _, ran) = assess(&HostState::default(), &outcome, NOW);
     assert!(!ran);
-    assert_eq!(f.iter().map(|f| f.signal.as_str()).collect::<Vec<_>>(), ["cuda_init", "dmesg"], "{:?}", texts(&f));
+    assert_eq!(f.iter().map(|f| f.signal.as_str()).collect::<Vec<_>>(), ["cuda_init"], "dmesg is context only: {:?}", texts(&f));
     assert_eq!(m.unwrap().hang_lines_1h, 1);
 }
 
@@ -625,9 +660,9 @@ fn a_probe_that_does_not_answer_is_cut_off_and_counts_as_bad() {
     assert!(!alive, "the stuck ssh was killed");
     let (st, _) = step("maxq", &HostState::default(), &outcome, NOW);
     assert_eq!(st.bad_streak, 1);
-    // A program that cannot start fails closed too.
+    // A program that cannot start says nothing about the GPU: unknown.
     let gone = run_probe("/nonexistent/ssh", "maxq", Mode::Probe, Instant::now() + Duration::from_secs(2));
-    assert!(matches!(gone, Outcome::Failed(ref why) if why.starts_with("could not start /nonexistent/ssh")), "{gone:?}");
+    assert!(matches!(gone, Outcome::Unknown(ref why) if why.starts_with("could not start /nonexistent/ssh")), "{gone:?}");
 }
 
 #[test]
@@ -734,6 +769,7 @@ fn age_probe(conn: &Connection, host: &str, mins: i64) {
     let mut saved = load(conn);
     let st = saved.hosts.get_mut(host).unwrap();
     st.checked_ms -= mins * MIN_MS;
+    st.tried_ms -= mins * MIN_MS;
     save(conn, &saved).unwrap();
 }
 
@@ -821,4 +857,61 @@ fn the_benchmark_runs_only_on_a_gpu_known_to_be_idle() {
             Some("an earlier step failed".to_string()),
         ]
     );
+}
+
+fn with_hang_lines(n: u32) -> Report {
+    let mut r = fresh_boot();
+    for i in 0..n {
+        r.dmesg.as_mut().unwrap().lines.push(format!("[ {}.000000] misc dxg: dxgk: dxgvmb_send_sync_msg: wait_for_completion failed: fffffe00", 3000 + i));
+    }
+    r
+}
+
+#[test]
+fn an_alert_quotes_dmesg_lines_as_context_only() {
+    let (_d, ws, conn) = test_ws("");
+    let mut send = |c: &Outgoing| cadence::send_copy(&ws, &conn, c);
+    let slow = |n| Outcome::Report(Report { nvidia_smi: Some(nvsmi(false, 20004.0, true, None)), ..with_hang_lines(n) });
+    record(&ws, &conn, "maxq", &slow(2), None, NOW, &mut send).unwrap();
+    record(&ws, &conn, "maxq", &slow(4), None, NOW + 5 * MIN_MS, &mut send).unwrap().expect("the timing signal trips");
+    let rows = mail_rows(&conn);
+    let body = &rows[0].5;
+    assert!(body.contains("Evidence:\n- nvidia-smi did not answer in 20.0 s\n\nContext, not counted: 4 dmesg hang line(s) in the last hour, the latest:\n  [ 3001.000000]"), "{body}");
+    assert!(!body.contains("[ 3000.000000]"), "only the latest three: {body}");
+    // The page has the count and the lines.
+    let v = serde_json::to_value(view(&load(&conn).hosts["maxq"], NOW + 5 * MIN_MS).1).unwrap();
+    assert_eq!((v["metrics"]["hang_lines_1h"].as_u64(), v["metrics"]["hang_latest"].as_array().map(|a| a.len())), (Some(4), Some(3)));
+    assert_eq!(v["evidence"], serde_json::json!(["nvidia-smi did not answer in 20.0 s"]));
+}
+
+#[test]
+fn an_episode_the_old_build_opened_on_dmesg_alone_ends_with_one_quiet_note() {
+    // The state the first build saved on maxq on 2026-12-12: degraded on one dmesg line, nothing else wrong.
+    let (_d, ws, conn) = test_ws("");
+    let old = serde_json::json!({ "hosts": { "maxq": {
+        "status": "degraded", "bad_streak": 4, "good_streak": 0, "since_ms": NOW - 40 * MIN_MS, "alerted_peer": "claude",
+        "episode_boot": BOOT, "checked_ms": NOW - 5 * MIN_MS, "boot_id": BOOT, "uptime_s": 6000.0,
+        "findings": [{ "signal": "dmesg", "text": "1 dmesg hang line(s) in the last hour, the latest: [ 5964.663182] misc dxg: dxgk: dxgvmb_send_sync_msg: wait_for_completion failed: fffffe00" }],
+        "streak_findings": [{ "signal": "dmesg", "text": "1 dmesg hang line(s) in the last hour" }],
+        "metrics": { "nvidia_smi_ms": 32.3, "cuda_init_ms": 35.7, "hang_lines_1h": 1, "hung_nvidia_smi": 0, "dmesg_noise": 790 },
+        "baseline": { "nvidia_smi_ms": [38.0], "cuda_init_ms": [59.3] }
+    } }, "outbox": [] });
+    set_meta(&conn, STATE_KEY, &old.to_string()).unwrap();
+    let mut send = |c: &Outgoing| cadence::send_copy(&ws, &conn, c);
+    // The same dmesg line is still there: the probes are clean now.
+    for m in [0, 5] {
+        assert!(record(&ws, &conn, "maxq", &Outcome::Report(with_hang_lines(1)), None, NOW + m * MIN_MS, &mut send).unwrap().is_none());
+    }
+    let t = record(&ws, &conn, "maxq", &Outcome::Report(with_hang_lines(1)), None, NOW + 10 * MIN_MS, &mut send).unwrap().expect("ends");
+    assert_eq!(t.change, Change::Recovered);
+    let rows = mail_rows(&conn);
+    assert_eq!(rows.len(), 2, "one note: the coordinator's copy and the operator's");
+    assert_eq!((rows[0].0.as_str(), rows[0].1.as_str(), rows[0].2.as_str(), rows[0].3.as_str()), ("watchdog", "claude", "status", "normal"));
+    assert_eq!((rows[1].1.as_str(), rows[1].2.as_str(), rows[1].3.as_str()), ("operator", "chat", "normal"));
+    assert!(!cadence::copies_from(&SOURCE, &message(&t, "claude", NOW)).iter().any(|c| c.push), "a note sends no push");
+    // And it stays quiet.
+    for m in (15..=120).step_by(5) {
+        assert!(record(&ws, &conn, "maxq", &Outcome::Report(with_hang_lines(1)), None, NOW + m * MIN_MS, &mut send).unwrap().is_none());
+    }
+    assert_eq!(mail_rows(&conn).len(), 2);
 }

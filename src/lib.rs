@@ -3157,6 +3157,7 @@ pub fn run(cli: Cli) -> Result<i32> {
             let report = match &outcome {
                 host_health::Outcome::Report(r) => serde_json::to_value(r)?,
                 host_health::Outcome::Failed(why) => serde_json::json!({ "failed": why }),
+                host_health::Outcome::Unknown(why) => serde_json::json!({ "unknown": why }),
             };
             let out = serde_json::json!({
                 "host": host, "bad": !findings.is_empty(), "findings": findings.iter().map(|f| &f.text).collect::<Vec<_>>(),

@@ -10,21 +10,25 @@
 //! For each `[[remote_hosts]]` entry with `health_probe = true`, `peerswarm serve` runs `host_health_probe.py` on the
 //! host over SSH every `PROBE_EVERY_MINS`, with hard time limits on the host and here, up to `MAX_PARALLEL` hosts at a
 //! time (so slow hosts never stretch the gap between one host's probes). The host needs `python3` and `timeout` on the
-//! SSH account's PATH; without them the probe fails, which counts as bad. A probe is **bad** when any of
-//! these hold (each one is a finding, with its numbers):
+//! SSH account's PATH. Only measured GPU signals make a probe **bad** (each one is a finding, with its numbers):
 //!
 //! - nvidia-smi or CUDA init (`cuInit` through libcuda) fails, does not answer in 20 s, or takes longer than
 //!   `SLOW_X` times its fresh-boot baseline (and at least `NVSMI_SLOW_FLOOR_MS` / `CUINIT_SLOW_FLOOR_MS`);
-//! - dmesg has a hang line in the last hour: `wait_for_completion`, `blocked for more than N seconds`, a soft or hard
-//!   lockup, an RCU stall, a dxg time out, or an Xid. Known-noise lines never count;
-//! - an nvidia-smi process has been stuck in D state for 10 s or more, or a child of an earlier probe is still alive;
+//! - an nvidia-smi process has been stuck in D state for 10 s or more, or a child of an earlier probe (an nvidia-smi
+//!   or CUDA init of ours) is still alive;
 //! - the benchmark (below) failed, or its sync round trip took more than `BENCH_SYNC_SLOW_X` times the fresh-boot
 //!   value, or a copy ran at under `BENCH_BW_LOW_X` of it. A bad benchmark counts until a newer one passes or the
 //!   host reboots, and it is retried on every probe while the lock is free;
-//! - the probe itself failed: no SSH connection, no answer in time, or no report. It fails closed.
+//! - the probe did not finish in time (on the host, or over SSH): those time limits cover the GPU calls above.
 //!
-//! A check the host does not allow (dmesg under `kernel.dmesg_restrict` for the SSH account) is neither: it is listed
-//! in `metrics.unavailable`, and hang lines are then not checked on that host.
+//! **dmesg is context only** (TJ, 2026-12-12): hang lines in the last hour (`wait_for_completion`, `blocked for more
+//! than N seconds`, lockups, RCU stalls, dxg time-outs, Xid; known noise never counts) are counted in
+//! `metrics.hang_lines_1h`, with the latest in `metrics.hang_latest`, and quoted in an alert that a GPU signal
+//! started. They never make a probe bad: dxg `wait_for_completion` lines also show up on a healthy maxq whenever
+//! builds run there. A dmesg that cannot be read is listed in `metrics.unavailable`.
+//!
+//! A probe with no answer about the GPU at all (no SSH connection, no report) is **unknown**: it is shown, but it
+//! counts neither way, so it neither starts nor ends an episode.
 //!
 //! **Benchmark**: at most every `BENCH_EVERY_MINS`, and only when the host's GPU lock (`gpu_lock`, default the lock
 //! named like the host) has no holder and nothing queued. It asks the normal resource queue for every slot of the
@@ -198,8 +202,10 @@ pub struct Report {
 #[derive(Debug, Clone, PartialEq)]
 pub enum Outcome {
     Report(Report),
-    /// No report: the reason. Counts as a bad probe.
+    /// No answer in time (or a benchmark process still alive): the reason. Counts as a bad probe.
     Failed(String),
+    /// No answer about the GPU at all (no SSH connection, no report): the reason. Counts neither way.
+    Unknown(String),
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -280,9 +286,12 @@ pub struct Metrics {
     pub hung_nvidia_smi: u32,
     #[serde(default)]
     pub dmesg_noise: u32,
-    /// Checks this host does not allow (a restricted dmesg): unknown, so neither healthy nor degraded evidence.
+    /// Checks that gave no answer (a restricted or stuck dmesg): context, neither healthy nor degraded evidence.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub unavailable: Vec<String>,
+    /// The latest dmesg hang lines of the last hour (at most 3), as context. They never count as evidence.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hang_latest: Vec<String>,
 }
 
 fn ok_status() -> String {
@@ -330,6 +339,12 @@ pub struct HostState {
     /// Why the last due benchmark did not run.
     #[serde(default)]
     pub bench_note: Option<String>,
+    /// Why the last probe gave no answer about the GPU, if it gave none (counted neither way).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unknown: Option<String>,
+    /// When the last probe of any kind finished (unix ms): the schedule, so an unknown probe is not retried at once.
+    #[serde(default)]
+    pub tried_ms: i64,
     #[serde(default)]
     pub baseline: Baseline,
 }
@@ -352,6 +367,8 @@ impl Default for HostState {
             bench: None,
             bench_ran_ms: 0,
             bench_note: None,
+            unknown: None,
+            tried_ms: 0,
             baseline: Baseline::default(),
         }
     }
@@ -480,6 +497,7 @@ pub fn assess(prev: &HostState, outcome: &Outcome, now_ms: i64) -> (Vec<Finding>
             }
             return (f, None, prev.bench.clone(), false);
         }
+        Outcome::Unknown(_) => return (Vec::new(), None, prev.bench.clone(), false),
         Outcome::Report(r) => r,
     };
     let mut out = Vec::new();
@@ -500,15 +518,11 @@ pub fn assess(prev: &HostState, outcome: &Outcome, now_ms: i64) -> (Vec<Finding>
         Some(d) if d.ok => {
             hang = hang_lines(&d.lines, r.uptime_s);
             noise = d.noise;
-            if let Some(first) = hang.last() {
-                out.push(finding("dmesg", format!("{} dmesg hang line(s) in the last hour, the latest: {first}", hang.len())));
-            }
         }
-        // No answer in time is evidence. A dmesg the account may not read (kernel.dmesg_restrict) is not: that check is
-        // unknown on this host, and says so.
-        Some(d) if d.timed_out => out.push(finding("dmesg", "dmesg did not answer in time".to_string())),
+        // dmesg is context only, so a dmesg that does not answer is too.
+        Some(d) if d.timed_out => unavailable.push("dmesg did not answer in time".to_string()),
         Some(d) => unavailable.push(format!("dmesg could not be read, so hang lines are not checked: {}", d.error.as_deref().unwrap_or("no reason given"))),
-        None => out.push(finding("dmesg", "dmesg: no result".into())),
+        None => unavailable.push("dmesg: no result".into()),
     }
     let ran = r.bench.as_ref().filter(|b| b.skipped.is_none());
     let bench = match ran {
@@ -521,14 +535,25 @@ pub fn assess(prev: &HostState, outcome: &Outcome, now_ms: i64) -> (Vec<Finding>
     if r.bench.as_ref().is_some_and(|b| b.skipped.is_none()) && r.bench_alive.unwrap_or(1) > 0 {
         out.push(finding("bench", format!("{} benchmark process(es) still alive on the host after the benchmark", r.bench_alive.map(|n| n.to_string()).unwrap_or_else(|| "unknown".into()))));
     }
-    let metrics = Metrics { nvidia_smi_ms, cuda_init_ms, hang_lines_1h: hang.len() as u32, hung_nvidia_smi: r.hung_nvidia_smi.len() as u32, dmesg_noise: noise, unavailable };
+    let hang_latest = hang.iter().rev().take(3).rev().cloned().collect();
+    let metrics = Metrics { nvidia_smi_ms, cuda_init_ms, hang_lines_1h: hang.len() as u32, hung_nvidia_smi: r.hung_nvidia_smi.len() as u32, dmesg_noise: noise, unavailable, hang_latest };
     (out, Some(metrics), bench, ran.is_some())
 }
 
 /// One probe's effect on a host's state, and the episode change it makes, if any. Pure.
 pub fn step(host: &str, prev: &HostState, outcome: &Outcome, now_ms: i64) -> (HostState, Option<Transition>) {
+    if let Outcome::Unknown(why) = outcome {
+        // No answer about the GPU: shown, but no streak moves, so it neither starts nor ends an episode. The gap rule
+        // still applies to the next real answer, measured from the last real answer.
+        let mut next = prev.clone();
+        next.unknown = Some(why.clone());
+        next.tried_ms = now_ms;
+        return (next, None);
+    }
     let (findings, metrics, bench, bench_ran) = assess(prev, outcome, now_ms);
     let mut next = prev.clone();
+    next.unknown = None;
+    next.tried_ms = now_ms;
     if prev.checked_ms > 0 && now_ms - prev.checked_ms > MAX_GAP_MINS * MIN_MS {
         next.bad_streak = 0;
         next.good_streak = 0;
@@ -557,7 +582,7 @@ pub fn step(host: &str, prev: &HostState, outcome: &Outcome, now_ms: i64) -> (Ho
     }
     let report = match outcome {
         Outcome::Report(r) => Some(r),
-        Outcome::Failed(_) => None,
+        Outcome::Failed(_) | Outcome::Unknown(_) => None,
     };
     if let Some(r) = report {
         next.metrics = metrics.clone();
@@ -626,7 +651,7 @@ pub fn probe_hosts(ws: &Workspace) -> Vec<(String, Option<String>)> {
 
 /// A probe is due `PROBE_EVERY_MINS` after the last one (with 20 s to spare for the loop's own period).
 pub fn probe_due(st: &HostState, now_ms: i64) -> bool {
-    now_ms - st.checked_ms >= PROBE_EVERY_MINS * MIN_MS - 20_000
+    now_ms - st.checked_ms.max(st.tried_ms) >= PROBE_EVERY_MINS * MIN_MS - 20_000
 }
 
 /// The benchmark is due hourly, after a reboot, and on every probe while the last one is bad.
@@ -728,9 +753,9 @@ pub fn parse_output(code: Option<i32>, stdout: &[u8], stderr: &[u8]) -> Outcome 
     let report = text.lines().rev().map(str::trim).find(|l| l.starts_with('{')).and_then(|l| serde_json::from_str::<Report>(l).ok());
     match (report, code) {
         (Some(r), _) => Outcome::Report(r),
-        (None, Some(255)) => Outcome::Failed(format!("ssh failed: {}", tail(stderr))),
+        (None, Some(255)) => Outcome::Unknown(format!("ssh failed: {}", tail(stderr))),
         (None, Some(124)) | (None, Some(137)) => Outcome::Failed(format!("the probe did not finish on the host in {REMOTE_TIMEOUT_SECS} s")),
-        (None, c) => Outcome::Failed(format!("no report (exit {}): {}", c.map(|c| c.to_string()).unwrap_or_else(|| "by signal".into()), tail(stderr))),
+        (None, c) => Outcome::Unknown(format!("no report (exit {}): {}", c.map(|c| c.to_string()).unwrap_or_else(|| "by signal".into()), tail(stderr))),
     }
 }
 
@@ -750,16 +775,16 @@ pub fn run_probe(ssh: &str, host: &str, mode: Mode, deadline: Instant) -> Outcom
     }
     let child = match cmd.spawn() {
         Ok(c) => c,
-        Err(e) => return Outcome::Failed(format!("could not start {ssh}: {e}")),
+        Err(e) => return Outcome::Unknown(format!("could not start {ssh}: {e}")),
     };
     let pgid = child.id() as i32;
     let waited = deadline.saturating_duration_since(Instant::now()).as_secs();
     match crate::jobs::wait_child_with_output_bounded_inner(child, pgid, deadline, Duration::from_millis(500), Duration::from_millis(50), Some(MAX_OUTPUT), None, true, true) {
         BoundedSshOutcome::Output(o) => parse_output(o.status.code(), &o.stdout, &o.stderr),
         BoundedSshOutcome::TimedOut => Outcome::Failed(format!("no answer over SSH in {waited} s")),
-        BoundedSshOutcome::OutputExceeded { stream } => Outcome::Failed(format!("the probe printed more than {} KiB on {stream}", MAX_OUTPUT / 1024)),
-        BoundedSshOutcome::SpawnFailed(e) => Outcome::Failed(format!("could not start {ssh}: {e}")),
-        BoundedSshOutcome::Interrupted(sig) => Outcome::Failed(format!("interrupted by signal {sig}")),
+        BoundedSshOutcome::OutputExceeded { stream } => Outcome::Unknown(format!("the probe printed more than {} KiB on {stream}", MAX_OUTPUT / 1024)),
+        BoundedSshOutcome::SpawnFailed(e) => Outcome::Unknown(format!("could not start {ssh}: {e}")),
+        BoundedSshOutcome::Interrupted(sig) => Outcome::Unknown(format!("interrupted by signal {sig}")),
     }
 }
 
@@ -793,7 +818,7 @@ fn numbers(st: &HostState) -> String {
         (None, _) => "no time".into(),
     };
     let mut s = format!(
-        "nvidia-smi {}, CUDA init {}, {} dmesg hang line(s) in the last hour ({} known-noise lines not counted)",
+        "nvidia-smi {}, CUDA init {}, {} dmesg hang line(s) in the last hour (context only; {} known-noise lines left out)",
         with_base(m.nvidia_smi_ms, median(&st.baseline.nvidia_smi_ms)),
         with_base(m.cuda_init_ms, median(&st.baseline.cuda_init_ms)),
         m.hang_lines_1h,
@@ -814,11 +839,21 @@ pub fn message(t: &Transition, peer: &str, now_ms: i64) -> Owed {
     let (alert, subject, body) = match t.change {
         Change::Degraded => {
             let evidence = st.streak_findings.iter().map(|f| format!("- {}", f.text)).collect::<Vec<_>>().join("\n");
+            let m = st.metrics.clone().unwrap_or_default();
+            let context = if m.hang_latest.is_empty() {
+                String::new()
+            } else {
+                format!(
+                    "\n\nContext, not counted: {} dmesg hang line(s) in the last hour, the latest:\n{}",
+                    m.hang_lines_1h,
+                    m.hang_latest.iter().map(|l| format!("  {l}")).collect::<Vec<_>>().join("\n")
+                )
+            };
             (
                 true,
                 format!("Host health degraded: {}", t.host),
                 format!(
-                    "{host}: degraded. {ENTER_AFTER} probes in a row found trouble.\n\nEvidence:\n{evidence}\n\nLast probe: {}.\n\nNothing is restarted automatically. Jobs on {host} may run slower than usual until someone looks at it.\n\nThe probe runs every {PROBE_EVERY_MINS} min over SSH. Degraded after {ENTER_AFTER} bad probes in a row; clear after {CLEAR_AFTER} clean ones. One alert per episode; a note follows when it clears.",
+                    "{host}: degraded. {ENTER_AFTER} probes in a row found trouble.\n\nEvidence:\n{evidence}{context}\n\nLast probe: {}.\n\nNothing is restarted automatically. Jobs on {host} may run slower than usual until someone looks at it.\n\nThe probe runs every {PROBE_EVERY_MINS} min over SSH. Degraded after {ENTER_AFTER} bad probes in a row; clear after {CLEAR_AFTER} clean ones. One alert per episode; a note follows when it clears.",
                     numbers(st),
                     host = t.host
                 ),
@@ -930,7 +965,7 @@ fn run_all(ssh: &str, jobs: &[(String, Mode)]) -> Vec<Outcome> {
                     sc.spawn(move || run_probe(ssh, host, *mode, Instant::now() + wait))
                 })
                 .collect();
-            handles.into_iter().map(|h| h.join().unwrap_or_else(|_| Outcome::Failed("the probe thread panicked".into()))).collect()
+            handles.into_iter().map(|h| h.join().unwrap_or_else(|_| Outcome::Unknown("the probe thread panicked".into()))).collect()
         });
         out.extend(got);
     }
@@ -1018,7 +1053,7 @@ pub fn tick(ws: &Workspace, conn: &Connection, ssh: &str, held: &mut BTreeMap<St
         }
         let note = note.or_else(|| match &outcome {
             Outcome::Report(r) => r.bench.as_ref().and_then(|b| b.skipped.clone()),
-            Outcome::Failed(_) => None,
+            Outcome::Failed(_) | Outcome::Unknown(_) => None,
         });
         if let Some(t) = record(ws, conn, host, &outcome, note, Utc::now().timestamp_millis(), send)? {
             changes.push(t);
@@ -1111,6 +1146,9 @@ pub struct HealthView {
     pub bench: Option<BenchView>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub bench_note: Option<String>,
+    /// Why the last probe gave no answer about the GPU (counted neither way). Absent when it answered.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unknown: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub uptime_s: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1138,6 +1176,7 @@ pub fn view(st: &HostState, now_ms: i64) -> (String, HealthView) {
         },
         bench: st.bench.as_ref().map(|r| BenchView { at: iso(r.at_ms), ctx_ms: r.ctx_ms, sync_us: r.sync_us, dtod_gbps: r.dtod_gbps, htod_gbps: r.htod_gbps, bad: r.bad.clone() }),
         bench_note: st.bench_note.clone(),
+        unknown: st.unknown.clone(),
         uptime_s: st.uptime_s,
         boot_id: st.boot_id.clone(),
         probe_every_mins: PROBE_EVERY_MINS,
