@@ -125,8 +125,9 @@ pub struct Owed {
     pub operator_sent: bool,
 }
 
-/// Everything kept between passes, as one `schema_meta` value: `{"version": 2, "hosts": {..}, "outbox": [..]}`.
-/// The first form of this value was the hosts map alone, with no version. `load_saved` reads both.
+/// Everything kept between passes, as one `schema_meta` value: `{"version": 1, "hosts": {..}, "outbox": [..]}`.
+/// Only this form is read. A value that is not this form (damaged, or from another version) is not converted: the
+/// check logs it once and starts from nothing, which costs at most one new 30 minute wait and one repeated alert.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Saved {
     pub version: u32,
@@ -136,7 +137,7 @@ pub struct Saved {
     pub outbox: Vec<Owed>,
 }
 
-pub const SAVED_VERSION: u32 = 2;
+pub const SAVED_VERSION: u32 = 1;
 
 impl Default for Saved {
     fn default() -> Self {
@@ -351,24 +352,18 @@ fn open_read_only(path: &Path) -> Result<Connection> {
     Ok(ext)
 }
 
-fn load_saved(conn: &Connection) -> Saved {
-    get_meta(conn, STATE_KEY).map(|s| parse_saved(&s)).unwrap_or_default()
+/// The saved value, or nothing kept if there is none. `Err` with the reason when a value is there but is not this
+/// version's form.
+pub fn parse_saved(raw: &str) -> std::result::Result<Saved, String> {
+    let saved: Saved = serde_json::from_str(raw).map_err(|e| e.to_string())?;
+    if saved.version != SAVED_VERSION {
+        return Err(format!("version {} is not {SAVED_VERSION}", saved.version));
+    }
+    Ok(saved)
 }
 
-/// Read the saved value in either form. This form is told by its version number, never by its keys, because the
-/// first form's keys are host names (a host could be called "hosts"). The first form keeps its open episodes and who
-/// was alerted, with nothing owed. Anything else that cannot be read starts empty.
-pub fn parse_saved(raw: &str) -> Saved {
-    let Ok(v) = serde_json::from_str::<serde_json::Value>(raw) else { return Saved::default() };
-    if v.get("version").and_then(|n| n.as_u64()) == Some(SAVED_VERSION as u64) {
-        if let Ok(saved) = serde_json::from_value::<Saved>(v.clone()) {
-            return saved;
-        }
-    }
-    match serde_json::from_value::<State>(v) {
-        Ok(hosts) => Saved { hosts, ..Default::default() },
-        Err(_) => Saved::default(),
-    }
+fn load_saved(conn: &Connection) -> std::result::Result<Saved, String> {
+    get_meta(conn, STATE_KEY).map(|s| parse_saved(&s)).unwrap_or_else(|| Ok(Saved::default()))
 }
 
 struct Cached {
@@ -410,7 +405,14 @@ pub fn evaluate_at(ws: &Workspace, conn: &Connection, ext_path: &Path, now_ms: i
 /// `evaluate_at` with the mail system given by the caller.
 pub fn evaluate_with(ws: &Workspace, conn: &Connection, ext_path: &Path, now_ms: i64, send: &mut dyn FnMut(&Outgoing) -> Result<()>) -> Result<Vec<Transition>> {
     let samples = read_samples(&open_read_only(ext_path)?, now_ms)?;
-    let prev = load_saved(conn);
+    // A saved value that cannot be read is said once, here, and replaced below by what this pass finds.
+    let (prev, unreadable) = match load_saved(conn) {
+        Ok(saved) => (saved, false),
+        Err(why) => {
+            append_swarm_log(ws, "WARN", "telemetry", &format!("saved cadence state could not be read ({why}); starting from nothing"));
+            (Saved::default(), true)
+        }
+    };
     let (hosts, health, changes) = step(&samples, &prev.hosts, now_ms);
     let mut next = Saved { version: SAVED_VERSION, hosts, outbox: prev.outbox.clone() };
     if !changes.is_empty() {
@@ -436,7 +438,7 @@ pub fn evaluate_with(ws: &Workspace, conn: &Connection, ext_path: &Path, now_ms:
     });
     // The new state and what is owed are saved before anything is sent. If this fails, nothing was sent and the next
     // pass finds the same changes again.
-    if next != prev {
+    if next != prev || unreadable {
         set_meta(conn, STATE_KEY, &serde_json::to_string(&next)?)?;
     }
     save(ws, &health, true);
@@ -531,7 +533,7 @@ pub fn health(ws: &Workspace, conn: &Connection) -> Vec<HostHealth> {
     }
     let now_ms = Utc::now().timestamp_millis();
     let Ok(samples) = open_read_only(&path).and_then(|ext| read_samples(&ext, now_ms)) else { return Vec::new() };
-    let (_, health, _) = step(&samples, &load_saved(conn).hosts, now_ms);
+    let (_, health, _) = step(&samples, &load_saved(conn).unwrap_or_default().hosts, now_ms);
     save(ws, &health, false);
     health
 }

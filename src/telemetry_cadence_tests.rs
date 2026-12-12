@@ -124,7 +124,7 @@ fn degraded_h() -> State {
 }
 
 fn saved_state(conn: &Connection) -> Saved {
-    load_saved(conn)
+    load_saved(conn).expect("the saved state is readable")
 }
 
 #[test]
@@ -394,48 +394,62 @@ fn a_host_that_left_the_db_is_dropped_from_the_state() {
 }
 
 #[test]
-fn the_saved_state_reads_its_first_form_and_survives_a_damaged_value() {
-    let (_d, ws, conn, ext) = test_ws_and_db();
-    assert_eq!(saved_state(&conn), Saved::default());
-    assert_eq!(Saved::default().version, SAVED_VERSION);
-    for bad in ["not json", "[]", "7", "null", r#"{"version":2,"hosts":7}"#, r#"{"h":7}"#, r#"{"version":99,"hosts":{"h":{"status":"degraded"}}}"#] {
+fn a_saved_value_that_is_not_this_form_is_logged_once_and_replaced() {
+    // No earlier form of this value was ever deployed, so none is converted. Whatever is not this form is dropped.
+    let unreadable = [
+        "not json", "", "[]", "7", "null", "{}",
+        r#"{"version":1,"hosts":7}"#,
+        r#"{"version":1,"hosts":{"h":{"status":7}}}"#,
+        r#"{"version":2,"hosts":{"h":{"status":"degraded","since_ms":5}},"outbox":[]}"#,
+        // Forms this branch had before review: the hosts map alone, and hosts with an outbox but no version.
+        r#"{"oliver":{"status":"degraded","since_ms":1000,"baseline":180.0,"missing_alerted":false,"alerted_peer":"claude"}}"#,
+        r#"{"hosts":{"oliver":{"status":"degraded","since_ms":1000}},"outbox":[]}"#,
+    ];
+    for bad in unreadable {
+        assert!(parse_saved(bad).is_err(), "{bad}");
+    }
+    let good = Saved { hosts: State::from([("h".to_string(), HostState { status: "degraded".into(), since_ms: 5, ..Default::default() })]), ..Default::default() };
+    assert_eq!(good.version, SAVED_VERSION);
+    assert_eq!(parse_saved(&serde_json::to_string(&good).unwrap()), Ok(good));
+
+    for bad in unreadable {
+        let (_d, ws, conn, ext) = test_ws_and_db();
+        slow_oliver(&ext);
+        assert_eq!(saved_state(&conn), Saved::default(), "no value yet is not an error");
         set_meta(&conn, STATE_KEY, bad).unwrap();
-        assert_eq!(saved_state(&conn), Saved::default(), "{bad}");
+        let warnings = || std::fs::read_to_string(&ws.swarm_log_path).unwrap_or_default().matches("saved cadence state could not be read").count();
+        // The page's reading (it reads the clock, so its result is not checked here) uses nothing kept, and neither
+        // logs nor writes.
+        let _ = health(&ws, &conn);
+        assert!(load_saved(&conn).is_err());
+        assert_eq!((warnings(), get_meta(&conn, STATE_KEY).as_deref()), (0, Some(bad)));
+        // The first pass says so once, starts from nothing and writes this form. The next pass says nothing.
+        assert!(evaluate_at(&ws, &conn, &ext, NOW).unwrap().is_empty(), "{bad}");
+        assert_eq!(warnings(), 1, "{bad}");
+        let s = saved_state(&conn);
+        assert_eq!((s.version, s.hosts["oliver"].status.as_str(), s.hosts["oliver"].turning_since_ms, s.outbox.len()), (SAVED_VERSION, "ok", NOW, 0), "{bad}");
+        assert!(evaluate_at(&ws, &conn, &ext, NOW + 5 * MIN_MS).unwrap().is_empty());
+        assert_eq!(warnings(), 1, "{bad}");
+        // The cost: the 30 minutes are counted again from this pass, and the host is then alerted as new.
+        for m in [10, 15, 20, 25] {
+            assert!(evaluate_at(&ws, &conn, &ext, NOW + m * MIN_MS).unwrap().is_empty());
+        }
+        assert_eq!(evaluate_at(&ws, &conn, &ext, NOW + 30 * MIN_MS).unwrap().len(), 1);
+        assert_eq!((mail_rows(&conn).len(), warnings()), (2, 1));
     }
-    // This form.
-    set_meta(&conn, STATE_KEY, r#"{"version":2,"hosts":{"h":{"status":"degraded","since_ms":5}}}"#).unwrap();
-    let s = saved_state(&conn);
-    assert_eq!(s.hosts["h"], HostState { status: "degraded".into(), since_ms: 5, ..Default::default() });
-    assert!(s.outbox.is_empty());
-    assert_eq!(parse_saved(&serde_json::to_string(&s).unwrap()), s, "what is written is read back the same");
+}
 
-    // The first form was the hosts map alone (review 2238). Its open episodes, their baselines and who was alerted
-    // are kept, even for a host called "hosts" or "version".
-    let first = r#"{"oliver":{"status":"degraded","since_ms":1000,"baseline":180.0,"missing_alerted":false,"alerted_peer":"claude"},
-        "hosts":{"status":"missing","since_ms":2000,"baseline":null,"missing_alerted":true},
-        "version":{"status":"ok","since_ms":0,"baseline":null,"missing_alerted":false}}"#;
-    let s = parse_saved(first);
-    assert_eq!(s.version, SAVED_VERSION);
-    assert_eq!(s.hosts.keys().map(String::as_str).collect::<Vec<_>>(), ["hosts", "oliver", "version"]);
-    assert_eq!(s.hosts["oliver"], HostState { status: "degraded".into(), since_ms: 1000, baseline: Some(180.0), alerted_peer: Some("claude".into()), ..Default::default() });
-    assert!(s.hosts["hosts"].missing_alerted && s.outbox.is_empty());
-
-    // An upgrade in the middle of an episode: oliver was already degraded and alerted under the first form. The first
-    // pass of this version keeps the episode (no second alert, no new 30 minute wait) and writes this form.
-    slow_oliver(&ext);
-    set_meta(&conn, STATE_KEY, &format!(r#"{{"oliver":{{"status":"degraded","since_ms":{},"baseline":180.0,"missing_alerted":false,"alerted_peer":"claude"}}}}"#, NOW - 20 * MIN_MS)).unwrap();
-    assert!(evaluate_at(&ws, &conn, &ext, NOW).unwrap().is_empty());
-    assert!(mail_rows(&conn).is_empty());
-    assert_eq!(status_of(&health(&ws, &conn), "oliver"), "degraded");
-    let raw: serde_json::Value = serde_json::from_str(&get_meta(&conn, STATE_KEY).unwrap()).unwrap();
-    assert_eq!(raw["version"], 2);
-    assert_eq!((&raw["hosts"]["oliver"]["status"], &raw["hosts"]["oliver"]["since_ms"], &raw["hosts"]["oliver"]["alerted_peer"]), (&serde_json::json!("degraded"), &serde_json::json!(NOW - 20 * MIN_MS), &serde_json::json!("claude")));
-    // Its recovery note then goes to the coordinator the first form recorded.
-    for m in [45, 50, 55, 60, 65, 70] {
-        evaluate_at(&ws, &conn, &ext, NOW + m * MIN_MS).unwrap();
+#[test]
+fn a_reading_that_changes_nothing_still_replaces_an_unreadable_value() {
+    // With no hosts at all the new state equals the empty one; the bad value must still be replaced, or it would be
+    // logged on every pass.
+    let (_d, ws, conn, ext) = test_ws_and_db();
+    set_meta(&conn, STATE_KEY, "not json").unwrap();
+    for m in [0, 1, 2] {
+        assert!(evaluate_at(&ws, &conn, &ext, NOW + m * MIN_MS).unwrap().is_empty());
     }
-    let rows = mail_rows(&conn);
-    assert_eq!(rows.iter().map(|r| (r.0.as_str(), r.1.as_str(), r.4.as_str())).collect::<Vec<_>>(), [("watchdog", "claude", "GPU telemetry recovered: maxq"), ("claude", "operator", "[GPU telemetry — automated] GPU telemetry recovered: maxq")]);
+    assert_eq!(std::fs::read_to_string(&ws.swarm_log_path).unwrap_or_default().matches("saved cadence state could not be read").count(), 1);
+    assert_eq!(saved_state(&conn), Saved::default());
 }
 
 #[test]
