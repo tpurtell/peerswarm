@@ -38887,6 +38887,34 @@ fn test_item700_operator_mail_is_chat_only_and_system_alerts_take_no_replies() {
     later_alert();
     assert!(!thread().awaiting_reply, "an alert after claude answered does not start the thread waiting");
 
+    // Review 2531: automated mail from before #700 is stored from operator. A legacy audit (request) and a legacy job
+    // alert after claude's answer, then a new system alert, are not the operator waiting on claude; only chat is.
+    for (kind, subject) in [("request", "Board drift audit: legacy"), ("alert", "Durable job #1 'x' FAILED (exit=1)")] {
+        conn.execute(
+            "INSERT INTO messages (thread_id, from_peer, to_peer, kind, priority, subject, body, created_at)
+             VALUES ('thr-legacy', 'operator', 'claude', ?1, 'high', ?2, 'b', '2026-12-12T00:00:00Z')",
+            rusqlite::params![kind, subject],
+        )
+        .unwrap();
+        assert!(!thread().awaiting_reply, "a legacy operator-sent {kind} does not leave the thread waiting");
+    }
+    later_alert();
+    let th = thread();
+    assert_eq!(th.last_from.as_deref(), Some("system"));
+    assert!(!th.awaiting_reply, "legacy automated mail plus a new system alert is not the operator waiting");
+    say("operator", "claude");
+    assert!(thread().awaiting_reply, "operator chat still starts the wait");
+    // A peer whose only operator-thread mail is one legacy automated alert is not being waited on.
+    conn.execute(
+        "INSERT INTO messages (thread_id, from_peer, to_peer, kind, priority, subject, body, created_at)
+         VALUES ('thr-legacy', 'operator', 'agy', 'alert', 'high', 'Crash loop: agy auto-restart halted', 'b', '2026-12-12T00:00:00Z')",
+        [],
+    )
+    .unwrap();
+    let agy = operator::load_operator_chat_overview(&ws, &conn).unwrap().threads["agy"].clone();
+    assert_eq!(agy.last_from.as_deref(), Some("operator"));
+    assert!(!agy.awaiting_reply, "only a legacy operator-sent alert: not waiting on agy");
+
     // 5. `ask create` still makes a real Ask.
     let ask = operator::create_ask(
         &ws,

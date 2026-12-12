@@ -1126,11 +1126,12 @@ pub fn load_operator_chat_overview(
             )
             .optional()?;
 
-        // Waiting on the peer: the newest message between the operator and the peer is the operator's. A `system`
-        // alert that came after it changes neither way (#700 review 2521).
+        // Waiting on the peer: the operator's newest chat to the peer is newer than the peer's newest message to the
+        // operator. Only chat counts: a `system` alert (#700 review 2521), or automated mail stored from `operator`
+        // before #700 (an alert, request, assign, ...; review 2531), never leaves a thread waiting.
         let awaiting_reply = conn
             .query_row(
-                "SELECT (SELECT MAX(id) FROM messages WHERE from_peer = 'operator' AND to_peer = ?1)
+                "SELECT (SELECT MAX(id) FROM messages WHERE from_peer = 'operator' AND to_peer = ?1 AND kind = 'chat')
                       > COALESCE((SELECT MAX(id) FROM messages WHERE from_peer = ?1 AND to_peer = 'operator'), 0)",
                 params![peer_id],
                 |r| r.get::<_, Option<bool>>(0),
