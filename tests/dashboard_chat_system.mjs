@@ -116,7 +116,25 @@ const tagOf = (b) => { const m = /<(div|span) class="bub-w">([\s\S]*?)<\/\1>/.ex
   const newId = (mark) => vm.runInNewContext(cut('function chatNewId(peer, messages) {', 'function chatPlace(') + '\nchatNewId("codex", MSGS)', { CHAT_NEW: { codex: mark }, MSGS: fromSystem, Number });
   assert.equal(newId(9101), 9104, 'a system alert is not the first new message from the coordinator');
   assert.equal(newId(9100), 9101);
-  assert.match(page, /if \(CHAT_PEER !== peer && m\.from !== 'operator' && m\.system !== true\) toast\(/, 'no toast for a system alert');
+  // The page's own handler for a live chat event (review 2521): run it while another thread is open, with a toast spy.
+  const handlerSrc = cut("es.addEventListener('chat', (e) => {", '  es.onerror = () => {').trim();
+  const live = (msg, open = 'agy') => {
+    const toasts = [], drawn = [];
+    const es = { addEventListener: (name, fn) => { if (name === 'chat') es.chat = fn; } };
+    vm.runInNewContext(handlerSrc, {
+      es, CHAT: { codex: { messages: [], _last: 0 } }, CHAT_PEER: open, JSON, Array,
+      renderChat: () => drawn.push('render'), markChatRead: () => drawn.push('read'), openChat() {},
+      toast: (text, o) => toasts.push([text, o && o.action]), mdPlain: (t) => String(t ?? ''), mdFirst: (t) => String(t ?? '').split('\n')[0],
+    });
+    es.chat({ data: JSON.stringify({ peer: 'codex', message: msg }) });
+    return { toasts, drawn };
+  };
+  const alertNow = live({ ...fromSystem[1] });
+  assert.deepEqual(alertNow.toasts, [], 'a system alert in another thread raises no toast');
+  const reply = live({ ...fromSystem[3] });
+  assert.deepEqual(reply.toasts, [['codex: Rerunning it.', 'Open']], 'a coordinator reply in another thread still does');
+  assert.deepEqual(live({ ...base, id: 9105, from: 'operator', to: 'codex', kind: 'chat', body: 'from another device', created_at: at(5) }).toasts, [], 'nor what the operator typed');
+  assert.deepEqual(live({ ...fromSystem[1] }, 'codex'), { toasts: [], drawn: ['render', 'read'] }, 'in the open thread an alert is drawn, never toasted');
 }
 
 // ---- 1b. A system message is closed until its strip is pressed (TJ #20486) ----

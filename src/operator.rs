@@ -1126,8 +1126,20 @@ pub fn load_operator_chat_overview(
             )
             .optional()?;
 
+        // Waiting on the peer: the newest message between the operator and the peer is the operator's. A `system`
+        // alert that came after it changes neither way (#700 review 2521).
+        let awaiting_reply = conn
+            .query_row(
+                "SELECT (SELECT MAX(id) FROM messages WHERE from_peer = 'operator' AND to_peer = ?1)
+                      > COALESCE((SELECT MAX(id) FROM messages WHERE from_peer = ?1 AND to_peer = 'operator'), 0)",
+                params![peer_id],
+                |r| r.get::<_, Option<bool>>(0),
+            )
+            .optional()?
+            .flatten()
+            .unwrap_or(false);
+
         let summary = if let Some((mid, from, created_at, subj, body, ctx_json)) = last {
-            let awaiting_reply = from == "operator";
             let stored_ctx = crate::context::parse_context_refs_json(ctx_json.as_deref());
             OperatorChatThreadSummary {
                 thread_id: format!("op-{peer_id}"),

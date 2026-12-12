@@ -140,13 +140,6 @@ pub fn send_mail_with_attachments_and_context(
         );
     }
 
-    if AUTOMATED_SENDERS.contains(&input.to_target) {
-        bail!("{}", automated_sender_refusal(input.to_target));
-    }
-    if input.to_target == "operator" && input.kind != "chat" {
-        bail!("{}", operator_mail_refusal(input.kind));
-    }
-
     let mut warnings = Vec::new();
     let mut routed_body_prefix: Option<String> = None;
 
@@ -197,7 +190,8 @@ pub fn send_mail_with_attachments_and_context(
             }
         }
         other => {
-            if !ws.config.peers.contains_key(other) && other != "operator" {
+            // `system` and `watchdog` pass here so that the check below refuses them with its guidance.
+            if !ws.config.peers.contains_key(other) && other != "operator" && !AUTOMATED_SENDERS.contains(&other) {
                 bail!(
                     "unknown recipient '{}' (expected: master, steward, all, operator, or peer: {})",
                     other,
@@ -210,6 +204,15 @@ pub fn send_mail_with_attachments_and_context(
 
     if recipients.is_empty() {
         bail!("no recipients resolved for '{}'", input.to_target);
+    }
+    // Checked on the resolved recipients, so `all`, `master` and `steward` cannot reach them either (review 2521).
+    for recipient in &recipients {
+        if AUTOMATED_SENDERS.contains(&recipient.as_str()) {
+            bail!("{}", automated_sender_refusal(recipient));
+        }
+        if recipient == "operator" && input.kind != "chat" {
+            bail!("{}", operator_mail_refusal(input.kind));
+        }
     }
 
     let effective_body: std::borrow::Cow<'_, str> = match &routed_body_prefix {
@@ -1099,6 +1102,69 @@ model = "gemini-4-neon-xhigh"
         h.join().unwrap();
         assert!(payload.woken);
         assert_eq!(payload.unread_messages.len(), 1);
+    }
+
+    /// #700 review 2521: the recipient checks apply to who a route resolves to, so a configured peer that happens to be
+    /// named `system`, `watchdog` or `operator` cannot be reached through `all`, `master` or `steward` either.
+    #[test]
+    fn test_item700_routes_cannot_reach_refused_recipients() {
+        let make_ws = |master: &str, extra: &str| {
+            let tmp = tempfile::tempdir().unwrap();
+            let repo = tmp.path().join("repo");
+            std::fs::create_dir_all(repo.join("peerswarm.state/work")).unwrap();
+            let peer = |id: &str| format!("\n[peers.{id}]\ncli = \"codex\"\nvendor = \"openai\"\nmodel = \"gpt-6.2-sol\"\n");
+            let toml = format!(
+                "[project]\nname = \"mail-700-test\"\nmaster = \"{master}\"\n\n[health]\nauto_nudge_on_mail = false\n{}{}{}",
+                peer("agy"),
+                peer("codex"),
+                peer(extra)
+            );
+            std::fs::write(repo.join("peerswarm.toml"), toml).unwrap();
+            let ws = Workspace::load_from_root(repo).unwrap();
+            let conn = crate::db::open_workspace_db(&ws).unwrap();
+            (tmp, ws, conn)
+        };
+        let input = |from: &'static str, to: &'static str, kind: &'static str| SendMailInput {
+            from_peer: from,
+            to_target: to,
+            kind,
+            priority: "normal",
+            subject: "s",
+            body: "b",
+            item_id: None,
+            tier_hint: None,
+            thread_id: None,
+            artifact_path: None,
+            allow_nudge: false,
+        };
+        let stored = |conn: &Connection| -> i64 { conn.query_row("SELECT COUNT(*) FROM messages", [], |r| r.get(0)).unwrap() };
+
+        for name in ["system", "watchdog"] {
+            let (_tmp, ws, conn) = make_ws("agy", name);
+            let err = send_mail(&ws, &conn, input("agy", "all", "request")).unwrap_err().to_string();
+            assert!(err.contains("automated sender"), "--to all reaching '{name}': {err}");
+            assert_eq!(stored(&conn), 0, "nothing is stored for any recipient when one is refused");
+            let (_tmp, ws, conn) = make_ws(name, name);
+            let err = send_mail(&ws, &conn, input("codex", "master", "request")).unwrap_err().to_string();
+            assert!(err.contains("automated sender"), "--to master resolving to '{name}': {err}");
+            let err = send_mail(&ws, &conn, input("codex", name, "chat")).unwrap_err().to_string();
+            assert!(err.contains("automated sender"), "--to {name} directly: {err}");
+            assert_eq!(stored(&conn), 0);
+        }
+
+        let (_tmp, ws, conn) = make_ws("agy", "operator");
+        let err = send_mail(&ws, &conn, input("agy", "all", "status")).unwrap_err().to_string();
+        assert!(err.contains("must be --kind chat"), "--to all reaching 'operator': {err}");
+        assert_eq!(stored(&conn), 0);
+        let (_tmp, ws, conn) = make_ws("operator", "operator");
+        let err = send_mail(&ws, &conn, input("codex", "master", "request")).unwrap_err().to_string();
+        assert!(err.contains("must be --kind chat"), "--to master resolving to 'operator': {err}");
+        assert_eq!(stored(&conn), 0);
+
+        // Ordinary routes are unchanged.
+        let (_tmp, ws, conn) = make_ws("agy", "claude");
+        assert_eq!(send_mail(&ws, &conn, input("agy", "all", "request")).unwrap().messages.len(), 2);
+        assert_eq!(send_mail(&ws, &conn, input("codex", "master", "request")).unwrap().messages[0].to_peer, "agy");
     }
 
     #[test]

@@ -1156,7 +1156,7 @@ fn has_unread_board_audit_mail(conn: &Connection, peer_id: &str) -> bool {
         "SELECT COUNT(*) FROM messages
          WHERE to_peer = ?1
            AND acked_at IS NULL
-           AND from_peer = 'system'
+           AND from_peer IN ('system', 'operator') -- 'operator': audits sent before #700, still unread after an upgrade
            AND (subject LIKE 'Board drift audit:%' OR subject LIKE 'Periodic PM audit:%')",
         params![peer_id],
         |r| r.get::<_, i64>(0),
@@ -1639,6 +1639,61 @@ model = "gpt-6.2-sol"
             rep.handoff_candidates
         );
         assert!(rep.drift_triggers_poke);
+    }
+
+    /// #700 review 2521: audits sent before #700 are stored from 'operator'. One still unread after the upgrade must
+    /// hold back the next audit to that peer, as one from 'system' does; mail from anyone else with the same subject
+    /// does not.
+    #[test]
+    fn unread_audit_sent_before_700_still_holds_back_the_next_one() {
+        let (_dir, ws, conn) = test_ws_and_db();
+        let t0 = Utc::now();
+        let iso = |dt: DateTime<Utc>| dt.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let reset_far = iso(t0 + ChronoDuration::hours(120));
+        for p in ["agy", "claude", "codex"] {
+            conn.execute(
+                "UPDATE accounts SET weekly_remaining_pct=80.0, weekly_resets_at=?1, last_checked_at=?2 WHERE peer_id=?3",
+                params![reset_far, iso(t0), p],
+            )
+            .unwrap();
+        }
+        assert!(evaluate_board_audit_poke_at(&ws, &conn, t0).unwrap().is_none());
+        let t_active = t0 + ChronoDuration::hours(8);
+        for i in 1..=3 {
+            conn.execute(
+                "INSERT INTO items (id, title, kind, status, priority, tier, owner_peer, labels, created_at, updated_at)
+                 VALUES (?1, 'Clean open work', 'task', 'open', 'p2', 'standard', 'codex', '', ?2, ?2)",
+                params![500 + i, iso(t_active - ChronoDuration::minutes(10))],
+            )
+            .unwrap();
+        }
+        let old_audit = |from: &str| -> i64 {
+            conn.execute(
+                "INSERT INTO messages (thread_id, from_peer, to_peer, kind, priority, subject, body, created_at)
+                 VALUES ('thr-old', ?1, 'agy', 'request', 'normal', 'Periodic PM audit: earlier sweep', 'b', ?2)",
+                params![from, iso(t0)],
+            )
+            .unwrap();
+            conn.last_insert_rowid()
+        };
+        let ack = |id: i64| {
+            conn.execute("UPDATE messages SET acked_at = ?1 WHERE id = ?2", params![iso(t_active), id]).unwrap();
+        };
+
+        let legacy = old_audit("operator");
+        assert!(
+            evaluate_board_audit_poke_at(&ws, &conn, t_active).unwrap().is_none(),
+            "an unread audit sent before #700 (from operator) holds back the next one"
+        );
+        ack(legacy);
+        let current = old_audit("system");
+        assert!(evaluate_board_audit_poke_at(&ws, &conn, t_active).unwrap().is_none(), "so does one from system");
+        ack(current);
+        old_audit("codex");
+        let per = evaluate_board_audit_poke_at(&ws, &conn, t_active)
+            .unwrap()
+            .expect("with no unread audit left (a peer's mail is not one), the periodic sweep fires");
+        assert_eq!(per.target_peer, "agy");
     }
 
     #[test]

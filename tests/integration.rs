@@ -38865,10 +38865,27 @@ fn test_item700_operator_mail_is_chat_only_and_system_alerts_take_no_replies() {
     let hist = operator::load_chat_history(&ws, &conn, "claude", 50, None).unwrap();
     let shown = hist.messages.iter().find(|m| m.id == alert.messages[0].id).expect("system alert is in the chat");
     assert!(shown.system, "a system alert is shown as a system message");
-    let overview = operator::load_operator_chat_overview(&ws, &conn).unwrap();
-    let th = &overview.threads["claude"];
-    assert_eq!(th.last_message_id, Some(alert.messages[0].id));
-    assert!(!th.awaiting_reply, "an automated alert is not the operator waiting on a reply");
+    let thread = || operator::load_operator_chat_overview(&ws, &conn).unwrap().threads["claude"].clone();
+    assert_eq!(thread().last_message_id, Some(alert.messages[0].id));
+    assert!(!thread().awaiting_reply, "an automated alert is not the operator waiting on a reply");
+
+    // Review 2521: an alert that comes after an unanswered operator message keeps the thread waiting on claude, and
+    // one that comes after claude answered does not start it waiting.
+    let say = |from: &'static str, to: &'static str| {
+        mail::send_mail(&ws, &conn, mail::SendMailInput { allow_nudge: false, ..input(from, to, "chat") }).unwrap().messages[0].id
+    };
+    let later_alert = || mail::send_mail(&ws, &conn, input(mail::SYSTEM_SENDER, "claude", "alert")).unwrap().messages[0].id;
+    say("operator", "claude");
+    assert!(thread().awaiting_reply, "the operator asked claude something");
+    let a2 = later_alert();
+    let th = thread();
+    assert_eq!(th.last_message_id, Some(a2), "the alert is still the newest message shown");
+    assert_eq!(th.last_from.as_deref(), Some("system"));
+    assert!(th.awaiting_reply, "an alert after an unanswered operator message keeps the thread waiting on claude");
+    say("claude", "operator");
+    assert!(!thread().awaiting_reply, "claude answered");
+    later_alert();
+    assert!(!thread().awaiting_reply, "an alert after claude answered does not start the thread waiting");
 
     // 5. `ask create` still makes a real Ask.
     let ask = operator::create_ask(
