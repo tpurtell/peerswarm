@@ -540,6 +540,16 @@ pub fn assess(prev: &HostState, outcome: &Outcome, now_ms: i64) -> (Vec<Finding>
     (out, Some(metrics), bench, ran.is_some())
 }
 
+/// One probe's result as `peerswarm host-health --probe` prints it: `unknown` (no answer about the GPU), `bad` (a
+/// finding) or `clean`.
+pub fn verdict(outcome: &Outcome, findings: &[Finding]) -> &'static str {
+    match outcome {
+        Outcome::Unknown(_) => "unknown",
+        _ if !findings.is_empty() => "bad",
+        _ => "clean",
+    }
+}
+
 /// One probe's effect on a host's state, and the episode change it makes, if any. Pure.
 pub fn step(host: &str, prev: &HostState, outcome: &Outcome, now_ms: i64) -> (HostState, Option<Transition>) {
     if let Outcome::Unknown(why) = outcome {

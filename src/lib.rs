@@ -3159,12 +3159,19 @@ pub fn run(cli: Cli) -> Result<i32> {
                 host_health::Outcome::Failed(why) => serde_json::json!({ "failed": why }),
                 host_health::Outcome::Unknown(why) => serde_json::json!({ "unknown": why }),
             };
+            // An unknown probe (no answer about the GPU) is never shown as clean: its own result and exit status 2.
+            let result = host_health::verdict(&outcome, &findings);
             let out = serde_json::json!({
-                "host": host, "bad": !findings.is_empty(), "findings": findings.iter().map(|f| &f.text).collect::<Vec<_>>(),
+                "host": host, "result": result, "bad": result == "bad", "unknown": result == "unknown",
+                "findings": findings.iter().map(|f| &f.text).collect::<Vec<_>>(),
                 "metrics": metrics, "bench": bench_rec, "bench_note": note, "report": report,
             });
             println!("{}", serde_json::to_string_pretty(&out)?);
-            Ok(if findings.is_empty() { 0 } else { 1 })
+            Ok(match result {
+                "clean" => 0,
+                "bad" => 1,
+                _ => 2,
+            })
         }
 
         Commands::HostHealth { .. } => {
@@ -3187,6 +3194,9 @@ pub fn run(cli: Cli) -> Result<i32> {
                         }
                         for e in &v.evidence {
                             println!("  - {e}");
+                        }
+                        if let Some(why) = &v.unknown {
+                            println!("  last probe unknown (counted neither way): {why}");
                         }
                         serde_json::Value::Null
                     }

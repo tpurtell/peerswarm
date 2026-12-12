@@ -915,3 +915,15 @@ fn an_episode_the_old_build_opened_on_dmesg_alone_ends_with_one_quiet_note() {
     }
     assert_eq!(mail_rows(&conn).len(), 2);
 }
+
+#[test]
+fn an_unknown_probe_is_never_reported_clean() {
+    let unknown = Outcome::Unknown("ssh failed: no route to host".into());
+    let (f, _, _, _) = assess(&with_baseline(), &unknown, NOW);
+    assert!(f.is_empty());
+    assert_eq!(verdict(&unknown, &f), "unknown");
+    let clean = Outcome::Report(fresh_boot());
+    assert_eq!(verdict(&clean, &assess(&with_baseline(), &clean, NOW).0), "clean");
+    let slow = Outcome::Failed("no answer over SSH in 110 s".into());
+    assert_eq!(verdict(&slow, &assess(&with_baseline(), &slow, NOW).0), "bad");
+}
