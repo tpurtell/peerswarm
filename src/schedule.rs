@@ -517,11 +517,15 @@ pub fn recommend_peer_with_excludes(
                 reasons.push(format!("wip={wip}/{max_wip} (-{wip_penalty:.1})"));
             }
 
-            // Pending review load penalty when choosing a reviewer
+            // Pending review load penalty when choosing a reviewer (exclude automated OCR
+            // reviews executed via OpenRouter so they never make a peer look artificially busy).
             if matches!(kind, "review" | "design") {
                 let open_reviews: i64 = conn
                     .query_row(
-                        "SELECT COUNT(*) FROM reviews WHERE reviewer_peer = ?1 AND status IN ('pending', 'in_progress')",
+                        "SELECT COUNT(*) FROM reviews
+                         WHERE reviewer_peer = ?1
+                           AND status IN ('pending', 'in_progress')
+                           AND COALESCE(review_engine, 'peer') != 'ocr'",
                         params![peer_id],
                         |r| r.get(0),
                     )
@@ -1907,6 +1911,7 @@ pub fn build_scheduling_poke_plan_at(
             && !is_donor
             && live_exec < eff_max_wip
             && (will_outlast_reset
+                || throttle_override
                 || (standby_exec_bonus > 0.0 && running_subagents == 0)
                 || empty_idle_full);
 
@@ -1947,10 +1952,14 @@ pub fn build_scheduling_poke_plan_at(
                 standby_ready,
                 projected_leftover,
             );
-            let reason = if empty_idle_full && !will_outlast_reset {
-                let ov = if throttle_override { " [throttle override]" } else { "" };
+            let reason = if throttle_override && !will_outlast_reset {
                 format!(
-                    "empty-idle FULL{ov} ({quota_s}, {}, wip={}/{}, subs=0, jobs=0){parked_tag}",
+                    "throttle override active — burn down enabled ({quota_s}, {}, wip={}/{}, subs={}, jobs={}){parked_tag}",
+                    rate_str, active_wip, eff_max_wip, running_subagents, running_jobs
+                )
+            } else if empty_idle_full && !will_outlast_reset {
+                format!(
+                    "empty-idle FULL ({quota_s}, {}, wip={}/{}, subs=0, jobs=0){parked_tag}",
                     rate_str, active_wip, eff_max_wip
                 )
             } else if let Some(hrs) = hours_to_reset {
@@ -6331,6 +6340,51 @@ plan_usd = 500
         let agy = plan.peers.iter().find(|p| p.peer_id == "agy").unwrap();
         assert_eq!(codex.role, "surplus", "empty-idle FULL/override codex must qualify for safety-net wakeup: {}", codex.note);
         assert_eq!(agy.role, "donor", "throttled/MODERATE agy must stay donor even at subs=0: {}", agy.note);
+
+        // Even with 1 running subagent (< max_wip), throttle override keeps codex in `surplus` burn-down mode!
+        conn.execute(
+            "INSERT INTO subagents (id, peer_id, parent_session_id, name, role, model, brief, status, started_at, last_seen_at)
+             VALUES ('codex:w-active', 'codex', 'main', 'active_worker', 'worker', 'gpt-6.3-astra', 'go', 'running', ?1, ?1)",
+            params![now_s],
+        )
+        .unwrap();
+        let plan_busy1 = build_scheduling_poke_plan_at(&ws, &conn, SchedulingPokeKind::PacingSurplus, now, None).unwrap();
+        let codex_busy1 = plan_busy1.peers.iter().find(|p| p.peer_id == "codex").unwrap();
+        assert_eq!(
+            codex_busy1.role, "surplus",
+            "throttle override peer with subs=1 (< max_wip) must remain surplus for burn-down: {}",
+            codex_busy1.note
+        );
+        assert!(codex_busy1.note.contains("throttle override active"));
+
+        // Automated OCR reviews must NOT count as reviewer load in `recommend_peer`, while peer reviews DO.
+        conn.execute(
+            "INSERT INTO reviews (kind, author_peer, reviewer_peer, requested_tier, status, review_engine, created_at, updated_at)
+             VALUES ('code', 'agy', 'codex', 'standard', 'in_progress', 'ocr', ?1, ?1)",
+            params![now_s],
+        )
+        .unwrap();
+        let rec_ocr = recommend_peer_with_excludes(&ws, &conn, "review", "standard", Some("ocr check"), true, &["agy".to_string()]).unwrap();
+        let codex_ocr = rec_ocr.candidates.iter().find(|c| c.peer_id == "codex").unwrap();
+        assert!(
+            !codex_ocr.reasons.iter().any(|r| r.contains("open_reviews=")),
+            "automated OCR review must not penalize reviewer load: {:?}",
+            codex_ocr.reasons
+        );
+
+        conn.execute(
+            "INSERT INTO reviews (kind, author_peer, reviewer_peer, requested_tier, status, review_engine, created_at, updated_at)
+             VALUES ('design', 'agy', 'codex', 'standard', 'pending', 'peer', ?1, ?1)",
+            params![now_s],
+        )
+        .unwrap();
+        let rec_peer = recommend_peer_with_excludes(&ws, &conn, "review", "standard", Some("peer check"), true, &["agy".to_string()]).unwrap();
+        let codex_peer = rec_peer.candidates.iter().find(|c| c.peer_id == "codex").unwrap();
+        assert!(
+            codex_peer.reasons.iter().any(|r| r.contains("open_reviews=1 (-10)")),
+            "human/peer review must still penalize reviewer load: {:?}",
+            codex_peer.reasons
+        );
     }
 
     #[test]
