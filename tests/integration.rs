@@ -17334,9 +17334,9 @@ fn test_text_and_enter_go_to_the_same_agy_pane() {
 }
 
 /// Launch types its startup message into an agy that is already running, and managed restart and crash recovery type
-/// into a new one. Launch and managed restart refuse an open usage screen, say so, and do not report that it was sent.
-/// All three still type on an idle screen. Crash recovery also still types, once, with the panel open: that is a known
-/// limit, and it must not get stuck or cause another restart.
+/// into a new one. All three type on an idle screen. With agy's usage screen open they type nothing (since d0c1338 they
+/// need an idle prompt first): launch and managed restart say so and do not report that it was sent, and crash recovery
+/// keeps waiting without another restart.
 #[test]
 fn test_startup_messages_and_agys_open_usage_screen() {
     let idle = at_bottom(50, &agy_idle_screen());
@@ -17362,7 +17362,7 @@ fn test_startup_messages_and_agys_open_usage_screen() {
                 "launch" => {
                     let out = tmux::launch_peers(&peer.ws, &peer.conn, Some("agy"), false, false, true, true);
                     assert_eq!(tmux::pane_info(&peer.target).unwrap().1, pid, "launch must leave a running agy alone");
-                    if let Err(e) = &out { assert!(e.to_string().contains("agy's usage screen is open"), "{e:#}"); }
+                    if let Err(e) = &out { assert!(open && e.to_string().contains("agy: CLI did not reach an idle prompt within 5s"), "open={open}: {e:#}"); }
                     out.is_ok()
                 }
                 "restart" | "refused" => {
@@ -17380,8 +17380,9 @@ fn test_startup_messages_and_agys_open_usage_screen() {
                     }
                     assert_eq!(tmux::check_and_recover_crashed_peers(&peer.ws, &peer.conn).unwrap(), ["agy"]);
                     let started = Instant::now();
-                    while !peer.log("keys.log").contains("0d") && started.elapsed() < Duration::from_secs(20) { thread::sleep(Duration::from_millis(200)); }
-                    println!("crash recovery, panel open={open}: typed after {:.1}s (limit 5s)", started.elapsed().as_secs_f32());
+                    // It waits for a prompt for longer than this. The panel stays open, so any key by then is wrong.
+                    let limit = Duration::from_secs(if open { 8 } else { 20 });
+                    while !peer.log("keys.log").contains("0d") && started.elapsed() < limit { thread::sleep(Duration::from_millis(200)); }
                     assert!(tmux::check_and_recover_crashed_peers(&peer.ws, &peer.conn).unwrap().is_empty(), "a second restart");
                     peer.log("keys.log").contains("0d")
                 }
@@ -17391,9 +17392,8 @@ fn test_startup_messages_and_agys_open_usage_screen() {
                 assert_eq!((sent, keys), (false, nudge_text_hex("/example-startup")), "restart, refused before Enter");
                 continue;
             }
-            let refuse = open && route != "crash";
-            assert_eq!((sent, keys.is_empty()), (!refuse, refuse), "{route}, panel open={open}: keys={keys}");
-            assert!(refuse || keys.ends_with("0d"), "{route}: {keys}");
+            assert_eq!((sent, keys.is_empty()), (!open, open), "{route}, panel open={open}: keys={keys}");
+            assert!(open || keys.ends_with("0d"), "{route}: {keys}");
             assert!(keys.as_bytes().chunks(2).all(|byte| byte != b"1b"), "{route}: an Escape was sent");
         }
     }
@@ -20342,10 +20342,7 @@ fn test_tmux_isolation_fake_wrapper_enforces_scratch_socket_and_production_ignor
         std::env::set_var("PS_TEST_FIXTURE_PID", std::process::id().to_string());
         std::env::set_var("PS_TEST_FIXTURE_STATE", Path::new(&log).with_file_name("respawned"));
         std::env::set_var("PS_TEST_FIXTURE_TAG", tmux::scoped_target_tag(&ws, "ps-test-demo:agy"));
-        // The kickoff first waits up to ready_timeout_secs for an idle screen, which the fake never shows: use the
-        // shortest wait.
-        let mut ws = ws;
-        ws.config.watchdog.ready_timeout_secs = 5;
+        // The kickoff types only at an idle prompt (since d0c1338), so the respawned pane shows agy's idle screen.
         let mut conn = open_workspace_db(&ws).unwrap();
         conn.execute("UPDATE peers SET desired_state = 'running' WHERE id = 'agy'", []).unwrap();
         peerswarm::server::collect_once(&ws, &mut conn, false, false, false, true);
@@ -20428,6 +20425,13 @@ case "${{4-}}" in
             esac
         fi
         echo '1:0' ;;
+    capture-pane)
+        # The screen, then the identity line that the same call asks for last, after its mark.
+        if [ "$pane" = respawned ]; then
+            for fmt; do :; done
+            printf '%s\n' '{idle}'
+            printf '%s\036%%0\037ps-test-demo\037agy\037%s\037%s\0370\037%s\n' "${{fmt%%$(printf '\036')*}}" "$tag" "$tag" "$pid"
+        fi ;;
     if-shell)
         if [ "$pane" = dead ]; then
             if [ "${{PS_TEST_FIXTURE_PANE-}}" = recover ]; then : > "$PS_TEST_FIXTURE_STATE"; fi
@@ -20439,7 +20443,8 @@ esac
 exit 0
 "#,
             log = tmux::shell_quote(&log_file.display().to_string()),
-            scoped = agy_scoped
+            scoped = agy_scoped,
+            idle = agy_idle_screen().trim_end()
         ),
     )
     .unwrap();
