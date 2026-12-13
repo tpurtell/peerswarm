@@ -158,7 +158,7 @@ fn test_tmux_worker_stopped() -> bool {
     TEST_TMUX_WORKER_STOP.with(|cell| cell.borrow().as_ref().is_some_and(|s| s.load(Ordering::Relaxed)))
 }
 
-fn spawn_tmux_worker(work: impl FnOnce() + Send + 'static) {
+pub(crate) fn spawn_tmux_worker(work: impl FnOnce() + Send + 'static) {
     let socket = current_thread_test_tmux_socket();
     let workers = TEST_TMUX_WORKERS.with(|cell| cell.borrow().clone());
     let stop = workers.as_ref().map(|_| Arc::new(AtomicBool::new(false)));
@@ -3884,9 +3884,11 @@ fn spawn_or_respawn_peer(
         ExactPaneLookup::Found(pane) => {
             verify_peer_pane_ownership(ws, &plan.peer_id, &pane, "respawn")?;
             if let Some(original) = expected_pane {
+                // tmux renames an unnamed window by itself once its CLI ends, so the name counts only if
+                // the layout sets it (as in #704).
                 if pane.pane_id != original.pane_id || pane.session_id != original.session_id
                     || pane.window_id != original.window_id || pane.session_name != original.session_name
-                    || pane.window_name != original.window_name || pane.owner_tag != original.owner_tag
+                    || (win_name.is_some() && pane.window_name != original.window_name) || pane.owner_tag != original.owner_tag
                     || pane.managed_tag != original.managed_tag
                 {
                     bail!("refusing to respawn {}: original pane ownership changed", plan.peer_id);

@@ -40,6 +40,7 @@ pub mod schedule;
 pub mod server;
 pub mod serve_cache;
 pub mod server_watch;
+pub mod session_rotation;
 pub mod sessions;
 pub mod situations;
 pub mod snapshot_hub;

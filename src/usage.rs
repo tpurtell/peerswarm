@@ -10410,7 +10410,7 @@ fn compute_account_budget_state(
     }
 }
 
-fn title_case_peer(peer_id: &str) -> String {
+pub(crate) fn title_case_peer(peer_id: &str) -> String {
     let mut chars = peer_id.chars();
     match chars.next() {
         Some(c) => c.to_uppercase().collect::<String>() + chars.as_str(),
@@ -10498,7 +10498,7 @@ fn insert_budget_notice_tx(
     })
 }
 
-fn notify_budget_notice_async(ws: &Workspace, conn: &Connection, rec: &OperatorNoticeRecord) {
+pub(crate) fn notify_budget_notice_async(ws: &Workspace, conn: &Connection, rec: &OperatorNoticeRecord) {
     let has_subs: bool = conn
         .query_row("SELECT COUNT(*) FROM push_subscriptions", [], |r| {
             r.get::<_, i64>(0)
@@ -11470,6 +11470,7 @@ fn session_rotation_meta_key(peer_id: &str) -> String {
     format!("session.rotation_notice.{peer_id}")
 }
 
+/// Not while a rotation started from the notice is under way, nor after it failed: the operator dismisses that one.
 fn auto_dismiss_session_rotation_notices_tx(
     conn: &Connection,
     peer_id: &str,
@@ -11478,7 +11479,8 @@ fn auto_dismiss_session_rotation_notices_tx(
     let n = conn.execute(
         "UPDATE operator_notices SET read_at = ?1
          WHERE kind = 'budget_notice' AND peer_id = ?2
-           AND transition = 'session_rotation_due' AND read_at IS NULL",
+           AND transition = 'session_rotation_due' AND read_at IS NULL
+           AND COALESCE(json_extract(details_json, '$.rotation.state'), '') NOT IN ('waiting', 'rotating', 'failed')",
         params![now_str, peer_id],
     )?;
     Ok(n)
@@ -11505,8 +11507,12 @@ fn refresh_unread_session_rotation_notice_tx(
     let Some(id) = latest_id else {
         return Ok(false);
     };
+    // A rotation asked for on this notice (#734) is kept. One statement, so its thread can't save in between.
     conn.execute(
-        "UPDATE operator_notices SET title = ?1, body = ?2, details_json = ?3 WHERE id = ?4",
+        "UPDATE operator_notices SET title = ?1, body = ?2,
+                details_json = CASE WHEN json_extract(details_json, '$.rotation') IS NULL THEN ?3
+                    ELSE json_set(?3, '$.rotation', json(json_extract(details_json, '$.rotation'))) END
+         WHERE id = ?4",
         params![title, body, details.to_string(), id],
     )?;
     conn.execute(
@@ -11620,7 +11626,7 @@ pub(crate) fn evaluate_session_rotation_notices_in_home(
         conn.execute_batch("SAVEPOINT session_rotation_notice")?;
         let res = (|| -> Result<OperatorNoticeRecord> {
             let _ = auto_dismiss_session_rotation_notices_tx(conn, peer_id, &now_str)?;
-            let rec = insert_budget_notice_tx(
+            let mut rec = insert_budget_notice_tx(
                 conn,
                 "warn",
                 peer_id,
@@ -11633,6 +11639,9 @@ pub(crate) fn evaluate_session_rotation_notices_in_home(
                 &body,
                 details,
             )?;
+            // It opens the confirm step for this notice (#734). It never rotates by itself.
+            rec.url = format!("/?inbox=1#rotate/{}", rec.id);
+            conn.execute("UPDATE operator_notices SET url = ?1 WHERE id = ?2", params![rec.url, rec.id])?;
             let state = serde_json::json!({
                 "session_key": metrics.session_key,
                 "notified_at": now_str,
@@ -11659,38 +11668,55 @@ pub(crate) fn evaluate_session_rotation_notices_in_home(
     Ok(emitted)
 }
 
+const OPERATOR_NOTICE_COLUMNS: &str = "id, kind, severity, peer_id, vendor, account, transition,
+    old_state, new_state, title, body, url, details_json, created_at, read_at";
+
+fn operator_notice_from_row(r: &rusqlite::Row) -> rusqlite::Result<OperatorNoticeRecord> {
+    let details_raw: Option<String> = r.get(12)?;
+    let details: serde_json::Value = details_raw
+        .as_deref()
+        .and_then(|s| serde_json::from_str(s).ok())
+        .unwrap_or_else(|| serde_json::json!({}));
+    Ok(OperatorNoticeRecord {
+        id: r.get(0)?,
+        kind: r.get(1)?,
+        severity: r.get(2)?,
+        peer_id: r.get(3)?,
+        vendor: r.get(4)?,
+        account: r.get(5)?,
+        transition: r.get(6)?,
+        old_state: r.get(7)?,
+        new_state: r.get(8)?,
+        title: r.get(9)?,
+        body: r.get(10)?,
+        url: r.get(11)?,
+        details,
+        created_at: r.get(13)?,
+        read_at: r.get(14)?,
+    })
+}
+
+pub(crate) fn operator_notice(conn: &Connection, id: i64) -> Result<Option<OperatorNoticeRecord>> {
+    Ok(conn
+        .query_row(
+            &format!("SELECT {OPERATOR_NOTICE_COLUMNS} FROM operator_notices WHERE id = ?1"),
+            params![id],
+            operator_notice_from_row,
+        )
+        .optional()?)
+}
+
+/// The newest `limit` notices, and any older one whose session rotation is waiting or running (#734).
 pub fn list_operator_notices(conn: &Connection, limit: i64) -> Result<Vec<OperatorNoticeRecord>> {
-    let mut stmt = conn.prepare(
-        "SELECT id, kind, severity, peer_id, vendor, account, transition,
-                old_state, new_state, title, body, url, details_json, created_at, read_at
+    let mut stmt = conn.prepare(&format!(
+        "SELECT {OPERATOR_NOTICE_COLUMNS}
          FROM operator_notices
-         ORDER BY id DESC
-         LIMIT ?1",
-    )?;
-    let rows = stmt.query_map(params![limit.max(1)], |r| {
-        let details_raw: Option<String> = r.get(12)?;
-        let details: serde_json::Value = details_raw
-            .as_deref()
-            .and_then(|s| serde_json::from_str(s).ok())
-            .unwrap_or_else(|| serde_json::json!({}));
-        Ok(OperatorNoticeRecord {
-            id: r.get(0)?,
-            kind: r.get(1)?,
-            severity: r.get(2)?,
-            peer_id: r.get(3)?,
-            vendor: r.get(4)?,
-            account: r.get(5)?,
-            transition: r.get(6)?,
-            old_state: r.get(7)?,
-            new_state: r.get(8)?,
-            title: r.get(9)?,
-            body: r.get(10)?,
-            url: r.get(11)?,
-            details,
-            created_at: r.get(13)?,
-            read_at: r.get(14)?,
-        })
-    })?;
+         WHERE id IN (SELECT id FROM operator_notices ORDER BY id DESC LIMIT ?1)
+            OR (transition = 'session_rotation_due'
+                AND json_extract(details_json, '$.rotation.state') IN ('waiting', 'rotating'))
+         ORDER BY id DESC"
+    ))?;
+    let rows = stmt.query_map(params![limit.max(1)], operator_notice_from_row)?;
     let mut out = Vec::new();
     for r in rows {
         out.push(r?);

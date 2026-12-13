@@ -20,6 +20,7 @@ use crate::resource;
 use crate::review;
 use crate::schedule;
 use crate::server_watch;
+use crate::session_rotation;
 use crate::sessions;
 use crate::situations;
 use crate::snapshot_hub;
@@ -961,6 +962,11 @@ fn collector_loop(
                 }
             }
 
+            // The rotations the operator asked for from those notices (#734).
+            if session_rotation::tick(&ws, &conn, &mut |job| session_rotation::spawn(&ws, &version, job)) {
+                version.fetch_add(1, Ordering::Relaxed);
+            }
+
             if last_session_rotation_check.elapsed() >= session_rotation_check_every {
                 last_session_rotation_check = Instant::now();
                 if let Ok(notices) = usage::evaluate_session_rotation_notices(&ws, &conn) {
@@ -1422,6 +1428,8 @@ fn handle_request(
                     | "/api/operator/prompt/alerts"
                     | "/api/operator/prompt/seen"
                     | "/api/operator/question"
+                    | "/api/operator/session-rotation/start"
+                    | "/api/operator/session-rotation/cancel"
                     | "/api/operator/github-intake/read"
                     | "/api/operator/github-intake/propose"
                     | "/api/operator/github-intake/work-item"
@@ -1794,6 +1802,17 @@ fn handle_request(
             };
             return write_response_with_opt_cookie(&mut stream, status, status_reason(status), "application/json", body.to_string().as_bytes(), accept_gzip, renew_cookie.as_deref());
         }
+        if path.starts_with("/api/operator/session-rotation/") {
+            // Rotate a session from its notice (#734): the same operator-only rules as a host's Clean up.
+            let who = caller.session_token_hash.as_deref().map_or("operator-ui".to_string(), |h| format!("ui-{}", &h[..h.len().min(16)]));
+            let (status, body) = match serde_json::from_slice::<serde_json::Value>(if body_buf.is_empty() { b"{}" } else { &body_buf }) {
+                Ok(v) if path.ends_with("/start") => session_rotation::start(&ws, &conn, &v, &who, &mut |job| session_rotation::spawn(&ws, &version, job)),
+                Ok(v) => session_rotation::cancel(&ws, &conn, &v, &who),
+                Err(e) => (400, serde_json::json!({ "error": format!("invalid JSON body: {e}"), "code": "bad_request" })),
+            };
+            version.fetch_add(1, Ordering::Relaxed);
+            return write_response_with_opt_cookie(&mut stream, status, status_reason(status), "application/json", body.to_string().as_bytes(), accept_gzip, renew_cookie.as_deref());
+        }
 
         drop(conn);
         // An operator action (override, refresh, switch, answer...) must show at once: no cached budget report
@@ -1858,6 +1877,11 @@ fn handle_request(
                 ),
             );
         }
+    }
+
+    if path == "/api/operator/session-rotation" {
+        let (status, body) = session_rotation::preview(&ws, &conn, parse_query_param(query, "notice").as_deref());
+        return write_response_with_opt_cookie(&mut stream, status, status_reason(status), "application/json", body.to_string().as_bytes(), accept_gzip, renew_cookie.as_deref());
     }
 
     if path == "/api/hosts" {
@@ -3613,6 +3637,7 @@ fn build_snapshot_variant(ws: &Workspace, variant: snapshot_hub::Variant) -> Res
         "snapshot.bounded",
         "series",
         "prompt.alerts.evidence",
+        session_rotation::CAPABILITY,
     ];
     if ws.config.dashboard.parsed_public_origin().is_some() {
         capabilities.push("auth.passkey");
