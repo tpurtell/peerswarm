@@ -384,7 +384,50 @@ pub fn collect_once(
     run_failover: bool,
     run_watchdog: bool,
 ) {
-    let _ = collect_pass(ws, conn, sample_gpus, probe_usage, run_failover, run_watchdog);
+    let _ = collect_pass(
+        ws,
+        conn,
+        sample_gpus,
+        probe_usage,
+        run_failover,
+        run_watchdog,
+        None,
+    );
+}
+
+fn log_watch_held_change(
+    ws: &Workspace,
+    eval: &crate::watch::WatchEvalSummary,
+    last_held: Option<&mut std::collections::BTreeMap<String, usize>>,
+) {
+    let Some(prev) = last_held else {
+        return;
+    };
+    if eval.held_reasons == *prev {
+        return;
+    }
+    if eval.held_reasons.is_empty() {
+        db::append_swarm_log(ws, "INFO", "watch", "Watch holds cleared (0 held)");
+    } else {
+        let total: usize = eval.held_reasons.values().sum();
+        let reasons: Vec<String> = eval
+            .held_reasons
+            .iter()
+            .map(|(k, v)| format!("{k}={v}"))
+            .collect();
+        let level = if eval.held_reasons.contains_key("breaker_open") {
+            "WARN"
+        } else {
+            "INFO"
+        };
+        db::append_swarm_log(
+            ws,
+            level,
+            "watch",
+            &format!("Watch eval holding {total} watch(es): {}", reasons.join(", ")),
+        );
+    }
+    *prev = eval.held_reasons.clone();
 }
 
 /// `collect_once`. Returns the names of the core steps that failed: the ones that prompt alerts need. Other steps are
@@ -396,6 +439,7 @@ fn collect_pass(
     probe_usage: bool,
     run_failover: bool,
     run_watchdog: bool,
+    last_watch_held: Option<&mut std::collections::BTreeMap<String, usize>>,
 ) -> Vec<&'static str> {
     let mut failed = Vec::new();
     // 1. Reap dead resource leases, refresh local durable jobs, and automatically reconcile
@@ -582,7 +626,9 @@ fn collect_pass(
         let _ = crate::telemetry_cadence::evaluate(ws, conn);
         let _ = schedule::evaluate_pacing_poke(ws, conn);
         let _ = crate::audit::evaluate_board_audit_poke(ws, conn);
-        let _ = crate::watch::evaluate_watches(ws, conn);
+        if let Ok(eval) = crate::watch::evaluate_watches(ws, conn) {
+            log_watch_held_change(ws, &eval, last_watch_held);
+        }
         let _ = crate::review::evaluate_pending_review_reminders(ws, conn);
     }
 
@@ -683,6 +729,8 @@ fn collector_loop(
         .unwrap_or(0);
     let mut first_pass = true;
     let mut last_failed = Vec::new();
+    let mut last_watch_held: std::collections::BTreeMap<String, usize> =
+        std::collections::BTreeMap::new();
 
     while !stop.load(Ordering::Relaxed) {
         let do_gpu = first_pass || last_gpu.elapsed() >= gpu_every;
@@ -700,6 +748,7 @@ fn collector_loop(
                 false,
                 opts.enable_auto_failover,
                 opts.enable_watchdog,
+                Some(&mut last_watch_held),
             );
 
             // State-transition / overdue usage watcher: instead of firing once on a dumb 30m
@@ -7451,5 +7500,47 @@ model = "gpt-6.2-sol"
         assert_eq!(series[1].input_tokens, 100_000);
         assert_eq!(series[1].output_tokens, 25_000);
         assert_eq!(series[1].total_tokens, 125_000);
+    }
+
+    #[test]
+    fn watch_held_change_logs_only_on_transitions() {
+        let dir = tempfile::tempdir().unwrap();
+        let toml = r#"[project]
+name = "watch-log-test"
+state_dir = "peerswarm.state"
+master = "agy"
+
+[peers.agy]
+cli = "agy"
+vendor = "google"
+model = "gemini-4-neon-xhigh"
+"#;
+        std::fs::write(dir.path().join("peerswarm.toml"), toml).unwrap();
+        let ws = crate::config::Workspace::load_from_root(dir.path().to_path_buf()).unwrap();
+        std::fs::create_dir_all(&ws.work_dir).unwrap();
+
+        let mut prev = std::collections::BTreeMap::new();
+        let empty = crate::watch::WatchEvalSummary::default();
+        // Steady empty state logs nothing.
+        log_watch_held_change(&ws, &empty, Some(&mut prev));
+        assert!(!ws.swarm_log_path.exists());
+
+        // Transition to breaker-held logs once as WARN; repeating identical state logs nothing.
+        let mut held = crate::watch::WatchEvalSummary::default();
+        held.held_reasons.insert("breaker_open".to_string(), 2);
+        log_watch_held_change(&ws, &held, Some(&mut prev));
+        log_watch_held_change(&ws, &held, Some(&mut prev));
+        let log1 = std::fs::read_to_string(&ws.swarm_log_path).unwrap();
+        let lines1: Vec<&str> = log1.lines().collect();
+        assert_eq!(lines1.len(), 1, "{log1}");
+        assert!(lines1[0].contains("[WARN ] [watch] Watch eval holding 2 watch(es): breaker_open=2"), "{log1}");
+
+        // Clearing back to empty logs once as INFO; steady empty logs nothing more.
+        log_watch_held_change(&ws, &empty, Some(&mut prev));
+        log_watch_held_change(&ws, &empty, Some(&mut prev));
+        let log2 = std::fs::read_to_string(&ws.swarm_log_path).unwrap();
+        let lines2: Vec<&str> = log2.lines().collect();
+        assert_eq!(lines2.len(), 2, "{log2}");
+        assert!(lines2[1].contains("[INFO ] [watch] Watch holds cleared (0 held)"), "{log2}");
     }
 }

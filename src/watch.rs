@@ -1027,9 +1027,6 @@ pub struct WatchEvalSummary {
     pub auto_resolved: usize,
     pub acted_credited: usize,
     pub held_by_collision: usize,
-    pub held_by_breaker: usize,
-    pub held_by_status: usize,
-    pub held_total: usize,
     pub held_reasons: BTreeMap<String, usize>,
     pub held_watches: Vec<WatchHeldEntry>,
     pub fired_batches: Vec<WatchFiredBatch>,
@@ -1037,13 +1034,9 @@ pub struct WatchEvalSummary {
 
 impl WatchEvalSummary {
     fn record_hold(&mut self, w: &WakeWatchRecord, reason: &str) {
-        self.held_total += 1;
         *self.held_reasons.entry(reason.to_string()).or_insert(0) += 1;
-        match reason {
-            "collision" => self.held_by_collision += 1,
-            "breaker_open" => self.held_by_breaker += 1,
-            r if r.starts_with("status:") => self.held_by_status += 1,
-            _ => {}
+        if reason == "collision" {
+            self.held_by_collision += 1;
         }
         self.held_watches.push(WatchHeldEntry {
             watch_id: w.id,
@@ -1056,24 +1049,24 @@ impl WatchEvalSummary {
 
 pub fn format_watch_eval_text(rep: &WatchEvalSummary) -> String {
     let mut out = String::new();
+    let held_total: usize = rep.held_reasons.values().sum();
     let held_part = if rep.held_reasons.is_empty() {
-        format!("held={}", rep.held_total)
+        "held=0".to_string()
     } else {
         let breakdown: Vec<String> = rep
             .held_reasons
             .iter()
             .map(|(reason, count)| format!("{reason}={count}"))
             .collect();
-        format!("held={} ({})", rep.held_total, breakdown.join(", "))
+        format!("held={held_total} ({})", breakdown.join(", "))
     };
     out.push_str(&format!(
-        "Watch eval: fired={} batch(es) | expired={} | auto_resolved={} | acted={} | {} | held_by_collision={}\n",
+        "Watch eval: fired={} batch(es) | expired={} | auto_resolved={} | acted={} | {}\n",
         rep.fired_batches.len(),
         rep.expired,
         rep.auto_resolved,
         rep.acted_credited,
-        held_part,
-        rep.held_by_collision
+        held_part
     ));
     for b in &rep.fired_batches {
         out.push_str(&format!(
@@ -1292,7 +1285,6 @@ pub fn evaluate_watches_at(
     struct PeerWatchState {
         desired_state: String,
         schedule_state: String,
-        status: String,
         breaker_state: String,
         has_unread_wake_mail: bool,
         running_sa: i64,
@@ -1302,7 +1294,7 @@ pub fn evaluate_watches_at(
     let default_max_wip = ws.config.budget.max_concurrent_wip_per_peer.max(1) as i64;
 
     if let Ok(mut stmt) = conn.prepare(
-        "SELECT id, desired_state, schedule_state, status, breaker_state FROM peers",
+        "SELECT id, desired_state, schedule_state, breaker_state FROM peers",
     ) {
         if let Ok(rows) = stmt.query_map([], |r| {
             Ok((
@@ -1310,10 +1302,9 @@ pub fn evaluate_watches_at(
                 r.get::<_, String>(1)?,
                 r.get::<_, String>(2)?,
                 r.get::<_, String>(3)?,
-                r.get::<_, String>(4)?,
             ))
         }) {
-            for (pid, desired_state, schedule_state, status, breaker_state) in rows.flatten() {
+            for (pid, desired_state, schedule_state, breaker_state) in rows.flatten() {
                 let unread_wake = has_unread_wake_mail(conn, &pid);
                 let running_sa: i64 = conn
                     .query_row(
@@ -1327,7 +1318,6 @@ pub fn evaluate_watches_at(
                     PeerWatchState {
                         desired_state,
                         schedule_state,
-                        status,
                         breaker_state,
                         has_unread_wake_mail: unread_wake,
                         running_sa,
@@ -1355,7 +1345,7 @@ pub fn evaluate_watches_at(
         })
         .unwrap_or_default();
 
-    // 4. Evaluate predicates first, then apply peer/status/WIP/collision gates with explicit hold reasons
+    // 4. Evaluate predicates first, then apply peer/WIP/collision gates with explicit hold reasons
     struct TriggeredCandidate {
         watch: WakeWatchRecord,
         detail: String,
@@ -1380,17 +1370,6 @@ pub fn evaluate_watches_at(
         }
         if peer.breaker_state == "open" {
             summary.record_hold(&w, "breaker_open");
-            continue;
-        }
-        if peer.status == "quota_exhausted" {
-            summary.record_hold(&w, "status:quota_exhausted");
-            continue;
-        }
-        // While a background worker's permission prompt keeps status=`asking`, the main coordinator
-        // session still reads mail and waits for its own jobs, so `job_done` watches fire cleanly
-        // while general work-claiming watches wait rather than grabbing contested collision holds.
-        if peer.status == "asking" && w.predicate_kind != "job_done" {
-            summary.record_hold(&w, "status:asking");
             continue;
         }
         if peer.has_unread_wake_mail {
@@ -2234,7 +2213,7 @@ capacity = 1
     }
 
     #[test]
-    fn watch_eval_fires_job_done_while_asking_and_reports_held_reasons() {
+    fn watch_eval_fires_while_asking_and_reports_held_reasons() {
         let (_dir, ws, conn) = test_ws_and_db();
         let now = Utc::now();
         let now_s = now.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
@@ -2296,10 +2275,7 @@ capacity = 1
         .unwrap();
         let ev_open = evaluate_watches_at(&ws, &conn, now + ChronoDuration::seconds(5)).unwrap();
         assert!(ev_open.fired_batches.is_empty());
-        assert_eq!(ev_open.held_by_breaker, 2);
-        assert_eq!(ev_open.held_by_status, 0);
         assert_eq!(ev_open.held_by_collision, 0);
-        assert_eq!(ev_open.held_total, 2);
         assert_eq!(ev_open.held_reasons.get("breaker_open"), Some(&2));
         assert_eq!(ev_open.held_watches.len(), 2);
         assert!(
@@ -2308,16 +2284,25 @@ capacity = 1
             ev_open.held_watches
         );
         let open_text = format_watch_eval_text(&ev_open);
-        assert!(open_text.contains("held=2 (breaker_open=2)"), "{open_text}");
-        assert!(open_text.contains(&format!("watch #{} (claude, job_done:401): breaker_open", w_job_done.watch.id)), "{open_text}");
+        assert!(open_text.contains("held=2 (breaker_open=2)\n"), "{open_text}");
+        assert!(
+            !open_text.contains("held_by_collision="),
+            "text summary should not print collision twice: {open_text}"
+        );
+        assert!(
+            open_text.contains(&format!(
+                "watch #{} (claude, job_done:401): breaker_open",
+                w_job_done.watch.id
+            )),
+            "{open_text}"
+        );
         let open_json = serde_json::to_value(&ev_open).unwrap();
-        assert_eq!(open_json["held_by_breaker"], 2);
-        assert_eq!(open_json["held_total"], 2);
         assert_eq!(open_json["held_reasons"]["breaker_open"], 2);
+        assert_eq!(open_json["held_watches"].as_array().unwrap().len(), 2);
         assert_eq!(open_json["held_by_collision"], 0);
 
-        // 2. Once breaker closes while status remains `asking`, `job_done` MUST fire cleanly
-        //    while non-`job_done` work-claiming watches are held with `status:asking`.
+        // 2. Once breaker closes while status remains `asking`, BOTH `job_done` and non-`job_done`
+        //    satisfied watches fire cleanly in one batch (no watches silently held or expired).
         conn.execute(
             "UPDATE peers SET status='asking', breaker_state='closed', breaker_reason=NULL WHERE id='claude'",
             [],
@@ -2326,53 +2311,47 @@ capacity = 1
         let ev_asking = evaluate_watches_at(&ws, &conn, now + ChronoDuration::seconds(10)).unwrap();
         assert_eq!(ev_asking.fired_batches.len(), 1);
         assert_eq!(ev_asking.fired_batches[0].peer_id, "claude");
-        assert_eq!(ev_asking.fired_batches[0].watch_ids, vec![w_job_done.watch.id]);
+        let fired_ids: HashSet<i64> = ev_asking.fired_batches[0].watch_ids.iter().copied().collect();
+        assert_eq!(fired_ids, HashSet::from([w_job_done.watch.id, w_res.watch.id]));
         assert_eq!(get_watch(&conn, w_job_done.watch.id).unwrap().status, "fired");
-        assert_eq!(get_watch(&conn, w_res.watch.id).unwrap().status, "armed");
-        assert_eq!(ev_asking.held_by_breaker, 0);
-        assert_eq!(ev_asking.held_by_status, 1);
-        assert_eq!(ev_asking.held_total, 1);
-        assert_eq!(ev_asking.held_reasons.get("status:asking"), Some(&1));
-        assert_eq!(ev_asking.held_watches.len(), 1);
-        assert_eq!(ev_asking.held_watches[0].watch_id, w_res.watch.id);
-        assert_eq!(ev_asking.held_watches[0].reason, "status:asking");
-        let asking_text = format_watch_eval_text(&ev_asking);
-        assert!(asking_text.contains("held=1 (status:asking=1)"), "{asking_text}");
+        assert_eq!(get_watch(&conn, w_res.watch.id).unwrap().status, "fired");
+        assert_eq!(get_watch(&conn, w_job_running.watch.id).unwrap().status, "armed");
+        assert!(ev_asking.held_reasons.is_empty());
+        assert!(ev_asking.held_watches.is_empty());
 
-        // 3. When status returns to `idle` while the previous wake mail is still unacked,
-        //    `unread_wake_mail` is explicitly reported instead of silently skipping.
+        // 3. Job #402 finishes while the previous wake mail is still unacked -> `unread_wake_mail`
+        //    is explicitly reported instead of silently skipping.
+        //    (Reset breaker_state after step 2's send_mail probed the tmux-less test fixture.)
         conn.execute(
-            "UPDATE peers SET status='idle', breaker_state='closed' WHERE id='claude'",
+            "UPDATE peers SET status='asking', breaker_state='closed', breaker_reason=NULL WHERE id='claude'",
             [],
         )
         .unwrap();
+        conn.execute("UPDATE jobs SET status='succeeded', exit_code=0 WHERE id=402", [])
+            .unwrap();
         let ev_unread = evaluate_watches_at(&ws, &conn, now + ChronoDuration::seconds(15)).unwrap();
         assert!(ev_unread.fired_batches.is_empty());
-        assert_eq!(ev_unread.held_total, 1);
         assert_eq!(ev_unread.held_reasons.get("unread_wake_mail"), Some(&1));
+        assert_eq!(ev_unread.held_watches.len(), 1);
 
         // 4. Ack the wake mail and put claude in `draining` -> `schedule_inactive` reported.
         crate::mail::ack_messages(&conn, &[ev_asking.fired_batches[0].mail_id], Some("claude")).unwrap();
-        conn.execute(
-            "UPDATE peers SET schedule_state='draining' WHERE id='claude'",
-            [],
-        )
-        .unwrap();
+        conn.execute("UPDATE peers SET schedule_state='draining' WHERE id='claude'", [])
+            .unwrap();
         let ev_drain = evaluate_watches_at(&ws, &conn, now + ChronoDuration::seconds(20)).unwrap();
         assert!(ev_drain.fired_batches.is_empty());
-        assert_eq!(ev_drain.held_total, 1);
         assert_eq!(ev_drain.held_reasons.get("schedule_inactive"), Some(&1));
 
-        // 5. Restore active + idle -> `w_res` now fires cleanly with held=0.
+        // 5. Restore active while still `asking` -> `w_job_running` now fires cleanly with held=0.
         conn.execute(
-            "UPDATE peers SET schedule_state='active', status='idle', breaker_state='closed' WHERE id='claude'",
+            "UPDATE peers SET schedule_state='active', status='asking', breaker_state='closed' WHERE id='claude'",
             [],
         )
         .unwrap();
         let ev_fire = evaluate_watches_at(&ws, &conn, now + ChronoDuration::seconds(25)).unwrap();
         assert_eq!(ev_fire.fired_batches.len(), 1);
-        assert_eq!(ev_fire.fired_batches[0].watch_ids, vec![w_res.watch.id]);
-        assert_eq!(ev_fire.held_total, 0);
+        assert_eq!(ev_fire.fired_batches[0].watch_ids, vec![w_job_running.watch.id]);
         assert!(ev_fire.held_reasons.is_empty());
+        assert!(format_watch_eval_text(&ev_fire).contains("held=0\n"));
     }
 }
