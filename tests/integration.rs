@@ -33693,9 +33693,11 @@ fn test_528_bounded_history_series_and_static_caching() {
         ).unwrap();
     }
 
+    // Sent now, not on a fixed old date: past 900 s the peer's oldest_unacked_age_secs counts in whole minutes, so
+    // the 2.1 s wait in 2b crossed a minute about one run in 30 and changed "peers" next to "summaries" (#704).
     conn.execute(
-        "INSERT INTO messages (thread_id, from_peer, to_peer, subject, body, created_at) VALUES ('t-528', 'agy', 'claude', 'old mail', 'b', '2026-11-01T00:00:00Z')",
-        [],
+        "INSERT INTO messages (thread_id, from_peer, to_peer, subject, body, created_at) VALUES ('t-528', 'agy', 'claude', 'old mail', 'b', ?1)",
+        rusqlite::params![peerswarm::models::now_iso()],
     ).unwrap();
     // One item summary already exists, so a later one is a new entry of a known type (a new type is sent whole).
     peerswarm::summarizer::upsert_summary_v2(&conn, "item", &ids[69].to_string(), "h0", "Other", "Other", None, None, false, "test-model").unwrap();
