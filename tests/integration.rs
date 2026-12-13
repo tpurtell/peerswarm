@@ -17503,10 +17503,11 @@ fn test_failover_refuses_claudes_shells_at_24_and_50_rows() {
 // #704: a response sent before the request body is read (403 from the origin check, 405 for an unknown POST) must
 // reach the client and end in a clean close. Closing with unread request bytes made the kernel send a reset, which
 // failed the intake test below at random with "connection reset by peer". A body bigger than the server's read buffer
-// is always left unread, so without the lingering close this fails every time.
+// is always left unread, so without the lingering close this fails every time. A request that was wholly received
+// closes at once instead (review #2554): the server thread must not wait up to 2 s on a client that keeps its side open.
 #[test]
 fn test_server_early_response_never_resets_the_connection() {
-    use peerswarm::server;
+    use peerswarm::{push, server};
     use std::io::{Read, Write};
     use std::net::{TcpListener, TcpStream};
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -17516,6 +17517,8 @@ fn test_server_early_response_never_resets_the_connection() {
     let mut ws = Workspace::discover(Some(&root)).unwrap();
     ws.config.peers.clear();
     ws.config.health.auto_nudge_on_mail = false;
+    ws.config.ocr.api_key_file = None; // the refresh route below answers 503 without calling anything
+    let keys = push::ensure_operator_keys(&ws).unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
     let stop = Arc::new(AtomicBool::new(false));
@@ -17540,6 +17543,38 @@ fn test_server_early_response_never_resets_the_connection() {
         stream.read_to_end(&mut response).unwrap_or_else(|e| panic!("{path}: the response did not end in a clean close: {e}"));
         let text = String::from_utf8_lossy(&response);
         assert!(text.starts_with(&format!("HTTP/1.1 {want} ")), "{path}: {text}");
+    }
+
+    // Wholly received requests (no body; a body the route read): after the response the server's socket is closed,
+    // not lingering. The client keeps its side open and writes: a closed socket answers with a reset at once, a
+    // lingering one would quietly read the bytes for 2 s. Waits at most 1.5 s, less than the linger limit.
+    let token = format!("X-Operator-Token: {}\r\n", keys.operator_token);
+    for (method, path, extra, body, want) in [
+        ("GET", "/manifest.webmanifest", String::new(), "", 200),
+        ("POST", "/api/operator/openrouter-refresh", token, "{}", 503),
+    ] {
+        let mut stream = TcpStream::connect(addr).unwrap();
+        stream.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        let request = format!(
+            "{method} {path} HTTP/1.1\r\nHost: {addr}\r\nOrigin: http://{addr}\r\n{extra}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        stream.write_all(request.as_bytes()).unwrap();
+        let mut response = Vec::new();
+        stream.read_to_end(&mut response).unwrap_or_else(|e| panic!("{path}: {e}"));
+        let text = String::from_utf8_lossy(&response);
+        assert!(text.starts_with(&format!("HTTP/1.1 {want} ")), "{path}: {text}");
+        let began = Instant::now();
+        let closed = loop {
+            if stream.write_all(b"x").is_err() {
+                break true;
+            }
+            if began.elapsed() > Duration::from_millis(1500) {
+                break false;
+            }
+            thread::sleep(Duration::from_millis(20));
+        };
+        assert!(closed, "{path}: the server kept a wholly received connection open (lingering) after its response");
     }
     stop.store(true, Ordering::Relaxed);
     handle.join().unwrap();

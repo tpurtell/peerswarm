@@ -1018,13 +1018,52 @@ pub(crate) fn handle_connection(
     version: Arc<AtomicU64>,
 ) -> Result<()> {
     let closer = stream.try_clone()?;
-    let result = handle_request(stream, ws, stop, version);
-    lingering_close(closer);
+    let framing = RequestFraming::default();
+    let result = handle_request(stream, ws, stop, version, &framing);
+    if framing.fully_received() {
+        // Nothing of the request is left in the kernel's queue, so a plain close sends a FIN, not a reset.
+        drop(closer);
+    } else {
+        lingering_close(closer);
+    }
     result
 }
 
-/// Close a connection without a reset. A response sent before the whole request was read (a 403 from the origin check,
-/// a 405, a 413, a rejected upload) leaves request bytes unread, and closing a socket with unread bytes makes the
+/// How much of the request came off the socket, against where its framing says it ends. Only a request whose end is
+/// known and was received closes at once; anything else (a response sent before the body arrived, an unread or
+/// unfinished chunked body, a request that never parsed) takes [`lingering_close`].
+#[derive(Default)]
+struct RequestFraming {
+    /// Bytes read from the socket (the buffered reader may read past what the handler used).
+    received: std::cell::Cell<u64>,
+    /// Bytes the whole request takes (head + Content-Length), when the head says so.
+    end: std::cell::Cell<Option<u64>>,
+    /// A chunked body was read through its last chunk.
+    chunked_done: std::cell::Cell<bool>,
+}
+
+impl RequestFraming {
+    fn fully_received(&self) -> bool {
+        self.chunked_done.get() || self.end.get().is_some_and(|end| self.received.get() >= end)
+    }
+}
+
+/// The request side of a connection, counting what it reads into [`RequestFraming::received`].
+struct CountingStream<'a> {
+    inner: TcpStream,
+    framing: &'a RequestFraming,
+}
+
+impl Read for CountingStream<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        self.framing.received.set(self.framing.received.get() + n as u64);
+        Ok(n)
+    }
+}
+
+/// Close a connection without a reset, used when the request was not wholly received. A response sent before the whole
+/// request was read (a 403 from the origin check, a 405, a 413, a rejected upload) leaves request bytes unread, and closing a socket with unread bytes makes the
 /// kernel send a reset instead of a FIN. The client may then lose the response or read it and get "connection reset"
 /// after it (#704: the intake test's 403 failed this way under load). So: send the FIN first, then read and drop
 /// what the client still sends until it closes its side, for at most [`LINGER_LIMIT`] and [`LINGER_MAX_BYTES`].
@@ -1054,11 +1093,13 @@ fn handle_request(
     ws: Arc<Workspace>,
     stop: Arc<AtomicBool>,
     version: Arc<AtomicU64>,
+    framing: &RequestFraming,
 ) -> Result<()> {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
-    let mut reader = BufReader::new(stream.try_clone()?);
+    let mut reader = BufReader::new(CountingStream { inner: stream.try_clone()?, framing });
     let mut req_line = String::new();
-    if reader.read_line(&mut req_line)? == 0 {
+    let mut head_len = reader.read_line(&mut req_line)? as u64;
+    if head_len == 0 {
         return Ok(());
     }
     // Parse request headers
@@ -1083,10 +1124,13 @@ fn handle_request(
     let mut accept_br = false;
     let mut if_none_match_hdr = String::new();
     let mut hdr = String::new();
+    let mut head_complete = false;
     loop {
         hdr.clear();
         let n = reader.read_line(&mut hdr)?;
+        head_len += n as u64;
         if n == 0 || hdr == "\r\n" || hdr == "\n" {
+            head_complete = n > 0;
             break;
         }
         if let Some((k, v)) = hdr.split_once(':') {
@@ -1158,6 +1202,11 @@ fn handle_request(
                 _ => {}
             }
         }
+    }
+
+    // Where the request ends, when its head says so. A chunked body's end is only known once it is read.
+    if head_complete && !content_length_invalid && transfer_encoding_hdr.is_empty() {
+        framing.end.set(Some(head_len + content_length as u64));
     }
 
     let parts: Vec<&str> = req_line.split_whitespace().collect();
@@ -1395,7 +1444,10 @@ fn handle_request(
                 &transfer_encoding_hdr,
                 artifact::MAX_ATTACHMENT_UPLOAD_BYTES,
             ) {
-                Ok(b) => b,
+                Ok(b) => {
+                    framing.chunked_done.set(!transfer_encoding_hdr.is_empty());
+                    b
+                }
                 Err(err) => return write_upload_error(&mut stream, &err),
             };
             if let Err(err) = start.check_before_acting(&conn) {
@@ -6400,7 +6452,7 @@ fn read_bounded_upload_body_from_reader<R: BufRead>(
 }
 
 fn read_bounded_upload_body(
-    reader: &mut BufReader<TcpStream>,
+    reader: &mut impl BufRead,
     content_length_opt: Option<usize>,
     content_length_invalid: bool,
     transfer_encoding: &str,
