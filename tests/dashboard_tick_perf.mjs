@@ -208,6 +208,7 @@ function cut(a, b) {
     askCard: () => '',
     typingIn: () => false,
     budgetNotices: () => [],
+    rotPut: (html) => ctx.put('noticeList', html),   // #734: the notices are drawn through it; with no notices it is a plain put
     promptAlerts: () => [],
     paUnseen: () => [],
     paTile: () => "",

@@ -510,6 +510,24 @@
   .hq { display: flex; flex-direction: column; gap: 8px; padding: 12px; border-radius: 12px; border: 1px solid var(--line2); background: var(--surf2); min-width: 0; }
   .hq .acts { justify-content: flex-end; }   /* the button that goes ahead sits at the far side from Clean up, so a double tap cannot reach it */
   .hq .acts .btn, #hostBody .hq .acts .btn { flex: 0 1 auto; min-width: 0; white-space: normal; text-align: center; padding-top: 6px; padding-bottom: 6px; }
+  /* #734: a session rotation notice. Its Rotate button, the confirm step and the state of the rotation sit under the text */
+  .rot { flex-wrap: wrap; }
+  .rot:hover { background: none; }
+  .rot .rot-b { flex: 1 0 100%; min-width: 0; display: flex; flex-direction: column; gap: 10px; padding-left: 34px; }
+  .rot .rot-b > .acts .btn { flex: 0 1 200px; }
+  .rot .hq:focus { outline: none; } .rot .hq:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+  .rot-cmd { display: flex; align-items: center; gap: 4px; min-width: 0; margin-top: -4px; }
+  .rot-cmd code { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12.5px; color: var(--tx3); }
+  .rot-cmd .btn { flex: none; }
+  .rot-spin { width: 24px; height: 24px; flex: none; margin-top: 1px; border-radius: 50%; border: 3px solid var(--accent-bg); border-top-color: var(--accent); animation: bspin 0.9s linear infinite; }
+  @media (prefers-reduced-motion: reduce) { .rot-spin { animation: none; border-style: dashed; border-color: var(--accent); } }
+  .rot .hq .acts { flex-direction: column-reverse; flex-wrap: nowrap; }   /* the two choices and Not now, full width, one under the other: the Needs-you column is narrow on every screen */
+  .rot .hq .acts .btn { flex: none; width: 100%; min-height: 48px; }
+  .rot .hq { padding-bottom: 4px; }   /* Not now is plain text in a 48px row: no second gap beneath it */
+  @media (max-width: 560px) {   /* a phone: everything under the text uses the full width */
+    .rot .rot-b { padding-left: 0; }
+    .rot .rot-b > .acts .btn { flex: 1 1 0; }
+  }
   .hfrows { display: flex; flex-direction: column; border-top: 1px solid var(--line); }   /* a row: the host and its state, and one line of detail beneath */
   .hfr { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 2px 8px; min-height: 44px; padding: 7px 14px; text-align: left; min-width: 0; }
   .hfr .t3 { grid-column: 1 / -1; } .hfr .t3:empty { display: none; }
@@ -2160,6 +2178,7 @@ function applyRoute() {
   else if (a === 'status' && b) { setTab('now', null, { keepHash: true }); openStatusEvidence(b); }
   else if (a === 'terminal' && b) openTerminalLink(b);
   else if (a === 'alert' && b) { setTab('now', null, { keepHash: true }); openPromptAlert(b, c); }
+  else if (a === 'rotate' && b) { setTab('now', null, { keepHash: true }); openRotate(rawB); }
   else if (a === 'github') { setTab('now', null, { keepHash: true }); if (cap('github.intake')) openGhInbound(); }
   else if (a === 'item' && b) { setTab('work', 'board', { keepHash: true }); openItem(b); }
   else if (a === 'job' && b) { setTab(UI.tab, null, { keepHash: true }); openJobLog(b); }
@@ -2698,20 +2717,22 @@ function budgetNotices() {
   const seenThrottled = new Set();
   return raw.map(x => {
     const n = { id: x.id, kind: String(x.transition || x.kind || ''), peer: x.peer_id || '', account: x.account || '', from: x.old_state || '', to: x.new_state || '',
-      body: x.body || '', at: x.created_at, read: !!x.read_at, url: typeof x.url === 'string' && x.url.startsWith('/#') ? x.url.slice(1) : '' };
+      body: x.body || '', at: x.created_at, read: !!x.read_at, readAt: x.read_at || '', details: x.details && typeof x.details === 'object' ? x.details : {}, url: typeof x.url === 'string' && x.url.startsWith('/#') ? x.url.slice(1) : '' };
     n.sev = ['info', 'warn', 'crit'].includes(x.severity) ? x.severity : n.kind === 'exhausted' ? 'crit' : /throttl|credits/.test(n.kind) ? 'warn' : 'info';
     n.title = x.title || (titles[n.kind] ? titles[n.kind](n) : `${n.peer || 'Swarm'}: ${n.kind.replace(/_/g, ' ')}`);
+    n.keep = n.id != null && rotKeep(n);   // #734: a rotation that is under way, or whose result has not been seen
     return n;
-  }).filter(n => n.id != null && !n.read && !BN_SEEN.has(String(n.id))).sort((a, b) => ms2(b.at) - ms2(a.at)).filter(n => {
+  }).filter(n => n.id != null && (n.keep || (!n.read && !BN_SEEN.has(String(n.id))))).sort((a, b) => ms2(b.at) - ms2(a.at)).filter(n => {
     if (n.kind !== 'throttled') return true;
     const lp = livePeers[n.peer];
     if (lp && (lp.throttle_override || lp.routing_status === 'FULL')) return false;
     if (seenThrottled.has(n.peer)) return false;
     seenThrottled.add(n.peer);
     return true;
-  }).slice(0, 6);
+  }).filter((n, i) => i < 6 || n.keep);
 }
 function dismissBudgetNotice(id) {
+  rotDismissed(String(id));
   BN_SEEN.add(String(id)); LS.set('ps_bn_seen', [...BN_SEEN].slice(-200));
   if (cap('budget.notices') && isUnlocked() && /^\d+$/.test(String(id))) operatorPost('/api/operator/read', { scope: 'notice', notice_id: Number(id) }, { quiet: true }).catch(() => {});
   HTML_CACHE.noticeList = null; renderNeeds(); renderChrome();
@@ -2728,6 +2749,218 @@ function focusBudget(peer) { // #budget/<peer>: the Budget tab with that vendor'
   setTab('budget', null, { top: true });
   if (peer) requestAnimationFrame(() => { const el = $('budget-' + peer); if (el) el.scrollIntoView({ block: 'start', behavior: 'smooth' }); });
 }
+// ---------- Rotate a session from its notice (item #734) ----------
+// With `session.rotation` in the snapshot's capabilities, a session_rotation_due notice has a Rotate button. It opens one
+// confirm step in place, filled from GET /api/operator/session-rotation?notice=<id>: what a rotation would interrupt, and
+// two choices, now or when idle. Nothing starts without one of those two presses: not from the notice's link
+// (#rotate/<id>, which a push opens), and not from a redraw. After that the notice shows `details.rotation` as the
+// server saved it, so every device shows the same state. Without the capability the notice is drawn as before.
+const ROT = Object.create(null);   // by notice id: { step, pre, preState, preMsg, busy, err, gone, told, toldAt, timer }
+let ROT_PIN = '';    // the notice a link opened: listed even when it was read
+let ROT_WAIT = '';   // a link to a notice that the saved copy of the data doesn't have
+const ROT_TOLD_MS = 30000;   // an answer given to this device stands in for a snapshot that does not have that rotation yet, this long
+const ROT_DONE_MS = 15 * 60000;   // a finished rotation stays on show this long, then only until it is dismissed
+function rotOn() { return cap('session.rotation'); }
+function rotU(id) { return ROT[id] || (ROT[id] = { step: '', pre: null, preState: '', preMsg: '', busy: '', err: '', gone: '', told: null, timer: null }); }
+function rotLive(n) { const r = n ? rotOf(n) : null; return !!r && (r.state === 'waiting' || r.state === 'rotating'); }   // one is under way: there is nothing to confirm
+function rotTold(u, r) { if (r && typeof r === 'object' && r.rotation_id) { u.told = r; u.toldAt = Date.now(); } }   // an answer to this device
+function rotRank(r) { return r.state === 'waiting' ? 1 : r.state === 'rotating' ? 2 : 3; }
+function rotOf(n) { // the rotation the snapshot has for this notice, or a newer answer this device was just given
+  const d = n.details, s = d && d.rotation && typeof d.rotation === 'object' ? d.rotation : null, u = ROT[n.id], l = u ? u.told : null;
+  if (!l) return s;
+  if (s && s.rotation_id === l.rotation_id) return rotRank(s) >= rotRank(l) ? s : l;
+  return Date.now() - u.toldAt < ROT_TOLD_MS && (!s || ms2(l.requested_at) >= ms2(s.requested_at)) ? l : s;   // the snapshot is the record
+}
+function rotKeep(n) { // listed whatever its read state: one being worked on, one a link opened, and a result not yet seen
+  if (!rotOn() || n.kind !== 'session_rotation_due') return false;
+  const r = rotOf(n), st = r ? r.state : '', u = ROT[n.id];
+  if (st === 'waiting' || st === 'rotating' || String(n.id) === ROT_PIN || (u && (u.step || u.busy))) return true;
+  if (!r || BN_SEEN.has(n.id + ':' + r.rotation_id)) return false;
+  if (st === 'failed') return !n.readAt || ms2(n.readAt) < ms2(r.finished_at);
+  if (st === 'done') return !!r.warning || Date.now() - ms2(r.finished_at) < ROT_DONE_MS;
+  return false;
+}
+function rotFind(id) { return budgetNotices().find(n => String(n.id) === String(id) && n.kind === 'session_rotation_due') || null; }
+function rotDismissed(id) { // Got it: also for this rotation's result, and the notice is as it was before any press here
+  const u = ROT[id], raw = (Array.isArray(SNAP?.operator_notices) ? SNAP.operator_notices : []).find(x => String(x.id) === String(id));
+  const r = raw ? rotOf({ id: raw.id, details: raw.details }) : u && u.told;
+  if (r && r.rotation_id) BN_SEEN.add(id + ':' + r.rotation_id);
+  if (u) { clearTimeout(u.timer); delete ROT[id]; }
+  if (ROT_PIN === String(id)) ROT_PIN = '';
+}
+function rotWhy(n) { // why it is due, from the notice's numbers. The server's text also has the command in it
+  const mb = Number(n.details.size_mb), days = Number(n.details.age_days), bits = [];
+  if (mb > 0) bits.push(mb >= 1000 ? `${(mb / 1024).toFixed(1)} GB` : `${Math.round(mb)} MB`);
+  if (days > 0) { const d = days >= 10 ? Math.round(days) : Math.round(days * 10) / 10; bits.push(`${d} day${d === 1 ? '' : 's'} old`); }
+  const why = bits.length ? `It is ${bits.join(' and ')}.` : n.body.split(/\s*Rotate with handoff:/)[0].trim();
+  return `${why} A rotation starts a new session with a handoff.`.trim();
+}
+function rotUnsure(who) { return `PeerSwarm can't tell right now whether ${who} is running, so nothing was started. Try again in a moment.`; }   // 503 state_unknown
+function rotCount(n, one, many) { return `${n} ${n === 1 ? one : many || one + 's'}`; }
+function rotAsk(n, u) { // the one confirm step, in place; never a browser dialog
+  const who = paName(n.peer), id = esc(n.id), p = u.pre, b = p && p.blocked && typeof p.blocked === 'object' ? p.blocked : null, lines = [];
+  let now = false, idle = false;
+  const down = !!p && !b && p.status === 'dead' && p.can_rotate === true;   // crashed, or its tmux session is gone: there is nothing to interrupt or to wait for
+  if (!p) lines.push(u.preState === 'error' ? (u.preMsg || `Couldn't check what ${who} is doing now.`) : `Checking what ${who} is doing…`);
+  else if (b && b.code !== 'terminal_in_use') lines.push(String(b.message || `${who} can't be rotated now.`));
+  else if (down) {
+    now = true;
+    const run = Number(p.jobs && p.jobs.running) || 0;
+    lines.push(`${who} isn't running. A new session starts with its handoff.`);   // its subagents went with it: the count may still have them, so it is not shown
+    if (run) lines.push(`${rotCount(run, 'detached job')} ${run === 1 ? 'keeps' : 'keep'} running.`);
+  } else {
+    now = p.can_rotate === true; idle = true;
+    const subs = Number(p.subagents) || 0, run = Number(p.jobs && p.jobs.running) || 0, queued = Number(p.jobs && p.jobs.queued) || 0, hours = Number(p.idle_wait_hours) || 12;
+    lines.push(`${who} restarts on a new session and gets a handoff of where it was.`);
+    lines.push(p.busy ? `${who} is in the middle of a turn. Rotate now interrupts it.` : p.idle ? `${who} is idle now, so nothing is interrupted.`
+      : subs ? `${who} is between turns, but its subagents are still working.` : `${who} is not in a turn now.`);
+    lines.push(subs ? `${rotCount(subs, 'running subagent')} will be stopped.` : 'No subagents are running.');
+    lines.push(run || queued ? `${[run ? rotCount(run, 'detached job') + (run === 1 ? ' keeps' : ' keep') + ' running' : '', queued ? rotCount(queued, 'queued job') + (queued === 1 ? ' stays' : ' stay') + ' queued' : ''].filter(Boolean).join(', and ')}.`
+      : 'No detached jobs are running.');
+    if (b) lines.push(`${b.message} Rotate when idle waits for that too.`);
+    else if (!p.idle) lines.push(`Rotate when idle needs 30 seconds with no turn and no running subagents. A busy ${who} may never get there; it gives up after ${rotCount(hours, 'hour')}.`);
+  }
+  const off = u.busy ? 'disabled' : '', first = p && (p.busy || !now) ? 'idle' : 'now';
+  const go = (mode, label) => `<button class="btn ${first === mode ? 'primary' : ''}" data-act="rot-go" data-id="${id}" data-mode="${mode}" data-fk="rot-${mode}-${id}" ${off || (mode === 'now' && !now ? 'disabled' : '')}>${u.busy === mode ? 'Starting…' : label}</button>`;
+  return `<div class="hq" role="alertdialog" tabindex="-1" id="rotAsk-${id}" data-fk="rot-ask-${id}" aria-labelledby="rotAskT-${id}" aria-describedby="rotAskD-${id}"><b class="t1" id="rotAskT-${id}">${down ? `Start a new session for ${esc(who)}?` : `Rotate ${esc(who)}'s session?`}</b>
+      <div id="rotAskD-${id}" style="display:flex;flex-direction:column;gap:4px">${lines.map(l => `<div class="t2">${esc(l)}</div>`).join('')}${u.err ? `<div class="t2"${u.calm ? '' : ' style="color:var(--crit)"'}>${esc(u.err)}</div>` : ''}</div>
+      <div class="acts"><button class="btn ghost" data-act="rot-close" data-id="${id}" data-fk="rot-close-${id}">Not now</button>${
+        !p && u.preState === 'error' ? `<button class="btn" data-act="rot-check" data-id="${id}" data-fk="rot-check-${id}">Check again</button>` : down ? go('now', 'Start now') : idle ? go('idle', 'Rotate when idle') + go('now', 'Rotate now') : ''}</div></div>`;
+}
+function rotNotice(n) { // the notice row: Rotate and the command, or the confirm step, or the state of its rotation
+  const u = ROT[n.id] || {}, r = rotOf(n), st = r ? String(r.state || '') : '', who = paName(n.peer), id = esc(n.id);
+  const live = st === 'waiting' || st === 'rotating', gone = st === 'superseded' || !!u.gone, done = st === 'done';
+  const ask = u.step === 'confirm' && !live && !done && !gone, cmd = typeof n.details.command === 'string' ? n.details.command : '';
+  const sev = st === 'failed' ? 'crit' : live || gone || (done && !r.warning) ? 'info' : 'warn';
+  const title = st === 'failed' ? `${who} session rotation failed` : done ? `${who} is on a new session` : st === 'rotating' ? `Rotating ${who}'s session`
+    : st === 'waiting' ? `${who} rotates when idle` : gone ? `${who} was already rotated` : n.title;
+  const said = r && typeof r.message === 'string' ? r.message : '';
+  const text = u.gone ? u.gone : live || done || st === 'failed' || st === 'superseded' ? said
+    : (st === 'cancelled' || st === 'expired') && said ? `${said} ${rotWhy(n)}` : rotWhy(n);
+  const when = st === 'waiting' ? `Asked ${agoWords(r.requested_at)}${r.expires_at ? ` · stops waiting at ${clock(r.expires_at)}` : ''}`
+    : st === 'rotating' ? `Started ${agoWords(r.started_at || r.requested_at)}` : (done || st === 'failed') && r.finished_at ? agoWords(r.finished_at) : `Session · ${agoWords(n.at)}`;
+  const term = `<button class="btn" data-act="rot-term" data-id="${esc(n.peer)}" data-fk="rot-term-${id}">Open terminal</button>`;
+  const body = ask ? rotAsk(n, u)
+    : st === 'waiting' ? `<div class="acts"><button class="btn" data-act="rot-cancel" data-id="${id}" data-fk="rot-cancel-${id}" ${u.busy ? 'disabled' : ''}>${u.busy === 'cancel' ? 'Cancelling…' : 'Cancel'}</button></div>`
+    : st === 'rotating' || gone ? ''
+    : done ? (r.warning ? `<div class="acts">${term}</div>` : '')
+    : `${u.err ? `<div class="t2" style="color:var(--crit)">${esc(u.err)}</div>` : ''}<div class="acts"><button class="btn primary" data-act="rot-open" data-id="${id}" data-fk="rot-open-${id}">${st === 'failed' ? 'Try again' : 'Rotate'}</button>${
+        st === 'failed' && r.error && r.error.peer_running === false ? term : ''}</div>${
+      cmd ? `<div class="rot-cmd"><code class="mono">${esc(cmd)}</code><button class="btn sm ghost" data-act="copy" data-text="${esc(cmd)}" data-fk="rot-copy-${id}" aria-label="Copy the command">Copy</button></div>` : ''}`;
+  return `
+    <div class="alert ${sev} rot" id="rot-${id}" data-rot="${esc(ask ? 'confirm' : st || 'due')}">
+      ${st === 'rotating' ? '<span class="rot-spin" aria-hidden="true"></span>' : `<span class="sev" aria-hidden="true">${done && !r.warning ? '✓' : sev === 'info' ? 'i' : '!'}</span>`}
+      <span class="xp-main"${live ? ' role="status"' : ''}>
+        <span class="t1" style="font-size:15.5px">${esc(title)}</span>
+        ${text ? `<span class="t2">${esc(text)}</span>` : ''}
+        <span class="t3">${esc(when)}</span></span>
+      ${live || ask ? '' : `<button class="btn sm ghost" data-act="notice-seen" data-id="${id}" data-fk="rot-seen-${id}" aria-label="Dismiss this notice">Got it</button>`}
+      ${body ? `<div class="rot-b">${body}</div>` : ''}
+    </div>`;
+}
+function rotPut(html) { // draws the notices; the keyboard stays on the control it was on
+  const box = $('noticeList'), a = typeof document !== 'undefined' ? document.activeElement : null;
+  const key = a && a.dataset && box && box.contains && box.contains(a) ? a.dataset.fk || '' : '';
+  const drawn = put('noticeList', html);
+  if (key && drawn && box.querySelectorAll) for (const el of box.querySelectorAll('[data-fk]')) if (el.dataset.fk === key && !el.disabled) { el.focus({ preventScroll: true }); break; }
+}
+function rotDraw(id, focus) { // after a press or an answer: the list again, and the keyboard on the confirm step when it has just opened
+  renderChrome(); renderNeeds();
+  const el = focus ? $(focus + id) : null;
+  if (el) { try { el.focus({ preventScroll: true }); } catch {} if (el.scrollIntoView) el.scrollIntoView({ block: 'nearest', behavior: 'smooth' }); }
+}
+function rotUnlink() { if (location.hash.startsWith('#rotate/')) history.replaceState(history.state, '', '#now'); }   // a reload does not open the step again
+function rotWatch(id) { // while the confirm step is open, what it says is read again now and then
+  const u = ROT[id]; if (!u) return;
+  clearTimeout(u.timer); u.timer = null;
+  if (u.step === 'confirm' && rotLive(rotFind(id))) u.step = '';   // started somewhere else meanwhile
+  if (u.step === 'confirm') u.timer = setTimeout(() => { if ((typeof document !== 'undefined' && document.hidden) || u.busy) rotWatch(id); else rotCheck(id); }, 20000);
+}
+async function rotCheck(id) { // GET the preview. It changes nothing on the server
+  const u = rotU(id), g = AUTH.gen;
+  if (!u.pre) { u.preState = 'loading'; u.preMsg = ''; }
+  let d = null, status = 0;
+  try { const r = await api('/api/operator/session-rotation?notice=' + encodeURIComponent(id)); status = r.status; d = await r.json().catch(() => null); } catch {}
+  if (ROT[id] !== u || u.step !== 'confirm' || !authResultCurrent(g)) return;
+  if (status === 200 && d && typeof d === 'object') {
+    u.pre = d; u.preState = 'ok';
+    if (d.rotation && typeof d.rotation === 'object') rotTold(u, d.rotation);
+    if (d.blocked && d.blocked.code === 'already_rotated') { u.gone = String(d.blocked.message || 'Already rotated.'); u.step = ''; rotUnlink(); }
+  } else if (!u.pre || (d && d.code === 'state_unknown')) {   // an answer that no longer holds is not left on show
+    u.pre = null; u.preState = 'error';
+    u.preMsg = d && d.code === 'state_unknown' ? rotUnsure(paName((rotFind(id) || { peer: 'it' }).peer)) : d && typeof d.error === 'string' ? d.error : status === 401 ? 'Sign in on this device first.' : '';
+  }
+  rotWatch(id); rotDraw(id);
+}
+function rotOpen(id) { // the Rotate button, Try again, and the notice's link: only ever opens the confirm step
+  const n = rotOn() ? rotFind(id) : null;
+  if (!n || rotLive(n)) return;
+  if (!isUnlocked()) { openSettings('Unlock first: use your passkey, or the operator token (run `peerswarm ask token` on the host).', true); return; }
+  const u = rotU(id);
+  u.step = 'confirm'; u.err = ''; u.calm = false; u.pre = null; u.preState = 'loading';
+  rotDraw(id, 'rotAsk-');
+  rotCheck(id);
+}
+function rotClose(id) {
+  const u = ROT[id]; if (!u || u.busy) return;
+  u.step = ''; u.err = ''; clearTimeout(u.timer); u.timer = null;
+  rotUnlink(); rotDraw(id, 'rot-');
+}
+function rotRid() { // a new one for each press: 20 letters and digits
+  const b = new Uint8Array(10);
+  if (typeof crypto !== 'undefined' && crypto.getRandomValues) crypto.getRandomValues(b); else for (let i = 0; i < b.length; i++) b[i] = Math.floor(Math.random() * 256);
+  return Array.from(b, x => x.toString(16).padStart(2, '0')).join('');
+}
+async function rotGo(id, mode) { // Rotate now / Rotate when idle: the only place a rotation is asked for
+  const u = ROT[id], n = rotFind(id);
+  if (!u || !n || u.step !== 'confirm' || u.busy || rotLive(n) || (mode !== 'now' && mode !== 'idle')) return;
+  if (!isUnlocked()) { openSettings('Unlock first: use your passkey, or the operator token (run `peerswarm ask token` on the host).', true); return; }
+  u.busy = mode; u.err = ''; u.calm = false; rotDraw(id);
+  try {
+    const d = await operatorPost('/api/operator/session-rotation/start', { notice_id: Number(id), mode, request_id: rotRid() }, { quiet: true, once: true });
+    const here = d.notice_id == null || String(d.notice_id) === String(id);
+    if (here) rotTold(u, d.rotation);
+    if (d.already_running) toast(here ? `A rotation of ${paName(n.peer)} was already asked for. That one goes on.` : `${paName(n.peer)} is already being rotated from another notice.`, { ms: 6000 });
+    u.step = ''; rotUnlink();
+  } catch (e) {
+    if (e && e.data) rotTold(u, e.data.rotation);
+    if (e && e.code === 'already_rotated') { u.gone = e.message; u.step = ''; rotUnlink(); }
+    else if (e && e.code === 'state_unknown') { u.err = rotUnsure(paName(n.peer)); u.calm = true; }
+    else u.err = e && e.status ? e.message : "No answer from the server, so this may not have been sent. Check the state here before trying again.";
+  }
+  u.busy = '';
+  rotWatch(id); rotDraw(id, u.step ? '' : 'rot-');
+  refreshSnapshot();
+  if (u.step) rotCheck(id);
+}
+async function rotCancel(id) { // only while it waits for idle
+  const n = rotFind(id), r = n ? rotOf(n) : null, u = rotU(id);
+  if (!r || r.state !== 'waiting' || u.busy) return;
+  if (!isUnlocked()) { openSettings('Unlock first: use your passkey, or the operator token (run `peerswarm ask token` on the host).', true); return; }
+  u.busy = 'cancel'; u.err = ''; rotDraw(id);
+  try {
+    const d = await operatorPost('/api/operator/session-rotation/cancel', { notice_id: Number(id), rotation_id: r.rotation_id }, { quiet: true, once: true });
+    rotTold(u, d.rotation);
+  } catch (e) {
+    if (e && e.data) rotTold(u, e.data.rotation);
+    toast(e && e.code === 'already_started' ? 'Too late to cancel: the rotation has started.' : e && e.status ? e.message : 'No answer from the server, so it may still be waiting.', { error: true, ms: 6000 });
+  }
+  u.busy = '';
+  rotDraw(id, 'rot-');
+  refreshSnapshot();
+}
+function openRotate(rawId) { // #rotate/<notice>: where the push lands. The confirm step for that notice, and nothing is started
+  let id = rawId || '';
+  try { id = decodeURIComponent(id); } catch {}
+  if (!SNAP || !rotOn()) { if (SNAP_FROM_CACHE) ROT_WAIT = id; else if (SNAP) rotUnlink(); return; }   // a server without it: Needs-you, as before
+  const has = () => (Array.isArray(SNAP.operator_notices) ? SNAP.operator_notices : []).some(x => String(x.id) === id && x.transition === 'session_rotation_due');
+  if (!has()) { if (SNAP_FROM_CACHE) ROT_WAIT = id; else toast('That rotation notice is no longer kept', { error: true }); return; }
+  ROT_PIN = id;
+  const n = rotFind(id), r = n ? rotOf(n) : null, st = r ? r.state : '';
+  if (n && !['waiting', 'rotating', 'done', 'superseded'].includes(st)) rotOpen(id); else rotDraw(id);
+  requestAnimationFrame(() => { const el = $('rot-' + id); if (el && el.scrollIntoView) el.scrollIntoView({ block: 'center', behavior: 'smooth' }); });
+}
+// ---------- /Rotate a session from its notice ----------
 // ---------- Alerts that paged you (item #271) ----------
 // Every "<Coordinator> needs you" page has a tile at the top of Needs-you while it's active, and one quiet line under
 // "Ended alerts" afterwards. A tile opens the alert's page (#alert/<peer>/<id>): what set it off, when, how many
@@ -2933,7 +3166,7 @@ function renderNeeds() {
   if (!typingIn(box)) putKeep('operatorInboxList', html); else box.dataset.dirty = '1';
 
   const notices = budgetNotices();
-  put('noticeList', notices.map(n => `
+  rotPut(notices.map(n => rotOn() && n.kind === 'session_rotation_due' ? rotNotice(n) : `
     <div class="alert ${n.sev}" style="align-items:center">
       <span class="sev" aria-hidden="true">${n.sev === 'info' ? 'i' : '!'}</span>
       <span class="xp-main" role="button" tabindex="0" data-act="notice-open" data-id="${esc(n.id)}" style="cursor:pointer">
@@ -5933,6 +6166,7 @@ function renderAll() {
   if (DOC && DOC.itemId) itemSync();
   if (PA_WAIT && !SNAP_FROM_CACHE) { const w = PA_WAIT; PA_WAIT = null; if (location.hash.startsWith('#alert/')) openPromptAlert(w.peer, encodeURIComponent(w.id)); }
   if (DOC && DOC.pa && docLive(DOC)) paRepaint(DOC);
+  if (ROT_WAIT && !SNAP_FROM_CACHE) { const w = ROT_WAIT; ROT_WAIT = ''; if (location.hash.startsWith('#rotate/')) openRotate(encodeURIComponent(w)); }
   if (DOC && DOC.statusPeer && SHEETS.includes('artifactModal')) { const d = statusDoc(DOC.statusPeer); if (d.html !== DOC.html) { Object.assign(DOC, d); renderDoc(); } }   // the evidence sheet follows the state
 }
 
@@ -12175,6 +12409,12 @@ const ACT = {
   'status-dismiss'(d) { dismissStatus(d.peer, !!d.undo); },
   'notice-seen'(d) { dismissBudgetNotice(d.id); },
   'notice-open'(d) { openNotice(d.id); },
+  'rot-open'(d) { rotOpen(d.id); },
+  'rot-close'(d) { rotClose(d.id); },
+  'rot-check'(d) { rotCheck(d.id); },
+  'rot-go'(d) { rotGo(d.id, d.mode); },
+  'rot-cancel'(d) { rotCancel(d.id); },
+  'rot-term'(d) { openTerminalLink(d.id); },
   sort(d, el) { // two orders: the chip switches between them. More: it opens the menu.
     const o = SORTS[d.list].opts;
     if (o.length <= 2) setSort(d.list, o[(o.indexOf(sortOpt(d.list)) + 1) % o.length][0]);
@@ -12777,7 +13017,7 @@ async function bootstrap() {
   const params = new URLSearchParams(window.location.search);
   const urlTok = params.get('token');
   const hasInbox = params.has('inbox');
-  const wantInbox = hasInbox && !window.location.hash.startsWith('#terminal/') && !window.location.hash.startsWith('#alert/');   // an alert's link opens its page or its coordinator, not Needs-you
+  const wantInbox = hasInbox && !window.location.hash.startsWith('#terminal/') && !window.location.hash.startsWith('#alert/') && !window.location.hash.startsWith('#rotate/');   // an alert's link opens its page or its coordinator, not Needs-you
   if (urlTok) { try { localStorage.setItem('peerswarm_op_token', urlTok.trim()); } catch {} }
   if (urlTok || hasInbox) {
     params.delete('token'); params.delete('inbox');
