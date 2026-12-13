@@ -11499,8 +11499,9 @@ fn refresh_unread_session_rotation_notice_tx(
             "SELECT id FROM operator_notices
              WHERE kind = 'budget_notice' AND peer_id = ?1
                AND transition = 'session_rotation_due' AND read_at IS NULL
+               AND json_extract(details_json, '$.session_key') = ?2
              ORDER BY id DESC LIMIT 1",
-            params![peer_id],
+            params![peer_id, details["session_key"].as_str()],
             |r| r.get(0),
         )
         .optional()?;
@@ -11518,7 +11519,8 @@ fn refresh_unread_session_rotation_notice_tx(
     conn.execute(
         "UPDATE operator_notices SET read_at = ?1
          WHERE kind = 'budget_notice' AND peer_id = ?2
-           AND transition = 'session_rotation_due' AND read_at IS NULL AND id < ?3",
+           AND transition = 'session_rotation_due' AND read_at IS NULL AND id < ?3
+           AND COALESCE(json_extract(details_json, '$.rotation.state'), '') NOT IN ('waiting', 'rotating', 'failed')",
         params![now_str, peer_id, id],
     )?;
     Ok(true)
@@ -11706,14 +11708,16 @@ pub(crate) fn operator_notice(conn: &Connection, id: i64) -> Result<Option<Opera
         .optional()?)
 }
 
-/// The newest `limit` notices, and any older one whose session rotation is waiting or running (#734).
+/// The newest `limit` notices, and any older one whose session rotation (#734) is waiting or running, or failed and
+/// is still unread.
 pub fn list_operator_notices(conn: &Connection, limit: i64) -> Result<Vec<OperatorNoticeRecord>> {
     let mut stmt = conn.prepare(&format!(
         "SELECT {OPERATOR_NOTICE_COLUMNS}
          FROM operator_notices
          WHERE id IN (SELECT id FROM operator_notices ORDER BY id DESC LIMIT ?1)
             OR (transition = 'session_rotation_due'
-                AND json_extract(details_json, '$.rotation.state') IN ('waiting', 'rotating'))
+                AND (json_extract(details_json, '$.rotation.state') IN ('waiting', 'rotating')
+                     OR (json_extract(details_json, '$.rotation.state') = 'failed' AND read_at IS NULL)))
          ORDER BY id DESC"
     ))?;
     let rows = stmt.query_map(params![limit.max(1)], operator_notice_from_row)?;

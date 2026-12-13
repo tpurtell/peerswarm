@@ -135,12 +135,15 @@ impl Fx {
         (changed, jobs)
     }
     fn set(&self, field: &str, value: &str) {
+        self.set_on(self.id(), field, value);
+    }
+    fn set_on(&self, id: i64, field: &str, value: &str) {
         self.conn
-            .execute("UPDATE operator_notices SET details_json = json_set(details_json, ?1, json(?2)) WHERE id = ?3", params![format!("$.rotation.{field}"), value, self.id()])
+            .execute("UPDATE operator_notices SET details_json = json_set(details_json, ?1, json(?2)) WHERE id = ?3", params![format!("$.rotation.{field}"), value, id])
             .unwrap();
     }
     fn rotate(&self, job: &Job) {
-        run(&self.ws, job, &|conn| tmux::restart_peers(&self.ws, conn, Some(&job.peer), false, true, true, REASON));
+        run(&self.ws, job, &|conn| restart(&self.ws, conn, job));
     }
     fn subagent(&self, status: &str) {
         self.conn
@@ -204,6 +207,41 @@ fn tmux_renaming_the_window_of_the_stopped_cli_does_not_leave_the_peer_down() {
     assert_eq!(f.state(), "done", "{:?}", f.rotation());
     let name = tmux::tmux_cmd(&["display-message", "-p", "-t", &f.ws.tmux_target_for("claude"), "#{window_name}"]).unwrap();
     assert_eq!(String::from_utf8_lossy(&name.stdout).trim(), "renamed-by-tmux", "it was renamed in between");
+}
+
+/// Another restart after the checks, before this one has the lock: its new session is left alone.
+#[test]
+fn a_session_that_replaced_the_checked_one_is_never_stopped() {
+    let f = fx();
+    let (_, _, jobs) = f.ask("now", "press0001");
+    tmux::restart_peers(&f.ws, &f.conn, Some("claude"), false, true, false, "by hand").unwrap();
+    let new = f.pid();
+    // As it is until that restart has saved its session's id.
+    f.conn.execute("UPDATE peers SET session_id = ?1 WHERE id = 'claude'", [OLD]).unwrap();
+    f.rotate(&jobs[0]);
+    let error = f.rotation().error.unwrap();
+    assert_eq!((error.code.as_str(), error.peer_running, f.pid()), ("restart_failed", true, new), "{error:?}");
+    assert!(error.message.contains("something else restarted claude"), "{error:?}");
+}
+
+/// Session B's checks never touch the notice, and the waiting rotation, of session A.
+#[test]
+fn a_refresh_only_changes_the_notice_of_its_own_session() {
+    let f = fx();
+    f.draw(BUSY);
+    f.ask("idle", "press0001");
+    let a = f.id();
+    std::fs::write(f.projects.join("session-b.jsonl"), "{\"timestamp\":\"2020-01-01T00:00:00Z\"}\n").unwrap();
+    f.conn.execute("UPDATE peers SET session_id = 'session-b' WHERE id = 'claude'", []).unwrap();
+    assert_eq!(f.evaluate().len(), 1);
+    assert_ne!(f.id(), a);
+    assert!(f.evaluate().is_empty());
+    let saved = |id| notice(&f.conn, id).unwrap().unwrap();
+    assert_eq!(saved(a).read_at, None, "a newer notice's refresh does not dismiss a waiting one");
+    usage::mark_notice_read(&f.conn, f.id()).unwrap();
+    assert!(f.evaluate().is_empty());
+    assert!(saved(a).details["session_key"].as_str().unwrap().contains(OLD));
+    assert_eq!(rotation_of(&saved(a)).unwrap().state, "waiting");
 }
 
 #[test]
@@ -285,7 +323,7 @@ fn one_rotation_per_peer_even_with_two_presses_at_once() {
 fn idle_waits_for_the_turn_and_its_subagents_then_starts_once() {
     let f = fx();
     f.draw(BUSY);
-    let (status, body, jobs) = f.ask("idle", "press0001");
+    let (status, body, jobs) = f.ask("idle", "press0001idle");
     assert_eq!((status, body["rotation"]["state"].as_str(), jobs.len()), (200, Some("waiting"), 0));
     assert_eq!((f.tick().1.len(), f.rotation().idle_since), (0, None), "it is busy");
     f.draw(IDLE);
@@ -306,9 +344,28 @@ fn idle_waits_for_the_turn_and_its_subagents_then_starts_once() {
     assert!(f.evaluate().is_empty());
     usage::mark_notice_read(&f.conn, f.id()).unwrap();
     assert_eq!(f.state(), "waiting");
-    // A new server process has only the database.
+    // A new server process has only the database. It keeps the wait, but looks for 30 seconds itself.
     let conn = db::open_workspace_db(&f.ws).unwrap();
+    let new_server = || SEEN_IDLE.lock().unwrap().retain(|(id, _)| id != "press0001idle");
+    new_server();
     let mut jobs = Vec::new();
+    assert!(tick(&f.ws, &conn, &mut |j| jobs.push(j)));
+    assert_eq!((jobs.len(), f.state().as_str()), (0, "waiting"));
+    assert_ne!(f.rotation().idle_since.as_deref(), Some("2026-01-01T00:00:00Z"));
+    // So does a look that failed, or one long after the last.
+    f.set("idle_since", "\"2026-01-01T00:00:00Z\"");
+    f.conn.execute_batch("ALTER TABLE subagents RENAME TO moved").unwrap();
+    assert_eq!((f.tick().1.len(), f.rotation().idle_since), (0, None));
+    f.conn.execute_batch("ALTER TABLE moved RENAME TO subagents").unwrap();
+    f.tick();
+    f.set("idle_since", "\"2026-01-01T00:00:00Z\"");
+    for (id, t) in SEEN_IDLE.lock().unwrap().iter_mut() {
+        if id == "press0001idle" {
+            *t -= IDLE_GAP;
+        }
+    }
+    assert_eq!(f.tick().1.len(), 0);
+    f.set("idle_since", "\"2026-01-01T00:00:00Z\"");
     assert!(tick(&f.ws, &conn, &mut |j| jobs.push(j)));
     assert_eq!((jobs.len(), f.state().as_str()), (1, "rotating"));
     assert_eq!(f.tick().1.len(), 0, "it starts once");
@@ -503,6 +560,10 @@ fn an_active_rotation_is_listed_however_old_its_notice_is_and_a_refresh_keeps_it
     }
     let listed: Vec<i64> = usage::list_operator_notices(&f.conn, 2).unwrap().iter().map(|n| n.id).collect();
     assert_eq!(listed, [id + 5, id + 4, id]);
-    f.conn.execute("UPDATE operator_notices SET details_json = json_set(details_json, '$.rotation.state', 'cancelled') WHERE id = ?1", [id]).unwrap();
+    f.set_on(id, "state", "\"failed\"");
+    assert_eq!(usage::list_operator_notices(&f.conn, 2).unwrap().len(), 3, "a failure stays until it is read");
+    usage::mark_notice_read(&f.conn, id).unwrap();
+    assert_eq!(usage::list_operator_notices(&f.conn, 2).unwrap().len(), 2);
+    f.set_on(id, "state", "\"cancelled\"");
     assert_eq!(usage::list_operator_notices(&f.conn, 2).unwrap().len(), 2);
 }

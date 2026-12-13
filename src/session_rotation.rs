@@ -28,6 +28,8 @@ pub const TRANSITION: &str = "session_rotation_due";
 const IDLE_WAIT_HOURS: i64 = 12;
 /// It must look idle for this long, so a rotation doesn't land between two turns.
 const IDLE_FOR_SECS: i64 = 30;
+/// Two looks further apart than this say nothing about the time between them.
+const IDLE_GAP: Duration = Duration::from_secs(20);
 /// `restart_peers` has a limit on every step it waits for, far below this. A rotation still unfinished
 /// after it lost its result.
 const NO_RESULT_MINS: i64 = 45;
@@ -77,6 +79,8 @@ pub struct Job {
     pub notice_id: i64,
     pub peer: String,
     pub rotation: Rotation,
+    /// The CLI process that was checked, and the only one this may stop.
+    process: Option<(i64, i64)>,
 }
 
 fn err(status: u16, code: &str, message: &str) -> Reply {
@@ -198,6 +202,12 @@ fn session(ws: &Workspace, conn: &Connection, n: &OperatorNoticeRecord) -> Sessi
 
 fn pane_pid(ws: &Workspace, peer: &str) -> Option<i64> {
     tmux::live_pane_for_workspace(ws, &ws.tmux_target_for(peer)).map(|(pane, _)| pane.pid)
+}
+
+/// The running CLI: its process and when that started.
+fn cli_process(ws: &Workspace, peer: &str) -> Option<(i64, i64)> {
+    let pid = pane_pid(ws, peer)?;
+    Some((pid, read_proc_stat(pid)?.start_ticks))
 }
 
 fn process_age(pid: i64) -> Option<Duration> {
@@ -363,6 +373,8 @@ pub fn start(ws: &Workspace, conn: &Connection, body: &Value, who: &str, run: &m
         Ok(None) => {}
         Err(e) => return unknown_state(e),
     }
+    // Read before the checks, so a CLI that is replaced during them is not the one they passed.
+    let process = cli_process(ws, &n.peer_id);
     if let Some(reply) = blocked(ws, conn, &n, mode == "now") {
         return reply;
     }
@@ -396,7 +408,7 @@ pub fn start(ws: &Workspace, conn: &Connection, body: &Value, who: &str, run: &m
     }
     record(ws, conn, who, if mode == "now" { "started" } else { "waiting" }, id, &n.peer_id, &r);
     if mode == "now" {
-        run(Job { notice_id: id, peer: n.peer_id.clone(), rotation: r.clone() });
+        run(Job { notice_id: id, peer: n.peer_id.clone(), rotation: r.clone(), process });
     }
     started(&n, &r, false, false)
 }
@@ -473,10 +485,21 @@ fn failed(ws: &Workspace, peer: &str, r: &Rotation, code: &str, why: &str) -> Ro
 pub fn spawn(ws: &Workspace, version: &Arc<AtomicU64>, job: Job) {
     let (ws, version) = (ws.clone(), Arc::clone(version));
     tmux::spawn_tmux_worker(move || {
-        let restart = |conn: &Connection| tmux::restart_peers(&ws, conn, Some(&job.peer), false, true, true, REASON);
-        run(&ws, &job, &restart);
+        run(&ws, &job, &|conn| restart(&ws, conn, &job));
         version.fetch_add(1, Ordering::Relaxed);
     });
+}
+
+/// The same as the notice's command, but it stops only the CLI and session that were checked. Another
+/// restart can come in between, and its new session must not be the one that is stopped.
+fn restart(ws: &Workspace, conn: &Connection, job: &Job) -> Result<Vec<tmux::RestartOutcome>> {
+    tmux::restart_peers_if(ws, conn, Some(&job.peer), false, true, true, REASON, &|peer| {
+        // A restart saves its new session's id only after it lets go of the lock, so the process counts too.
+        let same = cli_process(ws, peer) == job.process
+            && notice(conn, job.notice_id)?.is_some_and(|n| session(ws, conn, &n) == Session::Same);
+        anyhow::ensure!(same, "something else restarted {peer} just before, so it was left alone");
+        Ok(())
+    })
 }
 
 type Restart<'a> = &'a dyn Fn(&Connection) -> Result<Vec<tmux::RestartOutcome>>;
@@ -560,6 +583,20 @@ pub fn tick(ws: &Workspace, conn: &Connection, run: &mut dyn FnMut(Job)) -> bool
     changed
 }
 
+/// When each waiting rotation's coordinator was last seen idle, by this process only. So a server that
+/// was down, or looks that failed, start the 30 seconds again.
+static SEEN_IDLE: std::sync::Mutex<Vec<(String, std::time::Instant)>> = std::sync::Mutex::new(Vec::new());
+
+/// Notes this look. Returns whether the one before it was idle too, and recent.
+fn idle_again(rotation_id: &str, idle: bool) -> bool {
+    let mut seen = SEEN_IDLE.lock().unwrap_or_else(|e| e.into_inner());
+    let before = seen.iter().position(|(id, _)| id == rotation_id).map(|i| seen.swap_remove(i).1);
+    if idle {
+        seen.push((rotation_id.into(), std::time::Instant::now()));
+    }
+    idle && before.is_some_and(|t| t.elapsed() <= IDLE_GAP)
+}
+
 fn tick_waiting(ws: &Workspace, conn: &Connection, n: &OperatorNoticeRecord, r: &Rotation, run: &mut dyn FnMut(Job)) -> Result<bool> {
     let (now, peer) = (Utc::now(), &n.peer_id);
     let end = |state: &str, message: String| -> Result<bool> {
@@ -579,16 +616,19 @@ fn tick_waiting(ws: &Workspace, conn: &Connection, n: &OperatorNoticeRecord, r: 
     // Reading the session's files is the slow part, so only when it can matter.
     let restarted: Option<String> = conn.query_row("SELECT last_restart_at FROM peers WHERE id = ?1", [peer], |x| x.get(0)).optional()?.flatten();
     let restarted = restarted.as_deref().and_then(time).is_some_and(|t| time(&r.requested_at).is_some_and(|q| t >= q));
-    let idle = look(ws, conn, peer)?.idle;
+    let process = cli_process(ws, peer);
+    let idle = look(ws, conn, peer).is_ok_and(|l| l.idle);
     if idle || restarted {
         if session(ws, conn, n) == Session::Rotated {
             return end("superseded", format!("{} already has a newer session, so there was nothing to rotate.", name(peer)));
         }
     }
-    if !idle || blocked(ws, conn, n, true).is_some() {
+    let ready = idle && blocked(ws, conn, n, true).is_none();
+    let again = idle_again(&r.rotation_id, ready);
+    if !ready {
         return Ok(r.idle_since.is_some() && save(conn, n.id, "waiting", &Rotation { idle_since: None, ..r.clone() })?);
     }
-    match r.idle_since.as_deref().and_then(time) {
+    match r.idle_since.as_deref().and_then(time).filter(|_| again) {
         None => save(conn, n.id, "waiting", &Rotation { idle_since: Some(at(now)), ..r.clone() }),
         Some(since) if (now - since).num_seconds() < IDLE_FOR_SECS => Ok(false),
         Some(_) => {
@@ -597,7 +637,8 @@ fn tick_waiting(ws: &Workspace, conn: &Connection, n: &OperatorNoticeRecord, r: 
             let claimed = save(conn, n.id, "waiting", &next)?;
             if claimed {
                 record(ws, conn, "system", "started", n.id, peer, &next);
-                run(Job { notice_id: n.id, peer: peer.clone(), rotation: next });
+                idle_again(&r.rotation_id, false);
+                run(Job { notice_id: n.id, peer: peer.clone(), rotation: next, process });
             }
             Ok(claimed)
         }

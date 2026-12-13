@@ -3534,6 +3534,22 @@ pub fn restart_peers(
     send_recover_prompt: bool,
     reason: &str,
 ) -> Result<Vec<RestartOutcome>> {
+    restart_peers_if(ws, conn, peer_filter, force_kill, fresh, send_recover_prompt, reason, &|_| Ok(()))
+}
+
+/// `restart_peers`, but `still_wanted` is asked about each peer under the lifecycle lock, before
+/// anything of it is stopped. Its error stops the restart there.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn restart_peers_if(
+    ws: &Workspace,
+    conn: &Connection,
+    peer_filter: Option<&str>,
+    force_kill: bool,
+    fresh: bool,
+    send_recover_prompt: bool,
+    reason: &str,
+    still_wanted: &dyn Fn(&str) -> Result<()>,
+) -> Result<Vec<RestartOutcome>> {
     if !tmux_available() {
         bail!("tmux is required on PATH to restart peerswarm coordinators");
     }
@@ -3574,6 +3590,7 @@ pub fn restart_peers(
             continue;
         }
         let lifecycle_guard = acquire_peer_lifecycle_lock(ws, Duration::from_secs(15))?;
+        still_wanted(&peer_id)?;
         let peer_cfg = &ws.config.peers[&peer_id];
         let target = ws.tmux_target_for(&peer_id);
         let used_sigkill = force_kill
