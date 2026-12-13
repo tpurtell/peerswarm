@@ -39028,3 +39028,81 @@ fn test_item700_operator_mail_is_chat_only_and_system_alerts_take_no_replies() {
     assert_eq!(asks[0].id, ask.id);
     assert_eq!(asks[0].from_peer, "codex");
 }
+
+#[test]
+fn job_done_watches_survive_sibling_launches_and_fire_independently() {
+    use peerswarm::watch::{add_watch, evaluate_watches, get_watch, AddWatchInput};
+
+    let (_tmp, root) = setup_temp_repo();
+    let ws = Workspace::discover(Some(&root)).unwrap();
+    state::init_workspace(&ws, true).unwrap();
+    let conn = open_workspace_db(&ws).unwrap();
+    conn.execute(
+        "INSERT INTO items (id, title, kind, status, priority, tier, labels, created_at, updated_at)
+         VALUES (730, 'Parallel builds', 'task', 'open', 'p1', 'standard', '', ?1, ?1)",
+        [chrono::Utc::now().to_rfc3339()],
+    ).unwrap();
+
+    // Exercise the CLI launch hook, controlling completion order without running host units.
+    let mock = root.join("mock-systemd");
+    write_exec(&mock.join("systemctl"), "echo running");
+    write_exec(&mock.join("systemd-run"), "exit 0");
+    write_exec(&mock.join("setsid"), "exit 99");
+    let launch = |name: &str| -> i64 {
+        let out = Command::new(bin_path())
+            .current_dir(&root)
+            .env("PATH", format!("{}:/usr/bin:/bin", mock.display()))
+            .arg("--root").arg(&root)
+            .args(["job", "run", "--name", name, "--peer", "codex", "--item", "730", "--", "true"])
+            .output().unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        conn.query_row("SELECT id FROM jobs WHERE name=?1", [name], |r| r.get(0)).unwrap()
+    };
+    let arm = |peer_id: &str, on_predicate: &str| {
+        add_watch(&ws, &conn, AddWatchInput {
+            peer_id,
+            on_predicate,
+            intended_item_id: Some(730),
+            reason: "wait for build",
+            ttl: None,
+        }).unwrap().watch.id
+    };
+    let status = |id| get_watch(&conn, id).unwrap().status;
+    let first = launch("first");
+    let a = arm("codex", &format!("job_done:{first}"));
+    let queue = arm("codex", "merge_queue_le:0");
+    let second = launch("second");
+    let b = arm("codex", &format!("job_done:{second}"));
+    let third = launch("third");
+    let other = arm("claude", &format!("job_done:{third}"));
+    let fourth = launch("fourth");
+    conn.execute("UPDATE peers SET desired_state='running', schedule_state='active', breaker_state='closed'", []).unwrap();
+    assert_eq!(status(queue), "resolved");
+    assert!(evaluate_watches(&ws, &conn).unwrap().fired_batches.is_empty());
+    for id in [a, b, other] {
+        assert_eq!(status(id), "armed");
+    }
+
+    let finish = |job, expected, peer: &str| {
+        conn.execute("UPDATE jobs SET status='succeeded', exit_code=0 WHERE id=?1", [job]).unwrap();
+        let ev = evaluate_watches(&ws, &conn).unwrap();
+        assert_eq!(ev.fired_batches.len(), 1, "job {job}: {ev:?}");
+        let batch = &ev.fired_batches[0];
+        assert_eq!(batch.watch_ids, vec![expected]);
+        assert_eq!(batch.peer_id, peer);
+        mail::ack_messages(&conn, &[batch.mail_id], Some(peer)).unwrap();
+        // Sending mail probes health and opens the breaker on our tmux-less fixture.
+        conn.execute("UPDATE peers SET breaker_state='closed' WHERE id=?1", [peer]).unwrap();
+    };
+    finish(second, b, "codex");
+    assert_eq!(status(a), "armed");
+    finish(third, other, "claude");
+    finish(first, a, "codex");
+    assert_eq!(status(b), "fired");
+
+    let pending = arm("codex", &format!("job_done:{fourth}"));
+    arm("claude", &format!("job_done:{fourth}"));
+    assert_eq!(peerswarm::watch::clear_watches(&conn, "claude", Some(730)).unwrap(), 1);
+    peerswarm::watch::auto_resolve_watches_for_item_action(&conn, None, 730, "done", true);
+    assert_eq!(status(pending), "resolved");
+}

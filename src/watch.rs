@@ -803,11 +803,13 @@ pub fn auto_resolve_watches_for_item_action(
             ],
         );
     } else if let Some(actor) = actor_peer.map(str::trim).filter(|s| !s.is_empty()) {
-        // Resolve actor's own armed watches targeting this item
+        // Starting work supersedes scheduling triggers for all peers. Job completion
+        // watches still need their specific result, even when another peer starts work.
         let _ = conn.execute(
             "UPDATE wake_watches
              SET status = 'resolved', resolved_at = ?1, resolve_reason = ?2
-             WHERE status = 'armed' AND peer_id = ?3 AND intended_item_id = ?4",
+             WHERE status = 'armed' AND peer_id = ?3 AND intended_item_id = ?4
+               AND predicate_kind != 'job_done'",
             params![
                 now_s,
                 format!("{actor} started work on #{item_id} ({action_label})"),
@@ -815,11 +817,11 @@ pub fn auto_resolve_watches_for_item_action(
                 item_id
             ],
         );
-        // Resolve OTHER peers' armed watches targeting this same item so we don't wake them on a claimed item
         let _ = conn.execute(
             "UPDATE wake_watches
              SET status = 'resolved', resolved_at = ?1, resolve_reason = ?2
-             WHERE status = 'armed' AND peer_id != ?3 AND intended_item_id = ?4",
+             WHERE status = 'armed' AND peer_id != ?3 AND intended_item_id = ?4
+               AND predicate_kind != 'job_done'",
             params![
                 now_s,
                 format!("intended item #{item_id} claimed/started by {actor}"),
@@ -1117,8 +1119,7 @@ pub fn evaluate_watches_at(
 
     // 3. Auto-resolve watches whose intended item is now closed, claimed by another peer, or had
     //    NEW live work started strictly after the watch was created.
-    //    - Never auto-resolve a `job_done:<jid>` watch because `<jid>` itself (or existing work on
-    //      `intended_item_id`) is running — waiting for that running job is the whole point!
+    //    - As in the launch/claim hook, job_done survives ownership changes and new work.
     //    - Never auto-resolve a peer's own watch because of a pre-existing subagent/job that was
     //      already running before `w.created_at`.
     let live_sa_items_after = |since_ts: &str, peer: &str, item_id: i64| -> bool {
@@ -1175,10 +1176,10 @@ pub fn evaluate_watches_at(
                 Some((ref st, _)) if matches!(st.as_str(), "done" | "cancelled") => {
                     Some(format!("intended item #{iid} is already `{st}`"))
                 }
+                _ if w.predicate_kind == "job_done" => None,
                 Some((ref st, Some(ref owner))) if st == "in_progress" && owner != &w.peer_id => {
                     Some(format!("intended item #{iid} is now in_progress by `{owner}`"))
                 }
-                _ if w.predicate_kind == "job_done" => None,
                 _ => {
                     // Only resolve for live jobs/subagents started STRICTLY AFTER `w.created_at`
                     // (or live jobs owned by another peer on the same intended item).
