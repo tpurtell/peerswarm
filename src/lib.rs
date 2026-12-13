@@ -920,13 +920,19 @@ pub fn run(cli: Cli) -> Result<i32> {
                 println!("{}", serde_json::to_string_pretty(&list)?);
             } else {
                 for r in &list {
+                    let handoff_part = r
+                        .handoff_path
+                        .as_deref()
+                        .map(|p| format!(" handoff={p}"))
+                        .unwrap_or_default();
                     println!(
-                        "RESTARTED [{}] target={} resumed={} sigkill={} recovery_prompt={} ({})",
+                        "RESTARTED [{}] target={} resumed={} sigkill={} recovery_prompt={}{} ({})",
                         r.peer_id,
                         r.tmux_target,
                         r.resumed,
                         r.used_sigkill,
                         r.recovery_prompt_sent,
+                        handoff_part,
                         r.reason
                     );
                 }

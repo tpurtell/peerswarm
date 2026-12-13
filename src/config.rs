@@ -552,6 +552,12 @@ pub struct WatchdogConfig {
     /// Seconds to wait for a newly launched/restarted CLI pane to reach idle before sending kickoff prompt
     #[serde(default = "default_ready_timeout_secs")]
     pub ready_timeout_secs: u64,
+    /// Emit an operator notice when an active coordinator session file reaches this size in MiB (0 = disable)
+    #[serde(default = "default_session_rotate_warn_mb")]
+    pub session_rotate_warn_mb: u64,
+    /// Emit an operator notice when an active coordinator session reaches this age in days (0 = disable)
+    #[serde(default = "default_session_rotate_warn_days")]
+    pub session_rotate_warn_days: u64,
 }
 
 impl Default for WatchdogConfig {
@@ -562,6 +568,8 @@ impl Default for WatchdogConfig {
             restart_window_secs: default_restart_window_secs(),
             base_backoff_secs: default_base_backoff_secs(),
             ready_timeout_secs: default_ready_timeout_secs(),
+            session_rotate_warn_mb: default_session_rotate_warn_mb(),
+            session_rotate_warn_days: default_session_rotate_warn_days(),
         }
     }
 }
@@ -577,6 +585,12 @@ fn default_base_backoff_secs() -> u64 {
 }
 fn default_ready_timeout_secs() -> u64 {
     25
+}
+fn default_session_rotate_warn_mb() -> u64 {
+    250
+}
+fn default_session_rotate_warn_days() -> u64 {
+    7
 }
 
 /// Item #153. None of these can turn off the first alert for an approval prompt.

@@ -1070,10 +1070,17 @@ pub(crate) fn capture_switch_handoff(
 pub(crate) fn render_switch_handoff_md(ws: &Workspace, snap: &SwitchHandoffSnapshot) -> String {
     let redact = |s: &str| sessions::redact_secrets_for_workspace(ws, s);
     let mut md = String::new();
-    md.push_str(&format!(
-        "# Account Switch Handoff: `{}` (`{}` -> `{}`)\n\n",
-        snap.peer_id, snap.from_account, snap.to_account
-    ));
+    if snap.from_account == snap.to_account {
+        md.push_str(&format!(
+            "# Session Rotation Handoff: `{}` (account `{}`)\n\n",
+            snap.peer_id, snap.to_account
+        ));
+    } else {
+        md.push_str(&format!(
+            "# Account Switch Handoff: `{}` (`{}` -> `{}`)\n\n",
+            snap.peer_id, snap.from_account, snap.to_account
+        ));
+    }
     md.push_str(&format!("- **Timestamp (UTC):** {}\n", snap.created_at_utc));
     md.push_str(&format!("- **Fresh session name:** `{}`\n", snap.session_name));
     md.push_str(&format!("- **Reason:** {}\n", clip_single_line(&redact(&snap.reason), 240)));

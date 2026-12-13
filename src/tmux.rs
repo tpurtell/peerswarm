@@ -3057,7 +3057,20 @@ pub fn launch_peers(
                 not_sent.push(format!("{}: {INPUT_REFUSED}, or its process exited", plan.peer_id));
                 continue;
             };
-            let _ = wait_until_pane_ready(&started_pane.id, &plan.cli, ready_timeout);
+            let ready = wait_until_pane_ready_for_pane(
+                &started_pane,
+                started_ticks,
+                &plan.cli,
+                Duration::from_secs(ready_timeout),
+            );
+            if !ready && is_known_cli(&plan.cli) {
+                log_prompt_not_sent(ws, conn, &plan.peer_id);
+                not_sent.push(format!(
+                    "{}: CLI did not reach an idle prompt within {ready_timeout}s",
+                    plan.peer_id
+                ));
+                continue;
+            }
             for (idx, cmd) in plan.post_start_commands.iter().enumerate() {
                 let Some(guard) = wait_to_type_after_start_for_pane(
                     ws,
@@ -3073,6 +3086,14 @@ pub fn launch_peers(
                     not_sent.push(format!("{}: {INPUT_REFUSED}, or its prompt wasn't empty", plan.peer_id));
                     break;
                 };
+                if is_known_cli(&plan.cli)
+                    && !capture_pane_for_pane(&started_pane, 0)
+                        .is_ok_and(|s| screen_is_ready_for_startup(&plan.cli, &s))
+                {
+                    log_prompt_not_sent(ws, conn, &plan.peer_id);
+                    not_sent.push(format!("{}: prompt was not ready when typing startup command", plan.peer_id));
+                    break;
+                }
                 // A peer that was already running gets this too, in its existing screen —
                 // strictly pinned to the exact pane, PID, and target identity (#145 R4 I14).
                 match send_tmux_line_outside_usage_screen_guarded(
@@ -3095,7 +3116,12 @@ pub fn launch_peers(
                 drop(guard);
                 if idx + 1 < plan.post_start_commands.len() {
                     thread::sleep(Duration::from_millis(1200));
-                    let _ = wait_until_pane_ready(&started_pane.id, &plan.cli, 12);
+                    let _ = wait_until_pane_ready_for_pane(
+                        &started_pane,
+                        started_ticks,
+                        &plan.cli,
+                        Duration::from_secs(12),
+                    );
                 }
             }
         }
@@ -3170,8 +3196,25 @@ pub fn build_kickoff_prompt(conn: &Connection, peer_id: &str, kind: KickoffKind)
     }
 }
 
-/// Poll a tmux pane until its CLI reaches an `idle` prompt (or `timeout_secs` elapses).
-/// Avoids sending kickoff prompts prematurely while a CLI is still booting or stuck on a splash screen.
+fn is_known_cli(cli: &str) -> bool {
+    matches!(cli, "claude" | "codex" | "agy")
+}
+
+/// Visible-screen readiness check before sending startup/recovery prompts.
+/// Requires `idle` on the visible screen, plus an empty/placeholder prompt for CLIs with
+/// deterministic empty prompts (`codex`, `agy`) so stale drafts or read-only views never match.
+fn screen_is_ready_for_startup(cli: &str, screen: &str) -> bool {
+    if classify_screen(cli, screen).0 != "idle" {
+        return false;
+    }
+    match cli {
+        "codex" | "agy" => screen_has_empty_prompt(cli, screen),
+        _ => true,
+    }
+}
+
+/// Poll a tmux pane's visible screen (0 scrollback lines, so old prompts left in scrollback across
+/// `respawn-pane` cannot false-positive) until its CLI reaches an `idle` ready prompt.
 pub fn wait_until_pane_ready(target: &str, cli: &str, timeout_secs: u64) -> bool {
     let deadline = std::time::Instant::now() + Duration::from_secs(timeout_secs.max(1));
     let mut consecutive_idle = 0u8;
@@ -3181,9 +3224,8 @@ pub fn wait_until_pane_ready(target: &str, cli: &str, timeout_secs: u64) -> bool
                 return false;
             }
             let identity = PaneIdentity::from_resolved(&pane, target);
-            if let Ok(screen) = capture_pane_with_identity(&identity, Some(pane.pid), 80) {
-                let (cls, _) = classify_screen(cli, &screen);
-                if cls == "idle" {
+            if let Ok(screen) = capture_pane_with_identity(&identity, Some(pane.pid), 0) {
+                if screen_is_ready_for_startup(cli, &screen) {
                     consecutive_idle += 1;
                     if consecutive_idle >= 2 {
                         return true;
@@ -3191,6 +3233,36 @@ pub fn wait_until_pane_ready(target: &str, cli: &str, timeout_secs: u64) -> bool
                 } else {
                     consecutive_idle = 0;
                 }
+            }
+        }
+        thread::sleep(Duration::from_millis(450));
+    }
+    false
+}
+
+/// Process-pinned variant of `wait_until_pane_ready`: enforces the exact spawned `PaneProcess` and
+/// `start_ticks` on every poll so a dead/replaced process stops immediately, and inspects only the
+/// visible viewport (`lines = 0`).
+fn wait_until_pane_ready_for_pane(
+    pane: &PaneProcess,
+    start_ticks: i64,
+    cli: &str,
+    timeout: Duration,
+) -> bool {
+    let deadline = std::time::Instant::now() + timeout.max(Duration::from_secs(1));
+    let mut consecutive_idle = 0u8;
+    while !test_tmux_worker_stopped() && std::time::Instant::now() < deadline {
+        if !pane_matches_live_pid(pane) || !is_process_alive(pane.pid, start_ticks) {
+            return false;
+        }
+        if let Ok(screen) = capture_pane_for_pane(pane, 0) {
+            if screen_is_ready_for_startup(cli, &screen) {
+                consecutive_idle += 1;
+                if consecutive_idle >= 2 {
+                    return true;
+                }
+            } else {
+                consecutive_idle = 0;
             }
         }
         thread::sleep(Duration::from_millis(450));
@@ -3439,6 +3511,8 @@ pub struct RestartOutcome {
     pub used_sigkill: bool,
     pub recovery_prompt_sent: bool,
     pub reason: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub handoff_path: Option<String>,
 }
 
 /// Managed restart of one peer or the entire swarm (e.g. after a vendor CLI update or recovery).
@@ -3501,6 +3575,25 @@ pub fn restart_peers(
                 .map(|s| s.eq_ignore_ascii_case("SIGKILL") || s == "9")
                 .unwrap_or(peer_cfg.cli == "claude");
 
+        let active_acc_id = crate::accounts::active_account_id(conn, &peer_id)?;
+        let active_acc = peer_cfg.find_account(&active_acc_id);
+        let session_name = dated_session_name(ws, &peer_id, peer_cfg, Some(&active_acc_id));
+        let fresh_rotation = fresh && peer_cfg.session_id.is_none();
+        // Capture redacted handoff state BEFORE tearing down the old coordinator process so
+        // fresh session rotations preserve active items, durable jobs, interrupted subagents,
+        // and recent turns cleanly (just like account switches).
+        let handoff_snap = fresh_rotation.then(|| {
+            crate::accounts::capture_switch_handoff(
+                ws,
+                conn,
+                &peer_id,
+                &active_acc_id,
+                &active_acc_id,
+                reason,
+                &session_name,
+            )
+        });
+
         let (_sess, win_name) = ws.tmux_session_for(&peer_id);
         let scoped_tag = scoped_target_tag(ws, &target);
         let expected_pane = match resolve_exact_pane_for_workspace(ws, &target)? {
@@ -3539,8 +3632,6 @@ pub fn restart_peers(
             }
         };
 
-        let active_acc_id = crate::accounts::active_account_id(conn, &peer_id)?;
-        let active_acc = peer_cfg.find_account(&active_acc_id);
         let plan = build_launch_plan(ws, &peer_id, peer_cfg, active_acc.as_ref(), &mut sessions, fresh);
         let shell_cmd = render_shell_command(
             ws,
@@ -3557,6 +3648,17 @@ pub fn restart_peers(
         drop(lifecycle_guard);
         drop(stop_guard); // not held while the CLI starts
 
+        // For fresh `codex` / `agy` rotations without a pinned config session_id, the CLI allocates
+        // its own rollout/conversation ID once started, so clear `peers.session_id` in SQLite until
+        // `sync_token_usage` discovers it while keeping a marker in `sessions.peers` so future
+        // watchdog crash recovery still resumes with `--last` / `--continue`.
+        let effective_session_id: Option<String> = if fresh_rotation
+            && matches!(peer_cfg.cli.as_str(), "codex" | "agy")
+        {
+            None
+        } else {
+            Some(plan.session_id.clone())
+        };
         sessions
             .peers
             .insert(plan.peer_id.clone(), plan.session_id.clone());
@@ -3578,14 +3680,36 @@ pub fn restart_peers(
                 breaker_tripped_at = NULL,
                 last_seen_at = ?4
              WHERE id = ?5",
-            params![plan.session_id, plan.tmux_target, pane_pid, now, peer_id],
+            params![effective_session_id, plan.tmux_target, pane_pid, now, peer_id],
         )?;
+        let handoff_path = if let Some(ref snap) = handoff_snap {
+            for sub in &snap.interrupted_subagents {
+                let _ = conn.execute(
+                    "UPDATE subagents SET status = 'interrupted', ended_at = COALESCE(ended_at, ?1)
+                     WHERE id = ?2 AND peer_id = ?3 AND status = 'running'",
+                    params![now, sub.id, peer_id],
+                );
+            }
+            crate::accounts::write_switch_handoff(ws, snap).ok()
+        } else {
+            None
+        };
 
         let mut prompt_sent = false;
         if send_recover_prompt {
-            let ready = wait_until_pane_ready(&pane_id, &plan.cli, ready_timeout);
             let mut refused = false;
             if let Some((started_pane, started_ticks)) = started_pinned {
+                let ready = wait_until_pane_ready_for_pane(
+                    &started_pane,
+                    started_ticks,
+                    &plan.cli,
+                    Duration::from_secs(ready_timeout),
+                );
+                if !ready && is_known_cli(&plan.cli) {
+                    log_prompt_not_sent(ws, conn, &peer_id);
+                    eprintln!("peerswarm: {peer_id}: CLI did not reach an idle prompt within {ready_timeout}s; skipped startup prompt so the input box stays clean.");
+                    refused = true;
+                }
                 let wait_to_type = || {
                     let guard = wait_to_type_after_start_for_pane(
                         ws,
@@ -3603,54 +3727,87 @@ pub fn restart_peers(
                     }
                     guard
                 };
-                for cmd in &peer_cfg.post_start_commands {
-                    let Some(guard) = wait_to_type() else { refused = true; break };
-                    match send_tmux_line_outside_usage_screen_guarded(
-                        &plan.cli,
-                        &started_pane,
-                        started_ticks,
-                        &plan.tmux_target,
-                        cmd,
-                    ) {
-                        Ok(None) => {}
-                        Ok(Some(reason)) => {
-                            eprintln!("peerswarm: {peer_id}: {reason}");
+                if !refused {
+                    for cmd in &peer_cfg.post_start_commands {
+                        let Some(guard) = wait_to_type() else { refused = true; break };
+                        if is_known_cli(&plan.cli)
+                            && !capture_pane_for_pane(&started_pane, 0)
+                                .is_ok_and(|s| screen_is_ready_for_startup(&plan.cli, &s))
+                        {
+                            log_prompt_not_sent(ws, conn, &peer_id);
                             refused = true;
                             break;
                         }
-                        Err(error) => {
-                            eprintln!("peerswarm: {peer_id}: startup input not confirmed: {error}");
-                            refused = true;
-                            break;
+                        match send_tmux_line_outside_usage_screen_guarded(
+                            &plan.cli,
+                            &started_pane,
+                            started_ticks,
+                            &plan.tmux_target,
+                            cmd,
+                        ) {
+                            Ok(None) => {}
+                            Ok(Some(reason)) => {
+                                eprintln!("peerswarm: {peer_id}: {reason}");
+                                refused = true;
+                                break;
+                            }
+                            Err(error) => {
+                                eprintln!("peerswarm: {peer_id}: startup input not confirmed: {error}");
+                                refused = true;
+                                break;
+                            }
                         }
+                        drop(guard);
+                        thread::sleep(Duration::from_millis(1200));
+                        let _ = wait_until_pane_ready_for_pane(
+                            &started_pane,
+                            started_ticks,
+                            &plan.cli,
+                            Duration::from_secs(12),
+                        );
                     }
-                    drop(guard);
-                    thread::sleep(Duration::from_millis(1200));
-                    let _ = wait_until_pane_ready(&started_pane.id, &plan.cli, 12);
                 }
-                let prompt = build_kickoff_prompt(
-                    conn,
-                    &peer_id,
-                    KickoffKind::ManagedRestart(reason.to_string()),
-                );
-                let alive = ready || pane_matches_live_pid(&started_pane);
-                if let Some(_guard) = (!refused && alive).then(wait_to_type).flatten() {
-                    prompt_sent = match send_tmux_line_outside_usage_screen_guarded(
+                let prompt = if fresh_rotation {
+                    build_fresh_rotation_kickoff_prompt(
                         &plan.cli,
-                        &started_pane,
-                        started_ticks,
-                        &plan.tmux_target,
-                        &prompt,
-                    ) {
-                        Ok(Some(reason)) => { eprintln!("peerswarm: {peer_id}: {reason}"); false }
-                        sent => sent.is_ok(),
-                    };
+                        &peer_id,
+                        &session_name,
+                        handoff_path.as_deref(),
+                        reason,
+                    )
+                } else {
+                    build_kickoff_prompt(
+                        conn,
+                        &peer_id,
+                        KickoffKind::ManagedRestart(reason.to_string()),
+                    )
+                };
+                let alive = ready || (!is_known_cli(&plan.cli) && pane_matches_live_pid(&started_pane));
+                if let Some(_guard) = (!refused && alive).then(wait_to_type).flatten() {
+                    if is_known_cli(&plan.cli)
+                        && !capture_pane_for_pane(&started_pane, 0)
+                            .is_ok_and(|s| screen_is_ready_for_startup(&plan.cli, &s))
+                    {
+                        log_prompt_not_sent(ws, conn, &peer_id);
+                    } else {
+                        prompt_sent = match send_tmux_line_outside_usage_screen_guarded(
+                            &plan.cli,
+                            &started_pane,
+                            started_ticks,
+                            &plan.tmux_target,
+                            &prompt,
+                        ) {
+                            Ok(Some(reason)) => { eprintln!("peerswarm: {peer_id}: {reason}"); false }
+                            sent => sent.is_ok(),
+                        };
+                    }
                 }
             } else {
                 log_prompt_not_sent(ws, conn, &peer_id);
             }
         }
 
+        let handoff_str = handoff_path.as_ref().map(|p| p.display().to_string());
         log_event(
             conn,
             "peer.restart",
@@ -3665,17 +3822,19 @@ pub fn restart_peers(
                 "used_sigkill": used_sigkill,
                 "resumed": plan.resumed,
                 "prompt_sent": prompt_sent,
+                "handoff_path": handoff_str,
             })),
         )?;
 
         outcomes.push(RestartOutcome {
             peer_id,
             tmux_target: plan.tmux_target,
-            session_id: plan.session_id,
+            session_id: effective_session_id.unwrap_or(plan.session_id),
             resumed: plan.resumed,
             used_sigkill,
             recovery_prompt_sent: prompt_sent,
             reason: reason.to_string(),
+            handoff_path: handoff_str,
         });
     }
 
@@ -3976,9 +4135,14 @@ pub fn check_and_recover_crashed_peers(ws: &Workspace, conn: &Connection) -> Res
         let (bg_ws, bg_peer) = (ws.clone(), peer_id.clone());
         if let Some((started_pane, started_ticks)) = started_pinned {
             spawn_tmux_worker(move || {
-                let _ = wait_until_pane_ready(&started_pane.id, &bg_cli, bg_timeout);
+                let bg_ready_wait = Duration::from_secs(bg_timeout).max(RECOVERY_INPUT_WAIT);
+                let ready = wait_until_pane_ready_for_pane(
+                    &started_pane,
+                    started_ticks,
+                    &bg_cli,
+                    bg_ready_wait,
+                );
                 if test_tmux_worker_stopped() { return; }
-                let lines = bg_post.iter().chain(std::iter::once(&prompt));
                 let began = std::time::Instant::now();
                 let mut conn = crate::db::open_workspace_db(&bg_ws);
                 while !test_tmux_worker_stopped() && conn.is_err() && began.elapsed() < RECOVERY_INPUT_WAIT {
@@ -3987,9 +4151,20 @@ pub fn check_and_recover_crashed_peers(ws: &Workspace, conn: &Connection) -> Res
                 }
                 match conn {
                     Ok(conn) => {
+                        if !ready && is_known_cli(&bg_cli) {
+                            log_prompt_not_sent(&bg_ws, &conn, &bg_peer);
+                            return;
+                        }
+                        let lines = bg_post.iter().chain(std::iter::once(&prompt));
                         for (i, line) in lines.enumerate() {
                             if i > 0 {
                                 thread::sleep(Duration::from_millis(800));
+                                let _ = wait_until_pane_ready_for_pane(
+                                    &started_pane,
+                                    started_ticks,
+                                    &bg_cli,
+                                    Duration::from_secs(12),
+                                );
                             }
                             // Each line is tried once. This thread stops if the process or target
                             // identity changes, regardless of operator-control history (#145 R4 I14).
@@ -4006,6 +4181,13 @@ pub fn check_and_recover_crashed_peers(ws: &Workspace, conn: &Connection) -> Res
                                 log_prompt_not_sent(&bg_ws, &conn, &bg_peer);
                                 break;
                             };
+                            if is_known_cli(&bg_cli)
+                                && !capture_pane_for_pane(&started_pane, 0)
+                                    .is_ok_and(|s| screen_is_ready_for_startup(&bg_cli, &s))
+                            {
+                                log_prompt_not_sent(&bg_ws, &conn, &bg_peer);
+                                break;
+                            }
                             if let Ok(Some(_)) | Err(_) = send_tmux_line_recovery_guarded(
                                 &started_pane,
                                 started_ticks,
@@ -4327,6 +4509,29 @@ fn relaunch_peer_account_locked(
     }, sessions)))
 }
 
+pub(crate) fn build_fresh_rotation_kickoff_prompt(
+    cli: &str,
+    peer_id: &str,
+    session_name: &str,
+    handoff_path: Option<&Path>,
+    reason: &str,
+) -> String {
+    let handoff_clause = match handoff_path {
+        Some(p) => format!("; read rotation handoff at `{}`", p.display()),
+        None => String::new(),
+    };
+    let rename_clause = if cli == "agy" {
+        format!(
+            "; first rename this conversation to `{session_name}` via the `conversations` skill (`ConversationService/UpdateConversation` with `$ANTIGRAVITY_LS_ADDRESS`, `$ANTIGRAVITY_CSRF_TOKEN`, `$ANTIGRAVITY_CONVERSATION_ID`)"
+        )
+    } else {
+        String::new()
+    };
+    format!(
+        "activate peerswarm (rotated {peer_id} to fresh session `{session_name}`: {reason}{handoff_clause}{rename_clause}; run `peerswarm activate --peer {peer_id}` and `peerswarm job list --all --peer {peer_id}` to inspect unread mail, reattach to running durable jobs without duplicating them, and respawn any needed interrupted subagents)"
+    )
+}
+
 pub(crate) fn build_account_switch_kickoff_prompt(
     cli: &str,
     peer_id: &str,
@@ -4387,9 +4592,14 @@ pub(crate) fn schedule_account_switch_kickoff(
     let (bg_ws, bg_peer) = (ws.clone(), peer_id.to_string());
 
     spawn_tmux_worker(move || {
-        let _ = wait_until_pane_ready(&started_pane.id, &bg_cli, bg_timeout);
+        let bg_ready_wait = Duration::from_secs(bg_timeout).max(RECOVERY_INPUT_WAIT);
+        let ready = wait_until_pane_ready_for_pane(
+            &started_pane,
+            started_ticks,
+            &bg_cli,
+            bg_ready_wait,
+        );
         if test_tmux_worker_stopped() { return; }
-        let lines = bg_post.iter().chain(std::iter::once(&prompt));
         let began = std::time::Instant::now();
         let mut conn = crate::db::open_workspace_db(&bg_ws);
         while !test_tmux_worker_stopped() && conn.is_err() && began.elapsed() < RECOVERY_INPUT_WAIT {
@@ -4397,9 +4607,20 @@ pub(crate) fn schedule_account_switch_kickoff(
             conn = crate::db::open_workspace_db(&bg_ws);
         }
         if let Ok(conn) = conn {
+            if !ready && is_known_cli(&bg_cli) {
+                log_prompt_not_sent(&bg_ws, &conn, &bg_peer);
+                return;
+            }
+            let lines = bg_post.iter().chain(std::iter::once(&prompt));
             for (i, line) in lines.enumerate() {
                 if i > 0 {
                     thread::sleep(Duration::from_millis(800));
+                    let _ = wait_until_pane_ready_for_pane(
+                        &started_pane,
+                        started_ticks,
+                        &bg_cli,
+                        Duration::from_secs(12),
+                    );
                 }
                 let Some(_guard) = wait_to_type_after_start_for_pane(
                     &bg_ws,
@@ -4414,6 +4635,13 @@ pub(crate) fn schedule_account_switch_kickoff(
                     log_prompt_not_sent(&bg_ws, &conn, &bg_peer);
                     break;
                 };
+                if is_known_cli(&bg_cli)
+                    && !capture_pane_for_pane(&started_pane, 0)
+                        .is_ok_and(|s| screen_is_ready_for_startup(&bg_cli, &s))
+                {
+                    log_prompt_not_sent(&bg_ws, &conn, &bg_peer);
+                    break;
+                }
                 if let Ok(Some(_)) | Err(_) = send_tmux_line_recovery_guarded(
                     &started_pane,
                     started_ticks,
@@ -5788,15 +6016,26 @@ fn type_line_in_pane(
         return Ok(Some(NO_ENTER));
     }
     // Verify submission: if a non-trivial prompt is still visibly sitting unsubmitted at the
-    // prompt marker after 350ms, send one retry Enter (prevents stuck prompts on bursty TUIs).
+    // prompt marker after settling, send one retry Enter (prevents stuck prompts on bursty TUIs).
+    // Check both the leading prefix and (for long wrapped prompts) the trailing suffix so even
+    // multi-line wrapping or a clipped leading fragment is still caught.
     let trimmed = single_line.trim();
     if trimmed.len() >= 8 {
-        let probe: String = trimmed.chars().take(24).collect();
-        thread::sleep(Duration::from_millis(350));
+        let head_probe: String = trimmed.chars().take(24).collect();
+        let tail_probe: Option<String> = (trimmed.chars().count() >= 40).then(|| {
+            let tail: Vec<char> = trimmed.chars().rev().take(24).collect();
+            tail.into_iter().rev().collect()
+        });
+        let retry_wait_ms = if trimmed.len() >= 120 { 500 } else { 350 };
+        thread::sleep(Duration::from_millis(retry_wait_ms));
         // The visible screen only: scrollback holds earlier frames, and a TUI that clears the
         // screen to redraw (tmux `scroll-on-clear`) leaves the typed-but-unsent frame there.
         if let Ok(screen) = capture_pane_for_pane(pane, 0) {
-            if active_prompt_still_holds(&screen, &probe) {
+            let still_unsent = active_prompt_still_holds(&screen, &head_probe)
+                || tail_probe
+                    .as_deref()
+                    .is_some_and(|tp| active_prompt_still_holds(&screen, tp));
+            if still_unsent {
                 if usage_open() {
                     return Ok(Some(AGY_USAGE_NO_SECOND_ENTER));
                 }
@@ -5812,25 +6051,67 @@ fn type_line_in_pane(
     Ok(None)
 }
 
-/// True if the active prompt, the lowest prompt line among the last 22 non-empty lines, still
-/// holds `probe`. The wide window finds the prompt above ghost suggestions, helper rows and a
-/// pushed-up status footer. Only that one line counts: a submitted prompt echoed higher up in
-/// the chat is not unsent text, and must not get a second Enter.
+/// True if the active prompt — the lowest prompt block among the last 22 non-empty lines,
+/// including any immediately contiguous wrapped continuation lines inside the same prompt box —
+/// still holds `probe`. Only that active prompt block counts: a submitted prompt echoed higher up
+/// in the chat is not unsent text, and must not get a second Enter.
 /// While a question or approval shows, its choices can carry the same marks (`❯ 1. Yes`), so
 /// the input prompt can't be told apart: any prompt line holding `probe` counts, and the check
 /// just before the second Enter refuses it.
 fn active_prompt_still_holds(screen: &str, probe: &str) -> bool {
-    let mut prompts = screen
-        .lines()
-        .rev()
-        .filter(|l| !l.trim().is_empty())
-        .take(22)
-        .map(str::trim_start)
-        .filter(|t| t.starts_with(['›', '❯']) || t.starts_with("> ") || *t == ">");
+    let is_prompt_mark = |t: &str| t.starts_with(['›', '❯']) || t.starts_with("> ") || t == ">";
     if approval_or_question_shown(screen) {
-        return prompts.any(|t| t.contains(probe));
+        return screen
+            .lines()
+            .rev()
+            .filter(|l| !l.trim().is_empty())
+            .take(22)
+            .map(str::trim_start)
+            .filter(|t| is_prompt_mark(t))
+            .any(|t| t.contains(probe));
     }
-    prompts.next().is_some_and(|t| t.contains(probe))
+    let raw_lines: Vec<&str> = screen.lines().collect();
+    let mut non_empty_seen = 0usize;
+    let mut lowest_prompt_idx = None;
+    for (idx, line) in raw_lines.iter().enumerate().rev() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        non_empty_seen += 1;
+        if non_empty_seen > 22 {
+            break;
+        }
+        if is_prompt_mark(line.trim_start()) {
+            lowest_prompt_idx = Some(idx);
+            break;
+        }
+    }
+    let Some(start) = lowest_prompt_idx else {
+        return false;
+    };
+    let mut block = Vec::new();
+    block.push(raw_lines[start].trim());
+    for line in &raw_lines[start + 1..] {
+        let t = line.trim();
+        if t.is_empty()
+            || is_box_rule_line(t)
+            || is_prompt_mark(line.trim_start())
+            || t.contains("Context ")
+            || t.contains("bypass permissions")
+            || t.contains("accept edits on")
+            || t.contains("plan mode on")
+            || t.contains("? for shortcuts")
+            || t.contains("← for agents")
+            || t.contains("esc to interrupt")
+            || t.contains("esc to cancel")
+        {
+            break;
+        }
+        block.push(t);
+    }
+    let joined = block.join(" ");
+    joined.contains(probe) || block.concat().contains(probe)
 }
 
 /// True if agy's usage screen is open, or may be. The real one, at 80x50:
@@ -7856,6 +8137,66 @@ mod tests {
         assert!(approval_or_question_shown(question));
         assert!(active_prompt_still_holds(&format!("  Done.\n❯\u{a0}example nudge\n\n{question}"), probe));
         assert!(!active_prompt_still_holds(&format!("  Done.\n❯\u{a0}other text\n\n{question}"), probe));
+    }
+
+    #[test]
+    fn startup_readiness_rejects_codex_draft_and_wrapped_prompt_matches_tail_probe() {
+        let codex_empty = "────────────────────────────────────────────────────────────────────────────────\n› Ask Codex to do anything\n────────────────────────────────────────────────────────────────────────────────\n  GPT-6.3-Astra medium · Context 30% left\n";
+        let codex_draft = "────────────────────────────────────────────────────────────────────────────────\n› 4, running_jobs=16, tracked_subagents=3). Immediately run peerswarm activate\n  --peer codex and peerswarm job list --all --peer codex: verify which durable\n  systemd jobs and subagents survived, and resume or respawn any interrupted\n  subagents from their task worktrees/briefs.\n────────────────────────────────────────────────────────────────────────────────\n  GPT-6.3-Astra medium · Context 30% left\n";
+        let codex_subagent = "  This sub-agent is controlled by its parent. Direct input is disabled.\n";
+        assert!(screen_is_ready_for_startup("codex", codex_empty));
+        assert!(!screen_is_ready_for_startup("codex", codex_draft), "unsent draft must not look ready for startup typing");
+        assert!(!screen_is_ready_for_startup("codex", codex_subagent));
+        assert!(!screen_is_ready_for_startup("codex", ""));
+
+        // Multi-line wrapped recovery prompt with clipped leading prefix still matches via tail probe.
+        assert!(active_prompt_still_holds(codex_draft, "task worktrees/briefs."));
+        assert!(active_prompt_still_holds(codex_draft, "peerswarm activate --peer codex"));
+        assert!(!active_prompt_still_holds(codex_empty, "task worktrees/briefs."));
+
+        // Fresh-rotation kickoff prompt mentions handoff path and session name.
+        let p = build_fresh_rotation_kickoff_prompt(
+            "codex",
+            "codex",
+            "cuteafd-codex 2026-12-13 (default)",
+            Some(Path::new("/tmp/codex-handoff.md")),
+            "session rotation",
+        );
+        assert!(p.contains("cuteafd-codex 2026-12-13 (default)"));
+        assert!(p.contains("/tmp/codex-handoff.md"));
+        assert!(p.contains("peerswarm activate --peer codex"));
+    }
+
+    #[test]
+    fn wait_until_pane_ready_ignores_old_codex_prompt_left_in_scrollback_after_respawn() {
+        if !tmux_available() {
+            return;
+        }
+        let mut scratch = ScopedTestTmuxSocket::new().unwrap();
+        let sess = format!("ps-ut-ready-scrollback-{}", std::process::id());
+        scratch.track_session(&sess);
+        let init_cmd = "printf '› Ask Codex to do anything\\nContext 30%% left\\n'; for i in $(seq 1 30); do echo ''; done; sleep 30";
+        assert!(
+            tmux_cmd(&["new-session", "-d", "-s", &sess, "-x", "100", "-y", "24", init_cmd])
+                .unwrap()
+                .status
+                .success()
+        );
+        thread::sleep(Duration::from_millis(350));
+        // Push the old Codex prompt into scrollback, then respawn with a still-booting process
+        // that renders nothing on the visible viewport yet.
+        assert!(
+            tmux_cmd(&["respawn-pane", "-k", "-t", &format!("={sess}:0.0"), "exec sleep 30"])
+                .unwrap()
+                .status
+                .success()
+        );
+        thread::sleep(Duration::from_millis(200));
+        let ready = wait_until_pane_ready(&sess, "codex", 1);
+        assert!(
+            !ready,
+            "wait_until_pane_ready must only inspect visible screen (lines=0), never old prompts in scrollback"
+        );
     }
 
     #[test]

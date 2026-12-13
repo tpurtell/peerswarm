@@ -80,7 +80,7 @@ pub enum Commands {
         /// Use SIGKILL before respawning (avoids graceful-exit subagent cancellation)
         #[arg(long)]
         kill: bool,
-        /// Start fresh session(s) instead of resuming saved session IDs
+        /// Rotate to fresh dated session(s) with a redacted handoff snapshot instead of resuming saved session IDs
         #[arg(long)]
         fresh: bool,
         /// Do not send the recovery kickoff prompt after restart

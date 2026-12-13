@@ -31,6 +31,9 @@ max_restarts_per_window = 4
 restart_window_secs = 900
 base_backoff_secs = 15
 ready_timeout_secs = 25
+# Alert when an active coordinator session file grows past this size (MiB) or age (days); 0 disables either check
+session_rotate_warn_mb = 250
+session_rotate_warn_days = 7
 
 [alerts]
 # None of these can turn off the first alert for an approval prompt.

@@ -11274,6 +11274,387 @@ pub fn evaluate_budget_notices_at(
     Ok(emitted)
 }
 
+#[derive(Debug, Clone, PartialEq)]
+pub struct ActiveSessionMetrics {
+    pub peer_id: String,
+    pub session_key: String,
+    pub path: PathBuf,
+    pub size_bytes: u64,
+    pub started_at: Option<DateTime<Utc>>,
+    pub age_secs: Option<i64>,
+}
+
+fn parse_codex_rollout_filename_ts(path: &Path) -> Option<DateTime<Utc>> {
+    // Filename format: `rollout-2026-11-29T14-21-34-<uuid>.jsonl` (local wall time)
+    let stem = path.file_stem()?.to_str()?;
+    let rest = stem.strip_prefix("rollout-")?;
+    if rest.len() < 19 {
+        return None;
+    }
+    let stamp = &rest[..19];
+    let naive = chrono::NaiveDateTime::parse_from_str(stamp, "%Y-%m-%dT%H-%M-%S").ok()?;
+    chrono::Local
+        .from_local_datetime(&naive)
+        .earliest()
+        .map(|dt| dt.with_timezone(&Utc))
+        .or_else(|| Some(DateTime::<Utc>::from_naive_utc_and_offset(naive, Utc)))
+}
+
+fn extract_jsonl_started_at(path: &Path) -> Option<DateTime<Utc>> {
+    let f = File::open(path).ok()?;
+    let mut reader = BufReader::new(f);
+    let mut bytes_read = 0usize;
+    let mut earliest: Option<DateTime<Utc>> = None;
+    for _ in 0..16 {
+        let mut line = String::new();
+        let n = reader.read_line(&mut line).ok()?;
+        if n == 0 {
+            break;
+        }
+        bytes_read += n;
+        if let Ok(v) = serde_json::from_str::<serde_json::Value>(&line) {
+            let candidates = [
+                v.get("timestamp").and_then(|x| x.as_str()),
+                v.get("created_at").and_then(|x| x.as_str()),
+                v.get("ts").and_then(|x| x.as_str()),
+                v.get("payload")
+                    .and_then(|p| p.get("timestamp"))
+                    .and_then(|x| x.as_str()),
+            ];
+            for raw in candidates.into_iter().flatten() {
+                if let Ok(dt) = DateTime::parse_from_rfc3339(raw) {
+                    let utc = dt.with_timezone(&Utc);
+                    earliest = Some(match earliest {
+                        Some(prev) => prev.min(utc),
+                        None => utc,
+                    });
+                }
+            }
+        }
+        if earliest.is_some() || bytes_read >= 64 * 1024 {
+            break;
+        }
+    }
+    if earliest.is_some() {
+        return earliest;
+    }
+    if let Some(ts) = parse_codex_rollout_filename_ts(path) {
+        return Some(ts);
+    }
+    std::fs::metadata(path)
+        .ok()
+        .and_then(|m| m.created().ok())
+        .map(DateTime::<Utc>::from)
+}
+
+fn pick_newest_mtime_path(paths: Vec<PathBuf>) -> Option<PathBuf> {
+    paths.into_iter().max_by_key(|p| {
+        std::fs::metadata(p)
+            .and_then(|m| m.modified())
+            .unwrap_or(std::time::UNIX_EPOCH)
+    })
+}
+
+/// Inspect the active root coordinator session file (never child subagent files) for `peer_id`.
+pub(crate) fn inspect_active_coordinator_session_in(
+    home: &Path,
+    ws: &Workspace,
+    conn: &Connection,
+    peer_id: &str,
+    now: DateTime<Utc>,
+) -> Option<ActiveSessionMetrics> {
+    let peer_cfg = ws.config.peers.get(peer_id)?;
+    let (session_id, active_acc_id): (Option<String>, Option<String>) = conn
+        .query_row(
+            "SELECT session_id, active_account_id FROM peers WHERE id = ?1",
+            params![peer_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()
+        .ok()
+        .flatten()
+        .unwrap_or((None, None));
+    let session_id = session_id.filter(|s| !s.trim().is_empty());
+    let repo_str = ws.repo_root.display().to_string();
+
+    let chosen: Option<PathBuf> = match peer_cfg.cli.as_str() {
+        "claude" => {
+            let roots: Vec<PathBuf> =
+                discover_claude_coordinator_jsonl_files(home, ws, peer_id, session_id.as_deref())
+                    .into_iter()
+                    .filter(|(_, is_sub)| !*is_sub)
+                    .map(|(p, _)| p)
+                    .collect();
+            session_id
+                .as_deref()
+                .and_then(|sid| {
+                    roots
+                        .iter()
+                        .find(|p| p.file_stem().and_then(|s| s.to_str()) == Some(sid))
+                        .cloned()
+                })
+                .or_else(|| pick_newest_mtime_path(roots))
+        }
+        "codex" => {
+            let main_wt = ws.peer_main_worktree(peer_id);
+            let scope = if main_wt.exists() {
+                main_wt.display().to_string()
+            } else {
+                repo_str.clone()
+            };
+            let roots: Vec<PathBuf> = discover_codex_jsonl_files(home, &scope, session_id.as_deref())
+                .into_iter()
+                .filter(|p| !codex_rollout_is_child(p))
+                .filter(|p| {
+                    session_id
+                        .as_deref()
+                        .is_some_and(|sid| p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.contains(sid)))
+                        || codex_file_matches_repo(p, &scope)
+                })
+                .collect();
+            pick_newest_mtime_path(roots)
+        }
+        "agy" => {
+            let acc_cfg = active_acc_id
+                .as_deref()
+                .and_then(|id| peer_cfg.find_account(id));
+            let profile_dir = agy_profile_dir_for_account(home, acc_cfg.as_ref());
+            let roots: Vec<PathBuf> = discover_agy_coordinator_jsonl_files_in(
+                &profile_dir,
+                ws,
+                peer_id,
+                &repo_str,
+                session_id.as_deref(),
+            )
+            .into_iter()
+            .filter(|(_, is_sub)| !*is_sub)
+            .map(|(p, _)| p)
+            .collect();
+            session_id
+                .as_deref()
+                .and_then(|sid| {
+                    roots
+                        .iter()
+                        .find(|p| p.to_string_lossy().contains(sid))
+                        .cloned()
+                })
+                .or_else(|| pick_newest_mtime_path(roots))
+        }
+        _ => None,
+    };
+
+    let path = chosen?;
+    let meta = std::fs::metadata(&path).ok()?;
+    let size_bytes = meta.len();
+    let started_at = extract_jsonl_started_at(&path);
+    let age_secs = started_at.map(|s| (now - s).num_seconds().max(0));
+    let session_key = std::fs::canonicalize(&path)
+        .unwrap_or_else(|_| path.clone())
+        .to_string_lossy()
+        .into_owned();
+    Some(ActiveSessionMetrics {
+        peer_id: peer_id.to_string(),
+        session_key,
+        path,
+        size_bytes,
+        started_at,
+        age_secs,
+    })
+}
+
+fn session_rotation_meta_key(peer_id: &str) -> String {
+    format!("session.rotation_notice.{peer_id}")
+}
+
+fn auto_dismiss_session_rotation_notices_tx(
+    conn: &Connection,
+    peer_id: &str,
+    now_str: &str,
+) -> Result<usize> {
+    let n = conn.execute(
+        "UPDATE operator_notices SET read_at = ?1
+         WHERE kind = 'budget_notice' AND peer_id = ?2
+           AND transition = 'session_rotation_due' AND read_at IS NULL",
+        params![now_str, peer_id],
+    )?;
+    Ok(n)
+}
+
+fn refresh_unread_session_rotation_notice_tx(
+    conn: &Connection,
+    peer_id: &str,
+    title: &str,
+    body: &str,
+    details: &serde_json::Value,
+    now_str: &str,
+) -> Result<bool> {
+    let latest_id: Option<i64> = conn
+        .query_row(
+            "SELECT id FROM operator_notices
+             WHERE kind = 'budget_notice' AND peer_id = ?1
+               AND transition = 'session_rotation_due' AND read_at IS NULL
+             ORDER BY id DESC LIMIT 1",
+            params![peer_id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let Some(id) = latest_id else {
+        return Ok(false);
+    };
+    conn.execute(
+        "UPDATE operator_notices SET title = ?1, body = ?2, details_json = ?3 WHERE id = ?4",
+        params![title, body, details.to_string(), id],
+    )?;
+    conn.execute(
+        "UPDATE operator_notices SET read_at = ?1
+         WHERE kind = 'budget_notice' AND peer_id = ?2
+           AND transition = 'session_rotation_due' AND read_at IS NULL AND id < ?3",
+        params![now_str, peer_id, id],
+    )?;
+    Ok(true)
+}
+
+/// Evaluate active coordinator session file sizes and ages across all configured peers.
+/// Emits one deduplicated `session_rotation_due` notice + Web Push per oversized/aged session,
+/// refreshes any still-unread notice in place, and auto-dismisses once rotated to a fresh session.
+pub fn evaluate_session_rotation_notices(
+    ws: &Workspace,
+    conn: &Connection,
+) -> Result<Vec<OperatorNoticeRecord>> {
+    let home = std::env::var("HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| PathBuf::from("/root"));
+    evaluate_session_rotation_notices_in_home(&home, ws, conn, Utc::now())
+}
+
+pub(crate) fn evaluate_session_rotation_notices_in_home(
+    home: &Path,
+    ws: &Workspace,
+    conn: &Connection,
+    now: DateTime<Utc>,
+) -> Result<Vec<OperatorNoticeRecord>> {
+    let warn_mb = ws.config.watchdog.session_rotate_warn_mb;
+    let warn_days = ws.config.watchdog.session_rotate_warn_days;
+    let now_str = now.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let mut emitted = Vec::new();
+    let mut peer_ids: Vec<&String> = ws.config.peers.keys().collect();
+    peer_ids.sort();
+
+    for peer_id in peer_ids {
+        let meta_key = session_rotation_meta_key(peer_id);
+        if warn_mb == 0 && warn_days == 0 {
+            let _ = auto_dismiss_session_rotation_notices_tx(conn, peer_id, &now_str);
+            let _ = delete_meta(conn, &meta_key);
+            continue;
+        }
+        let Some(metrics) = inspect_active_coordinator_session_in(home, ws, conn, peer_id, now) else {
+            continue;
+        };
+        let warn_bytes = warn_mb.saturating_mul(1024 * 1024);
+        let warn_age_secs = (warn_days as i64).saturating_mul(86_400);
+        let over_size = warn_mb > 0 && metrics.size_bytes >= warn_bytes;
+        let over_age = warn_days > 0 && metrics.age_secs.is_some_and(|s| s >= warn_age_secs);
+
+        if !(over_size || over_age) {
+            let _ = auto_dismiss_session_rotation_notices_tx(conn, peer_id, &now_str);
+            let _ = delete_meta(conn, &meta_key);
+            continue;
+        }
+
+        let size_mb = metrics.size_bytes as f64 / (1024.0 * 1024.0);
+        let age_days = metrics.age_secs.map(|s| s as f64 / 86_400.0);
+        let mut triggers = Vec::new();
+        if over_size {
+            triggers.push(format!("{size_mb:.0} MB >= {warn_mb} MB"));
+        }
+        if over_age {
+            if let Some(d) = age_days {
+                triggers.push(format!("{d:.1}d >= {warn_days}d"));
+            }
+        }
+        let age_clause = age_days
+            .map(|d| format!(" and {d:.1}d old"))
+            .unwrap_or_default();
+        let peer_title = title_case_peer(peer_id);
+        let cmd = format!(
+            "peerswarm restart --peer {peer_id} --fresh --reason \"session rotation\""
+        );
+        let title = format!("{peer_title} session due for rotation");
+        let body = format!(
+            "Active {peer_id} session is {size_mb:.0} MB{age_clause} ({}). Rotate with handoff: `{cmd}`",
+            triggers.join(", ")
+        );
+        let details = serde_json::json!({
+            "size_bytes": metrics.size_bytes,
+            "size_mb": (size_mb * 10.0).round() / 10.0,
+            "age_days": age_days.map(|d| (d * 10.0).round() / 10.0),
+            "warn_mb": warn_mb,
+            "warn_days": warn_days,
+            "session_key": metrics.session_key,
+            "command": cmd,
+        });
+
+        let prev_key = get_meta(conn, &meta_key)
+            .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
+            .and_then(|v| v.get("session_key").and_then(|s| s.as_str()).map(String::from));
+
+        if prev_key.as_deref() == Some(metrics.session_key.as_str()) {
+            let _ = refresh_unread_session_rotation_notice_tx(
+                conn,
+                peer_id,
+                &title,
+                &body,
+                &details,
+                &now_str,
+            );
+            continue;
+        }
+
+        let peer_cfg = &ws.config.peers[peer_id];
+        let account_id = crate::accounts::active_account_id(conn, peer_id)
+            .unwrap_or_else(|_| "default".to_string());
+        conn.execute_batch("SAVEPOINT session_rotation_notice")?;
+        let res = (|| -> Result<OperatorNoticeRecord> {
+            let _ = auto_dismiss_session_rotation_notices_tx(conn, peer_id, &now_str)?;
+            let rec = insert_budget_notice_tx(
+                conn,
+                "warn",
+                peer_id,
+                &peer_cfg.vendor,
+                &account_id,
+                "session_rotation_due",
+                "active",
+                "rotation_due",
+                &title,
+                &body,
+                details,
+            )?;
+            let state = serde_json::json!({
+                "session_key": metrics.session_key,
+                "notified_at": now_str,
+                "size_bytes": metrics.size_bytes,
+            });
+            let _ = set_meta(conn, &meta_key, &state.to_string());
+            Ok(rec)
+        })();
+        match res {
+            Ok(rec) => {
+                conn.execute_batch("RELEASE SAVEPOINT session_rotation_notice")?;
+                notify_budget_notice_async(ws, conn, &rec);
+                emitted.push(rec);
+            }
+            Err(e) => {
+                let _ = conn.execute_batch(
+                    "ROLLBACK TO SAVEPOINT session_rotation_notice; RELEASE SAVEPOINT session_rotation_notice;",
+                );
+                return Err(e);
+            }
+        }
+    }
+
+    Ok(emitted)
+}
+
 pub fn list_operator_notices(conn: &Connection, limit: i64) -> Result<Vec<OperatorNoticeRecord>> {
     let mut stmt = conn.prepare(
         "SELECT id, kind, severity, peer_id, vendor, account, transition,
@@ -14252,6 +14633,122 @@ plan_usd = 200
         assert!(!n_heavy[0].body.contains("no standby account available"), "must NOT falsely claim no standby: {}", n_heavy[0].body);
         assert!(n_heavy[0].body.contains("with standby 'tpurtell' at 100.0% ready"), "must name standby account: {}", n_heavy[0].body);
         assert!(n_heavy[0].body.contains("pool 54.9% remaining"), "must report aggregate pool remaining: {}", n_heavy[0].body);
+    }
+
+    #[test]
+    fn session_rotation_notices_alert_once_refresh_and_auto_dismiss_after_rotation() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let repo = tmp.path().join("repo");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&repo).unwrap();
+        let toml = r#"
+[project]
+name = "rot-test"
+master = "claude"
+
+[watchdog]
+session_rotate_warn_mb = 1
+session_rotate_warn_days = 7
+
+[peers.codex]
+vendor = "openai"
+cli = "codex"
+model = "gpt-6.3-astra"
+plan_usd = 200
+
+[peers.claude]
+vendor = "anthropic"
+cli = "claude"
+model = "claude-opus-4-6"
+plan_usd = 200
+"#;
+        std::fs::write(repo.join("peerswarm.toml"), toml).unwrap();
+        let ws = crate::config::Workspace::load_from_root(repo.clone()).unwrap();
+        std::fs::create_dir_all(&ws.work_dir).unwrap();
+        std::fs::create_dir_all(ws.peer_main_worktree("codex")).unwrap();
+        std::fs::create_dir_all(ws.peer_main_worktree("claude")).unwrap();
+        let conn = crate::db::open_workspace_db(&ws).unwrap();
+
+        let now = Utc::now();
+        let old_ts = (now - ChronoDuration::days(10)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let fresh_ts = (now - ChronoDuration::hours(1)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+
+        // 1. Oversized Codex rollout (> 1 MiB) and aged Claude session (10d old, tiny size) both fire once.
+        let codex_dir = home
+            .join(".codex")
+            .join("sessions")
+            .join(format!("{:04}", now.year()))
+            .join(format!("{:02}", now.month()))
+            .join(format!("{:02}", now.day()));
+        std::fs::create_dir_all(&codex_dir).unwrap();
+        let codex_old = codex_dir.join("rollout-2026-12-01T10-00-00-old-codex.jsonl");
+        let codex_wt = ws.peer_main_worktree("codex").display().to_string();
+        let mut codex_body = format!(
+            "{{\"timestamp\":\"{fresh_ts}\",\"type\":\"session_meta\",\"payload\":{{\"cwd\":\"{codex_wt}\"}}}}\n"
+        );
+        codex_body.push_str(&"x".repeat(1_200_000));
+        std::fs::write(&codex_old, codex_body).unwrap();
+
+        let claude_proj = home
+            .join(".claude")
+            .join("projects")
+            .join(encode_claude_project_dir(&ws.peer_main_worktree("claude")));
+        std::fs::create_dir_all(&claude_proj).unwrap();
+        let claude_old = claude_proj.join("old-claude-sid.jsonl");
+        std::fs::write(
+            &claude_old,
+            format!("{{\"timestamp\":\"{old_ts}\",\"type\":\"assistant\"}}\n"),
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE peers SET session_id = 'old-claude-sid' WHERE id = 'claude'",
+            [],
+        )
+        .unwrap();
+
+        let n1 = evaluate_session_rotation_notices_in_home(&home, &ws, &conn, now).unwrap();
+        assert_eq!(n1.len(), 2, "expected one notice each for claude (age) and codex (size): {n1:?}");
+        assert!(n1.iter().all(|n| n.transition == "session_rotation_due" && n.severity == "warn"));
+        let codex_n = n1.iter().find(|n| n.peer_id == "codex").unwrap();
+        assert!(codex_n.body.contains("peerswarm restart --peer codex --fresh"), "{}", codex_n.body);
+        let claude_n = n1.iter().find(|n| n.peer_id == "claude").unwrap();
+        assert!(claude_n.body.contains("10.0d >= 7d"), "{}", claude_n.body);
+
+        // 2. Repeated tick for same sessions must NOT emit duplicates, and must refresh unread copy in place.
+        let n2 = evaluate_session_rotation_notices_in_home(&home, &ws, &conn, now + ChronoDuration::hours(2)).unwrap();
+        assert!(n2.is_empty(), "same session must not re-fire duplicate notices");
+
+        // 3. Rotating both peers to fresh small sessions auto-dismisses the unread notices!
+        std::thread::sleep(Duration::from_millis(20));
+        let codex_new = codex_dir.join("rollout-2026-12-13T18-00-00-new-codex.jsonl");
+        std::fs::write(
+            &codex_new,
+            format!("{{\"timestamp\":\"{fresh_ts}\",\"type\":\"session_meta\",\"payload\":{{\"cwd\":\"{codex_wt}\"}}}}\n"),
+        )
+        .unwrap();
+        let claude_new = claude_proj.join("new-claude-sid.jsonl");
+        std::fs::write(
+            &claude_new,
+            format!("{{\"timestamp\":\"{fresh_ts}\",\"type\":\"assistant\"}}\n"),
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE peers SET session_id = 'new-claude-sid' WHERE id = 'claude'",
+            [],
+        )
+        .unwrap();
+
+        let n3 = evaluate_session_rotation_notices_in_home(&home, &ws, &conn, now + ChronoDuration::hours(3)).unwrap();
+        assert!(n3.is_empty());
+        let unread: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM operator_notices WHERE transition = 'session_rotation_due' AND read_at IS NULL",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(unread, 0, "fresh session rotation must auto-dismiss prior rotation notices");
     }
 
     #[test]

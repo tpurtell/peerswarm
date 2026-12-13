@@ -663,12 +663,14 @@ fn collector_loop(
     let standby_startup_grace = Duration::from_secs(60);
     let standby_check_every = Duration::from_secs(60);
     let or_usage_check_every = Duration::from_secs(300);
+    let session_rotation_check_every = Duration::from_secs(300);
 
     let started_at = Instant::now();
     let mut last_gpu = Instant::now() - gpu_every;
     let mut last_gh_watch = Instant::now() - gh_watch_every;
     let mut last_standby_check = Instant::now() - standby_check_every;
     let mut last_or_usage_check = Instant::now() - or_usage_check_every;
+    let mut last_session_rotation_check = Instant::now() - session_rotation_check_every;
     let mut usage_retry_after: std::collections::HashMap<String, Instant> = std::collections::HashMap::new();
     let mut usage_waiting_idle: std::collections::HashMap<String, bool> = std::collections::HashMap::new();
     let mut last_mirrored_event_id: i64 = db::open_workspace_db(&ws)
@@ -956,6 +958,23 @@ fn collector_loop(
                 let _ = usage::sync_ocr_openrouter_usage(&ws, &conn);
                 if opts.enable_usage_probe {
                     let _ = usage::poll_openrouter_hourly_snapshot(&ws, &conn, false);
+                }
+            }
+
+            if last_session_rotation_check.elapsed() >= session_rotation_check_every {
+                last_session_rotation_check = Instant::now();
+                if let Ok(notices) = usage::evaluate_session_rotation_notices(&ws, &conn) {
+                    if !notices.is_empty() {
+                        version.fetch_add(1, Ordering::Relaxed);
+                    }
+                    for n in notices {
+                        db::append_swarm_log(
+                            &ws,
+                            "INFO",
+                            "session-rotation",
+                            &format!("Emitted {} notice #{}: {}", n.transition, n.id, n.title),
+                        );
+                    }
                 }
             }
 
