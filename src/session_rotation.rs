@@ -79,8 +79,15 @@ pub struct Job {
     pub notice_id: i64,
     pub peer: String,
     pub rotation: Rotation,
-    /// The CLI process that was checked, and the only one this may stop.
-    process: Option<(i64, i64)>,
+    cli: Cli,
+}
+
+/// The peer's CLI when the rotation was checked. Only that process may be stopped. If there was none, as
+/// after a crash, nothing may be stopped. Not being able to tell is neither, and nothing starts then.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Cli {
+    Running { pid: i64, start_ticks: i64 },
+    NotRunning,
 }
 
 fn err(status: u16, code: &str, message: &str) -> Reply {
@@ -204,10 +211,18 @@ fn pane_pid(ws: &Workspace, peer: &str) -> Option<i64> {
     tmux::live_pane_for_workspace(ws, &ws.tmux_target_for(peer)).map(|(pane, _)| pane.pid)
 }
 
-/// The running CLI: its process and when that started.
-fn cli_process(ws: &Workspace, peer: &str) -> Option<(i64, i64)> {
-    let pid = pane_pid(ws, peer)?;
-    Some((pid, read_proc_stat(pid)?.start_ticks))
+fn cli(ws: &Workspace, peer: &str) -> Result<Cli> {
+    match tmux::resolve_exact_pane_for_workspace(ws, &ws.tmux_target_for(peer))? {
+        tmux::ExactPaneLookup::Found(pane) => cli_of((!pane.dead).then_some(pane.pid)),
+        tmux::ExactPaneLookup::NotFound => Ok(Cli::NotRunning),
+        tmux::ExactPaneLookup::Ambiguous(why) => anyhow::bail!(why),
+    }
+}
+
+fn cli_of(pid: Option<i64>) -> Result<Cli> {
+    let Some(pid) = pid else { return Ok(Cli::NotRunning) };
+    let stat = read_proc_stat(pid).ok_or_else(|| anyhow::anyhow!("its process {pid} could not be read"))?;
+    Ok(Cli::Running { pid, start_ticks: stat.start_ticks })
 }
 
 fn process_age(pid: i64) -> Option<Duration> {
@@ -217,12 +232,19 @@ fn process_age(pid: i64) -> Option<Duration> {
     Duration::try_from_secs_f64(uptime - read_proc_stat(pid)?.start_ticks as f64 / hz).ok()
 }
 
-/// Why a rotation can't start, for both modes. `now` adds what the idle mode would wait for.
-fn blocked(ws: &Workspace, conn: &Connection, n: &OperatorNoticeRecord, now: bool) -> Option<Reply> {
+/// What the CLI is, or why a rotation can't start. `now` adds what the idle mode would wait for.
+fn check(ws: &Workspace, conn: &Connection, n: &OperatorNoticeRecord, now: bool) -> std::result::Result<Cli, Reply> {
+    if !ws.config.peers.contains_key(&n.peer_id) {
+        return Err(err(404, "not_found", &format!("{} is not configured any more.", n.peer_id)));
+    }
+    // Read before the rest, so a CLI that is replaced meanwhile is not the one that passed.
+    let cli = cli(ws, &n.peer_id).map_err(|e| err(503, "state_unknown", &format!("Whether {} is running could not be read, so nothing was started: {e:#}", n.peer_id)))?;
+    blocked(ws, conn, n, cli, now).map_or(Ok(cli), Err)
+}
+
+fn blocked(ws: &Workspace, conn: &Connection, n: &OperatorNoticeRecord, cli: Cli, now: bool) -> Option<Reply> {
     let peer = &n.peer_id;
-    let Some(cfg) = ws.config.peers.get(peer) else {
-        return Some(err(404, "not_found", &format!("{peer} is not configured any more.")));
-    };
+    let cfg = ws.config.peers.get(peer)?;
     if rotation_of(n).is_some_and(|r| r.state == "done") {
         return Some(already_rotated(peer));
     }
@@ -244,7 +266,7 @@ fn blocked(ws: &Workspace, conn: &Connection, n: &OperatorNoticeRecord, now: boo
     }
     // The restart stops everything under the CLI's process.
     let server = std::process::id() as i64;
-    if pane_pid(ws, peer).is_some_and(|pid| process_tree(pid).iter().any(|p| p.pid == server)) {
+    if matches!(cli, Cli::Running { pid, .. } if process_tree(pid).iter().any(|p| p.pid == server)) {
         return Some(err(409, "server_in_peer", &format!("The PeerSwarm server runs inside {peer}'s terminal, so rotating {peer} would stop it. Start the server on its own first.")));
     }
     if now {
@@ -264,12 +286,13 @@ fn already_rotated(peer: &str) -> Reply {
 struct Look {
     status: String,
     busy: bool,
-    /// A rotation would interrupt nothing: no turn and no subagents.
+    /// A rotation would interrupt nothing: no turn and no subagents, or no CLI at all.
     idle: bool,
     subagents: i64,
 }
 
 fn look(ws: &Workspace, conn: &Connection, peer: &str) -> Result<Look> {
+    let stopped = cli(ws, peer)? == Cli::NotRunning;
     let health = tmux::probe_peer_health(ws, conn, peer)?;
     // Only what it shows now, as an account switch reads it. Older output can look like work.
     let screen = match tmux::pane_ready_for_keys_for_workspace(ws, &health.tmux_target) {
@@ -279,7 +302,7 @@ fn look(ws: &Workspace, conn: &Connection, peer: &str) -> Result<Look> {
     let subagents: i64 = conn.query_row("SELECT COUNT(*) FROM subagents WHERE peer_id = ?1 AND status = 'running'", [peer], |r| r.get(0))?;
     let screen = screen.unwrap_or_default();
     // Its own `peerswarm wait` is a background command too, and then the rest of the screen has to be idle.
-    let idle = subagents == 0
+    let idle = stopped || subagents == 0
         && health.pane_alive
         && (tmux::no_work_to_interrupt_proven(conn, peer, &health.cli, &screen)?
             || health.waiter_alive && tmux::usage_read_screen(&health.cli, &screen).is_some());
@@ -298,10 +321,10 @@ pub fn preview(ws: &Workspace, conn: &Connection, id: Option<&str>) -> Reply {
         Ok(None) => return no_notice(),
         Err(e) => return unknown_state(e),
     };
-    let stop = blocked(ws, conn, &n, true);
-    if let Some((404 | 503, _)) = stop {
-        return stop.unwrap();
-    }
+    let stop = match check(ws, conn, &n, true) {
+        Err(reply @ (404 | 503, _)) => return reply,
+        other => other.err(),
+    };
     let read = || -> Result<Value> {
         let l = look(ws, conn, &n.peer_id)?;
         let jobs = |status: &str| conn.query_row("SELECT COUNT(*) FROM jobs WHERE peer_id = ?1 AND status = ?2", [n.peer_id.as_str(), status], |r| r.get::<_, i64>(0));
@@ -373,15 +396,14 @@ pub fn start(ws: &Workspace, conn: &Connection, body: &Value, who: &str, run: &m
         Ok(None) => {}
         Err(e) => return unknown_state(e),
     }
-    // Read before the checks, so a CLI that is replaced during them is not the one they passed.
-    let process = cli_process(ws, &n.peer_id);
-    if let Some(reply) = blocked(ws, conn, &n, mode == "now") {
-        return reply;
-    }
+    let cli = match check(ws, conn, &n, mode == "now") {
+        Ok(cli) => cli,
+        Err(reply) => return reply,
+    };
     let now = Utc::now();
     let mut r = Rotation { rotation_id: rid.into(), mode: mode.into(), requested_at: at(now), ..Default::default() };
     if mode == "now" {
-        begin(&mut r, &n.peer_id, now);
+        begin(&mut r, &n.peer_id, cli, now);
     } else {
         r.state = "waiting".into();
         r.expires_at = Some(at(now + ChronoDuration::hours(IDLE_WAIT_HOURS)));
@@ -408,7 +430,7 @@ pub fn start(ws: &Workspace, conn: &Connection, body: &Value, who: &str, run: &m
     }
     record(ws, conn, who, if mode == "now" { "started" } else { "waiting" }, id, &n.peer_id, &r);
     if mode == "now" {
-        run(Job { notice_id: id, peer: n.peer_id.clone(), rotation: r.clone(), process });
+        run(Job { notice_id: id, peer: n.peer_id.clone(), rotation: r.clone(), cli });
     }
     started(&n, &r, false, false)
 }
@@ -459,14 +481,19 @@ fn name(peer: &str) -> String {
     usage::title_case_peer(peer)
 }
 
-fn begin(r: &mut Rotation, peer: &str, now: DateTime<Utc>) {
+fn begin(r: &mut Rotation, peer: &str, cli: Cli, now: DateTime<Utc>) {
+    let running = cli != Cli::NotRunning;
     r.state = "rotating".into();
-    r.step = Some("stopping".into());
+    r.step = Some(if running { "stopping" } else { "starting" }.into());
     r.started_at = Some(at(now));
     r.expires_at = None;
     r.idle_since = None;
     r.owner = Some(me());
-    r.message = format!("Saving a handoff and stopping {}.", name(peer));
+    r.message = if running {
+        format!("Saving a handoff and stopping {}.", name(peer))
+    } else {
+        format!("{} is not running. Saving a handoff and starting a new session.", name(peer))
+    };
 }
 
 fn ended(r: &Rotation, state: &str, message: String) -> Rotation {
@@ -491,11 +518,12 @@ pub fn spawn(ws: &Workspace, version: &Arc<AtomicU64>, job: Job) {
 }
 
 /// The same as the notice's command, but it stops only the CLI and session that were checked. Another
-/// restart can come in between, and its new session must not be the one that is stopped.
+/// restart can come in between, and its new session must not be the one that is stopped. With no CLI
+/// then, there must be none now either.
 fn restart(ws: &Workspace, conn: &Connection, job: &Job) -> Result<Vec<tmux::RestartOutcome>> {
-    tmux::restart_peers_if(ws, conn, Some(&job.peer), false, true, true, REASON, &|peer| {
+    tmux::restart_peers_if(ws, conn, Some(&job.peer), false, true, true, REASON, &|peer, pid| {
         // A restart saves its new session's id only after it lets go of the lock, so the process counts too.
-        let same = cli_process(ws, peer) == job.process
+        let same = cli_of(pid)? == job.cli
             && notice(conn, job.notice_id)?.is_some_and(|n| session(ws, conn, &n) == Session::Same);
         anyhow::ensure!(same, "something else restarted {peer} just before, so it was left alone");
         Ok(())
@@ -616,29 +644,28 @@ fn tick_waiting(ws: &Workspace, conn: &Connection, n: &OperatorNoticeRecord, r: 
     // Reading the session's files is the slow part, so only when it can matter.
     let restarted: Option<String> = conn.query_row("SELECT last_restart_at FROM peers WHERE id = ?1", [peer], |x| x.get(0)).optional()?.flatten();
     let restarted = restarted.as_deref().and_then(time).is_some_and(|t| time(&r.requested_at).is_some_and(|q| t >= q));
-    let process = cli_process(ws, peer);
     let idle = look(ws, conn, peer).is_ok_and(|l| l.idle);
     if idle || restarted {
         if session(ws, conn, n) == Session::Rotated {
             return end("superseded", format!("{} already has a newer session, so there was nothing to rotate.", name(peer)));
         }
     }
-    let ready = idle && blocked(ws, conn, n, true).is_none();
-    let again = idle_again(&r.rotation_id, ready);
-    if !ready {
+    let cli = if idle { check(ws, conn, n, true).ok() } else { None };
+    let again = idle_again(&r.rotation_id, cli.is_some());
+    let Some(cli) = cli else {
         return Ok(r.idle_since.is_some() && save(conn, n.id, "waiting", &Rotation { idle_since: None, ..r.clone() })?);
-    }
+    };
     match r.idle_since.as_deref().and_then(time).filter(|_| again) {
         None => save(conn, n.id, "waiting", &Rotation { idle_since: Some(at(now)), ..r.clone() }),
         Some(since) if (now - since).num_seconds() < IDLE_FOR_SECS => Ok(false),
         Some(_) => {
             let mut next = r.clone();
-            begin(&mut next, peer, now);
+            begin(&mut next, peer, cli, now);
             let claimed = save(conn, n.id, "waiting", &next)?;
             if claimed {
                 record(ws, conn, "system", "started", n.id, peer, &next);
                 idle_again(&r.rotation_id, false);
-                run(Job { notice_id: n.id, peer: peer.clone(), rotation: next, process });
+                run(Job { notice_id: n.id, peer: peer.clone(), rotation: next, cli });
             }
             Ok(claimed)
         }

@@ -3534,11 +3534,12 @@ pub fn restart_peers(
     send_recover_prompt: bool,
     reason: &str,
 ) -> Result<Vec<RestartOutcome>> {
-    restart_peers_if(ws, conn, peer_filter, force_kill, fresh, send_recover_prompt, reason, &|_| Ok(()))
+    restart_peers_if(ws, conn, peer_filter, force_kill, fresh, send_recover_prompt, reason, &|_, _| Ok(()))
 }
 
 /// `restart_peers`, but `still_wanted` is asked about each peer under the lifecycle lock, before
-/// anything of it is stopped. Its error stops the restart there.
+/// anything of it is stopped. It gets the running CLI's PID, or None if there is none, from the same
+/// look at tmux that the stop uses. Its error stops the restart there.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn restart_peers_if(
     ws: &Workspace,
@@ -3548,7 +3549,7 @@ pub(crate) fn restart_peers_if(
     fresh: bool,
     send_recover_prompt: bool,
     reason: &str,
-    still_wanted: &dyn Fn(&str) -> Result<()>,
+    still_wanted: &dyn Fn(&str, Option<i64>) -> Result<()>,
 ) -> Result<Vec<RestartOutcome>> {
     if !tmux_available() {
         bail!("tmux is required on PATH to restart peerswarm coordinators");
@@ -3590,7 +3591,6 @@ pub(crate) fn restart_peers_if(
             continue;
         }
         let lifecycle_guard = acquire_peer_lifecycle_lock(ws, Duration::from_secs(15))?;
-        still_wanted(&peer_id)?;
         let peer_cfg = &ws.config.peers[&peer_id];
         let target = ws.tmux_target_for(&peer_id);
         let used_sigkill = force_kill
@@ -3621,7 +3621,13 @@ pub(crate) fn restart_peers_if(
 
         let (_sess, win_name) = ws.tmux_session_for(&peer_id);
         let scoped_tag = scoped_target_tag(ws, &target);
-        let expected_pane = match resolve_exact_pane_for_workspace(ws, &target)? {
+        let found = resolve_exact_pane_for_workspace(ws, &target)?;
+        match &found {
+            ExactPaneLookup::Found(pane) => still_wanted(&peer_id, (!pane.dead).then_some(pane.pid))?,
+            ExactPaneLookup::NotFound => still_wanted(&peer_id, None)?,
+            ExactPaneLookup::Ambiguous(_) => {} // refused below
+        }
+        let expected_pane = match found {
             ExactPaneLookup::Found(mut pane) => {
                 verify_peer_pane_ownership(ws, &peer_id, &pane, "restart")?;
                 // Adopt/persist workspace-scoped ownership tags BEFORE terminating the live process

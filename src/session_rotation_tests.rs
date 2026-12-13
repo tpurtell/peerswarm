@@ -224,6 +224,87 @@ fn a_session_that_replaced_the_checked_one_is_never_stopped() {
     assert!(error.message.contains("something else restarted claude"), "{error:?}");
 }
 
+impl Fx {
+    /// The CLI dies, and nothing starts it again.
+    fn kill_cli(&self) {
+        unsafe { libc::kill(self.pid().unwrap() as i32, libc::SIGKILL) };
+        self.until("the CLI's end", |f| f.pid().is_none());
+    }
+}
+
+/// After a crash, or with its whole tmux session gone, there is nothing to stop. The button starts a new
+/// session with the handoff, now or through a wait.
+#[test]
+fn a_coordinator_that_is_not_running_gets_its_new_session() {
+    for (gone, mode) in [(false, "now"), (true, "now"), (false, "idle")] {
+        let f = fx();
+        f.subagent("running");
+        if gone {
+            assert!(tmux::tmux_cmd(&["kill-session", "-t", &format!("={}", f.ws.tmux_session_for("claude").0)]).unwrap().status.success());
+            f.until("the session's end", |f| f.pid().is_none());
+        } else {
+            f.kill_cli();
+        }
+        let p = preview(&f.ws, &f.conn, Some(&f.id().to_string())).1;
+        assert_eq!((&p["can_rotate"], &p["status"], &p["busy"], &p["idle"]), (&json!(true), &json!("dead"), &json!(false), &json!(true)), "{p}");
+        let (status, body, mut jobs) = f.ask(mode, "press0001dead");
+        assert_eq!(status, 200, "{body}");
+        if mode == "idle" {
+            f.tick();
+            f.set("idle_since", "\"2026-01-01T00:00:00Z\"");
+            jobs = f.tick().1;
+        }
+        assert_eq!((jobs.len(), f.rotation().step.as_deref()), (1, Some("starting")), "gone={gone} {mode}");
+        f.rotate(&jobs[0]);
+        let r = f.rotation();
+        assert_eq!(r.state, "done", "gone={gone} {mode}: {r:?}");
+        assert!(r.handoff_path.is_some() && f.pid().is_some());
+    }
+}
+
+/// It was not running when it was checked. Whatever runs under the lock was never checked, so it stays.
+#[test]
+fn a_cli_that_appears_after_a_check_that_found_none_is_never_stopped() {
+    let f = fx();
+    f.kill_cli();
+    let (_, _, jobs) = f.ask("now", "press0001");
+    tmux::restart_peers(&f.ws, &f.conn, Some("claude"), false, true, false, "by hand").unwrap();
+    let new = f.pid();
+    f.conn.execute("UPDATE peers SET session_id = ?1 WHERE id = 'claude'", [OLD]).unwrap();
+    f.rotate(&jobs[0]);
+    let error = f.rotation().error.unwrap();
+    assert!(new.is_some() && f.pid() == new && error.message.contains("something else restarted claude"), "{error:?}");
+}
+
+/// Two panes say they are this peer's, so nobody can tell which runs it. That is not "not running".
+#[test]
+fn a_cli_that_cannot_be_told_is_refused_and_a_wait_for_it_never_starts() {
+    let f = fx();
+    let target = f.ws.tmux_target_for("claude");
+    let (_, _, jobs) = f.ask("now", "press0001");
+    let tag = tmux::scoped_target_tag(&f.ws, &target);
+    let pane = tmux::tmux_cmd(&["split-window", "-d", "-P", "-F", "#{pane_id}", "-t", &target, "sleep 60"]).unwrap();
+    let pane = String::from_utf8_lossy(&pane.stdout).trim().to_string();
+    for option in ["@peerswarm_target", "@peerswarm_managed_target"] {
+        assert!(tmux::tmux_cmd(&["set-option", "-p", "-t", &pane, option, &tag]).unwrap().status.success());
+    }
+    assert!(cli(&f.ws, "claude").is_err());
+    // Under the lock it refuses too, and both panes live on.
+    f.rotate(&jobs[0]);
+    assert_eq!(f.rotation().error.unwrap().code, "restart_failed");
+    let alive = tmux::tmux_cmd(&["list-panes", "-t", &target, "-F", "#{pane_dead}"]).unwrap();
+    assert_eq!(String::from_utf8_lossy(&alive.stdout).trim(), "0\n0");
+    for mode in ["now", "idle"] {
+        let (status, body, jobs) = f.ask(mode, "press0002");
+        assert_eq!((status, code(&body), jobs.len()), (503, "state_unknown", 0), "{body}");
+    }
+    assert_eq!(preview(&f.ws, &f.conn, Some(&f.id().to_string())).0, 503);
+    f.set("state", "\"waiting\"");
+    f.set("expires_at", "\"2999-01-01T00:00:00Z\"");
+    f.set("idle_since", "\"2026-01-01T00:00:00Z\"");
+    assert_eq!((f.tick().1.len(), f.rotation().idle_since), (0, None));
+}
+
 /// Session B's checks never touch the notice, and the waiting rotation, of session A.
 #[test]
 fn a_refresh_only_changes_the_notice_of_its_own_session() {
