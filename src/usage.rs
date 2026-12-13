@@ -297,9 +297,46 @@ pub struct ClusterUtilization {
     pub rebase_risk: String,
     pub busy_hw_resources: usize,
     pub total_hw_resources: usize,
+    /// Every queued lease ticket, whatever it waits on.
     pub queued_hw_tickets: usize,
     pub oldest_queued_hw_mins: Option<i64>,
+    /// GPU/Spark backlog pressure (`low`/`elevated`/`high`), from GPU/Spark waiters only (#708).
+    /// Only this suppresses GPU/Spark dispatch advice.
     pub hw_queue_pressure: String,
+    /// Queued tickets asking for at least one local RTX `gpuN` or Spark lock
+    /// (see `schedule::is_gpu_spark_backlog_ticket`).
+    pub queued_gpu_spark_tickets: usize,
+    pub oldest_queued_gpu_spark_mins: Option<i64>,
+    /// Waiter count per GPU/Spark lock asked for by those tickets.
+    pub queued_gpu_spark_by_lock: BTreeMap<String, usize>,
+    /// Queued tickets asking only for gate/build locks (`export-mem`, `build`, `cpu-gate`,
+    /// `maxq-build`, `maxq`, ...). Reported, but never treated as a GPU/Spark backlog.
+    pub queued_gate_build_tickets: usize,
+    pub oldest_queued_gate_build_mins: Option<i64>,
+    pub queued_gate_build_by_lock: BTreeMap<String, usize>,
+    pub gate_build_queue_pressure: String,
+}
+
+/// Queue pressure for one waiter class: `high` at `max_queued` waiters or a 45m-old waiter,
+/// `elevated` at 2 waiters or a 20m-old waiter, else `low`.
+fn lock_queue_pressure(queued: usize, oldest_mins: Option<i64>, max_queued: usize) -> String {
+    let oldest = oldest_mins.unwrap_or(0);
+    if queued >= max_queued || oldest >= 45 {
+        "high".to_string()
+    } else if queued >= 2 || oldest >= 20 {
+        "elevated".to_string()
+    } else {
+        "low".to_string()
+    }
+}
+
+/// `gpu0=2, sparks=1` style summary of a per-lock waiter map.
+pub fn fmt_lock_counts(by_lock: &BTreeMap<String, usize>) -> String {
+    by_lock
+        .iter()
+        .map(|(k, v)| format!("{k}={v}"))
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 #[derive(Debug, Clone, Serialize, Default)]
@@ -7638,26 +7675,73 @@ fn compute_budget_report_fresh(ws: &Workspace, conn: &Connection) -> Result<Budg
             |r| r.get(0),
         )
         .unwrap_or(0);
-    let (queued_hw_tickets, oldest_queued_hw_ts): (i64, Option<String>) = conn
-        .query_row(
-            "SELECT COUNT(*), MIN(created_at) FROM resource_tickets WHERE state = 'queued'",
-            [],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )
-        .unwrap_or((0, None));
-    let oldest_queued_hw_mins = oldest_queued_hw_ts
-        .as_deref()
-        .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
-        .map(|dt| (now - dt.with_timezone(&Utc)).num_minutes().max(0));
-    let hw_queue_pressure = if queued_hw_tickets as usize >= budget_cfg.max_queued_hw_before_throttle
-        || oldest_queued_hw_mins.unwrap_or(0) >= 45
+    // Split queued tickets into GPU/Spark waiters and gate/build waiters (#708): an
+    // `export-mem`/`build`/`maxq` queue must not read as a GPU/Spark backlog while GPUs sit idle.
+    let gpu_spark_locks = crate::schedule::gpu_spark_backlog_locks(ws);
+    let mut queued_hw_tickets = 0usize;
+    let mut oldest_queued_hw_ts: Option<DateTime<Utc>> = None;
+    let mut queued_gpu_spark_tickets = 0usize;
+    let mut oldest_gpu_spark_ts: Option<DateTime<Utc>> = None;
+    let mut queued_gpu_spark_by_lock: BTreeMap<String, usize> = BTreeMap::new();
+    let mut queued_gate_build_tickets = 0usize;
+    let mut oldest_gate_build_ts: Option<DateTime<Utc>> = None;
+    let mut queued_gate_build_by_lock: BTreeMap<String, usize> = BTreeMap::new();
     {
-        "high".to_string()
-    } else if queued_hw_tickets >= 2 || oldest_queued_hw_mins.unwrap_or(0) >= 20 {
-        "elevated".to_string()
-    } else {
-        "low".to_string()
-    };
+        let keep_oldest = |slot: &mut Option<DateTime<Utc>>, ts: Option<DateTime<Utc>>| {
+            if let Some(t) = ts {
+                if slot.is_none_or(|cur| t < cur) {
+                    *slot = Some(t);
+                }
+            }
+        };
+        let mut stmt = conn
+            .prepare("SELECT resources_json, created_at FROM resource_tickets WHERE state = 'queued'")?;
+        let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+        for row in rows {
+            let (raw, created_at) = row?;
+            let ts = DateTime::parse_from_rfc3339(&created_at)
+                .ok()
+                .map(|dt| dt.with_timezone(&Utc));
+            queued_hw_tickets += 1;
+            keep_oldest(&mut oldest_queued_hw_ts, ts);
+            // An unreadable lock list keeps the old conservative behaviour: count it as GPU/Spark.
+            let Ok(locks) = serde_json::from_str::<Vec<String>>(&raw) else {
+                queued_gpu_spark_tickets += 1;
+                keep_oldest(&mut oldest_gpu_spark_ts, ts);
+                continue;
+            };
+            if crate::schedule::is_gpu_spark_backlog_ticket(&locks, &gpu_spark_locks) {
+                queued_gpu_spark_tickets += 1;
+                keep_oldest(&mut oldest_gpu_spark_ts, ts);
+                for l in locks
+                    .iter()
+                    .filter(|l| crate::schedule::is_gpu_spark_lock(l, &gpu_spark_locks))
+                {
+                    *queued_gpu_spark_by_lock.entry(l.clone()).or_insert(0) += 1;
+                }
+            } else {
+                queued_gate_build_tickets += 1;
+                keep_oldest(&mut oldest_gate_build_ts, ts);
+                for l in &locks {
+                    *queued_gate_build_by_lock.entry(l.clone()).or_insert(0) += 1;
+                }
+            }
+        }
+    }
+    let age_mins = |ts: Option<DateTime<Utc>>| ts.map(|dt| (now - dt).num_minutes().max(0));
+    let oldest_queued_hw_mins = age_mins(oldest_queued_hw_ts);
+    let oldest_queued_gpu_spark_mins = age_mins(oldest_gpu_spark_ts);
+    let oldest_queued_gate_build_mins = age_mins(oldest_gate_build_ts);
+    let hw_queue_pressure = lock_queue_pressure(
+        queued_gpu_spark_tickets,
+        oldest_queued_gpu_spark_mins,
+        budget_cfg.max_queued_hw_before_throttle,
+    );
+    let gate_build_queue_pressure = lock_queue_pressure(
+        queued_gate_build_tickets,
+        oldest_queued_gate_build_mins,
+        budget_cfg.max_queued_hw_before_throttle,
+    );
 
     let rebase_risk = if pending_merges as usize >= budget_cfg.max_pending_merges_before_throttle
         || oldest_pending_merge_mins.unwrap_or(0) >= 180
@@ -7675,9 +7759,18 @@ fn compute_budget_report_fresh(ws: &Workspace, conn: &Connection) -> Result<Budg
 
     if hw_queue_pressure == "high" {
         recommendations.push(format!(
-            "Hardware/gate queue backlog HIGH: {} waiter(s) queued (oldest {}m) — avoid spawning more GPU/gate-bound tasks until the queue drains",
-            queued_hw_tickets,
-            oldest_queued_hw_mins.unwrap_or(0)
+            "GPU/Spark queue backlog HIGH: {} waiter(s) queued ({}; oldest {}m) — avoid spawning more GPU/Spark-bound tasks until the queue drains",
+            queued_gpu_spark_tickets,
+            fmt_lock_counts(&queued_gpu_spark_by_lock),
+            oldest_queued_gpu_spark_mins.unwrap_or(0)
+        ));
+    }
+    if gate_build_queue_pressure == "high" {
+        recommendations.push(format!(
+            "Gate/build queue backlog HIGH: {} waiter(s) queued ({}; oldest {}m) — export/build/gate work will wait; GPU/Spark dispatch is not held by it",
+            queued_gate_build_tickets,
+            fmt_lock_counts(&queued_gate_build_by_lock),
+            oldest_queued_gate_build_mins.unwrap_or(0)
         ));
     }
     if rebase_risk == "high" {
@@ -7687,7 +7780,7 @@ fn compute_budget_report_fresh(ws: &Workspace, conn: &Connection) -> Result<Budg
             oldest_pending_merge_mins.unwrap_or(0)
         ));
     }
-    if gpu_feed_status == "underutilized" && queued_hw_tickets == 0 {
+    if gpu_feed_status == "underutilized" && queued_gpu_spark_tickets == 0 {
         recommendations.push(format!(
             "Local GPUs underutilized ({:.0}% avg) — schedule GPU-bound benchmarks, duels, or evaluations to keep hardware fed",
             gpu_1h_avg_util_pct.or(gpu_avg_util_pct).unwrap_or(0.0)
@@ -7721,9 +7814,16 @@ fn compute_budget_report_fresh(ws: &Workspace, conn: &Connection) -> Result<Budg
             rebase_risk,
             busy_hw_resources: busy_hw_resources as usize,
             total_hw_resources,
-            queued_hw_tickets: queued_hw_tickets as usize,
+            queued_hw_tickets,
             oldest_queued_hw_mins,
             hw_queue_pressure,
+            queued_gpu_spark_tickets,
+            oldest_queued_gpu_spark_mins,
+            queued_gpu_spark_by_lock,
+            queued_gate_build_tickets,
+            oldest_queued_gate_build_mins,
+            queued_gate_build_by_lock,
+            gate_build_queue_pressure,
         },
         recommendations,
         utility_usage,

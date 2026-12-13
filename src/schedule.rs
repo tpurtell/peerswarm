@@ -88,7 +88,11 @@ pub struct ScheduleAdvice {
     pub tier: String,
     pub title: Option<String>,
     pub recommended_peer: Option<String>,
+    /// GPU/Spark waiter backlog only; this is the advisory that holds GPU/Spark dispatch.
     pub hw_queue_warning: Option<String>,
+    /// Gate/build waiters (`export-mem`, `build`, `cpu-gate`, `maxq-build`, `maxq`), reported
+    /// separately so they never read as a GPU/Spark backlog (#708).
+    pub gate_build_queue: Option<String>,
     pub merge_queue_warning: Option<String>,
     pub gpu_advisory: Option<String>,
     pub candidates: Vec<ScheduleCandidate>,
@@ -604,17 +608,33 @@ pub fn recommend_peer_with_excludes(
         .find(|c| c.eligible)
         .map(|c| c.peer_id.clone());
 
-    let hw_queue_warning = if budget.cluster.hw_queue_pressure == "high" {
+    // Only GPU/Spark waiters hold GPU/Spark dispatch (#708); gate/build waiters (`export-mem`,
+    // `build`, `cpu-gate`, `maxq-build`, `maxq`) get their own note.
+    let cl = &budget.cluster;
+    let hw_queue_warning = if cl.hw_queue_pressure == "high" {
         Some(format!(
-            "HIGH hardware/gate queue backlog: {} waiter(s) queued (oldest {}m). Avoid spawning more GPU/gate-bound tasks until the queue drains.",
-            budget.cluster.queued_hw_tickets,
-            budget.cluster.oldest_queued_hw_mins.unwrap_or(0)
+            "HIGH GPU/Spark queue backlog: {} waiter(s) queued ({}; oldest {}m). Avoid spawning more GPU/Spark-bound tasks until the queue drains.",
+            cl.queued_gpu_spark_tickets,
+            crate::usage::fmt_lock_counts(&cl.queued_gpu_spark_by_lock),
+            cl.oldest_queued_gpu_spark_mins.unwrap_or(0)
         ))
-    } else if budget.cluster.hw_queue_pressure == "elevated" {
+    } else if cl.hw_queue_pressure == "elevated" {
         Some(format!(
-            "Elevated hardware/gate queue backlog: {} waiter(s) queued (oldest {}m).",
-            budget.cluster.queued_hw_tickets,
-            budget.cluster.oldest_queued_hw_mins.unwrap_or(0)
+            "Elevated GPU/Spark queue backlog: {} waiter(s) queued ({}; oldest {}m).",
+            cl.queued_gpu_spark_tickets,
+            crate::usage::fmt_lock_counts(&cl.queued_gpu_spark_by_lock),
+            cl.oldest_queued_gpu_spark_mins.unwrap_or(0)
+        ))
+    } else {
+        None
+    };
+    let gate_build_queue = if cl.queued_gate_build_tickets > 0 {
+        Some(format!(
+            "{} gate/build waiter(s) queued ({}; oldest {}m, pressure={}). They do not hold GPU/Spark dispatch.",
+            cl.queued_gate_build_tickets,
+            crate::usage::fmt_lock_counts(&cl.queued_gate_build_by_lock),
+            cl.oldest_queued_gate_build_mins.unwrap_or(0),
+            cl.gate_build_queue_pressure
         ))
     } else {
         None
@@ -636,7 +656,7 @@ pub fn recommend_peer_with_excludes(
     };
 
     let gpu_advisory = if budget.cluster.gpu_feed_status == "underutilized"
-        && budget.cluster.queued_hw_tickets == 0
+        && budget.cluster.queued_gpu_spark_tickets == 0
     {
         Some(format!(
             "GPUs underutilized ({:.0}% avg) — prioritize GPU-bound benchmarks/duels/goldens.",
@@ -656,6 +676,7 @@ pub fn recommend_peer_with_excludes(
         title: title.map(str::to_string),
         recommended_peer,
         hw_queue_warning,
+        gate_build_queue,
         merge_queue_warning,
         gpu_advisory,
         candidates,
@@ -910,45 +931,22 @@ fn is_local_rtx_lock_name(name: &str) -> bool {
         .is_some_and(|rest| !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit()))
 }
 
-/// Read-only snapshot of live RTX (`gpu0`/`gpu1`) and Sparks/off-grid Spark lock headroom.
-pub fn live_hardware_availability(ws: &Workspace, conn: &Connection) -> LiveHardwareAvailability {
-    use std::collections::{BTreeSet, HashMap};
-
-    let mut held_by_res: HashMap<String, usize> = HashMap::new();
-    if let Ok(mut stmt) = conn.prepare(
-        "SELECT resource, COUNT(*) FROM resource_allocations GROUP BY resource",
-    ) {
-        if let Ok(rows) = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))) {
-            for (res, cnt) in rows.flatten() {
-                held_by_res.insert(res, cnt.max(0) as usize);
-            }
-        }
-    }
-
-    let mut queued_by_res: HashMap<String, usize> = HashMap::new();
-    if let Ok(mut stmt) = conn.prepare(
-        "SELECT resources_json FROM resource_tickets WHERE state = 'queued'",
-    ) {
-        if let Ok(rows) = stmt.query_map([], |r| r.get::<_, String>(0)) {
-            for raw in rows.flatten() {
-                if let Ok(locks) = serde_json::from_str::<Vec<String>>(&raw) {
-                    for lock in locks {
-                        *queued_by_res.entry(lock).or_insert(0) += 1;
-                    }
-                }
-            }
-        }
-    }
-
-    let mut all_res: BTreeSet<String> = BTreeSet::new();
+fn configured_resource_names(ws: &Workspace) -> std::collections::BTreeSet<String> {
+    let mut all_res = std::collections::BTreeSet::new();
     for r in &ws.config.resources.order {
         all_res.insert(r.clone());
     }
     for r in ws.config.resources.definitions.keys() {
         all_res.insert(r.clone());
     }
+    all_res
+}
 
-    // Collect off-grid Spark / LAN-seed pool locks (members + fallback) alongside `sparks`.
+/// Configured Spark / off-grid Spark lock names: `sparks`, Spark/LAN-seed/off-grid pool members and
+/// fallbacks, and any other lock whose name or description says Spark/GB10 (never RTX `gpuN`,
+/// CPU-only locks, or `maxq`).
+pub fn spark_lock_names(ws: &Workspace) -> Vec<String> {
+    let all_res = configured_resource_names(ws);
     let mut spark_locks: Vec<String> = Vec::new();
     let mut push_spark = |name: &str| {
         if !spark_locks.iter().any(|x| x == name) {
@@ -992,6 +990,71 @@ pub fn live_hardware_availability(ws: &Workspace, conn: &Connection) -> LiveHard
             push_spark(name);
         }
     }
+    spark_locks
+}
+
+/// Lock names whose waiters count toward the GPU/Spark hardware backlog (#708): local RTX
+/// `gpuN` locks plus [`spark_lock_names`]. Waiters on anything else (`export-mem`, `build`,
+/// `cpu-gate`, `maxq-build`, `maxq`, unknown locks) form the separate gate/build queue and never
+/// suppress GPU/Spark dispatch.
+pub fn gpu_spark_backlog_locks(ws: &Workspace) -> std::collections::BTreeSet<String> {
+    let mut set: std::collections::BTreeSet<String> = configured_resource_names(ws)
+        .into_iter()
+        .filter(|n| is_local_rtx_lock_name(n))
+        .collect();
+    set.extend(spark_lock_names(ws));
+    set
+}
+
+/// Whether a queued ticket's lock list makes it a GPU/Spark backlog waiter (#708). A ticket that
+/// asks for any GPU/Spark lock counts, even when it also waits on `export-mem`/`build`: once
+/// granted it takes that GPU/Spark, so new GPU/Spark work would queue behind it anyway. A ticket
+/// that only asks for CPU/export/`maxq` locks never counts, even if its job already holds a GPU
+/// through another ticket (that GPU is already counted busy, and the job is not asking for more).
+pub fn is_gpu_spark_backlog_ticket(
+    locks: &[String],
+    gpu_spark_locks: &std::collections::BTreeSet<String>,
+) -> bool {
+    locks.iter().any(|l| is_gpu_spark_lock(l, gpu_spark_locks))
+}
+
+/// Whether one lock name is a GPU/Spark backlog lock (any `gpuN`, registered or not, counts).
+pub fn is_gpu_spark_lock(lock: &str, gpu_spark_locks: &std::collections::BTreeSet<String>) -> bool {
+    gpu_spark_locks.contains(lock) || is_local_rtx_lock_name(lock)
+}
+
+/// Read-only snapshot of live RTX (`gpu0`/`gpu1`) and Sparks/off-grid Spark lock headroom.
+pub fn live_hardware_availability(ws: &Workspace, conn: &Connection) -> LiveHardwareAvailability {
+    use std::collections::HashMap;
+
+    let mut held_by_res: HashMap<String, usize> = HashMap::new();
+    if let Ok(mut stmt) = conn.prepare(
+        "SELECT resource, COUNT(*) FROM resource_allocations GROUP BY resource",
+    ) {
+        if let Ok(rows) = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))) {
+            for (res, cnt) in rows.flatten() {
+                held_by_res.insert(res, cnt.max(0) as usize);
+            }
+        }
+    }
+
+    let mut queued_by_res: HashMap<String, usize> = HashMap::new();
+    if let Ok(mut stmt) = conn.prepare(
+        "SELECT resources_json FROM resource_tickets WHERE state = 'queued'",
+    ) {
+        if let Ok(rows) = stmt.query_map([], |r| r.get::<_, String>(0)) {
+            for raw in rows.flatten() {
+                if let Ok(locks) = serde_json::from_str::<Vec<String>>(&raw) {
+                    for lock in locks {
+                        *queued_by_res.entry(lock).or_insert(0) += 1;
+                    }
+                }
+            }
+        }
+    }
+
+    let all_res = configured_resource_names(ws);
+    let spark_locks = spark_lock_names(ws);
 
     let hol_map = crate::resource::hol_blockers_readonly(ws, conn);
     let now_ep = crate::models::now_epoch();
@@ -7609,5 +7672,253 @@ plan_usd = 500
             .unwrap()
             .expect("claude's independent 10m timer must mature right at t0+10m");
         assert_eq!(p_claude.selector_peer.as_deref(), Some("claude"));
+    }
+
+    /// Workspace with the live CuteAFD lock registry (raptor RTX, Spark pool, LAN seeds, maxq,
+    /// CPU/export locks) and idle GPU telemetry, for the #708 queue-split tests.
+    fn queue_split_ws() -> (tempfile::TempDir, Workspace, Connection) {
+        let tmp = tempfile::tempdir().unwrap();
+        let toml = r#"[project]
+name = "test"
+state_dir = "peerswarm.state"
+master = "agy"
+
+[peers.agy]
+cli = "agy"
+vendor = "google"
+model = "gemini-4-neon-xhigh"
+
+[resources]
+order = ["sparks", "gpu0", "gpu1", "rhea", "moa", "kakapo", "cassowary", "maxq", "maxq-build", "build", "export-mem", "cpu-gate"]
+
+[resources.definitions.sparks]
+capacity = 1
+description = "Serving Spark pool"
+
+[resources.definitions.gpu0]
+capacity = 1
+description = "raptor RTX PRO 6000 GPU 0"
+
+[resources.definitions.gpu1]
+capacity = 1
+description = "raptor RTX PRO 6000 GPU 1"
+
+[resources.definitions.rhea]
+capacity = 1
+description = "Spark rank 4 (rhea, serving + fallback build seed)"
+
+[resources.definitions.moa]
+capacity = 1
+description = "Spark rank 5 (moa, serving + fallback build seed)"
+
+[resources.definitions.kakapo]
+capacity = 3
+description = "LAN-only GB10 build seed"
+
+[resources.definitions.cassowary]
+capacity = 3
+description = "LAN-only GB10 build seed"
+
+[resources.definitions.maxq]
+capacity = 1
+description = "maxq WSL2 SM120 GPU lock"
+
+[resources.definitions.maxq-build]
+capacity = 3
+description = "maxq concurrent CPU compile/gate slots"
+
+[resources.definitions.build]
+capacity = 5
+description = "raptor concurrent CPU compile slots"
+
+[resources.definitions.export-mem]
+capacity = 1
+description = "raptor heavy export memory lock"
+
+[resources.definitions.cpu-gate]
+capacity = 3
+description = "raptor concurrent full CPU gate leases"
+
+[resources.pools.lan_seeds]
+members = ["kakapo", "cassowary"]
+fallback = ["rhea", "moa"]
+"#;
+        std::fs::write(tmp.path().join("peerswarm.toml"), toml).unwrap();
+        let ws = Workspace::load_from_root(tmp.path().to_path_buf()).unwrap();
+        std::fs::create_dir_all(&ws.work_dir).unwrap();
+        let conn = crate::db::open_workspace_db(&ws).unwrap();
+        let now_s = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        for idx in 0..2 {
+            conn.execute(
+                "INSERT INTO gpu_snapshots (host, gpu_index, name, util_pct, mem_used_mb, mem_total_mb, temp_c, power_w, created_at)
+                 VALUES ('local', ?1, 'RTX PRO 6000', 0.0, 0, 98304, 30.0, 20.0, ?2)",
+                params![idx, now_s],
+            )
+            .unwrap();
+        }
+        (tmp, ws, conn)
+    }
+
+    fn add_ticket(conn: &Connection, seq: i64, locks: &str, state: &str, age_mins: i64) {
+        let created = (Utc::now() - chrono::Duration::minutes(age_mins))
+            .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        conn.execute(
+            "INSERT INTO resource_tickets (seq, resources_json, exclusive, is_gate, state, pid, pid_start_ticks, owner, command, created_at, granted_at)
+             VALUES (?1, ?2, 0, 0, ?3, ?1, 1, 'wip', 'x', ?4, CASE WHEN ?3 = 'held' THEN ?4 END)",
+            params![seq, locks, state, created],
+        )
+        .unwrap();
+        if state == "held" {
+            for l in serde_json::from_str::<Vec<String>>(locks).unwrap() {
+                conn.execute(
+                    "INSERT INTO resource_allocations (ticket_seq, resource, slot_index) VALUES (?1, ?2, 0)",
+                    params![seq, l],
+                )
+                .unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn gpu_spark_backlog_lock_classification() {
+        let (_tmp, ws, _conn) = queue_split_ws();
+        let set = gpu_spark_backlog_locks(&ws);
+        for l in ["gpu0", "gpu1", "sparks", "rhea", "moa", "kakapo", "cassowary"] {
+            assert!(set.contains(l), "{l} must be a GPU/Spark backlog lock: {set:?}");
+        }
+        for l in ["maxq", "maxq-build", "build", "export-mem", "cpu-gate"] {
+            assert!(!set.contains(l), "{l} must not be a GPU/Spark backlog lock: {set:?}");
+        }
+        let v = |xs: &[&str]| xs.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        assert!(is_gpu_spark_backlog_ticket(&v(&["gpu0", "export-mem"]), &set));
+        assert!(is_gpu_spark_backlog_ticket(&v(&["gpu7"]), &set), "unregistered gpuN still counts");
+        assert!(!is_gpu_spark_backlog_ticket(&v(&["build", "export-mem"]), &set));
+        assert!(!is_gpu_spark_backlog_ticket(&v(&["maxq"]), &set));
+        assert!(!is_gpu_spark_backlog_ticket(&[], &set));
+    }
+
+    #[test]
+    fn export_mem_and_maxq_waiters_do_not_hold_gpu_spark_dispatch() {
+        // #708 incident: export job holds build+export-mem for ~2h; two wip-native jobs queue on
+        // build+export-mem, one job queues on maxq; every GPU and Spark is free and idle.
+        let (_tmp, ws, conn) = queue_split_ws();
+        add_ticket(&conn, 1, r#"["build","export-mem"]"#, "held", 140);
+        add_ticket(&conn, 2, r#"["build","export-mem"]"#, "queued", 130);
+        add_ticket(&conn, 3, r#"["build","export-mem"]"#, "queued", 10);
+        add_ticket(&conn, 4, r#"["maxq"]"#, "queued", 5);
+
+        let rep = crate::usage::compute_budget_report(&ws, &conn).unwrap();
+        let cl = &rep.cluster;
+        assert_eq!(cl.queued_hw_tickets, 3);
+        assert_eq!(cl.oldest_queued_hw_mins, Some(130));
+        assert_eq!(cl.queued_gpu_spark_tickets, 0);
+        assert_eq!(cl.hw_queue_pressure, "low");
+        assert_eq!(cl.queued_gate_build_tickets, 3);
+        assert_eq!(cl.oldest_queued_gate_build_mins, Some(130));
+        assert_eq!(cl.gate_build_queue_pressure, "high");
+        assert_eq!(crate::usage::fmt_lock_counts(&cl.queued_gate_build_by_lock), "build=2, export-mem=2, maxq=1");
+        assert!(
+            !rep.recommendations.iter().any(|r| r.contains("GPU/Spark queue backlog")),
+            "no GPU/Spark hold advice: {:?}",
+            rep.recommendations
+        );
+        assert!(
+            rep.recommendations.iter().any(|r| r.starts_with("Gate/build queue backlog HIGH: 3 waiter(s)")
+                && r.contains("export-mem=2")
+                && r.contains("maxq=1")),
+            "gate/build queue must be reported: {:?}",
+            rep.recommendations
+        );
+        assert!(
+            rep.recommendations.iter().any(|r| r.starts_with("Local GPUs underutilized")),
+            "idle GPUs must still be advertised: {:?}",
+            rep.recommendations
+        );
+
+        let adv = recommend_peer(&ws, &conn, "perf", "standard", Some("bench"), true).unwrap();
+        assert!(adv.hw_queue_warning.is_none(), "{:?}", adv.hw_queue_warning);
+        let gb = adv.gate_build_queue.as_deref().unwrap_or("");
+        assert!(
+            gb.starts_with("3 gate/build waiter(s) queued (build=2, export-mem=2, maxq=1; oldest 130m, pressure=high)"),
+            "{gb}"
+        );
+        assert!(adv.gpu_advisory.is_some(), "GPU nudge must not be suppressed by gate/build waiters");
+
+        let hw = live_hardware_availability(&ws, &conn);
+        assert!(hw.fits_now(GpuPayload::TwoRtx) && hw.fits_now(GpuPayload::Sparks), "{hw:?}");
+    }
+
+    #[test]
+    fn real_gpu_spark_waiters_still_hold_dispatch() {
+        let (_tmp, ws, conn) = queue_split_ws();
+        add_ticket(&conn, 1, r#"["gpu0","gpu1"]"#, "held", 60);
+        add_ticket(&conn, 2, r#"["gpu0"]"#, "queued", 50);
+        add_ticket(&conn, 3, r#"["gpu1"]"#, "queued", 5);
+        add_ticket(&conn, 4, r#"["sparks","gpu1"]"#, "queued", 3);
+
+        let rep = crate::usage::compute_budget_report(&ws, &conn).unwrap();
+        let cl = &rep.cluster;
+        assert_eq!((cl.queued_gpu_spark_tickets, cl.queued_gate_build_tickets), (3, 0));
+        assert_eq!(cl.hw_queue_pressure, "high");
+        assert_eq!(cl.gate_build_queue_pressure, "low");
+        assert_eq!(crate::usage::fmt_lock_counts(&cl.queued_gpu_spark_by_lock), "gpu0=1, gpu1=2, sparks=1");
+        assert!(
+            rep.recommendations.iter().any(|r| r.starts_with("GPU/Spark queue backlog HIGH: 3 waiter(s) queued (gpu0=1, gpu1=2, sparks=1; oldest 50m)")),
+            "{:?}",
+            rep.recommendations
+        );
+        assert!(!rep.recommendations.iter().any(|r| r.starts_with("Local GPUs underutilized")));
+
+        let adv = recommend_peer(&ws, &conn, "perf", "standard", Some("bench"), true).unwrap();
+        assert!(
+            adv.hw_queue_warning.as_deref().unwrap_or("").starts_with("HIGH GPU/Spark queue backlog: 3 waiter(s)"),
+            "{:?}",
+            adv.hw_queue_warning
+        );
+        assert!(adv.gate_build_queue.is_none());
+        assert!(adv.gpu_advisory.is_none());
+    }
+
+    #[test]
+    fn mixed_gpu_and_export_waiters_are_split_per_ticket() {
+        let (_tmp, ws, conn) = queue_split_ws();
+        // Export holds export-mem; a job holding gpu0 waits on export-mem in a second ticket.
+        add_ticket(&conn, 1, r#"["build","export-mem"]"#, "held", 90);
+        add_ticket(&conn, 2, r#"["gpu0"]"#, "held", 80);
+        add_ticket(&conn, 3, r#"["build","export-mem"]"#, "queued", 70);
+        // A GPU+export ticket counts once, as GPU/Spark (it takes gpu1 when granted).
+        add_ticket(&conn, 4, r#"["gpu1","export-mem"]"#, "queued", 15);
+        // Off-grid Spark seed waiter counts as Spark; maxq and cpu-gate waiters do not.
+        add_ticket(&conn, 5, r#"["kakapo"]"#, "queued", 2);
+        add_ticket(&conn, 6, r#"["maxq"]"#, "queued", 1);
+        add_ticket(&conn, 7, r#"["cpu-gate"]"#, "queued", 1);
+
+        let rep = crate::usage::compute_budget_report(&ws, &conn).unwrap();
+        let cl = &rep.cluster;
+        assert_eq!(cl.queued_hw_tickets, 5);
+        assert_eq!(cl.queued_gpu_spark_tickets, 2);
+        assert_eq!(cl.oldest_queued_gpu_spark_mins, Some(15));
+        assert_eq!(crate::usage::fmt_lock_counts(&cl.queued_gpu_spark_by_lock), "gpu1=1, kakapo=1");
+        assert_eq!(cl.hw_queue_pressure, "elevated");
+        assert_eq!(cl.queued_gate_build_tickets, 3);
+        assert_eq!(cl.oldest_queued_gate_build_mins, Some(70));
+        assert_eq!(
+            crate::usage::fmt_lock_counts(&cl.queued_gate_build_by_lock),
+            "build=1, cpu-gate=1, export-mem=1, maxq=1"
+        );
+        assert_eq!(cl.gate_build_queue_pressure, "high");
+        assert!(!rep.recommendations.iter().any(|r| r.contains("GPU/Spark queue backlog HIGH")));
+        assert!(rep.recommendations.iter().any(|r| r.starts_with("Gate/build queue backlog HIGH: 3 waiter(s)")));
+        // Real GPU/Spark waiters exist, so the idle-GPU nudge stays quiet.
+        assert!(!rep.recommendations.iter().any(|r| r.starts_with("Local GPUs underutilized")));
+
+        let adv = recommend_peer(&ws, &conn, "perf", "standard", Some("bench"), true).unwrap();
+        assert!(
+            adv.hw_queue_warning.as_deref().unwrap_or("").starts_with("Elevated GPU/Spark queue backlog: 2 waiter(s) queued (gpu1=1, kakapo=1; oldest 15m)"),
+            "{:?}",
+            adv.hw_queue_warning
+        );
+        assert!(adv.gate_build_queue.as_deref().unwrap_or("").starts_with("3 gate/build waiter(s) queued"));
+        assert!(adv.gpu_advisory.is_none());
     }
 }

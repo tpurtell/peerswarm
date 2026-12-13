@@ -4092,7 +4092,7 @@ fn test_external_gpu_db_idle_alert_swarm_log_and_fork_worktree() {
         adv.hw_queue_warning
             .as_deref()
             .unwrap_or("")
-            .contains("HIGH hardware/gate queue backlog"),
+            .contains("HIGH GPU/Spark queue backlog"),
         "expected HIGH hw_queue_warning, got {:?}",
         adv.hw_queue_warning
     );
