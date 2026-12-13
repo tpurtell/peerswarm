@@ -3659,20 +3659,7 @@ pub fn run(cli: Cli) -> Result<i32> {
                     if json_mode {
                         println!("{}", serde_json::to_string_pretty(&rep)?);
                     } else {
-                        println!(
-                            "Watch eval: fired={} batch(es) | expired={} | auto_resolved={} | acted={} | held_by_collision={}",
-                            rep.fired_batches.len(),
-                            rep.expired,
-                            rep.auto_resolved,
-                            rep.acted_credited,
-                            rep.held_by_collision
-                        );
-                        for b in &rep.fired_batches {
-                            println!(
-                                "  -> {} (mail #{}, watches {:?}): {}",
-                                b.peer_id, b.mail_id, b.watch_ids, b.subject
-                            );
-                        }
+                        print!("{}", watch::format_watch_eval_text(&rep));
                     }
                     Ok(0)
                 }

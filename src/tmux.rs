@@ -6733,6 +6733,75 @@ pub fn get_peer_record(conn: &Connection, peer_id: &str) -> Result<PeerRecord> {
     .ok_or_else(|| anyhow::anyhow!("peer '{}' not found", peer_id))
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum BreakerTransition {
+    Open { reason: String, newly_opened: bool },
+    AutoClosed,
+    Unchanged,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn evaluate_circuit_breaker(
+    current_state: &str,
+    desired_state: &str,
+    status: &str,
+    diagnostic: Option<&str>,
+    pane_alive: bool,
+    screen_readable: bool,
+    waiter_alive: bool,
+    waking_unacked_count: i64,
+    oldest_unacked_age_secs: Option<i64>,
+    max_unacked_depth: i64,
+    max_unacked_age_secs: i64,
+) -> BreakerTransition {
+    let trip_reason: Option<String> = if status == "quota_exhausted" {
+        Some(
+            diagnostic
+                .map(str::to_string)
+                .unwrap_or_else(|| "quota or auth exhausted".to_string()),
+        )
+    } else if !pane_alive && !waiter_alive {
+        Some("peer tmux pane is not running".to_string())
+    } else if waking_unacked_count >= max_unacked_depth {
+        Some(format!(
+            "unacked inbox depth {} >= threshold {}",
+            waking_unacked_count, max_unacked_depth
+        ))
+    } else if let Some(age) = oldest_unacked_age_secs {
+        if age >= max_unacked_age_secs && status != "busy" {
+            Some(format!(
+                "oldest unacked message is {}s old (>= {}s) while peer is {}",
+                age, max_unacked_age_secs, status
+            ))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    if let Some(reason) = trip_reason {
+        BreakerTransition::Open {
+            reason,
+            newly_opened: current_state != "open",
+        }
+    } else if current_state == "open"
+        && desired_state != "crashed"
+        && status != "dead"
+        && ((pane_alive && screen_readable) || waiter_alive)
+        && waking_unacked_count < max_unacked_depth
+        && (status == "busy"
+            || oldest_unacked_age_secs.is_none_or(|age| age < max_unacked_age_secs))
+    {
+        // Auto-recover breaker whenever every open condition is gone (verified readable live
+        // pane or live waiter, queue depth & age back under limits), regardless of status
+        // (e.g. `asking`). An unreadable pane screen never silently clears an open breaker.
+        BreakerTransition::AutoClosed
+    } else {
+        BreakerTransition::Unchanged
+    }
+}
+
 pub fn probe_peer_health(ws: &Workspace, conn: &Connection, peer_id: &str) -> Result<PeerHealth> {
     Ok(probe_peer_health_and_screen(ws, conn, peer_id)?.0)
 }
@@ -6892,56 +6961,50 @@ pub(crate) fn probe_peer_health_and_screen(ws: &Workspace, conn: &Connection, pe
     let mut breaker_reason = rec.breaker_reason.clone();
     let mut breaker_tripped_at = rec.breaker_tripped_at.clone();
 
-    let trip_reason: Option<String> = if status == "quota_exhausted" {
-        Some(diagnostic.clone().unwrap_or_else(|| "quota or auth exhausted".to_string()))
-    } else if !pane_alive && !waiter_alive {
-        Some("peer tmux pane is not running".to_string())
-    } else if waking_unacked_count >= ws.config.health.max_unacked_depth {
-        Some(format!(
-            "unacked inbox depth {} >= threshold {}",
-            waking_unacked_count, ws.config.health.max_unacked_depth
-        ))
-    } else if let Some(age) = oldest_unacked_age_secs {
-        if age >= ws.config.health.max_unacked_age_secs && status != "busy" {
-            Some(format!(
-                "oldest unacked message is {}s old (>= {}s) while peer is {}",
-                age, ws.config.health.max_unacked_age_secs, status
-            ))
-        } else {
-            None
+    match evaluate_circuit_breaker(
+        &breaker_state,
+        &rec.desired_state,
+        &status,
+        diagnostic.as_deref(),
+        pane_alive,
+        screen_read.is_some(),
+        waiter_alive,
+        waking_unacked_count,
+        oldest_unacked_age_secs,
+        ws.config.health.max_unacked_depth,
+        ws.config.health.max_unacked_age_secs,
+    ) {
+        BreakerTransition::Open {
+            reason,
+            newly_opened,
+        } => {
+            if newly_opened {
+                breaker_state = "open".to_string();
+                breaker_tripped_at = Some(now_iso());
+                let _ = log_event(
+                    conn,
+                    "peer.breaker_open",
+                    peer_id,
+                    &format!("Circuit breaker opened for {peer_id}: {reason}"),
+                    None,
+                );
+            }
+            breaker_reason = Some(reason);
         }
-    } else {
-        None
-    };
-
-    if let Some(reason) = trip_reason {
-        if breaker_state != "open" {
-            breaker_state = "open".to_string();
-            breaker_tripped_at = Some(now_iso());
+        BreakerTransition::AutoClosed => {
+            // Auto-recover breaker once every open condition has cleared
+            breaker_state = "closed".to_string();
+            breaker_reason = None;
+            breaker_tripped_at = None;
             let _ = log_event(
                 conn,
-                "peer.breaker_open",
+                "peer.breaker_closed",
                 peer_id,
-                &format!("Circuit breaker opened for {peer_id}: {reason}"),
+                &format!("Circuit breaker auto-closed for {peer_id} (status={status})"),
                 None,
             );
         }
-        breaker_reason = Some(reason);
-    } else if breaker_state == "open"
-        && matches!(status.as_str(), "idle" | "busy" | "waiting")
-        && waking_unacked_count < ws.config.health.max_unacked_depth
-    {
-        // Auto-recover breaker once peer is healthy and queue drained
-        breaker_state = "closed".to_string();
-        breaker_reason = None;
-        breaker_tripped_at = None;
-        let _ = log_event(
-            conn,
-            "peer.breaker_closed",
-            peer_id,
-            &format!("Circuit breaker auto-closed for {peer_id} (status={status})"),
-            None,
-        );
+        BreakerTransition::Unchanged => {}
     }
 
     if clear_dismissal && rec.status_dismissed_status.is_some() {
@@ -10072,5 +10135,197 @@ model = "gemini-4-neon-xhigh"
             .unwrap();
         assert!(hb.is_some());
         assert_eq!(note.as_deref(), Some("hb-after-busy"));
+    }
+
+    #[test]
+    fn circuit_breaker_opens_on_asking_aged_mail_and_auto_closes_when_cleared() {
+        // 1. Aged unacked mail (>= 1800s) while status is `asking` opens the breaker.
+        let opened = evaluate_circuit_breaker(
+            "closed",
+            "running",
+            "asking",
+            Some("Allow this tool?"),
+            true,
+            true,
+            false,
+            1,
+            Some(1805),
+            8,
+            1800,
+        );
+        assert!(
+            matches!(opened, BreakerTransition::Open { newly_opened: true, ref reason } if reason.contains("1805s") && reason.contains("asking")),
+            "expected breaker to open on aged unacked mail while asking: {opened:?}"
+        );
+
+        // 2. While the aged mail is STILL over threshold, breaker stays open (not newly opened).
+        let still_aged = evaluate_circuit_breaker(
+            "open",
+            "running",
+            "asking",
+            Some("Allow this tool?"),
+            true,
+            true,
+            false,
+            1,
+            Some(1860),
+            8,
+            1800,
+        );
+        assert!(matches!(
+            still_aged,
+            BreakerTransition::Open {
+                newly_opened: false,
+                ..
+            }
+        ));
+
+        // 3. Once the mail is acked (0 waking unacked, no oldest age), breaker MUST auto-close
+        //    even while status remains `asking` (item #759).
+        let closed_empty = evaluate_circuit_breaker(
+            "open",
+            "running",
+            "asking",
+            Some("Allow this tool?"),
+            true,
+            true,
+            false,
+            0,
+            None,
+            8,
+            1800,
+        );
+        assert_eq!(closed_empty, BreakerTransition::AutoClosed);
+
+        // 4. Fresh mail still under age & depth limits also auto-closes while `asking`.
+        let closed_fresh = evaluate_circuit_breaker(
+            "open",
+            "running",
+            "asking",
+            Some("Allow this tool?"),
+            true,
+            true,
+            false,
+            2,
+            Some(120),
+            8,
+            1800,
+        );
+        assert_eq!(closed_fresh, BreakerTransition::AutoClosed);
+
+        // 5. Dead pane with no waiter MUST keep breaker open even with 0 unacked mail.
+        let dead_pane = evaluate_circuit_breaker(
+            "open",
+            "running",
+            "asking",
+            None,
+            false,
+            false,
+            false,
+            0,
+            None,
+            8,
+            1800,
+        );
+        assert!(matches!(
+            dead_pane,
+            BreakerTransition::Open {
+                newly_opened: false,
+                ref reason
+            } if reason.contains("not running")
+        ));
+
+        // 6. Unreadable live pane screen (`screen_readable=false`, no waiter) must NOT auto-close
+        //    an already-open breaker (e.g. transient capture failure on a `quota_exhausted` pane).
+        let unreadable = evaluate_circuit_breaker(
+            "open",
+            "running",
+            "starting",
+            Some("empty pane output"),
+            true,
+            false,
+            false,
+            0,
+            None,
+            8,
+            1800,
+        );
+        assert_eq!(unreadable, BreakerTransition::Unchanged);
+
+        // 7. Over-depth inbox MUST keep breaker open even while `asking` with fresh mail.
+        let over_depth = evaluate_circuit_breaker(
+            "open",
+            "running",
+            "asking",
+            Some("Allow this tool?"),
+            true,
+            true,
+            false,
+            8,
+            Some(30),
+            8,
+            1800,
+        );
+        assert!(matches!(
+            over_depth,
+            BreakerTransition::Open {
+                newly_opened: false,
+                ref reason
+            } if reason.contains("depth 8")
+        ));
+
+        // 8. Quota exhausted MUST keep breaker open even with 0 unacked mail and alive pane.
+        let quota = evaluate_circuit_breaker(
+            "open",
+            "running",
+            "quota_exhausted",
+            Some("out of credits"),
+            true,
+            true,
+            false,
+            0,
+            None,
+            8,
+            1800,
+        );
+        assert!(matches!(
+            quota,
+            BreakerTransition::Open {
+                newly_opened: false,
+                ref reason
+            } if reason == "out of credits"
+        ));
+
+        // 9. Crash-looped peer (`desired_state = crashed`) must NOT auto-close.
+        let crashed = evaluate_circuit_breaker(
+            "open",
+            "crashed",
+            "idle",
+            None,
+            true,
+            true,
+            false,
+            0,
+            None,
+            8,
+            1800,
+        );
+        assert_eq!(crashed, BreakerTransition::Unchanged);
+
+        // 10. Active waiter without tmux pane (test/CLI mode) still auto-closes when queue drains.
+        let waiter_only = evaluate_circuit_breaker(
+            "open",
+            "running",
+            "waiting",
+            None,
+            false,
+            false,
+            true,
+            0,
+            None,
+            8,
+            1800,
+        );
+        assert_eq!(waiter_only, BreakerTransition::AutoClosed);
     }
 }

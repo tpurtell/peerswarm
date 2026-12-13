@@ -39111,3 +39111,128 @@ fn job_done_watches_survive_sibling_launches_and_fire_independently() {
     peerswarm::watch::auto_resolve_watches_for_item_action(&conn, None, 730, "done", true);
     assert_eq!(status(pending), "resolved");
 }
+
+#[test]
+fn asking_breaker_auto_closes_and_job_done_watch_fires_without_nudging() {
+    use peerswarm::watch::{add_watch, evaluate_watches, get_watch, AddWatchInput};
+
+    let mut peer = nudge_peer(
+        "claude",
+        24,
+        "fixed",
+        &at_bottom(
+            24,
+            " Do you want to proceed?\n ❯ 1. Yes\n   2. No\n Esc to cancel · Tab to amend",
+        ),
+        "",
+    );
+    peer.ws.config.health.auto_nudge_on_mail = true;
+    peer.conn
+        .execute(
+            "UPDATE peers SET desired_state='running', schedule_state='active', breaker_state='closed', breaker_reason=NULL WHERE id='claude'",
+            [],
+        )
+        .unwrap();
+
+    // 1. Live permission prompt puts pane in `asking`, breaker starts closed.
+    let initial = tmux::probe_peer_health(&peer.ws, &peer.conn, "claude").unwrap();
+    assert!(initial.pane_alive);
+    assert_eq!(initial.status, "asking");
+    assert_eq!(initial.breaker_state, "closed");
+
+    // 2. Seed an aged (>1800s) unacked waking mail + a finished job + two armed watches.
+    let now = chrono::Utc::now();
+    let now_s = now.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let old_s = (now - chrono::Duration::seconds(peer.ws.config.health.max_unacked_age_secs + 60))
+        .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    peer.conn
+        .execute(
+            "INSERT INTO messages(thread_id,from_peer,to_peer,kind,priority,subject,body,created_at)
+             VALUES('t-759','agy','claude','request','normal','Aged mail','Please check',?1)",
+            [&old_s],
+        )
+        .unwrap();
+    let aged_mail_id = peer.conn.last_insert_rowid();
+    peer.conn
+        .execute(
+            "INSERT INTO jobs (id, name, unit_name, host, peer_id, item_id, workdir, locks_json, command, log_path, exit_file, status, started_at, last_checked_at)
+             VALUES (7590, 'build7590', 'u7590', 'local', 'claude', NULL, '/tmp', '[]', 'true', '/tmp/j7590.log', '/tmp/j7590.exit', 'succeeded', ?1, ?1)",
+            [&now_s],
+        )
+        .unwrap();
+    let w_job = add_watch(
+        &peer.ws,
+        &peer.conn,
+        AddWatchInput {
+            peer_id: "claude",
+            on_predicate: "job_done:7590",
+            intended_item_id: None,
+            reason: "wake when job 7590 finishes",
+            ttl: Some("2h"),
+        },
+    )
+    .unwrap()
+    .watch
+    .id;
+    let w_merge = add_watch(
+        &peer.ws,
+        &peer.conn,
+        AddWatchInput {
+            peer_id: "claude",
+            on_predicate: "merge_queue_le:5",
+            intended_item_id: None,
+            reason: "claim next mergeable task",
+            ttl: Some("2h"),
+        },
+    )
+    .unwrap()
+    .watch
+    .id;
+
+    // 3. Health probe opens the breaker on `asking` + aged unacked mail; watch eval reports held_by_breaker.
+    let tripped = tmux::probe_peer_health(&peer.ws, &peer.conn, "claude").unwrap();
+    assert_eq!(tripped.status, "asking");
+    assert_eq!(tripped.breaker_state, "open");
+    let ev_held = evaluate_watches(&peer.ws, &peer.conn).unwrap();
+    assert!(ev_held.fired_batches.is_empty());
+    assert_eq!(ev_held.held_by_breaker, 2);
+    assert_eq!(ev_held.held_total, 2);
+    assert_eq!(ev_held.held_reasons.get("breaker_open"), Some(&2));
+
+    // 4. Ack the aged mail: next health probe MUST auto-close the breaker even while status stays `asking`.
+    mail::ack_messages(&peer.conn, &[aged_mail_id], Some("claude")).unwrap();
+    let recovered = tmux::probe_peer_health(&peer.ws, &peer.conn, "claude").unwrap();
+    assert!(recovered.pane_alive);
+    assert_eq!(recovered.status, "asking");
+    assert_eq!(recovered.breaker_state, "closed");
+    assert!(recovered.breaker_reason.is_none());
+
+    // 5. Watch eval now fires `job_done:7590` while `asking`, holds `merge_queue_le:5` as `status:asking`,
+    //    and types ZERO keystrokes into the interactive permission prompt.
+    let ev_fired = evaluate_watches(&peer.ws, &peer.conn).unwrap();
+    assert_eq!(ev_fired.fired_batches.len(), 1, "{ev_fired:?}");
+    assert_eq!(ev_fired.fired_batches[0].peer_id, "claude");
+    assert_eq!(ev_fired.fired_batches[0].watch_ids, vec![w_job]);
+    assert_eq!(get_watch(&peer.conn, w_job).unwrap().status, "fired");
+    assert_eq!(get_watch(&peer.conn, w_merge).unwrap().status, "armed");
+    assert_eq!(ev_fired.held_by_breaker, 0);
+    assert_eq!(ev_fired.held_by_status, 1);
+    assert_eq!(ev_fired.held_total, 1);
+    assert_eq!(ev_fired.held_reasons.get("status:asking"), Some(&1));
+    assert!(
+        peer.keys().is_empty(),
+        "must not type tmux nudge keystrokes into an asking permission prompt: {:?}",
+        peer.keys()
+    );
+
+    // 6. `peerswarm wait` wakes immediately on the delivered `job_done` wake mail.
+    let wake = mail::wait_for_events(&peer.ws, &peer.conn, "claude", 2, 50, false).unwrap();
+    assert!(wake.woken);
+    assert!(
+        wake.unread_messages
+            .iter()
+            .any(|m| m.id == ev_fired.fired_batches[0].mail_id && m.subject.contains("job #7590")),
+        "expected job #7590 wake mail in wait payload: {:?}",
+        wake.unread_messages
+    );
+}
