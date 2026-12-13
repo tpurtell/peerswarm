@@ -1020,13 +1020,27 @@ pub(crate) fn handle_connection(
     let closer = stream.try_clone()?;
     let framing = RequestFraming::default();
     let result = handle_request(stream, ws, stop, version, &framing);
-    if framing.fully_received() {
-        // Nothing of the request is left in the kernel's queue, so a plain close sends a FIN, not a reset.
+    if framing.fully_received() && !input_pending(&closer) {
+        // Nothing is left in the kernel's queue, so a plain close sends a FIN, not a reset.
         drop(closer);
     } else {
         lingering_close(closer);
     }
     result
+}
+
+/// Whether the client sent more than the request (a pipelined request, stray bytes) that still waits in the kernel's
+/// queue: closing over it would send a reset, so it takes [`lingering_close`]. A failed check counts as pending.
+fn input_pending(stream: &TcpStream) -> bool {
+    if stream.set_nonblocking(true).is_err() {
+        return true;
+    }
+    let peeked = stream.peek(&mut [0u8; 1]);
+    let _ = stream.set_nonblocking(false);
+    match peeked {
+        Ok(n) => n > 0,
+        Err(e) => e.kind() != std::io::ErrorKind::WouldBlock,
+    }
 }
 
 /// How much of the request came off the socket, against where its framing says it ends. Only a request whose end is
@@ -1204,9 +1218,10 @@ fn handle_request(
         }
     }
 
-    // Where the request ends, when its head says so. A chunked body's end is only known once it is read.
+    // Where the request ends, when its head says so. A chunked body's end is only known once it is read. An end past
+    // u64 (Content-Length near usize::MAX) is no end: such a request takes the lingering close.
     if head_complete && !content_length_invalid && transfer_encoding_hdr.is_empty() {
-        framing.end.set(Some(head_len + content_length as u64));
+        framing.end.set(u64::try_from(content_length).ok().and_then(|len| head_len.checked_add(len)));
     }
 
     let parts: Vec<&str> = req_line.split_whitespace().collect();

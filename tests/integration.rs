@@ -17526,23 +17526,29 @@ fn test_server_early_response_never_resets_the_connection() {
     let handle = thread::spawn(move || server::serve_listener(listener, ws, stop_bg, Arc::new(AtomicU64::new(1))).unwrap());
 
     let body = vec![b' '; 256 * 1024];
-    for (path, extra, want) in [
-        ("/api/operator/openrouter-refresh", "Sec-Fetch-Site: cross-site\r\n", 403),
-        ("/api/not-a-route", "", 405),
+    // A whole second request after a complete first one (review #2563): more than the server's read buffer, so most of
+    // it is still in the kernel's queue when the first response is sent.
+    let pipelined = format!("GET /manifest.webmanifest HTTP/1.1\r\nHost: {addr}\r\nX-Pad: {}\r\n\r\n", "p".repeat(64 * 1024)).into_bytes();
+    let max_len = usize::MAX.to_string();
+    for (label, method, path, extra, length, trailing, want) in [
+        ("403 before the body", "POST", "/api/operator/openrouter-refresh", "Sec-Fetch-Site: cross-site\r\n", body.len().to_string(), &body, 403),
+        ("405 before the body", "POST", "/api/not-a-route", "", body.len().to_string(), &body, 405),
+        // An end past u64 must not wrap to "already received" (or panic) (review #2563).
+        ("Content-Length usize::MAX", "POST", "/api/not-a-route", "", max_len, &body, 405),
+        ("pipelined request", "GET", "/manifest.webmanifest", "", "0".to_string(), &pipelined, 200),
     ] {
         let mut stream = TcpStream::connect(addr).unwrap();
         stream.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
         stream.set_write_timeout(Some(Duration::from_secs(10))).unwrap();
         let head = format!(
-            "POST {path} HTTP/1.1\r\nHost: {addr}\r\nOrigin: http://{addr}\r\n{extra}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-            body.len()
+            "{method} {path} HTTP/1.1\r\nHost: {addr}\r\nOrigin: http://{addr}\r\n{extra}Content-Type: application/json\r\nContent-Length: {length}\r\nConnection: close\r\n\r\n"
         );
-        stream.write_all(head.as_bytes()).unwrap_or_else(|e| panic!("{path}: writing the head: {e}"));
-        stream.write_all(&body).unwrap_or_else(|e| panic!("{path}: the server reset the connection while the body was sent: {e}"));
+        stream.write_all(head.as_bytes()).unwrap_or_else(|e| panic!("{label}: writing the head: {e}"));
+        stream.write_all(trailing).unwrap_or_else(|e| panic!("{label}: the server reset the connection while the rest was sent: {e}"));
         let mut response = Vec::new();
-        stream.read_to_end(&mut response).unwrap_or_else(|e| panic!("{path}: the response did not end in a clean close: {e}"));
+        stream.read_to_end(&mut response).unwrap_or_else(|e| panic!("{label}: the response did not end in a clean close: {e}"));
         let text = String::from_utf8_lossy(&response);
-        assert!(text.starts_with(&format!("HTTP/1.1 {want} ")), "{path}: {text}");
+        assert!(text.starts_with(&format!("HTTP/1.1 {want} ")), "{label}: {text}");
     }
 
     // Wholly received requests (no body; a body the route read): after the response the server's socket is closed,
