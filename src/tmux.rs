@@ -2767,6 +2767,14 @@ pub fn build_launch_plan(
             if peer.yolo {
                 argv.push("--dangerously-bypass-approvals-and-sandbox".to_string());
             }
+            let has_update_cfg = peer
+                .extra_args
+                .iter()
+                .chain(account.iter().flat_map(|a| a.extra_args.iter()))
+                .any(|a| a.contains("check_for_update_on_startup"));
+            if !has_update_cfg {
+                argv.extend(["-c".to_string(), "check_for_update_on_startup=false".to_string()]);
+            }
             argv.extend(["-C".to_string(), wt_path.display().to_string()]);
             for d in &add_dirs {
                 argv.extend(["--add-dir".to_string(), d.clone()]);
@@ -6580,7 +6588,9 @@ fn classify_screen_inner(cli: &str, raw_screen: &str, detect_limits: bool) -> (&
     }
 
     static SPINNER_RE: OnceLock<Regex> = OnceLock::new();
-    let spinner_re = SPINNER_RE.get_or_init(|| Regex::new(r"^\s*[⠁-⣿]").unwrap());
+    // Real Braille spinners are a single Braille glyph followed by whitespace (e.g. `⠋ Working...`),
+    // never multi-glyph Braille ASCII art such as Codex's fresh-session splash logo (`⠈⢿⣿⣿⣦⡀...`).
+    let spinner_re = SPINNER_RE.get_or_init(|| Regex::new(r"^\s*[⠁-⣿](?:\s|$)").unwrap());
     static BUSY_RE: OnceLock<Regex> = OnceLock::new();
     let busy_re = BUSY_RE.get_or_init(|| {
         Regex::new(r"(?i)esc to (?:cancel|interrupt)|escape to interrupt|ctrl\+c to interrupt|\b[1-9][0-9]* queued\b|edit queued messages|\b[1-9][0-9]* commands? still running\b|^\s*[⠀-⣿]*(?:Waiting for response|Thinking|Working|Responding|Running command|Loading|Churning|Brewing|Reasoning)").unwrap()
@@ -8165,6 +8175,23 @@ mod tests {
         assert!(p.contains("cuteafd-codex 2026-12-13 (default)"));
         assert!(p.contains("/tmp/codex-handoff.md"));
         assert!(p.contains("peerswarm activate --peer codex"));
+
+        // Fresh Codex splash screen with Braille ASCII-art logo above the empty prompt MUST classify
+        // as idle (not busy from multi-glyph Braille art!), whereas a single-glyph spinner still classifies busy.
+        let codex_splash = concat!(
+            "                        ⠈⢿⣿⣿⣦⡀⠈⠙⠿⣿⣿⣿⣿⣄⡀  ⢀⣠⣼⣿⣿  ⣿⣿⡇  ⣿⣿⣿⠇\n",
+            "                          ⢻⣿⣿⣿⣷⣦⣀ ⠙⠻⢿⣿⣿⣶⣶⣿⣿⣿⣿⣿  ⣿⣿⡇ ⣠⣿⣿⣿\n",
+            "                               ⠉⠙⠛⠛⠛⠛⠿⣿⣿⣿⣿⣿⣿⣿⣿⣿⠿⠋\n",
+            "\n",
+            "────────────────────────────────────────────────────────────────────────────────\n",
+            "› Ask Codex to do anything\n",
+            "────────────────────────────────────────────────────────────────────────────────\n",
+            "  GPT-6.3-Astra medium · Context 100% left · weekly 77% left · 0 out\n",
+            "  ← for agents · ? for shortcuts\n",
+        );
+        assert_eq!(classify_screen("codex", codex_splash).0, "idle");
+        assert!(screen_is_ready_for_startup("codex", codex_splash));
+        assert_eq!(classify_screen("claude", "⠋ Thinking...\n❯ \n").0, "busy");
     }
 
     #[test]

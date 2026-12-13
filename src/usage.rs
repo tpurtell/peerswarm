@@ -2120,7 +2120,11 @@ pub(crate) fn agy_usage_screen(screen: &str) -> Option<AgyUsageScreen> {
     Some(AgyUsageScreen { working, text: lines[top..=end].join("\n"), heading: top + 1, keys: end + 1, prompt: prompts.first().map_or(0, |p| p + 1) })
 }
 
-pub(crate) fn starts_with_spinner(row: &str) -> bool { row.trim_start().starts_with(|c| ('⠁'..='⣿').contains(&c)) }
+pub(crate) fn starts_with_spinner(row: &str) -> bool {
+    let mut chars = row.trim_start().chars();
+    matches!(chars.next(), Some(c) if ('⠁'..='⣿').contains(&c))
+        && chars.next().is_none_or(char::is_whitespace)
+}
 
 /// agy's prompt box is back, with nothing from its usage screen below it. agy
 /// can be idle, or can have started to work. Right after Escape, old text below
