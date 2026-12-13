@@ -39237,3 +39237,214 @@ fn asking_breaker_auto_closes_and_job_done_watch_fires_without_nudging() {
         wake.unread_messages
     );
 }
+
+#[test]
+fn aged_mail_breaker_allows_idle_nudge_after_prompt_and_blocks_other_breakers() {
+    let asking_screen = at_bottom(
+        24,
+        " Do you want to proceed?\n ❯ 1. Yes\n   2. No\n Esc to cancel · Tab to amend",
+    );
+    let idle_screen = at_bottom(
+        24,
+        "  Done.\n────────────────────\n❯ \n────────────────────\n  -- INSERT --",
+    );
+    let mut peer = nudge_peer("claude", 24, "on_enter", &asking_screen, &idle_screen);
+    peer.ws.config.health.auto_nudge_on_mail = true;
+    peer.conn
+        .execute(
+            "UPDATE peers SET desired_state='running', schedule_state='active', breaker_state='closed', breaker_reason=NULL WHERE id='claude'",
+            [],
+        )
+        .unwrap();
+
+    // 1. Aged (>1800s) waking mail while permission prompt stays open trips the breaker,
+    //    and neither catch-up nor direct nudge may type into the `asking` screen.
+    let old_s = (chrono::Utc::now()
+        - chrono::Duration::seconds(peer.ws.config.health.max_unacked_age_secs + 100))
+    .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    peer.conn
+        .execute(
+            "INSERT INTO messages(thread_id,from_peer,to_peer,kind,priority,subject,body,created_at)
+             VALUES('t-763','agy','claude','request','normal','Aged mail','Please check',?1)",
+            [&old_s],
+        )
+        .unwrap();
+    let aged_mail_id = peer.conn.last_insert_rowid();
+
+    peerswarm::server::collect_once(&peer.ws, &mut peer.conn, false, false, false, false);
+    let asking_h = tmux::probe_peer_health(&peer.ws, &peer.conn, "claude").unwrap();
+    assert_eq!(asking_h.status, "asking");
+    assert_eq!(asking_h.breaker_state, "open");
+    assert!(asking_h
+        .breaker_reason
+        .as_deref()
+        .is_some_and(|r| r.starts_with("oldest unacked message is ")));
+    let blocked_asking = tmux::maybe_nudge_peer(&peer.ws, &peer.conn, "claude", None, false).unwrap();
+    assert!(!blocked_asking.nudged);
+    assert!(blocked_asking.reason.contains("circuit breaker is OPEN"));
+    assert!(peer.keys().is_empty(), "must never type into an asking prompt");
+
+    // 2. Operator answers the prompt (`Enter` flips FAKE_CHANGING_CLI to the idle screen).
+    peer.tmux(&["send-keys", "-t", &peer.target, "Enter"]);
+    let wait_start = Instant::now();
+    loop {
+        let h = tmux::probe_peer_health(&peer.ws, &peer.conn, "claude").unwrap();
+        if h.status == "idle" {
+            assert_eq!(h.breaker_state, "open");
+            assert!(h
+                .breaker_reason
+                .as_deref()
+                .is_some_and(|r| r.starts_with("oldest unacked message is ")));
+            break;
+        }
+        assert!(wait_start.elapsed() < Duration::from_secs(5), "pane never transitioned to idle");
+        thread::sleep(Duration::from_millis(50));
+    }
+    std::fs::write(peer.dir.join("keys.log"), "").unwrap();
+
+    // 3. Catch-up loop now lets the nudge through ONCE while the breaker is open only for aged mail,
+    //    and normal nudge cooldown blocks immediate retries.
+    peerswarm::server::collect_once(&peer.ws, &mut peer.conn, false, false, false, false);
+    let once = nudge_text_hex(
+        "You have 1 unread peerswarm message(s). Run `peerswarm mail inbox --peer claude --unread`.\r",
+    );
+    assert_eq!(peer.keys(), once, "idle peer must receive catch-up nudge for the aged mail");
+
+    peerswarm::server::collect_once(&peer.ws, &mut peer.conn, false, false, false, false);
+    let cooled = tmux::maybe_nudge_peer(&peer.ws, &peer.conn, "claude", None, false).unwrap();
+    assert!(!cooled.nudged);
+    assert!(cooled.reason.contains("cooldown"), "expected cooldown, got: {}", cooled.reason);
+    assert_eq!(peer.keys(), once, "cooldown must prevent repeated nudges");
+
+    // 4. Expire cooldown and verify over-depth (>= max_unacked_depth) stays strictly blocked while idle.
+    let long_ago = (chrono::Utc::now() - chrono::Duration::hours(2)).to_rfc3339();
+    peer.conn
+        .execute("UPDATE peers SET last_nudge_at=?1 WHERE id='claude'", [&long_ago])
+        .unwrap();
+    let fresh_s = (chrono::Utc::now() - chrono::Duration::seconds(30))
+        .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let mut extra_ids = Vec::new();
+    for i in 1..peer.ws.config.health.max_unacked_depth {
+        peer.conn
+            .execute(
+                "INSERT INTO messages(thread_id,from_peer,to_peer,kind,priority,subject,body,created_at)
+                 VALUES(?1,'agy','claude','request','normal','Backlog','Body',?2)",
+                rusqlite::params![format!("t-763-extra-{i}"), &fresh_s],
+            )
+            .unwrap();
+        extra_ids.push(peer.conn.last_insert_rowid());
+    }
+    peerswarm::server::collect_once(&peer.ws, &mut peer.conn, false, false, false, false);
+    let over_depth = tmux::maybe_nudge_peer(&peer.ws, &peer.conn, "claude", None, false).unwrap();
+    assert!(!over_depth.nudged);
+    assert!(over_depth.reason.contains("circuit breaker is OPEN"), "{}", over_depth.reason);
+    assert_eq!(peer.keys(), once, "over-depth breaker must stay blocked even while idle");
+
+    // 5. Back to 1 aged mail, but `desired_state = crashed` stays strictly blocked even while idle.
+    for id in extra_ids {
+        peer.conn.execute("DELETE FROM messages WHERE id=?1", [id]).unwrap();
+    }
+    peer.conn
+        .execute(
+            "UPDATE peers SET desired_state='crashed', last_nudge_at=?1 WHERE id='claude'",
+            [&long_ago],
+        )
+        .unwrap();
+    peerswarm::server::collect_once(&peer.ws, &mut peer.conn, false, false, false, false);
+    let crashed = tmux::maybe_nudge_peer(&peer.ws, &peer.conn, "claude", None, false).unwrap();
+    assert!(!crashed.nudged);
+    assert!(crashed.reason.contains("circuit breaker is OPEN"), "{}", crashed.reason);
+    assert_eq!(peer.keys(), once, "crashed peer breaker must stay blocked even while idle");
+
+    // 6. Restore running state and ack the aged mail -> breaker auto-closes cleanly.
+    peer.conn
+        .execute("UPDATE peers SET desired_state='running' WHERE id='claude'", [])
+        .unwrap();
+    mail::ack_messages(&peer.conn, &[aged_mail_id], Some("claude")).unwrap();
+    let recovered = tmux::probe_peer_health(&peer.ws, &peer.conn, "claude").unwrap();
+    assert_eq!(recovered.status, "idle");
+    assert_eq!(recovered.breaker_state, "closed");
+    assert!(recovered.breaker_reason.is_none());
+}
+
+#[test]
+fn aged_mail_breaker_blocks_busy_quota_dead_and_prompt_race() {
+    let seed_aged = |peer: &FakeUsagePeer| {
+        let old_s = (chrono::Utc::now()
+            - chrono::Duration::seconds(peer.ws.config.health.max_unacked_age_secs + 100))
+        .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        peer.conn
+            .execute(
+                "UPDATE peers SET desired_state='running', schedule_state='active', breaker_state='closed', breaker_reason=NULL WHERE id='claude'",
+                [],
+            )
+            .unwrap();
+        peer.conn
+            .execute(
+                "INSERT INTO messages(thread_id,from_peer,to_peer,kind,priority,subject,body,created_at)
+                 VALUES('t-763-neg','agy','claude','request','normal','Aged mail','Please check',?1)",
+                [&old_s],
+            )
+            .unwrap();
+    };
+
+    // 1. Quota-exhausted pane with aged mail stays strictly blocked.
+    let quota_screen = at_bottom(24, "You've hit your weekly limit. Please try again later.\n");
+    let mut quota_peer = nudge_peer("claude", 24, "fixed", &quota_screen, "");
+    quota_peer.ws.config.health.auto_nudge_on_mail = true;
+    seed_aged(&quota_peer);
+    peerswarm::server::collect_once(&quota_peer.ws, &mut quota_peer.conn, false, false, false, false);
+    let q_out = tmux::maybe_nudge_peer(&quota_peer.ws, &quota_peer.conn, "claude", None, false).unwrap();
+    assert!(!q_out.nudged);
+    assert!(q_out.reason.contains("circuit breaker is OPEN"), "{}", q_out.reason);
+    assert!(quota_peer.keys().is_empty());
+
+    // 2. Busy pane with aged mail stays strictly blocked.
+    let busy_screen = at_bottom(24, "⠋ Thinking... (esc to interrupt)\n");
+    let mut busy_peer = nudge_peer("claude", 24, "fixed", &busy_screen, "");
+    busy_peer.ws.config.health.auto_nudge_on_mail = true;
+    seed_aged(&busy_peer);
+    peerswarm::server::collect_once(&busy_peer.ws, &mut busy_peer.conn, false, false, false, false);
+    let b_out = tmux::maybe_nudge_peer(&busy_peer.ws, &busy_peer.conn, "claude", None, false).unwrap();
+    assert!(!b_out.nudged);
+    assert!(busy_peer.keys().is_empty());
+
+    // 3. Dead pane with aged mail stays strictly blocked.
+    let idle_screen = at_bottom(
+        24,
+        "  Done.\n────────────────────\n❯ \n────────────────────\n  -- INSERT --",
+    );
+    let mut dead_peer = nudge_peer("claude", 24, "fixed", &idle_screen, "");
+    dead_peer.ws.config.health.auto_nudge_on_mail = true;
+    seed_aged(&dead_peer);
+    dead_peer.tmux(&["kill-pane", "-t", &dead_peer.target]);
+    let d_out = tmux::maybe_nudge_peer(&dead_peer.ws, &dead_peer.conn, "claude", None, false).unwrap();
+    assert!(!d_out.nudged);
+    assert!(d_out.reason.contains("circuit breaker is OPEN"), "{}", d_out.reason);
+
+    // 4. Race safety: idle pane with aged-mail breaker flips to an asking prompt as nudge text arrives ->
+    //    enter_refused still blocks Enter and activates cooldown.
+    let asking_screen = at_bottom(
+        24,
+        " Do you want to proceed?\n ❯ 1. Yes\n   2. No\n Esc to cancel · Tab to amend",
+    );
+    let mut race_peer = nudge_peer("claude", 24, "on_text", &idle_screen, &asking_screen);
+    race_peer.ws.config.health.auto_nudge_on_mail = true;
+    seed_aged(&race_peer);
+    let pre = tmux::probe_peer_health(&race_peer.ws, &race_peer.conn, "claude").unwrap();
+    assert_eq!(pre.status, "idle");
+    assert_eq!(pre.breaker_state, "open");
+    let r_out = tmux::maybe_nudge_peer(&race_peer.ws, &race_peer.conn, "claude", Some("Example nudge"), false).unwrap();
+    assert!(!r_out.nudged, "Enter must be refused when prompt appears mid-nudge: {r_out:?}");
+    assert!(
+        !r_out.reason.contains("circuit breaker is OPEN"),
+        "aged-mail breaker on idle pane must reach live typing guard, got: {}",
+        r_out.reason
+    );
+    let race_keys = race_peer.keys();
+    assert_eq!(
+        race_keys,
+        nudge_text_hex("Example nudge"),
+        "expected nudge text typed on idle screen with Enter strictly refused after prompt appeared"
+    );
+}

@@ -304,10 +304,16 @@ pub fn send_mail_with_attachments_and_context(
                         health.diagnostic.unwrap_or_default()
                     ));
                 } else if health.breaker_state == "open" {
+                    let suffix = if crate::tmux::breaker_blocks_nudge(&health, &ws.config.health) {
+                        "Message stored in SQLite; auto-nudge suppressed."
+                    } else {
+                        "Message stored in SQLite."
+                    };
                     warnings.push(format!(
-                        "WARNING: recipient '{}' circuit breaker is OPEN ({}). Message stored in SQLite; auto-nudge suppressed.",
+                        "WARNING: recipient '{}' circuit breaker is OPEN ({}). {}",
                         recipient,
-                        health.breaker_reason.unwrap_or_default()
+                        health.breaker_reason.unwrap_or_default(),
+                        suffix
                     ));
                 } else if wakes_recipient
                     && health.waking_unacked_count >= ws.config.health.max_unacked_depth - 2

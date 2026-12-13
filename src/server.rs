@@ -575,13 +575,13 @@ fn collect_pass(
                 }
             }
         }
-        // Catch-up nudge: if a peer was busy or in a subagent view when waking mail arrived, and has
+        // Catch-up nudge: if a peer was busy, asking, or in a subagent view when waking mail arrived, and has
         // since returned to idle with waking unread mail and no active `peerswarm wait`, wake it cleanly.
         let mut mail_nudged_this_pass = false;
         if ws.config.health.auto_nudge_on_mail
             && health.pane_alive
             && !health.waiter_alive
-            && health.breaker_state != "open"
+            && !tmux::breaker_blocks_nudge(&health, &ws.config.health)
             && health.waking_unacked_count > 0
             && health.oldest_unacked_age_secs.unwrap_or(0) >= 15
             && tmux::idle_for_nudge(ws, &health)

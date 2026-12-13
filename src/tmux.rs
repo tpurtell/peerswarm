@@ -27,7 +27,7 @@
 //! 5. **Keep it small.** Prefer deleting special cases to adding them. If a change here
 //!    passes about 500 lines or 3 review rounds, stop and ask the operator to cut scope.
 
-use crate::config::{expand_env_value, AccountConfig, PeerConfig, Workspace};
+use crate::config::{expand_env_value, AccountConfig, HealthConfig, PeerConfig, Workspace};
 use crate::db::log_event;
 use crate::models::{now_iso, PeerRecord};
 use crate::proc_util::{is_process_alive, process_tree, read_proc_stat};
@@ -6733,6 +6733,8 @@ pub fn get_peer_record(conn: &Connection, peer_id: &str) -> Result<PeerRecord> {
     .ok_or_else(|| anyhow::anyhow!("peer '{}' not found", peer_id))
 }
 
+const AGED_UNACKED_BREAKER_PREFIX: &str = "oldest unacked message is ";
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum BreakerTransition {
     Open { reason: String, newly_opened: bool },
@@ -6769,7 +6771,7 @@ fn evaluate_circuit_breaker(
     } else if let Some(age) = oldest_unacked_age_secs {
         if age >= max_unacked_age_secs && status != "busy" {
             Some(format!(
-                "oldest unacked message is {}s old (>= {}s) while peer is {}",
+                "{AGED_UNACKED_BREAKER_PREFIX}{}s old (>= {}s) while peer is {}",
                 age, max_unacked_age_secs, status
             ))
         } else {
@@ -7861,6 +7863,31 @@ pub(crate) fn screen_has_approval_modal(screen: &str) -> bool {
     detect_active_approval_modal(tail).is_some() || tail.iter().any(|l| trust.is_match(l))
 }
 
+/// True when an open circuit breaker must still suppress automated nudges.
+///
+/// Any open breaker blocks nudges except when the peer's live pane is `idle`, not `crashed`,
+/// without an active waiter, under `max_unacked_depth`, and the sole open reason is aged unread
+/// waking mail (item #763). Normal cooldown and live screen refusal checks still apply.
+pub(crate) fn breaker_blocks_nudge(health: &PeerHealth, cfg: &HealthConfig) -> bool {
+    if health.breaker_state != "open" {
+        return false;
+    }
+    let aged_mail_only_while_idle = health.desired_state != "crashed"
+        && health.pane_alive
+        && !health.waiter_alive
+        && health.status == "idle"
+        && health.waking_unacked_count > 0
+        && health.waking_unacked_count < cfg.max_unacked_depth
+        && health
+            .oldest_unacked_age_secs
+            .is_some_and(|age| age >= cfg.max_unacked_age_secs)
+        && health
+            .breaker_reason
+            .as_deref()
+            .is_some_and(|r| r.starts_with(AGED_UNACKED_BREAKER_PREFIX));
+    !aged_mail_only_while_idle
+}
+
 /// The standard nudge. `situations` matches an unsent one with this, so there is only one copy of its wording.
 pub(crate) fn default_nudge_text(peer_id: &str, unread: i64) -> String {
     format!("You have {unread} unread peerswarm message(s). Run `peerswarm mail inbox --peer {peer_id} --unread`.")
@@ -7889,7 +7916,7 @@ pub fn maybe_nudge_peer(
     let health = probe_peer_health(ws, conn, peer_id)?;
 
     if !force {
-        if health.breaker_state == "open" {
+        if breaker_blocks_nudge(&health, &ws.config.health) {
             return Ok(NudgeOutcome {
                 peer_id: peer_id.to_string(),
                 nudged: false,
@@ -10177,5 +10204,101 @@ model = "gemini-4-neon-xhigh"
         // 6. Crash-looped peer (`desired_state = crashed`) must NOT auto-close; waiter-only `waiting` does.
         assert_eq!(eval("open", "crashed", "idle", None, true, false, 0, None), BreakerTransition::Unchanged);
         assert_eq!(eval("open", "running", "waiting", None, false, true, 0, None), BreakerTransition::AutoClosed);
+    }
+
+    #[test]
+    fn breaker_blocks_nudge_only_allows_idle_aged_mail_breaker() {
+        let cfg = HealthConfig::default();
+        let aged_reason = format!(
+            "{AGED_UNACKED_BREAKER_PREFIX}1900s old (>= {}) while peer is idle",
+            cfg.max_unacked_age_secs
+        );
+        let base = || PeerHealth {
+            id: "claude".to_string(),
+            vendor: "anthropic".to_string(),
+            role: "peer".to_string(),
+            cli: "claude".to_string(),
+            model: "claude-opus-5-5".to_string(),
+            active_account_id: None,
+            desired_state: "running".to_string(),
+            schedule_state: "active".to_string(),
+            schedule_note: None,
+            restart_count: 0,
+            last_restart_at: None,
+            tmux_target: "swarm:claude".to_string(),
+            pane_alive: true,
+            pane_pid: Some(1234),
+            child_count: 0,
+            waiter_alive: false,
+            status: "idle".to_string(),
+            breaker_state: "open".to_string(),
+            breaker_reason: Some(aged_reason.clone()),
+            unacked_count: 1,
+            waking_unacked_count: 1,
+            oldest_unacked_age_secs: Some(cfg.max_unacked_age_secs + 100),
+            last_heartbeat_at: None,
+            last_nudge_at: None,
+            nudge_count: 0,
+            active_item_id: None,
+            diagnostic: None,
+            status_evidence: None,
+            status_evidence_hash: None,
+            status_dismissed: false,
+        };
+
+        // Closed breaker never blocks.
+        let mut closed = base();
+        closed.breaker_state = "closed".to_string();
+        closed.breaker_reason = None;
+        assert!(!breaker_blocks_nudge(&closed, &cfg));
+
+        // Open breaker solely due to aged unread waking mail while idle lets the nudge through.
+        assert!(!breaker_blocks_nudge(&base(), &cfg));
+
+        // Any non-idle status stays blocked even when aged mail tripped the breaker.
+        for status in ["asking", "busy", "waiting", "quota_exhausted", "rate_limited", "starting", "error", "dead"] {
+            let mut h = base();
+            h.status = status.to_string();
+            assert!(breaker_blocks_nudge(&h, &cfg), "status '{status}' must stay blocked");
+        }
+
+        // Dead pane, active waiter, crashed desired_state, over-depth inbox, non-aged mail,
+        // and non-aged breaker reasons all stay strictly blocked even if status is idle.
+        let mut dead_pane = base();
+        dead_pane.pane_alive = false;
+        assert!(breaker_blocks_nudge(&dead_pane, &cfg));
+
+        let mut waiter = base();
+        waiter.waiter_alive = true;
+        assert!(breaker_blocks_nudge(&waiter, &cfg));
+
+        let mut crashed = base();
+        crashed.desired_state = "crashed".to_string();
+        assert!(breaker_blocks_nudge(&crashed, &cfg));
+
+        let mut over_depth = base();
+        over_depth.waking_unacked_count = cfg.max_unacked_depth;
+        over_depth.breaker_reason = Some(format!(
+            "unacked inbox depth {} >= threshold {}",
+            cfg.max_unacked_depth, cfg.max_unacked_depth
+        ));
+        assert!(breaker_blocks_nudge(&over_depth, &cfg));
+
+        let mut over_depth_stale_reason = base();
+        over_depth_stale_reason.waking_unacked_count = cfg.max_unacked_depth;
+        assert!(breaker_blocks_nudge(&over_depth_stale_reason, &cfg));
+
+        let mut quota_reason = base();
+        quota_reason.breaker_reason = Some("out of credits".to_string());
+        assert!(breaker_blocks_nudge(&quota_reason, &cfg));
+
+        let mut fresh_mail = base();
+        fresh_mail.oldest_unacked_age_secs = Some(cfg.max_unacked_age_secs - 1);
+        assert!(breaker_blocks_nudge(&fresh_mail, &cfg));
+
+        let mut no_mail = base();
+        no_mail.waking_unacked_count = 0;
+        no_mail.oldest_unacked_age_secs = None;
+        assert!(breaker_blocks_nudge(&no_mail, &cfg));
     }
 }
