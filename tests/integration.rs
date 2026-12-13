@@ -39302,8 +39302,9 @@ fn aged_mail_breaker_allows_idle_nudge_after_prompt_and_blocks_other_breakers() 
     }
     std::fs::write(peer.dir.join("keys.log"), "").unwrap();
 
-    // 3. Catch-up loop now lets the nudge through ONCE while the breaker is open only for aged mail,
-    //    and normal nudge cooldown blocks immediate retries.
+    // 3. Catch-up loop now lets the nudge through ONCE while the breaker is open only for aged mail.
+    //    Immediate retries AND retries after `nudge_cooldown_secs` expires (< `max_unacked_age_secs`)
+    //    must stay blocked so an unresponsive idle peer is not spammed every 2 minutes.
     peerswarm::server::collect_once(&peer.ws, &mut peer.conn, false, false, false, false);
     let once = nudge_text_hex(
         "You have 1 unread peerswarm message(s). Run `peerswarm mail inbox --peer claude --unread`.\r",
@@ -39311,12 +39312,48 @@ fn aged_mail_breaker_allows_idle_nudge_after_prompt_and_blocks_other_breakers() 
     assert_eq!(peer.keys(), once, "idle peer must receive catch-up nudge for the aged mail");
 
     peerswarm::server::collect_once(&peer.ws, &mut peer.conn, false, false, false, false);
-    let cooled = tmux::maybe_nudge_peer(&peer.ws, &peer.conn, "claude", None, false).unwrap();
-    assert!(!cooled.nudged);
-    assert!(cooled.reason.contains("cooldown"), "expected cooldown, got: {}", cooled.reason);
-    assert_eq!(peer.keys(), once, "cooldown must prevent repeated nudges");
+    let immediate = tmux::maybe_nudge_peer(&peer.ws, &peer.conn, "claude", None, false).unwrap();
+    assert!(!immediate.nudged);
+    assert!(immediate.reason.contains("circuit breaker is OPEN"), "{}", immediate.reason);
+    assert_eq!(peer.keys(), once, "immediate retry must not send a second nudge");
 
-    // 4. Expire cooldown and verify over-depth (>= max_unacked_depth) stays strictly blocked while idle.
+    let past_cooldown = (chrono::Utc::now()
+        - chrono::Duration::seconds(peer.ws.config.health.nudge_cooldown_secs as i64 + 30))
+    .to_rfc3339();
+    peer.conn
+        .execute("UPDATE peers SET last_nudge_at=?1 WHERE id='claude'", [&past_cooldown])
+        .unwrap();
+    peerswarm::server::collect_once(&peer.ws, &mut peer.conn, false, false, false, false);
+    let after_cooldown = tmux::maybe_nudge_peer(&peer.ws, &peer.conn, "claude", None, false).unwrap();
+    assert!(!after_cooldown.nudged);
+    assert!(
+        after_cooldown.reason.contains("circuit breaker is OPEN"),
+        "{}",
+        after_cooldown.reason
+    );
+    assert_eq!(
+        peer.keys(),
+        once,
+        "expiring nudge_cooldown_secs (< max_unacked_age_secs) must not re-nudge under aged-mail breaker"
+    );
+
+    // 3b. Once `last_nudge_at` reaches >= `max_unacked_age_secs`, one retry nudge is allowed again,
+    //     then immediately held for another `max_unacked_age_secs` window.
+    let past_age_window = (chrono::Utc::now()
+        - chrono::Duration::seconds(peer.ws.config.health.max_unacked_age_secs + 10))
+    .to_rfc3339();
+    peer.conn
+        .execute("UPDATE peers SET last_nudge_at=?1 WHERE id='claude'", [&past_age_window])
+        .unwrap();
+    peerswarm::server::collect_once(&peer.ws, &mut peer.conn, false, false, false, false);
+    let twice = format!("{once}{once}");
+    assert_eq!(
+        peer.keys(),
+        twice,
+        "retry nudge should be allowed once last_nudge_at >= max_unacked_age_secs"
+    );
+
+    // 4. Expire full retry window and verify over-depth (>= max_unacked_depth) stays strictly blocked while idle.
     let long_ago = (chrono::Utc::now() - chrono::Duration::hours(2)).to_rfc3339();
     peer.conn
         .execute("UPDATE peers SET last_nudge_at=?1 WHERE id='claude'", [&long_ago])
@@ -39338,7 +39375,7 @@ fn aged_mail_breaker_allows_idle_nudge_after_prompt_and_blocks_other_breakers() 
     let over_depth = tmux::maybe_nudge_peer(&peer.ws, &peer.conn, "claude", None, false).unwrap();
     assert!(!over_depth.nudged);
     assert!(over_depth.reason.contains("circuit breaker is OPEN"), "{}", over_depth.reason);
-    assert_eq!(peer.keys(), once, "over-depth breaker must stay blocked even while idle");
+    assert_eq!(peer.keys(), twice, "over-depth breaker must stay blocked even while idle");
 
     // 5. Back to 1 aged mail, but `desired_state = crashed` stays strictly blocked even while idle.
     for id in extra_ids {
@@ -39354,7 +39391,7 @@ fn aged_mail_breaker_allows_idle_nudge_after_prompt_and_blocks_other_breakers() 
     let crashed = tmux::maybe_nudge_peer(&peer.ws, &peer.conn, "claude", None, false).unwrap();
     assert!(!crashed.nudged);
     assert!(crashed.reason.contains("circuit breaker is OPEN"), "{}", crashed.reason);
-    assert_eq!(peer.keys(), once, "crashed peer breaker must stay blocked even while idle");
+    assert_eq!(peer.keys(), twice, "crashed peer breaker must stay blocked even while idle");
 
     // 6. Restore running state and ack the aged mail -> breaker auto-closes cleanly.
     peer.conn

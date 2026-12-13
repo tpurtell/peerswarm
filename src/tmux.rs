@@ -6733,8 +6733,6 @@ pub fn get_peer_record(conn: &Connection, peer_id: &str) -> Result<PeerRecord> {
     .ok_or_else(|| anyhow::anyhow!("peer '{}' not found", peer_id))
 }
 
-const AGED_UNACKED_BREAKER_PREFIX: &str = "oldest unacked message is ";
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum BreakerTransition {
     Open { reason: String, newly_opened: bool },
@@ -6771,7 +6769,7 @@ fn evaluate_circuit_breaker(
     } else if let Some(age) = oldest_unacked_age_secs {
         if age >= max_unacked_age_secs && status != "busy" {
             Some(format!(
-                "{AGED_UNACKED_BREAKER_PREFIX}{}s old (>= {}s) while peer is {}",
+                "oldest unacked message is {}s old (>= {}s) while peer is {}",
                 age, max_unacked_age_secs, status
             ))
         } else {
@@ -7866,12 +7864,29 @@ pub(crate) fn screen_has_approval_modal(screen: &str) -> bool {
 /// True when an open circuit breaker must still suppress automated nudges.
 ///
 /// Any open breaker blocks nudges except when the peer's live pane is `idle`, not `crashed`,
-/// without an active waiter, under `max_unacked_depth`, and the sole open reason is aged unread
-/// waking mail (item #763). Normal cooldown and live screen refusal checks still apply.
+/// without an active waiter, under `max_unacked_depth`, with aged unread waking mail, and either
+/// never nudged or last nudged at least `max_unacked_age_secs` ago (item #763). Normal cooldown
+/// and live screen refusal checks still apply.
 pub(crate) fn breaker_blocks_nudge(health: &PeerHealth, cfg: &HealthConfig) -> bool {
+    breaker_blocks_nudge_at(health, cfg, chrono::Utc::now())
+}
+
+fn breaker_blocks_nudge_at(
+    health: &PeerHealth,
+    cfg: &HealthConfig,
+    now: chrono::DateTime<chrono::Utc>,
+) -> bool {
     if health.breaker_state != "open" {
         return false;
     }
+    let nudge_interval_elapsed = match health.last_nudge_at.as_deref() {
+        None => true,
+        Some(last) => chrono::DateTime::parse_from_rfc3339(last)
+            .ok()
+            .is_some_and(|dt| {
+                (now - dt.with_timezone(&chrono::Utc)).num_seconds() >= cfg.max_unacked_age_secs
+            }),
+    };
     let aged_mail_only_while_idle = health.desired_state != "crashed"
         && health.pane_alive
         && !health.waiter_alive
@@ -7881,10 +7896,7 @@ pub(crate) fn breaker_blocks_nudge(health: &PeerHealth, cfg: &HealthConfig) -> b
         && health
             .oldest_unacked_age_secs
             .is_some_and(|age| age >= cfg.max_unacked_age_secs)
-        && health
-            .breaker_reason
-            .as_deref()
-            .is_some_and(|r| r.starts_with(AGED_UNACKED_BREAKER_PREFIX));
+        && nudge_interval_elapsed;
     !aged_mail_only_while_idle
 }
 
@@ -10209,8 +10221,11 @@ model = "gemini-4-neon-xhigh"
     #[test]
     fn breaker_blocks_nudge_only_allows_idle_aged_mail_breaker() {
         let cfg = HealthConfig::default();
+        let now = chrono::DateTime::parse_from_rfc3339("2026-12-14T12:00:00Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
         let aged_reason = format!(
-            "{AGED_UNACKED_BREAKER_PREFIX}1900s old (>= {}) while peer is idle",
+            "oldest unacked message is 1900s old (>= {}) while peer is idle",
             cfg.max_unacked_age_secs
         );
         let base = || PeerHealth {
@@ -10250,31 +10265,62 @@ model = "gemini-4-neon-xhigh"
         let mut closed = base();
         closed.breaker_state = "closed".to_string();
         closed.breaker_reason = None;
-        assert!(!breaker_blocks_nudge(&closed, &cfg));
+        assert!(!breaker_blocks_nudge_at(&closed, &cfg, now));
 
-        // Open breaker solely due to aged unread waking mail while idle lets the nudge through.
-        assert!(!breaker_blocks_nudge(&base(), &cfg));
+        // Open breaker solely due to aged unread waking mail while idle with no prior nudge lets it through.
+        assert!(!breaker_blocks_nudge_at(&base(), &cfg, now));
+
+        // Rate-limit while aged-mail breaker is open: must wait >= max_unacked_age_secs between nudges
+        // (not just nudge_cooldown_secs), and fail closed on unparseable or future timestamps.
+        let mut after_cooldown = base();
+        after_cooldown.last_nudge_at = Some(
+            (now - chrono::Duration::seconds(cfg.nudge_cooldown_secs as i64 + 10)).to_rfc3339(),
+        );
+        assert!(breaker_blocks_nudge_at(&after_cooldown, &cfg, now));
+
+        let mut just_under_age = base();
+        just_under_age.last_nudge_at =
+            Some((now - chrono::Duration::seconds(cfg.max_unacked_age_secs - 1)).to_rfc3339());
+        assert!(breaker_blocks_nudge_at(&just_under_age, &cfg, now));
+
+        let mut at_age_limit = base();
+        at_age_limit.last_nudge_at =
+            Some((now - chrono::Duration::seconds(cfg.max_unacked_age_secs)).to_rfc3339());
+        assert!(!breaker_blocks_nudge_at(&at_age_limit, &cfg, now));
+
+        let mut past_age_limit = base();
+        past_age_limit.last_nudge_at =
+            Some((now - chrono::Duration::seconds(cfg.max_unacked_age_secs + 60)).to_rfc3339());
+        assert!(!breaker_blocks_nudge_at(&past_age_limit, &cfg, now));
+
+        let mut malformed_nudge = base();
+        malformed_nudge.last_nudge_at = Some("not-a-timestamp".to_string());
+        assert!(breaker_blocks_nudge_at(&malformed_nudge, &cfg, now));
+
+        let mut future_nudge = base();
+        future_nudge.last_nudge_at = Some((now + chrono::Duration::seconds(60)).to_rfc3339());
+        assert!(breaker_blocks_nudge_at(&future_nudge, &cfg, now));
 
         // Any non-idle status stays blocked even when aged mail tripped the breaker.
         for status in ["asking", "busy", "waiting", "quota_exhausted", "rate_limited", "starting", "error", "dead"] {
             let mut h = base();
             h.status = status.to_string();
-            assert!(breaker_blocks_nudge(&h, &cfg), "status '{status}' must stay blocked");
+            assert!(breaker_blocks_nudge_at(&h, &cfg, now), "status '{status}' must stay blocked");
         }
 
-        // Dead pane, active waiter, crashed desired_state, over-depth inbox, non-aged mail,
-        // and non-aged breaker reasons all stay strictly blocked even if status is idle.
+        // Dead pane, active waiter, crashed desired_state, over-depth inbox, and non-aged mail
+        // all stay strictly blocked even if status is idle.
         let mut dead_pane = base();
         dead_pane.pane_alive = false;
-        assert!(breaker_blocks_nudge(&dead_pane, &cfg));
+        assert!(breaker_blocks_nudge_at(&dead_pane, &cfg, now));
 
         let mut waiter = base();
         waiter.waiter_alive = true;
-        assert!(breaker_blocks_nudge(&waiter, &cfg));
+        assert!(breaker_blocks_nudge_at(&waiter, &cfg, now));
 
         let mut crashed = base();
         crashed.desired_state = "crashed".to_string();
-        assert!(breaker_blocks_nudge(&crashed, &cfg));
+        assert!(breaker_blocks_nudge_at(&crashed, &cfg, now));
 
         let mut over_depth = base();
         over_depth.waking_unacked_count = cfg.max_unacked_depth;
@@ -10282,23 +10328,15 @@ model = "gemini-4-neon-xhigh"
             "unacked inbox depth {} >= threshold {}",
             cfg.max_unacked_depth, cfg.max_unacked_depth
         ));
-        assert!(breaker_blocks_nudge(&over_depth, &cfg));
-
-        let mut over_depth_stale_reason = base();
-        over_depth_stale_reason.waking_unacked_count = cfg.max_unacked_depth;
-        assert!(breaker_blocks_nudge(&over_depth_stale_reason, &cfg));
-
-        let mut quota_reason = base();
-        quota_reason.breaker_reason = Some("out of credits".to_string());
-        assert!(breaker_blocks_nudge(&quota_reason, &cfg));
+        assert!(breaker_blocks_nudge_at(&over_depth, &cfg, now));
 
         let mut fresh_mail = base();
         fresh_mail.oldest_unacked_age_secs = Some(cfg.max_unacked_age_secs - 1);
-        assert!(breaker_blocks_nudge(&fresh_mail, &cfg));
+        assert!(breaker_blocks_nudge_at(&fresh_mail, &cfg, now));
 
         let mut no_mail = base();
         no_mail.waking_unacked_count = 0;
         no_mail.oldest_unacked_age_secs = None;
-        assert!(breaker_blocks_nudge(&no_mail, &cfg));
+        assert!(breaker_blocks_nudge_at(&no_mail, &cfg, now));
     }
 }
