@@ -5,6 +5,8 @@
 // each answer of the preview, that only the two confirm buttons ever send a start (one each press, with a new
 // request_id), every state the server can save, which notices stay listed when read, Cancel, Got it, the push's
 // #rotate/<id> link (it opens the confirm step and sends nothing), and that every server field is drawn as text.
+// The last part presses the drawn buttons through the page's own action table and click listener, so a button with
+// a wrong or missing data-act, or an action that is not wired to its function, fails here.
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import vm from 'node:vm';
@@ -20,7 +22,8 @@ function cut(from, to) {
 const code = [
   cut('// Operator notices (contract §9.2)', '// ---------- Alerts that paged you (item #271) ----------'),
   cut('function applyRoute() {', "// An alert's link, #terminal/<peer>."),
-  'this.app = { budgetNotices, dismissBudgetNotice, rotOn, rotOf, rotNotice, rotOpen, rotClose, rotCheck, rotGo, rotCancel, openRotate, applyRoute, ROT, BN_SEEN, pin: () => ROT_PIN, waiting: () => ROT_WAIT };',
+  cut('const ACT = {', "document.addEventListener('keydown', (ev) => {\n  if (ev.key === 'Escape'"),   // the action table and the click listener
+  'this.app = { budgetNotices, dismissBudgetNotice, rotOn, rotOf, rotNotice, rotOpen, rotClose, rotCheck, rotGo, rotCancel, openRotate, applyRoute, ROT, BN_SEEN, ACT, pin: () => ROT_PIN, waiting: () => ROT_WAIT };',
 ].join('\n');
 
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -39,7 +42,7 @@ const preview = (over = {}) => Object.assign({ notice_id: 7, peer: 'codex', can_
   subagents: 2, jobs: { running: 3, queued: 1 }, session: { size_mb: 500.1, age_days: 14.2 }, command: CMD, idle_wait_hours: 12, rotation: null, checked_at: at(0) }, over);
 
 function make(notices, { caps = ['session.rotation'], server = {}, cached = false } = {}) {
-  const did = [], sent = [], gets = [], store = {};
+  const did = [], sent = [], gets = [], store = {}, listeners = {};
   const c = {
     did, sent, gets, SNAP: { capabilities: caps, operator_notices: notices, budget: { peers: [] }, peers: [{ id: 'codex' }, { id: 'claude' }] }, SNAP_FROM_CACHE: cached,
     HTML_CACHE: {}, AUTH: { gen: 1 }, unlocked: true, TABS: ['now', 'swarm', 'budget'], UI: { tab: 'now' }, X: new Set(), location: { hash: '' },
@@ -50,6 +53,9 @@ function make(notices, { caps = ['session.rotation'], server = {}, cached = fals
     paName: (p) => p.charAt(0).toUpperCase() + p.slice(1), peerOf: (id) => (['claude', 'codex'].includes(id) ? { id } : null),
     cap: (name) => c.SNAP.capabilities.includes(name), isUnlocked: () => c.unlocked, authResultCurrent: (g) => g === c.AUTH.gen,
     $: () => null, put: (id, html) => { did.push(['put', id]); return true; }, requestAnimationFrame: () => {},
+    document: { hidden: false, activeElement: null, addEventListener: (type, fn) => { (listeners[type] ||= []).push(fn); } }, listeners,
+    copyText: (t) => did.push(['copy', t]),
+    TERM_ACT: {}, HOST_ACT: {},   // the terminal's and the host page's actions are merged into the table; none are used here
     setTimeout: () => 1, clearTimeout: () => {}, crypto: globalThis.crypto,
     history: { state: null, replaceState: (_s, _t, hash) => { c.location.hash = hash; } },
     toast: (text, o) => did.push(['toast', text, !!(o && o.error)]), openSettings: (msg) => did.push(['settings', msg]),
@@ -78,6 +84,22 @@ const shown = (c) => c.app.budgetNotices();
 const html = (c, id = 7) => { const n = shown(c).find(x => x.id === id); assert.ok(n, `notice ${id} is not listed`); return c.app.rotNotice(n); };
 const text = (h) => h.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').replace(/&#39;/g, "'").replace(/&quot;/g, '"').replace(/&gt;/g, '>').replace(/&lt;/g, '<').replace(/&amp;/g, '&');
 const starts = (c) => c.sent.filter(([p]) => p.endsWith('/start'));
+// A press on the button with that text in the drawn notice, as the browser delivers it: a click event whose target is
+// the button, given to the page's own click listener. A disabled button gets no click. Returns false if there is none.
+const unesc = (t) => t.replace(/&#39;/g, "'").replace(/&quot;/g, '"').replace(/&gt;/g, '>').replace(/&lt;/g, '<').replace(/&amp;/g, '&');
+function press(c, label, id = 7) {
+  const m = [...html(c, id).matchAll(/<button ([^>]*)>([^<]*)<\/button>/g)].find(x => x[2].trim() === label);
+  if (!m) return false;
+  if (/(^|\s)disabled(\s|$)/.test(m[1].replace(/"[^"]*"/g, '""'))) return 'disabled';
+  const dataset = {};
+  for (const a of m[1].matchAll(/data-([a-z-]+)="([^"]*)"/g)) dataset[a[1].replace(/-([a-z])/g, (_x, ch) => ch.toUpperCase())] = unesc(a[2]);
+  const el = { dataset, disabled: false, classList: { contains: () => false }, closest: (sel) => (sel === '[data-act]' && dataset.act ? el : null) };
+  assert.equal(c.listeners.click.length, 1, 'the page has one click listener');
+  let prevented = false;
+  c.listeners.click[0]({ target: el, preventDefault: () => { prevented = true; } });
+  return prevented;   // true: the page had an action for this button's data-act
+}
+const settle = () => new Promise(r => setImmediate(r));
 
 // 1. A server without the capability: the notice is listed as before, nothing here is on, and a link opens nothing.
 {
@@ -335,6 +357,74 @@ const starts = (c) => c.sent.filter(([p]) => p.endsWith('/start'));
   assert.ok(!/<img|<script/.test(h)); assert.match(h, /alertdialog/);
   const c2 = make([notice(7, { body: HOSTILE, details: { command: HOSTILE } })]);
   assert.ok(!/<img|<script/.test(html(c2)));
+}
+
+// 10. The same flows by pressing the drawn buttons: each one reaches its action through data-act and the click listener.
+{
+  // Rotate, then Not now: one GET, nothing sent, and the notice is as before
+  let c = make([notice(7)]);
+  assert.equal(press(c, 'Rotate'), true); await settle();
+  assert.equal(JSON.stringify(c.gets), JSON.stringify(['/api/operator/session-rotation?notice=7'])); assert.match(html(c), /role="alertdialog"/);
+  assert.equal(press(c, 'Rotate'), false, 'no Rotate button while the confirm step is open');
+  assert.equal(press(c, 'Not now'), true);
+  assert.ok(!/alertdialog/.test(html(c))); assert.equal(c.sent.length, 0);
+  // Copy: the command, and nothing is sent
+  assert.equal(press(c, 'Copy'), true);
+  assert.equal(JSON.stringify(c.did.filter(x => x[0] === 'copy')), JSON.stringify([['copy', CMD]])); assert.equal(c.sent.length, 0);
+  // Rotate, then Rotate when idle: one start in mode idle, and the notice waits
+  press(c, 'Rotate'); await settle();
+  assert.equal(press(c, 'Rotate when idle'), true); await settle();
+  assert.equal(starts(c).length, 1); assert.equal(starts(c)[0][1].mode, 'idle'); assert.equal(starts(c)[0][1].notice_id, 7);
+  assert.match(text(html(c)), /Codex rotates when idle/);
+  assert.equal(press(c, 'Rotate when idle'), false); assert.equal(press(c, 'Rotate now'), false); assert.equal(press(c, 'Rotate'), false);
+  // Cancel: one cancel for that rotation
+  c.SNAP.operator_notices = [notice(7, {}, rot('waiting', { rotation_id: starts(c)[0][1].request_id }))];
+  assert.equal(press(c, 'Cancel'), true); await settle();
+  assert.equal(JSON.stringify(c.sent[1]), JSON.stringify(['/api/operator/session-rotation/cancel', { notice_id: 7, rotation_id: starts(c)[0][1].request_id }]));
+  assert.equal(c.sent.length, 2);
+  // Rotate, then Rotate now: one start in mode now, with a new id
+  c = make([notice(7)]);
+  press(c, 'Rotate'); await settle();
+  assert.equal(press(c, 'Rotate now'), true); await settle();
+  assert.equal(starts(c).length, 1); assert.equal(starts(c)[0][1].mode, 'now'); assert.match(starts(c)[0][1].request_id, /^[a-z0-9]{8,40}$/);
+  assert.match(text(html(c)), /Rotating Codex's session/); assert.ok(!/<button/.test(html(c)));
+  // Try again (the retry after a failure): the confirm step, nothing sent. Then its choice starts one
+  c = make([notice(7, {}, rot('failed', { message: 'The rotation failed: x. Codex is not running.', finished_at: at(2), error: { code: 'restart_failed', message: 'x', peer_running: false } }))]);
+  assert.equal(press(c, 'Try again'), true); await settle();
+  assert.match(html(c), /role="alertdialog"/); assert.equal(c.sent.length, 0); assert.equal(c.gets.length, 1);
+  assert.equal(press(c, 'Not now'), true);
+  assert.equal(press(c, 'Open terminal'), true); assert.ok(c.did.some(x => x[0] === 'terminal' && x[1] === 'codex'));
+  press(c, 'Try again'); await settle(); assert.equal(press(c, 'Rotate now'), true); await settle();
+  assert.equal(starts(c).length, 1); assert.equal(starts(c)[0][1].mode, 'now');
+  // Got it on the failed notice: gone, and still nothing more sent by these functions
+  c = make([notice(7, {}, rot('failed', { finished_at: at(2) }))]);
+  assert.equal(press(c, 'Got it'), true); assert.equal(shown(c).length, 0);
+  // a coordinator that is not running: Start now sends one start in mode now
+  c = make([notice(7)], { server: { preview: { status: 200, d: preview({ status: 'dead', busy: false, idle: true }) } } });
+  press(c, 'Rotate'); await settle();
+  assert.equal(press(c, 'Rotate when idle'), false);
+  assert.equal(press(c, 'Start now'), true); await settle();
+  assert.equal(starts(c).length, 1); assert.equal(starts(c)[0][1].mode, 'now');
+  // Check again asks the preview once more and sends nothing
+  let n = 0;
+  c = make([notice(7)], { server: { preview: () => (n++ ? { status: 200, d: preview() } : { status: 503, d: { error: 'x', code: 'state_unknown' } }) } });
+  press(c, 'Rotate'); await settle();
+  assert.equal(press(c, 'Rotate now'), false);
+  assert.equal(press(c, 'Check again'), true); await settle();
+  assert.equal(c.gets.length, 2); assert.equal(c.sent.length, 0); assert.match(html(c), /data-mode="now"/);
+  // a greyed-out Rotate now takes no press, and Rotate when idle beside it works
+  c = make([notice(7)], { server: { preview: { status: 200, d: preview({ can_rotate: false, blocked: { code: 'terminal_in_use', message: 'In use.' } }) } } });
+  press(c, 'Rotate'); await settle();
+  assert.equal(press(c, 'Rotate now'), 'disabled'); assert.equal(c.sent.length, 0);
+  assert.equal(press(c, 'Rotate when idle'), true); await settle(); assert.equal(starts(c)[0][1].mode, 'idle');
+  // every data-act this notice can draw has an action in the page's table
+  const acts = new Set();
+  const ask = make([notice(7)]); press(ask, 'Rotate'); await settle();
+  const unsure = make([notice(7)], { server: { preview: { status: 503, d: { error: 'x', code: 'state_unknown' } } } }); press(unsure, 'Rotate'); await settle();
+  for (const h of [html(make([notice(7)])), html(make([notice(7, {}, rot('waiting'))])), html(make([notice(7, {}, rot('failed', { finished_at: at(1), error: { peer_running: false } }))])), html(ask), html(unsure)])
+    for (const m of h.matchAll(/data-act="([^"]+)"/g)) acts.add(m[1]);
+  assert.equal(JSON.stringify([...acts].sort()), JSON.stringify(['copy', 'notice-seen', 'rot-cancel', 'rot-check', 'rot-close', 'rot-go', 'rot-open', 'rot-term']));
+  for (const a of acts) assert.equal(typeof c.app.ACT[a], 'function', `no action for data-act="${a}"`);
 }
 
 console.log('dashboard_session_rotation: ok');
