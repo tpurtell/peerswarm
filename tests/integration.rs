@@ -1559,6 +1559,273 @@ sleep 60
 }
 
 #[test]
+fn test_resource_maxrun_sigkill_mid_teardown_keeps_ticket_fenced() {
+    use std::os::unix::process::ExitStatusExt;
+
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path().join("repo");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(
+        root.join("peerswarm.toml"),
+        r#"
+[project]
+name = "maxrun824-sigkill-fence"
+master = "agy"
+
+[peers.agy]
+cli = "agy"
+vendor = "google"
+model = "gemini-4-neon-xhigh"
+
+[resources]
+order = ["gpu0", "gpu1"]
+
+[resources.definitions.gpu0]
+capacity = 1
+
+[resources.definitions.gpu1]
+capacity = 1
+"#,
+    )
+    .unwrap();
+    let bin = bin_path();
+    let init = Command::new(&bin)
+        .args(["--root", root.to_str().unwrap(), "init"])
+        .status()
+        .unwrap();
+    assert!(init.success());
+
+    let ws = Workspace::discover(Some(&root)).unwrap();
+    let mut conn = open_workspace_db(&ws).unwrap();
+
+    let try_acquire_zero = |lock: &str| -> i32 {
+        Command::new(&bin)
+            .args([
+                "--root",
+                root.to_str().unwrap(),
+                "resource",
+                "exec",
+                "--locks",
+                lock,
+                "--wait",
+                "0",
+                "--",
+                "true",
+            ])
+            .status()
+            .unwrap()
+            .code()
+            .unwrap_or(-1)
+    };
+
+    // Part A: `resource exec` supervisor SIGKILL'd mid-teardown (during stop grace after --max-run).
+    // The provisional `'teardown in progress'` fence + `release_by_epoch = NULL` MUST already be
+    // committed atomically so the reaper refuses to reap it and a `--wait 0` competitor is refused!
+    let term_seen = tmp.path().join("exec_term_seen");
+    let child_pid_file = tmp.path().join("exec_child_pid");
+    let script = format!(
+        r#"
+set -u
+echo $$ > {pid_file}
+trap 'echo term > {term_seen}; sleep 30; exit 0' TERM
+while true; do sleep 0.05; done
+"#,
+        pid_file = peerswarm::tmux::shell_quote(&child_pid_file.display().to_string()),
+        term_seen = peerswarm::tmux::shell_quote(&term_seen.display().to_string()),
+    );
+    let mut exec_sup = ChildGroupGuard::spawn(Command::new(&bin).args([
+        "--root",
+        root.to_str().unwrap(),
+        "resource",
+        "exec",
+        "--locks",
+        "gpu1",
+        "--max-run",
+        "1",
+        "--stop-grace",
+        "20",
+        "--owner",
+        "agy",
+        "--",
+        "bash",
+        "-c",
+        &script,
+    ]));
+    wait_for_file(&term_seen, 8);
+    let child_pid: i32 = std::fs::read_to_string(&child_pid_file)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+
+    // Immediately upon entering teardown, SQLite MUST already carry `'teardown in progress'`
+    // with `release_by_epoch = NULL` and ZERO alert mails.
+    let (exec_seq, exec_fence, exec_rel_by): (i64, Option<String>, Option<f64>) = conn
+        .query_row(
+            "SELECT seq, fence_reason, release_by_epoch FROM resource_tickets ORDER BY seq DESC LIMIT 1",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .unwrap();
+    assert_eq!(exec_fence.as_deref(), Some("teardown in progress"));
+    assert_eq!(exec_rel_by, None);
+    let alerts_before: i64 = conn
+        .query_row("SELECT COUNT(*) FROM messages WHERE kind = 'alert'", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(alerts_before, 0, "provisional teardown fence must NOT emit alert mail");
+
+    // SIGKILL the supervisor mid-teardown!
+    unsafe {
+        libc::kill(exec_sup.child.id() as i32, libc::SIGKILL);
+    }
+    let exec_status = exec_sup.child.wait().unwrap();
+    assert_eq!(exec_status.signal(), Some(libc::SIGKILL));
+
+    // Reaper MUST refuse to reap the fenced ticket even though the supervisor PID is dead!
+    let reap = Command::new(&bin)
+        .args(["--root", root.to_str().unwrap(), "resource", "reap"])
+        .status()
+        .unwrap();
+    assert!(reap.success());
+
+    assert_eq!(
+        try_acquire_zero("gpu1"),
+        75,
+        "competing --wait 0 gpu1 request MUST be refused after supervisor SIGKILL mid-teardown"
+    );
+    assert_eq!(
+        try_acquire_zero("gpu0"),
+        0,
+        "unrelated gpu0 must remain acquirable"
+    );
+
+    let g1 = query_resource_entry(&ws, &mut conn, "gpu1");
+    assert_eq!(g1.held_slots, 1);
+    assert_eq!(g1.holders.len(), 1);
+    assert_eq!(g1.holders[0].seq, exec_seq);
+    assert_eq!(
+        g1.holders[0].fence_reason.as_deref(),
+        Some("teardown in progress")
+    );
+    assert_eq!(g1.holders[0].release_by_epoch, None);
+
+    // Clean up orphaned test bash child before operator forced release.
+    unsafe {
+        libc::kill(-child_pid, libc::SIGKILL);
+        libc::kill(child_pid, libc::SIGKILL);
+    }
+
+    let unforced = Command::new(&bin)
+        .args([
+            "--root",
+            root.to_str().unwrap(),
+            "resource",
+            "release",
+            &exec_seq.to_string(),
+        ])
+        .status()
+        .unwrap();
+    assert!(!unforced.success(), "release without --force must refuse teardown-fenced ticket");
+
+    let forced = Command::new(&bin)
+        .args([
+            "--root",
+            root.to_str().unwrap(),
+            "resource",
+            "release",
+            &exec_seq.to_string(),
+            "--force",
+        ])
+        .status()
+        .unwrap();
+    assert!(forced.success());
+    assert_eq!(try_acquire_zero("gpu1"), 0);
+
+    // Part B: `resource hold` supervisor SIGKILL'd mid-teardown after `--max-run` enters stop grace.
+    let hold_ready = tmp.path().join("hold-sigkill.json");
+    let mut hold_sup = ChildGroupGuard::spawn(Command::new(&bin).args([
+        "--root",
+        root.to_str().unwrap(),
+        "resource",
+        "hold",
+        "--locks",
+        "gpu1",
+        "--max-run",
+        "1",
+        "--stop-grace",
+        "20",
+        "--owner",
+        "agy",
+        "--ready-file",
+        hold_ready.to_str().unwrap(),
+    ]));
+    wait_for_file(&hold_ready, 5);
+    let hold_grant: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&hold_ready).unwrap()).unwrap();
+    let hold_seq = hold_grant["ticket_seq"].as_i64().unwrap();
+
+    // Poll until `--max-run 1` triggers and atomically sets `'teardown in progress'`.
+    let dl = Instant::now() + Duration::from_secs(6);
+    loop {
+        let (f, rel): (Option<String>, Option<f64>) = conn
+            .query_row(
+                "SELECT fence_reason, release_by_epoch FROM resource_tickets WHERE seq = ?1",
+                rusqlite::params![hold_seq],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        if f.as_deref() == Some("teardown in progress") && rel.is_none() {
+            break;
+        }
+        assert!(
+            Instant::now() < dl,
+            "timed out waiting for hold overrun provisional fence (got fence={f:?}, rel={rel:?})"
+        );
+        thread::sleep(Duration::from_millis(50));
+    }
+
+    // SIGKILL `resource hold` mid-teardown!
+    unsafe {
+        libc::kill(hold_sup.child.id() as i32, libc::SIGKILL);
+    }
+    let hold_status = hold_sup.child.wait().unwrap();
+    assert_eq!(hold_status.signal(), Some(libc::SIGKILL));
+
+    let reap2 = Command::new(&bin)
+        .args(["--root", root.to_str().unwrap(), "resource", "reap"])
+        .status()
+        .unwrap();
+    assert!(reap2.success());
+
+    assert_eq!(
+        try_acquire_zero("gpu1"),
+        75,
+        "competing --wait 0 gpu1 request MUST be refused after hold SIGKILL mid-teardown"
+    );
+    let g1_b = query_resource_entry(&ws, &mut conn, "gpu1");
+    assert_eq!(g1_b.held_slots, 1);
+    assert_eq!(g1_b.holders[0].seq, hold_seq);
+    assert_eq!(
+        g1_b.holders[0].fence_reason.as_deref(),
+        Some("teardown in progress")
+    );
+
+    let forced2 = Command::new(&bin)
+        .args([
+            "--root",
+            root.to_str().unwrap(),
+            "resource",
+            "release",
+            &hold_seq.to_string(),
+            "--force",
+        ])
+        .status()
+        .unwrap();
+    assert!(forced2.success());
+    assert_eq!(try_acquire_zero("gpu1"), 0);
+}
+
+#[test]
 fn test_swarm626_multiresource_backfill_counting_surplus_and_hol_status() {
     let tmp = TempDir::new().unwrap();
     let root = tmp.path().join("repo");

@@ -2764,26 +2764,97 @@ pub(crate) fn hol_blockers_readonly(
     compute_hol_blockers(ws, &held, &queued, &allocs, now_epoch())
 }
 
+const TEARDOWN_IN_PROGRESS_FENCE: &str = "teardown in progress";
+
+#[cfg(test)]
 fn release_ticket_once(conn: &mut Connection, seq: i64) -> Result<()> {
+    release_ticket_once_inner(conn, seq, None)
+}
+
+fn release_ticket_once_inner(
+    conn: &mut Connection,
+    seq: i64,
+    clear_teardown_fence_for_pid: Option<i64>,
+) -> Result<()> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let fenced: Option<(Option<i64>, Option<String>)> = tx
+    let row: Option<(String, i64, Option<i64>, Option<String>)> = tx
         .query_row(
-            "SELECT fenced_job_id, fence_reason FROM resource_tickets WHERE seq = ?1",
+            "SELECT state, pid, fenced_job_id, fence_reason FROM resource_tickets WHERE seq = ?1",
             params![seq],
-            |r| Ok((r.get(0)?, r.get(1)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
         )
         .optional()?;
-    if let Some((fenced_job_id, fence_reason)) = fenced {
-        if is_ticket_fenced(fenced_job_id, fence_reason.as_deref()) {
-            // Durably fenced ticket: local process exit MUST NOT release the allocation.
-            // Clear any bounded release deadline so backfill cannot assume a bogus completion time.
+    let Some((state, pid, fenced_job_id, fence_reason)) = row else {
+        tx.commit()?;
+        return Ok(());
+    };
+    if state == "released" {
+        tx.commit()?;
+        return Ok(());
+    }
+    let is_provisional_teardown =
+        fence_reason.as_deref().map(str::trim) == Some(TEARDOWN_IN_PROGRESS_FENCE);
+    if let Some(expected_pid) = clear_teardown_fence_for_pid {
+        if state != "held" || pid != expected_pid {
+            // Ownership no longer matches this supervisor (e.g. force-released or reassigned).
+            tx.commit()?;
+            return Ok(());
+        }
+        if fenced_job_id.is_some() {
+            // Job-level durable fence (e.g. `retain_local_hardware_on_stop`) MUST stay held;
+            // clear only the provisional teardown marker if it was set by this teardown.
+            if is_provisional_teardown {
+                tx.execute(
+                    "UPDATE resource_tickets
+                        SET fence_reason = NULL,
+                            release_by_epoch = NULL
+                      WHERE seq = ?1 AND state = 'held' AND pid = ?2",
+                    params![seq, expected_pid],
+                )?;
+            } else {
+                tx.execute(
+                    "UPDATE resource_tickets SET release_by_epoch = NULL WHERE seq = ?1",
+                    params![seq],
+                )?;
+            }
+            tx.commit()?;
+            return Ok(());
+        }
+        if is_provisional_teardown || fence_reason.as_deref().is_none_or(|r| r.trim().is_empty()) {
             tx.execute(
-                "UPDATE resource_tickets SET release_by_epoch = NULL WHERE seq = ?1",
+                "DELETE FROM resource_allocations WHERE ticket_seq = ?1",
                 params![seq],
+            )?;
+            tx.execute(
+                "UPDATE resource_tickets
+                    SET fence_reason = NULL,
+                        release_by_epoch = NULL,
+                        state = 'released',
+                        released_at = ?1
+                  WHERE seq = ?2 AND state = 'held' AND pid = ?3",
+                params![now_iso(), seq, expected_pid],
             )?;
             tx.commit()?;
             return Ok(());
         }
+        // Non-provisional fence_reason is still set -> preserve fence!
+        tx.execute(
+            "UPDATE resource_tickets SET release_by_epoch = NULL WHERE seq = ?1",
+            params![seq],
+        )?;
+        tx.commit()?;
+        return Ok(());
+    }
+    if is_ticket_fenced(fenced_job_id, fence_reason.as_deref()) {
+        // Durably fenced ticket (including provisional `'teardown in progress'` on non-confirmed
+        // exit): local process exit MUST NOT release the allocation. Clear any bounded release
+        // deadline so backfill cannot assume a bogus completion time.
+        tx.execute(
+            "UPDATE resource_tickets SET release_by_epoch = NULL WHERE seq = ?1",
+            params![seq],
+        )?;
+        tx.commit()?;
+        return Ok(());
     }
     tx.execute("DELETE FROM resource_allocations WHERE ticket_seq = ?1", params![seq])?;
     tx.execute(
@@ -2794,11 +2865,12 @@ fn release_ticket_once(conn: &mut Connection, seq: i64) -> Result<()> {
     Ok(())
 }
 
-fn release_ticket_with_budget(
+fn release_ticket_with_budget_inner(
     conn: &mut Connection,
     seq: i64,
     max_retries: u32,
     max_total_wait: Duration,
+    clear_teardown_fence_for_pid: Option<i64>,
 ) -> Result<()> {
     let deadline = Instant::now() + max_total_wait;
     crate::db::retry_sqlite_busy_bounded_with_sleep(
@@ -2810,13 +2882,36 @@ fn release_ticket_with_budget(
         || {
             let remaining = deadline.saturating_duration_since(Instant::now());
             let mut guard = crate::db::BusyTimeoutGuard::clamp(conn, remaining);
-            release_ticket_once(guard.conn(), seq)
+            release_ticket_once_inner(guard.conn(), seq, clear_teardown_fence_for_pid)
         },
     )
 }
 
+fn release_ticket_with_budget(
+    conn: &mut Connection,
+    seq: i64,
+    max_retries: u32,
+    max_total_wait: Duration,
+) -> Result<()> {
+    release_ticket_with_budget_inner(conn, seq, max_retries, max_total_wait, None)
+}
+
 pub fn release_ticket(conn: &mut Connection, seq: i64) -> Result<()> {
     release_ticket_with_budget(conn, seq, RELEASE_BUSY_MAX_RETRIES, RELEASE_BUSY_MAX_WAIT)
+}
+
+fn release_ticket_after_confirmed_teardown(
+    conn: &mut Connection,
+    seq: i64,
+    expected_pid: i64,
+) -> Result<()> {
+    release_ticket_with_budget_inner(
+        conn,
+        seq,
+        RELEASE_BUSY_MAX_RETRIES,
+        RELEASE_BUSY_MAX_WAIT,
+        Some(expected_pid),
+    )
 }
 
 /// Unfence and release a coordinator ticket inside an active SQLite write transaction.
@@ -2854,24 +2949,61 @@ pub fn unfence_and_release_ticket_raw(conn: &Connection, seq: i64, job_id: i64) 
     Ok(())
 }
 
-fn clear_ticket_release_by(conn: &mut Connection, seq: i64) {
-    let deadline = Instant::now() + TIMEOUT_CLEANUP_MAX_WAIT;
-    let _ = crate::db::retry_sqlite_busy_bounded_with_sleep(
+/// Return `true` ONLY when ticket `seq` is still `state = 'held'` and owned by `expected_pid`.
+/// Used throughout teardown verification (entry, every polling iteration, and immediately before
+/// every `docker stop`) so a forcibly released ticket never touches the next owner's workload.
+pub(crate) fn ticket_still_held_by_pid(
+    conn: &Connection,
+    seq: i64,
+    expected_pid: i64,
+) -> Result<bool> {
+    crate::db::retry_sqlite_busy_bounded_with_sleep(
         TIMEOUT_CLEANUP_MAX_RETRIES,
         TIMEOUT_CLEANUP_MAX_WAIT,
         crate::db::SQLITE_BUSY_RETRY_BASE,
         crate::db::SQLITE_BUSY_RETRY_MAX,
         make_resource_retry_sleep(),
         || {
+            let row: Option<(String, Option<i64>)> = conn
+                .query_row(
+                    "SELECT state, pid FROM resource_tickets WHERE seq = ?1",
+                    params![seq],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?;
+            Ok(matches!(row, Some((state, Some(pid))) if state == "held" && pid == expected_pid))
+        },
+    )
+}
+
+/// Atomically clear `release_by_epoch` and record the provisional `'teardown in progress'` fence
+/// for a held ticket owned by `expected_pid`. Returns `Ok(true)` if the ticket is still held by
+/// `expected_pid`, or `Ok(false)` if it is no longer ours (e.g. forcibly released by an operator).
+fn mark_ticket_teardown_in_progress(
+    conn: &mut Connection,
+    seq: i64,
+    expected_pid: i64,
+) -> Result<bool> {
+    let deadline = Instant::now() + RELEASE_BUSY_MAX_WAIT;
+    crate::db::retry_sqlite_busy_bounded_with_sleep(
+        RELEASE_BUSY_MAX_RETRIES,
+        RELEASE_BUSY_MAX_WAIT,
+        crate::db::SQLITE_BUSY_RETRY_BASE,
+        crate::db::SQLITE_BUSY_RETRY_MAX,
+        make_resource_retry_sleep(),
+        || {
             let remaining = deadline.saturating_duration_since(Instant::now());
             let mut guard = crate::db::BusyTimeoutGuard::clamp(conn, remaining);
-            guard.conn().execute(
-                "UPDATE resource_tickets SET release_by_epoch = NULL WHERE seq = ?1 AND state = 'held' AND release_by_epoch IS NOT NULL",
-                params![seq],
+            let changed = guard.conn().execute(
+                "UPDATE resource_tickets
+                    SET release_by_epoch = NULL,
+                        fence_reason = COALESCE(fence_reason, ?1)
+                  WHERE seq = ?2 AND state = 'held' AND pid = ?3",
+                params![TEARDOWN_IN_PROGRESS_FENCE, seq, expected_pid],
             )?;
-            Ok(())
+            Ok(changed > 0)
         },
-    );
+    )
 }
 
 fn sanitize_fence_reason(raw: &str) -> String {
@@ -2932,13 +3064,14 @@ fn fence_ticket_after_unconfirmed_teardown(
     ws: &Workspace,
     conn: &mut Connection,
     seq: i64,
+    expected_pid: i64,
     resources: &[String],
     owner: &str,
     reason: &str,
 ) -> Result<()> {
     let clean_reason = sanitize_fence_reason(reason);
     let deadline = Instant::now() + RELEASE_BUSY_MAX_WAIT;
-    let outcome: Option<(bool, Option<i64>)> = crate::db::retry_sqlite_busy_bounded_with_sleep(
+    let outcome: Option<(bool, Option<i64>, String)> = crate::db::retry_sqlite_busy_bounded_with_sleep(
         RELEASE_BUSY_MAX_RETRIES,
         RELEASE_BUSY_MAX_WAIT,
         crate::db::SQLITE_BUSY_RETRY_BASE,
@@ -2950,38 +3083,45 @@ fn fence_ticket_after_unconfirmed_teardown(
             let tx = guard
                 .conn()
                 .transaction_with_behavior(TransactionBehavior::Immediate)?;
-            let row: Option<(String, Option<i64>, Option<i64>, Option<String>)> = tx
+            let row: Option<(String, Option<i64>, Option<i64>, Option<i64>, Option<String>)> = tx
                 .query_row(
-                    "SELECT state, job_id, fenced_job_id, fence_reason FROM resource_tickets WHERE seq = ?1",
+                    "SELECT state, pid, job_id, fenced_job_id, fence_reason FROM resource_tickets WHERE seq = ?1",
                     params![seq],
-                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
                 )
                 .optional()?;
-            let Some((state, job_id, existing_fenced_job_id, existing_fence_reason)) = row else {
+            let Some((state, pid, job_id, existing_fenced_job_id, existing_fence_reason)) = row else {
                 tx.commit()?;
                 return Ok(None);
             };
-            if state == "released" {
+            if state != "held" || pid != Some(expected_pid) {
                 tx.commit()?;
                 return Ok(None);
             }
-            let already_fenced =
-                is_ticket_fenced(existing_fenced_job_id, existing_fence_reason.as_deref());
+            let already_hard_fenced = existing_fenced_job_id.is_some()
+                || existing_fence_reason.as_deref().is_some_and(|r| {
+                    let t = r.trim();
+                    !t.is_empty() && t != TEARDOWN_IN_PROGRESS_FENCE
+                });
+            let next_fence_reason = match existing_fence_reason.as_deref().map(str::trim) {
+                None | Some("") | Some(TEARDOWN_IN_PROGRESS_FENCE) => clean_reason.clone(),
+                Some(existing) => existing.to_string(),
+            };
             let target_fenced_job_id = existing_fenced_job_id.or(job_id);
             tx.execute(
                 "UPDATE resource_tickets
                     SET fenced_job_id = COALESCE(fenced_job_id, ?1),
-                        fence_reason = COALESCE(fence_reason, ?2),
+                        fence_reason = ?2,
                         release_by_epoch = NULL
-                  WHERE seq = ?3 AND state = 'held'",
-                params![target_fenced_job_id, clean_reason, seq],
+                  WHERE seq = ?3 AND state = 'held' AND pid = ?4",
+                params![target_fenced_job_id, next_fence_reason, seq, expected_pid],
             )?;
-            if !already_fenced {
+            if !already_hard_fenced {
                 let job_label = target_fenced_job_id
                     .map(|jid| format!("Job #{jid}: "))
                     .unwrap_or_default();
                 let summary = format!(
-                    "{job_label}fenced ticket #{seq} ({}) after unconfirmed teardown: {clean_reason}",
+                    "{job_label}fenced ticket #{seq} ({}) after unconfirmed teardown: {next_fence_reason}",
                     resources.join(",")
                 );
                 log_event(
@@ -2994,16 +3134,16 @@ fn fence_ticket_after_unconfirmed_teardown(
                         "job_id": job_id,
                         "fenced_job_id": target_fenced_job_id,
                         "resources": resources,
-                        "reason": clean_reason,
+                        "reason": next_fence_reason,
                     })),
                 )?;
             }
             tx.commit()?;
-            Ok(Some((!already_fenced, target_fenced_job_id)))
+            Ok(Some((!already_hard_fenced, target_fenced_job_id, next_fence_reason)))
         },
     )?;
 
-    let Some((newly_fenced, job_id)) = outcome else {
+    let Some((newly_fenced, job_id, recorded_reason)) = outcome else {
         return Ok(());
     };
     let job_clause = job_id
@@ -3011,7 +3151,7 @@ fn fence_ticket_after_unconfirmed_teardown(
         .unwrap_or_default();
     let resources_csv = resources.join(", ");
     let body = format!(
-        "Hardware/resource ticket #{seq} ({resources_csv}) remains held and fenced{job_clause} because cleanup after --max-run/stop could not be confirmed: {clean_reason}. No automatic local-job fence reconciler will release this ticket. Before any release, an authorized operator must manually verify the job, process group, and any job-owned containers or GPU processes have ended on every host. Re-check that ticket #{seq} is still held and owned by this workload. Only after verification and explicit release authorization may the operator manually run:\n  peerswarm resource release {seq} --force"
+        "Hardware/resource ticket #{seq} ({resources_csv}) remains held and fenced{job_clause} because cleanup after --max-run/stop could not be confirmed: {recorded_reason}. No automatic local-job fence reconciler will release this ticket. Before any release, an authorized operator must manually verify the job, process group, and any job-owned containers or GPU processes have ended on every host. Re-check that ticket #{seq} is still held and owned by this workload. Only after verification and explicit release authorization may the operator manually run:\n  peerswarm resource release {seq} --force"
     );
     eprintln!("{body}");
     if !newly_fenced {
@@ -3069,6 +3209,7 @@ struct SuperviseOutcome {
 #[derive(Debug, Clone)]
 pub(crate) struct TeardownContext<'a> {
     pub ticket_seq: i64,
+    pub owner_pid: i64,
     pub resources: &'a [String],
     pub allocated_slots: &'a BTreeMap<String, Vec<i64>>,
     pub container: Option<&'a str>,
@@ -3076,6 +3217,65 @@ pub(crate) struct TeardownContext<'a> {
     pub overran: bool,
     pub signaled: bool,
     pub verify_deadline: Instant,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct TicketOwnership<'a> {
+    conn: &'a Connection,
+    seq: i64,
+    expected_pid: i64,
+}
+
+impl<'a> TicketOwnership<'a> {
+    fn is_still_held(&self) -> std::result::Result<bool, String> {
+        ticket_still_held_by_pid(self.conn, self.seq, self.expected_pid).map_err(|err| {
+            format!(
+                "failed verifying ownership of ticket #{} (pid {}): {err}",
+                self.seq, self.expected_pid
+            )
+        })
+    }
+}
+
+#[derive(Debug, Clone)]
+struct TeardownTools {
+    docker_bin: String,
+    nvidia_smi_bin: String,
+    ssh_bin: String,
+    proc_root: PathBuf,
+    path_override: Option<std::ffi::OsString>,
+    skip_host_probe_isolation_guard: bool,
+}
+
+impl TeardownTools {
+    fn system() -> Self {
+        Self {
+            docker_bin: "docker".to_string(),
+            nvidia_smi_bin: "nvidia-smi".to_string(),
+            ssh_bin: "ssh".to_string(),
+            proc_root: PathBuf::from("/proc"),
+            path_override: None,
+            skip_host_probe_isolation_guard: false,
+        }
+    }
+
+    #[cfg(test)]
+    fn with_mock_dir(bin_dir: &Path, proc_root: PathBuf) -> Self {
+        let base_path = std::env::var_os("PATH").unwrap_or_default();
+        let mut combined = std::ffi::OsString::from(bin_dir.as_os_str());
+        if !base_path.is_empty() {
+            combined.push(":");
+            combined.push(&base_path);
+        }
+        Self {
+            docker_bin: bin_dir.join("docker").to_string_lossy().into_owned(),
+            nvidia_smi_bin: bin_dir.join("nvidia-smi").to_string_lossy().into_owned(),
+            ssh_bin: "ssh".to_string(),
+            proc_root,
+            path_override: Some(combined),
+            skip_host_probe_isolation_guard: true,
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -3089,6 +3289,7 @@ fn run_teardown_cmd_bounded(
     program: &str,
     args: &[&str],
     clear_docker_env: bool,
+    path_override: Option<&std::ffi::OsStr>,
     deadline: Instant,
 ) -> std::result::Result<Output, BoundedCmdError> {
     if Instant::now() >= deadline {
@@ -3099,6 +3300,9 @@ fn run_teardown_cmd_bounded(
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    if let Some(path) = path_override {
+        cmd.env("PATH", path);
+    }
     if clear_docker_env {
         cmd.env_remove("DOCKER_CONTEXT")
             .env_remove("DOCKER_HOST")
@@ -3146,6 +3350,83 @@ fn run_teardown_cmd_bounded(
             "failed running '{program}': {err}"
         ))),
     }
+}
+
+fn bounded_docker_stop_grace_secs(deadline: Instant) -> u64 {
+    deadline
+        .saturating_duration_since(Instant::now())
+        .as_secs()
+        .saturating_sub(2)
+        .clamp(1, DOCKER_STOP_GRACE_MAX_SECS)
+}
+
+enum DockerStopOutcome {
+    OwnershipLost,
+    Attempted(std::result::Result<Output, BoundedCmdError>),
+}
+
+/// Issue a bounded `docker stop -t <grace> <target>` after re-verifying ticket ownership.
+fn run_bounded_docker_stop(
+    target: &str,
+    ssh_host: Option<&str>,
+    pin_local_socket: bool,
+    deadline: Instant,
+    ownership: Option<TicketOwnership<'_>>,
+    tools: &TeardownTools,
+) -> std::result::Result<DockerStopOutcome, String> {
+    if let Some(own) = ownership {
+        if !own.is_still_held()? {
+            return Ok(DockerStopOutcome::OwnershipLost);
+        }
+    }
+    let rem_str = bounded_docker_stop_grace_secs(deadline).to_string();
+    let res = if let Some(host) = ssh_host {
+        let remote_cmd = ["docker", "stop", "-t", &rem_str, target]
+            .into_iter()
+            .map(crate::tmux::shell_quote)
+            .collect::<Vec<_>>()
+            .join(" ");
+        run_teardown_cmd_bounded(
+            &tools.ssh_bin,
+            &[
+                "-n",
+                "-o",
+                "BatchMode=yes",
+                "-o",
+                "ConnectTimeout=5",
+                "--",
+                host,
+                &remote_cmd,
+            ],
+            false,
+            tools.path_override.as_deref(),
+            deadline,
+        )
+    } else if pin_local_socket {
+        run_teardown_cmd_bounded(
+            &tools.docker_bin,
+            &[
+                "--host",
+                "unix:///var/run/docker.sock",
+                "stop",
+                "-t",
+                &rem_str,
+                target,
+            ],
+            true,
+            tools.path_override.as_deref(),
+            deadline,
+        )
+    } else {
+        run_teardown_cmd_bounded(
+            &tools.docker_bin,
+            &["stop", "-t", &rem_str, target],
+            false,
+            tools.path_override.as_deref(),
+            deadline,
+        )
+    };
+    Ok(DockerStopOutcome::Attempted(res))
 }
 
 fn owned_local_gpu_indices(
@@ -3229,14 +3510,11 @@ fn parse_nvidia_smi_compute_apps(stdout: &str) -> std::result::Result<Vec<GpuCom
 /// exclusively-owned GPU may be stopped automatically on `--max-run` timeout.
 /// Refuses persistent WIP build-cache containers, auto-restarting containers, and any container
 /// whose `DeviceRequests` attach an unowned GPU (or `--gpus all` on a multi-GPU host).
-#[allow(clippy::too_many_arguments)]
 fn container_safe_to_stop_for_gpus(
     name: &str,
     restart_policy: &str,
     build_caches_label: &str,
     device_requests_json: &str,
-    owned_indices: &HashSet<u32>,
-    owned_uuids: &HashSet<String>,
     unowned_indices: &HashSet<u32>,
     unowned_uuids: &HashSet<String>,
 ) -> bool {
@@ -3251,7 +3529,6 @@ fn container_safe_to_stop_for_gpus(
     if clean_name.starts_with("cuteafd-coordinator-wip-") {
         return false;
     }
-    let _ = (owned_indices, owned_uuids);
     if unowned_uuids.is_empty() && unowned_indices.is_empty() {
         return true;
     }
@@ -3339,13 +3616,47 @@ fn resolve_ephemeral_job_identity(
     Some((job_id, unit, gen))
 }
 
+enum EphemeralListOutcome {
+    OwnershipLost,
+    SkippedDockerUnavailable,
+    Found(Vec<String>),
+}
+
+enum EphemeralInspectOutcome {
+    OwnershipLost,
+    SkippedDockerUnavailable,
+    AlreadyGone,
+    ForeignTicket,
+    Owned { running: bool },
+}
+
+fn requires_fail_closed_docker_teardown(ctx: &TeardownContext<'_>) -> bool {
+    if ctx.container.is_some() {
+        return true;
+    }
+    ctx.allocated_slots
+        .keys()
+        .chain(ctx.resources.iter())
+        .any(|r| {
+            matches!(r.as_str(), "sparks" | "export-mem") || r.starts_with("gpu")
+        })
+}
+
 fn stop_and_confirm_ephemeral_containers(
     ws_id: &str,
     job_identity: Option<&(i64, String, String)>,
     ticket_seq: i64,
     deadline: Instant,
-    fail_closed_if_no_docker: bool,
+    fail_closed_on_docker_err: bool,
+    ownership: TicketOwnership<'_>,
+    tools: &TeardownTools,
 ) -> std::result::Result<(), String> {
+    if !ownership.is_still_held()? {
+        return Ok(());
+    }
+
+    let ticket_seq_str = ticket_seq.to_string();
+    let ps_format = "{{.ID}}|{{.Label \"io.peerswarm.ticket_seq\"}}";
     let mut query_filters: Vec<Vec<String>> = Vec::new();
     if let Some((jid, unit, gen)) = job_identity {
         query_filters.push(vec![
@@ -3364,7 +3675,7 @@ fn stop_and_confirm_ephemeral_containers(
             "--filter".into(),
             format!("label=io.peerswarm.generation={gen}"),
             "--format".into(),
-            "{{.ID}}".into(),
+            ps_format.into(),
         ]);
     }
     if ticket_seq > 0 {
@@ -3380,34 +3691,70 @@ fn stop_and_confirm_ephemeral_containers(
             "--filter".into(),
             format!("label=io.peerswarm.ticket_seq={ticket_seq}"),
             "--format".into(),
-            "{{.ID}}".into(),
+            ps_format.into(),
         ]);
     }
     if query_filters.is_empty() {
         return Ok(());
     }
 
-    let list_matching = |dl: Instant| -> std::result::Result<Option<Vec<String>>, String> {
+    let handle_docker_unavailable = |msg: String| -> std::result::Result<(), String> {
+        if fail_closed_on_docker_err {
+            Err(msg)
+        } else {
+            eprintln!(
+                "peerswarm resource: warning: {msg} (not fencing CPU-only ticket #{ticket_seq})"
+            );
+            Ok(())
+        }
+    };
+
+    let list_matching = |dl: Instant| -> std::result::Result<EphemeralListOutcome, String> {
         let mut ids = Vec::new();
         for argv in &query_filters {
+            if !ownership.is_still_held()? {
+                return Ok(EphemeralListOutcome::OwnershipLost);
+            }
             let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
-            match run_teardown_cmd_bounded("docker", &refs, true, dl) {
+            match run_teardown_cmd_bounded(
+                &tools.docker_bin,
+                &refs,
+                true,
+                tools.path_override.as_deref(),
+                dl,
+            ) {
                 Ok(out) => {
                     if !out.status.success() {
                         let detail = String::from_utf8_lossy(&out.stderr);
-                        return Err(format!(
+                        let msg = format!(
                             "docker ephemeral inventory failed (exit {:?}): {}",
                             out.status.code(),
                             detail.trim()
-                        ));
+                        );
+                        handle_docker_unavailable(msg)?;
+                        return Ok(EphemeralListOutcome::SkippedDockerUnavailable);
                     }
                     for line in String::from_utf8_lossy(&out.stdout).lines() {
-                        let id = line.trim();
+                        let trimmed = line.trim();
+                        if trimmed.is_empty() {
+                            continue;
+                        }
+                        let (id_raw, label_ticket_raw) =
+                            trimmed.split_once('|').unwrap_or((trimmed, ""));
+                        let id = id_raw.trim();
+                        let label_ticket = label_ticket_raw.trim();
                         if id.is_empty() {
                             continue;
                         }
                         if !is_hex64(id) {
                             return Err(format!("non-full Docker container ID {id:?}"));
+                        }
+                        if ticket_seq > 0
+                            && !label_ticket.is_empty()
+                            && label_ticket != ticket_seq_str
+                        {
+                            // Explicitly labeled for a different ticket of the same job; skip it.
+                            continue;
                         }
                         if !ids.iter().any(|existing| existing == id) {
                             ids.push(id.to_string());
@@ -3415,34 +3762,34 @@ fn stop_and_confirm_ephemeral_containers(
                     }
                 }
                 Err(BoundedCmdError::NotFound) => {
-                    if fail_closed_if_no_docker {
-                        return Err(
-                            "docker CLI unavailable to confirm job-owned ephemeral container cleanup"
-                                .to_string(),
-                        );
-                    }
-                    return Ok(None);
+                    handle_docker_unavailable(
+                        "docker CLI unavailable to confirm job-owned ephemeral container cleanup"
+                            .to_string(),
+                    )?;
+                    return Ok(EphemeralListOutcome::SkippedDockerUnavailable);
                 }
                 Err(BoundedCmdError::TimedOut) => {
-                    return Err("timed out querying Docker for job-owned ephemeral containers".to_string());
+                    handle_docker_unavailable(
+                        "timed out querying Docker for job-owned ephemeral containers".to_string(),
+                    )?;
+                    return Ok(EphemeralListOutcome::SkippedDockerUnavailable);
                 }
-                Err(BoundedCmdError::Failed(msg)) => return Err(msg),
+                Err(BoundedCmdError::Failed(msg)) => {
+                    handle_docker_unavailable(msg)?;
+                    return Ok(EphemeralListOutcome::SkippedDockerUnavailable);
+                }
             }
         }
-        Ok(Some(ids))
+        Ok(EphemeralListOutcome::Found(ids))
     };
-
-    let Some(ids) = list_matching(deadline)? else {
-        return Ok(());
-    };
-    if ids.is_empty() {
-        return Ok(());
-    }
 
     let fmt = "{{.Id}}|{{index .Config.Labels \"io.peerswarm.managed\"}}|{{index .Config.Labels \"io.peerswarm.workspace\"}}|{{index .Config.Labels \"io.peerswarm.job_id\"}}|{{index .Config.Labels \"io.peerswarm.unit\"}}|{{index .Config.Labels \"io.peerswarm.generation\"}}|{{index .Config.Labels \"io.peerswarm.ticket_seq\"}}|{{.HostConfig.RestartPolicy.Name}}|{{.State.Running}}";
-    for id in &ids {
-        let out = run_teardown_cmd_bounded(
-            "docker",
+    let inspect_container = |id: &str, dl: Instant| -> std::result::Result<EphemeralInspectOutcome, String> {
+        if !ownership.is_still_held()? {
+            return Ok(EphemeralInspectOutcome::OwnershipLost);
+        }
+        let out = match run_teardown_cmd_bounded(
+            &tools.docker_bin,
             &[
                 "--host",
                 "unix:///var/run/docker.sock",
@@ -3454,12 +3801,20 @@ fn stop_and_confirm_ephemeral_containers(
                 id,
             ],
             true,
-            deadline,
-        )
-        .map_err(|e| format!("failed inspecting ephemeral container {id}: {e:?}"))?;
+            tools.path_override.as_deref(),
+            dl,
+        ) {
+            Ok(out) => out,
+            Err(err) => {
+                handle_docker_unavailable(format!(
+                    "failed inspecting ephemeral container {id}: {err:?}"
+                ))?;
+                return Ok(EphemeralInspectOutcome::SkippedDockerUnavailable);
+            }
+        };
         if !out.status.success() {
             // May have already been removed by --rm; final inventory check below will confirm.
-            continue;
+            return Ok(EphemeralInspectOutcome::AlreadyGone);
         }
         let inspected = String::from_utf8_lossy(&out.stdout);
         let line = inspected.trim();
@@ -3467,48 +3822,97 @@ fn stop_and_confirm_ephemeral_containers(
         if fields.len() != 9 || fields[0] != id || fields[1] != "ephemeral-job" || fields[2] != ws_id {
             return Err(format!("ephemeral container {id} failed identity verification"));
         }
+        let label_ticket = fields[6].trim();
+        if ticket_seq > 0 && !label_ticket.is_empty() && label_ticket != ticket_seq_str {
+            // Container explicitly belongs to another ticket of the same job — never stop or wait on it.
+            return Ok(EphemeralInspectOutcome::ForeignTicket);
+        }
+        let matches_job = job_identity.is_some_and(|(jid, unit, gen)| {
+            fields[3] == jid.to_string() && fields[4] == unit && fields[5] == gen
+        });
+        let matches_ticket = ticket_seq > 0 && label_ticket == ticket_seq_str;
+        if !matches_job && !matches_ticket {
+            return Err(format!("ephemeral container {id} label mismatch"));
+        }
         let restart = fields[7].trim().to_ascii_lowercase();
         if !restart.is_empty() && restart != "no" {
             return Err(format!(
                 "ephemeral container {id} has non-empty restart policy {restart:?}"
             ));
         }
-        let matches_job = job_identity.is_some_and(|(jid, unit, gen)| {
-            fields[3] == jid.to_string() && fields[4] == unit && fields[5] == gen
-        });
-        let matches_ticket = ticket_seq > 0 && fields[6] == ticket_seq.to_string();
-        if !matches_job && !matches_ticket {
-            return Err(format!("ephemeral container {id} label mismatch"));
+        Ok(EphemeralInspectOutcome::Owned {
+            running: fields[8] == "true",
+        })
+    };
+
+    let ids = match list_matching(deadline)? {
+        EphemeralListOutcome::OwnershipLost | EphemeralListOutcome::SkippedDockerUnavailable => {
+            return Ok(());
         }
-        if fields[8] != "true" {
-            continue;
+        EphemeralListOutcome::Found(ids) => ids,
+    };
+    if ids.is_empty() {
+        return Ok(());
+    }
+
+    let mut foreign_ticket_ids: HashSet<String> = HashSet::new();
+    let mut verified_owned_ids: HashSet<String> = HashSet::new();
+    for id in &ids {
+        match inspect_container(id, deadline)? {
+            EphemeralInspectOutcome::OwnershipLost
+            | EphemeralInspectOutcome::SkippedDockerUnavailable => return Ok(()),
+            EphemeralInspectOutcome::AlreadyGone => continue,
+            EphemeralInspectOutcome::ForeignTicket => {
+                foreign_ticket_ids.insert(id.clone());
+                continue;
+            }
+            EphemeralInspectOutcome::Owned { running: false } => {
+                verified_owned_ids.insert(id.clone());
+                continue;
+            }
+            EphemeralInspectOutcome::Owned { running: true } => {
+                verified_owned_ids.insert(id.clone());
+            }
         }
-        let rem_secs = deadline
-            .saturating_duration_since(Instant::now())
-            .as_secs()
-            .saturating_sub(2)
-            .clamp(1, DOCKER_STOP_GRACE_MAX_SECS);
-        let rem_str = rem_secs.to_string();
-        let _ = run_teardown_cmd_bounded(
-            "docker",
-            &[
-                "--host",
-                "unix:///var/run/docker.sock",
-                "stop",
-                "-t",
-                &rem_str,
-                id,
-            ],
-            true,
-            deadline,
-        );
+        if matches!(
+            run_bounded_docker_stop(id, None, true, deadline, Some(ownership), tools)?,
+            DockerStopOutcome::OwnershipLost
+        ) {
+            return Ok(());
+        }
     }
 
     loop {
-        let check_dl = deadline.max(Instant::now() + Duration::from_secs(2));
-        let Some(remaining) = list_matching(check_dl)? else {
+        if !ownership.is_still_held()? {
             return Ok(());
+        }
+        let check_dl = deadline.max(Instant::now() + Duration::from_secs(2));
+        let raw_remaining = match list_matching(check_dl)? {
+            EphemeralListOutcome::OwnershipLost
+            | EphemeralListOutcome::SkippedDockerUnavailable => return Ok(()),
+            EphemeralListOutcome::Found(list) => list,
         };
+        let mut remaining = Vec::new();
+        for id in raw_remaining {
+            if foreign_ticket_ids.contains(&id) {
+                continue;
+            }
+            if !verified_owned_ids.contains(&id) {
+                match inspect_container(&id, check_dl)? {
+                    EphemeralInspectOutcome::OwnershipLost
+                    | EphemeralInspectOutcome::SkippedDockerUnavailable => return Ok(()),
+                    EphemeralInspectOutcome::AlreadyGone => continue,
+                    EphemeralInspectOutcome::ForeignTicket => {
+                        foreign_ticket_ids.insert(id);
+                        continue;
+                    }
+                    EphemeralInspectOutcome::Owned { .. } => {
+                        verified_owned_ids.insert(id.clone());
+                    }
+                }
+            }
+            remaining.push(id);
+        }
         if remaining.is_empty() {
             return Ok(());
         }
@@ -3532,14 +3936,20 @@ fn stop_and_confirm_ephemeral_containers(
 fn stop_and_confirm_local_gpus_clear(
     owned_gpu_indices: &[u32],
     deadline: Instant,
+    ownership: TicketOwnership<'_>,
+    tools: &TeardownTools,
 ) -> std::result::Result<(), String> {
     if owned_gpu_indices.is_empty() {
         return Ok(());
     }
+    if !ownership.is_still_held()? {
+        return Ok(());
+    }
     let gpu_map_out = run_teardown_cmd_bounded(
-        "nvidia-smi",
+        &tools.nvidia_smi_bin,
         &["--query-gpu=index,uuid", "--format=csv,noheader"],
         false,
+        tools.path_override.as_deref(),
         deadline.min(Instant::now() + Duration::from_secs(5)),
     )
     .map_err(|err| format!("failed querying nvidia-smi GPU list for {owned_gpu_indices:?}: {err:?}"))?;
@@ -3572,16 +3982,20 @@ fn stop_and_confirm_local_gpus_clear(
 
     let mut stop_attempted: HashSet<String> = HashSet::new();
     loop {
+        if !ownership.is_still_held()? {
+            return Ok(());
+        }
         let query_dl = deadline
             .min(Instant::now() + Duration::from_secs(5))
             .max(Instant::now() + Duration::from_secs(2));
         let apps_out = run_teardown_cmd_bounded(
-            "nvidia-smi",
+            &tools.nvidia_smi_bin,
             &[
                 "--query-compute-apps=gpu_uuid,pid,used_gpu_memory",
                 "--format=csv,noheader,nounits",
             ],
             false,
+            tools.path_override.as_deref(),
             query_dl,
         )
         .map_err(|err| {
@@ -3608,12 +4022,18 @@ fn stop_and_confirm_local_gpus_clear(
         let unowned_cids: HashSet<String> = all_apps
             .iter()
             .filter(|a| !owned_uuids.contains(&a.gpu_uuid))
-            .filter_map(|a| std::fs::read_to_string(format!("/proc/{}/cgroup", a.pid)).ok())
+            .filter_map(|a| {
+                std::fs::read_to_string(tools.proc_root.join(format!("{}/cgroup", a.pid))).ok()
+            })
             .filter_map(|cg| extract_docker_container_id(&cg))
             .collect();
 
         for app in &owned_apps {
-            let Ok(cg) = std::fs::read_to_string(format!("/proc/{}/cgroup", app.pid)) else {
+            if !ownership.is_still_held()? {
+                return Ok(());
+            }
+            let Ok(cg) = std::fs::read_to_string(tools.proc_root.join(format!("{}/cgroup", app.pid)))
+            else {
                 continue;
             };
             let Some(cid) = extract_docker_container_id(&cg) else {
@@ -3624,7 +4044,7 @@ fn stop_and_confirm_local_gpus_clear(
             }
             let inspect_fmt = "{{.Name}}|{{.HostConfig.RestartPolicy.Name}}|{{index .Config.Labels \"io.cuteafd.build-caches\"}}|{{json .HostConfig.DeviceRequests}}";
             let Ok(insp) = run_teardown_cmd_bounded(
-                "docker",
+                &tools.docker_bin,
                 &[
                     "--host",
                     "unix:///var/run/docker.sock",
@@ -3636,6 +4056,7 @@ fn stop_and_confirm_local_gpus_clear(
                     &cid,
                 ],
                 true,
+                tools.path_override.as_deref(),
                 deadline.min(Instant::now() + Duration::from_secs(4)),
             ) else {
                 continue;
@@ -3653,36 +4074,24 @@ fn stop_and_confirm_local_gpus_clear(
                 parts[1],
                 parts[2],
                 parts[3],
-                &owned_indices_set,
-                &owned_uuids,
                 &unowned_indices,
                 &unowned_uuids,
             ) {
-                let rem_secs = deadline
-                    .saturating_duration_since(Instant::now())
-                    .as_secs()
-                    .saturating_sub(2)
-                    .clamp(1, DOCKER_STOP_GRACE_MAX_SECS);
-                let rem_str = rem_secs.to_string();
+                if !ownership.is_still_held()? {
+                    return Ok(());
+                }
                 eprintln!(
                     "peerswarm resource: stopping container {} ({}) still occupying locked GPU(s) {:?}",
                     parts[0].trim_start_matches('/'),
                     &cid[..12.min(cid.len())],
                     owned_gpu_indices
                 );
-                let _ = run_teardown_cmd_bounded(
-                    "docker",
-                    &[
-                        "--host",
-                        "unix:///var/run/docker.sock",
-                        "stop",
-                        "-t",
-                        &rem_str,
-                        &cid,
-                    ],
-                    true,
-                    deadline,
-                );
+                if matches!(
+                    run_bounded_docker_stop(&cid, None, true, deadline, Some(ownership), tools)?,
+                    DockerStopOutcome::OwnershipLost
+                ) {
+                    return Ok(());
+                }
             }
         }
 
@@ -3713,6 +4122,24 @@ fn verify_and_stop_workload_teardown(
     conn: &Connection,
     ctx: &TeardownContext<'_>,
 ) -> std::result::Result<(), String> {
+    verify_and_stop_workload_teardown_with_tools(ws, conn, ctx, &TeardownTools::system())
+}
+
+fn verify_and_stop_workload_teardown_with_tools(
+    ws: &Workspace,
+    conn: &Connection,
+    ctx: &TeardownContext<'_>,
+    tools: &TeardownTools,
+) -> std::result::Result<(), String> {
+    let ownership = TicketOwnership {
+        conn,
+        seq: ctx.ticket_seq,
+        expected_pid: ctx.owner_pid,
+    };
+    if !ownership.is_still_held()? {
+        return Ok(());
+    }
+
     let mut errors: Vec<String> = Vec::new();
 
     if let Some(container) = ctx.container {
@@ -3721,8 +4148,17 @@ fn verify_and_stop_workload_teardown(
             .first()
             .and_then(|r| ws.config.resources.definitions.get(r))
             .and_then(|d| d.ssh_host.as_deref());
-        if let Err(err) = stop_and_confirm_container(container, ssh_host, ctx.verify_deadline) {
+        if let Err(err) = stop_and_confirm_container(
+            container,
+            ssh_host,
+            ctx.verify_deadline,
+            Some(ownership),
+            tools,
+        ) {
             errors.push(err);
+        }
+        if !ownership.is_still_held()? {
+            return Ok(());
         }
     }
 
@@ -3736,9 +4172,10 @@ fn verify_and_stop_workload_teardown(
     }
 
     // Never probe the host's live Docker socket or live GPUs during isolated unit/integration tests
-    // (real production jobs may be occupying GPUs on this host concurrently!).
-    if crate::config::is_test_env_isolation_active()
-        || crate::tmux::is_test_tmux_isolation_active()
+    // unless explicitly wired to mock tools (real production jobs may be occupying GPUs on this host!).
+    if !tools.skip_host_probe_isolation_guard
+        && (crate::config::is_test_env_isolation_active()
+            || crate::tmux::is_test_tmux_isolation_active())
     {
         return if errors.is_empty() {
             Ok(())
@@ -3747,10 +4184,7 @@ fn verify_and_stop_workload_teardown(
         };
     }
 
-    let holds_local_hw = ctx
-        .allocated_slots
-        .keys()
-        .any(|r| matches!(r.as_str(), "gpu0" | "gpu1" | "sparks") || r.starts_with("gpu"));
+    let fail_closed_docker = requires_fail_closed_docker_teardown(ctx);
     let ws_id = crate::ephemeral::workspace_id(ws);
     let job_identity = resolve_ephemeral_job_identity(conn, ctx.ticket_seq);
     if let Err(err) = stop_and_confirm_ephemeral_containers(
@@ -3758,15 +4192,25 @@ fn verify_and_stop_workload_teardown(
         job_identity.as_ref(),
         ctx.ticket_seq,
         ctx.verify_deadline,
-        holds_local_hw,
+        fail_closed_docker,
+        ownership,
+        tools,
     ) {
         errors.push(err);
+    }
+    if !ownership.is_still_held()? {
+        return Ok(());
     }
 
     let owned_gpus = owned_local_gpu_indices(ws, ctx.allocated_slots);
     if !owned_gpus.is_empty() {
-        if let Err(err) = stop_and_confirm_local_gpus_clear(&owned_gpus, ctx.verify_deadline) {
+        if let Err(err) =
+            stop_and_confirm_local_gpus_clear(&owned_gpus, ctx.verify_deadline, ownership, tools)
+        {
             errors.push(err);
+        }
+        if !ownership.is_still_held()? {
+            return Ok(());
         }
     }
 
@@ -3812,7 +4256,7 @@ fn exec_with_locks_with_teardown<F>(
     signal_flag: &AtomicI32,
     sigkill_confirm_timeout: Duration,
     post_stop_verify_budget: Duration,
-    mut verify_teardown: F,
+    verify_teardown: F,
 ) -> Result<i32>
 where
     F: FnMut(&Workspace, &Connection, &TeardownContext<'_>) -> std::result::Result<(), String>,
@@ -3930,12 +4374,19 @@ where
         sigkill_confirm_timeout,
         signal_flag,
         None,
+        || {
+            if let Err(err) = mark_ticket_teardown_in_progress(conn, seq, grant.pid) {
+                eprintln!(
+                    "peerswarm resource: warning: failed marking ticket #{seq} teardown in progress: {err:#}"
+                );
+            }
+        },
     )?;
 
     if outcome.overran || outcome.signaled {
-        clear_ticket_release_by(conn, seq);
         let ctx = TeardownContext {
             ticket_seq: seq,
+            owner_pid: grant.pid,
             resources: &grant.resources,
             allocated_slots: &grant.slots,
             container: None,
@@ -3944,40 +4395,123 @@ where
             signaled: outcome.signaled,
             verify_deadline: Instant::now() + post_stop_verify_budget,
         };
-        let verify_res = verify_teardown(ws, conn, &ctx);
-        let mut fence_reasons = Vec::new();
-        if !outcome.pgid_confirmed_gone {
-            fence_reasons.push(
+        let extra_fence_reason = if outcome.pgid_confirmed_gone {
+            None
+        } else {
+            Some(
                 outcome
                     .pgid_unconfirmed_reason
                     .unwrap_or_else(|| "child process group could not be confirmed exited".to_string()),
-            );
-        }
-        if let Err(err) = verify_res {
-            fence_reasons.push(err);
-        }
-        if !fence_reasons.is_empty() {
-            let combined = fence_reasons.join("; ");
-            if let Err(err) = fence_ticket_after_unconfirmed_teardown(
-                ws,
-                conn,
-                seq,
-                &grant.resources,
-                opts.owner,
-                &combined,
-            ) {
-                eprintln!(
-                    "peerswarm resource: ERROR: failed fencing ticket #{seq} after unconfirmed teardown ({combined}): {err:#}"
-                );
-            }
-            return Ok(outcome.exit_code);
-        }
+            )
+        };
+        finalize_teardown_or_fence(
+            ws,
+            conn,
+            seq,
+            grant.pid,
+            &grant.resources,
+            opts.owner,
+            &ctx,
+            extra_fence_reason,
+            verify_teardown,
+        );
+        return Ok(outcome.exit_code);
     }
 
     if let Err(err) = release_ticket(conn, seq) {
         eprintln!("peerswarm resource: warning: failed releasing ticket #{seq}: {err:#}");
     }
     Ok(outcome.exit_code)
+}
+
+/// Shared overrun/stop teardown finalizer for both `resource exec` and `resource hold`:
+/// 1. Atomically clears `release_by_epoch` and writes `'teardown in progress'` fence (exiting
+///    immediately if ownership was already lost via `release --force`).
+/// 2. Runs teardown verification (re-checking ownership throughout).
+/// 3. Re-checks ownership; if lost during verification, exits without fencing or releasing.
+/// 4. If teardown failed, upgrades `fence_reason` to the concrete reason and emits a single
+///    high-priority alert; if confirmed clean, clears the provisional fence and releases.
+#[allow(clippy::too_many_arguments)]
+fn finalize_teardown_or_fence<F>(
+    ws: &Workspace,
+    conn: &mut Connection,
+    seq: i64,
+    owner_pid: i64,
+    resources: &[String],
+    owner: &str,
+    ctx: &TeardownContext<'_>,
+    extra_fence_reason: Option<String>,
+    mut verify_teardown: F,
+) where
+    F: FnMut(&Workspace, &Connection, &TeardownContext<'_>) -> std::result::Result<(), String>,
+{
+    match mark_ticket_teardown_in_progress(conn, seq, owner_pid) {
+        Ok(false) => {
+            // Ticket is no longer held by this supervisor (e.g. operator ran `release --force`).
+            return;
+        }
+        Ok(true) => {}
+        Err(err) => {
+            eprintln!(
+                "peerswarm resource: warning: failed marking ticket #{seq} teardown in progress: {err:#}"
+            );
+            match ticket_still_held_by_pid(conn, seq, owner_pid) {
+                Ok(false) => return,
+                Err(check_err) => {
+                    eprintln!(
+                        "peerswarm resource: ERROR: cannot confirm ownership of ticket #{seq}; refusing to stop containers or release: {check_err:#}"
+                    );
+                    return;
+                }
+                Ok(true) => {}
+            }
+        }
+    }
+
+    let verify_res = verify_teardown(ws, conn, ctx);
+
+    match ticket_still_held_by_pid(conn, seq, owner_pid) {
+        Ok(false) => {
+            // Ticket was released/reassigned while verification was running; do not fence or release.
+            return;
+        }
+        Ok(true) => {}
+        Err(err) => {
+            eprintln!(
+                "peerswarm resource: ERROR: failed re-checking ownership of ticket #{seq} after teardown verification: {err:#}"
+            );
+            return;
+        }
+    }
+
+    let mut fence_reasons = Vec::new();
+    if let Some(reason) = extra_fence_reason {
+        fence_reasons.push(reason);
+    }
+    if let Err(err) = verify_res {
+        fence_reasons.push(err);
+    }
+    if !fence_reasons.is_empty() {
+        let combined = fence_reasons.join("; ");
+        if let Err(err) = fence_ticket_after_unconfirmed_teardown(
+            ws,
+            conn,
+            seq,
+            owner_pid,
+            resources,
+            owner,
+            &combined,
+        ) {
+            eprintln!(
+                "peerswarm resource: ERROR: failed fencing ticket #{seq} after unconfirmed teardown ({combined}): {err:#}"
+            );
+        }
+        return;
+    }
+
+    if let Err(err) = release_ticket_after_confirmed_teardown(conn, seq, owner_pid) {
+        eprintln!("peerswarm resource: warning: failed releasing ticket #{seq}: {err:#}");
+    }
 }
 
 fn supervise_child(
@@ -3995,10 +4529,12 @@ fn supervise_child(
         SIGKILL_CONFIRM_TIMEOUT,
         &RECEIVED_SIGNAL,
         parent_claim,
+        || {},
     )
 }
 
-fn supervise_child_with_timeouts(
+#[allow(clippy::too_many_arguments)]
+fn supervise_child_with_timeouts<F>(
     child: &mut Child,
     max_run_secs: Option<u64>,
     grant_instant: Instant,
@@ -4006,7 +4542,11 @@ fn supervise_child_with_timeouts(
     sigkill_confirm_timeout: Duration,
     signal_flag: &AtomicI32,
     parent_claim: Option<(&Path, &str)>,
-) -> Result<SuperviseOutcome> {
+    mut on_enter_teardown: F,
+) -> Result<SuperviseOutcome>
+where
+    F: FnMut(),
+{
     let pgid = child.id() as i32;
     let mut stopping_since: Option<Instant> = None;
     let mut stop_reason_sig: Option<i32> = None;
@@ -4065,11 +4605,13 @@ fn supervise_child_with_timeouts(
             if sig != 0 {
                 stop_reason_sig = Some(sig);
                 stopping_since = Some(Instant::now());
+                on_enter_teardown();
                 signal_process_group(pgid, sig);
             } else if let Some(max_s) = max_run_secs {
                 if grant_instant.elapsed() >= Duration::from_secs(max_s) {
                     overran = true;
                     stopping_since = Some(Instant::now());
+                    on_enter_teardown();
                     eprintln!(
                         "peerswarm resource: --max-run {}s exceeded; sending SIGTERM to process group {} (stop grace {}s)",
                         max_s, pgid, stop_grace_secs
@@ -4209,7 +4751,7 @@ fn hold_locks_with_teardown<F>(
     signal_flag: &AtomicI32,
     caller_signal_verify_budget: Duration,
     overrun_verify_budget: Duration,
-    mut verify_teardown: F,
+    verify_teardown: F,
 ) -> Result<i32>
 where
     F: FnMut(&Workspace, &Connection, &TeardownContext<'_>) -> std::result::Result<(), String>,
@@ -4291,6 +4833,19 @@ where
                 overran = true;
                 exit_code = EXIT_MAX_RUN_OVERRAN;
                 grace_started = Some(Instant::now());
+                match mark_ticket_teardown_in_progress(conn, grant.ticket_seq, grant.pid) {
+                    Ok(false) => {
+                        // Ticket was already released/reassigned before overrun grace began.
+                        break;
+                    }
+                    Ok(true) => {}
+                    Err(err) => {
+                        eprintln!(
+                            "peerswarm resource: warning: failed marking ticket #{} teardown in progress: {err:#}",
+                            grant.ticket_seq
+                        );
+                    }
+                }
                 eprintln!(
                     "peerswarm resource: --max-run {}s exceeded for ticket #{}; holding lease up to {}s stop grace while caller tears down",
                     max_s, grant.ticket_seq, opts.stop_grace_secs
@@ -4309,9 +4864,6 @@ where
     }
 
     if overran || opts.container.is_some() {
-        if overran {
-            clear_ticket_release_by(conn, grant.ticket_seq);
-        }
         let budget = if caller_released {
             caller_signal_verify_budget
         } else {
@@ -4319,6 +4871,7 @@ where
         };
         let ctx = TeardownContext {
             ticket_seq: grant.ticket_seq,
+            owner_pid: grant.pid,
             resources: &grant.resources,
             allocated_slots: &grant.slots,
             container: opts.container,
@@ -4327,35 +4880,27 @@ where
             signaled: false,
             verify_deadline: Instant::now() + budget,
         };
-        let verify_res = verify_teardown(ws, conn, &ctx);
-        let mut fence_reasons = Vec::new();
-        if overran && !caller_released {
-            fence_reasons.push(format!(
+        let extra_fence_reason = if overran && !caller_released {
+            Some(format!(
                 "hold caller PID {initial_ppid} remained alive after --max-run {}s + --stop-grace {}s without releasing",
                 opts.max_run_secs.unwrap_or(0),
                 opts.stop_grace_secs
-            ));
-        }
-        if let Err(err) = verify_res {
-            fence_reasons.push(err);
-        }
-        if !fence_reasons.is_empty() {
-            let combined = fence_reasons.join("; ");
-            if let Err(err) = fence_ticket_after_unconfirmed_teardown(
-                ws,
-                conn,
-                grant.ticket_seq,
-                &grant.resources,
-                opts.owner,
-                &combined,
-            ) {
-                eprintln!(
-                    "peerswarm resource: ERROR: failed fencing ticket #{} after unconfirmed teardown ({combined}): {err:#}",
-                    grant.ticket_seq
-                );
-            }
-            return Ok(exit_code);
-        }
+            ))
+        } else {
+            None
+        };
+        finalize_teardown_or_fence(
+            ws,
+            conn,
+            grant.ticket_seq,
+            grant.pid,
+            &grant.resources,
+            opts.owner,
+            &ctx,
+            extra_fence_reason,
+            verify_teardown,
+        );
+        return Ok(exit_code);
     }
 
     if let Err(err) = release_ticket(conn, grant.ticket_seq) {
@@ -4888,7 +5433,9 @@ pub fn hold_locks_worker(ws: &Workspace, opts: HoldOptions<'_>) -> Result<i32> {
 
     if let Some(container) = opts.container {
         let dl = Instant::now() + HOLD_SIGNAL_VERIFY_MAX_WAIT;
-        if let Err(err) = stop_and_confirm_container(container, None, dl) {
+        if let Err(err) =
+            stop_and_confirm_container(container, None, dl, None, &TeardownTools::system())
+        {
             eprintln!("peerswarm resource: warning: failed confirming worker container '{container}' stopped: {err}");
         }
     }
@@ -4900,17 +5447,13 @@ fn stop_and_confirm_container(
     container: &str,
     ssh_host: Option<&str>,
     deadline: Instant,
+    ownership: Option<TicketOwnership<'_>>,
+    tools: &TeardownTools,
 ) -> std::result::Result<(), String> {
     let trimmed = container.trim();
     if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
         return Err(format!("invalid container identifier {container:?}"));
     }
-    let stop_secs = deadline
-        .saturating_duration_since(Instant::now())
-        .as_secs()
-        .saturating_sub(2)
-        .clamp(1, DOCKER_STOP_GRACE_MAX_SECS);
-    let stop_secs_str = stop_secs.to_string();
 
     let run_docker = |docker_args: &[&str], dl: Instant| -> std::result::Result<Output, BoundedCmdError> {
         if let Some(host) = ssh_host {
@@ -4920,7 +5463,7 @@ fn stop_and_confirm_container(
                 .collect::<Vec<_>>()
                 .join(" ");
             run_teardown_cmd_bounded(
-                "ssh",
+                &tools.ssh_bin,
                 &[
                     "-n",
                     "-o",
@@ -4932,34 +5475,48 @@ fn stop_and_confirm_container(
                     &remote_cmd,
                 ],
                 false,
+                tools.path_override.as_deref(),
                 dl,
             )
         } else {
-            run_teardown_cmd_bounded("docker", docker_args, false, dl)
+            run_teardown_cmd_bounded(
+                &tools.docker_bin,
+                docker_args,
+                false,
+                tools.path_override.as_deref(),
+                dl,
+            )
         }
     };
 
-    // Issue bounded graceful stop first (ignore non-zero here because container may already be gone;
-    // authoritative confirmation happens in the inspect/ps loop below).
-    match run_docker(&["stop", "-t", &stop_secs_str, trimmed], deadline) {
-        Ok(_) => {}
-        Err(BoundedCmdError::NotFound) => {
+    // Issue bounded graceful stop first (re-checking ticket ownership immediately beforehand;
+    // ignore non-zero here because container may already be gone — authoritative confirmation
+    // happens in the inspect/ps loop below).
+    match run_bounded_docker_stop(trimmed, ssh_host, false, deadline, ownership, tools)? {
+        DockerStopOutcome::OwnershipLost => return Ok(()),
+        DockerStopOutcome::Attempted(Ok(_)) => {}
+        DockerStopOutcome::Attempted(Err(BoundedCmdError::NotFound)) => {
             return Err(format!(
                 "failed stopping container '{trimmed}': docker/ssh CLI not found"
             ));
         }
-        Err(BoundedCmdError::TimedOut) => {
+        DockerStopOutcome::Attempted(Err(BoundedCmdError::TimedOut)) => {
             return Err(format!(
                 "timed out stopping container '{trimmed}' before teardown deadline"
             ));
         }
-        Err(BoundedCmdError::Failed(msg)) => {
+        DockerStopOutcome::Attempted(Err(BoundedCmdError::Failed(msg))) => {
             return Err(format!("failed stopping container '{trimmed}': {msg}"));
         }
     }
 
     let target_name = trimmed.trim_start_matches('/');
     loop {
+        if let Some(own) = ownership {
+            if !own.is_still_held()? {
+                return Ok(());
+            }
+        }
         let check_dl = deadline
             .min(Instant::now() + Duration::from_secs(5))
             .max(Instant::now() + Duration::from_secs(2));
@@ -7725,10 +8282,6 @@ sleep 60
 
         // Container safety guard: gpu1-only lease MUST protect gpu0 containers, WIP build-caches,
         // auto-restarting containers, and --gpus all containers, while allowing gpu1-only serving containers.
-        let owned_idx: HashSet<u32> = [1].into_iter().collect();
-        let owned_uuid: HashSet<String> = ["GPU-95f8f212-9131-df99-fd53-7535965197d7".into()]
-            .into_iter()
-            .collect();
         let unowned_idx: HashSet<u32> = [0].into_iter().collect();
         let unowned_uuid: HashSet<String> = ["GPU-fe5b6dd0-a77c-c8fb-6360-e1b9d9918ac0".into()]
             .into_iter()
@@ -7740,8 +8293,6 @@ sleep 60
             "no",
             "",
             r#"[{"Driver":"cdi","Count":0,"DeviceIDs":["nvidia.com/gpu=GPU-95f8f212-9131-df99-fd53-7535965197d7"]}]"#,
-            &owned_idx,
-            &owned_uuid,
             &unowned_idx,
             &unowned_uuid,
         ));
@@ -7751,8 +8302,6 @@ sleep 60
             "no",
             "",
             r#"[{"Driver":"cdi","Count":0,"DeviceIDs":["nvidia.com/gpu=GPU-95f8f212-9131-df99-fd53-7535965197d7"]}]"#,
-            &owned_idx,
-            &owned_uuid,
             &unowned_idx,
             &unowned_uuid,
         ));
@@ -7761,8 +8310,6 @@ sleep 60
             "no",
             "on:a12f7fb43b0c6859",
             r#"[{"Driver":"cdi","Count":0,"DeviceIDs":["nvidia.com/gpu=GPU-95f8f212-9131-df99-fd53-7535965197d7"]}]"#,
-            &owned_idx,
-            &owned_uuid,
             &unowned_idx,
             &unowned_uuid,
         ));
@@ -7772,8 +8319,6 @@ sleep 60
             "no",
             "",
             r#"[{"Driver":"cdi","Count":0,"DeviceIDs":["nvidia.com/gpu=GPU-fe5b6dd0-a77c-c8fb-6360-e1b9d9918ac0"]}]"#,
-            &owned_idx,
-            &owned_uuid,
             &unowned_idx,
             &unowned_uuid,
         ));
@@ -7782,8 +8327,6 @@ sleep 60
             "no",
             "",
             r#"[{"Driver":"cdi","Count":0,"DeviceIDs":["nvidia.com/gpu=GPU-95f8f212-9131-df99-fd53-7535965197d7","nvidia.com/gpu=0"]}]"#,
-            &owned_idx,
-            &owned_uuid,
             &unowned_idx,
             &unowned_uuid,
         ));
@@ -7792,8 +8335,6 @@ sleep 60
             "no",
             "",
             r#"[{"Driver":"nvidia","Count":-1,"DeviceIDs":null}]"#,
-            &owned_idx,
-            &owned_uuid,
             &unowned_idx,
             &unowned_uuid,
         ));
@@ -7803,10 +8344,893 @@ sleep 60
             "always",
             "",
             r#"[{"Driver":"cdi","Count":0,"DeviceIDs":["nvidia.com/gpu=GPU-95f8f212-9131-df99-fd53-7535965197d7"]}]"#,
-            &owned_idx,
-            &owned_uuid,
             &unowned_idx,
             &unowned_uuid,
         ));
+    }
+
+    fn write_mock_script(path: &Path, content: &str) {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::write(path, content).unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    fn insert_held_ticket_for_test(
+        conn: &Connection,
+        lock: &str,
+        pid: i64,
+        ticks: i64,
+        max_run_secs: Option<u64>,
+        job_id: Option<i64>,
+    ) -> i64 {
+        let release_by = max_run_secs.map(|s| 1_900_000_000.0 + s as f64);
+        conn.execute(
+            "INSERT INTO resource_tickets (
+                resources_json, exclusive, is_gate, state, pid, pid_start_ticks,
+                owner, command, max_run_secs, release_by_epoch, job_id, created_at, granted_at
+             ) VALUES (?1, 0, 0, 'held', ?2, ?3, 'agy', 'test-cmd', ?4, ?5, ?6, ?7, ?7)",
+            params![
+                serde_json::to_string(&[lock]).unwrap(),
+                pid,
+                ticks,
+                max_run_secs.map(|s| s as i64),
+                release_by,
+                job_id,
+                now_iso()
+            ],
+        )
+        .unwrap();
+        let seq = conn.last_insert_rowid();
+        conn.execute(
+            "INSERT INTO resource_allocations (ticket_seq, resource, slot_index) VALUES (?1, ?2, 0)",
+            params![seq, lock],
+        )
+        .unwrap();
+        seq
+    }
+
+    #[test]
+    fn test_r2_i1_teardown_rechecks_ownership_and_never_stops_next_owner_container() {
+        let (_tmp, ws) = make_swarm626_workspace();
+        let mut conn = crate::db::open_workspace_db(&ws).unwrap();
+        let ws_id = crate::ephemeral::workspace_id(&ws);
+        let gen = "0123456789abcdef0123456789abcdef";
+        let unit = format!("job88-r1-{gen}.service");
+        let job_ident = (88i64, unit.clone(), gen.to_string());
+
+        let mock_dir = _tmp.path().join("mock-bin-i1");
+        let state_dir = _tmp.path().join("mock-state-i1");
+        let proc_root = _tmp.path().join("mock-proc-i1");
+        std::fs::create_dir_all(&mock_dir).unwrap();
+        std::fs::create_dir_all(&state_dir).unwrap();
+        std::fs::create_dir_all(proc_root.join("55550")).unwrap();
+        std::fs::create_dir_all(proc_root.join("55551")).unwrap();
+
+        let cid_gpu0 = "0".repeat(64);
+        let cid_gpu1 = "1".repeat(64);
+        std::fs::write(
+            proc_root.join("55550/cgroup"),
+            format!("0::/system.slice/docker-{cid_gpu0}.scope\n"),
+        )
+        .unwrap();
+        std::fs::write(
+            proc_root.join("55551/cgroup"),
+            format!("0::/system.slice/docker-{cid_gpu1}.scope\n"),
+        )
+        .unwrap();
+
+        let stop_log = state_dir.join("docker_stop.log");
+        let nvsmi_log = state_dir.join("nvsmi.log");
+        let pause_gate = state_dir.join("pause_inspect");
+        let entered_marker = state_dir.join("inspect_entered");
+        let release_done = state_dir.join("release_done");
+
+        write_mock_script(
+            &mock_dir.join("nvidia-smi"),
+            &format!(
+                r#"#!/usr/bin/env bash
+set -eu
+echo "$*" >> {nvsmi_log}
+case "${{1:-}}" in
+  --query-gpu=*)
+    echo "0, GPU-00000000-0000-0000-0000-000000000000"
+    echo "1, GPU-11111111-1111-1111-1111-111111111111"
+    ;;
+  --query-compute-apps=*)
+    echo "GPU-00000000-0000-0000-0000-000000000000, 55550, 20000"
+    if [ ! -f {state_dir}/stopped_{cid_gpu1} ]; then
+      echo "GPU-11111111-1111-1111-1111-111111111111, 55551, 45000"
+    fi
+    ;;
+  *) exit 1 ;;
+esac
+"#,
+                nvsmi_log = crate::tmux::shell_quote(&nvsmi_log.display().to_string()),
+                state_dir = crate::tmux::shell_quote(&state_dir.display().to_string()),
+                cid_gpu1 = cid_gpu1,
+            ),
+        );
+
+        write_mock_script(
+            &mock_dir.join("docker"),
+            &format!(
+                r#"#!/usr/bin/env bash
+set -eu
+if [ "${{1:-}}" = "--host" ]; then
+  shift 2
+fi
+sub="${{1:-}}"
+shift || true
+case "$sub" in
+  ps)
+    if [ ! -f {state_dir}/stopped_{cid_gpu1} ]; then
+      echo "{cid_gpu1}|"
+    fi
+    ;;
+  inspect)
+    fmt=""
+    target=""
+    while [ $# -gt 0 ]; do
+      case "$1" in
+        --format) fmt="$2"; shift 2 ;;
+        --type) shift 2 ;;
+        *) target="$1"; shift ;;
+      esac
+    done
+    if [ -f {pause_gate} ]; then
+      touch {entered_marker}
+      for _ in $(seq 1 100); do
+        [ -f {release_done} ] && break
+        sleep 0.02
+      done
+    fi
+    case "$fmt" in
+      *io.peerswarm.managed*)
+        echo "{cid_gpu1}|ephemeral-job|{ws_id}|88|{unit}|{gen}||no|true"
+        ;;
+      *DeviceRequests*)
+        echo '/next-owner-serve|no||[{{"Driver":"cdi","Count":0,"DeviceIDs":["nvidia.com/gpu=GPU-11111111-1111-1111-1111-111111111111"]}}]'
+        ;;
+      *)
+        echo "true"
+        ;;
+    esac
+    ;;
+  stop)
+    target=""
+    for arg in "$@"; do
+      target="$arg"
+    done
+    echo "$target" >> {stop_log}
+    touch "{state_dir}/stopped_$target"
+    ;;
+  *) exit 0 ;;
+esac
+"#,
+                state_dir = crate::tmux::shell_quote(&state_dir.display().to_string()),
+                cid_gpu1 = cid_gpu1,
+                pause_gate = crate::tmux::shell_quote(&pause_gate.display().to_string()),
+                entered_marker = crate::tmux::shell_quote(&entered_marker.display().to_string()),
+                release_done = crate::tmux::shell_quote(&release_done.display().to_string()),
+                ws_id = ws_id,
+                unit = unit,
+                gen = gen,
+                stop_log = crate::tmux::shell_quote(&stop_log.display().to_string()),
+            ),
+        );
+
+        let tools = TeardownTools::with_mock_dir(&mock_dir, proc_root);
+        let my_pid = std::process::id() as i64;
+        let my_ticks = crate::proc_util::read_proc_stat(my_pid)
+            .map(|s| s.start_ticks)
+            .unwrap_or(1);
+
+        // Part 1 (N7): When we DO own gpu1, `stop_and_confirm_local_gpus_clear` stops our GPU1
+        // container, confirms GPU1 clears, and NEVER touches unowned GPU0's container!
+        let seq_happy = insert_held_ticket_for_test(&conn, "gpu1", my_pid, my_ticks, Some(60), None);
+        let own_happy = TicketOwnership {
+            conn: &conn,
+            seq: seq_happy,
+            expected_pid: my_pid,
+        };
+        stop_and_confirm_local_gpus_clear(
+            &[1],
+            Instant::now() + Duration::from_secs(5),
+            own_happy,
+            &tools,
+        )
+        .unwrap();
+        let stopped_happy = std::fs::read_to_string(&stop_log).unwrap();
+        assert_eq!(stopped_happy.trim(), cid_gpu1);
+        assert!(!stopped_happy.contains(&cid_gpu0));
+        manual_release(&mut conn, seq_happy, true).unwrap();
+
+        // Reset mock state logs.
+        let _ = std::fs::remove_file(&stop_log);
+        let _ = std::fs::remove_file(&nvsmi_log);
+        let _ = std::fs::remove_file(state_dir.join(format!("stopped_{cid_gpu1}")));
+
+        // Part 2 (I1): Operator runs `release <seq_old> --force` BEFORE verification; next owner
+        // acquires gpu1. Old supervisor MUST exit immediately without calling docker stop or nvidia-smi!
+        let seq_old = insert_held_ticket_for_test(&conn, "gpu1", my_pid, my_ticks, Some(60), None);
+        manual_release(&mut conn, seq_old, true).unwrap();
+        let next_owner = SleepChildGuard::spawn();
+        let seq_new = insert_held_ticket_for_test(
+            &conn,
+            "gpu1",
+            next_owner.pid,
+            next_owner.ticks,
+            Some(60),
+            None,
+        );
+        assert!(!ticket_still_held_by_pid(&conn, seq_old, my_pid).unwrap());
+        assert!(ticket_still_held_by_pid(&conn, seq_new, next_owner.pid).unwrap());
+
+        let own_old = TicketOwnership {
+            conn: &conn,
+            seq: seq_old,
+            expected_pid: my_pid,
+        };
+        let mut slots_g1 = BTreeMap::new();
+        slots_g1.insert("gpu1".to_string(), vec![0]);
+        let res_g1 = vec!["gpu1".to_string()];
+        let ctx_old = TeardownContext {
+            ticket_seq: seq_old,
+            owner_pid: my_pid,
+            resources: &res_g1,
+            allocated_slots: &slots_g1,
+            container: Some("next-owner-serve"),
+            escalated_sigkill: false,
+            overran: true,
+            signaled: false,
+            verify_deadline: Instant::now() + Duration::from_secs(5),
+        };
+        verify_and_stop_workload_teardown_with_tools(&ws, &conn, &ctx_old, &tools).unwrap();
+        stop_and_confirm_local_gpus_clear(
+            &[1],
+            Instant::now() + Duration::from_secs(5),
+            own_old,
+            &tools,
+        )
+        .unwrap();
+        stop_and_confirm_ephemeral_containers(
+            &ws_id,
+            Some(&job_ident),
+            seq_old,
+            Instant::now() + Duration::from_secs(5),
+            true,
+            own_old,
+            &tools,
+        )
+        .unwrap();
+        stop_and_confirm_container(
+            "next-owner-serve",
+            None,
+            Instant::now() + Duration::from_secs(5),
+            Some(own_old),
+            &tools,
+        )
+        .unwrap();
+        assert!(
+            !stop_log.exists(),
+            "old supervisor MUST NEVER invoke docker stop after release --force"
+        );
+        assert!(
+            !nvsmi_log.exists(),
+            "old supervisor MUST exit before polling nvidia-smi after release --force"
+        );
+        assert!(ticket_still_held_by_pid(&conn, seq_new, next_owner.pid).unwrap());
+        manual_release(&mut conn, seq_new, true).unwrap();
+
+        // Part 3 (I1 mid-loop race on GPU teardown): operator runs `release --force` in the exact
+        // window between `docker inspect` and `docker stop` inside `stop_and_confirm_local_gpus_clear`.
+        let seq_mid_gpu =
+            insert_held_ticket_for_test(&conn, "gpu1", my_pid, my_ticks, Some(60), None);
+        std::fs::write(&pause_gate, "1").unwrap();
+        let _ = std::fs::remove_file(&entered_marker);
+        let _ = std::fs::remove_file(&release_done);
+        let ws_w = ws.clone();
+        let entered_w = entered_marker.clone();
+        let release_done_w = release_done.clone();
+        let releaser_gpu = thread::spawn(move || {
+            let dl = Instant::now() + Duration::from_secs(5);
+            while !entered_w.exists() {
+                assert!(Instant::now() < dl, "timed out waiting for mock docker inspect");
+                thread::sleep(Duration::from_millis(10));
+            }
+            let mut wconn = crate::db::open_workspace_db(&ws_w).unwrap();
+            manual_release(&mut wconn, seq_mid_gpu, true).unwrap();
+            std::fs::write(&release_done_w, "1").unwrap();
+        });
+        let own_mid_gpu = TicketOwnership {
+            conn: &conn,
+            seq: seq_mid_gpu,
+            expected_pid: my_pid,
+        };
+        stop_and_confirm_local_gpus_clear(
+            &[1],
+            Instant::now() + Duration::from_secs(5),
+            own_mid_gpu,
+            &tools,
+        )
+        .unwrap();
+        releaser_gpu.join().unwrap();
+        assert!(
+            !stop_log.exists(),
+            "stop_and_confirm_local_gpus_clear MUST NOT call docker stop when release --force raced before stop"
+        );
+
+        // Part 4 (I1 mid-loop race on ephemeral container teardown): same race right before `docker stop`.
+        let seq_mid_eph =
+            insert_held_ticket_for_test(&conn, "gpu1", my_pid, my_ticks, Some(60), None);
+        let _ = std::fs::remove_file(&entered_marker);
+        let _ = std::fs::remove_file(&release_done);
+        let ws_w2 = ws.clone();
+        let entered_w2 = entered_marker.clone();
+        let release_done_w2 = release_done.clone();
+        let releaser_eph = thread::spawn(move || {
+            let dl = Instant::now() + Duration::from_secs(5);
+            while !entered_w2.exists() {
+                assert!(Instant::now() < dl, "timed out waiting for mock ephemeral inspect");
+                thread::sleep(Duration::from_millis(10));
+            }
+            let mut wconn = crate::db::open_workspace_db(&ws_w2).unwrap();
+            manual_release(&mut wconn, seq_mid_eph, true).unwrap();
+            std::fs::write(&release_done_w2, "1").unwrap();
+        });
+        let own_mid_eph = TicketOwnership {
+            conn: &conn,
+            seq: seq_mid_eph,
+            expected_pid: my_pid,
+        };
+        stop_and_confirm_ephemeral_containers(
+            &ws_id,
+            Some(&job_ident),
+            seq_mid_eph,
+            Instant::now() + Duration::from_secs(5),
+            true,
+            own_mid_eph,
+            &tools,
+        )
+        .unwrap();
+        releaser_eph.join().unwrap();
+        assert!(
+            !stop_log.exists(),
+            "stop_and_confirm_ephemeral_containers MUST NOT call docker stop when release --force raced before stop"
+        );
+    }
+
+    #[test]
+    fn test_r2_i2_ephemeral_container_teardown_respects_ticket_seq_label() {
+        let (_tmp, ws) = make_swarm626_workspace();
+        let mut conn = crate::db::open_workspace_db(&ws).unwrap();
+        let ws_id = crate::ephemeral::workspace_id(&ws);
+        let gen = "abcdef0123456789abcdef0123456789";
+        let unit = format!("job77-r1-{gen}.service");
+        let job_ident = (77i64, unit.clone(), gen.to_string());
+
+        let my_pid = std::process::id() as i64;
+        let my_ticks = crate::proc_util::read_proc_stat(my_pid)
+            .map(|s| s.start_ticks)
+            .unwrap_or(1);
+        let seq_a = insert_held_ticket_for_test(&conn, "build", my_pid, my_ticks, Some(60), None);
+        let seq_b = seq_a + 900;
+
+        let cid_a = "a".repeat(64);
+        let cid_b = "b".repeat(64);
+        let cid_untagged = "c".repeat(64);
+
+        let mock_dir = _tmp.path().join("mock-bin-i2");
+        let state_dir = _tmp.path().join("mock-state-i2");
+        std::fs::create_dir_all(&mock_dir).unwrap();
+        std::fs::create_dir_all(&state_dir).unwrap();
+        let stop_log = state_dir.join("stop.log");
+        let mode_file = state_dir.join("mode");
+
+        write_mock_script(
+            &mock_dir.join("docker"),
+            &format!(
+                r#"#!/usr/bin/env bash
+set -eu
+if [ "${{1:-}}" = "--host" ]; then
+  shift 2
+fi
+sub="${{1:-}}"
+shift || true
+mode=$(cat {mode_file})
+case "$sub" in
+  ps)
+    is_ticket_filter=0
+    for arg in "$@"; do
+      if [ "$arg" = "label=io.peerswarm.ticket_seq={seq_a}" ]; then
+        is_ticket_filter=1
+      fi
+    done
+    if [ "$is_ticket_filter" -eq 1 ]; then
+      if [ "$mode" != "only_b" ] && [ ! -f {state_dir}/stopped_{cid_a} ]; then
+        if [ "$mode" = "plain_ids" ]; then echo "{cid_a}"; else echo "{cid_a}|{seq_a}"; fi
+      fi
+    else
+      # Job-scoped ps returns ALL running job-77 containers (including ticket B's!).
+      if [ "$mode" = "plain_ids" ]; then
+        echo "{cid_b}"
+        [ ! -f {state_dir}/stopped_{cid_a} ] && echo "{cid_a}" || true
+      elif [ "$mode" = "only_b" ]; then
+        echo "{cid_b}|{seq_b}"
+      else
+        echo "{cid_b}|{seq_b}"
+        [ ! -f {state_dir}/stopped_{cid_a} ] && echo "{cid_a}|{seq_a}" || true
+        [ ! -f {state_dir}/stopped_{cid_untagged} ] && echo "{cid_untagged}|" || true
+      fi
+    fi
+    ;;
+  inspect)
+    target=""
+    for arg in "$@"; do
+      target="$arg"
+    done
+    case "$target" in
+      {cid_b})
+        echo "{cid_b}|ephemeral-job|{ws_id}|77|{unit}|{gen}|{seq_b}|no|true"
+        ;;
+      {cid_a})
+        echo "{cid_a}|ephemeral-job|{ws_id}|77|{unit}|{gen}|{seq_a}|no|true"
+        ;;
+      {cid_untagged})
+        echo "{cid_untagged}|ephemeral-job|{ws_id}|77|{unit}|{gen}||no|true"
+        ;;
+      *) exit 1 ;;
+    esac
+    ;;
+  stop)
+    target=""
+    for arg in "$@"; do
+      target="$arg"
+    done
+    echo "$target" >> {stop_log}
+    touch "{state_dir}/stopped_$target"
+    ;;
+  *) exit 0 ;;
+esac
+"#,
+                mode_file = crate::tmux::shell_quote(&mode_file.display().to_string()),
+                state_dir = crate::tmux::shell_quote(&state_dir.display().to_string()),
+                stop_log = crate::tmux::shell_quote(&stop_log.display().to_string()),
+                seq_a = seq_a,
+                seq_b = seq_b,
+                cid_a = cid_a,
+                cid_b = cid_b,
+                cid_untagged = cid_untagged,
+                ws_id = ws_id,
+                unit = unit,
+                gen = gen,
+            ),
+        );
+
+        let tools = TeardownTools::with_mock_dir(&mock_dir, _tmp.path().join("proc-empty"));
+        let own_a = TicketOwnership {
+            conn: &conn,
+            seq: seq_a,
+            expected_pid: my_pid,
+        };
+
+        // Case 1: Only ticket B's container is running on job 77 -> ticket A must finish
+        // immediately without stopping or waiting on cid_b!
+        std::fs::write(&mode_file, "only_b").unwrap();
+        let t0 = Instant::now();
+        stop_and_confirm_ephemeral_containers(
+            &ws_id,
+            Some(&job_ident),
+            seq_a,
+            Instant::now() + Duration::from_secs(4),
+            true,
+            own_a,
+            &tools,
+        )
+        .unwrap();
+        assert!(
+            t0.elapsed() < Duration::from_secs(2),
+            "must not wait on foreign ticket B container"
+        );
+        assert!(!stop_log.exists(), "must never stop ticket B container");
+
+        // Case 2: Ticket B, ticket A, and an untagged job-77 container all run together ->
+        // stop cid_a and cid_untagged, NEVER stop or wait on cid_b!
+        std::fs::write(&mode_file, "labeled_ps").unwrap();
+        let t1 = Instant::now();
+        stop_and_confirm_ephemeral_containers(
+            &ws_id,
+            Some(&job_ident),
+            seq_a,
+            Instant::now() + Duration::from_secs(4),
+            true,
+            own_a,
+            &tools,
+        )
+        .unwrap();
+        assert!(t1.elapsed() < Duration::from_secs(2));
+        let stops = std::fs::read_to_string(&stop_log).unwrap();
+        assert!(stops.contains(&cid_a), "expected cid_a stopped: {stops}");
+        assert!(
+            stops.contains(&cid_untagged),
+            "expected untagged job-77 container stopped: {stops}"
+        );
+        assert!(
+            !stops.contains(&cid_b),
+            "MUST NEVER stop container labeled with ticket B ({seq_b}): {stops}"
+        );
+
+        // Case 3: Plain-ID `docker ps` output (no `|ticket_seq`) -> inspect + remaining-check
+        // fallback must STILL skip cid_b and finish promptly while cid_b stays running!
+        let _ = std::fs::remove_file(&stop_log);
+        let _ = std::fs::remove_file(state_dir.join(format!("stopped_{cid_a}")));
+        std::fs::write(&mode_file, "plain_ids").unwrap();
+        let t2 = Instant::now();
+        stop_and_confirm_ephemeral_containers(
+            &ws_id,
+            Some(&job_ident),
+            seq_a,
+            Instant::now() + Duration::from_secs(4),
+            true,
+            own_a,
+            &tools,
+        )
+        .unwrap();
+        assert!(
+            t2.elapsed() < Duration::from_secs(2),
+            "remaining-check fallback must not wait on foreign ticket B container"
+        );
+        let stops_plain = std::fs::read_to_string(&stop_log).unwrap();
+        assert_eq!(stops_plain.trim(), cid_a);
+        assert!(!stops_plain.contains(&cid_b));
+
+        manual_release(&mut conn, seq_a, true).unwrap();
+    }
+
+    #[test]
+    fn test_r2_n2_docker_unreachable_or_timeout_does_not_fence_cpu_locks_but_fences_hardware_locks() {
+        let (_tmp, ws) = make_swarm626_workspace();
+        let mut conn = crate::db::open_workspace_db(&ws).unwrap();
+
+        let mock_down_dir = _tmp.path().join("mock-docker-down");
+        std::fs::create_dir_all(&mock_down_dir).unwrap();
+        write_mock_script(
+            &mock_down_dir.join("docker"),
+            "#!/usr/bin/env bash\necho 'Cannot connect to the Docker daemon at unix:///var/run/docker.sock. Is the docker daemon running?' >&2\nexit 1\n",
+        );
+        write_mock_script(
+            &mock_down_dir.join("nvidia-smi"),
+            "#!/usr/bin/env bash\ncase \"${1:-}\" in\n  --query-gpu=*) echo '1, GPU-11111111-1111-1111-1111-111111111111' ;;\n  --query-compute-apps=*) ;;\nesac\n",
+        );
+        let tools_down = TeardownTools::with_mock_dir(&mock_down_dir, _tmp.path().join("proc-empty"));
+
+        // 1. Overrunning a CPU-only `build` lock when Docker daemon is down MUST NOT fence!
+        let sig_build = AtomicI32::new(0);
+        let code_build = exec_with_locks_with_teardown(
+            &ws,
+            &mut conn,
+            ExecOptions {
+                locks: vec!["build".into()],
+                exclusive: false,
+                wait_secs: 5,
+                wait_deadline: None,
+                max_run_secs: Some(1),
+                no_backfill: false,
+                stop_grace_secs: 2,
+                is_gate: false,
+                preflight: None,
+                preflight_at_grant: false,
+                preflight_timeout_secs: 10,
+                owner: "agy",
+                task: Some("item824-n2-build"),
+                branch: None,
+                sha: None,
+                nice: None,
+                command: vec!["sleep".into(), "10".into()],
+            },
+            &sig_build,
+            Duration::from_secs(3),
+            Duration::from_secs(3),
+            |ws, conn, ctx| verify_and_stop_workload_teardown_with_tools(ws, conn, ctx, &tools_down),
+        )
+        .unwrap();
+        assert_eq!(code_build, EXIT_MAX_RUN_OVERRAN);
+        let (build_state, build_fence): (String, Option<String>) = conn
+            .query_row(
+                "SELECT state, fence_reason FROM resource_tickets ORDER BY seq DESC LIMIT 1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(build_state, "released", "build lock must NOT be fenced when Docker is down");
+        assert_eq!(build_fence, None);
+        let alert_count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM messages WHERE kind = 'alert'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(alert_count, 0, "CPU-only build lock must not emit fence alert when Docker is down");
+
+        // 2. Overrunning a `gpu1` lock when Docker daemon is down MUST STILL FENCE!
+        let sig_gpu = AtomicI32::new(0);
+        let code_gpu = exec_with_locks_with_teardown(
+            &ws,
+            &mut conn,
+            ExecOptions {
+                locks: vec!["gpu1".into()],
+                exclusive: false,
+                wait_secs: 5,
+                wait_deadline: None,
+                max_run_secs: Some(1),
+                no_backfill: false,
+                stop_grace_secs: 2,
+                is_gate: false,
+                preflight: None,
+                preflight_at_grant: false,
+                preflight_timeout_secs: 10,
+                owner: "agy",
+                task: Some("item824-n2-gpu1"),
+                branch: None,
+                sha: None,
+                nice: None,
+                command: vec!["sleep".into(), "10".into()],
+            },
+            &sig_gpu,
+            Duration::from_secs(3),
+            Duration::from_secs(3),
+            |ws, conn, ctx| verify_and_stop_workload_teardown_with_tools(ws, conn, ctx, &tools_down),
+        )
+        .unwrap();
+        assert_eq!(code_gpu, EXIT_MAX_RUN_OVERRAN);
+        let (gpu_seq, gpu_state, gpu_fence): (i64, String, Option<String>) = conn
+            .query_row(
+                "SELECT seq, state, fence_reason FROM resource_tickets ORDER BY seq DESC LIMIT 1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(gpu_state, "held", "gpu1 lock MUST fail closed and fence when Docker is down");
+        assert!(
+            gpu_fence
+                .as_deref()
+                .is_some_and(|r| r.contains("Cannot connect to the Docker daemon")),
+            "unexpected gpu1 fence_reason: {gpu_fence:?}"
+        );
+        manual_release(&mut conn, gpu_seq, true).unwrap();
+
+        // 3. `export-mem`, `sparks`, and `build` + explicit `--container` MUST fail closed,
+        //    while slow/timed-out Docker on CPU-only `build` MUST NOT fence!
+        let my_pid = std::process::id() as i64;
+        let my_ticks = crate::proc_util::read_proc_stat(my_pid)
+            .map(|s| s.start_ticks)
+            .unwrap_or(1);
+
+        for hw_lock in ["export-mem", "sparks"] {
+            let seq_hw =
+                insert_held_ticket_for_test(&conn, hw_lock, my_pid, my_ticks, Some(60), None);
+            let mut slots = BTreeMap::new();
+            slots.insert(hw_lock.to_string(), vec![0]);
+            let res = vec![hw_lock.to_string()];
+            let ctx = TeardownContext {
+                ticket_seq: seq_hw,
+                owner_pid: my_pid,
+                resources: &res,
+                allocated_slots: &slots,
+                container: None,
+                escalated_sigkill: false,
+                overran: true,
+                signaled: false,
+                verify_deadline: Instant::now() + Duration::from_secs(2),
+            };
+            let err = verify_and_stop_workload_teardown_with_tools(&ws, &conn, &ctx, &tools_down)
+                .unwrap_err();
+            assert!(
+                err.contains("Cannot connect to the Docker daemon"),
+                "{hw_lock} must fail closed on Docker down: {err}"
+            );
+            manual_release(&mut conn, seq_hw, true).unwrap();
+        }
+
+        // `build` WITH an explicit `--container` MUST still fail closed when Docker is down!
+        let seq_build_ctr =
+            insert_held_ticket_for_test(&conn, "build", my_pid, my_ticks, Some(60), None);
+        let mut build_ctr_slots = BTreeMap::new();
+        build_ctr_slots.insert("build".to_string(), vec![0]);
+        let build_ctr_res = vec!["build".to_string()];
+        let ctx_build_ctr = TeardownContext {
+            ticket_seq: seq_build_ctr,
+            owner_pid: my_pid,
+            resources: &build_ctr_res,
+            allocated_slots: &build_ctr_slots,
+            container: Some("my-build-box"),
+            escalated_sigkill: false,
+            overran: true,
+            signaled: false,
+            verify_deadline: Instant::now() + Duration::from_millis(400),
+        };
+        let ctr_err =
+            verify_and_stop_workload_teardown_with_tools(&ws, &conn, &ctx_build_ctr, &tools_down)
+                .unwrap_err();
+        assert!(
+            ctr_err.contains("my-build-box") || ctr_err.contains("Cannot connect to the Docker daemon"),
+            "build + explicit --container must fail closed on Docker down: {ctr_err}"
+        );
+        manual_release(&mut conn, seq_build_ctr, true).unwrap();
+
+        // Slow/timing-out Docker: `build` must NOT fence, `gpu1` MUST fence.
+        let mock_slow_dir = _tmp.path().join("mock-docker-slow");
+        std::fs::create_dir_all(&mock_slow_dir).unwrap();
+        write_mock_script(&mock_slow_dir.join("docker"), "#!/usr/bin/env bash\nsleep 10\n");
+        write_mock_script(
+            &mock_slow_dir.join("nvidia-smi"),
+            "#!/usr/bin/env bash\ncase \"${1:-}\" in\n  --query-gpu=*) echo '1, GPU-11111111-1111-1111-1111-111111111111' ;;\n  --query-compute-apps=*) ;;\nesac\n",
+        );
+        let tools_slow = TeardownTools::with_mock_dir(&mock_slow_dir, _tmp.path().join("proc-empty"));
+
+        let seq_build_slow =
+            insert_held_ticket_for_test(&conn, "build", my_pid, my_ticks, Some(60), None);
+        let mut build_slots = BTreeMap::new();
+        build_slots.insert("build".to_string(), vec![0]);
+        let build_res = vec!["build".to_string()];
+        let ctx_build_slow = TeardownContext {
+            ticket_seq: seq_build_slow,
+            owner_pid: my_pid,
+            resources: &build_res,
+            allocated_slots: &build_slots,
+            container: None,
+            escalated_sigkill: false,
+            overran: true,
+            signaled: false,
+            verify_deadline: Instant::now() + Duration::from_millis(300),
+        };
+        verify_and_stop_workload_teardown_with_tools(&ws, &conn, &ctx_build_slow, &tools_slow)
+            .unwrap();
+        manual_release(&mut conn, seq_build_slow, true).unwrap();
+
+        let seq_gpu_slow =
+            insert_held_ticket_for_test(&conn, "gpu1", my_pid, my_ticks, Some(60), None);
+        let mut gpu_slots = BTreeMap::new();
+        gpu_slots.insert("gpu1".to_string(), vec![0]);
+        let gpu_res = vec!["gpu1".to_string()];
+        let ctx_gpu_slow = TeardownContext {
+            ticket_seq: seq_gpu_slow,
+            owner_pid: my_pid,
+            resources: &gpu_res,
+            allocated_slots: &gpu_slots,
+            container: None,
+            escalated_sigkill: false,
+            overran: true,
+            signaled: false,
+            verify_deadline: Instant::now() + Duration::from_millis(300),
+        };
+        let slow_err =
+            verify_and_stop_workload_teardown_with_tools(&ws, &conn, &ctx_gpu_slow, &tools_slow)
+                .unwrap_err();
+        assert!(
+            slow_err.contains("timed out"),
+            "gpu1 must fail closed on Docker timeout: {slow_err}"
+        );
+        manual_release(&mut conn, seq_gpu_slow, true).unwrap();
+    }
+
+    #[test]
+    fn test_r2_i3_teardown_in_progress_fence_atomic_lifecycle_and_reap_protection() {
+        let (_tmp, ws) = make_swarm626_workspace();
+        let mut conn = crate::db::open_workspace_db(&ws).unwrap();
+        let my_pid = std::process::id() as i64;
+        let my_ticks = crate::proc_util::read_proc_stat(my_pid)
+            .map(|s| s.start_ticks)
+            .unwrap_or(1);
+
+        // 1. Atomic write of `release_by_epoch = NULL` + `fence_reason = 'teardown in progress'`
+        //    with ZERO alerts, followed by dead-PID reap refusal and clean confirmed release.
+        let seq = insert_held_ticket_for_test(&conn, "gpu1", my_pid, my_ticks, Some(60), None);
+        assert!(mark_ticket_teardown_in_progress(&mut conn, seq, my_pid).unwrap());
+
+        let (rel_by, fence_reason): (Option<f64>, Option<String>) = conn
+            .query_row(
+                "SELECT release_by_epoch, fence_reason FROM resource_tickets WHERE seq = ?1",
+                params![seq],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(rel_by, None);
+        assert_eq!(fence_reason.as_deref(), Some(TEARDOWN_IN_PROGRESS_FENCE));
+        let alert_count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM messages WHERE kind = 'alert'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(alert_count, 0, "entering teardown in progress must NOT send alert mail");
+
+        // Simulate supervisor SIGKILL: dead PID must NOT be reaped while `'teardown in progress'`.
+        conn.execute(
+            "UPDATE resource_tickets SET pid = 99999999, pid_start_ticks = 1 WHERE seq = ?1",
+            params![seq],
+        )
+        .unwrap();
+        assert_eq!(reap_dead_tickets(&mut conn).unwrap(), 0);
+        assert!(!try_compete_for_lock(&ws, &mut conn, "gpu1"));
+        assert!(manual_release(&mut conn, seq, false).is_err());
+
+        // Plain `release_ticket` and wrong-PID confirmed release must NOT clear the fence.
+        release_ticket(&mut conn, seq).unwrap();
+        release_ticket_after_confirmed_teardown(&mut conn, seq, my_pid).unwrap();
+        assert!(!try_compete_for_lock(&ws, &mut conn, "gpu1"));
+
+        // Owning PID confirming clean teardown clears `fence_reason` and releases cleanly.
+        conn.execute(
+            "UPDATE resource_tickets SET pid = ?1, pid_start_ticks = ?2 WHERE seq = ?3",
+            params![my_pid, my_ticks, seq],
+        )
+        .unwrap();
+        release_ticket_after_confirmed_teardown(&mut conn, seq, my_pid).unwrap();
+        let (state_done, fence_done): (String, Option<String>) = conn
+            .query_row(
+                "SELECT state, fence_reason FROM resource_tickets WHERE seq = ?1",
+                params![seq],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(state_done, "released");
+        assert_eq!(fence_done, None);
+        assert!(try_compete_for_lock(&ws, &mut conn, "gpu1"));
+
+        // 2. Failing teardown upgrades `'teardown in progress'` to the concrete failure reason
+        //    and emits exactly 1 `resource.cleanup_pending` event + 1 high-priority alert mail.
+        let seq2 = insert_held_ticket_for_test(&conn, "gpu1", my_pid, my_ticks, Some(60), None);
+        assert!(mark_ticket_teardown_in_progress(&mut conn, seq2, my_pid).unwrap());
+        fence_ticket_after_unconfirmed_teardown(
+            &ws,
+            &mut conn,
+            seq2,
+            my_pid,
+            &["gpu1".to_string()],
+            "agy",
+            "locked GPU [1] still has pid 9001",
+        )
+        .unwrap();
+        let reason2: Option<String> = conn
+            .query_row(
+                "SELECT fence_reason FROM resource_tickets WHERE seq = ?1",
+                params![seq2],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(reason2.as_deref(), Some("locked GPU [1] still has pid 9001"));
+        let alerts2: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM messages WHERE kind = 'alert' AND priority = 'high'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(alerts2, 1);
+        manual_release(&mut conn, seq2, true).unwrap();
+
+        // 3. Confirmed teardown must NEVER release a ticket that also carries `fenced_job_id`.
+        let seq3 = insert_held_ticket_for_test(&conn, "gpu1", my_pid, my_ticks, Some(60), None);
+        conn.execute(
+            "UPDATE resource_tickets SET fenced_job_id = 42 WHERE seq = ?1",
+            params![seq3],
+        )
+        .unwrap();
+        assert!(mark_ticket_teardown_in_progress(&mut conn, seq3, my_pid).unwrap());
+        release_ticket_after_confirmed_teardown(&mut conn, seq3, my_pid).unwrap();
+        let (state3, fenced_job3, reason3): (String, Option<i64>, Option<String>) = conn
+            .query_row(
+                "SELECT state, fenced_job_id, fence_reason FROM resource_tickets WHERE seq = ?1",
+                params![seq3],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(state3, "held");
+        assert_eq!(fenced_job3, Some(42));
+        assert_eq!(reason3, None);
+        manual_release(&mut conn, seq3, true).unwrap();
     }
 }

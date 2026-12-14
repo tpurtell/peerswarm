@@ -299,7 +299,7 @@ pub fn sleep_poll_loop_sqlite_busy(
 // Forward-only schema rule: every schema or column change (including any ensure_column) MUST bump SCHEMA_VERSION.
 // Keep migrations strictly additive while pre-guard v23 binaries may still open the DB: pre-guard v23 runs
 // CREATE/ALTER in autocommit before writing schema_meta.version, so destructive drops require retiring pre-guard binaries first.
-pub const SCHEMA_VERSION: &str = "27";
+pub const SCHEMA_VERSION: &str = "28";
 
 const SCHEMA_SQL: &str = r#"
 CREATE TABLE IF NOT EXISTS schema_meta (
@@ -2703,6 +2703,133 @@ mod token_rollup_migration_tests {
         drop(conn);
         let err = open_db(&path).unwrap_err().to_string();
         assert!(err.contains("missing expected trigger 'trg_token_rollup_update'"), "{err}");
+    }
+
+    #[test]
+    fn v28_migration_adds_resource_tickets_fence_reason_to_v27_db() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("repo");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(
+            root.join("peerswarm.toml"),
+            r#"
+[project]
+name = "v27-upgrade-test"
+master = "agy"
+
+[peers.agy]
+cli = "agy"
+vendor = "google"
+model = "gemini-4-neon-xhigh"
+
+[resources]
+order = ["gpu1"]
+
+[resources.definitions.gpu1]
+capacity = 1
+"#,
+        )
+        .unwrap();
+        let ws = Workspace::discover(Some(&root)).unwrap();
+        let path = ws.db_path.clone();
+
+        // Build a genuine v27 database: schema_meta.version = '27', resource_tickets has NO
+        // `fence_reason` column, and an existing held ticket row is already present.
+        let pid = std::process::id() as i64;
+        let ticks = crate::proc_util::read_proc_stat(pid)
+            .map(|s| s.start_ticks)
+            .unwrap_or(1);
+        let seq: i64 = {
+            let conn = open_db(&path).unwrap();
+            conn.execute_batch(
+                "DROP TRIGGER trg_schema_meta_no_downgrade_insert;
+                 DROP TRIGGER trg_schema_meta_no_downgrade_update;
+                 ALTER TABLE resource_tickets DROP COLUMN fence_reason;
+                 UPDATE schema_meta SET value = '27' WHERE key = 'version';",
+            )
+            .unwrap();
+            conn.execute_batch(VERSION_GUARD_TRIGGERS_SQL).unwrap();
+
+            let has_fence_reason = {
+                let mut stmt = conn.prepare("PRAGMA table_info(resource_tickets)").unwrap();
+                let found = stmt
+                    .query_map([], |r| r.get::<_, String>(1))
+                    .unwrap()
+                    .filter_map(|r| r.ok())
+                    .any(|c| c.eq_ignore_ascii_case("fence_reason"));
+                found
+            };
+            assert!(
+                !has_fence_reason,
+                "v27 fixture must not have resource_tickets.fence_reason"
+            );
+            assert_eq!(get_meta(&conn, "version").as_deref(), Some("27"));
+
+            conn.execute(
+                "INSERT INTO resource_tickets (
+                    resources_json, exclusive, is_gate, state, pid, pid_start_ticks,
+                    owner, command, created_at, granted_at
+                 ) VALUES ('[\"gpu1\"]', 0, 0, 'held', ?1, ?2, 'agy', 'existing-v27-job', '2026-12-15T00:00:00Z', '2026-12-15T00:00:00Z')",
+                params![pid, ticks],
+            )
+            .unwrap();
+            let seq = conn.last_insert_rowid();
+            conn.execute(
+                "INSERT INTO resource_allocations (ticket_seq, resource, slot_index) VALUES (?1, 'gpu1', 0)",
+                params![seq],
+            )
+            .unwrap();
+            seq
+        };
+
+        // Reopening with the v28 binary must migrate cleanly from v27 -> v28.
+        let mut conn = open_db(&path).unwrap();
+        assert_eq!(get_meta(&conn, "version").as_deref(), Some("28"));
+        assert_eq!(get_meta(&conn, "version").as_deref(), Some(SCHEMA_VERSION));
+
+        let has_fence_reason = {
+            let mut stmt = conn.prepare("PRAGMA table_info(resource_tickets)").unwrap();
+            let found = stmt
+                .query_map([], |r| r.get::<_, String>(1))
+                .unwrap()
+                .filter_map(|r| r.ok())
+                .any(|c| c.eq_ignore_ascii_case("fence_reason"));
+            found
+        };
+        assert!(
+            has_fence_reason,
+            "v28 migration must add resource_tickets.fence_reason"
+        );
+
+        let migrated_fence_reason: Option<String> = conn
+            .query_row(
+                "SELECT fence_reason FROM resource_tickets WHERE seq = ?1",
+                params![seq],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            migrated_fence_reason, None,
+            "existing v27 held row must have NULL fence_reason after migration"
+        );
+
+        // `resource status` must read the migrated DB and existing held ticket cleanly.
+        let status = crate::resource::resource_status(&ws, &mut conn).unwrap();
+        let gpu1 = status
+            .resources
+            .iter()
+            .find(|r| r.name == "gpu1")
+            .expect("gpu1 resource entry");
+        assert_eq!(gpu1.held_slots, 1);
+        assert_eq!(gpu1.holders.len(), 1);
+        assert_eq!(gpu1.holders[0].seq, seq);
+        assert_eq!(gpu1.holders[0].owner, "agy");
+        assert_eq!(gpu1.holders[0].fence_reason, None);
+        drop(conn);
+
+        // Subsequent same-version open must pass verify_same_version_schema cleanly.
+        let reopened = open_db(&path).unwrap();
+        assert_eq!(get_meta(&reopened, "version").as_deref(), Some("28"));
     }
 }
 
