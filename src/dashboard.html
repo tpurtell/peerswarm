@@ -6727,6 +6727,7 @@ let CHAT_SEEN_T = 0;
 let CHAT_JUMP = null;      // the peer whose thread is being opened at one message: nothing is marked seen until the view is there
 const CHAT_NEW_PEEK = 56;  // px of the last message seen that stay in view above the line
 function chatNewId(peer, messages) { // the first message from the other side that is newer than the mark
+  if (peer === 'all') return null;   // ALL never advances a read mark (one for 'all' would move every peer's mark), so it opens at the newest message
   const mark = CHAT_NEW[peer];
   if (mark == null) return null;
   const m = messages.find(x => x.from !== 'operator' && x.system !== true && Number(x.id) > mark);
@@ -6755,7 +6756,7 @@ function chatSeenSoon() { if (!CHAT_SEEN_T) CHAT_SEEN_T = setTimeout(() => { CHA
 document.addEventListener('visibilitychange', () => { if (!document.hidden) chatSeenSoon(); });   // a thread that arrived while the page was in the background: what is on screen is seen now
 function markChatRead(peer) { // moves the read mark up to the newest message in view
   if (!cap('read_marks') || !isUnlocked() || document.hidden) return;
-  if (peer === 'all') return;   // the ALL tab holds only the operator's own broadcasts, and a mark for it would move every thread's mark
+  if (peer === 'all') return;   // a mark for 'all' would move every thread's mark on the server, so ALL never sends one
   if (CHAT_PEER !== peer || !CHAT[peer] || (CHAT_RESUME && CHAT_RESUME.peer === peer) || CHAT_JUMP === peer) return;
   const last = chatSeenId($('chatBody'));
   if (last == null || (CHAT[peer].read_up_to || 0) >= last) return;

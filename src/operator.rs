@@ -840,7 +840,7 @@ pub fn load_chat_history(
     let fetch_lim = lim + 1;
     let read_state = load_operator_read_state(conn)?;
 
-    let (read_up_to, read_at_mark): (i64, Option<String>) = if peer == "all" {
+    let (base_read_up_to, base_read_at_mark): (i64, Option<String>) = if peer == "all" {
         read_state
             .chat
             .get("all")
@@ -996,8 +996,18 @@ pub fn load_chat_history(
         .into_iter()
         .map(|(m, att_json, ctx_json)| {
             let effective_read_at = if m.to_peer == "operator" {
-                if m.id <= read_up_to {
-                    read_at_mark.clone()
+                if peer == "all" {
+                    if m.id <= base_read_up_to {
+                        base_read_at_mark.clone()
+                    } else {
+                        read_state
+                            .chat
+                            .get(&m.from_peer)
+                            .filter(|pm| m.id <= pm.message_id)
+                            .map(|pm| pm.at.clone())
+                    }
+                } else if m.id <= base_read_up_to {
+                    base_read_at_mark.clone()
                 } else {
                     None
                 }
@@ -1032,6 +1042,23 @@ pub fn load_chat_history(
             }
         })
         .collect();
+
+    // For `peer == "all"`, `operator_read_marks('chat', 'all')` is intentionally never advanced
+    // by opening the ALL tab (since advancing `"all"` cascades across every peer's 1-on-1 chat
+    // watermark). Derive `read_up_to` from each sender peer's read mark as well as `'all'` so
+    // already-read `op-all` replies are not reported as unread behind a stale `'all'` watermark.
+    let read_up_to = if peer == "all" {
+        if let Some(first_unread) = messages.iter().find(|m| {
+            m.from != "operator" && !m.system && m.to == "operator" && m.read_at.is_none()
+        }) {
+            base_read_up_to.max(first_unread.id.saturating_sub(1))
+        } else {
+            let max_id = messages.last().map(|m| m.id).unwrap_or(0);
+            base_read_up_to.max(max_id)
+        }
+    } else {
+        base_read_up_to
+    };
 
     let asks: Vec<OperatorAsk> = if peer == "all" {
         list_asks(conn, None, 40)?
@@ -1384,5 +1411,96 @@ mod system_message_tests {
         assert!(typed.get("system").is_none(), "left out when false: {typed}");
         let reply = serde_json::to_value(msg("claude", "chat", None)).unwrap();
         assert!(reply.get("system").is_none());
+    }
+
+    #[test]
+    fn load_chat_history_all_derives_read_state_from_per_peer_watermarks() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        std::fs::write(
+            root.join("peerswarm.toml"),
+            r#"
+[project]
+name = "demo"
+integration_branch = "dev"
+state_dir = ".peerswarm-state"
+master = "claude"
+
+[peers.claude]
+cli = "claude"
+vendor = "anthropic"
+model = "opus"
+
+[peers.codex]
+cli = "codex"
+vendor = "openai"
+model = "gpt-5"
+"#,
+        )
+        .unwrap();
+        let ws = Workspace::discover(Some(root)).unwrap();
+        crate::state::init_workspace(&ws, true).unwrap();
+        let conn = crate::db::open_workspace_db(&ws).unwrap();
+
+        let insert_msg = |from: &str, to: &str, body: &str, sg: Option<&str>, cid: Option<&str>| -> i64 {
+            conn.execute(
+                "INSERT INTO messages (thread_id, from_peer, to_peer, kind, priority, subject, body, created_at, send_group_id, client_id)
+                 VALUES ('op-all', ?1, ?2, 'chat', 'high', '', ?3, '2026-12-03T10:00:00Z', ?4, ?5)",
+                params![from, to, body, sg, cid],
+            )
+            .unwrap();
+            conn.last_insert_rowid()
+        };
+
+        // Broadcast 1 + replies, with chat/all mark frozen at reply_1
+        let _b1 = insert_msg("operator", "claude", "broadcast 1", Some("sg-1"), Some("c-1"));
+        let _b1_b = insert_msg("operator", "codex", "broadcast 1", Some("sg-1"), Some("c-1"));
+        let reply_1 = insert_msg("claude", "operator", "reply 1", None, None);
+        advance_read_mark(&ws, &conn, "chat", "all", reply_1).unwrap();
+
+        // Later op-all activity: replies from codex & claude, a peer-to-peer message on op-all, and broadcast 2
+        let _b2 = insert_msg("operator", "claude", "broadcast 2", Some("sg-2"), Some("c-2"));
+        let reply_2_codex = insert_msg("codex", "operator", "codex reply", None, None);
+        let reply_3_claude = insert_msg("claude", "operator", "claude reply", None, None);
+        let p2p_op_all = insert_msg("claude", "codex", "peer chatter on op-all", None, None);
+        let b3 = insert_msg("operator", "claude", "broadcast 3", Some("sg-3"), Some("c-3"));
+
+        // Operator reads both peers' individual tabs (without ever advancing chat/all)
+        advance_read_mark(&ws, &conn, "chat", "codex", reply_2_codex).unwrap();
+        advance_read_mark(&ws, &conn, "chat", "claude", reply_3_claude).unwrap();
+
+        let hist = load_chat_history(&ws, &conn, "all", 50, None).unwrap();
+        assert_eq!(
+            hist.read_up_to, b3,
+            "when all op-all replies are read in their peer tabs, read_up_to must not stay frozen at reply_1"
+        );
+        for mid in [reply_1, reply_2_codex, reply_3_claude] {
+            let m = hist.messages.iter().find(|m| m.id == mid).unwrap();
+            assert!(m.read_at.is_some(), "reply #{mid} should be marked read via per-peer mark");
+        }
+        assert!(hist.messages.iter().any(|m| m.id == p2p_op_all));
+
+        // Now codex posts a brand-new unread reply on op-all
+        let unread_codex = insert_msg("codex", "operator", "new unread codex reply", None, None);
+        let hist2 = load_chat_history(&ws, &conn, "all", 50, None).unwrap();
+        assert_eq!(
+            hist2.read_up_to,
+            unread_codex - 1,
+            "an unread op-all reply should set read_up_to right before it, not back at stale chat/all"
+        );
+        assert!(
+            hist2.messages.iter().find(|m| m.id == unread_codex).unwrap().read_at.is_none(),
+            "unread op-all reply must have read_at = None"
+        );
+        assert!(
+            hist2.messages.iter().find(|m| m.id == reply_3_claude).unwrap().read_at.is_some(),
+            "earlier read reply must stay read"
+        );
+
+        // Once codex's own tab advances past unread_codex, ALL reflects everything read again
+        advance_read_mark(&ws, &conn, "chat", "codex", unread_codex).unwrap();
+        let hist3 = load_chat_history(&ws, &conn, "all", 50, None).unwrap();
+        assert_eq!(hist3.read_up_to, unread_codex);
+        assert!(hist3.messages.iter().find(|m| m.id == unread_codex).unwrap().read_at.is_some());
     }
 }

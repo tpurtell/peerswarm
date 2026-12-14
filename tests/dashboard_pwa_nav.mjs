@@ -339,13 +339,36 @@ const lastPost = (p) => (p.posts.length ? { ...p.posts.at(-1)[1] } : undefined);
   const onlyMine = chatPage(thread(3, 0, [101, 102, 103]));
   onlyMine.app.openChat('claude'); await tick(); await tick(); await tick();
   assert.equal(onlyMine.posts.length, 0, 'a thread with only my own messages sends no mark');
-  // the ALL tab: my broadcasts to everyone. A mark for "all" would move every thread's mark on the server, so none is sent
+  // the ALL tab: my broadcasts to everyone (plus coordinator replies on op-all). A mark for "all" would move every
+  // thread's mark on the server, so none is sent — and ALL never draws a resume line or jumps back to an old reply.
   const all = chatPage({ ...thread(3, 0, [101, 102, 103]), peer: 'all' });
   all.app.openChat('all'); await tick(); await tick(); await tick();
   all.app.markChatRead('all');
   assert.equal(all.posts.length, 0, 'opening ALL marks nothing');
   const block = cut('function markChatRead(peer) {', '\n}\n');
   assert.ok(block.includes("if (peer === 'all') return;"), 'even if ALL ever showed a coordinator\'s message');
+
+  // regression: ALL tab with coordinator replies on op-all and a stale server read_up_to must still open at the end
+  const allWithReplies = chatPage({ ...thread(12, 103, [101, 104, 112]), peer: 'all' });
+  allWithReplies.app.openChat('all'); await tick(); await tick(); await tick();
+  assert.equal(allWithReplies.lineAbove(), null, 'ALL never draws a stale "new since" resume line');
+  assert.equal(allWithReplies.atEnd(), true, 'ALL opens at its newest message even with stale read_up_to');
+  assert.equal(allWithReplies.app.state().follow, true, 'ALL stays pinned to the end');
+  assert.equal(allWithReplies.posts.length, 0, 'ALL never posts a cascading read mark');
+  // scrolling up, leaving ALL, and coming back still lands at the end (never stuck on an old reply)
+  allWithReplies.scrollBy(-600);
+  allWithReplies.app.openChat('claude'); await tick(); await tick(); await tick();
+  allWithReplies.app.openChat('all'); await tick(); await tick(); await tick();
+  assert.equal(allWithReplies.lineAbove(), null);
+  assert.equal(allWithReplies.atEnd(), true, 're-entering ALL lands at the newest message');
+  assert.equal(allWithReplies.app.state().follow, true);
+  // jumping directly to a specific message in ALL (e.g. from Discussion) still lands on that message
+  const allJump = chatPage({ ...thread(20, 103, [101, 120]), peer: 'all' });
+  allJump.app.openChatAt('all', '108'); await tick(); await tick(); await tick();
+  for (let i = 0; i < 5 && allJump.timers.length; i++) { const t = allJump.timers.shift(); t.fn(); await tick(); }
+  assert.ok(allJump.inView().includes(108), 'openChatAt still jumps to the requested message in ALL');
+  assert.equal(allJump.app.state().follow, false);
+  assert.equal(allJump.posts.length, 0, 'jumping in ALL still posts no cascading read mark');
 }
 { // review #696: read to the end on another device, then reopened here from this page's older copy: at the end, following
   const p = chatPage(thread(20, 105));
