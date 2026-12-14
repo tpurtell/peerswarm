@@ -1,15 +1,16 @@
 use crate::config::{local_hostname_short, Workspace};
 use crate::db::log_event;
 use crate::models::now_iso;
-use crate::proc_util::{mounts_overlapping_path, pids_using_paths_strict};
+use crate::proc_util::{pids_using_paths_strict_with_container_mounts, ContainerMountMap, MountTable};
 use crate::state::{list_worktrees, WorktreeStatus};
 use anyhow::{bail, Result};
 use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::{Duration, SystemTime};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, Instant, SystemTime};
 
 #[derive(Debug, Clone, Serialize)]
 pub struct DiskEntry {
@@ -94,50 +95,69 @@ pub fn disk_report(
     })
 }
 
-/// One mount of one container, as `docker inspect` reports it.
-struct DockerMount {
+/// One bind mount of a container, as `docker inspect` reports it.
+struct DockerMountEntry {
     source: PathBuf,
-    running: bool,
-    name: String,
+    destination: Option<PathBuf>,
+}
+
+/// One container inspected from `docker ps -aq` + `docker inspect`, with its mounts,
+/// working directory, placement-export provenance, and command-line/env reference text.
+struct DockerContainer {
+    id: String,
     short_id: String,
+    name: String,
+    running: bool,
+    working_dir: Option<PathBuf>,
+    /// True iff this is a verified CuteAFD placement-export container (`cuteafd-placement-*`
+    /// with `PEERSWARM_PLACEMENT_ADMISSION=` set by `scripts/build/cuteafd-dev.sh`).
+    is_placement_export: bool,
+    mounts: Vec<DockerMountEntry>,
+    ref_text: String,
 }
 
 enum DockerMountState {
-    Mounts(Vec<DockerMount>),
+    Containers(Vec<DockerContainer>),
     Unavailable(String),
 }
 
-/// Every mount of every container (`docker ps -a`), with whether that container is running.
-fn live_docker_bind_sources(docker: &str) -> DockerMountState {
+/// Every container (`docker ps -a`), with its mounts, running state, and command/env text.
+fn live_docker_containers(docker: &str) -> DockerMountState {
     let ids = match run_probe(docker, &["ps", "-aq"]) {
         Ok(Some(out)) => out,
-        Ok(None) => return DockerMountState::Mounts(Vec::new()),
+        Ok(None) => return DockerMountState::Containers(Vec::new()),
         Err(e) => return DockerMountState::Unavailable(e),
     };
     let ids: Vec<&str> = ids.split_whitespace().collect();
     if ids.is_empty() {
-        return DockerMountState::Mounts(Vec::new());
+        return DockerMountState::Containers(Vec::new());
     }
     let mut args = vec!["inspect"];
     args.extend(ids);
     match run_probe(docker, &args) {
         Ok(out) => match parse_docker_inspect(&out.unwrap_or_default()) {
-            Ok(v) => DockerMountState::Mounts(v),
+            Ok(v) => DockerMountState::Containers(v),
             Err(e) => DockerMountState::Unavailable(format!("docker inspect output unreadable: {e}")),
         },
         Err(e) => DockerMountState::Unavailable(e),
     }
 }
 
-fn parse_docker_inspect(out: &str) -> Result<Vec<DockerMount>, String> {
+fn parse_docker_inspect(out: &str) -> Result<Vec<DockerContainer>, String> {
     #[derive(Deserialize)]
     struct Container {
         #[serde(rename = "Id", default)]
         id: String,
         #[serde(rename = "Name", default)]
         name: String,
+        #[serde(rename = "Path", default)]
+        path: String,
+        #[serde(rename = "Args", default)]
+        args: Option<Vec<String>>,
         #[serde(rename = "State", default)]
         state: Option<State>,
+        #[serde(rename = "Config", default)]
+        config: Option<Config>,
         #[serde(rename = "Mounts", default)]
         mounts: Option<Vec<Mount>>,
     }
@@ -151,36 +171,219 @@ fn parse_docker_inspect(out: &str) -> Result<Vec<DockerMount>, String> {
         restarting: bool,
     }
     #[derive(Deserialize)]
+    struct Config {
+        #[serde(rename = "Cmd", default)]
+        cmd: Option<Vec<String>>,
+        #[serde(rename = "Entrypoint", default)]
+        entrypoint: Option<Vec<String>>,
+        #[serde(rename = "Env", default)]
+        env: Option<Vec<String>>,
+        #[serde(rename = "WorkingDir", default)]
+        working_dir: String,
+    }
+    #[derive(Deserialize)]
     struct Mount {
         #[serde(rename = "Source", default)]
         source: String,
+        #[serde(rename = "Destination", default)]
+        destination: String,
     }
     let all: Vec<Container> = serde_json::from_str(out).map_err(|e| e.to_string())?;
-    let mut v = Vec::new();
+    let mut v = Vec::with_capacity(all.len());
     for c in all {
         let running = c.state.as_ref().is_some_and(|s| s.running || s.paused || s.restarting);
         let name = c.name.trim_start_matches('/').to_string();
-        let short_id: String = c.id.chars().take(12).collect();
+        let id = c.id.trim().to_ascii_lowercase();
+        let short_id: String = id.chars().take(12).collect();
+        let mut mounts = Vec::new();
         for m in c.mounts.unwrap_or_default().into_iter().filter(|m| !m.source.is_empty()) {
             let p = PathBuf::from(&m.source);
-            v.push(DockerMount { source: p.canonicalize().unwrap_or(p), running, name: name.clone(), short_id: short_id.clone() });
+            let source = p.canonicalize().unwrap_or(p);
+            let destination = if !m.destination.is_empty() && Path::new(&m.destination).is_absolute() {
+                Some(PathBuf::from(&m.destination))
+            } else {
+                None
+            };
+            mounts.push(DockerMountEntry { source, destination });
         }
+        let mut parts: Vec<String> = Vec::new();
+        if !c.path.is_empty() {
+            parts.push(c.path);
+        }
+        if let Some(args) = c.args {
+            parts.extend(args.into_iter().filter(|s| !s.is_empty()));
+        }
+        let mut working_dir = None;
+        let mut has_placement_admission = false;
+        if let Some(cfg) = c.config {
+            if let Some(ep) = cfg.entrypoint {
+                parts.extend(ep.into_iter().filter(|s| !s.is_empty()));
+            }
+            if let Some(cmd) = cfg.cmd {
+                parts.extend(cmd.into_iter().filter(|s| !s.is_empty()));
+            }
+            if let Some(env) = cfg.env {
+                for entry in env.into_iter().filter(|s| !s.is_empty()) {
+                    if entry.starts_with("PEERSWARM_PLACEMENT_ADMISSION=") {
+                        has_placement_admission = true;
+                    }
+                    parts.push(entry);
+                }
+            }
+            if !cfg.working_dir.is_empty() {
+                if Path::new(&cfg.working_dir).is_absolute() {
+                    working_dir = Some(PathBuf::from(&cfg.working_dir));
+                }
+                parts.push(cfg.working_dir);
+            }
+        }
+        let is_placement_export = name.starts_with("cuteafd-placement-") && has_placement_admission;
+        let ref_text = parts.join("\n");
+        v.push(DockerContainer {
+            id,
+            short_id,
+            name,
+            running,
+            working_dir,
+            is_placement_export,
+            mounts,
+            ref_text,
+        });
     }
     Ok(v)
 }
 
-/// Why container mount `m` keeps `canon`, if it does. A mount of the repo root, the state root, the
-/// cache root or any folder above them is a broad context mount (a duel container mounts the repo
-/// read-only, say) and keeps nothing under it. Any other mount keeps its source and everything
-/// under it; a running container's mount also keeps every folder above it, since removing one of
-/// them would remove what the container uses. A stopped container's mount keeps nothing above it.
-fn container_mount_reason(m: &DockerMount, canon: &Path, broad: &[PathBuf]) -> Option<String> {
+/// True iff mount `m` of container `c` is treated as a broad context mount that does not
+/// blanket-protect unrelated siblings under it.
+///
+/// - Always-broad context roots (`repo_root`, `state_dir`, `caches_dir`, or any folder above them)
+///   never blanket-protect siblings under them (running or stopped).
+/// - Scoped-broad roots (`caches/builds`, `work`) do not blanket-protect siblings for STOPPED
+///   containers, nor for verified RUNNING `cuteafd-placement-*` export containers whose
+///   `WorkingDir` is outside the mount destination (so relative args cannot touch arbitrary
+///   subdirs). Any arbitrary/unknown RUNNING container mounting `caches/builds` or `work` fails
+///   closed and blanket-protects everything under its mount to prevent data loss via `WorkingDir`,
+///   relative args, runtime-computed paths, or `docker exec`.
+fn is_broad_mount_for_container(
+    c: &DockerContainer,
+    m: &DockerMountEntry,
+    broad: &[PathBuf],
+    scoped_broad: &[PathBuf],
+) -> bool {
     if broad.iter().any(|b| b.starts_with(&m.source)) {
-        return None;
+        return true;
     }
-    let hit = canon.starts_with(&m.source) || (m.running && m.source.starts_with(canon));
-    hit.then(|| format!("container mount {} ({} {}, {})", m.source.display(), if m.name.is_empty() { "unnamed" } else { &m.name },
-        m.short_id, if m.running { "running" } else { "stopped" }))
+    if scoped_broad.iter().any(|b| b.starts_with(&m.source)) {
+        if !c.running {
+            return true;
+        }
+        if c.is_placement_export {
+            let wd_inside_mount = match (&c.working_dir, &m.destination) {
+                (Some(wd), Some(dst)) if dst != Path::new("/") => wd.starts_with(dst),
+                (_, None) => true,
+                _ => false,
+            };
+            return !wd_inside_mount;
+        }
+    }
+    false
+}
+
+/// Why container `c` keeps `canon`, if it does. Narrow mounts (and scoped-broad mounts on
+/// arbitrary running containers) keep their source and everything under it (plus folders above
+/// for running containers). For broad mounts on running containers, references to `canon` in
+/// `Path`, `Args`, `Entrypoint`, `Cmd`, `Env`, or `WorkingDir` (direct host path or translated
+/// through the broad mount's destination) still protect `canon`.
+fn container_reasons(
+    c: &DockerContainer,
+    canon: &Path,
+    canon_str: &str,
+    broad: &[PathBuf],
+    scoped_broad: &[PathBuf],
+) -> Vec<String> {
+    let mut out = Vec::new();
+    let label = if c.name.is_empty() { "unnamed" } else { &c.name };
+    let state = if c.running { "running" } else { "stopped" };
+    for m in &c.mounts {
+        if is_broad_mount_for_container(c, m, broad, scoped_broad) {
+            continue;
+        }
+        let hit = canon.starts_with(&m.source) || (c.running && m.source.starts_with(canon));
+        if hit {
+            out.push(format!("container mount {} ({} {}, {})", m.source.display(), label, c.short_id, state));
+        }
+    }
+    if c.running && !c.ref_text.is_empty() {
+        let mut add = |r: String| {
+            if !out.contains(&r) {
+                out.push(r);
+            }
+        };
+        if mentions(&c.ref_text, canon_str) {
+            add(format!("container ref {} ({} {}, running)", canon_str, label, c.short_id));
+        }
+        for m in &c.mounts {
+            if !is_broad_mount_for_container(c, m, broad, scoped_broad) {
+                continue;
+            }
+            let Some(dst) = &m.destination else { continue };
+            if dst == Path::new("/") {
+                continue;
+            }
+            if let Ok(rel) = canon.strip_prefix(&m.source) {
+                if rel.as_os_str().is_empty() {
+                    continue;
+                }
+                let mapped = dst.join(rel);
+                if let Some(mapped_str) = mapped.to_str() {
+                    if mentions(&c.ref_text, mapped_str) {
+                        add(format!(
+                            "container ref {} via mount {} -> {} ({} {}, running)",
+                            mapped_str,
+                            m.source.display(),
+                            dst.display(),
+                            label,
+                            c.short_id
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Build the container-ID -> `(container_dst, host_src)` map for running containers' broad mounts
+/// so the `/proc` scan can translate container-internal `cwd`/`fd` paths back to host candidates.
+fn running_container_broad_mounts(
+    docker: &DockerMountState,
+    broad: &[PathBuf],
+    scoped_broad: &[PathBuf],
+) -> ContainerMountMap {
+    let mut map = ContainerMountMap::new();
+    let DockerMountState::Containers(cs) = docker else {
+        return map;
+    };
+    for c in cs {
+        if !c.running || c.id.len() != 64 || !c.id.bytes().all(|b| b.is_ascii_hexdigit()) {
+            continue;
+        }
+        let mut pairs = Vec::new();
+        for m in &c.mounts {
+            if !is_broad_mount_for_container(c, m, broad, scoped_broad) {
+                continue;
+            }
+            let Some(dst) = &m.destination else { continue };
+            if dst == Path::new("/") {
+                continue;
+            }
+            pairs.push((dst.clone(), m.source.clone()));
+        }
+        if !pairs.is_empty() {
+            map.insert(c.id.clone(), pairs);
+        }
+    }
+    map
 }
 
 fn find_rust_target_dirs(roots: &[PathBuf]) -> Vec<DiskEntry> {
@@ -400,6 +603,7 @@ const PROTECTED_BUILD_STORES: &[&str] = &[
     "compiler-cache", "codex-runs", "placement-inputs", "v4-placement-inputs",
     "placement-groups", "placement-sets", "wip", "wip-dev-image",
     "dev-cache-fallback", "long-context-bank", "release-inventory",
+    "dev-targets", "cache", "rollout-backups",
 ];
 /// A recent-change reason, which naming a worktree to remove waives (and only that reason).
 fn is_recent_reason(r: &str) -> bool {
@@ -525,32 +729,191 @@ struct DbRef {
     text: String,
 }
 
+/// Precomputed canonical roots and protected trees for `hard_protected` so checking thousands
+/// of candidates does not repeat ~45 `canonicalize()` syscalls per path.
+struct HardProtectedCache {
+    state: PathBuf,
+    peers: PathBuf,
+    caches: PathBuf,
+    builds: PathBuf,
+    anchors: Vec<(PathBuf, String)>,
+    whole_base: Vec<PathBuf>,
+    pins_canon: Result<Vec<PathBuf>, String>,
+}
+
+impl HardProtectedCache {
+    fn new(ws: &Workspace, pins: &Result<Vec<PathBuf>, String>) -> Self {
+        let canon = |x: &Path| x.canonicalize().unwrap_or_else(|_| x.to_path_buf());
+        let (state, peers, caches, data) = (
+            canon(&ws.state_dir),
+            canon(&ws.peers_dir),
+            canon(&ws.caches_dir),
+            canon(&ws.data_dir),
+        );
+        let anchors = [
+            &ws.repo_root, &ws.peers_dir, &ws.caches_dir, &ws.work_dir,
+            &ws.data_dir, &ws.db_path, &ws.config_path, &ws.sessions_path,
+        ]
+        .into_iter()
+        .map(|a| (canon(a), a.display().to_string()))
+        .collect();
+        let mut whole_base = vec![
+            state.join("rollout-backups"),
+            state.join("secrets"),
+            data.join("gc-archive"),
+        ];
+        whole_base.extend(PROTECTED_BUILD_STORES.iter().map(|s| caches.join("builds").join(s)));
+        whole_base.extend(
+            SHARED_CACHE_STORES
+                .iter()
+                .filter(|s| !matches!(**s, "builds" | "wip-run" | "kache"))
+                .map(|s| caches.join(s)),
+        );
+        let whole_base = whole_base.into_iter().map(|w| canon(&w)).collect();
+        let builds = caches.join("builds");
+        let mut cache = Self {
+            state,
+            peers,
+            caches,
+            builds,
+            anchors,
+            whole_base,
+            pins_canon: Ok(Vec::new()),
+        };
+        cache.update_pins(pins);
+        cache
+    }
+
+    fn update_pins(&mut self, pins: &Result<Vec<PathBuf>, String>) {
+        let canon = |x: &Path| x.canonicalize().unwrap_or_else(|_| x.to_path_buf());
+        self.pins_canon = match pins {
+            Ok(v) => Ok(v.iter().map(|w| canon(w)).collect()),
+            Err(e) => Err(e.clone()),
+        };
+    }
+
+    fn check(&self, p: &Path) -> Option<String> {
+        if !p.starts_with(&self.state) || p == self.state {
+            return Some(format!("outside {}", self.state.display()));
+        }
+        for (a_canon, a_display) in &self.anchors {
+            if a_canon.starts_with(p) {
+                return Some(format!("contains {a_display}"));
+            }
+        }
+        if let Ok(rel) = p.strip_prefix(&self.peers) {
+            let comps: Vec<_> = rel.components().collect();
+            if comps.len() < 3 || comps[1].as_os_str() != "tasks" {
+                return Some(format!("only {}/<peer>/tasks/<task> may be removed", self.peers.display()));
+            }
+        }
+        if let Ok(rel) = p.strip_prefix(&self.builds) {
+            if rel.components().next().is_some_and(|c| c.as_os_str().to_string_lossy().starts_with("pmul399-")) {
+                return Some("protects frozen PMUL packet (#670)".into());
+            }
+            if rel.components().next().is_some_and(|c| c.as_os_str().to_string_lossy().starts_with("wip-")) {
+                return Some("protects a wip.sh instance root (builds/wip-<instance>)".into());
+            }
+        }
+        if let Some(w) = self.whole_base.iter().find(|w| w.starts_with(p) || p.starts_with(w)) {
+            return Some(format!("protects {}", w.display()));
+        }
+        match &self.pins_canon {
+            Ok(v) => v
+                .iter()
+                .find(|w| w.starts_with(p) || p.starts_with(w))
+                .map(|w| format!("protects {}", w.display())),
+            Err(e) if p.starts_with(&self.caches) => {
+                Some(format!("evidence pins unreadable (fail closed): {e}"))
+            }
+            Err(_) => None,
+        }
+    }
+}
+
 struct LiveContext {
     db_refs: Vec<DbRef>,
+    worktree_tasks: HashMap<String, String>,
     units: Result<Vec<String>, String>,
     docker: DockerMountState,
-    /// Repo, state and cache roots (canonical): a mount at or above one of them keeps nothing.
+    /// Always-broad context roots (repo, state, cache roots; canonical).
     broad_roots: Vec<PathBuf>,
+    /// Scoped-broad roots (`caches/builds`, `work`; canonical): broad for stopped containers and
+    /// verified `cuteafd-placement-*` running containers, fail-closed for arbitrary running ones.
+    scoped_broad_roots: Vec<PathBuf>,
+    caches_root: PathBuf,
+    container_broad_mounts: ContainerMountMap,
+    mounts: Result<MountTable, String>,
     pr_heads: Option<Result<HashSet<String>, String>>,
     pins: Result<Vec<PathBuf>, String>,
+    hard_protected: HardProtectedCache,
     /// Changed within this long: in use (see `recent_window`).
     recent: Duration,
     /// What the placement-inputs publications use (#471), or why they could not be read.
-    publications: Result<PublicationRefs, String>,
+    /// `None` only when the caller's requested kinds cannot touch `caches_root`.
+    publications: Option<Result<PublicationRefs, String>>,
 }
 
 impl LiveContext {
     fn load(ws: &Workspace, conn: &Connection, probes: &Probes, want_prs: bool) -> Result<Self> {
+        Self::load_with_options(ws, conn, probes, want_prs, true)
+    }
+
+    fn load_for_kinds(ws: &Workspace, conn: &Connection, probes: &Probes, kinds: &[&str]) -> Result<Self> {
+        let want_prs = kinds.contains(&"worktrees");
+        let want_publications = kinds.iter().any(|k| matches!(*k, "builds" | "task-caches"));
+        Self::load_with_options(ws, conn, probes, want_prs, want_publications)
+    }
+
+    fn load_with_options(
+        ws: &Workspace,
+        conn: &Connection,
+        probes: &Probes,
+        want_prs: bool,
+        want_publications: bool,
+    ) -> Result<Self> {
+        let canon = |p: &Path| p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
+        let repo_canon = canon(&ws.repo_root);
+        let state_canon = canon(&ws.state_dir);
+        let caches_canon = canon(&ws.caches_dir);
+        let builds_dir = caches_canon.join("builds");
+        let builds_canon = canon(&builds_dir);
+        let work_canon = canon(&ws.work_dir);
+        let broad_roots = vec![repo_canon, state_canon, caches_canon.clone()];
+        let scoped_broad_roots = vec![builds_canon, work_canon];
+        let docker = live_docker_containers(&probes.docker);
+        let container_broad_mounts = running_container_broad_mounts(&docker, &broad_roots, &scoped_broad_roots);
+        let pins = load_pins(&ws.caches_dir);
+        let hard_protected = HardProtectedCache::new(ws, &pins);
+        let mounts = MountTable::load().map_err(|e| format!("{e:#}"));
         Ok(Self {
             db_refs: load_db_refs(ws, conn)?,
+            worktree_tasks: load_worktree_tasks(conn)?,
             units: active_user_units(&probes.systemctl),
-            docker: live_docker_bind_sources(&probes.docker),
-            broad_roots: [&ws.repo_root, &ws.state_dir, &ws.caches_dir].iter().map(|p| p.canonicalize().unwrap_or_else(|_| p.to_path_buf())).collect(),
+            docker,
+            broad_roots,
+            scoped_broad_roots,
+            caches_root: caches_canon,
+            container_broad_mounts,
+            mounts,
             pr_heads: (want_prs && ws.config.github.enabled).then(|| open_pr_heads(ws, &probes.gh)),
-            pins: load_pins(&ws.caches_dir),
+            pins,
+            hard_protected,
             recent: RECENT_MAX,
-            publications: load_publication_refs(&ws.caches_dir),
+            publications: want_publications.then(|| load_publication_refs(&ws.caches_dir)),
         })
+    }
+
+    /// Cheap local-only refresh right before removing a single candidate: reloads SQLite refs,
+    /// `worktrees` task slugs, `evidence-pins.json`, and `/proc/self/mountinfo` without repeating
+    /// external probes (`docker`, `systemctl`, `gh`) or multi-gigabyte `INPUTS.json` scans.
+    fn refresh_local_fast(&mut self, ws: &Workspace, conn: &Connection) -> Result<()> {
+        self.db_refs = load_db_refs(ws, conn)?;
+        self.worktree_tasks = load_worktree_tasks(conn)?;
+        self.pins = load_pins(&ws.caches_dir);
+        self.hard_protected.update_pins(&self.pins);
+        self.mounts = MountTable::load().map_err(|e| format!("{e:#}"));
+        Ok(())
     }
 
     /// The same checks, with the recent-change window of a cleanup of paths untouched for `older_hours`.
@@ -559,30 +922,51 @@ impl LiveContext {
     }
 
     /// Every rule except the `/proc` scan, which `add_pid_reasons` runs once for many paths.
-    fn candidate(&self, ws: &Workspace, conn: &Connection, kind: &str, path: &Path, owner: Option<String>) -> Candidate {
+    fn candidate(&self, _ws: &Workspace, _conn: &Connection, kind: &str, path: &Path, owner: Option<String>) -> Candidate {
+        self.eval_candidate(kind, path, owner, None)
+            .expect("eval_candidate without min_age_secs always returns Some")
+    }
+
+    /// Thread-safe candidate evaluation (no `&Connection` needed). When `min_age_secs` is `Some(cut)`,
+    /// paths whose `scan_tree` succeeded with `age < cut` return `None` before running expensive
+    /// submodule-git or publication-hash checks (since `candidates()` filters them out anyway).
+    fn eval_candidate(
+        &self,
+        kind: &str,
+        path: &Path,
+        owner: Option<String>,
+        min_age_secs: Option<u64>,
+    ) -> Option<Candidate> {
         let canon = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
         let ps = canon.display().to_string();
         let mut reasons = Vec::new();
-        if let Some(r) = hard_protected(ws, &self.pins, &canon) {
+        if let Some(r) = self.hard_protected.check(&canon) {
             reasons.push(format!("hard-protected: {r}"));
         }
         let (bytes, age) = match scan_tree(&canon) {
             Ok((bytes, newest)) => {
-                let age = SystemTime::now().duration_since(newest).unwrap_or_default();
-                if age < self.recent {
-                    reasons.push(format!("modified {} min ago (within {} h)", age.as_secs() / 60, self.recent.as_secs() / 3600));
+                let age_dur = SystemTime::now().duration_since(newest).unwrap_or_default();
+                let age = age_dur.as_secs();
+                if let Some(cut) = min_age_secs {
+                    if age < cut {
+                        return None;
+                    }
                 }
-                (bytes, age.as_secs())
+                if age_dur < self.recent {
+                    reasons.push(format!("modified {} min ago (within {} h)", age / 60, self.recent.as_secs() / 3600));
+                }
+                (bytes, age)
             }
             Err(e) => {
                 reasons.push(format!("cannot scan tree (fail closed): {e}"));
                 (0, 0)
             }
         };
-        if canon.starts_with(&self.broad_roots[2]) {
+        if canon.starts_with(&self.caches_root) {
             match &self.publications {
-                Ok(refs) => reasons.extend(refs.reasons(&canon)),
-                Err(e) => reasons.push(format!("placement-inputs publications could not be read (fail closed): {e}")),
+                Some(Ok(refs)) => reasons.extend(refs.reasons(&canon)),
+                Some(Err(e)) => reasons.push(format!("placement-inputs publications could not be read (fail closed): {e}")),
+                None => reasons.push("placement-inputs publications were not loaded (fail closed)".into()),
             }
         }
         let (mut branch, mut task, mut notes) = (None, None, Vec::new());
@@ -601,9 +985,10 @@ impl LiveContext {
                     }
                 }
             }
-            task = conn
-                .query_row("SELECT task_slug FROM worktrees WHERE path = ?1", params![ps], |r| r.get::<_, String>(0))
-                .ok()
+            task = self
+                .worktree_tasks
+                .get(&ps)
+                .cloned()
                 .or_else(|| canon.file_name().map(|n| n.to_string_lossy().into_owned()));
         }
         for r in &self.db_refs {
@@ -625,22 +1010,28 @@ impl LiveContext {
             Err(e) => reasons.push(format!("systemd user-unit check failed (fail closed): {e}")),
         }
         match &self.docker {
-            DockerMountState::Mounts(ms) => {
-                reasons.extend(ms.iter().filter_map(|m| container_mount_reason(m, &canon, &self.broad_roots)));
+            DockerMountState::Containers(cs) => {
+                for c in cs {
+                    reasons.extend(container_reasons(c, &canon, &ps, &self.broad_roots, &self.scoped_broad_roots));
+                }
             }
             DockerMountState::Unavailable(e) => reasons.push(format!("container check failed (fail closed): {e}")),
         }
-        match mounts_overlapping_path(&canon) {
-            Ok(v) if !v.is_empty() => reasons.push(format!("overlapping mount(s): {}", v.join(", "))),
-            Ok(_) => {}
-            Err(e) => reasons.push(format!("mount check failed (fail closed): {e:#}")),
+        match &self.mounts {
+            Ok(table) => {
+                let v = table.overlapping_canon_path(&canon);
+                if !v.is_empty() {
+                    reasons.push(format!("overlapping mount(s): {}", v.join(", ")));
+                }
+            }
+            Err(e) => reasons.push(format!("mount check failed (fail closed): {e}")),
         }
         match (&branch, &self.pr_heads) {
             (Some(b), Some(Ok(heads))) if heads.contains(b) => reasons.push(format!("head of an open PR ({b})")),
             (Some(_), Some(Err(e))) => reasons.push(format!("open-PR check failed (fail closed): {e}")),
             _ => {}
         }
-        Candidate { kind: kind.into(), path: ps, bytes, age, owner, branch, live: !reasons.is_empty(), live_reasons: reasons, notes }
+        Some(Candidate { kind: kind.into(), path: ps, bytes, age, owner, branch, live: !reasons.is_empty(), live_reasons: reasons, notes })
     }
 }
 
@@ -691,11 +1082,167 @@ impl PublicationRefs {
     }
 }
 
+fn gc_worker_threads(items: usize) -> usize {
+    if items <= 1 {
+        return 1;
+    }
+    let cpus = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
+    cpus.clamp(1, 8).min(items)
+}
+
+/// Stream-parse one `INPUTS.json` without materializing a full `serde_json::Value` DOM
+/// (each publication `INPUTS.json` can exceed 250 MiB due to `program_records`).
+/// Preserves exact validation semantics: rejects invalid JSON / trailing tokens, validates
+/// `pmul_aot_inputs` as an object of 64-hex sha256 strings, and collects every unique absolute
+/// string value anywhere in the document.
+fn parse_inputs_json_file(path: &Path) -> Result<Option<(Vec<(String, String)>, HashSet<String>)>, String> {
+    use serde::de::{self, DeserializeSeed, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
+    use std::io::BufReader;
+
+    let file = match std::fs::File::open(path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("{}: {e}", path.display())),
+    };
+    let reader = BufReader::with_capacity(256 * 1024, file);
+
+    struct AbsPathCollector<'a>(&'a mut HashSet<String>);
+    impl<'de> DeserializeSeed<'de> for &mut AbsPathCollector<'_> {
+        type Value = ();
+        fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<(), D::Error> {
+            d.deserialize_any(self)
+        }
+    }
+    impl<'de> Visitor<'de> for &mut AbsPathCollector<'_> {
+        type Value = ();
+        fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+            f.write_str("any JSON value")
+        }
+        fn visit_bool<E>(self, _: bool) -> Result<(), E> { Ok(()) }
+        fn visit_i64<E>(self, _: i64) -> Result<(), E> { Ok(()) }
+        fn visit_u64<E>(self, _: u64) -> Result<(), E> { Ok(()) }
+        fn visit_f64<E>(self, _: f64) -> Result<(), E> { Ok(()) }
+        fn visit_unit<E>(self) -> Result<(), E> { Ok(()) }
+        fn visit_str<E>(self, v: &str) -> Result<(), E> {
+            if v.starts_with('/') && !self.0.contains(v) {
+                self.0.insert(v.to_owned());
+            }
+            Ok(())
+        }
+        fn visit_string<E>(self, v: String) -> Result<(), E> {
+            if v.starts_with('/') {
+                self.0.insert(v);
+            }
+            Ok(())
+        }
+        fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
+            while seq.next_element_seed(&mut *self)?.is_some() {}
+            Ok(())
+        }
+        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
+            while map.next_key::<IgnoredAny>()?.is_some() {
+                map.next_value_seed(&mut *self)?;
+            }
+            Ok(())
+        }
+    }
+
+    struct PmulSeed<'a>(&'a mut Vec<(String, String)>);
+    impl<'de> DeserializeSeed<'de> for PmulSeed<'_> {
+        type Value = ();
+        fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<(), D::Error> {
+            d.deserialize_any(self)
+        }
+    }
+    impl<'de> Visitor<'de> for PmulSeed<'_> {
+        type Value = ();
+        fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+            f.write_str("pmul_aot_inputs object")
+        }
+        fn visit_bool<E: de::Error>(self, _: bool) -> Result<(), E> { Err(E::custom("pmul_aot_inputs is not an object")) }
+        fn visit_i64<E: de::Error>(self, _: i64) -> Result<(), E> { Err(E::custom("pmul_aot_inputs is not an object")) }
+        fn visit_u64<E: de::Error>(self, _: u64) -> Result<(), E> { Err(E::custom("pmul_aot_inputs is not an object")) }
+        fn visit_f64<E: de::Error>(self, _: f64) -> Result<(), E> { Err(E::custom("pmul_aot_inputs is not an object")) }
+        fn visit_unit<E: de::Error>(self) -> Result<(), E> { Err(E::custom("pmul_aot_inputs is not an object")) }
+        fn visit_str<E: de::Error>(self, _: &str) -> Result<(), E> { Err(E::custom("pmul_aot_inputs is not an object")) }
+        fn visit_seq<A: SeqAccess<'de>>(self, _: A) -> Result<(), A::Error> { Err(de::Error::custom("pmul_aot_inputs is not an object")) }
+        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
+            while let Some((key, val)) = map.next_entry::<String, serde_json::Value>()? {
+                let Some(sha) = val.as_str().filter(|h| h.len() == 64 && h.chars().all(|c| c.is_ascii_hexdigit())) else {
+                    return Err(de::Error::custom(format!("pmul_aot_inputs.{key} is not a sha256")));
+                };
+                self.0.push((key, sha.to_ascii_lowercase()));
+            }
+            Ok(())
+        }
+    }
+
+    struct RootSeed<'a> {
+        pmul: &'a mut Vec<(String, String)>,
+        abs: &'a mut HashSet<String>,
+    }
+    impl<'de> DeserializeSeed<'de> for RootSeed<'_> {
+        type Value = ();
+        fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<(), D::Error> {
+            d.deserialize_any(self)
+        }
+    }
+    impl<'de> Visitor<'de> for RootSeed<'_> {
+        type Value = ();
+        fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+            f.write_str("INPUTS.json root")
+        }
+        fn visit_bool<E>(self, _: bool) -> Result<(), E> { Ok(()) }
+        fn visit_i64<E>(self, _: i64) -> Result<(), E> { Ok(()) }
+        fn visit_u64<E>(self, _: u64) -> Result<(), E> { Ok(()) }
+        fn visit_f64<E>(self, _: f64) -> Result<(), E> { Ok(()) }
+        fn visit_unit<E>(self) -> Result<(), E> { Ok(()) }
+        fn visit_str<E>(self, v: &str) -> Result<(), E> {
+            if v.starts_with('/') && !self.abs.contains(v) {
+                self.abs.insert(v.to_owned());
+            }
+            Ok(())
+        }
+        fn visit_string<E>(self, v: String) -> Result<(), E> {
+            if v.starts_with('/') {
+                self.abs.insert(v);
+            }
+            Ok(())
+        }
+        fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
+            let mut col = AbsPathCollector(self.abs);
+            while seq.next_element_seed(&mut col)?.is_some() {}
+            Ok(())
+        }
+        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
+            let mut col = AbsPathCollector(self.abs);
+            while let Some(key) = map.next_key::<String>()? {
+                if key == "pmul_aot_inputs" {
+                    self.pmul.clear();
+                    map.next_value_seed(PmulSeed(self.pmul))?;
+                } else {
+                    map.next_value_seed(&mut col)?;
+                }
+            }
+            Ok(())
+        }
+    }
+
+    let mut pmul = Vec::new();
+    let mut abs = HashSet::new();
+    let mut de = serde_json::Deserializer::from_reader(reader);
+    RootSeed { pmul: &mut pmul, abs: &mut abs }
+        .deserialize(&mut de)
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    de.end().map_err(|e| format!("{}: {e}", path.display()))?;
+    Ok(Some((pmul, abs)))
+}
+
 /// Reads every publication in the stores under `caches/builds`. A store that is missing has none; a
 /// store, publication or `INPUTS.json` that cannot be read is an error, so cleanup keeps cache folders.
 fn load_publication_refs(caches: &Path) -> Result<PublicationRefs, String> {
     let caches = caches.canonicalize().unwrap_or_else(|_| caches.to_path_buf());
-    let mut refs = PublicationRefs::default();
+    let mut jobs: Vec<(PathBuf, String)> = Vec::new();
     for store in PUBLICATION_STORES {
         let dir = caches.join("builds").join(store);
         let current = std::fs::read_link(dir.join("current")).ok().and_then(|t| t.file_name().map(|n| n.to_string_lossy().into_owned()));
@@ -704,48 +1251,63 @@ fn load_publication_refs(caches: &Path) -> Result<PublicationRefs, String> {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
             Err(e) => return Err(format!("{}: {e}", dir.display())),
         };
+        let mut store_jobs = Vec::new();
         for entry in entries {
             let entry = entry.map_err(|e| format!("{}: {e}", dir.display()))?;
             if !entry.file_type().map_err(|e| format!("{}: {e}", entry.path().display()))?.is_dir() {
                 continue;
             }
-            let inputs = entry.path().join("INPUTS.json");
-            let raw = match std::fs::read(&inputs) {
-                Ok(raw) => raw,
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-                Err(e) => return Err(format!("{}: {e}", inputs.display())),
-            };
-            let v: serde_json::Value = serde_json::from_slice(&raw).map_err(|e| format!("{}: {e}", inputs.display()))?;
             let name = entry.file_name().to_string_lossy().into_owned();
             let by = format!("{store}/{name}{}", if current.as_deref() == Some(name.as_str()) { " (current)" } else { "" });
-            // Omitted: nothing recorded. Present, it must be an object of sha256 strings.
-            if let Some(recorded) = v.get("pmul_aot_inputs") {
-                let Some(m) = recorded.as_object() else {
-                    return Err(format!("{}: pmul_aot_inputs is not an object", inputs.display()));
-                };
-                for (key, sha) in m {
-                    let Some(sha) = sha.as_str().filter(|h| h.len() == 64 && h.chars().all(|c| c.is_ascii_hexdigit())) else {
-                        return Err(format!("{}: pmul_aot_inputs.{key} is not a sha256", inputs.display()));
-                    };
-                    refs.shas.entry(sha.to_ascii_lowercase()).or_insert_with(|| format!("{by} (pmul_aot_inputs.{key})"));
-                }
-            }
-            let mut stack = vec![&v];
-            while let Some(x) = stack.pop() {
-                match x {
-                    serde_json::Value::String(t) if Path::new(t).is_absolute() => {
-                        // As written (it may no longer exist) and resolved (through any symlink, such as
-                        // caches/builds/<alias> -> <packet>): either one inside the cache root counts.
-                        let p = Path::new(t);
-                        for q in [Some(p.to_path_buf()), resolve_existing_prefix(p)].into_iter().flatten() {
-                            if q.starts_with(&caches) && !refs.paths.iter().any(|(r, _)| *r == q) {
-                                refs.paths.push((q, by.clone()));
-                            }
-                        }
+            store_jobs.push((entry.path().join("INPUTS.json"), by));
+        }
+        store_jobs.sort_by(|a, b| a.0.cmp(&b.0));
+        jobs.extend(store_jobs);
+    }
+
+    type ParsedJob = Result<Option<(Vec<(String, String)>, HashSet<String>)>, String>;
+    let workers = gc_worker_threads(jobs.len());
+    let parsed: Vec<ParsedJob> = if workers <= 1 {
+        jobs.iter().map(|(p, _)| parse_inputs_json_file(p)).collect()
+    } else {
+        let next = AtomicUsize::new(0);
+        let slots: Vec<std::sync::Mutex<Option<ParsedJob>>> = (0..jobs.len()).map(|_| std::sync::Mutex::new(None)).collect();
+        std::thread::scope(|s| {
+            for _ in 0..workers {
+                s.spawn(|| loop {
+                    let idx = next.fetch_add(1, Ordering::Relaxed);
+                    if idx >= jobs.len() {
+                        break;
                     }
-                    serde_json::Value::Array(a) => stack.extend(a),
-                    serde_json::Value::Object(o) => stack.extend(o.values()),
-                    _ => {}
+                    let res = parse_inputs_json_file(&jobs[idx].0);
+                    *slots[idx].lock().unwrap_or_else(|e| e.into_inner()) = Some(res);
+                });
+            }
+        });
+        slots.into_iter().map(|m| m.into_inner().unwrap_or_else(|e| e.into_inner()).expect("slot populated")).collect()
+    };
+
+    let mut refs = PublicationRefs::default();
+    let mut seen_paths: HashSet<PathBuf> = HashSet::new();
+    let mut resolved_cache: HashMap<String, Option<PathBuf>> = HashMap::new();
+    for ((_, by), res) in jobs.into_iter().zip(parsed.into_iter()) {
+        let Some((pmul, abs_strings)) = res? else {
+            continue;
+        };
+        for (key, sha) in pmul {
+            refs.shas.entry(sha).or_insert_with(|| format!("{by} (pmul_aot_inputs.{key})"));
+        }
+        let mut sorted_abs: Vec<String> = abs_strings.into_iter().collect();
+        sorted_abs.sort();
+        for t in sorted_abs {
+            let p = PathBuf::from(&t);
+            let resolved = resolved_cache
+                .entry(t)
+                .or_insert_with(|| resolve_existing_prefix(&p))
+                .clone();
+            for q in [Some(p), resolved].into_iter().flatten() {
+                if q.starts_with(&caches) && seen_paths.insert(q.clone()) {
+                    refs.paths.push((q, by.clone()));
                 }
             }
         }
@@ -786,7 +1348,10 @@ fn recorded_files(root: &Path, shas: &std::collections::HashMap<String, String>)
             if kind.is_dir() && depth + 1 < RECORDED_FILE_DEPTH {
                 stack.push((path, depth + 1));
             } else if kind.is_file() && path.extension().is_some_and(|e| e == "json") && entry.metadata()?.len() <= RECORDED_FILE_MAX_BYTES {
-                let sha = format!("{:x}", Sha256::digest(std::fs::read(&path)?));
+                let mut file = std::fs::File::open(&path)?;
+                let mut hasher = Sha256::new();
+                std::io::copy(&mut file, &mut hasher)?;
+                let sha = format!("{:x}", hasher.finalize());
                 if let Some(by) = shas.get(&sha) {
                     hits.push((path, by.clone()));
                 }
@@ -797,10 +1362,11 @@ fn recorded_files(root: &Path, shas: &std::collections::HashMap<String, String>)
     Ok(hits)
 }
 
-/// Live processes with their cwd, root, exe or an open file under each candidate (one `/proc` pass).
-fn add_pid_reasons(cands: &mut [Candidate]) {
+/// Live processes with their cwd, root, exe or an open file under each candidate (one `/proc` pass),
+/// also translating container-internal paths opened through broad bind mounts.
+fn add_pid_reasons(cands: &mut [Candidate], container_mounts: &ContainerMountMap) {
     let paths: Vec<PathBuf> = cands.iter().filter(|c| c.kind != "kache").map(|c| PathBuf::from(&c.path)).collect();
-    let scan = pids_using_paths_strict(&paths);
+    let scan = pids_using_paths_strict_with_container_mounts(&paths, container_mounts);
     for c in cands.iter_mut().filter(|c| c.kind != "kache") {
         match &scan {
             Ok(map) => {
@@ -815,17 +1381,30 @@ fn add_pid_reasons(cands: &mut [Candidate]) {
     }
 }
 
+fn load_worktree_tasks(conn: &Connection) -> Result<HashMap<String, String>> {
+    let mut stmt = conn.prepare("SELECT path, task_slug FROM worktrees WHERE task_slug IS NOT NULL AND task_slug != ''")?;
+    let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+    let mut map = HashMap::new();
+    for row in rows {
+        let (path, slug) = row?;
+        let canon = Path::new(&path).canonicalize().map(|p| p.display().to_string()).unwrap_or_else(|_| path.clone());
+        map.insert(canon, slug.clone());
+        map.entry(path).or_insert(slug);
+    }
+    Ok(map)
+}
+
 fn load_db_refs(ws: &Workspace, conn: &Connection) -> Result<Vec<DbRef>> {
-    let abs = |raw: String| {
+    let abs_from = |base: &Path, raw: String| {
         let p = PathBuf::from(raw);
-        let p = if p.is_absolute() { p } else { ws.repo_root.join(p) };
+        let p = if p.is_absolute() { p } else { base.join(p) };
         p.canonicalize().unwrap_or(p)
     };
     let queries = [
         ("item", "SELECT CAST(id AS TEXT), worktree_path, NULL, branch, NULL, NULL FROM items WHERE status NOT IN ('done', 'cancelled')"),
         ("merge", "SELECT CAST(id AS TEXT), NULL, NULL, branch, NULL, NULL FROM merges WHERE status IN ('pending', 'testing', 'approved')"),
         ("review", "SELECT CAST(id AS TEXT), artifact_path, NULL, branch, NULL, NULL FROM reviews WHERE status IN ('pending', 'in_progress', 'changes_requested')"),
-        ("job", "SELECT CAST(id AS TEXT), workdir, NULL, NULL, NULL, command FROM jobs WHERE status IN ('running', 'staging', 'dispatching')"),
+        ("job", "SELECT CAST(id AS TEXT), workdir, log_path, NULL, NULL, command FROM jobs WHERE status IN ('running', 'staging', 'dispatching')"),
         ("lease", "SELECT CAST(t.seq AS TEXT), j1.workdir, j2.workdir, t.branch, t.task, t.command FROM resource_tickets t
                    LEFT JOIN jobs j1 ON j1.id = t.job_id LEFT JOIN jobs j2 ON j2.id = t.fenced_job_id WHERE t.state IN ('queued', 'held')"),
         ("subagent", "SELECT id, worktree_path, NULL, NULL, NULL, NULL FROM subagents WHERE status = 'running'"),
@@ -839,9 +1418,17 @@ fn load_db_refs(ws: &Workspace, conn: &Connection) -> Result<Vec<DbRef>> {
         })?;
         for row in rows {
             let (id, p1, p2, branch, task, text) = row?;
+            let mut paths = Vec::new();
+            if let Some(p) = p1.filter(|s| !s.is_empty()) {
+                paths.push(abs_from(&ws.repo_root, p));
+            }
+            if let Some(p) = p2.filter(|s| !s.is_empty()) {
+                let base = if label == "job" { &ws.work_dir } else { &ws.repo_root };
+                paths.push(abs_from(base, p));
+            }
             out.push(DbRef {
                 label: format!("active {label} #{id}"),
-                paths: [p1, p2].into_iter().flatten().filter(|p| !p.is_empty()).map(abs).collect(),
+                paths,
                 branch: branch.filter(|b| !b.is_empty()),
                 task: task.filter(|t| !t.is_empty()),
                 text: text.unwrap_or_default(),
@@ -851,10 +1438,20 @@ fn load_db_refs(ws: &Workspace, conn: &Connection) -> Result<Vec<DbRef>> {
     Ok(out)
 }
 
-/// True if `text` names `path` itself or something inside it (not a sibling sharing a prefix).
+fn is_path_word_char(c: char) -> bool {
+    c.is_alphanumeric() || "-_.".contains(c)
+}
+
+/// True if `text` names `path` itself or something inside it (not a sibling sharing a prefix or
+/// a longer path ending with `path`).
 fn mentions(text: &str, path: &str) -> bool {
+    if path.is_empty() {
+        return false;
+    }
     text.match_indices(path).any(|(i, _)| {
-        !matches!(text[i + path.len()..].chars().next(), Some(c) if c.is_alphanumeric() || "-_.".contains(c))
+        let left_ok = !matches!(text[..i].chars().next_back(), Some(c) if is_path_word_char(c));
+        let right_ok = !matches!(text[i + path.len()..].chars().next(), Some(c) if is_path_word_char(c));
+        left_ok && right_ok
     })
 }
 
@@ -934,60 +1531,56 @@ fn load_pins(caches: &Path) -> Result<Vec<PathBuf>, String> {
 
 /// Why `p` (canonical) may never be removed, even with `--force`.
 fn hard_protected(ws: &Workspace, pins: &Result<Vec<PathBuf>, String>, p: &Path) -> Option<String> {
-    let canon = |x: &Path| x.canonicalize().unwrap_or_else(|_| x.to_path_buf());
-    let (state, peers, caches, data) = (canon(&ws.state_dir), canon(&ws.peers_dir), canon(&ws.caches_dir), canon(&ws.data_dir));
-    if !p.starts_with(&state) || p == state {
-        return Some(format!("outside {}", state.display()));
-    }
-    // Anchors: never removed and never contained in a removed path.
-    for a in [&ws.repo_root, &ws.peers_dir, &ws.caches_dir, &ws.work_dir, &ws.data_dir, &ws.db_path, &ws.config_path, &ws.sessions_path] {
-        if canon(a).starts_with(p) {
-            return Some(format!("contains {}", a.display()));
-        }
-    }
-    // Under peers/ only `<peer>/tasks/<task>` subtrees may go; every `<peer>/main` is kept.
-    if let Ok(rel) = p.strip_prefix(&peers) {
-        let comps: Vec<_> = rel.components().collect();
-        if comps.len() < 3 || comps[1].as_os_str() != "tasks" {
-            return Some(format!("only {}/<peer>/tasks/<task> may be removed", peers.display()));
-        }
-    }
-    // Whole subtrees: never removed, inside or around.
-    let mut whole = vec![state.join("rollout-backups"), state.join("secrets"), data.join("gc-archive")];
-    whole.extend(PROTECTED_BUILD_STORES.iter().map(|s| caches.join("builds").join(s)));
-    whole.extend(SHARED_CACHE_STORES.iter().filter(|s| !matches!(**s, "builds" | "wip-run" | "kache")).map(|s| caches.join(s)));
-    if let Ok(rel) = p.strip_prefix(caches.join("builds")) {
-        if rel.components().next().is_some_and(|c| c.as_os_str().to_string_lossy().starts_with("pmul399-")) {
-            return Some("protects frozen PMUL packet (#670)".into());
-        }
-        if rel.components().next().is_some_and(|c| c.as_os_str().to_string_lossy().starts_with("wip-")) {
-            return Some("protects a wip.sh instance root (builds/wip-<instance>)".into());
-        }
-    }
-    match pins {
-        Ok(v) => whole.extend(v.iter().cloned()),
-        Err(e) if p.starts_with(&caches) => return Some(format!("evidence pins unreadable (fail closed): {e}")),
-        Err(_) => {}
-    }
-    whole.into_iter().map(|w| canon(&w)).find(|w| w.starts_with(p) || p.starts_with(w)).map(|w| format!("protects {}", w.display()))
+    HardProtectedCache::new(ws, pins).check(p)
 }
 
-/// (allocated bytes with hard links counted once, newest mtime) without following symlinks or
-/// crossing into other filesystems (the mount rule reports those).
+fn is_cargo_target_dir_name(name: &std::ffi::OsStr) -> bool {
+    let s = name.to_string_lossy();
+    s == "target" || s.starts_with("target-")
+}
+
+/// (allocated bytes with hard links counted once, newest activity mtime) without following
+/// symlinks or crossing into other filesystems (the mount rule reports those).
+///
+/// Outside Cargo `target*/` subtrees, both non-directory entries and directory `st_mtime` count
+/// toward activity age, so newly created directories populated with preserved-mtime copies
+/// (`cp -p`, `shutil.copy2`, hardlinks) stay protected during the grace window. Inside Cargo
+/// `target`/`target-*` subtrees (where `kache target-cleanup` unlinks stale artifacts and bumps
+/// parent directory `st_mtime`), only non-directory entries update activity age.
 fn scan_tree(root: &Path) -> std::io::Result<(u64, SystemTime)> {
     use std::os::unix::fs::MetadataExt;
-    let root_dev = std::fs::symlink_metadata(root)?.dev();
-    let (mut bytes, mut newest, mut seen) = (0u64, SystemTime::UNIX_EPOCH, HashSet::new());
-    let mut stack = vec![root.to_path_buf()];
-    while let Some(p) = stack.pop() {
-        let m = std::fs::symlink_metadata(&p)?;
-        newest = newest.max(m.modified()?);
-        if m.nlink() <= 1 || seen.insert((m.dev(), m.ino())) {
-            bytes += m.blocks() * 512;
-        }
-        if m.is_dir() && m.dev() == root_dev {
-            for e in std::fs::read_dir(&p)? {
-                stack.push(e?.path());
+    let root_meta = std::fs::symlink_metadata(root)?;
+    let root_dev = root_meta.dev();
+    let mut bytes = root_meta.blocks() * 512;
+    let mut newest = root_meta.modified()?;
+    if !root_meta.is_dir() {
+        return Ok((bytes, newest));
+    }
+    let mut seen: HashSet<(u64, u64)> = HashSet::new();
+    let mut stack = vec![(root.to_path_buf(), false)];
+    while let Some((dir, in_target_subtree)) = stack.pop() {
+        for entry in std::fs::read_dir(&dir)? {
+            let entry = entry?;
+            // On Unix, `DirEntry::metadata` uses `lstat` / `fstatat(AT_SYMLINK_NOFOLLOW)`
+            // and never follows symlinks.
+            let m = entry.metadata()?;
+            let mtime = m.modified()?;
+            if m.is_dir() {
+                let child_in_target = in_target_subtree || is_cargo_target_dir_name(&entry.file_name());
+                if !child_in_target && mtime > newest {
+                    newest = mtime;
+                }
+                bytes += m.blocks() * 512;
+                if m.dev() == root_dev {
+                    stack.push((entry.path(), child_in_target));
+                }
+            } else {
+                if mtime > newest {
+                    newest = mtime;
+                }
+                if m.nlink() <= 1 || seen.insert((m.dev(), m.ino())) {
+                    bytes += m.blocks() * 512;
+                }
             }
         }
     }
@@ -1103,16 +1696,43 @@ fn kache_candidate(ws: &Workspace, older_hours: u64) -> Option<Candidate> {
     Some(c)
 }
 
-fn candidates(ws: &Workspace, conn: &Connection, ctx: &LiveContext, kind: &str, older_hours: u64) -> Vec<Candidate> {
+fn candidates(ws: &Workspace, ctx: &LiveContext, kind: &str, older_hours: u64) -> Vec<Candidate> {
     if kind == "kache" {
         return kache_candidate(ws, older_hours).into_iter().collect();
     }
-    let mut out: Vec<Candidate> = kind_paths(ws, kind)
-        .into_iter()
-        .map(|(p, owner)| ctx.candidate(ws, conn, kind, &p, owner))
-        .filter(|c| c.age >= age_secs(older_hours) || c.live_reasons.iter().any(|r| r.starts_with("cannot scan")))
-        .collect();
-    add_pid_reasons(&mut out);
+    let paths = kind_paths(ws, kind);
+    let min_age = age_secs(older_hours);
+    let workers = gc_worker_threads(paths.len());
+    let mut out: Vec<Candidate> = if workers <= 1 {
+        paths
+            .into_iter()
+            .filter_map(|(p, owner)| ctx.eval_candidate(kind, &p, owner, Some(min_age)))
+            .collect()
+    } else {
+        let next = AtomicUsize::new(0);
+        let slots: Vec<std::sync::Mutex<Option<Candidate>>> =
+            (0..paths.len()).map(|_| std::sync::Mutex::new(None)).collect();
+        std::thread::scope(|s| {
+            for _ in 0..workers {
+                s.spawn(|| loop {
+                    let idx = next.fetch_add(1, Ordering::Relaxed);
+                    if idx >= paths.len() {
+                        break;
+                    }
+                    let (ref p, ref owner) = paths[idx];
+                    if let Some(cand) = ctx.eval_candidate(kind, p, owner.clone(), Some(min_age)) {
+                        *slots[idx].lock().unwrap_or_else(|e| e.into_inner()) = Some(cand);
+                    }
+                });
+            }
+        });
+        slots
+            .into_iter()
+            .filter_map(|m| m.into_inner().unwrap_or_else(|e| e.into_inner()))
+            .collect()
+    };
+    // All worker threads have joined before the single-pass `/proc` scan runs.
+    add_pid_reasons(&mut out, &ctx.container_broad_mounts);
     out
 }
 
@@ -1273,13 +1893,42 @@ pub fn age_words(hours: u64) -> String {
     }
 }
 
+/// Periodic full `LiveContext` refresh cadence during `apply` (external probes: `docker`,
+/// `systemctl`, `gh`, placement publications). Cheap local checks (`db_refs`, `evidence-pins.json`,
+/// `/proc/self/mountinfo`, targeted `scan_tree`, `/proc`) still run before every single deletion.
+const LIVE_CONTEXT_REFRESH_INTERVAL: Duration = Duration::from_secs(20);
+const LIVE_CONTEXT_REFRESH_BATCH: usize = 64;
+
+fn plan_with_context(
+    ws: &Workspace,
+    conn: &Connection,
+    host: &str,
+    kinds: &[&str],
+    older_hours: u64,
+    probes: &Probes,
+) -> Result<(Plan, LiveContext, Instant)> {
+    check_age(older_hours)?;
+    let started = Instant::now();
+    let ctx = LiveContext::load_for_kinds(ws, conn, probes, kinds)?.for_age(older_hours);
+    let ctx_loaded_at = Instant::now();
+    let categories = kinds
+        .iter()
+        .map(|k| (k.to_string(), candidates(ws, &ctx, k, older_hours)))
+        .collect();
+    let plan = Plan {
+        host: host.into(),
+        generated_at: now_iso(),
+        older_than_hours: older_hours,
+        duration_ms: started.elapsed().as_millis() as u64,
+        categories,
+    };
+    Ok((plan, ctx, ctx_loaded_at))
+}
+
 /// Read-only: candidates per kind with liveness reasons.
 pub fn plan(ws: &Workspace, conn: &Connection, host: &str, kinds: &[&str], older_hours: u64, probes: &Probes) -> Result<Plan> {
-    check_age(older_hours)?;
-    let started = std::time::Instant::now();
-    let ctx = LiveContext::load(ws, conn, probes, kinds.contains(&"worktrees"))?.for_age(older_hours);
-    let categories = kinds.iter().map(|k| (k.to_string(), candidates(ws, conn, &ctx, k, older_hours))).collect();
-    Ok(Plan { host: host.into(), generated_at: now_iso(), older_than_hours: older_hours, duration_ms: started.elapsed().as_millis() as u64, categories })
+    let (preview, _, _) = plan_with_context(ws, conn, host, kinds, older_hours, probes)?;
+    Ok(preview)
 }
 
 /// Removes non-live candidates, rechecking each one right before it goes.
@@ -1322,15 +1971,35 @@ pub fn plan_then_apply(ws: &Workspace, conn: &Connection, host: &str, kinds: &[&
 #[allow(clippy::too_many_arguments)]
 pub fn plan_then_apply_until(ws: &Workspace, conn: &Connection, host: &str, kinds: &[&str], older_hours: u64, actor: &Actor, probes: &Probes, plan_file: &Path,
                              deadline: Option<std::time::Instant>) -> Result<ApplyReport> {
+    check_age(older_hours)?;
     if kinds.is_empty() {
         bail!("gc --apply needs --kinds ({})", KINDS.join(","));
     }
-    let preview = plan(ws, conn, host, kinds, older_hours, probes)?;
+    let _lock = gc_lock(ws)?;
+    let (preview, ctx, ctx_loaded_at) = plan_with_context(ws, conn, host, kinds, older_hours, probes)?;
     write_atomic(plan_file, &serde_json::to_vec_pretty(&preview)?)?;
     let listed: HashSet<(String, String)> = preview.categories.iter()
         .flat_map(|(kind, cs)| cs.iter().filter(|c| !c.live).map(move |c| (kind.clone(), c.path.clone())))
         .collect();
-    apply_only(ws, conn, host, kinds, older_hours, actor, probes, Some(&listed), deadline)
+    let planned: Vec<(String, Vec<Candidate>)> = kinds
+        .iter()
+        .map(|k| ((*k).to_string(), preview.categories.get(*k).cloned().unwrap_or_default()))
+        .collect();
+    apply_planned(
+        ws,
+        conn,
+        host,
+        kinds,
+        older_hours,
+        actor,
+        probes,
+        planned,
+        ctx,
+        ctx_loaded_at,
+        Some(&listed),
+        deadline,
+        &mut |_, _| {},
+    )
 }
 
 /// Writes `out` whole or not at all (a temporary file beside it, then a rename).
@@ -1353,11 +2022,43 @@ fn apply_only(ws: &Workspace, conn: &Connection, host: &str, kinds: &[&str], old
         bail!("gc --apply needs --kinds ({})", KINDS.join(","));
     }
     let _lock = gc_lock(ws)?;
-    let ctx = LiveContext::load(ws, conn, probes, kinds.contains(&"worktrees"))?.for_age(older_hours);
+    let ctx = LiveContext::load_for_kinds(ws, conn, probes, kinds)?.for_age(older_hours);
+    let ctx_loaded_at = Instant::now();
+    let planned: Vec<(String, Vec<Candidate>)> = kinds
+        .iter()
+        .map(|k| ((*k).to_string(), candidates(ws, &ctx, k, older_hours)))
+        .collect();
+    apply_planned(ws, conn, host, kinds, older_hours, actor, probes, planned, ctx, ctx_loaded_at, only, deadline, &mut |_, _| {})
+}
+
+/// Executes removals from an already-evaluated candidate list while reusing `ctx` across deletions
+/// (refreshing external probes periodically rather than O(N) times) and running a targeted TOCTOU
+/// re-verification (fresh SQLite refs, pins, mountinfo, single-path `scan_tree`, `/proc`) right
+/// before each removal.
+#[allow(clippy::too_many_arguments)]
+fn apply_planned<F>(
+    ws: &Workspace,
+    conn: &Connection,
+    host: &str,
+    kinds: &[&str],
+    older_hours: u64,
+    actor: &Actor,
+    probes: &Probes,
+    planned: Vec<(String, Vec<Candidate>)>,
+    mut ctx: LiveContext,
+    mut ctx_loaded_at: Instant,
+    only: Option<&HashSet<(String, String)>>,
+    deadline: Option<Instant>,
+    before_recheck: &mut F,
+) -> Result<ApplyReport>
+where
+    F: FnMut(&Connection, &Candidate),
+{
     let mut rep = ApplyReport::default();
-    for kind in kinds {
-        for mut c in candidates(ws, conn, &ctx, kind, older_hours) {
-            if rep.deadline_reached || deadline.is_some_and(|d| std::time::Instant::now() >= d) {
+    let mut ops_since_refresh: usize = 0;
+    for (kind, cands) in planned {
+        for mut c in cands {
+            if rep.deadline_reached || deadline.is_some_and(|d| Instant::now() >= d) {
                 rep.deadline_reached = true;
                 break;
             }
@@ -1371,28 +2072,53 @@ fn apply_only(ws: &Workspace, conn: &Connection, host: &str, kinds: &[&str], old
                 rep.skipped.push(c);
                 continue;
             }
-            // Fresh context (DB, units, containers, PRs, pins) and checks right before removal.
-            let fresh = match LiveContext::load(ws, conn, probes, c.kind == "worktrees") {
-                Ok(f) => f.for_age(older_hours),
-                Err(e) => {
+            before_recheck(conn, &c);
+            // Periodically refresh full external probes (`docker`, `systemctl`, `gh`, publications);
+            // between refreshes, run a cheap local refresh (SQLite refs, pins, mountinfo) so
+            // removals scale linearly without O(N) external probe storms.
+            if ctx_loaded_at.elapsed() >= LIVE_CONTEXT_REFRESH_INTERVAL
+                || ops_since_refresh >= LIVE_CONTEXT_REFRESH_BATCH
+            {
+                match LiveContext::load_for_kinds(ws, conn, probes, kinds) {
+                    Ok(fresh) => {
+                        ctx = fresh.for_age(older_hours);
+                        ctx_loaded_at = Instant::now();
+                        ops_since_refresh = 0;
+                    }
+                    Err(e) => {
+                        rep.failed.push(serde_json::json!({"kind": c.kind, "path": c.path, "status": failure_status(&e), "error": format!("{e:#}")}));
+                        continue;
+                    }
+                }
+            } else if c.kind != "kache" {
+                if let Err(e) = ctx.refresh_local_fast(ws, conn) {
                     rep.failed.push(serde_json::json!({"kind": c.kind, "path": c.path, "status": failure_status(&e), "error": format!("{e:#}")}));
                     continue;
                 }
-            };
-            let c = if c.kind == "kache" { c } else {
-                let mut one = vec![fresh.candidate(ws, conn, kind, Path::new(&c.path), c.owner.clone())];
-                add_pid_reasons(&mut one);
+            }
+            // Targeted TOCTOU re-verification on ONLY this single candidate path right before delete.
+            let c = if c.kind == "kache" {
+                c
+            } else {
+                let mut one = vec![ctx.candidate(ws, conn, &kind, Path::new(&c.path), c.owner.clone())];
+                add_pid_reasons(&mut one, &ctx.container_broad_mounts);
                 one.remove(0)
             };
             if c.live || c.age < age_secs(older_hours) {
                 rep.skipped.push(c);
                 continue;
             }
-            match remove_candidate(ws, conn, host, &c, actor, false, &fresh.pins, older_hours) {
+            match remove_candidate(ws, conn, host, &c, actor, false, &ctx.pins, older_hours) {
                 // kache freed nothing: it is listed as skipped, with kache's own result, not as removed.
                 Ok(r) if r.kind == "kache" && r.bytes == 0 => rep.skipped.push(Candidate { bytes: 0, notes: r.notes, ..c }),
-                Ok(r) => rep.removed.push(r),
-                Err(e) => rep.failed.push(serde_json::json!({"kind": c.kind, "path": c.path, "status": failure_status(&e), "error": format!("{e:#}")})),
+                Ok(r) => {
+                    rep.removed.push(r);
+                    ops_since_refresh += 1;
+                }
+                Err(e) => {
+                    rep.failed.push(serde_json::json!({"kind": c.kind, "path": c.path, "status": failure_status(&e), "error": format!("{e:#}")}));
+                    ops_since_refresh += 1;
+                }
             }
         }
     }
@@ -1410,7 +2136,7 @@ pub fn remove_worktree(ws: &Workspace, conn: &Connection, target: &str, force: b
     let ctx = LiveContext::load(ws, conn, probes, true)?;
     let owner = resolved.strip_prefix(ws.peers_dir.canonicalize()?).ok().map(|r| r.display().to_string().replace("/tasks/", "/"));
     let mut one = vec![ctx.candidate(ws, conn, "worktrees", &resolved, owner.clone())];
-    add_pid_reasons(&mut one);
+    add_pid_reasons(&mut one, &ctx.container_broad_mounts);
     let mut c = one.remove(0);
     // Naming a worktree explicitly waives only the 24 h rule; every other reason still refuses.
     c.live_reasons.retain(|r| !is_recent_reason(r));
@@ -1454,7 +2180,7 @@ pub fn remove_worktree(ws: &Workspace, conn: &Connection, target: &str, force: b
                 }
             }
             if !build_cands.is_empty() {
-                add_pid_reasons(&mut build_cands);
+                add_pid_reasons(&mut build_cands, &ctx.container_broad_mounts);
                 for mut bc in build_cands {
                     // Explicit worktree removal waives only the 24 h recency check; any real
                     // liveness reason (running process/job/container/pin/item) still protects it.
@@ -2649,10 +3375,16 @@ mod tests {
         let root = ws.repo_root.canonicalize().unwrap();
         // Broad mounts keep nothing: a stopped or running container mounting the repo root (read-only,
         // as duel containers do), the state root, the cache root or a folder above them.
+        // Scoped-broad roots (`caches/builds`, `work`) keep nothing for stopped containers, while
+        // arbitrary unknown running containers fail closed and keep everything under them (B2).
+        let builds = ws.caches_dir.join("builds").canonicalize().unwrap();
         assert_eq!(container("stopped-repo", false, vec![root.clone()]), Vec::<String>::new());
+        assert_eq!(container("stopped-builds", false, vec![builds.clone()]), Vec::<String>::new());
         for (i, broad) in [root.clone(), ws.state_dir.clone(), ws.caches_dir.clone(), root.parent().unwrap().to_path_buf(), PathBuf::from("/")].into_iter().enumerate() {
             assert_eq!(container(&format!("running-broad-{i}"), true, vec![broad.clone()]), Vec::<String>::new(), "{}", broad.display());
         }
+        let r = container("running-unknown-builds", true, vec![builds.clone()]);
+        assert_eq!(r, vec![format!("container mount {} (running-unknown-builds 0123456789ab, running)", builds.display())]);
         // A running container mounting builds/x keeps it, and names itself; the same container with the
         // read-only repo-root mount as well still keeps it through the narrow mount only.
         let r = container("running-x", true, vec![x.clone()]);
@@ -2662,13 +3394,14 @@ mod tests {
         // A running container mounting builds/x/sub keeps builds/x (removing it would remove the mount).
         let r = container("running-sub", true, vec![sub.clone()]);
         assert_eq!(r, vec![format!("container mount {} (running-sub 0123456789ab, running)", sub.display())]);
-        // A stopped container keeps its own mount and what is under it, never a folder above it.
+        // A stopped container keeps its own narrow mount and what is under it, never a folder above it.
         assert_eq!(container("stopped-sub", false, vec![sub.clone()]), Vec::<String>::new());
         let r = container("stopped-x", false, vec![x.clone()]);
         assert_eq!(r, vec![format!("container mount {} (stopped-x 0123456789ab, stopped)", x.display())]);
-        let builds = ws.caches_dir.join("builds").canonicalize().unwrap();
-        let r = container("stopped-builds", false, vec![builds.clone()]);
-        assert_eq!(r, vec![format!("container mount {} (stopped-builds 0123456789ab, stopped)", builds.display())]);
+        let docker_stopped_x = fake_docker(&bin, "stopped-parent-x", &[("0123456789abcdef0123", "stopped-parent-x", false, vec![x.clone()])]);
+        let ctx_stopped_x = LiveContext::load(&ws, &conn, &Probes { docker: docker_stopped_x, ..quiet() }, false).unwrap();
+        let r_sub: Vec<String> = reasons(&ctx_stopped_x, &ws, &conn, "builds", &sub).into_iter().filter(|r| r.contains("container")).collect();
+        assert_eq!(r_sub, vec![format!("container mount {} (stopped-parent-x 0123456789ab, stopped)", x.display())]);
         // Unrelated mounts keep nothing.
         assert!(container("running-other", true, vec![t.path().join("elsewhere"), ws.caches_dir.join("builds/x-2")]).is_empty());
         // The whole plan: with only broad and stopped-above mounts, builds/x is a candidate again.
@@ -2799,5 +3532,449 @@ mod tests {
         remove_worktree(&ws, &conn, &wt2.display().to_string(), false, &actor, &quiet()).unwrap();
         assert!(!wt2.exists());
         assert!(b_busy.exists(), "build dir held by running job must NOT be deleted");
+    }
+
+    #[test]
+    fn test_item805_broad_builds_and_work_mounts_protect_active_targets_only() {
+        let _serial = one_at_a_time();
+        let (t, ws, conn) = scratch_ws(false);
+        let builds = ws.caches_dir.join("builds");
+        let scratch = ws.work_dir.join("scratch");
+        let make_old = |base: &Path, name: &str| {
+            let d = base.join(name);
+            std::fs::create_dir_all(d.join("sub")).unwrap();
+            std::fs::write(d.join("sub/a.bin"), "old").unwrap();
+            age(&d.join("sub/a.bin"), 10);
+            age(&d.join("sub"), 10);
+            age(&d, 10);
+            d.canonicalize().unwrap()
+        };
+        let unrelated = make_old(&builds, "unrelated-stale");
+        let sibling = make_old(&builds, "custom-staging-2");
+        let narrow_home = make_old(&builds, "container-home");
+        let arg_staging = make_old(&builds, "custom-staging");
+        let env_target = make_old(&builds, "env-target");
+        let host_ref = make_old(&builds, "host-ref-target");
+        let job_target = make_old(&builds, "job-target");
+        let job_log_target = make_old(&builds, "job-log-target");
+        let placement_inputs = make_old(&builds, "placement-inputs");
+        let v4_placement_inputs = make_old(&builds, "v4-placement-inputs");
+        let dev_targets = make_old(&builds, "dev-targets");
+        let wip_inst = make_old(&builds, "wip-abc");
+        let old_scratch = make_old(&scratch, "old-scratch");
+        let ref_scratch = make_old(&scratch, "ref-scratch");
+
+        let builds_canon = builds.canonicalize().unwrap();
+        let work_canon = ws.work_dir.canonicalize().unwrap();
+
+        // Active job referencing `job-target` by command and `job-log-target` by log_path.
+        conn.execute(
+            "INSERT INTO jobs (name, unit_name, host, peer_id, workdir, locks_json, command, log_path, exit_file, status, started_at, last_checked_at)
+             VALUES ('j', 'u-805', 'local', 'agy', '/', '[]', ?1, ?2, '/tmp/e', 'running', 't', 't')",
+            params![
+                format!("export CARGO_TARGET_DIR={}", job_target.display()),
+                job_log_target.join("run.log").display().to_string()
+            ],
+        )
+        .unwrap();
+
+        // Verified running `cuteafd-placement-*` export container (with `PEERSWARM_PLACEMENT_ADMISSION=`
+        // and WorkingDir outside `/opt/cuteafd-target`) mounting `caches/builds -> /opt/cuteafd-target`,
+        // `work -> work` (both scoped-broad) and `caches/builds/container-home -> /tmp/dev-home` (narrow).
+        let bin = t.path().join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let make_docker_probe = |label: &str, containers: serde_json::Value| -> Probes {
+            let json_path = bin.join(format!("{label}.json"));
+            std::fs::write(&json_path, serde_json::to_vec(&containers).unwrap()).unwrap();
+            let docker = fake(
+                &bin,
+                &format!("docker-{label}"),
+                &format!("case \"$1\" in ps) echo '602f8bf3620f';; inspect) cat '{}';; esac", json_path.display()),
+            );
+            Probes { docker, ..quiet() }
+        };
+
+        // B2 safety checks BEFORE applying:
+        // 1. Arbitrary/unknown RUNNING container mounting `caches/builds` or `work` MUST fail closed.
+        let unknown_running = make_docker_probe("unknown-running", serde_json::json!([{
+            "Id": "1111111111110000000000000000000000000000000000000000000000000000",
+            "Name": "/interactive-dev-shell",
+            "State": {"Status": "running", "Running": true},
+            "Config": {"Env": ["HOME=/tmp"], "WorkingDir": "/workspace/cuteafd"},
+            "Mounts": [
+                {"Type": "bind", "Source": builds_canon.display().to_string(), "Destination": "/opt/cuteafd-target"},
+                {"Type": "bind", "Source": work_canon.display().to_string(), "Destination": work_canon.display().to_string()},
+            ],
+        }]));
+        let p_unknown = plan(&ws, &conn, "h", &["builds", "tmp"], 3, &unknown_running).unwrap();
+        let u_build = p_unknown.categories["builds"].iter().find(|c| Path::new(&c.path) == unrelated).unwrap();
+        let u_tmp = p_unknown.categories["tmp"].iter().find(|c| Path::new(&c.path) == old_scratch).unwrap();
+        assert!(u_build.live && u_build.live_reasons.iter().any(|r| r.contains("container mount")), "{u_build:?}");
+        assert!(u_tmp.live && u_tmp.live_reasons.iter().any(|r| r.contains("container mount")), "{u_tmp:?}");
+
+        // 2. Running `cuteafd-placement-*` whose WorkingDir IS inside `/opt/cuteafd-target` MUST fail closed.
+        let wd_inside = make_docker_probe("placement-wd-inside", serde_json::json!([{
+            "Id": "2222222222220000000000000000000000000000000000000000000000000000",
+            "Name": "/cuteafd-placement-16449",
+            "State": {"Status": "running", "Running": true},
+            "Config": {
+                "Env": ["PEERSWARM_PLACEMENT_ADMISSION={\"workers\":1}"],
+                "WorkingDir": "/opt/cuteafd-target",
+            },
+            "Mounts": [
+                {"Type": "bind", "Source": builds_canon.display().to_string(), "Destination": "/opt/cuteafd-target"},
+            ],
+        }]));
+        let p_wd = plan(&ws, &conn, "h", &["builds"], 3, &wd_inside).unwrap();
+        let wd_build = p_wd.categories["builds"].iter().find(|c| Path::new(&c.path) == unrelated).unwrap();
+        assert!(wd_build.live && wd_build.live_reasons.iter().any(|r| r.contains("container mount")), "{wd_build:?}");
+
+        // 3. STOPPED container mounting `caches/builds` and `work` does NOT blanket-protect siblings,
+        // while a narrow mount on that stopped container still protects its source.
+        let stopped_broad = make_docker_probe("stopped-broad", serde_json::json!([{
+            "Id": "3333333333330000000000000000000000000000000000000000000000000000",
+            "Name": "/old-exited-dev",
+            "State": {"Status": "exited", "Running": false},
+            "Config": {"WorkingDir": "/opt/cuteafd-target"},
+            "Mounts": [
+                {"Type": "bind", "Source": builds_canon.display().to_string(), "Destination": "/opt/cuteafd-target"},
+                {"Type": "bind", "Source": work_canon.display().to_string(), "Destination": work_canon.display().to_string()},
+                {"Type": "bind", "Source": narrow_home.display().to_string(), "Destination": "/tmp/dev-home"},
+            ],
+        }]));
+        let p_stopped = plan(&ws, &conn, "h", &["builds", "tmp"], 3, &stopped_broad).unwrap();
+        assert!(!p_stopped.categories["builds"].iter().find(|c| Path::new(&c.path) == unrelated).unwrap().live);
+        assert!(!p_stopped.categories["tmp"].iter().find(|c| Path::new(&c.path) == old_scratch).unwrap().live);
+        assert!(p_stopped.categories["builds"].iter().find(|c| Path::new(&c.path) == narrow_home).unwrap().live);
+
+        // 4. Verified running `cuteafd-placement-*` with WorkingDir outside mount unlocks unrelated
+        // siblings while protecting every active/hard-protected target.
+        let probes = make_docker_probe("placement", serde_json::json!([{
+            "Id": "602f8bf3620f0000000000000000000000000000000000000000000000000000",
+            "Name": "/cuteafd-placement-16448",
+            "Path": "python3",
+            "Args": [
+                "scripts/build/export-placement-inputs.py",
+                "--output", "/opt/cuteafd-target/placement-inputs/cand-1",
+                "--staging", "/opt/cuteafd-target/custom-staging/out",
+                "--scratch", format!("{}/scratch/ref-scratch/work", work_canon.display()),
+            ],
+            "State": {"Status": "running", "Running": true},
+            "Config": {
+                "Env": [
+                    "PEERSWARM_PLACEMENT_ADMISSION={\"workers\":2}",
+                    "CUTEAFD_BUILD_ROOT=/opt/cuteafd-target",
+                    "CARGO_TARGET_DIR=/opt/cuteafd-target/env-target/sub",
+                    format!("HOST_INPUT={}", host_ref.display()),
+                ],
+                "WorkingDir": "/workspace/cuteafd",
+            },
+            "Mounts": [
+                {"Type": "bind", "Source": builds_canon.display().to_string(), "Destination": "/opt/cuteafd-target"},
+                {"Type": "bind", "Source": work_canon.display().to_string(), "Destination": work_canon.display().to_string()},
+                {"Type": "bind", "Source": narrow_home.display().to_string(), "Destination": "/tmp/dev-home"},
+            ],
+        }]));
+
+        let preview = plan(&ws, &conn, "h", &["builds", "tmp"], 3, &probes).unwrap();
+        let find = |kind: &str, p: &Path| {
+            preview.categories[kind]
+                .iter()
+                .find(|c| Path::new(&c.path) == p)
+                .unwrap_or_else(|| panic!("missing {kind} candidate {}", p.display()))
+        };
+
+        // Unrelated builds, prefix siblings, and unreferenced work/scratch MUST be removable!
+        assert!(!find("builds", &unrelated).live, "{:?}", find("builds", &unrelated).live_reasons);
+        assert!(!find("builds", &sibling).live, "{:?}", find("builds", &sibling).live_reasons);
+        assert!(!find("tmp", &old_scratch).live, "{:?}", find("tmp", &old_scratch).live_reasons);
+
+        // Active/protected targets MUST all stay live!
+        assert!(find("builds", &narrow_home).live_reasons.iter().any(|r| r.contains("container mount")));
+        assert!(find("builds", &arg_staging).live_reasons.iter().any(|r| r.contains("container ref /opt/cuteafd-target/custom-staging")));
+        assert!(find("builds", &env_target).live_reasons.iter().any(|r| r.contains("container ref /opt/cuteafd-target/env-target")));
+        assert!(find("builds", &host_ref).live_reasons.iter().any(|r| r.contains("container ref")));
+        assert!(find("builds", &job_target).live_reasons.iter().any(|r| r.contains("active job")));
+        assert!(find("builds", &job_log_target).live_reasons.iter().any(|r| r.contains("active job")));
+        assert!(find("builds", &placement_inputs).live_reasons.iter().any(|r| r.starts_with("hard-protected")));
+        assert!(find("builds", &v4_placement_inputs).live_reasons.iter().any(|r| r.starts_with("hard-protected")));
+        assert!(find("builds", &dev_targets).live_reasons.iter().any(|r| r.starts_with("hard-protected")));
+        assert!(find("builds", &wip_inst).live_reasons.iter().any(|r| r.starts_with("hard-protected")));
+        assert!(find("tmp", &ref_scratch).live_reasons.iter().any(|r| r.contains("container ref")));
+
+        let actor = Actor::new(&ws, "agy", None).unwrap();
+        let rep = apply(&ws, &conn, "h", &["builds", "tmp"], 3, &actor, &probes).unwrap();
+        assert!(rep.failed.is_empty(), "{:?}", rep.failed);
+        let mut removed: Vec<PathBuf> = rep.removed.iter().map(|r| PathBuf::from(&r.path)).collect();
+        removed.sort();
+        let mut expected = vec![unrelated.clone(), sibling.clone(), old_scratch.clone()];
+        expected.sort();
+        assert_eq!(removed, expected, "removed mismatch; skipped={:?}", rep.skipped);
+        for keep in [
+            &narrow_home, &arg_staging, &env_target, &host_ref, &job_target, &job_log_target,
+            &placement_inputs, &v4_placement_inputs, &dev_targets, &wip_inst, &ref_scratch,
+        ] {
+            assert!(keep.is_dir(), "protected path was deleted: {}", keep.display());
+        }
+    }
+
+    #[test]
+    fn test_item805_scan_tree_ignores_dir_mtime_bump_and_protects_empty_new_dirs() {
+        let _serial = one_at_a_time();
+        let (t, ws, conn) = scratch_ws(false);
+        let builds = ws.caches_dir.join("builds");
+
+        // 1a. Multi-day-old build whose `target/debug/deps/` dir mtime is bumped to NOW when
+        // `kache target-cleanup` unlinks a stale artifact inside `target/`.
+        let kache_cleaned = builds.join("old-kache-cleaned");
+        let deps = kache_cleaned.join("target/debug/deps");
+        std::fs::create_dir_all(&deps).unwrap();
+        let keep_file = deps.join("keep.rlib");
+        let stale_file = deps.join("stale.rlib");
+        std::fs::write(&keep_file, "keep").unwrap();
+        std::fs::write(&stale_file, "stale").unwrap();
+        for p in [&keep_file, &stale_file, &deps, &kache_cleaned.join("target/debug"), &kache_cleaned.join("target"), &kache_cleaned] {
+            age(p, 10);
+        }
+        // Unlinking `stale.rlib` bumps `deps/` st_mtime to NOW, just like `kache target-cleanup`.
+        std::fs::remove_file(&stale_file).unwrap();
+        assert!(
+            SystemTime::now().duration_since(std::fs::metadata(&deps).unwrap().modified().unwrap()).unwrap_or_default() < Duration::from_secs(60),
+            "fixture must bump parent dir mtime to now"
+        );
+        let (_, newest) = scan_tree(&kache_cleaned).unwrap();
+        let kache_age = SystemTime::now().duration_since(newest).unwrap_or_default();
+        assert!(kache_age >= Duration::from_secs(9 * 86400), "target/ dir mtime bump must not reset age: {kache_age:?}");
+
+        // 1b. Same for `target-kache/` (prefixed Cargo target subtree).
+        let kache_prefixed = builds.join("old-target-kache-cleaned");
+        let pdeps = kache_prefixed.join("target-kache/release/deps");
+        std::fs::create_dir_all(&pdeps).unwrap();
+        let pkeep = pdeps.join("keep.rlib");
+        let pstale = pdeps.join("stale.rlib");
+        std::fs::write(&pkeep, "keep").unwrap();
+        std::fs::write(&pstale, "stale").unwrap();
+        for p in [&pkeep, &pstale, &pdeps, &kache_prefixed.join("target-kache/release"), &kache_prefixed.join("target-kache"), &kache_prefixed] {
+            age(p, 10);
+        }
+        std::fs::remove_file(&pstale).unwrap();
+        let (_, pnewest) = scan_tree(&kache_prefixed).unwrap();
+        assert!(SystemTime::now().duration_since(pnewest).unwrap_or_default() >= Duration::from_secs(9 * 86400));
+
+        // 2. Review #2908 I1 negative tests: brand-new directory populated with preserved-mtime
+        // files (`cp -p` / `shutil.copy2` / hardlink clone) OUTSIDE `target*/` MUST stay protected!
+        let cp_p_new = builds.join("new-cp-p-restore");
+        std::fs::create_dir_all(&cp_p_new).unwrap();
+        let old_copied = cp_p_new.join("restored.bin");
+        std::fs::write(&old_copied, "copied").unwrap();
+        age(&old_copied, 10); // file has old mtime, but directory `cp_p_new` has fresh mtime NOW!
+        let (_, cp_newest) = scan_tree(&cp_p_new).unwrap();
+        assert!(
+            SystemTime::now().duration_since(cp_newest).unwrap_or_default() < Duration::from_secs(60),
+            "fresh dir populated with old-mtime cp -p files must stay protected"
+        );
+
+        let old_with_fresh_nontarget_dir = builds.join("old-with-fresh-nontarget-dir");
+        std::fs::create_dir_all(&old_with_fresh_nontarget_dir).unwrap();
+        std::fs::write(old_with_fresh_nontarget_dir.join("old.o"), "old").unwrap();
+        age(&old_with_fresh_nontarget_dir.join("old.o"), 10);
+        age(&old_with_fresh_nontarget_dir, 10);
+        let restored_sub = old_with_fresh_nontarget_dir.join("restored-cache");
+        std::fs::create_dir_all(&restored_sub).unwrap();
+        std::fs::write(restored_sub.join("cached.o"), "old").unwrap();
+        age(&restored_sub.join("cached.o"), 10);
+        // Backdate root to isolate the non-target child dir mtime check.
+        age(&old_with_fresh_nontarget_dir, 10);
+        let (_, sub_newest) = scan_tree(&old_with_fresh_nontarget_dir).unwrap();
+        assert!(
+            SystemTime::now().duration_since(sub_newest).unwrap_or_default() < Duration::from_secs(60),
+            "fresh non-target subdir with old-mtime files must stay protected"
+        );
+
+        // 3. Truly empty newly-created directory MUST remain protected during the grace window.
+        let fresh_empty = builds.join("fresh-empty");
+        std::fs::create_dir_all(fresh_empty.join("sub")).unwrap();
+        let (_, fresh_newest) = scan_tree(&fresh_empty).unwrap();
+        assert!(SystemTime::now().duration_since(fresh_newest).unwrap_or_default() < Duration::from_secs(60));
+
+        // 4. Truly empty directory aged 10 days IS removable.
+        let old_empty = builds.join("old-empty");
+        std::fs::create_dir_all(old_empty.join("sub")).unwrap();
+        age(&old_empty.join("sub"), 10);
+        age(&old_empty, 10);
+
+        // 5. Old build with a genuinely new file written inside `target/` IS still protected.
+        let old_with_fresh = builds.join("old-with-fresh-file");
+        std::fs::create_dir_all(old_with_fresh.join("target/debug")).unwrap();
+        std::fs::write(old_with_fresh.join("target/debug/old.o"), "old").unwrap();
+        for p in [old_with_fresh.join("target/debug/old.o"), old_with_fresh.join("target/debug"), old_with_fresh.join("target"), old_with_fresh.clone()] {
+            age(&p, 10);
+        }
+        std::fs::write(old_with_fresh.join("target/debug/new.o"), "fresh").unwrap();
+
+        // 6. Symlink inside old build pointing to a brand-new external file MUST NOT follow target mtime.
+        let outside_fresh = t.path().join("outside-fresh.txt");
+        std::fs::write(&outside_fresh, "brand new").unwrap();
+        let old_symlink = builds.join("old-symlink-dir");
+        std::fs::create_dir_all(&old_symlink).unwrap();
+        std::os::unix::fs::symlink(&outside_fresh, old_symlink.join("link")).unwrap();
+        age_link(&old_symlink.join("link"), 10);
+        age(&old_symlink, 10);
+
+        let actor = Actor::new(&ws, "agy", None).unwrap();
+        let rep = apply(&ws, &conn, "h", &["builds"], 3, &actor, &quiet()).unwrap();
+        assert!(rep.failed.is_empty(), "{:?}", rep.failed);
+        assert!(!kache_cleaned.exists(), "target/ dir-mtime-bumped old build must be removed");
+        assert!(!kache_prefixed.exists(), "target-kache/ dir-mtime-bumped old build must be removed");
+        assert!(!old_empty.exists(), "old empty build must be removed");
+        assert!(!old_symlink.exists(), "old build with aged symlink to fresh target must be removed");
+        assert!(cp_p_new.is_dir(), "fresh cp -p restored dir outside target*/ must stay protected");
+        assert!(old_with_fresh_nontarget_dir.is_dir(), "fresh non-target subdir must stay protected");
+        assert!(fresh_empty.is_dir(), "brand-new empty directory must stay protected");
+        assert!(old_with_fresh.is_dir(), "build with fresh regular file inside target/ must stay protected");
+        assert!(outside_fresh.is_file(), "external symlink target must remain untouched");
+    }
+
+    #[test]
+    fn test_item805_apply_scales_linearly_without_on_live_context_and_preserves_toctou() {
+        let _serial = one_at_a_time();
+        let (t, ws, conn) = scratch_ws(false);
+        let bin = t.path().join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let docker_calls = t.path().join("docker.calls");
+        let systemctl_calls = t.path().join("systemctl.calls");
+        let counting_probes = Probes {
+            docker: fake(
+                &bin,
+                "docker-count",
+                &format!("if [ \"$1\" = ps ]; then echo 1 >> '{}'; fi", docker_calls.display()),
+            ),
+            systemctl: fake(
+                &bin,
+                "systemctl-count",
+                &format!("if [ \"$2\" = list-units ]; then echo 1 >> '{}'; fi", systemctl_calls.display()),
+            ),
+            gh: "true".into(),
+        };
+        let count_lines = |p: &Path| {
+            std::fs::read_to_string(p)
+                .map(|s| s.lines().count())
+                .unwrap_or(0)
+        };
+        let make_old = |base: &Path, name: &str| {
+            let d = base.join(name);
+            std::fs::create_dir_all(&d).unwrap();
+            std::fs::write(d.join("f"), "x").unwrap();
+            age(&d.join("f"), 10);
+            age(&d, 10);
+            d.canonicalize().unwrap()
+        };
+
+        // 1. `plan_then_apply` over 40 removable dirs (20 builds + 20 tmp) calls external probes
+        // ONCE (not 41+ times) and removes every candidate cleanly.
+        let builds = ws.caches_dir.join("builds");
+        let scratch = ws.work_dir.join("scratch");
+        for i in 0..20 {
+            make_old(&builds, &format!("b-{i:02}"));
+            make_old(&scratch, &format!("s-{i:02}"));
+        }
+        let actor = Actor::new(&ws, "agy", None).unwrap();
+        let plan_file = t.path().join("plan805.json");
+        let rep = plan_then_apply(&ws, &conn, "h", &["builds", "tmp"], 3, &actor, &counting_probes, &plan_file).unwrap();
+        assert!(rep.failed.is_empty(), "{:?}", rep.failed);
+        assert_eq!(rep.removed.len(), 40, "skipped={:?}", rep.skipped);
+        assert_eq!(count_lines(&docker_calls), 1, "plan_then_apply must not reload docker O(N) times");
+        assert_eq!(count_lines(&systemctl_calls), 1, "plan_then_apply must not reload systemctl O(N) times");
+
+        // 2. Over 70 removable dirs (> LIVE_CONTEXT_REFRESH_BATCH = 64), probes refresh periodically
+        // (initial + 1 batch refresh = 2 calls, NOT 71 calls).
+        let _ = std::fs::remove_file(&docker_calls);
+        let _ = std::fs::remove_file(&systemctl_calls);
+        for i in 0..70 {
+            make_old(&scratch, &format!("batch-{i:03}"));
+        }
+        let rep = apply(&ws, &conn, "h", &["tmp"], 3, &actor, &counting_probes).unwrap();
+        assert!(rep.failed.is_empty(), "{:?}", rep.failed);
+        assert_eq!(rep.removed.len(), 70);
+        let dk = count_lines(&docker_calls);
+        let sc = count_lines(&systemctl_calls);
+        assert!((2..=3).contains(&dk), "expected bounded periodic refresh (2..=3), got docker={dk}");
+        assert!((2..=3).contains(&sc), "expected bounded periodic refresh (2..=3), got systemctl={sc}");
+
+        // 3. Deterministic TOCTOU test: without reloading external probes, targeted per-candidate
+        // re-checks right before deletion still refuse candidates that become freshly modified,
+        // referenced by a newly-started SQLite job, newly pinned, or opened by a live process!
+        let _ = std::fs::remove_file(&docker_calls);
+        let ok_dir = make_old(&builds, "toctou-0-ok");
+        let fresh_dir = make_old(&builds, "toctou-1-fresh");
+        let job_dir = make_old(&builds, "toctou-2-job");
+        let pin_dir = make_old(&builds, "toctou-3-pin");
+        let proc_dir = make_old(&builds, "toctou-4-proc");
+
+        let ctx = LiveContext::load_for_kinds(&ws, &conn, &counting_probes, &["builds"]).unwrap().for_age(3);
+        let loaded_at = Instant::now();
+        let planned = vec![("builds".to_string(), candidates(&ws, &ctx, "builds", 3))];
+        assert_eq!(planned[0].1.iter().filter(|c| !c.live).count(), 5);
+
+        let mut spawned: Option<std::process::Child> = None;
+        let rep = apply_planned(
+            &ws,
+            &conn,
+            "h",
+            &["builds"],
+            3,
+            &actor,
+            &counting_probes,
+            planned,
+            ctx,
+            loaded_at,
+            None,
+            None,
+            &mut |db, cand| {
+                let p = Path::new(&cand.path);
+                if p == fresh_dir {
+                    std::fs::write(p.join("touched-mid-apply"), "live").unwrap();
+                } else if p == job_dir {
+                    db.execute(
+                        "INSERT INTO jobs (name, unit_name, host, peer_id, workdir, locks_json, command, log_path, exit_file, status, started_at, last_checked_at)
+                         VALUES ('race', 'u-race', 'local', 'agy', ?1, '[]', 'sleep 1', '/tmp/l', '/tmp/e', 'running', 't', 't')",
+                        params![cand.path],
+                    )
+                    .unwrap();
+                } else if p == pin_dir {
+                    let exp = (chrono::Utc::now() + chrono::Duration::days(3)).format("%Y-%m-%d").to_string();
+                    std::fs::write(
+                        ws.caches_dir.join("evidence-pins.json"),
+                        format!(r#"{{"schema":1,"pins":[{{"path":"builds/toctou-3-pin","owner":"agy","expires":"{exp}","reason":"race"}}]}}"#),
+                    )
+                    .unwrap();
+                } else if p == proc_dir {
+                    let child = Command::new("sleep")
+                        .arg("30")
+                        .current_dir(p)
+                        .spawn()
+                        .unwrap();
+                    spawned = Some(child);
+                }
+            },
+        )
+        .unwrap();
+        if let Some(mut child) = spawned {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        assert!(rep.failed.is_empty(), "{:?}", rep.failed);
+        assert_eq!(
+            rep.removed.iter().map(|r| PathBuf::from(&r.path)).collect::<Vec<_>>(),
+            vec![ok_dir.clone()],
+            "only untouched candidate should be removed; skipped={:?}",
+            rep.skipped
+        );
+        assert!(!ok_dir.exists());
+        assert!(fresh_dir.is_dir(), "freshly modified TOCTOU dir must stay");
+        assert!(job_dir.is_dir(), "newly job-referenced TOCTOU dir must stay");
+        assert!(pin_dir.is_dir(), "newly pinned TOCTOU dir must stay");
+        assert!(proc_dir.is_dir(), "newly process-held TOCTOU dir must stay");
+        assert_eq!(count_lines(&docker_calls), 1, "TOCTOU re-checks must not reload docker O(N) times");
     }
 }

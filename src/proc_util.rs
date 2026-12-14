@@ -164,11 +164,30 @@ pub fn pids_using_paths(dirs: &[std::path::PathBuf]) -> std::collections::HashMa
     pids_using_paths_strict(dirs).unwrap_or_default()
 }
 
+/// Mapping from lowercase 64-hex Docker container ID to its broad mounts as
+/// `(container_destination, canonical_host_source)` pairs.
+pub type ContainerMountMap = std::collections::HashMap<String, Vec<(PathBuf, PathBuf)>>;
+
 /// Fail-closed single-pass `/proc` scan mapping each target directory to active `(pid, comm)` users.
 pub fn pids_using_paths_strict(
     dirs: &[std::path::PathBuf],
 ) -> anyhow::Result<std::collections::HashMap<std::path::PathBuf, Vec<(i64, String)>>> {
-    pids_using_paths_strict_in_proc(Path::new("/proc"), dirs)
+    pids_using_paths_strict_with_container_mounts(dirs, &ContainerMountMap::new())
+}
+
+/// Fail-closed single-pass `/proc` scan that also translates container-internal paths opened by
+/// processes inside running containers with broad bind mounts (e.g. `/opt/cuteafd-target/<sub/>`
+/// mapped back to `<caches>/builds/<sub/>` via `/proc/<pid>/cgroup`).
+pub fn pids_using_paths_strict_with_container_mounts(
+    dirs: &[std::path::PathBuf],
+    container_mounts: &ContainerMountMap,
+) -> anyhow::Result<std::collections::HashMap<std::path::PathBuf, Vec<(i64, String)>>> {
+    scan_proc(
+        Path::new("/proc"),
+        dirs,
+        container_mounts,
+        &mut |_| std::thread::sleep(DENIED_RETRY_WAIT),
+    )
 }
 
 fn is_vanished_proc_err(e: &std::io::Error) -> bool {
@@ -277,9 +296,44 @@ fn scan_err(msg: String, e: &std::io::Error) -> anyhow::Error {
     }
 }
 
+/// Extract a lowercase 64-hex Docker container ID from `/proc/<pid>/cgroup` contents
+/// (matches cgroup v2 `docker-<64hex>.scope` and cgroup v1 `/docker/<64hex>`).
+fn extract_docker_container_id(cgroup: &str) -> Option<String> {
+    let is_hex64 = |s: &str| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit());
+    for line in cgroup.lines() {
+        for seg in line.split('/') {
+            let trimmed = seg.trim();
+            if let Some(id) = trimmed
+                .strip_prefix("docker-")
+                .and_then(|s| s.strip_suffix(".scope"))
+            {
+                if is_hex64(id) {
+                    return Some(id.to_ascii_lowercase());
+                }
+            }
+        }
+        let mut prev_docker = false;
+        for seg in line.split('/') {
+            let trimmed = seg.trim();
+            if prev_docker && is_hex64(trimmed) {
+                return Some(trimmed.to_ascii_lowercase());
+            }
+            prev_docker = trimmed == "docker";
+        }
+    }
+    None
+}
+
 /// Which of `targets` one process uses through its `cwd`, `exe`, `root` or open files, or `None` when
 /// it is gone, a zombie or a kernel thread.
-fn inspect_pid(proc_dir: &Path, pid: i64, targets: &[std::path::PathBuf], my_uid: u32) -> anyhow::Result<Option<HashSet<usize>>> {
+fn inspect_pid(
+    proc_dir: &Path,
+    pid: i64,
+    targets: &[std::path::PathBuf],
+    my_uid: u32,
+    container_mounts: &ContainerMountMap,
+    all_container_dsts: &[&PathBuf],
+) -> anyhow::Result<Option<HashSet<usize>>> {
     let proc_meta = match std::fs::symlink_metadata(&proc_dir) {
         Ok(m) => m,
         Err(e) if is_vanished_proc_err(&e) => return Ok(None),
@@ -330,16 +384,46 @@ fn inspect_pid(proc_dir: &Path, pid: i64, targets: &[std::path::PathBuf], my_uid
 
     let mut matched: HashSet<usize> = HashSet::new();
     let mut saw_ptrace_eacces = false;
+    let mut pid_container_mounts: Option<Option<&[(PathBuf, PathBuf)]>> = None;
+
+    let mut match_link = |link_target: &Path, matched: &mut HashSet<usize>| {
+        for (i, t) in targets.iter().enumerate() {
+            if !matched.contains(&i) && link_target.starts_with(t) {
+                matched.insert(i);
+            }
+        }
+        if matched.len() < targets.len()
+            && !all_container_dsts.is_empty()
+            && all_container_dsts.iter().any(|dst| link_target.starts_with(dst))
+        {
+            let mounts = *pid_container_mounts.get_or_insert_with(|| {
+                let raw = std::fs::read_to_string(proc_dir.join("cgroup")).ok()?;
+                let cid = extract_docker_container_id(&raw)?;
+                container_mounts.get(&cid).map(Vec::as_slice)
+            });
+            if let Some(ms) = mounts {
+                for (dst, host_src) in ms {
+                    if let Ok(rel) = link_target.strip_prefix(dst) {
+                        if rel.as_os_str().is_empty() {
+                            continue;
+                        }
+                        let host_path = host_src.join(rel);
+                        for (i, t) in targets.iter().enumerate() {
+                            if !matched.contains(&i) && host_path.starts_with(t) {
+                                matched.insert(i);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    };
 
     for link_name in ["cwd", "exe", "root"] {
         let link_path = proc_dir.join(link_name);
         match std::fs::read_link(&link_path) {
             Ok(link_target) => {
-                for (i, t) in targets.iter().enumerate() {
-                    if !matched.contains(&i) && link_target.starts_with(t) {
-                        matched.insert(i);
-                    }
-                }
+                match_link(&link_target, &mut matched);
             }
             Err(e) if is_vanished_proc_err(&e) => {
                 if is_zombie_or_vanished(&proc_dir) {
@@ -372,11 +456,7 @@ fn inspect_pid(proc_dir: &Path, pid: i64, targets: &[std::path::PathBuf], my_uid
                     };
                     match std::fs::read_link(fd.path()) {
                         Ok(link) => {
-                            for (i, t) in targets.iter().enumerate() {
-                                if !matched.contains(&i) && link.starts_with(t) {
-                                    matched.insert(i);
-                                }
-                            }
+                            match_link(&link, &mut matched);
                             if matched.len() == targets.len() {
                                 break;
                             }
@@ -409,9 +489,10 @@ fn inspect_pid(proc_dir: &Path, pid: i64, targets: &[std::path::PathBuf], my_uid
     }
 
     // Best-effort heuristic for kernel-ptrace-restricted processes whose `cwd`/`exe`/`root`/`fd`
-    // are hidden from non-root callers: if `cmdline` directly references a target path, flag it
-    // as active. NOTE: absence of a cmdline match does NOT prove no open files/mounts exist for
-    // privileged or other-UID processes (Review #179 `[I1]`).
+    // are hidden from non-root callers: if `cmdline` directly references a target path (or its
+    // container-mapped path via a broad bind mount), flag it as active. NOTE: absence of a cmdline
+    // match does NOT prove no open files/mounts exist for privileged or other-UID processes
+    // (Review #179 `[I1]`).
     if saw_ptrace_eacces && matched.len() < targets.len() {
         if let Some(ref raw_cmd) = cmdline_bytes {
             let cmd_str = String::from_utf8_lossy(raw_cmd);
@@ -420,6 +501,38 @@ fn inspect_pid(proc_dir: &Path, pid: i64, targets: &[std::path::PathBuf], my_uid
                     if let Some(ts) = t.to_str() {
                         if cmd_str.contains(ts) {
                             matched.insert(i);
+                        }
+                    }
+                }
+            }
+            if matched.len() < targets.len()
+                && !all_container_dsts.is_empty()
+                && all_container_dsts
+                    .iter()
+                    .any(|dst| dst.to_str().is_some_and(|s| cmd_str.contains(s)))
+            {
+                let mounts = *pid_container_mounts.get_or_insert_with(|| {
+                    let raw = std::fs::read_to_string(proc_dir.join("cgroup")).ok()?;
+                    let cid = extract_docker_container_id(&raw)?;
+                    container_mounts.get(&cid).map(Vec::as_slice)
+                });
+                if let Some(ms) = mounts {
+                    for (dst, host_src) in ms {
+                        for (i, t) in targets.iter().enumerate() {
+                            if matched.contains(&i) {
+                                continue;
+                            }
+                            if let Ok(rel) = t.strip_prefix(host_src) {
+                                if rel.as_os_str().is_empty() {
+                                    continue;
+                                }
+                                let mapped = dst.join(rel);
+                                if let Some(ms_str) = mapped.to_str() {
+                                    if cmd_str.contains(ms_str) {
+                                        matched.insert(i);
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -435,17 +548,24 @@ fn inspect_pid(proc_dir: &Path, pid: i64, targets: &[std::path::PathBuf], my_uid
 /// threads (empty `cmdline` + `ENOENT` `exe`), and expected kernel `ptrace_may_access` EACCES
 /// from genuine inspection uncertainty (failing closed on unreadable ordinary same-UID processes
 /// or unexpected I/O errors).
+#[cfg(test)]
 fn pids_using_paths_strict_in_proc(
     proc_root: &Path,
     dirs: &[std::path::PathBuf],
 ) -> anyhow::Result<std::collections::HashMap<std::path::PathBuf, Vec<(i64, String)>>> {
-    scan_proc(proc_root, dirs, &mut |_| std::thread::sleep(DENIED_RETRY_WAIT))
+    scan_proc(
+        proc_root,
+        dirs,
+        &ContainerMountMap::new(),
+        &mut |_| std::thread::sleep(DENIED_RETRY_WAIT),
+    )
 }
 
 /// The scan itself; `wait` runs before each new look at a process that refused access.
 fn scan_proc(
     proc_root: &Path,
     dirs: &[std::path::PathBuf],
+    container_mounts: &ContainerMountMap,
     wait: &mut dyn FnMut(&Path),
 ) -> anyhow::Result<std::collections::HashMap<std::path::PathBuf, Vec<(i64, String)>>> {
     let mut result: std::collections::HashMap<std::path::PathBuf, Vec<(i64, String)>> =
@@ -459,6 +579,15 @@ fn scan_proc(
             .canonicalize()
             .map_err(|e| anyhow::anyhow!("failed canonicalizing '{}' for /proc scan: {e}", d.display()))?;
         targets.push(canon);
+    }
+    let mut seen_dsts: HashSet<&Path> = HashSet::new();
+    let mut all_container_dsts: Vec<&PathBuf> = Vec::new();
+    for mounts in container_mounts.values() {
+        for (dst, _) in mounts {
+            if seen_dsts.insert(dst.as_path()) {
+                all_container_dsts.push(dst);
+            }
+        }
     }
     let my_pid = std::process::id() as i64;
     #[cfg(unix)]
@@ -479,7 +608,7 @@ fn scan_proc(
         // A refused read is looked at again a few times; if it is still refused, the scan fails closed.
         let mut attempt = 0;
         let matched = loop {
-            match inspect_pid(&proc_dir, pid, &targets, my_uid) {
+            match inspect_pid(&proc_dir, pid, &targets, my_uid, container_mounts, &all_container_dsts) {
                 Ok(m) => break m.unwrap_or_default(),
                 Err(e) if attempt < DENIED_RETRIES && e.downcast_ref::<ProcAccessDenied>().is_some() => {
                     attempt += 1;
@@ -527,119 +656,140 @@ fn unescape_mountinfo_field(raw: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
+struct MountEntry {
+    dev: String,
+    root: PathBuf,
+    mount_point: PathBuf,
+}
+
+/// Parsed snapshot of `/proc/self/mountinfo` so callers evaluating many candidates parse it once.
+pub struct MountTable {
+    entries: Vec<MountEntry>,
+}
+
+impl MountTable {
+    pub fn load() -> anyhow::Result<Self> {
+        #[cfg(target_os = "linux")]
+        {
+            Self::load_from(Path::new("/proc/self/mountinfo"))
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            Ok(Self { entries: Vec::new() })
+        }
+    }
+
+    fn load_from(mountinfo_path: &Path) -> anyhow::Result<Self> {
+        let raw = std::fs::read_to_string(mountinfo_path).map_err(|e| {
+            anyhow::anyhow!(
+                "failed reading {} for mount overlap check: {e}",
+                mountinfo_path.display()
+            )
+        })?;
+        let mut entries = Vec::new();
+        for line in raw.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let fields: Vec<&str> = trimmed.split_whitespace().collect();
+            if fields.len() < 5 {
+                continue;
+            }
+            let dev = fields[2].to_string();
+            let root = PathBuf::from(unescape_mountinfo_field(fields[3]));
+            let mount_point = PathBuf::from(unescape_mountinfo_field(fields[4]));
+            entries.push(MountEntry {
+                dev,
+                root,
+                mount_point,
+            });
+        }
+        Ok(Self { entries })
+    }
+
+    pub fn overlapping_path(&self, dir: &Path) -> anyhow::Result<Vec<String>> {
+        let canon_target = dir.canonicalize().map_err(|e| {
+            anyhow::anyhow!(
+                "failed canonicalizing '{}' for mountinfo overlap check: {e}",
+                dir.display()
+            )
+        })?;
+        Ok(self.overlapping_canon_path(&canon_target))
+    }
+
+    pub fn overlapping_canon_path(&self, canon_target: &Path) -> Vec<String> {
+        // Locate the most-specific mount containing `canon_target` to compute its device & fs-relative path.
+        let mut containing: Option<&MountEntry> = None;
+        for entry in &self.entries {
+            if canon_target.starts_with(&entry.mount_point) {
+                let better = match containing {
+                    None => true,
+                    Some(prev) => entry.mount_point.as_os_str().len() > prev.mount_point.as_os_str().len(),
+                };
+                if better {
+                    containing = Some(entry);
+                }
+            }
+        }
+
+        let target_fs_rel: Option<(String, PathBuf, PathBuf)> = containing.and_then(|c| {
+            let suffix = canon_target.strip_prefix(&c.mount_point).ok()?;
+            let fs_rel = if suffix.as_os_str().is_empty() {
+                c.root.clone()
+            } else {
+                c.root.join(suffix)
+            };
+            Some((c.dev.clone(), fs_rel, c.mount_point.clone()))
+        });
+
+        let mut overlaps = Vec::new();
+        for entry in &self.entries {
+            // 1. Mount point is AT or INSIDE `canon_target` (nested mount or direct mount on worktree).
+            if entry.mount_point.starts_with(canon_target) {
+                overlaps.push(format!(
+                    "mount_point={} (root={}, dev={})",
+                    entry.mount_point.display(),
+                    entry.root.display(),
+                    entry.dev
+                ));
+                continue;
+            }
+            // 2. Bind mount exposing `canon_target` (or a subdirectory of it) elsewhere on the host.
+            if let Some((ref target_dev, ref fs_rel, ref base_mp)) = target_fs_rel {
+                if entry.dev == *target_dev
+                    && entry.mount_point != *base_mp
+                    && entry.root.starts_with(fs_rel)
+                {
+                    overlaps.push(format!(
+                        "bind_mount={} (root={}, dev={})",
+                        entry.mount_point.display(),
+                        entry.root.display(),
+                        entry.dev
+                    ));
+                }
+            }
+        }
+        overlaps.sort();
+        overlaps.dedup();
+        overlaps
+    }
+}
+
 /// Inspect `/proc/self/mountinfo` (fail-closed) for any mount overlapping `dir` (Review #179 `[I1]`):
 /// - Any mount whose mount point is AT or INSIDE `dir` (e.g., nested tmpfs/overlay/bind mount), OR
 /// - Any bind mount on the same `major:minor` device whose filesystem `<root>` is AT or INSIDE `dir`'s
 ///   filesystem-relative path (e.g., a worktree bind-mounted into a container or root namespace).
 pub fn mounts_overlapping_path(dir: &Path) -> anyhow::Result<Vec<String>> {
-    #[cfg(target_os = "linux")]
-    {
-        mounts_overlapping_path_in_mountinfo(Path::new("/proc/self/mountinfo"), dir)
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        let _ = dir;
-        Ok(Vec::new())
-    }
+    MountTable::load()?.overlapping_path(dir)
 }
 
+#[cfg(test)]
 fn mounts_overlapping_path_in_mountinfo(
     mountinfo_path: &Path,
     dir: &Path,
 ) -> anyhow::Result<Vec<String>> {
-    let canon_target = dir.canonicalize().map_err(|e| {
-        anyhow::anyhow!(
-            "failed canonicalizing '{}' for mountinfo overlap check: {e}",
-            dir.display()
-        )
-    })?;
-    let raw = std::fs::read_to_string(mountinfo_path).map_err(|e| {
-        anyhow::anyhow!(
-            "failed reading {} for mount overlap check: {e}",
-            mountinfo_path.display()
-        )
-    })?;
-
-    struct MountEntry {
-        dev: String,
-        root: PathBuf,
-        mount_point: PathBuf,
-    }
-
-    let mut entries = Vec::new();
-    for line in raw.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let fields: Vec<&str> = trimmed.split_whitespace().collect();
-        if fields.len() < 5 {
-            continue;
-        }
-        let dev = fields[2].to_string();
-        let root = PathBuf::from(unescape_mountinfo_field(fields[3]));
-        let mount_point = PathBuf::from(unescape_mountinfo_field(fields[4]));
-        entries.push(MountEntry {
-            dev,
-            root,
-            mount_point,
-        });
-    }
-
-    // Locate the most-specific mount containing `canon_target` to compute its device & fs-relative path.
-    let mut containing: Option<&MountEntry> = None;
-    for entry in &entries {
-        if canon_target.starts_with(&entry.mount_point) {
-            let better = match containing {
-                None => true,
-                Some(prev) => entry.mount_point.as_os_str().len() > prev.mount_point.as_os_str().len(),
-            };
-            if better {
-                containing = Some(entry);
-            }
-        }
-    }
-
-    let target_fs_rel: Option<(String, PathBuf, PathBuf)> = containing.and_then(|c| {
-        let suffix = canon_target.strip_prefix(&c.mount_point).ok()?;
-        let fs_rel = if suffix.as_os_str().is_empty() {
-            c.root.clone()
-        } else {
-            c.root.join(suffix)
-        };
-        Some((c.dev.clone(), fs_rel, c.mount_point.clone()))
-    });
-
-    let mut overlaps = Vec::new();
-    for entry in &entries {
-        // 1. Mount point is AT or INSIDE `canon_target` (nested mount or direct mount on worktree).
-        if entry.mount_point.starts_with(&canon_target) {
-            overlaps.push(format!(
-                "mount_point={} (root={}, dev={})",
-                entry.mount_point.display(),
-                entry.root.display(),
-                entry.dev
-            ));
-            continue;
-        }
-        // 2. Bind mount exposing `canon_target` (or a subdirectory of it) elsewhere on the host.
-        if let Some((ref target_dev, ref fs_rel, ref base_mp)) = target_fs_rel {
-            if entry.dev == *target_dev
-                && entry.mount_point != *base_mp
-                && entry.root.starts_with(fs_rel)
-            {
-                overlaps.push(format!(
-                    "bind_mount={} (root={}, dev={})",
-                    entry.mount_point.display(),
-                    entry.root.display(),
-                    entry.dev
-                ));
-            }
-        }
-    }
-    overlaps.sort();
-    overlaps.dedup();
-    Ok(overlaps)
+    MountTable::load_from(mountinfo_path)?.overlapping_path(dir)
 }
 
 #[cfg(test)]
@@ -709,7 +859,8 @@ mod tests {
         // Refused once, then readable: the scan goes on and finds the open file.
         lock(0o000);
         let mut waits = 0;
-        let found = scan_proc(&fake_proc, &[target.clone()], &mut |p| {
+        let empty = ContainerMountMap::new();
+        let found = scan_proc(&fake_proc, &[target.clone()], &empty, &mut |p| {
             waits += 1;
             assert_eq!(p, pid_dir.as_path());
             lock(0o700);
@@ -721,7 +872,7 @@ mod tests {
         // Refused every time: a bounded number of looks, then the scan fails closed as before.
         lock(0o000);
         let mut waits = 0;
-        let err = scan_proc(&fake_proc, &[target.clone()], &mut |_| waits += 1);
+        let err = scan_proc(&fake_proc, &[target.clone()], &empty, &mut |_| waits += 1);
         lock(0o700);
         let msg = format!("{:#}", err.expect_err("a process that keeps refusing must fail the scan closed"));
         assert!(msg.contains("uncertain active-process inspection") && msg.contains("999003"), "{msg}");
@@ -731,8 +882,49 @@ mod tests {
         std::fs::remove_file(pid_dir.join("cmdline")).unwrap();
         std::fs::create_dir(pid_dir.join("cmdline")).unwrap();
         let mut waits = 0;
-        assert!(scan_proc(&fake_proc, &[target.clone()], &mut |_| waits += 1).is_err());
+        assert!(scan_proc(&fake_proc, &[target.clone()], &empty, &mut |_| waits += 1).is_err());
         assert_eq!(waits, 0);
+    }
+
+    #[test]
+    fn test_scan_proc_translates_container_broad_mount_fds_and_ignores_root_only() {
+        let tmp = tempfile::tempdir().unwrap();
+        let fake_proc = tmp.path().join("proc");
+        let builds = tmp.path().join("builds");
+        let active_dir = builds.join("active-staging");
+        let sibling_dir = builds.join("unrelated-old");
+        std::fs::create_dir_all(&fake_proc).unwrap();
+        std::fs::create_dir_all(&active_dir).unwrap();
+        std::fs::create_dir_all(&sibling_dir).unwrap();
+        let builds_canon = builds.canonicalize().unwrap();
+        let active_canon = active_dir.canonicalize().unwrap();
+        let sibling_canon = sibling_dir.canonicalize().unwrap();
+
+        let cid = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let mut cmap = ContainerMountMap::new();
+        cmap.insert(
+            cid.to_string(),
+            vec![(PathBuf::from("/opt/cuteafd-target"), builds_canon)],
+        );
+
+        // Container process with cwd at the broad mount root and an open fd inside active-staging.
+        let pid_dir = fake_proc.join("999010");
+        let fd_dir = pid_dir.join("fd");
+        std::fs::create_dir_all(&fd_dir).unwrap();
+        std::fs::write(pid_dir.join("cmdline"), b"python3\0export.py\0").unwrap();
+        std::fs::write(
+            pid_dir.join("cgroup"),
+            format!("0::/system.slice/docker-{cid}.scope\n"),
+        )
+        .unwrap();
+        std::os::unix::fs::symlink("/opt/cuteafd-target", pid_dir.join("cwd")).unwrap();
+        std::os::unix::fs::symlink("/usr/bin/python3", pid_dir.join("exe")).unwrap();
+        std::os::unix::fs::symlink("/", pid_dir.join("root")).unwrap();
+        std::os::unix::fs::symlink("/opt/cuteafd-target/active-staging/work.bin", fd_dir.join("3")).unwrap();
+
+        let found = scan_proc(&fake_proc, &[active_dir, sibling_dir], &cmap, &mut |_| {}).unwrap();
+        assert!(found.contains_key(&active_canon), "active container subdir must be detected: {found:?}");
+        assert!(!found.contains_key(&sibling_canon), "unrelated sibling must not be matched: {found:?}");
     }
 
     #[test]
