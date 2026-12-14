@@ -2860,7 +2860,7 @@ pub fn run(cli: Cli) -> Result<i32> {
                     Ok(0)
                 }
                 ResourceCmd::Reap => {
-                    let n = resource::reap_dead_tickets(&mut conn)?;
+                    let n = resource::reap_dead_tickets(&ws, &mut conn)?;
                     if json_mode {
                         println!("{}", serde_json::json!({"reaped": n}));
                     } else {
@@ -5084,13 +5084,31 @@ fn format_resource_table(rep: &resource::ResourceStatusReport) -> String {
                     .as_deref()
                     .map(|jh| format!("@{jh}"))
                     .unwrap_or_default();
+                let clean_fence_reason = h
+                    .fence_reason
+                    .as_deref()
+                    .map(|reason| {
+                        reason
+                            .chars()
+                            .map(|c| if c.is_control() { ' ' } else { c })
+                            .collect::<String>()
+                    })
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty());
+                let fence_suffix = match (h.fenced_job_id, clean_fence_reason) {
+                    (Some(jid), Some(reason)) => format!(" [FENCED: job #{jid}: {reason}]"),
+                    (Some(jid), None) => format!(" [FENCED: job #{jid}]"),
+                    (None, Some(reason)) => format!(" [FENCED: {reason}]"),
+                    (None, None) => String::new(),
+                };
                 format!(
-                    "#{}({}{}:pid={}{})",
+                    "#{}({}{}:pid={}{}{})",
                     h.seq,
                     h.owner,
                     host_suffix,
                     h.pid,
-                    if h.is_gate { ",gate" } else { &bound }
+                    if h.is_gate { ",gate" } else { &bound },
+                    fence_suffix
                 )
             })
             .collect();
@@ -5641,6 +5659,116 @@ exclusive_default = true
                 && lines[1].contains("1 queued behind"),
             "idle HOL-blocked line must explain head, bottleneck, backfill window, and depth: {}",
             lines[1]
+        );
+    }
+
+    #[test]
+    fn format_resource_table_surfaces_fenced_holder_annotations() {
+        let make_holder = |seq: i64, fenced_job_id: Option<i64>, fence_reason: Option<&str>| {
+            resource::HolderSummary {
+                seq,
+                slots: vec![0],
+                exclusive: false,
+                is_gate: false,
+                pid: 4242,
+                owner: "agy".into(),
+                owner_peer: Some("agy".into()),
+                job_id: fenced_job_id,
+                job_host: None,
+                command: "sleep 30".into(),
+                granted_at: None,
+                release_by_epoch: None,
+                fenced_job_id,
+                fence_reason: fence_reason.map(str::to_string),
+                holder: resource::LeaseHolderAttribution {
+                    kind: "adhoc".into(),
+                    job_id: fenced_job_id,
+                    job_name: None,
+                    host: None,
+                    item_id: None,
+                    peer: Some("agy".into()),
+                    task: None,
+                    branch: None,
+                    sha: None,
+                    source: "none".into(),
+                },
+            }
+        };
+        let rep = resource::ResourceStatusReport {
+            reaped: 0,
+            resources: vec![
+                resource::ResourceStatusEntry {
+                    name: "gpu0".into(),
+                    host: "raptor".into(),
+                    ssh_host: None,
+                    default_build_jobs: None,
+                    pressure_check: false,
+                    capacity: 1,
+                    held_slots: 1,
+                    description: String::new(),
+                    holders: vec![make_holder(1, None, None)],
+                    queued: vec![],
+                    hol_blocked: None,
+                },
+                resource::ResourceStatusEntry {
+                    name: "gpu1".into(),
+                    host: "raptor".into(),
+                    ssh_host: None,
+                    default_build_jobs: None,
+                    pressure_check: false,
+                    capacity: 1,
+                    held_slots: 1,
+                    description: String::new(),
+                    holders: vec![make_holder(2, None, Some("supervisor died during teardown"))],
+                    queued: vec![],
+                    hol_blocked: None,
+                },
+                resource::ResourceStatusEntry {
+                    name: "sparks".into(),
+                    host: "raptor".into(),
+                    ssh_host: None,
+                    default_build_jobs: None,
+                    pressure_check: false,
+                    capacity: 1,
+                    held_slots: 1,
+                    description: String::new(),
+                    holders: vec![make_holder(3, Some(42), None)],
+                    queued: vec![],
+                    hol_blocked: None,
+                },
+                resource::ResourceStatusEntry {
+                    name: "export-mem".into(),
+                    host: "raptor".into(),
+                    ssh_host: None,
+                    default_build_jobs: None,
+                    pressure_check: false,
+                    capacity: 1,
+                    held_slots: 1,
+                    description: String::new(),
+                    holders: vec![make_holder(4, Some(99), Some("container still running"))],
+                    queued: vec![],
+                    hol_blocked: None,
+                },
+            ],
+        };
+        let rendered = format_resource_table(&rep);
+        let lines: Vec<&str> = rendered.lines().collect();
+        assert_eq!(lines.len(), 4);
+        assert!(!lines[0].contains("FENCED"), "unfenced holder must stay clean: {}", lines[0]);
+        assert!(
+            lines[1].contains("#2(agy:pid=4242 [FENCED: supervisor died during teardown])"),
+            "fence_reason must be shown in text resource status: {}",
+            lines[1]
+        );
+        assert!(
+            lines[2].contains("#3(agy:pid=4242 [FENCED: job #42])"),
+            "fenced_job_id must be shown in text resource status: {}",
+            lines[2]
+        );
+        assert!(
+            lines[3].contains("#4(agy:pid=4242 [FENCED: job #99: container still running])"),
+            "both fenced_job_id and fence_reason must be shown: {}",
+            lines[3]
         );
     }
 }

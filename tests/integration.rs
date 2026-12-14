@@ -1578,12 +1578,15 @@ vendor = "google"
 model = "gemini-4-neon-xhigh"
 
 [resources]
-order = ["gpu0", "gpu1"]
+order = ["gpu0", "gpu1", "build"]
 
 [resources.definitions.gpu0]
 capacity = 1
 
 [resources.definitions.gpu1]
+capacity = 1
+
+[resources.definitions.build]
 capacity = 1
 "#,
     )
@@ -1597,6 +1600,23 @@ capacity = 1
 
     let ws = Workspace::discover(Some(&root)).unwrap();
     let mut conn = open_workspace_db(&ws).unwrap();
+
+    let count_cleanup_events = |c: &rusqlite::Connection| -> i64 {
+        c.query_row(
+            "SELECT COUNT(*) FROM events WHERE kind = 'resource.cleanup_pending' AND actor = 'system'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap()
+    };
+    let count_high_alerts = |c: &rusqlite::Connection| -> i64 {
+        c.query_row(
+            "SELECT COUNT(*) FROM messages WHERE kind = 'alert' AND priority = 'high' AND from_peer = 'system'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap()
+    };
 
     let try_acquire_zero = |lock: &str| -> i32 {
         Command::new(&bin)
@@ -1618,9 +1638,12 @@ capacity = 1
             .unwrap_or(-1)
     };
 
-    // Part A: `resource exec` supervisor SIGKILL'd mid-teardown (during stop grace after --max-run).
-    // The provisional `'teardown in progress'` fence + `release_by_epoch = NULL` MUST already be
-    // committed atomically so the reaper refuses to reap it and a `--wait 0` competitor is refused!
+    // Part A: `resource exec` supervisor SIGKILL'd mid-teardown (during stop grace after --max-run)
+    // on hardware lock `gpu1`.
+    // The provisional `'teardown in progress'` fence + `release_by_epoch = NULL` MUST be committed
+    // with 0 alerts; after supervisor SIGKILL, the reaper keeps it fenced, upgrades `fence_reason`
+    // to `'supervisor died during teardown'`, emits 1 event + 1 high-priority alert ONCE, and
+    // plain-text `resource status` surfaces the fence.
     let term_seen = tmp.path().join("exec_term_seen");
     let child_pid_file = tmp.path().join("exec_child_pid");
     let script = format!(
@@ -1658,21 +1681,31 @@ while true; do sleep 0.05; done
         .parse()
         .unwrap();
 
-    // Immediately upon entering teardown, SQLite MUST already carry `'teardown in progress'`
-    // with `release_by_epoch = NULL` and ZERO alert mails.
-    let (exec_seq, exec_fence, exec_rel_by): (i64, Option<String>, Option<f64>) = conn
-        .query_row(
-            "SELECT seq, fence_reason, release_by_epoch FROM resource_tickets ORDER BY seq DESC LIMIT 1",
-            [],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-        )
-        .unwrap();
-    assert_eq!(exec_fence.as_deref(), Some("teardown in progress"));
-    assert_eq!(exec_rel_by, None);
-    let alerts_before: i64 = conn
-        .query_row("SELECT COUNT(*) FROM messages WHERE kind = 'alert'", [], |r| r.get(0))
-        .unwrap();
-    assert_eq!(alerts_before, 0, "provisional teardown fence must NOT emit alert mail");
+    // SIGTERM is delivered before writing `'teardown in progress'` (R2-N2), so poll briefly for
+    // the provisional fence commit + `release_by_epoch = NULL`, and verify ZERO alert mails yet.
+    let prov_dl = Instant::now() + Duration::from_secs(5);
+    let exec_seq = loop {
+        let row: (i64, Option<String>, Option<f64>) = conn
+            .query_row(
+                "SELECT seq, fence_reason, release_by_epoch FROM resource_tickets ORDER BY seq DESC LIMIT 1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        if row.1.as_deref() == Some("teardown in progress") && row.2.is_none() {
+            break row.0;
+        }
+        assert!(
+            Instant::now() < prov_dl,
+            "timed out waiting for provisional teardown fence (got {row:?})"
+        );
+        thread::sleep(Duration::from_millis(25));
+    };
+    assert_eq!(
+        count_high_alerts(&conn),
+        0,
+        "provisional teardown fence must NOT emit alert mail"
+    );
 
     // SIGKILL the supervisor mid-teardown!
     unsafe {
@@ -1681,12 +1714,53 @@ while true; do sleep 0.05; done
     let exec_status = exec_sup.child.wait().unwrap();
     assert_eq!(exec_status.signal(), Some(libc::SIGKILL));
 
-    // Reaper MUST refuse to reap the fenced ticket even though the supervisor PID is dead!
+    // Reaper MUST refuse to reap the hardware ticket, upgrade `fence_reason` once to
+    // `'supervisor died during teardown'`, log 1 `resource.cleanup_pending` event, and send 1 alert.
     let reap = Command::new(&bin)
+        .args(["--root", root.to_str().unwrap(), "resource", "reap"])
+        .output()
+        .unwrap();
+    assert!(reap.status.success());
+    assert!(
+        String::from_utf8_lossy(&reap.stdout).contains("Reaped 0"),
+        "hardware teardown fence must not be reaped: {}",
+        String::from_utf8_lossy(&reap.stdout)
+    );
+    assert_eq!(count_cleanup_events(&conn), 1);
+    assert_eq!(count_high_alerts(&conn), 1);
+    let alert_body: String = conn
+        .query_row(
+            "SELECT body FROM messages WHERE kind = 'alert' ORDER BY id DESC LIMIT 1",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(
+        alert_body.contains("supervisor died during teardown")
+            && alert_body.contains(&format!("peerswarm resource release {exec_seq} --force")),
+        "orphaned teardown alert body missing details:\n{alert_body}"
+    );
+
+    // Repeat reap MUST NOT emit duplicate events or alert mails.
+    let reap_repeat = Command::new(&bin)
         .args(["--root", root.to_str().unwrap(), "resource", "reap"])
         .status()
         .unwrap();
-    assert!(reap.success());
+    assert!(reap_repeat.success());
+    assert_eq!(count_cleanup_events(&conn), 1);
+    assert_eq!(count_high_alerts(&conn), 1);
+
+    // Plain-text `resource status` MUST display the upgraded fence visibly.
+    let status_text = Command::new(&bin)
+        .args(["--root", root.to_str().unwrap(), "resource", "status"])
+        .output()
+        .unwrap();
+    assert!(status_text.status.success());
+    let status_stdout = String::from_utf8_lossy(&status_text.stdout);
+    assert!(
+        status_stdout.contains("[FENCED: supervisor died during teardown]"),
+        "text resource status must display fence state:\n{status_stdout}"
+    );
 
     assert_eq!(
         try_acquire_zero("gpu1"),
@@ -1705,9 +1779,11 @@ while true; do sleep 0.05; done
     assert_eq!(g1.holders[0].seq, exec_seq);
     assert_eq!(
         g1.holders[0].fence_reason.as_deref(),
-        Some("teardown in progress")
+        Some("supervisor died during teardown")
     );
     assert_eq!(g1.holders[0].release_by_epoch, None);
+    assert_eq!(count_cleanup_events(&conn), 1);
+    assert_eq!(count_high_alerts(&conn), 1);
 
     // Clean up orphaned test bash child before operator forced release.
     unsafe {
@@ -1796,6 +1872,8 @@ while true; do sleep 0.05; done
         .status()
         .unwrap();
     assert!(reap2.success());
+    assert_eq!(count_cleanup_events(&conn), 2);
+    assert_eq!(count_high_alerts(&conn), 2);
 
     assert_eq!(
         try_acquire_zero("gpu1"),
@@ -1807,8 +1885,10 @@ while true; do sleep 0.05; done
     assert_eq!(g1_b.holders[0].seq, hold_seq);
     assert_eq!(
         g1_b.holders[0].fence_reason.as_deref(),
-        Some("teardown in progress")
+        Some("supervisor died during teardown")
     );
+    assert_eq!(count_cleanup_events(&conn), 2);
+    assert_eq!(count_high_alerts(&conn), 2);
 
     let forced2 = Command::new(&bin)
         .args([
@@ -1823,6 +1903,101 @@ while true; do sleep 0.05; done
         .unwrap();
     assert!(forced2.success());
     assert_eq!(try_acquire_zero("gpu1"), 0);
+
+    // Part C: CPU-only `build` lock SIGKILL'd mid-teardown (`cpu-gate` TERM->KILL style):
+    // reaper MUST release cleanly with 0 additional events/alerts so `build` never wedges!
+    let cpu_term_seen = tmp.path().join("cpu_term_seen");
+    let cpu_child_pid_file = tmp.path().join("cpu_child_pid");
+    let cpu_script = format!(
+        r#"
+set -u
+echo $$ > {pid_file}
+trap 'echo term > {term_seen}; sleep 30; exit 0' TERM
+while true; do sleep 0.05; done
+"#,
+        pid_file = peerswarm::tmux::shell_quote(&cpu_child_pid_file.display().to_string()),
+        term_seen = peerswarm::tmux::shell_quote(&cpu_term_seen.display().to_string()),
+    );
+    let mut cpu_sup = ChildGroupGuard::spawn(Command::new(&bin).args([
+        "--root",
+        root.to_str().unwrap(),
+        "resource",
+        "exec",
+        "--locks",
+        "build",
+        "--max-run",
+        "1",
+        "--stop-grace",
+        "20",
+        "--owner",
+        "agy",
+        "--",
+        "bash",
+        "-c",
+        &cpu_script,
+    ]));
+    wait_for_file(&cpu_term_seen, 8);
+    let cpu_child_pid: i32 = std::fs::read_to_string(&cpu_child_pid_file)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+
+    let cpu_dl = Instant::now() + Duration::from_secs(5);
+    let cpu_seq = loop {
+        let row: (i64, Option<String>, Option<f64>) = conn
+            .query_row(
+                "SELECT seq, fence_reason, release_by_epoch FROM resource_tickets ORDER BY seq DESC LIMIT 1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        if row.1.as_deref() == Some("teardown in progress") && row.2.is_none() {
+            break row.0;
+        }
+        assert!(
+            Instant::now() < cpu_dl,
+            "timed out waiting for CPU build provisional teardown fence (got {row:?})"
+        );
+        thread::sleep(Duration::from_millis(25));
+    };
+
+    unsafe {
+        libc::kill(cpu_sup.child.id() as i32, libc::SIGKILL);
+    }
+    let cpu_status = cpu_sup.child.wait().unwrap();
+    assert_eq!(cpu_status.signal(), Some(libc::SIGKILL));
+    unsafe {
+        libc::kill(-cpu_child_pid, libc::SIGKILL);
+        libc::kill(cpu_child_pid, libc::SIGKILL);
+    }
+
+    let reap_cpu = Command::new(&bin)
+        .args(["--root", root.to_str().unwrap(), "resource", "reap"])
+        .output()
+        .unwrap();
+    assert!(reap_cpu.status.success());
+    assert!(
+        String::from_utf8_lossy(&reap_cpu.stdout).contains("Reaped 1"),
+        "CPU-only dead teardown ticket must be reaped cleanly: {}",
+        String::from_utf8_lossy(&reap_cpu.stdout)
+    );
+    let (cpu_state, cpu_fence): (String, Option<String>) = conn
+        .query_row(
+            "SELECT state, fence_reason FROM resource_tickets WHERE seq = ?1",
+            rusqlite::params![cpu_seq],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(cpu_state, "released");
+    assert_eq!(cpu_fence, None);
+    assert_eq!(count_cleanup_events(&conn), 2, "CPU-only reap must emit 0 new events");
+    assert_eq!(count_high_alerts(&conn), 2, "CPU-only reap must emit 0 new alerts");
+    assert_eq!(
+        try_acquire_zero("build"),
+        0,
+        "build lock must be immediately acquirable after dead teardown supervisor is reaped"
+    );
 }
 
 #[test]
@@ -2054,7 +2229,7 @@ capacity = 1
     q_gpu0_head.terminate_and_wait();
     q_kakapo_head.terminate_and_wait();
     h_sparks.terminate_and_wait();
-    let _ = peerswarm::resource::reap_dead_tickets(&mut conn).unwrap();
+    let _ = peerswarm::resource::reap_dead_tickets(&ws, &mut conn).unwrap();
 
     // (c) Starvation-freedom negative: sparks held only 600s, H queued on sparks+gpu0,
     //     T (gpu0 --max-run 1800) exceeds rel_in -> MUST NOT jump ahead (exits 75)!
@@ -2120,7 +2295,7 @@ capacity = 1
 
     q_gpu0_head2.terminate_and_wait();
     h_sparks_short.terminate_and_wait();
-    let _ = peerswarm::resource::reap_dead_tickets(&mut conn).unwrap();
+    let _ = peerswarm::resource::reap_dead_tickets(&ws, &mut conn).unwrap();
 
     // (e) Counting-pool surplus: build (cap=5) + export-mem (cap=1):
     //     #1 holds build+export-mem (rel_in=3600s); H1 & H2 queued on build+export-mem (reserve 2 slots).
@@ -5567,7 +5742,7 @@ fn test_remote_durable_job_network_partition_keeps_lease_fenced_until_confirmed_
     }
 
     // 2. Verify: job stays non-terminal, ticket stays FENCED with release_by_epoch=NULL, and reaper does NOT release it!
-    let reaped = peerswarm::resource::reap_dead_tickets(&mut conn).unwrap();
+    let reaped = peerswarm::resource::reap_dead_tickets(&ws, &mut conn).unwrap();
     assert_eq!(reaped, 0, "reaper must NOT reap durably fenced remote ticket");
     let _ = jobs::refresh_running_jobs(&ws, &conn, false).unwrap();
 
@@ -5731,7 +5906,7 @@ fn test_remote_durable_job_failed_stop_and_unavailable_systemd_keep_lease_fenced
     assert_eq!(still.remote_phase.as_deref(), Some("reconciling"));
     assert!(still.cancel_requested);
 
-    let _ = peerswarm::resource::reap_dead_tickets(&mut conn).unwrap();
+    let _ = peerswarm::resource::reap_dead_tickets(&ws, &mut conn).unwrap();
     let fenced_entry = query_resource_entry(&ws, &mut conn, "seed-a");
     assert_eq!(fenced_entry.held_slots, 2, "lease MUST stay fenced after failed stop: {:?}", fenced_entry);
 
@@ -5967,7 +6142,7 @@ fn test_remote_durable_job_supervisor_loss_preserves_fence_through_reap_and_reco
     std::fs::write(mock_dir.join("remote_state"), "active\n").unwrap();
 
     // Run collector sequence: reap_dead_tickets() followed by refresh_running_jobs(..., false)
-    let reaped = peerswarm::resource::reap_dead_tickets(&mut conn).unwrap();
+    let reaped = peerswarm::resource::reap_dead_tickets(&ws, &mut conn).unwrap();
     assert_eq!(reaped, 0, "fenced remote ticket MUST survive dead-PID reaping!");
     let updated = jobs::refresh_running_jobs(&ws, &conn, false).unwrap();
     assert_eq!(updated, 0, "dead local supervisor MUST NOT falsely complete fenced remote job!");
@@ -6774,7 +6949,7 @@ fn test_remote_durable_job_collector_auto_recovery_timeout_intent_backfill_and_s
     let _ = older_excl.wait();
     let _ = h1.kill();
     let _ = h1.wait();
-    let _ = peerswarm::resource::reap_dead_tickets(&mut conn).unwrap();
+    let _ = peerswarm::resource::reap_dead_tickets(&ws, &mut conn).unwrap();
 
     // (b) While a non-exclusive `remote_supervised` job with `--max-run 60` holds slot 0 on `seed-a`,
     //     it advertises `release_by_epoch = None`, so a newer bounded local job (`--max-run 5`)

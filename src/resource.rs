@@ -709,8 +709,34 @@ pub struct HoldOptions<'a> {
     pub sha: Option<&'a str>,
 }
 
+const TEARDOWN_IN_PROGRESS_FENCE: &str = "teardown in progress";
+const SUPERVISOR_DIED_DURING_TEARDOWN_FENCE: &str = "supervisor died during teardown";
+
 fn is_ticket_fenced(fenced_job_id: Option<i64>, fence_reason: Option<&str>) -> bool {
     fenced_job_id.is_some() || fence_reason.is_some_and(|r| !r.trim().is_empty())
+}
+
+fn is_provisional_teardown_fence(fenced_job_id: Option<i64>, fence_reason: Option<&str>) -> bool {
+    fenced_job_id.is_none() && fence_reason.map(str::trim) == Some(TEARDOWN_IN_PROGRESS_FENCE)
+}
+
+fn resource_requires_fail_closed_teardown(res: &str) -> bool {
+    matches!(res, "sparks" | "export-mem") || res.starts_with("gpu")
+}
+
+#[derive(Debug, Clone)]
+struct FenceAlertRecord {
+    seq: i64,
+    job_id: Option<i64>,
+    owner: String,
+    resources: Vec<String>,
+    reason: String,
+}
+
+#[derive(Debug, Default)]
+struct ReapTxOutcome {
+    reaped: usize,
+    orphaned_fences: Vec<FenceAlertRecord>,
 }
 
 fn ticket_needs_reap(
@@ -723,6 +749,9 @@ fn ticket_needs_reap(
 ) -> bool {
     if is_process_alive(pid, ticks) {
         return false;
+    }
+    if state == "held" && is_provisional_teardown_fence(fenced_job_id, fence_reason) {
+        return true;
     }
     if state == "held" && is_ticket_fenced(fenced_job_id, fence_reason) {
         return release_by_epoch.is_some();
@@ -774,22 +803,29 @@ fn has_reapable_dead_in_slices(held: &[ResourceTicket], queued: &[ResourceTicket
     })
 }
 
-fn reap_dead_tickets_once(conn: &mut Connection) -> Result<usize> {
+fn reap_dead_tickets_once(conn: &mut Connection) -> Result<ReapTxOutcome> {
     // Fast read-only path: when every active ticket belongs to a live process (the 99.9% steady
     // state), avoid taking a BEGIN IMMEDIATE write lock on dashboard snapshots and collector ticks.
     if !has_reapable_dead_ticket_rows(conn)? {
-        return Ok(0);
+        return Ok(ReapTxOutcome::default());
     }
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let count = reap_dead_in_tx(&tx)?;
+    let outcome = reap_dead_in_tx(&tx)?;
     tx.commit()?;
-    Ok(count)
+    Ok(outcome)
 }
 
 /// Remove tickets and allocations belonging to dead or PID-recycled processes.
-pub fn reap_dead_tickets(conn: &mut Connection) -> Result<usize> {
+///
+/// If a supervisor dies mid-teardown while holding a provisional `'teardown in progress'` fence:
+/// - CPU-only locks (`build`, `cpu-gate`, `maxq-build`, etc.) are released cleanly so cancellations
+///   never wedge CPU slots.
+/// - Hardware locks (`gpu*`, `sparks`, `export-mem`) stay fenced, atomically upgrade `fence_reason`
+///   to `'supervisor died during teardown'`, log `resource.cleanup_pending`, and emit one
+///   high-priority system alert after commit.
+pub fn reap_dead_tickets(ws: &Workspace, conn: &mut Connection) -> Result<usize> {
     let deadline = Instant::now() + REAP_BUSY_MAX_WAIT;
-    crate::db::retry_sqlite_busy_bounded_with_sleep(
+    let outcome = crate::db::retry_sqlite_busy_bounded_with_sleep(
         REAP_BUSY_MAX_RETRIES,
         REAP_BUSY_MAX_WAIT,
         crate::db::SQLITE_BUSY_RETRY_BASE,
@@ -800,24 +836,110 @@ pub fn reap_dead_tickets(conn: &mut Connection) -> Result<usize> {
             let mut guard = crate::db::BusyTimeoutGuard::clamp(conn, remaining);
             reap_dead_tickets_once(guard.conn())
         },
-    )
+    )?;
+    emit_orphaned_teardown_fence_alerts(ws, conn, &outcome.orphaned_fences);
+    Ok(outcome.reaped)
 }
 
-fn reap_dead_in_tx(tx: &rusqlite::Transaction<'_>) -> Result<usize> {
-    let live_rows: Vec<(i64, i64, i64, String, Option<i64>, Option<String>)> = {
+fn load_ticket_resources_in_tx(
+    tx: &rusqlite::Transaction<'_>,
+    seq: i64,
+    resources_json: &str,
+) -> Result<Vec<String>> {
+    let mut resources: Vec<String> =
+        serde_json::from_str::<Vec<String>>(resources_json).unwrap_or_default();
+    let mut stmt = tx.prepare(
+        "SELECT DISTINCT resource FROM resource_allocations WHERE ticket_seq = ?1 ORDER BY resource",
+    )?;
+    let alloc_rows = stmt.query_map(params![seq], |r| r.get::<_, String>(0))?;
+    for row in alloc_rows {
+        let res = row?;
+        if !resources.contains(&res) {
+            resources.push(res);
+        }
+    }
+    Ok(resources)
+}
+
+fn reap_dead_in_tx(tx: &rusqlite::Transaction<'_>) -> Result<ReapTxOutcome> {
+    let live_rows: Vec<(
+        i64,
+        i64,
+        i64,
+        String,
+        Option<i64>,
+        Option<String>,
+        Option<i64>,
+        String,
+        String,
+    )> = {
         let mut stmt = tx.prepare(
-            "SELECT seq, pid, pid_start_ticks, state, fenced_job_id, fence_reason FROM resource_tickets WHERE state IN ('queued', 'held')",
+            "SELECT seq, pid, pid_start_ticks, state, fenced_job_id, fence_reason, job_id, owner, resources_json
+               FROM resource_tickets
+              WHERE state IN ('queued', 'held')",
         )?;
         let mapped = stmt.query_map([], |r| {
-            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?))
+            Ok((
+                r.get(0)?,
+                r.get(1)?,
+                r.get(2)?,
+                r.get(3)?,
+                r.get(4)?,
+                r.get(5)?,
+                r.get(6)?,
+                r.get(7)?,
+                r.get(8)?,
+            ))
         })?;
         mapped.collect::<rusqlite::Result<Vec<_>>>()?
     };
     let now = now_iso();
-    let mut reaped = 0usize;
-    for (seq, pid, ticks, state, fenced_job_id, fence_reason) in live_rows {
+    let mut outcome = ReapTxOutcome::default();
+    for (seq, pid, ticks, state, fenced_job_id, fence_reason, job_id, owner, resources_json) in
+        live_rows
+    {
         if !is_process_alive(pid, ticks) {
-            if state == "held" && is_ticket_fenced(fenced_job_id, fence_reason.as_deref()) {
+            if state == "held" && is_provisional_teardown_fence(fenced_job_id, fence_reason.as_deref()) {
+                let resources = load_ticket_resources_in_tx(tx, seq, &resources_json)?;
+                if resources.iter().any(|r| resource_requires_fail_closed_teardown(r)) {
+                    let changed = tx.execute(
+                        "UPDATE resource_tickets
+                            SET fenced_job_id = COALESCE(fenced_job_id, ?1),
+                                fence_reason = ?2,
+                                release_by_epoch = NULL
+                          WHERE seq = ?3
+                            AND state = 'held'
+                            AND fenced_job_id IS NULL
+                            AND TRIM(COALESCE(fence_reason, '')) = ?4",
+                        params![
+                            job_id,
+                            SUPERVISOR_DIED_DURING_TEARDOWN_FENCE,
+                            seq,
+                            TEARDOWN_IN_PROGRESS_FENCE,
+                        ],
+                    )?;
+                    if changed > 0 {
+                        log_cleanup_pending_event(
+                            tx,
+                            seq,
+                            job_id,
+                            job_id,
+                            &resources,
+                            SUPERVISOR_DIED_DURING_TEARDOWN_FENCE,
+                        )?;
+                        outcome.orphaned_fences.push(FenceAlertRecord {
+                            seq,
+                            job_id,
+                            owner,
+                            resources,
+                            reason: SUPERVISOR_DIED_DURING_TEARDOWN_FENCE.to_string(),
+                        });
+                    }
+                    continue;
+                }
+                // CPU-only lock with a dead teardown supervisor: fall through and release cleanly
+                // (clearing `fence_reason` and allocations) so cancellations never wedge CPU pools.
+            } else if state == "held" && is_ticket_fenced(fenced_job_id, fence_reason.as_deref()) {
                 // Durably fenced ticket: NEVER reap allocations solely because the local
                 // owner PID died. Clear `release_by_epoch` so bounded backfill never assumes
                 // a release deadline while termination/cleanup is unconfirmed.
@@ -829,13 +951,18 @@ fn reap_dead_in_tx(tx: &rusqlite::Transaction<'_>) -> Result<usize> {
             }
             tx.execute("DELETE FROM resource_allocations WHERE ticket_seq = ?1", params![seq])?;
             tx.execute(
-                "UPDATE resource_tickets SET state = 'released', released_at = ?1 WHERE seq = ?2",
+                "UPDATE resource_tickets
+                    SET state = 'released',
+                        released_at = ?1,
+                        fence_reason = NULL,
+                        release_by_epoch = NULL
+                  WHERE seq = ?2",
                 params![now, seq],
             )?;
-            reaped += 1;
+            outcome.reaped += 1;
         }
     }
-    Ok(reaped)
+    Ok(outcome)
 }
 
 #[derive(Debug, Clone)]
@@ -885,7 +1012,7 @@ fn clean_opt_meta(v: Option<&str>) -> Option<String> {
 }
 
 pub fn resource_status(ws: &Workspace, conn: &mut Connection) -> Result<ResourceStatusReport> {
-    let reaped = reap_dead_tickets(conn)?;
+    let reaped = reap_dead_tickets(ws, conn)?;
 
     let active_tickets = load_active_tickets(conn)?;
     let allocs = load_allocations(conn)?;
@@ -1210,7 +1337,7 @@ pub fn pick_from_pool(
     extra_fallback: &[String],
     probe_ssh: bool,
 ) -> Result<String> {
-    let _ = reap_dead_tickets(conn)?;
+    let _ = reap_dead_tickets(ws, conn)?;
     let pool = ws
         .config
         .resources
@@ -1535,7 +1662,7 @@ pub fn acquire_ticket_with_meta_deadline(
             } else {
                 remaining
             };
-            let res: Result<std::result::Result<(i64, Option<i64>), i32>> = {
+            let res: Result<std::result::Result<(i64, Option<i64>, Vec<FenceAlertRecord>), i32>> = {
                 let mut busy_guard = crate::db::BusyTimeoutGuard::clamp(conn, busy_cap);
                 (|| {
                     let tx = busy_guard
@@ -1548,7 +1675,7 @@ pub fn acquire_ticket_with_meta_deadline(
                         );
                         return Ok(Err(EXIT_WAIT_TIMEOUT));
                     }
-                    reap_dead_in_tx(&tx)?;
+                    let reap_out = reap_dead_in_tx(&tx)?;
                     let gate_seq = match check_nesting_in_tx(&tx, &canonical, exclusive)? {
                         NestCheck::Clean => None,
                         NestCheck::Enclosed(g) => Some(g),
@@ -1609,11 +1736,14 @@ pub fn acquire_ticket_with_meta_deadline(
                         return Ok(Err(EXIT_WAIT_TIMEOUT));
                     }
                     tx.commit()?;
-                    Ok(Ok((seq, gate_seq)))
+                    Ok(Ok((seq, gate_seq, reap_out.orphaned_fences)))
                 })()
             };
             match res {
-                Ok(Ok(pair)) => break pair,
+                Ok(Ok((seq, gate_seq, orphaned_fences))) => {
+                    emit_orphaned_teardown_fence_alerts(ws, conn, &orphaned_fences);
+                    break (seq, gate_seq);
+                }
                 Ok(Err(code)) => return Ok(Err(code)),
                 Err(err) if crate::db::is_sqlite_busy_or_locked(&err) => {
                     let sig = RECEIVED_SIGNAL.load(Ordering::SeqCst);
@@ -1731,8 +1861,9 @@ pub fn acquire_ticket_with_meta_deadline(
                 )
             };
             let ready_for_grant = match ready_res {
-                Ok(ready) => {
+                Ok((ready, orphaned_fences)) => {
                     poll_busy_attempt = 0;
+                    emit_orphaned_teardown_fence_alerts(ws, conn, &orphaned_fences);
                     ready
                 }
                 Err(err) if crate::db::is_sqlite_busy_or_locked(&err) => {
@@ -1898,8 +2029,9 @@ pub fn acquire_ticket_with_meta_deadline(
                 )
             };
             let attempt = match grant_res {
-                Ok(grant) => {
+                Ok((grant, orphaned_fences)) => {
                     grant_busy_attempt = 0;
+                    emit_orphaned_teardown_fence_alerts(ws, conn, &orphaned_fences);
                     grant
                 }
                 Err(err) if crate::db::is_sqlite_busy_or_locked(&err) => {
@@ -2197,12 +2329,12 @@ fn can_ticket_grant_now(
     no_backfill: bool,
     stop_grace_secs: u64,
     gate_ancestors: &HashSet<i64>,
-) -> Result<bool> {
+) -> Result<(bool, Vec<FenceAlertRecord>)> {
     let (canceled, held, queued, allocs) = {
         let tx = conn.transaction_with_behavior(TransactionBehavior::Deferred)?;
         let canceled = ticket_is_canceled_local_hardware(&tx, seq, canonical)?;
         if canceled {
-            return Ok(false);
+            return Ok((false, Vec::new()));
         }
         let held = load_tickets_by_state_in_tx(&tx, "held")?;
         let queued = load_tickets_by_state_in_tx(&tx, "queued")?;
@@ -2211,11 +2343,13 @@ fn can_ticket_grant_now(
     };
     let _ = canceled;
 
+    let mut orphaned_fences = Vec::new();
     let (held, queued, allocs) = if has_reapable_dead_in_slices(&held, &queued) {
-        let _ = reap_dead_tickets_once(conn)?;
+        let reap_out = reap_dead_tickets_once(conn)?;
+        orphaned_fences = reap_out.orphaned_fences;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Deferred)?;
         if ticket_is_canceled_local_hardware(&tx, seq, canonical)? {
-            return Ok(false);
+            return Ok((false, orphaned_fences));
         }
         let held = load_tickets_by_state_in_tx(&tx, "held")?;
         let queued = load_tickets_by_state_in_tx(&tx, "queued")?;
@@ -2225,21 +2359,24 @@ fn can_ticket_grant_now(
         (held, queued, allocs)
     };
 
-    Ok(evaluate_grant_eligibility(
-        ws,
-        seq,
-        canonical,
-        exclusive,
-        is_gate,
-        max_run_secs,
-        no_backfill,
-        stop_grace_secs,
-        gate_ancestors,
-        &held,
-        &queued,
-        &allocs,
-    )
-    .is_some())
+    Ok((
+        evaluate_grant_eligibility(
+            ws,
+            seq,
+            canonical,
+            exclusive,
+            is_gate,
+            max_run_secs,
+            no_backfill,
+            stop_grace_secs,
+            gate_ancestors,
+            &held,
+            &queued,
+            &allocs,
+        )
+        .is_some(),
+        orphaned_fences,
+    ))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2256,13 +2393,13 @@ fn try_grant_ticket(
     gate_ancestors: &HashSet<i64>,
     enclosing_gate_seq: Option<i64>,
     grant_deadline: Option<Instant>,
-) -> Result<Option<GrantInfo>> {
+) -> Result<(Option<GrantInfo>, Vec<FenceAlertRecord>)> {
     // Read-only precheck (DEFERRED snapshot -> zero write lock in WAL mode!): avoid taking
     // BEGIN IMMEDIATE every 250ms while slots are held by live holders or older FIFO waiters.
     {
         let tx = conn.transaction_with_behavior(TransactionBehavior::Deferred)?;
         if ticket_is_canceled_local_hardware(&tx, seq, canonical)? {
-            return Ok(None);
+            return Ok((None, Vec::new()));
         }
         if enclosing_gate_seq.is_none() {
             let held = load_tickets_by_state_in_tx(&tx, "held")?;
@@ -2285,22 +2422,22 @@ fn try_grant_ticket(
                 )
                 .is_none()
             {
-                return Ok(None);
+                return Ok((None, Vec::new()));
             }
         }
     }
 
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     if grant_deadline.is_some_and(|dl| Instant::now() >= dl) {
-        return Ok(None);
+        return Ok((None, Vec::new()));
     }
-    reap_dead_in_tx(&tx)?;
+    let reap_out = reap_dead_in_tx(&tx)?;
 
     // Serialize a local durable hardware grant with job stop. A canceled job must
     // not acquire a fresh hardware allocation after the stop transaction.
     if ticket_is_canceled_local_hardware(&tx, seq, canonical)? {
         tx.commit()?;
-        return Ok(None);
+        return Ok((None, reap_out.orphaned_fences));
     }
 
     // Inside an enclosing gate or an ancestor lease that already holds these resources, that
@@ -2317,26 +2454,29 @@ fn try_grant_ticket(
             params![granted_at, release_by, seq],
         )?;
         if grant_deadline.is_some_and(|dl| Instant::now() >= dl) {
-            return Ok(None);
+            return Ok((None, Vec::new()));
         }
         tx.commit()?;
-        return Ok(Some(GrantInfo {
-            ticket_seq: seq,
-            host: canonical.first().cloned(),
-            resources: canonical.to_vec(),
-            slots: BTreeMap::new(),
-            exclusive,
-            is_gate,
-            pid: std::process::id() as i64,
-            owner: String::new(),
-            backfilled_ahead_of: None,
-            release_by_epoch: release_by,
-            granted_at,
-            borrowed: false,
-            parent_fence_id: None,
-            parent_host: None,
-            borrowed_resources: Vec::new(),
-        }));
+        return Ok((
+            Some(GrantInfo {
+                ticket_seq: seq,
+                host: canonical.first().cloned(),
+                resources: canonical.to_vec(),
+                slots: BTreeMap::new(),
+                exclusive,
+                is_gate,
+                pid: std::process::id() as i64,
+                owner: String::new(),
+                backfilled_ahead_of: None,
+                release_by_epoch: release_by,
+                granted_at,
+                borrowed: false,
+                parent_fence_id: None,
+                parent_host: None,
+                borrowed_resources: Vec::new(),
+            }),
+            reap_out.orphaned_fences,
+        ));
     }
 
     let held = load_tickets_by_state_in_tx(&tx, "held")?;
@@ -2359,7 +2499,7 @@ fn try_grant_ticket(
         &allocs,
     ) else {
         tx.commit()?;
-        return Ok(None);
+        return Ok((None, reap_out.orphaned_fences));
     };
 
     // 3. Grant atomically (never committing past `--wait` deadline)!
@@ -2387,27 +2527,30 @@ fn try_grant_ticket(
         |r| r.get(0),
     )?;
     if grant_deadline.is_some_and(|dl| Instant::now() >= dl) {
-        return Ok(None);
+        return Ok((None, Vec::new()));
     }
     tx.commit()?;
 
-    Ok(Some(GrantInfo {
-        ticket_seq: seq,
-        host: canonical.first().cloned(),
-        resources: canonical.to_vec(),
-        slots: chosen_slots,
-        exclusive,
-        is_gate,
-        pid: std::process::id() as i64,
-        owner,
-        backfilled_ahead_of,
-        release_by_epoch: release_by,
-        granted_at,
-        borrowed: false,
-        parent_fence_id: None,
-        parent_host: None,
-        borrowed_resources: Vec::new(),
-    }))
+    Ok((
+        Some(GrantInfo {
+            ticket_seq: seq,
+            host: canonical.first().cloned(),
+            resources: canonical.to_vec(),
+            slots: chosen_slots,
+            exclusive,
+            is_gate,
+            pid: std::process::id() as i64,
+            owner,
+            backfilled_ahead_of,
+            release_by_epoch: release_by,
+            granted_at,
+            borrowed: false,
+            parent_fence_id: None,
+            parent_host: None,
+            borrowed_resources: Vec::new(),
+        }),
+        reap_out.orphaned_fences,
+    ))
 }
 
 fn sort_dedup_times(times: &mut Vec<f64>) {
@@ -2764,8 +2907,6 @@ pub(crate) fn hol_blockers_readonly(
     compute_hol_blockers(ws, &held, &queued, &allocs, now_epoch())
 }
 
-const TEARDOWN_IN_PROGRESS_FENCE: &str = "teardown in progress";
-
 #[cfg(test)]
 fn release_ticket_once(conn: &mut Connection, seq: i64) -> Result<()> {
     release_ticket_once_inner(conn, seq, None)
@@ -3058,6 +3199,111 @@ fn resolve_fence_alert_target(
     (ws.config.project.master.clone(), None)
 }
 
+fn log_cleanup_pending_event(
+    conn: &Connection,
+    seq: i64,
+    job_id: Option<i64>,
+    fenced_job_id: Option<i64>,
+    resources: &[String],
+    reason: &str,
+) -> Result<()> {
+    let job_label = fenced_job_id
+        .map(|jid| format!("Job #{jid}: "))
+        .unwrap_or_default();
+    let summary = format!(
+        "{job_label}fenced ticket #{seq} ({}) after unconfirmed teardown: {reason}",
+        resources.join(",")
+    );
+    log_event(
+        conn,
+        "resource.cleanup_pending",
+        crate::mail::SYSTEM_SENDER,
+        &summary,
+        Some(&serde_json::json!({
+            "ticket_seq": seq,
+            "job_id": job_id,
+            "fenced_job_id": fenced_job_id,
+            "resources": resources,
+            "reason": reason,
+        })),
+    )?;
+    Ok(())
+}
+
+fn emit_unconfirmed_teardown_alert(
+    ws: &Workspace,
+    conn: &Connection,
+    alert: &FenceAlertRecord,
+    send_mail: bool,
+) {
+    let job_clause = alert
+        .job_id
+        .map(|jid| format!(" to local job #{jid}"))
+        .unwrap_or_default();
+    let resources_csv = alert.resources.join(", ");
+    let body = format!(
+        "Hardware/resource ticket #{} ({resources_csv}) remains held and fenced{job_clause} because cleanup after --max-run/stop could not be confirmed: {}. No automatic local-job fence reconciler will release this ticket. Before any release, an authorized operator must manually verify the job, process group, and any job-owned containers or GPU processes have ended on every host. Re-check that ticket #{} is still held and owned by this workload. Only after verification and explicit release authorization may the operator manually run:\n  peerswarm resource release {} --force",
+        alert.seq, alert.reason, alert.seq, alert.seq
+    );
+    eprintln!("{body}");
+    if !send_mail {
+        return;
+    }
+    let subject = match alert.job_id {
+        Some(jid) => format!(
+            "Job #{jid}: resource ticket #{} fenced after unconfirmed teardown",
+            alert.seq
+        ),
+        None => format!(
+            "Resource ticket #{} fenced after unconfirmed teardown",
+            alert.seq
+        ),
+    };
+    let (to_target, item_id) = resolve_fence_alert_target(ws, conn, alert.job_id, &alert.owner);
+    if let Err(err) = crate::mail::send_mail(
+        ws,
+        conn,
+        crate::mail::SendMailInput {
+            from_peer: crate::mail::SYSTEM_SENDER,
+            to_target: &to_target,
+            kind: "alert",
+            priority: "high",
+            subject: &subject,
+            body: &body,
+            item_id,
+            tier_hint: None,
+            thread_id: None,
+            artifact_path: None,
+            allow_nudge: true,
+        },
+    ) {
+        let summary = format!(
+            "Ticket #{} unconfirmed-teardown alert delivery failed: {err}",
+            alert.seq
+        );
+        eprintln!("{summary}");
+        if let Err(log_err) = log_event(
+            conn,
+            "resource.cleanup_alert_failed",
+            crate::mail::SYSTEM_SENDER,
+            &summary,
+            None,
+        ) {
+            eprintln!("Failed recording cleanup alert error: {log_err}");
+        }
+    }
+}
+
+fn emit_orphaned_teardown_fence_alerts(
+    ws: &Workspace,
+    conn: &Connection,
+    alerts: &[FenceAlertRecord],
+) {
+    for alert in alerts {
+        emit_unconfirmed_teardown_alert(ws, conn, alert, true);
+    }
+}
+
 /// Durably fence a held ticket when `--max-run`/stop teardown cannot be confirmed, preventing
 /// premature release or dead-PID reaping, and emit the usual high-priority system alert.
 fn fence_ticket_after_unconfirmed_teardown(
@@ -3117,25 +3363,13 @@ fn fence_ticket_after_unconfirmed_teardown(
                 params![target_fenced_job_id, next_fence_reason, seq, expected_pid],
             )?;
             if !already_hard_fenced {
-                let job_label = target_fenced_job_id
-                    .map(|jid| format!("Job #{jid}: "))
-                    .unwrap_or_default();
-                let summary = format!(
-                    "{job_label}fenced ticket #{seq} ({}) after unconfirmed teardown: {next_fence_reason}",
-                    resources.join(",")
-                );
-                log_event(
+                log_cleanup_pending_event(
                     &tx,
-                    "resource.cleanup_pending",
-                    crate::mail::SYSTEM_SENDER,
-                    &summary,
-                    Some(&serde_json::json!({
-                        "ticket_seq": seq,
-                        "job_id": job_id,
-                        "fenced_job_id": target_fenced_job_id,
-                        "resources": resources,
-                        "reason": next_fence_reason,
-                    })),
+                    seq,
+                    job_id,
+                    target_fenced_job_id,
+                    resources,
+                    &next_fence_reason,
                 )?;
             }
             tx.commit()?;
@@ -3146,53 +3380,14 @@ fn fence_ticket_after_unconfirmed_teardown(
     let Some((newly_fenced, job_id, recorded_reason)) = outcome else {
         return Ok(());
     };
-    let job_clause = job_id
-        .map(|jid| format!(" to local job #{jid}"))
-        .unwrap_or_default();
-    let resources_csv = resources.join(", ");
-    let body = format!(
-        "Hardware/resource ticket #{seq} ({resources_csv}) remains held and fenced{job_clause} because cleanup after --max-run/stop could not be confirmed: {recorded_reason}. No automatic local-job fence reconciler will release this ticket. Before any release, an authorized operator must manually verify the job, process group, and any job-owned containers or GPU processes have ended on every host. Re-check that ticket #{seq} is still held and owned by this workload. Only after verification and explicit release authorization may the operator manually run:\n  peerswarm resource release {seq} --force"
-    );
-    eprintln!("{body}");
-    if !newly_fenced {
-        return Ok(());
-    }
-    let subject = match job_id {
-        Some(jid) => format!("Job #{jid}: resource ticket #{seq} fenced after unconfirmed teardown"),
-        None => format!("Resource ticket #{seq} fenced after unconfirmed teardown"),
+    let alert = FenceAlertRecord {
+        seq,
+        job_id,
+        owner: owner.to_string(),
+        resources: resources.to_vec(),
+        reason: recorded_reason,
     };
-    let (to_target, item_id) = resolve_fence_alert_target(ws, conn, job_id, owner);
-    if let Err(err) = crate::mail::send_mail(
-        ws,
-        conn,
-        crate::mail::SendMailInput {
-            from_peer: crate::mail::SYSTEM_SENDER,
-            to_target: &to_target,
-            kind: "alert",
-            priority: "high",
-            subject: &subject,
-            body: &body,
-            item_id,
-            tier_hint: None,
-            thread_id: None,
-            artifact_path: None,
-            allow_nudge: true,
-        },
-    ) {
-        let summary = format!(
-            "Ticket #{seq} unconfirmed-teardown alert delivery failed: {err}"
-        );
-        eprintln!("{summary}");
-        if let Err(log_err) = log_event(
-            conn,
-            "resource.cleanup_alert_failed",
-            crate::mail::SYSTEM_SENDER,
-            &summary,
-            None,
-        ) {
-            eprintln!("Failed recording cleanup alert error: {log_err}");
-        }
-    }
+    emit_unconfirmed_teardown_alert(ws, conn, &alert, newly_fenced);
     Ok(())
 }
 
@@ -3637,9 +3832,7 @@ fn requires_fail_closed_docker_teardown(ctx: &TeardownContext<'_>) -> bool {
     ctx.allocated_slots
         .keys()
         .chain(ctx.resources.iter())
-        .any(|r| {
-            matches!(r.as_str(), "sparks" | "export-mem") || r.starts_with("gpu")
-        })
+        .any(|r| resource_requires_fail_closed_teardown(r))
 }
 
 fn stop_and_confirm_ephemeral_containers(
@@ -4384,17 +4577,6 @@ where
     )?;
 
     if outcome.overran || outcome.signaled {
-        let ctx = TeardownContext {
-            ticket_seq: seq,
-            owner_pid: grant.pid,
-            resources: &grant.resources,
-            allocated_slots: &grant.slots,
-            container: None,
-            escalated_sigkill: outcome.escalated_sigkill,
-            overran: outcome.overran,
-            signaled: outcome.signaled,
-            verify_deadline: Instant::now() + post_stop_verify_budget,
-        };
         let extra_fence_reason = if outcome.pgid_confirmed_gone {
             None
         } else {
@@ -4407,12 +4589,19 @@ where
         finalize_teardown_or_fence(
             ws,
             conn,
-            seq,
-            grant.pid,
-            &grant.resources,
-            opts.owner,
-            &ctx,
-            extra_fence_reason,
+            TeardownSpec {
+                ticket_seq: seq,
+                owner_pid: grant.pid,
+                resources: &grant.resources,
+                allocated_slots: &grant.slots,
+                owner: opts.owner,
+                container: None,
+                escalated_sigkill: outcome.escalated_sigkill,
+                overran: outcome.overran,
+                signaled: outcome.signaled,
+                verify_budget: post_stop_verify_budget,
+                extra_fence_reason,
+            },
             verify_teardown,
         );
         return Ok(outcome.exit_code);
@@ -4424,27 +4613,38 @@ where
     Ok(outcome.exit_code)
 }
 
+struct TeardownSpec<'a> {
+    ticket_seq: i64,
+    owner_pid: i64,
+    resources: &'a [String],
+    allocated_slots: &'a BTreeMap<String, Vec<i64>>,
+    owner: &'a str,
+    container: Option<&'a str>,
+    escalated_sigkill: bool,
+    overran: bool,
+    signaled: bool,
+    verify_budget: Duration,
+    extra_fence_reason: Option<String>,
+}
+
 /// Shared overrun/stop teardown finalizer for both `resource exec` and `resource hold`:
 /// 1. Atomically clears `release_by_epoch` and writes `'teardown in progress'` fence (exiting
 ///    immediately if ownership was already lost via `release --force`).
-/// 2. Runs teardown verification (re-checking ownership throughout).
+/// 2. Starts the verification deadline AFTER the DB write completes and runs teardown verification
+///    (re-checking ownership throughout).
 /// 3. Re-checks ownership; if lost during verification, exits without fencing or releasing.
 /// 4. If teardown failed, upgrades `fence_reason` to the concrete reason and emits a single
 ///    high-priority alert; if confirmed clean, clears the provisional fence and releases.
-#[allow(clippy::too_many_arguments)]
 fn finalize_teardown_or_fence<F>(
     ws: &Workspace,
     conn: &mut Connection,
-    seq: i64,
-    owner_pid: i64,
-    resources: &[String],
-    owner: &str,
-    ctx: &TeardownContext<'_>,
-    extra_fence_reason: Option<String>,
+    spec: TeardownSpec<'_>,
     mut verify_teardown: F,
 ) where
     F: FnMut(&Workspace, &Connection, &TeardownContext<'_>) -> std::result::Result<(), String>,
 {
+    let seq = spec.ticket_seq;
+    let owner_pid = spec.owner_pid;
     match mark_ticket_teardown_in_progress(conn, seq, owner_pid) {
         Ok(false) => {
             // Ticket is no longer held by this supervisor (e.g. operator ran `release --force`).
@@ -4468,7 +4668,20 @@ fn finalize_teardown_or_fence<F>(
         }
     }
 
-    let verify_res = verify_teardown(ws, conn, ctx);
+    // Start the verification deadline AFTER the provisional fence write finishes so a slow/busy
+    // SQLite DB never consumes the verification window and causes a false fence (R2-N3).
+    let ctx = TeardownContext {
+        ticket_seq: seq,
+        owner_pid,
+        resources: spec.resources,
+        allocated_slots: spec.allocated_slots,
+        container: spec.container,
+        escalated_sigkill: spec.escalated_sigkill,
+        overran: spec.overran,
+        signaled: spec.signaled,
+        verify_deadline: Instant::now() + spec.verify_budget,
+    };
+    let verify_res = verify_teardown(ws, conn, &ctx);
 
     match ticket_still_held_by_pid(conn, seq, owner_pid) {
         Ok(false) => {
@@ -4485,7 +4698,7 @@ fn finalize_teardown_or_fence<F>(
     }
 
     let mut fence_reasons = Vec::new();
-    if let Some(reason) = extra_fence_reason {
+    if let Some(reason) = spec.extra_fence_reason {
         fence_reasons.push(reason);
     }
     if let Err(err) = verify_res {
@@ -4498,8 +4711,8 @@ fn finalize_teardown_or_fence<F>(
             conn,
             seq,
             owner_pid,
-            resources,
-            owner,
+            spec.resources,
+            spec.owner,
             &combined,
         ) {
             eprintln!(
@@ -4604,19 +4817,21 @@ where
             let sig = signal_flag.load(Ordering::SeqCst);
             if sig != 0 {
                 stop_reason_sig = Some(sig);
+                // Signal the child process group BEFORE writing the provisional teardown fence so
+                // a busy SQLite DB cannot delay stopping the workload (R2-N2).
+                signal_process_group(pgid, sig);
                 stopping_since = Some(Instant::now());
                 on_enter_teardown();
-                signal_process_group(pgid, sig);
             } else if let Some(max_s) = max_run_secs {
                 if grant_instant.elapsed() >= Duration::from_secs(max_s) {
                     overran = true;
-                    stopping_since = Some(Instant::now());
-                    on_enter_teardown();
                     eprintln!(
                         "peerswarm resource: --max-run {}s exceeded; sending SIGTERM to process group {} (stop grace {}s)",
                         max_s, pgid, stop_grace_secs
                     );
                     signal_process_group(pgid, libc::SIGTERM);
+                    stopping_since = Some(Instant::now());
+                    on_enter_teardown();
                 }
             }
             if stopping_since.is_none() {
@@ -4869,17 +5084,6 @@ where
         } else {
             overrun_verify_budget
         };
-        let ctx = TeardownContext {
-            ticket_seq: grant.ticket_seq,
-            owner_pid: grant.pid,
-            resources: &grant.resources,
-            allocated_slots: &grant.slots,
-            container: opts.container,
-            escalated_sigkill: overran && !caller_released,
-            overran,
-            signaled: false,
-            verify_deadline: Instant::now() + budget,
-        };
         let extra_fence_reason = if overran && !caller_released {
             Some(format!(
                 "hold caller PID {initial_ppid} remained alive after --max-run {}s + --stop-grace {}s without releasing",
@@ -4892,12 +5096,19 @@ where
         finalize_teardown_or_fence(
             ws,
             conn,
-            grant.ticket_seq,
-            grant.pid,
-            &grant.resources,
-            opts.owner,
-            &ctx,
-            extra_fence_reason,
+            TeardownSpec {
+                ticket_seq: grant.ticket_seq,
+                owner_pid: grant.pid,
+                resources: &grant.resources,
+                allocated_slots: &grant.slots,
+                owner: opts.owner,
+                container: opts.container,
+                escalated_sigkill: overran && !caller_released,
+                overran,
+                signaled: false,
+                verify_budget: budget,
+                extra_fence_reason,
+            },
             verify_teardown,
         );
         return Ok(exit_code);
@@ -5899,7 +6110,7 @@ capacity = 3
         assert!(try_grant_ticket(
             &ws, &mut conn, 1, &["gpu0".into()], true, false, Some(30),
             false, 5, &HashSet::new(), None, None,
-        ).unwrap().is_none());
+        ).unwrap().0.is_none());
         let allocations: i64 = conn.query_row(
             "SELECT COUNT(*) FROM resource_allocations", [], |r| r.get(0),
         ).unwrap();
@@ -6330,16 +6541,17 @@ capacity = 3
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .unwrap();
         let mut ro_conn = open_short_busy_conn(&ws.db_path, 25);
-        assert_eq!(reap_dead_tickets(&mut ro_conn).unwrap(), 0);
+        assert_eq!(reap_dead_tickets(&ws, &mut ro_conn).unwrap(), 0);
 
         // Kill holder while BEGIN IMMEDIATE is still held -> reap_dead_tickets retries SQLITE_BUSY
         // and reaps the dead ticket as soon as the writer commits.
         child.kill_and_wait();
         let db_path_reap = ws.db_path.clone();
+        let ws_reap = ws.clone();
         let (tx_reap, rx_reap) = std::sync::mpsc::channel();
         let reap_handle = thread::spawn(move || {
             let mut rconn = open_short_busy_conn(&db_path_reap, 25);
-            let _ = tx_reap.send(reap_dead_tickets(&mut rconn));
+            let _ = tx_reap.send(reap_dead_tickets(&ws_reap, &mut rconn));
         });
 
         let early = rx_reap.recv_timeout(Duration::from_millis(350));
@@ -6879,7 +7091,8 @@ max_mem_psi_avg10 = 100.0
                 5,
                 &HashSet::new(),
             )
-            .expect("idle can_ticket_grant_now must not take a write lock"));
+            .expect("idle can_ticket_grant_now must not take a write lock")
+            .0);
             assert!(try_grant_ticket(
                 &ws,
                 &mut zero_busy_conn,
@@ -6895,6 +7108,7 @@ max_mem_psi_avg10 = 100.0
                 None,
             )
             .expect("idle try_grant_ticket must not take a write lock")
+            .0
             .is_none());
         }
         drop(write_tx);
@@ -6949,7 +7163,7 @@ max_mem_psi_avg10 = 100.0
             Some(expired),
         )
         .unwrap();
-        assert!(grant.is_none(), "grant must never commit once deadline has expired");
+        assert!(grant.0.is_none(), "grant must never commit once deadline has expired");
         let state: String = locker
             .query_row("SELECT state FROM resource_tickets WHERE seq = 1", [], |r| r.get(0))
             .unwrap();
@@ -7719,7 +7933,7 @@ capacity = 1
         )
         .unwrap();
         let seq = conn.last_insert_rowid();
-        let granted = try_grant_ticket(
+        let (grant, orphaned_fences) = try_grant_ticket(
             ws,
             conn,
             seq,
@@ -7733,8 +7947,9 @@ capacity = 1
             None,
             None,
         )
-        .unwrap()
-        .is_some();
+        .unwrap();
+        emit_orphaned_teardown_fence_alerts(ws, conn, &orphaned_fences);
+        let granted = grant.is_some();
         let _ = release_ticket(conn, seq);
         granted
     }
@@ -8026,7 +8241,7 @@ sleep 60
             params![seq],
         )
         .unwrap();
-        assert_eq!(reap_dead_tickets(&mut conn).unwrap(), 0);
+        assert_eq!(reap_dead_tickets(&ws, &mut conn).unwrap(), 0);
         assert!(
             !try_compete_for_lock(&ws, &mut conn, "gpu1"),
             "fenced gpu1 ticket must block competing waiter"
@@ -9125,7 +9340,7 @@ esac
             .unwrap_or(1);
 
         // 1. Atomic write of `release_by_epoch = NULL` + `fence_reason = 'teardown in progress'`
-        //    with ZERO alerts, followed by dead-PID reap refusal and clean confirmed release.
+        //    with ZERO alerts, followed by plain/wrong-PID release refusal and clean confirmed release.
         let seq = insert_held_ticket_for_test(&conn, "gpu1", my_pid, my_ticks, Some(60), None);
         assert!(mark_ticket_teardown_in_progress(&mut conn, seq, my_pid).unwrap());
 
@@ -9147,27 +9362,14 @@ esac
             .unwrap();
         assert_eq!(alert_count, 0, "entering teardown in progress must NOT send alert mail");
 
-        // Simulate supervisor SIGKILL: dead PID must NOT be reaped while `'teardown in progress'`.
-        conn.execute(
-            "UPDATE resource_tickets SET pid = 99999999, pid_start_ticks = 1 WHERE seq = ?1",
-            params![seq],
-        )
-        .unwrap();
-        assert_eq!(reap_dead_tickets(&mut conn).unwrap(), 0);
-        assert!(!try_compete_for_lock(&ws, &mut conn, "gpu1"));
+        // Plain `release_ticket`, unforced manual release, and wrong-PID confirmed release must
+        // NOT clear the provisional teardown fence.
         assert!(manual_release(&mut conn, seq, false).is_err());
-
-        // Plain `release_ticket` and wrong-PID confirmed release must NOT clear the fence.
         release_ticket(&mut conn, seq).unwrap();
-        release_ticket_after_confirmed_teardown(&mut conn, seq, my_pid).unwrap();
+        release_ticket_after_confirmed_teardown(&mut conn, seq, my_pid + 1).unwrap();
         assert!(!try_compete_for_lock(&ws, &mut conn, "gpu1"));
 
         // Owning PID confirming clean teardown clears `fence_reason` and releases cleanly.
-        conn.execute(
-            "UPDATE resource_tickets SET pid = ?1, pid_start_ticks = ?2 WHERE seq = ?3",
-            params![my_pid, my_ticks, seq],
-        )
-        .unwrap();
         release_ticket_after_confirmed_teardown(&mut conn, seq, my_pid).unwrap();
         let (state_done, fence_done): (String, Option<String>) = conn
             .query_row(
@@ -9232,5 +9434,283 @@ esac
         assert_eq!(fenced_job3, Some(42));
         assert_eq!(reason3, None);
         manual_release(&mut conn, seq3, true).unwrap();
+    }
+
+    #[test]
+    fn test_r3_reaper_dead_teardown_in_progress_cpu_vs_hardware_and_once_only_alert() {
+        let (_tmp, ws) = make_swarm626_workspace();
+        let mut conn = crate::db::open_workspace_db(&ws).unwrap();
+        let my_pid = std::process::id() as i64;
+        let my_ticks = crate::proc_util::read_proc_stat(my_pid)
+            .map(|s| s.start_ticks)
+            .unwrap_or(1);
+
+        let count_events = |c: &Connection| -> i64 {
+            c.query_row(
+                "SELECT COUNT(*) FROM events WHERE kind = 'resource.cleanup_pending' AND actor = 'system'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap()
+        };
+        let count_alerts = |c: &Connection| -> i64 {
+            c.query_row(
+                "SELECT COUNT(*) FROM messages WHERE kind = 'alert' AND priority = 'high' AND from_peer = 'system'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap()
+        };
+
+        // 1. CPU-only lock (`build`): supervisor dies during `'teardown in progress'` ->
+        //    reaper releases cleanly, clears `fence_reason`, 0 events/alerts, next waiter succeeds.
+        let cpu_seq = insert_held_ticket_for_test(&conn, "build", my_pid, my_ticks, Some(60), None);
+        assert!(mark_ticket_teardown_in_progress(&mut conn, cpu_seq, my_pid).unwrap());
+        conn.execute(
+            "UPDATE resource_tickets SET pid = 99999999, pid_start_ticks = 1 WHERE seq = ?1",
+            params![cpu_seq],
+        )
+        .unwrap();
+        assert_eq!(reap_dead_tickets(&ws, &mut conn).unwrap(), 1);
+        let (cpu_state, cpu_fence, cpu_allocs): (String, Option<String>, i64) = conn
+            .query_row(
+                "SELECT t.state, t.fence_reason,
+                        (SELECT COUNT(*) FROM resource_allocations a WHERE a.ticket_seq = t.seq)
+                   FROM resource_tickets t WHERE t.seq = ?1",
+                params![cpu_seq],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(cpu_state, "released");
+        assert_eq!(cpu_fence, None);
+        assert_eq!(cpu_allocs, 0);
+        assert_eq!(count_events(&conn), 0, "CPU-only dead teardown must emit 0 cleanup_pending events");
+        assert_eq!(count_alerts(&conn), 0, "CPU-only dead teardown must emit 0 alert mails");
+        assert!(try_compete_for_lock(&ws, &mut conn, "build"));
+
+        // 2. Hardware locks (`gpu1`, `sparks`, `export-mem`): supervisor dies during
+        //    `'teardown in progress'` -> stays fenced, upgrades `fence_reason` once to
+        //    `'supervisor died during teardown'`, emits 1 event + 1 high-priority alert citing
+        //    `peerswarm resource release <seq> --force`, and repeat reaper passes emit 0 duplicates.
+        let mut expected_alerts = 0i64;
+        for hw_lock in ["gpu1", "sparks", "export-mem"] {
+            let hw_seq =
+                insert_held_ticket_for_test(&conn, hw_lock, my_pid, my_ticks, Some(60), None);
+            assert!(mark_ticket_teardown_in_progress(&mut conn, hw_seq, my_pid).unwrap());
+            conn.execute(
+                "UPDATE resource_tickets SET pid = 99999999, pid_start_ticks = 1 WHERE seq = ?1",
+                params![hw_seq],
+            )
+            .unwrap();
+
+            assert_eq!(reap_dead_tickets(&ws, &mut conn).unwrap(), 0);
+            expected_alerts += 1;
+
+            let (state, fence_reason, rel_by, alloc_cnt): (String, Option<String>, Option<f64>, i64) =
+                conn.query_row(
+                    "SELECT t.state, t.fence_reason, t.release_by_epoch,
+                            (SELECT COUNT(*) FROM resource_allocations a WHERE a.ticket_seq = t.seq)
+                       FROM resource_tickets t WHERE t.seq = ?1",
+                    params![hw_seq],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                )
+                .unwrap();
+            assert_eq!(state, "held", "{hw_lock} must remain held after dead teardown supervisor");
+            assert_eq!(
+                fence_reason.as_deref(),
+                Some(SUPERVISOR_DIED_DURING_TEARDOWN_FENCE),
+                "{hw_lock} must upgrade fence_reason on first reap"
+            );
+            assert_eq!(rel_by, None);
+            assert_eq!(alloc_cnt, 1);
+            assert!(!try_compete_for_lock(&ws, &mut conn, hw_lock));
+            assert!(manual_release(&mut conn, hw_seq, false).is_err());
+
+            assert_eq!(count_events(&conn), expected_alerts);
+            assert_eq!(count_alerts(&conn), expected_alerts);
+            let body: String = conn
+                .query_row(
+                    "SELECT body FROM messages WHERE kind = 'alert' ORDER BY id DESC LIMIT 1",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert!(
+                body.contains(SUPERVISOR_DIED_DURING_TEARDOWN_FENCE)
+                    && body.contains(&format!("peerswarm resource release {hw_seq} --force")),
+                "alert body for {hw_lock} missing expected details:\n{body}"
+            );
+
+            // Second reaper pass MUST be a zero-write-lock no-op with 0 duplicate events/alerts!
+            let mut locker = crate::db::open_workspace_db(&ws).unwrap();
+            let write_tx = locker
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .unwrap();
+            let mut ro_conn = open_short_busy_conn(&ws.db_path, 25);
+            assert_eq!(reap_dead_tickets(&ws, &mut ro_conn).unwrap(), 0);
+            write_tx.commit().unwrap();
+            assert_eq!(count_events(&conn), expected_alerts);
+            assert_eq!(count_alerts(&conn), expected_alerts);
+
+            // `resource_status` exposes the upgraded fence reason cleanly.
+            let rep = resource_status(&ws, &mut conn).unwrap();
+            let entry = rep.resources.iter().find(|r| r.name == hw_lock).unwrap();
+            assert_eq!(entry.holders.len(), 1);
+            assert_eq!(
+                entry.holders[0].fence_reason.as_deref(),
+                Some(SUPERVISOR_DIED_DURING_TEARDOWN_FENCE)
+            );
+            assert_eq!(count_events(&conn), expected_alerts);
+            assert_eq!(count_alerts(&conn), expected_alerts);
+
+            manual_release(&mut conn, hw_seq, true).unwrap();
+            assert!(try_compete_for_lock(&ws, &mut conn, hw_lock));
+        }
+
+        // 3. Pre-existing `fenced_job_id` + `'teardown in progress'` + dead owner:
+        //    must stay fenced without emitting duplicate events/alerts.
+        let job_seq = insert_held_ticket_for_test(&conn, "gpu1", my_pid, my_ticks, Some(60), None);
+        conn.execute(
+            "UPDATE resource_tickets SET fenced_job_id = 42, fence_reason = ?1, release_by_epoch = NULL, pid = 99999999, pid_start_ticks = 1 WHERE seq = ?2",
+            params![TEARDOWN_IN_PROGRESS_FENCE, job_seq],
+        )
+        .unwrap();
+        assert_eq!(reap_dead_tickets(&ws, &mut conn).unwrap(), 0);
+        assert_eq!(count_events(&conn), expected_alerts);
+        assert_eq!(count_alerts(&conn), expected_alerts);
+        manual_release(&mut conn, job_seq, true).unwrap();
+    }
+
+    #[test]
+    fn test_r3_n2_sigterm_sent_before_provisional_teardown_fence_write() {
+        let tmp = tempfile::tempdir().unwrap();
+        for (label, use_signal) in [("max_run", false), ("forwarded_signal", true)] {
+            let term_seen = tmp.path().join(format!("term_seen_{label}"));
+            let ready_file = tmp.path().join(format!("ready_{label}"));
+            let script = format!(
+                "trap 'echo got > {}; exit 0' TERM; echo ready > {}; while true; do sleep 0.05; done",
+                crate::tmux::shell_quote(&term_seen.display().to_string()),
+                crate::tmux::shell_quote(&ready_file.display().to_string())
+            );
+            let mut cmd = Command::new("bash");
+            cmd.args(["-c", &script])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+            unsafe {
+                cmd.pre_exec(|| {
+                    libc::setpgid(0, 0);
+                    Ok(())
+                });
+            }
+            let mut child = cmd.spawn().unwrap();
+            let ready_dl = Instant::now() + Duration::from_secs(3);
+            while !ready_file.exists() && Instant::now() < ready_dl {
+                thread::sleep(Duration::from_millis(15));
+            }
+            assert!(ready_file.exists(), "{label}: bash child failed to install TERM trap");
+
+            let sig_flag = AtomicI32::new(if use_signal { libc::SIGTERM } else { 0 });
+            let mut saw_term_inside_callback = false;
+            let outcome = supervise_child_with_timeouts(
+                &mut child,
+                if use_signal { None } else { Some(0) },
+                Instant::now(),
+                5,
+                Duration::from_secs(3),
+                &sig_flag,
+                None,
+                || {
+                    // If SIGTERM were sent AFTER `on_enter_teardown`, this wait would always time out!
+                    let dl = Instant::now() + Duration::from_secs(3);
+                    while Instant::now() < dl {
+                        if term_seen.exists() {
+                            saw_term_inside_callback = true;
+                            break;
+                        }
+                        thread::sleep(Duration::from_millis(20));
+                    }
+                },
+            )
+            .unwrap();
+            assert!(
+                saw_term_inside_callback,
+                "{label}: child must receive SIGTERM BEFORE on_enter_teardown DB write completes"
+            );
+            assert!(outcome.pgid_confirmed_gone);
+            if use_signal {
+                assert!(outcome.signaled);
+            } else {
+                assert!(outcome.overran);
+            }
+        }
+    }
+
+    #[test]
+    fn test_r3_n3_verify_deadline_starts_after_provisional_fence_db_write() {
+        let (_tmp, ws) = make_swarm626_workspace();
+        let mut conn = crate::db::open_workspace_db(&ws).unwrap();
+        let my_pid = std::process::id() as i64;
+        let my_ticks = crate::proc_util::read_proc_stat(my_pid)
+            .map(|s| s.start_ticks)
+            .unwrap_or(1);
+
+        let seq = insert_held_ticket_for_test(&conn, "gpu1", my_pid, my_ticks, Some(60), None);
+        let mut slots = BTreeMap::new();
+        slots.insert("gpu1".to_string(), vec![0]);
+        let resources = vec!["gpu1".to_string()];
+
+        // Hold BEGIN IMMEDIATE on a second connection for 550ms so `mark_ticket_teardown_in_progress`
+        // blocks longer than the 450ms verify_budget.
+        let ws_lock = ws.clone();
+        let (tx_locked, rx_locked) = std::sync::mpsc::channel();
+        let lock_holder = thread::spawn(move || {
+            let mut locker = crate::db::open_workspace_db(&ws_lock).unwrap();
+            let write_tx = locker
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .unwrap();
+            tx_locked.send(()).unwrap();
+            thread::sleep(Duration::from_millis(550));
+            write_tx.commit().unwrap();
+        });
+        rx_locked.recv_timeout(Duration::from_secs(3)).unwrap();
+
+        let mut remaining_in_verify = Duration::ZERO;
+        let verify_budget = Duration::from_millis(450);
+        finalize_teardown_or_fence(
+            &ws,
+            &mut conn,
+            TeardownSpec {
+                ticket_seq: seq,
+                owner_pid: my_pid,
+                resources: &resources,
+                allocated_slots: &slots,
+                owner: "agy",
+                container: None,
+                escalated_sigkill: false,
+                overran: true,
+                signaled: false,
+                verify_budget,
+                extra_fence_reason: None,
+            },
+            |_ws, _conn, ctx| {
+                remaining_in_verify = ctx.verify_deadline.saturating_duration_since(Instant::now());
+                Ok(())
+            },
+        );
+        lock_holder.join().unwrap();
+
+        assert!(
+            remaining_in_verify >= Duration::from_millis(250),
+            "verify_deadline must start AFTER provisional fence DB write completes (remaining={remaining_in_verify:?}, budget={verify_budget:?})"
+        );
+        let state: String = conn
+            .query_row(
+                "SELECT state FROM resource_tickets WHERE seq = ?1",
+                params![seq],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(state, "released");
     }
 }

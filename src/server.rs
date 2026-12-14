@@ -445,7 +445,7 @@ fn collect_pass(
     // 1. Reap dead resource leases, refresh local durable jobs, and automatically reconcile
     //    orphaned fenced `remote_supervised` and ended `remote_direct` remote jobs within bounded
     //    tick budgets.
-    let _ = resource::reap_dead_tickets(conn);
+    let _ = resource::reap_dead_tickets(ws, conn);
     let _ = jobs::refresh_running_jobs(ws, conn, false);
     // #585: what a stopped server left half-written in a cleanup's records, from facts only.
     let _ = crate::host_gc::reconcile(ws, conn);
