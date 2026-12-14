@@ -959,7 +959,9 @@ fn collector_loop(
                 last_standby_check = Instant::now();
                 match usage::probe_due_standby_accounts(&ws, &conn, None, None, false) {
                     Ok(outcomes) => {
-                        let any_probed = outcomes.iter().any(|o| o.probed);
+                        let any_changed = outcomes.iter().any(|o| {
+                            o.probed || usage::is_standby_login_required_note(&o.note)
+                        });
                         for o in outcomes {
                             let lvl = if o.probed { "INFO" } else { "WARN" };
                             let prime_suffix = if o.primed {
@@ -988,7 +990,7 @@ fn collector_loop(
                                 ),
                             );
                         }
-                        if any_probed {
+                        if any_changed {
                             version.fetch_add(1, Ordering::Relaxed);
                         }
                     }
@@ -4372,21 +4374,25 @@ fn handle_operator_post(
                         usage::clear_usage_probe_status(ws, peer_id);
                         version.fetch_add(1, Ordering::Relaxed);
                     }
-                    let (status, reason, code, message) = match other {
-                        Ok(UnknownPeer) => (404, "Not Found", "unknown_peer", "Unknown peer"),
-                        Ok(Unsupported) => (422, "Unprocessable Entity", "unsupported_peer", "This peer does not support usage refresh"),
-                        Ok(Unavailable) => (409, "Conflict", "peer_unavailable", "Peer is not running; no new reading"),
+                    let (status, reason, code, message): (u16, &str, &str, String) = match other {
+                        Ok(UnknownPeer) => (404, "Not Found", "unknown_peer", "Unknown peer".into()),
+                        Ok(Unsupported) => (422, "Unprocessable Entity", "unsupported_peer", "This peer does not support usage refresh".into()),
+                        Ok(Unavailable) => (409, "Conflict", "peer_unavailable", "Peer is not running; no new reading".into()),
                         Ok(Busy) => {
                             let _ = usage::queue_pending_usage_refresh(&conn, peer_id);
-                            (409, "Conflict", "peer_busy", "Peer is not at an empty prompt; queued to refresh automatically when idle")
+                            (409, "Conflict", "peer_busy", "Peer is not at an empty prompt; queued to refresh automatically when idle".into())
                         }
-                        Ok(AlreadyRunning) => (409, "Conflict", "refresh_in_progress", "Something else is typing in this terminal"),
-                        Ok(OperatorInControl) => (409, "Conflict", "operator_in_control", "You have control of this terminal"),
-                        Ok(ScreenChanged) => (409, "Conflict", "screen_changed", "The terminal changed during refresh; no further keys sent, existing reading kept"),
-                        Ok(NoReading) => (504, "Gateway Timeout", "no_reading", "No new usage reading received; existing data kept"),
+                        Ok(AlreadyRunning) => (409, "Conflict", "refresh_in_progress", "Something else is typing in this terminal".into()),
+                        Ok(OperatorInControl) => (409, "Conflict", "operator_in_control", "You have control of this terminal".into()),
+                        Ok(ScreenChanged) => (409, "Conflict", "screen_changed", "The terminal changed during refresh; no further keys sent, existing reading kept".into()),
+                        Ok(LoginRequired { account_id }) => {
+                            version.fetch_add(1, Ordering::Relaxed);
+                            (409, "Conflict", "login_required", format!("Standby account '{account_id}' requires login; re-authenticate its CLI profile"))
+                        }
+                        Ok(NoReading) => (504, "Gateway Timeout", "no_reading", "No new usage reading received; existing data kept".into()),
                         Err(err) => {
                             db::append_swarm_log(ws, "WARN", "budget-refresh", &format!("Refresh failed for {peer_id}: {err}"));
-                            (500, "Internal Server Error", "refresh_failed", "Usage refresh failed; existing data kept")
+                            (500, "Internal Server Error", "refresh_failed", "Usage refresh failed; existing data kept".into())
                         }
                         Ok(Refreshed { .. } | SavedScreenOpen { .. } | RateLimited { .. }) => unreachable!(),
                     };

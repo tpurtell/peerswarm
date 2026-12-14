@@ -2711,6 +2711,7 @@ function budgetNotices() {
     failover_return: (n) => `${n.peer} is back on ${n.to || 'its main account'}`,
     quota_reset: (n) => `Reset Detected for ${n.peer}${n.account && n.account !== 'default' ? ' (' + n.account + ')' : ''}`,
     session_rotation_due: (n) => `${n.peer} session due for rotation`,
+    standby_login_required: (n) => `${n.peer} standby ${n.account ? `'${n.account}' ` : ''}requires login`,
   };
   const livePeers = Object.create(null);
   for (const p of (SNAP?.budget?.peers || [])) if (p && p.peer_id) livePeers[p.peer_id] = p;

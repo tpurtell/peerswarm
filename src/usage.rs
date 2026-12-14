@@ -1794,6 +1794,10 @@ fn save_reading(conn: &Connection, peer_id: &str, account_id: &str, parsed: &Par
         let _ = log_event(conn, "usage.credits_not_saved", peer_id, &format!("{peer_id}: its credits reading could not be saved: {err}"), None);
     }
 
+    if parsed.weekly_remaining_pct.is_some() || parsed.five_hour_remaining_pct.is_some() {
+        let _ = clear_standby_login_required_notice_tx(conn, peer_id, account_id, &now);
+    }
+
     Ok(())
 }
 
@@ -2674,6 +2678,8 @@ pub enum BudgetRefreshOutcome {
     OperatorInControl,
     ScreenChanged,
     RateLimited { retry_after_secs: i64 },
+    /// Standby account CLI credentials expired or logged out; operator must re-authenticate.
+    LoginRequired { account_id: String },
     NoReading,
 }
 
@@ -4008,6 +4014,15 @@ fn merge_claude_standby_readings(
     }
 }
 
+pub(crate) const STANDBY_LOGIN_REQUIRED_NOTE: &str = "standby account credentials require login";
+
+pub(crate) fn is_standby_login_required_note(note: &str) -> bool {
+    let lower = note.to_ascii_lowercase();
+    lower.contains("credentials require login")
+        || lower.contains("requires login")
+        || lower.contains("not logged in")
+}
+
 fn standby_screen_needs_login(screen: &str) -> bool {
     let lower = screen.to_ascii_lowercase();
     lower.contains("select login method")
@@ -4015,6 +4030,10 @@ fn standby_screen_needs_login(screen: &str) -> bool {
         || lower.contains("sign in with")
         || lower.contains("not logged in")
         || lower.contains("please run /login")
+        || lower.contains("please log in")
+        || lower.contains("please sign in")
+        || lower.contains("authentication failed")
+        || lower.contains("session expired")
 }
 
 fn standby_screen_is_ready(cli: &str, screen: &str) -> bool {
@@ -4108,7 +4127,7 @@ fn probe_standby_via_scratch_tmux(
         }
         let screen = String::from_utf8_lossy(&cap.stdout).to_string();
         if standby_screen_needs_login(&screen) {
-            return Ok(Err("standby account credentials require login".to_string()));
+            return Ok(Err(STANDBY_LOGIN_REQUIRED_NOTE.to_string()));
         }
         if !trust_acked && standby_screen_has_trust_dialog(&screen) {
             let _ = run_standby_tmux(&socket, &["send-keys", "-t", &standby_pane, "Enter"]);
@@ -4305,6 +4324,9 @@ pub fn probe_standby_account(
             match probe_standby_via_scratch_tmux(peer_cfg, acc, peer_id, account_id)? {
                 Ok(p) => p,
                 Err(note) => {
+                    if is_standby_login_required_note(&note) {
+                        let _ = emit_standby_login_required_notice(ws, conn, peer_id, account_id, &note);
+                    }
                     return Ok(StandbyProbeOutcome {
                         peer_id: peer_id.to_string(),
                         account_id: account_id.to_string(),
@@ -4325,6 +4347,9 @@ pub fn probe_standby_account(
         match probe_standby_via_scratch_tmux(peer_cfg, acc, peer_id, account_id)? {
             Ok(p) => p,
             Err(note) => {
+                if is_standby_login_required_note(&note) {
+                    let _ = emit_standby_login_required_notice(ws, conn, peer_id, account_id, &note);
+                }
                 return Ok(StandbyProbeOutcome {
                     peer_id: peer_id.to_string(),
                     account_id: account_id.to_string(),
@@ -4345,6 +4370,7 @@ pub fn probe_standby_account(
     let now = Utc::now();
     tag_standby_source(&mut parsed, now);
     record_usage_snapshot_at(conn, peer_id, account_id, &parsed, now_iso())?;
+    let _ = clear_standby_login_required_notice(conn, peer_id, account_id);
     set_meta(conn, &standby_probe_key(peer_id, account_id), &now_iso())?;
     let probe_label = if used_agy_json {
         "Standby probe (usage --json)"
@@ -7874,6 +7900,11 @@ pub fn refresh_standby_account_budget(
     set_meta(conn, &cooldown_key, &now_iso())?;
     let outcome = probe_standby_account(ws, conn, peer_id, account_id)?;
     if !outcome.probed {
+        if is_standby_login_required_note(&outcome.note) {
+            return Ok(LoginRequired {
+                account_id: account_id.to_string(),
+            });
+        }
         return Ok(NoReading);
     }
     let observed_at = now_iso();
@@ -10506,7 +10537,7 @@ pub(crate) fn notify_budget_notice_async(ws: &Workspace, conn: &Connection, rec:
         .unwrap_or(0)
         > 0;
     if has_subs {
-        let tag = if rec.transition == "quota_reset" {
+        let tag = if matches!(rec.transition.as_str(), "quota_reset" | "standby_login_required") {
             format!("peerswarm-budget-{}-{}-{}", rec.peer_id, rec.account, rec.transition)
         } else {
             format!("peerswarm-budget-{}-{}", rec.peer_id, rec.transition)
@@ -10519,6 +10550,143 @@ pub(crate) fn notify_budget_notice_async(ws: &Workspace, conn: &Connection, rec:
             tag,
             None,
         );
+    }
+}
+
+fn standby_login_notice_meta_key(peer_id: &str, account_id: &str) -> String {
+    format!("usage.standby_login_notice.{peer_id}.{account_id}")
+}
+
+fn clear_standby_login_required_notice_tx(
+    conn: &Connection,
+    peer_id: &str,
+    account_id: &str,
+    now_str: &str,
+) -> Result<usize> {
+    let n = conn.execute(
+        "UPDATE operator_notices SET read_at = ?1
+         WHERE kind = 'budget_notice' AND peer_id = ?2 AND account = ?3
+           AND transition = 'standby_login_required' AND read_at IS NULL",
+        params![now_str, peer_id, account_id],
+    )?;
+    let _ = delete_meta(conn, &standby_login_notice_meta_key(peer_id, account_id));
+    Ok(n)
+}
+
+fn clear_standby_login_required_notice(
+    conn: &Connection,
+    peer_id: &str,
+    account_id: &str,
+) -> Result<usize> {
+    clear_standby_login_required_notice_tx(conn, peer_id, account_id, &now_iso())
+}
+
+fn refresh_unread_standby_login_notice_tx(
+    conn: &Connection,
+    peer_id: &str,
+    account_id: &str,
+    title: &str,
+    body: &str,
+    details: &serde_json::Value,
+    now_str: &str,
+) -> Result<bool> {
+    let latest_id: Option<i64> = conn
+        .query_row(
+            "SELECT id FROM operator_notices
+             WHERE kind = 'budget_notice' AND peer_id = ?1 AND account = ?2
+               AND transition = 'standby_login_required' AND read_at IS NULL
+             ORDER BY id DESC LIMIT 1",
+            params![peer_id, account_id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let Some(id) = latest_id else {
+        return Ok(false);
+    };
+    conn.execute(
+        "UPDATE operator_notices SET title = ?1, body = ?2, details_json = ?3 WHERE id = ?4",
+        params![title, body, details.to_string(), id],
+    )?;
+    conn.execute(
+        "UPDATE operator_notices SET read_at = ?1
+         WHERE kind = 'budget_notice' AND peer_id = ?2 AND account = ?3
+           AND transition = 'standby_login_required' AND read_at IS NULL AND id < ?4",
+        params![now_str, peer_id, account_id, id],
+    )?;
+    Ok(true)
+}
+
+/// Emit one deduplicated `standby_login_required` operator notice + Web Push when a standby
+/// account probe hits a CLI login screen. Refreshes any still-unread notice in place and
+/// auto-dismisses once a subsequent probe succeeds for that account.
+pub(crate) fn emit_standby_login_required_notice(
+    ws: &Workspace,
+    conn: &Connection,
+    peer_id: &str,
+    account_id: &str,
+    reason: &str,
+) -> Result<Option<OperatorNoticeRecord>> {
+    let now_str = now_iso();
+    let peer_cfg = ws.config.peers.get(peer_id);
+    let vendor = peer_cfg.map(|p| p.vendor.as_str()).unwrap_or("");
+    let cli = peer_cfg.map(|p| p.cli.as_str()).unwrap_or(peer_id);
+    let peer_title = title_case_peer(peer_id);
+    let title = format!("{peer_title} standby '{account_id}' requires login");
+    let body = format!(
+        "Standby account '{account_id}' for {peer_title} cannot refresh usage because its {cli} credentials expired or require login ({reason}). Re-authenticate the '{account_id}' profile so standby refresh and failover stay ready."
+    );
+    let details = serde_json::json!({
+        "peer_id": peer_id,
+        "account_id": account_id,
+        "cli": cli,
+        "reason": reason,
+        "detected_at": now_str,
+    });
+    let meta_key = standby_login_notice_meta_key(peer_id, account_id);
+    if get_meta(conn, &meta_key).is_some() {
+        let _ = refresh_unread_standby_login_notice_tx(
+            conn,
+            peer_id,
+            account_id,
+            &title,
+            &body,
+            &details,
+            &now_str,
+        );
+        return Ok(None);
+    }
+
+    conn.execute_batch("SAVEPOINT standby_login_notice")?;
+    let res = (|| -> Result<OperatorNoticeRecord> {
+        let _ = clear_standby_login_required_notice_tx(conn, peer_id, account_id, &now_str)?;
+        let rec = insert_budget_notice_tx(
+            conn,
+            "warn",
+            peer_id,
+            vendor,
+            account_id,
+            "standby_login_required",
+            "ready",
+            "login_required",
+            &title,
+            &body,
+            details,
+        )?;
+        let _ = set_meta(conn, &meta_key, &now_str);
+        Ok(rec)
+    })();
+    match res {
+        Ok(rec) => {
+            conn.execute_batch("RELEASE SAVEPOINT standby_login_notice")?;
+            notify_budget_notice_async(ws, conn, &rec);
+            Ok(Some(rec))
+        }
+        Err(e) => {
+            let _ = conn.execute_batch(
+                "ROLLBACK TO SAVEPOINT standby_login_notice; RELEASE SAVEPOINT standby_login_notice;",
+            );
+            Err(e)
+        }
     }
 }
 
@@ -14783,6 +14951,102 @@ plan_usd = 200
             )
             .unwrap();
         assert_eq!(unread, 0, "fresh session rotation must auto-dismiss prior rotation notices");
+    }
+
+    #[test]
+    fn standby_login_required_notice_alerts_once_dedups_and_auto_clears_on_recovery() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let toml = r#"
+[project]
+name = "standby-login-test"
+master = "claude"
+
+[peers.claude]
+vendor = "anthropic"
+cli = "claude"
+model = "opus"
+
+[[peers.claude.accounts]]
+id = "tpurtell"
+plan_usd = 200
+
+[[peers.claude.accounts]]
+id = "vimoin"
+plan_usd = 200
+"#;
+        std::fs::write(repo.join("peerswarm.toml"), toml).unwrap();
+        let ws = crate::config::Workspace::load_from_root(repo).unwrap();
+        std::fs::create_dir_all(&ws.work_dir).unwrap();
+        let conn = crate::db::open_workspace_db(&ws).unwrap();
+
+        assert!(standby_screen_needs_login("Select login method\n1. Claude account"));
+        assert!(standby_screen_needs_login("Session expired. Please sign in again."));
+        assert!(is_standby_login_required_note(STANDBY_LOGIN_REQUIRED_NOTE));
+        assert!(!is_standby_login_required_note("timed out waiting for standby CLI prompt"));
+
+        // 1. First login-required detection emits one warn notice.
+        let rec1 = emit_standby_login_required_notice(
+            &ws,
+            &conn,
+            "claude",
+            "tpurtell",
+            STANDBY_LOGIN_REQUIRED_NOTE,
+        )
+        .unwrap()
+        .expect("first standby login failure must emit notice");
+        assert_eq!(rec1.transition, "standby_login_required");
+        assert_eq!(rec1.severity, "warn");
+        assert_eq!(rec1.account, "tpurtell");
+        assert!(rec1.title.contains("tpurtell") && rec1.title.contains("login"));
+        assert!(rec1.body.contains("credentials expired or require login"));
+
+        // 2. Repeated hourly probe failures must NOT emit duplicate notices.
+        let rec2 = emit_standby_login_required_notice(
+            &ws,
+            &conn,
+            "claude",
+            "tpurtell",
+            STANDBY_LOGIN_REQUIRED_NOTE,
+        )
+        .unwrap();
+        assert!(rec2.is_none(), "repeat standby login failures must dedupe");
+        let count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM operator_notices WHERE transition = 'standby_login_required' AND read_at IS NULL",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(count, 1);
+
+        // 3. A successful reading for `claude[tpurtell]` auto-dismisses the notice and re-arms it.
+        let ok_reading = ParsedUsage {
+            weekly_remaining_pct: Some(100.0),
+            source: "standby_probe".to_string(),
+            ..Default::default()
+        };
+        record_usage_snapshot_at(&conn, "claude", "tpurtell", &ok_reading, now_iso()).unwrap();
+        let unread_after: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM operator_notices WHERE transition = 'standby_login_required' AND read_at IS NULL",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(unread_after, 0, "fresh standby reading must auto-dismiss login notice");
+
+        // 4. If credentials expire again later, notice re-arms and fires cleanly.
+        let rec3 = emit_standby_login_required_notice(
+            &ws,
+            &conn,
+            "claude",
+            "tpurtell",
+            STANDBY_LOGIN_REQUIRED_NOTE,
+        )
+        .unwrap();
+        assert!(rec3.is_some(), "notice must re-arm after prior recovery");
     }
 
     #[test]
