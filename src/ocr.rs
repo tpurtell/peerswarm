@@ -4076,13 +4076,27 @@ fn resolve_review_head_for_request(
                             (local_ref_sha.clone(), false)
                         } else if let Some(stale_sha) = remote_ref_sha.clone() {
                             if let Some(exp) = sha_opt {
-                                // I3: remote branch deleted, tracking ref equals `--sha` -> accept cleanly.
+                                // I3 + R3-N2: remote branch deleted. Accept cleanly if the stale
+                                // tracking ref matches `--sha`, or if `--sha` already resolves
+                                // locally in this repo as a descendant of the older stale tracking
+                                // ref (e.g. a later commit landed and the remote branch was
+                                // deleted before this checkout refreshed the tracking ref).
                                 if sha_matches_in_repo(repo, &stale_sha, exp) {
                                     (Some(stale_sha), false)
+                                } else if let Some(local_commit) = local_sha_match
+                                    .as_deref()
+                                    .filter(|c| git_is_ancestor(repo, &stale_sha, c))
+                                {
+                                    (Some(local_commit.to_string()), false)
                                 } else {
+                                    let rebased_hint = if local_sha_match.is_some() {
+                                        format!(" (if the branch was rebased before landing, omit --branch and pass --sha {exp})")
+                                    } else {
+                                        String::new()
+                                    };
                                     sha_mismatches.push(format!(
-                                        "resolved stale tracking ref {} for branch '{}' in repo '{}' (not found on remote '{}') does not match requested SHA '{}'",
-                                        stale_sha, spec.raw, repo_label, remote, exp
+                                        "resolved stale tracking ref {} for branch '{}' in repo '{}' (not found on remote '{}') does not match requested SHA '{}'{}",
+                                        stale_sha, spec.raw, repo_label, remote, exp, rebased_hint
                                     ));
                                     (None, false)
                                 }
@@ -15132,5 +15146,305 @@ model = "sol"
                 h.join().unwrap();
             }
         }
+    }
+
+    #[test]
+    fn test_r3_i1_merge_status_guards_and_stale_approval_protection() {
+        let env = SubmoduleTestEnv::new(false, false);
+
+        // Push c1 on `work/claude/r3-i1`.
+        SubmoduleTestEnv::git(&env.main_pusher, &["checkout", "-b", "work/claude/r3-i1"]);
+        let sha_c1 = SubmoduleTestEnv::commit_file(&env.main_pusher, "r3i1.rs", "pub const V: i32 = 1;\n", "c1");
+        SubmoduleTestEnv::git(&env.main_pusher, &["push", "-q", "-u", "origin", "work/claude/r3-i1"]);
+
+        // Probe rows 1 & 2: approved at c1 -> c2 pushed -> another peer requests review ->
+        // merge atomically becomes `pending` at c2; `changes_requested` on c2 keeps it `pending` at c2.
+        let mg_approved = crate::merge::enqueue_merge_with_options(
+            &env.conn,
+            None,
+            "work/claude/r3-i1",
+            "main",
+            Some(&sha_c1),
+            "claude",
+            "standard",
+            Some("codex"),
+            false,
+            "approved merge probe",
+            None,
+        )
+        .unwrap();
+        crate::merge::set_merge_status(
+            &env.conn,
+            mg_approved.id,
+            "approved",
+            "codex",
+            Some("Approved c1"),
+            None,
+            None,
+        )
+        .unwrap();
+
+        // Re-requesting review at the SAME commit c1 keeps merge `approved` at c1.
+        let same_sha_req = env
+            .req_full(Some(mg_approved.id), None, None, None, "auto", false)
+            .unwrap();
+        assert_eq!(same_sha_req.reviews[0].head_sha.as_deref(), Some(sha_c1.as_str()));
+        let mg_same = crate::merge::get_merge(&env.conn, mg_approved.id).unwrap();
+        assert_eq!(mg_same.status, "approved");
+        assert_eq!(mg_same.head_sha.as_deref(), Some(sha_c1.as_str()));
+
+        // Push c2; a DIFFERENT peer (`agy`) runs `review request --merge M`.
+        let sha_c2 = SubmoduleTestEnv::commit_file(&env.main_pusher, "r3i1.rs", "pub const V: i32 = 2;\n", "c2");
+        SubmoduleTestEnv::git(&env.main_pusher, &["push", "-q", "origin", "work/claude/r3-i1"]);
+        let r_c2 = review::request_review(
+            &env.ws,
+            &env.conn,
+            review::RequestReviewInput {
+                kind: "code",
+                author_peer: "agy",
+                reviewer_spec: "codex",
+                requested_tier: "standard",
+                merge_id: Some(mg_approved.id),
+                item_id: None,
+                branch: None,
+                head_sha: None,
+                base_sha: None,
+                artifact_path: None,
+                summary: "review c2",
+                engine: "auto",
+                send_mail: false,
+                no_probe: true,
+            },
+        )
+        .unwrap();
+        assert_eq!(r_c2.reviews[0].head_sha.as_deref(), Some(sha_c2.as_str()));
+        let mg_after_push = crate::merge::get_merge(&env.conn, mg_approved.id).unwrap();
+        assert_eq!(
+            mg_after_push.status, "pending",
+            "R3-I1: approved merge moving to c2 must atomically reset to pending"
+        );
+        assert_eq!(mg_after_push.head_sha.as_deref(), Some(sha_c2.as_str()));
+
+        // Submitting `changes_requested` on c2 keeps the merge `pending` at c2.
+        review::submit_review(
+            &env.ws,
+            &env.conn,
+            review::SubmitReviewInput {
+                id: r_c2.reviews[0].id,
+                actor: "codex",
+                verdict: "changes_requested",
+                actual_tier: Some("standard"),
+                blockers_count: 0,
+                important_count: 1,
+                nits_count: 0,
+                summary: "fix c2",
+                report_path: None,
+                send_mail: false,
+            },
+        )
+        .unwrap();
+        let mg_after_cr = crate::merge::get_merge(&env.conn, mg_approved.id).unwrap();
+        assert_eq!(mg_after_cr.status, "pending");
+        assert_eq!(mg_after_cr.head_sha.as_deref(), Some(sha_c2.as_str()));
+
+        // Probe row 3: pending merge with open c1 review -> c2 pushed & c2 review requested ->
+        // approving old c1 review MUST keep merge `pending` at c2 (and send no Ready-to-land mail!).
+        SubmoduleTestEnv::git(&env.main_pusher, &["checkout", "-b", "work/claude/r3-i1-race", &sha_c1]);
+        SubmoduleTestEnv::git(&env.main_pusher, &["push", "-q", "-u", "origin", "work/claude/r3-i1-race"]);
+        let mg_race = crate::merge::enqueue_merge_with_options(
+            &env.conn,
+            None,
+            "work/claude/r3-i1-race",
+            "main",
+            Some(&sha_c1),
+            "claude",
+            "standard",
+            Some("codex"),
+            false,
+            "race probe",
+            None,
+        )
+        .unwrap();
+        let rev_c1 = env.req_full(Some(mg_race.id), None, None, None, "auto", false).unwrap();
+        assert_eq!(rev_c1.reviews[0].head_sha.as_deref(), Some(sha_c1.as_str()));
+
+        let sha_race_c2 =
+            SubmoduleTestEnv::commit_file(&env.main_pusher, "race2.rs", "pub const R: i32 = 2;\n", "race c2");
+        SubmoduleTestEnv::git(&env.main_pusher, &["push", "-q", "origin", "work/claude/r3-i1-race"]);
+        let rev_c2 = env.req_full(Some(mg_race.id), None, None, None, "auto", false).unwrap();
+        assert_eq!(rev_c2.reviews[0].head_sha.as_deref(), Some(sha_race_c2.as_str()));
+        let mg_race_mid = crate::merge::get_merge(&env.conn, mg_race.id).unwrap();
+        assert_eq!(mg_race_mid.status, "pending");
+        assert_eq!(mg_race_mid.head_sha.as_deref(), Some(sha_race_c2.as_str()));
+
+        // Now approve the OLD c1 review with send_mail=true.
+        review::submit_review(
+            &env.ws,
+            &env.conn,
+            review::SubmitReviewInput {
+                id: rev_c1.reviews[0].id,
+                actor: "codex",
+                verdict: "approved",
+                actual_tier: Some("standard"),
+                blockers_count: 0,
+                important_count: 0,
+                nits_count: 0,
+                summary: "c1 looked good",
+                report_path: None,
+                send_mail: true,
+            },
+        )
+        .unwrap();
+        let mg_race_after_c1 = crate::merge::get_merge(&env.conn, mg_race.id).unwrap();
+        assert_eq!(
+            mg_race_after_c1.status, "pending",
+            "R3-I1: approving stale c1 review must NOT mark merge at c2 approved"
+        );
+        assert_eq!(mg_race_after_c1.head_sha.as_deref(), Some(sha_race_c2.as_str()));
+        let agy_inbox = crate::mail::inbox(&env.conn, "agy", false, 20).unwrap();
+        assert!(
+            !agy_inbox.iter().any(|m| m.subject.contains("Ready to land")),
+            "stale c1 approval must not send Ready-to-land mail for c2 merge: {:?}",
+            agy_inbox
+        );
+
+        // Approving the CURRENT c2 review DOES promote merge to `approved` at c2.
+        review::submit_review(
+            &env.ws,
+            &env.conn,
+            review::SubmitReviewInput {
+                id: rev_c2.reviews[0].id,
+                actor: "codex",
+                verdict: "approved",
+                actual_tier: Some("standard"),
+                blockers_count: 0,
+                important_count: 0,
+                nits_count: 0,
+                summary: "c2 approved",
+                report_path: None,
+                send_mail: false,
+            },
+        )
+        .unwrap();
+        let mg_race_after_c2 = crate::merge::get_merge(&env.conn, mg_race.id).unwrap();
+        assert_eq!(mg_race_after_c2.status, "approved");
+        assert_eq!(mg_race_after_c2.head_sha.as_deref(), Some(sha_race_c2.as_str()));
+
+        // Probe rows 4, 5, 6: `testing`, `merged`, and `rejected` merges MUST keep `head_sha = c1`
+        // untouched even when `review request --merge M` runs after `c2` is pushed!
+        for target_status in ["testing", "merged", "rejected"] {
+            let mg = crate::merge::enqueue_merge_with_options(
+                &env.conn,
+                None,
+                "work/claude/r3-i1",
+                "main",
+                Some(&sha_c1),
+                "claude",
+                "standard",
+                Some("codex"),
+                false,
+                target_status,
+                None,
+            )
+            .unwrap();
+            let before = crate::merge::set_merge_status(
+                &env.conn,
+                mg.id,
+                target_status,
+                "agy",
+                Some(target_status),
+                None,
+                None,
+            )
+            .unwrap();
+            assert_eq!(before.status, target_status);
+            assert_eq!(before.head_sha.as_deref(), Some(sha_c1.as_str()));
+
+            let req = env.req_full(Some(mg.id), None, None, None, "auto", false).unwrap();
+            assert_eq!(req.reviews[0].head_sha.as_deref(), Some(sha_c2.as_str()));
+
+            let after = crate::merge::get_merge(&env.conn, mg.id).unwrap();
+            assert_eq!(
+                after.status, target_status,
+                "R3-I1: {target_status} merge status must stay unchanged"
+            );
+            assert_eq!(
+                after.head_sha.as_deref(),
+                Some(sha_c1.as_str()),
+                "R3-I1: {target_status} merge head_sha must stay at c1 (never overwritten with c2)"
+            );
+            assert_eq!(
+                after.updated_at, before.updated_at,
+                "R3-I1: {target_status} merge updated_at must stay untouched"
+            );
+        }
+    }
+
+    #[test]
+    fn test_r3_n2_deleted_remote_branch_accepts_local_landed_descendant_and_fails_closed_otherwise() {
+        let env = SubmoduleTestEnv::new(false, false);
+
+        // 1. Create `work/r3-n2/landed` at c1, push, and fetch in ws_root so tracking ref is c1.
+        SubmoduleTestEnv::git(&env.main_pusher, &["checkout", "-b", "work/r3-n2/landed"]);
+        let sha_c1 = SubmoduleTestEnv::commit_file(&env.main_pusher, "n2.rs", "pub const N: i32 = 1;\n", "c1");
+        SubmoduleTestEnv::git(&env.main_pusher, &["push", "-q", "-u", "origin", "work/r3-n2/landed"]);
+        SubmoduleTestEnv::git(&env.ws_root, &["fetch", "-q", "origin", "work/r3-n2/landed"]);
+
+        // 2. Push c2 on top of c1, land c2 onto `dev`, delete `work/r3-n2/landed` on remote,
+        //    and fetch `dev` in ws_root so `c2` is present locally while the stale tracking ref
+        //    `refs/remotes/origin/work/r3-n2/landed` remains older at `c1`.
+        let sha_c2 = SubmoduleTestEnv::commit_file(&env.main_pusher, "n2.rs", "pub const N: i32 = 2;\n", "c2 landed");
+        SubmoduleTestEnv::git(&env.main_pusher, &["push", "-q", "origin", "work/r3-n2/landed"]);
+        SubmoduleTestEnv::git(&env.main_pusher, &["checkout", "dev"]);
+        SubmoduleTestEnv::git(&env.main_pusher, &["merge", "--ff-only", "work/r3-n2/landed"]);
+        SubmoduleTestEnv::git(&env.main_pusher, &["push", "-q", "origin", "dev"]);
+        SubmoduleTestEnv::git(&env.main_pusher, &["push", "-q", "origin", "--delete", "work/r3-n2/landed"]);
+        SubmoduleTestEnv::git(&env.ws_root, &["fetch", "-q", "origin", "dev"]);
+
+        // Preconditions: stale tracking ref is older (`c1`), `c2` is present locally.
+        assert_eq!(
+            SubmoduleTestEnv::git(&env.ws_root, &["rev-parse", "refs/remotes/origin/work/r3-n2/landed"]),
+            sha_c1
+        );
+        assert_eq!(git_rev_parse_commit(&env.ws_root, &sha_c2).as_deref(), Some(sha_c2.as_str()));
+
+        // R3-N2: `--branch work/r3-n2/landed --sha <c2>` (full and abbreviated) succeeds cleanly!
+        let ok_full = env.req(Some("work/r3-n2/landed"), Some(&sha_c2), None, "auto").unwrap();
+        assert_eq!(ok_full.reviews[0].head_sha.as_deref(), Some(sha_c2.as_str()));
+        let ok_abbrev = env.req(Some("work/r3-n2/landed"), Some(&sha_c2[..10]), None, "auto").unwrap();
+        assert_eq!(ok_abbrev.reviews[0].head_sha.as_deref(), Some(sha_c2.as_str()));
+
+        // I2 preserved: without `--sha`, deleted remote branch still fails closed!
+        let no_sha_err = env.req(Some("work/r3-n2/landed"), None, None, "peer").unwrap_err();
+        assert!(no_sha_err.to_string().contains("not found on remote"), "{no_sha_err}");
+
+        // Unrelated commit on a different branch (present locally, NOT descendant of `c1`)
+        // still fails closed with `GitTargetShaMismatchError`!
+        SubmoduleTestEnv::git(&env.main_pusher, &["checkout", "-b", "work/r3-n2/other", &env.main_base]);
+        let sha_other = SubmoduleTestEnv::commit_file(&env.main_pusher, "other.rs", "pub fn o() {}\n", "other");
+        SubmoduleTestEnv::git(&env.main_pusher, &["push", "-q", "-u", "origin", "work/r3-n2/other"]);
+        SubmoduleTestEnv::git(&env.ws_root, &["fetch", "-q", "origin", "work/r3-n2/other"]);
+        let unrelated_err = env
+            .req(Some("work/r3-n2/landed"), Some(&sha_other), None, "auto")
+            .unwrap_err();
+        assert!(
+            unrelated_err.downcast_ref::<GitTargetShaMismatchError>().is_some(),
+            "unrelated commit must still fail closed: {unrelated_err}"
+        );
+        assert!(
+            unrelated_err.to_string().contains("omit --branch"),
+            "error should include hint for rebased/landed commits: {unrelated_err}"
+        );
+
+        // Live (non-deleted) remote branch at `c1` with a local descendant `c2` MUST still fail closed!
+        SubmoduleTestEnv::git(&env.main_pusher, &["checkout", "-b", "work/r3-n2/live", &sha_c1]);
+        SubmoduleTestEnv::git(&env.main_pusher, &["push", "-q", "-u", "origin", "work/r3-n2/live"]);
+        let live_err = env
+            .req(Some("work/r3-n2/live"), Some(&sha_c2), None, "auto")
+            .unwrap_err();
+        assert!(
+            live_err.downcast_ref::<GitTargetShaMismatchError>().is_some(),
+            "live remote branch at c1 must still reject descendant c2: {live_err}"
+        );
     }
 }

@@ -102,6 +102,33 @@ pub fn split_unverified_target_note(summary: &str) -> (Option<&str>, &str) {
     }
 }
 
+/// Returns true if a review's `head_sha` matches a linked merge's `head_sha`, or either is
+/// absent/empty. Supports case-insensitive exact comparison and >=4-char hex prefix matching
+/// so abbreviated legacy SHAs match canonical 40-hex SHAs of the same commit.
+fn review_sha_matches_merge(review_sha: Option<&str>, merge_sha: Option<&str>) -> bool {
+    let r = review_sha.map(str::trim).filter(|s| !s.is_empty());
+    let m = merge_sha.map(str::trim).filter(|s| !s.is_empty());
+    match (r, m) {
+        (None, _) | (_, None) => true,
+        (Some(rs), Some(ms)) => {
+            let rl = rs.to_ascii_lowercase();
+            let ml = ms.to_ascii_lowercase();
+            if rl == ml {
+                return true;
+            }
+            let (short, long) = if rl.len() <= ml.len() {
+                (rl.as_str(), ml.as_str())
+            } else {
+                (ml.as_str(), rl.as_str())
+            };
+            short.len() >= 4
+                && short.bytes().all(|b| b.is_ascii_hexdigit())
+                && long.bytes().all(|b| b.is_ascii_hexdigit())
+                && long.starts_with(short)
+        }
+    }
+}
+
 fn preflight_git_head_for_merge(
     ws: &Workspace,
     raw_branch: Option<&str>,
@@ -1022,9 +1049,78 @@ fn request_review_inner(
         let id = conn.last_insert_rowid();
 
         if let Some(mid) = input.merge_id {
+            // R3-I1: only advance `merges.head_sha` while the merge is `pending` or `approved`
+            // (never mutate `testing`, `merged`, or `rejected` merge rows). Prefer the verified
+            // git commit SHA; in remote-less/non-git workspaces (`unverified_reason.is_none()`),
+            // allow an explicit `--sha` on a code review so the merge tracks the same commit as
+            // the review, while NEVER clobbering `merges.head_sha` during degraded `--engine peer`
+            // outages (`unverified_reason.is_some()`). If an `approved` merge moves to a different
+            // commit, atomically reset its status to `pending` so an unreviewed commit is never
+            // displayed as approved.
+            let merge_target_sha = if input.kind == "code" {
+                verified_head_sha.as_deref().or_else(|| {
+                    if unverified_reason.is_none() {
+                        explicit_head_sha.as_deref()
+                    } else {
+                        None
+                    }
+                })
+            } else {
+                None
+            };
             let _ = conn.execute(
-                "UPDATE merges SET reviewer_peer = ?1, head_sha = COALESCE(?2, head_sha), updated_at = ?3 WHERE id = ?4",
-                params![reviewer, verified_head_sha.as_deref(), now, mid],
+                "UPDATE merges SET
+                    reviewer_peer = ?1,
+                    head_sha = CASE
+                        WHEN ?2 IS NOT NULL
+                             AND NOT (
+                                 LENGTH(?2) < LENGTH(TRIM(COALESCE(head_sha, '')))
+                                 AND LENGTH(?2) >= 4
+                                 AND SUBSTR(LOWER(TRIM(COALESCE(head_sha, ''))), 1, LENGTH(?2))
+                                     = LOWER(?2)
+                             )
+                        THEN ?2
+                        ELSE head_sha
+                    END,
+                    status = CASE
+                        WHEN ?2 IS NOT NULL AND status = 'approved'
+                             AND NOT (
+                                 LENGTH(TRIM(COALESCE(head_sha, ''))) >= 4
+                                 AND LENGTH(?2) >= 4
+                                 AND (
+                                     (LENGTH(TRIM(COALESCE(head_sha, ''))) <= LENGTH(?2)
+                                      AND SUBSTR(LOWER(?2), 1, LENGTH(TRIM(COALESCE(head_sha, ''))))
+                                          = LOWER(TRIM(COALESCE(head_sha, ''))))
+                                     OR
+                                     (LENGTH(?2) < LENGTH(TRIM(COALESCE(head_sha, '')))
+                                      AND SUBSTR(LOWER(TRIM(COALESCE(head_sha, ''))), 1, LENGTH(?2))
+                                          = LOWER(?2))
+                                 )
+                             )
+                        THEN 'pending'
+                        ELSE status
+                    END,
+                    note = CASE
+                        WHEN ?2 IS NOT NULL AND status = 'approved'
+                             AND NOT (
+                                 LENGTH(TRIM(COALESCE(head_sha, ''))) >= 4
+                                 AND LENGTH(?2) >= 4
+                                 AND (
+                                     (LENGTH(TRIM(COALESCE(head_sha, ''))) <= LENGTH(?2)
+                                      AND SUBSTR(LOWER(?2), 1, LENGTH(TRIM(COALESCE(head_sha, ''))))
+                                          = LOWER(TRIM(COALESCE(head_sha, ''))))
+                                     OR
+                                     (LENGTH(?2) < LENGTH(TRIM(COALESCE(head_sha, '')))
+                                      AND SUBSTR(LOWER(TRIM(COALESCE(head_sha, ''))), 1, LENGTH(?2))
+                                          = LOWER(?2))
+                                 )
+                             )
+                        THEN 'Reset to pending: new review requested for updated head SHA ' || SUBSTR(?2, 1, 12)
+                        ELSE note
+                    END,
+                    updated_at = ?3
+                 WHERE id = ?4 AND status IN ('pending', 'approved')",
+                params![reviewer, merge_target_sha, now, mid],
             );
         }
         sync_item_on_review_requested(conn, item_id, &now);
@@ -1267,6 +1363,23 @@ pub fn submit_review(
         );
     }
 
+    let (existing_unverified_line, _) = split_unverified_target_note(&existing.summary);
+    let submitted_summary = if input.summary.is_empty() {
+        String::new()
+    } else if let Some(unverified_line) = existing_unverified_line {
+        // R3-N1: preserve request-time unverified-target provenance when submitting a verdict
+        // summary, without duplicating the line if the caller echoed it.
+        let (_, incoming_body) = split_unverified_target_note(input.summary);
+        let body = incoming_body.trim_start_matches('\n');
+        if body.trim().is_empty() {
+            unverified_line.to_string()
+        } else {
+            format!("{unverified_line}\n{body}")
+        }
+    } else {
+        input.summary.to_string()
+    };
+
     let now = now_iso();
     conn.execute(
         "UPDATE reviews SET
@@ -1287,7 +1400,7 @@ pub fn submit_review(
             input.blockers_count,
             input.important_count,
             input.nits_count,
-            input.summary,
+            &submitted_summary,
             input.report_path,
             now,
             input.id
@@ -1296,30 +1409,39 @@ pub fn submit_review(
     let _ = crate::ocr::reap_orphaned_leases_for_review(ws, conn, input.id);
 
     // Synchronize linked merge entry when a code review completes
+    let mut suppress_ready_to_land_mail = false;
     if existing.kind == "code" {
         if let Some(mid) = existing.merge_id {
             if let Ok(mg) = merge::get_merge(conn, mid) {
-                if verdict == "approved" && matches!(mg.status.as_str(), "pending" | "testing") {
-                    let note = format!(
-                        "Approved by {} (review #{}, B={} I={} N={})",
-                        input.actor,
-                        input.id,
-                        input.blockers_count,
-                        input.important_count,
-                        input.nits_count
-                    );
-                    let _ = merge::set_merge_status(
-                        conn,
-                        mid,
-                        "approved",
-                        input.actor,
-                        Some(&note),
-                        None,
-                        None,
-                    );
-                } else if verdict == "changes_requested"
-                    && matches!(mg.status.as_str(), "pending" | "testing")
-                {
+                let sha_matches = review_sha_matches_merge(
+                    existing.head_sha.as_deref(),
+                    mg.head_sha.as_deref(),
+                );
+                if verdict == "approved" {
+                    if !sha_matches {
+                        // R3-I1: never let an approval on an older commit mark a newer merge SHA
+                        // approved (or trigger a misleading "Ready to land" notice).
+                        suppress_ready_to_land_mail = true;
+                    } else if matches!(mg.status.as_str(), "pending" | "testing") {
+                        let note = format!(
+                            "Approved by {} (review #{}, B={} I={} N={})",
+                            input.actor,
+                            input.id,
+                            input.blockers_count,
+                            input.important_count,
+                            input.nits_count
+                        );
+                        let _ = merge::set_merge_status(
+                            conn,
+                            mid,
+                            "approved",
+                            input.actor,
+                            Some(&note),
+                            None,
+                            None,
+                        );
+                    }
+                } else if verdict == "changes_requested" && sha_matches {
                     let note = format!(
                         "Review #{} by {} requested changes (B={} I={} N={}): {}",
                         input.id,
@@ -1329,10 +1451,22 @@ pub fn submit_review(
                         input.nits_count,
                         input.summary
                     );
-                    let _ = conn.execute(
-                        "UPDATE merges SET note = ?1, updated_at = ?2 WHERE id = ?3",
-                        params![note, now, mid],
-                    );
+                    if mg.status == "approved" {
+                        let _ = merge::set_merge_status(
+                            conn,
+                            mid,
+                            "pending",
+                            input.actor,
+                            Some(&note),
+                            None,
+                            None,
+                        );
+                    } else if matches!(mg.status.as_str(), "pending" | "testing") {
+                        let _ = conn.execute(
+                            "UPDATE merges SET note = ?1, updated_at = ?2 WHERE id = ?3",
+                            params![note, now, mid],
+                        );
+                    }
                 }
             }
         }
@@ -1428,7 +1562,7 @@ pub fn submit_review(
         // throttled/over-burning — when a merge-linked code review is approved.
         // For automated OCR reviews (`review_engine == "ocr"`), notify even if `landing_target`
         // matches `input.actor` because the OCR daemon (not that peer's coordinator) submitted it.
-        if verdict == "approved" && updated.kind == "code" {
+        if verdict == "approved" && updated.kind == "code" && !suppress_ready_to_land_mail {
             if let Some(merge_id) = updated.merge_id {
                 let steward = crate::schedule::select_duty_steward(
                     ws,
@@ -1569,7 +1703,12 @@ pub fn waive_review(
     if existing.kind == "code" {
         if let Some(mid) = existing.merge_id {
             if let Ok(mg) = merge::get_merge(conn, mid) {
-                if matches!(mg.status.as_str(), "pending" | "testing") {
+                if matches!(mg.status.as_str(), "pending" | "testing")
+                    && review_sha_matches_merge(
+                        existing.head_sha.as_deref(),
+                        mg.head_sha.as_deref(),
+                    )
+                {
                     let note = format!(
                         "Review #{} waived by {}: {}",
                         input.id, input.actor, reason_full
@@ -3082,5 +3221,229 @@ model = "gpt-6.2-sol"
         claim_review(&conn, 101, "claude").unwrap();
         claim_review(&conn, 102, "claude").unwrap();
         assert!(list_pending_peer_reviews_for_reviewer(&conn, "claude").unwrap().is_empty());
+    }
+
+    #[test]
+    fn r3_i1_and_n1_sha_matching_submit_guards_and_unverified_notice_preservation() {
+        let c1 = "1111111111111111111111111111111111111111";
+        let c2 = "2222222222222222222222222222222222222222";
+
+        // 1. Unit checks for `review_sha_matches_merge`.
+        assert!(review_sha_matches_merge(Some(c1), Some(c1)));
+        assert!(review_sha_matches_merge(Some(&c1.to_ascii_uppercase()), Some(c1)));
+        assert!(review_sha_matches_merge(Some(&c1[..10]), Some(c1)));
+        assert!(review_sha_matches_merge(Some(c1), Some(&c1[..10])));
+        assert!(review_sha_matches_merge(None, Some(c2)));
+        assert!(review_sha_matches_merge(Some(c1), None));
+        assert!(review_sha_matches_merge(Some(""), Some(c2)));
+        assert!(review_sha_matches_merge(None, None));
+        assert!(!review_sha_matches_merge(Some(c1), Some(c2)));
+        assert!(!review_sha_matches_merge(Some(&c1[..3]), Some(c1)));
+        assert!(!review_sha_matches_merge(Some("not-hex"), Some(c1)));
+
+        let (_tmp, ws, conn) = test_ws_and_db();
+        let now = now_iso();
+
+        // 2. R3-N1: submitting a verdict summary preserves `Target not verified:` without doubling.
+        let unverified_banner = format_unverified_target_line("remote fetch timed out");
+        let initial_summary = format!("{unverified_banner}\nInitial author context");
+        conn.execute(
+            "INSERT INTO reviews (kind, author_peer, reviewer_peer, requested_tier, branch, head_sha, round, status, summary, created_at, updated_at)
+             VALUES ('code', 'claude', 'codex', 'standard', 'work/claude/r3-n1', 'deadbeef01', 1, 'pending', ?1, ?2, ?2)",
+            params![initial_summary, now],
+        )
+        .unwrap();
+        let unverified_id = conn.last_insert_rowid();
+
+        // Empty submit summary preserves existing banner + summary verbatim.
+        let r_empty = submit_review(
+            &ws,
+            &conn,
+            SubmitReviewInput {
+                id: unverified_id,
+                actor: "codex",
+                verdict: "commented",
+                actual_tier: Some("standard"),
+                blockers_count: 0,
+                important_count: 0,
+                nits_count: 0,
+                summary: "",
+                report_path: None,
+                send_mail: false,
+            },
+        )
+        .unwrap();
+        assert_eq!(r_empty.summary, initial_summary);
+
+        // Non-empty submit summary replaces body while preserving `Target not verified:` prefix.
+        let r_sub = submit_review(
+            &ws,
+            &conn,
+            SubmitReviewInput {
+                id: unverified_id,
+                actor: "codex",
+                verdict: "approved",
+                actual_tier: Some("standard"),
+                blockers_count: 0,
+                important_count: 0,
+                nits_count: 0,
+                summary: "Fetched manually and verified diff",
+                report_path: None,
+                send_mail: false,
+            },
+        )
+        .unwrap();
+        let (preserved_banner, preserved_body) = split_unverified_target_note(&r_sub.summary);
+        assert_eq!(preserved_banner, Some(unverified_banner.as_str()));
+        assert_eq!(preserved_body, "Fetched manually and verified diff");
+
+        // Re-submitting (even echoing the banner) never duplicates `Target not verified:`.
+        let r_resub = submit_review(
+            &ws,
+            &conn,
+            SubmitReviewInput {
+                id: unverified_id,
+                actor: "codex",
+                verdict: "approved",
+                actual_tier: Some("standard"),
+                blockers_count: 0,
+                important_count: 0,
+                nits_count: 0,
+                summary: &format!("{unverified_banner}\nAmended note"),
+                report_path: None,
+                send_mail: false,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            r_resub.summary.matches(UNVERIFIED_TARGET_PREFIX).count(),
+            1,
+            "unverified prefix must never be duplicated: {}",
+            r_resub.summary
+        );
+        assert!(r_resub.summary.ends_with("Amended note"));
+
+        // 3. R3-I1: empty review SHA or empty merge SHA still approves cleanly on submit;
+        //    mismatched SHA on submit/waive does NOT promote; changes_requested on approved
+        //    same-SHA merge demotes to pending (while stale SHA changes_requested does not).
+        let mg_empty = merge::enqueue_merge_with_options(
+            &conn, None, "work/claude/empty-sha", "dev", None, "claude", "standard", Some("codex"), false, "no sha", None,
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO reviews (kind, merge_id, author_peer, reviewer_peer, requested_tier, branch, head_sha, round, status, summary, created_at, updated_at)
+             VALUES ('code', ?1, 'claude', 'codex', 'standard', 'work/claude/empty-sha', ?2, 1, 'pending', 'r1', ?3, ?3)",
+            params![mg_empty.id, c1, now],
+        )
+        .unwrap();
+        let rev_empty_mg = conn.last_insert_rowid();
+        submit_review(
+            &ws,
+            &conn,
+            SubmitReviewInput {
+                id: rev_empty_mg,
+                actor: "codex",
+                verdict: "approved",
+                actual_tier: Some("standard"),
+                blockers_count: 0,
+                important_count: 0,
+                nits_count: 0,
+                summary: "LGTM",
+                report_path: None,
+                send_mail: false,
+            },
+        )
+        .unwrap();
+        assert_eq!(merge::get_merge(&conn, mg_empty.id).unwrap().status, "approved");
+
+        let mg_mismatch = merge::enqueue_merge_with_options(
+            &conn, None, "work/claude/mismatch", "dev", Some(c2), "claude", "standard", Some("codex"), false, "at c2", None,
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO reviews (kind, merge_id, author_peer, reviewer_peer, requested_tier, branch, head_sha, round, status, summary, created_at, updated_at)
+             VALUES ('code', ?1, 'claude', 'codex', 'standard', 'work/claude/mismatch', ?2, 1, 'pending', 'stale c1', ?3, ?3)",
+            params![mg_mismatch.id, c1, now],
+        )
+        .unwrap();
+        let stale_rev_id = conn.last_insert_rowid();
+        waive_review(
+            &ws,
+            &conn,
+            WaiveReviewInput {
+                id: stale_rev_id,
+                actor: "agy",
+                reason: "old commit",
+                tiebreak_by: None,
+                operator_note: false,
+                allow_blocker_waive: false,
+                send_mail: false,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            merge::get_merge(&conn, mg_mismatch.id).unwrap().status,
+            "pending",
+            "waiving a stale c1 review must not approve a merge at c2"
+        );
+
+        // Approve merge at c2, then verify stale c1 changes_requested does NOT demote it,
+        // while same-SHA c2 changes_requested DOES demote it back to pending.
+        merge::set_merge_status(&conn, mg_mismatch.id, "approved", "codex", Some("approved c2"), None, None).unwrap();
+        conn.execute(
+            "INSERT INTO reviews (kind, merge_id, author_peer, reviewer_peer, requested_tier, branch, head_sha, round, status, summary, created_at, updated_at)
+             VALUES ('code', ?1, 'claude', 'codex', 'standard', 'work/claude/mismatch', ?2, 2, 'pending', 'stale c1 cr', ?3, ?3)",
+            params![mg_mismatch.id, c1, now],
+        )
+        .unwrap();
+        let stale_cr_id = conn.last_insert_rowid();
+        submit_review(
+            &ws,
+            &conn,
+            SubmitReviewInput {
+                id: stale_cr_id,
+                actor: "codex",
+                verdict: "changes_requested",
+                actual_tier: Some("standard"),
+                blockers_count: 1,
+                important_count: 0,
+                nits_count: 0,
+                summary: "old c1 finding",
+                report_path: None,
+                send_mail: false,
+            },
+        )
+        .unwrap();
+        assert_eq!(merge::get_merge(&conn, mg_mismatch.id).unwrap().status, "approved");
+
+        conn.execute(
+            "INSERT INTO reviews (kind, merge_id, author_peer, reviewer_peer, requested_tier, branch, head_sha, round, status, summary, created_at, updated_at)
+             VALUES ('code', ?1, 'claude', 'codex', 'standard', 'work/claude/mismatch', ?2, 3, 'pending', 'c2 cr', ?3, ?3)",
+            params![mg_mismatch.id, c2, now],
+        )
+        .unwrap();
+        let c2_cr_id = conn.last_insert_rowid();
+        submit_review(
+            &ws,
+            &conn,
+            SubmitReviewInput {
+                id: c2_cr_id,
+                actor: "codex",
+                verdict: "changes_requested",
+                actual_tier: Some("standard"),
+                blockers_count: 0,
+                important_count: 1,
+                nits_count: 0,
+                summary: "c2 needs a fix",
+                report_path: None,
+                send_mail: false,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            merge::get_merge(&conn, mg_mismatch.id).unwrap().status,
+            "pending",
+            "changes_requested on approved same-SHA merge must demote it back to pending"
+        );
     }
 }

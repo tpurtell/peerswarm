@@ -40581,6 +40581,72 @@ model = "sol"
         );
     }
 
+    // 5b. R3-N1: submitting a verdict with `--summary` MUST preserve `Target not verified:` and
+    //     `[unverified]` in both `review show` and `--json`!
+    let submit_out = Command::new(&bin)
+        .current_dir(&root)
+        .args([
+            "--root",
+            root.to_str().unwrap(),
+            "review",
+            "submit",
+            &peer_rev_id.to_string(),
+            "--peer",
+            "codex",
+            "--verdict",
+            "approved",
+            "--summary",
+            "Manually fetched and verified diff",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        submit_out.status.success(),
+        "review submit failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&submit_out.stdout),
+        String::from_utf8_lossy(&submit_out.stderr)
+    );
+    let show_after_submit = Command::new(&bin)
+        .current_dir(&root)
+        .args([
+            "--root",
+            root.to_str().unwrap(),
+            "review",
+            "show",
+            &peer_rev_id.to_string(),
+        ])
+        .output()
+        .unwrap();
+    assert!(show_after_submit.status.success());
+    let show_after_txt = String::from_utf8_lossy(&show_after_submit.stdout);
+    assert!(
+        show_after_txt.contains("1234567890 [unverified]")
+            && show_after_txt.contains("Target not verified:")
+            && show_after_txt.contains("Manually fetched and verified diff"),
+        "R3-N1: review show after submit must preserve unverified marker + submitted summary: {show_after_txt}"
+    );
+    let show_after_json_out = Command::new(&bin)
+        .current_dir(&root)
+        .args([
+            "--root",
+            root.to_str().unwrap(),
+            "review",
+            "show",
+            &peer_rev_id.to_string(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(show_after_json_out.status.success());
+    let show_after_json: serde_json::Value =
+        serde_json::from_slice(&show_after_json_out.stdout).unwrap();
+    let submitted_summary_json = show_after_json["summary"].as_str().unwrap_or("");
+    assert!(
+        submitted_summary_json.starts_with("Target not verified:")
+            && submitted_summary_json.contains("Manually fetched and verified diff"),
+        "R3-N1: review show --json after submit must preserve unverified notice: {show_after_json}"
+    );
+
     // 6. R2-I2 (b): Restore remote, delete `work/claude/r2-fix` on remote (stale tracking ref stays
     //    locally in `root`), then run `review request --engine peer` without `--sha` -> MUST FAIL CLOSED!
     git_in(&root, &["remote", "set-url", "origin", &main_bare.to_string_lossy()]);
