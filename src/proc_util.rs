@@ -296,32 +296,49 @@ fn scan_err(msg: String, e: &std::io::Error) -> anyhow::Error {
     }
 }
 
-/// Extract a lowercase 64-hex Docker container ID from `/proc/<pid>/cgroup` contents
-/// (matches cgroup v2 `docker-<64hex>.scope` and cgroup v1 `/docker/<64hex>`).
+/// Extract the innermost (deepest) lowercase 64-hex Docker container ID from `/proc/<pid>/cgroup`
+/// contents (matches cgroup v2 `docker-<64hex>.scope` and cgroup v1 `/docker/<64hex>`, including
+/// nested Docker-in-Docker paths like `/docker/<outer>/docker/<inner>`).
 fn extract_docker_container_id(cgroup: &str) -> Option<String> {
     let is_hex64 = |s: &str| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit());
     for line in cgroup.lines() {
-        for seg in line.split('/') {
+        let path = line.splitn(3, ':').nth(2).unwrap_or(line);
+        let mut innermost: Option<String> = None;
+        let mut prev_docker = false;
+        for seg in path.split('/') {
             let trimmed = seg.trim();
             if let Some(id) = trimmed
                 .strip_prefix("docker-")
                 .and_then(|s| s.strip_suffix(".scope"))
             {
                 if is_hex64(id) {
-                    return Some(id.to_ascii_lowercase());
+                    innermost = Some(id.to_ascii_lowercase());
                 }
-            }
-        }
-        let mut prev_docker = false;
-        for seg in line.split('/') {
-            let trimmed = seg.trim();
-            if prev_docker && is_hex64(trimmed) {
-                return Some(trimmed.to_ascii_lowercase());
+            } else if prev_docker && is_hex64(trimmed) {
+                innermost = Some(trimmed.to_ascii_lowercase());
             }
             prev_docker = trimmed == "docker";
         }
+        if innermost.is_some() {
+            return innermost;
+        }
     }
     None
+}
+
+fn is_same_host_mnt_ns(
+    proc_dir: &Path,
+    self_mnt_ns: Option<&Path>,
+    cached: &mut Option<bool>,
+) -> bool {
+    *cached.get_or_insert_with(|| {
+        let Some(mine) = self_mnt_ns else {
+            return false;
+        };
+        std::fs::read_link(proc_dir.join("ns/mnt"))
+            .ok()
+            .is_some_and(|ns| ns.as_path() == mine)
+    })
 }
 
 /// Which of `targets` one process uses through its `cwd`, `exe`, `root` or open files, or `None` when
@@ -332,7 +349,8 @@ fn inspect_pid(
     targets: &[std::path::PathBuf],
     my_uid: u32,
     container_mounts: &ContainerMountMap,
-    all_container_dsts: &[&PathBuf],
+    all_broad_pairs: &[(&Path, &Path)],
+    self_mnt_ns: Option<&Path>,
 ) -> anyhow::Result<Option<HashSet<usize>>> {
     let proc_meta = match std::fs::symlink_metadata(&proc_dir) {
         Ok(m) => m,
@@ -385,6 +403,7 @@ fn inspect_pid(
     let mut matched: HashSet<usize> = HashSet::new();
     let mut saw_ptrace_eacces = false;
     let mut pid_container_mounts: Option<Option<&[(PathBuf, PathBuf)]>> = None;
+    let mut same_host_mnt_ns: Option<bool> = None;
 
     let mut match_link = |link_target: &Path, matched: &mut HashSet<usize>| {
         for (i, t) in targets.iter().enumerate() {
@@ -393,8 +412,8 @@ fn inspect_pid(
             }
         }
         if matched.len() < targets.len()
-            && !all_container_dsts.is_empty()
-            && all_container_dsts.iter().any(|dst| link_target.starts_with(dst))
+            && !all_broad_pairs.is_empty()
+            && all_broad_pairs.iter().any(|(dst, _)| link_target.starts_with(dst))
         {
             let mounts = *pid_container_mounts.get_or_insert_with(|| {
                 let raw = std::fs::read_to_string(proc_dir.join("cgroup")).ok()?;
@@ -410,6 +429,22 @@ fn inspect_pid(
                         let host_path = host_src.join(rel);
                         for (i, t) in targets.iter().enumerate() {
                             if !matched.contains(&i) && host_path.starts_with(t) {
+                                matched.insert(i);
+                            }
+                        }
+                    }
+                }
+            } else if !is_same_host_mnt_ns(proc_dir, self_mnt_ns, &mut same_host_mnt_ns) {
+                // Fail closed (Review #2918 I1): link target lies under a known broad container
+                // destination, this PID is not proven to be in the host mount namespace, and its
+                // cgroup cannot be mapped to a known snapshot container (e.g., podman
+                // `libpod-<id>.scope`, containerd `cri-containerd-<id>.scope`, unreadable cgroup,
+                // nested DinD inner container, or a container started after the snapshot).
+                // Protect every candidate target under any host source mapped to that destination.
+                for (dst, host_src) in all_broad_pairs {
+                    if link_target.starts_with(dst) {
+                        for (i, t) in targets.iter().enumerate() {
+                            if !matched.contains(&i) && (t.starts_with(host_src) || host_src.starts_with(t)) {
                                 matched.insert(i);
                             }
                         }
@@ -506,10 +541,10 @@ fn inspect_pid(
                 }
             }
             if matched.len() < targets.len()
-                && !all_container_dsts.is_empty()
-                && all_container_dsts
+                && !all_broad_pairs.is_empty()
+                && all_broad_pairs
                     .iter()
-                    .any(|dst| dst.to_str().is_some_and(|s| cmd_str.contains(s)))
+                    .any(|(dst, _)| dst.to_str().is_some_and(|s| cmd_str.contains(s)))
             {
                 let mounts = *pid_container_mounts.get_or_insert_with(|| {
                     let raw = std::fs::read_to_string(proc_dir.join("cgroup")).ok()?;
@@ -531,6 +566,19 @@ fn inspect_pid(
                                     if cmd_str.contains(ms_str) {
                                         matched.insert(i);
                                     }
+                                }
+                            }
+                        }
+                    }
+                } else if !is_same_host_mnt_ns(proc_dir, self_mnt_ns, &mut same_host_mnt_ns) {
+                    // Fail closed (Review #2918 I1): ptrace-restricted process mentions a known
+                    // broad destination in cmdline and cannot be mapped to a known container or
+                    // the host mount namespace.
+                    for (dst, host_src) in all_broad_pairs {
+                        if dst.to_str().is_some_and(|s| cmd_str.contains(s)) {
+                            for (i, t) in targets.iter().enumerate() {
+                                if !matched.contains(&i) && (t.starts_with(host_src) || host_src.starts_with(t)) {
+                                    matched.insert(i);
                                 }
                             }
                         }
@@ -580,15 +628,17 @@ fn scan_proc(
             .map_err(|e| anyhow::anyhow!("failed canonicalizing '{}' for /proc scan: {e}", d.display()))?;
         targets.push(canon);
     }
-    let mut seen_dsts: HashSet<&Path> = HashSet::new();
-    let mut all_container_dsts: Vec<&PathBuf> = Vec::new();
+    let mut seen_pairs: HashSet<(&Path, &Path)> = HashSet::new();
+    let mut all_broad_pairs: Vec<(&Path, &Path)> = Vec::new();
     for mounts in container_mounts.values() {
-        for (dst, _) in mounts {
-            if seen_dsts.insert(dst.as_path()) {
-                all_container_dsts.push(dst);
+        for (dst, host_src) in mounts {
+            let pair = (dst.as_path(), host_src.as_path());
+            if seen_pairs.insert(pair) {
+                all_broad_pairs.push(pair);
             }
         }
     }
+    let self_mnt_ns = std::fs::read_link(proc_root.join("self/ns/mnt")).ok();
     let my_pid = std::process::id() as i64;
     #[cfg(unix)]
     let my_uid = unsafe { libc::geteuid() };
@@ -608,7 +658,15 @@ fn scan_proc(
         // A refused read is looked at again a few times; if it is still refused, the scan fails closed.
         let mut attempt = 0;
         let matched = loop {
-            match inspect_pid(&proc_dir, pid, &targets, my_uid, container_mounts, &all_container_dsts) {
+            match inspect_pid(
+                &proc_dir,
+                pid,
+                &targets,
+                my_uid,
+                container_mounts,
+                &all_broad_pairs,
+                self_mnt_ns.as_deref(),
+            ) {
                 Ok(m) => break m.unwrap_or_default(),
                 Err(e) if attempt < DENIED_RETRIES && e.downcast_ref::<ProcAccessDenied>().is_some() => {
                     attempt += 1;
@@ -925,6 +983,217 @@ mod tests {
         let found = scan_proc(&fake_proc, &[active_dir, sibling_dir], &cmap, &mut |_| {}).unwrap();
         assert!(found.contains_key(&active_canon), "active container subdir must be detected: {found:?}");
         assert!(!found.contains_key(&sibling_canon), "unrelated sibling must not be matched: {found:?}");
+    }
+
+    #[test]
+    fn test_extract_docker_container_id_handles_dind_and_rejects_other_runtimes() {
+        let outer = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let inner = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        assert_eq!(
+            extract_docker_container_id(&format!("0::/system.slice/docker-{outer}.scope\n")),
+            Some(outer.to_string())
+        );
+        assert_eq!(
+            extract_docker_container_id(&format!("12:memory:/docker/{outer}\n")),
+            Some(outer.to_string())
+        );
+        // Nested Docker-in-Docker must return the innermost (last) container ID.
+        assert_eq!(
+            extract_docker_container_id(&format!("12:memory:/docker/{outer}/docker/{inner}\n")),
+            Some(inner.to_string())
+        );
+        assert_eq!(
+            extract_docker_container_id(&format!(
+                "0::/system.slice/docker-{outer}.scope/system.slice/docker-{inner}.scope\n"
+            )),
+            Some(inner.to_string())
+        );
+        assert_eq!(
+            extract_docker_container_id(&format!(
+                "0::/system.slice/docker-{outer}.scope/docker/{inner}\n"
+            )),
+            Some(inner.to_string())
+        );
+        // Non-Docker runtimes must not parse as Docker IDs (so callers fail closed).
+        assert_eq!(
+            extract_docker_container_id(&format!("0::/user.slice/user-1000.slice/libpod-{inner}.scope\n")),
+            None
+        );
+        assert_eq!(
+            extract_docker_container_id(&format!("0::/kubepods.slice/cri-containerd-{inner}.scope\n")),
+            None
+        );
+    }
+
+    #[test]
+    fn test_scan_proc_fails_closed_on_unmapped_or_unreadable_cgroup_under_broad_dst() {
+        let tmp = tempfile::tempdir().unwrap();
+        let builds = tmp.path().join("builds");
+        let work = tmp.path().join("work");
+        let target_a = builds.join("slot-a");
+        let target_b = builds.join("slot-b");
+        let scratch_old = work.join("scratch/old");
+        let outside = tmp.path().join("elsewhere");
+        for d in [&target_a, &target_b, &scratch_old, &outside] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let builds_canon = builds.canonicalize().unwrap();
+        let work_canon = work.canonicalize().unwrap();
+        let target_a_canon = target_a.canonicalize().unwrap();
+        let target_b_canon = target_b.canonicalize().unwrap();
+        let scratch_canon = scratch_old.canonicalize().unwrap();
+        let outside_canon = outside.canonicalize().unwrap();
+
+        let known_cid = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let narrow_cid = "1111111111111111111111111111111111111111111111111111111111111111";
+        let inner_cid = "2222222222222222222222222222222222222222222222222222222222222222";
+        let mut cmap = ContainerMountMap::new();
+        cmap.insert(
+            known_cid.to_string(),
+            vec![
+                (PathBuf::from("/opt/cuteafd-target"), builds_canon.clone()),
+                (work_canon.clone(), work_canon.clone()),
+            ],
+        );
+        cmap.insert(narrow_cid.to_string(), Vec::new());
+
+        let make_proc_case = |label: &str, cgroup: Option<&str>, fd_target: &str, mnt_ns: Option<&str>| {
+            let fake_proc = tmp.path().join(format!("proc-{label}"));
+            let pid_dir = fake_proc.join("999020");
+            let fd_dir = pid_dir.join("fd");
+            std::fs::create_dir_all(&fd_dir).unwrap();
+            std::fs::write(pid_dir.join("cmdline"), b"python3\0worker.py\0").unwrap();
+            if let Some(cg) = cgroup {
+                std::fs::write(pid_dir.join("cgroup"), cg).unwrap();
+            }
+            if let Some(ns) = mnt_ns {
+                std::fs::create_dir_all(fake_proc.join("self/ns")).unwrap();
+                std::os::unix::fs::symlink("mnt:[4026531840]", fake_proc.join("self/ns/mnt")).unwrap();
+                std::fs::create_dir_all(pid_dir.join("ns")).unwrap();
+                std::os::unix::fs::symlink(ns, pid_dir.join("ns/mnt")).unwrap();
+            }
+            std::os::unix::fs::symlink("/tmp", pid_dir.join("cwd")).unwrap();
+            std::os::unix::fs::symlink("/usr/bin/python3", pid_dir.join("exe")).unwrap();
+            std::os::unix::fs::symlink("/", pid_dir.join("root")).unwrap();
+            std::os::unix::fs::symlink(fd_target, fd_dir.join("3")).unwrap();
+            fake_proc
+        };
+
+        let all_targets = vec![
+            target_a.clone(),
+            target_b.clone(),
+            scratch_old.clone(),
+            outside.clone(),
+        ];
+
+        // (a) Podman `libpod-<id>.scope` accessing `/opt/cuteafd-target/...` -> fails closed for all
+        // candidates under `builds` (host source of `/opt/cuteafd-target`), not `work` or `outside`.
+        let proc_podman = make_proc_case(
+            "podman",
+            Some(&format!("0::/user.slice/user-1000.slice/libpod-{inner_cid}.scope\n")),
+            "/opt/cuteafd-target/slot-a/work.bin",
+            Some("mnt:[4026539999]"),
+        );
+        let found = scan_proc(&proc_podman, &all_targets, &cmap, &mut |_| {}).unwrap();
+        assert!(found.contains_key(&target_a_canon), "libpod must protect slot-a: {found:?}");
+        assert!(found.contains_key(&target_b_canon), "libpod must fail closed on sibling slot-b: {found:?}");
+        assert!(!found.contains_key(&scratch_canon), "unrelated broad root must stay untouched: {found:?}");
+        assert!(!found.contains_key(&outside_canon), "outside dir must stay untouched: {found:?}");
+
+        // (b) Containerd `cri-containerd-<id>.scope` -> fails closed.
+        let proc_ctrd = make_proc_case(
+            "containerd",
+            Some(&format!("0::/kubepods.slice/cri-containerd-{inner_cid}.scope\n")),
+            "/opt/cuteafd-target/other",
+            Some("mnt:[4026539998]"),
+        );
+        let found = scan_proc(&proc_ctrd, &all_targets, &cmap, &mut |_| {}).unwrap();
+        assert!(found.contains_key(&target_a_canon) && found.contains_key(&target_b_canon), "{found:?}");
+
+        // (c) Unreadable / missing cgroup -> fails closed.
+        let proc_missing_cg = make_proc_case(
+            "missing-cg",
+            None,
+            "/opt/cuteafd-target/slot-a/work.bin",
+            None,
+        );
+        let found = scan_proc(&proc_missing_cg, &all_targets, &cmap, &mut |_| {}).unwrap();
+        assert!(found.contains_key(&target_a_canon) && found.contains_key(&target_b_canon), "{found:?}");
+
+        #[cfg(unix)]
+        if unsafe { libc::geteuid() } != 0 {
+            use std::os::unix::fs::PermissionsExt;
+            let proc_unreadable_cg = make_proc_case(
+                "unreadable-cg",
+                Some(&format!("0::/system.slice/docker-{known_cid}.scope\n")),
+                "/opt/cuteafd-target/slot-a/work.bin",
+                Some("mnt:[4026539997]"),
+            );
+            let cg_path = proc_unreadable_cg.join("999020/cgroup");
+            std::fs::set_permissions(&cg_path, std::fs::Permissions::from_mode(0o000)).unwrap();
+            let found = scan_proc(&proc_unreadable_cg, &all_targets, &cmap, &mut |_| {}).unwrap();
+            std::fs::set_permissions(&cg_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+            assert!(
+                found.contains_key(&target_a_canon) && found.contains_key(&target_b_canon),
+                "unreadable cgroup must fail closed: {found:?}"
+            );
+        }
+
+        // (d) Nested DinD `/docker/<outer>/docker/<inner>`: `<outer>` is known, `<inner>` is NOT ->
+        // extracts `<inner>`, does NOT use `<outer>`'s mounts, fails closed across `builds`.
+        let proc_dind = make_proc_case(
+            "dind",
+            Some(&format!("12:memory:/docker/{known_cid}/docker/{inner_cid}\n")),
+            "/opt/cuteafd-target/slot-a/work.bin",
+            Some("mnt:[4026539996]"),
+        );
+        let found = scan_proc(&proc_dind, &all_targets, &cmap, &mut |_| {}).unwrap();
+        assert!(
+            found.contains_key(&target_a_canon) && found.contains_key(&target_b_canon),
+            "unknown inner DinD container must fail closed, not map via outer: {found:?}"
+        );
+
+        // (d2) Nested DinD where `<inner>` IS known with its own mount -> translates via `<inner>`
+        // (`work`), NOT `<outer>` (`builds`).
+        let mut cmap_dind_known = cmap.clone();
+        cmap_dind_known.insert(
+            inner_cid.to_string(),
+            vec![(PathBuf::from("/opt/cuteafd-target"), work_canon.clone())],
+        );
+        let proc_dind_known = make_proc_case(
+            "dind-known",
+            Some(&format!("12:memory:/docker/{known_cid}/docker/{inner_cid}\n")),
+            "/opt/cuteafd-target/scratch/old/file.tmp",
+            Some("mnt:[4026539994]"),
+        );
+        let found = scan_proc(&proc_dind_known, &all_targets, &cmap_dind_known, &mut |_| {}).unwrap();
+        assert!(found.contains_key(&scratch_canon), "known inner DinD container must translate via inner mount: {found:?}");
+        assert!(
+            !found.contains_key(&target_a_canon) && !found.contains_key(&target_b_canon),
+            "known inner DinD container must NOT map via outer mount: {found:?}"
+        );
+
+        // (e) Known narrow-only snapshot container (`narrow_cid -> []`) accessing `/opt/cuteafd-target/...`
+        // does NOT spuriously blanket-block `builds` (its own narrow mounts are checked via Docker inspect).
+        let proc_known_narrow = make_proc_case(
+            "known-narrow",
+            Some(&format!("0::/system.slice/docker-{narrow_cid}.scope\n")),
+            "/opt/cuteafd-target/debug/deps/foo.rlib",
+            Some("mnt:[4026539995]"),
+        );
+        let found = scan_proc(&proc_known_narrow, &all_targets, &cmap, &mut |_| {}).unwrap();
+        assert!(found.is_empty(), "known narrow container must not trigger unmapped fail-closed: {found:?}");
+
+        // (f) Host process in the same mount namespace opening `<work>/swarm.log` (when `<work> -> <work>`
+        // is a known broad mount) does NOT spuriously mark `<work>/scratch/old` as used.
+        let proc_host = make_proc_case(
+            "host-proc",
+            Some("0::/user.slice/user-1000.slice/session-1.scope\n"),
+            &work_canon.join("swarm.log").display().to_string(),
+            Some("mnt:[4026531840]"),
+        );
+        let found = scan_proc(&proc_host, &all_targets, &cmap, &mut |_| {}).unwrap();
+        assert!(found.is_empty(), "same-mount-ns host process must not fail-closed on work/scratch: {found:?}");
     }
 
     #[test]

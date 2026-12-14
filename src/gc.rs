@@ -101,17 +101,43 @@ struct DockerMountEntry {
     destination: Option<PathBuf>,
 }
 
-/// One container inspected from `docker ps -aq` + `docker inspect`, with its mounts,
-/// working directory, placement-export provenance, and command-line/env reference text.
+/// Verified PeerSwarm placement-export container provenance from `scripts/build/cuteafd-dev.sh`
+/// + `scripts/lib/peerswarm-ephemeral.sh`.
+///
+/// Verified env/label contract on real placement export containers:
+/// - `Config.Env` contains `PEERSWARM_PLACEMENT_ADMISSION=<non-empty receipt>` (note:
+///   `cuteafd-dev.sh` does NOT inject `PEERSWARM_JOB_ID` into `Config.Env`).
+/// - `Config.Labels` (from `peerswarm_ephemeral_prepare`) contains:
+///   `io.peerswarm.managed=ephemeral-job`, `io.peerswarm.workspace=<64-hex>`,
+///   `io.peerswarm.job_id=<positive int>`, `io.peerswarm.generation=<32-hex>`, and
+///   `io.peerswarm.unit=<unit ending in -r1-<gen>.service>`.
+/// - `Name` equals `cuteafd-placement-<job_id>-<generation>`.
+///
+/// At evaluation time, `is_verified_placement_export` also requires `workspace` to match this
+/// workspace's `ephemeral::workspace_id` and `(job_id, unit, generation)` to match an active
+/// `jobs` row in SQLite (`status IN ('running', 'staging', 'dispatching')`).
+struct PlacementIdentity {
+    job_id: i64,
+    generation: String,
+    unit: String,
+    workspace: String,
+}
+
+/// One container inspected from `docker ps -a` + `docker inspect`, with its mounts,
+/// active/running state, working directory, placement-export provenance, and command-line/env
+/// reference text.
 struct DockerContainer {
     id: String,
     short_id: String,
     name: String,
+    /// True for `running`, `paused`, `restarting`, `created`, or `removing` (all non-exited/dead
+    /// states, aligned with CuteAFD's cache-gc fail-closed policy).
+    active: bool,
+    /// True strictly when running/paused/restarting (excludes `created` and `removing`).
     running: bool,
+    state_label: &'static str,
     working_dir: Option<PathBuf>,
-    /// True iff this is a verified CuteAFD placement-export container (`cuteafd-placement-*`
-    /// with `PEERSWARM_PLACEMENT_ADMISSION=` set by `scripts/build/cuteafd-dev.sh`).
-    is_placement_export: bool,
+    placement_identity: Option<PlacementIdentity>,
     mounts: Vec<DockerMountEntry>,
     ref_text: String,
 }
@@ -121,19 +147,43 @@ enum DockerMountState {
     Unavailable(String),
 }
 
-/// Every container (`docker ps -a`), with its mounts, running state, and command/env text.
-fn live_docker_containers(docker: &str) -> DockerMountState {
-    let ids = match run_probe(docker, &["ps", "-aq"]) {
-        Ok(Some(out)) => out,
-        Ok(None) => return DockerMountState::Containers(Vec::new()),
-        Err(e) => return DockerMountState::Unavailable(e),
+/// Cheap per-item Docker liveness fingerprint: sorted `(lowercase_id, lowercase_state)` rows from
+/// `docker ps -a --no-trunc --format '{{.ID}} {{.State}}'`. Returns `Ok(None)` only when the
+/// `docker` binary is not installed (`NotFound`).
+fn docker_ps_snapshot(docker: &str) -> Result<Option<Vec<(String, String)>>, String> {
+    let Some(out) = run_probe(docker, &["ps", "-a", "--no-trunc", "--format", "{{.ID}} {{.State}}"])? else {
+        return Ok(None);
     };
-    let ids: Vec<&str> = ids.split_whitespace().collect();
-    if ids.is_empty() {
+    let mut rows = Vec::new();
+    for line in out.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let mut parts = trimmed.split_whitespace();
+        let id = parts.next().unwrap().to_ascii_lowercase();
+        let state = parts.next().map(|s| s.to_ascii_lowercase()).unwrap_or_default();
+        if parts.next().is_some() {
+            return Err(format!("unexpected docker ps output line: {trimmed:?}"));
+        }
+        rows.push((id, state));
+    }
+    rows.sort();
+    Ok(Some(rows))
+}
+
+fn inspect_docker_containers(docker: &str, snapshot: &[(String, String)]) -> DockerMountState {
+    if snapshot.is_empty() {
         return DockerMountState::Containers(Vec::new());
     }
-    let mut args = vec!["inspect"];
-    args.extend(ids);
+    let mut args = Vec::with_capacity(snapshot.len() + 1);
+    args.push("inspect");
+    let mut seen: HashSet<&str> = HashSet::with_capacity(snapshot.len());
+    for (id, _) in snapshot {
+        if seen.insert(id.as_str()) {
+            args.push(id.as_str());
+        }
+    }
     match run_probe(docker, &args) {
         Ok(out) => match parse_docker_inspect(&out.unwrap_or_default()) {
             Ok(v) => DockerMountState::Containers(v),
@@ -141,6 +191,28 @@ fn live_docker_containers(docker: &str) -> DockerMountState {
         },
         Err(e) => DockerMountState::Unavailable(e),
     }
+}
+
+/// Every container (`docker ps -a`), with its mounts, active state, command/env text, and the
+/// `(id, state)` snapshot used for cheap per-item drift checks during `apply_planned`.
+fn live_docker_containers(docker: &str) -> (DockerMountState, Option<Vec<(String, String)>>) {
+    match docker_ps_snapshot(docker) {
+        Ok(None) => (DockerMountState::Containers(Vec::new()), Some(Vec::new())),
+        Ok(Some(rows)) => {
+            let state = inspect_docker_containers(docker, &rows);
+            let snap = if matches!(state, DockerMountState::Unavailable(_)) {
+                None
+            } else {
+                Some(rows)
+            };
+            (state, snap)
+        }
+        Err(e) => (DockerMountState::Unavailable(e), None),
+    }
+}
+
+fn is_lower_hex(s: &str, len: usize) -> bool {
+    s.len() == len && s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
 fn parse_docker_inspect(out: &str) -> Result<Vec<DockerContainer>, String> {
@@ -163,6 +235,8 @@ fn parse_docker_inspect(out: &str) -> Result<Vec<DockerContainer>, String> {
     }
     #[derive(Deserialize)]
     struct State {
+        #[serde(rename = "Status", default)]
+        status: String,
         #[serde(rename = "Running", default)]
         running: bool,
         #[serde(rename = "Paused", default)]
@@ -180,6 +254,8 @@ fn parse_docker_inspect(out: &str) -> Result<Vec<DockerContainer>, String> {
         env: Option<Vec<String>>,
         #[serde(rename = "WorkingDir", default)]
         working_dir: String,
+        #[serde(rename = "Labels", default)]
+        labels: Option<HashMap<String, String>>,
     }
     #[derive(Deserialize)]
     struct Mount {
@@ -191,7 +267,27 @@ fn parse_docker_inspect(out: &str) -> Result<Vec<DockerContainer>, String> {
     let all: Vec<Container> = serde_json::from_str(out).map_err(|e| e.to_string())?;
     let mut v = Vec::with_capacity(all.len());
     for c in all {
-        let running = c.state.as_ref().is_some_and(|s| s.running || s.paused || s.restarting);
+        let status_lower = c
+            .state
+            .as_ref()
+            .map(|s| s.status.trim().to_ascii_lowercase())
+            .unwrap_or_default();
+        let running = c.state.as_ref().is_some_and(|s| {
+            s.running
+                || s.paused
+                || s.restarting
+                || matches!(status_lower.as_str(), "running" | "paused" | "restarting")
+        });
+        let active = running || matches!(status_lower.as_str(), "created" | "removing");
+        let state_label = if !active {
+            "stopped"
+        } else if status_lower == "created" {
+            "created"
+        } else if status_lower == "removing" {
+            "removing"
+        } else {
+            "running"
+        };
         let name = c.name.trim_start_matches('/').to_string();
         let id = c.id.trim().to_ascii_lowercase();
         let short_id: String = id.chars().take(12).collect();
@@ -214,7 +310,8 @@ fn parse_docker_inspect(out: &str) -> Result<Vec<DockerContainer>, String> {
             parts.extend(args.into_iter().filter(|s| !s.is_empty()));
         }
         let mut working_dir = None;
-        let mut has_placement_admission = false;
+        let mut has_nonempty_placement_admission = false;
+        let mut labels: Option<HashMap<String, String>> = None;
         if let Some(cfg) = c.config {
             if let Some(ep) = cfg.entrypoint {
                 parts.extend(ep.into_iter().filter(|s| !s.is_empty()));
@@ -224,8 +321,10 @@ fn parse_docker_inspect(out: &str) -> Result<Vec<DockerContainer>, String> {
             }
             if let Some(env) = cfg.env {
                 for entry in env.into_iter().filter(|s| !s.is_empty()) {
-                    if entry.starts_with("PEERSWARM_PLACEMENT_ADMISSION=") {
-                        has_placement_admission = true;
+                    if let Some(val) = entry.strip_prefix("PEERSWARM_PLACEMENT_ADMISSION=") {
+                        if !val.trim().is_empty() {
+                            has_nonempty_placement_admission = true;
+                        }
                     }
                     parts.push(entry);
                 }
@@ -236,16 +335,45 @@ fn parse_docker_inspect(out: &str) -> Result<Vec<DockerContainer>, String> {
                 }
                 parts.push(cfg.working_dir);
             }
+            labels = cfg.labels;
         }
-        let is_placement_export = name.starts_with("cuteafd-placement-") && has_placement_admission;
+        let placement_identity = if has_nonempty_placement_admission {
+            labels.as_ref().and_then(|ls| {
+                if ls.get("io.peerswarm.managed").map(String::as_str) != Some("ephemeral-job") {
+                    return None;
+                }
+                let workspace = ls.get("io.peerswarm.workspace")?.trim();
+                let generation = ls.get("io.peerswarm.generation")?.trim();
+                let unit = ls.get("io.peerswarm.unit")?.trim();
+                let job_id: i64 = ls.get("io.peerswarm.job_id")?.trim().parse().ok()?;
+                if job_id <= 0
+                    || !is_lower_hex(workspace, 64)
+                    || !is_lower_hex(generation, 32)
+                    || crate::ephemeral::generation(unit) != Some(generation)
+                    || name != format!("cuteafd-placement-{job_id}-{generation}")
+                {
+                    return None;
+                }
+                Some(PlacementIdentity {
+                    job_id,
+                    generation: generation.to_string(),
+                    unit: unit.to_string(),
+                    workspace: workspace.to_string(),
+                })
+            })
+        } else {
+            None
+        };
         let ref_text = parts.join("\n");
         v.push(DockerContainer {
             id,
             short_id,
             name,
+            active,
             running,
+            state_label,
             working_dir,
-            is_placement_export,
+            placement_identity,
             mounts,
             ref_text,
         });
@@ -253,77 +381,103 @@ fn parse_docker_inspect(out: &str) -> Result<Vec<DockerContainer>, String> {
     Ok(v)
 }
 
-/// True iff mount `m` of container `c` is treated as a broad context mount that does not
-/// blanket-protect unrelated siblings under it.
+fn is_verified_placement_export(
+    c: &DockerContainer,
+    workspace_id: &str,
+    active_jobs: &HashMap<i64, String>,
+) -> bool {
+    if !c.running {
+        return false;
+    }
+    let Some(pid) = &c.placement_identity else {
+        return false;
+    };
+    if pid.workspace != workspace_id {
+        return false;
+    }
+    active_jobs
+        .get(&pid.job_id)
+        .is_some_and(|u| u == &pid.unit && crate::ephemeral::generation(u) == Some(pid.generation.as_str()))
+}
+
+/// True iff mount `m` of container `c` is relaxed as a broad context mount rather than
+/// blanket-protecting all candidates underneath it.
 ///
-/// - Always-broad context roots (`repo_root`, `state_dir`, `caches_dir`, or any folder above them)
-///   never blanket-protect siblings under them (running or stopped).
-/// - Scoped-broad roots (`caches/builds`, `work`) do not blanket-protect siblings for STOPPED
-///   containers, nor for verified RUNNING `cuteafd-placement-*` export containers whose
-///   `WorkingDir` is outside the mount destination (so relative args cannot touch arbitrary
-///   subdirs). Any arbitrary/unknown RUNNING container mounting `caches/builds` or `work` fails
-///   closed and blanket-protects everything under its mount to prevent data loss via `WorkingDir`,
-///   relative args, runtime-computed paths, or `docker exec`.
+/// Unified fail-closed broad-mount policy (Review #2918 I3 + N1 + N3 + Review #2922 `created`
+/// parity):
+/// - Broad/ancestor roots cover `repo_root`, `peerswarm.state`, `caches`, `caches/builds`, `work`,
+///   and any ancestor directory above them.
+/// - **Active** containers (`running`, `paused`, `restarting`, `created`, `removing`) fail closed
+///   and blanket-protect EVERY candidate underneath any broad/ancestor mount — including
+///   `work/scratch/*` (`tmp`) whenever a dev container mounts `work` (safe > risky, N3) — EXCEPT
+///   positively verified running `cuteafd-placement-<job_id>-<gen>` export containers whose
+///   `PEERSWARM_PLACEMENT_ADMISSION` is non-empty, whose `io.peerswarm.*` labels match this
+///   workspace and an active SQLite `jobs` row, and whose `WorkingDir` lies outside the mount
+///   destination.
+/// - **Stopped** containers (`exited`, `dead`) relax broad mounts so they do not blanket-protect
+///   unrelated siblings, while still protecting narrow mounts and their specific translated
+///   `WorkingDir`/relative/`Entrypoint`/`Cmd`/`Env`/`Path`/`Args` references.
 fn is_broad_mount_for_container(
     c: &DockerContainer,
     m: &DockerMountEntry,
-    broad: &[PathBuf],
-    scoped_broad: &[PathBuf],
+    broad_roots: &[PathBuf],
+    workspace_id: &str,
+    active_jobs: &HashMap<i64, String>,
 ) -> bool {
-    if broad.iter().any(|b| b.starts_with(&m.source)) {
+    if !broad_roots.iter().any(|b| b.starts_with(&m.source)) {
+        return false;
+    }
+    if !c.active {
         return true;
     }
-    if scoped_broad.iter().any(|b| b.starts_with(&m.source)) {
-        if !c.running {
-            return true;
-        }
-        if c.is_placement_export {
-            let wd_inside_mount = match (&c.working_dir, &m.destination) {
-                (Some(wd), Some(dst)) if dst != Path::new("/") => wd.starts_with(dst),
-                (_, None) => true,
-                _ => false,
-            };
-            return !wd_inside_mount;
-        }
+    if is_verified_placement_export(c, workspace_id, active_jobs) {
+        let wd_inside_mount = match (&c.working_dir, &m.destination) {
+            (Some(wd), Some(dst)) if dst != Path::new("/") => wd.starts_with(dst),
+            (_, None) => true,
+            _ => false,
+        };
+        return !wd_inside_mount;
     }
     false
 }
 
-/// Why container `c` keeps `canon`, if it does. Narrow mounts (and scoped-broad mounts on
-/// arbitrary running containers) keep their source and everything under it (plus folders above
-/// for running containers). For broad mounts on running containers, references to `canon` in
-/// `Path`, `Args`, `Entrypoint`, `Cmd`, `Env`, or `WorkingDir` (direct host path or translated
-/// through the broad mount's destination) still protect `canon`.
+/// Why container `c` keeps `canon`, if it does. Narrow mounts (and broad/ancestor mounts on
+/// unverified active containers) keep their source and everything under it (plus folders above
+/// for active containers). When a broad mount is relaxed (stopped containers or verified running
+/// placement export containers), explicit references to `canon` in `Path`, `Args`, `Entrypoint`,
+/// `Cmd`, `Env`, or `WorkingDir` (direct host path, translated through the broad mount's
+/// destination, or relative to a `WorkingDir` inside the broad mount) still protect `canon`.
 fn container_reasons(
     c: &DockerContainer,
     canon: &Path,
     canon_str: &str,
-    broad: &[PathBuf],
-    scoped_broad: &[PathBuf],
+    broad_roots: &[PathBuf],
+    workspace_id: &str,
+    active_jobs: &HashMap<i64, String>,
 ) -> Vec<String> {
     let mut out = Vec::new();
     let label = if c.name.is_empty() { "unnamed" } else { &c.name };
-    let state = if c.running { "running" } else { "stopped" };
+    let state = c.state_label;
     for m in &c.mounts {
-        if is_broad_mount_for_container(c, m, broad, scoped_broad) {
+        if is_broad_mount_for_container(c, m, broad_roots, workspace_id, active_jobs) {
             continue;
         }
-        let hit = canon.starts_with(&m.source) || (c.running && m.source.starts_with(canon));
+        let hit = canon.starts_with(&m.source) || (c.active && m.source.starts_with(canon));
         if hit {
             out.push(format!("container mount {} ({} {}, {})", m.source.display(), label, c.short_id, state));
         }
     }
-    if c.running && !c.ref_text.is_empty() {
+    if !c.ref_text.is_empty() {
         let mut add = |r: String| {
             if !out.contains(&r) {
                 out.push(r);
             }
         };
         if mentions(&c.ref_text, canon_str) {
-            add(format!("container ref {} ({} {}, running)", canon_str, label, c.short_id));
+            add(format!("container ref {} ({} {}, {})", canon_str, label, c.short_id, state));
         }
         for m in &c.mounts {
-            if !is_broad_mount_for_container(c, m, broad, scoped_broad) {
+            if !is_broad_mount_for_container(c, m, broad_roots, workspace_id, active_jobs) {
                 continue;
             }
             let Some(dst) = &m.destination else { continue };
@@ -338,13 +492,34 @@ fn container_reasons(
                 if let Some(mapped_str) = mapped.to_str() {
                     if mentions(&c.ref_text, mapped_str) {
                         add(format!(
-                            "container ref {} via mount {} -> {} ({} {}, running)",
+                            "container ref {} via mount {} -> {} ({} {}, {})",
                             mapped_str,
                             m.source.display(),
                             dst.display(),
                             label,
-                            c.short_id
+                            c.short_id,
+                            state
                         ));
+                    }
+                }
+                if let Some(wd) = &c.working_dir {
+                    if wd.starts_with(dst) {
+                        if let Ok(rel_wd) = mapped.strip_prefix(wd) {
+                            if !rel_wd.as_os_str().is_empty() {
+                                if let Some(rel_wd_str) = rel_wd.to_str() {
+                                    if mentions_relative(&c.ref_text, rel_wd_str) {
+                                        add(format!(
+                                            "container ref {} via WorkingDir {} ({} {}, {})",
+                                            rel_wd_str,
+                                            wd.display(),
+                                            label,
+                                            c.short_id,
+                                            state
+                                        ));
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -353,24 +528,31 @@ fn container_reasons(
     out
 }
 
-/// Build the container-ID -> `(container_dst, host_src)` map for running containers' broad mounts
-/// so the `/proc` scan can translate container-internal `cwd`/`fd` paths back to host candidates.
+/// Build the container-ID -> `(container_dst, host_src)` map for active containers with relaxed
+/// broad mounts so `/proc` scans can translate container-internal `cwd`/`fd` paths back to host
+/// candidates. When any relaxed broad mount exists, also record known active snapshot containers
+/// with empty broad-mount lists so `proc_util` distinguishes known narrow-mount containers from
+/// unmapped/unknown runtimes (podman/containerd/DinD/post-snapshot) that must fail closed.
 fn running_container_broad_mounts(
     docker: &DockerMountState,
-    broad: &[PathBuf],
-    scoped_broad: &[PathBuf],
+    broad_roots: &[PathBuf],
+    workspace_id: &str,
+    active_jobs: &HashMap<i64, String>,
 ) -> ContainerMountMap {
     let mut map = ContainerMountMap::new();
     let DockerMountState::Containers(cs) = docker else {
         return map;
     };
+    let mut has_any_broad = false;
+    let mut active_ids = Vec::new();
     for c in cs {
-        if !c.running || c.id.len() != 64 || !c.id.bytes().all(|b| b.is_ascii_hexdigit()) {
+        if !c.active || c.id.len() != 64 || !c.id.bytes().all(|b| b.is_ascii_hexdigit()) {
             continue;
         }
+        active_ids.push(c.id.clone());
         let mut pairs = Vec::new();
         for m in &c.mounts {
-            if !is_broad_mount_for_container(c, m, broad, scoped_broad) {
+            if !is_broad_mount_for_container(c, m, broad_roots, workspace_id, active_jobs) {
                 continue;
             }
             let Some(dst) = &m.destination else { continue };
@@ -380,7 +562,13 @@ fn running_container_broad_mounts(
             pairs.push((dst.clone(), m.source.clone()));
         }
         if !pairs.is_empty() {
+            has_any_broad = true;
             map.insert(c.id.clone(), pairs);
+        }
+    }
+    if has_any_broad {
+        for id in active_ids {
+            map.entry(id).or_default();
         }
     }
     map
@@ -833,14 +1021,19 @@ impl HardProtectedCache {
 
 struct LiveContext {
     db_refs: Vec<DbRef>,
+    /// Active SQLite jobs (`id -> unit_name`) for placement-export verification (N1).
+    active_jobs: HashMap<i64, String>,
+    workspace_id: String,
     worktree_tasks: HashMap<String, String>,
     units: Result<Vec<String>, String>,
     docker: DockerMountState,
-    /// Always-broad context roots (repo, state, cache roots; canonical).
+    /// Last sorted `(id, state)` snapshot from `docker ps -a --no-trunc --format '{{.ID}} {{.State}}'`.
+    /// `None` when Docker inspect failed so the next per-item probe forces a reload.
+    docker_snapshot: Option<Vec<(String, String)>>,
+    /// Broad/ancestor roots (`repo_root`, `peerswarm.state`, `caches`, `caches/builds`, `work`;
+    /// canonical): relaxed for stopped containers and verified running placement export containers,
+    /// fail-closed for all other active containers.
     broad_roots: Vec<PathBuf>,
-    /// Scoped-broad roots (`caches/builds`, `work`; canonical): broad for stopped containers and
-    /// verified `cuteafd-placement-*` running containers, fail-closed for arbitrary running ones.
-    scoped_broad_roots: Vec<PathBuf>,
     caches_root: PathBuf,
     container_broad_mounts: ContainerMountMap,
     mounts: Result<MountTable, String>,
@@ -879,20 +1072,24 @@ impl LiveContext {
         let builds_dir = caches_canon.join("builds");
         let builds_canon = canon(&builds_dir);
         let work_canon = canon(&ws.work_dir);
-        let broad_roots = vec![repo_canon, state_canon, caches_canon.clone()];
-        let scoped_broad_roots = vec![builds_canon, work_canon];
-        let docker = live_docker_containers(&probes.docker);
-        let container_broad_mounts = running_container_broad_mounts(&docker, &broad_roots, &scoped_broad_roots);
+        let broad_roots = vec![repo_canon, state_canon, caches_canon.clone(), builds_canon, work_canon];
+        let workspace_id = crate::ephemeral::workspace_id(ws);
+        let active_jobs = load_active_jobs(conn)?;
+        let (docker, docker_snapshot) = live_docker_containers(&probes.docker);
+        let container_broad_mounts =
+            running_container_broad_mounts(&docker, &broad_roots, &workspace_id, &active_jobs);
         let pins = load_pins(&ws.caches_dir);
         let hard_protected = HardProtectedCache::new(ws, &pins);
         let mounts = MountTable::load().map_err(|e| format!("{e:#}"));
         Ok(Self {
             db_refs: load_db_refs(ws, conn)?,
+            active_jobs,
+            workspace_id,
             worktree_tasks: load_worktree_tasks(conn)?,
             units: active_user_units(&probes.systemctl),
             docker,
+            docker_snapshot,
             broad_roots,
-            scoped_broad_roots,
             caches_root: caches_canon,
             container_broad_mounts,
             mounts,
@@ -905,15 +1102,57 @@ impl LiveContext {
     }
 
     /// Cheap local-only refresh right before removing a single candidate: reloads SQLite refs,
-    /// `worktrees` task slugs, `evidence-pins.json`, and `/proc/self/mountinfo` without repeating
-    /// external probes (`docker`, `systemctl`, `gh`) or multi-gigabyte `INPUTS.json` scans.
+    /// active jobs, `worktrees` task slugs, `evidence-pins.json`, and `/proc/self/mountinfo`
+    /// without repeating `systemctl`, `gh`, or multi-gigabyte `INPUTS.json` scans.
     fn refresh_local_fast(&mut self, ws: &Workspace, conn: &Connection) -> Result<()> {
         self.db_refs = load_db_refs(ws, conn)?;
+        self.active_jobs = load_active_jobs(conn)?;
         self.worktree_tasks = load_worktree_tasks(conn)?;
         self.pins = load_pins(&ws.caches_dir);
         self.hard_protected.update_pins(&self.pins);
         self.mounts = MountTable::load().map_err(|e| format!("{e:#}"));
+        self.container_broad_mounts = running_container_broad_mounts(
+            &self.docker,
+            &self.broad_roots,
+            &self.workspace_id,
+            &self.active_jobs,
+        );
         Ok(())
+    }
+
+    /// Cheap per-item Docker liveness check (Review #2918 B1): probes `docker ps -a --no-trunc
+    /// --format '{{.ID}} {{.State}}'` before every removal and runs a full `docker inspect` reload
+    /// whenever the container ID/state set changed (new, started, restarted, created, or removed
+    /// container) or fails closed if the probe errors.
+    fn refresh_docker_if_changed(&mut self, docker: &str) {
+        match docker_ps_snapshot(docker) {
+            Err(e) => {
+                self.docker = DockerMountState::Unavailable(e);
+                self.docker_snapshot = None;
+                self.container_broad_mounts.clear();
+            }
+            Ok(opt_rows) => {
+                let rows = opt_rows.unwrap_or_default();
+                if self.docker_snapshot.as_ref() == Some(&rows)
+                    && !matches!(self.docker, DockerMountState::Unavailable(_))
+                {
+                    return;
+                }
+                let state = inspect_docker_containers(docker, &rows);
+                self.docker_snapshot = if matches!(state, DockerMountState::Unavailable(_)) {
+                    None
+                } else {
+                    Some(rows)
+                };
+                self.docker = state;
+                self.container_broad_mounts = running_container_broad_mounts(
+                    &self.docker,
+                    &self.broad_roots,
+                    &self.workspace_id,
+                    &self.active_jobs,
+                );
+            }
+        }
     }
 
     /// The same checks, with the recent-change window of a cleanup of paths untouched for `older_hours`.
@@ -1012,7 +1251,14 @@ impl LiveContext {
         match &self.docker {
             DockerMountState::Containers(cs) => {
                 for c in cs {
-                    reasons.extend(container_reasons(c, &canon, &ps, &self.broad_roots, &self.scoped_broad_roots));
+                    reasons.extend(container_reasons(
+                        c,
+                        &canon,
+                        &ps,
+                        &self.broad_roots,
+                        &self.workspace_id,
+                        &self.active_jobs,
+                    ));
                 }
             }
             DockerMountState::Unavailable(e) => reasons.push(format!("container check failed (fail closed): {e}")),
@@ -1381,6 +1627,19 @@ fn add_pid_reasons(cands: &mut [Candidate], container_mounts: &ContainerMountMap
     }
 }
 
+fn load_active_jobs(conn: &Connection) -> Result<HashMap<i64, String>> {
+    let mut stmt = conn.prepare(
+        "SELECT id, unit_name FROM jobs WHERE status IN ('running', 'staging', 'dispatching')",
+    )?;
+    let rows = stmt.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?;
+    let mut map = HashMap::new();
+    for row in rows {
+        let (id, unit_name) = row?;
+        map.insert(id, unit_name);
+    }
+    Ok(map)
+}
+
 fn load_worktree_tasks(conn: &Connection) -> Result<HashMap<String, String>> {
     let mut stmt = conn.prepare("SELECT path, task_slug FROM worktrees WHERE task_slug IS NOT NULL AND task_slug != ''")?;
     let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
@@ -1452,6 +1711,23 @@ fn mentions(text: &str, path: &str) -> bool {
         let left_ok = !matches!(text[..i].chars().next_back(), Some(c) if is_path_word_char(c));
         let right_ok = !matches!(text[i + path.len()..].chars().next(), Some(c) if is_path_word_char(c));
         left_ok && right_ok
+    })
+}
+
+/// True if `text` names relative path `rel` (optionally prefixed with `./`), without falsely
+/// matching an identical path component inside an unrelated absolute path such as `/tmp/foo`.
+fn mentions_relative(text: &str, rel: &str) -> bool {
+    if rel.is_empty() {
+        return false;
+    }
+    text.match_indices(rel).any(|(i, _)| {
+        let right_ok = !matches!(text[i + rel.len()..].chars().next(), Some(c) if is_path_word_char(c));
+        if !right_ok {
+            return false;
+        }
+        let before = &text[..i];
+        let left = before.strip_suffix("./").unwrap_or(before);
+        !matches!(left.chars().next_back(), Some(c) if is_path_word_char(c) || c == '/')
     })
 }
 
@@ -1539,14 +1815,32 @@ fn is_cargo_target_dir_name(name: &std::ffi::OsStr) -> bool {
     s == "target" || s.starts_with("target-")
 }
 
+fn is_regular_file_nofollow(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok_and(|m| m.is_file())
+}
+
+/// Cargo writes `CACHEDIR.TAG` and `.rustc_info.json` directly inside every Cargo target root.
+fn has_cargo_target_marker(dir: &Path) -> bool {
+    is_regular_file_nofollow(&dir.join("CACHEDIR.TAG"))
+        || is_regular_file_nofollow(&dir.join(".rustc_info.json"))
+}
+
+/// True iff `path` is a real anchored Cargo target root: named `target` or `target-*` AND
+/// containing `CACHEDIR.TAG` or `.rustc_info.json` at that directory (Review #2918 I2).
+fn is_anchored_cargo_target_root(name: &std::ffi::OsStr, path: &Path) -> bool {
+    is_cargo_target_dir_name(name) && has_cargo_target_marker(path)
+}
+
 /// (allocated bytes with hard links counted once, newest activity mtime) without following
 /// symlinks or crossing into other filesystems (the mount rule reports those).
 ///
-/// Outside Cargo `target*/` subtrees, both non-directory entries and directory `st_mtime` count
+/// Outside anchored Cargo target roots, both non-directory entries and directory `st_mtime` count
 /// toward activity age, so newly created directories populated with preserved-mtime copies
-/// (`cp -p`, `shutil.copy2`, hardlinks) stay protected during the grace window. Inside Cargo
-/// `target`/`target-*` subtrees (where `kache target-cleanup` unlinks stale artifacts and bumps
-/// parent directory `st_mtime`), only non-directory entries update activity age.
+/// (`cp -p`, `shutil.copy2`, hardlinks) — including non-Cargo `target-model/` trees or brand-new
+/// empty `target-kache/` directories without Cargo markers — stay protected during the grace
+/// window. Inside an anchored Cargo target root (`target`/`target-*` containing `CACHEDIR.TAG` or
+/// `.rustc_info.json`, or a candidate root holding `.rustc_info.json`), directory `st_mtime` is
+/// ignored so `kache target-cleanup` unlinks do not falsely keep old Cargo targets alive.
 fn scan_tree(root: &Path) -> std::io::Result<(u64, SystemTime)> {
     use std::os::unix::fs::MetadataExt;
     let root_meta = std::fs::symlink_metadata(root)?;
@@ -1556,8 +1850,12 @@ fn scan_tree(root: &Path) -> std::io::Result<(u64, SystemTime)> {
     if !root_meta.is_dir() {
         return Ok((bytes, newest));
     }
+    let root_in_target = is_regular_file_nofollow(&root.join(".rustc_info.json"))
+        || root
+            .file_name()
+            .is_some_and(|n| is_anchored_cargo_target_root(n, root));
     let mut seen: HashSet<(u64, u64)> = HashSet::new();
-    let mut stack = vec![(root.to_path_buf(), false)];
+    let mut stack = vec![(root.to_path_buf(), root_in_target)];
     while let Some((dir, in_target_subtree)) = stack.pop() {
         for entry in std::fs::read_dir(&dir)? {
             let entry = entry?;
@@ -1566,13 +1864,15 @@ fn scan_tree(root: &Path) -> std::io::Result<(u64, SystemTime)> {
             let m = entry.metadata()?;
             let mtime = m.modified()?;
             if m.is_dir() {
-                let child_in_target = in_target_subtree || is_cargo_target_dir_name(&entry.file_name());
+                let entry_path = entry.path();
+                let child_in_target =
+                    in_target_subtree || is_anchored_cargo_target_root(&entry.file_name(), &entry_path);
                 if !child_in_target && mtime > newest {
                     newest = mtime;
                 }
                 bytes += m.blocks() * 512;
                 if m.dev() == root_dev {
-                    stack.push((entry.path(), child_in_target));
+                    stack.push((entry_path, child_in_target));
                 }
             } else {
                 if mtime > newest {
@@ -1893,9 +2193,10 @@ pub fn age_words(hours: u64) -> String {
     }
 }
 
-/// Periodic full `LiveContext` refresh cadence during `apply` (external probes: `docker`,
-/// `systemctl`, `gh`, placement publications). Cheap local checks (`db_refs`, `evidence-pins.json`,
-/// `/proc/self/mountinfo`, targeted `scan_tree`, `/proc`) still run before every single deletion.
+/// Periodic full `LiveContext` refresh cadence during `apply` (external probes: `systemctl`, `gh`,
+/// placement publications). Cheap per-item checks (`db_refs`, `active_jobs`, `evidence-pins.json`,
+/// `/proc/self/mountinfo`, `docker ps` liveness probe with on-change `docker inspect`, targeted
+/// `scan_tree`, `/proc`) run before every single deletion.
 const LIVE_CONTEXT_REFRESH_INTERVAL: Duration = Duration::from_secs(20);
 const LIVE_CONTEXT_REFRESH_BATCH: usize = 64;
 
@@ -2073,9 +2374,10 @@ where
                 continue;
             }
             before_recheck(conn, &c);
-            // Periodically refresh full external probes (`docker`, `systemctl`, `gh`, publications);
-            // between refreshes, run a cheap local refresh (SQLite refs, pins, mountinfo) so
-            // removals scale linearly without O(N) external probe storms.
+            // Periodically refresh full external probes (`systemctl`, `gh`, publications, `docker`);
+            // between refreshes, run a cheap local refresh (SQLite refs, active jobs, pins,
+            // mountinfo) PLUS a per-item `docker ps` liveness probe that reloads `docker inspect`
+            // immediately whenever the container ID/state set changes (or fails closed on error).
             if ctx_loaded_at.elapsed() >= LIVE_CONTEXT_REFRESH_INTERVAL
                 || ops_since_refresh >= LIVE_CONTEXT_REFRESH_BATCH
             {
@@ -2087,15 +2389,21 @@ where
                     }
                     Err(e) => {
                         rep.failed.push(serde_json::json!({"kind": c.kind, "path": c.path, "status": failure_status(&e), "error": format!("{e:#}")}));
+                        ops_since_refresh += 1;
                         continue;
                     }
                 }
             } else if c.kind != "kache" {
                 if let Err(e) = ctx.refresh_local_fast(ws, conn) {
                     rep.failed.push(serde_json::json!({"kind": c.kind, "path": c.path, "status": failure_status(&e), "error": format!("{e:#}")}));
+                    ops_since_refresh += 1;
                     continue;
                 }
+                ctx.refresh_docker_if_changed(&probes.docker);
             }
+            // Count every rechecked candidate (including skipped ones) so skipped items cannot
+            // postpone periodic `LiveContext` refreshes (Review #2918 N2).
+            ops_since_refresh += 1;
             // Targeted TOCTOU re-verification on ONLY this single candidate path right before delete.
             let c = if c.kind == "kache" {
                 c
@@ -2111,13 +2419,9 @@ where
             match remove_candidate(ws, conn, host, &c, actor, false, &ctx.pins, older_hours) {
                 // kache freed nothing: it is listed as skipped, with kache's own result, not as removed.
                 Ok(r) if r.kind == "kache" && r.bytes == 0 => rep.skipped.push(Candidate { bytes: 0, notes: r.notes, ..c }),
-                Ok(r) => {
-                    rep.removed.push(r);
-                    ops_since_refresh += 1;
-                }
+                Ok(r) => rep.removed.push(r),
                 Err(e) => {
                     rep.failed.push(serde_json::json!({"kind": c.kind, "path": c.path, "status": failure_status(&e), "error": format!("{e:#}")}));
-                    ops_since_refresh += 1;
                 }
             }
         }
@@ -2133,7 +2437,7 @@ pub fn remove_worktree(ws: &Workspace, conn: &Connection, target: &str, force: b
     let resolved = crate::state::ensure_managed_task_worktree_path(ws, &raw)?;
     let host = check_host(ws, None)?;
     let _lock = gc_lock(ws)?;
-    let ctx = LiveContext::load(ws, conn, probes, true)?;
+    let mut ctx = LiveContext::load(ws, conn, probes, true)?;
     let owner = resolved.strip_prefix(ws.peers_dir.canonicalize()?).ok().map(|r| r.display().to_string().replace("/tasks/", "/"));
     let mut one = vec![ctx.candidate(ws, conn, "worktrees", &resolved, owner.clone())];
     add_pid_reasons(&mut one, &ctx.container_broad_mounts);
@@ -2164,30 +2468,33 @@ pub fn remove_worktree(ws: &Workspace, conn: &Connection, target: &str, force: b
         }
         let builds_root = ws.caches_dir.join("builds");
         if let Ok(builds_canon) = builds_root.canonicalize() {
-            let mut build_cands = Vec::new();
-            for name in names {
-                let bpath = builds_root.join(&name);
-                if let Ok(m) = std::fs::symlink_metadata(&bpath) {
-                    if m.is_dir() && !m.file_type().is_symlink() {
-                        if let Ok(bc_path) = bpath.canonicalize() {
-                            if bc_path.parent() == Some(builds_canon.as_path())
-                                && hard_protected(ws, &ctx.pins, &bc_path).is_none()
-                            {
-                                build_cands.push(ctx.candidate(ws, conn, "builds", &bc_path, None));
+            if ctx.refresh_local_fast(ws, conn).is_ok() {
+                ctx.refresh_docker_if_changed(&probes.docker);
+                let mut build_cands = Vec::new();
+                for name in names {
+                    let bpath = builds_root.join(&name);
+                    if let Ok(m) = std::fs::symlink_metadata(&bpath) {
+                        if m.is_dir() && !m.file_type().is_symlink() {
+                            if let Ok(bc_path) = bpath.canonicalize() {
+                                if bc_path.parent() == Some(builds_canon.as_path())
+                                    && hard_protected(ws, &ctx.pins, &bc_path).is_none()
+                                {
+                                    build_cands.push(ctx.candidate(ws, conn, "builds", &bc_path, None));
+                                }
                             }
                         }
                     }
                 }
-            }
-            if !build_cands.is_empty() {
-                add_pid_reasons(&mut build_cands, &ctx.container_broad_mounts);
-                for mut bc in build_cands {
-                    // Explicit worktree removal waives only the 24 h recency check; any real
-                    // liveness reason (running process/job/container/pin/item) still protects it.
-                    bc.live_reasons.retain(|r| !is_recent_reason(r));
-                    bc.live = !bc.live_reasons.is_empty();
-                    if !bc.live {
-                        let _ = remove_candidate(ws, conn, &host, &bc, actor, false, &ctx.pins, 0);
+                if !build_cands.is_empty() {
+                    add_pid_reasons(&mut build_cands, &ctx.container_broad_mounts);
+                    for mut bc in build_cands {
+                        // Explicit worktree removal waives only the 24 h recency check; any real
+                        // liveness reason (running process/job/container/pin/item) still protects it.
+                        bc.live_reasons.retain(|r| !is_recent_reason(r));
+                        bc.live = !bc.live_reasons.is_empty();
+                        if !bc.live {
+                            let _ = remove_candidate(ws, conn, &host, &bc, actor, false, &ctx.pins, 0);
+                        }
                     }
                 }
             }
@@ -2487,7 +2794,7 @@ mod tests {
         SERIAL.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// A fake `docker`: `ps -aq` lists the containers and `inspect` prints them as docker does.
+    /// A fake `docker`: `ps` lists `<id> <state>` lines and `inspect` prints them as docker does.
     /// Each container is (id, name, running, mount sources).
     fn fake_docker(dir: &Path, name: &str, containers: &[(&str, &str, bool, Vec<PathBuf>)]) -> String {
         let all: Vec<serde_json::Value> = containers.iter().map(|(id, n, running, mounts)| serde_json::json!({
@@ -2496,8 +2803,17 @@ mod tests {
         })).collect();
         let json = dir.join(format!("{name}.json"));
         std::fs::write(&json, serde_json::to_vec(&all).unwrap()).unwrap();
-        let ids: Vec<&str> = containers.iter().map(|c| c.0).collect();
-        fake(dir, name, &format!("case \"$1\" in ps) echo '{}';; inspect) cat '{}';; esac", ids.join(" "), json.display()))
+        let ps_file = dir.join(format!("{name}.ps"));
+        let ps_lines: String = containers
+            .iter()
+            .map(|(id, _, running, _)| format!("{id} {}\n", if *running { "running" } else { "exited" }))
+            .collect();
+        std::fs::write(&ps_file, ps_lines).unwrap();
+        fake(
+            dir,
+            name,
+            &format!("case \"$1\" in ps) cat '{}';; inspect) cat '{}';; esac", ps_file.display(), json.display()),
+        )
     }
 
     fn reasons(ctx: &LiveContext, ws: &Workspace, conn: &Connection, kind: &str, p: &Path) -> Vec<String> {
@@ -3354,43 +3670,161 @@ mod tests {
         assert!(stale.exists());
     }
 
-    /// Container mounts: a mount of the repo, state or cache root (or above them) is broad context and
-    /// keeps nothing under it, running or not. A running container's narrower mount keeps its source,
-    /// what is under it and every folder above it; a stopped container's keeps only its source and
-    /// what is under it. Each reason names the container.
+    /// Container mounts (Review #2918 I3 + Review #2922 `created` parity):
+    /// - Active (`running`, `paused`, `restarting`, `created`) containers mounting any broad or
+    ///   ancestor root (`repo_root`, `peerswarm.state`, `caches`, `caches/builds`, `work`, or
+    ///   anything above them) fail closed and blanket-protect candidates underneath them unless
+    ///   positively verified as a placement export container.
+    /// - Stopped (`exited`) containers relax broad mounts so they do not blanket-protect siblings.
+    /// - Narrow mounts keep their source and what is under it (plus folders above for active
+    ///   containers; never above for stopped containers). Each reason names the container.
     #[test]
     fn test_item265_container_mounts_broad_running_and_stopped() {
         let _serial = one_at_a_time();
         let (t, ws, conn) = scratch_ws(false);
         let x = ws.caches_dir.join("builds/x");
+        let task_cache = ws.caches_dir.join("my-task-cache");
+        let wip_run = ws.caches_dir.join("wip-run/r1");
+        let wt = ws.peers_dir.join("agy/tasks/wt-i3");
+        let scratch = ws.work_dir.join("scratch/s1");
         std::fs::create_dir_all(x.join("sub")).unwrap();
+        for d in [&task_cache, &wip_run, &wt, &scratch] {
+            std::fs::create_dir_all(d).unwrap();
+        }
         let (x, sub) = (x.canonicalize().unwrap(), x.join("sub").canonicalize().unwrap());
+        let (task_cache, wip_run, wt, scratch) = (
+            task_cache.canonicalize().unwrap(),
+            wip_run.canonicalize().unwrap(),
+            wt.canonicalize().unwrap(),
+            scratch.canonicalize().unwrap(),
+        );
         let bin = t.path().join("bin");
         std::fs::create_dir_all(&bin).unwrap();
-        let container = |name: &str, running: bool, mounts: Vec<PathBuf>| -> Vec<String> {
+        let container_for = |name: &str, running: bool, mounts: Vec<PathBuf>, kind: &str, target: &Path| -> Vec<String> {
             let docker = fake_docker(&bin, name, &[("0123456789abcdef0123", name, running, mounts)]);
             let ctx = LiveContext::load(&ws, &conn, &Probes { docker, ..quiet() }, false).unwrap();
-            reasons(&ctx, &ws, &conn, "builds", &x).into_iter().filter(|r| r.contains("container")).collect()
+            reasons(&ctx, &ws, &conn, kind, target).into_iter().filter(|r| r.contains("container")).collect()
+        };
+        let container = |name: &str, running: bool, mounts: Vec<PathBuf>| -> Vec<String> {
+            container_for(name, running, mounts, "builds", &x)
         };
         let root = ws.repo_root.canonicalize().unwrap();
-        // Broad mounts keep nothing: a stopped or running container mounting the repo root (read-only,
-        // as duel containers do), the state root, the cache root or a folder above them.
-        // Scoped-broad roots (`caches/builds`, `work`) keep nothing for stopped containers, while
-        // arbitrary unknown running containers fail closed and keep everything under them (B2).
+        let state = ws.state_dir.canonicalize().unwrap();
+        let caches = ws.caches_dir.canonicalize().unwrap();
         let builds = ws.caches_dir.join("builds").canonicalize().unwrap();
-        assert_eq!(container("stopped-repo", false, vec![root.clone()]), Vec::<String>::new());
-        assert_eq!(container("stopped-builds", false, vec![builds.clone()]), Vec::<String>::new());
-        for (i, broad) in [root.clone(), ws.state_dir.clone(), ws.caches_dir.clone(), root.parent().unwrap().to_path_buf(), PathBuf::from("/")].into_iter().enumerate() {
-            assert_eq!(container(&format!("running-broad-{i}"), true, vec![broad.clone()]), Vec::<String>::new(), "{}", broad.display());
+        let work = ws.work_dir.canonicalize().unwrap();
+
+        // Stopped containers relax ALL broad/ancestor roots and never blanket-protect siblings.
+        for (i, broad) in [
+            root.clone(),
+            state.clone(),
+            caches.clone(),
+            builds.clone(),
+            work.clone(),
+            root.parent().unwrap().to_path_buf(),
+            PathBuf::from("/"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            assert_eq!(container(&format!("stopped-broad-{i}"), false, vec![broad.clone()]), Vec::<String>::new(), "{}", broad.display());
         }
-        let r = container("running-unknown-builds", true, vec![builds.clone()]);
-        assert_eq!(r, vec![format!("container mount {} (running-unknown-builds 0123456789ab, running)", builds.display())]);
-        // A running container mounting builds/x keeps it, and names itself; the same container with the
-        // read-only repo-root mount as well still keeps it through the narrow mount only.
+        for (kind, target) in [
+            ("task-caches", &task_cache),
+            ("worktrees", &wt),
+            ("builds", &wip_run),
+            ("builds", &x),
+            ("tmp", &scratch),
+        ] {
+            assert_eq!(
+                container_for("stopped-repo-all", false, vec![root.clone()], kind, target),
+                Vec::<String>::new(),
+                "stopped repo mount must not blanket-protect {kind}"
+            );
+        }
+
+        // Running containers mounting ANY broad/ancestor root FAIL CLOSED across all kinds under it!
+        for (i, broad) in [
+            root.clone(),
+            state.clone(),
+            caches.clone(),
+            builds.clone(),
+            root.parent().unwrap().to_path_buf(),
+            PathBuf::from("/"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let name = format!("running-broad-{i}");
+            let r = container(&name, true, vec![broad.clone()]);
+            assert_eq!(
+                r,
+                vec![format!("container mount {} ({name} 0123456789ab, running)", broad.display())],
+                "running broad mount {} must fail closed",
+                broad.display()
+            );
+        }
+        // Explicitly verify `task-caches`, `worktrees`, `wip-run`, `builds/*`, and `tmp` under
+        // running `repo_root`, `peerswarm.state`, and `caches` mounts.
+        for (label, mount_src) in [("repo", &root), ("state", &state)] {
+            for (kind, target) in [
+                ("task-caches", &task_cache),
+                ("worktrees", &wt),
+                ("builds", &wip_run),
+                ("builds", &x),
+                ("tmp", &scratch),
+            ] {
+                let r = container_for(&format!("run-{label}-{kind}"), true, vec![mount_src.clone()], kind, target);
+                assert!(
+                    r.iter().any(|s| s.starts_with(&format!("container mount {}", mount_src.display()))),
+                    "running {label} mount must blanket-protect {kind}: {r:?}"
+                );
+            }
+        }
+        for (kind, target) in [("task-caches", &task_cache), ("builds", &wip_run), ("builds", &x)] {
+            let r = container_for(&format!("run-caches-{kind}"), true, vec![caches.clone()], kind, target);
+            assert!(
+                r.iter().any(|s| s.starts_with(&format!("container mount {}", caches.display()))),
+                "running caches mount must blanket-protect {kind}: {r:?}"
+            );
+        }
+        assert!(container_for("run-caches-wt", true, vec![caches.clone()], "worktrees", &wt).is_empty());
+        assert!(container_for("run-caches-tmp", true, vec![caches.clone()], "tmp", &scratch).is_empty());
+
+        // `created` container (between `docker create` and `docker start`, Running=false) MUST
+        // ALSO fail closed on broad mounts (Review #2922 cross-engine parity).
+        let created_json = bin.join("created-broad.json");
+        let created_ps = bin.join("created-broad.ps");
+        std::fs::write(
+            &created_json,
+            serde_json::to_vec(&serde_json::json!([{
+                "Id": "0123456789abcdef0123",
+                "Name": "/created-broad",
+                "State": {"Status": "created", "Running": false},
+                "Mounts": [{"Type": "bind", "Source": caches.display().to_string(), "Destination": "/caches"}],
+            }]))
+            .unwrap(),
+        )
+        .unwrap();
+        std::fs::write(&created_ps, "0123456789abcdef0123 created\n").unwrap();
+        let created_docker = fake(
+            &bin,
+            "docker-created-broad",
+            &format!("case \"$1\" in ps) cat '{}';; inspect) cat '{}';; esac", created_ps.display(), created_json.display()),
+        );
+        let ctx_created = LiveContext::load(&ws, &conn, &Probes { docker: created_docker, ..quiet() }, false).unwrap();
+        let r_created: Vec<String> = reasons(&ctx_created, &ws, &conn, "builds", &x)
+            .into_iter()
+            .filter(|r| r.contains("container"))
+            .collect();
+        assert_eq!(
+            r_created,
+            vec![format!("container mount {} (created-broad 0123456789ab, created)", caches.display())]
+        );
+
+        // A running container mounting builds/x keeps it, and names itself.
         let r = container("running-x", true, vec![x.clone()]);
         assert_eq!(r, vec![format!("container mount {} (running-x 0123456789ab, running)", x.display())]);
-        let r = container("running-both", true, vec![root.clone(), x.clone()]);
-        assert_eq!(r, vec![format!("container mount {} (running-both 0123456789ab, running)", x.display())]);
         // A running container mounting builds/x/sub keeps builds/x (removing it would remove the mount).
         let r = container("running-sub", true, vec![sub.clone()]);
         assert_eq!(r, vec![format!("container mount {} (running-sub 0123456789ab, running)", sub.display())]);
@@ -3404,16 +3838,23 @@ mod tests {
         assert_eq!(r_sub, vec![format!("container mount {} (stopped-parent-x 0123456789ab, stopped)", x.display())]);
         // Unrelated mounts keep nothing.
         assert!(container("running-other", true, vec![t.path().join("elsewhere"), ws.caches_dir.join("builds/x-2")]).is_empty());
-        // The whole plan: with only broad and stopped-above mounts, builds/x is a candidate again.
+        // Plan: stopped broad + stopped-above mounts leave builds/x removable; running repo mount protects it.
         age(&sub, 10);
         age(&x, 10);
-        let docker = fake_docker(&bin, "docker-plan", &[
-            ("aaaaaaaaaaaaaaaa", "duel", true, vec![root.clone()]),
+        let docker_stopped_plan = fake_docker(&bin, "docker-plan-stopped", &[
+            ("aaaaaaaaaaaaaaaa", "old-duel", false, vec![root.clone()]),
             ("bbbbbbbbbbbbbbbb", "old-wip", false, vec![root.clone(), sub.clone()]),
         ]);
-        let preview = plan(&ws, &conn, "h", &["builds"], 72, &Probes { docker, ..quiet() }).unwrap();
+        let preview = plan(&ws, &conn, "h", &["builds"], 72, &Probes { docker: docker_stopped_plan, ..quiet() }).unwrap();
         let c = preview.categories["builds"].iter().find(|c| c.path == x.display().to_string()).expect("builds/x listed");
         assert!(!c.live, "{:?}", c.live_reasons);
+
+        let docker_running_plan = fake_docker(&bin, "docker-plan-running", &[
+            ("aaaaaaaaaaaaaaaa", "live-duel", true, vec![root.clone()]),
+        ]);
+        let preview_live = plan(&ws, &conn, "h", &["builds"], 72, &Probes { docker: docker_running_plan, ..quiet() }).unwrap();
+        let c_live = preview_live.categories["builds"].iter().find(|c| c.path == x.display().to_string()).expect("builds/x listed");
+        assert!(c_live.live && c_live.live_reasons.iter().any(|r| r.contains("container mount")), "{:?}", c_live.live_reasons);
     }
 
     /// kache: the preview is sized by what kache can free on disk (at most its private bytes), and
@@ -3578,23 +4019,66 @@ mod tests {
         )
         .unwrap();
 
-        // Verified running `cuteafd-placement-*` export container (with `PEERSWARM_PLACEMENT_ADMISSION=`
-        // and WorkingDir outside `/opt/cuteafd-target`) mounting `caches/builds -> /opt/cuteafd-target`,
-        // `work -> work` (both scoped-broad) and `caches/builds/container-home -> /tmp/dev-home` (narrow).
+        // Active placement export job matching `cuteafd-dev.sh` + `peerswarm-ephemeral.sh` contract.
+        let placement_gen = "abcdef0123456789abcdef0123456789";
+        let placement_unit = format!("peerswarm-placement-r1-{placement_gen}.service");
+        conn.execute(
+            "INSERT INTO jobs (name, unit_name, host, peer_id, workdir, locks_json, command, log_path, exit_file, status, started_at, last_checked_at)
+             VALUES ('placement', ?1, 'local', 'agy', '/', '[]', 'export-placement-inputs', '/tmp/pl.log', '/tmp/pl.exit', 'running', 't', 't')",
+            params![placement_unit],
+        )
+        .unwrap();
+        let placement_job_id = conn.last_insert_rowid();
+        let placement_name = format!("/cuteafd-placement-{placement_job_id}-{placement_gen}");
+        let ws_id = crate::ephemeral::workspace_id(&ws);
+        let valid_labels = serde_json::json!({
+            "io.peerswarm.managed": "ephemeral-job",
+            "io.peerswarm.workspace": ws_id,
+            "io.peerswarm.job_id": placement_job_id.to_string(),
+            "io.peerswarm.generation": placement_gen,
+            "io.peerswarm.unit": placement_unit,
+        });
+
+        let finished_gen = "fedcba9876543210fedcba9876543210";
+        let finished_unit = format!("peerswarm-placement-r1-{finished_gen}.service");
+        conn.execute(
+            "INSERT INTO jobs (name, unit_name, host, peer_id, workdir, locks_json, command, log_path, exit_file, status, started_at, last_checked_at)
+             VALUES ('placement-done', ?1, 'local', 'agy', '/', '[]', 'export-placement-inputs', '/tmp/pl2.log', '/tmp/pl2.exit', 'succeeded', 't', 't')",
+            params![finished_unit],
+        )
+        .unwrap();
+        let finished_job_id = conn.last_insert_rowid();
+
         let bin = t.path().join("bin");
         std::fs::create_dir_all(&bin).unwrap();
+        // Use a test-private container destination so live `cuteafd-dev.sh` containers running on
+        // the host (which are absent from this fake Docker snapshot and open `/opt/cuteafd-target`)
+        // cannot collide with the fail-closed `/proc` unmapped-container guard during this unit test.
+        let ctr_target = format!("/test-gc805-target-{}", std::process::id());
         let make_docker_probe = |label: &str, containers: serde_json::Value| -> Probes {
             let json_path = bin.join(format!("{label}.json"));
+            let ps_path = bin.join(format!("{label}.ps"));
             std::fs::write(&json_path, serde_json::to_vec(&containers).unwrap()).unwrap();
+            let ps_lines: String = containers
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|c| {
+                    let id = c["Id"].as_str().unwrap_or("602f8bf3620f");
+                    let st = c["State"]["Status"].as_str().unwrap_or("running");
+                    format!("{id} {st}\n")
+                })
+                .collect();
+            std::fs::write(&ps_path, ps_lines).unwrap();
             let docker = fake(
                 &bin,
                 &format!("docker-{label}"),
-                &format!("case \"$1\" in ps) echo '602f8bf3620f';; inspect) cat '{}';; esac", json_path.display()),
+                &format!("case \"$1\" in ps) cat '{}';; inspect) cat '{}';; esac", ps_path.display(), json_path.display()),
             );
             Probes { docker, ..quiet() }
         };
 
-        // B2 safety checks BEFORE applying:
+        // Safety checks BEFORE applying:
         // 1. Arbitrary/unknown RUNNING container mounting `caches/builds` or `work` MUST fail closed.
         let unknown_running = make_docker_probe("unknown-running", serde_json::json!([{
             "Id": "1111111111110000000000000000000000000000000000000000000000000000",
@@ -3602,7 +4086,7 @@ mod tests {
             "State": {"Status": "running", "Running": true},
             "Config": {"Env": ["HOME=/tmp"], "WorkingDir": "/workspace/cuteafd"},
             "Mounts": [
-                {"Type": "bind", "Source": builds_canon.display().to_string(), "Destination": "/opt/cuteafd-target"},
+                {"Type": "bind", "Source": builds_canon.display().to_string(), "Destination": ctr_target},
                 {"Type": "bind", "Source": work_canon.display().to_string(), "Destination": work_canon.display().to_string()},
             ],
         }]));
@@ -3612,65 +4096,188 @@ mod tests {
         assert!(u_build.live && u_build.live_reasons.iter().any(|r| r.contains("container mount")), "{u_build:?}");
         assert!(u_tmp.live && u_tmp.live_reasons.iter().any(|r| r.contains("container mount")), "{u_tmp:?}");
 
-        // 2. Running `cuteafd-placement-*` whose WorkingDir IS inside `/opt/cuteafd-target` MUST fail closed.
-        let wd_inside = make_docker_probe("placement-wd-inside", serde_json::json!([{
-            "Id": "2222222222220000000000000000000000000000000000000000000000000000",
-            "Name": "/cuteafd-placement-16449",
-            "State": {"Status": "running", "Running": true},
-            "Config": {
-                "Env": ["PEERSWARM_PLACEMENT_ADMISSION={\"workers\":1}"],
-                "WorkingDir": "/opt/cuteafd-target",
-            },
-            "Mounts": [
-                {"Type": "bind", "Source": builds_canon.display().to_string(), "Destination": "/opt/cuteafd-target"},
-            ],
-        }]));
-        let p_wd = plan(&ws, &conn, "h", &["builds"], 3, &wd_inside).unwrap();
-        let wd_build = p_wd.categories["builds"].iter().find(|c| Path::new(&c.path) == unrelated).unwrap();
-        assert!(wd_build.live && wd_build.live_reasons.iter().any(|r| r.contains("container mount")), "{wd_build:?}");
+        // 2. Placement exception N1 tightening: every incomplete/unverified variant MUST fail closed!
+        let fail_closed_variants = vec![
+            (
+                "placement-wd-inside",
+                serde_json::json!([{
+                    "Id": "2222222222220000000000000000000000000000000000000000000000000000",
+                    "Name": placement_name,
+                    "State": {"Status": "running", "Running": true},
+                    "Config": {
+                        "Env": ["PEERSWARM_PLACEMENT_ADMISSION={\"workers\":1}"],
+                        "Labels": valid_labels,
+                        "WorkingDir": ctr_target,
+                    },
+                    "Mounts": [{"Type": "bind", "Source": builds_canon.display().to_string(), "Destination": ctr_target}],
+                }]),
+            ),
+            (
+                "placement-empty-admission",
+                serde_json::json!([{
+                    "Id": "2222222222220000000000000000000000000000000000000000000000000001",
+                    "Name": placement_name,
+                    "State": {"Status": "running", "Running": true},
+                    "Config": {
+                        "Env": ["PEERSWARM_PLACEMENT_ADMISSION=   "],
+                        "Labels": valid_labels,
+                        "WorkingDir": "/workspace/cuteafd",
+                    },
+                    "Mounts": [{"Type": "bind", "Source": builds_canon.display().to_string(), "Destination": ctr_target}],
+                }]),
+            ),
+            (
+                "placement-missing-labels",
+                serde_json::json!([{
+                    "Id": "2222222222220000000000000000000000000000000000000000000000000002",
+                    "Name": placement_name,
+                    "State": {"Status": "running", "Running": true},
+                    "Config": {
+                        "Env": ["PEERSWARM_PLACEMENT_ADMISSION={\"workers\":1}"],
+                        "WorkingDir": "/workspace/cuteafd",
+                    },
+                    "Mounts": [{"Type": "bind", "Source": builds_canon.display().to_string(), "Destination": ctr_target}],
+                }]),
+            ),
+            (
+                "placement-terminal-job",
+                serde_json::json!([{
+                    "Id": "2222222222220000000000000000000000000000000000000000000000000003",
+                    "Name": format!("/cuteafd-placement-{finished_job_id}-{finished_gen}"),
+                    "State": {"Status": "running", "Running": true},
+                    "Config": {
+                        "Env": ["PEERSWARM_PLACEMENT_ADMISSION={\"workers\":1}"],
+                        "Labels": {
+                            "io.peerswarm.managed": "ephemeral-job",
+                            "io.peerswarm.workspace": ws_id,
+                            "io.peerswarm.job_id": finished_job_id.to_string(),
+                            "io.peerswarm.generation": finished_gen,
+                            "io.peerswarm.unit": finished_unit,
+                        },
+                        "WorkingDir": "/workspace/cuteafd",
+                    },
+                    "Mounts": [{"Type": "bind", "Source": builds_canon.display().to_string(), "Destination": ctr_target}],
+                }]),
+            ),
+            (
+                "placement-created-state",
+                serde_json::json!([{
+                    "Id": "2222222222220000000000000000000000000000000000000000000000000004",
+                    "Name": placement_name,
+                    "State": {"Status": "created", "Running": false},
+                    "Config": {
+                        "Env": ["PEERSWARM_PLACEMENT_ADMISSION={\"workers\":1}"],
+                        "Labels": valid_labels,
+                        "WorkingDir": "/workspace/cuteafd",
+                    },
+                    "Mounts": [{"Type": "bind", "Source": builds_canon.display().to_string(), "Destination": ctr_target}],
+                }]),
+            ),
+            (
+                "placement-wrong-workspace",
+                serde_json::json!([{
+                    "Id": "2222222222220000000000000000000000000000000000000000000000000005",
+                    "Name": placement_name,
+                    "State": {"Status": "running", "Running": true},
+                    "Config": {
+                        "Env": ["PEERSWARM_PLACEMENT_ADMISSION={\"workers\":1}"],
+                        "Labels": {
+                            "io.peerswarm.managed": "ephemeral-job",
+                            "io.peerswarm.workspace": "0".repeat(64),
+                            "io.peerswarm.job_id": placement_job_id.to_string(),
+                            "io.peerswarm.generation": placement_gen,
+                            "io.peerswarm.unit": placement_unit,
+                        },
+                        "WorkingDir": "/workspace/cuteafd",
+                    },
+                    "Mounts": [{"Type": "bind", "Source": builds_canon.display().to_string(), "Destination": ctr_target}],
+                }]),
+            ),
+        ];
+        for (label, payload) in fail_closed_variants {
+            let probe = make_docker_probe(label, payload);
+            let p = plan(&ws, &conn, "h", &["builds"], 3, &probe).unwrap();
+            let b = p.categories["builds"].iter().find(|c| Path::new(&c.path) == unrelated).unwrap();
+            assert!(
+                b.live && b.live_reasons.iter().any(|r| r.contains("container mount")),
+                "{label} must fail closed: {b:?}"
+            );
+        }
 
         // 3. STOPPED container mounting `caches/builds` and `work` does NOT blanket-protect siblings,
-        // while a narrow mount on that stopped container still protects its source.
+        // while still protecting its narrow mount AND specific translated / WorkingDir-relative refs!
         let stopped_broad = make_docker_probe("stopped-broad", serde_json::json!([{
             "Id": "3333333333330000000000000000000000000000000000000000000000000000",
             "Name": "/old-exited-dev",
             "State": {"Status": "exited", "Running": false},
-            "Config": {"WorkingDir": "/opt/cuteafd-target"},
+            "Config": {
+                "WorkingDir": ctr_target,
+                "Cmd": ["bash", "./custom-staging/run.sh"],
+                "Env": ["HOME=/tmp/home", format!("CARGO_TARGET_DIR={ctr_target}/env-target/sub")],
+            },
             "Mounts": [
-                {"Type": "bind", "Source": builds_canon.display().to_string(), "Destination": "/opt/cuteafd-target"},
+                {"Type": "bind", "Source": builds_canon.display().to_string(), "Destination": ctr_target},
                 {"Type": "bind", "Source": work_canon.display().to_string(), "Destination": work_canon.display().to_string()},
                 {"Type": "bind", "Source": narrow_home.display().to_string(), "Destination": "/tmp/dev-home"},
             ],
         }]));
         let p_stopped = plan(&ws, &conn, "h", &["builds", "tmp"], 3, &stopped_broad).unwrap();
         assert!(!p_stopped.categories["builds"].iter().find(|c| Path::new(&c.path) == unrelated).unwrap().live);
+        assert!(!p_stopped.categories["builds"].iter().find(|c| Path::new(&c.path) == sibling).unwrap().live);
         assert!(!p_stopped.categories["tmp"].iter().find(|c| Path::new(&c.path) == old_scratch).unwrap().live);
         assert!(p_stopped.categories["builds"].iter().find(|c| Path::new(&c.path) == narrow_home).unwrap().live);
+        assert!(
+            p_stopped.categories["builds"]
+                .iter()
+                .find(|c| Path::new(&c.path) == arg_staging)
+                .unwrap()
+                .live_reasons
+                .iter()
+                .any(|r| r.contains(&format!("via WorkingDir {ctr_target}"))),
+            "stopped container relative WorkingDir ref must protect custom-staging"
+        );
+        assert!(
+            p_stopped.categories["builds"]
+                .iter()
+                .find(|c| Path::new(&c.path) == env_target)
+                .unwrap()
+                .live_reasons
+                .iter()
+                .any(|r| r.contains(&format!("container ref {ctr_target}/env-target"))),
+            "stopped container translated Env ref must protect env-target"
+        );
+        // Verify `mentions_relative` does not falsely match `/tmp/home` against `tmp`.
+        assert!(!mentions_relative("HOME=/tmp/home\nPATH=/usr/bin", "tmp"));
+        assert!(mentions_relative("bash ./custom-staging/run.sh", "custom-staging"));
+        assert!(mentions_relative("TARGET=custom-staging/out", "custom-staging"));
+        assert!(!mentions_relative("bash custom-staging-2/run.sh", "custom-staging"));
 
-        // 4. Verified running `cuteafd-placement-*` with WorkingDir outside mount unlocks unrelated
-        // siblings while protecting every active/hard-protected target.
+        // 4. Verified running `cuteafd-placement-<job_id>-<gen>` with active job, valid labels,
+        // non-empty admission receipt, and WorkingDir outside mount unlocks unrelated siblings
+        // while protecting every active/hard-protected target.
         let probes = make_docker_probe("placement", serde_json::json!([{
             "Id": "602f8bf3620f0000000000000000000000000000000000000000000000000000",
-            "Name": "/cuteafd-placement-16448",
+            "Name": placement_name,
             "Path": "python3",
             "Args": [
                 "scripts/build/export-placement-inputs.py",
-                "--output", "/opt/cuteafd-target/placement-inputs/cand-1",
-                "--staging", "/opt/cuteafd-target/custom-staging/out",
+                "--output", format!("{ctr_target}/placement-inputs/cand-1"),
+                "--staging", format!("{ctr_target}/custom-staging/out"),
                 "--scratch", format!("{}/scratch/ref-scratch/work", work_canon.display()),
             ],
             "State": {"Status": "running", "Running": true},
             "Config": {
                 "Env": [
                     "PEERSWARM_PLACEMENT_ADMISSION={\"workers\":2}",
-                    "CUTEAFD_BUILD_ROOT=/opt/cuteafd-target",
-                    "CARGO_TARGET_DIR=/opt/cuteafd-target/env-target/sub",
+                    format!("CUTEAFD_BUILD_ROOT={ctr_target}"),
+                    format!("CARGO_TARGET_DIR={ctr_target}/env-target/sub"),
                     format!("HOST_INPUT={}", host_ref.display()),
                 ],
+                "Labels": valid_labels,
                 "WorkingDir": "/workspace/cuteafd",
             },
             "Mounts": [
-                {"Type": "bind", "Source": builds_canon.display().to_string(), "Destination": "/opt/cuteafd-target"},
+                {"Type": "bind", "Source": builds_canon.display().to_string(), "Destination": ctr_target},
                 {"Type": "bind", "Source": work_canon.display().to_string(), "Destination": work_canon.display().to_string()},
                 {"Type": "bind", "Source": narrow_home.display().to_string(), "Destination": "/tmp/dev-home"},
             ],
@@ -3691,8 +4298,8 @@ mod tests {
 
         // Active/protected targets MUST all stay live!
         assert!(find("builds", &narrow_home).live_reasons.iter().any(|r| r.contains("container mount")));
-        assert!(find("builds", &arg_staging).live_reasons.iter().any(|r| r.contains("container ref /opt/cuteafd-target/custom-staging")));
-        assert!(find("builds", &env_target).live_reasons.iter().any(|r| r.contains("container ref /opt/cuteafd-target/env-target")));
+        assert!(find("builds", &arg_staging).live_reasons.iter().any(|r| r.contains(&format!("container ref {ctr_target}/custom-staging"))));
+        assert!(find("builds", &env_target).live_reasons.iter().any(|r| r.contains(&format!("container ref {ctr_target}/env-target"))));
         assert!(find("builds", &host_ref).live_reasons.iter().any(|r| r.contains("container ref")));
         assert!(find("builds", &job_target).live_reasons.iter().any(|r| r.contains("active job")));
         assert!(find("builds", &job_log_target).live_reasons.iter().any(|r| r.contains("active job")));
@@ -3724,16 +4331,18 @@ mod tests {
         let (t, ws, conn) = scratch_ws(false);
         let builds = ws.caches_dir.join("builds");
 
-        // 1a. Multi-day-old build whose `target/debug/deps/` dir mtime is bumped to NOW when
-        // `kache target-cleanup` unlinks a stale artifact inside `target/`.
+        // 1a. Multi-day-old build whose anchored `target/` (with `CACHEDIR.TAG`) has its
+        // `debug/deps/` dir mtime bumped to NOW when `kache target-cleanup` unlinks a stale artifact.
         let kache_cleaned = builds.join("old-kache-cleaned");
         let deps = kache_cleaned.join("target/debug/deps");
         std::fs::create_dir_all(&deps).unwrap();
+        let tag_a = kache_cleaned.join("target/CACHEDIR.TAG");
+        std::fs::write(&tag_a, "Signature: 8a477f597d28d172789f06886806bc55\n").unwrap();
         let keep_file = deps.join("keep.rlib");
         let stale_file = deps.join("stale.rlib");
         std::fs::write(&keep_file, "keep").unwrap();
         std::fs::write(&stale_file, "stale").unwrap();
-        for p in [&keep_file, &stale_file, &deps, &kache_cleaned.join("target/debug"), &kache_cleaned.join("target"), &kache_cleaned] {
+        for p in [&tag_a, &keep_file, &stale_file, &deps, &kache_cleaned.join("target/debug"), &kache_cleaned.join("target"), &kache_cleaned] {
             age(p, 10);
         }
         // Unlinking `stale.rlib` bumps `deps/` st_mtime to NOW, just like `kache target-cleanup`.
@@ -3744,25 +4353,87 @@ mod tests {
         );
         let (_, newest) = scan_tree(&kache_cleaned).unwrap();
         let kache_age = SystemTime::now().duration_since(newest).unwrap_or_default();
-        assert!(kache_age >= Duration::from_secs(9 * 86400), "target/ dir mtime bump must not reset age: {kache_age:?}");
+        assert!(kache_age >= Duration::from_secs(9 * 86400), "anchored target/ dir mtime bump must not reset age: {kache_age:?}");
 
-        // 1b. Same for `target-kache/` (prefixed Cargo target subtree).
-        let kache_prefixed = builds.join("old-target-kache-cleaned");
-        let pdeps = kache_prefixed.join("target-kache/release/deps");
-        std::fs::create_dir_all(&pdeps).unwrap();
-        let pkeep = pdeps.join("keep.rlib");
-        let pstale = pdeps.join("stale.rlib");
-        std::fs::write(&pkeep, "keep").unwrap();
-        std::fs::write(&pstale, "stale").unwrap();
-        for p in [&pkeep, &pstale, &pdeps, &kache_prefixed.join("target-kache/release"), &kache_prefixed.join("target-kache"), &kache_prefixed] {
+        // 1b. Anchored `target-kache/` with `CACHEDIR.TAG`.
+        let kache_prefixed_tag = builds.join("old-target-kache-tag");
+        let pdeps_tag = kache_prefixed_tag.join("target-kache/release/deps");
+        std::fs::create_dir_all(&pdeps_tag).unwrap();
+        let tag_b = kache_prefixed_tag.join("target-kache/CACHEDIR.TAG");
+        std::fs::write(&tag_b, "Signature: 8a477f597d28d172789f06886806bc55\n").unwrap();
+        let pkeep_t = pdeps_tag.join("keep.rlib");
+        let pstale_t = pdeps_tag.join("stale.rlib");
+        std::fs::write(&pkeep_t, "keep").unwrap();
+        std::fs::write(&pstale_t, "stale").unwrap();
+        for p in [&tag_b, &pkeep_t, &pstale_t, &pdeps_tag, &kache_prefixed_tag.join("target-kache/release"), &kache_prefixed_tag.join("target-kache"), &kache_prefixed_tag] {
             age(p, 10);
         }
-        std::fs::remove_file(&pstale).unwrap();
-        let (_, pnewest) = scan_tree(&kache_prefixed).unwrap();
-        assert!(SystemTime::now().duration_since(pnewest).unwrap_or_default() >= Duration::from_secs(9 * 86400));
+        std::fs::remove_file(&pstale_t).unwrap();
+        let (_, pnewest_t) = scan_tree(&kache_prefixed_tag).unwrap();
+        assert!(SystemTime::now().duration_since(pnewest_t).unwrap_or_default() >= Duration::from_secs(9 * 86400));
 
-        // 2. Review #2908 I1 negative tests: brand-new directory populated with preserved-mtime
-        // files (`cp -p` / `shutil.copy2` / hardlink clone) OUTSIDE `target*/` MUST stay protected!
+        // 1c. Anchored `target-kache/` with `.rustc_info.json` (without `CACHEDIR.TAG`).
+        let kache_prefixed_rustc = builds.join("old-target-kache-rustc");
+        let pdeps_r = kache_prefixed_rustc.join("target-kache/release/deps");
+        std::fs::create_dir_all(&pdeps_r).unwrap();
+        let rustc_info = kache_prefixed_rustc.join("target-kache/.rustc_info.json");
+        std::fs::write(&rustc_info, "{}").unwrap();
+        let pkeep_r = pdeps_r.join("keep.rlib");
+        let pstale_r = pdeps_r.join("stale.rlib");
+        std::fs::write(&pkeep_r, "keep").unwrap();
+        std::fs::write(&pstale_r, "stale").unwrap();
+        for p in [&rustc_info, &pkeep_r, &pstale_r, &pdeps_r, &kache_prefixed_rustc.join("target-kache/release"), &kache_prefixed_rustc.join("target-kache"), &kache_prefixed_rustc] {
+            age(p, 10);
+        }
+        std::fs::remove_file(&pstale_r).unwrap();
+        let (_, pnewest_r) = scan_tree(&kache_prefixed_rustc).unwrap();
+        assert!(SystemTime::now().duration_since(pnewest_r).unwrap_or_default() >= Duration::from_secs(9 * 86400));
+
+        // 1d. Top-level Cargo target dir directly under `builds/<name>` holding `.rustc_info.json`.
+        let direct_cargo = builds.join("old-direct-cargo");
+        let ddeps = direct_cargo.join("release/deps");
+        std::fs::create_dir_all(&ddeps).unwrap();
+        let direct_rustc = direct_cargo.join(".rustc_info.json");
+        std::fs::write(&direct_rustc, "{}").unwrap();
+        let dkeep = ddeps.join("keep.rlib");
+        let dstale = ddeps.join("stale.rlib");
+        std::fs::write(&dkeep, "keep").unwrap();
+        std::fs::write(&dstale, "stale").unwrap();
+        for p in [&direct_rustc, &dkeep, &dstale, &ddeps, &direct_cargo.join("release"), &direct_cargo] {
+            age(p, 10);
+        }
+        std::fs::remove_file(&dstale).unwrap();
+        let (_, dnewest) = scan_tree(&direct_cargo).unwrap();
+        assert!(SystemTime::now().duration_since(dnewest).unwrap_or_default() >= Duration::from_secs(9 * 86400));
+
+        // 2. Review #2918 I2 negative tests: non-Cargo `target-*` trees (e.g. speculator/draft
+        // `builds/spec-draft/target-model/layers` with fresh dirs and 10-day-old files, or an
+        // empty brand-new `target-kache/` without marker files) MUST count directory mtime normally!
+        let spec_draft = builds.join("spec-draft");
+        let spec_layers = spec_draft.join("target-model/layers");
+        std::fs::create_dir_all(&spec_layers).unwrap();
+        let spec_weights = spec_layers.join("layer0.safetensors");
+        std::fs::write(&spec_weights, "weights").unwrap();
+        age(&spec_weights, 10);
+        // Backdate candidate root to isolate the child `target-model/` dir mtime check.
+        age(&spec_draft, 10);
+        let (_, spec_newest) = scan_tree(&spec_draft).unwrap();
+        assert!(
+            SystemTime::now().duration_since(spec_newest).unwrap_or_default() < Duration::from_secs(60),
+            "unanchored target-model/layers with fresh dirs + old files must stay fresh/protected"
+        );
+
+        let unanchored_empty_tk = builds.join("old-with-empty-target-kache");
+        std::fs::create_dir_all(unanchored_empty_tk.join("target-kache")).unwrap();
+        age(&unanchored_empty_tk, 10);
+        let (_, utk_newest) = scan_tree(&unanchored_empty_tk).unwrap();
+        assert!(
+            SystemTime::now().duration_since(utk_newest).unwrap_or_default() < Duration::from_secs(60),
+            "brand-new empty target-kache/ without Cargo markers must stay fresh/protected"
+        );
+
+        // 2b. Review #2908 I1 negative tests: brand-new directory populated with preserved-mtime
+        // files (`cp -p` / `shutil.copy2` / hardlink clone) OUTSIDE Cargo target roots MUST stay protected!
         let cp_p_new = builds.join("new-cp-p-restore");
         std::fs::create_dir_all(&cp_p_new).unwrap();
         let old_copied = cp_p_new.join("restored.bin");
@@ -3803,11 +4474,13 @@ mod tests {
         age(&old_empty.join("sub"), 10);
         age(&old_empty, 10);
 
-        // 5. Old build with a genuinely new file written inside `target/` IS still protected.
+        // 5. Old build with a genuinely new file written inside anchored `target/` IS still protected.
         let old_with_fresh = builds.join("old-with-fresh-file");
         std::fs::create_dir_all(old_with_fresh.join("target/debug")).unwrap();
+        let fresh_tag = old_with_fresh.join("target/CACHEDIR.TAG");
+        std::fs::write(&fresh_tag, "Signature: 8a477f597d28d172789f06886806bc55\n").unwrap();
         std::fs::write(old_with_fresh.join("target/debug/old.o"), "old").unwrap();
-        for p in [old_with_fresh.join("target/debug/old.o"), old_with_fresh.join("target/debug"), old_with_fresh.join("target"), old_with_fresh.clone()] {
+        for p in [fresh_tag, old_with_fresh.join("target/debug/old.o"), old_with_fresh.join("target/debug"), old_with_fresh.join("target"), old_with_fresh.clone()] {
             age(&p, 10);
         }
         std::fs::write(old_with_fresh.join("target/debug/new.o"), "fresh").unwrap();
@@ -3824,14 +4497,18 @@ mod tests {
         let actor = Actor::new(&ws, "agy", None).unwrap();
         let rep = apply(&ws, &conn, "h", &["builds"], 3, &actor, &quiet()).unwrap();
         assert!(rep.failed.is_empty(), "{:?}", rep.failed);
-        assert!(!kache_cleaned.exists(), "target/ dir-mtime-bumped old build must be removed");
-        assert!(!kache_prefixed.exists(), "target-kache/ dir-mtime-bumped old build must be removed");
+        assert!(!kache_cleaned.exists(), "anchored target/ dir-mtime-bumped old build must be removed");
+        assert!(!kache_prefixed_tag.exists(), "anchored target-kache/ (CACHEDIR.TAG) must be removed");
+        assert!(!kache_prefixed_rustc.exists(), "anchored target-kache/ (.rustc_info.json) must be removed");
+        assert!(!direct_cargo.exists(), "anchored top-level Cargo target (.rustc_info.json) must be removed");
         assert!(!old_empty.exists(), "old empty build must be removed");
         assert!(!old_symlink.exists(), "old build with aged symlink to fresh target must be removed");
-        assert!(cp_p_new.is_dir(), "fresh cp -p restored dir outside target*/ must stay protected");
+        assert!(spec_draft.is_dir(), "unanchored spec-draft/target-model/layers must stay protected");
+        assert!(unanchored_empty_tk.is_dir(), "empty brand-new target-kache/ without markers must stay protected");
+        assert!(cp_p_new.is_dir(), "fresh cp -p restored dir outside Cargo target roots must stay protected");
         assert!(old_with_fresh_nontarget_dir.is_dir(), "fresh non-target subdir must stay protected");
         assert!(fresh_empty.is_dir(), "brand-new empty directory must stay protected");
-        assert!(old_with_fresh.is_dir(), "build with fresh regular file inside target/ must stay protected");
+        assert!(old_with_fresh.is_dir(), "build with fresh regular file inside anchored target/ must stay protected");
         assert!(outside_fresh.is_file(), "external symlink target must remain untouched");
     }
 
@@ -3841,13 +4518,52 @@ mod tests {
         let (t, ws, conn) = scratch_ws(false);
         let bin = t.path().join("bin");
         std::fs::create_dir_all(&bin).unwrap();
-        let docker_calls = t.path().join("docker.calls");
+        let docker_ps_calls = t.path().join("docker.ps.calls");
+        let docker_inspect_calls = t.path().join("docker.inspect.calls");
+        let docker_ps_state = t.path().join("docker.ps.state");
+        let docker_inspect_state = t.path().join("docker.inspect.state");
+        let docker_fail_flag = t.path().join("docker.fail");
         let systemctl_calls = t.path().join("systemctl.calls");
+
+        let unrelated_cid = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let set_docker_state = |containers: serde_json::Value| {
+            let ps_lines: String = containers
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|c| {
+                    format!(
+                        "{} {}\n",
+                        c["Id"].as_str().unwrap(),
+                        c["State"]["Status"].as_str().unwrap()
+                    )
+                })
+                .collect();
+            std::fs::write(&docker_ps_state, ps_lines).unwrap();
+            std::fs::write(&docker_inspect_state, serde_json::to_vec(&containers).unwrap()).unwrap();
+        };
+        set_docker_state(serde_json::json!([{
+            "Id": unrelated_cid,
+            "Name": "/unrelated-stopped",
+            "State": {"Status": "exited", "Running": false},
+            "Mounts": [{"Type": "bind", "Source": t.path().join("elsewhere").display().to_string(), "Destination": "/elsewhere"}],
+        }]));
+
         let counting_probes = Probes {
             docker: fake(
                 &bin,
                 "docker-count",
-                &format!("if [ \"$1\" = ps ]; then echo 1 >> '{}'; fi", docker_calls.display()),
+                &format!(
+                    "case \"$1\" in\n\
+                       ps) echo 1 >> '{ps_calls}'; if [ -f '{fail}' ]; then echo daemon-err >&2; exit 1; fi; cat '{ps_state}';;\n\
+                       inspect) echo 1 >> '{ins_calls}'; if [ -f '{fail}' ]; then echo daemon-err >&2; exit 1; fi; cat '{ins_state}';;\n\
+                     esac",
+                    fail = docker_fail_flag.display(),
+                    ps_calls = docker_ps_calls.display(),
+                    ps_state = docker_ps_state.display(),
+                    ins_calls = docker_inspect_calls.display(),
+                    ins_state = docker_inspect_state.display(),
+                ),
             ),
             systemctl: fake(
                 &bin,
@@ -3870,8 +4586,9 @@ mod tests {
             d.canonicalize().unwrap()
         };
 
-        // 1. `plan_then_apply` over 40 removable dirs (20 builds + 20 tmp) calls external probes
-        // ONCE (not 41+ times) and removes every candidate cleanly.
+        // 1. `plan_then_apply` over 40 removable dirs (20 builds + 20 tmp) runs the cheap
+        // per-item `docker ps` liveness probe before each removal, while calling `docker inspect`
+        // and `systemctl` ONCE (not 41 times) when the container set/state is unchanged.
         let builds = ws.caches_dir.join("builds");
         let scratch = ws.work_dir.join("scratch");
         for i in 0..20 {
@@ -3883,12 +4600,14 @@ mod tests {
         let rep = plan_then_apply(&ws, &conn, "h", &["builds", "tmp"], 3, &actor, &counting_probes, &plan_file).unwrap();
         assert!(rep.failed.is_empty(), "{:?}", rep.failed);
         assert_eq!(rep.removed.len(), 40, "skipped={:?}", rep.skipped);
-        assert_eq!(count_lines(&docker_calls), 1, "plan_then_apply must not reload docker O(N) times");
+        assert_eq!(count_lines(&docker_ps_calls), 41, "expected initial + 40 per-item cheap docker ps probes");
+        assert_eq!(count_lines(&docker_inspect_calls), 1, "unchanged container set must not re-run docker inspect O(N) times");
         assert_eq!(count_lines(&systemctl_calls), 1, "plan_then_apply must not reload systemctl O(N) times");
 
-        // 2. Over 70 removable dirs (> LIVE_CONTEXT_REFRESH_BATCH = 64), probes refresh periodically
+        // 2. Over 70 removable dirs (> LIVE_CONTEXT_REFRESH_BATCH = 64), full refreshes stay bounded
         // (initial + 1 batch refresh = 2 calls, NOT 71 calls).
-        let _ = std::fs::remove_file(&docker_calls);
+        let _ = std::fs::remove_file(&docker_ps_calls);
+        let _ = std::fs::remove_file(&docker_inspect_calls);
         let _ = std::fs::remove_file(&systemctl_calls);
         for i in 0..70 {
             make_old(&scratch, &format!("batch-{i:03}"));
@@ -3896,26 +4615,82 @@ mod tests {
         let rep = apply(&ws, &conn, "h", &["tmp"], 3, &actor, &counting_probes).unwrap();
         assert!(rep.failed.is_empty(), "{:?}", rep.failed);
         assert_eq!(rep.removed.len(), 70);
-        let dk = count_lines(&docker_calls);
+        let di = count_lines(&docker_inspect_calls);
         let sc = count_lines(&systemctl_calls);
-        assert!((2..=3).contains(&dk), "expected bounded periodic refresh (2..=3), got docker={dk}");
+        assert!((2..=3).contains(&di), "expected bounded periodic refresh (2..=3), got docker_inspect={di}");
         assert!((2..=3).contains(&sc), "expected bounded periodic refresh (2..=3), got systemctl={sc}");
 
-        // 3. Deterministic TOCTOU test: without reloading external probes, targeted per-candidate
-        // re-checks right before deletion still refuse candidates that become freshly modified,
-        // referenced by a newly-started SQLite job, newly pinned, or opened by a live process!
-        let _ = std::fs::remove_file(&docker_calls);
-        let ok_dir = make_old(&builds, "toctou-0-ok");
-        let fresh_dir = make_old(&builds, "toctou-1-fresh");
-        let job_dir = make_old(&builds, "toctou-2-job");
-        let pin_dir = make_old(&builds, "toctou-3-pin");
-        let proc_dir = make_old(&builds, "toctou-4-proc");
+        // 2b. Review #2918 N2: skipped-on-recheck items ALSO increment `ops_since_refresh` so
+        // 70 skipped candidates still trigger periodic full refresh (not postponed indefinitely).
+        let _ = std::fs::remove_file(&systemctl_calls);
+        for i in 0..70 {
+            make_old(&scratch, &format!("skipbatch-{i:03}"));
+        }
+        let ctx_skip = LiveContext::load_for_kinds(&ws, &conn, &counting_probes, &["tmp"]).unwrap().for_age(3);
+        let loaded_skip = Instant::now();
+        let planned_skip = vec![("tmp".to_string(), candidates(&ws, &ctx_skip, "tmp", 3))];
+        assert_eq!(planned_skip[0].1.iter().filter(|c| !c.live).count(), 70);
+        let rep_skip = apply_planned(
+            &ws,
+            &conn,
+            "h",
+            &["tmp"],
+            3,
+            &actor,
+            &counting_probes,
+            planned_skip,
+            ctx_skip,
+            loaded_skip,
+            None,
+            None,
+            &mut |_db, cand| {
+                // Touch every candidate right before recheck so all 70 are skipped.
+                std::fs::write(Path::new(&cand.path).join("fresh"), "1").unwrap();
+            },
+        )
+        .unwrap();
+        assert!(rep_skip.removed.is_empty() && rep_skip.skipped.len() == 70);
+        let sc_skip = count_lines(&systemctl_calls);
+        assert!((2..=3).contains(&sc_skip), "skipped items must still advance ops_since_refresh; got systemctl={sc_skip}");
+        for i in 0..70 {
+            let _ = std::fs::remove_dir_all(scratch.join(format!("skipbatch-{i:03}")));
+        }
+
+        // 3. Deterministic TOCTOU + Review #2918 B1 mid-run Docker container race test:
+        // - `b-first` stays untouched -> removed
+        // - `b-second`: a NEW container appears AFTER initial snapshot with a narrow bind mount
+        //   on `builds/b-second` -> per-item `docker ps` detects the diff -> reloads `docker inspect`
+        //   -> `builds/b-second` MUST BE KEPT!
+        // - `b-restarted`: an existing stopped container mounting `builds` transitions `exited` ->
+        //   `running` mid-apply -> state diff reloads `docker inspect` -> MUST BE KEPT!
+        // - `b-probe-fail`: `docker ps` fails (`exit 1`) mid-apply -> MUST fail closed and keep!
+        // - `fresh_dir`, `job_dir`, `pin_dir`, `proc_dir` -> all kept by local TOCTOU rechecks!
+        let _ = std::fs::remove_file(&docker_ps_calls);
+        let _ = std::fs::remove_file(&docker_inspect_calls);
+        let _ = std::fs::remove_file(&docker_fail_flag);
+        let builds_canon = builds.canonicalize().unwrap();
+        set_docker_state(serde_json::json!([{
+            "Id": unrelated_cid,
+            "Name": "/stopped-broad-builds",
+            "State": {"Status": "exited", "Running": false},
+            "Mounts": [{"Type": "bind", "Source": builds_canon.display().to_string(), "Destination": "/opt/cuteafd-target"}],
+        }]));
+
+        let b_first = make_old(&builds, "toctou-0-b-first");
+        let b_second = make_old(&builds, "toctou-1-b-second");
+        let fresh_dir = make_old(&builds, "toctou-2-fresh");
+        let job_dir = make_old(&builds, "toctou-3-job");
+        let pin_dir = make_old(&builds, "toctou-4-pin");
+        let proc_dir = make_old(&builds, "toctou-5-proc");
+        let b_restarted = make_old(&builds, "toctou-6-b-restarted");
+        let b_probe_fail = make_old(&builds, "toctou-7-b-probe-fail");
 
         let ctx = LiveContext::load_for_kinds(&ws, &conn, &counting_probes, &["builds"]).unwrap().for_age(3);
         let loaded_at = Instant::now();
         let planned = vec![("builds".to_string(), candidates(&ws, &ctx, "builds", 3))];
-        assert_eq!(planned[0].1.iter().filter(|c| !c.live).count(), 5);
+        assert_eq!(planned[0].1.iter().filter(|c| !c.live).count(), 8);
 
+        let new_cid = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
         let mut spawned: Option<std::process::Child> = None;
         let rep = apply_planned(
             &ws,
@@ -3932,7 +4707,23 @@ mod tests {
             None,
             &mut |db, cand| {
                 let p = Path::new(&cand.path);
-                if p == fresh_dir {
+                if p == b_second {
+                    // Mid-apply container start with a narrow bind mount on `builds/b-second`.
+                    set_docker_state(serde_json::json!([
+                        {
+                            "Id": unrelated_cid,
+                            "Name": "/stopped-broad-builds",
+                            "State": {"Status": "exited", "Running": false},
+                            "Mounts": [{"Type": "bind", "Source": builds_canon.display().to_string(), "Destination": "/opt/cuteafd-target"}],
+                        },
+                        {
+                            "Id": new_cid,
+                            "Name": "/mid-apply-worker",
+                            "State": {"Status": "running", "Running": true},
+                            "Mounts": [{"Type": "bind", "Source": b_second.display().to_string(), "Destination": "/work"}],
+                        }
+                    ]));
+                } else if p == fresh_dir {
                     std::fs::write(p.join("touched-mid-apply"), "live").unwrap();
                 } else if p == job_dir {
                     db.execute(
@@ -3945,7 +4736,7 @@ mod tests {
                     let exp = (chrono::Utc::now() + chrono::Duration::days(3)).format("%Y-%m-%d").to_string();
                     std::fs::write(
                         ws.caches_dir.join("evidence-pins.json"),
-                        format!(r#"{{"schema":1,"pins":[{{"path":"builds/toctou-3-pin","owner":"agy","expires":"{exp}","reason":"race"}}]}}"#),
+                        format!(r#"{{"schema":1,"pins":[{{"path":"builds/toctou-4-pin","owner":"agy","expires":"{exp}","reason":"race"}}]}}"#),
                     )
                     .unwrap();
                 } else if p == proc_dir {
@@ -3955,10 +4746,24 @@ mod tests {
                         .spawn()
                         .unwrap();
                     spawned = Some(child);
+                } else if p == b_restarted {
+                    // Existing stopped broad-mount container transitions `exited` -> `running`!
+                    set_docker_state(serde_json::json!([
+                        {
+                            "Id": unrelated_cid,
+                            "Name": "/stopped-broad-builds",
+                            "State": {"Status": "running", "Running": true},
+                            "Mounts": [{"Type": "bind", "Source": builds_canon.display().to_string(), "Destination": "/opt/cuteafd-target"}],
+                        }
+                    ]));
+                } else if p == b_probe_fail {
+                    // Docker daemon fails mid-apply -> must fail closed!
+                    std::fs::write(&docker_fail_flag, "1").unwrap();
                 }
             },
         )
         .unwrap();
+        let _ = std::fs::remove_file(&docker_fail_flag);
         if let Some(mut child) = spawned {
             let _ = child.kill();
             let _ = child.wait();
@@ -3966,15 +4771,44 @@ mod tests {
         assert!(rep.failed.is_empty(), "{:?}", rep.failed);
         assert_eq!(
             rep.removed.iter().map(|r| PathBuf::from(&r.path)).collect::<Vec<_>>(),
-            vec![ok_dir.clone()],
-            "only untouched candidate should be removed; skipped={:?}",
+            vec![b_first.clone()],
+            "only untouched b-first should be removed; skipped={:?}",
             rep.skipped
         );
-        assert!(!ok_dir.exists());
+        assert!(!b_first.exists());
+        assert!(b_second.is_dir(), "mid-apply newly mounted builds/b-second MUST be kept (B1)");
         assert!(fresh_dir.is_dir(), "freshly modified TOCTOU dir must stay");
         assert!(job_dir.is_dir(), "newly job-referenced TOCTOU dir must stay");
         assert!(pin_dir.is_dir(), "newly pinned TOCTOU dir must stay");
         assert!(proc_dir.is_dir(), "newly process-held TOCTOU dir must stay");
-        assert_eq!(count_lines(&docker_calls), 1, "TOCTOU re-checks must not reload docker O(N) times");
+        assert!(b_restarted.is_dir(), "container restarted exited->running mid-apply MUST be kept (B1)");
+        assert!(b_probe_fail.is_dir(), "docker ps probe failure mid-apply MUST fail closed (B1)");
+
+        let skip_reasons = |target: &Path| {
+            rep.skipped
+                .iter()
+                .find(|c| Path::new(&c.path) == target)
+                .map(|c| c.live_reasons.clone())
+                .unwrap_or_default()
+        };
+        assert!(
+            skip_reasons(&b_second).iter().any(|r| r.contains("container mount") && r.contains("mid-apply-worker")),
+            "b-second skipped reasons: {:?}",
+            skip_reasons(&b_second)
+        );
+        assert!(
+            skip_reasons(&b_restarted).iter().any(|r| r.contains("container mount") && r.contains("stopped-broad-builds")),
+            "b-restarted skipped reasons: {:?}",
+            skip_reasons(&b_restarted)
+        );
+        assert!(
+            skip_reasons(&b_probe_fail).iter().any(|r| r.contains("container check failed (fail closed)")),
+            "b-probe-fail skipped reasons: {:?}",
+            skip_reasons(&b_probe_fail)
+        );
+        // Inspect ran only on initial load + 2 real container changes (`b-second`, `b-restarted`),
+        // NOT on every unchanged item!
+        assert_eq!(count_lines(&docker_inspect_calls), 3, "docker inspect must only reload on actual ps diffs");
+        assert_eq!(count_lines(&docker_ps_calls), 9, "docker ps must probe before every candidate (1 initial + 8)");
     }
 }
