@@ -3307,6 +3307,7 @@ fn merge_snapshot_matches(expected: &MergeEntry, current: &MergeEntry) -> bool {
         && current.base_branch == expected.base_branch
         && current.submitted_by == expected.submitted_by
         && current.item_id == expected.item_id
+        && current.reviewer_peer == expected.reviewer_peer
 }
 
 fn review_snapshot_matches(expected: &ReviewRecord, current: &ReviewRecord) -> bool {
@@ -6715,6 +6716,47 @@ model = "gpt-6.2-sol"
         assert_eq!(mg_b2_after.status, "pending");
         assert_eq!(mg_b2_after.reviewer_peer, None);
         assert_eq!(get_review(&conn, rv_b2_id).unwrap().merge_id, None);
+        assert_eq!(count_link_or_status_events(&conn), events_before);
+
+        // Path B3: concurrent `merges.reviewer_peer` reroute before `WriteTx` must not be overwritten.
+        let sha_b3 = "b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4";
+        conn.execute(
+            "INSERT INTO reviews (kind, author_peer, reviewer_peer, requested_tier, branch, head_sha, round, status, summary, created_at, updated_at)
+             VALUES ('code', 'claude', 'codex', 'standard', 'work/claude/toctou-b3', ?1, 1, 'approved', 'ok b3', ?2, ?2)",
+            params![sha_b3, now],
+        )
+        .unwrap();
+        let rv_b3_id = conn.last_insert_rowid();
+        let rv_b3 = get_review(&conn, rv_b3_id).unwrap();
+        let mg_b3 = merge::enqueue_merge_with_options_inner(
+            None, &conn, None, "work/claude/toctou-b3", "dev", Some(sha_b3),
+            "claude", "standard", None, false, "toctou b3", None, false,
+        )
+        .unwrap();
+        {
+            let db_p = db_path.clone();
+            let mid = mg_b3.id;
+            let _guard = BeforeLinkWriteTxHookGuard::install(move |_| {
+                let conn2 = crate::db::open_db(&db_p).unwrap();
+                conn2
+                    .execute(
+                        "UPDATE merges SET reviewer_peer = 'agy' WHERE id = ?1",
+                        params![mid],
+                    )
+                    .unwrap();
+            });
+            let linked =
+                auto_link_open_merges_for_approved_review(&ws, &conn, &rv_b3, "codex", &now)
+                    .unwrap();
+            assert_eq!(
+                linked, None,
+                "concurrent reviewer_peer reroute must abort open-merge promotion"
+            );
+        }
+        let mg_b3_after = merge::get_merge(&conn, mg_b3.id).unwrap();
+        assert_eq!(mg_b3_after.status, "pending");
+        assert_eq!(mg_b3_after.reviewer_peer.as_deref(), Some("agy"));
+        assert_eq!(get_review(&conn, rv_b3_id).unwrap().merge_id, None);
         assert_eq!(count_link_or_status_events(&conn), events_before);
 
         // --- Path C1 & C2: `attach_or_request_merge_review_with_preflight` full-branch reuse ---
