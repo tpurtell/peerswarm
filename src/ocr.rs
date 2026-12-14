@@ -2449,56 +2449,63 @@ struct GitmodulesEntry {
     branch: Option<String>,
 }
 
-fn parse_gitmodules_entries(content: &str) -> Vec<GitmodulesEntry> {
-    let mut entries = Vec::new();
-    let mut current: Option<GitmodulesEntry> = None;
-
-    for raw_line in content.lines() {
-        let t = raw_line.trim();
-        if t.is_empty() || t.starts_with('#') || t.starts_with(';') {
+fn read_gitmodules_entries(gitmodules_path: &Path) -> Vec<GitmodulesEntry> {
+    if !gitmodules_path.is_file() {
+        return Vec::new();
+    }
+    let Ok(out) = Command::new("git")
+        .args([
+            "config",
+            "-f",
+            &gitmodules_path.to_string_lossy(),
+            "-z",
+            "--get-regexp",
+            r"^submodule\.",
+        ])
+        .stdin(Stdio::null())
+        .output()
+    else {
+        return Vec::new();
+    };
+    if !out.status.success() {
+        return Vec::new();
+    }
+    let mut entries: Vec<GitmodulesEntry> = Vec::new();
+    let mut by_name: HashMap<String, usize> = HashMap::new();
+    for rec in out.stdout.split(|&b| b == 0) {
+        if rec.is_empty() {
             continue;
         }
-        if t.starts_with('[') && t.ends_with(']') {
-            if let Some(prev) = current.take() {
-                if prev.path.is_some() {
-                    entries.push(prev);
-                }
-            }
-            let inner = t[1..t.len() - 1].trim();
-            if inner.to_ascii_lowercase().starts_with("submodule") {
-                let name = inner
-                    .split_once('"')
-                    .and_then(|(_, rest)| rest.rsplit_once('"'))
-                    .map(|(n, _)| n.replace("\\\"", "\"").trim().to_string())
-                    .filter(|s| !s.is_empty());
-                current = Some(GitmodulesEntry {
-                    name,
-                    ..Default::default()
-                });
-            }
+        let s = String::from_utf8_lossy(rec);
+        let Some((key, val)) = s.split_once('\n') else {
+            continue;
+        };
+        let Some(rest) = key.strip_prefix("submodule.") else {
+            continue;
+        };
+        let Some((name, field)) = rest.rsplit_once('.') else {
+            continue;
+        };
+        let val = val.trim();
+        if val.is_empty() {
             continue;
         }
-        if let Some((k, v)) = t.split_once('=') {
-            let entry = current.get_or_insert_with(GitmodulesEntry::default);
-            let key = k.trim().to_ascii_lowercase();
-            let val = v.trim().trim_matches('"').trim().to_string();
-            if val.is_empty() {
-                continue;
-            }
-            match key.as_str() {
-                "path" => entry.path = Some(val),
-                "url" => entry.url = Some(val),
-                "branch" => entry.branch = Some(val),
-                _ => {}
-            }
+        let idx = *by_name.entry(name.to_string()).or_insert_with(|| {
+            let i = entries.len();
+            entries.push(GitmodulesEntry {
+                name: Some(name.to_string()),
+                ..Default::default()
+            });
+            i
+        });
+        match field {
+            "path" => entries[idx].path = Some(val.to_string()),
+            "url" => entries[idx].url = Some(val.to_string()),
+            "branch" => entries[idx].branch = Some(val.to_string()),
+            _ => {}
         }
     }
-    if let Some(prev) = current {
-        if prev.path.is_some() {
-            entries.push(prev);
-        }
-    }
-    entries
+    entries.into_iter().filter(|e| e.path.is_some()).collect()
 }
 
 fn normalize_repo_identifier(raw: &str) -> String {
@@ -2588,39 +2595,37 @@ fn discover_candidate_repos(ws: &Workspace) -> Vec<CandidateRepo> {
 
     // Submodules from .gitmodules (e.g. peerswarm, third_party/sparkinfer, third_party/gptqmodel, etc.)
     let gitmodules = ws.repo_root.join(".gitmodules");
-    if let Ok(content) = fs::read_to_string(&gitmodules) {
-        for entry in parse_gitmodules_entries(&content) {
-            let Some(rel_str) = entry.path else {
-                continue;
-            };
-            let sub = ws.repo_root.join(&rel_str);
-            if sub.is_dir() && sub.join(".git").exists() {
-                let canon = fs::canonicalize(&sub).unwrap_or_else(|_| sub.clone());
-                if let Some(&idx) = seen_idx.get(&canon) {
-                    if repos[idx].rel_path.is_none() {
-                        repos[idx].rel_path = Some(rel_str.replace('\\', "/"));
-                    }
-                    if repos[idx].submodule_name.is_none() {
-                        repos[idx].submodule_name = entry.name;
-                    }
-                    if repos[idx].submodule_url.is_none() {
-                        repos[idx].submodule_url = entry.url;
-                    }
-                    if repos[idx].base_hint.is_none() {
-                        repos[idx].base_hint = entry.branch;
-                    }
-                } else {
-                    let idx = repos.len();
-                    seen_idx.insert(canon, idx);
-                    repos.push(CandidateRepo {
-                        repo_dir: sub,
-                        base_hint: entry.branch,
-                        rel_path: Some(rel_str.replace('\\', "/")),
-                        submodule_name: entry.name,
-                        submodule_url: entry.url,
-                        is_main: false,
-                    });
+    for entry in read_gitmodules_entries(&gitmodules) {
+        let Some(rel_str) = entry.path else {
+            continue;
+        };
+        let sub = ws.repo_root.join(&rel_str);
+        if sub.is_dir() && sub.join(".git").exists() {
+            let canon = fs::canonicalize(&sub).unwrap_or_else(|_| sub.clone());
+            if let Some(&idx) = seen_idx.get(&canon) {
+                if repos[idx].rel_path.is_none() {
+                    repos[idx].rel_path = Some(rel_str.replace('\\', "/"));
                 }
+                if repos[idx].submodule_name.is_none() {
+                    repos[idx].submodule_name = entry.name;
+                }
+                if repos[idx].submodule_url.is_none() {
+                    repos[idx].submodule_url = entry.url;
+                }
+                if repos[idx].base_hint.is_none() {
+                    repos[idx].base_hint = entry.branch;
+                }
+            } else {
+                let idx = repos.len();
+                seen_idx.insert(canon, idx);
+                repos.push(CandidateRepo {
+                    repo_dir: sub,
+                    base_hint: entry.branch,
+                    rel_path: Some(rel_str.replace('\\', "/")),
+                    submodule_name: entry.name,
+                    submodule_url: entry.url,
+                    is_main: false,
+                });
             }
         }
     }
@@ -2636,13 +2641,29 @@ struct ParsedBranchSpec {
     branch_name: String,
 }
 
+/// Strict `git check-ref-format --branch` rules (also rejecting leading `-`, `:`, `@`, `HEAD`,
+/// and wildcard/refspec metacharacters `*`, `?`, `[`, `~`, `^`, `@{`, `\`).
 fn is_safe_git_ref_component(s: &str) -> bool {
-    !s.is_empty()
-        && !s.starts_with('-')
-        && !s.contains("..")
-        && !s.contains(':')
-        && !s.contains('\\')
-        && !s.bytes().any(|b| b <= 0x20 || b == 0x7f)
+    if s.is_empty()
+        || s == "@"
+        || s == "HEAD"
+        || s.starts_with('-')
+        || s.starts_with('/')
+        || s.ends_with('/')
+        || s.ends_with('.')
+        || s.contains("..")
+        || s.contains("//")
+        || s.contains("@{")
+        || s.bytes().any(|b| {
+            b <= 0x20
+                || b == 0x7f
+                || matches!(b, b'~' | b'^' | b':' | b'?' | b'*' | b'[' | b'\\')
+        })
+    {
+        return false;
+    }
+    s.split('/')
+        .all(|comp| !comp.is_empty() && !comp.starts_with('.') && !comp.ends_with(".lock"))
 }
 
 fn parse_branch_spec(raw: &str) -> Result<ParsedBranchSpec> {
@@ -2654,7 +2675,10 @@ fn parse_branch_spec(raw: &str) -> Result<ParsedBranchSpec> {
         Some((lhs, rhs)) => {
             let lhs = lhs.trim();
             let rhs = rhs.trim();
-            if lhs.is_empty() || rhs.is_empty() {
+            if lhs.is_empty()
+                || rhs.is_empty()
+                || lhs.bytes().any(|b| b <= 0x20 || b == 0x7f)
+            {
                 bail!("invalid repo-qualified branch '{trimmed}' (expected '<repo>:<branch>')");
             }
             (Some(lhs.to_string()), rhs)
@@ -2918,66 +2942,97 @@ fn is_git_remote_ref_not_found(stderr: &str) -> bool {
         || lower.contains("unadvertised object")
 }
 
+fn is_git_ref_lock_race(stderr: &str) -> bool {
+    let lower = stderr.to_ascii_lowercase();
+    lower.contains("incorrect old value provided")
+        || lower.contains("cannot lock ref")
+        || (lower.contains(".lock") && lower.contains("file exists"))
+        || lower.contains("another git process seems to be running")
+}
+
 fn run_git_fetch_refspec_bounded(
     repo: &Path,
     remote: &str,
     extra_args: &[&str],
     refspec: &str,
-    timeout: Duration,
+    deadline: Instant,
+    total_budget: Duration,
 ) -> GitFetchOutcome {
-    let mut cmd = Command::new("git");
-    cmd.args([
-        "-C",
-        &repo.to_string_lossy(),
-        "fetch",
-        "--quiet",
-        "--no-tags",
-        "--no-recurse-submodules",
-        "--no-write-fetch-head",
-        "--no-auto-maintenance",
-    ])
-    .args(extra_args)
-    .args([remote, refspec])
-    .env("GIT_TERMINAL_PROMPT", "0")
-    .env("GCM_INTERACTIVE", "never")
-    .env("SSH_ASKPASS_REQUIRE", "never")
-    .stdin(Stdio::null())
-    .stdout(Stdio::piped())
-    .stderr(Stdio::piped());
-    unsafe {
-        cmd.pre_exec(|| {
-            libc::setpgid(0, 0);
-            Ok(())
-        });
-    }
-    let child = match cmd.spawn() {
-        Ok(c) => c,
-        Err(e) => {
+    const MAX_LOCK_RETRIES: usize = 4;
+    for attempt in 0..=MAX_LOCK_RETRIES {
+        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
             return GitFetchOutcome::Failed {
                 remote: remote.to_string(),
-                detail: format!("failed to spawn git fetch: {e}"),
+                detail: format!(
+                    "git fetch timed out after {}s total budget",
+                    total_budget.as_secs().max(1)
+                ),
+            };
+        };
+        if remaining.is_zero() {
+            return GitFetchOutcome::Failed {
+                remote: remote.to_string(),
+                detail: format!(
+                    "git fetch timed out after {}s total budget",
+                    total_budget.as_secs().max(1)
+                ),
             };
         }
-    };
-    let pgid = child.id() as i32;
-    let deadline = Instant::now() + timeout;
-    match crate::jobs::wait_child_with_output_bounded_inner(
-        child,
-        pgid,
-        deadline,
-        Duration::from_millis(50),
-        Duration::from_millis(25),
-        Some(64 * 1024),
-        None,
-        true,
-        false,
-    ) {
-        crate::jobs::BoundedSshOutcome::Output(out) => {
-            if out.status.success() {
-                GitFetchOutcome::Fetched {
+
+        let mut cmd = Command::new("git");
+        cmd.args([
+            "-C",
+            &repo.to_string_lossy(),
+            "fetch",
+            "--quiet",
+            "--no-tags",
+            "--no-recurse-submodules",
+            "--no-write-fetch-head",
+            "--no-auto-maintenance",
+        ])
+        .args(extra_args)
+        .args([remote, refspec])
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GCM_INTERACTIVE", "never")
+        .env("SSH_ASKPASS_REQUIRE", "never")
+        .env_remove("GIT_ASKPASS")
+        .env_remove("SSH_ASKPASS")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+        unsafe {
+            cmd.pre_exec(|| {
+                libc::setpgid(0, 0);
+                Ok(())
+            });
+        }
+        let child = match cmd.spawn() {
+            Ok(c) => c,
+            Err(e) => {
+                return GitFetchOutcome::Failed {
                     remote: remote.to_string(),
+                    detail: format!("failed to spawn git fetch: {e}"),
+                };
+            }
+        };
+        let pgid = child.id() as i32;
+        match crate::jobs::wait_child_with_output_bounded_inner(
+            child,
+            pgid,
+            deadline,
+            Duration::from_millis(50),
+            Duration::from_millis(25),
+            Some(64 * 1024),
+            None,
+            true,
+            false,
+        ) {
+            crate::jobs::BoundedSshOutcome::Output(out) => {
+                if out.status.success() {
+                    return GitFetchOutcome::Fetched {
+                        remote: remote.to_string(),
+                    };
                 }
-            } else {
                 let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
                 let detail = if stderr.is_empty() {
                     format!("git fetch exited with status {:?}", out.status.code())
@@ -2985,34 +3040,56 @@ fn run_git_fetch_refspec_bounded(
                     truncate_line(&stderr, 240)
                 };
                 if is_git_remote_ref_not_found(&stderr) {
-                    GitFetchOutcome::RefNotFound {
+                    return GitFetchOutcome::RefNotFound {
                         remote: remote.to_string(),
                         detail,
-                    }
-                } else {
-                    GitFetchOutcome::Failed {
-                        remote: remote.to_string(),
-                        detail,
+                    };
+                }
+                if is_git_ref_lock_race(&stderr) && attempt < MAX_LOCK_RETRIES {
+                    // Stagger concurrent fetchers slightly so parallel updates settle cleanly.
+                    let jitter_ms = (((&attempt as *const usize as usize) >> 4) as u64) % 40;
+                    let backoff = Duration::from_millis(25 * (attempt as u64 + 1) + jitter_ms);
+                    if let Some(rem_after) = deadline.checked_duration_since(Instant::now()) {
+                        if rem_after > backoff {
+                            std::thread::sleep(backoff);
+                            continue;
+                        }
                     }
                 }
+                return GitFetchOutcome::Failed {
+                    remote: remote.to_string(),
+                    detail,
+                };
+            }
+            crate::jobs::BoundedSshOutcome::TimedOut => {
+                return GitFetchOutcome::Failed {
+                    remote: remote.to_string(),
+                    detail: format!("git fetch timed out after {}s", total_budget.as_secs().max(1)),
+                };
+            }
+            crate::jobs::BoundedSshOutcome::Interrupted(_) => {
+                return GitFetchOutcome::Failed {
+                    remote: remote.to_string(),
+                    detail: "git fetch interrupted".to_string(),
+                };
+            }
+            crate::jobs::BoundedSshOutcome::OutputExceeded { .. } => {
+                return GitFetchOutcome::Failed {
+                    remote: remote.to_string(),
+                    detail: "git fetch output exceeded limit".to_string(),
+                };
+            }
+            crate::jobs::BoundedSshOutcome::SpawnFailed(msg) => {
+                return GitFetchOutcome::Failed {
+                    remote: remote.to_string(),
+                    detail: format!("failed to spawn git fetch: {msg}"),
+                };
             }
         }
-        crate::jobs::BoundedSshOutcome::TimedOut => GitFetchOutcome::Failed {
-            remote: remote.to_string(),
-            detail: format!("git fetch timed out after {}s", timeout.as_secs().max(1)),
-        },
-        crate::jobs::BoundedSshOutcome::Interrupted(_) => GitFetchOutcome::Failed {
-            remote: remote.to_string(),
-            detail: "git fetch interrupted".to_string(),
-        },
-        crate::jobs::BoundedSshOutcome::OutputExceeded { .. } => GitFetchOutcome::Failed {
-            remote: remote.to_string(),
-            detail: "git fetch output exceeded limit".to_string(),
-        },
-        crate::jobs::BoundedSshOutcome::SpawnFailed(msg) => GitFetchOutcome::Failed {
-            remote: remote.to_string(),
-            detail: format!("failed to spawn git fetch: {msg}"),
-        },
+    }
+    GitFetchOutcome::Failed {
+        remote: remote.to_string(),
+        detail: "git fetch ref-lock retry budget exhausted".to_string(),
     }
 }
 
@@ -3020,20 +3097,22 @@ fn git_fetch_branch_bounded(
     repo: &Path,
     remote: Option<&str>,
     branch: &str,
-    timeout: Duration,
+    deadline: Instant,
+    total_budget: Duration,
 ) -> GitFetchOutcome {
     let Some(r) = remote else {
         return GitFetchOutcome::NoRemote;
     };
     let refspec = format!("+refs/heads/{branch}:refs/remotes/{r}/{branch}");
-    run_git_fetch_refspec_bounded(repo, r, &[], &refspec, timeout)
+    run_git_fetch_refspec_bounded(repo, r, &[], &refspec, deadline, total_budget)
 }
 
 fn git_fetch_sha_bounded(
     repo: &Path,
     remote: Option<&str>,
     sha40: &str,
-    timeout: Duration,
+    deadline: Instant,
+    total_budget: Duration,
 ) -> GitFetchOutcome {
     let Some(r) = remote else {
         return GitFetchOutcome::NoRemote;
@@ -3043,7 +3122,8 @@ fn git_fetch_sha_bounded(
         r,
         &["--refmap="],
         &sha40.to_ascii_lowercase(),
-        timeout,
+        deadline,
+        total_budget,
     )
 }
 
@@ -3051,8 +3131,12 @@ fn git_refresh_base_ref_best_effort(
     repo: &Path,
     remote: &str,
     base_hint: Option<&str>,
-    timeout: Duration,
+    deadline: Instant,
+    total_budget: Duration,
 ) {
+    if Instant::now() >= deadline {
+        return;
+    }
     let mut base_branch = base_hint
         .map(str::trim)
         .filter(|s| !s.is_empty() && is_safe_git_ref_component(s))
@@ -3090,7 +3174,7 @@ fn git_refresh_base_ref_best_effort(
         }
     }
     if let Some(br) = base_branch {
-        let _ = git_fetch_branch_bounded(repo, Some(remote), &br, timeout);
+        let _ = git_fetch_branch_bounded(repo, Some(remote), &br, deadline, total_budget);
     }
 }
 
@@ -3402,44 +3486,6 @@ fn apply_delta_followup(
     }
 }
 
-/// Resolve only the specified immutable, local commit range. Never fetch, use
-/// branch tips, or apply default-base/delta heuristics in this path.
-pub(crate) fn resolve_exact_git_review_target(
-    ws: &Workspace,
-    base: &str,
-    head: &str,
-) -> Result<GitReviewTarget> {
-    // Exact refs follow the same SHA-1 contract as OCR's trusted SHA headers.
-    if !is_strict_commit_sha40(base) || !is_strict_commit_sha40(head) {
-        bail!("--base and --sha must be full 40-hex commit SHAs");
-    }
-    let base = base.to_ascii_lowercase();
-    let head = head.to_ascii_lowercase();
-    if base == head {
-        bail!("exact review base and head must be distinct");
-    }
-    for cand in discover_candidate_repos(ws) {
-        let repo_dir = cand.repo_dir;
-        // Equality rejects a tag object whose peeled commit is different.
-        if git_rev_parse_commit(&repo_dir, &base).as_deref() != Some(base.as_str())
-            || git_rev_parse_commit(&repo_dir, &head).as_deref() != Some(head.as_str())
-            || !git_is_ancestor(&repo_dir, &base, &head)
-        {
-            continue;
-        }
-        return Ok(GitReviewTarget {
-            repo_dir,
-            base_ref: Some(base),
-            head_ref: head,
-            single_commit: None,
-            delta_from_review_id: None,
-            delta_mode: None,
-            extra_excludes: Vec::new(),
-        });
-    }
-    bail!("exact review commits must exist locally in the same repository with base an ancestor of head")
-}
-
 #[derive(Debug)]
 pub(crate) struct GitTargetShaMismatchError(pub String);
 
@@ -3451,6 +3497,258 @@ impl std::fmt::Display for GitTargetShaMismatchError {
 
 impl std::error::Error for GitTargetShaMismatchError {}
 
+#[derive(Debug)]
+pub(crate) struct GitTargetFetchError(pub String);
+
+impl std::fmt::Display for GitTargetFetchError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for GitTargetFetchError {}
+
+#[derive(Debug)]
+pub(crate) struct UnknownRepoQualifierError(pub String);
+
+impl std::fmt::Display for UnknownRepoQualifierError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for UnknownRepoQualifierError {}
+
+fn filter_candidate_repos_by_branch(
+    ws: &Workspace,
+    parsed_branch: Option<&ParsedBranchSpec>,
+    branch_raw: Option<&str>,
+) -> Result<Vec<CandidateRepo>> {
+    let all_repos = discover_candidate_repos(ws);
+    if let Some(hint) = parsed_branch.and_then(|p| p.repo_hint.as_deref()) {
+        let matched: Vec<CandidateRepo> = all_repos
+            .into_iter()
+            .filter(|c| candidate_matches_repo_hint(ws, c, hint))
+            .collect();
+        if matched.is_empty() {
+            return Err(anyhow::Error::new(UnknownRepoQualifierError(format!(
+                "unknown repository qualifier '{}' in branch '{}' (not found in main repo, .gitmodules submodules, or [ocr].extra_repos)",
+                hint,
+                branch_raw.unwrap_or_default()
+            ))));
+        }
+        Ok(matched)
+    } else {
+        Ok(all_repos)
+    }
+}
+
+/// Resolve an explicit immutable `--base <base> --sha <head>` commit range.
+///
+/// - Fast-paths locally when both commits already exist in the same repository.
+/// - When either commit is missing locally (e.g., pushed from a task worktree's submodule
+///   checkout and not yet fetched in the main workspace), performs a bounded fetch of `--branch`
+///   and/or the missing SHA(s) in the matching repository within one shared deadline before
+///   running the exact same-repo and ancestry checks.
+/// - Intentionally does not require `--branch`'s tip to equal `--sha` because `--base..--sha`
+///   pins an explicit historical range. Never substitutes branch tips or default-base heuristics.
+pub(crate) fn resolve_exact_git_review_target(
+    ws: &Workspace,
+    base: &str,
+    head: &str,
+    branch_raw: Option<&str>,
+) -> Result<GitReviewTarget> {
+    let deadline = Instant::now() + DEFAULT_GIT_FETCH_TIMEOUT;
+    resolve_exact_git_review_target_with_deadline(
+        ws,
+        base,
+        head,
+        branch_raw,
+        deadline,
+        DEFAULT_GIT_FETCH_TIMEOUT,
+    )
+}
+
+fn resolve_exact_git_review_target_with_deadline(
+    ws: &Workspace,
+    base: &str,
+    head: &str,
+    branch_raw: Option<&str>,
+    deadline: Instant,
+    total_budget: Duration,
+) -> Result<GitReviewTarget> {
+    // Exact refs follow the same SHA-1 contract as OCR's trusted SHA headers.
+    if !is_strict_commit_sha40(base) || !is_strict_commit_sha40(head) {
+        bail!("--base and --sha must be full 40-hex commit SHAs");
+    }
+    let base = base.to_ascii_lowercase();
+    let head = head.to_ascii_lowercase();
+    if base == head {
+        bail!("exact review base and head must be distinct");
+    }
+    let branch_opt = branch_raw.map(str::trim).filter(|s| !s.is_empty());
+    let parsed_branch = match branch_opt {
+        Some(raw) => Some(parse_branch_spec(raw)?),
+        None => None,
+    };
+    let repos = filter_candidate_repos_by_branch(ws, parsed_branch.as_ref(), branch_opt)?;
+
+    // Pass 1: fast local check (zero network calls when both commits already exist locally).
+    let mut both_local_non_ancestor = false;
+    for cand in &repos {
+        let repo_dir = &cand.repo_dir;
+        // Equality rejects a tag object whose peeled commit is different.
+        let has_base = git_rev_parse_commit(repo_dir, &base).as_deref() == Some(base.as_str());
+        let has_head = git_rev_parse_commit(repo_dir, &head).as_deref() == Some(head.as_str());
+        if has_base && has_head {
+            if git_is_ancestor(repo_dir, &base, &head) {
+                return Ok(GitReviewTarget {
+                    repo_dir: repo_dir.clone(),
+                    base_ref: Some(base),
+                    head_ref: head,
+                    single_commit: None,
+                    delta_from_review_id: None,
+                    delta_mode: None,
+                    extra_excludes: Vec::new(),
+                });
+            }
+            both_local_non_ancestor = true;
+        }
+    }
+    if both_local_non_ancestor {
+        bail!("exact review commits must exist locally in the same repository with base an ancestor of head");
+    }
+
+    // Pass 2: at least one commit is missing locally -> bounded fetch in the matching repo.
+    let mut tier_commit_hint = Vec::new();
+    let mut tier_branch_hint = Vec::new();
+    let mut tier_rest = Vec::new();
+    for cand in &repos {
+        let has_base =
+            git_rev_parse_commit(&cand.repo_dir, &base).as_deref() == Some(base.as_str());
+        let has_head =
+            git_rev_parse_commit(&cand.repo_dir, &head).as_deref() == Some(head.as_str());
+        if has_base || has_head {
+            tier_commit_hint.push(cand);
+        } else if parsed_branch
+            .as_ref()
+            .is_some_and(|sp| repo_has_local_branch_ref(&cand.repo_dir, sp))
+        {
+            tier_branch_hint.push(cand);
+        } else {
+            tier_rest.push(cand);
+        }
+    }
+
+    let mut fetch_failures: Vec<String> = Vec::new();
+    for cand in tier_commit_hint
+        .into_iter()
+        .chain(tier_branch_hint)
+        .chain(tier_rest)
+    {
+        if Instant::now() >= deadline {
+            fetch_failures.push(format!(
+                "git fetch timed out after {}s total budget",
+                total_budget.as_secs().max(1)
+            ));
+            break;
+        }
+        let repo_dir = &cand.repo_dir;
+        let repo_label = repo_display_label(ws, cand);
+        let (remote_opt, bare_branch_opt) = if let Some(ref sp) = parsed_branch {
+            let (rem, br, _) = resolve_repo_remote_and_branch(repo_dir, sp);
+            (rem, Some(br))
+        } else {
+            (git_resolve_repo_remote(repo_dir, None, None), None)
+        };
+        if remote_opt.is_none() {
+            continue;
+        }
+
+        let mut remote_failed = false;
+        if let Some(ref br) = bare_branch_opt {
+            if let GitFetchOutcome::Failed { remote, detail } = git_fetch_branch_bounded(
+                repo_dir,
+                remote_opt.as_deref(),
+                br,
+                deadline,
+                total_budget,
+            ) {
+                fetch_failures.push(format!(
+                    "failed to fetch branch '{}' from remote '{}' in repo '{}': {}",
+                    br, remote, repo_label, detail
+                ));
+                remote_failed = true;
+            }
+        }
+
+        let mut has_base = git_rev_parse_commit(repo_dir, &base).as_deref() == Some(base.as_str());
+        let mut has_head = git_rev_parse_commit(repo_dir, &head).as_deref() == Some(head.as_str());
+
+        if !has_head && !remote_failed && Instant::now() < deadline {
+            if let GitFetchOutcome::Failed { remote, detail } = git_fetch_sha_bounded(
+                repo_dir,
+                remote_opt.as_deref(),
+                &head,
+                deadline,
+                total_budget,
+            ) {
+                fetch_failures.push(format!(
+                    "failed to fetch commit '{}' from remote '{}' in repo '{}': {}",
+                    head, remote, repo_label, detail
+                ));
+                remote_failed = true;
+            }
+            has_base = git_rev_parse_commit(repo_dir, &base).as_deref() == Some(base.as_str());
+            has_head = git_rev_parse_commit(repo_dir, &head).as_deref() == Some(head.as_str());
+        }
+        if !has_base && !remote_failed && Instant::now() < deadline {
+            if let GitFetchOutcome::Failed { remote, detail } = git_fetch_sha_bounded(
+                repo_dir,
+                remote_opt.as_deref(),
+                &base,
+                deadline,
+                total_budget,
+            ) {
+                fetch_failures.push(format!(
+                    "failed to fetch commit '{}' from remote '{}' in repo '{}': {}",
+                    base, remote, repo_label, detail
+                ));
+            }
+            has_base = git_rev_parse_commit(repo_dir, &base).as_deref() == Some(base.as_str());
+            has_head = git_rev_parse_commit(repo_dir, &head).as_deref() == Some(head.as_str());
+        }
+
+        if has_base && has_head {
+            if git_is_ancestor(repo_dir, &base, &head) {
+                return Ok(GitReviewTarget {
+                    repo_dir: repo_dir.clone(),
+                    base_ref: Some(base),
+                    head_ref: head,
+                    single_commit: None,
+                    delta_from_review_id: None,
+                    delta_mode: None,
+                    extra_excludes: Vec::new(),
+                });
+            }
+            bail!(
+                "exact review base {} is not an ancestor of head {} in repo '{}'",
+                base,
+                head,
+                repo_label
+            );
+        }
+    }
+
+    if let Some(msg) = fetch_failures.into_iter().next() {
+        return Err(anyhow::Error::new(GitTargetFetchError(format!(
+            "exact review commits {}..{} could not be fetched: {}",
+            base, head, msg
+        ))));
+    }
+    bail!("exact review commits must exist locally in the same repository with base an ancestor of head")
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct ResolvedReviewHead {
     pub repo_dir: PathBuf,
@@ -3458,6 +3756,12 @@ pub(crate) struct ResolvedReviewHead {
     pub remote: Option<String>,
     pub head_sha: String,
     pub fetched_from_remote: bool,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct PreflightReviewHead {
+    pub resolved: Option<ResolvedReviewHead>,
+    pub warnings: Vec<String>,
 }
 
 enum HeadResolveOutcome {
@@ -3475,16 +3779,16 @@ fn repo_display_label(ws: &Workspace, cand: &CandidateRepo) -> String {
     }
 }
 
-/// Resolve effective `(remote, bare_branch_name)` for a candidate repo, handling `<remote>/<branch>`
-/// inputs (e.g. `origin/work/foo`) when `<remote>` is a configured remote and not a literal local
-/// branch name.
+/// Resolve effective `(remote, bare_branch_name, explicit_remote_in_input)` for a candidate repo,
+/// handling `<remote>/<branch>` inputs (e.g. `origin/work/foo`) when `<remote>` is a configured
+/// remote and not a literal local branch name.
 fn resolve_repo_remote_and_branch(
     repo: &Path,
     spec: &ParsedBranchSpec,
-) -> (Option<String>, String) {
+) -> (Option<String>, String, bool) {
     if let Some(ref exp_remote) = spec.explicit_remote {
         let remote = git_resolve_repo_remote(repo, Some(&spec.branch_name), Some(exp_remote));
-        return (remote, spec.branch_name.clone());
+        return (remote, spec.branch_name.clone(), true);
     }
     if let Some((prefix, rest)) = spec.branch_name.split_once('/') {
         if is_safe_git_ref_component(prefix)
@@ -3492,45 +3796,46 @@ fn resolve_repo_remote_and_branch(
             && git_rev_parse_commit(repo, &format!("refs/heads/{}", spec.branch_name)).is_none()
             && git_remote_url(repo, prefix).is_some()
         {
-            return (Some(prefix.to_string()), rest.to_string());
+            return (Some(prefix.to_string()), rest.to_string(), true);
         }
     }
     let remote = git_resolve_repo_remote(repo, Some(&spec.branch_name), None);
-    (remote, spec.branch_name.clone())
+    (remote, spec.branch_name.clone(), false)
 }
 
-fn repo_has_local_hint(
-    repo: &Path,
-    spec: Option<&ParsedBranchSpec>,
-    sha_hint: Option<&str>,
-) -> bool {
-    if let Some(sp) = spec {
-        let (remote, bare_branch) = resolve_repo_remote_and_branch(repo, sp);
-        if git_rev_parse_commit(repo, &format!("refs/heads/{bare_branch}")).is_some() {
-            return true;
-        }
-        if let Some(r) = remote.as_deref() {
-            if git_rev_parse_commit(repo, &format!("refs/remotes/{r}/{bare_branch}")).is_some() {
-                return true;
-            }
-        }
-        if git_rev_parse_commit(repo, &format!("refs/remotes/origin/{bare_branch}")).is_some() {
+fn repo_has_local_branch_ref(repo: &Path, spec: &ParsedBranchSpec) -> bool {
+    let (remote, bare_branch, _) = resolve_repo_remote_and_branch(repo, spec);
+    if git_rev_parse_commit(repo, &format!("refs/heads/{bare_branch}")).is_some() {
+        return true;
+    }
+    if let Some(r) = remote.as_deref() {
+        if git_rev_parse_commit(repo, &format!("refs/remotes/{r}/{bare_branch}")).is_some() {
             return true;
         }
     }
-    if let Some(sha) = sha_hint {
-        if is_hex_sha_like(sha) && git_rev_parse_commit(repo, sha).is_some() {
-            return true;
-        }
-    }
-    false
+    git_rev_parse_commit(repo, &format!("refs/remotes/origin/{bare_branch}")).is_some()
 }
 
-fn resolve_review_head_inner(
+fn local_commit_matching_sha(repo: &Path, sha: &str) -> Option<String> {
+    if !is_hex_sha_like(sha) {
+        return None;
+    }
+    git_rev_parse_commit(repo, sha).filter(|parsed| sha_matches_expected(parsed, sha))
+}
+
+/// Request-time branch/SHA resolution:
+/// - Fetches the target branch in the owning repo (one shared wall-clock deadline).
+/// - Without `--sha`: refuses unpushed local-ahead/diverged commits (I1), and stops immediately
+///   if a repo knowing the branch fails to fetch or sees a deleted remote ref (I2).
+/// - With `--sha`: checks local SHA owners before unrelated dead remotes (I5), accepts a matching
+///   stale tracking ref when the remote branch was deleted (I3), and fails closed on genuine SHA
+///   mismatch while distinguishing network/fetch errors from SHA mismatches (N4).
+fn resolve_review_head_for_request(
     ws: &Workspace,
     branch_raw: Option<&str>,
     sha_raw: Option<&str>,
-    fetch_timeout: Duration,
+    deadline: Instant,
+    total_budget: Duration,
 ) -> Result<HeadResolveOutcome> {
     let branch_opt = branch_raw.map(str::trim).filter(|s| !s.is_empty());
     let sha_opt = sha_raw.map(str::trim).filter(|s| !s.is_empty());
@@ -3543,143 +3848,225 @@ fn resolve_review_head_inner(
         None => None,
     };
 
-    let all_repos = discover_candidate_repos(ws);
-    let repos: Vec<CandidateRepo> = if let Some(hint) =
-        parsed_branch.as_ref().and_then(|p| p.repo_hint.as_deref())
-    {
-        let matched: Vec<CandidateRepo> = all_repos
-            .into_iter()
-            .filter(|c| candidate_matches_repo_hint(ws, c, hint))
-            .collect();
-        if matched.is_empty() {
-            bail!(
-                "unknown repository qualifier '{}' in branch '{}' (not found in main repo, .gitmodules submodules, or [ocr].extra_repos)",
-                hint,
-                branch_opt.unwrap_or_default()
-            );
+    if let Some(exp) = sha_opt {
+        if !is_hex_sha_like(exp) {
+            return Err(anyhow::Error::new(GitTargetShaMismatchError(format!(
+                "invalid requested commit SHA '{}' (expected 4-40 hex characters)",
+                exp
+            ))));
         }
-        matched
-    } else {
-        all_repos
-    };
+    }
+
+    let repos = filter_candidate_repos_by_branch(ws, parsed_branch.as_ref(), branch_opt)?;
 
     let mut any_repo_has_remote = false;
     let mut sha_mismatches: Vec<String> = Vec::new();
     let mut fetch_failures: Vec<String> = Vec::new();
-    let mut stale_deleted_refs: Vec<String> = Vec::new();
+    let mut failed_repos: HashSet<PathBuf> = HashSet::new();
 
     // Branch-driven resolution (with optional expected SHA verification).
     if let Some(ref spec) = parsed_branch {
-        // Order locally-hinted repos first so we fetch the owning repo in 1 round-trip
-        // instead of fetching unrelated submodules, while still fetching before resolving.
-        let mut tier_a = Vec::new();
-        let mut tier_b = Vec::new();
+        // Order candidates so:
+        //   Tier 0: repos that already hold the explicit `--sha` commit object locally (I5),
+        //   Tier 1: repos that already know the branch locally (local or tracking ref),
+        //   Tier 2: remaining candidate repos.
+        let mut tier_sha = Vec::new();
+        let mut tier_branch = Vec::new();
+        let mut tier_rest = Vec::new();
         for cand in &repos {
-            if repo_has_local_hint(&cand.repo_dir, Some(spec), sha_opt) {
-                tier_a.push(cand);
+            let local_sha = sha_opt.and_then(|exp| local_commit_matching_sha(&cand.repo_dir, exp));
+            if local_sha.is_some() {
+                tier_sha.push((cand, local_sha));
+            } else if repo_has_local_branch_ref(&cand.repo_dir, spec) {
+                tier_branch.push((cand, None));
             } else {
-                tier_b.push(cand);
+                tier_rest.push((cand, None));
             }
         }
 
-        for cand in tier_a.into_iter().chain(tier_b.into_iter()) {
+        for (cand, local_sha_match) in tier_sha
+            .into_iter()
+            .chain(tier_branch)
+            .chain(tier_rest)
+        {
             let repo = &cand.repo_dir;
             let repo_label = repo_display_label(ws, cand);
-            let (remote_opt, bare_branch) = resolve_repo_remote_and_branch(repo, spec);
+            let (remote_opt, bare_branch, explicit_remote_in_input) =
+                resolve_repo_remote_and_branch(repo, spec);
             if remote_opt.is_some() {
                 any_repo_has_remote = true;
             }
 
-            let fetch_outcome =
-                git_fetch_branch_bounded(repo, remote_opt.as_deref(), &bare_branch, fetch_timeout);
+            let fetch_outcome = git_fetch_branch_bounded(
+                repo,
+                remote_opt.as_deref(),
+                &bare_branch,
+                deadline,
+                total_budget,
+            );
 
             let remote_ref_sha = remote_opt.as_deref().and_then(|r| {
                 git_rev_parse_commit(repo, &format!("refs/remotes/{r}/{bare_branch}"))
             });
             let local_ref_sha = git_rev_parse_commit(repo, &format!("refs/heads/{bare_branch}"));
+            let has_local_branch_ref = remote_ref_sha.is_some() || local_ref_sha.is_some();
 
-            let (resolved_branch_sha, fetched_from_remote, fetch_note): (
-                Option<String>,
-                bool,
-                Option<String>,
-            ) = match fetch_outcome {
-                GitFetchOutcome::Fetched { .. } => {
-                    // Prefer the freshly fetched remote-tracking ref over any stale local branch.
-                    (remote_ref_sha.clone().or(local_ref_sha.clone()), true, None)
-                }
-                GitFetchOutcome::NoRemote => {
-                    let sha = if let Some(exp_rem) = spec.explicit_remote.as_deref() {
-                        git_rev_parse_commit(repo, &format!("refs/remotes/{exp_rem}/{bare_branch}"))
-                    } else {
-                        local_ref_sha.clone().or_else(|| {
-                            git_rev_parse_commit(repo, &format!("refs/remotes/origin/{bare_branch}"))
-                        })
-                    };
-                    (sha, false, None)
-                }
-                GitFetchOutcome::RefNotFound { ref remote, .. } => {
-                    if spec.explicit_remote.is_none() && local_ref_sha.is_some() {
-                        // Local-only unpushed branch not present on remote.
-                        (local_ref_sha.clone(), false, None)
-                    } else if let Some(stale_sha) = remote_ref_sha.clone() {
-                        stale_deleted_refs.push(format!(
-                            "branch '{}' not found on remote '{}' for repo '{}' (only stale local tracking ref {} exists)",
-                            bare_branch, remote, repo_label, stale_sha
-                        ));
-                        if let Some(exp) = sha_opt {
-                            if !sha_matches_in_repo(repo, &stale_sha, exp) {
-                                sha_mismatches.push(format!(
-                                    "resolved stale tracking ref {} for branch '{}' in repo '{}' (not found on remote '{}') does not match requested SHA '{}'",
-                                    stale_sha, spec.raw, repo_label, remote, exp
-                                ));
+            let (resolved_branch_sha, fetched_from_remote): (Option<String>, bool) =
+                match fetch_outcome {
+                    GitFetchOutcome::Fetched { ref remote } => {
+                        // I1: without `--sha`, never silently leave out unpushed local commits
+                        // when local branch is ahead of or diverged from the fetched remote ref.
+                        if sha_opt.is_none() && !explicit_remote_in_input {
+                            if let (Some(loc), Some(rem)) =
+                                (local_ref_sha.as_deref(), remote_ref_sha.as_deref())
+                            {
+                                if loc != rem && !git_is_ancestor(repo, loc, rem) {
+                                    bail!(
+                                        "local branch '{}' ({}) in repo '{}' is ahead of or diverged from '{}/{}' ({}); push first or pass --sha {}",
+                                        bare_branch,
+                                        loc,
+                                        repo_label,
+                                        remote,
+                                        bare_branch,
+                                        rem,
+                                        rem
+                                    );
+                                }
                             }
                         }
-                        (None, false, None)
-                    } else {
-                        // Unrelated repo that doesn't have this branch locally or on remote.
-                        continue;
+                        // Prefer the freshly fetched remote-tracking ref when local is behind/equal.
+                        (remote_ref_sha.clone().or(local_ref_sha.clone()), true)
                     }
-                }
-                GitFetchOutcome::Failed {
-                    ref remote,
-                    ref detail,
-                } => {
-                    let msg = format!(
-                        "failed to fetch branch '{}' from remote '{}' in repo '{}': {}",
-                        bare_branch, remote, repo_label, detail
-                    );
-                    let matched_local = sha_opt.and_then(|exp| {
-                        remote_ref_sha
-                            .as_deref()
-                            .filter(|s| sha_matches_in_repo(repo, s, exp))
-                            .or_else(|| {
-                                local_ref_sha
-                                    .as_deref()
-                                    .filter(|s| sha_matches_in_repo(repo, s, exp))
+                    GitFetchOutcome::NoRemote => {
+                        let sha = if let Some(exp_rem) = spec.explicit_remote.as_deref() {
+                            git_rev_parse_commit(
+                                repo,
+                                &format!("refs/remotes/{exp_rem}/{bare_branch}"),
+                            )
+                        } else {
+                            local_ref_sha.clone().or_else(|| {
+                                git_rev_parse_commit(
+                                    repo,
+                                    &format!("refs/remotes/origin/{bare_branch}"),
+                                )
                             })
-                            .map(str::to_string)
-                    });
-                    let local_candidate = remote_ref_sha.clone().or(local_ref_sha.clone());
-                    if let Some(matched) = matched_local {
-                        // Exact cryptographic SHA match already present locally.
-                        (Some(matched), false, Some(msg))
-                    } else if let (Some(exp), Some(loc)) = (sha_opt, local_candidate.as_deref()) {
-                        sha_mismatches.push(format!(
-                            "resolved commit {} for branch '{}' in repo '{}' does not match requested SHA '{}' ({})",
-                            loc, spec.raw, repo_label, exp, msg
-                        ));
-                        fetch_failures.push(msg);
-                        (None, false, None)
-                    } else if local_candidate.is_some() || spec.repo_hint.is_some() {
-                        // Do not silently use a potentially stale ref when remote fetch failed.
-                        fetch_failures.push(msg);
-                        (None, false, None)
-                    } else {
-                        fetch_failures.push(msg);
-                        continue;
+                        };
+                        if sha.is_some() {
+                            (sha, false)
+                        } else if let Some(local_commit) = local_sha_match {
+                            // Branch label absent in this remote-less repo, but the exact `--sha`
+                            // commit exists here.
+                            return Ok(HeadResolveOutcome::Resolved(ResolvedReviewHead {
+                                repo_dir: repo.clone(),
+                                base_hint: cand.base_hint.clone(),
+                                remote: remote_opt,
+                                head_sha: local_commit,
+                                fetched_from_remote: false,
+                            }));
+                        } else {
+                            (None, false)
+                        }
                     }
-                }
-            };
+                    GitFetchOutcome::RefNotFound { ref remote, .. } => {
+                        if !explicit_remote_in_input && local_ref_sha.is_some() {
+                            // Local-only unpushed branch not present on remote.
+                            (local_ref_sha.clone(), false)
+                        } else if let Some(stale_sha) = remote_ref_sha.clone() {
+                            if let Some(exp) = sha_opt {
+                                // I3: remote branch deleted, tracking ref equals `--sha` -> accept cleanly.
+                                if sha_matches_in_repo(repo, &stale_sha, exp) {
+                                    (Some(stale_sha), false)
+                                } else {
+                                    sha_mismatches.push(format!(
+                                        "resolved stale tracking ref {} for branch '{}' in repo '{}' (not found on remote '{}') does not match requested SHA '{}'",
+                                        stale_sha, spec.raw, repo_label, remote, exp
+                                    ));
+                                    (None, false)
+                                }
+                            } else {
+                                // I2: stop resolution immediately rather than falling through to
+                                // a same-named branch in another repo.
+                                bail!(
+                                    "branch '{}' not found on remote '{}' for repo '{}' (only stale local tracking ref {} exists); pass --sha {} if you want to review that commit",
+                                    bare_branch,
+                                    remote,
+                                    repo_label,
+                                    stale_sha,
+                                    stale_sha
+                                );
+                            }
+                        } else if let Some(local_commit) = local_sha_match {
+                            // I5: unknown/deleted branch label, yet the exact `--sha` commit is
+                            // already present locally in this repo; resolve without probing dead remotes.
+                            return Ok(HeadResolveOutcome::Resolved(ResolvedReviewHead {
+                                repo_dir: repo.clone(),
+                                base_hint: cand.base_hint.clone(),
+                                remote: remote_opt,
+                                head_sha: local_commit,
+                                fetched_from_remote: false,
+                            }));
+                        } else {
+                            // Unrelated repo that doesn't have this branch locally or on remote.
+                            continue;
+                        }
+                    }
+                    GitFetchOutcome::Failed {
+                        ref remote,
+                        ref detail,
+                    } => {
+                        failed_repos.insert(repo.clone());
+                        let msg = format!(
+                            "failed to fetch branch '{}' from remote '{}' in repo '{}': {}",
+                            bare_branch, remote, repo_label, detail
+                        );
+                        if let Some(exp) = sha_opt {
+                            let matched_local = remote_ref_sha
+                                .as_deref()
+                                .filter(|s| sha_matches_in_repo(repo, s, exp))
+                                .or_else(|| {
+                                    local_ref_sha
+                                        .as_deref()
+                                        .filter(|s| sha_matches_in_repo(repo, s, exp))
+                                })
+                                .map(str::to_string);
+                            if let Some(matched) = matched_local {
+                                // Exact cryptographic SHA match already present locally.
+                                (Some(matched), false)
+                            } else if !has_local_branch_ref {
+                                if let Some(local_commit) = local_sha_match {
+                                    // I5: unknown branch label, exact `--sha` commit already present locally.
+                                    return Ok(HeadResolveOutcome::Resolved(ResolvedReviewHead {
+                                        repo_dir: repo.clone(),
+                                        base_hint: cand.base_hint.clone(),
+                                        remote: remote_opt,
+                                        head_sha: local_commit,
+                                        fetched_from_remote: false,
+                                    }));
+                                }
+                                fetch_failures.push(msg);
+                                continue;
+                            } else {
+                                // N4: remote fetch failed while local ref is stale/different —
+                                // classify as fetch failure, NEVER as `GitTargetShaMismatchError`.
+                                let loc = remote_ref_sha
+                                    .as_deref()
+                                    .or(local_ref_sha.as_deref())
+                                    .unwrap_or("-");
+                                fetch_failures.push(format!(
+                                    "{msg} (local ref is at {loc}, could not verify requested SHA '{exp}' against remote)"
+                                ));
+                                (None, false)
+                            }
+                        } else if has_local_branch_ref || spec.repo_hint.is_some() {
+                            // I2: this repo already knows the branch locally (or was explicitly named);
+                            // stop immediately rather than falling through to another repo.
+                            return Err(anyhow::Error::new(GitTargetFetchError(msg)));
+                        } else {
+                            fetch_failures.push(msg);
+                            continue;
+                        }
+                    }
+                };
 
             let Some(head_sha) = resolved_branch_sha else {
                 continue;
@@ -3687,12 +4074,14 @@ fn resolve_review_head_inner(
 
             if let Some(exp) = sha_opt {
                 if !sha_matches_in_repo(repo, &head_sha, exp) {
-                    let extra = fetch_note
-                        .map(|n| format!(" ({n})"))
+                    let local_hint = local_ref_sha
+                        .as_deref()
+                        .filter(|loc| *loc != head_sha && sha_matches_in_repo(repo, loc, exp))
+                        .map(|loc| format!(" (local branch is at {loc}; push first)"))
                         .unwrap_or_default();
                     sha_mismatches.push(format!(
                         "resolved commit {} for branch '{}' in repo '{}' does not match requested SHA '{}'{}",
-                        head_sha, spec.raw, repo_label, exp, extra
+                        head_sha, spec.raw, repo_label, exp, local_hint
                     ));
                     continue;
                 }
@@ -3707,38 +4096,34 @@ fn resolve_review_head_inner(
             }));
         }
 
-        // If no repository had a conflicting branch ref or fetch error (e.g. a branch label for a
-        // deleted/renamed branch), allow resolving an explicit `expected_sha` directly in the
-        // matching candidate repos — still guaranteeing `resolved_head == expected_sha`.
-        if sha_mismatches.is_empty() && fetch_failures.is_empty() && stale_deleted_refs.is_empty() {
+        // If no repository had a conflicting branch ref (e.g., branch label deleted on remote)
+        // and `--sha` is a full 40-hex commit not yet fetched locally, try bounded fetch-by-SHA
+        // within the remaining shared deadline.
+        if sha_mismatches.is_empty() {
             if let Some(exp) = sha_opt {
-                if is_hex_sha_like(exp) {
-                    if let Some(resolved) = resolve_sha_in_repos(
-                        ws,
-                        &repos,
-                        exp,
-                        fetch_timeout,
-                        &mut any_repo_has_remote,
-                        &mut fetch_failures,
-                    ) {
-                        return Ok(HeadResolveOutcome::Resolved(resolved));
-                    }
+                if let Some(resolved) = resolve_sha_in_repos(
+                    ws,
+                    &repos,
+                    exp,
+                    deadline,
+                    total_budget,
+                    &failed_repos,
+                    &mut any_repo_has_remote,
+                    &mut fetch_failures,
+                ) {
+                    return Ok(HeadResolveOutcome::Resolved(resolved));
                 }
             }
         }
     } else if let Some(exp) = sha_opt {
         // SHA-only resolution (no branch specified).
-        if !is_hex_sha_like(exp) {
-            return Err(anyhow::Error::new(GitTargetShaMismatchError(format!(
-                "invalid requested commit SHA '{}' (expected 4-40 hex characters)",
-                exp
-            ))));
-        }
         if let Some(resolved) = resolve_sha_in_repos(
             ws,
             &repos,
             exp,
-            fetch_timeout,
+            deadline,
+            total_budget,
+            &failed_repos,
             &mut any_repo_has_remote,
             &mut fetch_failures,
         ) {
@@ -3750,21 +4135,21 @@ fn resolve_review_head_inner(
         return Err(anyhow::Error::new(GitTargetShaMismatchError(msg)));
     }
     if let Some(msg) = fetch_failures.into_iter().next() {
-        bail!("{msg}");
-    }
-    if let Some(msg) = stale_deleted_refs.into_iter().next() {
-        bail!("{msg}");
+        return Err(anyhow::Error::new(GitTargetFetchError(msg)));
     }
     Ok(HeadResolveOutcome::NotFound {
         any_repo_has_remote,
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn resolve_sha_in_repos(
     ws: &Workspace,
     repos: &[CandidateRepo],
     exp: &str,
-    fetch_timeout: Duration,
+    deadline: Instant,
+    total_budget: Duration,
+    skip_fetch_repos: &HashSet<PathBuf>,
     any_repo_has_remote: &mut bool,
     fetch_failures: &mut Vec<String>,
 ) -> Option<ResolvedReviewHead> {
@@ -3775,39 +4160,45 @@ fn resolve_sha_in_repos(
         if remote_opt.is_some() {
             *any_repo_has_remote = true;
         }
-        if let Some(parsed) = git_rev_parse_commit(repo, exp) {
-            if sha_matches_expected(&parsed, exp) {
-                return Some(ResolvedReviewHead {
-                    repo_dir: repo.clone(),
-                    base_hint: cand.base_hint.clone(),
-                    remote: remote_opt,
-                    head_sha: parsed,
-                    fetched_from_remote: false,
-                });
-            }
+        if let Some(parsed) = local_commit_matching_sha(repo, exp) {
+            return Some(ResolvedReviewHead {
+                repo_dir: repo.clone(),
+                base_hint: cand.base_hint.clone(),
+                remote: remote_opt,
+                head_sha: parsed,
+                fetched_from_remote: false,
+            });
         }
     }
-    // Pass 2: if full 40-hex SHA is missing locally, try bounded fetch-by-SHA from each remote.
+    // Pass 2: if full 40-hex SHA is missing locally, try bounded fetch-by-SHA within the shared deadline.
     if is_strict_commit_sha40(exp) {
         for cand in repos {
+            if skip_fetch_repos.contains(&cand.repo_dir) {
+                continue;
+            }
+            if Instant::now() >= deadline {
+                fetch_failures.push(format!(
+                    "git fetch timed out after {}s total budget",
+                    total_budget.as_secs().max(1)
+                ));
+                break;
+            }
             let repo = &cand.repo_dir;
             let repo_label = repo_display_label(ws, cand);
             let remote_opt = git_resolve_repo_remote(repo, None, None);
             if remote_opt.is_some() {
                 *any_repo_has_remote = true;
             }
-            match git_fetch_sha_bounded(repo, remote_opt.as_deref(), exp, fetch_timeout) {
+            match git_fetch_sha_bounded(repo, remote_opt.as_deref(), exp, deadline, total_budget) {
                 GitFetchOutcome::Fetched { .. } => {
-                    if let Some(parsed) = git_rev_parse_commit(repo, exp) {
-                        if sha_matches_expected(&parsed, exp) {
-                            return Some(ResolvedReviewHead {
-                                repo_dir: repo.clone(),
-                                base_hint: cand.base_hint.clone(),
-                                remote: remote_opt,
-                                head_sha: parsed,
-                                fetched_from_remote: true,
-                            });
-                        }
+                    if let Some(parsed) = local_commit_matching_sha(repo, exp) {
+                        return Some(ResolvedReviewHead {
+                            repo_dir: repo.clone(),
+                            base_hint: cand.base_hint.clone(),
+                            remote: remote_opt,
+                            head_sha: parsed,
+                            fetched_from_remote: true,
+                        });
                     }
                 }
                 GitFetchOutcome::Failed { remote, detail } => {
@@ -3823,25 +4214,211 @@ fn resolve_sha_in_repos(
     None
 }
 
-/// Preflight git fetch + SHA verification invoked by `review::request_review` before inserting a
-/// review record.
+/// OCR dispatch-time resolution when `rv.head_sha` is already pinned (I3):
+/// - Resolves the stored commit object directly locally (`git rev-parse --verify <sha>^{commit}`)
+///   without re-checking the moving branch tip, so pushes while queued never invalidate the review.
+/// - Fetches only if the pinned commit object is missing locally (within the shared deadline).
+/// - Classifies network/fetch outages as `GitTargetFetchError` (`GitTargetUnavailable`), never as
+///   `GitTargetShaMismatchError` (N4).
+fn resolve_pinned_head_for_dispatch(
+    ws: &Workspace,
+    branch_raw: Option<&str>,
+    sha_raw: &str,
+    deadline: Instant,
+    total_budget: Duration,
+) -> Result<ResolvedReviewHead> {
+    let sha = sha_raw.trim();
+    if !is_hex_sha_like(sha) {
+        return Err(anyhow::Error::new(GitTargetShaMismatchError(format!(
+            "invalid stored commit SHA '{}' (expected 4-40 hex characters)",
+            sha
+        ))));
+    }
+    let branch_opt = branch_raw.map(str::trim).filter(|s| !s.is_empty());
+    let parsed_branch = match branch_opt {
+        Some(raw) => Some(parse_branch_spec(raw)?),
+        None => None,
+    };
+    let repos = filter_candidate_repos_by_branch(ws, parsed_branch.as_ref(), branch_opt)?;
+
+    // Pass 1: pinned commit already present locally — zero network calls, never re-check branch tip!
+    for cand in &repos {
+        if let Some(parsed) = local_commit_matching_sha(&cand.repo_dir, sha) {
+            let remote = if let Some(ref sp) = parsed_branch {
+                resolve_repo_remote_and_branch(&cand.repo_dir, sp).0
+            } else {
+                git_resolve_repo_remote(&cand.repo_dir, None, None)
+            };
+            return Ok(ResolvedReviewHead {
+                repo_dir: cand.repo_dir.clone(),
+                base_hint: cand.base_hint.clone(),
+                remote,
+                head_sha: parsed,
+                fetched_from_remote: false,
+            });
+        }
+    }
+
+    // Pass 2: pinned commit missing locally -> fetch branch (and/or SHA) within the shared deadline.
+    let mut tier_branch = Vec::new();
+    let mut tier_rest = Vec::new();
+    for cand in &repos {
+        if parsed_branch
+            .as_ref()
+            .is_some_and(|sp| repo_has_local_branch_ref(&cand.repo_dir, sp))
+        {
+            tier_branch.push(cand);
+        } else {
+            tier_rest.push(cand);
+        }
+    }
+    let ordered: Vec<&CandidateRepo> = tier_branch.into_iter().chain(tier_rest).collect();
+
+    let mut branch_tips_missing_sha: Vec<String> = Vec::new();
+    let mut branch_repo_fetch_failures: Vec<String> = Vec::new();
+    let mut other_fetch_failures: Vec<String> = Vec::new();
+    let mut failed_repos: HashSet<PathBuf> = HashSet::new();
+
+    if let Some(ref spec) = parsed_branch {
+        for cand in &ordered {
+            if Instant::now() >= deadline {
+                other_fetch_failures.push(format!(
+                    "git fetch timed out after {}s total budget",
+                    total_budget.as_secs().max(1)
+                ));
+                break;
+            }
+            let repo = &cand.repo_dir;
+            let repo_label = repo_display_label(ws, cand);
+            let (remote_opt, bare_branch, _) = resolve_repo_remote_and_branch(repo, spec);
+            let knew_branch = repo_has_local_branch_ref(repo, spec);
+
+            let outcome = git_fetch_branch_bounded(
+                repo,
+                remote_opt.as_deref(),
+                &bare_branch,
+                deadline,
+                total_budget,
+            );
+            if let Some(parsed) = local_commit_matching_sha(repo, sha) {
+                return Ok(ResolvedReviewHead {
+                    repo_dir: repo.clone(),
+                    base_hint: cand.base_hint.clone(),
+                    remote: remote_opt,
+                    head_sha: parsed,
+                    fetched_from_remote: matches!(outcome, GitFetchOutcome::Fetched { .. }),
+                });
+            }
+            match outcome {
+                GitFetchOutcome::Fetched { .. } => {
+                    let tip = remote_opt
+                        .as_deref()
+                        .and_then(|r| {
+                            git_rev_parse_commit(repo, &format!("refs/remotes/{r}/{bare_branch}"))
+                        })
+                        .or_else(|| {
+                            git_rev_parse_commit(repo, &format!("refs/heads/{bare_branch}"))
+                        })
+                        .unwrap_or_else(|| "<unknown>".to_string());
+                    branch_tips_missing_sha.push(format!(
+                        "resolved commit {} for branch '{}' in repo '{}' does not match requested SHA '{}'",
+                        tip, spec.raw, repo_label, sha
+                    ));
+                }
+                GitFetchOutcome::Failed { remote, detail } => {
+                    failed_repos.insert(repo.clone());
+                    let msg = format!(
+                        "failed to fetch branch '{}' from remote '{}' in repo '{}': {}",
+                        bare_branch, remote, repo_label, detail
+                    );
+                    if knew_branch || spec.repo_hint.is_some() {
+                        branch_repo_fetch_failures.push(msg);
+                    } else {
+                        other_fetch_failures.push(msg);
+                    }
+                }
+                GitFetchOutcome::NoRemote | GitFetchOutcome::RefNotFound { .. } => {}
+            }
+        }
+    }
+
+    if is_strict_commit_sha40(sha) {
+        for cand in &ordered {
+            if failed_repos.contains(&cand.repo_dir) {
+                continue;
+            }
+            if Instant::now() >= deadline {
+                other_fetch_failures.push(format!(
+                    "git fetch timed out after {}s total budget",
+                    total_budget.as_secs().max(1)
+                ));
+                break;
+            }
+            let repo = &cand.repo_dir;
+            let repo_label = repo_display_label(ws, cand);
+            let remote_opt = git_resolve_repo_remote(repo, None, None);
+            match git_fetch_sha_bounded(repo, remote_opt.as_deref(), sha, deadline, total_budget) {
+                GitFetchOutcome::Fetched { .. } => {
+                    if let Some(parsed) = local_commit_matching_sha(repo, sha) {
+                        return Ok(ResolvedReviewHead {
+                            repo_dir: repo.clone(),
+                            base_hint: cand.base_hint.clone(),
+                            remote: remote_opt,
+                            head_sha: parsed,
+                            fetched_from_remote: true,
+                        });
+                    }
+                }
+                GitFetchOutcome::Failed { remote, detail } => {
+                    other_fetch_failures.push(format!(
+                        "failed to fetch commit '{}' from remote '{}' in repo '{}': {}",
+                        sha, remote, repo_label, detail
+                    ));
+                }
+                GitFetchOutcome::NoRemote | GitFetchOutcome::RefNotFound { .. } => {}
+            }
+        }
+    }
+
+    if let Some(msg) = branch_repo_fetch_failures.into_iter().next() {
+        return Err(anyhow::Error::new(GitTargetFetchError(msg)));
+    }
+    if let Some(msg) = branch_tips_missing_sha.into_iter().next() {
+        return Err(anyhow::Error::new(GitTargetShaMismatchError(msg)));
+    }
+    if let Some(msg) = other_fetch_failures.into_iter().next() {
+        return Err(anyhow::Error::new(GitTargetFetchError(msg)));
+    }
+    bail!(
+        "could not resolve review git target (branch={:?}, sha={:?}) in main repo or submodules",
+        branch_opt,
+        Some(sha)
+    )
+}
+
+/// Preflight git fetch + SHA verification invoked by `review::request_review` and
+/// `merge enqueue --reviewer` before inserting DB rows.
 ///
-/// - Fetches the target branch (or explicit 40-hex SHA) from the resolving repo's configured remote
-///   before resolving the commit head.
-/// - Fails closed whenever an explicit `--sha` does not match the resolved commit, whenever a
-///   repo-qualified branch targets an unknown repo, or whenever a required remote fetch fails.
-/// - Returns `Ok(Some(resolved))` with the canonical 40-hex `head_sha` when a repository resolved
-///   the branch/SHA (allowing `review request` to populate `head_sha` even when `--sha` was omitted).
-/// - Returns `Ok(None)` only for metadata-only requests in remote-less local test workspaces (or
-///   unqualified `--engine peer` requests for branches outside configured repos) where no candidate
-///   repository matched the branch or failed to fetch.
+/// - Uses one shared wall-clock deadline across all candidate fetches (I5).
+/// - Fails closed on genuine SHA mismatch, unpushed local-ahead/diverged branch without `--sha`
+///   (I1), stale deleted tracking ref without `--sha` (I2), and invalid branch ref syntax (N5).
+/// - Under explicit `--engine peer`, degrades pure remote network/fetch errors (I5) and
+///   unconfigured external repo qualifiers (N3) into warnings so manual peer reviews proceed.
+/// - Refreshes the resolving repo's default base ref best-effort within the same deadline when a
+///   branch was fetched so subsequent OCR dispatch requires zero network fetches.
 pub(crate) fn preflight_review_git_head(
     ws: &Workspace,
     branch_raw: Option<&str>,
     sha_raw: Option<&str>,
     engine_pref: &str,
-) -> Result<Option<ResolvedReviewHead>> {
-    preflight_review_git_head_with_timeout(ws, branch_raw, sha_raw, engine_pref, DEFAULT_GIT_FETCH_TIMEOUT)
+) -> Result<PreflightReviewHead> {
+    preflight_review_git_head_with_timeout(
+        ws,
+        branch_raw,
+        sha_raw,
+        engine_pref,
+        DEFAULT_GIT_FETCH_TIMEOUT,
+    )
 }
 
 fn preflight_review_git_head_with_timeout(
@@ -3850,16 +4427,33 @@ fn preflight_review_git_head_with_timeout(
     sha_raw: Option<&str>,
     engine_pref: &str,
     fetch_timeout: Duration,
-) -> Result<Option<ResolvedReviewHead>> {
+) -> Result<PreflightReviewHead> {
+    let deadline = Instant::now() + fetch_timeout;
     let has_repo_hint = branch_raw
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .is_some_and(|b| b.contains(':'));
-    match resolve_review_head_inner(ws, branch_raw, sha_raw, fetch_timeout)? {
-        HeadResolveOutcome::Resolved(resolved) => Ok(Some(resolved)),
-        HeadResolveOutcome::NotFound {
+    match resolve_review_head_for_request(ws, branch_raw, sha_raw, deadline, fetch_timeout) {
+        Ok(HeadResolveOutcome::Resolved(resolved)) => {
+            if resolved.fetched_from_remote {
+                if let Some(ref remote) = resolved.remote {
+                    git_refresh_base_ref_best_effort(
+                        &resolved.repo_dir,
+                        remote,
+                        resolved.base_hint.as_deref(),
+                        deadline,
+                        fetch_timeout,
+                    );
+                }
+            }
+            Ok(PreflightReviewHead {
+                resolved: Some(resolved),
+                warnings: Vec::new(),
+            })
+        }
+        Ok(HeadResolveOutcome::NotFound {
             any_repo_has_remote,
-        } => {
+        }) => {
             if engine_pref == "ocr"
                 || has_repo_hint
                 || (any_repo_has_remote && engine_pref != "peer")
@@ -3870,7 +4464,23 @@ fn preflight_review_git_head_with_timeout(
                     sha_raw
                 );
             }
-            Ok(None)
+            Ok(PreflightReviewHead {
+                resolved: None,
+                warnings: Vec::new(),
+            })
+        }
+        Err(e) => {
+            if engine_pref == "peer"
+                && (e.downcast_ref::<GitTargetFetchError>().is_some()
+                    || e.downcast_ref::<UnknownRepoQualifierError>().is_some())
+            {
+                Ok(PreflightReviewHead {
+                    resolved: None,
+                    warnings: vec![format!("Git preflight skipped under --engine peer: {e}")],
+                })
+            } else {
+                Err(e)
+            }
         }
     }
 }
@@ -3895,12 +4505,24 @@ fn resolve_git_review_target_impl(
     rv: &ReviewRecord,
     fetch_timeout: Duration,
 ) -> Result<GitReviewTarget> {
+    let deadline = Instant::now() + fetch_timeout;
+
     if let Some(base) = rv.base_sha.as_deref() {
         if rv.kind != "code" || rv.merge_id.is_some() {
             bail!("invalid explicit review scope");
         }
-        let head = rv.head_sha.as_deref().ok_or_else(|| anyhow::anyhow!("explicit review head missing"))?;
-        let mut target = resolve_exact_git_review_target(ws, base, head)?;
+        let head = rv
+            .head_sha
+            .as_deref()
+            .ok_or_else(|| anyhow::anyhow!("explicit review head missing"))?;
+        let mut target = resolve_exact_git_review_target_with_deadline(
+            ws,
+            base,
+            head,
+            rv.branch.as_deref(),
+            deadline,
+            fetch_timeout,
+        )?;
         if let Some(conn) = conn_opt {
             apply_delta_followup(ws, conn, rv, base, &mut target);
         }
@@ -3908,54 +4530,76 @@ fn resolve_git_review_target_impl(
     }
 
     let branch = rv.branch.as_deref().map(str::trim).filter(|s| !s.is_empty());
-    let sha_hint = rv.head_sha.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    let sha_hint = rv
+        .head_sha
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
 
-    let resolved = match resolve_review_head_inner(ws, branch, sha_hint, fetch_timeout)? {
-        HeadResolveOutcome::Resolved(r) => r,
-        HeadResolveOutcome::NotFound { .. } => {
-            bail!(
-                "could not resolve review git target (branch={:?}, sha={:?}) in main repo or submodules",
-                branch,
-                sha_hint
-            );
+    // I3: when `rv.head_sha` is already pinned, resolve that commit object directly without
+    // re-checking the moving branch tip; only fall back to branch resolution when `head_sha` is absent.
+    let resolved = if let Some(sha) = sha_hint {
+        resolve_pinned_head_for_dispatch(ws, branch, sha, deadline, fetch_timeout)?
+    } else {
+        match resolve_review_head_for_request(ws, branch, None, deadline, fetch_timeout)? {
+            HeadResolveOutcome::Resolved(r) => r,
+            HeadResolveOutcome::NotFound { .. } => {
+                bail!(
+                    "could not resolve review git target (branch={:?}, sha={:?}) in main repo or submodules",
+                    branch,
+                    sha_hint
+                );
+            }
         }
     };
 
     let repo_dir = resolved.repo_dir;
     let head_sha = resolved.head_sha;
 
+    let mut base_ref_opt = git_default_base_ref(
+        &repo_dir,
+        resolved.base_hint.as_deref(),
+        resolved.remote.as_deref(),
+    );
+    let mut mb_opt = base_ref_opt
+        .as_deref()
+        .and_then(|b| git_merge_base(&repo_dir, b, &head_sha));
+
     if let Some(ref remote) = resolved.remote {
-        if resolved.fetched_from_remote {
+        if resolved.fetched_from_remote || base_ref_opt.is_none() || mb_opt.is_none() {
             git_refresh_base_ref_best_effort(
                 &repo_dir,
                 remote,
                 resolved.base_hint.as_deref(),
+                deadline,
                 fetch_timeout,
             );
+            base_ref_opt = git_default_base_ref(
+                &repo_dir,
+                resolved.base_hint.as_deref(),
+                resolved.remote.as_deref(),
+            );
+            mb_opt = base_ref_opt
+                .as_deref()
+                .and_then(|b| git_merge_base(&repo_dir, b, &head_sha));
         }
     }
 
-    if let Some(base_ref) = git_default_base_ref(
-        &repo_dir,
-        resolved.base_hint.as_deref(),
-        resolved.remote.as_deref(),
-    ) {
-        if let Some(mb) = git_merge_base(&repo_dir, &base_ref, &head_sha) {
-            if mb != head_sha {
-                let mut target = GitReviewTarget {
-                    repo_dir,
-                    base_ref: Some(mb),
-                    head_ref: head_sha,
-                    single_commit: None,
-                    delta_from_review_id: None,
-                    delta_mode: None,
-                    extra_excludes: Vec::new(),
-                };
-                if let Some(conn) = conn_opt {
-                    apply_delta_followup(ws, conn, rv, &base_ref, &mut target);
-                }
-                return Ok(target);
+    if let (Some(base_ref), Some(mb)) = (base_ref_opt, mb_opt) {
+        if mb != head_sha {
+            let mut target = GitReviewTarget {
+                repo_dir,
+                base_ref: Some(mb),
+                head_ref: head_sha,
+                single_commit: None,
+                delta_from_review_id: None,
+                delta_mode: None,
+                extra_excludes: Vec::new(),
+            };
+            if let Some(conn) = conn_opt {
+                apply_delta_followup(ws, conn, rv, &base_ref, &mut target);
             }
+            return Ok(target);
         }
     }
 
@@ -10858,8 +11502,13 @@ model = "sol"
         git(&["commit", "-m", "branch advances"]);
         let advanced = git(&["rev-parse", "HEAD"]);
 
-        // Once `stack` has advanced to `advanced`, a non-exact review pinning stale `head` fails closed,
-        // while an explicit `--base base --sha tip` review still pins the exact historical range.
+        // Once `stack` has advanced to `advanced`:
+        // - The already-pinned `prior` review still resolves `integration..head` directly at dispatch (I3).
+        // - A brand-new non-exact review pinning stale `head` fails closed at request time.
+        // - An explicit `--base base --sha tip` review still pins the exact historical range.
+        let prior_target = resolve_git_review_target(&ws, &prior).unwrap();
+        assert_eq!(prior_target.base_ref.as_deref(), Some(integration.as_str()));
+        assert_eq!(prior_target.head_ref, head);
         assert!(request("code", None, None, Some(&head)).is_err());
         let exact = request("code", None, Some(&base), Some(&tip)).unwrap().reviews.remove(0);
         let exact = review::get_review(&conn, exact.id).unwrap();
@@ -13333,7 +13982,30 @@ model = "opus"
         assert_eq!(rem.explicit_remote.as_deref(), Some("upstream"));
         assert_eq!(rem.branch_name, "work/foo");
 
-        for bad in ["", "repo:", ":branch", "-bad", "repo:--upload-pack=x", "a:b:c", "work/a..b"] {
+        for bad in [
+            "",
+            "repo:",
+            ":branch",
+            "-bad",
+            "repo:--upload-pack=x",
+            "a:b:c",
+            "work/a..b",
+            "work/*",
+            "work/?",
+            "work/[a]",
+            "work/a~1",
+            "work/a^2",
+            "work/a@{0}",
+            "work/.hidden",
+            "work/a.lock",
+            "work/a.",
+            "work//a",
+            "/work/a",
+            "work/a/",
+            "@",
+            "HEAD",
+            "work/a b",
+        ] {
             assert!(parse_branch_spec(bad).is_err(), "expected invalid branch spec '{bad}' to fail");
         }
 
@@ -13350,7 +14022,10 @@ model = "opus"
             vec!["sparkinfer-glmrt".to_string(), "tpurtell/sparkinfer-glmrt".to_string()]
         );
 
-        let parsed_gm = parse_gitmodules_entries(
+        let gm_tmp = tempfile::tempdir().unwrap();
+        let gm_path = gm_tmp.path().join(".gitmodules");
+        fs::write(
+            &gm_path,
             r#"
 # comment
 [submodule "third_party/sparkinfer"]
@@ -13361,7 +14036,9 @@ model = "opus"
     path = peerswarm
     url = https://github.com/tpurtell/peerswarm.git
 "#,
-        );
+        )
+        .unwrap();
+        let parsed_gm = read_gitmodules_entries(&gm_path);
         assert_eq!(parsed_gm.len(), 2);
         assert_eq!(parsed_gm[0].name.as_deref(), Some("third_party/sparkinfer"));
         assert_eq!(parsed_gm[0].path.as_deref(), Some("third_party/sparkinfer"));
@@ -13369,11 +14046,24 @@ model = "opus"
         assert_eq!(parsed_gm[1].path.as_deref(), Some("peerswarm"));
     }
 
-    #[test]
-    fn test_submodule_stale_ref_fetches_before_resolving_range_and_fails_closed_on_sha_mismatch() {
-        crate::tmux::enable_process_test_tmux_isolation();
-        let tmp = tempfile::tempdir().unwrap();
-        let git_in = |dir: &Path, args: &[&str]| -> String {
+    struct SubmoduleTestEnv {
+        tmp: tempfile::TempDir,
+        main_bare: PathBuf,
+        sub_bare: PathBuf,
+        main_pusher: PathBuf,
+        sub_pusher: PathBuf,
+        ws_root: PathBuf,
+        sub_checkout: PathBuf,
+        main_base: String,
+        sub_base: String,
+        invoked_flag: PathBuf,
+        argv_log: PathBuf,
+        ws: Workspace,
+        conn: Connection,
+    }
+
+    impl SubmoduleTestEnv {
+        fn git(dir: &Path, args: &[&str]) -> String {
             let out = Command::new("git")
                 .args(["-C", &dir.to_string_lossy()])
                 .args(args)
@@ -13391,107 +14081,102 @@ model = "opus"
                 String::from_utf8_lossy(&out.stderr)
             );
             String::from_utf8_lossy(&out.stdout).trim().to_string()
-        };
+        }
 
-        // 1. Bare remotes: main repo (`cuteafd.git`) and submodule (`tpurtell/sparkinfer-glmrt.git`).
-        let main_bare = tmp.path().join("remotes/tpurtell/cuteafd.git");
-        let sub_bare = tmp.path().join("remotes/tpurtell/sparkinfer-glmrt.git");
-        fs::create_dir_all(&main_bare).unwrap();
-        fs::create_dir_all(&sub_bare).unwrap();
-        git_in(&main_bare, &["init", "--bare", "-b", "dev"]);
-        git_in(&sub_bare, &["init", "--bare", "-b", "master"]);
+        fn new(ocr_enabled: bool, fake_ocr_succeeds: bool) -> Self {
+            crate::tmux::enable_process_test_tmux_isolation();
+            let tmp = tempfile::tempdir().unwrap();
+            let main_bare = tmp.path().join("remotes/tpurtell/cuteafd.git");
+            let sub_bare = tmp.path().join("remotes/tpurtell/sparkinfer-glmrt.git");
+            fs::create_dir_all(&main_bare).unwrap();
+            fs::create_dir_all(&sub_bare).unwrap();
+            Self::git(&main_bare, &["init", "--bare", "-b", "dev"]);
+            Self::git(&sub_bare, &["init", "--bare", "-b", "master"]);
 
-        // 2. Seed submodule remote with base commit `sub_base` on `master`.
-        let sub_pusher = tmp.path().join("sub-pusher");
-        fs::create_dir_all(&sub_pusher).unwrap();
-        git_in(tmp.path(), &["clone", "-q", &sub_bare.to_string_lossy(), &sub_pusher.to_string_lossy()]);
-        git_in(&sub_pusher, &["checkout", "-B", "master"]);
-        fs::write(sub_pusher.join("kernel.py"), "def k(): return 1\n").unwrap();
-        git_in(&sub_pusher, &["add", "kernel.py"]);
-        git_in(&sub_pusher, &["commit", "-m", "sub base"]);
-        let sub_base = git_in(&sub_pusher, &["rev-parse", "HEAD"]);
-        git_in(&sub_pusher, &["push", "-q", "-u", "origin", "master"]);
+            let sub_pusher = tmp.path().join("sub-pusher");
+            Self::git(tmp.path(), &["clone", "-q", &sub_bare.to_string_lossy(), &sub_pusher.to_string_lossy()]);
+            Self::git(&sub_pusher, &["checkout", "-B", "master"]);
+            fs::write(sub_pusher.join("kernel.py"), "def k(): return 1\n").unwrap();
+            Self::git(&sub_pusher, &["add", "kernel.py"]);
+            Self::git(&sub_pusher, &["commit", "-m", "sub base"]);
+            let sub_base = Self::git(&sub_pusher, &["rev-parse", "HEAD"]);
+            Self::git(&sub_pusher, &["push", "-q", "-u", "origin", "master"]);
 
-        // 3. Seed main repo remote + attach real submodule `third_party/sparkinfer`.
-        let main_seed = tmp.path().join("main-seed");
-        fs::create_dir_all(&main_seed).unwrap();
-        git_in(tmp.path(), &["clone", "-q", &main_bare.to_string_lossy(), &main_seed.to_string_lossy()]);
-        git_in(&main_seed, &["checkout", "-B", "dev"]);
-        fs::write(main_seed.join("README.md"), "# main\n").unwrap();
-        git_in(&main_seed, &["add", "README.md"]);
-        git_in(&main_seed, &["commit", "-m", "main base"]);
-        git_in(
-            &main_seed,
-            &[
-                "-c",
-                "protocol.file.allow=always",
-                "submodule",
-                "add",
-                "-b",
-                "master",
-                &sub_bare.to_string_lossy(),
-                "third_party/sparkinfer",
-            ],
-        );
-        git_in(&main_seed, &["commit", "-m", "add sparkinfer submodule"]);
-        git_in(&main_seed, &["push", "-q", "-u", "origin", "dev"]);
+            let main_pusher = tmp.path().join("main-pusher");
+            Self::git(tmp.path(), &["clone", "-q", &main_bare.to_string_lossy(), &main_pusher.to_string_lossy()]);
+            Self::git(&main_pusher, &["checkout", "-B", "dev"]);
+            fs::write(main_pusher.join("README.md"), "# main\n").unwrap();
+            Self::git(&main_pusher, &["add", "README.md"]);
+            Self::git(&main_pusher, &["commit", "-m", "main base"]);
+            Self::git(
+                &main_pusher,
+                &[
+                    "-c",
+                    "protocol.file.allow=always",
+                    "submodule",
+                    "add",
+                    "-b",
+                    "master",
+                    &sub_bare.to_string_lossy(),
+                    "third_party/sparkinfer",
+                ],
+            );
+            Self::git(&main_pusher, &["commit", "-m", "add sparkinfer submodule"]);
+            let main_base = Self::git(&main_pusher, &["rev-parse", "HEAD"]);
+            Self::git(&main_pusher, &["push", "-q", "-u", "origin", "dev"]);
 
-        // 4. Create the workspace clone with initialized submodule.
-        let ws_root = tmp.path().join("ws");
-        git_in(
-            tmp.path(),
-            &[
-                "-c",
-                "protocol.file.allow=always",
-                "clone",
-                "-q",
-                "--recurse-submodules",
-                &main_bare.to_string_lossy(),
-                &ws_root.to_string_lossy(),
-            ],
-        );
-        let sub_checkout = ws_root.join("third_party/sparkinfer");
-        assert!(sub_checkout.join(".git").exists());
+            let ws_root = tmp.path().join("ws");
+            Self::git(
+                tmp.path(),
+                &[
+                    "-c",
+                    "protocol.file.allow=always",
+                    "clone",
+                    "-q",
+                    "--recurse-submodules",
+                    &main_bare.to_string_lossy(),
+                    &ws_root.to_string_lossy(),
+                ],
+            );
+            let sub_checkout = ws_root.join("third_party/sparkinfer");
+            assert!(sub_checkout.join(".git").exists());
 
-        // 5. Pusher creates `work/claude/fitq-q-802` at `sha_r1`, and submodule fetches it once.
-        git_in(&sub_pusher, &["checkout", "-b", "work/claude/fitq-q-802"]);
-        fs::write(sub_pusher.join("kernel.py"), "def k(): return 2\n").unwrap();
-        git_in(&sub_pusher, &["add", "kernel.py"]);
-        git_in(&sub_pusher, &["commit", "-m", "r1 commit"]);
-        let sha_r1 = git_in(&sub_pusher, &["rev-parse", "HEAD"]);
-        git_in(&sub_pusher, &["push", "-q", "-u", "origin", "work/claude/fitq-q-802"]);
+            let fake_ocr = tmp.path().join("fake-ocr.sh");
+            let invoked_flag = tmp.path().join("ocr-invoked");
+            let argv_log = tmp.path().join("ocr-argv.log");
+            let script = if fake_ocr_succeeds {
+                format!(
+                    r#"#!/bin/sh
+set -eu
+touch "{marker}"
+printf '%s\n' "$@" > "{argv}"
+OUT=""
+while [ "$#" -gt 0 ]; do
+  if [ "$1" = "--output" ]; then
+    shift
+    OUT="$1"
+  fi
+  shift
+done
+cat > "$OUT" <<'JSON'
+{{"status":"complete","message":"Looks good","summary":{{"files_reviewed":1,"comments":0,"total_tokens":100,"input_tokens":80,"output_tokens":20}},"comments":[]}}
+JSON
+"#,
+                    marker = invoked_flag.display(),
+                    argv = argv_log.display(),
+                )
+            } else {
+                format!("#!/bin/sh\ntouch '{}'\nexit 1\n", invoked_flag.display())
+            };
+            fs::write(&fake_ocr, script).unwrap();
+            fs::set_permissions(&fake_ocr, fs::Permissions::from_mode(0o755)).unwrap();
+            let key_file = tmp.path().join("ocr.key");
+            fs::write(&key_file, "sk-or-test-key-813\n").unwrap();
 
-        git_in(&sub_checkout, &["fetch", "-q", "origin", "work/claude/fitq-q-802"]);
-        assert_eq!(
-            git_in(&sub_checkout, &["rev-parse", "refs/remotes/origin/work/claude/fitq-q-802"]),
-            sha_r1
-        );
-
-        // 6. Pusher advances `work/claude/fitq-q-802` to `sha_r2` (and does NOT touch `sub_checkout`!).
-        //    `sub_checkout` now has a STALE `origin/work/claude/fitq-q-802` pointing at `sha_r1`!
-        fs::write(sub_pusher.join("fix_r2.py"), "def fix_r2(): return 42\n").unwrap();
-        git_in(&sub_pusher, &["add", "fix_r2.py"]);
-        git_in(&sub_pusher, &["commit", "-m", "r2 fix"]);
-        let sha_r2 = git_in(&sub_pusher, &["rev-parse", "HEAD"]);
-        git_in(&sub_pusher, &["push", "-q", "origin", "work/claude/fitq-q-802"]);
-        assert_eq!(
-            git_in(&sub_checkout, &["rev-parse", "refs/remotes/origin/work/claude/fitq-q-802"]),
-            sha_r1,
-            "precondition: submodule remote-tracking ref must be stale at sha_r1"
-        );
-
-        // Configure workspace + fake OCR binary.
-        let fake_ocr = tmp.path().join("fake-ocr.sh");
-        let invoked_flag = tmp.path().join("ocr-invoked");
-        fs::write(&fake_ocr, format!("#!/bin/sh\ntouch '{}'\nexit 1\n", invoked_flag.display())).unwrap();
-        fs::set_permissions(&fake_ocr, fs::Permissions::from_mode(0o755)).unwrap();
-        let key_file = tmp.path().join("ocr.key");
-        fs::write(&key_file, "sk-or-test-key-813\n").unwrap();
-
-        fs::write(
-            ws_root.join("peerswarm.toml"),
-            format!(
-                r#"
+            fs::write(
+                ws_root.join("peerswarm.toml"),
+                format!(
+                    r#"
 [project]
 name = "sub-fetch-test"
 integration_branch = "dev"
@@ -13499,7 +14184,7 @@ state_dir = "peerswarm.state"
 master = "agy"
 
 [ocr]
-enabled = true
+enabled = {enabled}
 binary = "{bin}"
 api_key_env = ""
 api_key_file = "{key}"
@@ -13522,151 +14207,53 @@ cli = "codex"
 vendor = "openai"
 model = "sol"
 "#,
-                bin = fake_ocr.display(),
-                key = key_file.display(),
-            ),
-        )
-        .unwrap();
-
-        let ws = Workspace::load_from_root(ws_root.clone()).unwrap();
-        fs::create_dir_all(&ws.work_dir).unwrap();
-        let conn = db::open_workspace_db(&ws).unwrap();
-        record_worker_heartbeat(&conn);
-
-        // A. `review::request_review` with NEW `sha_r2` automatically fetches `third_party/sparkinfer`
-        //    and succeeds with `head_sha == sha_r2`; `resolve_git_review_target` diffs `sub_base..sha_r2`!
-        let req_r2 = review::request_review(
-            &ws,
-            &conn,
-            review::RequestReviewInput {
-                kind: "code",
-                author_peer: "claude",
-                reviewer_spec: "codex",
-                requested_tier: "standard",
-                merge_id: None,
-                item_id: None,
-                branch: Some("work/claude/fitq-q-802"),
-                head_sha: Some(&sha_r2),
-                base_sha: None,
-                artifact_path: None,
-                summary: "R2 submodule review",
-                engine: "auto",
-                send_mail: false,
-                no_probe: true,
-            },
-        )
-        .unwrap();
-        let rv_r2 = &req_r2.reviews[0];
-        assert_eq!(rv_r2.head_sha.as_deref(), Some(sha_r2.as_str()));
-        let target_r2 = resolve_git_review_target(&ws, rv_r2).unwrap();
-        assert_eq!(
-            fs::canonicalize(&target_r2.repo_dir).unwrap(),
-            fs::canonicalize(&sub_checkout).unwrap()
-        );
-        assert_eq!(target_r2.base_ref.as_deref(), Some(sub_base.as_str()));
-        assert_eq!(target_r2.head_ref, sha_r2);
-        assert!(git_diff_files(&target_r2.repo_dir, &sub_base, &sha_r2).contains(&"fix_r2.py".to_string()));
-
-        // B. Pusher advances `work/claude/fitq-q-802` to `sha_r3` (submodule stale at `sha_r2`).
-        //    `review::request_review` with OMITTED `--sha` (None) fetches `sha_r3` and populates `head_sha`!
-        fs::write(sub_pusher.join("fix_r3.py"), "def fix_r3(): return 99\n").unwrap();
-        git_in(&sub_pusher, &["add", "fix_r3.py"]);
-        git_in(&sub_pusher, &["commit", "-m", "r3 fix"]);
-        let sha_r3 = git_in(&sub_pusher, &["rev-parse", "HEAD"]);
-        git_in(&sub_pusher, &["push", "-q", "origin", "work/claude/fitq-q-802"]);
-        assert_eq!(
-            git_in(&sub_checkout, &["rev-parse", "refs/remotes/origin/work/claude/fitq-q-802"]),
-            sha_r2,
-            "precondition: submodule remote-tracking ref must be stale at sha_r2"
-        );
-
-        let req_r3 = review::request_review(
-            &ws,
-            &conn,
-            review::RequestReviewInput {
-                kind: "code",
-                author_peer: "claude",
-                reviewer_spec: "codex",
-                requested_tier: "standard",
-                merge_id: None,
-                item_id: None,
-                branch: Some("tpurtell/sparkinfer-glmrt:work/claude/fitq-q-802"),
-                head_sha: None,
-                base_sha: None,
-                artifact_path: None,
-                summary: "R3 omitted sha with repo qualifier",
-                engine: "auto",
-                send_mail: false,
-                no_probe: true,
-            },
-        )
-        .unwrap();
-        assert_eq!(
-            req_r3.reviews[0].head_sha.as_deref(),
-            Some(sha_r3.as_str()),
-            "omitted --sha must record freshly fetched submodule head SHA"
-        );
-        let target_r3 = resolve_git_review_target(&ws, &req_r3.reviews[0]).unwrap();
-        assert_eq!(target_r3.head_ref, sha_r3);
-
-        // C. Abbreviated unambiguous `--sha` matches and normalizes to full 40-hex SHA.
-        let req_abbrev = review::request_review(
-            &ws,
-            &conn,
-            review::RequestReviewInput {
-                kind: "code",
-                author_peer: "claude",
-                reviewer_spec: "codex",
-                requested_tier: "standard",
-                merge_id: None,
-                item_id: None,
-                branch: Some("third_party/sparkinfer:work/claude/fitq-q-802"),
-                head_sha: Some(&sha_r3[..10]),
-                base_sha: None,
-                artifact_path: None,
-                summary: "Abbreviated SHA check",
-                engine: "auto",
-                send_mail: false,
-                no_probe: true,
-            },
-        )
-        .unwrap();
-        assert_eq!(req_abbrev.reviews[0].head_sha.as_deref(), Some(sha_r3.as_str()));
-
-        // D. Unknown repo qualifier fails closed.
-        let bad_repo_err = review::request_review(
-            &ws,
-            &conn,
-            review::RequestReviewInput {
-                kind: "code",
-                author_peer: "claude",
-                reviewer_spec: "codex",
-                requested_tier: "standard",
-                merge_id: None,
-                item_id: None,
-                branch: Some("unknown/repo:work/claude/fitq-q-802"),
-                head_sha: Some(&sha_r3),
-                base_sha: None,
-                artifact_path: None,
-                summary: "Unknown repo qualifier",
-                engine: "auto",
-                send_mail: false,
-                no_probe: true,
-            },
-        )
-        .unwrap_err();
-        assert!(bad_repo_err.to_string().contains("unknown repository qualifier"), "{bad_repo_err}");
-
-        // E. Fail closed on mismatched `--sha` in `request_review`:
-        //    both stale historical SHA (`sha_r1`) AND unpushed/nonexistent SHA (`missing_sha`)!
-        let count_before: i64 = conn
-            .query_row("SELECT COUNT(*) FROM reviews", [], |r| r.get(0))
+                    enabled = ocr_enabled,
+                    bin = fake_ocr.display(),
+                    key = key_file.display(),
+                ),
+            )
             .unwrap();
-        let missing_sha = "ffffffffffffffffffffffffffffffffffffffff";
-        for bad_sha in [sha_r1.as_str(), missing_sha] {
-            let err = review::request_review(
-                &ws,
-                &conn,
+
+            let ws = Workspace::load_from_root(ws_root.clone()).unwrap();
+            fs::create_dir_all(&ws.work_dir).unwrap();
+            let conn = db::open_workspace_db(&ws).unwrap();
+            if ocr_enabled {
+                record_worker_heartbeat(&conn);
+            }
+            Self {
+                tmp,
+                main_bare,
+                sub_bare,
+                main_pusher,
+                sub_pusher,
+                ws_root,
+                sub_checkout,
+                main_base,
+                sub_base,
+                invoked_flag,
+                argv_log,
+                ws,
+                conn,
+            }
+        }
+
+        fn commit_file(dir: &Path, filename: &str, content: &str, msg: &str) -> String {
+            fs::write(dir.join(filename), content).unwrap();
+            Self::git(dir, &["add", filename]);
+            Self::git(dir, &["commit", "-m", msg]);
+            Self::git(dir, &["rev-parse", "HEAD"])
+        }
+
+        fn req(
+            &self,
+            branch: Option<&str>,
+            head_sha: Option<&str>,
+            base_sha: Option<&str>,
+            engine: &str,
+        ) -> Result<review::RequestReviewResult> {
+            review::request_review(
+                &self.ws,
+                &self.conn,
                 review::RequestReviewInput {
                     kind: "code",
                     author_peer: "claude",
@@ -13674,46 +14261,101 @@ model = "sol"
                     requested_tier: "standard",
                     merge_id: None,
                     item_id: None,
-                    branch: Some("work/claude/fitq-q-802"),
-                    head_sha: Some(bad_sha),
-                    base_sha: None,
+                    branch,
+                    head_sha,
+                    base_sha,
                     artifact_path: None,
-                    summary: "Mismatched SHA must fail closed",
-                    engine: "auto",
+                    summary: "test review",
+                    engine,
                     send_mail: false,
                     no_probe: true,
                 },
             )
+        }
+    }
+
+    #[test]
+    fn test_submodule_stale_ref_fetches_before_resolving_range_and_fails_closed_on_sha_mismatch() {
+        let env = SubmoduleTestEnv::new(true, false);
+
+        // Pusher creates `work/claude/fitq-q-802` at `sha_r1`, and submodule fetches it once.
+        SubmoduleTestEnv::git(&env.sub_pusher, &["checkout", "-b", "work/claude/fitq-q-802"]);
+        let sha_r1 = SubmoduleTestEnv::commit_file(&env.sub_pusher, "kernel.py", "def k(): return 2\n", "r1");
+        SubmoduleTestEnv::git(&env.sub_pusher, &["push", "-q", "-u", "origin", "work/claude/fitq-q-802"]);
+        SubmoduleTestEnv::git(&env.sub_checkout, &["fetch", "-q", "origin", "work/claude/fitq-q-802"]);
+
+        // Pusher advances to `sha_r2`; submodule tracking ref remains stale at `sha_r1`.
+        let sha_r2 = SubmoduleTestEnv::commit_file(&env.sub_pusher, "fix_r2.py", "def fix_r2(): return 42\n", "r2");
+        SubmoduleTestEnv::git(&env.sub_pusher, &["push", "-q", "origin", "work/claude/fitq-q-802"]);
+        assert_eq!(
+            SubmoduleTestEnv::git(&env.sub_checkout, &["rev-parse", "refs/remotes/origin/work/claude/fitq-q-802"]),
+            sha_r1
+        );
+
+        // A. New `sha_r2` auto-fetches submodule and resolves `sub_base..sha_r2`.
+        let req_r2 = env.req(Some("work/claude/fitq-q-802"), Some(&sha_r2), None, "auto").unwrap();
+        let rv_r2 = &req_r2.reviews[0];
+        assert_eq!(rv_r2.head_sha.as_deref(), Some(sha_r2.as_str()));
+        let target_r2 = resolve_git_review_target(&env.ws, rv_r2).unwrap();
+        assert_eq!(fs::canonicalize(&target_r2.repo_dir).unwrap(), fs::canonicalize(&env.sub_checkout).unwrap());
+        assert_eq!(target_r2.base_ref.as_deref(), Some(env.sub_base.as_str()));
+        assert_eq!(target_r2.head_ref, sha_r2);
+        assert!(git_diff_files(&target_r2.repo_dir, &env.sub_base, &sha_r2).contains(&"fix_r2.py".to_string()));
+
+        // B. Pusher advances to `sha_r3`; omitted `--sha` with repo qualifier fetches & stores `sha_r3`.
+        let sha_r3 = SubmoduleTestEnv::commit_file(&env.sub_pusher, "fix_r3.py", "def fix_r3(): return 99\n", "r3");
+        SubmoduleTestEnv::git(&env.sub_pusher, &["push", "-q", "origin", "work/claude/fitq-q-802"]);
+        let req_r3 = env
+            .req(Some("tpurtell/sparkinfer-glmrt:work/claude/fitq-q-802"), None, None, "auto")
+            .unwrap();
+        assert_eq!(req_r3.reviews[0].head_sha.as_deref(), Some(sha_r3.as_str()));
+        assert_eq!(resolve_git_review_target(&env.ws, &req_r3.reviews[0]).unwrap().head_ref, sha_r3);
+
+        // C. Abbreviated unambiguous `--sha` matches and normalizes to full 40-hex SHA.
+        let req_abbrev = env
+            .req(Some("third_party/sparkinfer:work/claude/fitq-q-802"), Some(&sha_r3[..10]), None, "auto")
+            .unwrap();
+        assert_eq!(req_abbrev.reviews[0].head_sha.as_deref(), Some(sha_r3.as_str()));
+
+        // D. Unknown repo qualifier fails closed under `auto`.
+        let bad_repo_err = env
+            .req(Some("unknown/repo:work/claude/fitq-q-802"), Some(&sha_r3), None, "auto")
             .unwrap_err();
+        assert!(bad_repo_err.to_string().contains("unknown repository qualifier"), "{bad_repo_err}");
+
+        // E. Fail closed on mismatched `--sha` at request time (`sha_r1` and `missing_sha`).
+        let count_before: i64 = env.conn.query_row("SELECT COUNT(*) FROM reviews", [], |r| r.get(0)).unwrap();
+        let missing_sha = "ffffffffffffffffffffffffffffffffffffffff";
+        for bad_sha in [sha_r1.as_str(), missing_sha] {
+            let err = env.req(Some("work/claude/fitq-q-802"), Some(bad_sha), None, "auto").unwrap_err();
             let msg = err.to_string();
             assert!(msg.contains(&sha_r3), "error must include resolved SHA {sha_r3}: {msg}");
             assert!(msg.contains(bad_sha), "error must include expected SHA {bad_sha}: {msg}");
             assert!(msg.contains("third_party/sparkinfer"), "error must include repo path: {msg}");
         }
-        let count_after: i64 = conn
-            .query_row("SELECT COUNT(*) FROM reviews", [], |r| r.get(0))
-            .unwrap();
+        let count_after: i64 = env.conn.query_row("SELECT COUNT(*) FROM reviews", [], |r| r.get(0)).unwrap();
         assert_eq!(count_before, count_after, "failed requests must insert zero review rows");
 
-        // F. Fail closed on mismatched `head_sha` during OCR scope resolution & `execute_ocr_review`:
-        //    refuses to launch `ocr` binary and falls back cleanly with `GitTargetShaMismatch`!
+        // F. Nonexistent `head_sha` in DB row fails closed at OCR dispatch with `GitTargetShaMismatch`
+        //    without launching the OCR binary.
         let now = now_iso();
-        conn.execute(
-            "INSERT INTO reviews (kind, author_peer, reviewer_peer, requested_tier, branch, head_sha, round, status, summary, review_engine, ocr_status, created_at, updated_at)
-             VALUES ('code', 'claude', 'codex', 'standard', 'work/claude/fitq-q-802', ?1, 4, 'pending', 'Stale unpushed SHA', 'ocr', 'queued', ?2, ?2)",
-            params![missing_sha, now],
-        )
-        .unwrap();
-        let mismatch_id = conn.last_insert_rowid();
-        let mismatch_rv = review::get_review(&conn, mismatch_id).unwrap();
-        let res_err = resolve_git_review_target_with_conn(&ws, &conn, &mismatch_rv).unwrap_err();
+        env.conn
+            .execute(
+                "INSERT INTO reviews (kind, author_peer, reviewer_peer, requested_tier, branch, head_sha, round, status, summary, review_engine, ocr_status, created_at, updated_at)
+                 VALUES ('code', 'claude', 'codex', 'standard', 'work/claude/fitq-q-802', ?1, 4, 'pending', 'Stale unpushed SHA', 'ocr', 'queued', ?2, ?2)",
+                params![missing_sha, now],
+            )
+            .unwrap();
+        let mismatch_id = env.conn.last_insert_rowid();
+        let mismatch_rv = review::get_review(&env.conn, mismatch_id).unwrap();
+        let res_err = resolve_git_review_target_with_conn(&env.ws, &env.conn, &mismatch_rv).unwrap_err();
         assert!(res_err.downcast_ref::<GitTargetShaMismatchError>().is_some(), "{res_err}");
         assert!(res_err.to_string().contains(&sha_r3), "{res_err}");
         assert!(res_err.to_string().contains(missing_sha), "{res_err}");
         assert!(res_err.to_string().contains("third_party/sparkinfer"), "{res_err}");
 
-        let exec_rv = execute_ocr_review(&ws, mismatch_id, None, None).unwrap();
-        assert!(!invoked_flag.exists(), "OCR binary MUST NOT launch on SHA mismatch");
+        let exec_rv = execute_ocr_review(&env.ws, mismatch_id, None, None).unwrap();
+        assert!(!env.invoked_flag.exists(), "OCR binary MUST NOT launch on SHA mismatch");
         assert_eq!(exec_rv.review_engine, "peer");
         assert_eq!(exec_rv.ocr_status.as_deref(), Some("fallback"));
         assert_eq!(
@@ -13723,280 +14365,380 @@ model = "sol"
     }
 
     #[test]
-    fn test_main_repo_fetch_prefers_remote_over_stale_local_and_fails_closed_when_unreachable() {
-        crate::tmux::enable_process_test_tmux_isolation();
-        let tmp = tempfile::tempdir().unwrap();
-        let git_in = |dir: &Path, args: &[&str]| -> String {
-            let out = Command::new("git")
-                .args(["-C", &dir.to_string_lossy()])
-                .args(args)
-                .env("GIT_AUTHOR_NAME", "Test")
-                .env("GIT_AUTHOR_EMAIL", "test@local")
-                .env("GIT_COMMITTER_NAME", "Test")
-                .env("GIT_COMMITTER_EMAIL", "test@local")
-                .output()
-                .unwrap();
-            assert!(
-                out.status.success(),
-                "git -C {} {:?} failed: {}",
-                dir.display(),
-                args,
-                String::from_utf8_lossy(&out.stderr)
-            );
-            String::from_utf8_lossy(&out.stdout).trim().to_string()
-        };
+    fn test_local_ahead_or_diverged_refused_without_sha_and_behind_picks_remote() {
+        let env = SubmoduleTestEnv::new(false, false);
 
-        let bare = tmp.path().join("main.git");
-        fs::create_dir_all(&bare).unwrap();
-        git_in(&bare, &["init", "--bare", "-b", "dev"]);
+        // Push `work/agy/main-feat` at C1, check out locally in ws_root, then advance remote to C2.
+        SubmoduleTestEnv::git(&env.main_pusher, &["checkout", "-b", "work/agy/main-feat"]);
+        let sha_c1 = SubmoduleTestEnv::commit_file(&env.main_pusher, "feat.rs", "pub fn v() -> i32 { 1 }\n", "c1");
+        SubmoduleTestEnv::git(&env.main_pusher, &["push", "-q", "-u", "origin", "work/agy/main-feat"]);
 
-        let pusher = tmp.path().join("pusher");
-        git_in(tmp.path(), &["clone", "-q", &bare.to_string_lossy(), &pusher.to_string_lossy()]);
-        git_in(&pusher, &["checkout", "-B", "dev"]);
-        fs::write(pusher.join("base.rs"), "pub fn base() {}\n").unwrap();
-        git_in(&pusher, &["add", "base.rs"]);
-        git_in(&pusher, &["commit", "-m", "base"]);
-        let dev_base = git_in(&pusher, &["rev-parse", "HEAD"]);
-        git_in(&pusher, &["push", "-q", "-u", "origin", "dev"]);
+        SubmoduleTestEnv::git(&env.ws_root, &["fetch", "-q", "origin", "work/agy/main-feat"]);
+        SubmoduleTestEnv::git(&env.ws_root, &["checkout", "-b", "work/agy/main-feat", "origin/work/agy/main-feat"]);
+        SubmoduleTestEnv::git(&env.ws_root, &["checkout", "dev"]);
 
-        // Create feature branch at C1 and push.
-        git_in(&pusher, &["checkout", "-b", "work/agy/main-feat"]);
-        fs::write(pusher.join("feat.rs"), "pub fn v() -> i32 { 1 }\n").unwrap();
-        git_in(&pusher, &["add", "feat.rs"]);
-        git_in(&pusher, &["commit", "-m", "c1"]);
-        let sha_c1 = git_in(&pusher, &["rev-parse", "HEAD"]);
-        git_in(&pusher, &["push", "-q", "-u", "origin", "work/agy/main-feat"]);
+        let sha_c2 = SubmoduleTestEnv::commit_file(&env.main_pusher, "feat.rs", "pub fn v() -> i32 { 2 }\n", "c2");
+        SubmoduleTestEnv::git(&env.main_pusher, &["push", "-q", "origin", "work/agy/main-feat"]);
 
-        // Workspace clone checks out local branch `work/agy/main-feat` at C1 (then switches back to dev).
-        let ws_root = tmp.path().join("ws");
-        git_in(tmp.path(), &["clone", "-q", &bare.to_string_lossy(), &ws_root.to_string_lossy()]);
-        git_in(&ws_root, &["checkout", "-b", "work/agy/main-feat", "origin/work/agy/main-feat"]);
-        git_in(&ws_root, &["checkout", "dev"]);
-
-        // Pusher advances remote `work/agy/main-feat` to C2; ws_root's local branch & origin ref stay stale at C1!
-        fs::write(pusher.join("feat.rs"), "pub fn v() -> i32 { 2 }\n").unwrap();
-        git_in(&pusher, &["add", "feat.rs"]);
-        git_in(&pusher, &["commit", "-m", "c2"]);
-        let sha_c2 = git_in(&pusher, &["rev-parse", "HEAD"]);
-        git_in(&pusher, &["push", "-q", "origin", "work/agy/main-feat"]);
-        assert_eq!(git_in(&ws_root, &["rev-parse", "refs/heads/work/agy/main-feat"]), sha_c1);
-
-        // Also create a local-only unpushed branch in ws_root.
-        git_in(&ws_root, &["checkout", "-b", "work/agy/local-only"]);
-        fs::write(ws_root.join("local.rs"), "pub fn local() {}\n").unwrap();
-        git_in(&ws_root, &["add", "local.rs"]);
-        git_in(&ws_root, &["commit", "-m", "local only"]);
-        let sha_local = git_in(&ws_root, &["rev-parse", "HEAD"]);
-        git_in(&ws_root, &["checkout", "dev"]);
-
-        fs::write(
-            ws_root.join("peerswarm.toml"),
-            r#"
-[project]
-name = "main-fetch-test"
-integration_branch = "dev"
-state_dir = "peerswarm.state"
-master = "agy"
-
-[ocr]
-enabled = false
-
-[peers.agy]
-cli = "agy"
-vendor = "google"
-model = "gemini"
-
-[peers.claude]
-cli = "claude"
-vendor = "anthropic"
-model = "opus"
-"#,
-        )
-        .unwrap();
-        let ws = Workspace::load_from_root(ws_root.clone()).unwrap();
-        fs::create_dir_all(&ws.work_dir).unwrap();
-        let conn = db::open_workspace_db(&ws).unwrap();
-
-        // 1. Local branch is stale at C1 while remote is C2 -> omitted `--sha` prefers freshly fetched `origin` (C2)!
-        let req = review::request_review(
-            &ws,
-            &conn,
-            review::RequestReviewInput {
-                kind: "code",
-                author_peer: "agy",
-                reviewer_spec: "claude",
-                requested_tier: "standard",
-                merge_id: None,
-                item_id: None,
-                branch: Some("work/agy/main-feat"),
-                head_sha: None,
-                base_sha: None,
-                artifact_path: None,
-                summary: "Prefer freshly fetched origin ref",
-                engine: "peer",
-                send_mail: false,
-                no_probe: true,
-            },
-        )
-        .unwrap();
-        assert_eq!(req.reviews[0].head_sha.as_deref(), Some(sha_c2.as_str()));
-        let t = resolve_git_review_target(&ws, &req.reviews[0]).unwrap();
-        assert_eq!(t.base_ref.as_deref(), Some(dev_base.as_str()));
+        // 1. Local is behind remote (C1 < C2): omitted `--sha` picks freshly fetched C2!
+        let req_behind = env.req(Some("work/agy/main-feat"), None, None, "auto").unwrap();
+        assert_eq!(req_behind.reviews[0].head_sha.as_deref(), Some(sha_c2.as_str()));
+        let t = resolve_git_review_target(&env.ws, &req_behind.reviews[0]).unwrap();
+        assert_eq!(t.base_ref.as_deref(), Some(env.main_base.as_str()));
         assert_eq!(t.head_ref, sha_c2);
 
-        // 2. Passing stale local C1 fails closed even though local `refs/heads/work/agy/main-feat` is at C1!
-        let stale_err = review::request_review(
-            &ws,
-            &conn,
-            review::RequestReviewInput {
-                kind: "code",
-                author_peer: "agy",
-                reviewer_spec: "claude",
-                requested_tier: "standard",
-                merge_id: None,
-                item_id: None,
-                branch: Some("work/agy/main-feat"),
-                head_sha: Some(&sha_c1),
-                base_sha: None,
-                artifact_path: None,
-                summary: "Stale local SHA rejected",
-                engine: "peer",
-                send_mail: false,
-                no_probe: true,
-            },
-        )
-        .unwrap_err();
+        // 2. Passing stale local C1 fails closed even when local branch is at C1.
+        let stale_err = env.req(Some("work/agy/main-feat"), Some(&sha_c1), None, "peer").unwrap_err();
         assert!(stale_err.to_string().contains(&sha_c2), "{stale_err}");
         assert!(stale_err.to_string().contains(&sha_c1), "{stale_err}");
 
-        // 3. Local-only unpushed branch (`RefNotFound` on origin) still resolves cleanly!
-        let req_local = review::request_review(
-            &ws,
-            &conn,
-            review::RequestReviewInput {
-                kind: "code",
-                author_peer: "agy",
-                reviewer_spec: "claude",
-                requested_tier: "standard",
-                merge_id: None,
-                item_id: None,
-                branch: Some("work/agy/local-only"),
-                head_sha: Some(&sha_local),
-                base_sha: None,
-                artifact_path: None,
-                summary: "Unpushed local branch",
-                engine: "peer",
-                send_mail: false,
-                no_probe: true,
-            },
-        )
-        .unwrap();
-        assert_eq!(req_local.reviews[0].head_sha.as_deref(), Some(sha_local.as_str()));
-        assert_eq!(resolve_git_review_target(&ws, &req_local.reviews[0]).unwrap().head_ref, sha_local);
+        // 3. I1: Local branch AHEAD of remote (unpushed local commit C3 on top of C2) ->
+        //    omitted `--sha` MUST fail closed (never silently review older remote C2)!
+        SubmoduleTestEnv::git(&env.ws_root, &["checkout", "work/agy/main-feat"]);
+        SubmoduleTestEnv::git(&env.ws_root, &["reset", "--hard", "-q", &sha_c2]);
+        let sha_local_c3 = SubmoduleTestEnv::commit_file(&env.ws_root, "unpushed.rs", "pub fn unpushed() {}\n", "c3 unpushed");
+        SubmoduleTestEnv::git(&env.ws_root, &["checkout", "dev"]);
 
-        // 4. Unreachable remote: fails closed when `--sha` is omitted or mismatched, and succeeds
-        //    only when `--sha` cryptographically matches the exact local commit already present.
-        let dead_remote = tmp.path().join("does-not-exist.git");
-        git_in(&ws_root, &["remote", "set-url", "origin", &dead_remote.to_string_lossy()]);
+        for engine in ["auto", "peer"] {
+            let ahead_err = env.req(Some("work/agy/main-feat"), None, None, engine).unwrap_err();
+            let msg = ahead_err.to_string();
+            assert!(msg.contains("ahead of or diverged"), "expected I1 refusal for engine={engine}: {msg}");
+            assert!(msg.contains(&sha_local_c3), "must report local SHA: {msg}");
+            assert!(msg.contains(&sha_c2), "must report remote SHA: {msg}");
+            assert!(msg.contains("push first or pass --sha"), "must give actionable hint: {msg}");
+        }
 
-        let offline_no_sha = review::request_review(
-            &ws,
-            &conn,
-            review::RequestReviewInput {
-                kind: "code",
-                author_peer: "agy",
-                reviewer_spec: "claude",
-                requested_tier: "standard",
-                merge_id: None,
-                item_id: None,
-                branch: Some("work/agy/main-feat"),
-                head_sha: None,
-                base_sha: None,
-                artifact_path: None,
-                summary: "Offline without sha",
-                engine: "peer",
-                send_mail: false,
-                no_probe: true,
-            },
-        )
-        .unwrap_err();
+        // Explicit `--sha <remote_c2>` still succeeds when author intentionally pins the remote tip.
+        let pinned_rem = env.req(Some("work/agy/main-feat"), Some(&sha_c2), None, "auto").unwrap();
+        assert_eq!(pinned_rem.reviews[0].head_sha.as_deref(), Some(sha_c2.as_str()));
+
+        // 4. I1: Local branch DIVERGED from remote (remote advances to C2b while local has C3) ->
+        //    omitted `--sha` fails closed!
+        let sha_c2b = SubmoduleTestEnv::commit_file(&env.main_pusher, "remote_div.rs", "pub fn r() {}\n", "c2b");
+        SubmoduleTestEnv::git(&env.main_pusher, &["push", "-q", "origin", "work/agy/main-feat"]);
+        let div_err = env.req(Some("work/agy/main-feat"), None, None, "auto").unwrap_err();
+        assert!(div_err.to_string().contains("ahead of or diverged"), "{div_err}");
+        assert!(div_err.to_string().contains(&sha_local_c3), "{div_err}");
+        assert!(div_err.to_string().contains(&sha_c2b), "{div_err}");
+
+        // 5. Local-only unpushed branch (`RefNotFound` on origin) still resolves cleanly.
+        SubmoduleTestEnv::git(&env.ws_root, &["checkout", "-b", "work/agy/local-only"]);
+        let sha_local_only = SubmoduleTestEnv::commit_file(&env.ws_root, "local.rs", "pub fn local() {}\n", "local only");
+        SubmoduleTestEnv::git(&env.ws_root, &["checkout", "dev"]);
+        let req_local = env.req(Some("work/agy/local-only"), Some(&sha_local_only), None, "peer").unwrap();
+        assert_eq!(req_local.reviews[0].head_sha.as_deref(), Some(sha_local_only.as_str()));
+    }
+
+    #[test]
+    fn test_failed_fetch_or_stale_deleted_ref_does_not_fall_through_to_submodule() {
+        let env = SubmoduleTestEnv::new(false, false);
+
+        // Create same-named branch `work/shared-name` in BOTH main repo and submodule.
+        SubmoduleTestEnv::git(&env.main_pusher, &["checkout", "-b", "work/shared-name"]);
+        let main_sha = SubmoduleTestEnv::commit_file(&env.main_pusher, "main_only.rs", "pub fn m() {}\n", "main");
+        SubmoduleTestEnv::git(&env.main_pusher, &["push", "-q", "-u", "origin", "work/shared-name"]);
+        SubmoduleTestEnv::git(&env.ws_root, &["fetch", "-q", "origin", "work/shared-name"]);
+
+        SubmoduleTestEnv::git(&env.sub_pusher, &["checkout", "-b", "work/shared-name"]);
+        let sub_sha = SubmoduleTestEnv::commit_file(&env.sub_pusher, "sub_only.py", "x = 1\n", "sub");
+        SubmoduleTestEnv::git(&env.sub_pusher, &["push", "-q", "-u", "origin", "work/shared-name"]);
+        SubmoduleTestEnv::git(&env.sub_checkout, &["fetch", "-q", "origin", "work/shared-name"]);
+
+        // 1. I2 (failed fetch): break main repo's remote while submodule remote stays healthy.
+        //    Without `--sha`, MUST stop at main repo and NEVER fall through to submodule's `sub_sha`!
+        let dead_main = env.tmp.path().join("dead-main.git");
+        SubmoduleTestEnv::git(&env.ws_root, &["remote", "set-url", "origin", &dead_main.to_string_lossy()]);
+
+        let err = env.req(Some("work/shared-name"), None, None, "auto").unwrap_err();
+        assert!(err.downcast_ref::<GitTargetFetchError>().is_some(), "expected fetch error: {err}");
+        assert!(err.to_string().contains("failed to fetch branch 'work/shared-name'"), "{err}");
+        assert!(!err.to_string().contains(&sub_sha), "must not reference submodule commit: {err}");
+
+        // Even under `--engine peer`, must warn about main-repo fetch failure and NEVER substitute `sub_sha`!
+        let peer_res = env.req(Some("work/shared-name"), None, None, "peer").unwrap();
+        assert_eq!(peer_res.reviews[0].head_sha, None, "must never silently store submodule SHA");
         assert!(
-            offline_no_sha.to_string().contains("failed to fetch branch"),
-            "unreachable remote must fail cleanly with diagnostic: {offline_no_sha}"
+            peer_res.warnings.iter().any(|w| w.contains("failed to fetch branch 'work/shared-name'")),
+            "expected fetch warning: {:?}",
+            peer_res.warnings
         );
 
-        let offline_wrong_sha = review::request_review(
-            &ws,
-            &conn,
-            review::RequestReviewInput {
-                kind: "code",
-                author_peer: "agy",
-                reviewer_spec: "claude",
-                requested_tier: "standard",
-                merge_id: None,
-                item_id: None,
-                branch: Some("work/agy/main-feat"),
-                head_sha: Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
-                base_sha: None,
-                artifact_path: None,
-                summary: "Offline wrong sha",
-                engine: "peer",
-                send_mail: false,
-                no_probe: true,
-            },
-        )
-        .unwrap_err();
-        assert!(offline_wrong_sha.to_string().contains(&sha_c2), "{offline_wrong_sha}");
-        assert!(offline_wrong_sha.to_string().contains("failed to fetch branch"), "{offline_wrong_sha}");
+        // 2. I2 (deleted remote branch with stale tracking ref in main repo):
+        //    Restore main remote, delete `work/shared-name` on main remote (ws_root retains stale tracking ref).
+        //    Without `--sha`, MUST stop at main repo and NEVER fall through to submodule's `sub_sha`!
+        SubmoduleTestEnv::git(&env.ws_root, &["remote", "set-url", "origin", &env.main_bare.to_string_lossy()]);
+        SubmoduleTestEnv::git(&env.main_pusher, &["push", "-q", "origin", "--delete", "work/shared-name"]);
 
-        let offline_exact_sha = review::request_review(
-            &ws,
-            &conn,
-            review::RequestReviewInput {
-                kind: "code",
-                author_peer: "agy",
-                reviewer_spec: "claude",
-                requested_tier: "standard",
-                merge_id: None,
-                item_id: None,
-                branch: Some("work/agy/main-feat"),
-                head_sha: Some(&sha_c2),
-                base_sha: None,
-                artifact_path: None,
-                summary: "Offline exact sha",
-                engine: "peer",
-                send_mail: false,
-                no_probe: true,
-            },
+        let deleted_err = env.req(Some("work/shared-name"), None, None, "auto").unwrap_err();
+        let dmsg = deleted_err.to_string();
+        assert!(dmsg.contains(&main_sha), "must cite main repo's stale tracking ref {main_sha}: {dmsg}");
+        assert!(dmsg.contains("not found on remote"), "{dmsg}");
+        assert!(!dmsg.contains(&sub_sha), "must not fall through to submodule commit: {dmsg}");
+    }
+
+    #[test]
+    fn test_queued_review_survives_subsequent_push_and_deleted_remote_branch_with_matching_sha() {
+        let env = SubmoduleTestEnv::new(true, true);
+
+        // Push `c1` on submodule branch `work/claude/queue-test`.
+        SubmoduleTestEnv::git(&env.sub_pusher, &["checkout", "-b", "work/claude/queue-test"]);
+        let sha_c1 = SubmoduleTestEnv::commit_file(&env.sub_pusher, "v1.py", "V = 1\n", "c1");
+        SubmoduleTestEnv::git(&env.sub_pusher, &["push", "-q", "-u", "origin", "work/claude/queue-test"]);
+
+        // Request review at `c1` (omitted `--sha` -> stores full 40-hex `c1` in DB and queues OCR).
+        let req = env.req(Some("work/claude/queue-test"), None, None, "auto").unwrap();
+        let rv = &req.reviews[0];
+        assert_eq!(rv.head_sha.as_deref(), Some(sha_c1.as_str()));
+        assert_eq!(rv.review_engine, "ocr");
+        assert_eq!(rv.ocr_status.as_deref(), Some("queued"));
+
+        // While queued, author pushes `c2` to remote `work/claude/queue-test`!
+        let sha_c2 = SubmoduleTestEnv::commit_file(&env.sub_pusher, "v2.py", "V = 2\n", "c2");
+        SubmoduleTestEnv::git(&env.sub_pusher, &["push", "-q", "origin", "work/claude/queue-test"]);
+
+        // I3 (a): OCR dispatch MUST resolve pinned `c1` directly and diff `sub_base..c1` cleanly!
+        let target = resolve_git_review_target_with_conn(&env.ws, &env.conn, rv).unwrap();
+        assert_eq!(target.base_ref.as_deref(), Some(env.sub_base.as_str()));
+        assert_eq!(target.head_ref, sha_c1);
+
+        let done_rv = execute_ocr_review(&env.ws, rv.id, None, None).unwrap();
+        assert_eq!(done_rv.review_engine, "ocr", "must NOT fall back to peer on push while queued");
+        assert_eq!(done_rv.ocr_status.as_deref(), Some("completed"));
+        assert!(env.invoked_flag.exists());
+        let argv = fs::read_to_string(&env.argv_log).unwrap();
+        assert!(
+            argv.contains(&format!("--from\n{}\n--to\n{}\n", env.sub_base, sha_c1)),
+            "OCR must diff sub_base..c1 (not c2={sha_c2}): {argv}"
+        );
+
+        // I3 (b): Requesting `--branch work/claude/queue-test --sha c2` when remote branch is later
+        // deleted while tracking ref equals `c2` -> succeeds cleanly!
+        SubmoduleTestEnv::git(&env.sub_checkout, &["fetch", "-q", "origin", "work/claude/queue-test"]);
+        assert_eq!(
+            SubmoduleTestEnv::git(&env.sub_checkout, &["rev-parse", "refs/remotes/origin/work/claude/queue-test"]),
+            sha_c2
+        );
+        SubmoduleTestEnv::git(&env.sub_pusher, &["push", "-q", "origin", "--delete", "work/claude/queue-test"]);
+
+        let deleted_ok = env
+            .req(Some("work/claude/queue-test"), Some(&sha_c2), None, "auto")
+            .unwrap();
+        assert_eq!(deleted_ok.reviews[0].head_sha.as_deref(), Some(sha_c2.as_str()));
+
+        // Mismatched `--sha` against the stale tracking ref still fails closed!
+        let deleted_mismatch = env
+            .req(Some("work/claude/queue-test"), Some(&sha_c1), None, "auto")
+            .unwrap_err();
+        assert!(deleted_mismatch.downcast_ref::<GitTargetShaMismatchError>().is_some(), "{deleted_mismatch}");
+    }
+
+    #[test]
+    fn test_exact_base_range_fetches_missing_submodule_commits() {
+        let env = SubmoduleTestEnv::new(false, false);
+
+        // `sub_base` already exists in `ws_root/third_party/sparkinfer`.
+        // Pusher creates `b1 -> c2 -> c3` on `work/wt/exact-sub` and pushes to bare remote
+        // WITHOUT fetching in `ws_root/third_party/sparkinfer` (simulating a task worktree push).
+        SubmoduleTestEnv::git(&env.sub_pusher, &["checkout", "-b", "work/wt/exact-sub"]);
+        let b1 = SubmoduleTestEnv::commit_file(&env.sub_pusher, "step1.py", "S = 1\n", "b1");
+        let c2 = SubmoduleTestEnv::commit_file(&env.sub_pusher, "step2.py", "S = 2\n", "c2");
+        let _c3 = SubmoduleTestEnv::commit_file(&env.sub_pusher, "step3.py", "S = 3\n", "c3");
+        SubmoduleTestEnv::git(&env.sub_pusher, &["push", "-q", "-u", "origin", "work/wt/exact-sub"]);
+
+        // Precondition: neither `b1` nor `c2` exists locally in `ws_root/third_party/sparkinfer`!
+        assert!(git_rev_parse_commit(&env.sub_checkout, &b1).is_none());
+        assert!(git_rev_parse_commit(&env.sub_checkout, &c2).is_none());
+
+        // I4 (with `--branch`): automatically fetches `work/wt/exact-sub` in submodule and resolves exact `b1..c2`
+        // (even though branch tip is at `c3`!).
+        let req = env
+            .req(Some("work/wt/exact-sub"), Some(&c2), Some(&b1), "auto")
+            .unwrap();
+        let rv = &req.reviews[0];
+        assert_eq!(rv.base_sha.as_deref(), Some(b1.as_str()));
+        assert_eq!(rv.head_sha.as_deref(), Some(c2.as_str()));
+        let target = resolve_git_review_target(&env.ws, rv).unwrap();
+        assert_eq!(fs::canonicalize(&target.repo_dir).unwrap(), fs::canonicalize(&env.sub_checkout).unwrap());
+        assert_eq!(target.base_ref.as_deref(), Some(b1.as_str()));
+        assert_eq!(target.head_ref, c2);
+        assert_eq!(git_diff_files(&target.repo_dir, &b1, &c2), vec!["step2.py"]);
+
+        // I4 (without `--branch`, fetch-by-SHA): enable `uploadpack.allowAnySHA1InWant` on bare remote,
+        // push `c4` on a new branch, and request `--base c2 --sha c4` with `branch = None`!
+        SubmoduleTestEnv::git(&env.sub_bare, &["config", "uploadpack.allowAnySHA1InWant", "true"]);
+        let c4 = SubmoduleTestEnv::commit_file(&env.sub_pusher, "step4.py", "S = 4\n", "c4");
+        SubmoduleTestEnv::git(&env.sub_pusher, &["push", "-q", "origin", "work/wt/exact-sub"]);
+        assert!(git_rev_parse_commit(&env.sub_checkout, &c4).is_none());
+
+        let req_no_branch = env.req(None, Some(&c4), Some(&c2), "auto").unwrap();
+        assert_eq!(req_no_branch.reviews[0].base_sha.as_deref(), Some(c2.as_str()));
+        assert_eq!(req_no_branch.reviews[0].head_sha.as_deref(), Some(c4.as_str()));
+    }
+
+    #[test]
+    fn test_shared_deadline_unrelated_dead_submodule_peer_resilience_n3_n4_n5() {
+        let env = SubmoduleTestEnv::new(true, false);
+
+        // Push a main-repo branch `work/agy/main-live` at `main_c1`.
+        SubmoduleTestEnv::git(&env.main_pusher, &["checkout", "-b", "work/agy/main-live"]);
+        let main_c1 = SubmoduleTestEnv::commit_file(&env.main_pusher, "live.rs", "pub fn live() {}\n", "main c1");
+        SubmoduleTestEnv::git(&env.main_pusher, &["push", "-q", "-u", "origin", "work/agy/main-live"]);
+        SubmoduleTestEnv::git(&env.ws_root, &["fetch", "-q", "origin", "work/agy/main-live"]);
+
+        // 1. N5: wildcard branch `--branch 'work/*'` is rejected cleanly even under `--engine peer`,
+        //    and `GIT_ASKPASS` / `SSH_ASKPASS` are cleared from fetch subprocess environment!
+        let wildcard_err = env.req(Some("work/*"), None, None, "peer").unwrap_err();
+        assert!(wildcard_err.to_string().contains("invalid git branch name"), "{wildcard_err}");
+
+        // Verify askpass helper is NOT invoked even if set in environment (checked via a wrapper upload-pack
+        // that writes GIT_ASKPASS/SSH_ASKPASS values into a marker file!).
+        let env_probe = env.tmp.path().join("probe-upload-pack.sh");
+        let env_log = env.tmp.path().join("upload-pack-env.log");
+        fs::write(
+            &env_probe,
+            format!(
+                "#!/bin/sh\nprintf 'GIT_ASKPASS=%s\\nSSH_ASKPASS=%s\\n' \"$GIT_ASKPASS\" \"$SSH_ASKPASS\" > '{}'\nexec git-upload-pack \"$@\"\n",
+                env_log.display()
+            ),
         )
         .unwrap();
-        assert_eq!(offline_exact_sha.reviews[0].head_sha.as_deref(), Some(sha_c2.as_str()));
+        fs::set_permissions(&env_probe, fs::Permissions::from_mode(0o755)).unwrap();
+        SubmoduleTestEnv::git(&env.ws_root, &["config", "remote.origin.uploadpack", &env_probe.to_string_lossy()]);
+        let _ = preflight_review_git_head(&env.ws, Some("work/agy/main-live"), None, "auto").unwrap();
+        let captured_env = fs::read_to_string(&env_log).unwrap();
+        assert_eq!(captured_env, "GIT_ASKPASS=\nSSH_ASKPASS=\n", "askpass vars must be cleared: {captured_env}");
+        SubmoduleTestEnv::git(&env.ws_root, &["config", "--unset", "remote.origin.uploadpack"]);
 
-        // 5. Bounded timeout: hanging remote upload-pack is killed promptly at the timeout deadline.
-        let slow_upload = tmp.path().join("slow-upload-pack.sh");
+        // 2. I5 (unrelated dead submodule does NOT block main-repo or `--engine peer` requests):
+        let dead_sub = env.tmp.path().join("dead-sub.git");
+        SubmoduleTestEnv::git(&env.sub_checkout, &["remote", "set-url", "origin", &dead_sub.to_string_lossy()]);
+
+        let main_ok = env.req(Some("work/agy/main-live"), None, None, "auto").unwrap();
+        assert_eq!(main_ok.reviews[0].head_sha.as_deref(), Some(main_c1.as_str()));
+
+        // Unknown branch label + already-local SHA succeeds even when BOTH main & submodule remotes are down!
+        let dead_main = env.tmp.path().join("dead-main.git");
+        SubmoduleTestEnv::git(&env.ws_root, &["remote", "set-url", "origin", &dead_main.to_string_lossy()]);
+        let local_sha_unknown_branch = env
+            .req(Some("work/renamed-or-external-label"), Some(&main_c1), None, "auto")
+            .unwrap();
+        assert_eq!(local_sha_unknown_branch.reviews[0].head_sha.as_deref(), Some(main_c1.as_str()));
+
+        // Known branch + exact local SHA also succeeds during a remote outage.
+        let offline_exact_sha = env
+            .req(Some("work/agy/main-live"), Some(&main_c1), None, "auto")
+            .unwrap();
+        assert_eq!(offline_exact_sha.reviews[0].head_sha.as_deref(), Some(main_c1.as_str()));
+
+        // Under `--engine peer`, branch outside configured repos with dead remotes warns & succeeds!
+        let peer_unknown = env
+            .req(Some("work/external-only-branch"), None, None, "peer")
+            .unwrap();
+        assert!(peer_unknown.reviews[0].head_sha.is_none());
+        assert!(!peer_unknown.warnings.is_empty(), "expected network preflight warning");
+
+        // 3. N3: unconfigured repo qualifier (`fitq:work/codex/fitq701`) fails closed on `auto`,
+        //    and warns + succeeds on explicit `--engine peer`!
+        let n3_auto = env.req(Some("fitq:work/codex/fitq701"), None, None, "auto").unwrap_err();
+        assert!(n3_auto.downcast_ref::<UnknownRepoQualifierError>().is_some(), "{n3_auto}");
+        let n3_peer = env.req(Some("fitq:work/codex/fitq701"), None, None, "peer").unwrap();
+        assert_eq!(n3_peer.reviews[0].branch.as_deref(), Some("fitq:work/codex/fitq701"));
+        assert!(
+            n3_peer.warnings.iter().any(|w| w.contains("unknown repository qualifier 'fitq'")),
+            "expected N3 warning: {:?}",
+            n3_peer.warnings
+        );
+
+        // 4. N4: remote fetch outage when local tracking ref is stale (`main_c1`) and request asks
+        //    for an unfetched SHA (`unfetched_c2`) MUST be classified as `GitTargetFetchError` /
+        //    `OcrOutwardCategory::GitTargetUnavailable`, NEVER `GitTargetShaMismatch`!
+        let unfetched_c2 = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        let n4_req_err = env
+            .req(Some("work/agy/main-live"), Some(unfetched_c2), None, "auto")
+            .unwrap_err();
+        assert!(n4_req_err.downcast_ref::<GitTargetFetchError>().is_some(), "expected fetch error: {n4_req_err}");
+        assert!(n4_req_err.downcast_ref::<GitTargetShaMismatchError>().is_none(), "must NOT be SHA mismatch: {n4_req_err}");
+
+        let now = now_iso();
+        env.conn
+            .execute(
+                "INSERT INTO reviews (kind, author_peer, reviewer_peer, requested_tier, branch, head_sha, round, status, summary, review_engine, ocr_status, created_at, updated_at)
+                 VALUES ('code', 'claude', 'codex', 'standard', 'work/agy/main-live', ?1, 2, 'pending', 'outage dispatch', 'ocr', 'queued', ?2, ?2)",
+                params![unfetched_c2, now],
+            )
+            .unwrap();
+        let n4_id = env.conn.last_insert_rowid();
+        let n4_exec = execute_ocr_review(&env.ws, n4_id, None, None).unwrap();
+        assert_eq!(n4_exec.review_engine, "peer");
+        assert_eq!(n4_exec.ocr_status.as_deref(), Some("fallback"));
+        assert_eq!(
+            n4_exec.ocr_error.as_deref(),
+            Some(OcrOutwardCategory::GitTargetUnavailable.fixed_message()),
+            "fetch outage at dispatch must map to GitTargetUnavailable, NOT GitTargetShaMismatch"
+        );
+
+        // 5. I5 (ONE shared total deadline across 2 hanging remotes — NOT 2×):
+        let slow_upload = env.tmp.path().join("slow-upload-pack.sh");
         fs::write(&slow_upload, "#!/bin/sh\nsleep 30\n").unwrap();
         fs::set_permissions(&slow_upload, fs::Permissions::from_mode(0o755)).unwrap();
-        git_in(&ws_root, &["remote", "set-url", "origin", &bare.to_string_lossy()]);
-        git_in(&ws_root, &["config", "remote.origin.uploadpack", &slow_upload.to_string_lossy()]);
+        SubmoduleTestEnv::git(&env.ws_root, &["remote", "set-url", "origin", &env.main_bare.to_string_lossy()]);
+        SubmoduleTestEnv::git(&env.ws_root, &["config", "remote.origin.uploadpack", &slow_upload.to_string_lossy()]);
+        SubmoduleTestEnv::git(&env.sub_checkout, &["remote", "set-url", "origin", &env.sub_bare.to_string_lossy()]);
+        SubmoduleTestEnv::git(&env.sub_checkout, &["config", "remote.origin.uploadpack", &slow_upload.to_string_lossy()]);
 
         let start = Instant::now();
         let timeout_err = preflight_review_git_head_with_timeout(
-            &ws,
-            Some("work/agy/main-feat"),
+            &env.ws,
+            Some("work/does-not-exist-locally"),
             None,
             "auto",
             Duration::from_secs(1),
         )
         .unwrap_err();
         let elapsed = start.elapsed();
+        assert!(timeout_err.to_string().contains("timed out"), "{timeout_err}");
         assert!(
-            timeout_err.to_string().contains("timed out"),
-            "expected timeout diagnostic: {timeout_err}"
-        );
-        assert!(
-            elapsed < Duration::from_secs(6),
-            "bounded fetch must not hang for 30s (took {:?})",
+            elapsed < Duration::from_secs(3),
+            "2 hanging remotes must share ONE 1s deadline (took {:?}, not 2×)",
             elapsed
         );
+    }
+
+    #[test]
+    fn test_parallel_fetches_retry_ref_lock_races_cleanly() {
+        let env = SubmoduleTestEnv::new(false, false);
+
+        SubmoduleTestEnv::git(&env.main_pusher, &["checkout", "-b", "work/race/concurrent"]);
+        SubmoduleTestEnv::commit_file(&env.main_pusher, "race.rs", "pub const V: i32 = 0;\n", "v0");
+        SubmoduleTestEnv::git(&env.main_pusher, &["push", "-q", "-u", "origin", "work/race/concurrent"]);
+        SubmoduleTestEnv::git(&env.ws_root, &["fetch", "-q", "origin", "work/race/concurrent"]);
+
+        for round in 1..=5 {
+            let expected_sha = SubmoduleTestEnv::commit_file(
+                &env.main_pusher,
+                "race.rs",
+                &format!("pub const V: i32 = {round};\n"),
+                &format!("v{round}"),
+            );
+            SubmoduleTestEnv::git(&env.main_pusher, &["push", "-q", "origin", "work/race/concurrent"]);
+
+            let barrier = std::sync::Arc::new(std::sync::Barrier::new(6));
+            let mut handles = Vec::new();
+            for _ in 0..6 {
+                let ws_root = env.ws_root.clone();
+                let exp = expected_sha.clone();
+                let b = std::sync::Arc::clone(&barrier);
+                handles.push(std::thread::spawn(move || {
+                    let ws = Workspace::load_from_root(ws_root).unwrap();
+                    b.wait();
+                    let pre = preflight_review_git_head(&ws, Some("work/race/concurrent"), None, "auto")
+                        .expect("concurrent fetch must retry ref-lock race and succeed");
+                    assert_eq!(pre.resolved.as_ref().map(|r| r.head_sha.as_str()), Some(exp.as_str()));
+                }));
+            }
+            for h in handles {
+                h.join().unwrap();
+            }
+        }
     }
 }

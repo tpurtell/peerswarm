@@ -88,6 +88,24 @@ pub fn enqueue_merge_with_review(
     )
 }
 
+pub fn validate_enqueue_options(
+    review_tier: &str,
+    item_id: Option<i64>,
+    closes_item: bool,
+) -> Result<()> {
+    if !VALID_MERGE_REVIEW_TIERS.contains(&review_tier) {
+        bail!(
+            "invalid review tier '{}' (expected one of: {})",
+            review_tier,
+            VALID_MERGE_REVIEW_TIERS.join(", ")
+        );
+    }
+    if closes_item && item_id.is_none() {
+        bail!("--closes-item requires --item <id>");
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn enqueue_merge_with_options(
     conn: &Connection,
@@ -102,16 +120,7 @@ pub fn enqueue_merge_with_options(
     summary: &str,
     gh_pr_number: Option<i64>,
 ) -> Result<MergeEntry> {
-    if !VALID_MERGE_REVIEW_TIERS.contains(&review_tier) {
-        bail!(
-            "invalid review tier '{}' (expected one of: {})",
-            review_tier,
-            VALID_MERGE_REVIEW_TIERS.join(", ")
-        );
-    }
-    if closes_item && item_id.is_none() {
-        bail!("--closes-item requires --item <id>");
-    }
+    validate_enqueue_options(review_tier, item_id, closes_item)?;
     let now = now_iso();
     let id = {
         let tx = ImmediateTx::begin(conn)?;

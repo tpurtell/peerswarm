@@ -70,6 +70,232 @@ pub struct MergeEnqueueReviewResult {
     pub warnings: Vec<String>,
 }
 
+#[derive(Debug, Clone)]
+pub struct MergeReviewPreflight {
+    pub resolved_sha: Option<String>,
+    pub warnings: Vec<String>,
+}
+
+fn find_reusable_merge_review(
+    ws: &Workspace,
+    conn: &Connection,
+    author_peer: &str,
+    reviewer_spec: &str,
+    sha: &str,
+) -> Result<Option<ReviewRecord>> {
+    let sha = sha.trim();
+    if sha.is_empty() {
+        return Ok(None);
+    }
+    let explicit_reviewer: Option<&str> = match reviewer_spec.trim() {
+        "" | "auto" => None,
+        "master" => Some(ws.config.project.master.as_str()),
+        other => Some(other),
+    };
+    let author_vendor = ws
+        .config
+        .peers
+        .get(author_peer)
+        .map(|p| p.vendor.as_str())
+        .unwrap_or("");
+    let is_abbrev_hex = (4..40).contains(&sha.len()) && sha.bytes().all(|b| b.is_ascii_hexdigit());
+    let rows: Vec<ReviewRecord> = if is_abbrev_hex {
+        let mut stmt = conn.prepare(
+            "SELECT id, kind, merge_id, item_id, author_peer, reviewer_peer,
+                    requested_tier, actual_tier, branch, head_sha, artifact_path,
+                    round, status, blockers_count, important_count, nits_count,
+                    summary, report_path, waived_by, waive_reason,
+                    COALESCE(review_engine, 'peer'), ocr_status, ocr_model, ocr_effort,
+                    ocr_error, ocr_started_at, ocr_finished_at, ocr_tokens,
+                    created_at, updated_at, base_sha
+             FROM reviews
+             WHERE kind = 'code'
+               AND head_sha IS NOT NULL
+               AND LOWER(head_sha) LIKE LOWER(?1) || '%'
+               AND status IN ('approved', 'pending', 'in_progress')
+             ORDER BY
+               CASE
+                 WHEN status = 'approved' AND base_sha IS NULL THEN 0
+                 WHEN status IN ('pending', 'in_progress') AND base_sha IS NULL THEN 1
+                 WHEN status = 'approved' AND base_sha IS NOT NULL THEN 2
+                 ELSE 3
+               END,
+               id DESC",
+        )?;
+        let matched: Vec<ReviewRecord> = stmt
+            .query_map(params![sha], map_review)?
+            .filter_map(|r| r.ok())
+            .collect();
+        // Only allow prefix reuse when unambiguous across all matching review SHAs.
+        let mut distinct = std::collections::HashSet::new();
+        for rv in &matched {
+            if let Some(h) = rv.head_sha.as_deref() {
+                distinct.insert(h.to_ascii_lowercase());
+            }
+        }
+        if distinct.len() > 1 {
+            Vec::new()
+        } else {
+            matched
+        }
+    } else {
+        let mut stmt = conn.prepare(
+            "SELECT id, kind, merge_id, item_id, author_peer, reviewer_peer,
+                    requested_tier, actual_tier, branch, head_sha, artifact_path,
+                    round, status, blockers_count, important_count, nits_count,
+                    summary, report_path, waived_by, waive_reason,
+                    COALESCE(review_engine, 'peer'), ocr_status, ocr_model, ocr_effort,
+                    ocr_error, ocr_started_at, ocr_finished_at, ocr_tokens,
+                    created_at, updated_at, base_sha
+             FROM reviews
+             WHERE kind = 'code'
+               AND LOWER(head_sha) = LOWER(?1)
+               AND status IN ('approved', 'pending', 'in_progress')
+             ORDER BY
+               CASE
+                 WHEN status = 'approved' AND base_sha IS NULL THEN 0
+                 WHEN status IN ('pending', 'in_progress') AND base_sha IS NULL THEN 1
+                 WHEN status = 'approved' AND base_sha IS NOT NULL THEN 2
+                 ELSE 3
+               END,
+               id DESC",
+        )?;
+        let matched: Vec<ReviewRecord> = stmt
+            .query_map(params![sha], map_review)?
+            .filter_map(|r| r.ok())
+            .collect();
+        matched
+    };
+
+    Ok(rows
+        .into_iter()
+        .filter(|rv| match explicit_reviewer {
+            Some(target) => rv.reviewer_peer == target,
+            None => {
+                rv.reviewer_peer != author_peer
+                    && (author_vendor.is_empty()
+                        || ws
+                            .config
+                            .peers
+                            .get(&rv.reviewer_peer)
+                            .map(|p| p.vendor.as_str() != author_vendor)
+                            .unwrap_or(true))
+            }
+        })
+        .find(|rv| rv.base_sha.is_none() || rv.status == "approved"))
+}
+
+/// Run review validation + git fetch/SHA preflight BEFORE `merge enqueue --reviewer` inserts a
+/// merge row into SQLite (I6), returning the canonical full 40-hex SHA for reuse lookup (N2)
+/// and ensuring refused preflights never leave orphan `pending` merge rows.
+#[allow(clippy::too_many_arguments)]
+pub fn preflight_merge_review(
+    ws: &Workspace,
+    conn: &Connection,
+    author_peer: &str,
+    reviewer_spec: &str,
+    requested_tier: &str,
+    branch: Option<&str>,
+    head_sha: Option<&str>,
+    engine: &str,
+    no_probe: bool,
+) -> Result<MergeReviewPreflight> {
+    if !VALID_REVIEW_TIERS.contains(&requested_tier) {
+        bail!(
+            "invalid review tier '{}' (expected: {})",
+            requested_tier,
+            VALID_REVIEW_TIERS.join(", ")
+        );
+    }
+    let engine_pref = if engine.trim().is_empty() {
+        "auto"
+    } else {
+        engine.trim()
+    };
+    if !VALID_REVIEW_ENGINES.contains(&engine_pref) {
+        bail!(
+            "invalid review engine '{}' (expected: {})",
+            engine_pref,
+            VALID_REVIEW_ENGINES.join(", ")
+        );
+    }
+
+    match reviewer_spec.trim() {
+        "" | "auto" => {}
+        "all" => {
+            bail!("--to all is only supported for --kind design RFC reviews; pick one reviewer or --to auto for code reviews");
+        }
+        explicit => {
+            let resolved = if explicit == "master" {
+                ws.config.project.master.as_str()
+            } else {
+                explicit
+            };
+            if !ws.config.peers.contains_key(resolved) {
+                bail!(
+                    "unknown reviewer peer '{}' (configured: {})",
+                    resolved,
+                    ws.config.peers.keys().cloned().collect::<Vec<_>>().join(", ")
+                );
+            }
+            if resolved == author_peer {
+                bail!(
+                    "author and reviewer must be different peers ('{}'); for small self-reviewed changes use Tier 0 fast-track (`peerswarm merge enqueue --review-tier fast`)",
+                    resolved
+                );
+            }
+        }
+    }
+
+    let raw_branch = branch.map(str::trim).filter(|s| !s.is_empty());
+    let raw_sha = head_sha.map(str::trim).filter(|s| !s.is_empty());
+    let mut warnings = Vec::new();
+    let resolved_sha = if raw_branch.is_some() || raw_sha.is_some() {
+        let pre = crate::ocr::preflight_review_git_head(ws, raw_branch, raw_sha, engine_pref)?;
+        warnings.extend(pre.warnings);
+        pre.resolved
+            .map(|r| r.head_sha)
+            .or_else(|| raw_sha.map(str::to_string))
+    } else {
+        None
+    };
+
+    if matches!(reviewer_spec.trim(), "" | "auto") {
+        let can_reuse = resolved_sha
+            .as_deref()
+            .map(|sha| find_reusable_merge_review(ws, conn, author_peer, reviewer_spec, sha))
+            .transpose()?
+            .flatten()
+            .is_some();
+        if !can_reuse {
+            let picked = pick_cross_vendor_reviewer_with_ocr(
+                ws,
+                conn,
+                author_peer,
+                &[],
+                "code",
+                engine_pref,
+                requested_tier,
+                raw_branch,
+                resolved_sha.as_deref(),
+                None,
+                no_probe,
+            )?;
+            if picked.is_none() {
+                bail!(
+                    "no eligible cross-vendor reviewer found for author '{}' (all other peers may be drained, paused, or exhausted)",
+                    author_peer
+                );
+            }
+        }
+    }
+
+    Ok(MergeReviewPreflight {
+        resolved_sha,
+        warnings,
+    })
+}
+
 /// For `peerswarm merge enqueue --reviewer <spec>`, reuse an existing code review covering the
 /// exact `head_sha` instead of spawning a duplicate (e.g. review #805 -> duplicate #806):
 /// - Approved full-branch review (`base_sha IS NULL`): attach & mark merge `approved`.
@@ -83,8 +309,17 @@ pub fn attach_or_request_merge_review(
     conn: &Connection,
     input: RequestReviewInput<'_>,
 ) -> Result<MergeEnqueueReviewResult> {
+    attach_or_request_merge_review_with_preflight(ws, conn, input, false)
+}
+
+pub fn attach_or_request_merge_review_with_preflight(
+    ws: &Workspace,
+    conn: &Connection,
+    input: RequestReviewInput<'_>,
+    preflight_done: bool,
+) -> Result<MergeEnqueueReviewResult> {
     let Some(mid) = input.merge_id else {
-        let req = request_review(ws, conn, input)?;
+        let req = request_review_inner(ws, conn, input, preflight_done)?;
         return Ok(MergeEnqueueReviewResult {
             review: req.reviews.into_iter().next(),
             reused: false,
@@ -92,64 +327,41 @@ pub fn attach_or_request_merge_review(
         });
     };
 
-    if input.kind == "code" {
-        if let Some(sha) = input.head_sha.map(str::trim).filter(|s| !s.is_empty()) {
-            let explicit_reviewer: Option<&str> = match input.reviewer_spec.trim() {
-                "" | "auto" => None,
-                "master" => Some(ws.config.project.master.as_str()),
-                other => Some(other),
-            };
-            let author_vendor = ws
-                .config
-                .peers
-                .get(input.author_peer)
-                .map(|p| p.vendor.as_str())
-                .unwrap_or("");
-            let mut stmt = conn.prepare(
-                "SELECT id, kind, merge_id, item_id, author_peer, reviewer_peer,
-                        requested_tier, actual_tier, branch, head_sha, artifact_path,
-                        round, status, blockers_count, important_count, nits_count,
-                        summary, report_path, waived_by, waive_reason,
-                        COALESCE(review_engine, 'peer'), ocr_status, ocr_model, ocr_effort,
-                        ocr_error, ocr_started_at, ocr_finished_at, ocr_tokens,
-                        created_at, updated_at, base_sha
-                 FROM reviews
-                 WHERE kind = 'code'
-                   AND head_sha = ?1
-                   AND status IN ('approved', 'pending', 'in_progress')
-                 ORDER BY
-                   CASE
-                     WHEN status = 'approved' AND base_sha IS NULL THEN 0
-                     WHEN status IN ('pending', 'in_progress') AND base_sha IS NULL THEN 1
-                     WHEN status = 'approved' AND base_sha IS NOT NULL THEN 2
-                     ELSE 3
-                   END,
-                   id DESC",
-            )?;
-            let candidates: Vec<ReviewRecord> = stmt
-                .query_map(params![sha], map_review)?
-                .filter_map(|r| r.ok())
-                .filter(|rv| match explicit_reviewer {
-                    Some(target) => rv.reviewer_peer == target,
-                    None => {
-                        rv.reviewer_peer != input.author_peer
-                            && (author_vendor.is_empty()
-                                || ws
-                                    .config
-                                    .peers
-                                    .get(&rv.reviewer_peer)
-                                    .map(|p| p.vendor.as_str() != author_vendor)
-                                    .unwrap_or(true))
-                    }
-                })
-                .collect();
+    let mut preflight_warnings: Vec<String> = Vec::new();
+    let mut resolved_sha_owned: Option<String> = input
+        .head_sha
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let mut did_preflight = preflight_done;
 
-            if let Some(existing) = candidates
-                .into_iter()
-                .find(|rv| rv.base_sha.is_none() || rv.status == "approved")
+    if input.kind == "code" {
+        if !preflight_done {
+            let engine_pref = if input.engine.trim().is_empty() {
+                "auto"
+            } else {
+                input.engine.trim()
+            };
+            let raw_branch = input.branch.map(str::trim).filter(|s| !s.is_empty());
+            let raw_sha = resolved_sha_owned.as_deref();
+            if raw_branch.is_some() || raw_sha.is_some() {
+                let pre =
+                    crate::ocr::preflight_review_git_head(ws, raw_branch, raw_sha, engine_pref)?;
+                preflight_warnings.extend(pre.warnings);
+                if let Some(resolved) = pre.resolved {
+                    resolved_sha_owned = Some(resolved.head_sha);
+                }
+                did_preflight = true;
+            }
+        }
+
+        if let Some(sha) = resolved_sha_owned.as_deref() {
+            if let Some(existing) =
+                find_reusable_merge_review(ws, conn, input.author_peer, input.reviewer_spec, sha)?
             {
                 let now = now_iso();
-                let short_head = &sha[..sha.len().min(12)];
+                let canonical_sha = existing.head_sha.as_deref().unwrap_or(sha);
+                let short_head = &canonical_sha[..canonical_sha.len().min(12)];
                 if existing.base_sha.is_none() {
                     if existing.merge_id.is_none() {
                         let _ = conn.execute(
@@ -158,8 +370,8 @@ pub fn attach_or_request_merge_review(
                         );
                     }
                     let _ = conn.execute(
-                        "UPDATE merges SET reviewer_peer = ?1, updated_at = ?2 WHERE id = ?3",
-                        params![existing.reviewer_peer, now, mid],
+                        "UPDATE merges SET reviewer_peer = ?1, head_sha = COALESCE(?2, head_sha), updated_at = ?3 WHERE id = ?4",
+                        params![existing.reviewer_peer, existing.head_sha.as_deref(), now, mid],
                     );
                     if existing.status == "approved" {
                         let note = format!(
@@ -205,13 +417,14 @@ pub fn attach_or_request_merge_review(
                             "review_id": updated.id,
                             "reviewer": updated.reviewer_peer,
                             "status": updated.status,
-                            "head_sha": sha,
+                            "head_sha": canonical_sha,
                         })),
                     );
+                    preflight_warnings.push(warn);
                     return Ok(MergeEnqueueReviewResult {
                         review: Some(updated),
                         reused: true,
-                        warnings: vec![warn],
+                        warnings: preflight_warnings,
                     });
                 } else {
                     // Approved pinned-range review (`base_sha IS NOT NULL`, e.g. #805):
@@ -220,8 +433,8 @@ pub fn attach_or_request_merge_review(
                     let base = existing.base_sha.as_deref().unwrap_or("");
                     let short_base = &base[..base.len().min(12)];
                     let _ = conn.execute(
-                        "UPDATE merges SET reviewer_peer = ?1, updated_at = ?2 WHERE id = ?3",
-                        params![existing.reviewer_peer, now, mid],
+                        "UPDATE merges SET reviewer_peer = ?1, head_sha = COALESCE(?2, head_sha), updated_at = ?3 WHERE id = ?4",
+                        params![existing.reviewer_peer, existing.head_sha.as_deref(), now, mid],
                     );
                     let warn = format!(
                         "Existing approved pinned-range code review #{} ({short_base}..{short_head}) already covers {short_head}; skipping duplicate full-branch review on merge enqueue (merge #{mid} remains pending). Run `peerswarm review request --merge {mid} --to {}` if you explicitly need a full-branch review.",
@@ -240,24 +453,30 @@ pub fn attach_or_request_merge_review(
                             "pinned_review_id": existing.id,
                             "reviewer": existing.reviewer_peer,
                             "base_sha": base,
-                            "head_sha": sha,
+                            "head_sha": canonical_sha,
                         })),
                     );
+                    preflight_warnings.push(warn);
                     return Ok(MergeEnqueueReviewResult {
                         review: None,
                         reused: true,
-                        warnings: vec![warn],
+                        warnings: preflight_warnings,
                     });
                 }
             }
         }
     }
 
-    let req = request_review(ws, conn, input)?;
+    let mut req_input = input;
+    if resolved_sha_owned.is_some() {
+        req_input.head_sha = resolved_sha_owned.as_deref();
+    }
+    let mut req = request_review_inner(ws, conn, req_input, did_preflight)?;
+    preflight_warnings.append(&mut req.warnings);
     Ok(MergeEnqueueReviewResult {
         review: req.reviews.into_iter().next(),
         reused: false,
-        warnings: req.warnings,
+        warnings: preflight_warnings,
     })
 }
 
@@ -367,6 +586,15 @@ pub fn request_review(
     conn: &Connection,
     input: RequestReviewInput<'_>,
 ) -> Result<RequestReviewResult> {
+    request_review_inner(ws, conn, input, false)
+}
+
+fn request_review_inner(
+    ws: &Workspace,
+    conn: &Connection,
+    input: RequestReviewInput<'_>,
+    skip_git_preflight: bool,
+) -> Result<RequestReviewResult> {
     if !VALID_REVIEW_KINDS.contains(&input.kind) {
         bail!(
             "invalid review kind '{}' (expected: {})",
@@ -400,7 +628,12 @@ pub fn request_review(
             bail!("--base is only supported for standalone code reviews (without --merge)");
         }
         let head = input.head_sha.ok_or_else(|| anyhow::anyhow!("--base requires a full --sha"))?;
-        Some(crate::ocr::resolve_exact_git_review_target(ws, base, head)?)
+        Some(crate::ocr::resolve_exact_git_review_target(
+            ws,
+            base,
+            head,
+            input.branch,
+        )?)
     } else {
         None
     };
@@ -569,11 +802,13 @@ pub fn request_review(
     // repository (main repo, submodule, or `[ocr].extra_repos`) before inserting the review row:
     // refreshes stale remote refs, fails closed on `--sha` mismatch, and populates `head_sha` when
     // `--sha` was omitted.
-    let head_sha = if input.kind == "code" && exact_target.is_none() {
+    let head_sha = if !skip_git_preflight && input.kind == "code" && exact_target.is_none() {
         let raw_branch = branch.as_deref().map(str::trim).filter(|s| !s.is_empty());
         let raw_sha = head_sha.as_deref().map(str::trim).filter(|s| !s.is_empty());
         if raw_branch.is_some() || raw_sha.is_some() {
-            match crate::ocr::preflight_review_git_head(ws, raw_branch, raw_sha, engine_pref)? {
+            let pre = crate::ocr::preflight_review_git_head(ws, raw_branch, raw_sha, engine_pref)?;
+            warnings.extend(pre.warnings);
+            match pre.resolved {
                 Some(resolved) => Some(resolved.head_sha),
                 None => head_sha,
             }
@@ -2605,6 +2840,37 @@ model = "gpt-6.2-sol"
         .unwrap();
         assert!(!res3.reused);
         assert!(res3.review.is_some());
+
+        // Case 4 (N2): Abbreviated 10-char `--sha` reuses the existing full-40-hex review.
+        let new_rev_id = res3.review.as_ref().unwrap().id;
+        let m4 = merge::enqueue_merge_with_options(
+            &conn, None, "work/agy/new", "dev", Some(&sha_new[..10]), "agy", "standard", None, false, "abbrev reuse", None,
+        )
+        .unwrap();
+        let res4 = attach_or_request_merge_review(
+            &ws,
+            &conn,
+            RequestReviewInput {
+                kind: "code",
+                author_peer: "agy",
+                reviewer_spec: "codex",
+                requested_tier: "standard",
+                merge_id: Some(m4.id),
+                item_id: None,
+                branch: Some("work/agy/new"),
+                head_sha: Some(&sha_new[..10]),
+                base_sha: None,
+                artifact_path: None,
+                summary: "abbrev reuse",
+                engine: "peer",
+                send_mail: false,
+                no_probe: true,
+            },
+        )
+        .unwrap();
+        assert!(res4.reused, "N2: abbreviated 10-char SHA must reuse existing 40-hex review");
+        assert_eq!(res4.review.as_ref().map(|r| r.id), Some(new_rev_id));
+        assert_eq!(merge::get_merge(&conn, m4.id).unwrap().head_sha.as_deref(), Some(sha_new));
     }
 
     #[test]

@@ -39891,16 +39891,17 @@ model = "sol"
     assert!(bad_stderr.contains(&spark_c2), "{bad_stderr}");
     assert!(bad_stderr.contains("third_party/sparkinfer"), "{bad_stderr}");
 
-    // 5. OCR run on a DB row whose `head_sha` doesn't match the fetched submodule tip refuses to
+    // 5. OCR run on a DB row whose `head_sha` does not exist in the fetched submodule refuses to
     //    invoke the OCR binary and falls back with `GitTargetShaMismatch`.
     let _ = std::fs::remove_file(&invoked_marker);
+    let missing_sha = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
     let conn2 = db::open_workspace_db(&ws).unwrap();
     let now = peerswarm::models::now_iso();
     conn2
         .execute(
             "INSERT INTO reviews (kind, author_peer, reviewer_peer, requested_tier, branch, head_sha, round, status, summary, review_engine, ocr_status, created_at, updated_at)
-             VALUES ('code', 'claude', 'codex', 'standard', 'work/claude/fitq-q-802', ?1, 3, 'pending', 'Stale SHA in DB', 'ocr', 'queued', ?2, ?2)",
-            rusqlite::params![spark_c1, now],
+             VALUES ('code', 'claude', 'codex', 'standard', 'work/claude/fitq-q-802', ?1, 3, 'pending', 'Missing SHA in DB', 'ocr', 'queued', ?2, ?2)",
+            rusqlite::params![missing_sha, now],
         )
         .unwrap();
     let stale_id = conn2.last_insert_rowid();
@@ -39932,5 +39933,306 @@ model = "sol"
     assert_eq!(
         stale_rv.ocr_error.as_deref(),
         Some(ocr::OcrOutwardCategory::GitTargetShaMismatch.fixed_message())
+    );
+
+    // 6. I3 end-to-end: request review at `spark_c2`, push `spark_c3` while queued ->
+    //    `review ocr run` STILL diffs `spark_base..spark_c2` cleanly (no GitTargetShaMismatch)!
+    let req_queued = Command::new(&bin)
+        .current_dir(&root)
+        .args([
+            "--root",
+            root.to_str().unwrap(),
+            "review",
+            "request",
+            "--from",
+            "claude",
+            "--to",
+            "codex",
+            "--branch",
+            "work/claude/fitq-q-802",
+            "--summary",
+            "Queued at c2 before c3 push",
+            "--no-probe",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(req_queued.status.success(), "{}", String::from_utf8_lossy(&req_queued.stderr));
+    let req_queued_json: serde_json::Value = serde_json::from_slice(&req_queued.stdout).unwrap();
+    let queued_id = req_queued_json["reviews"][0]["id"].as_i64().unwrap();
+    assert_eq!(req_queued_json["reviews"][0]["head_sha"].as_str(), Some(spark_c2.as_str()));
+
+    std::fs::write(spark_pusher.join("queued_c3.py"), "def c3(): return 3\n").unwrap();
+    git_in(&spark_pusher, &["add", "queued_c3.py"]);
+    git_in(&spark_pusher, &["commit", "-m", "spark c3 pushed while queued"]);
+    let spark_c3 = git_in(&spark_pusher, &["rev-parse", "HEAD"]);
+    git_in(&spark_pusher, &["push", "-q", "origin", "work/claude/fitq-q-802"]);
+
+    let _ = std::fs::remove_file(&invoked_marker);
+    let ocr_queued = Command::new(&bin)
+        .current_dir(&root)
+        .env("PEERSWARM_BIN", &bin)
+        .args([
+            "--root",
+            root.to_str().unwrap(),
+            "review",
+            "ocr",
+            "run",
+            &queued_id.to_string(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(ocr_queued.status.success(), "{}", String::from_utf8_lossy(&ocr_queued.stderr));
+    let ocr_queued_rv: peerswarm::models::ReviewRecord = serde_json::from_slice(&ocr_queued.stdout).unwrap();
+    assert_eq!(ocr_queued_rv.review_engine, "ocr", "push while queued must NOT trigger peer fallback");
+    assert_eq!(ocr_queued_rv.ocr_status.as_deref(), Some("completed"));
+    assert!(invoked_marker.exists());
+    let argv_queued = std::fs::read_to_string(&argv_log).unwrap();
+    assert!(
+        argv_queued.contains(&format!("--from\n{spark_base}\n--to\n{spark_c2}\n")),
+        "queued review must still diff pinned spark_base..spark_c2 (not {spark_c3}): {argv_queued}"
+    );
+
+    // 7. I4 end-to-end: `--base <spark_c2> --sha <spark_c4> --branch work/claude/fitq-q-802` where
+    //    `spark_c4` was pushed to the submodule bare remote and NOT fetched locally yet ->
+    //    automatically fetches and diffs exact `spark_c2..spark_c4`!
+    std::fs::write(spark_pusher.join("exact_c4.py"), "def c4(): return 4\n").unwrap();
+    git_in(&spark_pusher, &["add", "exact_c4.py"]);
+    git_in(&spark_pusher, &["commit", "-m", "spark c4 unfetched"]);
+    let spark_c4 = git_in(&spark_pusher, &["rev-parse", "HEAD"]);
+    git_in(&spark_pusher, &["push", "-q", "origin", "work/claude/fitq-q-802"]);
+
+    let req_exact = Command::new(&bin)
+        .current_dir(&root)
+        .args([
+            "--root",
+            root.to_str().unwrap(),
+            "review",
+            "request",
+            "--from",
+            "claude",
+            "--to",
+            "codex",
+            "--branch",
+            "work/claude/fitq-q-802",
+            "--base",
+            &spark_c2,
+            "--sha",
+            &spark_c4,
+            "--summary",
+            "Exact range unfetched submodule commit",
+            "--no-probe",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        req_exact.status.success(),
+        "I4 --base request failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&req_exact.stdout),
+        String::from_utf8_lossy(&req_exact.stderr)
+    );
+    let req_exact_json: serde_json::Value = serde_json::from_slice(&req_exact.stdout).unwrap();
+    let exact_id = req_exact_json["reviews"][0]["id"].as_i64().unwrap();
+    assert_eq!(req_exact_json["reviews"][0]["base_sha"].as_str(), Some(spark_c2.as_str()));
+    assert_eq!(req_exact_json["reviews"][0]["head_sha"].as_str(), Some(spark_c4.as_str()));
+
+    let ocr_exact = Command::new(&bin)
+        .current_dir(&root)
+        .env("PEERSWARM_BIN", &bin)
+        .args([
+            "--root",
+            root.to_str().unwrap(),
+            "review",
+            "ocr",
+            "run",
+            &exact_id.to_string(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(ocr_exact.status.success(), "{}", String::from_utf8_lossy(&ocr_exact.stderr));
+    let ocr_exact_rv: peerswarm::models::ReviewRecord = serde_json::from_slice(&ocr_exact.stdout).unwrap();
+    assert_eq!(ocr_exact_rv.ocr_status.as_deref(), Some("completed"));
+    let argv_exact = std::fs::read_to_string(&argv_log).unwrap();
+    assert!(
+        argv_exact.contains(&format!("--from\n{spark_c2}\n--to\n{spark_c4}\n")),
+        "OCR must diff exact spark_c2..spark_c4: {argv_exact}"
+    );
+
+    // 8. I6 + N2 end-to-end:
+    //    (a) Failed `merge enqueue --reviewer` (mismatched SHA) leaves ZERO new rows in `merges` or `reviews`.
+    //    (b) `merge enqueue --reviewer --sha <10-char-abbrev>` expands SHA and reuses existing full-40-hex review!
+    let conn3 = db::open_workspace_db(&ws).unwrap();
+    let merges_before: i64 = conn3.query_row("SELECT COUNT(*) FROM merges", [], |r| r.get(0)).unwrap();
+    let reviews_before: i64 = conn3.query_row("SELECT COUNT(*) FROM reviews", [], |r| r.get(0)).unwrap();
+    drop(conn3);
+
+    let bad_enqueue = Command::new(&bin)
+        .current_dir(&root)
+        .args([
+            "--root",
+            root.to_str().unwrap(),
+            "merge",
+            "enqueue",
+            "--branch",
+            "work/claude/fitq-q-802",
+            "--sha",
+            &spark_c1,
+            "--peer",
+            "claude",
+            "--reviewer",
+            "codex",
+            "--summary",
+            "Should refuse before inserting merge",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        !bad_enqueue.status.success(),
+        "merge enqueue with mismatched SHA must fail closed"
+    );
+    let conn4 = db::open_workspace_db(&ws).unwrap();
+    let merges_after_fail: i64 = conn4.query_row("SELECT COUNT(*) FROM merges", [], |r| r.get(0)).unwrap();
+    let reviews_after_fail: i64 = conn4.query_row("SELECT COUNT(*) FROM reviews", [], |r| r.get(0)).unwrap();
+    assert_eq!(merges_before, merges_after_fail, "I6: failed preflight must leave 0 orphan merge rows");
+    assert_eq!(reviews_before, reviews_after_fail, "failed preflight must leave 0 new review rows");
+    drop(conn4);
+
+    // Create a full-branch review for current tip `spark_c4` (stores full 40-hex `spark_c4`),
+    // then run `merge enqueue --reviewer codex --sha <10-char-abbrev>` -> MUST reuse instead of duplicating!
+    let req_c4 = Command::new(&bin)
+        .current_dir(&root)
+        .args([
+            "--root",
+            root.to_str().unwrap(),
+            "review",
+            "request",
+            "--from",
+            "claude",
+            "--to",
+            "codex",
+            "--branch",
+            "work/claude/fitq-q-802",
+            "--summary",
+            "Full branch review at c4",
+            "--no-probe",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(req_c4.status.success(), "{}", String::from_utf8_lossy(&req_c4.stderr));
+    let req_c4_json: serde_json::Value = serde_json::from_slice(&req_c4.stdout).unwrap();
+    let c4_rev_id = req_c4_json["reviews"][0]["id"].as_i64().unwrap();
+    assert_eq!(req_c4_json["reviews"][0]["head_sha"].as_str(), Some(spark_c4.as_str()));
+
+    let conn5 = db::open_workspace_db(&ws).unwrap();
+    let reviews_before_reuse: i64 = conn5.query_row("SELECT COUNT(*) FROM reviews", [], |r| r.get(0)).unwrap();
+    drop(conn5);
+
+    let reuse_enqueue = Command::new(&bin)
+        .current_dir(&root)
+        .args([
+            "--root",
+            root.to_str().unwrap(),
+            "merge",
+            "enqueue",
+            "--branch",
+            "work/claude/fitq-q-802",
+            "--sha",
+            &spark_c4[..10],
+            "--peer",
+            "claude",
+            "--reviewer",
+            "codex",
+            "--summary",
+            "Reuse review via abbreviated SHA",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        reuse_enqueue.status.success(),
+        "N2 merge enqueue with abbrev SHA failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&reuse_enqueue.stdout),
+        String::from_utf8_lossy(&reuse_enqueue.stderr)
+    );
+    let reuse_json: serde_json::Value = serde_json::from_slice(&reuse_enqueue.stdout).unwrap();
+    assert_eq!(reuse_json["reused"].as_bool(), Some(true), "N2: must reuse existing 40-hex review: {reuse_json}");
+    assert_eq!(reuse_json["review"]["id"].as_i64(), Some(c4_rev_id));
+    assert_eq!(reuse_json["merge"]["head_sha"].as_str(), Some(spark_c4.as_str()));
+    let conn6 = db::open_workspace_db(&ws).unwrap();
+    let reviews_after_reuse: i64 = conn6.query_row("SELECT COUNT(*) FROM reviews", [], |r| r.get(0)).unwrap();
+    assert_eq!(reviews_before_reuse, reviews_after_reuse, "N2: must create 0 duplicate reviews");
+
+    // 9. N5 end-to-end: wildcard `--branch 'work/*'` is rejected even under `--engine peer`,
+    //    and `GIT_ASKPASS`/`SSH_ASKPASS` from the parent process are cleared before `git fetch`.
+    let wildcard_cli = Command::new(&bin)
+        .current_dir(&root)
+        .args([
+            "--root",
+            root.to_str().unwrap(),
+            "review",
+            "request",
+            "--from",
+            "claude",
+            "--to",
+            "codex",
+            "--branch",
+            "work/*",
+            "--engine",
+            "peer",
+            "--summary",
+            "Wildcard must be rejected",
+            "--no-probe",
+        ])
+        .output()
+        .unwrap();
+    assert!(!wildcard_cli.status.success(), "N5: wildcard branch must fail closed even on --engine peer");
+
+    let askpass_probe = tmp.path().join("probe-upload-pack.sh");
+    let askpass_log = tmp.path().join("askpass-env.log");
+    std::fs::write(
+        &askpass_probe,
+        format!(
+            "#!/bin/sh\nprintf 'GIT_ASKPASS=%s\\nSSH_ASKPASS=%s\\n' \"${{GIT_ASKPASS:-}}\" \"${{SSH_ASKPASS:-}}\" > '{}'\nexec git-upload-pack \"$@\"\n",
+            askpass_log.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&askpass_probe, std::fs::Permissions::from_mode(0o755)).unwrap();
+    git_in(&spark_sub, &["config", "remote.origin.uploadpack", &askpass_probe.to_string_lossy()]);
+    let askpass_req = Command::new(&bin)
+        .current_dir(&root)
+        .env("GIT_ASKPASS", "/should/be/cleared/git-askpass")
+        .env("SSH_ASKPASS", "/should/be/cleared/ssh-askpass")
+        .args([
+            "--root",
+            root.to_str().unwrap(),
+            "review",
+            "request",
+            "--from",
+            "claude",
+            "--to",
+            "codex",
+            "--branch",
+            "work/claude/fitq-q-802",
+            "--sha",
+            &spark_c4,
+            "--engine",
+            "peer",
+            "--summary",
+            "Askpass env strip verification",
+            "--no-probe",
+        ])
+        .output()
+        .unwrap();
+    assert!(askpass_req.status.success(), "{}", String::from_utf8_lossy(&askpass_req.stderr));
+    let askpass_captured = std::fs::read_to_string(&askpass_log).unwrap();
+    assert_eq!(
+        askpass_captured,
+        "GIT_ASKPASS=\nSSH_ASKPASS=\n",
+        "N5: GIT_ASKPASS and SSH_ASKPASS must be cleared in git fetch subprocess: {askpass_captured}"
     );
 }

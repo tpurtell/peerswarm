@@ -1715,12 +1715,38 @@ pub fn run(cli: Cli) -> Result<i32> {
                         .or_else(|| std::env::var("PEERSWARM_PEER").ok().filter(|s| !s.is_empty()))
                         .unwrap_or_else(|| "operator".to_string());
                     let base_branch = base.unwrap_or_else(|| ws.config.project.integration_branch.clone());
+                    let mut warnings: Vec<String> = Vec::new();
+                    let mut effective_sha = sha.clone();
+                    let mut review_preflight_done = false;
+                    if let Some(rev_spec) = reviewer.as_deref() {
+                        // Validate merge options and run git/review preflight BEFORE inserting the
+                        // merge row so a refused preflight never leaves an orphan `pending` merge
+                        // row (I6) and abbreviated `--sha` values expand to full 40-hex before
+                        // review reuse lookup (N2).
+                        merge::validate_enqueue_options(&review_tier, item, closes_item)?;
+                        let pre = review::preflight_merge_review(
+                            &ws,
+                            &conn,
+                            &by,
+                            rev_spec,
+                            &reviewer_tier,
+                            Some(&branch),
+                            sha.as_deref(),
+                            "auto",
+                            false,
+                        )?;
+                        if let Some(resolved_sha) = pre.resolved_sha {
+                            effective_sha = Some(resolved_sha);
+                        }
+                        warnings.extend(pre.warnings);
+                        review_preflight_done = true;
+                    }
                     let mut m = merge::enqueue_merge_with_options(
                         &conn,
                         item,
                         &branch,
                         &base_branch,
-                        sha.as_deref(),
+                        effective_sha.as_deref(),
                         &by,
                         &review_tier,
                         None,
@@ -1730,9 +1756,8 @@ pub fn run(cli: Cli) -> Result<i32> {
                     )?;
                     let mut created_review: Option<models::ReviewRecord> = None;
                     let mut reused_review = false;
-                    let mut warnings: Vec<String> = Vec::new();
                     if let Some(rev_spec) = reviewer.as_deref() {
-                        let req = review::attach_or_request_merge_review(
+                        let req = review::attach_or_request_merge_review_with_preflight(
                             &ws,
                             &conn,
                             review::RequestReviewInput {
@@ -1743,7 +1768,7 @@ pub fn run(cli: Cli) -> Result<i32> {
                                 merge_id: Some(m.id),
                                 item_id: item,
                                 branch: Some(&branch),
-                                head_sha: sha.as_deref(),
+                                head_sha: effective_sha.as_deref(),
                                 base_sha: None,
                                 artifact_path: artifact.as_deref(),
                                 summary: &summary,
@@ -1753,6 +1778,7 @@ pub fn run(cli: Cli) -> Result<i32> {
                                 send_mail: true,
                                 no_probe: false,
                             },
+                            review_preflight_done,
                         )?;
                         if no_mail
                             && req
