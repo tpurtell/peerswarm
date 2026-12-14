@@ -120,6 +120,37 @@ pub fn enqueue_merge_with_options(
     summary: &str,
     gh_pr_number: Option<i64>,
 ) -> Result<MergeEntry> {
+    enqueue_merge_with_options_inner(
+        conn,
+        item_id,
+        branch,
+        base_branch,
+        head_sha,
+        submitted_by,
+        review_tier,
+        reviewer_peer,
+        closes_item,
+        summary,
+        gh_pr_number,
+        reviewer_peer.is_none(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn enqueue_merge_with_options_inner(
+    conn: &Connection,
+    item_id: Option<i64>,
+    branch: &str,
+    base_branch: &str,
+    head_sha: Option<&str>,
+    submitted_by: &str,
+    review_tier: &str,
+    reviewer_peer: Option<&str>,
+    closes_item: bool,
+    summary: &str,
+    gh_pr_number: Option<i64>,
+    auto_link_existing_reviews: bool,
+) -> Result<MergeEntry> {
     validate_enqueue_options(review_tier, item_id, closes_item)?;
     let now = now_iso();
     let id = {
@@ -179,6 +210,9 @@ pub fn enqueue_merge_with_options(
             "closes_item": closes_item,
         })),
     )?;
+    if auto_link_existing_reviews && head_sha.is_some() {
+        let _ = crate::review::auto_link_matching_reviews_for_merge(None, conn, id, true)?;
+    }
     get_merge(conn, id)
 }
 
@@ -430,6 +464,9 @@ pub fn set_merge_status_with_record(
         ),
         Some(&details),
     )?;
+    if head_sha.is_some() && matches!(status, "pending" | "testing") {
+        let _ = crate::review::auto_link_matching_reviews_for_merge(None, conn, id, false)?;
+    }
     get_merge(conn, id)
 }
 

@@ -2925,6 +2925,482 @@ fn git_default_base_ref(repo: &Path, hint: Option<&str>, remote: Option<&str>) -
     None
 }
 
+/// Split an optional `<repo>:<branch>` qualifier and strip `refs/heads/` or `refs/remotes/<r>/`
+/// for read-only repo/branch matching (never fails on synthetic branch names).
+pub(crate) fn parse_branch_repo_and_name(raw: &str) -> (Option<String>, String) {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return (None, String::new());
+    }
+    let (repo_hint, rhs) = match trimmed.split_once(':') {
+        Some((lhs, rhs)) if !lhs.trim().is_empty() && !rhs.trim().is_empty() => {
+            (Some(lhs.trim().to_string()), rhs.trim())
+        }
+        _ => (None, trimmed),
+    };
+    let bare = if let Some(rest) = rhs.strip_prefix("refs/heads/") {
+        rest
+    } else if let Some(rest) = rhs.strip_prefix("refs/remotes/") {
+        rest.split_once('/').map(|(_, b)| b).unwrap_or(rest)
+    } else if let Some(rest) = rhs.strip_prefix("origin/") {
+        rest
+    } else {
+        rhs
+    };
+    (repo_hint, bare.to_string())
+}
+
+/// Check whether two optional `<repo>:` qualifiers refer to compatible repositories.
+pub(crate) fn repo_hints_compatible(
+    ws: Option<&Workspace>,
+    hint_a: Option<&str>,
+    hint_b: Option<&str>,
+) -> bool {
+    let a = hint_a.map(str::trim).filter(|s| !s.is_empty());
+    let b = hint_b.map(str::trim).filter(|s| !s.is_empty());
+    match (a, b) {
+        (Some(ha), Some(hb)) => {
+            if normalize_repo_identifier(ha) == normalize_repo_identifier(hb) {
+                return true;
+            }
+            if let Some(ws) = ws {
+                let repos = discover_candidate_repos(ws);
+                return repos.iter().any(|c| {
+                    candidate_matches_repo_hint(ws, c, ha)
+                        && candidate_matches_repo_hint(ws, c, hb)
+                });
+            }
+            false
+        }
+        _ => true,
+    }
+}
+
+/// Resolved local (zero-network) repository context for evaluating merge approval and SHA links.
+#[derive(Debug, Clone)]
+pub(crate) struct LocalRepoContext {
+    pub repo_dir: PathBuf,
+    pub base_commit: Option<String>,
+    pub canonical_head: Option<String>,
+}
+
+fn pick_newer_branch_commit(
+    repo: &Path,
+    branch_name: &str,
+    remote: Option<&str>,
+    target_head: Option<&str>,
+) -> Option<String> {
+    let raw = branch_name.trim();
+    if raw.is_empty() || !is_safe_git_ref_component(raw) {
+        return None;
+    }
+    let rem = remote.unwrap_or("origin");
+    let local_sha = git_rev_parse_commit(repo, &format!("refs/heads/{raw}"));
+    let remote_sha = git_rev_parse_commit(repo, &format!("refs/remotes/{rem}/{raw}"));
+    match (local_sha, remote_sha) {
+        (Some(l), Some(r)) => {
+            if l == r || git_is_ancestor(repo, &l, &r) {
+                Some(r)
+            } else if git_is_ancestor(repo, &r, &l) {
+                Some(l)
+            } else if let Some(h) = target_head {
+                if git_is_ancestor(repo, &l, h) && !git_is_ancestor(repo, &r, h) {
+                    Some(l)
+                } else {
+                    Some(r)
+                }
+            } else {
+                Some(r)
+            }
+        }
+        (Some(l), None) => Some(l),
+        (None, Some(r)) => Some(r),
+        (None, None) => git_rev_parse_commit(repo, raw),
+    }
+}
+
+fn resolve_local_base_commit(
+    repo: &Path,
+    base_branch: &str,
+    base_hint: Option<&str>,
+    remote: Option<&str>,
+    target_head: Option<&str>,
+) -> Option<String> {
+    let (_, bare_base) = parse_branch_repo_and_name(base_branch);
+    if !bare_base.is_empty() {
+        if let Some(c) = pick_newer_branch_commit(repo, &bare_base, remote, target_head) {
+            return Some(c);
+        }
+    }
+    if let Some(h) = base_hint {
+        if let Some(c) = pick_newer_branch_commit(repo, h, remote, target_head) {
+            return Some(c);
+        }
+    }
+    for fallback in ["main", "dev", "master"] {
+        if let Some(c) = pick_newer_branch_commit(repo, fallback, remote, target_head) {
+            return Some(c);
+        }
+    }
+    git_default_base_ref(repo, base_hint, remote)
+        .and_then(|r| git_rev_parse_commit(repo, &r))
+}
+
+/// Resolve the local repository, resolved base commit, and canonical 40-hex head SHA for a merge
+/// without performing any network fetches.
+pub(crate) fn resolve_local_merge_repo_context(
+    ws: &Workspace,
+    branch: &str,
+    base_branch: &str,
+    head_sha: Option<&str>,
+) -> Option<LocalRepoContext> {
+    let branch_opt = Some(branch.trim()).filter(|s| !s.is_empty());
+    let parsed_branch = branch_opt.and_then(|raw| parse_branch_spec(raw).ok());
+    let repos = if let Some(ref sp) = parsed_branch {
+        filter_candidate_repos_by_branch(ws, Some(sp), branch_opt).ok()?
+    } else if let (Some(hint), _) = parse_branch_repo_and_name(branch) {
+        let all = discover_candidate_repos(ws);
+        let matched: Vec<CandidateRepo> = all
+            .into_iter()
+            .filter(|c| candidate_matches_repo_hint(ws, c, &hint))
+            .collect();
+        if matched.is_empty() {
+            return None;
+        }
+        matched
+    } else {
+        discover_candidate_repos(ws)
+    };
+
+    let sha_opt = head_sha.map(str::trim).filter(|s| !s.is_empty());
+
+    // Priority 1: repository that locally owns `head_sha`.
+    if let Some(sha) = sha_opt {
+        for cand in &repos {
+            if let Some(full) = local_commit_matching_sha(&cand.repo_dir, sha) {
+                let remote = parsed_branch
+                    .as_ref()
+                    .and_then(|sp| resolve_repo_remote_and_branch(&cand.repo_dir, sp).0)
+                    .or_else(|| git_resolve_repo_remote(&cand.repo_dir, None, None));
+                let base_commit = resolve_local_base_commit(
+                    &cand.repo_dir,
+                    base_branch,
+                    cand.base_hint.as_deref(),
+                    remote.as_deref(),
+                    Some(&full),
+                );
+                return Some(LocalRepoContext {
+                    repo_dir: cand.repo_dir.clone(),
+                    base_commit,
+                    canonical_head: Some(full),
+                });
+            }
+        }
+    }
+
+    // Priority 2: repository that has a local/tracking ref for `branch`.
+    if let Some(ref sp) = parsed_branch {
+        for cand in &repos {
+            if repo_has_local_branch_ref(&cand.repo_dir, sp) {
+                let remote = resolve_repo_remote_and_branch(&cand.repo_dir, sp).0;
+                let base_commit = resolve_local_base_commit(
+                    &cand.repo_dir,
+                    base_branch,
+                    cand.base_hint.as_deref(),
+                    remote.as_deref(),
+                    None,
+                );
+                return Some(LocalRepoContext {
+                    repo_dir: cand.repo_dir.clone(),
+                    base_commit,
+                    canonical_head: None,
+                });
+            }
+        }
+    }
+
+    // Priority 3: unambiguous repo qualifier matched exactly one candidate repo.
+    if repos.len() == 1 {
+        let cand = &repos[0];
+        let remote = git_resolve_repo_remote(&cand.repo_dir, None, None);
+        let base_commit = resolve_local_base_commit(
+            &cand.repo_dir,
+            base_branch,
+            cand.base_hint.as_deref(),
+            remote.as_deref(),
+            None,
+        );
+        return Some(LocalRepoContext {
+            repo_dir: cand.repo_dir.clone(),
+            base_commit,
+            canonical_head: None,
+        });
+    }
+
+    None
+}
+
+/// Best-effort local-only resolution of `sha` to `(repo_dir, full_40_hex_sha)` in candidate repos.
+pub(crate) fn resolve_local_commit_in_workspace(
+    ws: &Workspace,
+    branch: Option<&str>,
+    sha: &str,
+) -> Option<(PathBuf, String)> {
+    let sha = sha.trim();
+    if !is_hex_sha_like(sha) {
+        return None;
+    }
+    let branch_opt = branch.map(str::trim).filter(|s| !s.is_empty());
+    let parsed_branch = branch_opt.and_then(|raw| parse_branch_spec(raw).ok());
+    let repos = if let Some(ref sp) = parsed_branch {
+        filter_candidate_repos_by_branch(ws, Some(sp), branch_opt).ok()?
+    } else if let Some(raw) = branch_opt {
+        if let (Some(hint), _) = parse_branch_repo_and_name(raw) {
+            let matched: Vec<CandidateRepo> = discover_candidate_repos(ws)
+                .into_iter()
+                .filter(|c| candidate_matches_repo_hint(ws, c, &hint))
+                .collect();
+            if matched.is_empty() {
+                return None;
+            }
+            matched
+        } else {
+            discover_candidate_repos(ws)
+        }
+    } else {
+        discover_candidate_repos(ws)
+    };
+    for cand in &repos {
+        if let Some(full) = local_commit_matching_sha(&cand.repo_dir, sha) {
+            return Some((cand.repo_dir.clone(), full));
+        }
+    }
+    None
+}
+
+/// Returns true when `sha` does NOT exist in `target_repo` but DOES exist in a different
+/// workspace repository (main repo, submodule, or `[ocr].extra_repos`).
+pub(crate) fn commit_belongs_exclusively_to_other_repo(
+    ws: &Workspace,
+    target_repo: &Path,
+    sha: &str,
+) -> bool {
+    let sha = sha.trim();
+    if !is_hex_sha_like(sha) {
+        return false;
+    }
+    if local_commit_matching_sha(target_repo, sha).is_some() {
+        return false;
+    }
+    let target_canon = fs::canonicalize(target_repo).unwrap_or_else(|_| target_repo.to_path_buf());
+    for cand in discover_candidate_repos(ws) {
+        let cand_canon = fs::canonicalize(&cand.repo_dir).unwrap_or_else(|_| cand.repo_dir.clone());
+        if cand_canon == target_canon {
+            continue;
+        }
+        if local_commit_matching_sha(&cand.repo_dir, sha).is_some() {
+            return true;
+        }
+    }
+    false
+}
+
+/// Check whether `target_repo` matches an explicit `<repo>:` qualifier from a review branch.
+pub(crate) fn repo_dir_matches_hint(ws: &Workspace, target_repo: &Path, hint: &str) -> bool {
+    let target_canon = fs::canonicalize(target_repo).unwrap_or_else(|_| target_repo.to_path_buf());
+    for cand in discover_candidate_repos(ws) {
+        let cand_canon = fs::canonicalize(&cand.repo_dir).unwrap_or_else(|_| cand.repo_dir.clone());
+        if cand_canon == target_canon {
+            return candidate_matches_repo_hint(ws, &cand, hint);
+        }
+    }
+    false
+}
+
+pub(crate) fn resolve_commit_in_repo(repo: &Path, rev: &str) -> Option<String> {
+    local_commit_matching_sha(repo, rev)
+}
+
+pub(crate) fn is_ambiguous_hex_prefix_in_repo(repo: &Path, short_hex: &str) -> bool {
+    let s = short_hex.trim();
+    if !(4..40).contains(&s.len()) || !s.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return false;
+    }
+    let Ok(out) = Command::new("git")
+        .args([
+            "-C",
+            &repo.to_string_lossy(),
+            "rev-parse",
+            "--verify",
+            &format!("{s}^{{commit}}"),
+        ])
+        .stdin(Stdio::null())
+        .output()
+    else {
+        return false;
+    };
+    if out.status.success() {
+        return false;
+    }
+    String::from_utf8_lossy(&out.stderr)
+        .to_ascii_lowercase()
+        .contains("ambiguous")
+}
+
+pub(crate) fn git_commit_is_ancestor(repo: &Path, ancestor: &str, descendant: &str) -> bool {
+    git_is_ancestor(repo, ancestor, descendant)
+}
+
+pub(crate) fn git_commit_merge_base(repo: &Path, a: &str, b: &str) -> Option<String> {
+    git_merge_base(repo, a, b)
+}
+
+pub(crate) fn git_commit_tree(repo: &Path, rev: &str) -> Option<String> {
+    let out = Command::new("git")
+        .args([
+            "-C",
+            &repo.to_string_lossy(),
+            "rev-parse",
+            "--verify",
+            "--quiet",
+            &format!("{rev}^{{tree}}"),
+        ])
+        .stdin(Stdio::null())
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let tree = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    is_strict_commit_sha40(&tree).then(|| tree.to_ascii_lowercase())
+}
+
+/// Compute a deterministic, whitespace-preserving, file-order-independent patch-id for the
+/// commit range `from..to` via `git diff-tree -r -p ... | git patch-id --verbatim`.
+/// Returns `None` on empty diffs or any git subprocess failure (fail closed).
+pub(crate) fn git_range_patch_id_verbatim(repo: &Path, from: &str, to: &str) -> Option<String> {
+    if !is_strict_commit_sha40(from) || !is_strict_commit_sha40(to) {
+        return None;
+    }
+    let mut diff_child = Command::new("git")
+        .args([
+            "-C",
+            &repo.to_string_lossy(),
+            "diff-tree",
+            "-r",
+            "-p",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--no-renames",
+            "--binary",
+            "--no-color",
+            "--submodule=short",
+            "--src-prefix=a/",
+            "--dst-prefix=b/",
+            "--diff-algorithm=myers",
+            from,
+            to,
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let diff_stdout = diff_child.stdout.take()?;
+    let patch_id_child = match Command::new("git")
+        .args(["patch-id", "--verbatim"])
+        .stdin(Stdio::from(diff_stdout))
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+    {
+        Ok(c) => c,
+        Err(_) => {
+            let _ = diff_child.kill();
+            let _ = diff_child.wait();
+            return None;
+        }
+    };
+    let patch_out = patch_id_child.wait_with_output().ok();
+    let diff_status = diff_child.wait().ok();
+    let (Some(patch_out), Some(diff_status)) = (patch_out, diff_status) else {
+        return None;
+    };
+    if !diff_status.success() || !patch_out.status.success() {
+        return None;
+    }
+    let stdout = String::from_utf8_lossy(&patch_out.stdout);
+    let pid = stdout.split_whitespace().next()?.trim();
+    is_strict_commit_sha40(pid).then(|| pid.to_ascii_lowercase())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RebaseEquivalence {
+    IdenticalTree,
+    PatchIdEquivalent,
+}
+
+impl RebaseEquivalence {
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::IdenticalTree => "same-tree",
+            Self::PatchIdEquivalent => "patch-id",
+        }
+    }
+}
+
+/// Explicit git-verified rebase-only equivalence rule between an approved commit `reviewed_sha`
+/// and a moved merge commit `merge_sha` relative to `base_commit` in `repo`:
+///
+/// 1. Both commits must resolve locally in `repo`, be distinct, and share valid merge-bases
+///    `mb_old = merge-base(base_commit, reviewed_sha)` and `mb_new = merge-base(base_commit, merge_sha)`.
+/// 2. **Identical-tree rule** (amend / squash / no-op base move):
+///    `tree(reviewed_sha) == tree(merge_sha)` AND `tree(mb_old) == tree(mb_new)`.
+///    (Requiring equal merge-base trees prevents a commit on a newer base from reverting base
+///    changes back to `tree(reviewed_sha)`.)
+/// 3. **Patch-ID rebase rule** (clean rebase or clean back-merge onto a newer base):
+///    `is_ancestor(mb_old, mb_new)` (base moved forward or stayed equal),
+///    `mb_old != reviewed_sha` and `mb_new != merge_sha` (both are non-empty branch diffs),
+///    AND `git_range_patch_id_verbatim(mb_old, reviewed_sha) == git_range_patch_id_verbatim(mb_new, merge_sha)`.
+///    `--verbatim` (which implies `--stable`) ignores hunk line numbers, index hashes, and file
+///    order while preserving whitespace/indentation, binary patches, file modes, submodule pointers,
+///    and `-U3` hunk context; any code, whitespace, mode, binary, or near-conflict edit fails closed.
+pub(crate) fn check_rebase_only_equivalence(
+    repo: &Path,
+    base_commit: &str,
+    reviewed_sha: &str,
+    merge_sha: &str,
+) -> Option<RebaseEquivalence> {
+    let r_full = git_rev_parse_commit(repo, reviewed_sha)?;
+    let m_full = git_rev_parse_commit(repo, merge_sha)?;
+    if r_full == m_full {
+        return None;
+    }
+    let mb_old = git_merge_base(repo, base_commit, &r_full)?;
+    let mb_new = git_merge_base(repo, base_commit, &m_full)?;
+
+    if let (Some(r_tree), Some(m_tree), Some(mb_old_tree), Some(mb_new_tree)) = (
+        git_commit_tree(repo, &r_full),
+        git_commit_tree(repo, &m_full),
+        git_commit_tree(repo, &mb_old),
+        git_commit_tree(repo, &mb_new),
+    ) {
+        if r_tree == m_tree && mb_old_tree == mb_new_tree {
+            return Some(RebaseEquivalence::IdenticalTree);
+        }
+    }
+
+    if !git_is_ancestor(repo, &mb_old, &mb_new) {
+        return None;
+    }
+    if mb_old == r_full || mb_new == m_full {
+        return None;
+    }
+    let old_pid = git_range_patch_id_verbatim(repo, &mb_old, &r_full)?;
+    let new_pid = git_range_patch_id_verbatim(repo, &mb_new, &m_full)?;
+    (old_pid == new_pid).then_some(RebaseEquivalence::PatchIdEquivalent)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum GitFetchOutcome {
     NoRemote,

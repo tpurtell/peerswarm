@@ -1740,8 +1740,16 @@ pub fn run(cli: Cli) -> Result<i32> {
                         }
                         warnings.extend(pre.warnings.iter().cloned());
                         review_preflight = Some(pre);
+                    } else if let Some(raw_sha) = sha.as_deref() {
+                        // Best-effort local-only SHA canonicalization (zero network fetches)
+                        // so abbreviated `--sha` values match stored 40-hex reviews cleanly.
+                        if let Some((_, full_sha)) =
+                            ocr::resolve_local_commit_in_workspace(&ws, Some(&branch), raw_sha)
+                        {
+                            effective_sha = Some(full_sha);
+                        }
                     }
-                    let mut m = merge::enqueue_merge_with_options(
+                    let mut m = merge::enqueue_merge_with_options_inner(
                         &conn,
                         item,
                         &branch,
@@ -1753,9 +1761,11 @@ pub fn run(cli: Cli) -> Result<i32> {
                         closes_item,
                         &summary,
                         pr,
+                        false,
                     )?;
                     let mut created_review: Option<models::ReviewRecord> = None;
                     let mut reused_review = false;
+                    let mut auto_linked_review: Option<review::AutoLinkMergeReviewResult> = None;
                     if let Some(rev_spec) = reviewer.as_deref() {
                         let req = review::attach_or_request_merge_review_with_preflight(
                             &ws,
@@ -1795,6 +1805,16 @@ pub fn run(cli: Cli) -> Result<i32> {
                         created_review = req.review;
                         reused_review = req.reused;
                         m = merge::get_merge(&conn, m.id)?;
+                    } else if effective_sha.is_some() {
+                        auto_linked_review = review::auto_link_matching_reviews_for_merge(
+                            Some(&ws),
+                            &conn,
+                            m.id,
+                            true,
+                        )?;
+                        if auto_linked_review.is_some() {
+                            m = merge::get_merge(&conn, m.id)?;
+                        }
                     }
                     let steward = schedule::select_duty_steward(&ws, &conn, &[by.as_str()]).ok();
                     let mut steward_notified_mail: Option<(String, i64)> = None;
@@ -1883,6 +1903,14 @@ pub fn run(cli: Cli) -> Result<i32> {
                                 "  {verb} cross-vendor code review #{} -> {} (tier={}, R{}{})",
                                 rv.id, rv.reviewer_peer, rv.requested_tier, rv.round, eng
                             );
+                        } else if let Some(ref linked) = auto_linked_review {
+                            println!(
+                                "  auto-linked {} code review #{} -> {} ({})",
+                                linked.review.status,
+                                linked.review.id,
+                                linked.review.reviewer_peer,
+                                linked.evaluation.state_label
+                            );
                         }
                         if let Some(ref choice) = steward {
                             if choice.should_offload_master() {
@@ -1910,8 +1938,20 @@ pub fn run(cli: Cli) -> Result<i32> {
                 }
                 MergeCmd::Show { id } => {
                     let m = merge::get_merge(&conn, id)?;
+                    let approval = review::evaluate_merge_approval(Some(&ws), &conn, &m)?;
                     if json_mode {
-                        println!("{}", serde_json::to_string_pretty(&m)?);
+                        let mut val = serde_json::to_value(&m)?;
+                        if let Some(obj) = val.as_object_mut() {
+                            obj.insert(
+                                "reviewed_sha".to_string(),
+                                serde_json::to_value(&approval.reviewed_sha)?,
+                            );
+                            obj.insert(
+                                "review_approval".to_string(),
+                                serde_json::to_value(&approval)?,
+                            );
+                        }
+                        println!("{}", serde_json::to_string_pretty(&val)?);
                     } else {
                         let item_str = m
                             .item_id
@@ -1927,12 +1967,14 @@ pub fn run(cli: Cli) -> Result<i32> {
                             m.base_branch
                         );
                         println!(
-                            "  item={} closes_item={} by={} claimed={} sha={} pr={:?}",
+                            "  item={} closes_item={} by={} claimed={} sha={} reviewed_sha={} ({}) pr={:?}",
                             item_str,
                             m.closes_item,
                             m.submitted_by,
                             m.claimed_by.as_deref().unwrap_or("-"),
                             m.head_sha.as_deref().unwrap_or("-"),
+                            approval.reviewed_sha.as_deref().unwrap_or("-"),
+                            approval.state_label,
                             m.gh_pr_number
                         );
                         if !m.summary.is_empty() {
@@ -1948,17 +1990,57 @@ pub fn run(cli: Cli) -> Result<i32> {
                 MergeCmd::List { status } => {
                     let list = merge::list_merges(&conn, status.as_deref())?;
                     if json_mode {
-                        println!("{}", serde_json::to_string_pretty(&list)?);
+                        let mut out_vals = Vec::with_capacity(list.len());
+                        for m in &list {
+                            let approval = review::evaluate_merge_approval(Some(&ws), &conn, m)?;
+                            let mut val = serde_json::to_value(m)?;
+                            if let Some(obj) = val.as_object_mut() {
+                                obj.insert(
+                                    "reviewed_sha".to_string(),
+                                    serde_json::to_value(&approval.reviewed_sha)?,
+                                );
+                                obj.insert(
+                                    "review_approval".to_string(),
+                                    serde_json::to_value(&approval)?,
+                                );
+                            }
+                            out_vals.push(val);
+                        }
+                        println!("{}", serde_json::to_string_pretty(&out_vals)?);
                     } else if list.is_empty() {
                         println!("Merge queue is empty.");
                     } else {
                         for m in &list {
+                            let approval = review::evaluate_merge_approval(Some(&ws), &conn, m)?;
                             let item_str = m
                                 .item_id
                                 .map(|iid| format!("#{iid}"))
                                 .unwrap_or_else(|| "-".to_string());
+                            let rev_sha_tag = match (
+                                approval.reviewed_sha.as_deref(),
+                                approval.stale,
+                                approval.kind,
+                            ) {
+                                (Some(rsha), true, _) => format!(
+                                    " reviewed_sha={}(STALE)",
+                                    &rsha[..rsha.len().min(12)]
+                                ),
+                                (None, true, _) => " reviewed_sha=-(STALE)".to_string(),
+                                (
+                                    Some(rsha),
+                                    false,
+                                    Some(review::MergeApprovalKind::RebaseEquivalent),
+                                ) => format!(
+                                    " reviewed_sha={}(rebase)",
+                                    &rsha[..rsha.len().min(12)]
+                                ),
+                                (Some(rsha), false, _) => {
+                                    format!(" reviewed_sha={}", &rsha[..rsha.len().min(12)])
+                                }
+                                (None, false, _) => String::new(),
+                            };
                             println!(
-                                "#{} [{}|{}|rev={}] {} -> {} item={} closes_item={} by={} claimed={} sha={} pr={:?} {}",
+                                "#{} [{}|{}|rev={}] {} -> {} item={} closes_item={} by={} claimed={} sha={}{} pr={:?} {}",
                                 m.id,
                                 m.status,
                                 m.review_tier,
@@ -1970,6 +2052,7 @@ pub fn run(cli: Cli) -> Result<i32> {
                                 m.submitted_by,
                                 m.claimed_by.as_deref().unwrap_or("-"),
                                 m.head_sha.as_deref().unwrap_or("-"),
+                                rev_sha_tag,
                                 m.gh_pr_number,
                                 m.summary
                             );
@@ -2001,31 +2084,62 @@ pub fn run(cli: Cli) -> Result<i32> {
                     let prev_item_status = pre
                         .item_id
                         .and_then(|iid| pm::get_item(&conn, iid).ok().map(|i| i.status));
-                    let unreviewed_std = status == "merged"
-                        && pre.review_tier == "standard"
-                        && pre.status != "approved"
-                        && !review::has_approved_or_waived_review(&conn, id)?;
+                    let resolved_sha = sha.as_deref().map(|raw_sha| {
+                        ocr::resolve_local_commit_in_workspace(&ws, Some(&pre.branch), raw_sha)
+                            .map(|(_, full)| full)
+                            .unwrap_or_else(|| raw_sha.to_string())
+                    });
+                    let effective_sha = resolved_sha
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .or(pre.head_sha.as_deref());
+                    let std_approval = if status == "merged" && pre.review_tier == "standard" {
+                        Some(review::evaluate_merge_approval_for_sha(
+                            Some(&ws),
+                            &conn,
+                            &pre,
+                            effective_sha,
+                        )?)
+                    } else {
+                        None
+                    };
+                    let unreviewed_std = match std_approval {
+                        Some(ref eval) => {
+                            !eval.approved && !(effective_sha.is_none() && pre.status == "approved")
+                        }
+                        None => false,
+                    };
                     // Optional proof that land-pr created this PR. A bad record is never an error.
                     let (record, record_problem) = match own_pr::load_landing_record(
                         &landing_record,
                         &ws.config.github,
                         &status,
-                        sha.as_deref(),
+                        resolved_sha.as_deref(),
                         pr,
                     ) {
                         Ok(record) => (record, None),
                         Err(reason) => (None, Some(reason)),
                     };
-                    let m = merge::set_merge_status_with_record(
+                    let mut m = merge::set_merge_status_with_record(
                         &conn,
                         id,
                         &status,
                         &who,
                         note.as_deref(),
-                        sha.as_deref(),
+                        resolved_sha.as_deref(),
                         pr,
                         record.as_ref(),
                     )?;
+                    if resolved_sha.is_some() && matches!(status.as_str(), "pending" | "testing") {
+                        let _ = review::auto_link_matching_reviews_for_merge(
+                            Some(&ws),
+                            &conn,
+                            id,
+                            false,
+                        )?;
+                        m = merge::get_merge(&conn, id)?;
+                    }
                     let followups = if status == "merged" && m.closes_item {
                         if let Some(iid) = m.item_id {
                             if !matches!(prev_item_status.as_deref(), Some("done" | "cancelled")) {
@@ -2078,10 +2192,22 @@ pub fn run(cli: Cli) -> Result<i32> {
                             }
                         }
                         if unreviewed_std {
-                            println!(
-                                "  NOTE: standard-tier merge #{} landed without an approved/waived cross-vendor review (use `--review-tier fast` for Tier 0 changes).",
-                                m.id
-                            );
+                            if let Some(ref eval) = std_approval {
+                                if eval.stale {
+                                    println!(
+                                        "  NOTE: standard-tier merge #{} landed at {} without approval for that SHA (reviewed_sha={}, {}; use `--review-tier fast` for Tier 0 changes).",
+                                        m.id,
+                                        eval.merge_sha.as_deref().unwrap_or("-"),
+                                        eval.reviewed_sha.as_deref().unwrap_or("-"),
+                                        eval.state_label,
+                                    );
+                                } else {
+                                    println!(
+                                        "  NOTE: standard-tier merge #{} landed without an approved/waived cross-vendor review (use `--review-tier fast` for Tier 0 changes).",
+                                        m.id
+                                    );
+                                }
+                            }
                         }
                     }
                 }

@@ -40694,3 +40694,454 @@ model = "sol"
         .unwrap();
     assert_eq!(reviews_before_stale, reviews_after_stale, "failed request must insert 0 review rows");
 }
+
+#[test]
+fn test_item817_merge_approval_sha_matching_auto_link_rebase_and_merge_show_cli() {
+    use peerswarm::{config::Workspace, db, merge, review, state};
+    use std::process::Command;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("repo");
+    std::fs::create_dir_all(&root).unwrap();
+
+    let git_in = |dir: &std::path::Path, args: &[&str]| -> String {
+        let out = Command::new("git")
+            .args(["-C", &dir.to_string_lossy()])
+            .args(args)
+            .env("GIT_AUTHOR_NAME", "Test User")
+            .env("GIT_AUTHOR_EMAIL", "test@example.com")
+            .env("GIT_COMMITTER_NAME", "Test User")
+            .env("GIT_COMMITTER_EMAIL", "test@example.com")
+            .output()
+            .expect("spawn git");
+        assert!(
+            out.status.success(),
+            "git {:?} failed in {}: stdout={} stderr={}",
+            args,
+            dir.display(),
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+
+    git_in(&root, &["init", "-b", "dev"]);
+    std::fs::write(
+        root.join("peerswarm.toml"),
+        r#"[project]
+name = "item817"
+state_dir = "peerswarm.state"
+master = "agy"
+integration_branch = "dev"
+
+[peers.agy]
+cli = "agy"
+vendor = "google"
+model = "gemini-4-neon-xhigh"
+
+[peers.claude]
+cli = "claude"
+vendor = "anthropic"
+model = "opus"
+
+[peers.codex]
+cli = "codex"
+vendor = "openai"
+model = "gpt-6.2-sol"
+"#,
+    )
+    .unwrap();
+    std::fs::write(root.join("core.rs"), "pub fn v() -> i32 { 1 }\n").unwrap();
+    std::fs::write(root.join("unrelated.rs"), "pub fn u() -> i32 { 0 }\n").unwrap();
+
+    // Add a real submodule (`submod` with default branch `main`) to verify submodule rebase equivalence.
+    let sub_dir = root.join("submod");
+    std::fs::create_dir_all(&sub_dir).unwrap();
+    git_in(&sub_dir, &["init", "-b", "main"]);
+    std::fs::write(sub_dir.join("sub.rs"), "pub fn s() -> i32 { 1 }\n").unwrap();
+    std::fs::write(sub_dir.join("other.rs"), "pub fn o() -> i32 { 0 }\n").unwrap();
+    git_in(&sub_dir, &["add", "."]);
+    git_in(&sub_dir, &["commit", "-m", "submod init"]);
+    std::fs::write(
+        root.join(".gitmodules"),
+        "[submodule \"submod\"]\n\tpath = submod\n\turl = https://example.com/org/submod.git\n\tbranch = main\n",
+    )
+    .unwrap();
+
+    git_in(&root, &["add", "peerswarm.toml", "core.rs", "unrelated.rs", ".gitmodules"]);
+    git_in(&root, &["commit", "-m", "init dev"]);
+
+    let ws = Workspace::discover(Some(&root)).unwrap();
+    state::init_workspace(&ws, true).unwrap();
+    let bin = env!("CARGO_BIN_EXE_peerswarm");
+
+    let run_cli = |args: &[&str]| {
+        Command::new(bin)
+            .current_dir(&root)
+            .arg("--root")
+            .arg(root.to_str().unwrap())
+            .args(args)
+            .output()
+            .expect("spawn peerswarm")
+    };
+
+    // 1. Create feature branch commit `sha1`, request review (standalone), approve it,
+    //    then run `merge enqueue --sha <sha1>` WITHOUT `--reviewer` -> MUST auto-link (`rev=codex`)!
+    git_in(&root, &["checkout", "-b", "work/claude/sha-gate"]);
+    std::fs::write(root.join("core.rs"), "pub fn v() -> i32 { 10 }\n").unwrap();
+    git_in(&root, &["add", "core.rs"]);
+    git_in(&root, &["commit", "-m", "feat: v = 10"]);
+    let sha1 = git_in(&root, &["rev-parse", "HEAD"]);
+
+    let req1 = run_cli(&[
+        "--json",
+        "review",
+        "request",
+        "--from",
+        "claude",
+        "--to",
+        "codex",
+        "--branch",
+        "work/claude/sha-gate",
+        "--sha",
+        &sha1,
+        "--engine",
+        "peer",
+        "--no-probe",
+        "--summary",
+        "Initial review",
+    ]);
+    assert!(req1.status.success(), "{}", String::from_utf8_lossy(&req1.stderr));
+    let req1_json: serde_json::Value = serde_json::from_slice(&req1.stdout).unwrap();
+    let rev1_id = req1_json["reviews"][0]["id"].as_i64().unwrap();
+
+    let sub1 = run_cli(&[
+        "review",
+        "submit",
+        &rev1_id.to_string(),
+        "--peer",
+        "codex",
+        "--verdict",
+        "approved",
+        "--summary",
+        "Looks great",
+    ]);
+    assert!(sub1.status.success(), "{}", String::from_utf8_lossy(&sub1.stderr));
+
+    // Enqueue merge WITHOUT `--reviewer` (passing abbreviated SHA too) -> auto-links rev1!
+    let enq1 = run_cli(&[
+        "--json",
+        "merge",
+        "enqueue",
+        "--branch",
+        "work/claude/sha-gate",
+        "--sha",
+        &sha1[..10],
+        "--peer",
+        "claude",
+        "--summary",
+        "Ready after pre-enqueue approval",
+    ]);
+    assert!(enq1.status.success(), "{}", String::from_utf8_lossy(&enq1.stderr));
+    let enq1_json: serde_json::Value = serde_json::from_slice(&enq1.stdout).unwrap();
+    let m1_id = enq1_json["id"].as_i64().unwrap();
+    assert_eq!(enq1_json["reviewer_peer"].as_str(), Some("codex"), "auto-linked reviewer_peer must be codex: {enq1_json}");
+    assert_eq!(enq1_json["status"].as_str(), Some("approved"), "auto-linked merge must be approved: {enq1_json}");
+    assert_eq!(enq1_json["head_sha"].as_str(), Some(sha1.as_str()), "abbreviated SHA must canonicalize to 40-hex");
+
+    // Verify `merge list` shows `rev=codex` (NOT `rev=-`) and `merge show` prints both sha and reviewed_sha (MATCH).
+    let list_out = String::from_utf8_lossy(&run_cli(&["merge", "list"]).stdout).to_string();
+    assert!(list_out.contains("rev=codex"), "merge list must show rev=codex: {list_out}");
+    assert!(!list_out.contains("rev=-"), "merge list must NOT show rev=-: {list_out}");
+
+    let show_matched = String::from_utf8_lossy(&run_cli(&["merge", "show", &m1_id.to_string()]).stdout).to_string();
+    assert!(
+        show_matched.contains(&format!("sha={sha1}"))
+            && show_matched.contains(&format!("reviewed_sha={sha1}"))
+            && show_matched.contains("MATCH"),
+        "merge show must print matched sha and reviewed_sha: {show_matched}"
+    );
+    let show_matched_json: serde_json::Value =
+        serde_json::from_slice(&run_cli(&["--json", "merge", "show", &m1_id.to_string()]).stdout).unwrap();
+    assert_eq!(show_matched_json["head_sha"].as_str(), Some(sha1.as_str()));
+    assert_eq!(show_matched_json["reviewed_sha"].as_str(), Some(sha1.as_str()));
+    assert_eq!(show_matched_json["review_approval"]["approved"].as_bool(), Some(true));
+
+    // 2. Push a new code-changing commit `sha2` after approval -> approval becomes STALE!
+    std::fs::write(root.join("core.rs"), "pub fn v() -> i32 { 20 }\n").unwrap();
+    git_in(&root, &["add", "core.rs"]);
+    git_in(&root, &["commit", "-m", "feat: v = 20 (post-approval edit)"]);
+    let sha2 = git_in(&root, &["rev-parse", "HEAD"]);
+
+    {
+        let conn = db::open_workspace_db(&ws).unwrap();
+        conn.execute(
+            "UPDATE merges SET head_sha = ?1 WHERE id = ?2",
+            rusqlite::params![sha2, m1_id],
+        )
+        .unwrap();
+        assert!(
+            !review::has_approved_or_waived_review_in_workspace(&ws, &conn, m1_id).unwrap(),
+            "post-approval code commit sha2 MUST invalidate sha1 approval"
+        );
+    }
+
+    let show_stale = String::from_utf8_lossy(&run_cli(&["merge", "show", &m1_id.to_string()]).stdout).to_string();
+    assert!(
+        show_stale.contains(&format!("sha={sha2}"))
+            && show_stale.contains(&format!("reviewed_sha={sha1}"))
+            && show_stale.contains("STALE: merge moved to"),
+        "merge show must display stale reviewed_sha vs moved merge sha: {show_stale}"
+    );
+    let list_stale = String::from_utf8_lossy(&run_cli(&["merge", "list"]).stdout).to_string();
+    assert!(list_stale.contains("(STALE)"), "merge list must flag stale approval: {list_stale}");
+
+    // 3. Approve a standalone delta review covering `sha1..sha2` -> counts as approved for `sha2`!
+    let req_delta = run_cli(&[
+        "--json",
+        "review",
+        "request",
+        "--from",
+        "claude",
+        "--to",
+        "codex",
+        "--branch",
+        "work/claude/sha-gate",
+        "--base",
+        &sha1,
+        "--sha",
+        &sha2,
+        "--engine",
+        "peer",
+        "--no-probe",
+        "--summary",
+        "Delta sha1..sha2",
+    ]);
+    assert!(req_delta.status.success(), "{}", String::from_utf8_lossy(&req_delta.stderr));
+    let delta_id = serde_json::from_slice::<serde_json::Value>(&req_delta.stdout).unwrap()["reviews"][0]["id"]
+        .as_i64()
+        .unwrap();
+    let sub_delta = run_cli(&[
+        "review",
+        "submit",
+        &delta_id.to_string(),
+        "--peer",
+        "codex",
+        "--verdict",
+        "approved",
+        "--summary",
+        "Delta LGTM",
+    ]);
+    assert!(sub_delta.status.success(), "{}", String::from_utf8_lossy(&sub_delta.stderr));
+
+    {
+        let conn = db::open_workspace_db(&ws).unwrap();
+        assert!(
+            review::has_approved_or_waived_review_in_workspace(&ws, &conn, m1_id).unwrap(),
+            "approved delta sha1..sha2 must restore approval for sha2"
+        );
+    }
+    let show_delta = String::from_utf8_lossy(&run_cli(&["merge", "show", &m1_id.to_string()]).stdout).to_string();
+    assert!(
+        show_delta.contains(&format!("sha={sha2}"))
+            && show_delta.contains(&format!("reviewed_sha={sha2}"))
+            && show_delta.contains("MATCH: delta"),
+        "merge show must show delta match: {show_delta}"
+    );
+
+    // 4. Advance `dev` on an unrelated file, pure rebase -> recognized by explicit rebase-equivalence rule;
+    //    rebase with a semantic edit -> rejected AND landing prints stale-SHA NOTE even if merge.status was approved!
+    git_in(&root, &["checkout", "dev"]);
+    std::fs::write(root.join("unrelated.rs"), "pub fn u() -> i32 { 77 }\n").unwrap();
+    git_in(&root, &["add", "unrelated.rs"]);
+    git_in(&root, &["commit", "-m", "dev: unrelated update"]);
+
+    git_in(&root, &["checkout", "work/claude/sha-gate"]);
+    git_in(&root, &["rebase", "dev"]);
+    let sha_rebased = git_in(&root, &["rev-parse", "HEAD"]);
+    assert_ne!(sha_rebased, sha2);
+
+    {
+        let conn = db::open_workspace_db(&ws).unwrap();
+        conn.execute(
+            "UPDATE merges SET head_sha = ?1 WHERE id = ?2",
+            rusqlite::params![sha_rebased, m1_id],
+        )
+        .unwrap();
+        assert!(
+            review::has_approved_or_waived_review_in_workspace(&ws, &conn, m1_id).unwrap(),
+            "pure rebase onto newer dev (identical patch-id) must keep approval"
+        );
+    }
+    let show_rebased = String::from_utf8_lossy(&run_cli(&["merge", "show", &m1_id.to_string()]).stdout).to_string();
+    assert!(
+        show_rebased.contains(&format!("sha={sha_rebased}"))
+            && show_rebased.contains(&format!("reviewed_sha={sha2}"))
+            && show_rebased.contains("rebase-equivalent (patch-id)"),
+        "merge show must display rebase-equivalent match: {show_rebased}"
+    );
+
+    // Semantic edit on top of rebased branch -> rejected!
+    std::fs::write(root.join("core.rs"), "pub fn v() -> i32 { 999 }\n").unwrap();
+    git_in(&root, &["add", "core.rs"]);
+    git_in(&root, &["commit", "-m", "unreviewed semantic change after rebase"]);
+    let sha_dirty = git_in(&root, &["rev-parse", "HEAD"]);
+
+    let land_stale = run_cli(&[
+        "merge",
+        "set-status",
+        &m1_id.to_string(),
+        "--status",
+        "merged",
+        "--actor",
+        "agy",
+        "--sha",
+        &sha_dirty,
+    ]);
+    assert!(land_stale.status.success(), "{}", String::from_utf8_lossy(&land_stale.stderr));
+    let land_stale_out = String::from_utf8_lossy(&land_stale.stdout);
+    assert!(
+        land_stale_out.contains("without approval for that SHA") && land_stale_out.contains("STALE"),
+        "landing a stale SHA on a previously approved standard merge MUST print stale-SHA NOTE: {land_stale_out}"
+    );
+
+    // 5. `merge enqueue` BEFORE `review request` -> `review submit --verdict approved` auto-links!
+    git_in(&root, &["checkout", "-b", "work/claude/late-link", "dev"]);
+    std::fs::write(root.join("late.rs"), "pub fn late() -> bool { true }\n").unwrap();
+    git_in(&root, &["add", "late.rs"]);
+    git_in(&root, &["commit", "-m", "feat: late link"]);
+    let sha_late = git_in(&root, &["rev-parse", "HEAD"]);
+
+    let enq_late = run_cli(&[
+        "--json",
+        "merge",
+        "enqueue",
+        "--branch",
+        "work/claude/late-link",
+        "--sha",
+        &sha_late,
+        "--peer",
+        "claude",
+        "--summary",
+        "Enqueued before review",
+    ]);
+    assert!(enq_late.status.success(), "{}", String::from_utf8_lossy(&enq_late.stderr));
+    let m_late_id = serde_json::from_slice::<serde_json::Value>(&enq_late.stdout).unwrap()["id"]
+        .as_i64()
+        .unwrap();
+
+    let req_late = run_cli(&[
+        "--json",
+        "review",
+        "request",
+        "--from",
+        "claude",
+        "--to",
+        "codex",
+        "--branch",
+        "work/claude/late-link",
+        "--sha",
+        &sha_late,
+        "--engine",
+        "peer",
+        "--no-probe",
+        "--summary",
+        "Standalone review after enqueue",
+    ]);
+    assert!(req_late.status.success(), "{}", String::from_utf8_lossy(&req_late.stderr));
+    let r_late_id = serde_json::from_slice::<serde_json::Value>(&req_late.stdout).unwrap()["reviews"][0]["id"]
+        .as_i64()
+        .unwrap();
+
+    let sub_late = run_cli(&[
+        "review",
+        "submit",
+        &r_late_id.to_string(),
+        "--peer",
+        "codex",
+        "--verdict",
+        "approved",
+        "--summary",
+        "Approved standalone",
+    ]);
+    assert!(sub_late.status.success(), "{}", String::from_utf8_lossy(&sub_late.stderr));
+
+    {
+        let conn = db::open_workspace_db(&ws).unwrap();
+        let m_late = merge::get_merge(&conn, m_late_id).unwrap();
+        assert_eq!(m_late.status, "approved");
+        assert_eq!(m_late.reviewer_peer.as_deref(), Some("codex"));
+        assert_eq!(review::get_review(&conn, r_late_id).unwrap().merge_id, Some(m_late_id));
+    }
+
+    // 6. Submodule pure rebase (`submod` uses `main`, while merge row defaults `base_branch = dev`):
+    //    rebase-only equivalence must resolve the submodule's `main` base cleanly!
+    git_in(&sub_dir, &["checkout", "-b", "work/claude/sub-feat"]);
+    std::fs::write(sub_dir.join("sub.rs"), "pub fn s() -> i32 { 55 }\n").unwrap();
+    git_in(&sub_dir, &["add", "sub.rs"]);
+    git_in(&sub_dir, &["commit", "-m", "sub feat"]);
+    let sub_sha1 = git_in(&sub_dir, &["rev-parse", "HEAD"]);
+
+    let req_sub = run_cli(&[
+        "--json",
+        "review",
+        "request",
+        "--from",
+        "claude",
+        "--to",
+        "codex",
+        "--branch",
+        "submod:work/claude/sub-feat",
+        "--sha",
+        &sub_sha1,
+        "--engine",
+        "peer",
+        "--no-probe",
+        "--summary",
+        "Submodule review",
+    ]);
+    assert!(req_sub.status.success(), "{}", String::from_utf8_lossy(&req_sub.stderr));
+    let r_sub_id = serde_json::from_slice::<serde_json::Value>(&req_sub.stdout).unwrap()["reviews"][0]["id"]
+        .as_i64()
+        .unwrap();
+    let sub_ok = run_cli(&[
+        "review",
+        "submit",
+        &r_sub_id.to_string(),
+        "--peer",
+        "codex",
+        "--verdict",
+        "approved",
+        "--summary",
+        "Submod LGTM",
+    ]);
+    assert!(sub_ok.status.success(), "{}", String::from_utf8_lossy(&sub_ok.stderr));
+
+    // Advance submodule `main` and pure-rebase `work/claude/sub-feat`.
+    git_in(&sub_dir, &["checkout", "main"]);
+    std::fs::write(sub_dir.join("other.rs"), "pub fn o() -> i32 { 2 }\n").unwrap();
+    git_in(&sub_dir, &["add", "other.rs"]);
+    git_in(&sub_dir, &["commit", "-m", "submod main advance"]);
+    git_in(&sub_dir, &["checkout", "work/claude/sub-feat"]);
+    git_in(&sub_dir, &["rebase", "main"]);
+    let sub_sha_rebased = git_in(&sub_dir, &["rev-parse", "HEAD"]);
+
+    // Enqueue submodule merge with default base (`dev`) at the rebased SHA -> auto-links via submodule rebase equivalence!
+    let enq_sub = run_cli(&[
+        "--json",
+        "merge",
+        "enqueue",
+        "--branch",
+        "submod:work/claude/sub-feat",
+        "--sha",
+        &sub_sha_rebased,
+        "--peer",
+        "claude",
+        "--summary",
+        "Rebased submodule branch",
+    ]);
+    assert!(enq_sub.status.success(), "{}", String::from_utf8_lossy(&enq_sub.stderr));
+    let enq_sub_json: serde_json::Value = serde_json::from_slice(&enq_sub.stdout).unwrap();
+    assert_eq!(enq_sub_json["status"].as_str(), Some("approved"), "submodule pure rebase should auto-link & approve: {enq_sub_json}");
+    assert_eq!(enq_sub_json["reviewer_peer"].as_str(), Some("codex"));
+}
