@@ -39485,3 +39485,452 @@ fn aged_mail_breaker_blocks_busy_quota_dead_and_prompt_race() {
         "expected nudge text typed on idle screen with Enter strictly refused after prompt appeared"
     );
 }
+
+#[test]
+fn test_review_request_and_ocr_submodule_fetch_and_sha_fail_closed_end_to_end() {
+    use peerswarm::config::Workspace;
+    use peerswarm::{db, ocr, state};
+    use std::os::unix::fs::PermissionsExt;
+
+    tmux::enable_process_test_tmux_isolation();
+    let tmp = TempDir::new().unwrap();
+    let git_in = |dir: &std::path::Path, args: &[&str]| -> String {
+        let out = Command::new("git")
+            .args(["-C", &dir.to_string_lossy()])
+            .args(args)
+            .env("GIT_AUTHOR_NAME", "PeerSwarm Test")
+            .env("GIT_AUTHOR_EMAIL", "test@peerswarm.local")
+            .env("GIT_COMMITTER_NAME", "PeerSwarm Test")
+            .env("GIT_COMMITTER_EMAIL", "test@peerswarm.local")
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git -C {} {:?} failed: {}",
+            dir.display(),
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+
+    // 1. Create bare remotes for main repo + two submodules (`sparkinfer` and `peerswarm`).
+    let main_bare = tmp.path().join("remotes/tpurtell/cuteafd.git");
+    let spark_bare = tmp.path().join("remotes/tpurtell/sparkinfer-glmrt.git");
+    let ps_bare = tmp.path().join("remotes/tpurtell/peerswarm.git");
+    for d in [&main_bare, &spark_bare, &ps_bare] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    git_in(&main_bare, &["init", "--bare", "-b", "dev"]);
+    git_in(&spark_bare, &["init", "--bare", "-b", "master"]);
+    git_in(&ps_bare, &["init", "--bare", "-b", "main"]);
+
+    // Seed sparkinfer remote.
+    let spark_pusher = tmp.path().join("spark-pusher");
+    git_in(tmp.path(), &["clone", "-q", &spark_bare.to_string_lossy(), &spark_pusher.to_string_lossy()]);
+    git_in(&spark_pusher, &["checkout", "-B", "master"]);
+    std::fs::write(spark_pusher.join("moe.py"), "def moe(): return 1\n").unwrap();
+    git_in(&spark_pusher, &["add", "moe.py"]);
+    git_in(&spark_pusher, &["commit", "-m", "spark base"]);
+    let spark_base = git_in(&spark_pusher, &["rev-parse", "HEAD"]);
+    git_in(&spark_pusher, &["push", "-q", "-u", "origin", "master"]);
+
+    // Seed peerswarm submodule remote.
+    let ps_pusher = tmp.path().join("ps-pusher");
+    git_in(tmp.path(), &["clone", "-q", &ps_bare.to_string_lossy(), &ps_pusher.to_string_lossy()]);
+    git_in(&ps_pusher, &["checkout", "-B", "main"]);
+    std::fs::write(ps_pusher.join("lib.rs"), "pub fn init() {}\n").unwrap();
+    git_in(&ps_pusher, &["add", "lib.rs"]);
+    git_in(&ps_pusher, &["commit", "-m", "ps base"]);
+    let ps_base = git_in(&ps_pusher, &["rev-parse", "HEAD"]);
+    git_in(&ps_pusher, &["push", "-q", "-u", "origin", "main"]);
+
+    // Seed main repo with both real submodules.
+    let main_seed = tmp.path().join("main-seed");
+    git_in(tmp.path(), &["clone", "-q", &main_bare.to_string_lossy(), &main_seed.to_string_lossy()]);
+    git_in(&main_seed, &["checkout", "-B", "dev"]);
+    std::fs::write(main_seed.join(".gitignore"), "peerswarm.state/\n").unwrap();
+    std::fs::write(main_seed.join("README.md"), "# cuteafd\n").unwrap();
+    git_in(&main_seed, &["add", ".gitignore", "README.md"]);
+    git_in(&main_seed, &["commit", "-m", "main base"]);
+    git_in(
+        &main_seed,
+        &[
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "add",
+            "-b",
+            "master",
+            &spark_bare.to_string_lossy(),
+            "third_party/sparkinfer",
+        ],
+    );
+    git_in(
+        &main_seed,
+        &[
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "add",
+            "-b",
+            "main",
+            &ps_bare.to_string_lossy(),
+            "peerswarm",
+        ],
+    );
+    git_in(&main_seed, &["commit", "-m", "add submodules"]);
+    git_in(&main_seed, &["push", "-q", "-u", "origin", "dev"]);
+
+    // Clone workspace with initialized submodules.
+    let root = tmp.path().join("ws");
+    git_in(
+        tmp.path(),
+        &[
+            "-c",
+            "protocol.file.allow=always",
+            "clone",
+            "-q",
+            "--recurse-submodules",
+            &main_bare.to_string_lossy(),
+            &root.to_string_lossy(),
+        ],
+    );
+    let spark_sub = root.join("third_party/sparkinfer");
+    let ps_sub = root.join("peerswarm");
+
+    // Push R1 + fetch in sparkinfer submodule -> stale ref at `spark_c1`; then push R2 (`spark_c2`)!
+    git_in(&spark_pusher, &["checkout", "-b", "work/claude/fitq-q-802"]);
+    std::fs::write(spark_pusher.join("moe.py"), "def moe(): return 2\n").unwrap();
+    git_in(&spark_pusher, &["add", "moe.py"]);
+    git_in(&spark_pusher, &["commit", "-m", "spark c1"]);
+    let spark_c1 = git_in(&spark_pusher, &["rev-parse", "HEAD"]);
+    git_in(&spark_pusher, &["push", "-q", "-u", "origin", "work/claude/fitq-q-802"]);
+    git_in(&spark_sub, &["fetch", "-q", "origin", "work/claude/fitq-q-802"]);
+
+    std::fs::write(spark_pusher.join("moe.py"), "def moe(): return 3\n").unwrap();
+    git_in(&spark_pusher, &["add", "moe.py"]);
+    git_in(&spark_pusher, &["commit", "-m", "spark c2"]);
+    let spark_c2 = git_in(&spark_pusher, &["rev-parse", "HEAD"]);
+    git_in(&spark_pusher, &["push", "-q", "origin", "work/claude/fitq-q-802"]);
+    assert_eq!(
+        git_in(&spark_sub, &["rev-parse", "refs/remotes/origin/work/claude/fitq-q-802"]),
+        spark_c1,
+        "sparkinfer submodule remote ref must start stale at c1"
+    );
+
+    // Push P1 + fetch in peerswarm submodule -> stale ref at `ps_p1`; then push P2 (`ps_p2`)!
+    git_in(&ps_pusher, &["checkout", "-b", "work/agy/sub-fix"]);
+    std::fs::write(ps_pusher.join("lib.rs"), "pub fn init() { let _ = 1; }\n").unwrap();
+    git_in(&ps_pusher, &["add", "lib.rs"]);
+    git_in(&ps_pusher, &["commit", "-m", "ps p1"]);
+    let ps_p1 = git_in(&ps_pusher, &["rev-parse", "HEAD"]);
+    git_in(&ps_pusher, &["push", "-q", "-u", "origin", "work/agy/sub-fix"]);
+    git_in(&ps_sub, &["fetch", "-q", "origin", "work/agy/sub-fix"]);
+
+    std::fs::write(ps_pusher.join("lib.rs"), "pub fn init() { let _ = 2; }\n").unwrap();
+    git_in(&ps_pusher, &["add", "lib.rs"]);
+    git_in(&ps_pusher, &["commit", "-m", "ps p2"]);
+    let ps_p2 = git_in(&ps_pusher, &["rev-parse", "HEAD"]);
+    git_in(&ps_pusher, &["push", "-q", "origin", "work/agy/sub-fix"]);
+    assert_eq!(
+        git_in(&ps_sub, &["rev-parse", "refs/remotes/origin/work/agy/sub-fix"]),
+        ps_p1,
+        "peerswarm submodule remote ref must start stale at p1"
+    );
+
+    // Mock OCR binary recording cwd + argv and writing an approved JSON output.
+    let argv_log = tmp.path().join("mock-ocr-argv.log");
+    let invoked_marker = tmp.path().join("mock-ocr-invoked");
+    let mock_ocr = tmp.path().join("mock-ocr.sh");
+    std::fs::write(
+        &mock_ocr,
+        format!(
+            r#"#!/bin/sh
+set -eu
+touch "{marker}"
+printf 'CWD=%s\n' "$(pwd)" > "{argv}"
+printf '%s\n' "$@" >> "{argv}"
+OUT=""
+while [ "$#" -gt 0 ]; do
+  if [ "$1" = "--output" ]; then
+    shift
+    OUT="$1"
+  fi
+  shift
+done
+cat > "$OUT" <<'JSON'
+{{"status":"complete","message":"Looks good","summary":{{"files_reviewed":1,"comments":0,"total_tokens":100,"input_tokens":80,"output_tokens":20}},"comments":[]}}
+JSON
+"#,
+            marker = invoked_marker.display(),
+            argv = argv_log.display(),
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&mock_ocr, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let key_file = tmp.path().join("ocr.apikey");
+    std::fs::write(&key_file, "sk-or-v1-integration-813-test\n").unwrap();
+    std::fs::set_permissions(&key_file, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+    std::fs::write(
+        root.join("peerswarm.toml"),
+        format!(
+            r#"
+[project]
+name = "cuteafd"
+integration_branch = "dev"
+state_dir = "peerswarm.state"
+master = "agy"
+
+[ocr]
+enabled = true
+binary = "{bin}"
+api_base = "https://openrouter.ai/api/v1"
+protocol = "openai"
+api_key_env = ""
+api_key_file = "{key}"
+extra_repos = ["peerswarm"]
+
+[ocr.vendors.openai]
+standard = {{ model = "openai/gpt-6.2-sol", reasoning_effort = "low", ocr_effort = "low" }}
+
+[peers.agy]
+cli = "agy"
+vendor = "google"
+model = "gemini"
+
+[peers.claude]
+cli = "claude"
+vendor = "anthropic"
+model = "opus"
+
+[peers.codex]
+cli = "codex"
+vendor = "openai"
+model = "sol"
+"#,
+            bin = mock_ocr.display(),
+            key = key_file.display(),
+        ),
+    )
+    .unwrap();
+
+    let ws = Workspace::load_from_root(root.clone()).unwrap();
+    state::init_workspace(&ws, true).unwrap();
+    let conn = db::open_workspace_db(&ws).unwrap();
+    ocr::record_worker_heartbeat(&conn);
+    drop(conn);
+
+    let bin = bin_path();
+
+    // 2. CLI `review request` on stale sparkinfer submodule branch WITH `--sha spark_c2` fetches C2!
+    let req1 = Command::new(&bin)
+        .current_dir(&root)
+        .env("PEERSWARM_BIN", &bin)
+        .args([
+            "--root",
+            root.to_str().unwrap(),
+            "review",
+            "request",
+            "--from",
+            "claude",
+            "--to",
+            "codex",
+            "--branch",
+            "work/claude/fitq-q-802",
+            "--sha",
+            &spark_c2,
+            "--summary",
+            "R2 sparkinfer review",
+            "--no-probe",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        req1.status.success(),
+        "review request failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&req1.stdout),
+        String::from_utf8_lossy(&req1.stderr)
+    );
+    let req1_json: serde_json::Value = serde_json::from_slice(&req1.stdout).unwrap();
+    let r1_id = req1_json["reviews"][0]["id"].as_i64().unwrap();
+    assert_eq!(req1_json["reviews"][0]["head_sha"].as_str(), Some(spark_c2.as_str()));
+
+    let ocr1 = Command::new(&bin)
+        .current_dir(&root)
+        .env("PEERSWARM_BIN", &bin)
+        .args([
+            "--root",
+            root.to_str().unwrap(),
+            "review",
+            "ocr",
+            "run",
+            &r1_id.to_string(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        ocr1.status.success(),
+        "review ocr run failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&ocr1.stdout),
+        String::from_utf8_lossy(&ocr1.stderr)
+    );
+    let ocr1_rv: peerswarm::models::ReviewRecord = serde_json::from_slice(&ocr1.stdout).unwrap();
+    assert_eq!(ocr1_rv.ocr_status.as_deref(), Some("completed"));
+    assert_eq!(ocr1_rv.status, "approved");
+    let argv1 = std::fs::read_to_string(&argv_log).unwrap();
+    assert!(
+        argv1.contains(&format!("--from\n{spark_base}\n--to\n{spark_c2}\n")),
+        "OCR must diff spark_base..spark_c2 (not stale spark_c1): {argv1}"
+    );
+    assert!(!argv1.contains(&spark_c1), "stale spark_c1 must not appear in OCR argv: {argv1}");
+
+    // 3. CLI `review request` on repo-qualified `tpurtell/peerswarm:work/agy/sub-fix` WITHOUT `--sha`
+    //    fetches P2, populates `head_sha` (no `sha: -` in `review show`!), and OCR diffs `ps_base..ps_p2`!
+    let req2 = Command::new(&bin)
+        .current_dir(&root)
+        .env("PEERSWARM_BIN", &bin)
+        .args([
+            "--root",
+            root.to_str().unwrap(),
+            "review",
+            "request",
+            "--from",
+            "agy",
+            "--to",
+            "codex",
+            "--branch",
+            "tpurtell/peerswarm:work/agy/sub-fix",
+            "--summary",
+            "Peerswarm submodule review without --sha",
+            "--no-probe",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        req2.status.success(),
+        "repo-qualified review request failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&req2.stdout),
+        String::from_utf8_lossy(&req2.stderr)
+    );
+    let req2_json: serde_json::Value = serde_json::from_slice(&req2.stdout).unwrap();
+    let r2_id = req2_json["reviews"][0]["id"].as_i64().unwrap();
+    assert_eq!(req2_json["reviews"][0]["head_sha"].as_str(), Some(ps_p2.as_str()));
+
+    let show2 = Command::new(&bin)
+        .current_dir(&root)
+        .args([
+            "--root",
+            root.to_str().unwrap(),
+            "review",
+            "show",
+            &r2_id.to_string(),
+        ])
+        .output()
+        .unwrap();
+    assert!(show2.status.success());
+    let show2_txt = String::from_utf8_lossy(&show2.stdout);
+    assert!(
+        show2_txt.contains(&format!("(sha: {ps_p2})")),
+        "review show must display fetched head_sha instead of `sha: -`: {show2_txt}"
+    );
+
+    let ocr2 = Command::new(&bin)
+        .current_dir(&root)
+        .env("PEERSWARM_BIN", &bin)
+        .args([
+            "--root",
+            root.to_str().unwrap(),
+            "review",
+            "ocr",
+            "run",
+            &r2_id.to_string(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(ocr2.status.success());
+    let ocr2_rv: peerswarm::models::ReviewRecord = serde_json::from_slice(&ocr2.stdout).unwrap();
+    assert_eq!(ocr2_rv.ocr_status.as_deref(), Some("completed"));
+    let argv2 = std::fs::read_to_string(&argv_log).unwrap();
+    assert!(
+        argv2.contains(&format!("--from\n{ps_base}\n--to\n{ps_p2}\n")),
+        "OCR must diff ps_base..ps_p2 (not stale ps_p1): {argv2}"
+    );
+
+    // 4. CLI `review request` with mismatched `--sha` (stale `spark_c1`) fails closed!
+    let bad_req = Command::new(&bin)
+        .current_dir(&root)
+        .args([
+            "--root",
+            root.to_str().unwrap(),
+            "review",
+            "request",
+            "--from",
+            "claude",
+            "--to",
+            "codex",
+            "--branch",
+            "work/claude/fitq-q-802",
+            "--sha",
+            &spark_c1,
+            "--summary",
+            "Should fail closed",
+            "--no-probe",
+        ])
+        .output()
+        .unwrap();
+    assert!(!bad_req.status.success(), "mismatched --sha must fail closed");
+    let bad_stderr = String::from_utf8_lossy(&bad_req.stderr);
+    assert!(bad_stderr.contains(&spark_c1), "{bad_stderr}");
+    assert!(bad_stderr.contains(&spark_c2), "{bad_stderr}");
+    assert!(bad_stderr.contains("third_party/sparkinfer"), "{bad_stderr}");
+
+    // 5. OCR run on a DB row whose `head_sha` doesn't match the fetched submodule tip refuses to
+    //    invoke the OCR binary and falls back with `GitTargetShaMismatch`.
+    let _ = std::fs::remove_file(&invoked_marker);
+    let conn2 = db::open_workspace_db(&ws).unwrap();
+    let now = peerswarm::models::now_iso();
+    conn2
+        .execute(
+            "INSERT INTO reviews (kind, author_peer, reviewer_peer, requested_tier, branch, head_sha, round, status, summary, review_engine, ocr_status, created_at, updated_at)
+             VALUES ('code', 'claude', 'codex', 'standard', 'work/claude/fitq-q-802', ?1, 3, 'pending', 'Stale SHA in DB', 'ocr', 'queued', ?2, ?2)",
+            rusqlite::params![spark_c1, now],
+        )
+        .unwrap();
+    let stale_id = conn2.last_insert_rowid();
+    drop(conn2);
+
+    let ocr_stale = Command::new(&bin)
+        .current_dir(&root)
+        .env("PEERSWARM_BIN", &bin)
+        .args([
+            "--root",
+            root.to_str().unwrap(),
+            "review",
+            "ocr",
+            "run",
+            &stale_id.to_string(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        ocr_stale.status.success(),
+        "ocr run fallback failed: {}",
+        String::from_utf8_lossy(&ocr_stale.stderr)
+    );
+    let stale_rv: peerswarm::models::ReviewRecord = serde_json::from_slice(&ocr_stale.stdout).unwrap();
+    assert!(!invoked_marker.exists(), "OCR binary must NOT be spawned on SHA mismatch");
+    assert_eq!(stale_rv.review_engine, "peer");
+    assert_eq!(stale_rv.ocr_status.as_deref(), Some("fallback"));
+    assert_eq!(
+        stale_rv.ocr_error.as_deref(),
+        Some(ocr::OcrOutwardCategory::GitTargetShaMismatch.fixed_message())
+    );
+}

@@ -565,6 +565,25 @@ pub fn request_review(
         ));
     }
 
+    // For code reviews without an explicit `--base`, fetch the target branch/SHA in the resolving
+    // repository (main repo, submodule, or `[ocr].extra_repos`) before inserting the review row:
+    // refreshes stale remote refs, fails closed on `--sha` mismatch, and populates `head_sha` when
+    // `--sha` was omitted.
+    let head_sha = if input.kind == "code" && exact_target.is_none() {
+        let raw_branch = branch.as_deref().map(str::trim).filter(|s| !s.is_empty());
+        let raw_sha = head_sha.as_deref().map(str::trim).filter(|s| !s.is_empty());
+        if raw_branch.is_some() || raw_sha.is_some() {
+            match crate::ocr::preflight_review_git_head(ws, raw_branch, raw_sha, engine_pref)? {
+                Some(resolved) => Some(resolved.head_sha),
+                None => head_sha,
+            }
+        } else {
+            head_sha
+        }
+    } else {
+        head_sha
+    };
+
     let now = now_iso();
     let mut created = Vec::new();
     for reviewer in &reviewers {
