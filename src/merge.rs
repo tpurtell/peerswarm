@@ -1,34 +1,65 @@
+use crate::config::Workspace;
 use crate::db::log_event;
 use crate::models::{now_iso, MergeEntry};
 use crate::own_pr::LandingRecord;
 use anyhow::{bail, Result};
 use rusqlite::{params, Connection, OptionalExtension};
+use std::sync::atomic::{AtomicU64, Ordering};
 
-struct ImmediateTx<'a> {
+static SAVEPOINT_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// RAII write transaction guard that works cleanly both at top-level (`BEGIN IMMEDIATE`)
+/// and nested inside an active transaction (`SAVEPOINT`).
+pub(crate) struct WriteTx<'a> {
     conn: &'a Connection,
+    savepoint: Option<String>,
     committed: bool,
 }
 
-impl<'a> ImmediateTx<'a> {
-    fn begin(conn: &'a Connection) -> Result<Self> {
-        conn.execute_batch("BEGIN IMMEDIATE")?;
-        Ok(Self {
-            conn,
-            committed: false,
-        })
+impl<'a> WriteTx<'a> {
+    pub(crate) fn begin(conn: &'a Connection) -> Result<Self> {
+        if conn.is_autocommit() {
+            conn.execute_batch("BEGIN IMMEDIATE")?;
+            Ok(Self {
+                conn,
+                savepoint: None,
+                committed: false,
+            })
+        } else {
+            let seq = SAVEPOINT_SEQ.fetch_add(1, Ordering::Relaxed);
+            let name = format!("peerswarm_write_tx_{seq}");
+            conn.execute_batch(&format!("SAVEPOINT {name}"))?;
+            Ok(Self {
+                conn,
+                savepoint: Some(name),
+                committed: false,
+            })
+        }
     }
 
-    fn commit(mut self) -> Result<()> {
-        self.conn.execute_batch("COMMIT")?;
+    pub(crate) fn commit(mut self) -> Result<()> {
+        match &self.savepoint {
+            None => self.conn.execute_batch("COMMIT")?,
+            Some(name) => self.conn.execute_batch(&format!("RELEASE SAVEPOINT {name}"))?,
+        }
         self.committed = true;
         Ok(())
     }
 }
 
-impl Drop for ImmediateTx<'_> {
+impl Drop for WriteTx<'_> {
     fn drop(&mut self) {
         if !self.committed {
-            let _ = self.conn.execute_batch("ROLLBACK");
+            match &self.savepoint {
+                None => {
+                    let _ = self.conn.execute_batch("ROLLBACK");
+                }
+                Some(name) => {
+                    let _ = self.conn.execute_batch(&format!(
+                        "ROLLBACK TO SAVEPOINT {name}; RELEASE SAVEPOINT {name}"
+                    ));
+                }
+            }
         }
     }
 }
@@ -121,6 +152,39 @@ pub fn enqueue_merge_with_options(
     gh_pr_number: Option<i64>,
 ) -> Result<MergeEntry> {
     enqueue_merge_with_options_inner(
+        None,
+        conn,
+        item_id,
+        branch,
+        base_branch,
+        head_sha,
+        submitted_by,
+        review_tier,
+        reviewer_peer,
+        closes_item,
+        summary,
+        gh_pr_number,
+        reviewer_peer.is_none(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn enqueue_merge_with_workspace(
+    ws: &Workspace,
+    conn: &Connection,
+    item_id: Option<i64>,
+    branch: &str,
+    base_branch: &str,
+    head_sha: Option<&str>,
+    submitted_by: &str,
+    review_tier: &str,
+    reviewer_peer: Option<&str>,
+    closes_item: bool,
+    summary: &str,
+    gh_pr_number: Option<i64>,
+) -> Result<MergeEntry> {
+    enqueue_merge_with_options_inner(
+        Some(ws),
         conn,
         item_id,
         branch,
@@ -138,6 +202,7 @@ pub fn enqueue_merge_with_options(
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn enqueue_merge_with_options_inner(
+    ws: Option<&Workspace>,
     conn: &Connection,
     item_id: Option<i64>,
     branch: &str,
@@ -154,7 +219,7 @@ pub(crate) fn enqueue_merge_with_options_inner(
     validate_enqueue_options(review_tier, item_id, closes_item)?;
     let now = now_iso();
     let id = {
-        let tx = ImmediateTx::begin(conn)?;
+        let tx = WriteTx::begin(conn)?;
         conn.execute(
             "INSERT INTO merges (
                 item_id, branch, base_branch, head_sha, submitted_by, status,
@@ -211,7 +276,7 @@ pub(crate) fn enqueue_merge_with_options_inner(
         })),
     )?;
     if auto_link_existing_reviews && head_sha.is_some() {
-        let _ = crate::review::auto_link_matching_reviews_for_merge(None, conn, id, true)?;
+        let _ = crate::review::auto_link_matching_reviews_for_merge(ws, conn, id, true)?;
     }
     get_merge(conn, id)
 }
@@ -344,6 +409,60 @@ pub fn set_merge_status_with_record(
     gh_pr_number: Option<i64>,
     landing_record: Option<&LandingRecord>,
 ) -> Result<MergeEntry> {
+    set_merge_status_inner(
+        None,
+        conn,
+        id,
+        status,
+        actor,
+        note,
+        head_sha,
+        gh_pr_number,
+        landing_record,
+        true,
+    )
+}
+
+/// Workspace-aware variant of `set_merge_status_with_record` that performs at most one
+/// workspace-aware auto-link pass (avoiding any prior context-free DB-only pass).
+#[allow(clippy::too_many_arguments)]
+pub fn set_merge_status_with_record_in_workspace(
+    ws: &Workspace,
+    conn: &Connection,
+    id: i64,
+    status: &str,
+    actor: &str,
+    note: Option<&str>,
+    head_sha: Option<&str>,
+    gh_pr_number: Option<i64>,
+    landing_record: Option<&LandingRecord>,
+) -> Result<MergeEntry> {
+    set_merge_status_inner(
+        Some(ws),
+        conn,
+        id,
+        status,
+        actor,
+        note,
+        head_sha,
+        gh_pr_number,
+        landing_record,
+        true,
+    )
+}
+
+/// Apply the merge status update (and linked review/item side-effects) inside an active caller
+/// transaction so callers can combine link/metadata writes and status promotion atomically.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn apply_merge_status_in_tx(
+    conn: &Connection,
+    id: i64,
+    status: &str,
+    note: Option<&str>,
+    head_sha: Option<&str>,
+    gh_pr_number: Option<i64>,
+    now: &str,
+) -> Result<MergeEntry> {
     if !VALID_MERGE_STATUSES.contains(&status) {
         bail!(
             "invalid merge status '{}' (expected one of: {})",
@@ -351,93 +470,95 @@ pub fn set_merge_status_with_record(
             VALID_MERGE_STATUSES.join(", ")
         );
     }
-    let now = now_iso();
-    // Review #240 I1 + I2: Wrap merge + linked-item mutations in one `BEGIN IMMEDIATE` transaction
-    // with a correlated `NOT EXISTS` predicate (propagating SQL errors, zero stale count window)
-    // and strictly guard rejection transitions to `status = 'review'` so `blocked`/`open`/`done`/`cancelled`
-    // items are never overwritten.
-    let existing = {
-        let tx = ImmediateTx::begin(conn)?;
-        let existing = get_merge(conn, id)?;
+    let existing = get_merge(conn, id)?;
+    conn.execute(
+        "UPDATE merges SET
+            status = ?1,
+            note = COALESCE(?2, note),
+            head_sha = COALESCE(?3, head_sha),
+            gh_pr_number = COALESCE(?4, gh_pr_number),
+            updated_at = ?5
+         WHERE id = ?6",
+        params![status, note, head_sha, gh_pr_number, now, id],
+    )?;
+    // Once a merge lands or is rejected, any still-open pre-merge reviews attached to it
+    // are obsolete — cancel them immediately so in-flight OCR workers terminate within 1s
+    // instead of burning tokens on an already-landed branch.
+    if matches!(status, "merged" | "rejected") {
         conn.execute(
-            "UPDATE merges SET
-                status = ?1,
-                note = COALESCE(?2, note),
-                head_sha = COALESCE(?3, head_sha),
-                gh_pr_number = COALESCE(?4, gh_pr_number),
-                updated_at = ?5
-             WHERE id = ?6",
-            params![status, note, head_sha, gh_pr_number, now, id],
+            "UPDATE reviews SET
+                status = 'cancelled',
+                ocr_status = CASE
+                    WHEN review_engine = 'ocr' AND ocr_status IN ('queued', 'running') THEN 'cancelled'
+                    ELSE ocr_status
+                END,
+                ocr_worker_pid = NULL,
+                ocr_finished_at = CASE
+                    WHEN review_engine = 'ocr' AND ocr_finished_at IS NULL THEN ?1
+                    ELSE ocr_finished_at
+                END,
+                updated_at = ?1
+             WHERE merge_id = ?2 AND status IN ('pending', 'in_progress')",
+            params![now, id],
         )?;
-        // Once a merge lands or is rejected, any still-open pre-merge reviews attached to it
-        // are obsolete — cancel them immediately so in-flight OCR workers terminate within 1s
-        // instead of burning tokens on an already-landed branch.
-        if matches!(status, "merged" | "rejected") {
-            conn.execute(
-                "UPDATE reviews SET
-                    status = 'cancelled',
-                    ocr_status = CASE
-                        WHEN review_engine = 'ocr' AND ocr_status IN ('queued', 'running') THEN 'cancelled'
-                        ELSE ocr_status
-                    END,
-                    ocr_worker_pid = NULL,
-                    ocr_finished_at = CASE
-                        WHEN review_engine = 'ocr' AND ocr_finished_at IS NULL THEN ?1
-                        ELSE ocr_finished_at
-                    END,
-                    updated_at = ?1
-                 WHERE merge_id = ?2 AND status IN ('pending', 'in_progress')",
-                params![now, id],
-            )?;
-        }
-        if let Some(iid) = existing.item_id {
-            if status == "merged" {
-                if existing.closes_item {
-                    conn.execute(
-                        "UPDATE items
-                         SET status = 'done',
-                             gh_pr_number = COALESCE(?1, gh_pr_number),
-                             updated_at = ?2
-                         WHERE id = ?3",
-                        params![gh_pr_number, now, iid],
-                    )?;
-                } else {
-                    conn.execute(
-                        "UPDATE items
-                         SET status = CASE
-                                 WHEN status = 'review' AND NOT EXISTS (
-                                     SELECT 1 FROM merges
-                                     WHERE item_id = ?1 AND id != ?2
-                                       AND status IN ('pending', 'testing', 'approved')
-                                 ) THEN 'in_progress'
-                                 ELSE status
-                             END,
-                             gh_pr_number = COALESCE(?3, gh_pr_number),
-                             updated_at = ?4
-                         WHERE id = ?1",
-                        params![iid, id, gh_pr_number, now],
-                    )?;
-                }
-            } else if status == "rejected" {
+    }
+    if let Some(iid) = existing.item_id {
+        if status == "merged" {
+            if existing.closes_item {
                 conn.execute(
                     "UPDATE items
-                     SET status = 'in_progress', updated_at = ?1
-                     WHERE id = ?2
-                       AND status = 'review'
-                       AND NOT EXISTS (
-                           SELECT 1 FROM merges
-                           WHERE item_id = ?2 AND id != ?3
-                             AND status IN ('pending', 'testing', 'approved')
-                       )",
-                    params![now, iid, id],
+                     SET status = 'done',
+                         gh_pr_number = COALESCE(?1, gh_pr_number),
+                         updated_at = ?2
+                     WHERE id = ?3",
+                    params![gh_pr_number, now, iid],
+                )?;
+            } else {
+                conn.execute(
+                    "UPDATE items
+                     SET status = CASE
+                             WHEN status = 'review' AND NOT EXISTS (
+                                 SELECT 1 FROM merges
+                                 WHERE item_id = ?1 AND id != ?2
+                                   AND status IN ('pending', 'testing', 'approved')
+                             ) THEN 'in_progress'
+                             ELSE status
+                         END,
+                         gh_pr_number = COALESCE(?3, gh_pr_number),
+                         updated_at = ?4
+                     WHERE id = ?1",
+                    params![iid, id, gh_pr_number, now],
                 )?;
             }
+        } else if status == "rejected" {
+            conn.execute(
+                "UPDATE items
+                 SET status = 'in_progress', updated_at = ?1
+                 WHERE id = ?2
+                   AND status = 'review'
+                   AND NOT EXISTS (
+                       SELECT 1 FROM merges
+                       WHERE item_id = ?2 AND id != ?3
+                         AND status IN ('pending', 'testing', 'approved')
+                   )",
+                params![now, iid, id],
+            )?;
         }
-        tx.commit()?;
-        existing
-    };
+    }
+    Ok(existing)
+}
+
+pub(crate) fn log_merge_status_event(
+    conn: &Connection,
+    existing: &MergeEntry,
+    status: &str,
+    actor: &str,
+    head_sha: Option<&str>,
+    landing_record: Option<&LandingRecord>,
+    now: &str,
+) -> Result<()> {
     let mut details = serde_json::json!({
-        "merge_id": id,
+        "merge_id": existing.id,
         "item_id": existing.item_id,
         "branch": existing.branch,
         "status": status,
@@ -454,7 +575,8 @@ pub fn set_merge_status_with_record(
         "merge.status",
         actor,
         &format!(
-            "Set merge #{id} ({}) -> {status}{} closes_item={}",
+            "Set merge #{} ({}) -> {status}{} closes_item={}",
+            existing.id,
             existing.branch,
             existing
                 .item_id
@@ -464,8 +586,44 @@ pub fn set_merge_status_with_record(
         ),
         Some(&details),
     )?;
-    if head_sha.is_some() && matches!(status, "pending" | "testing") {
-        let _ = crate::review::auto_link_matching_reviews_for_merge(None, conn, id, false)?;
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn set_merge_status_inner(
+    ws: Option<&Workspace>,
+    conn: &Connection,
+    id: i64,
+    status: &str,
+    actor: &str,
+    note: Option<&str>,
+    head_sha: Option<&str>,
+    gh_pr_number: Option<i64>,
+    landing_record: Option<&LandingRecord>,
+    auto_link_existing_reviews: bool,
+) -> Result<MergeEntry> {
+    if !VALID_MERGE_STATUSES.contains(&status) {
+        bail!(
+            "invalid merge status '{}' (expected one of: {})",
+            status,
+            VALID_MERGE_STATUSES.join(", ")
+        );
+    }
+    let now = now_iso();
+    // Review #240 I1 + I2: Wrap merge + linked-item mutations in one `BEGIN IMMEDIATE` transaction
+    // with a correlated `NOT EXISTS` predicate (propagating SQL errors, zero stale count window)
+    // and strictly guard rejection transitions to `status = 'review'` so `blocked`/`open`/`done`/`cancelled`
+    // items are never overwritten.
+    let existing = {
+        let tx = WriteTx::begin(conn)?;
+        let existing =
+            apply_merge_status_in_tx(conn, id, status, note, head_sha, gh_pr_number, &now)?;
+        tx.commit()?;
+        existing
+    };
+    log_merge_status_event(conn, &existing, status, actor, head_sha, landing_record, &now)?;
+    if auto_link_existing_reviews && head_sha.is_some() && matches!(status, "pending" | "testing") {
+        let _ = crate::review::auto_link_matching_reviews_for_merge(ws, conn, id, false)?;
     }
     get_merge(conn, id)
 }
@@ -809,7 +967,7 @@ mod tests {
         // tries to land M1 (`closes_item = false`). Under `ImmediateTx` + correlated `NOT EXISTS`,
         // Connection 1 serializes cleanly behind Connection 2, sees M2 active, and keeps item in `review`!
         let conn2 = open_db(&db_path).unwrap();
-        let tx2 = ImmediateTx::begin(&conn2).unwrap();
+        let tx2 = WriteTx::begin(&conn2).unwrap();
         let t1 = std::thread::spawn(move || {
             let conn1 = open_db(&db_path_c).unwrap();
             set_merge_status(&conn1, m1_id, "merged", "agy", Some("landed m1"), None, None).unwrap();

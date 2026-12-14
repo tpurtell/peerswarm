@@ -41074,8 +41074,8 @@ model = "gpt-6.2-sol"
         assert_eq!(review::get_review(&conn, r_late_id).unwrap().merge_id, Some(m_late_id));
     }
 
-    // 6. Submodule pure rebase (`submod` uses `main`, while merge row defaults `base_branch = dev`):
-    //    rebase-only equivalence must resolve the submodule's `main` base cleanly!
+    // 6. Submodule pure rebase (`submod` uses `main`): pass `--base main` for the submodule's
+    //    actual target branch so rebase-only equivalence verifies against `main` cleanly!
     git_in(&sub_dir, &["checkout", "-b", "work/claude/sub-feat"]);
     std::fs::write(sub_dir.join("sub.rs"), "pub fn s() -> i32 { 55 }\n").unwrap();
     git_in(&sub_dir, &["add", "sub.rs"]);
@@ -41126,13 +41126,41 @@ model = "gpt-6.2-sol"
     git_in(&sub_dir, &["rebase", "main"]);
     let sub_sha_rebased = git_in(&sub_dir, &["rev-parse", "HEAD"]);
 
-    // Enqueue submodule merge with default base (`dev`) at the rebased SHA -> auto-links via submodule rebase equivalence!
+    // Negative check (Review #2967 Finding #4): omitting `--base main` (so `base_branch = dev`,
+    // which does NOT exist in `submod`) MUST NOT substitute `main` — it must fail closed!
+    let enq_sub_wrong_base = run_cli(&[
+        "--json",
+        "merge",
+        "enqueue",
+        "--branch",
+        "submod:work/claude/sub-feat",
+        "--base",
+        "dev",
+        "--sha",
+        &sub_sha_rebased,
+        "--peer",
+        "claude",
+        "--summary",
+        "Unresolvable base branch for submodule",
+    ]);
+    assert!(enq_sub_wrong_base.status.success(), "{}", String::from_utf8_lossy(&enq_sub_wrong_base.stderr));
+    let enq_sub_wrong_json: serde_json::Value = serde_json::from_slice(&enq_sub_wrong_base.stdout).unwrap();
+    assert_eq!(
+        enq_sub_wrong_json["status"].as_str(),
+        Some("pending"),
+        "unresolvable base_branch `dev` in `main`-only submodule MUST fail closed: {enq_sub_wrong_json}"
+    );
+    assert_eq!(enq_sub_wrong_json["reviewer_peer"].as_str(), None);
+
+    // Enqueue submodule merge with explicit `--base main` at the rebased SHA -> auto-links via submodule rebase equivalence!
     let enq_sub = run_cli(&[
         "--json",
         "merge",
         "enqueue",
         "--branch",
         "submod:work/claude/sub-feat",
+        "--base",
+        "main",
         "--sha",
         &sub_sha_rebased,
         "--peer",
@@ -41144,4 +41172,306 @@ model = "gpt-6.2-sol"
     let enq_sub_json: serde_json::Value = serde_json::from_slice(&enq_sub.stdout).unwrap();
     assert_eq!(enq_sub_json["status"].as_str(), Some("approved"), "submodule pure rebase should auto-link & approve: {enq_sub_json}");
     assert_eq!(enq_sub_json["reviewer_peer"].as_str(), Some("codex"));
+}
+
+#[test]
+fn test_item817_r2_single_workspace_auto_link_pass_and_utf8_merge_list_show() {
+    // Regression test for Review #2967 Findings #5, #6, and #7:
+    // - Finding #5: CLI `merge enqueue` and `merge set-status` run strictly ONE workspace-aware
+    //   auto-link pass (no context-free DB-only pre-pass that persists a link or expands a short
+    //   SHA using a review workspace git checks reject).
+    // - Findings #6 & #7: Non-ASCII UTF-8 strings spanning byte index 12 in `merges.head_sha`
+    //   and `reviews.head_sha` render cleanly in text-mode `merge list` (all match arms) and
+    //   `merge show` with zero panics.
+    use peerswarm::{config::Workspace, db, merge, review, state};
+    use std::process::Command;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("repo");
+    std::fs::create_dir_all(&root).unwrap();
+
+    let git_in = |dir: &std::path::Path, args: &[&str]| -> String {
+        let out = Command::new("git")
+            .args(["-C", &dir.to_string_lossy()])
+            .args(args)
+            .env("GIT_AUTHOR_NAME", "Test User")
+            .env("GIT_AUTHOR_EMAIL", "test@example.com")
+            .env("GIT_COMMITTER_NAME", "Test User")
+            .env("GIT_COMMITTER_EMAIL", "test@example.com")
+            .output()
+            .expect("spawn git");
+        assert!(
+            out.status.success(),
+            "git {:?} failed in {}: stdout={} stderr={}",
+            args,
+            dir.display(),
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+
+    git_in(&root, &["init", "-b", "dev"]);
+    std::fs::write(
+        root.join("peerswarm.toml"),
+        r#"[project]
+name = "item817-r2"
+state_dir = "peerswarm.state"
+master = "agy"
+integration_branch = "dev"
+
+[peers.agy]
+cli = "agy"
+vendor = "google"
+model = "gemini-4-neon-xhigh"
+
+[peers.claude]
+cli = "claude"
+vendor = "anthropic"
+model = "opus"
+
+[peers.codex]
+cli = "codex"
+vendor = "openai"
+model = "gpt-6.2-sol"
+"#,
+    )
+    .unwrap();
+    std::fs::write(root.join("main.rs"), "fn main() {}\n").unwrap();
+
+    let sub_dir = root.join("submod");
+    std::fs::create_dir_all(&sub_dir).unwrap();
+    git_in(&sub_dir, &["init", "-b", "main"]);
+    std::fs::write(sub_dir.join("sub.rs"), "pub fn s() -> i32 { 1 }\n").unwrap();
+    git_in(&sub_dir, &["add", "."]);
+    git_in(&sub_dir, &["commit", "-m", "submod init"]);
+    std::fs::write(
+        root.join(".gitmodules"),
+        "[submodule \"submod\"]\n\tpath = submod\n\turl = https://example.com/org/submod.git\n\tbranch = main\n",
+    )
+    .unwrap();
+
+    git_in(&root, &["add", "peerswarm.toml", "main.rs", ".gitmodules"]);
+    git_in(&root, &["commit", "-m", "init root dev"]);
+    let root_sha = git_in(&root, &["rev-parse", "HEAD"]);
+
+    // Commit existing EXCLUSIVELY in `submod`, NOT in `root`.
+    git_in(&sub_dir, &["checkout", "-b", "work/claude/sub-only"]);
+    std::fs::write(sub_dir.join("sub.rs"), "pub fn s() -> i32 { 99 }\n").unwrap();
+    git_in(&sub_dir, &["add", "sub.rs"]);
+    git_in(&sub_dir, &["commit", "-m", "submod only commit"]);
+    let sub_only_sha = git_in(&sub_dir, &["rev-parse", "HEAD"]);
+    let sub_short = &sub_only_sha[..10];
+
+    let ws = Workspace::discover(Some(&root)).unwrap();
+    state::init_workspace(&ws, true).unwrap();
+    let bin = env!("CARGO_BIN_EXE_peerswarm");
+    let run_cli = |args: &[&str]| {
+        Command::new(bin)
+            .current_dir(&root)
+            .arg("--root")
+            .arg(root.to_str().unwrap())
+            .args(args)
+            .output()
+            .expect("spawn peerswarm")
+    };
+
+    // Insert an approved standalone review whose branch has NO repo qualifier, but whose commit
+    // exists exclusively in `submod` (a DB-only pass would accept it; workspace checks reject it!).
+    let sub_rev_id = {
+        let conn = db::open_workspace_db(&ws).unwrap();
+        let now = peerswarm::models::now_iso();
+        conn.execute(
+            "INSERT INTO reviews (kind, author_peer, reviewer_peer, requested_tier, branch, head_sha, round, status, summary, created_at, updated_at)
+             VALUES ('code', 'claude', 'codex', 'standard', 'work/claude/cross-repo', ?1, 1, 'approved', 'submod commit review', ?2, ?2)",
+            rusqlite::params![sub_only_sha, now],
+        )
+        .unwrap();
+        conn.last_insert_rowid()
+    };
+
+    // 1. CLI `merge enqueue` targeting main repo `item817-r2` with `sub_short`:
+    //    workspace checks MUST reject `sub_rev_id`, never linking or rewriting `head_sha`!
+    let enq = run_cli(&[
+        "--json",
+        "merge",
+        "enqueue",
+        "--branch",
+        "item817-r2:work/claude/cross-repo",
+        "--base",
+        "dev",
+        "--sha",
+        sub_short,
+        "--peer",
+        "claude",
+        "--summary",
+        "cross-repo enqueue guard",
+    ]);
+    assert!(enq.status.success(), "{}", String::from_utf8_lossy(&enq.stderr));
+    let enq_json: serde_json::Value = serde_json::from_slice(&enq.stdout).unwrap();
+    assert_eq!(enq_json["status"].as_str(), Some("pending"));
+    assert_eq!(enq_json["reviewer_peer"].as_str(), None, "enqueue must NOT link submod-only review: {enq_json}");
+    assert_eq!(
+        enq_json["head_sha"].as_str(),
+        Some(sub_short),
+        "enqueue must NOT rewrite head_sha from rejected submod-only review: {enq_json}"
+    );
+    {
+        let conn = db::open_workspace_db(&ws).unwrap();
+        assert_eq!(review::get_review(&conn, sub_rev_id).unwrap().merge_id, None);
+    }
+
+    // 2. CLI `merge set-status --status pending --sha <sub_short>` on a main-repo merge:
+    //    previously ran a context-free DB-only pass (`src/merge.rs:468`) BEFORE workspace checks,
+    //    which linked `sub_rev_id` and expanded `head_sha` to `sub_only_sha`.
+    //    Now it MUST run strictly one workspace-aware pass and reject `sub_rev_id`!
+    let enq2 = run_cli(&[
+        "--json",
+        "merge",
+        "enqueue",
+        "--branch",
+        "item817-r2:work/claude/cross-repo",
+        "--base",
+        "dev",
+        "--sha",
+        &root_sha,
+        "--peer",
+        "claude",
+        "--summary",
+        "cross-repo set-status guard",
+    ]);
+    assert!(enq2.status.success(), "{}", String::from_utf8_lossy(&enq2.stderr));
+    let m2_id = serde_json::from_slice::<serde_json::Value>(&enq2.stdout).unwrap()["id"]
+        .as_i64()
+        .unwrap();
+
+    let upd = run_cli(&[
+        "--json",
+        "merge",
+        "set-status",
+        &m2_id.to_string(),
+        "--status",
+        "pending",
+        "--actor",
+        "claude",
+        "--sha",
+        sub_short,
+    ]);
+    assert!(upd.status.success(), "{}", String::from_utf8_lossy(&upd.stderr));
+    let upd_json: serde_json::Value = serde_json::from_slice(&upd.stdout).unwrap();
+    assert_eq!(upd_json["status"].as_str(), Some("pending"));
+    assert_eq!(
+        upd_json["reviewer_peer"].as_str(),
+        None,
+        "set-status must NOT link review rejected by workspace checks: {upd_json}"
+    );
+    assert_eq!(
+        upd_json["head_sha"].as_str(),
+        Some(sub_short),
+        "set-status must NOT expand short SHA using a review rejected by workspace checks: {upd_json}"
+    );
+    {
+        let conn = db::open_workspace_db(&ws).unwrap();
+        assert_eq!(
+            review::get_review(&conn, sub_rev_id).unwrap().merge_id,
+            None,
+            "submod-only review must remain unlinked after CLI merge set-status"
+        );
+    }
+
+    // 3. Findings #6 & #7: Non-ASCII UTF-8 SHAs spanning byte index 12 in text-mode `merge show`
+    //    and `merge list` (both STALE and MATCH arms) MUST NOT panic!
+    let utf8_sha_old = "bbbbbbbbbbb🦀12345678";
+    let utf8_sha_new = "aaaaaaaaaaa🦀deadbeef";
+    let (m_stale_id, m_match_id) = {
+        let conn = db::open_workspace_db(&ws).unwrap();
+        let now = peerswarm::models::now_iso();
+        let m_stale = merge::enqueue_merge_with_options(
+            &conn,
+            None,
+            "work/claude/utf8-stale",
+            "dev",
+            Some(utf8_sha_old),
+            "claude",
+            "standard",
+            None,
+            false,
+            "utf8 stale test",
+            None,
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO reviews (kind, merge_id, author_peer, reviewer_peer, requested_tier, branch, head_sha, round, status, summary, created_at, updated_at)
+             VALUES ('code', ?1, 'claude', 'codex', 'standard', 'work/claude/utf8-stale', ?2, 1, 'approved', 'utf8 old', ?3, ?3)",
+            rusqlite::params![m_stale.id, utf8_sha_old, now],
+        )
+        .unwrap();
+        let m_match = merge::enqueue_merge_with_options(
+            &conn,
+            None,
+            "work/claude/utf8-match",
+            "dev",
+            Some(utf8_sha_old),
+            "claude",
+            "standard",
+            None,
+            false,
+            "utf8 match test",
+            None,
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO reviews (kind, merge_id, author_peer, reviewer_peer, requested_tier, branch, head_sha, round, status, summary, created_at, updated_at)
+             VALUES ('code', ?1, 'claude', 'codex', 'standard', 'work/claude/utf8-match', ?2, 1, 'approved', 'utf8 match', ?3, ?3)",
+            rusqlite::params![m_match.id, utf8_sha_old, now],
+        )
+        .unwrap();
+        (m_stale.id, m_match.id)
+    };
+
+    // Persist an unresolved non-ASCII `--sha` via CLI `merge set-status`, making `m_stale_id` STALE.
+    let set_utf8 = run_cli(&[
+        "merge",
+        "set-status",
+        &m_stale_id.to_string(),
+        "--status",
+        "pending",
+        "--actor",
+        "claude",
+        "--sha",
+        utf8_sha_new,
+    ]);
+    assert!(set_utf8.status.success(), "{}", String::from_utf8_lossy(&set_utf8.stderr));
+
+    let show_stale = run_cli(&["merge", "show", &m_stale_id.to_string()]);
+    assert!(
+        show_stale.status.success(),
+        "merge show on UTF-8 stale SHA must not panic: {}",
+        String::from_utf8_lossy(&show_stale.stderr)
+    );
+    let show_stale_out = String::from_utf8_lossy(&show_stale.stdout);
+    assert!(
+        show_stale_out.contains("STALE: merge moved to aaaaaaaaaaa🦀"),
+        "expected safe UTF-8 truncation in merge show: {show_stale_out}"
+    );
+
+    let show_match = run_cli(&["merge", "show", &m_match_id.to_string()]);
+    assert!(
+        show_match.status.success(),
+        "merge show on UTF-8 matched SHA must not panic: {}",
+        String::from_utf8_lossy(&show_match.stderr)
+    );
+
+    let list_text = run_cli(&["merge", "list"]);
+    assert!(
+        list_text.status.success(),
+        "text-mode merge list on UTF-8 reviewed_sha must not panic: {}",
+        String::from_utf8_lossy(&list_text.stderr)
+    );
+    let list_out = String::from_utf8_lossy(&list_text.stdout);
+    assert!(
+        list_out.contains("reviewed_sha=bbbbbbbbbbb🦀(STALE)")
+            && list_out.contains("reviewed_sha=bbbbbbbbbbb🦀 "),
+        "merge list must render char-safe truncated UTF-8 reviewed_sha in both stale & match arms: {list_out}"
+    );
 }

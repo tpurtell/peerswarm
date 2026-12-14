@@ -2228,7 +2228,11 @@ fn short_model_label(model: &str) -> &str {
 }
 
 fn short_sha(sha: &str) -> &str {
-    if sha.len() > 10 { &sha[..10] } else { sha }
+    let t = sha.trim();
+    match t.char_indices().nth(10) {
+        Some((idx, _)) => &t[..idx],
+        None => t,
+    }
 }
 
 pub fn format_ocr_markdown_report(
@@ -3020,30 +3024,40 @@ fn pick_newer_branch_commit(
 }
 
 fn resolve_local_base_commit(
-    repo: &Path,
+    ws: &Workspace,
+    cand: &CandidateRepo,
     base_branch: &str,
-    base_hint: Option<&str>,
     remote: Option<&str>,
     target_head: Option<&str>,
 ) -> Option<String> {
-    let (_, bare_base) = parse_branch_repo_and_name(base_branch);
-    if !bare_base.is_empty() {
-        if let Some(c) = pick_newer_branch_commit(repo, &bare_base, remote, target_head) {
-            return Some(c);
+    let raw_base = base_branch.trim();
+    if !raw_base.is_empty() {
+        let (base_repo_hint, bare_base) = parse_branch_repo_and_name(raw_base);
+        if let Some(ref hint) = base_repo_hint {
+            if !candidate_matches_repo_hint(ws, cand, hint) {
+                return None;
+            }
         }
+        if bare_base.is_empty() {
+            return None;
+        }
+        // Fail closed when an explicitly requested base branch cannot be resolved locally:
+        // silently substituting a default/configured branch can produce a later merge-base
+        // and falsely make a partial exact-range review look like full-branch coverage.
+        return pick_newer_branch_commit(&cand.repo_dir, &bare_base, remote, target_head);
     }
-    if let Some(h) = base_hint {
-        if let Some(c) = pick_newer_branch_commit(repo, h, remote, target_head) {
+    if let Some(h) = cand.base_hint.as_deref() {
+        if let Some(c) = pick_newer_branch_commit(&cand.repo_dir, h, remote, target_head) {
             return Some(c);
         }
     }
     for fallback in ["main", "dev", "master"] {
-        if let Some(c) = pick_newer_branch_commit(repo, fallback, remote, target_head) {
+        if let Some(c) = pick_newer_branch_commit(&cand.repo_dir, fallback, remote, target_head) {
             return Some(c);
         }
     }
-    git_default_base_ref(repo, base_hint, remote)
-        .and_then(|r| git_rev_parse_commit(repo, &r))
+    git_default_base_ref(&cand.repo_dir, cand.base_hint.as_deref(), remote)
+        .and_then(|r| git_rev_parse_commit(&cand.repo_dir, &r))
 }
 
 /// Resolve the local repository, resolved base commit, and canonical 40-hex head SHA for a merge
@@ -3083,9 +3097,9 @@ pub(crate) fn resolve_local_merge_repo_context(
                     .and_then(|sp| resolve_repo_remote_and_branch(&cand.repo_dir, sp).0)
                     .or_else(|| git_resolve_repo_remote(&cand.repo_dir, None, None));
                 let base_commit = resolve_local_base_commit(
-                    &cand.repo_dir,
+                    ws,
+                    cand,
                     base_branch,
-                    cand.base_hint.as_deref(),
                     remote.as_deref(),
                     Some(&full),
                 );
@@ -3104,9 +3118,9 @@ pub(crate) fn resolve_local_merge_repo_context(
             if repo_has_local_branch_ref(&cand.repo_dir, sp) {
                 let remote = resolve_repo_remote_and_branch(&cand.repo_dir, sp).0;
                 let base_commit = resolve_local_base_commit(
-                    &cand.repo_dir,
+                    ws,
+                    cand,
                     base_branch,
-                    cand.base_hint.as_deref(),
                     remote.as_deref(),
                     None,
                 );
@@ -3124,9 +3138,9 @@ pub(crate) fn resolve_local_merge_repo_context(
         let cand = &repos[0];
         let remote = git_resolve_repo_remote(&cand.repo_dir, None, None);
         let base_commit = resolve_local_base_commit(
-            &cand.repo_dir,
+            ws,
+            cand,
             base_branch,
-            cand.base_hint.as_deref(),
             remote.as_deref(),
             None,
         );

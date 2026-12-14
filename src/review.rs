@@ -203,14 +203,14 @@ fn find_reusable_merge_review(
             .query_map(params![sha], map_review)?
             .filter_map(|r| r.ok())
             .collect();
-        // Only allow prefix reuse when unambiguous across all matching review SHAs.
+        // Only allow prefix reuse when unambiguous across all recorded review/merge SHAs.
         let mut distinct = HashSet::new();
         for rv in &matched {
             if let Some(h) = rv.head_sha.as_deref() {
                 distinct.insert(h.to_ascii_lowercase());
             }
         }
-        if distinct.len() > 1 {
+        if distinct.len() > 1 || (!is_sha40(sha) && is_hex_prefix_ambiguous_in_db(conn, sha, &[])?) {
             Vec::new()
         } else {
             matched
@@ -476,20 +476,10 @@ pub fn attach_or_request_merge_review_with_preflight(
             )? {
                 let now = now_iso();
                 let canonical_sha = existing.head_sha.as_deref().unwrap_or(sha);
-                let short_head = &canonical_sha[..canonical_sha.len().min(12)];
+                let short_head = short_sha(canonical_sha);
                 if existing.base_sha.is_none() {
-                    if existing.merge_id.is_none() {
-                        let _ = conn.execute(
-                            "UPDATE reviews SET merge_id = ?1, updated_at = ?2 WHERE id = ?3",
-                            params![mid, now, existing.id],
-                        );
-                    }
-                    let _ = conn.execute(
-                        "UPDATE merges SET reviewer_peer = ?1, head_sha = COALESCE(?2, head_sha), updated_at = ?3 WHERE id = ?4",
-                        params![existing.reviewer_peer, existing.head_sha.as_deref(), now, mid],
-                    );
-                    if matches!(existing.status.as_str(), "approved" | "waived") {
-                        let note = if existing.status == "waived" {
+                    let promote_note = if matches!(existing.status.as_str(), "approved" | "waived") {
+                        Some(if existing.status == "waived" {
                             format!(
                                 "Reused waived code review #{} (reviewer={}, waived_by={})",
                                 existing.id,
@@ -505,16 +495,48 @@ pub fn attach_or_request_merge_review_with_preflight(
                                 existing.important_count,
                                 existing.nits_count
                             )
+                        })
+                    } else {
+                        None
+                    };
+                    let promoted_existing_mg = {
+                        let tx = merge::WriteTx::begin(conn)?;
+                        if existing.merge_id.is_none() {
+                            conn.execute(
+                                "UPDATE reviews SET merge_id = ?1, updated_at = ?2 WHERE id = ?3 AND merge_id IS NULL",
+                                params![mid, now, existing.id],
+                            )?;
+                        }
+                        conn.execute(
+                            "UPDATE merges SET reviewer_peer = ?1, head_sha = COALESCE(?2, head_sha), updated_at = ?3 WHERE id = ?4",
+                            params![existing.reviewer_peer, existing.head_sha.as_deref(), now, mid],
+                        )?;
+                        let promoted = if let Some(ref note) = promote_note {
+                            Some(merge::apply_merge_status_in_tx(
+                                conn,
+                                mid,
+                                "approved",
+                                Some(note),
+                                None,
+                                None,
+                                &now,
+                            )?)
+                        } else {
+                            None
                         };
-                        let _ = merge::set_merge_status(
+                        tx.commit()?;
+                        promoted
+                    };
+                    if let Some(ref existing_mg) = promoted_existing_mg {
+                        merge::log_merge_status_event(
                             conn,
-                            mid,
+                            existing_mg,
                             "approved",
                             &existing.reviewer_peer,
-                            Some(&note),
                             None,
                             None,
-                        );
+                            &now,
+                        )?;
                     }
                     let updated = get_review(conn, existing.id)?;
                     let warn = if matches!(updated.status.as_str(), "approved" | "waived") {
@@ -528,7 +550,7 @@ pub fn attach_or_request_merge_review_with_preflight(
                             updated.id, updated.reviewer_peer, updated.status
                         )
                     };
-                    let _ = log_event(
+                    log_event(
                         conn,
                         "merge.review_reused",
                         input.author_peer,
@@ -543,7 +565,7 @@ pub fn attach_or_request_merge_review_with_preflight(
                             "status": updated.status,
                             "head_sha": canonical_sha,
                         })),
-                    );
+                    )?;
                     preflight_warnings.push(warn);
                     return Ok(MergeEnqueueReviewResult {
                         review: Some(updated),
@@ -552,77 +574,144 @@ pub fn attach_or_request_merge_review_with_preflight(
                     });
                 } else {
                     // Approved/waived pinned-range review (`base_sha IS NOT NULL`):
-                    // Check whether it actually covers the full merge (via chained delta on top
-                    // of an earlier approved review, or git-verified `base_sha <= merge-base`).
-                    let _ = conn.execute(
-                        "UPDATE merges SET reviewer_peer = ?1, head_sha = COALESCE(?2, head_sha), updated_at = ?3 WHERE id = ?4",
-                        params![existing.reviewer_peer, existing.head_sha.as_deref(), now, mid],
-                    );
+                    // Evaluate coverage BEFORE mutating `merges`, and attribute approval to the
+                    // exact covering review identified by `eval.review_id` (not `existing` when
+                    // `existing` only covered a partial range and another review supplied coverage).
                     let mg_now = merge::get_merge(conn, mid)?;
-                    let eval = evaluate_merge_approval(Some(ws), conn, &mg_now)?;
+                    let eval = evaluate_merge_approval_for_sha(Some(ws), conn, &mg_now, Some(sha))?;
                     if eval.approved {
-                        if let Some(base_rev_id) = eval.base_review_id {
-                            if let Ok(base_rv) = get_review(conn, base_rev_id) {
-                                if base_rv.base_sha.is_none() && base_rv.merge_id.is_none() {
-                                    let _ = conn.execute(
-                                        "UPDATE reviews SET merge_id = ?1, updated_at = ?2 WHERE id = ?3 AND merge_id IS NULL",
-                                        params![mid, now, base_rv.id],
-                                    );
+                        if let Some(covering_id) = eval.review_id {
+                            let covering = get_review(conn, covering_id)?;
+                            if input.author_peer == "operator"
+                                || covering.reviewer_peer != input.author_peer
+                            {
+                                let canonical_merge_sha: Option<&str> = eval
+                                    .merge_sha
+                                    .as_deref()
+                                    .filter(|s| is_sha40(s))
+                                    .or_else(|| {
+                                        if eval.kind == Some(MergeApprovalKind::ExactSha) {
+                                            covering.head_sha.as_deref().filter(|s| is_sha40(s))
+                                        } else {
+                                            None
+                                        }
+                                    })
+                                    .or_else(|| is_sha40(sha).then_some(sha));
+                                let note = format!(
+                                    "Reused {} code review #{} by {} ({})",
+                                    covering.status,
+                                    covering.id,
+                                    covering.reviewer_peer,
+                                    eval.state_label
+                                );
+                                let existing_mg = {
+                                    let tx = merge::WriteTx::begin(conn)?;
+                                    if covering.base_sha.is_none() && covering.merge_id.is_none() {
+                                        conn.execute(
+                                            "UPDATE reviews SET merge_id = ?1, updated_at = ?2 WHERE id = ?3 AND merge_id IS NULL",
+                                            params![mid, now, covering.id],
+                                        )?;
+                                    }
+                                    if let Some(base_rev_id) = eval.base_review_id {
+                                        let base_rv = get_review(conn, base_rev_id)?;
+                                        if base_rv.base_sha.is_none() && base_rv.merge_id.is_none()
+                                        {
+                                            conn.execute(
+                                                "UPDATE reviews SET merge_id = ?1, updated_at = ?2 WHERE id = ?3 AND merge_id IS NULL",
+                                                params![mid, now, base_rv.id],
+                                            )?;
+                                        }
+                                    }
+                                    conn.execute(
+                                        "UPDATE merges SET reviewer_peer = ?1, head_sha = COALESCE(?2, head_sha), updated_at = ?3 WHERE id = ?4",
+                                        params![
+                                            covering.reviewer_peer,
+                                            canonical_merge_sha,
+                                            now,
+                                            mid
+                                        ],
+                                    )?;
+                                    let existing_mg = merge::apply_merge_status_in_tx(
+                                        conn,
+                                        mid,
+                                        "approved",
+                                        Some(&note),
+                                        None,
+                                        None,
+                                        &now,
+                                    )?;
+                                    tx.commit()?;
+                                    existing_mg
+                                };
+                                merge::log_merge_status_event(
+                                    conn,
+                                    &existing_mg,
+                                    "approved",
+                                    &covering.reviewer_peer,
+                                    None,
+                                    None,
+                                    &now,
+                                )?;
+                                let updated_covering = get_review(conn, covering.id)?;
+                                let covering_sha = eval
+                                    .merge_sha
+                                    .as_deref()
+                                    .or(updated_covering.head_sha.as_deref())
+                                    .unwrap_or(sha);
+                                let covering_short_head = short_sha(covering_sha);
+                                let warn = format!(
+                                    "Reused {} code review #{} ({}) covering {covering_short_head} ({}) instead of spawning a duplicate.",
+                                    updated_covering.status,
+                                    updated_covering.id,
+                                    updated_covering.reviewer_peer,
+                                    eval.state_label
+                                );
+                                let mut details = serde_json::json!({
+                                    "merge_id": mid,
+                                    "review_id": updated_covering.id,
+                                    "reviewer": updated_covering.reviewer_peer,
+                                    "status": updated_covering.status,
+                                    "head_sha": covering_sha,
+                                    "base_review_id": eval.base_review_id,
+                                });
+                                if updated_covering.id != existing.id {
+                                    details["matched_pinned_review_id"] =
+                                        serde_json::json!(existing.id);
                                 }
+                                log_event(
+                                    conn,
+                                    "merge.review_reused",
+                                    input.author_peer,
+                                    &format!(
+                                        "Merge #{mid} reused covering review #{} ({}) for {covering_short_head}",
+                                        updated_covering.id, updated_covering.reviewer_peer
+                                    ),
+                                    Some(&details),
+                                )?;
+                                preflight_warnings.push(warn);
+                                return Ok(MergeEnqueueReviewResult {
+                                    review: Some(updated_covering),
+                                    reused: true,
+                                    warnings: preflight_warnings,
+                                });
                             }
                         }
-                        let note = format!(
-                            "Reused {} code review #{} by {} ({})",
-                            existing.status, existing.id, existing.reviewer_peer, eval.state_label
-                        );
-                        let _ = merge::set_merge_status(
-                            conn,
-                            mid,
-                            "approved",
-                            &existing.reviewer_peer,
-                            Some(&note),
-                            None,
-                            None,
-                        );
-                        let warn = format!(
-                            "Reused {} code review #{} ({}) covering {short_head} ({}) instead of spawning a duplicate.",
-                            existing.status, existing.id, existing.reviewer_peer, eval.state_label
-                        );
-                        let _ = log_event(
-                            conn,
-                            "merge.review_reused",
-                            input.author_peer,
-                            &format!(
-                                "Merge #{mid} reused covering pinned-range review #{} ({}) for {short_head}",
-                                existing.id, existing.reviewer_peer
-                            ),
-                            Some(&serde_json::json!({
-                                "merge_id": mid,
-                                "review_id": existing.id,
-                                "reviewer": existing.reviewer_peer,
-                                "status": existing.status,
-                                "head_sha": canonical_sha,
-                                "base_review_id": eval.base_review_id,
-                            })),
-                        );
-                        preflight_warnings.push(warn);
-                        return Ok(MergeEnqueueReviewResult {
-                            review: Some(existing),
-                            reused: true,
-                            warnings: preflight_warnings,
-                        });
                     }
 
                     // Range-limited pinned-range review (e.g. #805) that does NOT cover the
                     // wider merge: never auto-approve a wider linked merge from a range-limited
                     // verdict, and do not spawn an accidental duplicate `base_sha = NULL` OCR run.
+                    conn.execute(
+                        "UPDATE merges SET reviewer_peer = ?1, head_sha = COALESCE(?2, head_sha), updated_at = ?3 WHERE id = ?4",
+                        params![existing.reviewer_peer, existing.head_sha.as_deref(), now, mid],
+                    )?;
                     let base = existing.base_sha.as_deref().unwrap_or("");
-                    let short_base = &base[..base.len().min(12)];
+                    let short_base = short_sha(base);
                     let warn = format!(
                         "Existing approved pinned-range code review #{} ({short_base}..{short_head}) already covers {short_head}; skipping duplicate full-branch review on merge enqueue (merge #{mid} remains pending). Run `peerswarm review request --merge {mid} --to {}` if you explicitly need a full-branch review.",
                         existing.id, existing.reviewer_peer
                     );
-                    let _ = log_event(
+                    log_event(
                         conn,
                         "merge.review_skipped_pinned",
                         input.author_peer,
@@ -637,7 +726,7 @@ pub fn attach_or_request_merge_review_with_preflight(
                             "base_sha": base,
                             "head_sha": canonical_sha,
                         })),
-                    );
+                    )?;
                     preflight_warnings.push(warn);
                     return Ok(MergeEnqueueReviewResult {
                         review: None,
@@ -1541,7 +1630,7 @@ pub fn submit_review(
                             input.important_count,
                             input.nits_count
                         );
-                        let _ = merge::set_merge_status(
+                        merge::set_merge_status(
                             conn,
                             mid,
                             "approved",
@@ -1549,7 +1638,7 @@ pub fn submit_review(
                             Some(&note),
                             None,
                             None,
-                        );
+                        )?;
                         approved_merge_for_mail = Some(mid);
                     } else if mg.status == "approved" {
                         approved_merge_for_mail = Some(mid);
@@ -1565,7 +1654,7 @@ pub fn submit_review(
                         input.summary
                     );
                     if mg.status == "approved" {
-                        let _ = merge::set_merge_status(
+                        merge::set_merge_status(
                             conn,
                             mid,
                             "pending",
@@ -1573,12 +1662,12 @@ pub fn submit_review(
                             Some(&note),
                             None,
                             None,
-                        );
+                        )?;
                     } else if matches!(mg.status.as_str(), "pending" | "testing") {
-                        let _ = conn.execute(
+                        conn.execute(
                             "UPDATE merges SET note = ?1, updated_at = ?2 WHERE id = ?3",
                             params![note, now, mid],
-                        );
+                        )?;
                     }
                 }
             }
@@ -1832,7 +1921,7 @@ pub fn waive_review(
                         "Review #{} waived by {}: {}",
                         input.id, input.actor, reason_full
                     );
-                    let _ = merge::set_merge_status(
+                    merge::set_merge_status(
                         conn,
                         mid,
                         "approved",
@@ -1840,7 +1929,7 @@ pub fn waive_review(
                         Some(&note),
                         None,
                         None,
-                    );
+                    )?;
                 }
             }
         } else {
@@ -2191,9 +2280,12 @@ pub struct AutoLinkMergeReviewResult {
     pub evaluation: MergeApprovalEvaluation,
 }
 
-fn short_sha(s: &str) -> &str {
+pub fn short_sha(s: &str) -> &str {
     let t = s.trim();
-    &t[..t.len().min(12)]
+    match t.char_indices().nth(12) {
+        Some((idx, _)) => &t[..idx],
+        None => t,
+    }
 }
 
 fn is_hex_sha_like(s: &str) -> bool {
@@ -2204,6 +2296,48 @@ fn is_hex_sha_like(s: &str) -> bool {
 fn is_sha40(s: &str) -> bool {
     let t = s.trim();
     t.len() == 40 && t.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Returns true when an abbreviated hex SHA prefix matches more than one distinct commit
+/// across all recorded review/merge SHAs in SQLite (plus any in-memory `extra_shas`).
+fn is_hex_prefix_ambiguous_in_db(
+    conn: &Connection,
+    prefix: &str,
+    extra_shas: &[&str],
+) -> Result<bool> {
+    let p = prefix.trim().to_ascii_lowercase();
+    if p.is_empty() || is_sha40(&p) || !is_hex_sha_like(&p) {
+        return Ok(false);
+    }
+    let mut matching: HashSet<String> = HashSet::new();
+    let mut stmt = conn.prepare(
+        "SELECT DISTINCT LOWER(TRIM(sha)) FROM (
+             SELECT head_sha AS sha FROM reviews
+              WHERE head_sha IS NOT NULL AND LOWER(TRIM(head_sha)) LIKE ?1 || '%'
+             UNION
+             SELECT base_sha AS sha FROM reviews
+              WHERE base_sha IS NOT NULL AND LOWER(TRIM(base_sha)) LIKE ?1 || '%'
+             UNION
+             SELECT head_sha AS sha FROM merges
+              WHERE head_sha IS NOT NULL AND LOWER(TRIM(head_sha)) LIKE ?1 || '%'
+         )",
+    )?;
+    for row in stmt.query_map(params![p], |r| r.get::<_, String>(0))? {
+        let s = row?;
+        if is_hex_sha_like(&s) && s.starts_with(&p) {
+            matching.insert(s);
+        }
+    }
+    for extra in extra_shas {
+        let s = extra.trim().to_ascii_lowercase();
+        if is_hex_sha_like(&s) && s.starts_with(&p) {
+            matching.insert(s);
+        }
+    }
+    let Some(longest) = matching.iter().max_by_key(|s| s.len()) else {
+        return Ok(false);
+    };
+    Ok(matching.iter().any(|s| !longest.starts_with(s.as_str())))
 }
 
 fn shas_match_loose(a: &str, b: &str) -> bool {
@@ -2633,29 +2767,73 @@ pub fn evaluate_merge_approval_for_sha(
         });
     }
 
-    // Check DB-level prefix ambiguity when target_sha is abbreviated and not resolved in git.
-    let target_prefix_ambiguous = if !target_in_git && !is_sha40(&target_sha) && is_hex_sha_like(&target_sha) {
-        let mut distinct_matches: HashSet<String> = HashSet::new();
-        for c in &normalized {
-            if c.canon_head.len() > target_sha.len() && c.canon_head.starts_with(&target_sha) {
-                distinct_matches.insert(c.canon_head.clone());
-            }
+    // Check DB-wide (and git-level) prefix ambiguity for EVERY abbreviated non-git SHA
+    // — including `target_sha` AND intermediate delta `base_sha`/`head_sha` links — so an
+    // abbreviated prefix can never match ambiguously or falsely bridge an unreviewed gap.
+    let mut extra_shas: Vec<&str> = Vec::with_capacity(1 + normalized.len() * 2);
+    extra_shas.push(target_sha.as_str());
+    for c in &normalized {
+        extra_shas.push(c.canon_head.as_str());
+        if let Some(ref b) = c.canon_base {
+            extra_shas.push(b.as_str());
         }
-        distinct_matches.len() > 1
-    } else {
-        false
+    }
+    let mut ambiguous_prefixes: HashSet<String> = HashSet::new();
+    let mut checked_prefixes: HashSet<String> = HashSet::new();
+    let mut check_prefix = |s: &str, in_git: bool| -> Result<()> {
+        if in_git || is_sha40(s) || !is_hex_sha_like(s) {
+            return Ok(());
+        }
+        if !checked_prefixes.insert(s.to_string()) {
+            return Ok(());
+        }
+        let git_amb = local_ctx
+            .as_ref()
+            .is_some_and(|ctx| crate::ocr::is_ambiguous_hex_prefix_in_repo(&ctx.repo_dir, s));
+        if git_amb || is_hex_prefix_ambiguous_in_db(conn, s, &extra_shas)? {
+            ambiguous_prefixes.insert(s.to_string());
+        }
+        Ok(())
     };
+    check_prefix(&target_sha, target_in_git)?;
+    for c in &normalized {
+        check_prefix(&c.canon_head, c.head_in_git)?;
+        if let Some(ref b) = c.canon_base {
+            check_prefix(b, c.base_in_git)?;
+        }
+    }
+
+    if ambiguous_prefixes.contains(&target_sha) {
+        return Ok(MergeApprovalEvaluation {
+            approved: false,
+            kind: None,
+            merge_sha: Some(target_sha.clone()),
+            reviewed_sha: None,
+            review_id: None,
+            reviewer_peer: None,
+            review_status: None,
+            base_review_id: None,
+            stale: true,
+            state_label: format!(
+                "STALE: ambiguous abbreviated merge SHA '{}'",
+                short_sha(&target_sha)
+            ),
+        });
+    }
 
     let shas_equal = |a: &str, a_git: bool, b: &str, b_git: bool| -> bool {
-        if a == b {
+        if a == b && is_sha40(a) {
             return true;
         }
         if a_git && b_git {
             // Both resolved to canonical 40-hex commits in the same git repo.
+            return a == b;
+        }
+        if ambiguous_prefixes.contains(a) || ambiguous_prefixes.contains(b) {
             return false;
         }
-        if target_prefix_ambiguous && (a == target_sha || b == target_sha) {
-            return false;
+        if a == b {
+            return true;
         }
         shas_match_loose(a, b)
     };
@@ -3038,24 +3216,6 @@ pub fn auto_link_matching_reviews_for_merge(
     }
 
     let now = now_iso();
-    // Preserve the explicit-range invariant (`ocr.rs`: `base_sha IS NOT NULL` reviews stay unlinked).
-    if rv.base_sha.is_none() && rv.merge_id.is_none() {
-        let _ = conn.execute(
-            "UPDATE reviews SET merge_id = ?1, updated_at = ?2 WHERE id = ?3 AND merge_id IS NULL",
-            params![merge_id, now, rv.id],
-        );
-    }
-    if let Some(base_rev_id) = eval.base_review_id {
-        if let Ok(base_rv) = get_review(conn, base_rev_id) {
-            if base_rv.base_sha.is_none() && base_rv.merge_id.is_none() {
-                let _ = conn.execute(
-                    "UPDATE reviews SET merge_id = ?1, updated_at = ?2 WHERE id = ?3 AND merge_id IS NULL",
-                    params![merge_id, now, base_rv.id],
-                );
-            }
-        }
-    }
-
     let canonical_merge_sha: Option<&str> = eval
         .merge_sha
         .as_deref()
@@ -3068,13 +3228,8 @@ pub fn auto_link_matching_reviews_for_merge(
             }
         });
 
-    let _ = conn.execute(
-        "UPDATE merges SET reviewer_peer = ?1, head_sha = COALESCE(?2, head_sha), updated_at = ?3 WHERE id = ?4",
-        params![rv.reviewer_peer, canonical_merge_sha, now, merge_id],
-    );
-
-    if promote_status && matches!(mg.status.as_str(), "pending" | "testing") {
-        let note = match eval.kind {
+    let promote_note = if promote_status && matches!(mg.status.as_str(), "pending" | "testing") {
+        Some(match eval.kind {
             Some(MergeApprovalKind::DeltaChain) => format!(
                 "Auto-linked {} delta code review #{} by {} ({})",
                 rv.status, rv.id, rv.reviewer_peer, eval.state_label
@@ -3093,20 +3248,64 @@ pub fn auto_link_matching_reviews_for_merge(
                 "Auto-linked approved code review #{} by {} (B={} I={} N={})",
                 rv.id, rv.reviewer_peer, rv.blockers_count, rv.important_count, rv.nits_count
             ),
+        })
+    } else {
+        None
+    };
+
+    let promoted_existing_mg = {
+        let tx = merge::WriteTx::begin(conn)?;
+        // Preserve the explicit-range invariant (`ocr.rs`: `base_sha IS NOT NULL` reviews stay unlinked).
+        if rv.base_sha.is_none() && rv.merge_id.is_none() {
+            conn.execute(
+                "UPDATE reviews SET merge_id = ?1, updated_at = ?2 WHERE id = ?3 AND merge_id IS NULL",
+                params![merge_id, now, rv.id],
+            )?;
+        }
+        if let Some(base_rev_id) = eval.base_review_id {
+            let base_rv = get_review(conn, base_rev_id)?;
+            if base_rv.base_sha.is_none() && base_rv.merge_id.is_none() {
+                conn.execute(
+                    "UPDATE reviews SET merge_id = ?1, updated_at = ?2 WHERE id = ?3 AND merge_id IS NULL",
+                    params![merge_id, now, base_rv.id],
+                )?;
+            }
+        }
+        conn.execute(
+            "UPDATE merges SET reviewer_peer = ?1, head_sha = COALESCE(?2, head_sha), updated_at = ?3 WHERE id = ?4",
+            params![rv.reviewer_peer, canonical_merge_sha, now, merge_id],
+        )?;
+        let promoted = if let Some(ref note) = promote_note {
+            Some(merge::apply_merge_status_in_tx(
+                conn,
+                merge_id,
+                "approved",
+                Some(note),
+                None,
+                None,
+                &now,
+            )?)
+        } else {
+            None
         };
-        let _ = merge::set_merge_status(
+        tx.commit()?;
+        promoted
+    };
+
+    if let Some(ref existing_mg) = promoted_existing_mg {
+        merge::log_merge_status_event(
             conn,
-            merge_id,
+            existing_mg,
             "approved",
             &rv.reviewer_peer,
-            Some(&note),
             None,
             None,
-        );
+            &now,
+        )?;
     }
 
     let updated_rv = get_review(conn, rv.id)?;
-    let _ = log_event(
+    log_event(
         conn,
         "merge.review_auto_linked",
         &mg.submitted_by,
@@ -3122,7 +3321,7 @@ pub fn auto_link_matching_reviews_for_merge(
             "merge_sha": eval.merge_sha,
             "reviewed_sha": eval.reviewed_sha,
         })),
-    );
+    )?;
 
     Ok(Some(AutoLinkMergeReviewResult {
         review: updated_rv,
@@ -3179,24 +3378,6 @@ fn auto_link_open_merges_for_approved_review(
             continue;
         }
 
-        if rv.base_sha.is_none() && !review_merge_id_bound {
-            let _ = conn.execute(
-                "UPDATE reviews SET merge_id = ?1, updated_at = ?2 WHERE id = ?3 AND merge_id IS NULL",
-                params![mg.id, now, rv.id],
-            );
-            review_merge_id_bound = true;
-        }
-        if let Some(base_rev_id) = eval.base_review_id {
-            if let Ok(base_rv) = get_review(conn, base_rev_id) {
-                if base_rv.base_sha.is_none() && base_rv.merge_id.is_none() {
-                    let _ = conn.execute(
-                        "UPDATE reviews SET merge_id = ?1, updated_at = ?2 WHERE id = ?3 AND merge_id IS NULL",
-                        params![mg.id, now, base_rv.id],
-                    );
-                }
-            }
-        }
-
         let canonical_merge_sha: Option<&str> = eval
             .merge_sha
             .as_deref()
@@ -3208,10 +3389,6 @@ fn auto_link_open_merges_for_approved_review(
                     None
                 }
             });
-        let _ = conn.execute(
-            "UPDATE merges SET reviewer_peer = ?1, head_sha = COALESCE(?2, head_sha), updated_at = ?3 WHERE id = ?4",
-            params![rv.reviewer_peer, canonical_merge_sha, now, mg.id],
-        );
 
         let note = if rv.status == "waived" {
             format!(
@@ -3224,16 +3401,47 @@ fn auto_link_open_merges_for_approved_review(
                 actor, rv.id, rv.blockers_count, rv.important_count, rv.nits_count
             )
         };
-        let _ = merge::set_merge_status(
-            conn,
-            mg.id,
-            "approved",
-            actor,
-            Some(&note),
-            None,
-            None,
-        );
-        let _ = log_event(
+
+        let bind_rv = rv.base_sha.is_none() && !review_merge_id_bound;
+        let existing_mg = {
+            let tx = merge::WriteTx::begin(conn)?;
+            if bind_rv {
+                conn.execute(
+                    "UPDATE reviews SET merge_id = ?1, updated_at = ?2 WHERE id = ?3 AND merge_id IS NULL",
+                    params![mg.id, now, rv.id],
+                )?;
+            }
+            if let Some(base_rev_id) = eval.base_review_id {
+                let base_rv = get_review(conn, base_rev_id)?;
+                if base_rv.base_sha.is_none() && base_rv.merge_id.is_none() {
+                    conn.execute(
+                        "UPDATE reviews SET merge_id = ?1, updated_at = ?2 WHERE id = ?3 AND merge_id IS NULL",
+                        params![mg.id, now, base_rv.id],
+                    )?;
+                }
+            }
+            conn.execute(
+                "UPDATE merges SET reviewer_peer = ?1, head_sha = COALESCE(?2, head_sha), updated_at = ?3 WHERE id = ?4",
+                params![rv.reviewer_peer, canonical_merge_sha, now, mg.id],
+            )?;
+            let existing_mg = merge::apply_merge_status_in_tx(
+                conn,
+                mg.id,
+                "approved",
+                Some(&note),
+                None,
+                None,
+                now,
+            )?;
+            tx.commit()?;
+            existing_mg
+        };
+
+        if bind_rv {
+            review_merge_id_bound = true;
+        }
+        merge::log_merge_status_event(conn, &existing_mg, "approved", actor, None, None, now)?;
+        log_event(
             conn,
             "review.merge_auto_linked",
             actor,
@@ -3249,7 +3457,7 @@ fn auto_link_open_merges_for_approved_review(
                 "merge_sha": eval.merge_sha,
                 "reviewed_sha": eval.reviewed_sha,
             })),
-        );
+        )?;
 
         if linked_merge_id.is_none() {
             linked_merge_id = Some(mg.id);
@@ -5510,5 +5718,546 @@ model = "gpt-6.2-sol"
         assert_eq!(mg_e_upd.reviewer_peer.as_deref(), Some("codex"));
         assert_eq!(get_review(&conn, req_e.id).unwrap().merge_id, Some(mg_e.id));
         assert!(has_approved_or_waived_review(&conn, mg_e.id).unwrap());
+    }
+
+    #[test]
+    fn attach_or_request_merge_review_attributes_approval_to_covering_review_not_partial_pinned() {
+        // Review #2967 Finding #1: When lookup matches a partial pinned-range review (`existing`),
+        // but `evaluate_merge_approval` finds coverage via a DIFFERENT review, attribution
+        // (`merges.reviewer_peer`, status note, `merge.review_reused` event, and returned review)
+        // MUST belong to the covering review — never to the partial pinned review.
+        let (_tmp, ws, conn) = init_git_ws_and_db();
+        let root = &ws.repo_root;
+        let now = now_iso();
+        let dev_base = run_git(root, &["rev-parse", "dev"]);
+
+        run_git(root, &["checkout", "-b", "work/claude/f1-attrib", &dev_base]);
+        std::fs::write(root.join("f1_a.rs"), "pub fn a() -> i32 { 1 }\n").unwrap();
+        run_git(root, &["add", "f1_a.rs"]);
+        run_git(root, &["commit", "-m", "step 1"]);
+        let c1 = run_git(root, &["rev-parse", "HEAD"]);
+        std::fs::write(root.join("f1_b.rs"), "pub fn b() -> i32 { 2 }\n").unwrap();
+        run_git(root, &["add", "f1_b.rs"]);
+        run_git(root, &["commit", "-m", "step 2"]);
+        let c2 = run_git(root, &["rev-parse", "HEAD"]);
+
+        // Scenario A (different reviewer): `agy` approved full-branch review at c2, while
+        // `codex` approved only a partial pinned-range review `c1..c2`.
+        conn.execute(
+            "INSERT INTO reviews (kind, author_peer, reviewer_peer, requested_tier, branch, head_sha, round, status, summary, created_at, updated_at)
+             VALUES ('code', 'claude', 'agy', 'standard', 'work/claude/f1-attrib', ?1, 1, 'approved', 'full branch ok', ?2, ?2)",
+            params![c2, now],
+        )
+        .unwrap();
+        let full_agy_rev_id = conn.last_insert_rowid();
+
+        conn.execute(
+            "INSERT INTO reviews (kind, author_peer, reviewer_peer, requested_tier, branch, head_sha, base_sha, round, status, summary, created_at, updated_at)
+             VALUES ('code', 'claude', 'codex', 'standard', 'work/claude/f1-attrib', ?1, ?2, 1, 'approved', 'partial c1..c2 only', ?3, ?3)",
+            params![c2, c1, now],
+        )
+        .unwrap();
+        let partial_codex_rev_id = conn.last_insert_rowid();
+
+        let mg_a = merge::enqueue_merge_with_options_inner(
+            Some(&ws),
+            &conn,
+            None,
+            "work/claude/f1-attrib",
+            "dev",
+            Some(&c2),
+            "claude",
+            "standard",
+            None,
+            false,
+            "f1 scenario A",
+            None,
+            false,
+        )
+        .unwrap();
+
+        // Explicit `reviewer_spec = "codex"` makes `find_reusable_merge_review` return `partial_codex_rev_id`,
+        // while `evaluate_merge_approval` finds coverage via `full_agy_rev_id`.
+        let res_a = attach_or_request_merge_review(
+            &ws,
+            &conn,
+            RequestReviewInput {
+                kind: "code",
+                author_peer: "claude",
+                reviewer_spec: "codex",
+                requested_tier: "standard",
+                merge_id: Some(mg_a.id),
+                item_id: None,
+                branch: Some("work/claude/f1-attrib"),
+                head_sha: Some(&c2),
+                base_sha: None,
+                artifact_path: None,
+                summary: "f1 scenario A",
+                engine: "peer",
+                send_mail: false,
+                no_probe: true,
+            },
+        )
+        .unwrap();
+
+        assert!(res_a.reused);
+        assert_eq!(
+            res_a.review.as_ref().map(|r| r.id),
+            Some(full_agy_rev_id),
+            "returned review MUST be the covering review (#{full_agy_rev_id}), not partial #{partial_codex_rev_id}"
+        );
+        let mg_a_after = merge::get_merge(&conn, mg_a.id).unwrap();
+        assert_eq!(mg_a_after.status, "approved");
+        assert_eq!(
+            mg_a_after.reviewer_peer.as_deref(),
+            Some("agy"),
+            "merges.reviewer_peer MUST reflect covering reviewer 'agy', not partial reviewer 'codex'"
+        );
+        let note_a = mg_a_after.note.as_deref().unwrap_or("");
+        assert!(
+            note_a.contains(&format!("#{full_agy_rev_id}")) && note_a.contains("agy"),
+            "merge status note must cite covering review #{full_agy_rev_id} by agy: {note_a}"
+        );
+        assert!(
+            !note_a.contains(&format!("#{partial_codex_rev_id}")),
+            "merge status note must NOT attribute approval to partial review #{partial_codex_rev_id}: {note_a}"
+        );
+        assert_eq!(get_review(&conn, full_agy_rev_id).unwrap().merge_id, Some(mg_a.id));
+        assert_eq!(get_review(&conn, partial_codex_rev_id).unwrap().merge_id, None);
+        let ev_details: String = conn
+            .query_row(
+                "SELECT details_json FROM events WHERE kind = 'merge.review_reused' ORDER BY id DESC LIMIT 1",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let ev_json: serde_json::Value = serde_json::from_str(&ev_details).unwrap();
+        assert_eq!(ev_json["review_id"].as_i64(), Some(full_agy_rev_id));
+        assert_eq!(ev_json["reviewer"].as_str(), Some("agy"));
+        assert_eq!(ev_json["matched_pinned_review_id"].as_i64(), Some(partial_codex_rev_id));
+
+        // Scenario B (same reviewer, older full-coverage exact-range vs newer partial range):
+        // Submit as `agy` so `full_agy_rev_id` is excluded by submitter governance.
+        conn.execute(
+            "INSERT INTO reviews (kind, author_peer, reviewer_peer, requested_tier, branch, head_sha, base_sha, round, status, summary, created_at, updated_at)
+             VALUES ('code', 'agy', 'codex', 'standard', 'work/claude/f1-attrib', ?1, ?2, 1, 'approved', 'full dev..c2', ?3, ?3)",
+            params![c2, dev_base, now],
+        )
+        .unwrap();
+        let full_range_codex_id = conn.last_insert_rowid();
+        conn.execute(
+            "INSERT INTO reviews (kind, author_peer, reviewer_peer, requested_tier, branch, head_sha, base_sha, round, status, summary, created_at, updated_at)
+             VALUES ('code', 'agy', 'codex', 'standard', 'work/claude/f1-attrib', ?1, ?2, 2, 'approved', 'newer partial c1..c2', ?3, ?3)",
+            params![c2, c1, now],
+        )
+        .unwrap();
+        let newer_partial_codex_id = conn.last_insert_rowid();
+
+        let mg_b = merge::enqueue_merge_with_options_inner(
+            Some(&ws),
+            &conn,
+            None,
+            "work/claude/f1-attrib",
+            "dev",
+            Some(&c2),
+            "agy",
+            "standard",
+            None,
+            false,
+            "f1 scenario B",
+            None,
+            false,
+        )
+        .unwrap();
+        let res_b = attach_or_request_merge_review(
+            &ws,
+            &conn,
+            RequestReviewInput {
+                kind: "code",
+                author_peer: "agy",
+                reviewer_spec: "codex",
+                requested_tier: "standard",
+                merge_id: Some(mg_b.id),
+                item_id: None,
+                branch: Some("work/claude/f1-attrib"),
+                head_sha: Some(&c2),
+                base_sha: None,
+                artifact_path: None,
+                summary: "f1 scenario B",
+                engine: "peer",
+                send_mail: false,
+                no_probe: true,
+            },
+        )
+        .unwrap();
+        assert!(res_b.reused);
+        assert_eq!(
+            res_b.review.as_ref().map(|r| r.id),
+            Some(full_range_codex_id),
+            "must attribute to full-coverage review #{full_range_codex_id}, not newer partial #{newer_partial_codex_id}"
+        );
+        let note_b = merge::get_merge(&conn, mg_b.id).unwrap().note.unwrap_or_default();
+        assert!(note_b.contains(&format!("#{full_range_codex_id}")), "{note_b}");
+        assert!(!note_b.contains(&format!("#{newer_partial_codex_id}")), "{note_b}");
+    }
+
+    #[test]
+    fn auto_link_open_merges_propagates_promotion_failure_and_rolls_back_atomically() {
+        // Review #2967 Finding #2: A failed status promotion during auto-link MUST NOT be
+        // discarded — partial link/metadata writes must roll back, no success event or
+        // ready-to-land mail may be emitted, and the error must propagate.
+        let (_tmp, ws, conn) = test_ws_and_db();
+        let sha = "f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2";
+
+        let mg = merge::enqueue_merge_with_options(
+            &conn,
+            None,
+            "work/claude/f2-atomic",
+            "dev",
+            Some(sha),
+            "claude",
+            "standard",
+            None,
+            false,
+            "F2 atomic rollback",
+            None,
+        )
+        .unwrap();
+        let rv = request_review(
+            &ws,
+            &conn,
+            RequestReviewInput {
+                kind: "code",
+                author_peer: "claude",
+                reviewer_spec: "codex",
+                requested_tier: "standard",
+                merge_id: None,
+                item_id: None,
+                branch: Some("work/claude/f2-atomic"),
+                head_sha: Some(sha),
+                base_sha: None,
+                artifact_path: None,
+                summary: "F2 standalone review",
+                engine: "peer",
+                send_mail: false,
+                no_probe: true,
+            },
+        )
+        .unwrap()
+        .reviews
+        .remove(0);
+
+        // Simulate a write failure specifically on promoting `merges.status` to `approved`
+        // (after `reviews.merge_id` and `merges.reviewer_peer` have been written).
+        conn.execute_batch(
+            "CREATE TRIGGER test_fail_merge_approve
+             BEFORE UPDATE OF status ON merges
+             WHEN NEW.status = 'approved'
+             BEGIN
+                 SELECT RAISE(ABORT, 'simulated promotion failure');
+             END;",
+        )
+        .unwrap();
+
+        let err = submit_review(
+            &ws,
+            &conn,
+            SubmitReviewInput {
+                id: rv.id,
+                actor: "codex",
+                verdict: "approved",
+                actual_tier: Some("standard"),
+                blockers_count: 0,
+                important_count: 0,
+                nits_count: 0,
+                summary: "LGTM",
+                report_path: None,
+                send_mail: true,
+            },
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("simulated promotion failure"),
+            "promotion error must propagate: {err}"
+        );
+
+        // Verify zero partial writes persisted (rolled back atomically), zero auto-link events,
+        // and zero ready-to-land mail messages sent!
+        assert_eq!(
+            get_review(&conn, rv.id).unwrap().merge_id,
+            None,
+            "failed promotion must roll back reviews.merge_id"
+        );
+        let mg_after = merge::get_merge(&conn, mg.id).unwrap();
+        assert_eq!(mg_after.status, "pending");
+        assert_eq!(
+            mg_after.reviewer_peer, None,
+            "failed promotion must roll back merges.reviewer_peer"
+        );
+        let auto_link_events: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM events WHERE kind IN ('review.merge_auto_linked', 'merge.review_auto_linked')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(auto_link_events, 0, "must NOT log auto-link event on failed promotion");
+        let ready_mail: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM messages WHERE subject LIKE 'Ready to land%'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(ready_mail, 0, "must NOT send ready-to-land mail when promotion fails");
+
+        // Also verify `auto_link_matching_reviews_for_merge` propagates & rolls back atomically.
+        let err2 = auto_link_matching_reviews_for_merge(Some(&ws), &conn, mg.id, true).unwrap_err();
+        assert!(
+            err2.to_string().contains("simulated promotion failure"),
+            "auto_link_matching_reviews_for_merge must propagate error: {err2}"
+        );
+        assert_eq!(get_review(&conn, rv.id).unwrap().merge_id, None);
+        assert_eq!(merge::get_merge(&conn, mg.id).unwrap().reviewer_peer, None);
+        let auto_link_events_after: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM events WHERE kind IN ('review.merge_auto_linked', 'merge.review_auto_linked')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(auto_link_events_after, 0);
+    }
+
+    #[test]
+    fn ambiguous_short_delta_base_sha_fails_closed_in_db_only_mode() {
+        // Review #2967 Finding #3: In DB-only mode (without local Git), an abbreviated delta
+        // `base_sha` matching more than one recorded commit MUST fail closed so it cannot
+        // falsely bridge an unreviewed gap.
+        let (_tmp, _ws, conn) = test_ws_and_db();
+        let now = now_iso();
+
+        let covered_sha = "abcdef1111111111111111111111111111111111";
+        let unreviewed_gap_sha = "abcdef2222222222222222222222222222222222";
+        let final_sha = "9999999999999999999999999999999999999999";
+
+        // 1. Approved full-branch review at `covered_sha`.
+        conn.execute(
+            "INSERT INTO reviews (kind, author_peer, reviewer_peer, requested_tier, branch, head_sha, round, status, summary, created_at, updated_at)
+             VALUES ('code', 'claude', 'codex', 'standard', 'work/claude/delta-amb', ?1, 1, 'approved', 'base ok', ?2, ?2)",
+            params![covered_sha, now],
+        )
+        .unwrap();
+        // 2. Unapproved/changes_requested review at another commit sharing prefix `abcdef`.
+        conn.execute(
+            "INSERT INTO reviews (kind, author_peer, reviewer_peer, requested_tier, branch, head_sha, round, status, summary, created_at, updated_at)
+             VALUES ('code', 'claude', 'codex', 'standard', 'work/claude/delta-amb', ?1, 2, 'changes_requested', 'unreviewed gap commit', ?2, ?2)",
+            params![unreviewed_gap_sha, now],
+        )
+        .unwrap();
+        // 3. Approved delta review with AMBIGUOUS abbreviated `base_sha = "abcdef"` -> `final_sha`.
+        conn.execute(
+            "INSERT INTO reviews (kind, author_peer, reviewer_peer, requested_tier, branch, head_sha, base_sha, round, status, summary, created_at, updated_at)
+             VALUES ('code', 'claude', 'codex', 'standard', 'work/claude/delta-amb', ?1, 'abcdef', 3, 'approved', 'ambiguous delta base', ?2, ?2)",
+            params![final_sha, now],
+        )
+        .unwrap();
+
+        let mg = merge::enqueue_merge_with_options(
+            &conn,
+            None,
+            "work/claude/delta-amb",
+            "dev",
+            Some(final_sha),
+            "claude",
+            "standard",
+            None,
+            false,
+            "final commit after ambiguous delta base",
+            None,
+        )
+        .unwrap();
+
+        let eval = evaluate_merge_approval(None, &conn, &mg).unwrap();
+        assert!(
+            !eval.approved,
+            "ambiguous short delta base_sha 'abcdef' MUST fail closed in DB-only mode: {:?}",
+            eval
+        );
+        assert!(!has_approved_or_waived_review(&conn, mg.id).unwrap());
+
+        // Control: an UNAMBIGUOUS abbreviated prefix (`abcdef1111`, matching ONLY `covered_sha`) succeeds.
+        conn.execute(
+            "INSERT INTO reviews (kind, author_peer, reviewer_peer, requested_tier, branch, head_sha, base_sha, round, status, summary, created_at, updated_at)
+             VALUES ('code', 'claude', 'codex', 'standard', 'work/claude/delta-amb', ?1, 'abcdef1111', 4, 'approved', 'unambiguous delta base', ?2, ?2)",
+            params![final_sha, now],
+        )
+        .unwrap();
+        let eval_ok = evaluate_merge_approval(None, &conn, &mg).unwrap();
+        assert!(
+            eval_ok.approved && eval_ok.kind == Some(MergeApprovalKind::DeltaChain),
+            "unambiguous prefix matching strictly one commit should still link delta: {:?}",
+            eval_ok
+        );
+    }
+
+    #[test]
+    fn unresolvable_explicit_base_branch_returns_no_base_evidence_and_rejects_partial_range() {
+        // Review #2967 Finding #4: When an explicit `merge.base_branch` cannot be resolved locally,
+        // DO NOT substitute a default/configured branch (`main`/`dev`) that could have a later
+        // merge-base and falsely turn a partial exact-range review into full coverage.
+        let (_tmp, ws, conn) = init_git_ws_and_db();
+        let root = &ws.repo_root;
+        let now = now_iso();
+        let dev_base = run_git(root, &["rev-parse", "dev"]);
+
+        // Create `dev_base -> c1 -> c2`, and place a local `main` branch at `c1` (later than `dev_base`!).
+        run_git(root, &["checkout", "-b", "work/claude/f4-base", &dev_base]);
+        std::fs::write(root.join("unreviewed.rs"), "pub fn secret() -> i32 { 1 }\n").unwrap();
+        run_git(root, &["add", "unreviewed.rs"]);
+        run_git(root, &["commit", "-m", "c1 unreviewed"]);
+        let c1 = run_git(root, &["rev-parse", "HEAD"]);
+        run_git(root, &["branch", "main", &c1]);
+
+        std::fs::write(root.join("reviewed.rs"), "pub fn ok() -> i32 { 2 }\n").unwrap();
+        run_git(root, &["add", "reviewed.rs"]);
+        run_git(root, &["commit", "-m", "c2 reviewed"]);
+        let c2 = run_git(root, &["rev-parse", "HEAD"]);
+
+        // `release-missing` does NOT exist locally -> MUST return `base_commit == None`!
+        let ctx = crate::ocr::resolve_local_merge_repo_context(
+            &ws,
+            "work/claude/f4-base",
+            "release-missing",
+            Some(&c2),
+        )
+        .expect("repo context should resolve via c2");
+        assert_eq!(
+            ctx.base_commit, None,
+            "unresolvable explicit base_branch MUST return no base evidence (must NOT substitute `main`)"
+        );
+
+        // Partial exact-range review `c1..c2` MUST NOT approve a merge targeting `release-missing`!
+        conn.execute(
+            "INSERT INTO reviews (kind, author_peer, reviewer_peer, requested_tier, branch, head_sha, base_sha, round, status, summary, created_at, updated_at)
+             VALUES ('code', 'claude', 'codex', 'standard', 'work/claude/f4-base', ?1, ?2, 1, 'approved', 'partial c1..c2', ?3, ?3)",
+            params![c2, c1, now],
+        )
+        .unwrap();
+        let mg = merge::enqueue_merge_with_workspace(
+            &ws,
+            &conn,
+            None,
+            "work/claude/f4-base",
+            "release-missing",
+            Some(&c2),
+            "claude",
+            "standard",
+            None,
+            false,
+            "merge targeting missing base",
+            None,
+        )
+        .unwrap();
+        assert_eq!(mg.status, "pending");
+        assert!(
+            !has_approved_or_waived_review_in_workspace(&ws, &conn, mg.id).unwrap(),
+            "unresolvable base_branch MUST fail closed and NEVER treat partial c1..c2 as full coverage"
+        );
+    }
+
+    #[test]
+    fn short_sha_and_stale_diagnostics_handle_multibyte_utf8_without_panic() {
+        // Review #2967 Finding #6: Multi-byte UTF-8 characters spanning byte index 12 MUST NOT
+        // panic in `short_sha`, stale approval diagnostics, or pinned-range warnings.
+        assert_eq!(short_sha("aaaaaaaaaaa🦀deadbeef"), "aaaaaaaaaaa🦀");
+        assert_eq!(short_sha("0123456789ééééextra"), "0123456789éé");
+        assert_eq!(short_sha("🚀🔥✨🎉💡⚡🎯🔒📦🧩🌟✨extra"), "🚀🔥✨🎉💡⚡🎯🔒📦🧩🌟✨");
+        assert_eq!(short_sha("short🦀"), "short🦀");
+        assert_eq!(short_sha("0123456789abcdef"), "0123456789ab");
+
+        let (_tmp, ws, conn) = test_ws_and_db();
+        let now = now_iso();
+        let utf8_merge_sha = "aaaaaaaaaaa🦀deadbeef";
+        let utf8_rev_sha = "bbbbbbbbbbb🦀12345678";
+        let utf8_base_sha = "ccccccccccc🦀base0000";
+
+        let mg = merge::enqueue_merge_with_options(
+            &conn,
+            None,
+            "work/claude/utf8-sha",
+            "dev",
+            Some(utf8_merge_sha),
+            "claude",
+            "standard",
+            None,
+            false,
+            "utf8 sha merge",
+            None,
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO reviews (kind, merge_id, author_peer, reviewer_peer, requested_tier, branch, head_sha, round, status, summary, created_at, updated_at)
+             VALUES ('code', ?1, 'claude', 'codex', 'standard', 'work/claude/utf8-sha', ?2, 1, 'approved', 'old utf8 sha', ?3, ?3)",
+            params![mg.id, utf8_rev_sha, now],
+        )
+        .unwrap();
+
+        let eval = evaluate_merge_approval(None, &conn, &mg).unwrap();
+        assert!(!eval.approved);
+        assert!(eval.stale);
+        assert!(eval.state_label.contains("aaaaaaaaaaa🦀"), "{}", eval.state_label);
+
+        // Also exercise pinned-range warning truncation (`short_head` and `short_base`) on UTF-8 SHAs.
+        conn.execute(
+            "INSERT INTO reviews (kind, author_peer, reviewer_peer, requested_tier, branch, head_sha, base_sha, round, status, summary, created_at, updated_at)
+             VALUES ('code', 'claude', 'codex', 'standard', 'work/claude/utf8-pin', ?1, ?2, 1, 'approved', 'utf8 pin', ?3, ?3)",
+            params![utf8_merge_sha, utf8_base_sha, now],
+        )
+        .unwrap();
+        let mg_pin = merge::enqueue_merge_with_options(
+            &conn,
+            None,
+            "work/claude/utf8-pin",
+            "dev",
+            Some(utf8_merge_sha),
+            "claude",
+            "standard",
+            None,
+            false,
+            "utf8 pin merge",
+            None,
+        )
+        .unwrap();
+        let pre = MergeReviewPreflight {
+            resolved_sha: Some(utf8_merge_sha.to_string()),
+            verified_sha: None,
+            unverified_reason: None,
+            warnings: Vec::new(),
+        };
+        let res_pin = attach_or_request_merge_review_with_preflight(
+            &ws,
+            &conn,
+            RequestReviewInput {
+                kind: "code",
+                author_peer: "claude",
+                reviewer_spec: "codex",
+                requested_tier: "standard",
+                merge_id: Some(mg_pin.id),
+                item_id: None,
+                branch: Some("work/claude/utf8-pin"),
+                head_sha: Some(utf8_merge_sha),
+                base_sha: None,
+                artifact_path: None,
+                summary: "utf8 pin",
+                engine: "peer",
+                send_mail: false,
+                no_probe: true,
+            },
+            Some(&pre),
+        )
+        .unwrap();
+        assert!(res_pin.reused);
+        assert!(res_pin.warnings.iter().any(|w| w.contains("ccccccccccc🦀") && w.contains("aaaaaaaaaaa🦀")));
     }
 }

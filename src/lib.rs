@@ -1750,6 +1750,7 @@ pub fn run(cli: Cli) -> Result<i32> {
                         }
                     }
                     let mut m = merge::enqueue_merge_with_options_inner(
+                        Some(&ws),
                         &conn,
                         item,
                         &branch,
@@ -2023,7 +2024,7 @@ pub fn run(cli: Cli) -> Result<i32> {
                             ) {
                                 (Some(rsha), true, _) => format!(
                                     " reviewed_sha={}(STALE)",
-                                    &rsha[..rsha.len().min(12)]
+                                    review::short_sha(rsha)
                                 ),
                                 (None, true, _) => " reviewed_sha=-(STALE)".to_string(),
                                 (
@@ -2032,10 +2033,10 @@ pub fn run(cli: Cli) -> Result<i32> {
                                     Some(review::MergeApprovalKind::RebaseEquivalent),
                                 ) => format!(
                                     " reviewed_sha={}(rebase)",
-                                    &rsha[..rsha.len().min(12)]
+                                    review::short_sha(rsha)
                                 ),
                                 (Some(rsha), false, _) => {
-                                    format!(" reviewed_sha={}", &rsha[..rsha.len().min(12)])
+                                    format!(" reviewed_sha={}", review::short_sha(rsha))
                                 }
                                 (None, false, _) => String::new(),
                             };
@@ -2121,7 +2122,8 @@ pub fn run(cli: Cli) -> Result<i32> {
                         Ok(record) => (record, None),
                         Err(reason) => (None, Some(reason)),
                     };
-                    let mut m = merge::set_merge_status_with_record(
+                    let m = merge::set_merge_status_with_record_in_workspace(
+                        &ws,
                         &conn,
                         id,
                         &status,
@@ -2131,15 +2133,6 @@ pub fn run(cli: Cli) -> Result<i32> {
                         pr,
                         record.as_ref(),
                     )?;
-                    if resolved_sha.is_some() && matches!(status.as_str(), "pending" | "testing") {
-                        let _ = review::auto_link_matching_reviews_for_merge(
-                            Some(&ws),
-                            &conn,
-                            id,
-                            false,
-                        )?;
-                        m = merge::get_merge(&conn, id)?;
-                    }
                     let followups = if status == "merged" && m.closes_item {
                         if let Some(iid) = m.item_id {
                             if !matches!(prev_item_status.as_deref(), Some("done" | "cancelled")) {
