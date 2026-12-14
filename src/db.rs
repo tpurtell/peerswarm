@@ -474,6 +474,7 @@ CREATE TABLE IF NOT EXISTS resource_tickets (
     backfilled_ahead_of INTEGER,
     enclosing_gate_seq INTEGER,
     fenced_job_id INTEGER,
+    fence_reason TEXT,
     created_at TEXT NOT NULL,
     granted_at TEXT,
     released_at TEXT
@@ -790,6 +791,7 @@ const ENSURED_COLUMNS: &[(&str, &str, &str)] = &[
     ("merges", "reviewer_peer", "TEXT"),
     ("merges", "closes_item", "INTEGER NOT NULL DEFAULT 0"),
     ("resource_tickets", "fenced_job_id", "INTEGER"),
+    ("resource_tickets", "fence_reason", "TEXT"),
     ("resource_tickets", "job_id", "INTEGER"),
     ("resource_tickets", "task", "TEXT"),
     ("resource_tickets", "branch", "TEXT"),

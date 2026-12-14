@@ -1198,6 +1198,367 @@ fn test_resource_scheduler_fifo_counting_backfill_nesting_preflight_and_signals(
 }
 
 #[test]
+fn test_resource_maxrun_teardown_grace_sigkill_and_fence() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path().join("repo");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(
+        root.join("peerswarm.toml"),
+        r#"
+[project]
+name = "maxrun824-int"
+master = "agy"
+
+[peers.agy]
+cli = "agy"
+vendor = "google"
+model = "gemini-4-neon-xhigh"
+
+[resources]
+order = ["sparks", "gpu0", "gpu1"]
+
+[resources.definitions.sparks]
+capacity = 1
+
+[resources.definitions.gpu0]
+capacity = 1
+
+[resources.definitions.gpu1]
+capacity = 1
+"#,
+    )
+    .unwrap();
+    let bin = bin_path();
+    let init = Command::new(&bin)
+        .args(["--root", root.to_str().unwrap(), "init"])
+        .status()
+        .unwrap();
+    assert!(init.success());
+
+    let try_acquire_zero = |lock: &str| -> i32 {
+        Command::new(&bin)
+            .args([
+                "--root",
+                root.to_str().unwrap(),
+                "resource",
+                "exec",
+                "--locks",
+                lock,
+                "--wait",
+                "0",
+                "--",
+                "true",
+            ])
+            .status()
+            .unwrap()
+            .code()
+            .unwrap_or(-1)
+    };
+
+    // 1. Real child + grandchild trapping SIGTERM and taking ~2.5s to stop after --max-run 1.
+    //    Direct child exits immediately on SIGTERM while grandchild stays alive in pgid ~2.5s.
+    //    The gpu1 lease MUST stay held throughout those ~2.5s and only release after grandchild exits!
+    let gc_term = tmp.path().join("gc_term");
+    let gc_done = tmp.path().join("gc_done");
+    let gc_pid_file = tmp.path().join("gc_pid");
+    let slow_script = format!(
+        r#"
+set -u
+(
+  trap 'echo term > {gc_term}; sleep 2.5; echo done > {gc_done}; exit 0' TERM
+  echo $$ > {gc_pid_file}
+  while true; do sleep 0.05; done
+) &
+GC=$!
+trap 'exit 143' TERM
+while [ ! -f {gc_pid_file} ]; do sleep 0.02; done
+wait "$GC"
+"#,
+        gc_term = peerswarm::tmux::shell_quote(&gc_term.display().to_string()),
+        gc_done = peerswarm::tmux::shell_quote(&gc_done.display().to_string()),
+        gc_pid_file = peerswarm::tmux::shell_quote(&gc_pid_file.display().to_string()),
+    );
+    let mut slow_exec = ChildGroupGuard::spawn(Command::new(&bin).args([
+        "--root",
+        root.to_str().unwrap(),
+        "resource",
+        "exec",
+        "--locks",
+        "gpu1",
+        "--max-run",
+        "1",
+        "--stop-grace",
+        "8",
+        "--owner",
+        "agy",
+        "--",
+        "bash",
+        "-c",
+        &slow_script,
+    ]));
+    wait_for_file(&gc_term, 8);
+    // Allow direct child to finish exiting while grandchild is still tearing down.
+    thread::sleep(Duration::from_millis(600));
+    assert!(!gc_done.is_file(), "grandchild must still be tearing down at +0.6s");
+    assert_eq!(
+        try_acquire_zero("gpu1"),
+        75,
+        "second waiter MUST NOT acquire gpu1 while grandchild in process group is still stopping"
+    );
+    thread::sleep(Duration::from_millis(800));
+    assert!(!gc_done.is_file(), "grandchild must still be tearing down at +1.4s");
+    assert_eq!(
+        try_acquire_zero("gpu1"),
+        75,
+        "second waiter MUST STILL be blocked at +1.4s"
+    );
+    let slow_status = slow_exec.child.wait().unwrap();
+    assert_eq!(slow_status.code(), Some(124));
+    assert!(gc_done.is_file(), "grandchild teardown must finish before lease release");
+    let gc_pid: i64 = std::fs::read_to_string(&gc_pid_file)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    assert!(!peerswarm::proc_util::is_process_alive(gc_pid, 0));
+    assert_eq!(
+        try_acquire_zero("gpu1"),
+        0,
+        "gpu1 must be acquirable once slow child + grandchild have exited"
+    );
+
+    // 2. Child + grandchild IGNORING SIGTERM -> SIGKILL escalation kills whole process group before release.
+    let ign_ready = tmp.path().join("ign_ready");
+    let ign_gc_pid_file = tmp.path().join("ign_gc_pid");
+    let ign_script = format!(
+        r#"
+trap '' TERM
+(
+  trap '' TERM
+  echo $$ > {ign_gc_pid_file}
+  exec sleep 60
+) &
+while [ ! -f {ign_gc_pid_file} ]; do sleep 0.02; done
+echo ready > {ign_ready}
+sleep 60
+"#,
+        ign_gc_pid_file = peerswarm::tmux::shell_quote(&ign_gc_pid_file.display().to_string()),
+        ign_ready = peerswarm::tmux::shell_quote(&ign_ready.display().to_string()),
+    );
+    let mut ign_exec = ChildGroupGuard::spawn(Command::new(&bin).args([
+        "--root",
+        root.to_str().unwrap(),
+        "resource",
+        "exec",
+        "--locks",
+        "gpu1",
+        "--max-run",
+        "1",
+        "--stop-grace",
+        "1",
+        "--owner",
+        "agy",
+        "--",
+        "bash",
+        "-c",
+        &ign_script,
+    ]));
+    wait_for_file(&ign_ready, 5);
+    thread::sleep(Duration::from_millis(1400));
+    assert_eq!(
+        try_acquire_zero("gpu1"),
+        75,
+        "gpu1 must remain held through stop-grace before SIGKILL escalation"
+    );
+    let ign_status = ign_exec.child.wait().unwrap();
+    assert_eq!(ign_status.code(), Some(124));
+    let ign_gc_pid: i64 = std::fs::read_to_string(&ign_gc_pid_file)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    assert!(
+        !peerswarm::proc_util::is_process_alive(ign_gc_pid, 0),
+        "grandchild PID {ign_gc_pid} ignoring SIGTERM must be killed before release"
+    );
+    assert_eq!(
+        try_acquire_zero("gpu1"),
+        0,
+        "gpu1 must be released cleanly once SIGKILL confirmed group dead"
+    );
+
+    // 3. `resource hold --max-run` cooperative grace (repro of incident #16732 / ticket #21724):
+    //    Lease stays held across --stop-grace while caller tears down, then releases on SIGTERM.
+    let hold_ready = tmp.path().join("hold-coop.json");
+    let mut hold_coop = ChildGroupGuard::spawn(Command::new(&bin).args([
+        "--root",
+        root.to_str().unwrap(),
+        "resource",
+        "hold",
+        "--locks",
+        "gpu1",
+        "--max-run",
+        "1",
+        "--stop-grace",
+        "6",
+        "--owner",
+        "agy",
+        "--ready-file",
+        hold_ready.to_str().unwrap(),
+    ]));
+    wait_for_file(&hold_ready, 5);
+    // Past --max-run 1, inside --stop-grace 6 -> gpu1 MUST STILL BE HELD!
+    thread::sleep(Duration::from_millis(2000));
+    assert_eq!(
+        try_acquire_zero("gpu1"),
+        75,
+        "resource hold MUST keep gpu1 held during stop-grace past --max-run while caller tears down"
+    );
+    unsafe {
+        libc::kill(hold_coop.child.id() as i32, libc::SIGTERM);
+    }
+    let hold_coop_status = hold_coop.child.wait().unwrap();
+    assert_eq!(hold_coop_status.code(), Some(124));
+    assert_eq!(
+        try_acquire_zero("gpu1"),
+        0,
+        "gpu1 must be released once cooperative caller finishes teardown and signals resource hold"
+    );
+
+    // 4. Unconfirmed container teardown on `--max-run` (mock `docker` where container refuses to stop):
+    //    Ticket MUST stay durably fenced (not reaped, blocks gpu1 waiter, allows unrelated gpu0 waiter),
+    //    emit resource.cleanup_pending + high-priority system alert mail, and require --force to release.
+    let mock_bin = tmp.path().join("mock-docker-bin");
+    std::fs::create_dir_all(&mock_bin).unwrap();
+    let fake_docker = mock_bin.join("docker");
+    std::fs::write(
+        &fake_docker,
+        "#!/usr/bin/env bash\ncase \"${1:-}\" in\n  stop) exit 0 ;;\n  inspect) echo 'true'; exit 0 ;;\n  ps) echo 'deadbeef|stuck-coord'; exit 0 ;;\n  *) exit 0 ;;\nesac\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&fake_docker, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let old_path = std::env::var("PATH").unwrap_or_default();
+    let mock_path = format!("{}:{old_path}", mock_bin.display());
+
+    let stuck_ready = tmp.path().join("hold-stuck.json");
+    let mut hold_stuck = ChildGroupGuard::spawn(
+        Command::new(&bin)
+            .env("PATH", &mock_path)
+            .args([
+                "--root",
+                root.to_str().unwrap(),
+                "resource",
+                "hold",
+                "--locks",
+                "gpu1",
+                "--max-run",
+                "1",
+                "--stop-grace",
+                "2",
+                "--container",
+                "stuck-coord",
+                "--owner",
+                "agy",
+                "--ready-file",
+                stuck_ready.to_str().unwrap(),
+            ]),
+    );
+    wait_for_file(&stuck_ready, 5);
+    let stuck_grant: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&stuck_ready).unwrap()).unwrap();
+    let stuck_seq = stuck_grant["ticket_seq"].as_i64().unwrap();
+    thread::sleep(Duration::from_millis(1300));
+    unsafe {
+        libc::kill(hold_stuck.child.id() as i32, libc::SIGTERM);
+    }
+    let stuck_status = hold_stuck.child.wait().unwrap();
+    assert_eq!(stuck_status.code(), Some(124));
+
+    // Reap must NOT release the fenced ticket even though `resource hold` process exited!
+    let reap = Command::new(&bin)
+        .args(["--root", root.to_str().unwrap(), "resource", "reap"])
+        .status()
+        .unwrap();
+    assert!(reap.success());
+
+    assert_eq!(
+        try_acquire_zero("gpu1"),
+        75,
+        "fenced gpu1 ticket MUST block competing gpu1 waiter"
+    );
+    assert_eq!(
+        try_acquire_zero("gpu0"),
+        0,
+        "fenced gpu1 ticket MUST NOT block unrelated gpu0"
+    );
+
+    let ws = Workspace::discover(Some(&root)).unwrap();
+    let mut conn = open_workspace_db(&ws).unwrap();
+    let g1 = query_resource_entry(&ws, &mut conn, "gpu1");
+    assert_eq!(g1.held_slots, 1);
+    assert_eq!(g1.holders.len(), 1);
+    assert_eq!(g1.holders[0].seq, stuck_seq);
+    assert!(
+        g1.holders[0]
+            .fence_reason
+            .as_deref()
+            .is_some_and(|r| r.contains("stuck-coord")),
+        "expected fence_reason mentioning stuck-coord, got: {:?}",
+        g1.holders[0].fence_reason
+    );
+    assert_eq!(g1.holders[0].release_by_epoch, None);
+
+    let (from_peer, kind, priority, body): (String, String, String, String) = conn
+        .query_row(
+            "SELECT from_peer, kind, priority, body FROM messages ORDER BY id DESC LIMIT 1",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .unwrap();
+    assert_eq!(from_peer, "system");
+    assert_eq!(kind, "alert");
+    assert_eq!(priority, "high");
+    assert!(body.contains("stuck-coord"), "{body}");
+    assert!(
+        body.contains(&format!("peerswarm resource release {stuck_seq} --force")),
+        "{body}"
+    );
+
+    // Non-forced release must fail; forced release must clear fence and free gpu1.
+    let unforced = Command::new(&bin)
+        .args([
+            "--root",
+            root.to_str().unwrap(),
+            "resource",
+            "release",
+            &stuck_seq.to_string(),
+        ])
+        .status()
+        .unwrap();
+    assert!(!unforced.success(), "release without --force must refuse fenced ticket");
+
+    let forced = Command::new(&bin)
+        .args([
+            "--root",
+            root.to_str().unwrap(),
+            "resource",
+            "release",
+            &stuck_seq.to_string(),
+            "--force",
+        ])
+        .status()
+        .unwrap();
+    assert!(forced.success(), "release --force must clear fence");
+    assert_eq!(
+        try_acquire_zero("gpu1"),
+        0,
+        "gpu1 must be acquirable after forced release"
+    );
+}
+
+#[test]
 fn test_swarm626_multiresource_backfill_counting_surplus_and_hol_status() {
     let tmp = TempDir::new().unwrap();
     let root = tmp.path().join("repo");

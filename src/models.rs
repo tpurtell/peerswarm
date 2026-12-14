@@ -402,6 +402,8 @@ pub struct ResourceTicket {
     pub enclosing_gate_seq: Option<i64>,
     #[serde(default)]
     pub fenced_job_id: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fence_reason: Option<String>,
     #[serde(default)]
     pub job_id: Option<i64>,
     #[serde(default)]

@@ -523,6 +523,7 @@ fn swarm576_pr2_contract_host_projection_keeps_independent_fenced_holders() {
         granted_at: Some("2026-12-10T14:00:00Z".into()),
         release_by_epoch: None,
         fenced_job_id: fence,
+        fence_reason: None,
         holder: LeaseHolderAttribution {
             kind: "unknown".into(),
             job_id: None,

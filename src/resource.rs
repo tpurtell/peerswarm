@@ -2,7 +2,8 @@ use crate::config::Workspace;
 use crate::db::log_event;
 use crate::models::{now_epoch, now_iso, ResourceTicket};
 use crate::proc_util::{
-    ancestor_pids, current_pid_and_ticks, is_process_alive, set_nice, signal_process_group,
+    ancestor_pids, current_pid_and_ticks, extract_docker_container_id, is_process_alive,
+    live_procs_in_pgid, pgid_has_live_processes, set_nice, signal_process_group,
 };
 use anyhow::{bail, Context, Result};
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
@@ -11,7 +12,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::os::fd::AsRawFd;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command};
+use std::process::{Child, Command, Output, Stdio};
 use std::sync::atomic::{AtomicI32, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -68,6 +69,19 @@ const TIMEOUT_CLEANUP_MAX_WAIT: Duration = Duration::from_millis(500);
 pub(crate) const SINGLE_SHOT_BUSY_CAP: Duration = Duration::from_secs(2);
 /// Minimum interval between repeated stderr logs for transient SQLite busy retries.
 const BUSY_LOG_INTERVAL: Duration = Duration::from_secs(15);
+/// Maximum wait after sending SIGKILL to `-pgid` to confirm direct child and process group are gone.
+const SIGKILL_CONFIRM_TIMEOUT: Duration = Duration::from_secs(15);
+/// Interval between repeated SIGKILL pulses while confirming a reluctant process group exited.
+const SIGKILL_REPULSE_INTERVAL: Duration = Duration::from_millis(250);
+/// Maximum post-stop wait to stop/confirm job containers and locked GPUs after overrun.
+const POST_STOP_VERIFY_MAX_WAIT: Duration = Duration::from_secs(20);
+/// Tighter post-signal verify budget for `resource hold` after caller signals release within grace,
+/// keeping well inside `peerswarm_resource.py`'s 15s `_stop_proc` timeout so fencing commits cleanly.
+const HOLD_SIGNAL_VERIFY_MAX_WAIT: Duration = Duration::from_secs(10);
+/// Cap for `docker stop -t` grace inside teardown confirmation.
+const DOCKER_STOP_GRACE_MAX_SECS: u64 = 10;
+/// Cap on stdout/stderr bytes captured from bounded teardown verification commands.
+const TEARDOWN_CMD_MAX_BYTES: usize = 256 * 1024;
 
 fn sleep_interruptible(dur: Duration) {
     let _ = crate::db::sleep_interruptible_flag(dur, &RECEIVED_SIGNAL);
@@ -594,6 +608,8 @@ pub struct HolderSummary {
     pub release_by_epoch: Option<f64>,
     #[serde(default)]
     pub fenced_job_id: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fence_reason: Option<String>,
     pub holder: LeaseHolderAttribution,
 }
 
@@ -693,17 +709,22 @@ pub struct HoldOptions<'a> {
     pub sha: Option<&'a str>,
 }
 
+fn is_ticket_fenced(fenced_job_id: Option<i64>, fence_reason: Option<&str>) -> bool {
+    fenced_job_id.is_some() || fence_reason.is_some_and(|r| !r.trim().is_empty())
+}
+
 fn ticket_needs_reap(
     pid: i64,
     ticks: i64,
     state: &str,
     fenced_job_id: Option<i64>,
+    fence_reason: Option<&str>,
     release_by_epoch: Option<f64>,
 ) -> bool {
     if is_process_alive(pid, ticks) {
         return false;
     }
-    if state == "held" && fenced_job_id.is_some() {
+    if state == "held" && is_ticket_fenced(fenced_job_id, fence_reason) {
         return release_by_epoch.is_some();
     }
     true
@@ -711,7 +732,7 @@ fn ticket_needs_reap(
 
 fn has_reapable_dead_ticket_rows(conn: &Connection) -> Result<bool> {
     let mut stmt = conn.prepare(
-        "SELECT pid, pid_start_ticks, state, fenced_job_id, release_by_epoch
+        "SELECT pid, pid_start_ticks, state, fenced_job_id, fence_reason, release_by_epoch
          FROM resource_tickets WHERE state IN ('queued', 'held')",
     )?;
     let rows = stmt.query_map([], |r| {
@@ -720,12 +741,20 @@ fn has_reapable_dead_ticket_rows(conn: &Connection) -> Result<bool> {
             r.get::<_, i64>(1)?,
             r.get::<_, String>(2)?,
             r.get::<_, Option<i64>>(3)?,
-            r.get::<_, Option<f64>>(4)?,
+            r.get::<_, Option<String>>(4)?,
+            r.get::<_, Option<f64>>(5)?,
         ))
     })?;
     for row in rows {
-        let (pid, ticks, state, fenced_job_id, release_by_epoch) = row?;
-        if ticket_needs_reap(pid, ticks, &state, fenced_job_id, release_by_epoch) {
+        let (pid, ticks, state, fenced_job_id, fence_reason, release_by_epoch) = row?;
+        if ticket_needs_reap(
+            pid,
+            ticks,
+            &state,
+            fenced_job_id,
+            fence_reason.as_deref(),
+            release_by_epoch,
+        ) {
             return Ok(true);
         }
     }
@@ -739,6 +768,7 @@ fn has_reapable_dead_in_slices(held: &[ResourceTicket], queued: &[ResourceTicket
             t.pid_start_ticks,
             &t.state,
             t.fenced_job_id,
+            t.fence_reason.as_deref(),
             t.release_by_epoch,
         )
     })
@@ -774,23 +804,23 @@ pub fn reap_dead_tickets(conn: &mut Connection) -> Result<usize> {
 }
 
 fn reap_dead_in_tx(tx: &rusqlite::Transaction<'_>) -> Result<usize> {
-    let live_rows: Vec<(i64, i64, i64, String, Option<i64>)> = {
+    let live_rows: Vec<(i64, i64, i64, String, Option<i64>, Option<String>)> = {
         let mut stmt = tx.prepare(
-            "SELECT seq, pid, pid_start_ticks, state, fenced_job_id FROM resource_tickets WHERE state IN ('queued', 'held')",
+            "SELECT seq, pid, pid_start_ticks, state, fenced_job_id, fence_reason FROM resource_tickets WHERE state IN ('queued', 'held')",
         )?;
         let mapped = stmt.query_map([], |r| {
-            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?))
         })?;
         mapped.collect::<rusqlite::Result<Vec<_>>>()?
     };
     let now = now_iso();
     let mut reaped = 0usize;
-    for (seq, pid, ticks, state, fenced_job_id) in live_rows {
+    for (seq, pid, ticks, state, fenced_job_id, fence_reason) in live_rows {
         if !is_process_alive(pid, ticks) {
-            if state == "held" && fenced_job_id.is_some() {
+            if state == "held" && is_ticket_fenced(fenced_job_id, fence_reason.as_deref()) {
                 // Durably fenced ticket: NEVER reap allocations solely because the local
                 // owner PID died. Clear `release_by_epoch` so bounded backfill never assumes
-                // a release deadline while remote termination is unconfirmed.
+                // a release deadline while termination/cleanup is unconfirmed.
                 tx.execute(
                     "UPDATE resource_tickets SET release_by_epoch = NULL WHERE seq = ?1 AND release_by_epoch IS NOT NULL",
                     params![seq],
@@ -1133,6 +1163,7 @@ pub fn resource_status(ws: &Workspace, conn: &mut Connection) -> Result<Resource
                     granted_at: t.granted_at.clone(),
                     release_by_epoch: t.release_by_epoch,
                     fenced_job_id: t.fenced_job_id,
+                    fence_reason: t.fence_reason.clone(),
                     holder,
                 });
             } else if t.state == "queued" {
@@ -2735,23 +2766,24 @@ pub(crate) fn hol_blockers_readonly(
 
 fn release_ticket_once(conn: &mut Connection, seq: i64) -> Result<()> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let fenced: Option<i64> = tx
+    let fenced: Option<(Option<i64>, Option<String>)> = tx
         .query_row(
-            "SELECT fenced_job_id FROM resource_tickets WHERE seq = ?1",
+            "SELECT fenced_job_id, fence_reason FROM resource_tickets WHERE seq = ?1",
             params![seq],
-            |r| r.get(0),
+            |r| Ok((r.get(0)?, r.get(1)?)),
         )
-        .optional()?
-        .flatten();
-    if fenced.is_some() {
-        // Durably fenced ticket: local process exit MUST NOT release the allocation.
-        // Clear any bounded release deadline so backfill cannot assume a bogus completion time.
-        tx.execute(
-            "UPDATE resource_tickets SET release_by_epoch = NULL WHERE seq = ?1",
-            params![seq],
-        )?;
-        tx.commit()?;
-        return Ok(());
+        .optional()?;
+    if let Some((fenced_job_id, fence_reason)) = fenced {
+        if is_ticket_fenced(fenced_job_id, fence_reason.as_deref()) {
+            // Durably fenced ticket: local process exit MUST NOT release the allocation.
+            // Clear any bounded release deadline so backfill cannot assume a bogus completion time.
+            tx.execute(
+                "UPDATE resource_tickets SET release_by_epoch = NULL WHERE seq = ?1",
+                params![seq],
+            )?;
+            tx.commit()?;
+            return Ok(());
+        }
     }
     tx.execute("DELETE FROM resource_allocations WHERE ticket_seq = ?1", params![seq])?;
     tx.execute(
@@ -2812,6 +2844,7 @@ pub fn unfence_and_release_ticket_raw(conn: &Connection, seq: i64, job_id: i64) 
     conn.execute(
         "UPDATE resource_tickets
             SET fenced_job_id = NULL,
+                fence_reason = NULL,
                 state = 'released',
                 released_at = COALESCE(released_at, ?1),
                 release_by_epoch = NULL
@@ -2821,13 +2854,972 @@ pub fn unfence_and_release_ticket_raw(conn: &Connection, seq: i64, job_id: i64) 
     Ok(())
 }
 
+fn clear_ticket_release_by(conn: &mut Connection, seq: i64) {
+    let deadline = Instant::now() + TIMEOUT_CLEANUP_MAX_WAIT;
+    let _ = crate::db::retry_sqlite_busy_bounded_with_sleep(
+        TIMEOUT_CLEANUP_MAX_RETRIES,
+        TIMEOUT_CLEANUP_MAX_WAIT,
+        crate::db::SQLITE_BUSY_RETRY_BASE,
+        crate::db::SQLITE_BUSY_RETRY_MAX,
+        make_resource_retry_sleep(),
+        || {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            let mut guard = crate::db::BusyTimeoutGuard::clamp(conn, remaining);
+            guard.conn().execute(
+                "UPDATE resource_tickets SET release_by_epoch = NULL WHERE seq = ?1 AND state = 'held' AND release_by_epoch IS NOT NULL",
+                params![seq],
+            )?;
+            Ok(())
+        },
+    );
+}
+
+fn sanitize_fence_reason(raw: &str) -> String {
+    let cleaned: String = raw
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
+        "teardown could not be confirmed".to_string()
+    } else {
+        trimmed.chars().take(500).collect()
+    }
+}
+
+fn resolve_fence_alert_target(
+    ws: &Workspace,
+    conn: &Connection,
+    job_id: Option<i64>,
+    owner: &str,
+) -> (String, Option<i64>) {
+    if let Some(jid) = job_id {
+        if let Ok(Some((peer_id, item_id))) = conn
+            .query_row(
+                "SELECT peer_id, item_id FROM jobs WHERE id = ?1",
+                params![jid],
+                |r| Ok((r.get::<_, Option<String>>(0)?, r.get::<_, Option<i64>>(1)?)),
+            )
+            .optional()
+        {
+            if let Some(peer) = peer_id.filter(|p| ws.config.peers.contains_key(p)) {
+                return (peer, item_id);
+            }
+            return (ws.config.project.master.clone(), item_id);
+        }
+    }
+    let lower = owner.trim().to_ascii_lowercase();
+    for p in ws.config.peers.keys() {
+        if lower == p.to_ascii_lowercase() {
+            return (p.clone(), None);
+        }
+    }
+    for p in ws.config.peers.keys() {
+        let pl = p.to_ascii_lowercase();
+        if lower
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .any(|tok| tok == pl)
+        {
+            return (p.clone(), None);
+        }
+    }
+    (ws.config.project.master.clone(), None)
+}
+
+/// Durably fence a held ticket when `--max-run`/stop teardown cannot be confirmed, preventing
+/// premature release or dead-PID reaping, and emit the usual high-priority system alert.
+fn fence_ticket_after_unconfirmed_teardown(
+    ws: &Workspace,
+    conn: &mut Connection,
+    seq: i64,
+    resources: &[String],
+    owner: &str,
+    reason: &str,
+) -> Result<()> {
+    let clean_reason = sanitize_fence_reason(reason);
+    let deadline = Instant::now() + RELEASE_BUSY_MAX_WAIT;
+    let outcome: Option<(bool, Option<i64>)> = crate::db::retry_sqlite_busy_bounded_with_sleep(
+        RELEASE_BUSY_MAX_RETRIES,
+        RELEASE_BUSY_MAX_WAIT,
+        crate::db::SQLITE_BUSY_RETRY_BASE,
+        crate::db::SQLITE_BUSY_RETRY_MAX,
+        make_resource_retry_sleep(),
+        || {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            let mut guard = crate::db::BusyTimeoutGuard::clamp(conn, remaining);
+            let tx = guard
+                .conn()
+                .transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let row: Option<(String, Option<i64>, Option<i64>, Option<String>)> = tx
+                .query_row(
+                    "SELECT state, job_id, fenced_job_id, fence_reason FROM resource_tickets WHERE seq = ?1",
+                    params![seq],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                )
+                .optional()?;
+            let Some((state, job_id, existing_fenced_job_id, existing_fence_reason)) = row else {
+                tx.commit()?;
+                return Ok(None);
+            };
+            if state == "released" {
+                tx.commit()?;
+                return Ok(None);
+            }
+            let already_fenced =
+                is_ticket_fenced(existing_fenced_job_id, existing_fence_reason.as_deref());
+            let target_fenced_job_id = existing_fenced_job_id.or(job_id);
+            tx.execute(
+                "UPDATE resource_tickets
+                    SET fenced_job_id = COALESCE(fenced_job_id, ?1),
+                        fence_reason = COALESCE(fence_reason, ?2),
+                        release_by_epoch = NULL
+                  WHERE seq = ?3 AND state = 'held'",
+                params![target_fenced_job_id, clean_reason, seq],
+            )?;
+            if !already_fenced {
+                let job_label = target_fenced_job_id
+                    .map(|jid| format!("Job #{jid}: "))
+                    .unwrap_or_default();
+                let summary = format!(
+                    "{job_label}fenced ticket #{seq} ({}) after unconfirmed teardown: {clean_reason}",
+                    resources.join(",")
+                );
+                log_event(
+                    &tx,
+                    "resource.cleanup_pending",
+                    crate::mail::SYSTEM_SENDER,
+                    &summary,
+                    Some(&serde_json::json!({
+                        "ticket_seq": seq,
+                        "job_id": job_id,
+                        "fenced_job_id": target_fenced_job_id,
+                        "resources": resources,
+                        "reason": clean_reason,
+                    })),
+                )?;
+            }
+            tx.commit()?;
+            Ok(Some((!already_fenced, target_fenced_job_id)))
+        },
+    )?;
+
+    let Some((newly_fenced, job_id)) = outcome else {
+        return Ok(());
+    };
+    let job_clause = job_id
+        .map(|jid| format!(" to local job #{jid}"))
+        .unwrap_or_default();
+    let resources_csv = resources.join(", ");
+    let body = format!(
+        "Hardware/resource ticket #{seq} ({resources_csv}) remains held and fenced{job_clause} because cleanup after --max-run/stop could not be confirmed: {clean_reason}. No automatic local-job fence reconciler will release this ticket. Before any release, an authorized operator must manually verify the job, process group, and any job-owned containers or GPU processes have ended on every host. Re-check that ticket #{seq} is still held and owned by this workload. Only after verification and explicit release authorization may the operator manually run:\n  peerswarm resource release {seq} --force"
+    );
+    eprintln!("{body}");
+    if !newly_fenced {
+        return Ok(());
+    }
+    let subject = match job_id {
+        Some(jid) => format!("Job #{jid}: resource ticket #{seq} fenced after unconfirmed teardown"),
+        None => format!("Resource ticket #{seq} fenced after unconfirmed teardown"),
+    };
+    let (to_target, item_id) = resolve_fence_alert_target(ws, conn, job_id, owner);
+    if let Err(err) = crate::mail::send_mail(
+        ws,
+        conn,
+        crate::mail::SendMailInput {
+            from_peer: crate::mail::SYSTEM_SENDER,
+            to_target: &to_target,
+            kind: "alert",
+            priority: "high",
+            subject: &subject,
+            body: &body,
+            item_id,
+            tier_hint: None,
+            thread_id: None,
+            artifact_path: None,
+            allow_nudge: true,
+        },
+    ) {
+        let summary = format!(
+            "Ticket #{seq} unconfirmed-teardown alert delivery failed: {err}"
+        );
+        eprintln!("{summary}");
+        if let Err(log_err) = log_event(
+            conn,
+            "resource.cleanup_alert_failed",
+            crate::mail::SYSTEM_SENDER,
+            &summary,
+            None,
+        ) {
+            eprintln!("Failed recording cleanup alert error: {log_err}");
+        }
+    }
+    Ok(())
+}
+
+#[derive(Debug, Clone)]
+struct SuperviseOutcome {
+    exit_code: i32,
+    overran: bool,
+    signaled: bool,
+    escalated_sigkill: bool,
+    pgid_confirmed_gone: bool,
+    pgid_unconfirmed_reason: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct TeardownContext<'a> {
+    pub ticket_seq: i64,
+    pub resources: &'a [String],
+    pub allocated_slots: &'a BTreeMap<String, Vec<i64>>,
+    pub container: Option<&'a str>,
+    pub escalated_sigkill: bool,
+    pub overran: bool,
+    pub signaled: bool,
+    pub verify_deadline: Instant,
+}
+
+#[derive(Debug)]
+enum BoundedCmdError {
+    NotFound,
+    TimedOut,
+    Failed(String),
+}
+
+fn run_teardown_cmd_bounded(
+    program: &str,
+    args: &[&str],
+    clear_docker_env: bool,
+    deadline: Instant,
+) -> std::result::Result<Output, BoundedCmdError> {
+    if Instant::now() >= deadline {
+        return Err(BoundedCmdError::TimedOut);
+    }
+    let mut cmd = Command::new(program);
+    cmd.args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    if clear_docker_env {
+        cmd.env_remove("DOCKER_CONTEXT")
+            .env_remove("DOCKER_HOST")
+            .env_remove("DOCKER_TLS_VERIFY")
+            .env_remove("DOCKER_CERT_PATH");
+    }
+    unsafe {
+        cmd.pre_exec(|| {
+            libc::setpgid(0, 0);
+            Ok(())
+        });
+    }
+    let child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return Err(BoundedCmdError::NotFound);
+        }
+        Err(err) => {
+            return Err(BoundedCmdError::Failed(format!(
+                "failed spawning '{program}': {err}"
+            )));
+        }
+    };
+    let pgid = child.id() as i32;
+    match crate::jobs::wait_child_with_output_bounded_inner(
+        child,
+        pgid,
+        deadline,
+        Duration::from_millis(50),
+        Duration::from_millis(25),
+        Some(TEARDOWN_CMD_MAX_BYTES),
+        None,
+        true,
+        false,
+    ) {
+        crate::jobs::BoundedSshOutcome::Output(o) => Ok(o),
+        crate::jobs::BoundedSshOutcome::TimedOut => Err(BoundedCmdError::TimedOut),
+        crate::jobs::BoundedSshOutcome::OutputExceeded { stream } => Err(BoundedCmdError::Failed(
+            format!("'{program}' {stream} exceeded capture cap"),
+        )),
+        crate::jobs::BoundedSshOutcome::Interrupted(sig) => Err(BoundedCmdError::Failed(format!(
+            "'{program}' interrupted by signal {sig}"
+        ))),
+        crate::jobs::BoundedSshOutcome::SpawnFailed(err) => Err(BoundedCmdError::Failed(format!(
+            "failed running '{program}': {err}"
+        ))),
+    }
+}
+
+fn owned_local_gpu_indices(
+    ws: &Workspace,
+    allocated_slots: &BTreeMap<String, Vec<i64>>,
+) -> Vec<u32> {
+    let mut out = Vec::new();
+    for (res, slots) in allocated_slots {
+        if slots.is_empty() || ws.resource_capacity(res) != 1 || resource_owner_host(ws, res).is_some()
+        {
+            continue;
+        }
+        if let Some(rest) = res.strip_prefix("gpu") {
+            if let Ok(idx) = rest.parse::<u32>() {
+                out.push(idx);
+            }
+        }
+    }
+    out.sort_unstable();
+    out.dedup();
+    out
+}
+
+fn parse_nvidia_smi_gpu_uuids(stdout: &str) -> std::result::Result<HashMap<u32, String>, String> {
+    let mut map = HashMap::new();
+    for line in stdout.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let mut parts = trimmed.splitn(2, ',');
+        let idx_raw = parts.next().unwrap_or("").trim();
+        let uuid_raw = parts.next().unwrap_or("").trim();
+        let idx = idx_raw
+            .parse::<u32>()
+            .map_err(|_| format!("malformed nvidia-smi GPU index {idx_raw:?}"))?;
+        if uuid_raw.is_empty() || uuid_raw.eq_ignore_ascii_case("[n/a]") {
+            return Err(format!("missing GPU UUID for GPU {idx}"));
+        }
+        map.insert(idx, uuid_raw.to_string());
+    }
+    Ok(map)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct GpuComputeApp {
+    gpu_uuid: String,
+    pid: i64,
+    used_mib: Option<u64>,
+}
+
+fn parse_nvidia_smi_compute_apps(stdout: &str) -> std::result::Result<Vec<GpuComputeApp>, String> {
+    let mut out = Vec::new();
+    for line in stdout.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let parts: Vec<&str> = trimmed.split(',').map(str::trim).collect();
+        if parts.len() < 2 {
+            return Err(format!("malformed nvidia-smi compute-apps row {trimmed:?}"));
+        }
+        let gpu_uuid = parts[0].to_string();
+        if gpu_uuid.is_empty() {
+            return Err(format!("empty GPU UUID in compute-apps row {trimmed:?}"));
+        }
+        let pid = parts[1]
+            .parse::<i64>()
+            .map_err(|_| format!("malformed PID {:?} in compute-apps row", parts[1]))?;
+        let used_mib = parts.get(2).and_then(|s| s.parse::<u64>().ok());
+        out.push(GpuComputeApp {
+            gpu_uuid,
+            pid,
+            used_mib,
+        });
+    }
+    Ok(out)
+}
+
+/// Strictly decide whether a Docker container holding a live GPU compute process on an
+/// exclusively-owned GPU may be stopped automatically on `--max-run` timeout.
+/// Refuses persistent WIP build-cache containers, auto-restarting containers, and any container
+/// whose `DeviceRequests` attach an unowned GPU (or `--gpus all` on a multi-GPU host).
+#[allow(clippy::too_many_arguments)]
+fn container_safe_to_stop_for_gpus(
+    name: &str,
+    restart_policy: &str,
+    build_caches_label: &str,
+    device_requests_json: &str,
+    owned_indices: &HashSet<u32>,
+    owned_uuids: &HashSet<String>,
+    unowned_indices: &HashSet<u32>,
+    unowned_uuids: &HashSet<String>,
+) -> bool {
+    let restart = restart_policy.trim().to_ascii_lowercase();
+    if !restart.is_empty() && restart != "no" {
+        return false;
+    }
+    if !build_caches_label.trim().is_empty() {
+        return false;
+    }
+    let clean_name = name.trim().trim_start_matches('/');
+    if clean_name.starts_with("cuteafd-coordinator-wip-") {
+        return false;
+    }
+    let _ = (owned_indices, owned_uuids);
+    if unowned_uuids.is_empty() && unowned_indices.is_empty() {
+        return true;
+    }
+    let trimmed_json = device_requests_json.trim();
+    if trimmed_json.is_empty() || trimmed_json == "null" {
+        return true;
+    }
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed_json) else {
+        return false;
+    };
+    let Some(arr) = val.as_array() else {
+        return false;
+    };
+    for req in arr {
+        if req.get("Count").and_then(|v| v.as_i64()) == Some(-1) {
+            return false;
+        }
+        if let Some(ids) = req.get("DeviceIDs").and_then(|v| v.as_array()) {
+            for id_val in ids {
+                let Some(raw) = id_val.as_str() else {
+                    continue;
+                };
+                let token = raw
+                    .trim()
+                    .strip_prefix("nvidia.com/gpu=")
+                    .unwrap_or(raw.trim());
+                if token.eq_ignore_ascii_case("all") {
+                    return false;
+                }
+                if unowned_uuids.contains(token) {
+                    return false;
+                }
+                if let Ok(idx) = token.parse::<u32>() {
+                    if unowned_indices.contains(&idx) {
+                        return false;
+                    }
+                }
+            }
+        }
+    }
+    true
+}
+
+fn is_hex64(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+fn resolve_ephemeral_job_identity(
+    conn: &Connection,
+    ticket_seq: i64,
+) -> Option<(i64, String, String)> {
+    let recorded_job_id: Option<i64> = conn
+        .query_row(
+            "SELECT job_id FROM resource_tickets WHERE seq = ?1",
+            params![ticket_seq],
+            |r| r.get(0),
+        )
+        .optional()
+        .ok()
+        .flatten()
+        .flatten();
+    let job_id = recorded_job_id.or_else(|| {
+        std::env::var("PEERSWARM_JOB_ID")
+            .ok()
+            .and_then(|s| s.trim().parse::<i64>().ok())
+            .filter(|&id| id > 0)
+    })?;
+    let unit = conn
+        .query_row(
+            "SELECT unit_name FROM jobs WHERE id = ?1",
+            params![job_id],
+            |r| r.get::<_, String>(0),
+        )
+        .optional()
+        .ok()
+        .flatten()
+        .filter(|u| !u.trim().is_empty())
+        .or_else(|| {
+            std::env::var("PEERSWARM_JOB_UNIT")
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        })?;
+    let gen = crate::ephemeral::generation(&unit)?.to_string();
+    Some((job_id, unit, gen))
+}
+
+fn stop_and_confirm_ephemeral_containers(
+    ws_id: &str,
+    job_identity: Option<&(i64, String, String)>,
+    ticket_seq: i64,
+    deadline: Instant,
+    fail_closed_if_no_docker: bool,
+) -> std::result::Result<(), String> {
+    let mut query_filters: Vec<Vec<String>> = Vec::new();
+    if let Some((jid, unit, gen)) = job_identity {
+        query_filters.push(vec![
+            "--host".into(),
+            "unix:///var/run/docker.sock".into(),
+            "ps".into(),
+            "--no-trunc".into(),
+            "--filter".into(),
+            "label=io.peerswarm.managed=ephemeral-job".into(),
+            "--filter".into(),
+            format!("label=io.peerswarm.workspace={ws_id}"),
+            "--filter".into(),
+            format!("label=io.peerswarm.job_id={jid}"),
+            "--filter".into(),
+            format!("label=io.peerswarm.unit={unit}"),
+            "--filter".into(),
+            format!("label=io.peerswarm.generation={gen}"),
+            "--format".into(),
+            "{{.ID}}".into(),
+        ]);
+    }
+    if ticket_seq > 0 {
+        query_filters.push(vec![
+            "--host".into(),
+            "unix:///var/run/docker.sock".into(),
+            "ps".into(),
+            "--no-trunc".into(),
+            "--filter".into(),
+            "label=io.peerswarm.managed=ephemeral-job".into(),
+            "--filter".into(),
+            format!("label=io.peerswarm.workspace={ws_id}"),
+            "--filter".into(),
+            format!("label=io.peerswarm.ticket_seq={ticket_seq}"),
+            "--format".into(),
+            "{{.ID}}".into(),
+        ]);
+    }
+    if query_filters.is_empty() {
+        return Ok(());
+    }
+
+    let list_matching = |dl: Instant| -> std::result::Result<Option<Vec<String>>, String> {
+        let mut ids = Vec::new();
+        for argv in &query_filters {
+            let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
+            match run_teardown_cmd_bounded("docker", &refs, true, dl) {
+                Ok(out) => {
+                    if !out.status.success() {
+                        let detail = String::from_utf8_lossy(&out.stderr);
+                        return Err(format!(
+                            "docker ephemeral inventory failed (exit {:?}): {}",
+                            out.status.code(),
+                            detail.trim()
+                        ));
+                    }
+                    for line in String::from_utf8_lossy(&out.stdout).lines() {
+                        let id = line.trim();
+                        if id.is_empty() {
+                            continue;
+                        }
+                        if !is_hex64(id) {
+                            return Err(format!("non-full Docker container ID {id:?}"));
+                        }
+                        if !ids.iter().any(|existing| existing == id) {
+                            ids.push(id.to_string());
+                        }
+                    }
+                }
+                Err(BoundedCmdError::NotFound) => {
+                    if fail_closed_if_no_docker {
+                        return Err(
+                            "docker CLI unavailable to confirm job-owned ephemeral container cleanup"
+                                .to_string(),
+                        );
+                    }
+                    return Ok(None);
+                }
+                Err(BoundedCmdError::TimedOut) => {
+                    return Err("timed out querying Docker for job-owned ephemeral containers".to_string());
+                }
+                Err(BoundedCmdError::Failed(msg)) => return Err(msg),
+            }
+        }
+        Ok(Some(ids))
+    };
+
+    let Some(ids) = list_matching(deadline)? else {
+        return Ok(());
+    };
+    if ids.is_empty() {
+        return Ok(());
+    }
+
+    let fmt = "{{.Id}}|{{index .Config.Labels \"io.peerswarm.managed\"}}|{{index .Config.Labels \"io.peerswarm.workspace\"}}|{{index .Config.Labels \"io.peerswarm.job_id\"}}|{{index .Config.Labels \"io.peerswarm.unit\"}}|{{index .Config.Labels \"io.peerswarm.generation\"}}|{{index .Config.Labels \"io.peerswarm.ticket_seq\"}}|{{.HostConfig.RestartPolicy.Name}}|{{.State.Running}}";
+    for id in &ids {
+        let out = run_teardown_cmd_bounded(
+            "docker",
+            &[
+                "--host",
+                "unix:///var/run/docker.sock",
+                "inspect",
+                "--type",
+                "container",
+                "--format",
+                fmt,
+                id,
+            ],
+            true,
+            deadline,
+        )
+        .map_err(|e| format!("failed inspecting ephemeral container {id}: {e:?}"))?;
+        if !out.status.success() {
+            // May have already been removed by --rm; final inventory check below will confirm.
+            continue;
+        }
+        let inspected = String::from_utf8_lossy(&out.stdout);
+        let line = inspected.trim();
+        let fields: Vec<&str> = line.split('|').collect();
+        if fields.len() != 9 || fields[0] != id || fields[1] != "ephemeral-job" || fields[2] != ws_id {
+            return Err(format!("ephemeral container {id} failed identity verification"));
+        }
+        let restart = fields[7].trim().to_ascii_lowercase();
+        if !restart.is_empty() && restart != "no" {
+            return Err(format!(
+                "ephemeral container {id} has non-empty restart policy {restart:?}"
+            ));
+        }
+        let matches_job = job_identity.is_some_and(|(jid, unit, gen)| {
+            fields[3] == jid.to_string() && fields[4] == unit && fields[5] == gen
+        });
+        let matches_ticket = ticket_seq > 0 && fields[6] == ticket_seq.to_string();
+        if !matches_job && !matches_ticket {
+            return Err(format!("ephemeral container {id} label mismatch"));
+        }
+        if fields[8] != "true" {
+            continue;
+        }
+        let rem_secs = deadline
+            .saturating_duration_since(Instant::now())
+            .as_secs()
+            .saturating_sub(2)
+            .clamp(1, DOCKER_STOP_GRACE_MAX_SECS);
+        let rem_str = rem_secs.to_string();
+        let _ = run_teardown_cmd_bounded(
+            "docker",
+            &[
+                "--host",
+                "unix:///var/run/docker.sock",
+                "stop",
+                "-t",
+                &rem_str,
+                id,
+            ],
+            true,
+            deadline,
+        );
+    }
+
+    loop {
+        let check_dl = deadline.max(Instant::now() + Duration::from_secs(2));
+        let Some(remaining) = list_matching(check_dl)? else {
+            return Ok(());
+        };
+        if remaining.is_empty() {
+            return Ok(());
+        }
+        if Instant::now() >= deadline {
+            let short: Vec<String> = remaining
+                .iter()
+                .map(|id| id.chars().take(12).collect())
+                .collect();
+            return Err(format!(
+                "job-owned ephemeral container(s) still running after stop deadline: {}",
+                short.join(", ")
+            ));
+        }
+        let sleep_dur = deadline
+            .saturating_duration_since(Instant::now())
+            .min(Duration::from_millis(200));
+        thread::sleep(sleep_dur);
+    }
+}
+
+fn stop_and_confirm_local_gpus_clear(
+    owned_gpu_indices: &[u32],
+    deadline: Instant,
+) -> std::result::Result<(), String> {
+    if owned_gpu_indices.is_empty() {
+        return Ok(());
+    }
+    let gpu_map_out = run_teardown_cmd_bounded(
+        "nvidia-smi",
+        &["--query-gpu=index,uuid", "--format=csv,noheader"],
+        false,
+        deadline.min(Instant::now() + Duration::from_secs(5)),
+    )
+    .map_err(|err| format!("failed querying nvidia-smi GPU list for {owned_gpu_indices:?}: {err:?}"))?;
+    if !gpu_map_out.status.success() {
+        return Err(format!(
+            "nvidia-smi GPU list failed (exit {:?}): {}",
+            gpu_map_out.status.code(),
+            String::from_utf8_lossy(&gpu_map_out.stderr).trim()
+        ));
+    }
+    let all_gpus = parse_nvidia_smi_gpu_uuids(&String::from_utf8_lossy(&gpu_map_out.stdout))?;
+    let owned_indices_set: HashSet<u32> = owned_gpu_indices.iter().copied().collect();
+    let mut owned_uuids = HashSet::new();
+    let mut unowned_indices = HashSet::new();
+    let mut unowned_uuids = HashSet::new();
+    for &idx in owned_gpu_indices {
+        let Some(uuid) = all_gpus.get(&idx) else {
+            return Err(format!(
+                "locked local GPU index {idx} not reported by nvidia-smi (cannot confirm GPU clear)"
+            ));
+        };
+        owned_uuids.insert(uuid.clone());
+    }
+    for (&idx, uuid) in &all_gpus {
+        if !owned_indices_set.contains(&idx) {
+            unowned_indices.insert(idx);
+            unowned_uuids.insert(uuid.clone());
+        }
+    }
+
+    let mut stop_attempted: HashSet<String> = HashSet::new();
+    loop {
+        let query_dl = deadline
+            .min(Instant::now() + Duration::from_secs(5))
+            .max(Instant::now() + Duration::from_secs(2));
+        let apps_out = run_teardown_cmd_bounded(
+            "nvidia-smi",
+            &[
+                "--query-compute-apps=gpu_uuid,pid,used_gpu_memory",
+                "--format=csv,noheader,nounits",
+            ],
+            false,
+            query_dl,
+        )
+        .map_err(|err| {
+            format!("failed querying nvidia-smi compute apps on GPU(s) {owned_gpu_indices:?}: {err:?}")
+        })?;
+        if !apps_out.status.success() {
+            return Err(format!(
+                "nvidia-smi compute-apps query failed (exit {:?}): {}",
+                apps_out.status.code(),
+                String::from_utf8_lossy(&apps_out.stderr).trim()
+            ));
+        }
+        let all_apps =
+            parse_nvidia_smi_compute_apps(&String::from_utf8_lossy(&apps_out.stdout))?;
+        let owned_apps: Vec<&GpuComputeApp> = all_apps
+            .iter()
+            .filter(|a| owned_uuids.contains(&a.gpu_uuid))
+            .collect();
+        if owned_apps.is_empty() {
+            return Ok(());
+        }
+
+        // Collect container IDs running compute apps on UNOWNED GPUs so we never touch them.
+        let unowned_cids: HashSet<String> = all_apps
+            .iter()
+            .filter(|a| !owned_uuids.contains(&a.gpu_uuid))
+            .filter_map(|a| std::fs::read_to_string(format!("/proc/{}/cgroup", a.pid)).ok())
+            .filter_map(|cg| extract_docker_container_id(&cg))
+            .collect();
+
+        for app in &owned_apps {
+            let Ok(cg) = std::fs::read_to_string(format!("/proc/{}/cgroup", app.pid)) else {
+                continue;
+            };
+            let Some(cid) = extract_docker_container_id(&cg) else {
+                continue;
+            };
+            if unowned_cids.contains(&cid) || !stop_attempted.insert(cid.clone()) {
+                continue;
+            }
+            let inspect_fmt = "{{.Name}}|{{.HostConfig.RestartPolicy.Name}}|{{index .Config.Labels \"io.cuteafd.build-caches\"}}|{{json .HostConfig.DeviceRequests}}";
+            let Ok(insp) = run_teardown_cmd_bounded(
+                "docker",
+                &[
+                    "--host",
+                    "unix:///var/run/docker.sock",
+                    "inspect",
+                    "--type",
+                    "container",
+                    "--format",
+                    inspect_fmt,
+                    &cid,
+                ],
+                true,
+                deadline.min(Instant::now() + Duration::from_secs(4)),
+            ) else {
+                continue;
+            };
+            if !insp.status.success() {
+                continue;
+            }
+            let text = String::from_utf8_lossy(&insp.stdout);
+            let parts: Vec<&str> = text.trim().splitn(4, '|').collect();
+            if parts.len() != 4 {
+                continue;
+            }
+            if container_safe_to_stop_for_gpus(
+                parts[0],
+                parts[1],
+                parts[2],
+                parts[3],
+                &owned_indices_set,
+                &owned_uuids,
+                &unowned_indices,
+                &unowned_uuids,
+            ) {
+                let rem_secs = deadline
+                    .saturating_duration_since(Instant::now())
+                    .as_secs()
+                    .saturating_sub(2)
+                    .clamp(1, DOCKER_STOP_GRACE_MAX_SECS);
+                let rem_str = rem_secs.to_string();
+                eprintln!(
+                    "peerswarm resource: stopping container {} ({}) still occupying locked GPU(s) {:?}",
+                    parts[0].trim_start_matches('/'),
+                    &cid[..12.min(cid.len())],
+                    owned_gpu_indices
+                );
+                let _ = run_teardown_cmd_bounded(
+                    "docker",
+                    &[
+                        "--host",
+                        "unix:///var/run/docker.sock",
+                        "stop",
+                        "-t",
+                        &rem_str,
+                        &cid,
+                    ],
+                    true,
+                    deadline,
+                );
+            }
+        }
+
+        if Instant::now() >= deadline {
+            let desc: Vec<String> = owned_apps
+                .iter()
+                .map(|a| match a.used_mib {
+                    Some(m) => format!("pid {} ({m} MiB)", a.pid),
+                    None => format!("pid {}", a.pid),
+                })
+                .collect();
+            return Err(format!(
+                "locked GPU(s) {:?} still have {} active compute process(es) after teardown deadline: {}",
+                owned_gpu_indices,
+                owned_apps.len(),
+                desc.join(", ")
+            ));
+        }
+        let sleep_dur = deadline
+            .saturating_duration_since(Instant::now())
+            .min(Duration::from_millis(250));
+        thread::sleep(sleep_dur);
+    }
+}
+
+fn verify_and_stop_workload_teardown(
+    ws: &Workspace,
+    conn: &Connection,
+    ctx: &TeardownContext<'_>,
+) -> std::result::Result<(), String> {
+    let mut errors: Vec<String> = Vec::new();
+
+    if let Some(container) = ctx.container {
+        let ssh_host = ctx
+            .resources
+            .first()
+            .and_then(|r| ws.config.resources.definitions.get(r))
+            .and_then(|d| d.ssh_host.as_deref());
+        if let Err(err) = stop_and_confirm_container(container, ssh_host, ctx.verify_deadline) {
+            errors.push(err);
+        }
+    }
+
+    // Normal clean `resource hold` release without overrun/signal only needs explicit `--container` cleanup.
+    if !ctx.overran && !ctx.signaled {
+        return if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(errors.join("; "))
+        };
+    }
+
+    // Never probe the host's live Docker socket or live GPUs during isolated unit/integration tests
+    // (real production jobs may be occupying GPUs on this host concurrently!).
+    if crate::config::is_test_env_isolation_active()
+        || crate::tmux::is_test_tmux_isolation_active()
+    {
+        return if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(errors.join("; "))
+        };
+    }
+
+    let holds_local_hw = ctx
+        .allocated_slots
+        .keys()
+        .any(|r| matches!(r.as_str(), "gpu0" | "gpu1" | "sparks") || r.starts_with("gpu"));
+    let ws_id = crate::ephemeral::workspace_id(ws);
+    let job_identity = resolve_ephemeral_job_identity(conn, ctx.ticket_seq);
+    if let Err(err) = stop_and_confirm_ephemeral_containers(
+        &ws_id,
+        job_identity.as_ref(),
+        ctx.ticket_seq,
+        ctx.verify_deadline,
+        holds_local_hw,
+    ) {
+        errors.push(err);
+    }
+
+    let owned_gpus = owned_local_gpu_indices(ws, ctx.allocated_slots);
+    if !owned_gpus.is_empty() {
+        if let Err(err) = stop_and_confirm_local_gpus_clear(&owned_gpus, ctx.verify_deadline) {
+            errors.push(err);
+        }
+    }
+
+    if ctx.allocated_slots.contains_key("sparks") && ctx.escalated_sigkill {
+        errors.push(
+            "lease holding 'sparks' required SIGKILL escalation; remote Spark worker teardown cannot be confirmed"
+                .to_string(),
+        );
+    }
+
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(errors.join("; "))
+    }
+}
+
 /// Full execution wrapper: preflight -> acquire FIFO/backfill locks -> run CMD in its own process group
-/// -> forward SIGTERM/SIGINT/SIGHUP with teardown grace -> enforce --max-run -> release locks.
+/// -> forward SIGTERM/SIGINT/SIGHUP with teardown grace -> enforce --max-run -> confirm process group
+/// and workload containers/GPUs are gone -> release locks (or durably fence + alert if unconfirmed).
 pub fn exec_with_locks(ws: &Workspace, conn: &mut Connection, opts: ExecOptions<'_>) -> Result<i32> {
+    install_signal_handlers();
+    let verify_budget = Duration::from_secs(
+        opts.stop_grace_secs
+            .clamp(2, POST_STOP_VERIFY_MAX_WAIT.as_secs()),
+    );
+    exec_with_locks_with_teardown(
+        ws,
+        conn,
+        opts,
+        &RECEIVED_SIGNAL,
+        SIGKILL_CONFIRM_TIMEOUT,
+        verify_budget,
+        |ws, conn, ctx| verify_and_stop_workload_teardown(ws, conn, ctx),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn exec_with_locks_with_teardown<F>(
+    ws: &Workspace,
+    conn: &mut Connection,
+    opts: ExecOptions<'_>,
+    signal_flag: &AtomicI32,
+    sigkill_confirm_timeout: Duration,
+    post_stop_verify_budget: Duration,
+    mut verify_teardown: F,
+) -> Result<i32>
+where
+    F: FnMut(&Workspace, &Connection, &TeardownContext<'_>) -> std::result::Result<(), String>,
+{
     if opts.command.is_empty() {
         bail!("no command specified after `--`");
     }
-    install_signal_handlers();
 
     // Pre-enqueue preflight
     if let Some(pf) = opts.preflight {
@@ -2930,18 +3922,62 @@ pub fn exec_with_locks(ws: &Workspace, conn: &mut Connection, opts: ExecOptions<
         }
     };
 
-    let exit_code = supervise_child(
+    let outcome = supervise_child_with_timeouts(
         &mut child,
         opts.max_run_secs,
         grant_instant,
         opts.stop_grace_secs,
+        sigkill_confirm_timeout,
+        signal_flag,
         None,
     )?;
+
+    if outcome.overran || outcome.signaled {
+        clear_ticket_release_by(conn, seq);
+        let ctx = TeardownContext {
+            ticket_seq: seq,
+            resources: &grant.resources,
+            allocated_slots: &grant.slots,
+            container: None,
+            escalated_sigkill: outcome.escalated_sigkill,
+            overran: outcome.overran,
+            signaled: outcome.signaled,
+            verify_deadline: Instant::now() + post_stop_verify_budget,
+        };
+        let verify_res = verify_teardown(ws, conn, &ctx);
+        let mut fence_reasons = Vec::new();
+        if !outcome.pgid_confirmed_gone {
+            fence_reasons.push(
+                outcome
+                    .pgid_unconfirmed_reason
+                    .unwrap_or_else(|| "child process group could not be confirmed exited".to_string()),
+            );
+        }
+        if let Err(err) = verify_res {
+            fence_reasons.push(err);
+        }
+        if !fence_reasons.is_empty() {
+            let combined = fence_reasons.join("; ");
+            if let Err(err) = fence_ticket_after_unconfirmed_teardown(
+                ws,
+                conn,
+                seq,
+                &grant.resources,
+                opts.owner,
+                &combined,
+            ) {
+                eprintln!(
+                    "peerswarm resource: ERROR: failed fencing ticket #{seq} after unconfirmed teardown ({combined}): {err:#}"
+                );
+            }
+            return Ok(outcome.exit_code);
+        }
+    }
 
     if let Err(err) = release_ticket(conn, seq) {
         eprintln!("peerswarm resource: warning: failed releasing ticket #{seq}: {err:#}");
     }
-    Ok(exit_code)
+    Ok(outcome.exit_code)
 }
 
 fn supervise_child(
@@ -2950,30 +3986,82 @@ fn supervise_child(
     grant_instant: Instant,
     stop_grace_secs: u64,
     parent_claim: Option<(&Path, &str)>,
-) -> Result<i32> {
+) -> Result<SuperviseOutcome> {
+    supervise_child_with_timeouts(
+        child,
+        max_run_secs,
+        grant_instant,
+        stop_grace_secs,
+        SIGKILL_CONFIRM_TIMEOUT,
+        &RECEIVED_SIGNAL,
+        parent_claim,
+    )
+}
+
+fn supervise_child_with_timeouts(
+    child: &mut Child,
+    max_run_secs: Option<u64>,
+    grant_instant: Instant,
+    stop_grace_secs: u64,
+    sigkill_confirm_timeout: Duration,
+    signal_flag: &AtomicI32,
+    parent_claim: Option<(&Path, &str)>,
+) -> Result<SuperviseOutcome> {
     let pgid = child.id() as i32;
     let mut stopping_since: Option<Instant> = None;
     let mut stop_reason_sig: Option<i32> = None;
     let mut overran = false;
     let mut parent_revoked = false;
+    let mut child_reaped = false;
     let mut last_claim_check = Instant::now();
 
+    let compute_exit_code = |parent_revoked: bool,
+                             overran: bool,
+                             stop_reason_sig: Option<i32>,
+                             status_code: Option<i32>|
+     -> i32 {
+        if parent_revoked {
+            EXIT_WORKER_LEASE_REFUSED
+        } else if overran {
+            EXIT_MAX_RUN_OVERRAN
+        } else if let Some(sig) = stop_reason_sig {
+            128 + sig
+        } else {
+            status_code.unwrap_or(1)
+        }
+    };
+
     loop {
-        if let Some(status) = child.try_wait()? {
-            if parent_revoked {
-                return Ok(EXIT_WORKER_LEASE_REFUSED);
+        if !child_reaped {
+            if let Some(status) = child.try_wait()? {
+                child_reaped = true;
+                if stopping_since.is_none() {
+                    // Normal clean child exit (no overrun/signal/revocation): fast path.
+                    return Ok(SuperviseOutcome {
+                        exit_code: status.code().unwrap_or(1),
+                        overran: false,
+                        signaled: false,
+                        escalated_sigkill: false,
+                        pgid_confirmed_gone: true,
+                        pgid_unconfirmed_reason: None,
+                    });
+                }
             }
-            if overran {
-                return Ok(EXIT_MAX_RUN_OVERRAN);
-            }
-            if let Some(sig) = stop_reason_sig {
-                return Ok(128 + sig);
-            }
-            return Ok(status.code().unwrap_or(1));
+        }
+
+        if child_reaped && stopping_since.is_some() && !pgid_has_live_processes(pgid) {
+            return Ok(SuperviseOutcome {
+                exit_code: compute_exit_code(parent_revoked, overran, stop_reason_sig, None),
+                overran,
+                signaled: stop_reason_sig.is_some(),
+                escalated_sigkill: false,
+                pgid_confirmed_gone: true,
+                pgid_unconfirmed_reason: None,
+            });
         }
 
         if stopping_since.is_none() {
-            let sig = RECEIVED_SIGNAL.load(Ordering::SeqCst);
+            let sig = signal_flag.load(Ordering::SeqCst);
             if sig != 0 {
                 stop_reason_sig = Some(sig);
                 stopping_since = Some(Instant::now());
@@ -2983,8 +4071,8 @@ fn supervise_child(
                     overran = true;
                     stopping_since = Some(Instant::now());
                     eprintln!(
-                        "peerswarm resource: --max-run {}s exceeded; sending SIGTERM to process group {}",
-                        max_s, pgid
+                        "peerswarm resource: --max-run {}s exceeded; sending SIGTERM to process group {} (stop grace {}s)",
+                        max_s, pgid, stop_grace_secs
                     );
                     signal_process_group(pgid, libc::SIGTERM);
                 }
@@ -3012,25 +4100,120 @@ fn supervise_child(
                     stop_grace_secs, pgid
                 );
                 signal_process_group(pgid, libc::SIGKILL);
-                let _ = child.wait();
-                if parent_revoked {
-                    return Ok(EXIT_WORKER_LEASE_REFUSED);
+                let kill_deadline = Instant::now() + sigkill_confirm_timeout;
+                let mut last_kill_pulse = Instant::now();
+                let mut pgid_gone = false;
+                loop {
+                    if !child_reaped && child.try_wait()?.is_some() {
+                        child_reaped = true;
+                    }
+                    if child_reaped && !pgid_has_live_processes(pgid) {
+                        pgid_gone = true;
+                        break;
+                    }
+                    if Instant::now() >= kill_deadline {
+                        break;
+                    }
+                    if last_kill_pulse.elapsed() >= SIGKILL_REPULSE_INTERVAL {
+                        signal_process_group(pgid, libc::SIGKILL);
+                        last_kill_pulse = Instant::now();
+                    }
+                    let sleep_dur = kill_deadline
+                        .saturating_duration_since(Instant::now())
+                        .min(Duration::from_millis(50));
+                    if !sleep_dur.is_zero() {
+                        thread::sleep(sleep_dur);
+                    }
                 }
-                if overran {
-                    return Ok(EXIT_MAX_RUN_OVERRAN);
-                }
-                return Ok(stop_reason_sig.map(|s| 128 + s).unwrap_or(137));
+                let unconfirmed_reason = if pgid_gone {
+                    None
+                } else {
+                    let survivors: Vec<String> = live_procs_in_pgid(pgid as i64)
+                        .into_iter()
+                        .map(|p| format!("{}({})", p.pid, p.comm))
+                        .collect();
+                    let detail = if !survivors.is_empty() {
+                        format!(
+                            "process group {pgid} still has live process(es) after SIGKILL ({}s confirm timeout): {}",
+                            sigkill_confirm_timeout.as_secs(),
+                            survivors.join(", ")
+                        )
+                    } else if !child_reaped {
+                        format!(
+                            "direct child PID {pgid} was not reaped after SIGKILL ({}s confirm timeout)",
+                            sigkill_confirm_timeout.as_secs()
+                        )
+                    } else {
+                        format!(
+                            "process group {pgid} could not be confirmed absent after SIGKILL ({}s confirm timeout)",
+                            sigkill_confirm_timeout.as_secs()
+                        )
+                    };
+                    Some(detail)
+                };
+                return Ok(SuperviseOutcome {
+                    exit_code: compute_exit_code(
+                        parent_revoked,
+                        overran,
+                        stop_reason_sig,
+                        Some(137),
+                    ),
+                    overran,
+                    signaled: stop_reason_sig.is_some(),
+                    escalated_sigkill: true,
+                    pgid_confirmed_gone: pgid_gone,
+                    pgid_unconfirmed_reason: unconfirmed_reason,
+                });
             }
         }
 
-        thread::sleep(Duration::from_millis(150));
+        let poll_sleep = if stopping_since.is_some() {
+            Duration::from_millis(50)
+        } else {
+            Duration::from_millis(150)
+        };
+        thread::sleep(poll_sleep);
     }
 }
 
 /// Daemon lease holder (replaces `build-resource.py` long-lived leases and Python `with` locks).
+/// On `--max-run`, keeps the lease held across `--stop-grace` while the caller tears down,
+/// confirms owned container/GPU teardown, and durably fences with alert if cleanup cannot be
+/// confirmed or the caller never releases within stop grace.
 pub fn hold_locks(ws: &Workspace, conn: &mut Connection, opts: HoldOptions<'_>) -> Result<i32> {
     install_signal_handlers();
+    let caller_signal_budget = Duration::from_secs(
+        opts.stop_grace_secs
+            .clamp(2, HOLD_SIGNAL_VERIFY_MAX_WAIT.as_secs()),
+    );
+    let overrun_budget = Duration::from_secs(
+        opts.stop_grace_secs
+            .clamp(2, POST_STOP_VERIFY_MAX_WAIT.as_secs()),
+    );
+    hold_locks_with_teardown(
+        ws,
+        conn,
+        opts,
+        &RECEIVED_SIGNAL,
+        caller_signal_budget,
+        overrun_budget,
+        |ws, conn, ctx| verify_and_stop_workload_teardown(ws, conn, ctx),
+    )
+}
 
+#[allow(clippy::too_many_arguments)]
+fn hold_locks_with_teardown<F>(
+    ws: &Workspace,
+    conn: &mut Connection,
+    opts: HoldOptions<'_>,
+    signal_flag: &AtomicI32,
+    caller_signal_verify_budget: Duration,
+    overrun_verify_budget: Duration,
+    mut verify_teardown: F,
+) -> Result<i32>
+where
+    F: FnMut(&Workspace, &Connection, &TeardownContext<'_>) -> std::result::Result<(), String>,
+{
     let resolved_locks = if let Some(pool) = opts.pool {
         let picked = pick_from_pool(ws, conn, pool, opts.prefer, &opts.fallback, opts.probe_ssh)?;
         vec![picked]
@@ -3077,34 +4260,102 @@ pub fn hold_locks(ws: &Workspace, conn: &mut Connection, opts: HoldOptions<'_>) 
     let grant_instant = Instant::now();
     let initial_ppid = unsafe { libc::getppid() };
     let mut exit_code = 0;
+    let mut overran = false;
+    let mut grace_started: Option<Instant> = None;
+    let mut caller_released = false;
 
     loop {
-        let sig = RECEIVED_SIGNAL.load(Ordering::SeqCst);
+        let sig = signal_flag.load(Ordering::SeqCst);
         if sig != 0 {
-            exit_code = 128 + sig;
+            caller_released = true;
+            if !overran {
+                exit_code = 128 + sig;
+            }
             break;
         }
         if initial_ppid > 1 && unsafe { libc::getppid() } != initial_ppid {
             // Parent exited without signalling us; clean up automatically
+            caller_released = true;
             break;
         }
-        if let Some(max_s) = opts.max_run_secs {
-            if grant_instant.elapsed() >= Duration::from_secs(max_s) {
-                exit_code = EXIT_MAX_RUN_OVERRAN;
+        if let Some(started) = grace_started {
+            if started.elapsed() >= Duration::from_secs(opts.stop_grace_secs) {
+                eprintln!(
+                    "peerswarm resource: stop grace {}s elapsed after --max-run for ticket #{} while caller PID {} did not release",
+                    opts.stop_grace_secs, grant.ticket_seq, initial_ppid
+                );
                 break;
             }
+        } else if let Some(max_s) = opts.max_run_secs {
+            if grant_instant.elapsed() >= Duration::from_secs(max_s) {
+                overran = true;
+                exit_code = EXIT_MAX_RUN_OVERRAN;
+                grace_started = Some(Instant::now());
+                eprintln!(
+                    "peerswarm resource: --max-run {}s exceeded for ticket #{}; holding lease up to {}s stop grace while caller tears down",
+                    max_s, grant.ticket_seq, opts.stop_grace_secs
+                );
+                if opts.stop_grace_secs == 0 {
+                    break;
+                }
+            }
         }
-        thread::sleep(Duration::from_millis(200));
+        let poll_sleep = if grace_started.is_some() {
+            Duration::from_millis(50)
+        } else {
+            Duration::from_millis(200)
+        };
+        thread::sleep(poll_sleep);
     }
 
-    // Stop optional owned container before releasing lease!
-    if let Some(container) = opts.container {
-        let ssh_host = grant
-            .resources
-            .first()
-            .and_then(|r| ws.config.resources.definitions.get(r))
-            .and_then(|d| d.ssh_host.as_deref());
-        stop_container_best_effort(container, ssh_host);
+    if overran || opts.container.is_some() {
+        if overran {
+            clear_ticket_release_by(conn, grant.ticket_seq);
+        }
+        let budget = if caller_released {
+            caller_signal_verify_budget
+        } else {
+            overrun_verify_budget
+        };
+        let ctx = TeardownContext {
+            ticket_seq: grant.ticket_seq,
+            resources: &grant.resources,
+            allocated_slots: &grant.slots,
+            container: opts.container,
+            escalated_sigkill: overran && !caller_released,
+            overran,
+            signaled: false,
+            verify_deadline: Instant::now() + budget,
+        };
+        let verify_res = verify_teardown(ws, conn, &ctx);
+        let mut fence_reasons = Vec::new();
+        if overran && !caller_released {
+            fence_reasons.push(format!(
+                "hold caller PID {initial_ppid} remained alive after --max-run {}s + --stop-grace {}s without releasing",
+                opts.max_run_secs.unwrap_or(0),
+                opts.stop_grace_secs
+            ));
+        }
+        if let Err(err) = verify_res {
+            fence_reasons.push(err);
+        }
+        if !fence_reasons.is_empty() {
+            let combined = fence_reasons.join("; ");
+            if let Err(err) = fence_ticket_after_unconfirmed_teardown(
+                ws,
+                conn,
+                grant.ticket_seq,
+                &grant.resources,
+                opts.owner,
+                &combined,
+            ) {
+                eprintln!(
+                    "peerswarm resource: ERROR: failed fencing ticket #{} after unconfirmed teardown ({combined}): {err:#}",
+                    grant.ticket_seq
+                );
+            }
+            return Ok(exit_code);
+        }
     }
 
     if let Err(err) = release_ticket(conn, grant.ticket_seq) {
@@ -3535,13 +4786,23 @@ pub fn exec_with_locks_worker(ws: &Workspace, opts: ExecOptions<'_>) -> Result<i
         .spawn()
         .with_context(|| format!("failed spawning '{}'", opts.command[0]))?;
 
-    supervise_child(
+    let outcome = supervise_child(
         &mut child,
         opts.max_run_secs,
         grant_instant,
         opts.stop_grace_secs,
         Some((&lease.claim_dir, &lease.fence_id)),
-    )
+    )?;
+    if !outcome.pgid_confirmed_gone {
+        eprintln!(
+            "peerswarm resource: warning: worker-mode process group teardown unconfirmed: {}",
+            outcome
+                .pgid_unconfirmed_reason
+                .as_deref()
+                .unwrap_or("unknown")
+        );
+    }
+    Ok(outcome.exit_code)
 }
 
 /// Worker-mode `resource hold`: validates forwarded fenced parent lease, writes `--ready-file`
@@ -3626,32 +4887,153 @@ pub fn hold_locks_worker(ws: &Workspace, opts: HoldOptions<'_>) -> Result<i32> {
     }
 
     if let Some(container) = opts.container {
-        stop_container_best_effort(container, None);
+        let dl = Instant::now() + HOLD_SIGNAL_VERIFY_MAX_WAIT;
+        if let Err(err) = stop_and_confirm_container(container, None, dl) {
+            eprintln!("peerswarm resource: warning: failed confirming worker container '{container}' stopped: {err}");
+        }
     }
 
     Ok(exit_code)
 }
 
-fn stop_container_best_effort(container: &str, ssh_host: Option<&str>) {
-    if let Some(host) = ssh_host {
-        let _ = Command::new("ssh")
-            .args([
-                "-o",
-                "BatchMode=yes",
-                "-o",
-                "ConnectTimeout=5",
-                host,
-                "docker",
-                "stop",
-                "-t",
-                "10",
-                container,
-            ])
-            .output();
-    } else {
-        let _ = Command::new("docker")
-            .args(["stop", "-t", "10", container])
-            .output();
+fn stop_and_confirm_container(
+    container: &str,
+    ssh_host: Option<&str>,
+    deadline: Instant,
+) -> std::result::Result<(), String> {
+    let trimmed = container.trim();
+    if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
+        return Err(format!("invalid container identifier {container:?}"));
+    }
+    let stop_secs = deadline
+        .saturating_duration_since(Instant::now())
+        .as_secs()
+        .saturating_sub(2)
+        .clamp(1, DOCKER_STOP_GRACE_MAX_SECS);
+    let stop_secs_str = stop_secs.to_string();
+
+    let run_docker = |docker_args: &[&str], dl: Instant| -> std::result::Result<Output, BoundedCmdError> {
+        if let Some(host) = ssh_host {
+            let remote_cmd = std::iter::once("docker")
+                .chain(docker_args.iter().copied())
+                .map(crate::tmux::shell_quote)
+                .collect::<Vec<_>>()
+                .join(" ");
+            run_teardown_cmd_bounded(
+                "ssh",
+                &[
+                    "-n",
+                    "-o",
+                    "BatchMode=yes",
+                    "-o",
+                    "ConnectTimeout=5",
+                    "--",
+                    host,
+                    &remote_cmd,
+                ],
+                false,
+                dl,
+            )
+        } else {
+            run_teardown_cmd_bounded("docker", docker_args, false, dl)
+        }
+    };
+
+    // Issue bounded graceful stop first (ignore non-zero here because container may already be gone;
+    // authoritative confirmation happens in the inspect/ps loop below).
+    match run_docker(&["stop", "-t", &stop_secs_str, trimmed], deadline) {
+        Ok(_) => {}
+        Err(BoundedCmdError::NotFound) => {
+            return Err(format!(
+                "failed stopping container '{trimmed}': docker/ssh CLI not found"
+            ));
+        }
+        Err(BoundedCmdError::TimedOut) => {
+            return Err(format!(
+                "timed out stopping container '{trimmed}' before teardown deadline"
+            ));
+        }
+        Err(BoundedCmdError::Failed(msg)) => {
+            return Err(format!("failed stopping container '{trimmed}': {msg}"));
+        }
+    }
+
+    let target_name = trimmed.trim_start_matches('/');
+    loop {
+        let check_dl = deadline
+            .min(Instant::now() + Duration::from_secs(5))
+            .max(Instant::now() + Duration::from_secs(2));
+        match run_docker(
+            &[
+                "inspect",
+                "--type",
+                "container",
+                "--format",
+                "{{.State.Running}}",
+                trimmed,
+            ],
+            check_dl,
+        ) {
+            Ok(out) if out.status.success() => {
+                let running = String::from_utf8_lossy(&out.stdout);
+                if running.trim() == "false" {
+                    return Ok(());
+                }
+            }
+            Ok(_) => {
+                // Container may have been auto-removed (`--rm`), or Docker daemon may be unreachable.
+                // Confirm absence authoritatively via `docker ps` without parsing localized error text.
+                match run_docker(&["ps", "--no-trunc", "--format", "{{.ID}}|{{.Names}}"], check_dl)
+                {
+                    Ok(ps_out) if ps_out.status.success() => {
+                        let still_present = String::from_utf8_lossy(&ps_out.stdout)
+                            .lines()
+                            .any(|line| {
+                                let mut parts = line.trim().splitn(2, '|');
+                                let id = parts.next().unwrap_or("").trim();
+                                let name = parts.next().unwrap_or("").trim().trim_start_matches('/');
+                                name == target_name
+                                    || (!id.is_empty() && (id == target_name || id.starts_with(target_name)))
+                            });
+                        if !still_present {
+                            return Ok(());
+                        }
+                    }
+                    Ok(ps_out) => {
+                        if Instant::now() >= deadline {
+                            return Err(format!(
+                                "cannot confirm container '{trimmed}' stopped: docker ps failed (exit {:?}): {}",
+                                ps_out.status.code(),
+                                String::from_utf8_lossy(&ps_out.stderr).trim()
+                            ));
+                        }
+                    }
+                    Err(err) => {
+                        if Instant::now() >= deadline {
+                            return Err(format!(
+                                "cannot confirm container '{trimmed}' stopped: docker ps error ({err:?})"
+                            ));
+                        }
+                    }
+                }
+            }
+            Err(err) => {
+                if Instant::now() >= deadline {
+                    return Err(format!(
+                        "cannot confirm container '{trimmed}' stopped: docker inspect error ({err:?})"
+                    ));
+                }
+            }
+        }
+        if Instant::now() >= deadline {
+            return Err(format!(
+                "container '{trimmed}' is still running after teardown deadline"
+            ));
+        }
+        let sleep_dur = deadline
+            .saturating_duration_since(Instant::now())
+            .min(Duration::from_millis(200));
+        thread::sleep(sleep_dur);
     }
 }
 
@@ -3669,26 +5051,42 @@ pub fn manual_release(conn: &mut Connection, seq: i64, force: bool) -> Result<()
             let tx = guard
                 .conn()
                 .transaction_with_behavior(TransactionBehavior::Immediate)?;
-            let row: Option<(String, i64, i64, Option<i64>, String)> = tx
+            let row: Option<(String, i64, i64, Option<i64>, Option<String>, String)> = tx
                 .query_row(
-                    "SELECT state, pid, pid_start_ticks, fenced_job_id, resources_json FROM resource_tickets WHERE seq = ?1",
+                    "SELECT state, pid, pid_start_ticks, fenced_job_id, fence_reason, resources_json FROM resource_tickets WHERE seq = ?1",
                     params![seq],
-                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+                    |r| {
+                        Ok((
+                            r.get(0)?,
+                            r.get(1)?,
+                            r.get(2)?,
+                            r.get(3)?,
+                            r.get(4)?,
+                            r.get(5)?,
+                        ))
+                    },
                 )
                 .optional()?;
-            let Some((state, pid, ticks, fenced_job_id, resources_json)) = row else {
+            let Some((state, pid, ticks, fenced_job_id, fence_reason, resources_json)) = row else {
                 bail!("resource ticket #{seq} not found");
             };
             if state == "released" {
                 tx.commit()?;
                 return Ok(());
             }
-            if let Some(job_id) = fenced_job_id {
-                if !force {
-                    bail!(
-                        "ticket #{seq} is durably fenced to job #{job_id}; verify cleanup before authorizing a forced release"
-                    );
-                }
+            if is_ticket_fenced(fenced_job_id, fence_reason.as_deref()) && !force {
+                let job_part = fenced_job_id
+                    .map(|jid| format!(" to job #{jid}"))
+                    .unwrap_or_default();
+                let reason_part = fence_reason
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|r| format!(" ({r})"))
+                    .unwrap_or_default();
+                bail!(
+                    "ticket #{seq} is durably fenced{job_part}{reason_part}; verify cleanup before authorizing a forced release"
+                );
             }
             if is_process_alive(pid, ticks) && !force {
                 bail!(
@@ -3697,7 +5095,7 @@ pub fn manual_release(conn: &mut Connection, seq: i64, force: bool) -> Result<()
             }
             tx.execute("DELETE FROM resource_allocations WHERE ticket_seq = ?1", params![seq])?;
             tx.execute(
-                "UPDATE resource_tickets SET fenced_job_id = NULL, state = 'released', released_at = ?1, release_by_epoch = NULL WHERE seq = ?2",
+                "UPDATE resource_tickets SET fenced_job_id = NULL, fence_reason = NULL, state = 'released', released_at = ?1, release_by_epoch = NULL WHERE seq = ?2",
                 params![now_iso(), seq],
             )?;
             log_event(
@@ -3709,6 +5107,7 @@ pub fn manual_release(conn: &mut Connection, seq: i64, force: bool) -> Result<()
                     "ticket_seq": seq,
                     "forced": force,
                     "fenced_job_id": fenced_job_id,
+                    "fence_reason": fence_reason,
                     "resources": serde_json::from_str::<serde_json::Value>(&resources_json)
                         .unwrap_or(serde_json::Value::String(resources_json)),
                     "cleanup_verified_by_peerswarm": false,
@@ -3740,7 +5139,7 @@ fn load_active_tickets(conn: &Connection) -> Result<Vec<ResourceTicket>> {
     let mut stmt = conn.prepare(
         "SELECT seq, resources_json, exclusive, is_gate, state, pid, pid_start_ticks,
                 owner, command, max_run_secs, stop_grace_secs, release_by_epoch,
-                backfilled_ahead_of, enclosing_gate_seq, fenced_job_id,
+                backfilled_ahead_of, enclosing_gate_seq, fenced_job_id, fence_reason,
                 job_id, task, branch, sha,
                 created_at, granted_at, released_at
          FROM resource_tickets WHERE state IN ('queued', 'held') ORDER BY seq ASC",
@@ -3759,7 +5158,7 @@ fn load_tickets_by_state_in_tx(
     let mut stmt = tx.prepare(
         "SELECT seq, resources_json, exclusive, is_gate, state, pid, pid_start_ticks,
                 owner, command, max_run_secs, stop_grace_secs, release_by_epoch,
-                backfilled_ahead_of, enclosing_gate_seq, fenced_job_id,
+                backfilled_ahead_of, enclosing_gate_seq, fenced_job_id, fence_reason,
                 job_id, task, branch, sha,
                 created_at, granted_at, released_at
          FROM resource_tickets WHERE state = ?1 ORDER BY seq ASC",
@@ -3816,13 +5215,14 @@ fn map_ticket(r: &rusqlite::Row<'_>) -> rusqlite::Result<ResourceTicket> {
         backfilled_ahead_of: r.get(12)?,
         enclosing_gate_seq: r.get(13)?,
         fenced_job_id: r.get(14)?,
-        job_id: r.get(15)?,
-        task: r.get(16)?,
-        branch: r.get(17)?,
-        sha: r.get(18)?,
-        created_at: r.get(19)?,
-        granted_at: r.get(20)?,
-        released_at: r.get(21)?,
+        fence_reason: r.get(15)?,
+        job_id: r.get(16)?,
+        task: r.get(17)?,
+        branch: r.get(18)?,
+        sha: r.get(19)?,
+        created_at: r.get(20)?,
+        granted_at: r.get(21)?,
+        released_at: r.get(22)?,
     })
 }
 
@@ -5238,6 +6638,7 @@ capacity = 1
             backfilled_ahead_of: None,
             enclosing_gate_seq: None,
             fenced_job_id: None,
+            fence_reason: None,
             job_id: None,
             task: None,
             branch: None,
@@ -5743,5 +7144,669 @@ capacity = 1
         assert!(by_name["sparks"].hol_blocked.is_none());
         assert!(by_name["export-mem"].hol_blocked.is_none());
         assert!(by_name["gpu1"].hol_blocked.is_none());
+    }
+
+    fn try_compete_for_lock(ws: &Workspace, conn: &mut Connection, lock: &str) -> bool {
+        let contender = SleepChildGuard::spawn();
+        conn.execute(
+            "INSERT INTO resource_tickets (
+                resources_json, exclusive, is_gate, state, pid, pid_start_ticks,
+                owner, command, created_at
+             ) VALUES (?1, 0, 0, 'queued', ?2, ?3, 'contender', 'compete', ?4)",
+            params![
+                serde_json::to_string(&[lock]).unwrap(),
+                contender.pid,
+                contender.ticks,
+                now_iso()
+            ],
+        )
+        .unwrap();
+        let seq = conn.last_insert_rowid();
+        let granted = try_grant_ticket(
+            ws,
+            conn,
+            seq,
+            &[lock.to_string()],
+            false,
+            false,
+            None,
+            false,
+            5,
+            &HashSet::new(),
+            None,
+            None,
+        )
+        .unwrap()
+        .is_some();
+        let _ = release_ticket(conn, seq);
+        granted
+    }
+
+    #[test]
+    fn test_maxrun_exec_holds_lease_during_slow_child_and_grandchild_teardown() {
+        let (_tmp, ws) = make_swarm626_workspace();
+        let mut conn = crate::db::open_workspace_db(&ws).unwrap();
+        let work = _tmp.path().join("slow-gc");
+        std::fs::create_dir_all(&work).unwrap();
+        let ready = work.join("ready");
+        let gc_term = work.join("gc_term");
+        let gc_done = work.join("gc_done");
+        let gc_pid_file = work.join("gc_pid");
+
+        // Direct child traps SIGTERM and exits immediately, while its grandchild in the same
+        // process group traps SIGTERM and takes ~2.2s to finish tearing down.
+        let script = format!(
+            r#"
+set -u
+(
+  trap 'echo term > {gc_term}; sleep 2.2; echo done > {gc_done}; exit 0' TERM
+  echo $$ > {gc_pid_file}
+  while true; do sleep 0.05; done
+) &
+GC_PID=$!
+trap 'exit 143' TERM
+while [ ! -f {gc_pid_file} ]; do sleep 0.02; done
+echo ready > {ready}
+wait "$GC_PID"
+"#,
+            gc_term = crate::tmux::shell_quote(&gc_term.display().to_string()),
+            gc_done = crate::tmux::shell_quote(&gc_done.display().to_string()),
+            gc_pid_file = crate::tmux::shell_quote(&gc_pid_file.display().to_string()),
+            ready = crate::tmux::shell_quote(&ready.display().to_string()),
+        );
+
+        let ws_watch = ws.clone();
+        let gc_term_w = gc_term.clone();
+        let gc_done_w = gc_done.clone();
+        let watcher = thread::spawn(move || {
+            let mut wconn = crate::db::open_workspace_db(&ws_watch).unwrap();
+            let dl = Instant::now() + Duration::from_secs(10);
+            while !gc_term_w.is_file() {
+                assert!(Instant::now() < dl, "timed out waiting for grandchild SIGTERM");
+                thread::sleep(Duration::from_millis(50));
+            }
+            // Wait long enough for the direct child to have exited, while grandchild still sleeps.
+            thread::sleep(Duration::from_millis(600));
+            assert!(
+                !gc_done_w.is_file(),
+                "grandchild should still be tearing down at +0.6s"
+            );
+            let st1 = resource_status(&ws_watch, &mut wconn).unwrap();
+            let g1 = st1.resources.iter().find(|r| r.name == "gpu1").unwrap();
+            assert_eq!(
+                g1.held_slots, 1,
+                "gpu1 lease MUST stay held while grandchild in process group is still stopping"
+            );
+            assert!(
+                !try_compete_for_lock(&ws_watch, &mut wconn, "gpu1"),
+                "competing waiter MUST NOT acquire gpu1 during grandchild teardown"
+            );
+            thread::sleep(Duration::from_millis(700));
+            assert!(
+                !gc_done_w.is_file(),
+                "grandchild should still be tearing down at +1.3s"
+            );
+            assert!(
+                !try_compete_for_lock(&ws_watch, &mut wconn, "gpu1"),
+                "competing waiter MUST STILL be blocked at +1.3s"
+            );
+        });
+
+        let sig_flag = AtomicI32::new(0);
+        let verified = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let verified_cl = verified.clone();
+        let code = exec_with_locks_with_teardown(
+            &ws,
+            &mut conn,
+            ExecOptions {
+                locks: vec!["gpu1".into()],
+                exclusive: false,
+                wait_secs: 5,
+                wait_deadline: None,
+                max_run_secs: Some(1),
+                no_backfill: false,
+                stop_grace_secs: 8,
+                is_gate: false,
+                preflight: None,
+                preflight_at_grant: false,
+                preflight_timeout_secs: 10,
+                owner: "agy",
+                task: Some("item824-slow-gc"),
+                branch: None,
+                sha: None,
+                nice: None,
+                command: vec!["bash".into(), "-c".into(), script],
+            },
+            &sig_flag,
+            Duration::from_secs(5),
+            Duration::from_secs(5),
+            |_ws, _conn, ctx| {
+                assert!(ctx.overran);
+                assert!(!ctx.escalated_sigkill);
+                assert!(
+                    gc_done.is_file(),
+                    "verifier must only run after grandchild teardown completed"
+                );
+                verified_cl.store(true, Ordering::SeqCst);
+                Ok(())
+            },
+        )
+        .unwrap();
+
+        watcher.join().unwrap();
+        assert_eq!(code, EXIT_MAX_RUN_OVERRAN);
+        assert!(verified.load(Ordering::SeqCst));
+        assert!(gc_done.is_file(), "grandchild must have finished before release");
+        let gc_pid: i64 = std::fs::read_to_string(&gc_pid_file)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        assert!(!is_process_alive(gc_pid, 0), "grandchild PID {gc_pid} must be gone");
+        assert!(
+            try_compete_for_lock(&ws, &mut conn, "gpu1"),
+            "gpu1 must be acquirable once grandchild exited and teardown confirmed"
+        );
+    }
+
+    #[test]
+    fn test_maxrun_exec_sigkill_escalation_waits_for_group_death_before_release() {
+        let (_tmp, ws) = make_swarm626_workspace();
+        let mut conn = crate::db::open_workspace_db(&ws).unwrap();
+        let work = _tmp.path().join("sigkill-gc");
+        std::fs::create_dir_all(&work).unwrap();
+        let gc_pid_file = work.join("gc_pid");
+        let ready = work.join("ready");
+
+        // Both child and grandchild ignore SIGTERM (`trap '' TERM`), requiring SIGKILL escalation.
+        let script = format!(
+            r#"
+trap '' TERM
+(
+  trap '' TERM
+  echo $$ > {gc_pid_file}
+  exec sleep 60
+) &
+while [ ! -f {gc_pid_file} ]; do sleep 0.02; done
+echo ready > {ready}
+sleep 60
+"#,
+            gc_pid_file = crate::tmux::shell_quote(&gc_pid_file.display().to_string()),
+            ready = crate::tmux::shell_quote(&ready.display().to_string()),
+        );
+
+        let ws_watch = ws.clone();
+        let ready_w = ready.clone();
+        let watcher = thread::spawn(move || {
+            let mut wconn = crate::db::open_workspace_db(&ws_watch).unwrap();
+            let dl = Instant::now() + Duration::from_secs(5);
+            while !ready_w.is_file() {
+                assert!(Instant::now() < dl, "timed out waiting for ready marker");
+                thread::sleep(Duration::from_millis(25));
+            }
+            // Wait into the stop-grace window (max_run=1s, stop_grace=1s -> check at +1.4s).
+            thread::sleep(Duration::from_millis(1400));
+            assert!(
+                !try_compete_for_lock(&ws_watch, &mut wconn, "gpu1"),
+                "gpu1 must remain held during SIGTERM stop-grace before SIGKILL"
+            );
+        });
+
+        let sig_flag = AtomicI32::new(0);
+        let saw_sigkill = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let saw_sigkill_cl = saw_sigkill.clone();
+        let code = exec_with_locks_with_teardown(
+            &ws,
+            &mut conn,
+            ExecOptions {
+                locks: vec!["gpu1".into()],
+                exclusive: false,
+                wait_secs: 5,
+                wait_deadline: None,
+                max_run_secs: Some(1),
+                no_backfill: false,
+                stop_grace_secs: 1,
+                is_gate: false,
+                preflight: None,
+                preflight_at_grant: false,
+                preflight_timeout_secs: 10,
+                owner: "agy",
+                task: Some("item824-sigkill"),
+                branch: None,
+                sha: None,
+                nice: None,
+                command: vec!["bash".into(), "-c".into(), script],
+            },
+            &sig_flag,
+            Duration::from_secs(5),
+            Duration::from_secs(5),
+            |_ws, _conn, ctx| {
+                assert!(ctx.overran);
+                assert!(ctx.escalated_sigkill);
+                saw_sigkill_cl.store(true, Ordering::SeqCst);
+                Ok(())
+            },
+        )
+        .unwrap();
+
+        watcher.join().unwrap();
+        assert_eq!(code, EXIT_MAX_RUN_OVERRAN);
+        assert!(saw_sigkill.load(Ordering::SeqCst));
+        let gc_pid: i64 = std::fs::read_to_string(&gc_pid_file)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        assert!(
+            !is_process_alive(gc_pid, 0),
+            "grandchild PID {gc_pid} ignoring SIGTERM must be killed by SIGKILL before release"
+        );
+        assert!(
+            try_compete_for_lock(&ws, &mut conn, "gpu1"),
+            "gpu1 must be released cleanly once SIGKILL confirmed process group gone"
+        );
+    }
+
+    #[test]
+    fn test_maxrun_exec_fences_ticket_and_alerts_when_teardown_unconfirmed() {
+        let (_tmp, ws) = make_swarm626_workspace();
+        let mut conn = crate::db::open_workspace_db(&ws).unwrap();
+
+        let sig_flag = AtomicI32::new(0);
+        let code = exec_with_locks_with_teardown(
+            &ws,
+            &mut conn,
+            ExecOptions {
+                locks: vec!["gpu1".into()],
+                exclusive: false,
+                wait_secs: 5,
+                wait_deadline: None,
+                max_run_secs: Some(1),
+                no_backfill: false,
+                stop_grace_secs: 1,
+                is_gate: false,
+                preflight: None,
+                preflight_at_grant: false,
+                preflight_timeout_secs: 10,
+                owner: "agy",
+                task: Some("item824-fence-fail"),
+                branch: None,
+                sha: None,
+                nice: None,
+                command: vec!["sleep".into(), "30".into()],
+            },
+            &sig_flag,
+            Duration::from_secs(5),
+            Duration::from_secs(5),
+            |_ws, _conn, ctx| {
+                assert!(ctx.overran);
+                Err("container 'cuteafd-coordinator-e812' still running on gpu1".to_string())
+            },
+        )
+        .unwrap();
+        assert_eq!(code, EXIT_MAX_RUN_OVERRAN);
+
+        // Ticket must stay held & fenced with release_by_epoch = NULL and allocations intact.
+        let (seq, state, fence_reason, rel_by): (i64, String, Option<String>, Option<f64>) = conn
+            .query_row(
+                "SELECT seq, state, fence_reason, release_by_epoch FROM resource_tickets ORDER BY seq DESC LIMIT 1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .unwrap();
+        assert_eq!(state, "held");
+        assert!(
+            fence_reason
+                .as_deref()
+                .is_some_and(|r| r.contains("cuteafd-coordinator-e812")),
+            "unexpected fence_reason: {fence_reason:?}"
+        );
+        assert_eq!(rel_by, None);
+
+        // Even after simulating owner process exit, reap_dead_tickets MUST NOT reap a fenced ticket!
+        conn.execute(
+            "UPDATE resource_tickets SET pid = 99999999, pid_start_ticks = 1 WHERE seq = ?1",
+            params![seq],
+        )
+        .unwrap();
+        assert_eq!(reap_dead_tickets(&mut conn).unwrap(), 0);
+        assert!(
+            !try_compete_for_lock(&ws, &mut conn, "gpu1"),
+            "fenced gpu1 ticket must block competing waiter"
+        );
+        // Lock-scope isolation: unrelated gpu0 must still be acquirable!
+        assert!(
+            try_compete_for_lock(&ws, &mut conn, "gpu0"),
+            "fencing gpu1 must never block unrelated gpu0"
+        );
+
+        // Alert event + high-priority system alert mail must be recorded.
+        let event_count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM events WHERE kind = 'resource.cleanup_pending' AND actor = 'system'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(event_count, 1);
+
+        let (from_peer, kind, priority, body): (String, String, String, String) = conn
+            .query_row(
+                "SELECT from_peer, kind, priority, body FROM messages ORDER BY id DESC LIMIT 1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .unwrap();
+        assert_eq!(from_peer, crate::mail::SYSTEM_SENDER);
+        assert_eq!(kind, "alert");
+        assert_eq!(priority, "high");
+        assert!(body.contains("cuteafd-coordinator-e812"), "{body}");
+        assert!(
+            body.contains(&format!("peerswarm resource release {seq} --force")),
+            "{body}"
+        );
+
+        // Manual release requires --force, then clears fence cleanly.
+        assert!(manual_release(&mut conn, seq, false).is_err());
+        manual_release(&mut conn, seq, true).unwrap();
+        assert!(
+            try_compete_for_lock(&ws, &mut conn, "gpu1"),
+            "gpu1 must be free after forced manual release"
+        );
+    }
+
+    #[test]
+    fn test_maxrun_hold_waits_for_caller_grace_and_fences_on_unreleased_or_failed_verify() {
+        let (_tmp, ws) = make_swarm626_workspace();
+        let mut conn = crate::db::open_workspace_db(&ws).unwrap();
+
+        // Part A: cooperative caller (like wip-cards.py / #16732) takes ~2s past --max-run 1
+        // before sending SIGTERM. Lease MUST remain held across those 2s and release once done.
+        let sig_a = std::sync::Arc::new(AtomicI32::new(0));
+        let sig_a_w = sig_a.clone();
+        let ws_w = ws.clone();
+        let ready_a = _tmp.path().join("hold-a.json");
+        let ready_a_w = ready_a.clone();
+        let watcher_a = thread::spawn(move || {
+            let mut wconn = crate::db::open_workspace_db(&ws_w).unwrap();
+            let dl = Instant::now() + Duration::from_secs(5);
+            while !ready_a_w.is_file() {
+                assert!(Instant::now() < dl);
+                thread::sleep(Duration::from_millis(25));
+            }
+            // Wait past --max-run 1 (to +1.8s), well inside --stop-grace 6.
+            thread::sleep(Duration::from_millis(1800));
+            assert!(
+                !try_compete_for_lock(&ws_w, &mut wconn, "gpu1"),
+                "hold_locks MUST NOT release gpu1 at max_run before caller finishes stop_grace teardown"
+            );
+            thread::sleep(Duration::from_millis(400));
+            sig_a_w.store(libc::SIGTERM, Ordering::SeqCst);
+        });
+
+        let code_a = hold_locks_with_teardown(
+            &ws,
+            &mut conn,
+            HoldOptions {
+                locks: vec!["gpu1".into()],
+                pool: None,
+                prefer: None,
+                fallback: Vec::new(),
+                probe_ssh: false,
+                exclusive: false,
+                wait_secs: 5,
+                wait_deadline: None,
+                max_run_secs: Some(1),
+                stop_grace_secs: 6,
+                is_gate: false,
+                ready_file: Some(&ready_a),
+                container: None,
+                owner: "agy",
+                task: Some("item824-hold-coop"),
+                branch: None,
+                sha: None,
+            },
+            &sig_a,
+            Duration::from_secs(5),
+            Duration::from_secs(5),
+            |_ws, _conn, ctx| {
+                assert!(ctx.overran);
+                assert!(!ctx.escalated_sigkill);
+                Ok(())
+            },
+        )
+        .unwrap();
+        watcher_a.join().unwrap();
+        assert_eq!(code_a, EXIT_MAX_RUN_OVERRAN);
+        assert!(
+            try_compete_for_lock(&ws, &mut conn, "gpu1"),
+            "gpu1 must be free after cooperative caller signaled and verifier succeeded"
+        );
+
+        // Part B: uncooperative caller NEVER signals during --stop-grace 1 -> MUST FENCE + ALERT!
+        let sig_b = AtomicI32::new(0);
+        let code_b = hold_locks_with_teardown(
+            &ws,
+            &mut conn,
+            HoldOptions {
+                locks: vec!["gpu1".into()],
+                pool: None,
+                prefer: None,
+                fallback: Vec::new(),
+                probe_ssh: false,
+                exclusive: false,
+                wait_secs: 5,
+                wait_deadline: None,
+                max_run_secs: Some(1),
+                stop_grace_secs: 1,
+                is_gate: false,
+                ready_file: None,
+                container: None,
+                owner: "agy",
+                task: Some("item824-hold-hung"),
+                branch: None,
+                sha: None,
+            },
+            &sig_b,
+            Duration::from_secs(5),
+            Duration::from_secs(5),
+            |_ws, _conn, ctx| {
+                assert!(ctx.overran);
+                assert!(ctx.escalated_sigkill);
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(code_b, EXIT_MAX_RUN_OVERRAN);
+        let (seq_b, state_b, reason_b): (i64, String, Option<String>) = conn
+            .query_row(
+                "SELECT seq, state, fence_reason FROM resource_tickets ORDER BY seq DESC LIMIT 1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(state_b, "held");
+        assert!(
+            reason_b
+                .as_deref()
+                .is_some_and(|r| r.contains("without releasing")),
+            "expected caller-did-not-release fence reason, got: {reason_b:?}"
+        );
+        assert!(!try_compete_for_lock(&ws, &mut conn, "gpu1"));
+        manual_release(&mut conn, seq_b, true).unwrap();
+        assert!(try_compete_for_lock(&ws, &mut conn, "gpu1"));
+
+        // Part C: cooperative caller signals during grace, but container/GPU verifier fails -> FENCE!
+        let sig_c = std::sync::Arc::new(AtomicI32::new(0));
+        let sig_c_w = sig_c.clone();
+        let ready_c = _tmp.path().join("hold-c.json");
+        let ready_c_w = ready_c.clone();
+        let watcher_c = thread::spawn(move || {
+            let dl = Instant::now() + Duration::from_secs(5);
+            while !ready_c_w.is_file() {
+                assert!(Instant::now() < dl);
+                thread::sleep(Duration::from_millis(25));
+            }
+            thread::sleep(Duration::from_millis(1200));
+            sig_c_w.store(libc::SIGTERM, Ordering::SeqCst);
+        });
+        let code_c = hold_locks_with_teardown(
+            &ws,
+            &mut conn,
+            HoldOptions {
+                locks: vec!["gpu1".into()],
+                pool: None,
+                prefer: None,
+                fallback: Vec::new(),
+                probe_ssh: false,
+                exclusive: false,
+                wait_secs: 5,
+                wait_deadline: None,
+                max_run_secs: Some(1),
+                stop_grace_secs: 5,
+                is_gate: false,
+                ready_file: Some(&ready_c),
+                container: None,
+                owner: "agy",
+                task: Some("item824-hold-verify-fail"),
+                branch: None,
+                sha: None,
+            },
+            &sig_c,
+            Duration::from_secs(5),
+            Duration::from_secs(5),
+            |_ws, _conn, _ctx| Err("locked GPU [1] still has active compute process pid 4242".into()),
+        )
+        .unwrap();
+        watcher_c.join().unwrap();
+        assert_eq!(code_c, EXIT_MAX_RUN_OVERRAN);
+        let (seq_c, state_c, reason_c): (i64, String, Option<String>) = conn
+            .query_row(
+                "SELECT seq, state, fence_reason FROM resource_tickets ORDER BY seq DESC LIMIT 1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(state_c, "held");
+        assert!(reason_c.as_deref().is_some_and(|r| r.contains("pid 4242")));
+        assert!(!try_compete_for_lock(&ws, &mut conn, "gpu1"));
+        manual_release(&mut conn, seq_c, true).unwrap();
+    }
+
+    #[test]
+    fn test_gpu_isolation_parsers_and_container_safety_guards() {
+        let (_tmp, ws) = make_swarm626_workspace();
+
+        // owned_local_gpu_indices must ONLY pick allocated local capacity-1 gpu<N> locks.
+        let mut slots_g1 = BTreeMap::new();
+        slots_g1.insert("gpu1".to_string(), vec![0]);
+        slots_g1.insert("sparks".to_string(), vec![0]);
+        slots_g1.insert("kakapo".to_string(), vec![0]);
+        assert_eq!(owned_local_gpu_indices(&ws, &slots_g1), vec![1]);
+        assert_eq!(owned_local_gpu_indices(&ws, &BTreeMap::new()), Vec::<u32>::new());
+
+        // Parse nvidia-smi GPU UUID map & compute apps.
+        let gpu_map = parse_nvidia_smi_gpu_uuids(
+            "0, GPU-fe5b6dd0-a77c-c8fb-6360-e1b9d9918ac0\n1, GPU-95f8f212-9131-df99-fd53-7535965197d7\n",
+        )
+        .unwrap();
+        assert_eq!(gpu_map.get(&0).map(String::as_str), Some("GPU-fe5b6dd0-a77c-c8fb-6360-e1b9d9918ac0"));
+        assert_eq!(gpu_map.get(&1).map(String::as_str), Some("GPU-95f8f212-9131-df99-fd53-7535965197d7"));
+        assert!(parse_nvidia_smi_gpu_uuids("0, [N/A]\n").is_err());
+
+        let apps = parse_nvidia_smi_compute_apps(
+            "GPU-fe5b6dd0-a77c-c8fb-6360-e1b9d9918ac0, 1678235, 97062\n",
+        )
+        .unwrap();
+        assert_eq!(apps.len(), 1);
+        assert_eq!(apps[0].pid, 1678235);
+        assert_eq!(apps[0].used_mib, Some(97062));
+        assert!(parse_nvidia_smi_compute_apps("").unwrap().is_empty());
+
+        // Container safety guard: gpu1-only lease MUST protect gpu0 containers, WIP build-caches,
+        // auto-restarting containers, and --gpus all containers, while allowing gpu1-only serving containers.
+        let owned_idx: HashSet<u32> = [1].into_iter().collect();
+        let owned_uuid: HashSet<String> = ["GPU-95f8f212-9131-df99-fd53-7535965197d7".into()]
+            .into_iter()
+            .collect();
+        let unowned_idx: HashSet<u32> = [0].into_iter().collect();
+        let unowned_uuid: HashSet<String> = ["GPU-fe5b6dd0-a77c-c8fb-6360-e1b9d9918ac0".into()]
+            .into_iter()
+            .collect();
+
+        // Allowed: serving container strictly on owned GPU 1 with restart=no.
+        assert!(container_safe_to_stop_for_gpus(
+            "/cuteafd-coordinator-e812r",
+            "no",
+            "",
+            r#"[{"Driver":"cdi","Count":0,"DeviceIDs":["nvidia.com/gpu=GPU-95f8f212-9131-df99-fd53-7535965197d7"]}]"#,
+            &owned_idx,
+            &owned_uuid,
+            &unowned_idx,
+            &unowned_uuid,
+        ));
+        // Refused: persistent WIP build-cache container (both label and name guard).
+        assert!(!container_safe_to_stop_for_gpus(
+            "/cuteafd-coordinator-wip-claude804",
+            "no",
+            "",
+            r#"[{"Driver":"cdi","Count":0,"DeviceIDs":["nvidia.com/gpu=GPU-95f8f212-9131-df99-fd53-7535965197d7"]}]"#,
+            &owned_idx,
+            &owned_uuid,
+            &unowned_idx,
+            &unowned_uuid,
+        ));
+        assert!(!container_safe_to_stop_for_gpus(
+            "/custom-build-box",
+            "no",
+            "on:a12f7fb43b0c6859",
+            r#"[{"Driver":"cdi","Count":0,"DeviceIDs":["nvidia.com/gpu=GPU-95f8f212-9131-df99-fd53-7535965197d7"]}]"#,
+            &owned_idx,
+            &owned_uuid,
+            &unowned_idx,
+            &unowned_uuid,
+        ));
+        // Refused: container on unowned GPU 0 or attaching both GPUs or --gpus all.
+        assert!(!container_safe_to_stop_for_gpus(
+            "/cuteafd-coordinator-other",
+            "no",
+            "",
+            r#"[{"Driver":"cdi","Count":0,"DeviceIDs":["nvidia.com/gpu=GPU-fe5b6dd0-a77c-c8fb-6360-e1b9d9918ac0"]}]"#,
+            &owned_idx,
+            &owned_uuid,
+            &unowned_idx,
+            &unowned_uuid,
+        ));
+        assert!(!container_safe_to_stop_for_gpus(
+            "/cuteafd-coordinator-tp2",
+            "no",
+            "",
+            r#"[{"Driver":"cdi","Count":0,"DeviceIDs":["nvidia.com/gpu=GPU-95f8f212-9131-df99-fd53-7535965197d7","nvidia.com/gpu=0"]}]"#,
+            &owned_idx,
+            &owned_uuid,
+            &unowned_idx,
+            &unowned_uuid,
+        ));
+        assert!(!container_safe_to_stop_for_gpus(
+            "/cuteafd-coordinator-all",
+            "no",
+            "",
+            r#"[{"Driver":"nvidia","Count":-1,"DeviceIDs":null}]"#,
+            &owned_idx,
+            &owned_uuid,
+            &unowned_idx,
+            &unowned_uuid,
+        ));
+        // Refused: restart=always service container.
+        assert!(!container_safe_to_stop_for_gpus(
+            "/some-service",
+            "always",
+            "",
+            r#"[{"Driver":"cdi","Count":0,"DeviceIDs":["nvidia.com/gpu=GPU-95f8f212-9131-df99-fd53-7535965197d7"]}]"#,
+            &owned_idx,
+            &owned_uuid,
+            &unowned_idx,
+            &unowned_uuid,
+        ));
     }
 }

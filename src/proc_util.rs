@@ -299,7 +299,7 @@ fn scan_err(msg: String, e: &std::io::Error) -> anyhow::Error {
 /// Extract the innermost (deepest) lowercase 64-hex Docker container ID from `/proc/<pid>/cgroup`
 /// contents (matches cgroup v2 `docker-<64hex>.scope` and cgroup v1 `/docker/<64hex>`, including
 /// nested Docker-in-Docker paths like `/docker/<outer>/docker/<inner>`).
-fn extract_docker_container_id(cgroup: &str) -> Option<String> {
+pub(crate) fn extract_docker_container_id(cgroup: &str) -> Option<String> {
     let is_hex64 = |s: &str| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit());
     for line in cgroup.lines() {
         let path = line.splitn(3, ':').nth(2).unwrap_or(line);
@@ -1273,6 +1273,19 @@ pub fn process_group_exists(pgid: i32) -> bool {
         return true;
     }
     std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+}
+
+/// True iff at least one live (non-zombie) process currently belongs to process group `pgid`.
+/// Fast-paths `ESRCH` via `kill(-pgid, 0)` without scanning `/proc`; fails closed on `EPERM`.
+pub fn pgid_has_live_processes(pgid: i32) -> bool {
+    if pgid <= 1 {
+        return false;
+    }
+    let rc = unsafe { libc::kill(-pgid, 0) };
+    if rc != 0 {
+        return std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM);
+    }
+    !live_procs_in_pgid(pgid as i64).is_empty()
 }
 
 pub fn set_nice(increment: i32) {
