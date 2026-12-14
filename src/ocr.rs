@@ -2950,6 +2950,13 @@ fn is_git_ref_lock_race(stderr: &str) -> bool {
         || lower.contains("another git process seems to be running")
 }
 
+fn format_fetch_timeout_detail(total_budget: Duration) -> String {
+    format!(
+        "git fetch timed out after {}s total budget (pass --branch <repo>:<branch>, e.g. third_party/sparkinfer:<branch>, to target the owning repo directly)",
+        total_budget.as_secs().max(1)
+    )
+}
+
 fn run_git_fetch_refspec_bounded(
     repo: &Path,
     remote: &str,
@@ -2963,19 +2970,13 @@ fn run_git_fetch_refspec_bounded(
         let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
             return GitFetchOutcome::Failed {
                 remote: remote.to_string(),
-                detail: format!(
-                    "git fetch timed out after {}s total budget",
-                    total_budget.as_secs().max(1)
-                ),
+                detail: format_fetch_timeout_detail(total_budget),
             };
         };
         if remaining.is_zero() {
             return GitFetchOutcome::Failed {
                 remote: remote.to_string(),
-                detail: format!(
-                    "git fetch timed out after {}s total budget",
-                    total_budget.as_secs().max(1)
-                ),
+                detail: format_fetch_timeout_detail(total_budget),
             };
         }
 
@@ -3064,7 +3065,7 @@ fn run_git_fetch_refspec_bounded(
             crate::jobs::BoundedSshOutcome::TimedOut => {
                 return GitFetchOutcome::Failed {
                     remote: remote.to_string(),
-                    detail: format!("git fetch timed out after {}s", total_budget.as_secs().max(1)),
+                    detail: format_fetch_timeout_detail(total_budget),
                 };
             }
             crate::jobs::BoundedSshOutcome::Interrupted(_) => {
@@ -3620,37 +3621,12 @@ fn resolve_exact_git_review_target_with_deadline(
     }
 
     // Pass 2: at least one commit is missing locally -> bounded fetch in the matching repo.
-    let mut tier_commit_hint = Vec::new();
-    let mut tier_branch_hint = Vec::new();
-    let mut tier_rest = Vec::new();
-    for cand in &repos {
-        let has_base =
-            git_rev_parse_commit(&cand.repo_dir, &base).as_deref() == Some(base.as_str());
-        let has_head =
-            git_rev_parse_commit(&cand.repo_dir, &head).as_deref() == Some(head.as_str());
-        if has_base || has_head {
-            tier_commit_hint.push(cand);
-        } else if parsed_branch
-            .as_ref()
-            .is_some_and(|sp| repo_has_local_branch_ref(&cand.repo_dir, sp))
-        {
-            tier_branch_hint.push(cand);
-        } else {
-            tier_rest.push(cand);
-        }
-    }
+    let ordered = order_candidate_repos(&repos, parsed_branch.as_ref(), &[&base, &head]);
 
     let mut fetch_failures: Vec<String> = Vec::new();
-    for cand in tier_commit_hint
-        .into_iter()
-        .chain(tier_branch_hint)
-        .chain(tier_rest)
-    {
+    for cand in ordered {
         if Instant::now() >= deadline {
-            fetch_failures.push(format!(
-                "git fetch timed out after {}s total budget",
-                total_budget.as_secs().max(1)
-            ));
+            fetch_failures.push(format_fetch_timeout_detail(total_budget));
             break;
         }
         let repo_dir = &cand.repo_dir;
@@ -3756,12 +3732,17 @@ pub(crate) struct ResolvedReviewHead {
     pub remote: Option<String>,
     pub head_sha: String,
     pub fetched_from_remote: bool,
+    pub warnings: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
 pub(crate) struct PreflightReviewHead {
     pub resolved: Option<ResolvedReviewHead>,
     pub warnings: Vec<String>,
+    /// Populated when explicit `--engine peer` degrades an unverified git target (fetch/network
+    /// outage, unknown external repo qualifier, or unresolvable target against configured remotes)
+    /// so callers can mark BOTH the review record and reviewer mail as unverified.
+    pub unverified_reason: Option<String>,
 }
 
 enum HeadResolveOutcome {
@@ -3823,6 +3804,131 @@ fn local_commit_matching_sha(repo: &Path, sha: &str) -> Option<String> {
     git_rev_parse_commit(repo, sha).filter(|parsed| sha_matches_expected(parsed, sha))
 }
 
+/// Order candidate repositories by locality signal:
+/// - Tier 0: repos already holding any of `priority_shas` locally (I5),
+/// - Tier 1: repos that already know `parsed_branch` locally (local or remote-tracking ref),
+/// - Tier 2: remaining candidate repos in discovery order.
+fn order_candidate_repos<'a>(
+    repos: &'a [CandidateRepo],
+    parsed_branch: Option<&ParsedBranchSpec>,
+    priority_shas: &[&str],
+) -> Vec<&'a CandidateRepo> {
+    let mut tier_sha = Vec::new();
+    let mut tier_branch = Vec::new();
+    let mut tier_rest = Vec::new();
+    for cand in repos {
+        if priority_shas
+            .iter()
+            .any(|sha| local_commit_matching_sha(&cand.repo_dir, sha).is_some())
+        {
+            tier_sha.push(cand);
+        } else if parsed_branch.is_some_and(|sp| repo_has_local_branch_ref(&cand.repo_dir, sp)) {
+            tier_branch.push(cand);
+        } else {
+            tier_rest.push(cand);
+        }
+    }
+    tier_sha
+        .into_iter()
+        .chain(tier_branch)
+        .chain(tier_rest)
+        .collect()
+}
+
+fn find_local_commit_in_repos(
+    repos: &[CandidateRepo],
+    parsed_branch: Option<&ParsedBranchSpec>,
+    sha: &str,
+    any_repo_has_remote: Option<&mut bool>,
+) -> Option<ResolvedReviewHead> {
+    let mut any_rem = false;
+    let mut found = None;
+    for cand in repos {
+        let remote_opt = if let Some(sp) = parsed_branch {
+            resolve_repo_remote_and_branch(&cand.repo_dir, sp).0
+        } else {
+            git_resolve_repo_remote(&cand.repo_dir, None, None)
+        };
+        if remote_opt.is_some() {
+            any_rem = true;
+        }
+        if let Some(parsed) = local_commit_matching_sha(&cand.repo_dir, sha) {
+            found = Some(ResolvedReviewHead {
+                repo_dir: cand.repo_dir.clone(),
+                base_hint: cand.base_hint.clone(),
+                remote: remote_opt,
+                head_sha: parsed,
+                fetched_from_remote: false,
+                warnings: Vec::new(),
+            });
+            break;
+        }
+    }
+    if let Some(flag) = any_repo_has_remote {
+        *flag |= any_rem;
+    }
+    found
+}
+
+#[allow(clippy::too_many_arguments)]
+fn fetch_sha_in_ordered_repos(
+    ws: &Workspace,
+    ordered_repos: &[&CandidateRepo],
+    sha: &str,
+    deadline: Instant,
+    total_budget: Duration,
+    skip_fetch_repos: &HashSet<PathBuf>,
+    any_repo_has_remote: Option<&mut bool>,
+    fetch_failures: &mut Vec<String>,
+) -> Option<ResolvedReviewHead> {
+    if !is_strict_commit_sha40(sha) {
+        return None;
+    }
+    let mut any_rem = false;
+    let mut found = None;
+    for cand in ordered_repos {
+        if skip_fetch_repos.contains(&cand.repo_dir) {
+            continue;
+        }
+        if Instant::now() >= deadline {
+            fetch_failures.push(format_fetch_timeout_detail(total_budget));
+            break;
+        }
+        let repo = &cand.repo_dir;
+        let repo_label = repo_display_label(ws, cand);
+        let remote_opt = git_resolve_repo_remote(repo, None, None);
+        if remote_opt.is_some() {
+            any_rem = true;
+        }
+        match git_fetch_sha_bounded(repo, remote_opt.as_deref(), sha, deadline, total_budget) {
+            GitFetchOutcome::Fetched { .. } => {
+                if let Some(parsed) = local_commit_matching_sha(repo, sha) {
+                    found = Some(ResolvedReviewHead {
+                        repo_dir: repo.clone(),
+                        base_hint: cand.base_hint.clone(),
+                        remote: remote_opt,
+                        head_sha: parsed,
+                        fetched_from_remote: true,
+                        warnings: Vec::new(),
+                    });
+                    break;
+                }
+            }
+            GitFetchOutcome::Failed { remote, detail } => {
+                fetch_failures.push(format!(
+                    "failed to fetch commit '{}' from remote '{}' in repo '{}': {}",
+                    sha, remote, repo_label, detail
+                ));
+            }
+            GitFetchOutcome::NoRemote | GitFetchOutcome::RefNotFound { .. } => {}
+        }
+    }
+    if let Some(flag) = any_repo_has_remote {
+        *flag |= any_rem;
+    }
+    found
+}
+
 /// Request-time branch/SHA resolution:
 /// - Fetches the target branch in the owning repo (one shared wall-clock deadline).
 /// - Without `--sha`: refuses unpushed local-ahead/diverged commits (I1), and stops immediately
@@ -3860,36 +3966,19 @@ fn resolve_review_head_for_request(
     let repos = filter_candidate_repos_by_branch(ws, parsed_branch.as_ref(), branch_opt)?;
 
     let mut any_repo_has_remote = false;
+    let mut known_branch_fetch_failures: Vec<String> = Vec::new();
     let mut sha_mismatches: Vec<String> = Vec::new();
     let mut fetch_failures: Vec<String> = Vec::new();
     let mut failed_repos: HashSet<PathBuf> = HashSet::new();
 
     // Branch-driven resolution (with optional expected SHA verification).
     if let Some(ref spec) = parsed_branch {
-        // Order candidates so:
-        //   Tier 0: repos that already hold the explicit `--sha` commit object locally (I5),
-        //   Tier 1: repos that already know the branch locally (local or tracking ref),
-        //   Tier 2: remaining candidate repos.
-        let mut tier_sha = Vec::new();
-        let mut tier_branch = Vec::new();
-        let mut tier_rest = Vec::new();
-        for cand in &repos {
-            let local_sha = sha_opt.and_then(|exp| local_commit_matching_sha(&cand.repo_dir, exp));
-            if local_sha.is_some() {
-                tier_sha.push((cand, local_sha));
-            } else if repo_has_local_branch_ref(&cand.repo_dir, spec) {
-                tier_branch.push((cand, None));
-            } else {
-                tier_rest.push((cand, None));
-            }
-        }
+        let priority_shas: Vec<&str> = sha_opt.into_iter().collect();
+        let ordered = order_candidate_repos(&repos, Some(spec), &priority_shas);
 
-        for (cand, local_sha_match) in tier_sha
-            .into_iter()
-            .chain(tier_branch)
-            .chain(tier_rest)
-        {
+        for cand in ordered {
             let repo = &cand.repo_dir;
+            let local_sha_match = sha_opt.and_then(|exp| local_commit_matching_sha(repo, exp));
             let repo_label = repo_display_label(ws, cand);
             let (remote_opt, bare_branch, explicit_remote_in_input) =
                 resolve_repo_remote_and_branch(repo, spec);
@@ -3914,15 +4003,28 @@ fn resolve_review_head_for_request(
             let (resolved_branch_sha, fetched_from_remote): (Option<String>, bool) =
                 match fetch_outcome {
                     GitFetchOutcome::Fetched { ref remote } => {
-                        // I1: without `--sha`, never silently leave out unpushed local commits
-                        // when local branch is ahead of or diverged from the fetched remote ref.
+                        // I1 + R2-N3: without `--sha`, never silently leave out unpushed local
+                        // commits (or ignore a stale local branch after a force-push elsewhere);
+                        // distinguish strictly ahead from diverged with actionable guidance.
                         if sha_opt.is_none() && !explicit_remote_in_input {
                             if let (Some(loc), Some(rem)) =
                                 (local_ref_sha.as_deref(), remote_ref_sha.as_deref())
                             {
                                 if loc != rem && !git_is_ancestor(repo, loc, rem) {
+                                    if git_is_ancestor(repo, rem, loc) {
+                                        bail!(
+                                            "local branch '{}' ({}) in repo '{}' is ahead of '{}/{}' ({}) (unpushed local commits); push first or pass --sha {}",
+                                            bare_branch,
+                                            loc,
+                                            repo_label,
+                                            remote,
+                                            bare_branch,
+                                            rem,
+                                            rem
+                                        );
+                                    }
                                     bail!(
-                                        "local branch '{}' ({}) in repo '{}' is ahead of or diverged from '{}/{}' ({}); push first or pass --sha {}",
+                                        "local branch '{}' ({}) in repo '{}' is not an ancestor of and has diverged from '{}/{}' ({}) (unpushed local commits or stale local branch after force-push); pass --sha {} to review the remote tip, or push/reset the local branch",
                                         bare_branch,
                                         loc,
                                         repo_label,
@@ -3962,6 +4064,7 @@ fn resolve_review_head_for_request(
                                 remote: remote_opt,
                                 head_sha: local_commit,
                                 fetched_from_remote: false,
+                                warnings: Vec::new(),
                             }));
                         } else {
                             (None, false)
@@ -3985,7 +4088,7 @@ fn resolve_review_head_for_request(
                                 }
                             } else {
                                 // I2: stop resolution immediately rather than falling through to
-                                // a same-named branch in another repo.
+                                // a same-named branch in another repo (hard failure even under --engine peer).
                                 bail!(
                                     "branch '{}' not found on remote '{}' for repo '{}' (only stale local tracking ref {} exists); pass --sha {} if you want to review that commit",
                                     bare_branch,
@@ -4004,6 +4107,7 @@ fn resolve_review_head_for_request(
                                 remote: remote_opt,
                                 head_sha: local_commit,
                                 fetched_from_remote: false,
+                                warnings: Vec::new(),
                             }));
                         } else {
                             // Unrelated repo that doesn't have this branch locally or on remote.
@@ -4041,18 +4145,24 @@ fn resolve_review_head_for_request(
                                         remote: remote_opt,
                                         head_sha: local_commit,
                                         fetched_from_remote: false,
+                                        warnings: Vec::new(),
                                     }));
                                 }
-                                fetch_failures.push(msg);
+                                if spec.repo_hint.is_some() {
+                                    known_branch_fetch_failures.push(msg);
+                                } else {
+                                    fetch_failures.push(msg);
+                                }
                                 continue;
                             } else {
                                 // N4: remote fetch failed while local ref is stale/different —
-                                // classify as fetch failure, NEVER as `GitTargetShaMismatchError`.
+                                // classify as fetch failure, NEVER as `GitTargetShaMismatchError`
+                                // (even if another repo has a same-named branch at a different SHA).
                                 let loc = remote_ref_sha
                                     .as_deref()
                                     .or(local_ref_sha.as_deref())
                                     .unwrap_or("-");
-                                fetch_failures.push(format!(
+                                known_branch_fetch_failures.push(format!(
                                     "{msg} (local ref is at {loc}, could not verify requested SHA '{exp}' against remote)"
                                 ));
                                 (None, false)
@@ -4087,12 +4197,27 @@ fn resolve_review_head_for_request(
                 }
             }
 
+            // R2-N1: if an earlier candidate repo (e.g. main repo) did not know the branch locally
+            // and its fetch failed before resolution succeeded in this repo, surface a clear warning
+            // naming both the failed repo and the chosen `<repo>:<branch>`.
+            let mut warnings = Vec::new();
+            if !fetch_failures.is_empty() && sha_opt.is_none() {
+                warnings.push(format!(
+                    "Resolved branch via '{}:{}' ({}) after fetch failed in another repo ({}); pass --branch <repo>:<branch> if another repo was intended.",
+                    repo_label,
+                    bare_branch,
+                    head_sha,
+                    fetch_failures.join("; ")
+                ));
+            }
+
             return Ok(HeadResolveOutcome::Resolved(ResolvedReviewHead {
                 repo_dir: repo.clone(),
                 base_hint: cand.base_hint.clone(),
                 remote: remote_opt,
                 head_sha,
                 fetched_from_remote,
+                warnings,
             }));
         }
 
@@ -4131,6 +4256,9 @@ fn resolve_review_head_for_request(
         }
     }
 
+    if let Some(msg) = known_branch_fetch_failures.into_iter().next() {
+        return Err(anyhow::Error::new(GitTargetFetchError(msg)));
+    }
     if let Some(msg) = sha_mismatches.into_iter().next() {
         return Err(anyhow::Error::new(GitTargetShaMismatchError(msg)));
     }
@@ -4153,65 +4281,20 @@ fn resolve_sha_in_repos(
     any_repo_has_remote: &mut bool,
     fetch_failures: &mut Vec<String>,
 ) -> Option<ResolvedReviewHead> {
-    // Pass 1: exact commit already present locally (commits are content-addressed).
-    for cand in repos {
-        let repo = &cand.repo_dir;
-        let remote_opt = git_resolve_repo_remote(repo, None, None);
-        if remote_opt.is_some() {
-            *any_repo_has_remote = true;
-        }
-        if let Some(parsed) = local_commit_matching_sha(repo, exp) {
-            return Some(ResolvedReviewHead {
-                repo_dir: repo.clone(),
-                base_hint: cand.base_hint.clone(),
-                remote: remote_opt,
-                head_sha: parsed,
-                fetched_from_remote: false,
-            });
-        }
+    if let Some(local) = find_local_commit_in_repos(repos, None, exp, Some(any_repo_has_remote)) {
+        return Some(local);
     }
-    // Pass 2: if full 40-hex SHA is missing locally, try bounded fetch-by-SHA within the shared deadline.
-    if is_strict_commit_sha40(exp) {
-        for cand in repos {
-            if skip_fetch_repos.contains(&cand.repo_dir) {
-                continue;
-            }
-            if Instant::now() >= deadline {
-                fetch_failures.push(format!(
-                    "git fetch timed out after {}s total budget",
-                    total_budget.as_secs().max(1)
-                ));
-                break;
-            }
-            let repo = &cand.repo_dir;
-            let repo_label = repo_display_label(ws, cand);
-            let remote_opt = git_resolve_repo_remote(repo, None, None);
-            if remote_opt.is_some() {
-                *any_repo_has_remote = true;
-            }
-            match git_fetch_sha_bounded(repo, remote_opt.as_deref(), exp, deadline, total_budget) {
-                GitFetchOutcome::Fetched { .. } => {
-                    if let Some(parsed) = local_commit_matching_sha(repo, exp) {
-                        return Some(ResolvedReviewHead {
-                            repo_dir: repo.clone(),
-                            base_hint: cand.base_hint.clone(),
-                            remote: remote_opt,
-                            head_sha: parsed,
-                            fetched_from_remote: true,
-                        });
-                    }
-                }
-                GitFetchOutcome::Failed { remote, detail } => {
-                    fetch_failures.push(format!(
-                        "failed to fetch commit '{}' from remote '{}' in repo '{}': {}",
-                        exp, remote, repo_label, detail
-                    ));
-                }
-                GitFetchOutcome::NoRemote | GitFetchOutcome::RefNotFound { .. } => {}
-            }
-        }
-    }
-    None
+    let ordered: Vec<&CandidateRepo> = repos.iter().collect();
+    fetch_sha_in_ordered_repos(
+        ws,
+        &ordered,
+        exp,
+        deadline,
+        total_budget,
+        skip_fetch_repos,
+        Some(any_repo_has_remote),
+        fetch_failures,
+    )
 }
 
 /// OCR dispatch-time resolution when `rv.head_sha` is already pinned (I3):
@@ -4242,37 +4325,12 @@ fn resolve_pinned_head_for_dispatch(
     let repos = filter_candidate_repos_by_branch(ws, parsed_branch.as_ref(), branch_opt)?;
 
     // Pass 1: pinned commit already present locally — zero network calls, never re-check branch tip!
-    for cand in &repos {
-        if let Some(parsed) = local_commit_matching_sha(&cand.repo_dir, sha) {
-            let remote = if let Some(ref sp) = parsed_branch {
-                resolve_repo_remote_and_branch(&cand.repo_dir, sp).0
-            } else {
-                git_resolve_repo_remote(&cand.repo_dir, None, None)
-            };
-            return Ok(ResolvedReviewHead {
-                repo_dir: cand.repo_dir.clone(),
-                base_hint: cand.base_hint.clone(),
-                remote,
-                head_sha: parsed,
-                fetched_from_remote: false,
-            });
-        }
+    if let Some(local) = find_local_commit_in_repos(&repos, parsed_branch.as_ref(), sha, None) {
+        return Ok(local);
     }
 
     // Pass 2: pinned commit missing locally -> fetch branch (and/or SHA) within the shared deadline.
-    let mut tier_branch = Vec::new();
-    let mut tier_rest = Vec::new();
-    for cand in &repos {
-        if parsed_branch
-            .as_ref()
-            .is_some_and(|sp| repo_has_local_branch_ref(&cand.repo_dir, sp))
-        {
-            tier_branch.push(cand);
-        } else {
-            tier_rest.push(cand);
-        }
-    }
-    let ordered: Vec<&CandidateRepo> = tier_branch.into_iter().chain(tier_rest).collect();
+    let ordered = order_candidate_repos(&repos, parsed_branch.as_ref(), &[]);
 
     let mut branch_tips_missing_sha: Vec<String> = Vec::new();
     let mut branch_repo_fetch_failures: Vec<String> = Vec::new();
@@ -4282,10 +4340,7 @@ fn resolve_pinned_head_for_dispatch(
     if let Some(ref spec) = parsed_branch {
         for cand in &ordered {
             if Instant::now() >= deadline {
-                other_fetch_failures.push(format!(
-                    "git fetch timed out after {}s total budget",
-                    total_budget.as_secs().max(1)
-                ));
+                other_fetch_failures.push(format_fetch_timeout_detail(total_budget));
                 break;
             }
             let repo = &cand.repo_dir;
@@ -4307,6 +4362,7 @@ fn resolve_pinned_head_for_dispatch(
                     remote: remote_opt,
                     head_sha: parsed,
                     fetched_from_remote: matches!(outcome, GitFetchOutcome::Fetched { .. }),
+                    warnings: Vec::new(),
                 });
             }
             match outcome {
@@ -4342,42 +4398,17 @@ fn resolve_pinned_head_for_dispatch(
         }
     }
 
-    if is_strict_commit_sha40(sha) {
-        for cand in &ordered {
-            if failed_repos.contains(&cand.repo_dir) {
-                continue;
-            }
-            if Instant::now() >= deadline {
-                other_fetch_failures.push(format!(
-                    "git fetch timed out after {}s total budget",
-                    total_budget.as_secs().max(1)
-                ));
-                break;
-            }
-            let repo = &cand.repo_dir;
-            let repo_label = repo_display_label(ws, cand);
-            let remote_opt = git_resolve_repo_remote(repo, None, None);
-            match git_fetch_sha_bounded(repo, remote_opt.as_deref(), sha, deadline, total_budget) {
-                GitFetchOutcome::Fetched { .. } => {
-                    if let Some(parsed) = local_commit_matching_sha(repo, sha) {
-                        return Ok(ResolvedReviewHead {
-                            repo_dir: repo.clone(),
-                            base_hint: cand.base_hint.clone(),
-                            remote: remote_opt,
-                            head_sha: parsed,
-                            fetched_from_remote: true,
-                        });
-                    }
-                }
-                GitFetchOutcome::Failed { remote, detail } => {
-                    other_fetch_failures.push(format!(
-                        "failed to fetch commit '{}' from remote '{}' in repo '{}': {}",
-                        sha, remote, repo_label, detail
-                    ));
-                }
-                GitFetchOutcome::NoRemote | GitFetchOutcome::RefNotFound { .. } => {}
-            }
-        }
+    if let Some(resolved) = fetch_sha_in_ordered_repos(
+        ws,
+        &ordered,
+        sha,
+        deadline,
+        total_budget,
+        &failed_repos,
+        None,
+        &mut other_fetch_failures,
+    ) {
+        return Ok(resolved);
     }
 
     if let Some(msg) = branch_repo_fetch_failures.into_iter().next() {
@@ -4403,7 +4434,8 @@ fn resolve_pinned_head_for_dispatch(
 /// - Fails closed on genuine SHA mismatch, unpushed local-ahead/diverged branch without `--sha`
 ///   (I1), stale deleted tracking ref without `--sha` (I2), and invalid branch ref syntax (N5).
 /// - Under explicit `--engine peer`, degrades pure remote network/fetch errors (I5) and
-///   unconfigured external repo qualifiers (N3) into warnings so manual peer reviews proceed.
+///   unconfigured external repo qualifiers (N3) into warnings + `unverified_reason` so manual
+///   peer reviews proceed while clearly informing both the review record and reviewer mail (R2-I2).
 /// - Refreshes the resolving repo's default base ref best-effort within the same deadline when a
 ///   branch was fetched so subsequent OCR dispatch requires zero network fetches.
 pub(crate) fn preflight_review_git_head(
@@ -4446,9 +4478,11 @@ fn preflight_review_git_head_with_timeout(
                     );
                 }
             }
+            let warnings = resolved.warnings.clone();
             Ok(PreflightReviewHead {
                 resolved: Some(resolved),
-                warnings: Vec::new(),
+                warnings,
+                unverified_reason: None,
             })
         }
         Ok(HeadResolveOutcome::NotFound {
@@ -4464,9 +4498,23 @@ fn preflight_review_git_head_with_timeout(
                     sha_raw
                 );
             }
+            if engine_pref == "peer" && any_repo_has_remote {
+                let reason = format!(
+                    "could not resolve review git target (branch={:?}, sha={:?}) in main repo or submodules",
+                    branch_raw, sha_raw
+                );
+                return Ok(PreflightReviewHead {
+                    resolved: None,
+                    warnings: vec![format!(
+                        "Target not verified under --engine peer: {reason}; fetch before reviewing."
+                    )],
+                    unverified_reason: Some(reason),
+                });
+            }
             Ok(PreflightReviewHead {
                 resolved: None,
                 warnings: Vec::new(),
+                unverified_reason: None,
             })
         }
         Err(e) => {
@@ -4474,9 +4522,13 @@ fn preflight_review_git_head_with_timeout(
                 && (e.downcast_ref::<GitTargetFetchError>().is_some()
                     || e.downcast_ref::<UnknownRepoQualifierError>().is_some())
             {
+                let reason = e.to_string();
                 Ok(PreflightReviewHead {
                     resolved: None,
-                    warnings: vec![format!("Git preflight skipped under --engine peer: {e}")],
+                    warnings: vec![format!(
+                        "Target not verified under --engine peer: {reason}; fetch before reviewing."
+                    )],
+                    unverified_reason: Some(reason),
                 })
             } else {
                 Err(e)
@@ -14251,6 +14303,18 @@ model = "sol"
             base_sha: Option<&str>,
             engine: &str,
         ) -> Result<review::RequestReviewResult> {
+            self.req_full(None, branch, head_sha, base_sha, engine, false)
+        }
+
+        fn req_full(
+            &self,
+            merge_id: Option<i64>,
+            branch: Option<&str>,
+            head_sha: Option<&str>,
+            base_sha: Option<&str>,
+            engine: &str,
+            send_mail: bool,
+        ) -> Result<review::RequestReviewResult> {
             review::request_review(
                 &self.ws,
                 &self.conn,
@@ -14259,7 +14323,7 @@ model = "sol"
                     author_peer: "claude",
                     reviewer_spec: "codex",
                     requested_tier: "standard",
-                    merge_id: None,
+                    merge_id,
                     item_id: None,
                     branch,
                     head_sha,
@@ -14267,7 +14331,7 @@ model = "sol"
                     artifact_path: None,
                     summary: "test review",
                     engine,
-                    send_mail: false,
+                    send_mail,
                     no_probe: true,
                 },
             )
@@ -14402,7 +14466,8 @@ model = "sol"
         for engine in ["auto", "peer"] {
             let ahead_err = env.req(Some("work/agy/main-feat"), None, None, engine).unwrap_err();
             let msg = ahead_err.to_string();
-            assert!(msg.contains("ahead of or diverged"), "expected I1 refusal for engine={engine}: {msg}");
+            assert!(msg.contains("is ahead of"), "expected ahead I1 refusal for engine={engine}: {msg}");
+            assert!(msg.contains("unpushed local commits"), "expected ahead explanation: {msg}");
             assert!(msg.contains(&sha_local_c3), "must report local SHA: {msg}");
             assert!(msg.contains(&sha_c2), "must report remote SHA: {msg}");
             assert!(msg.contains("push first or pass --sha"), "must give actionable hint: {msg}");
@@ -14412,14 +14477,27 @@ model = "sol"
         let pinned_rem = env.req(Some("work/agy/main-feat"), Some(&sha_c2), None, "auto").unwrap();
         assert_eq!(pinned_rem.reviews[0].head_sha.as_deref(), Some(sha_c2.as_str()));
 
-        // 4. I1: Local branch DIVERGED from remote (remote advances to C2b while local has C3) ->
-        //    omitted `--sha` fails closed!
+        // 4. I1 + R2-N3: Local branch DIVERGED from remote (remote advances/force-pushes to C2b
+        //    while local has C3) -> omitted `--sha` fails closed, distinguishes diverged from ahead,
+        //    mentions force-push, and suggests `--sha <remote>` first!
         let sha_c2b = SubmoduleTestEnv::commit_file(&env.main_pusher, "remote_div.rs", "pub fn r() {}\n", "c2b");
         SubmoduleTestEnv::git(&env.main_pusher, &["push", "-q", "origin", "work/agy/main-feat"]);
         let div_err = env.req(Some("work/agy/main-feat"), None, None, "auto").unwrap_err();
-        assert!(div_err.to_string().contains("ahead of or diverged"), "{div_err}");
-        assert!(div_err.to_string().contains(&sha_local_c3), "{div_err}");
-        assert!(div_err.to_string().contains(&sha_c2b), "{div_err}");
+        let div_msg = div_err.to_string();
+        assert!(div_msg.contains("not an ancestor of and has diverged"), "{div_msg}");
+        assert!(div_msg.contains("force-push"), "must mention force-push possibility: {div_msg}");
+        assert!(div_msg.contains(&sha_local_c3), "{div_msg}");
+        assert!(div_msg.contains(&sha_c2b), "{div_msg}");
+        let sha_hint_pos = div_msg
+            .find(&format!("pass --sha {sha_c2b}"))
+            .expect("must suggest --sha <remote>");
+        let push_hint_pos = div_msg
+            .find("push/reset")
+            .expect("must mention push/reset");
+        assert!(
+            sha_hint_pos < push_hint_pos,
+            "diverged error must suggest --sha <remote> before push/reset: {div_msg}"
+        );
 
         // 5. Local-only unpushed branch (`RefNotFound` on origin) still resolves cleanly.
         SubmoduleTestEnv::git(&env.ws_root, &["checkout", "-b", "work/agy/local-only"]);
@@ -14454,26 +14532,103 @@ model = "sol"
         assert!(err.to_string().contains("failed to fetch branch 'work/shared-name'"), "{err}");
         assert!(!err.to_string().contains(&sub_sha), "must not reference submodule commit: {err}");
 
-        // Even under `--engine peer`, must warn about main-repo fetch failure and NEVER substitute `sub_sha`!
-        let peer_res = env.req(Some("work/shared-name"), None, None, "peer").unwrap();
+        // Even under `--engine peer`, must warn about main-repo fetch failure, NEVER substitute `sub_sha`,
+        // AND surface `Target not verified:` in BOTH the persisted review record and reviewer mail (R2-I2)!
+        let peer_res = env
+            .req_full(None, Some("work/shared-name"), None, None, "peer", true)
+            .unwrap();
         assert_eq!(peer_res.reviews[0].head_sha, None, "must never silently store submodule SHA");
         assert!(
             peer_res.warnings.iter().any(|w| w.contains("failed to fetch branch 'work/shared-name'")),
             "expected fetch warning: {:?}",
             peer_res.warnings
         );
+        assert!(
+            peer_res.reviews[0].summary.contains("Target not verified:")
+                && peer_res.reviews[0].summary.contains("failed to fetch branch 'work/shared-name'"),
+            "R2-I2: review record must record unverified target: {}",
+            peer_res.reviews[0].summary
+        );
+        let inbox1 = crate::mail::inbox(&env.conn, "codex", false, 10).unwrap();
+        assert!(
+            inbox1
+                .iter()
+                .any(|m| m.body.contains("Target not verified:")
+                    && m.body.contains("failed to fetch branch 'work/shared-name'")),
+            "R2-I2: reviewer mail must include Target not verified banner: {:?}",
+            inbox1
+        );
 
-        // 2. I2 (deleted remote branch with stale tracking ref in main repo):
+        // R2-I2 with unchecked/made-up `--sha` during fetch outage: mark SHA `[unverified]` in mail
+        // and include `Target not verified:` in both record and mail.
+        let fake_sha = "1234567890";
+        let peer_fake_sha = env
+            .req_full(
+                None,
+                Some("work/shared-name"),
+                Some(fake_sha),
+                None,
+                "peer",
+                true,
+            )
+            .unwrap();
+        assert_eq!(peer_fake_sha.reviews[0].head_sha.as_deref(), Some(fake_sha));
+        assert!(
+            peer_fake_sha.reviews[0].summary.contains("Target not verified:"),
+            "R2-I2: review record with unverified --sha must note unverified: {}",
+            peer_fake_sha.reviews[0].summary
+        );
+        let inbox2 = crate::mail::inbox(&env.conn, "codex", false, 10).unwrap();
+        assert!(
+            inbox2
+                .iter()
+                .any(|m| m.body.contains("1234567890 [unverified]")
+                    && m.body.contains("Target not verified:")),
+            "R2-I2: reviewer mail must flag unverified --sha: {:?}",
+            inbox2
+        );
+
+        // R2-N1: when main repo does NOT know a branch locally and its fetch fails, resolving via a
+        // submodule branch still succeeds AND emits a clear warning naming both the failed repo and
+        // the chosen `<submodule>:<branch>`.
+        SubmoduleTestEnv::git(&env.sub_pusher, &["checkout", "-b", "work/n1-sub-only"]);
+        let n1_sub_sha =
+            SubmoduleTestEnv::commit_file(&env.sub_pusher, "n1.py", "N1 = 1\n", "n1 sub");
+        SubmoduleTestEnv::git(
+            &env.sub_pusher,
+            &["push", "-q", "-u", "origin", "work/n1-sub-only"],
+        );
+        let n1_res = env.req(Some("work/n1-sub-only"), None, None, "auto").unwrap();
+        assert_eq!(n1_res.reviews[0].head_sha.as_deref(), Some(n1_sub_sha.as_str()));
+        assert!(
+            n1_res.warnings.iter().any(|w| {
+                w.contains("third_party/sparkinfer:work/n1-sub-only")
+                    && w.contains("failed to fetch branch 'work/n1-sub-only'")
+            }),
+            "R2-N1: expected warning naming chosen submodule:branch and failed main fetch: {:?}",
+            n1_res.warnings
+        );
+
+        // 2. I2 + R2-I2 (deleted remote branch with stale tracking ref in main repo):
         //    Restore main remote, delete `work/shared-name` on main remote (ws_root retains stale tracking ref).
-        //    Without `--sha`, MUST stop at main repo and NEVER fall through to submodule's `sub_sha`!
+        //    Without `--sha`, MUST remain a HARD FAILURE under BOTH `auto` AND `--engine peer` and
+        //    NEVER fall through to submodule's `sub_sha`!
         SubmoduleTestEnv::git(&env.ws_root, &["remote", "set-url", "origin", &env.main_bare.to_string_lossy()]);
         SubmoduleTestEnv::git(&env.main_pusher, &["push", "-q", "origin", "--delete", "work/shared-name"]);
 
-        let deleted_err = env.req(Some("work/shared-name"), None, None, "auto").unwrap_err();
-        let dmsg = deleted_err.to_string();
-        assert!(dmsg.contains(&main_sha), "must cite main repo's stale tracking ref {main_sha}: {dmsg}");
-        assert!(dmsg.contains("not found on remote"), "{dmsg}");
-        assert!(!dmsg.contains(&sub_sha), "must not fall through to submodule commit: {dmsg}");
+        for engine in ["auto", "peer"] {
+            let deleted_err = env.req(Some("work/shared-name"), None, None, engine).unwrap_err();
+            let dmsg = deleted_err.to_string();
+            assert!(
+                dmsg.contains(&main_sha),
+                "engine={engine} must cite main repo's stale tracking ref {main_sha}: {dmsg}"
+            );
+            assert!(dmsg.contains("not found on remote"), "engine={engine}: {dmsg}");
+            assert!(
+                !dmsg.contains(&sub_sha),
+                "engine={engine} must not fall through to submodule commit: {dmsg}"
+            );
+        }
     }
 
     #[test]
@@ -14641,12 +14796,18 @@ model = "sol"
         //    and warns + succeeds on explicit `--engine peer`!
         let n3_auto = env.req(Some("fitq:work/codex/fitq701"), None, None, "auto").unwrap_err();
         assert!(n3_auto.downcast_ref::<UnknownRepoQualifierError>().is_some(), "{n3_auto}");
-        let n3_peer = env.req(Some("fitq:work/codex/fitq701"), None, None, "peer").unwrap();
+        let n3_peer = env.req_full(None, Some("fitq:work/codex/fitq701"), None, None, "peer", true).unwrap();
         assert_eq!(n3_peer.reviews[0].branch.as_deref(), Some("fitq:work/codex/fitq701"));
         assert!(
             n3_peer.warnings.iter().any(|w| w.contains("unknown repository qualifier 'fitq'")),
             "expected N3 warning: {:?}",
             n3_peer.warnings
+        );
+        assert!(
+            n3_peer.reviews[0].summary.contains("Target not verified:")
+                && n3_peer.reviews[0].summary.contains("unknown repository qualifier 'fitq'"),
+            "R2-I2: unknown repo qualifier under --engine peer must mark review unverified: {}",
+            n3_peer.reviews[0].summary
         );
 
         // 4. N4: remote fetch outage when local tracking ref is stale (`main_c1`) and request asks
@@ -14698,9 +14859,240 @@ model = "sol"
         let elapsed = start.elapsed();
         assert!(timeout_err.to_string().contains("timed out"), "{timeout_err}");
         assert!(
+            timeout_err.to_string().contains("--branch <repo>:<branch>")
+                && timeout_err.to_string().contains("third_party/sparkinfer:<branch>"),
+            "R2-N2: timeout error must hint --branch <repo>:<branch>: {timeout_err}"
+        );
+        assert!(
             elapsed < Duration::from_secs(3),
             "2 hanging remotes must share ONE 1s deadline (took {:?}, not 2×)",
             elapsed
+        );
+
+        // R2-N2 on `--base` path as well: when main remote hangs and commits are missing locally,
+        // timeout error must include the concrete `--branch <repo>:<branch>` qualifier hint.
+        let exact_timeout = resolve_exact_git_review_target_with_deadline(
+            &env.ws,
+            "1111111111111111111111111111111111111111",
+            "2222222222222222222222222222222222222222",
+            Some("work/does-not-exist-locally"),
+            Instant::now() + Duration::from_secs(1),
+            Duration::from_secs(1),
+        )
+        .unwrap_err();
+        assert!(
+            exact_timeout.to_string().contains("--branch <repo>:<branch>")
+                && exact_timeout.to_string().contains("third_party/sparkinfer:<branch>"),
+            "R2-N2: --base timeout must hint --branch <repo>:<branch>: {exact_timeout}"
+        );
+    }
+
+    #[test]
+    fn test_merge_followup_review_resolves_new_tip_and_updates_merge_head_sha() {
+        let env = SubmoduleTestEnv::new(false, false);
+
+        // Push `c1` on submodule branch `work/claude/r2-merge-fix`.
+        SubmoduleTestEnv::git(&env.sub_pusher, &["checkout", "-b", "work/claude/r2-merge-fix"]);
+        let sha_c1 = SubmoduleTestEnv::commit_file(&env.sub_pusher, "m.py", "V = 1\n", "c1");
+        SubmoduleTestEnv::git(
+            &env.sub_pusher,
+            &["push", "-q", "-u", "origin", "work/claude/r2-merge-fix"],
+        );
+
+        // Enqueue merge at `c1` (simulating `merge enqueue --reviewer codex` without `--sha`).
+        let pre1 = review::preflight_merge_review(
+            &env.ws,
+            &env.conn,
+            "claude",
+            "codex",
+            "standard",
+            Some("work/claude/r2-merge-fix"),
+            None,
+            "auto",
+            true,
+        )
+        .unwrap();
+        assert_eq!(pre1.resolved_sha.as_deref(), Some(sha_c1.as_str()));
+        let mg = crate::merge::enqueue_merge_with_options(
+            &env.conn,
+            None,
+            "work/claude/r2-merge-fix",
+            "dev",
+            pre1.resolved_sha.as_deref(),
+            "claude",
+            "standard",
+            None,
+            false,
+            "initial merge",
+            None,
+        )
+        .unwrap();
+        assert_eq!(mg.head_sha.as_deref(), Some(sha_c1.as_str()));
+        let r1 = review::attach_or_request_merge_review_with_preflight(
+            &env.ws,
+            &env.conn,
+            review::RequestReviewInput {
+                kind: "code",
+                author_peer: "claude",
+                reviewer_spec: "codex",
+                requested_tier: "standard",
+                merge_id: Some(mg.id),
+                item_id: None,
+                branch: Some("work/claude/r2-merge-fix"),
+                head_sha: pre1.resolved_sha.as_deref(),
+                base_sha: None,
+                artifact_path: None,
+                summary: "R1 review",
+                engine: "auto",
+                send_mail: false,
+                no_probe: true,
+            },
+            Some(&pre1),
+        )
+        .unwrap()
+        .review
+        .unwrap();
+        assert_eq!(r1.head_sha.as_deref(), Some(sha_c1.as_str()));
+
+        // Reviewer requests changes at c1; author pushes fix c2.
+        review::submit_review(
+            &env.ws,
+            &env.conn,
+            review::SubmitReviewInput {
+                id: r1.id,
+                actor: "codex",
+                verdict: "changes_requested",
+                actual_tier: Some("standard"),
+                blockers_count: 0,
+                important_count: 1,
+                nits_count: 0,
+                summary: "Fix bug",
+                report_path: None,
+                send_mail: false,
+            },
+        )
+        .unwrap();
+
+        let sha_c2 = SubmoduleTestEnv::commit_file(&env.sub_pusher, "m.py", "V = 2\n", "c2 fix");
+        SubmoduleTestEnv::git(&env.sub_pusher, &["push", "-q", "origin", "work/claude/r2-merge-fix"]);
+
+        // (a) R2-I1: `review request --merge M` WITHOUT `--sha` (and without `--branch`) MUST
+        //     resolve freshly fetched tip `c2` (NOT fail against stale `M.head_sha = c1`),
+        //     review `c2`, AND update `merges.head_sha` to `c2`!
+        let r2 = env
+            .req_full(Some(mg.id), None, None, None, "auto", false)
+            .unwrap();
+        assert_eq!(r2.reviews[0].round, 2);
+        assert_eq!(r2.reviews[0].head_sha.as_deref(), Some(sha_c2.as_str()));
+        let target2 = resolve_git_review_target(&env.ws, &r2.reviews[0]).unwrap();
+        assert_eq!(target2.head_ref, sha_c2);
+        assert_eq!(
+            crate::merge::get_merge(&env.conn, mg.id)
+                .unwrap()
+                .head_sha
+                .as_deref(),
+            Some(sha_c2.as_str()),
+            "R2-I1: merges.head_sha must advance to c2 on follow-up review without --sha"
+        );
+
+        // (b) R2-I1: Push fix `c3` and call `review request --merge M --sha <c3_abbrev>` ->
+        //     succeeds, expands to canonical 40-hex `c3`, AND updates `merges.head_sha` to `c3`!
+        let sha_c3 = SubmoduleTestEnv::commit_file(&env.sub_pusher, "m.py", "V = 3\n", "c3 fix");
+        SubmoduleTestEnv::git(&env.sub_pusher, &["push", "-q", "origin", "work/claude/r2-merge-fix"]);
+        let r3 = env
+            .req_full(Some(mg.id), None, Some(&sha_c3[..10]), None, "auto", false)
+            .unwrap();
+        assert_eq!(r3.reviews[0].round, 3);
+        assert_eq!(r3.reviews[0].head_sha.as_deref(), Some(sha_c3.as_str()));
+        assert_eq!(
+            crate::merge::get_merge(&env.conn, mg.id)
+                .unwrap()
+                .head_sha
+                .as_deref(),
+            Some(sha_c3.as_str()),
+            "R2-I1: merges.head_sha must advance to canonical 40-hex c3 on follow-up review with --sha"
+        );
+
+        // (c) Explicit stale `--sha c1` still fails closed on BOTH `review request --merge` and
+        //     `merge enqueue --reviewer` without mutating `merges.head_sha`!
+        let stale_rev_err = env
+            .req_full(Some(mg.id), None, Some(&sha_c1), None, "auto", false)
+            .unwrap_err();
+        assert!(stale_rev_err.downcast_ref::<GitTargetShaMismatchError>().is_some(), "{stale_rev_err}");
+        let stale_enq_err = review::preflight_merge_review(
+            &env.ws,
+            &env.conn,
+            "claude",
+            "codex",
+            "standard",
+            Some("work/claude/r2-merge-fix"),
+            Some(&sha_c1),
+            "auto",
+            true,
+        )
+        .unwrap_err();
+        assert!(stale_enq_err.downcast_ref::<GitTargetShaMismatchError>().is_some(), "{stale_enq_err}");
+        assert_eq!(
+            crate::merge::get_merge(&env.conn, mg.id)
+                .unwrap()
+                .head_sha
+                .as_deref(),
+            Some(sha_c3.as_str())
+        );
+
+        // (d) R2-N4 + R2-I2: break submodule remote -> `preflight_merge_review` fails with
+        //     actionable hint (`enqueue without --reviewer` + `--engine peer`), and
+        //     `review request --merge M --engine peer` (no `--sha`) does NOT inherit stale c3,
+        //     does NOT clobber `merges.head_sha`, and puts `Target not verified:` in review + mail!
+        let dead_sub = env.tmp.path().join("dead-sub-n4.git");
+        SubmoduleTestEnv::git(
+            &env.sub_checkout,
+            &["remote", "set-url", "origin", &dead_sub.to_string_lossy()],
+        );
+        let n4_err = review::preflight_merge_review(
+            &env.ws,
+            &env.conn,
+            "claude",
+            "codex",
+            "standard",
+            Some("work/claude/r2-merge-fix"),
+            None,
+            "auto",
+            true,
+        )
+        .unwrap_err();
+        assert!(n4_err.downcast_ref::<GitTargetFetchError>().is_some(), "{n4_err}");
+        let n4_msg = n4_err.to_string();
+        assert!(
+            n4_msg.contains("enqueue without --reviewer") && n4_msg.contains("--engine peer"),
+            "R2-N4: outage error must include actionable hint: {n4_msg}"
+        );
+
+        let r4_peer = env
+            .req_full(Some(mg.id), None, None, None, "peer", true)
+            .unwrap();
+        assert_eq!(
+            r4_peer.reviews[0].head_sha, None,
+            "degraded --engine peer follow-up must not silently inherit stale merges.head_sha"
+        );
+        assert!(
+            r4_peer.reviews[0].summary.contains("Target not verified:"),
+            "degraded --engine peer follow-up must record Target not verified: {}",
+            r4_peer.reviews[0].summary
+        );
+        assert_eq!(
+            crate::merge::get_merge(&env.conn, mg.id)
+                .unwrap()
+                .head_sha
+                .as_deref(),
+            Some(sha_c3.as_str()),
+            "degraded --engine peer must not clobber merges.head_sha"
+        );
+        let inbox = crate::mail::inbox(&env.conn, "codex", false, 10).unwrap();
+        assert!(
+            inbox.iter().any(|m| m.body.contains("Target not verified:")),
+            "degraded --engine peer mail must contain Target not verified: {:?}",
+            inbox
         );
     }
 

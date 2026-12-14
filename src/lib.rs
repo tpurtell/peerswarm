@@ -1717,7 +1717,7 @@ pub fn run(cli: Cli) -> Result<i32> {
                     let base_branch = base.unwrap_or_else(|| ws.config.project.integration_branch.clone());
                     let mut warnings: Vec<String> = Vec::new();
                     let mut effective_sha = sha.clone();
-                    let mut review_preflight_done = false;
+                    let mut review_preflight: Option<review::MergeReviewPreflight> = None;
                     if let Some(rev_spec) = reviewer.as_deref() {
                         // Validate merge options and run git/review preflight BEFORE inserting the
                         // merge row so a refused preflight never leaves an orphan `pending` merge
@@ -1735,11 +1735,11 @@ pub fn run(cli: Cli) -> Result<i32> {
                             "auto",
                             false,
                         )?;
-                        if let Some(resolved_sha) = pre.resolved_sha {
-                            effective_sha = Some(resolved_sha);
+                        if let Some(ref resolved_sha) = pre.resolved_sha {
+                            effective_sha = Some(resolved_sha.clone());
                         }
-                        warnings.extend(pre.warnings);
-                        review_preflight_done = true;
+                        warnings.extend(pre.warnings.iter().cloned());
+                        review_preflight = Some(pre);
                     }
                     let mut m = merge::enqueue_merge_with_options(
                         &conn,
@@ -1778,7 +1778,7 @@ pub fn run(cli: Cli) -> Result<i32> {
                                 send_mail: true,
                                 no_probe: false,
                             },
-                            review_preflight_done,
+                            review_preflight.as_ref(),
                         )?;
                         if no_mail
                             && req
@@ -2363,11 +2363,15 @@ pub fn run(cli: Cli) -> Result<i32> {
                             );
                         }
                         if let Some(b) = &rv.branch {
-                            println!(
-                                "  branch: {} (sha: {})",
-                                b,
-                                rv.head_sha.as_deref().unwrap_or("-")
-                            );
+                            let (unverified_line, _) =
+                                review::split_unverified_target_note(&rv.summary);
+                            let sha_disp = match (rv.head_sha.as_deref(), unverified_line.is_some())
+                            {
+                                (Some(s), true) => format!("{s} [unverified]"),
+                                (Some(s), false) => s.to_string(),
+                                (None, _) => "-".to_string(),
+                            };
+                            println!("  branch: {} (sha: {})", b, sha_disp);
                         }
                         if let Some(base) = &rv.base_sha {
                             println!("  exact range: {}..{}", base, rv.head_sha.as_deref().unwrap_or("-"));

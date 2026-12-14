@@ -40236,3 +40236,395 @@ model = "sol"
         "N5: GIT_ASKPASS and SSH_ASKPASS must be cleared in git fetch subprocess: {askpass_captured}"
     );
 }
+
+#[test]
+fn test_review_merge_followup_head_sha_and_peer_unverified_visibility() {
+    use peerswarm::config::Workspace;
+    use peerswarm::{db, mail, merge, state};
+
+    tmux::enable_process_test_tmux_isolation();
+    let tmp = TempDir::new().unwrap();
+    let git_in = |dir: &std::path::Path, args: &[&str]| -> String {
+        let out = Command::new("git")
+            .args(["-C", &dir.to_string_lossy()])
+            .args(args)
+            .env("GIT_AUTHOR_NAME", "PeerSwarm Test")
+            .env("GIT_AUTHOR_EMAIL", "test@peerswarm.local")
+            .env("GIT_COMMITTER_NAME", "PeerSwarm Test")
+            .env("GIT_COMMITTER_EMAIL", "test@peerswarm.local")
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git -C {} {:?} failed: {}",
+            dir.display(),
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+
+    let main_bare = tmp.path().join("remotes/main.git");
+    std::fs::create_dir_all(&main_bare).unwrap();
+    git_in(&main_bare, &["init", "--bare", "-b", "dev"]);
+
+    let pusher = tmp.path().join("pusher");
+    git_in(tmp.path(), &["clone", "-q", &main_bare.to_string_lossy(), &pusher.to_string_lossy()]);
+    git_in(&pusher, &["checkout", "-B", "dev"]);
+    std::fs::write(pusher.join(".gitignore"), "peerswarm.state/\n").unwrap();
+    std::fs::write(pusher.join("README.md"), "# test\n").unwrap();
+    git_in(&pusher, &["add", ".gitignore", "README.md"]);
+    git_in(&pusher, &["commit", "-m", "base"]);
+    git_in(&pusher, &["push", "-q", "-u", "origin", "dev"]);
+
+    let root = tmp.path().join("ws");
+    git_in(tmp.path(), &["clone", "-q", &main_bare.to_string_lossy(), &root.to_string_lossy()]);
+    std::fs::write(
+        root.join("peerswarm.toml"),
+        r#"
+[project]
+name = "r2-test"
+integration_branch = "dev"
+state_dir = "peerswarm.state"
+master = "agy"
+
+[peers.agy]
+cli = "agy"
+vendor = "google"
+model = "gemini"
+
+[peers.claude]
+cli = "claude"
+vendor = "anthropic"
+model = "opus"
+
+[peers.codex]
+cli = "codex"
+vendor = "openai"
+model = "sol"
+"#,
+    )
+    .unwrap();
+
+    let ws = Workspace::load_from_root(root.clone()).unwrap();
+    state::init_workspace(&ws, true).unwrap();
+    let bin = bin_path();
+
+    // Push c1 on `work/claude/r2-fix`.
+    git_in(&pusher, &["checkout", "-b", "work/claude/r2-fix"]);
+    std::fs::write(pusher.join("fix.rs"), "pub fn v() -> i32 { 1 }\n").unwrap();
+    git_in(&pusher, &["add", "fix.rs"]);
+    git_in(&pusher, &["commit", "-m", "c1"]);
+    let sha_c1 = git_in(&pusher, &["rev-parse", "HEAD"]);
+    git_in(&pusher, &["push", "-q", "-u", "origin", "work/claude/r2-fix"]);
+
+    // 1. Enqueue merge at c1 via CLI (`merge enqueue --reviewer codex` without `--sha`).
+    let enq = Command::new(&bin)
+        .current_dir(&root)
+        .args([
+            "--root",
+            root.to_str().unwrap(),
+            "merge",
+            "enqueue",
+            "--branch",
+            "work/claude/r2-fix",
+            "--peer",
+            "claude",
+            "--reviewer",
+            "codex",
+            "--summary",
+            "Initial R1 submission",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        enq.status.success(),
+        "merge enqueue failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&enq.stdout),
+        String::from_utf8_lossy(&enq.stderr)
+    );
+    let enq_json: serde_json::Value = serde_json::from_slice(&enq.stdout).unwrap();
+    let merge_id = enq_json["merge"]["id"].as_i64().unwrap();
+    assert_eq!(enq_json["merge"]["head_sha"].as_str(), Some(sha_c1.as_str()));
+    assert_eq!(enq_json["review"]["head_sha"].as_str(), Some(sha_c1.as_str()));
+
+    // 2. R2-I1 (a): Push fix c2, then run `review request --merge M` WITHOUT `--sha` (or `--branch`).
+    //    Must succeed, review c2, and update `merges.head_sha` to c2!
+    std::fs::write(pusher.join("fix.rs"), "pub fn v() -> i32 { 2 }\n").unwrap();
+    git_in(&pusher, &["add", "fix.rs"]);
+    git_in(&pusher, &["commit", "-m", "c2"]);
+    let sha_c2 = git_in(&pusher, &["rev-parse", "HEAD"]);
+    git_in(&pusher, &["push", "-q", "origin", "work/claude/r2-fix"]);
+
+    let r2_out = Command::new(&bin)
+        .current_dir(&root)
+        .args([
+            "--root",
+            root.to_str().unwrap(),
+            "review",
+            "request",
+            "--from",
+            "claude",
+            "--to",
+            "codex",
+            "--merge",
+            &merge_id.to_string(),
+            "--summary",
+            "R2 after pushing c2",
+            "--no-probe",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        r2_out.status.success(),
+        "R2-I1(a) follow-up review without --sha failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&r2_out.stdout),
+        String::from_utf8_lossy(&r2_out.stderr)
+    );
+    let r2_json: serde_json::Value = serde_json::from_slice(&r2_out.stdout).unwrap();
+    assert_eq!(r2_json["reviews"][0]["head_sha"].as_str(), Some(sha_c2.as_str()));
+    {
+        let conn = db::open_workspace_db(&ws).unwrap();
+        assert_eq!(
+            merge::get_merge(&conn, merge_id).unwrap().head_sha.as_deref(),
+            Some(sha_c2.as_str()),
+            "R2-I1(a): merges.head_sha must update to c2"
+        );
+    }
+
+    // 3. R2-I1 (b): Push fix c3, then run `review request --merge M --sha <c3_abbrev>`.
+    //    Must succeed, normalize to 40-hex c3, and update `merges.head_sha` to c3!
+    std::fs::write(pusher.join("fix.rs"), "pub fn v() -> i32 { 3 }\n").unwrap();
+    git_in(&pusher, &["add", "fix.rs"]);
+    git_in(&pusher, &["commit", "-m", "c3"]);
+    let sha_c3 = git_in(&pusher, &["rev-parse", "HEAD"]);
+    git_in(&pusher, &["push", "-q", "origin", "work/claude/r2-fix"]);
+
+    let r3_out = Command::new(&bin)
+        .current_dir(&root)
+        .args([
+            "--root",
+            root.to_str().unwrap(),
+            "review",
+            "request",
+            "--from",
+            "claude",
+            "--to",
+            "codex",
+            "--merge",
+            &merge_id.to_string(),
+            "--sha",
+            &sha_c3[..10],
+            "--summary",
+            "R3 with explicit abbrev sha",
+            "--no-probe",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        r3_out.status.success(),
+        "R2-I1(b) follow-up review with --sha failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&r3_out.stdout),
+        String::from_utf8_lossy(&r3_out.stderr)
+    );
+    let r3_json: serde_json::Value = serde_json::from_slice(&r3_out.stdout).unwrap();
+    assert_eq!(r3_json["reviews"][0]["head_sha"].as_str(), Some(sha_c3.as_str()));
+    {
+        let conn = db::open_workspace_db(&ws).unwrap();
+        assert_eq!(
+            merge::get_merge(&conn, merge_id).unwrap().head_sha.as_deref(),
+            Some(sha_c3.as_str()),
+            "R2-I1(b): merges.head_sha must update to canonical 40-hex c3"
+        );
+    }
+
+    // 4. Explicit old `--sha c1` on `merge enqueue --reviewer` STILL fails closed with 0 new merges.
+    let merges_before_mismatch: i64 = db::open_workspace_db(&ws)
+        .unwrap()
+        .query_row("SELECT COUNT(*) FROM merges", [], |r| r.get(0))
+        .unwrap();
+    let bad_enq = Command::new(&bin)
+        .current_dir(&root)
+        .args([
+            "--root",
+            root.to_str().unwrap(),
+            "merge",
+            "enqueue",
+            "--branch",
+            "work/claude/r2-fix",
+            "--sha",
+            &sha_c1,
+            "--peer",
+            "claude",
+            "--reviewer",
+            "codex",
+            "--summary",
+            "Stale sha must fail",
+        ])
+        .output()
+        .unwrap();
+    assert!(!bad_enq.status.success(), "stale --sha on merge enqueue must fail closed");
+    let merges_after_mismatch: i64 = db::open_workspace_db(&ws)
+        .unwrap()
+        .query_row("SELECT COUNT(*) FROM merges", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(merges_before_mismatch, merges_after_mismatch);
+
+    // 5. R2-N4 + R2-I2 (a): Break remote ->
+    //    - `merge enqueue --reviewer` fails with actionable hint (`enqueue without --reviewer` + `--engine peer`)
+    //    - `review request --engine peer --sha 1234567890` degrades AND puts `Target not verified:`
+    //      into BOTH `review show` (review record) AND reviewer `codex`'s notification mail!
+    let dead_remote = tmp.path().join("dead-remote.git");
+    git_in(&root, &["remote", "set-url", "origin", &dead_remote.to_string_lossy()]);
+
+    let n4_out = Command::new(&bin)
+        .current_dir(&root)
+        .args([
+            "--root",
+            root.to_str().unwrap(),
+            "merge",
+            "enqueue",
+            "--branch",
+            "work/claude/r2-fix",
+            "--peer",
+            "claude",
+            "--reviewer",
+            "codex",
+            "--summary",
+            "Outage enqueue",
+        ])
+        .output()
+        .unwrap();
+    assert!(!n4_out.status.success(), "merge enqueue during outage must fail");
+    let n4_stderr = String::from_utf8_lossy(&n4_out.stderr);
+    assert!(
+        n4_stderr.contains("enqueue without --reviewer") && n4_stderr.contains("--engine peer"),
+        "R2-N4: outage error must offer actionable hint: {n4_stderr}"
+    );
+    let merges_after_outage: i64 = db::open_workspace_db(&ws)
+        .unwrap()
+        .query_row("SELECT COUNT(*) FROM merges", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(merges_before_mismatch, merges_after_outage, "outage must leave 0 orphan merges");
+
+    let peer_outage = Command::new(&bin)
+        .current_dir(&root)
+        .args([
+            "--root",
+            root.to_str().unwrap(),
+            "review",
+            "request",
+            "--from",
+            "claude",
+            "--to",
+            "codex",
+            "--branch",
+            "work/claude/r2-fix",
+            "--sha",
+            "1234567890",
+            "--engine",
+            "peer",
+            "--summary",
+            "Outage peer review",
+            "--no-probe",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        peer_outage.status.success(),
+        "peer degrade during outage failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&peer_outage.stdout),
+        String::from_utf8_lossy(&peer_outage.stderr)
+    );
+    let peer_json: serde_json::Value = serde_json::from_slice(&peer_outage.stdout).unwrap();
+    let peer_rev_id = peer_json["reviews"][0]["id"].as_i64().unwrap();
+    assert!(
+        peer_json["reviews"][0]["summary"]
+            .as_str()
+            .unwrap_or("")
+            .contains("Target not verified:"),
+        "R2-I2(a): persisted review summary must contain Target not verified: {peer_json}"
+    );
+
+    let show_out = Command::new(&bin)
+        .current_dir(&root)
+        .args([
+            "--root",
+            root.to_str().unwrap(),
+            "review",
+            "show",
+            &peer_rev_id.to_string(),
+        ])
+        .output()
+        .unwrap();
+    assert!(show_out.status.success());
+    let show_txt = String::from_utf8_lossy(&show_out.stdout);
+    assert!(
+        show_txt.contains("1234567890 [unverified]") && show_txt.contains("Target not verified:"),
+        "R2-I2(a): review show must surface unverified target: {show_txt}"
+    );
+
+    {
+        let conn = db::open_workspace_db(&ws).unwrap();
+        let codex_mail = mail::inbox(&conn, "codex", false, 20).unwrap();
+        assert!(
+            codex_mail.iter().any(|m| {
+                m.body.contains("1234567890 [unverified]")
+                    && m.body.contains("Target not verified:")
+            }),
+            "R2-I2(a): reviewer mail body must include Target not verified and [unverified] SHA: {:?}",
+            codex_mail
+        );
+    }
+
+    // 6. R2-I2 (b): Restore remote, delete `work/claude/r2-fix` on remote (stale tracking ref stays
+    //    locally in `root`), then run `review request --engine peer` without `--sha` -> MUST FAIL CLOSED!
+    git_in(&root, &["remote", "set-url", "origin", &main_bare.to_string_lossy()]);
+    git_in(&pusher, &["push", "-q", "origin", "--delete", "work/claude/r2-fix"]);
+
+    let reviews_before_stale: i64 = db::open_workspace_db(&ws)
+        .unwrap()
+        .query_row("SELECT COUNT(*) FROM reviews", [], |r| r.get(0))
+        .unwrap();
+    let stale_peer_out = Command::new(&bin)
+        .current_dir(&root)
+        .args([
+            "--root",
+            root.to_str().unwrap(),
+            "review",
+            "request",
+            "--from",
+            "claude",
+            "--to",
+            "codex",
+            "--branch",
+            "work/claude/r2-fix",
+            "--engine",
+            "peer",
+            "--summary",
+            "Deleted remote branch must fail closed even on peer",
+            "--no-probe",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        !stale_peer_out.status.success(),
+        "R2-I2(b): stale deleted remote branch without --sha must fail closed even under --engine peer! stdout={} stderr={}",
+        String::from_utf8_lossy(&stale_peer_out.stdout),
+        String::from_utf8_lossy(&stale_peer_out.stderr)
+    );
+    let stale_stderr = String::from_utf8_lossy(&stale_peer_out.stderr);
+    assert!(
+        stale_stderr.contains("not found on remote") && stale_stderr.contains(&sha_c3),
+        "R2-I2(b): error must explain stale tracking ref: {stale_stderr}"
+    );
+    let reviews_after_stale: i64 = db::open_workspace_db(&ws)
+        .unwrap()
+        .query_row("SELECT COUNT(*) FROM reviews", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(reviews_before_stale, reviews_after_stale, "failed request must insert 0 review rows");
+}

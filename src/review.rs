@@ -73,7 +73,54 @@ pub struct MergeEnqueueReviewResult {
 #[derive(Debug, Clone)]
 pub struct MergeReviewPreflight {
     pub resolved_sha: Option<String>,
+    pub verified_sha: Option<String>,
+    pub unverified_reason: Option<String>,
     pub warnings: Vec<String>,
+}
+
+#[derive(Debug, Default, Clone)]
+struct PrecomputedGitPreflight {
+    verified_sha: Option<String>,
+    unverified_reason: Option<String>,
+}
+
+const UNVERIFIED_TARGET_PREFIX: &str = "Target not verified: ";
+
+fn format_unverified_target_line(reason: &str) -> String {
+    let single_line = reason.split_whitespace().collect::<Vec<_>>().join(" ");
+    format!("{UNVERIFIED_TARGET_PREFIX}{single_line}; fetch before reviewing.")
+}
+
+pub fn split_unverified_target_note(summary: &str) -> (Option<&str>, &str) {
+    if summary.starts_with(UNVERIFIED_TARGET_PREFIX) {
+        match summary.split_once('\n') {
+            Some((first, rest)) => (Some(first), rest.trim_start_matches('\n')),
+            None => (Some(summary), ""),
+        }
+    } else {
+        (None, summary)
+    }
+}
+
+fn preflight_git_head_for_merge(
+    ws: &Workspace,
+    raw_branch: Option<&str>,
+    raw_sha: Option<&str>,
+    engine_pref: &str,
+) -> Result<crate::ocr::PreflightReviewHead> {
+    match crate::ocr::preflight_review_git_head(ws, raw_branch, raw_sha, engine_pref) {
+        Ok(pre) => Ok(pre),
+        Err(e)
+            if engine_pref != "peer"
+                && e.downcast_ref::<crate::ocr::GitTargetFetchError>()
+                    .is_some() =>
+        {
+            Err(anyhow::Error::new(crate::ocr::GitTargetFetchError(format!(
+                "{e}; verify remote connectivity, or enqueue without --reviewer and then run `peerswarm review request --merge <id> --to <reviewer> --engine peer`"
+            ))))
+        }
+        Err(e) => Err(e),
+    }
 }
 
 fn find_reusable_merge_review(
@@ -250,15 +297,16 @@ pub fn preflight_merge_review(
     let raw_branch = branch.map(str::trim).filter(|s| !s.is_empty());
     let raw_sha = head_sha.map(str::trim).filter(|s| !s.is_empty());
     let mut warnings = Vec::new();
-    let resolved_sha = if raw_branch.is_some() || raw_sha.is_some() {
-        let pre = crate::ocr::preflight_review_git_head(ws, raw_branch, raw_sha, engine_pref)?;
-        warnings.extend(pre.warnings);
-        pre.resolved
-            .map(|r| r.head_sha)
-            .or_else(|| raw_sha.map(str::to_string))
-    } else {
-        None
-    };
+    let (resolved_sha, verified_sha, unverified_reason) =
+        if raw_branch.is_some() || raw_sha.is_some() {
+            let pre = preflight_git_head_for_merge(ws, raw_branch, raw_sha, engine_pref)?;
+            warnings.extend(pre.warnings);
+            let verified = pre.resolved.map(|r| r.head_sha);
+            let resolved = verified.clone().or_else(|| raw_sha.map(str::to_string));
+            (resolved, verified, pre.unverified_reason)
+        } else {
+            (None, None, None)
+        };
 
     if matches!(reviewer_spec.trim(), "" | "auto") {
         let can_reuse = resolved_sha
@@ -292,6 +340,8 @@ pub fn preflight_merge_review(
 
     Ok(MergeReviewPreflight {
         resolved_sha,
+        verified_sha,
+        unverified_reason,
         warnings,
     })
 }
@@ -309,17 +359,21 @@ pub fn attach_or_request_merge_review(
     conn: &Connection,
     input: RequestReviewInput<'_>,
 ) -> Result<MergeEnqueueReviewResult> {
-    attach_or_request_merge_review_with_preflight(ws, conn, input, false)
+    attach_or_request_merge_review_with_preflight(ws, conn, input, None)
 }
 
 pub fn attach_or_request_merge_review_with_preflight(
     ws: &Workspace,
     conn: &Connection,
     input: RequestReviewInput<'_>,
-    preflight_done: bool,
+    preflight: Option<&MergeReviewPreflight>,
 ) -> Result<MergeEnqueueReviewResult> {
+    let precomputed_from_arg = preflight.map(|p| PrecomputedGitPreflight {
+        verified_sha: p.verified_sha.clone(),
+        unverified_reason: p.unverified_reason.clone(),
+    });
     let Some(mid) = input.merge_id else {
-        let req = request_review_inner(ws, conn, input, preflight_done)?;
+        let req = request_review_inner(ws, conn, input, precomputed_from_arg)?;
         return Ok(MergeEnqueueReviewResult {
             review: req.reviews.into_iter().next(),
             reused: false,
@@ -333,10 +387,16 @@ pub fn attach_or_request_merge_review_with_preflight(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_string);
-    let mut did_preflight = preflight_done;
+    let mut precomputed = precomputed_from_arg;
 
     if input.kind == "code" {
-        if !preflight_done {
+        if let Some(pre) = preflight {
+            if let Some(ref sha) = pre.verified_sha {
+                resolved_sha_owned = Some(sha.clone());
+            } else if let Some(ref sha) = pre.resolved_sha {
+                resolved_sha_owned = Some(sha.clone());
+            }
+        } else {
             let engine_pref = if input.engine.trim().is_empty() {
                 "auto"
             } else {
@@ -345,13 +405,16 @@ pub fn attach_or_request_merge_review_with_preflight(
             let raw_branch = input.branch.map(str::trim).filter(|s| !s.is_empty());
             let raw_sha = resolved_sha_owned.as_deref();
             if raw_branch.is_some() || raw_sha.is_some() {
-                let pre =
-                    crate::ocr::preflight_review_git_head(ws, raw_branch, raw_sha, engine_pref)?;
+                let pre = preflight_git_head_for_merge(ws, raw_branch, raw_sha, engine_pref)?;
                 preflight_warnings.extend(pre.warnings);
-                if let Some(resolved) = pre.resolved {
-                    resolved_sha_owned = Some(resolved.head_sha);
+                let verified_sha = pre.resolved.map(|r| r.head_sha);
+                if let Some(ref sha) = verified_sha {
+                    resolved_sha_owned = Some(sha.clone());
                 }
-                did_preflight = true;
+                precomputed = Some(PrecomputedGitPreflight {
+                    verified_sha,
+                    unverified_reason: pre.unverified_reason,
+                });
             }
         }
 
@@ -471,7 +534,7 @@ pub fn attach_or_request_merge_review_with_preflight(
     if resolved_sha_owned.is_some() {
         req_input.head_sha = resolved_sha_owned.as_deref();
     }
-    let mut req = request_review_inner(ws, conn, req_input, did_preflight)?;
+    let mut req = request_review_inner(ws, conn, req_input, precomputed)?;
     preflight_warnings.append(&mut req.warnings);
     Ok(MergeEnqueueReviewResult {
         review: req.reviews.into_iter().next(),
@@ -586,14 +649,14 @@ pub fn request_review(
     conn: &Connection,
     input: RequestReviewInput<'_>,
 ) -> Result<RequestReviewResult> {
-    request_review_inner(ws, conn, input, false)
+    request_review_inner(ws, conn, input, None)
 }
 
 fn request_review_inner(
     ws: &Workspace,
     conn: &Connection,
     input: RequestReviewInput<'_>,
-    skip_git_preflight: bool,
+    precomputed_preflight: Option<PrecomputedGitPreflight>,
 ) -> Result<RequestReviewResult> {
     if !VALID_REVIEW_KINDS.contains(&input.kind) {
         bail!(
@@ -651,8 +714,18 @@ fn request_review_inner(
         .map(str::to_string)
         .or_else(|| linked_merge.as_ref().map(|m| m.branch.clone()));
     let base_sha = exact_target.as_ref().and_then(|t| t.base_ref.clone());
-    let head_sha = exact_target.as_ref().map(|t| t.head_ref.clone())
-        .or_else(|| input.head_sha.map(str::to_string))
+    let explicit_head_sha = exact_target
+        .as_ref()
+        .map(|t| t.head_ref.clone())
+        .or_else(|| {
+            input
+                .head_sha
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        });
+    let initial_head_sha = explicit_head_sha
+        .clone()
         .or_else(|| linked_merge.as_ref().and_then(|m| m.head_sha.clone()));
 
     // Determine review round and prior completed OCR reviewer (for R2+ continuity)
@@ -718,7 +791,7 @@ fn request_review_inner(
                 engine_pref,
                 input.requested_tier,
                 branch.as_deref(),
-                head_sha.as_deref(),
+                initial_head_sha.as_deref(),
                 prior_ocr_reviewer.as_deref(),
                 input.no_probe,
             )?;
@@ -800,23 +873,73 @@ fn request_review_inner(
 
     // For code reviews without an explicit `--base`, fetch the target branch/SHA in the resolving
     // repository (main repo, submodule, or `[ocr].extra_repos`) before inserting the review row:
-    // refreshes stale remote refs, fails closed on `--sha` mismatch, and populates `head_sha` when
-    // `--sha` was omitted.
-    let head_sha = if !skip_git_preflight && input.kind == "code" && exact_target.is_none() {
+    // refreshes stale remote refs, fails closed on `--sha` mismatch, populates `head_sha` when
+    // `--sha` was omitted, and (for `--merge` follow-ups without `--sha`) resolves the branch's
+    // freshly fetched tip rather than inheriting stale `merges.head_sha` (R2-I1).
+    let (head_sha, verified_head_sha, unverified_reason): (
+        Option<String>,
+        Option<String>,
+        Option<String>,
+    ) = if let Some(pre) = precomputed_preflight {
+        let effective = pre.verified_sha.clone().or_else(|| {
+            if pre.unverified_reason.is_some() {
+                explicit_head_sha.clone()
+            } else {
+                initial_head_sha.clone()
+            }
+        });
+        (effective, pre.verified_sha, pre.unverified_reason)
+    } else if input.kind == "code" && exact_target.is_none() {
         let raw_branch = branch.as_deref().map(str::trim).filter(|s| !s.is_empty());
-        let raw_sha = head_sha.as_deref().map(str::trim).filter(|s| !s.is_empty());
-        if raw_branch.is_some() || raw_sha.is_some() {
-            let pre = crate::ocr::preflight_review_git_head(ws, raw_branch, raw_sha, engine_pref)?;
+        let preflight_sha = explicit_head_sha.as_deref().or_else(|| {
+            if raw_branch.is_none() {
+                linked_merge
+                    .as_ref()
+                    .and_then(|m| m.head_sha.as_deref())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            } else {
+                None
+            }
+        });
+        if raw_branch.is_some() || preflight_sha.is_some() {
+            let pre =
+                crate::ocr::preflight_review_git_head(ws, raw_branch, preflight_sha, engine_pref)?;
             warnings.extend(pre.warnings);
             match pre.resolved {
-                Some(resolved) => Some(resolved.head_sha),
-                None => head_sha,
+                Some(resolved) => (
+                    Some(resolved.head_sha.clone()),
+                    Some(resolved.head_sha),
+                    None,
+                ),
+                None => {
+                    let fallback_sha = if pre.unverified_reason.is_some() {
+                        // Under degraded `--engine peer`, never silently substitute stale
+                        // `merges.head_sha` when the caller omitted `--sha`.
+                        explicit_head_sha.clone()
+                    } else {
+                        initial_head_sha.clone()
+                    };
+                    (fallback_sha, None, pre.unverified_reason)
+                }
             }
         } else {
-            head_sha
+            (initial_head_sha, None, None)
         }
     } else {
-        head_sha
+        (initial_head_sha, None, None)
+    };
+
+    let persisted_summary = match unverified_reason.as_deref() {
+        Some(reason) => {
+            let line = format_unverified_target_line(reason);
+            if input.summary.trim().is_empty() {
+                line
+            } else {
+                format!("{line}\n{}", input.summary)
+            }
+        }
+        None => input.summary.to_string(),
     };
 
     let now = now_iso();
@@ -886,7 +1009,7 @@ fn request_review_inner(
                 head_sha,
                 input.artifact_path,
                 round,
-                input.summary,
+                &persisted_summary,
                 review_engine,
                 ocr_status,
                 ocr_model,
@@ -900,8 +1023,8 @@ fn request_review_inner(
 
         if let Some(mid) = input.merge_id {
             let _ = conn.execute(
-                "UPDATE merges SET reviewer_peer = ?1, updated_at = ?2 WHERE id = ?3",
-                params![reviewer, now, mid],
+                "UPDATE merges SET reviewer_peer = ?1, head_sha = COALESCE(?2, head_sha), updated_at = ?3 WHERE id = ?4",
+                params![reviewer, verified_head_sha.as_deref(), now, mid],
             );
         }
         sync_item_on_review_requested(conn, item_id, &now);
@@ -1013,6 +1136,15 @@ pub fn dispatch_review_mail(
         .filter(|s| !s.is_empty())
         .map(|note| format!("Note: OpenCodeReview fell back to normal peer review ({note}).\n\n"))
         .unwrap_or_default();
+    let (unverified_line, clean_summary) = split_unverified_target_note(&rec.summary);
+    let sha_display = match (rec.head_sha.as_deref(), unverified_line.is_some()) {
+        (Some(sha), true) => format!("{sha} [unverified]"),
+        (Some(sha), false) => sha.to_string(),
+        (None, _) => "-".to_string(),
+    };
+    let unverified_banner = unverified_line
+        .map(|line| format!("{line}\n"))
+        .unwrap_or_default();
     let body = if rec.kind == "design" {
         format!(
             "Cross-vendor design review requested by {} (suggested tier: {}).\n{}{}\n\nGuidance: Delegate the core RFC critique to a fresh read-only subagent (tier at your discretion; {} suggested), then inspect/synthesize before replying in one pass: (1) top 1-3 risks/blind spots, (2) simpler/faster alternative if any, (3) verdict.\nSubmit via: `peerswarm review submit {} --peer {} --verdict approved|changes_requested|commented --blockers 0 --important <N> --nits <N> --summary \"...\"`",
@@ -1033,19 +1165,20 @@ pub fn dispatch_review_mail(
         )
     } else {
         format!(
-            "{}Cross-vendor code review requested by {} (suggested tier: {}, round R{}).\nBranch: {} (sha: {})\n{}{}\nGuidance: Prioritize ahead of new feature work. Delegate the core diff audit to a fresh read-only subagent (choose fast/standard/premium at your discretion; {} suggested) to keep coordinator context clean; inspect code directly as needed when synthesizing findings.\nTag findings [BLOCKER], [IMPORTANT], or [NIT].\nSubmit via: `peerswarm review submit {} --peer {} --verdict approved|changes_requested --blockers <N> --important <N> --nits <N> --summary \"...\"`",
+            "{}Cross-vendor code review requested by {} (suggested tier: {}, round R{}).\nBranch: {} (sha: {})\n{}{}{}\nGuidance: Prioritize ahead of new feature work. Delegate the core diff audit to a fresh read-only subagent (choose fast/standard/premium at your discretion; {} suggested) to keep coordinator context clean; inspect code directly as needed when synthesizing findings.\nTag findings [BLOCKER], [IMPORTANT], or [NIT].\nSubmit via: `peerswarm review submit {} --peer {} --verdict approved|changes_requested --blockers <N> --important <N> --nits <N> --summary \"...\"`",
             fallback_banner,
             rec.author_peer,
             rec.requested_tier,
             rec.round,
             rec.branch.as_deref().unwrap_or("-"),
-            rec.head_sha.as_deref().unwrap_or("-"),
+            sha_display,
+            unverified_banner,
             rec.artifact_path
                 .as_deref()
                 .map(|a| format!("Report/brief artifact: {a}\n"))
                 .unwrap_or_default(),
-            if !rec.summary.is_empty() {
-                format!("Summary: {}\n", rec.summary)
+            if !clean_summary.is_empty() {
+                format!("Summary: {clean_summary}\n")
             } else {
                 String::new()
             },
@@ -1659,6 +1792,10 @@ pub fn reroute_review(
     )?;
 
     if updated.review_engine != "ocr" {
+        let (unverified_line, _) = split_unverified_target_note(&updated.summary);
+        let unverified_prefix = unverified_line
+            .map(|line| format!("{line}\n"))
+            .unwrap_or_default();
         let _ = mail::send_mail(
             ws,
             conn,
@@ -1679,8 +1816,9 @@ pub fn reroute_review(
                     updated.branch.as_deref().unwrap_or("design RFC")
                 ),
                 body: &format!(
-                    "{}Rerouted from {} to {} by {}{}.\nAuthor: {} | Tier: {}\nSubmit via: `peerswarm review submit {} --peer {} --verdict approved|changes_requested --blockers <N> --important <N> --nits <N> --summary \"...\"`",
+                    "{}{}Rerouted from {} to {} by {}{}.\nAuthor: {} | Tier: {}\nSubmit via: `peerswarm review submit {} --peer {} --verdict approved|changes_requested --blockers <N> --important <N> --nits <N> --summary \"...\"`",
                     exact_review_scope_prefix(&updated),
+                    unverified_prefix,
                     existing.reviewer_peer,
                     target,
                     actor,
