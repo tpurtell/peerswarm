@@ -281,7 +281,7 @@ pub(crate) fn enqueue_merge_with_options_inner(
     get_merge(conn, id)
 }
 
-pub fn get_merge(conn: &Connection, id: i64) -> Result<MergeEntry> {
+pub(crate) fn get_merge_optional(conn: &Connection, id: i64) -> Result<Option<MergeEntry>> {
     conn.query_row(
         "SELECT id, item_id, branch, base_branch, head_sha, submitted_by, claimed_by,
                 status, review_tier, reviewer_peer, closes_item, summary, note, gh_pr_number, created_at, updated_at
@@ -289,8 +289,12 @@ pub fn get_merge(conn: &Connection, id: i64) -> Result<MergeEntry> {
         params![id],
         map_merge,
     )
-    .optional()?
-    .ok_or_else(|| anyhow::anyhow!("merge entry #{id} not found"))
+    .optional()
+    .map_err(Into::into)
+}
+
+pub fn get_merge(conn: &Connection, id: i64) -> Result<MergeEntry> {
+    get_merge_optional(conn, id)?.ok_or_else(|| anyhow::anyhow!("merge entry #{id} not found"))
 }
 
 pub fn list_merges(conn: &Connection, status_filter: Option<&str>) -> Result<Vec<MergeEntry>> {
