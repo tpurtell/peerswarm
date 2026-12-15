@@ -2140,8 +2140,10 @@ capacity = 1
         .find(|l| l.trim_start().starts_with("gpu0 "))
         .expect("gpu0 row in resource status");
     assert!(
-        kakapo_line.contains("0/3") && kakapo_line.contains("HOL-blocked by #") && kakapo_line.contains("waiting on sparks"),
-        "expected HOL-blocked annotation on idle kakapo:\n{stdout_txt}"
+        kakapo_line.contains("0/3")
+            && kakapo_line.contains("1 slot reserved for #")
+            && kakapo_line.contains("waiting on sparks; 2 open for bypass"),
+        "expected reserved-slot + open-bypass annotation on idle kakapo 0/3:\n{stdout_txt}"
     );
     assert!(
         gpu0_line.contains("0/1") && gpu0_line.contains("HOL-blocked by #") && gpu0_line.contains("waiting on sparks"),
@@ -2157,6 +2159,11 @@ capacity = 1
     let res_arr = status_json["resources"].as_array().unwrap();
     let gpu0_json = res_arr.iter().find(|r| r["name"] == "gpu0").unwrap();
     assert_eq!(gpu0_json["hol_blocked"]["waiting_on"], serde_json::json!(["sparks"]));
+    assert_eq!(gpu0_json["hol_blocked"]["reserved_slots"], 1);
+    assert_eq!(gpu0_json["hol_blocked"]["bypass_free_slots"], 0);
+    let kakapo_json = res_arr.iter().find(|r| r["name"] == "kakapo").unwrap();
+    assert_eq!(kakapo_json["hol_blocked"]["reserved_slots"], 1);
+    assert_eq!(kakapo_json["hol_blocked"]["bypass_free_slots"], 2);
 
     // (a) kakapo --exclusive --max-run 1800 backfills immediately on idle kakapo!
     let bf_kakapo = Command::new(&bin)
@@ -2348,7 +2355,7 @@ capacity = 1
     ]));
     wait_queued(&mut conn, "build", "agy-em2");
 
-    // Verify `build` (1/5) shows HOL-blocked waiting on export-mem!
+    // Verify `build` (1/5) shows 1 slot reserved for export-mem waiter with 3 open for bypass (#876)!
     let build_status = Command::new(&bin)
         .args(["--root", root.to_str().unwrap(), "resource", "status"])
         .output()
@@ -2359,11 +2366,14 @@ capacity = 1
         .find(|l| l.trim_start().starts_with("build "))
         .expect("build row in resource status");
     assert!(
-        build_line.contains("1/5") && build_line.contains("HOL-blocked by #") && build_line.contains("waiting on export-mem"),
-        "expected HOL-blocked annotation on build 1/5:\n{build_stdout}"
+        build_line.contains("1/5")
+            && build_line.contains("1 slot reserved for #")
+            && build_line.contains("waiting on export-mem; 3 open for bypass"),
+        "expected 1 slot reserved + 3 open for bypass on build 1/5:\n{build_stdout}"
     );
 
-    // Two unbounded build holds (NO --max-run!) grant immediately on surplus slots (leaves 2 free == 2 reserved)!
+    // Three unbounded build holds (NO --max-run!) grant immediately on surplus slots
+    // (because agy-em1 + agy-em2 serialize on export-mem cap=1 -> only 1 build slot reserved)!
     let s1_ready = root.join("build-surplus-1.json");
     let mut h_s1 = ChildGroupGuard::spawn(Command::new(&bin).args([
         "--root",
@@ -2373,13 +2383,13 @@ capacity = 1
         "--locks",
         "build",
         "--wait",
-        "3",
+        "5",
         "--owner",
         "surplus-1",
         "--ready-file",
         s1_ready.to_str().unwrap(),
     ]));
-    wait_for_file(&s1_ready, 5);
+    wait_for_file(&s1_ready, 10);
 
     let s2_ready = root.join("build-surplus-2.json");
     let mut h_s2 = ChildGroupGuard::spawn(Command::new(&bin).args([
@@ -2390,16 +2400,51 @@ capacity = 1
         "--locks",
         "build",
         "--wait",
-        "3",
+        "5",
         "--owner",
         "surplus-2",
         "--ready-file",
         s2_ready.to_str().unwrap(),
     ]));
-    wait_for_file(&s2_ready, 5);
+    wait_for_file(&s2_ready, 10);
 
-    // Now build is 3/5 held (2 free == 2 reserved for agy-em1 + agy-em2).
-    // A third unbounded build exec (no --max-run) MUST block (exits 75)!
+    let s3_ready = root.join("build-surplus-3.json");
+    let mut h_s3 = ChildGroupGuard::spawn(Command::new(&bin).args([
+        "--root",
+        root.to_str().unwrap(),
+        "resource",
+        "hold",
+        "--locks",
+        "build",
+        "--wait",
+        "5",
+        "--owner",
+        "surplus-3",
+        "--ready-file",
+        s3_ready.to_str().unwrap(),
+    ]));
+    wait_for_file(&s3_ready, 10);
+
+    // Now build is 4/5 held (1 free == 1 reserved for agy-em1).
+    // Status transitions cleanly from reserved-with-bypass to HOL-blocked!
+    let build_status_4 = Command::new(&bin)
+        .args(["--root", root.to_str().unwrap(), "resource", "status"])
+        .output()
+        .unwrap();
+    let build_stdout_4 = String::from_utf8_lossy(&build_status_4.stdout);
+    let build_line_4 = build_stdout_4
+        .lines()
+        .find(|l| l.trim_start().starts_with("build "))
+        .expect("build row in resource status at 4/5");
+    assert!(
+        build_line_4.contains("4/5")
+            && build_line_4.contains("HOL-blocked by #")
+            && build_line_4.contains("waiting on export-mem")
+            && build_line_4.contains("1 slot reserved"),
+        "expected HOL-blocked + 1 slot reserved on build 4/5:\n{build_stdout_4}"
+    );
+
+    // A fourth unbounded build exec (no --max-run) MUST block (exits 75) so slot 5 stays reserved!
     let unbounded_blocked = Command::new(&bin)
         .args([
             "--root",
@@ -2411,7 +2456,7 @@ capacity = 1
             "--wait",
             "1",
             "--owner",
-            "unbounded-3",
+            "unbounded-4",
             "--",
             "true",
         ])
@@ -2420,10 +2465,10 @@ capacity = 1
     assert_eq!(
         unbounded_blocked.code(),
         Some(75),
-        "(e) unbounded build request must block once no surplus slots remain"
+        "(e) unbounded build request must block once only the 1 reserved slot remains"
     );
 
-    // A bounded build exec (--max-run 60) STILL backfills into a reserved slot while export-mem is held 3600s!
+    // A bounded build exec (--max-run 60) STILL backfills into the reserved slot while export-mem is held 3600s!
     let bounded_bf = Command::new(&bin)
         .args([
             "--root",
@@ -2435,7 +2480,7 @@ capacity = 1
             "--max-run",
             "60",
             "--wait",
-            "3",
+            "5",
             "--owner",
             "bounded-bf",
             "--",
@@ -2448,11 +2493,437 @@ capacity = 1
         "(e) bounded build request must backfill into reserved slot while export-mem is held"
     );
 
+    h_s3.terminate_and_wait();
     h_s2.terminate_and_wait();
     h_s1.terminate_and_wait();
     q_em2.terminate_and_wait();
     q_em1.terminate_and_wait();
     h_em.terminate_and_wait();
+}
+
+#[test]
+fn test_swarm876_build_export_mem_bypass_zero_starvation_and_strict_fifo() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path().join("repo");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(
+        root.join("peerswarm.toml"),
+        r#"
+[project]
+name = "swarm876-int"
+master = "agy"
+
+[telemetry]
+host_aliases = { local = "raptor" }
+
+[peers.agy]
+cli = "agy"
+vendor = "google"
+model = "gemini-4-neon-xhigh"
+
+[resources]
+order = ["sparks", "gpu0", "gpu1", "kakapo", "build", "export-mem", "cpu-gate"]
+
+[resources.definitions.sparks]
+capacity = 1
+
+[resources.definitions.gpu0]
+capacity = 1
+
+[resources.definitions.gpu1]
+capacity = 1
+
+[resources.definitions.kakapo]
+capacity = 3
+ssh_host = "kakapo"
+
+[resources.definitions.build]
+capacity = 5
+
+[resources.definitions.export-mem]
+capacity = 1
+
+[resources.definitions.cpu-gate]
+capacity = 3
+"#,
+    )
+    .unwrap();
+    let ws = Workspace::discover(Some(&root)).unwrap();
+    state::init_workspace(&ws, true).unwrap();
+    let mut conn = open_workspace_db(&ws).unwrap();
+    let bin = bin_path();
+
+    let wait_queued = |conn: &mut rusqlite::Connection, res: &str, owner: &str| {
+        let dl = Instant::now() + Duration::from_secs(15);
+        loop {
+            let rep = peerswarm::resource::resource_status(&ws, conn).unwrap();
+            if rep
+                .resources
+                .iter()
+                .find(|r| r.name == res)
+                .is_some_and(|r| r.queued.iter().any(|q| q.owner == owner))
+            {
+                break;
+            }
+            assert!(
+                Instant::now() < dl,
+                "timed out waiting for '{owner}' to enqueue on '{res}'"
+            );
+            thread::sleep(Duration::from_millis(50));
+        }
+    };
+
+    // 1. Reproduce the 00:18-00:25 raptor layout:
+    //    2/5 build held (unbounded build+export-mem holder + unbounded pure build holder),
+    //    3 queued build+export-mem waiters (em-1, em-2, em-3).
+    let em_hold_ready = root.join("em-hold.json");
+    let mut h_em = ChildGroupGuard::spawn(Command::new(&bin).args([
+        "--root",
+        root.to_str().unwrap(),
+        "resource",
+        "hold",
+        "--locks",
+        "build,export-mem",
+        "--owner",
+        "em-holder",
+        "--ready-file",
+        em_hold_ready.to_str().unwrap(),
+    ]));
+    wait_for_file(&em_hold_ready, 15);
+
+    let b_hold_ready = root.join("b-hold.json");
+    let mut h_b0 = ChildGroupGuard::spawn(Command::new(&bin).args([
+        "--root",
+        root.to_str().unwrap(),
+        "resource",
+        "hold",
+        "--locks",
+        "build",
+        "--owner",
+        "b-holder",
+        "--ready-file",
+        b_hold_ready.to_str().unwrap(),
+    ]));
+    wait_for_file(&b_hold_ready, 15);
+
+    let em1_ready = root.join("em1.json");
+    let mut q_em1 = ChildGroupGuard::spawn(Command::new(&bin).args([
+        "--root",
+        root.to_str().unwrap(),
+        "resource",
+        "hold",
+        "--locks",
+        "build,export-mem",
+        "--wait",
+        "60",
+        "--owner",
+        "em-1",
+        "--ready-file",
+        em1_ready.to_str().unwrap(),
+    ]));
+    wait_queued(&mut conn, "build", "em-1");
+
+    let em2_ready = root.join("em2.json");
+    let mut q_em2 = ChildGroupGuard::spawn(Command::new(&bin).args([
+        "--root",
+        root.to_str().unwrap(),
+        "resource",
+        "hold",
+        "--locks",
+        "build,export-mem",
+        "--wait",
+        "60",
+        "--owner",
+        "em-2",
+        "--ready-file",
+        em2_ready.to_str().unwrap(),
+    ]));
+    wait_queued(&mut conn, "build", "em-2");
+
+    let em3_ready = root.join("em3.json");
+    let mut q_em3 = ChildGroupGuard::spawn(Command::new(&bin).args([
+        "--root",
+        root.to_str().unwrap(),
+        "resource",
+        "hold",
+        "--locks",
+        "build,export-mem",
+        "--wait",
+        "60",
+        "--owner",
+        "em-3",
+        "--ready-file",
+        em3_ready.to_str().unwrap(),
+    ]));
+    wait_queued(&mut conn, "build", "em-3");
+
+    // Verify `resource status` (text + JSON) reports 1 slot reserved & 2 open for bypass!
+    let st_json_out = Command::new(&bin)
+        .args(["--root", root.to_str().unwrap(), "--json", "resource", "status"])
+        .output()
+        .unwrap();
+    assert!(st_json_out.status.success());
+    let st_json: serde_json::Value = serde_json::from_slice(&st_json_out.stdout).unwrap();
+    let build_j = st_json["resources"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["name"] == "build")
+        .unwrap();
+    assert_eq!(build_j["held_slots"], 2);
+    assert_eq!(build_j["hol_blocked"]["reserved_slots"], 1);
+    assert_eq!(build_j["hol_blocked"]["bypass_free_slots"], 2);
+
+    // 2. Two pure build holds (no --max-run!) bypass immediately, taking build to 4/5 (free=1).
+    let b1_ready = root.join("b1.json");
+    let mut h_b1 = ChildGroupGuard::spawn(Command::new(&bin).args([
+        "--root",
+        root.to_str().unwrap(),
+        "resource",
+        "hold",
+        "--locks",
+        "build",
+        "--wait",
+        "10",
+        "--owner",
+        "b-bypass-1",
+        "--ready-file",
+        b1_ready.to_str().unwrap(),
+    ]));
+    wait_for_file(&b1_ready, 15);
+
+    let b2_ready = root.join("b2.json");
+    let mut h_b2 = ChildGroupGuard::spawn(Command::new(&bin).args([
+        "--root",
+        root.to_str().unwrap(),
+        "resource",
+        "hold",
+        "--locks",
+        "build",
+        "--wait",
+        "10",
+        "--owner",
+        "b-bypass-2",
+        "--ready-file",
+        b2_ready.to_str().unwrap(),
+    ]));
+    wait_for_file(&b2_ready, 15);
+
+    // 3. Now free(build) == 1 (strictly reserved for em-1). Queue two pure build tickets
+    //    (b-fifo-1, b-fifo-2) and verify BOTH stay blocked while free == 1!
+    let bf1_ready = root.join("bf1.json");
+    let mut q_bf1 = ChildGroupGuard::spawn(Command::new(&bin).args([
+        "--root",
+        root.to_str().unwrap(),
+        "resource",
+        "hold",
+        "--locks",
+        "build",
+        "--wait",
+        "60",
+        "--owner",
+        "b-fifo-1",
+        "--ready-file",
+        bf1_ready.to_str().unwrap(),
+    ]));
+    wait_queued(&mut conn, "build", "b-fifo-1");
+
+    let bf2_ready = root.join("bf2.json");
+    let mut q_bf2 = ChildGroupGuard::spawn(Command::new(&bin).args([
+        "--root",
+        root.to_str().unwrap(),
+        "resource",
+        "hold",
+        "--locks",
+        "build",
+        "--wait",
+        "60",
+        "--owner",
+        "b-fifo-2",
+        "--ready-file",
+        bf2_ready.to_str().unwrap(),
+    ]));
+    wait_queued(&mut conn, "build", "b-fifo-2");
+
+    // Verify status shows HOL-blocked with 1 slot reserved & 0 open for bypass.
+    let st4_out = Command::new(&bin)
+        .args(["--root", root.to_str().unwrap(), "resource", "status"])
+        .output()
+        .unwrap();
+    let st4_txt = String::from_utf8_lossy(&st4_out.stdout);
+    let build_l4 = st4_txt
+        .lines()
+        .find(|l| l.trim_start().starts_with("build "))
+        .unwrap();
+    assert!(
+        build_l4.contains("4/5")
+            && build_l4.contains("HOL-blocked by #")
+            && build_l4.contains("1 slot reserved"),
+        "expected build 4/5 HOL-blocked with 1 slot reserved:\n{st4_txt}"
+    );
+    assert!(!bf1_ready.exists(), "b-fifo-1 must not steal reserved 5th slot");
+    assert!(!bf2_ready.exists(), "b-fifo-2 must not steal reserved 5th slot");
+
+    // 4. Release b-bypass-1 (free=2) -> b-fifo-1 MUST grant strictly before b-fifo-2, and
+    //    b-fifo-2 MUST stay blocked because free returns to 1 (reserved for em-1)!
+    h_b1.terminate_and_wait();
+    wait_for_file(&bf1_ready, 15);
+    thread::sleep(Duration::from_millis(600));
+    assert!(
+        !bf2_ready.exists(),
+        "b-fifo-2 must remain blocked behind b-fifo-1 while 5th slot is reserved for em-1"
+    );
+
+    // 5. Zero-starvation + strict FIFO on export-mem under continuous pure-build arrival:
+    //    Release em-holder -> em-1 immediately acquires export-mem + build (never starves!),
+    //    while b-fifo-2 may take the freed 2nd build slot without delaying em-1, and a fresh
+    //    pure build waiter (b-stream) queued behind cannot starve em-2 or em-3!
+    let bstream_ready = root.join("bstream.json");
+    let mut q_bstream = ChildGroupGuard::spawn(Command::new(&bin).args([
+        "--root",
+        root.to_str().unwrap(),
+        "resource",
+        "hold",
+        "--locks",
+        "build",
+        "--wait",
+        "60",
+        "--owner",
+        "b-stream",
+        "--ready-file",
+        bstream_ready.to_str().unwrap(),
+    ]));
+    wait_queued(&mut conn, "build", "b-stream");
+
+    h_em.terminate_and_wait();
+    wait_for_file(&em1_ready, 15);
+    assert!(!em2_ready.exists(), "em-2 must wait for em-1 on export-mem");
+    assert!(!em3_ready.exists(), "em-3 must wait for em-1 on export-mem");
+
+    // Release em-1 -> em-2 immediately acquires export-mem + build (b-stream still blocked!).
+    q_em1.terminate_and_wait();
+    wait_for_file(&em2_ready, 15);
+    assert!(!em3_ready.exists(), "em-3 must wait for em-2 on export-mem");
+    assert!(
+        !bstream_ready.exists(),
+        "b-stream must NOT steal em-2/em-3's reserved build slot while build is 5/5"
+    );
+
+    // Release em-2 -> em-3 immediately acquires export-mem + build!
+    q_em2.terminate_and_wait();
+    wait_for_file(&em3_ready, 15);
+
+    // Release em-3 -> now b-stream finally grants cleanly!
+    q_em3.terminate_and_wait();
+    wait_for_file(&bstream_ready, 15);
+
+    q_bstream.terminate_and_wait();
+    q_bf2.terminate_and_wait();
+    q_bf1.terminate_and_wait();
+    h_b2.terminate_and_wait();
+    h_b0.terminate_and_wait();
+    let _ = peerswarm::resource::reap_dead_tickets(&ws, &mut conn).unwrap();
+
+    // 6. Verify gpu0 + gpu1 + sparks bundle & kakapo --exclusive keep exact existing rules
+    //    (unbounded gpu0 cannot bypass behind sparks+gpu0+gpu1; unbounded kakapo --exclusive
+    //     cannot bypass behind sparks+kakapo).
+    let sp_ready = root.join("sp-unb.json");
+    let mut h_sp = ChildGroupGuard::spawn(Command::new(&bin).args([
+        "--root",
+        root.to_str().unwrap(),
+        "resource",
+        "hold",
+        "--locks",
+        "sparks",
+        "--owner",
+        "sp-unbounded",
+        "--ready-file",
+        sp_ready.to_str().unwrap(),
+    ]));
+    wait_for_file(&sp_ready, 15);
+
+    let mut q_bundle = ChildGroupGuard::spawn(Command::new(&bin).args([
+        "--root",
+        root.to_str().unwrap(),
+        "resource",
+        "exec",
+        "--locks",
+        "sparks,gpu0,gpu1",
+        "--wait",
+        "60",
+        "--owner",
+        "gpu-bundle",
+        "--",
+        "true",
+    ]));
+    wait_queued(&mut conn, "gpu0", "gpu-bundle");
+
+    let gpu0_blocked = Command::new(&bin)
+        .args([
+            "--root",
+            root.to_str().unwrap(),
+            "resource",
+            "exec",
+            "--locks",
+            "gpu0",
+            "--wait",
+            "1",
+            "--owner",
+            "gpu0-bypass-attempt",
+            "--",
+            "true",
+        ])
+        .status()
+        .unwrap();
+    assert_eq!(
+        gpu0_blocked.code(),
+        Some(75),
+        "gpu0 must NOT bypass sparks+gpu0+gpu1 waiter"
+    );
+
+    let mut q_sk = ChildGroupGuard::spawn(Command::new(&bin).args([
+        "--root",
+        root.to_str().unwrap(),
+        "resource",
+        "exec",
+        "--locks",
+        "sparks,kakapo",
+        "--wait",
+        "60",
+        "--owner",
+        "sk-waiter",
+        "--",
+        "true",
+    ]));
+    wait_queued(&mut conn, "kakapo", "sk-waiter");
+
+    let kakapo_excl_blocked = Command::new(&bin)
+        .args([
+            "--root",
+            root.to_str().unwrap(),
+            "resource",
+            "exec",
+            "--locks",
+            "kakapo",
+            "--exclusive",
+            "--wait",
+            "1",
+            "--owner",
+            "kakapo-excl-attempt",
+            "--",
+            "true",
+        ])
+        .status()
+        .unwrap();
+    assert_eq!(
+        kakapo_excl_blocked.code(),
+        Some(75),
+        "kakapo --exclusive must NOT bypass sparks+kakapo waiter"
+    );
+
+    q_sk.terminate_and_wait();
+    q_bundle.terminate_and_wait();
+    h_sp.terminate_and_wait();
 }
 
 /// Set every mtime under `path` (symlinks themselves included) to `days` ago.

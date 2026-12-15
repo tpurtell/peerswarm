@@ -5127,15 +5127,37 @@ fn format_resource_table(rep: &resource::ResourceStatusReport) -> String {
             .collect();
         let hol_suffix = match &r.hol_blocked {
             Some(hol) => {
-                let mut detail = format!(
-                    "HOL-blocked by #{} waiting on {}",
-                    hol.head_seq,
-                    hol.waiting_on.join("+")
-                );
-                if let Some(ep) = hol.earliest_start_epoch {
-                    let rem = (ep as f64 - now_ep).max(0.0) as i64;
-                    detail.push_str(&format!(" (backfill window ~{}s)", rem));
-                }
+                let wait = hol.waiting_on.join("+");
+                let slot_word = if hol.reserved_slots == 1 { "slot" } else { "slots" };
+                let mut detail = if hol.bypass_free_slots > 0 {
+                    let mut base = format!(
+                        "{} {} reserved for #{} waiting on {}; {} open for bypass",
+                        hol.reserved_slots,
+                        slot_word,
+                        hol.head_seq,
+                        wait,
+                        hol.bypass_free_slots
+                    );
+                    if let Some(ep) = hol.earliest_start_epoch {
+                        let rem = (ep as f64 - now_ep).max(0.0) as i64;
+                        base.push_str(&format!(" (backfill window ~{}s)", rem));
+                    }
+                    base
+                } else {
+                    let mut base = format!("HOL-blocked by #{} waiting on {}", hol.head_seq, wait);
+                    let mut notes = Vec::new();
+                    if r.capacity > 1 && hol.reserved_slots > 0 {
+                        notes.push(format!("{} {} reserved", hol.reserved_slots, slot_word));
+                    }
+                    if let Some(ep) = hol.earliest_start_epoch {
+                        let rem = (ep as f64 - now_ep).max(0.0) as i64;
+                        notes.push(format!("backfill window ~{}s", rem));
+                    }
+                    if !notes.is_empty() {
+                        base.push_str(&format!(" ({})", notes.join("; ")));
+                    }
+                    base
+                };
                 if hol.blocked_behind > 0 {
                     detail.push_str(&format!(", {} queued behind", hol.blocked_behind));
                 }
@@ -5646,20 +5668,78 @@ exclusive_default = true
                         waiting_on: vec!["sparks".into()],
                         blocked_behind: 1,
                         earliest_start_epoch: Some((now_ep + 3600.0) as i64),
+                        reserved_slots: 1,
+                        bypass_free_slots: 0,
+                    }),
+                },
+                resource::ResourceStatusEntry {
+                    name: "build".into(),
+                    host: "raptor".into(),
+                    ssh_host: None,
+                    default_build_jobs: None,
+                    pressure_check: false,
+                    capacity: 5,
+                    held_slots: 2,
+                    description: String::new(),
+                    holders: vec![],
+                    queued: vec![],
+                    hol_blocked: Some(resource::HolBlockerInfo {
+                        head_seq: 25476,
+                        head_owner: "wip-native".into(),
+                        waiting_on: vec!["export-mem".into()],
+                        blocked_behind: 2,
+                        earliest_start_epoch: None,
+                        reserved_slots: 1,
+                        bypass_free_slots: 2,
+                    }),
+                },
+                resource::ResourceStatusEntry {
+                    name: "gpu0".into(),
+                    host: "raptor".into(),
+                    ssh_host: None,
+                    default_build_jobs: None,
+                    pressure_check: false,
+                    capacity: 1,
+                    held_slots: 0,
+                    description: String::new(),
+                    holders: vec![],
+                    queued: vec![],
+                    hol_blocked: Some(resource::HolBlockerInfo {
+                        head_seq: 15099,
+                        head_owner: "agy".into(),
+                        waiting_on: vec!["sparks".into()],
+                        blocked_behind: 0,
+                        earliest_start_epoch: Some((now_ep + 1800.0) as i64),
+                        reserved_slots: 1,
+                        bypass_free_slots: 0,
                     }),
                 },
             ],
         };
         let rendered = format_resource_table(&rep);
         let lines: Vec<&str> = rendered.lines().collect();
-        assert_eq!(lines.len(), 2);
+        assert_eq!(lines.len(), 4);
         assert!(!lines[0].contains("HOL-blocked"), "busy sparks line must stay clean: {}", lines[0]);
         assert!(
             lines[1].contains("HOL-blocked by #15086 waiting on sparks")
+                && lines[1].contains("1 slot reserved")
                 && lines[1].contains("backfill window ~")
                 && lines[1].contains("1 queued behind"),
-            "idle HOL-blocked line must explain head, bottleneck, backfill window, and depth: {}",
+            "idle HOL-blocked counting-pool line must explain head, reserved slots, backfill window, and depth: {}",
             lines[1]
+        );
+        assert!(
+            lines[2].contains("1 slot reserved for #25476 waiting on export-mem; 2 open for bypass")
+                && lines[2].contains("2 queued behind")
+                && !lines[2].contains("HOL-blocked"),
+            "counting pool with bypass slots open must report reserved vs bypass clearly: {}",
+            lines[2]
+        );
+        assert!(
+            lines[3].contains("HOL-blocked by #15099 waiting on sparks (backfill window ~")
+                && !lines[3].contains("slot reserved"),
+            "cap=1 HOL-blocked line must stay compact without redundant reserved count: {}",
+            lines[3]
         );
     }
 

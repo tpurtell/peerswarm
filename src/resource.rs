@@ -538,8 +538,9 @@ fn check_resources_pressure(
     PressureVerdict::Clear
 }
 
-/// Head-of-line (HOL) blocking summary for an idle or partially-free resource whose FIFO head is
-/// a multi-resource ticket waiting on one or more other busy/contended resources (#626).
+/// Head-of-line (HOL) blocking / slot-reservation summary for an idle or partially-free resource
+/// whose FIFO head is a multi-resource ticket waiting on one or more other busy/contended
+/// resources (#626, #876).
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub struct HolBlockerInfo {
     pub head_seq: i64,
@@ -548,6 +549,14 @@ pub struct HolBlockerInfo {
     pub blocked_behind: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub earliest_start_epoch: Option<i64>,
+    /// Slots of this resource reserved for queued multi-resource waiters (bounded by co-resource
+    /// concurrency, e.g. N waiters sharing `export-mem` reserve 1 `build` slot) (#876).
+    #[serde(default)]
+    pub reserved_slots: usize,
+    /// Remaining free slots immediately usable by non-exclusive single-resource requests without
+    /// delaying any queued waiter (`0` means pure requests behind the head are HOL-blocked) (#876).
+    #[serde(default)]
+    pub bypass_free_slots: usize,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -2180,6 +2189,67 @@ fn slots_needed(exclusive: bool, cap: usize) -> usize {
     }
 }
 
+/// Compute a sound, subset-monotone upper bound on the maximum number of slots of `res`
+/// (`capacity = cap`) that any simultaneously-runnable subset of `waiters` can hold at once (#876).
+///
+/// - Any `--exclusive` waiter needs all `cap` slots of `res` by itself, reserving `cap`.
+/// - Non-exclusive single-resource waiters (requesting only `res`) have no external concurrency
+///   bottleneck and each reserve `1` slot (preserving strict FIFO order among pure `res` tickets).
+/// - Non-exclusive multi-resource waiters requesting `res` plus one or more other resources
+///   `other != res` are partitioned by their narrowest co-resource
+///   `argmin_{other != res} (cap(other), other)` (a pure function of each ticket alone, which
+///   guarantees strict subset monotonicity for `compute_blocking_deadlines`). Because at most
+///   `cap(other)` tickets in group `G_other` can hold `other` simultaneously, group `G_other` can
+///   simultaneously hold at most `min(|G_other|, cap(other))` slots of `res`.
+/// - The total is clamped to `cap.max(1)`: since `free_count <= cap` and any request needs at
+///   least `1` slot, every value `>= cap` identically forbids unreserved surplus grants.
+///
+/// Proof of zero starvation:
+/// For any subset `A ⊆ waiters` that can hold locks simultaneously, `{single} ∪ {G_r}` is a
+/// disjoint partition of non-exclusive waiters and every `t ∈ G_r` requires `1` slot of `r`, so
+/// `|A| = |A ∩ single| + Σ_r |A ∩ G_r| <= |single| + Σ_r min(|G_r|, cap(r))`.
+/// Keeping at least `effective_reserved_slots_on_res` free slots on `res` guarantees that every
+/// simultaneously-unblockable waiter (e.g. the head `build+export-mem` waiter when `export-mem`
+/// frees) always has a `res` slot waiting and starts immediately without starving.
+fn effective_reserved_slots_on_res(
+    ws: &Workspace,
+    res: &str,
+    cap: usize,
+    waiters: &[&ResourceTicket],
+) -> usize {
+    if waiters.is_empty() {
+        return 0;
+    }
+    let eff_cap = cap.max(1);
+    if waiters.iter().any(|t| t.exclusive) {
+        return eff_cap;
+    }
+    let mut single_count: usize = 0;
+    let mut by_bottleneck: HashMap<&str, (usize, usize)> = HashMap::new();
+    for t in waiters {
+        let bottleneck = t
+            .resources
+            .iter()
+            .filter(|r| r.as_str() != res)
+            .map(|r| (ws.resource_capacity(r).max(1), r.as_str()))
+            .min();
+        match bottleneck {
+            None => {
+                single_count = single_count.saturating_add(1);
+            }
+            Some((other_cap, other_name)) => {
+                let entry = by_bottleneck.entry(other_name).or_insert((other_cap, 0));
+                entry.1 = entry.1.saturating_add(1);
+            }
+        }
+    }
+    let mut total = single_count;
+    for (_, (other_cap, count)) in by_bottleneck {
+        total = total.saturating_add(count.min(other_cap));
+    }
+    total.min(eff_cap)
+}
+
 /// Evaluate whether `seq` can be granted right now given a consistent snapshot of `held`,
 /// `queued`, and `allocs`. Returns `Some((chosen_slots, backfilled_ahead_of, release_by))` if
 /// grantable, or `None` if blocked by active allocations or older FIFO waiters.
@@ -2254,12 +2324,16 @@ fn evaluate_grant_eligibility_at(
         free_by_res.insert(res.as_str(), free_count);
     }
 
-    // Per-resource contention check (#626):
-    // On a counting pool (e.g. `build` 1/5 or `kakapo` 0/3), if remaining free slots AFTER
-    // granting this ticket still cover the full slot demand of EVERY earlier queued ticket on
-    // that resource (`free_count >= my_need + reserved_by_older`), granting this ticket can NEVER
-    // delay any earlier waiter — even if this ticket has no `--max-run`. Only resources without
-    // surplus free capacity create contention requiring time-bounded conservative backfill.
+    // Per-resource contention check (#626, #876):
+    // On a counting pool (e.g. `build` 2/5 or `kakapo` 0/3), compute the co-resource-bounded
+    // maximum simultaneous slot demand `reserved_by_older` of earlier queued tickets on `res`
+    // (for instance, N waiters sharing `export-mem` (cap=1) can hold at most 1 `build` slot at
+    // once, so they reserve 1 `build` slot instead of N). If remaining free slots AFTER granting
+    // this ticket still cover `reserved_by_older` (`free_count >= my_need + reserved_by_older`),
+    // granting this ticket can NEVER delay or starve any earlier waiter — even without `--max-run`.
+    // Exclusive (`cap == 1`) resources and `--exclusive` requests always have `free_count < my_need
+    // + reserved_by_older` whenever any earlier waiter exists and retain strict FIFO + bounded
+    // conservative backfill.
     let mut contending_older: Vec<&ResourceTicket> = Vec::new();
     for res in canonical {
         let cap = ws.resource_capacity(res);
@@ -2276,10 +2350,7 @@ fn evaluate_grant_eligibility_at(
         if older_on_res.is_empty() {
             continue;
         }
-        let reserved_by_older: usize = older_on_res
-            .iter()
-            .map(|t| slots_needed(t.exclusive, cap))
-            .fold(0usize, usize::saturating_add);
+        let reserved_by_older = effective_reserved_slots_on_res(ws, res, cap, &older_on_res);
         if free_count >= my_need.saturating_add(reserved_by_older) {
             continue;
         }
@@ -2631,12 +2702,15 @@ fn held_ready_time_on_res(
 }
 
 /// Earliest time `t >= now_ep` when a single resource can satisfy `need` in FIFO order after
-/// currently-held slots and earlier queued waiters `(need_prev, W(prev))`.
+/// currently-held slots and earlier queued waiters `(prev_ticket, W(prev))`, using the same
+/// co-resource-bounded reservation calculation as `evaluate_grant_eligibility_at` (#876).
 fn fifo_ready_time_on_res(
+    ws: &Workspace,
+    res: &str,
     cap: usize,
     need: usize,
     held_slot_rels: &[f64],
-    prev_waits: &[(usize, f64)],
+    prev_waits: &[(&ResourceTicket, f64)],
     now_ep: f64,
 ) -> f64 {
     let mut times = Vec::with_capacity(held_slot_rels.len() + prev_waits.len() + 1);
@@ -2647,11 +2721,12 @@ fn fifo_ready_time_on_res(
     for t in times {
         let still_held = held_slot_rels.iter().filter(|&&r| r > t).count();
         let free_at = cap.saturating_sub(still_held);
-        let still_ahead = prev_waits
+        let still_ahead_tickets: Vec<&ResourceTicket> = prev_waits
             .iter()
             .filter(|&&(_, w_prev)| w_prev > t)
-            .map(|&(n, _)| n)
-            .fold(0usize, usize::saturating_add);
+            .map(|&(prev, _)| prev)
+            .collect();
+        let still_ahead = effective_reserved_slots_on_res(ws, res, cap, &still_ahead_tickets);
         if free_at >= need.saturating_add(still_ahead) {
             return t;
         }
@@ -2692,7 +2767,7 @@ fn compute_blocking_deadlines(
     for t in &older_queued {
         let mut t_held_all = now_ep;
         let mut t_fifo_all = now_ep;
-        let mut per_res_prev: Vec<(&str, Vec<(usize, f64)>)> =
+        let mut per_res_prev: Vec<(&str, Vec<(&ResourceTicket, f64)>)> =
             Vec::with_capacity(t.resources.len());
 
         for res in &t.resources {
@@ -2705,7 +2780,7 @@ fn compute_blocking_deadlines(
                 t_held_all = r_held;
             }
 
-            let mut prev_waits: Vec<(usize, f64)> = Vec::new();
+            let mut prev_waits: Vec<(&ResourceTicket, f64)> = Vec::new();
             for prev in &older_queued {
                 if prev.seq >= t.seq {
                     break;
@@ -2715,11 +2790,11 @@ fn compute_blocking_deadlines(
                 }
                 if prev.resources.contains(res) {
                     let prev_w = w_num.get(&prev.seq).copied().unwrap_or(now_ep);
-                    prev_waits.push((slots_needed(prev.exclusive, cap), prev_w));
+                    prev_waits.push((*prev, prev_w));
                 }
             }
 
-            let r_fifo = fifo_ready_time_on_res(cap, need, rels, &prev_waits, now_ep);
+            let r_fifo = fifo_ready_time_on_res(ws, res, cap, need, rels, &prev_waits, now_ep);
             if r_fifo > t_fifo_all {
                 t_fifo_all = r_fifo;
             }
@@ -2755,11 +2830,13 @@ fn compute_blocking_deadlines(
                         let rels = held_by_res.get(*res).map(Vec::as_slice).unwrap_or(&[]);
                         let still_held = rels.iter().filter(|&&r| r > cand_t).count();
                         let free_at = cap.saturating_sub(still_held);
-                        let still_ahead: usize = prev_waits
+                        let still_ahead_tickets: Vec<&ResourceTicket> = prev_waits
                             .iter()
                             .filter(|&&(_, w_prev)| w_prev > cand_t)
-                            .map(|&(n, _)| n)
-                            .fold(0usize, usize::saturating_add);
+                            .map(|&(prev, _)| prev)
+                            .collect();
+                        let still_ahead =
+                            effective_reserved_slots_on_res(ws, res, cap, &still_ahead_tickets);
                         if free_at >= need.saturating_add(still_ahead) {
                             return true;
                         }
@@ -2847,14 +2924,16 @@ fn compute_hol_blockers(
             let other_used = *used_by_res.get(other.as_str()).unwrap_or(&0);
             let other_free = other_cap.saturating_sub(other_used);
             let head_need_other = slots_needed(head.exclusive, other_cap);
-            let reserved_before_head: usize = sorted_queued
+            let prev_on_other: Vec<&ResourceTicket> = sorted_queued
                 .iter()
+                .copied()
                 .take_while(|prev| prev.seq < head.seq)
                 .filter(|prev| {
                     head.enclosing_gate_seq != Some(prev.seq) && prev.resources.contains(other)
                 })
-                .map(|prev| slots_needed(prev.exclusive, other_cap))
-                .fold(0usize, usize::saturating_add);
+                .collect();
+            let reserved_before_head =
+                effective_reserved_slots_on_res(ws, other, other_cap, &prev_on_other);
             if other_free < head_need_other.saturating_add(reserved_before_head) {
                 waiting_on.push(other.clone());
             }
@@ -2862,6 +2941,16 @@ fn compute_hol_blockers(
         if waiting_on.is_empty() {
             continue;
         }
+
+        let multi_waiters: Vec<&ResourceTicket> = q_list
+            .iter()
+            .copied()
+            .filter(|t| t.resources.iter().any(|r| r.as_str() != res_name))
+            .collect();
+        let reserved_slots =
+            effective_reserved_slots_on_res(ws, res_name, cap, &multi_waiters).min(free);
+        let all_reserved = effective_reserved_slots_on_res(ws, res_name, cap, &q_list);
+        let bypass_free_slots = free.saturating_sub(all_reserved);
 
         let earliest_start_epoch = w_map
             .get(&head.seq)
@@ -2876,6 +2965,8 @@ fn compute_hol_blockers(
                 waiting_on,
                 blocked_behind: q_list.len().saturating_sub(1),
                 earliest_start_epoch,
+                reserved_slots,
+                bypass_free_slots,
             },
         );
     }
@@ -7579,9 +7670,10 @@ capacity = 1
         let (_tmp, ws) = make_swarm626_workspace();
         let now = 1_800_000_000.0;
 
-        // (e) Incident 3: build (cap=5) + export-mem (cap=1):
+        // (e) Incident 3 (#626, refined in #876): build (cap=5) + export-mem (cap=1):
         //     #1 holds build+export-mem (rel_in=7h); #2, #3 queued on build+export-mem.
-        //     build has 4 free slots; #2+#3 need 2 slots -> 2 surplus slots available!
+        //     Because #2 and #3 both serialize on export-mem (cap=1), at most 1 of them can hold
+        //     `build` at once -> they reserve 1 `build` slot (not 2!), leaving 3 surplus slots!
         let h1 = make_ticket(
             1,
             &["build", "export-mem"],
@@ -7601,7 +7693,7 @@ capacity = 1
         alloc_slots(&mut allocs, 1, "build", vec![0]);
         alloc_slots(&mut allocs, 1, "export-mem", vec![0]);
 
-        // Unbounded T (#4) granted on surplus slot 1 (leaves 3 free >= 2 reserved)!
+        // Unbounded T (#4) granted on surplus slot 1 (leaves 3 free >= 1 reserved)!
         let (slots4, bf4, rel4) = evaluate_grant_eligibility_at(
             &ws, 4, &["build".into()], false, false, None, false, 80,
             &HashSet::new(), &held, &[q2.clone(), q3.clone(), q4], &allocs, now,
@@ -7611,7 +7703,7 @@ capacity = 1
         assert_eq!(bf4, None, "surplus grant does not borrow from earlier waiters");
         assert_eq!(rel4, None);
 
-        // Commit #4 as held, then unbounded #5 also fits on surplus slot 2 (leaves 2 free == 2 reserved)!
+        // Commit #4 as held, then unbounded #5 fits on surplus slot 2 (leaves 2 free >= 1 reserved)!
         held.push(make_ticket(4, &["build"], false, "held", "agy", None, 80, None));
         alloc_slots(&mut allocs, 4, "build", vec![1]);
         let q5 = make_ticket(5, &["build"], false, "queued", "agy", None, 80, None);
@@ -7623,30 +7715,43 @@ capacity = 1
         assert_eq!(slots5.get("build"), Some(&vec![2]));
         assert_eq!(bf5, None);
 
-        // Commit #5 as held -> now 3/5 held (2 free == 2 reserved for #2+#3).
-        // Unbounded #6 MUST BE BLOCKED so #2 and #3's slots stay reserved!
+        // Commit #5 as held -> 3/5 held (2 free > 1 reserved for #2/#3 serialized on export-mem).
+        // Unbounded #6 ALSO grants on surplus slot 3 (leaves 1 free == 1 reserved)!
         held.push(make_ticket(5, &["build"], false, "held", "agy", None, 80, None));
         alloc_slots(&mut allocs, 5, "build", vec![2]);
         let q6 = make_ticket(6, &["build"], false, "queued", "agy", None, 80, None);
+        let (slots6, bf6, _) = evaluate_grant_eligibility_at(
+            &ws, 6, &["build".into()], false, false, None, false, 80,
+            &HashSet::new(), &held, &[q2.clone(), q3.clone(), q6], &allocs, now,
+        )
+        .expect("third surplus build slot must grant when #2/#3 share export-mem (cap=1)");
+        assert_eq!(slots6.get("build"), Some(&vec![3]));
+        assert_eq!(bf6, None);
+
+        // Commit #6 as held -> now 4/5 held (1 free == 1 reserved for #2).
+        // Unbounded #7 MUST BE BLOCKED so #2's reserved build slot stays protected!
+        held.push(make_ticket(6, &["build"], false, "held", "agy", None, 80, None));
+        alloc_slots(&mut allocs, 6, "build", vec![3]);
+        let q7 = make_ticket(7, &["build"], false, "queued", "agy", None, 80, None);
         assert!(
             evaluate_grant_eligibility_at(
-                &ws, 6, &["build".into()], false, false, None, false, 80,
-                &HashSet::new(), &held, &[q2.clone(), q3.clone(), q6], &allocs, now,
+                &ws, 7, &["build".into()], false, false, None, false, 80,
+                &HashSet::new(), &held, &[q2.clone(), q3.clone(), q7], &allocs, now,
             )
             .is_none(),
-            "unbounded build request MUST block once only reserved slots remain"
+            "unbounded build request MUST block once only the 1 reserved slot remains"
         );
 
-        // Yet a bounded #7 (--max-run 1800) CAN still backfill into slot 3 because export-mem
+        // Yet a bounded #8 (--max-run 1800) CAN still backfill into slot 4 because export-mem
         // won't free for 7h!
-        let q7 = make_ticket(7, &["build"], false, "queued", "codex", Some(1800), 80, None);
-        let (slots7, bf7, _) = evaluate_grant_eligibility_at(
-            &ws, 7, &["build".into()], false, false, Some(1800), false, 80,
-            &HashSet::new(), &held, &[q2.clone(), q3.clone(), q7], &allocs, now,
+        let q8 = make_ticket(8, &["build"], false, "queued", "codex", Some(1800), 80, None);
+        let (slots8, bf8, _) = evaluate_grant_eligibility_at(
+            &ws, 8, &["build".into()], false, false, Some(1800), false, 80,
+            &HashSet::new(), &held, &[q2.clone(), q3.clone(), q8], &allocs, now,
         )
         .expect("bounded build request must backfill into reserved slot while export-mem is held 7h");
-        assert_eq!(slots7.get("build"), Some(&vec![3]));
-        assert_eq!(bf7, Some(2));
+        assert_eq!(slots8.get("build"), Some(&vec![4]));
+        assert_eq!(bf8, Some(2));
 
         // Exclusive earlier waiter on a counting pool leaves ZERO surplus slots.
         let q_excl = make_ticket(2, &["sparks", "kakapo"], true, "queued", "codex", Some(600), 80, None);
@@ -7891,12 +7996,14 @@ capacity = 1
         let by_name: HashMap<&str, &ResourceStatusEntry> =
             rep.resources.iter().map(|r| (r.name.as_str(), r)).collect();
 
-        // kakapo (0/3): HOL-blocked by #3 waiting on sparks, 1 queued behind, finite earliest_start
+        // kakapo (0/3): HOL-blocked by #3 waiting on sparks (1 reserved, #4 exclusive queued -> 0 bypass)
         let kakapo_hol = by_name["kakapo"].hol_blocked.as_ref().expect("kakapo must report HOL-blocked");
         assert_eq!(kakapo_hol.head_seq, 3);
         assert_eq!(kakapo_hol.waiting_on, vec!["sparks".to_string()]);
         assert_eq!(kakapo_hol.blocked_behind, 1);
         assert!(kakapo_hol.earliest_start_epoch.is_some());
+        assert_eq!(kakapo_hol.reserved_slots, 1);
+        assert_eq!(kakapo_hol.bypass_free_slots, 0);
 
         // gpu0 (0/1): HOL-blocked by #5 waiting on sparks, 0 queued behind
         let gpu0_hol = by_name["gpu0"].hol_blocked.as_ref().expect("gpu0 must report HOL-blocked");
@@ -7904,17 +8011,582 @@ capacity = 1
         assert_eq!(gpu0_hol.waiting_on, vec!["sparks".to_string()]);
         assert_eq!(gpu0_hol.blocked_behind, 0);
         assert!(gpu0_hol.earliest_start_epoch.is_some());
+        assert_eq!(gpu0_hol.reserved_slots, 1);
+        assert_eq!(gpu0_hol.bypass_free_slots, 0);
 
-        // build (1/5): HOL-blocked by #6 waiting on export-mem (unbounded -> earliest_start None)
-        let build_hol = by_name["build"].hol_blocked.as_ref().expect("build must report HOL-blocked");
+        // build (1/5): 1 slot reserved for #6 waiting on export-mem; 3 free slots open for bypass!
+        let build_hol = by_name["build"].hol_blocked.as_ref().expect("build must report reservation/HOL info");
         assert_eq!(build_hol.head_seq, 6);
         assert_eq!(build_hol.waiting_on, vec!["export-mem".to_string()]);
         assert_eq!(build_hol.earliest_start_epoch, None);
+        assert_eq!(build_hol.reserved_slots, 1);
+        assert_eq!(build_hol.bypass_free_slots, 3);
 
         // Full or single-resource queues must NOT report HOL-blocked!
         assert!(by_name["sparks"].hol_blocked.is_none());
         assert!(by_name["export-mem"].hol_blocked.is_none());
         assert!(by_name["gpu1"].hol_blocked.is_none());
+    }
+
+    fn make_swarm876_workspace() -> (tempfile::TempDir, Workspace) {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        std::fs::create_dir_all(repo.join("peerswarm.state/work")).unwrap();
+        std::fs::write(
+            repo.join("peerswarm.toml"),
+            r#"
+[project]
+name = "swarm876-unit"
+master = "agy"
+
+[telemetry]
+host_aliases = { local = "raptor" }
+
+[peers.agy]
+cli = "agy"
+vendor = "google"
+model = "gemini-4-neon-xhigh"
+
+[resources]
+order = ["sparks", "gpu0", "gpu1", "rhea", "moa", "kakapo", "cassowary", "maxq", "maxq-build", "build", "export-mem", "cpu-gate"]
+
+[resources.definitions.sparks]
+capacity = 1
+
+[resources.definitions.gpu0]
+capacity = 1
+
+[resources.definitions.gpu1]
+capacity = 1
+
+[resources.definitions.rhea]
+capacity = 1
+ssh_host = "rhea"
+
+[resources.definitions.moa]
+capacity = 1
+ssh_host = "moa"
+
+[resources.definitions.kakapo]
+capacity = 3
+ssh_host = "kakapo"
+
+[resources.definitions.cassowary]
+capacity = 3
+ssh_host = "cassowary"
+
+[resources.definitions.maxq]
+capacity = 1
+ssh_host = "maxq"
+
+[resources.definitions.maxq-build]
+capacity = 2
+ssh_host = "maxq"
+
+[resources.definitions.build]
+capacity = 5
+
+[resources.definitions.export-mem]
+capacity = 1
+
+[resources.definitions.cpu-gate]
+capacity = 3
+"#,
+        )
+        .unwrap();
+        let ws = Workspace::load_from_root(repo).unwrap();
+        (tmp, ws)
+    }
+
+    #[test]
+    fn swarm876_effective_reserved_slots_co_resource_bounds_and_monotonicity() {
+        let (_tmp, ws) = make_swarm876_workspace();
+
+        // 1..5 non-exclusive build+export-mem waiters serialize on export-mem (cap=1) -> always 1!
+        let em: Vec<ResourceTicket> = (1..=5)
+            .map(|seq| make_ticket(seq, &["build", "export-mem"], false, "queued", "w", None, 80, None))
+            .collect();
+        for k in 1..=5 {
+            let slice: Vec<&ResourceTicket> = em.iter().take(k).collect();
+            assert_eq!(
+                effective_reserved_slots_on_res(&ws, "build", 5, &slice),
+                1,
+                "{k} build+export-mem waiters must reserve exactly 1 build slot"
+            );
+        }
+
+        // Disjoint cap=1 bottlenecks (export-mem + gpu0) can unblock simultaneously -> reserve 2.
+        let t_em1 = make_ticket(1, &["build", "export-mem"], false, "queued", "a", None, 80, None);
+        let t_em2 = make_ticket(2, &["build", "export-mem"], false, "queued", "b", None, 80, None);
+        let t_g0_1 = make_ticket(3, &["build", "gpu0"], false, "queued", "c", None, 80, None);
+        let t_g0_2 = make_ticket(4, &["build", "gpu0"], false, "queued", "d", None, 80, None);
+        assert_eq!(
+            effective_reserved_slots_on_res(&ws, "build", 5, &[&t_em1, &t_em2, &t_g0_1, &t_g0_2]),
+            2
+        );
+
+        // Multi-lock with mixed caps picks narrowest co-resource (export-mem cap=1 < cpu-gate cap=3).
+        let t_mixed = make_ticket(5, &["build", "export-mem", "cpu-gate"], false, "queued", "m", None, 80, None);
+        assert_eq!(
+            effective_reserved_slots_on_res(&ws, "build", 5, &[&t_mixed, &t_em1, &t_em2]),
+            1
+        );
+
+        // Wider counting co-resource (cpu-gate cap=3): 4 waiters reserve 3 (not 4, not 1).
+        let cg: Vec<ResourceTicket> = (10..14)
+            .map(|seq| make_ticket(seq, &["build", "cpu-gate"], false, "queued", "cg", None, 80, None))
+            .collect();
+        let cg_refs: Vec<&ResourceTicket> = cg.iter().collect();
+        assert_eq!(effective_reserved_slots_on_res(&ws, "build", 5, &cg_refs[..2]), 2);
+        assert_eq!(effective_reserved_slots_on_res(&ws, "build", 5, &cg_refs[..3]), 3);
+        assert_eq!(effective_reserved_slots_on_res(&ws, "build", 5, &cg_refs), 3);
+
+        // Pure single-resource build waiters add +1 each, clamped at cap=5.
+        let pure: Vec<ResourceTicket> = (20..27)
+            .map(|seq| make_ticket(seq, &["build"], false, "queued", "b", None, 80, None))
+            .collect();
+        let pure_refs: Vec<&ResourceTicket> = pure.iter().collect();
+        assert_eq!(effective_reserved_slots_on_res(&ws, "build", 5, &[&t_em1, &t_em2, pure_refs[0]]), 2);
+        assert_eq!(effective_reserved_slots_on_res(&ws, "build", 5, &pure_refs), 5);
+
+        // Any --exclusive waiter reserves the entire pool (cap=5).
+        let t_excl = make_ticket(30, &["build", "export-mem"], true, "queued", "x", None, 80, None);
+        assert_eq!(effective_reserved_slots_on_res(&ws, "build", 5, &[&t_excl, &t_em1]), 5);
+
+        // Subset monotonicity check across overlapping multi-lock combinations.
+        let t_ab = make_ticket(40, &["build", "export-mem", "gpu0"], false, "queued", "u", None, 80, None);
+        let t_ac = make_ticket(41, &["build", "export-mem", "gpu1"], false, "queued", "v", None, 80, None);
+        let t_b = make_ticket(42, &["build", "gpu0"], false, "queued", "w", None, 80, None);
+        let t_c = make_ticket(43, &["build", "gpu1"], false, "queued", "x", None, 80, None);
+        let universe = [&t_ab, &t_ac, &t_b, &t_c, &t_em1, pure_refs[0]];
+        for mask_sub in 0usize..(1 << universe.len()) {
+            let sub: Vec<&ResourceTicket> = universe
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| (mask_sub & (1 << i)) != 0)
+                .map(|(_, t)| *t)
+                .collect();
+            let r_sub = effective_reserved_slots_on_res(&ws, "build", 5, &sub);
+            for add_idx in 0..universe.len() {
+                if (mask_sub & (1 << add_idx)) != 0 {
+                    continue;
+                }
+                let mut sup = sub.clone();
+                sup.push(universe[add_idx]);
+                let r_sup = effective_reserved_slots_on_res(&ws, "build", 5, &sup);
+                assert!(
+                    r_sup >= r_sub,
+                    "subset monotonicity violated: sub={r_sub} > sup={r_sup} (mask={mask_sub:#b}, add={add_idx})"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn swarm876_build_bypasses_multiple_export_mem_waiters_preserves_fifo_and_zero_starvation() {
+        let (_tmp, ws) = make_swarm876_workspace();
+        let now = 1_800_000_000.0;
+
+        // Reproduce the exact 2026-12-16 00:18-00:25 raptor incident:
+        // build (cap=5) is 2/5 held (unbounded build+export-mem holder #1 + unbounded build #2),
+        // leaving 3 free slots; THREE build+export-mem waiters (#3, #4, #5) sit ahead of pure
+        // build tickets (#6, #7, #8, #9).
+        let h1 = make_ticket(1, &["build", "export-mem"], false, "held", "wip-native", None, 80, None);
+        let h2 = make_ticket(2, &["build"], false, "held", "wip-rust", None, 80, None);
+        let q3 = make_ticket(3, &["build", "export-mem"], false, "queued", "em-1", None, 80, None);
+        let q4 = make_ticket(4, &["build", "export-mem"], false, "queued", "em-2", None, 80, None);
+        let q5 = make_ticket(5, &["build", "export-mem"], false, "queued", "em-3", None, 80, None);
+        let q6 = make_ticket(6, &["build"], false, "queued", "cpu-gate-cargo", Some(7200), 80, None);
+        let q7 = make_ticket(7, &["build"], false, "queued", "claude-1", Some(1700), 80, None);
+        let q8 = make_ticket(8, &["build"], false, "queued", "claude-2", None, 80, None);
+        let q9 = make_ticket(9, &["build"], false, "queued", "wip-rust-2", None, 80, None);
+
+        let mut held = vec![h1.clone(), h2.clone()];
+        let mut allocs = HashMap::new();
+        alloc_slots(&mut allocs, 1, "build", vec![0]);
+        alloc_slots(&mut allocs, 1, "export-mem", vec![0]);
+        alloc_slots(&mut allocs, 2, "build", vec![1]);
+
+        // #6 (pure build) bypasses #3, #4, #5 (free=3, reserved=1 -> 3 >= 1+1) -> takes slot 2!
+        let (slots6, bf6, _) = evaluate_grant_eligibility_at(
+            &ws, 6, &["build".into()], false, false, Some(7200), false, 80,
+            &HashSet::new(), &held, &[q3.clone(), q4.clone(), q5.clone(), q6.clone(), q7.clone(), q8.clone(), q9.clone()],
+            &allocs, now,
+        )
+        .expect("#6 pure build must bypass 3 export-mem waiters when 3 build slots are free");
+        assert_eq!(slots6.get("build"), Some(&vec![2]));
+        assert_eq!(bf6, None);
+
+        // Commit #6 -> now 3/5 held (free=2, reserved=1).
+        held.push(make_ticket(6, &["build"], false, "held", "cpu-gate-cargo", Some(7200), 80, None));
+        alloc_slots(&mut allocs, 6, "build", vec![2]);
+
+        // Strict FIFO among pure build tickets: with free=2 (1 unreserved slot left), #8 MUST NOT
+        // jump ahead of #7!
+        assert!(
+            evaluate_grant_eligibility_at(
+                &ws, 8, &["build".into()], false, false, None, false, 80,
+                &HashSet::new(), &held, &[q3.clone(), q4.clone(), q5.clone(), q7.clone(), q8.clone(), q9.clone()],
+                &allocs, now,
+            )
+            .is_none(),
+            "pure build #8 MUST NOT jump ahead of older pure build #7 when only 1 unreserved slot is free"
+        );
+
+        // #7 (older pure build) grants on slot 3 -> leaves free=1 == 1 reserved!
+        let (slots7, bf7, _) = evaluate_grant_eligibility_at(
+            &ws, 7, &["build".into()], false, false, Some(1700), false, 80,
+            &HashSet::new(), &held, &[q3.clone(), q4.clone(), q5.clone(), q7.clone(), q8.clone(), q9.clone()],
+            &allocs, now,
+        )
+        .expect("pure build #7 must take the 4th slot while leaving the 5th slot reserved");
+        assert_eq!(slots7.get("build"), Some(&vec![3]));
+        assert_eq!(bf7, None);
+
+        // Commit #7 -> now 4/5 held (free=1).
+        held.push(make_ticket(7, &["build"], false, "held", "claude-1", Some(1700), 80, None));
+        alloc_slots(&mut allocs, 7, "build", vec![3]);
+
+        // With free=1 (last slot strictly reserved for #3): neither unbounded #8 nor bounded #9
+        // (with unbounded export-mem holder #1) may bypass!
+        assert!(
+            evaluate_grant_eligibility_at(
+                &ws, 8, &["build".into()], false, false, None, false, 80,
+                &HashSet::new(), &held, &[q3.clone(), q4.clone(), q5.clone(), q8.clone(), q9.clone()],
+                &allocs, now,
+            )
+            .is_none(),
+            "pure build #8 MUST block when only the 1 reserved build slot remains"
+        );
+        assert!(
+            evaluate_grant_eligibility_at(
+                &ws, 9, &["build".into()], false, false, Some(60), false, 80,
+                &HashSet::new(), &held, &[q3.clone(), q4.clone(), q5.clone(), q8.clone(), q9.clone()],
+                &allocs, now,
+            )
+            .is_none(),
+            "pure build #9 MUST block when export-mem holder is unbounded and only 1 slot remains"
+        );
+
+        // Zero starvation test A: release #1 (build+export-mem) -> export-mem frees & build has
+        // slots 0 and 4 free (free=2). Even if #8 polls before #3, #8 takes slot 0 leaving slot 4
+        // free, #9 is STILL blocked (free=1 < 1+1), and #3 IMMEDIATELY acquires build+export-mem!
+        held.retain(|t| t.seq != 1);
+        allocs.remove(&1);
+        let (slots8, _, _) = evaluate_grant_eligibility_at(
+            &ws, 8, &["build".into()], false, false, None, false, 80,
+            &HashSet::new(), &held, &[q3.clone(), q4.clone(), q5.clone(), q8.clone(), q9.clone()],
+            &allocs, now,
+        )
+        .expect("#8 may take the 2nd free build slot after #1 releases while leaving 1 reserved for #3");
+        held.push(make_ticket(8, &["build"], false, "held", "claude-2", None, 80, None));
+        alloc_slots(&mut allocs, 8, "build", slots8["build"].clone());
+
+        // #9 MUST NOT steal the final reserved slot from #3!
+        assert!(
+            evaluate_grant_eligibility_at(
+                &ws, 9, &["build".into()], false, false, None, false, 80,
+                &HashSet::new(), &held, &[q3.clone(), q4.clone(), q5.clone(), q9.clone()],
+                &allocs, now,
+            )
+            .is_none(),
+            "#9 MUST NOT steal #3's reserved slot while export-mem is free"
+        );
+        // #4 MUST NOT jump ahead of #3 on export-mem (strict FIFO on export-mem)!
+        assert!(
+            evaluate_grant_eligibility_at(
+                &ws, 4, &["build".into(), "export-mem".into()], false, false, None, false, 80,
+                &HashSet::new(), &held, &[q3.clone(), q4.clone(), q5.clone(), q9.clone()],
+                &allocs, now,
+            )
+            .is_none(),
+            "#4 MUST wait for #3 in strict FIFO order on export-mem"
+        );
+        // #3 IMMEDIATELY acquires BOTH export-mem and its reserved build slot!
+        let (slots3, bf3, _) = evaluate_grant_eligibility_at(
+            &ws, 3, &["build".into(), "export-mem".into()], false, false, None, false, 80,
+            &HashSet::new(), &held, &[q3.clone(), q4.clone(), q5.clone(), q9.clone()],
+            &allocs, now,
+        )
+        .expect("#3 MUST immediately acquire export-mem + its reserved build slot");
+        assert_eq!(slots3.get("export-mem"), Some(&vec![0]));
+        assert_eq!(slots3.get("build").map(Vec::len), Some(1));
+        assert_eq!(bf3, None);
+
+        // Commit #3 (now 5/5 build held, 1/1 export-mem held), then release #3 -> free(build)=1,
+        // free(export-mem)=1 -> #9 STILL blocked, #5 blocked behind #4, #4 IMMEDIATELY grants!
+        held.push(make_ticket(3, &["build", "export-mem"], false, "held", "em-1", None, 80, None));
+        alloc_slots(&mut allocs, 3, "build", slots3["build"].clone());
+        alloc_slots(&mut allocs, 3, "export-mem", vec![0]);
+        held.retain(|t| t.seq != 3);
+        allocs.remove(&3);
+
+        assert!(
+            evaluate_grant_eligibility_at(
+                &ws, 9, &["build".into()], false, false, None, false, 80,
+                &HashSet::new(), &held, &[q4.clone(), q5.clone(), q9.clone()],
+                &allocs, now,
+            )
+            .is_none(),
+            "#9 MUST NOT steal #4's slot when #3 releases"
+        );
+        assert!(
+            evaluate_grant_eligibility_at(
+                &ws, 5, &["build".into(), "export-mem".into()], false, false, None, false, 80,
+                &HashSet::new(), &held, &[q4.clone(), q5.clone(), q9.clone()],
+                &allocs, now,
+            )
+            .is_none(),
+            "#5 MUST wait for #4 in strict FIFO order on export-mem"
+        );
+        let (slots4, _, _) = evaluate_grant_eligibility_at(
+            &ws, 4, &["build".into(), "export-mem".into()], false, false, None, false, 80,
+            &HashSet::new(), &held, &[q4.clone(), q5.clone(), q9.clone()],
+            &allocs, now,
+        )
+        .expect("#4 MUST immediately acquire export-mem + build when #3 finishes");
+        assert_eq!(slots4.get("export-mem"), Some(&vec![0]));
+
+        // Zero starvation test B: export-mem-ONLY holder (does NOT hold build), 4 pure build jobs
+        // running (free=1), #10 queued build+export-mem, #11 queued build -> releasing export-mem
+        // lets #10 grant immediately while #11 stays blocked!
+        let h_em_only = make_ticket(100, &["export-mem"], false, "held", "em-only", None, 80, None);
+        let b_holders: Vec<ResourceTicket> = (101..105)
+            .map(|seq| make_ticket(seq, &["build"], false, "held", "b", None, 80, None))
+            .collect();
+        let mut allocs_b = HashMap::new();
+        alloc_slots(&mut allocs_b, 100, "export-mem", vec![0]);
+        for (i, b) in b_holders.iter().enumerate() {
+            alloc_slots(&mut allocs_b, b.seq, "build", vec![i as i64]);
+        }
+        let q10 = make_ticket(110, &["build", "export-mem"], false, "queued", "em-wait", None, 80, None);
+        let q11 = make_ticket(111, &["build"], false, "queued", "pure-build", None, 80, None);
+        let mut held_b = vec![h_em_only];
+        held_b.extend(b_holders);
+        // While export-mem is held, #11 cannot take the 5th slot.
+        assert!(
+            evaluate_grant_eligibility_at(
+                &ws, 111, &["build".into()], false, false, None, false, 80,
+                &HashSet::new(), &held_b, &[q10.clone(), q11.clone()], &allocs_b, now,
+            )
+            .is_none()
+        );
+        // Release export-mem-only holder -> #11 still blocked, #10 starts immediately on slot 4!
+        held_b.retain(|t| t.seq != 100);
+        allocs_b.remove(&100);
+        assert!(
+            evaluate_grant_eligibility_at(
+                &ws, 111, &["build".into()], false, false, None, false, 80,
+                &HashSet::new(), &held_b, &[q10.clone(), q11.clone()], &allocs_b, now,
+            )
+            .is_none()
+        );
+        let (slots10, _, _) = evaluate_grant_eligibility_at(
+            &ws, 110, &["build".into(), "export-mem".into()], false, false, None, false, 80,
+            &HashSet::new(), &held_b, &[q10, q11], &allocs_b, now,
+        )
+        .expect("#10 MUST immediately acquire export-mem + reserved slot 4 when export-mem-only holder releases");
+        assert_eq!(slots10.get("build"), Some(&vec![4]));
+        assert_eq!(slots10.get("export-mem"), Some(&vec![0]));
+    }
+
+    #[test]
+    fn swarm876_exclusive_gpu_sparks_gates_cpu_gate_and_backfill_soundness_preserved() {
+        let (_tmp, ws) = make_swarm876_workspace();
+        let now = 1_800_000_000.0;
+
+        // 1. Exclusive (cap=1) locks and multi-lock GPU+Spark bundles (gpu0 + gpu1 + sparks)
+        //    never allow unbounded bypass!
+        let h_sparks = make_ticket(1, &["sparks"], false, "held", "claude", None, 80, None);
+        let mut allocs = HashMap::new();
+        alloc_slots(&mut allocs, 1, "sparks", vec![0]);
+        let q_bundle1 = make_ticket(2, &["sparks", "gpu0", "gpu1"], false, "queued", "agy-1", None, 80, None);
+        let q_bundle2 = make_ticket(3, &["sparks", "gpu0", "gpu1"], false, "queued", "agy-2", None, 80, None);
+        let q_gpu0 = make_ticket(4, &["gpu0"], false, "queued", "codex", None, 80, None);
+        let q_gpu01 = make_ticket(5, &["gpu0", "gpu1"], false, "queued", "codex", None, 80, None);
+        assert!(
+            evaluate_grant_eligibility_at(
+                &ws, 4, &["gpu0".into()], false, false, None, false, 80,
+                &HashSet::new(), &[h_sparks.clone()], &[q_bundle1.clone(), q_bundle2.clone(), q_gpu0],
+                &allocs, now,
+            )
+            .is_none(),
+            "gpu0 (cap=1) MUST NOT allow unbounded bypass behind sparks+gpu0+gpu1"
+        );
+        assert!(
+            evaluate_grant_eligibility_at(
+                &ws, 5, &["gpu0".into(), "gpu1".into()], false, false, None, false, 80,
+                &HashSet::new(), &[h_sparks.clone()], &[q_bundle1.clone(), q_bundle2.clone(), q_gpu01],
+                &allocs, now,
+            )
+            .is_none(),
+            "gpu0+gpu1 bundle MUST NOT allow unbounded bypass behind sparks+gpu0+gpu1"
+        );
+
+        // 2. --exclusive candidates on counting pools (kakapo/cassowary/build) NEVER bypass without
+        //    bounded backfill, and --exclusive older waiters reserve the entire pool.
+        let q_sk1 = make_ticket(2, &["sparks", "kakapo"], false, "queued", "dist-1", None, 80, None);
+        let q_sk2 = make_ticket(3, &["sparks", "kakapo"], false, "queued", "dist-2", None, 80, None);
+        let q_k_excl = make_ticket(4, &["kakapo"], true, "queued", "umbrella", None, 80, None);
+        assert!(
+            evaluate_grant_eligibility_at(
+                &ws, 4, &["kakapo".into()], true, false, None, false, 80,
+                &HashSet::new(), &[h_sparks.clone()], &[q_sk1.clone(), q_sk2.clone(), q_k_excl],
+                &allocs, now,
+            )
+            .is_none(),
+            "kakapo --exclusive MUST NOT bypass sparks+kakapo waiters without bounded backfill"
+        );
+        // Non-exclusive cassowary behind --exclusive sparks+cassowary waiter MUST block.
+        let q_sc_excl = make_ticket(2, &["sparks", "cassowary"], true, "queued", "umbrella", None, 80, None);
+        let q_c_shared = make_ticket(3, &["cassowary"], false, "queued", "build", None, 80, None);
+        assert!(
+            evaluate_grant_eligibility_at(
+                &ws, 3, &["cassowary".into()], false, false, None, false, 80,
+                &HashSet::new(), &[h_sparks.clone()], &[q_sc_excl, q_c_shared],
+                &allocs, now,
+            )
+            .is_none(),
+            "older --exclusive waiter on cassowary reserves all 3 slots"
+        );
+
+        // 3. --gate and --no-backfill MUST NOT backfill into the last reserved build slot (free=1)
+        //    even when export-mem is held with a long --max-run!
+        let h_em_bounded = make_ticket(1, &["build", "export-mem"], false, "held", "em", Some(3600), 80, Some(now + 3600.0));
+        let b1 = make_ticket(2, &["build"], false, "held", "b1", None, 80, None);
+        let b2 = make_ticket(3, &["build"], false, "held", "b2", None, 80, None);
+        let b3 = make_ticket(4, &["build"], false, "held", "b3", None, 80, None);
+        let mut allocs_f1 = HashMap::new();
+        alloc_slots(&mut allocs_f1, 1, "build", vec![0]);
+        alloc_slots(&mut allocs_f1, 1, "export-mem", vec![0]);
+        alloc_slots(&mut allocs_f1, 2, "build", vec![1]);
+        alloc_slots(&mut allocs_f1, 3, "build", vec![2]);
+        alloc_slots(&mut allocs_f1, 4, "build", vec![3]);
+        let qw1 = make_ticket(5, &["build", "export-mem"], false, "queued", "em-w1", None, 80, None);
+        let qw2 = make_ticket(6, &["build", "export-mem"], false, "queued", "em-w2", None, 80, None);
+        let q_gate = make_ticket(7, &["build"], false, "queued", "gate", Some(60), 80, None);
+        assert!(
+            evaluate_grant_eligibility_at(
+                &ws, 7, &["build".into()], false, true, Some(60), false, 80,
+                &HashSet::new(), &[h_em_bounded.clone(), b1.clone(), b2.clone(), b3.clone()],
+                &[qw1.clone(), qw2.clone(), q_gate.clone()], &allocs_f1, now,
+            )
+            .is_none(),
+            "--gate MUST NOT backfill into the last reserved build slot"
+        );
+        assert!(
+            evaluate_grant_eligibility_at(
+                &ws, 7, &["build".into()], false, false, Some(60), true, 80,
+                &HashSet::new(), &[h_em_bounded.clone(), b1, b2, b3],
+                &[qw1, qw2, q_gate], &allocs_f1, now,
+            )
+            .is_none(),
+            "--no-backfill MUST NOT backfill into the last reserved build slot"
+        );
+
+        // 4. cpu-gate (cap=3) keeps strict FIFO among pure cpu-gate tickets.
+        let h_cg1 = make_ticket(1, &["cpu-gate"], false, "held", "g1", None, 80, None);
+        let h_cg2 = make_ticket(2, &["cpu-gate"], false, "held", "g2", None, 80, None);
+        let mut allocs_cg = HashMap::new();
+        alloc_slots(&mut allocs_cg, 1, "cpu-gate", vec![0]);
+        alloc_slots(&mut allocs_cg, 2, "cpu-gate", vec![1]);
+        let q_cg1 = make_ticket(3, &["cpu-gate"], false, "queued", "g3", None, 80, None);
+        let q_cg2 = make_ticket(4, &["cpu-gate"], false, "queued", "g4", None, 80, None);
+        assert!(
+            evaluate_grant_eligibility_at(
+                &ws, 4, &["cpu-gate".into()], false, false, None, false, 80,
+                &HashSet::new(), &[h_cg1.clone(), h_cg2.clone()], &[q_cg1.clone(), q_cg2],
+                &allocs_cg, now,
+            )
+            .is_none(),
+            "pure cpu-gate #4 MUST wait behind older pure cpu-gate #3 when 1 slot is free"
+        );
+        assert!(
+            evaluate_grant_eligibility_at(
+                &ws, 3, &["cpu-gate".into()], false, false, None, false, 80,
+                &HashSet::new(), &[h_cg1, h_cg2], &[q_cg1], &allocs_cg, now,
+            )
+            .is_some(),
+            "older pure cpu-gate #3 must grant on the free slot"
+        );
+
+        // 5. compute_blocking_deadlines soundness with 4 build+export-mem waiters:
+        //    #1 holds build+export-mem (3600s); build has 4 free slots, gpu0 is free.
+        //    #2..#5 queued on build+export-mem (reserve only 1 build slot!).
+        //    #6 queued on build+gpu0 (immediately runnable right now since free(build)=4 >= 1+1!).
+        //    #7 (gpu0, max_run=1800) MUST NOT falsely think #6 is blocked by #2..#5 and steal gpu0!
+        let mut allocs_bf = HashMap::new();
+        alloc_slots(&mut allocs_bf, 1, "build", vec![0]);
+        alloc_slots(&mut allocs_bf, 1, "export-mem", vec![0]);
+        let q_em2 = make_ticket(2, &["build", "export-mem"], false, "queued", "em2", Some(600), 80, None);
+        let q_em3 = make_ticket(3, &["build", "export-mem"], false, "queued", "em3", Some(600), 80, None);
+        let q_em4 = make_ticket(4, &["build", "export-mem"], false, "queued", "em4", Some(600), 80, None);
+        let q_em5 = make_ticket(5, &["build", "export-mem"], false, "queued", "em5", Some(600), 80, None);
+        let q_bg6 = make_ticket(6, &["build", "gpu0"], false, "queued", "bg6", None, 80, None);
+        let q_g7 = make_ticket(7, &["gpu0"], false, "queued", "g7", Some(1800), 80, None);
+        let w = compute_blocking_deadlines(
+            &ws,
+            &[h_em_bounded.clone()],
+            &[q_em2.clone(), q_em3.clone(), q_em4.clone(), q_em5.clone(), q_bg6.clone(), q_g7.clone()],
+            &allocs_bf,
+            7,
+            now,
+        );
+        assert_eq!(
+            w.get(&6),
+            Some(&None),
+            "W(#6) MUST be None because #6 (build+gpu0) is runnable now behind 4 export-mem waiters"
+        );
+        assert!(
+            evaluate_grant_eligibility_at(
+                &ws, 7, &["gpu0".into()], false, false, Some(1800), false, 80,
+                &HashSet::new(), &[h_em_bounded],
+                &[q_em2, q_em3, q_em4, q_em5, q_bg6, q_g7], &allocs_bf, now,
+            )
+            .is_none(),
+            "bounded gpu0 #7 MUST NOT steal gpu0 from runnable #6 (build+gpu0)"
+        );
+    }
+
+    #[test]
+    fn swarm876_hol_status_distinguishes_reserved_bypass_open_from_hol_blocked() {
+        let (_tmp, ws) = make_swarm876_workspace();
+        let now = 1_800_000_000.0;
+
+        // 2/5 build held (free=3), 3 build+export-mem waiters -> 1 reserved, 2 open for bypass!
+        let h1 = make_ticket(1, &["build", "export-mem"], false, "held", "em", None, 80, None);
+        let h2 = make_ticket(2, &["build"], false, "held", "b1", None, 80, None);
+        let q3 = make_ticket(3, &["build", "export-mem"], false, "queued", "em1", None, 80, None);
+        let q4 = make_ticket(4, &["build", "export-mem"], false, "queued", "em2", None, 80, None);
+        let q5 = make_ticket(5, &["build", "export-mem"], false, "queued", "em3", None, 80, None);
+
+        let mut held = vec![h1, h2];
+        let mut allocs = HashMap::new();
+        alloc_slots(&mut allocs, 1, "build", vec![0]);
+        alloc_slots(&mut allocs, 1, "export-mem", vec![0]);
+        alloc_slots(&mut allocs, 2, "build", vec![1]);
+
+        let hol1 = compute_hol_blockers(&ws, &held, &[q3.clone(), q4.clone(), q5.clone()], &allocs, now);
+        let b1 = hol1.get("build").expect("build status entry");
+        assert_eq!(b1.head_seq, 3);
+        assert_eq!(b1.waiting_on, vec!["export-mem".to_string()]);
+        assert_eq!(b1.reserved_slots, 1);
+        assert_eq!(b1.bypass_free_slots, 2);
+        assert_eq!(b1.blocked_behind, 2);
+
+        // Fill slots 2 and 3 (4/5 held, free=1) and queue pure build #8 -> now 1 reserved, 0 bypass!
+        held.push(make_ticket(6, &["build"], false, "held", "b2", None, 80, None));
+        held.push(make_ticket(7, &["build"], false, "held", "b3", None, 80, None));
+        alloc_slots(&mut allocs, 6, "build", vec![2]);
+        alloc_slots(&mut allocs, 7, "build", vec![3]);
+        let q8 = make_ticket(8, &["build"], false, "queued", "b4", None, 80, None);
+
+        let hol2 = compute_hol_blockers(&ws, &held, &[q3, q4, q5, q8], &allocs, now);
+        let b2 = hol2.get("build").expect("build status entry at 4/5");
+        assert_eq!(b2.head_seq, 3);
+        assert_eq!(b2.reserved_slots, 1);
+        assert_eq!(b2.bypass_free_slots, 0);
+        assert_eq!(b2.blocked_behind, 3);
     }
 
     fn try_compete_for_lock(ws: &Workspace, conn: &mut Connection, lock: &str) -> bool {
