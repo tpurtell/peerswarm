@@ -5163,6 +5163,7 @@ fn capture_pane_with_identity(
     );
     let out = tmux_cmd(&[
         "capture-pane",
+        "-e",
         "-p",
         "-J",
         "-t",
@@ -5202,7 +5203,7 @@ fn capture_pane_with_identity(
             bail!("tmux pane {} process changed during capture", identity.id);
         }
     }
-    Ok(strip_ansi(captured))
+    Ok(strip_ansi_without_dim_prompt_placeholder(captured))
 }
 
 /// Atomically capture a pinned `PaneProcess` while verifying session/window/tags + live PID in the
@@ -5403,6 +5404,7 @@ fn look_if_ready(pane: &PaneProcess, options: &[&str]) -> Result<Option<String>>
         &fmt,
         ";",
         "capture-pane",
+        "-e",
         "-p",
         "-t",
         pane.id.as_str(),
@@ -5426,7 +5428,7 @@ fn look_if_ready(pane: &PaneProcess, options: &[&str]) -> Result<Option<String>>
         && pane
             .identity
             .matches_observed(parts[3], parts[4], parts[5], parts[6], parts[7]);
-    Ok(ok.then(|| strip_ansi(screen)))
+    Ok(ok.then(|| strip_ansi_without_dim_prompt_placeholder(screen)))
 }
 
 /// A pane's visible screen and some history above it. All of it comes from one tmux command with the pane's state.
@@ -6195,6 +6197,182 @@ pub fn strip_ansi(input: &str) -> String {
             .expect("valid ANSI regex")
     });
     re.replace_all(input, "").replace('\r', "").replace('\0', "")
+}
+
+/// Update ECMA-48 SGR `dim` (faint, code `2`) state from the parameter bytes of a CSI `...m` sequence.
+/// Properly skips extended color sub-parameters (`38;5;n`, `38;2;r;g;b`, `48;5;n`, `48;2;r;g;b`,
+/// `58;5;n`, `58;2;r;g;b`) so an RGB mode selector `2` is never mistaken for SGR 2 (dim).
+fn apply_sgr_dim(dim: &mut bool, params: &str) {
+    if params.is_empty() {
+        *dim = false;
+        return;
+    }
+    let parts: Vec<&str> = params.split(';').collect();
+    let mut i = 0;
+    while i < parts.len() {
+        let token = parts[i];
+        let has_colon = token.contains(':');
+        let primary = token.split(':').next().unwrap_or("");
+        if primary.is_empty() {
+            *dim = false;
+            i += 1;
+            continue;
+        }
+        let Ok(code) = primary.parse::<u16>() else {
+            i += 1;
+            continue;
+        };
+        if !has_colon && matches!(code, 38 | 48 | 58) {
+            match parts.get(i + 1).and_then(|s| s.parse::<u16>().ok()) {
+                Some(5) => {
+                    i += 3;
+                    continue;
+                }
+                Some(2) => {
+                    i += 5;
+                    continue;
+                }
+                _ => {}
+            }
+        }
+        match code {
+            0 | 22 => *dim = false,
+            2 => *dim = true,
+            _ => {}
+        }
+        i += 1;
+    }
+}
+
+/// If `raw_line` is a `❯` / `›` prompt line whose entire visible text after the prompt sigil and
+/// separating whitespace is rendered with ANSI SGR 2 (`\x1b[2m`, dim/faint — e.g. Claude Code's
+/// or Codex's ghost prompt suggestion on an empty input buffer), return only the leading
+/// whitespace + prompt sigil. Any non-dim character after the prompt sigil (a real user draft,
+/// typed `/usage`, approval option, or plain text without ANSI) returns `None`.
+fn strip_dim_prompt_placeholder_line(raw_line: &str) -> Option<String> {
+    let bytes = raw_line.as_bytes();
+    let mut i = 0;
+    let mut dim = false;
+    let mut visible: Vec<(char, bool)> = Vec::new();
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\r' | b'\0' => {
+                i += 1;
+            }
+            0x1b => {
+                if i + 1 < bytes.len() && bytes[i + 1] == b']' {
+                    let mut j = i + 2;
+                    let mut closed = false;
+                    while j < bytes.len() {
+                        if bytes[j] == 0x07 {
+                            j += 1;
+                            closed = true;
+                            break;
+                        }
+                        if bytes[j] == 0x1b && j + 1 < bytes.len() && bytes[j + 1] == b'\\' {
+                            j += 2;
+                            closed = true;
+                            break;
+                        }
+                        if bytes[j] == 0x1b {
+                            break;
+                        }
+                        j += 1;
+                    }
+                    if closed {
+                        i = j;
+                        continue;
+                    }
+                } else if i + 1 < bytes.len() && bytes[i + 1] == b'[' {
+                    let param_start = i + 2;
+                    let mut j = param_start;
+                    while j < bytes.len() && (0x30..=0x3f).contains(&bytes[j]) {
+                        j += 1;
+                    }
+                    let param_end = j;
+                    while j < bytes.len() && (0x20..=0x2f).contains(&bytes[j]) {
+                        j += 1;
+                    }
+                    let inter_end = j;
+                    if j < bytes.len() && (0x40..=0x7e).contains(&bytes[j]) {
+                        let final_byte = bytes[j];
+                        if final_byte == b'm' && param_end == inter_end {
+                            if let Ok(params) = std::str::from_utf8(&bytes[param_start..param_end]) {
+                                if params.bytes().all(|b| b.is_ascii_digit() || b == b';' || b == b':') {
+                                    apply_sgr_dim(&mut dim, params);
+                                }
+                            }
+                        }
+                        i = j + 1;
+                        continue;
+                    }
+                } else if i + 1 < bytes.len() && (0x40..=0x5f).contains(&bytes[i + 1]) {
+                    i += 2;
+                    continue;
+                }
+                visible.push(('\x1b', dim));
+                i += 1;
+            }
+            _ => {
+                let ch = raw_line[i..].chars().next()?;
+                visible.push((ch, dim));
+                i += ch.len_utf8();
+            }
+        }
+    }
+
+    let sigil_idx = visible.iter().position(|(c, _)| !c.is_whitespace())?;
+    let sigil = visible[sigil_idx].0;
+    if !matches!(sigil, '❯' | '›') {
+        return None;
+    }
+    let rest = &visible[sigil_idx + 1..];
+    if !rest.first().is_some_and(|(c, _)| c.is_whitespace()) {
+        return None;
+    }
+    let mut saw_non_ws = false;
+    for &(ch, is_dim) in rest {
+        if !ch.is_whitespace() {
+            if !is_dim {
+                return None;
+            }
+            saw_non_ws = true;
+        }
+    }
+    if !saw_non_ws {
+        return None;
+    }
+    let mut out = String::new();
+    for &(ch, _) in &visible[..=sigil_idx] {
+        out.push(ch);
+    }
+    Some(out)
+}
+
+/// Strip ANSI escape sequences from a captured tmux screen, additionally removing dim (SGR 2)
+/// ghost prompt suggestions only on the active `❯` / `›` prompt line (last prompt line within
+/// the final 24 non-empty lines). Real user drafts, typed commands (`/usage`), historical turns,
+/// approval menus, and plain text without ANSI are preserved verbatim.
+pub(crate) fn strip_ansi_without_dim_prompt_placeholder(input: &str) -> String {
+    if !input.contains('\x1b') {
+        return strip_ansi(input);
+    }
+    let raw_lines: Vec<&str> = input.split('\n').collect();
+    let mut plain_lines: Vec<String> = raw_lines.iter().map(|l| strip_ansi(l)).collect();
+    let target_idx = plain_lines
+        .iter()
+        .enumerate()
+        .rev()
+        .filter(|(_, l)| !l.trim().is_empty())
+        .take(24)
+        .find(|(_, l)| l.trim_start().starts_with(['❯', '›']))
+        .map(|(idx, _)| idx);
+    if let Some(idx) = target_idx {
+        if let Some(empty_prompt) = strip_dim_prompt_placeholder_line(raw_lines[idx]) {
+            plain_lines[idx] = empty_prompt;
+        }
+    }
+    plain_lines.join("\n")
 }
 
 fn matched_line_for_offset(text: &str, byte_offset: usize) -> String {
@@ -10338,5 +10516,186 @@ model = "gemini-4-neon-xhigh"
         no_mail.waking_unacked_count = 0;
         no_mail.oldest_unacked_age_secs = None;
         assert!(breaker_blocks_nudge_at(&no_mail, &cfg, now));
+    }
+
+    #[test]
+    fn dim_prompt_placeholder_stripped_only_when_entire_prompt_text_is_sgr_dim() {
+        let claude_with_suggestion = concat!(
+            "● Done with review.\n\n",
+            "───────────────────────────────────────── cuteafd-claude 2026-12-15 (tpurtell) ─\n",
+            "\x1b[39m❯\u{a0}\x1b[2msend me the 6b real weight results when they're in\x1b[0m                            \n",
+            "────────────────────────────────────────────────────────────────────────────────\n",
+            "  \x1b[1m\x1b[32mtj@raptor\x1b[0m:\x1b[1m\x1b[34m/home/tj/Developer/cuteafd/peerswarm.state/peers/claude/main\x1b[0m\n",
+            "  ⏵⏵ bypass permissions on · 11 background tasks · ← 1 agent · ↓ to manage\n\n",
+            "  ● main\n",
+            "  ◯ general-purpose  Checking encoder benchmark … 3h 24m 49s · ↓ 218.8k tokens\n",
+        );
+        let cleaned = strip_ansi_without_dim_prompt_placeholder(claude_with_suggestion);
+        assert!(screen_has_empty_prompt("claude", &cleaned), "dim suggestion must count as empty prompt:\n{cleaned}");
+        let main1 = usage_read_screen("claude", &cleaned)
+            .expect("live Claude screen with dim ghost suggestion and helpers must pass usage_read_screen");
+
+        // Changing the dim ghost suggestion text or helper timer between looks keeps the main screen identical.
+        let claude_other_suggestion = claude_with_suggestion
+            .replace("send me the 6b real weight results when they're in", "check sparknest benchmark status")
+            .replace("3h 24m 49s", "3h 24m 52s");
+        let main2 = usage_read_screen("claude", &strip_ansi_without_dim_prompt_placeholder(&claude_other_suggestion))
+            .expect("swapped dim suggestion must still pass");
+        assert_eq!(main1, main2);
+
+        // SGR dim combined with inverse cursor or extended color prefix still strips.
+        let claude_dim_reverse = claude_with_suggestion.replace(
+            "\x1b[2msend me",
+            "\x1b[38;5;244;2;7ms\x1b[27mend me",
+        );
+        assert!(usage_read_screen("claude", &strip_ansi_without_dim_prompt_placeholder(&claude_dim_reverse)).is_some());
+
+        // Real non-dim user draft MUST NOT be stripped and MUST refuse usage_read_screen.
+        let claude_real_draft = claude_with_suggestion.replace(
+            "\x1b[2msend me the 6b real weight results when they're in\x1b[0m",
+            "send me the 6b real weight results when they're in",
+        );
+        let cleaned_draft = strip_ansi_without_dim_prompt_placeholder(&claude_real_draft);
+        assert!(!screen_has_empty_prompt("claude", &cleaned_draft));
+        assert!(usage_read_screen("claude", &cleaned_draft).is_none());
+
+        // Partial user input + dim inline autocomplete suffix MUST NOT be stripped.
+        let claude_partial_autocomplete = claude_with_suggestion.replace(
+            "\x1b[2msend me the 6b real weight results when they're in\x1b[0m",
+            "/us\x1b[2mage\x1b[0m",
+        );
+        let cleaned_partial = strip_ansi_without_dim_prompt_placeholder(&claude_partial_autocomplete);
+        assert!(!screen_has_empty_prompt("claude", &cleaned_partial));
+        assert!(usage_read_screen("claude", &cleaned_partial).is_none());
+
+        // Typed /usage command MUST be preserved so send_usage_line_guarded sees it.
+        let claude_usage_typed = claude_with_suggestion.replace(
+            "\x1b[2msend me the 6b real weight results when they're in\x1b[0m",
+            "/usage",
+        );
+        let cleaned_usage = strip_ansi_without_dim_prompt_placeholder(&claude_usage_typed);
+        assert!(usage_command_at_prompt("claude", &cleaned_usage, "/usage"));
+
+        // SGR 22 (normal intensity) turning off dim before visible text MUST NOT strip.
+        let claude_sgr22 = claude_with_suggestion.replace(
+            "\x1b[2msend me",
+            "\x1b[2;22msend me",
+        );
+        assert!(!screen_has_empty_prompt("claude", &strip_ansi_without_dim_prompt_placeholder(&claude_sgr22)));
+
+        // Codex 24-bit RGB (`38;2;R;G;B`) on a submitted user turn MUST NOT be mistaken for SGR 2 dim.
+        let codex_rgb_turn = concat!(
+            "\x1b[1;2m\x1b[39m› \x1b[0m\x1b[38;2;238;238;238m\x1b[48;2;68;68;68mYou have 1 unread message\x1b[39m\n",
+            "gpt-5 high · Context 90% left · /tmp\n",
+        );
+        let cleaned_codex_rgb = strip_ansi_without_dim_prompt_placeholder(codex_rgb_turn);
+        assert!(cleaned_codex_rgb.contains("› You have 1 unread message"), "24-bit RGB must not be treated as dim: {cleaned_codex_rgb}");
+        assert!(!screen_has_empty_prompt("codex", &cleaned_codex_rgb));
+
+        // Codex rotating dim placeholder IS stripped to an empty prompt.
+        let codex_placeholder = concat!(
+            "\x1b[1;2m\x1b[39m› \x1b[0m\x1b[38;2;238;238;238m\x1b[48;2;68;68;68mPrevious turn\x1b[39m\n",
+            "\x1b[1m\x1b[39m›\x1b[0m \x1b[2mWrite tests for @filename\x1b[0m\n",
+            "gpt-5 high · Context 90% left · /tmp\n",
+        );
+        let cleaned_codex = strip_ansi_without_dim_prompt_placeholder(codex_placeholder);
+        assert!(cleaned_codex.contains("› Previous turn"));
+        assert!(screen_has_empty_prompt("codex", &cleaned_codex));
+
+        // Approval menu option (`❯ 1. Yes`) in accent/normal color MUST NOT be stripped.
+        let approval = "Do you want to proceed?\n\x1b[38;5;111m❯ 1. Yes\x1b[0m\n  2. No\n";
+        assert!(strip_ansi_without_dim_prompt_placeholder(approval).contains("❯ 1. Yes"));
+
+        // Plain text without ANSI is never stripped.
+        let plain_draft = "❯ human draft without ansi\n";
+        assert_eq!(strip_ansi_without_dim_prompt_placeholder(plain_draft), plain_draft);
+    }
+
+    #[test]
+    fn tmux_capture_and_ready_look_strip_dim_claude_prompt_suggestion_and_keep_real_draft() {
+        let _sock = ScopedTestTmuxSocket::new();
+        let target = format!("ps-dim-prompt-{}", uuid::Uuid::new_v4().simple());
+        // Keep the shell alive after printing a real Claude-shaped screen with an SGR 2 dim suggestion.
+        let script = r#"printf '\033[2J\033[H● Done.\n\n───────────────────────────────────────── cuteafd-claude 2026-12-15 (tpurtell) ─\n\033[39m❯\302\240\033[2msend me the 6b real weight results when they'\''re in\033[0m\n────────────────────────────────────────────────────────────────────────────────\n  tj@raptor:/tmp/demo\n  ⏵⏵ bypass permissions on · 11 background tasks · ← 1 agent · ↓ to manage\n\n  ● main\n  ◯ general-purpose  Checking benchmark … 3h 24m 49s · ↓ 218.8k tokens\n'; sleep 30"#;
+        let create = tmux_cmd(&[
+            "new-session",
+            "-d",
+            "-s",
+            &target,
+            "-x",
+            "80",
+            "-y",
+            "50",
+            "sh",
+            "-c",
+            script,
+        ])
+        .unwrap();
+        assert!(create.status.success(), "{}", String::from_utf8_lossy(&create.stderr));
+        let resolved = require_exact_pane(&target).unwrap();
+        let pane_proc = PaneProcess::from_resolved(&resolved, &target);
+
+        let mut captured = String::new();
+        for _ in 0..30 {
+            captured = capture_pane_for_pane(&pane_proc, 0).unwrap();
+            if captured.contains("bypass permissions on") {
+                break;
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+        assert!(
+            screen_has_empty_prompt("claude", &captured),
+            "capture_pane_for_pane must strip SGR 2 dim suggestion:\n{captured}"
+        );
+        assert!(
+            usage_read_screen("claude", &captured).is_some(),
+            "capture_pane_for_pane output must pass usage_read_screen:\n{captured}"
+        );
+
+        let ready = screen_if_ready_for_keys(&pane_proc)
+            .unwrap()
+            .expect("pane must be ready for keys");
+        assert!(
+            screen_has_empty_prompt("claude", &ready),
+            "screen_if_ready_for_keys must strip SGR 2 dim suggestion:\n{ready}"
+        );
+        assert_eq!(
+            usage_read_screen("claude", &captured),
+            usage_read_screen("claude", &ready),
+            "capture_pane_for_pane and screen_if_ready_for_keys must agree on main screen"
+        );
+
+        // Now verify a second pane with a non-dim (real human) draft is NOT stripped and refuses usage_read_screen.
+        let target_draft = format!("ps-real-draft-{}", uuid::Uuid::new_v4().simple());
+        let draft_script = r#"printf '\033[2J\033[H● Done.\n\n───────────────────────────────────────── cuteafd-claude 2026-12-15 (tpurtell) ─\n\033[39m❯\302\240send me the 6b real weight results\n────────────────────────────────────────────────────────────────────────────────\n  tj@raptor:/tmp/demo\n  ⏵⏵ bypass permissions on · 11 background tasks · ← 1 agent · ↓ to manage\n\n  ● main\n  ◯ general-purpose  Checking benchmark … 3h 24m 49s · ↓ 218.8k tokens\n'; sleep 30"#;
+        let create2 = tmux_cmd(&[
+            "new-session",
+            "-d",
+            "-s",
+            &target_draft,
+            "-x",
+            "80",
+            "-y",
+            "50",
+            "sh",
+            "-c",
+            draft_script,
+        ])
+        .unwrap();
+        assert!(create2.status.success());
+        let resolved2 = require_exact_pane(&target_draft).unwrap();
+        let pane_proc2 = PaneProcess::from_resolved(&resolved2, &target_draft);
+        let mut captured2 = String::new();
+        for _ in 0..30 {
+            captured2 = capture_pane_for_pane(&pane_proc2, 0).unwrap();
+            if captured2.contains("bypass permissions on") {
+                break;
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+        assert!(!screen_has_empty_prompt("claude", &captured2));
+        assert!(usage_read_screen("claude", &captured2).is_none());
+        let ready2 = screen_if_ready_for_keys(&pane_proc2).unwrap().unwrap();
+        assert!(usage_read_screen("claude", &ready2).is_none());
     }
 }
