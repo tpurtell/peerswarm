@@ -6326,6 +6326,7 @@ plan_usd = 500
             unacked_count: waking,
             waking_unacked_count: waking,
             oldest_unacked_age_secs: if waking > 0 { Some(30) } else { None },
+            oldest_unacked_created_at: None,
             last_heartbeat_at: Some(now_s.clone()),
             last_nudge_at: last_nudge,
             nudge_count: 1,

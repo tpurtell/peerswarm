@@ -649,8 +649,9 @@ pub fn notify_item_created(
 ///   change into that single mail) and notifies the displaced prior owner (waking if `in_progress`,
 ///   otherwise quiet `status`).
 /// - Cross-actor status changes on an unchanged owner send a waking `request` mail when the item
-///   becomes `open`, when an `in_progress` item is moved to `blocked`/`cancelled`, or when updated
-///   by `operator`; otherwise a quiet `status` FYI mail.
+///   becomes `open` from a non-`in_progress` state (e.g. `blocked`/`review`/`done` -> `open`), when
+///   an `in_progress` item is moved to `blocked`/`cancelled`, or when updated by `operator`;
+///   otherwise (including board-drift un-parking `in_progress -> open`) a quiet `status` FYI mail.
 pub fn notify_item_updated(
     ws: &Workspace,
     conn: &Connection,
@@ -796,7 +797,7 @@ pub fn notify_item_updated(
     } else if status_changed {
         if let Some(owner) = updated.owner_peer.as_deref() {
             if owner != actor && ws.config.peers.contains_key(owner) {
-                let became_open = updated.status == "open";
+                let became_open = updated.status == "open" && prev.status != "in_progress";
                 let halted_active = prev.status == "in_progress"
                     && matches!(updated.status.as_str(), "blocked" | "cancelled");
                 let waking_change = became_open || halted_active || actor == "operator";
@@ -835,6 +836,8 @@ pub fn notify_item_updated(
                     );
                 } else if became_open {
                     body.push_str("\nThis item is now `open` and ready for action.");
+                } else if updated.status == "open" && prev.status == "in_progress" {
+                    body.push_str("\nThis item was returned from `in_progress` to `open`.");
                 }
                 body.push_str(&format!(
                     "\n\nInspect with: `peerswarm item show {}`",
@@ -1047,5 +1050,39 @@ model = "gpt-6.3-astra"
         assert_eq!(done_notifs[0].peer_id, "codex");
         assert_eq!(done_notifs[0].kind, "status");
         assert!(!done_notifs[0].waking);
+
+        // 6. Cross-peer un-parking (`in_progress -> open`, e.g. board drift audit) sends quiet non-waking
+        //    `status` mail so bulk hygiene cannot trip the owner's waking inbox circuit breaker, whereas
+        //    operator `in_progress -> open` remains waking.
+        let active_codex = update_item(
+            &conn,
+            it.id,
+            UpdateItemInput {
+                status: Some("in_progress"),
+                actor: "codex",
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let unparked = update_item(
+            &conn,
+            it.id,
+            UpdateItemInput {
+                status: Some("open"),
+                actor: "agy",
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let unpark_notifs = notify_item_updated(&ws, &conn, &active_codex, &unparked, "agy");
+        assert_eq!(unpark_notifs.len(), 1);
+        assert_eq!(unpark_notifs[0].peer_id, "codex");
+        assert_eq!(unpark_notifs[0].kind, "status");
+        assert!(!unpark_notifs[0].waking);
+
+        let op_unpark = notify_item_updated(&ws, &conn, &active_codex, &unparked, "operator");
+        assert_eq!(op_unpark.len(), 1);
+        assert_eq!(op_unpark[0].kind, "request");
+        assert!(op_unpark[0].waking);
     }
 }

@@ -5888,6 +5888,7 @@ fn cached_peer_health(ws: &Workspace, conn: &Connection) -> Result<Vec<tmux::Pee
             unacked_count: unacked,
             waking_unacked_count: waking_unacked,
             oldest_unacked_age_secs: oldest_age,
+            oldest_unacked_created_at: oldest,
             last_heartbeat_at: r.last_heartbeat_at,
             last_nudge_at: r.last_nudge_at,
             nudge_count: r.nudge_count,

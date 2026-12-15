@@ -701,6 +701,7 @@ pub fn run(cli: Cli) -> Result<i32> {
                             unacked_count: unacked,
                             waking_unacked_count: waking_unacked,
                             oldest_unacked_age_secs: None,
+                            oldest_unacked_created_at: None,
                             last_heartbeat_at: r.last_heartbeat_at,
                             last_nudge_at: r.last_nudge_at,
                             nudge_count: r.nudge_count,

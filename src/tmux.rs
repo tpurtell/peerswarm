@@ -73,6 +73,8 @@ pub struct PeerHealth {
     #[serde(default)]
     pub waking_unacked_count: i64,
     pub oldest_unacked_age_secs: Option<i64>,
+    #[serde(skip)]
+    pub oldest_unacked_created_at: Option<String>,
     pub last_heartbeat_at: Option<String>,
     pub last_nudge_at: Option<String>,
     pub nudge_count: i64,
@@ -7251,6 +7253,7 @@ pub(crate) fn probe_peer_health_and_screen(ws: &Workspace, conn: &Connection, pe
         unacked_count,
         waking_unacked_count,
         oldest_unacked_age_secs,
+        oldest_unacked_created_at: oldest_created,
         last_heartbeat_at: rec.last_heartbeat_at,
         last_nudge_at: rec.last_nudge_at,
         nudge_count: rec.nudge_count,
@@ -8042,9 +8045,18 @@ pub(crate) fn screen_has_approval_modal(screen: &str) -> bool {
 /// True when an open circuit breaker must still suppress automated nudges.
 ///
 /// Any open breaker blocks nudges except when the peer's live pane is `idle`, not `crashed`,
-/// without an active waiter, under `max_unacked_depth`, with aged unread waking mail, and either
-/// never nudged or last nudged at least `max_unacked_age_secs` ago (item #763). Normal cooldown
-/// and live screen refusal checks still apply.
+/// without an active waiter, with unread waking mail, and one of two deadlock-free recovery cases
+/// applies:
+/// 1. Over-depth inbox burst (`waking_unacked_count >= max_unacked_depth`) that arrived while the
+///    peer was busy or in nudge cooldown and has NEVER received a nudge since the oldest unread
+///    waking message arrived (`last_nudge_at` is `None` or strictly earlier than
+///    `oldest_unacked_created_at`). Allows at most ONE catch-up nudge so a healthy idle peer can
+///    drain the burst and auto-close the breaker; once sent (`last_nudge_at >= oldest`), any
+///    further nudge while still over-depth stays strictly blocked.
+/// 2. Under `max_unacked_depth`, open solely for aged unread waking mail while idle (item #763),
+///    and either never nudged or last nudged at least `max_unacked_age_secs` ago.
+///
+/// Normal cooldown (`nudge_cooldown_secs`) and live screen refusal checks still apply.
 pub(crate) fn breaker_blocks_nudge(health: &PeerHealth, cfg: &HealthConfig) -> bool {
     breaker_blocks_nudge_at(health, cfg, chrono::Utc::now())
 }
@@ -8057,23 +8069,42 @@ fn breaker_blocks_nudge_at(
     if health.breaker_state != "open" {
         return false;
     }
-    let nudge_interval_elapsed = match health.last_nudge_at.as_deref() {
-        None => true,
-        Some(last) => chrono::DateTime::parse_from_rfc3339(last)
-            .ok()
-            .is_some_and(|dt| {
-                (now - dt.with_timezone(&chrono::Utc)).num_seconds() >= cfg.max_unacked_age_secs
-            }),
+    if health.desired_state == "crashed"
+        || !health.pane_alive
+        || health.waiter_alive
+        || health.status != "idle"
+        || health.waking_unacked_count <= 0
+    {
+        return true;
+    }
+    let last_nudge_dt = match health.last_nudge_at.as_deref() {
+        None => None,
+        Some(last) => {
+            let Ok(dt) = chrono::DateTime::parse_from_rfc3339(last) else {
+                return true;
+            };
+            let dt = dt.with_timezone(&chrono::Utc);
+            if dt > now {
+                return true;
+            }
+            Some(dt)
+        }
     };
-    let aged_mail_only_while_idle = health.desired_state != "crashed"
-        && health.pane_alive
-        && !health.waiter_alive
-        && health.status == "idle"
-        && health.waking_unacked_count > 0
-        && health.waking_unacked_count < cfg.max_unacked_depth
-        && health
-            .oldest_unacked_age_secs
-            .is_some_and(|age| age >= cfg.max_unacked_age_secs)
+    if health.waking_unacked_count >= cfg.max_unacked_depth {
+        let never_nudged_for_backlog = health
+            .oldest_unacked_created_at
+            .as_deref()
+            .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+            .map(|dt| dt.with_timezone(&chrono::Utc))
+            .filter(|oldest| *oldest <= now)
+            .is_some_and(|oldest| last_nudge_dt.is_none_or(|nudge| nudge < oldest));
+        return !never_nudged_for_backlog;
+    }
+    let nudge_interval_elapsed = last_nudge_dt
+        .is_none_or(|dt| (now - dt).num_seconds() >= cfg.max_unacked_age_secs);
+    let aged_mail_only_while_idle = health
+        .oldest_unacked_age_secs
+        .is_some_and(|age| age >= cfg.max_unacked_age_secs)
         && nudge_interval_elapsed;
     !aged_mail_only_while_idle
 }
@@ -10429,6 +10460,9 @@ model = "gemini-4-neon-xhigh"
             unacked_count: 1,
             waking_unacked_count: 1,
             oldest_unacked_age_secs: Some(cfg.max_unacked_age_secs + 100),
+            oldest_unacked_created_at: Some(
+                (now - chrono::Duration::seconds(cfg.max_unacked_age_secs + 100)).to_rfc3339(),
+            ),
             last_heartbeat_at: None,
             last_nudge_at: None,
             nudge_count: 0,
@@ -10486,7 +10520,7 @@ model = "gemini-4-neon-xhigh"
             assert!(breaker_blocks_nudge_at(&h, &cfg, now), "status '{status}' must stay blocked");
         }
 
-        // Dead pane, active waiter, crashed desired_state, over-depth inbox, and non-aged mail
+        // Dead pane, active waiter, crashed desired_state, non-aged under-depth mail, and empty mail
         // all stay strictly blocked even if status is idle.
         let mut dead_pane = base();
         dead_pane.pane_alive = false;
@@ -10500,13 +10534,53 @@ model = "gemini-4-neon-xhigh"
         crashed.desired_state = "crashed".to_string();
         assert!(breaker_blocks_nudge_at(&crashed, &cfg, now));
 
-        let mut over_depth = base();
-        over_depth.waking_unacked_count = cfg.max_unacked_depth;
-        over_depth.breaker_reason = Some(format!(
+        // Over-depth inbox burst:
+        // - If the peer was NEVER nudged since the oldest unread waking message arrived (e.g. a burst
+        //   landed during cooldown or while busy), allow ONE catch-up nudge while idle.
+        // - Once nudged at or after oldest_unacked_created_at, stay strictly blocked even if
+        //   nudge_cooldown_secs or max_unacked_age_secs later elapses.
+        let mut over_depth_unnudged = base();
+        over_depth_unnudged.waking_unacked_count = cfg.max_unacked_depth;
+        over_depth_unnudged.oldest_unacked_age_secs = Some(90);
+        over_depth_unnudged.oldest_unacked_created_at =
+            Some((now - chrono::Duration::seconds(90)).to_rfc3339());
+        over_depth_unnudged.last_nudge_at =
+            Some((now - chrono::Duration::seconds(130)).to_rfc3339());
+        over_depth_unnudged.breaker_reason = Some(format!(
             "unacked inbox depth {} >= threshold {}",
             cfg.max_unacked_depth, cfg.max_unacked_depth
         ));
-        assert!(breaker_blocks_nudge_at(&over_depth, &cfg, now));
+        assert!(
+            !breaker_blocks_nudge_at(&over_depth_unnudged, &cfg, now),
+            "idle peer never nudged since burst arrived must get one catch-up nudge"
+        );
+
+        let mut over_depth_after_nudge = over_depth_unnudged.clone();
+        over_depth_after_nudge.last_nudge_at =
+            Some((now - chrono::Duration::seconds(90)).to_rfc3339());
+        assert!(
+            breaker_blocks_nudge_at(&over_depth_after_nudge, &cfg, now),
+            "over-depth peer already nudged at/after oldest message must stay blocked"
+        );
+
+        let mut over_depth_long_after_nudge = over_depth_unnudged.clone();
+        over_depth_long_after_nudge.oldest_unacked_age_secs = Some(cfg.max_unacked_age_secs + 600);
+        over_depth_long_after_nudge.oldest_unacked_created_at =
+            Some((now - chrono::Duration::seconds(cfg.max_unacked_age_secs + 600)).to_rfc3339());
+        over_depth_long_after_nudge.last_nudge_at =
+            Some((now - chrono::Duration::seconds(cfg.max_unacked_age_secs + 100)).to_rfc3339());
+        assert!(
+            breaker_blocks_nudge_at(&over_depth_long_after_nudge, &cfg, now),
+            "over-depth peer already nudged for the backlog stays blocked even after max_unacked_age_secs"
+        );
+
+        let mut over_depth_missing_oldest = over_depth_unnudged.clone();
+        over_depth_missing_oldest.oldest_unacked_created_at = None;
+        assert!(breaker_blocks_nudge_at(&over_depth_missing_oldest, &cfg, now));
+
+        let mut over_depth_busy = over_depth_unnudged.clone();
+        over_depth_busy.status = "busy".to_string();
+        assert!(breaker_blocks_nudge_at(&over_depth_busy, &cfg, now));
 
         let mut fresh_mail = base();
         fresh_mail.oldest_unacked_age_secs = Some(cfg.max_unacked_age_secs - 1);
@@ -10515,6 +10589,7 @@ model = "gemini-4-neon-xhigh"
         let mut no_mail = base();
         no_mail.waking_unacked_count = 0;
         no_mail.oldest_unacked_age_secs = None;
+        no_mail.oldest_unacked_created_at = None;
         assert!(breaker_blocks_nudge_at(&no_mail, &cfg, now));
     }
 

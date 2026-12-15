@@ -40156,10 +40156,26 @@ fn aged_mail_breaker_allows_idle_nudge_after_prompt_and_blocks_other_breakers() 
         "retry nudge should be allowed once last_nudge_at >= max_unacked_age_secs"
     );
 
-    // 4. Expire full retry window and verify over-depth (>= max_unacked_depth) stays strictly blocked while idle.
-    let long_ago = (chrono::Utc::now() - chrono::Duration::hours(2)).to_rfc3339();
+    // 4. Over-depth (>= max_unacked_depth):
+    //    4a. When the peer WAS ALREADY nudged at/after the oldest unread waking message (even if
+    //        `max_unacked_age_secs` has since elapsed), over-depth stays strictly blocked while idle.
+    let older_than_nudge = (chrono::Utc::now()
+        - chrono::Duration::seconds(peer.ws.config.health.max_unacked_age_secs + 600))
+    .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let nudged_after_oldest = (chrono::Utc::now()
+        - chrono::Duration::seconds(peer.ws.config.health.max_unacked_age_secs + 60))
+    .to_rfc3339();
     peer.conn
-        .execute("UPDATE peers SET last_nudge_at=?1 WHERE id='claude'", [&long_ago])
+        .execute(
+            "UPDATE messages SET created_at=?1 WHERE id=?2",
+            rusqlite::params![&older_than_nudge, aged_mail_id],
+        )
+        .unwrap();
+    peer.conn
+        .execute(
+            "UPDATE peers SET last_nudge_at=?1 WHERE id='claude'",
+            [&nudged_after_oldest],
+        )
         .unwrap();
     let fresh_s = (chrono::Utc::now() - chrono::Duration::seconds(30))
         .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
@@ -40178,12 +40194,69 @@ fn aged_mail_breaker_allows_idle_nudge_after_prompt_and_blocks_other_breakers() 
     let over_depth = tmux::maybe_nudge_peer(&peer.ws, &peer.conn, "claude", None, false).unwrap();
     assert!(!over_depth.nudged);
     assert!(over_depth.reason.contains("circuit breaker is OPEN"), "{}", over_depth.reason);
-    assert_eq!(peer.keys(), twice, "over-depth breaker must stay blocked even while idle");
+    assert_eq!(
+        peer.keys(),
+        twice,
+        "over-depth breaker already nudged for the backlog must stay blocked even while idle"
+    );
+
+    //    4b. When a fresh burst of `max_unacked_depth` messages arrives AFTER the last nudge
+    //        (e.g. during nudge cooldown or while busy), allow EXACTLY ONE catch-up nudge once
+    //        idle and past cooldown, then strictly block repeat nudges if unacked.
+    let long_ago = (chrono::Utc::now() - chrono::Duration::hours(2)).to_rfc3339();
+    peer.conn
+        .execute(
+            "UPDATE messages SET created_at=?1 WHERE id=?2",
+            rusqlite::params![&fresh_s, aged_mail_id],
+        )
+        .unwrap();
+    peer.conn
+        .execute(
+            "UPDATE peers SET last_nudge_at=?1 WHERE id='claude'",
+            [&long_ago],
+        )
+        .unwrap();
+    peerswarm::server::collect_once(&peer.ws, &mut peer.conn, false, false, false, false);
+    let burst_once = nudge_text_hex(&format!(
+        "You have {} unread peerswarm message(s). Run `peerswarm mail inbox --peer claude --unread`.\r",
+        peer.ws.config.health.max_unacked_depth
+    ));
+    let thrice = format!("{twice}{burst_once}");
+    assert_eq!(
+        peer.keys(),
+        thrice,
+        "idle peer never nudged since over-depth burst arrived must receive one catch-up nudge"
+    );
+    // Repeat attempt after nudge_cooldown_secs must stay strictly blocked while still over-depth.
+    let after_burst_cooldown = (chrono::Utc::now()
+        - chrono::Duration::seconds(peer.ws.config.health.nudge_cooldown_secs as i64 + 10))
+    .to_rfc3339();
+    let older_burst_s = (chrono::Utc::now()
+        - chrono::Duration::seconds(peer.ws.config.health.nudge_cooldown_secs as i64 + 60))
+    .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    peer.conn
+        .execute("UPDATE messages SET created_at=?1 WHERE to_peer='claude'", [&older_burst_s])
+        .unwrap();
+    peer.conn
+        .execute("UPDATE peers SET last_nudge_at=?1 WHERE id='claude'", [&after_burst_cooldown])
+        .unwrap();
+    peerswarm::server::collect_once(&peer.ws, &mut peer.conn, false, false, false, false);
+    assert_eq!(
+        peer.keys(),
+        thrice,
+        "over-depth breaker must not send a second nudge once nudged for the backlog"
+    );
 
     // 5. Back to 1 aged mail, but `desired_state = crashed` stays strictly blocked even while idle.
     for id in extra_ids {
         peer.conn.execute("DELETE FROM messages WHERE id=?1", [id]).unwrap();
     }
+    peer.conn
+        .execute(
+            "UPDATE messages SET created_at=?1 WHERE id=?2",
+            rusqlite::params![&older_than_nudge, aged_mail_id],
+        )
+        .unwrap();
     peer.conn
         .execute(
             "UPDATE peers SET desired_state='crashed', last_nudge_at=?1 WHERE id='claude'",
@@ -40194,7 +40267,7 @@ fn aged_mail_breaker_allows_idle_nudge_after_prompt_and_blocks_other_breakers() 
     let crashed = tmux::maybe_nudge_peer(&peer.ws, &peer.conn, "claude", None, false).unwrap();
     assert!(!crashed.nudged);
     assert!(crashed.reason.contains("circuit breaker is OPEN"), "{}", crashed.reason);
-    assert_eq!(peer.keys(), twice, "crashed peer breaker must stay blocked even while idle");
+    assert_eq!(peer.keys(), thrice, "crashed peer breaker must stay blocked even while idle");
 
     // 6. Restore running state and ack the aged mail -> breaker auto-closes cleanly.
     peer.conn
