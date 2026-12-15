@@ -5130,14 +5130,23 @@ fn format_resource_table(rep: &resource::ResourceStatusReport) -> String {
                 let wait = hol.waiting_on.join("+");
                 let slot_word = if hol.reserved_slots == 1 { "slot" } else { "slots" };
                 let mut detail = if hol.bypass_free_slots > 0 {
-                    let mut base = format!(
-                        "{} {} reserved for #{} waiting on {}; {} open for bypass",
-                        hol.reserved_slots,
-                        slot_word,
-                        hol.head_seq,
-                        wait,
-                        hol.bypass_free_slots
-                    );
+                    let mut base = if hol.reserved_slots == 0 {
+                        format!(
+                            "head #{} waiting on {}; 0 extra slots reserved, {} open for bypass",
+                            hol.head_seq,
+                            wait,
+                            hol.bypass_free_slots
+                        )
+                    } else {
+                        format!(
+                            "{} {} reserved (head #{} waiting on {}); {} open for bypass",
+                            hol.reserved_slots,
+                            slot_word,
+                            hol.head_seq,
+                            wait,
+                            hol.bypass_free_slots
+                        )
+                    };
                     if let Some(ep) = hol.earliest_start_epoch {
                         let rem = (ep as f64 - now_ep).max(0.0) as i64;
                         base.push_str(&format!(" (backfill window ~{}s)", rem));
@@ -5689,8 +5698,29 @@ exclusive_default = true
                         waiting_on: vec!["export-mem".into()],
                         blocked_behind: 2,
                         earliest_start_epoch: None,
-                        reserved_slots: 1,
-                        bypass_free_slots: 2,
+                        reserved_slots: 2,
+                        bypass_free_slots: 1,
+                    }),
+                },
+                resource::ResourceStatusEntry {
+                    name: "build-handoff".into(),
+                    host: "raptor".into(),
+                    ssh_host: None,
+                    default_build_jobs: None,
+                    pressure_check: false,
+                    capacity: 5,
+                    held_slots: 1,
+                    description: String::new(),
+                    holders: vec![],
+                    queued: vec![],
+                    hol_blocked: Some(resource::HolBlockerInfo {
+                        head_seq: 25500,
+                        head_owner: "wip-native".into(),
+                        waiting_on: vec!["export-mem".into()],
+                        blocked_behind: 1,
+                        earliest_start_epoch: None,
+                        reserved_slots: 0,
+                        bypass_free_slots: 4,
                     }),
                 },
                 resource::ResourceStatusEntry {
@@ -5718,7 +5748,7 @@ exclusive_default = true
         };
         let rendered = format_resource_table(&rep);
         let lines: Vec<&str> = rendered.lines().collect();
-        assert_eq!(lines.len(), 4);
+        assert_eq!(lines.len(), 5);
         assert!(!lines[0].contains("HOL-blocked"), "busy sparks line must stay clean: {}", lines[0]);
         assert!(
             lines[1].contains("HOL-blocked by #15086 waiting on sparks")
@@ -5729,17 +5759,25 @@ exclusive_default = true
             lines[1]
         );
         assert!(
-            lines[2].contains("1 slot reserved for #25476 waiting on export-mem; 2 open for bypass")
+            lines[2].contains("2 slots reserved (head #25476 waiting on export-mem); 1 open for bypass")
                 && lines[2].contains("2 queued behind")
+                && !lines[2].contains("reserved for #25476")
                 && !lines[2].contains("HOL-blocked"),
-            "counting pool with bypass slots open must report reserved vs bypass clearly: {}",
+            "multi-group reserved counting pool must not attribute all slots solely to head: {}",
             lines[2]
         );
         assert!(
-            lines[3].contains("HOL-blocked by #15099 waiting on sparks (backfill window ~")
-                && !lines[3].contains("slot reserved"),
-            "cap=1 HOL-blocked line must stay compact without redundant reserved count: {}",
+            lines[3].contains("head #25500 waiting on export-mem; 0 extra slots reserved, 4 open for bypass")
+                && lines[3].contains("1 queued behind")
+                && !lines[3].contains("HOL-blocked"),
+            "co-held handoff counting pool must report 0 extra slots reserved and open bypass slots: {}",
             lines[3]
+        );
+        assert!(
+            lines[4].contains("HOL-blocked by #15099 waiting on sparks (backfill window ~")
+                && !lines[4].contains("slot reserved"),
+            "cap=1 HOL-blocked line must stay compact without redundant reserved count: {}",
+            lines[4]
         );
     }
 

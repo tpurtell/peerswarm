@@ -1085,7 +1085,9 @@ pub fn live_hardware_availability(ws: &Workspace, conn: &Connection) -> LiveHard
             if queued == 0 {
                 avail.rtx_free += cap.saturating_sub(held);
             } else if let Some(hol) = hol_map.get(name) {
-                avail.hol_blocked.push(format_hol(name, hol));
+                if hol.bypass_free_slots == 0 {
+                    avail.hol_blocked.push(format_hol(name, hol));
+                }
             }
         }
     }
@@ -1105,9 +1107,11 @@ pub fn live_hardware_availability(ws: &Workspace, conn: &Connection) -> LiveHard
             if held < cap && queued == 0 {
                 avail.sparks_free_locks.push(name);
             } else if let Some(hol) = hol_map.get(&name) {
-                let tag = format_hol(&name, hol);
-                if !avail.hol_blocked.contains(&tag) {
-                    avail.hol_blocked.push(tag);
+                if hol.bypass_free_slots == 0 {
+                    let tag = format_hol(&name, hol);
+                    if !avail.hol_blocked.contains(&tag) {
+                        avail.hol_blocked.push(tag);
+                    }
                 }
             }
         }
@@ -6119,6 +6123,33 @@ members = ["kakapo", "cassowary"]
             hw5.summary().contains("HOL-blocked=[gpu1(#2->sparks,~"),
             "scheduling poke hw_summary must surface HOL-blocked: {}",
             hw5.summary()
+        );
+
+        // Review #3136 NIT #2: counting-pool Spark seed (cassowary cap=3) with a non-exclusive
+        // sparks+cassowary waiter still has 2 open bypass slots -> must NOT be reported as
+        // HOL-blocked; adding an exclusive cassowary waiter behind it exhausts bypass slots ->
+        // now MUST appear in hol_blocked!
+        conn.execute(
+            "INSERT INTO resource_tickets (seq, owner, pid, pid_start_ticks, resources_json, exclusive, state, created_at)
+             VALUES (3, 'wip-distribute', 3, 3, '[\"sparks\",\"cassowary\"]', 0, 'queued', ?1)",
+            params![now_s],
+        ).unwrap();
+        let hw6 = live_hardware_availability(&ws, &conn);
+        assert!(
+            !hw6.hol_blocked.iter().any(|s| s.starts_with("cassowary(")),
+            "counting pool with open bypass slots must not report HOL-blocked in scheduling pokes: {:?}",
+            hw6.hol_blocked
+        );
+        conn.execute(
+            "INSERT INTO resource_tickets (seq, owner, pid, pid_start_ticks, resources_json, exclusive, state, created_at)
+             VALUES (4, 'codex', 4, 4, '[\"cassowary\"]', 1, 'queued', ?1)",
+            params![now_s],
+        ).unwrap();
+        let hw7 = live_hardware_availability(&ws, &conn);
+        assert!(
+            hw7.hol_blocked.iter().any(|s| s.starts_with("cassowary(#3->sparks,~")),
+            "counting pool with 0 bypass slots must report HOL-blocked in scheduling pokes: {:?}",
+            hw7.hol_blocked
         );
     }
 

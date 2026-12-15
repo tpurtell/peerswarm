@@ -2141,8 +2141,8 @@ capacity = 1
         .expect("gpu0 row in resource status");
     assert!(
         kakapo_line.contains("0/3")
-            && kakapo_line.contains("1 slot reserved for #")
-            && kakapo_line.contains("waiting on sparks; 2 open for bypass"),
+            && kakapo_line.contains("1 slot reserved (head #")
+            && kakapo_line.contains("waiting on sparks); 2 open for bypass"),
         "expected reserved-slot + open-bypass annotation on idle kakapo 0/3:\n{stdout_txt}"
     );
     assert!(
@@ -2304,8 +2304,10 @@ capacity = 1
     h_sparks_short.terminate_and_wait();
     let _ = peerswarm::resource::reap_dead_tickets(&ws, &mut conn).unwrap();
 
-    // (e) Counting-pool surplus: build (cap=5) + export-mem (cap=1):
-    //     #1 holds build+export-mem (rel_in=3600s); H1 & H2 queued on build+export-mem (reserve 2 slots).
+    // (e) Counting-pool surplus (#626, refined in #876 & Review #3136): build (cap=5) + export-mem (cap=1):
+    //     Part 1: #1 holds export-mem ONLY (rel_in=3600s) + b0 holds build slot 0 (1/5);
+    //     H1 & H2 queued on build+export-mem serialize on export-mem (cap=1) -> reserve 1 free
+    //     build slot (not 2!), leaving 3 open bypass slots!
     let em_ready = root.join("build-em.json");
     let mut h_em = ChildGroupGuard::spawn(Command::new(&bin).args([
         "--root",
@@ -2313,7 +2315,7 @@ capacity = 1
         "resource",
         "hold",
         "--locks",
-        "build,export-mem",
+        "export-mem",
         "--max-run",
         "3600",
         "--owner",
@@ -2322,6 +2324,21 @@ capacity = 1
         em_ready.to_str().unwrap(),
     ]));
     wait_for_file(&em_ready, 10);
+
+    let b0_ready = root.join("build-base-0.json");
+    let mut h_b0_base = ChildGroupGuard::spawn(Command::new(&bin).args([
+        "--root",
+        root.to_str().unwrap(),
+        "resource",
+        "hold",
+        "--locks",
+        "build",
+        "--owner",
+        "base-0",
+        "--ready-file",
+        b0_ready.to_str().unwrap(),
+    ]));
+    wait_for_file(&b0_ready, 10);
 
     let mut q_em1 = ChildGroupGuard::spawn(Command::new(&bin).args([
         "--root",
@@ -2355,7 +2372,7 @@ capacity = 1
     ]));
     wait_queued(&mut conn, "build", "agy-em2");
 
-    // Verify `build` (1/5) shows 1 slot reserved for export-mem waiter with 3 open for bypass (#876)!
+    // Verify `build` (1/5) shows 1 slot reserved (head waiting on export-mem) with 3 open for bypass!
     let build_status = Command::new(&bin)
         .args(["--root", root.to_str().unwrap(), "resource", "status"])
         .output()
@@ -2367,8 +2384,8 @@ capacity = 1
         .expect("build row in resource status");
     assert!(
         build_line.contains("1/5")
-            && build_line.contains("1 slot reserved for #")
-            && build_line.contains("waiting on export-mem; 3 open for bypass"),
+            && build_line.contains("1 slot reserved (head #")
+            && build_line.contains("waiting on export-mem); 3 open for bypass"),
         "expected 1 slot reserved + 3 open for bypass on build 1/5:\n{build_stdout}"
     );
 
@@ -2498,7 +2515,60 @@ capacity = 1
     h_s1.terminate_and_wait();
     q_em2.terminate_and_wait();
     q_em1.terminate_and_wait();
+    h_b0_base.terminate_and_wait();
     h_em.terminate_and_wait();
+    let _ = peerswarm::resource::reap_dead_tickets(&ws, &mut conn).unwrap();
+
+    // Part 2 (Review #3136): when a running holder owns BOTH build AND export-mem, its own build
+    // slot hands straight to the next build+export-mem waiter -> 0 extra slots reserved, all 4
+    // remaining build slots are open for bypass!
+    let em_both_ready = root.join("build-em-both.json");
+    let mut h_em_both = ChildGroupGuard::spawn(Command::new(&bin).args([
+        "--root",
+        root.to_str().unwrap(),
+        "resource",
+        "hold",
+        "--locks",
+        "build,export-mem",
+        "--owner",
+        "claude-em-both",
+        "--ready-file",
+        em_both_ready.to_str().unwrap(),
+    ]));
+    wait_for_file(&em_both_ready, 10);
+
+    let mut q_em_both_w = ChildGroupGuard::spawn(Command::new(&bin).args([
+        "--root",
+        root.to_str().unwrap(),
+        "resource",
+        "exec",
+        "--locks",
+        "build,export-mem",
+        "--wait",
+        "60",
+        "--owner",
+        "agy-em-both-w",
+        "--",
+        "true",
+    ]));
+    wait_queued(&mut conn, "build", "agy-em-both-w");
+
+    let both_status = Command::new(&bin)
+        .args(["--root", root.to_str().unwrap(), "resource", "status"])
+        .output()
+        .unwrap();
+    let both_stdout = String::from_utf8_lossy(&both_status.stdout);
+    let both_line = both_stdout
+        .lines()
+        .find(|l| l.trim_start().starts_with("build "))
+        .expect("build row with co-holder");
+    assert!(
+        both_line.contains("1/5")
+            && both_line.contains("0 extra slots reserved, 4 open for bypass"),
+        "expected 0 extra slots reserved + 4 open for bypass when holder owns build+export-mem:\n{both_stdout}"
+    );
+    q_em_both_w.terminate_and_wait();
+    h_em_both.terminate_and_wait();
 }
 
 #[test]
@@ -2573,9 +2643,8 @@ capacity = 3
         }
     };
 
-    // 1. Reproduce the 00:18-00:25 raptor layout:
-    //    2/5 build held (unbounded build+export-mem holder + unbounded pure build holder),
-    //    3 queued build+export-mem waiters (em-1, em-2, em-3).
+    // 1. Setup: export-mem held WITHOUT build + 2/5 build held (free=3, held_both=0),
+    //    3 queued build+export-mem waiters (em-1, em-2, em-3) -> 1 slot reserved, 2 open for bypass.
     let em_hold_ready = root.join("em-hold.json");
     let mut h_em = ChildGroupGuard::spawn(Command::new(&bin).args([
         "--root",
@@ -2583,7 +2652,7 @@ capacity = 3
         "resource",
         "hold",
         "--locks",
-        "build,export-mem",
+        "export-mem",
         "--owner",
         "em-holder",
         "--ready-file",
@@ -2600,11 +2669,26 @@ capacity = 3
         "--locks",
         "build",
         "--owner",
-        "b-holder",
+        "b-holder-0",
         "--ready-file",
         b_hold_ready.to_str().unwrap(),
     ]));
     wait_for_file(&b_hold_ready, 15);
+
+    let b_hold_ready_1 = root.join("b-hold-1.json");
+    let mut h_b0_1 = ChildGroupGuard::spawn(Command::new(&bin).args([
+        "--root",
+        root.to_str().unwrap(),
+        "resource",
+        "hold",
+        "--locks",
+        "build",
+        "--owner",
+        "b-holder-1",
+        "--ready-file",
+        b_hold_ready_1.to_str().unwrap(),
+    ]));
+    wait_for_file(&b_hold_ready_1, 15);
 
     let em1_ready = root.join("em1.json");
     let mut q_em1 = ChildGroupGuard::spawn(Command::new(&bin).args([
@@ -2813,14 +2897,23 @@ capacity = 3
     q_em2.terminate_and_wait();
     wait_for_file(&em3_ready, 15);
 
-    // Release em-3 -> now b-stream finally grants cleanly!
+    // Release em-3 -> now b-fifo-2 grants strictly BEFORE b-stream (only 1 free build slot)!
     q_em3.terminate_and_wait();
+    wait_for_file(&bf2_ready, 15);
+    thread::sleep(Duration::from_millis(400));
+    assert!(
+        !bstream_ready.exists(),
+        "b-stream must stay blocked behind b-fifo-2 while 5/5 build slots are held"
+    );
+
+    // Release b-fifo-2 -> now b-stream finally grants cleanly!
+    q_bf2.terminate_and_wait();
     wait_for_file(&bstream_ready, 15);
 
     q_bstream.terminate_and_wait();
-    q_bf2.terminate_and_wait();
     q_bf1.terminate_and_wait();
     h_b2.terminate_and_wait();
+    h_b0_1.terminate_and_wait();
     h_b0.terminate_and_wait();
     let _ = peerswarm::resource::reap_dead_tickets(&ws, &mut conn).unwrap();
 
