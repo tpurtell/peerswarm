@@ -339,7 +339,7 @@ fn live_menu(cli: &str, screen: &Screen) -> Option<Vec<KnownOption>> {
 
 pub const STATES: [&str; 12] = ["working", "idle", "approval", "question", "trust", "login", "quota", "usage", "error", "crash", "draft", "unclear"];
 /// The only model and provider this was tested with. Other routes still make summaries, without the screen.
-pub const TESTED_MODEL: &str = "deepseek/deepseek-v4.1-flash-1017";
+pub const TESTED_MODEL: &str = "deepseek/deepseek-v4.1-flash-1214";
 pub const MAX_ROWS: usize = 50;
 pub const MAX_CHARS: usize = 4_500;
 
