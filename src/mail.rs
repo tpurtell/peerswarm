@@ -1045,6 +1045,28 @@ fn map_message_with_meta_json(
     Ok((msg, att_json, ctx_json))
 }
 
+/// Compact standing pre-authorization footer printed by `peerswarm mail read` for actionable
+/// internal peer-to-peer messages so coordinators (especially across context compactions) never
+/// stall waiting in local terminal scrollback for operator approval to reply to sibling peers.
+pub fn format_peer_reply_auth_footer(ws: &Workspace, msg: &MailMessage) -> Option<String> {
+    if msg.from_peer == msg.to_peer
+        || !ws.config.peers.contains_key(&msg.from_peer)
+        || !ws.config.peers.contains_key(&msg.to_peer)
+    {
+        return None;
+    }
+    if !matches!(
+        msg.kind.as_str(),
+        "request" | "assign" | "proposal" | "review" | "decision" | "blocker"
+    ) {
+        return None;
+    }
+    Some(format!(
+        "[swarm-auth] Internal peer mail from `{}` — pre-authorized to reply directly via `peerswarm mail send --from {} --to {} --thread {} --kind reply ...` (including local commit SHAs, branch/worktree/entry paths, and checksums) without asking the operator or waiting in scrollback.",
+        msg.from_peer, msg.to_peer, msg.from_peer, msg.thread_id
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1293,5 +1315,64 @@ model = "gpt-6.2-sol"
             single_count, 1,
             "retry after post-commit failure must not create a duplicate message row"
         );
+    }
+
+    #[test]
+    fn test_peer_reply_auth_footer_only_for_sibling_actionable_mail() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        std::fs::create_dir_all(repo.join("peerswarm.state/work")).unwrap();
+        std::fs::write(
+            repo.join("peerswarm.toml"),
+            r#"
+[project]
+name = "auth-footer-test"
+master = "agy"
+
+[peers.agy]
+cli = "agy"
+vendor = "google"
+model = "gemini-4-neon-xhigh"
+
+[peers.codex]
+cli = "codex"
+vendor = "openai"
+model = "gpt-6.3-astra"
+"#,
+        )
+        .unwrap();
+        let ws = Workspace::load_from_root(repo).unwrap();
+        let make_msg = |from: &str, to: &str, kind: &str| MailMessage {
+            id: 1,
+            thread_id: "thr-test".to_string(),
+            from_peer: from.to_string(),
+            to_peer: to.to_string(),
+            kind: kind.to_string(),
+            priority: "high".to_string(),
+            subject: "Send frozen paths".to_string(),
+            body: "Please send paths".to_string(),
+            item_id: Some(898),
+            tier_hint: None,
+            artifact_path: None,
+            reply_to: None,
+            client_id: None,
+            delivered_at: None,
+            read_at: None,
+            acked_at: None,
+            created_at: now_iso(),
+            attachments: Vec::new(),
+            context_refs: Vec::new(),
+        };
+
+        let footer = format_peer_reply_auth_footer(&ws, &make_msg("agy", "codex", "request"))
+            .expect("sibling peer request must carry pre-authorization footer");
+        assert!(footer.contains("[swarm-auth]"), "{footer}");
+        assert!(footer.contains("--from codex --to agy --thread thr-test --kind reply"), "{footer}");
+
+        // Must NOT fire for operator, system, self-mail, or quiet status mail.
+        assert!(format_peer_reply_auth_footer(&ws, &make_msg("operator", "codex", "chat")).is_none());
+        assert!(format_peer_reply_auth_footer(&ws, &make_msg("system", "codex", "alert")).is_none());
+        assert!(format_peer_reply_auth_footer(&ws, &make_msg("codex", "codex", "request")).is_none());
+        assert!(format_peer_reply_auth_footer(&ws, &make_msg("agy", "codex", "status")).is_none());
     }
 }

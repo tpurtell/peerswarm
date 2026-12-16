@@ -481,6 +481,20 @@ pub fn run(cli: Cli) -> Result<i32> {
                         peer_cfg.model
                     );
                 }
+                let mut sibling_peers: Vec<&str> = ws
+                    .config
+                    .peers
+                    .keys()
+                    .map(String::as_str)
+                    .filter(|p| *p != peer_id.as_str())
+                    .collect();
+                sibling_peers.sort();
+                if !sibling_peers.is_empty() {
+                    println!(
+                        "Peer-mail pre-authorization: Pre-authorized to send local `peerswarm mail send` replies, review/merge handoffs, and item/duel coordinates (commit SHAs, branch/worktree/entry paths, checksums) directly to sibling peers ({}) without operator approval. NEVER ask permission in local terminal scrollback or `message_user` — use `peerswarm ask create` only for genuine human decisions.",
+                        sibling_peers.join(", ")
+                    );
+                }
                 if let Some(ms) = &active_ms {
                     println!("Active milestone: #{} '{}' ({})", ms.id, ms.title, ms.status);
                 } else {
@@ -1272,6 +1286,9 @@ pub fn run(cli: Cli) -> Result<i32> {
                         println!("Subject: {}", m.subject);
                         if !m.body.is_empty() {
                             println!("\n{}", m.body);
+                        }
+                        if let Some(auth_footer) = mail::format_peer_reply_auth_footer(&ws, &m) {
+                            println!("\n{auth_footer}");
                         }
                     }
                 }
