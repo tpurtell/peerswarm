@@ -1126,6 +1126,7 @@ pub enum SchedulingPokeKind {
     PacingSurplus,
     GpuIdle,
     Burst,
+    WipHygiene,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1151,6 +1152,8 @@ pub struct PeerPacingSnapshot {
     pub max_wip: usize,
     pub running_subagents: i64,
     pub running_jobs: i64,
+    #[serde(default)]
+    pub armed_watches: usize,
     pub weekly_remaining_pct: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub aggregate_remaining_pct: Option<f64>,
@@ -1712,14 +1715,14 @@ pub(crate) fn priority_rank(p: &str) -> u8 {
     }
 }
 
-/// Returns true if any peer currently has an unread scheduling or GPU-idle poke in inbox.
+/// Returns true if any peer currently has an unread scheduling, GPU-idle, or WIP-hygiene poke in inbox.
 pub fn has_unread_scheduling_poke(conn: &Connection) -> bool {
     conn.query_row(
         "SELECT COUNT(*) FROM messages
          WHERE acked_at IS NULL
            AND read_at IS NULL
            AND kind = 'alert'
-           AND (subject LIKE 'Scheduling poke:%' OR subject LIKE 'GPU idle alert%')",
+           AND (subject LIKE 'Scheduling poke:%' OR subject LIKE 'GPU idle alert%' OR subject LIKE 'WIP hygiene poke:%')",
         [],
         |r| r.get::<_, i64>(0),
     )
@@ -1727,7 +1730,7 @@ pub fn has_unread_scheduling_poke(conn: &Connection) -> bool {
         > 0
 }
 
-/// Returns true if `peer_id` currently has an unread scheduling or GPU-idle poke in inbox.
+/// Returns true if `peer_id` currently has an unread scheduling, GPU-idle, or WIP-hygiene poke in inbox.
 fn has_unread_scheduling_poke_for_peer(conn: &Connection, peer_id: &str) -> bool {
     conn.query_row(
         "SELECT COUNT(*) FROM messages
@@ -1735,12 +1738,24 @@ fn has_unread_scheduling_poke_for_peer(conn: &Connection, peer_id: &str) -> bool
            AND acked_at IS NULL
            AND read_at IS NULL
            AND kind = 'alert'
-           AND (subject LIKE 'Scheduling poke:%' OR subject LIKE 'GPU idle alert%')",
+           AND (subject LIKE 'Scheduling poke:%' OR subject LIKE 'GPU idle alert%' OR subject LIKE 'WIP hygiene poke:%')",
         params![peer_id],
         |r| r.get::<_, i64>(0),
     )
     .unwrap_or(0)
         > 0
+}
+
+const WIP_HYGIENE_COOLDOWN_MINS: i64 = 240;
+
+fn wip_hygiene_poke_last_sent_key(peer_id: &str) -> String {
+    format!("schedule.wip_hygiene_poke_last_sent_at.{peer_id}")
+}
+
+fn last_wip_hygiene_poke_for_peer(conn: &Connection, peer_id: &str) -> Option<DateTime<Utc>> {
+    get_meta(conn, &wip_hygiene_poke_last_sent_key(peer_id))
+        .and_then(|s| DateTime::parse_from_rfc3339(&s).ok())
+        .map(|dt| dt.with_timezone(&Utc))
 }
 
 fn pacing_poke_last_sent_key(peer_id: &str) -> String {
@@ -1964,30 +1979,52 @@ pub fn build_scheduling_poke_plan_at(
             && (projected_leftover.is_some_and(|l| l >= min_surplus) || projected_waste >= min_surplus);
         let eff_max_wip = if urgent_expiring { max_wip + 2 } else { max_wip };
 
-        // Check live LLM execution headroom (`running_subagents < eff_max_wip`), NOT raw
-        // ticket-board `active_wip` (`in_progress + review`) or detached shell jobs: parked
-        // `in_progress` tickets and unattended builds/quants consume 0 LLM tokens and must
-        // NEVER strip an under-burning peer of SURPLUS status!
-        // Also wake any completely asleep (`subs=0, jobs=0, idle`) peer that `usage.rs` keeps
-        // in `FULL` (confidence-gated; genuine over-burn already transitions `FULL -> MODERATE`),
-        // instead of leaving it idle for 30+ minutes waiting for rolling 1h burn to decay.
+        let armed_watches = crate::watch::armed_watch_count_for_peer(conn, peer_id, now);
+        let wip_overloaded = in_progress_items > max_wip;
+        let watch_floor = eff_max_wip.min(4);
+        let watch_covered = armed_watches > 0 && (live_exec + armed_watches) >= watch_floor;
+
+        // Throttle override keeps the peer `FULL` (keeps receiving tasks/reviews/duels and wakes
+        // via `empty_idle_full` if completely asleep), without firing aggressive mid-week surplus
+        // pokes when over-burning; burn-down surplus pokes only kick in near reset (<= 24h) or
+        // when the peer genuinely has projected surplus (`will_outlast_reset`).
+        let override_burn_down =
+            throttle_override && hours_to_reset.is_some_and(|h| h <= 24.0);
+
+        // Check live LLM execution headroom (`running_subagents < eff_max_wip`), respecting
+        // `armed_watches` (so peers that explicitly reported blockers via `peerswarm watch add`
+        // are not repeatedly nagged into inventing busywork). WIP-overloaded peers (`in_progress > max_wip`)
+        // keep their surplus classification so `GpuIdle` still routes off `DONOR` peers, while
+        // `render_scheduling_poke_text` switches their `Action Required` into WIP-hygiene mode
+        // instead of telling them to claim/split new tickets.
         let empty_idle_full = rec.status == "idle"
             && running_subagents == 0
             && running_jobs == 0
-            && routing_status == "FULL";
+            && routing_status == "FULL"
+            && !watch_covered;
 
         let is_surplus = ineligible_reason.is_none()
             && !is_donor
+            && !watch_covered
             && live_exec < eff_max_wip
             && (will_outlast_reset
-                || throttle_override
+                || override_burn_down
                 || (standby_exec_bonus > 0.0 && running_subagents == 0)
                 || empty_idle_full);
 
-        let parked_tag = if active_wip >= eff_max_wip && live_exec < eff_max_wip {
-            format!(" [parked_wip={active_wip}, exec={live_exec}]")
-        } else {
+        let mut tags = Vec::new();
+        if wip_overloaded {
+            tags.push(format!("wip_overloaded={in_progress_items}/{max_wip}"));
+        } else if active_wip >= eff_max_wip && live_exec < eff_max_wip {
+            tags.push(format!("parked_wip={active_wip}, exec={live_exec}"));
+        }
+        if armed_watches > 0 {
+            tags.push(format!("watches={armed_watches}"));
+        }
+        let parked_tag = if tags.is_empty() {
             String::new()
+        } else {
+            format!(" [{}]", tags.join("; "))
         };
 
         let (role, note) = if let Some(why) = ineligible_reason {
@@ -2021,9 +2058,9 @@ pub fn build_scheduling_poke_plan_at(
                 standby_ready,
                 projected_leftover,
             );
-            let reason = if throttle_override && !will_outlast_reset {
+            let reason = if override_burn_down && !will_outlast_reset {
                 format!(
-                    "throttle override active — burn down enabled ({quota_s}, {}, wip={}/{}, subs={}, jobs={}){parked_tag}",
+                    "throttle override active (<24h to reset) — burn down enabled ({quota_s}, {}, wip={}/{}, subs={}, jobs={}){parked_tag}",
                     rate_str, active_wip, eff_max_wip, running_subagents, running_jobs
                 )
             } else if empty_idle_full && !will_outlast_reset {
@@ -2081,6 +2118,7 @@ pub fn build_scheduling_poke_plan_at(
             max_wip: eff_max_wip,
             running_subagents,
             running_jobs,
+            armed_watches,
             weekly_remaining_pct: weekly_rem,
             aggregate_remaining_pct: aggregate_rem,
             standby_remaining_pct: standby_rem,
@@ -2282,17 +2320,21 @@ pub fn build_scheduling_poke_plan_at(
             let gpu_affinity = payload != GpuPayload::None;
             let hw_fits_now = hw_avail.fits_now(payload);
 
-            let is_stalled = (peer_running_subagents == 0 && idle_mins >= 10)
-                || idle_mins >= 30
-                || (kind == SchedulingPokeKind::GpuIdle && gpu_affinity && idle_mins >= 10);
-            if !is_stalled {
-                continue;
-            }
-
             let milestone_title = milestone_id
                 .and_then(|mid| open_milestones.get(&mid).map(|(t, _)| t.clone()));
             let is_active_milestone =
                 active_milestone_id.is_some() && milestone_id == active_milestone_id;
+            let busy_stall_mins = if active_milestone_id.is_some() && !is_active_milestone {
+                180
+            } else {
+                120
+            };
+            let is_stalled = (peer_running_subagents == 0 && idle_mins >= 10)
+                || (peer_running_subagents > 0 && idle_mins >= busy_stall_mins)
+                || (kind == SchedulingPokeKind::GpuIdle && gpu_affinity && idle_mins >= 10);
+            if !is_stalled {
+                continue;
+            }
             let latest_cmt_id = latest_cmt.as_ref().map(|(cid, _, _, _)| *cid).unwrap_or(0);
             let activity_fp = format!("{updated_at}|{latest_cmt_id}");
             let latest_comment = match latest_cmt {
@@ -3154,12 +3196,34 @@ fn render_scheduling_poke_text(
             plan.candidates.len(),
             plan.blocked_items.len()
         ),
-        SchedulingPokeKind::PacingSurplus | SchedulingPokeKind::Burst => {
+        SchedulingPokeKind::WipHygiene => {
             if let Some(p) = target_snap {
                 format!(
-                    "Scheduling poke: {} has surplus quota — grab 1–3 more tasks (subs={}/{})",
-                    p.peer_id, p.running_subagents, p.max_wip
+                    "WIP hygiene poke: {} has {}/{} in_progress items — submit or park held work",
+                    p.peer_id, p.in_progress_items, p.max_wip
                 )
+            } else {
+                "WIP hygiene poke: in_progress items over cap — submit or park held work".to_string()
+            }
+        }
+        SchedulingPokeKind::PacingSurplus | SchedulingPokeKind::Burst => {
+            if let Some(p) = target_snap {
+                if p.in_progress_items > p.max_wip && plan.kind == SchedulingPokeKind::PacingSurplus {
+                    format!(
+                        "Scheduling poke (WIP hygiene): {} has {}/{} in_progress items — submit or park held work (subs={}/{})",
+                        p.peer_id, p.in_progress_items, p.max_wip, p.running_subagents, p.max_wip
+                    )
+                } else if p.armed_watches > 0 {
+                    format!(
+                        "Scheduling poke: {} has surplus quota — advance 1–3 tasks or register watches (subs={}/{}, watches={})",
+                        p.peer_id, p.running_subagents, p.max_wip, p.armed_watches
+                    )
+                } else {
+                    format!(
+                        "Scheduling poke: {} has surplus quota — advance 1–3 tasks or register watches (subs={}/{})",
+                        p.peer_id, p.running_subagents, p.max_wip
+                    )
+                }
             } else {
                 format!(
                     "Scheduling poke: pacing surplus on [{}] ({}{} ready candidates)",
@@ -3180,8 +3244,8 @@ fn render_scheduling_poke_text(
     match plan.kind {
         SchedulingPokeKind::GpuIdle => {
             body.push_str("### Action Required (GPU idle — do NOT silently ack)\n");
-            body.push_str("- **Launch or queue at least one `[GPU]` job now** from the candidates below (plus 1–2 parallel end-to-end engineering workers if you have open subagent slots; avoid 1–2m read-only status checks).\n");
-            body.push_str("- **If every `[GPU]` lane is genuinely blocked**, register an explicit wake trigger (`peerswarm watch add --on <resource_queue_le:gpu0:1|item_change:ID[:done]|job_done:ID|merge_queue_le:3|new_ready_item[:label]> [--item ID] --reason \"...\"`) explaining the exact blocker.\n");
+            body.push_str("- **Launch or queue at least one `[GPU]` job now** from the candidates below (plus 1–2 parallel end-to-end engineering workers if clean, mergeable work is ready; avoid 1–2m read-only status checks).\n");
+            body.push_str("- **Idle + watch beats busywork:** if every `[GPU]` lane is genuinely blocked, it is completely okay to leave worker slots empty — register an explicit wake trigger (`peerswarm watch add --on <resource_queue_le:gpu0:1|item_change:ID[:done]|job_done:ID|merge_queue_le:3|new_ready_item[:label]> [--item ID] --reason \"...\"`) explaining the exact blocker and wait. Do NOT invent synthetic CPU mocks or `SEAL`/receipt loops.\n");
 
             body.push_str("\n### Reference & Candidates (Appendix)\n");
             body.push_str(&format!(
@@ -3209,8 +3273,8 @@ fn render_scheduling_poke_text(
                     .map(|h| format!(", {h:.1}h to reset"))
                     .unwrap_or_default();
                 body.push_str(&format!(
-                    "Routed to **`{}`** (`{quota_s}`{hrs}, `subs={}/{}`).\n",
-                    p.peer_id, p.running_subagents, p.max_wip
+                    "Routed to **`{}`** (`{quota_s}`{hrs}, `subs={}/{}`, `watches={}`).\n",
+                    p.peer_id, p.running_subagents, p.max_wip, p.armed_watches
                 ));
             }
             let (shortlist, shown) =
@@ -3225,35 +3289,117 @@ fn render_scheduling_poke_text(
             }
             suggested_items = shown;
         }
+        SchedulingPokeKind::WipHygiene => {
+            let (peer_label, in_prog, cap, subs, watches) = match target_snap {
+                Some(p) => (
+                    p.peer_id.as_str(),
+                    p.in_progress_items,
+                    p.max_wip,
+                    p.running_subagents,
+                    p.armed_watches,
+                ),
+                None => (
+                    target.unwrap_or("peer"),
+                    0,
+                    ws.config.budget.max_concurrent_wip_per_peer.max(1),
+                    0,
+                    0,
+                ),
+            };
+            body.push_str(&format!(
+                "### Action Required (`{peer_label}` WIP overload: **{in_prog}/{cap}** `in_progress` items; `subs={subs}`, `watches={watches}`)\n"
+            ));
+            body.push_str(&format!(
+                "- **Bring `in_progress` down to `<= {cap}` before starting or splitting any new tickets.** Do **NOT** add extra synthetic CPU mocks, `SEAL`/checksum/receipt loops, or repeat verification commits to held/frozen branches.\n"
+            ));
+            body.push_str(
+                "- **Finish or park each excess item:**\n  1. Submit genuinely ready, single-ticket branches for review/merge (`peerswarm merge submit` / `peerswarm review request`), or close already-landed items.\n  2. Park held, release-frozen, or hardware-blocked items back to `open` or `blocked` (`peerswarm item update <ID> --status blocked`) and register a wake watch (`peerswarm watch add --on <item_change:ID[:done]|resource_queue_le:gpu0:1|merge_queue_le:3> --item <ID> --reason \"...\"`) so they wake you automatically when unblocked.\n",
+            );
+            body.push_str(
+                "- **Idle + armed watches is completely fine** when clean mergeable work is blocked — idle beats unmergeable churn. Keep each branch scoped to one reviewable ticket off `origin/dev` (never stack unrelated tickets) and spawn fresh subagents per task rather than recycling multi-day threads.\n",
+            );
+            if let Some(tp) = target {
+                if let Ok(mut stmt) = conn.prepare(
+                    "SELECT i.id, i.priority, COALESCE(m.title, '-'), i.updated_at, i.title
+                     FROM items i
+                     LEFT JOIN milestones m ON m.id = i.milestone_id
+                     WHERE i.owner_peer = ?1 AND i.status = 'in_progress'
+                     ORDER BY i.updated_at ASC
+                     LIMIT 10",
+                ) {
+                    let rows: Vec<(i64, String, String, String, String)> = stmt
+                        .query_map(params![tp], |r| {
+                            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+                        })
+                        .ok()
+                        .map(|it| it.filter_map(|r| r.ok()).collect())
+                        .unwrap_or_default();
+                    if !rows.is_empty() {
+                        body.push_str(&format!("\n### Your Oldest `in_progress` Items ({in_prog} total)\n"));
+                        for (id, prio, ms, upd, title) in &rows {
+                            let short_upd = upd.get(..16).unwrap_or(upd);
+                            body.push_str(&format!(
+                                "- #{id} [{prio}|ms:{ms}|upd:{short_upd}]: {}\n",
+                                compact_snippet(ws, title, 88)
+                            ));
+                        }
+                        if in_prog > rows.len() {
+                            body.push_str(&format!(
+                                "  _(+{} more — run `peerswarm item list --owner {tp} --status in_progress`)_\n",
+                                in_prog - rows.len()
+                            ));
+                        }
+                    }
+                }
+                let w_sec = crate::watch::render_active_watches_section(conn, tp, Utc::now());
+                if !w_sec.is_empty() {
+                    body.push('\n');
+                    body.push_str(&w_sec);
+                }
+            }
+            suggested_items = Vec::new();
+        }
         SchedulingPokeKind::PacingSurplus | SchedulingPokeKind::Burst => {
             // 1. Short, direct action requirement right up front (before any telemetry/warnings)
+            let wip_overloaded = target_snap.is_some_and(|p| p.in_progress_items > p.max_wip);
             if let Some(p) = target_snap {
-                let cap = p.max_wip as i64;
-                let target_floor = if p.running_subagents <= 1 {
-                    cap.min(4)
+                if wip_overloaded && plan.kind == SchedulingPokeKind::PacingSurplus {
+                    body.push_str(&format!(
+                        "### Action Required (`{}` WIP overload: **{}/{}** `in_progress`; `subs={}/{}`, `watches={}`)\n",
+                        p.peer_id, p.in_progress_items, p.max_wip, p.running_subagents, p.max_wip, p.armed_watches
+                    ));
+                    body.push_str(&format!(
+                        "- **Bring `in_progress` down to `<= {}` before claiming or splitting any new tickets:** submit genuinely ready single-ticket PRs for review/merge, OR park held/blocked items back to `open`/`blocked` with `peerswarm watch add --on <trigger> --item <ID> --reason \"...\"`.\n",
+                        p.max_wip
+                    ));
                 } else {
-                    (p.running_subagents + 2).min(cap)
-                };
-                let need = (target_floor - p.running_subagents).clamp(1, 3);
-                body.push_str(&format!(
-                    "### Action Required (`{}`: `subs={}/{}` -> target **>={target_floor} active workers**; launch **{need}** now)\n",
-                    p.peer_id, p.running_subagents, p.max_wip
-                ));
-                body.push_str(&format!(
-                    "- **Before ending this turn, have at least {target_floor} substantial, end-to-end engineering workers running simultaneously** (each in its own isolated worktree: **implement + unit/CPU tests + verification + review submission**, ~10–30m of real work — **do NOT spawn 1–2m read-only `scope`/`check`/`delta` probes**).\n"
-                ));
+                    let cap = p.max_wip as i64;
+                    let target_floor = if p.running_subagents <= 1 {
+                        cap.min(4)
+                    } else {
+                        (p.running_subagents + 2).min(cap)
+                    };
+                    let committed = p.running_subagents + p.armed_watches as i64;
+                    let need = (target_floor - committed).clamp(1, 3);
+                    body.push_str(&format!(
+                        "### Action Required (`{}`: `subs={}/{}`, `watches={}` -> account for **>={target_floor} slots** via workers + watches; handle **{need}** now)\n",
+                        p.peer_id, p.running_subagents, p.max_wip, p.armed_watches
+                    ));
+                    body.push_str(&format!(
+                        "- **Launch end-to-end engineering workers on clean, mergeable work — OR register wake watches if blocked:** bring `running_workers + armed_watches >= {target_floor}`. **It is 100% okay to launch 0 new workers and leave slots idle** when no clean, reviewable work is unblocked: register `peerswarm watch add --on <resource_queue_le:gpu0:1|item_change:ID[:done]|merge_queue_le:3|job_done:ID|new_ready_item[:label]> [--item ID] --reason \"...\"` explaining what you are waiting on so pokes back off and wake you when it clears.\n"
+                    ));
+                }
             } else {
-                body.push_str("### Action Required (launch **2–3 substantial end-to-end engineering workers** now)\n");
-                body.push_str("- **Assign each worker a complete, self-contained engineering deliverable** in its own isolated worktree (**implement + unit/CPU tests + verification + review submission**, ~10–30m of real work — **do NOT spawn 1–2m read-only `scope`/`check`/`delta` probes**).\n");
+                body.push_str("### Action Required (advance **1–3 clean engineering tasks** OR register wake watches)\n");
+                body.push_str("- **Launch end-to-end engineering workers on clean, mergeable work — OR register wake watches if blocked:** **it is 100% okay to launch 0 new workers and leave slots idle** when clean work is waiting on a release hold or hardware queue (`peerswarm watch add --on ... --reason \"...\"`).\n");
             }
-            body.push_str("- **Skip hardware-blocked tickets for this wave**: pick independent implementation, kernel/CPU/unit-test, refactor, or review-prep slices (splitting a large active item or claiming unowned/reclaimable work is encouraged; don't code sequentially inline or centrally plan everyone else).\n");
+            body.push_str("- **No busywork / test theater:** do **NOT** invent synthetic CPU mocks, `SEAL`/checksum/receipt replay loops, or repeat verification passes on held/already-tested branches just to keep workers busy, and **do NOT spawn 1–2m read-only `scope`/`check`/`delta` probes**. Idle + armed watches beats unmergeable churn.\n");
+            body.push_str("- **Clean single-ticket PRs & fresh workers:** keep each branch off `origin/dev` scoped to one reviewable ticket (never stack unrelated tickets onto one unmerged mega-branch; keep `in_progress <= max_wip`), and spawn fresh subagents per task rather than recycling multi-day threads.\n");
             let master = &ws.config.project.master;
-            if target != Some(master.as_str()) {
+            if target != Some(master.as_str()) && !wip_overloaded {
                 body.push_str(&format!(
-                    "- **If a ticket is genuinely blocked** (GPU/grant/upstream wait), register a wake trigger (`peerswarm watch add --on <resource_queue_le:gpu0:1|item_change:ID[:done]|merge_queue_le:3|job_done:ID|new_ready_item[:label]> [--item ID] --reason \"...\"`) so it drops off your shortlist until unblocked, and pick another implementable ticket instead (or ask `{master}` for 2–3 concrete subtasks if open work is thin).\n"
+                    "- **Skip hardware-blocked tickets for this wave** unless registering a `watch` on them; if clean open work is genuinely empty, register a watch (or ask `{master}` for 2–3 concrete subtasks) and wait.\n"
                 ));
-            } else {
-                body.push_str("- **If a ticket is genuinely blocked** (GPU/grant/upstream wait), register a wake trigger (`peerswarm watch add --on <resource_queue_le:gpu0:1|item_change:ID[:done]|merge_queue_le:3|job_done:ID|new_ready_item[:label]> [--item ID] --reason \"...\"`) so it drops off your shortlist until unblocked, and pick another implementable ticket instead.\n");
             }
 
             // 2. Reference context & candidate shortlist as a clean appendix below the action block
@@ -3282,8 +3428,8 @@ fn render_scheduling_poke_text(
                     format!(", {rate_str}")
                 };
                 body.push_str(&format!(
-                    "Pacing surplus on **`{}`**{urgent_tag}: `{quota_s}`{rate_sep}, `subs={}/{}` | HW: `{}`.\n",
-                    p.peer_id, p.running_subagents, p.max_wip, plan.hw_summary
+                    "Pacing surplus on **`{}`**{urgent_tag}: `{quota_s}`{rate_sep}, `subs={}/{}`, `watches={}` | HW: `{}`.\n",
+                    p.peer_id, p.running_subagents, p.max_wip, p.armed_watches, plan.hw_summary
                 ));
             } else {
                 body.push_str(&format!(
@@ -3294,7 +3440,7 @@ fn render_scheduling_poke_text(
             }
             if plan.rebase_risk == "high" {
                 body.push_str(&format!(
-                    "Note — **High merge queue (`{}` pending, `rebase_risk=high`)**: keep landing/reviewing merges (`peerswarm merge list`), and isolate new implementation workers in clean worktrees on non-overlapping files/subsystems (still ship full code+tests, not read-only checks).\n",
+                    "Note — **High merge queue (`{}` pending, `rebase_risk=high`)**: prioritize landing/reviewing merges (`peerswarm merge list`) before opening overlapping branches; if `dev` is held, register a `watch` and wait instead of piling commits onto held branches.\n",
                     plan.pending_merges
                 ));
             }
@@ -3367,6 +3513,12 @@ pub struct SoftPacingHint {
     pub target_pct_per_hr: Option<f64>,
     pub running_subagents: i64,
     pub max_wip: usize,
+    #[serde(default)]
+    pub in_progress_items: usize,
+    #[serde(default)]
+    pub armed_watches: usize,
+    #[serde(default)]
+    pub wip_overloaded: bool,
     pub hw_summary: String,
     pub stalled: Vec<SoftPacingItem>,
     pub candidates: Vec<SoftPacingItem>,
@@ -3421,6 +3573,41 @@ fn build_soft_pacing_hint_inner(
     let Some(peer_snap) = plan.peers.iter().find(|p| p.peer_id == peer_id) else {
         return Ok(None);
     };
+    let wip_overloaded = peer_snap.in_progress_items > peer_snap.max_wip;
+    let watch_floor = peer_snap.max_wip.min(4);
+    let watch_covered = peer_snap.armed_watches > 0
+        && (peer_snap.running_subagents.max(0) as usize + peer_snap.armed_watches) >= watch_floor;
+    if wip_overloaded {
+        return Ok(Some(SoftPacingHint {
+            peer_id: peer_id.to_string(),
+            role: "wip_overload".to_string(),
+            weekly_remaining_pct: peer_snap.weekly_remaining_pct,
+            aggregate_remaining_pct: peer_snap.aggregate_remaining_pct,
+            standby_remaining_pct: peer_snap.standby_remaining_pct,
+            account_count: peer_snap.account_count,
+            standby_accounts_ready: peer_snap.standby_accounts_ready,
+            projected_leftover_pct: peer_snap.projected_leftover_pct,
+            hours_to_reset: peer_snap.hours_to_reset,
+            actual_pct_per_hr: peer_snap.actual_pct_per_hr,
+            target_pct_per_hr: peer_snap.target_pct_per_hr,
+            running_subagents: peer_snap.running_subagents,
+            max_wip: peer_snap.max_wip,
+            in_progress_items: peer_snap.in_progress_items,
+            armed_watches: peer_snap.armed_watches,
+            wip_overloaded: true,
+            hw_summary: plan.hw_summary,
+            stalled: Vec::new(),
+            candidates: Vec::new(),
+            cpu_prep: Vec::new(),
+            guidance: format!(
+                "WIP overloaded ({}/{} in_progress) — submit ready single-ticket PRs or park held/blocked items back to open/blocked with `peerswarm watch add`; do NOT start new tickets or synthetic CPU/SEAL churn.",
+                peer_snap.in_progress_items, peer_snap.max_wip
+            ),
+        }));
+    }
+    if watch_covered {
+        return Ok(None);
+    }
     let empty_full = peer_snap.role != "donor"
         && peer_snap.role != "ineligible"
         && peer_snap.routing_status == "FULL"
@@ -3584,9 +3771,9 @@ fn build_soft_pacing_hint_inner(
     }
 
     let guidance = if !cpu_prep.is_empty() && candidates.len() <= 1 {
-        "Open backlog is thin — grab 1–3 parallel tasks (split an active item into subtasks, peel off CPU/test prep on blocked items below, or ask master for subtasks).".to_string()
+        "Open backlog is thin — advance 1–3 clean mergeable tasks OR register `peerswarm watch add` for blocked lanes and stay idle (no synthetic CPU/SEAL busywork).".to_string()
     } else {
-        "Grab 1–3 more parallel tasks in worker subagents (split an active item into subtasks, claim ready/stalled items below, or check blocked items).".to_string()
+        "Advance 1–3 clean, single-ticket tasks in fresh worker subagents — OR register `peerswarm watch add` and stay idle if clean work is blocked (no synthetic CPU/SEAL busywork).".to_string()
     };
 
     Ok(Some(SoftPacingHint {
@@ -3603,6 +3790,9 @@ fn build_soft_pacing_hint_inner(
         target_pct_per_hr: peer_snap.target_pct_per_hr,
         running_subagents: peer_snap.running_subagents,
         max_wip: peer_snap.max_wip,
+        in_progress_items: peer_snap.in_progress_items,
+        armed_watches: peer_snap.armed_watches,
+        wip_overloaded: false,
         hw_summary: plan.hw_summary,
         stalled,
         candidates,
@@ -3679,6 +3869,15 @@ pub fn format_soft_pacing_hint(hint: &SoftPacingHint) -> String {
 /// Compact single-line pacing suffix appended to idle subagent-completion wakeups so tmux
 /// `type_line_in_pane` submits cleanly without long multiline paste delays.
 pub fn format_compact_wakeup_pacing_suffix(hint: &SoftPacingHint) -> String {
+    if hint.wip_overloaded {
+        return format!(
+            "[pacing: {} wip={}/{} OVERLOADED (subs={}) | submit ready PRs or park held items to open/blocked with `peerswarm watch add`; no new tickets or CPU/SEAL churn]",
+            hint.peer_id,
+            hint.in_progress_items,
+            hint.max_wip,
+            hint.running_subagents,
+        );
+    }
     let mut picks = Vec::new();
     for it in hint.stalled.iter().take(2) {
         let hw = if it.hw_fits_now {
@@ -3712,17 +3911,18 @@ pub fn format_compact_wakeup_pacing_suffix(hint: &SoftPacingHint) -> String {
     };
     let action = if hint.running_subagents < 3 {
         let floor = (hint.max_wip as i64).min(4).max(3);
-        format!("LAUNCH end-to-end engineering workers NOW to keep >={floor} running (skip 1-2m read-only checks)")
+        format!("advance clean single-ticket workers OR register `peerswarm watch add` to cover >={floor} slots (idle + watch beats synthetic CPU/SEAL churn)")
     } else {
-        "launch 1-2 end-to-end engineering workers (avoid short read-only checks)".to_string()
+        "advance 1-2 clean single-ticket workers OR register `peerswarm watch add` if blocked (no synthetic CPU/SEAL churn)".to_string()
     };
     format!(
-        "[pacing: {} {}{} subs={}/{} | {} | next: {} | HW: {}]",
+        "[pacing: {} {}{} subs={}/{} watches={} | {} | next: {} | HW: {}]",
         hint.peer_id,
         state,
         rate,
         hint.running_subagents,
         hint.max_wip,
+        hint.armed_watches,
         action,
         picks.join(", "),
         hint.hw_summary,
@@ -3987,7 +4187,7 @@ pub fn dispatch_scheduling_poke(
     let now_s = now.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
     let priority = match plan.kind {
         SchedulingPokeKind::GpuIdle | SchedulingPokeKind::Burst => "high",
-        SchedulingPokeKind::PacingSurplus => "normal",
+        SchedulingPokeKind::PacingSurplus | SchedulingPokeKind::WipHygiene => "normal",
     };
     let mail_kind = match plan.kind {
         SchedulingPokeKind::Burst => "assign",
@@ -4010,7 +4210,10 @@ pub fn dispatch_scheduling_poke(
             allow_nudge: true,
         },
     )?;
-    if plan.kind != SchedulingPokeKind::Burst {
+    if !matches!(
+        plan.kind,
+        SchedulingPokeKind::Burst | SchedulingPokeKind::WipHygiene
+    ) {
         set_meta(conn, "scheduling_poke_last_sent_at", &now_s)?;
     }
     let _ = record_peer_poke_history(conn, target, &plan.suggested_items);
@@ -4051,6 +4254,30 @@ pub fn dispatch_scheduling_poke(
                 "WARN",
                 "gpu-idle",
                 &format!("{} -> selector '{}'", plan.subject, target),
+            );
+        }
+        SchedulingPokeKind::WipHygiene => {
+            set_meta(conn, &wip_hygiene_poke_last_sent_key(target), &now_s)?;
+            let _ = log_event(
+                conn,
+                "schedule.wip_hygiene_poke",
+                "operator",
+                &format!("{} -> {}", plan.subject, target),
+                Some(&serde_json::json!({
+                    "target_peer": target,
+                    "in_progress_items": plan
+                        .peers
+                        .iter()
+                        .find(|p| p.peer_id == *target)
+                        .map(|p| p.in_progress_items)
+                        .unwrap_or(0),
+                })),
+            );
+            append_swarm_log(
+                ws,
+                "INFO",
+                "wip-hygiene",
+                &format!("{} -> target '{}'", plan.subject, target),
             );
         }
         SchedulingPokeKind::PacingSurplus => {
@@ -4446,6 +4673,48 @@ fn maybe_send_master_backlog_starved_alert(
     Ok(true)
 }
 
+fn maybe_dispatch_wip_hygiene_poke_at(
+    ws: &Workspace,
+    conn: &Connection,
+    base_plan: &SchedulingPokePlan,
+    now: DateTime<Utc>,
+) -> Result<Option<SchedulingPokePlan>> {
+    let max_wip = ws.config.budget.max_concurrent_wip_per_peer.max(1);
+    let mut overloaded: Vec<&PeerPacingSnapshot> = base_plan
+        .peers
+        .iter()
+        .filter(|p| {
+            p.in_progress_items > max_wip
+                && p.role != "ineligible"
+                && p.schedule_state == "active"
+                && p.routing_status != "EXHAUSTED"
+                && !matches!(p.status.as_str(), "dead" | "quota_exhausted")
+                && !has_unread_scheduling_poke_for_peer(conn, &p.peer_id)
+                && last_wip_hygiene_poke_for_peer(conn, &p.peer_id)
+                    .map(|dt| (now - dt).num_minutes() >= WIP_HYGIENE_COOLDOWN_MINS)
+                    .unwrap_or(true)
+        })
+        .collect();
+    if overloaded.is_empty() {
+        return Ok(None);
+    }
+    overloaded.sort_by(|a, b| {
+        b.in_progress_items
+            .cmp(&a.in_progress_items)
+            .then_with(|| a.peer_id.cmp(&b.peer_id))
+    });
+    let target = overloaded[0].peer_id.clone();
+    let mut wip_plan = base_plan.clone();
+    wip_plan.kind = SchedulingPokeKind::WipHygiene;
+    wip_plan.selector_peer = Some(target);
+    render_scheduling_poke_text(ws, conn, &mut wip_plan, None);
+    if dispatch_scheduling_poke(ws, conn, &wip_plan, now)? {
+        Ok(Some(wip_plan))
+    } else {
+        Ok(None)
+    }
+}
+
 pub fn evaluate_pacing_poke_at(
     ws: &Workspace,
     conn: &Connection,
@@ -4461,10 +4730,10 @@ pub fn evaluate_pacing_poke_at(
         || !plan.blocked_items.is_empty()
         || !plan.stalled_in_progress.is_empty()
         || plan.pending_merges > 0;
-    // Reset consecutive empty-idle no-op counters for any peer with running subagents,
-    // and clear per-peer surplus sustain timers for any peer no longer in SURPLUS (or empty backlog).
+    // Reset consecutive empty-idle no-op counters for any peer with running subagents or
+    // armed watches, and clear per-peer surplus sustain timers for any peer no longer in SURPLUS.
     for p in &plan.peers {
-        if p.running_subagents > 0 {
+        if p.running_subagents > 0 || p.armed_watches > 0 {
             let _ = delete_meta(conn, &noop_surplus_pokes_key(&p.peer_id));
         }
         if !has_work || p.role != "surplus" {
@@ -4473,7 +4742,7 @@ pub fn evaluate_pacing_poke_at(
     }
     if plan.surplus_peers.is_empty() || plan.selector_peer.is_none() || !has_work {
         let _ = delete_meta(conn, "pacing_surplus_since");
-        return Ok(None);
+        return maybe_dispatch_wip_hygiene_poke_at(ws, conn, &plan, now);
     }
 
     // Pick the eligible SURPLUS peer most in need of work:
@@ -4514,7 +4783,7 @@ pub fn evaluate_pacing_poke_at(
         .collect();
 
     if eligible_surplus.is_empty() {
-        return Ok(None);
+        return maybe_dispatch_wip_hygiene_poke_at(ws, conn, &plan, now);
     }
 
     let now_s = now.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
@@ -4560,7 +4829,7 @@ pub fn evaluate_pacing_poke_at(
     }
 
     if matured_surplus.is_empty() {
-        return Ok(None);
+        return maybe_dispatch_wip_hygiene_poke_at(ws, conn, &plan, now);
     }
 
     matured_surplus.sort_by(|(a, a_last), (b, b_last)| {
@@ -4597,9 +4866,9 @@ pub fn evaluate_pacing_poke_at(
             if noop_streak >= 2 {
                 let master = &ws.config.project.master;
                 plan.body.push_str(&format!(
-                    "\n### Escalation (empty-idle poke #{noop_streak}, `subs=0` across consecutive pokes — do NOT silently ack)\n\
-                     - You have stayed `SURPLUS` with `subs=0` across **{noop_streak} consecutive pokes**.\n\
-                     - Either launch **1–3 parallel worker subagents** right now (split an active item, claim ready work, or peel off CPU/design/test/Spark prep from blocked items), OR send a `request` mail to `{master}` listing why nothing is runnable and asking for 2–3 concrete subtasks.\n"
+                    "\n### Escalation (empty-idle poke #{noop_streak}, `subs=0`, `watches=0` across consecutive pokes — do NOT silently ack)\n\
+                     - You have stayed `SURPLUS` with `subs=0` and `0` armed wake watches across **{noop_streak} consecutive pokes**.\n\
+                     - Either launch **1–3 parallel worker subagents** on clean, mergeable tickets right now, OR register explicit `peerswarm watch add --on ... --reason \"...\"` triggers (up to 4) explaining what each lane is waiting on (or send a `request` mail to `{master}` if clean open work is empty). **Do NOT invent synthetic CPU/SEAL busywork.**\n"
                 ));
             }
         } else {
@@ -6542,7 +6811,9 @@ plan_usd = 500
         assert_eq!(codex.role, "surplus", "empty-idle FULL/override codex must qualify for safety-net wakeup: {}", codex.note);
         assert_eq!(agy.role, "donor", "throttled/MODERATE agy must stay donor even at subs=0: {}", agy.note);
 
-        // Even with 1 running subagent (< max_wip), throttle override keeps codex in `surplus` burn-down mode!
+        // With 1 running subagent mid-week (60h to reset) and no real projected surplus,
+        // throttle override keeps codex FULL (`balanced`, not `donor`) without firing aggressive
+        // burn-down surplus pokes!
         conn.execute(
             "INSERT INTO subagents (id, peer_id, parent_session_id, name, role, model, brief, status, started_at, last_seen_at)
              VALUES ('codex:w-active', 'codex', 'main', 'active_worker', 'worker', 'gpt-6.3-astra', 'go', 'running', ?1, ?1)",
@@ -6552,11 +6823,34 @@ plan_usd = 500
         let plan_busy1 = build_scheduling_poke_plan_at(&ws, &conn, SchedulingPokeKind::PacingSurplus, now, None).unwrap();
         let codex_busy1 = plan_busy1.peers.iter().find(|p| p.peer_id == "codex").unwrap();
         assert_eq!(
-            codex_busy1.role, "surplus",
-            "throttle override peer with subs=1 (< max_wip) must remain surplus for burn-down: {}",
+            codex_busy1.role, "balanced",
+            "mid-week throttle override with subs=1 and no real surplus must stay balanced/FULL without surplus poke spam: {}",
             codex_busy1.note
         );
-        assert!(codex_busy1.note.contains("throttle override active"));
+        assert_eq!(codex_busy1.routing_status, "FULL");
+
+        // Within <=24h of reset (and with low remaining % so natural surplus wouldn't fire),
+        // throttle override DOES enter burn-down `surplus` mode!
+        let reset_soon = (now + chrono::Duration::hours(18)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        conn.execute(
+            "UPDATE accounts SET weekly_remaining_pct = 8.0, weekly_resets_at = ?1 WHERE peer_id = 'codex'",
+            params![reset_soon],
+        )
+        .unwrap();
+        // Refresh override baseline so the reset-window shift doesn't look like a reset.
+        crate::usage::set_throttle_override(&ws, &conn, "codex", true, Some("burn down <24h")).unwrap();
+        let plan_burndown = build_scheduling_poke_plan_at(&ws, &conn, SchedulingPokeKind::PacingSurplus, now, None).unwrap();
+        let codex_bd = plan_burndown.peers.iter().find(|p| p.peer_id == "codex").unwrap();
+        assert_eq!(
+            codex_bd.role, "surplus",
+            "throttle override within <=24h of reset must enter surplus burn-down mode: {}",
+            codex_bd.note
+        );
+        assert!(
+            codex_bd.note.contains("throttle override active (<24h to reset)"),
+            "expected override burn-down reason, got: {}",
+            codex_bd.note
+        );
 
         // Automated OCR reviews must NOT count as reviewer load in `recommend_peer`, while peer reviews DO.
         conn.execute(
@@ -7952,5 +8246,181 @@ fallback = ["rhea", "moa"]
         );
         assert!(adv.gate_build_queue.as_deref().unwrap_or("").starts_with("3 gate/build waiter(s) queued"));
         assert!(adv.gpu_advisory.is_none());
+    }
+
+    #[test]
+    fn armed_watches_satisfy_surplus_floor_and_suppress_pokes_and_hints() {
+        let dir = tempfile::tempdir().unwrap();
+        let toml = r#"[project]
+name = "watch-floor"
+state_dir = "peerswarm.state"
+master = "agy"
+
+[budget]
+pacing_poke_cooldown_mins = 30
+pacing_poke_min_surplus_pct = 5.0
+pacing_poke_idle_mins = 10
+
+[health]
+auto_nudge_on_mail = false
+
+[peers.agy]
+cli = "agy"
+vendor = "google"
+model = "gemini-4-neon-xhigh"
+plan_usd = 200
+
+[peers.codex]
+cli = "codex"
+vendor = "openai"
+model = "gpt-6.3-astra"
+plan_usd = 500
+"#;
+        std::fs::write(dir.path().join("peerswarm.toml"), toml).unwrap();
+        let ws = Workspace::load_from_root(dir.path().to_path_buf()).unwrap();
+        std::fs::create_dir_all(&ws.work_dir).unwrap();
+        let conn = crate::db::open_workspace_db(&ws).unwrap();
+
+        let now = Utc::now();
+        let now_s = now.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let exp_s = (now + chrono::Duration::hours(4)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let reset_far = (now + chrono::Duration::hours(120)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+
+        conn.execute(
+            "UPDATE peers SET desired_state='running', schedule_state='active', status='idle', breaker_state='closed'",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE accounts SET weekly_remaining_pct=80.0, weekly_resets_at=?1, last_checked_at=?2 WHERE peer_id='codex'",
+            params![reset_far, now_s],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE accounts SET weekly_remaining_pct=3.0, weekly_resets_at=?1, last_checked_at=?2 WHERE peer_id='agy'",
+            params![reset_far, now_s],
+        )
+        .unwrap();
+        for i in 1..=5 {
+            conn.execute(
+                "INSERT INTO items (id, title, kind, status, priority, tier, owner_peer, labels, created_at, updated_at)
+                 VALUES (?1, ?2, 'task', 'open', 'p1', 'standard', 'codex', '', ?3, ?3)",
+                params![100 + i, format!("Held v10 item {i}"), now_s],
+            )
+            .unwrap();
+        }
+
+        // Before watches: codex (subs=0, watches=0) is SURPLUS and gets explicit idle+watch & anti-busywork guidance.
+        let p0 = build_scheduling_poke_plan_at(&ws, &conn, SchedulingPokeKind::PacingSurplus, now, None).unwrap();
+        let c0 = p0.peers.iter().find(|p| p.peer_id == "codex").unwrap();
+        assert_eq!(c0.role, "surplus");
+        assert_eq!(c0.armed_watches, 0);
+        assert!(p0.body.contains("It is 100% okay to launch 0 new workers"), "{}", p0.body);
+        assert!(p0.body.contains("No busywork / test theater"), "{}", p0.body);
+        assert!(build_soft_pacing_hint_at(&ws, &conn, "codex", now).unwrap().is_some());
+
+        // Arm 4 wake watches -> workers(0) + watches(4) >= floor(4) -> surplus poke & soft hint both back off!
+        for i in 1..=4 {
+            conn.execute(
+                "INSERT INTO wake_watches (peer_id, predicate, predicate_kind, target_item_id, intended_item_id, reason, status, created_at, expires_at)
+                 VALUES ('codex', 'item_change:105:done', 'item_change', 105, ?1, 'waiting for v9 release', 'armed', ?2, ?3)",
+                params![100 + i, now_s, exp_s],
+            )
+            .unwrap();
+        }
+        let p1 = build_scheduling_poke_plan_at(&ws, &conn, SchedulingPokeKind::PacingSurplus, now, None).unwrap();
+        let c1 = p1.peers.iter().find(|p| p.peer_id == "codex").unwrap();
+        assert_eq!(c1.armed_watches, 4);
+        assert_eq!(c1.role, "balanced", "4 armed watches must satisfy floor and back off surplus pokes: {}", c1.note);
+        assert!(c1.note.contains("watches=4"), "{}", c1.note);
+        assert!(build_soft_pacing_hint_at(&ws, &conn, "codex", now).unwrap().is_none());
+        set_meta(&conn, "pacing_surplus_since", &(now - chrono::Duration::minutes(20)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true)).unwrap();
+        assert!(evaluate_pacing_poke_at(&ws, &conn, now).unwrap().is_none());
+    }
+
+    #[test]
+    fn wip_overload_fires_4h_hygiene_soft_poke_for_non_surplus_peer_and_overload_wakeup_suffix() {
+        let dir = tempfile::tempdir().unwrap();
+        let toml = r#"[project]
+name = "wip-hygiene"
+state_dir = "peerswarm.state"
+master = "agy"
+
+[budget]
+pacing_poke_cooldown_mins = 30
+pacing_poke_min_surplus_pct = 5.0
+pacing_poke_idle_mins = 10
+max_concurrent_wip_per_peer = 6
+
+[health]
+auto_nudge_on_mail = false
+
+[peers.agy]
+cli = "agy"
+vendor = "google"
+model = "gemini-4-neon-xhigh"
+plan_usd = 200
+
+[peers.codex]
+cli = "codex"
+vendor = "openai"
+model = "gpt-6.3-astra"
+plan_usd = 500
+"#;
+        std::fs::write(dir.path().join("peerswarm.toml"), toml).unwrap();
+        let ws = Workspace::load_from_root(dir.path().to_path_buf()).unwrap();
+        std::fs::create_dir_all(&ws.work_dir).unwrap();
+        let conn = crate::db::open_workspace_db(&ws).unwrap();
+
+        let now = Utc::now();
+        let now_s = now.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let old_s = (now - chrono::Duration::hours(6)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let reset_far = (now + chrono::Duration::hours(120)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+
+        conn.execute(
+            "UPDATE peers SET desired_state='running', schedule_state='active', status='idle', breaker_state='closed'",
+            [],
+        )
+        .unwrap();
+        // Both peers are throttled/donor (neither is in surplus), so only WIP hygiene should fire for codex.
+        conn.execute(
+            "UPDATE accounts SET weekly_remaining_pct=8.0, weekly_resets_at=?1, last_checked_at=?2",
+            params![reset_far, now_s],
+        )
+        .unwrap();
+        for i in 1..=9 {
+            conn.execute(
+                "INSERT INTO items (id, title, kind, status, priority, tier, owner_peer, labels, created_at, updated_at)
+                 VALUES (?1, ?2, 'task', 'in_progress', 'p2', 'standard', 'codex', '', ?3, ?3)",
+                params![200 + i, format!("Held v10 lane {i}"), old_s],
+            )
+            .unwrap();
+        }
+
+        // 1. Soft hint and compact wakeup suffix warn OVERLOADED instead of pushing new workers.
+        let hint = build_soft_pacing_hint_at(&ws, &conn, "codex", now).unwrap().expect("wip overload hint");
+        assert!(hint.wip_overloaded);
+        assert_eq!(hint.in_progress_items, 9);
+        let suffix = format_compact_wakeup_pacing_suffix(&hint);
+        assert!(suffix.contains("wip=9/6 OVERLOADED"), "{suffix}");
+        assert!(!suffix.contains("LAUNCH end-to-end"), "{suffix}");
+
+        // 2. evaluate_pacing_poke_at emits a rate-limited WipHygiene poke for codex!
+        let p1 = evaluate_pacing_poke_at(&ws, &conn, now).unwrap().expect("wip hygiene poke");
+        assert_eq!(p1.kind, SchedulingPokeKind::WipHygiene);
+        assert_eq!(p1.selector_peer.as_deref(), Some("codex"));
+        assert!(p1.subject.contains("WIP hygiene poke: codex has 9/6"), "{}", p1.subject);
+        assert!(p1.body.contains("Bring `in_progress` down to `<= 6`"), "{}", p1.body);
+
+        // 3. Mark mail read (and keep synthetic test peer alive without a tmux session);
+        //    within 4h cooldown it must NOT repeat; after 4h+ it fires again.
+        conn.execute("UPDATE messages SET read_at = ?1, acked_at = ?1", params![now_s]).unwrap();
+        conn.execute("UPDATE peers SET status='idle', breaker_state='closed' WHERE id='codex'", []).unwrap();
+        assert!(evaluate_pacing_poke_at(&ws, &conn, now + chrono::Duration::hours(2)).unwrap().is_none());
+        let t_later = now + chrono::Duration::hours(4) + chrono::Duration::minutes(5);
+        let p2 = evaluate_pacing_poke_at(&ws, &conn, t_later)
+            .unwrap()
+            .expect("wip hygiene poke repeats after 4h if still overloaded");
+        assert_eq!(p2.kind, SchedulingPokeKind::WipHygiene);
     }
 }

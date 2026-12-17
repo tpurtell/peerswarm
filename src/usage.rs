@@ -7185,6 +7185,108 @@ pub fn is_throttle_override_enabled(conn: &Connection, peer_id: &str) -> bool {
         .unwrap_or(false)
 }
 
+/// Evaluate whether `peer_id`'s throttle override is active, automatically clearing it when the
+/// active account's weekly quota window resets so an override used to burn down before a reset
+/// never silently leaks into the following cycle.
+fn resolve_throttle_override(
+    ws: &Workspace,
+    conn: &Connection,
+    peer_id: &str,
+    active_acc: Option<&AccountRecord>,
+    now: DateTime<Utc>,
+) -> bool {
+    let key = throttle_override_key(peer_id);
+    let Some(raw) = get_meta(conn, &key) else {
+        return false;
+    };
+    if raw == "1" || raw.eq_ignore_ascii_case("true") {
+        return true;
+    }
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) else {
+        return false;
+    };
+    if !v.get("enabled").and_then(|b| b.as_bool()).unwrap_or(false) {
+        return false;
+    }
+
+    let recorded_acc = v.get("account_id").and_then(|s| s.as_str());
+    let recorded_resets = v
+        .get("resets_at")
+        .and_then(|s| s.as_str())
+        .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+        .map(|dt| dt.with_timezone(&Utc));
+    let baseline_rem = v.get("baseline_weekly_remaining_pct").and_then(|x| x.as_f64());
+    let updated_at = v
+        .get("updated_at")
+        .and_then(|s| s.as_str())
+        .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+        .map(|dt| dt.with_timezone(&Utc));
+
+    let mut clear_reason: Option<String> = None;
+    if let Some(rec_reset) = recorded_resets {
+        if now > rec_reset + ChronoDuration::seconds(60) {
+            clear_reason = Some(format!(
+                "past recorded weekly reset {}",
+                rec_reset.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+            ));
+        } else if let Some(acc) = active_acc {
+            let same_acc = recorded_acc.map(|a| a == acc.account_id).unwrap_or(true);
+            if same_acc {
+                if let Some(cur_reset) = acc
+                    .weekly_resets_at
+                    .as_deref()
+                    .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+                    .map(|dt| dt.with_timezone(&Utc))
+                {
+                    if (cur_reset - rec_reset).num_hours() >= 24 {
+                        clear_reason = Some(format!(
+                            "weekly reset window advanced ({} -> {})",
+                            rec_reset.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+                            cur_reset.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    if clear_reason.is_none() {
+        if let (Some(base), Some(acc)) = (baseline_rem, active_acc) {
+            let same_acc = recorded_acc.map(|a| a == acc.account_id).unwrap_or(true);
+            if same_acc {
+                if let Some(cur) = acc.weekly_remaining_pct {
+                    if cur >= base + 20.0 {
+                        clear_reason = Some(format!(
+                            "weekly remaining jumped {base:.1}% -> {cur:.1}% (reset detected)"
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    if clear_reason.is_none() && recorded_resets.is_none() && baseline_rem.is_none() {
+        if let Some(upd) = updated_at {
+            if (now - upd).num_days() >= 7 {
+                clear_reason = Some(format!(
+                    "legacy override older than 7d (set {})",
+                    upd.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+                ));
+            }
+        }
+    }
+
+    if let Some(why) = clear_reason {
+        let _ = delete_meta(conn, &key);
+        let summary = format!(
+            "Throttle override AUTO-CLEARED for {peer_id} ({why}); restored automatic pacing"
+        );
+        let _ = log_event(conn, "budget.throttle_override", "system", &summary, None);
+        append_swarm_log(ws, "INFO", "budget", &summary);
+        return false;
+    }
+
+    true
+}
+
 pub fn set_throttle_override(
     ws: &Workspace,
     conn: &Connection,
@@ -7198,10 +7300,29 @@ pub fn set_throttle_override(
     let key = throttle_override_key(peer_id);
     if enabled {
         let now_s = now_iso();
+        let active_meta: Option<(String, Option<f64>, Option<String>)> = conn
+            .query_row(
+                "SELECT account_id, weekly_remaining_pct, weekly_resets_at
+                 FROM accounts
+                 WHERE peer_id = ?1
+                 ORDER BY is_active DESC, account_id ASC
+                 LIMIT 1",
+                params![peer_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()
+            .unwrap_or(None);
+        let (account_id, baseline_rem, resets_at) = match active_meta {
+            Some((aid, rem, rst)) => (Some(aid), rem, rst),
+            None => (None, None, None),
+        };
         let payload = serde_json::json!({
             "enabled": true,
             "updated_at": now_s,
             "reason": reason.map(str::trim).filter(|s| !s.is_empty()),
+            "account_id": account_id,
+            "baseline_weekly_remaining_pct": baseline_rem,
+            "resets_at": resets_at,
         });
         set_meta(conn, &key, &payload.to_string())?;
         // Immediately auto-dismiss any unread throttling notices for this peer.
@@ -7269,13 +7390,12 @@ fn compute_budget_report_fresh(ws: &Workspace, conn: &Connection) -> Result<Budg
 
     for (peer_id, peer_cfg) in &ws.config.peers {
         let (accounts, times): (Vec<_>, Vec<_>) = accounts_with_times(conn, peer_id)?.into_iter().unzip();
-        let active_id = accounts
-            .iter()
-            .find(|a| a.is_active)
+        let active_acc_rec = accounts.iter().find(|a| a.is_active).or_else(|| accounts.first());
+        let active_id = active_acc_rec
             .map(|a| a.account_id.clone())
             .unwrap_or_else(|| "default".to_string());
         let pace_mult = peer_cfg.pace_multiplier.clamp(0.25, 3.0);
-        let throttle_override = is_throttle_override_enabled(conn, peer_id);
+        let throttle_override = resolve_throttle_override(ws, conn, peer_id, active_acc_rec, now);
 
         let mut acc_views = Vec::new();
         let mut peer_plan_usd = 0.0;
@@ -15167,6 +15287,75 @@ plan_usd = 200
         let c3 = rep3.peers.iter().find(|p| p.peer_id == "claude").unwrap();
         assert_eq!(c3.routing_status, "CONSERVE");
         assert!(!c3.throttle_override);
+    }
+
+    #[test]
+    fn throttle_override_auto_clears_on_weekly_reset_or_quota_jump() {
+        let tmp = tempfile::tempdir().unwrap();
+        let toml = "[project]\nname = \"test\"\nstate_dir = \"peerswarm.state\"\nmaster = \"codex\"\n\n[peers.codex]\ncli = \"codex\"\nvendor = \"openai\"\nmodel = \"gpt-6.3-astra\"\n";
+        std::fs::write(tmp.path().join("peerswarm.toml"), toml).unwrap();
+        let ws = Workspace::load_from_root(tmp.path().to_path_buf()).unwrap();
+        std::fs::create_dir_all(&ws.work_dir).unwrap();
+        let conn = crate::db::open_workspace_db(&ws).unwrap();
+
+        let now = Utc::now();
+        let now_s = now.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let reset1 = (now + ChronoDuration::hours(12)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let reset2 = (now + ChronoDuration::days(7)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+
+        // 1. Enable override at 15% remaining with reset1 in +12h -> active.
+        conn.execute(
+            "UPDATE accounts SET weekly_remaining_pct = 15.0, weekly_resets_at = ?1, last_checked_at = ?2 WHERE peer_id = 'codex'",
+            params![reset1, now_s],
+        )
+        .unwrap();
+        set_throttle_override(&ws, &conn, "codex", true, Some("burn before reset")).unwrap();
+        let rep1 = compute_budget_report(&ws, &conn).unwrap();
+        assert!(rep1.peers[0].throttle_override);
+
+        // 2. Weekly reset window advances by +7d -> override auto-clears!
+        conn.execute(
+            "UPDATE accounts SET weekly_remaining_pct = 100.0, weekly_resets_at = ?1, last_checked_at = ?2 WHERE peer_id = 'codex'",
+            params![reset2, now_s],
+        )
+        .unwrap();
+        let rep2 = compute_budget_report(&ws, &conn).unwrap();
+        assert!(
+            !rep2.peers[0].throttle_override,
+            "override must auto-clear once weekly reset window advances"
+        );
+        assert!(!is_throttle_override_enabled(&conn, "codex"));
+
+        // 3. Re-enable with undated account (no resets_at) at 20%, then jump to 95% -> auto-clears!
+        conn.execute(
+            "UPDATE accounts SET weekly_remaining_pct = 20.0, weekly_resets_at = NULL, last_checked_at = ?1 WHERE peer_id = 'codex'",
+            params![now_s],
+        )
+        .unwrap();
+        set_throttle_override(&ws, &conn, "codex", true, Some("undated override")).unwrap();
+        assert!(compute_budget_report(&ws, &conn).unwrap().peers[0].throttle_override);
+        conn.execute(
+            "UPDATE accounts SET weekly_remaining_pct = 95.0, last_checked_at = ?1 WHERE peer_id = 'codex'",
+            params![now_s],
+        )
+        .unwrap();
+        assert!(
+            !compute_budget_report(&ws, &conn).unwrap().peers[0].throttle_override,
+            "override must auto-clear when weekly remaining jumps >=20% on reset"
+        );
+
+        // 4. Re-enable with resets_at already in the past (>60s ago) -> auto-clears!
+        let past_reset = (now - ChronoDuration::minutes(5)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        conn.execute(
+            "UPDATE accounts SET weekly_remaining_pct = 40.0, weekly_resets_at = ?1, last_checked_at = ?2 WHERE peer_id = 'codex'",
+            params![past_reset, now_s],
+        )
+        .unwrap();
+        set_throttle_override(&ws, &conn, "codex", true, Some("stale reset")).unwrap();
+        assert!(
+            !compute_budget_report(&ws, &conn).unwrap().peers[0].throttle_override,
+            "override must auto-clear once past recorded weekly reset"
+        );
     }
 
     #[test]

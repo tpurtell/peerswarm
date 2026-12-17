@@ -1546,6 +1546,19 @@ pub fn evaluate_watches(ws: &Workspace, conn: &Connection) -> Result<WatchEvalSu
     evaluate_watches_at(ws, conn, Utc::now())
 }
 
+/// Return the number of currently armed, non-expired wake watches registered by `peer_id`.
+pub fn armed_watch_count_for_peer(conn: &Connection, peer_id: &str, now: DateTime<Utc>) -> usize {
+    let now_s = now.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    conn.query_row(
+        "SELECT COUNT(*) FROM wake_watches
+         WHERE peer_id = ?1 AND status = 'armed' AND expires_at > ?2",
+        params![peer_id, now_s],
+        |r| r.get::<_, i64>(0),
+    )
+    .unwrap_or(0)
+    .max(0) as usize
+}
+
 /// Return the set of item IDs that `peer_id` currently has an `armed` wake watch on
 /// (via `intended_item_id` or `target_item_id`), so scheduling shortlists skip items the peer
 /// explicitly parked on a watch and surface fresh, immediately implementable tickets instead.
