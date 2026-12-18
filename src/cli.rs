@@ -770,6 +770,12 @@ pub enum ItemCmd {
         tier: Option<String>,
         #[arg(long)]
         all: bool,
+        /// Show all unblocked open + idle unstarted in_progress items safely claimable by `--peer` (or `$PEERSWARM_PEER`), including cross-claimable items
+        #[arg(long)]
+        claimable: bool,
+        /// Peer ID for `--claimable` filtering (defaults to `$PEERSWARM_PEER`)
+        #[arg(long)]
+        peer: Option<String>,
     },
     /// Show item details, dependencies, and comments
     Show {
@@ -807,11 +813,14 @@ pub enum ItemCmd {
         #[arg(long)]
         actor: Option<String>,
     },
-    /// Claim an item for a peer (sets owner & status=in_progress)
+    /// Claim an item for a peer (sets owner & status=in_progress; guards live other-peer work unless --force)
     Claim {
         id: i64,
         #[arg(long)]
         peer: Option<String>,
+        /// Override live-work, worktree, pin, or grace-window cross-claim guard (use only after coordinating)
+        #[arg(long)]
+        force: bool,
     },
     /// Append a progress comment to an item
     Comment {

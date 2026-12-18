@@ -1559,19 +1559,24 @@ pub fn armed_watch_count_for_peer(conn: &Connection, peer_id: &str, now: DateTim
     .max(0) as usize
 }
 
-/// Return the set of item IDs that `peer_id` currently has an `armed` wake watch on
+/// Return the set of item IDs that `peer_id` currently has an `armed`, non-expired wake watch on
 /// (via `intended_item_id` or `target_item_id`), so scheduling shortlists skip items the peer
 /// explicitly parked on a watch and surface fresh, immediately implementable tickets instead.
-pub fn armed_watched_item_ids_for_peer(conn: &Connection, peer_id: &str) -> HashSet<i64> {
+pub fn armed_watched_item_ids_for_peer_at(
+    conn: &Connection,
+    peer_id: &str,
+    now: DateTime<Utc>,
+) -> HashSet<i64> {
     let mut set = HashSet::new();
+    let now_s = now.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
     let Ok(mut stmt) = conn.prepare(
         "SELECT intended_item_id, target_item_id
          FROM wake_watches
-         WHERE peer_id = ?1 AND status = 'armed'",
+         WHERE peer_id = ?1 AND status = 'armed' AND expires_at > ?2",
     ) else {
         return set;
     };
-    let Ok(rows) = stmt.query_map(params![peer_id], |r| {
+    let Ok(rows) = stmt.query_map(params![peer_id, now_s], |r| {
         Ok((r.get::<_, Option<i64>>(0)?, r.get::<_, Option<i64>>(1)?))
     }) else {
         return set;
@@ -1585,6 +1590,10 @@ pub fn armed_watched_item_ids_for_peer(conn: &Connection, peer_id: &str) -> Hash
         }
     }
     set
+}
+
+pub fn armed_watched_item_ids_for_peer(conn: &Connection, peer_id: &str) -> HashSet<i64> {
+    armed_watched_item_ids_for_peer_at(conn, peer_id, Utc::now())
 }
 
 /// Render a compact markdown block listing a peer's currently armed wake watches

@@ -1528,36 +1528,116 @@ pub fn run(cli: Cli) -> Result<i32> {
                     kind,
                     tier,
                     all,
+                    claimable,
+                    peer,
                 } => {
-                    let items = pm::list_items(
-                        &conn,
-                        &pm::ItemFilter {
-                            milestone: milestone.as_deref(),
-                            owner: owner.as_deref(),
-                            status: status.as_deref(),
-                            kind: kind.as_deref(),
-                            tier: tier.as_deref(),
-                            include_closed: all,
-                        },
-                    )?;
-                    if json_mode {
-                        println!("{}", serde_json::to_string_pretty(&items)?);
-                    } else if items.is_empty() {
-                        println!("No matching work items.");
+                    if claimable {
+                        let p = resolve_peer_arg(peer)?;
+                        let mut items = schedule::list_claimable_items_for_peer(
+                            &ws,
+                            &conn,
+                            &p,
+                            chrono::Utc::now(),
+                            milestone.as_deref(),
+                        )?;
+                        if let Some(ref own) = owner {
+                            items.retain(|it| it.owner_peer.as_deref() == Some(own.as_str()));
+                        }
+                        if let Some(ref st) = status {
+                            items.retain(|it| it.status.eq_ignore_ascii_case(st));
+                        }
+                        if let Some(ref k) = kind {
+                            items.retain(|it| it.kind.eq_ignore_ascii_case(k));
+                        }
+                        if let Some(ref t) = tier {
+                            items.retain(|it| it.tier.eq_ignore_ascii_case(t));
+                        }
+                        if json_mode {
+                            println!("{}", serde_json::to_string_pretty(&items)?);
+                        } else if items.is_empty() {
+                            println!("No claimable work items for peer '{p}'.");
+                        } else {
+                            println!("Claimable work items for '{p}' ({} total):", items.len());
+                            for it in &items {
+                                let hw_tag = if it.gpu_affinity {
+                                    let ptag = if it.gpu_payload.is_empty() {
+                                        "rtx"
+                                    } else {
+                                        it.gpu_payload.as_str()
+                                    };
+                                    if it.hw_fits_now {
+                                        format!("|GPU:{ptag}")
+                                    } else {
+                                        format!("|GPU:{ptag}:busy")
+                                    }
+                                } else {
+                                    String::new()
+                                };
+                                let claim_tag = match it.claim_kind.as_str() {
+                                    "own" => "own".to_string(),
+                                    "unowned" => "unowned".to_string(),
+                                    "donor_reclaimable" => format!(
+                                        "reclaimable:{}, idle {}m",
+                                        it.owner_peer.as_deref().unwrap_or("-"),
+                                        it.idle_mins
+                                    ),
+                                    "cross_claim_open" => format!(
+                                        "cross-claim open from {}, idle {}m",
+                                        it.owner_peer.as_deref().unwrap_or("-"),
+                                        it.idle_mins
+                                    ),
+                                    "cross_claim_stalled" => format!(
+                                        "cross-claim idle in_progress from {}, {}m idle, 0 live work",
+                                        it.owner_peer.as_deref().unwrap_or("-"),
+                                        it.idle_mins
+                                    ),
+                                    other => other.to_string(),
+                                };
+                                println!(
+                                    "#{} [{}|{}|{}|tier={}|ms={}{}] ({}) {}",
+                                    it.id,
+                                    it.status,
+                                    it.priority,
+                                    it.kind,
+                                    it.tier,
+                                    it.milestone_title.as_deref().unwrap_or("-"),
+                                    hw_tag,
+                                    claim_tag,
+                                    it.title
+                                );
+                            }
+                        }
                     } else {
-                        for it in &items {
-                            println!(
-                                "#{} [{}|{}|{}|tier={}|owner={}|ms={}] {}{}",
-                                it.id,
-                                it.status,
-                                it.priority,
-                                it.kind,
-                                it.tier,
-                                it.owner_peer.as_deref().unwrap_or("-"),
-                                it.milestone_title.as_deref().unwrap_or("-"),
-                                it.title,
-                                it.gh_issue_number.map(|g| format!(" (gh:#{g})")).unwrap_or_default()
-                            );
+                        let items = pm::list_items(
+                            &conn,
+                            &pm::ItemFilter {
+                                milestone: milestone.as_deref(),
+                                owner: owner.as_deref(),
+                                status: status.as_deref(),
+                                kind: kind.as_deref(),
+                                tier: tier.as_deref(),
+                                include_closed: all,
+                            },
+                        )?;
+                        if json_mode {
+                            println!("{}", serde_json::to_string_pretty(&items)?);
+                        } else if items.is_empty() {
+                            println!("No matching work items.");
+                        } else {
+                            for it in &items {
+                                println!(
+                                    "#{} [{}|{}|{}|tier={}|owner={}|ms={}] {}{}",
+                                    it.id,
+                                    it.status,
+                                    it.priority,
+                                    it.kind,
+                                    it.tier,
+                                    it.owner_peer.as_deref().unwrap_or("-"),
+                                    it.milestone_title.as_deref().unwrap_or("-"),
+                                    it.title,
+                                    it.gh_issue_number.map(|g| format!(" (gh:#{g})")).unwrap_or_default()
+                                );
+                            }
                         }
                     }
                 }
@@ -1670,13 +1750,59 @@ pub fn run(cli: Cli) -> Result<i32> {
                         }
                     }
                 }
-                ItemCmd::Claim { id, peer } => {
+                ItemCmd::Claim { id, peer, force } => {
                     let p = resolve_peer_arg(peer)?;
+                    let prev = pm::get_item(&conn, id)?;
+                    let decision = schedule::check_cross_claim_eligibility(
+                        &ws,
+                        &conn,
+                        &prev,
+                        &p,
+                        chrono::Utc::now(),
+                    )?;
+                    if !force {
+                        if let schedule::CrossClaimDecision::Blocked { ref reason } = decision {
+                            anyhow::bail!("cannot claim item #{id} for '{p}': {reason}");
+                        }
+                    }
                     let it = pm::claim_item(&conn, id, &p)?;
+                    let cross_claimed_from = prev
+                        .owner_peer
+                        .as_deref()
+                        .filter(|old| *old != p.as_str())
+                        .map(str::to_string);
+                    if let Some(ref old_owner) = cross_claimed_from {
+                        let note = match &decision {
+                            schedule::CrossClaimDecision::CrossClaim { reason, .. } => {
+                                format!("Cross-claimed from {old_owner} ({reason}).")
+                            }
+                            schedule::CrossClaimDecision::Blocked { reason } => {
+                                format!("Force-claimed from {old_owner} (overrode guard: {reason}).")
+                            }
+                            schedule::CrossClaimDecision::Direct => {
+                                format!("Claimed from {old_owner}.")
+                            }
+                        };
+                        let _ = pm::add_comment(&conn, id, &p, &note);
+                    }
+                    let notifs = pm::notify_item_updated(&ws, &conn, &prev, &it, &p);
                     if json_mode {
                         println!("{}", serde_json::to_string_pretty(&it)?);
                     } else {
-                        println!("Peer '{p}' claimed item #{}: {}", it.id, it.title);
+                        if let Some(ref old_owner) = cross_claimed_from {
+                            println!(
+                                "Peer '{p}' cross-claimed item #{} from '{old_owner}': {}",
+                                it.id, it.title
+                            );
+                        } else {
+                            println!("Peer '{p}' claimed item #{}: {}", it.id, it.title);
+                        }
+                        for n in &notifs {
+                            println!(
+                                "  notified {} (mail #{}, kind={})",
+                                n.peer_id, n.mail_id, n.kind
+                            );
+                        }
                     }
                 }
                 ItemCmd::Comment {

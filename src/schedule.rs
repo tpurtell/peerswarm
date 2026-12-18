@@ -1154,6 +1154,10 @@ pub struct PeerPacingSnapshot {
     pub running_jobs: i64,
     #[serde(default)]
     pub armed_watches: usize,
+    #[serde(default)]
+    pub watch_covered: bool,
+    #[serde(default)]
+    pub unwatched_ready_count: usize,
     pub weekly_remaining_pct: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub aggregate_remaining_pct: Option<f64>,
@@ -1186,6 +1190,10 @@ pub struct PokeCandidateItem {
     pub gpu_payload: String,
     pub hw_fits_now: bool,
     pub donor_owned: bool,
+    #[serde(default)]
+    pub idle_mins: i64,
+    #[serde(default)]
+    pub cross_claimable: bool,
     pub active_worktrees: i64,
     #[serde(skip)]
     pub worktree_peers: Vec<String>,
@@ -1209,6 +1217,14 @@ pub struct PokeStalledItem {
     pub idle_mins: i64,
     pub peer_running_subagents: i64,
     pub peer_running_jobs: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pinned_target: Option<String>,
+    #[serde(default)]
+    pub donor_owned: bool,
+    #[serde(default)]
+    pub cross_claimable: bool,
+    #[serde(skip)]
+    pub own_stalled: bool,
     #[serde(skip)]
     pub activity_fp: String,
     pub title: String,
@@ -1605,26 +1621,523 @@ pub(crate) fn item_has_live_work(conn: &Connection, item_id: i64) -> bool {
     open_merges > 0
 }
 
-/// Strict per-peer eligibility for an `open` candidate:
+/// Grace window (minutes) before another peer may cross-claim an unpinned, unstarted `open`
+/// item assigned to a non-donor peer (0 live jobs/subagents/worktrees).
+pub const CROSS_CLAIM_OPEN_GRACE_MINS: i64 = 30;
+/// Idle window (minutes) before another peer may cross-claim an unpinned `in_progress` item
+/// with 0 live jobs/subagents/reviews/merges and 0 active worktrees.
+pub const CROSS_CLAIM_IN_PROGRESS_IDLE_MINS: i64 = 60;
+/// Shorter idle window (minutes) when the stalled `in_progress` owner is currently a throttled donor.
+pub const CROSS_CLAIM_IN_PROGRESS_DONOR_IDLE_MINS: i64 = 30;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CrossClaimDecision {
+    /// Unowned or already owned by the claiming peer.
+    Direct,
+    /// Owned by another peer, but unstarted/idle with zero live work — safe to cross-claim.
+    CrossClaim { prev_owner: String, reason: String },
+    /// Protected by pin, hold label, live execution/worktree, or recent grace window.
+    Blocked { reason: String },
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ClaimableWorkItem {
+    pub id: i64,
+    pub status: String,
+    pub priority: String,
+    pub kind: String,
+    pub tier: String,
+    pub owner_peer: Option<String>,
+    pub milestone_title: Option<String>,
+    pub is_active_milestone: bool,
+    pub gpu_affinity: bool,
+    pub gpu_payload: String,
+    pub hw_fits_now: bool,
+    pub idle_mins: i64,
+    /// `"own"` | `"unowned"` | `"donor_reclaimable"` | `"cross_claim_open"` | `"cross_claim_stalled"`
+    pub claim_kind: String,
+    pub title: String,
+}
+
+fn item_last_activity_mins(
+    conn: &Connection,
+    item_id: i64,
+    updated_at: &str,
+    now: DateTime<Utc>,
+) -> i64 {
+    let mut last_ts = DateTime::parse_from_rfc3339(updated_at)
+        .ok()
+        .map(|d| d.with_timezone(&Utc));
+    if let Ok(Some(cts)) = conn
+        .query_row(
+            "SELECT created_at FROM item_comments WHERE item_id = ?1 ORDER BY id DESC LIMIT 1",
+            params![item_id],
+            |r| r.get::<_, String>(0),
+        )
+        .optional()
+    {
+        if let Ok(dt) = DateTime::parse_from_rfc3339(&cts) {
+            let dt = dt.with_timezone(&Utc);
+            if last_ts.map(|cur| dt > cur).unwrap_or(true) {
+                last_ts = Some(dt);
+            }
+        }
+    }
+    if let Ok(Some(Some(jts))) = conn
+        .query_row(
+            "SELECT MAX(COALESCE(finished_at, started_at)) FROM jobs WHERE item_id = ?1",
+            params![item_id],
+            |r| r.get::<_, Option<String>>(0),
+        )
+        .optional()
+    {
+        if let Ok(dt) = DateTime::parse_from_rfc3339(&jts) {
+            let dt = dt.with_timezone(&Utc);
+            if last_ts.map(|cur| dt > cur).unwrap_or(true) {
+                last_ts = Some(dt);
+            }
+        }
+    }
+    last_ts
+        .map(|dt| (now - dt).num_minutes().max(0))
+        .unwrap_or(0)
+}
+
+fn item_other_peer_live_worktree_reason(
+    conn: &Connection,
+    item_id: i64,
+    claiming_peer: &str,
+    status: &str,
+    worktree_path_col: Option<&str>,
+) -> Option<String> {
+    if let Ok(Some((wt_peer, wt_path))) = conn
+        .query_row(
+            "SELECT peer_id, path FROM worktrees WHERE item_id = ?1 AND peer_id != ?2 LIMIT 1",
+            params![item_id, claiming_peer],
+            |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+        )
+        .optional()
+    {
+        return Some(format!("peer '{wt_peer}' has an active worktree ({wt_path})"));
+    }
+    if status == "in_progress" {
+        if let Some(wt) = worktree_path_col.map(str::trim).filter(|s| !s.is_empty()) {
+            if std::path::Path::new(wt).exists() {
+                return Some(format!("active worktree exists on disk ({wt})"));
+            }
+        }
+    }
+    None
+}
+
+fn item_live_work_block_reason(conn: &Connection, item_id: i64) -> Option<String> {
+    let live_jobs: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM jobs WHERE item_id = ?1 AND status IN ('running', 'queued')",
+            params![item_id],
+            |r| r.get(0),
+        )
+        .unwrap_or(0);
+    if live_jobs > 0 {
+        return Some(format!("item has {live_jobs} running/queued job(s)"));
+    }
+    if running_subagent_item_ids(conn).contains(&item_id) {
+        return Some("item has a running subagent".to_string());
+    }
+    let open_reviews: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM reviews r
+             LEFT JOIN merges rm ON rm.id = r.merge_id
+             WHERE (r.item_id = ?1 OR (r.item_id IS NULL AND rm.item_id = ?1))
+               AND r.status IN ('pending', 'in_progress')",
+            params![item_id],
+            |r| r.get(0),
+        )
+        .unwrap_or(0);
+    if open_reviews > 0 {
+        return Some(format!("item has {open_reviews} open review(s)"));
+    }
+    let open_merges: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM merges
+             WHERE item_id = ?1 AND status IN ('pending', 'testing', 'approved')",
+            params![item_id],
+            |r| r.get(0),
+        )
+        .unwrap_or(0);
+    if open_merges > 0 {
+        return Some(format!("item has {open_merges} active merge(s)"));
+    }
+    None
+}
+
+fn peer_is_currently_donor(ws: &Workspace, conn: &Connection, peer_id: &str) -> bool {
+    let Ok(budget) = usage::compute_budget_report(ws, conn) else {
+        return false;
+    };
+    let conserve_below = ws.config.budget.conserve_below_pct;
+    let Some(pb) = budget.peers.iter().find(|p| p.peer_id == peer_id) else {
+        return false;
+    };
+    if pb.throttle_override {
+        return false;
+    }
+    let weekly_rem = pb
+        .accounts
+        .iter()
+        .find(|a| a.is_active)
+        .and_then(|a| a.weekly_remaining_pct);
+    let at_hard_floor = weekly_rem.is_some_and(|w| w <= conserve_below) && pb.standby_accounts_ready == 0;
+    matches!(pb.routing_status.as_str(), "MODERATE" | "CONSERVE" | "EXHAUSTED") || at_hard_floor
+}
+
+/// Evaluate whether `claiming_peer` may safely claim `item` without `--force`.
+/// Protects pins, holds, live jobs/subagents/reviews/merges, active worktrees, and a short
+/// assignment grace window, while letting peers cross-claim unstarted `open` items (idle >= 30m
+/// or donor-owned) and idle `in_progress` items with zero live execution (>= 60m, or >= 30m for donors).
+pub fn check_cross_claim_eligibility(
+    ws: &Workspace,
+    conn: &Connection,
+    item: &crate::models::WorkItem,
+    claiming_peer: &str,
+    now: DateTime<Utc>,
+) -> Result<CrossClaimDecision> {
+    if matches!(item.status.as_str(), "done" | "cancelled") {
+        return Ok(CrossClaimDecision::Blocked {
+            reason: format!("item #{} is already {}", item.id, item.status),
+        });
+    }
+    let claiming_vendor = ws
+        .config
+        .peers
+        .get(claiming_peer)
+        .map(|p| p.vendor.as_str())
+        .unwrap_or("");
+    if let Some(pin) = item_pinned_target(&item.labels) {
+        if !item_matches_peer_pin(&pin, claiming_peer, claiming_vendor) {
+            return Ok(CrossClaimDecision::Blocked {
+                reason: format!("item is pinned to '{pin}' (pass --force to override)"),
+            });
+        }
+    }
+    let Some(prev_owner) = item.owner_peer.as_deref() else {
+        return Ok(CrossClaimDecision::Direct);
+    };
+    if prev_owner == claiming_peer {
+        return Ok(CrossClaimDecision::Direct);
+    }
+    if item_is_held(&item.labels) {
+        return Ok(CrossClaimDecision::Blocked {
+            reason: format!("item owned by '{prev_owner}' carries a hold/paused label (pass --force to override)"),
+        });
+    }
+    if let Some(why) = item_live_work_block_reason(conn, item.id) {
+        return Ok(CrossClaimDecision::Blocked {
+            reason: format!("owned by '{prev_owner}' and {why} (coordinate or pass --force)"),
+        });
+    }
+    if let Some(why) = item_other_peer_live_worktree_reason(
+        conn,
+        item.id,
+        claiming_peer,
+        &item.status,
+        item.worktree_path.as_deref(),
+    ) {
+        return Ok(CrossClaimDecision::Blocked {
+            reason: format!("owned by '{prev_owner}' and {why} (coordinate or pass --force)"),
+        });
+    }
+    if item.status == "review" {
+        return Ok(CrossClaimDecision::Blocked {
+            reason: format!("item is in review under '{prev_owner}' (coordinate or pass --force)"),
+        });
+    }
+
+    let idle_mins = item_last_activity_mins(conn, item.id, &item.updated_at, now);
+    let prev_is_donor = peer_is_currently_donor(ws, conn, prev_owner);
+
+    match item.status.as_str() {
+        "open" | "blocked" => {
+            if prev_is_donor {
+                Ok(CrossClaimDecision::CrossClaim {
+                    prev_owner: prev_owner.to_string(),
+                    reason: format!("donor peer '{prev_owner}', 0 live work, idle {idle_mins}m"),
+                })
+            } else if idle_mins >= CROSS_CLAIM_OPEN_GRACE_MINS {
+                Ok(CrossClaimDecision::CrossClaim {
+                    prev_owner: prev_owner.to_string(),
+                    reason: format!("unstarted {} under '{prev_owner}' for {idle_mins}m, 0 live work", item.status),
+                })
+            } else {
+                Ok(CrossClaimDecision::Blocked {
+                    reason: format!(
+                        "assigned to '{prev_owner}' only {idle_mins}m ago (wait {CROSS_CLAIM_OPEN_GRACE_MINS}m grace or pass --force)"
+                    ),
+                })
+            }
+        }
+        "in_progress" => {
+            let threshold = if prev_is_donor {
+                CROSS_CLAIM_IN_PROGRESS_DONOR_IDLE_MINS
+            } else {
+                CROSS_CLAIM_IN_PROGRESS_IDLE_MINS
+            };
+            if idle_mins >= threshold {
+                Ok(CrossClaimDecision::CrossClaim {
+                    prev_owner: prev_owner.to_string(),
+                    reason: format!(
+                        "in_progress under '{prev_owner}' with 0 live jobs/subagents/worktrees for {idle_mins}m"
+                    ),
+                })
+            } else {
+                Ok(CrossClaimDecision::Blocked {
+                    reason: format!(
+                        "in_progress under '{prev_owner}' ({idle_mins}m idle; wait {threshold}m with 0 live work or pass --force)"
+                    ),
+                })
+            }
+        }
+        other => Ok(CrossClaimDecision::Blocked {
+            reason: format!("item has status '{other}' under '{prev_owner}' (pass --force to override)"),
+        }),
+    }
+}
+
+/// Per-peer eligibility for an `open` candidate:
 /// - respects explicit `pin:<peer|vendor>` labels;
-/// - excludes items owned by another active (non-donor) peer;
-/// - excludes items where another peer currently has an active worktree checked out.
+/// - excludes items where another peer currently has an active worktree checked out;
+/// - allows unowned, own, donor-owned, AND unstarted other-peer items (`cross_claimable`,
+///   untouched >= 30m with 0 live jobs/subagents/worktrees).
 fn candidate_eligible_for_peer(c: &PokeCandidateItem, target_peer: &str, target_vendor: &str) -> bool {
     if let Some(ref pin) = c.pinned_target {
         if !item_matches_peer_pin(pin, target_peer, target_vendor) {
             return false;
         }
     }
-    let owner_ok = c.owner_peer.is_none()
-        || c.owner_peer.as_deref() == Some(target_peer)
-        || c.donor_owned;
-    if !owner_ok {
-        return false;
-    }
     if c.worktree_peers.iter().any(|wp| wp != target_peer) {
         return false;
     }
+    c.owner_peer.is_none()
+        || c.owner_peer.as_deref() == Some(target_peer)
+        || c.donor_owned
+        || c.cross_claimable
+}
+
+/// Per-peer eligibility for a stalled `in_progress` item:
+/// - own / unowned items appear if `own_stalled`;
+/// - another peer's idle `in_progress` item appears if `cross_claimable` (0 live work/worktrees,
+///   idle >= 60m or >= 30m for donor) and not pinned away from `target_peer`.
+fn stalled_eligible_for_peer(s: &PokeStalledItem, target_peer: &str, target_vendor: &str) -> bool {
+    if s.owner_peer.is_none() || s.owner_peer.as_deref() == Some(target_peer) {
+        return s.own_stalled;
+    }
+    if !s.cross_claimable {
+        return false;
+    }
+    if let Some(ref pin) = s.pinned_target {
+        if !item_matches_peer_pin(pin, target_peer, target_vendor) {
+            return false;
+        }
+    }
     true
+}
+
+/// List all unblocked `open` and idle/unstarted `in_progress` items across open milestones that
+/// `peer_id` can immediately claim (including own, unowned, donor-reclaimable, and cross-claimable
+/// unstarted items with 0 live jobs/subagents/worktrees).
+pub fn list_claimable_items_for_peer(
+    ws: &Workspace,
+    conn: &Connection,
+    peer_id: &str,
+    now: DateTime<Utc>,
+    milestone_filter: Option<&str>,
+) -> Result<Vec<ClaimableWorkItem>> {
+    let budget = usage::compute_budget_report(ws, conn)?;
+    let conserve_below = ws.config.budget.conserve_below_pct;
+    let hw_avail = live_hardware_availability(ws, conn);
+    let peer_vendor = ws
+        .config
+        .peers
+        .get(peer_id)
+        .map(|p| p.vendor.as_str())
+        .unwrap_or("");
+
+    let mut donor_peers: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for pb in &budget.peers {
+        if pb.throttle_override {
+            continue;
+        }
+        let weekly_rem = pb
+            .accounts
+            .iter()
+            .find(|a| a.is_active)
+            .and_then(|a| a.weekly_remaining_pct);
+        let at_hard_floor =
+            weekly_rem.is_some_and(|w| w <= conserve_below) && pb.standby_accounts_ready == 0;
+        if matches!(pb.routing_status.as_str(), "MODERATE" | "CONSERVE" | "EXHAUSTED") || at_hard_floor
+        {
+            donor_peers.insert(pb.peer_id.clone());
+        }
+    }
+
+    let mut open_milestones: std::collections::HashMap<i64, (String, bool)> =
+        std::collections::HashMap::new();
+    let mut active_milestone_id: Option<i64> = None;
+    {
+        let mut mstmt = conn.prepare(
+            "SELECT id, title, is_active FROM milestones WHERE status = 'open' ORDER BY is_active DESC, id ASC",
+        )?;
+        for (mid, mtitle, is_act) in mstmt
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, i64>(2)? != 0,
+                ))
+            })?
+            .filter_map(|r| r.ok())
+        {
+            if active_milestone_id.is_none() {
+                active_milestone_id = Some(mid);
+            }
+            open_milestones.insert(mid, (mtitle, is_act));
+        }
+    }
+
+    let mut stmt = conn.prepare(
+        "SELECT i.id, i.status, i.priority, i.kind, i.tier, i.owner_peer, i.labels, i.title,
+                i.milestone_id, i.updated_at, i.worktree_path
+         FROM items i
+         LEFT JOIN milestones m ON m.id = i.milestone_id
+         WHERE i.status IN ('open', 'in_progress')
+           AND (i.milestone_id IS NULL OR m.status = 'open')
+           AND NOT EXISTS (
+               SELECT 1 FROM item_deps d
+               JOIN items b ON b.id = d.blocker_id
+               WHERE d.blocked_id = i.id AND b.status NOT IN ('done', 'cancelled')
+           )
+         ORDER BY i.id ASC",
+    )?;
+    let rows: Vec<_> = stmt
+        .query_map([], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, String>(4)?,
+                r.get::<_, Option<String>>(5)?,
+                r.get::<_, String>(6)?,
+                r.get::<_, String>(7)?,
+                r.get::<_, Option<i64>>(8)?,
+                r.get::<_, String>(9)?,
+                r.get::<_, Option<String>>(10)?,
+            ))
+        })?
+        .filter_map(|r| r.ok())
+        .collect();
+
+    let mut out = Vec::new();
+    for (id, status, priority, kind, tier, owner_peer, labels, title, milestone_id, updated_at, worktree_path) in rows {
+        if item_is_held(&labels) || item_has_live_work(conn, id) {
+            continue;
+        }
+        let milestone_title = milestone_id
+            .and_then(|mid| open_milestones.get(&mid).map(|(t, _)| t.clone()));
+        if let Some(mf) = milestone_filter {
+            if milestone_title.as_deref().map(|t| !t.eq_ignore_ascii_case(mf)).unwrap_or(true) {
+                continue;
+            }
+        }
+        if let Some(pin) = item_pinned_target(&labels) {
+            if !item_matches_peer_pin(&pin, peer_id, peer_vendor) {
+                continue;
+            }
+        }
+        if item_other_peer_live_worktree_reason(conn, id, peer_id, &status, worktree_path.as_deref())
+            .is_some()
+        {
+            continue;
+        }
+        let idle_mins = item_last_activity_mins(conn, id, &updated_at, now);
+        let claim_kind = match owner_peer.as_deref() {
+            None => "unowned".to_string(),
+            Some(o) if o == peer_id => "own".to_string(),
+            Some(o) => {
+                let is_donor = donor_peers.contains(o);
+                if status == "open" {
+                    if is_donor {
+                        "donor_reclaimable".to_string()
+                    } else if idle_mins >= CROSS_CLAIM_OPEN_GRACE_MINS {
+                        "cross_claim_open".to_string()
+                    } else {
+                        continue;
+                    }
+                } else {
+                    // status == "in_progress"
+                    let threshold = if is_donor {
+                        CROSS_CLAIM_IN_PROGRESS_DONOR_IDLE_MINS
+                    } else {
+                        CROSS_CLAIM_IN_PROGRESS_IDLE_MINS
+                    };
+                    if idle_mins < threshold {
+                        continue;
+                    }
+                    let latest_cmt: Option<String> = conn
+                        .query_row(
+                            "SELECT body FROM item_comments WHERE item_id = ?1 ORDER BY id DESC LIMIT 1",
+                            params![id],
+                            |r| r.get(0),
+                        )
+                        .optional()
+                        .unwrap_or(None);
+                    if stalled_item_non_actionable_reason(&title, latest_cmt.as_deref()).is_some() {
+                        continue;
+                    }
+                    "cross_claim_stalled".to_string()
+                }
+            }
+        };
+        let payload = item_gpu_payload(&kind, &labels);
+        let is_active_milestone = active_milestone_id.is_some() && milestone_id == active_milestone_id;
+        out.push(ClaimableWorkItem {
+            id,
+            status,
+            priority,
+            kind,
+            tier,
+            owner_peer,
+            milestone_title,
+            is_active_milestone,
+            gpu_affinity: payload != GpuPayload::None,
+            gpu_payload: payload.as_tag().to_string(),
+            hw_fits_now: hw_avail.fits_now(payload),
+            idle_mins,
+            claim_kind,
+            title: compact_snippet(ws, &title, 96),
+        });
+    }
+
+    let rank_claim_kind = |ck: &str| -> u8 {
+        match ck {
+            "own" => 0,
+            "unowned" => 1,
+            "donor_reclaimable" => 2,
+            "cross_claim_open" => 3,
+            "cross_claim_stalled" => 4,
+            _ => 5,
+        }
+    };
+    out.sort_by(|a, b| {
+        b.is_active_milestone
+            .cmp(&a.is_active_milestone)
+            .then_with(|| b.hw_fits_now.cmp(&a.hw_fits_now))
+            .then_with(|| rank_claim_kind(&a.claim_kind).cmp(&rank_claim_kind(&b.claim_kind)))
+            .then_with(|| priority_rank(&a.priority).cmp(&priority_rank(&b.priority)))
+            .then_with(|| b.idle_mins.cmp(&a.idle_mins))
+            .then_with(|| a.id.cmp(&b.id))
+    });
+    Ok(out)
 }
 
 fn item_is_hard_blocked(labels: &str, latest_comment: Option<&str>) -> bool {
@@ -1823,7 +2336,71 @@ pub fn build_scheduling_poke_plan_at(
     let cutoff_3h = (now - chrono::Duration::hours(3))
         .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
 
-    let mut peers = Vec::new();
+    // Load all open milestones first so active-milestone items rank cleanly during candidate scan.
+    let mut open_milestones: std::collections::HashMap<i64, (String, bool)> =
+        std::collections::HashMap::new();
+    let mut active_milestone_id: Option<i64> = None;
+    let mut active_milestone_title: Option<String> = None;
+    {
+        let mut mstmt = conn.prepare(
+            "SELECT id, title, is_active FROM milestones WHERE status = 'open' ORDER BY is_active DESC, id ASC",
+        )?;
+        let mrows = mstmt
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, i64>(2)? != 0,
+                ))
+            })?
+            .filter_map(|r| r.ok())
+            .collect::<Vec<_>>();
+        for (mid, mtitle, is_act) in mrows {
+            if active_milestone_id.is_none() {
+                active_milestone_id = Some(mid);
+                active_milestone_title = Some(mtitle.clone());
+            }
+            open_milestones.insert(mid, (mtitle, is_act));
+        }
+    }
+
+    struct PeerBaseState {
+        peer_id: String,
+        vendor: String,
+        status: String,
+        schedule_state: String,
+        routing_status: String,
+        routing_weight: f64,
+        standby_ready: usize,
+        standby_exec_bonus: f64,
+        target_reserve: f64,
+        active_wip: usize,
+        in_progress_items: usize,
+        running_subagents: i64,
+        running_jobs: i64,
+        live_exec: usize,
+        weekly_rem: Option<f64>,
+        account_count: usize,
+        aggregate_rem: Option<f64>,
+        standby_rem: Option<f64>,
+        pace_delta: Option<f64>,
+        hours_to_reset: Option<f64>,
+        target_pct_per_hr: Option<f64>,
+        actual_pct_per_hr: Option<f64>,
+        projected_leftover: Option<f64>,
+        projected_waste: f64,
+        ineligible_reason: Option<String>,
+        at_hard_floor: bool,
+        is_donor: bool,
+        will_outlast_reset: bool,
+        urgent_expiring: bool,
+        eff_max_wip: usize,
+        armed_watches: usize,
+        wip_overloaded: bool,
+        override_burn_down: bool,
+    }
+
+    let mut peer_bases = Vec::new();
     for (peer_id, peer_cfg) in &ws.config.peers {
         let rec = tmux::get_peer_record(conn, peer_id)?;
         let peer_budget = budget.peers.iter().find(|p| &p.peer_id == peer_id);
@@ -1981,8 +2558,6 @@ pub fn build_scheduling_poke_plan_at(
 
         let armed_watches = crate::watch::armed_watch_count_for_peer(conn, peer_id, now);
         let wip_overloaded = in_progress_items > max_wip;
-        let watch_floor = eff_max_wip.min(4);
-        let watch_covered = armed_watches > 0 && (live_exec + armed_watches) >= watch_floor;
 
         // Throttle override keeps the peer `FULL` (keeps receiving tasks/reviews/duels and wakes
         // via `empty_idle_full` if completely asleep), without firing aggressive mid-week surplus
@@ -1991,35 +2566,207 @@ pub fn build_scheduling_poke_plan_at(
         let override_burn_down =
             throttle_override && hours_to_reset.is_some_and(|h| h <= 24.0);
 
-        // Check live LLM execution headroom (`running_subagents < eff_max_wip`), respecting
-        // `armed_watches` (so peers that explicitly reported blockers via `peerswarm watch add`
-        // are not repeatedly nagged into inventing busywork). WIP-overloaded peers (`in_progress > max_wip`)
-        // keep their surplus classification so `GpuIdle` still routes off `DONOR` peers, while
-        // `render_scheduling_poke_text` switches their `Action Required` into WIP-hygiene mode
-        // instead of telling them to claim/split new tickets.
-        let empty_idle_full = rec.status == "idle"
-            && running_subagents == 0
-            && running_jobs == 0
-            && routing_status == "FULL"
+        peer_bases.push(PeerBaseState {
+            peer_id: peer_id.clone(),
+            vendor: peer_cfg.vendor.clone(),
+            status: rec.status,
+            schedule_state: rec.schedule_state,
+            routing_status,
+            routing_weight,
+            standby_ready,
+            standby_exec_bonus,
+            target_reserve,
+            active_wip,
+            in_progress_items,
+            running_subagents,
+            running_jobs,
+            live_exec,
+            weekly_rem,
+            account_count,
+            aggregate_rem,
+            standby_rem,
+            pace_delta,
+            hours_to_reset,
+            target_pct_per_hr,
+            actual_pct_per_hr,
+            projected_leftover,
+            projected_waste,
+            ineligible_reason,
+            at_hard_floor,
+            is_donor,
+            will_outlast_reset,
+            urgent_expiring,
+            eff_max_wip,
+            armed_watches,
+            wip_overloaded,
+            override_burn_down,
+        });
+    }
+
+    let donor_peers: Vec<String> = peer_bases
+        .iter()
+        .filter(|p| p.is_donor)
+        .map(|p| p.peer_id.clone())
+        .collect();
+
+    // Pre-filter unblocked `open` items from ALL open milestones (+ unmilestoned) before finalizing
+    // `watch_covered` so armed watches on a few blocked items NEVER silence `subs < 2` while
+    // unwatched ready open work is available for that peer.
+    let mut raw_candidates = Vec::new();
+    let sql = "SELECT i.id, i.priority, i.kind, i.tier, i.owner_peer, i.labels, i.title, i.body, i.milestone_id, i.updated_at
+               FROM items i
+               LEFT JOIN milestones m ON m.id = i.milestone_id
+               WHERE i.status = 'open'
+                 AND (i.milestone_id IS NULL OR m.status = 'open')
+                 AND NOT EXISTS (
+                     SELECT 1 FROM item_deps d
+                     JOIN items b ON b.id = d.blocker_id
+                     WHERE d.blocked_id = i.id AND b.status NOT IN ('done', 'cancelled')
+                 )
+               ORDER BY i.id ASC";
+
+    let mut stmt = conn.prepare(sql)?;
+    let rows_iter = stmt
+        .query_map([], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, Option<String>>(4)?,
+                r.get::<_, String>(5)?,
+                r.get::<_, String>(6)?,
+                r.get::<_, String>(7)?,
+                r.get::<_, Option<i64>>(8)?,
+                r.get::<_, String>(9)?,
+            ))
+        })?
+        .filter_map(|r| r.ok())
+        .collect::<Vec<_>>();
+
+    for (id, priority, item_kind, tier, owner_peer, labels, title, body, milestone_id, updated_at) in rows_iter {
+        if item_is_held(&labels) || item_has_live_work(conn, id) {
+            continue;
+        }
+        let pinned_target = item_pinned_target(&labels);
+        let donor_owned = owner_peer
+            .as_deref()
+            .is_some_and(|o| donor_peers.iter().any(|d| d == o));
+        let payload = item_gpu_payload(&item_kind, &labels);
+        let gpu_affinity = payload != GpuPayload::None;
+        let hw_fits_now = hw_avail.fits_now(payload);
+        let milestone_title = milestone_id
+            .and_then(|mid| open_milestones.get(&mid).map(|(t, _)| t.clone()));
+        let is_active_milestone =
+            active_milestone_id.is_some() && milestone_id == active_milestone_id;
+        let active_worktrees: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM worktrees WHERE item_id = ?1",
+                params![id],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        let worktree_peers: Vec<String> = if active_worktrees > 0 {
+            conn.prepare("SELECT DISTINCT peer_id FROM worktrees WHERE item_id = ?1 ORDER BY peer_id ASC")
+                .ok()
+                .and_then(|mut s| {
+                    s.query_map(params![id], |r| r.get::<_, String>(0))
+                        .ok()
+                        .map(|rows| rows.filter_map(|r| r.ok()).collect())
+                })
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        let idle_mins = item_last_activity_mins(conn, id, &updated_at, now);
+        let cross_claimable = owner_peer.is_some()
+            && !donor_owned
+            && worktree_peers.is_empty()
+            && idle_mins >= CROSS_CLAIM_OPEN_GRACE_MINS;
+        let latest_cmt: Option<(i64, String, String)> = conn
+            .query_row(
+                "SELECT id, author, body FROM item_comments WHERE item_id = ?1 ORDER BY id DESC LIMIT 1",
+                params![id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()
+            .unwrap_or(None);
+        let latest_cmt_id = latest_cmt.as_ref().map(|(cid, _, _)| *cid).unwrap_or(0);
+        let activity_fp = format!("{updated_at}|{latest_cmt_id}");
+        let latest_comment = match latest_cmt {
+            Some((_, author, cbody)) => Some(format!("{author}: {}", compact_snippet(ws, &cbody, 150))),
+            None if !body.trim().is_empty() => Some(compact_snippet(ws, &body, 140)),
+            None => None,
+        };
+
+        raw_candidates.push(PokeCandidateItem {
+            id,
+            priority,
+            kind: item_kind,
+            tier,
+            owner_peer,
+            milestone_title,
+            is_active_milestone,
+            pinned_target,
+            gpu_affinity,
+            gpu_payload: payload.as_tag().to_string(),
+            hw_fits_now,
+            donor_owned,
+            idle_mins,
+            cross_claimable,
+            active_worktrees,
+            worktree_peers,
+            activity_fp,
+            title: compact_snippet(ws, &title, 96),
+            latest_comment,
+        });
+    }
+
+    let mut peers = Vec::new();
+    for b in peer_bases {
+        let watched_items = crate::watch::armed_watched_item_ids_for_peer_at(conn, &b.peer_id, now);
+        let unwatched_ready_count = raw_candidates
+            .iter()
+            .filter(|c| candidate_eligible_for_peer(c, &b.peer_id, &b.vendor))
+            .filter(|c| !watched_items.contains(&c.id))
+            .count();
+
+        // Armed watches only suppress surplus pokes/hints when EITHER:
+        // - the peer already has >= 2 real workers running (watches explain why it isn't scaling to 4-6), OR
+        // - zero unwatched eligible open items remain for this peer (e.g. genuine release hold / empty backlog).
+        // This guarantees 4 watches on specific blocked tickets can NEVER mute `subs=0` while ready open work exists.
+        let watch_floor = b.eff_max_wip.min(4);
+        let watch_covered = b.armed_watches > 0
+            && (b.live_exec + b.armed_watches) >= watch_floor
+            && (b.live_exec >= 2 || unwatched_ready_count == 0);
+
+        let empty_idle_full = b.status == "idle"
+            && b.running_subagents == 0
+            && b.running_jobs == 0
+            && b.routing_status == "FULL"
             && !watch_covered;
 
-        let is_surplus = ineligible_reason.is_none()
-            && !is_donor
+        let is_surplus = b.ineligible_reason.is_none()
+            && !b.is_donor
             && !watch_covered
-            && live_exec < eff_max_wip
-            && (will_outlast_reset
-                || override_burn_down
-                || (standby_exec_bonus > 0.0 && running_subagents == 0)
+            && b.live_exec < b.eff_max_wip
+            && (b.will_outlast_reset
+                || b.override_burn_down
+                || (b.standby_exec_bonus > 0.0 && b.running_subagents == 0)
                 || empty_idle_full);
 
         let mut tags = Vec::new();
-        if wip_overloaded {
-            tags.push(format!("wip_overloaded={in_progress_items}/{max_wip}"));
-        } else if active_wip >= eff_max_wip && live_exec < eff_max_wip {
-            tags.push(format!("parked_wip={active_wip}, exec={live_exec}"));
+        if b.wip_overloaded {
+            tags.push(format!("wip_overloaded={}/{}", b.in_progress_items, max_wip));
+        } else if b.active_wip >= b.eff_max_wip && b.live_exec < b.eff_max_wip {
+            tags.push(format!("parked_wip={}, exec={}", b.active_wip, b.live_exec));
         }
-        if armed_watches > 0 {
-            tags.push(format!("watches={armed_watches}"));
+        if b.armed_watches > 0 {
+            if !watch_covered && (b.live_exec + b.armed_watches) >= watch_floor {
+                tags.push(format!("watches={}; open_ready={unwatched_ready_count}", b.armed_watches));
+            } else {
+                tags.push(format!("watches={}", b.armed_watches));
+            }
         }
         let parked_tag = if tags.is_empty() {
             String::new()
@@ -2027,56 +2774,56 @@ pub fn build_scheduling_poke_plan_at(
             format!(" [{}]", tags.join("; "))
         };
 
-        let (role, note) = if let Some(why) = ineligible_reason {
+        let (role, note) = if let Some(why) = b.ineligible_reason {
             ("ineligible".to_string(), why)
-        } else if is_donor {
-            let donor_why = if routing_status == "EXHAUSTED" {
+        } else if b.is_donor {
+            let donor_why = if b.routing_status == "EXHAUSTED" {
                 "exhausted — non-pinned open items reclaimable".to_string()
-            } else if at_hard_floor {
+            } else if b.at_hard_floor {
                 format!(
                     "{} (w={:.2}) — <= {:.0}% hard floor; non-pinned open items reclaimable",
-                    routing_status, routing_weight, conserve_below
+                    b.routing_status, b.routing_weight, conserve_below
                 )
             } else {
                 format!(
                     "{} (w={:.2}) — over-burning vs {:.0}% reserve target; non-pinned open items reclaimable",
-                    routing_status, routing_weight, target_reserve
+                    b.routing_status, b.routing_weight, b.target_reserve
                 )
             };
             ("donor".to_string(), donor_why)
         } else if is_surplus {
-            let rate_str = match (actual_pct_per_hr, target_pct_per_hr) {
+            let rate_str = match (b.actual_pct_per_hr, b.target_pct_per_hr) {
                 (Some(a), Some(t)) => format!("burn {a:.2}%/h vs {t:.2}%/h target"),
                 _ => "idle/under-burning".to_string(),
             };
-            let urgent_tag = if urgent_expiring { "URGENT <12h reset: " } else { "" };
+            let urgent_tag = if b.urgent_expiring { "URGENT <12h reset: " } else { "" };
             let quota_s = format_peer_quota_summary(
-                weekly_rem,
-                standby_rem,
-                aggregate_rem,
-                account_count,
-                standby_ready,
-                projected_leftover,
+                b.weekly_rem,
+                b.standby_rem,
+                b.aggregate_rem,
+                b.account_count,
+                b.standby_ready,
+                b.projected_leftover,
             );
-            let reason = if override_burn_down && !will_outlast_reset {
+            let reason = if b.override_burn_down && !b.will_outlast_reset {
                 format!(
                     "throttle override active (<24h to reset) — burn down enabled ({quota_s}, {}, wip={}/{}, subs={}, jobs={}){parked_tag}",
-                    rate_str, active_wip, eff_max_wip, running_subagents, running_jobs
+                    rate_str, b.active_wip, b.eff_max_wip, b.running_subagents, b.running_jobs
                 )
-            } else if empty_idle_full && !will_outlast_reset {
+            } else if empty_idle_full && !b.will_outlast_reset {
                 format!(
                     "empty-idle FULL ({quota_s}, {}, wip={}/{}, subs=0, jobs=0){parked_tag}",
-                    rate_str, active_wip, eff_max_wip
+                    rate_str, b.active_wip, b.eff_max_wip
                 )
-            } else if let Some(hrs) = hours_to_reset {
+            } else if let Some(hrs) = b.hours_to_reset {
                 format!(
                     "{urgent_tag}will waste above {:.0}% reserve ({quota_s}, {:.1}h to reset, {}, wip={}/{}, subs={}, jobs={}){parked_tag}",
-                    target_reserve, hrs, rate_str, active_wip, eff_max_wip, running_subagents, running_jobs
+                    b.target_reserve, hrs, rate_str, b.active_wip, b.eff_max_wip, b.running_subagents, b.running_jobs
                 )
             } else {
                 format!(
                     "spare capacity ({quota_s}, {}, wip={}/{}, subs={}, jobs={}){parked_tag}",
-                    rate_str, active_wip, eff_max_wip, running_subagents, running_jobs
+                    rate_str, b.active_wip, b.eff_max_wip, b.running_subagents, b.running_jobs
                 )
             };
             ("surplus".to_string(), reason)
@@ -2085,50 +2832,52 @@ pub fn build_scheduling_poke_plan_at(
                 "balanced".to_string(),
                 format!(
                     "{} (w={:.2}) wip={}/{}, subs={}, jobs={}{parked_tag}",
-                    routing_status, routing_weight, active_wip, max_wip, running_subagents, running_jobs
+                    b.routing_status, b.routing_weight, b.active_wip, max_wip, b.running_subagents, b.running_jobs
                 ),
             )
         };
 
-        let urgency_bonus = match (hours_to_reset, projected_leftover) {
-            (Some(hrs), Some(left)) if (left >= min_surplus || projected_waste >= min_surplus) && hrs <= 12.0 => 15.0,
-            (Some(hrs), Some(left)) if (left >= min_surplus || projected_waste >= min_surplus) && hrs <= 24.0 => 10.0,
-            (Some(hrs), Some(left)) if (left >= min_surplus || projected_waste >= min_surplus) && hrs <= 48.0 => 5.0,
+        let urgency_bonus = match (b.hours_to_reset, b.projected_leftover) {
+            (Some(hrs), Some(left)) if (left >= min_surplus || b.projected_waste >= min_surplus) && hrs <= 12.0 => 15.0,
+            (Some(hrs), Some(left)) if (left >= min_surplus || b.projected_waste >= min_surplus) && hrs <= 24.0 => 10.0,
+            (Some(hrs), Some(left)) if (left >= min_surplus || b.projected_waste >= min_surplus) && hrs <= 48.0 => 5.0,
             _ => 0.0,
         };
-        let standby_bonus = standby_exec_bonus;
-        let exec_pen = (live_exec.min(eff_max_wip) as f64 / eff_max_wip as f64) * 10.0;
-        let parked_pen = (active_wip.min(eff_max_wip) as f64 / eff_max_wip as f64) * 2.0;
+        let standby_bonus = b.standby_exec_bonus;
+        let exec_pen = (b.live_exec.min(b.eff_max_wip) as f64 / b.eff_max_wip as f64) * 10.0;
+        let parked_pen = (b.active_wip.min(b.eff_max_wip) as f64 / b.eff_max_wip as f64) * 2.0;
         let wip_pen = exec_pen + parked_pen;
-        let surplus_score = pace_delta.unwrap_or(0.0)
-            + (projected_leftover.unwrap_or(0.0).max(projected_waste) * 0.25).clamp(-10.0, 20.0)
+        let surplus_score = b.pace_delta.unwrap_or(0.0)
+            + (b.projected_leftover.unwrap_or(0.0).max(b.projected_waste) * 0.25).clamp(-10.0, 20.0)
             + urgency_bonus
             + standby_bonus
             - wip_pen;
 
         peers.push(PeerPacingSnapshot {
-            peer_id: peer_id.clone(),
-            vendor: peer_cfg.vendor.clone(),
-            status: rec.status,
-            schedule_state: rec.schedule_state,
-            routing_status,
-            active_wip,
-            in_progress_items,
-            live_exec,
-            max_wip: eff_max_wip,
-            running_subagents,
-            running_jobs,
-            armed_watches,
-            weekly_remaining_pct: weekly_rem,
-            aggregate_remaining_pct: aggregate_rem,
-            standby_remaining_pct: standby_rem,
-            account_count,
-            hours_to_reset,
-            pace_delta_pct: pace_delta,
-            target_pct_per_hr,
-            actual_pct_per_hr,
-            projected_leftover_pct: projected_leftover,
-            standby_accounts_ready: standby_ready,
+            peer_id: b.peer_id,
+            vendor: b.vendor,
+            status: b.status,
+            schedule_state: b.schedule_state,
+            routing_status: b.routing_status,
+            active_wip: b.active_wip,
+            in_progress_items: b.in_progress_items,
+            live_exec: b.live_exec,
+            max_wip: b.eff_max_wip,
+            running_subagents: b.running_subagents,
+            running_jobs: b.running_jobs,
+            armed_watches: b.armed_watches,
+            watch_covered,
+            unwatched_ready_count,
+            weekly_remaining_pct: b.weekly_rem,
+            aggregate_remaining_pct: b.aggregate_rem,
+            standby_remaining_pct: b.standby_rem,
+            account_count: b.account_count,
+            hours_to_reset: b.hours_to_reset,
+            pace_delta_pct: b.pace_delta,
+            target_pct_per_hr: b.target_pct_per_hr,
+            actual_pct_per_hr: b.actual_pct_per_hr,
+            projected_leftover_pct: b.projected_leftover,
+            standby_accounts_ready: b.standby_ready,
             surplus_score: (surplus_score * 10.0).round() / 10.0,
             role,
             note,
@@ -2145,11 +2894,6 @@ pub fn build_scheduling_poke_plan_at(
     let surplus_peers: Vec<String> = peers
         .iter()
         .filter(|p| p.role == "surplus")
-        .map(|p| p.peer_id.clone())
-        .collect();
-    let donor_peers: Vec<String> = peers
-        .iter()
-        .filter(|p| p.role == "donor")
         .map(|p| p.peer_id.clone())
         .collect();
 
@@ -2205,44 +2949,57 @@ pub fn build_scheduling_poke_plan_at(
         }
     };
 
-    // Load all open milestones so active-milestone items rank first while non-active open
-    // milestones (e.g., backlog) ALWAYS fill remaining candidate slots clearly marked.
-    let mut open_milestones: std::collections::HashMap<i64, (String, bool)> =
-        std::collections::HashMap::new();
-    let mut active_milestone_id: Option<i64> = None;
-    let mut active_milestone_title: Option<String> = None;
-    {
-        let mut mstmt = conn.prepare(
-            "SELECT id, title, is_active FROM milestones WHERE status = 'open' ORDER BY is_active DESC, id ASC",
-        )?;
-        let mrows = mstmt
-            .query_map([], |r| {
-                Ok((
-                    r.get::<_, i64>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, i64>(2)? != 0,
-                ))
-            })?
-            .filter_map(|r| r.ok())
-            .collect::<Vec<_>>();
-        for (mid, mtitle, is_act) in mrows {
-            if active_milestone_id.is_none() {
-                active_milestone_id = Some(mid);
-                active_milestone_title = Some(mtitle.clone());
-            }
-            open_milestones.insert(mid, (mtitle, is_act));
-        }
+    // For pacing pokes, skip items pinned exclusively to a peer/vendor that is NOT in surplus.
+    if kind == SchedulingPokeKind::PacingSurplus {
+        raw_candidates.retain(|c| {
+            let Some(ref pin) = c.pinned_target else {
+                return true;
+            };
+            peers
+                .iter()
+                .filter(|p| p.role == "surplus")
+                .any(|p| item_matches_peer_pin(pin, &p.peer_id, &p.vendor))
+        });
     }
 
-    // Detect stalled `in_progress` items (0 running jobs and idle >= 10m with 0 owner subagents,
-    // or idle >= 30m regardless, or GPU-affinity item with 0 running jobs idle >= 10m on GpuIdle).
-    // Filter out already-landed items (tracked in `stale_landed_items` for owner cleanup) and, on
-    // pacing pokes, sealed duels waiting on symmetric exchange so they don't crowd out real work.
+    raw_candidates.sort_by(|a, b| {
+        let gpu_cmp = if kind == SchedulingPokeKind::GpuIdle {
+            b.gpu_affinity
+                .cmp(&a.gpu_affinity)
+                .then_with(|| b.hw_fits_now.cmp(&a.hw_fits_now))
+        } else {
+            std::cmp::Ordering::Equal
+        };
+        let a_pref = a.owner_peer.is_none()
+            || a.donor_owned
+            || a.owner_peer
+                .as_deref()
+                .is_some_and(|o| surplus_peers.iter().any(|s| s == o));
+        let b_pref = b.owner_peer.is_none()
+            || b.donor_owned
+            || b.owner_peer
+                .as_deref()
+                .is_some_and(|o| surplus_peers.iter().any(|s| s == o));
+
+        gpu_cmp
+            .then_with(|| b.is_active_milestone.cmp(&a.is_active_milestone))
+            .then_with(|| b.hw_fits_now.cmp(&a.hw_fits_now))
+            .then_with(|| priority_rank(&a.priority).cmp(&priority_rank(&b.priority)))
+            .then_with(|| b_pref.cmp(&a_pref))
+            .then_with(|| a.active_worktrees.cmp(&b.active_worktrees))
+            .then_with(|| a.id.cmp(&b.id))
+    });
+    // Keep a generous cross-peer pool so per-peer ownership/recency filtering never gets starved
+    // by another peer's items before `render_compact_work_shortlist` selects the highlights.
+    raw_candidates.truncate(max_candidates.max(64));
+
+    // Detect stalled `in_progress` items (and idle/unstarted `in_progress` items eligible for
+    // safe cross-claiming by another peer: 0 live jobs/subagents/worktrees/deps, idle >= 60m or >= 30m for donor).
     let mut stalled_in_progress = Vec::new();
     let mut stale_landed_items = Vec::new();
     {
         let mut sstmt = conn.prepare(
-            "SELECT i.id, i.priority, i.kind, i.owner_peer, i.labels, i.title, i.body, i.milestone_id, i.updated_at
+            "SELECT i.id, i.priority, i.kind, i.owner_peer, i.labels, i.title, i.body, i.milestone_id, i.updated_at, i.worktree_path
              FROM items i
              LEFT JOIN milestones m ON m.id = i.milestone_id
              WHERE i.status = 'in_progress'
@@ -2261,12 +3018,13 @@ pub fn build_scheduling_poke_plan_at(
                     r.get::<_, String>(6)?,
                     r.get::<_, Option<i64>>(7)?,
                     r.get::<_, String>(8)?,
+                    r.get::<_, Option<String>>(9)?,
                 ))
             })?
             .filter_map(|r| r.ok())
             .collect::<Vec<_>>();
 
-        for (id, priority, item_kind, owner_peer, labels, title, body, milestone_id, updated_at) in srows {
+        for (id, priority, item_kind, owner_peer, labels, title, body, milestone_id, updated_at, worktree_path) in srows {
             if item_is_held(&labels) || item_has_live_work(conn, id) {
                 continue;
             }
@@ -2278,38 +3036,7 @@ pub fn build_scheduling_poke_plan_at(
                 )
                 .optional()
                 .unwrap_or(None);
-            let latest_job_fin: Option<String> = conn
-                .query_row(
-                    "SELECT MAX(COALESCE(finished_at, started_at)) FROM jobs WHERE item_id = ?1",
-                    params![id],
-                    |r| r.get(0),
-                )
-                .optional()
-                .unwrap_or(None)
-                .flatten();
-
-            let mut last_ts = DateTime::parse_from_rfc3339(&updated_at)
-                .ok()
-                .map(|d| d.with_timezone(&Utc));
-            if let Some((_, _, _, ref cts)) = latest_cmt {
-                if let Ok(dt) = DateTime::parse_from_rfc3339(cts) {
-                    let dt = dt.with_timezone(&Utc);
-                    if last_ts.map(|cur| dt > cur).unwrap_or(true) {
-                        last_ts = Some(dt);
-                    }
-                }
-            }
-            if let Some(ref jts) = latest_job_fin {
-                if let Ok(dt) = DateTime::parse_from_rfc3339(jts) {
-                    let dt = dt.with_timezone(&Utc);
-                    if last_ts.map(|cur| dt > cur).unwrap_or(true) {
-                        last_ts = Some(dt);
-                    }
-                }
-            }
-            let idle_mins = last_ts
-                .map(|dt| (now - dt).num_minutes().max(0))
-                .unwrap_or(0);
+            let idle_mins = item_last_activity_mins(conn, id, &updated_at, now);
 
             let owner_snap = owner_peer
                 .as_deref()
@@ -2329,10 +3056,46 @@ pub fn build_scheduling_poke_plan_at(
             } else {
                 120
             };
-            let is_stalled = (peer_running_subagents == 0 && idle_mins >= 10)
+            let own_stalled = (peer_running_subagents == 0 && idle_mins >= 10)
                 || (peer_running_subagents > 0 && idle_mins >= busy_stall_mins)
                 || (kind == SchedulingPokeKind::GpuIdle && gpu_affinity && idle_mins >= 10);
-            if !is_stalled {
+
+            let donor_owned = owner_peer
+                .as_deref()
+                .is_some_and(|o| donor_peers.iter().any(|d| d == o));
+            let has_open_sql_deps: bool = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM item_deps d JOIN items b ON b.id = d.blocker_id
+                     WHERE d.blocked_id = ?1 AND b.status NOT IN ('done', 'cancelled')",
+                    params![id],
+                    |r| r.get::<_, i64>(0),
+                )
+                .unwrap_or(0)
+                > 0;
+            let has_any_wt = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM worktrees WHERE item_id = ?1",
+                    params![id],
+                    |r| r.get::<_, i64>(0),
+                )
+                .unwrap_or(0)
+                > 0
+                || worktree_path
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .is_some_and(|p| std::path::Path::new(p).exists());
+            let cross_threshold = if donor_owned {
+                CROSS_CLAIM_IN_PROGRESS_DONOR_IDLE_MINS
+            } else {
+                CROSS_CLAIM_IN_PROGRESS_IDLE_MINS
+            };
+            let cross_claimable = owner_peer.is_some()
+                && !has_open_sql_deps
+                && !has_any_wt
+                && idle_mins >= cross_threshold;
+
+            if !own_stalled && !cross_claimable {
                 continue;
             }
             let latest_cmt_id = latest_cmt.as_ref().map(|(cid, _, _, _)| *cid).unwrap_or(0);
@@ -2371,6 +3134,10 @@ pub fn build_scheduling_poke_plan_at(
                 idle_mins,
                 peer_running_subagents,
                 peer_running_jobs,
+                pinned_target: item_pinned_target(&labels),
+                donor_owned,
+                cross_claimable,
+                own_stalled,
                 activity_fp,
                 title: compact_snippet(ws, &title, 96),
                 latest_comment,
@@ -2396,7 +3163,7 @@ pub fn build_scheduling_poke_plan_at(
                 .then_with(|| b.idle_mins.cmp(&a.idle_mins))
                 .then_with(|| a.id.cmp(&b.id))
         });
-        stalled_in_progress.truncate(10);
+        stalled_in_progress.truncate(16);
     }
 
     // Detect orphaned `review` items: `status = 'review'` for >= 30m with 0 open reviews
@@ -2489,156 +3256,6 @@ pub fn build_scheduling_poke_plan_at(
         });
         orphaned_review_items.truncate(8);
     }
-
-    // Pre-filter unblocked `open` items from ALL open milestones (+ unmilestoned), ranking
-    // active-milestone items first and clearly marking overflow milestones.
-    // Exclude any item that already has live execution or review/merge work (even if its status
-    // was never flipped from `open` to `in_progress`).
-    let mut raw_candidates = Vec::new();
-    let sql = "SELECT i.id, i.priority, i.kind, i.tier, i.owner_peer, i.labels, i.title, i.body, i.milestone_id, i.updated_at
-               FROM items i
-               LEFT JOIN milestones m ON m.id = i.milestone_id
-               WHERE i.status = 'open'
-                 AND (i.milestone_id IS NULL OR m.status = 'open')
-                 AND NOT EXISTS (
-                     SELECT 1 FROM item_deps d
-                     JOIN items b ON b.id = d.blocker_id
-                     WHERE d.blocked_id = i.id AND b.status NOT IN ('done', 'cancelled')
-                 )
-               ORDER BY i.id ASC";
-
-    let mut stmt = conn.prepare(sql)?;
-    let rows_iter = stmt
-        .query_map([], |r| {
-            Ok((
-                r.get::<_, i64>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, String>(2)?,
-                r.get::<_, String>(3)?,
-                r.get::<_, Option<String>>(4)?,
-                r.get::<_, String>(5)?,
-                r.get::<_, String>(6)?,
-                r.get::<_, String>(7)?,
-                r.get::<_, Option<i64>>(8)?,
-                r.get::<_, String>(9)?,
-            ))
-        })?
-        .filter_map(|r| r.ok())
-        .collect::<Vec<_>>();
-
-    for (id, priority, item_kind, tier, owner_peer, labels, title, body, milestone_id, updated_at) in rows_iter {
-        if item_is_held(&labels) || item_has_live_work(conn, id) {
-            continue;
-        }
-        let pinned_target = item_pinned_target(&labels);
-        // For pacing pokes, skip items pinned exclusively to a peer/vendor that is NOT in surplus.
-        if kind == SchedulingPokeKind::PacingSurplus {
-            if let Some(ref pin) = pinned_target {
-                let any_surplus_matches = peers
-                    .iter()
-                    .filter(|p| p.role == "surplus")
-                    .any(|p| item_matches_peer_pin(pin, &p.peer_id, &p.vendor));
-                if !any_surplus_matches {
-                    continue;
-                }
-            }
-        }
-        let donor_owned = owner_peer
-            .as_deref()
-            .is_some_and(|o| donor_peers.iter().any(|d| d == o));
-        let payload = item_gpu_payload(&item_kind, &labels);
-        let gpu_affinity = payload != GpuPayload::None;
-        let hw_fits_now = hw_avail.fits_now(payload);
-        let milestone_title = milestone_id
-            .and_then(|mid| open_milestones.get(&mid).map(|(t, _)| t.clone()));
-        let is_active_milestone =
-            active_milestone_id.is_some() && milestone_id == active_milestone_id;
-        let active_worktrees: i64 = conn
-            .query_row(
-                "SELECT COUNT(*) FROM worktrees WHERE item_id = ?1",
-                params![id],
-                |r| r.get(0),
-            )
-            .unwrap_or(0);
-        let worktree_peers: Vec<String> = if active_worktrees > 0 {
-            conn.prepare("SELECT DISTINCT peer_id FROM worktrees WHERE item_id = ?1 ORDER BY peer_id ASC")
-                .ok()
-                .and_then(|mut s| {
-                    s.query_map(params![id], |r| r.get::<_, String>(0))
-                        .ok()
-                        .map(|rows| rows.filter_map(|r| r.ok()).collect())
-                })
-                .unwrap_or_default()
-        } else {
-            Vec::new()
-        };
-        let latest_cmt: Option<(i64, String, String)> = conn
-            .query_row(
-                "SELECT id, author, body FROM item_comments WHERE item_id = ?1 ORDER BY id DESC LIMIT 1",
-                params![id],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-            )
-            .optional()
-            .unwrap_or(None);
-        let latest_cmt_id = latest_cmt.as_ref().map(|(cid, _, _)| *cid).unwrap_or(0);
-        let activity_fp = format!("{updated_at}|{latest_cmt_id}");
-        let latest_comment = match latest_cmt {
-            Some((_, author, cbody)) => Some(format!("{author}: {}", compact_snippet(ws, &cbody, 150))),
-            None if !body.trim().is_empty() => Some(compact_snippet(ws, &body, 140)),
-            None => None,
-        };
-
-        raw_candidates.push(PokeCandidateItem {
-            id,
-            priority,
-            kind: item_kind,
-            tier,
-            owner_peer,
-            milestone_title,
-            is_active_milestone,
-            pinned_target,
-            gpu_affinity,
-            gpu_payload: payload.as_tag().to_string(),
-            hw_fits_now,
-            donor_owned,
-            active_worktrees,
-            worktree_peers,
-            activity_fp,
-            title: compact_snippet(ws, &title, 96),
-            latest_comment,
-        });
-    }
-
-    raw_candidates.sort_by(|a, b| {
-        let gpu_cmp = if kind == SchedulingPokeKind::GpuIdle {
-            b.gpu_affinity
-                .cmp(&a.gpu_affinity)
-                .then_with(|| b.hw_fits_now.cmp(&a.hw_fits_now))
-        } else {
-            std::cmp::Ordering::Equal
-        };
-        let a_pref = a.owner_peer.is_none()
-            || a.donor_owned
-            || a.owner_peer
-                .as_deref()
-                .is_some_and(|o| surplus_peers.iter().any(|s| s == o));
-        let b_pref = b.owner_peer.is_none()
-            || b.donor_owned
-            || b.owner_peer
-                .as_deref()
-                .is_some_and(|o| surplus_peers.iter().any(|s| s == o));
-
-        gpu_cmp
-            .then_with(|| b.is_active_milestone.cmp(&a.is_active_milestone))
-            .then_with(|| b.hw_fits_now.cmp(&a.hw_fits_now))
-            .then_with(|| priority_rank(&a.priority).cmp(&priority_rank(&b.priority)))
-            .then_with(|| b_pref.cmp(&a_pref))
-            .then_with(|| a.active_worktrees.cmp(&b.active_worktrees))
-            .then_with(|| a.id.cmp(&b.id))
-    });
-    // Keep a generous cross-peer pool so per-peer ownership/recency filtering never gets starved
-    // by another peer's items before `render_compact_work_shortlist` selects the top 4 for a peer.
-    raw_candidates.truncate(max_candidates.max(48));
 
     // Fetch up to 24 blocked items across open milestones (prioritizing selector's own
     // CPU-preparable lanes and active milestone first) so the selector can release cleared
@@ -2743,7 +3360,7 @@ pub fn build_scheduling_poke_plan_at(
         subject: String::new(),
         body: String::new(),
     };
-    render_scheduling_poke_text(ws, conn, &mut plan, gpu_idle_mins);
+    render_scheduling_poke_text(ws, conn, &mut plan, now, gpu_idle_mins);
     Ok(plan)
 }
 
@@ -2774,23 +3391,25 @@ fn render_compact_work_shortlist(
         .map(|p| p.vendor.as_str())
         .unwrap_or("");
 
-    // 1. Stalled in-progress lanes (strictly recipient's own or unowned when target_peer is known,
-    // excluding items already parked on an armed watch by this peer)
+    // 1. Stalled in-progress lanes (own/unowned stalled lanes first, plus cross-claimable
+    // idle in_progress items from other peers with 0 live jobs/subagents/worktrees)
     let mut stalled: Vec<&PokeStalledItem> = plan
         .stalled_in_progress
         .iter()
         .filter(|s| !watched_items.contains(&s.id))
         .filter(|s| match target_peer {
-            Some(tp) => s.owner_peer.is_none() || s.owner_peer.as_deref() == Some(tp),
-            None => true,
+            Some(tp) => stalled_eligible_for_peer(s, tp, target_vendor),
+            None => s.own_stalled || s.cross_claimable,
         })
         .collect();
     if !stalled.is_empty() {
         stalled.sort_by(|a, b| {
             let a_passed = item_recently_passed(history, a.id, &a.activity_fp);
             let b_passed = item_recently_passed(history, b.id, &b.activity_fp);
-            let a_own = target_peer.is_some() && a.owner_peer.as_deref() == target_peer;
-            let b_own = target_peer.is_some() && b.owner_peer.as_deref() == target_peer;
+            let a_own = target_peer.is_some()
+                && (a.owner_peer.is_none() || a.owner_peer.as_deref() == target_peer);
+            let b_own = target_peer.is_some()
+                && (b.owner_peer.is_none() || b.owner_peer.as_deref() == target_peer);
             a_passed
                 .is_some()
                 .cmp(&b_passed.is_some())
@@ -2831,6 +3450,16 @@ fn render_compact_work_shortlist(
                     tags.push(format!("GPU:{p}:busy"));
                 }
             }
+            if target_peer.is_some()
+                && s.owner_peer.is_some()
+                && s.owner_peer.as_deref() != target_peer
+                && s.cross_claimable
+            {
+                tags.push(format!(
+                    "cross-claimable from {}, 0 live work",
+                    s.owner_peer.as_deref().unwrap_or("-")
+                ));
+            }
             if item_recently_passed(history, s.id, &s.activity_fp).is_some() {
                 tags.push("shown earlier".to_string());
             }
@@ -2852,7 +3481,7 @@ fn render_compact_work_shortlist(
         }
         if stalled.len() > show {
             out.push_str(&format!(
-                "  _(+{} more — run `peerswarm item list --status in_progress`)_\n",
+                "  _(+{} more — run `peerswarm item list --claimable` or `--status in_progress`)_\n",
                 stalled.len() - show
             ));
         }
@@ -2952,10 +3581,10 @@ fn render_compact_work_shortlist(
             }
         } else if let Some(ref act_ms) = plan.active_milestone_title {
             out.push_str(&format!(
-                "\n### Ready Open Items (`{act_ms}` first; overflow milestones allowed)\n"
+                "\n### Ready Open Items (`{act_ms}` highlights; run `peerswarm item list --claimable` for all)\n"
             ));
         } else {
-            out.push_str("\n### Ready Open Items\n");
+            out.push_str("\n### Ready Open Items (highlights; run `peerswarm item list --claimable` for all)\n");
         }
         let show = 4usize;
         for c in matching_cands.iter().take(show) {
@@ -2979,6 +3608,16 @@ fn render_compact_work_shortlist(
                     "reclaimable:{}",
                     c.owner_peer.as_deref().unwrap_or("-")
                 ));
+            } else if target_peer.is_some()
+                && c.owner_peer.is_some()
+                && c.owner_peer.as_deref() != target_peer
+                && c.cross_claimable
+            {
+                tags.push(format!(
+                    "cross-claimable:{}, idle {}m",
+                    c.owner_peer.as_deref().unwrap_or("-"),
+                    c.idle_mins
+                ));
             }
             if item_recently_passed(history, c.id, &c.activity_fp).is_some() {
                 tags.push("shown earlier".to_string());
@@ -3000,7 +3639,7 @@ fn render_compact_work_shortlist(
         }
         if matching_cands.len() > show {
             out.push_str(&format!(
-                "  _(+{} more — run `peerswarm item list --status open`)_\n",
+                "  _(+{} more — run `peerswarm item list --claimable` or `--status open`)_\n",
                 matching_cands.len() - show
             ));
         }
@@ -3172,6 +3811,7 @@ fn render_scheduling_poke_text(
     ws: &Workspace,
     conn: &Connection,
     plan: &mut SchedulingPokePlan,
+    now: DateTime<Utc>,
     gpu_idle_mins: Option<i64>,
 ) {
     let target = plan.selector_peer.as_deref();
@@ -3179,7 +3819,7 @@ fn render_scheduling_poke_text(
         .map(|tp| load_peer_poke_history(conn, tp))
         .unwrap_or_default();
     let watched_items = target
-        .map(|tp| crate::watch::armed_watched_item_ids_for_peer(conn, tp))
+        .map(|tp| crate::watch::armed_watched_item_ids_for_peer_at(conn, tp, now))
         .unwrap_or_default();
     let target_snap = target.and_then(|t| plan.peers.iter().find(|p| p.peer_id == t));
 
@@ -3244,8 +3884,8 @@ fn render_scheduling_poke_text(
     match plan.kind {
         SchedulingPokeKind::GpuIdle => {
             body.push_str("### Action Required (GPU idle — do NOT silently ack)\n");
-            body.push_str("- **Launch or queue at least one `[GPU]` job now** from the candidates below (plus 1–2 parallel end-to-end engineering workers if clean, mergeable work is ready; avoid 1–2m read-only status checks).\n");
-            body.push_str("- **Idle + watch beats busywork:** if every `[GPU]` lane is genuinely blocked, it is completely okay to leave worker slots empty — register an explicit wake trigger (`peerswarm watch add --on <resource_queue_le:gpu0:1|item_change:ID[:done]|job_done:ID|merge_queue_le:3|new_ready_item[:label]> [--item ID] --reason \"...\"`) explaining the exact blocker and wait. Do NOT invent synthetic CPU mocks or `SEAL`/receipt loops.\n");
+            body.push_str("- **Launch or queue at least one `[GPU]` job now** from the highlights below **or consult the full issue list** (`peerswarm item list --claimable` / `peerswarm item list --status open`) — plus 1–2 parallel end-to-end engineering workers if clean, mergeable work is ready (avoid 1–2m read-only status checks). Unpinned, unstarted items owned by another peer can be cross-claimed with `peerswarm item claim <ID>`.\n");
+            body.push_str("- **Idle + watch only if truly blocked across the backlog:** if every `[GPU]` lane across the open issue list is genuinely blocked, it is completely okay to leave worker slots empty — register an explicit wake trigger (`peerswarm watch add --on <resource_queue_le:gpu0:1|item_change:ID[:done]|job_done:ID|merge_queue_le:3|new_ready_item[:label]> [--item ID] --reason \"...\"`) explaining the exact blocker and wait. Do NOT invent synthetic CPU mocks or `SEAL`/receipt loops.\n");
 
             body.push_str("\n### Reference & Candidates (Appendix)\n");
             body.push_str(&format!(
@@ -3281,7 +3921,7 @@ fn render_scheduling_poke_text(
                 render_compact_work_shortlist(ws, plan, target, &history, &watched_items, false);
             body.push_str(&shortlist);
             if let Some(tp) = target {
-                let w_sec = crate::watch::render_active_watches_section(conn, tp, Utc::now());
+                let w_sec = crate::watch::render_active_watches_section(conn, tp, now);
                 if !w_sec.is_empty() {
                     body.push('\n');
                     body.push_str(&w_sec);
@@ -3351,7 +3991,7 @@ fn render_scheduling_poke_text(
                         }
                     }
                 }
-                let w_sec = crate::watch::render_active_watches_section(conn, tp, Utc::now());
+                let w_sec = crate::watch::render_active_watches_section(conn, tp, now);
                 if !w_sec.is_empty() {
                     body.push('\n');
                     body.push_str(&w_sec);
@@ -3374,31 +4014,30 @@ fn render_scheduling_poke_text(
                     ));
                 } else {
                     let cap = p.max_wip as i64;
-                    let target_floor = if p.running_subagents <= 1 {
-                        cap.min(4)
+                    let target_workers = if p.running_subagents == 0 {
+                        cap.min(3)
                     } else {
                         (p.running_subagents + 2).min(cap)
                     };
-                    let committed = p.running_subagents + p.armed_watches as i64;
-                    let need = (target_floor - committed).clamp(1, 3);
+                    let need = (target_workers - p.running_subagents).clamp(1, 3);
                     body.push_str(&format!(
-                        "### Action Required (`{}`: `subs={}/{}`, `watches={}` -> account for **>={target_floor} slots** via workers + watches; handle **{need}** now)\n",
+                        "### Action Required (`{}`: `subs={}/{}`, `watches={}` -> launch **{need}** independent worker(s) now)\n",
                         p.peer_id, p.running_subagents, p.max_wip, p.armed_watches
                     ));
-                    body.push_str(&format!(
-                        "- **Launch end-to-end engineering workers on clean, mergeable work — OR register wake watches if blocked:** bring `running_workers + armed_watches >= {target_floor}`. **It is 100% okay to launch 0 new workers and leave slots idle** when no clean, reviewable work is unblocked: register `peerswarm watch add --on <resource_queue_le:gpu0:1|item_change:ID[:done]|merge_queue_le:3|job_done:ID|new_ready_item[:label]> [--item ID] --reason \"...\"` explaining what you are waiting on so pokes back off and wake you when it clears.\n"
-                    ));
+                    body.push_str("- **Launch 1–3 fresh end-to-end engineering workers:** pick independent, mergeable work from the highlights below **or consult the full issue list** (`peerswarm item list --claimable` / `--status open`) — don't stop at the 4 lines below.\n");
+                    body.push_str("- **Cross-claim unstarted items freely:** claim unpinned idle `open` (>=30m or donor) or idle `in_progress` (>=60m, 0 live jobs/subagents/worktrees) via `peerswarm item claim <ID>` (guarded automatically; notifies prior owner).\n");
+                    body.push_str("- **Idle + watch only if the open backlog is blocked:** **It is 100% okay to launch 0 new workers** *only* when no clean unblocked work exists across the open issue list — register `peerswarm watch add --on <trigger> [--item ID] --reason \"...\"` instead of parking blocked tickets while ready work is open.\n");
                 }
             } else {
-                body.push_str("### Action Required (advance **1–3 clean engineering tasks** OR register wake watches)\n");
-                body.push_str("- **Launch end-to-end engineering workers on clean, mergeable work — OR register wake watches if blocked:** **it is 100% okay to launch 0 new workers and leave slots idle** when clean work is waiting on a release hold or hardware queue (`peerswarm watch add --on ... --reason \"...\"`).\n");
+                body.push_str("### Action Required (launch **1–3 independent workers** now)\n");
+                body.push_str("- **Launch 1–3 fresh end-to-end engineering workers:** pick independent, mergeable work from the highlights below **or consult the full issue list** (`peerswarm item list --claimable` / `--status open`); cross-claim unstarted unpinned items via `peerswarm item claim <ID>`.\n");
+                body.push_str("- **Idle + watch only if the open backlog is blocked:** **It is 100% okay to launch 0 new workers** *only* when no clean unblocked work exists across the open issue list (`peerswarm watch add --on ... --reason \"...\"`).\n");
             }
-            body.push_str("- **No busywork / test theater:** do **NOT** invent synthetic CPU mocks, `SEAL`/checksum/receipt replay loops, or repeat verification passes on held/already-tested branches just to keep workers busy, and **do NOT spawn 1–2m read-only `scope`/`check`/`delta` probes**. Idle + armed watches beats unmergeable churn.\n");
-            body.push_str("- **Clean single-ticket PRs & fresh workers:** keep each branch off `origin/dev` scoped to one reviewable ticket (never stack unrelated tickets onto one unmerged mega-branch; keep `in_progress <= max_wip`), and spawn fresh subagents per task rather than recycling multi-day threads.\n");
+            body.push_str("- **No busywork / clean PRs:** no synthetic CPU mocks, `SEAL`/receipt loops, or repeat verifies on held branches, and **do NOT spawn 1–2m read-only probes**. Keep `in_progress <= max_wip`, one single-ticket branch off `origin/dev`, fresh subagents per task.\n");
             let master = &ws.config.project.master;
             if target != Some(master.as_str()) && !wip_overloaded {
                 body.push_str(&format!(
-                    "- **Skip hardware-blocked tickets for this wave** unless registering a `watch` on them; if clean open work is genuinely empty, register a watch (or ask `{master}` for 2–3 concrete subtasks) and wait.\n"
+                    "- **If clean open work across the full issue list is genuinely empty**, register a `watch` (or ask `{master}` for 2–3 subtasks) and wait.\n"
                 ));
             }
 
@@ -3440,7 +4079,7 @@ fn render_scheduling_poke_text(
             }
             if plan.rebase_risk == "high" {
                 body.push_str(&format!(
-                    "Note — **High merge queue (`{}` pending, `rebase_risk=high`)**: prioritize landing/reviewing merges (`peerswarm merge list`) before opening overlapping branches; if `dev` is held, register a `watch` and wait instead of piling commits onto held branches.\n",
+                    "Note — **High merge queue (`{}` pending, `rebase_risk=high`)**: prefer non-overlapping independent implementation/test work or merge reviews (`peerswarm merge list`) before opening conflicting branches; only pause and register a `watch` if `dev` is actually frozen.\n",
                     plan.pending_merges
                 ));
             }
@@ -3463,7 +4102,7 @@ fn render_scheduling_poke_text(
                 render_compact_work_shortlist(ws, plan, target, &history, &watched_items, true);
             body.push_str(&shortlist);
             if let Some(tp) = target {
-                let w_sec = crate::watch::render_active_watches_section(conn, tp, Utc::now());
+                let w_sec = crate::watch::render_active_watches_section(conn, tp, now);
                 if !w_sec.is_empty() {
                     body.push('\n');
                     body.push_str(&w_sec);
@@ -3574,9 +4213,6 @@ fn build_soft_pacing_hint_inner(
         return Ok(None);
     };
     let wip_overloaded = peer_snap.in_progress_items > peer_snap.max_wip;
-    let watch_floor = peer_snap.max_wip.min(4);
-    let watch_covered = peer_snap.armed_watches > 0
-        && (peer_snap.running_subagents.max(0) as usize + peer_snap.armed_watches) >= watch_floor;
     if wip_overloaded {
         return Ok(Some(SoftPacingHint {
             peer_id: peer_id.to_string(),
@@ -3605,7 +4241,7 @@ fn build_soft_pacing_hint_inner(
             ),
         }));
     }
-    if watch_covered {
+    if peer_snap.watch_covered {
         return Ok(None);
     }
     let empty_full = peer_snap.role != "donor"
@@ -3627,20 +4263,23 @@ fn build_soft_pacing_hint_inner(
     let hw = live_hardware_availability(ws, conn);
     let rtx_idle = hw.rtx_total > 0 && hw.rtx_free > 0;
     let history = load_peer_poke_history(conn, peer_id);
-    let watched_items = crate::watch::armed_watched_item_ids_for_peer(conn, peer_id);
+    let watched_items = crate::watch::armed_watched_item_ids_for_peer_at(conn, peer_id, now);
 
     let mut stalled_src: Vec<&PokeStalledItem> = plan
         .stalled_in_progress
         .iter()
-        .filter(|s| s.owner_peer.as_deref() == Some(peer_id) && !watched_items.contains(&s.id))
+        .filter(|s| !watched_items.contains(&s.id) && stalled_eligible_for_peer(s, peer_id, &peer_cfg.vendor))
         .collect();
     stalled_src.sort_by(|a, b| {
         let a_passed = item_recently_passed(&history, a.id, &a.activity_fp);
         let b_passed = item_recently_passed(&history, b.id, &b.activity_fp);
+        let a_own = a.owner_peer.is_none() || a.owner_peer.as_deref() == Some(peer_id);
+        let b_own = b.owner_peer.is_none() || b.owner_peer.as_deref() == Some(peer_id);
         a_passed
             .is_some()
             .cmp(&b_passed.is_some())
             .then_with(|| a_passed.cmp(&b_passed))
+            .then_with(|| b_own.cmp(&a_own))
             .then_with(|| b.hw_fits_now.cmp(&a.hw_fits_now))
             .then_with(|| {
                 if rtx_idle {
@@ -3771,9 +4410,9 @@ fn build_soft_pacing_hint_inner(
     }
 
     let guidance = if !cpu_prep.is_empty() && candidates.len() <= 1 {
-        "Open backlog is thin — advance 1–3 clean mergeable tasks OR register `peerswarm watch add` for blocked lanes and stay idle (no synthetic CPU/SEAL busywork).".to_string()
+        "Open backlog is thin — advance 1–3 clean mergeable tasks (or consult `peerswarm item list --claimable`; cross-claiming unstarted items is allowed), OR register `peerswarm watch add` if no clean work exists across the backlog (no synthetic CPU/SEAL busywork).".to_string()
     } else {
-        "Advance 1–3 clean, single-ticket tasks in fresh worker subagents — OR register `peerswarm watch add` and stay idle if clean work is blocked (no synthetic CPU/SEAL busywork).".to_string()
+        "Launch 1–3 clean, single-ticket workers from picks below or `peerswarm item list --claimable` (cross-claiming unstarted/idle items is allowed) — only stay idle + register `peerswarm watch add` if no clean unblocked work exists across the open backlog (no synthetic CPU/SEAL busywork).".to_string()
     };
 
     Ok(Some(SoftPacingHint {
@@ -3910,10 +4549,9 @@ pub fn format_compact_wakeup_pacing_suffix(hint: &SoftPacingHint) -> String {
         _ => String::new(),
     };
     let action = if hint.running_subagents < 3 {
-        let floor = (hint.max_wip as i64).min(4).max(3);
-        format!("advance clean single-ticket workers OR register `peerswarm watch add` to cover >={floor} slots (idle + watch beats synthetic CPU/SEAL churn)")
+        "launch 1-3 independent single-ticket workers (check picks or `peerswarm item list --claimable`; cross-claim unstarted items freely) — idle+watch only if open backlog is blocked (no CPU/SEAL churn)".to_string()
     } else {
-        "advance 1-2 clean single-ticket workers OR register `peerswarm watch add` if blocked (no synthetic CPU/SEAL churn)".to_string()
+        "advance 1-2 clean single-ticket workers (or consult `peerswarm item list --claimable`) — idle+watch only if blocked (no CPU/SEAL churn)".to_string()
     };
     format!(
         "[pacing: {} {}{} subs={}/{} watches={} | {} | next: {} | HW: {}]",
@@ -4707,7 +5345,7 @@ fn maybe_dispatch_wip_hygiene_poke_at(
     let mut wip_plan = base_plan.clone();
     wip_plan.kind = SchedulingPokeKind::WipHygiene;
     wip_plan.selector_peer = Some(target);
-    render_scheduling_poke_text(ws, conn, &mut wip_plan, None);
+    render_scheduling_poke_text(ws, conn, &mut wip_plan, now, None);
     if dispatch_scheduling_poke(ws, conn, &wip_plan, now)? {
         Ok(Some(wip_plan))
     } else {
@@ -4852,7 +5490,7 @@ pub fn evaluate_pacing_poke_at(
         && matured_surplus[0].0.status == "idle";
     if plan.selector_peer.as_deref() != Some(chosen_peer.as_str()) {
         plan.selector_peer = Some(chosen_peer);
-        render_scheduling_poke_text(ws, conn, &mut plan, None);
+        render_scheduling_poke_text(ws, conn, &mut plan, now, None);
     }
 
     let mut noop_streak = 0u64;
@@ -7462,10 +8100,25 @@ plan_usd = 500
             .unwrap();
         }
 
-        // #601: open item owned by active non-donor `claude` -> MUST NOT appear in codex shortlist.
+        let fresh_s = (t0 - chrono::Duration::minutes(10)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        // #601: open item freshly assigned to non-donor `claude` (10m ago, inside 30m grace) -> MUST NOT appear in codex shortlist.
         conn.execute(
             "INSERT INTO items (id, title, kind, status, priority, tier, owner_peer, labels, created_at, updated_at)
-             VALUES (601, 'Claude active open item', 'feature', 'open', 'p1', 'standard', 'claude', '', ?1, ?1)",
+             VALUES (601, 'Claude freshly assigned open item', 'feature', 'open', 'p1', 'standard', 'claude', '', ?1, ?1)",
+            params![fresh_s],
+        )
+        .unwrap();
+        // #608: open item owned by non-donor `claude` untouched 3h (0 live work/worktrees, unpinned) -> cross-claimable!
+        conn.execute(
+            "INSERT INTO items (id, title, kind, status, priority, tier, owner_peer, labels, created_at, updated_at)
+             VALUES (608, 'Claude untouched idle open item', 'feature', 'open', 'p1', 'standard', 'claude', '', ?1, ?1)",
+            params![old_s],
+        )
+        .unwrap();
+        // #609: pinned `pin:claude` open item untouched 3h -> MUST NOT appear for codex!
+        conn.execute(
+            "INSERT INTO items (id, title, kind, status, priority, tier, owner_peer, labels, created_at, updated_at)
+             VALUES (609, 'Claude pinned UX item', 'feature', 'open', 'p0', 'standard', 'claude', 'pin:claude', ?1, ?1)",
             params![old_s],
         )
         .unwrap();
@@ -7508,7 +8161,7 @@ plan_usd = 500
             params![old_s],
         )
         .unwrap();
-        // #605: clean donor-owned (`agy`) open item with 0 worktrees -> MUST appear for codex as reclaimable!
+        // #605: clean donor-owned (`agy`) open item with 0 worktrees -> MUST appear FIRST for codex as reclaimable!
         conn.execute(
             "INSERT INTO items (id, title, kind, status, priority, tier, owner_peer, labels, created_at, updated_at)
              VALUES (605, 'Clean reclaimable donor item', 'feature', 'open', 'p1', 'standard', 'agy', '', ?1, ?1)",
@@ -7528,10 +8181,17 @@ plan_usd = 500
             params![t0_s],
         )
         .unwrap();
-        // #607: stalled in_progress item owned by `claude` -> MUST NOT show in codex's Stalled section!
+        // #607: recently claimed in_progress item owned by `claude` (10m ago) -> MUST NOT show in codex's Stalled section!
         conn.execute(
             "INSERT INTO items (id, title, kind, status, priority, tier, owner_peer, labels, created_at, updated_at)
-             VALUES (607, 'Claude stalled lane', 'task', 'in_progress', 'p1', 'standard', 'claude', '', ?1, ?1)",
+             VALUES (607, 'Claude active recent lane', 'task', 'in_progress', 'p1', 'standard', 'claude', '', ?1, ?1)",
+            params![fresh_s],
+        )
+        .unwrap();
+        // #610: idle 3h in_progress item owned by `claude` with 0 live jobs/subagents/worktrees -> cross-claimable!
+        conn.execute(
+            "INSERT INTO items (id, title, kind, status, priority, tier, owner_peer, labels, created_at, updated_at)
+             VALUES (610, 'Claude unstarted idle in_progress lane', 'task', 'in_progress', 'p1', 'standard', 'claude', '', ?1, ?1)",
             params![old_s],
         )
         .unwrap();
@@ -7542,14 +8202,19 @@ plan_usd = 500
         assert!(!plan.candidates.iter().any(|c| c.id == 603), "#603 with open review must be excluded");
         assert!(!plan.stalled_in_progress.iter().any(|s| s.id == 606), "#606 with queued job is not stalled");
         assert!(plan.body.contains("#605"), "clean donor item #605 must appear for codex:\n{}", plan.body);
-        assert!(!plan.body.contains("#601"), "active non-donor claude item #601 must NOT appear for codex:\n{}", plan.body);
+        assert!(plan.body.contains("#608") && plan.body.contains("cross-claimable:claude"), "3h untouched open #608 must appear as cross-claimable:\n{}", plan.body);
+        assert!(plan.body.contains("#610") && plan.body.contains("cross-claimable from claude"), "3h idle in_progress #610 with 0 live work must appear as cross-claimable:\n{}", plan.body);
+        assert!(!plan.body.contains("#601"), "freshly assigned (10m) non-donor claude item #601 must NOT appear for codex:\n{}", plan.body);
+        assert!(!plan.body.contains("#609"), "pinned claude item #609 must NOT appear for codex:\n{}", plan.body);
         assert!(!plan.body.contains("#604"), "donor item #604 with active agy worktree must NOT appear for codex:\n{}", plan.body);
-        assert!(!plan.body.contains("#607"), "claude's stalled lane #607 must NOT appear in codex poke:\n{}", plan.body);
+        assert!(!plan.body.contains("#607"), "freshly claimed (10m) claude lane #607 must NOT appear in codex poke:\n{}", plan.body);
 
-        // Soft pacing hint for codex applies the exact same live-work/owner filter.
+        // Soft pacing hint for codex ranks donor #605 ahead of non-donor cross-claimable #608, and excludes protected items.
         let hint = build_soft_pacing_hint_at(&ws, &conn, "codex", t0).unwrap().expect("codex hint");
         let hint_ids: Vec<i64> = hint.candidates.iter().map(|c| c.id).collect();
-        assert_eq!(hint_ids, vec![605], "only clean eligible #605 may appear in codex soft pacing hint: {hint_ids:?}");
+        assert_eq!(hint_ids, vec![605, 608], "donor #605 must rank before cross-claimable #608; protected items excluded: {hint_ids:?}");
+        let stalled_ids: Vec<i64> = hint.stalled.iter().map(|s| s.id).collect();
+        assert_eq!(stalled_ids, vec![610], "only cross-claimable idle #610 may appear in codex stalled hints: {stalled_ids:?}");
     }
 
     #[test]
@@ -8310,16 +8975,18 @@ plan_usd = 500
             .unwrap();
         }
 
-        // Before watches: codex (subs=0, watches=0) is SURPLUS and gets explicit idle+watch & anti-busywork guidance.
+        // Before watches: codex (subs=0, watches=0) is SURPLUS and gets explicit full-backlog, cross-claim, idle+watch & anti-busywork guidance.
         let p0 = build_scheduling_poke_plan_at(&ws, &conn, SchedulingPokeKind::PacingSurplus, now, None).unwrap();
         let c0 = p0.peers.iter().find(|p| p.peer_id == "codex").unwrap();
         assert_eq!(c0.role, "surplus");
         assert_eq!(c0.armed_watches, 0);
+        assert!(p0.body.contains("peerswarm item list --claimable"), "{}", p0.body);
+        assert!(p0.body.contains("Cross-claim unstarted items freely"), "{}", p0.body);
         assert!(p0.body.contains("It is 100% okay to launch 0 new workers"), "{}", p0.body);
-        assert!(p0.body.contains("No busywork / test theater"), "{}", p0.body);
+        assert!(p0.body.contains("No busywork / clean PRs"), "{}", p0.body);
         assert!(build_soft_pacing_hint_at(&ws, &conn, "codex", now).unwrap().is_some());
 
-        // Arm 4 wake watches -> workers(0) + watches(4) >= floor(4) -> surplus poke & soft hint both back off!
+        // Arm 4 wake watches covering ALL 5 open items (#101..#104 intended + #105 target) -> 0 unwatched ready items remain -> surplus poke & soft hint both back off!
         for i in 1..=4 {
             conn.execute(
                 "INSERT INTO wake_watches (peer_id, predicate, predicate_kind, target_item_id, intended_item_id, reason, status, created_at, expires_at)
@@ -8331,11 +8998,189 @@ plan_usd = 500
         let p1 = build_scheduling_poke_plan_at(&ws, &conn, SchedulingPokeKind::PacingSurplus, now, None).unwrap();
         let c1 = p1.peers.iter().find(|p| p.peer_id == "codex").unwrap();
         assert_eq!(c1.armed_watches, 4);
-        assert_eq!(c1.role, "balanced", "4 armed watches must satisfy floor and back off surplus pokes: {}", c1.note);
+        assert_eq!(c1.unwatched_ready_count, 0);
+        assert!(c1.watch_covered);
+        assert_eq!(c1.role, "balanced", "4 armed watches with 0 unwatched ready items must back off: {}", c1.note);
         assert!(c1.note.contains("watches=4"), "{}", c1.note);
         assert!(build_soft_pacing_hint_at(&ws, &conn, "codex", now).unwrap().is_none());
         set_meta(&conn, "pacing_surplus_since", &(now - chrono::Duration::minutes(20)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true)).unwrap();
         assert!(evaluate_pacing_poke_at(&ws, &conn, now).unwrap().is_none());
+
+        // Add an unwatched independent ready open item #106 while codex still has subs=0 and watches=4:
+        // watches MUST NOT mute subs=0 when ready open work exists!
+        conn.execute(
+            "INSERT INTO items (id, title, kind, status, priority, tier, owner_peer, labels, created_at, updated_at)
+             VALUES (106, 'Independent ready v10 feature', 'feature', 'open', 'p1', 'standard', 'codex', '', ?1, ?1)",
+            params![now_s],
+        )
+        .unwrap();
+        let p2 = build_scheduling_poke_plan_at(&ws, &conn, SchedulingPokeKind::PacingSurplus, now, None).unwrap();
+        let c2 = p2.peers.iter().find(|p| p.peer_id == "codex").unwrap();
+        assert_eq!(c2.unwatched_ready_count, 1);
+        assert!(!c2.watch_covered, "watches must NOT silence subs=0 while unwatched ready work exists");
+        assert_eq!(c2.role, "surplus", "{}", c2.note);
+        assert!(c2.note.contains("open_ready=1"), "{}", c2.note);
+        assert!(build_soft_pacing_hint_at(&ws, &conn, "codex", now).unwrap().is_some());
+
+        // Once codex launches >= 2 real workers (subs=2 + watches=4 >= 4), watch_covered engages cleanly.
+        for i in 1..=2 {
+            conn.execute(
+                "INSERT INTO subagents (id, peer_id, parent_session_id, name, role, model, brief, status, started_at, last_seen_at)
+                 VALUES (?1, 'codex', 'main', ?2, 'worker', 'astra', 'w', 'running', ?3, ?3)",
+                params![format!("codex:w{i}"), format!("worker-{i}"), now_s],
+            )
+            .unwrap();
+        }
+        let p3 = build_scheduling_poke_plan_at(&ws, &conn, SchedulingPokeKind::PacingSurplus, now, None).unwrap();
+        let c3 = p3.peers.iter().find(|p| p.peer_id == "codex").unwrap();
+        assert!(c3.watch_covered, "subs=2 + watches=4 should back off surplus pokes");
+        assert_eq!(c3.role, "balanced", "{}", c3.note);
+        assert!(build_soft_pacing_hint_at(&ws, &conn, "codex", now).unwrap().is_none());
+    }
+
+    #[test]
+    fn cross_claim_guards_and_claimable_list_protect_live_work_and_allow_unstarted_takeover() {
+        let dir = tempfile::tempdir().unwrap();
+        let toml = r#"[project]
+name = "cross-claim"
+state_dir = "peerswarm.state"
+master = "agy"
+
+[budget]
+pacing_poke_cooldown_mins = 30
+pacing_poke_min_surplus_pct = 5.0
+pacing_poke_idle_mins = 10
+
+[health]
+auto_nudge_on_mail = false
+
+[peers.agy]
+cli = "agy"
+vendor = "google"
+model = "gemini-4-neon-xhigh"
+plan_usd = 200
+
+[peers.claude]
+cli = "claude"
+vendor = "anthropic"
+model = "claude-opus-4-6"
+plan_usd = 200
+
+[peers.codex]
+cli = "codex"
+vendor = "openai"
+model = "gpt-6.3-astra"
+plan_usd = 500
+"#;
+        std::fs::write(dir.path().join("peerswarm.toml"), toml).unwrap();
+        let ws = Workspace::load_from_root(dir.path().to_path_buf()).unwrap();
+        std::fs::create_dir_all(&ws.work_dir).unwrap();
+        let conn = crate::db::open_workspace_db(&ws).unwrap();
+
+        let now = Utc::now();
+        let now_s = now.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let t10m = (now - chrono::Duration::minutes(10)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let t45m = (now - chrono::Duration::minutes(45)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let t75m = (now - chrono::Duration::minutes(75)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let reset_far = (now + chrono::Duration::hours(120)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+
+        conn.execute(
+            "UPDATE peers SET desired_state='running', schedule_state='active', status='idle', breaker_state='closed'",
+            [],
+        )
+        .unwrap();
+        // codex & claude FULL (non-donor); agy DONOR (3%).
+        conn.execute(
+            "UPDATE accounts SET weekly_remaining_pct=85.0, weekly_resets_at=?1, last_checked_at=?2 WHERE peer_id IN ('codex','claude')",
+            params![reset_far, now_s],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE accounts SET weekly_remaining_pct=3.0, weekly_resets_at=?1, last_checked_at=?2 WHERE peer_id='agy'",
+            params![reset_far, now_s],
+        )
+        .unwrap();
+
+        // #701: claude open, 10m old (within 30m grace) -> Blocked
+        conn.execute(
+            "INSERT INTO items (id, title, kind, status, priority, tier, owner_peer, labels, created_at, updated_at)
+             VALUES (701, 'Fresh claude open', 'feature', 'open', 'p1', 'standard', 'claude', '', ?1, ?1)",
+            params![t10m],
+        ).unwrap();
+        // #702: claude open, 45m old, 0 live work -> CrossClaim allowed!
+        conn.execute(
+            "INSERT INTO items (id, title, kind, status, priority, tier, owner_peer, labels, created_at, updated_at)
+             VALUES (702, 'Idle claude open', 'feature', 'open', 'p1', 'standard', 'claude', '', ?1, ?1)",
+            params![t45m],
+        ).unwrap();
+        // #703: agy (donor) open, 10m old -> CrossClaim allowed immediately!
+        conn.execute(
+            "INSERT INTO items (id, title, kind, status, priority, tier, owner_peer, labels, created_at, updated_at)
+             VALUES (703, 'Donor agy open', 'feature', 'open', 'p1', 'standard', 'agy', '', ?1, ?1)",
+            params![t10m],
+        ).unwrap();
+        // #704: claude in_progress, 45m idle (< 60m) -> Blocked
+        conn.execute(
+            "INSERT INTO items (id, title, kind, status, priority, tier, owner_peer, labels, created_at, updated_at)
+             VALUES (704, 'Recent claude in_progress', 'feature', 'in_progress', 'p1', 'standard', 'claude', '', ?1, ?1)",
+            params![t45m],
+        ).unwrap();
+        // #705: claude in_progress, 75m idle, 0 live work/worktrees -> CrossClaim allowed!
+        conn.execute(
+            "INSERT INTO items (id, title, kind, status, priority, tier, owner_peer, labels, created_at, updated_at)
+             VALUES (705, 'Abandoned claude in_progress', 'feature', 'in_progress', 'p1', 'standard', 'claude', '', ?1, ?1)",
+            params![t75m],
+        ).unwrap();
+        // #706: claude in_progress, 75m idle, BUT has a running subagent mentioning #706 -> Blocked!
+        conn.execute(
+            "INSERT INTO items (id, title, kind, status, priority, tier, owner_peer, labels, created_at, updated_at)
+             VALUES (706, 'Live subagent claude in_progress', 'feature', 'in_progress', 'p1', 'standard', 'claude', '', ?1, ?1)",
+            params![t75m],
+        ).unwrap();
+        conn.execute(
+            "INSERT INTO subagents (id, peer_id, parent_session_id, name, role, model, brief, status, started_at, last_seen_at)
+             VALUES ('claude:s706', 'claude', 'main', '#706 live worker', 'worker', 'opus', 'working on #706', 'running', ?1, ?1)",
+            params![now_s],
+        ).unwrap();
+        // #707: claude open, 75m idle, pinned `pin:claude` -> Blocked!
+        conn.execute(
+            "INSERT INTO items (id, title, kind, status, priority, tier, owner_peer, labels, created_at, updated_at)
+             VALUES (707, 'Pinned claude open', 'feature', 'open', 'p0', 'standard', 'claude', 'pin:claude', ?1, ?1)",
+            params![t75m],
+        ).unwrap();
+        // #708: agy (donor) in_progress, 45m idle (>= 30m donor threshold), 0 live work -> CrossClaim allowed!
+        conn.execute(
+            "INSERT INTO items (id, title, kind, status, priority, tier, owner_peer, labels, created_at, updated_at)
+             VALUES (708, 'Donor agy idle in_progress', 'feature', 'in_progress', 'p1', 'standard', 'agy', '', ?1, ?1)",
+            params![t45m],
+        ).unwrap();
+
+        let check = |id: i64| {
+            let it = crate::pm::get_item(&conn, id).unwrap();
+            check_cross_claim_eligibility(&ws, &conn, &it, "codex", now).unwrap()
+        };
+        assert!(matches!(check(701), CrossClaimDecision::Blocked { .. }), "#701 within 30m grace must block");
+        assert!(matches!(check(702), CrossClaimDecision::CrossClaim { ref prev_owner, .. } if prev_owner == "claude"));
+        assert!(matches!(check(703), CrossClaimDecision::CrossClaim { ref prev_owner, .. } if prev_owner == "agy"));
+        assert!(matches!(check(704), CrossClaimDecision::Blocked { .. }), "#704 <60m non-donor in_progress must block");
+        assert!(matches!(check(705), CrossClaimDecision::CrossClaim { ref prev_owner, .. } if prev_owner == "claude"));
+        assert!(matches!(check(706), CrossClaimDecision::Blocked { ref reason } if reason.contains("running subagent")));
+        assert!(matches!(check(707), CrossClaimDecision::Blocked { ref reason } if reason.contains("pinned")));
+        assert!(matches!(check(708), CrossClaimDecision::CrossClaim { ref prev_owner, .. } if prev_owner == "agy"));
+
+        // `list_claimable_items_for_peer` returns only the safely claimable items in priority/ownership order.
+        let claimable = list_claimable_items_for_peer(&ws, &conn, "codex", now, None).unwrap();
+        let got: Vec<(i64, String)> = claimable.iter().map(|c| (c.id, c.claim_kind.clone())).collect();
+        assert_eq!(
+            got,
+            vec![
+                (703, "donor_reclaimable".to_string()),
+                (702, "cross_claim_open".to_string()),
+                (705, "cross_claim_stalled".to_string()),
+                (708, "cross_claim_stalled".to_string()),
+            ],
+            "unexpected claimable list: {got:?}"
+        );
     }
 
     #[test]
