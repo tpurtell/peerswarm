@@ -696,7 +696,9 @@ pub(crate) fn probe_agy_cli_usage_for_account(
 }
 
 /// Out-of-band CLI quota refresh for an active `agy` peer (zero keystrokes, works whether idle
-/// or busy). Respects `AGY_CHECK_SECS` for automatic polls; manual pending refreshes bypass it.
+/// or busy). Respects `AGY_CHECK_SECS` normally, tightens to `LOW_QUOTA_REPROBE_SECS` (5m)
+/// when `<= 2%` left, or `QUOTA_EXHAUSTED_REPROBE_SECS` (2m) when the pane shows
+/// `quota_exhausted` before numerical depletion is confirmed; manual pending refreshes bypass it.
 pub fn probe_agy_active_cli_usage(
     ws: &Workspace,
     conn: &Connection,
@@ -709,7 +711,10 @@ pub fn probe_agy_active_cli_usage(
         return Ok(None);
     }
     let pending = has_pending_usage_refresh(conn, peer_id);
-    if !pending && meta_time_within(conn, &agy_check_key(peer_id), AGY_CHECK_SECS) {
+    let now = Utc::now();
+    let (cadence_secs, urgent) = active_usage_probe_cadence(ws, conn, peer_id, now);
+    let agy_cooldown = if urgent { cadence_secs } else { AGY_CHECK_SECS };
+    if !pending && meta_time_within_at(conn, &agy_check_key(peer_id), agy_cooldown, now) {
         return Ok(None);
     }
     let account_id = crate::accounts::active_account_id(conn, peer_id)?;
@@ -2931,10 +2936,54 @@ pub fn current_usage_probe_status(
     None
 }
 
+/// Fast re-probe cadence when a peer's pane reports `quota_exhausted` while its saved numerical
+/// reading has not yet confirmed `<= failover_below_pct`.
+const QUOTA_EXHAUSTED_REPROBE_SECS: i64 = 120;
+/// Tightened probe cadence while an active account is draining through its final 2% toward
+/// `failover_below_pct` (~0.5%) so automatic failover fires promptly instead of waiting 30m.
+const LOW_QUOTA_REPROBE_SECS: i64 = 300;
+const LOW_QUOTA_REPROBE_BELOW_PCT: f64 = 2.0;
+
+/// Compute `(effective_interval_secs, is_urgent_reprobe)` for `peer_id`'s active account.
+/// - `quota_exhausted` pane without numerical confirmation (`eff_rem > failover_below_pct`) -> 2m.
+/// - Active remaining in `(failover_below_pct, 2.0%]` -> 5m.
+/// - Otherwise (including already-confirmed exhausted accounts with no standby) -> normal 30m.
+fn active_usage_probe_cadence(
+    ws: &Workspace,
+    conn: &Connection,
+    peer_id: &str,
+    now: DateTime<Utc>,
+) -> (i64, bool) {
+    let base_interval = usage_probe_interval_secs(ws) as i64;
+    let failover_below = ws.config.budget.failover_below_pct;
+    let peer_status: Option<String> = conn
+        .query_row(
+            "SELECT status FROM peers WHERE id = ?1",
+            params![peer_id],
+            |r| r.get(0),
+        )
+        .optional()
+        .ok()
+        .flatten();
+    let active_acc = crate::accounts::list_accounts(conn, Some(peer_id))
+        .ok()
+        .and_then(|accs| accs.into_iter().find(|a| a.is_active));
+    let eff_rem = active_acc.as_ref().and_then(|a| effective_remaining(a, now));
+    if peer_status.as_deref() == Some("quota_exhausted")
+        && eff_rem.is_none_or(|r| r > failover_below)
+    {
+        return (base_interval.min(QUOTA_EXHAUSTED_REPROBE_SECS), true);
+    }
+    if eff_rem.is_some_and(|r| r > failover_below && r <= LOW_QUOTA_REPROBE_BELOW_PCT) {
+        return (base_interval.min(LOW_QUOTA_REPROBE_SECS), true);
+    }
+    (base_interval, false)
+}
+
 /// Returns true if `peer_id` is due for an automatic usage probe:
 /// - either an operator requested a refresh while the peer was busy (until fulfilled or cancelled), or
 /// - its active account has no observed quota timestamp (or the latest observed quota is older
-///   than `usage_probe_interval_secs`).
+///   than the active probe cadence: 30m normal, 5m when `<= 2%` left, 2m on unconfirmed `quota_exhausted`).
 /// Note: `agy`'s 24h tmux-interruption lock (`agy_sign_key`) gates ONLY interactive tmux `/usage`
 /// inside `peer_ready_for_usage_probe` / `probe_peer_usage`, never blocking zero-keystroke
 /// `agy usage --json`.
@@ -2944,7 +2993,12 @@ pub fn peer_usage_probe_due(ws: &Workspace, conn: &Connection, peer_id: &str, no
         return false;
     }
     let pending = has_pending_usage_refresh(conn, peer_id);
-    if peer_cfg.cli == "agy" && !pending && meta_time_within(conn, &agy_check_key(peer_id), AGY_CHECK_SECS) {
+    let (interval, urgent) = active_usage_probe_cadence(ws, conn, peer_id, now);
+    let agy_cooldown = if urgent { interval } else { AGY_CHECK_SECS };
+    if peer_cfg.cli == "agy"
+        && !pending
+        && meta_time_within_at(conn, &agy_check_key(peer_id), agy_cooldown, now)
+    {
         return false;
     }
     if pending {
@@ -2972,7 +3026,6 @@ pub fn peer_usage_probe_due(ws: &Workspace, conn: &Connection, peer_id: &str, no
     .into_iter()
     .flatten()
     .max();
-    let interval = usage_probe_interval_secs(ws) as i64;
     if let Some(observed_at) = latest_observed {
         return (now - observed_at).num_seconds() >= interval;
     }
@@ -14367,6 +14420,53 @@ esc to cancel           Gemini 4 Neon · high · 1 subagent(s) · AI Credits: 12
         assert!(peer_usage_probe_due(&ws, &conn, "codex", t0 + ChronoDuration::seconds(60)));
         clear_pending_usage_refresh(&conn, "codex").unwrap();
         assert!(!peer_usage_probe_due(&ws, &conn, "codex", t0 + ChronoDuration::seconds(60)));
+    }
+
+    #[test]
+    fn peer_usage_probe_due_accelerates_near_empty_and_unconfirmed_quota_exhausted() {
+        let tmp = tempfile::tempdir().unwrap();
+        let toml = "[project]\nname = \"test\"\nstate_dir = \"peerswarm.state\"\nmaster = \"agy\"\n\n[peers.agy]\ncli = \"agy\"\nvendor = \"google\"\nmodel = \"gemini-4-neon-xhigh\"\n\n[peers.claude]\ncli = \"claude\"\nvendor = \"anthropic\"\nmodel = \"opus\"\n";
+        std::fs::write(tmp.path().join("peerswarm.toml"), toml).unwrap();
+        let ws = crate::config::Workspace::load_from_root(tmp.path().to_path_buf()).unwrap();
+        std::fs::create_dir_all(&ws.work_dir).unwrap();
+        let conn = crate::db::open_workspace_db(&ws).unwrap();
+        let t0 = Utc.with_ymd_and_hms(2026, 12, 18, 12, 0, 0).unwrap();
+
+        // Default failover cutoff is now 0.5% (effective 0%).
+        assert!((ws.config.budget.failover_below_pct - 0.5).abs() < 1e-6);
+
+        // 1. Healthy quota (10%) stays on normal 30m cadence.
+        record_usage_snapshot_at(&conn, "claude", "default", &weekly(10.0, Some(t0)), observed_iso(t0)).unwrap();
+        conn.execute("UPDATE peers SET status = 'idle' WHERE id = 'claude'", []).unwrap();
+        assert!(!peer_usage_probe_due(&ws, &conn, "claude", t0 + ChronoDuration::seconds(360)));
+
+        // 2. Near-empty quota (1.5% in (0.5, 2.0]) tightens cadence to 5m (300s).
+        record_usage_snapshot_at(&conn, "claude", "default", &weekly(1.5, Some(t0)), observed_iso(t0)).unwrap();
+        assert!(!peer_usage_probe_due(&ws, &conn, "claude", t0 + ChronoDuration::seconds(240)));
+        assert!(peer_usage_probe_due(&ws, &conn, "claude", t0 + ChronoDuration::seconds(301)));
+
+        // 3. Pane hits `quota_exhausted` while numerical reading is still > 0.5% -> 2m (120s) fast re-probe!
+        conn.execute("UPDATE peers SET status = 'quota_exhausted' WHERE id = 'claude'", []).unwrap();
+        assert!(!peer_usage_probe_due(&ws, &conn, "claude", t0 + ChronoDuration::seconds(60)));
+        assert!(peer_usage_probe_due(&ws, &conn, "claude", t0 + ChronoDuration::seconds(121)));
+
+        // 4. Once numerical reading confirms <= 0.5% (0.0%), even if status stays `quota_exhausted`
+        //    (e.g. no standby available), stop fast-probing and revert to normal 30m cadence!
+        record_usage_snapshot_at(&conn, "claude", "default", &weekly(0.0, Some(t0)), observed_iso(t0)).unwrap();
+        assert!(!peer_usage_probe_due(&ws, &conn, "claude", t0 + ChronoDuration::seconds(600)));
+        assert!(peer_usage_probe_due(&ws, &conn, "claude", t0 + ChronoDuration::seconds(usage_probe_interval_secs(&ws) as i64 + 1)));
+
+        // 5. Same fast cadence bypasses agy's 15m `AGY_CHECK_SECS` cooldown so zero-keystroke
+        //    `agy usage --json` confirms exhaustion within 2m / drains last 2% at 5m cadence.
+        record_usage_snapshot_at(&conn, "agy", "default", &weekly(1.2, Some(t0)), observed_iso(t0)).unwrap();
+        set_meta(&conn, &agy_check_key("agy"), &observed_iso(t0)).unwrap();
+        conn.execute("UPDATE peers SET status = 'idle' WHERE id = 'agy'", []).unwrap();
+        assert!(!peer_usage_probe_due(&ws, &conn, "agy", t0 + ChronoDuration::seconds(240)));
+        assert!(peer_usage_probe_due(&ws, &conn, "agy", t0 + ChronoDuration::seconds(301)));
+
+        conn.execute("UPDATE peers SET status = 'quota_exhausted' WHERE id = 'agy'", []).unwrap();
+        assert!(!peer_usage_probe_due(&ws, &conn, "agy", t0 + ChronoDuration::seconds(60)));
+        assert!(peer_usage_probe_due(&ws, &conn, "agy", t0 + ChronoDuration::seconds(121)));
     }
 
     #[test]

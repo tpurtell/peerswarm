@@ -633,7 +633,7 @@ pub fn evaluate_auto_failover(ws: &Workspace, conn: &Connection) -> Result<Vec<A
                 format!("auto-failover: {} confirmed depleted", active.account_id)
             } else {
                 format!(
-                    "auto-failover: {} at {:.1}% <= {:.0}% cutoff (immediate switch)",
+                    "auto-failover: {} at {:.1}% <= {:.1}% cutoff (immediate switch)",
                     active.account_id,
                     eff_rem.unwrap_or(0.0),
                     ws.config.budget.failover_below_pct

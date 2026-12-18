@@ -730,7 +730,7 @@ fn default_conserve_below_pct() -> f64 {
     5.0
 }
 fn default_failover_below_pct() -> f64 {
-    3.0
+    0.5
 }
 fn default_failover_cooldown_secs() -> u64 {
     1800
