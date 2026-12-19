@@ -12,6 +12,7 @@ pub mod completions;
 pub mod config;
 pub mod context;
 pub mod db;
+pub mod docker_teardown;
 mod ephemeral;
 pub mod exclusive_hosts;
 pub mod gc;

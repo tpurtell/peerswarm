@@ -5606,6 +5606,33 @@ if [[ "$REMOTE_CMD" == *"systemctl --user show "* ]]; then
     exit 0
 fi
 
+if [[ "$REMOTE_CMD" == *"PEERSWARM_DOCKER_TEARDOWN"* ]]; then
+    SLOTS="$(held_slots)"
+    printf 'DOCKER_TEARDOWN_CALLED host=%s held_slots=%s\n' "$HOST" "$SLOTS" >> "$MOCK_DIR/stop_events.log"
+    if [ -f "$MOCK_DIR/docker_teardown_still_running" ]; then
+        echo "PEERSWARM_DOCKER_TEARDOWN=STILL_RUNNING ids=111111111111" >&2
+        exit 1
+    fi
+    if [ -f "$MOCK_DIR/docker_teardown_error" ]; then
+        echo "PEERSWARM_DOCKER_TEARDOWN=ERROR docker ps (job_id) failed" >&2
+        exit 1
+    fi
+    if [ -f "$MOCK_DIR/docker_teardown_real_exec" ]; then
+        PATH="$MOCK_DIR/docker-bin:$PATH" bash -c "$REMOTE_CMD"
+        RC=$?
+        SLOTS_AFTER="$(held_slots)"
+        printf 'DOCKER_TEARDOWN_DONE host=%s held_slots=%s rc=%s\n' "$HOST" "$SLOTS_AFTER" "$RC" >> "$MOCK_DIR/stop_events.log"
+        exit "$RC"
+    fi
+    if [ -f "$MOCK_DIR/docker_teardown_delay_secs" ]; then
+        sleep "$(cat "$MOCK_DIR/docker_teardown_delay_secs")"
+    fi
+    SLOTS_AFTER="$(held_slots)"
+    printf 'DOCKER_TEARDOWN_DONE host=%s held_slots=%s rc=0\n' "$HOST" "$SLOTS_AFTER" >> "$MOCK_DIR/stop_events.log"
+    echo "PEERSWARM_DOCKER_TEARDOWN=CLEAR"
+    exit 0
+fi
+
 if [[ "$REMOTE_CMD" == cat\ * ]]; then
     if [ -f "$MOCK_DIR/remote_exit_code" ]; then
         cat "$MOCK_DIR/remote_exit_code"
@@ -6591,6 +6618,365 @@ fn test_remote_durable_job_failed_stop_and_unavailable_systemd_keep_lease_fenced
         assert!(wait_heal.status.success());
         assert_eq!(query_resource_entry(&ws, &mut conn, "seed-a").held_slots, 0);
     }
+}
+
+#[test]
+fn test_item1018_remote_job_stop_stops_and_waits_for_labelled_docker_containers_before_lease_release() {
+    let (_tmp, root) = setup_temp_repo();
+    let ws = Workspace::discover(Some(&root)).unwrap();
+    state::init_workspace(&ws, true).unwrap();
+    let mut conn = open_workspace_db(&ws).unwrap();
+    let bin = bin_path();
+    let (mock_dir, mock_path) = setup_mock_ssh(&root, &bin, "seed-a");
+
+    std::fs::write(mock_dir.join("hold_remote"), "1").unwrap();
+    let run_out = Command::new(&bin)
+        .env("PATH", &mock_path)
+        .args([
+            "--root",
+            root.to_str().unwrap(),
+            "--json",
+            "job",
+            "run",
+            "--name",
+            "item1018-remote-docker",
+            "--peer",
+            "claude",
+            "--host",
+            "seed-a",
+            "--locks",
+            "seed-a",
+            "--exclusive",
+            "--",
+            "sleep",
+            "300",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        run_out.status.success(),
+        "job run failed: {}",
+        String::from_utf8_lossy(&run_out.stderr)
+    );
+    let rec: peerswarm::models::JobRecord = serde_json::from_slice(&run_out.stdout).unwrap();
+    wait_for_file(&mock_dir.join("remote_running"), 10);
+    assert_eq!(query_resource_entry(&ws, &mut conn, "seed-a").held_slots, 2);
+
+    // Enqueue a competing waiter (`codex`) right behind `claude` (mirrors #28095 -> codex #35737).
+    let codex_ready = root.join("codex-waiter-ready.json");
+    let mut codex_waiter = Command::new(&bin)
+        .args([
+            "--root",
+            root.to_str().unwrap(),
+            "resource",
+            "hold",
+            "--locks",
+            "seed-a",
+            "--owner",
+            "codex",
+            "--wait",
+            "30",
+            "--ready-file",
+            codex_ready.to_str().unwrap(),
+        ])
+        .spawn()
+        .unwrap();
+    // Wait until codex is visibly queued behind claude's exclusive hold.
+    let q_dl = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < q_dl {
+        if !query_resource_entry(&ws, &mut conn, "seed-a").queued.is_empty() {
+            break;
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+    assert!(
+        !query_resource_entry(&ws, &mut conn, "seed-a").queued.is_empty(),
+        "codex waiter must be queued before job stop"
+    );
+    assert!(!codex_ready.exists(), "codex must not hold lease while claude job is active");
+
+    // Wire real `docker_teardown.sh` execution against a mock remote `docker` binary hosting:
+    // - cid_jid: labelled ONLY with io.peerswarm.job_id=<rec.id>, ignores `stop`, killed by `kill` + `wait`
+    // - cid_unit: labelled ONLY with io.peerswarm.unit=<rec.unit_name>, exits on `stop` + `wait`
+    // - cid_foreign: foreign workspace with same numeric job_id -> must never be stopped/killed
+    let docker_bin = mock_dir.join("docker-bin");
+    let docker_state = mock_dir.join("docker-state");
+    std::fs::create_dir_all(&docker_bin).unwrap();
+    std::fs::create_dir_all(&docker_state).unwrap();
+    let docker_log = docker_state.join("docker.log");
+    let cid_jid = "1".repeat(64);
+    let cid_unit = "2".repeat(64);
+    let cid_foreign = "3".repeat(64);
+    let foreign_ws = "f".repeat(64);
+
+    let mock_docker_path = docker_bin.join("docker");
+    std::fs::write(
+        &mock_docker_path,
+        format!(
+            r#"#!/usr/bin/env bash
+set -uo pipefail
+PS_BIN={ps_bin}
+PS_ROOT={ps_root}
+STATE={state}
+LOG={log}
+CODEX_READY={codex_ready}
+
+held_slots() {{
+    "$PS_BIN" --root "$PS_ROOT" --json resource status 2>/dev/null | python3 -c "import json,sys; d=json.load(sys.stdin); rs=[r['held_slots'] for r in d['resources'] if r['name']=='seed-a']; print(rs[0] if rs else -1)" 2>/dev/null || echo -1
+}}
+
+[[ "${{1:-}}" == "--host" && "${{2:-}}" == "unix:///var/run/docker.sock" ]] || exit 71
+shift 2
+sub="$1"; shift
+case "$sub" in
+  ps)
+    filter=""
+    while [ $# -gt 0 ]; do
+      if [ "$1" = "--filter" ]; then filter="$2"; shift 2; else shift; fi
+    done
+    if [ "$filter" = "label=io.peerswarm.job_id={job_id}" ]; then
+      [ ! -f "$STATE/killed_{cid_jid}" ] && echo "{cid_jid}" || true
+      echo "{cid_foreign}"
+    elif [ "$filter" = "label=io.peerswarm.unit={unit_name}" ]; then
+      [ ! -f "$STATE/stopped_{cid_unit}" ] && echo "{cid_unit}" || true
+    fi
+    ;;
+  inspect)
+    target="${{@: -1}}"
+    case "$target" in
+      {cid_jid})
+        echo "{cid_jid}|||{job_id}|||no|true"
+        ;;
+      {cid_unit})
+        echo "{cid_unit}||||{unit_name}||no|true"
+        ;;
+      {cid_foreign})
+        echo "{cid_foreign}|ephemeral-job|{foreign_ws}|{job_id}|other.service||no|true"
+        ;;
+      *) exit 1 ;;
+    esac
+    ;;
+  stop)
+    target="${{@: -1}}"
+    slots="$(held_slots)"
+    cready=0; [ -f "$CODEX_READY" ] && cready=1
+    printf 'STOP target=%s held_slots=%s codex_ready=%s\n' "$target" "$slots" "$cready" >> "$LOG"
+    if [ "$target" = "{cid_jid}" ]; then
+      # Simulate stubborn container that survives `docker stop` -> must trigger `docker kill`
+      sleep 0.15
+      exit 1
+    fi
+    touch "$STATE/stopped_$target"
+    exit 0
+    ;;
+  kill)
+    target="${{@: -1}}"
+    slots="$(held_slots)"
+    cready=0; [ -f "$CODEX_READY" ] && cready=1
+    printf 'KILL target=%s held_slots=%s codex_ready=%s\n' "$target" "$slots" "$cready" >> "$LOG"
+    touch "$STATE/killed_$target"
+    exit 0
+    ;;
+  wait)
+    target="${{@: -1}}"
+    sleep 0.15
+    slots="$(held_slots)"
+    cready=0; [ -f "$CODEX_READY" ] && cready=1
+    printf 'WAIT target=%s held_slots=%s codex_ready=%s\n' "$target" "$slots" "$cready" >> "$LOG"
+    exit 0
+    ;;
+  *) exit 72 ;;
+esac
+"#,
+            ps_bin = tmux::shell_quote(&bin.display().to_string()),
+            ps_root = tmux::shell_quote(&root.display().to_string()),
+            state = tmux::shell_quote(&docker_state.display().to_string()),
+            log = tmux::shell_quote(&docker_log.display().to_string()),
+            codex_ready = tmux::shell_quote(&codex_ready.display().to_string()),
+            job_id = rec.id,
+            unit_name = rec.unit_name,
+            cid_jid = cid_jid,
+            cid_unit = cid_unit,
+            cid_foreign = cid_foreign,
+            foreign_ws = foreign_ws,
+        ),
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&mock_docker_path, std::fs::Permissions::from_mode(0o755))
+            .unwrap();
+    }
+    std::fs::write(mock_dir.join("docker_teardown_real_exec"), "1").unwrap();
+
+    let stop_out = Command::new(&bin)
+        .env("PATH", &mock_path)
+        .env("PEERSWARM_REMOTE_STOP_GRACE_SECS", "15")
+        .args([
+            "--root",
+            root.to_str().unwrap(),
+            "--json",
+            "job",
+            "stop",
+            &rec.id.to_string(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        stop_out.status.success(),
+        "job stop failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&stop_out.stdout),
+        String::from_utf8_lossy(&stop_out.stderr)
+    );
+    let stopped_rec: peerswarm::models::JobRecord = serde_json::from_slice(&stop_out.stdout).unwrap();
+    assert_eq!(stopped_rec.status, "stopped");
+
+    // Now that claude's containers exited and lease was released, codex waiter MUST acquire the lease!
+    wait_for_file(&codex_ready, 10);
+    let _ = codex_waiter.kill();
+    let _ = codex_waiter.wait();
+
+    // Verify exact ordering: systemd stop -> docker stop/kill/wait (ALL while held_slots=2 & codex_ready=0!) -> lease release!
+    let stop_events = std::fs::read_to_string(mock_dir.join("stop_events.log")).unwrap();
+    let unit_stop_pos = stop_events
+        .find("STOP_DONE host=seed-a held_slots=2")
+        .expect("expected remote systemd stop while lease held");
+    let docker_call_pos = stop_events
+        .find("DOCKER_TEARDOWN_CALLED host=seed-a held_slots=2")
+        .expect("expected remote docker teardown while lease held");
+    let docker_done_pos = stop_events
+        .find("DOCKER_TEARDOWN_DONE host=seed-a held_slots=2 rc=0")
+        .expect("expected lease still held until remote docker teardown returned rc=0");
+    assert!(
+        unit_stop_pos < docker_call_pos && docker_call_pos < docker_done_pos,
+        "expected unit stop -> docker teardown -> lease release order:\n{stop_events}"
+    );
+
+    let dlog = std::fs::read_to_string(&docker_log).unwrap();
+    assert!(
+        dlog.contains(&format!("STOP target={cid_jid} held_slots=2 codex_ready=0")),
+        "docker stop on job_id container must run before lease release to codex:\n{dlog}"
+    );
+    assert!(
+        dlog.contains(&format!("KILL target={cid_jid} held_slots=2 codex_ready=0")),
+        "docker kill fallback on stubborn container must run before lease release to codex:\n{dlog}"
+    );
+    assert!(
+        dlog.contains(&format!("WAIT target={cid_jid} held_slots=2 codex_ready=0")),
+        "docker wait on job_id container must finish before lease release to codex:\n{dlog}"
+    );
+    assert!(
+        dlog.contains(&format!("STOP target={cid_unit} held_slots=2 codex_ready=0"))
+            && dlog.contains(&format!("WAIT target={cid_unit} held_slots=2 codex_ready=0")),
+        "fallback unit-labelled container must be stopped & waited before lease release:\n{dlog}"
+    );
+    assert!(
+        !dlog.contains(&cid_foreign),
+        "foreign workspace container MUST NEVER be stopped/killed/waited:\n{dlog}"
+    );
+}
+
+#[test]
+fn test_item1018_remote_job_stop_fences_lease_when_container_remains_running_or_docker_errors() {
+    use peerswarm::jobs;
+
+    let (_tmp, root) = setup_temp_repo();
+    let ws = Workspace::discover(Some(&root)).unwrap();
+    state::init_workspace(&ws, true).unwrap();
+    let mut conn = open_workspace_db(&ws).unwrap();
+    let bin = bin_path();
+    let (mock_dir, mock_path) = setup_mock_ssh(&root, &bin, "seed-a");
+
+    std::fs::write(mock_dir.join("hold_remote"), "1").unwrap();
+    let run_out = Command::new(&bin)
+        .env("PATH", &mock_path)
+        .args([
+            "--root",
+            root.to_str().unwrap(),
+            "--json",
+            "job",
+            "run",
+            "--name",
+            "item1018-fenced-ctr",
+            "--peer",
+            "claude",
+            "--host",
+            "seed-a",
+            "--locks",
+            "seed-a",
+            "--exclusive",
+            "--",
+            "sleep",
+            "300",
+        ])
+        .output()
+        .unwrap();
+    assert!(run_out.status.success());
+    let rec: peerswarm::models::JobRecord = serde_json::from_slice(&run_out.stdout).unwrap();
+    wait_for_file(&mock_dir.join("remote_running"), 10);
+
+    // Remote systemd unit stops cleanly, BUT a labelled Docker container refuses to exit!
+    std::fs::write(mock_dir.join("docker_teardown_still_running"), "1").unwrap();
+    let stop_fail = Command::new(&bin)
+        .env("PATH", &mock_path)
+        .env("PEERSWARM_REMOTE_STOP_GRACE_SECS", "5")
+        .args(["--root", root.to_str().unwrap(), "job", "stop", &rec.id.to_string()])
+        .output()
+        .unwrap();
+    assert!(
+        !stop_fail.status.success(),
+        "job stop MUST fail closed when a labelled remote container stays running! stdout={}",
+        String::from_utf8_lossy(&stop_fail.stdout)
+    );
+
+    let mid = jobs::get_job(&conn, rec.id).unwrap();
+    assert_eq!(mid.status, "running", "job must remain non-terminal while container is alive");
+    assert_eq!(mid.remote_phase.as_deref(), Some("reconciling"));
+    let _ = peerswarm::resource::reap_dead_tickets(&ws, &mut conn).unwrap();
+    assert_eq!(
+        query_resource_entry(&ws, &mut conn, "seed-a").held_slots,
+        2,
+        "coordinator lease MUST remain fenced while remote container is still running"
+    );
+
+    // Periodic reconciliation (`job list --probe-remotes`) while container is still running OR Docker errors
+    // MUST NOT release the fence!
+    for flag in ["docker_teardown_still_running", "docker_teardown_error"] {
+        let _ = std::fs::remove_file(mock_dir.join("docker_teardown_still_running"));
+        let _ = std::fs::remove_file(mock_dir.join("docker_teardown_error"));
+        std::fs::write(mock_dir.join(flag), "1").unwrap();
+        let probe = Command::new(&bin)
+            .env("PATH", &mock_path)
+            .args(["--root", root.to_str().unwrap(), "job", "list", "--probe-remotes"])
+            .output()
+            .unwrap();
+        assert!(probe.status.success());
+        assert_eq!(
+            query_resource_entry(&ws, &mut conn, "seed-a").held_slots,
+            2,
+            "reconciler MUST keep lease fenced under {flag}"
+        );
+    }
+
+    // Clear container failure -> retry `job stop` confirms remote containers clear and releases lease!
+    let _ = std::fs::remove_file(mock_dir.join("docker_teardown_still_running"));
+    let _ = std::fs::remove_file(mock_dir.join("docker_teardown_error"));
+    let stop_ok = Command::new(&bin)
+        .env("PATH", &mock_path)
+        .env("PEERSWARM_REMOTE_STOP_GRACE_SECS", "5")
+        .args(["--root", root.to_str().unwrap(), "--json", "job", "stop", &rec.id.to_string()])
+        .output()
+        .unwrap();
+    assert!(
+        stop_ok.status.success(),
+        "retry job stop after container clear should succeed: stderr={}",
+        String::from_utf8_lossy(&stop_ok.stderr)
+    );
+    let done: peerswarm::models::JobRecord = serde_json::from_slice(&stop_ok.stdout).unwrap();
+    assert_eq!(done.status, "stopped");
+    assert_eq!(done.remote_phase.as_deref(), Some("terminal"));
+    assert_eq!(query_resource_entry(&ws, &mut conn, "seed-a").held_slots, 0);
 }
 
 /// Capture the real dispatch transaction, let the mock and its local supervisor finish normally,
@@ -12499,6 +12885,10 @@ case "${{HOME:-}}" in
     /tmp/*|"$LOG_DIR"*) ;;
     *) export HOME="$MOCK_HOME" ;;
 esac
+if [[ "$REMOTE_CMD" == *"PEERSWARM_DOCKER_TEARDOWN"* ]]; then
+    echo "PEERSWARM_DOCKER_TEARDOWN=CLEAR"
+    exit 0
+fi
 export PATH="$MOCK_BIN:/usr/bin:/bin"
 if [ "$NO_STDIN" = "1" ]; then
     exec bash -c "$REMOTE_CMD" </dev/null
@@ -24152,6 +24542,11 @@ if [[ "$REMOTE_CMD" == *"systemctl --user stop "* ]]; then
     exit 0
 fi
 
+if [[ "$REMOTE_CMD" == *"PEERSWARM_DOCKER_TEARDOWN"* ]]; then
+    echo "PEERSWARM_DOCKER_TEARDOWN=CLEAR"
+    exit 0
+fi
+
 if [[ "$REMOTE_CMD" == *"FENCED_QUIESCENT"* ]]; then
     echo "FENCED_QUIESCENT"
     exit 0
@@ -25413,6 +25808,10 @@ if [[ "$REMOTE_CMD" == *"PEERSWARM_LAYOUT_PROBE"* ]]; then
 fi
 if [[ "$REMOTE_CMD" == *"systemctl --user show "* ]]; then
     printf 'LoadState=not-found\nActiveState=inactive\nSubState=dead\n'
+    exit 0
+fi
+if [[ "$REMOTE_CMD" == *"PEERSWARM_DOCKER_TEARDOWN"* ]]; then
+    echo "PEERSWARM_DOCKER_TEARDOWN=CLEAR"
     exit 0
 fi
 if [[ "$REMOTE_CMD" == *"FENCED_QUIESCENT"* ]]; then

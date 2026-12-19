@@ -1683,31 +1683,55 @@ exit "$STATUS"
             RemoteDirectComplete::Running | RemoteDirectComplete::AlreadyTransitioned => {}
             RemoteDirectComplete::CancelRequested => {
                 // `stop_job` arrived while SSH launch was in-flight: stop the just-started remote
-                // unit immediately before leaving `'dispatching'`.
+                // unit and any labelled Docker containers immediately before leaving `'dispatching'`.
                 let stop_grace = Duration::from_secs(configured_remote_stop_grace_secs());
+                let stop_deadline = Instant::now() + stop_grace;
                 match stop_and_verify_remote_unit(&host, &unit_name, stop_grace) {
                     RemoteUnitCheck::ConfirmedEnded { .. } => {
-                        let tx = ImmediateTx::begin(conn)?;
-                        let now = now_iso();
-                        conn.execute(
-                            "UPDATE jobs
-                                SET status = 'stopped',
-                                    finished_at = COALESCE(finished_at, ?1),
-                                    last_checked_at = ?1
-                              WHERE id = ?2 AND status = 'dispatching'",
-                            params![now, job_id],
-                        )?;
-                        tx.commit()?;
-                        let _ = log_event(
-                            conn,
-                            "job.stop",
-                            "operator",
-                            &format!(
-                                "Stopped remote job #{job_id} '{slug}' ({unit_name}) canceled during dispatch"
-                            ),
-                            None,
-                        );
-                        bail!("job #{job_id} was canceled during remote dispatch and stopped cleanly");
+                        let ctr_deadline =
+                            stop_deadline.max(Instant::now() + Duration::from_secs(5).min(stop_grace));
+                        match crate::docker_teardown::stop_and_verify_remote_job_containers(
+                            ws,
+                            &host,
+                            job_id,
+                            &unit_name,
+                            ctr_deadline,
+                        ) {
+                            crate::docker_teardown::DockerTeardownCheck::ConfirmedClear { .. } => {
+                                let tx = ImmediateTx::begin(conn)?;
+                                let now = now_iso();
+                                conn.execute(
+                                    "UPDATE jobs
+                                        SET status = 'stopped',
+                                            finished_at = COALESCE(finished_at, ?1),
+                                            last_checked_at = ?1
+                                      WHERE id = ?2 AND status = 'dispatching'",
+                                    params![now, job_id],
+                                )?;
+                                tx.commit()?;
+                                let _ = log_event(
+                                    conn,
+                                    "job.stop",
+                                    "operator",
+                                    &format!(
+                                        "Stopped remote job #{job_id} '{slug}' ({unit_name}) canceled during dispatch"
+                                    ),
+                                    None,
+                                );
+                                bail!("job #{job_id} was canceled during remote dispatch and stopped cleanly");
+                            }
+                            other => {
+                                let tx = ImmediateTx::begin(conn)?;
+                                conn.execute(
+                                    "UPDATE jobs SET status = 'running', last_checked_at = ?1 WHERE id = ?2 AND status = 'dispatching'",
+                                    params![now_iso(), job_id],
+                                )?;
+                                tx.commit()?;
+                                bail!(
+                                    "job #{job_id} was canceled during remote dispatch and unit ended, but remote Docker container teardown returned {other:?}"
+                                );
+                            }
+                        }
                     }
                     other => {
                         // Remote unit could not be confirmed stopped -> promote to `'running'`
@@ -3203,6 +3227,7 @@ fn handle_remote_signal_stop(
         terminate_child_pgid(child, pgid, Duration::from_secs(3));
     }
 
+    let stop_deadline = Instant::now() + stop_grace;
     match stop_and_verify_remote_unit_fenced(
         host,
         remote_units_dir,
@@ -3211,26 +3236,52 @@ fn handle_remote_signal_stop(
         stop_grace,
     ) {
         RemoteUnitCheck::ConfirmedEnded { active_state } => {
-            eprintln!(
-                "[peerswarm-remote] fenced claim & confirmed remote unit {unit_name} on {host} ended ({active_state}); atomically finalizing and unfencing ticket #{ticket_seq}"
-            );
-            let cancel_req: bool = conn
-                .query_row(
-                    "SELECT cancel_requested FROM jobs WHERE id = ?1",
-                    params![job_id],
-                    |r| r.get::<_, i64>(0),
-                )
-                .map(|v| v != 0)
-                .unwrap_or(false);
-            let (status, exit_code) = if cancel_req {
-                ("stopped", (128 + sig) as i64)
-            } else if check_max_run_elapsed(conn, ticket_seq) {
-                ("failed", resource::EXIT_MAX_RUN_OVERRAN as i64)
-            } else {
-                ("failed", (128 + sig) as i64)
-            };
-            finalize_fenced_remote_job_atomic(ws, conn, job_id, Some(ticket_seq), status, exit_code)?;
-            Ok(128 + sig)
+            let ctr_deadline =
+                stop_deadline.max(Instant::now() + Duration::from_secs(5).min(stop_grace));
+            match crate::docker_teardown::stop_and_verify_remote_job_containers(
+                ws,
+                host,
+                job_id,
+                unit_name,
+                ctr_deadline,
+            ) {
+                crate::docker_teardown::DockerTeardownCheck::ConfirmedClear { detail } => {
+                    eprintln!(
+                        "[peerswarm-remote] fenced claim, confirmed remote unit {unit_name} on {host} ended ({active_state}), and confirmed remote containers clear ({detail}); atomically finalizing and unfencing ticket #{ticket_seq}"
+                    );
+                    let cancel_req: bool = conn
+                        .query_row(
+                            "SELECT cancel_requested FROM jobs WHERE id = ?1",
+                            params![job_id],
+                            |r| r.get::<_, i64>(0),
+                        )
+                        .map(|v| v != 0)
+                        .unwrap_or(false);
+                    let (status, exit_code) = if cancel_req {
+                        ("stopped", (128 + sig) as i64)
+                    } else if check_max_run_elapsed(conn, ticket_seq) {
+                        ("failed", resource::EXIT_MAX_RUN_OVERRAN as i64)
+                    } else {
+                        ("failed", (128 + sig) as i64)
+                    };
+                    finalize_fenced_remote_job_atomic(
+                        ws,
+                        conn,
+                        job_id,
+                        Some(ticket_seq),
+                        status,
+                        exit_code,
+                    )?;
+                    Ok(128 + sig)
+                }
+                other => {
+                    eprintln!(
+                        "[peerswarm-remote] WARNING: remote unit {unit_name} on {host} ended ({active_state}), but remote Docker container teardown NOT confirmed ({other:?}); keeping ticket #{ticket_seq} FENCED for reconciliation"
+                    );
+                    mark_remote_reconciling(conn, job_id, Some(ticket_seq));
+                    Ok(128 + sig)
+                }
+            }
         }
         other => {
             eprintln!(
@@ -3238,6 +3289,47 @@ fn handle_remote_signal_stop(
             );
             mark_remote_reconciling(conn, job_id, Some(ticket_seq));
             Ok(128 + sig)
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn confirm_remote_containers_and_finalize(
+    ws: &Workspace,
+    conn: &Connection,
+    job_id: i64,
+    ticket_seq: i64,
+    host: &str,
+    unit_name: &str,
+    status: &str,
+    final_code: i32,
+    stop_grace: Duration,
+) -> Result<i32> {
+    let ctr_deadline = Instant::now() + stop_grace;
+    match crate::docker_teardown::stop_and_verify_remote_job_containers(
+        ws,
+        host,
+        job_id,
+        unit_name,
+        ctr_deadline,
+    ) {
+        crate::docker_teardown::DockerTeardownCheck::ConfirmedClear { .. } => {
+            finalize_fenced_remote_job_atomic(
+                ws,
+                conn,
+                job_id,
+                Some(ticket_seq),
+                status,
+                final_code as i64,
+            )?;
+            Ok(final_code)
+        }
+        other => {
+            eprintln!(
+                "[peerswarm-remote] WARNING: remote Docker container teardown for job #{job_id} ({unit_name}) on {host} NOT confirmed ({other:?}); keeping ticket #{ticket_seq} FENCED for reconciliation"
+            );
+            mark_remote_reconciling(conn, job_id, Some(ticket_seq));
+            Ok(if final_code == 0 { 75 } else { final_code })
         }
     }
 }
@@ -3302,15 +3394,17 @@ fn resolve_remote_after_ssh_exit(
             } else {
                 ("failed", final_code)
             };
-            finalize_fenced_remote_job_atomic(
+            confirm_remote_containers_and_finalize(
                 ws,
                 conn,
                 job_id,
-                Some(ticket_seq),
+                ticket_seq,
+                host,
+                unit_name,
                 status,
-                final_code as i64,
-            )?;
-            Ok(final_code)
+                final_code,
+                stop_grace,
+            )
         }
         RemoteUnitCheck::StillActive { .. } => {
             // Remote unit or launcher is still running despite SSH exiting! Keep holding & polling.
@@ -3353,15 +3447,17 @@ fn resolve_remote_after_ssh_exit(
                         };
                         (st, c)
                     };
-                    finalize_fenced_remote_job_atomic(
+                    confirm_remote_containers_and_finalize(
                         ws,
                         conn,
                         job_id,
-                        Some(ticket_seq),
+                        ticket_seq,
+                        host,
+                        unit_name,
                         status,
-                        final_code as i64,
-                    )?;
-                    Ok(final_code)
+                        final_code,
+                        stop_grace,
+                    )
                 }
                 other => {
                     eprintln!(
@@ -3413,15 +3509,17 @@ fn resolve_remote_after_ssh_exit(
                         };
                         (st, c)
                     };
-                    finalize_fenced_remote_job_atomic(
+                    return confirm_remote_containers_and_finalize(
                         ws,
                         conn,
                         job_id,
-                        Some(ticket_seq),
+                        ticket_seq,
+                        host,
+                        unit_name,
                         status,
-                        final_code as i64,
-                    )?;
-                    return Ok(final_code);
+                        final_code,
+                        stop_grace,
+                    );
                 }
             }
             eprintln!(
@@ -3882,7 +3980,11 @@ pub(crate) fn run_ssh_bounded_strict_capped(
     run_ssh_bounded_capped_impl(host, remote_cmd, deadline, max_bytes, interrupt_flag, true)
 }
 
-fn run_ssh_bounded(host: &str, remote_cmd: &str, deadline: Instant) -> Option<std::process::Output> {
+pub(crate) fn run_ssh_bounded(
+    host: &str,
+    remote_cmd: &str,
+    deadline: Instant,
+) -> Option<std::process::Output> {
     if Instant::now() >= deadline {
         return None;
     }
@@ -4686,6 +4788,33 @@ fn reconcile_fenced_remote_job(
 
     match check {
         RemoteUnitCheck::ConfirmedEnded { active_state } => {
+            // Confirm any labelled Docker containers on the remote host are stopped & gone
+            // BEFORE unfencing/releasing the coordinator resource lease!
+            match crate::docker_teardown::stop_and_verify_remote_job_containers(
+                ws,
+                &job.host,
+                job.id,
+                &job.unit_name,
+                deadline,
+            ) {
+                crate::docker_teardown::DockerTeardownCheck::ConfirmedClear { .. } => {}
+                crate::docker_teardown::DockerTeardownCheck::StillRunning { reason } => {
+                    eprintln!(
+                        "[peerswarm-remote] reconcile job #{} on {}: remote Docker container(s) still running ({reason}); keeping lease fenced",
+                        job.id, job.host
+                    );
+                    mark_remote_reconciling(conn, job.id, job.ticket_seq);
+                    return Ok(ReconcileOutcome::PendingHostHealthy);
+                }
+                crate::docker_teardown::DockerTeardownCheck::Unknown { reason } => {
+                    eprintln!(
+                        "[peerswarm-remote] reconcile job #{} on {}: remote Docker container teardown unconfirmed ({reason}); keeping lease fenced",
+                        job.id, job.host
+                    );
+                    mark_remote_reconciling(conn, job.id, job.ticket_seq);
+                    return Ok(ReconcileOutcome::PendingHostUnreachable);
+                }
+            }
             // Strict overall deadline: never extend past `deadline`!
             let exit_dl = deadline.min(Instant::now() + Duration::from_secs(5));
             let remote_code =
@@ -5909,8 +6038,28 @@ pub fn stop_job(ws: &Workspace, conn: &Connection, target: &str) -> Result<JobRe
             if cur.status != "dispatching" && cur.status != "running" {
                 return Ok(cur);
             }
+            let stop_deadline = Instant::now() + remote_stop_grace;
             match stop_and_verify_remote_unit(&cur.host, &cur.unit_name, remote_stop_grace) {
                 RemoteUnitCheck::ConfirmedEnded { .. } => {
+                    let ctr_deadline = stop_deadline
+                        .max(Instant::now() + Duration::from_secs(5).min(remote_stop_grace));
+                    match crate::docker_teardown::stop_and_verify_remote_job_containers(
+                        ws,
+                        &cur.host,
+                        cur.id,
+                        &cur.unit_name,
+                        ctr_deadline,
+                    ) {
+                        crate::docker_teardown::DockerTeardownCheck::ConfirmedClear { .. } => {}
+                        other => {
+                            bail!(
+                                "stopped dispatching remote unit {} on {} for job #{}, but remote Docker container teardown could not be confirmed ({other:?})",
+                                cur.unit_name,
+                                cur.host,
+                                cur.id
+                            );
+                        }
+                    }
                     let tx = ImmediateTx::begin(conn)?;
                     let now = now_iso();
                     conn.execute(
@@ -6036,6 +6185,48 @@ pub fn stop_job(ws: &Workspace, conn: &Connection, target: &str) -> Result<JobRe
                 }
             }
             stop_result?;
+            if effective_exec_mode(&job) == "local" {
+                let ctr_deadline = local_stop_deadline.max(Instant::now() + Duration::from_secs(15));
+                match crate::docker_teardown::stop_and_verify_local_job_containers(
+                    ws,
+                    job.id,
+                    &job.unit_name,
+                    ctr_deadline,
+                ) {
+                    crate::docker_teardown::DockerTeardownCheck::ConfirmedClear { .. } => {}
+                    crate::docker_teardown::DockerTeardownCheck::StillRunning { reason } => {
+                        bail!(
+                            "stopped local supervisor for job #{} '{}' ({}), but job-owned Docker container(s) are still running: {reason}",
+                            job.id,
+                            job.name,
+                            job.unit_name
+                        );
+                    }
+                    crate::docker_teardown::DockerTeardownCheck::Unknown { reason } => {
+                        let has_hw_locks = serde_json::from_str::<Vec<String>>(&job.locks_json)
+                            .map(|locks| {
+                                locks.iter().any(|r| {
+                                    matches!(r.as_str(), "sparks" | "export-mem")
+                                        || r.starts_with("gpu")
+                                        || r.ends_with("-gpu")
+                                })
+                            })
+                            .unwrap_or(false);
+                        if has_hw_locks {
+                            bail!(
+                                "stopped local supervisor for job #{} '{}' ({}), but local Docker container teardown could not be confirmed: {reason}",
+                                job.id,
+                                job.name,
+                                job.unit_name
+                            );
+                        }
+                        eprintln!(
+                            "peerswarm job stop: warning: local Docker container check for CPU-only/lockless job #{} could not be confirmed ({reason})",
+                            job.id
+                        );
+                    }
+                }
+            }
             let now = now_iso();
             conn.execute(
                 "UPDATE jobs
@@ -6077,8 +6268,28 @@ pub fn stop_job(ws: &Workspace, conn: &Connection, target: &str) -> Result<JobRe
             get_job(conn, job.id)
         }
         StopPlan::StopDirectRemote { job } => {
+            let stop_deadline = Instant::now() + remote_stop_grace;
             match stop_and_verify_remote_unit(&job.host, &job.unit_name, remote_stop_grace) {
                 RemoteUnitCheck::ConfirmedEnded { .. } => {
+                    let ctr_deadline = stop_deadline
+                        .max(Instant::now() + Duration::from_secs(5).min(remote_stop_grace));
+                    match crate::docker_teardown::stop_and_verify_remote_job_containers(
+                        ws,
+                        &job.host,
+                        job.id,
+                        &job.unit_name,
+                        ctr_deadline,
+                    ) {
+                        crate::docker_teardown::DockerTeardownCheck::ConfirmedClear { .. } => {}
+                        other => {
+                            bail!(
+                                "stopped remote unit {} on {} for job #{}, but remote Docker container teardown could not be confirmed ({other:?})",
+                                job.unit_name,
+                                job.host,
+                                job.id
+                            );
+                        }
+                    }
                     let now = now_iso();
                     conn.execute(
                         "UPDATE jobs

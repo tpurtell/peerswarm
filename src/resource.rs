@@ -10,7 +10,7 @@ use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde::Serialize;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::os::fd::AsRawFd;
-use std::os::unix::process::CommandExt;
+use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::sync::atomic::{AtomicI32, Ordering};
@@ -730,7 +730,7 @@ fn is_provisional_teardown_fence(fenced_job_id: Option<i64>, fence_reason: Optio
 }
 
 fn resource_requires_fail_closed_teardown(res: &str) -> bool {
-    matches!(res, "sparks" | "export-mem") || res.starts_with("gpu")
+    matches!(res, "sparks" | "export-mem") || res.starts_with("gpu") || res.ends_with("-gpu")
 }
 
 #[derive(Debug, Clone)]
@@ -4060,6 +4060,121 @@ fn run_bounded_docker_stop(
     Ok(DockerStopOutcome::Attempted(res))
 }
 
+/// Issue a bounded `docker kill <target>` fallback after re-verifying ticket ownership.
+fn run_bounded_docker_kill(
+    target: &str,
+    ssh_host: Option<&str>,
+    pin_local_socket: bool,
+    deadline: Instant,
+    ownership: Option<TicketOwnership<'_>>,
+    tools: &TeardownTools,
+) -> std::result::Result<DockerStopOutcome, String> {
+    if let Some(own) = ownership {
+        if !own.is_still_held()? {
+            return Ok(DockerStopOutcome::OwnershipLost);
+        }
+    }
+    let kill_deadline = deadline.min(Instant::now() + Duration::from_secs(5));
+    let res = if let Some(host) = ssh_host {
+        let remote_cmd = ["docker", "kill", target]
+            .into_iter()
+            .map(crate::tmux::shell_quote)
+            .collect::<Vec<_>>()
+            .join(" ");
+        run_teardown_cmd_bounded(
+            &tools.ssh_bin,
+            &[
+                "-n",
+                "-o",
+                "BatchMode=yes",
+                "-o",
+                "ConnectTimeout=5",
+                "--",
+                host,
+                &remote_cmd,
+            ],
+            false,
+            tools.path_override.as_deref(),
+            kill_deadline,
+        )
+    } else if pin_local_socket {
+        run_teardown_cmd_bounded(
+            &tools.docker_bin,
+            &["--host", "unix:///var/run/docker.sock", "kill", target],
+            true,
+            tools.path_override.as_deref(),
+            kill_deadline,
+        )
+    } else {
+        run_teardown_cmd_bounded(
+            &tools.docker_bin,
+            &["kill", target],
+            false,
+            tools.path_override.as_deref(),
+            kill_deadline,
+        )
+    };
+    Ok(DockerStopOutcome::Attempted(res))
+}
+
+/// Issue a bounded `docker wait <target>` so the container process exits before lease release.
+/// Non-zero exit (e.g. already removed by `--rm`) is tolerated; callers confirm absence via `docker ps`.
+fn run_bounded_docker_wait(
+    target: &str,
+    ssh_host: Option<&str>,
+    pin_local_socket: bool,
+    deadline: Instant,
+    ownership: Option<TicketOwnership<'_>>,
+    tools: &TeardownTools,
+) -> std::result::Result<DockerStopOutcome, String> {
+    if let Some(own) = ownership {
+        if !own.is_still_held()? {
+            return Ok(DockerStopOutcome::OwnershipLost);
+        }
+    }
+    let wait_deadline = deadline.min(Instant::now() + Duration::from_secs(DOCKER_STOP_GRACE_MAX_SECS));
+    let res = if let Some(host) = ssh_host {
+        let remote_cmd = ["docker", "wait", target]
+            .into_iter()
+            .map(crate::tmux::shell_quote)
+            .collect::<Vec<_>>()
+            .join(" ");
+        run_teardown_cmd_bounded(
+            &tools.ssh_bin,
+            &[
+                "-n",
+                "-o",
+                "BatchMode=yes",
+                "-o",
+                "ConnectTimeout=5",
+                "--",
+                host,
+                &remote_cmd,
+            ],
+            false,
+            tools.path_override.as_deref(),
+            wait_deadline,
+        )
+    } else if pin_local_socket {
+        run_teardown_cmd_bounded(
+            &tools.docker_bin,
+            &["--host", "unix:///var/run/docker.sock", "wait", target],
+            true,
+            tools.path_override.as_deref(),
+            wait_deadline,
+        )
+    } else {
+        run_teardown_cmd_bounded(
+            &tools.docker_bin,
+            &["wait", target],
+            false,
+            tools.path_override.as_deref(),
+            wait_deadline,
+        )
+    };
+    Ok(DockerStopOutcome::Attempted(res))
+}
+
 fn owned_local_gpu_indices(
     ws: &Workspace,
     allocated_slots: &BTreeMap<String, Vec<i64>>,
@@ -4207,10 +4322,17 @@ fn is_hex64(s: &str) -> bool {
     s.len() == 64 && s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
-fn resolve_ephemeral_job_identity(
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ResolvedJobIdentity {
+    job_id: Option<i64>,
+    unit_name: Option<String>,
+    generation: Option<String>,
+}
+
+fn resolve_job_container_identity(
     conn: &Connection,
     ticket_seq: i64,
-) -> Option<(i64, String, String)> {
+) -> Option<ResolvedJobIdentity> {
     let recorded_job_id: Option<i64> = conn
         .query_row(
             "SELECT job_id FROM resource_tickets WHERE seq = ?1",
@@ -4220,31 +4342,45 @@ fn resolve_ephemeral_job_identity(
         .optional()
         .ok()
         .flatten()
-        .flatten();
+        .flatten()
+        .filter(|&id| id > 0);
     let job_id = recorded_job_id.or_else(|| {
         std::env::var("PEERSWARM_JOB_ID")
             .ok()
             .and_then(|s| s.trim().parse::<i64>().ok())
             .filter(|&id| id > 0)
-    })?;
-    let unit = conn
-        .query_row(
-            "SELECT unit_name FROM jobs WHERE id = ?1",
-            params![job_id],
-            |r| r.get::<_, String>(0),
-        )
-        .optional()
-        .ok()
-        .flatten()
-        .filter(|u| !u.trim().is_empty())
+    });
+    let unit_name = job_id
+        .and_then(|jid| {
+            conn.query_row(
+                "SELECT unit_name FROM jobs WHERE id = ?1",
+                params![jid],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()
+            .ok()
+            .flatten()
+            .map(|u| u.trim().to_string())
+            .filter(|u| !u.is_empty())
+        })
         .or_else(|| {
             std::env::var("PEERSWARM_JOB_UNIT")
                 .ok()
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty())
-        })?;
-    let gen = crate::ephemeral::generation(&unit)?.to_string();
-    Some((job_id, unit, gen))
+        });
+    if job_id.is_none() && unit_name.is_none() {
+        return None;
+    }
+    let generation = unit_name
+        .as_deref()
+        .and_then(crate::ephemeral::generation)
+        .map(str::to_string);
+    Some(ResolvedJobIdentity {
+        job_id,
+        unit_name,
+        generation,
+    })
 }
 
 enum EphemeralListOutcome {
@@ -4257,7 +4393,7 @@ enum EphemeralInspectOutcome {
     OwnershipLost,
     SkippedDockerUnavailable,
     AlreadyGone,
-    ForeignTicket,
+    Foreign,
     Owned { running: bool },
 }
 
@@ -4271,9 +4407,35 @@ fn requires_fail_closed_docker_teardown(ctx: &TeardownContext<'_>) -> bool {
         .any(|r| resource_requires_fail_closed_teardown(r))
 }
 
+#[cfg(test)]
 fn stop_and_confirm_ephemeral_containers(
     ws_id: &str,
     job_identity: Option<&(i64, String, String)>,
+    ticket_seq: i64,
+    deadline: Instant,
+    fail_closed_on_docker_err: bool,
+    ownership: TicketOwnership<'_>,
+    tools: &TeardownTools,
+) -> std::result::Result<(), String> {
+    let resolved = job_identity.map(|(jid, unit, gen)| ResolvedJobIdentity {
+        job_id: (*jid > 0).then_some(*jid),
+        unit_name: (!unit.trim().is_empty()).then_some(unit.clone()),
+        generation: (!gen.trim().is_empty()).then_some(gen.clone()),
+    });
+    stop_and_confirm_labelled_job_containers(
+        ws_id,
+        resolved.as_ref(),
+        ticket_seq,
+        deadline,
+        fail_closed_on_docker_err,
+        ownership,
+        tools,
+    )
+}
+
+fn stop_and_confirm_labelled_job_containers(
+    ws_id: &str,
+    job_identity: Option<&ResolvedJobIdentity>,
     ticket_seq: i64,
     deadline: Instant,
     fail_closed_on_docker_err: bool,
@@ -4287,25 +4449,31 @@ fn stop_and_confirm_ephemeral_containers(
     let ticket_seq_str = ticket_seq.to_string();
     let ps_format = "{{.ID}}|{{.Label \"io.peerswarm.ticket_seq\"}}";
     let mut query_filters: Vec<Vec<String>> = Vec::new();
-    if let Some((jid, unit, gen)) = job_identity {
-        query_filters.push(vec![
-            "--host".into(),
-            "unix:///var/run/docker.sock".into(),
-            "ps".into(),
-            "--no-trunc".into(),
-            "--filter".into(),
-            "label=io.peerswarm.managed=ephemeral-job".into(),
-            "--filter".into(),
-            format!("label=io.peerswarm.workspace={ws_id}"),
-            "--filter".into(),
-            format!("label=io.peerswarm.job_id={jid}"),
-            "--filter".into(),
-            format!("label=io.peerswarm.unit={unit}"),
-            "--filter".into(),
-            format!("label=io.peerswarm.generation={gen}"),
-            "--format".into(),
-            ps_format.into(),
-        ]);
+    if let Some(ident) = job_identity {
+        if let Some(jid) = ident.job_id.filter(|&id| id > 0) {
+            query_filters.push(vec![
+                "--host".into(),
+                "unix:///var/run/docker.sock".into(),
+                "ps".into(),
+                "--no-trunc".into(),
+                "--filter".into(),
+                format!("label=io.peerswarm.job_id={jid}"),
+                "--format".into(),
+                ps_format.into(),
+            ]);
+        }
+        if let Some(unit) = ident.unit_name.as_deref().filter(|u| !u.is_empty()) {
+            query_filters.push(vec![
+                "--host".into(),
+                "unix:///var/run/docker.sock".into(),
+                "ps".into(),
+                "--no-trunc".into(),
+                "--filter".into(),
+                format!("label=io.peerswarm.unit={unit}"),
+                "--format".into(),
+                ps_format.into(),
+            ]);
+        }
     }
     if ticket_seq > 0 {
         query_filters.push(vec![
@@ -4356,7 +4524,7 @@ fn stop_and_confirm_ephemeral_containers(
                     if !out.status.success() {
                         let detail = String::from_utf8_lossy(&out.stderr);
                         let msg = format!(
-                            "docker ephemeral inventory failed (exit {:?}): {}",
+                            "docker container inventory failed (exit {:?}): {}",
                             out.status.code(),
                             detail.trim()
                         );
@@ -4391,15 +4559,12 @@ fn stop_and_confirm_ephemeral_containers(
                     }
                 }
                 Err(BoundedCmdError::NotFound) => {
-                    handle_docker_unavailable(
-                        "docker CLI unavailable to confirm job-owned ephemeral container cleanup"
-                            .to_string(),
-                    )?;
+                    // Host has no `docker` binary installed -> clean no-op for label discovery.
                     return Ok(EphemeralListOutcome::SkippedDockerUnavailable);
                 }
                 Err(BoundedCmdError::TimedOut) => {
                     handle_docker_unavailable(
-                        "timed out querying Docker for job-owned ephemeral containers".to_string(),
+                        "timed out querying Docker for job-owned labelled containers".to_string(),
                     )?;
                     return Ok(EphemeralListOutcome::SkippedDockerUnavailable);
                 }
@@ -4434,44 +4599,139 @@ fn stop_and_confirm_ephemeral_containers(
             dl,
         ) {
             Ok(out) => out,
+            Err(BoundedCmdError::NotFound) => {
+                return Ok(EphemeralInspectOutcome::SkippedDockerUnavailable);
+            }
             Err(err) => {
                 handle_docker_unavailable(format!(
-                    "failed inspecting ephemeral container {id}: {err:?}"
+                    "failed inspecting job container {id}: {err:?}"
                 ))?;
                 return Ok(EphemeralInspectOutcome::SkippedDockerUnavailable);
             }
         };
         if !out.status.success() {
-            // May have already been removed by --rm; final inventory check below will confirm.
-            return Ok(EphemeralInspectOutcome::AlreadyGone);
+            // Container may have already exited and been removed by `--rm`; verify via `docker ps`.
+            match list_matching(dl)? {
+                EphemeralListOutcome::OwnershipLost => {
+                    return Ok(EphemeralInspectOutcome::OwnershipLost);
+                }
+                EphemeralListOutcome::SkippedDockerUnavailable => {
+                    return Ok(EphemeralInspectOutcome::SkippedDockerUnavailable);
+                }
+                EphemeralListOutcome::Found(cur) if !cur.iter().any(|c| c == id) => {
+                    return Ok(EphemeralInspectOutcome::AlreadyGone);
+                }
+                EphemeralListOutcome::Found(_) => {
+                    return Err(format!(
+                        "docker inspect failed for still-running container {id}"
+                    ));
+                }
+            }
         }
         let inspected = String::from_utf8_lossy(&out.stdout);
         let line = inspected.trim();
         let fields: Vec<&str> = line.split('|').collect();
-        if fields.len() != 9 || fields[0] != id || fields[1] != "ephemeral-job" || fields[2] != ws_id {
-            return Err(format!("ephemeral container {id} failed identity verification"));
+        if fields.len() != 9 || fields[0] != id || (fields[8] != "true" && fields[8] != "false") {
+            return Err(format!("job container {id} failed identity verification"));
         }
+        let managed = fields[1].trim();
+        let label_ws = fields[2].trim();
+        let label_jid = fields[3].trim();
+        let label_unit = fields[4].trim();
+        let label_gen = fields[5].trim();
         let label_ticket = fields[6].trim();
+        if !label_ws.is_empty() && label_ws != ws_id {
+            // Explicitly belongs to a different workspace on the same Docker host.
+            return Ok(EphemeralInspectOutcome::Foreign);
+        }
         if ticket_seq > 0 && !label_ticket.is_empty() && label_ticket != ticket_seq_str {
             // Container explicitly belongs to another ticket of the same job — never stop or wait on it.
-            return Ok(EphemeralInspectOutcome::ForeignTicket);
+            return Ok(EphemeralInspectOutcome::Foreign);
         }
-        let matches_job = job_identity.is_some_and(|(jid, unit, gen)| {
-            fields[3] == jid.to_string() && fields[4] == unit && fields[5] == gen
-        });
-        let matches_ticket = ticket_seq > 0 && label_ticket == ticket_seq_str;
-        if !matches_job && !matches_ticket {
-            return Err(format!("ephemeral container {id} label mismatch"));
+        if let Some(ident) = job_identity {
+            if let Some(jid) = ident.job_id {
+                if !label_jid.is_empty() && label_jid != jid.to_string() {
+                    return Ok(EphemeralInspectOutcome::Foreign);
+                }
+            }
+            if let Some(unit) = ident.unit_name.as_deref() {
+                if !label_unit.is_empty() && label_unit != unit {
+                    return Ok(EphemeralInspectOutcome::Foreign);
+                }
+            }
+            if let Some(gen) = ident.generation.as_deref() {
+                if !label_gen.is_empty() && label_gen != gen {
+                    return Ok(EphemeralInspectOutcome::Foreign);
+                }
+            }
+        }
+        if managed == "ephemeral-job" && label_ws != ws_id {
+            return Err(format!(
+                "ephemeral container {id} failed identity verification"
+            ));
+        }
+        let matches_job_id = job_identity
+            .and_then(|i| i.job_id)
+            .is_some_and(|jid| label_jid == jid.to_string());
+        let matches_unit = job_identity
+            .and_then(|i| i.unit_name.as_deref())
+            .is_some_and(|unit| label_unit == unit);
+        let matches_ticket = ticket_seq > 0
+            && label_ticket == ticket_seq_str
+            && (label_ws.is_empty() || label_ws == ws_id);
+        if !matches_job_id && !matches_unit && !matches_ticket {
+            return Err(format!("job container {id} label mismatch"));
         }
         let restart = fields[7].trim().to_ascii_lowercase();
         if !restart.is_empty() && restart != "no" {
             return Err(format!(
-                "ephemeral container {id} has non-empty restart policy {restart:?}"
+                "job container {id} has non-empty restart policy {restart:?}"
             ));
         }
         Ok(EphemeralInspectOutcome::Owned {
             running: fields[8] == "true",
         })
+    };
+
+    let stop_kill_wait = |id: &str,
+                          stopped_once: &mut HashSet<String>,
+                          killed_once: &mut HashSet<String>|
+     -> std::result::Result<bool, String> {
+        if stopped_once.insert(id.to_string()) {
+            // Reserve room inside `deadline` for `docker kill` + `docker wait` + final `docker ps`
+            // if `docker stop` hangs or times out.
+            let rem = deadline.saturating_duration_since(Instant::now());
+            let stop_dl = if rem >= Duration::from_secs(5) {
+                deadline - Duration::from_secs(3)
+            } else {
+                deadline
+            };
+            if matches!(
+                run_bounded_docker_stop(id, None, true, stop_dl, Some(ownership), tools)?,
+                DockerStopOutcome::OwnershipLost
+            ) {
+                return Ok(false);
+            }
+        }
+        let check_dl = deadline.max(Instant::now() + Duration::from_secs(2));
+        let still_alive = match list_matching(check_dl)? {
+            EphemeralListOutcome::OwnershipLost
+            | EphemeralListOutcome::SkippedDockerUnavailable => return Ok(false),
+            EphemeralListOutcome::Found(cur) => cur.iter().any(|c| c == id),
+        };
+        if still_alive
+            && killed_once.insert(id.to_string())
+            && matches!(
+                run_bounded_docker_kill(id, None, true, deadline, Some(ownership), tools)?,
+                DockerStopOutcome::OwnershipLost
+            )
+        {
+            return Ok(false);
+        }
+        Ok(!matches!(
+            run_bounded_docker_wait(id, None, true, deadline, Some(ownership), tools)?,
+            DockerStopOutcome::OwnershipLost
+        ))
     };
 
     let ids = match list_matching(deadline)? {
@@ -4484,29 +4744,34 @@ fn stop_and_confirm_ephemeral_containers(
         return Ok(());
     }
 
-    let mut foreign_ticket_ids: HashSet<String> = HashSet::new();
+    let mut foreign_ids: HashSet<String> = HashSet::new();
     let mut verified_owned_ids: HashSet<String> = HashSet::new();
+    let mut stopped_once: HashSet<String> = HashSet::new();
+    let mut killed_once: HashSet<String> = HashSet::new();
     for id in &ids {
         match inspect_container(id, deadline)? {
             EphemeralInspectOutcome::OwnershipLost
             | EphemeralInspectOutcome::SkippedDockerUnavailable => return Ok(()),
             EphemeralInspectOutcome::AlreadyGone => continue,
-            EphemeralInspectOutcome::ForeignTicket => {
-                foreign_ticket_ids.insert(id.clone());
+            EphemeralInspectOutcome::Foreign => {
+                foreign_ids.insert(id.clone());
                 continue;
             }
             EphemeralInspectOutcome::Owned { running: false } => {
                 verified_owned_ids.insert(id.clone());
+                if matches!(
+                    run_bounded_docker_wait(id, None, true, deadline, Some(ownership), tools)?,
+                    DockerStopOutcome::OwnershipLost
+                ) {
+                    return Ok(());
+                }
                 continue;
             }
             EphemeralInspectOutcome::Owned { running: true } => {
                 verified_owned_ids.insert(id.clone());
             }
         }
-        if matches!(
-            run_bounded_docker_stop(id, None, true, deadline, Some(ownership), tools)?,
-            DockerStopOutcome::OwnershipLost
-        ) {
+        if !stop_kill_wait(id, &mut stopped_once, &mut killed_once)? {
             return Ok(());
         }
     }
@@ -4523,7 +4788,7 @@ fn stop_and_confirm_ephemeral_containers(
         };
         let mut remaining = Vec::new();
         for id in raw_remaining {
-            if foreign_ticket_ids.contains(&id) {
+            if foreign_ids.contains(&id) {
                 continue;
             }
             if !verified_owned_ids.contains(&id) {
@@ -4531,14 +4796,25 @@ fn stop_and_confirm_ephemeral_containers(
                     EphemeralInspectOutcome::OwnershipLost
                     | EphemeralInspectOutcome::SkippedDockerUnavailable => return Ok(()),
                     EphemeralInspectOutcome::AlreadyGone => continue,
-                    EphemeralInspectOutcome::ForeignTicket => {
-                        foreign_ticket_ids.insert(id);
+                    EphemeralInspectOutcome::Foreign => {
+                        foreign_ids.insert(id);
                         continue;
                     }
-                    EphemeralInspectOutcome::Owned { .. } => {
+                    EphemeralInspectOutcome::Owned { running } => {
                         verified_owned_ids.insert(id.clone());
+                        if running && Instant::now() < deadline {
+                            if !stop_kill_wait(&id, &mut stopped_once, &mut killed_once)? {
+                                return Ok(());
+                            }
+                            continue;
+                        }
                     }
                 }
+            } else if !killed_once.contains(&id) && Instant::now() < deadline {
+                if !stop_kill_wait(&id, &mut stopped_once, &mut killed_once)? {
+                    return Ok(());
+                }
+                continue;
             }
             remaining.push(id);
         }
@@ -4551,7 +4827,7 @@ fn stop_and_confirm_ephemeral_containers(
                 .map(|id| id.chars().take(12).collect())
                 .collect();
             return Err(format!(
-                "job-owned ephemeral container(s) still running after stop deadline: {}",
+                "job-owned labelled container(s) still running after stop deadline: {}",
                 short.join(", ")
             ));
         }
@@ -4815,8 +5091,8 @@ fn verify_and_stop_workload_teardown_with_tools(
 
     let fail_closed_docker = requires_fail_closed_docker_teardown(ctx);
     let ws_id = crate::ephemeral::workspace_id(ws);
-    let job_identity = resolve_ephemeral_job_identity(conn, ctx.ticket_seq);
-    if let Err(err) = stop_and_confirm_ephemeral_containers(
+    let job_identity = resolve_job_container_identity(conn, ctx.ticket_seq);
+    if let Err(err) = stop_and_confirm_labelled_job_containers(
         &ws_id,
         job_identity.as_ref(),
         ctx.ticket_seq,
@@ -5225,15 +5501,35 @@ where
             if let Some(status) = child.try_wait()? {
                 child_reaped = true;
                 if stopping_since.is_none() {
-                    // Normal clean child exit (no overrun/signal/revocation): fast path.
-                    return Ok(SuperviseOutcome {
-                        exit_code: status.code().unwrap_or(1),
-                        overran: false,
-                        signaled: false,
-                        escalated_sigkill: false,
-                        pgid_confirmed_gone: true,
-                        pgid_unconfirmed_reason: None,
-                    });
+                    let mut sig = signal_flag.load(Ordering::SeqCst);
+                    if sig == 0
+                        && matches!(
+                            status.signal(),
+                            Some(libc::SIGTERM | libc::SIGINT | libc::SIGHUP)
+                        )
+                    {
+                        // Under systemd `KillMode=control-group`, the child can die from SIGTERM
+                        // milliseconds before our supervisor signal handler runs; wait briefly so
+                        // container/GPU teardown is never bypassed before lease release.
+                        thread::sleep(Duration::from_millis(20));
+                        sig = signal_flag.load(Ordering::SeqCst);
+                    }
+                    if sig != 0 {
+                        stop_reason_sig = Some(sig);
+                        signal_process_group(pgid, sig);
+                        stopping_since = Some(Instant::now());
+                        on_enter_teardown();
+                    } else {
+                        // Normal clean child exit (no overrun/signal/revocation): fast path.
+                        return Ok(SuperviseOutcome {
+                            exit_code: status.code().unwrap_or(1),
+                            overran: false,
+                            signaled: false,
+                            escalated_sigkill: false,
+                            pgid_confirmed_gone: true,
+                            pgid_unconfirmed_reason: None,
+                        });
+                    }
                 }
             }
         }
@@ -11401,5 +11697,222 @@ esac
             )
             .unwrap();
         assert_eq!(state, "released");
+    }
+
+    #[test]
+    fn test_item1018_labelled_job_id_and_unit_containers_stop_kill_wait_before_lease_release() {
+        let (_tmp, ws) = make_swarm626_workspace();
+        let mut conn = crate::db::open_workspace_db(&ws).unwrap();
+        let ws_id = crate::ephemeral::workspace_id(&ws);
+        let my_pid = std::process::id() as i64;
+        let my_ticks = crate::proc_util::read_proc_stat(my_pid)
+            .map(|s| s.start_ticks)
+            .unwrap_or(1);
+
+        let cid_jid = "d".repeat(64);
+        let cid_unit = "e".repeat(64);
+        let cid_other_ws = "f".repeat(64);
+        let legacy_unit = "peerswarm-legacy-unit-no-gen.service";
+        let other_ws = "0".repeat(64);
+
+        let mock_dir = _tmp.path().join("mock-bin-1018");
+        let state_dir = _tmp.path().join("mock-state-1018");
+        std::fs::create_dir_all(&mock_dir).unwrap();
+        std::fs::create_dir_all(&state_dir).unwrap();
+        let call_log = state_dir.join("docker_calls.log");
+
+        // Mock docker simulating:
+        // - `cid_jid`: labelled ONLY with `io.peerswarm.job_id=501`, survives `docker stop` -> needs `docker kill` + `docker wait`
+        // - `cid_unit`: labelled ONLY with `io.peerswarm.unit=<legacy_unit>`, exits cleanly on `docker stop` + `docker wait`
+        // - `cid_other_ws`: foreign workspace with same job_id -> MUST NOT be stopped/killed
+        write_mock_script(
+            &mock_dir.join("docker"),
+            &format!(
+                r#"#!/usr/bin/env bash
+set -eu
+if [ "${{1:-}}" = "--host" ]; then
+  shift 2
+fi
+sub="${{1:-}}"
+shift || true
+printf '%s %s\n' "$sub" "$*" >> {call_log}
+case "$sub" in
+  ps)
+    filter=""
+    while [ $# -gt 0 ]; do
+      if [ "$1" = "--filter" ]; then filter="$2"; shift 2; else shift; fi
+    done
+    if [ "$filter" = "label=io.peerswarm.job_id=501" ]; then
+      [ ! -f {state_dir}/killed_{cid_jid} ] && echo "{cid_jid}|" || true
+      echo "{cid_other_ws}|"
+    elif [ "$filter" = "label=io.peerswarm.unit={legacy_unit}" ]; then
+      [ ! -f {state_dir}/stopped_{cid_unit} ] && echo "{cid_unit}|" || true
+    fi
+    ;;
+  inspect)
+    target="${{@: -1}}"
+    case "$target" in
+      {cid_jid})
+        echo "{cid_jid}|||501||||no|true"
+        ;;
+      {cid_unit})
+        echo "{cid_unit}||||{legacy_unit}|||no|true"
+        ;;
+      {cid_other_ws})
+        echo "{cid_other_ws}|ephemeral-job|{other_ws}|501|other.service|||no|true"
+        ;;
+      *) exit 1 ;;
+    esac
+    ;;
+  stop)
+    target="${{@: -1}}"
+    if [ "$target" = "{cid_jid}" ]; then
+      # Simulate stubborn container that survives `docker stop` -> requires `docker kill`
+      exit 1
+    fi
+    touch "{state_dir}/stopped_$target"
+    ;;
+  kill)
+    target="${{@: -1}}"
+    touch "{state_dir}/killed_$target"
+    ;;
+  wait)
+    exit 0
+    ;;
+  *) exit 0 ;;
+esac
+"#,
+                call_log = crate::tmux::shell_quote(&call_log.display().to_string()),
+                state_dir = crate::tmux::shell_quote(&state_dir.display().to_string()),
+                cid_jid = cid_jid,
+                cid_unit = cid_unit,
+                cid_other_ws = cid_other_ws,
+                legacy_unit = legacy_unit,
+                other_ws = other_ws,
+            ),
+        );
+
+        let tools = TeardownTools::with_mock_dir(&mock_dir, _tmp.path().join("proc-empty"));
+        let seq = insert_held_ticket_for_test(&conn, "gpu1", my_pid, my_ticks, Some(60), None);
+        let own = TicketOwnership {
+            conn: &conn,
+            seq,
+            expected_pid: my_pid,
+        };
+        let ident = ResolvedJobIdentity {
+            job_id: Some(501),
+            unit_name: Some(legacy_unit.to_string()),
+            generation: None,
+        };
+
+        stop_and_confirm_labelled_job_containers(
+            &ws_id,
+            Some(&ident),
+            seq,
+            Instant::now() + Duration::from_secs(5),
+            true,
+            own,
+            &tools,
+        )
+        .unwrap();
+
+        let calls = std::fs::read_to_string(&call_log).unwrap();
+        let stop_jid_pos = calls
+            .find(&format!("stop -t "))
+            .expect("expected docker stop call");
+        let kill_jid_pos = calls
+            .find(&format!("kill {cid_jid}"))
+            .expect("expected docker kill fallback for stubborn job_id container");
+        let wait_jid_pos = calls
+            .find(&format!("wait {cid_jid}"))
+            .expect("expected docker wait for job_id container");
+        assert!(
+            stop_jid_pos < kill_jid_pos && kill_jid_pos < wait_jid_pos,
+            "expected stop -> kill -> wait sequence:\n{calls}"
+        );
+        assert!(
+            calls.contains(&cid_unit) && calls.contains(&format!("wait {cid_unit}")),
+            "expected fallback unit container stopped and waited:\n{calls}"
+        );
+        assert!(
+            !calls.lines().any(|l| (l.starts_with("stop ") || l.starts_with("kill ")) && l.contains(&cid_other_ws)),
+            "foreign workspace container MUST NEVER be stopped/killed:\n{calls}"
+        );
+        manual_release(&mut conn, seq, true).unwrap();
+
+        // Missing `docker` binary on a hardware lock must be a clean no-op (not a spurious fence).
+        let empty_dir = _tmp.path().join("mock-no-docker-1018");
+        std::fs::create_dir_all(&empty_dir).unwrap();
+        let tools_no_docker = TeardownTools::with_mock_dir(&empty_dir, _tmp.path().join("proc-empty"));
+        let seq_nodock = insert_held_ticket_for_test(&conn, "gpu1", my_pid, my_ticks, Some(60), None);
+        let own_nodock = TicketOwnership {
+            conn: &conn,
+            seq: seq_nodock,
+            expected_pid: my_pid,
+        };
+        stop_and_confirm_labelled_job_containers(
+            &ws_id,
+            Some(&ident),
+            seq_nodock,
+            Instant::now() + Duration::from_secs(3),
+            true,
+            own_nodock,
+            &tools_no_docker,
+        )
+        .unwrap();
+        manual_release(&mut conn, seq_nodock, true).unwrap();
+    }
+
+    #[test]
+    fn test_item1018_supervise_child_does_not_skip_teardown_when_signal_races_child_exit() {
+        let (_tmp, ws) = make_swarm626_workspace();
+        let mut conn = crate::db::open_workspace_db(&ws).unwrap();
+        // Pre-arm signal_flag BEFORE spawning a child that exits immediately (simulating systemd
+        // KillMode=control-group killing child microseconds before resource exec checks signal_flag).
+        let sig_flag = AtomicI32::new(libc::SIGTERM);
+        let mut teardown_ran = false;
+        let mut held_during_teardown = false;
+        let code = exec_with_locks_with_teardown(
+            &ws,
+            &mut conn,
+            ExecOptions {
+                locks: vec!["build".into()],
+                exclusive: false,
+                wait_secs: 5,
+                wait_deadline: None,
+                max_run_secs: None,
+                no_backfill: false,
+                stop_grace_secs: 2,
+                is_gate: false,
+                preflight: None,
+                preflight_at_grant: false,
+                preflight_timeout_secs: 10,
+                owner: "agy",
+                task: Some("item1018-signal-race"),
+                branch: None,
+                sha: None,
+                nice: None,
+                command: vec!["true".into()],
+            },
+            &sig_flag,
+            Duration::from_secs(2),
+            Duration::from_secs(2),
+            |_ws, conn, ctx| {
+                teardown_ran = true;
+                held_during_teardown =
+                    ticket_still_held_by_pid(conn, ctx.ticket_seq, ctx.owner_pid).unwrap();
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(code, 128 + libc::SIGTERM);
+        assert!(
+            teardown_ran,
+            "signaled resource exec MUST run container/workload teardown even when child already exited"
+        );
+        assert!(
+            held_during_teardown,
+            "lease MUST remain held while teardown runs"
+        );
     }
 }
