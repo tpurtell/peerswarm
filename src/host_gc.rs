@@ -844,7 +844,7 @@ fn key_ok(k: &str) -> bool {
 
 /// `peerswarm gc`'s own in-use reasons, as keys (anything not in this table is `other`).
 fn native_reason_key(r: &str) -> &'static str {
-    let table: [(&str, &str); 14] = [
+    let table: [(&str, &str); 15] = [
         ("referenced by active job", "active_peerswarm_job"),
         ("referenced by active lease", "active_lease"),
         ("referenced by active", "active_reference"),
@@ -858,6 +858,7 @@ fn native_reason_key(r: &str) -> &'static str {
         ("not listed as removable in the preview", "not_in_preview"),
         ("kache can free nothing", "nothing_to_free"),
         ("not a git worktree", "not_a_worktree"),
+        (gc::REMNANT, "not_a_worktree"),
         ("placement-inputs publications", "publication_pinned"),
     ];
     if r.contains("(fail closed)") {

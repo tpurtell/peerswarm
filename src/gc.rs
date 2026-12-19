@@ -793,7 +793,7 @@ const PROTECTED_BUILD_STORES: &[&str] = &[
     "dev-cache-fallback", "long-context-bank", "release-inventory",
     "dev-targets", "cache", "rollout-backups",
 ];
-const REMNANT: &str = "missing .git entry (use worktree remove to archive the entire directory)";
+pub(crate) const REMNANT: &str = "missing .git entry (use worktree remove to archive the entire directory)";
 fn is_recent_reason(r: &str) -> bool {
     r.starts_with("modified ") && r.contains(" min ago (within ") && r.ends_with(" h)")
 }
@@ -1215,7 +1215,7 @@ impl LiveContext {
                 Err(e) => reasons.push(format!("cannot inspect .git: {e}")),
                 Ok(true) => {
                     reasons.push(REMNANT.into());
-                    branch = registered.map(|(_, b)| b.clone())
+                    branch = registered.filter(|(_, b)| !b.is_empty()).map(|(_, b)| b.clone())
                         .or_else(|| owner.as_ref().map(|name| format!("work/{name}")));
                 }
                 Ok(false) => if let Some(gitdir) = orphan_worktree_gitdir(&canon) {
@@ -1670,7 +1670,7 @@ fn load_db_refs(ws: &Workspace, conn: &Connection) -> Result<Vec<DbRef>> {
         ("merge", "SELECT CAST(id AS TEXT), NULL, NULL, branch, NULL, NULL FROM merges WHERE status IN ('pending', 'testing', 'approved')"),
         ("review", "SELECT CAST(id AS TEXT), artifact_path, NULL, branch, NULL, NULL FROM reviews r
                     WHERE status IN ('pending', 'in_progress', 'changes_requested')
-                    AND NOT EXISTS (SELECT 1 FROM items i WHERE i.id = r.item_id AND i.status = 'done')"),
+                    AND NOT EXISTS (SELECT 1 FROM items i WHERE i.id = r.item_id AND i.status IN ('done', 'cancelled'))"),
         ("job", "SELECT CAST(id AS TEXT), workdir, log_path, NULL, NULL, command FROM jobs WHERE status IN ('running', 'staging', 'dispatching')"),
         ("lease", "SELECT CAST(t.seq AS TEXT), j1.workdir, j2.workdir, t.branch, t.task, t.command FROM resource_tickets t
                    LEFT JOIN jobs j1 ON j1.id = t.job_id LEFT JOIN jobs j2 ON j2.id = t.fenced_job_id WHERE t.state IN ('queued', 'held')"),
@@ -2692,10 +2692,14 @@ fn remove_candidate(ws: &Workspace, conn: &Connection, host: &str, c: &Candidate
     let res: Result<String> = match c.kind.as_str() {
         "worktrees" => (|| {
             let result = if remnant {
+                // The pending row records the destination for crash recovery. Only
+                // retain it in the final audit if the move actually succeeded.
+                details["archive"] = serde_json::json!([]);
                 if !missing_git_entry(&path)? {
                     bail!("worktree acquired a .git entry during removal");
                 }
                 std::fs::rename(&path, &archive[0])?;
+                details["archive"] = archive.clone().into();
                 "removed (missing .git, archived entire directory)".to_string()
             } else {
                 make_removable(&path)?;
@@ -2927,6 +2931,49 @@ mod tests {
     }
 
     #[test]
+    fn test_item1016_aged_remnant_skips_gc_and_uses_default_branch() {
+        let _serial = one_at_a_time();
+        let (_tmp, ws, conn) = scratch_ws(false);
+        let actor = Actor::new(&ws, "agy", None).unwrap();
+        let wt = ws.peers_dir.join("agy/tasks/leftover");
+        std::fs::create_dir_all(&wt).unwrap();
+        std::fs::write(wt.join("draft"), "work").unwrap();
+        age(&wt.join("draft"), 5);
+        age(&wt, 5);
+        let report = apply(&ws, &conn, "h", &["worktrees"], 72, &actor, &quiet()).unwrap();
+        assert!(report.removed.is_empty() && report.failed.is_empty());
+        let kept = report.skipped.iter().find(|c| c.path == wt.to_str().unwrap()).unwrap();
+        assert_eq!(kept.live_reasons, [REMNANT]);
+        assert_eq!(kept.branch.as_deref(), Some("work/agy/leftover"));
+        assert!(wt.join("draft").is_file());
+
+        let remove = || remove_worktree(&ws, &conn, "leftover", false, &actor, &quiet());
+        conn.execute("INSERT INTO items (title, status, created_at, updated_at) VALUES ('i', 'open', 't', 't')", []).unwrap();
+        conn.execute("INSERT INTO reviews (item_id, author_peer, reviewer_peer, branch, status, created_at, updated_at)
+            VALUES (?1, 'agy', 'agy', 'work/agy/leftover', 'pending', 't', 't')", [conn.last_insert_rowid()]).unwrap();
+        assert!(remove().unwrap_err().to_string().contains("active review"));
+        conn.execute("INSERT INTO worktrees (path, peer_id, task_slug, branch, created_at) VALUES (?1, 'agy', 'leftover', '', 't')", [wt.to_str().unwrap()]).unwrap();
+        assert!(remove().unwrap_err().to_string().contains("active review"));
+        conn.execute("UPDATE items SET status = 'cancelled'", []).unwrap();
+
+        // Exercise a failed rename on systems that enforce the read-only mode.
+        use std::os::unix::fs::PermissionsExt;
+        let archive = ws.data_dir.join("gc-archive");
+        std::fs::create_dir_all(&archive).unwrap();
+        std::fs::set_permissions(&archive, std::fs::Permissions::from_mode(0o500)).unwrap();
+        if std::fs::File::create(archive.join("probe")).is_err() {
+            assert!(remove().is_err());
+            let row = &audit(&conn, None, 1).unwrap()[0];
+            assert!(row["result"].as_str().unwrap().starts_with("failed:"));
+            assert_eq!(row["archive"], serde_json::json!([]));
+            assert!(wt.join("draft").is_file());
+        }
+        std::fs::set_permissions(&archive, std::fs::Permissions::from_mode(0o700)).unwrap();
+        remove().unwrap();
+        assert!(!wt.exists());
+    }
+
+    #[test]
     fn test_item1016_remnant_archives_whole_tree_and_respects_live_refs() {
         let _serial = one_at_a_time();
         let (_tmp, ws, conn) = scratch_ws(false);
@@ -2938,7 +2985,9 @@ mod tests {
         let index = ws.repo_root.join(".git/index");
         let before = std::fs::read(&index).unwrap();
         let wt = ws.peers_dir.join("agy/tasks/remnant");
+        use std::os::unix::fs::PermissionsExt;
         std::fs::create_dir_all(wt.join(".pytest_cache")).unwrap();
+        std::fs::set_permissions(wt.join(".pytest_cache"), std::fs::Permissions::from_mode(0o500)).unwrap();
         std::fs::write(wt.join("draft"), "keep").unwrap();
         let path = wt.display().to_string();
         let c = LiveContext::load(&ws, &conn, &quiet(), true).unwrap().candidate(&ws, &conn, "worktrees", &wt, None);
@@ -2947,6 +2996,9 @@ mod tests {
         assert!(remove_worktree(&ws, &conn, &path, true, &actor, &quiet()).is_err());
         std::fs::remove_file(wt.join(".git")).unwrap();
         conn.execute("INSERT INTO worktrees (path, peer_id, task_slug, branch, created_at) VALUES (?1, 'agy', 'remnant', 'custom', 't')", [&path]).unwrap();
+        let listing = crate::state::list_worktrees(&ws, &conn, Some("agy")).unwrap();
+        let listed = listing.iter().find(|w| w.path == path).unwrap();
+        assert!(listed.head.is_empty() && listed.dirty);
         conn.execute("INSERT INTO items (title, status, created_at, updated_at) VALUES ('i', 'open', 't', 't')", []).unwrap();
         conn.execute("INSERT INTO reviews (item_id, author_peer, reviewer_peer, branch, status, created_at, updated_at)
             VALUES (?1, 'agy', 'agy', 'custom', 'changes_requested', 't', 't')", [conn.last_insert_rowid()]).unwrap();
@@ -2961,7 +3013,7 @@ mod tests {
         let row = &audit(&conn, None, 1).unwrap()[0];
         assert_eq!(row["bytes"], 0);
         let saved = Path::new(row["archive"][0].as_str().unwrap());
-        assert!(saved.join(".pytest_cache").is_dir());
+        assert_eq!(std::fs::metadata(saved.join(".pytest_cache")).unwrap().permissions().mode() & 0o777, 0o500);
         assert_eq!(std::fs::read_to_string(saved.join("draft")).unwrap(), "keep");
         assert_eq!(std::fs::read(index).unwrap(), before);
         assert_eq!(conn.query_row("SELECT count(*) FROM worktrees", [], |r| r.get::<_, i64>(0)).unwrap(), 0);
