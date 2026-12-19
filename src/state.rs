@@ -1097,7 +1097,7 @@ pub(crate) fn owning_repo_for_worktree(wt: &Path) -> Option<PathBuf> {
         .env("GIT_OPTIONAL_LOCKS", "0")
         .arg("-C")
         .arg(wt)
-        .args(["rev-parse", "--git-common-dir"])
+        .args(["--git-dir=.git", "rev-parse", "--git-common-dir"])
         .output()
         .ok()?;
     if !out.status.success() {

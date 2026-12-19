@@ -793,7 +793,7 @@ const PROTECTED_BUILD_STORES: &[&str] = &[
     "dev-cache-fallback", "long-context-bank", "release-inventory",
     "dev-targets", "cache", "rollout-backups",
 ];
-/// A recent-change reason, which naming a worktree to remove waives (and only that reason).
+const REMNANT: &str = "missing .git entry (use worktree remove to archive the entire directory)";
 fn is_recent_reason(r: &str) -> bool {
     r.starts_with("modified ") && r.contains(" min ago (within ") && r.ends_with(" h)")
 }
@@ -1024,7 +1024,7 @@ struct LiveContext {
     /// Active SQLite jobs (`id -> unit_name`) for placement-export verification (N1).
     active_jobs: HashMap<i64, String>,
     workspace_id: String,
-    worktree_tasks: HashMap<String, String>,
+    worktree_tasks: HashMap<String, (String, String)>,
     units: Result<Vec<String>, String>,
     docker: DockerMountState,
     /// Last sorted `(id, state)` snapshot from `docker ps -a --no-trunc --format '{{.ID}} {{.State}}'`.
@@ -1210,24 +1210,30 @@ impl LiveContext {
         }
         let (mut branch, mut task, mut notes) = (None, None, Vec::new());
         if kind == "worktrees" {
-            if let Some(gitdir) = orphan_worktree_gitdir(&canon) {
-                // Its git metadata is gone, so git can neither archive nor remove it; the other checks still apply.
-                notes.push(format!("orphan worktree: its git metadata {} is gone, so it is removed as a plain folder (nothing to archive through git)", gitdir.display()));
-            } else {
-                match crate::state::owning_repo_for_worktree(&canon) {
-                    None => reasons.push("not a git worktree (no owning repository)".into()),
-                    Some(owner_repo) => {
-                        branch = git_out(&canon, &["symbolic-ref", "--quiet", "--short", "HEAD"]);
-                        if let Err(e) = crate::state::verify_submodules(&canon, &owner_repo) {
-                            reasons.push(format!("{e:#}"));
+            let registered = self.worktree_tasks.get(&ps);
+            match missing_git_entry(&canon) {
+                Err(e) => reasons.push(format!("cannot inspect .git: {e}")),
+                Ok(true) => {
+                    reasons.push(REMNANT.into());
+                    branch = registered.map(|(_, b)| b.clone())
+                        .or_else(|| owner.as_ref().map(|name| format!("work/{name}")));
+                }
+                Ok(false) => if let Some(gitdir) = orphan_worktree_gitdir(&canon) {
+                    // Its git metadata is gone, so git can neither archive nor remove it; the other checks still apply.
+                    notes.push(format!("orphan worktree: its git metadata {} is gone, so it is removed as a plain folder (nothing to archive through git)", gitdir.display()));
+                } else {
+                    match crate::state::owning_repo_for_worktree(&canon) {
+                        None => reasons.push("not a git worktree (no owning repository)".into()),
+                        Some(owner_repo) => {
+                            branch = git_out(&canon, &["symbolic-ref", "--quiet", "--short", "HEAD"]);
+                            if let Err(e) = crate::state::verify_submodules(&canon, &owner_repo) {
+                                reasons.push(format!("{e:#}"));
+                            }
                         }
                     }
                 }
             }
-            task = self
-                .worktree_tasks
-                .get(&ps)
-                .cloned()
+            task = registered.map(|(slug, _)| slug.clone())
                 .or_else(|| canon.file_name().map(|n| n.to_string_lossy().into_owned()));
         }
         for r in &self.db_refs {
@@ -1640,15 +1646,15 @@ fn load_active_jobs(conn: &Connection) -> Result<HashMap<i64, String>> {
     Ok(map)
 }
 
-fn load_worktree_tasks(conn: &Connection) -> Result<HashMap<String, String>> {
-    let mut stmt = conn.prepare("SELECT path, task_slug FROM worktrees WHERE task_slug IS NOT NULL AND task_slug != ''")?;
-    let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+fn load_worktree_tasks(conn: &Connection) -> Result<HashMap<String, (String, String)>> {
+    let mut stmt = conn.prepare("SELECT path, task_slug, branch FROM worktrees WHERE task_slug IS NOT NULL AND task_slug != ''")?;
+    let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, (r.get::<_, String>(1)?, r.get::<_, String>(2)?))))?;
     let mut map = HashMap::new();
     for row in rows {
-        let (path, slug) = row?;
+        let (path, task) = row?;
         let canon = Path::new(&path).canonicalize().map(|p| p.display().to_string()).unwrap_or_else(|_| path.clone());
-        map.insert(canon, slug.clone());
-        map.entry(path).or_insert(slug);
+        map.insert(canon, task.clone());
+        map.entry(path).or_insert(task);
     }
     Ok(map)
 }
@@ -1662,7 +1668,9 @@ fn load_db_refs(ws: &Workspace, conn: &Connection) -> Result<Vec<DbRef>> {
     let queries = [
         ("item", "SELECT CAST(id AS TEXT), worktree_path, NULL, branch, NULL, NULL FROM items WHERE status NOT IN ('done', 'cancelled')"),
         ("merge", "SELECT CAST(id AS TEXT), NULL, NULL, branch, NULL, NULL FROM merges WHERE status IN ('pending', 'testing', 'approved')"),
-        ("review", "SELECT CAST(id AS TEXT), artifact_path, NULL, branch, NULL, NULL FROM reviews WHERE status IN ('pending', 'in_progress', 'changes_requested')"),
+        ("review", "SELECT CAST(id AS TEXT), artifact_path, NULL, branch, NULL, NULL FROM reviews r
+                    WHERE status IN ('pending', 'in_progress', 'changes_requested')
+                    AND NOT EXISTS (SELECT 1 FROM items i WHERE i.id = r.item_id AND i.status = 'done')"),
         ("job", "SELECT CAST(id AS TEXT), workdir, log_path, NULL, NULL, command FROM jobs WHERE status IN ('running', 'staging', 'dispatching')"),
         ("lease", "SELECT CAST(t.seq AS TEXT), j1.workdir, j2.workdir, t.branch, t.task, t.command FROM resource_tickets t
                    LEFT JOIN jobs j1 ON j1.id = t.job_id LEFT JOIN jobs j2 ON j2.id = t.fenced_job_id WHERE t.state IN ('queued', 'held')"),
@@ -1888,7 +1896,7 @@ fn scan_tree(root: &Path) -> std::io::Result<(u64, SystemTime)> {
 }
 
 fn git_out(dir: &Path, args: &[&str]) -> Option<String> {
-    let o = Command::new("git").env("GIT_OPTIONAL_LOCKS", "0").arg("-C").arg(dir).args(args).output().ok()?;
+    let o = Command::new("git").env("GIT_OPTIONAL_LOCKS", "0").arg("-C").arg(dir).arg("--git-dir=.git").args(args).output().ok()?;
     let s = String::from_utf8_lossy(&o.stdout).trim().to_string();
     (o.status.success() && !s.is_empty()).then_some(s)
 }
@@ -2442,8 +2450,8 @@ pub fn remove_worktree(ws: &Workspace, conn: &Connection, target: &str, force: b
     let mut one = vec![ctx.candidate(ws, conn, "worktrees", &resolved, owner.clone())];
     add_pid_reasons(&mut one, &ctx.container_broad_mounts);
     let mut c = one.remove(0);
-    // Naming a worktree explicitly waives only the 24 h rule; every other reason still refuses.
-    c.live_reasons.retain(|r| !is_recent_reason(r));
+    // Only explicit removal can move a non-Git remnant into the archive.
+    c.live_reasons.retain(|r| !is_recent_reason(r) && r != REMNANT);
     c.live = !c.live_reasons.is_empty();
     if c.live && !force {
         bail!("refusing removal: worktree {} is live: {} (pass --force for an audited removal)", c.path, c.live_reasons.join("; "));
@@ -2504,6 +2512,16 @@ pub fn remove_worktree(ws: &Workspace, conn: &Connection, target: &str, force: b
     Ok(c.path)
 }
 
+// Only ENOENT means a remnant. Never let Git discover a containing repository.
+fn missing_git_entry(wt: &Path) -> Result<bool> {
+    match std::fs::symlink_metadata(wt.join(".git")) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(true),
+        Err(e) => Err(e.into()),
+        Ok(m) if m.is_file() || m.is_dir() => Ok(false),
+        Ok(_) => bail!("expected a regular .git file or directory in {}", wt.display()),
+    }
+}
+
 /// `Some(gitdir)` when `wt/.git` is a file naming a git directory that no longer exists: an orphan
 /// worktree whose metadata was pruned. A `.git` folder, a missing `.git` or a gitdir that exists is not.
 pub(crate) fn orphan_worktree_gitdir(wt: &Path) -> Option<PathBuf> {
@@ -2525,7 +2543,7 @@ pub(crate) fn orphan_worktree_gitdir(wt: &Path) -> Option<PathBuf> {
 
 /// The git directory of the repository a linked worktree belongs to (`git rev-parse --git-common-dir`).
 fn worktree_common_dir(wt: &Path) -> Option<PathBuf> {
-    let out = Command::new("git").env("GIT_OPTIONAL_LOCKS", "0").arg("-C").arg(wt)
+    let out = Command::new("git").env("GIT_OPTIONAL_LOCKS", "0").arg("-C").arg(wt).arg("--git-dir=.git")
         .args(["rev-parse", "--path-format=absolute", "--git-common-dir"]).output().ok()?;
     let raw = String::from_utf8_lossy(&out.stdout).trim().to_string();
     (out.status.success() && !raw.is_empty()).then(|| PathBuf::from(raw))
@@ -2566,7 +2584,7 @@ fn archive_unpushed(ws: &Workspace, wt: &Path, owner: &str) -> Result<Vec<String
     let named = |ext: &str| dir.join(format!("{stem}.{ext}"));
     let git = |args: &[&str], index: Option<&Path>| -> Result<Vec<u8>> {
         let mut cmd = Command::new("git");
-        cmd.env("GIT_OPTIONAL_LOCKS", "0").arg("-C").arg(wt).args(args);
+        cmd.env("GIT_OPTIONAL_LOCKS", "0").arg("-C").arg(wt).arg("--git-dir=.git").args(args);
         if let Some(i) = index {
             cmd.env("GIT_INDEX_FILE", i);
         }
@@ -2632,7 +2650,17 @@ fn remove_candidate(ws: &Workspace, conn: &Connection, host: &str, c: &Candidate
         }
     }
     let orphan = if c.kind == "worktrees" { orphan_worktree_gitdir(&path) } else { None };
-    let archive = if c.kind == "worktrees" && orphan.is_none() { archive_unpushed(ws, &path, c.owner.as_deref().unwrap_or("worktree"))? } else { Vec::new() };
+    let remnant = c.kind == "worktrees" && missing_git_entry(&path)?;
+    let freed_bytes = if remnant { 0 } else { c.bytes };
+    let archive = if remnant {
+        // No index to distinguish source from disposable output. Move everything intact,
+        // including read-only caches, without chmod or a destructive cross-device fallback.
+        let dir = ws.data_dir.join("gc-archive");
+        std::fs::create_dir_all(&dir)?;
+        vec![dir.join(format!("remnant-{}", uuid::Uuid::new_v4())).display().to_string()]
+    } else if c.kind == "worktrees" && orphan.is_none() {
+        archive_unpushed(ws, &path, c.owner.as_deref().unwrap_or("worktree"))?
+    } else { Vec::new() };
     let mut details = provenance(host, actor);
     details["kind"] = c.kind.clone().into();
     details["path"] = c.path.clone().into();
@@ -2641,7 +2669,7 @@ fn remove_candidate(ws: &Workspace, conn: &Connection, host: &str, c: &Candidate
         details["planned_bytes"] = c.bytes.into();
         details["bytes"] = 0.into();
     } else {
-        details["bytes"] = c.bytes.into();
+        details["bytes"] = freed_bytes.into();
     }
     details["forced"] = forced.into();
     details["overridden_reasons"] = if forced { c.live_reasons.clone().into() } else { serde_json::json!([]) };
@@ -2663,21 +2691,29 @@ fn remove_candidate(ws: &Workspace, conn: &Connection, host: &str, c: &Candidate
     let mut kache_gc: Option<(u64, Vec<String>)> = None;
     let res: Result<String> = match c.kind.as_str() {
         "worktrees" => (|| {
-            make_removable(&path)?;
-            let result = match &orphan {
-                Some(gitdir) => {
-                    std::fs::remove_dir_all(&path)?;
-                    format!("removed (orphan: its git metadata {} was gone)", gitdir.display())
+            let result = if remnant {
+                if !missing_git_entry(&path)? {
+                    bail!("worktree acquired a .git entry during removal");
                 }
-                None => {
-                    // The repository that owns this worktree, from the worktree's own .git file: the main
-                    // checkout, a submodule (`.git/modules/<name>`) or another clone alike.
-                    let common = worktree_common_dir(&path).ok_or_else(|| anyhow::anyhow!("no owning repository"))?;
-                    let o = Command::new("git").arg("--git-dir").arg(&common).args(["worktree", "remove", "--force", "--force"]).arg(&path).output()?;
-                    if !o.status.success() {
-                        bail!("git worktree remove failed (repository {}): {}", common.display(), String::from_utf8_lossy(&o.stderr).trim());
+                std::fs::rename(&path, &archive[0])?;
+                "removed (missing .git, archived entire directory)".to_string()
+            } else {
+                make_removable(&path)?;
+                match &orphan {
+                    Some(gitdir) => {
+                        std::fs::remove_dir_all(&path)?;
+                        format!("removed (orphan: its git metadata {} was gone)", gitdir.display())
                     }
-                    "removed".to_string()
+                    None => {
+                        // The repository that owns this worktree, from the worktree's own .git file: the main
+                        // checkout, a submodule (`.git/modules/<name>`) or another clone alike.
+                        let common = worktree_common_dir(&path).ok_or_else(|| anyhow::anyhow!("no owning repository"))?;
+                        let o = Command::new("git").arg("--git-dir").arg(&common).args(["worktree", "remove", "--force", "--force"]).arg(&path).output()?;
+                        if !o.status.success() {
+                            bail!("git worktree remove failed (repository {}): {}", common.display(), String::from_utf8_lossy(&o.stderr).trim());
+                        }
+                        "removed".to_string()
+                    }
                 }
             };
             conn.execute("DELETE FROM worktrees WHERE path IN (SELECT value FROM json_each(?1))", params![serde_json::json!(db_paths).to_string()])?;
@@ -2718,7 +2754,7 @@ fn remove_candidate(ws: &Workspace, conn: &Connection, host: &str, c: &Candidate
     }
     conn.execute("UPDATE events SET details_json = ?1 WHERE id = ?2", params![details.to_string(), id])?;
     res?;
-    let (bytes, notes) = kache_gc.unwrap_or((c.bytes, Vec::new()));
+    let (bytes, notes) = kache_gc.unwrap_or((freed_bytes, Vec::new()));
     Ok(Removal { kind: c.kind.clone(), path: c.path.clone(), bytes, archive, audit_event_id: id, notes })
 }
 
@@ -2888,6 +2924,47 @@ mod tests {
         assert!(has(&LiveContext::load(&ws, &conn, &quiet(), false).unwrap(), "active subagent #sa1"));
         conn.execute("UPDATE subagents SET status = 'ended'", []).unwrap();
         assert!(!has(&LiveContext::load(&ws, &conn, &quiet(), false).unwrap(), "referenced by"));
+    }
+
+    #[test]
+    fn test_item1016_remnant_archives_whole_tree_and_respects_live_refs() {
+        let _serial = one_at_a_time();
+        let (_tmp, ws, conn) = scratch_ws(false);
+        let actor = Actor::new(&ws, "agy", None).unwrap();
+        git(&ws.repo_root, &["init", "-q", "-b", "dev"]);
+        std::fs::write(ws.repo_root.join(".gitignore"), "peerswarm.state/").unwrap();
+        git(&ws.repo_root, &["add", ".gitignore"]);
+        git(&ws.repo_root, &["commit", "-q", "-m", "parent"]);
+        let index = ws.repo_root.join(".git/index");
+        let before = std::fs::read(&index).unwrap();
+        let wt = ws.peers_dir.join("agy/tasks/remnant");
+        std::fs::create_dir_all(wt.join(".pytest_cache")).unwrap();
+        std::fs::write(wt.join("draft"), "keep").unwrap();
+        let path = wt.display().to_string();
+        let c = LiveContext::load(&ws, &conn, &quiet(), true).unwrap().candidate(&ws, &conn, "worktrees", &wt, None);
+        assert!(c.branch.is_none() && c.live_reasons.iter().any(|r| r == REMNANT));
+        std::os::unix::fs::symlink(ws.repo_root.join(".git"), wt.join(".git")).unwrap();
+        assert!(remove_worktree(&ws, &conn, &path, true, &actor, &quiet()).is_err());
+        std::fs::remove_file(wt.join(".git")).unwrap();
+        conn.execute("INSERT INTO worktrees (path, peer_id, task_slug, branch, created_at) VALUES (?1, 'agy', 'remnant', 'custom', 't')", [&path]).unwrap();
+        conn.execute("INSERT INTO items (title, status, created_at, updated_at) VALUES ('i', 'open', 't', 't')", []).unwrap();
+        conn.execute("INSERT INTO reviews (item_id, author_peer, reviewer_peer, branch, status, created_at, updated_at)
+            VALUES (?1, 'agy', 'agy', 'custom', 'changes_requested', 't', 't')", [conn.last_insert_rowid()]).unwrap();
+        let remove = || remove_worktree(&ws, &conn, "remnant", false, &actor, &quiet());
+        assert!(remove().unwrap_err().to_string().contains("active review"));
+        conn.execute("UPDATE items SET status = 'done'", []).unwrap();
+        conn.execute("INSERT INTO merges (branch, submitted_by, status, created_at, updated_at) VALUES ('custom', 'agy', 'pending', 't', 't')", []).unwrap();
+        assert!(remove().unwrap_err().to_string().contains("active merge"));
+        conn.execute("UPDATE merges SET status = 'merged'", []).unwrap();
+        remove().unwrap();
+        assert!(!wt.exists());
+        let row = &audit(&conn, None, 1).unwrap()[0];
+        assert_eq!(row["bytes"], 0);
+        let saved = Path::new(row["archive"][0].as_str().unwrap());
+        assert!(saved.join(".pytest_cache").is_dir());
+        assert_eq!(std::fs::read_to_string(saved.join("draft")).unwrap(), "keep");
+        assert_eq!(std::fs::read(index).unwrap(), before);
+        assert_eq!(conn.query_row("SELECT count(*) FROM worktrees", [], |r| r.get::<_, i64>(0)).unwrap(), 0);
     }
 
     #[test]
