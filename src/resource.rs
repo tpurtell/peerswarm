@@ -729,7 +729,7 @@ fn is_provisional_teardown_fence(fenced_job_id: Option<i64>, fence_reason: Optio
     fenced_job_id.is_none() && fence_reason.map(str::trim) == Some(TEARDOWN_IN_PROGRESS_FENCE)
 }
 
-fn resource_requires_fail_closed_teardown(res: &str) -> bool {
+pub(crate) fn resource_requires_fail_closed_teardown(res: &str) -> bool {
     matches!(res, "sparks" | "export-mem") || res.starts_with("gpu") || res.ends_with("-gpu")
 }
 
@@ -3343,31 +3343,64 @@ pub(crate) fn hol_blockers_readonly(
     compute_hol_blockers(ws, &held, &queued, &allocs, now_epoch())
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OrdinaryReleaseOutcome {
+    /// Ticket was released (or already released / reassigned / non-local fence preserved).
+    ReleasedOrPreserved,
+    /// Atomically observed durable cancellation (`cancel_requested` or `terminate_requested`) on
+    /// the owning non-`remote_supervised` job inside `BEGIN IMMEDIATE`; ticket was kept held with
+    /// provisional teardown fence so caller MUST run full container/workload teardown.
+    CancelledRequiresTeardown,
+}
+
 #[cfg(test)]
 fn release_ticket_once(conn: &mut Connection, seq: i64) -> Result<()> {
-    release_ticket_once_inner(conn, seq, None)
+    release_ticket_once_inner(conn, seq, None, None).map(|_| ())
 }
 
 fn release_ticket_once_inner(
     conn: &mut Connection,
     seq: i64,
     clear_teardown_fence_for_pid: Option<i64>,
-) -> Result<()> {
+    guard_durable_cancel_for_pid: Option<i64>,
+) -> Result<OrdinaryReleaseOutcome> {
+    struct TicketReleaseRow {
+        state: String,
+        pid: i64,
+        fenced_job_id: Option<i64>,
+        fence_reason: Option<String>,
+        job_id: Option<i64>,
+    }
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let row: Option<(String, i64, Option<i64>, Option<String>)> = tx
+    let row: Option<TicketReleaseRow> = tx
         .query_row(
-            "SELECT state, pid, fenced_job_id, fence_reason FROM resource_tickets WHERE seq = ?1",
+            "SELECT state, pid, fenced_job_id, fence_reason, job_id FROM resource_tickets WHERE seq = ?1",
             params![seq],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            |r| {
+                Ok(TicketReleaseRow {
+                    state: r.get(0)?,
+                    pid: r.get(1)?,
+                    fenced_job_id: r.get(2)?,
+                    fence_reason: r.get(3)?,
+                    job_id: r.get(4)?,
+                })
+            },
         )
         .optional()?;
-    let Some((state, pid, fenced_job_id, fence_reason)) = row else {
+    let Some(TicketReleaseRow {
+        state,
+        pid,
+        fenced_job_id,
+        fence_reason,
+        job_id,
+    }) = row
+    else {
         tx.commit()?;
-        return Ok(());
+        return Ok(OrdinaryReleaseOutcome::ReleasedOrPreserved);
     };
     if state == "released" {
         tx.commit()?;
-        return Ok(());
+        return Ok(OrdinaryReleaseOutcome::ReleasedOrPreserved);
     }
     let is_provisional_teardown =
         fence_reason.as_deref().map(str::trim) == Some(TEARDOWN_IN_PROGRESS_FENCE);
@@ -3375,7 +3408,7 @@ fn release_ticket_once_inner(
         if state != "held" || pid != expected_pid {
             // Ownership no longer matches this supervisor (e.g. force-released or reassigned).
             tx.commit()?;
-            return Ok(());
+            return Ok(OrdinaryReleaseOutcome::ReleasedOrPreserved);
         }
         if fenced_job_id.is_some() {
             // Job-level durable fence (e.g. `retain_local_hardware_on_stop`) MUST stay held;
@@ -3395,7 +3428,7 @@ fn release_ticket_once_inner(
                 )?;
             }
             tx.commit()?;
-            return Ok(());
+            return Ok(OrdinaryReleaseOutcome::ReleasedOrPreserved);
         }
         if is_provisional_teardown || fence_reason.as_deref().is_none_or(|r| r.trim().is_empty()) {
             tx.execute(
@@ -3412,7 +3445,7 @@ fn release_ticket_once_inner(
                 params![now_iso(), seq, expected_pid],
             )?;
             tx.commit()?;
-            return Ok(());
+            return Ok(OrdinaryReleaseOutcome::ReleasedOrPreserved);
         }
         // Non-provisional fence_reason is still set -> preserve fence!
         tx.execute(
@@ -3420,7 +3453,46 @@ fn release_ticket_once_inner(
             params![seq],
         )?;
         tx.commit()?;
-        return Ok(());
+        return Ok(OrdinaryReleaseOutcome::ReleasedOrPreserved);
+    }
+    if let Some(expected_pid) = guard_durable_cancel_for_pid {
+        if state != "held" || pid != expected_pid {
+            tx.commit()?;
+            return Ok(OrdinaryReleaseOutcome::ReleasedOrPreserved);
+        }
+        if let Some(jid) = job_id.or(fenced_job_id) {
+            let local_job_cancelled = tx
+                .query_row(
+                    "SELECT exec_mode, cancel_requested, terminate_requested FROM jobs WHERE id = ?1",
+                    params![jid],
+                    |r| {
+                        Ok((
+                            r.get::<_, Option<String>>(0)?,
+                            r.get::<_, i64>(1)?,
+                            r.get::<_, i64>(2)?,
+                        ))
+                    },
+                )
+                .optional()?
+                .is_some_and(|(mode, cancel_req, term_req)| {
+                    mode.as_deref() != Some("remote_supervised")
+                        && (cancel_req != 0 || term_req != 0)
+                });
+            if local_job_cancelled {
+                // Atomically keep the ticket held and provisionally fenced for teardown so a
+                // child that trapped SIGTERM and exited 0 before supervisor signal delivery can
+                // never skip container/GPU teardown or prematurely release the lease.
+                tx.execute(
+                    "UPDATE resource_tickets
+                        SET release_by_epoch = NULL,
+                            fence_reason = COALESCE(fence_reason, ?1)
+                      WHERE seq = ?2 AND state = 'held' AND pid = ?3",
+                    params![TEARDOWN_IN_PROGRESS_FENCE, seq, expected_pid],
+                )?;
+                tx.commit()?;
+                return Ok(OrdinaryReleaseOutcome::CancelledRequiresTeardown);
+            }
+        }
     }
     if is_ticket_fenced(fenced_job_id, fence_reason.as_deref()) {
         // Durably fenced ticket (including provisional `'teardown in progress'` on non-confirmed
@@ -3431,7 +3503,7 @@ fn release_ticket_once_inner(
             params![seq],
         )?;
         tx.commit()?;
-        return Ok(());
+        return Ok(OrdinaryReleaseOutcome::ReleasedOrPreserved);
     }
     tx.execute("DELETE FROM resource_allocations WHERE ticket_seq = ?1", params![seq])?;
     tx.execute(
@@ -3439,7 +3511,7 @@ fn release_ticket_once_inner(
         params![now_iso(), seq],
     )?;
     tx.commit()?;
-    Ok(())
+    Ok(OrdinaryReleaseOutcome::ReleasedOrPreserved)
 }
 
 fn release_ticket_with_budget_inner(
@@ -3448,7 +3520,8 @@ fn release_ticket_with_budget_inner(
     max_retries: u32,
     max_total_wait: Duration,
     clear_teardown_fence_for_pid: Option<i64>,
-) -> Result<()> {
+    guard_durable_cancel_for_pid: Option<i64>,
+) -> Result<OrdinaryReleaseOutcome> {
     let deadline = Instant::now() + max_total_wait;
     crate::db::retry_sqlite_busy_bounded_with_sleep(
         max_retries,
@@ -3459,7 +3532,12 @@ fn release_ticket_with_budget_inner(
         || {
             let remaining = deadline.saturating_duration_since(Instant::now());
             let mut guard = crate::db::BusyTimeoutGuard::clamp(conn, remaining);
-            release_ticket_once_inner(guard.conn(), seq, clear_teardown_fence_for_pid)
+            release_ticket_once_inner(
+                guard.conn(),
+                seq,
+                clear_teardown_fence_for_pid,
+                guard_durable_cancel_for_pid,
+            )
         },
     )
 }
@@ -3470,11 +3548,26 @@ fn release_ticket_with_budget(
     max_retries: u32,
     max_total_wait: Duration,
 ) -> Result<()> {
-    release_ticket_with_budget_inner(conn, seq, max_retries, max_total_wait, None)
+    release_ticket_with_budget_inner(conn, seq, max_retries, max_total_wait, None, None).map(|_| ())
 }
 
 pub fn release_ticket(conn: &mut Connection, seq: i64) -> Result<()> {
     release_ticket_with_budget(conn, seq, RELEASE_BUSY_MAX_RETRIES, RELEASE_BUSY_MAX_WAIT)
+}
+
+fn release_ticket_guarding_cancellation(
+    conn: &mut Connection,
+    seq: i64,
+    expected_pid: i64,
+) -> Result<OrdinaryReleaseOutcome> {
+    release_ticket_with_budget_inner(
+        conn,
+        seq,
+        RELEASE_BUSY_MAX_RETRIES,
+        RELEASE_BUSY_MAX_WAIT,
+        None,
+        Some(expected_pid),
+    )
 }
 
 fn release_ticket_after_confirmed_teardown(
@@ -3488,7 +3581,9 @@ fn release_ticket_after_confirmed_teardown(
         RELEASE_BUSY_MAX_RETRIES,
         RELEASE_BUSY_MAX_WAIT,
         Some(expected_pid),
+        None,
     )
+    .map(|_| ())
 }
 
 /// Unfence and release a coordinator ticket inside an active SQLite write transaction.
@@ -4776,6 +4871,7 @@ fn stop_and_confirm_labelled_job_containers(
         }
     }
 
+    let mut waited_exiting: HashSet<String> = HashSet::new();
     loop {
         if !ownership.is_still_held()? {
             return Ok(());
@@ -4787,6 +4883,7 @@ fn stop_and_confirm_labelled_job_containers(
             EphemeralListOutcome::Found(list) => list,
         };
         let mut remaining = Vec::new();
+        let mut acted = false;
         for id in raw_remaining {
             if foreign_ids.contains(&id) {
                 continue;
@@ -4802,11 +4899,30 @@ fn stop_and_confirm_labelled_job_containers(
                     }
                     EphemeralInspectOutcome::Owned { running } => {
                         verified_owned_ids.insert(id.clone());
-                        if running && Instant::now() < deadline {
-                            if !stop_kill_wait(&id, &mut stopped_once, &mut killed_once)? {
-                                return Ok(());
+                        if Instant::now() < deadline {
+                            if running {
+                                if !stop_kill_wait(&id, &mut stopped_once, &mut killed_once)? {
+                                    return Ok(());
+                                }
+                                acted = true;
+                                continue;
+                            } else if waited_exiting.insert(id.clone()) {
+                                if matches!(
+                                    run_bounded_docker_wait(
+                                        &id,
+                                        None,
+                                        true,
+                                        deadline,
+                                        Some(ownership),
+                                        tools,
+                                    )?,
+                                    DockerStopOutcome::OwnershipLost
+                                ) {
+                                    return Ok(());
+                                }
+                                acted = true;
+                                continue;
                             }
-                            continue;
                         }
                     }
                 }
@@ -4814,9 +4930,15 @@ fn stop_and_confirm_labelled_job_containers(
                 if !stop_kill_wait(&id, &mut stopped_once, &mut killed_once)? {
                     return Ok(());
                 }
+                acted = true;
                 continue;
             }
             remaining.push(id);
+        }
+        if acted {
+            // Never report clean teardown after issuing stop/kill/wait without a fresh
+            // `docker ps` inventory confirming no owned containers survive.
+            continue;
         }
         if remaining.is_empty() {
             return Ok(());
@@ -5270,6 +5392,7 @@ where
             return Err(err).with_context(|| format!("failed spawning '{}'", opts.command[0]));
         }
     };
+    let child_pgid = child.id() as i32;
 
     let outcome = supervise_child_with_timeouts(
         &mut child,
@@ -5288,41 +5411,102 @@ where
         },
     )?;
 
-    if outcome.overran || outcome.signaled {
-        let extra_fence_reason = if outcome.pgid_confirmed_gone {
-            None
-        } else {
-            Some(
-                outcome
-                    .pgid_unconfirmed_reason
-                    .unwrap_or_else(|| "child process group could not be confirmed exited".to_string()),
-            )
-        };
-        finalize_teardown_or_fence(
-            ws,
-            conn,
-            TeardownSpec {
-                ticket_seq: seq,
-                owner_pid: grant.pid,
-                resources: &grant.resources,
-                allocated_slots: &grant.slots,
-                owner: opts.owner,
-                container: None,
-                escalated_sigkill: outcome.escalated_sigkill,
-                overran: outcome.overran,
-                signaled: outcome.signaled,
-                verify_budget: post_stop_verify_budget,
-                extra_fence_reason,
-            },
-            verify_teardown,
-        );
-        return Ok(outcome.exit_code);
+    let late_sig = signal_flag.load(Ordering::SeqCst);
+    let mut run_teardown = outcome.overran || outcome.signaled || late_sig != 0;
+    let final_exit_code = if !outcome.overran && !outcome.signaled && late_sig != 0 {
+        128 + late_sig
+    } else {
+        outcome.exit_code
+    };
+    let mut escalated_sigkill = outcome.escalated_sigkill;
+    let mut pgid_confirmed_gone = outcome.pgid_confirmed_gone;
+    let mut pgid_unconfirmed_reason = outcome.pgid_unconfirmed_reason;
+
+    if !run_teardown {
+        match release_ticket_guarding_cancellation(conn, seq, grant.pid) {
+            Ok(OrdinaryReleaseOutcome::ReleasedOrPreserved) => {
+                return Ok(final_exit_code);
+            }
+            Ok(OrdinaryReleaseOutcome::CancelledRequiresTeardown) => {
+                run_teardown = true;
+            }
+            Err(err) => {
+                eprintln!("peerswarm resource: warning: failed releasing ticket #{seq}: {err:#}");
+                return Ok(final_exit_code);
+            }
+        }
     }
 
-    if let Err(err) = release_ticket(conn, seq) {
-        eprintln!("peerswarm resource: warning: failed releasing ticket #{seq}: {err:#}");
+    if run_teardown && !outcome.overran && !outcome.signaled && pgid_has_live_processes(child_pgid)
+    {
+        // A child that trapped SIGTERM and exited early before supervisor signal delivery may have
+        // left surviving grandchildren in its process group; terminate and confirm PGID death.
+        signal_process_group(child_pgid, libc::SIGTERM);
+        let grace_dl = Instant::now() + Duration::from_secs(opts.stop_grace_secs);
+        while Instant::now() < grace_dl && pgid_has_live_processes(child_pgid) {
+            thread::sleep(Duration::from_millis(50));
+        }
+        if pgid_has_live_processes(child_pgid) {
+            escalated_sigkill = true;
+            signal_process_group(child_pgid, libc::SIGKILL);
+            let kill_dl = Instant::now() + sigkill_confirm_timeout;
+            let mut last_pulse = Instant::now();
+            while Instant::now() < kill_dl && pgid_has_live_processes(child_pgid) {
+                if last_pulse.elapsed() >= Duration::from_millis(200) {
+                    signal_process_group(child_pgid, libc::SIGKILL);
+                    last_pulse = Instant::now();
+                }
+                thread::sleep(Duration::from_millis(25));
+            }
+            if pgid_has_live_processes(child_pgid) {
+                pgid_confirmed_gone = false;
+                let survivors: Vec<String> = live_procs_in_pgid(child_pgid as i64)
+                    .into_iter()
+                    .map(|p| format!("{}({})", p.pid, p.comm))
+                    .collect();
+                pgid_unconfirmed_reason = Some(if !survivors.is_empty() {
+                    format!(
+                        "process group {child_pgid} still has live process(es) after SIGKILL ({}s confirm timeout): {}",
+                        sigkill_confirm_timeout.as_secs(),
+                        survivors.join(", ")
+                    )
+                } else {
+                    format!(
+                        "process group {child_pgid} could not be confirmed absent after SIGKILL ({}s confirm timeout)",
+                        sigkill_confirm_timeout.as_secs()
+                    )
+                });
+            }
+        }
     }
-    Ok(outcome.exit_code)
+
+    let extra_fence_reason = if pgid_confirmed_gone {
+        None
+    } else {
+        Some(
+            pgid_unconfirmed_reason
+                .unwrap_or_else(|| "child process group could not be confirmed exited".to_string()),
+        )
+    };
+    finalize_teardown_or_fence(
+        ws,
+        conn,
+        TeardownSpec {
+            ticket_seq: seq,
+            owner_pid: grant.pid,
+            resources: &grant.resources,
+            allocated_slots: &grant.slots,
+            owner: opts.owner,
+            container: None,
+            escalated_sigkill,
+            overran: outcome.overran,
+            signaled: outcome.signaled || late_sig != 0 || !outcome.overran,
+            verify_budget: post_stop_verify_budget,
+            extra_fence_reason,
+        },
+        verify_teardown,
+    );
+    Ok(final_exit_code)
 }
 
 struct TeardownSpec<'a> {
@@ -5846,11 +6030,34 @@ where
         return Ok(exit_code);
     }
 
-    if let Err(err) = release_ticket(conn, grant.ticket_seq) {
-        eprintln!(
-            "peerswarm resource: warning: failed releasing ticket #{}: {err:#}",
-            grant.ticket_seq
-        );
+    match release_ticket_guarding_cancellation(conn, grant.ticket_seq, grant.pid) {
+        Ok(OrdinaryReleaseOutcome::ReleasedOrPreserved) => {}
+        Ok(OrdinaryReleaseOutcome::CancelledRequiresTeardown) => {
+            finalize_teardown_or_fence(
+                ws,
+                conn,
+                TeardownSpec {
+                    ticket_seq: grant.ticket_seq,
+                    owner_pid: grant.pid,
+                    resources: &grant.resources,
+                    allocated_slots: &grant.slots,
+                    owner: opts.owner,
+                    container: opts.container,
+                    escalated_sigkill: false,
+                    overran: false,
+                    signaled: true,
+                    verify_budget: caller_signal_verify_budget,
+                    extra_fence_reason: None,
+                },
+                verify_teardown,
+            );
+        }
+        Err(err) => {
+            eprintln!(
+                "peerswarm resource: warning: failed releasing ticket #{}: {err:#}",
+                grant.ticket_seq
+            );
+        }
     }
     Ok(exit_code)
 }
@@ -11914,5 +12121,570 @@ esac
             held_during_teardown,
             "lease MUST remain held while teardown runs"
         );
+    }
+
+    #[test]
+    fn test_item1018_r2_late_container_surviving_kill_fences_with_no_local_gpu_pid() {
+        let (_tmp, ws) = make_swarm626_workspace();
+        let mut conn = crate::db::open_workspace_db(&ws).unwrap();
+        let unit = "peerswarm-late602.service";
+        conn.execute(
+            "INSERT INTO jobs (id, name, unit_name, workdir, command, log_path, exit_file, started_at, exec_mode)
+             VALUES (602, 'late602', ?1, '.', 'sleep 10', 'log', 'exit', CURRENT_TIMESTAMP, 'local')",
+            params![unit],
+        )
+        .unwrap();
+
+        let cid_1 = "1".repeat(64);
+        let cid_2 = "2".repeat(64);
+        let mock_dir = _tmp.path().join("mock-bin-late602");
+        let state_dir = _tmp.path().join("mock-state-late602");
+        std::fs::create_dir_all(&mock_dir).unwrap();
+        std::fs::create_dir_all(&state_dir).unwrap();
+        let call_log = state_dir.join("docker.log");
+
+        // Local GPU has ZERO compute PIDs so fencing depends strictly on container verification.
+        write_mock_script(
+            &mock_dir.join("nvidia-smi"),
+            "#!/usr/bin/env bash\ncase \"${1:-}\" in\n  --query-gpu=*) echo '1, GPU-11111111-1111-1111-1111-111111111111' ;;\n  --query-compute-apps=*) ;;\nesac\n",
+        );
+
+        // Mock docker:
+        // - Initial `ps` shows `cid_1` (which exits cleanly on `stop`).
+        // - Once `cid_1` is stopped, verification `ps` reveals a late container `cid_2`.
+        // - Unless `allow_kill_cid2` exists, `cid_2` survives BOTH `stop` and `kill` (and `wait` returns).
+        write_mock_script(
+            &mock_dir.join("docker"),
+            &format!(
+                r#"#!/usr/bin/env bash
+set -eu
+if [ "${{1:-}}" = "--host" ]; then
+  shift 2
+fi
+sub="${{1:-}}"
+shift || true
+printf '%s %s\n' "$sub" "$*" >> {call_log}
+case "$sub" in
+  ps)
+    filter=""
+    while [ $# -gt 0 ]; do
+      if [ "$1" = "--filter" ]; then filter="$2"; shift 2; else shift; fi
+    done
+    if [ "$filter" = "label=io.peerswarm.job_id=602" ]; then
+      if [ ! -f {state_dir}/stopped_{cid_1} ]; then
+        echo "{cid_1}|"
+      elif [ ! -f {state_dir}/killed_{cid_2} ]; then
+        echo "{cid_2}|"
+      fi
+    fi
+    ;;
+  inspect)
+    target="${{@: -1}}"
+    case "$target" in
+      {cid_1}) echo "{cid_1}|||602||||no|true" ;;
+      {cid_2}) echo "{cid_2}|||602||||no|true" ;;
+      *) exit 1 ;;
+    esac
+    ;;
+  stop)
+    target="${{@: -1}}"
+    if [ "$target" = "{cid_1}" ]; then
+      touch "{state_dir}/stopped_{cid_1}"
+      exit 0
+    fi
+    exit 1
+    ;;
+  kill)
+    target="${{@: -1}}"
+    if [ "$target" = "{cid_2}" ] && [ -f {state_dir}/allow_kill_cid2 ]; then
+      touch "{state_dir}/killed_{cid_2}"
+      exit 0
+    fi
+    # Simulate failed/ignored kill leaving `cid_2` alive!
+    exit 1
+    ;;
+  wait)
+    exit 0
+    ;;
+  *) exit 0 ;;
+esac
+"#,
+                call_log = crate::tmux::shell_quote(&call_log.display().to_string()),
+                state_dir = crate::tmux::shell_quote(&state_dir.display().to_string()),
+                cid_1 = cid_1,
+                cid_2 = cid_2,
+            ),
+        );
+
+        let tools = TeardownTools::with_mock_dir(&mock_dir, _tmp.path().join("proc-empty"));
+        let sig_a = AtomicI32::new(0);
+        let code = exec_with_locks_with_teardown(
+            &ws,
+            &mut conn,
+            ExecOptions {
+                locks: vec!["gpu1".into()],
+                exclusive: false,
+                wait_secs: 5,
+                wait_deadline: None,
+                max_run_secs: Some(1),
+                no_backfill: false,
+                stop_grace_secs: 1,
+                is_gate: false,
+                preflight: None,
+                preflight_at_grant: false,
+                preflight_timeout_secs: 10,
+                owner: "agy",
+                task: Some("item1018-r2-late-survives"),
+                branch: None,
+                sha: None,
+                nice: None,
+                command: vec!["sleep".into(), "10".into()],
+            },
+            &sig_a,
+            Duration::from_secs(2),
+            Duration::from_secs(2),
+            |ws, conn, ctx| {
+                conn.execute(
+                    "UPDATE resource_tickets SET job_id = 602 WHERE seq = ?1",
+                    params![ctx.ticket_seq],
+                )
+                .unwrap();
+                verify_and_stop_workload_teardown_with_tools(ws, conn, ctx, &tools)
+            },
+        )
+        .unwrap();
+        assert_eq!(code, EXIT_MAX_RUN_OVERRAN);
+
+        let (seq_a, state_a, fence_a): (i64, String, Option<String>) = conn
+            .query_row(
+                "SELECT seq, state, fence_reason FROM resource_tickets ORDER BY seq DESC LIMIT 1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(
+            state_a, "held",
+            "ticket MUST stay fenced when late verification-pass container survives kill (no local GPU PID)"
+        );
+        assert!(
+            fence_a
+                .as_deref()
+                .is_some_and(|r| r.contains(&cid_2[..12]) && r.contains("still running")),
+            "unexpected fence_reason for surviving late container: {fence_a:?}"
+        );
+        let calls_a = std::fs::read_to_string(&call_log).unwrap();
+        let kill_pos = calls_a
+            .find(&format!("kill {cid_2}"))
+            .expect("late container must receive docker kill fallback");
+        let wait_pos = calls_a
+            .find(&format!("wait {cid_2}"))
+            .expect("late container must receive docker wait");
+        let fresh_ps_pos = calls_a[wait_pos..]
+            .find("ps --no-trunc --filter label=io.peerswarm.job_id=602")
+            .expect("fresh docker ps inventory MUST run after stop/kill/wait before deciding outcome");
+        assert!(kill_pos < wait_pos && fresh_ps_pos > 0);
+        manual_release(&mut conn, seq_a, true).unwrap();
+
+        // Control case: late `cid_2` dies on `docker kill` -> fresh inventory confirms empty -> clean release!
+        let _ = std::fs::remove_file(state_dir.join(format!("stopped_{cid_1}")));
+        let _ = std::fs::remove_file(state_dir.join(format!("killed_{cid_2}")));
+        let _ = std::fs::remove_file(&call_log);
+        std::fs::write(state_dir.join("allow_kill_cid2"), "1").unwrap();
+
+        let sig_b = AtomicI32::new(0);
+        let code_b = exec_with_locks_with_teardown(
+            &ws,
+            &mut conn,
+            ExecOptions {
+                locks: vec!["gpu1".into()],
+                exclusive: false,
+                wait_secs: 5,
+                wait_deadline: None,
+                max_run_secs: Some(1),
+                no_backfill: false,
+                stop_grace_secs: 1,
+                is_gate: false,
+                preflight: None,
+                preflight_at_grant: false,
+                preflight_timeout_secs: 10,
+                owner: "agy",
+                task: Some("item1018-r2-late-killed"),
+                branch: None,
+                sha: None,
+                nice: None,
+                command: vec!["sleep".into(), "10".into()],
+            },
+            &sig_b,
+            Duration::from_secs(2),
+            Duration::from_secs(2),
+            |ws, conn, ctx| {
+                conn.execute(
+                    "UPDATE resource_tickets SET job_id = 602 WHERE seq = ?1",
+                    params![ctx.ticket_seq],
+                )
+                .unwrap();
+                verify_and_stop_workload_teardown_with_tools(ws, conn, ctx, &tools)
+            },
+        )
+        .unwrap();
+        assert_eq!(code_b, EXIT_MAX_RUN_OVERRAN);
+        let (state_b, fence_b): (String, Option<String>) = conn
+            .query_row(
+                "SELECT state, fence_reason FROM resource_tickets ORDER BY seq DESC LIMIT 1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(state_b, "released", "cleanly killed late container should release after fresh ps");
+        assert_eq!(fence_b, None);
+    }
+
+    #[test]
+    fn test_item1018_r2_term_trap_exit0_before_supervisor_signal_on_remote_gpu_ticket() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        std::fs::create_dir_all(repo.join("peerswarm.state/work")).unwrap();
+        std::fs::write(
+            repo.join("peerswarm.toml"),
+            r#"
+[project]
+name = "item1018-r2-remote-gpu"
+master = "agy"
+
+[peers.agy]
+cli = "agy"
+vendor = "google"
+model = "gemini-4-neon-xhigh"
+
+[resources]
+order = ["sparks", "gpu0", "gpu1", "kakapo", "kakapo-gpu", "cassowary-gpu", "export-mem", "build"]
+
+[resources.definitions.sparks]
+capacity = 1
+
+[resources.definitions.gpu0]
+capacity = 1
+
+[resources.definitions.gpu1]
+capacity = 1
+
+[resources.definitions.kakapo]
+capacity = 3
+ssh_host = "kakapo"
+
+[resources.definitions.kakapo-gpu]
+capacity = 1
+ssh_host = "kakapo"
+
+[resources.definitions.cassowary-gpu]
+capacity = 1
+ssh_host = "cassowary"
+
+[resources.definitions.export-mem]
+capacity = 1
+
+[resources.definitions.build]
+capacity = 2
+"#,
+        )
+        .unwrap();
+        let ws = Workspace::load_from_root(repo).unwrap();
+        let mut conn = crate::db::open_workspace_db(&ws).unwrap();
+
+        let cid_701 = "7".repeat(64);
+        let cid_702 = "8".repeat(64);
+        let mock_dir = tmp.path().join("mock-bin-trap");
+        let state_dir = tmp.path().join("mock-state-trap");
+        std::fs::create_dir_all(&mock_dir).unwrap();
+        std::fs::create_dir_all(&state_dir).unwrap();
+        let docker_log = state_dir.join("docker.log");
+
+        write_mock_script(
+            &mock_dir.join("docker"),
+            &format!(
+                r#"#!/usr/bin/env bash
+set -eu
+if [ "${{1:-}}" = "--host" ]; then
+  shift 2
+fi
+sub="${{1:-}}"
+shift || true
+printf '%s %s\n' "$sub" "$*" >> {docker_log}
+case "$sub" in
+  ps)
+    filter=""
+    while [ $# -gt 0 ]; do
+      if [ "$1" = "--filter" ]; then filter="$2"; shift 2; else shift; fi
+    done
+    if [ "$filter" = "label=io.peerswarm.job_id=701" ] && [ ! -f {state_dir}/stopped_{cid_701} ]; then
+      echo "{cid_701}|"
+    elif [ "$filter" = "label=io.peerswarm.job_id=702" ]; then
+      echo "{cid_702}|"
+    fi
+    ;;
+  inspect)
+    target="${{@: -1}}"
+    case "$target" in
+      {cid_701}) echo "{cid_701}|||701||||no|true" ;;
+      {cid_702}) echo "{cid_702}|||702||||no|true" ;;
+      *) exit 1 ;;
+    esac
+    ;;
+  stop)
+    target="${{@: -1}}"
+    if [ "$target" = "{cid_701}" ]; then
+      touch "{state_dir}/stopped_{cid_701}"
+      exit 0
+    fi
+    exit 1
+    ;;
+  kill)
+    exit 1
+    ;;
+  wait)
+    exit 0
+    ;;
+  *) exit 0 ;;
+esac
+"#,
+                docker_log = crate::tmux::shell_quote(&docker_log.display().to_string()),
+                state_dir = crate::tmux::shell_quote(&state_dir.display().to_string()),
+                cid_701 = cid_701,
+                cid_702 = cid_702,
+            ),
+        );
+        let tools = TeardownTools::with_mock_dir(&mock_dir, tmp.path().join("proc-empty"));
+
+        // --- Case 1: Full local `job stop` flow (`retain_local_hardware_on_stop` + `cancel_requested = 1`)
+        // on a `kakapo-gpu` (`*-gpu`) ticket where the child traps SIGTERM and exits 0 BEFORE the
+        // supervisor ever observes its own signal (`sig_flag` stays 0!). ---
+        conn.execute(
+            "INSERT INTO jobs (id, name, unit_name, workdir, command, log_path, exit_file, started_at, exec_mode)
+             VALUES (701, 'trap701', 'peerswarm-trap701.service', '.', 'trap-child', 'log', 'exit', CURRENT_TIMESTAMP, 'local')",
+            [],
+        )
+        .unwrap();
+
+        let ready_1 = tmp.path().join("child1.pid");
+        let ready_1_w = ready_1.clone();
+        let ws_w1 = ws.clone();
+        let stopper_1 = thread::spawn(move || {
+            let dl = Instant::now() + Duration::from_secs(5);
+            let child_pid: i32 = loop {
+                if let Ok(text) = std::fs::read_to_string(&ready_1_w) {
+                    if let Ok(pid) = text.trim().parse::<i32>() {
+                        break pid;
+                    }
+                }
+                assert!(Instant::now() < dl, "timed out waiting for trap child 1 PID");
+                thread::sleep(Duration::from_millis(15));
+            };
+            let mut wconn = crate::db::open_workspace_db(&ws_w1).unwrap();
+            let seq: i64 = wconn
+                .query_row(
+                    "SELECT seq FROM resource_tickets WHERE state = 'held' ORDER BY seq DESC LIMIT 1",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            let tx = wconn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .unwrap();
+            tx.execute(
+                "UPDATE resource_tickets SET job_id = 701 WHERE seq = ?1",
+                params![seq],
+            )
+            .unwrap();
+            tx.execute(
+                "UPDATE jobs SET cancel_requested = 1, terminate_requested = 1 WHERE id = 701",
+                [],
+            )
+            .unwrap();
+            let retained = crate::jobs::retain_local_hardware_on_stop(&tx, 701).unwrap();
+            assert_eq!(
+                retained, 1,
+                "retain_local_hardware_on_stop MUST pre-fence held *-gpu ticket"
+            );
+            tx.commit().unwrap();
+            // Signal ONLY the child (NOT the supervisor): child traps TERM and exits 0!
+            unsafe {
+                libc::kill(child_pid, libc::SIGTERM);
+            }
+        });
+
+        let sig_1 = AtomicI32::new(0);
+        let mut teardown_ran_1 = false;
+        let code_1 = exec_with_locks_with_teardown(
+            &ws,
+            &mut conn,
+            ExecOptions {
+                locks: vec!["kakapo-gpu".into()],
+                exclusive: false,
+                wait_secs: 5,
+                wait_deadline: None,
+                max_run_secs: None,
+                no_backfill: false,
+                stop_grace_secs: 2,
+                is_gate: false,
+                preflight: None,
+                preflight_at_grant: false,
+                preflight_timeout_secs: 10,
+                owner: "agy",
+                task: Some("item1018-r2-trap-prefenced"),
+                branch: None,
+                sha: None,
+                nice: None,
+                command: vec![
+                    "bash".into(),
+                    "-c".into(),
+                    format!(
+                        "trap 'exit 0' TERM; echo $$ > {}; while true; do sleep 0.05; done",
+                        crate::tmux::shell_quote(&ready_1.display().to_string())
+                    ),
+                ],
+            },
+            &sig_1,
+            Duration::from_secs(2),
+            Duration::from_secs(3),
+            |ws, conn, ctx| {
+                teardown_ran_1 = true;
+                verify_and_stop_workload_teardown_with_tools(ws, conn, ctx, &tools)
+            },
+        )
+        .unwrap();
+        stopper_1.join().unwrap();
+        assert_eq!(code_1, 0);
+        assert!(
+            teardown_ran_1,
+            "durable cancellation MUST force teardown even when TERM-trapping child exits 0 before supervisor signal"
+        );
+        let dlog_1 = std::fs::read_to_string(&docker_log).unwrap();
+        assert!(
+            dlog_1.contains(&format!("stop -t ")) && dlog_1.contains(&cid_701),
+            "labelled container for cancelled job #701 MUST be stopped:\n{dlog_1}"
+        );
+        let (seq_1, state_1, fenced_1, reason_1): (i64, String, Option<i64>, Option<String>) = conn
+            .query_row(
+                "SELECT seq, state, fenced_job_id, fence_reason FROM resource_tickets ORDER BY seq DESC LIMIT 1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .unwrap();
+        assert_eq!(state_1, "held", "pre-fenced *-gpu ticket MUST remain held");
+        assert_eq!(fenced_1, Some(701), "*-gpu ticket MUST retain fenced_job_id=701");
+        assert_eq!(reason_1, None, "provisional teardown marker clears once container check succeeds");
+        manual_release(&mut conn, seq_1, true).unwrap();
+
+        // --- Case 2: Atomic cancellation guard WITHOUT pre-fence (`fenced_job_id = NULL`,
+        // `jobs.cancel_requested = 1`) on `kakapo-gpu` where container survives kill -> MUST
+        // refuse ordinary release, run teardown, and fence ticket! ---
+        conn.execute(
+            "INSERT INTO jobs (id, name, unit_name, workdir, command, log_path, exit_file, started_at, exec_mode)
+             VALUES (702, 'trap702', 'peerswarm-trap702.service', '.', 'trap-child', 'log', 'exit', CURRENT_TIMESTAMP, 'local')",
+            [],
+        )
+        .unwrap();
+        let ready_2 = tmp.path().join("child2.pid");
+        let ready_2_w = ready_2.clone();
+        let ws_w2 = ws.clone();
+        let stopper_2 = thread::spawn(move || {
+            let dl = Instant::now() + Duration::from_secs(5);
+            let child_pid: i32 = loop {
+                if let Ok(text) = std::fs::read_to_string(&ready_2_w) {
+                    if let Ok(pid) = text.trim().parse::<i32>() {
+                        break pid;
+                    }
+                }
+                assert!(Instant::now() < dl, "timed out waiting for trap child 2 PID");
+                thread::sleep(Duration::from_millis(15));
+            };
+            let mut wconn = crate::db::open_workspace_db(&ws_w2).unwrap();
+            let seq: i64 = wconn
+                .query_row(
+                    "SELECT seq FROM resource_tickets WHERE state = 'held' ORDER BY seq DESC LIMIT 1",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            let tx = wconn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .unwrap();
+            tx.execute(
+                "UPDATE resource_tickets SET job_id = 702 WHERE seq = ?1",
+                params![seq],
+            )
+            .unwrap();
+            tx.execute(
+                "UPDATE jobs SET cancel_requested = 1 WHERE id = 702",
+                [],
+            )
+            .unwrap();
+            tx.commit().unwrap();
+            unsafe {
+                libc::kill(child_pid, libc::SIGTERM);
+            }
+        });
+
+        let sig_2 = AtomicI32::new(0);
+        let mut teardown_ran_2 = false;
+        let code_2 = exec_with_locks_with_teardown(
+            &ws,
+            &mut conn,
+            ExecOptions {
+                locks: vec!["kakapo-gpu".into()],
+                exclusive: false,
+                wait_secs: 5,
+                wait_deadline: None,
+                max_run_secs: None,
+                no_backfill: false,
+                stop_grace_secs: 1,
+                is_gate: false,
+                preflight: None,
+                preflight_at_grant: false,
+                preflight_timeout_secs: 10,
+                owner: "agy",
+                task: Some("item1018-r2-trap-unprefenced"),
+                branch: None,
+                sha: None,
+                nice: None,
+                command: vec![
+                    "bash".into(),
+                    "-c".into(),
+                    format!(
+                        "trap 'exit 0' TERM; echo $$ > {}; while true; do sleep 0.05; done",
+                        crate::tmux::shell_quote(&ready_2.display().to_string())
+                    ),
+                ],
+            },
+            &sig_2,
+            Duration::from_secs(2),
+            Duration::from_secs(2),
+            |ws, conn, ctx| {
+                teardown_ran_2 = true;
+                verify_and_stop_workload_teardown_with_tools(ws, conn, ctx, &tools)
+            },
+        )
+        .unwrap();
+        stopper_2.join().unwrap();
+        assert_eq!(code_2, 0);
+        assert!(teardown_ran_2, "atomic release guard must redirect cancelled job to teardown");
+        let (seq_2, state_2, reason_2): (i64, String, Option<String>) = conn
+            .query_row(
+                "SELECT seq, state, fence_reason FROM resource_tickets ORDER BY seq DESC LIMIT 1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(
+            state_2, "held",
+            "atomic cancellation guard MUST prevent release and fence *-gpu ticket when container survives"
+        );
+        assert!(
+            reason_2
+                .as_deref()
+                .is_some_and(|r| r.contains(&cid_702[..12]) && r.contains("still running")),
+            "expected surviving container fence_reason, got: {reason_2:?}"
+        );
+        manual_release(&mut conn, seq_2, true).unwrap();
     }
 }

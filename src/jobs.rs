@@ -5802,17 +5802,21 @@ enum StopPlan {
 }
 
 /// Called in the same immediate transaction that records cancel_requested.
-/// Docker servers may outlive the local unit, including on Spark hosts. Preserve
-/// only this job's already allocated hardware leases; do not infer cleanup from
-/// a systemd exit or a container name. CPU-only tickets keep their normal path.
-fn retain_local_hardware_on_stop(conn: &Connection, job_id: i64) -> Result<usize> {
+/// Docker servers may outlive the local unit, including on Spark/remote-GPU hosts.
+/// Preserve only this job's already allocated fail-closed hardware leases
+/// (matching `resource::resource_requires_fail_closed_teardown`: `sparks`,
+/// `export-mem`, `gpu*`, `*-gpu`); do not infer cleanup from a systemd exit or
+/// a container name. CPU-only tickets keep their normal path.
+pub(crate) fn retain_local_hardware_on_stop(conn: &Connection, job_id: i64) -> Result<usize> {
     let held = conn.execute(
         "UPDATE resource_tickets
          SET fenced_job_id = ?1, release_by_epoch = NULL
          WHERE job_id = ?1 AND state = 'held' AND fenced_job_id IS NULL
            AND EXISTS (SELECT 1 FROM resource_allocations a
                        WHERE a.ticket_seq = resource_tickets.seq
-                         AND a.resource IN ('gpu0', 'gpu1', 'sparks'))",
+                         AND (a.resource IN ('sparks', 'export-mem')
+                              OR a.resource GLOB 'gpu*'
+                              OR a.resource GLOB '*-gpu'))",
         [job_id],
     )?;
     conn.execute(
@@ -5820,7 +5824,9 @@ fn retain_local_hardware_on_stop(conn: &Connection, job_id: i64) -> Result<usize
          SET state = 'released', released_at = ?2, release_by_epoch = NULL
          WHERE job_id = ?1 AND state = 'queued'
            AND EXISTS (SELECT 1 FROM json_each(resources_json)
-                       WHERE value IN ('gpu0', 'gpu1', 'sparks'))",
+                       WHERE value IN ('sparks', 'export-mem')
+                          OR value GLOB 'gpu*'
+                          OR value GLOB '*-gpu')",
         params![job_id, now_iso()],
     )?;
     if held > 0 {
@@ -6205,11 +6211,9 @@ pub fn stop_job(ws: &Workspace, conn: &Connection, target: &str) -> Result<JobRe
                     crate::docker_teardown::DockerTeardownCheck::Unknown { reason } => {
                         let has_hw_locks = serde_json::from_str::<Vec<String>>(&job.locks_json)
                             .map(|locks| {
-                                locks.iter().any(|r| {
-                                    matches!(r.as_str(), "sparks" | "export-mem")
-                                        || r.starts_with("gpu")
-                                        || r.ends_with("-gpu")
-                                })
+                                locks
+                                    .iter()
+                                    .any(|r| resource::resource_requires_fail_closed_teardown(r))
                             })
                             .unwrap_or(false);
                         if has_hw_locks {
@@ -8298,8 +8302,15 @@ mod tests {
             ).unwrap();
         }
         for (seq, job, lock, state) in [
-            (1, 1, "gpu0", "held"), (2, 1, "build", "held"),
-            (3, 1, "sparks", "queued"), (4, 2, "gpu1", "held"),
+            (1, 1, "gpu0", "held"),
+            (2, 1, "build", "held"),
+            (3, 1, "sparks", "queued"),
+            (4, 2, "gpu1", "held"),
+            (5, 1, "kakapo-gpu", "held"),
+            (6, 1, "export-mem", "held"),
+            (7, 1, "cassowary-gpu", "queued"),
+            (8, 1, "export-mem", "queued"),
+            (9, 1, "cpu-gate", "queued"),
         ] {
             conn.execute(
                 "INSERT INTO resource_tickets (seq, job_id, resources_json, state,
@@ -8317,7 +8328,7 @@ mod tests {
         {
             let tx = ImmediateTx::begin(&conn).unwrap();
             conn.execute("UPDATE jobs SET cancel_requested = 1 WHERE id = 1", []).unwrap();
-            assert_eq!(retain_local_hardware_on_stop(&conn, 1).unwrap(), 1);
+            assert_eq!(retain_local_hardware_on_stop(&conn, 1).unwrap(), 3);
             tx.commit().unwrap();
         }
         let ticket = |seq| conn.query_row(
@@ -8330,6 +8341,11 @@ mod tests {
         assert_eq!(ticket(2), ("held".into(), None, Some(100.0)));
         assert_eq!(ticket(3), ("released".into(), None, None));
         assert_eq!(ticket(4), ("held".into(), None, Some(100.0)));
+        assert_eq!(ticket(5), ("held".into(), Some(1), None));
+        assert_eq!(ticket(6), ("held".into(), Some(1), None));
+        assert_eq!(ticket(7), ("released".into(), None, None));
+        assert_eq!(ticket(8), ("released".into(), None, None));
+        assert_eq!(ticket(9), ("queued".into(), None, Some(100.0)));
         warn_local_hardware_cleanup(&conn, &get_job(&conn, 1).unwrap()).unwrap();
         let alerts: i64 = conn.query_row(
             "SELECT COUNT(*) FROM events WHERE kind = 'resource.cleanup_pending'", [],
