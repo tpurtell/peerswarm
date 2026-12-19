@@ -7514,8 +7514,18 @@ pub(crate) fn idle_footer_proven(cli: &str, screen: &str) -> bool {
     if !screen_has_empty_prompt(cli, screen) { return false; }
     let lines: Vec<&str> = screen.lines().filter(|l| !l.trim().is_empty()).collect();
     let Some(prompt) = lines.iter().rposition(|l| cli_prompt_line(cli, l)) else { return false; };
-    let footer: Vec<&str> = lines[prompt + 1..].iter().map(|l| l.trim())
+    let mut footer: Vec<&str> = lines[prompt + 1..].iter().map(|l| l.trim())
         .filter(|l| !l.chars().all(|c| matches!(c, '─' | '━' | '┄' | '╌' | ' '))).collect();
+    if cli == "claude" {
+        // Claude renders an optional right-aligned billing-mode badge (`usage credits`,
+        // `Now using usage credits`, etc.) either trailing on the permissions line or
+        // wrapped onto a single standalone footer line immediately below it.
+        if footer.len() >= 2 && is_claude_usage_credits_badge(footer[footer.len() - 1]) {
+            footer.pop();
+        } else if let Some(last) = footer.last_mut() {
+            *last = strip_claude_trailing_usage_credits_badge(last);
+        }
+    }
     // Claude's optional custom statusLine prints `user@host:/cwd` above the
     // permissions bar and truncates long worktree paths at 80 cols with `…`.
     // Allow `…` only on that standalone absolute-path CWD line, never on the
@@ -7722,6 +7732,7 @@ fn without_known_background_text(cli: &str, screen: &str) -> Option<String> {
     let agy_more = AGY_MORE.get_or_init(|| Regex::new(r"^\s*↓ [1-9]\d* more$").unwrap());
     let mut below_prompt_box = false; // agy's rows come after the line under its prompt, so never inside a draft
     let mut seen_agy_bg_row = false;
+    let mut expect_claude_credits_badge = false;
     for line in &lines[prompt + 1..] {
         if cli == "agy" {
             below_prompt_box |= is_box_rule_line(line);
@@ -7761,30 +7772,46 @@ fn without_known_background_text(cli: &str, screen: &str) -> Option<String> {
                 continue;
             }
         }
-        out.push(if cli == "claude" && line.contains("bypass permissions on") {
-            // Claude's permissions footer also counts its background work, shows the
-            // idle fleet-switcher badge (`← 1 agent` / `← for agents`), and may show a
-            // named plan/tab badge (`⧉ Hosts cleanup UI increm…`) which can push the
-            // separator right to column 80 and change independently during the stability check.
-            static COUNT: OnceLock<Regex> = OnceLock::new();
-            let count = COUNT.get_or_init(|| Regex::new(r"^(?:[1-9]\d* (?:shells?|local agents?)|← 1 agent|← for agents)$").unwrap());
-            let raw_parts: Vec<&str> = line.split('·').map(str::trim).collect();
-            let clipped_named_badge = line.chars().count() >= 74
-                && raw_parts.iter().any(|p| is_claude_named_pane_badge(p));
-            raw_parts
-                .into_iter()
-                .enumerate()
-                .filter(|&(i, piece)| {
-                    !count.is_match(piece)
-                        && !is_claude_named_pane_badge(piece)
-                        && !(clipped_named_badge && piece.is_empty() && i > 0)
-                })
-                .map(|(_, piece)| piece)
-                .collect::<Vec<_>>()
-                .join(" · ")
-        } else {
-            line.to_string()
-        });
+        if cli == "claude" {
+            if expect_claude_credits_badge && !line.trim().is_empty() {
+                expect_claude_credits_badge = false;
+                if is_claude_usage_credits_badge(line) {
+                    continue;
+                }
+            }
+            if is_claude_mode_footer_line(line) {
+                let stripped = strip_claude_trailing_usage_credits_badge(line);
+                expect_claude_credits_badge = stripped == *line;
+                if stripped.contains("bypass permissions on") {
+                    // Claude's permissions footer also counts its background work, shows the
+                    // idle fleet-switcher badge (`← 1 agent` / `← for agents`), and may show a
+                    // named plan/tab badge (`⧉ Hosts cleanup UI increm…`) which can push the
+                    // separator right to column 80 and change independently during the stability check.
+                    static COUNT: OnceLock<Regex> = OnceLock::new();
+                    let count = COUNT.get_or_init(|| Regex::new(r"^(?:[1-9]\d* (?:shells?|local agents?)|← 1 agent|← for agents)$").unwrap());
+                    let raw_parts: Vec<&str> = stripped.split('·').map(str::trim).collect();
+                    let clipped_named_badge = stripped.chars().count() >= 74
+                        && raw_parts.iter().any(|p| is_claude_named_pane_badge(p));
+                    out.push(
+                        raw_parts
+                            .into_iter()
+                            .enumerate()
+                            .filter(|&(i, piece)| {
+                                !count.is_match(piece)
+                                    && !is_claude_named_pane_badge(piece)
+                                    && !(clipped_named_badge && piece.is_empty() && i > 0)
+                            })
+                            .map(|(_, piece)| piece)
+                            .collect::<Vec<_>>()
+                            .join(" · "),
+                    );
+                } else {
+                    out.push(stripped.to_string());
+                }
+                continue;
+            }
+        }
+        out.push(line.to_string());
     }
     Some(out.join("\n"))
 }
@@ -7803,6 +7830,61 @@ fn is_claude_named_pane_badge(piece: &str) -> bool {
         Regex::new(r"(?i)\besc\b|interrupt|cancel|ctrl\+c|\bqueued\b|approv|permission|your input|needs you|\[y/n\]").unwrap()
     });
     rest.chars().any(|c| c.is_alphanumeric()) && !unsafe_re.is_match(rest)
+}
+
+fn is_claude_mode_footer_line(line: &str) -> bool {
+    line.contains("bypass permissions on")
+        || line.contains("accept edits on")
+        || line.contains("plan mode on")
+        || line.contains("? for shortcuts")
+}
+
+/// Exact right-aligned billing-mode / overage-credit notices Claude Code renders
+/// in its status footer (either trailing on the permissions line or wrapped onto
+/// its own line right below it). Never matches arbitrary text, interrupt cues,
+/// or approval prompts.
+fn is_claude_usage_credits_badge(s: &str) -> bool {
+    matches!(
+        s.trim(),
+        "usage credits"
+            | "extra usage"
+            | "Now using credits"
+            | "Now using extra usage"
+            | "Now using usage credits"
+            | "Now using your usage allocation"
+            | "You're now using extra usage"
+            | "You're now using usage credits"
+            | "You're now using your usage allocation"
+    )
+}
+
+/// Strip a right-aligned Claude billing-mode badge from the end of a single
+/// permissions-footer line. Requires `>= 2` spaces before the exact badge (or
+/// 1 space when the line fills an 80-col terminal), non-empty prefix, and never
+/// strips after a `·` delimiter.
+fn strip_claude_trailing_usage_credits_badge(line: &str) -> &str {
+    let trimmed = line.trim_end();
+    for badge in [
+        "You're now using your usage allocation",
+        "You're now using usage credits",
+        "You're now using extra usage",
+        "Now using your usage allocation",
+        "Now using usage credits",
+        "Now using extra usage",
+        "Now using credits",
+        "usage credits",
+        "extra usage",
+    ] {
+        if let Some(prefix) = trimmed.strip_suffix(badge) {
+            let trimmed_prefix = prefix.trim_end();
+            let spaced_right = prefix.ends_with("  ")
+                || (prefix.ends_with(' ') && trimmed.chars().count() >= 76);
+            if spaced_right && !trimmed_prefix.is_empty() && !trimmed_prefix.ends_with('·') {
+                return trimmed_prefix;
+            }
+        }
+    }
+    line
 }
 
 /// Claude's idle footer with its list of helpers, from real idle screens:
@@ -7841,9 +7923,11 @@ fn claude_idle_with_helper_rows(below: &[&str]) -> Option<Vec<String>> {
     static ASKS: OnceLock<Regex> = OnceLock::new();
     let asks = ASKS.get_or_init(|| Regex::new(r"(?i)approv|permission|your input|needs you|\[y/n\]").unwrap());
     let at = below.iter().position(|l| l.contains("bypass permissions on"))?;
-    let parts: Vec<&str> = below[at].split('·').map(str::trim).collect();
+    let mode_line = strip_claude_trailing_usage_credits_badge(below[at]);
+    let stripped_inline_credits = mode_line != below[at];
+    let parts: Vec<&str> = mode_line.split('·').map(str::trim).collect();
     let is_badge = |p: &str| panes_re.is_match(p) || is_claude_named_pane_badge(p);
-    let width_clipped = below[at].chars().count() >= 74;
+    let width_clipped = mode_line.chars().count() >= 74;
     let clipped_tail_ok = |tail: &str| {
         tail.is_empty()
             || agent_re.is_match(tail)
@@ -7891,7 +7975,10 @@ fn claude_idle_with_helper_rows(below: &[&str]) -> Option<Vec<String>> {
             && is_claude_named_pane_badge(parts[1]) => None,
         _ => return None,
     };
-    let mut rows = below[at + 1..].iter().filter(|l| !l.trim().is_empty());
+    let mut rows = below[at + 1..].iter().filter(|l| !l.trim().is_empty()).peekable();
+    if !stripped_inline_credits && rows.peek().is_some_and(|l| is_claude_usage_credits_badge(l)) {
+        rows.next();
+    }
     if rows.next()?.trim() != "● main" { return None; }
     let mut rows: Vec<_> = rows.collect();
     static MORE: OnceLock<Regex> = OnceLock::new();
@@ -10066,6 +10153,208 @@ esc to cancel                            Gemini 4 Neon · high · AI Credits: 88
             assert!(
                 usage_read_screen("claude", &bad).is_none(),
                 "must refuse {why}:\n{bad}"
+            );
+        }
+
+        // Real live 80x50 idle Claude screen when the active account crosses into paid
+        // overage credits and wraps the right-aligned `usage credits` badge onto the line
+        // between the permissions footer and `● main`:
+        let claude_usage_credits_helpers = "\
+● Checked.
+
+✻ Waiting for 2 background agents to finish
+                                         ✔ Update installed · restart to apply
+─────────────────────────────────────────── cuteafd-claude 2026-12-19 (vimoin) ─
+❯\u{a0}
+────────────────────────────────────────────────────────────────────────────────
+  tj@raptor:/home/tj/Developer/cuteafd
+  ⏵⏵ bypass permissions on · 3 background tasks · ← 1 agent · ↓ to manage
+                                                                 usage credits
+
+  ● main
+  ◯ general-purpose  Checking relaunched encode l… 2h 2m 50s · ↓ 342.8k tokens
+  ◯ general-purpose  Waiting on RTX GLM job          41m 48s · ↓ 183.7k tokens
+";
+        let normalized_with_credits = usage_read_screen("claude", claude_usage_credits_helpers);
+        assert!(
+            normalized_with_credits.is_some(),
+            "live Claude idle screen with wrapped `usage credits` above `● main` must pass usage_read_screen"
+        );
+        assert!(
+            !no_work_to_interrupt_proven(&conn_sw, "claude", "claude", claude_usage_credits_helpers).unwrap(),
+            "switch/relaunch must still refuse active helper rows with `usage credits`"
+        );
+        // Stability across badge appearance/wording changes (wrapped, inline, `Now using usage credits`, absent):
+        let claude_credits_removed = claude_usage_credits_helpers.replace(
+            "                                                                 usage credits\n",
+            "",
+        );
+        let claude_credits_now_using = claude_usage_credits_helpers.replace(
+            "usage credits",
+            "Now using usage credits",
+        );
+        let claude_credits_inline_helpers = claude_credits_removed.replace(
+            "  ⏵⏵ bypass permissions on · 3 background tasks · ← 1 agent · ↓ to manage",
+            "  ⏵⏵ bypass permissions on · 3 background tasks · ← 1 agent · ↓ to manage   usage credits",
+        );
+        assert_eq!(normalized_with_credits, usage_read_screen("claude", &claude_credits_removed));
+        assert_eq!(normalized_with_credits, usage_read_screen("claude", &claude_credits_now_using));
+        assert_eq!(normalized_with_credits, usage_read_screen("claude", &claude_credits_inline_helpers));
+
+        // Real live working screen with wrapped `usage credits` MUST still refuse:
+        let claude_usage_credits_working = "\
+✢ Nesting… (11s · ↓ 738 tokens · thinking with high effort)
+                                         ✔ Update installed · restart to apply
+─────────────────────────────────────────── cuteafd-claude 2026-12-19 (vimoin) ─
+❯\u{a0}
+────────────────────────────────────────────────────────────────────────────────
+  tj@raptor:/home/tj/Developer/cuteafd
+  ⏵⏵ bypass permissions on · 3 background tasks · esc to interrupt · ← 1 agen…
+                                                                 usage credits
+
+  ● main
+  ◯ general-purpose  Checking relaunched encode la… 2h 5m 5s · ↓ 342.8k tokens
+  ◯ general-purpose  Waiting on RTX GLM job           44m 3s · ↓ 183.7k tokens
+";
+        assert!(
+            usage_read_screen("claude", claude_usage_credits_working).is_none(),
+            "live working Claude screen with `usage credits` must still be refused"
+        );
+
+        // Zero-helper Claude screen with wrapped or inline right-aligned billing badge
+        // passes both `usage_read_screen` and `idle_footer_proven` / `no_work_to_interrupt_proven`:
+        let claude_plain_credits_wrapped = "\
+● Done.
+
+✻ Sautéed for 8s · done 9:01 PM
+─────────────────────────────────────────── cuteafd-claude 2026-12-19 (vimoin) ─
+❯\u{a0}
+────────────────────────────────────────────────────────────────────────────────
+  tj@raptor:/home/tj/Developer/cuteafd
+  ⏵⏵ bypass permissions on (shift+tab to cycle) · ← 1 agent
+                                                                 usage credits
+";
+        let claude_plain_credits_inline = "\
+● Done.
+
+✻ Sautéed for 8s · done 9:01 PM
+─────────────────────────────────────────── cuteafd-claude 2026-12-19 (vimoin) ─
+❯\u{a0}
+────────────────────────────────────────────────────────────────────────────────
+  tj@raptor:/home/tj/Developer/cuteafd
+  ⏵⏵ bypass permissions on (shift+tab to cycle) · ← 1 agent     Now using extra usage
+";
+        let claude_plain_credits_tight_80 = "\
+● Done.
+
+✻ Sautéed for 8s · done 9:01 PM
+─────────────────────────────────────────── cuteafd-claude 2026-12-19 (vimoin) ─
+❯\u{a0}
+────────────────────────────────────────────────────────────────────────────────
+  tj@raptor:/home/tj/Developer/cuteafd
+  ⏵⏵ bypass permissions on (shift+tab to cycle) · ⧉ 15 · ← 1 agent usage credits
+";
+        let claude_plain_no_credits = claude_plain_credits_wrapped.replace(
+            "                                                                 usage credits\n",
+            "",
+        );
+        for (label, screen) in [
+            ("wrapped usage credits", claude_plain_credits_wrapped),
+            ("inline Now using extra usage", claude_plain_credits_inline),
+            ("tight 80-col inline usage credits", claude_plain_credits_tight_80),
+        ] {
+            assert!(
+                usage_read_screen("claude", screen).is_some(),
+                "zero-helper Claude ({label}) must pass usage_read_screen"
+            );
+            assert!(
+                idle_footer_proven("claude", screen),
+                "zero-helper Claude ({label}) must pass idle_footer_proven"
+            );
+            assert!(
+                no_work_to_interrupt_proven(&conn_sw, "claude", "claude", screen).unwrap(),
+                "zero-helper Claude ({label}) must be switch-safe"
+            );
+        }
+        assert_eq!(
+            usage_read_screen("claude", claude_plain_credits_wrapped),
+            usage_read_screen("claude", &claude_plain_no_credits),
+        );
+        assert_eq!(
+            usage_read_screen("claude", claude_plain_credits_inline),
+            usage_read_screen("claude", &claude_plain_no_credits),
+        );
+        let claude_accept_edits_credits = claude_plain_credits_wrapped.replace(
+            "⏵⏵ bypass permissions on (shift+tab to cycle) · ← 1 agent",
+            "⏵⏵ accept edits on (shift+tab to cycle)",
+        );
+        assert!(usage_read_screen("claude", &claude_accept_edits_credits).is_some());
+        assert!(idle_footer_proven("claude", &claude_accept_edits_credits));
+
+        // Negative safety cases for `usage credits` badge handling MUST fail closed:
+        for (why, bad) in [
+            (
+                "esc to interrupt on wrapped badge row",
+                claude_usage_credits_helpers.replace("usage credits", "usage credits · esc to interrupt"),
+            ),
+            (
+                "unknown text on wrapped row before ● main",
+                claude_usage_credits_helpers.replace("usage credits", "approaching weekly limit"),
+            ),
+            (
+                "duplicate wrapped usage credits rows",
+                claude_usage_credits_helpers.replace(
+                    "                                                                 usage credits\n",
+                    "                                                                 usage credits\n                                                                 usage credits\n",
+                ),
+            ),
+            (
+                "both inline and wrapped usage credits",
+                claude_usage_credits_helpers.replace(
+                    "↓ to manage",
+                    "↓ to manage   usage credits",
+                ),
+            ),
+            (
+                "short unclipped named badge padded with spaces before usage credits",
+                claude_credits_removed.replace(
+                    "  ⏵⏵ bypass permissions on · 3 background tasks · ← 1 agent · ↓ to manage",
+                    "  ⏵⏵ bypass permissions on · ⧉ Short                            usage credits",
+                ),
+            ),
+            (
+                "usage credits alone without permissions line",
+                claude_plain_credits_wrapped.replace(
+                    "  ⏵⏵ bypass permissions on (shift+tab to cycle) · ← 1 agent\n",
+                    "",
+                ),
+            ),
+            (
+                "middle-dot usage credits piece",
+                claude_plain_no_credits.replace(
+                    "← 1 agent",
+                    "← 1 agent · usage credits",
+                ),
+            ),
+            (
+                "short line single-space concatenation",
+                claude_plain_no_credits.replace(
+                    "  ⏵⏵ bypass permissions on (shift+tab to cycle) · ← 1 agent",
+                    "  ⏵⏵ bypass permissions on usage credits",
+                ),
+            ),
+            (
+                "esc to interrupt with inline usage credits",
+                claude_plain_credits_inline.replace("← 1 agent", "esc to interrupt"),
+            ),
+        ] {
+            assert!(
+                usage_read_screen("claude", &bad).is_none(),
+                "must refuse {why}:\n{bad}"
+            );
+            assert!(
+                !idle_footer_proven("claude", &bad),
+                "idle_footer_proven must refuse {why}:\n{bad}"
             );
         }
     }
