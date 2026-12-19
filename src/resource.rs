@@ -2158,6 +2158,17 @@ fn handle_wait_loop_sqlite_busy(
     BusyWaitAction::Retry
 }
 
+fn ticket_is_queued_in_tx(conn: &Connection, seq: i64) -> Result<bool> {
+    let state: Option<String> = conn
+        .query_row(
+            "SELECT state FROM resource_tickets WHERE seq = ?1",
+            params![seq],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(state.as_deref() == Some("queued"))
+}
+
 fn ticket_is_canceled_local_hardware(
     conn: &Connection,
     seq: i64,
@@ -2165,14 +2176,14 @@ fn ticket_is_canceled_local_hardware(
 ) -> Result<bool> {
     if !canonical
         .iter()
-        .any(|r| matches!(r.as_str(), "gpu0" | "gpu1" | "sparks"))
+        .any(|r| resource_requires_fail_closed_teardown(r))
     {
         return Ok(false);
     }
     let canceled = conn.query_row(
         "SELECT EXISTS(
             SELECT 1 FROM resource_tickets t JOIN jobs j ON j.id = t.job_id
-            WHERE t.seq = ?1 AND j.cancel_requested = 1
+            WHERE t.seq = ?1 AND (j.cancel_requested != 0 OR j.terminate_requested != 0)
               AND (j.exec_mode = 'local' OR (j.exec_mode = '' AND j.host = 'local'))
         )",
         [seq],
@@ -2688,25 +2699,27 @@ fn can_ticket_grant_now(
     stop_grace_secs: u64,
     gate_ancestors: &HashSet<i64>,
 ) -> Result<(bool, Vec<FenceAlertRecord>)> {
-    let (canceled, held, queued, allocs) = {
+    let (held, queued, allocs) = {
         let tx = conn.transaction_with_behavior(TransactionBehavior::Deferred)?;
-        let canceled = ticket_is_canceled_local_hardware(&tx, seq, canonical)?;
-        if canceled {
+        if !ticket_is_queued_in_tx(&tx, seq)?
+            || ticket_is_canceled_local_hardware(&tx, seq, canonical)?
+        {
             return Ok((false, Vec::new()));
         }
         let held = load_tickets_by_state_in_tx(&tx, "held")?;
         let queued = load_tickets_by_state_in_tx(&tx, "queued")?;
         let allocs = load_allocations_in_tx(&tx)?;
-        (canceled, held, queued, allocs)
+        (held, queued, allocs)
     };
-    let _ = canceled;
 
     let mut orphaned_fences = Vec::new();
     let (held, queued, allocs) = if has_reapable_dead_in_slices(&held, &queued) {
         let reap_out = reap_dead_tickets_once(conn)?;
         orphaned_fences = reap_out.orphaned_fences;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Deferred)?;
-        if ticket_is_canceled_local_hardware(&tx, seq, canonical)? {
+        if !ticket_is_queued_in_tx(&tx, seq)?
+            || ticket_is_canceled_local_hardware(&tx, seq, canonical)?
+        {
             return Ok((false, orphaned_fences));
         }
         let held = load_tickets_by_state_in_tx(&tx, "held")?;
@@ -2756,7 +2769,9 @@ fn try_grant_ticket(
     // BEGIN IMMEDIATE every 250ms while slots are held by live holders or older FIFO waiters.
     {
         let tx = conn.transaction_with_behavior(TransactionBehavior::Deferred)?;
-        if ticket_is_canceled_local_hardware(&tx, seq, canonical)? {
+        if !ticket_is_queued_in_tx(&tx, seq)?
+            || ticket_is_canceled_local_hardware(&tx, seq, canonical)?
+        {
             return Ok((None, Vec::new()));
         }
         if enclosing_gate_seq.is_none() {
@@ -2791,9 +2806,12 @@ fn try_grant_ticket(
     }
     let reap_out = reap_dead_in_tx(&tx)?;
 
-    // Serialize a local durable hardware grant with job stop. A canceled job must
-    // not acquire a fresh hardware allocation after the stop transaction.
-    if ticket_is_canceled_local_hardware(&tx, seq, canonical)? {
+    // Serialize a local durable hardware grant with job stop. A non-queued (e.g.
+    // already released on stop) or canceled ticket must never acquire a fresh
+    // hardware allocation or flip `released` back to `held`.
+    if !ticket_is_queued_in_tx(&tx, seq)?
+        || ticket_is_canceled_local_hardware(&tx, seq, canonical)?
+    {
         tx.commit()?;
         return Ok((None, reap_out.orphaned_fences));
     }
@@ -2807,10 +2825,14 @@ fn try_grant_ticket(
         } else {
             max_run_secs.map(|m| now_epoch() + m as f64 + stop_grace_secs as f64 + 5.0)
         };
-        tx.execute(
-            "UPDATE resource_tickets SET state = 'held', granted_at = ?1, release_by_epoch = ?2 WHERE seq = ?3",
+        let updated = tx.execute(
+            "UPDATE resource_tickets SET state = 'held', granted_at = ?1, release_by_epoch = ?2 WHERE seq = ?3 AND state = 'queued'",
             params![granted_at, release_by, seq],
         )?;
+        if updated != 1 {
+            tx.commit()?;
+            return Ok((None, reap_out.orphaned_fences));
+        }
         if grant_deadline.is_some_and(|dl| Instant::now() >= dl) {
             return Ok((None, Vec::new()));
         }
@@ -2860,8 +2882,22 @@ fn try_grant_ticket(
         return Ok((None, reap_out.orphaned_fences));
     };
 
-    // 3. Grant atomically (never committing past `--wait` deadline)!
+    // 3. Grant atomically (never committing past `--wait` deadline and never flipping a
+    //    non-`queued` ticket back to `held`)!
     let granted_at = now_iso();
+    let updated = tx.execute(
+        "UPDATE resource_tickets SET
+            state = 'held',
+            granted_at = ?1,
+            release_by_epoch = ?2,
+            backfilled_ahead_of = ?3
+         WHERE seq = ?4 AND state = 'queued'",
+        params![granted_at, release_by, backfilled_ahead_of, seq],
+    )?;
+    if updated != 1 {
+        tx.commit()?;
+        return Ok((None, reap_out.orphaned_fences));
+    }
     for (res, slots) in &chosen_slots {
         for slot in slots {
             tx.execute(
@@ -2870,15 +2906,6 @@ fn try_grant_ticket(
             )?;
         }
     }
-    tx.execute(
-        "UPDATE resource_tickets SET
-            state = 'held',
-            granted_at = ?1,
-            release_by_epoch = ?2,
-            backfilled_ahead_of = ?3
-         WHERE seq = ?4",
-        params![granted_at, release_by, backfilled_ahead_of, seq],
-    )?;
     let owner: String = tx.query_row(
         "SELECT owner FROM resource_tickets WHERE seq = ?1",
         params![seq],
@@ -12686,5 +12713,236 @@ esac
             "expected surviving container fence_reason, got: {reason_2:?}"
         );
         manual_release(&mut conn, seq_2, true).unwrap();
+    }
+
+    #[test]
+    fn test_item1018_r3_canceled_queued_remote_gpu_and_export_mem_waiters_never_grant() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        std::fs::create_dir_all(repo.join("peerswarm.state/work")).unwrap();
+        std::fs::write(
+            repo.join("peerswarm.toml"),
+            r#"
+[project]
+name = "item1018-r3-grant-guard"
+master = "agy"
+
+[peers.agy]
+cli = "agy"
+vendor = "google"
+model = "gemini-4-neon-xhigh"
+
+[resources]
+order = ["sparks", "gpu0", "gpu1", "kakapo", "kakapo-gpu", "export-mem", "build"]
+
+[resources.definitions.sparks]
+capacity = 1
+
+[resources.definitions.gpu0]
+capacity = 1
+
+[resources.definitions.gpu1]
+capacity = 1
+
+[resources.definitions.kakapo]
+capacity = 3
+ssh_host = "kakapo"
+
+[resources.definitions.kakapo-gpu]
+capacity = 1
+ssh_host = "kakapo"
+
+[resources.definitions.export-mem]
+capacity = 1
+
+[resources.definitions.build]
+capacity = 2
+"#,
+        )
+        .unwrap();
+        let ws = Workspace::load_from_root(repo).unwrap();
+        let mut conn = crate::db::open_workspace_db(&ws).unwrap();
+        let (pid, ticks) = current_pid_and_ticks();
+
+        // 1. After `retain_local_hardware_on_stop` releases queued `kakapo-gpu` and `export-mem`
+        //    waiters (both regular and enclosed-gate paths), neither `can_ticket_grant_now` nor
+        //    `try_grant_ticket` may grant them, insert allocations, or flip `released` -> `held`!
+        conn.execute(
+            "INSERT INTO jobs (id, name, unit_name, workdir, command, log_path, exit_file, started_at, exec_mode)
+             VALUES (801, 'queued-cancel-801', 'peerswarm-q801.service', '.', 'true', 'log', 'exit', CURRENT_TIMESTAMP, 'local')",
+            [],
+        )
+        .unwrap();
+        for (seq, res) in [(10, "kakapo-gpu"), (11, "export-mem"), (12, "kakapo-gpu")] {
+            conn.execute(
+                "INSERT INTO resource_tickets (seq, job_id, resources_json, state, pid, pid_start_ticks, created_at)
+                 VALUES (?1, 801, ?2, 'queued', ?3, ?4, CURRENT_TIMESTAMP)",
+                params![seq, serde_json::json!([res]).to_string(), pid, ticks],
+            )
+            .unwrap();
+        }
+        {
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .unwrap();
+            tx.execute(
+                "UPDATE jobs SET cancel_requested = 1, terminate_requested = 1 WHERE id = 801",
+                [],
+            )
+            .unwrap();
+            assert_eq!(crate::jobs::retain_local_hardware_on_stop(&tx, 801).unwrap(), 0);
+            tx.commit().unwrap();
+        }
+
+        for (seq, res, enclosing_gate) in [
+            (10, "kakapo-gpu", None),
+            (11, "export-mem", None),
+            (12, "kakapo-gpu", Some(999)),
+        ] {
+            let state_before: String = conn
+                .query_row(
+                    "SELECT state FROM resource_tickets WHERE seq = ?1",
+                    params![seq],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(
+                state_before, "released",
+                "retain_local_hardware_on_stop must release queued {res} ticket #{seq}"
+            );
+            assert!(
+                !can_ticket_grant_now(
+                    &ws,
+                    &mut conn,
+                    seq,
+                    &[res.to_string()],
+                    false,
+                    false,
+                    Some(30),
+                    false,
+                    5,
+                    &HashSet::new(),
+                )
+                .unwrap()
+                .0,
+                "can_ticket_grant_now must return false for canceled/released {res} ticket #{seq}"
+            );
+            let grant = try_grant_ticket(
+                &ws,
+                &mut conn,
+                seq,
+                &[res.to_string()],
+                false,
+                false,
+                Some(30),
+                false,
+                5,
+                &HashSet::new(),
+                enclosing_gate,
+                None,
+            )
+            .unwrap()
+            .0;
+            assert!(
+                grant.is_none(),
+                "try_grant_ticket MUST NOT grant canceled/released {res} ticket #{seq} (enclosing={enclosing_gate:?})"
+            );
+            let state_after: String = conn
+                .query_row(
+                    "SELECT state FROM resource_tickets WHERE seq = ?1",
+                    params![seq],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(
+                state_after, "released",
+                "released {res} ticket #{seq} MUST NEVER flip back to held"
+            );
+        }
+
+        // 2. Even if a ticket is STILL `state = 'queued'` when `jobs.cancel_requested = 1`
+        //    (e.g. waiter racing cancellation before/without state flip), `ticket_is_canceled_local_hardware`
+        //    must reject `kakapo-gpu` and `export-mem` as well!
+        conn.execute(
+            "INSERT INTO jobs (id, name, unit_name, workdir, command, log_path, exit_file, started_at, exec_mode, cancel_requested)
+             VALUES (802, 'queued-cancel-802', 'peerswarm-q802.service', '.', 'true', 'log', 'exit', CURRENT_TIMESTAMP, 'local', 1)",
+            [],
+        )
+        .unwrap();
+        for (seq, res) in [(20, "kakapo-gpu"), (21, "export-mem")] {
+            conn.execute(
+                "INSERT INTO resource_tickets (seq, job_id, resources_json, state, pid, pid_start_ticks, created_at)
+                 VALUES (?1, 802, ?2, 'queued', ?3, ?4, CURRENT_TIMESTAMP)",
+                params![seq, serde_json::json!([res]).to_string(), pid, ticks],
+            )
+            .unwrap();
+            assert!(
+                try_grant_ticket(
+                    &ws,
+                    &mut conn,
+                    seq,
+                    &[res.to_string()],
+                    false,
+                    false,
+                    Some(30),
+                    false,
+                    5,
+                    &HashSet::new(),
+                    None,
+                    None,
+                )
+                .unwrap()
+                .0
+                .is_none(),
+                "queued {res} ticket #{seq} for canceled local job MUST NOT be granted"
+            );
+        }
+
+        // 3. Defense-in-depth: an already-`released` ticket (even without job cancellation) MUST
+        //    NEVER be flipped back to `held` by `try_grant_ticket` (regular or enclosed-gate).
+        for (seq, res, enclosing_gate) in [(30, "build", None), (31, "build", Some(999))] {
+            conn.execute(
+                "INSERT INTO resource_tickets (seq, resources_json, state, pid, pid_start_ticks, created_at, released_at)
+                 VALUES (?1, ?2, 'released', ?3, ?4, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)",
+                params![seq, serde_json::json!([res]).to_string(), pid, ticks],
+            )
+            .unwrap();
+            assert!(
+                try_grant_ticket(
+                    &ws,
+                    &mut conn,
+                    seq,
+                    &[res.to_string()],
+                    false,
+                    false,
+                    Some(30),
+                    false,
+                    5,
+                    &HashSet::new(),
+                    enclosing_gate,
+                    None,
+                )
+                .unwrap()
+                .0
+                .is_none(),
+                "already-released ticket #{seq} MUST NOT be granted"
+            );
+            let st: String = conn
+                .query_row(
+                    "SELECT state FROM resource_tickets WHERE seq = ?1",
+                    params![seq],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(st, "released");
+        }
+
+        let total_allocs: i64 = conn
+            .query_row("SELECT COUNT(*) FROM resource_allocations", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(
+            total_allocs, 0,
+            "ZERO resource_allocations may be inserted for canceled/released waiters"
+        );
     }
 }
