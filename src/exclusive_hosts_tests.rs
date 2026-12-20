@@ -860,13 +860,14 @@ fn g7_multi_source_ticket_and_job_commands_fail_closed_on_any_opaque_source() {
 
     // End-to-end DB verification with `resource_tickets` + linked `jobs` rows.
     let mut conn = crate::db::open_workspace_db(&ws).unwrap();
+    let repo_wd = ws.repo_root.display().to_string();
     let insert_job_cmd = |conn: &Connection, id: i64, ticket_seq: i64, cmd: &str| {
         conn.execute(
             "INSERT INTO jobs (id, name, unit_name, host, peer_id, workdir, command, log_path, exit_file,
                 started_at, status, ticket_seq)
-             VALUES (?1, 'g7fixture', ?2, 'local', 'claude', '.', ?3, 'log', 'exit',
-                '2026-12-10T14:00:00Z', 'running', ?4)",
-            params![id, format!("peerswarm-job-g7-{id}.service"), cmd, ticket_seq],
+             VALUES (?1, 'g7fixture', ?2, 'local', 'claude', ?3, ?4, 'log', 'exit',
+                '2026-12-10T14:00:00Z', 'running', ?5)",
+            params![id, format!("peerswarm-job-g7-{id}.service"), repo_wd, cmd, ticket_seq],
         )
         .unwrap();
     };
@@ -948,15 +949,21 @@ fn g7_multi_source_ticket_and_job_commands_fail_closed_on_any_opaque_source() {
         assert!(!with_db.hosts[idle].in_use);
     }
 
-    // (g) DB: linked job running from an untrusted or blank workdir fails closed to all 6 Sparks!
-    conn.execute("UPDATE jobs SET workdir = '/tmp/evil' WHERE id = 8401", []).unwrap();
-    let rep_evil_wd = report(&ws, &mut conn, ExclusiveHostsOptions::default());
-    for h in SPARKS {
-        assert_eq!(reason(&rep_evil_wd, h), Some(REASON_SERVING_LOCK_HELD), "untrusted workdir must fail closed on {h}");
-    }
-    conn.execute("UPDATE jobs SET workdir = '   ' WHERE id = 8401", []).unwrap();
-    let rep_empty_wd = report(&ws, &mut conn, ExclusiveHostsOptions::default());
-    for h in SPARKS {
-        assert_eq!(reason(&rep_empty_wd, h), Some(REASON_SERVING_LOCK_HELD), "blank workdir must fail closed on {h}");
+    // (g) DB: linked job with untrusted, relative `.`, blank workdir, or non-local host fails closed!
+    for (label, sql) in [
+        ("untrusted workdir", "UPDATE jobs SET host = 'local', workdir = '/tmp/evil' WHERE id = 8401"),
+        ("relative dot workdir", "UPDATE jobs SET host = 'local', workdir = '.' WHERE id = 8401"),
+        ("blank workdir", "UPDATE jobs SET host = 'local', workdir = '   ' WHERE id = 8401"),
+        ("remote host", "UPDATE jobs SET host = 'ostrich', workdir = ?1 WHERE id = 8401"),
+    ] {
+        if sql.contains("?1") {
+            conn.execute(sql, params![&repo_wd]).unwrap();
+        } else {
+            conn.execute(sql, []).unwrap();
+        }
+        let rep_bad = report(&ws, &mut conn, ExclusiveHostsOptions::default());
+        for h in SPARKS {
+            assert_eq!(reason(&rep_bad, h), Some(REASON_SERVING_LOCK_HELD), "{label} must fail closed on {h}");
+        }
     }
 }

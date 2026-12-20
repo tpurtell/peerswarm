@@ -370,13 +370,13 @@ impl TrustedRepoRoots {
         }
     }
 
-    fn resolve_trusted_workdir(&self, workdir: &str) -> Option<std::path::PathBuf> {
+    fn resolve_trusted_local_workdir(&self, host: &str, workdir: &str) -> Option<std::path::PathBuf> {
+        if host.trim() != "local" {
+            return None;
+        }
         let trimmed = workdir.trim();
         if trimmed.is_empty() {
             return None;
-        }
-        if trimmed == "." {
-            return self.repo_roots.first().cloned().filter(|p| self.is_trusted_root(p));
         }
         let p = std::path::Path::new(trimmed);
         (p.is_absolute() && self.is_trusted_root(p)).then(|| p.to_path_buf())
@@ -958,7 +958,8 @@ fn explicit_spark_targets_with_roots(
     Some(spark_hosts.iter().filter(|h| found.contains(h)).cloned().collect())
 }
 
-pub fn explicit_spark_targets_for_workspace(
+#[cfg(test)]
+fn explicit_spark_targets_for_workspace(
     ws: &Workspace,
     commands: &[(&str, Option<&std::path::Path>)],
     spark_hosts: &[String],
@@ -1071,18 +1072,23 @@ fn load_ticket_commands(
             }
         };
         // Also collect any jobs linked via `jobs.ticket_seq = t.seq` (not subject to status's LIMIT 300).
-        match conn.prepare("SELECT id, command, workdir FROM jobs WHERE ticket_seq = ?1") {
+        match conn.prepare("SELECT id, host, command, workdir FROM jobs WHERE ticket_seq = ?1") {
             Ok(mut st) => match st.query_map([t.seq], |r| {
-                Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?))
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                ))
             }) {
                 Ok(rows) => {
                     for row in rows {
                         match row {
-                            Ok((jid, cmd, workdir)) => {
+                            Ok((jid, host, cmd, workdir)) => {
                                 if !linked_job_ids.contains(&jid) {
                                     linked_job_ids.push(jid);
                                 }
-                                match roots.resolve_trusted_workdir(&workdir) {
+                                match roots.resolve_trusted_local_workdir(&host, &workdir) {
                                     Some(wd) => {
                                         if !job_workdirs.contains(&wd) {
                                             job_workdirs.push(wd.clone());
@@ -1110,12 +1116,12 @@ fn load_ticket_commands(
         }
         for jid in &linked_job_ids {
             match conn
-                .query_row("SELECT command, workdir FROM jobs WHERE id = ?1", [jid], |r| {
-                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                .query_row("SELECT host, command, workdir FROM jobs WHERE id = ?1", [jid], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?))
                 })
                 .optional()
             {
-                Ok(Some((cmd, workdir))) => match roots.resolve_trusted_workdir(&workdir) {
+                Ok(Some((host, cmd, workdir))) => match roots.resolve_trusted_local_workdir(&host, &workdir) {
                     Some(wd) => {
                         if !job_workdirs.contains(&wd) {
                             job_workdirs.push(wd.clone());
@@ -1362,7 +1368,7 @@ pub fn exclusive_hosts(ws: &Workspace, conn: &mut Connection, opts: &ExclusiveHo
 /// the live lease state currently marks `host` as NOT in use (no `unmapped_exclusive`, no
 /// exclusive lock, no host-specific serving lock, and no `sparks` ticket covering `host`), AND
 /// at least one active (held or queued) ticket touches `"sparks"` — with EVERY such `"sparks"`
-/// ticket being non-exclusive and narrowed by [`explicit_spark_targets_for_workspace`] to a strict subset that
+/// ticket being non-exclusive and narrowed by verified launcher target parsing to a strict subset that
 /// excludes `host`. Fails closed to `Ok(false)` otherwise.
 pub fn sparks_lock_narrowed_away_from_host(
     ws: &Workspace,
