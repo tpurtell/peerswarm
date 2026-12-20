@@ -362,14 +362,17 @@ impl TrustedRepoRoots {
 
     fn is_trusted_workdir(&self, workdir: &str) -> bool {
         let trimmed = workdir.trim();
-        if trimmed.is_empty() || trimmed == "." {
+        if trimmed.is_empty() {
+            return false;
+        }
+        if trimmed == "." {
             return true;
         }
         let p = std::path::Path::new(trimmed);
         p.is_absolute() && self.is_trusted_root(p)
     }
 
-    fn strip_trusted_launcher_rel<'a>(&self, abs: &'a str) -> Option<&'a str> {
+    fn strip_trusted_launcher_rel_lexical<'a>(&self, abs: &'a str) -> Option<&'a str> {
         if !abs.starts_with('/') || abs.split('/').any(|seg| seg == ".." || seg == ".") {
             return None;
         }
@@ -382,6 +385,38 @@ impl TrustedRepoRoots {
             }
         }
         None
+    }
+
+    /// Verify an absolute launcher path both lexically AND by canonicalizing the launcher file
+    /// itself so a symlink inside a trusted root pointing outside cannot narrow Spark coverage.
+    fn verify_trusted_absolute_launcher<'a>(&self, abs: &'a str) -> Option<&'a str> {
+        let rel = self.strip_trusted_launcher_rel_lexical(abs)?;
+        let canon = std::path::Path::new(abs).canonicalize().ok()?;
+        if !canon.is_file() {
+            return None;
+        }
+        let canon_str = canon.to_str()?;
+        let canon_rel = self.strip_trusted_launcher_rel_lexical(canon_str)?;
+        (canon_rel == rel).then_some(rel)
+    }
+
+    /// If a relative launcher file exists in the repository root (e.g. symlink check), verify
+    /// its canonical target stays inside a trusted repo root at the exact same relative path.
+    fn verify_relative_launcher_if_present(&self, rel: &str) -> bool {
+        let Some(root) = self.repo_roots.first() else {
+            return true;
+        };
+        let candidate = root.join(rel);
+        if candidate.symlink_metadata().is_err() {
+            return true;
+        }
+        candidate.canonicalize().ok().is_some_and(|canon| {
+            canon.is_file()
+                && canon
+                    .to_str()
+                    .and_then(|s| self.strip_trusted_launcher_rel_lexical(s))
+                    == Some(rel)
+        })
     }
 }
 
@@ -403,7 +438,7 @@ fn classify_verified_spark_launcher(
         return None;
     }
     if path.starts_with('/') {
-        let rel = roots?.strip_trusted_launcher_rel(path)?;
+        let rel = roots?.verify_trusted_absolute_launcher(path)?;
         return match rel {
             "run.sh" | "scripts/launch/run-family.sh" => Some(VerifiedSparkLauncher::RunFamily),
             "scripts/bench/golden-run.py" => Some(VerifiedSparkLauncher::GoldenRun),
@@ -411,15 +446,21 @@ fn classify_verified_spark_launcher(
         };
     }
     // Reject bare `run.sh` (which resolves via `PATH`); require explicit `./run.sh` or exact repo-relative path.
-    if path == "./run.sh" {
-        return Some(VerifiedSparkLauncher::RunFamily);
+    let (rel, launcher) = if path == "./run.sh" {
+        ("run.sh", VerifiedSparkLauncher::RunFamily)
+    } else {
+        match path.strip_prefix("./").unwrap_or(path) {
+            "scripts/launch/run-family.sh" => ("scripts/launch/run-family.sh", VerifiedSparkLauncher::RunFamily),
+            "scripts/bench/golden-run.py" => ("scripts/bench/golden-run.py", VerifiedSparkLauncher::GoldenRun),
+            _ => return None,
+        }
+    };
+    if let Some(r) = roots {
+        if !r.verify_relative_launcher_if_present(rel) {
+            return None;
+        }
     }
-    let rel = path.strip_prefix("./").unwrap_or(path);
-    match rel {
-        "scripts/launch/run-family.sh" => Some(VerifiedSparkLauncher::RunFamily),
-        "scripts/bench/golden-run.py" => Some(VerifiedSparkLauncher::GoldenRun),
-        _ => None,
-    }
+    Some(launcher)
 }
 
 /// Lex a single simple POSIX-like command fail-closed.

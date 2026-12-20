@@ -637,6 +637,18 @@ fn g7_shell_syntax_comments_echo_compound_and_quotes_fail_closed() {
     let repo_run = ws.repo_root.join("run.sh");
     let peer_main_run = ws.state_dir.join("peers/agy/main/run.sh");
     let peer_task_golden = ws.state_dir.join("peers/claude/tasks/golden-1/scripts/bench/golden-run.py");
+    std::fs::write(&repo_run, "#!/bin/sh\n").unwrap();
+    std::fs::create_dir_all(peer_main_run.parent().unwrap()).unwrap();
+    std::fs::write(&peer_main_run, "#!/bin/sh\n").unwrap();
+    std::fs::create_dir_all(peer_task_golden.parent().unwrap()).unwrap();
+    std::fs::write(&peer_task_golden, "#!/usr/bin/env python3\n").unwrap();
+    // Create a symlink-escape launcher inside a trusted worktree pointing outside the repo tree.
+    let outside_evil = _tmp.path().join("evil-launcher.sh");
+    std::fs::write(&outside_evil, "#!/bin/sh\n").unwrap();
+    let symlink_run = ws.state_dir.join("peers/codex/main/run.sh");
+    std::fs::create_dir_all(symlink_run.parent().unwrap()).unwrap();
+    std::os::unix::fs::symlink(&outside_evil, &symlink_run).unwrap();
+    let missing_trusted_run = ws.state_dir.join("peers/codex/tasks/missing/run.sh");
 
     // Valid unambiguous single simple commands on verified launchers narrow accurately.
     assert_eq!(targets("SPARK_HOSTS=ostrich ./run.sh"), Some(vec!["ostrich".into()]));
@@ -759,6 +771,9 @@ fn g7_shell_syntax_comments_echo_compound_and_quotes_fail_closed() {
     for cmd in fail_closed_cases {
         assert_eq!(targets(cmd), None, "must fail closed to all Sparks: {cmd}");
     }
+    // Symlink-escaping launcher and missing absolute launcher inside a trusted prefix MUST fail closed.
+    assert_eq!(targets(&format!("SPARK_HOSTS=ostrich {}", symlink_run.display())), None);
+    assert_eq!(targets(&format!("SPARK_HOSTS=ostrich {}", missing_trusted_run.display())), None);
     // Without workspace roots, any absolute path fails closed too.
     assert_eq!(
         explicit_spark_targets(&[format!("SPARK_HOSTS=ostrich {}", repo_run.display())], &sparks),
@@ -886,10 +901,15 @@ fn g7_multi_source_ticket_and_job_commands_fail_closed_on_any_opaque_source() {
         assert!(!with_db.hosts[idle].in_use);
     }
 
-    // (g) DB: linked job running from an untrusted workdir (`/tmp/evil`) fails closed to all 6 Sparks!
+    // (g) DB: linked job running from an untrusted or blank workdir fails closed to all 6 Sparks!
     conn.execute("UPDATE jobs SET workdir = '/tmp/evil' WHERE id = 8401", []).unwrap();
     let rep_evil_wd = report(&ws, &mut conn, ExclusiveHostsOptions::default());
     for h in SPARKS {
         assert_eq!(reason(&rep_evil_wd, h), Some(REASON_SERVING_LOCK_HELD), "untrusted workdir must fail closed on {h}");
+    }
+    conn.execute("UPDATE jobs SET workdir = '   ' WHERE id = 8401", []).unwrap();
+    let rep_empty_wd = report(&ws, &mut conn, ExclusiveHostsOptions::default());
+    for h in SPARKS {
+        assert_eq!(reason(&rep_empty_wd, h), Some(REASON_SERVING_LOCK_HELD), "blank workdir must fail closed on {h}");
     }
 }
