@@ -277,10 +277,7 @@ fn split_env_assignment(s: &str) -> Option<(&str, &str)> {
 }
 
 fn is_spark_env_key(key: &str) -> bool {
-    matches!(
-        key,
-        "SPARK_HOSTS" | "EXPERT_HOSTS" | "CUTEAFD_SPARK_HOSTS" | "CUTEAFD_EXPERT_HOSTS"
-    )
+    key == "SPARK_HOSTS"
 }
 
 fn cmd_basename(cmd: &str) -> &str {
@@ -295,27 +292,37 @@ fn is_python_cmd(base: &str) -> bool {
             .is_some_and(|rest| !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit()))
 }
 
-fn is_rejected_non_launcher(base: &str) -> bool {
-    matches!(
-        base,
-        // Shell reserved words, control flow, and builtins
-        "if" | "then" | "elif" | "else" | "fi" | "for" | "while" | "until" | "do" | "done"
-            | "case" | "esac" | "select" | "function" | "{" | "}" | "!" | "[[" | "in" | "eval"
-            | "exec" | "source" | "." | "export" | "unset" | "set" | "alias" | "builtin"
-            | "command" | "declare" | "local" | "readonly" | "typeset" | "return" | "exit"
-            | "cd" | "pushd" | "popd"
-            // Shells & command wrappers that cannot be statically bounded
-            | "env" | "dash" | "zsh" | "ksh" | "ash" | "fish" | "csh" | "tcsh" | "xargs" | "sudo"
-            | "su" | "ssh" | "scp" | "rsync" | "docker" | "podman" | "systemd-run" | "nohup"
-            | "setsid" | "timeout"
-            // Non-launcher text/inspection/utility commands
-            | "echo" | "printf" | "cat" | "grep" | "egrep" | "fgrep" | "rg" | "sed" | "awk"
-            | "gawk" | "mawk" | "cut" | "tr" | "head" | "tail" | "less" | "more" | "tee"
-            | "true" | "false" | "test" | "[" | "git" | "curl" | "wget" | "jq" | "perl"
-            | "ruby" | "node" | "deno" | "bun" | "find" | "ls" | "stat" | "rm" | "cp" | "mv"
-            | "mkdir" | "touch" | "sleep" | "kill" | "pkill" | "ps" | "pgrep" | "logger"
-            | "wall" | "write" | "mail"
-    )
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum VerifiedSparkLauncher {
+    /// `./run.sh` or `scripts/launch/run-family.sh`: verified to bound Spark hosts strictly via
+    /// `SPARK_HOSTS` env or `--set SPARK_HOSTS=...` (`scripts/launch/run-family.sh:104`).
+    RunFamily,
+    /// `scripts/bench/golden-run.py`: verified to bound Spark hosts strictly via CLI
+    /// `--spark-hosts H1,H2,...` (`scripts/bench/golden-run.py:474-481, 2388`).
+    GoldenRun,
+}
+
+fn classify_verified_spark_launcher(path: &str) -> Option<VerifiedSparkLauncher> {
+    if path.is_empty() || path.starts_with('-') || path.split('/').any(|seg| seg == "..") {
+        return None;
+    }
+    let mut norm = path;
+    while let Some(rest) = norm.strip_prefix("./") {
+        norm = rest;
+    }
+    if norm == "run.sh"
+        || (path.starts_with('/') && path.ends_with("/run.sh"))
+        || norm == "scripts/launch/run-family.sh"
+        || (path.starts_with('/') && path.ends_with("/scripts/launch/run-family.sh"))
+    {
+        return Some(VerifiedSparkLauncher::RunFamily);
+    }
+    if norm == "scripts/bench/golden-run.py"
+        || (path.starts_with('/') && path.ends_with("/scripts/bench/golden-run.py"))
+    {
+        return Some(VerifiedSparkLauncher::GoldenRun);
+    }
+    None
 }
 
 /// Lex a single simple POSIX-like command fail-closed.
@@ -510,27 +517,31 @@ fn merge_hosts(dst: &mut Vec<String>, src: &[String]) {
     }
 }
 
-/// Extract explicit Spark targets from a SINGLE unambiguous simple command.
-/// Fails closed (`None`) on compound commands, comments-only, shell/inline-code wrappers
-/// (`bash -c`, `sh -c`, `python -c`), non-launcher utilities (`echo`, `printf`, etc.),
-/// dynamic variables (`$`), or unrecognized/invalid target values.
+fn same_host_set(a: &[String], b: &[String]) -> bool {
+    a.len() == b.len() && a.iter().all(|h| b.contains(h))
+}
+
+/// Extract explicit Spark targets from a SINGLE unambiguous simple command invoking a verified
+/// launcher (`./run.sh`, `scripts/launch/run-family.sh`, or `scripts/bench/golden-run.py`).
+///
+/// Fails closed (`None`) on arbitrary scripts/binaries, compound commands, comments-only,
+/// shell/inline-code wrappers (`bash -c`, `sh -c`, `python -c`), dynamic variables (`$`),
+/// mismatched env/flag mechanisms (e.g. `SPARK_HOSTS=...` on `golden-run.py`), or
+/// unrecognized/conflicting target values.
 fn parse_single_command_spark_targets(cmd: &str, spark_hosts: &[String]) -> Option<Vec<String>> {
     let words = lex_simple_command(cmd)?;
     let mut idx = 0usize;
-    let mut found: Vec<String> = Vec::new();
-    let mut saw_explicit = false;
-    let mut spark_count: Option<usize> = None;
+    let mut env_spark_hosts: Option<Vec<String>> = None;
+    let mut env_spark_count: Option<usize> = None;
 
     // 1. Leading shell env assignments (`KEY=VAL` before the command word).
     while idx < words.len() && words[idx].unquoted_assign_prefix {
         let (key, val) = words[idx].text.split_once('=')?;
         if is_spark_env_key(key) {
-            let parsed = parse_spark_host_list(val, spark_hosts)?;
-            merge_hosts(&mut found, &parsed);
-            saw_explicit = true;
+            env_spark_hosts = Some(parse_spark_host_list(val, spark_hosts)?);
         } else if key == "SPARK_COUNT" {
             let n = val.trim().parse::<usize>().ok()?;
-            spark_count = Some(n);
+            env_spark_count = Some(n);
         }
         idx += 1;
     }
@@ -552,9 +563,8 @@ fn parse_single_command_spark_targets(cmd: &str, spark_hosts: &[String]) -> Opti
             }
             if matches!(w.as_str(), "-i" | "--ignore-environment") {
                 // `-i` clears inherited/leading env assignments prior to this `env`.
-                found.clear();
-                saw_explicit = false;
-                spark_count = None;
+                env_spark_hosts = None;
+                env_spark_count = None;
                 idx += 1;
             } else if matches!(w.as_str(), "-0" | "--null" | "-v" | "--debug") {
                 idx += 1;
@@ -586,12 +596,10 @@ fn parse_single_command_spark_targets(cmd: &str, spark_hosts: &[String]) -> Opti
                 break;
             };
             if is_spark_env_key(key) {
-                let parsed = parse_spark_host_list(val, spark_hosts)?;
-                merge_hosts(&mut found, &parsed);
-                saw_explicit = true;
+                env_spark_hosts = Some(parse_spark_host_list(val, spark_hosts)?);
             } else if key == "SPARK_COUNT" {
                 let n = val.trim().parse::<usize>().ok()?;
-                spark_count = Some(n);
+                env_spark_count = Some(n);
             }
             idx += 1;
         }
@@ -600,13 +608,13 @@ fn parse_single_command_spark_targets(cmd: &str, spark_hosts: &[String]) -> Opti
         return None;
     }
 
-    // 3. Validate the command word and locate the launcher's own CLI arguments.
+    // 3. Require a verified launcher with known target-bounding semantics; fail closed otherwise.
     let cmd_word = &words[idx].text;
     if cmd_word.is_empty() {
         return None;
     }
     let base = cmd_basename(cmd_word);
-    let args_start = if is_python_cmd(base) {
+    let (launcher, args_start) = if is_python_cmd(base) {
         let mut a = idx + 1;
         while a < words.len() {
             let opt = &words[a].text;
@@ -626,95 +634,158 @@ fn parse_single_command_spark_targets(cmd: &str, spark_hosts: &[String]) -> Opti
             }
         }
         let script = words.get(a)?;
-        if script.text.is_empty()
-            || script.text.starts_with('-')
-            || !(script.text.contains('/') || script.text.ends_with(".py"))
-        {
-            return None;
+        match classify_verified_spark_launcher(&script.text)? {
+            VerifiedSparkLauncher::GoldenRun => (VerifiedSparkLauncher::GoldenRun, a + 1),
+            VerifiedSparkLauncher::RunFamily => return None,
         }
-        a + 1
     } else if matches!(base, "bash" | "sh") {
-        // Only allow direct script-file execution (`bash scripts/foo.sh`); reject `-c`, `-lc`, etc.
+        // Only allow direct execution of a verified shell launcher (`bash ./run.sh`); reject `-c`, `-lc`, etc.
         let script = words.get(idx + 1)?;
-        if script.text.is_empty()
-            || script.text.starts_with('-')
-            || !(script.text.contains('/') || script.text.ends_with(".sh"))
-        {
-            return None;
+        match classify_verified_spark_launcher(&script.text)? {
+            VerifiedSparkLauncher::RunFamily => (VerifiedSparkLauncher::RunFamily, idx + 2),
+            VerifiedSparkLauncher::GoldenRun => return None,
         }
-        idx + 2
-    } else if is_rejected_non_launcher(base) {
-        return None;
-    } else if cmd_word.contains('/')
-        || matches!(base, "cuteafd" | "cuteafd-daemon" | "cuteafd-server" | "cuteafd-worker")
-    {
-        idx + 1
     } else {
-        return None;
+        (classify_verified_spark_launcher(cmd_word)?, idx + 1)
     };
 
-    // 4. Scan recognized launcher CLI flags (`--sparks`, `--spark-hosts`) before `--`.
-    let mut a = args_start;
-    while a < words.len() {
-        let w = &words[a];
-        if !w.any_quoted && w.text == "--" {
-            // Stop parsing options after `--`; fail closed if a Spark target flag appears beyond it.
-            if words[a + 1..].iter().any(|t| {
-                matches!(t.text.as_str(), "--sparks" | "--spark-hosts")
-                    || t.text.starts_with("--sparks=")
-                    || t.text.starts_with("--spark-hosts=")
-            }) {
-                return None;
+    // 4. Parse only the verified target mechanism owned by this launcher.
+    match launcher {
+        VerifiedSparkLauncher::RunFamily => {
+            let mut set_spark_hosts: Option<Vec<String>> = None;
+            let mut set_spark_count: Option<usize> = None;
+            let mut a = args_start;
+            while a < words.len() {
+                let w = &words[a];
+                if !w.any_quoted && w.text == "--" {
+                    // `run.sh`/`run-family.sh` does not accept `--`; fail closed if options follow.
+                    return None;
+                }
+                if matches!(w.text.as_str(), "--sparks" | "--spark-hosts")
+                    || w.text.starts_with("--sparks=")
+                    || w.text.starts_with("--spark-hosts=")
+                {
+                    // Not a valid `run.sh`/`run-family.sh` flag; fail closed.
+                    return None;
+                }
+                let set_kv = if !w.any_quoted && w.text == "--set" {
+                    let next = words.get(a + 1)?;
+                    a += 2;
+                    Some(next.text.as_str())
+                } else if w.unquoted_flag_eq_prefix {
+                    if let Some(rest) = w.text.strip_prefix("--set=") {
+                        a += 1;
+                        Some(rest)
+                    } else {
+                        a += 1;
+                        None
+                    }
+                } else {
+                    a += 1;
+                    None
+                };
+                if let Some(kv) = set_kv {
+                    let (key, val) = kv.split_once('=')?;
+                    if key == "SPARK_HOSTS" {
+                        let parsed = parse_spark_host_list(val, spark_hosts)?;
+                        if let Some(prev) = &set_spark_hosts {
+                            if !same_host_set(prev, &parsed) {
+                                return None;
+                            }
+                        }
+                        set_spark_hosts = Some(parsed);
+                    } else if key == "SPARK_COUNT" {
+                        let n = val.trim().parse::<usize>().ok()?;
+                        if let Some(prev) = set_spark_count {
+                            if prev != n {
+                                return None;
+                            }
+                        }
+                        set_spark_count = Some(n);
+                    }
+                }
             }
-            break;
+            let found = match (env_spark_hosts, set_spark_hosts) {
+                (Some(e), Some(s)) => {
+                    if !same_host_set(&e, &s) {
+                        return None;
+                    }
+                    e
+                }
+                (Some(e), None) => e,
+                (None, Some(s)) => s,
+                (None, None) => return None,
+            };
+            let count = match (env_spark_count, set_spark_count) {
+                (Some(e), Some(s)) if e != s => return None,
+                (Some(e), _) => Some(e),
+                (None, s) => s,
+            };
+            if let Some(cnt) = count {
+                if cnt == 0 || cnt != found.len() {
+                    return None;
+                }
+            }
+            Some(found)
         }
-        let allow_flag_eq =
-            w.unquoted_flag_eq_prefix || (w.whole_single_quoted && w.text.contains(','));
-        if allow_flag_eq {
-            if let Some(val) = w
-                .text
-                .strip_prefix("--sparks=")
-                .or_else(|| w.text.strip_prefix("--spark-hosts="))
-            {
-                let parsed = parse_spark_host_list(val, spark_hosts)?;
-                merge_hosts(&mut found, &parsed);
-                saw_explicit = true;
+        VerifiedSparkLauncher::GoldenRun => {
+            // `scripts/bench/golden-run.py` strictly uses `--spark-hosts` CLI flag and ignores `SPARK_HOSTS` env.
+            let mut found: Option<Vec<String>> = None;
+            let mut a = args_start;
+            while a < words.len() {
+                let w = &words[a];
+                if !w.any_quoted && w.text == "--" {
+                    if words[a + 1..].iter().any(|t| {
+                        matches!(t.text.as_str(), "--sparks" | "--spark-hosts")
+                            || t.text.starts_with("--sparks=")
+                            || t.text.starts_with("--spark-hosts=")
+                    }) {
+                        return None;
+                    }
+                    break;
+                }
+                if matches!(w.text.as_str(), "--sparks") || w.text.starts_with("--sparks=") {
+                    return None;
+                }
+                let allow_flag_eq =
+                    w.unquoted_flag_eq_prefix || (w.whole_single_quoted && w.text.contains(','));
+                if allow_flag_eq {
+                    if let Some(val) = w.text.strip_prefix("--spark-hosts=") {
+                        if found.is_some() {
+                            return None;
+                        }
+                        found = Some(parse_spark_host_list(val, spark_hosts)?);
+                        a += 1;
+                        continue;
+                    }
+                }
+                if !w.any_quoted && w.text == "--spark-hosts" {
+                    if found.is_some() {
+                        return None;
+                    }
+                    let next = words.get(a + 1)?;
+                    found = Some(parse_spark_host_list(&next.text, spark_hosts)?);
+                    a += 2;
+                    continue;
+                }
                 a += 1;
-                continue;
             }
-        }
-        if !w.any_quoted && matches!(w.text.as_str(), "--sparks" | "--spark-hosts") {
-            let next = words.get(a + 1)?;
-            let parsed = parse_spark_host_list(&next.text, spark_hosts)?;
-            merge_hosts(&mut found, &parsed);
-            saw_explicit = true;
-            a += 2;
-            continue;
-        }
-        a += 1;
-    }
-
-    if !saw_explicit || found.is_empty() {
-        return None;
-    }
-    if let Some(cnt) = spark_count {
-        if cnt == 0 || cnt != found.len() {
-            return None;
+            found
         }
     }
-    Some(found)
 }
 
 /// Extract an explicit strict subset of Spark hostnames targeted across all associated non-empty
 /// command sources (G7).
 ///
-/// Every non-empty command in `commands` MUST be a single unambiguous simple command that
-/// establishes an explicit subset of known `spark_hosts` via leading/`env` `SPARK_HOSTS`,
-/// `EXPERT_HOSTS`, `CUTEAFD_SPARK_HOSTS`, or `CUTEAFD_EXPERT_HOSTS` assignments or recognized
-/// launcher `--sparks` / `--spark-hosts` flags. If ANY non-empty command source is opaque,
-/// compound (`;`, `&&`, `||`, `|`), shell-wrapped (`bash -c`, `python -c`), dynamic (`$`), or
-/// ambiguous, this fails closed to `None` (all Sparks covered). When multiple non-empty sources
-/// all establish explicit targets, their union is returned provided `1 <= union.len() < spark_hosts.len()`.
+/// Every non-empty command in `commands` MUST be a single unambiguous simple command invoking a
+/// verified Spark launcher (`./run.sh`, `scripts/launch/run-family.sh`, or
+/// `scripts/bench/golden-run.py`) with its verified target option (`SPARK_HOSTS` / `--set SPARK_HOSTS=...`
+/// for `run.sh`/`run-family.sh`, or `--spark-hosts` for `golden-run.py`). If ANY non-empty command
+/// source invokes an unverified script/binary, is opaque, compound (`;`, `&&`, `||`, `|`),
+/// shell-wrapped (`bash -c`, `python -c`), dynamic (`$`), or ambiguous, this fails closed to `None`
+/// (all Sparks covered). When multiple non-empty sources all establish explicit targets, their union
+/// is returned provided `1 <= union.len() < spark_hosts.len()`.
 pub fn explicit_spark_targets(commands: &[String], spark_hosts: &[String]) -> Option<Vec<String>> {
     if spark_hosts.len() < 2 {
         return None;

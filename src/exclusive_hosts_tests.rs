@@ -585,9 +585,9 @@ fn g7_sparks_serving_lock_narrows_to_explicit_subset_and_fails_closed_otherwise(
     let (_tmp, ws) = workspace(CLUSTER_TOML);
     let mut conn = crate::db::open_workspace_db(&ws).unwrap();
 
-    // 1. Non-exclusive `sparks` ticket targeting only ostrich,dodo via SPARK_HOSTS -> only ostrich & dodo in_use!
+    // 1. Non-exclusive `sparks` ticket targeting only ostrich,dodo via verified `./run.sh` -> only ostrich & dodo in_use!
     let mut t1 = Ticket::new(71, &["sparks"], true, false);
-    t1.command = "SPARK_HOSTS=ostrich,dodo ./scripts/bench/run-2spark.sh";
+    t1.command = "SPARK_HOSTS=ostrich,dodo ./run.sh --config examples/configs/v41.config";
     insert(&conn, &t1);
     let rep = report(&ws, &mut conn, ExclusiveHostsOptions::default());
     assert_eq!(reason(&rep, "ostrich"), Some(REASON_SERVING_LOCK_HELD));
@@ -596,16 +596,16 @@ fn g7_sparks_serving_lock_narrows_to_explicit_subset_and_fails_closed_otherwise(
         assert!(!rep.hosts[idle].in_use, "{idle} should be idle under 2-Spark SPARK_HOSTS=ostrich,dodo");
     }
 
-    // 2. `--sparks emu,kiwi` also narrows strictly to emu & kiwi.
+    // 2. Verified `scripts/bench/golden-run.py --spark-hosts emu,kiwi` narrows strictly to emu & kiwi.
     conn.execute("DELETE FROM resource_tickets", []).unwrap();
     let mut t2 = Ticket::new(72, &["sparks"], true, false);
-    t2.command = "python3 scripts/bench/card.py --sparks emu,kiwi --rows 64";
+    t2.command = "python3 scripts/bench/golden-run.py --spark-hosts emu,kiwi --family glm5_flash";
     insert(&conn, &t2);
     let rep2 = report(&ws, &mut conn, ExclusiveHostsOptions::default());
     assert_eq!(reason(&rep2, "emu"), Some(REASON_SERVING_LOCK_HELD));
     assert_eq!(reason(&rep2, "kiwi"), Some(REASON_SERVING_LOCK_HELD));
     for idle in ["ostrich", "dodo", "rhea", "moa"] {
-        assert!(!rep2.hosts[idle].in_use, "{idle} should be idle under --sparks emu,kiwi");
+        assert!(!rep2.hosts[idle].in_use, "{idle} should be idle under golden-run.py --spark-hosts emu,kiwi");
     }
 
     // 3. Dynamic variable `$SPARK_HOSTS` or unknown host fails closed to ALL 6 Sparks!
@@ -634,27 +634,53 @@ fn g7_shell_syntax_comments_echo_compound_and_quotes_fail_closed() {
     let sparks: Vec<String> = SPARKS.iter().map(|s| s.to_string()).collect();
     let targets = |cmd: &str| explicit_spark_targets(&[cmd.to_string()], &sparks);
 
-    // Valid unambiguous single simple commands narrow accurately.
+    // Valid unambiguous single simple commands on verified launchers narrow accurately.
     assert_eq!(targets("SPARK_HOSTS=ostrich ./run.sh"), Some(vec!["ostrich".into()]));
     assert_eq!(targets("SPARK_HOSTS=\"ostrich,dodo\" ./run.sh"), Some(vec!["ostrich".into(), "dodo".into()]));
     assert_eq!(targets("SPARK_HOSTS='ostrich,dodo' ./run.sh"), Some(vec!["ostrich".into(), "dodo".into()]));
     assert_eq!(targets("env SPARK_HOSTS=ostrich ./run.sh"), Some(vec!["ostrich".into()]));
-    assert_eq!(targets("env 'SPARK_HOSTS=ostrich,dodo' ./scripts/bench/run-2spark.sh"), Some(vec!["ostrich".into(), "dodo".into()]));
+    assert_eq!(targets("env 'SPARK_HOSTS=ostrich,dodo' /srv/cuteafd/run.sh"), Some(vec!["ostrich".into(), "dodo".into()]));
     assert_eq!(targets("env -i SPARK_HOSTS=ostrich ./run.sh"), Some(vec!["ostrich".into()]));
-    assert_eq!(targets("EXPERT_HOSTS=emu ./scripts/bench/run.sh"), Some(vec!["emu".into()]));
-    assert_eq!(targets("CUTEAFD_SPARK_HOSTS=kiwi ./scripts/bench/run.sh"), Some(vec!["kiwi".into()]));
-    assert_eq!(targets("CUTEAFD_EXPERT_HOSTS=ostrich,dodo ./scripts/bench/bench.sh"), Some(vec!["ostrich".into(), "dodo".into()]));
+    assert_eq!(targets("SPARK_HOSTS=emu scripts/launch/run-family.sh --family qwen4"), Some(vec!["emu".into()]));
+    assert_eq!(targets("bash scripts/launch/run-family.sh --set SPARK_HOSTS=kiwi"), Some(vec!["kiwi".into()]));
+    assert_eq!(targets("./run.sh --set SPARK_HOSTS=ostrich,dodo --set CONCURRENCY=4"), Some(vec!["ostrich".into(), "dodo".into()]));
     assert_eq!(targets("SPARK_COUNT=2 SPARK_HOSTS=ostrich,dodo ./run.sh"), Some(vec!["ostrich".into(), "dodo".into()]));
     assert_eq!(targets("python3 -u scripts/bench/golden-run.py --spark-hosts ostrich,dodo"), Some(vec!["ostrich".into(), "dodo".into()]));
-    assert_eq!(targets("python3 scripts/bench/golden-run.py --spark-hosts='ostrich,dodo'"), Some(vec!["ostrich".into(), "dodo".into()]));
-    assert_eq!(targets("python3 scripts/bench/golden-run.py '--spark-hosts=ostrich,dodo'"), Some(vec!["ostrich".into(), "dodo".into()]));
-    assert_eq!(targets("python3 scripts/bench/card.py --sparks 'emu,kiwi' --rows 64"), Some(vec!["emu".into(), "kiwi".into()]));
-    assert_eq!(targets("bash scripts/build/build-dev-images.sh --spark-hosts ostrich,dodo"), Some(vec!["ostrich".into(), "dodo".into()]));
+    assert_eq!(targets("python3 ./scripts/bench/golden-run.py --spark-hosts='ostrich,dodo'"), Some(vec!["ostrich".into(), "dodo".into()]));
+    assert_eq!(targets("python3 /repo/scripts/bench/golden-run.py '--spark-hosts=ostrich,dodo'"), Some(vec!["ostrich".into(), "dodo".into()]));
+    assert_eq!(targets("./scripts/bench/golden-run.py --spark-hosts 'emu,kiwi' --family qwen4"), Some(vec!["emu".into(), "kiwi".into()]));
     assert_eq!(targets("SPARK_HOSTS=ostrich ./run.sh # trailing comment"), Some(vec!["ostrich".into()]));
     assert_eq!(targets("SPARK_HOSTS=tj@ostrich:8080 ./run.sh"), Some(vec!["ostrich".into()]));
 
-    // Comments, echo/utilities, shell/inline-code wrappers, compound chains, and ambiguous quoting MUST fail closed.
+    // Unverified arbitrary scripts/binaries, mismatched env/flag mechanisms, comments, utilities,
+    // shell/inline-code wrappers, compound chains, and ambiguous quoting MUST fail closed.
     let fail_closed_cases = [
+        // Unverified / arbitrary scripts & binaries (OCR #3638 finding!)
+        "python3 ./script.py --spark-hosts ostrich",
+        "python3 ./script.py --sparks ostrich",
+        "python3 scripts/bench/card.py --sparks emu,kiwi --rows 64",
+        "SPARK_HOSTS=ostrich,dodo ./scripts/bench/run-2spark.sh",
+        "bash ./scripts/bench/arbitrary.sh --spark-hosts ostrich",
+        "bash scripts/build/build-dev-images.sh --spark-hosts ostrich,dodo",
+        "cuteafd --spark-hosts ostrich",
+        "SPARK_HOSTS=ostrich cuteafd-daemon",
+        "SPARK_HOSTS=ostrich ./scripts/other/run.sh",
+        "SPARK_HOSTS=ostrich ../run.sh",
+        "python3 scripts/bench/../bench/golden-run.py --spark-hosts ostrich",
+        // Mismatched launcher mechanism (golden-run ignores SPARK_HOSTS env; run.sh ignores --spark-hosts / EXPERT_HOSTS)
+        "SPARK_HOSTS=ostrich python3 scripts/bench/golden-run.py --family glm5",
+        "python3 scripts/bench/golden-run.py --sparks ostrich",
+        "python3 scripts/bench/golden-run.py --spark-hosts ostrich --spark-hosts dodo",
+        "./run.sh --spark-hosts ostrich",
+        "./run.sh --sparks ostrich",
+        "EXPERT_HOSTS=emu ./run.sh",
+        "CUTEAFD_SPARK_HOSTS=kiwi ./run.sh",
+        "SPARK_HOSTS=ostrich ./run.sh --set SPARK_HOSTS=dodo",
+        "SPARK_HOSTS=ostrich ./run.sh --set SPARK_HOSTS=",
+        "./run.sh --set SPARK_HOSTS=ostrich --set SPARK_HOSTS=dodo",
+        "./run.sh --set SPARK_HOSTS=ostrich --set SPARK_COUNT=2",
+        "python3 ./run.sh --spark-hosts ostrich",
+        "bash scripts/bench/golden-run.py --spark-hosts ostrich",
         // Comments
         "./run.sh # SPARK_HOSTS=ostrich",
         "./run.sh # --spark-hosts ostrich",
@@ -677,18 +703,18 @@ fn g7_shell_syntax_comments_echo_compound_and_quotes_fail_closed() {
         "sh -c 'SPARK_HOSTS=ostrich ./run.sh'",
         "SPARK_HOSTS=ostrich bash -lc 'unset SPARK_HOSTS; ./run.sh'",
         // Compound / chained / piped / subshell / redirection / expansion (single simple command only!)
-        "SPARK_HOSTS=ostrich,dodo ./a.sh && ./serve-max.sh",
-        "SPARK_HOSTS=ostrich ./a.sh && SPARK_HOSTS=dodo ./b.sh",
-        "python3 scripts/bench/golden-run.py --sparks ostrich; ./scripts/launch/run-family.sh",
-        "SPARK_HOSTS=ostrich ./a.sh; SPARK_HOSTS=dodo ./b.sh",
-        "SPARK_HOSTS=ostrich ./a.sh | tee /tmp/out.log",
-        "SPARK_HOSTS=ostrich ./a.sh || ./fallback.sh",
-        "SPARK_HOSTS=ostrich ./a.sh &",
-        "(SPARK_HOSTS=ostrich ./a.sh)",
-        "SPARK_HOSTS=ostrich ./a.sh $(echo hi)",
-        "SPARK_HOSTS=ostrich ./a.sh `echo hi`",
-        "SPARK_HOSTS=ostrich ./a.sh > /tmp/out.log",
-        "SPARK_HOSTS=ostrich ./a.sh\n./b.sh",
+        "SPARK_HOSTS=ostrich,dodo ./run.sh && ./serve-max.sh",
+        "SPARK_HOSTS=ostrich ./run.sh && SPARK_HOSTS=dodo ./run.sh",
+        "python3 scripts/bench/golden-run.py --spark-hosts ostrich; ./scripts/launch/run-family.sh",
+        "SPARK_HOSTS=ostrich ./run.sh; SPARK_HOSTS=dodo ./run.sh",
+        "SPARK_HOSTS=ostrich ./run.sh | tee /tmp/out.log",
+        "SPARK_HOSTS=ostrich ./run.sh || ./fallback.sh",
+        "SPARK_HOSTS=ostrich ./run.sh &",
+        "(SPARK_HOSTS=ostrich ./run.sh)",
+        "SPARK_HOSTS=ostrich ./run.sh $(echo hi)",
+        "SPARK_HOSTS=ostrich ./run.sh `echo hi`",
+        "SPARK_HOSTS=ostrich ./run.sh > /tmp/out.log",
+        "SPARK_HOSTS=ostrich ./run.sh\n./run.sh",
         "SPARK_HOSTS=$TARGET ./run.sh",
         "SPARK_HOSTS=\"$TARGET\" ./run.sh",
         // Quoted / positional / option-boundary / env-unset / malformed values
@@ -696,10 +722,11 @@ fn g7_shell_syntax_comments_echo_compound_and_quotes_fail_closed() {
         "./run.sh SPARK_HOSTS=ostrich",
         "./run.sh \"SPARK_HOSTS=ostrich\"",
         "./run.sh 'SPARK_HOSTS=ostrich'",
-        "./run.sh \"--spark-hosts=ostrich\"",
-        "./run.sh '--spark-hosts=ostrich'",
-        "./run.sh -- --spark-hosts ostrich",
-        "SPARK_HOSTS=ostrich ./run.sh -- --spark-hosts dodo",
+        "python3 scripts/bench/golden-run.py \"--spark-hosts=ostrich\"",
+        "python3 scripts/bench/golden-run.py '--spark-hosts=ostrich'",
+        "python3 scripts/bench/golden-run.py -- --spark-hosts ostrich",
+        "python3 scripts/bench/golden-run.py --spark-hosts ostrich -- --spark-hosts dodo",
+        "SPARK_HOSTS=ostrich ./run.sh -- --set SPARK_HOSTS=dodo",
         "SPARK_HOSTS=ostrich env -i ./run.sh",
         "SPARK_HOSTS=ostrich env -u SPARK_HOSTS ./run.sh",
         "SPARK_HOSTS=ostrich env --unset=SPARK_HOSTS ./run.sh",

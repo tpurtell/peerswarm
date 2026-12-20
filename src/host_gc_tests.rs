@@ -1840,7 +1840,7 @@ fn g7_batch_skip_busy_cleans_untargeted_sparks_under_narrowed_serving_lock() {
         false,
         30,
         "claude",
-        "SPARK_HOSTS=ostrich,dodo ./scripts/bench/run-2spark.sh",
+        "SPARK_HOSTS=ostrich,dodo ./run.sh",
     )
     .unwrap()
     .unwrap();
@@ -1926,7 +1926,7 @@ fn g7_skip_busy_narrowed_group_refuses_host_that_becomes_busy_before_apply() {
         false,
         30,
         "claude",
-        "SPARK_HOSTS=ostrich,dodo ./scripts/bench/run-2spark.sh",
+        "SPARK_HOSTS=ostrich,dodo ./run.sh",
     )
     .unwrap()
     .unwrap();
@@ -1956,7 +1956,7 @@ fn g7_skip_busy_narrowed_group_refuses_host_that_becomes_busy_before_apply() {
     conn.execute("DELETE FROM resource_tickets WHERE seq = ?1", params![q_opaque]).unwrap();
 
     // 2. Queued narrowed `sparks` lock covering `emu` arrives -> `emu` MUST be skipped!
-    let q_emu = insert_queued(&conn, &["sparks"], false, "SPARK_HOSTS=emu ./scripts/bench/run-1spark.sh");
+    let q_emu = insert_queued(&conn, &["sparks"], false, "SPARK_HOSTS=emu ./run.sh");
     clear_log(&ws);
     let a2 = launched(&ws, &conn, &["emu"], &["scraps"], "g7race000002", true);
     run_apply(&ws, &mut conn, &a2, &eng, &mut |ignore: &[i64]| live_in_use(&ws, ignore)).unwrap();
