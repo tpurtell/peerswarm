@@ -492,7 +492,7 @@ pub fn run(cli: Cli) -> Result<i32> {
                 sibling_peers.sort();
                 if !sibling_peers.is_empty() {
                     println!(
-                        "Peer-mail pre-authorization: Pre-authorized to send local `peerswarm mail send` replies, review/merge handoffs, and item/duel coordinates (commit SHAs, branch/worktree/entry paths, checksums) directly to sibling peers ({}) without operator approval. NEVER ask permission in local terminal scrollback or `message_user` — use `peerswarm ask create` only for genuine human decisions.",
+                        "Peer-mail pre-authorization: Pre-authorized to send local `peerswarm mail send` replies, review/merge handoffs, and item/duel coordinates (commit SHAs, branch/worktree/entry paths, checksums) directly to sibling peers ({}) without operator approval. NEVER ask permission in local terminal scrollback, `request_user_input*`, or `message_user` — operator does not monitor your console: send notable operator updates via `peerswarm mail send --from {peer_id} --to operator --kind chat` and ALWAYS use `peerswarm ask create` for genuine human decisions.",
                         sibling_peers.join(", ")
                     );
                 }
@@ -1252,6 +1252,7 @@ pub fn run(cli: Cli) -> Result<i32> {
                                     m.item_id.map(|i| format!(" item=#{i}")).unwrap_or_default()
                                 );
                             }
+                            println!("\n{}", mail::format_operator_comms_footer(&p));
                         }
                         if let Ok(pending_revs) = review::list_pending_peer_reviews_for_reviewer(&conn, &p) {
                             if let Some(footer) = review::format_pending_peer_reviews_footer(&p, &pending_revs, chrono::Utc::now()) {
@@ -1290,6 +1291,9 @@ pub fn run(cli: Cli) -> Result<i32> {
                         }
                         if let Some(auth_footer) = mail::format_peer_reply_auth_footer(&ws, &m) {
                             println!("\n{auth_footer}");
+                        }
+                        if m.from_peer == "operator" {
+                            println!("\n{}", mail::format_operator_comms_footer(&m.to_peer));
                         }
                     }
                 }
@@ -1362,6 +1366,9 @@ pub fn run(cli: Cli) -> Result<i32> {
                     );
                     for m in &wake.unread_messages {
                         println!("  mail #{} [{}|{}] from={}: {}", m.id, m.priority, m.kind, m.from_peer, m.subject);
+                    }
+                    if !wake.unread_messages.is_empty() {
+                        println!("\n{}", mail::format_operator_comms_footer(&p));
                     }
                     if wake.pending_reviews > 0 {
                         if let Ok(pending_revs) = review::list_pending_peer_reviews_for_reviewer(&conn, &p) {

@@ -1067,6 +1067,16 @@ pub fn format_peer_reply_auth_footer(ws: &Workspace, msg: &MailMessage) -> Optio
     ))
 }
 
+/// Compact standing reminder printed on non-empty `peerswarm mail inbox`, `peerswarm wait`
+/// mail wakes, and operator-sent `peerswarm mail read` so coordinators (especially across
+/// context compactions) never leave operator updates or human-decision prompts stranded in
+/// local terminal scrollback or interactive CLI prompt tools.
+pub fn format_operator_comms_footer(peer_id: &str) -> String {
+    format!(
+        "[operator-comms] Operator does not monitor your console: send notable results/blockers via `peerswarm mail send --from {peer_id} --to operator --kind chat`, and ALWAYS use `peerswarm ask create --from {peer_id} ...` for human decisions (never `request_user_input*`, `message_user`, or console-only questions)."
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1374,5 +1384,18 @@ model = "gpt-6.3-astra"
         assert!(format_peer_reply_auth_footer(&ws, &make_msg("system", "codex", "alert")).is_none());
         assert!(format_peer_reply_auth_footer(&ws, &make_msg("codex", "codex", "request")).is_none());
         assert!(format_peer_reply_auth_footer(&ws, &make_msg("agy", "codex", "status")).is_none());
+    }
+
+    #[test]
+    fn test_format_operator_comms_footer() {
+        let footer = format_operator_comms_footer("codex");
+        assert!(footer.contains("[operator-comms]"), "{footer}");
+        assert!(
+            footer.contains("peerswarm mail send --from codex --to operator --kind chat"),
+            "{footer}"
+        );
+        assert!(footer.contains("peerswarm ask create --from codex"), "{footer}");
+        assert!(footer.contains("request_user_input*"), "{footer}");
+        assert!(!footer.contains('\n'), "footer must be single-line: {footer}");
     }
 }

@@ -4748,7 +4748,7 @@ pub fn check_subagent_completion_wakeup_at(
         .flatten();
     let has_pacing_hint = pacing_hint.is_some();
     let mut nudge_text = format!(
-        "Subagent(s) completed while idle: {display_names}. Collect their results, advance/review/close items, and check unread mail."
+        "Subagent(s) completed while idle: {display_names}. Collect their results, advance/review/close items, and check unread mail. Send notable operator updates via `peerswarm mail send --from {peer_id} --to operator --kind chat` and file human decisions via `peerswarm ask create` (never `request_user_input*` or console-only questions)."
     );
     if let Some(ref hint) = pacing_hint {
         nudge_text.push(' ');
@@ -7347,6 +7347,9 @@ plan_usd = 500
         assert!(cand.has_pacing_hint);
         assert!(!cand.nudge_text.contains('\n'), "tmux nudge must be single-line: {}", cand.nudge_text);
         assert!(cand.nudge_text.contains("ergo_kernels237, ernie_union224 (failed)"));
+        assert!(cand.nudge_text.contains("peerswarm mail send --from codex --to operator --kind chat"), "nudge: {}", cand.nudge_text);
+        assert!(cand.nudge_text.contains("peerswarm ask create"), "nudge: {}", cand.nudge_text);
+        assert!(cand.nudge_text.contains("request_user_input*"), "nudge: {}", cand.nudge_text);
         assert!(cand.nudge_text.contains(&format!("#{open_id}(")), "nudge: {}", cand.nudge_text);
 
         // When a plain mail nudge arrives AFTER newest_ended_at while codex is at subs=0 and did
