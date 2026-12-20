@@ -11,7 +11,7 @@ use crate::config::Workspace;
 use crate::models::now_iso;
 use crate::resource::{local_coordinator_host_label, resource_status, LeaseHolderAttribution, ResourceStatusReport};
 use anyhow::Result;
-use rusqlite::Connection;
+use rusqlite::{Connection, OptionalExtension};
 use serde::Serialize;
 use std::collections::BTreeMap;
 
@@ -80,6 +80,8 @@ struct TicketView {
     attribution: LeaseHolderAttribution,
     job_ids: Vec<i64>,
     commands: Vec<String>,
+    /// True if any linked ticket/job command source could not be loaded (fail closed).
+    opaque_commands: bool,
 }
 
 /// Which hosts each lock covers, plus the per-host lock facts.
@@ -210,6 +212,7 @@ fn collect_tickets(rep: &ResourceStatusReport) -> Vec<TicketView> {
                 attribution: h.holder.clone(),
                 job_ids: Vec::new(),
                 commands: Vec::new(),
+                opaque_commands: false,
             });
             if !t.resources.contains(&entry.name) {
                 t.resources.push(entry.name.clone());
@@ -233,6 +236,7 @@ fn collect_tickets(rep: &ResourceStatusReport) -> Vec<TicketView> {
                 attribution: q.holder.clone(),
                 job_ids: Vec::new(),
                 commands: Vec::new(),
+                opaque_commands: false,
             });
             for jid in [q.job_id, q.holder.job_id].into_iter().flatten() {
                 if !t.job_ids.contains(&jid) {
@@ -244,77 +248,489 @@ fn collect_tickets(rep: &ResourceStatusReport) -> Vec<TicketView> {
     by_seq.into_values().collect()
 }
 
-/// Extract an explicit strict subset of Spark hostnames targeted by a command (G7).
+#[derive(Debug, Clone)]
+struct ShellWord {
+    text: String,
+    /// True iff `text` starts with `<IDENT>=` where `<IDENT>` is a valid shell variable name
+    /// and every character through the first `=` was unquoted and unescaped.
+    unquoted_assign_prefix: bool,
+    /// True iff the entire word came from a single `'...'` quoted span.
+    whole_single_quoted: bool,
+    /// True iff any quoting or escaping appeared in the word.
+    any_quoted: bool,
+    /// True iff `text` starts with `--...=` where every character through `=` was unquoted.
+    unquoted_flag_eq_prefix: bool,
+}
+
+fn is_shell_ident(s: &str) -> bool {
+    let mut chars = s.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    (first.is_ascii_alphabetic() || first == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+fn split_env_assignment(s: &str) -> Option<(&str, &str)> {
+    let (k, v) = s.split_once('=')?;
+    is_shell_ident(k).then_some((k, v))
+}
+
+fn is_spark_env_key(key: &str) -> bool {
+    matches!(
+        key,
+        "SPARK_HOSTS" | "EXPERT_HOSTS" | "CUTEAFD_SPARK_HOSTS" | "CUTEAFD_EXPERT_HOSTS"
+    )
+}
+
+fn cmd_basename(cmd: &str) -> &str {
+    cmd.rsplit('/').next().unwrap_or(cmd)
+}
+
+fn is_python_cmd(base: &str) -> bool {
+    base == "python"
+        || base == "python3"
+        || base
+            .strip_prefix("python3.")
+            .is_some_and(|rest| !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit()))
+}
+
+fn is_rejected_non_launcher(base: &str) -> bool {
+    matches!(
+        base,
+        // Shell reserved words, control flow, and builtins
+        "if" | "then" | "elif" | "else" | "fi" | "for" | "while" | "until" | "do" | "done"
+            | "case" | "esac" | "select" | "function" | "{" | "}" | "!" | "[[" | "in" | "eval"
+            | "exec" | "source" | "." | "export" | "unset" | "set" | "alias" | "builtin"
+            | "command" | "declare" | "local" | "readonly" | "typeset" | "return" | "exit"
+            | "cd" | "pushd" | "popd"
+            // Shells & command wrappers that cannot be statically bounded
+            | "env" | "dash" | "zsh" | "ksh" | "ash" | "fish" | "csh" | "tcsh" | "xargs" | "sudo"
+            | "su" | "ssh" | "scp" | "rsync" | "docker" | "podman" | "systemd-run" | "nohup"
+            | "setsid" | "timeout"
+            // Non-launcher text/inspection/utility commands
+            | "echo" | "printf" | "cat" | "grep" | "egrep" | "fgrep" | "rg" | "sed" | "awk"
+            | "gawk" | "mawk" | "cut" | "tr" | "head" | "tail" | "less" | "more" | "tee"
+            | "true" | "false" | "test" | "[" | "git" | "curl" | "wget" | "jq" | "perl"
+            | "ruby" | "node" | "deno" | "bun" | "find" | "ls" | "stat" | "rm" | "cp" | "mv"
+            | "mkdir" | "touch" | "sleep" | "kill" | "pkill" | "ps" | "pgrep" | "logger"
+            | "wall" | "write" | "mail"
+    )
+}
+
+/// Lex a single simple POSIX-like command fail-closed.
 ///
-/// Recognizes `SPARK_HOSTS=...`, `EXPERT_HOSTS=...`, `CUTEAFD_SPARK_HOSTS=...`, `--sparks ...`,
-/// and `--spark-hosts ...` (with `=` or whitespace separator and optional quotes). Returns
-/// `Some(ordered_subset)` ONLY when every listed host is a known host in `spark_hosts`, no shell
-/// variable expansion (`$`) is present, and `1 <= subset.len() < spark_hosts.len()`. Fails closed
-/// to `None` (meaning all Sparks are covered) whenever unspecified or dynamic.
+/// Strips trailing `#` comments at unquoted word boundaries. Rejects compound chains (`;`, `&&`,
+/// `||`, `|`), backgrounding (`&`), multi-line scripts (`\n`), subshells (`(`, `)`),
+/// redirections/heredocs (`<`, `>`), command/variable expansions (`$`, `` ` ``), and unclosed
+/// quotes or dangling escapes.
+fn lex_simple_command(cmd: &str) -> Option<Vec<ShellWord>> {
+    let trimmed = cmd.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let mut words: Vec<ShellWord> = Vec::new();
+    let mut chars = trimmed.chars().peekable();
+    while let Some(&ch) = chars.peek() {
+        if matches!(ch, ' ' | '\t' | '\r') {
+            chars.next();
+            continue;
+        }
+        // Unquoted `#` at a word boundary starts a comment to end-of-line.
+        if ch == '#' {
+            for c in chars.by_ref() {
+                if c == '\n' {
+                    break;
+                }
+            }
+            // Any non-whitespace after a newline makes this a multi-command script -> fail closed.
+            if chars.any(|c| !c.is_whitespace()) {
+                return None;
+            }
+            break;
+        }
+        if matches!(ch, '\n' | ';' | '&' | '|' | '(' | ')' | '<' | '>' | '`' | '$') {
+            return None;
+        }
+        let mut text = String::new();
+        let mut any_quoted = false;
+        let mut saw_unquoted_eq = false;
+        let mut saw_quoted_before_eq = false;
+        let mut single_quote_spans = 0usize;
+        let mut other_spans = 0usize;
+
+        while let Some(&c) = chars.peek() {
+            if matches!(c, ' ' | '\t' | '\r') {
+                break;
+            }
+            if matches!(c, '\n' | ';' | '&' | '|' | '(' | ')' | '<' | '>' | '`' | '$') {
+                return None;
+            }
+            match c {
+                '\'' => {
+                    chars.next();
+                    any_quoted = true;
+                    single_quote_spans += 1;
+                    if !saw_unquoted_eq {
+                        saw_quoted_before_eq = true;
+                    }
+                    let mut closed = false;
+                    for qc in chars.by_ref() {
+                        if qc == '\'' {
+                            closed = true;
+                            break;
+                        }
+                        text.push(qc);
+                    }
+                    if !closed {
+                        return None;
+                    }
+                }
+                '"' => {
+                    chars.next();
+                    any_quoted = true;
+                    other_spans += 1;
+                    if !saw_unquoted_eq {
+                        saw_quoted_before_eq = true;
+                    }
+                    let mut closed = false;
+                    while let Some(qc) = chars.next() {
+                        match qc {
+                            '"' => {
+                                closed = true;
+                                break;
+                            }
+                            '$' | '`' => return None,
+                            '\\' => {
+                                let next = chars.next()?;
+                                match next {
+                                    '"' | '\\' | '$' | '`' => text.push(next),
+                                    '\n' => {}
+                                    other => {
+                                        text.push('\\');
+                                        text.push(other);
+                                    }
+                                }
+                            }
+                            other => text.push(other),
+                        }
+                    }
+                    if !closed {
+                        return None;
+                    }
+                }
+                '\\' => {
+                    chars.next();
+                    any_quoted = true;
+                    other_spans += 1;
+                    if !saw_unquoted_eq {
+                        saw_quoted_before_eq = true;
+                    }
+                    let next = chars.next()?;
+                    if next != '\n' {
+                        text.push(next);
+                    }
+                }
+                other => {
+                    chars.next();
+                    other_spans += 1;
+                    if other == '=' && !saw_unquoted_eq {
+                        saw_unquoted_eq = true;
+                    }
+                    text.push(other);
+                }
+            }
+        }
+
+        let unquoted_assign_prefix = saw_unquoted_eq
+            && !saw_quoted_before_eq
+            && text.split_once('=').is_some_and(|(k, _)| is_shell_ident(k));
+        let unquoted_flag_eq_prefix =
+            saw_unquoted_eq && !saw_quoted_before_eq && text.starts_with("--");
+        let whole_single_quoted = single_quote_spans == 1 && other_spans == 0;
+        words.push(ShellWord {
+            text,
+            unquoted_assign_prefix,
+            whole_single_quoted,
+            any_quoted,
+            unquoted_flag_eq_prefix,
+        });
+    }
+    if words.is_empty() { None } else { Some(words) }
+}
+
+fn parse_spark_host_list(raw: &str, spark_hosts: &[String]) -> Option<Vec<String>> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.contains('$') {
+        return None;
+    }
+    let mut out: Vec<String> = Vec::new();
+    for part in trimmed.split(',') {
+        let part = part.trim();
+        if part.is_empty() {
+            return None;
+        }
+        let host_port = match part.split_once('@') {
+            Some((user, rest)) => {
+                if user.is_empty()
+                    || !user
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+                {
+                    return None;
+                }
+                rest
+            }
+            None => part,
+        };
+        let base = match host_port.split_once(':') {
+            Some((host, port)) => {
+                if port.is_empty() || !port.chars().all(|c| c.is_ascii_digit()) {
+                    return None;
+                }
+                host
+            }
+            None => host_port,
+        };
+        if !spark_hosts.iter().any(|h| h == base) {
+            return None;
+        }
+        if !out.iter().any(|h| h == base) {
+            out.push(base.to_string());
+        }
+    }
+    if out.is_empty() { None } else { Some(out) }
+}
+
+fn merge_hosts(dst: &mut Vec<String>, src: &[String]) {
+    for h in src {
+        if !dst.iter().any(|x| x == h) {
+            dst.push(h.clone());
+        }
+    }
+}
+
+/// Extract explicit Spark targets from a SINGLE unambiguous simple command.
+/// Fails closed (`None`) on compound commands, comments-only, shell/inline-code wrappers
+/// (`bash -c`, `sh -c`, `python -c`), non-launcher utilities (`echo`, `printf`, etc.),
+/// dynamic variables (`$`), or unrecognized/invalid target values.
+fn parse_single_command_spark_targets(cmd: &str, spark_hosts: &[String]) -> Option<Vec<String>> {
+    let words = lex_simple_command(cmd)?;
+    let mut idx = 0usize;
+    let mut found: Vec<String> = Vec::new();
+    let mut saw_explicit = false;
+    let mut spark_count: Option<usize> = None;
+
+    // 1. Leading shell env assignments (`KEY=VAL` before the command word).
+    while idx < words.len() && words[idx].unquoted_assign_prefix {
+        let (key, val) = words[idx].text.split_once('=')?;
+        if is_spark_env_key(key) {
+            let parsed = parse_spark_host_list(val, spark_hosts)?;
+            merge_hosts(&mut found, &parsed);
+            saw_explicit = true;
+        } else if key == "SPARK_COUNT" {
+            let n = val.trim().parse::<usize>().ok()?;
+            spark_count = Some(n);
+        }
+        idx += 1;
+    }
+    if idx >= words.len() {
+        return None;
+    }
+
+    // 2. Unwrap `env [opts] [KEY=VAL ...] CMD ...` (bounded).
+    for _ in 0..4 {
+        if idx >= words.len() || cmd_basename(&words[idx].text) != "env" {
+            break;
+        }
+        idx += 1;
+        while idx < words.len() {
+            let w = &words[idx].text;
+            if w == "--" {
+                idx += 1;
+                break;
+            }
+            if matches!(w.as_str(), "-i" | "--ignore-environment") {
+                // `-i` clears inherited/leading env assignments prior to this `env`.
+                found.clear();
+                saw_explicit = false;
+                spark_count = None;
+                idx += 1;
+            } else if matches!(w.as_str(), "-0" | "--null" | "-v" | "--debug") {
+                idx += 1;
+            } else if matches!(w.as_str(), "-u" | "--unset") {
+                let next = words.get(idx + 1)?;
+                if is_spark_env_key(&next.text) || next.text == "SPARK_COUNT" {
+                    return None;
+                }
+                idx += 2;
+            } else if let Some(k) = w.strip_prefix("--unset=") {
+                if is_spark_env_key(k) || k == "SPARK_COUNT" {
+                    return None;
+                }
+                idx += 1;
+            } else if matches!(w.as_str(), "-C" | "--chdir") {
+                words.get(idx + 1)?;
+                idx += 2;
+            } else if w.starts_with("--chdir=") {
+                idx += 1;
+            } else if w.starts_with('-') {
+                // Reject `-S`/`--split-string` and any unknown `env` flag fail-closed.
+                return None;
+            } else {
+                break;
+            }
+        }
+        while idx < words.len() {
+            let Some((key, val)) = split_env_assignment(&words[idx].text) else {
+                break;
+            };
+            if is_spark_env_key(key) {
+                let parsed = parse_spark_host_list(val, spark_hosts)?;
+                merge_hosts(&mut found, &parsed);
+                saw_explicit = true;
+            } else if key == "SPARK_COUNT" {
+                let n = val.trim().parse::<usize>().ok()?;
+                spark_count = Some(n);
+            }
+            idx += 1;
+        }
+    }
+    if idx >= words.len() {
+        return None;
+    }
+
+    // 3. Validate the command word and locate the launcher's own CLI arguments.
+    let cmd_word = &words[idx].text;
+    if cmd_word.is_empty() {
+        return None;
+    }
+    let base = cmd_basename(cmd_word);
+    let args_start = if is_python_cmd(base) {
+        let mut a = idx + 1;
+        while a < words.len() {
+            let opt = &words[a].text;
+            if matches!(
+                opt.as_str(),
+                "-u" | "-B" | "-E" | "-I" | "-O" | "-OO" | "-P" | "-s" | "-S" | "-v" | "-q" | "-b" | "-bb" | "-d"
+            ) {
+                a += 1;
+            } else if matches!(opt.as_str(), "-W" | "-X") {
+                words.get(a + 1)?;
+                a += 2;
+            } else if opt.starts_with('-') {
+                // Reject `-c`, `-m`, `-`, `-i`, and unknown interpreter flags fail-closed.
+                return None;
+            } else {
+                break;
+            }
+        }
+        let script = words.get(a)?;
+        if script.text.is_empty()
+            || script.text.starts_with('-')
+            || !(script.text.contains('/') || script.text.ends_with(".py"))
+        {
+            return None;
+        }
+        a + 1
+    } else if matches!(base, "bash" | "sh") {
+        // Only allow direct script-file execution (`bash scripts/foo.sh`); reject `-c`, `-lc`, etc.
+        let script = words.get(idx + 1)?;
+        if script.text.is_empty()
+            || script.text.starts_with('-')
+            || !(script.text.contains('/') || script.text.ends_with(".sh"))
+        {
+            return None;
+        }
+        idx + 2
+    } else if is_rejected_non_launcher(base) {
+        return None;
+    } else if cmd_word.contains('/')
+        || matches!(base, "cuteafd" | "cuteafd-daemon" | "cuteafd-server" | "cuteafd-worker")
+    {
+        idx + 1
+    } else {
+        return None;
+    };
+
+    // 4. Scan recognized launcher CLI flags (`--sparks`, `--spark-hosts`) before `--`.
+    let mut a = args_start;
+    while a < words.len() {
+        let w = &words[a];
+        if !w.any_quoted && w.text == "--" {
+            // Stop parsing options after `--`; fail closed if a Spark target flag appears beyond it.
+            if words[a + 1..].iter().any(|t| {
+                matches!(t.text.as_str(), "--sparks" | "--spark-hosts")
+                    || t.text.starts_with("--sparks=")
+                    || t.text.starts_with("--spark-hosts=")
+            }) {
+                return None;
+            }
+            break;
+        }
+        let allow_flag_eq =
+            w.unquoted_flag_eq_prefix || (w.whole_single_quoted && w.text.contains(','));
+        if allow_flag_eq {
+            if let Some(val) = w
+                .text
+                .strip_prefix("--sparks=")
+                .or_else(|| w.text.strip_prefix("--spark-hosts="))
+            {
+                let parsed = parse_spark_host_list(val, spark_hosts)?;
+                merge_hosts(&mut found, &parsed);
+                saw_explicit = true;
+                a += 1;
+                continue;
+            }
+        }
+        if !w.any_quoted && matches!(w.text.as_str(), "--sparks" | "--spark-hosts") {
+            let next = words.get(a + 1)?;
+            let parsed = parse_spark_host_list(&next.text, spark_hosts)?;
+            merge_hosts(&mut found, &parsed);
+            saw_explicit = true;
+            a += 2;
+            continue;
+        }
+        a += 1;
+    }
+
+    if !saw_explicit || found.is_empty() {
+        return None;
+    }
+    if let Some(cnt) = spark_count {
+        if cnt == 0 || cnt != found.len() {
+            return None;
+        }
+    }
+    Some(found)
+}
+
+/// Extract an explicit strict subset of Spark hostnames targeted across all associated non-empty
+/// command sources (G7).
+///
+/// Every non-empty command in `commands` MUST be a single unambiguous simple command that
+/// establishes an explicit subset of known `spark_hosts` via leading/`env` `SPARK_HOSTS`,
+/// `EXPERT_HOSTS`, `CUTEAFD_SPARK_HOSTS`, or `CUTEAFD_EXPERT_HOSTS` assignments or recognized
+/// launcher `--sparks` / `--spark-hosts` flags. If ANY non-empty command source is opaque,
+/// compound (`;`, `&&`, `||`, `|`), shell-wrapped (`bash -c`, `python -c`), dynamic (`$`), or
+/// ambiguous, this fails closed to `None` (all Sparks covered). When multiple non-empty sources
+/// all establish explicit targets, their union is returned provided `1 <= union.len() < spark_hosts.len()`.
 pub fn explicit_spark_targets(commands: &[String], spark_hosts: &[String]) -> Option<Vec<String>> {
     if spark_hosts.len() < 2 {
         return None;
     }
     let mut found: Vec<String> = Vec::new();
-    let mut saw_explicit = false;
-
-    let mut parse_value = |raw: &str| -> bool {
-        let trimmed = raw.trim().trim_matches(|c| c == '\'' || c == '"');
-        if trimmed.is_empty() || trimmed.contains('$') {
-            return false;
-        }
-        let mut any = false;
-        for part in trimmed.split(',').map(str::trim).filter(|s| !s.is_empty()) {
-            let no_user = part.rsplit('@').next().unwrap_or(part);
-            let base = no_user.split(':').next().unwrap_or(no_user).trim();
-            if !spark_hosts.iter().any(|h| h == base) {
-                return false;
-            }
-            if !found.iter().any(|h| h == base) {
-                found.push(base.to_string());
-            }
-            any = true;
-        }
-        if any {
-            saw_explicit = true;
-        }
-        any
-    };
+    let mut saw_nonempty = false;
 
     for cmd in commands {
         if cmd.trim().is_empty() {
             continue;
         }
-        let tokens: Vec<&str> = cmd
-            .split(|c: char| c.is_whitespace() || matches!(c, ';' | '&' | '|' | '(' | ')'))
-            .filter(|t| !t.is_empty())
-            .collect();
-        let mut idx = 0;
-        while idx < tokens.len() {
-            let tok = tokens[idx];
-            if let Some(val) = tok
-                .strip_prefix("SPARK_HOSTS=")
-                .or_else(|| tok.strip_prefix("EXPERT_HOSTS="))
-                .or_else(|| tok.strip_prefix("CUTEAFD_SPARK_HOSTS="))
-                .or_else(|| tok.strip_prefix("--sparks="))
-                .or_else(|| tok.strip_prefix("--spark-hosts="))
-            {
-                if !parse_value(val) {
-                    return None;
-                }
-            } else if matches!(tok, "--sparks" | "--spark-hosts") {
-                let Some(next_tok) = tokens.get(idx + 1) else {
-                    return None;
-                };
-                if !parse_value(next_tok) {
-                    return None;
-                }
-                idx += 1;
-            }
-            idx += 1;
-        }
+        saw_nonempty = true;
+        let targets = parse_single_command_spark_targets(cmd, spark_hosts)?;
+        merge_hosts(&mut found, &targets);
     }
-    if !saw_explicit || found.is_empty() || found.len() >= spark_hosts.len() {
+    if !saw_nonempty || found.is_empty() || found.len() >= spark_hosts.len() {
         return None;
     }
     Some(spark_hosts.iter().filter(|h| found.contains(h)).cloned().collect())
@@ -371,32 +787,153 @@ fn reason_rank(reason: &str) -> u8 {
     }
 }
 
+#[derive(Debug, Default)]
+struct TicketCommandInfo {
+    commands: Vec<String>,
+    /// True when a ticket or linked job command could not be loaded (missing row or DB error).
+    opaque: bool,
+}
+
+fn load_ticket_commands(conn: &Connection, tickets: &[TicketView]) -> BTreeMap<i64, TicketCommandInfo> {
+    let mut out: BTreeMap<i64, TicketCommandInfo> = BTreeMap::new();
+    for t in tickets {
+        let info = out.entry(t.seq).or_default();
+        let mut linked_job_ids: Vec<i64> = t.job_ids.clone();
+        match conn
+            .query_row(
+                "SELECT command, job_id, fenced_job_id FROM resource_tickets WHERE seq = ?1",
+                [t.seq],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<i64>>(1)?, r.get::<_, Option<i64>>(2)?)),
+            )
+            .optional()
+        {
+            Ok(Some((cmd, job_id, fenced_job_id))) => {
+                if !cmd.trim().is_empty() && !info.commands.contains(&cmd) {
+                    info.commands.push(cmd);
+                }
+                for jid in [job_id, fenced_job_id].into_iter().flatten() {
+                    if !linked_job_ids.contains(&jid) {
+                        linked_job_ids.push(jid);
+                    }
+                }
+            }
+            Ok(None) | Err(_) => {
+                info.opaque = true;
+            }
+        }
+        // Also collect any jobs linked via `jobs.ticket_seq = t.seq` (not subject to status's LIMIT 300).
+        match conn.prepare("SELECT id, command FROM jobs WHERE ticket_seq = ?1") {
+            Ok(mut st) => match st.query_map([t.seq], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))) {
+                Ok(rows) => {
+                    for row in rows {
+                        match row {
+                            Ok((jid, cmd)) => {
+                                if !linked_job_ids.contains(&jid) {
+                                    linked_job_ids.push(jid);
+                                }
+                                if !cmd.trim().is_empty() && !info.commands.contains(&cmd) {
+                                    info.commands.push(cmd);
+                                }
+                            }
+                            Err(_) => {
+                                info.opaque = true;
+                            }
+                        }
+                    }
+                }
+                Err(_) => {
+                    info.opaque = true;
+                }
+            },
+            Err(_) => {
+                info.opaque = true;
+            }
+        }
+        for jid in &linked_job_ids {
+            match conn
+                .query_row("SELECT command FROM jobs WHERE id = ?1", [jid], |r| {
+                    r.get::<_, String>(0)
+                })
+                .optional()
+            {
+                Ok(Some(cmd)) => {
+                    if !cmd.trim().is_empty() && !info.commands.contains(&cmd) {
+                        info.commands.push(cmd);
+                    }
+                }
+                Ok(None) | Err(_) => {
+                    info.opaque = true;
+                }
+            }
+        }
+    }
+    out
+}
+
+struct EvaluatedExclusiveHosts {
+    report: ExclusiveHostsReport,
+    tickets: Vec<TicketView>,
+    sparks_covered: Vec<String>,
+    narrowed_sparks_by_seq: BTreeMap<i64, Vec<String>>,
+}
+
 /// Build the in-use report from an already loaded `resource status` report (no DB access).
+/// Tickets with linked jobs or queued tickets without DB command inspection fail closed for G7 narrowing.
 pub fn exclusive_hosts_from_status(
     ws: &Workspace,
     rep: &ResourceStatusReport,
     opts: &ExclusiveHostsOptions,
     generated_at: String,
 ) -> ExclusiveHostsReport {
-    exclusive_hosts_from_status_with_commands(ws, rep, opts, generated_at, &BTreeMap::new())
+    evaluate_exclusive_hosts(ws, rep, opts, generated_at, None).report
 }
 
-fn exclusive_hosts_from_status_with_commands(
+/// Build the in-use report from an already loaded `resource status` report, loading ticket and
+/// linked job commands from `conn` for G7 narrowing (read-only on `conn`).
+pub fn exclusive_hosts_from_status_with_conn(
+    ws: &Workspace,
+    conn: &Connection,
+    rep: &ResourceStatusReport,
+    opts: &ExclusiveHostsOptions,
+    generated_at: String,
+) -> ExclusiveHostsReport {
+    let all_tickets = collect_tickets(rep);
+    let db_cmds = load_ticket_commands(conn, &all_tickets);
+    evaluate_exclusive_hosts(ws, rep, opts, generated_at, Some(&db_cmds)).report
+}
+
+fn evaluate_exclusive_hosts(
     ws: &Workspace,
     rep: &ResourceStatusReport,
     opts: &ExclusiveHostsOptions,
     generated_at: String,
-    extra_commands: &BTreeMap<i64, Vec<String>>,
-) -> ExclusiveHostsReport {
+    db_commands: Option<&BTreeMap<i64, TicketCommandInfo>>,
+) -> EvaluatedExclusiveHosts {
     let tickets: Vec<TicketView> = collect_tickets(rep)
         .into_iter()
         .filter(|t| !opts.ignore_tickets.contains(&t.seq))
         .filter(|t| !t.job_ids.iter().any(|j| opts.ignore_jobs.contains(j)))
         .map(|mut t| {
-            if let Some(extra) = extra_commands.get(&t.seq) {
-                for cmd in extra {
-                    if !cmd.trim().is_empty() && !t.commands.contains(cmd) {
-                        t.commands.push(cmd.clone());
+            match db_commands {
+                Some(map) => match map.get(&t.seq) {
+                    Some(info) => {
+                        if info.opaque {
+                            t.opaque_commands = true;
+                        }
+                        for cmd in &info.commands {
+                            if !cmd.trim().is_empty() && !t.commands.contains(cmd) {
+                                t.commands.push(cmd.clone());
+                            }
+                        }
+                    }
+                    None => {
+                        t.opaque_commands = true;
+                    }
+                },
+                None => {
+                    // Without DB access we cannot inspect linked job commands or queued ticket commands.
+                    if !t.job_ids.is_empty() || !t.held {
+                        t.opaque_commands = true;
                     }
                 }
             }
@@ -408,11 +945,11 @@ fn exclusive_hosts_from_status_with_commands(
 
     // G7: Precompute narrowed Spark host subsets for non-exclusive multi-host `sparks` tickets.
     let mut narrowed_sparks_by_seq: BTreeMap<i64, Vec<String>> = BTreeMap::new();
-    let sparks_covered = map.covered("sparks");
+    let sparks_covered = map.covered("sparks").to_vec();
     if sparks_covered.len() >= 2 {
         for t in &tickets {
-            if !t.exclusive && t.resources.iter().any(|r| r == "sparks") {
-                if let Some(subset) = explicit_spark_targets(&t.commands, sparks_covered) {
+            if !t.exclusive && !t.opaque_commands && t.resources.iter().any(|r| r == "sparks") {
+                if let Some(subset) = explicit_spark_targets(&t.commands, &sparks_covered) {
                     narrowed_sparks_by_seq.insert(t.seq, subset);
                 }
             }
@@ -511,14 +1048,15 @@ fn exclusive_hosts_from_status_with_commands(
         );
     }
 
-    ExclusiveHostsReport {
+    let report = ExclusiveHostsReport {
         schema: EXCLUSIVE_HOSTS_SCHEMA,
         reaped: rep.reaped,
         generated_at,
         unmapped_exclusive,
         unmapped_tickets,
         hosts,
-    }
+    };
+    EvaluatedExclusiveHosts { report, tickets, sparks_covered, narrowed_sparks_by_seq }
 }
 
 /// Shared in-process entry point for the CLI, the dashboard server and `disk --scan-out --host`.
@@ -545,30 +1083,61 @@ pub fn cleanup_shared_lock(ws: &Workspace, host: &str, is_local: bool) -> Option
 
 pub fn exclusive_hosts(ws: &Workspace, conn: &mut Connection, opts: &ExclusiveHostsOptions) -> Result<ExclusiveHostsReport> {
     let rep = resource_status(ws, conn)?;
-    let mut extra_commands: BTreeMap<i64, Vec<String>> = BTreeMap::new();
-    for t in collect_tickets(&rep) {
-        if let Ok(cmd) = conn.query_row(
-            "SELECT command FROM resource_tickets WHERE seq = ?1",
-            [t.seq],
-            |r| r.get::<_, String>(0),
-        ) {
-            if !cmd.trim().is_empty() {
-                extra_commands.entry(t.seq).or_default().push(cmd);
-            }
+    Ok(exclusive_hosts_from_status_with_conn(ws, conn, &rep, opts, now_iso()))
+}
+
+/// Returns `Ok(true)` ONLY when `host` is a Spark covered by the multi-host `"sparks"` lock,
+/// the live lease state currently marks `host` as NOT in use (no `unmapped_exclusive`, no
+/// exclusive lock, no host-specific serving lock, and no `sparks` ticket covering `host`), AND
+/// at least one active (held or queued) ticket touches `"sparks"` — with EVERY such `"sparks"`
+/// ticket being non-exclusive and narrowed by [`explicit_spark_targets`] to a strict subset that
+/// excludes `host`. Fails closed to `Ok(false)` otherwise.
+pub fn sparks_lock_narrowed_away_from_host(
+    ws: &Workspace,
+    conn: &mut Connection,
+    host: &str,
+    ignore_tickets: &[i64],
+) -> Result<bool> {
+    let canon_host = ws.canonicalize_host_name(host.trim());
+    let rep = resource_status(ws, conn)?;
+    let opts = ExclusiveHostsOptions {
+        ignore_tickets: ignore_tickets.to_vec(),
+        ignore_jobs: Vec::new(),
+    };
+    let all_tickets = collect_tickets(&rep);
+    let db_cmds = load_ticket_commands(conn, &all_tickets);
+    let eval = evaluate_exclusive_hosts(ws, &rep, &opts, now_iso(), Some(&db_cmds));
+
+    if eval.report.unmapped_exclusive {
+        return Ok(false);
+    }
+    let Some(entry) = eval.report.hosts.get(&canon_host) else {
+        return Ok(false);
+    };
+    if entry.in_use {
+        return Ok(false);
+    }
+    if eval.sparks_covered.len() < 2 || !eval.sparks_covered.iter().any(|h| h == &canon_host) {
+        return Ok(false);
+    }
+
+    let mut saw_sparks_ticket = false;
+    for t in &eval.tickets {
+        if !t.resources.iter().any(|r| r == "sparks") {
+            continue;
         }
-        for jid in &t.job_ids {
-            if let Ok(cmd) = conn.query_row(
-                "SELECT command FROM jobs WHERE id = ?1",
-                [jid],
-                |r| r.get::<_, String>(0),
-            ) {
-                if !cmd.trim().is_empty() {
-                    extra_commands.entry(t.seq).or_default().push(cmd);
-                }
-            }
+        saw_sparks_ticket = true;
+        if t.exclusive {
+            return Ok(false);
+        }
+        let Some(subset) = eval.narrowed_sparks_by_seq.get(&t.seq) else {
+            return Ok(false);
+        };
+        if subset.iter().any(|h| h == &canon_host) {
+            return Ok(false);
         }
     }
-    Ok(exclusive_hosts_from_status_with_commands(ws, &rep, opts, now_iso(), &extra_commands))
+    Ok(saw_sparks_ticket)
 }
 
 #[cfg(test)]

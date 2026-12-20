@@ -628,3 +628,212 @@ fn g7_sparks_serving_lock_narrows_to_explicit_subset_and_fails_closed_otherwise(
         assert_eq!(reason(&rep4, h), Some(REASON_EXCLUSIVE_HELD), "{h} must stay exclusive_held");
     }
 }
+
+#[test]
+fn g7_shell_syntax_comments_echo_compound_and_quotes_fail_closed() {
+    let sparks: Vec<String> = SPARKS.iter().map(|s| s.to_string()).collect();
+    let targets = |cmd: &str| explicit_spark_targets(&[cmd.to_string()], &sparks);
+
+    // Valid unambiguous single simple commands narrow accurately.
+    assert_eq!(targets("SPARK_HOSTS=ostrich ./run.sh"), Some(vec!["ostrich".into()]));
+    assert_eq!(targets("SPARK_HOSTS=\"ostrich,dodo\" ./run.sh"), Some(vec!["ostrich".into(), "dodo".into()]));
+    assert_eq!(targets("SPARK_HOSTS='ostrich,dodo' ./run.sh"), Some(vec!["ostrich".into(), "dodo".into()]));
+    assert_eq!(targets("env SPARK_HOSTS=ostrich ./run.sh"), Some(vec!["ostrich".into()]));
+    assert_eq!(targets("env 'SPARK_HOSTS=ostrich,dodo' ./scripts/bench/run-2spark.sh"), Some(vec!["ostrich".into(), "dodo".into()]));
+    assert_eq!(targets("env -i SPARK_HOSTS=ostrich ./run.sh"), Some(vec!["ostrich".into()]));
+    assert_eq!(targets("EXPERT_HOSTS=emu ./scripts/bench/run.sh"), Some(vec!["emu".into()]));
+    assert_eq!(targets("CUTEAFD_SPARK_HOSTS=kiwi ./scripts/bench/run.sh"), Some(vec!["kiwi".into()]));
+    assert_eq!(targets("CUTEAFD_EXPERT_HOSTS=ostrich,dodo ./scripts/bench/bench.sh"), Some(vec!["ostrich".into(), "dodo".into()]));
+    assert_eq!(targets("SPARK_COUNT=2 SPARK_HOSTS=ostrich,dodo ./run.sh"), Some(vec!["ostrich".into(), "dodo".into()]));
+    assert_eq!(targets("python3 -u scripts/bench/golden-run.py --spark-hosts ostrich,dodo"), Some(vec!["ostrich".into(), "dodo".into()]));
+    assert_eq!(targets("python3 scripts/bench/golden-run.py --spark-hosts='ostrich,dodo'"), Some(vec!["ostrich".into(), "dodo".into()]));
+    assert_eq!(targets("python3 scripts/bench/golden-run.py '--spark-hosts=ostrich,dodo'"), Some(vec!["ostrich".into(), "dodo".into()]));
+    assert_eq!(targets("python3 scripts/bench/card.py --sparks 'emu,kiwi' --rows 64"), Some(vec!["emu".into(), "kiwi".into()]));
+    assert_eq!(targets("bash scripts/build/build-dev-images.sh --spark-hosts ostrich,dodo"), Some(vec!["ostrich".into(), "dodo".into()]));
+    assert_eq!(targets("SPARK_HOSTS=ostrich ./run.sh # trailing comment"), Some(vec!["ostrich".into()]));
+    assert_eq!(targets("SPARK_HOSTS=tj@ostrich:8080 ./run.sh"), Some(vec!["ostrich".into()]));
+
+    // Comments, echo/utilities, shell/inline-code wrappers, compound chains, and ambiguous quoting MUST fail closed.
+    let fail_closed_cases = [
+        // Comments
+        "./run.sh # SPARK_HOSTS=ostrich",
+        "./run.sh # --spark-hosts ostrich",
+        "# SPARK_HOSTS=ostrich",
+        "SPARK_HOSTS=ostrich # ./run.sh",
+        "# comment\nSPARK_HOSTS=ostrich ./run.sh",
+        // Echo / printf / non-launcher text utilities
+        "echo SPARK_HOSTS=ostrich",
+        "echo --sparks ostrich",
+        "/bin/echo --spark-hosts ostrich",
+        "SPARK_HOSTS=ostrich echo hi",
+        "printf 'SPARK_HOSTS=ostrich\\n'",
+        "rg --sparks ostrich",
+        // Inline code / shell wrappers
+        "python -c '... SPARK_HOSTS=ostrich ...'",
+        "python3 -c 'print(\"--sparks ostrich\")'",
+        "SPARK_HOSTS=ostrich python3 -c 'import os; os.environ.pop(\"SPARK_HOSTS\")'",
+        "python3 -m some_mod --sparks ostrich",
+        "bash -c 'SPARK_HOSTS=ostrich ./run.sh'",
+        "sh -c 'SPARK_HOSTS=ostrich ./run.sh'",
+        "SPARK_HOSTS=ostrich bash -lc 'unset SPARK_HOSTS; ./run.sh'",
+        // Compound / chained / piped / subshell / redirection / expansion (single simple command only!)
+        "SPARK_HOSTS=ostrich,dodo ./a.sh && ./serve-max.sh",
+        "SPARK_HOSTS=ostrich ./a.sh && SPARK_HOSTS=dodo ./b.sh",
+        "python3 scripts/bench/golden-run.py --sparks ostrich; ./scripts/launch/run-family.sh",
+        "SPARK_HOSTS=ostrich ./a.sh; SPARK_HOSTS=dodo ./b.sh",
+        "SPARK_HOSTS=ostrich ./a.sh | tee /tmp/out.log",
+        "SPARK_HOSTS=ostrich ./a.sh || ./fallback.sh",
+        "SPARK_HOSTS=ostrich ./a.sh &",
+        "(SPARK_HOSTS=ostrich ./a.sh)",
+        "SPARK_HOSTS=ostrich ./a.sh $(echo hi)",
+        "SPARK_HOSTS=ostrich ./a.sh `echo hi`",
+        "SPARK_HOSTS=ostrich ./a.sh > /tmp/out.log",
+        "SPARK_HOSTS=ostrich ./a.sh\n./b.sh",
+        "SPARK_HOSTS=$TARGET ./run.sh",
+        "SPARK_HOSTS=\"$TARGET\" ./run.sh",
+        // Quoted / positional / option-boundary / env-unset / malformed values
+        "'SPARK_HOSTS=ostrich' ./run.sh",
+        "./run.sh SPARK_HOSTS=ostrich",
+        "./run.sh \"SPARK_HOSTS=ostrich\"",
+        "./run.sh 'SPARK_HOSTS=ostrich'",
+        "./run.sh \"--spark-hosts=ostrich\"",
+        "./run.sh '--spark-hosts=ostrich'",
+        "./run.sh -- --spark-hosts ostrich",
+        "SPARK_HOSTS=ostrich ./run.sh -- --spark-hosts dodo",
+        "SPARK_HOSTS=ostrich env -i ./run.sh",
+        "SPARK_HOSTS=ostrich env -u SPARK_HOSTS ./run.sh",
+        "SPARK_HOSTS=ostrich env --unset=SPARK_HOSTS ./run.sh",
+        "env -S 'SPARK_HOSTS=ostrich ./run.sh'",
+        "SPARK_HOSTS=ostrich",
+        "SPARK_COUNT=4 SPARK_HOSTS=ostrich,dodo ./run.sh",
+        "SPARK_HOSTS=ostrich,,dodo ./run.sh",
+        "SPARK_HOSTS=ostrich,unknown ./run.sh",
+        "SPARK_HOSTS=ostrich ./run.sh --spark-hosts all",
+        "SPARK_HOSTS=\"ostrich ./run.sh",
+        "SPARK_HOSTS=ostrich,dodo,emu,kiwi,rhea,moa ./run.sh",
+    ];
+    for cmd in fail_closed_cases {
+        assert_eq!(targets(cmd), None, "must fail closed to all Sparks: {cmd}");
+    }
+}
+
+#[test]
+fn g7_multi_source_ticket_and_job_commands_fail_closed_on_any_opaque_source() {
+    let sparks: Vec<String> = SPARKS.iter().map(|s| s.to_string()).collect();
+    let eval = |cmds: &[&str]| {
+        let v: Vec<String> = cmds.iter().map(|s| s.to_string()).collect();
+        explicit_spark_targets(&v, &sparks)
+    };
+
+    // (a) ticket explicit + job opaque -> fail closed
+    assert_eq!(eval(&["SPARK_HOSTS=ostrich,dodo ./run.sh", "./scripts/bench/all-sparks.sh"]), None);
+    // (b) ticket opaque + job explicit -> fail closed
+    assert_eq!(eval(&["peerswarm resource hold", "SPARK_HOSTS=ostrich,dodo ./run.sh"]), None);
+    // (c) one empty + one explicit -> narrows cleanly
+    assert_eq!(eval(&["", "SPARK_HOSTS=ostrich,dodo ./run.sh"]), Some(vec!["ostrich".into(), "dodo".into()]));
+    assert_eq!(eval(&["SPARK_HOSTS=ostrich,dodo ./run.sh", "   "]), Some(vec!["ostrich".into(), "dodo".into()]));
+    // (d) both explicit -> union without dropping any host (and fails closed if union covers all)
+    assert_eq!(
+        eval(&["env SPARK_HOSTS=ostrich,dodo ./run.sh", "env 'SPARK_HOSTS=ostrich,dodo' ./run.sh"]),
+        Some(vec!["ostrich".into(), "dodo".into()])
+    );
+    assert_eq!(
+        eval(&["SPARK_HOSTS=ostrich,dodo ./run.sh", "SPARK_HOSTS=dodo,emu ./run.sh"]),
+        Some(vec!["ostrich".into(), "dodo".into(), "emu".into()])
+    );
+    assert_eq!(
+        eval(&["SPARK_HOSTS=ostrich,dodo,emu ./run.sh", "SPARK_HOSTS=kiwi,rhea,moa ./run.sh"]),
+        None
+    );
+
+    // End-to-end DB verification with `resource_tickets` + linked `jobs` rows.
+    let (_tmp, ws) = workspace(CLUSTER_TOML);
+    let mut conn = crate::db::open_workspace_db(&ws).unwrap();
+    let insert_job_cmd = |conn: &Connection, id: i64, ticket_seq: i64, cmd: &str| {
+        conn.execute(
+            "INSERT INTO jobs (id, name, unit_name, host, peer_id, workdir, command, log_path, exit_file,
+                started_at, status, ticket_seq)
+             VALUES (?1, 'g7fixture', ?2, 'local', 'claude', '.', ?3, 'log', 'exit',
+                '2026-12-10T14:00:00Z', 'running', ?4)",
+            params![id, format!("peerswarm-job-g7-{id}.service"), cmd, ticket_seq],
+        )
+        .unwrap();
+    };
+
+    // (a) DB: ticket explicit + job opaque -> all 6 Sparks in_use!
+    let mut t1 = Ticket::new(81, &["sparks"], true, false);
+    t1.command = "SPARK_HOSTS=ostrich,dodo ./run.sh";
+    t1.job_id = Some(8101);
+    insert(&conn, &t1);
+    insert_job_cmd(&conn, 8101, 81, "./scripts/bench/all-sparks.sh");
+    let rep = report(&ws, &mut conn, ExclusiveHostsOptions::default());
+    for h in SPARKS {
+        assert_eq!(reason(&rep, h), Some(REASON_SERVING_LOCK_HELD), "ticket explicit + job opaque must fail closed on {h}");
+    }
+
+    // (b) DB: ticket opaque + job explicit -> all 6 Sparks in_use!
+    conn.execute("DELETE FROM jobs", []).unwrap();
+    conn.execute("DELETE FROM resource_tickets", []).unwrap();
+    let mut t2 = Ticket::new(82, &["sparks"], true, false);
+    t2.command = "peerswarm resource hold";
+    t2.job_id = Some(8201);
+    insert(&conn, &t2);
+    insert_job_cmd(&conn, 8201, 82, "SPARK_HOSTS=ostrich,dodo ./run.sh");
+    let rep = report(&ws, &mut conn, ExclusiveHostsOptions::default());
+    for h in SPARKS {
+        assert_eq!(reason(&rep, h), Some(REASON_SERVING_LOCK_HELD), "ticket opaque + job explicit must fail closed on {h}");
+    }
+
+    // (c) DB: empty ticket command + explicit job command -> narrows cleanly!
+    conn.execute("DELETE FROM jobs", []).unwrap();
+    conn.execute("DELETE FROM resource_tickets", []).unwrap();
+    let mut t3 = Ticket::new(83, &["sparks"], true, false);
+    t3.command = "";
+    t3.job_id = Some(8301);
+    insert(&conn, &t3);
+    insert_job_cmd(&conn, 8301, 83, "env 'SPARK_HOSTS=ostrich,dodo' ./run.sh");
+    let rep = report(&ws, &mut conn, ExclusiveHostsOptions::default());
+    assert_eq!(reason(&rep, "ostrich"), Some(REASON_SERVING_LOCK_HELD));
+    assert_eq!(reason(&rep, "dodo"), Some(REASON_SERVING_LOCK_HELD));
+    for idle in ["emu", "kiwi", "rhea", "moa"] {
+        assert!(!rep.hosts[idle].in_use, "{idle} should be idle when empty ticket + explicit job");
+    }
+
+    // (d) DB: both explicit with overlapping subsets -> union (ostrich, dodo, emu), others idle!
+    conn.execute("DELETE FROM jobs", []).unwrap();
+    conn.execute("DELETE FROM resource_tickets", []).unwrap();
+    let mut t4 = Ticket::new(84, &["sparks"], true, false);
+    t4.command = "SPARK_HOSTS=ostrich,dodo ./run.sh";
+    t4.job_id = Some(8401);
+    insert(&conn, &t4);
+    insert_job_cmd(&conn, 8401, 84, "SPARK_HOSTS=dodo,emu ./run.sh");
+    let rep = report(&ws, &mut conn, ExclusiveHostsOptions::default());
+    for busy in ["ostrich", "dodo", "emu"] {
+        assert_eq!(reason(&rep, busy), Some(REASON_SERVING_LOCK_HELD), "{busy} must be in_use in union");
+    }
+    for idle in ["kiwi", "rhea", "moa"] {
+        assert!(!rep.hosts[idle].in_use, "{idle} should be idle outside union");
+    }
+
+    // (e) DB: ticket references a missing job row -> fail closed to all 6 Sparks!
+    conn.execute("DELETE FROM jobs", []).unwrap();
+    let rep = report(&ws, &mut conn, ExclusiveHostsOptions::default());
+    for h in SPARKS {
+        assert_eq!(reason(&rep, h), Some(REASON_SERVING_LOCK_HELD), "missing linked job must fail closed on {h}");
+    }
+
+    // (f) Without DB access (`exclusive_hosts_from_status`), a ticket with a linked job fails closed!
+    insert_job_cmd(&conn, 8401, 84, "SPARK_HOSTS=dodo,emu ./run.sh");
+    let status = resource_status(&ws, &mut conn).unwrap();
+    let no_db = exclusive_hosts_from_status(&ws, &status, &ExclusiveHostsOptions::default(), "2026-12-10T14:00:00Z".into());
+    for h in SPARKS {
+        assert_eq!(reason(&no_db, h), Some(REASON_SERVING_LOCK_HELD), "no-DB projection must fail closed with linked job on {h}");
+    }
+    let with_db = exclusive_hosts_from_status_with_conn(&ws, &conn, &status, &ExclusiveHostsOptions::default(), "2026-12-10T14:00:00Z".into());
+    for busy in ["ostrich", "dodo", "emu"] {
+        assert_eq!(reason(&with_db, busy), Some(REASON_SERVING_LOCK_HELD));
+    }
+    for idle in ["kiwi", "rhea", "moa"] {
+        assert!(!with_db.hosts[idle].in_use);
+    }
+}

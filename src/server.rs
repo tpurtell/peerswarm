@@ -3595,7 +3595,7 @@ fn build_snapshot_variant(ws: &Workspace, variant: snapshot_hub::Variant) -> Res
     let host_cleanup = crate::host_gc::snapshot_section(
         ws,
         &conn,
-        Ok(crate::host_gc::in_use_map(ws, &crate::exclusive_hosts::exclusive_hosts_from_status(ws, &resources, &Default::default(), now_iso()))),
+        Ok(crate::host_gc::in_use_map(ws, &crate::exclusive_hosts::exclusive_hosts_from_status_with_conn(ws, &conn, &resources, &Default::default(), now_iso()))),
     );
 
     let mut tier_map: BTreeMap<String, &crate::config::TierModels> = BTreeMap::new();

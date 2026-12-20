@@ -1302,6 +1302,170 @@ pub fn release(conn: &mut Connection, r: Reservation) {
     let _ = crate::resource::release_ticket(conn, r.seq);
 }
 
+/// Per-host reservation state held across steps of `run_apply`.
+enum HostGuard {
+    /// Normal full-domain reservation ticket.
+    Full(Reservation),
+    /// G7 (`scraps` only): the shared coarse `"sparks"` lock is held solely by narrowed
+    /// non-exclusive serving lock(s) excluding this host, so only `"sparks"` was skipped from the
+    /// Rust reservation while any host-specific locks (e.g. `rhea`, `moa`) stay reserved in
+    /// `inner`. `allow_busy` is NEVER enabled; both `in_use` and live DB `exclusive_hosts` are
+    /// re-verified before every step and before `--apply`.
+    NarrowedSparks { inner: Option<Reservation> },
+}
+
+impl HostGuard {
+    fn ignore_tickets(&self) -> Vec<i64> {
+        match self {
+            HostGuard::Full(r) => vec![r.seq],
+            HostGuard::NarrowedSparks { inner: Some(r) } => vec![r.seq],
+            HostGuard::NarrowedSparks { inner: None } => Vec::new(),
+        }
+    }
+
+    fn bypassed_narrowed_sparks(&self) -> bool {
+        matches!(self, HostGuard::NarrowedSparks { .. })
+    }
+
+    fn release(self, conn: &mut Connection) {
+        match self {
+            HostGuard::Full(r) => release(conn, r),
+            HostGuard::NarrowedSparks { inner: Some(r) } => release(conn, r),
+            HostGuard::NarrowedSparks { inner: None } => {}
+        }
+    }
+}
+
+enum GuardReserve {
+    Held(HostGuard),
+    Refused(HostUse),
+}
+
+fn live_host_busy(ws: &Workspace, conn: &mut Connection, host: &str, ignore_tickets: &[i64]) -> Result<Option<HostUse>> {
+    let opts = crate::exclusive_hosts::ExclusiveHostsOptions {
+        ignore_tickets: ignore_tickets.to_vec(),
+        ignore_jobs: Vec::new(),
+    };
+    let rep = crate::exclusive_hosts::exclusive_hosts(ws, conn, &opts)?;
+    let map = in_use_map(ws, &rep);
+    let u = use_of(&map, host);
+    Ok(u.in_use.then_some(u))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn reserve_for_apply(
+    ws: &Workspace,
+    conn: &mut Connection,
+    host: &str,
+    max_run: u64,
+    owner: &str,
+    task: &str,
+    allow_narrowed_sparks: bool,
+    in_use: InUse,
+) -> Result<GuardReserve> {
+    // In use already: its own reason and holder, and no ticket is asked for.
+    let u = use_of(&in_use(&[])?, host);
+    if u.in_use {
+        return Ok(GuardReserve::Refused(u));
+    }
+    let (locks, pressured) = match reservation_locks(ws, host) {
+        Ok(x) => x,
+        Err(u) => return Ok(GuardReserve::Refused(u)),
+    };
+    let wait = if pressured { PRESSURE_WAIT_SECS } else { 0 };
+    let label = cut(&format!("peerswarm {task} on {host}"), 120);
+    let meta = crate::resource::TicketMeta { task: Some(task), branch: None, sha: None };
+    match crate::resource::acquire_ticket_with_meta(ws, conn, &locks, false, true, wait, Some(max_run), false, 30, owner, &label, &meta)? {
+        Ok(g) => match in_use(&[g.ticket_seq]) {
+            Ok(m) => {
+                let u = use_of(&m, host);
+                if u.in_use {
+                    let _ = crate::resource::release_ticket(conn, g.ticket_seq);
+                    return Ok(GuardReserve::Refused(u));
+                }
+                let hand_over = locks.iter().any(|l| ws.resource_capacity(l) > 1);
+                Ok(GuardReserve::Held(HostGuard::Full(Reservation { seq: g.ticket_seq, locks, hand_over })))
+            }
+            Err(err) => {
+                let _ = crate::resource::release_ticket(conn, g.ticket_seq);
+                Err(err)
+            }
+        },
+        Err(code) => {
+            // G7: Only when `scraps` cannot reserve `"sparks"` solely because every active
+            // (held or queued) `"sparks"` ticket is a narrowed non-exclusive serving lock
+            // excluding `host`, skip ONLY `"sparks"` from the Rust reservation and still reserve
+            // any remaining host-specific locks (e.g. `rhea`, `moa`).
+            if allow_narrowed_sparks
+                && code == crate::resource::EXIT_WAIT_TIMEOUT
+                && locks.iter().any(|l| l == "sparks")
+                && crate::exclusive_hosts::sparks_lock_narrowed_away_from_host(ws, conn, host, &[])?
+            {
+                let remaining: Vec<String> = locks.iter().filter(|l| l.as_str() != "sparks").cloned().collect();
+                if remaining.is_empty() {
+                    let u = use_of(&in_use(&[])?, host);
+                    if u.in_use {
+                        return Ok(GuardReserve::Refused(u));
+                    }
+                    return Ok(GuardReserve::Held(HostGuard::NarrowedSparks { inner: None }));
+                }
+                let rem_wait = if remaining
+                    .iter()
+                    .any(|l| ws.config.resources.definitions.get(l).and_then(|d| d.pressure_check).unwrap_or(false))
+                {
+                    PRESSURE_WAIT_SECS
+                } else {
+                    0
+                };
+                if let Ok(g) = crate::resource::acquire_ticket_with_meta(
+                    ws,
+                    conn,
+                    &remaining,
+                    false,
+                    true,
+                    rem_wait,
+                    Some(max_run),
+                    false,
+                    30,
+                    owner,
+                    &label,
+                    &meta,
+                )? {
+                    let recheck = (|| -> Result<Option<HostUse>> {
+                        let u = use_of(&in_use(&[g.ticket_seq])?, host);
+                        if u.in_use {
+                            return Ok(Some(u));
+                        }
+                        live_host_busy(ws, conn, host, &[g.ticket_seq])
+                    })();
+                    match recheck {
+                        Ok(Some(u)) => {
+                            let _ = crate::resource::release_ticket(conn, g.ticket_seq);
+                            return Ok(GuardReserve::Refused(u));
+                        }
+                        Ok(None) => {
+                            let hand_over = remaining.iter().any(|l| ws.resource_capacity(l) > 1);
+                            return Ok(GuardReserve::Held(HostGuard::NarrowedSparks {
+                                inner: Some(Reservation { seq: g.ticket_seq, locks: remaining, hand_over }),
+                            }));
+                        }
+                        Err(err) => {
+                            let _ = crate::resource::release_ticket(conn, g.ticket_seq);
+                            return Err(err);
+                        }
+                    }
+                }
+            }
+            Ok(GuardReserve::Refused(HostUse {
+                in_use: true,
+                reason: Some("lease_busy".into()),
+                holder: Some(cut(&format!("{} is taken or waited for", locks.join(", ")), 80)),
+                group: None,
+            }))
+        }
+    }
+}
+
 fn remember_classes(ws: &Workspace, host: &str, e: &Value) {
     if e["applicable_classes"].is_array() {
         let mut v = json!({ "applicable_classes": e["applicable_classes"], "present_build_caches": e["present_build_caches"], "at": now_iso() });
@@ -1427,7 +1591,20 @@ fn engine_common(program: &str, host: &str, class: &str, no_kache: bool, hours: 
 /// Before a build-cache removal the reservation is kept, handed over to a lease known to cover the
 /// whole domain, or the removal is refused (`hand_off`, see `Reservation`).
 #[allow(clippy::too_many_arguments)]
-fn engine_step(ws: &Workspace, conn: &mut Connection, eng: &Engine, host: &str, step: Step, hours: u64, rid: &str, actor: &gc::Actor, job: i64, allow_busy: bool, hand_off: &mut dyn FnMut(&mut Connection, bool) -> HandOff) -> StepOut {
+fn engine_step(
+    ws: &Workspace,
+    conn: &mut Connection,
+    eng: &Engine,
+    host: &str,
+    step: Step,
+    hours: u64,
+    rid: &str,
+    actor: &gc::Actor,
+    job: i64,
+    allow_busy: bool,
+    hand_off: &mut dyn FnMut(&mut Connection, bool) -> HandOff,
+    pre_apply_check: &mut dyn FnMut(&mut Connection) -> std::result::Result<(), StepOut>,
+) -> StepOut {
     let Some(program) = eng.program.as_deref() else {
         return StepOut { status: "error".into(), warnings: vec!["Fleet cleanup is not configured on this server.".into()], ..Default::default() };
     };
@@ -1459,6 +1636,9 @@ fn engine_step(ws: &Workspace, conn: &mut Connection, eng: &Engine, host: &str, 
     if po.status != "ok" {
         // Nothing was removed: the preview's own status (skipped, busy, unreachable, error) stops the host.
         return StepOut { removed: Vec::new(), removed_containers: 0, removed_paths: 0, freed_bytes: 0, kache_freed_bytes: 0, stores: Vec::new(), ..po };
+    }
+    if let Err(stop_out) = pre_apply_check(conn) {
+        return stop_out;
     }
     // `hand_off` is told whether the preview found anything: with nothing to remove the engine takes
     // no exclusive lease, so the reservation stays held.
@@ -1690,28 +1870,44 @@ fn bind(ws: &Workspace, conn: &Connection, args: &ApplyArgs) -> Result<Vec<(Stri
 /// Before each step of a host: this run's lease on it (taken again after a hand-over), then the
 /// host's in-use state read with that lease left out. `Err` is the step that stops the host.
 #[allow(clippy::too_many_arguments)]
-fn turn(ws: &Workspace, conn: &mut Connection, host: &str, budget: u64, args: &ApplyArgs, held: &mut Option<Reservation>, in_use: InUse) -> std::result::Result<(), (StepOut, Option<String>)> {
+fn turn(ws: &Workspace, conn: &mut Connection, host: &str, step: Step, budget: u64, args: &ApplyArgs, held: &mut Option<HostGuard>, in_use: InUse) -> std::result::Result<(), (StepOut, Option<String>)> {
     let stop = |u: HostUse| {
         let reason = u.reason.unwrap_or_else(|| "in_use_unknown".into());
         (StepOut { status: "skipped".into(), skip_reason: Some(reason), ..Default::default() }, u.holder)
     };
     let failed = |e: anyhow::Error| (StepOut { status: "error".into(), warnings: vec![cut(&home_rel_text(&format!("Whether {host} is in use could not be read, so it was left alone: {e:#}")), 200)], ..Default::default() }, None);
+    let allow_narrowed_sparks = step.scope == "scraps";
+    if !allow_narrowed_sparks && held.as_ref().is_some_and(HostGuard::bypassed_narrowed_sparks) {
+        if let Some(g) = held.take() {
+            g.release(conn);
+        }
+    }
     if held.is_none() {
-        match reserve(ws, conn, host, budget, &args.actor.name, &format!("host-gc-{}", args.request_id), in_use) {
-            Ok(Reserve::Held(r)) => *held = Some(r),
-            Ok(Reserve::Refused(u)) => return Err(stop(u)),
+        match reserve_for_apply(ws, conn, host, budget, &args.actor.name, &format!("host-gc-{}", args.request_id), allow_narrowed_sparks, in_use) {
+            Ok(GuardReserve::Held(g)) => *held = Some(g),
+            Ok(GuardReserve::Refused(u)) => return Err(stop(u)),
             Err(e) => return Err(failed(e)),
         }
         return Ok(());
     }
-    let seq = held.as_ref().map(|r| r.seq).unwrap_or(0);
-    match in_use(&[seq]) {
+    let ignore = held.as_ref().map(HostGuard::ignore_tickets).unwrap_or_default();
+    match in_use(&ignore) {
         Ok(m) => {
             let u = use_of(&m, host);
-            if u.in_use { Err(stop(u)) } else { Ok(()) }
+            if u.in_use {
+                return Err(stop(u));
+            }
         }
-        Err(e) => Err(failed(e)),
+        Err(e) => return Err(failed(e)),
     }
+    if held.as_ref().is_some_and(HostGuard::bypassed_narrowed_sparks) {
+        match live_host_busy(ws, conn, host, &ignore) {
+            Ok(Some(u)) => return Err(stop(u)),
+            Ok(None) => {}
+            Err(e) => return Err(failed(e)),
+        }
+    }
+    Ok(())
 }
 
 /// The job. Hosts in order. Each host runs its steps under its own reservation, checked for use
@@ -1742,11 +1938,11 @@ pub fn run_apply(ws: &Workspace, conn: &mut Connection, args: &ApplyArgs, eng: &
         let all = steps(is_local(ws, &host), &kinds);
         let budget = host_max_run(&all);
         let started = now_iso();
-        let mut held: Option<Reservation> = None;
+        let mut held: Option<HostGuard> = None;
         let mut done: Vec<(Step, StepOut)> = Vec::new();
         for (i, s) in all.iter().enumerate() {
             // Run while busy: no reservation and no in-use check; the engine's own guards decide.
-            if let Err((out, holder)) = if args.allow_busy { Ok(()) } else { turn(ws, conn, &host, budget, args, &mut held, in_use) } {
+            if let Err((out, holder)) = if args.allow_busy { Ok(()) } else { turn(ws, conn, &host, *s, budget, args, &mut held, in_use) } {
                 if i == 0 {
                     // Nothing was contacted: the host's result is the reason it was left alone.
                     let r = if out.status == "skipped" { skipped_result(out.skip_reason.as_deref().unwrap_or("in_use_unknown"), holder.as_deref()) } else { error_result(out.warnings.first().map(String::as_str).unwrap_or("")) };
@@ -1761,36 +1957,92 @@ pub fn run_apply(ws: &Workspace, conn: &mut Connection, args: &ApplyArgs, eng: &
                 break;
             }
             if let Err(e) = progress(ws, &host, rid, job, &started, &all, &done, Some(*s)) {
-                if let Some(r) = held.take() {
-                    release(conn, r);
+                if let Some(g) = held.take() {
+                    g.release(conn);
                 }
                 return Err(e);
             }
             let out = match s.key {
                 "native_scraps" | "native_kache" => native_step(ws, conn, eng, &host, *s, &kinds, args.older_than_hours, rid, &args.actor),
-                _ => engine_step(ws, conn, eng, &host, *s, args.older_than_hours, rid, &args.actor, job, args.allow_busy, &mut |c: &mut Connection, candidates: bool| {
-                    // One-slot locks stay held, and the engine's exclusive lease nests in them. With a
-                    // lock that has spare slots, handed over only to an engine lease that covers the
-                    // whole domain; otherwise refused while still held, before anything is removed.
-                    // With nothing to remove it stays held: the engine takes no lease then.
-                    let Some(r) = held.as_ref().filter(|r| r.hand_over) else { return HandOff::Keep };
-                    if !candidates {
-                        return HandOff::Withheld;
-                    }
-                    let engine = engine_build_locks(ws, &host);
-                    let missing: Vec<String> = r.locks.iter().filter(|l| !engine.as_ref().is_some_and(|e| e.contains(l))).cloned().collect();
-                    if !missing.is_empty() {
-                        return HandOff::Refused(format!(
-                            "Build caches on {host} were not removed: the engine's exclusive lease ({}) would not cover {}. Nothing was removed.",
-                            engine.map(|e| e.join(", ")).unwrap_or_else(|| "not known".into()),
-                            missing.join(", ")
-                        ));
-                    }
-                    let Some(r) = held.take() else { return HandOff::Keep };
-                    let locks = r.locks.clone();
-                    release(c, r);
-                    HandOff::Handed(locks)
-                }),
+                _ => {
+                    let bypassed_sparks = held.as_ref().is_some_and(HostGuard::bypassed_narrowed_sparks);
+                    let ignore_for_recheck = held.as_ref().map(HostGuard::ignore_tickets).unwrap_or_default();
+                    engine_step(
+                        ws,
+                        conn,
+                        eng,
+                        &host,
+                        *s,
+                        args.older_than_hours,
+                        rid,
+                        &args.actor,
+                        job,
+                        args.allow_busy,
+                        &mut |c: &mut Connection, candidates: bool| {
+                            // One-slot locks stay held, and the engine's exclusive lease nests in them. With a
+                            // lock that has spare slots, handed over only to an engine lease that covers the
+                            // whole domain; otherwise refused while still held, before anything is removed.
+                            // With nothing to remove it stays held: the engine takes no lease then.
+                            let Some(r) = held.as_ref().and_then(|g| match g {
+                                HostGuard::Full(r) if r.hand_over => Some(r),
+                                _ => None,
+                            }) else {
+                                return HandOff::Keep;
+                            };
+                            if !candidates {
+                                return HandOff::Withheld;
+                            }
+                            let engine = engine_build_locks(ws, &host);
+                            let missing: Vec<String> = r.locks.iter().filter(|l| !engine.as_ref().is_some_and(|e| e.contains(l))).cloned().collect();
+                            if !missing.is_empty() {
+                                return HandOff::Refused(format!(
+                                    "Build caches on {host} were not removed: the engine's exclusive lease ({}) would not cover {}. Nothing was removed.",
+                                    engine.map(|e| e.join(", ")).unwrap_or_else(|| "not known".into()),
+                                    missing.join(", ")
+                                ));
+                            }
+                            let Some(HostGuard::Full(r)) = held.take() else { return HandOff::Keep };
+                            let locks = r.locks.clone();
+                            release(c, r);
+                            HandOff::Handed(locks)
+                        },
+                        &mut |c: &mut Connection| {
+                            if args.allow_busy || !bypassed_sparks {
+                                return Ok(());
+                            }
+                            let stop_u = |u: HostUse| {
+                                let mut out = StepOut {
+                                    status: "skipped".into(),
+                                    skip_reason: Some(u.reason.unwrap_or_else(|| "in_use_unknown".into())),
+                                    ..Default::default()
+                                };
+                                if let Some(h) = u.holder {
+                                    out.warnings.push(cut(&format!("{host} became busy ({h})."), 200));
+                                }
+                                out
+                            };
+                            let fail_e = |e: anyhow::Error| StepOut {
+                                status: "error".into(),
+                                warnings: vec![cut(&home_rel_text(&format!("Whether {host} is in use could not be read, so it was left alone: {e:#}")), 200)],
+                                ..Default::default()
+                            };
+                            match in_use(&ignore_for_recheck) {
+                                Ok(m) => {
+                                    let u = use_of(&m, &host);
+                                    if u.in_use {
+                                        return Err(stop_u(u));
+                                    }
+                                }
+                                Err(e) => return Err(fail_e(e)),
+                            }
+                            match live_host_busy(ws, c, &host, &ignore_for_recheck) {
+                                Ok(Some(u)) => Err(stop_u(u)),
+                                Ok(None) => Ok(()),
+                                Err(e) => Err(fail_e(e)),
+                            }
+                        },
+                    )
+                }
             };
             let go_on = matches!(out.status.as_str(), "ok" | "partial_error");
             done.push((*s, out));
@@ -1798,8 +2050,8 @@ pub fn run_apply(ws: &Workspace, conn: &mut Connection, args: &ApplyArgs, eng: &
                 break;
             }
         }
-        if let Some(r) = held.take() {
-            release(conn, r);
+        if let Some(g) = held.take() {
+            g.release(conn);
         }
         if done.is_empty() {
             continue;
@@ -2568,22 +2820,12 @@ pub fn post_batch(ws: &Workspace, conn: &Connection, body: &Value, session: Opti
             }
         }
         let max_run = members.iter().map(|(h, ks)| host_max_run(&steps(is_local(ws, h), ks))).sum::<u64>() + if g.is_some() { RUN_SLACK_SECS } else { 0 };
-        // G7: Under `skip_busy: true` for `scraps`, if a multi-host conflict group (e.g. `sparks`)
-        // had only a narrowed subset skipped for a serving lock, launch the idle untargeted members
-        // with `--allow-busy` so they do not fail trying to reserve the shared coarse `sparks` lock
-        // held by the busy subset; per-entry guards still protect all live containers/processes/pins.
-        let partial_serving_group = skip_busy
-            && scopes.iter().all(|s| s == "scraps")
-            && g.as_ref().is_some_and(|grp| {
-                batch.hosts.iter().any(|r| {
-                    r.group.as_deref() == Some(grp.as_str())
-                        && r.state == "skipped"
-                        && matches!(r.reason.as_deref(), Some("serving_lock_held" | "serving_lock_queued"))
-                })
-            });
-        let group_allow_busy = !skip_busy || partial_serving_group;
-        let mut metas: Vec<Meta> = members.iter().map(|(h, ks)| meta_for(h, &rid, &name, ks, hours, Some(&rid), g.as_deref(), session, max_run, group_allow_busy)).collect();
-        let res = launch_metas(ws, &mut metas, &name, apply_cmd(ws, &hosts, &union, hours, &rid, session, group_allow_busy), max_run, launch);
+        // Keep `allow_busy = !skip_busy` for every group (including partially-occupied `sparks`
+        // groups under G7): `run_apply` preserves per-host in-use rechecks and bypasses ONLY the
+        // coarse `"sparks"` reservation lock when every active `sparks` ticket is narrowed away
+        // from that host, never passing `--allow-busy` to bypass engine or host checks.
+        let mut metas: Vec<Meta> = members.iter().map(|(h, ks)| meta_for(h, &rid, &name, ks, hours, Some(&rid), g.as_deref(), session, max_run, !skip_busy)).collect();
+        let res = launch_metas(ws, &mut metas, &name, apply_cmd(ws, &hosts, &union, hours, &rid, session, !skip_busy), max_run, launch);
         for row in batch.hosts.iter_mut().filter(|r| hosts.contains(&r.host)) {
             match &res {
                 Ok(id) => row.job_id = Some(*id),

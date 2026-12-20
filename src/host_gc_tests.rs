@@ -1824,34 +1824,264 @@ fn g4_docker_scope_plans_applies_between_scraps_and_build_caches() {
 
 #[test]
 fn g7_batch_skip_busy_cleans_untargeted_sparks_under_narrowed_serving_lock() {
-    let (_tmp, ws, conn) = scratch(true);
-    let mut map = free_map(&ws);
-    // Simulate a 2-Spark serving job holding `sparks` on ostrich + dodo, leaving emu free.
-    for busy in ["ostrich", "dodo"] {
-        let e = map.get_mut(busy).unwrap();
-        e.in_use = true;
-        e.reason = Some("serving_lock_held".into());
-        e.holder = Some("claude job #99".into());
-    }
+    let (_tmp, ws, mut conn) = scratch_hosts(true, &CLUSTER_HOSTS, CLUSTER_LOCKS);
+    let eng = engine(&ws);
+    let (mut other, pid, ticks) = other_process();
+
+    // Real 2-Spark non-exclusive serving lock held by another process targeting ostrich + dodo.
+    let serving = crate::resource::acquire_ticket(
+        &ws,
+        &mut conn,
+        &["sparks".into()],
+        false,
+        false,
+        0,
+        Some(600),
+        false,
+        30,
+        "claude",
+        "SPARK_HOSTS=ostrich,dodo ./scripts/bench/run-2spark.sh",
+    )
+    .unwrap()
+    .unwrap();
+    hand_to(&conn, serving.ticket_seq, pid, ticks);
+
     let mut calls = Calls::new();
     let mut launch = |name: &str, cmd: Vec<String>, max: u64| -> Result<i64> {
         calls.push((name.into(), cmd, max));
-        Ok(calls.len() as i64 + 800)
+        Ok(add_job(&conn, name, "running"))
     };
     let body = json!({ "scopes": ["scraps"], "older_than_hours": 3, "request_id": "g7spark00001", "skip_busy": true });
-    let (st, v) = post_batch(&ws, &conn, &body, None, &mut launch, &mut |_: &[i64]| Ok(map.clone()));
+    let (st, v) = post_batch(&ws, &conn, &body, Some(SESSION), &mut launch, &mut |ignore: &[i64]| live_in_use(&ws, ignore));
     assert_eq!(st, 200, "{v}");
     let row = |h: &str| v["hosts"].as_array().unwrap().iter().find(|r| r["host"] == h).unwrap().clone();
     assert_eq!(row("ostrich")["state"], "skipped");
+    assert_eq!(row("ostrich")["reason"], "serving_lock_held");
     assert_eq!(row("dodo")["state"], "skipped");
-    assert_eq!(row("emu")["state"], "queued");
-    // The idle Sparks subset job MUST run with `--allow-busy` so it does not deadlock on the coarse `sparks` lock!
+    for idle in ["emu", "kiwi", "rhea", "moa"] {
+        assert_eq!(row(idle)["state"], "queued", "{idle} should be queued");
+    }
+
+    // NEVER pass `--allow-busy` when `skip_busy: true` — not on the sparks group, not on any host!
     let sparks_call = calls.iter().find(|(n, _, _)| n == "host-gc-apply-group-sparks-g7spark00001").expect("sparks group launched");
-    assert!(sparks_call.1.contains(&"emu".to_string()) && !sparks_call.1.iter().any(|a| a.contains("ostrich") || a.contains("dodo")), "{:?}", sparks_call.1);
-    assert!(sparks_call.1.contains(&"--allow-busy".to_string()), "untargeted sparks subset uses --allow-busy: {:?}", sparks_call.1);
-    assert!(read_meta(&ws, "emu", "g7spark00001").unwrap().unwrap().allow_busy);
-    // Meanwhile non-group hosts (e.g. kakapo) still respect skip_busy=true (no --allow-busy).
+    assert!(sparks_call.1.contains(&"emu,kiwi,rhea,moa".to_string()), "{:?}", sparks_call.1);
+    assert!(!sparks_call.1.contains(&"--allow-busy".to_string()), "must never pass --allow-busy when skip_busy=true: {:?}", sparks_call.1);
+    for idle in ["emu", "kiwi", "rhea", "moa"] {
+        assert!(!read_meta(&ws, idle, "g7spark00001").unwrap().unwrap().allow_busy, "{idle} meta must keep allow_busy=false");
+    }
     let kakapo_call = calls.iter().find(|(n, _, _)| n == "host-gc-apply-kakapo-g7spark00001").expect("kakapo launched");
     assert!(!kakapo_call.1.contains(&"--allow-busy".to_string()), "{:?}", kakapo_call.1);
     assert!(!read_meta(&ws, "kakapo", "g7spark00001").unwrap().unwrap().allow_busy);
+
+    // Executing `run_apply` with `allow_busy = false` cleans BOTH `emu` (sparks-only lock) and
+    // `rhea` (sparks + per-host `rhea` lock) while the narrowed 2-Spark serving lock is STILL held,
+    // without passing `--allow-busy` to the engine.
+    let job_id = row("emu")["job_id"].as_i64().unwrap();
+    let me = std::process::id() as i64;
+    let my_ticks = crate::proc_util::read_proc_stat(me).unwrap().start_ticks;
+    conn.execute("UPDATE jobs SET pid = ?1, pid_start_ticks = ?2 WHERE id = ?3", params![me, my_ticks, job_id]).unwrap();
+    let unit: String = conn.query_row("SELECT unit_name FROM jobs WHERE id = ?1", params![job_id], |r| r.get(0)).unwrap();
+    let args = ApplyArgs {
+        hosts: vec!["emu".into(), "kiwi".into(), "rhea".into(), "moa".into()],
+        kinds: vec!["scraps".into()],
+        older_than_hours: 3,
+        request_id: "g7spark00001".into(),
+        actor: actor(&ws),
+        job_id,
+        unit: Some(unit),
+        allow_busy: false,
+    };
+    run_apply(&ws, &mut conn, &args, &eng, &mut |ignore: &[i64]| live_in_use(&ws, ignore)).unwrap();
+    for idle in ["emu", "kiwi", "rhea", "moa"] {
+        let res = read_json(&summary_path(&ws, idle, "g7spark00001")).unwrap()["result"].clone();
+        assert_eq!(res["status"], "ok", "{idle}: {res}");
+    }
+    let log = engine_log(&ws);
+    assert!(!log.contains("--allow-busy"), "engine must never be given --allow-busy when skip_busy=true: {log}");
+    for idle in ["emu", "kiwi", "rhea", "moa"] {
+        assert!(log.contains(&format!("--hosts {idle} --class scraps")), "{idle} not cleaned: {log}");
+    }
+    assert_eq!(held_tickets(&conn), 1, "only the 2-Spark serving ticket remains held");
+
+    crate::resource::release_ticket(&mut conn, serving.ticket_seq).unwrap();
+    let _ = other.kill();
+    let _ = other.wait();
+}
+
+#[test]
+fn g7_skip_busy_narrowed_group_refuses_host_that_becomes_busy_before_apply() {
+    let (_tmp, ws, mut conn) = scratch_hosts(true, &CLUSTER_HOSTS, CLUSTER_LOCKS);
+    let eng = engine(&ws);
+    let (mut other, pid, ticks) = other_process();
+
+    // Active 2-Spark non-exclusive serving lock on ostrich + dodo.
+    let serving = crate::resource::acquire_ticket(
+        &ws,
+        &mut conn,
+        &["sparks".into()],
+        false,
+        false,
+        0,
+        Some(600),
+        false,
+        30,
+        "claude",
+        "SPARK_HOSTS=ostrich,dodo ./scripts/bench/run-2spark.sh",
+    )
+    .unwrap()
+    .unwrap();
+    hand_to(&conn, serving.ticket_seq, pid, ticks);
+
+    let insert_queued = |conn: &Connection, resources: &[&str], exclusive: bool, cmd: &str| -> i64 {
+        conn.execute(
+            "INSERT INTO resource_tickets (resources_json, exclusive, is_gate, state, pid, pid_start_ticks, owner, command, created_at)
+             VALUES (?1, ?2, 0, 'queued', ?3, ?4, 'codex', ?5, '2026-12-20T05:00:00Z')",
+            params![serde_json::to_string(resources).unwrap(), exclusive as i64, pid, ticks, cmd],
+        )
+        .unwrap();
+        conn.last_insert_rowid()
+    };
+    let clear_log = |ws: &Workspace| {
+        let _ = std::fs::remove_file(ws.repo_root.join("scripts").join("calls.log"));
+    };
+
+    // 1. Queued opaque `sparks` lock arrives while GC waits -> `emu` MUST be skipped!
+    let q_opaque = insert_queued(&conn, &["sparks"], false, "./scripts/bench/run-6spark.sh");
+    clear_log(&ws);
+    let a1 = launched(&ws, &conn, &["emu"], &["scraps"], "g7race000001", true);
+    run_apply(&ws, &mut conn, &a1, &eng, &mut |ignore: &[i64]| live_in_use(&ws, ignore)).unwrap();
+    let r1 = read_json(&summary_path(&ws, "emu", "g7race000001")).unwrap()["result"].clone();
+    assert_eq!((r1["status"].as_str(), r1["skip_reason"].as_str()), (Some("skipped"), Some("serving_lock_queued")), "{r1}");
+    assert!(engine_log(&ws).is_empty(), "queued opaque sparks lock must block before engine runs");
+    conn.execute("DELETE FROM resource_tickets WHERE seq = ?1", params![q_opaque]).unwrap();
+
+    // 2. Queued narrowed `sparks` lock covering `emu` arrives -> `emu` MUST be skipped!
+    let q_emu = insert_queued(&conn, &["sparks"], false, "SPARK_HOSTS=emu ./scripts/bench/run-1spark.sh");
+    clear_log(&ws);
+    let a2 = launched(&ws, &conn, &["emu"], &["scraps"], "g7race000002", true);
+    run_apply(&ws, &mut conn, &a2, &eng, &mut |ignore: &[i64]| live_in_use(&ws, ignore)).unwrap();
+    let r2 = read_json(&summary_path(&ws, "emu", "g7race000002")).unwrap()["result"].clone();
+    assert_eq!((r2["status"].as_str(), r2["skip_reason"].as_str()), (Some("skipped"), Some("serving_lock_queued")), "{r2}");
+    assert!(engine_log(&ws).is_empty());
+    conn.execute("DELETE FROM resource_tickets WHERE seq = ?1", params![q_emu]).unwrap();
+
+    // 3. Queued `--exclusive` `sparks` lock (even naming only ostrich,dodo) -> `emu` MUST be skipped!
+    let q_excl = insert_queued(&conn, &["sparks"], true, "SPARK_HOSTS=ostrich,dodo ./run.sh");
+    clear_log(&ws);
+    let a3 = launched(&ws, &conn, &["emu"], &["scraps"], "g7race000003", true);
+    run_apply(&ws, &mut conn, &a3, &eng, &mut |ignore: &[i64]| live_in_use(&ws, ignore)).unwrap();
+    let r3 = read_json(&summary_path(&ws, "emu", "g7race000003")).unwrap()["result"].clone();
+    assert_eq!((r3["status"].as_str(), r3["skip_reason"].as_str()), (Some("skipped"), Some("exclusive_queued")), "{r3}");
+    assert!(engine_log(&ws).is_empty());
+    conn.execute("DELETE FROM resource_tickets WHERE seq = ?1", params![q_excl]).unwrap();
+
+    // 4. Host-specific lock on `rhea` acquired while GC waits -> `rhea` skipped, `emu` still cleans!
+    let rhea_lock = crate::resource::acquire_ticket(
+        &ws,
+        &mut conn,
+        &["rhea".into()],
+        false,
+        false,
+        0,
+        Some(600),
+        false,
+        30,
+        "codex",
+        "rhea-build",
+    )
+    .unwrap()
+    .unwrap();
+    hand_to(&conn, rhea_lock.ticket_seq, pid, ticks);
+    clear_log(&ws);
+    let a4 = launched(&ws, &conn, &["emu", "rhea"], &["scraps"], "g7race000004", true);
+    run_apply(&ws, &mut conn, &a4, &eng, &mut |ignore: &[i64]| live_in_use(&ws, ignore)).unwrap();
+    assert_eq!(read_json(&summary_path(&ws, "emu", "g7race000004")).unwrap()["result"]["status"], "ok");
+    let r4_rhea = read_json(&summary_path(&ws, "rhea", "g7race000004")).unwrap()["result"].clone();
+    assert_eq!((r4_rhea["status"].as_str(), r4_rhea["skip_reason"].as_str()), (Some("skipped"), Some("serving_lock_held")), "{r4_rhea}");
+    assert!(!engine_log(&ws).contains("--hosts rhea"), "{}", engine_log(&ws));
+    crate::resource::release_ticket(&mut conn, rhea_lock.ticket_seq).unwrap();
+
+    // 5. Even if outer `in_use` view is stale (`free_map`), a live queued opaque `sparks` lock in
+    // SQLite causes `reserve_for_apply` to fail closed with `lease_busy` and zero engine contact!
+    let q_stale = insert_queued(&conn, &["sparks"], false, "./scripts/bench/run-all.sh");
+    clear_log(&ws);
+    let a5 = launched(&ws, &conn, &["emu"], &["scraps"], "g7race000005", true);
+    run_apply(&ws, &mut conn, &a5, &eng, &mut |_: &[i64]| Ok(free_map(&ws))).unwrap();
+    let r5 = read_json(&summary_path(&ws, "emu", "g7race000005")).unwrap()["result"].clone();
+    assert_eq!((r5["status"].as_str(), r5["skip_reason"].as_str()), (Some("skipped"), Some("lease_busy")), "{r5}");
+    assert!(engine_log(&ws).is_empty());
+    conn.execute("DELETE FROM resource_tickets WHERE seq = ?1", params![q_stale]).unwrap();
+
+    // 6. Mid-group race: `emu` cleans OK, then a lock covering `kiwi` appears before `kiwi` starts ->
+    // `kiwi` is skipped instead of cleaned concurrently!
+    clear_log(&ws);
+    let a6 = launched(&ws, &conn, &["emu", "kiwi"], &["scraps"], "g7race000006", true);
+    let mut call_n = 0usize;
+    let mut q_kiwi_mid: Option<i64> = None;
+    run_apply(&ws, &mut conn, &a6, &eng, &mut |ignore: &[i64]| {
+        call_n += 1;
+        // emu calls `in_use` at reserve (1, 2) and pre-apply (3); before kiwi's reserve (4),
+        // simulate a new serving ticket covering kiwi arriving.
+        if call_n == 4 && q_kiwi_mid.is_none() {
+            let db = crate::db::open_workspace_db(&ws)?;
+            db.execute(
+                "INSERT INTO resource_tickets (resources_json, exclusive, is_gate, state, pid, pid_start_ticks, owner, command, created_at)
+                 VALUES ('[\"sparks\"]', 0, 0, 'queued', ?1, ?2, 'codex', 'SPARK_HOSTS=kiwi ./run.sh', '2026-12-20T05:00:00Z')",
+                params![pid, ticks],
+            )?;
+            q_kiwi_mid = Some(db.last_insert_rowid());
+        }
+        live_in_use(&ws, ignore)
+    })
+    .unwrap();
+    assert_eq!(read_json(&summary_path(&ws, "emu", "g7race000006")).unwrap()["result"]["status"], "ok");
+    let r6_kiwi = read_json(&summary_path(&ws, "kiwi", "g7race000006")).unwrap()["result"].clone();
+    assert_eq!((r6_kiwi["status"].as_str(), r6_kiwi["skip_reason"].as_str()), (Some("skipped"), Some("serving_lock_queued")), "{r6_kiwi}");
+    assert!(!engine_log(&ws).contains("--hosts kiwi"), "kiwi must not be contacted after becoming busy: {}", engine_log(&ws));
+    if let Some(seq) = q_kiwi_mid {
+        conn.execute("DELETE FROM resource_tickets WHERE seq = ?1", params![seq]).unwrap();
+    }
+
+    // 7. Race between `--plan` and `--apply` while `sparks` is bypassed -> `pre_apply_check` skips `--apply`!
+    clear_log(&ws);
+    let a7 = launched(&ws, &conn, &["emu"], &["scraps"], "g7race000007", true);
+    let mut pre_n = 0usize;
+    let mut q_between: Option<i64> = None;
+    run_apply(&ws, &mut conn, &a7, &eng, &mut |ignore: &[i64]| {
+        pre_n += 1;
+        // Calls 1 & 2 are during `reserve_for_apply`; call 3 is `pre_apply_check` right after `--plan`.
+        if pre_n == 3 && q_between.is_none() {
+            let db = crate::db::open_workspace_db(&ws)?;
+            db.execute(
+                "INSERT INTO resource_tickets (resources_json, exclusive, is_gate, state, pid, pid_start_ticks, owner, command, created_at)
+                 VALUES ('[\"sparks\"]', 0, 0, 'queued', ?1, ?2, 'codex', './scripts/bench/run-all.sh', '2026-12-20T05:00:00Z')",
+                params![pid, ticks],
+            )?;
+            q_between = Some(db.last_insert_rowid());
+        }
+        live_in_use(&ws, ignore)
+    })
+    .unwrap();
+    let r7 = read_json(&summary_path(&ws, "emu", "g7race000007")).unwrap()["result"].clone();
+    assert_eq!((r7["status"].as_str(), r7["skip_reason"].as_str()), (Some("skipped"), Some("serving_lock_queued")), "{r7}");
+    let log7 = engine_log(&ws);
+    assert!(log7.contains("--plan") && !log7.contains("--apply"), "must skip --apply after host became busy during --plan: {log7}");
+    if let Some(seq) = q_between {
+        conn.execute("DELETE FROM resource_tickets WHERE seq = ?1", params![seq]).unwrap();
+    }
+
+    // 8. `build_caches` / `docker` MUST NOT bypass `sparks` even under a narrowed serving lock!
+    for (kind, rid) in [("build_caches", "g7race000008"), ("docker", "g7race000009")] {
+        clear_log(&ws);
+        let a = launched(&ws, &conn, &["emu"], &[kind], rid, true);
+        run_apply(&ws, &mut conn, &a, &eng, &mut |ignore: &[i64]| live_in_use(&ws, ignore)).unwrap();
+        let r = read_json(&summary_path(&ws, "emu", rid)).unwrap()["result"].clone();
+        assert_eq!((r["status"].as_str(), r["skip_reason"].as_str()), (Some("skipped"), Some("lease_busy")), "{kind}: {r}");
+        assert!(engine_log(&ws).is_empty(), "{kind} must not run without full sparks reservation");
+    }
+
+    crate::resource::release_ticket(&mut conn, serving.ticket_seq).unwrap();
+    assert_eq!(held_tickets(&conn), 0);
+    let _ = other.kill();
+    let _ = other.wait();
 }
