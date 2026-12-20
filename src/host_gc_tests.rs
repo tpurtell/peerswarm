@@ -1825,10 +1825,13 @@ fn g4_docker_scope_plans_applies_between_scraps_and_build_caches() {
 #[test]
 fn g7_batch_skip_busy_cleans_untargeted_sparks_under_narrowed_serving_lock() {
     let (_tmp, ws, mut conn) = scratch_hosts(true, &CLUSTER_HOSTS, CLUSTER_LOCKS);
+    std::fs::write(ws.repo_root.join("run.sh"), "#!/bin/sh\n").unwrap();
+    let run_sh = ws.repo_root.join("run.sh");
     let eng = engine(&ws);
     let (mut other, pid, ticks) = other_process();
 
     // Real 2-Spark non-exclusive serving lock held by another process targeting ostrich + dodo.
+    let serving_cmd = format!("SPARK_HOSTS=ostrich,dodo {}", run_sh.display());
     let serving = crate::resource::acquire_ticket(
         &ws,
         &mut conn,
@@ -1840,7 +1843,7 @@ fn g7_batch_skip_busy_cleans_untargeted_sparks_under_narrowed_serving_lock() {
         false,
         30,
         "claude",
-        "SPARK_HOSTS=ostrich,dodo ./run.sh",
+        &serving_cmd,
     )
     .unwrap()
     .unwrap();
@@ -1911,10 +1914,13 @@ fn g7_batch_skip_busy_cleans_untargeted_sparks_under_narrowed_serving_lock() {
 #[test]
 fn g7_skip_busy_narrowed_group_refuses_host_that_becomes_busy_before_apply() {
     let (_tmp, ws, mut conn) = scratch_hosts(true, &CLUSTER_HOSTS, CLUSTER_LOCKS);
+    std::fs::write(ws.repo_root.join("run.sh"), "#!/bin/sh\n").unwrap();
+    let run_sh = ws.repo_root.join("run.sh");
     let eng = engine(&ws);
     let (mut other, pid, ticks) = other_process();
 
     // Active 2-Spark non-exclusive serving lock on ostrich + dodo.
+    let serving_cmd = format!("SPARK_HOSTS=ostrich,dodo {}", run_sh.display());
     let serving = crate::resource::acquire_ticket(
         &ws,
         &mut conn,
@@ -1926,7 +1932,7 @@ fn g7_skip_busy_narrowed_group_refuses_host_that_becomes_busy_before_apply() {
         false,
         30,
         "claude",
-        "SPARK_HOSTS=ostrich,dodo ./run.sh",
+        &serving_cmd,
     )
     .unwrap()
     .unwrap();
@@ -1956,7 +1962,8 @@ fn g7_skip_busy_narrowed_group_refuses_host_that_becomes_busy_before_apply() {
     conn.execute("DELETE FROM resource_tickets WHERE seq = ?1", params![q_opaque]).unwrap();
 
     // 2. Queued narrowed `sparks` lock covering `emu` arrives -> `emu` MUST be skipped!
-    let q_emu = insert_queued(&conn, &["sparks"], false, "SPARK_HOSTS=emu ./run.sh");
+    let q_emu_cmd = format!("SPARK_HOSTS=emu {}", run_sh.display());
+    let q_emu = insert_queued(&conn, &["sparks"], false, &q_emu_cmd);
     clear_log(&ws);
     let a2 = launched(&ws, &conn, &["emu"], &["scraps"], "g7race000002", true);
     run_apply(&ws, &mut conn, &a2, &eng, &mut |ignore: &[i64]| live_in_use(&ws, ignore)).unwrap();
@@ -2024,10 +2031,11 @@ fn g7_skip_busy_narrowed_group_refuses_host_that_becomes_busy_before_apply() {
         // simulate a new serving ticket covering kiwi arriving.
         if call_n == 4 && q_kiwi_mid.is_none() {
             let db = crate::db::open_workspace_db(&ws)?;
+            let q_kiwi_cmd = format!("SPARK_HOSTS=kiwi {}", run_sh.display());
             db.execute(
                 "INSERT INTO resource_tickets (resources_json, exclusive, is_gate, state, pid, pid_start_ticks, owner, command, created_at)
-                 VALUES ('[\"sparks\"]', 0, 0, 'queued', ?1, ?2, 'codex', 'SPARK_HOSTS=kiwi ./run.sh', '2026-12-20T05:00:00Z')",
-                params![pid, ticks],
+                 VALUES ('[\"sparks\"]', 0, 0, 'queued', ?1, ?2, 'codex', ?3, '2026-12-20T05:00:00Z')",
+                params![pid, ticks, q_kiwi_cmd],
             )?;
             q_kiwi_mid = Some(db.last_insert_rowid());
         }

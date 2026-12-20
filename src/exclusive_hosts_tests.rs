@@ -580,14 +580,26 @@ fn swarm576_pr2_contract_host_projection_keeps_independent_fenced_holders() {
     assert!(project(&ExclusiveHostsOptions::default()).hosts["maxq"].in_use);
 }
 
+fn write_stub_launchers(root: &std::path::Path) {
+    std::fs::create_dir_all(root.join("scripts/launch")).unwrap();
+    std::fs::create_dir_all(root.join("scripts/bench")).unwrap();
+    std::fs::write(root.join("run.sh"), "#!/bin/sh\n").unwrap();
+    std::fs::write(root.join("scripts/launch/run-family.sh"), "#!/bin/sh\n").unwrap();
+    std::fs::write(root.join("scripts/bench/golden-run.py"), "#!/usr/bin/env python3\n").unwrap();
+}
+
 #[test]
 fn g7_sparks_serving_lock_narrows_to_explicit_subset_and_fails_closed_otherwise() {
     let (_tmp, ws) = workspace(CLUSTER_TOML);
+    write_stub_launchers(&ws.repo_root);
     let mut conn = crate::db::open_workspace_db(&ws).unwrap();
+    let run_sh = ws.repo_root.join("run.sh");
+    let golden_py = ws.repo_root.join("scripts/bench/golden-run.py");
 
-    // 1. Non-exclusive `sparks` ticket targeting only ostrich,dodo via verified `./run.sh` -> only ostrich & dodo in_use!
+    // 1. Non-exclusive `sparks` ticket targeting only ostrich,dodo via verified `<repo>/run.sh` -> only ostrich & dodo in_use!
+    let cmd1 = format!("SPARK_HOSTS=ostrich,dodo {} --config examples/configs/v41.config", run_sh.display());
     let mut t1 = Ticket::new(71, &["sparks"], true, false);
-    t1.command = "SPARK_HOSTS=ostrich,dodo ./run.sh --config examples/configs/v41.config";
+    t1.command = &cmd1;
     insert(&conn, &t1);
     let rep = report(&ws, &mut conn, ExclusiveHostsOptions::default());
     assert_eq!(reason(&rep, "ostrich"), Some(REASON_SERVING_LOCK_HELD));
@@ -596,10 +608,11 @@ fn g7_sparks_serving_lock_narrows_to_explicit_subset_and_fails_closed_otherwise(
         assert!(!rep.hosts[idle].in_use, "{idle} should be idle under 2-Spark SPARK_HOSTS=ostrich,dodo");
     }
 
-    // 2. Verified `scripts/bench/golden-run.py --spark-hosts emu,kiwi` narrows strictly to emu & kiwi.
+    // 2. Verified `<repo>/scripts/bench/golden-run.py --spark-hosts emu,kiwi` narrows strictly to emu & kiwi.
     conn.execute("DELETE FROM resource_tickets", []).unwrap();
+    let cmd2 = format!("python3 {} --spark-hosts emu,kiwi --family glm5_flash", golden_py.display());
     let mut t2 = Ticket::new(72, &["sparks"], true, false);
-    t2.command = "python3 scripts/bench/golden-run.py --spark-hosts emu,kiwi --family glm5_flash";
+    t2.command = &cmd2;
     insert(&conn, &t2);
     let rep2 = report(&ws, &mut conn, ExclusiveHostsOptions::default());
     assert_eq!(reason(&rep2, "emu"), Some(REASON_SERVING_LOCK_HELD));
@@ -608,10 +621,21 @@ fn g7_sparks_serving_lock_narrows_to_explicit_subset_and_fails_closed_otherwise(
         assert!(!rep2.hosts[idle].in_use, "{idle} should be idle under golden-run.py --spark-hosts emu,kiwi");
     }
 
+    // 2b. Relative `./run.sh` on a bare ticket with NO job workdir fails closed to ALL 6 Sparks!
+    conn.execute("DELETE FROM resource_tickets", []).unwrap();
+    let mut t2b = Ticket::new(720, &["sparks"], true, false);
+    t2b.command = "SPARK_HOSTS=ostrich,dodo ./run.sh";
+    insert(&conn, &t2b);
+    let rep2b = report(&ws, &mut conn, ExclusiveHostsOptions::default());
+    for h in SPARKS {
+        assert_eq!(reason(&rep2b, h), Some(REASON_SERVING_LOCK_HELD), "{h} must fail closed for relative path with unknown workdir");
+    }
+
     // 3. Dynamic variable `$SPARK_HOSTS` or unknown host fails closed to ALL 6 Sparks!
     conn.execute("DELETE FROM resource_tickets", []).unwrap();
+    let cmd3 = format!("SPARK_HOSTS=$TARGET_SPARKS {}", run_sh.display());
     let mut t3 = Ticket::new(73, &["sparks"], true, false);
-    t3.command = "SPARK_HOSTS=$TARGET_SPARKS ./run.sh";
+    t3.command = &cmd3;
     insert(&conn, &t3);
     let rep3 = report(&ws, &mut conn, ExclusiveHostsOptions::default());
     for h in SPARKS {
@@ -620,8 +644,9 @@ fn g7_sparks_serving_lock_narrows_to_explicit_subset_and_fails_closed_otherwise(
 
     // 4. An explicit `--exclusive` ticket on `sparks` ALWAYS covers all 6 Sparks even if command names 2.
     conn.execute("DELETE FROM resource_tickets", []).unwrap();
+    let cmd4 = format!("SPARK_HOSTS=ostrich,dodo {}", run_sh.display());
     let mut t4 = Ticket::new(74, &["sparks"], true, true);
-    t4.command = "SPARK_HOSTS=ostrich,dodo ./run.sh";
+    t4.command = &cmd4;
     insert(&conn, &t4);
     let rep4 = report(&ws, &mut conn, ExclusiveHostsOptions::default());
     for h in SPARKS {
@@ -632,23 +657,27 @@ fn g7_sparks_serving_lock_narrows_to_explicit_subset_and_fails_closed_otherwise(
 #[test]
 fn g7_shell_syntax_comments_echo_compound_and_quotes_fail_closed() {
     let (_tmp, ws) = workspace(CLUSTER_TOML);
+    write_stub_launchers(&ws.repo_root);
     let sparks: Vec<String> = SPARKS.iter().map(|s| s.to_string()).collect();
-    let targets = |cmd: &str| explicit_spark_targets_for_workspace(&ws, &[cmd.to_string()], &sparks);
+    let targets = |cmd: &str| {
+        explicit_spark_targets_for_workspace(&ws, &[(cmd, Some(ws.repo_root.as_path()))], &sparks)
+    };
     let repo_run = ws.repo_root.join("run.sh");
-    let peer_main_run = ws.state_dir.join("peers/agy/main/run.sh");
-    let peer_task_golden = ws.state_dir.join("peers/claude/tasks/golden-1/scripts/bench/golden-run.py");
-    std::fs::write(&repo_run, "#!/bin/sh\n").unwrap();
-    std::fs::create_dir_all(peer_main_run.parent().unwrap()).unwrap();
-    std::fs::write(&peer_main_run, "#!/bin/sh\n").unwrap();
-    std::fs::create_dir_all(peer_task_golden.parent().unwrap()).unwrap();
-    std::fs::write(&peer_task_golden, "#!/usr/bin/env python3\n").unwrap();
-    // Create a symlink-escape launcher inside a trusted worktree pointing outside the repo tree.
+    let peer_main = ws.state_dir.join("peers/agy/main");
+    let peer_main_run = peer_main.join("run.sh");
+    let peer_task = ws.state_dir.join("peers/claude/tasks/golden-1");
+    let peer_task_golden = peer_task.join("scripts/bench/golden-run.py");
+    write_stub_launchers(&peer_main);
+    write_stub_launchers(&peer_task);
+    // Create a symlink-escape launcher inside a trusted peer workdir pointing outside the repo tree.
     let outside_evil = _tmp.path().join("evil-launcher.sh");
     std::fs::write(&outside_evil, "#!/bin/sh\n").unwrap();
-    let symlink_run = ws.state_dir.join("peers/codex/main/run.sh");
-    std::fs::create_dir_all(symlink_run.parent().unwrap()).unwrap();
+    let symlink_workdir = ws.state_dir.join("peers/codex/main");
+    let symlink_run = symlink_workdir.join("run.sh");
+    std::fs::create_dir_all(&symlink_workdir).unwrap();
     std::os::unix::fs::symlink(&outside_evil, &symlink_run).unwrap();
-    let missing_trusted_run = ws.state_dir.join("peers/codex/tasks/missing/run.sh");
+    let missing_workdir = ws.state_dir.join("peers/codex/tasks/missing");
+    let missing_trusted_run = missing_workdir.join("run.sh");
 
     // Valid unambiguous single simple commands on verified launchers narrow accurately.
     assert_eq!(targets("SPARK_HOSTS=ostrich ./run.sh"), Some(vec!["ostrich".into()]));
@@ -774,19 +803,38 @@ fn g7_shell_syntax_comments_echo_compound_and_quotes_fail_closed() {
     // Symlink-escaping launcher and missing absolute launcher inside a trusted prefix MUST fail closed.
     assert_eq!(targets(&format!("SPARK_HOSTS=ostrich {}", symlink_run.display())), None);
     assert_eq!(targets(&format!("SPARK_HOSTS=ostrich {}", missing_trusted_run.display())), None);
-    // Without workspace roots, any absolute path fails closed too.
+    // Relative `./run.sh` MUST be verified against its ACTUAL workdir:
+    // - symlink-escaping `./run.sh` inside `peers/codex/main` fails closed even though repo_root/run.sh is valid!
+    // - missing `./run.sh` inside `peers/codex/tasks/missing` fails closed!
+    // - unknown workdir (`None`) with relative `./run.sh` fails closed!
     assert_eq!(
-        explicit_spark_targets(&[format!("SPARK_HOSTS=ostrich {}", repo_run.display())], &sparks),
+        explicit_spark_targets_for_workspace(&ws, &[("SPARK_HOSTS=ostrich ./run.sh", Some(symlink_workdir.as_path()))], &sparks),
         None
+    );
+    assert_eq!(
+        explicit_spark_targets_for_workspace(&ws, &[("SPARK_HOSTS=ostrich ./run.sh", Some(missing_workdir.as_path()))], &sparks),
+        None
+    );
+    assert_eq!(
+        explicit_spark_targets_for_workspace(&ws, &[("SPARK_HOSTS=ostrich ./run.sh", None)], &sparks),
+        None
+    );
+    // Relative `./run.sh` inside a valid peer workdir (`peers/agy/main`) succeeds!
+    assert_eq!(
+        explicit_spark_targets_for_workspace(&ws, &[("SPARK_HOSTS=ostrich ./run.sh", Some(peer_main.as_path()))], &sparks),
+        Some(vec!["ostrich".into()])
     );
 }
 
 #[test]
 fn g7_multi_source_ticket_and_job_commands_fail_closed_on_any_opaque_source() {
+    let (_tmp, ws) = workspace(CLUSTER_TOML);
+    write_stub_launchers(&ws.repo_root);
     let sparks: Vec<String> = SPARKS.iter().map(|s| s.to_string()).collect();
     let eval = |cmds: &[&str]| {
-        let v: Vec<String> = cmds.iter().map(|s| s.to_string()).collect();
-        explicit_spark_targets(&v, &sparks)
+        let v: Vec<(&str, Option<&std::path::Path>)> =
+            cmds.iter().map(|s| (*s, Some(ws.repo_root.as_path()))).collect();
+        explicit_spark_targets_for_workspace(&ws, &v, &sparks)
     };
 
     // (a) ticket explicit + job opaque -> fail closed
@@ -811,7 +859,6 @@ fn g7_multi_source_ticket_and_job_commands_fail_closed_on_any_opaque_source() {
     );
 
     // End-to-end DB verification with `resource_tickets` + linked `jobs` rows.
-    let (_tmp, ws) = workspace(CLUSTER_TOML);
     let mut conn = crate::db::open_workspace_db(&ws).unwrap();
     let insert_job_cmd = |conn: &Connection, id: i64, ticket_seq: i64, cmd: &str| {
         conn.execute(
