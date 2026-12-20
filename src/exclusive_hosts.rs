@@ -292,6 +292,99 @@ fn is_python_cmd(base: &str) -> bool {
             .is_some_and(|rest| !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit()))
 }
 
+#[derive(Debug, Clone)]
+struct TrustedRepoRoots {
+    repo_roots: Vec<std::path::PathBuf>,
+    peers_dirs: Vec<std::path::PathBuf>,
+}
+
+impl TrustedRepoRoots {
+    fn from_workspace(ws: &Workspace) -> Self {
+        let mut repo_roots = vec![ws.repo_root.clone()];
+        if let Ok(canon) = ws.repo_root.canonicalize() {
+            if !repo_roots.contains(&canon) {
+                repo_roots.push(canon);
+            }
+        }
+        let peers = ws.state_dir.join("peers");
+        let mut peers_dirs = vec![peers.clone()];
+        if let Ok(canon) = peers.canonicalize() {
+            if !peers_dirs.contains(&canon) {
+                peers_dirs.push(canon);
+            }
+        }
+        Self { repo_roots, peers_dirs }
+    }
+
+    fn is_trusted_root_lexical(&self, dir: &std::path::Path) -> bool {
+        use std::path::Component;
+        if !dir.is_absolute()
+            || dir.components().any(|c| matches!(c, Component::ParentDir | Component::CurDir))
+        {
+            return false;
+        }
+        if self.repo_roots.iter().any(|r| r == dir) {
+            return true;
+        }
+        for peers_dir in &self.peers_dirs {
+            if let Ok(rel) = dir.strip_prefix(peers_dir) {
+                let comps: Vec<&std::ffi::OsStr> = rel
+                    .components()
+                    .filter_map(|c| match c {
+                        Component::Normal(s) => Some(s),
+                        _ => None,
+                    })
+                    .collect();
+                if comps.len() != rel.components().count() {
+                    continue;
+                }
+                // Match `<state_dir>/peers/<peer>/main` or `<state_dir>/peers/<peer>/tasks/<task>`.
+                let ok = (comps.len() == 2 && comps[1] == "main")
+                    || (comps.len() == 3 && comps[1] == "tasks");
+                if ok {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    fn is_trusted_root(&self, dir: &std::path::Path) -> bool {
+        if !self.is_trusted_root_lexical(dir) {
+            return false;
+        }
+        // If the directory exists on disk (e.g., symlink check), its canonical path must also be trusted.
+        match dir.canonicalize() {
+            Ok(canon) => self.is_trusted_root_lexical(&canon),
+            Err(_) => true,
+        }
+    }
+
+    fn is_trusted_workdir(&self, workdir: &str) -> bool {
+        let trimmed = workdir.trim();
+        if trimmed.is_empty() || trimmed == "." {
+            return true;
+        }
+        let p = std::path::Path::new(trimmed);
+        p.is_absolute() && self.is_trusted_root(p)
+    }
+
+    fn strip_trusted_launcher_rel<'a>(&self, abs: &'a str) -> Option<&'a str> {
+        if !abs.starts_with('/') || abs.split('/').any(|seg| seg == ".." || seg == ".") {
+            return None;
+        }
+        for rel in ["run.sh", "scripts/launch/run-family.sh", "scripts/bench/golden-run.py"] {
+            let suffix = format!("/{rel}");
+            if let Some(root_str) = abs.strip_suffix(&suffix) {
+                if !root_str.is_empty() && self.is_trusted_root(std::path::Path::new(root_str)) {
+                    return Some(rel);
+                }
+            }
+        }
+        None
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum VerifiedSparkLauncher {
     /// `./run.sh` or `scripts/launch/run-family.sh`: verified to bound Spark hosts strictly via
@@ -302,27 +395,31 @@ enum VerifiedSparkLauncher {
     GoldenRun,
 }
 
-fn classify_verified_spark_launcher(path: &str) -> Option<VerifiedSparkLauncher> {
+fn classify_verified_spark_launcher(
+    path: &str,
+    roots: Option<&TrustedRepoRoots>,
+) -> Option<VerifiedSparkLauncher> {
     if path.is_empty() || path.starts_with('-') || path.split('/').any(|seg| seg == "..") {
         return None;
     }
-    let mut norm = path;
-    while let Some(rest) = norm.strip_prefix("./") {
-        norm = rest;
+    if path.starts_with('/') {
+        let rel = roots?.strip_trusted_launcher_rel(path)?;
+        return match rel {
+            "run.sh" | "scripts/launch/run-family.sh" => Some(VerifiedSparkLauncher::RunFamily),
+            "scripts/bench/golden-run.py" => Some(VerifiedSparkLauncher::GoldenRun),
+            _ => None,
+        };
     }
-    if norm == "run.sh"
-        || (path.starts_with('/') && path.ends_with("/run.sh"))
-        || norm == "scripts/launch/run-family.sh"
-        || (path.starts_with('/') && path.ends_with("/scripts/launch/run-family.sh"))
-    {
+    // Reject bare `run.sh` (which resolves via `PATH`); require explicit `./run.sh` or exact repo-relative path.
+    if path == "./run.sh" {
         return Some(VerifiedSparkLauncher::RunFamily);
     }
-    if norm == "scripts/bench/golden-run.py"
-        || (path.starts_with('/') && path.ends_with("/scripts/bench/golden-run.py"))
-    {
-        return Some(VerifiedSparkLauncher::GoldenRun);
+    let rel = path.strip_prefix("./").unwrap_or(path);
+    match rel {
+        "scripts/launch/run-family.sh" => Some(VerifiedSparkLauncher::RunFamily),
+        "scripts/bench/golden-run.py" => Some(VerifiedSparkLauncher::GoldenRun),
+        _ => None,
     }
-    None
 }
 
 /// Lex a single simple POSIX-like command fail-closed.
@@ -528,7 +625,11 @@ fn same_host_set(a: &[String], b: &[String]) -> bool {
 /// shell/inline-code wrappers (`bash -c`, `sh -c`, `python -c`), dynamic variables (`$`),
 /// mismatched env/flag mechanisms (e.g. `SPARK_HOSTS=...` on `golden-run.py`), or
 /// unrecognized/conflicting target values.
-fn parse_single_command_spark_targets(cmd: &str, spark_hosts: &[String]) -> Option<Vec<String>> {
+fn parse_single_command_spark_targets(
+    cmd: &str,
+    spark_hosts: &[String],
+    roots: Option<&TrustedRepoRoots>,
+) -> Option<Vec<String>> {
     let words = lex_simple_command(cmd)?;
     let mut idx = 0usize;
     let mut env_spark_hosts: Option<Vec<String>> = None;
@@ -579,13 +680,8 @@ fn parse_single_command_spark_targets(cmd: &str, spark_hosts: &[String]) -> Opti
                     return None;
                 }
                 idx += 1;
-            } else if matches!(w.as_str(), "-C" | "--chdir") {
-                words.get(idx + 1)?;
-                idx += 2;
-            } else if w.starts_with("--chdir=") {
-                idx += 1;
             } else if w.starts_with('-') {
-                // Reject `-S`/`--split-string` and any unknown `env` flag fail-closed.
+                // Reject `-C`/`--chdir`, `-S`/`--split-string`, and any unknown `env` flag fail-closed.
                 return None;
             } else {
                 break;
@@ -634,19 +730,19 @@ fn parse_single_command_spark_targets(cmd: &str, spark_hosts: &[String]) -> Opti
             }
         }
         let script = words.get(a)?;
-        match classify_verified_spark_launcher(&script.text)? {
+        match classify_verified_spark_launcher(&script.text, roots)? {
             VerifiedSparkLauncher::GoldenRun => (VerifiedSparkLauncher::GoldenRun, a + 1),
             VerifiedSparkLauncher::RunFamily => return None,
         }
     } else if matches!(base, "bash" | "sh") {
         // Only allow direct execution of a verified shell launcher (`bash ./run.sh`); reject `-c`, `-lc`, etc.
         let script = words.get(idx + 1)?;
-        match classify_verified_spark_launcher(&script.text)? {
+        match classify_verified_spark_launcher(&script.text, roots)? {
             VerifiedSparkLauncher::RunFamily => (VerifiedSparkLauncher::RunFamily, idx + 2),
             VerifiedSparkLauncher::GoldenRun => return None,
         }
     } else {
-        (classify_verified_spark_launcher(cmd_word)?, idx + 1)
+        (classify_verified_spark_launcher(cmd_word, roots)?, idx + 1)
     };
 
     // 4. Parse only the verified target mechanism owned by this launcher.
@@ -786,7 +882,11 @@ fn parse_single_command_spark_targets(cmd: &str, spark_hosts: &[String]) -> Opti
 /// shell-wrapped (`bash -c`, `python -c`), dynamic (`$`), or ambiguous, this fails closed to `None`
 /// (all Sparks covered). When multiple non-empty sources all establish explicit targets, their union
 /// is returned provided `1 <= union.len() < spark_hosts.len()`.
-pub fn explicit_spark_targets(commands: &[String], spark_hosts: &[String]) -> Option<Vec<String>> {
+fn explicit_spark_targets_with_roots(
+    commands: &[String],
+    spark_hosts: &[String],
+    roots: Option<&TrustedRepoRoots>,
+) -> Option<Vec<String>> {
     if spark_hosts.len() < 2 {
         return None;
     }
@@ -798,13 +898,26 @@ pub fn explicit_spark_targets(commands: &[String], spark_hosts: &[String]) -> Op
             continue;
         }
         saw_nonempty = true;
-        let targets = parse_single_command_spark_targets(cmd, spark_hosts)?;
+        let targets = parse_single_command_spark_targets(cmd, spark_hosts, roots)?;
         merge_hosts(&mut found, &targets);
     }
     if !saw_nonempty || found.is_empty() || found.len() >= spark_hosts.len() {
         return None;
     }
     Some(spark_hosts.iter().filter(|h| found.contains(h)).cloned().collect())
+}
+
+pub fn explicit_spark_targets(commands: &[String], spark_hosts: &[String]) -> Option<Vec<String>> {
+    explicit_spark_targets_with_roots(commands, spark_hosts, None)
+}
+
+pub fn explicit_spark_targets_for_workspace(
+    ws: &Workspace,
+    commands: &[String],
+    spark_hosts: &[String],
+) -> Option<Vec<String>> {
+    let roots = TrustedRepoRoots::from_workspace(ws);
+    explicit_spark_targets_with_roots(commands, spark_hosts, Some(&roots))
 }
 
 fn clean_label(raw: &str) -> String {
@@ -865,7 +978,11 @@ struct TicketCommandInfo {
     opaque: bool,
 }
 
-fn load_ticket_commands(conn: &Connection, tickets: &[TicketView]) -> BTreeMap<i64, TicketCommandInfo> {
+fn load_ticket_commands(
+    conn: &Connection,
+    tickets: &[TicketView],
+    roots: &TrustedRepoRoots,
+) -> BTreeMap<i64, TicketCommandInfo> {
     let mut out: BTreeMap<i64, TicketCommandInfo> = BTreeMap::new();
     for t in tickets {
         let info = out.entry(t.seq).or_default();
@@ -893,14 +1010,19 @@ fn load_ticket_commands(conn: &Connection, tickets: &[TicketView]) -> BTreeMap<i
             }
         }
         // Also collect any jobs linked via `jobs.ticket_seq = t.seq` (not subject to status's LIMIT 300).
-        match conn.prepare("SELECT id, command FROM jobs WHERE ticket_seq = ?1") {
-            Ok(mut st) => match st.query_map([t.seq], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))) {
+        match conn.prepare("SELECT id, command, workdir FROM jobs WHERE ticket_seq = ?1") {
+            Ok(mut st) => match st.query_map([t.seq], |r| {
+                Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?))
+            }) {
                 Ok(rows) => {
                     for row in rows {
                         match row {
-                            Ok((jid, cmd)) => {
+                            Ok((jid, cmd, workdir)) => {
                                 if !linked_job_ids.contains(&jid) {
                                     linked_job_ids.push(jid);
+                                }
+                                if !roots.is_trusted_workdir(&workdir) {
+                                    info.opaque = true;
                                 }
                                 if !cmd.trim().is_empty() && !info.commands.contains(&cmd) {
                                     info.commands.push(cmd);
@@ -922,12 +1044,15 @@ fn load_ticket_commands(conn: &Connection, tickets: &[TicketView]) -> BTreeMap<i
         }
         for jid in &linked_job_ids {
             match conn
-                .query_row("SELECT command FROM jobs WHERE id = ?1", [jid], |r| {
-                    r.get::<_, String>(0)
+                .query_row("SELECT command, workdir FROM jobs WHERE id = ?1", [jid], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
                 })
                 .optional()
             {
-                Ok(Some(cmd)) => {
+                Ok(Some((cmd, workdir))) => {
+                    if !roots.is_trusted_workdir(&workdir) {
+                        info.opaque = true;
+                    }
                     if !cmd.trim().is_empty() && !info.commands.contains(&cmd) {
                         info.commands.push(cmd);
                     }
@@ -969,7 +1094,8 @@ pub fn exclusive_hosts_from_status_with_conn(
     generated_at: String,
 ) -> ExclusiveHostsReport {
     let all_tickets = collect_tickets(rep);
-    let db_cmds = load_ticket_commands(conn, &all_tickets);
+    let roots = TrustedRepoRoots::from_workspace(ws);
+    let db_cmds = load_ticket_commands(conn, &all_tickets, &roots);
     evaluate_exclusive_hosts(ws, rep, opts, generated_at, Some(&db_cmds)).report
 }
 
@@ -1018,9 +1144,12 @@ fn evaluate_exclusive_hosts(
     let mut narrowed_sparks_by_seq: BTreeMap<i64, Vec<String>> = BTreeMap::new();
     let sparks_covered = map.covered("sparks").to_vec();
     if sparks_covered.len() >= 2 {
+        let roots = TrustedRepoRoots::from_workspace(ws);
         for t in &tickets {
             if !t.exclusive && !t.opaque_commands && t.resources.iter().any(|r| r == "sparks") {
-                if let Some(subset) = explicit_spark_targets(&t.commands, &sparks_covered) {
+                if let Some(subset) =
+                    explicit_spark_targets_with_roots(&t.commands, &sparks_covered, Some(&roots))
+                {
                     narrowed_sparks_by_seq.insert(t.seq, subset);
                 }
             }
@@ -1176,7 +1305,8 @@ pub fn sparks_lock_narrowed_away_from_host(
         ignore_jobs: Vec::new(),
     };
     let all_tickets = collect_tickets(&rep);
-    let db_cmds = load_ticket_commands(conn, &all_tickets);
+    let roots = TrustedRepoRoots::from_workspace(ws);
+    let db_cmds = load_ticket_commands(conn, &all_tickets, &roots);
     let eval = evaluate_exclusive_hosts(ws, &rep, &opts, now_iso(), Some(&db_cmds));
 
     if eval.report.unmapped_exclusive {

@@ -631,15 +631,20 @@ fn g7_sparks_serving_lock_narrows_to_explicit_subset_and_fails_closed_otherwise(
 
 #[test]
 fn g7_shell_syntax_comments_echo_compound_and_quotes_fail_closed() {
+    let (_tmp, ws) = workspace(CLUSTER_TOML);
     let sparks: Vec<String> = SPARKS.iter().map(|s| s.to_string()).collect();
-    let targets = |cmd: &str| explicit_spark_targets(&[cmd.to_string()], &sparks);
+    let targets = |cmd: &str| explicit_spark_targets_for_workspace(&ws, &[cmd.to_string()], &sparks);
+    let repo_run = ws.repo_root.join("run.sh");
+    let peer_main_run = ws.state_dir.join("peers/agy/main/run.sh");
+    let peer_task_golden = ws.state_dir.join("peers/claude/tasks/golden-1/scripts/bench/golden-run.py");
 
     // Valid unambiguous single simple commands on verified launchers narrow accurately.
     assert_eq!(targets("SPARK_HOSTS=ostrich ./run.sh"), Some(vec!["ostrich".into()]));
     assert_eq!(targets("SPARK_HOSTS=\"ostrich,dodo\" ./run.sh"), Some(vec!["ostrich".into(), "dodo".into()]));
     assert_eq!(targets("SPARK_HOSTS='ostrich,dodo' ./run.sh"), Some(vec!["ostrich".into(), "dodo".into()]));
     assert_eq!(targets("env SPARK_HOSTS=ostrich ./run.sh"), Some(vec!["ostrich".into()]));
-    assert_eq!(targets("env 'SPARK_HOSTS=ostrich,dodo' /srv/cuteafd/run.sh"), Some(vec!["ostrich".into(), "dodo".into()]));
+    assert_eq!(targets(&format!("env 'SPARK_HOSTS=ostrich,dodo' {}", repo_run.display())), Some(vec!["ostrich".into(), "dodo".into()]));
+    assert_eq!(targets(&format!("SPARK_HOSTS=ostrich {}", peer_main_run.display())), Some(vec!["ostrich".into()]));
     assert_eq!(targets("env -i SPARK_HOSTS=ostrich ./run.sh"), Some(vec!["ostrich".into()]));
     assert_eq!(targets("SPARK_HOSTS=emu scripts/launch/run-family.sh --family qwen4"), Some(vec!["emu".into()]));
     assert_eq!(targets("bash scripts/launch/run-family.sh --set SPARK_HOSTS=kiwi"), Some(vec!["kiwi".into()]));
@@ -647,14 +652,26 @@ fn g7_shell_syntax_comments_echo_compound_and_quotes_fail_closed() {
     assert_eq!(targets("SPARK_COUNT=2 SPARK_HOSTS=ostrich,dodo ./run.sh"), Some(vec!["ostrich".into(), "dodo".into()]));
     assert_eq!(targets("python3 -u scripts/bench/golden-run.py --spark-hosts ostrich,dodo"), Some(vec!["ostrich".into(), "dodo".into()]));
     assert_eq!(targets("python3 ./scripts/bench/golden-run.py --spark-hosts='ostrich,dodo'"), Some(vec!["ostrich".into(), "dodo".into()]));
-    assert_eq!(targets("python3 /repo/scripts/bench/golden-run.py '--spark-hosts=ostrich,dodo'"), Some(vec!["ostrich".into(), "dodo".into()]));
+    assert_eq!(targets(&format!("python3 {} '--spark-hosts=ostrich,dodo'", peer_task_golden.display())), Some(vec!["ostrich".into(), "dodo".into()]));
     assert_eq!(targets("./scripts/bench/golden-run.py --spark-hosts 'emu,kiwi' --family qwen4"), Some(vec!["emu".into(), "kiwi".into()]));
     assert_eq!(targets("SPARK_HOSTS=ostrich ./run.sh # trailing comment"), Some(vec!["ostrich".into()]));
     assert_eq!(targets("SPARK_HOSTS=tj@ostrich:8080 ./run.sh"), Some(vec!["ostrich".into()]));
 
-    // Unverified arbitrary scripts/binaries, mismatched env/flag mechanisms, comments, utilities,
-    // shell/inline-code wrappers, compound chains, and ambiguous quoting MUST fail closed.
+    // Unverified arbitrary scripts/binaries, bare PATH lookup, untrusted absolute paths,
+    // mismatched env/flag mechanisms, comments, utilities, shell/inline-code wrappers,
+    // compound chains, and ambiguous quoting MUST fail closed.
     let fail_closed_cases = [
+        // Bare PATH lookup & untrusted absolute paths (OCR #3640 finding!)
+        "SPARK_HOSTS=ostrich run.sh",
+        "env SPARK_HOSTS=ostrich run.sh",
+        "bash run.sh --set SPARK_HOSTS=ostrich",
+        "SPARK_HOSTS=ostrich /tmp/evil/run.sh",
+        "SPARK_HOSTS=ostrich /srv/cuteafd/run.sh",
+        "SPARK_HOSTS=ostrich /usr/local/bin/run.sh",
+        "SPARK_HOSTS=ostrich /tmp/evil/scripts/launch/run-family.sh",
+        "python3 /tmp/evil/scripts/bench/golden-run.py --spark-hosts ostrich",
+        "env -C /tmp/evil SPARK_HOSTS=ostrich ./run.sh",
+        "env --chdir=/tmp/evil SPARK_HOSTS=ostrich ./run.sh",
         // Unverified / arbitrary scripts & binaries (OCR #3638 finding!)
         "python3 ./script.py --spark-hosts ostrich",
         "python3 ./script.py --sparks ostrich",
@@ -742,6 +759,11 @@ fn g7_shell_syntax_comments_echo_compound_and_quotes_fail_closed() {
     for cmd in fail_closed_cases {
         assert_eq!(targets(cmd), None, "must fail closed to all Sparks: {cmd}");
     }
+    // Without workspace roots, any absolute path fails closed too.
+    assert_eq!(
+        explicit_spark_targets(&[format!("SPARK_HOSTS=ostrich {}", repo_run.display())], &sparks),
+        None
+    );
 }
 
 #[test]
@@ -862,5 +884,12 @@ fn g7_multi_source_ticket_and_job_commands_fail_closed_on_any_opaque_source() {
     }
     for idle in ["kiwi", "rhea", "moa"] {
         assert!(!with_db.hosts[idle].in_use);
+    }
+
+    // (g) DB: linked job running from an untrusted workdir (`/tmp/evil`) fails closed to all 6 Sparks!
+    conn.execute("UPDATE jobs SET workdir = '/tmp/evil' WHERE id = 8401", []).unwrap();
+    let rep_evil_wd = report(&ws, &mut conn, ExclusiveHostsOptions::default());
+    for h in SPARKS {
+        assert_eq!(reason(&rep_evil_wd, h), Some(REASON_SERVING_LOCK_HELD), "untrusted workdir must fail closed on {h}");
     }
 }
