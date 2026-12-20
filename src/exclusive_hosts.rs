@@ -79,6 +79,7 @@ struct TicketView {
     owner: String,
     attribution: LeaseHolderAttribution,
     job_ids: Vec<i64>,
+    commands: Vec<String>,
 }
 
 /// Which hosts each lock covers, plus the per-host lock facts.
@@ -208,9 +209,13 @@ fn collect_tickets(rep: &ResourceStatusReport) -> Vec<TicketView> {
                 owner: h.owner.clone(),
                 attribution: h.holder.clone(),
                 job_ids: Vec::new(),
+                commands: Vec::new(),
             });
             if !t.resources.contains(&entry.name) {
                 t.resources.push(entry.name.clone());
+            }
+            if !h.command.trim().is_empty() && !t.commands.contains(&h.command) {
+                t.commands.push(h.command.clone());
             }
             for jid in [h.job_id, h.fenced_job_id, h.holder.job_id].into_iter().flatten() {
                 if !t.job_ids.contains(&jid) {
@@ -227,6 +232,7 @@ fn collect_tickets(rep: &ResourceStatusReport) -> Vec<TicketView> {
                 owner: q.owner.clone(),
                 attribution: q.holder.clone(),
                 job_ids: Vec::new(),
+                commands: Vec::new(),
             });
             for jid in [q.job_id, q.holder.job_id].into_iter().flatten() {
                 if !t.job_ids.contains(&jid) {
@@ -236,6 +242,82 @@ fn collect_tickets(rep: &ResourceStatusReport) -> Vec<TicketView> {
         }
     }
     by_seq.into_values().collect()
+}
+
+/// Extract an explicit strict subset of Spark hostnames targeted by a command (G7).
+///
+/// Recognizes `SPARK_HOSTS=...`, `EXPERT_HOSTS=...`, `CUTEAFD_SPARK_HOSTS=...`, `--sparks ...`,
+/// and `--spark-hosts ...` (with `=` or whitespace separator and optional quotes). Returns
+/// `Some(ordered_subset)` ONLY when every listed host is a known host in `spark_hosts`, no shell
+/// variable expansion (`$`) is present, and `1 <= subset.len() < spark_hosts.len()`. Fails closed
+/// to `None` (meaning all Sparks are covered) whenever unspecified or dynamic.
+pub fn explicit_spark_targets(commands: &[String], spark_hosts: &[String]) -> Option<Vec<String>> {
+    if spark_hosts.len() < 2 {
+        return None;
+    }
+    let mut found: Vec<String> = Vec::new();
+    let mut saw_explicit = false;
+
+    let mut parse_value = |raw: &str| -> bool {
+        let trimmed = raw.trim().trim_matches(|c| c == '\'' || c == '"');
+        if trimmed.is_empty() || trimmed.contains('$') {
+            return false;
+        }
+        let mut any = false;
+        for part in trimmed.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+            let no_user = part.rsplit('@').next().unwrap_or(part);
+            let base = no_user.split(':').next().unwrap_or(no_user).trim();
+            if !spark_hosts.iter().any(|h| h == base) {
+                return false;
+            }
+            if !found.iter().any(|h| h == base) {
+                found.push(base.to_string());
+            }
+            any = true;
+        }
+        if any {
+            saw_explicit = true;
+        }
+        any
+    };
+
+    for cmd in commands {
+        if cmd.trim().is_empty() {
+            continue;
+        }
+        let tokens: Vec<&str> = cmd
+            .split(|c: char| c.is_whitespace() || matches!(c, ';' | '&' | '|' | '(' | ')'))
+            .filter(|t| !t.is_empty())
+            .collect();
+        let mut idx = 0;
+        while idx < tokens.len() {
+            let tok = tokens[idx];
+            if let Some(val) = tok
+                .strip_prefix("SPARK_HOSTS=")
+                .or_else(|| tok.strip_prefix("EXPERT_HOSTS="))
+                .or_else(|| tok.strip_prefix("CUTEAFD_SPARK_HOSTS="))
+                .or_else(|| tok.strip_prefix("--sparks="))
+                .or_else(|| tok.strip_prefix("--spark-hosts="))
+            {
+                if !parse_value(val) {
+                    return None;
+                }
+            } else if matches!(tok, "--sparks" | "--spark-hosts") {
+                let Some(next_tok) = tokens.get(idx + 1) else {
+                    return None;
+                };
+                if !parse_value(next_tok) {
+                    return None;
+                }
+                idx += 1;
+            }
+            idx += 1;
+        }
+    }
+    if !saw_explicit || found.is_empty() || found.len() >= spark_hosts.len() {
+        return None;
+    }
+    Some(spark_hosts.iter().filter(|h| found.contains(h)).cloned().collect())
 }
 
 fn clean_label(raw: &str) -> String {
@@ -296,13 +378,46 @@ pub fn exclusive_hosts_from_status(
     opts: &ExclusiveHostsOptions,
     generated_at: String,
 ) -> ExclusiveHostsReport {
+    exclusive_hosts_from_status_with_commands(ws, rep, opts, generated_at, &BTreeMap::new())
+}
+
+fn exclusive_hosts_from_status_with_commands(
+    ws: &Workspace,
+    rep: &ResourceStatusReport,
+    opts: &ExclusiveHostsOptions,
+    generated_at: String,
+    extra_commands: &BTreeMap<i64, Vec<String>>,
+) -> ExclusiveHostsReport {
     let tickets: Vec<TicketView> = collect_tickets(rep)
         .into_iter()
         .filter(|t| !opts.ignore_tickets.contains(&t.seq))
         .filter(|t| !t.job_ids.iter().any(|j| opts.ignore_jobs.contains(j)))
+        .map(|mut t| {
+            if let Some(extra) = extra_commands.get(&t.seq) {
+                for cmd in extra {
+                    if !cmd.trim().is_empty() && !t.commands.contains(cmd) {
+                        t.commands.push(cmd.clone());
+                    }
+                }
+            }
+            t
+        })
         .collect();
     let all_locks: Vec<String> = rep.resources.iter().map(|e| e.name.clone()).collect();
     let map = HostMap::build(ws, &all_locks);
+
+    // G7: Precompute narrowed Spark host subsets for non-exclusive multi-host `sparks` tickets.
+    let mut narrowed_sparks_by_seq: BTreeMap<i64, Vec<String>> = BTreeMap::new();
+    let sparks_covered = map.covered("sparks");
+    if sparks_covered.len() >= 2 {
+        for t in &tickets {
+            if !t.exclusive && t.resources.iter().any(|r| r == "sparks") {
+                if let Some(subset) = explicit_spark_targets(&t.commands, sparks_covered) {
+                    narrowed_sparks_by_seq.insert(t.seq, subset);
+                }
+            }
+        }
+    }
 
     let mut unmapped_tickets = Vec::new();
     // (rank, seq, lock) candidates that put every host in use.
@@ -341,6 +456,13 @@ pub fn exclusive_hosts_from_status(
                 let reason = if t.exclusive && map.covered(r).iter().any(|h| h == host) {
                     if t.held { REASON_EXCLUSIVE_HELD } else { REASON_EXCLUSIVE_QUEUED }
                 } else if serving.contains(&r.as_str()) {
+                    if r == "sparks" {
+                        if let Some(subset) = narrowed_sparks_by_seq.get(&t.seq) {
+                            if !subset.iter().any(|h| h == host) {
+                                continue;
+                            }
+                        }
+                    }
                     if t.held { REASON_SERVING_LOCK_HELD } else { REASON_SERVING_LOCK_QUEUED }
                 } else {
                     continue;
@@ -423,7 +545,30 @@ pub fn cleanup_shared_lock(ws: &Workspace, host: &str, is_local: bool) -> Option
 
 pub fn exclusive_hosts(ws: &Workspace, conn: &mut Connection, opts: &ExclusiveHostsOptions) -> Result<ExclusiveHostsReport> {
     let rep = resource_status(ws, conn)?;
-    Ok(exclusive_hosts_from_status(ws, &rep, opts, now_iso()))
+    let mut extra_commands: BTreeMap<i64, Vec<String>> = BTreeMap::new();
+    for t in collect_tickets(&rep) {
+        if let Ok(cmd) = conn.query_row(
+            "SELECT command FROM resource_tickets WHERE seq = ?1",
+            [t.seq],
+            |r| r.get::<_, String>(0),
+        ) {
+            if !cmd.trim().is_empty() {
+                extra_commands.entry(t.seq).or_default().push(cmd);
+            }
+        }
+        for jid in &t.job_ids {
+            if let Ok(cmd) = conn.query_row(
+                "SELECT command FROM jobs WHERE id = ?1",
+                [jid],
+                |r| r.get::<_, String>(0),
+            ) {
+                if !cmd.trim().is_empty() {
+                    extra_commands.entry(t.seq).or_default().push(cmd);
+                }
+            }
+        }
+    }
+    Ok(exclusive_hosts_from_status_with_commands(ws, &rep, opts, now_iso(), &extra_commands))
 }
 
 #[cfg(test)]

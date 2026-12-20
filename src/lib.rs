@@ -3533,7 +3533,7 @@ pub fn run(cli: Cli) -> Result<i32> {
             let raw_kinds: Vec<String> = kinds.iter().flat_map(|k| k.split(',')).map(|k| k.trim().to_string()).filter(|k| !k.is_empty()).collect();
             let dashboard = host_gc::wants_cli(&ws, host.as_deref(), &raw_kinds, request.is_some());
             if allow_busy && !dashboard {
-                anyhow::bail!("--allow-busy is for the dashboard cleanup and preview (#585: --request, another host, or scraps/build_caches); nothing was run");
+                anyhow::bail!("--allow-busy is for the dashboard cleanup and preview (#585: --request, another host, or scraps/docker/build_caches); nothing was run");
             }
             if dashboard {
                 // #585: the dashboard's cleanup and preview on any configured host. Every argument is

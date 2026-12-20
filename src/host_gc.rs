@@ -111,7 +111,7 @@ pub fn use_of(map: &InUseMap, host: &str) -> HostUse {
 
 // ---------- kinds, steps and time budgets ----------
 
-pub const SCOPES: [&str; 2] = ["scraps", "build_caches"];
+pub const SCOPES: [&str; 3] = ["scraps", "docker", "build_caches"];
 /// This host's own `peerswarm gc` kinds in the scraps scope, in the order its tab lists them.
 const NATIVE_SCRAPS: [&str; 4] = ["builds", "worktrees", "task-caches", "tmp"];
 /// The engine's directory build-cache stores (kache is evicted per entry, these all or nothing).
@@ -120,7 +120,7 @@ pub const DIR_STORES: [&str; 5] = ["sccache", "jit", "cargo-home", "cargo-home-x
 /// A command line that is this module's: a cleanup with `--request`, another host, or an engine kind.
 pub fn wants_cli(ws: &Workspace, host: Option<&str>, kinds: &[String], request: bool) -> bool {
     let remote = host.is_some_and(|h| h.split(',').any(|h| gc::check_host(ws, Some(h)).is_err() && resolve_host(ws, h).is_some()));
-    request || remote || kinds.iter().any(|k| k == "scraps" || k == "build_caches")
+    request || remote || kinds.iter().any(|k| k == "scraps" || k == "docker" || k == "build_caches")
 }
 
 /// Everything `peerswarm gc` was given, for the #585 cleanup and preview.
@@ -221,13 +221,18 @@ pub fn cli_args(ws: &Workspace, a: CliArgs) -> Result<CliRun> {
 }
 
 pub fn scope_of(kind: &str) -> &'static str {
-    if kind == "kache" || kind == "build_caches" { "build_caches" } else { "scraps" }
+    match kind {
+        "kache" | "build_caches" => "build_caches",
+        "docker" => "docker",
+        _ => "scraps",
+    }
 }
 
 fn label_of(local: bool, kind: &str) -> &'static str {
     match kind {
         "scraps" if local => "Containers and build leftovers",
         "scraps" => "Scraps",
+        "docker" => "Docker images and build cache",
         "build_caches" if local => "Other build caches",
         "build_caches" => "Build Caches",
         "builds" => "Stale builds",
@@ -273,6 +278,9 @@ pub fn host_kinds(ws: &Workspace, host: &str) -> HostKinds {
         for k in NATIVE_SCRAPS {
             kinds.push(kind(true, k, None));
         }
+        if fleet {
+            kinds.push(kind(true, "docker", None));
+        }
         kinds.push(kind(true, "kache", None));
         if fleet {
             let present: Vec<String> = DIR_STORES.iter().filter(|s| ws.caches_dir.join(s).is_dir()).map(|s| s.to_string()).collect();
@@ -282,9 +290,13 @@ pub fn host_kinds(ws: &Workspace, host: &str) -> HostKinds {
         match read_json(&classes_path(ws, host)) {
             Some(c) => {
                 let has = |class: &str| c["applicable_classes"].as_array().is_some_and(|a| a.iter().any(|x| x == class));
+                let has_docker = has("docker") || c["docker_present"].as_bool() == Some(true);
                 let stores: Vec<String> = c["present_build_caches"].as_array().into_iter().flatten().filter_map(|s| s.as_str()).map(|s| cut(s, 64)).take(16).collect();
                 if has("scraps") {
                     kinds.push(kind(false, "scraps", None));
+                }
+                if has_docker {
+                    kinds.push(kind(false, "docker", None));
                 }
                 if has("build-caches") {
                     kinds.push(kind(false, "build_caches", Some(Some(stores))));
@@ -293,6 +305,7 @@ pub fn host_kinds(ws: &Workspace, host: &str) -> HostKinds {
             None => {
                 probed = false;
                 kinds.push(kind(false, "scraps", None));
+                kinds.push(kind(false, "docker", None));
                 kinds.push(kind(false, "build_caches", Some(None)));
             }
         }
@@ -307,8 +320,9 @@ pub struct Step {
     pub scope: &'static str,
 }
 
-/// The steps a cleanup of `kinds` runs on a host, in the only order they may run: scraps first, then
-/// build caches, and on this host kache last (after every worktree and build hardlink is gone).
+/// The steps a cleanup of `kinds` runs on a host, in the only order they may run: scraps first,
+/// then docker (after exited containers are gone), then build caches, and on this host kache last
+/// (after every worktree and build hardlink is gone).
 pub fn steps(local: bool, kinds: &[String]) -> Vec<Step> {
     let has = |k: &str| kinds.iter().any(|x| x == k);
     let mut v = Vec::new();
@@ -317,6 +331,9 @@ pub fn steps(local: bool, kinds: &[String]) -> Vec<Step> {
     }
     if local && NATIVE_SCRAPS.iter().any(|k| has(k)) {
         v.push(Step { key: "native_scraps", scope: "scraps" });
+    }
+    if has("docker") {
+        v.push(Step { key: "engine_docker", scope: "docker" });
     }
     if has("build_caches") {
         v.push(Step { key: "engine_build_caches", scope: "build_caches" });
@@ -1287,7 +1304,10 @@ pub fn release(conn: &mut Connection, r: Reservation) {
 
 fn remember_classes(ws: &Workspace, host: &str, e: &Value) {
     if e["applicable_classes"].is_array() {
-        let v = json!({ "applicable_classes": e["applicable_classes"], "present_build_caches": e["present_build_caches"], "at": now_iso() });
+        let mut v = json!({ "applicable_classes": e["applicable_classes"], "present_build_caches": e["present_build_caches"], "at": now_iso() });
+        if let Some(dp) = e["docker_present"].as_bool() {
+            v["docker_present"] = dp.into();
+        }
         let _ = write_json(&classes_path(ws, host), &v);
     }
 }
@@ -1302,7 +1322,11 @@ fn engine_out(e: &Value, apply: bool) -> StepOut {
         list.as_array().into_iter().flatten().map(|x| Row {
             path: engine_path(x),
             bytes: x["bytes"].as_u64().unwrap_or(0),
-            kind: if x["cleanup_class"] == "build-caches" { "build_caches" } else { "scraps" }.into(),
+            kind: match x["cleanup_class"].as_str() {
+                Some("build-caches") => "build_caches",
+                Some("docker") => "docker",
+                _ => "scraps",
+            }.into(),
         }).collect()
     };
     let list = if apply { &e["removed"] } else { &e["candidates"] };
@@ -1407,7 +1431,11 @@ fn engine_step(ws: &Workspace, conn: &mut Connection, eng: &Engine, host: &str, 
     let Some(program) = eng.program.as_deref() else {
         return StepOut { status: "error".into(), warnings: vec!["Fleet cleanup is not configured on this server.".into()], ..Default::default() };
     };
-    let class = if step.scope == "scraps" { "scraps" } else { "build-caches" };
+    let class = match step.scope {
+        "scraps" => "scraps",
+        "docker" => "docker",
+        _ => "build-caches",
+    };
     let no_kache = is_local(ws, host) && step.scope == "build_caches";
     let env: Vec<(&str, &str)> = eng.peerswarm.as_deref().map(|p| vec![("PEERSWARM_BIN", p)]).unwrap_or_default();
     let plan_raw = raw_path(ws, host, rid, &format!("{}-plan", step.key));
@@ -1435,7 +1463,7 @@ fn engine_step(ws: &Workspace, conn: &mut Connection, eng: &Engine, host: &str, 
     // `hand_off` is told whether the preview found anything: with nothing to remove the engine takes
     // no exclusive lease, so the reservation stays held.
     // Run while busy: no reservation, so nothing is handed over or checked against a lease.
-    let (handed, withheld) = match if class == "build-caches" && !allow_busy { hand_off(conn, !po.removed.is_empty()) } else { HandOff::Keep } {
+    let (handed, withheld) = match if (class == "build-caches" || class == "docker") && !allow_busy { hand_off(conn, !po.removed.is_empty()) } else { HandOff::Keep } {
         HandOff::Keep => (None, false),
         HandOff::Withheld => (None, true),
         HandOff::Handed(locks) => (Some(locks), false),
@@ -1833,7 +1861,11 @@ fn preview_parts(ws: &Workspace, conn: &Connection, host: &str, all: &[Step], ki
     for s in all.iter().copied() {
         let o = if s.key.starts_with("engine_") {
             let Some(program) = eng.program.as_deref() else { bail!("Fleet cleanup is not configured on this server.") };
-            let class = if s.scope == "scraps" { "scraps" } else { "build-caches" };
+            let class = match s.scope {
+                "scraps" => "scraps",
+                "docker" => "docker",
+                _ => "build-caches",
+            };
             let no_kache = is_local(ws, host) && s.scope == "build_caches";
             let raw = dir(ws).join(format!("{}-plan.raw-{}.json", slug(host), s.key));
             let mut argv = engine_common(program, host, class, no_kache, hours, actor, allow_busy);
@@ -1850,12 +1882,18 @@ fn preview_parts(ws: &Workspace, conn: &Connection, host: &str, all: &[Step], ki
             remember_classes(ws, host, &e);
             if o.status == "ok" {
                 for x in e["candidates"].as_array().into_iter().flatten() {
+                    let row_kind = match x["cleanup_class"].as_str() {
+                        Some("build-caches") => "build_caches",
+                        Some("docker") => "docker",
+                        _ => "scraps",
+                    };
                     candidates.push(json!({ "path": engine_path(x), "bytes": x["bytes"].as_u64().unwrap_or(0),
-                        "kind": if x["cleanup_class"] == "build-caches" { "build_caches" } else { "scraps" },
+                        "kind": row_kind,
                         "age_secs": (x["age_hours"].as_f64().unwrap_or(0.0) * 3600.0) as u64 }));
                 }
                 containers += e["totals"]["reclaimable_containers"].as_u64().unwrap_or(0);
-                paths += e["totals"]["reclaimable_paths"].as_u64().unwrap_or(0);
+                paths += e["totals"]["reclaimable_paths"].as_u64().unwrap_or(0)
+                    + e["totals"]["reclaimable_docker_images"].as_u64().unwrap_or(0);
             }
             o
         } else {
@@ -2048,7 +2086,7 @@ fn busy_reply(newest: Option<&View>, host: &str) -> Option<Reply> {
 
 /// A remote host's kinds all come from the engine: with no engine there is nothing to run there.
 fn fleet_needed(ws: &Workspace, host: &str, kinds_in_body: bool, body: &Value) -> Option<Reply> {
-    let engine_kind = body["kinds"].as_array().is_some_and(|a| a.iter().any(|k| k == "scraps" || k == "build_caches"));
+    let engine_kind = body["kinds"].as_array().is_some_and(|a| a.iter().any(|k| k == "scraps" || k == "docker" || k == "build_caches"));
     if !is_local(ws, host) || (kinds_in_body && engine_kind) {
         return fleet_program(ws).err();
     }
@@ -2141,7 +2179,7 @@ pub fn post_plan(ws: &Workspace, host: &str, body: &Value, launch: Launch, busy:
         Ok(x) => x,
         Err(r) => return r,
     };
-    let engine = kinds.iter().any(|k| k == "scraps" || k == "build_caches");
+    let engine = kinds.iter().any(|k| k == "scraps" || k == "docker" || k == "build_caches");
     if engine {
         if let Err(r) = fleet_program(ws) {
             return r;
@@ -2407,7 +2445,7 @@ pub fn get_batch(ws: &Workspace, conn: &Connection) -> Reply {
 pub fn post_batch(ws: &Workspace, conn: &Connection, body: &Value, session: Option<&str>, launch: Launch, in_use: InUse) -> Reply {
     let mut scopes: Vec<String> = match &body["scopes"] {
         Value::Array(a) if !a.is_empty() && a.iter().all(|s| s.as_str().is_some_and(|s| SCOPES.contains(&s))) => a.iter().filter_map(|s| s.as_str().map(String::from)).collect(),
-        _ => return err(400, "bad_request", "scopes must be a non-empty list of scraps and build_caches"),
+        _ => return err(400, "bad_request", "scopes must be a non-empty list of scraps, docker, and build_caches"),
     };
     scopes = SCOPES.iter().filter(|s| scopes.iter().any(|x| x == *s)).map(|s| s.to_string()).collect();
     if body["older_than_hours"].as_u64() != Some(gc::MIN_AGE_HOURS) {
@@ -2530,8 +2568,22 @@ pub fn post_batch(ws: &Workspace, conn: &Connection, body: &Value, session: Opti
             }
         }
         let max_run = members.iter().map(|(h, ks)| host_max_run(&steps(is_local(ws, h), ks))).sum::<u64>() + if g.is_some() { RUN_SLACK_SECS } else { 0 };
-        let mut metas: Vec<Meta> = members.iter().map(|(h, ks)| meta_for(h, &rid, &name, ks, hours, Some(&rid), g.as_deref(), session, max_run, !skip_busy)).collect();
-        let res = launch_metas(ws, &mut metas, &name, apply_cmd(ws, &hosts, &union, hours, &rid, session, !skip_busy), max_run, launch);
+        // G7: Under `skip_busy: true` for `scraps`, if a multi-host conflict group (e.g. `sparks`)
+        // had only a narrowed subset skipped for a serving lock, launch the idle untargeted members
+        // with `--allow-busy` so they do not fail trying to reserve the shared coarse `sparks` lock
+        // held by the busy subset; per-entry guards still protect all live containers/processes/pins.
+        let partial_serving_group = skip_busy
+            && scopes.iter().all(|s| s == "scraps")
+            && g.as_ref().is_some_and(|grp| {
+                batch.hosts.iter().any(|r| {
+                    r.group.as_deref() == Some(grp.as_str())
+                        && r.state == "skipped"
+                        && matches!(r.reason.as_deref(), Some("serving_lock_held" | "serving_lock_queued"))
+                })
+            });
+        let group_allow_busy = !skip_busy || partial_serving_group;
+        let mut metas: Vec<Meta> = members.iter().map(|(h, ks)| meta_for(h, &rid, &name, ks, hours, Some(&rid), g.as_deref(), session, max_run, group_allow_busy)).collect();
+        let res = launch_metas(ws, &mut metas, &name, apply_cmd(ws, &hosts, &union, hours, &rid, session, group_allow_busy), max_run, launch);
         for row in batch.hosts.iter_mut().filter(|r| hosts.contains(&r.host)) {
             match &res {
                 Ok(id) => row.job_id = Some(*id),

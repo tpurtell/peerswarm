@@ -45,7 +45,7 @@ case "$B" in
   busy) if [ "$AB" = true ]; then AB=false; else AB=true; fi;;
 esac
 SJ=null; [ -n "$SES" ] && SJ="\"$SES\""
-printf '{"schema":1,"allow_busy":%s,"mode":"%s","cleanup_class":"%s","class":"%s","no_kache":%s,"older_than_hours":%s,"actor":"%s","session":%s,"hosts_requested":["%s"],"plan_in":%s,"generated_at_utc":"%s","peerswarm_db":"/home/someone/x/peerswarm.db","hosts":[{"host":"%s","host_lease":%s,"status":"%s","skip_reason":"%s","detail":"ticket #4 command=/home/someone/secret run","applicable_classes":["scraps","build-caches"],"present_build_caches":["kache/aarch64","sccache","jit"],"%s":[{"kind":"build_dir","cleanup_class":"%s","target":"/home/someone/Developer/x/peerswarm.state/caches/builds/wip-%s","rel":"builds/wip-%s","bytes":1000,"age_hours":5,"command":"rm -rf secret","meta":{"cwd":"/home/someone"}},{"kind":"wip_container","cleanup_class":"scraps","target":"wip-c1","bytes":0,"argv":["docker","rm"]}],"kept":[{"kind":"build_dir","reasons":["active job #7"],"reason_keys":["active_peerswarm_job"]},{"reason_keys":["Bad Key!"]}],"errors":[],"warnings":[],"totals":{"reclaimable_containers":1,"reclaimable_paths":1,"reclaimable_bytes":%s,"reclaimed_bytes_allocated":%s}}]}\n' "$AB" "$RM" "$C" "$C" "$NK" "$AGE" "$ACT" "$SJ" "$H" "$PJ" "$T" "$RH" "$HL" "$S" "$R" "$L" "$C" "$H" "$H" "$TB" "$TB" > "$OUT"
+printf '{"schema":1,"allow_busy":%s,"mode":"%s","cleanup_class":"%s","class":"%s","no_kache":%s,"older_than_hours":%s,"actor":"%s","session":%s,"hosts_requested":["%s"],"plan_in":%s,"generated_at_utc":"%s","peerswarm_db":"/home/someone/x/peerswarm.db","hosts":[{"host":"%s","host_lease":%s,"status":"%s","skip_reason":"%s","detail":"ticket #4 command=/home/someone/secret run","docker_present":true,"applicable_classes":["scraps","build-caches"],"present_build_caches":["kache/aarch64","sccache","jit"],"%s":[{"kind":"build_dir","cleanup_class":"%s","target":"/home/someone/Developer/x/peerswarm.state/caches/builds/wip-%s","rel":"builds/wip-%s","bytes":1000,"age_hours":5,"command":"rm -rf secret","meta":{"cwd":"/home/someone"}},{"kind":"wip_container","cleanup_class":"scraps","target":"wip-c1","bytes":0,"argv":["docker","rm"]}],"kept":[{"kind":"build_dir","reasons":["active job #7"],"reason_keys":["active_peerswarm_job"]},{"reason_keys":["Bad Key!"]}],"errors":[],"warnings":[],"totals":{"reclaimable_containers":1,"reclaimable_paths":1,"reclaimable_bytes":%s,"reclaimed_bytes_allocated":%s}}]}\n' "$AB" "$RM" "$C" "$C" "$NK" "$AGE" "$ACT" "$SJ" "$H" "$PJ" "$T" "$RH" "$HL" "$S" "$R" "$L" "$C" "$H" "$H" "$TB" "$TB" > "$OUT"
 [ "$B" = exit ] && exit 1
 case "$S" in ok|skipped|lock_busy) exit 0;; apply_timeout_deletions_unknown) exit 2;; *) exit 1;; esac
 "#;
@@ -172,20 +172,27 @@ fn every_host_lists_its_kinds_and_build_caches_always_ask_first() {
     let local = local_host(&ws);
     std::fs::create_dir_all(ws.caches_dir.join("sccache")).unwrap();
     let k = host_kinds(&ws, &local);
-    assert_eq!(keys(&k.kinds), ["scraps", "builds", "worktrees", "task-caches", "tmp", "kache", "build_caches"]);
+    assert_eq!(keys(&k.kinds), ["scraps", "builds", "worktrees", "task-caches", "tmp", "docker", "kache", "build_caches"]);
     for v in &k.kinds {
         assert_eq!(v["confirm"].as_bool(), Some(v["scope"] == "build_caches"), "{v}");
     }
     assert_eq!(k.kinds.iter().find(|v| v["key"] == "kache").unwrap()["confirm"], true, "TJ #207: kache asks first");
+    assert_eq!(k.kinds.iter().find(|v| v["key"] == "docker").unwrap()["confirm"], false, "G4: age-gated docker scope does not require build_caches confirm");
     assert_eq!(k.kinds.iter().find(|v| v["key"] == "build_caches").unwrap()["stores"], json!(["sccache"]));
     assert_eq!(k.kinds.iter().find(|v| v["key"] == "scraps").unwrap()["label"], "Containers and build leftovers");
-    // A host not looked at yet lists both remote kinds and names no stores.
+    // A host not looked at yet lists all remote kinds and names no stores.
     let m = host_kinds(&ws, "maxq");
-    assert_eq!((keys(&m.kinds), m.probed, m.kinds[1]["stores"].clone()), (vec!["scraps".to_string(), "build_caches".into()], false, Value::Null));
+    assert_eq!(
+        (keys(&m.kinds), m.probed, m.kinds.iter().find(|v| v["key"] == "build_caches").unwrap()["stores"].clone()),
+        (vec!["scraps".to_string(), "docker".into(), "build_caches".into()], false, Value::Null)
+    );
     // After a report, its own classes and stores.
     write_json(&classes_path(&ws, "kakapo"), &json!({ "applicable_classes": ["scraps"], "present_build_caches": [] })).unwrap();
     let kk = host_kinds(&ws, "kakapo");
     assert_eq!((keys(&kk.kinds), kk.probed, kk.scopes()), (vec!["scraps".to_string()], true, vec!["scraps"]));
+    write_json(&classes_path(&ws, "kakapo"), &json!({ "applicable_classes": ["scraps"], "present_build_caches": [], "docker_present": true })).unwrap();
+    let kk_dk = host_kinds(&ws, "kakapo");
+    assert_eq!((keys(&kk_dk.kinds), kk_dk.probed, kk_dk.scopes()), (vec!["scraps".to_string(), "docker".into()], true, vec!["scraps", "docker"]));
     // No engine configured: other hosts list nothing, this one only its own kinds.
     let (_t2, ws2, _c2) = scratch(false);
     assert!(host_kinds(&ws2, "maxq").kinds.is_empty());
@@ -451,7 +458,10 @@ fn the_job_runs_each_host_in_turn_and_stops_a_host_at_its_first_bad_step() {
     assert_eq!(held_tickets(&conn), 0, "every host's reservation is released");
     // The report taught the server this host's classes and stores.
     let k = host_kinds(&ws, "ostrich");
-    assert_eq!((k.probed, k.kinds[1]["stores"].clone()), (true, json!(["kache/aarch64", "sccache", "jit"])));
+    assert_eq!(
+        (k.probed, k.kinds.iter().find(|v| v["key"] == "build_caches").unwrap()["stores"].clone()),
+        (true, json!(["kache/aarch64", "sccache", "jit"]))
+    );
 }
 
 #[test]
@@ -654,7 +664,7 @@ fn the_snapshot_section_names_every_host_and_stays_small() {
         assert_eq!((v["supported"].as_bool(), v["state"].as_str()), (Some(true), Some("idle")), "{h}");
     }
     assert_eq!(s["dodo"]["in_use_holder"].as_str().unwrap().chars().count(), 80);
-    assert_eq!(s["maxq"]["scopes"], json!(["scraps", "build_caches"]));
+    assert_eq!(s["maxq"]["scopes"], json!(["scraps", "docker", "build_caches"]));
     assert!(s["maxq"].get("stores").is_none(), "not looked at yet: no store names");
     write_json(&classes_path(&ws, "kakapo"), &json!({ "applicable_classes": ["scraps", "build-caches"], "present_build_caches": ["kache/aarch64", "sccache"] })).unwrap();
     assert_eq!(snapshot_section(&ws, &conn, Ok(free_map(&ws)))["kakapo"]["stores"], json!(["kache/aarch64", "sccache"]));
@@ -1769,4 +1779,79 @@ fn one_hosts_request_lists_the_cleanup_records_once() {
     let before = listings();
     let _ = snapshot_section(&ws, &conn, Ok(free_map(&ws)));
     assert_eq!(listings() - before, 1, "the snapshot section lists the records folder once");
+}
+
+#[test]
+fn g4_docker_scope_plans_applies_between_scraps_and_build_caches() {
+    let (_tmp, ws, mut conn) = scratch(true);
+    let eng = engine(&ws);
+    let all_kinds: Vec<String> = ["kache", "build_caches", "docker", "tmp", "scraps", "builds"]
+        .iter().map(|s| s.to_string()).collect();
+    let ordered = steps(true, &all_kinds);
+    assert_eq!(
+        ordered.iter().map(|s| s.key).collect::<Vec<_>>(),
+        ["engine_scraps", "native_scraps", "engine_docker", "engine_build_caches", "native_kache"]
+    );
+    assert_eq!(host_max_run(&ordered), 8700);
+    assert!(wants_cli(&ws, None, &["docker".into()], false));
+
+    // Preview + apply `docker` scope on a remote host via the engine (`--class docker`).
+    let out = plan_path(&ws, "kakapo");
+    run_preview(&ws, &mut conn, "kakapo", &["docker".into()], 48, &eng, &actor(&ws), &out, Some(1), true, &mut |_: &[i64]| Ok(free_map(&ws))).unwrap();
+    assert!(out.exists());
+    let log_plan = engine_log(&ws);
+    assert!(log_plan.contains("--class docker") && log_plan.contains("--plan"), "{log_plan}");
+
+    let a = launched_busy(&ws, &conn, &["kakapo"], &["scraps", "docker"], "g4docker0001");
+    run_apply(&ws, &mut conn, &a, &eng, &mut |_: &[i64]| Ok(free_map(&ws))).unwrap();
+    let res = read_json(&summary_path(&ws, "kakapo", "g4docker0001")).unwrap()["result"].clone();
+    assert_eq!(res["status"], "ok", "{res}");
+    let step_keys: Vec<&str> = res["steps"].as_array().unwrap().iter().filter_map(|s| s["key"].as_str()).collect();
+    assert_eq!(step_keys, ["engine_scraps", "engine_docker"]);
+
+    // `post_batch` accepts `docker` scope without requiring `confirm: "build_caches"`.
+    let mut calls = Calls::new();
+    let mut launch = |name: &str, cmd: Vec<String>, max: u64| -> Result<i64> {
+        calls.push((name.into(), cmd, max));
+        Ok(calls.len() as i64 + 700)
+    };
+    let body = json!({ "scopes": ["scraps", "docker"], "older_than_hours": 3, "request_id": "g4batch00001" });
+    let (st, v) = post_batch(&ws, &conn, &body, None, &mut launch, &mut |_: &[i64]| Ok(free_map(&ws)));
+    assert_eq!(st, 200, "{v}");
+    assert_eq!(v["scopes"], json!(["scraps", "docker"]));
+    assert!(calls.iter().any(|(_, cmd, _)| cmd.iter().any(|a| a.contains("docker"))), "{calls:?}");
+}
+
+#[test]
+fn g7_batch_skip_busy_cleans_untargeted_sparks_under_narrowed_serving_lock() {
+    let (_tmp, ws, conn) = scratch(true);
+    let mut map = free_map(&ws);
+    // Simulate a 2-Spark serving job holding `sparks` on ostrich + dodo, leaving emu free.
+    for busy in ["ostrich", "dodo"] {
+        let e = map.get_mut(busy).unwrap();
+        e.in_use = true;
+        e.reason = Some("serving_lock_held".into());
+        e.holder = Some("claude job #99".into());
+    }
+    let mut calls = Calls::new();
+    let mut launch = |name: &str, cmd: Vec<String>, max: u64| -> Result<i64> {
+        calls.push((name.into(), cmd, max));
+        Ok(calls.len() as i64 + 800)
+    };
+    let body = json!({ "scopes": ["scraps"], "older_than_hours": 3, "request_id": "g7spark00001", "skip_busy": true });
+    let (st, v) = post_batch(&ws, &conn, &body, None, &mut launch, &mut |_: &[i64]| Ok(map.clone()));
+    assert_eq!(st, 200, "{v}");
+    let row = |h: &str| v["hosts"].as_array().unwrap().iter().find(|r| r["host"] == h).unwrap().clone();
+    assert_eq!(row("ostrich")["state"], "skipped");
+    assert_eq!(row("dodo")["state"], "skipped");
+    assert_eq!(row("emu")["state"], "queued");
+    // The idle Sparks subset job MUST run with `--allow-busy` so it does not deadlock on the coarse `sparks` lock!
+    let sparks_call = calls.iter().find(|(n, _, _)| n == "host-gc-apply-group-sparks-g7spark00001").expect("sparks group launched");
+    assert!(sparks_call.1.contains(&"emu".to_string()) && !sparks_call.1.iter().any(|a| a.contains("ostrich") || a.contains("dodo")), "{:?}", sparks_call.1);
+    assert!(sparks_call.1.contains(&"--allow-busy".to_string()), "untargeted sparks subset uses --allow-busy: {:?}", sparks_call.1);
+    assert!(read_meta(&ws, "emu", "g7spark00001").unwrap().unwrap().allow_busy);
+    // Meanwhile non-group hosts (e.g. kakapo) still respect skip_busy=true (no --allow-busy).
+    let kakapo_call = calls.iter().find(|(n, _, _)| n == "host-gc-apply-kakapo-g7spark00001").expect("kakapo launched");
+    assert!(!kakapo_call.1.contains(&"--allow-busy".to_string()), "{:?}", kakapo_call.1);
+    assert!(!read_meta(&ws, "kakapo", "g7spark00001").unwrap().unwrap().allow_busy);
 }

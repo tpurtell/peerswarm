@@ -579,3 +579,52 @@ fn swarm576_pr2_contract_host_projection_keeps_independent_fenced_holders() {
     // The injected report is unchanged; a projection is never lease authority.
     assert!(project(&ExclusiveHostsOptions::default()).hosts["maxq"].in_use);
 }
+
+#[test]
+fn g7_sparks_serving_lock_narrows_to_explicit_subset_and_fails_closed_otherwise() {
+    let (_tmp, ws) = workspace(CLUSTER_TOML);
+    let mut conn = crate::db::open_workspace_db(&ws).unwrap();
+
+    // 1. Non-exclusive `sparks` ticket targeting only ostrich,dodo via SPARK_HOSTS -> only ostrich & dodo in_use!
+    let mut t1 = Ticket::new(71, &["sparks"], true, false);
+    t1.command = "SPARK_HOSTS=ostrich,dodo ./scripts/bench/run-2spark.sh";
+    insert(&conn, &t1);
+    let rep = report(&ws, &mut conn, ExclusiveHostsOptions::default());
+    assert_eq!(reason(&rep, "ostrich"), Some(REASON_SERVING_LOCK_HELD));
+    assert_eq!(reason(&rep, "dodo"), Some(REASON_SERVING_LOCK_HELD));
+    for idle in ["emu", "kiwi", "rhea", "moa"] {
+        assert!(!rep.hosts[idle].in_use, "{idle} should be idle under 2-Spark SPARK_HOSTS=ostrich,dodo");
+    }
+
+    // 2. `--sparks emu,kiwi` also narrows strictly to emu & kiwi.
+    conn.execute("DELETE FROM resource_tickets", []).unwrap();
+    let mut t2 = Ticket::new(72, &["sparks"], true, false);
+    t2.command = "python3 scripts/bench/card.py --sparks emu,kiwi --rows 64";
+    insert(&conn, &t2);
+    let rep2 = report(&ws, &mut conn, ExclusiveHostsOptions::default());
+    assert_eq!(reason(&rep2, "emu"), Some(REASON_SERVING_LOCK_HELD));
+    assert_eq!(reason(&rep2, "kiwi"), Some(REASON_SERVING_LOCK_HELD));
+    for idle in ["ostrich", "dodo", "rhea", "moa"] {
+        assert!(!rep2.hosts[idle].in_use, "{idle} should be idle under --sparks emu,kiwi");
+    }
+
+    // 3. Dynamic variable `$SPARK_HOSTS` or unknown host fails closed to ALL 6 Sparks!
+    conn.execute("DELETE FROM resource_tickets", []).unwrap();
+    let mut t3 = Ticket::new(73, &["sparks"], true, false);
+    t3.command = "SPARK_HOSTS=$TARGET_SPARKS ./run.sh";
+    insert(&conn, &t3);
+    let rep3 = report(&ws, &mut conn, ExclusiveHostsOptions::default());
+    for h in SPARKS {
+        assert_eq!(reason(&rep3, h), Some(REASON_SERVING_LOCK_HELD), "{h} must fail closed on dynamic SPARK_HOSTS");
+    }
+
+    // 4. An explicit `--exclusive` ticket on `sparks` ALWAYS covers all 6 Sparks even if command names 2.
+    conn.execute("DELETE FROM resource_tickets", []).unwrap();
+    let mut t4 = Ticket::new(74, &["sparks"], true, true);
+    t4.command = "SPARK_HOSTS=ostrich,dodo ./run.sh";
+    insert(&conn, &t4);
+    let rep4 = report(&ws, &mut conn, ExclusiveHostsOptions::default());
+    for h in SPARKS {
+        assert_eq!(reason(&rep4, h), Some(REASON_EXCLUSIVE_HELD), "{h} must stay exclusive_held");
+    }
+}
