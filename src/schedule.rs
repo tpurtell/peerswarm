@@ -4748,7 +4748,7 @@ pub fn check_subagent_completion_wakeup_at(
         .flatten();
     let has_pacing_hint = pacing_hint.is_some();
     let mut nudge_text = format!(
-        "Subagent(s) completed while idle: {display_names}. Collect their results, advance/review/close items, and check unread mail. Send notable operator updates via `peerswarm mail send --from {peer_id} --to operator --kind chat` and file human decisions via `peerswarm ask create` (never `request_user_input*` or console-only questions)."
+        "Subagent(s) completed while idle: {display_names}. Collect their results, advance/review/close items, and check unread mail. File human decisions via `peerswarm ask create` (never `request_user_input*` or console-only questions); ping operator chat (`peerswarm mail send --from {peer_id} --to operator --kind chat`) only for major milestones or unexpected blockers, not routine job/review steps."
     );
     if let Some(ref hint) = pacing_hint {
         nudge_text.push(' ');

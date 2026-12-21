@@ -5,7 +5,7 @@ use crate::proc_util::{pids_using_path, pids_using_paths};
 use anyhow::{bail, Context, Result};
 use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -1282,6 +1282,197 @@ fn run_post_create_hook(worktree: &Path, hook: &str) -> Result<()> {
     Ok(())
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct PeerMainSyncOutcome {
+    pub peer_id: String,
+    pub updated: bool,
+    pub from_sha: Option<String>,
+    pub to_sha: Option<String>,
+    pub hook_ok: bool,
+    pub note: String,
+}
+
+fn git_rev_parse_commit(dir: &Path, rev: &str) -> Option<String> {
+    let out = Command::new("git")
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .arg("-C")
+        .arg(dir)
+        .args(["rev-parse", "--verify", "--quiet", &format!("{rev}^{{commit}}")])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let sha = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if sha.is_empty() {
+        None
+    } else {
+        Some(sha)
+    }
+}
+
+fn is_detached_head(dir: &Path) -> bool {
+    Command::new("git")
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .arg("-C")
+        .arg(dir)
+        .args(["symbolic-ref", "--quiet", "HEAD"])
+        .output()
+        .map(|o| !o.status.success())
+        .unwrap_or(false)
+}
+
+fn has_dirty_tracked_or_submodules(dir: &Path) -> bool {
+    Command::new("git")
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .arg("-C")
+        .arg(dir)
+        .args([
+            "status",
+            "--porcelain",
+            "--untracked-files=no",
+            "--ignore-submodules=none",
+        ])
+        .output()
+        .map(|o| !o.status.success() || !o.stdout.is_empty())
+        .unwrap_or(true)
+}
+
+/// Safely fast-forward clean, detached `peers/<id>/main` coordinator worktrees to the latest
+/// `origin/<integration_branch>` (or `<integration_branch>`) commit so non-master coordinators
+/// never drift onto stale `AGENTS.md` / `SKILL.md` rules across merges.
+///
+/// Fail-closed invariants:
+/// - Skips peers in `skip_busy_peers` (only touches `idle`/`waiting` coordinators).
+/// - Skips any worktree on a named branch (requires detached `HEAD`).
+/// - Skips any worktree with modified/staged tracked files or dirty submodules (untracked files
+///   are preserved, and `git checkout --detach` refuses if any untracked file would be overwritten).
+/// - Fast-forward only (`merge-base --is-ancestor HEAD target`); never rewinds or switches sideways.
+/// - Re-runs `worktrees.post_create_hook` (if configured) after checkout to keep submodules synced.
+pub fn sync_peer_main_worktrees(
+    ws: &Workspace,
+    skip_busy_peers: &HashSet<String>,
+) -> Vec<PeerMainSyncOutcome> {
+    let mut outcomes = Vec::new();
+    if !is_git_repo(&ws.repo_root) {
+        return outcomes;
+    }
+    let base_ref = resolve_base_ref(&ws.repo_root, &ws.config.project.integration_branch);
+    let Some(target_sha) = git_rev_parse_commit(&ws.repo_root, &base_ref) else {
+        return outcomes;
+    };
+
+    for peer_id in ws.config.peers.keys() {
+        let peer_main = ws.peer_main_worktree(peer_id);
+        if !peer_main.join(".git").exists() {
+            continue;
+        }
+        let Some(head_sha) = git_rev_parse_commit(&peer_main, "HEAD") else {
+            continue;
+        };
+        if head_sha == target_sha {
+            continue;
+        }
+        if skip_busy_peers.contains(peer_id) {
+            outcomes.push(PeerMainSyncOutcome {
+                peer_id: peer_id.clone(),
+                updated: false,
+                from_sha: Some(head_sha),
+                to_sha: Some(target_sha.clone()),
+                hook_ok: true,
+                note: "skipped: peer currently busy".to_string(),
+            });
+            continue;
+        }
+        if !is_detached_head(&peer_main) {
+            outcomes.push(PeerMainSyncOutcome {
+                peer_id: peer_id.clone(),
+                updated: false,
+                from_sha: Some(head_sha),
+                to_sha: Some(target_sha.clone()),
+                hook_ok: true,
+                note: "skipped: HEAD is on a named branch".to_string(),
+            });
+            continue;
+        }
+        if !is_ancestor(&ws.repo_root, &head_sha, &target_sha) {
+            outcomes.push(PeerMainSyncOutcome {
+                peer_id: peer_id.clone(),
+                updated: false,
+                from_sha: Some(head_sha),
+                to_sha: Some(target_sha.clone()),
+                hook_ok: true,
+                note: format!("skipped: HEAD is not an ancestor of {base_ref}"),
+            });
+            continue;
+        }
+        if has_dirty_tracked_or_submodules(&peer_main) {
+            outcomes.push(PeerMainSyncOutcome {
+                peer_id: peer_id.clone(),
+                updated: false,
+                from_sha: Some(head_sha),
+                to_sha: Some(target_sha.clone()),
+                hook_ok: true,
+                note: "skipped: dirty tracked files or submodules".to_string(),
+            });
+            continue;
+        }
+
+        let co = Command::new("git")
+            .arg("-C")
+            .arg(&peer_main)
+            .args(["checkout", "--detach", "--quiet", &target_sha])
+            .output();
+        match co {
+            Ok(o) if o.status.success() => {
+                let mut hook_ok = true;
+                let mut note = format!(
+                    "fast-forwarded {} -> {} ({base_ref})",
+                    &head_sha[..head_sha.len().min(10)],
+                    &target_sha[..target_sha.len().min(10)]
+                );
+                if let Some(hook) = &ws.config.worktrees.post_create_hook {
+                    if let Err(err) = run_post_create_hook(&peer_main, hook) {
+                        hook_ok = false;
+                        note.push_str(&format!("; post_create_hook warning: {err}"));
+                    }
+                }
+                outcomes.push(PeerMainSyncOutcome {
+                    peer_id: peer_id.clone(),
+                    updated: true,
+                    from_sha: Some(head_sha),
+                    to_sha: Some(target_sha.clone()),
+                    hook_ok,
+                    note,
+                });
+            }
+            Ok(o) => {
+                let stderr = String::from_utf8_lossy(&o.stderr).trim().to_string();
+                outcomes.push(PeerMainSyncOutcome {
+                    peer_id: peer_id.clone(),
+                    updated: false,
+                    from_sha: Some(head_sha),
+                    to_sha: Some(target_sha.clone()),
+                    hook_ok: false,
+                    note: format!("checkout failed: {stderr}"),
+                });
+            }
+            Err(err) => {
+                outcomes.push(PeerMainSyncOutcome {
+                    peer_id: peer_id.clone(),
+                    updated: false,
+                    from_sha: Some(head_sha),
+                    to_sha: Some(target_sha.clone()),
+                    hook_ok: false,
+                    note: format!("failed spawning git checkout: {err}"),
+                });
+            }
+        }
+    }
+
+    outcomes
+}
+
 fn validate_slug(slug: &str) -> Result<()> {
     if slug.is_empty()
         || slug.len() > 80
@@ -1362,5 +1553,103 @@ mod tests {
                 "symlinked intermediate `modules` dir must be rejected before canonicalize"
             );
         }
+    }
+
+    #[test]
+    fn test_sync_peer_main_worktrees_fast_forwards_clean_detached_and_skips_dirty_busy_or_branch() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+
+        let git = |dir: &Path, args: &[&str]| {
+            let out = Command::new("git")
+                .arg("-C")
+                .arg(dir)
+                .env("GIT_AUTHOR_NAME", "Test")
+                .env("GIT_AUTHOR_EMAIL", "test@example.com")
+                .env("GIT_COMMITTER_NAME", "Test")
+                .env("GIT_COMMITTER_EMAIL", "test@example.com")
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "git {:?} in {} failed: {}",
+                args,
+                dir.display(),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+
+        git(&repo, &["init", "-b", "dev"]);
+        std::fs::write(
+            repo.join("peerswarm.toml"),
+            "[project]\nname = \"sync-test\"\nintegration_branch = \"dev\"\nmaster = \"agy\"\n\n\
+             [peers.agy]\ncli = \"agy\"\nvendor = \"google\"\nmodel = \"m\"\n\n\
+             [peers.claude]\ncli = \"claude\"\nvendor = \"anthropic\"\nmodel = \"m\"\n\n\
+             [peers.codex]\ncli = \"codex\"\nvendor = \"openai\"\nmodel = \"m\"\n\n\
+             [peers.busy]\ncli = \"codex\"\nvendor = \"openai\"\nmodel = \"m\"\n",
+        )
+        .unwrap();
+        std::fs::write(repo.join("AGENTS.md"), "v1 rules\n").unwrap();
+        git(&repo, &["add", "."]);
+        git(&repo, &["commit", "-m", "v1"]);
+        let sha1 = git(&repo, &["rev-parse", "HEAD"]);
+
+        let ws = Workspace::load_from_root(repo.clone()).unwrap();
+        init_workspace(&ws, false).unwrap();
+
+        // Advance `dev` to v2 in root repo.
+        std::fs::write(repo.join("AGENTS.md"), "v2 rules with peerswarm ask\n").unwrap();
+        git(&repo, &["add", "AGENTS.md"]);
+        git(&repo, &["commit", "-m", "v2"]);
+        let sha2 = git(&repo, &["rev-parse", "HEAD"]);
+
+        // codex/main: clean detached + non-conflicting untracked note -> MUST fast-forward and keep note!
+        std::fs::write(ws.peer_main_worktree("codex").join("local-note.md"), "keep me\n").unwrap();
+        // claude/main: dirty tracked file -> MUST skip!
+        std::fs::write(ws.peer_main_worktree("claude").join("AGENTS.md"), "local edit\n").unwrap();
+        // agy/main: checked out on a named branch -> MUST skip!
+        git(&ws.peer_main_worktree("agy"), &["checkout", "-b", "local-work"]);
+
+        let mut busy = HashSet::new();
+        busy.insert("busy".to_string());
+
+        let outcomes = sync_peer_main_worktrees(&ws, &busy);
+        let by_peer: BTreeMap<String, PeerMainSyncOutcome> = outcomes
+            .into_iter()
+            .map(|o| (o.peer_id.clone(), o))
+            .collect();
+
+        assert!(by_peer["codex"].updated, "clean detached codex/main should fast-forward: {:?}", by_peer["codex"]);
+        assert_eq!(git(&ws.peer_main_worktree("codex"), &["rev-parse", "HEAD"]), sha2);
+        assert_eq!(
+            std::fs::read_to_string(ws.peer_main_worktree("codex").join("AGENTS.md")).unwrap(),
+            "v2 rules with peerswarm ask\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(ws.peer_main_worktree("codex").join("local-note.md")).unwrap(),
+            "keep me\n"
+        );
+
+        assert!(!by_peer["claude"].updated);
+        assert!(by_peer["claude"].note.contains("dirty"), "{:?}", by_peer["claude"]);
+        assert_eq!(git(&ws.peer_main_worktree("claude"), &["rev-parse", "HEAD"]), sha1);
+
+        assert!(!by_peer["agy"].updated);
+        assert!(by_peer["agy"].note.contains("named branch"), "{:?}", by_peer["agy"]);
+        assert_eq!(git(&ws.peer_main_worktree("agy"), &["rev-parse", "HEAD"]), sha1);
+
+        assert!(!by_peer["busy"].updated);
+        assert!(by_peer["busy"].note.contains("busy"), "{:?}", by_peer["busy"]);
+        assert_eq!(git(&ws.peer_main_worktree("busy"), &["rev-parse", "HEAD"]), sha1);
+
+        // Second pass when codex is already at sha2 -> no-op for codex (not even in outcomes).
+        let outcomes2 = sync_peer_main_worktrees(&ws, &busy);
+        assert!(
+            outcomes2.iter().all(|o| o.peer_id != "codex"),
+            "already-current peer/main should be a silent no-op"
+        );
     }
 }

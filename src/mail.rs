@@ -1070,10 +1070,10 @@ pub fn format_peer_reply_auth_footer(ws: &Workspace, msg: &MailMessage) -> Optio
 /// Compact standing reminder printed on non-empty `peerswarm mail inbox`, `peerswarm wait`
 /// mail wakes, and operator-sent `peerswarm mail read` so coordinators (especially across
 /// context compactions) never leave operator updates or human-decision prompts stranded in
-/// local terminal scrollback or interactive CLI prompt tools.
+/// local terminal scrollback or interactive CLI prompt tools, while avoiding routine chat noise.
 pub fn format_operator_comms_footer(peer_id: &str) -> String {
     format!(
-        "[operator-comms] Operator does not monitor your console: send notable results/blockers via `peerswarm mail send --from {peer_id} --to operator --kind chat`, and ALWAYS use `peerswarm ask create --from {peer_id} ...` for human decisions (never `request_user_input*`, `message_user`, or console-only questions)."
+        "[operator-comms] Operator does not monitor your console: use `peerswarm mail send --from {peer_id} --to operator --kind chat` for major milestones, unexpected blockers, or direct operator replies (skip routine job/review ticks), and ALWAYS use `peerswarm ask create --from {peer_id} ...` for human decisions (never `request_user_input*`, `message_user`, or console-only questions)."
     )
 }
 

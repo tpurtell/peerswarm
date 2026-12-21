@@ -711,6 +711,9 @@ fn collector_loop(
     let standby_check_every = Duration::from_secs(60);
     let or_usage_check_every = Duration::from_secs(300);
     let session_rotation_check_every = Duration::from_secs(300);
+    let peer_main_sync_startup_grace = Duration::from_secs(20);
+    let peer_main_sync_every = Duration::from_secs(300);
+    let peer_main_sync_running = Arc::new(AtomicBool::new(false));
 
     let started_at = Instant::now();
     let mut last_gpu = Instant::now() - gpu_every;
@@ -718,6 +721,7 @@ fn collector_loop(
     let mut last_standby_check = Instant::now() - standby_check_every;
     let mut last_or_usage_check = Instant::now() - or_usage_check_every;
     let mut last_session_rotation_check = Instant::now() - session_rotation_check_every;
+    let mut last_peer_main_sync = Instant::now() - peer_main_sync_every;
     let mut usage_retry_after: std::collections::HashMap<String, Instant> = std::collections::HashMap::new();
     let mut usage_waiting_idle: std::collections::HashMap<String, bool> = std::collections::HashMap::new();
     let mut last_mirrored_event_id: i64 = db::open_workspace_db(&ws)
@@ -1032,6 +1036,61 @@ fn collector_loop(
                             &format!("Emitted {} notice #{}: {}", n.transition, n.id, n.title),
                         );
                     }
+                }
+            }
+
+            // Keep clean, detached `peers/<id>/main` worktrees fast-forwarded to latest
+            // `origin/<integration_branch>` on a background thread so coordinators never drift
+            // onto stale `AGENTS.md` / `SKILL.md` rules without blocking the 3s collector loop.
+            if started_at.elapsed() >= peer_main_sync_startup_grace
+                && last_peer_main_sync.elapsed() >= peer_main_sync_every
+                && !peer_main_sync_running.swap(true, Ordering::AcqRel)
+            {
+                last_peer_main_sync = Instant::now();
+                let mut busy_peers: std::collections::HashSet<String> =
+                    std::collections::HashSet::new();
+                if let Ok(mut stmt) = conn.prepare(
+                    "SELECT id FROM peers WHERE status NOT IN ('idle', 'waiting')",
+                ) {
+                    if let Ok(rows) = stmt.query_map([], |r| r.get::<_, String>(0)) {
+                        for p in rows.flatten() {
+                            busy_peers.insert(p);
+                        }
+                    }
+                }
+                let ws_sync = ws.clone();
+                let flag = Arc::clone(&peer_main_sync_running);
+                let spawn_res = std::thread::Builder::new()
+                    .name("peerswarm-main-sync".to_string())
+                    .spawn(move || {
+                        struct ClearOnDrop(Arc<AtomicBool>);
+                        impl Drop for ClearOnDrop {
+                            fn drop(&mut self) {
+                                self.0.store(false, Ordering::Release);
+                            }
+                        }
+                        let _guard = ClearOnDrop(flag);
+                        for o in crate::state::sync_peer_main_worktrees(&ws_sync, &busy_peers) {
+                            if o.updated {
+                                let lvl = if o.hook_ok { "INFO" } else { "WARN" };
+                                db::append_swarm_log(
+                                    &ws_sync,
+                                    lvl,
+                                    "worktree-sync",
+                                    &format!("Synced {}/main: {}", o.peer_id, o.note),
+                                );
+                            } else if !o.hook_ok {
+                                db::append_swarm_log(
+                                    &ws_sync,
+                                    "WARN",
+                                    "worktree-sync",
+                                    &format!("{}/main sync failed: {}", o.peer_id, o.note),
+                                );
+                            }
+                        }
+                    });
+                if spawn_res.is_err() {
+                    peer_main_sync_running.store(false, Ordering::Release);
                 }
             }
 

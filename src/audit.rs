@@ -99,6 +99,40 @@ pub struct AuditHandoffHint {
 }
 
 #[derive(Debug, Clone, Serialize)]
+pub struct AuditPeerCapacity {
+    pub peer_id: String,
+    pub status: String,
+    pub schedule_state: String,
+    pub routing_status: String,
+    pub running_subagents: usize,
+    pub max_wip: usize,
+    pub running_jobs: usize,
+    pub armed_watches: usize,
+    pub burn_pct_per_hr: Option<f64>,
+    pub target_pct_per_hr: Option<f64>,
+    pub excess_pct: Option<f64>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct AuditActiveBlockedItem {
+    pub id: i64,
+    pub priority: String,
+    pub owner_peer: Option<String>,
+    pub is_active_milestone: bool,
+    pub idle_hours: f64,
+    pub open_blockers: Vec<String>,
+    pub title: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct AuditHwBottleneck {
+    /// `"queue"` (resource with queued waiters) | `"long_job"` (running job >= stale_wip_hours)
+    pub kind: String,
+    pub label: String,
+    pub detail: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
 pub struct BoardAuditReport {
     pub generated_at: String,
     pub stale_wip_hours: u64,
@@ -113,6 +147,9 @@ pub struct BoardAuditReport {
     pub orphaned_reviews: Vec<AuditOrphanedReview>,
     pub aged_or_unlinked: Vec<AuditAgedItem>,
     pub handoff_candidates: Vec<AuditHandoffHint>,
+    pub peer_capacity: Vec<AuditPeerCapacity>,
+    pub active_blocked_deps: Vec<AuditActiveBlockedItem>,
+    pub hw_bottlenecks: Vec<AuditHwBottleneck>,
     pub drift_score: usize,
     pub drift_triggers_poke: bool,
     pub drift_reasons: Vec<String>,
@@ -429,8 +466,13 @@ pub fn audit_board_at(
     let mut in_progress_stale_landed = Vec::new();
     let mut in_progress_parked = Vec::new();
     let mut contradictory_blocked = Vec::new();
+    let mut active_blocked_deps: Vec<AuditActiveBlockedItem> = Vec::new();
     let mut orphaned_reviews = Vec::new();
     let mut aged_or_unlinked = Vec::new();
+    let item_meta_by_id: HashMap<i64, (&str, Option<&str>)> = items
+        .iter()
+        .map(|it| (it.id, (it.status.as_str(), it.owner_peer.as_deref())))
+        .collect();
 
     // Also track candidate items for surplus-capacity handoff hints.
     let mut handoff_pool: Vec<(&RawBoardItem, usize, f64)> = Vec::new();
@@ -641,6 +683,32 @@ pub fn audit_board_at(
                     title: compact_snippet(ws, &it.title, 84),
                 });
             }
+        } else if it.status == "blocked"
+            && !open_blockers.is_empty()
+            && !item_is_externally_blocked(&it.labels)
+        {
+            let mut sorted_b = open_blockers.to_vec();
+            sorted_b.sort();
+            sorted_b.dedup();
+            let blocker_tags: Vec<String> = sorted_b
+                .into_iter()
+                .map(|bid| {
+                    if let Some((bst, bown)) = item_meta_by_id.get(&bid) {
+                        format!("#{bid}({bst}|{})", bown.unwrap_or("unassigned"))
+                    } else {
+                        format!("#{bid}")
+                    }
+                })
+                .collect();
+            active_blocked_deps.push(AuditActiveBlockedItem {
+                id: it.id,
+                priority: it.priority.clone(),
+                owner_peer: it.owner_peer.clone(),
+                is_active_milestone,
+                idle_hours: r1(idle_hours),
+                open_blockers: blocker_tags,
+                title: compact_snippet(ws, &it.title, 84),
+            });
         }
 
         // 4. Orphaned `review` items (no open reviews and no open merges for >= 1h)
@@ -709,10 +777,13 @@ pub fn audit_board_at(
         }
     }
 
-    // 6. Capacity-mismatch handoff hints (using live multi-account pool budgets + subagent counts)
+    // 6. Capacity-mismatch handoff hints & live peer capacity snapshot
     let mut handoff_candidates = Vec::new();
+    let mut peer_capacity: Vec<AuditPeerCapacity> = Vec::new();
     if let Ok(budget) = usage::compute_budget_report(ws, conn) {
         let mut sub_counts: HashMap<String, usize> = HashMap::new();
+        let mut job_counts: HashMap<String, usize> = HashMap::new();
+        let mut watch_counts: HashMap<String, usize> = HashMap::new();
         for peer_id in ws.config.peers.keys() {
             let subs: i64 = conn
                 .query_row(
@@ -722,6 +793,22 @@ pub fn audit_board_at(
                 )
                 .unwrap_or(0);
             sub_counts.insert(peer_id.clone(), subs.max(0) as usize);
+            let rjobs: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM jobs WHERE peer_id = ?1 AND status IN ('running', 'queued')",
+                    params![peer_id],
+                    |r| r.get(0),
+                )
+                .unwrap_or(0);
+            job_counts.insert(peer_id.clone(), rjobs.max(0) as usize);
+            let watches: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM wake_watches WHERE peer_id = ?1 AND status = 'armed'",
+                    params![peer_id],
+                    |r| r.get(0),
+                )
+                .unwrap_or(0);
+            watch_counts.insert(peer_id.clone(), watches.max(0) as usize);
         }
 
         let mut constrained_peers: HashMap<String, String> = HashMap::new();
@@ -736,9 +823,24 @@ pub fn audit_board_at(
                 .map(|b| b.routing_status.as_str())
                 .unwrap_or("FULL");
             let subs = sub_counts.get(peer_id).copied().unwrap_or(0);
-            let excess = pb
-                .and_then(|b| b.pacing.as_ref())
+            let rjobs = job_counts.get(peer_id).copied().unwrap_or(0);
+            let watches = watch_counts.get(peer_id).copied().unwrap_or(0);
+            let pacing = pb.and_then(|b| b.pacing.as_ref());
+            let excess = pacing
                 .and_then(|p| p.projected_excess_above_reserve_pct.or(p.pool_pace_delta_pct));
+            peer_capacity.push(AuditPeerCapacity {
+                peer_id: peer_id.clone(),
+                status: rec.status.clone(),
+                schedule_state: rec.schedule_state.clone(),
+                routing_status: rs.to_string(),
+                running_subagents: subs,
+                max_wip,
+                running_jobs: rjobs,
+                armed_watches: watches,
+                burn_pct_per_hr: pacing.and_then(|p| p.actual_rate_pct_per_hr),
+                target_pct_per_hr: pacing.and_then(|p| p.target_rate_pct_per_hr),
+                excess_pct: excess,
+            });
 
             if rec.schedule_state != "active" {
                 constrained_peers.insert(peer_id.clone(), format!("schedule={}", rec.schedule_state));
@@ -798,7 +900,131 @@ pub fn audit_board_at(
         }
     }
 
+    // 7. Hardware queue jams & long-running jobs (so periodic sweeps spot stale GPU hogs)
+    let mut hw_bottlenecks: Vec<AuditHwBottleneck> = Vec::new();
+    {
+        let mut q_by_res: HashMap<String, (usize, f64, BTreeSet<String>)> = HashMap::new();
+        if let Ok(mut stmt) = conn.prepare(
+            "SELECT resources_json, owner, created_at FROM resource_tickets WHERE state = 'queued'",
+        ) {
+            if let Ok(rows) = stmt.query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                ))
+            }) {
+                for (res_json, owner, created_at) in rows.flatten() {
+                    let age_mins = parse_ts(&created_at)
+                        .map(|dt| ((now - dt).num_seconds().max(0) as f64) / 60.0)
+                        .unwrap_or(0.0);
+                    let res_list: Vec<String> =
+                        serde_json::from_str(&res_json).unwrap_or_default();
+                    for res in res_list {
+                        let entry = q_by_res
+                            .entry(res)
+                            .or_insert_with(|| (0, 0.0, BTreeSet::new()));
+                        entry.0 += 1;
+                        if age_mins > entry.1 {
+                            entry.1 = age_mins;
+                        }
+                        let owner_short = owner.split('@').next().unwrap_or(&owner).to_string();
+                        entry.2.insert(owner_short);
+                    }
+                }
+            }
+        }
+        let mut q_vec: Vec<(String, usize, f64, BTreeSet<String>)> = q_by_res
+            .into_iter()
+            .map(|(r, (c, age, owners))| (r, c, age, owners))
+            .collect();
+        q_vec.sort_by(|a, b| {
+            b.1.cmp(&a.1)
+                .then_with(|| b.2.partial_cmp(&a.2).unwrap_or(std::cmp::Ordering::Equal))
+                .then_with(|| a.0.cmp(&b.0))
+        });
+        for (res, cnt, oldest_mins, owners) in q_vec.into_iter().take(8) {
+            let owners_str: Vec<String> = owners.into_iter().collect();
+            hw_bottlenecks.push(AuditHwBottleneck {
+                kind: "queue".to_string(),
+                label: res,
+                detail: format!(
+                    "{cnt} queued (oldest {:.0}m; waiters: {})",
+                    oldest_mins.round(),
+                    owners_str.join(", ")
+                ),
+            });
+        }
+
+        let mut long_jobs: Vec<(f64, i64, String, String)> = Vec::new();
+        if let Ok(mut stmt) = conn.prepare(
+            "SELECT id, name, peer_id, item_id, host, locks_json, started_at
+             FROM jobs WHERE status = 'running' AND started_at IS NOT NULL",
+        ) {
+            if let Ok(rows) = stmt.query_map([], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, Option<String>>(2)?,
+                    r.get::<_, Option<i64>>(3)?,
+                    r.get::<_, String>(4)?,
+                    r.get::<_, String>(5)?,
+                    r.get::<_, String>(6)?,
+                ))
+            }) {
+                for (jid, name, peer, item_id, host, locks_json, started_at) in rows.flatten() {
+                    let age_h = parse_ts(&started_at)
+                        .map(|dt| ((now - dt).num_seconds().max(0) as f64) / 3600.0)
+                        .unwrap_or(0.0);
+                    if age_h >= stale_wip_hours as f64 {
+                        let locks: Vec<String> =
+                            serde_json::from_str(&locks_json).unwrap_or_default();
+                        let lock_str = if locks.is_empty() {
+                            "no-locks".to_string()
+                        } else {
+                            locks.join(",")
+                        };
+                        let item_tag = item_id.map(|i| format!(" item=#{i}")).unwrap_or_default();
+                        long_jobs.push((
+                            age_h,
+                            jid,
+                            format!("#{jid} '{}'", compact_snippet(ws, &name, 42)),
+                            format!(
+                                "peer={}{} host={} locks=[{}] running {:.1}h",
+                                peer.as_deref().unwrap_or("-"),
+                                item_tag,
+                                host,
+                                lock_str,
+                                r1(age_h)
+                            ),
+                        ));
+                    }
+                }
+            }
+        }
+        long_jobs.sort_by(|a, b| {
+            b.0.partial_cmp(&a.0)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| a.1.cmp(&b.1))
+        });
+        for (_, _, label, detail) in long_jobs.into_iter().take(8) {
+            hw_bottlenecks.push(AuditHwBottleneck {
+                kind: "long_job".to_string(),
+                label,
+                detail,
+            });
+        }
+    }
+
     // Deterministic ordering for every bucket
+    peer_capacity.sort_by(|a, b| a.peer_id.cmp(&b.peer_id));
+    active_blocked_deps.sort_by(|a, b| {
+        b.is_active_milestone
+            .cmp(&a.is_active_milestone)
+            .then_with(|| priority_rank(&a.priority).cmp(&priority_rank(&b.priority)))
+            .then_with(|| b.idle_hours.partial_cmp(&a.idle_hours).unwrap_or(std::cmp::Ordering::Equal))
+            .then_with(|| a.id.cmp(&b.id))
+    });
     stalled_bottlenecks.sort_by(|a, b| {
         b.is_active_milestone
             .cmp(&a.is_active_milestone)
@@ -949,6 +1175,9 @@ pub fn audit_board_at(
         orphaned_reviews,
         aged_or_unlinked,
         handoff_candidates,
+        peer_capacity,
+        active_blocked_deps,
+        hw_bottlenecks,
         drift_score,
         drift_triggers_poke,
         drift_reasons,
@@ -957,6 +1186,13 @@ pub fn audit_board_at(
 }
 
 pub fn format_board_audit_text(rep: &BoardAuditReport) -> String {
+    format_board_audit_text_with_options(rep, true)
+}
+
+pub fn format_board_audit_text_with_options(
+    rep: &BoardAuditReport,
+    include_parallelization_audit: bool,
+) -> String {
     let mut out = String::new();
     let c = &rep.counts;
     out.push_str(&format!(
@@ -1141,6 +1377,68 @@ pub fn format_board_audit_text(rep: &BoardAuditReport) -> String {
         }
     }
 
+    if include_parallelization_audit && !rep.peer_capacity.is_empty() {
+        out.push_str("\n### Peer Capacity & Pace\n");
+        for p in &rep.peer_capacity {
+            let pace = match (p.burn_pct_per_hr, p.target_pct_per_hr) {
+                (Some(b), Some(t)) => format!("burn {b:.2}/{t:.2}%/h"),
+                _ => "burn -".to_string(),
+            };
+            let excess = p
+                .excess_pct
+                .map(|e| format!(" excess {e:+.1}%"))
+                .unwrap_or_default();
+            out.push_str(&format!(
+                "- `{}` [{}|{}|{}] subs={}/{} jobs={} watches={} ({}{})\n",
+                p.peer_id,
+                p.status,
+                p.schedule_state,
+                p.routing_status,
+                p.running_subagents,
+                p.max_wip,
+                p.running_jobs,
+                p.armed_watches,
+                pace,
+                excess
+            ));
+        }
+    }
+
+    if include_parallelization_audit && !rep.hw_bottlenecks.is_empty() {
+        out.push_str(&format!(
+            "\n### Hardware Queue Jams & Long-Running Jobs ({})\n",
+            rep.hw_bottlenecks.len()
+        ));
+        for h in &rep.hw_bottlenecks {
+            let tag = if h.kind == "queue" { "queue" } else { "job" };
+            out.push_str(&format!("- [{}] {}: {}\n", tag, h.label, h.detail));
+        }
+    }
+
+    if include_parallelization_audit && !rep.active_blocked_deps.is_empty() {
+        out.push_str(&format!(
+            "\n### Active Blocked Items — Check Dev-Time vs Runtime-Time Deps ({})\n",
+            rep.active_blocked_deps.len()
+        ));
+        for b in rep.active_blocked_deps.iter().take(10) {
+            out.push_str(&format!(
+                "- #{} [{}|owner={}|idle {:.1}h] waits on {}: {}\n",
+                b.id,
+                b.priority,
+                b.owner_peer.as_deref().unwrap_or("unassigned"),
+                b.idle_hours,
+                b.open_blockers.join(", "),
+                b.title
+            ));
+        }
+        if rep.active_blocked_deps.len() > 10 {
+            out.push_str(&format!(
+                "  _(+{} more blocked items — run `peerswarm audit`)_\n",
+                rep.active_blocked_deps.len() - 10
+            ));
+        }
+    }
+
     if rep.drift_score == 0 && rep.aged_or_unlinked.is_empty() && rep.handoff_candidates.is_empty() {
         out.push_str("\nBoard hygiene is clean — no drift detected.\n");
     }
@@ -1217,8 +1515,23 @@ pub fn evaluate_board_audit_poke_at(
 
     let report = audit_board_at(ws, conn, now, None)?;
 
-    // Decide whether a data-driven drift poke or activity-gated periodic sweep is due.
-    let drift_due = if cfg.board_audit_drift_cooldown_mins > 0 && report.drift_triggers_poke {
+    // Decide whether an activity-gated periodic sweep or data-driven drift poke is due.
+    // Prefer Periodic when both are due simultaneously (Periodic is a superset of Drift and
+    // refreshes the drift fingerprint, avoiding back-to-back Drift + Periodic double pokes).
+    let churn_events = count_board_churn_since(conn, &last_periodic_s);
+    let periodic_due = if cfg.board_audit_periodic_hours > 0 {
+        let elapsed_ok = parse_ts(&last_periodic_s)
+            .map(|dt| (now - dt).num_seconds() >= (cfg.board_audit_periodic_hours as i64) * 3600)
+            .unwrap_or(false);
+        elapsed_ok && churn_events >= cfg.board_audit_min_churn_events
+    } else {
+        false
+    };
+
+    let drift_due = if !periodic_due
+        && cfg.board_audit_drift_cooldown_mins > 0
+        && report.drift_triggers_poke
+    {
         let cd_ok = get_meta(conn, META_LAST_DRIFT_AT)
             .as_deref()
             .and_then(parse_ts)
@@ -1230,20 +1543,10 @@ pub fn evaluate_board_audit_poke_at(
         false
     };
 
-    let churn_events = count_board_churn_since(conn, &last_periodic_s);
-    let periodic_due = if !drift_due && cfg.board_audit_periodic_hours > 0 {
-        let elapsed_ok = parse_ts(&last_periodic_s)
-            .map(|dt| (now - dt).num_seconds() >= (cfg.board_audit_periodic_hours as i64) * 3600)
-            .unwrap_or(false);
-        elapsed_ok && churn_events >= cfg.board_audit_min_churn_events
-    } else {
-        false
-    };
-
-    let trigger = if drift_due {
-        BoardAuditPokeTrigger::Drift
-    } else if periodic_due {
+    let trigger = if periodic_due {
         BoardAuditPokeTrigger::Periodic
+    } else if drift_due {
+        BoardAuditPokeTrigger::Drift
     } else {
         return Ok(None);
     };
@@ -1304,19 +1607,25 @@ pub fn evaluate_board_audit_poke_at(
                 "Zero-token SQLite board audit detected drift: **{}**.\n\n",
                 report.drift_reasons.join("; ")
             ));
+            body.push_str(&format_board_audit_text_with_options(&report, false));
+            body.push_str("\n### Suggested quick actions (1 short turn)\n");
+            body.push_str("1. **Unblock/kick stalled bottlenecks** first (`peerswarm item update` / reassign or nudge owner).\n");
+            body.push_str("2. **Fix phase contradictions**: move items with open merges/reviews to `review`, open blockers to `blocked`, landed items to `done`, and truly parked `in_progress` items back to `open` (keeping owners/branches/comments intact).\n");
+            body.push_str("3. **Audit dependency links & surplus handoffs**: link any missing `item dep add` edges (or tag external holds with `external`) and rebalance unpinned high-priority items onto surplus peers (`peerswarm audit` anytime).\n");
         }
         BoardAuditPokeTrigger::Periodic => {
             body.push_str(&format!(
-                "Activity-gated {}h PM sweep ({} item/merge updates since last sweep). Review the deterministic snapshot below, plus a quick semantic check for missing dependency edges, obsolete tickets, milestone priorities, and surplus-capacity handoffs.\n\n",
+                "Activity-gated {}h PM, dependency & parallelization sweep ({} item/merge updates since last sweep). Review the live snapshot below to remove false blockers, clear hardware jams, and keep every peer productively utilized.\n\n",
                 cfg.board_audit_periodic_hours, churn_events
             ));
+            body.push_str(&format_board_audit_text_with_options(&report, true));
+            body.push_str("\n### Suggested PM & parallelization audit (1 focused turn)\n");
+            body.push_str("1. **Eliminate dev-time vs runtime-time false blockers**: inspect `Active Blocked Items` above — if pure-CPU design, Rust/CuTe coding, or unit tests are blocked on a multi-hour encode, GPU qualification, or merge landing, split out parallelizable prep or remove over-strict `item dep` edges so peers can develop in parallel.\n");
+            body.push_str("2. **Clear hardware queue jams & stale long-running jobs**: inspect `Hardware Queue Jams & Long-Running Jobs` (`peerswarm resource status`) — if superseded, redundant, or low-priority multi-hour jobs are holding or queuing RTX/Spark locks, file `peerswarm ask create` to stop/re-prioritize them or shift work onto free off-grid/CPU lanes.\n");
+            body.push_str("3. **Fix phase & blocker contradictions**: unblock cleared `blocked` items, move items with open merges/reviews to `review`, open blockers to `blocked`, landed items to `done`, and truly parked `in_progress` items back to `open`.\n");
+            body.push_str("4. **Rebalance peer capacity & pace**: check `Peer Capacity & Pace` above — if any peer has low `subs` or burn well below target while backlog is open, assign, split, or rebalance clean independent work (`peerswarm audit` anytime).\n");
         }
     }
-    body.push_str(&format_board_audit_text(&report));
-    body.push_str("\n### Suggested quick actions (1 short turn)\n");
-    body.push_str("1. **Unblock/kick stalled bottlenecks** first (`peerswarm item update` / reassign or nudge owner).\n");
-    body.push_str("2. **Fix phase contradictions**: move items with open merges/reviews to `review`, open blockers to `blocked`, landed items to `done`, and truly parked `in_progress` items back to `open` (keeping owners/branches/comments intact).\n");
-    body.push_str("3. **Audit dependency links & surplus handoffs**: link any missing `item dep add` edges (or tag external holds with `external`) and rebalance unpinned high-priority items onto surplus peers (`peerswarm audit` anytime).\n");
 
     let sent = mail::send_mail(
         ws,
@@ -1863,5 +2172,84 @@ model = "gpt-6.2-sol"
         assert!(!rep.drift_triggers_poke, "deferred v10 bottleneck must not trigger fast drift poke");
         assert_eq!(rep.drift_score, 0);
         assert!(format_board_audit_text(&rep).contains("ms:v10 deferred"));
+    }
+
+    #[test]
+    fn periodic_audit_surfaces_capacity_active_blockers_hw_jams_and_preempts_duplicate_drift() {
+        let (_dir, ws, conn) = test_ws_and_db();
+        let t0 = Utc::now();
+        let iso = |dt: DateTime<Utc>| dt.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let reset_far = iso(t0 + ChronoDuration::hours(120));
+        for p in ["agy", "claude", "codex"] {
+            conn.execute(
+                "UPDATE accounts SET weekly_remaining_pct=80.0, weekly_resets_at=?1, last_checked_at=?2 WHERE peer_id=?3",
+                params![reset_far, iso(t0), p],
+            )
+            .unwrap();
+        }
+        // Seed periodic baseline at t0.
+        assert!(evaluate_board_audit_poke_at(&ws, &conn, t0).unwrap().is_none());
+
+        let t_due = t0 + ChronoDuration::hours(7);
+        let t_stale = iso(t_due - ChronoDuration::hours(6));
+        // Create both drift (stalled bottleneck #800 blocking #801 & #802) AND >=3 updates so BOTH
+        // periodic_due and drift_due are true at t_due!
+        conn.execute(
+            "INSERT INTO items (id, title, kind, status, priority, tier, owner_peer, labels, created_at, updated_at)
+             VALUES (800, 'Long encode blocker', 'task', 'open', 'p1', 'standard', 'claude', '', ?1, ?1),
+                    (801, 'Pure CPU reader blocked on encode', 'feature', 'blocked', 'p1', 'standard', 'agy', '', ?1, ?1),
+                    (802, 'Downstream integration blocked on encode', 'task', 'blocked', 'p2', 'standard', 'codex', '', ?1, ?1)",
+            params![t_stale],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO item_deps (blocker_id, blocked_id) VALUES (800, 801), (800, 802)",
+            [],
+        )
+        .unwrap();
+        // Add a queued hardware lock ticket + a 6h-old running GPU job.
+        conn.execute(
+            "INSERT INTO resource_tickets (resources_json, exclusive, is_gate, state, pid, pid_start_ticks, owner, command, max_run_secs, stop_grace_secs, created_at)
+             VALUES ('[\"gpu0\"]', 0, 0, 'queued', 1234, 0, 'codex@raptor', 'bench', 3600, 30, ?1),
+                    ('[\"gpu0\"]', 0, 0, 'queued', 1235, 0, 'claude@raptor', 'duel', 3600, 30, ?1)",
+            params![iso(t_due - ChronoDuration::minutes(45))],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO jobs (name, unit_name, host, peer_id, item_id, workdir, locks_json, command, log_path, exit_file, status, started_at)
+             VALUES ('legacy-duel-rerun', 'u1', 'local', 'claude', 800, '/tmp', '[\"gpu0\"]', 'run', '/tmp/l', '/tmp/e', 'running', ?1)",
+            params![t_stale],
+        )
+        .unwrap();
+
+        let poke = evaluate_board_audit_poke_at(&ws, &conn, t_due)
+            .unwrap()
+            .expect("periodic sweep must fire when both periodic and drift are due");
+        assert_eq!(
+            poke.trigger,
+            BoardAuditPokeTrigger::Periodic,
+            "Periodic must preempt Drift when both are due so master isn't double-poked"
+        );
+        assert_eq!(poke.report.peer_capacity.len(), 3);
+        assert_eq!(poke.report.active_blocked_deps.len(), 2);
+        assert!(poke.report.hw_bottlenecks.iter().any(|h| h.kind == "queue" && h.label == "gpu0"));
+        assert!(poke.report.hw_bottlenecks.iter().any(|h| h.kind == "long_job" && h.label.contains("legacy-duel-rerun")));
+
+        let msg_body: String = conn
+            .query_row("SELECT body FROM messages WHERE id = ?1", params![poke.mail_id], |r| r.get(0))
+            .unwrap();
+        assert!(msg_body.contains("### Peer Capacity & Pace"), "{msg_body}");
+        assert!(msg_body.contains("### Hardware Queue Jams & Long-Running Jobs"), "{msg_body}");
+        assert!(msg_body.contains("### Active Blocked Items — Check Dev-Time vs Runtime-Time Deps"), "{msg_body}");
+        assert!(msg_body.contains("dev-time vs runtime-time false blockers"), "{msg_body}");
+
+        // Acking the periodic sweep must NOT immediately trigger a duplicate Drift poke!
+        conn.execute("UPDATE messages SET acked_at = ?1 WHERE id = ?2", params![iso(t_due), poke.mail_id]).unwrap();
+        assert!(
+            evaluate_board_audit_poke_at(&ws, &conn, t_due + ChronoDuration::seconds(30))
+                .unwrap()
+                .is_none(),
+            "periodic sweep already covered current drift fingerprint; no back-to-back drift poke"
+        );
     }
 }
