@@ -2232,6 +2232,14 @@ capacity = 1
         .status()
         .unwrap();
     assert_eq!(no_bf.code(), Some(75), "(d) --no-backfill must NOT backfill");
+    let policy: i64 = conn
+        .query_row(
+            "SELECT no_backfill FROM resource_tickets WHERE owner = 'no-bf-test'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(policy, 1);
 
     q_gpu0_head.terminate_and_wait();
     q_kakapo_head.terminate_and_wait();

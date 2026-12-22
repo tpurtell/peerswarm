@@ -624,6 +624,7 @@ pub struct HolderSummary {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct QueueSummary {
+    pub no_backfill: bool,
     pub seq: i64,
     pub resources: Vec<String>,
     pub exclusive: bool,
@@ -1304,6 +1305,7 @@ pub fn resource_status(ws: &Workspace, conn: &mut Connection) -> Result<Resource
                 });
             } else if t.state == "queued" {
                 queued.push(QueueSummary {
+                    no_backfill: t.no_backfill,
                     seq: t.seq,
                     resources: t.resources.clone(),
                     exclusive: t.exclusive,
@@ -1734,7 +1736,7 @@ pub fn acquire_ticket_with_meta_deadline(
                             rec_branch,
                             rec_sha,
                             now_iso(),
-                            no_backfill
+                            if no_backfill { 1 } else { 0 }
                         ],
                     )?;
                     let seq = tx.last_insert_rowid();
@@ -2644,6 +2646,7 @@ fn evaluate_grant_eligibility_core(
                         released_at: None,
                     });
                 new_held.state = "held".to_string();
+                new_held.no_backfill = no_backfill;
                 new_held.release_by_epoch = release_by;
                 new_held.backfilled_ahead_of = backfilled_ahead_of;
                 held_after.push(new_held);
@@ -7012,7 +7015,7 @@ fn map_ticket(r: &rusqlite::Row<'_>) -> rusqlite::Result<ResourceTicket> {
         created_at: r.get(20)?,
         granted_at: r.get(21)?,
         released_at: r.get(22)?,
-        no_backfill: r.get(23)?,
+        no_backfill: r.get::<_, i64>(23)? != 0,
     })
 }
 
@@ -7380,7 +7383,7 @@ capacity = 3
                 false,
                 10,
                 Some(60),
-                false,
+                true,
                 5,
                 "fifo-waiter",
                 "cmd-waiter",
@@ -7408,6 +7411,11 @@ capacity = 3
             thread::sleep(Duration::from_millis(20));
         };
         assert_eq!(waiter_seq, 2);
+        {
+            let tx = locker.transaction().unwrap();
+            let queued = load_tickets_by_state_in_tx(&tx, "queued").unwrap();
+            assert!(queued.iter().any(|t| t.seq == waiter_seq && t.no_backfill));
+        }
 
         // Insert a newer queued ticket #3 behind ticket #2 to prove FIFO order is never lost.
         locker
@@ -10432,6 +10440,11 @@ capacity = 3
         // #20 fits before #10. Only protect its early start if it can actually take it.
         for disabled in [false, true] {
             queued[1].no_backfill = disabled;
+            let older_grant = evaluate_grant_eligibility_at(
+                &ws, 20, &["gpu0".into()], false, false, Some(600), disabled, 80,
+                &HashSet::new(), &held, &queued, &allocs, now,
+            );
+            assert_eq!(older_grant.is_some(), !disabled);
             let expected = disabled.then_some(release as i64);
             // Status describes a new arrival, so take the snapshot before #30 joins.
             let status = compute_hol_blockers(&ws, &held, &queued[..2], &allocs, now);
@@ -10442,6 +10455,18 @@ capacity = 3
             );
             assert_eq!(grant.is_some(), disabled);
         }
+
+        // Remove #10. FIFO-only #20 is genuinely grantable and must keep priority.
+        assert!(queued[1].no_backfill);
+        let fifo = &queued[1..];
+        assert!(evaluate_grant_eligibility_at(
+            &ws, 20, &["gpu0".into()], false, false, Some(600), true, 80,
+            &HashSet::new(), &held, fifo, &allocs, now,
+        ).is_some());
+        assert!(evaluate_grant_eligibility_at(
+            &ws, 30, &["gpu0".into()], false, false, Some(60), false, 80,
+            &HashSet::new(), &held, fifo, &allocs, now,
+        ).is_none());
     }
 
     #[test]
@@ -10849,6 +10874,7 @@ capacity = 3
             }
         }
 
+        let mut policy_rng = Rng(0x1125);
         let (_tmp, ws) = make_swarm876_workspace();
         let combos: &[&[&str]] = &[
             &["gpu0"],
@@ -10925,7 +10951,7 @@ capacity = 3
                     _ => Some(2400),
                 };
                 let excl = rng.range(12) == 0;
-                queued.push(make_ticket(
+                let mut ticket = make_ticket(
                     (100 + i) as i64,
                     res,
                     excl,
@@ -10934,7 +10960,9 @@ capacity = 3
                     max_run,
                     80,
                     None,
-                ));
+                );
+                ticket.no_backfill = policy_rng.range(2) == 0;
+                queued.push(ticket);
             }
 
             let hol = compute_hol_blockers(&ws, &held, &queued, &allocs, now);
@@ -11059,6 +11087,8 @@ capacity = 3
             poll_older_first: bool,
         ) -> HashMap<i64, f64> {
             let mut rng = Rng(seed);
+            // Match older policies in both arms without changing the workload stream.
+            let mut policy_rng = Rng(seed ^ 0x1125);
             let t0 = 1_800_000_000.0;
             let mut now = t0;
             let mut held: Vec<ResourceTicket> = Vec::new();
@@ -11127,6 +11157,7 @@ capacity = 3
                     None,
                 );
                 qt.is_gate = job.is_gate;
+                qt.no_backfill = policy_rng.range(2) == 0;
                 queued.push(qt);
                 meta.insert(job.seq, job.clone());
             }
@@ -11164,7 +11195,7 @@ capacity = 3
                             max_run,
                             stop_grace: 80,
                         };
-                        queued.push(make_ticket(
+                        let mut ticket = make_ticket(
                             yseq,
                             &[yres],
                             false,
@@ -11173,7 +11204,9 @@ capacity = 3
                             max_run.map(|m| m as i64),
                             80,
                             None,
-                        ));
+                        );
+                        ticket.no_backfill = policy_rng.range(2) == 0;
+                        queued.push(ticket);
                         meta.insert(yseq, yjob);
                     }
                 }
@@ -11190,6 +11223,7 @@ capacity = 3
                         let Some(job) = meta.get(&cand_seq).cloned() else {
                             continue;
                         };
+                        let no_backfill = queued.iter().find(|t| t.seq == cand_seq).unwrap().no_backfill;
                         if let Some((chosen, bf, rel_by)) = evaluate_grant_eligibility_at(
                             ws,
                             cand_seq,
@@ -11197,7 +11231,7 @@ capacity = 3
                             job.exclusive,
                             job.is_gate,
                             job.max_run,
-                            false,
+                            no_backfill,
                             job.stop_grace,
                             &HashSet::new(),
                             &held,
@@ -11219,6 +11253,7 @@ capacity = 3
                                 rel_by,
                             );
                             ht.is_gate = job.is_gate;
+                            ht.no_backfill = no_backfill;
                             ht.backfilled_ahead_of = bf;
                             let end_t = rel_by.unwrap_or(now + job.duration);
                             held.push(ht);

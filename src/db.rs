@@ -2707,33 +2707,7 @@ mod token_rollup_migration_tests {
         assert!(err.contains("missing expected trigger 'trg_token_rollup_update'"), "{err}");
     }
 
-    #[test]
-    fn v29_migration_preserves_legacy_backfill_policy() {
-        let tmp = tempfile::tempdir().unwrap();
-        let path = tmp.path().join("legacy.db");
-        {
-            let conn = open_db(&path).unwrap();
-            conn.execute_batch(
-                "DROP TRIGGER trg_schema_meta_no_downgrade_insert;
-                 DROP TRIGGER trg_schema_meta_no_downgrade_update;
-                 ALTER TABLE resource_tickets DROP COLUMN no_backfill;
-                 UPDATE schema_meta SET value = '28' WHERE key = 'version';
-                 INSERT INTO resource_tickets (resources_json, state, pid, pid_start_ticks, created_at)
-                 VALUES ('[]', 'queued', 1, 1, CURRENT_TIMESTAMP);",
-            )
-            .unwrap();
-            conn.execute_batch(VERSION_GUARD_TRIGGERS_SQL).unwrap();
-        }
-        let conn = open_db(&path).unwrap();
-        assert_eq!(get_meta(&conn, "version").as_deref(), Some(SCHEMA_VERSION));
-        let disabled: bool = conn
-            .query_row("SELECT no_backfill FROM resource_tickets", [], |r| r.get(0))
-            .unwrap();
-        assert!(!disabled);
-    }
-
-    #[test]
-    fn v28_migration_adds_resource_tickets_fence_reason_to_v27_db() {
+    fn ticket_upgrade_workspace() -> (tempfile::TempDir, Workspace) {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path().join("repo");
         std::fs::create_dir_all(&root).unwrap();
@@ -2741,7 +2715,7 @@ mod token_rollup_migration_tests {
             root.join("peerswarm.toml"),
             r#"
 [project]
-name = "v27-upgrade-test"
+name = "ticket-upgrade-test"
 master = "agy"
 
 [peers.agy]
@@ -2758,6 +2732,49 @@ capacity = 1
         )
         .unwrap();
         let ws = Workspace::discover(Some(&root)).unwrap();
+        (tmp, ws)
+    }
+
+    #[test]
+    fn v29_migration_preserves_legacy_backfill_policy() {
+        let (_tmp, ws) = ticket_upgrade_workspace();
+        let path = ws.db_path.clone();
+        {
+            let conn = open_db(&path).unwrap();
+            conn.execute_batch(
+                "DROP TRIGGER trg_schema_meta_no_downgrade_insert;
+                 DROP TRIGGER trg_schema_meta_no_downgrade_update;
+                 ALTER TABLE resource_tickets DROP COLUMN no_backfill;
+                 UPDATE schema_meta SET value = '28' WHERE key = 'version';",
+            )
+            .unwrap();
+            let pid = std::process::id() as i64;
+            let ticks = crate::proc_util::read_proc_stat(pid).unwrap().start_ticks;
+            conn.execute(
+                r#"INSERT INTO resource_tickets (resources_json, state, pid, pid_start_ticks, created_at)
+                   VALUES ('["gpu1"]', 'queued', ?1, ?2, CURRENT_TIMESTAMP)"#,
+                params![pid, ticks],
+            )
+            .unwrap();
+            conn.execute_batch(VERSION_GUARD_TRIGGERS_SQL).unwrap();
+        }
+        let conn = open_db(&path).unwrap();
+        assert_eq!(get_meta(&conn, "version").as_deref(), Some(SCHEMA_VERSION));
+        let disabled: bool = conn
+            .query_row("SELECT no_backfill FROM resource_tickets", [], |r| r.get(0))
+            .unwrap();
+        assert!(!disabled);
+        drop(conn);
+        let mut reopened = open_db(&path).unwrap();
+        let status = crate::resource::resource_status(&ws, &mut reopened).unwrap();
+        let queue = &status.resources.iter().find(|r| r.name == "gpu1").unwrap().queued;
+        assert_eq!(queue.len(), 1);
+        assert!(!queue[0].no_backfill);
+    }
+
+    #[test]
+    fn v28_migration_adds_resource_tickets_fence_reason_to_v27_db() {
+        let (_tmp, ws) = ticket_upgrade_workspace();
         let path = ws.db_path.clone();
 
         // Build a genuine v27 database: schema_meta.version = '27', resource_tickets has NO
