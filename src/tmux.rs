@@ -6835,8 +6835,16 @@ fn classify_screen_inner(cli: &str, raw_screen: &str, detect_limits: bool) -> (&
     let has_bottom_busy = lines[lines.len().saturating_sub(4)..]
         .iter()
         .any(|l| !is_helper_row(l) && busy_re.is_match(l));
+    // Codex >= 0.179 wraps its `›` prompt in two horizontal rule lines above a 3-line
+    // status bar (plus an optional `└ Tip:` line), pushing `• Working (2m 29s • esc to interrupt)`
+    // to line n-8 — above both `prompt_at` and `bottom4`. Match only Codex's exact status-row
+    // ending (same rule as `nudge_danger`) so assistant prose bullets like `• Waiting...` never trip it.
+    let has_codex_status_busy = cli == "codex"
+        && lines[lines.len().saturating_sub(14)..]
+            .iter()
+            .any(|l| codex_status_row_working(l));
 
-    if has_spinner || has_agy_bg || has_footer_busy || has_bottom_busy {
+    if has_spinner || has_agy_bg || has_footer_busy || has_bottom_busy || has_codex_status_busy {
         return ("busy", None, None);
     }
 
@@ -8088,9 +8096,13 @@ fn claude_work_signs() -> &'static [Regex; 2] {
 /// still be unsafe. Unknown footers don't refuse, because missed mail is worse.
 /// codex's replies can start with "• Waiting" or say "2 queued", so only a row
 /// that ends like its status row is work: "• Working (12s • esc to interrupt)".
+fn codex_status_row_working(line: &str) -> bool {
+    line.trim_end().ends_with("esc to interrupt)")
+}
+
 fn nudge_danger(cli: &str, screen: &str) -> bool {
     let codex_works = |screen: &str| screen.lines().rev().filter(|l| !l.trim().is_empty()).take(14)
-        .any(|l| l.trim_end().ends_with("esc to interrupt)"));
+        .any(codex_status_row_working);
     approval_or_question_shown(screen)
         || cli == "agy" && agy_usage_screen_may_be_open(screen)
         || crate::usage::usage_overlay(cli, screen)
@@ -11261,5 +11273,44 @@ model = "gemini-4-neon-xhigh"
         assert!(usage_read_screen("claude", &captured2).is_none());
         let ready2 = screen_if_ready_for_keys(&pane_proc2).unwrap().unwrap();
         assert!(usage_read_screen("claude", &ready2).is_none());
+    }
+
+    #[test]
+    fn codex_v0179_boxed_prompt_working_classifies_as_busy() {
+        // Real live Codex v0.179.0 screen: horizontal rules above & below `›` plus
+        // `└ Tip:` push `• Working (2m 29s • esc to interrupt)` to line n-8 (above bottom4).
+        let working = "\
+• Job #32376 stopped during the first layer seal.
+
+• Working (2m 29s • esc to interrupt)
+  └ Tip: Use /btw as an alternative to /side.
+
+────────────────────────────────────────────────────────────────────────────────
+› Ask Codex to do anything
+────────────────────────────────────────────────────────────────────────────────
+  GPT-6.3-Astra medium · ~/Developer/cuteafd/peerswarm.state/peers/codex/main ·
+  Context 89% left · weekly 67% left · 762K used · 96.2K out · Main [default]
+  ← for agents · ? for shortcuts                      ⚠ 3 warnings · f2 to view
+";
+        assert_eq!(classify_screen("codex", working).0, "busy");
+        assert!(nudge_danger("codex", working));
+        assert!(usage_read_screen("codex", working).is_none());
+
+        // Same v0.179.0 boxed prompt once finished classifies as idle (even with prose bullets).
+        let idle = "\
+▸ Worked for 12s • 5:03 PM
+
+• Waiting for job #32376 (2 queued behind it) to clear before relaunching.
+
+────────────────────────────────────────────────────────────────────────────────
+› Ask Codex to do anything
+────────────────────────────────────────────────────────────────────────────────
+  GPT-6.3-Astra medium · ~/Developer/cuteafd/peerswarm.state/peers/codex/main ·
+  Context 88% left · weekly 70% left · 35K used · 2.64K out · Main [default]
+  ← for agents · ? for shortcuts                      ⚠ 3 warnings · f2 to view
+";
+        assert_eq!(classify_screen("codex", idle).0, "idle");
+        assert!(!nudge_danger("codex", idle));
+        assert!(usage_read_screen("codex", idle).is_some());
     }
 }
