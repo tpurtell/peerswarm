@@ -3019,6 +3019,228 @@ capacity = 3
     h_sp.terminate_and_wait();
 }
 
+#[test]
+fn test_swarm1123_gpu0_backfill_past_ungrantable_multi_lock_waiter_and_status_parity() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path().join("repo");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(
+        root.join("peerswarm.toml"),
+        r#"
+[project]
+name = "swarm1123-int"
+master = "agy"
+
+[telemetry]
+host_aliases = { local = "raptor" }
+
+[peers.agy]
+cli = "agy"
+vendor = "google"
+model = "gemini-4-neon-xhigh"
+
+[resources]
+order = ["sparks", "gpu0", "gpu1", "rhea", "moa"]
+
+[resources.definitions.sparks]
+capacity = 1
+
+[resources.definitions.gpu0]
+capacity = 1
+
+[resources.definitions.gpu1]
+capacity = 1
+
+[resources.definitions.rhea]
+capacity = 1
+
+[resources.definitions.moa]
+capacity = 1
+"#,
+    )
+    .unwrap();
+    let ws = Workspace::discover(Some(&root)).unwrap();
+    state::init_workspace(&ws, true).unwrap();
+    let mut conn = open_workspace_db(&ws).unwrap();
+    let bin = bin_path();
+
+    let wait_queued = |conn: &mut rusqlite::Connection, res: &str, owner: &str| {
+        let dl = Instant::now() + Duration::from_secs(15);
+        loop {
+            let rep = peerswarm::resource::resource_status(&ws, conn).unwrap();
+            if rep
+                .resources
+                .iter()
+                .find(|r| r.name == res)
+                .is_some_and(|r| r.queued.iter().any(|q| q.owner == owner))
+            {
+                break;
+            }
+            assert!(
+                Instant::now() < dl,
+                "timed out waiting for '{owner}' to enqueue on '{res}'"
+            );
+            thread::sleep(Duration::from_millis(50));
+        }
+    };
+
+    // 1. Hold sparks (unbounded) + gpu1 (bounded 600s, grace 5s).
+    let sp_ready = root.join("sp-hold.json");
+    let mut h_sp = ChildGroupGuard::spawn(Command::new(&bin).args([
+        "--root",
+        root.to_str().unwrap(),
+        "resource",
+        "hold",
+        "--locks",
+        "sparks",
+        "--owner",
+        "sp-holder",
+        "--ready-file",
+        sp_ready.to_str().unwrap(),
+    ]));
+    wait_for_file(&sp_ready, 15);
+
+    let g1_ready = root.join("g1-hold.json");
+    let mut h_g1 = ChildGroupGuard::spawn(Command::new(&bin).args([
+        "--root",
+        root.to_str().unwrap(),
+        "resource",
+        "hold",
+        "--locks",
+        "gpu1",
+        "--max-run",
+        "600",
+        "--stop-grace",
+        "5",
+        "--owner",
+        "g1-holder",
+        "--ready-file",
+        g1_ready.to_str().unwrap(),
+    ]));
+    wait_for_file(&g1_ready, 15);
+
+    // 2. Queue head #gpu01 (gpu0+gpu1) followed by older multi-lock waiter #sg0 (sparks+gpu0,
+    //    --max-run 120) that fits gpu0's 600s window but CANNOT acquire held sparks!
+    let mut q_head = ChildGroupGuard::spawn(Command::new(&bin).args([
+        "--root",
+        root.to_str().unwrap(),
+        "resource",
+        "exec",
+        "--locks",
+        "gpu0,gpu1",
+        "--wait",
+        "60",
+        "--max-run",
+        "300",
+        "--stop-grace",
+        "5",
+        "--owner",
+        "head-gpu01",
+        "--",
+        "true",
+    ]));
+    wait_queued(&mut conn, "gpu0", "head-gpu01");
+
+    let sg0_ready = root.join("sg0-ready.json");
+    let mut q_sg0 = ChildGroupGuard::spawn(Command::new(&bin).args([
+        "--root",
+        root.to_str().unwrap(),
+        "resource",
+        "hold",
+        "--locks",
+        "sparks,gpu0",
+        "--wait",
+        "60",
+        "--max-run",
+        "120",
+        "--stop-grace",
+        "5",
+        "--owner",
+        "blocked-sg0",
+        "--ready-file",
+        sg0_ready.to_str().unwrap(),
+    ]));
+    wait_queued(&mut conn, "gpu0", "blocked-sg0");
+
+    // 3. `resource status` MUST show gpu0 HOL-blocked with a finite backfill window (~600s),
+    //    and a short bounded gpu0 job (--max-run 20) MUST backfill immediately!
+    let rep = peerswarm::resource::resource_status(&ws, &mut conn).unwrap();
+    let gpu0_entry = rep.resources.iter().find(|r| r.name == "gpu0").unwrap();
+    assert_eq!(gpu0_entry.held_slots, 0);
+    assert!(
+        gpu0_entry
+            .hol_blocked
+            .as_ref()
+            .and_then(|h| h.earliest_start_epoch)
+            .is_some(),
+        "gpu0 status must advertise finite backfill window when #blocked-sg0 is blocked on sparks: {:?}",
+        gpu0_entry.hol_blocked
+    );
+
+    let short_ok = Command::new(&bin)
+        .args([
+            "--root",
+            root.to_str().unwrap(),
+            "resource",
+            "exec",
+            "--locks",
+            "gpu0",
+            "--wait",
+            "5",
+            "--max-run",
+            "20",
+            "--stop-grace",
+            "2",
+            "--owner",
+            "short-gpu0",
+            "--",
+            "true",
+        ])
+        .status()
+        .unwrap();
+    assert!(
+        short_ok.success(),
+        "short gpu0 job MUST backfill immediately past ungrantable sparks+gpu0 waiter"
+    );
+
+    // 4. Over-window gpu0 job (--max-run 900 > 600s) MUST still be refused (exit 75)!
+    let long_refused = Command::new(&bin)
+        .args([
+            "--root",
+            root.to_str().unwrap(),
+            "resource",
+            "exec",
+            "--locks",
+            "gpu0",
+            "--wait",
+            "1",
+            "--max-run",
+            "900",
+            "--stop-grace",
+            "2",
+            "--owner",
+            "long-gpu0",
+            "--",
+            "true",
+        ])
+        .status()
+        .unwrap();
+    assert_eq!(
+        long_refused.code(),
+        Some(75),
+        "over-window gpu0 job must still be refused"
+    );
+
+    // 5. Release sparks -> older waiter #blocked-sg0 (sparks+gpu0, max-run=120) IMMEDIATELY
+    //    backfills onto sparks+gpu0 ahead of head-gpu01!
+    h_sp.terminate_and_wait();
+    wait_for_file(&sg0_ready, 15);
+
+    q_sg0.terminate_and_wait();
+    q_head.terminate_and_wait();
+    h_g1.terminate_and_wait();
+}
+
 /// Set every mtime under `path` (symlinks themselves included) to `days` ago.
 fn age_tree(path: &Path, days: u64) {
     use std::os::unix::ffi::OsStrExt;
