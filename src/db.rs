@@ -299,7 +299,7 @@ pub fn sleep_poll_loop_sqlite_busy(
 // Forward-only schema rule: every schema or column change (including any ensure_column) MUST bump SCHEMA_VERSION.
 // Keep migrations strictly additive while pre-guard v23 binaries may still open the DB: pre-guard v23 runs
 // CREATE/ALTER in autocommit before writing schema_meta.version, so destructive drops require retiring pre-guard binaries first.
-pub const SCHEMA_VERSION: &str = "28";
+pub const SCHEMA_VERSION: &str = "29";
 
 const SCHEMA_SQL: &str = r#"
 CREATE TABLE IF NOT EXISTS schema_meta (
@@ -463,6 +463,7 @@ CREATE TABLE IF NOT EXISTS resource_tickets (
     resources_json TEXT NOT NULL,
     exclusive INTEGER NOT NULL DEFAULT 0,
     is_gate INTEGER NOT NULL DEFAULT 0,
+    no_backfill INTEGER NOT NULL DEFAULT 0,
     state TEXT NOT NULL,
     pid INTEGER NOT NULL,
     pid_start_ticks INTEGER NOT NULL,
@@ -790,6 +791,7 @@ const ENSURED_COLUMNS: &[(&str, &str, &str)] = &[
     ("merges", "review_tier", "TEXT NOT NULL DEFAULT 'standard'"),
     ("merges", "reviewer_peer", "TEXT"),
     ("merges", "closes_item", "INTEGER NOT NULL DEFAULT 0"),
+    ("resource_tickets", "no_backfill", "INTEGER NOT NULL DEFAULT 0"),
     ("resource_tickets", "fenced_job_id", "INTEGER"),
     ("resource_tickets", "fence_reason", "TEXT"),
     ("resource_tickets", "job_id", "INTEGER"),
@@ -2706,6 +2708,31 @@ mod token_rollup_migration_tests {
     }
 
     #[test]
+    fn v29_migration_preserves_legacy_backfill_policy() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("legacy.db");
+        {
+            let conn = open_db(&path).unwrap();
+            conn.execute_batch(
+                "DROP TRIGGER trg_schema_meta_no_downgrade_insert;
+                 DROP TRIGGER trg_schema_meta_no_downgrade_update;
+                 ALTER TABLE resource_tickets DROP COLUMN no_backfill;
+                 UPDATE schema_meta SET value = '28' WHERE key = 'version';
+                 INSERT INTO resource_tickets (resources_json, state, pid, pid_start_ticks, created_at)
+                 VALUES ('[]', 'queued', 1, 1, CURRENT_TIMESTAMP);",
+            )
+            .unwrap();
+            conn.execute_batch(VERSION_GUARD_TRIGGERS_SQL).unwrap();
+        }
+        let conn = open_db(&path).unwrap();
+        assert_eq!(get_meta(&conn, "version").as_deref(), Some(SCHEMA_VERSION));
+        let disabled: bool = conn
+            .query_row("SELECT no_backfill FROM resource_tickets", [], |r| r.get(0))
+            .unwrap();
+        assert!(!disabled);
+    }
+
+    #[test]
     fn v28_migration_adds_resource_tickets_fence_reason_to_v27_db() {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path().join("repo");
@@ -2782,9 +2809,8 @@ capacity = 1
             seq
         };
 
-        // Reopening with the v28 binary must migrate cleanly from v27 -> v28.
+        // Reopening must migrate cleanly from v27 through the v28 fence_reason change.
         let mut conn = open_db(&path).unwrap();
-        assert_eq!(get_meta(&conn, "version").as_deref(), Some("28"));
         assert_eq!(get_meta(&conn, "version").as_deref(), Some(SCHEMA_VERSION));
 
         let has_fence_reason = {
@@ -2829,7 +2855,7 @@ capacity = 1
 
         // Subsequent same-version open must pass verify_same_version_schema cleanly.
         let reopened = open_db(&path).unwrap();
-        assert_eq!(get_meta(&reopened, "version").as_deref(), Some("28"));
+        assert_eq!(get_meta(&reopened, "version").as_deref(), Some(SCHEMA_VERSION));
     }
 }
 

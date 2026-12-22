@@ -387,6 +387,8 @@ fn default_review_engine() -> String {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ResourceTicket {
     pub seq: i64,
+    #[serde(default)]
+    pub no_backfill: bool,
     pub resources: Vec<String>,
     pub exclusive: bool,
     pub is_gate: bool,

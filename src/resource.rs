@@ -1716,8 +1716,8 @@ pub fn acquire_ticket_with_meta_deadline(
                         "INSERT INTO resource_tickets (
                             resources_json, exclusive, is_gate, state, pid, pid_start_ticks,
                             owner, command, max_run_secs, stop_grace_secs, enclosing_gate_seq,
-                            job_id, task, branch, sha, created_at
-                        ) VALUES (?1, ?2, ?3, 'queued', ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
+                            job_id, task, branch, sha, created_at, no_backfill
+                        ) VALUES (?1, ?2, ?3, 'queued', ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
                         params![
                             res_json,
                             if exclusive { 1 } else { 0 },
@@ -1733,7 +1733,8 @@ pub fn acquire_ticket_with_meta_deadline(
                             rec_task,
                             rec_branch,
                             rec_sha,
-                            now_iso()
+                            now_iso(),
+                            no_backfill
                         ],
                     )?;
                     let seq = tx.last_insert_rowid();
@@ -2618,6 +2619,7 @@ fn evaluate_grant_eligibility_core(
                     .cloned()
                     .unwrap_or_else(|| ResourceTicket {
                         seq,
+                        no_backfill,
                         resources: canonical.to_vec(),
                         exclusive,
                         is_gate,
@@ -3172,7 +3174,8 @@ fn compute_blocking_deadlines(
         // refuses to bypass `prev` until `prev` transitions to `held` (at which point `prev`'s
         // concrete `release_by_epoch` enters `held_by_res`).
         let mut w_val = t_fifo_all;
-        if t_fifo_all > t_held_all && !t.is_gate {
+        // FIFO-only tickets (including supervised remote jobs) cannot take this shortcut.
+        if t_fifo_all > t_held_all && !t.is_gate && !t.no_backfill {
             if let Some(m) = t.max_run_secs.filter(|&m| m >= 0) {
                 let dur = (m as f64) + (t.stop_grace_secs.max(0) as f64) + 5.0;
                 let mut cand_times = vec![t_held_all];
@@ -6927,7 +6930,7 @@ fn load_active_tickets(conn: &Connection) -> Result<Vec<ResourceTicket>> {
                 owner, command, max_run_secs, stop_grace_secs, release_by_epoch,
                 backfilled_ahead_of, enclosing_gate_seq, fenced_job_id, fence_reason,
                 job_id, task, branch, sha,
-                created_at, granted_at, released_at
+                created_at, granted_at, released_at, no_backfill
          FROM resource_tickets WHERE state IN ('queued', 'held') ORDER BY seq ASC",
     )?;
     let mut out = Vec::new();
@@ -6946,7 +6949,7 @@ fn load_tickets_by_state_in_tx(
                 owner, command, max_run_secs, stop_grace_secs, release_by_epoch,
                 backfilled_ahead_of, enclosing_gate_seq, fenced_job_id, fence_reason,
                 job_id, task, branch, sha,
-                created_at, granted_at, released_at
+                created_at, granted_at, released_at, no_backfill
          FROM resource_tickets WHERE state = ?1 ORDER BY seq ASC",
     )?;
     let mut out = Vec::new();
@@ -7009,6 +7012,7 @@ fn map_ticket(r: &rusqlite::Row<'_>) -> rusqlite::Result<ResourceTicket> {
         created_at: r.get(20)?,
         granted_at: r.get(21)?,
         released_at: r.get(22)?,
+        no_backfill: r.get(23)?,
     })
 }
 
@@ -8413,6 +8417,7 @@ capacity = 1
     ) -> ResourceTicket {
         ResourceTicket {
             seq,
+            no_backfill: false,
             resources: resources.iter().map(|s| (*s).to_string()).collect(),
             exclusive,
             is_gate: false,
@@ -10389,6 +10394,53 @@ capacity = 3
             .is_none(),
             "young #41061 must not steal gpu0 from sole waiter #41018 behind unbounded sparks"
         );
+    }
+
+    #[test]
+    fn swarm1125_no_backfill_round_trips_through_both_ticket_readers() {
+        let (_tmp, ws) = make_swarm876_workspace();
+        let mut conn = crate::db::open_db(&ws.db_path).unwrap();
+        for disabled in [true, false] {
+            let grant = acquire_ticket(
+                &ws, &mut conn, &["gpu0".into()], false, false, 0, Some(60), disabled,
+                80, "codex", "test",
+            )
+            .unwrap()
+            .unwrap();
+            assert_eq!(load_active_tickets(&conn).unwrap()[0].no_backfill, disabled);
+            let tx = conn.transaction().unwrap();
+            let held = load_tickets_by_state_in_tx(&tx, "held").unwrap();
+            assert_eq!(held[0].no_backfill, disabled);
+            tx.commit().unwrap();
+            release_ticket(&mut conn, grant.ticket_seq).unwrap();
+        }
+    }
+
+    #[test]
+    fn swarm1125_fifo_only_waiter_does_not_close_younger_backfill_window() {
+        let (_tmp, ws) = make_swarm876_workspace();
+        let now = 1_800_000_000.0;
+        let release = now + 1000.0;
+        let held = [make_ticket(1, &["gpu1"], false, "held", "agy", Some(915), 80, Some(release))];
+        let mut allocs = HashMap::new();
+        alloc_slots(&mut allocs, 1, "gpu1", vec![0]);
+        let mut queued = [
+            make_ticket(10, &["gpu0", "gpu1"], false, "queued", "agy", Some(1200), 80, None),
+            make_ticket(20, &["gpu0"], false, "queued", "codex", Some(600), 80, None),
+            make_ticket(30, &["gpu0"], false, "queued", "claude", Some(60), 80, None),
+        ];
+        // #20 fits before #10. Only protect its early start if it can actually take it.
+        for disabled in [false, true] {
+            queued[1].no_backfill = disabled;
+            let expected = disabled.then_some(release as i64);
+            let status = compute_hol_blockers(&ws, &held, &queued, &allocs, now);
+            assert_eq!(status["gpu0"].earliest_start_epoch, expected);
+            let grant = evaluate_grant_eligibility_at(
+                &ws, 30, &["gpu0".into()], false, false, Some(60), false, 80,
+                &HashSet::new(), &held, &queued, &allocs, now,
+            );
+            assert_eq!(grant.is_some(), disabled);
+        }
     }
 
     #[test]
