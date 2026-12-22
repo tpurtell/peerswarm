@@ -3067,15 +3067,21 @@ fn fifo_ready_time_on_res(
 /// - Within a single resource, uses actual slot allocations in `allocs` (ignoring enclosed
 ///   zero-slot child tickets) and honors `exclusive` vs counting-pool slots.
 /// - Accounts for earlier queued waiters on each resource without falsely treating surplus
-///   counting slots as blocking, and checks whether T itself can genuinely backfill ahead of
-///   earlier queued waiters before `t_fifo_all` so later tickets never steal a grantable or
+///   counting slots as blocking, and checks whether T itself can backfill ahead of earlier
+///   queued waiters before `t_fifo_all` so later tickets never steal a grantable or
 ///   deterministically-backfillable waiter's turn.
-/// - Crucially (#1123): the backfill-shortcut check requires **actual** slot availability and
-///   **actual** bypassability of older waiters — a currently-held unbounded/overdue slot
-///   (`release_by_epoch = None` or `<= now_ep`) or an older contending waiter with `W(prev) = None`
-///   cannot be silently skipped to fabricate a phantom `W(T) = None` for an ungrantable waiter.
-///   Such a waiter stays at its proven FIFO bound `t_fifo_all` (zero FIFO delay, zero starvation)
-///   instead of deadlocking backfill on empty resources.
+/// - Crucially (#1123): the backfill-shortcut check keeps older contending waiters with
+///   `W(prev) = None` (`w_prev <= now_ep`) in `still_ahead_tickets` and refuses to backfill past
+///   them, while held unbounded/overdue slots continue to clamp smoothly to `now_ep` via
+///   `build_held_slot_deadlines`. An ungrantable multi-lock waiter behind a `W(prev) = None`
+///   waiter therefore stays at its FIFO bound `t_fifo_all` instead of fabricating a phantom
+///   `W(T) = None` and deadlocking backfill on unrelated free resources.
+/// - Scheduling invariant & trade-off: every FIFO head on its resources (`t_fifo_all == t_held_all`)
+///   never enters the shortcut and suffers zero delay; strict starvation-freedom holds
+///   unconditionally. A non-head waiter `T` queued behind a `W(prev) = None` waiter forfeits
+///   protection of its *speculative future backfill* ahead of an even older bounded waiter (if
+///   `prev` finishes early or has not yet polled to claim an already-grantable turn), falling back
+///   at worst to `T`'s bounded FIFO turn.
 /// - Returns `Some(deadline)` iff `deadline > now_ep`, or `None` when T could start immediately
 ///   (or its FIFO turn is blocked only by unbounded leases -> no conservative backfill past T).
 fn compute_blocking_deadlines(
@@ -3103,42 +3109,6 @@ fn compute_blocking_deadlines(
     let held_allocs_with_rel: Vec<(f64, &HashMap<String, Vec<i64>>)> = allocs
         .iter()
         .map(|(seq, res_map)| (held_rel.get(seq).copied().unwrap_or(now_ep), res_map))
-        .collect();
-
-    // For opportunistic backfill shortcuts (`t_fifo_all > t_held_all`), a currently-held slot
-    // without a guaranteed future release time (`None` or already `<= now_ep`) is STILL held and
-    // cannot be treated as free at `cand_t` (#1123).
-    let bf_held_rel: HashMap<i64, f64> = held
-        .iter()
-        .map(|h| {
-            let eff = h
-                .release_by_epoch
-                .filter(|v| v.is_finite() && *v > now_ep)
-                .unwrap_or(f64::INFINITY);
-            (h.seq, eff)
-        })
-        .collect();
-    let mut bf_held_by_res: HashMap<String, Vec<f64>> = HashMap::new();
-    for (ticket_seq, res_map) in allocs {
-        let eff_rel = bf_held_rel
-            .get(ticket_seq)
-            .copied()
-            .unwrap_or(f64::INFINITY);
-        for (res, slots) in res_map {
-            let entry = bf_held_by_res.entry(res.clone()).or_default();
-            for _ in 0..slots.len() {
-                entry.push(eff_rel);
-            }
-        }
-    }
-    let bf_held_allocs_with_rel: Vec<(f64, &HashMap<String, Vec<i64>>)> = allocs
-        .iter()
-        .map(|(seq, res_map)| {
-            (
-                bf_held_rel.get(seq).copied().unwrap_or(f64::INFINITY),
-                res_map,
-            )
-        })
         .collect();
 
     let mut older_queued: Vec<&ResourceTicket> =
@@ -3192,94 +3162,76 @@ fn compute_blocking_deadlines(
         }
 
         // If earlier queued waiters push T's FIFO start past T's held-slot ready time, check
-        // whether T itself could genuinely backfill ahead of those queued waiters earlier.
-        // Unlike FIFO lower-bounding, an opportunistic backfill shortcut CANNOT ignore currently
-        // held unbounded/overdue slots or older contending waiters whose `W(prev) == None` (#1123).
+        // whether T itself could conservatively backfill ahead of those queued waiters earlier.
+        // Crucially (#1123), older contending waiters with `W(prev) == None` (`w_prev <= now_ep`)
+        // stay in `still_ahead_tickets` and cannot be bypassed by T's shortcut: otherwise an
+        // ungrantable multi-lock waiter behind an unbounded-blocked or grantable-now waiter would
+        // fabricate a phantom `W(T) = None` and deadlock backfill on unrelated free resources.
+        // Note: because separate worker processes poll non-atomically, when an older ticket `prev`
+        // is already grantable (`W(prev) == None`) but has not taken its grant yet, T's shortcut
+        // refuses to bypass `prev` until `prev` transitions to `held` (at which point `prev`'s
+        // concrete `release_by_epoch` enters `held_by_res`).
         let mut w_val = t_fifo_all;
         if t_fifo_all > t_held_all && !t.is_gate {
             if let Some(m) = t.max_run_secs.filter(|&m| m >= 0) {
                 let dur = (m as f64) + (t.stop_grace_secs.max(0) as f64) + 5.0;
-                let mut t_bf_held_all = now_ep;
-                let mut bf_possible = true;
-                for res in &t.resources {
-                    let cap = ws.resource_capacity(res);
-                    let need = slots_needed(t.exclusive, cap);
-                    let bf_rels = bf_held_by_res
-                        .get(res.as_str())
-                        .map(Vec::as_slice)
-                        .unwrap_or(&[]);
-                    let unbounded_held = bf_rels.iter().filter(|&&r| !r.is_finite()).count();
-                    if cap.saturating_sub(unbounded_held) < need {
-                        bf_possible = false;
-                        break;
+                let mut cand_times = vec![t_held_all];
+                for (res, prev_waits) in &per_res_prev {
+                    if let Some(rels) = held_by_res.get(*res) {
+                        for &r in rels {
+                            if r > t_held_all && r < t_fifo_all {
+                                cand_times.push(r);
+                            }
+                        }
                     }
-                    let finite_rels: Vec<f64> =
-                        bf_rels.iter().copied().filter(|r| r.is_finite()).collect();
-                    let eff_cap = cap.saturating_sub(unbounded_held);
-                    let r_bf = held_ready_time_on_res(eff_cap, need, &finite_rels, now_ep);
-                    if r_bf > t_bf_held_all {
-                        t_bf_held_all = r_bf;
+                    for &(_, w_prev) in prev_waits {
+                        if w_prev > t_held_all && w_prev < t_fifo_all {
+                            cand_times.push(w_prev);
+                        }
                     }
                 }
-                if bf_possible && t_bf_held_all < t_fifo_all {
-                    let mut cand_times = vec![t_bf_held_all];
-                    for (res, prev_waits) in &per_res_prev {
-                        if let Some(rels) = bf_held_by_res.get(*res) {
-                            for &r in rels {
-                                if r.is_finite() && r > t_bf_held_all && r < t_fifo_all {
-                                    cand_times.push(r);
-                                }
-                            }
+                sort_dedup_times(&mut cand_times);
+                for cand_t in cand_times {
+                    let held_at_t: Vec<&HashMap<String, Vec<i64>>> = held_allocs_with_rel
+                        .iter()
+                        .filter(|&&(r, _)| r > cand_t)
+                        .map(|&(_, m)| m)
+                        .collect();
+                    let can_bf_at_t = per_res_prev.iter().all(|(res, prev_waits)| {
+                        let cap = ws.resource_capacity(res);
+                        let need = slots_needed(t.exclusive, cap);
+                        let rels = held_by_res.get(*res).map(Vec::as_slice).unwrap_or(&[]);
+                        let still_held = rels.iter().filter(|&&r| r > cand_t).count();
+                        let free_at = cap.saturating_sub(still_held);
+                        if free_at < need {
+                            return false;
                         }
-                        for &(_, w_prev) in prev_waits {
-                            if w_prev > t_bf_held_all && w_prev < t_fifo_all {
-                                cand_times.push(w_prev);
-                            }
-                        }
-                    }
-                    sort_dedup_times(&mut cand_times);
-                    for cand_t in cand_times {
-                        let held_at_t: Vec<&HashMap<String, Vec<i64>>> = bf_held_allocs_with_rel
+                        let still_ahead_tickets: Vec<&ResourceTicket> = prev_waits
                             .iter()
-                            .filter(|&&(r, _)| r > cand_t)
-                            .map(|&(_, m)| m)
+                            .filter(|&&(_, w_prev)| w_prev <= now_ep || w_prev > cand_t)
+                            .map(|&(prev, _)| prev)
                             .collect();
-                        let can_bf_at_t = per_res_prev.iter().all(|(res, prev_waits)| {
-                            let cap = ws.resource_capacity(res);
-                            let need = slots_needed(t.exclusive, cap);
-                            let rels = bf_held_by_res.get(*res).map(Vec::as_slice).unwrap_or(&[]);
-                            let still_held = rels.iter().filter(|&&r| r > cand_t).count();
-                            let free_at = cap.saturating_sub(still_held);
-                            if free_at < need {
-                                return false;
-                            }
-                            let still_ahead_tickets: Vec<&ResourceTicket> = prev_waits
-                                .iter()
-                                .filter(|&&(_, w_prev)| w_prev <= now_ep || w_prev > cand_t)
-                                .map(|&(prev, _)| prev)
-                                .collect();
-                            let (still_ahead, contending_seqs) = effective_reservation_on_res(
-                                ws,
-                                res,
-                                cap,
-                                &still_ahead_tickets,
-                                &held_at_t,
-                            );
-                            if free_at >= need.saturating_add(still_ahead) {
-                                return true;
-                            }
-                            prev_waits
-                                .iter()
-                                .filter(|&&(prev, w_prev)| {
-                                    (w_prev <= now_ep || w_prev > cand_t)
-                                        && contending_seqs.contains(&prev.seq)
-                                })
-                                .all(|&(_, w_prev)| w_prev > now_ep && cand_t + dur <= w_prev)
-                        });
-                        if can_bf_at_t {
-                            w_val = cand_t;
-                            break;
+                        let (still_ahead, contending_seqs) = effective_reservation_on_res(
+                            ws,
+                            res,
+                            cap,
+                            &still_ahead_tickets,
+                            &held_at_t,
+                        );
+                        if free_at >= need.saturating_add(still_ahead) {
+                            return true;
                         }
+                        prev_waits
+                            .iter()
+                            .filter(|&&(prev, w_prev)| {
+                                (w_prev <= now_ep || w_prev > cand_t)
+                                    && contending_seqs.contains(&prev.seq)
+                            })
+                            .all(|&(_, w_prev)| w_prev > now_ep && cand_t + dur <= w_prev)
+                    });
+                    if can_bf_at_t {
+                        w_val = cand_t;
+                        break;
                     }
                 }
             }
@@ -3401,13 +3353,9 @@ fn compute_hol_blockers(
         // `res_name` using the exact same `contending_seqs` + `w_map` contract that
         // `evaluate_grant_eligibility_core` enforces for a new single-slot request (#1123).
         // When `contending_seqs` is empty (pure co-held handoff with 0 extra slots reserved),
-        // fall back to `head`'s deadline.
+        // grants have no backfill deadline so return `None`.
         let earliest_start_epoch = if contending_seqs.is_empty() {
-            w_map
-                .get(&head.seq)
-                .copied()
-                .flatten()
-                .map(|ep| ep.floor() as i64)
+            None
         } else {
             let mut min_deadline = f64::INFINITY;
             let mut all_bounded = true;
@@ -10371,17 +10319,55 @@ capacity = 3
         assert_eq!(s_moa.get("moa"), Some(&vec![0]));
         assert_eq!(bf_moa, Some(41003));
 
-        // Part 2: Direct minimal scenario — sparks held unbounded, gpu1 held bounded (1027s),
-        // #40971 waits gpu0+gpu1, #41018 waits sparks+gpu0 (max_run=900), #41061 (gpu0, 300s)
-        // and #41063 (gpu0, 900s) MUST NOT be blocked by ungrantable #41018!
+        // Part 2a: Direct minimal Rule B scenario — sparks held unbounded (#1) WITH older queued
+        // waiter #40807 on sparks (W=None), gpu1 held bounded (1027s), #40971 waits gpu0+gpu1,
+        // #41018 waits sparks+gpu0 (max_run=900). Because #40807 (W=None) sits ahead of #41018
+        // on sparks, #41018 stays at its FIFO bound gpu1_rel and #41061/#41063 backfill on gpu0!
         let h_sp_unb = make_ticket(1, &["sparks"], false, "held", "codex", None, 80, None);
         let h_g1 = make_ticket(41049, &["gpu1"], false, "held", "agy", Some(1450), 80, Some(gpu1_rel));
         let mut allocs2 = HashMap::new();
         alloc_slots(&mut allocs2, 1, "sparks", vec![0]);
         alloc_slots(&mut allocs2, 41049, "gpu1", vec![0]);
+        let q_sp_head = make_ticket(40807, &["sparks"], false, "queued", "claude", Some(2400), 80, None);
         let q_head = make_ticket(40971, &["gpu0", "gpu1"], false, "queued", "codex", Some(1200), 80, None);
         let q_mid = make_ticket(41018, &["sparks", "gpu0"], false, "queued", "codex", Some(900), 80, None);
         let w2 = compute_blocking_deadlines(
+            &ws,
+            &[h_sp_unb.clone(), h_g1.clone()],
+            &[q_sp_head.clone(), q_head.clone(), q_mid.clone(), q41061.clone()],
+            &allocs2,
+            41061,
+            now,
+        );
+        assert_eq!(w2.get(&40807), Some(&None));
+        assert_eq!(
+            w2.get(&41018),
+            Some(&Some(gpu1_rel)),
+            "ungrantable #41018 behind W=None waiter #40807 on sparks must stay at FIFO bound gpu1_rel"
+        );
+        let (s_min, bf_min, _) = evaluate_grant_eligibility_at(
+            &ws, 41061, &["gpu0".into()], false, false, Some(300), false, 80,
+            &HashSet::new(), &[h_sp_unb.clone(), h_g1.clone()],
+            &[q_sp_head.clone(), q_head.clone(), q_mid.clone(), q41061.clone()], &allocs2, now,
+        )
+        .expect("#41061 must backfill on empty gpu0 when #41018 sits behind W=None waiter on sparks");
+        assert_eq!(s_min.get("gpu0"), Some(&vec![0]));
+        assert_eq!(bf_min, Some(40971));
+
+        let (s_min63, bf_min63, _) = evaluate_grant_eligibility_at(
+            &ws, 41063, &["gpu0".into()], false, false, Some(900), false, 80,
+            &HashSet::new(), &[h_sp_unb.clone(), h_g1.clone()],
+            &[q_sp_head, q_head.clone(), q_mid.clone(), q41063], &allocs2, now,
+        )
+        .expect("#41063 must backfill on empty gpu0 when #41018 sits behind W=None waiter on sparks");
+        assert_eq!(s_min63.get("gpu0"), Some(&vec![0]));
+        assert_eq!(bf_min63, Some(40971));
+
+        // Part 2b: Sole-waiter protection without Rule A — when NO older waiter sits ahead of
+        // #41018 on unbounded sparks, #41018 is first in line on sparks (unbounded holder #1 may
+        // finish at any instant and let #41018 backfill onto sparks+gpu0), so W(#41018) = None
+        // and younger #41061 is refused rather than stealing gpu0 from #41018 (Review #4160).
+        let w2b = compute_blocking_deadlines(
             &ws,
             &[h_sp_unb.clone(), h_g1.clone()],
             &[q_head.clone(), q_mid.clone(), q41061.clone()],
@@ -10390,27 +10376,19 @@ capacity = 3
             now,
         );
         assert_eq!(
-            w2.get(&41018),
-            Some(&Some(gpu1_rel)),
-            "ungrantable #41018 blocked on unbounded sparks must stay at FIFO bound gpu1_rel"
+            w2b.get(&41018),
+            Some(&None),
+            "sole waiter #41018 behind unbounded sparks holder stays protected (W=None)"
         );
-        let (s_min, bf_min, _) = evaluate_grant_eligibility_at(
-            &ws, 41061, &["gpu0".into()], false, false, Some(300), false, 80,
-            &HashSet::new(), &[h_sp_unb.clone(), h_g1.clone()],
-            &[q_head.clone(), q_mid.clone(), q41061], &allocs2, now,
-        )
-        .expect("#41061 must backfill on empty gpu0 when #41018 is blocked on unbounded sparks");
-        assert_eq!(s_min.get("gpu0"), Some(&vec![0]));
-        assert_eq!(bf_min, Some(40971));
-
-        let (s_min63, bf_min63, _) = evaluate_grant_eligibility_at(
-            &ws, 41063, &["gpu0".into()], false, false, Some(900), false, 80,
-            &HashSet::new(), &[h_sp_unb, h_g1],
-            &[q_head, q_mid, q41063], &allocs2, now,
-        )
-        .expect("#41063 must backfill on empty gpu0 when #41018 is blocked on unbounded sparks");
-        assert_eq!(s_min63.get("gpu0"), Some(&vec![0]));
-        assert_eq!(bf_min63, Some(40971));
+        assert!(
+            evaluate_grant_eligibility_at(
+                &ws, 41061, &["gpu0".into()], false, false, Some(300), false, 80,
+                &HashSet::new(), &[h_sp_unb, h_g1],
+                &[q_head, q_mid, q41061], &allocs2, now,
+            )
+            .is_none(),
+            "young #41061 must not steal gpu0 from sole waiter #41018 behind unbounded sparks"
+        );
     }
 
     #[test]
@@ -10421,10 +10399,12 @@ capacity = 3
 
         let h_g1 = make_ticket(1, &["gpu1"], false, "held", "agy", Some(1450), 80, Some(gpu1_rel));
         let h_sp_unb = make_ticket(2, &["sparks"], false, "held", "codex", None, 80, None);
+        let q_sp_head = make_ticket(8, &["sparks"], false, "queued", "claude", Some(1200), 80, None);
         let q_head = make_ticket(10, &["gpu0", "gpu1"], false, "queued", "codex", Some(1200), 80, None);
         let q_sg0 = make_ticket(20, &["sparks", "gpu0"], false, "queued", "codex", Some(600), 80, None);
 
-        // (a) Candidate whose max_run + grace + 5 > head deadline MUST still be refused.
+        // (a) Candidate whose max_run + grace + 5 > head deadline MUST still be refused even when
+        //     #20 sits behind W=None waiter #8 (so #20 has W=gpu1_rel and short jobs can grant).
         let mut allocs_a = HashMap::new();
         alloc_slots(&mut allocs_a, 1, "gpu1", vec![0]);
         alloc_slots(&mut allocs_a, 2, "sparks", vec![0]);
@@ -10433,7 +10413,7 @@ capacity = 3
             evaluate_grant_eligibility_at(
                 &ws, 30, &["gpu0".into()], false, false, Some(1000), false, 80,
                 &HashSet::new(), &[h_g1.clone(), h_sp_unb.clone()],
-                &[q_head.clone(), q_sg0.clone(), q_too_long], &allocs_a, now,
+                &[q_sp_head, q_head.clone(), q_sg0.clone(), q_too_long], &allocs_a, now,
             )
             .is_none(),
             "max_run=1000 + grace 80 + 5 = 1085 > 1027 MUST be refused"
@@ -10526,11 +10506,14 @@ capacity = 3
             "dur=585 > 400 MUST be refused so #20's deterministic t=+400 backfill is never delayed"
         );
 
-        // (e) Availability monotonicity: adding a bounded 200s holder on moa alongside unbounded
-        //     rhea for a gpu0+rhea+moa waiter MUST NOT tighten W below t_fifo_all (stays gpu1_rel
-        //     both before and after moa frees!).
+        // (e) Availability monotonicity: freeing a bounded 200s holder on moa must never delay W:
+        //     - When an older W=None rhea waiter (#6) sits ahead of #25, W(#25) stays at gpu1_rel
+        //       both before and after moa frees.
+        //     - When #25 is first in line on rhea, W(#25) decreases monotonically from now+200
+        //       down to None (now) when moa frees.
         let h_rhea_unb = make_ticket(3, &["rhea"], false, "held", "agy", None, 80, None);
         let h_moa_200 = make_ticket(4, &["moa"], false, "held", "claude", Some(115), 80, Some(now + 200.0));
+        let q_rhea_head = make_ticket(6, &["rhea"], false, "queued", "claude", Some(1200), 80, None);
         let q_grm = make_ticket(25, &["gpu0", "rhea", "moa"], false, "queued", "codex", Some(300), 80, None);
         let mut allocs_e_busy = HashMap::new();
         alloc_slots(&mut allocs_e_busy, 1, "gpu1", vec![0]);
@@ -10541,36 +10524,100 @@ capacity = 3
         alloc_slots(&mut allocs_e_free, 3, "rhea", vec![0]);
         assert_eq!(
             compute_blocking_deadlines(
-                &ws, &[h_g1.clone(), h_rhea_unb.clone(), h_moa_200], &[q_head.clone(), q_grm.clone()], &allocs_e_busy, 99, now
+                &ws,
+                &[h_g1.clone(), h_rhea_unb.clone(), h_moa_200.clone()],
+                &[q_rhea_head.clone(), q_head.clone(), q_grm.clone()],
+                &allocs_e_busy,
+                99,
+                now,
             )
             .get(&25),
             Some(&Some(gpu1_rel)),
-            "moa bounded 200s + rhea unbounded must keep W(#25) at gpu1_rel"
+            "moa bounded 200s + rhea waiter #6 (W=None) must keep W(#25) at gpu1_rel"
         );
         assert_eq!(
             compute_blocking_deadlines(
-                &ws, &[h_g1.clone(), h_rhea_unb], &[q_head.clone(), q_grm], &allocs_e_free, 99, now
+                &ws,
+                &[h_g1.clone(), h_rhea_unb.clone()],
+                &[q_rhea_head, q_head.clone(), q_grm.clone()],
+                &allocs_e_free,
+                99,
+                now,
             )
             .get(&25),
             Some(&Some(gpu1_rel)),
             "after moa frees, W(#25) remains gpu1_rel (monotone)"
         );
-
-        // (f) Overdue held slot (release_by <= now, still physically allocated during teardown):
-        //     blocks false backfill shortcut behind #10, while still preserving W=None when head.
-        let h_sp_overdue = make_ticket(2, &["sparks"], false, "held", "codex", Some(60), 80, Some(now - 30.0));
         assert_eq!(
             compute_blocking_deadlines(
-                &ws, &[h_g1.clone(), h_sp_overdue.clone()], &[q_head.clone(), q_sg0.clone()], &allocs_a, 99, now
+                &ws,
+                &[h_g1.clone(), h_rhea_unb.clone(), h_moa_200],
+                &[q_head.clone(), q_grm.clone()],
+                &allocs_e_busy,
+                99,
+                now,
             )
-            .get(&20),
-            Some(&Some(gpu1_rel)),
-            "overdue sparks holder still occupies sparks so #20 cannot claim W=None via backfill"
+            .get(&25),
+            Some(&Some(now + 200.0)),
+            "first waiter on unbounded rhea with bounded 200s moa has W(#25)=now+200"
         );
+        assert_eq!(
+            compute_blocking_deadlines(
+                &ws,
+                &[h_g1.clone(), h_rhea_unb],
+                &[q_head.clone(), q_grm],
+                &allocs_e_free,
+                99,
+                now,
+            )
+            .get(&25),
+            Some(&None),
+            "after moa frees, first waiter on unbounded rhea monotonically tightens to W(#25)=None"
+        );
+
+        // (f) Overdue held slot continuity & protection (Review #4160 [IMPORTANT] 1):
+        //     gpu1 held until +1000, sparks has release_by +30. #10 waits gpu0+gpu1, #20 waits
+        //     sparks+gpu0 (max_run=300), K (#30) waits gpu0 (max_run=700).
+        //     K must be REFUSED at +29 (before release_by), AND MUST REMAIN REFUSED at +30 and
+        //     +35 when sparks becomes overdue — clamping overdue holders to now_ep prevents any
+        //     discontinuity jump of W(#20) from +30 to +1000 right when sparks is about to free!
+        let h_g1_1000 = make_ticket(1, &["gpu1"], false, "held", "agy", Some(915), 80, Some(now + 1000.0));
+        let h_sp_30 = make_ticket(2, &["sparks"], false, "held", "codex", Some(10), 15, Some(now + 30.0));
+        let q20_300 = make_ticket(20, &["sparks", "gpu0"], false, "queued", "codex", Some(300), 80, None);
+        let qk_700 = make_ticket(30, &["gpu0"], false, "queued", "claude", Some(700), 80, None);
+        for (dt, expected_w20) in [
+            (29.0, Some(now + 30.0)),
+            (30.0, None),
+            (35.0, None),
+        ] {
+            let t_now = now + dt;
+            assert_eq!(
+                compute_blocking_deadlines(
+                    &ws,
+                    &[h_g1_1000.clone(), h_sp_30.clone()],
+                    &[q_head.clone(), q20_300.clone(), qk_700.clone()],
+                    &allocs_a,
+                    30,
+                    t_now,
+                )
+                .get(&20),
+                Some(&expected_w20),
+                "at t=+{dt}, W(#20) must smoothly clamp overdue sparks to now_ep without jumping to +1000"
+            );
+            assert!(
+                evaluate_grant_eligibility_at(
+                    &ws, 30, &["gpu0".into()], false, false, Some(700), false, 80,
+                    &HashSet::new(), &[h_g1_1000.clone(), h_sp_30.clone()],
+                    &[q_head.clone(), q20_300.clone(), qk_700.clone()], &allocs_a, t_now,
+                )
+                .is_none(),
+                "at t=+{dt}, young K (gpu0, max_run=700) MUST remain refused across sparks overdue boundary"
+            );
+        }
         let q_head_overdue = make_ticket(5, &["sparks", "gpu0"], false, "queued", "codex", Some(600), 80, None);
         assert_eq!(
             compute_blocking_deadlines(
-                &ws, &[h_g1, h_sp_overdue], &[q_head_overdue, q_head], &allocs_a, 99, now
+                &ws, &[h_g1_1000, h_sp_30], &[q_head_overdue, q_head], &allocs_a, 99, now + 35.0
             )
             .get(&5),
             Some(&None),
@@ -10584,10 +10631,11 @@ capacity = 3
         let now = 1_800_000_000.0;
         let t_1000 = now + 1000.0;
 
-        // Multi-hop HOL chain:
+        // Multi-hop HOL chain (mirroring the live incident with older rhea waiter #5):
         // gpu1 held bounded (1000s), rhea held unbounded.
-        // #10 (gpu0+gpu1) -> #11 (sparks+gpu0, 9000s) -> #12 (sparks+gpu0+rhea+moa, 2160s)
-        // -> #13 (sparks+rhea+moa+kakapo, 600s) -> #14 (sparks+gpu0+rhea, 300s).
+        // #5 (rhea, excl -> W=None) -> #10 (gpu0+gpu1) -> #11 (sparks+gpu0, 9000s)
+        // -> #12 (sparks+gpu0+rhea+moa, 2160s) -> #13 (sparks+rhea+moa+kakapo, 600s)
+        // -> #14 (sparks+gpu0+rhea, 300s).
         let h_g1 = make_ticket(1, &["gpu1"], false, "held", "agy", Some(915), 80, Some(t_1000));
         let h_rhea = make_ticket(2, &["rhea"], false, "held", "agy", None, 80, None);
         let held = vec![h_g1.clone(), h_rhea.clone()];
@@ -10595,12 +10643,13 @@ capacity = 3
         alloc_slots(&mut allocs, 1, "gpu1", vec![0]);
         alloc_slots(&mut allocs, 2, "rhea", vec![0]);
 
+        let q5 = make_ticket(5, &["rhea"], true, "queued", "claude", Some(2400), 80, None);
         let q10 = make_ticket(10, &["gpu0", "gpu1"], false, "queued", "codex", Some(1200), 80, None);
         let q11 = make_ticket(11, &["sparks", "gpu0"], false, "queued", "codex", Some(9000), 80, None);
         let q12 = make_ticket(12, &["sparks", "gpu0", "rhea", "moa"], false, "queued", "codex", Some(2160), 80, None);
         let q13 = make_ticket(13, &["sparks", "rhea", "moa", "kakapo"], false, "queued", "wip", Some(600), 80, None);
         let q14 = make_ticket(14, &["sparks", "gpu0", "rhea"], false, "queued", "codex", Some(300), 80, None);
-        let queued = vec![q10.clone(), q11.clone(), q12.clone(), q13.clone(), q14.clone()];
+        let queued = vec![q5, q10.clone(), q11.clone(), q12.clone(), q13.clone(), q14.clone()];
 
         let hol = compute_hol_blockers(&ws, &held, &queued, &allocs, now);
         for res in ["gpu0", "sparks", "moa"] {
@@ -10680,6 +10729,54 @@ capacity = 3
                 &HashSet::new(), &[h_g1], &[q10, q15], &allocs_free_sp, now,
             )
             .is_none()
+        );
+
+        // Pure co-held handoff (Review #4160 [NIT] 5): when contending_seqs is empty, grants have
+        // no backfill deadline even if the co-holder is bounded -> earliest_start_epoch MUST be None!
+        let h_co_bounded = make_ticket(
+            4,
+            &["build", "export-mem"],
+            false,
+            "held",
+            "em",
+            Some(515),
+            80,
+            Some(now + 600.0),
+        );
+        let q_co_waiter = make_ticket(
+            20,
+            &["build", "export-mem"],
+            false,
+            "queued",
+            "em-q",
+            Some(300),
+            80,
+            None,
+        );
+        let mut allocs_co = HashMap::new();
+        alloc_slots(&mut allocs_co, 4, "build", vec![0]);
+        alloc_slots(&mut allocs_co, 4, "export-mem", vec![0]);
+        let hol_co = compute_hol_blockers(
+            &ws,
+            std::slice::from_ref(&h_co_bounded),
+            std::slice::from_ref(&q_co_waiter),
+            &allocs_co,
+            now,
+        );
+        let build_co = hol_co.get("build").expect("build should report co-held bypass info");
+        assert_eq!(build_co.reserved_slots, 0);
+        assert_eq!(build_co.bypass_free_slots, 4);
+        assert_eq!(
+            build_co.earliest_start_epoch, None,
+            "when contending_seqs is empty, status must report earliest_start_epoch = None (no deadline)"
+        );
+        assert!(
+            evaluate_grant_eligibility_at(
+                &ws, 99, &["build".into()], false, false, None, false, 80,
+                &HashSet::new(), &[h_co_bounded], &[q_co_waiter], &allocs_co, now,
+            )
+            .is_some(),
+            "unbounded build probe must grant immediately with empty contending_seqs"
         );
     }
 
@@ -10788,7 +10885,32 @@ capacity = 3
             }
 
             let hol = compute_hol_blockers(&ws, &held, &queued, &allocs, now);
+            let active_held_allocs: Vec<&HashMap<String, Vec<i64>>> = allocs.values().collect();
             for (res, info) in &hol {
+                let q_on_res: Vec<&ResourceTicket> =
+                    queued.iter().filter(|t| t.resources.contains(res)).collect();
+                let (_, contending_seqs) = effective_reservation_on_res(
+                    &ws,
+                    res,
+                    ws.resource_capacity(res),
+                    &q_on_res,
+                    &active_held_allocs,
+                );
+                if contending_seqs.is_empty() {
+                    assert_eq!(
+                        info.earliest_start_epoch, None,
+                        "trial {trial} res={res}: empty contending_seqs must report earliest_start_epoch = None"
+                    );
+                    assert!(
+                        evaluate_grant_eligibility_at(
+                            &ws, 9999, std::slice::from_ref(res), false, false, None, false, 0,
+                            &HashSet::new(), &held, &queued, &allocs, now,
+                        )
+                        .is_some(),
+                        "trial {trial} res={res}: empty contending_seqs must grant unbounded single-slot probe"
+                    );
+                    continue;
+                }
                 if info.bypass_free_slots > 0 {
                     continue;
                 }
@@ -10838,6 +10960,357 @@ capacity = 3
             checked_hol_states >= 50,
             "expected substantial HOL-blocked coverage across random trials, got {checked_hol_states}"
         );
+    }
+
+    #[test]
+    fn swarm1123_young_gpu0_backfill_delay_and_fifo_head_soundness_simulation() {
+        // Randomized multi-resource simulation injecting young `gpu0`, `sparks`, and `build`
+        // jobs alongside mixed bounded/unbounded older waiters (Review #4160 [IMPORTANT] 2):
+        // - Verifies zero deadlocks and zero unbounded starvation across every trial.
+        // - Verifies ZERO FIFO-head delays (`delayed_head_count == 0`) in BOTH polling orders.
+        // - Measures non-head speculative-backfill delays honestly (in adversarial young-first
+        //   polling, a behind-W=None waiter can occasionally lose speculative backfill to a
+        //   polling-order race or early unbounded completion, falling back to its FIFO turn).
+        struct Rng(u64);
+        impl Rng {
+            fn next_u64(&mut self) -> u64 {
+                self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+                let mut z = self.0;
+                z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+                z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+                z ^ (z >> 31)
+            }
+            fn range(&mut self, n: usize) -> usize {
+                (self.next_u64() as usize) % n
+            }
+        }
+
+        #[derive(Clone)]
+        struct SimJob {
+            seq: i64,
+            resources: Vec<String>,
+            exclusive: bool,
+            is_gate: bool,
+            duration: f64,
+            max_run: Option<u64>,
+            stop_grace: u64,
+        }
+
+        fn simulate(
+            ws: &Workspace,
+            initial_held: &[(SimJob, f64)],
+            older_jobs: &[SimJob],
+            inject_young: bool,
+            young_bounded: bool,
+            seed: u64,
+            poll_older_first: bool,
+        ) -> HashMap<i64, f64> {
+            let mut rng = Rng(seed);
+            let t0 = 1_800_000_000.0;
+            let mut now = t0;
+            let mut held: Vec<ResourceTicket> = Vec::new();
+            let mut held_end: HashMap<i64, f64> = HashMap::new();
+            let mut allocs: HashMap<i64, HashMap<String, Vec<i64>>> = HashMap::new();
+            let mut queued: Vec<ResourceTicket> = Vec::new();
+            let mut meta: HashMap<i64, SimJob> = HashMap::new();
+            let mut start_times: HashMap<i64, f64> = HashMap::new();
+
+            for (job, dur) in initial_held {
+                let mut slots_for_job: HashMap<String, Vec<i64>> = HashMap::new();
+                let mut ok = true;
+                for res in &job.resources {
+                    let cap = ws.resource_capacity(res);
+                    let used: HashSet<i64> = allocs
+                        .values()
+                        .filter_map(|m| m.get(res))
+                        .flatten()
+                        .copied()
+                        .collect();
+                    if job.exclusive {
+                        if !used.is_empty() {
+                            ok = false;
+                            break;
+                        }
+                        slots_for_job.insert(res.clone(), (0..cap as i64).collect());
+                    } else if let Some(s) = (0..cap as i64).find(|s| !used.contains(s)) {
+                        slots_for_job.insert(res.clone(), vec![s]);
+                    } else {
+                        ok = false;
+                        break;
+                    }
+                }
+                if !ok {
+                    continue;
+                }
+                let rel_by = job
+                    .max_run
+                    .map(|m| now + m as f64 + job.stop_grace as f64 + 5.0);
+                let end_t = rel_by.unwrap_or(now + dur);
+                let res_refs: Vec<&str> = job.resources.iter().map(String::as_str).collect();
+                held.push(make_ticket(
+                    job.seq,
+                    &res_refs,
+                    job.exclusive,
+                    "held",
+                    "init",
+                    job.max_run.map(|m| m as i64),
+                    job.stop_grace as i64,
+                    rel_by,
+                ));
+                held_end.insert(job.seq, end_t);
+                allocs.insert(job.seq, slots_for_job);
+            }
+
+            for job in older_jobs {
+                let res_refs: Vec<&str> = job.resources.iter().map(String::as_str).collect();
+                let mut qt = make_ticket(
+                    job.seq,
+                    &res_refs,
+                    job.exclusive,
+                    "queued",
+                    "older",
+                    job.max_run.map(|m| m as i64),
+                    job.stop_grace as i64,
+                    None,
+                );
+                qt.is_gate = job.is_gate;
+                queued.push(qt);
+                meta.insert(job.seq, job.clone());
+            }
+
+            let older_seqs: HashSet<i64> = older_jobs.iter().map(|j| j.seq).collect();
+            let mut next_young_seq: i64 = 10_000;
+
+            let mut steps = 0usize;
+            while older_seqs.iter().any(|s| !start_times.contains_key(s)) {
+                steps += 1;
+                assert!(steps < 2000, "simulation failed to drain older tickets");
+
+                if inject_young {
+                    let queued_young = queued.iter().filter(|t| t.seq >= 10_000).count();
+                    for _ in queued_young..3 {
+                        let yseq = next_young_seq;
+                        next_young_seq += 1;
+                        let yres = match rng.range(3) {
+                            0 => "gpu0",
+                            1 => "build",
+                            _ => "sparks",
+                        };
+                        let max_run = if young_bounded && rng.range(4) != 0 {
+                            Some([150u64, 300, 600, 1200][rng.range(4)])
+                        } else {
+                            None
+                        };
+                        let dur = max_run.map(|m| m as f64 + 85.0).unwrap_or(4000.0);
+                        let yjob = SimJob {
+                            seq: yseq,
+                            resources: vec![yres.into()],
+                            exclusive: false,
+                            is_gate: false,
+                            duration: dur,
+                            max_run,
+                            stop_grace: 80,
+                        };
+                        queued.push(make_ticket(
+                            yseq,
+                            &[yres],
+                            false,
+                            "queued",
+                            "young",
+                            max_run.map(|m| m as i64),
+                            80,
+                            None,
+                        ));
+                        meta.insert(yseq, yjob);
+                    }
+                }
+
+                loop {
+                    let mut order: Vec<i64> = queued.iter().map(|t| t.seq).collect();
+                    if poll_older_first {
+                        order.sort();
+                    } else {
+                        order.sort_by_key(|&s| if s >= 10_000 { (0, s) } else { (1, s) });
+                    }
+                    let mut granted_any = false;
+                    for cand_seq in order {
+                        let Some(job) = meta.get(&cand_seq).cloned() else {
+                            continue;
+                        };
+                        if let Some((chosen, bf, rel_by)) = evaluate_grant_eligibility_at(
+                            ws,
+                            cand_seq,
+                            &job.resources,
+                            job.exclusive,
+                            job.is_gate,
+                            job.max_run,
+                            false,
+                            job.stop_grace,
+                            &HashSet::new(),
+                            &held,
+                            &queued,
+                            &allocs,
+                            now,
+                        ) {
+                            queued.retain(|t| t.seq != cand_seq);
+                            let res_refs: Vec<&str> =
+                                job.resources.iter().map(String::as_str).collect();
+                            let mut ht = make_ticket(
+                                cand_seq,
+                                &res_refs,
+                                job.exclusive,
+                                "held",
+                                if cand_seq >= 10_000 { "young" } else { "older" },
+                                job.max_run.map(|m| m as i64),
+                                job.stop_grace as i64,
+                                rel_by,
+                            );
+                            ht.is_gate = job.is_gate;
+                            ht.backfilled_ahead_of = bf;
+                            let end_t = rel_by.unwrap_or(now + job.duration);
+                            held.push(ht);
+                            held_end.insert(cand_seq, end_t);
+                            allocs.insert(cand_seq, chosen.into_iter().collect());
+                            if older_seqs.contains(&cand_seq) {
+                                start_times.insert(cand_seq, now);
+                            }
+                            granted_any = true;
+                            break;
+                        }
+                    }
+                    if !granted_any {
+                        break;
+                    }
+                }
+
+                if older_seqs.iter().all(|s| start_times.contains_key(s)) {
+                    break;
+                }
+
+                let next_t = held_end.values().copied().fold(f64::INFINITY, f64::min);
+                assert!(next_t.is_finite(), "deadlock in simulation");
+                now = next_t;
+                let finished: Vec<i64> = held_end
+                    .iter()
+                    .filter(|&(_, &end_t)| end_t <= now + 1e-6)
+                    .map(|(&s, _)| s)
+                    .collect();
+                for s in finished {
+                    held.retain(|t| t.seq != s);
+                    held_end.remove(&s);
+                    allocs.remove(&s);
+                }
+            }
+
+            start_times
+        }
+
+        let (_tmp, ws) = make_swarm876_workspace();
+        let combos: &[&[&str]] = &[
+            &["gpu0"],
+            &["gpu1"],
+            &["gpu0", "gpu1"],
+            &["sparks", "gpu0"],
+            &["sparks", "gpu0", "gpu1"],
+            &["sparks", "rhea"],
+            &["rhea"],
+            &["gpu0", "rhea"],
+            &["build"],
+            &["export-mem"],
+            &["build", "export-mem"],
+            &["build", "gpu0"],
+            &["export-mem", "cpu-gate"],
+        ];
+
+        for poll_older_first in [false, true] {
+            let mut rng = Rng(0x1123_4160_0000_0001u64);
+            let mut total_older = 0usize;
+            let mut delayed_count = 0usize;
+            let mut delayed_head_count = 0usize;
+            for _trial in 0..2_000usize {
+                let n_init = 2 + rng.range(4);
+                let mut init_held = Vec::with_capacity(n_init);
+                for i in 0..n_init {
+                    let res: Vec<String> = combos[rng.range(combos.len())]
+                        .iter()
+                        .map(|s| (*s).to_string())
+                        .collect();
+                    let dur = [200.0, 600.0, 1200.0, 2400.0, 3600.0][rng.range(5)];
+                    let max_run = if rng.range(2) == 0 {
+                        Some(dur as u64)
+                    } else {
+                        None
+                    };
+                    init_held.push((
+                        SimJob {
+                            seq: (i + 1) as i64,
+                            resources: res,
+                            exclusive: false,
+                            is_gate: false,
+                            duration: dur,
+                            max_run,
+                            stop_grace: 80,
+                        },
+                        dur,
+                    ));
+                }
+
+                let n_older = 3 + rng.range(5);
+                let mut older = Vec::with_capacity(n_older);
+                for i in 0..n_older {
+                    let res: Vec<String> = combos[rng.range(combos.len())]
+                        .iter()
+                        .map(|s| (*s).to_string())
+                        .collect();
+                    let dur = [200.0, 400.0, 900.0, 1800.0][rng.range(4)];
+                    let max_run = if rng.range(2) == 0 {
+                        Some(dur as u64)
+                    } else {
+                        None
+                    };
+                    older.push(SimJob {
+                        seq: (100 + i) as i64,
+                        resources: res,
+                        exclusive: rng.range(16) == 0,
+                        is_gate: rng.range(12) == 0,
+                        duration: dur,
+                        max_run,
+                        stop_grace: 80,
+                    });
+                }
+
+                let seed = rng.next_u64();
+                let base = simulate(&ws, &init_held, &older, false, true, seed, poll_older_first);
+                let with_young =
+                    simulate(&ws, &init_held, &older, true, true, seed, poll_older_first);
+
+                for (idx, job) in older.iter().enumerate() {
+                    total_older += 1;
+                    let d = with_young[&job.seq] - base[&job.seq];
+                    if d > 1e-6 {
+                        delayed_count += 1;
+                        if idx == 0 {
+                            delayed_head_count += 1;
+                        }
+                    }
+                }
+            }
+            assert!(total_older >= 9_000);
+            assert_eq!(
+                delayed_head_count, 0,
+                "poll_older_first={poll_older_first}: FIFO head must NEVER be delayed"
+            );
+            assert!(
+                delayed_count * 1000 < total_older,
+                "poll_older_first={poll_older_first}: unexpected speculative-backfill delay rate {delayed_count}/{total_older}"
+            );
+            if poll_older_first {
+                assert_eq!(
+                    delayed_count, 0,
+                    "with older-first polling on these 2,000 trials, dropping Rule A yields zero delays"
+                );
+            }
+        }
     }
 
     fn try_compete_for_lock(ws: &Workspace, conn: &mut Connection, lock: &str) -> bool {

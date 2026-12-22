@@ -3119,8 +3119,31 @@ capacity = 1
     ]));
     wait_for_file(&g1_ready, 15);
 
-    // 2. Queue head #gpu01 (gpu0+gpu1) followed by older multi-lock waiter #sg0 (sparks+gpu0,
-    //    --max-run 120) that fits gpu0's 600s window but CANNOT acquire held sparks!
+    // 2. Queue an older sparks waiter (`sp-head`, blocked behind unbounded `sp-holder` -> W=None),
+    //    head `head-gpu01` (gpu0+gpu1), and `blocked-sg0` (sparks+gpu0, --max-run 120) behind
+    //    `sp-head` on sparks and behind `head-gpu01` on gpu0. Mirrors the live incident chain
+    //    where an older W=None waiter sits ahead on the held co-resource: `blocked-sg0` fits
+    //    gpu0's 600s window but CANNOT bypass `sp-head` on sparks!
+    let mut q_sp_head = ChildGroupGuard::spawn(Command::new(&bin).args([
+        "--root",
+        root.to_str().unwrap(),
+        "resource",
+        "exec",
+        "--locks",
+        "sparks",
+        "--wait",
+        "60",
+        "--max-run",
+        "10",
+        "--stop-grace",
+        "2",
+        "--owner",
+        "sp-head",
+        "--",
+        "true",
+    ]));
+    wait_queued(&mut conn, "sparks", "sp-head");
+
     let mut q_head = ChildGroupGuard::spawn(Command::new(&bin).args([
         "--root",
         root.to_str().unwrap(),
@@ -3173,7 +3196,7 @@ capacity = 1
             .as_ref()
             .and_then(|h| h.earliest_start_epoch)
             .is_some(),
-        "gpu0 status must advertise finite backfill window when #blocked-sg0 is blocked on sparks: {:?}",
+        "gpu0 status must advertise finite backfill window when #blocked-sg0 is blocked behind sp-head on sparks: {:?}",
         gpu0_entry.hol_blocked
     );
 
@@ -3231,11 +3254,12 @@ capacity = 1
         "over-window gpu0 job must still be refused"
     );
 
-    // 5. Release sparks -> older waiter #blocked-sg0 (sparks+gpu0, max-run=120) IMMEDIATELY
-    //    backfills onto sparks+gpu0 ahead of head-gpu01!
+    // 5. Release sparks -> `sp-head` runs `true` and exits -> older waiter #blocked-sg0
+    //    (sparks+gpu0, max-run=120) IMMEDIATELY backfills onto sparks+gpu0 ahead of head-gpu01!
     h_sp.terminate_and_wait();
     wait_for_file(&sg0_ready, 15);
 
+    q_sp_head.terminate_and_wait();
     q_sg0.terminate_and_wait();
     q_head.terminate_and_wait();
     h_g1.terminate_and_wait();
