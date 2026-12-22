@@ -4002,6 +4002,9 @@ fn render_scheduling_poke_text(
         SchedulingPokeKind::PacingSurplus | SchedulingPokeKind::Burst => {
             // 1. Short, direct action requirement right up front (before any telemetry/warnings)
             let wip_overloaded = target_snap.is_some_and(|p| p.in_progress_items > p.max_wip);
+            let wip_saturated_idle = target_snap.is_some_and(|p| {
+                !wip_overloaded && p.in_progress_items >= p.max_wip && p.live_exec < p.max_wip
+            });
             if let Some(p) = target_snap {
                 if wip_overloaded && plan.kind == SchedulingPokeKind::PacingSurplus {
                     body.push_str(&format!(
@@ -4021,9 +4024,15 @@ fn render_scheduling_poke_text(
                     };
                     let need = (target_workers - p.running_subagents).clamp(1, 3);
                     body.push_str(&format!(
-                        "### Action Required (`{}`: `subs={}/{}`, `watches={}` -> launch **{need}** independent worker(s) now)\n",
-                        p.peer_id, p.running_subagents, p.max_wip, p.armed_watches
+                        "### Action Required (`{}`: `subs={}/{}`, `in_progress={}/{}`, `watches={}` -> launch **{need}** independent worker(s) now)\n",
+                        p.peer_id, p.running_subagents, p.max_wip, p.in_progress_items, p.max_wip, p.armed_watches
                     ));
+                    if wip_saturated_idle {
+                        body.push_str(&format!(
+                            "- **Free stalled WIP slots first (`{}/{}` `in_progress`, only `{}` live worker/job):** `in_progress` is strictly for tickets with an active subagent or running job — do **NOT** treat parked/watched `in_progress` tickets as full capacity. Move GPU-waiting, watch-waiting, or slice-landed tickets back to `open` (`peerswarm item update <ID> --status open` — preserves owner, branch, and watches) or `review`/`blocked`/`done` first, then launch workers.\n",
+                            p.in_progress_items, p.max_wip, p.live_exec
+                        ));
+                    }
                     body.push_str("- **Launch 1–3 fresh end-to-end engineering workers:** pick independent, mergeable work from the highlights below **or consult the full issue list** (`peerswarm item list --claimable` / `--status open`) — don't stop at the 4 lines below.\n");
                     body.push_str("- **Cross-claim unstarted items freely:** claim unpinned idle `open` (>=30m or donor) or idle `in_progress` (>=60m, 0 live jobs/subagents/worktrees) via `peerswarm item claim <ID>` (guarded automatically; notifies prior owner).\n");
                     body.push_str("- **Idle + watch only if the open backlog is blocked:** **It is 100% okay to launch 0 new workers** *only* when no clean unblocked work exists across the open issue list — register `peerswarm watch add --on <trigger> [--item ID] --reason \"...\"` instead of parking blocked tickets while ready work is open.\n");
@@ -4033,7 +4042,7 @@ fn render_scheduling_poke_text(
                 body.push_str("- **Launch 1–3 fresh end-to-end engineering workers:** pick independent, mergeable work from the highlights below **or consult the full issue list** (`peerswarm item list --claimable` / `--status open`); cross-claim unstarted unpinned items via `peerswarm item claim <ID>`.\n");
                 body.push_str("- **Idle + watch only if the open backlog is blocked:** **It is 100% okay to launch 0 new workers** *only* when no clean unblocked work exists across the open issue list (`peerswarm watch add --on ... --reason \"...\"`).\n");
             }
-            body.push_str("- **No busywork / clean PRs:** no synthetic CPU mocks, `SEAL`/receipt loops, or repeat verifies on held branches, and **do NOT spawn 1–2m read-only probes**. Keep `in_progress <= max_wip`, one single-ticket branch off `origin/dev`, fresh subagents per task.\n");
+            body.push_str("- **No busywork / clean PRs:** keep `in_progress <= max_wip` for live workers/jobs only (park paused/watched/landed items to `open`/`review`/`done` to free slots); no synthetic mocks, `SEAL` loops, and **do NOT spawn 1–2m read-only** probes; 1 ticket/branch off `origin/dev`.\n");
             let master = &ws.config.project.master;
             if target != Some(master.as_str()) && !wip_overloaded {
                 body.push_str(&format!(
@@ -4409,10 +4418,17 @@ fn build_soft_pacing_hint_inner(
         return Ok(None);
     }
 
-    let guidance = if !cpu_prep.is_empty() && candidates.len() <= 1 {
-        "Open backlog is thin — advance 1–3 clean mergeable tasks (or consult `peerswarm item list --claimable`; cross-claiming unstarted items is allowed), OR register `peerswarm watch add` if no clean work exists across the backlog (no synthetic CPU/SEAL busywork).".to_string()
+    let wip_saturated_idle =
+        peer_snap.in_progress_items >= peer_snap.max_wip && peer_snap.live_exec < peer_snap.max_wip;
+    let guidance = if wip_saturated_idle {
+        format!(
+            "WIP slots are full ({}/{}) with only {} live worker(s)/job(s) — park paused/watch-waiting/slice-landed `in_progress` items back to `open` (`peerswarm item update <ID> --status open`, keeps owner/watches) to free slots, then launch 1–3 clean single-ticket workers from picks below or `peerswarm item list --claimable` (no synthetic CPU/SEAL busywork).",
+            peer_snap.in_progress_items, peer_snap.max_wip, peer_snap.live_exec
+        )
+    } else if !cpu_prep.is_empty() && candidates.len() <= 1 {
+        "Open backlog is thin — advance 1–3 clean mergeable tasks (or consult `peerswarm item list --claimable`; cross-claiming unstarted items is allowed; park watch-waiting `in_progress` items back to `open` to keep WIP slots free), OR register `peerswarm watch add` if no clean work exists across the backlog (no synthetic CPU/SEAL busywork).".to_string()
     } else {
-        "Launch 1–3 clean, single-ticket workers from picks below or `peerswarm item list --claimable` (cross-claiming unstarted/idle items is allowed) — only stay idle + register `peerswarm watch add` if no clean unblocked work exists across the open backlog (no synthetic CPU/SEAL busywork).".to_string()
+        "Launch 1–3 clean, single-ticket workers from picks below or `peerswarm item list --claimable` (cross-claiming unstarted/idle items is allowed; park watch-waiting `in_progress` items back to `open` to keep WIP slots free) — only stay idle + register `peerswarm watch add` if no clean unblocked work exists across the open backlog (no synthetic CPU/SEAL busywork).".to_string()
     };
 
     Ok(Some(SoftPacingHint {
@@ -4548,10 +4564,24 @@ pub fn format_compact_wakeup_pacing_suffix(hint: &SoftPacingHint) -> String {
         (Some(a), Some(t)) => format!(" burn {a:.2}/{t:.2}%/h"),
         _ => String::new(),
     };
-    let action = if hint.running_subagents < 3 {
-        "launch 1-3 independent single-ticket workers (check picks or `peerswarm item list --claimable`; cross-claim unstarted items freely) — idle+watch only if open backlog is blocked (no CPU/SEAL churn)".to_string()
+    let wip_prefix = if hint.in_progress_items >= hint.max_wip
+        && (hint.running_subagents as usize) < hint.max_wip
+    {
+        format!(
+            "wip={}/{} full — park paused/watched items to open first, then ",
+            hint.in_progress_items, hint.max_wip
+        )
     } else {
-        "advance 1-2 clean single-ticket workers (or consult `peerswarm item list --claimable`) — idle+watch only if blocked (no CPU/SEAL churn)".to_string()
+        String::new()
+    };
+    let action = if hint.running_subagents < 3 {
+        format!(
+            "{wip_prefix}launch 1-3 independent single-ticket workers (check picks or `peerswarm item list --claimable`; cross-claim unstarted items freely) — idle+watch only if open backlog is blocked (no CPU/SEAL churn)"
+        )
+    } else {
+        format!(
+            "{wip_prefix}advance 1-2 clean single-ticket workers (or consult `peerswarm item list --claimable`) — idle+watch only if blocked (no CPU/SEAL churn)"
+        )
     };
     format!(
         "[pacing: {} {}{} subs={}/{} watches={} | {} | next: {} | HW: {}]",
@@ -5211,7 +5241,8 @@ fn maybe_send_master_backlog_starved_alert(
                 && item_recently_passed(pre_dispatch_history, c.id, &c.activity_fp).is_none()
         })
         .count();
-    if matching_open > 1 {
+    let stuck_despite_ready = matching_open > 1 && noop_streak >= 3;
+    if matching_open > 1 && !stuck_despite_ready {
         return Ok(false);
     }
     let master_alive = plan.peers.iter().any(|p| {
@@ -5234,16 +5265,29 @@ fn maybe_send_master_backlog_starved_alert(
         .weekly_remaining_pct
         .map(|w| format!("{w:.0}%"))
         .unwrap_or_else(|| "SURPLUS".to_string());
-    let subject = format!(
-        "Backlog starved: {starved_peer} at {weekly_str} SURPLUS (subs=0 across {noop_streak} pokes, ready={matching_open})"
-    );
-    let mut body = format!(
-        "`{starved_peer}` has stayed idle with `subs=0` across {noop_streak} consecutive pacing pokes ({weekly_str} weekly left, only {matching_open} open candidate(s) available; HW: [{}]).\n\n",
-        plan.hw_summary
-    );
-    body.push_str(&format!(
-        "Please decompose/unblock **2–3 CPU or Spark work items** (or launch a CPU/Spark duel) for `{starved_peer}` when convenient so its surplus quota doesn't sit idle.\n"
-    ));
+    let subject = if stuck_despite_ready {
+        format!(
+            "Backlog starved: {starved_peer} stuck idle at {weekly_str} SURPLUS (subs=0, wip={}/{}, watches={}, ready={matching_open} across {noop_streak} pokes)",
+            peer_snap.in_progress_items, peer_snap.max_wip, peer_snap.armed_watches
+        )
+    } else {
+        format!(
+            "Backlog starved: {starved_peer} at {weekly_str} SURPLUS (subs=0 across {noop_streak} pokes, ready={matching_open})"
+        )
+    };
+    let mut body = if stuck_despite_ready {
+        format!(
+            "`{starved_peer}` has stayed idle (`subs=0`, `in_progress={}/{}`, `watches={}`) across **{noop_streak} consecutive pacing pokes** despite `{weekly_str}` weekly left and {matching_open} open candidate(s) (HW: [{}]).\n\n\
+             Please check why `{starved_peer}` is not launching work — e.g., park any stalled/GPU-waiting `in_progress` items back to `open`, clear stale watches, or assign 2–3 concrete CPU/off-grid subtasks directly.\n",
+            peer_snap.in_progress_items, peer_snap.max_wip, peer_snap.armed_watches, plan.hw_summary
+        )
+    } else {
+        format!(
+            "`{starved_peer}` has stayed idle with `subs=0` across {noop_streak} consecutive pacing pokes ({weekly_str} weekly left, only {matching_open} open candidate(s) available; HW: [{}]).\n\n\
+             Please decompose/unblock **2–3 CPU or Spark work items** (or launch a CPU/Spark duel) for `{starved_peer}` when convenient so its surplus quota doesn't sit idle.\n",
+            plan.hw_summary
+        )
+    };
     let splittable: Vec<&PokeBlockedItem> = plan
         .blocked_items
         .iter()
@@ -5368,10 +5412,11 @@ pub fn evaluate_pacing_poke_at(
         || !plan.blocked_items.is_empty()
         || !plan.stalled_in_progress.is_empty()
         || plan.pending_merges > 0;
-    // Reset consecutive empty-idle no-op counters for any peer with running subagents or
-    // armed watches, and clear per-peer surplus sustain timers for any peer no longer in SURPLUS.
+    // Reset consecutive empty-idle no-op counters only when the peer actually has live execution
+    // or is genuinely `watch_covered` (0 unwatched ready work left). Armed watches on blocked GPU
+    // tickets must NOT clear the streak while `subs=0, jobs=0` and unwatched ready work is open.
     for p in &plan.peers {
-        if p.running_subagents > 0 || p.armed_watches > 0 {
+        if p.running_subagents > 0 || p.running_jobs > 0 || p.watch_covered {
             let _ = delete_meta(conn, &noop_surplus_pokes_key(&p.peer_id));
         }
         if !has_work || p.role != "surplus" {
@@ -5487,7 +5532,12 @@ pub fn evaluate_pacing_poke_at(
 
     let chosen_peer = matured_surplus[0].0.peer_id.clone();
     let selector_empty_idle = matured_surplus[0].0.running_subagents == 0
+        && matured_surplus[0].0.running_jobs == 0
         && matured_surplus[0].0.status == "idle";
+    let selector_wip = matured_surplus[0].0.in_progress_items;
+    let selector_max_wip = matured_surplus[0].0.max_wip;
+    let selector_watches = matured_surplus[0].0.armed_watches;
+    let selector_unwatched_ready = matured_surplus[0].0.unwatched_ready_count;
     if plan.selector_peer.as_deref() != Some(chosen_peer.as_str()) {
         plan.selector_peer = Some(chosen_peer);
         render_scheduling_poke_text(ws, conn, &mut plan, now, None);
@@ -5503,10 +5553,25 @@ pub fn evaluate_pacing_poke_at(
             noop_streak = prev + 1;
             if noop_streak >= 2 {
                 let master = &ws.config.project.master;
+                let wip_line = if selector_wip >= selector_max_wip {
+                    format!(
+                        "- **Break the WIP deadlock now:** you have **{selector_wip}/{selector_max_wip}** `in_progress` items with `0` running subagents/jobs. Move every paused, watch-waiting, or slice-landed ticket back to `open` (`peerswarm item update <ID> --status open` — keeps owner, branch, and watches) or `review`/`blocked`/`done` to free WIP slots!\n"
+                    )
+                } else {
+                    String::new()
+                };
+                let watch_line = if selector_watches > 0 && selector_unwatched_ready > 0 {
+                    format!(
+                        "- Your **{selector_watches}** armed wake watches do **not** excuse `subs=0` while **{selector_unwatched_ready}** unwatched ready open item(s) remain.\n"
+                    )
+                } else {
+                    String::new()
+                };
                 plan.body.push_str(&format!(
-                    "\n### Escalation (empty-idle poke #{noop_streak}, `subs=0`, `watches=0` across consecutive pokes — do NOT silently ack)\n\
-                     - You have stayed `SURPLUS` with `subs=0` and `0` armed wake watches across **{noop_streak} consecutive pokes**.\n\
-                     - Either launch **1–3 parallel worker subagents** on clean, mergeable tickets right now, OR register explicit `peerswarm watch add --on ... --reason \"...\"` triggers (up to 4) explaining what each lane is waiting on (or send a `request` mail to `{master}` if clean open work is empty). **Do NOT invent synthetic CPU/SEAL busywork.**\n"
+                    "\n### Escalation (empty-idle poke #{noop_streak}, `subs=0`, `in_progress={selector_wip}/{selector_max_wip}`, `watches={selector_watches}` across consecutive pokes — do NOT silently ack)\n\
+                     - You have stayed `SURPLUS` with `subs=0` and `0` running jobs across **{noop_streak} consecutive pokes**.\n\
+                     {wip_line}{watch_line}\
+                     - Launch **1–3 parallel worker subagents** on clean, mergeable tickets right now (consult `peerswarm item list --claimable`), OR if clean open work is genuinely empty across the full backlog, register explicit `peerswarm watch add --on ... --reason \"...\"` triggers and send a `request` mail to `{master}`. **Do NOT invent synthetic CPU/SEAL busywork.**\n"
                 ));
             }
         } else {
@@ -9270,5 +9335,128 @@ plan_usd = 500
             .unwrap()
             .expect("wip hygiene poke repeats after 4h if still overloaded");
         assert_eq!(p2.kind, SchedulingPokeKind::WipHygiene);
+    }
+
+    #[test]
+    fn wip_saturated_idle_with_watches_instructs_parking_escalates_and_alerts_master() {
+        crate::tmux::enable_process_test_tmux_isolation();
+        let dir = tempfile::tempdir().unwrap();
+        let toml = r#"[project]
+name = "wip-sat-deadlock"
+state_dir = "peerswarm.state"
+master = "agy"
+
+[budget]
+pacing_poke_cooldown_mins = 30
+pacing_poke_min_surplus_pct = 5.0
+pacing_poke_idle_mins = 10
+max_concurrent_wip_per_peer = 6
+
+[peers.agy]
+cli = "agy"
+vendor = "google"
+model = "gemini-4-neon-xhigh"
+plan_usd = 200
+
+[peers.codex]
+cli = "codex"
+vendor = "openai"
+model = "gpt-6.3-astra"
+plan_usd = 500
+"#;
+        std::fs::write(dir.path().join("peerswarm.toml"), toml).unwrap();
+        let ws = crate::config::Workspace::load_from_root(dir.path().to_path_buf()).unwrap();
+        std::fs::create_dir_all(&ws.work_dir).unwrap();
+        let conn = crate::db::open_workspace_db(&ws).unwrap();
+
+        let t0 = DateTime::parse_from_rfc3339("2026-12-22T00:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let iso = |dt: DateTime<Utc>| dt.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let reset_far = iso(t0 + chrono::Duration::hours(120));
+        let old = iso(t0 - chrono::Duration::hours(3));
+
+        conn.execute(
+            "UPDATE peers SET desired_state='running', schedule_state='active', status='idle', breaker_state='closed'",
+            [],
+        )
+        .unwrap();
+        // Agy busy/donor, Codex heavily surplus (74% weekly left) with 6/6 stalled in_progress items,
+        // 3 unwatched ready open items, and 4 armed GPU watches (NOT watch_covered!).
+        conn.execute(
+            "UPDATE accounts SET weekly_remaining_pct=12.0, weekly_resets_at=?1, last_checked_at=?2 WHERE peer_id='agy'",
+            params![reset_far, iso(t0)],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE accounts SET weekly_remaining_pct=74.0, weekly_resets_at=?1, last_checked_at=?2 WHERE peer_id='codex'",
+            params![reset_far, iso(t0)],
+        )
+        .unwrap();
+        for i in 1..=6 {
+            conn.execute(
+                "INSERT INTO items (id, title, kind, status, priority, tier, owner_peer, labels, created_at, updated_at)
+                 VALUES (?1, ?2, 'task', 'in_progress', 'p2', 'standard', 'codex', '', ?3, ?3)",
+                params![300 + i, format!("Parked GPU lane {i}"), old],
+            )
+            .unwrap();
+        }
+        for i in 1..=6 {
+            conn.execute(
+                "INSERT INTO items (id, title, kind, status, priority, tier, owner_peer, labels, created_at, updated_at)
+                 VALUES (?1, ?2, 'task', 'open', 'p2', 'standard', 'codex', 'cpu-only', ?3, ?3)",
+                params![400 + i, format!("Ready CPU ticket {i}"), old],
+            )
+            .unwrap();
+        }
+        for i in 1..=4 {
+            conn.execute(
+                "INSERT INTO wake_watches (peer_id, predicate, predicate_kind, target_resource, threshold, intended_item_id, reason, status, created_at, expires_at)
+                 VALUES ('codex', 'resource_queue_le:gpu0:0', 'resource_queue_le', 'gpu0', 0, ?1, 'wait gpu0', 'armed', ?2, ?3)",
+                params![300 + i, old, iso(t0 + chrono::Duration::hours(12))],
+            )
+            .unwrap();
+        }
+
+        // Soft pacing hint & compact wakeup suffix must flag 6/6 WIP saturation!
+        let hint = build_soft_pacing_hint_at(&ws, &conn, "codex", t0).unwrap().expect("hint");
+        assert!(!hint.wip_overloaded);
+        assert!(hint.guidance.contains("WIP slots are full (6/6)"), "{}", hint.guidance);
+        let suffix = format_compact_wakeup_pacing_suffix(&hint);
+        assert!(suffix.contains("wip=6/6 full — park paused/watched items to open first"), "{suffix}");
+
+        let ack_and_idle = |c: &Connection, dt: DateTime<Utc>| {
+            c.execute("UPDATE messages SET read_at = ?1, acked_at = ?1 WHERE acked_at IS NULL", params![iso(dt)]).unwrap();
+            c.execute("UPDATE peers SET status='idle', breaker_state='closed'", []).unwrap();
+        };
+        let master_alerts = |c: &Connection| -> i64 {
+            c.query_row("SELECT COUNT(*) FROM messages WHERE to_peer='agy' AND subject LIKE 'Backlog starved:%'", [], |r| r.get(0)).unwrap()
+        };
+
+        // Poke #1: immediately instructs freeing 6/6 stalled WIP slots back to open.
+        set_meta(&conn, &pacing_surplus_since_key("codex"), &iso(t0 - chrono::Duration::minutes(10))).unwrap();
+        let p1 = evaluate_pacing_poke_at(&ws, &conn, t0).unwrap().expect("poke #1");
+        assert!(p1.body.contains("Free stalled WIP slots first (`6/6` `in_progress`"), "{}", p1.body);
+        assert!(p1.body.contains("park paused/watched/landed items to `open`"), "{}", p1.body);
+        assert!(!p1.body.contains("Escalation (empty-idle poke"), "poke #1 should not escalate yet");
+        assert_eq!(master_alerts(&conn), 0);
+
+        // Poke #2 (20m later): armed watches MUST NOT wipe noop_surplus_pokes while unwatched ready items exist!
+        ack_and_idle(&conn, t0);
+        let t2 = t0 + chrono::Duration::minutes(20);
+        set_meta(&conn, &pacing_surplus_since_key("codex"), &iso(t2 - chrono::Duration::minutes(10))).unwrap();
+        let p2 = evaluate_pacing_poke_at(&ws, &conn, t2).unwrap().expect("poke #2");
+        assert!(p2.body.contains("Escalation (empty-idle poke #2, `subs=0`, `in_progress=6/6`, `watches=4`"), "{}", p2.body);
+        assert!(p2.body.contains("Break the WIP deadlock now"), "{}", p2.body);
+        assert!(p2.body.contains("armed wake watches do **not** excuse `subs=0`"), "{}", p2.body);
+        assert_eq!(master_alerts(&conn), 0, "master not alerted until poke #3 when matching_open > 1");
+
+        // Poke #3 (40m later): still stuck idle despite 3 ready items -> alerts master agy!
+        ack_and_idle(&conn, t2);
+        let t3 = t2 + chrono::Duration::minutes(20);
+        set_meta(&conn, &pacing_surplus_since_key("codex"), &iso(t3 - chrono::Duration::minutes(10))).unwrap();
+        let p3 = evaluate_pacing_poke_at(&ws, &conn, t3).unwrap().expect("poke #3");
+        assert!(p3.body.contains("Escalation (empty-idle poke #3"), "{}", p3.body);
+        assert_eq!(master_alerts(&conn), 1, "master must be alerted on poke #3 when peer stays stuck despite ready backlog");
     }
 }
