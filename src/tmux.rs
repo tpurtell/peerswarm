@@ -2778,8 +2778,14 @@ pub fn build_launch_plan(
                 argv.extend(["-c".to_string(), "check_for_update_on_startup=false".to_string()]);
             }
             argv.extend(["-C".to_string(), wt_path.display().to_string()]);
-            for d in &add_dirs {
-                argv.extend(["--add-dir".to_string(), d.clone()]);
+            // Codex CLI >= 0.178 rejects `--add-dir` during `codex resume` with
+            // `Error: Cannot confirm --add-dir in the current workspace before resuming.`
+            // And when `yolo = true` (`--dangerously-bypass-approvals-and-sandbox`), Codex
+            // runs unsandboxed (`danger-full-access`) so `--add-dir` is redundant.
+            if !peer.yolo && !resumed {
+                for d in &add_dirs {
+                    argv.extend(["--add-dir".to_string(), d.clone()]);
+                }
             }
             argv.extend(peer.extra_args.clone());
         }
@@ -10758,6 +10764,21 @@ model = "gpt-6.2-sol"
         let codex_fresh = build_launch_plan(&ws, "codex", codex_cfg, None, &mut sessions, true);
         assert!(!codex_fresh.resumed);
         assert!(!codex_fresh.argv.contains(&"resume".to_string()));
+        // Default PeerConfig has yolo=true, so codex omits redundant --add-dir on both fresh and resume.
+        assert!(!codex_fresh.argv.contains(&"--add-dir".to_string()));
+        let codex_resumed = build_launch_plan(&ws, "codex", codex_cfg, None, &mut sessions, false);
+        assert!(codex_resumed.resumed);
+        assert!(!codex_resumed.argv.contains(&"--add-dir".to_string()));
+        // Non-yolo codex still keeps --add-dir on fresh launch, while omitting it on resume (>=0.178).
+        let mut codex_sandboxed = codex_cfg.clone();
+        codex_sandboxed.yolo = false;
+        let codex_sb_fresh = build_launch_plan(&ws, "codex", &codex_sandboxed, None, &mut sessions, true);
+        assert!(codex_sb_fresh.argv.contains(&"--add-dir".to_string()));
+        let codex_sb_resumed = build_launch_plan(&ws, "codex", &codex_sandboxed, None, &mut sessions, false);
+        assert!(!codex_sb_resumed.argv.contains(&"--add-dir".to_string()));
+        // Claude and Agy still keep --add-dir.
+        assert!(claude_resumed.argv.contains(&"--add-dir".to_string()));
+        assert!(agy_resumed.argv.contains(&"--add-dir".to_string()));
 
         let agy_kickoff = build_account_switch_kickoff_prompt(
             "agy",
