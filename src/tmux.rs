@@ -6798,7 +6798,10 @@ fn classify_screen_inner(cli: &str, raw_screen: &str, detect_limits: bool) -> (&
     let spinner_re = SPINNER_RE.get_or_init(|| Regex::new(r"^\s*[⠁-⣿](?:\s|$)").unwrap());
     static BUSY_RE: OnceLock<Regex> = OnceLock::new();
     let busy_re = BUSY_RE.get_or_init(|| {
-        Regex::new(r"(?i)esc to (?:cancel|interrupt)|escape to interrupt|ctrl\+c to interrupt|\b[1-9][0-9]* queued\b|edit queued messages|\b[1-9][0-9]* commands? still running\b|^\s*[⠀-⣿]*(?:Waiting for response|Thinking|Working|Responding|Running command|Loading|Churning|Brewing|Reasoning)").unwrap()
+        Regex::new(&format!(
+            r"(?i)esc to (?:cancel|interrupt)|escape to interrupt|ctrl\+c to interrupt|{QUEUED_WORK_RE}|edit queued messages|\b[1-9][0-9]* commands? still running\b|^\s*[⠀-⣿]*(?:Waiting for response|Thinking|Working|Responding|Running command|Loading|Churning|Brewing|Reasoning)"
+        ))
+        .unwrap()
     });
     static AGY_BG_RE: OnceLock<Regex> = OnceLock::new();
     let agy_bg_re = AGY_BG_RE
@@ -7647,11 +7650,39 @@ fn main_task_idle_proven(cli: &str, screen: &str) -> bool {
         && idle_footer_proven(cli, screen)
 }
 
+/// Real CLI queued-message counters appear standalone (`  2 queued`, `• 2 queued`),
+/// as a delimited status pill (`· 2 queued`, `(2 queued)`, `[2 queued]`), or with
+/// `message(s)` (`2 queued messages`). Do not match job/ticket IDs (`#31798 queued`)
+/// or ordinary assistant prose (`RTX block 2 queued in #31768`, wrapped `  2 queued)`).
+const QUEUED_WORK_RE: &str = concat!(
+    r"(?:^\s*(?:[•●·↳│]\s*)?[1-9]\d* queued(?:\s+messages?)?(?:\s*(?:$|[·•|]))",
+    r"|[·•|]\s*[1-9]\d* queued(?:\s+messages?)?(?:\s*(?:$|[·•|]))",
+    r"|\(\s*[1-9]\d* queued(?:\s+messages?)?\s*\)",
+    r"|\[\s*[1-9]\d* queued(?:\s+messages?)?\s*\])"
+);
+
 /// A row that shows work, for any CLI. It includes visible helpers and
 /// background commands. A usage check removes those it allows first.
 pub(crate) fn row_shows_work(row: &str) -> bool {
     static ACTIVE: OnceLock<Regex> = OnceLock::new();
-    let active = ACTIVE.get_or_init(|| Regex::new(r"(?i)esc(?:ape)? to (?:cancel|interrupt)|ctrl\+c to interrupt|\b[1-9]\d* queued\b|edit queued messages|↓ to manage|\b[1-9]\d* commands? still running\b|^\s*[⠁-⣿✶•●◯]+\s*(?:Working|Thinking|Considering|Running|Waiting|Generating|Agent\()|^\s*● \[[0-9]{1,2}:[0-9]{2}:[0-9]{2}\].*\brunning$").unwrap());
+    let active = ACTIVE.get_or_init(|| {
+        Regex::new(&format!(
+            concat!(
+                r"(?i)esc(?:ape)? to (?:cancel|interrupt)|ctrl\+c to interrupt|",
+                r"{queued}",
+                r"|edit queued messages|↓ to manage|\b[1-9]\d* commands? still running\b",
+                // Non-prose spinner/helper glyphs always indicate active/helper rows:
+                r"|^\s*[⠁-⣿✶◯]+\s*(?:Working|Thinking|Considering|Running|Waiting|Generating|Agent\()",
+                // `•` and `●` also prefix ordinary assistant prose in Codex/Claude (e.g.
+                // `● Waiting on codex's confirmation before deleting.`). Match only real
+                // UI shapes: `Agent(`, `Running (`, bare/parenthesized/ellipsis status rows.
+                r"|^\s*[•●]+\s*(?:Agent\(|Running\s*\(|(?:Working|Thinking|Considering|Running|Waiting|Generating)(?:\s*(?:$|[…(]|\.\.\.)|.*(?:…|\.\.\.)\s*(?:\(.*)?$))",
+                r"|^\s*● \[[0-9]{{1,2}}:[0-9]{{2}}:[0-9]{{2}}\].*\brunning$"
+            ),
+            queued = QUEUED_WORK_RE,
+        ))
+        .unwrap()
+    });
     active.is_match(row)
 }
 
@@ -10355,6 +10386,154 @@ esc to cancel                            Gemini 4 Neon · high · AI Credits: 88
             assert!(
                 !idle_footer_proven("claude", &bad),
                 "idle_footer_proven must refuse {why}:\n{bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn usage_read_ignores_assistant_prose_queued_job_ids_and_bullets() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let conn = crate::db::open_db(&tmp.path().join("test.db")).unwrap();
+
+        // Exact 80x50 live Claude idle layout captured when assistant prose above the prompt
+        // listed queued durable jobs (`RTX block 2 queued in #31768`, `#31798 queued)`,
+        // `#31830 queued)`), which previously false-triggered `\b[1-9]\d* queued\b`.
+        let live_claude_queued_prose = concat!(
+            "  - the general kernel, part c: INT8 prefill on slots (#1053 c, fixing the two\n",
+            "    review points, RTX timing #31876 waiting its turn)\n",
+            "  - the general kernel, part e: 16-bit prefill on slots (#1053 e, last RTX\n",
+            "    checks #31798 queued)\n",
+            "  - the two-code prefill speedup (#1099, RTX checks #31786 on the card, timing\n",
+            "    #31830 queued)\n",
+            "  - the sub-2-bit encoder duel (#1069, round-1 timing #31619)\n\n",
+            "● Agent \"#1054 build kit-v8 low-bit duel kit\" is waiting on its own background\n",
+            "  work · 3h 55m 47s\n\n",
+            "● The prefill duel's kit is nearly ready (#1062).\n\n",
+            "  Workers running:\n",
+            "  - INT8 decode in the engine (#1057)\n",
+            "  - the low-bit duels (#1054, RTX block 2 queued in #31768 and Spark timing\n",
+            "    #31754 running; #1062, last kit checks #31842 and #31855, Spark repeat check\n",
+            "    #31758)\n",
+            "  - the general kernel, part d: 16-bit decode on slots (#1053 d, landed, RTX\n",
+            "    timing #31823 waiting its turn)\n",
+            "  - the general kernel, part c: INT8 prefill on slots (#1053 c, fixing the two\n",
+            "    review points, RTX timing #31876 waiting its turn)\n",
+            "  - the general kernel, part e: 16-bit prefill on slots (#1053 e, last RTX\n",
+            "    checks #31798 queued)\n",
+            "  - the two-code prefill speedup (#1099, RTX checks #31786 on the card, timing\n",
+            "    #31830 queued)\n",
+            "  - the sub-2-bit encoder duel (#1069, round-1 timing #31619)\n\n",
+            "───────────────────────────────────────── cuteafd-claude 2026-12-19 (tpurtell) ─\n",
+            "❯\u{a0}\n",
+            "────────────────────────────────────────────────────────────────────────────────\n",
+            "  tj@raptor:/home/tj/Developer/cuteafd\n",
+            "  ⏵⏵ bypass permissions on · 15 background tasks · ← 1 agent · ↓ to manage\n\n",
+            "  ● main\n",
+            "  ◯ claude           waiting on 6 shells · #1054 build kit-v8 low-bit duel k…\n",
+            "  ◯ general-purpose  waiting on 1 shell · #1069 judge: sub-2-bit encoder due…\n",
+            "  ◯ general-purpose  waiting on 1 shell · #1053 ticket (d): A16 decode on sl…\n",
+            "  ◯ general-purpose  Checking smoke result in sp… 3h 56m 36s · ↓ 143.9k tokens\n",
+            "  ◯ general-purpose  waiting on 1 shell · #1053 ticket (e): A16 prefill on s…\n",
+            "  ↓ 2 more\n",
+        );
+        let first = usage_read_screen("claude", live_claude_queued_prose);
+        assert!(
+            first.is_some(),
+            "live idle Claude screen with queued job IDs in prose must pass usage_read_screen"
+        );
+        assert_eq!(classify_screen("claude", live_claude_queued_prose).0, "idle");
+        let later = live_claude_queued_prose
+            .replace("3h 56m 36s", "3h 56m 40s")
+            .replace("143.9k", "144.2k")
+            .replace("15 background", "14 background");
+        assert_eq!(
+            first,
+            usage_read_screen("claude", &later),
+            "helper timer/count updates must not break Claude stability comparison"
+        );
+        assert!(
+            !no_work_to_interrupt_proven(&conn, "claude", "claude", live_claude_queued_prose)
+                .unwrap(),
+            "active helper rows must still refuse guarded switch/relaunch"
+        );
+
+        // Plain idle Claude (no helpers) with prose bullets and wrapped queued job mentions:
+        for (why, prose) in [
+            ("wrapped parenthetical queued", "  - RTX block\n    2 queued)"),
+            ("bulleted prose Waiting", "● Waiting on codex's confirmation before deleting."),
+            ("bulleted prose Running", "● Running 6 workers right now."),
+            ("bulleted prose Working", "● Working through the reviews next."),
+            ("list item queued merges", "  - 2 queued merges waiting for rebase"),
+            ("parenthesized job id queued", "  (#31830 queued)"),
+        ] {
+            let plain = format!(
+                "{prose}\n───────────────────────────────────────── cuteafd-claude ─\n❯\u{a0}\n────────────────────────────────────────────────────────────────────────────────\n  tj@raptor:/home/tj/Developer/cuteafd\n  ⏵⏵ bypass permissions on (shift+tab to cycle) · ← 1 agent\n"
+            );
+            assert!(
+                usage_read_screen("claude", &plain).is_some(),
+                "plain idle Claude with {why} must pass usage_read_screen"
+            );
+            assert!(
+                no_work_to_interrupt_proven(&conn, "claude", "claude", &plain).unwrap(),
+                "plain idle Claude with {why} and zero helpers must pass no_work_to_interrupt_proven"
+            );
+        }
+
+        // Strict negative safety cases: genuine queued-message counters, active bullets,
+        // spinners, and interrupt hints MUST still be refused.
+        for row in [
+            "  2 queued",
+            "2 queued",
+            "  1 queued message",
+            "  3 queued messages",
+            "• 2 queued",
+            "  2 queued · Press up to edit",
+            "  ⏵⏵ bypass permissions on · 2 queued",
+            "  ⏵⏵ bypass permissions on · 2 queued · esc to interrupt",
+            "Working (2 queued)",
+            "[2 queued]",
+            "Press up to edit queued messages",
+            "• Working (12s • esc to interrupt)",
+            "• Working (3s)",
+            "● Working…",
+            "● Working...",
+            "● Thinking",
+            "● Running (peerswarm wait --peer agy)",
+            "● Agent(self: Example)  Generating · 5s",
+            "  ⣾ Generating...",
+            "✶ Considering… (esc to interrupt)",
+            "  ◯ Waiting...",
+            "  ● [10:48:40] sleep 30 running",
+        ] {
+            assert!(row_shows_work(row), "row_shows_work must still match real work row: {row:?}");
+        }
+        for (why, bad) in [
+            (
+                "working footer with esc to interrupt",
+                live_claude_queued_prose.replace("← 1 agent", "esc to interrupt"),
+            ),
+            (
+                "live spinner above queued prose",
+                format!("✻ Churning… (12s · ↓ 3.1k tokens)\n{live_claude_queued_prose}"),
+            ),
+            (
+                "standalone queued-message counter row above prompt",
+                live_claude_queued_prose.replace(
+                    "  - the sub-2-bit encoder duel (#1069, round-1 timing #31619)",
+                    "  2 queued",
+                ),
+            ),
+            (
+                "edit queued messages hint above prompt",
+                live_claude_queued_prose.replace(
+                    "  - the sub-2-bit encoder duel (#1069, round-1 timing #31619)",
+                    "  Press up to edit queued messages",
+                ),
+            ),
+        ] {
+            assert!(
+                usage_read_screen("claude", &bad).is_none(),
+                "usage_read_screen must refuse {why}"
             );
         }
     }
