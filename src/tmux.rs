@@ -8097,7 +8097,23 @@ fn claude_work_signs() -> &'static [Regex; 2] {
 /// codex's replies can start with "• Waiting" or say "2 queued", so only a row
 /// that ends like its status row is work: "• Working (12s • esc to interrupt)".
 fn codex_status_row_working(line: &str) -> bool {
-    line.trim_end().ends_with("esc to interrupt)")
+    let trimmed = line.trim_end();
+    if trimmed.ends_with("esc to interrupt)") {
+        return true;
+    }
+    // Codex >= 0.179 appends ` · N background terminal(s) running · /ps to …` on the
+    // same line right after `• Working (6m 41s • esc to interrupt)`.
+    if let Some((before, after)) = trimmed.split_once("esc to interrupt)") {
+        let before = before.trim_start();
+        let after = after.trim_start();
+        if before.starts_with('•')
+            && (before.trim_end().ends_with('•') || before.trim_end().ends_with('·'))
+            && (after.starts_with('·') || after.starts_with('•'))
+        {
+            return true;
+        }
+    }
+    false
 }
 
 fn nudge_danger(cli: &str, screen: &str) -> bool {
@@ -11294,7 +11310,19 @@ model = "gemini-4-neon-xhigh"
 ";
         assert_eq!(classify_screen("codex", working).0, "busy");
         assert!(nudge_danger("codex", working));
+        assert!(nudge_text_refused("codex", working));
         assert!(usage_read_screen("codex", working).is_none());
+
+        // Real live Codex v0.179.0 working row WITH background terminal suffix appended on
+        // the same line after `esc to interrupt)` must ALSO refuse nudges and classify as busy.
+        let working_bg_term = working.replace(
+            "• Working (2m 29s • esc to interrupt)",
+            "• Working (6m 41s • esc to interrupt) · 1 background terminal running · /ps to …",
+        );
+        assert_eq!(classify_screen("codex", &working_bg_term).0, "busy");
+        assert!(nudge_danger("codex", &working_bg_term));
+        assert!(nudge_text_refused("codex", &working_bg_term));
+        assert!(usage_read_screen("codex", &working_bg_term).is_none());
 
         // Same v0.179.0 boxed prompt once finished classifies as idle (even with prose bullets).
         let idle = "\
