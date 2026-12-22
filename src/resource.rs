@@ -10433,7 +10433,8 @@ capacity = 3
         for disabled in [false, true] {
             queued[1].no_backfill = disabled;
             let expected = disabled.then_some(release as i64);
-            let status = compute_hol_blockers(&ws, &held, &queued, &allocs, now);
+            // Status describes a new arrival, so take the snapshot before #30 joins.
+            let status = compute_hol_blockers(&ws, &held, &queued[..2], &allocs, now);
             assert_eq!(status["gpu0"].earliest_start_epoch, expected);
             let grant = evaluate_grant_eligibility_at(
                 &ws, 30, &["gpu0".into()], false, false, Some(60), false, 80,
