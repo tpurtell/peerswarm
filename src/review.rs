@@ -669,8 +669,7 @@ pub fn attach_or_request_merge_review_with_preflight(
                                     }
                                     if let Some(base_rev_id) = eval.base_review_id {
                                         let base_rv = get_review(conn, base_rev_id)?;
-                                        if can_link_base_review(&base_rv)
-                                        {
+                                        if can_link_base_review(&base_rv) {
                                             conn.execute(
                                                 "UPDATE reviews SET merge_id = ?1, updated_at = ?2 WHERE id = ?3 AND merge_id IS NULL",
                                                 params![mid, now, base_rv.id],
@@ -2609,7 +2608,10 @@ fn sole_change_request(conn: &Connection, mg: &MergeEntry) -> Result<Option<Revi
     let mut stmt = conn.prepare(&sql)?;
     let mut rows = stmt.query_map(params![mg.id, mg.branch, mg.item_id], map_review)?;
     let first = rows.next().transpose()?;
-    Ok(if rows.next().transpose()?.is_none() { first } else { None })
+    if rows.next().transpose()?.is_some() {
+        return Ok(None);
+    }
+    Ok(first)
 }
 
 fn resolves_full_review(
@@ -3421,6 +3423,7 @@ fn review_snapshot_matches(expected: &ReviewRecord, current: &ReviewRecord) -> b
         && current.round == expected.round
         && current.blockers_count == expected.blockers_count
         && current.important_count == expected.important_count
+        && current.created_at == expected.created_at
         && current.updated_at == expected.updated_at
         && current.status == expected.status
         && current.head_sha == expected.head_sha
@@ -6374,16 +6377,24 @@ model = "gpt-6.2-sol"
         let early = commit("early");
         let first = commit("reviewed");
         let fixed = commit("fixed");
-        let mg = merge::enqueue_merge_with_options(
-            &conn, None, branch, "dev", Some(&fixed), "claude", "standard", None, false, "", None,
-        ).unwrap();
+        run_git(root, &["commit", "--allow-empty", "-m", "equivalent tree"]);
+        let equivalent = run_git(root, &["rev-parse", "HEAD"]);
+        let later = commit("later");
         let now = now_iso();
         conn.execute(
-            "INSERT INTO reviews (kind, author_peer, reviewer_peer, requested_tier, branch,
+            "INSERT INTO items (title, created_at, updated_at) VALUES ('fix', ?1, ?1)",
+            params![now],
+        ).unwrap();
+        let item = conn.last_insert_rowid();
+        let mg = merge::enqueue_merge_with_options(
+            &conn, Some(item), branch, "dev", Some(&fixed), "claude", "standard", None, false, "", None,
+        ).unwrap();
+        conn.execute(
+            "INSERT INTO reviews (item_id, kind, author_peer, reviewer_peer, requested_tier, branch,
                 base_sha, head_sha, round, status, important_count, created_at, updated_at)
-             VALUES ('code','claude','codex','standard',?1,?2,?3,1,'changes_requested',2,?5,?5),
-                    ('code','claude','codex','standard',?1,?3,?4,2,'approved',0,?5,?5)",
-            params![branch, dev, first, fixed, now],
+             VALUES (?6,'code','claude','codex','standard',?1,?2,?3,1,'changes_requested',2,?5,?5),
+                    (?6,'code','claude','codex','standard',?1,?3,?4,2,'approved',0,?5,?5)",
+            params![branch, dev, first, fixed, now, item],
         ).unwrap();
         let r2 = conn.last_insert_rowid();
         let evaluate = || evaluate_merge_approval(Some(&ws), &conn, &mg).unwrap();
@@ -6396,7 +6407,24 @@ model = "gpt-6.2-sol"
         assert!(!evaluate_merge_approval(None, &conn, &mg).unwrap().approved);
         assert!(!evaluate_merge_approval_for_sha(Some(&ws), &conn, &mg, Some(&first)).unwrap().approved);
 
+        // Resolution is scoped to the reviewed R2 head, even for identical trees.
+        assert!(crate::ocr::check_rebase_only_equivalence(root, &dev, &fixed, &equivalent).is_some());
+        assert!(!evaluate_merge_approval_for_sha(Some(&ws), &conn, &mg, Some(&equivalent)).unwrap().approved);
+
+        // The two-round cap requires escalation after a second objection.
+        conn.execute_batch("SAVEPOINT escalation; UPDATE reviews SET status='changes_requested' WHERE round=2").unwrap();
+        conn.execute(
+            "INSERT INTO reviews (item_id, kind, author_peer, reviewer_peer, requested_tier,
+                branch, base_sha, head_sha, round, status, created_at, updated_at)
+             VALUES (?1,'code','claude','codex','standard',?2,?3,?4,3,'approved',?5,?5)",
+            params![item, branch, fixed, later, now],
+        ).unwrap();
+        assert!(!evaluate_merge_approval_for_sha(Some(&ws), &conn, &mg, Some(&later)).unwrap().approved);
+        conn.execute_batch("ROLLBACK TO escalation; RELEASE escalation").unwrap();
+
         for change in [
+            "item_id=NULL WHERE round=1",
+            "item_id=NULL WHERE round=2",
             "reviewer_peer='agy' WHERE round=2",
             "author_peer='agy' WHERE round=1",
             "branch='other' WHERE round=1",
@@ -6407,6 +6435,7 @@ model = "gpt-6.2-sol"
             "round=3 WHERE round=2",
             "status='pending' WHERE round=1",
             "updated_at='9999' WHERE round=1",
+            &format!("head_sha='{later}' WHERE round=1; UPDATE reviews SET base_sha='{later}' WHERE round=2"),
             &format!("base_sha='{early}' WHERE round=1"),
             &format!("head_sha='{early}' WHERE round=1"),
         ] {
@@ -6418,10 +6447,10 @@ model = "gpt-6.2-sol"
         let full = evaluate_merge_approval(None, &conn, &mg).unwrap();
         assert!(full.approved);
         conn.execute(
-            "INSERT INTO reviews (kind, author_peer, reviewer_peer, requested_tier, branch,
+            "INSERT INTO reviews (item_id, kind, author_peer, reviewer_peer, requested_tier, branch,
                 head_sha, round, status, created_at, updated_at)
-             VALUES ('code','claude','agy','standard',?1,?2,3,'changes_requested',?3,?3)",
-            params![branch, fixed, now],
+             VALUES (?4,'code','claude','agy','standard',?1,?2,3,'changes_requested',?3,?3)",
+            params![branch, fixed, now, item],
         ).unwrap();
         assert!(!evaluate().approved);
         assert!(!revalidate_merge_and_reviews_in_tx(&conn, &mg, &full.chain_reviews, true).unwrap());
