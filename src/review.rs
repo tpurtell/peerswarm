@@ -669,8 +669,7 @@ pub fn attach_or_request_merge_review_with_preflight(
                                     }
                                     if let Some(base_rev_id) = eval.base_review_id {
                                         let base_rv = get_review(conn, base_rev_id)?;
-                                        if base_rv.base_sha.is_none()
-                                            && base_rv.merge_id.is_none()
+                                        if can_link_base_review(&base_rv)
                                         {
                                             conn.execute(
                                                 "UPDATE reviews SET merge_id = ?1, updated_at = ?2 WHERE id = ?3 AND merge_id IS NULL",
@@ -2592,6 +2591,72 @@ struct CoveredCommit {
     merge_scoped: bool,
 }
 
+// Pinned ranges and objections stay independent of the merge linkage.
+fn can_link_base_review(rv: &ReviewRecord) -> bool {
+    rv.status != "changes_requested" && rv.base_sha.is_none() && rv.merge_id.is_none()
+}
+
+// A follow-up approval can resolve only its own R1. Read all objections in this
+// scope (including unlinked pinned ranges), without the candidate history cap.
+// Repeat inside the write transaction to catch a concurrent new objection.
+fn sole_change_request(conn: &Connection, mg: &MergeEntry) -> Result<Option<ReviewRecord>> {
+    let sql = format!(
+        "SELECT {REVIEW_SELECT_COLS} FROM reviews
+         WHERE kind = 'code' AND status = 'changes_requested'
+           AND (merge_id = ?1 OR (merge_id IS NULL AND branch = ?2 AND item_id IS ?3))
+         LIMIT 2"
+    );
+    let mut stmt = conn.prepare(&sql)?;
+    let mut rows = stmt.query_map(params![mg.id, mg.branch, mg.item_id], map_review)?;
+    let first = rows.next().transpose()?;
+    Ok(if rows.next().transpose()?.is_none() { first } else { None })
+}
+
+fn resolves_full_review(
+    ctx: Option<&crate::ocr::LocalRepoContext>,
+    r1: &ReviewRecord,
+    delta: &NormalizedCandidate,
+) -> bool {
+    let r2 = &delta.review;
+    let Some(base) = delta.canon_base.as_deref() else {
+        return false;
+    };
+    if r1.round != 1
+        || r1.id >= r2.id
+        || r1.updated_at > r2.created_at
+        || r1.author_peer != r2.author_peer
+        || r1.reviewer_peer != r2.reviewer_peer
+        || r1.branch != r2.branch
+        || r1.item_id != r2.item_id
+        || !is_sha40(base)
+        || !r1.head_sha.as_deref().is_some_and(|h| h.eq_ignore_ascii_case(base))
+        || base == delta.canon_head
+    {
+        return false;
+    }
+    let Some(ctx) = ctx else {
+        return r1.base_sha.is_none();
+    };
+    let repo = &ctx.repo_dir;
+    if !delta.base_in_git
+        || !delta.head_in_git
+        || !crate::ocr::git_commit_is_ancestor(repo, base, &delta.canon_head)
+    {
+        return false;
+    }
+    // A pinned OCR range must include every branch change through R1.
+    let Some(start) = r1.base_sha.as_deref() else {
+        return true;
+    };
+    let Some(start) = crate::ocr::resolve_commit_in_repo(repo, start) else {
+        return false;
+    };
+    ctx.base_commit
+        .as_deref()
+        .and_then(|tip| crate::ocr::git_commit_merge_base(repo, tip, base))
+        .is_some_and(|mb| crate::ocr::git_commit_is_ancestor(repo, &start, &mb))
+}
+
 pub fn evaluate_merge_approval(
     ws: Option<&Workspace>,
     conn: &Connection,
@@ -2619,6 +2684,7 @@ pub fn evaluate_merge_approval_by_id(
 ///    the merge SHA (canonical 40-hex or unambiguous abbreviated prefix).
 /// 2. **Delta chain**: an earlier covered SHA is extended to the merge SHA by one or more
 ///    approved/waived delta reviews (`base_sha..head_sha`) with zero unreviewed gap.
+///    An approved R2 can also resolve a matching full R1 requesting changes at its exact base.
 /// 3. **Explicit rebase-only equivalence** (requires `ws` + local git): verified by
 ///    `ocr::check_rebase_only_equivalence` (identical tree + identical merge-base tree, OR
 ///    forward base move with identical `git diff-tree ... | git patch-id --verbatim`).
@@ -3120,6 +3186,46 @@ pub fn evaluate_merge_approval_for_sha(
         }
     }
 
+    // Only the exact R2 target can use a changes-requested R1. Keep both
+    // out of the general coverage graph (including rebase equivalence).
+    for delta in &delta_candidates {
+        let r2 = &delta.review;
+        if r2.round != 2
+            || r2.status != "approved"
+            || r2.blockers_count != 0
+            || r2.important_count != 0
+            || r2.author_peer != mg.submitted_by
+            || r2.branch.as_ref() != Some(&mg.branch)
+            || r2.item_id != mg.item_id
+            || r2.merge_id.is_some_and(|id| id != mg.id)
+            || !is_sha40(&target_sha)
+            || delta.canon_head != target_sha
+        {
+            continue;
+        }
+        let Some(r1) = sole_change_request(conn, mg)? else {
+            break;
+        };
+        if resolves_full_review(local_ctx.as_ref(), &r1, delta) {
+            return Ok(MergeApprovalEvaluation {
+                approved: true,
+                kind: Some(MergeApprovalKind::DeltaChain),
+                merge_sha: Some(target_sha.clone()),
+                reviewed_sha: Some(target_sha),
+                review_id: Some(r2.id),
+                reviewer_peer: Some(r2.reviewer_peer.clone()),
+                review_status: Some(r2.status.clone()),
+                base_review_id: Some(r1.id),
+                stale: false,
+                state_label: format!(
+                    "MATCH: delta approved review #{} on #{} by {}",
+                    r2.id, r1.id, r2.reviewer_peer
+                ),
+                chain_reviews: vec![r1, r2.clone()],
+            });
+        }
+    }
+
     if let Some(hit) = pick_best_direct(&covered) {
         let rev_sha = if is_sha40(&hit.sha) {
             hit.sha.clone()
@@ -3312,6 +3418,10 @@ fn merge_snapshot_matches(expected: &MergeEntry, current: &MergeEntry) -> bool {
 
 fn review_snapshot_matches(expected: &ReviewRecord, current: &ReviewRecord) -> bool {
     current.kind == expected.kind
+        && current.round == expected.round
+        && current.blockers_count == expected.blockers_count
+        && current.important_count == expected.important_count
+        && current.updated_at == expected.updated_at
         && current.status == expected.status
         && current.head_sha == expected.head_sha
         && current.base_sha == expected.base_sha
@@ -3345,6 +3455,11 @@ fn revalidate_merge_and_reviews_in_tx(
             return Ok(false);
         };
         if !review_snapshot_matches(expected_rv, &current_rv) {
+            return Ok(false);
+        }
+        if current_rv.status == "changes_requested"
+            && sole_change_request(conn, &current_mg)?.map(|r| r.id) != Some(current_rv.id)
+        {
             return Ok(false);
         }
         if enforce_other_merge_base_match {
@@ -3466,7 +3581,7 @@ pub fn auto_link_matching_reviews_for_merge(
         }
         if let Some(base_rev_id) = eval.base_review_id {
             let base_rv = get_review(conn, base_rev_id)?;
-            if base_rv.base_sha.is_none() && base_rv.merge_id.is_none() {
+            if can_link_base_review(&base_rv) {
                 conn.execute(
                     "UPDATE reviews SET merge_id = ?1, updated_at = ?2 WHERE id = ?3 AND merge_id IS NULL",
                     params![merge_id, now, base_rv.id],
@@ -3623,7 +3738,7 @@ fn auto_link_open_merges_for_approved_review(
                 }
                 if let Some(base_rev_id) = eval.base_review_id {
                     let base_rv = get_review(conn, base_rev_id)?;
-                    if base_rv.base_sha.is_none() && base_rv.merge_id.is_none() {
+                    if can_link_base_review(&base_rv) {
                         conn.execute(
                             "UPDATE reviews SET merge_id = ?1, updated_at = ?2 WHERE id = ?3 AND merge_id IS NULL",
                             params![mg.id, now, base_rv.id],
@@ -6242,6 +6357,79 @@ model = "gpt-6.2-sol"
             )
             .unwrap();
         assert_eq!(auto_link_events_after, 0);
+    }
+
+    #[test]
+    fn approved_r2_resolves_only_its_contiguous_full_branch_change_request() {
+        let (_tmp, ws, conn) = init_git_ws_and_db();
+        let root = &ws.repo_root;
+        let branch = "work/claude/fix";
+        let dev = run_git(root, &["rev-parse", "HEAD"]);
+        run_git(root, &["checkout", "-b", branch]);
+        let commit = |name: &str| {
+            std::fs::write(root.join("other.rs"), name).unwrap();
+            run_git(root, &["commit", "-am", name]);
+            run_git(root, &["rev-parse", "HEAD"])
+        };
+        let early = commit("early");
+        let first = commit("reviewed");
+        let fixed = commit("fixed");
+        let mg = merge::enqueue_merge_with_options(
+            &conn, None, branch, "dev", Some(&fixed), "claude", "standard", None, false, "", None,
+        ).unwrap();
+        let now = now_iso();
+        conn.execute(
+            "INSERT INTO reviews (kind, author_peer, reviewer_peer, requested_tier, branch,
+                base_sha, head_sha, round, status, important_count, created_at, updated_at)
+             VALUES ('code','claude','codex','standard',?1,?2,?3,1,'changes_requested',2,?5,?5),
+                    ('code','claude','codex','standard',?1,?3,?4,2,'approved',0,?5,?5)",
+            params![branch, dev, first, fixed, now],
+        ).unwrap();
+        let r2 = conn.last_insert_rowid();
+        let evaluate = || evaluate_merge_approval(Some(&ws), &conn, &mg).unwrap();
+        let hit = evaluate();
+        assert_eq!(hit.kind, Some(MergeApprovalKind::DeltaChain));
+        assert!(hit.approved && !hit.stale);
+        assert_eq!(hit.base_review_id, Some(r2 - 1));
+        assert_eq!(hit.review_id, Some(r2));
+        assert_eq!(hit.chain_reviews.len(), 2);
+        assert!(!evaluate_merge_approval(None, &conn, &mg).unwrap().approved);
+        assert!(!evaluate_merge_approval_for_sha(Some(&ws), &conn, &mg, Some(&first)).unwrap().approved);
+
+        for change in [
+            "reviewer_peer='agy' WHERE round=2",
+            "author_peer='agy' WHERE round=1",
+            "branch='other' WHERE round=1",
+            "branch='other' WHERE round=2",
+            "status='waived' WHERE round=2",
+            "important_count=1 WHERE round=2",
+            "blockers_count=1 WHERE round=2",
+            "round=3 WHERE round=2",
+            "status='pending' WHERE round=1",
+            "updated_at='9999' WHERE round=1",
+            &format!("base_sha='{early}' WHERE round=1"),
+            &format!("head_sha='{early}' WHERE round=1"),
+        ] {
+            conn.execute_batch(&format!("SAVEPOINT scenario; UPDATE reviews SET {change}")).unwrap();
+            assert!(!evaluate().approved, "{change}");
+            conn.execute_batch("ROLLBACK TO scenario; RELEASE scenario").unwrap();
+        }
+        conn.execute("UPDATE reviews SET base_sha=NULL WHERE round=1", []).unwrap();
+        let full = evaluate_merge_approval(None, &conn, &mg).unwrap();
+        assert!(full.approved);
+        conn.execute(
+            "INSERT INTO reviews (kind, author_peer, reviewer_peer, requested_tier, branch,
+                head_sha, round, status, created_at, updated_at)
+             VALUES ('code','claude','agy','standard',?1,?2,3,'changes_requested',?3,?3)",
+            params![branch, fixed, now],
+        ).unwrap();
+        assert!(!evaluate().approved);
+        assert!(!revalidate_merge_and_reviews_in_tx(&conn, &mg, &full.chain_reviews, true).unwrap());
+        conn.execute("DELETE FROM reviews WHERE round=3", []).unwrap();
+        auto_link_matching_reviews_for_merge(None, &conn, mg.id, true).unwrap().unwrap();
+        assert_eq!(merge::get_merge(&conn, mg.id).unwrap().status, "approved");
+        assert_eq!(get_review(&conn, r2 - 1).unwrap().merge_id, None);
+        assert!(evaluate().approved);
     }
 
     #[test]
