@@ -1352,6 +1352,14 @@ pub fn cleanup_domain(ws: &Workspace, host: &str, is_local: bool) -> Vec<String>
         .collect()
 }
 
+/// Map each configured (and extra) resource lock to the canonical host names it covers.
+pub(crate) fn resource_covered_hosts(
+    ws: &Workspace,
+    extra_locks: &[String],
+) -> BTreeMap<String, Vec<String>> {
+    HostMap::build(ws, extra_locks).covers
+}
+
 /// The lock a cleanup of `host` takes for its own work (see `HostMap::shared_lock`).
 pub fn cleanup_shared_lock(ws: &Workspace, host: &str, is_local: bool) -> Option<String> {
     let map = HostMap::build(ws, &[]);

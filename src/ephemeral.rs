@@ -2,9 +2,14 @@
 //! No resource fence or release semantics are changed here. Observing absent
 //! containers cannot prove an unsettled Docker launch will never complete.
 use crate::config::Workspace;
+use crate::exclusive_hosts::resource_covered_hosts;
+use crate::proc_util::is_process_alive;
+use crate::resource::{
+    is_provisional_teardown_fence, is_ticket_fenced, resource_requires_fail_closed_teardown,
+};
 use crate::{db, jobs, tmux::shell_quote};
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::process::{Command, Output};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -14,6 +19,7 @@ pub(crate) const HOOK_TOTAL_SECS: u64 = 25;
 const HOOK_KILL_GRACE_SECS: u64 = 2;
 const HOOK_TIMEOUT: &str = "23s"; // +2s timeout kill grace: <=25s total.
 const SWEEP_INTERVAL: Duration = Duration::from_secs(15);
+const MAX_DEFER_INTERVAL: Duration = Duration::from_secs(60 * 60);
 
 pub(crate) fn generation(unit: &str) -> Option<&str> {
     let name = unit.strip_suffix(".service").unwrap_or(unit);
@@ -188,6 +194,12 @@ fn scan_command(
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DeferLog {
+    Deferred,
+    CapLogged,
+}
+
 #[derive(Default)]
 struct Sweep {
     active: bool,
@@ -195,44 +207,344 @@ struct Sweep {
     host_index: usize,
     cursor: HashMap<String, usize>,
     warnings: HashMap<String, String>,
+    last_swept: HashMap<String, Instant>,
+    deferred: HashMap<String, DeferLog>,
 }
 static SWEEP: Mutex<Option<Sweep>> = Mutex::new(None);
 
-fn warn_once(ws: &Workspace, key: String, reason: &str) {
-    if let Ok(mut guard) = SWEEP.lock() {
-        let state = guard.get_or_insert_with(Sweep::default);
-        if state.warnings.get(&key).is_some_and(|old| old == reason) {
+fn warn_once_in(ws: &Workspace, state: &Mutex<Option<Sweep>>, key: String, reason: &str) {
+    let should_log = {
+        let Ok(mut guard) = state.lock() else {
             return;
+        };
+        let s = guard.get_or_insert_with(Sweep::default);
+        if s.warnings.get(&key).is_some_and(|old| old == reason) {
+            false
+        } else {
+            // Keep the process-local alert set bounded. No DB writes in this backstop.
+            if s.warnings.len() >= 2048 {
+                s.warnings.clear();
+            }
+            s.warnings.insert(key.clone(), reason.into());
+            true
         }
-        // Keep the process-local alert set bounded. No DB writes in this backstop.
-        if state.warnings.len() >= 2048 {
-            state.warnings.clear();
-        }
-        state.warnings.insert(key.clone(), reason.into());
+    };
+    if should_log {
         db::append_swarm_log(ws, "WARN", "ephemeral-cleanup", &format!("{key}: {reason}"));
     }
 }
 
-fn sweep_host(ws: &Workspace, host: &str) {
-    sweep_host_with(ws, host, scan_command, jobs::ephemeral_cleanup_job_ended);
+enum HostLockState {
+    Free,
+    Exclusive(String),
+    Unavailable(&'static str),
 }
 
+struct HeldTicket {
+    seq: i64,
+    resources: Vec<String>,
+    allocs: BTreeMap<String, usize>,
+    exclusive: bool,
+    pid: i64,
+    pid_start_ticks: i64,
+    fenced_job_id: Option<i64>,
+    fence_reason: Option<String>,
+}
+
+fn is_held_ticket_active(t: &HeldTicket) -> bool {
+    if is_process_alive(t.pid, t.pid_start_ticks) {
+        return true;
+    }
+    if is_provisional_teardown_fence(t.fenced_job_id, t.fence_reason.as_deref()) {
+        return t
+            .resources
+            .iter()
+            .any(|r| resource_requires_fail_closed_teardown(r));
+    }
+    is_ticket_fenced(t.fenced_job_id, t.fence_reason.as_deref())
+}
+
+fn format_lock_reason(prefix: &str, resources: &BTreeSet<String>, seqs: &BTreeSet<i64>) -> String {
+    let res = resources.iter().cloned().collect::<Vec<_>>().join(", ");
+    let ids = seqs
+        .iter()
+        .map(|s| format!("#{s}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let noun = if seqs.len() == 1 { "ticket" } else { "tickets" };
+    format!("{prefix}: {res} ({noun} {ids})")
+}
+
+fn load_held_tickets(
+    ws: &Workspace,
+) -> Result<(BTreeMap<i64, HeldTicket>, Vec<i64>), &'static str> {
+    let conn = rusqlite::Connection::open_with_flags(
+        &ws.db_path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .map_err(|_| "resource lock state unavailable (db open failed); skipping remote SSH sweep")?;
+    conn.busy_timeout(Duration::from_millis(250)).map_err(|_| {
+        "resource lock state unavailable (busy_timeout failed); skipping remote SSH sweep"
+    })?;
+    let mut stmt = conn
+        .prepare(
+            "SELECT t.seq, t.resources_json, t.exclusive, t.pid, t.pid_start_ticks,
+                    t.fenced_job_id, t.fence_reason, a.resource, a.slot_count
+               FROM resource_tickets t
+               LEFT JOIN (
+                   SELECT ticket_seq, resource, COUNT(*) AS slot_count
+                     FROM resource_allocations
+                    GROUP BY ticket_seq, resource
+               ) a ON a.ticket_seq = t.seq
+              WHERE t.state = 'held'
+              ORDER BY t.seq ASC",
+        )
+        .map_err(|_| "resource lock state unavailable (query failed); skipping remote SSH sweep")?;
+    let rows = stmt
+        .query_map([], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, i64>(2)? != 0,
+                r.get::<_, i64>(3)?,
+                r.get::<_, i64>(4)?,
+                r.get::<_, Option<i64>>(5)?,
+                r.get::<_, Option<String>>(6)?,
+                r.get::<_, Option<String>>(7)?,
+                r.get::<_, Option<i64>>(8)?,
+            ))
+        })
+        .map_err(|_| "resource lock state unavailable (scan failed); skipping remote SSH sweep")?;
+
+    let mut by_seq: BTreeMap<i64, HeldTicket> = BTreeMap::new();
+    let mut bad_json_seqs = Vec::new();
+    for row in rows {
+        let (seq, json, exclusive, pid, pid_start_ticks, fenced_job_id, fence_reason, a_res, a_cnt) =
+            row.map_err(|_| {
+                "resource lock state unavailable (row read failed); skipping remote SSH sweep"
+            })?;
+        let entry = by_seq.entry(seq).or_insert_with(|| {
+            let mut resources = Vec::new();
+            match serde_json::from_str::<Vec<String>>(&json) {
+                Ok(parsed) => {
+                    for r in parsed.into_iter().map(|s| s.trim().to_string()) {
+                        if !r.is_empty() && !resources.contains(&r) {
+                            resources.push(r);
+                        }
+                    }
+                }
+                Err(_) => bad_json_seqs.push(seq),
+            }
+            HeldTicket {
+                seq,
+                resources,
+                allocs: BTreeMap::new(),
+                exclusive,
+                pid,
+                pid_start_ticks,
+                fenced_job_id,
+                fence_reason,
+            }
+        });
+        if let Some(res) = a_res.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {
+            entry.allocs.insert(res.clone(), a_cnt.unwrap_or(0).max(0) as usize);
+            if !entry.resources.contains(&res) {
+                entry.resources.push(res);
+            }
+        }
+    }
+    Ok((by_seq, bad_json_seqs))
+}
+
+/// Read-only check whether remote `host` currently has an active held exclusive
+/// lock (`ticket.exclusive`, `capacity <= 1`, or a single ticket holding all
+/// `capacity` slots of a lock covering `host`, plus explicit exclusive unmapped
+/// locks). Only `state = 'held'` tickets count; queued and dead unfenced tickets
+/// do not. A single malformed `resources_json` row warns and is skipped without
+/// halting checks for other rows.
+fn host_exclusive_lock(
+    ws: &Workspace,
+    state: &Mutex<Option<Sweep>>,
+    host: &str,
+) -> HostLockState {
+    if host == "local" {
+        return HostLockState::Free;
+    }
+    let (by_seq, bad_json_seqs) = match load_held_tickets(ws) {
+        Ok(ok) => ok,
+        Err(reason) => return HostLockState::Unavailable(reason),
+    };
+    for seq in bad_json_seqs {
+        warn_once_in(
+            ws,
+            state,
+            format!("ticket #{seq} resources_json"),
+            "malformed resources_json; ignoring JSON list for exclusive-lock check",
+        );
+    }
+
+    let active: Vec<HeldTicket> = by_seq.into_values().filter(is_held_ticket_active).collect();
+    if active.is_empty() {
+        return HostLockState::Free;
+    }
+    let extra_locks: Vec<String> = active
+        .iter()
+        .flat_map(|t| t.resources.iter().cloned())
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    let covers = resource_covered_hosts(ws, &extra_locks);
+    let target = ws.canonicalize_host_name(host.trim());
+    let (mut host_res, mut host_seqs) = (BTreeSet::new(), BTreeSet::new());
+    let (mut unmapped_res, mut unmapped_seqs) = (BTreeSet::new(), BTreeSet::new());
+
+    for t in &active {
+        for res in &t.resources {
+            let covered = covers.get(res).map(Vec::as_slice).unwrap_or(&[]);
+            if covered.is_empty() {
+                if t.exclusive {
+                    unmapped_res.insert(res.clone());
+                    unmapped_seqs.insert(t.seq);
+                }
+            } else if covered.iter().any(|h| h == &target) {
+                let cap = ws.resource_capacity(res);
+                let slots = t.allocs.get(res).copied().unwrap_or(0);
+                if t.exclusive || cap <= 1 || slots >= cap {
+                    host_res.insert(res.clone());
+                    host_seqs.insert(t.seq);
+                }
+            }
+        }
+    }
+    if !host_res.is_empty() {
+        HostLockState::Exclusive(format_lock_reason("exclusive lock held", &host_res, &host_seqs))
+    } else if !unmapped_res.is_empty() {
+        HostLockState::Exclusive(format_lock_reason(
+            "unmapped exclusive lock held",
+            &unmapped_res,
+            &unmapped_seqs,
+        ))
+    } else {
+        HostLockState::Free
+    }
+}
+
+fn record_sweep_success(state: &Mutex<Option<Sweep>>, host: &str, now: Instant) {
+    if let Ok(mut guard) = state.lock() {
+        guard
+            .get_or_insert_with(Sweep::default)
+            .last_swept
+            .insert(host.into(), now);
+    }
+}
+
+#[cfg(test)]
 fn sweep_host_with(
     ws: &Workspace,
     host: &str,
+    scan: impl FnMut(&str, &str, &str, Option<&Identity>) -> std::io::Result<Output>,
+    job_ended: impl FnOnce(&crate::models::JobRecord, Instant) -> bool,
+) {
+    sweep_host_at(ws, host, &SWEEP, Instant::now(), scan, job_ended);
+}
+
+fn sweep_host_at(
+    ws: &Workspace,
+    host: &str,
+    state: &Mutex<Option<Sweep>>,
+    now: Instant,
     mut scan: impl FnMut(&str, &str, &str, Option<&Identity>) -> std::io::Result<Output>,
     job_ended: impl FnOnce(&crate::models::JobRecord, Instant) -> bool,
 ) {
+    if host != "local" {
+        match host_exclusive_lock(ws, state, host) {
+            HostLockState::Unavailable(reason) => {
+                warn_once_in(ws, state, format!("host {host} lock-check"), reason);
+                return;
+            }
+            HostLockState::Exclusive(reason) => {
+                enum Action {
+                    Defer(bool),
+                    SweepCap(bool),
+                    SweepInitial,
+                }
+                let action = {
+                    let Ok(mut guard) = state.lock() else {
+                        return;
+                    };
+                    let s = guard.get_or_insert_with(Sweep::default);
+                    s.warnings.remove(&format!("host {host} lock-check"));
+                    match s.last_swept.get(host) {
+                        Some(last) if now.saturating_duration_since(*last) < MAX_DEFER_INTERVAL => {
+                            let log = s.deferred.insert(host.into(), DeferLog::Deferred)
+                                != Some(DeferLog::Deferred);
+                            Action::Defer(log)
+                        }
+                        Some(_) => {
+                            let log = s.deferred.insert(host.into(), DeferLog::CapLogged)
+                                != Some(DeferLog::CapLogged);
+                            Action::SweepCap(log)
+                        }
+                        None => Action::SweepInitial,
+                    }
+                };
+                match action {
+                    Action::Defer(log) => {
+                        if log {
+                            db::append_swarm_log(
+                                ws,
+                                "INFO",
+                                "ephemeral-cleanup",
+                                &format!("host {host}: deferring periodic SSH sweep ({reason})"),
+                            );
+                        }
+                        return;
+                    }
+                    Action::SweepCap(log) => {
+                        if log {
+                            db::append_swarm_log(
+                                ws,
+                                "INFO",
+                                "ephemeral-cleanup",
+                                &format!(
+                                    "host {host}: exclusive lock held >= {}m since last sweep; running bounded sweep ({reason})",
+                                    MAX_DEFER_INTERVAL.as_secs() / 60
+                                ),
+                            );
+                        }
+                    }
+                    Action::SweepInitial => {}
+                }
+            }
+            HostLockState::Free => {
+                let cleared = state.lock().ok().is_some_and(|mut g| {
+                    let s = g.get_or_insert_with(Sweep::default);
+                    s.warnings.remove(&format!("host {host} lock-check"));
+                    s.deferred.remove(host).is_some()
+                });
+                if cleared {
+                    db::append_swarm_log(
+                        ws,
+                        "INFO",
+                        "ephemeral-cleanup",
+                        &format!("host {host}: exclusive lock cleared; resuming periodic SSH sweep"),
+                    );
+                }
+            }
+        }
+    }
+
     let workspace = workspace_id(ws);
     let result = scan(host, "list", &workspace, None);
     let key = format!("host {host}");
     let Ok(output) = result else {
-        warn_once(ws, key, "managed-container discovery unavailable");
+        warn_once_in(ws, state, key, "managed-container discovery unavailable");
         return;
     };
     if !output.status.success() {
-        warn_once(
+        warn_once_in(
             ws,
+            state,
             key,
             "managed-container discovery failed or identity mismatch; no stop attempted",
         );
@@ -240,31 +552,33 @@ fn sweep_host_with(
     }
     if !output.stderr.is_empty() {
         // Do not include daemon-controlled labels/strings in logs.
-        warn_once(
+        warn_once_in(
             ws,
+            state,
             key.clone(),
             "discovery skipped an invalid or unavailable container",
         );
     }
     let Ok(text) = std::str::from_utf8(&output.stdout) else {
-        warn_once(ws, key, "invalid Docker inventory");
+        warn_once_in(ws, state, key, "invalid Docker inventory");
         return;
     };
     let Some(ids) = parse_inventory(text) else {
-        warn_once(ws, key, "invalid managed identity; no stop attempted");
+        warn_once_in(ws, state, key, "invalid managed identity; no stop attempted");
         return;
     };
     if ids.is_empty() {
+        record_sweep_success(state, host, now);
         return;
     }
     // One candidate per turn, rotating past active/missing rows so neither can
     // starve an ended generation. All subprocesses bounded, off collector.
     let candidate = {
-        let Ok(mut guard) = SWEEP.lock() else {
+        let Ok(mut guard) = state.lock() else {
             return;
         };
-        let state = guard.get_or_insert_with(Sweep::default);
-        let next = state.cursor.entry(host.into()).or_default();
+        let s = guard.get_or_insert_with(Sweep::default);
+        let next = s.cursor.entry(host.into()).or_default();
         let len = ids.len();
         let value = ids.into_iter().nth(*next % len);
         *next = next.wrapping_add(1);
@@ -280,15 +594,16 @@ fn sweep_host_with(
         rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
     );
     let Ok(conn) = conn else {
-        warn_once(ws, key, "job registry unavailable; no stop attempted");
+        warn_once_in(ws, state, key, "job registry unavailable; no stop attempted");
         return;
     };
     if conn.busy_timeout(Duration::from_millis(250)).is_err() {
         return;
     }
     let Ok(job) = jobs::get_job(&conn, id.id) else {
-        warn_once(
+        warn_once_in(
             ws,
+            state,
             key,
             "job registry missing or unreadable; no stop attempted",
         );
@@ -298,26 +613,76 @@ fn sweep_host_with(
         || job.unit_name != id.unit
         || generation(&job.unit_name) != Some(id.generation.as_str())
     {
-        warn_once(ws, key, "job/host/generation mismatch; no stop attempted");
+        warn_once_in(ws, state, key, "job/host/generation mismatch; no stop attempted");
         return;
     }
     drop(conn);
     if !job_ended(&job, Instant::now() + Duration::from_secs(4)) {
+        record_sweep_success(state, host, now);
         return;
     }
+    // Once a leftover container has been listed for an ended job, finish
+    // removing it even if an exclusive lock arrived mid-sweep.
     match scan(host, "cleanup", &workspace, Some(&id)) {
-        Ok(out) if out.status.success() => db::append_swarm_log(
+        Ok(out) if out.status.success() => {
+            record_sweep_success(state, host, now);
+            db::append_swarm_log(
+                ws,
+                "INFO",
+                "ephemeral-cleanup",
+                &format!("{key}: no running owned container observed (not lease proof)"),
+            );
+        }
+        _ => warn_once_in(
             ws,
-            "INFO",
-            "ephemeral-cleanup",
-            &format!("{key}: no running owned container observed (not lease proof)"),
-        ),
-        _ => warn_once(
-            ws,
+            state,
             key,
             "owned-container stop/verification pending; inspect exact generation",
         ),
     }
+}
+
+fn sweep_hosts(ws: &Workspace) -> Vec<String> {
+    std::iter::once("local".into())
+        .chain(ws.config.remote_hosts.iter().map(|h| h.host.clone()))
+        .collect()
+}
+
+fn schedule_sweep_with(
+    state: &Mutex<Option<Sweep>>,
+    hosts: &[String],
+    now: Instant,
+    launch: impl FnOnce(String, Instant) -> bool,
+) -> Option<String> {
+    if hosts.is_empty() {
+        return None;
+    }
+    let host = {
+        let Ok(mut guard) = state.try_lock() else {
+            return None;
+        };
+        let s = guard.get_or_insert_with(Sweep::default);
+        if s.active
+            || s.last
+                .is_some_and(|t| now.saturating_duration_since(t) < SWEEP_INTERVAL)
+        {
+            return None;
+        }
+        let host = hosts[s.host_index % hosts.len()].clone();
+        s.host_index = s.host_index.wrapping_add(1);
+        s.active = true;
+        s.last = Some(now);
+        host
+    };
+    if !launch(host.clone(), now) {
+        if let Ok(mut g) = state.lock() {
+            if let Some(s) = g.as_mut() {
+                s.active = false;
+            }
+        }
+        return None;
+    }
+    Some(host)
 }
 
 /// Call from collect_pass. Do not run Docker/SSH/DB work on the collector; a
@@ -328,49 +693,35 @@ pub(crate) fn schedule_sweep(ws: &Workspace) {
     {
         return;
     }
-    let hosts: Vec<String> = std::iter::once("local".into())
-        .chain(ws.config.remote_hosts.iter().map(|h| h.host.clone()))
-        .collect();
-    let host = {
-        let Ok(mut guard) = SWEEP.try_lock() else {
-            return;
-        };
-        let state = guard.get_or_insert_with(Sweep::default);
-        if state.active || state.last.is_some_and(|t| t.elapsed() < SWEEP_INTERVAL) {
-            return;
-        }
-        let host = hosts[state.host_index % hosts.len()].clone();
-        state.host_index = state.host_index.wrapping_add(1);
-        state.active = true;
-        state.last = Some(Instant::now());
-        host
-    };
+    let hosts = sweep_hosts(ws);
     let ws = ws.clone();
-    if std::thread::Builder::new()
-        .name("ephemeral-cleanup".into())
-        .spawn(move || {
-            // Always clear the scheduling flag even if a worker unwinds.
-            struct Reset;
-            impl Drop for Reset {
-                fn drop(&mut self) {
-                    if let Ok(mut g) = SWEEP.lock() {
-                        if let Some(s) = g.as_mut() {
-                            s.active = false;
+    schedule_sweep_with(&SWEEP, &hosts, Instant::now(), move |host, now| {
+        std::thread::Builder::new()
+            .name("ephemeral-cleanup".into())
+            .spawn(move || {
+                // Always clear the scheduling flag even if a worker unwinds.
+                struct Reset;
+                impl Drop for Reset {
+                    fn drop(&mut self) {
+                        if let Ok(mut g) = SWEEP.lock() {
+                            if let Some(s) = g.as_mut() {
+                                s.active = false;
+                            }
                         }
                     }
                 }
-            }
-            let _reset = Reset;
-            sweep_host(&ws, &host);
-        })
-        .is_err()
-    {
-        if let Ok(mut g) = SWEEP.lock() {
-            if let Some(s) = g.as_mut() {
-                s.active = false;
-            }
-        }
-    }
+                let _reset = Reset;
+                sweep_host_at(
+                    &ws,
+                    &host,
+                    &SWEEP,
+                    now,
+                    scan_command,
+                    jobs::ephemeral_cleanup_job_ended,
+                );
+            })
+            .is_ok()
+    });
 }
 
 #[cfg(test)]
@@ -744,5 +1095,652 @@ model = "gemini-4-neon-high"
                 .len(),
             1
         );
+    }
+
+    const CLUSTER_DEFER_TOML: &str = r#"
+[project]
+name = "ephemeral-defer-fixture"
+integration_branch = "dev"
+state_dir = "peerswarm.state"
+master = "agy"
+coordinator_host = "raptor"
+
+[telemetry]
+host_aliases = { local = "raptor", oliver = "maxq" }
+
+[peers.agy]
+cli = "agy"
+vendor = "google"
+model = "gemini-4-neon-xhigh"
+
+[resources]
+order = ["sparks", "gpu0", "gpu1", "rhea", "moa", "kakapo", "cassowary", "kakapo-gpu", "cassowary-gpu", "maxq", "maxq-build", "build", "export-mem", "cpu-gate"]
+
+[resources.definitions.sparks]
+capacity = 1
+hosts = ["ostrich", "dodo", "emu", "kiwi", "rhea", "moa"]
+
+[resources.definitions.gpu0]
+capacity = 1
+
+[resources.definitions.gpu1]
+capacity = 1
+
+[resources.definitions.rhea]
+capacity = 1
+ssh_host = "rhea"
+
+[resources.definitions.moa]
+capacity = 1
+ssh_host = "moa"
+
+[resources.definitions.kakapo]
+capacity = 3
+ssh_host = "kakapo"
+
+[resources.definitions.kakapo-gpu]
+capacity = 1
+ssh_host = "kakapo"
+
+[resources.definitions.cassowary]
+capacity = 3
+ssh_host = "cassowary"
+
+[resources.definitions.cassowary-gpu]
+capacity = 1
+ssh_host = "cassowary"
+
+[resources.definitions.maxq]
+capacity = 1
+ssh_host = "maxq"
+
+[resources.definitions.maxq-build]
+capacity = 2
+ssh_host = "maxq"
+
+[resources.definitions.build]
+capacity = 5
+
+[resources.definitions.export-mem]
+capacity = 1
+
+[resources.definitions.cpu-gate]
+capacity = 3
+
+[[remote_hosts]]
+host = "maxq"
+role = "quant-and-cpu-gate"
+
+[[remote_hosts]]
+host = "kakapo"
+role = "lan-build-seed"
+
+[[remote_hosts]]
+host = "cassowary"
+role = "lan-build-seed"
+
+[[remote_hosts]]
+host = "ostrich"
+role = "spark-rank-0"
+
+[[remote_hosts]]
+host = "dodo"
+role = "spark-rank-1"
+
+[[remote_hosts]]
+host = "emu"
+role = "spark-rank-2"
+
+[[remote_hosts]]
+host = "kiwi"
+role = "spark-rank-3"
+
+[[remote_hosts]]
+host = "rhea"
+role = "spark-rank-4"
+
+[[remote_hosts]]
+host = "moa"
+role = "spark-rank-5"
+"#;
+
+    fn defer_fixture(toml: &str) -> (tempfile::TempDir, Workspace, rusqlite::Connection) {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("repo");
+        fs::create_dir_all(root.join("peerswarm.state/work")).unwrap();
+        fs::write(root.join("peerswarm.toml"), toml).unwrap();
+        let ws = Workspace::discover(Some(&root)).unwrap();
+        let conn = db::open_workspace_db(&ws).unwrap();
+        (tmp, ws, conn)
+    }
+
+    fn insert_ticket_raw(
+        conn: &rusqlite::Connection,
+        seq: i64,
+        resources_json: &str,
+        state: &str,
+        exclusive: bool,
+        pid: i64,
+        ticks: i64,
+        fenced_job_id: Option<i64>,
+        fence_reason: Option<&str>,
+        allocs: &[(&str, i64)],
+    ) {
+        conn.execute(
+            "INSERT INTO resource_tickets (
+                seq, resources_json, exclusive, state, pid, pid_start_ticks,
+                owner, command, fenced_job_id, fence_reason, created_at, granted_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'claude', 'timing-run', ?7, ?8, CURRENT_TIMESTAMP, ?9)",
+            rusqlite::params![
+                seq,
+                resources_json,
+                exclusive as i64,
+                state,
+                pid,
+                ticks,
+                fenced_job_id,
+                fence_reason,
+                (state == "held").then_some("2026-12-23T00:00:00Z"),
+            ],
+        )
+        .unwrap();
+        for (res, slot) in allocs {
+            conn.execute(
+                "INSERT INTO resource_allocations (ticket_seq, resource, slot_index) VALUES (?1, ?2, ?3)",
+                rusqlite::params![seq, res, slot],
+            )
+            .unwrap();
+        }
+    }
+
+    fn insert_ticket(
+        conn: &rusqlite::Connection,
+        seq: i64,
+        resources: &[&str],
+        state: &str,
+        exclusive: bool,
+        pid: i64,
+        ticks: i64,
+        fenced_job_id: Option<i64>,
+        fence_reason: Option<&str>,
+        allocs: &[(&str, i64)],
+    ) {
+        insert_ticket_raw(
+            conn,
+            seq,
+            &serde_json::to_string(resources).unwrap(),
+            state,
+            exclusive,
+            pid,
+            ticks,
+            fenced_job_id,
+            fence_reason,
+            allocs,
+        );
+    }
+
+    fn release_ticket(conn: &rusqlite::Connection, seq: i64) {
+        conn.execute("DELETE FROM resource_allocations WHERE ticket_seq = ?1", [seq])
+            .unwrap();
+        conn.execute(
+            "UPDATE resource_tickets SET state = 'released', released_at = CURRENT_TIMESTAMP, fenced_job_id = NULL, fence_reason = NULL WHERE seq = ?1",
+            [seq],
+        )
+        .unwrap();
+    }
+
+    fn status_output(code: i32, stdout: Vec<u8>) -> std::io::Result<Output> {
+        use std::os::unix::process::ExitStatusExt;
+        Ok(Output {
+            status: std::process::ExitStatus::from_raw(code << 8),
+            stdout,
+            stderr: Vec::new(),
+        })
+    }
+
+    #[test]
+    fn schedule_sweep_rotates_without_redistributing_skipped_turns_and_enforces_60m_cap() {
+        let (_tmp, ws, conn) = defer_fixture(CLUSTER_DEFER_TOML);
+        let (pid, ticks) = crate::proc_util::current_pid_and_ticks();
+        // Verify production schedule_sweep honors cfg(test) isolation and sweep_hosts includes local + remotes.
+        schedule_sweep(&ws);
+        let configured_hosts = sweep_hosts(&ws);
+        assert_eq!(configured_hosts[0], "local");
+        assert!(configured_hosts.contains(&"moa".to_string()));
+        assert!(configured_hosts.contains(&"maxq".to_string()));
+
+        let state: Mutex<Option<Sweep>> = Mutex::new(None);
+        let hosts = vec!["local".to_string(), "moa".to_string(), "maxq".to_string()];
+        let t0 = Instant::now();
+        let scanned: std::cell::RefCell<Vec<(String, String)>> = std::cell::RefCell::new(Vec::new());
+
+        // Active-worker guard & spawn-failure rollback on schedule_sweep_with.
+        assert_eq!(schedule_sweep_with(&state, &hosts, t0, |_, _| false), None);
+        assert!(!state.lock().unwrap().as_ref().unwrap().active);
+        // Reset state for clean round-robin trace.
+        *state.lock().unwrap() = None;
+
+        let tick = |now: Instant| -> Option<String> {
+            schedule_sweep_with(&state, &hosts, now, |host, ts| {
+                // While active, a re-entrant schedule call must be ignored.
+                assert_eq!(schedule_sweep_with(&state, &hosts, ts + SWEEP_INTERVAL, |_, _| true), None);
+                sweep_host_at(
+                    &ws,
+                    &host,
+                    &state,
+                    ts,
+                    |h, mode, _, _| {
+                        scanned.borrow_mut().push((h.to_string(), mode.to_string()));
+                        status_output(0, Vec::new())
+                    },
+                    |_, _| true,
+                );
+                state.lock().unwrap().as_mut().unwrap().active = false;
+                true
+            })
+        };
+
+        // Initial unlocked cycle: local -> moa -> maxq; SWEEP_INTERVAL rejects early ticks.
+        assert_eq!(tick(t0).as_deref(), Some("local"));
+        assert_eq!(tick(t0 + Duration::from_secs(5)), None);
+        assert_eq!(state.lock().unwrap().as_ref().unwrap().last, Some(t0));
+        assert_eq!(tick(t0 + Duration::from_secs(15)).as_deref(), Some("moa"));
+        assert_eq!(tick(t0 + Duration::from_secs(30)).as_deref(), Some("maxq"));
+        assert_eq!(
+            scanned.borrow().as_slice(),
+            &[
+                ("local".into(), "list".into()),
+                ("moa".into(), "list".into()),
+                ("maxq".into(), "list".into()),
+            ]
+        );
+        scanned.borrow_mut().clear();
+
+        // Lock `moa` (capacity=1, exclusive=false) and run 2 full 3-host cycles.
+        insert_ticket(&conn, 42, &["moa"], "held", false, pid, ticks, None, None, &[("moa", 0)]);
+        for i in 0..6u64 {
+            let ts = t0 + Duration::from_secs(45 + i * 15);
+            let scheduled = tick(ts).unwrap();
+            assert_eq!(scheduled, hosts[(i as usize) % hosts.len()]);
+            assert_eq!(state.lock().unwrap().as_ref().unwrap().last, Some(ts));
+        }
+        // `moa` received 0 SSH calls, and `local`/`maxq` did NOT receive `moa`'s skipped turns!
+        assert_eq!(
+            scanned.borrow().as_slice(),
+            &[
+                ("local".into(), "list".into()),
+                ("maxq".into(), "list".into()),
+                ("local".into(), "list".into()),
+                ("maxq".into(), "list".into()),
+            ]
+        );
+        let log_mid = fs::read_to_string(&ws.swarm_log_path).unwrap();
+        assert_eq!(
+            log_mid
+                .lines()
+                .filter(|l| l.contains("host moa: deferring periodic SSH sweep"))
+                .count(),
+            1,
+            "deferral log must be deduplicated: {log_mid}"
+        );
+        scanned.borrow_mut().clear();
+
+        // Advance past 60m cap while `moa` is STILL locked (last_swept["moa"] was t0 + 15s).
+        let t_cap = t0 + Duration::from_secs(15) + MAX_DEFER_INTERVAL;
+        assert_eq!(tick(t_cap).as_deref(), Some("local"));
+        assert_eq!(tick(t_cap + Duration::from_secs(15)).as_deref(), Some("moa"));
+        assert_eq!(tick(t_cap + Duration::from_secs(30)).as_deref(), Some("maxq"));
+        assert_eq!(
+            scanned.borrow().as_slice(),
+            &[
+                ("local".into(), "list".into()),
+                ("moa".into(), "list".into()),
+                ("maxq".into(), "list".into()),
+            ]
+        );
+        let log_cap = fs::read_to_string(&ws.swarm_log_path).unwrap();
+        assert_eq!(
+            log_cap
+                .lines()
+                .filter(|l| l.contains("host moa: exclusive lock held >= 60m since last sweep; running bounded sweep"))
+                .count(),
+            1,
+            "{log_cap}"
+        );
+        scanned.borrow_mut().clear();
+
+        // Next cycle (< 60m after cap sweep): `moa` defers again!
+        assert_eq!(tick(t_cap + Duration::from_secs(45)).as_deref(), Some("local"));
+        assert_eq!(tick(t_cap + Duration::from_secs(60)).as_deref(), Some("moa"));
+        assert_eq!(tick(t_cap + Duration::from_secs(75)).as_deref(), Some("maxq"));
+        assert_eq!(
+            scanned.borrow().as_slice(),
+            &[
+                ("local".into(), "list".into()),
+                ("maxq".into(), "list".into()),
+            ]
+        );
+        scanned.borrow_mut().clear();
+
+        // Release lock: `moa` sweeps cleanly on its next round-robin turn and logs resume once.
+        release_ticket(&conn, 42);
+        assert_eq!(tick(t_cap + Duration::from_secs(90)).as_deref(), Some("local"));
+        assert_eq!(tick(t_cap + Duration::from_secs(105)).as_deref(), Some("moa"));
+        assert!(scanned.borrow().iter().any(|(h, m)| h == "moa" && m == "list"));
+        let log_end = fs::read_to_string(&ws.swarm_log_path).unwrap();
+        assert!(
+            log_end.contains("host moa: exclusive lock cleared; resuming periodic SSH sweep"),
+            "{log_end}"
+        );
+    }
+
+    #[test]
+    fn initial_sweep_runs_while_locked_and_failed_ssh_never_updates_last_swept() {
+        let (_tmp, ws, conn) = defer_fixture(CLUSTER_DEFER_TOML);
+        let (pid, ticks) = crate::proc_util::current_pid_and_ticks();
+        insert_ticket(&conn, 42, &["moa"], "held", true, pid, ticks, None, None, &[("moa", 0)]);
+        conn.execute(
+            "INSERT INTO jobs (id,name,unit_name,host,workdir,command,log_path,exit_file,started_at,status,exec_mode)
+             VALUES (99,'moa-job',?1,'moa','.','true','log','exit',CURRENT_TIMESTAMP,'failed','remote_supervised')",
+            rusqlite::params![unit()],
+        )
+        .unwrap();
+
+        let state: Mutex<Option<Sweep>> = Mutex::new(None);
+        let t0 = Instant::now();
+
+        // 1. Fresh state (`last_swept == None`): runs even while locked; failed list SSH does NOT set `last_swept`.
+        let mut calls = 0;
+        sweep_host_at(
+            &ws,
+            "moa",
+            &state,
+            t0,
+            |_, _, _, _| {
+                calls += 1;
+                status_output(1, Vec::new())
+            },
+            |_, _| true,
+        );
+        assert_eq!(calls, 1);
+        assert!(!state.lock().unwrap().as_ref().unwrap().last_swept.contains_key("moa"));
+
+        // 2. Next turn retries because SSH failed; failed cleanup SSH ALSO must not set `last_swept`.
+        calls = 0;
+        sweep_host_at(
+            &ws,
+            "moa",
+            &state,
+            t0 + Duration::from_secs(150),
+            |_, mode, _, _| {
+                calls += 1;
+                if mode == "list" {
+                    status_output(0, format!("99|{}|{GEN}\n", unit()).into_bytes())
+                } else {
+                    status_output(1, Vec::new())
+                }
+            },
+            |_, _| true,
+        );
+        assert_eq!(calls, 2);
+        assert!(!state.lock().unwrap().as_ref().unwrap().last_swept.contains_key("moa"));
+
+        // 3. Active container (`!job_ended`) counts as a successful observation and records `last_swept`,
+        //    so subsequent turns defer for 60m instead of hammering a running timed job's container.
+        calls = 0;
+        let t_ok = t0 + Duration::from_secs(300);
+        sweep_host_at(
+            &ws,
+            "moa",
+            &state,
+            t_ok,
+            |_, mode, _, _| {
+                calls += 1;
+                assert_eq!(mode, "list");
+                status_output(0, format!("99|{}|{GEN}\n", unit()).into_bytes())
+            },
+            |_, _| false,
+        );
+        assert_eq!(calls, 1);
+        assert_eq!(state.lock().unwrap().as_ref().unwrap().last_swept.get("moa"), Some(&t_ok));
+
+        // 4. Subsequent turn within 60m now defers with 0 SSH calls!
+        calls = 0;
+        sweep_host_at(
+            &ws,
+            "moa",
+            &state,
+            t_ok + Duration::from_secs(150),
+            |_, _, _, _| {
+                calls += 1;
+                status_output(0, Vec::new())
+            },
+            |_, _| true,
+        );
+        assert_eq!(calls, 0);
+    }
+
+    #[test]
+    fn mid_sweep_lock_arrival_still_finishes_removing_listed_leftover() {
+        let (_tmp, ws, conn) = defer_fixture(CLUSTER_DEFER_TOML);
+        let (pid, ticks) = crate::proc_util::current_pid_and_ticks();
+        conn.execute(
+            "INSERT INTO jobs (id,name,unit_name,host,workdir,command,log_path,exit_file,started_at,status,exec_mode)
+             VALUES (99,'moa-leftover',?1,'moa','.','true','log','exit',CURRENT_TIMESTAMP,'failed','remote_supervised')",
+            rusqlite::params![unit()],
+        )
+        .unwrap();
+
+        let state: Mutex<Option<Sweep>> = Mutex::new(None);
+        let t0 = Instant::now();
+        let mut modes = Vec::new();
+        sweep_host_at(
+            &ws,
+            "moa",
+            &state,
+            t0,
+            |h, mode, _, _| {
+                assert_eq!(h, "moa");
+                modes.push(mode.to_string());
+                if mode == "list" {
+                    status_output(0, format!("99|{}|{GEN}\n", unit()).into_bytes())
+                } else {
+                    status_output(0, Vec::new())
+                }
+            },
+            |_, _| {
+                // New exclusive lock lands mid-sweep; already-listed leftover MUST still be cleaned.
+                insert_ticket(&conn, 88, &["moa"], "held", true, pid, ticks, None, None, &[("moa", 0)]);
+                true
+            },
+        );
+        assert_eq!(modes, vec!["list", "cleanup"]);
+        assert_eq!(state.lock().unwrap().as_ref().unwrap().last_swept.get("moa"), Some(&t0));
+    }
+
+    #[test]
+    fn exclusive_predicate_covers_multislot_gpu_sparks_local_queued_dead_fenced_and_aliases() {
+        let toml = CLUSTER_DEFER_TOML.replace("ssh_host = \"maxq\"\n", "ssh_host = \"oliver\"\n");
+        let (_tmp, ws, mut conn) = defer_fixture(&toml);
+        let (pid, ticks) = crate::proc_util::current_pid_and_ticks();
+        let dead_pid = 999_999_999i64;
+        let state: Mutex<Option<Sweep>> = Mutex::new(None);
+        let t0 = Instant::now();
+        let t1 = t0 + Duration::from_secs(60);
+
+        // Pre-seed recent `last_swept` on all test hosts (steady-state daemon).
+        {
+            let mut g = state.lock().unwrap();
+            let s = g.get_or_insert_with(Sweep::default);
+            for h in ["local", "moa", "rhea", "ostrich", "kakapo", "maxq"] {
+                s.last_swept.insert(h.into(), t0);
+            }
+        }
+        let sweep_once = |host: &str| -> usize {
+            let mut calls = 0;
+            sweep_host_at(
+                &ws,
+                host,
+                &state,
+                t1,
+                |_, _, _, _| {
+                    calls += 1;
+                    status_output(0, Vec::new())
+                },
+                |_, _| true,
+            );
+            calls
+        };
+
+        // Shared partial slots (kakapo 1/3) and 2 independent non-exclusive maxq-build (2 x 1/2) -> NOT deferred.
+        insert_ticket(&conn, 1, &["kakapo"], "held", false, pid, ticks, None, None, &[("kakapo", 0)]);
+        insert_ticket(&conn, 2, &["maxq-build"], "held", false, pid, ticks, None, None, &[("maxq-build", 0)]);
+        insert_ticket(&conn, 3, &["maxq-build"], "held", false, pid, ticks, None, None, &[("maxq-build", 1)]);
+        assert_eq!(sweep_once("kakapo"), 1);
+        assert_eq!(sweep_once("maxq"), 1);
+        for seq in [1, 2, 3] {
+            release_ticket(&conn, seq);
+        }
+
+        // Multi-slot --exclusive (kakapo 3/3) -> DEFERRED; single-ticket 3/3 (exclusive=false) -> DEFERRED.
+        insert_ticket(
+            &conn,
+            4,
+            &["kakapo"],
+            "held",
+            true,
+            pid,
+            ticks,
+            None,
+            None,
+            &[("kakapo", 0), ("kakapo", 1), ("kakapo", 2)],
+        );
+        assert_eq!(sweep_once("kakapo"), 0);
+        assert_eq!(sweep_once("maxq"), 1);
+        release_ticket(&conn, 4);
+        insert_ticket(
+            &conn,
+            5,
+            &["kakapo"],
+            "held",
+            false,
+            pid,
+            ticks,
+            None,
+            None,
+            &[("kakapo", 0), ("kakapo", 1), ("kakapo", 2)],
+        );
+        assert_eq!(sweep_once("kakapo"), 0);
+        release_ticket(&conn, 5);
+
+        // Capacity-1 GPU sublock (`kakapo-gpu`) and host-aliased `maxq` (`ssh_host = "oliver"`) -> DEFERRED.
+        insert_ticket(&conn, 6, &["kakapo", "kakapo-gpu"], "held", false, pid, ticks, None, None, &[("kakapo", 0), ("kakapo-gpu", 0)]);
+        insert_ticket(&conn, 7, &["maxq"], "held", false, pid, ticks, None, None, &[("maxq", 0)]);
+        assert_eq!(sweep_once("kakapo"), 0);
+        assert_eq!(sweep_once("maxq"), 0);
+        release_ticket(&conn, 6);
+        release_ticket(&conn, 7);
+
+        // Multi-host `sparks` defers all covered Sparks (`ostrich`, `rhea`, `moa`), not `maxq`/`kakapo`/`local`.
+        insert_ticket(&conn, 8, &["sparks"], "held", false, pid, ticks, None, None, &[("sparks", 0)]);
+        assert_eq!(sweep_once("ostrich"), 0);
+        assert_eq!(sweep_once("rhea"), 0);
+        assert_eq!(sweep_once("moa"), 0);
+        assert_eq!(sweep_once("maxq"), 1);
+        assert_eq!(sweep_once("local"), 1);
+        release_ticket(&conn, 8);
+
+        // Local locks (`gpu0`, `gpu1`, `export-mem`, `build --exclusive`) never defer local or remote hosts.
+        insert_ticket(&conn, 9, &["gpu0", "gpu1", "export-mem", "build"], "held", true, pid, ticks, None, None, &[("gpu0", 0), ("gpu1", 0), ("export-mem", 0)]);
+        assert_eq!(sweep_once("local"), 1);
+        assert_eq!(sweep_once("moa"), 1);
+        release_ticket(&conn, 9);
+
+        // Queued exclusive ticket -> NOT deferred; dead unfenced PID -> NOT deferred.
+        insert_ticket(&conn, 10, &["moa"], "queued", true, pid, ticks, None, None, &[]);
+        assert_eq!(sweep_once("moa"), 1);
+        release_ticket(&conn, 10);
+        insert_ticket(&conn, 11, &["moa"], "held", true, dead_pid, 1, None, None, &[("moa", 0)]);
+        assert_eq!(sweep_once("moa"), 1);
+        assert_eq!(crate::resource::reap_dead_tickets(&ws, &mut conn).unwrap(), 1);
+
+        // Dead provisional CPU-only fence -> NOT deferred; fail-closed provisional & durable fences -> DEFERRED.
+        insert_ticket(&conn, 12, &["kakapo"], "held", true, dead_pid, 1, None, Some("teardown in progress"), &[("kakapo", 0)]);
+        assert_eq!(sweep_once("kakapo"), 1);
+        release_ticket(&conn, 12);
+        insert_ticket(&conn, 13, &["kakapo-gpu"], "held", false, dead_pid, 1, None, Some("teardown in progress"), &[("kakapo-gpu", 0)]);
+        insert_ticket(&conn, 14, &["moa"], "held", false, dead_pid, 1, Some(77), Some("remote teardown unconfirmed"), &[("moa", 0)]);
+        assert_eq!(sweep_once("kakapo"), 0);
+        assert_eq!(sweep_once("moa"), 0);
+        release_ticket(&conn, 13);
+        release_ticket(&conn, 14);
+
+        // Unmapped non-exclusive -> NOT deferred; unmapped explicit exclusive -> DEFERRED (remote only).
+        insert_ticket(&conn, 15, &["mystery-pool"], "held", false, pid, ticks, None, None, &[]);
+        assert_eq!(sweep_once("moa"), 1);
+        release_ticket(&conn, 15);
+        insert_ticket(&conn, 16, &["mystery-pool"], "held", true, pid, ticks, None, None, &[]);
+        assert_eq!(sweep_once("moa"), 0);
+        assert_eq!(sweep_once("local"), 1);
+        release_ticket(&conn, 16);
+    }
+
+    #[test]
+    fn malformed_resources_json_warns_single_row_and_unreadable_db_logs_and_skips() {
+        let (_tmp, ws, conn) = defer_fixture(CLUSTER_DEFER_TOML);
+        let (pid, ticks) = crate::proc_util::current_pid_and_ticks();
+        let state: Mutex<Option<Sweep>> = Mutex::new(None);
+        let t0 = Instant::now();
+        let t1 = t0 + Duration::from_secs(60);
+        {
+            let mut g = state.lock().unwrap();
+            let s = g.get_or_insert_with(Sweep::default);
+            for h in ["moa", "rhea", "maxq"] {
+                s.last_swept.insert(h.into(), t0);
+            }
+        }
+        let sweep_once = |w: &Workspace, host: &str| -> usize {
+            let mut calls = 0;
+            sweep_host_at(
+                w,
+                host,
+                &state,
+                t1,
+                |_, _, _, _| {
+                    calls += 1;
+                    status_output(0, Vec::new())
+                },
+                |_, _| true,
+            );
+            calls
+        };
+
+        // Ticket #7 has corrupt resources_json (no allocs); ticket #8 has corrupt JSON WITH rhea alloc;
+        // ticket #42 is a valid exclusive lock on moa.
+        insert_ticket_raw(&conn, 7, "not-valid-json", "held", true, pid, ticks, None, None, &[]);
+        insert_ticket_raw(&conn, 8, "{broken", "held", false, pid, ticks, None, None, &[("rhea", 0)]);
+        insert_ticket(&conn, 42, &["moa"], "held", false, pid, ticks, None, None, &[("moa", 0)]);
+
+        // `maxq` is NOT blocked by ticket #7's malformed JSON; `moa` and `rhea` still defer!
+        assert_eq!(sweep_once(&ws, "maxq"), 1);
+        assert_eq!(sweep_once(&ws, "moa"), 0);
+        assert_eq!(sweep_once(&ws, "rhea"), 0);
+        let log = fs::read_to_string(&ws.swarm_log_path).unwrap();
+        assert!(
+            log.contains("ticket #7 resources_json: malformed resources_json"),
+            "{log}"
+        );
+        assert!(
+            log.contains("ticket #8 resources_json: malformed resources_json"),
+            "{log}"
+        );
+
+        // Unreadable/missing DB logs a warning and skips remote SSH without touching `last_swept`.
+        let mut missing_ws = ws.clone();
+        missing_ws.db_path = ws.state_dir.join("missing.db");
+        assert_eq!(sweep_once(&missing_ws, "maxq"), 0);
+        assert_eq!(sweep_once(&missing_ws, "local"), 1);
+        let log2 = fs::read_to_string(&ws.swarm_log_path).unwrap();
+        assert!(log2.contains("host maxq lock-check: resource lock state unavailable"), "{log2}");
     }
 }

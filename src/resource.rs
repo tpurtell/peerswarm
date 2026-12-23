@@ -722,11 +722,14 @@ pub struct HoldOptions<'a> {
 const TEARDOWN_IN_PROGRESS_FENCE: &str = "teardown in progress";
 const SUPERVISOR_DIED_DURING_TEARDOWN_FENCE: &str = "supervisor died during teardown";
 
-fn is_ticket_fenced(fenced_job_id: Option<i64>, fence_reason: Option<&str>) -> bool {
+pub(crate) fn is_ticket_fenced(fenced_job_id: Option<i64>, fence_reason: Option<&str>) -> bool {
     fenced_job_id.is_some() || fence_reason.is_some_and(|r| !r.trim().is_empty())
 }
 
-fn is_provisional_teardown_fence(fenced_job_id: Option<i64>, fence_reason: Option<&str>) -> bool {
+pub(crate) fn is_provisional_teardown_fence(
+    fenced_job_id: Option<i64>,
+    fence_reason: Option<&str>,
+) -> bool {
     fenced_job_id.is_none() && fence_reason.map(str::trim) == Some(TEARDOWN_IN_PROGRESS_FENCE)
 }
 
