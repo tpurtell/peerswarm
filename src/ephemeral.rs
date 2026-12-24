@@ -20,6 +20,7 @@ const HOOK_KILL_GRACE_SECS: u64 = 2;
 const HOOK_TIMEOUT: &str = "23s"; // +2s timeout kill grace: <=25s total.
 const SWEEP_INTERVAL: Duration = Duration::from_secs(15);
 const MAX_DEFER_INTERVAL: Duration = Duration::from_secs(60 * 60);
+const FAILED_DEFER_INTERVAL: Duration = Duration::from_secs(15 * 60);
 
 pub(crate) fn generation(unit: &str) -> Option<&str> {
     let name = unit.strip_suffix(".service").unwrap_or(unit);
@@ -197,6 +198,7 @@ fn scan_command(
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DeferLog {
     Deferred,
+    FailedBackoff,
     CapLogged,
 }
 
@@ -208,6 +210,7 @@ struct Sweep {
     cursor: HashMap<String, usize>,
     warnings: HashMap<String, String>,
     last_swept: HashMap<String, Instant>,
+    last_failed: HashMap<String, Instant>,
     deferred: HashMap<String, DeferLog>,
 }
 static SWEEP: Mutex<Option<Sweep>> = Mutex::new(None);
@@ -429,11 +432,27 @@ fn host_exclusive_lock(
     }
 }
 
-fn record_sweep_success(state: &Mutex<Option<Sweep>>, host: &str, now: Instant) {
+fn record_sweep_clean(state: &Mutex<Option<Sweep>>, host: &str, now: Instant) {
+    if let Ok(mut guard) = state.lock() {
+        let s = guard.get_or_insert_with(Sweep::default);
+        s.last_failed.remove(host);
+        s.last_swept.insert(host.into(), now);
+    }
+}
+
+fn clear_sweep_failure(state: &Mutex<Option<Sweep>>, host: &str) {
+    if let Ok(mut guard) = state.lock() {
+        if let Some(s) = guard.as_mut() {
+            s.last_failed.remove(host);
+        }
+    }
+}
+
+fn record_sweep_failure(state: &Mutex<Option<Sweep>>, host: &str, now: Instant) {
     if let Ok(mut guard) = state.lock() {
         guard
             .get_or_insert_with(Sweep::default)
-            .last_swept
+            .last_failed
             .insert(host.into(), now);
     }
 }
@@ -443,7 +462,7 @@ fn sweep_host_with(
     ws: &Workspace,
     host: &str,
     scan: impl FnMut(&str, &str, &str, Option<&Identity>) -> std::io::Result<Output>,
-    job_ended: impl FnOnce(&crate::models::JobRecord, Instant) -> bool,
+    job_ended: impl FnMut(&crate::models::JobRecord, Instant) -> bool,
 ) {
     sweep_host_at(ws, host, &SWEEP, Instant::now(), scan, job_ended);
 }
@@ -454,7 +473,7 @@ fn sweep_host_at(
     state: &Mutex<Option<Sweep>>,
     now: Instant,
     mut scan: impl FnMut(&str, &str, &str, Option<&Identity>) -> std::io::Result<Output>,
-    job_ended: impl FnOnce(&crate::models::JobRecord, Instant) -> bool,
+    mut job_ended: impl FnMut(&crate::models::JobRecord, Instant) -> bool,
 ) {
     if host != "local" {
         match host_exclusive_lock(ws, state, host) {
@@ -465,6 +484,7 @@ fn sweep_host_at(
             HostLockState::Exclusive(reason) => {
                 enum Action {
                     Defer(bool),
+                    DeferFailed(bool),
                     SweepCap(bool),
                     SweepInitial,
                 }
@@ -474,18 +494,28 @@ fn sweep_host_at(
                     };
                     let s = guard.get_or_insert_with(Sweep::default);
                     s.warnings.remove(&format!("host {host} lock-check"));
-                    match s.last_swept.get(host) {
-                        Some(last) if now.saturating_duration_since(*last) < MAX_DEFER_INTERVAL => {
-                            let log = s.deferred.insert(host.into(), DeferLog::Deferred)
-                                != Some(DeferLog::Deferred);
-                            Action::Defer(log)
-                        }
-                        Some(_) => {
-                            let log = s.deferred.insert(host.into(), DeferLog::CapLogged)
-                                != Some(DeferLog::CapLogged);
-                            Action::SweepCap(log)
-                        }
-                        None => Action::SweepInitial,
+                    let swept_recent = s
+                        .last_swept
+                        .get(host)
+                        .is_some_and(|t| now.saturating_duration_since(*t) < MAX_DEFER_INTERVAL);
+                    let failed_recent = s
+                        .last_failed
+                        .get(host)
+                        .is_some_and(|t| now.saturating_duration_since(*t) < FAILED_DEFER_INTERVAL);
+                    if swept_recent {
+                        let log = s.deferred.insert(host.into(), DeferLog::Deferred)
+                            != Some(DeferLog::Deferred);
+                        Action::Defer(log)
+                    } else if failed_recent {
+                        let log = s.deferred.insert(host.into(), DeferLog::FailedBackoff)
+                            != Some(DeferLog::FailedBackoff);
+                        Action::DeferFailed(log)
+                    } else if s.last_swept.contains_key(host) {
+                        let log = s.deferred.insert(host.into(), DeferLog::CapLogged)
+                            != Some(DeferLog::CapLogged);
+                        Action::SweepCap(log)
+                    } else {
+                        Action::SweepInitial
                     }
                 };
                 match action {
@@ -496,6 +526,20 @@ fn sweep_host_at(
                                 "INFO",
                                 "ephemeral-cleanup",
                                 &format!("host {host}: deferring periodic SSH sweep ({reason})"),
+                            );
+                        }
+                        return;
+                    }
+                    Action::DeferFailed(log) => {
+                        if log {
+                            db::append_swarm_log(
+                                ws,
+                                "INFO",
+                                "ephemeral-cleanup",
+                                &format!(
+                                    "host {host}: deferring periodic SSH sweep for {}m after failed sweep ({reason})",
+                                    FAILED_DEFER_INTERVAL.as_secs() / 60
+                                ),
                             );
                         }
                         return;
@@ -538,10 +582,12 @@ fn sweep_host_at(
     let result = scan(host, "list", &workspace, None);
     let key = format!("host {host}");
     let Ok(output) = result else {
+        record_sweep_failure(state, host, now);
         warn_once_in(ws, state, key, "managed-container discovery unavailable");
         return;
     };
     if !output.status.success() {
+        record_sweep_failure(state, host, now);
         warn_once_in(
             ws,
             state,
@@ -560,72 +606,116 @@ fn sweep_host_at(
         );
     }
     let Ok(text) = std::str::from_utf8(&output.stdout) else {
+        record_sweep_failure(state, host, now);
         warn_once_in(ws, state, key, "invalid Docker inventory");
         return;
     };
     let Some(ids) = parse_inventory(text) else {
+        record_sweep_failure(state, host, now);
         warn_once_in(ws, state, key, "invalid managed identity; no stop attempted");
         return;
     };
     if ids.is_empty() {
-        record_sweep_success(state, host, now);
+        record_sweep_clean(state, host, now);
         return;
     }
-    // One candidate per turn, rotating past active/missing rows so neither can
-    // starve an ended generation. All subprocesses bounded, off collector.
-    let candidate = {
-        let Ok(mut guard) = state.lock() else {
-            return;
-        };
-        let s = guard.get_or_insert_with(Sweep::default);
-        let next = s.cursor.entry(host.into()).or_default();
-        let len = ids.len();
-        let value = ids.into_iter().nth(*next % len);
-        *next = next.wrapping_add(1);
-        value
-    };
-    let Some(id) = candidate else {
-        return;
-    };
-    let key = format!("host {host} job {} generation {}", id.id, id.generation);
     // Open directly read-only; never run migrations, peer sync or DB writes.
     let conn = rusqlite::Connection::open_with_flags(
         &ws.db_path,
         rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
     );
     let Ok(conn) = conn else {
+        record_sweep_failure(state, host, now);
         warn_once_in(ws, state, key, "job registry unavailable; no stop attempted");
         return;
     };
     if conn.busy_timeout(Duration::from_millis(250)).is_err() {
+        record_sweep_failure(state, host, now);
         return;
     }
-    let Ok(job) = jobs::get_job(&conn, id.id) else {
-        warn_once_in(
-            ws,
-            state,
-            key,
-            "job registry missing or unreadable; no stop attempted",
-        );
-        return;
-    };
-    if job.host != host
-        || job.unit_name != id.unit
-        || generation(&job.unit_name) != Some(id.generation.as_str())
-    {
-        warn_once_in(ws, state, key, "job/host/generation mismatch; no stop attempted");
-        return;
+    let mut valid_jobs = Vec::new();
+    for id in ids {
+        let row_key = format!("host {host} job {} generation {}", id.id, id.generation);
+        let Ok(job) = jobs::get_job(&conn, id.id) else {
+            warn_once_in(
+                ws,
+                state,
+                row_key,
+                "job registry missing or unreadable; no stop attempted",
+            );
+            continue;
+        };
+        if job.host != host
+            || job.unit_name != id.unit
+            || generation(&job.unit_name) != Some(id.generation.as_str())
+        {
+            warn_once_in(
+                ws,
+                state,
+                row_key,
+                "job/host/generation mismatch; no stop attempted",
+            );
+            continue;
+        }
+        valid_jobs.push((id, job));
     }
     drop(conn);
-    if !job_ended(&job, Instant::now() + Duration::from_secs(4)) {
-        record_sweep_success(state, host, now);
+    if valid_jobs.is_empty() {
+        record_sweep_clean(state, host, now);
         return;
     }
+    // Rotate across valid candidates so a stubborn ended container cannot starve
+    // others, and skip still-running containers to pick an ended leftover first.
+    let start = {
+        let Ok(mut guard) = state.lock() else {
+            return;
+        };
+        let s = guard.get_or_insert_with(Sweep::default);
+        let next = s.cursor.entry(host.into()).or_default();
+        let start = *next % valid_jobs.len();
+        *next = next.wrapping_add(1);
+        start
+    };
+    valid_jobs.rotate_left(start);
+    let loop_deadline = Instant::now() + Duration::from_secs(12);
+    let mut ended: Vec<Identity> = Vec::new();
+    let mut timed_out = false;
+    for (id, job) in valid_jobs {
+        let now_check = Instant::now();
+        if now_check >= loop_deadline {
+            timed_out = true;
+            break;
+        }
+        let check_deadline = (now_check + Duration::from_secs(4)).min(loop_deadline);
+        if job_ended(&job, check_deadline) {
+            ended.push(id);
+            if ended.len() >= 2 {
+                break;
+            }
+        }
+    }
+    if ended.is_empty() {
+        if timed_out {
+            record_sweep_failure(state, host, now);
+        } else {
+            record_sweep_clean(state, host, now);
+        }
+        return;
+    }
+    let more_ended = ended.len() > 1 || timed_out;
+    let id = ended.swap_remove(0);
+    let key = format!("host {host} job {} generation {}", id.id, id.generation);
     // Once a leftover container has been listed for an ended job, finish
     // removing it even if an exclusive lock arrived mid-sweep.
     match scan(host, "cleanup", &workspace, Some(&id)) {
         Ok(out) if out.status.success() => {
-            record_sweep_success(state, host, now);
+            if more_ended {
+                // Leave `last_swept` unchanged so the next round-robin turn
+                // clears the next leftover instead of waiting 60 minutes.
+                clear_sweep_failure(state, host);
+            } else {
+                record_sweep_clean(state, host, now);
+            }
             db::append_swarm_log(
                 ws,
                 "INFO",
@@ -633,12 +723,15 @@ fn sweep_host_at(
                 &format!("{key}: no running owned container observed (not lease proof)"),
             );
         }
-        _ => warn_once_in(
-            ws,
-            state,
-            key,
-            "owned-container stop/verification pending; inspect exact generation",
-        ),
+        _ => {
+            record_sweep_failure(state, host, now);
+            warn_once_in(
+                ws,
+                state,
+                key,
+                "owned-container stop/verification pending; inspect exact generation",
+            );
+        }
     }
 }
 
@@ -1465,13 +1558,29 @@ role = "spark-rank-5"
         assert_eq!(calls, 1);
         assert!(!state.lock().unwrap().as_ref().unwrap().last_swept.contains_key("moa"));
 
-        // 2. Next turn retries because SSH failed; failed cleanup SSH ALSO must not set `last_swept`.
+        // 2. Within 15m after failed list on locked host, turn backs off (0 SSH); at 15m it retries.
         calls = 0;
         sweep_host_at(
             &ws,
             "moa",
             &state,
             t0 + Duration::from_secs(150),
+            |_, _, _, _| {
+                calls += 1;
+                status_output(0, Vec::new())
+            },
+            |_, _| true,
+        );
+        assert_eq!(calls, 0);
+
+        // At 15m retry, failed cleanup SSH ALSO must not set `last_swept` (records `last_failed`).
+        calls = 0;
+        let t_retry = t0 + FAILED_DEFER_INTERVAL;
+        sweep_host_at(
+            &ws,
+            "moa",
+            &state,
+            t_retry,
             |_, mode, _, _| {
                 calls += 1;
                 if mode == "list" {
@@ -1484,11 +1593,12 @@ role = "spark-rank-5"
         );
         assert_eq!(calls, 2);
         assert!(!state.lock().unwrap().as_ref().unwrap().last_swept.contains_key("moa"));
+        assert_eq!(state.lock().unwrap().as_ref().unwrap().last_failed.get("moa"), Some(&t_retry));
 
-        // 3. Active container (`!job_ended`) counts as a successful observation and records `last_swept`,
-        //    so subsequent turns defer for 60m instead of hammering a running timed job's container.
+        // 3. After the 15m failed-cleanup backoff, active container (`!job_ended`) counts as clean,
+        //    clears `last_failed`, and records `last_swept` so subsequent turns defer for 60m.
         calls = 0;
-        let t_ok = t0 + Duration::from_secs(300);
+        let t_ok = t_retry + FAILED_DEFER_INTERVAL;
         sweep_host_at(
             &ws,
             "moa",
@@ -1503,6 +1613,7 @@ role = "spark-rank-5"
         );
         assert_eq!(calls, 1);
         assert_eq!(state.lock().unwrap().as_ref().unwrap().last_swept.get("moa"), Some(&t_ok));
+        assert!(!state.lock().unwrap().as_ref().unwrap().last_failed.contains_key("moa"));
 
         // 4. Subsequent turn within 60m now defers with 0 SSH calls!
         calls = 0;
@@ -1518,6 +1629,242 @@ role = "spark-rank-5"
             |_, _| true,
         );
         assert_eq!(calls, 0);
+    }
+
+    #[test]
+    fn locked_host_drains_multiple_leftovers_past_running_container_before_setting_last_swept() {
+        let (_tmp, ws, conn) = defer_fixture(CLUSTER_DEFER_TOML);
+        let (pid, ticks) = crate::proc_util::current_pid_and_ticks();
+        insert_ticket(&conn, 42, &["moa"], "held", true, pid, ticks, None, None, &[("moa", 0)]);
+
+        // 1 running container (#100) + 3 ended leftovers (#101, #102, #103) on locked `moa`.
+        let gens = [
+            (100i64, "11111111111111111111111111111111", "running"),
+            (101i64, "22222222222222222222222222222222", "failed"),
+            (102i64, "33333333333333333333333333333333", "failed"),
+            (103i64, "44444444444444444444444444444444", "failed"),
+        ];
+        for (jid, g, status) in gens {
+            let u = format!("peerswarm-job{jid}-r1-{g}.service");
+            conn.execute(
+                "INSERT INTO jobs (id,name,unit_name,host,workdir,command,log_path,exit_file,started_at,status,exec_mode)
+                 VALUES (?1,'moa-multi',?2,'moa','.','true','log','exit',CURRENT_TIMESTAMP,?3,'remote_supervised')",
+                rusqlite::params![jid, u, status],
+            )
+            .unwrap();
+        }
+
+        let state: Mutex<Option<Sweep>> = Mutex::new(None);
+        let t0 = Instant::now();
+        // Simulate steady-state daemon whose previous sweep on `moa` just crossed the 60m cap.
+        state
+            .lock()
+            .unwrap()
+            .get_or_insert_with(Sweep::default)
+            .last_swept
+            .insert("moa".into(), t0);
+        let t_cap = t0 + MAX_DEFER_INTERVAL;
+
+        let mut remaining: BTreeSet<i64> = [100, 101, 102, 103].into_iter().collect();
+        let mut cleaned: Vec<i64> = Vec::new();
+        let inventory_for = |rem: &BTreeSet<i64>| -> Vec<u8> {
+            gens.iter()
+                .filter(|(jid, _, _)| rem.contains(jid))
+                .map(|(jid, g, _)| format!("{jid}|peerswarm-job{jid}-r1-{g}.service|{g}\n"))
+                .collect::<String>()
+                .into_bytes()
+        };
+
+        // 3 consecutive turns (2.5m apart, NOT 60m apart!) drain all 3 ended leftovers while
+        // skipping running container #100. `last_swept` only updates after the 3rd leftover clears.
+        for turn in 0..3u64 {
+            let ts = t_cap + Duration::from_secs(turn * 150);
+            let inv = inventory_for(&remaining);
+            let mut stopped = None;
+            sweep_host_at(
+                &ws,
+                "moa",
+                &state,
+                ts,
+                |_, mode, _, id| {
+                    if mode == "list" {
+                        status_output(0, inv.clone())
+                    } else {
+                        let cid = id.unwrap().id;
+                        assert_ne!(cid, 100, "running container must never be stopped");
+                        stopped = Some(cid);
+                        status_output(0, Vec::new())
+                    }
+                },
+                |job, _| job.status != "running",
+            );
+            let cid = stopped.expect("expected one ended leftover to be cleaned on this turn");
+            assert!(remaining.remove(&cid));
+            cleaned.push(cid);
+            let recorded = state.lock().unwrap().as_ref().unwrap().last_swept.get("moa").copied();
+            if turn < 2 {
+                assert_eq!(recorded, Some(t0), "last_swept must not advance while ended leftovers remain");
+            } else {
+                assert_eq!(recorded, Some(ts), "last_swept must update once the final leftover is removed");
+            }
+        }
+        assert_eq!(cleaned.iter().copied().collect::<BTreeSet<_>>(), [101, 102, 103].into_iter().collect());
+        assert_eq!(remaining, [100].into_iter().collect());
+
+        // Turn 4 (2.5m later): now cleanly deferred under the 60m window (0 SSH calls).
+        let mut calls = 0;
+        sweep_host_at(
+            &ws,
+            "moa",
+            &state,
+            t_cap + Duration::from_secs(450),
+            |_, _, _, _| {
+                calls += 1;
+                status_output(0, Vec::new())
+            },
+            |_, _| false,
+        );
+        assert_eq!(calls, 0);
+    }
+
+    #[test]
+    fn locked_host_backs_off_15m_after_failed_list_or_cleanup_while_unlocked_retries_immediately() {
+        let (_tmp, ws, conn) = defer_fixture(CLUSTER_DEFER_TOML);
+        let (pid, ticks) = crate::proc_util::current_pid_and_ticks();
+        insert_ticket(&conn, 42, &["moa"], "held", true, pid, ticks, None, None, &[("moa", 0)]);
+        conn.execute(
+            "INSERT INTO jobs (id,name,unit_name,host,workdir,command,log_path,exit_file,started_at,status,exec_mode)
+             VALUES (99,'moa-fail',?1,'moa','.','true','log','exit',CURRENT_TIMESTAMP,'failed','remote_supervised')",
+            rusqlite::params![unit()],
+        )
+        .unwrap();
+
+        let state: Mutex<Option<Sweep>> = Mutex::new(None);
+        let t0 = Instant::now();
+
+        // 1. Locked `moa`: failed `list` records `last_failed` and backs off for 15m (0 SSH during window).
+        let mut calls = 0;
+        sweep_host_at(
+            &ws,
+            "moa",
+            &state,
+            t0,
+            |_, _, _, _| {
+                calls += 1;
+                status_output(1, Vec::new())
+            },
+            |_, _| true,
+        );
+        assert_eq!(calls, 1);
+        for offset_secs in [150, 300, 14 * 60] {
+            calls = 0;
+            sweep_host_at(
+                &ws,
+                "moa",
+                &state,
+                t0 + Duration::from_secs(offset_secs),
+                |_, _, _, _| {
+                    calls += 1;
+                    status_output(0, Vec::new())
+                },
+                |_, _| true,
+            );
+            assert_eq!(calls, 0, "locked host must defer within 15m of failed list (offset={offset_secs}s)");
+        }
+        let log_backoff = fs::read_to_string(&ws.swarm_log_path).unwrap();
+        assert_eq!(
+            log_backoff
+                .lines()
+                .filter(|l| l.contains("host moa: deferring periodic SSH sweep for 15m after failed sweep"))
+                .count(),
+            1,
+            "15m failed-sweep backoff log must be deduplicated: {log_backoff}"
+        );
+
+        // 2. At 15m: retries; failed `cleanup` backs off another 15m.
+        let t15 = t0 + FAILED_DEFER_INTERVAL;
+        calls = 0;
+        sweep_host_at(
+            &ws,
+            "moa",
+            &state,
+            t15,
+            |_, mode, _, _| {
+                calls += 1;
+                if mode == "list" {
+                    status_output(0, format!("99|{}|{GEN}\n", unit()).into_bytes())
+                } else {
+                    status_output(1, Vec::new())
+                }
+            },
+            |_, _| true,
+        );
+        assert_eq!(calls, 2);
+        calls = 0;
+        sweep_host_at(
+            &ws,
+            "moa",
+            &state,
+            t15 + Duration::from_secs(150),
+            |_, _, _, _| {
+                calls += 1;
+                status_output(0, Vec::new())
+            },
+            |_, _| true,
+        );
+        assert_eq!(calls, 0, "locked host must defer 15m after failed cleanup");
+
+        // 3. At 30m: retries and succeeds -> clears `last_failed`, sets `last_swept`, enters 60m defer.
+        let t30 = t15 + FAILED_DEFER_INTERVAL;
+        calls = 0;
+        sweep_host_at(
+            &ws,
+            "moa",
+            &state,
+            t30,
+            |_, mode, _, _| {
+                calls += 1;
+                if mode == "list" {
+                    status_output(0, format!("99|{}|{GEN}\n", unit()).into_bytes())
+                } else {
+                    status_output(0, Vec::new())
+                }
+            },
+            |_, _| true,
+        );
+        assert_eq!(calls, 2);
+        assert!(!state.lock().unwrap().as_ref().unwrap().last_failed.contains_key("moa"));
+        assert_eq!(state.lock().unwrap().as_ref().unwrap().last_swept.get("moa"), Some(&t30));
+
+        // 4. Unlocked `maxq`: failed `list` STILL retries immediately on the next turn (2.5m later).
+        calls = 0;
+        sweep_host_at(
+            &ws,
+            "maxq",
+            &state,
+            t0,
+            |_, _, _, _| {
+                calls += 1;
+                status_output(1, Vec::new())
+            },
+            |_, _| true,
+        );
+        assert_eq!(calls, 1);
+        assert_eq!(state.lock().unwrap().as_ref().unwrap().last_failed.get("maxq"), Some(&t0));
+        calls = 0;
+        sweep_host_at(
+            &ws,
+            "maxq",
+            &state,
+            t0 + Duration::from_secs(150),
+            |_, _, _, _| {
+                calls += 1;
+                status_output(0, Vec::new())
+            },
+            |_, _| true,
+        );
+        assert_eq!(calls, 1, "unlocked host must retry immediately after failed sweep");
+        assert!(!state.lock().unwrap().as_ref().unwrap().last_failed.contains_key("maxq"));
     }
 
     #[test]
