@@ -1,0 +1,2531 @@
+//! Phase 2 (#1285) Unified Count-Based Resource Pool Allocator Verification Matrix.
+//!
+//! Covers all 8 mandatory PeerSwarm verification suites from RFC #1285 R2-Final §4 plus
+//! Claude #42442 Note 1 (`v30_migrated_at` queued-waiter guard) and Codex #42445 (SQLite
+//! `BEFORE INSERT` pool-mode triggers).
+
+use super::*;
+use crate::db::{get_meta, open_workspace_db, set_meta};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use tempfile::TempDir;
+
+const LEGACY_CLUSTER_TOML: &str = r#"
+[project]
+name = "pool1285-legacy"
+master = "agy"
+
+[peers.agy]
+cli = "agy"
+vendor = "google"
+model = "gemini-4-neon-xhigh"
+
+[resources]
+order = ["sparks", "gpu0", "gpu1", "rhea", "moa", "kakapo", "cassowary", "kakapo-gpu", "cassowary-gpu", "maxq", "build", "export-mem", "cpu-gate"]
+compat_env_prefix = "CUTEAFD_HW"
+
+[resources.definitions.sparks]
+capacity = 1
+hosts = ["ostrich", "dodo", "emu", "kiwi", "rhea", "moa"]
+
+[resources.definitions.gpu0]
+capacity = 1
+gc_reserve = false
+
+[resources.definitions.gpu1]
+capacity = 1
+gc_reserve = false
+
+[resources.definitions.rhea]
+capacity = 1
+ssh_host = "rhea"
+
+[resources.definitions.moa]
+capacity = 1
+ssh_host = "moa"
+
+[resources.definitions.kakapo]
+capacity = 3
+ssh_host = "kakapo"
+
+[resources.definitions.cassowary]
+capacity = 3
+ssh_host = "cassowary"
+
+[resources.definitions.kakapo-gpu]
+capacity = 1
+ssh_host = "kakapo"
+gc_reserve = false
+
+[resources.definitions.cassowary-gpu]
+capacity = 1
+ssh_host = "cassowary"
+gc_reserve = false
+
+[resources.definitions.maxq]
+capacity = 1
+ssh_host = "maxq"
+gc_reserve = false
+
+[resources.definitions.build]
+capacity = 5
+
+[resources.definitions.export-mem]
+capacity = 1
+
+[resources.definitions.cpu-gate]
+capacity = 3
+
+[[remote_hosts]]
+host = "maxq"
+role = "quant-and-cpu-gate"
+
+[[remote_hosts]]
+host = "ostrich"
+role = "spark-rank-0"
+
+[[remote_hosts]]
+host = "dodo"
+role = "spark-rank-1"
+
+[[remote_hosts]]
+host = "emu"
+role = "spark-rank-2"
+
+[[remote_hosts]]
+host = "kiwi"
+role = "spark-rank-3"
+
+[[remote_hosts]]
+host = "rhea"
+role = "spark-rank-4"
+
+[[remote_hosts]]
+host = "moa"
+role = "spark-rank-5"
+"#;
+
+const POOL_CLUSTER_TOML: &str = r#"
+[project]
+name = "pool1285-pools"
+master = "agy"
+
+[peers.agy]
+cli = "agy"
+vendor = "google"
+model = "gemini-4-neon-xhigh"
+
+[resources]
+order = ["gpu0", "gpu1", "ostrich", "dodo", "emu", "kiwi", "rhea", "moa", "kakapo", "cassowary", "kakapo-gpu", "cassowary-gpu", "maxq", "build", "export-mem", "cpu-gate"]
+compat_env_prefix = "CUTEAFD_HW"
+
+[resources.definitions.gpu0]
+capacity = 1
+gc_reserve = false
+device_id = "0"
+fail_closed_teardown = true
+
+[resources.definitions.gpu1]
+capacity = 1
+gc_reserve = false
+device_id = "1"
+fail_closed_teardown = true
+
+[resources.definitions.ostrich]
+capacity = 1
+ssh_host = "ostrich"
+fail_closed_teardown = true
+
+[resources.definitions.dodo]
+capacity = 1
+ssh_host = "dodo"
+fail_closed_teardown = true
+
+[resources.definitions.emu]
+capacity = 1
+ssh_host = "emu"
+fail_closed_teardown = true
+
+[resources.definitions.kiwi]
+capacity = 1
+ssh_host = "kiwi"
+fail_closed_teardown = true
+
+[resources.definitions.rhea]
+capacity = 1
+ssh_host = "rhea"
+fail_closed_teardown = true
+
+[resources.definitions.moa]
+capacity = 1
+ssh_host = "moa"
+fail_closed_teardown = true
+
+[resources.definitions.kakapo]
+capacity = 3
+ssh_host = "kakapo"
+fail_closed_teardown = false
+
+[resources.definitions.cassowary]
+capacity = 3
+ssh_host = "cassowary"
+fail_closed_teardown = false
+
+[resources.definitions.kakapo-gpu]
+capacity = 1
+ssh_host = "kakapo"
+gc_reserve = false
+fail_closed_teardown = true
+
+[resources.definitions.cassowary-gpu]
+capacity = 1
+ssh_host = "cassowary"
+gc_reserve = false
+fail_closed_teardown = true
+
+[resources.definitions.maxq]
+capacity = 1
+ssh_host = "maxq"
+gc_reserve = false
+
+[resources.definitions.build]
+capacity = 5
+
+[resources.definitions.export-mem]
+capacity = 1
+
+[resources.definitions.cpu-gate]
+capacity = 3
+
+[resources.pools.gpu]
+allocatable = true
+members = ["gpu0", "gpu1"]
+export_env = "PEERSWARM_GPU_DEVICES"
+export_locks_env = "PEERSWARM_GPU_LOCKS"
+
+[resources.pools.sparks]
+allocatable = true
+members = ["moa", "rhea", "kiwi", "emu", "dodo", "ostrich"]
+export_env = "PEERSWARM_SPARK_HOSTS"
+exclusive_members = true
+legacy_bare_members = ["ostrich", "dodo", "emu", "kiwi"]
+
+[[remote_hosts]]
+host = "maxq"
+role = "quant-and-cpu-gate"
+
+[[remote_hosts]]
+host = "ostrich"
+role = "spark-rank-0"
+
+[[remote_hosts]]
+host = "dodo"
+role = "spark-rank-1"
+
+[[remote_hosts]]
+host = "emu"
+role = "spark-rank-2"
+
+[[remote_hosts]]
+host = "kiwi"
+role = "spark-rank-3"
+
+[[remote_hosts]]
+host = "rhea"
+role = "spark-rank-4"
+
+[[remote_hosts]]
+host = "moa"
+role = "spark-rank-5"
+"#;
+
+const ROCE_8SPARK_TOML: &str = r#"
+[project]
+name = "pool1285-roce8"
+master = "agy"
+
+[peers.agy]
+cli = "agy"
+vendor = "google"
+model = "gemini-4-neon-xhigh"
+
+[resources]
+order = ["gpu0", "gpu1", "ostrich", "dodo", "emu", "kiwi", "rhea", "moa", "cassowary", "kakapo", "cassowary-gpu", "kakapo-gpu", "build", "export-mem"]
+compat_env_prefix = "CUTEAFD_HW"
+
+[resources.definitions.gpu0]
+capacity = 1
+device_id = "0"
+fail_closed_teardown = true
+
+[resources.definitions.gpu1]
+capacity = 1
+device_id = "1"
+fail_closed_teardown = true
+
+[resources.definitions.ostrich]
+capacity = 1
+ssh_host = "ostrich"
+fail_closed_teardown = true
+
+[resources.definitions.dodo]
+capacity = 1
+ssh_host = "dodo"
+fail_closed_teardown = true
+
+[resources.definitions.emu]
+capacity = 1
+ssh_host = "emu"
+fail_closed_teardown = true
+
+[resources.definitions.kiwi]
+capacity = 1
+ssh_host = "kiwi"
+fail_closed_teardown = true
+
+[resources.definitions.rhea]
+capacity = 1
+ssh_host = "rhea"
+fail_closed_teardown = true
+
+[resources.definitions.moa]
+capacity = 1
+ssh_host = "moa"
+fail_closed_teardown = true
+
+[resources.definitions.cassowary]
+capacity = 3
+ssh_host = "cassowary"
+fail_closed_teardown = false
+
+[resources.definitions.kakapo]
+capacity = 3
+ssh_host = "kakapo"
+fail_closed_teardown = false
+
+[resources.definitions.cassowary-gpu]
+capacity = 1
+ssh_host = "cassowary"
+fail_closed_teardown = true
+
+[resources.definitions.kakapo-gpu]
+capacity = 1
+ssh_host = "kakapo"
+fail_closed_teardown = true
+
+[resources.definitions.build]
+capacity = 5
+
+[resources.definitions.export-mem]
+capacity = 1
+
+[resources.pools.gpu]
+allocatable = true
+members = ["gpu0", "gpu1"]
+export_env = "PEERSWARM_GPU_DEVICES"
+export_locks_env = "PEERSWARM_GPU_LOCKS"
+
+[resources.pools.sparks]
+allocatable = true
+members = ["moa", "rhea", "kiwi", "emu", "dodo", "ostrich", "cassowary", "kakapo"]
+export_env = "PEERSWARM_SPARK_HOSTS"
+exclusive_members = true
+member_companions = { kakapo = ["kakapo-gpu"], cassowary = ["cassowary-gpu"] }
+legacy_bare_members = ["ostrich", "dodo", "emu", "kiwi"]
+"#;
+
+fn setup_ws(toml_body: &str, enable_pools: bool) -> (TempDir, Workspace, Connection) {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    std::fs::create_dir_all(repo.join("peerswarm.state/work")).unwrap();
+    std::fs::write(repo.join("peerswarm.toml"), toml_body).unwrap();
+    let ws = Workspace::load_from_root(repo).unwrap();
+    let mut conn = open_workspace_db(&ws).unwrap();
+    if enable_pools {
+        pool_mode_enable(&ws, &mut conn, &[], "test").unwrap();
+    }
+    (tmp, ws, conn)
+}
+
+/// RAII helper spawning a live non-ancestor process (`sleep 60`) so single-process tests can
+/// represent independent sibling lease holders without triggering same-PID nesting checks.
+struct LiveSibling {
+    child: std::process::Child,
+    pid: i64,
+    ticks: i64,
+}
+
+impl LiveSibling {
+    fn spawn() -> Self {
+        let child = Command::new("sleep")
+            .arg("60")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn sleep sibling");
+        let pid = child.id() as i64;
+        let ticks = crate::proc_util::read_proc_stat(pid)
+            .map(|s| s.start_ticks)
+            .expect("read sibling /proc/<pid>/stat");
+        Self { child, pid, ticks }
+    }
+}
+
+impl Drop for LiveSibling {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+fn reassign_ticket_to_sibling(conn: &Connection, seq: i64, sib: &LiveSibling) {
+    conn.execute(
+        "UPDATE resource_tickets SET pid = ?1, pid_start_ticks = ?2 WHERE seq = ?3",
+        params![sib.pid, sib.ticks, seq],
+    )
+    .unwrap();
+}
+
+fn make_pool_ticket(
+    seq: i64,
+    resources: &[&str],
+    state: &str,
+    pid: i64,
+    ticks: i64,
+    max_run_secs: Option<i64>,
+    release_by_epoch: Option<f64>,
+    fenced_job_id: Option<i64>,
+    fence_reason: Option<&str>,
+) -> ResourceTicket {
+    ResourceTicket {
+        seq,
+        no_backfill: false,
+        resources: resources.iter().map(|s| (*s).to_string()).collect(),
+        granted_resources: None,
+        exclusive: false,
+        is_gate: false,
+        state: state.to_string(),
+        pid,
+        pid_start_ticks: ticks,
+        owner: "agy".to_string(),
+        command: "test-cmd".to_string(),
+        max_run_secs,
+        stop_grace_secs: 80,
+        release_by_epoch,
+        backfilled_ahead_of: None,
+        enclosing_gate_seq: None,
+        fenced_job_id,
+        fence_reason: fence_reason.map(str::to_string),
+        job_id: None,
+        task: None,
+        branch: None,
+        sha: None,
+        created_at: "2026-12-25T12:00:00Z".to_string(),
+        granted_at: (state == "held").then(|| "2026-12-25T12:00:00Z".to_string()),
+        released_at: None,
+    }
+}
+
+fn insert_alloc(
+    allocs: &mut HashMap<i64, HashMap<String, Vec<i64>>>,
+    seq: i64,
+    res: &str,
+    slots: Vec<i64>,
+) {
+    allocs
+        .entry(seq)
+        .or_default()
+        .insert(res.to_string(), slots);
+}
+
+// =========================================================================
+// Suite 1: Config invariants + Atomic gpu:N / sparks:N + mixed pin+count
+//          grant + anti-collision picking + env export & ready-file JSON
+// =========================================================================
+#[test]
+fn suite1_config_validation_atomic_pool_grants_and_anticollision_picking() {
+    // 1a. Config validation rejects overlapping allocatable pools & companions.
+    for (label, bad_toml, needle) in [
+        (
+            "overlapping-members",
+            r#"
+[project]
+name = "bad"
+master = "agy"
+[peers.agy]
+cli = "agy"
+vendor = "google"
+model = "neon"
+[resources.definitions.gpu0]
+capacity = 1
+[resources.pools.a]
+allocatable = true
+members = ["gpu0"]
+[resources.pools.b]
+allocatable = true
+members = ["gpu0"]
+"#,
+            "disjoint",
+        ),
+        (
+            "overlapping-companion",
+            r#"
+[project]
+name = "bad"
+master = "agy"
+[peers.agy]
+cli = "agy"
+vendor = "google"
+model = "neon"
+[resources.definitions.kakapo]
+capacity = 3
+[resources.definitions.kakapo-gpu]
+capacity = 1
+[resources.pools.a]
+allocatable = true
+members = ["kakapo"]
+member_companions = { kakapo = ["kakapo-gpu"] }
+[resources.pools.b]
+allocatable = true
+members = ["kakapo-gpu"]
+"#,
+            "disjoint",
+        ),
+        (
+            "undefined-member",
+            r#"
+[project]
+name = "bad"
+master = "agy"
+[peers.agy]
+cli = "agy"
+vendor = "google"
+model = "neon"
+[resources.definitions.gpu0]
+capacity = 1
+[resources.pools.gpu]
+allocatable = true
+members = ["gpu0", "gpu9"]
+"#,
+            "undefined member 'gpu9'",
+        ),
+        (
+            "pool-collides-with-definition",
+            r#"
+[project]
+name = "bad"
+master = "agy"
+[peers.agy]
+cli = "agy"
+vendor = "google"
+model = "neon"
+[resources.definitions.sparks]
+capacity = 1
+[resources.definitions.moa]
+capacity = 1
+[resources.pools.sparks]
+allocatable = true
+members = ["moa"]
+"#,
+            "collides with concrete",
+        ),
+    ] {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        std::fs::create_dir_all(repo.join("peerswarm.state/work")).unwrap();
+        std::fs::write(repo.join("peerswarm.toml"), bad_toml).unwrap();
+        let err = Workspace::load_from_root(repo).unwrap_err().to_string();
+        assert!(
+            err.contains(needle),
+            "{label}: expected error containing {needle:?}, got: {err}"
+        );
+    }
+
+    let (_tmp, ws, mut conn) = setup_ws(POOL_CLUSTER_TOML, true);
+
+    // 1b. Request parser rejections: N == 0, duplicate pool, bare gpu, --exclusive on <pool>:N,
+    //     <pool>:N on remote --host, total > pool.members.len().
+    assert!(ws.parse_resource_request(&["gpu:0".into()]).is_err());
+    assert!(ws.parse_resource_request(&["gpu:1".into(), "gpu:1".into()]).is_err());
+    assert!(ws.parse_resource_request(&["gpu".into()]).is_err());
+    assert!(ws.parse_resource_request(&["ostrich".into(), "sparks:6".into()]).is_err());
+    assert!(ws.parse_resource_request(&["sparks".into(), "sparks:1".into()]).is_err());
+    assert!(
+        acquire_ticket(&ws, &mut conn, &["gpu:1".into()], true, false, 0, None, false, 10, "agy", "bad-excl")
+            .is_err(),
+        "--exclusive on <pool>:N must be rejected"
+    );
+    assert!(
+        validate_locks_for_remote_host(&ws, "maxq", &["gpu:1".into()]).is_err(),
+        "<pool>:N on --host <remote> must be rejected"
+    );
+
+    // 1c. Atomic `gpu:1` + `sparks:2` grant -> picks `gpu0` and `moa,rhea` (`moa`-first order!),
+    //     persists sorted concrete `granted_resources_json` AND `resource_allocations`, exports
+    //     `PEERSWARM_GPU_DEVICES`, `PEERSWARM_GPU_LOCKS`, `PEERSWARM_SPARK_HOSTS` (and NEVER
+    //     sets `CUDA_VISIBLE_DEVICES` or literal `"sparks"` on partial grant!).
+    let g1 = acquire_ticket(
+        &ws,
+        &mut conn,
+        &["gpu:1".into(), "sparks:2".into()],
+        false,
+        false,
+        5,
+        None,
+        false,
+        10,
+        "agy",
+        "pool-grant-1",
+    )
+    .unwrap()
+    .expect("grant g1");
+    assert_eq!(g1.granted_locks, vec!["gpu0", "rhea", "moa"]);
+    assert_eq!(g1.pool_grants.get("gpu"), Some(&vec!["gpu0".to_string()]));
+    assert_eq!(
+        g1.pool_grants.get("sparks"),
+        Some(&vec!["moa".to_string(), "rhea".to_string()])
+    );
+    assert_eq!(g1.env.get("PEERSWARM_GPU_DEVICES").map(String::as_str), Some("0"));
+    assert_eq!(g1.env.get("PEERSWARM_GPU_LOCKS").map(String::as_str), Some("gpu0"));
+    assert_eq!(
+        g1.env.get("PEERSWARM_SPARK_HOSTS").map(String::as_str),
+        Some("moa,rhea")
+    );
+    assert!(!g1.env.contains_key("CUDA_VISIBLE_DEVICES"));
+    let held_export = locks_held_export_tokens(&ws, &g1.granted_locks, &g1.legacy_bare_aliases);
+    assert!(!held_export.iter().any(|l| l == "sparks"));
+
+    let persisted_granted: Option<String> = conn
+        .query_row(
+            "SELECT granted_resources_json FROM resource_tickets WHERE seq = ?1",
+            params![g1.ticket_seq],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        serde_json::from_str::<Vec<String>>(persisted_granted.as_deref().unwrap()).unwrap(),
+        vec!["gpu0", "rhea", "moa"]
+    );
+
+    // Reassign g1 to an independent live sibling PID so g2 tests concurrent sibling allocation
+    // rather than same-PID nesting!
+    let sib1 = LiveSibling::spawn();
+    reassign_ticket_to_sibling(&conn, g1.ticket_seq, &sib1);
+
+    // 1d. Mixed `pin + count`: `ostrich,sparks:1` alongside `g1` -> gets `ostrich` + `kiwi`
+    //     (next in `pool.members` order after `moa, rhea`), and `gpu:1` gets `gpu1`!
+    let g2 = acquire_ticket(
+        &ws,
+        &mut conn,
+        &["gpu:1".into(), "ostrich".into(), "sparks:1".into()],
+        false,
+        false,
+        5,
+        None,
+        false,
+        10,
+        "agy",
+        "mixed-pin-count",
+    )
+    .unwrap()
+    .expect("grant g2");
+    assert_eq!(g2.pool_grants.get("gpu"), Some(&vec!["gpu1".to_string()]));
+    assert_eq!(
+        g2.pool_grants.get("sparks"),
+        Some(&vec!["kiwi".to_string(), "ostrich".to_string()])
+    );
+    assert_eq!(g2.env.get("PEERSWARM_GPU_DEVICES").map(String::as_str), Some("1"));
+    assert_eq!(
+        g2.env.get("PEERSWARM_SPARK_HOSTS").map(String::as_str),
+        Some("kiwi,ostrich")
+    );
+
+    // Verify `hold_locks` writes `granted_locks`, `pool_grants`, and `env` to `--ready-file` JSON!
+    release_ticket(&mut conn, g1.ticket_seq).unwrap();
+    release_ticket(&mut conn, g2.ticket_seq).unwrap();
+    let ready_path = _tmp.path().join("pool-hold-ready.json");
+    let ready_path_w = ready_path.clone();
+    let hold_sig = std::sync::Arc::new(AtomicI32::new(0));
+    let hold_sig_w = hold_sig.clone();
+    let stopper = thread::spawn(move || {
+        let dl = Instant::now() + Duration::from_secs(5);
+        while !ready_path_w.is_file() {
+            assert!(Instant::now() < dl, "ready_file never written");
+            thread::sleep(Duration::from_millis(20));
+        }
+        hold_sig_w.store(libc::SIGTERM, Ordering::SeqCst);
+    });
+    let hold_rc = hold_locks_with_teardown(
+        &ws,
+        &mut conn,
+        HoldOptions {
+            locks: vec!["gpu:1".into(), "sparks:2".into()],
+            pool: None,
+            prefer: None,
+            fallback: Vec::new(),
+            probe_ssh: false,
+            exclusive: false,
+            wait_secs: 5,
+            wait_deadline: None,
+            max_run_secs: None,
+            stop_grace_secs: 5,
+            is_gate: false,
+            ready_file: Some(&ready_path),
+            container: None,
+            owner: "agy",
+            task: Some("pool-hold-ready"),
+            branch: None,
+            sha: None,
+            wait_fenced: false,
+            allow_drained: false,
+        },
+        &hold_sig,
+        Duration::from_secs(3),
+        Duration::from_secs(3),
+        |_ws, _conn, _ctx| Ok(()),
+    )
+    .unwrap();
+    stopper.join().unwrap();
+    assert_eq!(hold_rc, 128 + libc::SIGTERM);
+    let ready_json: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&ready_path).unwrap()).unwrap();
+    assert_eq!(ready_json["pool_grants"]["gpu"], serde_json::json!(["gpu0"]));
+    assert_eq!(ready_json["pool_grants"]["sparks"], serde_json::json!(["moa", "rhea"]));
+    assert_eq!(ready_json["granted_locks"], serde_json::json!(["gpu0", "rhea", "moa"]));
+    assert_eq!(ready_json["locks_held"], serde_json::json!(["gpu0", "rhea", "moa"]));
+    assert_eq!(ready_json["env"]["PEERSWARM_GPU_DEVICES"], "0");
+    assert_eq!(ready_json["env"]["PEERSWARM_GPU_LOCKS"], "gpu0");
+    assert_eq!(ready_json["env"]["PEERSWARM_SPARK_HOSTS"], "moa,rhea");
+    assert!(ready_json["env"].get("CUDA_VISIBLE_DEVICES").is_none());
+
+    // Also verify `hold_locks` `--ready-file` JSON for legacy bare `sparks` + `gpu:1`:
+    // exports literal `"sparks"` in `locks_held` + concrete hosts in `PEERSWARM_SPARK_HOSTS` & `pool_grants`.
+    let legacy_ready_path = _tmp.path().join("legacy-sparks-ready.json");
+    let legacy_ready_w = legacy_ready_path.clone();
+    let legacy_sig = std::sync::Arc::new(AtomicI32::new(0));
+    let legacy_sig_w = legacy_sig.clone();
+    let legacy_stopper = thread::spawn(move || {
+        let dl = Instant::now() + Duration::from_secs(5);
+        while !legacy_ready_w.is_file() {
+            assert!(Instant::now() < dl, "legacy ready_file never written");
+            thread::sleep(Duration::from_millis(20));
+        }
+        legacy_sig_w.store(libc::SIGTERM, Ordering::SeqCst);
+    });
+    let legacy_rc = hold_locks_with_teardown(
+        &ws,
+        &mut conn,
+        HoldOptions {
+            locks: vec!["sparks".into(), "gpu:1".into()],
+            pool: None,
+            prefer: None,
+            fallback: Vec::new(),
+            probe_ssh: false,
+            exclusive: false,
+            wait_secs: 5,
+            wait_deadline: None,
+            max_run_secs: None,
+            stop_grace_secs: 5,
+            is_gate: false,
+            ready_file: Some(&legacy_ready_path),
+            container: None,
+            owner: "agy",
+            task: Some("legacy-hold-ready"),
+            branch: None,
+            sha: None,
+            wait_fenced: false,
+            allow_drained: false,
+        },
+        &legacy_sig,
+        Duration::from_secs(3),
+        Duration::from_secs(3),
+        |_ws, _conn, _ctx| Ok(()),
+    )
+    .unwrap();
+    legacy_stopper.join().unwrap();
+    assert_eq!(legacy_rc, 128 + libc::SIGTERM);
+    let legacy_json: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&legacy_ready_path).unwrap()).unwrap();
+    assert_eq!(legacy_json["locks_held"], serde_json::json!(["sparks", "gpu0"]));
+    assert_eq!(
+        legacy_json["pool_grants"]["sparks"],
+        serde_json::json!(["ostrich", "dodo", "emu", "kiwi"])
+    );
+    assert_eq!(
+        legacy_json["env"]["PEERSWARM_SPARK_HOSTS"],
+        "ostrich,dodo,emu,kiwi"
+    );
+
+    // `granted_resources_json` MUST be preserved after release!
+    let after_release: Option<String> = conn
+        .query_row(
+            "SELECT granted_resources_json FROM resource_tickets WHERE seq = ?1",
+            params![g1.ticket_seq],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(after_release.is_some(), "granted_resources_json must survive release");
+
+    // 1e. Anti-collision picking: when an older feasible waiter pins `moa` (waiting on busy `gpu0`),
+    //     a younger `sparks:1` MUST avoid `moa` and pick `rhea` instead!
+    let (pid, ticks) = current_pid_and_ticks();
+    let h_gpu0 = make_pool_ticket(1, &["gpu0"], "held", pid, ticks, None, None, None, None);
+    let q_older_moa = make_pool_ticket(2, &["gpu0", "moa"], "queued", pid, ticks, None, None, None, None);
+    let q_young_s1 = make_pool_ticket(3, &["sparks:1"], "queued", pid, ticks, None, None, None, None);
+    let mut allocs = HashMap::new();
+    insert_alloc(&mut allocs, 1, "gpu0", vec![0]);
+    let (slots, bf, _) = evaluate_grant_eligibility_at(
+        &ws,
+        3,
+        &["sparks:1".into()],
+        false,
+        false,
+        None,
+        false,
+        80,
+        &HashSet::new(),
+        &[h_gpu0],
+        &[q_older_moa, q_young_s1],
+        &allocs,
+        1_800_000_000.0,
+    )
+    .expect("younger sparks:1 must surplus-bypass and pick non-moa");
+    assert!(bf.is_none());
+    assert!(
+        slots.contains_key("rhea") && !slots.contains_key("moa"),
+        "anti-collision must skip older-pinned 'moa' and pick 'rhea', got: {slots:?}"
+    );
+}
+
+// =========================================================================
+// Suite 2: Full-N reservation (`claude #3`) + No `#876` credit on `build`
+//          for `sparks:1,build` (`claude F`)
+// =========================================================================
+#[test]
+fn suite2_full_n_reservation_and_no_876_credit_for_pool_count_tickets() {
+    let (_tmp, ws, _conn) = setup_ws(POOL_CLUSTER_TOML, true);
+    let (pid, ticks) = current_pid_and_ticks();
+    let now = 1_800_000_000.0;
+
+    // 2a. Exact `claude #3` scenario:
+    //     H1 holds gpu0 + ostrich, H2 holds gpu1 + dodo (4 Sparks free: moa, rhea, kiwi, emu).
+    //     O (#3) queued on sparks:3, gpu:1.
+    //     Younger unbounded K (#4) on sparks:2 MUST BE BLOCKED (4 - 2 = 2 < 3)!
+    //     Younger unbounded K2 (#5) on sparks:1 CAN surplus-bypass (4 - 1 = 3 >= 3)!
+    let h1 = make_pool_ticket(1, &["gpu0", "ostrich"], "held", pid, ticks, None, None, None, None);
+    let h2 = make_pool_ticket(2, &["gpu1", "dodo"], "held", pid, ticks, None, None, None, None);
+    let o = make_pool_ticket(3, &["gpu:1", "sparks:3"], "queued", pid, ticks, None, None, None, None);
+    let k_s2 = make_pool_ticket(4, &["sparks:2"], "queued", pid, ticks, None, None, None, None);
+    let mut allocs = HashMap::new();
+    insert_alloc(&mut allocs, 1, "gpu0", vec![0]);
+    insert_alloc(&mut allocs, 1, "ostrich", vec![0]);
+    insert_alloc(&mut allocs, 2, "gpu1", vec![0]);
+    insert_alloc(&mut allocs, 2, "dodo", vec![0]);
+
+    assert!(
+        evaluate_grant_eligibility_at(
+            &ws,
+            4,
+            &["sparks:2".into()],
+            false,
+            false,
+            None,
+            false,
+            80,
+            &HashSet::new(),
+            &[h1.clone(), h2.clone()],
+            &[o.clone(), k_s2],
+            &allocs,
+            now,
+        )
+        .is_none(),
+        "claude #3: younger unbounded sparks:2 MUST be blocked behind O=sparks:3,gpu:1 when only 4 Sparks are free"
+    );
+
+    let k_s1 = make_pool_ticket(5, &["sparks:1"], "queued", pid, ticks, None, None, None, None);
+    let (s1_slots, s1_bf, _) = evaluate_grant_eligibility_at(
+        &ws,
+        5,
+        &["sparks:1".into()],
+        false,
+        false,
+        None,
+        false,
+        80,
+        &HashSet::new(),
+        &[h1, h2],
+        &[o, k_s1],
+        &allocs,
+        now,
+    )
+    .expect("sparks:1 leaves 3 free >= 3 needed by O, so surplus bypass must succeed");
+    assert!(s1_bf.is_none());
+    assert_eq!(s1_slots.len(), 1);
+
+    // 2b. Exact `claude F` scenario: no `#876` bottleneck collapse or handoff credit on `build`
+    //     for `sparks:1,build` tickets!
+    //     Hold all 6 Sparks + 1 `build` slot (so 4 of 5 `build` slots are free).
+    //     Queue 4 older waiters O1..O4 on `["build", "sparks:1"]`.
+    //     Without Fix F, `resource_capacity("sparks:1") == 1` would collapse all 4 into 1 reserved
+    //     `build` slot (or credit a holder to 0) and wrongly let younger unbounded `build` jump ahead!
+    //     With Fix F, all 4 reserve 4 full `build` slots (4 free < 1 + 4 -> BLOCKED)!
+    let h_all = make_pool_ticket(
+        10,
+        &["build", "ostrich", "dodo", "emu", "kiwi", "rhea", "moa"],
+        "held",
+        pid,
+        ticks,
+        None,
+        None,
+        None,
+        None,
+    );
+    let mut allocs2 = HashMap::new();
+    insert_alloc(&mut allocs2, 10, "build", vec![0]);
+    for sp in ["ostrich", "dodo", "emu", "kiwi", "rhea", "moa"] {
+        insert_alloc(&mut allocs2, 10, sp, vec![0]);
+    }
+    let o1 = make_pool_ticket(11, &["build", "sparks:1"], "queued", pid, ticks, None, None, None, None);
+    let o2 = make_pool_ticket(12, &["build", "sparks:1"], "queued", pid, ticks, None, None, None, None);
+    let o3 = make_pool_ticket(13, &["build", "sparks:1"], "queued", pid, ticks, None, None, None, None);
+    let o4 = make_pool_ticket(14, &["build", "sparks:1"], "queued", pid, ticks, None, None, None, None);
+    let k_build = make_pool_ticket(15, &["build"], "queued", pid, ticks, None, None, None, None);
+    assert!(
+        evaluate_grant_eligibility_at(
+            &ws,
+            15,
+            &["build".into()],
+            false,
+            false,
+            None,
+            false,
+            80,
+            &HashSet::new(),
+            &[h_all.clone()],
+            &[o1.clone(), o2.clone(), o3.clone(), o4.clone(), k_build],
+            &allocs2,
+            now,
+        )
+        .is_none(),
+        "claude F: 4 older `sparks:1,build` waiters MUST reserve 4 full `build` slots with zero #876 collapse/credit"
+    );
+
+    // Also verify when K ITSELF has `<pool>:N` (`sparks:1,build`), K receives NO `#876` handoff
+    // credit from a running `build+export-mem` holder on `build`!
+    let h_em = make_pool_ticket(20, &["build", "export-mem"], "held", pid, ticks, None, None, None, None);
+    let h_b1 = make_pool_ticket(21, &["build"], "held", pid, ticks, None, None, None, None);
+    let h_b2 = make_pool_ticket(22, &["build"], "held", pid, ticks, None, None, None, None);
+    let h_b3 = make_pool_ticket(23, &["build"], "held", pid, ticks, None, None, None, None);
+    // 4 of 5 build slots used (1 free); O (#24) waits on `build+export-mem`.
+    // Normally pure `build` gets #876 handoff credit from H20 (reserving 0 extra build slots).
+    // For count-requesting `K = sparks:1,build` (#25), Fix F skips #876 handoff credit -> BLOCKED!
+    let o_em = make_pool_ticket(24, &["build", "export-mem"], "queued", pid, ticks, None, None, None, None);
+    let k_pool_b = make_pool_ticket(25, &["build", "sparks:1"], "queued", pid, ticks, None, None, None, None);
+    let mut allocs3 = HashMap::new();
+    insert_alloc(&mut allocs3, 20, "build", vec![0]);
+    insert_alloc(&mut allocs3, 20, "export-mem", vec![0]);
+    insert_alloc(&mut allocs3, 21, "build", vec![1]);
+    insert_alloc(&mut allocs3, 22, "build", vec![2]);
+    insert_alloc(&mut allocs3, 23, "build", vec![3]);
+    assert!(
+        evaluate_grant_eligibility_at(
+            &ws,
+            25,
+            &["build".into(), "sparks:1".into()],
+            false,
+            false,
+            None,
+            false,
+            80,
+            &HashSet::new(),
+            &[h_em, h_b1, h_b2, h_b3],
+            &[o_em, k_pool_b],
+            &allocs3,
+            now,
+        )
+        .is_none(),
+        "claude F: count-requesting K=sparks:1,build must NOT take #876 handoff credit on `build`"
+    );
+
+    // 2c. Combined older concrete pin + older pool count vs younger concrete pin:
+    //     `build` is full (5/5 held bounded until now+3600), both GPUs (`gpu0`, `gpu1`) are free.
+    //     O1 (#31) waits on `["gpu0", "build"]` and O2 (#32) waits on `["gpu:1", "build"]`.
+    //     Younger unbounded K (#33) pinning `gpu1` MUST BE BLOCKED (O1 needs gpu0, O2 needs gpu1!).
+    //     Younger bounded K (#34) pinning `gpu1` with max_run=60 (release_by <= now+3600) BACKFILLS!
+    let h_bfull = make_pool_ticket(
+        30,
+        &["build"],
+        "held",
+        pid,
+        ticks,
+        Some(3515),
+        Some(now + 3600.0),
+        None,
+        None,
+    );
+    let mut allocs4 = HashMap::new();
+    insert_alloc(&mut allocs4, 30, "build", vec![0, 1, 2, 3, 4]);
+    let o_pin_g0 = make_pool_ticket(31, &["build", "gpu0"], "queued", pid, ticks, None, None, None, None);
+    let o_cnt_g1 = make_pool_ticket(32, &["build", "gpu:1"], "queued", pid, ticks, None, None, None, None);
+    let k_pin_g1_unb = make_pool_ticket(33, &["gpu1"], "queued", pid, ticks, None, None, None, None);
+    assert!(
+        evaluate_grant_eligibility_at(
+            &ws,
+            33,
+            &["gpu1".into()],
+            false,
+            false,
+            None,
+            false,
+            80,
+            &HashSet::new(),
+            &[h_bfull.clone()],
+            &[o_pin_g0.clone(), o_cnt_g1.clone(), k_pin_g1_unb.clone()],
+            &allocs4,
+            now,
+        )
+        .is_none(),
+        "unbounded concrete pin gpu1 MUST be blocked behind O1=gpu0+build + O2=gpu:1+build"
+    );
+    // W(K) must reflect now + 3600.0 (matching evaluate_grant_eligibility)!
+    let w4 = compute_blocking_deadlines(
+        &ws,
+        &[h_bfull.clone()],
+        &[o_pin_g0.clone(), o_cnt_g1.clone(), k_pin_g1_unb],
+        &allocs4,
+        34,
+        now,
+    );
+    assert_eq!(w4.get(&33).copied().flatten(), Some(now + 3600.0));
+
+    let k_pin_g1_bf = make_pool_ticket(34, &["gpu1"], "queued", pid, ticks, Some(60), None, None, None);
+    let (bf_g1_slots, bf_g1_ahead, _) = evaluate_grant_eligibility_at(
+        &ws,
+        34,
+        &["gpu1".into()],
+        false,
+        false,
+        Some(60),
+        false,
+        80,
+        &HashSet::new(),
+        &[h_bfull],
+        &[o_pin_g0, o_cnt_g1, k_pin_g1_bf],
+        &allocs4,
+        now,
+    )
+    .expect("bounded concrete pin gpu1 (release_by <= W(O2)) must backfill cleanly");
+    assert_eq!(bf_g1_ahead, Some(32));
+    assert_eq!(bf_g1_slots.get("gpu1"), Some(&vec![0]));
+}
+
+// =========================================================================
+// Suite 3: Mixed `ostrich,sparks:5` with 5 eligible rejected (`codex #3`);
+//          post-enqueue drain/dead-fence -> [INFEASIBLE] with 0 reservation
+//          (`claude #4`, `codex #3`); `--wait-fenced` wakes on undrain/unfence
+// =========================================================================
+#[test]
+fn suite3_infeasible_mixed_rejection_zero_reservation_and_wait_fenced_wakeup() {
+    let (_tmp, ws, mut conn) = setup_ws(POOL_CLUSTER_TOML, true);
+
+    // 3a. Drain `rhea` -> 5 eligible Sparks remain (`moa, kiwi, emu, dodo, ostrich`).
+    //     Mixed `ostrich,sparks:5` needs 1 pinned + 5 unpinned = 6 > 5 -> REJECTED at enqueue!
+    drain_resource(&ws, &mut conn, "rhea", "offline until Dec 27", "agy").unwrap();
+    let err = acquire_ticket(
+        &ws,
+        &mut conn,
+        &["ostrich".into(), "sparks:5".into()],
+        false,
+        false,
+        0,
+        None,
+        false,
+        10,
+        "agy",
+        "bad-mixed",
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(
+        err.contains("infeasible") && err.contains("rhea drained"),
+        "codex #3: expected infeasible error for ostrich,sparks:5 with 5 eligible, got: {err}"
+    );
+    undrain_resource(&ws, &mut conn, "rhea", "agy").unwrap();
+
+    // 3b. Enqueue `O = sparks:6` while all 6 Sparks are healthy (1 busy on `moa`).
+    //     Then `drain rhea` -> `O` becomes `[INFEASIBLE]` and reserves 0 capacity so a younger
+    //     feasible unbounded `sparks:2` grants IMMEDIATELY!
+    let sib_moa = LiveSibling::spawn();
+    let g_moa = acquire_ticket(
+        &ws,
+        &mut conn,
+        &["moa".into()],
+        false,
+        false,
+        5,
+        None,
+        false,
+        10,
+        "agy",
+        "hold-moa",
+    )
+    .unwrap()
+    .expect("hold moa");
+    reassign_ticket_to_sibling(&conn, g_moa.ticket_seq, &sib_moa);
+
+    // Insert queued `O = sparks:6` directly (simulating a waiter enqueued before drain).
+    conn.execute(
+        "INSERT INTO resource_tickets (seq, resources_json, exclusive, is_gate, state, pid, pid_start_ticks, owner, command, created_at)
+         VALUES (100, '[\"sparks:6\"]', 0, 0, 'queued', ?1, ?2, 'claude', 'wait-6', ?3)",
+        params![sib_moa.pid, sib_moa.ticks, now_iso()],
+    )
+    .unwrap();
+
+    // Before drain: younger unbounded `sparks:2` is blocked by feasible O (#100).
+    let blocked = acquire_ticket(
+        &ws,
+        &mut conn,
+        &["sparks:2".into()],
+        false,
+        false,
+        0,
+        None,
+        false,
+        10,
+        "codex",
+        "young-s2-blocked",
+    )
+    .unwrap();
+    assert_eq!(blocked.unwrap_err(), EXIT_WAIT_TIMEOUT);
+
+    // Drain `rhea` -> O (#100) becomes [INFEASIBLE] in `resource status` and reserves 0!
+    drain_resource(&ws, &mut conn, "rhea", "maintenance", "agy").unwrap();
+    let status = resource_status(&ws, &mut conn).unwrap();
+    let sp_pool = status.pools.iter().find(|p| p.name == "sparks").unwrap();
+    let o_row = sp_pool.queued.iter().find(|q| q.seq == 100).unwrap();
+    assert!(
+        o_row
+            .infeasible_reason
+            .as_deref()
+            .is_some_and(|r| r.contains("rhea drained")),
+        "expected [INFEASIBLE] reason mentioning rhea drained, got: {:?}",
+        o_row.infeasible_reason
+    );
+    assert_eq!(sp_pool.feasible_queued_demand, 0);
+
+    // Younger unbounded `sparks:2` now grants IMMEDIATELY despite O (#100) still queued ahead!
+    let g_young = acquire_ticket(
+        &ws,
+        &mut conn,
+        &["sparks:2".into()],
+        false,
+        false,
+        0,
+        None,
+        false,
+        10,
+        "codex",
+        "young-s2-grants",
+    )
+    .unwrap()
+    .expect("younger feasible unbounded sparks:2 must grant while older sparks:6 is infeasible");
+    assert_eq!(
+        g_young.pool_grants.get("sparks"),
+        Some(&vec!["kiwi".to_string(), "emu".to_string()])
+    );
+    release_ticket(&mut conn, g_young.ticket_seq).unwrap();
+    release_ticket(&mut conn, g_moa.ticket_seq).unwrap();
+
+    // 3c. `--wait-fenced` wakes on `undrain`:
+    //     Remove #100 and enqueue `sparks:6` with `wait_fenced = true` while `rhea` is drained,
+    //     then undrain `rhea` from another thread -> grants all 6 Sparks!
+    release_ticket(&mut conn, 100).unwrap();
+    let ws_u = ws.clone();
+    let undrainer = thread::spawn(move || {
+        thread::sleep(Duration::from_millis(350));
+        let mut c = open_workspace_db(&ws_u).unwrap();
+        undrain_resource(&ws_u, &mut c, "rhea", "agy").unwrap();
+    });
+    let g_woke = acquire_ticket_with_options_deadline(
+        &ws,
+        &mut conn,
+        &["sparks:6".into()],
+        false,
+        false,
+        5,
+        Instant::now() + Duration::from_secs(5),
+        None,
+        false,
+        10,
+        "agy",
+        "wait-fenced-undrain",
+        &TicketMeta::default(),
+        true,  // wait_fenced
+        false, // allow_drained
+    )
+    .unwrap()
+    .expect("sparks:6 --wait-fenced must wake and grant after undrain");
+    undrainer.join().unwrap();
+    assert_eq!(g_woke.pool_grants.get("sparks").unwrap().len(), 6);
+    release_ticket(&mut conn, g_woke.ticket_seq).unwrap();
+
+    // 3d. Dead-fenced `gpu0` makes `gpu:2` infeasible -> younger `gpu:1` grants on `gpu1`,
+    //     and `gpu:2 --wait-fenced` wakes once `manual_release --force` unfences `gpu0`!
+    let sib_gpu0 = LiveSibling::spawn();
+    conn.execute(
+        "INSERT INTO resource_tickets (seq, resources_json, granted_resources_json, state, pid, pid_start_ticks, owner, command, fence_reason, created_at, granted_at)
+         VALUES (200, '[\"gpu0\"]', '[\"gpu0\"]', 'held', ?1, ?2, 'agy', 'stuck', 'container still running', ?3, ?3)",
+        params![sib_gpu0.pid, sib_gpu0.ticks, now_iso()],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO resource_allocations (ticket_seq, resource, slot_index) VALUES (200, 'gpu0', 0)",
+        [],
+    )
+    .unwrap();
+
+    // Without --wait-fenced: rejected at enqueue.
+    assert!(
+        acquire_ticket(&ws, &mut conn, &["gpu:2".into()], false, false, 0, None, false, 10, "agy", "gpu2-no-wf")
+            .is_err()
+    );
+
+    // With --wait-fenced: wakes up once #200 is force-released!
+    let ws_f = ws.clone();
+    let unfencer = thread::spawn(move || {
+        thread::sleep(Duration::from_millis(350));
+        let mut c = open_workspace_db(&ws_f).unwrap();
+        manual_release(&mut c, 200, true).unwrap();
+    });
+    let g_gpu2 = acquire_ticket_with_options_deadline(
+        &ws,
+        &mut conn,
+        &["gpu:2".into()],
+        false,
+        false,
+        5,
+        Instant::now() + Duration::from_secs(5),
+        None,
+        false,
+        10,
+        "agy",
+        "wait-fenced-unfence",
+        &TicketMeta::default(),
+        true,
+        false,
+    )
+    .unwrap()
+    .expect("gpu:2 --wait-fenced must wake after dead-fenced gpu0 is unfenced");
+    unfencer.join().unwrap();
+    assert_eq!(
+        g_gpu2.pool_grants.get("gpu"),
+        Some(&vec!["gpu0".to_string(), "gpu1".to_string()])
+    );
+    release_ticket(&mut conn, g_gpu2.ticket_seq).unwrap();
+}
+
+// =========================================================================
+// Suite 4: Healthy remote `fenced_job_id` NOT dead-fenced (`claude #5`);
+//          active `"teardown in progress"` with live supervisor NOT
+//          dead-fenced (`claude E`: waiting `gpu:2` holds `gpu1` during
+//          `gpu0` teardown!)
+// =========================================================================
+#[test]
+fn suite4_healthy_remote_fence_and_live_teardown_are_busy_not_dead_fenced() {
+    let (_tmp, ws, _conn) = setup_ws(POOL_CLUSTER_TOML, true);
+    let (live_pid, live_ticks) = current_pid_and_ticks();
+    let now = 1_800_000_000.0;
+    let empty_drains = BTreeMap::new();
+
+    // 4a. Healthy remote supervised job (`fenced_job_id = Some(42)`, `fence_reason = None`, live PID)
+    //     holding `gpu0` is BUSY, NOT dead-fenced (`claude #5`).
+    let h_remote = make_pool_ticket(1, &["gpu0"], "held", live_pid, live_ticks, None, None, Some(42), None);
+    assert!(!is_held_ticket_dead_fenced(&h_remote));
+    let mut allocs = HashMap::new();
+    insert_alloc(&mut allocs, 1, "gpu0", vec![0]);
+    let df = dead_fenced_resources(&[h_remote.clone()], &allocs);
+    assert!(df.is_empty(), "healthy remote fenced_job_id must NOT be dead-fenced");
+
+    let q_gpu2 = make_pool_ticket(2, &["gpu:2"], "queued", live_pid, live_ticks, None, None, None, None);
+    let q_gpu1 = make_pool_ticket(3, &["gpu:1"], "queued", live_pid, live_ticks, None, None, None, None);
+    assert!(
+        check_ticket_feasibility(&ws, &q_gpu2.resources, false, &empty_drains, &df).is_ok(),
+        "gpu:2 must stay FEASIBLE behind healthy remote fenced_job_id"
+    );
+    assert!(
+        evaluate_grant_eligibility_with_drains_at(
+            &ws,
+            3,
+            &["gpu:1".into()],
+            false,
+            false,
+            None,
+            false,
+            80,
+            false,
+            &HashSet::new(),
+            &[h_remote],
+            &[q_gpu2.clone(), q_gpu1.clone()],
+            &allocs,
+            &empty_drains,
+            now,
+        )
+        .is_none(),
+        "waiting gpu:2 must hold reservation on gpu1 behind healthy remote fenced_job_id"
+    );
+
+    // 4b. Active `"teardown in progress"` (`fence_reason = Some("teardown in progress")`, live PID,
+    //     `release_by_epoch = None`) on `gpu0`: BUSY, NOT dead-fenced (`claude E`)!
+    //     Waiting `gpu:2` stays FEASIBLE and holds `gpu1` against BOTH unbounded AND bounded `gpu:1`!
+    let h_td = make_pool_ticket(
+        1,
+        &["gpu0"],
+        "held",
+        live_pid,
+        live_ticks,
+        None,
+        None,
+        None,
+        Some(TEARDOWN_IN_PROGRESS_FENCE),
+    );
+    assert!(!is_held_ticket_dead_fenced(&h_td));
+    let df_td = dead_fenced_resources(&[h_td.clone()], &allocs);
+    assert!(
+        df_td.is_empty(),
+        "claude E: live 'teardown in progress' must NOT be dead-fenced"
+    );
+    assert!(
+        check_ticket_feasibility(&ws, &q_gpu2.resources, false, &empty_drains, &df_td).is_ok(),
+        "claude E: waiting gpu:2 must NEVER drop to [INFEASIBLE] during sibling gpu0 teardown"
+    );
+    for max_run in [None, Some(300u64)] {
+        assert!(
+            evaluate_grant_eligibility_with_drains_at(
+                &ws,
+                3,
+                &["gpu:1".into()],
+                false,
+                false,
+                max_run,
+                false,
+                80,
+                false,
+                &HashSet::new(),
+                &[h_td.clone()],
+                &[q_gpu2.clone(), q_gpu1.clone()],
+                &allocs,
+                &empty_drains,
+                now,
+            )
+            .is_none(),
+            "claude E: gpu:1 (max_run={max_run:?}) must NOT steal gpu1 while gpu:2 waits on gpu0 teardown"
+        );
+    }
+
+    // 4c. Contrast: dead supervisor on fenced job OR non-provisional fence_reason IS dead-fenced!
+    let h_dead_sup = make_pool_ticket(1, &["gpu0"], "held", 99_999_999, 1, None, None, Some(42), None);
+    assert!(is_held_ticket_dead_fenced(&h_dead_sup));
+    let h_hard_reason = make_pool_ticket(
+        1,
+        &["gpu0"],
+        "held",
+        live_pid,
+        live_ticks,
+        None,
+        None,
+        None,
+        Some("container still running"),
+    );
+    assert!(is_held_ticket_dead_fenced(&h_hard_reason));
+}
+
+// =========================================================================
+// Suite 5: Drained & dead-fenced omitted from `W(T)` (`claude #6`);
+//          `drain` blocks new explicit pins + non-pool hosts (`maxq`),
+//          reports `draining` -> `drained`, allows nested & `--allow-drained`
+// =========================================================================
+#[test]
+fn suite5_drained_and_dead_fenced_omitted_from_w_and_drain_lifecycle() {
+    let (_tmp, ws, mut conn) = setup_ws(POOL_CLUSTER_TOML, true);
+    let (pid, ticks) = current_pid_and_ticks();
+    let now = 1_800_000_000.0;
+
+    // 5a. `claude #6`: `rhea` is drained (0 held slots!), `moa` is dead-fenced (`release_by = None`),
+    //     and the remaining 4 eligible Sparks (`kiwi, emu, dodo, ostrich`) are all held bounded
+    //     until `now + 3600.0`.
+    //     If drained `rhea` or dead-fenced `moa` leaked into `W(O)`, `W(O)` would drop to `None`!
+    //     Omitting both gives `W(sparks:1) == Some(now + 3600.0)` AND `W(sparks:4) == Some(now + 3600.0)`!
+    let mut drains = BTreeMap::new();
+    drains.insert(
+        "rhea".to_string(),
+        ResourceDrain {
+            resource: "rhea".to_string(),
+            reason: "offline".to_string(),
+            drained_by: "agy".to_string(),
+            drained_at: "2026-12-25T12:00:00Z".to_string(),
+        },
+    );
+    let h_dead_moa = make_pool_ticket(
+        1,
+        &["moa"],
+        "held",
+        pid,
+        ticks,
+        None,
+        None,
+        None,
+        Some("container still running"),
+    );
+    let h_bounded = make_pool_ticket(
+        2,
+        &["kiwi", "emu", "dodo", "ostrich"],
+        "held",
+        pid,
+        ticks,
+        Some(3515),
+        Some(now + 3600.0),
+        None,
+        None,
+    );
+    let mut allocs = HashMap::new();
+    insert_alloc(&mut allocs, 1, "moa", vec![0]);
+    for sp in ["kiwi", "emu", "dodo", "ostrich"] {
+        insert_alloc(&mut allocs, 2, sp, vec![0]);
+    }
+    let q_s1 = make_pool_ticket(3, &["gpu0", "sparks:1"], "queued", pid, ticks, None, None, None, None);
+    let q_s4 = make_pool_ticket(4, &["gpu1", "sparks:4"], "queued", pid, ticks, None, None, None, None);
+    let w_map = compute_blocking_deadlines_with_drains(
+        &ws,
+        &[h_dead_moa.clone(), h_bounded.clone()],
+        &[q_s1.clone(), q_s4.clone()],
+        &allocs,
+        &drains,
+        10,
+        now,
+    );
+    assert_eq!(
+        w_map.get(&3).copied().flatten(),
+        Some(now + 3600.0),
+        "claude #6: drained rhea and dead-fenced moa must be omitted from W(sparks:1)"
+    );
+    assert_eq!(
+        w_map.get(&4).copied().flatten(),
+        Some(now + 3600.0),
+        "claude #6: drained rhea and dead-fenced moa must be omitted from W(sparks:4)"
+    );
+
+    // Bounded backfill on free `gpu0` (release_by = now + 1885 <= now + 3600) MUST succeed!
+    let k_bf = make_pool_ticket(5, &["gpu0"], "queued", pid, ticks, Some(1800), None, None, None);
+    let bf_res = evaluate_grant_eligibility_with_drains_at(
+        &ws,
+        5,
+        &["gpu0".into()],
+        false,
+        false,
+        Some(1800),
+        false,
+        80,
+        false,
+        &HashSet::new(),
+        &[h_dead_moa, h_bounded],
+        &[q_s1, k_bf],
+        &allocs,
+        &drains,
+        now,
+    );
+    assert!(
+        bf_res.is_some(),
+        "bounded gpu0 must backfill cleanly when W(sparks:1) omits drained/dead-fenced Sparks"
+    );
+
+    // 5b. Non-pool host `maxq` drain lifecycle: `draining` -> `drained`, blocks new explicit pins,
+    //     allows nested inside existing lease AND `--allow-drained` maintenance jobs!
+    let g_maxq = acquire_ticket(
+        &ws,
+        &mut conn,
+        &["maxq".into()],
+        false,
+        false,
+        5,
+        None,
+        false,
+        10,
+        "agy",
+        "hold-maxq",
+    )
+    .unwrap()
+    .expect("hold maxq");
+
+    let dr = drain_resource(&ws, &mut conn, "maxq", "WSL driver update", "operator").unwrap();
+    assert_eq!(dr.state, "draining");
+    assert_eq!(dr.held_slots, 1);
+
+    let st1 = resource_status(&ws, &mut conn).unwrap();
+    let maxq_e1 = st1.resources.iter().find(|r| r.name == "maxq").unwrap();
+    assert_eq!(maxq_e1.drain_state.as_deref(), Some("draining"));
+    assert_eq!(maxq_e1.drain_reason.as_deref(), Some("WSL driver update"));
+
+    // Nested command inside the existing held `maxq` lease (our own PID is in `ancestor_pids`)
+    // MUST still pass through even while `maxq` is draining!
+    let nested = acquire_ticket(
+        &ws,
+        &mut conn,
+        &["maxq".into()],
+        false,
+        false,
+        0,
+        None,
+        false,
+        10,
+        "agy",
+        "nested-inside-draining-maxq",
+    )
+    .unwrap()
+    .expect("nested acquisition inside existing held lease must pass through while draining");
+    release_ticket(&mut conn, nested.ticket_seq).unwrap();
+
+    // Release outer `maxq` -> status transitions from `draining` to `drained`!
+    release_ticket(&mut conn, g_maxq.ticket_seq).unwrap();
+    let st2 = resource_status(&ws, &mut conn).unwrap();
+    let maxq_e2 = st2.resources.iter().find(|r| r.name == "maxq").unwrap();
+    assert_eq!(maxq_e2.drain_state.as_deref(), Some("drained"));
+    assert_eq!(maxq_e2.held_slots, 0);
+
+    // New explicit pin on drained `maxq` WITHOUT `--allow-drained` -> REJECTED!
+    let err_pin = acquire_ticket(
+        &ws,
+        &mut conn,
+        &["maxq".into()],
+        false,
+        false,
+        0,
+        None,
+        false,
+        10,
+        "codex",
+        "new-maxq-pin",
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(
+        err_pin.contains("drained"),
+        "expected drained refusal on explicit maxq pin, got: {err_pin}"
+    );
+
+    // Maintenance job with `--allow-drained` -> ALLOWED!
+    let g_maint = acquire_ticket_with_options_deadline(
+        &ws,
+        &mut conn,
+        &["maxq".into()],
+        false,
+        false,
+        0,
+        Instant::now() + Duration::from_secs(5),
+        None,
+        false,
+        10,
+        "operator",
+        "maint-maxq",
+        &TicketMeta::default(),
+        false,
+        true, // allow_drained
+    )
+    .unwrap()
+    .expect("--allow-drained maintenance job must acquire drained maxq");
+    release_ticket(&mut conn, g_maint.ticket_seq).unwrap();
+
+    // Undrain `maxq` -> normal explicit pins succeed again!
+    assert!(undrain_resource(&ws, &mut conn, "maxq", "operator").unwrap());
+    let g_after = acquire_ticket(
+        &ws,
+        &mut conn,
+        &["maxq".into()],
+        false,
+        false,
+        0,
+        None,
+        false,
+        10,
+        "codex",
+        "after-undrain",
+    )
+    .unwrap()
+    .expect("normal maxq pin must succeed after undrain");
+    release_ticket(&mut conn, g_after.ticket_seq).unwrap();
+}
+
+// =========================================================================
+// Suite 6: `kakapo` `cap=3` + `kakapo-gpu` companion (`claude G` & `claude #9`)
+// =========================================================================
+#[test]
+fn suite6_dual_use_kakapo_builds_allowed_for_sparks1_and_starvation_free_for_sparks8() {
+    let (_tmp, ws, mut conn) = setup_ws(ROCE_8SPARK_TOML, true);
+    let (pid, ticks) = current_pid_and_ticks();
+    let now = 1_800_000_000.0;
+    let empty_drains = BTreeMap::new();
+
+    // 6a. `sparks:8` atomically acquires all 3 slots on `kakapo` + `kakapo-gpu` companion +
+    //     all 3 slots on `cassowary` + `cassowary-gpu` + all 6 dedicated Sparks!
+    let g8 = acquire_ticket(
+        &ws,
+        &mut conn,
+        &["sparks:8".into()],
+        false,
+        false,
+        5,
+        None,
+        false,
+        10,
+        "agy",
+        "all-8-sparks",
+    )
+    .unwrap()
+    .expect("sparks:8 grant");
+    assert_eq!(g8.slots.get("kakapo"), Some(&vec![0, 1, 2]));
+    assert_eq!(g8.slots.get("kakapo-gpu"), Some(&vec![0]));
+    assert_eq!(g8.slots.get("cassowary"), Some(&vec![0, 1, 2]));
+    assert_eq!(g8.slots.get("cassowary-gpu"), Some(&vec![0]));
+    assert_eq!(g8.pool_grants.get("sparks").unwrap().len(), 8);
+    release_ticket(&mut conn, g8.ticket_seq).unwrap();
+
+    // 6b. `claude G`: All 6 dedicated Sparks (`moa..ostrich`) are busy.
+    //     Waiting `sparks:1` (`seed_need = 1.saturating_sub(6) = 0`) MUST allow unbounded
+    //     `kakapo` builds (both when `kakapo` is idle 0/3 AND when `kakapo` already has 1/3 build)!
+    let h_ded = make_pool_ticket(
+        1,
+        &["moa", "rhea", "kiwi", "emu", "dodo", "ostrich"],
+        "held",
+        pid,
+        ticks,
+        Some(3515),
+        Some(now + 3600.0),
+        None,
+        None,
+    );
+    let mut allocs = HashMap::new();
+    for sp in ["moa", "rhea", "kiwi", "emu", "dodo", "ostrich"] {
+        insert_alloc(&mut allocs, 1, sp, vec![0]);
+    }
+    let q_s1 = make_pool_ticket(2, &["sparks:1"], "queued", pid, ticks, None, None, None, None);
+    let k_kakapo = make_pool_ticket(3, &["kakapo"], "queued", pid, ticks, None, None, None, None);
+    let grant_kakapo = evaluate_grant_eligibility_with_drains_at(
+        &ws,
+        3,
+        &["kakapo".into()],
+        false,
+        false,
+        None,
+        false,
+        80,
+        false,
+        &HashSet::new(),
+        &[h_ded.clone()],
+        &[q_s1.clone(), k_kakapo],
+        &allocs,
+        &empty_drains,
+        now,
+    );
+    assert!(
+        grant_kakapo.is_some(),
+        "claude G: waiting sparks:1 with 6 busy dedicated Sparks MUST allow unbounded kakapo builds"
+    );
+
+    // 6c. `claude #9`: Continuous stream of `kakapo` builds CANNOT starve `sparks:8`, while a
+    //     bounded `kakapo` build CAN backfill when `release_by <= W(sparks:8)`!
+    let h_kbuild = make_pool_ticket(
+        4,
+        &["kakapo"],
+        "held",
+        pid,
+        ticks,
+        Some(215),
+        Some(now + 300.0),
+        None,
+        None,
+    );
+    insert_alloc(&mut allocs, 4, "kakapo", vec![0]);
+    let q_s8 = make_pool_ticket(5, &["sparks:8"], "queued", pid, ticks, None, None, None, None);
+    let k_unbounded = make_pool_ticket(6, &["kakapo"], "queued", pid, ticks, None, None, None, None);
+    assert!(
+        evaluate_grant_eligibility_with_drains_at(
+            &ws,
+            6,
+            &["kakapo".into()],
+            false,
+            false,
+            None,
+            false,
+            80,
+            false,
+            &HashSet::new(),
+            &[h_ded.clone(), h_kbuild.clone()],
+            &[q_s8.clone(), k_unbounded],
+            &allocs,
+            &empty_drains,
+            now,
+        )
+        .is_none(),
+        "claude #9: unbounded kakapo build MUST be blocked behind waiting sparks:8 (no starvation!)"
+    );
+
+    // W(sparks:8) = now + 3600.0 (from the 6 bounded dedicated Sparks).
+    // Bounded `kakapo` build with max_run=1000 (release_by = now + 1085 <= now + 3600) BACKFILLS!
+    let k_bounded_fit = make_pool_ticket(7, &["kakapo"], "queued", pid, ticks, Some(1000), None, None, None);
+    let (bf_slots, bf_ahead, _) = evaluate_grant_eligibility_with_drains_at(
+        &ws,
+        7,
+        &["kakapo".into()],
+        false,
+        false,
+        Some(1000),
+        false,
+        80,
+        false,
+        &HashSet::new(),
+        &[h_ded.clone(), h_kbuild.clone()],
+        &[q_s8.clone(), k_bounded_fit],
+        &allocs,
+        &empty_drains,
+        now,
+    )
+    .expect("claude #9: bounded kakapo build with release_by <= W(sparks:8) MUST backfill");
+    assert_eq!(bf_ahead, Some(5));
+    assert_eq!(bf_slots.get("kakapo"), Some(&vec![1]));
+
+    // Bounded `kakapo` build exceeding W(sparks:8) (max_run=4000 -> release_by = now + 4085 > 3600) BLOCKED!
+    let k_bounded_too_long = make_pool_ticket(8, &["kakapo"], "queued", pid, ticks, Some(4000), None, None, None);
+    assert!(
+        evaluate_grant_eligibility_with_drains_at(
+            &ws,
+            8,
+            &["kakapo".into()],
+            false,
+            false,
+            Some(4000),
+            false,
+            80,
+            false,
+            &HashSet::new(),
+            &[h_ded, h_kbuild],
+            &[q_s8, k_bounded_too_long],
+            &allocs,
+            &empty_drains,
+            now,
+        )
+        .is_none(),
+        "claude #9: bounded kakapo build exceeding W(sparks:8) MUST be blocked"
+    );
+}
+
+// =========================================================================
+// Suite 7: Cutover, v30_migrated_at guard, legacy bare `sparks` post-3b,
+//          two-directional mode fence, rollback, and Step 3a fail-closed
+//          teardown (`claude A/B/C/H`, `codex #4634`, `claude #42442 Note 1`)
+// =========================================================================
+#[test]
+fn suite7_cutover_v30_migrated_guard_legacy_sparks_mode_fence_and_step3a_teardown() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    std::fs::create_dir_all(repo.join("peerswarm.state/work")).unwrap();
+
+    // Start on Step 3a: OLD `peerswarm.toml` (no allocatable pools, no `fail_closed_teardown`).
+    std::fs::write(repo.join("peerswarm.toml"), LEGACY_CLUSTER_TOML).unwrap();
+    let ws_old = Workspace::load_from_root(repo.clone()).unwrap();
+    assert!(!ws_old.config_pools_active());
+    let mut conn = open_workspace_db(&ws_old).unwrap();
+    assert_eq!(get_meta(&conn, "pools_active").as_deref(), Some("0"));
+    assert!(get_meta(&conn, "v30_migrated_at").is_some());
+
+    // 7a. Step 3a (`claude C`): unchanged `peerswarm.toml` keeps fail-closed teardown on
+    //     `gpu0` AND `export-mem` (and `sparks`), while `build` stays non-fail-closed!
+    assert!(workspace_resource_requires_fail_closed_teardown(&ws_old, "gpu0"));
+    assert!(workspace_resource_requires_fail_closed_teardown(&ws_old, "export-mem"));
+    assert!(workspace_resource_requires_fail_closed_teardown(&ws_old, "sparks"));
+    assert!(!workspace_resource_requires_fail_closed_teardown(&ws_old, "build"));
+
+    // Verify end-to-end teardown fencing on `export-mem` with a failing container check in Step 3a!
+    let mock_bin = tmp.path().join("mock-bin-3a");
+    std::fs::create_dir_all(&mock_bin).unwrap();
+    let fake_docker = mock_bin.join("docker");
+    std::fs::write(&fake_docker, "#!/usr/bin/env bash\nexit 1\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&fake_docker, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let tools = TeardownTools::with_mock_dir(&mock_bin, tmp.path().join("proc-empty"));
+    let g_em = acquire_ticket(
+        &ws_old,
+        &mut conn,
+        &["export-mem".into()],
+        false,
+        false,
+        5,
+        None,
+        false,
+        10,
+        "agy",
+        "step3a-export-mem",
+    )
+    .unwrap()
+    .expect("step3a export-mem");
+    let td_res = verify_and_stop_workload_teardown_with_tools(
+        &ws_old,
+        &conn,
+        &TeardownContext {
+            ticket_seq: g_em.ticket_seq,
+            owner_pid: g_em.pid,
+            resources: &g_em.resources,
+            allocated_slots: &g_em.slots,
+            container: None,
+            escalated_sigkill: false,
+            overran: true,
+            signaled: false,
+            verify_deadline: Instant::now() + Duration::from_secs(2),
+        },
+        &tools,
+    );
+    assert!(
+        td_res.is_err(),
+        "claude C: Step 3a unchanged peerswarm.toml MUST fail-closed on export-mem when docker inventory fails"
+    );
+    release_ticket(&mut conn, g_em.ticket_seq).unwrap();
+
+    // 7b. Claude #42442 Note 1: `pool-mode enable` allows pre-v30 `held` tickets (e.g. `maxq`)
+    //     while REFUSING pre-v30 `queued` tickets (on ANY lock, e.g. `build`)!
+    let (pid, ticks) = current_pid_and_ticks();
+    set_meta(&conn, "v30_migrated_at", "2026-12-25T10:00:00Z").unwrap();
+    // Insert pre-v30 HELD ticket on `maxq` (allowed!).
+    conn.execute(
+        "INSERT INTO resource_tickets (seq, resources_json, state, pid, pid_start_ticks, owner, command, created_at, granted_at)
+         VALUES (50, '[\"maxq\"]', 'held', ?1, ?2, 'claude', 'pre-v30-encode', '2026-12-25T09:00:00Z', '2026-12-25T09:00:00Z')",
+        params![pid, ticks],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO resource_allocations (ticket_seq, resource, slot_index) VALUES (50, 'maxq', 0)",
+        [],
+    )
+    .unwrap();
+    // Insert pre-v30 QUEUED ticket on `build` (MUST BLOCK enable!).
+    conn.execute(
+        "INSERT INTO resource_tickets (seq, resources_json, state, pid, pid_start_ticks, owner, command, created_at)
+         VALUES (51, '[\"build\"]', 'queued', ?1, ?2, 'codex', 'pre-v30-waiter', '2026-12-25T09:30:00Z')",
+        params![pid, ticks],
+    )
+    .unwrap();
+
+    // Write Step 3b config (new `ws_new`), keeping `ws_old` in memory to simulate a paused old client!
+    std::fs::write(repo.join("peerswarm.toml"), POOL_CLUSTER_TOML).unwrap();
+    let ws_new = Workspace::load_from_root(repo.clone()).unwrap();
+    assert!(ws_new.config_pools_active());
+
+    // Before pool-mode enable: new-config client MUST fail closed (`pools_active == 0 != cfg true`)!
+    let err_pre_enable = acquire_ticket(
+        &ws_new,
+        &mut conn,
+        &["gpu:1".into()],
+        false,
+        false,
+        0,
+        None,
+        false,
+        10,
+        "agy",
+        "too-early",
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(
+        err_pre_enable.contains("pool mode mismatch"),
+        "expected mode mismatch before enable, got: {err_pre_enable}"
+    );
+
+    // pool-mode enable MUST reject because of pre-v30 queued ticket #51!
+    let err_pre_v30_q = pool_mode_enable(
+        &ws_new,
+        &mut conn,
+        &[("rhea".into(), "offline until Dec 27".into())],
+        "operator",
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(
+        err_pre_v30_q.contains("pre-v30 queued") && err_pre_v30_q.contains("#51"),
+        "expected pre-v30 queued refusal listing #51, got: {err_pre_v30_q}"
+    );
+
+    // Release pre-v30 queued #51 (leaving pre-v30 HELD #50 on `maxq` running!): enable MUST SUCCEED!
+    release_ticket(&mut conn, 51).unwrap();
+    let enable_out = pool_mode_enable(
+        &ws_new,
+        &mut conn,
+        &[("rhea".into(), "offline until Dec 27".into())],
+        "operator",
+    )
+    .unwrap();
+    assert!(enable_out.pools_active);
+    assert_eq!(enable_out.drains_applied.len(), 1);
+    assert_eq!(enable_out.drains_applied[0].resource, "rhea");
+    assert_eq!(get_meta(&conn, "pools_active").as_deref(), Some("1"));
+    // Pre-v30 held `maxq` ticket #50 is still untouched and held!
+    let st_50: String = conn
+        .query_row("SELECT state FROM resource_tickets WHERE seq = 50", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(st_50, "held");
+    release_ticket(&mut conn, 50).unwrap();
+
+    // 7c. Legacy bare `sparks` AFTER Step 3b (`claude A`, `codex #4634`):
+    //     Expands at enqueue into concrete `["ostrich","dodo","emu","kiwi"]` (sorted by order)
+    //     WITHOUT tripping self-guard or SQLite triggers, and exports literal `"sparks"` in
+    //     `PEERSWARM_LOCKS_HELD` / `CUTEAFD_HW_LOCKS_HELD` + concrete hosts in `PEERSWARM_SPARK_HOSTS`!
+    let env_out = tmp.path().join("legacy-sparks-env.txt");
+    let script = format!(
+        "printf 'LOCKS=%s\\nCOMPAT=%s\\nSPARKS=%s\\nGPU_DEV=%s\\nCUDA=%s\\n' \"$PEERSWARM_LOCKS_HELD\" \"$CUTEAFD_HW_LOCKS_HELD\" \"$PEERSWARM_SPARK_HOSTS\" \"$PEERSWARM_GPU_DEVICES\" \"${{CUDA_VISIBLE_DEVICES:-UNSET}}\" > {}",
+        crate::tmux::shell_quote(&env_out.display().to_string())
+    );
+    let rc = exec_with_locks(
+        &ws_new,
+        &mut conn,
+        ExecOptions {
+            locks: vec!["sparks".into(), "gpu:1".into()],
+            exclusive: false,
+            wait_secs: 5,
+            wait_deadline: None,
+            max_run_secs: None,
+            no_backfill: false,
+            stop_grace_secs: 10,
+            is_gate: false,
+            preflight: None,
+            preflight_at_grant: false,
+            preflight_timeout_secs: 10,
+            owner: "agy",
+            task: Some("legacy-bare-sparks"),
+            branch: None,
+            sha: None,
+            nice: None,
+            wait_fenced: false,
+            allow_drained: false,
+            command: vec!["bash".into(), "-c".into(), script],
+        },
+    )
+    .unwrap();
+    assert_eq!(rc, 0);
+    let captured = std::fs::read_to_string(&env_out).unwrap();
+    let compat_line = captured
+        .lines()
+        .find_map(|l| l.strip_prefix("COMPAT="))
+        .unwrap_or("");
+    let compat_tokens: Vec<&str> = compat_line.split(',').collect();
+    assert!(captured.contains("LOCKS=sparks,gpu0\n"), "captured:\n{captured}");
+    assert!(
+        compat_tokens.contains(&"sparks")
+            && compat_tokens.contains(&"gpu0")
+            && !compat_tokens.iter().any(|t| matches!(*t, "ostrich" | "dodo" | "emu" | "kiwi")),
+        "CUTEAFD_HW_LOCKS_HELD must export literal 'sparks' + 'gpu0' (not concrete ostrich..kiwi), got:\n{captured}"
+    );
+    assert!(captured.contains("SPARKS=ostrich,dodo,emu,kiwi\n"), "captured:\n{captured}");
+    assert!(captured.contains("GPU_DEV=0\n"), "captured:\n{captured}");
+    assert!(captured.contains("CUDA=UNSET\n"), "must never blindly set CUDA_VISIBLE_DEVICES:\n{captured}");
+    // Verify persisted `resources_json` stored the 4 concrete hosts, NOT literal `"sparks"`:
+    let last_res_json: String = conn
+        .query_row(
+            "SELECT resources_json FROM resource_tickets ORDER BY seq DESC LIMIT 1",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let last_tokens: Vec<String> = serde_json::from_str(&last_res_json).unwrap();
+    assert!(
+        !last_tokens.iter().any(|t| t == "sparks")
+            && ["ostrich", "dodo", "emu", "kiwi"]
+                .iter()
+                .all(|h| last_tokens.iter().any(|t| t == h)),
+        "legacy bare sparks must expand in resources_json, got: {last_tokens:?}"
+    );
+
+    // 7d. Paused OLD-config client (`ws_old`) racing Step 3b (`pools_active == '1'`):
+    //     MUST FAIL CLOSED on BOTH `sparks` AND `gpu0`/`moa` (`claude B`, `codex #4634`)!
+    for lock in ["sparks", "gpu0", "moa"] {
+        let err = acquire_ticket(
+            &ws_old,
+            &mut conn,
+            &[lock.into()],
+            false,
+            false,
+            0,
+            None,
+            false,
+            10,
+            "stale-old",
+            "race-3b",
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.contains("pool mode mismatch"),
+            "stale old-config client requesting {lock} after Step 3b must fail closed, got: {err}"
+        );
+    }
+
+    // 7e. Clean rollback (`claude H`): `pool-mode disable` blocks while active `sparks:1` exists,
+    //     succeeds once released, and stale NEW-config client (`ws_new`) racing rollback FAILS CLOSED!
+    let g_active = acquire_ticket(
+        &ws_new,
+        &mut conn,
+        &["sparks:1".into()],
+        false,
+        false,
+        5,
+        None,
+        false,
+        10,
+        "agy",
+        "blocks-disable",
+    )
+    .unwrap()
+    .expect("active sparks:1");
+    assert!(
+        pool_mode_disable(&ws_new, &mut conn, "operator").is_err(),
+        "pool-mode disable must refuse while active sparks:1 ticket is held"
+    );
+    release_ticket(&mut conn, g_active.ticket_seq).unwrap();
+
+    let dis_out = pool_mode_disable(&ws_new, &mut conn, "operator").unwrap();
+    assert!(!dis_out.pools_active);
+    assert_eq!(get_meta(&conn, "pools_active").as_deref(), Some("0"));
+
+    // Stale NEW-config client (`ws_new`) racing rollback MUST fail closed on enqueue AND grant!
+    for lock in ["gpu:1", "sparks:1", "gpu0", "ostrich"] {
+        let err = acquire_ticket(
+            &ws_new,
+            &mut conn,
+            &[lock.into()],
+            false,
+            false,
+            0,
+            None,
+            false,
+            10,
+            "stale-new",
+            "race-rollback",
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.contains("pool mode mismatch"),
+            "stale new-config client requesting {lock} after rollback must fail closed, got: {err}"
+        );
+    }
+    // Also verify grant-time fence on an already-queued ticket when mode flips!
+    conn.execute(
+        "INSERT INTO resource_tickets (seq, resources_json, state, pid, pid_start_ticks, owner, command, created_at)
+         VALUES (900, '[\"gpu0\"]', 'queued', ?1, ?2, 'stale-new', 'queued-before-rollback', ?3)",
+        params![pid, ticks, now_iso()],
+    )
+    .unwrap();
+    let grant_err = try_grant_ticket_with_opts(
+        &ws_new,
+        &mut conn,
+        900,
+        &["gpu0".into()],
+        &[],
+        false,
+        false,
+        None,
+        false,
+        10,
+        false,
+        &HashSet::new(),
+        None,
+        &[],
+        None,
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(
+        grant_err.contains("pool mode mismatch"),
+        "grant-time mode fence must fail closed for stale new-config client, got: {grant_err}"
+    );
+    release_ticket(&mut conn, 900).unwrap();
+
+    // 7f. Full rollback round-trip (`claude H` + `claude B`):
+    //     After `pool-mode disable` and reverting to `ws_old`, legacy bare `"sparks"` works again,
+    //     `pool-mode enable` REFUSES while legacy `"sparks"` is active (held OR queued!), and once
+    //     released, re-enabling pool mode succeeds cleanly with zero lost state!
+    let g_leg_sparks = acquire_ticket(
+        &ws_old,
+        &mut conn,
+        &["sparks".into()],
+        false,
+        false,
+        5,
+        None,
+        false,
+        10,
+        "agy",
+        "rolled-back-legacy-sparks",
+    )
+    .unwrap()
+    .expect("legacy sparks must succeed after rollback disable");
+    let err_enable_held = pool_mode_enable(&ws_new, &mut conn, &[], "operator")
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err_enable_held.contains("legacy 'sparks'"),
+        "pool-mode enable must refuse while legacy 'sparks' is held, got: {err_enable_held}"
+    );
+    release_ticket(&mut conn, g_leg_sparks.ticket_seq).unwrap();
+
+    // Also refuse when legacy 'sparks' is queued (even post-v30)!
+    conn.execute(
+        "INSERT INTO resource_tickets (seq, resources_json, state, pid, pid_start_ticks, owner, command, created_at)
+         VALUES (951, '[\"sparks\"]', 'queued', ?1, ?2, 'agy', 'queued-legacy-sparks', ?3)",
+        params![pid, ticks, now_iso()],
+    )
+    .unwrap();
+    let err_enable_queued = pool_mode_enable(&ws_new, &mut conn, &[], "operator")
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err_enable_queued.contains("legacy 'sparks'") && err_enable_queued.contains("#951"),
+        "pool-mode enable must refuse while legacy 'sparks' is queued, got: {err_enable_queued}"
+    );
+    release_ticket(&mut conn, 951).unwrap();
+
+    // Re-enable succeeds cleanly!
+    let re_enable = pool_mode_enable(&ws_new, &mut conn, &[], "operator").unwrap();
+    assert!(re_enable.pools_active);
+    assert_eq!(get_meta(&conn, "pools_active").as_deref(), Some("1"));
+
+    // 7g. Durable job wrapper lock preservation + config-driven fail-closed SIGKILL & stop retention:
+    //     - `jobs::exec_lock_tokens_preserving_legacy_aliases` keeps literal `"sparks"` for
+    //       `job run --locks sparks,gpu:1` so `resource exec` exports `"sparks"` in `*_LOCKS_HELD`.
+    let parsed_job_locks = ws_new
+        .parse_resource_request(&["sparks".into(), "gpu:1".into()])
+        .unwrap();
+    assert_eq!(
+        crate::jobs::exec_lock_tokens_preserving_legacy_aliases(&ws_new, &parsed_job_locks),
+        vec!["sparks", "gpu:1"]
+    );
+
+    //     - Config-driven SIGKILL remote check (`resource.rs`): `moa` (`fail_closed_teardown=true`,
+    //       `ssh_host="moa"`) FAILS CLOSED on SIGKILL, whereas `kakapo` (`fail_closed_teardown=false`)
+    //       does NOT fail closed on SIGKILL!
+    let ok_mock_bin = tmp.path().join("mock-bin-ok");
+    std::fs::create_dir_all(&ok_mock_bin).unwrap();
+    let ok_docker = ok_mock_bin.join("docker");
+    std::fs::write(&ok_docker, "#!/usr/bin/env bash\nexit 0\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&ok_docker, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let ok_tools = TeardownTools::with_mock_dir(&ok_mock_bin, tmp.path().join("proc-empty-2"));
+
+    let g_moa_td = acquire_ticket(
+        &ws_new,
+        &mut conn,
+        &["moa".into()],
+        false,
+        false,
+        5,
+        None,
+        false,
+        10,
+        "agy",
+        "sigkill-moa",
+    )
+    .unwrap()
+    .expect("acquire moa for sigkill teardown test");
+    let moa_sigkill_err = verify_and_stop_workload_teardown_with_tools(
+        &ws_new,
+        &conn,
+        &TeardownContext {
+            ticket_seq: g_moa_td.ticket_seq,
+            owner_pid: g_moa_td.pid,
+            resources: &g_moa_td.resources,
+            allocated_slots: &g_moa_td.slots,
+            container: None,
+            escalated_sigkill: true,
+            overran: true,
+            signaled: false,
+            verify_deadline: Instant::now() + Duration::from_secs(2),
+        },
+        &ok_tools,
+    )
+    .unwrap_err();
+    assert!(
+        moa_sigkill_err.contains("remote fail-closed") && moa_sigkill_err.contains("moa"),
+        "SIGKILL on remote fail-closed Spark 'moa' must fail closed, got: {moa_sigkill_err}"
+    );
+    release_ticket(&mut conn, g_moa_td.ticket_seq).unwrap();
+
+    let g_kakapo_td = acquire_ticket(
+        &ws_new,
+        &mut conn,
+        &["kakapo".into()],
+        false,
+        false,
+        5,
+        None,
+        false,
+        10,
+        "agy",
+        "sigkill-kakapo",
+    )
+    .unwrap()
+    .expect("acquire kakapo for sigkill teardown test");
+    verify_and_stop_workload_teardown_with_tools(
+        &ws_new,
+        &conn,
+        &TeardownContext {
+            ticket_seq: g_kakapo_td.ticket_seq,
+            owner_pid: g_kakapo_td.pid,
+            resources: &g_kakapo_td.resources,
+            allocated_slots: &g_kakapo_td.slots,
+            container: None,
+            escalated_sigkill: true,
+            overran: true,
+            signaled: false,
+            verify_deadline: Instant::now() + Duration::from_secs(2),
+        },
+        &ok_tools,
+    )
+    .expect("SIGKILL on fail_closed_teardown=false 'kakapo' build must not falsely fail closed");
+    release_ticket(&mut conn, g_kakapo_td.ticket_seq).unwrap();
+
+    //     - `retain_local_hardware_on_stop_for_ws` fences held `moa` (`fail_closed_teardown=true`)
+    //       while leaving CPU-only `build` unfenced!
+    conn.execute(
+        "INSERT INTO jobs (id, name, unit_name, host, peer_id, workdir, locks_json, command, log_path, exit_file, status, started_at)
+         VALUES (777, 'stop-moa-test', 'ps-stop-moa-777', 'local', 'agy', '/tmp', '[\"moa\"]', 'sleep 60', '/tmp/777.log', '/tmp/777.exit', 'running', ?1)",
+        params![now_iso()],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO resource_tickets (seq, job_id, resources_json, granted_resources_json, state, pid, pid_start_ticks, owner, command, created_at, granted_at)
+         VALUES (960, 777, '[\"sparks:1\"]', '[\"moa\"]', 'held', ?1, ?2, 'agy', 'stop-moa', ?3, ?3)",
+        params![pid, ticks, now_iso()],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO resource_allocations (ticket_seq, resource, slot_index) VALUES (960, 'moa', 0)",
+        [],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO resource_tickets (seq, job_id, resources_json, granted_resources_json, state, pid, pid_start_ticks, owner, command, created_at, granted_at)
+         VALUES (961, 777, '[\"build\"]', '[\"build\"]', 'held', ?1, ?2, 'agy', 'stop-build', ?3, ?3)",
+        params![pid, ticks, now_iso()],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO resource_allocations (ticket_seq, resource, slot_index) VALUES (961, 'build', 0)",
+        [],
+    )
+    .unwrap();
+    let fenced_cnt =
+        crate::jobs::retain_local_hardware_on_stop_for_ws(Some(&ws_new), &conn, 777).unwrap();
+    assert_eq!(fenced_cnt, 1, "only moa (fail_closed_teardown=true) should be fenced on stop");
+    let moa_fenced: Option<i64> = conn
+        .query_row("SELECT fenced_job_id FROM resource_tickets WHERE seq = 960", [], |r| r.get(0))
+        .unwrap();
+    let build_fenced: Option<i64> = conn
+        .query_row("SELECT fenced_job_id FROM resource_tickets WHERE seq = 961", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(moa_fenced, Some(777));
+    assert_eq!(build_fenced, None);
+    release_ticket(&mut conn, 960).unwrap();
+    release_ticket(&mut conn, 961).unwrap();
+}
+
+// =========================================================================
+// Suite 8: Nested `<pool>:k` with `k < outer_granted_count` refused (`claude #8`);
+//          `exclusive-hosts` + `watch` + `schedule` + `usage` pool tokens
+// =========================================================================
+#[test]
+fn suite8_nested_pool_refusal_and_exclusive_hosts_watch_schedule_pool_tokens() {
+    let (_tmp, ws, mut conn) = setup_ws(POOL_CLUSTER_TOML, true);
+    let (pid, ticks) = current_pid_and_ticks();
+
+    // 8a. Outer holds `gpu:2` (`gpu0, gpu1`, count = 2):
+    //     - Nested `gpu:1` (k = 1 < outer_granted_count = 2) MUST BE REFUSED (exit 77)!
+    //     - Nested `gpu:2` (k == outer_granted_count) ALLOWED!
+    //     - Nested concrete `gpu0` ALLOWED!
+    let g_outer = acquire_ticket(
+        &ws,
+        &mut conn,
+        &["gpu:2".into()],
+        false,
+        false,
+        5,
+        None,
+        false,
+        10,
+        "agy",
+        "outer-gpu2",
+    )
+    .unwrap()
+    .expect("outer gpu:2");
+    assert_eq!(g_outer.granted_locks, vec!["gpu0", "gpu1"]);
+
+    let nested_smaller = acquire_ticket(
+        &ws,
+        &mut conn,
+        &["gpu:1".into()],
+        false,
+        false,
+        0,
+        None,
+        false,
+        10,
+        "agy",
+        "nested-gpu1",
+    )
+    .unwrap();
+    assert_eq!(
+        nested_smaller.unwrap_err(),
+        EXIT_NESTED_REFUSED,
+        "claude #8: nested gpu:1 inside outer gpu:2 MUST be refused (exit 77)"
+    );
+
+    let nested_exact = acquire_ticket(
+        &ws,
+        &mut conn,
+        &["gpu:2".into()],
+        false,
+        false,
+        0,
+        None,
+        false,
+        10,
+        "agy",
+        "nested-gpu2",
+    )
+    .unwrap()
+    .expect("nested gpu:2 matching outer count must pass through");
+    assert_eq!(nested_exact.granted_locks, vec!["gpu0", "gpu1"]);
+    assert_eq!(
+        nested_exact.env.get("PEERSWARM_GPU_DEVICES").map(String::as_str),
+        Some("0,1")
+    );
+    release_ticket(&mut conn, nested_exact.ticket_seq).unwrap();
+
+    let nested_pin = acquire_ticket(
+        &ws,
+        &mut conn,
+        &["gpu0".into()],
+        false,
+        false,
+        0,
+        None,
+        false,
+        10,
+        "agy",
+        "nested-gpu0",
+    )
+    .unwrap()
+    .expect("nested explicit pin gpu0 inside outer gpu:2 must pass through");
+    assert_eq!(nested_pin.granted_locks, vec!["gpu0"]);
+    release_ticket(&mut conn, nested_pin.ticket_seq).unwrap();
+    release_ticket(&mut conn, g_outer.ticket_seq).unwrap();
+
+    // 8b. Outer holds partial `sparks:2` (`moa, rhea`): nested bare `sparks` (needs ostrich..kiwi)
+    //     MUST BE REFUSED (exit 77)!
+    let g_s2 = acquire_ticket(
+        &ws,
+        &mut conn,
+        &["sparks:2".into()],
+        false,
+        false,
+        5,
+        None,
+        false,
+        10,
+        "agy",
+        "outer-s2",
+    )
+    .unwrap()
+    .expect("outer sparks:2");
+    let nested_bare = acquire_ticket(
+        &ws,
+        &mut conn,
+        &["sparks".into()],
+        false,
+        false,
+        0,
+        None,
+        false,
+        10,
+        "agy",
+        "nested-bare-sparks",
+    )
+    .unwrap();
+    assert_eq!(nested_bare.unwrap_err(), EXIT_NESTED_REFUSED);
+
+    // 8c. `exclusive-hosts`: held `sparks:2` (`moa, rhea`) marks ONLY `moa` and `rhea` in use,
+    //     leaving `ostrich, dodo, emu, kiwi` FREE!
+    let ex1 = exclusive_hosts(&ws, &mut conn, &ExclusiveHostsOptions::default()).unwrap();
+    assert!(ex1.hosts["moa"].in_use);
+    assert!(ex1.hosts["rhea"].in_use);
+    assert!(!ex1.hosts["ostrich"].in_use);
+    assert!(!ex1.hosts["dodo"].in_use);
+    assert!(!ex1.hosts["emu"].in_use);
+    assert!(!ex1.hosts["kiwi"].in_use);
+    assert!(!ex1.unmapped_exclusive);
+
+    // Queue `sparks:2` (4 free > 2 demand) -> free Sparks stay NOT in use!
+    conn.execute(
+        "INSERT INTO resource_tickets (seq, resources_json, state, pid, pid_start_ticks, owner, command, created_at)
+         VALUES (301, '[\"sparks:2\"]', 'queued', ?1, ?2, 'claude', 'q-s2', ?3)",
+        params![pid, ticks, now_iso()],
+    )
+    .unwrap();
+    let ex2 = exclusive_hosts(&ws, &mut conn, &ExclusiveHostsOptions::default()).unwrap();
+    assert!(
+        !ex2.hosts["ostrich"].in_use && !ex2.hosts["kiwi"].in_use,
+        "queued sparks:2 with 4 free Sparks (4 > 2) must NOT mark free Sparks busy"
+    );
+
+    // Queue another `sparks:2` (total feasible demand = 4 >= 4 free) -> eligible Sparks now marked in use!
+    conn.execute(
+        "INSERT INTO resource_tickets (seq, resources_json, state, pid, pid_start_ticks, owner, command, created_at)
+         VALUES (302, '[\"sparks:2\"]', 'queued', ?1, ?2, 'codex', 'q-s2b', ?3)",
+        params![pid, ticks, now_iso()],
+    )
+    .unwrap();
+    let ex3 = exclusive_hosts(&ws, &mut conn, &ExclusiveHostsOptions::default()).unwrap();
+    assert!(
+        ex3.hosts["ostrich"].in_use && ex3.hosts["kiwi"].in_use,
+        "queued sparks demand (4) >= free Sparks (4) MUST mark eligible Sparks busy"
+    );
+
+    // `ignore_tickets` on queued pool tickets drops demand back below free Sparks (2 < 4)!
+    let ex3_ign = exclusive_hosts(
+        &ws,
+        &mut conn,
+        &ExclusiveHostsOptions {
+            ignore_tickets: vec![302],
+            ignore_jobs: Vec::new(),
+        },
+    )
+    .unwrap();
+    assert!(
+        !ex3_ign.hosts["ostrich"].in_use && !ex3_ign.hosts["kiwi"].in_use,
+        "ignoring queued pool ticket #302 must drop demand (2 < 4) so free Sparks are not marked busy"
+    );
+
+    // 8d. `watch`: `resource_queue_le:sparks:0` and `resource_queue_le:gpu:0`!
+    let w_sparks = crate::watch::add_watch(
+        &ws,
+        &conn,
+        crate::watch::AddWatchInput {
+            peer_id: "agy",
+            on_predicate: "resource_queue_le:sparks:0",
+            intended_item_id: None,
+            reason: "wait for sparks queue",
+            ttl: Some("60m"),
+        },
+    )
+    .unwrap();
+    assert!(
+        w_sparks.already_satisfied_note.is_none(),
+        "resource_queue_le:sparks:0 must NOT be satisfied while sparks:2 tickets are queued"
+    );
+    let w_gpu = crate::watch::add_watch(
+        &ws,
+        &conn,
+        crate::watch::AddWatchInput {
+            peer_id: "agy",
+            on_predicate: "resource_queue_le:gpu:0",
+            intended_item_id: None,
+            reason: "wait for gpu queue",
+            ttl: Some("60m"),
+        },
+    )
+    .unwrap();
+    assert!(
+        w_gpu.already_satisfied_note.is_some(),
+        "resource_queue_le:gpu:0 must be satisfied when 0 gpu tickets are queued"
+    );
+
+    // 8e. `schedule`: pool tokens recognized in `gpu_spark_backlog_locks` / `is_gpu_spark_lock`
+    //     and `live_hardware_availability`!
+    let backlog_locks = crate::schedule::gpu_spark_backlog_locks(&ws);
+    assert!(crate::schedule::is_gpu_spark_lock("gpu:1", &backlog_locks));
+    assert!(crate::schedule::is_gpu_spark_lock("sparks:2", &backlog_locks));
+    assert!(!crate::schedule::is_gpu_spark_lock("build", &backlog_locks));
+
+    let avail = crate::schedule::live_hardware_availability(&ws, &conn);
+    assert_eq!(avail.rtx_total, 2);
+    assert_eq!(avail.rtx_free, 2);
+    assert!(avail.sparks_configured);
+    assert!(
+        avail.sparks_free_locks.is_empty(),
+        "saturated queued sparks demand (4 >= 4) must leave 0 sparks_free_locks, got: {:?}",
+        avail.sparks_free_locks
+    );
+
+    // Release queued #301 & #302 -> `resource_queue_le:sparks:0` becomes satisfied and Sparks show free!
+    release_ticket(&mut conn, 301).unwrap();
+    release_ticket(&mut conn, 302).unwrap();
+    assert!(
+        crate::watch::evaluate_predicate_satisfied_with_ws(Some(&ws), &conn, &w_sparks.watch)
+            .is_some(),
+        "resource_queue_le:sparks:0 must fire once sparks:2 waiters clear"
+    );
+    let avail2 = crate::schedule::live_hardware_availability(&ws, &conn);
+    assert_eq!(avail2.sparks_free_locks.len(), 4);
+    release_ticket(&mut conn, g_s2.ticket_seq).unwrap();
+
+    // 8f. `exclusive_hosts` on 8-Spark RoCE (`kakapo` cap=3):
+    //     - 1/3 build slot held on `kakapo` leaves `kakapo` `in_use = false` (shared build host).
+    //     - `sparks:8` holding ALL 3/3 slots on `kakapo` marks `kakapo` `in_use = true` (`exclusive_held`)!
+    let (_tmp_roce, ws_roce, mut conn_roce) = setup_ws(ROCE_8SPARK_TOML, true);
+    let g_kb = acquire_ticket(
+        &ws_roce,
+        &mut conn_roce,
+        &["kakapo".into()],
+        false,
+        false,
+        5,
+        None,
+        false,
+        10,
+        "agy",
+        "kakapo-build-1",
+    )
+    .unwrap()
+    .expect("kakapo build");
+    let ex_kb = exclusive_hosts(&ws_roce, &mut conn_roce, &ExclusiveHostsOptions::default()).unwrap();
+    assert!(
+        !ex_kb.hosts["kakapo"].in_use,
+        "single 1/3 build slot on kakapo must leave kakapo not exclusively in use"
+    );
+    release_ticket(&mut conn_roce, g_kb.ticket_seq).unwrap();
+
+    let g_s8 = acquire_ticket(
+        &ws_roce,
+        &mut conn_roce,
+        &["sparks:8".into()],
+        false,
+        false,
+        5,
+        None,
+        false,
+        10,
+        "agy",
+        "sparks-8-exclusive",
+    )
+    .unwrap()
+    .expect("sparks:8");
+    let ex_s8 = exclusive_hosts(&ws_roce, &mut conn_roce, &ExclusiveHostsOptions::default()).unwrap();
+    assert!(
+        ex_s8.hosts["kakapo"].in_use
+            && ex_s8.hosts["kakapo"].reason.as_deref() == Some(crate::exclusive_hosts::REASON_EXCLUSIVE_HELD),
+        "sparks:8 holding all 3/3 slots on kakapo must mark kakapo exclusive_held, got: {:?}",
+        ex_s8.hosts["kakapo"]
+    );
+    release_ticket(&mut conn_roce, g_s8.ticket_seq).unwrap();
+}

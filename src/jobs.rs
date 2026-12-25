@@ -233,6 +233,8 @@ pub struct RunJobArgs {
     pub workdir: Option<PathBuf>,
     pub locks: Vec<String>,
     pub exclusive: bool,
+    pub wait_fenced: bool,
+    pub allow_drained: bool,
     pub wait: Option<u64>,
     pub max_run: Option<u64>,
     pub brief_path: Option<String>,
@@ -787,10 +789,15 @@ pub fn run_job_with_compat_policy(
         bail!("--exclusive requires at least one lock via --locks");
     }
 
-    let canonical_locks = if has_nonempty_locks {
-        ws.canonicalize_resources(&args.locks)?
+    let (canonical_locks, exec_locks) = if has_nonempty_locks {
+        let parsed = ws.parse_resource_request(&args.locks)?;
+        if args.exclusive && parsed.has_pool_counts() {
+            bail!("--exclusive cannot be combined with counted pool requests (<pool>:<N>)");
+        }
+        let exec_toks = exec_lock_tokens_preserving_legacy_aliases(ws, &parsed);
+        (parsed.canonical_tokens, exec_toks)
     } else {
-        Vec::new()
+        (Vec::new(), Vec::new())
     };
 
     let lease_wait_secs = durable_lease_wait(&canonical_locks, args.wait)?;
@@ -1282,12 +1289,18 @@ pub fn run_job_with_compat_policy(
                 "resource".to_string(),
                 "exec".to_string(),
                 "--locks".to_string(),
-                shell_quote(&canonical_locks.join(",")),
+                shell_quote(&exec_locks.join(",")),
                 "--wait".to_string(),
                 wait_secs.to_string(),
             ];
             if args.exclusive {
                 r_args.push("--exclusive".to_string());
+            }
+            if args.wait_fenced {
+                r_args.push("--wait-fenced".to_string());
+            }
+            if args.allow_drained {
+                r_args.push("--allow-drained".to_string());
             }
             if let Some(mr) = args.max_run {
                 r_args.push("--max-run".to_string());
@@ -5804,31 +5817,103 @@ enum StopPlan {
 /// Called in the same immediate transaction that records cancel_requested.
 /// Docker servers may outlive the local unit, including on Spark/remote-GPU hosts.
 /// Preserve only this job's already allocated fail-closed hardware leases
-/// (matching `resource::resource_requires_fail_closed_teardown`: `sparks`,
-/// `export-mem`, `gpu*`, `*-gpu`); do not infer cleanup from a systemd exit or
-/// a container name. CPU-only tickets keep their normal path.
+/// (config-driven via `resource::workspace_resource_requires_fail_closed_teardown`, falling back
+/// to the legacy name rule `sparks`, `export-mem`, `gpu*`, `*-gpu`); do not infer cleanup from a
+/// systemd exit or a container name. CPU-only tickets keep their normal path.
+#[cfg(test)]
 pub(crate) fn retain_local_hardware_on_stop(conn: &Connection, job_id: i64) -> Result<usize> {
-    let held = conn.execute(
-        "UPDATE resource_tickets
-         SET fenced_job_id = ?1, release_by_epoch = NULL
-         WHERE job_id = ?1 AND state = 'held' AND fenced_job_id IS NULL
-           AND EXISTS (SELECT 1 FROM resource_allocations a
-                       WHERE a.ticket_seq = resource_tickets.seq
-                         AND (a.resource IN ('sparks', 'export-mem')
-                              OR a.resource GLOB 'gpu*'
-                              OR a.resource GLOB '*-gpu'))",
-        [job_id],
-    )?;
-    conn.execute(
-        "UPDATE resource_tickets
-         SET state = 'released', released_at = ?2, release_by_epoch = NULL
-         WHERE job_id = ?1 AND state = 'queued'
-           AND EXISTS (SELECT 1 FROM json_each(resources_json)
-                       WHERE value IN ('sparks', 'export-mem')
-                          OR value GLOB 'gpu*'
-                          OR value GLOB '*-gpu')",
-        params![job_id, now_iso()],
-    )?;
+    retain_local_hardware_on_stop_for_ws(None, conn, job_id)
+}
+
+pub(crate) fn exec_lock_tokens_preserving_legacy_aliases(
+    ws: &Workspace,
+    parsed: &crate::config::ParsedResourceRequest,
+) -> Vec<String> {
+    if parsed.legacy_bare_aliases.is_empty() {
+        return parsed.canonical_tokens.clone();
+    }
+    let mut out = crate::resource::locks_held_export_tokens(
+        ws,
+        &parsed.concrete,
+        &parsed.legacy_bare_aliases,
+    );
+    for tok in &parsed.canonical_tokens {
+        if crate::config::parse_pool_count_token(tok).is_some() && !out.contains(tok) {
+            out.push(tok.clone());
+        }
+    }
+    out
+}
+
+pub(crate) fn retain_local_hardware_on_stop_for_ws(
+    ws: Option<&Workspace>,
+    conn: &Connection,
+    job_id: i64,
+) -> Result<usize> {
+    let requires_fail_closed = |res: &str| match ws {
+        Some(w) => resource::workspace_resource_requires_fail_closed_teardown(w, res),
+        None => resource::resource_requires_fail_closed_teardown(res),
+    };
+
+    let held_seqs_to_fence: Vec<i64> = {
+        let mut stmt = conn.prepare(
+            "SELECT DISTINCT t.seq, a.resource
+               FROM resource_tickets t
+               JOIN resource_allocations a ON a.ticket_seq = t.seq
+              WHERE t.job_id = ?1 AND t.state = 'held' AND t.fenced_job_id IS NULL
+              ORDER BY t.seq ASC",
+        )?;
+        let rows = stmt.query_map(params![job_id], |r| {
+            Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
+        })?;
+        let mut seqs = Vec::new();
+        for row in rows {
+            let (seq, res) = row?;
+            if requires_fail_closed(&res) && !seqs.contains(&seq) {
+                seqs.push(seq);
+            }
+        }
+        seqs
+    };
+    let mut held = 0usize;
+    for seq in held_seqs_to_fence {
+        held += conn.execute(
+            "UPDATE resource_tickets
+                SET fenced_job_id = ?1, release_by_epoch = NULL
+              WHERE seq = ?2 AND job_id = ?1 AND state = 'held' AND fenced_job_id IS NULL",
+            params![job_id, seq],
+        )?;
+    }
+
+    let queued_seqs_to_release: Vec<i64> = {
+        let mut stmt = conn.prepare(
+            "SELECT seq, resources_json
+               FROM resource_tickets
+              WHERE job_id = ?1 AND state = 'queued'
+              ORDER BY seq ASC",
+        )?;
+        let rows = stmt.query_map(params![job_id], |r| {
+            Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
+        })?;
+        let mut seqs = Vec::new();
+        for row in rows {
+            let (seq, rj) = row?;
+            let locks: Vec<String> = serde_json::from_str(&rj).unwrap_or_default();
+            if locks.iter().any(|r| requires_fail_closed(r)) {
+                seqs.push(seq);
+            }
+        }
+        seqs
+    };
+    let now = now_iso();
+    for seq in queued_seqs_to_release {
+        conn.execute(
+            "UPDATE resource_tickets
+                SET state = 'released', released_at = ?2, release_by_epoch = NULL
+              WHERE seq = ?1 AND state = 'queued'",
+            params![seq, now],
+        )?;
+    }
     if held > 0 {
         log_event(
             conn, "resource.cleanup_pending", "system",
@@ -5982,7 +6067,7 @@ pub fn stop_job(ws: &Workspace, conn: &Connection, target: &str) -> Result<JobRe
                         params![now, job.id],
                     )?;
                     let newly_held = if effective_exec_mode(&job) == "local" {
-                        retain_local_hardware_on_stop(conn, job.id)?
+                        retain_local_hardware_on_stop_for_ws(Some(ws), conn, job.id)?
                     } else {
                         0
                     };
@@ -6211,9 +6296,9 @@ pub fn stop_job(ws: &Workspace, conn: &Connection, target: &str) -> Result<JobRe
                     crate::docker_teardown::DockerTeardownCheck::Unknown { reason } => {
                         let has_hw_locks = serde_json::from_str::<Vec<String>>(&job.locks_json)
                             .map(|locks| {
-                                locks
-                                    .iter()
-                                    .any(|r| resource::resource_requires_fail_closed_teardown(r))
+                                locks.iter().any(|r| {
+                                    resource::workspace_resource_requires_fail_closed_teardown(ws, r)
+                                })
                             })
                             .unwrap_or(false);
                         if has_hw_locks {

@@ -314,7 +314,8 @@ fn validate_resource_predicate(res: &str, thr_s: &str, ws: &Workspace) -> Result
     }
     let known = res == "any"
         || ws.config.resources.definitions.contains_key(res)
-        || ws.config.resources.order.iter().any(|r| r == res);
+        || ws.config.resources.order.iter().any(|r| r == res)
+        || ws.allocatable_pool(res).is_some();
     if !known {
         let mut valid: Vec<&str> = ws
             .config
@@ -322,8 +323,10 @@ fn validate_resource_predicate(res: &str, thr_s: &str, ws: &Workspace) -> Result
             .definitions
             .keys()
             .map(String::as_str)
+            .chain(ws.allocatable_pools().map(|(k, _)| k.as_str()))
             .collect();
         valid.sort();
+        valid.dedup();
         bail!(
             "unknown resource '{res}'. Valid resources: {} (or 'any')",
             if valid.is_empty() {
@@ -345,7 +348,42 @@ fn validate_resource_predicate(res: &str, thr_s: &str, ws: &Workspace) -> Result
     })
 }
 
-fn count_queued_tickets_for_resource(conn: &Connection, resource: &str) -> i64 {
+fn ticket_matches_watch_resource(
+    ws: Option<&Workspace>,
+    list: &[String],
+    resource: &str,
+) -> bool {
+    if resource == "any" {
+        return true;
+    }
+    if let Some(w) = ws {
+        if let Some(pool) = w.allocatable_pool(resource) {
+            return list.iter().any(|tok| {
+                tok == resource
+                    || crate::config::parse_pool_count_token(tok)
+                        .is_some_and(|(p, _)| p == resource)
+                    || pool.members.iter().any(|m| m == tok)
+            });
+        }
+        if let Some((pool_name, _)) = w.pool_for_member(resource) {
+            return list.iter().any(|tok| {
+                tok == resource
+                    || crate::config::parse_pool_count_token(tok)
+                        .is_some_and(|(p, _)| p == pool_name)
+            });
+        }
+    }
+    list.iter().any(|tok| {
+        tok == resource
+            || crate::config::parse_pool_count_token(tok).is_some_and(|(p, _)| p == resource)
+    })
+}
+
+fn count_queued_tickets_for_resource(
+    ws: Option<&Workspace>,
+    conn: &Connection,
+    resource: &str,
+) -> i64 {
     let Ok(mut stmt) = conn.prepare("SELECT resources_json FROM resource_tickets WHERE state = 'queued'") else {
         return 0;
     };
@@ -359,7 +397,7 @@ fn count_queued_tickets_for_resource(conn: &Connection, resource: &str) -> i64 {
             continue;
         }
         if let Ok(list) = serde_json::from_str::<Vec<String>>(&raw) {
-            if list.iter().any(|r| r == resource) {
+            if ticket_matches_watch_resource(ws, &list, resource) {
                 count += 1;
             }
         }
@@ -657,7 +695,7 @@ pub fn add_watch_at(
     };
 
     let watch = get_watch(conn, watch_id)?;
-    let already_satisfied_note = evaluate_predicate_satisfied(conn, &watch)
+    let already_satisfied_note = evaluate_predicate_satisfied_with_ws(Some(ws), conn, &watch)
         .map(|detail| format!("Predicate is already satisfied ({detail}) and will fire on the next housekeeping tick."));
 
     Ok(AddWatchResult {
@@ -850,11 +888,19 @@ pub fn auto_resolve_watches_for_item_action(
 /// Evaluate whether a single armed watch's predicate is satisfied right now.
 /// Returns `Some(human_detail)` if satisfied, else `None`.
 pub fn evaluate_predicate_satisfied(conn: &Connection, w: &WakeWatchRecord) -> Option<String> {
+    evaluate_predicate_satisfied_with_ws(None, conn, w)
+}
+
+pub fn evaluate_predicate_satisfied_with_ws(
+    ws: Option<&Workspace>,
+    conn: &Connection,
+    w: &WakeWatchRecord,
+) -> Option<String> {
     match w.predicate_kind.as_str() {
         "resource_queue_le" => {
             let res = w.target_resource.as_deref()?;
             let thr = w.threshold?;
-            let q = count_queued_tickets_for_resource(conn, res);
+            let q = count_queued_tickets_for_resource(ws, conn, res);
             if q <= thr {
                 Some(format!("resource `{res}` queue is now {q} (<= {thr})"))
             } else {
@@ -1353,7 +1399,7 @@ pub fn evaluate_watches_at(
     }
     let mut triggered: Vec<TriggeredCandidate> = Vec::new();
     for w in active_armed {
-        let Some(detail) = evaluate_predicate_satisfied(conn, &w) else {
+        let Some(detail) = evaluate_predicate_satisfied_with_ws(Some(ws), conn, &w) else {
             continue;
         };
         let Some(peer) = peer_states.get(&w.peer_id) else {

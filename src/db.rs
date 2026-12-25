@@ -299,7 +299,7 @@ pub fn sleep_poll_loop_sqlite_busy(
 // Forward-only schema rule: every schema or column change (including any ensure_column) MUST bump SCHEMA_VERSION.
 // Keep migrations strictly additive while pre-guard v23 binaries may still open the DB: pre-guard v23 runs
 // CREATE/ALTER in autocommit before writing schema_meta.version, so destructive drops require retiring pre-guard binaries first.
-pub const SCHEMA_VERSION: &str = "29";
+pub const SCHEMA_VERSION: &str = "30";
 
 const SCHEMA_SQL: &str = r#"
 CREATE TABLE IF NOT EXISTS schema_meta (
@@ -461,6 +461,7 @@ CREATE INDEX IF NOT EXISTS idx_reviews_item ON reviews(item_id, id);
 CREATE TABLE IF NOT EXISTS resource_tickets (
     seq INTEGER PRIMARY KEY AUTOINCREMENT,
     resources_json TEXT NOT NULL,
+    granted_resources_json TEXT,
     exclusive INTEGER NOT NULL DEFAULT 0,
     is_gate INTEGER NOT NULL DEFAULT 0,
     no_backfill INTEGER NOT NULL DEFAULT 0,
@@ -491,6 +492,13 @@ CREATE TABLE IF NOT EXISTS resource_allocations (
 );
 
 CREATE INDEX IF NOT EXISTS idx_resource_alloc_ticket ON resource_allocations(ticket_seq);
+
+CREATE TABLE IF NOT EXISTS resource_drains (
+    resource TEXT PRIMARY KEY,
+    reason TEXT NOT NULL,
+    drained_by TEXT NOT NULL,
+    drained_at TEXT NOT NULL
+);
 
 CREATE TABLE IF NOT EXISTS artifacts (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -792,6 +800,7 @@ const ENSURED_COLUMNS: &[(&str, &str, &str)] = &[
     ("merges", "reviewer_peer", "TEXT"),
     ("merges", "closes_item", "INTEGER NOT NULL DEFAULT 0"),
     ("resource_tickets", "no_backfill", "INTEGER NOT NULL DEFAULT 0"),
+    ("resource_tickets", "granted_resources_json", "TEXT"),
     ("resource_tickets", "fenced_job_id", "INTEGER"),
     ("resource_tickets", "fence_reason", "TEXT"),
     ("resource_tickets", "job_id", "INTEGER"),
@@ -1088,6 +1097,47 @@ ON CONFLICT (peer_id, account_id, hour, model, is_subagent) DO UPDATE SET
     output_tokens = output_tokens + excluded.output_tokens,
     row_count = row_count + 1";
 
+// v30 (#1285): SQLite-enforced pool mode guards preventing even paused pre-v30 binaries with
+// open DB connections from inserting legacy `"sparks"` tickets/allocations while `pools_active='1'`,
+// or inserting counted `<pool>:<N>` tickets while `pools_active!='1'`.
+// Uses `CASE WHEN json_valid(...)` so tests exercising malformed `resources_json` resilience do
+// not abort inside `json_each`.
+const POOL_MODE_TRIGGERS_SQL: &str = r#"
+CREATE TRIGGER IF NOT EXISTS trg_pools_mode_block_legacy_alloc
+BEFORE INSERT ON resource_allocations
+WHEN NEW.resource = 'sparks'
+  AND EXISTS (SELECT 1 FROM schema_meta WHERE key = 'pools_active' AND value = '1')
+BEGIN
+    SELECT RAISE(ABORT, 'pools_active=1 forbids legacy sparks allocation');
+END;
+
+CREATE TRIGGER IF NOT EXISTS trg_pools_mode_block_legacy_ticket
+BEFORE INSERT ON resource_tickets
+WHEN CASE WHEN json_valid(NEW.resources_json)
+          THEN EXISTS (SELECT 1 FROM json_each(NEW.resources_json) WHERE value = 'sparks')
+          ELSE 0 END
+  AND EXISTS (SELECT 1 FROM schema_meta WHERE key = 'pools_active' AND value = '1')
+BEGIN
+    SELECT RAISE(ABORT, 'pools_active=1 forbids legacy sparks ticket');
+END;
+
+CREATE TRIGGER IF NOT EXISTS trg_pools_mode_block_pool_ticket
+BEFORE INSERT ON resource_tickets
+WHEN CASE WHEN json_valid(NEW.resources_json)
+          THEN EXISTS (SELECT 1 FROM json_each(NEW.resources_json) WHERE value LIKE '%:%')
+          ELSE 0 END
+  AND NOT EXISTS (SELECT 1 FROM schema_meta WHERE key = 'pools_active' AND value = '1')
+BEGIN
+    SELECT RAISE(ABORT, 'pools_active=0 forbids counted pool ticket');
+END;
+"#;
+
+const POOL_MODE_TRIGGERS: [&str; 3] = [
+    "trg_pools_mode_block_legacy_alloc",
+    "trg_pools_mode_block_legacy_ticket",
+    "trg_pools_mode_block_pool_ticket",
+];
+
 // Version-marker protection under the forward-only additive rule: blocks older binaries from
 // downgrading schema_meta('version') via INSERT OR REPLACE or UPDATE. Because pre-guard v23
 // binaries execute CREATE/ALTER in autocommit before writing schema_meta.version, these triggers
@@ -1231,6 +1281,18 @@ fn verify_same_version_schema(conn: &Connection, target_version: &str) -> Result
             );
         }
     }
+    for trigger in POOL_MODE_TRIGGERS {
+        let present: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'trigger' AND name = ?1)",
+            params![trigger],
+            |r| r.get(0),
+        )?;
+        if !present {
+            bail!(
+                "database schema v{target_version} is missing expected trigger '{trigger}'; refusing to open (pool mode guard missing)"
+            );
+        }
+    }
     crate::github_intake::verify_receipt_schema(conn)?;
     Ok(())
 }
@@ -1292,6 +1354,15 @@ fn run_schema_migrations(conn: &Connection) -> Result<()> {
     if !had_rollup {
         conn.execute(TOKEN_ROLLUP_BACKFILL_SQL, [])?;
     }
+    conn.execute_batch(POOL_MODE_TRIGGERS_SQL)?;
+    conn.execute(
+        "INSERT OR IGNORE INTO schema_meta(key, value) VALUES ('pools_active', '0')",
+        [],
+    )?;
+    conn.execute(
+        "INSERT OR IGNORE INTO schema_meta(key, value) VALUES ('v30_migrated_at', ?1)",
+        params![crate::models::now_iso()],
+    )?;
     conn.execute_batch(VERSION_GUARD_TRIGGERS_SQL)?;
     Ok(())
 }
@@ -2873,6 +2944,131 @@ capacity = 1
         // Subsequent same-version open must pass verify_same_version_schema cleanly.
         let reopened = open_db(&path).unwrap();
         assert_eq!(get_meta(&reopened, "version").as_deref(), Some(SCHEMA_VERSION));
+    }
+
+    #[test]
+    fn v30_migration_adds_pool_schema_metadata_and_triggers_and_enforces_mode_guards() {
+        let (_tmp, ws) = ticket_upgrade_workspace();
+        let path = ws.db_path.clone();
+
+        // Build a v29 database without v30's column, table, metadata keys, or triggers.
+        {
+            let conn = open_db(&path).unwrap();
+            conn.execute_batch(
+                "DROP TRIGGER trg_schema_meta_no_downgrade_insert;
+                 DROP TRIGGER trg_schema_meta_no_downgrade_update;
+                 DROP TRIGGER trg_pools_mode_block_legacy_alloc;
+                 DROP TRIGGER trg_pools_mode_block_legacy_ticket;
+                 DROP TRIGGER trg_pools_mode_block_pool_ticket;
+                 DROP TABLE resource_drains;
+                 ALTER TABLE resource_tickets DROP COLUMN granted_resources_json;
+                 DELETE FROM schema_meta WHERE key IN ('pools_active', 'v30_migrated_at');
+                 UPDATE schema_meta SET value = '29' WHERE key = 'version';",
+            )
+            .unwrap();
+            conn.execute_batch(VERSION_GUARD_TRIGGERS_SQL).unwrap();
+            assert_eq!(get_meta(&conn, "version").as_deref(), Some("29"));
+        }
+
+        // Reopen: migrates cleanly v29 -> v30 with pools_active='0' and v30_migrated_at populated.
+        let conn = open_db(&path).unwrap();
+        assert_eq!(get_meta(&conn, "version").as_deref(), Some(SCHEMA_VERSION));
+        assert_eq!(get_meta(&conn, "pools_active").as_deref(), Some("0"));
+        assert!(
+            get_meta(&conn, "v30_migrated_at")
+                .as_deref()
+                .is_some_and(|s| !s.is_empty()),
+            "v30 migration must seed schema_meta('v30_migrated_at')"
+        );
+        assert!(object_exists(&conn, "table", "resource_drains"));
+        let has_granted_col = {
+            let mut stmt = conn.prepare("PRAGMA table_info(resource_tickets)").unwrap();
+            let found = stmt
+                .query_map([], |r| r.get::<_, String>(1))
+                .unwrap()
+                .filter_map(|r| r.ok())
+                .any(|c| c.eq_ignore_ascii_case("granted_resources_json"));
+            found
+        };
+        assert!(has_granted_col, "v30 migration must add resource_tickets.granted_resources_json");
+        for trg in POOL_MODE_TRIGGERS {
+            assert!(
+                object_exists(&conn, "trigger", trg),
+                "v30 migration must create trigger {trg}"
+            );
+        }
+
+        // In legacy mode (pools_active='0'): counted pool tickets MUST be aborted by SQLite trigger,
+        // while legacy 'sparks' tickets/allocations remain allowed.
+        let err_pool_in_legacy = conn
+            .execute(
+                "INSERT INTO resource_tickets (resources_json, state, pid, pid_start_ticks, created_at)
+                 VALUES ('[\"gpu:1\"]', 'queued', 1, 1, '2026-12-25T00:00:00Z')",
+                [],
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err_pool_in_legacy.contains("pools_active=0 forbids counted pool ticket"),
+            "unexpected error: {err_pool_in_legacy}"
+        );
+
+        conn.execute(
+            "INSERT INTO resource_tickets (seq, resources_json, state, pid, pid_start_ticks, created_at)
+             VALUES (10, '[\"sparks\"]', 'held', 1, 1, '2026-12-25T00:00:00Z')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO resource_allocations (ticket_seq, resource, slot_index) VALUES (10, 'sparks', 0)",
+            [],
+        )
+        .unwrap();
+        conn.execute("DELETE FROM resource_allocations WHERE ticket_seq = 10", [])
+            .unwrap();
+        conn.execute("DELETE FROM resource_tickets WHERE seq = 10", [])
+            .unwrap();
+
+        // Flip pools_active='1': raw SQL INSERT of legacy 'sparks' ticket OR allocation MUST abort
+        // (protects even against paused pre-v30 zombie binaries with open DB connections!).
+        set_meta(&conn, "pools_active", "1").unwrap();
+        let err_legacy_ticket = conn
+            .execute(
+                "INSERT INTO resource_tickets (resources_json, state, pid, pid_start_ticks, created_at)
+                 VALUES ('[\"sparks\"]', 'queued', 1, 1, '2026-12-25T00:00:00Z')",
+                [],
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err_legacy_ticket.contains("pools_active=1 forbids legacy sparks ticket"),
+            "unexpected error: {err_legacy_ticket}"
+        );
+
+        // Expanded concrete post-3b legacy bare sparks + counted pool tickets MUST succeed!
+        conn.execute(
+            "INSERT INTO resource_tickets (seq, resources_json, state, pid, pid_start_ticks, created_at)
+             VALUES (20, '[\"dodo\",\"emu\",\"kiwi\",\"ostrich\"]', 'held', 1, 1, '2026-12-25T00:00:00Z')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO resource_tickets (seq, resources_json, state, pid, pid_start_ticks, created_at)
+             VALUES (21, '[\"gpu:1\",\"sparks:2\"]', 'queued', 1, 1, '2026-12-25T00:00:00Z')",
+            [],
+        )
+        .unwrap();
+        let err_legacy_alloc = conn
+            .execute(
+                "INSERT INTO resource_allocations (ticket_seq, resource, slot_index) VALUES (20, 'sparks', 0)",
+                [],
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err_legacy_alloc.contains("pools_active=1 forbids legacy sparks allocation"),
+            "unexpected error: {err_legacy_alloc}"
+        );
     }
 }
 

@@ -107,6 +107,8 @@ fn run_worker(ws: &Workspace, json_mode: bool, command: Commands) -> Result<i32>
                         branch: a.branch.as_deref(),
                         sha: a.sha.as_deref(),
                         nice: a.nice,
+                        wait_fenced: a.wait_fenced,
+                        allow_drained: a.allow_drained,
                         command: a.command,
                     },
                 )
@@ -140,6 +142,8 @@ fn run_worker(ws: &Workspace, json_mode: bool, command: Commands) -> Result<i32>
                         task: a.task.as_deref(),
                         branch: a.branch.as_deref(),
                         sha: a.sha.as_deref(),
+                        wait_fenced: a.wait_fenced,
+                        allow_drained: a.allow_drained,
                     },
                 )
             }
@@ -170,6 +174,18 @@ fn run_worker(ws: &Workspace, json_mode: bool, command: Commands) -> Result<i32>
             }
             ResourceCmd::Release { .. } => {
                 ws.ensure_coordinator("resource release")?;
+                unreachable!()
+            }
+            ResourceCmd::PoolMode { .. } => {
+                ws.ensure_coordinator("resource pool-mode")?;
+                unreachable!()
+            }
+            ResourceCmd::Drain { .. } => {
+                ws.ensure_coordinator("resource drain")?;
+                unreachable!()
+            }
+            ResourceCmd::Undrain { .. } => {
+                ws.ensure_coordinator("resource undrain")?;
                 unreachable!()
             }
         },
@@ -2953,6 +2969,8 @@ pub fn run(cli: Cli) -> Result<i32> {
                             branch: a.branch.as_deref(),
                             sha: a.sha.as_deref(),
                             nice: a.nice,
+                            wait_fenced: a.wait_fenced,
+                            allow_drained: a.allow_drained,
                             command: a.command,
                         },
                     )
@@ -2987,6 +3005,8 @@ pub fn run(cli: Cli) -> Result<i32> {
                             task: a.task.as_deref(),
                             branch: a.branch.as_deref(),
                             sha: a.sha.as_deref(),
+                            wait_fenced: a.wait_fenced,
+                            allow_drained: a.allow_drained,
                         },
                     )
                 }
@@ -3027,6 +3047,87 @@ pub fn run(cli: Cli) -> Result<i32> {
                         println!("{}", serde_json::json!({"released": seq}));
                     } else {
                         println!("Released resource ticket #{seq}");
+                    }
+                    Ok(0)
+                }
+                ResourceCmd::PoolMode { cmd } => match cmd {
+                    PoolModeCmd::Enable { drains, by } => {
+                        let actor = by
+                            .or_else(|| std::env::var("PEERSWARM_PEER").ok().filter(|s| !s.is_empty()))
+                            .or_else(|| std::env::var("USER").ok())
+                            .unwrap_or_else(|| "operator".to_string());
+                        let mut parsed_drains = Vec::with_capacity(drains.len());
+                        for spec in &drains {
+                            parsed_drains.push(resource::parse_drain_spec(spec)?);
+                        }
+                        let outcome =
+                            resource::pool_mode_enable(&ws, &mut conn, &parsed_drains, &actor)?;
+                        if json_mode {
+                            println!("{}", serde_json::to_string_pretty(&outcome)?);
+                        } else {
+                            println!(
+                                "Enabled unified resource pool mode (pools_active=1, {} drain(s) applied, {} dead ticket(s) reaped).",
+                                outcome.drains_applied.len(),
+                                outcome.reaped
+                            );
+                        }
+                        Ok(0)
+                    }
+                    PoolModeCmd::Disable { by } => {
+                        let actor = by
+                            .or_else(|| std::env::var("PEERSWARM_PEER").ok().filter(|s| !s.is_empty()))
+                            .or_else(|| std::env::var("USER").ok())
+                            .unwrap_or_else(|| "operator".to_string());
+                        let outcome = resource::pool_mode_disable(&ws, &mut conn, &actor)?;
+                        if json_mode {
+                            println!("{}", serde_json::to_string_pretty(&outcome)?);
+                        } else {
+                            println!(
+                                "Disabled unified resource pool mode (pools_active=0, {} dead ticket(s) reaped).",
+                                outcome.reaped
+                            );
+                        }
+                        Ok(0)
+                    }
+                },
+                ResourceCmd::Drain {
+                    resource: res_name,
+                    reason,
+                    by,
+                } => {
+                    let actor = by
+                        .or_else(|| std::env::var("PEERSWARM_PEER").ok().filter(|s| !s.is_empty()))
+                        .or_else(|| std::env::var("USER").ok())
+                        .unwrap_or_else(|| "operator".to_string());
+                    let dr = resource::drain_resource(&ws, &mut conn, &res_name, &reason, &actor)?;
+                    if json_mode {
+                        println!("{}", serde_json::to_string_pretty(&dr)?);
+                    } else {
+                        println!(
+                            "Resource '{}' is now {} (held_slots={}): {}",
+                            dr.resource, dr.state, dr.held_slots, dr.reason
+                        );
+                    }
+                    Ok(0)
+                }
+                ResourceCmd::Undrain {
+                    resource: res_name,
+                    by,
+                } => {
+                    let actor = by
+                        .or_else(|| std::env::var("PEERSWARM_PEER").ok().filter(|s| !s.is_empty()))
+                        .or_else(|| std::env::var("USER").ok())
+                        .unwrap_or_else(|| "operator".to_string());
+                    let removed = resource::undrain_resource(&ws, &mut conn, &res_name, &actor)?;
+                    if json_mode {
+                        println!(
+                            "{}",
+                            serde_json::json!({"resource": res_name, "undrained": removed})
+                        );
+                    } else if removed {
+                        println!("Undrained resource '{res_name}'.");
+                    } else {
+                        println!("Resource '{res_name}' was not drained.");
                     }
                     Ok(0)
                 }
@@ -4200,6 +4301,8 @@ pub fn run(cli: Cli) -> Result<i32> {
                     workdir,
                     locks,
                     exclusive,
+                    wait_fenced,
+                    allow_drained,
                     wait,
                     max_run,
                     brief,
@@ -4241,6 +4344,8 @@ pub fn run(cli: Cli) -> Result<i32> {
                             workdir,
                             locks,
                             exclusive,
+                            wait_fenced,
+                            allow_drained,
                             wait,
                             max_run,
                             brief_path: brief,
@@ -5273,9 +5378,21 @@ fn format_resource_table(rep: &resource::ResourceStatusReport) -> String {
                     .as_deref()
                     .map(|jh| format!("@{jh}"))
                     .unwrap_or_default();
-                format!("#{}({}{})", q.seq, q.owner, host_suffix)
+                let infeasible_suffix = q
+                    .infeasible_reason
+                    .as_deref()
+                    .map(|why| format!(" [INFEASIBLE: {why}]"))
+                    .unwrap_or_default();
+                format!("#{}({}{}{})", q.seq, q.owner, host_suffix, infeasible_suffix)
             })
             .collect();
+        let drain_suffix = match r.drain_state.as_deref() {
+            Some(st) => match r.drain_reason.as_deref().filter(|s| !s.trim().is_empty()) {
+                Some(reason) => format!(" [{}: {}]", st.to_ascii_uppercase(), reason.trim()),
+                None => format!(" [{}]", st.to_ascii_uppercase()),
+            },
+            None => String::new(),
+        };
         let hol_suffix = match &r.hol_blocked {
             Some(hol) => {
                 let wait = hol.waiting_on.join("+");
@@ -5326,15 +5443,64 @@ fn format_resource_table(rep: &resource::ResourceStatusReport) -> String {
             None => String::new(),
         };
         out.push_str(&format!(
-            "  {:<12} {:<11} {}/{} held=[{}] queued=[{}]{}\n",
+            "  {:<12} {:<11} {}/{} held=[{}] queued=[{}]{}{}\n",
             r.name,
             host_tag,
             r.held_slots,
             r.capacity,
             holders.join(", "),
             queued.join(", "),
+            drain_suffix,
             hol_suffix
         ));
+    }
+    if !rep.pools.is_empty() {
+        out.push_str(&format!(
+            "Pools (pool_mode={}):\n",
+            if rep.pools_active { "enabled" } else { "disabled" }
+        ));
+        for p in &rep.pools {
+            let queued: Vec<String> = p
+                .queued
+                .iter()
+                .map(|q| {
+                    let infeasible_suffix = q
+                        .infeasible_reason
+                        .as_deref()
+                        .map(|why| format!(" [INFEASIBLE: {why}]"))
+                        .unwrap_or_default();
+                    format!(
+                        "#{}({}:{}{})",
+                        q.seq,
+                        q.owner,
+                        q.resources.join("+"),
+                        infeasible_suffix
+                    )
+                })
+                .collect();
+            let mut notes = Vec::new();
+            if !p.drained_members.is_empty() {
+                notes.push(format!("drained=[{}]", p.drained_members.join(",")));
+            }
+            if !p.dead_fenced_members.is_empty() {
+                notes.push(format!("dead-fenced=[{}]", p.dead_fenced_members.join(",")));
+            }
+            let note_suffix = if notes.is_empty() {
+                String::new()
+            } else {
+                format!(" ({})", notes.join("; "))
+            };
+            out.push_str(&format!(
+                "  pool:{:<7} free={}/{} eligible={}/{} queued=[{}]{}\n",
+                p.name,
+                p.free_members.len(),
+                p.eligible_members.len(),
+                p.eligible_members.len(),
+                p.members.len(),
+                queued.join(", "),
+                note_suffix
+            ));
+        }
     }
     out
 }
@@ -5797,6 +5963,7 @@ exclusive_default = true
         let now_ep = models::now_epoch();
         let rep = resource::ResourceStatusReport {
             reaped: 0,
+            pools_active: false,
             resources: vec![
                 resource::ResourceStatusEntry {
                     name: "sparks".into(),
@@ -5810,6 +5977,10 @@ exclusive_default = true
                     holders: vec![],
                     queued: vec![],
                     hol_blocked: None,
+                    drain_state: None,
+                    drain_reason: None,
+                    drained_by: None,
+                    drained_at: None,
                 },
                 resource::ResourceStatusEntry {
                     name: "kakapo".into(),
@@ -5831,6 +6002,10 @@ exclusive_default = true
                         reserved_slots: 1,
                         bypass_free_slots: 0,
                     }),
+                    drain_state: None,
+                    drain_reason: None,
+                    drained_by: None,
+                    drained_at: None,
                 },
                 resource::ResourceStatusEntry {
                     name: "build".into(),
@@ -5852,6 +6027,10 @@ exclusive_default = true
                         reserved_slots: 2,
                         bypass_free_slots: 1,
                     }),
+                    drain_state: None,
+                    drain_reason: None,
+                    drained_by: None,
+                    drained_at: None,
                 },
                 resource::ResourceStatusEntry {
                     name: "build-handoff".into(),
@@ -5873,6 +6052,10 @@ exclusive_default = true
                         reserved_slots: 0,
                         bypass_free_slots: 4,
                     }),
+                    drain_state: None,
+                    drain_reason: None,
+                    drained_by: None,
+                    drained_at: None,
                 },
                 resource::ResourceStatusEntry {
                     name: "gpu0".into(),
@@ -5894,8 +6077,13 @@ exclusive_default = true
                         reserved_slots: 1,
                         bypass_free_slots: 0,
                     }),
+                    drain_state: None,
+                    drain_reason: None,
+                    drained_by: None,
+                    drained_at: None,
                 },
             ],
+            pools: vec![],
         };
         let rendered = format_resource_table(&rep);
         let lines: Vec<&str> = rendered.lines().collect();
@@ -5950,6 +6138,7 @@ exclusive_default = true
                 release_by_epoch: None,
                 fenced_job_id,
                 fence_reason: fence_reason.map(str::to_string),
+                granted_resources: None,
                 holder: resource::LeaseHolderAttribution {
                     kind: "adhoc".into(),
                     job_id: fenced_job_id,
@@ -5966,6 +6155,7 @@ exclusive_default = true
         };
         let rep = resource::ResourceStatusReport {
             reaped: 0,
+            pools_active: false,
             resources: vec![
                 resource::ResourceStatusEntry {
                     name: "gpu0".into(),
@@ -5979,6 +6169,10 @@ exclusive_default = true
                     holders: vec![make_holder(1, None, None)],
                     queued: vec![],
                     hol_blocked: None,
+                    drain_state: None,
+                    drain_reason: None,
+                    drained_by: None,
+                    drained_at: None,
                 },
                 resource::ResourceStatusEntry {
                     name: "gpu1".into(),
@@ -5992,6 +6186,10 @@ exclusive_default = true
                     holders: vec![make_holder(2, None, Some("supervisor died during teardown"))],
                     queued: vec![],
                     hol_blocked: None,
+                    drain_state: None,
+                    drain_reason: None,
+                    drained_by: None,
+                    drained_at: None,
                 },
                 resource::ResourceStatusEntry {
                     name: "sparks".into(),
@@ -6005,6 +6203,10 @@ exclusive_default = true
                     holders: vec![make_holder(3, Some(42), None)],
                     queued: vec![],
                     hol_blocked: None,
+                    drain_state: None,
+                    drain_reason: None,
+                    drained_by: None,
+                    drained_at: None,
                 },
                 resource::ResourceStatusEntry {
                     name: "export-mem".into(),
@@ -6018,8 +6220,13 @@ exclusive_default = true
                     holders: vec![make_holder(4, Some(99), Some("container still running"))],
                     queued: vec![],
                     hol_blocked: None,
+                    drain_state: None,
+                    drain_reason: None,
+                    drained_by: None,
+                    drained_at: None,
                 },
             ],
+            pools: vec![],
         };
         let rendered = format_resource_table(&rep);
         let lines: Vec<&str> = rendered.lines().collect();

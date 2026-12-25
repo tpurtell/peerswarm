@@ -1543,6 +1543,14 @@ pub struct ResourceDef {
     /// Optional memory PSI `some avg10` threshold (default: 5.0) when `pressure_check = true`.
     #[serde(default)]
     pub max_mem_psi_avg10: Option<f64>,
+    /// Optional device/export identifier for pool env export (e.g. `"0"` / `"1"` for `gpu0` / `gpu1`).
+    #[serde(default)]
+    pub device_id: Option<String>,
+    /// Optional explicit fail-closed teardown policy for this resource (`None` defaults to the
+    /// legacy name rule `sparks`/`export-mem`/`gpu*`/`*-gpu` OR membership in a fail-closed
+    /// allocatable pool).
+    #[serde(default)]
+    pub fail_closed_teardown: Option<bool>,
 }
 
 fn default_one() -> usize {
@@ -1554,6 +1562,65 @@ pub struct ResourcePoolDef {
     pub members: Vec<String>,
     #[serde(default)]
     pub fallback: Vec<String>,
+    /// Whether this pool supports unified count-based allocation (`<pool>:<N>`).
+    #[serde(default)]
+    pub allocatable: bool,
+    /// Optional env var exported with CSV of granted member `device_id` (else `ssh_host`, else name).
+    #[serde(default)]
+    pub export_env: Option<String>,
+    /// Optional env var exported with CSV of granted concrete lock names (e.g. `PEERSWARM_GPU_LOCKS`).
+    #[serde(default)]
+    pub export_locks_env: Option<String>,
+    /// When true, pool allocation takes ALL `0..cap(m)` slots on any picked/assigned member `m`.
+    #[serde(default)]
+    pub exclusive_members: bool,
+    /// Optional companion resources that must be co-acquired (all slots) whenever a member is
+    /// allocated through this pool (e.g. `{ kakapo = ["kakapo-gpu"] }`).
+    #[serde(default)]
+    pub member_companions: BTreeMap<String, Vec<String>>,
+    /// Optional temporary legacy bare alias expansion (e.g. bare `sparks` -> `["ostrich","dodo","emu","kiwi"]`).
+    #[serde(default)]
+    pub legacy_bare_members: Vec<String>,
+}
+
+impl ResourcesConfig {
+    /// True iff at least one configured `[resources.pools.<name>]` has `allocatable = true`.
+    pub fn config_pools_active(&self) -> bool {
+        self.pools.values().any(|p| p.allocatable)
+    }
+}
+
+/// Parse a `<pool>:<N>` counted pool request token (`N >= 1`). Returns `None` for concrete locks
+/// or malformed tokens.
+pub fn parse_pool_count_token(tok: &str) -> Option<(&str, usize)> {
+    let (pool, cnt_raw) = tok.split_once(':')?;
+    if pool.is_empty()
+        || cnt_raw.is_empty()
+        || cnt_raw.contains(':')
+        || !cnt_raw.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    let count = cnt_raw.parse::<usize>().ok()?;
+    (count > 0).then_some((pool, count))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedResourceRequest {
+    /// Sorted concrete lock names (including any concrete locks expanded from legacy bare aliases).
+    pub concrete: Vec<String>,
+    /// Counted pool requests (`pool_name -> count`, `count >= 1`).
+    pub pool_counts: BTreeMap<String, usize>,
+    /// Canonical tokens persisted to `resource_tickets.resources_json` (sorted concrete locks + `<pool>:<N>`).
+    pub canonical_tokens: Vec<String>,
+    /// Legacy bare pool aliases (e.g. `["sparks"]`) expanded into `concrete` when `allocatable = true`.
+    pub legacy_bare_aliases: Vec<String>,
+}
+
+impl ParsedResourceRequest {
+    pub fn has_pool_counts(&self) -> bool {
+        !self.pool_counts.is_empty()
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -2034,35 +2101,272 @@ impl Workspace {
         self.peers_dir.join(peer_id).join("tasks")
     }
 
-    pub fn canonicalize_resources(&self, names: &[String]) -> Result<Vec<String>> {
-        let mut unique: Vec<String> = Vec::new();
+    pub fn config_pools_active(&self) -> bool {
+        self.config.resources.config_pools_active()
+    }
+
+    pub fn allocatable_pool(&self, name: &str) -> Option<&ResourcePoolDef> {
+        self.config
+            .resources
+            .pools
+            .get(name)
+            .filter(|p| p.allocatable)
+    }
+
+    pub fn allocatable_pools(&self) -> impl Iterator<Item = (&String, &ResourcePoolDef)> {
+        self.config
+            .resources
+            .pools
+            .iter()
+            .filter(|(_, p)| p.allocatable)
+    }
+
+    pub fn pool_for_member(&self, member: &str) -> Option<(&str, &ResourcePoolDef)> {
+        self.allocatable_pools()
+            .find(|(_, p)| p.members.iter().any(|m| m == member))
+            .map(|(name, p)| (name.as_str(), p))
+    }
+
+    pub fn pool_member_for_companion(
+        &self,
+        companion: &str,
+    ) -> Option<(&str, &ResourcePoolDef, &str)> {
+        for (pool_name, pool) in self.allocatable_pools() {
+            for (member, comps) in &pool.member_companions {
+                if comps.iter().any(|c| c == companion) {
+                    return Some((pool_name.as_str(), pool, member.as_str()));
+                }
+            }
+        }
+        None
+    }
+
+    /// If `concrete` is either a member of an allocatable pool OR a companion of a member in an
+    /// allocatable pool, returns `(pool_name, pool_def, owner_member)`.
+    pub fn pool_owning_resource(
+        &self,
+        concrete: &str,
+    ) -> Option<(&str, &ResourcePoolDef, &str)> {
+        if let Some((pool_name, pool)) = self.pool_for_member(concrete) {
+            if let Some(member) = pool.members.iter().find(|m| m.as_str() == concrete) {
+                return Some((pool_name, pool, member.as_str()));
+            }
+        }
+        self.pool_member_for_companion(concrete)
+    }
+
+    pub fn resource_order_pos(&self, name: &str) -> usize {
+        self.config
+            .resources
+            .order
+            .iter()
+            .position(|o| o == name)
+            .unwrap_or(usize::MAX)
+    }
+
+    /// Sort concrete lock names in canonical `[resources].order` (with lexicographical tie-break).
+    pub fn sort_concrete_resources(&self, names: &mut [String]) {
+        names.sort_by(|a, b| {
+            self.resource_order_pos(a)
+                .cmp(&self.resource_order_pos(b))
+                .then_with(|| a.cmp(b))
+        });
+    }
+
+    /// Leniently split stored `resource_tickets.resources_json` tokens into concrete names and
+    /// `<pool>:<N>` counts without failing on legacy/removed definitions.
+    pub fn parse_ticket_tokens(&self, tokens: &[String]) -> (Vec<String>, BTreeMap<String, usize>) {
+        let mut concrete = Vec::new();
+        let mut pool_counts = BTreeMap::new();
+        for tok in tokens {
+            let trimmed = tok.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if let Some((pool, count)) = parse_pool_count_token(trimmed) {
+                *pool_counts.entry(pool.to_string()).or_insert(0) += count;
+            } else if !concrete.iter().any(|c| c == trimmed) {
+                concrete.push(trimmed.to_string());
+            }
+        }
+        (concrete, pool_counts)
+    }
+
+    pub fn parse_resource_request(&self, names: &[String]) -> Result<ParsedResourceRequest> {
+        let mut concrete: Vec<String> = Vec::new();
+        let mut pool_counts: BTreeMap<String, usize> = BTreeMap::new();
+        let mut legacy_bare_aliases: Vec<String> = Vec::new();
+
         for raw in names {
-            let clean = raw.trim().trim_end_matches(".lock").to_string();
+            let trimmed = raw.trim();
+            let clean = if trimmed.contains(':') {
+                trimmed.to_string()
+            } else {
+                trimmed.trim_end_matches(".lock").to_string()
+            };
             if clean.is_empty() {
                 continue;
             }
-            if !self.config.resources.definitions.is_empty()
-                && !self.config.resources.definitions.contains_key(&clean)
-                && !self.config.resources.order.contains(&clean)
-            {
-                bail!("unknown resource '{}' (check [resources] in {})", clean, CONFIG_FILENAME);
+            if clean.contains(':') {
+                let Some((pool_raw, count_raw)) = clean.split_once(':') else {
+                    bail!("malformed resource pool request '{}'", clean);
+                };
+                if pool_raw.is_empty()
+                    || count_raw.is_empty()
+                    || count_raw.contains(':')
+                    || !count_raw.bytes().all(|b| b.is_ascii_digit())
+                {
+                    bail!(
+                        "malformed counted pool request '{}' (expected '<pool>:<N>' with integer N >= 1)",
+                        clean
+                    );
+                }
+                let count: usize = count_raw.parse().with_context(|| {
+                    format!(
+                        "malformed counted pool request '{}' (expected '<pool>:<N>' with integer N >= 1)",
+                        clean
+                    )
+                })?;
+                if count == 0 {
+                    bail!(
+                        "invalid counted pool request '{}': count N must be >= 1",
+                        clean
+                    );
+                }
+                let Some(pool) = self.config.resources.pools.get(pool_raw) else {
+                    bail!(
+                        "unknown allocatable resource pool '{}' in '{}' (check [resources.pools] in {})",
+                        pool_raw,
+                        clean,
+                        CONFIG_FILENAME
+                    );
+                };
+                if !pool.allocatable {
+                    bail!(
+                        "resource pool '{}' is not allocatable (set allocatable = true under [resources.pools.{}] in {})",
+                        pool_raw,
+                        pool_raw,
+                        CONFIG_FILENAME
+                    );
+                }
+                if pool_counts.contains_key(pool_raw) {
+                    bail!(
+                        "duplicate pool request for '{}' (combine counts into a single '{}:<N>' token)",
+                        pool_raw,
+                        pool_raw
+                    );
+                }
+                pool_counts.insert(pool_raw.to_string(), count);
+                continue;
             }
-            if !unique.contains(&clean) {
-                unique.push(clean);
+
+            if let Some(pool) = self.allocatable_pool(&clean) {
+                if !pool.legacy_bare_members.is_empty() {
+                    if !legacy_bare_aliases.contains(&clean) {
+                        legacy_bare_aliases.push(clean.clone());
+                    }
+                    for m in &pool.legacy_bare_members {
+                        if !concrete.contains(m) {
+                            concrete.push(m.clone());
+                        }
+                    }
+                    continue;
+                }
+                bail!(
+                    "bare allocatable pool '{}' is not allowed; specify a count (e.g. '{}:1') or concrete member(s) [{}]",
+                    clean,
+                    clean,
+                    pool.members.join(", ")
+                );
+            }
+            let is_concrete_defined = self.config.resources.definitions.contains_key(&clean)
+                || self.config.resources.order.contains(&clean);
+            if !self.config.resources.definitions.is_empty() && !is_concrete_defined {
+                bail!(
+                    "unknown resource '{}' (check [resources] in {})",
+                    clean,
+                    CONFIG_FILENAME
+                );
+            }
+            if !concrete.contains(&clean) {
+                concrete.push(clean);
             }
         }
-        if unique.is_empty() {
+
+        if concrete.is_empty() && pool_counts.is_empty() {
             bail!("at least one resource lock must be specified");
         }
-        unique.sort_by_key(|name| {
-            self.config
-                .resources
-                .order
+
+        for alias in &legacy_bare_aliases {
+            if let Some(&cnt) = pool_counts.get(alias) {
+                bail!(
+                    "cannot combine legacy bare pool alias '{}' with counted request '{}:{}'",
+                    alias,
+                    alias,
+                    cnt
+                );
+            }
+        }
+
+        for (pool_name, &count) in &pool_counts {
+            let pool = self
+                .allocatable_pool(pool_name)
+                .expect("validated allocatable pool");
+            let pinned_in_pool: usize = pool
+                .members
                 .iter()
-                .position(|o| o == name)
-                .unwrap_or(usize::MAX)
+                .filter(|m| {
+                    concrete.iter().any(|c| c == *m)
+                        || pool
+                            .member_companions
+                            .get(*m)
+                            .is_some_and(|comps| comps.iter().any(|comp| concrete.contains(comp)))
+                })
+                .count();
+            if pinned_in_pool.saturating_add(count) > pool.members.len() {
+                bail!(
+                    "request requires {} member(s) from pool '{}' ({} pinned + {} counted), but pool '{}' only has {} configured member(s)",
+                    pinned_in_pool.saturating_add(count),
+                    pool_name,
+                    pinned_in_pool,
+                    count,
+                    pool_name,
+                    pool.members.len()
+                );
+            }
+        }
+
+        self.sort_concrete_resources(&mut concrete);
+        legacy_bare_aliases.sort();
+
+        let mut canonical_tokens = concrete.clone();
+        let mut pool_entries: Vec<(&String, usize)> =
+            pool_counts.iter().map(|(k, &v)| (k, v)).collect();
+        pool_entries.sort_by(|(a, _), (b, _)| {
+            let pos_a = self
+                .allocatable_pool(a)
+                .and_then(|p| p.members.iter().map(|m| self.resource_order_pos(m)).min())
+                .unwrap_or(usize::MAX);
+            let pos_b = self
+                .allocatable_pool(b)
+                .and_then(|p| p.members.iter().map(|m| self.resource_order_pos(m)).min())
+                .unwrap_or(usize::MAX);
+            pos_a.cmp(&pos_b).then_with(|| a.cmp(b))
         });
-        Ok(unique)
+        for (pool_name, count) in pool_entries {
+            canonical_tokens.push(format!("{pool_name}:{count}"));
+        }
+
+        Ok(ParsedResourceRequest {
+            concrete,
+            pool_counts,
+            canonical_tokens,
+            legacy_bare_aliases,
+        })
+    }
+
+    pub fn canonicalize_resources(&self, names: &[String]) -> Result<Vec<String>> {
+        Ok(self.parse_resource_request(names)?.canonical_tokens)
     }
 
     pub fn resource_capacity(&self, name: &str) -> usize {
@@ -2219,6 +2523,170 @@ fn validate_config(cfg: &Config) -> Result<()> {
                     "[[remote_hosts]] host '{}' has invalid peerswarm_bin {:?}: relative paths are rejected (must start with '/' or '~/')",
                     rh.host,
                     bin
+                );
+            }
+        }
+    }
+    validate_resources_config(&cfg.resources)?;
+    Ok(())
+}
+
+fn is_valid_env_var_name(name: &str) -> bool {
+    let mut chars = name.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    (first.is_ascii_alphabetic() || first == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+fn validate_resources_config(res: &ResourcesConfig) -> Result<()> {
+    let mut claimed_concrete: BTreeMap<String, String> = BTreeMap::new();
+    for (pool_name, pool) in &res.pools {
+        if !pool.allocatable {
+            continue;
+        }
+        let trimmed_pool = pool_name.trim();
+        if trimmed_pool.is_empty() || trimmed_pool != pool_name || trimmed_pool.contains(':') {
+            bail!(
+                "[resources.pools.{}] has invalid allocatable pool name {:?} (must be non-empty without ':' or surrounding whitespace)",
+                pool_name,
+                pool_name
+            );
+        }
+        if res.definitions.contains_key(pool_name) {
+            bail!(
+                "allocatable pool '{}' collides with concrete [resources.definitions.{}] (remove the concrete definition or use legacy_bare_members on the pool)",
+                pool_name,
+                pool_name
+            );
+        }
+        if res.order.iter().any(|o| o == pool_name) {
+            bail!(
+                "allocatable pool '{}' must not appear in [resources].order (list concrete members instead)",
+                pool_name
+            );
+        }
+        if pool.members.is_empty() {
+            bail!(
+                "allocatable pool '{}' must define at least one member in `members`",
+                pool_name
+            );
+        }
+        if let Some(ref env_name) = pool.export_env {
+            if !is_valid_env_var_name(env_name) {
+                bail!(
+                    "allocatable pool '{}' has invalid export_env {:?} (must be a valid shell identifier)",
+                    pool_name,
+                    env_name
+                );
+            }
+        }
+        if let Some(ref env_name) = pool.export_locks_env {
+            if !is_valid_env_var_name(env_name) {
+                bail!(
+                    "allocatable pool '{}' has invalid export_locks_env {:?} (must be a valid shell identifier)",
+                    pool_name,
+                    env_name
+                );
+            }
+        }
+        let mut seen_members = std::collections::BTreeSet::new();
+        for m in &pool.members {
+            if m.trim().is_empty() || m != m.trim() || m.contains(':') {
+                bail!(
+                    "allocatable pool '{}' has invalid member name {:?}",
+                    pool_name,
+                    m
+                );
+            }
+            if !seen_members.insert(m.clone()) {
+                bail!(
+                    "allocatable pool '{}' lists duplicate member '{}'",
+                    pool_name,
+                    m
+                );
+            }
+            if !res.definitions.contains_key(m) {
+                bail!(
+                    "allocatable pool '{}' references undefined member '{}' (missing [resources.definitions.{}])",
+                    pool_name,
+                    m,
+                    m
+                );
+            }
+            if let Some(prev) = claimed_concrete.insert(m.clone(), format!("pool '{pool_name}' member")) {
+                bail!(
+                    "concrete resource '{}' is claimed by both {} and pool '{}' member (allocatable pools must be disjoint)",
+                    m,
+                    prev,
+                    pool_name
+                );
+            }
+        }
+        for (owner_member, companions) in &pool.member_companions {
+            if !seen_members.contains(owner_member) {
+                bail!(
+                    "allocatable pool '{}' member_companions key '{}' is not in pool.members",
+                    pool_name,
+                    owner_member
+                );
+            }
+            let mut seen_comps = std::collections::BTreeSet::new();
+            for comp in companions {
+                if comp.trim().is_empty() || comp != comp.trim() || comp.contains(':') {
+                    bail!(
+                        "allocatable pool '{}' member '{}' has invalid companion {:?}",
+                        pool_name,
+                        owner_member,
+                        comp
+                    );
+                }
+                if !seen_comps.insert(comp.clone()) {
+                    bail!(
+                        "allocatable pool '{}' member '{}' lists duplicate companion '{}'",
+                        pool_name,
+                        owner_member,
+                        comp
+                    );
+                }
+                if !res.definitions.contains_key(comp) {
+                    bail!(
+                        "allocatable pool '{}' member '{}' references undefined companion '{}' (missing [resources.definitions.{}])",
+                        pool_name,
+                        owner_member,
+                        comp,
+                        comp
+                    );
+                }
+                if let Some(prev) = claimed_concrete.insert(
+                    comp.clone(),
+                    format!("pool '{pool_name}' companion of '{owner_member}'"),
+                ) {
+                    bail!(
+                        "concrete resource '{}' is claimed by both {} and pool '{}' companion of '{}' (allocatable pool members and companions must be disjoint)",
+                        comp,
+                        prev,
+                        pool_name,
+                        owner_member
+                    );
+                }
+            }
+        }
+        let mut seen_legacy = std::collections::BTreeSet::new();
+        for lm in &pool.legacy_bare_members {
+            if !seen_legacy.insert(lm.clone()) {
+                bail!(
+                    "allocatable pool '{}' lists duplicate legacy_bare_members entry '{}'",
+                    pool_name,
+                    lm
+                );
+            }
+            if !seen_members.contains(lm) {
+                bail!(
+                    "allocatable pool '{}' legacy_bare_members entry '{}' is not in pool.members",
+                    pool_name,
+                    lm
                 );
             }
         }

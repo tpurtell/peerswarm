@@ -390,6 +390,8 @@ pub struct ResourceTicket {
     #[serde(default)]
     pub no_backfill: bool,
     pub resources: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub granted_resources: Option<Vec<String>>,
     pub exclusive: bool,
     pub is_gate: bool,
     pub state: String,

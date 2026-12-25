@@ -4298,18 +4298,32 @@ function updateLeaseCountdowns() {
 function leaseRow(r) {
   const holders = r.holders || [], queued = r.queued || [];
   const g = gpuForResource(r.name);
+  const drainBadge = r.drain_state ? tag(`${r.drain_state}${r.drain_reason ? ': ' + r.drain_reason : ''}`, 'p0') : '';
   const hold = (h) => { const id = leasePeer(h); return `${id ? pn(id) : `<b>${esc(h.owner)}</b>`} <span data-lease-since="${esc(h.granted_at || '')}" data-lease-until="${h.release_by_epoch ? esc(String(h.release_by_epoch)) : ''}">${formatLeaseTiming(h.granted_at, h.release_by_epoch, false)}</span>`; };
   const head = `<div class="xp-main">
       <div class="meta nowrap"><b class="t1 mono" style="font-size:15.5px">${esc(r.name)}</b>${pill(r.held_slots > 0 ? 'info' : '', r.held_slots > 0 ? `${r.held_slots}/${r.capacity} held` : 'free')}
-        ${queued.length ? tag(`${queued.length} waiting`, 'p1') : ''}<span class="spacer"></span>${g ? `<span class="num">${Math.round(g.util_pct || 0)}% GPU</span>` : ''}</div>
+        ${drainBadge}${queued.length ? tag(`${queued.length} waiting`, 'p1') : ''}<span class="spacer"></span>${g ? `<span class="num">${Math.round(g.util_pct || 0)}% GPU</span>` : ''}</div>
       ${holders.length ? `<div class="meta" style="font-size:14.5px;color:var(--tx2)">${hold(holders[0])}${holders.length > 1 ? ` <span>+${holders.length - 1} more</span>` : ''}</div>${holderHtml(holders[0], [r.name], true)}` : `<div class="t3 clamp1">${esc(r.description || '')}</div>`}
     </div>`;
   const cmd = (h) => h.command ? `<div class="t3 mono" style="font-size:12px;max-height:56px;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere" data-copy="${esc(h.command)}">${esc(h.command)}</div>` : '';
   const body = `<div class="t2">${esc(r.description || '')}</div>
+    ${r.drain_state ? `<div class="t2">${tag(r.drain_state, 'p0')} ${esc(r.drain_reason || '')}${r.drained_by ? ` (by ${esc(r.drained_by)})` : ''}</div>` : ''}
     ${holders.map(h => `<div style="display:flex;flex-direction:column;gap:6px"><div class="meta" style="font-size:14.5px;color:var(--tx2)">Held by ${hold(h)}${h.exclusive ? tag('exclusive', 'p1') : ''}${h.is_gate ? tag('gate') : ''}</div>${holderHtml(h, [r.name])}${cmd(h)}</div>`).join('')}
     ${queued.length ? `<div class="t3" style="font-weight:700;text-transform:uppercase;letter-spacing:.05em">Waiting</div>` + queued.map((q, i) => { const id = leasePeer(q);
-      return `<div class="meta" style="font-size:14.5px;color:var(--tx2)"><span class="mono">${i + 1}.</span>${id ? pn(id) : `<b>${esc(q.owner)}</b>`}<span data-lease-wait="${esc(q.created_at || '')}">waited ${fmtDuration(q.created_at)}</span>${q.max_run_secs ? `<span>· runs up to ${fmtSecs(q.max_run_secs)}</span>` : ''}${(q.resources || []).length > 1 ? `<span>· wants ${esc(q.resources.join(' + '))}</span>` : ''}</div>${holderHtml(q, q.resources || [r.name])}`; }).join('') : ''}`;
+      return `<div class="meta" style="font-size:14.5px;color:var(--tx2)"><span class="mono">${i + 1}.</span>${id ? pn(id) : `<b>${esc(q.owner)}</b>`}<span data-lease-wait="${esc(q.created_at || '')}">waited ${fmtDuration(q.created_at)}</span>${q.max_run_secs ? `<span>· runs up to ${fmtSecs(q.max_run_secs)}</span>` : ''}${(q.resources || []).length > 1 ? `<span>· wants ${esc(q.resources.join(' + '))}</span>` : ''}${q.infeasible_reason ? tag('INFEASIBLE: ' + q.infeasible_reason, 'p0') : ''}</div>${holderHtml(q, q.resources || [r.name])}`; }).join('') : ''}`;
   return `<div id="lease-${esc(r.name)}">${xp('lease:' + r.name, head, body)}</div>`;
+}
+function poolSummaryRow(p) {
+  const free = (p.free_members || []).length, elig = (p.eligible_members || []).length, total = (p.members || []).length;
+  const queued = p.queued || [];
+  const head = `<div class="xp-main">
+      <div class="meta nowrap"><b class="t1 mono" style="font-size:15.5px">pool:${esc(p.name)}</b>${pill(free > 0 ? 'good' : 'info', `${free}/${elig} free (${total} total)`)}${queued.length ? tag(`${queued.length} waiting`, 'p1') : ''}${(p.drained_members || []).length ? tag(`${p.drained_members.length} drained`, 'p0') : ''}${(p.dead_fenced_members || []).length ? tag(`${p.dead_fenced_members.length} fenced`, 'p0') : ''}</div>
+      <div class="t3 clamp1">members: ${esc((p.members || []).join(', '))}</div>
+    </div>`;
+  const body = `<div class="t2">free: ${esc((p.free_members || []).join(', ') || 'none')} · eligible: ${esc((p.eligible_members || []).join(', ') || 'none')}${(p.drained_members || []).length ? ` · drained: ${esc(p.drained_members.join(', '))}` : ''}${(p.dead_fenced_members || []).length ? ` · dead-fenced: ${esc(p.dead_fenced_members.join(', '))}` : ''}</div>
+    ${queued.length ? `<div class="t3" style="font-weight:700;text-transform:uppercase;letter-spacing:.05em">Pool Queue</div>` + queued.map((q, i) => { const id = leasePeer(q);
+      return `<div class="meta" style="font-size:14.5px;color:var(--tx2)"><span class="mono">${i + 1}.</span>${id ? pn(id) : `<b>${esc(q.owner)}</b>`}<span class="mono">${esc((q.resources || []).join('+'))}</span><span data-lease-wait="${esc(q.created_at || '')}">waited ${fmtDuration(q.created_at)}</span>${q.infeasible_reason ? tag('INFEASIBLE: ' + q.infeasible_reason, 'p0') : ''}</div>`; }).join('') : ''}`;
+  return `<div id="pool-${esc(p.name)}">${xp('pool:' + p.name, head, body)}</div>`;
 }
 function jobRow(j, noPeer) {
   const n = smNorm(getSummary('job', j.id));
@@ -4453,7 +4467,9 @@ function renderHw() {
     if (UI.tab === 'hw') drawGpuChart();
   } else if (seg === 'leases') {
     put('leaseSort', sortChip('leases'));
-    put('leasesList', sorted('leases', SNAP.resources?.resources || []).map(leaseRow).join('') || '<div class="empty">No resources configured.</div>');
+    const poolHtml = (SNAP.resources?.pools || []).map(poolSummaryRow).join('');
+    const resHtml = sorted('leases', SNAP.resources?.resources || []).map(leaseRow).join('');
+    put('leasesList', (poolHtml + resHtml) || '<div class="empty">No resources configured.</div>');
   } else if (seg === 'jobs') {
     const jobs = SNAP.jobs || [];
     const rc = cap('job.retry_chain'), c = rc ? retryCounts(jobs) : null;

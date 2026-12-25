@@ -524,6 +524,7 @@ fn swarm576_pr2_contract_host_projection_keeps_independent_fenced_holders() {
         release_by_epoch: None,
         fenced_job_id: fence,
         fence_reason: None,
+        granted_resources: None,
         holder: LeaseHolderAttribution {
             kind: "unknown".into(),
             job_id: None,
@@ -549,13 +550,19 @@ fn swarm576_pr2_contract_host_projection_keeps_independent_fenced_holders() {
         holders: vec![h],
         queued: vec![],
         hol_blocked: None,
+        drain_state: None,
+        drain_reason: None,
+        drained_by: None,
+        drained_at: None,
     };
     let status = ResourceStatusReport {
         reaped: 0,
+        pools_active: false,
         resources: vec![
             entry("sparks", "raptor", holder(1, Some(101), None, false)),
             entry("maxq", "maxq", holder(2, None, Some(202), true)),
         ],
+        pools: vec![],
     };
     let project = |opts: &ExclusiveHostsOptions| {
         exclusive_hosts_from_status(&ws, &status, opts, "2026-12-10T14:00:00Z".into())

@@ -1,11 +1,12 @@
 //! Best-effort cleanup of canonical job-owned ephemeral containers (PR1).
 //! No resource fence or release semantics are changed here. Observing absent
 //! containers cannot prove an unsettled Docker launch will never complete.
-use crate::config::Workspace;
+use crate::config::{parse_pool_count_token, Workspace};
 use crate::exclusive_hosts::resource_covered_hosts;
 use crate::proc_util::is_process_alive;
 use crate::resource::{
-    is_provisional_teardown_fence, is_ticket_fenced, resource_requires_fail_closed_teardown,
+    is_provisional_teardown_fence, is_ticket_fenced,
+    workspace_resource_requires_fail_closed_teardown,
 };
 use crate::{db, jobs, tmux::shell_quote};
 use sha2::{Digest, Sha256};
@@ -254,7 +255,7 @@ struct HeldTicket {
     fence_reason: Option<String>,
 }
 
-fn is_held_ticket_active(t: &HeldTicket) -> bool {
+fn is_held_ticket_active(ws: &Workspace, t: &HeldTicket) -> bool {
     if is_process_alive(t.pid, t.pid_start_ticks) {
         return true;
     }
@@ -262,7 +263,7 @@ fn is_held_ticket_active(t: &HeldTicket) -> bool {
         return t
             .resources
             .iter()
-            .any(|r| resource_requires_fail_closed_teardown(r));
+            .any(|r| workspace_resource_requires_fail_closed_teardown(ws, r));
     }
     is_ticket_fenced(t.fenced_job_id, t.fence_reason.as_deref())
 }
@@ -331,7 +332,10 @@ fn load_held_tickets(
             match serde_json::from_str::<Vec<String>>(&json) {
                 Ok(parsed) => {
                     for r in parsed.into_iter().map(|s| s.trim().to_string()) {
-                        if !r.is_empty() && !resources.contains(&r) {
+                        if !r.is_empty()
+                            && parse_pool_count_token(&r).is_none()
+                            && !resources.contains(&r)
+                        {
                             resources.push(r);
                         }
                     }
@@ -386,7 +390,10 @@ fn host_exclusive_lock(
         );
     }
 
-    let active: Vec<HeldTicket> = by_seq.into_values().filter(is_held_ticket_active).collect();
+    let active: Vec<HeldTicket> = by_seq
+        .into_values()
+        .filter(|t| is_held_ticket_active(ws, t))
+        .collect();
     if active.is_empty() {
         return HostLockState::Free;
     }

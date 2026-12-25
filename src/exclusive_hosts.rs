@@ -7,7 +7,7 @@
 //! every host is in use). Reads the lease tables through [`resource_status`], which reaps dead
 //! tickets exactly as `peerswarm resource status` does; nothing else is written.
 
-use crate::config::Workspace;
+use crate::config::{parse_pool_count_token, Workspace};
 use crate::models::now_iso;
 use crate::resource::{local_coordinator_host_label, resource_status, LeaseHolderAttribution, ResourceStatusReport};
 use anyhow::Result;
@@ -83,6 +83,9 @@ struct TicketView {
     held: bool,
     exclusive: bool,
     resources: Vec<String>,
+    /// Multi-slot (`capacity > 1`) resources where this held ticket owns ALL `capacity` slots
+    /// (e.g. `sparks:8` acquiring all 3/3 slots on `kakapo` with `exclusive_members = true`).
+    full_cap_resources: Vec<String>,
     owner: String,
     attribution: LeaseHolderAttribution,
     job_ids: Vec<i64>,
@@ -215,6 +218,7 @@ fn collect_tickets(rep: &ResourceStatusReport) -> Vec<TicketView> {
                 held: true,
                 exclusive: h.exclusive,
                 resources: Vec::new(),
+                full_cap_resources: Vec::new(),
                 owner: h.owner.clone(),
                 attribution: h.holder.clone(),
                 job_ids: Vec::new(),
@@ -223,6 +227,12 @@ fn collect_tickets(rep: &ResourceStatusReport) -> Vec<TicketView> {
             });
             if !t.resources.contains(&entry.name) {
                 t.resources.push(entry.name.clone());
+            }
+            if entry.capacity > 1
+                && h.slots.len() >= entry.capacity
+                && !t.full_cap_resources.contains(&entry.name)
+            {
+                t.full_cap_resources.push(entry.name.clone());
             }
             if !h.command.trim().is_empty() {
                 let src = CommandSource { command: h.command.clone(), workdir: None };
@@ -242,6 +252,7 @@ fn collect_tickets(rep: &ResourceStatusReport) -> Vec<TicketView> {
                 held: false,
                 exclusive: q.exclusive,
                 resources: q.resources.clone(),
+                full_cap_resources: Vec::new(),
                 owner: q.owner.clone(),
                 attribution: q.holder.clone(),
                 job_ids: Vec::new(),
@@ -1238,7 +1249,21 @@ fn evaluate_exclusive_hosts(
     // (rank, seq, lock) candidates that put every host in use.
     let mut global: Vec<(u8, i64, String)> = Vec::new();
     for t in &tickets {
-        let unmapped: Vec<String> = t.resources.iter().filter(|r| map.covered(r).is_empty()).cloned().collect();
+        let unmapped: Vec<String> = t
+            .resources
+            .iter()
+            .filter(|r| {
+                // Counted pool tokens (`gpu:1`, `sparks:2`, ...) are mapped via `rep.pools`, not
+                // unmapped concrete locks.
+                if let Some((pool_name, _)) = parse_pool_count_token(r) {
+                    if ws.allocatable_pool(pool_name).is_some() {
+                        return false;
+                    }
+                }
+                map.covered(r).is_empty()
+            })
+            .cloned()
+            .collect();
         if unmapped.is_empty() {
             continue;
         }
@@ -1257,6 +1282,63 @@ fn evaluate_exclusive_hosts(
     }
     let unmapped_exclusive = !global.is_empty();
 
+    // Queued `<pool>:<N>` saturation map (#1285): queued pool count requests mark eligible pool
+    // member hosts as busy (`REASON_SERVING_LOCK_QUEUED`) ONLY when
+    // `|F_all(P)| <= Σ feasible_queued_demand(P)` (and `feasible_queued_demand > 0`), respecting
+    // `opts.ignore_tickets` and `opts.ignore_jobs`.
+    let mut saturated_pool_host_blocks: BTreeMap<String, Vec<(i64, String, Option<String>)>> =
+        BTreeMap::new();
+    for pool_summary in &rep.pools {
+        let mut effective_demand: usize = 0;
+        let mut first_feasible: Option<&crate::resource::QueueSummary> = None;
+        for q in &pool_summary.queued {
+            if q.infeasible_reason.is_some() {
+                continue;
+            }
+            if opts.ignore_tickets.contains(&q.seq) {
+                continue;
+            }
+            if [q.job_id, q.holder.job_id]
+                .into_iter()
+                .flatten()
+                .any(|jid| opts.ignore_jobs.contains(&jid))
+            {
+                continue;
+            }
+            let (_, p_counts) = ws.parse_ticket_tokens(&q.resources);
+            let cnt = p_counts.get(&pool_summary.name).copied().unwrap_or(0);
+            if cnt == 0 {
+                continue;
+            }
+            effective_demand = effective_demand.saturating_add(cnt);
+            if first_feasible.is_none() {
+                first_feasible = Some(q);
+            }
+        }
+        if effective_demand == 0 || pool_summary.free_members.len() > effective_demand {
+            continue;
+        }
+        let Some(q) = first_feasible else {
+            continue;
+        };
+        let label = {
+            let trimmed = q.owner.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.chars().take(HOLDER_MAX_CHARS).collect::<String>())
+            }
+        };
+        for member in &pool_summary.eligible_members {
+            for covered_host in map.covered(member) {
+                saturated_pool_host_blocks
+                    .entry(covered_host.clone())
+                    .or_default()
+                    .push((q.seq, pool_summary.name.clone(), label.clone()));
+            }
+        }
+    }
+
     let mut hosts = BTreeMap::new();
     for host in &map.hosts {
         let shared_lock = map.shared_lock(ws, host);
@@ -1268,7 +1350,9 @@ fn evaluate_exclusive_hosts(
         let mut cands = global.clone();
         for t in &tickets {
             for r in &t.resources {
-                let reason = if t.exclusive && map.covered(r).iter().any(|h| h == host) {
+                let reason = if (t.exclusive || (t.held && t.full_cap_resources.contains(r)))
+                    && map.covered(r).iter().any(|h| h == host)
+                {
                     if t.held { REASON_EXCLUSIVE_HELD } else { REASON_EXCLUSIVE_QUEUED }
                 } else if serving.contains(&r.as_str()) {
                     if r == "sparks" {
@@ -1283,6 +1367,11 @@ fn evaluate_exclusive_hosts(
                     continue;
                 };
                 cands.push((reason_rank(reason), t.seq, r.clone()));
+            }
+        }
+        if let Some(pool_blocks) = saturated_pool_host_blocks.get(host) {
+            for (seq, pool_name, _) in pool_blocks {
+                cands.push((reason_rank(REASON_SERVING_LOCK_QUEUED), *seq, pool_name.clone()));
             }
         }
         let winner = cands.iter().min_by_key(|(rank, seq, _)| (*rank, *seq)).cloned();
@@ -1302,7 +1391,16 @@ fn evaluate_exclusive_hosts(
                     3 => REASON_EXCLUSIVE_QUEUED,
                     _ => REASON_SERVING_LOCK_QUEUED,
                 };
-                let holder = tickets.iter().find(|t| t.seq == seq).and_then(holder_label);
+                let holder = tickets
+                    .iter()
+                    .find(|t| t.seq == seq)
+                    .and_then(holder_label)
+                    .or_else(|| {
+                        saturated_pool_host_blocks
+                            .get(host)
+                            .and_then(|v| v.iter().find(|(s, _, _)| *s == seq))
+                            .and_then(|(_, _, h)| h.clone())
+                    });
                 (Some(reason.to_string()), holder, Some(seq))
             }
             None => (None, None, None),

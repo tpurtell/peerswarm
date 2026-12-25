@@ -3854,7 +3854,9 @@ fn change_fingerprint(conn: &Connection) -> String {
                 (SELECT COUNT(*) || ':' || COALESCE(MAX(updated_at), '') FROM operator_asks) || '/' ||
                 (SELECT COUNT(*) || ':' || COALESCE(MAX(id), 0) || ':' || COUNT(finished_at) || ':' || COALESCE(MAX(finished_at), '') || ':' ||
                         COALESCE(SUM(status = 'running'), 0) || ':' || COALESCE(SUM(status = 'queued'), 0) FROM jobs) || '/' ||
-                (SELECT COALESCE(MAX(seq), 0) || ':' || COUNT(granted_at) || ':' || COUNT(released_at) FROM resource_tickets)",
+                (SELECT COALESCE(MAX(seq), 0) || ':' || COUNT(granted_at) || ':' || COUNT(released_at) FROM resource_tickets) || '/' ||
+                (SELECT COUNT(*) || ':' || COALESCE(MAX(drained_at), '') FROM resource_drains) || '/' ||
+                (SELECT COALESCE(value, '') FROM schema_meta WHERE key = 'pools_active')",
         [],
         |r| r.get::<_, String>(0),
     )
@@ -5788,7 +5790,7 @@ pub fn build_replay_json(ws: &Workspace, hours: f64) -> Result<String> {
     // 6. Resource ticket grants/releases
     {
         let mut stmt = conn.prepare(
-            "SELECT seq, resources_json, owner, state, created_at, granted_at, released_at
+            "SELECT seq, COALESCE(granted_resources_json, resources_json), owner, state, created_at, granted_at, released_at
              FROM resource_tickets
              WHERE created_at >= ?1 OR granted_at >= ?1 OR released_at >= ?1
              ORDER BY seq ASC LIMIT 400",

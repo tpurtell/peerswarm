@@ -23,7 +23,7 @@ pub use crate::host_gc::{InUse, Launch};
 pub fn launch_job(ws: &Workspace, conn: &Connection, name: &str, command: Vec<String>, max_run: u64) -> Result<i64> {
     let args = crate::jobs::RunJobArgs {
         name: name.to_string(), peer_id: None, host: None, lane: None, colab: None, item_id: None,
-        workdir: Some(ws.repo_root.clone()), locks: Vec::new(), exclusive: false, wait: None, max_run: Some(max_run),
+        workdir: Some(ws.repo_root.clone()), locks: Vec::new(), exclusive: false, wait_fenced: false, allow_drained: false, wait: None, max_run: Some(max_run),
         brief_path: None, notify_master: false, sync: false, sync_slug: None, retried_from_job_id: None, command,
     };
     Ok(crate::jobs::run_job(ws, conn, args)?.id)

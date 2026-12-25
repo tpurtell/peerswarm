@@ -1156,6 +1156,46 @@ pub enum ResourceCmd {
         #[arg(long)]
         force: bool,
     },
+    /// Atomically enable or disable unified count-based resource pool mode (`schema_meta['pools_active']`)
+    PoolMode {
+        #[command(subcommand)]
+        cmd: PoolModeCmd,
+    },
+    /// Mark any resource (pool member or standalone host like `maxq`) as draining/drained
+    Drain {
+        resource: String,
+        #[arg(long)]
+        reason: String,
+        /// Actor label (defaults to PEERSWARM_PEER or USER)
+        #[arg(long)]
+        by: Option<String>,
+    },
+    /// Clear drain state on a resource and re-enable new grants immediately
+    Undrain {
+        resource: String,
+        /// Actor label (defaults to PEERSWARM_PEER or USER)
+        #[arg(long)]
+        by: Option<String>,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum PoolModeCmd {
+    /// Atomically flip `pools_active` to `'1'` (verifying 0 conflicting legacy sparks / pre-v30 queued tickets and applying optional initial `--drain <res>:<reason>` entries in one transaction)
+    Enable {
+        /// Initial drain spec(s) in `<resource>:<reason>` format (repeatable)
+        #[arg(long = "drain")]
+        drains: Vec<String>,
+        /// Actor label (defaults to PEERSWARM_PEER or USER)
+        #[arg(long)]
+        by: Option<String>,
+    },
+    /// Atomically flip `pools_active` back to `'0'` (verifying 0 active pool-count or concrete `ostrich..kiwi` tickets)
+    Disable {
+        /// Actor label (defaults to PEERSWARM_PEER or USER)
+        #[arg(long)]
+        by: Option<String>,
+    },
 }
 
 #[derive(Debug, Args)]
@@ -1205,6 +1245,12 @@ pub struct ResourceExecArgs {
     /// Optional nice increment applied to child process (e.g. 19 for CPU builds)
     #[arg(long)]
     pub nice: Option<i32>,
+    /// Allow enqueuing a currently infeasible pool request (waiting for undrain/unfence rather than rejecting at enqueue)
+    #[arg(long)]
+    pub wait_fenced: bool,
+    /// Allow acquiring an explicitly pinned drained resource for maintenance jobs
+    #[arg(long)]
+    pub allow_drained: bool,
     /// Command and arguments to execute while holding the resource(s)
     #[arg(last = true, required = true)]
     pub command: Vec<String>,
@@ -1251,6 +1297,12 @@ pub struct ResourceHoldArgs {
     /// Optional git SHA recorded on the lease ticket (§9.4)
     #[arg(long)]
     pub sha: Option<String>,
+    /// Allow enqueuing a currently infeasible pool request (waiting for undrain/unfence rather than rejecting at enqueue)
+    #[arg(long)]
+    pub wait_fenced: bool,
+    /// Allow acquiring an explicitly pinned drained resource for maintenance jobs
+    #[arg(long)]
+    pub allow_drained: bool,
 }
 
 #[derive(Debug, Subcommand)]
@@ -1514,6 +1566,12 @@ pub enum JobCmd {
         /// Acquire counting locks exclusively
         #[arg(long)]
         exclusive: bool,
+        /// Allow enqueuing a currently infeasible pool request (waiting for undrain/unfence)
+        #[arg(long)]
+        wait_fenced: bool,
+        /// Allow acquiring an explicitly pinned drained resource for maintenance jobs
+        #[arg(long)]
+        allow_drained: bool,
         /// Maximum seconds to queue for --locks (default 86400; max 315360000; 0 means try once, exit 75 on timeout)
         #[arg(long, requires = "locks")]
         wait: Option<u64>,

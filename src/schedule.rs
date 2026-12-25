@@ -1003,6 +1003,13 @@ pub fn gpu_spark_backlog_locks(ws: &Workspace) -> std::collections::BTreeSet<Str
         .filter(|n| is_local_rtx_lock_name(n))
         .collect();
     set.extend(spark_lock_names(ws));
+    // Include allocatable pool names (`gpu`, `sparks`, etc.) whose members overlap GPU/Spark locks
+    // so `<pool>:<N>` tokens (`gpu:1`, `sparks:2`, ...) are counted in the GPU/Spark backlog.
+    for (pool_name, pool) in ws.allocatable_pools() {
+        if pool.members.iter().any(|m| set.contains(m) || is_local_rtx_lock_name(m)) {
+            set.insert(pool_name.clone());
+        }
+    }
     set
 }
 
@@ -1018,14 +1025,22 @@ pub fn is_gpu_spark_backlog_ticket(
     locks.iter().any(|l| is_gpu_spark_lock(l, gpu_spark_locks))
 }
 
-/// Whether one lock name is a GPU/Spark backlog lock (any `gpuN`, registered or not, counts).
+/// Whether one lock name is a GPU/Spark backlog lock (any `gpuN`, registered or not, plus
+/// `<pool>:<N>` pool tokens like `gpu:1` or `sparks:2`, counts).
 pub fn is_gpu_spark_lock(lock: &str, gpu_spark_locks: &std::collections::BTreeSet<String>) -> bool {
-    gpu_spark_locks.contains(lock) || is_local_rtx_lock_name(lock)
+    if gpu_spark_locks.contains(lock) || is_local_rtx_lock_name(lock) {
+        return true;
+    }
+    if let Some((pool_name, _)) = crate::config::parse_pool_count_token(lock) {
+        return gpu_spark_locks.contains(pool_name)
+            || matches!(pool_name, "gpu" | "sparks");
+    }
+    false
 }
 
 /// Read-only snapshot of live RTX (`gpu0`/`gpu1`) and Sparks/off-grid Spark lock headroom.
 pub fn live_hardware_availability(ws: &Workspace, conn: &Connection) -> LiveHardwareAvailability {
-    use std::collections::HashMap;
+    use std::collections::{HashMap, HashSet};
 
     let mut held_by_res: HashMap<String, usize> = HashMap::new();
     if let Ok(mut stmt) = conn.prepare(
@@ -1038,15 +1053,69 @@ pub fn live_hardware_availability(ws: &Workspace, conn: &Connection) -> LiveHard
         }
     }
 
+    let drains = crate::resource::load_drains(conn).unwrap_or_default();
+    let mut dead_fenced: HashSet<String> = HashSet::new();
+    if let Ok(mut stmt) = conn.prepare(
+        "SELECT DISTINCT a.resource, t.pid, t.pid_start_ticks, t.fenced_job_id, t.fence_reason
+           FROM resource_tickets t
+           JOIN resource_allocations a ON a.ticket_seq = t.seq
+          WHERE t.state = 'held'",
+    ) {
+        if let Ok(rows) = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, i64>(1)?,
+                r.get::<_, i64>(2)?,
+                r.get::<_, Option<i64>>(3)?,
+                r.get::<_, Option<String>>(4)?,
+            ))
+        }) {
+            for (res, pid, ticks, fenced_job_id, fence_reason) in rows.flatten() {
+                let hard_reason = fence_reason.as_deref().is_some_and(|s| {
+                    let tr = s.trim();
+                    !tr.is_empty() && tr != "teardown in progress"
+                });
+                let dead_fenced_row = hard_reason
+                    || (crate::resource::is_ticket_fenced(fenced_job_id, fence_reason.as_deref())
+                        && !crate::proc_util::is_process_alive(pid, ticks));
+                if dead_fenced_row {
+                    dead_fenced.insert(res);
+                }
+            }
+        }
+    }
+
     let mut queued_by_res: HashMap<String, usize> = HashMap::new();
+    let mut queued_pool_demand: HashMap<String, usize> = HashMap::new();
+    let mut queued_pool_tickets: HashMap<String, usize> = HashMap::new();
     if let Ok(mut stmt) = conn.prepare(
         "SELECT resources_json FROM resource_tickets WHERE state = 'queued'",
     ) {
         if let Ok(rows) = stmt.query_map([], |r| r.get::<_, String>(0)) {
             for raw in rows.flatten() {
                 if let Ok(locks) = serde_json::from_str::<Vec<String>>(&raw) {
+                    let feasible = crate::resource::check_ticket_feasibility(
+                        ws,
+                        &locks,
+                        false,
+                        &drains,
+                        &dead_fenced,
+                    )
+                    .is_ok();
                     for lock in locks {
-                        *queued_by_res.entry(lock).or_insert(0) += 1;
+                        if let Some((pool_name, cnt)) = crate::config::parse_pool_count_token(&lock)
+                        {
+                            *queued_pool_tickets
+                                .entry(pool_name.to_string())
+                                .or_insert(0) += 1;
+                            if feasible {
+                                *queued_pool_demand
+                                    .entry(pool_name.to_string())
+                                    .or_insert(0) += cnt;
+                            }
+                        } else if feasible {
+                            *queued_by_res.entry(lock).or_insert(0) += 1;
+                        }
                     }
                 }
             }
@@ -1082,14 +1151,23 @@ pub fn live_hardware_availability(ws: &Workspace, conn: &Connection) -> LiveHard
             let queued = *queued_by_res.get(name).unwrap_or(&0);
             avail.rtx_total += cap;
             avail.rtx_queued += queued;
-            if queued == 0 {
+            let unavailable = drains.contains_key(name) || dead_fenced.contains(name);
+            if !unavailable && queued == 0 {
                 avail.rtx_free += cap.saturating_sub(held);
-            } else if let Some(hol) = hol_map.get(name) {
-                if hol.bypass_free_slots == 0 {
-                    avail.hol_blocked.push(format_hol(name, hol));
+            } else if !unavailable {
+                if let Some(hol) = hol_map.get(name) {
+                    if hol.bypass_free_slots == 0 {
+                        avail.hol_blocked.push(format_hol(name, hol));
+                    }
                 }
             }
         }
+    }
+    if let Some(&gpu_q_tickets) = queued_pool_tickets.get("gpu") {
+        avail.rtx_queued += gpu_q_tickets;
+    }
+    if let Some(&gpu_q_demand) = queued_pool_demand.get("gpu") {
+        avail.rtx_free = avail.rtx_free.saturating_sub(gpu_q_demand);
     }
 
     if !spark_locks.is_empty() {
@@ -1104,14 +1182,31 @@ pub fn live_hardware_availability(ws: &Workspace, conn: &Connection) -> LiveHard
                 .unwrap_or(1);
             let held = *held_by_res.get(&name).unwrap_or(&0);
             let queued = *queued_by_res.get(&name).unwrap_or(&0);
-            if held < cap && queued == 0 {
+            let unavailable = drains.contains_key(&name) || dead_fenced.contains(&name);
+            if !unavailable && held < cap && queued == 0 {
                 avail.sparks_free_locks.push(name);
-            } else if let Some(hol) = hol_map.get(&name) {
-                if hol.bypass_free_slots == 0 {
-                    let tag = format_hol(&name, hol);
-                    if !avail.hol_blocked.contains(&tag) {
-                        avail.hol_blocked.push(tag);
+            } else if !unavailable {
+                if let Some(hol) = hol_map.get(&name) {
+                    if hol.bypass_free_slots == 0 {
+                        let tag = format_hol(&name, hol);
+                        if !avail.hol_blocked.contains(&tag) {
+                            avail.hol_blocked.push(tag);
+                        }
                     }
+                }
+            }
+        }
+        if let Some(&sparks_demand) = queued_pool_demand.get("sparks") {
+            if let Some(pool) = ws.allocatable_pool("sparks") {
+                let pool_free_cnt = avail
+                    .sparks_free_locks
+                    .iter()
+                    .filter(|m| pool.members.iter().any(|pm| pm == *m))
+                    .count();
+                if sparks_demand > 0 && pool_free_cnt <= sparks_demand {
+                    avail
+                        .sparks_free_locks
+                        .retain(|m| !pool.members.iter().any(|pm| pm == m));
                 }
             }
         }
