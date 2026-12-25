@@ -3467,7 +3467,8 @@ pub fn acquire_ticket_with_options_deadline(
     wait_fenced: bool,
     allow_drained: bool,
 ) -> Result<std::result::Result<GrantInfo, i32>> {
-    let parsed = ws.parse_resource_request(locks)?;
+    let mut active_ws: std::borrow::Cow<'_, Workspace> = std::borrow::Cow::Borrowed(ws);
+    let mut parsed = active_ws.parse_resource_request(locks)?;
     if exclusive && parsed.has_pool_counts() {
         let pool_toks: Vec<String> = parsed
             .pool_counts
@@ -3479,10 +3480,10 @@ pub fn acquire_ticket_with_options_deadline(
             pool_toks.join(", ")
         );
     }
-    let canonical = parsed.canonical_tokens.clone();
+    let mut canonical = parsed.canonical_tokens.clone();
     // Item #85 / Review #216 (I1): refuse multi-lock requests combining a pressure-checked
     // resource with any other lock BEFORE inserting any ticket row into SQLite.
-    validate_pressure_lock_combination(ws, &canonical)?;
+    validate_pressure_lock_combination(active_ws.as_ref(), &canonical)?;
     let (pid, ticks) = current_pid_and_ticks();
     let raw_job_id: Option<i64> = std::env::var("PEERSWARM_JOB_ID")
         .ok()
@@ -3550,12 +3551,12 @@ pub fn acquire_ticket_with_options_deadline(
                         );
                         return Ok(EnqueueTxOutcome::ExitCode(EXIT_WAIT_TIMEOUT));
                     }
-                    let reap_out = reap_dead_in_tx(ws, &tx)?;
+                    let reap_out = reap_dead_in_tx(active_ws.as_ref(), &tx)?;
                     // Check nesting BEFORE the pool mode fence (`claude #4651 I1`): nested
                     // requests inside an already-held lease take zero new slots and pass cleanly
                     // across the live Step 3b config/DB transition.
                     let (gate_seq, inherited, extra_legacy_aliases) =
-                        match check_nesting_in_tx(ws, &tx, &parsed, exclusive)? {
+                        match check_nesting_in_tx(active_ws.as_ref(), &tx, &parsed, exclusive)? {
                             NestCheck::Clean => (None, Vec::new(), Vec::new()),
                             NestCheck::Enclosed {
                                 gate_seq,
@@ -3573,7 +3574,7 @@ pub fn acquire_ticket_with_options_deadline(
                         // `pools_active=0` (without inserting a ticket!), fail closed immediately
                         // when stale old config encounters `pools_active=1`.
                         match check_pool_mode_fence_in_tx(
-                            ws,
+                            active_ws.as_ref(),
                             &tx,
                             &canonical,
                             &parsed.legacy_bare_aliases,
@@ -3599,7 +3600,7 @@ pub fn acquire_ticket_with_options_deadline(
                                         d.reason
                                     );
                                 }
-                                if let Some((pool_name, pool)) = ws.pool_for_member(res) {
+                                if let Some((pool_name, pool)) = active_ws.pool_for_member(res) {
                                     if parsed.pool_counts.contains_key(pool_name) {
                                         if let Some(comps) = pool.member_companions.get(res) {
                                             for c in comps {
@@ -3619,7 +3620,7 @@ pub fn acquire_ticket_with_options_deadline(
                         }
                         if parsed.has_pool_counts() {
                             if let Err(reason) = check_ticket_feasibility(
-                                ws,
+                                active_ws.as_ref(),
                                 &canonical,
                                 exclusive,
                                 allow_drained,
@@ -3716,7 +3717,7 @@ pub fn acquire_ticket_with_options_deadline(
                     extra_legacy_aliases,
                     orphaned_fences,
                 }) => {
-                    emit_orphaned_teardown_fence_alerts(ws, conn, &orphaned_fences);
+                    emit_orphaned_teardown_fence_alerts(active_ws.as_ref(), conn, &orphaned_fences);
                     let mut merged_aliases = parsed.legacy_bare_aliases.clone();
                     for a in extra_legacy_aliases {
                         if !merged_aliases.contains(&a) {
@@ -3726,7 +3727,7 @@ pub fn acquire_ticket_with_options_deadline(
                     break (seq, gate_seq, inherited, merged_aliases);
                 }
                 Ok(EnqueueTxOutcome::WaitForPoolModeEnable { orphaned_fences }) => {
-                    emit_orphaned_teardown_fence_alerts(ws, conn, &orphaned_fences);
+                    emit_orphaned_teardown_fence_alerts(active_ws.as_ref(), conn, &orphaned_fences);
                     let sig = RECEIVED_SIGNAL.load(Ordering::SeqCst);
                     if sig != 0 {
                         return Ok(Err(128 + sig));
@@ -3749,9 +3750,103 @@ pub fn acquire_ticket_with_options_deadline(
                             canonical
                         );
                     }
-                    let sleep_dur = remaining.min(Duration::from_millis(250));
-                    if !sleep_dur.is_zero() {
-                        sleep_interruptible(sleep_dur);
+                    // Poll read-only until either `schema_meta['pools_active']` flips to `'1'`
+                    // (zero `BEGIN IMMEDIATE` write locks while waiting!) OR `peerswarm.toml` is
+                    // reverted back to legacy mode on disk (`claude #4658`).
+                    const POOL_WAIT_CONFIG_RELOAD_INTERVAL: Duration = Duration::from_millis(500);
+                    let mut last_cfg_reload = Instant::now();
+                    let mut reload_err_count: u32 = 0;
+                    loop {
+                        let sig = RECEIVED_SIGNAL.load(Ordering::SeqCst);
+                        if sig != 0 {
+                            return Ok(Err(128 + sig));
+                        }
+                        let rem = deadline.saturating_duration_since(Instant::now());
+                        if rem.is_zero() {
+                            eprintln!(
+                                "peerswarm resource: timed out after {}s waiting for pool mode enable (pools_active=0) for {:?}",
+                                wait_secs, canonical
+                            );
+                            return Ok(Err(EXIT_WAIT_TIMEOUT));
+                        }
+                        let sleep_dur = rem.min(Duration::from_millis(250));
+                        if !sleep_dur.is_zero() {
+                            sleep_interruptible(sleep_dur);
+                        }
+                        let sig = RECEIVED_SIGNAL.load(Ordering::SeqCst);
+                        if sig != 0 {
+                            return Ok(Err(128 + sig));
+                        }
+                        let rem_after = deadline.saturating_duration_since(Instant::now());
+                        if rem_after.is_zero() {
+                            eprintln!(
+                                "peerswarm resource: timed out after {}s waiting for pool mode enable (pools_active=0) for {:?}",
+                                wait_secs, canonical
+                            );
+                            return Ok(Err(EXIT_WAIT_TIMEOUT));
+                        }
+                        let active_check = {
+                            let mut busy_guard =
+                                crate::db::BusyTimeoutGuard::clamp(conn, rem_after);
+                            db_pools_active(busy_guard.conn())
+                        };
+                        match active_check {
+                            Ok(true) => break,
+                            Ok(false) => {}
+                            Err(err) if crate::db::is_sqlite_busy_or_locked(&err) => {}
+                            Err(err) => return Err(err),
+                        }
+                        if last_cfg_reload.elapsed() >= POOL_WAIT_CONFIG_RELOAD_INTERVAL {
+                            last_cfg_reload = Instant::now();
+                            match Workspace::load_from_root_with_state_dir(
+                                active_ws.repo_root.clone(),
+                                Some(active_ws.state_dir.clone()),
+                            ) {
+                                Ok(reloaded_ws) => {
+                                    reload_err_count = 0;
+                                    if !reloaded_ws.config_pools_active() {
+                                        let new_parsed =
+                                            reloaded_ws.parse_resource_request(locks)?;
+                                        if exclusive && new_parsed.has_pool_counts() {
+                                            let pool_toks: Vec<String> = new_parsed
+                                                .pool_counts
+                                                .iter()
+                                                .map(|(p, n)| format!("{p}:{n}"))
+                                                .collect();
+                                            bail!(
+                                                "--exclusive cannot be combined with counted pool request(s) [{}]; pool allocations automatically acquire full members per pool config",
+                                                pool_toks.join(", ")
+                                            );
+                                        }
+                                        validate_pressure_lock_combination(
+                                            &reloaded_ws,
+                                            &new_parsed.canonical_tokens,
+                                        )?;
+                                        eprintln!(
+                                            "peerswarm resource: peerswarm.toml reverted to legacy mode while waiting for pool-mode enable; proceeding under reloaded config for {:?}",
+                                            new_parsed.canonical_tokens
+                                        );
+                                        canonical = new_parsed.canonical_tokens.clone();
+                                        parsed = new_parsed;
+                                        active_ws = std::borrow::Cow::Owned(reloaded_ws);
+                                        break;
+                                    }
+                                }
+                                Err(err) => {
+                                    reload_err_count = reload_err_count.saturating_add(1);
+                                    if reload_err_count >= 3 {
+                                        return Err(err.context(
+                                            "failed reloading peerswarm.toml while waiting for pool-mode enable",
+                                        ));
+                                    }
+                                    if reload_err_count == 1 {
+                                        eprintln!(
+                                            "peerswarm resource: warning: transient error reloading peerswarm.toml while waiting for pool-mode enable ({err:#}); will retry"
+                                        );
+                                    }
+                                }
+                            }
+                        }
                     }
                     continue;
                 }
@@ -3806,7 +3901,8 @@ pub fn acquire_ticket_with_options_deadline(
 
     let needs_pressure_check = enclosing_gate_seq.is_none()
         && parsed.concrete.iter().any(|r| {
-            ws.config
+            active_ws
+                .config
                 .resources
                 .definitions
                 .get(r)
@@ -3859,7 +3955,7 @@ pub fn acquire_ticket_with_options_deadline(
             let ready_res = {
                 let mut busy_guard = crate::db::BusyTimeoutGuard::clamp(conn, busy_cap);
                 can_ticket_grant_now_with_opts(
-                    ws,
+                    active_ws.as_ref(),
                     busy_guard.conn(),
                     seq,
                     &canonical,
@@ -3877,7 +3973,7 @@ pub fn acquire_ticket_with_options_deadline(
             let ready_for_grant = match ready_res {
                 Ok((ready, orphaned_fences)) => {
                     poll_busy_attempt = 0;
-                    emit_orphaned_teardown_fence_alerts(ws, conn, &orphaned_fences);
+                    emit_orphaned_teardown_fence_alerts(active_ws.as_ref(), conn, &orphaned_fences);
                     ready
                 }
                 Err(err) if crate::db::is_sqlite_busy_or_locked(&err) => {
@@ -3909,7 +4005,7 @@ pub fn acquire_ticket_with_options_deadline(
                 if probe_due {
                     last_pressure_probe = Some(Instant::now());
                     probed_this_iter = true;
-                    match check_resources_pressure(ws, &parsed.concrete, deadline) {
+                    match check_resources_pressure(active_ws.as_ref(), &parsed.concrete, deadline) {
                         PressureVerdict::Clear => {
                             unreadable_attempts = 0;
                         }
@@ -4028,7 +4124,7 @@ pub fn acquire_ticket_with_options_deadline(
             let grant_res = {
                 let mut busy_guard = crate::db::BusyTimeoutGuard::clamp(conn, busy_cap);
                 try_grant_ticket_with_opts(
-                    ws,
+                    active_ws.as_ref(),
                     busy_guard.conn(),
                     seq,
                     &canonical,
@@ -4048,7 +4144,7 @@ pub fn acquire_ticket_with_options_deadline(
             let attempt = match grant_res {
                 Ok((grant, orphaned_fences)) => {
                     grant_busy_attempt = 0;
-                    emit_orphaned_teardown_fence_alerts(ws, conn, &orphaned_fences);
+                    emit_orphaned_teardown_fence_alerts(active_ws.as_ref(), conn, &orphaned_fences);
                     grant
                 }
                 Err(err) if crate::db::is_sqlite_busy_or_locked(&err) => {

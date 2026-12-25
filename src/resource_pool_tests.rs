@@ -3450,8 +3450,8 @@ fn review4651_i2_pool_mode_sync_hardening_guards_held_fail_closed_and_queued_poo
 
     let toml_without_moa = POOL_CLUSTER_TOML
         .replace(
-            "members = [\"ostrich\", \"dodo\", \"emu\", \"kiwi\", \"rhea\", \"moa\"]",
-            "members = [\"ostrich\", \"dodo\", \"emu\", \"kiwi\", \"rhea\"]",
+            "members = [\"moa\", \"rhea\", \"kiwi\", \"emu\", \"dodo\", \"ostrich\"]",
+            "members = [\"rhea\", \"kiwi\", \"emu\", \"dodo\", \"ostrich\"]",
         )
         .replace(
             "[resources.definitions.moa]\ncapacity = 1\nssh_host = \"moa\"\nfail_closed_teardown = true",
@@ -3463,6 +3463,13 @@ fn review4651_i2_pool_mode_sync_hardening_guards_held_fail_closed_and_queued_poo
     );
     std::fs::write(repo.join("peerswarm.toml"), &toml_without_moa).unwrap();
     let ws_no_moa = Workspace::load_from_root(repo.clone()).unwrap();
+    assert!(
+        !ws_no_moa.config.resources.pools["sparks"]
+            .members
+            .iter()
+            .any(|m| m == "moa"),
+        "test fixture must actually remove moa from sparks pool members"
+    );
     assert!(!workspace_resource_requires_fail_closed_teardown(&ws_no_moa, "moa"));
 
     // Also confirm a queued `sparks:1` ticket blocks removal of `moa` from `sparks`!
@@ -3778,4 +3785,139 @@ fn review4651_b2_old_config_teardown_on_moa_and_ostrich_fails_closed_when_docker
     )
     .expect("B2 contrast: non-fail-closed build under ws_old must still pass when docker is unreachable");
     release_ticket(&mut conn, g_build.ticket_seq).unwrap();
+}
+
+// =========================================================================
+// Review #4658 I1: Aborting Step 3b (restoring old pre-3b `peerswarm.toml`)
+//   while callers are waiting in `WaitForEnable` (`new_config && pools_active=0`):
+//   - Concrete callers (`gpu0`, bare `sparks`) reload the restored legacy
+//     config within ~0.5-1s, enqueue, and grant immediately (no 24h hang!).
+//   - Counted pool callers (`gpu:1`) fail cleanly right away instead of
+//     hanging until `--wait` expires!
+// =========================================================================
+#[test]
+fn review4658_wait_for_enable_reloads_reverted_config_on_abort_for_concrete_and_pool_requests() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    std::fs::create_dir_all(repo.join("peerswarm.state/work")).unwrap();
+
+    // Start in legacy DB mode (`pools_active == '0'`) with Step 3b config (`POOL_CLUSTER_TOML`)
+    // written on disk before `pool-mode enable`.
+    std::fs::write(repo.join("peerswarm.toml"), POOL_CLUSTER_TOML).unwrap();
+    let ws_new = Workspace::load_from_root(repo.clone()).unwrap();
+    let conn = open_workspace_db(&ws_new).unwrap();
+    assert_eq!(get_meta(&conn, "pools_active").as_deref(), Some("0"));
+    assert!(ws_new.config_pools_active());
+
+    let started = Instant::now();
+    // Phase 1: `gpu0` (concrete) + `gpu:1` (counted pool) wait concurrently in `WaitForEnable`.
+    // (`gpu:1` errors immediately on re-parse after revert without entering nesting/enqueue.)
+    let ws_gpu0 = ws_new.clone();
+    let t_gpu0 = thread::spawn(move || {
+        let mut c = open_workspace_db(&ws_gpu0).unwrap();
+        let grant = acquire_ticket(
+            &ws_gpu0,
+            &mut c,
+            &["gpu0".into()],
+            false,
+            false,
+            10,
+            None,
+            false,
+            10,
+            "agy",
+            "abort3b-gpu0",
+        )
+        .unwrap()
+        .expect("gpu0 waiter must grant cleanly after Step 3b abort restores legacy peerswarm.toml");
+        let locks = grant.granted_locks.clone();
+        release_ticket(&mut c, grant.ticket_seq).unwrap();
+        locks
+    });
+
+    let ws_pool = ws_new.clone();
+    let t_pool = thread::spawn(move || {
+        let mut c = open_workspace_db(&ws_pool).unwrap();
+        acquire_ticket(
+            &ws_pool,
+            &mut c,
+            &["gpu:1".into()],
+            false,
+            false,
+            10,
+            None,
+            false,
+            10,
+            "codex",
+            "abort3b-gpu1-pool",
+        )
+    });
+
+    // Wait 350ms to ensure both threads have entered read-only `WaitForEnable` with 0 tickets.
+    thread::sleep(Duration::from_millis(350));
+    let queued_cnt: i64 = conn
+        .query_row("SELECT COUNT(*) FROM resource_tickets", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(
+        queued_cnt, 0,
+        "review #4658: WaitForEnable callers must not insert rows while waiting"
+    );
+
+    // Operator aborts Step 3b and restores the old pre-3b `peerswarm.toml` atomically!
+    let tmp_cfg = repo.join("peerswarm.toml.rollback");
+    std::fs::write(&tmp_cfg, LEGACY_CLUSTER_TOML).unwrap();
+    std::fs::rename(&tmp_cfg, repo.join("peerswarm.toml")).unwrap();
+
+    let gpu0_locks = t_gpu0.join().expect("gpu0 thread panicked");
+    let pool_res = t_pool.join().expect("gpu:1 thread panicked");
+    let elapsed = started.elapsed();
+
+    assert_eq!(gpu0_locks, vec!["gpu0".to_string()]);
+    let pool_err = pool_res
+        .expect_err("gpu:1 waiter must fail cleanly right away once legacy config is restored")
+        .to_string();
+    assert!(
+        pool_err.contains("unknown allocatable resource pool") && pool_err.contains("gpu:1"),
+        "expected unknown allocatable pool error for gpu:1 after abort, got: {pool_err}"
+    );
+    assert!(
+        elapsed < Duration::from_secs(5),
+        "waiters must recover promptly after config revert (took {elapsed:?}, wait_secs=10)"
+    );
+
+    // Phase 2: Bare `sparks` waiting under `ws_new` also re-parses as legacy `"sparks"` and
+    // grants immediately once Step 3b is aborted and `LEGACY_CLUSTER_TOML` is restored!
+    std::fs::write(repo.join("peerswarm.toml"), POOL_CLUSTER_TOML).unwrap();
+    let started2 = Instant::now();
+    let ws_sparks = Workspace::load_from_root(repo.clone()).unwrap();
+    let t_sparks = thread::spawn(move || {
+        let mut c = open_workspace_db(&ws_sparks).unwrap();
+        let grant = acquire_ticket(
+            &ws_sparks,
+            &mut c,
+            &["sparks".into()],
+            false,
+            false,
+            10,
+            None,
+            false,
+            10,
+            "claude",
+            "abort3b-sparks",
+        )
+        .unwrap()
+        .expect("bare sparks waiter must re-parse under restored legacy config and grant cleanly");
+        let locks = grant.granted_locks.clone();
+        release_ticket(&mut c, grant.ticket_seq).unwrap();
+        locks
+    });
+    thread::sleep(Duration::from_millis(350));
+    std::fs::write(&tmp_cfg, LEGACY_CLUSTER_TOML).unwrap();
+    std::fs::rename(&tmp_cfg, repo.join("peerswarm.toml")).unwrap();
+    let sparks_locks = t_sparks.join().expect("sparks thread panicked");
+    assert_eq!(sparks_locks, vec!["sparks".to_string()]);
+    assert!(
+        started2.elapsed() < Duration::from_secs(5),
+        "bare sparks waiter must recover promptly after config revert"
+    );
 }
