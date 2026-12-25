@@ -5706,7 +5706,7 @@ fn fifo_ready_time_on_res(
 ///   queued waiters before `t_fifo_all` so later tickets never steal a grantable or
 ///   deterministically-backfillable waiter's turn.
 /// - Crucially (#1123): the backfill-shortcut check keeps older contending waiters with
-///   `W(prev) = None` in `still_ahead_tickets` until projected completion and refuses to jump
+///   `W(prev) = None` in `still_ahead_tickets` even past projected completion and refuses to jump
 ///   them, while held unbounded/overdue slots continue to clamp smoothly to `now_ep` via
 ///   `build_held_slot_deadlines`. An ungrantable multi-lock waiter behind a `W(prev) = None`
 ///   waiter therefore stays at its FIFO bound `t_fifo_all` instead of fabricating a phantom
@@ -6037,7 +6037,9 @@ fn compute_blocking_deadlines_with_drains(
         }
 
         // 3. Backfill shortcut check for `t` (preserving `#1123`: older contending waiters with
-        //    `W(prev) == None` (`w_prev <= now_ep`) remain blocking and cannot be bypassed).
+        //    W(prev) == None remain blocking). A FIFO finish projected from
+        //    enqueue time does not prove a predecessor behind an unbounded
+        //    holder can start, let alone finish, before this shortcut.
         let mut w_val = t_fifo_all;
         if t_fifo_all > t_held_all && !t.is_gate && !t.no_backfill {
             if let Some(m) = t.max_run_secs.filter(|&m| m >= 0) {
@@ -6094,7 +6096,7 @@ fn compute_blocking_deadlines_with_drains(
                         }
                         let still_ahead_tickets: Vec<&ResourceTicket> = prev_waits
                             .iter()
-                            .filter(|&&(_, w_prev)| w_prev <= now_ep || w_prev > cand_t)
+                            .filter(|&&(prev, finish)| starts[&prev.seq] <= now_ep || finish > cand_t)
                             .map(|&(prev, _)| prev)
                             .collect();
                         let (still_ahead, contending_seqs) = effective_reservation_on_res(
@@ -6109,10 +6111,7 @@ fn compute_blocking_deadlines_with_drains(
                         }
                         prev_waits
                             .iter()
-                            .filter(|&&(prev, w_prev)| {
-                                (w_prev <= now_ep || w_prev > cand_t)
-                                    && contending_seqs.contains(&prev.seq)
-                            })
+                            .filter(|&&(prev, _)| contending_seqs.contains(&prev.seq))
                             .all(|&(prev, _)| cand_t + dur <= starts[&prev.seq])
                     });
                     if !concrete_ok {
@@ -6141,7 +6140,9 @@ fn compute_blocking_deadlines_with_drains(
                         let ahead: Vec<&(&ResourceTicket, BTreeSet<String>, usize, f64, bool)> = pp
                             .prev_pool
                             .iter()
-                            .filter(|&&(_, _, _, pw, _)| pw <= now_ep || pw > cand_t)
+                            .filter(|&&(prev, _, _, finish, _)| {
+                                starts[&prev.seq] <= now_ep || finish > cand_t
+                            })
                             .collect();
                         if ahead.is_empty() {
                             return true;

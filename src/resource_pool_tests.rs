@@ -4211,6 +4211,36 @@ mod swarm1326 {
     }
 
     #[test]
+    fn unbounded_holder_prevents_projected_finish_from_creating_a_shortcut() {
+        // #1123 with a fresh enqueue timestamp, both concrete and counted.
+        let (_t, ws, _c) = setup_ws(POOL_CLUSTER_TOML, true);
+        let d = BTreeMap::new();
+        let mut held = vec![];
+        let mut a = Allocs::new();
+        for h in [tk(1, &["moa"], None, T0), tk(2, &["gpu1"], Some(525), T0)] {
+            let g = grant(&ws, &h, &held, &[], &a, &d, T0).unwrap();
+            do_grant(&h, g, &mut held, &mut vec![], &mut a);
+        }
+        for (head, lock) in [("moa", "moa"), ("sparks:6", "sparks:1")] {
+            let mut q = [
+                tk(3, &[head], Some(10), T0),
+                tk(4, &["gpu0", "gpu1"], Some(300), T0),
+                tk(5, &["gpu0", lock], Some(120), T0),
+            ];
+            q[0].stop_grace_secs = 2;
+            let w = compute_blocking_deadlines(&ws, &held, &q, &a, 6, T0);
+            assert_eq!(w[&3], None);
+            assert_eq!(w[&4], Some(T0 + 610.0));
+            assert_eq!(w[&5], Some(T0 + 995.0), "no shortcut at +17s on {lock}");
+            let hol = compute_hol_blockers(&ws, &held, &q, &a, T0);
+            assert_eq!(hol["gpu0"].earliest_start_epoch, Some(T0 as i64 + 610));
+            let mut probe = tk(6, &["gpu0"], Some(20), T0);
+            probe.stop_grace_secs = 2;
+            assert!(grant(&ws, &probe, &held, &q, &a, &d, T0).is_some());
+        }
+    }
+
+    #[test]
     fn tied_finishes_keep_the_earlier_absolute_cap() {
         let (_t, ws, _c) = setup_ws(POOL_CLUSTER_TOML, true);
         let d = BTreeMap::new();
