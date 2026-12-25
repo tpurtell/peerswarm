@@ -3051,7 +3051,7 @@ pub fn run(cli: Cli) -> Result<i32> {
                     Ok(0)
                 }
                 ResourceCmd::PoolMode { cmd } => match cmd {
-                    PoolModeCmd::Enable { drains, by } => {
+                    PoolModeCmd::Enable { drains, by } | PoolModeCmd::Sync { drains, by } => {
                         let actor = by
                             .or_else(|| std::env::var("PEERSWARM_PEER").ok().filter(|s| !s.is_empty()))
                             .or_else(|| std::env::var("USER").ok())
@@ -3064,6 +3064,12 @@ pub fn run(cli: Cli) -> Result<i32> {
                             resource::pool_mode_enable(&ws, &mut conn, &parsed_drains, &actor)?;
                         if json_mode {
                             println!("{}", serde_json::to_string_pretty(&outcome)?);
+                        } else if outcome.refreshed {
+                            println!(
+                                "Refreshed unified resource pool metadata (pools_active=1, {} drain(s) applied, {} dead ticket(s) reaped).",
+                                outcome.drains_applied.len(),
+                                outcome.reaped
+                            );
                         } else {
                             println!(
                                 "Enabled unified resource pool mode (pools_active=1, {} drain(s) applied, {} dead ticket(s) reaped).",

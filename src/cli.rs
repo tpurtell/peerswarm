@@ -1181,7 +1181,7 @@ pub enum ResourceCmd {
 
 #[derive(Debug, Subcommand)]
 pub enum PoolModeCmd {
-    /// Atomically flip `pools_active` to `'1'` (verifying 0 conflicting legacy sparks / pre-v30 queued tickets and applying optional initial `--drain <res>:<reason>` entries in one transaction)
+    /// Atomically flip `pools_active` to `'1'` (or refresh pool metadata when already active), verifying 0 conflicting legacy sparks / pre-v30 / pool-member queued tickets and applying optional `--drain <res>:<reason>` entries in one transaction
     Enable {
         /// Initial drain spec(s) in `<resource>:<reason>` format (repeatable)
         #[arg(long = "drain")]
@@ -1190,7 +1190,16 @@ pub enum PoolModeCmd {
         #[arg(long)]
         by: Option<String>,
     },
-    /// Atomically flip `pools_active` back to `'0'` (verifying 0 active pool-count or concrete `ostrich..kiwi` tickets)
+    /// Atomically refresh `pools_members_json` and `pools_fail_closed_json` in SQLite after editing pool membership in `peerswarm.toml` (e.g. adding `kakapo`/`cassowary` on RoCE)
+    Sync {
+        /// Optional drain spec(s) in `<resource>:<reason>` format (repeatable)
+        #[arg(long = "drain")]
+        drains: Vec<String>,
+        /// Actor label (defaults to PEERSWARM_PEER or USER)
+        #[arg(long)]
+        by: Option<String>,
+    },
+    /// Atomically flip `pools_active` back to `'0'` (verifying 0 active pool-count / concrete `ostrich..kiwi` tickets and 0 queued pool-member tickets)
     Disable {
         /// Actor label (defaults to PEERSWARM_PEER or USER)
         #[arg(long)]

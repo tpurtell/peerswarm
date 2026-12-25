@@ -1363,6 +1363,10 @@ fn run_schema_migrations(conn: &Connection) -> Result<()> {
         "INSERT OR IGNORE INTO schema_meta(key, value) VALUES ('v30_migrated_at', ?1)",
         params![crate::models::now_iso()],
     )?;
+    conn.execute(
+        "INSERT OR IGNORE INTO schema_meta(key, value) VALUES ('v30_migrated_ticks', ?1)",
+        params![crate::proc_util::current_boot_ticks().to_string()],
+    )?;
     conn.execute_batch(VERSION_GUARD_TRIGGERS_SQL)?;
     Ok(())
 }
@@ -1404,6 +1408,21 @@ fn open_db_for_version_with_busy_timeout(
         if db_ver == expected_ver {
             verify_same_version_schema(&conn, target_version)?;
             apply_connection_pragmas(&conn)?;
+            if expected_ver >= 30 {
+                let has_ticks: bool = conn
+                    .query_row(
+                        "SELECT EXISTS(SELECT 1 FROM schema_meta WHERE key = 'v30_migrated_ticks' AND TRIM(value) != '')",
+                        [],
+                        |r| r.get(0),
+                    )
+                    .unwrap_or(false);
+                if !has_ticks {
+                    conn.execute(
+                        "INSERT OR IGNORE INTO schema_meta(key, value) VALUES ('v30_migrated_ticks', ?1)",
+                        params![crate::proc_util::current_boot_ticks().to_string()],
+                    )?;
+                }
+            }
             return Ok(conn);
         }
     }
@@ -2962,7 +2981,7 @@ capacity = 1
                  DROP TRIGGER trg_pools_mode_block_pool_ticket;
                  DROP TABLE resource_drains;
                  ALTER TABLE resource_tickets DROP COLUMN granted_resources_json;
-                 DELETE FROM schema_meta WHERE key IN ('pools_active', 'v30_migrated_at');
+                 DELETE FROM schema_meta WHERE key IN ('pools_active', 'v30_migrated_at', 'v30_migrated_ticks');
                  UPDATE schema_meta SET value = '29' WHERE key = 'version';",
             )
             .unwrap();
@@ -2979,6 +2998,13 @@ capacity = 1
                 .as_deref()
                 .is_some_and(|s| !s.is_empty()),
             "v30 migration must seed schema_meta('v30_migrated_at')"
+        );
+        assert!(
+            get_meta(&conn, "v30_migrated_ticks")
+                .as_deref()
+                .and_then(|s| s.parse::<i64>().ok())
+                .is_some_and(|t| t > 0),
+            "v30 migration must seed positive schema_meta('v30_migrated_ticks')"
         );
         assert!(object_exists(&conn, "table", "resource_drains"));
         let has_granted_col = {

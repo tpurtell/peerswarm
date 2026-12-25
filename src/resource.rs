@@ -589,6 +589,8 @@ pub struct ResourceDrain {
 #[derive(Debug, Clone, Serialize)]
 pub struct PoolModeOutcome {
     pub pools_active: bool,
+    #[serde(default)]
+    pub refreshed: bool,
     pub drains_applied: Vec<ResourceDrain>,
     pub reaped: usize,
 }
@@ -888,6 +890,51 @@ pub(crate) fn workspace_resource_requires_fail_closed_teardown(
     false
 }
 
+/// Load the DB-persisted fail-closed resource set (`schema_meta['pools_fail_closed_json']`),
+/// written atomically by `pool-mode enable` / `pool-mode sync` so long-running processes that
+/// still hold an older pre-cutover `peerswarm.toml` in memory (e.g. `peerswarm serve` or an
+/// older `build` waiter reaping dead tickets) NEVER release dead-supervisor Spark allocations
+/// (`claude #4650 B2`).
+pub(crate) fn load_db_fail_closed_resources(conn: &Connection) -> HashSet<String> {
+    let raw: Option<String> = conn
+        .query_row(
+            "SELECT value FROM schema_meta WHERE key = 'pools_fail_closed_json'",
+            [],
+            |r| r.get(0),
+        )
+        .optional()
+        .ok()
+        .flatten();
+    let Some(raw) = raw else {
+        return HashSet::new();
+    };
+    serde_json::from_str::<Vec<String>>(&raw)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect()
+}
+
+/// Union of config-driven fail-closed teardown policy and SQLite's `pools_fail_closed_json`
+/// (`claude #4650 B2`).
+pub(crate) fn resource_requires_fail_closed_teardown_with_set(
+    ws: &Workspace,
+    db_fail_closed: &HashSet<String>,
+    res: &str,
+) -> bool {
+    if workspace_resource_requires_fail_closed_teardown(ws, res) {
+        return true;
+    }
+    if db_fail_closed.contains(res) {
+        return true;
+    }
+    if let Some((pool_name, _)) = parse_pool_count_token(res) {
+        return db_fail_closed.contains(pool_name);
+    }
+    false
+}
+
 /// Dead-fenced classification (`claude #5/#E`):
 /// A held ticket is dead-fenced iff:
 /// - `fence_reason` is non-empty and != `"teardown in progress"`, OR
@@ -913,11 +960,16 @@ pub(crate) fn is_held_ticket_dead_fenced(t: &ResourceTicket) -> bool {
     false
 }
 
+/// Count dead-fenced allocated slots per resource (`claude #4650 B1`):
+/// - For counting locks (e.g. `build` cap=5 with 1 dead-fenced slot), callers compare remaining
+///   non-fenced capacity `cap.saturating_sub(fenced_slots)` against `needed_slots` so 1 fenced
+///   slot does not make the remaining free slots infeasible.
+/// - For allocatable pool members (`E(P)`), any `fenced_slots > 0` renders that member ineligible.
 pub(crate) fn dead_fenced_resources(
     held: &[ResourceTicket],
     allocs: &HashMap<i64, HashMap<String, Vec<i64>>>,
-) -> HashSet<String> {
-    let mut out = HashSet::new();
+) -> HashMap<String, usize> {
+    let mut out: HashMap<String, usize> = HashMap::new();
     for h in held {
         if !is_held_ticket_dead_fenced(h) {
             continue;
@@ -925,7 +977,7 @@ pub(crate) fn dead_fenced_resources(
         if let Some(res_map) = allocs.get(&h.seq) {
             for (res, slots) in res_map {
                 if !slots.is_empty() {
-                    out.insert(res.clone());
+                    *out.entry(res.clone()).or_insert(0) += slots.len();
                 }
             }
         }
@@ -1034,14 +1086,83 @@ fn collect_pool_domain_members_for_meta(ws: &Workspace) -> Vec<String> {
     domain.into_iter().collect()
 }
 
-/// Atomically flip `schema_meta['pools_active']` to `'1'` in a single `BEGIN IMMEDIATE`
-/// transaction (`claude B`, `codex #4634`, `claude #42442 Note 1`):
+fn collect_fail_closed_resources_for_meta(ws: &Workspace) -> Vec<String> {
+    let mut candidates = BTreeSet::new();
+    for k in ws.config.resources.definitions.keys() {
+        candidates.insert(k.clone());
+    }
+    for k in &ws.config.resources.order {
+        candidates.insert(k.clone());
+    }
+    for (_, pool) in ws.allocatable_pools() {
+        for m in &pool.members {
+            candidates.insert(m.clone());
+        }
+        for comps in pool.member_companions.values() {
+            for c in comps {
+                candidates.insert(c.clone());
+            }
+        }
+    }
+    let mut out: Vec<String> = candidates
+        .into_iter()
+        .filter(|r| workspace_resource_requires_fail_closed_teardown(ws, r))
+        .collect();
+    out.sort();
+    out.dedup();
+    out
+}
+
+fn load_meta_string_set_in_tx(tx: &rusqlite::Transaction<'_>, key: &str) -> Result<BTreeSet<String>> {
+    let raw: Option<String> = tx
+        .query_row(
+            "SELECT value FROM schema_meta WHERE key = ?1",
+            params![key],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let mut out = BTreeSet::new();
+    if let Some(raw) = raw {
+        if let Ok(list) = serde_json::from_str::<Vec<String>>(&raw) {
+            for item in list {
+                let tr = item.trim();
+                if !tr.is_empty() {
+                    out.insert(tr.to_string());
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn ticket_touches_domain(tokens: &[String], domain: &BTreeSet<String>) -> bool {
+    tokens.iter().any(|tok| {
+        if domain.contains(tok) {
+            return true;
+        }
+        if let Some((pool_name, _)) = parse_pool_count_token(tok) {
+            return domain.contains(pool_name);
+        }
+        false
+    })
+}
+
+/// Atomically flip `schema_meta['pools_active']` to `'1'` (or refresh pool metadata when already
+/// `'1'`, `claude #4650 M4`) in a single `BEGIN IMMEDIATE` transaction
+/// (`claude B`, `codex #4634`, `claude #42442 Note 1`, `claude #4650 B2/I1/I2/M4`):
 /// - Verifies `ws.config_pools_active()` is true.
 /// - Verifies 0 active (`queued`/`held`) tickets with `"sparks"` in `resources_json` or
 ///   `resource_allocations`.
-/// - Verifies 0 `queued` tickets (on ANY lock) have `created_at < schema_meta['v30_migrated_at']`
-///   (allowing pre-v30 `held` tickets to continue running uninterrupted!).
-/// - Applies all initial `--drain <res>:<reason>` entries atomically in the SAME transaction.
+/// - When transitioning `'0' -> '1'`:
+///   - Verifies 0 `queued` tickets (on ANY lock) from pre-v30 processes:
+///     `created_at <= schema_meta['v30_migrated_at']` OR `pid_start_ticks <= 0` OR
+///     `pid_start_ticks <= schema_meta['v30_migrated_ticks']` (allowing pre-v30 `held` tickets!).
+///   - Verifies 0 `queued` tickets touch ANY pool member/companion, `"sparks"`, or `<pool>:N`
+///     (preventing queued `gpu0`/`gpu1`/`moa` jobs from failing with `pool mode mismatch` on next tick).
+/// - When refreshing (`'1' -> '1'`):
+///   - Verifies 0 `queued` tickets touch newly added or removed pool members/companions.
+/// - Persists `pools_members_json` and `pools_fail_closed_json`, applies all `--drain` entries,
+///   and sets `pools_active = '1'` atomically in the SAME transaction.
 pub fn pool_mode_enable(
     ws: &Workspace,
     conn: &mut Connection,
@@ -1068,9 +1189,12 @@ pub fn pool_mode_enable(
         actor.trim()
     };
 
-    let (reap_out, applied) = {
+    let (reap_out, applied, was_active) = {
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let reap_out = reap_dead_in_tx(ws, &tx)?;
+        let was_active = db_pools_active_in_tx(&tx)?;
+        let domain_members = collect_pool_domain_members_for_meta(ws);
+        let new_domain_set: BTreeSet<String> = domain_members.iter().cloned().collect();
 
         // 1. Verify 0 active (`queued`/`held`) legacy `"sparks"` tickets or allocations.
         let mut legacy_sparks_seqs: Vec<i64> = Vec::new();
@@ -1102,46 +1226,104 @@ pub fn pool_mode_enable(
             );
         }
 
-        // 2. Claude #42442 Note 1: verify 0 `queued` tickets (on ANY lock) created before v30 migration.
-        // Pre-v30 `held` tickets (e.g. long-running encodes on maxq/kakapo/cassowary) are explicitly allowed!
-        let v30_migrated_at: Option<String> = tx
-            .query_row(
-                "SELECT value FROM schema_meta WHERE key = 'v30_migrated_at'",
-                [],
-                |r| r.get(0),
-            )
-            .optional()?;
-        if let Some(migrated_at) = v30_migrated_at.filter(|s| !s.trim().is_empty()) {
-            let mut pre_v30_queued: Vec<(i64, String, String)> = Vec::new();
-            let mut stmt = tx.prepare(
-                "SELECT seq, resources_json, created_at
-                   FROM resource_tickets
-                  WHERE state = 'queued' AND created_at < ?1
-                  ORDER BY seq ASC",
-            )?;
-            for row in stmt.query_map(params![migrated_at], |r| {
-                Ok((
-                    r.get::<_, i64>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, String>(2)?,
-                ))
-            })? {
-                pre_v30_queued.push(row?);
+        let queued_tickets = load_tickets_by_state_in_tx(&tx, "queued")?;
+
+        if !was_active {
+            // 2. Claude #42442 Note 1 + #4650 I2: verify 0 `queued` tickets (on ANY lock) from
+            //    pre-v30 processes: `created_at <= v30_migrated_at` (same-second safe!) OR
+            //    `pid_start_ticks <= 0` OR `pid_start_ticks <= v30_migrated_ticks` (catches
+            //    pre-migration processes that opened SQLite before migration and enqueued later!).
+            //    Pre-v30 `held` tickets (e.g. long encodes on maxq/kakapo/cassowary) remain allowed.
+            let v30_migrated_at: Option<String> = tx
+                .query_row(
+                    "SELECT value FROM schema_meta WHERE key = 'v30_migrated_at'",
+                    [],
+                    |r| r.get(0),
+                )
+                .optional()?
+                .map(|s: String| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            let v30_migrated_ticks: Option<i64> = tx
+                .query_row(
+                    "SELECT value FROM schema_meta WHERE key = 'v30_migrated_ticks'",
+                    [],
+                    |r| r.get::<_, String>(0),
+                )
+                .optional()?
+                .and_then(|s| s.trim().parse::<i64>().ok());
+
+            let mut pre_v30_queued: Vec<String> = Vec::new();
+            for t in &queued_tickets {
+                let ts_conflict = v30_migrated_at
+                    .as_deref()
+                    .is_some_and(|mig| t.created_at.as_str() <= mig);
+                let ticks_conflict = match v30_migrated_ticks {
+                    Some(mig_ticks) => t.pid_start_ticks <= 0 || t.pid_start_ticks <= mig_ticks,
+                    None => t.pid_start_ticks <= 0,
+                };
+                if ts_conflict || ticks_conflict {
+                    pre_v30_queued.push(format!(
+                        "#{}({:?}, created {}, pid_start_ticks={})",
+                        t.seq, t.resources, t.created_at, t.pid_start_ticks
+                    ));
+                }
             }
             if !pre_v30_queued.is_empty() {
-                let desc = pre_v30_queued
-                    .iter()
-                    .map(|(seq, rj, ts)| format!("#{seq}({rj}, created {ts})"))
-                    .collect::<Vec<_>>()
-                    .join(", ");
                 bail!(
-                    "cannot enable pool mode: {} pre-v30 queued ticket(s) created before v30 migration ({migrated_at}) still exist: {desc}; let them grant or release them first (pre-v30 held tickets are allowed)",
-                    pre_v30_queued.len()
+                    "cannot enable pool mode: {} pre-v30 queued ticket(s) (created_at <= {:?} or pid_start_ticks <= {:?}) still exist: {}; let them grant or release them first (pre-v30 held tickets are allowed)",
+                    pre_v30_queued.len(),
+                    v30_migrated_at.as_deref().unwrap_or(""),
+                    v30_migrated_ticks,
+                    pre_v30_queued.join(", ")
                 );
+            }
+
+            // 3. Claude #4650 I1: refuse ANY `queued` ticket touching ANY pool member/companion,
+            //    `"sparks"`, or `<pool>:N` so queued `gpu0`/`gpu1`/`moa` waiters do not get killed
+            //    with `pool mode mismatch` on their next poll tick.
+            let mut enable_domain = new_domain_set.clone();
+            enable_domain.insert("sparks".to_string());
+            let mut queued_pool_conflicts: Vec<String> = Vec::new();
+            for t in &queued_tickets {
+                if ticket_touches_domain(&t.resources, &enable_domain)
+                    || t.resources.iter().any(|r| parse_pool_count_token(r).is_some())
+                {
+                    queued_pool_conflicts.push(format!("#{}({:?})", t.seq, t.resources));
+                }
+            }
+            if !queued_pool_conflicts.is_empty() {
+                bail!(
+                    "cannot enable pool mode: {} queued ticket(s) touch pool member(s) ({}); wait for queued pool-member waiters to grant or release them before enabling pool mode (already-held non-sparks jobs may stay running)",
+                    queued_pool_conflicts.len(),
+                    queued_pool_conflicts.join(", ")
+                );
+            }
+        } else {
+            // M4 live refresh (`pools_active` already `'1'`): refuse any queued ticket touching
+            // newly added or removed pool members/companions (e.g. adding `kakapo`/`cassowary`).
+            let old_domain_set = load_meta_string_set_in_tx(&tx, "pools_members_json")?;
+            let changed_members: BTreeSet<String> = new_domain_set
+                .symmetric_difference(&old_domain_set)
+                .cloned()
+                .collect();
+            if !changed_members.is_empty() {
+                let mut queued_changed: Vec<String> = Vec::new();
+                for t in &queued_tickets {
+                    if ticket_touches_domain(&t.resources, &changed_members) {
+                        queued_changed.push(format!("#{}({:?})", t.seq, t.resources));
+                    }
+                }
+                if !queued_changed.is_empty() {
+                    bail!(
+                        "cannot refresh pool metadata: {} queued ticket(s) touch newly added/removed pool member(s) ({}); wait for them to grant or release them first",
+                        queued_changed.len(),
+                        queued_changed.join(", ")
+                    );
+                }
             }
         }
 
-        // 3. Apply initial drains atomically in the SAME transaction.
+        // 4. Apply initial/updated drains atomically in the SAME transaction.
         let now = now_iso();
         let mut applied = Vec::with_capacity(validated_drains.len());
         for (res, reason) in &validated_drains {
@@ -1162,47 +1344,71 @@ pub fn pool_mode_enable(
             });
         }
 
-        // 4. Record pool domain members (so stale pre-cutover clients without allocatable pools in
-        //    their loaded config still recognize pool members like gpu0/gpu1/moa/rhea and fail closed!).
-        let domain_members = collect_pool_domain_members_for_meta(ws);
+        // 5. Record pool domain members AND fail-closed resource set (`claude #4650 B2/M4`) so
+        //    long-running pre-cutover processes (`serve` / older `build` waiters) fail closed on
+        //    both mode checks and dead-supervisor Spark reaping!
         let domain_json = serde_json::to_string(&domain_members)?;
+        let fail_closed_members = collect_fail_closed_resources_for_meta(ws);
+        let fail_closed_json = serde_json::to_string(&fail_closed_members)?;
         tx.execute(
             "INSERT OR REPLACE INTO schema_meta (key, value) VALUES ('pools_members_json', ?1)",
             params![domain_json],
         )?;
         tx.execute(
+            "INSERT OR REPLACE INTO schema_meta (key, value) VALUES ('pools_fail_closed_json', ?1)",
+            params![fail_closed_json],
+        )?;
+        tx.execute(
             "INSERT OR REPLACE INTO schema_meta (key, value) VALUES ('pools_active', '1')",
             [],
         )?;
+        let msg = if was_active {
+            format!(
+                "Refreshed unified resource pool metadata (members={}, fail_closed={}, drains_applied={})",
+                domain_members.len(),
+                fail_closed_members.len(),
+                applied.len()
+            )
+        } else {
+            format!(
+                "Enabled unified resource pool mode (applied {} initial drain(s))",
+                applied.len()
+            )
+        };
         log_event(
             &tx,
             "resource.pool_mode",
             actor_clean,
-            &format!(
-                "Enabled unified resource pool mode (applied {} initial drain(s))",
-                applied.len()
-            ),
+            &msg,
             Some(&serde_json::json!({
                 "pools_active": true,
+                "refreshed": was_active,
+                "pools_members": domain_members,
+                "pools_fail_closed": fail_closed_members,
                 "drains": applied,
             })),
         )?;
         tx.commit()?;
-        (reap_out, applied)
+        (reap_out, applied, was_active)
     };
     emit_orphaned_teardown_fence_alerts(ws, conn, &reap_out.orphaned_fences);
     Ok(PoolModeOutcome {
         pools_active: true,
+        refreshed: was_active,
         drains_applied: applied,
         reaped: reap_out.reaped,
     })
 }
 
 /// Atomically flip `schema_meta['pools_active']` back to `'0'` in a single `BEGIN IMMEDIATE`
-/// transaction (`claude B/H`, `codex #4634`):
+/// transaction (`claude B/H`, `codex #4634`, `claude #4650 B2/I1`):
 /// - Verifies 0 active (`queued`/`held`) tickets using `<pool>:<N>` counts OR concrete `sparks`
 ///   legacy-bare pool members (`ostrich`, `dodo`, `emu`, `kiwi`, plus any configured
 ///   `legacy_bare_members`).
+/// - Verifies 0 `queued` tickets touch ANY pool member/companion (from loaded config OR
+///   `schema_meta['pools_members_json']`), `"sparks"`, or `<pool>:N` so queued `gpu0`/`gpu1`/`moa`
+///   waiters are never silently killed with `pool mode mismatch` on rollback.
+/// - Clears `schema_meta['pools_fail_closed_json']` to `'[]'` atomically.
 pub fn pool_mode_disable(
     ws: &Workspace,
     conn: &mut Connection,
@@ -1227,9 +1433,17 @@ pub fn pool_mode_disable(
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let reap_out = reap_dead_in_tx(ws, &tx)?;
 
+        let mut disable_domain: BTreeSet<String> = collect_pool_domain_members_for_meta(ws)
+            .into_iter()
+            .collect();
+        disable_domain.extend(load_meta_string_set_in_tx(&tx, "pools_members_json")?);
+        disable_domain.insert("sparks".to_string());
+        disable_domain.extend(forbidden_members.iter().cloned());
+
         let active = load_active_tickets_in_tx(&tx)?;
         let allocs = load_allocations_in_tx(&tx)?;
-        let mut conflicts: Vec<String> = Vec::new();
+        let mut active_conflicts: Vec<String> = Vec::new();
+        let mut queued_pool_conflicts: Vec<String> = Vec::new();
         for t in &active {
             let has_pool_count = t.resources.iter().any(|r| parse_pool_count_token(r).is_some());
             let has_concrete_spark = t.resources.iter().any(|r| forbidden_members.contains(r))
@@ -1240,17 +1454,30 @@ pub fn pool_mode_disable(
                     .get(&t.seq)
                     .is_some_and(|m| m.keys().any(|r| forbidden_members.contains(r)));
             if has_pool_count || has_concrete_spark {
-                conflicts.push(format!("#{}({}:{:?})", t.seq, t.state, t.resources));
+                active_conflicts.push(format!("#{}({}:{:?})", t.seq, t.state, t.resources));
+            } else if t.state == "queued" && ticket_touches_domain(&t.resources, &disable_domain) {
+                queued_pool_conflicts.push(format!("#{}({:?})", t.seq, t.resources));
             }
         }
-        if !conflicts.is_empty() {
+        if !active_conflicts.is_empty() {
             bail!(
                 "cannot disable pool mode: {} active pool-count or concrete Spark member ticket(s) still held/queued ({}); wait for them to finish before disabling pool mode",
-                conflicts.len(),
-                conflicts.join(", ")
+                active_conflicts.len(),
+                active_conflicts.join(", ")
+            );
+        }
+        if !queued_pool_conflicts.is_empty() {
+            bail!(
+                "cannot disable pool mode: {} queued ticket(s) touch pool member(s) ({}); wait for queued pool-member waiters to grant or release them before disabling pool mode",
+                queued_pool_conflicts.len(),
+                queued_pool_conflicts.join(", ")
             );
         }
 
+        tx.execute(
+            "INSERT OR REPLACE INTO schema_meta (key, value) VALUES ('pools_fail_closed_json', '[]')",
+            [],
+        )?;
         tx.execute(
             "INSERT OR REPLACE INTO schema_meta (key, value) VALUES ('pools_active', '0')",
             [],
@@ -1268,6 +1495,7 @@ pub fn pool_mode_disable(
     emit_orphaned_teardown_fence_alerts(ws, conn, &reap_out.orphaned_fences);
     Ok(PoolModeOutcome {
         pools_active: false,
+        refreshed: false,
         drains_applied: Vec::new(),
         reaped: reap_out.reaped,
     })
@@ -1509,14 +1737,14 @@ fn pool_member_is_eligible(
     member: &str,
     pool: &ResourcePoolDef,
     drains: &BTreeMap<String, ResourceDrain>,
-    dead_fenced: &HashSet<String>,
+    dead_fenced: &HashMap<String, usize>,
 ) -> bool {
-    if drains.contains_key(member) || dead_fenced.contains(member) {
+    if drains.contains_key(member) || dead_fenced.get(member).copied().unwrap_or(0) > 0 {
         return false;
     }
     if let Some(comps) = pool.member_companions.get(member) {
         for c in comps {
-            if drains.contains_key(c) || dead_fenced.contains(c) {
+            if drains.contains_key(c) || dead_fenced.get(c).copied().unwrap_or(0) > 0 {
                 return false;
             }
         }
@@ -1527,7 +1755,7 @@ fn pool_member_is_eligible(
 fn pool_eligible_members(
     pool: &ResourcePoolDef,
     drains: &BTreeMap<String, ResourceDrain>,
-    dead_fenced: &HashSet<String>,
+    dead_fenced: &HashMap<String, usize>,
 ) -> Vec<String> {
     pool.members
         .iter()
@@ -1566,7 +1794,7 @@ fn pool_free_members(
     pool: &ResourcePoolDef,
     allocs: &HashMap<i64, HashMap<String, Vec<i64>>>,
     drains: &BTreeMap<String, ResourceDrain>,
-    dead_fenced: &HashSet<String>,
+    dead_fenced: &HashMap<String, usize>,
 ) -> Vec<String> {
     let mut used_by_res: HashMap<&str, usize> = HashMap::new();
     for res_map in allocs.values() {
@@ -1604,21 +1832,30 @@ fn ticket_has_pool_count(tokens: &[String]) -> bool {
 }
 
 /// Evaluate whether a ticket's request `tokens` is currently feasible given `drains` and
-/// `dead_fenced` (`claude #4`, `codex #3`). Returns `Ok(())` when feasible or `Err(reason)` when
-/// infeasible (infeasible queued tickets are skipped on evaluation, reserve 0 capacity, and display
-/// `[INFEASIBLE: ...]` in `resource status`).
+/// per-resource `dead_fenced` slot counts (`claude #4`, `codex #3`, `claude #4650 B1`).
+/// Returns `Ok(())` when feasible or `Err(reason)` when infeasible (infeasible queued tickets are
+/// skipped on evaluation, reserve 0 capacity, and display `[INFEASIBLE: ...]` in `resource status`).
 pub(crate) fn check_ticket_feasibility(
     ws: &Workspace,
     tokens: &[String],
+    exclusive: bool,
     allow_drained: bool,
     drains: &BTreeMap<String, ResourceDrain>,
-    dead_fenced: &HashSet<String>,
+    dead_fenced: &HashMap<String, usize>,
 ) -> std::result::Result<(), String> {
     let (concrete, pool_counts) = ws.parse_ticket_tokens(tokens);
 
     for res in &concrete {
-        if dead_fenced.contains(res) {
-            return Err(format!("{res} dead-fenced"));
+        let cap = ws.resource_capacity(res);
+        let fenced_slots = dead_fenced.get(res).copied().unwrap_or(0);
+        let needed_slots = concrete_slots_needed_for_ticket(ws, res, exclusive, &pool_counts);
+        if cap.saturating_sub(fenced_slots) < needed_slots {
+            if cap <= 1 {
+                return Err(format!("{res} dead-fenced"));
+            }
+            return Err(format!(
+                "{res} dead-fenced ({fenced_slots}/{cap} slot(s) fenced; need {needed_slots})"
+            ));
         }
         if !allow_drained {
             if let Some(d) = drains.get(res) {
@@ -1629,7 +1866,7 @@ pub(crate) fn check_ticket_feasibility(
             if pool_counts.contains_key(pool_name) {
                 if let Some(comps) = pool.member_companions.get(res) {
                     for c in comps {
-                        if dead_fenced.contains(c) {
+                        if dead_fenced.get(c).copied().unwrap_or(0) > 0 {
                             return Err(format!("companion {c} of {res} dead-fenced"));
                         }
                         if !allow_drained {
@@ -1655,7 +1892,7 @@ pub(crate) fn check_ticket_feasibility(
             if !eligible_set.contains(p.as_str()) {
                 let why = if drains.contains_key(p) {
                     "drained"
-                } else if dead_fenced.contains(p) {
+                } else if dead_fenced.get(p).copied().unwrap_or(0) > 0 {
                     "dead-fenced"
                 } else {
                     "companion unavailable"
@@ -1674,7 +1911,7 @@ pub(crate) fn check_ticket_feasibility(
                 if !eligible_set.contains(m.as_str()) {
                     if drains.contains_key(m) {
                         unavail_notes.push(format!("{m} drained"));
-                    } else if dead_fenced.contains(m) {
+                    } else if dead_fenced.get(m).copied().unwrap_or(0) > 0 {
                         unavail_notes.push(format!("{m} dead-fenced"));
                     } else {
                         unavail_notes.push(format!("{m} companion unavailable"));
@@ -1964,6 +2201,7 @@ fn reap_dead_in_tx(ws: &Workspace, tx: &rusqlite::Transaction<'_>) -> Result<Rea
         mapped.collect::<rusqlite::Result<Vec<_>>>()?
     };
     let now = now_iso();
+    let db_fail_closed = load_db_fail_closed_resources(tx);
     let mut outcome = ReapTxOutcome::default();
     for (seq, pid, ticks, state, fenced_job_id, fence_reason, job_id, owner, resources_json) in
         live_rows
@@ -1973,7 +2211,7 @@ fn reap_dead_in_tx(ws: &Workspace, tx: &rusqlite::Transaction<'_>) -> Result<Rea
                 let resources = load_ticket_resources_in_tx(tx, seq, &resources_json)?;
                 if resources
                     .iter()
-                    .any(|r| workspace_resource_requires_fail_closed_teardown(ws, r))
+                    .any(|r| resource_requires_fail_closed_teardown_with_set(ws, &db_fail_closed, r))
                 {
                     let changed = tx.execute(
                         "UPDATE resource_tickets
@@ -2409,8 +2647,15 @@ pub fn resource_status(ws: &Workspace, conn: &mut Connection) -> Result<Resource
                     continue;
                 }
                 let (owner_peer, job_id, job_host, holder) = resolve_holder(t);
-                let infeasible_reason =
-                    check_ticket_feasibility(ws, &t.resources, false, &drains, &dead_fenced).err();
+                let infeasible_reason = check_ticket_feasibility(
+                    ws,
+                    &t.resources,
+                    t.exclusive,
+                    false,
+                    &drains,
+                    &dead_fenced,
+                )
+                .err();
                 queued.push(QueueSummary {
                     no_backfill: t.no_backfill,
                     seq: t.seq,
@@ -2470,11 +2715,14 @@ pub fn resource_status(ws: &Workspace, conn: &mut Connection) -> Result<Resource
                     .member_companions
                     .get(m)
                     .is_some_and(|cs| cs.iter().any(|c| drains.contains_key(c)));
-            let m_dead = dead_fenced.contains(m)
+            let m_dead = dead_fenced.get(m).copied().unwrap_or(0) > 0
                 || pool
                     .member_companions
                     .get(m)
-                    .is_some_and(|cs| cs.iter().any(|c| dead_fenced.contains(c)));
+                    .is_some_and(|cs| {
+                        cs.iter()
+                            .any(|c| dead_fenced.get(c).copied().unwrap_or(0) > 0)
+                    });
             if m_drained {
                 drained_members.push(m.clone());
             }
@@ -2490,8 +2738,15 @@ pub fn resource_status(ws: &Workspace, conn: &mut Connection) -> Result<Resource
                 continue;
             };
             let (owner_peer, job_id, job_host, holder) = resolve_holder(t);
-            let infeasible_reason =
-                check_ticket_feasibility(ws, &t.resources, false, &drains, &dead_fenced).err();
+            let infeasible_reason = check_ticket_feasibility(
+                ws,
+                &t.resources,
+                t.exclusive,
+                false,
+                &drains,
+                &dead_fenced,
+            )
+            .err();
             if infeasible_reason.is_none() {
                 feasible_queued_demand = feasible_queued_demand.saturating_add(cnt);
             }
@@ -2568,7 +2823,8 @@ pub fn pick_from_pool(
 
     let mut candidates: Vec<(usize, bool, usize, String)> = Vec::new();
     for (idx, member) in pool.members.iter().enumerate() {
-        if drains.contains_key(member) || dead_fenced.contains(member) {
+        let cap = ws.resource_capacity(member);
+        if drains.contains_key(member) || dead_fenced.get(member).copied().unwrap_or(0) >= cap {
             continue;
         }
         if probe_ssh {
@@ -2584,7 +2840,6 @@ pub fn pick_from_pool(
             }
         }
         let held = held_count(member);
-        let cap = ws.resource_capacity(member);
         if held < cap {
             candidates.push((held, prefer != Some(member.as_str()), idx, member.clone()));
         }
@@ -2601,11 +2856,11 @@ pub fn pick_from_pool(
         pool.fallback.clone()
     };
     for fb in &fallbacks {
-        if drains.contains_key(fb) || dead_fenced.contains(fb) {
+        let cap = ws.resource_capacity(fb);
+        if drains.contains_key(fb) || dead_fenced.get(fb).copied().unwrap_or(0) >= cap {
             continue;
         }
         let held = held_count(fb);
-        let cap = ws.resource_capacity(fb);
         if held < cap {
             if probe_ssh {
                 let host = ws
@@ -2624,12 +2879,18 @@ pub fn pick_from_pool(
     }
 
     // If all pool members are currently full, return the least-loaded reachable primary member so caller can queue on it
-    if let Some(first) = pool.members.iter().find(|m| !drains.contains_key(*m) && !dead_fenced.contains(*m)) {
+    if let Some(first) = pool.members.iter().find(|m| {
+        !drains.contains_key(*m)
+            && dead_fenced.get(*m).copied().unwrap_or(0) < ws.resource_capacity(m)
+    }) {
         let mut all_members: Vec<(usize, bool, usize, String)> = pool
             .members
             .iter()
             .enumerate()
-            .filter(|(_, m)| !drains.contains_key(*m) && !dead_fenced.contains(*m))
+            .filter(|(_, m)| {
+                !drains.contains_key(*m)
+                    && dead_fenced.get(*m).copied().unwrap_or(0) < ws.resource_capacity(m)
+            })
             .map(|(i, m)| (held_count(m), prefer != Some(m.as_str()), i, m.clone()))
             .collect();
         all_members.sort();
@@ -3083,6 +3344,7 @@ pub fn acquire_ticket_with_options_deadline(
                             if let Err(reason) = check_ticket_feasibility(
                                 ws,
                                 &canonical,
+                                exclusive,
                                 allow_drained,
                                 &drains,
                                 &dead_fenced,
@@ -3585,9 +3847,10 @@ fn ticket_is_canceled_local_hardware(
     seq: i64,
     canonical: &[String],
 ) -> Result<bool> {
+    let db_fail_closed = load_db_fail_closed_resources(conn);
     if !canonical
         .iter()
-        .any(|r| workspace_resource_requires_fail_closed_teardown(ws, r))
+        .any(|r| resource_requires_fail_closed_teardown_with_set(ws, &db_fail_closed, r))
     {
         return Ok(false);
     }
@@ -4065,7 +4328,9 @@ fn evaluate_grant_eligibility_core(
     check_older_impact: bool,
 ) -> Option<(BTreeMap<String, Vec<i64>>, Option<i64>, Option<f64>)> {
     let dead_fenced = dead_fenced_resources(held, allocs);
-    if check_ticket_feasibility(ws, canonical, allow_drained, drains, &dead_fenced).is_err() {
+    if check_ticket_feasibility(ws, canonical, exclusive, allow_drained, drains, &dead_fenced)
+        .is_err()
+    {
         return None;
     }
 
@@ -4082,7 +4347,15 @@ fn evaluate_grant_eligibility_core(
         .filter(|t| {
             t.seq < seq
                 && !gate_ancestors.contains(&t.seq)
-                && check_ticket_feasibility(ws, &t.resources, false, drains, &dead_fenced).is_ok()
+                && check_ticket_feasibility(
+                    ws,
+                    &t.resources,
+                    t.exclusive,
+                    false,
+                    drains,
+                    &dead_fenced,
+                )
+                .is_ok()
         })
         .collect();
 
@@ -5089,7 +5362,15 @@ fn compute_blocking_deadlines_with_drains(
         .iter()
         .filter(|t| {
             t.seq < before_seq
-                && check_ticket_feasibility(ws, &t.resources, false, drains, &dead_fenced).is_ok()
+                && check_ticket_feasibility(
+                    ws,
+                    &t.resources,
+                    t.exclusive,
+                    false,
+                    drains,
+                    &dead_fenced,
+                )
+                .is_ok()
         })
         .collect();
     older_queued.sort_by_key(|t| t.seq);
@@ -5504,7 +5785,10 @@ fn compute_hol_blockers_with_drains(
 
     let mut sorted_queued: Vec<&ResourceTicket> = queued
         .iter()
-        .filter(|t| check_ticket_feasibility(ws, &t.resources, false, drains, &dead_fenced).is_ok())
+        .filter(|t| {
+            check_ticket_feasibility(ws, &t.resources, t.exclusive, false, drains, &dead_fenced)
+                .is_ok()
+        })
         .collect();
     sorted_queued.sort_by_key(|t| t.seq);
 
@@ -5532,10 +5816,10 @@ fn compute_hol_blockers_with_drains(
     }
 
     for (res_name, q_list) in queued_by_res {
-        if drains.contains_key(res_name) || dead_fenced.contains(res_name) {
+        let cap = ws.resource_capacity(res_name);
+        if drains.contains_key(res_name) || dead_fenced.get(res_name).copied().unwrap_or(0) >= cap {
             continue;
         }
-        let cap = ws.resource_capacity(res_name);
         let used = *used_by_res.get(res_name).unwrap_or(&0);
         let free = cap.saturating_sub(used);
         if free == 0 {
@@ -6836,14 +7120,18 @@ enum EphemeralInspectOutcome {
     Owned { running: bool },
 }
 
-fn requires_fail_closed_docker_teardown(ws: &Workspace, ctx: &TeardownContext<'_>) -> bool {
+fn requires_fail_closed_docker_teardown(
+    ws: &Workspace,
+    db_fail_closed: &HashSet<String>,
+    ctx: &TeardownContext<'_>,
+) -> bool {
     if ctx.container.is_some() {
         return true;
     }
     ctx.allocated_slots
         .keys()
         .chain(ctx.resources.iter())
-        .any(|r| workspace_resource_requires_fail_closed_teardown(ws, r))
+        .any(|r| resource_requires_fail_closed_teardown_with_set(ws, db_fail_closed, r))
 }
 
 #[cfg(test)]
@@ -7555,7 +7843,8 @@ fn verify_and_stop_workload_teardown_with_tools(
         };
     }
 
-    let fail_closed_docker = requires_fail_closed_docker_teardown(ws, ctx);
+    let db_fail_closed = load_db_fail_closed_resources(conn);
+    let fail_closed_docker = requires_fail_closed_docker_teardown(ws, &db_fail_closed, ctx);
     let ws_id = crate::ephemeral::workspace_id(ws);
     let job_identity = resolve_job_container_identity(conn, ctx.ticket_seq);
     if let Err(err) = stop_and_confirm_labelled_job_containers(
@@ -7590,15 +7879,22 @@ fn verify_and_stop_workload_teardown_with_tools(
             .allocated_slots
             .keys()
             .filter(|r| {
-                workspace_resource_requires_fail_closed_teardown(ws, r)
-                    && (r.as_str() == "sparks"
-                        || resource_owner_host(ws, r).is_some()
-                        || ws
-                            .config
-                            .resources
-                            .definitions
-                            .get(r.as_str())
-                            .is_some_and(|d| !d.hosts.is_empty()))
+                if !resource_requires_fail_closed_teardown_with_set(ws, &db_fail_closed, r) {
+                    return false;
+                }
+                let known_remote = r.as_str() == "sparks"
+                    || resource_owner_host(ws, r).is_some()
+                    || ws
+                        .config
+                        .resources
+                        .definitions
+                        .get(r.as_str())
+                        .is_some_and(|d| !d.hosts.is_empty());
+                let unknown_db_fail_closed_nonlocal = db_fail_closed.contains(r.as_str())
+                    && !ws.config.resources.definitions.contains_key(r.as_str())
+                    && !r.starts_with("gpu")
+                    && r.as_str() != "export-mem";
+                known_remote || unknown_db_fail_closed_nonlocal
             })
             .map(String::as_str)
             .collect();

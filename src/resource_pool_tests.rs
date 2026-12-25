@@ -1249,7 +1249,7 @@ fn suite4_healthy_remote_fence_and_live_teardown_are_busy_not_dead_fenced() {
     let q_gpu2 = make_pool_ticket(2, &["gpu:2"], "queued", live_pid, live_ticks, None, None, None, None);
     let q_gpu1 = make_pool_ticket(3, &["gpu:1"], "queued", live_pid, live_ticks, None, None, None, None);
     assert!(
-        check_ticket_feasibility(&ws, &q_gpu2.resources, false, &empty_drains, &df).is_ok(),
+        check_ticket_feasibility(&ws, &q_gpu2.resources, false, false, &empty_drains, &df).is_ok(),
         "gpu:2 must stay FEASIBLE behind healthy remote fenced_job_id"
     );
     assert!(
@@ -1295,7 +1295,7 @@ fn suite4_healthy_remote_fence_and_live_teardown_are_busy_not_dead_fenced() {
         "claude E: live 'teardown in progress' must NOT be dead-fenced"
     );
     assert!(
-        check_ticket_feasibility(&ws, &q_gpu2.resources, false, &empty_drains, &df_td).is_ok(),
+        check_ticket_feasibility(&ws, &q_gpu2.resources, false, false, &empty_drains, &df_td).is_ok(),
         "claude E: waiting gpu:2 must NEVER drop to [INFEASIBLE] during sibling gpu0 teardown"
     );
     for max_run in [None, Some(300u64)] {
@@ -2528,4 +2528,541 @@ fn suite8_nested_pool_refusal_and_exclusive_hosts_watch_schedule_pool_tokens() {
         ex_s8.hosts["kakapo"]
     );
     release_ticket(&mut conn_roce, g_s8.ticket_seq).unwrap();
+}
+
+// =========================================================================
+// Review #4650 B1: Counting lock with 1 dead-fenced slot still grants
+//                  remaining free slots (while exclusive & pool members stay strict)
+// =========================================================================
+#[test]
+fn review4650_b1_counting_lock_with_one_dead_fenced_slot_grants_remaining_free_slots() {
+    // 1. Pre-3b (OLD config) `build` (cap=5) with 1 dead-fenced slot [0]:
+    //    - Remaining 4 free `build` slots MUST still grant normally!
+    //    - `--exclusive` `build` request (needs all 5 slots > 4 remaining) MUST be infeasible/blocked!
+    //    - Once all 5 slots are dead-fenced, even 1-slot `build` is infeasible!
+    let (_tmp, ws_old, mut conn) = setup_ws(LEGACY_CLUSTER_TOML, false);
+    let sib_fenced = LiveSibling::spawn();
+    conn.execute(
+        "INSERT INTO resource_tickets (seq, resources_json, state, pid, pid_start_ticks, owner, command, fence_reason, created_at, granted_at)
+         VALUES (10, '[\"build\"]', 'held', ?1, ?2, 'agy', 'stuck-build', 'supervisor died during teardown', ?3, ?3)",
+        params![sib_fenced.pid, sib_fenced.ticks, now_iso()],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO resource_allocations (ticket_seq, resource, slot_index) VALUES (10, 'build', 0)",
+        [],
+    )
+    .unwrap();
+
+    // Acquire 4 concurrent normal 1-slot `build` leases across independent siblings!
+    let sibs: Vec<LiveSibling> = (0..4).map(|_| LiveSibling::spawn()).collect();
+    let mut grants = Vec::new();
+    for (idx, sib) in sibs.iter().enumerate() {
+        let g = acquire_ticket(
+            &ws_old,
+            &mut conn,
+            &["build".into()],
+            false,
+            false,
+            0,
+            None,
+            false,
+            10,
+            "codex",
+            &format!("normal-build-{idx}"),
+        )
+        .unwrap()
+        .expect("B1: counting lock build (cap=5) with 1 dead-fenced slot must grant remaining free slots");
+        assert_eq!(g.slots.get("build").map(Vec::len), Some(1));
+        reassign_ticket_to_sibling(&conn, g.ticket_seq, sib);
+        grants.push(g);
+    }
+    // 5th normal build now hits 0 free slots -> times out cleanly with EXIT_WAIT_TIMEOUT.
+    let fifth = acquire_ticket(
+        &ws_old,
+        &mut conn,
+        &["build".into()],
+        false,
+        false,
+        0,
+        None,
+        false,
+        10,
+        "codex",
+        "fifth-build",
+    )
+    .unwrap();
+    assert_eq!(fifth.unwrap_err(), EXIT_WAIT_TIMEOUT);
+
+    // Release all 4 normal builds, leaving only the 1 dead-fenced slot [0].
+    for g in grants {
+        release_ticket(&mut conn, g.ticket_seq).unwrap();
+    }
+
+    // `--exclusive` `build` needs all 5 slots (5 - 1 = 4 < 5): infeasible and cannot grant!
+    let empty_drains = BTreeMap::new();
+    let mut df_one = HashMap::new();
+    df_one.insert("build".to_string(), 1usize);
+    assert!(
+        check_ticket_feasibility(&ws_old, &["build".into()], false, false, &empty_drains, &df_one)
+            .is_ok(),
+        "B1: 1-slot build must be feasible with 1/5 slots dead-fenced"
+    );
+    assert!(
+        check_ticket_feasibility(&ws_old, &["build".into()], true, false, &empty_drains, &df_one)
+            .is_err(),
+        "B1: exclusive build (needs 5) must be infeasible with 1/5 slots dead-fenced"
+    );
+    let excl_res = acquire_ticket(
+        &ws_old,
+        &mut conn,
+        &["build".into()],
+        true,
+        false,
+        0,
+        None,
+        false,
+        10,
+        "codex",
+        "excl-build",
+    )
+    .unwrap();
+    assert_eq!(excl_res.unwrap_err(), EXIT_WAIT_TIMEOUT);
+
+    let mut df_all = HashMap::new();
+    df_all.insert("build".to_string(), 5usize);
+    assert!(
+        check_ticket_feasibility(&ws_old, &["build".into()], false, false, &empty_drains, &df_all)
+            .is_err(),
+        "B1: 1-slot build must be infeasible when all 5/5 slots are dead-fenced"
+    );
+    manual_release(&mut conn, 10, true).unwrap();
+
+    // 2. Allocatable pool member strict rule preserved (`ROCE_8SPARK_TOML` `kakapo`, cap=3):
+    //    1 dead-fenced slot on `kakapo` makes `kakapo` INELIGIBLE for `sparks:8` pool allocation
+    //    while concrete 1-slot `kakapo` build STILL grants on slot 1!
+    let (_tmp_roce, ws_roce, mut conn_roce) = setup_ws(ROCE_8SPARK_TOML, true);
+    conn_roce
+        .execute(
+            "INSERT INTO resource_tickets (seq, resources_json, state, pid, pid_start_ticks, owner, command, fence_reason, created_at, granted_at)
+             VALUES (20, '[\"kakapo\"]', 'held', ?1, ?2, 'agy', 'fenced-kakapo', 'container still running', ?3, ?3)",
+            params![sib_fenced.pid, sib_fenced.ticks, now_iso()],
+        )
+        .unwrap();
+    conn_roce
+        .execute(
+            "INSERT INTO resource_allocations (ticket_seq, resource, slot_index) VALUES (20, 'kakapo', 0)",
+            [],
+        )
+        .unwrap();
+
+    // Pool `sparks:8` MUST reject as infeasible because `kakapo` has a dead-fenced slot!
+    let err_s8 = acquire_ticket(
+        &ws_roce,
+        &mut conn_roce,
+        &["sparks:8".into()],
+        false,
+        false,
+        0,
+        None,
+        false,
+        10,
+        "agy",
+        "s8-fenced-kakapo",
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(
+        err_s8.contains("infeasible") && err_s8.contains("kakapo dead-fenced"),
+        "B1: allocatable pool must keep strict rule (any dead-fenced slot on kakapo => ineligible), got: {err_s8}"
+    );
+    // Concrete 1-slot `kakapo` build STILL grants on slot 1!
+    let g_kb = acquire_ticket(
+        &ws_roce,
+        &mut conn_roce,
+        &["kakapo".into()],
+        false,
+        false,
+        0,
+        None,
+        false,
+        10,
+        "codex",
+        "kakapo-build-slot1",
+    )
+    .unwrap()
+    .expect("B1: concrete 1-slot kakapo build must still grant when only 1/3 slot is dead-fenced");
+    assert_eq!(g_kb.slots.get("kakapo"), Some(&vec![1]));
+    release_ticket(&mut conn_roce, g_kb.ticket_seq).unwrap();
+    manual_release(&mut conn_roce, 20, true).unwrap();
+}
+
+// =========================================================================
+// Review #4650 B2: Old-config process (`serve` / older `build` waiter) reaping
+//                  after Step 3b STILL treats `ostrich..moa` as fail-closed
+//                  via `schema_meta['pools_fail_closed_json']`!
+// =========================================================================
+#[test]
+fn review4650_b2_old_config_reaper_keeps_ostrich_and_moa_fail_closed_via_db_meta() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    std::fs::create_dir_all(repo.join("peerswarm.state/work")).unwrap();
+
+    // Load OLD pre-3b config (`ws_old`: no `ostrich..kiwi` definitions, no `fail_closed_teardown` on `moa`).
+    std::fs::write(repo.join("peerswarm.toml"), LEGACY_CLUSTER_TOML).unwrap();
+    let ws_old = Workspace::load_from_root(repo.clone()).unwrap();
+    assert!(!workspace_resource_requires_fail_closed_teardown(&ws_old, "ostrich"));
+    assert!(!workspace_resource_requires_fail_closed_teardown(&ws_old, "moa"));
+
+    // Open DB and enable pool mode with NEW config (`ws_new`).
+    let mut conn = open_workspace_db(&ws_old).unwrap();
+    std::fs::write(repo.join("peerswarm.toml"), POOL_CLUSTER_TOML).unwrap();
+    let ws_new = Workspace::load_from_root(repo.clone()).unwrap();
+    pool_mode_enable(&ws_new, &mut conn, &[], "operator").unwrap();
+
+    // Verify `schema_meta['pools_fail_closed_json']` contains `ostrich..moa`, `gpu0`, `gpu1`,
+    // `export-mem`, `*-gpu`, and NOT `build` or `kakapo`.
+    let fc_set = load_db_fail_closed_resources(&conn);
+    for res in ["ostrich", "dodo", "emu", "kiwi", "rhea", "moa", "gpu0", "gpu1", "export-mem", "kakapo-gpu", "cassowary-gpu"] {
+        assert!(fc_set.contains(res), "B2: pools_fail_closed_json must contain {res}, got: {fc_set:?}");
+    }
+    assert!(!fc_set.contains("build") && !fc_set.contains("kakapo"));
+
+    // Insert 3 dead-PID (`pid = 99_999_999`) held tickets with provisional `'teardown in progress'` fence:
+    //   #101 holds `ostrich` (unknown to `ws_old`!),
+    //   #102 holds `moa` (no `fail_closed_teardown` flag in `ws_old`!),
+    //   #103 holds `build` (CPU-only -> SHOULD be reaped cleanly!).
+    for (seq, res) in [(101, "ostrich"), (102, "moa"), (103, "build")] {
+        let rj = serde_json::to_string(&vec![res]).unwrap();
+        conn.execute(
+            "INSERT INTO resource_tickets (seq, resources_json, granted_resources_json, state, pid, pid_start_ticks, owner, command, fence_reason, created_at, granted_at)
+             VALUES (?1, ?2, ?2, 'held', 99999999, 1, 'agy', 'dead-sup-td', ?3, ?4, ?4)",
+            params![seq, rj, TEARDOWN_IN_PROGRESS_FENCE, now_iso()],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO resource_allocations (ticket_seq, resource, slot_index) VALUES (?1, ?2, 0)",
+            params![seq, res],
+        )
+        .unwrap();
+    }
+
+    // Reap using `ws_old` (simulating long-running pre-3b `peerswarm serve` or old `build` waiter)!
+    let reaped = reap_dead_tickets(&ws_old, &mut conn).unwrap();
+    assert_eq!(reaped, 1, "B2: only CPU-only 'build' (#103) may be reaped; ostrich & moa must stay fenced!");
+
+    for seq in [101, 102] {
+        let (st, reason, alloc_cnt): (String, Option<String>, i64) = conn
+            .query_row(
+                "SELECT t.state, t.fence_reason, (SELECT COUNT(*) FROM resource_allocations a WHERE a.ticket_seq = t.seq)
+                   FROM resource_tickets t WHERE t.seq = ?1",
+                params![seq],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(st, "held", "B2: ticket #{seq} must stay held under old-config reaper");
+        assert_eq!(
+            reason.as_deref(),
+            Some(SUPERVISOR_DIED_DURING_TEARDOWN_FENCE),
+            "B2: ticket #{seq} must upgrade to supervisor died during teardown"
+        );
+        assert_eq!(alloc_cnt, 1, "B2: ticket #{seq} must keep its allocation intact");
+    }
+    let st_build: String = conn
+        .query_row("SELECT state FROM resource_tickets WHERE seq = 103", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(st_build, "released");
+
+    // Also verify `retain_local_hardware_on_stop_for_ws` with `ws_old` STILL fences held `rhea`!
+    let (live_pid, live_ticks) = current_pid_and_ticks();
+    conn.execute(
+        "INSERT INTO jobs (id, name, unit_name, host, peer_id, workdir, locks_json, command, log_path, exit_file, status, started_at)
+         VALUES (888, 'b2-old-stop', 'ps-b2-888', 'local', 'agy', '/tmp', '[\"rhea\"]', 'sleep 60', '/tmp/888.log', '/tmp/888.exit', 'running', ?1)",
+        params![now_iso()],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO resource_tickets (seq, job_id, resources_json, granted_resources_json, state, pid, pid_start_ticks, owner, command, created_at, granted_at)
+         VALUES (104, 888, '[\"rhea\"]', '[\"rhea\"]', 'held', ?1, ?2, 'agy', 'b2-rhea', ?3, ?3)",
+        params![live_pid, live_ticks, now_iso()],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO resource_allocations (ticket_seq, resource, slot_index) VALUES (104, 'rhea', 0)",
+        [],
+    )
+    .unwrap();
+    let fenced_on_stop =
+        crate::jobs::retain_local_hardware_on_stop_for_ws(Some(&ws_old), &conn, 888).unwrap();
+    assert_eq!(
+        fenced_on_stop, 1,
+        "B2: old-config retain_local_hardware_on_stop must fence held rhea via pools_fail_closed_json"
+    );
+}
+
+// =========================================================================
+// Review #4650 I1: `pool-mode enable` AND `pool-mode disable` refuse and list
+//                  queued `gpu1`/`moa` pool-member tickets (while allowing
+//                  non-conflicting held jobs)
+// =========================================================================
+#[test]
+fn review4650_i1_pool_mode_enable_and_disable_refuse_and_list_queued_pool_member_tickets() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    std::fs::create_dir_all(repo.join("peerswarm.state/work")).unwrap();
+    std::fs::write(repo.join("peerswarm.toml"), LEGACY_CLUSTER_TOML).unwrap();
+    let ws_old = Workspace::load_from_root(repo.clone()).unwrap();
+    let mut conn = open_workspace_db(&ws_old).unwrap();
+
+    // Put migration timestamp & ticks safely in the past so our newly spawned post-v30 siblings
+    // pass I2 cleanly and specifically test I1!
+    set_meta(&conn, "v30_migrated_at", "2026-01-01T00:00:00Z").unwrap();
+    set_meta(&conn, "v30_migrated_ticks", "1").unwrap();
+
+    let sib_held = LiveSibling::spawn();
+    let sib_q1 = LiveSibling::spawn();
+    let sib_q2 = LiveSibling::spawn();
+
+    // Hold `gpu0` and `moa` (allowed to remain running across enable AND disable!).
+    conn.execute(
+        "INSERT INTO resource_tickets (seq, resources_json, state, pid, pid_start_ticks, owner, command, created_at, granted_at)
+         VALUES (10, '[\"gpu0\",\"moa\"]', 'held', ?1, ?2, 'agy', 'held-non-conflict', '2026-12-25T12:00:00Z', '2026-12-25T12:00:00Z')",
+        params![sib_held.pid, sib_held.ticks],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO resource_allocations (ticket_seq, resource, slot_index) VALUES (10, 'gpu0', 0), (10, 'moa', 0)",
+        [],
+    )
+    .unwrap();
+
+    // Queue post-v30 waiters on `gpu1` (#11) and `moa` (#12).
+    conn.execute(
+        "INSERT INTO resource_tickets (seq, resources_json, state, pid, pid_start_ticks, owner, command, created_at)
+         VALUES (11, '[\"gpu1\"]', 'queued', ?1, ?2, 'claude', 'q-gpu1', '2026-12-25T12:05:00Z')",
+        params![sib_q1.pid, sib_q1.ticks],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO resource_tickets (seq, resources_json, state, pid, pid_start_ticks, owner, command, created_at)
+         VALUES (12, '[\"moa\"]', 'queued', ?1, ?2, 'codex', 'q-moa', '2026-12-25T12:06:00Z')",
+        params![sib_q2.pid, sib_q2.ticks],
+    )
+    .unwrap();
+
+    std::fs::write(repo.join("peerswarm.toml"), POOL_CLUSTER_TOML).unwrap();
+    let ws_new = Workspace::load_from_root(repo.clone()).unwrap();
+
+    // `pool-mode enable` MUST refuse and list BOTH #11 (`gpu1`) and #12 (`moa`)!
+    let err_en = pool_mode_enable(&ws_new, &mut conn, &[], "operator")
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err_en.contains("#11") && err_en.contains("gpu1") && err_en.contains("#12") && err_en.contains("moa"),
+        "I1: pool-mode enable must refuse and list queued gpu1 (#11) & moa (#12), got: {err_en}"
+    );
+
+    // Release queued #11 & #12 (keeping held #10 on gpu0+moa running!) -> enable SUCCEEDS!
+    release_ticket(&mut conn, 11).unwrap();
+    release_ticket(&mut conn, 12).unwrap();
+    let out_en = pool_mode_enable(&ws_new, &mut conn, &[], "operator").unwrap();
+    assert!(out_en.pools_active && !out_en.refreshed);
+
+    // Now in pool mode, enqueue new waiters on `gpu1` (#21) and `moa` (#22).
+    conn.execute(
+        "INSERT INTO resource_tickets (seq, resources_json, state, pid, pid_start_ticks, owner, command, created_at)
+         VALUES (21, '[\"gpu1\"]', 'queued', ?1, ?2, 'claude', 'q-gpu1-post', '2026-12-25T12:10:00Z')",
+        params![sib_q1.pid, sib_q1.ticks],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO resource_tickets (seq, resources_json, state, pid, pid_start_ticks, owner, command, created_at)
+         VALUES (22, '[\"moa\"]', 'queued', ?1, ?2, 'codex', 'q-moa-post', '2026-12-25T12:11:00Z')",
+        params![sib_q2.pid, sib_q2.ticks],
+    )
+    .unwrap();
+
+    // `pool-mode disable` MUST refuse and list BOTH #21 (`gpu1`) and #22 (`moa`), even when invoked
+    // with reverted `ws_old` (via `pools_members_json`)!
+    for (label, ws_ref) in [("new-cfg", &ws_new), ("reverted-old-cfg", &ws_old)] {
+        let err_dis = pool_mode_disable(ws_ref, &mut conn, "operator")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err_dis.contains("#21") && err_dis.contains("gpu1") && err_dis.contains("#22") && err_dis.contains("moa"),
+            "I1 ({label}): pool-mode disable must refuse and list queued gpu1 (#21) & moa (#22), got: {err_dis}"
+        );
+    }
+
+    // Release queued #21 & #22 (keeping held #10 running!) -> disable SUCCEEDS and clears `pools_fail_closed_json`!
+    release_ticket(&mut conn, 21).unwrap();
+    release_ticket(&mut conn, 22).unwrap();
+    let out_dis = pool_mode_disable(&ws_new, &mut conn, "operator").unwrap();
+    assert!(!out_dis.pools_active);
+    assert!(
+        load_db_fail_closed_resources(&conn).is_empty(),
+        "pool-mode disable must clear pools_fail_closed_json"
+    );
+    release_ticket(&mut conn, 10).unwrap();
+}
+
+// =========================================================================
+// Review #4650 I2: `pool-mode enable` rejects a queued ticket inserted AFTER
+//                  `v30_migrated_at` by a pre-migration process whose
+//                  `pid_start_ticks <= v30_migrated_ticks` (and same-second `<=`)
+// =========================================================================
+#[test]
+fn review4650_i2_pool_mode_enable_rejects_pre_v30_process_enqueuing_after_v30_migrated_at() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    std::fs::create_dir_all(repo.join("peerswarm.state/work")).unwrap();
+    std::fs::write(repo.join("peerswarm.toml"), POOL_CLUSTER_TOML).unwrap();
+    let ws_new = Workspace::load_from_root(repo.clone()).unwrap();
+    let mut conn = open_workspace_db(&ws_new).unwrap();
+
+    // Spawn a live process representing a pre-migration v28 binary (`sib_pre`), then simulate
+    // v30 migration completing AT or AFTER `sib_pre` started (`v30_migrated_ticks == sib_pre.ticks`).
+    let sib_pre = LiveSibling::spawn();
+    set_meta(&conn, "v30_migrated_at", "2026-12-25T10:00:00Z").unwrap();
+    set_meta(&conn, "v30_migrated_ticks", &sib_pre.ticks.to_string()).unwrap();
+
+    // 1. Pre-migration process enqueues a non-pool `build` ticket STRICTLY AFTER `v30_migrated_at`!
+    //    `created_at > v30_migrated_at`, BUT `pid_start_ticks <= v30_migrated_ticks` -> MUST REJECT!
+    conn.execute(
+        "INSERT INTO resource_tickets (seq, resources_json, state, pid, pid_start_ticks, owner, command, created_at)
+         VALUES (41, '[\"build\"]', 'queued', ?1, ?2, 'claude', 'pre-v30-late-enqueue', '2026-12-25T12:00:00Z')",
+        params![sib_pre.pid, sib_pre.ticks],
+    )
+    .unwrap();
+    let err_ticks = pool_mode_enable(&ws_new, &mut conn, &[], "operator")
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err_ticks.contains("#41") && err_ticks.contains("pre-v30 queued"),
+        "I2: queued ticket from pre-v30 process (pid_start_ticks <= v30_migrated_ticks) enqueued after v30_migrated_at MUST be refused, got: {err_ticks}"
+    );
+    release_ticket(&mut conn, 41).unwrap();
+
+    // 2. Same-second `created_at == v30_migrated_at` (even with fresher ticks) -> MUST REJECT (`<=`)!
+    // Sleep 20ms so a newly spawned child has strictly greater start_ticks than `sib_pre.ticks`.
+    thread::sleep(Duration::from_millis(25));
+    let sib_post = LiveSibling::spawn();
+    assert!(sib_post.ticks > sib_pre.ticks);
+    conn.execute(
+        "INSERT INTO resource_tickets (seq, resources_json, state, pid, pid_start_ticks, owner, command, created_at)
+         VALUES (42, '[\"build\"]', 'queued', ?1, ?2, 'codex', 'same-second', '2026-12-25T10:00:00Z')",
+        params![sib_post.pid, sib_post.ticks],
+    )
+    .unwrap();
+    let err_same_sec = pool_mode_enable(&ws_new, &mut conn, &[], "operator")
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err_same_sec.contains("#42") && err_same_sec.contains("pre-v30 queued"),
+        "I2: queued ticket at exact same second as v30_migrated_at MUST be refused, got: {err_same_sec}"
+    );
+    release_ticket(&mut conn, 42).unwrap();
+
+    // 3. Contrast: genuinely post-v30 non-pool `build` waiter (`created_at > v30_migrated_at` AND
+    //    `pid_start_ticks > v30_migrated_ticks`) IS allowed by `pool-mode enable`!
+    conn.execute(
+        "INSERT INTO resource_tickets (seq, resources_json, state, pid, pid_start_ticks, owner, command, created_at)
+         VALUES (43, '[\"build\"]', 'queued', ?1, ?2, 'codex', 'post-v30-build', '2026-12-25T12:00:00Z')",
+        params![sib_post.pid, sib_post.ticks],
+    )
+    .unwrap();
+    let ok_en = pool_mode_enable(&ws_new, &mut conn, &[], "operator").unwrap();
+    assert!(ok_en.pools_active);
+    release_ticket(&mut conn, 43).unwrap();
+}
+
+// =========================================================================
+// Review #4650 M4: Refreshing `pools_members_json` / `pools_fail_closed_json`
+//                  when adding `kakapo`/`cassowary` on RoCE while already active
+// =========================================================================
+#[test]
+fn review4650_m4_pool_mode_refresh_updates_members_and_fail_closed_meta_for_roce_expansion() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    std::fs::create_dir_all(repo.join("peerswarm.state/work")).unwrap();
+    std::fs::write(repo.join("peerswarm.toml"), POOL_CLUSTER_TOML).unwrap();
+    let ws_6 = Workspace::load_from_root(repo.clone()).unwrap();
+    let mut conn = open_workspace_db(&ws_6).unwrap();
+
+    let first = pool_mode_enable(&ws_6, &mut conn, &[], "operator").unwrap();
+    assert!(first.pools_active && !first.refreshed);
+    let members_before: Vec<String> = serde_json::from_str(
+        &get_meta(&conn, "pools_members_json").expect("pools_members_json written"),
+    )
+    .unwrap();
+    assert!(!members_before.contains(&"kakapo".to_string()));
+    assert!(!members_before.contains(&"cassowary".to_string()));
+
+    // Upgrade `peerswarm.toml` to 8-Spark RoCE (adding `kakapo`, `cassowary`, + companions).
+    std::fs::write(repo.join("peerswarm.toml"), ROCE_8SPARK_TOML).unwrap();
+    let ws_8 = Workspace::load_from_root(repo.clone()).unwrap();
+
+    let sib_q = LiveSibling::spawn();
+    let sib_h = LiveSibling::spawn();
+    // Hold an existing `kakapo` build (allowed!) AND queue a waiter on newly added `kakapo` (#60).
+    conn.execute(
+        "INSERT INTO resource_tickets (seq, resources_json, granted_resources_json, state, pid, pid_start_ticks, owner, command, created_at, granted_at)
+         VALUES (59, '[\"kakapo\"]', '[\"kakapo\"]', 'held', ?1, ?2, 'agy', 'held-kakapo', ?3, ?3)",
+        params![sib_h.pid, sib_h.ticks, now_iso()],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO resource_allocations (ticket_seq, resource, slot_index) VALUES (59, 'kakapo', 0)",
+        [],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO resource_tickets (seq, resources_json, state, pid, pid_start_ticks, owner, command, created_at)
+         VALUES (60, '[\"kakapo\"]', 'queued', ?1, ?2, 'claude', 'queued-kakapo', ?3)",
+        params![sib_q.pid, sib_q.ticks, now_iso()],
+    )
+    .unwrap();
+
+    // Refresh MUST refuse while a queued ticket touches newly-added member `kakapo`!
+    let err_ref = pool_mode_enable(&ws_8, &mut conn, &[], "operator")
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err_ref.contains("#60") && err_ref.contains("kakapo"),
+        "M4: pool-mode refresh must refuse queued ticket touching newly added member kakapo, got: {err_ref}"
+    );
+    release_ticket(&mut conn, 60).unwrap();
+
+    // Keep an unrelated already-pool-mode queued `gpu:1` waiter (#61) AND held `kakapo` (#59):
+    // refresh MUST succeed atomically and update `pools_members_json` + `pools_fail_closed_json`!
+    conn.execute(
+        "INSERT INTO resource_tickets (seq, resources_json, state, pid, pid_start_ticks, owner, command, created_at)
+         VALUES (61, '[\"gpu:1\"]', 'queued', ?1, ?2, 'codex', 'queued-gpu1-pool', ?3)",
+        params![sib_q.pid, sib_q.ticks, now_iso()],
+    )
+    .unwrap();
+    let refreshed = pool_mode_enable(
+        &ws_8,
+        &mut conn,
+        &[("rhea".into(), "roce-check".into())],
+        "operator",
+    )
+    .unwrap();
+    assert!(refreshed.pools_active && refreshed.refreshed);
+    assert_eq!(refreshed.drains_applied.len(), 1);
+    let members_after: Vec<String> = serde_json::from_str(
+        &get_meta(&conn, "pools_members_json").expect("pools_members_json refreshed"),
+    )
+    .unwrap();
+    for m in ["kakapo", "cassowary", "kakapo-gpu", "cassowary-gpu"] {
+        assert!(
+            members_after.contains(&m.to_string()),
+            "M4: refreshed pools_members_json must include {m}, got: {members_after:?}"
+        );
+    }
+    let fc_after = load_db_fail_closed_resources(&conn);
+    assert!(fc_after.contains("kakapo-gpu") && fc_after.contains("cassowary-gpu") && fc_after.contains("moa"));
+    assert!(!fc_after.contains("kakapo") && !fc_after.contains("cassowary"));
+    release_ticket(&mut conn, 59).unwrap();
+    release_ticket(&mut conn, 61).unwrap();
 }

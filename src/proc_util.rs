@@ -81,6 +81,27 @@ pub fn current_pid_and_ticks() -> (i64, i64) {
     (pid, ticks)
 }
 
+/// Current system uptime in Linux clock ticks (`_SC_CLK_TCK`), matching the exact unit and
+/// origin of `/proc/<pid>/stat` field 22 (`starttime` / `resource_tickets.pid_start_ticks`).
+/// Used at `v29 -> v30` migration so `pool-mode enable` can detect queued tickets inserted by
+/// any process that started before the v30 migration (even if it enqueues after migration).
+pub fn current_boot_ticks() -> i64 {
+    let clk_tck = unsafe { libc::sysconf(libc::_SC_CLK_TCK) };
+    let hz = if clk_tck > 0 { clk_tck as f64 } else { 100.0 };
+    if let Ok(text) = std::fs::read_to_string("/proc/uptime") {
+        if let Some(secs) = text
+            .split_whitespace()
+            .next()
+            .and_then(|s| s.parse::<f64>().ok())
+        {
+            if secs.is_finite() && secs >= 0.0 {
+                return (secs * hz).ceil() as i64;
+            }
+        }
+    }
+    current_pid_and_ticks().1
+}
+
 /// True iff `pid` is alive, non-zombie, and (if `expected_start_ticks > 0`) matches its start time.
 pub fn is_process_alive(pid: i64, expected_start_ticks: i64) -> bool {
     let Some(stat) = read_proc_stat(pid) else {

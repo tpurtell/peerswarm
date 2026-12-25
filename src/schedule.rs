@@ -1040,7 +1040,7 @@ pub fn is_gpu_spark_lock(lock: &str, gpu_spark_locks: &std::collections::BTreeSe
 
 /// Read-only snapshot of live RTX (`gpu0`/`gpu1`) and Sparks/off-grid Spark lock headroom.
 pub fn live_hardware_availability(ws: &Workspace, conn: &Connection) -> LiveHardwareAvailability {
-    use std::collections::{HashMap, HashSet};
+    use std::collections::HashMap;
 
     let mut held_by_res: HashMap<String, usize> = HashMap::new();
     if let Ok(mut stmt) = conn.prepare(
@@ -1054,23 +1054,25 @@ pub fn live_hardware_availability(ws: &Workspace, conn: &Connection) -> LiveHard
     }
 
     let drains = crate::resource::load_drains(conn).unwrap_or_default();
-    let mut dead_fenced: HashSet<String> = HashSet::new();
+    let mut dead_fenced: HashMap<String, usize> = HashMap::new();
     if let Ok(mut stmt) = conn.prepare(
-        "SELECT DISTINCT a.resource, t.pid, t.pid_start_ticks, t.fenced_job_id, t.fence_reason
+        "SELECT a.resource, COUNT(*), t.pid, t.pid_start_ticks, t.fenced_job_id, t.fence_reason
            FROM resource_tickets t
            JOIN resource_allocations a ON a.ticket_seq = t.seq
-          WHERE t.state = 'held'",
+          WHERE t.state = 'held'
+          GROUP BY a.ticket_seq, a.resource",
     ) {
         if let Ok(rows) = stmt.query_map([], |r| {
             Ok((
                 r.get::<_, String>(0)?,
                 r.get::<_, i64>(1)?,
                 r.get::<_, i64>(2)?,
-                r.get::<_, Option<i64>>(3)?,
-                r.get::<_, Option<String>>(4)?,
+                r.get::<_, i64>(3)?,
+                r.get::<_, Option<i64>>(4)?,
+                r.get::<_, Option<String>>(5)?,
             ))
         }) {
-            for (res, pid, ticks, fenced_job_id, fence_reason) in rows.flatten() {
+            for (res, slot_cnt, pid, ticks, fenced_job_id, fence_reason) in rows.flatten() {
                 let hard_reason = fence_reason.as_deref().is_some_and(|s| {
                     let tr = s.trim();
                     !tr.is_empty() && tr != "teardown in progress"
@@ -1079,7 +1081,7 @@ pub fn live_hardware_availability(ws: &Workspace, conn: &Connection) -> LiveHard
                     || (crate::resource::is_ticket_fenced(fenced_job_id, fence_reason.as_deref())
                         && !crate::proc_util::is_process_alive(pid, ticks));
                 if dead_fenced_row {
-                    dead_fenced.insert(res);
+                    *dead_fenced.entry(res).or_insert(0) += slot_cnt.max(0) as usize;
                 }
             }
         }
@@ -1089,14 +1091,15 @@ pub fn live_hardware_availability(ws: &Workspace, conn: &Connection) -> LiveHard
     let mut queued_pool_demand: HashMap<String, usize> = HashMap::new();
     let mut queued_pool_tickets: HashMap<String, usize> = HashMap::new();
     if let Ok(mut stmt) = conn.prepare(
-        "SELECT resources_json FROM resource_tickets WHERE state = 'queued'",
+        "SELECT resources_json, exclusive FROM resource_tickets WHERE state = 'queued'",
     ) {
-        if let Ok(rows) = stmt.query_map([], |r| r.get::<_, String>(0)) {
-            for raw in rows.flatten() {
+        if let Ok(rows) = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)? != 0))) {
+            for (raw, exclusive) in rows.flatten() {
                 if let Ok(locks) = serde_json::from_str::<Vec<String>>(&raw) {
                     let feasible = crate::resource::check_ticket_feasibility(
                         ws,
                         &locks,
+                        exclusive,
                         false,
                         &drains,
                         &dead_fenced,
@@ -1151,7 +1154,8 @@ pub fn live_hardware_availability(ws: &Workspace, conn: &Connection) -> LiveHard
             let queued = *queued_by_res.get(name).unwrap_or(&0);
             avail.rtx_total += cap;
             avail.rtx_queued += queued;
-            let unavailable = drains.contains_key(name) || dead_fenced.contains(name);
+            let unavailable = drains.contains_key(name)
+                || dead_fenced.get(name).copied().unwrap_or(0) >= cap;
             if !unavailable && queued == 0 {
                 avail.rtx_free += cap.saturating_sub(held);
             } else if !unavailable {
@@ -1182,7 +1186,8 @@ pub fn live_hardware_availability(ws: &Workspace, conn: &Connection) -> LiveHard
                 .unwrap_or(1);
             let held = *held_by_res.get(&name).unwrap_or(&0);
             let queued = *queued_by_res.get(&name).unwrap_or(&0);
-            let unavailable = drains.contains_key(&name) || dead_fenced.contains(&name);
+            let unavailable = drains.contains_key(&name)
+                || dead_fenced.get(&name).copied().unwrap_or(0) >= cap;
             if !unavailable && held < cap && queued == 0 {
                 avail.sparks_free_locks.push(name);
             } else if !unavailable {

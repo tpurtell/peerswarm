@@ -5,8 +5,8 @@ use crate::config::{parse_pool_count_token, Workspace};
 use crate::exclusive_hosts::resource_covered_hosts;
 use crate::proc_util::is_process_alive;
 use crate::resource::{
-    is_provisional_teardown_fence, is_ticket_fenced,
-    workspace_resource_requires_fail_closed_teardown,
+    is_provisional_teardown_fence, is_ticket_fenced, load_db_fail_closed_resources,
+    resource_requires_fail_closed_teardown_with_set,
 };
 use crate::{db, jobs, tmux::shell_quote};
 use sha2::{Digest, Sha256};
@@ -255,7 +255,11 @@ struct HeldTicket {
     fence_reason: Option<String>,
 }
 
-fn is_held_ticket_active(ws: &Workspace, t: &HeldTicket) -> bool {
+fn is_held_ticket_active(
+    ws: &Workspace,
+    db_fail_closed: &std::collections::HashSet<String>,
+    t: &HeldTicket,
+) -> bool {
     if is_process_alive(t.pid, t.pid_start_ticks) {
         return true;
     }
@@ -263,7 +267,7 @@ fn is_held_ticket_active(ws: &Workspace, t: &HeldTicket) -> bool {
         return t
             .resources
             .iter()
-            .any(|r| workspace_resource_requires_fail_closed_teardown(ws, r));
+            .any(|r| resource_requires_fail_closed_teardown_with_set(ws, db_fail_closed, r));
     }
     is_ticket_fenced(t.fenced_job_id, t.fence_reason.as_deref())
 }
@@ -281,7 +285,7 @@ fn format_lock_reason(prefix: &str, resources: &BTreeSet<String>, seqs: &BTreeSe
 
 fn load_held_tickets(
     ws: &Workspace,
-) -> Result<(BTreeMap<i64, HeldTicket>, Vec<i64>), &'static str> {
+) -> Result<(BTreeMap<i64, HeldTicket>, Vec<i64>, std::collections::HashSet<String>), &'static str> {
     let conn = rusqlite::Connection::open_with_flags(
         &ws.db_path,
         rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
@@ -290,6 +294,7 @@ fn load_held_tickets(
     conn.busy_timeout(Duration::from_millis(250)).map_err(|_| {
         "resource lock state unavailable (busy_timeout failed); skipping remote SSH sweep"
     })?;
+    let db_fail_closed = load_db_fail_closed_resources(&conn);
     let mut stmt = conn
         .prepare(
             "SELECT t.seq, t.resources_json, t.exclusive, t.pid, t.pid_start_ticks,
@@ -360,7 +365,7 @@ fn load_held_tickets(
             }
         }
     }
-    Ok((by_seq, bad_json_seqs))
+    Ok((by_seq, bad_json_seqs, db_fail_closed))
 }
 
 /// Read-only check whether remote `host` currently has an active held exclusive
@@ -377,7 +382,7 @@ fn host_exclusive_lock(
     if host == "local" {
         return HostLockState::Free;
     }
-    let (by_seq, bad_json_seqs) = match load_held_tickets(ws) {
+    let (by_seq, bad_json_seqs, db_fail_closed) = match load_held_tickets(ws) {
         Ok(ok) => ok,
         Err(reason) => return HostLockState::Unavailable(reason),
     };
@@ -392,7 +397,7 @@ fn host_exclusive_lock(
 
     let active: Vec<HeldTicket> = by_seq
         .into_values()
-        .filter(|t| is_held_ticket_active(ws, t))
+        .filter(|t| is_held_ticket_active(ws, &db_fail_closed, t))
         .collect();
     if active.is_empty() {
         return HostLockState::Free;

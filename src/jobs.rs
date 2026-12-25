@@ -5850,9 +5850,12 @@ pub(crate) fn retain_local_hardware_on_stop_for_ws(
     conn: &Connection,
     job_id: i64,
 ) -> Result<usize> {
+    let db_fail_closed = resource::load_db_fail_closed_resources(conn);
     let requires_fail_closed = |res: &str| match ws {
-        Some(w) => resource::workspace_resource_requires_fail_closed_teardown(w, res),
-        None => resource::resource_requires_fail_closed_teardown(res),
+        Some(w) => resource::resource_requires_fail_closed_teardown_with_set(w, &db_fail_closed, res),
+        None => {
+            resource::resource_requires_fail_closed_teardown(res) || db_fail_closed.contains(res)
+        }
     };
 
     let held_seqs_to_fence: Vec<i64> = {
@@ -6294,10 +6297,15 @@ pub fn stop_job(ws: &Workspace, conn: &Connection, target: &str) -> Result<JobRe
                         );
                     }
                     crate::docker_teardown::DockerTeardownCheck::Unknown { reason } => {
+                        let db_fail_closed = resource::load_db_fail_closed_resources(conn);
                         let has_hw_locks = serde_json::from_str::<Vec<String>>(&job.locks_json)
                             .map(|locks| {
                                 locks.iter().any(|r| {
-                                    resource::workspace_resource_requires_fail_closed_teardown(ws, r)
+                                    resource::resource_requires_fail_closed_teardown_with_set(
+                                        ws,
+                                        &db_fail_closed,
+                                        r,
+                                    )
                                 })
                             })
                             .unwrap_or(false);
