@@ -5,8 +5,8 @@ use crate::config::{parse_pool_count_token, Workspace};
 use crate::exclusive_hosts::resource_covered_hosts;
 use crate::proc_util::is_process_alive;
 use crate::resource::{
-    is_provisional_teardown_fence, is_ticket_fenced, load_db_fail_closed_resources,
-    resource_requires_fail_closed_teardown_with_set,
+    is_provisional_teardown_fence, is_ticket_fenced, load_db_fail_closed_policy,
+    resource_requires_fail_closed_teardown_with_policy, DbFailClosedPolicy,
 };
 use crate::{db, jobs, tmux::shell_quote};
 use sha2::{Digest, Sha256};
@@ -257,7 +257,7 @@ struct HeldTicket {
 
 fn is_held_ticket_active(
     ws: &Workspace,
-    db_fail_closed: &std::collections::HashSet<String>,
+    db_fail_closed: &DbFailClosedPolicy,
     t: &HeldTicket,
 ) -> bool {
     if is_process_alive(t.pid, t.pid_start_ticks) {
@@ -267,7 +267,7 @@ fn is_held_ticket_active(
         return t
             .resources
             .iter()
-            .any(|r| resource_requires_fail_closed_teardown_with_set(ws, db_fail_closed, r));
+            .any(|r| resource_requires_fail_closed_teardown_with_policy(ws, db_fail_closed, r));
     }
     is_ticket_fenced(t.fenced_job_id, t.fence_reason.as_deref())
 }
@@ -285,7 +285,7 @@ fn format_lock_reason(prefix: &str, resources: &BTreeSet<String>, seqs: &BTreeSe
 
 fn load_held_tickets(
     ws: &Workspace,
-) -> Result<(BTreeMap<i64, HeldTicket>, Vec<i64>, std::collections::HashSet<String>), &'static str> {
+) -> Result<(BTreeMap<i64, HeldTicket>, Vec<i64>, DbFailClosedPolicy), &'static str> {
     let conn = rusqlite::Connection::open_with_flags(
         &ws.db_path,
         rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
@@ -294,7 +294,7 @@ fn load_held_tickets(
     conn.busy_timeout(Duration::from_millis(250)).map_err(|_| {
         "resource lock state unavailable (busy_timeout failed); skipping remote SSH sweep"
     })?;
-    let db_fail_closed = load_db_fail_closed_resources(&conn);
+    let db_fail_closed = load_db_fail_closed_policy(&conn);
     let mut stmt = conn
         .prepare(
             "SELECT t.seq, t.resources_json, t.exclusive, t.pid, t.pid_start_ticks,

@@ -3051,7 +3051,7 @@ pub fn run(cli: Cli) -> Result<i32> {
                     Ok(0)
                 }
                 ResourceCmd::PoolMode { cmd } => match cmd {
-                    PoolModeCmd::Enable { drains, by } | PoolModeCmd::Sync { drains, by } => {
+                    PoolModeCmd::Enable { drains, by } => {
                         let actor = by
                             .or_else(|| std::env::var("PEERSWARM_PEER").ok().filter(|s| !s.is_empty()))
                             .or_else(|| std::env::var("USER").ok())
@@ -3073,6 +3073,28 @@ pub fn run(cli: Cli) -> Result<i32> {
                         } else {
                             println!(
                                 "Enabled unified resource pool mode (pools_active=1, {} drain(s) applied, {} dead ticket(s) reaped).",
+                                outcome.drains_applied.len(),
+                                outcome.reaped
+                            );
+                        }
+                        Ok(0)
+                    }
+                    PoolModeCmd::Sync { drains, by } => {
+                        let actor = by
+                            .or_else(|| std::env::var("PEERSWARM_PEER").ok().filter(|s| !s.is_empty()))
+                            .or_else(|| std::env::var("USER").ok())
+                            .unwrap_or_else(|| "operator".to_string());
+                        let mut parsed_drains = Vec::with_capacity(drains.len());
+                        for spec in &drains {
+                            parsed_drains.push(resource::parse_drain_spec(spec)?);
+                        }
+                        let outcome =
+                            resource::pool_mode_sync(&ws, &mut conn, &parsed_drains, &actor)?;
+                        if json_mode {
+                            println!("{}", serde_json::to_string_pretty(&outcome)?);
+                        } else {
+                            println!(
+                                "Synced unified resource pool metadata (pools_active=1, {} drain(s) applied, {} dead ticket(s) reaped).",
                                 outcome.drains_applied.len(),
                                 outcome.reaped
                             );

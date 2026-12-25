@@ -102,6 +102,15 @@ pub fn current_boot_ticks() -> i64 {
     current_pid_and_ticks().1
 }
 
+/// Current Linux kernel boot UUID (`/proc/sys/kernel/random/boot_id`, trimmed).
+/// Returns `None` if unavailable on the host/environment.
+pub fn current_boot_id() -> Option<String> {
+    std::fs::read_to_string("/proc/sys/kernel/random/boot_id")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
 /// True iff `pid` is alive, non-zombie, and (if `expected_start_ticks > 0`) matches its start time.
 pub fn is_process_alive(pid: i64, expected_start_ticks: i64) -> bool {
     let Some(stat) = read_proc_stat(pid) else {

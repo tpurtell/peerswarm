@@ -890,12 +890,43 @@ pub(crate) fn workspace_resource_requires_fail_closed_teardown(
     false
 }
 
-/// Load the DB-persisted fail-closed resource set (`schema_meta['pools_fail_closed_json']`),
-/// written atomically by `pool-mode enable` / `pool-mode sync` so long-running processes that
-/// still hold an older pre-cutover `peerswarm.toml` in memory (e.g. `peerswarm serve` or an
-/// older `build` waiter reaping dead tickets) NEVER release dead-supervisor Spark allocations
-/// (`claude #4650 B2`).
-pub(crate) fn load_db_fail_closed_resources(conn: &Connection) -> HashSet<String> {
+/// Result of loading `schema_meta['pools_fail_closed_json']` (`claude #4650 B2`, `#4651 M4`):
+/// any SQLite read error or corrupt JSON fails closed (`FailClosedAll`) so callers never
+/// silently downgrade unknown fail-closed state to `false`.
+#[derive(Debug, Clone)]
+pub(crate) enum DbFailClosedPolicy {
+    Explicit(HashSet<String>),
+    FailClosedAll,
+}
+
+impl DbFailClosedPolicy {
+    pub(crate) fn matches(&self, res: &str) -> bool {
+        match self {
+            Self::Explicit(set) => {
+                if set.contains(res) {
+                    return true;
+                }
+                if let Some((pool_name, _)) = parse_pool_count_token(res) {
+                    return set.contains(pool_name);
+                }
+                false
+            }
+            Self::FailClosedAll => true,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn as_explicit(&self) -> Option<&HashSet<String>> {
+        match self {
+            Self::Explicit(set) => Some(set),
+            Self::FailClosedAll => None,
+        }
+    }
+}
+
+/// Strictly load the DB-persisted fail-closed resource set (`schema_meta['pools_fail_closed_json']`),
+/// returning `Err` on SQLite read error or malformed JSON (`claude #4651 M4`).
+pub(crate) fn try_load_db_fail_closed_resources(conn: &Connection) -> Result<HashSet<String>> {
     let raw: Option<String> = conn
         .query_row(
             "SELECT value FROM schema_meta WHERE key = 'pools_fail_closed_json'",
@@ -903,36 +934,43 @@ pub(crate) fn load_db_fail_closed_resources(conn: &Connection) -> HashSet<String
             |r| r.get(0),
         )
         .optional()
-        .ok()
-        .flatten();
+        .context("failed reading schema_meta['pools_fail_closed_json']")?;
     let Some(raw) = raw else {
-        return HashSet::new();
+        return Ok(HashSet::new());
     };
-    serde_json::from_str::<Vec<String>>(&raw)
-        .unwrap_or_default()
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(HashSet::new());
+    }
+    let list: Vec<String> = serde_json::from_str(trimmed)
+        .context("corrupt JSON in schema_meta['pools_fail_closed_json']")?;
+    Ok(list
         .into_iter()
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
-        .collect()
+        .collect())
+}
+
+/// Load `schema_meta['pools_fail_closed_json']` with fail-closed degradation: any SQLite error or
+/// corrupt JSON returns [`DbFailClosedPolicy::FailClosedAll`] (`claude #4650 B2`, `#4651 M4`).
+pub(crate) fn load_db_fail_closed_policy(conn: &Connection) -> DbFailClosedPolicy {
+    match try_load_db_fail_closed_resources(conn) {
+        Ok(set) => DbFailClosedPolicy::Explicit(set),
+        Err(_) => DbFailClosedPolicy::FailClosedAll,
+    }
 }
 
 /// Union of config-driven fail-closed teardown policy and SQLite's `pools_fail_closed_json`
-/// (`claude #4650 B2`).
-pub(crate) fn resource_requires_fail_closed_teardown_with_set(
+/// (`claude #4650 B2`, `#4651 M4`).
+pub(crate) fn resource_requires_fail_closed_teardown_with_policy(
     ws: &Workspace,
-    db_fail_closed: &HashSet<String>,
+    db_fail_closed: &DbFailClosedPolicy,
     res: &str,
 ) -> bool {
     if workspace_resource_requires_fail_closed_teardown(ws, res) {
         return true;
     }
-    if db_fail_closed.contains(res) {
-        return true;
-    }
-    if let Some((pool_name, _)) = parse_pool_count_token(res) {
-        return db_fail_closed.contains(pool_name);
-    }
-    false
+    db_fail_closed.matches(res)
 }
 
 /// Dead-fenced classification (`claude #5/#E`):
@@ -1135,6 +1173,53 @@ fn load_meta_string_set_in_tx(tx: &rusqlite::Transaction<'_>, key: &str) -> Resu
     Ok(out)
 }
 
+fn collect_pool_topology_for_meta(ws: &Workspace) -> BTreeMap<String, Vec<String>> {
+    let mut topo = BTreeMap::new();
+    for (pool_name, pool) in ws.allocatable_pools() {
+        let mut set = BTreeSet::new();
+        for m in &pool.members {
+            set.insert(m.clone());
+        }
+        for comps in pool.member_companions.values() {
+            for c in comps {
+                set.insert(c.clone());
+            }
+        }
+        for lm in &pool.legacy_bare_members {
+            set.insert(lm.clone());
+        }
+        topo.insert(pool_name.clone(), set.into_iter().collect());
+    }
+    topo
+}
+
+fn load_pool_topology_in_tx(
+    tx: &rusqlite::Transaction<'_>,
+) -> Result<Option<BTreeMap<String, Vec<String>>>> {
+    let raw: Option<String> = tx
+        .query_row(
+            "SELECT value FROM schema_meta WHERE key = 'pools_topology_json'",
+            [],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let Some(raw) = raw.filter(|s| !s.trim().is_empty()) else {
+        return Ok(None);
+    };
+    let parsed: BTreeMap<String, Vec<String>> =
+        serde_json::from_str(&raw).context("corrupt JSON in schema_meta['pools_topology_json']")?;
+    Ok(Some(parsed))
+}
+
+fn load_allocated_resources_in_tx(tx: &rusqlite::Transaction<'_>) -> Result<HashSet<String>> {
+    let mut stmt = tx.prepare("SELECT DISTINCT resource FROM resource_allocations")?;
+    let mut out = HashSet::new();
+    for row in stmt.query_map([], |r| r.get::<_, String>(0))? {
+        out.insert(row?);
+    }
+    Ok(out)
+}
+
 fn ticket_touches_domain(tokens: &[String], domain: &BTreeSet<String>) -> bool {
     tokens.iter().any(|tok| {
         if domain.contains(tok) {
@@ -1149,29 +1234,40 @@ fn ticket_touches_domain(tokens: &[String], domain: &BTreeSet<String>) -> bool {
 
 /// Atomically flip `schema_meta['pools_active']` to `'1'` (or refresh pool metadata when already
 /// `'1'`, `claude #4650 M4`) in a single `BEGIN IMMEDIATE` transaction
-/// (`claude B`, `codex #4634`, `claude #42442 Note 1`, `claude #4650 B2/I1/I2/M4`):
-/// - Verifies `ws.config_pools_active()` is true.
-/// - Verifies 0 active (`queued`/`held`) tickets with `"sparks"` in `resources_json` or
-///   `resource_allocations`.
-/// - When transitioning `'0' -> '1'`:
-///   - Verifies 0 `queued` tickets (on ANY lock) from pre-v30 processes:
-///     `created_at <= schema_meta['v30_migrated_at']` OR `pid_start_ticks <= 0` OR
-///     `pid_start_ticks <= schema_meta['v30_migrated_ticks']` (allowing pre-v30 `held` tickets!).
-///   - Verifies 0 `queued` tickets touch ANY pool member/companion, `"sparks"`, or `<pool>:N`
-///     (preventing queued `gpu0`/`gpu1`/`moa` jobs from failing with `pool mode mismatch` on next tick).
-/// - When refreshing (`'1' -> '1'`):
-///   - Verifies 0 `queued` tickets touch newly added or removed pool members/companions.
-/// - Persists `pools_members_json` and `pools_fail_closed_json`, applies all `--drain` entries,
-///   and sets `pools_active = '1'` atomically in the SAME transaction.
+/// (`claude B`, `codex #4634`, `claude #42442 Note 1`, `claude #4650 B2/I1/I2/M4`, `#4651 I2/M3`).
 pub fn pool_mode_enable(
     ws: &Workspace,
     conn: &mut Connection,
     drains: &[(String, String)],
     actor: &str,
 ) -> Result<PoolModeOutcome> {
+    pool_mode_enable_or_sync(ws, conn, drains, actor, false)
+}
+
+/// Atomically refresh `pools_members_json`, `pools_topology_json`, and `pools_fail_closed_json`
+/// after editing pool membership in `peerswarm.toml` (e.g. adding `kakapo`/`cassowary` on RoCE).
+/// Refuses if pool mode is currently disabled (`pools_active != '1'`, `claude #4651 I2`) so a
+/// sync command can never accidentally re-enable pools after a rollback.
+pub fn pool_mode_sync(
+    ws: &Workspace,
+    conn: &mut Connection,
+    drains: &[(String, String)],
+    actor: &str,
+) -> Result<PoolModeOutcome> {
+    pool_mode_enable_or_sync(ws, conn, drains, actor, true)
+}
+
+fn pool_mode_enable_or_sync(
+    ws: &Workspace,
+    conn: &mut Connection,
+    drains: &[(String, String)],
+    actor: &str,
+    require_already_active: bool,
+) -> Result<PoolModeOutcome> {
     if !ws.config_pools_active() {
         bail!(
-            "cannot enable pool mode: no [resources.pools.*] with `allocatable = true` in peerswarm.toml"
+            "cannot {} pool mode: no [resources.pools.*] with `allocatable = true` in peerswarm.toml",
+            if require_already_active { "sync" } else { "enable" }
         );
     }
     let mut validated_drains: Vec<(String, String)> = Vec::with_capacity(drains.len());
@@ -1193,8 +1289,14 @@ pub fn pool_mode_enable(
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let reap_out = reap_dead_in_tx(ws, &tx)?;
         let was_active = db_pools_active_in_tx(&tx)?;
+        if require_already_active && !was_active {
+            bail!(
+                "cannot sync pool metadata: pool mode is currently disabled (pools_active=0); run 'peerswarm resource pool-mode enable' to activate pool mode"
+            );
+        }
         let domain_members = collect_pool_domain_members_for_meta(ws);
         let new_domain_set: BTreeSet<String> = domain_members.iter().cloned().collect();
+        let new_topology = collect_pool_topology_for_meta(ws);
 
         // 1. Verify 0 active (`queued`/`held`) legacy `"sparks"` tickets or allocations.
         let mut legacy_sparks_seqs: Vec<i64> = Vec::new();
@@ -1229,10 +1331,11 @@ pub fn pool_mode_enable(
         let queued_tickets = load_tickets_by_state_in_tx(&tx, "queued")?;
 
         if !was_active {
-            // 2. Claude #42442 Note 1 + #4650 I2: verify 0 `queued` tickets (on ANY lock) from
-            //    pre-v30 processes: `created_at <= v30_migrated_at` (same-second safe!) OR
-            //    `pid_start_ticks <= 0` OR `pid_start_ticks <= v30_migrated_ticks` (catches
-            //    pre-migration processes that opened SQLite before migration and enqueued later!).
+            // 2. Claude #42442 Note 1 + #4650 I2 + #4651 M3: verify 0 `queued` tickets (on ANY lock)
+            //    from pre-v30 processes: `created_at <= v30_migrated_at` (same-second safe!) OR
+            //    (when still on the same boot: `pid_start_ticks <= 0 || pid_start_ticks <= v30_migrated_ticks`).
+            //    If the host rebooted since v30 migration (`boot_id` changed), all pre-migration
+            //    processes are dead so boot-relative ticks are no longer compared across boots.
             //    Pre-v30 `held` tickets (e.g. long encodes on maxq/kakapo/cassowary) remain allowed.
             let v30_migrated_at: Option<String> = tx
                 .query_row(
@@ -1251,15 +1354,35 @@ pub fn pool_mode_enable(
                 )
                 .optional()?
                 .and_then(|s| s.trim().parse::<i64>().ok());
+            let v30_migrated_boot_id: Option<String> = tx
+                .query_row(
+                    "SELECT value FROM schema_meta WHERE key = 'v30_migrated_boot_id'",
+                    [],
+                    |r| r.get(0),
+                )
+                .optional()?
+                .map(|s: String| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            let same_boot = match (
+                v30_migrated_boot_id.as_deref(),
+                crate::proc_util::current_boot_id().as_deref(),
+            ) {
+                (Some(mig_boot), Some(cur_boot)) => mig_boot == cur_boot,
+                _ => true,
+            };
 
             let mut pre_v30_queued: Vec<String> = Vec::new();
             for t in &queued_tickets {
                 let ts_conflict = v30_migrated_at
                     .as_deref()
                     .is_some_and(|mig| t.created_at.as_str() <= mig);
-                let ticks_conflict = match v30_migrated_ticks {
-                    Some(mig_ticks) => t.pid_start_ticks <= 0 || t.pid_start_ticks <= mig_ticks,
-                    None => t.pid_start_ticks <= 0,
+                let ticks_conflict = if same_boot {
+                    match v30_migrated_ticks {
+                        Some(mig_ticks) => t.pid_start_ticks <= 0 || t.pid_start_ticks <= mig_ticks,
+                        None => t.pid_start_ticks <= 0,
+                    }
+                } else {
+                    false
                 };
                 if ts_conflict || ticks_conflict {
                     pre_v30_queued.push(format!(
@@ -1299,23 +1422,56 @@ pub fn pool_mode_enable(
                 );
             }
         } else {
-            // M4 live refresh (`pools_active` already `'1'`): refuse any queued ticket touching
-            // newly added or removed pool members/companions (e.g. adding `kakapo`/`cassowary`).
+            // M4 + #4651 I2 live refresh (`pools_active` already `'1'`):
+            // - Refuse any queued ticket touching newly added/removed pool members/companions.
+            // - Also refuse any queued `<pool>:N` ticket targeting a pool whose membership changed
+            //   (so a queued `sparks:N` cannot acquire a removed member or race a membership edit).
             let old_domain_set = load_meta_string_set_in_tx(&tx, "pools_members_json")?;
             let changed_members: BTreeSet<String> = new_domain_set
                 .symmetric_difference(&old_domain_set)
                 .cloned()
                 .collect();
-            if !changed_members.is_empty() {
+            let mut changed_pools: BTreeSet<String> = BTreeSet::new();
+            if let Some(old_topology) = load_pool_topology_in_tx(&tx)? {
+                let all_pool_names: BTreeSet<&String> = old_topology
+                    .keys()
+                    .chain(new_topology.keys())
+                    .collect();
+                for pn in all_pool_names {
+                    if old_topology.get(pn) != new_topology.get(pn) {
+                        changed_pools.insert(pn.clone());
+                    }
+                }
+            } else if !changed_members.is_empty() {
+                // Legacy fallback when `pools_topology_json` was not yet persisted:
+                // mark any pool touching `changed_members` (or all configured pools if a member
+                // was removed from an unknown pool).
+                let removed_any = old_domain_set.difference(&new_domain_set).next().is_some();
+                for (pn, members) in &new_topology {
+                    if removed_any
+                        || changed_members.contains(pn)
+                        || members.iter().any(|m| changed_members.contains(m))
+                    {
+                        changed_pools.insert(pn.clone());
+                    }
+                }
+            }
+            if !changed_members.is_empty() || !changed_pools.is_empty() {
                 let mut queued_changed: Vec<String> = Vec::new();
                 for t in &queued_tickets {
-                    if ticket_touches_domain(&t.resources, &changed_members) {
+                    let touches_changed_member =
+                        ticket_touches_domain(&t.resources, &changed_members);
+                    let touches_changed_pool_count = t.resources.iter().any(|r| {
+                        parse_pool_count_token(r)
+                            .is_some_and(|(pn, _)| changed_pools.contains(pn))
+                    });
+                    if touches_changed_member || touches_changed_pool_count {
                         queued_changed.push(format!("#{}({:?})", t.seq, t.resources));
                     }
                 }
                 if !queued_changed.is_empty() {
                     bail!(
-                        "cannot refresh pool metadata: {} queued ticket(s) touch newly added/removed pool member(s) ({}); wait for them to grant or release them first",
+                        "cannot refresh pool metadata: {} queued ticket(s) touch modified pool(s) or added/removed member(s) ({}); wait for them to grant or release them first",
                         queued_changed.len(),
                         queued_changed.join(", ")
                     );
@@ -1344,15 +1500,31 @@ pub fn pool_mode_enable(
             });
         }
 
-        // 5. Record pool domain members AND fail-closed resource set (`claude #4650 B2/M4`) so
-        //    long-running pre-cutover processes (`serve` / older `build` waiters) fail closed on
-        //    both mode checks and dead-supervisor Spark reaping!
+        // 5. Record pool domain members, per-pool topology, AND fail-closed resource set
+        //    (`claude #4650 B2/M4`, `#4651 I2`): retain any previously stored fail-closed
+        //    resource that STILL has active allocations so removing a held member (e.g. `moa`)
+        //    keeps it fail-closed until released!
         let domain_json = serde_json::to_string(&domain_members)?;
-        let fail_closed_members = collect_fail_closed_resources_for_meta(ws);
+        let topology_json = serde_json::to_string(&new_topology)?;
+        let prev_fail_closed = try_load_db_fail_closed_resources(&tx)?;
+        let currently_held = load_allocated_resources_in_tx(&tx)?;
+        let mut fail_closed_set: BTreeSet<String> = collect_fail_closed_resources_for_meta(ws)
+            .into_iter()
+            .collect();
+        for res in prev_fail_closed {
+            if currently_held.contains(&res) {
+                fail_closed_set.insert(res);
+            }
+        }
+        let fail_closed_members: Vec<String> = fail_closed_set.into_iter().collect();
         let fail_closed_json = serde_json::to_string(&fail_closed_members)?;
         tx.execute(
             "INSERT OR REPLACE INTO schema_meta (key, value) VALUES ('pools_members_json', ?1)",
             params![domain_json],
+        )?;
+        tx.execute(
+            "INSERT OR REPLACE INTO schema_meta (key, value) VALUES ('pools_topology_json', ?1)",
+            params![topology_json],
         )?;
         tx.execute(
             "INSERT OR REPLACE INTO schema_meta (key, value) VALUES ('pools_fail_closed_json', ?1)",
@@ -1474,9 +1646,20 @@ pub fn pool_mode_disable(
             );
         }
 
+        // Retain any previously stored fail-closed resource that STILL has active allocations so
+        // a held Spark (e.g. `moa`/`rhea`) stays fail-closed across rollback until released;
+        // once 0 fail-closed resources remain held, this stores `[]`.
+        let prev_fail_closed = try_load_db_fail_closed_resources(&tx)?;
+        let currently_held = load_allocated_resources_in_tx(&tx)?;
+        let mut retained_fc: Vec<String> = prev_fail_closed
+            .into_iter()
+            .filter(|r| currently_held.contains(r))
+            .collect();
+        retained_fc.sort();
+        let retained_fc_json = serde_json::to_string(&retained_fc)?;
         tx.execute(
-            "INSERT OR REPLACE INTO schema_meta (key, value) VALUES ('pools_fail_closed_json', '[]')",
-            [],
+            "INSERT OR REPLACE INTO schema_meta (key, value) VALUES ('pools_fail_closed_json', ?1)",
+            params![retained_fc_json],
         )?;
         tx.execute(
             "INSERT OR REPLACE INTO schema_meta (key, value) VALUES ('pools_active', '0')",
@@ -1606,18 +1789,31 @@ pub fn undrain_resource(
     Ok(removed)
 }
 
-/// Two-directional mode fence (`claude B`, `codex #4634`), enforced inside `BEGIN IMMEDIATE` on
-/// BOTH enqueue AND grant:
-/// - Whenever a request touches `"sparks"`, any allocatable pool member/companion, or any `<pool>:N`,
-///   verifies `schema_meta['pools_active'] == ws.config_pools_active()` (failing closed on mismatch
-///   in BOTH directions: stale old-config client after 3b AND stale new-config client after rollback).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PoolModeFenceStatus {
+    /// Mode matches and zero cross-mode rows exist; safe to enqueue/grant.
+    Ready,
+    /// Loaded config enables allocatable pools (`cfg_active == true`) while DB is still in legacy
+    /// mode (`pools_active == '0'`, Step 3b config edit in flight before `pool-mode enable`).
+    /// Enqueue callers wait (without inserting a ticket!) until `pools_active` flips to `'1'` or
+    /// `--wait` expires (exit 75); grant callers fail closed (`claude #4651 I1`).
+    WaitForEnable,
+}
+
+/// Two-directional mode fence (`claude B`, `codex #4634`, `claude #4651 I1`), enforced inside
+/// `BEGIN IMMEDIATE` on BOTH enqueue AND grant (for non-nested tickets):
+/// - Stale old-config client (`cfg_active == false`) while `pools_active == '1'` ALWAYS fails
+///   closed immediately (`Err`).
+/// - New-config client (`cfg_active == true`) while `pools_active == '0'` returns
+///   `Ok(PoolModeFenceStatus::WaitForEnable)` so enqueue callers can wait smoothly for
+///   `pool-mode enable` without inserting a conflicting ticket, while grant callers fail closed.
 /// - Verifies 0 cross-mode rows exist in `resource_allocations` / active `resource_tickets`.
 fn check_pool_mode_fence_in_tx(
     ws: &Workspace,
     tx: &rusqlite::Transaction<'_>,
     canonical_tokens: &[String],
     legacy_aliases: &[String],
-) -> Result<()> {
+) -> Result<PoolModeFenceStatus> {
     let db_active = db_pools_active_in_tx(tx)?;
     let cfg_active = ws.config_pools_active();
 
@@ -1657,7 +1853,7 @@ fn check_pool_mode_fence_in_tx(
             parse_pool_count_token(tok).is_some() || affected_domain.contains(tok)
         });
     if !touches_pool_domain {
-        return Ok(());
+        return Ok(PoolModeFenceStatus::Ready);
     }
 
     if db_active != cfg_active {
@@ -1666,9 +1862,7 @@ fn check_pool_mode_fence_in_tx(
                 "pool mode mismatch: database has pools_active=1 (pool mode enabled) but loaded peerswarm.toml has no allocatable pools (stale pre-cutover config); reload config and retry"
             );
         } else {
-            bail!(
-                "pool mode mismatch: database has pools_active=0 (legacy mode) but loaded peerswarm.toml enables allocatable pools; run 'peerswarm resource pool-mode enable' or revert peerswarm.toml"
-            );
+            return Ok(PoolModeFenceStatus::WaitForEnable);
         }
     }
 
@@ -1730,7 +1924,23 @@ fn check_pool_mode_fence_in_tx(
             }
         }
     }
-    Ok(())
+    Ok(PoolModeFenceStatus::Ready)
+}
+
+fn require_pool_mode_ready_in_tx(
+    ws: &Workspace,
+    tx: &rusqlite::Transaction<'_>,
+    canonical_tokens: &[String],
+    legacy_aliases: &[String],
+) -> Result<()> {
+    match check_pool_mode_fence_in_tx(ws, tx, canonical_tokens, legacy_aliases)? {
+        PoolModeFenceStatus::Ready => Ok(()),
+        PoolModeFenceStatus::WaitForEnable => {
+            bail!(
+                "pool mode mismatch: database has pools_active=0 (legacy mode) but loaded peerswarm.toml enables allocatable pools; run 'peerswarm resource pool-mode enable' or revert peerswarm.toml"
+            );
+        }
+    }
 }
 
 fn pool_member_is_eligible(
@@ -2015,6 +2225,10 @@ pub(crate) fn locks_held_export_tokens(
             for lm in &pool.legacy_bare_members {
                 expanded_by_alias.insert(lm.as_str());
             }
+        } else if alias == "sparks" {
+            for lm in ["ostrich", "dodo", "emu", "kiwi"] {
+                expanded_by_alias.insert(lm);
+            }
         }
     }
     let mut out: Vec<String> = Vec::new();
@@ -2201,7 +2415,7 @@ fn reap_dead_in_tx(ws: &Workspace, tx: &rusqlite::Transaction<'_>) -> Result<Rea
         mapped.collect::<rusqlite::Result<Vec<_>>>()?
     };
     let now = now_iso();
-    let db_fail_closed = load_db_fail_closed_resources(tx);
+    let db_fail_closed = load_db_fail_closed_policy(tx);
     let mut outcome = ReapTxOutcome::default();
     for (seq, pid, ticks, state, fenced_job_id, fence_reason, job_id, owner, resources_json) in
         live_rows
@@ -2211,7 +2425,7 @@ fn reap_dead_in_tx(ws: &Workspace, tx: &rusqlite::Transaction<'_>) -> Result<Rea
                 let resources = load_ticket_resources_in_tx(tx, seq, &resources_json)?;
                 if resources
                     .iter()
-                    .any(|r| resource_requires_fail_closed_teardown_with_set(ws, &db_fail_closed, r))
+                    .any(|r| resource_requires_fail_closed_teardown_with_policy(ws, &db_fail_closed, r))
                 {
                     let changed = tx.execute(
                         "UPDATE resource_tickets
@@ -2937,6 +3151,7 @@ enum NestCheck {
     Enclosed {
         gate_seq: i64,
         inherited_concrete: Vec<String>,
+        extra_legacy_aliases: Vec<String>,
     },
     Refused(String),
 }
@@ -3001,7 +3216,7 @@ fn check_nesting_in_tx(
 
     let held_tickets = load_tickets_by_state_in_tx(tx, "held")?;
     let allocs = load_allocations_in_tx(tx)?;
-    let mut enclosing: Option<(i64, Vec<String>)> = None;
+    let mut enclosing: Option<(i64, Vec<String>, Vec<String>)> = None;
 
     for t in &held_tickets {
         if !ancestors.contains(&(t.pid, t.pid_start_ticks)) {
@@ -3010,16 +3225,38 @@ fn check_nesting_in_tx(
         let outer_concrete = outer_ticket_concrete_resources(t, &allocs);
         let outer_set: HashSet<&str> = outer_concrete.iter().map(String::as_str).collect();
         let outer_has_legacy_sparks = outer_set.contains("sparks");
+        let legacy_spark_members: Vec<&str> = ws
+            .allocatable_pool("sparks")
+            .filter(|p| !p.legacy_bare_members.is_empty())
+            .map(|p| p.legacy_bare_members.iter().map(String::as_str).collect())
+            .unwrap_or_else(|| vec!["ostrich", "dodo", "emu", "kiwi"]);
+        let outer_covers_legacy_sparks = !legacy_spark_members.is_empty()
+            && legacy_spark_members.iter().all(|m| outer_set.contains(*m));
 
         let mut missing: Vec<String> = Vec::new();
+        let mut extra_legacy_aliases: Vec<String> = Vec::new();
+        let mut inherited: Vec<String> = Vec::new();
         for req in &parsed.concrete {
-            let covered_by_legacy_sparks = outer_has_legacy_sparks
-                && parsed.legacy_bare_aliases.iter().any(|a| a == "sparks")
-                && ws
-                    .allocatable_pool("sparks")
-                    .is_some_and(|p| p.legacy_bare_members.iter().any(|m| m == req));
-            if !outer_set.contains(req.as_str()) && !covered_by_legacy_sparks {
+            let covered_by_outer_legacy_sparks =
+                outer_has_legacy_sparks && legacy_spark_members.iter().any(|m| *m == req.as_str());
+            let old_sparks_covered_by_concrete =
+                req == "sparks" && !outer_has_legacy_sparks && outer_covers_legacy_sparks;
+            if !outer_set.contains(req.as_str())
+                && !covered_by_outer_legacy_sparks
+                && !old_sparks_covered_by_concrete
+            {
                 missing.push(req.clone());
+            } else if old_sparks_covered_by_concrete {
+                if !extra_legacy_aliases.iter().any(|a| a == "sparks") {
+                    extra_legacy_aliases.push("sparks".to_string());
+                }
+                for m in &legacy_spark_members {
+                    if !inherited.iter().any(|x| x == m) {
+                        inherited.push((*m).to_string());
+                    }
+                }
+            } else if !inherited.contains(req) {
+                inherited.push(req.clone());
             }
         }
 
@@ -3049,7 +3286,6 @@ fn check_nesting_in_tx(
         // - Refuse if inner asks for FEWER (`k < outer_granted_count`, or `inner_pins + k < outer_granted_count`)
         //   because nested sub-allocation from an outer pool lease is ambiguous and can cause sibling
         //   sub-commands to collide on the same GPU/Spark.
-        let mut inherited = parsed.concrete.clone();
         for (pool_name, &k) in &parsed.pool_counts {
             let Some(pool) = ws.allocatable_pool(pool_name) else {
                 return Ok(NestCheck::Refused(format!(
@@ -3059,7 +3295,12 @@ fn check_nesting_in_tx(
             let outer_pool_members: Vec<String> = pool
                 .members
                 .iter()
-                .filter(|m| outer_set.contains(m.as_str()))
+                .filter(|m| {
+                    outer_set.contains(m.as_str())
+                        || (pool_name == "sparks"
+                            && outer_has_legacy_sparks
+                            && legacy_spark_members.iter().any(|lm| *lm == m.as_str()))
+                })
                 .cloned()
                 .collect();
             let outer_granted_count = outer_pool_members.len();
@@ -3096,13 +3337,14 @@ fn check_nesting_in_tx(
             )));
         }
         ws.sort_concrete_resources(&mut inherited);
-        enclosing = Some((t.seq, inherited));
+        enclosing = Some((t.seq, inherited, extra_legacy_aliases));
     }
 
     Ok(match enclosing {
-        Some((gate_seq, inherited_concrete)) => NestCheck::Enclosed {
+        Some((gate_seq, inherited_concrete, extra_legacy_aliases)) => NestCheck::Enclosed {
             gate_seq,
             inherited_concrete,
+            extra_legacy_aliases,
         },
         None => NestCheck::Clean,
     })
@@ -3256,11 +3498,27 @@ pub fn acquire_ticket_with_options_deadline(
     let single_shot = wait_secs == 0;
     let enforce_deadline = if single_shot { None } else { Some(deadline) };
 
-    // Enqueue atomically after checking mode fence, nesting, drains, and feasibility, retrying
-    // transient SQLITE_BUSY/SQLITE_LOCKED with bounded jittered exponential backoff within `--wait`.
-    let (seq, enclosing_gate_seq, inherited_concrete) = {
+    // Enqueue atomically after checking nesting, mode fence, drains, and feasibility, retrying
+    // transient SQLITE_BUSY/SQLITE_LOCKED (and `new_config + pools_active=0` during a live 3b
+    // cutover) within `--wait` (`claude #4651 I1`).
+    enum EnqueueTxOutcome {
+        Enqueued {
+            seq: i64,
+            gate_seq: Option<i64>,
+            inherited: Vec<String>,
+            extra_legacy_aliases: Vec<String>,
+            orphaned_fences: Vec<FenceAlertRecord>,
+        },
+        WaitForPoolModeEnable {
+            orphaned_fences: Vec<FenceAlertRecord>,
+        },
+        ExitCode(i32),
+    }
+
+    let (seq, enclosing_gate_seq, inherited_concrete, effective_legacy_aliases) = {
         let mut enqueue_attempt: u32 = 0;
         let mut last_enqueue_busy_log: Option<Instant> = None;
+        let mut last_pool_wait_log: Option<Instant> = None;
         loop {
             let sig = RECEIVED_SIGNAL.load(Ordering::SeqCst);
             if sig != 0 {
@@ -3269,7 +3527,7 @@ pub fn acquire_ticket_with_options_deadline(
             let remaining = deadline.saturating_duration_since(Instant::now());
             if !single_shot && remaining.is_zero() {
                 eprintln!(
-                    "peerswarm resource: timed out after {}s enqueuing resource ticket for {:?} while database remained locked",
+                    "peerswarm resource: timed out after {}s enqueuing resource ticket for {:?}",
                     wait_secs, canonical
                 );
                 return Ok(Err(EXIT_WAIT_TIMEOUT));
@@ -3279,9 +3537,7 @@ pub fn acquire_ticket_with_options_deadline(
             } else {
                 remaining
             };
-            let res: Result<
-                std::result::Result<(i64, Option<i64>, Vec<String>, Vec<FenceAlertRecord>), i32>,
-            > = {
+            let res: Result<EnqueueTxOutcome> = {
                 let mut busy_guard = crate::db::BusyTimeoutGuard::clamp(conn, busy_cap);
                 (|| {
                     let tx = busy_guard
@@ -3292,23 +3548,44 @@ pub fn acquire_ticket_with_options_deadline(
                             "peerswarm resource: timed out after {}s enqueuing resource ticket for {:?}",
                             wait_secs, canonical
                         );
-                        return Ok(Err(EXIT_WAIT_TIMEOUT));
+                        return Ok(EnqueueTxOutcome::ExitCode(EXIT_WAIT_TIMEOUT));
                     }
                     let reap_out = reap_dead_in_tx(ws, &tx)?;
-                    // Two-directional mode fence (`claude B`, `codex #4634`) inside BEGIN IMMEDIATE.
-                    check_pool_mode_fence_in_tx(ws, &tx, &canonical, &parsed.legacy_bare_aliases)?;
-                    let (gate_seq, inherited) = match check_nesting_in_tx(ws, &tx, &parsed, exclusive)? {
-                        NestCheck::Clean => (None, Vec::new()),
-                        NestCheck::Enclosed {
-                            gate_seq,
-                            inherited_concrete,
-                        } => (Some(gate_seq), inherited_concrete),
-                        NestCheck::Refused(msg) => {
-                            eprintln!("peerswarm resource: {msg}");
-                            return Ok(Err(EXIT_NESTED_REFUSED));
-                        }
-                    };
+                    // Check nesting BEFORE the pool mode fence (`claude #4651 I1`): nested
+                    // requests inside an already-held lease take zero new slots and pass cleanly
+                    // across the live Step 3b config/DB transition.
+                    let (gate_seq, inherited, extra_legacy_aliases) =
+                        match check_nesting_in_tx(ws, &tx, &parsed, exclusive)? {
+                            NestCheck::Clean => (None, Vec::new(), Vec::new()),
+                            NestCheck::Enclosed {
+                                gate_seq,
+                                inherited_concrete,
+                                extra_legacy_aliases,
+                            } => (Some(gate_seq), inherited_concrete, extra_legacy_aliases),
+                            NestCheck::Refused(msg) => {
+                                eprintln!("peerswarm resource: {msg}");
+                                return Ok(EnqueueTxOutcome::ExitCode(EXIT_NESTED_REFUSED));
+                            }
+                        };
                     if gate_seq.is_none() {
+                        // Two-directional mode fence (`claude B`, `codex #4634`, `claude #4651 I1`)
+                        // inside BEGIN IMMEDIATE: wait smoothly when new config encounters
+                        // `pools_active=0` (without inserting a ticket!), fail closed immediately
+                        // when stale old config encounters `pools_active=1`.
+                        match check_pool_mode_fence_in_tx(
+                            ws,
+                            &tx,
+                            &canonical,
+                            &parsed.legacy_bare_aliases,
+                        )? {
+                            PoolModeFenceStatus::Ready => {}
+                            PoolModeFenceStatus::WaitForEnable => {
+                                tx.commit()?;
+                                return Ok(EnqueueTxOutcome::WaitForPoolModeEnable {
+                                    orphaned_fences: reap_out.orphaned_fences,
+                                });
+                            }
+                        }
                         let drains = load_drains_in_tx(&tx)?;
                         let held = load_tickets_by_state_in_tx(&tx, "held")?;
                         let allocs = load_allocations_in_tx(&tx)?;
@@ -3377,7 +3654,17 @@ pub fn acquire_ticket_with_options_deadline(
                         }
                         None => None,
                     };
-                    let res_json = serde_json::to_string(&canonical)?;
+                    // For nested pass-through tickets, persist concrete `inherited` resources so
+                    // cross-mode nested acquisitions (e.g. old-config `sparks` inside concrete
+                    // `ostrich..kiwi` or new-config `gpu:1` inside held `gpu0`) never trip
+                    // SQLite's `BEFORE INSERT` mode triggers.
+                    let persisted_tokens: &[String] =
+                        if gate_seq.is_some() && !inherited.is_empty() {
+                            &inherited
+                        } else {
+                            &canonical
+                        };
+                    let res_json = serde_json::to_string(persisted_tokens)?;
                     tx.execute(
                         "INSERT INTO resource_tickets (
                             resources_json, exclusive, is_gate, state, pid, pid_start_ticks,
@@ -3409,18 +3696,66 @@ pub fn acquire_ticket_with_options_deadline(
                             "peerswarm resource: timed out after {}s enqueuing resource ticket for {:?}",
                             wait_secs, canonical
                         );
-                        return Ok(Err(EXIT_WAIT_TIMEOUT));
+                        return Ok(EnqueueTxOutcome::ExitCode(EXIT_WAIT_TIMEOUT));
                     }
                     tx.commit()?;
-                    Ok(Ok((seq, gate_seq, inherited, reap_out.orphaned_fences)))
+                    Ok(EnqueueTxOutcome::Enqueued {
+                        seq,
+                        gate_seq,
+                        inherited,
+                        extra_legacy_aliases,
+                        orphaned_fences: reap_out.orphaned_fences,
+                    })
                 })()
             };
             match res {
-                Ok(Ok((seq, gate_seq, inherited, orphaned_fences))) => {
+                Ok(EnqueueTxOutcome::Enqueued {
+                    seq,
+                    gate_seq,
+                    inherited,
+                    extra_legacy_aliases,
+                    orphaned_fences,
+                }) => {
                     emit_orphaned_teardown_fence_alerts(ws, conn, &orphaned_fences);
-                    break (seq, gate_seq, inherited);
+                    let mut merged_aliases = parsed.legacy_bare_aliases.clone();
+                    for a in extra_legacy_aliases {
+                        if !merged_aliases.contains(&a) {
+                            merged_aliases.push(a);
+                        }
+                    }
+                    break (seq, gate_seq, inherited, merged_aliases);
                 }
-                Ok(Err(code)) => return Ok(Err(code)),
+                Ok(EnqueueTxOutcome::WaitForPoolModeEnable { orphaned_fences }) => {
+                    emit_orphaned_teardown_fence_alerts(ws, conn, &orphaned_fences);
+                    let sig = RECEIVED_SIGNAL.load(Ordering::SeqCst);
+                    if sig != 0 {
+                        return Ok(Err(128 + sig));
+                    }
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    if single_shot || remaining.is_zero() {
+                        eprintln!(
+                            "peerswarm resource: timed out after {}s waiting for pool mode enable (pools_active=0) for {:?}",
+                            wait_secs, canonical
+                        );
+                        return Ok(Err(EXIT_WAIT_TIMEOUT));
+                    }
+                    let should_log = last_pool_wait_log
+                        .map(|t| t.elapsed() >= BUSY_LOG_INTERVAL)
+                        .unwrap_or(true);
+                    if should_log {
+                        last_pool_wait_log = Some(Instant::now());
+                        eprintln!(
+                            "peerswarm resource: waiting for pool mode enable (pools_active=0) before enqueuing {:?}",
+                            canonical
+                        );
+                    }
+                    let sleep_dur = remaining.min(Duration::from_millis(250));
+                    if !sleep_dur.is_zero() {
+                        sleep_interruptible(sleep_dur);
+                    }
+                    continue;
+                }
+                Ok(EnqueueTxOutcome::ExitCode(code)) => return Ok(Err(code)),
                 Err(err) if crate::db::is_sqlite_busy_or_locked(&err) => {
                     let sig = RECEIVED_SIGNAL.load(Ordering::SeqCst);
                     if sig != 0 {
@@ -3528,7 +3863,7 @@ pub fn acquire_ticket_with_options_deadline(
                     busy_guard.conn(),
                     seq,
                     &canonical,
-                    &parsed.legacy_bare_aliases,
+                    &effective_legacy_aliases,
                     exclusive,
                     is_gate,
                     max_run_secs,
@@ -3536,6 +3871,7 @@ pub fn acquire_ticket_with_options_deadline(
                     stop_grace_secs,
                     allow_drained,
                     &gate_ancestors,
+                    enclosing_gate_seq,
                 )
             };
             let ready_for_grant = match ready_res {
@@ -3696,7 +4032,7 @@ pub fn acquire_ticket_with_options_deadline(
                     busy_guard.conn(),
                     seq,
                     &canonical,
-                    &parsed.legacy_bare_aliases,
+                    &effective_legacy_aliases,
                     exclusive,
                     is_gate,
                     max_run_secs,
@@ -3847,10 +4183,10 @@ fn ticket_is_canceled_local_hardware(
     seq: i64,
     canonical: &[String],
 ) -> Result<bool> {
-    let db_fail_closed = load_db_fail_closed_resources(conn);
+    let db_fail_closed = load_db_fail_closed_policy(conn);
     if !canonical
         .iter()
-        .any(|r| resource_requires_fail_closed_teardown_with_set(ws, &db_fail_closed, r))
+        .any(|r| resource_requires_fail_closed_teardown_with_policy(ws, &db_fail_closed, r))
     {
         return Ok(false);
     }
@@ -4779,6 +5115,7 @@ fn can_ticket_grant_now(
         stop_grace_secs,
         false,
         gate_ancestors,
+        None,
     )
 }
 
@@ -4796,6 +5133,7 @@ fn can_ticket_grant_now_with_opts(
     stop_grace_secs: u64,
     allow_drained: bool,
     gate_ancestors: &HashSet<i64>,
+    enclosing_gate_seq: Option<i64>,
 ) -> Result<(bool, Vec<FenceAlertRecord>)> {
     let (held, queued, allocs, drains) = {
         let tx = conn.transaction_with_behavior(TransactionBehavior::Deferred)?;
@@ -4804,7 +5142,10 @@ fn can_ticket_grant_now_with_opts(
         {
             return Ok((false, Vec::new()));
         }
-        check_pool_mode_fence_in_tx(ws, &tx, canonical, legacy_bare_aliases)?;
+        if enclosing_gate_seq.is_some() {
+            return Ok((true, Vec::new()));
+        }
+        require_pool_mode_ready_in_tx(ws, &tx, canonical, legacy_bare_aliases)?;
         let held = load_tickets_by_state_in_tx(&tx, "held")?;
         let queued = load_tickets_by_state_in_tx(&tx, "queued")?;
         let allocs = load_allocations_in_tx(&tx)?;
@@ -4915,10 +5256,10 @@ fn try_grant_ticket_with_opts(
         {
             return Ok((None, Vec::new()));
         }
-        // Fail fast if pool mode already flipped while waiting so paused stale clients do not
-        // linger silently in the wait loop.
-        check_pool_mode_fence_in_tx(ws, &tx, canonical, legacy_bare_aliases)?;
+        // Fail fast if pool mode already flipped while waiting for a non-nested ticket; nested
+        // pass-through tickets (`enclosing_gate_seq.is_some()`) bypass the mode fence (`#4651 I1`).
         if enclosing_gate_seq.is_none() {
+            require_pool_mode_ready_in_tx(ws, &tx, canonical, legacy_bare_aliases)?;
             let held = load_tickets_by_state_in_tx(&tx, "held")?;
             let queued = load_tickets_by_state_in_tx(&tx, "queued")?;
             let allocs = load_allocations_in_tx(&tx)?;
@@ -4952,8 +5293,11 @@ fn try_grant_ticket_with_opts(
         return Ok((None, Vec::new()));
     }
     let reap_out = reap_dead_in_tx(ws, &tx)?;
-    // Authoritative two-directional mode fence inside BEGIN IMMEDIATE at grant time (`claude B`, `codex #4634`).
-    check_pool_mode_fence_in_tx(ws, &tx, canonical, legacy_bare_aliases)?;
+    // Authoritative two-directional mode fence inside BEGIN IMMEDIATE at grant time for non-nested
+    // tickets (`claude B`, `codex #4634`, `claude #4651 I1`).
+    if enclosing_gate_seq.is_none() {
+        require_pool_mode_ready_in_tx(ws, &tx, canonical, legacy_bare_aliases)?;
+    }
 
     // Serialize a local durable hardware grant with job stop. A non-queued (e.g.
     // already released on stop) or canceled ticket must never acquire a fresh
@@ -7122,7 +7466,7 @@ enum EphemeralInspectOutcome {
 
 fn requires_fail_closed_docker_teardown(
     ws: &Workspace,
-    db_fail_closed: &HashSet<String>,
+    db_fail_closed: &DbFailClosedPolicy,
     ctx: &TeardownContext<'_>,
 ) -> bool {
     if ctx.container.is_some() {
@@ -7131,7 +7475,7 @@ fn requires_fail_closed_docker_teardown(
     ctx.allocated_slots
         .keys()
         .chain(ctx.resources.iter())
-        .any(|r| resource_requires_fail_closed_teardown_with_set(ws, db_fail_closed, r))
+        .any(|r| resource_requires_fail_closed_teardown_with_policy(ws, db_fail_closed, r))
 }
 
 #[cfg(test)]
@@ -7843,7 +8187,7 @@ fn verify_and_stop_workload_teardown_with_tools(
         };
     }
 
-    let db_fail_closed = load_db_fail_closed_resources(conn);
+    let db_fail_closed = load_db_fail_closed_policy(conn);
     let fail_closed_docker = requires_fail_closed_docker_teardown(ws, &db_fail_closed, ctx);
     let ws_id = crate::ephemeral::workspace_id(ws);
     let job_identity = resolve_job_container_identity(conn, ctx.ticket_seq);
@@ -7879,7 +8223,7 @@ fn verify_and_stop_workload_teardown_with_tools(
             .allocated_slots
             .keys()
             .filter(|r| {
-                if !resource_requires_fail_closed_teardown_with_set(ws, &db_fail_closed, r) {
+                if !resource_requires_fail_closed_teardown_with_policy(ws, &db_fail_closed, r) {
                     return false;
                 }
                 let known_remote = r.as_str() == "sparks"
@@ -7890,7 +8234,7 @@ fn verify_and_stop_workload_teardown_with_tools(
                         .definitions
                         .get(r.as_str())
                         .is_some_and(|d| !d.hosts.is_empty());
-                let unknown_db_fail_closed_nonlocal = db_fail_closed.contains(r.as_str())
+                let unknown_db_fail_closed_nonlocal = db_fail_closed.matches(r.as_str())
                     && !ws.config.resources.definitions.contains_key(r.as_str())
                     && !r.starts_with("gpu")
                     && r.as_str() != "export-mem";

@@ -1367,6 +1367,12 @@ fn run_schema_migrations(conn: &Connection) -> Result<()> {
         "INSERT OR IGNORE INTO schema_meta(key, value) VALUES ('v30_migrated_ticks', ?1)",
         params![crate::proc_util::current_boot_ticks().to_string()],
     )?;
+    if let Some(boot_id) = crate::proc_util::current_boot_id() {
+        conn.execute(
+            "INSERT OR IGNORE INTO schema_meta(key, value) VALUES ('v30_migrated_boot_id', ?1)",
+            params![boot_id],
+        )?;
+    }
     conn.execute_batch(VERSION_GUARD_TRIGGERS_SQL)?;
     Ok(())
 }
@@ -1421,6 +1427,21 @@ fn open_db_for_version_with_busy_timeout(
                         "INSERT OR IGNORE INTO schema_meta(key, value) VALUES ('v30_migrated_ticks', ?1)",
                         params![crate::proc_util::current_boot_ticks().to_string()],
                     )?;
+                }
+                if let Some(boot_id) = crate::proc_util::current_boot_id() {
+                    let has_boot_id: bool = conn
+                        .query_row(
+                            "SELECT EXISTS(SELECT 1 FROM schema_meta WHERE key = 'v30_migrated_boot_id' AND TRIM(value) != '')",
+                            [],
+                            |r| r.get(0),
+                        )
+                        .unwrap_or(false);
+                    if !has_boot_id {
+                        conn.execute(
+                            "INSERT OR IGNORE INTO schema_meta(key, value) VALUES ('v30_migrated_boot_id', ?1)",
+                            params![boot_id],
+                        )?;
+                    }
                 }
             }
             return Ok(conn);
@@ -2981,7 +3002,7 @@ capacity = 1
                  DROP TRIGGER trg_pools_mode_block_pool_ticket;
                  DROP TABLE resource_drains;
                  ALTER TABLE resource_tickets DROP COLUMN granted_resources_json;
-                 DELETE FROM schema_meta WHERE key IN ('pools_active', 'v30_migrated_at', 'v30_migrated_ticks');
+                 DELETE FROM schema_meta WHERE key IN ('pools_active', 'v30_migrated_at', 'v30_migrated_ticks', 'v30_migrated_boot_id');
                  UPDATE schema_meta SET value = '29' WHERE key = 'version';",
             )
             .unwrap();
@@ -3006,6 +3027,13 @@ capacity = 1
                 .is_some_and(|t| t > 0),
             "v30 migration must seed positive schema_meta('v30_migrated_ticks')"
         );
+        if let Some(expected_boot_id) = crate::proc_util::current_boot_id() {
+            assert_eq!(
+                get_meta(&conn, "v30_migrated_boot_id").as_deref(),
+                Some(expected_boot_id.as_str()),
+                "v30 migration must seed schema_meta('v30_migrated_boot_id')"
+            );
+        }
         assert!(object_exists(&conn, "table", "resource_drains"));
         let has_granted_col = {
             let mut stmt = conn.prepare("PRAGMA table_info(resource_tickets)").unwrap();
