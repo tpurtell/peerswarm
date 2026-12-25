@@ -3921,3 +3921,40 @@ fn review4658_wait_for_enable_reloads_reverted_config_on_abort_for_concrete_and_
         "bare sparks waiter must recover promptly after config revert"
     );
 }
+
+#[test]
+fn swarm1326_counted_predecessor_respects_surplus_and_drain() {
+    let (_tmp, ws, _conn) = setup_ws(POOL_CLUSTER_TOML, true);
+    let (pid, ticks) = current_pid_and_ticks();
+    let now = 1_800_000_000.0;
+    let held = [make_pool_ticket(
+        1, &["gpu0"], "held", pid, ticks, Some(100), Some(now + 100.0), None, None,
+    )];
+    let mut allocs = HashMap::new();
+    insert_alloc(&mut allocs, 1, "gpu0", vec![0]);
+    let mut queued = [
+        make_pool_ticket(2, &["gpu0", "sparks:4"], "queued", pid, ticks, Some(15), None, None, None),
+        make_pool_ticket(3, &["sparks:2", "gpu1"], "queued", pid, ticks, None, None, None, None),
+    ];
+    let mut drains = BTreeMap::new();
+    let shadow = |queue: &[ResourceTicket], drains: &BTreeMap<String, ResourceDrain>| {
+        compute_blocking_deadlines_with_drains(&ws, &held, queue, &allocs, drains, 4, now)[&3]
+    };
+    assert_eq!(shadow(&queued, &drains), None);
+    for name in ["rhea", "kiwi", "emu"] {
+        drains.insert(name.into(), ResourceDrain {
+            resource: name.into(),
+            reason: "test".into(),
+            drained_by: "agy".into(),
+            drained_at: now_iso(),
+        });
+        if name == "rhea" {
+            assert_eq!(shadow(&queued, &drains), Some(now + 200.0));
+            queued[0].no_backfill = true;
+            assert_eq!(shadow(&queued, &drains), Some(now + 100.0));
+            queued[0].no_backfill = false;
+        }
+    }
+    // The four-member predecessor is now infeasible and reserves nothing.
+    assert_eq!(shadow(&queued, &drains), None);
+}

@@ -5585,8 +5585,8 @@ fn sort_dedup_times(times: &mut Vec<f64>) {
 ///     T_sparks`). Any backfill `K` on `gpu0` finishing by `<= release_by(sparks)` guarantees `T`
 ///     is never delayed past `max(release_by(sparks), actual_finish(gpu1))` — the exact same
 ///     bounded-reservation guarantee as when `gpu1` is free or bounded.
-/// - **Strict starvation-freedom**: the instant all bounded blockers clear (leaving only unbounded
-///   holders), `W(T)` drops to `now_ep` (`None`), so no new backfill can ever jump ahead of `T`.
+/// - For a FIFO head, once all bounded holders clear, `W(T)` drops to `now_ep`
+///   (`None`). Non-heads can also inherit bounded queued occupancy (#1326).
 fn build_held_slot_deadlines(
     held: &[ResourceTicket],
     allocs: &HashMap<i64, HashMap<String, Vec<i64>>>,
@@ -5639,7 +5639,7 @@ fn held_ready_time_on_res(
 }
 
 /// Earliest time `t >= now_ep` when a single resource can satisfy `need` in FIFO order after
-/// currently-held slots and earlier queued waiters `(prev_ticket, W(prev))`, using the same
+/// currently-held slots and earlier queued waiters `(prev_ticket, projected_finish)`, using the same
 /// held-aware co-resource-bounded reservation calculation as `evaluate_grant_eligibility_at`
 /// (#876, Review #3136).
 #[allow(clippy::too_many_arguments)]
@@ -5694,14 +5694,15 @@ fn fifo_ready_time_on_res(
 ///   queued waiters before `t_fifo_all` so later tickets never steal a grantable or
 ///   deterministically-backfillable waiter's turn.
 /// - Crucially (#1123): the backfill-shortcut check keeps older contending waiters with
-///   `W(prev) = None` (`w_prev <= now_ep`) in `still_ahead_tickets` and refuses to backfill past
+///   `W(prev) = None` in `still_ahead_tickets` until projected completion and refuses to jump
 ///   them, while held unbounded/overdue slots continue to clamp smoothly to `now_ep` via
 ///   `build_held_slot_deadlines`. An ungrantable multi-lock waiter behind a `W(prev) = None`
 ///   waiter therefore stays at its FIFO bound `t_fifo_all` instead of fabricating a phantom
 ///   `W(T) = None` and deadlocking backfill on unrelated free resources.
 /// - Scheduling invariant & trade-off: every FIFO head on its resources (`t_fifo_all == t_held_all`)
-///   never enters the shortcut and suffers zero delay; strict starvation-freedom holds
-///   unconditionally. A non-head waiter `T` queued behind a `W(prev) = None` waiter forfeits
+///   never enters the shortcut. A previously admitted backfill can outlive
+///   a predecessor that exits early, but cannot renew the lookahead cap.
+///   A non-head waiter `T` queued behind a `W(prev) = None` waiter forfeits
 ///   protection of its *speculative future backfill* ahead of an even older bounded waiter (if
 ///   `prev` finishes early or has not yet polled to claim an already-grantable turn), falling back
 ///   at worst to `T`'s bounded FIFO turn.
@@ -5757,7 +5758,13 @@ fn compute_blocking_deadlines_with_drains(
     before_seq: i64,
     now_ep: f64,
 ) -> HashMap<i64, Option<f64>> {
-    let mut w_num: HashMap<i64, f64> = HashMap::new();
+    // FIFO occupancy runs through the projected finish. A shortcut must still
+    // fit before the predecessor START, never inside its projected runtime.
+    let mut finishes: HashMap<i64, f64> = HashMap::new();
+    let mut starts: HashMap<i64, f64> = HashMap::new();
+    // Event times are copied verbatim by the readiness sweeps. Carry one
+    // absolute cap across a whole chain, including hops between pools.
+    let mut caps: HashMap<u64, f64> = HashMap::new();
     let mut w: HashMap<i64, Option<f64>> = HashMap::new();
     let dead_fenced = dead_fenced_resources(held, allocs);
     let held_by_res = build_held_slot_deadlines(held, allocs, now_ep);
@@ -5844,7 +5851,7 @@ fn compute_blocking_deadlines_with_drains(
             for &prev in &prev_feasible_slice {
                 let (p_concrete, _) = ws.parse_ticket_tokens(&prev.resources);
                 if p_concrete.iter().any(|r| r == res) {
-                    let prev_w = w_num.get(&prev.seq).copied().unwrap_or(now_ep);
+                    let prev_w = finishes.get(&prev.seq).copied().unwrap_or(now_ep);
                     prev_waits.push((prev, prev_w));
                 }
             }
@@ -5933,12 +5940,12 @@ fn compute_blocking_deadlines_with_drains(
                     .contending
                     .into_iter()
                     .map(|(p, pins, pn)| {
-                        let pw = w_num.get(&p.seq).copied().unwrap_or(now_ep);
+                        let pw = finishes.get(&p.seq).copied().unwrap_or(now_ep);
                         (p, pins, pn, pw, false)
                     })
                     .collect();
             for (p, pins) in pool_contention.soft_pin_waiters {
-                let pw = w_num.get(&p.seq).copied().unwrap_or(now_ep);
+                let pw = finishes.get(&p.seq).copied().unwrap_or(now_ep);
                 prev_pool.push((p, pins, 0, pw, true));
             }
 
@@ -6094,7 +6101,7 @@ fn compute_blocking_deadlines_with_drains(
                                 (w_prev <= now_ep || w_prev > cand_t)
                                     && contending_seqs.contains(&prev.seq)
                             })
-                            .all(|&(_, w_prev)| w_prev > now_ep && cand_t + dur <= w_prev)
+                            .all(|&(prev, _)| cand_t + dur <= starts[&prev.seq])
                     });
                     if !concrete_ok {
                         continue;
@@ -6168,7 +6175,7 @@ fn compute_blocking_deadlines_with_drains(
                         ahead
                             .iter()
                             .filter(|&&(_, _, _, _, is_soft)| !*is_soft)
-                            .all(|&&(_, _, _, pw, _)| pw > now_ep && cand_t + dur <= pw)
+                            .all(|&&(prev, _, _, _, _)| cand_t + dur <= starts[&prev.seq])
                     });
                     if pools_ok {
                         w_val = cand_t;
@@ -6178,7 +6185,35 @@ fn compute_blocking_deadlines_with_drains(
             }
         }
 
-        w_num.insert(t.seq, w_val);
+        starts.insert(t.seq, w_val);
+        // Never re-anchor to wall time or a younger backfill's release.
+        // Otherwise early completion followed by alternating backfills on
+        // different locks could continually renew a waiter's window.
+        const LOOKAHEAD_SECS: f64 = 300.0;
+        let cap = if w_val == now_ep {
+            chrono::DateTime::parse_from_rfc3339(&t.created_at)
+                .map(|dt| (dt.timestamp() as f64).min(now_ep) + LOOKAHEAD_SECS)
+                .unwrap_or(now_ep)
+        } else if let Some(&inherited) = caps.get(&w_val.to_bits()) {
+            inherited
+        } else if held_rel.iter().any(|(&seq, &rel)| seq < t.seq && rel == w_val) {
+            w_val + LOOKAHEAD_SECS
+        } else {
+            w_val
+        };
+        let finish = match t.max_run_secs {
+            Some(m) if m >= 0 && !t.no_backfill && !t.is_gate => {
+                let dur = m as f64 + t.stop_grace_secs.max(0) as f64 + 5.0;
+                (w_val + dur).min(cap).max(w_val)
+            }
+            _ => w_val,
+        };
+        if finish > w_val {
+            caps.entry(finish.to_bits())
+                .and_modify(|old| *old = old.min(cap))
+                .or_insert(cap);
+        }
+        finishes.insert(t.seq, finish);
         if w_val > now_ep {
             w.insert(t.seq, Some(w_val));
         } else {
@@ -13627,7 +13662,7 @@ capacity = 3
         );
 
         // (e) Availability monotonicity: freeing a bounded 200s holder on moa must never delay W:
-        //     - When an older W=None rhea waiter (#6) sits ahead of #25, W(#25) stays at gpu1_rel
+        //     - When an older W=None rhea waiter (#6) sits ahead of #25, W(#25) stays at gpu1_rel + capped runtime
         //       both before and after moa frees.
         //     - When #25 is first in line on rhea, W(#25) decreases monotonically from now+200
         //       down to None (now) when moa frees.
@@ -13652,8 +13687,8 @@ capacity = 3
                 now,
             )
             .get(&25),
-            Some(&Some(gpu1_rel)),
-            "moa bounded 200s + rhea waiter #6 (W=None) must keep W(#25) at gpu1_rel"
+            Some(&Some(gpu1_rel + 300.0)),
+            "moa bounded 200s + rhea waiter #6 (W=None) must keep W(#25) at gpu1_rel + capped runtime"
         );
         assert_eq!(
             compute_blocking_deadlines(
@@ -13665,8 +13700,8 @@ capacity = 3
                 now,
             )
             .get(&25),
-            Some(&Some(gpu1_rel)),
-            "after moa frees, W(#25) remains gpu1_rel (monotone)"
+            Some(&Some(gpu1_rel + 300.0)),
+            "after moa frees, W(#25) remains gpu1_rel + capped runtime (monotone)"
         );
         assert_eq!(
             compute_blocking_deadlines(
@@ -13773,29 +13808,32 @@ capacity = 3
 
         let hol = compute_hol_blockers(&ws, &held, &queued, &allocs, now);
         for res in ["gpu0", "sparks", "moa"] {
+            // #10 owns the gpu0 deadline. Later locks inherit its capped
+            // occupancy exactly once, even through multiple queued hops.
+            let window = if res == "gpu0" { 1000 } else { 1300 };
             let info = hol
                 .get(res)
                 .unwrap_or_else(|| panic!("expected HOL-blocked entry for {res}"));
             assert_eq!(
                 info.earliest_start_epoch,
-                Some(t_1000.floor() as i64),
-                "{res} status backfill window must equal 1000s deadline"
+                Some(now as i64 + window),
+                "{res} status backfill window must equal {window}s deadline"
             );
             assert!(
                 evaluate_grant_eligibility_at(
-                    &ws, 99, &[res.to_string()], false, false, Some(300), false, 80,
+                    &ws, 99, &[res.to_string()], false, false, Some(window as u64 - 85), false, 80,
                     &HashSet::new(), &held, &queued, &allocs, now,
                 )
                 .is_some(),
-                "300s probe on {res} must grant inside displayed 1000s window"
+                "exact-fit probe on {res} must grant inside displayed {window}s window"
             );
             assert!(
                 evaluate_grant_eligibility_at(
-                    &ws, 99, &[res.to_string()], false, false, Some(1000), false, 80,
+                    &ws, 99, &[res.to_string()], false, false, Some(window as u64 - 84), false, 80,
                     &HashSet::new(), &held, &queued, &allocs, now,
                 )
                 .is_none(),
-                "1000s (+85s margin) probe on {res} must be refused outside 1000s window"
+                "one-second-over probe on {res} must be refused outside {window}s window"
             );
         }
 
@@ -13898,6 +13936,44 @@ capacity = 3
             .is_some(),
             "unbounded build probe must grant immediately with empty contending_seqs"
         );
+    }
+
+    #[test]
+    fn swarm1326_capped_chain_early_release_and_shortcut() {
+        let (_tmp, ws) = make_swarm876_workspace();
+        let now = 1_800_000_000.0;
+        let held = [make_ticket(1, &["gpu0"], false, "held", "h", Some(100), 0, Some(now + 100.0))];
+        let mut allocs = HashMap::new();
+        alloc_slots(&mut allocs, 1, "gpu0", vec![0]);
+        let mut q = [
+            make_ticket(2, &["gpu0", "gpu1"], false, "queued", "a", Some(90), 5, None),
+            make_ticket(3, &["gpu1", "moa"], false, "queued", "b", Some(7200), 0, None),
+            make_ticket(4, &["moa", "rhea"], false, "queued", "c", None, 0, None),
+        ];
+        let w = compute_blocking_deadlines(&ws, &held, &q, &allocs, 5, now);
+        assert_eq!(w[&2], Some(now + 100.0));
+        assert_eq!(w[&3], Some(now + 200.0));
+        assert_eq!(w[&4], Some(now + 400.0));
+        // A shortcut fits only before #2 starts, never across its runtime.
+        q[1].max_run_secs = Some(96);
+        assert_eq!(compute_blocking_deadlines(&ws, &held, &q, &allocs, 5, now)[&3], Some(now + 200.0));
+        q[1].max_run_secs = Some(95);
+        assert_eq!(compute_blocking_deadlines(&ws, &held, &q, &allocs, 5, now)[&3], None);
+
+        // Holder exits early. A ready predecessor keeps only its original
+        // enqueue budget, and a younger held backfill cannot reset it.
+        q[0].created_at = chrono::DateTime::from_timestamp(now as i64, 0).unwrap().to_rfc3339();
+        q[1].max_run_secs = None;
+        let w = compute_blocking_deadlines(&ws, &[], &q, &HashMap::new(), 5, now + 270.0);
+        assert_eq!(w[&2], None);
+        assert_eq!(w[&3], Some(now + 300.0));
+        let w = compute_blocking_deadlines(&ws, &[], &q, &HashMap::new(), 5, now + 301.0);
+        assert_eq!(w[&3], None);
+        let young = [make_ticket(6, &["gpu0"], false, "held", "y", Some(90), 0, Some(now + 350.0))];
+        let mut young_allocs = HashMap::new();
+        alloc_slots(&mut young_allocs, 6, "gpu0", vec![0]);
+        let w = compute_blocking_deadlines(&ws, &young, &q, &young_allocs, 5, now + 301.0);
+        assert_eq!(w[&3], Some(now + 350.0));
     }
 
     #[test]
@@ -14004,6 +14080,12 @@ capacity = 3
                     None,
                 );
                 ticket.no_backfill = policy_rng.range(2) == 0;
+                // Mix fresh and expired enqueue anchors for ready predecessors.
+                if (trial + i) % 2 == 0 {
+                    ticket.created_at = chrono::DateTime::from_timestamp(now as i64, 0)
+                        .unwrap()
+                        .to_rfc3339();
+                }
                 queued.push(ticket);
             }
 
