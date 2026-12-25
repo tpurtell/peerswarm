@@ -3958,3 +3958,300 @@ fn swarm1326_counted_predecessor_respects_surplus_and_drain() {
     // The four-member predecessor is now infeasible and reserves nothing.
     assert_eq!(shadow(&queued, &drains), None);
 }
+
+// Replays and randomized workloads adapted from review #4799.
+mod swarm1326 {
+    use super::*;
+    const T0: f64 = 1_800_000_000.0;
+    struct Rng(u64);
+    impl Rng {
+        fn n(&mut self) -> u64 {
+            self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = self.0;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            z ^ (z >> 31)
+        }
+        fn r(&mut self, n: usize) -> usize {
+            (self.n() % n as u64) as usize
+        }
+    }
+    type Allocs = HashMap<i64, HashMap<String, Vec<i64>>>;
+    fn iso(t: f64) -> String {
+        chrono::DateTime::from_timestamp(t as i64, 0).unwrap().to_rfc3339()
+    }
+    fn tk(seq: i64, res: &[&str], max: Option<i64>, created: f64) -> ResourceTicket {
+        let mut t = make_pool_ticket(seq, res, "queued", 1, 1, max, None, None, None);
+        t.created_at = iso(created);
+        t
+    }
+    fn grant(
+        ws: &Workspace,
+        t: &ResourceTicket,
+        held: &[ResourceTicket],
+        q: &[ResourceTicket],
+        a: &Allocs,
+        drains: &BTreeMap<String, ResourceDrain>,
+        now: f64,
+    ) -> Option<(BTreeMap<String, Vec<i64>>, Option<i64>, Option<f64>)> {
+        evaluate_grant_eligibility_with_drains_at(
+            ws,
+            t.seq,
+            &t.resources,
+            t.exclusive,
+            t.is_gate,
+            t.max_run_secs.and_then(|m| u64::try_from(m).ok()),
+            t.no_backfill,
+            t.stop_grace_secs.max(0) as u64,
+            false,
+            &HashSet::new(),
+            held,
+            q,
+            a,
+            drains,
+            now,
+        )
+    }
+    fn do_grant(
+        t: &ResourceTicket,
+        g: (BTreeMap<String, Vec<i64>>, Option<i64>, Option<f64>),
+        held: &mut Vec<ResourceTicket>,
+        q: &mut Vec<ResourceTicket>,
+        a: &mut Allocs,
+    ) {
+        for (r, s) in &g.0 {
+            for o in a.values() {
+                if let Some(os) = o.get(r) {
+                    assert!(os.iter().all(|x| !s.contains(x)), "DOUBLE GRANT {r}");
+                }
+            }
+        }
+        q.retain(|x| x.seq != t.seq);
+        let mut h = t.clone();
+        h.state = "held".into();
+        h.release_by_epoch = g.2;
+        h.granted_resources = Some(g.0.keys().cloned().collect());
+        held.push(h);
+        a.insert(t.seq, g.0.into_iter().collect());
+    }
+
+    fn incident_queue() -> (Vec<ResourceTicket>, Allocs, Vec<ResourceTicket>) {
+        let mut h1 = tk(1, &["gpu0", "gpu1"], Some(815), T0 - 60.0);
+        h1.state = "held".into();
+        h1.release_by_epoch = Some(T0 + 900.0);
+        let mut h2 = tk(2, &["moa"], Some(1205), T0 - 60.0);
+        h2.state = "held".into();
+        h2.release_by_epoch = Some(T0 + 1290.0);
+        let mut a = Allocs::new();
+        insert_alloc(&mut a, 1, "gpu0", vec![0]);
+        insert_alloc(&mut a, 1, "gpu1", vec![0]);
+        insert_alloc(&mut a, 2, "moa", vec![0]);
+        let mut q = vec![];
+        for (i, m) in [660, 780, 900, 1020, 1140].into_iter().enumerate() {
+            q.push(tk(10 + i as i64, &["gpu0", "gpu1"], Some(m), T0 - 50.0));
+        }
+        for i in 0..3 {
+            q.push(tk(20 + i, &["moa"], Some(1500), T0 - 40.0));
+        }
+        q.push(tk(30, &["gpu0", "gpu1", "moa", "ostrich", "emu", "kiwi"], Some(3600), T0 - 30.0));
+        for (i, r) in ["ostrich", "emu", "kiwi"].into_iter().enumerate() {
+            q.push(tk(40 + i as i64, &[r], Some(2700), T0 - 20.0));
+        }
+        (vec![h1, h2], a, q)
+    }
+
+    #[test]
+    fn incident_queue_under_early_release() {
+        let (_t, ws, _c) = setup_ws(POOL_CLUSTER_TOML, true);
+        let d = BTreeMap::new();
+        let (held, a, q) = incident_queue();
+        let w = compute_blocking_deadlines_with_drains(&ws, &held, &q, &a, &d, 1000, T0);
+        assert_eq!(w[&30], Some(T0 + 3090.0));
+        let hol = compute_hol_blockers_with_drains(&ws, &held, &q[..9], &a, &d, T0);
+        for r in ["ostrich", "emu", "kiwi"] {
+            assert_eq!(hol[r].earliest_start_epoch, Some(T0 as i64 + 3090));
+        }
+        // Timeline. frac = share of its budget each older job really uses.
+        for (frac, expected) in [(1.0f64, 5790.0), (0.5, 2895.0), (0.2, 2700.0)] {
+            let (mut held, mut a, mut q) = incident_queue();
+            let mut end: HashMap<i64, f64> = [(1, T0 + 900.0 * frac), (2, T0 + 1290.0 * frac)].into();
+            let (mut now, mut log) = (T0, vec![]);
+            loop {
+                loop {
+                    let mut any = false;
+                    for t in q.clone() {
+                        if let Some(g) = grant(&ws, &t, &held, &q, &a, &d, now) {
+                            do_grant(&t, g, &mut held, &mut q, &mut a);
+                            let dur = t.max_run_secs.unwrap() as f64;
+                            // tickets 40.. are given their whole budget: worst case for #30
+                            end.insert(t.seq, now + if t.seq >= 40 { dur } else { dur * frac });
+                            if t.seq >= 30 {
+                                log.push((t.seq, now - T0));
+                            }
+                            any = true;
+                            break;
+                        }
+                    }
+                    if !any {
+                        break;
+                    }
+                }
+                if q.is_empty() {
+                    break;
+                }
+                assert!(!end.is_empty(), "queue stalled");
+                now = end.values().copied().fold(f64::INFINITY, f64::min);
+                let done: Vec<i64> = end.iter().filter(|x| *x.1 <= now).map(|x| *x.0).collect();
+                for s in done {
+                    end.remove(&s);
+                    a.remove(&s);
+                    held.retain(|h| h.seq != s);
+                }
+            }
+            assert_eq!(log, [(40, 0.0), (41, 0.0), (42, 0.0), (30, expected)]);
+        }
+    }
+
+    #[test]
+    fn randomized_status_grant_parity() {
+        let (_t, ws, _c) = setup_ws(POOL_CLUSTER_TOML, true);
+        let all: &[&[&str]] = &[
+            &["gpu0"],
+            &["gpu1"],
+            &["gpu0", "gpu1"],
+            &["gpu:1"],
+            &["moa"],
+            &["ostrich"],
+            &["gpu0", "moa"],
+            &["gpu1", "ostrich"],
+            &["sparks:2", "gpu1"],
+            &["gpu0", "sparks:4"],
+            &["sparks:6"],
+            &["moa", "gpu:1"],
+            &["ostrich", "emu"],
+            &["sparks:1"],
+        ];
+        for concrete in [true, false] {
+            let combos: Vec<&[&str]> =
+                all.iter().copied().filter(|c| !concrete || c.iter().all(|r| !r.contains(':'))).collect();
+            let mut probes = 0;
+            for trial in 0..6000u64 {
+                let mut g = Rng(0x5000 + trial);
+                let now = T0;
+                let (mut held, mut a, mut q): (Vec<ResourceTicket>, Allocs, Vec<ResourceTicket>) =
+                    (vec![], Allocs::new(), vec![]);
+                let d = BTreeMap::new();
+                for s in 1..=(1 + g.r(3)) as i64 {
+                    let t = tk(
+                        s,
+                        combos[g.r(combos.len())],
+                        [None, Some(100), Some(600), Some(1800)][g.r(4)],
+                        now,
+                    );
+                    if let Some(x) = grant(&ws, &t, &held, &[], &a, &d, now) {
+                        do_grant(&t, x, &mut held, &mut q, &mut a);
+                    }
+                }
+                for i in 0..(2 + g.r(4)) as i64 {
+                    q.push(tk(
+                        10 + i,
+                        combos[g.r(combos.len())],
+                        [None, Some(60), Some(500), Some(2400)][g.r(4)],
+                        now - [0.0, 5000.0][g.r(2)],
+                    ));
+                }
+                for (r, info) in compute_hol_blockers_with_drains(&ws, &held, &q, &a, &d, now) {
+                    if info.bypass_free_slots > 0 {
+                        continue;
+                    }
+                    let rem = info.earliest_start_epoch.map_or(0, |ep| ep - now as i64);
+                    let mut p = tk(900_000, &[r.as_str()], Some((rem - 5).max(1)), now);
+                    p.stop_grace_secs = 0;
+                    if rem >= 6 {
+                        probes += 1;
+                        assert!(
+                            grant(&ws, &p, &held, &q, &a, &d, now).is_some(),
+                            "{trial} {concrete} {r} {rem}"
+                        );
+                    }
+                    p.max_run_secs = Some((rem - 4).max(1));
+                    assert!(grant(&ws, &p, &held, &q, &a, &d, now).is_none(), "{trial} {concrete} {r} {rem}");
+                }
+            }
+            println!("concrete={concrete}: {probes} probes");
+            assert!(probes > 100);
+        }
+    }
+    #[test]
+    fn pool_shortcut_respects_start_and_gate() {
+        let (_t, ws, _c) = setup_ws(POOL_CLUSTER_TOML, true);
+        let mut h = tk(1, &["gpu0"], Some(15), T0);
+        h.state = "held".into();
+        h.release_by_epoch = Some(T0 + 100.0);
+        let mut a = Allocs::new();
+        insert_alloc(&mut a, 1, "gpu0", vec![0]);
+        let d = BTreeMap::new();
+        // #3 would run 105 s; #2 needs all Sparks at +100. The shortcut must be refused.
+        let q = vec![tk(2, &["gpu0", "sparks:6"], Some(60), T0), tk(3, &["sparks:1", "gpu1"], Some(20), T0)];
+        let w = compute_blocking_deadlines_with_drains(&ws, &[h.clone()], &q, &a, &d, 9, T0);
+        assert_eq!(w[&2], Some(T0 + 100.0));
+        assert_eq!(w[&3], Some(T0 + 245.0));
+        let mut g = tk(2, &["gpu0", "moa"], Some(60), T0);
+        g.is_gate = true;
+        let w = compute_blocking_deadlines_with_drains(
+            &ws,
+            &[h.clone()],
+            &[g, tk(3, &["moa"], None, T0)],
+            &a,
+            &d,
+            9,
+            T0,
+        );
+        assert_eq!(w[&3], Some(T0 + 100.0));
+    }
+
+    #[test]
+    fn tied_finishes_keep_the_earlier_absolute_cap() {
+        let (_t, ws, _c) = setup_ws(POOL_CLUSTER_TOML, true);
+        let d = BTreeMap::new();
+        let mut held = vec![];
+        let mut a = Allocs::new();
+        for (seq, resource, budget) in [(1, "gpu0", 15), (2, "gpu1", 115)] {
+            let h = tk(seq, &[resource], Some(budget), T0);
+            let granted = grant(&ws, &h, &held, &[], &a, &d, T0).unwrap();
+            do_grant(&h, granted, &mut held, &mut vec![], &mut a);
+        }
+        // Both finish at +300. Carry the earlier +1900 cap rather than +2000.
+        let q = [
+            tk(3, &["gpu0"], Some(115), T0),
+            tk(4, &["gpu1"], Some(15), T0),
+            tk(5, &["gpu0", "gpu1"], Some(5000), T0),
+            tk(6, &["gpu1"], None, T0),
+        ];
+        let w = compute_blocking_deadlines(&ws, &held, &q, &a, 7, T0);
+        assert_eq!(w[&5], Some(T0 + 300.0));
+        assert_eq!(w[&6], Some(T0 + 1900.0));
+    }
+
+    #[test]
+    fn soft_pin_surplus_is_protected_in_status() {
+        // Mixed trial 3840: a moa probe would steal surplus from grantable #11.
+        let (_t, ws, _c) = setup_ws(POOL_CLUSTER_TOML, true);
+        let d = BTreeMap::new();
+        let mut held = vec![];
+        let mut a = Allocs::new();
+        let h = tk(1, &["gpu0", "gpu1"], Some(100), T0);
+        let granted = grant(&ws, &h, &held, &[], &a, &d, T0).unwrap();
+        do_grant(&h, granted, &mut held, &mut vec![], &mut a);
+        let q = [
+            tk(10, &["gpu0", "sparks:4"], Some(2400), T0),
+            tk(11, &["ostrich", "emu"], Some(500), T0 - 5000.0),
+            tk(12, &["sparks:6"], Some(2400), T0 - 5000.0),
+            tk(13, &["moa", "gpu:1"], None, T0 - 5000.0),
+        ];
+        assert!(grant(&ws, &q[1], &held, &q, &a, &d, T0).is_some());
+        let probe = tk(14, &["moa"], Some(1), T0);
+        assert!(grant(&ws, &probe, &held, &q, &a, &d, T0).is_none());
+        assert_eq!(compute_hol_blockers(&ws, &held, &q, &a, T0)["moa"].earliest_start_epoch, None);
+    }
+}

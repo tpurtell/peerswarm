@@ -4641,6 +4641,36 @@ struct PoolOlderContention<'a> {
     soft_pin_waiters: Vec<(&'a ResourceTicket, BTreeSet<String>)>,
 }
 
+impl PoolOlderContention<'_> {
+    /// Shared by admission and status for a probe touching the same members.
+    fn allows_surplus(
+        &self,
+        ws: &Workspace,
+        pool: &ResourcePoolDef,
+        eligible_members: &[String],
+        touched_members: &BTreeSet<String>,
+        used_count_by_res: &HashMap<&str, usize>,
+    ) -> bool {
+        let mut p_older_all: BTreeSet<String> = self.p_older_hard.clone();
+        for (_, o_pins) in &self.soft_pin_waiters {
+            p_older_all.extend(o_pins.iter().cloned());
+        }
+        let n_older: usize = self
+            .contending
+            .iter()
+            .fold(0usize, |acc, (_, _, o_n)| acc.saturating_add(*o_n));
+        let touches_older_pin = touched_members
+            .iter()
+            .any(|m| self.p_older_hard.contains(m));
+        let free_unpinned_after = eligible_members
+            .iter()
+            .filter(|m| pool_member_is_completely_free(ws, m, pool, used_count_by_res))
+            .filter(|m| !touched_members.contains(*m) && !p_older_all.contains(*m))
+            .count();
+        !touches_older_pin && free_unpinned_after >= n_older
+    }
+}
+
 /// Filter older feasible waiters on pool `pool_name` that exert pool-level reservation against a
 /// candidate touching `touched_members ⊆ E(P)` (with `k_pool_count` counted demand on `P`),
 /// implementing the dual-use build-seed exception (`claude G`):
@@ -4977,27 +5007,9 @@ fn evaluate_grant_eligibility_core(
             active_overlapping_older_seqs.insert(o.seq);
         }
 
-        let mut p_older_all: BTreeSet<String> = pool_contention.p_older_hard.clone();
-        for (_, o_pins) in &pool_contention.soft_pin_waiters {
-            p_older_all.extend(o_pins.iter().cloned());
-        }
-        let n_older: usize = pool_contention
-            .contending
-            .iter()
-            .fold(0usize, |acc, (_, _, o_n)| acc.saturating_add(*o_n));
-        let f_all: Vec<String> = eligible_members
-            .iter()
-            .filter(|m| pool_member_is_completely_free(ws, m, pool, &used_count_by_res))
-            .cloned()
-            .collect();
-        let touches_older_pin = touched_members
-            .iter()
-            .any(|m| pool_contention.p_older_hard.contains(m));
-        let free_unpinned_after = f_all
-            .iter()
-            .filter(|m| !touched_members.contains(*m) && !p_older_all.contains(*m))
-            .count();
-        if !touches_older_pin && free_unpinned_after >= n_older {
+        if pool_contention.allows_surplus(
+            ws, pool, &eligible_members, &touched_members, &used_count_by_res,
+        ) {
             // Surplus bypass (no `--max-run` needed)!
             continue;
         }
@@ -6189,10 +6201,13 @@ fn compute_blocking_deadlines_with_drains(
         // Never re-anchor to wall time or a younger backfill's release.
         // Otherwise early completion followed by alternating backfills on
         // different locks could continually renew a waiter's window.
-        const LOOKAHEAD_SECS: f64 = 300.0;
+        const LOOKAHEAD_SECS: f64 = 1800.0;
         let cap = if w_val == now_ep {
             chrono::DateTime::parse_from_rfc3339(&t.created_at)
-                .map(|dt| (dt.timestamp() as f64).min(now_ep) + LOOKAHEAD_SECS)
+                .ok()
+                .map(|dt| dt.timestamp() as f64)
+                .filter(|&created| created <= now_ep)
+                .map(|created| created + LOOKAHEAD_SECS)
                 .unwrap_or(now_ep)
         } else if let Some(&inherited) = caps.get(&w_val.to_bits()) {
             inherited
@@ -6367,37 +6382,50 @@ fn compute_hol_blockers_with_drains(
             &active_held_allocs,
         )
         .min(free);
-        let (all_reserved, contending_seqs) =
+        let (all_reserved, mut contending_seqs) =
             effective_reservation_on_res(ws, res_name, cap, &q_list, &active_held_allocs);
-        let bypass_free_slots = free.saturating_sub(all_reserved);
+        let mut bypass_free_slots = free.saturating_sub(all_reserved);
 
-        let earliest_start_epoch = if contending_seqs.is_empty() {
-            None
-        } else {
-            let mut min_deadline = f64::INFINITY;
-            let mut all_bounded = true;
-            for q in &q_list {
-                if !contending_seqs.contains(&q.seq) {
-                    continue;
+        // A concrete probe must clear both the concrete FIFO and any count
+        // reservation that would lose a required member to this probe.
+        let mut has_pool_waiters = false;
+        if let Some((name, pool, member)) = ws.pool_owning_resource(res_name) {
+            let touched = BTreeSet::from([member.to_string()]);
+            let eligible = pool_eligible_members(pool, drains, &dead_fenced);
+            let older = active_older_pool_waiters_for(
+                ws, name, pool, 0, &touched, &sorted_queued, &eligible,
+            );
+            has_pool_waiters = !older.contending.is_empty();
+            if has_pool_waiters
+                && !older.allows_surplus(ws, pool, &eligible, &touched, &used_by_res)
+            {
+                if bypass_free_slots > 0 {
+                    // The concrete queue alone has surplus (grant Part B).
+                    contending_seqs.clear();
+                    bypass_free_slots = 0;
                 }
-                match w_map.get(&q.seq).copied().flatten() {
-                    Some(ep) => {
-                        if ep < min_deadline {
-                            min_deadline = ep;
-                        }
-                    }
-                    None => {
-                        all_bounded = false;
-                        break;
-                    }
-                }
+                contending_seqs.extend(older.contending.iter().map(|(t, _, _)| t.seq));
             }
-            if all_bounded && min_deadline.is_finite() {
-                Some(min_deadline.floor() as i64)
-            } else {
-                None
-            }
-        };
+        }
+
+        let earliest_start_epoch = contending_seqs
+            .iter()
+            .try_fold(f64::INFINITY, |deadline, seq| {
+                w_map.get(seq).copied().flatten().map(|ep| deadline.min(ep))
+            })
+            .filter(|ep| ep.is_finite())
+            .map(|ep| ep.floor() as i64)
+            .filter(|&epoch| {
+                // The grant guard can veto a probe even before every hard
+                // deadline: it may steal surplus from a grantable soft pin.
+                // Reuse the read-only guard for mixed pool queues only.
+                let run = (epoch as f64 - now_ep).floor() - 5.0;
+                !has_pool_waiters || run < 1.0 || evaluate_grant_eligibility_with_drains_at(
+                    ws, i64::MAX, &[res_name.to_owned()], false, false,
+                    Some(run as u64), false, 0, false, &HashSet::new(),
+                    held, queued, allocs, drains, now_ep,
+                ).is_some()
+            });
         out.insert(
             res_name.to_string(),
             HolBlockerInfo {
@@ -13687,7 +13715,7 @@ capacity = 3
                 now,
             )
             .get(&25),
-            Some(&Some(gpu1_rel + 300.0)),
+            Some(&Some(gpu1_rel + 1285.0)),
             "moa bounded 200s + rhea waiter #6 (W=None) must keep W(#25) at gpu1_rel + capped runtime"
         );
         assert_eq!(
@@ -13700,7 +13728,7 @@ capacity = 3
                 now,
             )
             .get(&25),
-            Some(&Some(gpu1_rel + 300.0)),
+            Some(&Some(gpu1_rel + 1285.0)),
             "after moa frees, W(#25) remains gpu1_rel + capped runtime (monotone)"
         );
         assert_eq!(
@@ -13810,7 +13838,7 @@ capacity = 3
         for res in ["gpu0", "sparks", "moa"] {
             // #10 owns the gpu0 deadline. Later locks inherit its capped
             // occupancy exactly once, even through multiple queued hops.
-            let window = if res == "gpu0" { 1000 } else { 1300 };
+            let window = match res { "gpu0" => 1000, "sparks" => 2285, _ => 2800 };
             let info = hol
                 .get(res)
                 .unwrap_or_else(|| panic!("expected HOL-blocked entry for {res}"));
@@ -13953,7 +13981,7 @@ capacity = 3
         let w = compute_blocking_deadlines(&ws, &held, &q, &allocs, 5, now);
         assert_eq!(w[&2], Some(now + 100.0));
         assert_eq!(w[&3], Some(now + 200.0));
-        assert_eq!(w[&4], Some(now + 400.0));
+        assert_eq!(w[&4], Some(now + 1900.0));
         // A shortcut fits only before #2 starts, never across its runtime.
         q[1].max_run_secs = Some(96);
         assert_eq!(compute_blocking_deadlines(&ws, &held, &q, &allocs, 5, now)[&3], Some(now + 200.0));
@@ -13962,18 +13990,25 @@ capacity = 3
 
         // Holder exits early. A ready predecessor keeps only its original
         // enqueue budget, and a younger held backfill cannot reset it.
+        for stamp in ["bad timestamp", "2099-01-01T00:00:00Z"] {
+            q[0].created_at = stamp.into();
+            for dt in [0.0, 3600.0] {
+                let w = compute_blocking_deadlines(&ws, &[], &q, &HashMap::new(), 5, now + dt);
+                assert_eq!(w[&3], None, "invalid/future clock must not renew a window");
+            }
+        }
         q[0].created_at = chrono::DateTime::from_timestamp(now as i64, 0).unwrap().to_rfc3339();
         q[1].max_run_secs = None;
-        let w = compute_blocking_deadlines(&ws, &[], &q, &HashMap::new(), 5, now + 270.0);
+        let w = compute_blocking_deadlines(&ws, &[], &q, &HashMap::new(), 5, now + 1770.0);
         assert_eq!(w[&2], None);
-        assert_eq!(w[&3], Some(now + 300.0));
-        let w = compute_blocking_deadlines(&ws, &[], &q, &HashMap::new(), 5, now + 301.0);
+        assert_eq!(w[&3], Some(now + 1800.0));
+        let w = compute_blocking_deadlines(&ws, &[], &q, &HashMap::new(), 5, now + 1801.0);
         assert_eq!(w[&3], None);
-        let young = [make_ticket(6, &["gpu0"], false, "held", "y", Some(90), 0, Some(now + 350.0))];
+        let young = [make_ticket(6, &["gpu0"], false, "held", "y", Some(90), 0, Some(now + 1850.0))];
         let mut young_allocs = HashMap::new();
         alloc_slots(&mut young_allocs, 6, "gpu0", vec![0]);
-        let w = compute_blocking_deadlines(&ws, &young, &q, &young_allocs, 5, now + 301.0);
-        assert_eq!(w[&3], Some(now + 350.0));
+        let w = compute_blocking_deadlines(&ws, &young, &q, &young_allocs, 5, now + 1801.0);
+        assert_eq!(w[&3], Some(now + 1850.0));
     }
 
     #[test]
