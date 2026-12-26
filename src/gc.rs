@@ -1275,7 +1275,7 @@ impl LiveContext {
                             if let Err(e) = crate::state::verify_submodules(&canon, &owner_repo) {
                                 reasons.push(format!("{e:#}"));
                             }
-                            inspect_tree_git_repos(kind, &canon, true, &mut reasons, &mut notes);
+                            inspect_tree_git_repos(kind, &canon, false, &mut reasons, &mut notes);
                         }
                     }
                 }
@@ -1284,7 +1284,7 @@ impl LiveContext {
                 .or_else(|| canon.file_name().map(|n| n.to_string_lossy().into_owned()));
         } else if kind != "kache" {
             task = canon.file_name().map(|n| n.to_string_lossy().into_owned());
-            if matches!(kind, "builds" | "task-caches") {
+            if matches!(kind, "builds" | "task-caches" | "tmp") {
                 inspect_tree_git_repos(kind, &canon, false, &mut reasons, &mut notes);
             }
         }
@@ -2811,9 +2811,22 @@ fn make_removable(root: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
-/// Maximum directory depth below a candidate root when scanning for contained git repos/worktrees.
-/// Covers `builds/<name>/source/third_party/<subrepo>/...` and deeply nested clones while staying bounded.
-const GIT_SCAN_MAX_DEPTH: usize = 8;
+/// Maximum combined size of untracked + modified worktree files archived into a `.patch`
+/// before failing closed (prevents OOM or multi-hundred-GB archive bloat on accidental huge files).
+const MAX_GIT_ARCHIVE_DIRTY_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+#[cfg(test)]
+static GIT_ARCHIVE_MAX_DIRTY_BYTES_OVERRIDE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn max_git_archive_dirty_bytes() -> u64 {
+    #[cfg(test)]
+    {
+        let v = GIT_ARCHIVE_MAX_DIRTY_BYTES_OVERRIDE.load(Ordering::SeqCst);
+        if v > 0 {
+            return v;
+        }
+    }
+    MAX_GIT_ARCHIVE_DIRTY_BYTES
+}
 
 #[derive(Debug, Clone)]
 struct DiscoveredRepo {
@@ -2830,14 +2843,23 @@ impl DiscoveredRepo {
 
 #[derive(Debug, Clone)]
 struct GitRepoState {
+    /// Non-`None` when `.git` is a regular file pointing to missing or stub (non-repo) metadata:
+    /// treated like an orphaned worktree (noted, nothing to archive through git, does not block).
+    orphan_gitdir: Option<PathBuf>,
     is_linked_worktree: bool,
+    common_dir: PathBuf,
     /// Owning repo's common `.git` dir when `repo` is a genuinely registered linked worktree
     /// (`git_dir != common_dir` and `<git_dir>/gitdir` points back to `repo/.git`).
     registered_worktree_common_dir: Option<PathBuf>,
+    /// Configured remote names whose fetch URL(s) are all non-local network URLs.
+    nonlocal_remotes: Vec<String>,
     has_head: bool,
-    has_stash: bool,
+    /// All stash commits (`git rev-list -g refs/stash`) for standalone/private-gitdir repos.
+    stash_shas: Vec<String>,
     has_unpushed: bool,
     has_dirty: bool,
+    dirty_bytes: u64,
+    has_ignored: bool,
 }
 
 fn is_dir_nofollow(path: &Path) -> bool {
@@ -2850,9 +2872,60 @@ fn is_cargo_profile_dir(dir: &Path) -> bool {
     is_dir_nofollow(&dir.join(".fingerprint")) && is_dir_nofollow(&dir.join("deps"))
 }
 
+/// True when `url` points to a real non-local network remote (not a local filesystem path or
+/// `file://` URL). Local-path remotes must never count commits as pushed because the local folder
+/// can be deleted independently, leaving thin bundles unrestorable.
+fn is_nonlocal_remote_url(url: &str) -> bool {
+    let u = url.trim();
+    if u.is_empty() {
+        return false;
+    }
+    if let Some((scheme, rest)) = u.split_once("://") {
+        return !rest.is_empty()
+            && matches!(
+                scheme.to_ascii_lowercase().as_str(),
+                "http" | "https" | "ssh" | "git" | "git+ssh" | "ssh+git"
+            );
+    }
+    if let Some((host, path)) = u.split_once(':') {
+        return host.len() > 1
+            && !path.is_empty()
+            && !host.contains('/')
+            && !host.eq_ignore_ascii_case("file");
+    }
+    false
+}
+
+/// `Some(target)` when `dir/.git` is a regular file containing `gitdir: <target>` whose target
+/// either no longer exists (orphan worktree) or is a stub directory containing no git metadata
+/// (`HEAD`, `objects`, `refs`, `commondir`) at all (e.g. pytest path-resolution fixtures).
+fn gitdir_without_repo_metadata(dir: &Path) -> Option<PathBuf> {
+    let dotgit = dir.join(".git");
+    if !std::fs::symlink_metadata(&dotgit).ok()?.is_file() {
+        return None;
+    }
+    let text = std::fs::read_to_string(&dotgit).ok()?;
+    let raw = text.lines().next()?.strip_prefix("gitdir:")?.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let target = if Path::new(raw).is_absolute() { PathBuf::from(raw) } else { dir.join(raw) };
+    match std::fs::symlink_metadata(&target) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(target),
+        Ok(m) if m.is_dir() => {
+            let has_meta = ["HEAD", "objects", "refs", "commondir"]
+                .iter()
+                .any(|entry| std::fs::symlink_metadata(target.join(entry)).is_ok());
+            (!has_meta).then_some(target)
+        }
+        _ => None,
+    }
+}
+
 /// Recursively discover git repositories and worktrees (`.git` files or directories) under `root`
-/// up to `GIT_SCAN_MAX_DEPTH`, never following symlinks or crossing filesystems, skipping `.git/`
-/// and Cargo/build-cache trees so scans stay fast. Fails closed on I/O errors or non-regular `.git`.
+/// with no depth cap, never following symlinks or crossing filesystems, ignoring empty `.git`
+/// marker files (such as `uv` sdists) and skipping `.git/` and Cargo profile output trees so scans
+/// stay fast. Fails closed on I/O errors or symlink/non-regular `.git`.
 fn discover_git_repos(root: &Path) -> Result<Vec<DiscoveredRepo>> {
     use std::os::unix::fs::MetadataExt;
     let root_meta = std::fs::symlink_metadata(root)?;
@@ -2861,27 +2934,32 @@ fn discover_git_repos(root: &Path) -> Result<Vec<DiscoveredRepo>> {
     }
     let root_dev = root_meta.dev();
     let mut repos = Vec::new();
-    let mut stack = vec![(root.to_path_buf(), 0usize)];
-    while let Some((dir, depth)) = stack.pop() {
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
         let dotgit = dir.join(".git");
         match std::fs::symlink_metadata(&dotgit) {
             Ok(m) if m.file_type().is_symlink() => {
                 bail!("unexpected symlink .git at {} (fail closed)", dotgit.display());
             }
             Ok(m) if m.is_file() || m.is_dir() => {
-                let rel = dir
-                    .strip_prefix(root)
-                    .ok()
-                    .map(|r| r.to_string_lossy().into_owned())
-                    .unwrap_or_default();
-                repos.push(DiscoveredRepo { path: dir.clone(), rel });
+                let empty_file = m.is_file()
+                    && (m.len() == 0
+                        || (m.len() <= 4096
+                            && std::fs::read_to_string(&dotgit)
+                                .map(|s| s.trim().is_empty())
+                                .unwrap_or(false)));
+                if !empty_file {
+                    let rel = dir
+                        .strip_prefix(root)
+                        .ok()
+                        .map(|r| r.to_string_lossy().into_owned())
+                        .unwrap_or_default();
+                    repos.push(DiscoveredRepo { path: dir.clone(), rel });
+                }
             }
             Ok(_) => bail!("unexpected non-regular .git entry at {} (fail closed)", dotgit.display()),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => return Err(e.into()),
-        }
-        if depth >= GIT_SCAN_MAX_DEPTH {
-            continue;
         }
         let dir_is_cargo_target = has_cargo_target_marker(&dir);
         for entry in std::fs::read_dir(&dir)? {
@@ -2902,11 +2980,11 @@ fn discover_git_repos(root: &Path) -> Result<Vec<DiscoveredRepo>> {
                 continue;
             }
             let child = entry.path();
-            if is_anchored_cargo_target_root(&name, &child) || is_cargo_profile_dir(&child) {
+            if is_cargo_profile_dir(&child) {
                 continue;
             }
             if entry.metadata()?.dev() == root_dev {
-                stack.push((child, depth + 1));
+                stack.push(child);
             }
         }
     }
@@ -2938,6 +3016,51 @@ where
     Ok(o.stdout)
 }
 
+fn git_config_scoped(repo: &Path, pattern: &str) -> Result<Vec<(String, String, String)>> {
+    let o = Command::new("git")
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .arg("-C")
+        .arg(repo)
+        .arg("--git-dir=.git")
+        .args([
+            "-c",
+            "core.fsmonitor=false",
+            "-c",
+            "core.hooksPath=/dev/null",
+            "config",
+            "--show-scope",
+            "--null",
+            "--get-regexp",
+            pattern,
+        ])
+        .output()?;
+    if o.status.code() == Some(1) && o.stderr.is_empty() {
+        return Ok(Vec::new());
+    }
+    if !o.status.success() {
+        bail!(
+            "git config {pattern} in {} failed: {}",
+            repo.display(),
+            String::from_utf8_lossy(&o.stderr).trim()
+        );
+    }
+    let mut out = Vec::new();
+    let mut parts = o.stdout.split(|&b| b == 0);
+    while let Some(scope_b) = parts.next() {
+        if scope_b.is_empty() {
+            continue;
+        }
+        let Some(kv_b) = parts.next() else {
+            bail!("malformed git config --show-scope --null output in {}", repo.display());
+        };
+        let scope = String::from_utf8_lossy(scope_b).into_owned();
+        let kv = String::from_utf8_lossy(kv_b);
+        let (k, v) = kv.split_once('\n').unwrap_or((kv.as_ref(), ""));
+        out.push((scope, k.to_string(), v.to_string()));
+    }
+    Ok(out)
+}
+
 fn git_ref_exists(repo: &Path, rev: &str) -> Result<bool> {
     let o = Command::new("git")
         .env("GIT_OPTIONAL_LOCKS", "0")
@@ -2963,21 +3086,57 @@ fn repo_rev_args(state: &GitRepoState) -> Vec<&'static str> {
         }
     } else {
         args.push("--branches");
+        args.push("--tags");
         if state.has_head {
             args.push("HEAD");
         }
-        if state.has_stash {
+        // A single stash rides directly in the main bundle via `refs/stash`; multiple stashes are
+        // archived together in `<stem>.stashes.bundle` so every reflog entry is preserved.
+        if state.stash_shas.len() == 1 {
             args.push("refs/stash");
         }
     }
     args
 }
 
+fn repo_remote_exclude_args(nonlocal_remotes: &[String]) -> Vec<String> {
+    if nonlocal_remotes.is_empty() {
+        return Vec::new();
+    }
+    let mut args = Vec::with_capacity(1 + nonlocal_remotes.len());
+    args.push("--not".to_string());
+    for r in nonlocal_remotes {
+        args.push(format!("--remotes={r}"));
+    }
+    args
+}
+
+fn verify_git_bundle(repo: &Path, bundle: &Path) -> Result<()> {
+    run_git_repo(repo, [std::ffi::OsStr::new("bundle"), std::ffi::OsStr::new("verify"), bundle.as_os_str()], None)?;
+    Ok(())
+}
+
 /// Read-only inspection of one discovered git repo/worktree (safe for `--plan` and `--apply`).
 fn inspect_git_repo(repo: &Path) -> Result<GitRepoState> {
+    use std::os::unix::ffi::OsStrExt;
+    if let Some(orphan_gd) = gitdir_without_repo_metadata(repo) {
+        return Ok(GitRepoState {
+            orphan_gitdir: Some(orphan_gd),
+            is_linked_worktree: false,
+            common_dir: PathBuf::new(),
+            registered_worktree_common_dir: None,
+            nonlocal_remotes: Vec::new(),
+            has_head: false,
+            stash_shas: Vec::new(),
+            has_unpushed: false,
+            has_dirty: false,
+            dirty_bytes: 0,
+            has_ignored: false,
+        });
+    }
     let dirs_out = String::from_utf8_lossy(&run_git_repo(
         repo,
-        &["rev-parse", "--path-format=absolute", "--git-dir", "--git-common-dir"],
+        ["rev-parse", "--path-format=absolute", "--git-dir", "--git-common-dir"],
         None,
     )?)
     .into_owned();
@@ -3002,35 +3161,118 @@ fn inspect_git_repo(repo: &Path) -> Result<GitRepoState> {
                 };
                 let back_canon = back_path.canonicalize().ok()?;
                 let repo_dotgit = repo.join(".git").canonicalize().ok()?;
-                (back_canon == repo_dotgit).then_some(canon_cd)
+                (back_canon == repo_dotgit).then_some(canon_cd.clone())
             })
     } else {
         None
     };
+
+    // Refuse before running `git status` or `git add` if the repository's own config defines any
+    // clean/smudge/process filter (prevents repo-controlled command execution while ignoring
+    // system/global defaults such as `/etc/gitconfig`'s `filter.lfs.*`).
+    for (scope, key, val) in git_config_scoped(repo, r"^filter\..*\.(clean|smudge|process)$")? {
+        if matches!(scope.as_str(), "local" | "worktree") && !val.trim().is_empty() {
+            bail!("repo config defines filter '{key}' (refusing to execute repo-defined filters)");
+        }
+    }
+
+    // Only real non-local network remotes may count commits as pushed.
+    let mut remote_urls: HashMap<String, Vec<String>> = HashMap::new();
+    for (_scope, key, val) in git_config_scoped(repo, r"^remote\..*\.url$")? {
+        if let Some(name) = key.strip_prefix("remote.").and_then(|s| s.strip_suffix(".url")) {
+            if !name.is_empty() {
+                remote_urls.entry(name.to_string()).or_default().push(val);
+            }
+        }
+    }
+    let mut nonlocal_remotes: Vec<String> = remote_urls
+        .into_iter()
+        .filter(|(name, urls)| {
+            !name.contains(['*', '?', '['])
+                && !urls.is_empty()
+                && urls.iter().all(|u| is_nonlocal_remote_url(u))
+        })
+        .map(|(name, _)| name)
+        .collect();
+    nonlocal_remotes.sort();
+
     let has_head = git_ref_exists(repo, "HEAD")?;
-    let has_stash = !is_linked_worktree && git_ref_exists(repo, "refs/stash")?;
+    let stash_shas = if !is_linked_worktree && git_ref_exists(repo, "refs/stash")? {
+        String::from_utf8_lossy(&run_git_repo(repo, ["rev-list", "-g", "refs/stash"], None)?)
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .map(str::to_string)
+            .collect()
+    } else {
+        Vec::new()
+    };
+
     let mut state = GitRepoState {
+        orphan_gitdir: None,
         is_linked_worktree,
+        common_dir: canon_cd,
         registered_worktree_common_dir,
+        nonlocal_remotes,
         has_head,
-        has_stash,
+        stash_shas,
         has_unpushed: false,
         has_dirty: false,
+        dirty_bytes: 0,
+        has_ignored: false,
     };
+    let excludes = repo_remote_exclude_args(&state.nonlocal_remotes);
     let revs = repo_rev_args(&state);
     if !revs.is_empty() {
-        let mut check = vec!["rev-list", "--max-count=1"];
+        let mut check: Vec<&str> = vec!["rev-list", "--max-count=1"];
         check.extend(&revs);
-        check.extend(["--not", "--remotes"]);
+        check.extend(excludes.iter().map(String::as_str));
         state.has_unpushed = !run_git_repo(repo, &check, None)?.is_empty();
     }
-    let status = run_git_repo(repo, &["status", "--porcelain=v1", "--untracked-files=normal"], None)?;
-    state.has_dirty = !status.is_empty();
+    if !state.has_unpushed && state.stash_shas.len() > 1 {
+        let mut check: Vec<&str> = vec!["rev-list", "--max-count=1"];
+        check.extend(state.stash_shas.iter().map(String::as_str));
+        check.extend(excludes.iter().map(String::as_str));
+        state.has_unpushed = !run_git_repo(repo, &check, None)?.is_empty();
+    }
+
+    let status = run_git_repo(
+        repo,
+        ["status", "--porcelain=v1", "-z", "--untracked-files=all", "--ignored=matching", "--no-renames"],
+        None,
+    )?;
+    for entry in status.split(|&b| b == 0) {
+        if entry.len() <= 3 {
+            continue;
+        }
+        if &entry[..3] == b"!! " {
+            state.has_ignored = true;
+            continue;
+        }
+        state.has_dirty = true;
+        let rel = Path::new(std::ffi::OsStr::from_bytes(&entry[3..]));
+        match std::fs::symlink_metadata(repo.join(rel)) {
+            Ok(m) if m.is_file() || m.file_type().is_symlink() => {
+                state.dirty_bytes = state.dirty_bytes.saturating_add(m.len());
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
+        }
+    }
+    let limit = max_git_archive_dirty_bytes();
+    if state.dirty_bytes > limit {
+        bail!(
+            "dirty/untracked files ({}) exceed {} archive cap",
+            human_bytes(state.dirty_bytes),
+            human_bytes(limit)
+        );
+    }
     Ok(state)
 }
 
-/// Plan-time visibility and fail-closed verification for git repos inside `builds`/`task-caches`
-/// and nested git repos/clones inside `worktrees`.
+/// Plan-time visibility and fail-closed verification for git repos inside `builds`/`task-caches`/`tmp`
+/// and root/nested git repos/clones inside `worktrees`.
 fn inspect_tree_git_repos(
     kind: &str,
     canon: &Path,
@@ -3038,25 +3280,42 @@ fn inspect_tree_git_repos(
     reasons: &mut Vec<String>,
     notes: &mut Vec<String>,
 ) {
-    let scope = if kind == "worktrees" { "nested" } else { "contained" };
+    let default_scope = if kind == "worktrees" { "nested" } else { "contained" };
     let repos = match discover_git_repos(canon) {
         Ok(r) => r,
         Err(e) => {
-            reasons.push(format!("{scope} git repo scan failed (fail closed): {e:#}"));
+            reasons.push(format!("{default_scope} git repo scan failed (fail closed): {e:#}"));
             return;
         }
     };
     for repo in repos {
+        let is_root_wt = kind == "worktrees" && repo.rel.is_empty();
         if skip_root && repo.rel.is_empty() {
             continue;
         }
+        let scope = if is_root_wt { "worktree" } else { default_scope };
         match inspect_git_repo(&repo.path) {
             Err(e) => reasons.push(format!(
                 "{scope} git repo '{}' check failed (fail closed): {e:#}",
                 repo.display_rel()
             )),
             Ok(st) => {
+                if let Some(gd) = &st.orphan_gitdir {
+                    notes.push(format!(
+                        "{scope} orphan worktree '{}' (its git metadata {} is gone; nothing to archive through git)",
+                        repo.display_rel(),
+                        gd.display()
+                    ));
+                    continue;
+                }
                 let what = if st.is_linked_worktree { "worktree" } else { "repo" };
+                let ign = if st.has_ignored { "; ignored files not archived" } else { "" };
+                if is_root_wt {
+                    if st.has_ignored {
+                        notes.push("ignored files not archived".to_string());
+                    }
+                    continue;
+                }
                 let mut changes = Vec::new();
                 if st.has_unpushed {
                     changes.push("unpushed commits");
@@ -3066,12 +3325,12 @@ fn inspect_tree_git_repos(
                 }
                 if !changes.is_empty() {
                     notes.push(format!(
-                        "{scope} git {what} '{}' has {} (will archive to gc-archive before removal)",
+                        "{scope} git {what} '{}' has {} (will archive to gc-archive before removal{ign})",
                         repo.display_rel(),
                         changes.join(" and ")
                     ));
-                } else if kind != "worktrees" {
-                    notes.push(format!("{scope} git {what} '{}' (clean)", repo.display_rel()));
+                } else if kind != "worktrees" || st.has_ignored {
+                    notes.push(format!("{scope} git {what} '{}' (clean{ign})", repo.display_rel()));
                 }
             }
         }
@@ -3103,8 +3362,73 @@ fn archive_repo_label(kind: &str, root: &Path, owner: Option<&str>, rel: &str) -
     sanitize_archive_label(&full)
 }
 
-/// Archive one git repository/worktree's unpushed commits (bundle) and uncommitted changes incl.
-/// untracked files (patch) under `work/data/gc-archive/`. Ignored files (build output) are not kept.
+/// Bundle all stash reflog entries (`refs/stashes/0..N`) via a temporary bare gitdir sharing the
+/// repo's object store through `objects/info/alternates`, never mutating the source repo.
+fn archive_stashes_bundle(repo: &Path, state: &GitRepoState, dir: &Path, stem: &str, out_bundle: &Path) -> Result<bool> {
+    let excludes = repo_remote_exclude_args(&state.nonlocal_remotes);
+    let mut check: Vec<&str> = vec!["rev-list", "--max-count=1"];
+    check.extend(state.stash_shas.iter().map(String::as_str));
+    check.extend(excludes.iter().map(String::as_str));
+    if run_git_repo(repo, &check, None)?.is_empty() {
+        return Ok(false);
+    }
+    let tmp_gd = dir.join(format!("{stem}.stashes-gd"));
+    let res: Result<()> = (|| {
+        std::fs::create_dir_all(tmp_gd.join("objects/info"))?;
+        std::fs::create_dir_all(tmp_gd.join("refs/stashes"))?;
+        std::fs::write(tmp_gd.join("HEAD"), format!("{}\n", state.stash_shas[0]))?;
+        let mut alt = format!("{}\n", state.common_dir.join("objects").display());
+        if let Ok(extra) = std::fs::read_to_string(state.common_dir.join("objects/info/alternates")) {
+            alt.push_str(&extra);
+        }
+        std::fs::write(tmp_gd.join("objects/info/alternates"), alt)?;
+        for (idx, sha) in state.stash_shas.iter().enumerate() {
+            std::fs::write(tmp_gd.join(format!("refs/stashes/{idx}")), format!("{sha}\n"))?;
+        }
+        let mut has_remote_refs = false;
+        if !state.nonlocal_remotes.is_empty() {
+            let mut ref_args: Vec<String> = vec!["for-each-ref".into(), "--format=%(objectname) %(refname)".into()];
+            for r in &state.nonlocal_remotes {
+                ref_args.push(format!("refs/remotes/{r}"));
+            }
+            let packed = run_git_repo(repo, &ref_args, None)?;
+            if !packed.is_empty() {
+                std::fs::write(tmp_gd.join("packed-refs"), packed)?;
+                has_remote_refs = true;
+            }
+        }
+        let mut cmd = Command::new("git");
+        cmd.env("GIT_OPTIONAL_LOCKS", "0")
+            .arg("--git-dir")
+            .arg(&tmp_gd)
+            .args(["-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null", "bundle", "create"])
+            .arg(out_bundle)
+            .arg("--glob=refs/stashes/*");
+        if has_remote_refs {
+            cmd.args(["--not", "--remotes"]);
+        }
+        let o = cmd.output()?;
+        if !o.status.success() {
+            bail!(
+                "archive: git stash bundle create in {} failed: {}",
+                repo.display(),
+                String::from_utf8_lossy(&o.stderr).trim()
+            );
+        }
+        verify_git_bundle(repo, out_bundle)?;
+        Ok(())
+    })();
+    let _ = std::fs::remove_dir_all(&tmp_gd);
+    if let Err(e) = res {
+        let _ = std::fs::remove_file(out_bundle);
+        return Err(e);
+    }
+    Ok(true)
+}
+
+/// Archive one git repository/worktree's unpushed commits (bundle, verified via `git bundle verify`)
+/// and uncommitted changes incl. untracked files (streamed `.patch`) under `work/data/gc-archive/`.
+/// Ignored files (build output) are not kept.
 fn archive_git_repo(
     ws: &Workspace,
     repo: &Path,
@@ -3113,6 +3437,18 @@ fn archive_git_repo(
     exclude_unborn_nested: &[String],
 ) -> Result<Vec<String>> {
     use std::os::unix::fs::PermissionsExt;
+    if state.orphan_gitdir.is_some() {
+        return Ok(Vec::new());
+    }
+    let limit = max_git_archive_dirty_bytes();
+    if state.dirty_bytes > limit {
+        bail!(
+            "archive: dirty/untracked files ({}) in {} exceed {} archive cap",
+            human_bytes(state.dirty_bytes),
+            repo.display(),
+            human_bytes(limit)
+        );
+    }
     let dir = ws.data_dir.join("gc-archive");
     std::fs::create_dir_all(&dir)?;
     let stem = format!(
@@ -3124,16 +3460,33 @@ fn archive_git_repo(
     );
     let named = |ext: &str| dir.join(format!("{stem}.{ext}"));
     let tmp_index = named("index");
+    let patch_path = named("patch");
     let mut written = Vec::new();
     let res: Result<()> = (|| {
+        let excludes = repo_remote_exclude_args(&state.nonlocal_remotes);
         let revs = repo_rev_args(state);
-        if state.has_unpushed && !revs.is_empty() {
-            let f = named("bundle");
-            let mut bundle_args: Vec<std::ffi::OsString> = vec!["bundle".into(), "create".into(), f.as_os_str().to_os_string()];
-            bundle_args.extend(revs.iter().map(Into::into));
-            bundle_args.extend(["--not".into(), "--remotes".into()]);
-            run_git_repo(repo, &bundle_args, None)?;
-            written.push(f.display().to_string());
+        if !revs.is_empty() {
+            let mut check: Vec<&str> = vec!["rev-list", "--max-count=1"];
+            check.extend(&revs);
+            check.extend(excludes.iter().map(String::as_str));
+            if !run_git_repo(repo, &check, None)?.is_empty() {
+                let f = named("bundle");
+                let mut bundle_args: Vec<std::ffi::OsString> = vec!["bundle".into(), "create".into(), f.as_os_str().to_os_string()];
+                bundle_args.extend(revs.iter().map(Into::into));
+                bundle_args.extend(excludes.iter().map(Into::into));
+                run_git_repo(repo, &bundle_args, None)?;
+                if let Err(e) = verify_git_bundle(repo, &f) {
+                    let _ = std::fs::remove_file(&f);
+                    return Err(e);
+                }
+                written.push(f.display().to_string());
+            }
+        }
+        if !state.is_linked_worktree && state.stash_shas.len() > 1 {
+            let sf = named("stashes.bundle");
+            if archive_stashes_bundle(repo, state, &dir, &stem, &sf)? {
+                written.push(sf.display().to_string());
+            }
         }
         // Stage everything into a copy of the index so the real one is untouched.
         let real_index = PathBuf::from(
@@ -3157,27 +3510,45 @@ fn archive_git_repo(
                 .trim()
                 .to_string()
         };
-        let excludes: Vec<String> = exclude_unborn_nested
+        let path_excludes: Vec<String> = exclude_unborn_nested
             .iter()
             .map(|rel| format!(":(exclude,literal){rel}"))
             .collect();
         let mut add_args: Vec<&str> = vec!["add", "-A", "--", "."];
-        add_args.extend(excludes.iter().map(String::as_str));
+        add_args.extend(path_excludes.iter().map(String::as_str));
         run_git_repo(repo, &add_args, Some(&tmp_index))?;
-        let patch = run_git_repo(
-            repo,
-            ["diff", "--cached", "--binary", "--no-ext-diff", &base_tree],
-            Some(&tmp_index),
-        )?;
-        if !patch.is_empty() {
-            let f = named("patch");
-            std::fs::write(&f, patch)?;
-            written.push(f.display().to_string());
+        // Stream diff straight to the patch file (never buffering full diff in RAM) with external
+        // diff drivers and textconv disabled.
+        let patch_file = std::fs::File::create(&patch_path)?;
+        let o = Command::new("git")
+            .env("GIT_OPTIONAL_LOCKS", "0")
+            .env("GIT_INDEX_FILE", &tmp_index)
+            .arg("-C")
+            .arg(repo)
+            .arg("--git-dir=.git")
+            .arg("--work-tree=.")
+            .args(["-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null"])
+            .args(["diff", "--cached", "--binary", "--no-ext-diff", "--no-textconv", &base_tree])
+            .stdout(std::process::Stdio::from(patch_file))
+            .stderr(std::process::Stdio::piped())
+            .output()?;
+        if !o.status.success() {
+            bail!(
+                "git diff in {} failed: {}",
+                repo.display(),
+                String::from_utf8_lossy(&o.stderr).trim()
+            );
+        }
+        if std::fs::metadata(&patch_path)?.len() > 0 {
+            written.push(patch_path.display().to_string());
+        } else {
+            let _ = std::fs::remove_file(&patch_path);
         }
         Ok(())
     })();
     let _ = std::fs::remove_file(&tmp_index);
     if let Err(e) = res {
+        let _ = std::fs::remove_file(&patch_path);
         for f in &written {
             let _ = std::fs::remove_file(f);
         }
@@ -3208,9 +3579,17 @@ fn archive_tree_git_repos(
     let mut all_written = Vec::new();
     let mut unregister = Vec::new();
     for (repo, state) in &inspected {
+        if state.orphan_gitdir.is_some() {
+            continue;
+        }
         let exclude_unborn: Vec<String> = inspected
             .iter()
-            .filter(|(other, other_st)| !other_st.has_head && other.path != repo.path && other.path.starts_with(&repo.path))
+            .filter(|(other, other_st)| {
+                other_st.orphan_gitdir.is_none()
+                    && !other_st.has_head
+                    && other.path != repo.path
+                    && other.path.starts_with(&repo.path)
+            })
             .filter_map(|(other, _)| other.path.strip_prefix(&repo.path).ok()?.to_str().map(str::to_string))
             .collect();
         let label = archive_repo_label(kind, root, owner, &repo.rel);
@@ -3277,7 +3656,7 @@ fn provenance(host: &str, actor: &Actor) -> serde_json::Value {
     })
 }
 
-/// Archive (worktrees, builds, task-caches with git repos/nested clones), write the audit row,
+/// Archive (worktrees, builds, task-caches, tmp with git repos/nested clones), write the audit row,
 /// remove, then record the result on that row.
 #[allow(clippy::too_many_arguments)]
 fn remove_candidate(ws: &Workspace, conn: &Connection, host: &str, c: &Candidate, actor: &Actor, forced: bool,
@@ -3303,7 +3682,7 @@ fn remove_candidate(ws: &Workspace, conn: &Connection, host: &str, c: &Candidate
         let dir = ws.data_dir.join("gc-archive");
         std::fs::create_dir_all(&dir)?;
         (vec![dir.join(format!("remnant-{}", uuid::Uuid::new_v4())).display().to_string()], Vec::new())
-    } else if matches!(c.kind.as_str(), "worktrees" | "builds" | "task-caches") {
+    } else if matches!(c.kind.as_str(), "worktrees" | "builds" | "task-caches" | "tmp") {
         archive_tree_git_repos(ws, &path, &c.kind, c.owner.as_deref(), orphan.is_some())?
     } else {
         (Vec::new(), Vec::new())
@@ -6299,6 +6678,8 @@ mod tests {
         git(&ws.repo_root, &["commit", "-q", "-m", "base"]);
         git(&ws.repo_root, &["remote", "add", "origin", remote.to_str().unwrap()]);
         git(&ws.repo_root, &["push", "-q", "origin", "dev"]);
+        // Mark `origin` as a real network remote (local-path remotes are tested separately below).
+        git(&ws.repo_root, &["remote", "set-url", "origin", "https://example.invalid/upstream.git"]);
 
         // 1. Exact `caches/builds/matched1133/source` scenario: linked git worktree with 9 unpushed
         //    commits + 1 uncommitted/untracked file + Cargo target dir with CACHEDIR.TAG.
@@ -6334,6 +6715,7 @@ mod tests {
         //    unpushed branch `exp`, a stash, a modified tracked file, and an untracked file.
         let dirty_cache = ws.caches_dir.join("dirty-cache");
         git(t.path(), &["clone", "-q", remote.to_str().unwrap(), dirty_cache.to_str().unwrap()]);
+        git(&dirty_cache, &["remote", "set-url", "origin", "https://example.invalid/upstream.git"]);
         git(&dirty_cache, &["checkout", "-q", "-b", "exp"]);
         std::fs::write(dirty_cache.join("exp.txt"), "exp branch work\n").unwrap();
         git(&dirty_cache, &["add", "exp.txt"]);
@@ -6350,10 +6732,10 @@ mod tests {
         std::fs::write(dirty_cache.join("base.txt"), "dirty modified\n").unwrap();
         std::fs::write(dirty_cache.join("extra.txt"), "cache untracked\n").unwrap();
 
-        // 5. Fail-closed cases: broken `.git` file inside `builds` and symlink `.git` inside `task-caches`.
+        // 5. Fail-closed cases: corrupt `.git/` repo inside `builds` and symlink `.git` inside `task-caches`.
         let broken_build = ws.caches_dir.join("builds/broken-build");
-        std::fs::create_dir_all(broken_build.join("source")).unwrap();
-        std::fs::write(broken_build.join("source/.git"), "gitdir: /nonexistent/broken/worktree/meta\n").unwrap();
+        std::fs::create_dir_all(broken_build.join("source/.git/objects")).unwrap();
+        std::fs::write(broken_build.join("source/.git/HEAD"), "corrupt-not-a-ref\n").unwrap();
         let sym_cache = ws.caches_dir.join("symlink-git-cache");
         std::fs::create_dir_all(sym_cache.join("repo")).unwrap();
         std::os::unix::fs::symlink(ws.repo_root.join(".git"), sym_cache.join("repo/.git")).unwrap();
@@ -6539,10 +6921,10 @@ mod tests {
         std::fs::write(unborn_nested.join("todo.txt"), "unborn nested file\n").unwrap();
         age_tree_days(&wt, 5);
 
-        // Broken nested git repo inside a second worktree must fail closed in both plan and `--force` remove.
+        // Corrupt nested git repo inside a second worktree must fail closed in both plan and `--force` remove.
         let wt_broken = make_aged_worktree(&ws.repo_root, &tasks.join("nested-broken"), Some("work/agy/nested-broken"), 5);
-        std::fs::create_dir_all(wt_broken.join("sub")).unwrap();
-        std::fs::write(wt_broken.join("sub/.git"), "gitdir: /nonexistent/nested/meta\n").unwrap();
+        std::fs::create_dir_all(wt_broken.join("sub/.git/objects")).unwrap();
+        std::fs::write(wt_broken.join("sub/.git/HEAD"), "corrupt-not-a-ref\n").unwrap();
         age_tree_days(&wt_broken, 5);
 
         let preview = plan(&ws, &conn, "h", &["worktrees"], 24, &quiet()).unwrap();
@@ -6688,5 +7070,387 @@ mod tests {
         remove_worktree(&ws, &conn, &wt_itemless.display().to_string(), false, &actor, &quiet()).unwrap();
         assert!(!wt_itemless.exists());
         assert!(companion_build.is_dir(), "companion build named by recent finished job must stay in place");
+    }
+
+    #[test]
+    fn test_item1362_r2_local_remote_does_not_count_as_pushed_after_origin_deleted() {
+        let _serial = one_at_a_time();
+        let (t, ws, conn) = scratch_ws(false);
+        let git_out_ok = |dir: &Path, args: &[&str]| -> String {
+            let o = Command::new("git")
+                .arg("-C")
+                .arg(dir)
+                .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(o.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&o.stderr));
+            String::from_utf8_lossy(&o.stdout).trim().to_string()
+        };
+
+        // URL classifier checks.
+        for nonlocal in [
+            "https://github.com/org/repo.git",
+            "http://git.example.com/repo.git",
+            "ssh://git@github.com/org/repo.git",
+            "git://github.com/org/repo.git",
+            "git@github.com:org/repo.git",
+            "raptor:repos/cuteafd.git",
+        ] {
+            assert!(is_nonlocal_remote_url(nonlocal), "expected non-local: {nonlocal}");
+        }
+        for local in [
+            "",
+            "/home/tj/Developer/cuteafd",
+            "./local-origin",
+            "../local-origin.git",
+            "local-origin.git",
+            "file:///tmp/origin.git",
+            "file:/tmp/origin.git",
+            "/tmp/dir:colon/repo.git",
+        ] {
+            assert!(!is_nonlocal_remote_url(local), "expected local: {local}");
+        }
+
+        // Create a local origin repo, clone it twice (one with 0 extra commits, one with 1 extra commit),
+        // then DELETE the local origin repo completely (exact Review #4890 Blocker scenario).
+        let local_origin = t.path().join("local-origin");
+        std::fs::create_dir_all(&local_origin).unwrap();
+        git(&local_origin, &["init", "-q", "-b", "main"]);
+        std::fs::write(local_origin.join("core.txt"), "from local origin v1\n").unwrap();
+        git(&local_origin, &["add", "core.txt"]);
+        git(&local_origin, &["commit", "-q", "-m", "local origin commit 1"]);
+        std::fs::write(local_origin.join("core.txt"), "from local origin v2\n").unwrap();
+        git(&local_origin, &["add", "core.txt"]);
+        git(&local_origin, &["commit", "-q", "-m", "local origin commit 2"]);
+        let origin_head = git_out_ok(&local_origin, &["rev-parse", "HEAD"]);
+
+        let clone_no_extra = ws.caches_dir.join("builds/local-clone-same/repo");
+        std::fs::create_dir_all(clone_no_extra.parent().unwrap()).unwrap();
+        git(t.path(), &["clone", "-q", local_origin.to_str().unwrap(), clone_no_extra.to_str().unwrap()]);
+
+        let clone_with_extra = ws.caches_dir.join("builds/local-clone-extra/repo");
+        std::fs::create_dir_all(clone_with_extra.parent().unwrap()).unwrap();
+        git(t.path(), &["clone", "-q", &format!("file://{}", local_origin.display()), clone_with_extra.to_str().unwrap()]);
+        std::fs::write(clone_with_extra.join("extra.txt"), "local clone commit 3\n").unwrap();
+        git(&clone_with_extra, &["add", "extra.txt"]);
+        git(&clone_with_extra, &["commit", "-q", "-m", "local clone commit 3"]);
+        let extra_head = git_out_ok(&clone_with_extra, &["rev-parse", "HEAD"]);
+
+        // Delete the local origin completely before gc runs!
+        std::fs::remove_dir_all(&local_origin).unwrap();
+        assert!(!local_origin.exists());
+
+        for d in [ws.caches_dir.join("builds/local-clone-same"), ws.caches_dir.join("builds/local-clone-extra")] {
+            age_tree_days(&d, 5);
+        }
+
+        // Plan must report BOTH clones as having unpushed commits (local remote never counts as pushed!).
+        let preview = plan(&ws, &conn, "h", &["builds"], 24, &quiet()).unwrap();
+        for suffix in ["local-clone-same", "local-clone-extra"] {
+            let c = preview.categories["builds"].iter().find(|c| c.path.ends_with(suffix)).unwrap();
+            assert!(!c.live, "{c:?}");
+            assert!(
+                c.notes.iter().any(|n| n.contains("unpushed commits")),
+                "{suffix} must report unpushed commits when remote is local: {:?}",
+                c.notes
+            );
+        }
+
+        // Apply creates self-contained bundles (verified via `git bundle verify`) that restore into
+        // empty repos with ZERO dependence on the deleted local origin!
+        let actor = Actor::new(&ws, "agy", None).unwrap();
+        let rep = apply(&ws, &conn, "h", &["builds"], 24, &actor, &quiet()).unwrap();
+        assert!(rep.failed.is_empty(), "{:?}", rep.failed);
+        assert_eq!(rep.removed.len(), 2);
+
+        for (suffix, want_head, want_file, want_body) in [
+            ("local-clone-same", origin_head, "core.txt", "from local origin v2\n"),
+            ("local-clone-extra", extra_head, "extra.txt", "local clone commit 3\n"),
+        ] {
+            let rm = rep.removed.iter().find(|r| r.path.ends_with(suffix)).unwrap();
+            let bundle = rm.archive.iter().find(|f| f.ends_with(".bundle")).unwrap_or_else(|| panic!("no bundle for {suffix}: {:?}", rm.archive));
+            let restore = t.path().join(format!("restore-{suffix}"));
+            std::fs::create_dir_all(&restore).unwrap();
+            git(&restore, &["init", "-q"]);
+            git(&restore, &["fetch", "-q", bundle, "HEAD"]);
+            git(&restore, &["checkout", "-q", "--detach", "FETCH_HEAD"]);
+            assert_eq!(git_out_ok(&restore, &["rev-parse", "HEAD"]), want_head);
+            assert_eq!(std::fs::read_to_string(restore.join(want_file)).unwrap(), want_body);
+        }
+    }
+
+    #[test]
+    fn test_item1362_r2_tmp_deep_empty_and_orphan_git_handling() {
+        let _serial = one_at_a_time();
+        let (t, ws, conn) = scratch_ws(false);
+        let git_out_ok = |dir: &Path, args: &[&str]| -> String {
+            let o = Command::new("git")
+                .arg("-C")
+                .arg(dir)
+                .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(o.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&o.stderr));
+            String::from_utf8_lossy(&o.stdout).trim().to_string()
+        };
+
+        // 1. Important 1: git clone inside `tmp` (`work/scratch/*`) is planned + archived before deletion.
+        let tmp_dir = ws.work_dir.join("scratch/scratch-clone");
+        let tmp_repo = tmp_dir.join("repo");
+        std::fs::create_dir_all(&tmp_repo).unwrap();
+        git(&tmp_repo, &["init", "-q", "-b", "main"]);
+        std::fs::write(tmp_repo.join("s.txt"), "scratch commit\n").unwrap();
+        git(&tmp_repo, &["add", "s.txt"]);
+        git(&tmp_repo, &["commit", "-q", "-m", "scratch c1"]);
+        let tmp_head = git_out_ok(&tmp_repo, &["rev-parse", "HEAD"]);
+        std::fs::write(tmp_repo.join("dirty.txt"), "scratch dirty\n").unwrap();
+        age_tree_days(&tmp_dir, 5);
+
+        // 2. Important 3: empty `.git` file (`uv`), missing-target `gitdir:` file (orphan worktree)
+        //    with a valid sibling repo, and pytest stub `.git` file (dir with no git metadata).
+        let uv_cache = ws.caches_dir.join("uv-empty-dotgit");
+        std::fs::create_dir_all(uv_cache.join("pkg")).unwrap();
+        std::fs::write(uv_cache.join("pkg/.git"), "").unwrap();
+        std::fs::write(uv_cache.join("pkg/setup.py"), "pass\n").unwrap();
+        age_tree_days(&uv_cache, 5);
+
+        let orphan_build = ws.caches_dir.join("builds/orphan-plus-sibling");
+        std::fs::create_dir_all(orphan_build.join("gone-wt")).unwrap();
+        std::fs::write(orphan_build.join("gone-wt/.git"), "gitdir: /nonexistent/pruned/worktree\n").unwrap();
+        let sibling_repo = orphan_build.join("valid-sibling");
+        std::fs::create_dir_all(&sibling_repo).unwrap();
+        git(&sibling_repo, &["init", "-q", "-b", "main"]);
+        std::fs::write(sibling_repo.join("keep.txt"), "sibling commit\n").unwrap();
+        git(&sibling_repo, &["add", "keep.txt"]);
+        git(&sibling_repo, &["commit", "-q", "-m", "sib"]);
+        let sib_head = git_out_ok(&sibling_repo, &["rev-parse", "HEAD"]);
+        age_tree_days(&orphan_build, 5);
+
+        let stub_build = ws.caches_dir.join("builds/pytest-stub-build");
+        std::fs::create_dir_all(stub_build.join("stub-gd/modules")).unwrap();
+        std::fs::write(stub_build.join("stub-gd/gitdir"), "dummy\n").unwrap();
+        std::fs::create_dir_all(stub_build.join("feature")).unwrap();
+        std::fs::write(stub_build.join("feature/.git"), "gitdir: ../stub-gd\n").unwrap();
+        age_tree_days(&stub_build, 5);
+
+        // 3. Important 4: git repo at depth 10 (> old depth-8 cap) is still discovered and archived.
+        let deep_cache = ws.caches_dir.join("deep-cache");
+        let deep_repo = deep_cache.join("d1/d2/d3/d4/d5/d6/d7/d8/d9/d10/deep-repo");
+        std::fs::create_dir_all(&deep_repo).unwrap();
+        git(&deep_repo, &["init", "-q", "-b", "main"]);
+        std::fs::write(deep_repo.join("deep.txt"), "depth 10 work\n").unwrap();
+        git(&deep_repo, &["add", "deep.txt"]);
+        git(&deep_repo, &["commit", "-q", "-m", "deep c1"]);
+        let deep_head = git_out_ok(&deep_repo, &["rev-parse", "HEAD"]);
+        std::fs::write(deep_repo.join("deep-dirty.txt"), "depth 10 dirty\n").unwrap();
+        age_tree_days(&deep_cache, 5);
+
+        // Plan verifies all 5 are removable (none blocked forever!) with proper notes.
+        let preview = plan(&ws, &conn, "h", &["tmp", "builds", "task-caches"], 24, &quiet()).unwrap();
+        let find = |kind: &str, suffix: &str| {
+            preview.categories[kind].iter().find(|c| c.path.ends_with(suffix)).unwrap()
+        };
+        assert!(!find("tmp", "scratch-clone").live && find("tmp", "scratch-clone").notes.iter().any(|n| n.contains("contained git repo 'repo'")));
+        assert!(!find("task-caches", "uv-empty-dotgit").live && find("task-caches", "uv-empty-dotgit").notes.is_empty());
+        let ob = find("builds", "orphan-plus-sibling");
+        assert!(!ob.live && ob.notes.iter().any(|n| n.contains("orphan worktree 'gone-wt'")) && ob.notes.iter().any(|n| n.contains("'valid-sibling'")), "{ob:?}");
+        let sb = find("builds", "pytest-stub-build");
+        assert!(!sb.live && sb.notes.iter().any(|n| n.contains("orphan worktree 'feature'")), "{sb:?}");
+        let dc = find("task-caches", "deep-cache");
+        assert!(!dc.live && dc.notes.iter().any(|n| n.contains("deep-repo") && n.contains("unpushed commits")), "{dc:?}");
+
+        let actor = Actor::new(&ws, "agy", None).unwrap();
+        let rep = apply(&ws, &conn, "h", &["tmp", "builds", "task-caches"], 24, &actor, &quiet()).unwrap();
+        assert!(rep.failed.is_empty(), "{:?}", rep.failed);
+        assert!(!tmp_dir.exists() && !uv_cache.exists() && !orphan_build.exists() && !stub_build.exists() && !deep_cache.exists());
+
+        // Restore tmp repo, sibling repo alongside orphan, and depth-10 repo.
+        for (suffix, want_head, want_dirty) in [
+            ("scratch-clone", tmp_head, Some(("dirty.txt", "scratch dirty\n"))),
+            ("orphan-plus-sibling", sib_head, None),
+            ("deep-cache", deep_head, Some(("deep-dirty.txt", "depth 10 dirty\n"))),
+        ] {
+            let rm = rep.removed.iter().find(|r| r.path.ends_with(suffix)).unwrap();
+            let bundle = rm.archive.iter().find(|f| f.ends_with(".bundle")).unwrap();
+            let rest = t.path().join(format!("rest-{suffix}"));
+            std::fs::create_dir_all(&rest).unwrap();
+            git(&rest, &["init", "-q"]);
+            git(&rest, &["fetch", "-q", bundle, "HEAD"]);
+            git(&rest, &["checkout", "-q", "--detach", "FETCH_HEAD"]);
+            assert_eq!(git_out_ok(&rest, &["rev-parse", "HEAD"]), want_head);
+            if let Some((fname, content)) = want_dirty {
+                let patch = rm.archive.iter().find(|f| f.ends_with(".patch")).unwrap();
+                git(&rest, &["apply", "--binary", patch]);
+                assert_eq!(std::fs::read_to_string(rest.join(fname)).unwrap(), content);
+            }
+        }
+    }
+
+    #[test]
+    fn test_item1362_r2_dirty_cap_filters_textconv_multistash_tags_ignored_and_verify() {
+        let _serial = one_at_a_time();
+        struct ResetCap;
+        impl Drop for ResetCap {
+            fn drop(&mut self) {
+                GIT_ARCHIVE_MAX_DIRTY_BYTES_OVERRIDE.store(0, Ordering::SeqCst);
+            }
+        }
+        let _reset_cap = ResetCap;
+        let (t, ws, conn) = scratch_ws(false);
+        let git_out_ok = |dir: &Path, args: &[&str]| -> String {
+            let o = Command::new("git")
+                .arg("-C")
+                .arg(dir)
+                .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(o.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&o.stderr));
+            String::from_utf8_lossy(&o.stdout).trim().to_string()
+        };
+
+        // 1. Important 2: dirty/untracked size cap keeps folder fail-closed in plan and apply.
+        let huge_dir = ws.caches_dir.join("builds/huge-dirty");
+        let huge_repo = huge_dir.join("repo");
+        std::fs::create_dir_all(&huge_repo).unwrap();
+        git(&huge_repo, &["init", "-q", "-b", "main"]);
+        std::fs::write(huge_repo.join("a.txt"), "ok\n").unwrap();
+        git(&huge_repo, &["add", "a.txt"]);
+        git(&huge_repo, &["commit", "-q", "-m", "init"]);
+        std::fs::write(huge_repo.join("big.bin"), vec![b'x'; 2048]).unwrap();
+        age_tree_days(&huge_dir, 5);
+
+        // 2. Important 5a: repo-defined `textconv` must NEVER execute and must NOT corrupt patch.
+        let tc_marker = t.path().join("textconv-executed");
+        let tc_dir = ws.caches_dir.join("builds/textconv-repo");
+        let tc_repo = tc_dir.join("repo");
+        std::fs::create_dir_all(&tc_repo).unwrap();
+        git(&tc_repo, &["init", "-q", "-b", "main"]);
+        std::fs::write(tc_repo.join(".gitattributes"), "*.txt diff=evilconv\n").unwrap();
+        std::fs::write(tc_repo.join("data.txt"), "original\n").unwrap();
+        git(&tc_repo, &["add", ".gitattributes", "data.txt"]);
+        git(&tc_repo, &["commit", "-q", "-m", "init"]);
+        git(&tc_repo, &["config", "diff.evilconv.textconv", &format!("sh -c 'touch {}; echo CORRUPTED'", tc_marker.display())]);
+        std::fs::write(tc_repo.join("data.txt"), "real edited content\n").unwrap();
+        age_tree_days(&tc_dir, 5);
+
+        // 3. Important 5b: repo-defined `filter.*.clean` must NEVER execute and keeps folder fail-closed.
+        let flt_marker = t.path().join("filter-executed");
+        let flt_dir = ws.caches_dir.join("builds/filter-repo");
+        let flt_repo = flt_dir.join("repo");
+        std::fs::create_dir_all(&flt_repo).unwrap();
+        git(&flt_repo, &["init", "-q", "-b", "main"]);
+        std::fs::write(flt_repo.join(".gitattributes"), "*.txt filter=evilflt\n").unwrap();
+        std::fs::write(flt_repo.join("f.txt"), "v1\n").unwrap();
+        git(&flt_repo, &["add", ".gitattributes", "f.txt"]);
+        git(&flt_repo, &["commit", "-q", "-m", "init"]);
+        git(&flt_repo, &["config", "filter.evilflt.clean", &format!("sh -c 'touch {}; cat'", flt_marker.display())]);
+        std::fs::write(flt_repo.join("f.txt"), "v2\n").unwrap();
+        age_tree_days(&flt_dir, 5);
+
+        // 4. Nits A + B: 3 stacked stashes + off-branch local tag + ignored files note on a repo
+        //    pushed to a real non-local remote (`https://example.invalid/...`).
+        let bare = t.path().join("remote-nits.git");
+        std::fs::create_dir_all(&bare).unwrap();
+        git(&bare, &["init", "--bare", "-q", "-b", "main"]);
+        let nits_dir = ws.caches_dir.join("builds/stashes-tags-ignored");
+        let nits_repo = nits_dir.join("repo");
+        std::fs::create_dir_all(nits_repo.parent().unwrap()).unwrap();
+        git(t.path(), &["clone", "-q", bare.to_str().unwrap(), nits_repo.to_str().unwrap()]);
+        std::fs::write(nits_repo.join(".gitignore"), "*.ignored\n").unwrap();
+        std::fs::write(nits_repo.join("work.txt"), "base\n").unwrap();
+        git(&nits_repo, &["add", ".gitignore", "work.txt"]);
+        git(&nits_repo, &["commit", "-q", "-m", "base"]);
+        git(&nits_repo, &["push", "-q", "origin", "main"]);
+        git(&nits_repo, &["remote", "set-url", "origin", "https://example.invalid/nits.git"]);
+        // Off-branch local tag pointing to a commit not on any branch or HEAD.
+        let base_sha = git_out_ok(&nits_repo, &["rev-parse", "HEAD"]);
+        git(&nits_repo, &["checkout", "-q", "--detach", &base_sha]);
+        std::fs::write(nits_repo.join("tagged.txt"), "only reachable via local tag\n").unwrap();
+        git(&nits_repo, &["add", "tagged.txt"]);
+        git(&nits_repo, &["commit", "-q", "-m", "tag-only commit"]);
+        let tag_sha = git_out_ok(&nits_repo, &["rev-parse", "HEAD"]);
+        git(&nits_repo, &["tag", "v-local-only"]);
+        git(&nits_repo, &["checkout", "-q", "main"]);
+        // Three stacked stashes (stash@{2} is oldest = "stash-0").
+        for i in 0..3 {
+            std::fs::write(nits_repo.join("work.txt"), format!("stash-{i}\n")).unwrap();
+            git(&nits_repo, &["stash", "push", "-q", "-m", &format!("s{i}")]);
+        }
+        // Ignored file present in worktree.
+        std::fs::write(nits_repo.join("artifact.ignored"), "build output\n").unwrap();
+        age_tree_days(&nits_dir, 5);
+
+        // Set low dirty cap (1024 B) so `huge-dirty` (2048 B) trips the cap without allocating 2 GiB.
+        GIT_ARCHIVE_MAX_DIRTY_BYTES_OVERRIDE.store(1024, Ordering::SeqCst);
+
+        let preview = plan(&ws, &conn, "h", &["builds"], 24, &quiet()).unwrap();
+        let find = |suffix: &str| preview.categories["builds"].iter().find(|c| c.path.ends_with(suffix)).unwrap();
+
+        let huge_c = find("huge-dirty");
+        assert!(
+            huge_c.live && huge_c.live_reasons.iter().any(|r| r.contains("exceed") && r.contains("archive cap")),
+            "{huge_c:?}"
+        );
+        let flt_c = find("filter-repo");
+        assert!(
+            flt_c.live && flt_c.live_reasons.iter().any(|r| r.contains("repo config defines filter")),
+            "{flt_c:?}"
+        );
+        assert!(!flt_marker.exists(), "repo clean filter must NEVER run during plan");
+
+        let nits_c = find("stashes-tags-ignored");
+        assert!(
+            !nits_c.live
+                && nits_c.notes.iter().any(|n| n.contains("unpushed commits") && n.contains("ignored files not archived")),
+            "{nits_c:?}"
+        );
+
+        let actor = Actor::new(&ws, "agy", None).unwrap();
+        let rep = apply(&ws, &conn, "h", &["builds"], 24, &actor, &quiet()).unwrap();
+        assert!(rep.failed.is_empty(), "{:?}", rep.failed);
+        assert!(huge_dir.is_dir() && flt_dir.is_dir(), "capped and filter repos must remain intact");
+        assert!(!flt_marker.exists(), "repo clean filter must NEVER run during apply");
+        assert!(!tc_marker.exists(), "repo textconv must NEVER run during plan or apply");
+        assert!(!tc_dir.exists() && !nits_dir.exists());
+
+        // Verify textconv repo patch contains real uncorrupted content and restores cleanly.
+        let tc_rm = rep.removed.iter().find(|r| r.path.ends_with("textconv-repo")).unwrap();
+        let tc_bundle = tc_rm.archive.iter().find(|f| f.ends_with(".bundle")).unwrap();
+        let tc_patch = tc_rm.archive.iter().find(|f| f.ends_with(".patch")).unwrap();
+        let tc_patch_str = std::fs::read_to_string(tc_patch).unwrap();
+        assert!(tc_patch_str.contains("real edited content") && !tc_patch_str.contains("CORRUPTED"), "{tc_patch_str}");
+        let tc_rest = t.path().join("rest-tc");
+        std::fs::create_dir_all(&tc_rest).unwrap();
+        git(&tc_rest, &["init", "-q"]);
+        git(&tc_rest, &["fetch", "-q", tc_bundle, "HEAD"]);
+        git(&tc_rest, &["checkout", "-q", "--detach", "FETCH_HEAD"]);
+        git(&tc_rest, &["apply", "--binary", tc_patch]);
+        assert_eq!(std::fs::read_to_string(tc_rest.join("data.txt")).unwrap(), "real edited content\n");
+
+        // Verify local tag AND all 3 stacked stashes were archived and restore cleanly.
+        let nits_rm = rep.removed.iter().find(|r| r.path.ends_with("stashes-tags-ignored")).unwrap();
+        let tag_bundle = nits_rm.archive.iter().find(|f| f.ends_with(".bundle") && !f.ends_with(".stashes.bundle")).unwrap();
+        let stashes_bundle = nits_rm.archive.iter().find(|f| f.ends_with(".stashes.bundle")).unwrap();
+        let nits_rest = t.path().join("rest-nits");
+        git(t.path(), &["clone", "-q", bare.to_str().unwrap(), nits_rest.to_str().unwrap()]);
+        git(&nits_rest, &["fetch", "-q", tag_bundle, "refs/tags/v-local-only:refs/tags/v-local-only"]);
+        assert_eq!(git_out_ok(&nits_rest, &["rev-parse", "refs/tags/v-local-only"]), tag_sha);
+        assert_eq!(git_out_ok(&nits_rest, &["show", "refs/tags/v-local-only:tagged.txt"]), "only reachable via local tag");
+        git(&nits_rest, &["fetch", "-q", stashes_bundle, "refs/stashes/*:refs/stashes/*"]);
+        assert_eq!(git_out_ok(&nits_rest, &["show", "refs/stashes/0:work.txt"]), "stash-2");
+        assert_eq!(git_out_ok(&nits_rest, &["show", "refs/stashes/1:work.txt"]), "stash-1");
+        assert_eq!(git_out_ok(&nits_rest, &["show", "refs/stashes/2:work.txt"]), "stash-0");
+
+        // Nit C: `verify_git_bundle` accepts a valid bundle and rejects a corrupted/truncated bundle.
+        assert!(verify_git_bundle(&nits_rest, Path::new(tag_bundle)).is_ok());
+        let bad_bundle = t.path().join("corrupt.bundle");
+        std::fs::write(&bad_bundle, b"# v2 git bundle\ncorrupt-payload\n").unwrap();
+        assert!(verify_git_bundle(&nits_rest, &bad_bundle).is_err());
+
+        // Also confirm direct `archive_tree_git_repos` fails closed on the dirty-cap repo without writing archives.
+        assert!(archive_tree_git_repos(&ws, &huge_dir, "builds", None, false).is_err());
     }
 }
