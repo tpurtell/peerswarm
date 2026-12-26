@@ -1266,6 +1266,7 @@ impl LiveContext {
                 Ok(false) => if let Some(gitdir) = orphan_worktree_gitdir(&canon) {
                     // Its git metadata is gone, so git can neither archive nor remove it; the other checks still apply.
                     notes.push(format!("orphan worktree: its git metadata {} is gone, so it is removed as a plain folder (nothing to archive through git)", gitdir.display()));
+                    inspect_tree_git_repos(kind, &canon, true, &mut reasons, &mut notes);
                 } else {
                     match crate::state::owning_repo_for_worktree(&canon) {
                         None => reasons.push("not a git worktree (no owning repository)".into()),
@@ -1274,6 +1275,7 @@ impl LiveContext {
                             if let Err(e) = crate::state::verify_submodules(&canon, &owner_repo) {
                                 reasons.push(format!("{e:#}"));
                             }
+                            inspect_tree_git_repos(kind, &canon, true, &mut reasons, &mut notes);
                         }
                     }
                 }
@@ -1282,6 +1284,9 @@ impl LiveContext {
                 .or_else(|| canon.file_name().map(|n| n.to_string_lossy().into_owned()));
         } else if kind != "kache" {
             task = canon.file_name().map(|n| n.to_string_lossy().into_owned());
+            if matches!(kind, "builds" | "task-caches") {
+                inspect_tree_git_repos(kind, &canon, false, &mut reasons, &mut notes);
+            }
         }
         let mut rel_paths: Vec<&str> = Vec::with_capacity(3);
         for rel in [
@@ -1305,7 +1310,8 @@ impl LiveContext {
             .filter(|t| Some(*t) != matchable_basename && is_matchable_basename(t));
         let matchable_branch = branch.as_deref().filter(|b| is_matchable_branch(b));
         for r in &self.db_refs {
-            if r.soft && !include_soft_refs {
+            let subagent_brief_note = r.soft && !include_soft_refs && r.label.starts_with("active subagent #");
+            if r.soft && !include_soft_refs && !subagent_brief_note {
                 continue;
             }
             if r.label.starts_with("active item #") {
@@ -1315,6 +1321,11 @@ impl LiveContext {
                         continue;
                     }
                 }
+            }
+            if r.label.starts_with("recent job #")
+                && reasons.iter().any(|x| x.starts_with("referenced by recent job #"))
+            {
+                continue;
             }
             let path_hit = r.paths.iter().any(|p| p.starts_with(&canon));
             let text_path_hit = !r.text.is_empty()
@@ -1328,9 +1339,17 @@ impl LiveContext {
             let branch_hit = branch.is_some() && r.branch == branch;
             let task_hit = task.is_some() && r.task == task;
             if path_hit || text_path_hit || basename_hit || branch_hit || task_hit {
-                let reason = format!("referenced by {}", r.label);
-                if !reasons.contains(&reason) {
-                    reasons.push(reason);
+                if subagent_brief_note {
+                    let id = r.label.strip_prefix("active subagent #").unwrap_or(&r.label);
+                    let note = format!("still mentioned in the brief of running subagent #{id} (not refusing)");
+                    if !notes.contains(&note) {
+                        notes.push(note);
+                    }
+                } else {
+                    let reason = format!("referenced by {}", r.label);
+                    if !reasons.contains(&reason) {
+                        reasons.push(reason);
+                    }
                 }
             }
         }
@@ -1756,7 +1775,7 @@ fn load_db_refs(ws: &Workspace, conn: &Connection) -> Result<Vec<DbRef>> {
         let p = if p.is_absolute() { p } else { base.join(p) };
         resolve_existing_prefix(&p).unwrap_or(p)
     };
-    let queries: [(&str, bool, bool, &str); 10] = [
+    let queries: [(&str, bool, bool, &str); 11] = [
         ("item", false, false,
             "SELECT CAST(id AS TEXT), worktree_path, NULL, branch, NULL, NULL FROM items WHERE status NOT IN ('done', 'cancelled')"),
         ("item", true, true,
@@ -1788,6 +1807,14 @@ fn load_db_refs(ws: &Workspace, conn: &Connection) -> Result<Vec<DbRef>> {
              WHERE status NOT IN ('running', 'staging', 'dispatching', 'queued')
                AND item_id IN (SELECT id FROM items WHERE status IN ('in_progress', 'review', 'blocked'))
              ORDER BY id DESC"),
+        ("recent_job", true, true,
+            "SELECT CAST(id AS TEXT), workdir, log_path, NULL, NULL,
+                    coalesce(name,'') || char(10) || coalesce(command,'')
+             FROM jobs
+             WHERE item_id IS NULL
+               AND status NOT IN ('running', 'staging', 'dispatching', 'queued')
+               AND datetime(coalesce(finished_at, last_checked_at, started_at)) >= datetime('now', '-24 hours')
+             ORDER BY id DESC"),
         ("lease", true, false,
             "SELECT CAST(t.seq AS TEXT), j1.workdir, j2.workdir, t.branch, t.task,
                     coalesce(t.command,'') || char(10) || coalesce(j1.command,'') || char(10) || coalesce(j2.command,'') ||
@@ -1815,18 +1842,22 @@ fn load_db_refs(ws: &Workspace, conn: &Connection) -> Result<Vec<DbRef>> {
                 paths.push(abs_from(&ws.repo_root, p));
             }
             if let Some(p) = p2.filter(|s| !s.is_empty()) {
-                let base = if matches!(kind, "job" | "item_job") { &ws.work_dir } else { &ws.repo_root };
+                let base = if matches!(kind, "job" | "item_job" | "recent_job") { &ws.work_dir } else { &ws.repo_root };
                 let resolved = abs_from(base, p);
                 if !paths.contains(&resolved) {
                     paths.push(resolved);
                 }
             }
-            let display = if matches!(kind, "item_wt" | "item_job") { "item" } else { kind };
+            let label = match kind {
+                "item_wt" | "item_job" => format!("active item #{id}"),
+                "recent_job" => format!("recent job #{id}"),
+                _ => format!("active {kind} #{id}"),
+            };
             let task = task
                 .filter(|t| !t.is_empty())
                 .filter(|t| kind != "item_wt" || is_matchable_basename(t));
             out.push(DbRef {
-                label: format!("active {display} #{id}"),
+                label,
                 paths,
                 branch: branch.filter(|b| !b.is_empty()),
                 task,
@@ -2628,6 +2659,13 @@ where
 /// explicitly named worktree); always archives and audits, then best-effort cleans matching unused
 /// `caches/builds/<slug>` / `caches/builds/<peer>-<slug>` directories so `kache` hardlinks drop immediately.
 pub fn remove_worktree(ws: &Workspace, conn: &Connection, target: &str, force: bool, actor: &Actor, probes: &Probes) -> Result<String> {
+    let (removed, _) = remove_worktree_with_notes(ws, conn, target, force, actor, probes)?;
+    Ok(removed)
+}
+
+/// Like `remove_worktree`, also returning non-blocking informational notes (for example when a
+/// running subagent's brief still mentions the worktree without refusing removal).
+pub fn remove_worktree_with_notes(ws: &Workspace, conn: &Connection, target: &str, force: bool, actor: &Actor, probes: &Probes) -> Result<(String, Vec<String>)> {
     let raw = crate::state::resolve_worktree_target(ws, conn, target)?;
     let resolved = crate::state::ensure_managed_task_worktree_path(ws, &raw)?;
     let host = check_host(ws, None)?;
@@ -2635,9 +2673,10 @@ pub fn remove_worktree(ws: &Workspace, conn: &Connection, target: &str, force: b
     let mut ctx = LiveContext::load(ws, conn, probes, true)?;
     let owner = resolved.strip_prefix(ws.peers_dir.canonicalize()?).ok().map(|r| r.display().to_string().replace("/tasks/", "/"));
     // Explicit `worktree remove` ignores soft free-text/item-history mentions (item comments/body,
-    // subagent briefs, finished jobs of active items) so operators are not forced to pass `--force`
-    // (which would also bypass live process and container checks). Strong checks (registered path,
-    // branch, live/queued job, active lease, live process, container mount) still apply.
+    // subagent briefs, finished jobs of active items, recent itemless jobs) so operators are not
+    // forced to pass `--force` (which would also bypass live process and container checks). Strong
+    // checks (registered path, branch, live/queued job, active lease, live process, container mount)
+    // still apply, and running-subagent brief hits are surfaced as non-blocking notes.
     let mut one = vec![ctx
         .eval_candidate("worktrees", &resolved, owner.clone(), None, false)
         .expect("eval_candidate without min_age_secs always returns Some")];
@@ -2649,6 +2688,7 @@ pub fn remove_worktree(ws: &Workspace, conn: &Connection, target: &str, force: b
     if c.live && !force {
         bail!("refusing removal: worktree {} is live: {} (pass --force for an audited removal)", c.path, c.live_reasons.join("; "));
     }
+    let notes = c.notes.clone();
     remove_candidate(ws, conn, &host, &c, actor, force, &ctx.pins, 0)?;
 
     // Best-effort cleanup of matching build directories (`caches/builds/<slug>` and `<peer>-<slug>`)
@@ -2680,6 +2720,10 @@ pub fn remove_worktree(ws: &Workspace, conn: &Connection, target: &str, force: b
                                 if bc_path.parent() == Some(builds_canon.as_path())
                                     && hard_protected(ws, &ctx.pins, &bc_path).is_none()
                                 {
+                                    // Intentionally uses `candidate` (`include_soft_refs = true`):
+                                    // `worktree remove` leaves `caches/builds/<name>` in place
+                                    // while any finished job (or other soft ref) still names it —
+                                    // the safe direction for best-effort companion-build cleanup.
                                     build_cands.push(ctx.candidate(ws, conn, "builds", &bc_path, None));
                                 }
                             }
@@ -2690,7 +2734,7 @@ pub fn remove_worktree(ws: &Workspace, conn: &Connection, target: &str, force: b
                     add_pid_reasons(&mut build_cands, &ctx.container_broad_mounts);
                     for mut bc in build_cands {
                         // Explicit worktree removal waives only the 24 h recency check; any real
-                        // liveness reason (running process/job/container/pin/item) still protects it.
+                        // liveness reason (including soft refs such as finished jobs) still keeps it.
                         bc.live_reasons.retain(|r| !is_recent_reason(r));
                         bc.live = !bc.live_reasons.is_empty();
                         if !bc.live {
@@ -2702,7 +2746,7 @@ pub fn remove_worktree(ws: &Workspace, conn: &Connection, target: &str, force: b
         }
     }
 
-    Ok(c.path)
+    Ok((c.path, notes))
 }
 
 // Only ENOENT means a remnant. Never let Git discover a containing repository.
@@ -2767,49 +2811,456 @@ fn make_removable(root: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
-/// Archive the worktree's unpushed commits (bundle) and uncommitted changes incl. untracked
-/// files (patch) under `work/data/gc-archive/`. Ignored files (build output) are not kept.
-fn archive_unpushed(ws: &Workspace, wt: &Path, owner: &str) -> Result<Vec<String>> {
+/// Maximum directory depth below a candidate root when scanning for contained git repos/worktrees.
+/// Covers `builds/<name>/source/third_party/<subrepo>/...` and deeply nested clones while staying bounded.
+const GIT_SCAN_MAX_DEPTH: usize = 8;
+
+#[derive(Debug, Clone)]
+struct DiscoveredRepo {
+    path: PathBuf,
+    /// Relative path from candidate root (`""` when the candidate root itself has `.git`).
+    rel: String,
+}
+
+impl DiscoveredRepo {
+    fn display_rel(&self) -> &str {
+        if self.rel.is_empty() { "." } else { &self.rel }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct GitRepoState {
+    is_linked_worktree: bool,
+    /// Owning repo's common `.git` dir when `repo` is a genuinely registered linked worktree
+    /// (`git_dir != common_dir` and `<git_dir>/gitdir` points back to `repo/.git`).
+    registered_worktree_common_dir: Option<PathBuf>,
+    has_head: bool,
+    has_stash: bool,
+    has_unpushed: bool,
+    has_dirty: bool,
+}
+
+fn is_dir_nofollow(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok_and(|m| m.is_dir())
+}
+
+/// True when `dir` is a Cargo profile output directory (`debug/`, `release/`, or
+/// `<target-triple>/release/`), which always contains both `.fingerprint/` and `deps/`.
+fn is_cargo_profile_dir(dir: &Path) -> bool {
+    is_dir_nofollow(&dir.join(".fingerprint")) && is_dir_nofollow(&dir.join("deps"))
+}
+
+/// Recursively discover git repositories and worktrees (`.git` files or directories) under `root`
+/// up to `GIT_SCAN_MAX_DEPTH`, never following symlinks or crossing filesystems, skipping `.git/`
+/// and Cargo/build-cache trees so scans stay fast. Fails closed on I/O errors or non-regular `.git`.
+fn discover_git_repos(root: &Path) -> Result<Vec<DiscoveredRepo>> {
+    use std::os::unix::fs::MetadataExt;
+    let root_meta = std::fs::symlink_metadata(root)?;
+    if !root_meta.is_dir() {
+        return Ok(Vec::new());
+    }
+    let root_dev = root_meta.dev();
+    let mut repos = Vec::new();
+    let mut stack = vec![(root.to_path_buf(), 0usize)];
+    while let Some((dir, depth)) = stack.pop() {
+        let dotgit = dir.join(".git");
+        match std::fs::symlink_metadata(&dotgit) {
+            Ok(m) if m.file_type().is_symlink() => {
+                bail!("unexpected symlink .git at {} (fail closed)", dotgit.display());
+            }
+            Ok(m) if m.is_file() || m.is_dir() => {
+                let rel = dir
+                    .strip_prefix(root)
+                    .ok()
+                    .map(|r| r.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                repos.push(DiscoveredRepo { path: dir.clone(), rel });
+            }
+            Ok(_) => bail!("unexpected non-regular .git entry at {} (fail closed)", dotgit.display()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
+        }
+        if depth >= GIT_SCAN_MAX_DEPTH {
+            continue;
+        }
+        let dir_is_cargo_target = has_cargo_target_marker(&dir);
+        for entry in std::fs::read_dir(&dir)? {
+            let entry = entry?;
+            if !entry.file_type()?.is_dir() {
+                continue;
+            }
+            let name = entry.file_name();
+            if name == ".git" || name == "node_modules" || name == "__pycache__" || name == ".pytest_cache" {
+                continue;
+            }
+            if dir_is_cargo_target
+                && matches!(
+                    name.to_str(),
+                    Some("debug" | "release" | "deps" | "build" | "incremental" | ".fingerprint" | "doc" | "package" | "tmp")
+                )
+            {
+                continue;
+            }
+            let child = entry.path();
+            if is_anchored_cargo_target_root(&name, &child) || is_cargo_profile_dir(&child) {
+                continue;
+            }
+            if entry.metadata()?.dev() == root_dev {
+                stack.push((child, depth + 1));
+            }
+        }
+    }
+    repos.sort_by(|a, b| a.rel.cmp(&b.rel));
+    Ok(repos)
+}
+
+fn run_git_repo<I, S>(repo: &Path, args: I, index: Option<&Path>) -> Result<Vec<u8>>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<std::ffi::OsStr>,
+{
+    let args: Vec<std::ffi::OsString> = args.into_iter().map(|s| s.as_ref().to_os_string()).collect();
+    let mut cmd = Command::new("git");
+    cmd.env("GIT_OPTIONAL_LOCKS", "0")
+        .arg("-C")
+        .arg(repo)
+        .arg("--git-dir=.git")
+        .arg("--work-tree=.")
+        .args(["-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null"])
+        .args(&args);
+    if let Some(i) = index {
+        cmd.env("GIT_INDEX_FILE", i);
+    }
+    let o = cmd.output()?;
+    if !o.status.success() {
+        bail!("git {args:?} in {} failed: {}", repo.display(), String::from_utf8_lossy(&o.stderr).trim());
+    }
+    Ok(o.stdout)
+}
+
+fn git_ref_exists(repo: &Path, rev: &str) -> Result<bool> {
+    let o = Command::new("git")
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .arg("-C")
+        .arg(repo)
+        .arg("--git-dir=.git")
+        .args(["rev-parse", "--verify", "-q", rev])
+        .output()?;
+    if o.status.success() {
+        Ok(true)
+    } else if o.status.code() == Some(1) && o.stderr.is_empty() {
+        Ok(false)
+    } else {
+        bail!("git rev-parse {rev} in {} failed: {}", repo.display(), String::from_utf8_lossy(&o.stderr).trim());
+    }
+}
+
+fn repo_rev_args(state: &GitRepoState) -> Vec<&'static str> {
+    let mut args = Vec::new();
+    if state.is_linked_worktree {
+        if state.has_head {
+            args.push("HEAD");
+        }
+    } else {
+        args.push("--branches");
+        if state.has_head {
+            args.push("HEAD");
+        }
+        if state.has_stash {
+            args.push("refs/stash");
+        }
+    }
+    args
+}
+
+/// Read-only inspection of one discovered git repo/worktree (safe for `--plan` and `--apply`).
+fn inspect_git_repo(repo: &Path) -> Result<GitRepoState> {
+    let dirs_out = String::from_utf8_lossy(&run_git_repo(
+        repo,
+        &["rev-parse", "--path-format=absolute", "--git-dir", "--git-common-dir"],
+        None,
+    )?)
+    .into_owned();
+    let mut lines = dirs_out.lines().map(str::trim).filter(|l| !l.is_empty());
+    let (Some(raw_gd), Some(raw_cd)) = (lines.next(), lines.next()) else {
+        bail!("git rev-parse returned incomplete paths in {}", repo.display());
+    };
+    let gd = PathBuf::from(raw_gd);
+    let cd = PathBuf::from(raw_cd);
+    let canon_gd = gd.canonicalize().unwrap_or_else(|_| gd.clone());
+    let canon_cd = cd.canonicalize().unwrap_or_else(|_| cd.clone());
+    let is_linked_worktree = canon_gd != canon_cd;
+    let registered_worktree_common_dir = if is_linked_worktree {
+        std::fs::read_to_string(canon_gd.join("gitdir"))
+            .ok()
+            .and_then(|back| {
+                let raw = back.trim();
+                let back_path = if Path::new(raw).is_absolute() {
+                    PathBuf::from(raw)
+                } else {
+                    canon_gd.join(raw)
+                };
+                let back_canon = back_path.canonicalize().ok()?;
+                let repo_dotgit = repo.join(".git").canonicalize().ok()?;
+                (back_canon == repo_dotgit).then_some(canon_cd)
+            })
+    } else {
+        None
+    };
+    let has_head = git_ref_exists(repo, "HEAD")?;
+    let has_stash = !is_linked_worktree && git_ref_exists(repo, "refs/stash")?;
+    let mut state = GitRepoState {
+        is_linked_worktree,
+        registered_worktree_common_dir,
+        has_head,
+        has_stash,
+        has_unpushed: false,
+        has_dirty: false,
+    };
+    let revs = repo_rev_args(&state);
+    if !revs.is_empty() {
+        let mut check = vec!["rev-list", "--max-count=1"];
+        check.extend(&revs);
+        check.extend(["--not", "--remotes"]);
+        state.has_unpushed = !run_git_repo(repo, &check, None)?.is_empty();
+    }
+    let status = run_git_repo(repo, &["status", "--porcelain=v1", "--untracked-files=normal"], None)?;
+    state.has_dirty = !status.is_empty();
+    Ok(state)
+}
+
+/// Plan-time visibility and fail-closed verification for git repos inside `builds`/`task-caches`
+/// and nested git repos/clones inside `worktrees`.
+fn inspect_tree_git_repos(
+    kind: &str,
+    canon: &Path,
+    skip_root: bool,
+    reasons: &mut Vec<String>,
+    notes: &mut Vec<String>,
+) {
+    let scope = if kind == "worktrees" { "nested" } else { "contained" };
+    let repos = match discover_git_repos(canon) {
+        Ok(r) => r,
+        Err(e) => {
+            reasons.push(format!("{scope} git repo scan failed (fail closed): {e:#}"));
+            return;
+        }
+    };
+    for repo in repos {
+        if skip_root && repo.rel.is_empty() {
+            continue;
+        }
+        match inspect_git_repo(&repo.path) {
+            Err(e) => reasons.push(format!(
+                "{scope} git repo '{}' check failed (fail closed): {e:#}",
+                repo.display_rel()
+            )),
+            Ok(st) => {
+                let what = if st.is_linked_worktree { "worktree" } else { "repo" };
+                let mut changes = Vec::new();
+                if st.has_unpushed {
+                    changes.push("unpushed commits");
+                }
+                if st.has_dirty {
+                    changes.push("uncommitted changes");
+                }
+                if !changes.is_empty() {
+                    notes.push(format!(
+                        "{scope} git {what} '{}' has {} (will archive to gc-archive before removal)",
+                        repo.display_rel(),
+                        changes.join(" and ")
+                    ));
+                } else if kind != "worktrees" {
+                    notes.push(format!("{scope} git {what} '{}' (clean)", repo.display_rel()));
+                }
+            }
+        }
+    }
+}
+
+fn sanitize_archive_label(raw: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let cleaned: String = raw
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') { c } else { '-' })
+        .collect();
+    if cleaned.len() <= 100 {
+        cleaned
+    } else {
+        let digest = format!("{:x}", Sha256::digest(raw.as_bytes()));
+        format!("{}-{}", &cleaned[..88], &digest[..10])
+    }
+}
+
+fn archive_repo_label(kind: &str, root: &Path, owner: Option<&str>, rel: &str) -> String {
+    let base = if kind == "worktrees" {
+        owner.unwrap_or("worktree").to_string()
+    } else {
+        let name = root.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        format!("{kind}-{name}")
+    };
+    let full = if rel.is_empty() { base } else { format!("{base}--{rel}") };
+    sanitize_archive_label(&full)
+}
+
+/// Archive one git repository/worktree's unpushed commits (bundle) and uncommitted changes incl.
+/// untracked files (patch) under `work/data/gc-archive/`. Ignored files (build output) are not kept.
+fn archive_git_repo(
+    ws: &Workspace,
+    repo: &Path,
+    label: &str,
+    state: &GitRepoState,
+    exclude_unborn_nested: &[String],
+) -> Result<Vec<String>> {
+    use std::os::unix::fs::PermissionsExt;
     let dir = ws.data_dir.join("gc-archive");
     std::fs::create_dir_all(&dir)?;
-    let stem = format!("{}-{}-{}-{}", chrono::Utc::now().format("%Y%m%dT%H%M%SZ"), owner.replace('/', "-"),
-        std::process::id(), &uuid::Uuid::new_v4().simple().to_string()[..8]);
+    let stem = format!(
+        "{}-{}-{}-{}",
+        chrono::Utc::now().format("%Y%m%dT%H%M%SZ"),
+        label,
+        std::process::id(),
+        &uuid::Uuid::new_v4().simple().to_string()[..8]
+    );
     let named = |ext: &str| dir.join(format!("{stem}.{ext}"));
-    let git = |args: &[&str], index: Option<&Path>| -> Result<Vec<u8>> {
-        let mut cmd = Command::new("git");
-        cmd.env("GIT_OPTIONAL_LOCKS", "0").arg("-C").arg(wt).arg("--git-dir=.git").args(args);
-        if let Some(i) = index {
-            cmd.env("GIT_INDEX_FILE", i);
-        }
-        let o = cmd.output()?;
-        if !o.status.success() {
-            bail!("archive: git {args:?} failed: {}", String::from_utf8_lossy(&o.stderr).trim());
-        }
-        Ok(o.stdout)
-    };
-    let mut written = Vec::new();
-    if !git(&["rev-list", "--max-count=1", "HEAD", "--not", "--remotes"], None)?.is_empty() {
-        let f = named("bundle");
-        git(&["bundle", "create", &f.display().to_string(), "HEAD", "--not", "--remotes"], None)?;
-        written.push(f.display().to_string());
-    }
-    // Stage everything into a copy of the index so the real one is untouched.
     let tmp_index = named("index");
-    let real_index = PathBuf::from(String::from_utf8_lossy(&git(&["rev-parse", "--path-format=absolute", "--git-path", "index"], None)?).trim());
-    if real_index.is_file() {
-        std::fs::copy(&real_index, &tmp_index)?;
-    } else {
-        git(&["read-tree", "HEAD"], Some(&tmp_index))?;
-    }
-    let patch = git(&["add", "-A", "--", "."], Some(&tmp_index)).and_then(|_| git(&["diff", "--cached", "--binary", "HEAD"], Some(&tmp_index)));
+    let mut written = Vec::new();
+    let res: Result<()> = (|| {
+        let revs = repo_rev_args(state);
+        if state.has_unpushed && !revs.is_empty() {
+            let f = named("bundle");
+            let mut bundle_args: Vec<std::ffi::OsString> = vec!["bundle".into(), "create".into(), f.as_os_str().to_os_string()];
+            bundle_args.extend(revs.iter().map(Into::into));
+            bundle_args.extend(["--not".into(), "--remotes".into()]);
+            run_git_repo(repo, &bundle_args, None)?;
+            written.push(f.display().to_string());
+        }
+        // Stage everything into a copy of the index so the real one is untouched.
+        let real_index = PathBuf::from(
+            String::from_utf8_lossy(&run_git_repo(
+                repo,
+                ["rev-parse", "--path-format=absolute", "--git-path", "index"],
+                None,
+            )?)
+            .trim(),
+        );
+        if real_index.is_file() {
+            std::fs::copy(&real_index, &tmp_index)?;
+            let _ = std::fs::set_permissions(&tmp_index, std::fs::Permissions::from_mode(0o600));
+        } else if state.has_head {
+            run_git_repo(repo, ["read-tree", "HEAD"], Some(&tmp_index))?;
+        }
+        let base_tree = if state.has_head {
+            "HEAD".to_string()
+        } else {
+            String::from_utf8_lossy(&run_git_repo(repo, ["hash-object", "-t", "tree", "/dev/null"], None)?)
+                .trim()
+                .to_string()
+        };
+        let excludes: Vec<String> = exclude_unborn_nested
+            .iter()
+            .map(|rel| format!(":(exclude,literal){rel}"))
+            .collect();
+        let mut add_args: Vec<&str> = vec!["add", "-A", "--", "."];
+        add_args.extend(excludes.iter().map(String::as_str));
+        run_git_repo(repo, &add_args, Some(&tmp_index))?;
+        let patch = run_git_repo(
+            repo,
+            ["diff", "--cached", "--binary", "--no-ext-diff", &base_tree],
+            Some(&tmp_index),
+        )?;
+        if !patch.is_empty() {
+            let f = named("patch");
+            std::fs::write(&f, patch)?;
+            written.push(f.display().to_string());
+        }
+        Ok(())
+    })();
     let _ = std::fs::remove_file(&tmp_index);
-    let patch = patch?;
-    if !patch.is_empty() {
-        let f = named("patch");
-        std::fs::write(&f, patch)?;
-        written.push(f.display().to_string());
+    if let Err(e) = res {
+        for f in &written {
+            let _ = std::fs::remove_file(f);
+        }
+        return Err(e);
     }
     Ok(written)
+}
+
+/// Discover, inspect, and archive every git repository/worktree inside `root`. Fails closed (and
+/// removes any partial archive files written during this attempt) if discovery, inspection, or
+/// archiving fails for any repo. Returns `(archive_paths, external_registered_worktrees_deepest_first)`.
+fn archive_tree_git_repos(
+    ws: &Workspace,
+    root: &Path,
+    kind: &str,
+    owner: Option<&str>,
+    skip_root: bool,
+) -> Result<(Vec<String>, Vec<(PathBuf, PathBuf)>)> {
+    let discovered = discover_git_repos(root)?;
+    let mut inspected = Vec::new();
+    for repo in discovered {
+        if skip_root && repo.rel.is_empty() {
+            continue;
+        }
+        let state = inspect_git_repo(&repo.path)?;
+        inspected.push((repo, state));
+    }
+    let mut all_written = Vec::new();
+    let mut unregister = Vec::new();
+    for (repo, state) in &inspected {
+        let exclude_unborn: Vec<String> = inspected
+            .iter()
+            .filter(|(other, other_st)| !other_st.has_head && other.path != repo.path && other.path.starts_with(&repo.path))
+            .filter_map(|(other, _)| other.path.strip_prefix(&repo.path).ok()?.to_str().map(str::to_string))
+            .collect();
+        let label = archive_repo_label(kind, root, owner, &repo.rel);
+        match archive_git_repo(ws, &repo.path, &label, state, &exclude_unborn) {
+            Ok(files) => all_written.extend(files),
+            Err(e) => {
+                for f in &all_written {
+                    let _ = std::fs::remove_file(f);
+                }
+                return Err(e);
+            }
+        }
+        if let Some(common) = &state.registered_worktree_common_dir {
+            let is_top_worktree = kind == "worktrees" && repo.rel.is_empty();
+            if !is_top_worktree && !common.starts_with(root) {
+                unregister.push((repo.path.clone(), common.clone()));
+            }
+        }
+    }
+    // Unregister nested/contained linked worktrees deepest-first before removing the outer tree.
+    unregister.sort_by(|a, b| b.0.components().count().cmp(&a.0.components().count()).then_with(|| b.0.cmp(&a.0)));
+    Ok((all_written, unregister))
+}
+
+/// Archive the worktree's (and any nested git clones') unpushed commits (bundle) and uncommitted
+/// changes incl. untracked files (patch) under `work/data/gc-archive/`.
+#[cfg(test)]
+fn archive_unpushed(ws: &Workspace, wt: &Path, owner: &str) -> Result<Vec<String>> {
+    let (files, _) = archive_tree_git_repos(ws, wt, "worktrees", Some(owner), false)?;
+    Ok(files)
+}
+
+fn unregister_linked_worktrees(worktrees: &[(PathBuf, PathBuf)]) -> Result<()> {
+    for (wt, common) in worktrees {
+        let o = Command::new("git")
+            .arg("--git-dir")
+            .arg(common)
+            .args(["worktree", "remove", "--force", "--force"])
+            .arg(wt)
+            .output()?;
+        if !o.status.success() {
+            bail!(
+                "git worktree remove {} failed (repository {}): {}",
+                wt.display(),
+                common.display(),
+                String::from_utf8_lossy(&o.stderr).trim()
+            );
+        }
+    }
+    Ok(())
 }
 
 fn provenance(host: &str, actor: &Actor) -> serde_json::Value {
@@ -2826,7 +3277,8 @@ fn provenance(host: &str, actor: &Actor) -> serde_json::Value {
     })
 }
 
-/// Archive (worktrees), write the audit row, remove, then record the result on that row.
+/// Archive (worktrees, builds, task-caches with git repos/nested clones), write the audit row,
+/// remove, then record the result on that row.
 #[allow(clippy::too_many_arguments)]
 fn remove_candidate(ws: &Workspace, conn: &Connection, host: &str, c: &Candidate, actor: &Actor, forced: bool,
                     pins: &Result<Vec<PathBuf>, String>, older_hours: u64) -> Result<Removal> {
@@ -2845,15 +3297,17 @@ fn remove_candidate(ws: &Workspace, conn: &Connection, host: &str, c: &Candidate
     let orphan = if c.kind == "worktrees" { orphan_worktree_gitdir(&path) } else { None };
     let remnant = c.kind == "worktrees" && missing_git_entry(&path)?;
     let freed_bytes = if remnant { 0 } else { c.bytes };
-    let archive = if remnant {
+    let (archive, unregister_wts) = if remnant {
         // No index to distinguish source from disposable output. Move everything intact,
         // including read-only caches, without chmod or a destructive cross-device fallback.
         let dir = ws.data_dir.join("gc-archive");
         std::fs::create_dir_all(&dir)?;
-        vec![dir.join(format!("remnant-{}", uuid::Uuid::new_v4())).display().to_string()]
-    } else if c.kind == "worktrees" && orphan.is_none() {
-        archive_unpushed(ws, &path, c.owner.as_deref().unwrap_or("worktree"))?
-    } else { Vec::new() };
+        (vec![dir.join(format!("remnant-{}", uuid::Uuid::new_v4())).display().to_string()], Vec::new())
+    } else if matches!(c.kind.as_str(), "worktrees" | "builds" | "task-caches") {
+        archive_tree_git_repos(ws, &path, &c.kind, c.owner.as_deref(), orphan.is_some())?
+    } else {
+        (Vec::new(), Vec::new())
+    };
     let mut details = provenance(host, actor);
     details["kind"] = c.kind.clone().into();
     details["path"] = c.path.clone().into();
@@ -2867,6 +3321,9 @@ fn remove_candidate(ws: &Workspace, conn: &Connection, host: &str, c: &Candidate
     details["forced"] = forced.into();
     details["overridden_reasons"] = if forced { c.live_reasons.clone().into() } else { serde_json::json!([]) };
     details["archive"] = archive.clone().into();
+    if !c.notes.is_empty() {
+        details["notes"] = c.notes.clone().into();
+    }
     if let Some(gitdir) = &orphan {
         details["orphan"] = true.into();
         details["orphan_gitdir"] = gitdir.display().to_string().into();
@@ -2896,6 +3353,7 @@ fn remove_candidate(ws: &Workspace, conn: &Connection, host: &str, c: &Candidate
                 "removed (missing .git, archived entire directory)".to_string()
             } else {
                 make_removable(&path)?;
+                unregister_linked_worktrees(&unregister_wts)?;
                 match &orphan {
                     Some(gitdir) => {
                         std::fs::remove_dir_all(&path)?;
@@ -2943,7 +3401,14 @@ fn remove_candidate(ws: &Workspace, conn: &Connection, host: &str, c: &Candidate
             kache_gc = Some((reclaimed, notes));
             Ok(summary)
         })(),
-        _ => make_removable(&path).and_then(|_| std::fs::remove_dir_all(&path)).map(|_| "removed".to_string()).map_err(Into::into),
+        _ => (|| {
+            make_removable(&path)?;
+            unregister_linked_worktrees(&unregister_wts)?;
+            if path.exists() {
+                std::fs::remove_dir_all(&path)?;
+            }
+            Ok("removed".to_string())
+        })(),
     };
     details["result"] = match &res { Ok(r) => r.clone(), Err(e) => format!("failed: {e:#}") }.into();
     if let Some((reclaimed, _)) = &kache_gc {
@@ -5772,7 +6237,8 @@ mod tests {
             ..quiet()
         };
 
-        // 1. Automated `gc --plan` protects ALL 7 worktrees (soft + strong).
+        // 1. Automated `gc --plan` protects all 6 DB/container-referenced worktrees (soft + strong;
+        //    `wt_proc`'s live process is spawned in step 3 below).
         let preview = plan(&ws, &conn, "h", &["worktrees"], 24, &probes).unwrap();
         for p in [&wt_comment, &wt_failed_job, &wt_brief, &wt_item_path, &wt_live_job, &wt_ctr] {
             let c = preview.categories["worktrees"].iter().find(|c| Path::new(&c.path) == p).unwrap();
@@ -5803,5 +6269,424 @@ mod tests {
         }
         let _ = child.kill();
         let _ = child.wait();
+    }
+
+    #[test]
+    fn test_item1362_builds_and_task_caches_archive_git_worktrees_and_repos_before_deletion() {
+        use std::os::unix::fs::PermissionsExt;
+        let _serial = one_at_a_time();
+        let (t, ws, conn) = scratch_ws(false);
+        let git_out_ok = |dir: &Path, args: &[&str]| -> String {
+            let o = Command::new("git")
+                .arg("-C")
+                .arg(dir)
+                .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(o.status.success(), "git {args:?} in {}: {}", dir.display(), String::from_utf8_lossy(&o.stderr));
+            String::from_utf8_lossy(&o.stdout).trim().to_string()
+        };
+
+        // Bare upstream remote + main repo pushed to `origin/dev`.
+        let remote = t.path().join("upstream.git");
+        std::fs::create_dir_all(&remote).unwrap();
+        git(&remote, &["init", "--bare", "-q", "-b", "dev"]);
+        git(&ws.repo_root, &["init", "-q", "-b", "dev"]);
+        std::fs::write(ws.repo_root.join(".gitignore"), "peerswarm.state/\ntarget/\n").unwrap();
+        std::fs::write(ws.repo_root.join("base.txt"), "base\n").unwrap();
+        git(&ws.repo_root, &["add", ".gitignore", "base.txt"]);
+        git(&ws.repo_root, &["commit", "-q", "-m", "base"]);
+        git(&ws.repo_root, &["remote", "add", "origin", remote.to_str().unwrap()]);
+        git(&ws.repo_root, &["push", "-q", "origin", "dev"]);
+
+        // 1. Exact `caches/builds/matched1133/source` scenario: linked git worktree with 9 unpushed
+        //    commits + 1 uncommitted/untracked file + Cargo target dir with CACHEDIR.TAG.
+        let matched = ws.caches_dir.join("builds/matched1133");
+        let matched_src = matched.join("source");
+        std::fs::create_dir_all(&matched).unwrap();
+        git(&ws.repo_root, &["worktree", "add", "-q", "--detach", matched_src.to_str().unwrap()]);
+        for i in 1..=9 {
+            std::fs::write(matched_src.join("base.txt"), format!("commit {i}\n")).unwrap();
+            git(&matched_src, &["add", "base.txt"]);
+            git(&matched_src, &["commit", "-q", "-m", &format!("local {i}")]);
+        }
+        let matched_head = git_out_ok(&matched_src, &["rev-parse", "HEAD"]);
+        std::fs::write(matched_src.join("uncommitted.txt"), "keep matched1133 work\n").unwrap();
+        std::fs::create_dir_all(matched.join("target-cpu-gate-kache/release")).unwrap();
+        std::fs::write(matched.join("target-cpu-gate-kache/CACHEDIR.TAG"), "Signature: 8a477f597d28d172789f06886806bc55\n").unwrap();
+        std::fs::write(matched.join("target-cpu-gate-kache/release/bin"), "elf").unwrap();
+
+        // 2. Clean build worktree (HEAD on origin/dev, no dirty files) -> 0 archive files, unregistered.
+        let clean_build = ws.caches_dir.join("builds/clean-build");
+        let clean_src = clean_build.join("source");
+        std::fs::create_dir_all(&clean_build).unwrap();
+        git(&ws.repo_root, &["worktree", "add", "-q", "--detach", clean_src.to_str().unwrap()]);
+
+        // 3. Build dir containing an unborn-HEAD repo (0 commits, 1 untracked file).
+        let unborn_build = ws.caches_dir.join("builds/unborn-build");
+        let unborn_repo = unborn_build.join("repo");
+        std::fs::create_dir_all(&unborn_repo).unwrap();
+        git(&unborn_repo, &["init", "-q"]);
+        std::fs::write(unborn_repo.join("draft.txt"), "unborn draft\n").unwrap();
+
+        // 4. `task-caches/dirty-cache`: standalone git clone with unpushed commit on `dev`, a second
+        //    unpushed branch `exp`, a stash, a modified tracked file, and an untracked file.
+        let dirty_cache = ws.caches_dir.join("dirty-cache");
+        git(t.path(), &["clone", "-q", remote.to_str().unwrap(), dirty_cache.to_str().unwrap()]);
+        git(&dirty_cache, &["checkout", "-q", "-b", "exp"]);
+        std::fs::write(dirty_cache.join("exp.txt"), "exp branch work\n").unwrap();
+        git(&dirty_cache, &["add", "exp.txt"]);
+        git(&dirty_cache, &["commit", "-q", "-m", "exp commit"]);
+        let exp_head = git_out_ok(&dirty_cache, &["rev-parse", "HEAD"]);
+        git(&dirty_cache, &["checkout", "-q", "dev"]);
+        std::fs::write(dirty_cache.join("base.txt"), "stashed edit\n").unwrap();
+        git(&dirty_cache, &["stash", "push", "-q", "-m", "wip-stash"]);
+        let stash_sha = git_out_ok(&dirty_cache, &["rev-parse", "refs/stash"]);
+        std::fs::write(dirty_cache.join("base.txt"), "local dev commit\n").unwrap();
+        git(&dirty_cache, &["add", "base.txt"]);
+        git(&dirty_cache, &["commit", "-q", "-m", "dev local"]);
+        let dirty_cache_head = git_out_ok(&dirty_cache, &["rev-parse", "HEAD"]);
+        std::fs::write(dirty_cache.join("base.txt"), "dirty modified\n").unwrap();
+        std::fs::write(dirty_cache.join("extra.txt"), "cache untracked\n").unwrap();
+
+        // 5. Fail-closed cases: broken `.git` file inside `builds` and symlink `.git` inside `task-caches`.
+        let broken_build = ws.caches_dir.join("builds/broken-build");
+        std::fs::create_dir_all(broken_build.join("source")).unwrap();
+        std::fs::write(broken_build.join("source/.git"), "gitdir: /nonexistent/broken/worktree/meta\n").unwrap();
+        let sym_cache = ws.caches_dir.join("symlink-git-cache");
+        std::fs::create_dir_all(sym_cache.join("repo")).unwrap();
+        std::os::unix::fs::symlink(ws.repo_root.join(".git"), sym_cache.join("repo/.git")).unwrap();
+
+        for p in [&matched, &clean_build, &unborn_build, &dirty_cache, &broken_build, &sym_cache] {
+            age_tree_days(p, 5);
+        }
+
+        // Plan-time visibility + fail-closed checks.
+        let preview = plan(&ws, &conn, "h", &["builds", "task-caches"], 24, &quiet()).unwrap();
+        let find = |kind: &str, p: &Path| {
+            let canon = p.canonicalize().unwrap();
+            preview.categories[kind]
+                .iter()
+                .find(|c| Path::new(&c.path) == canon)
+                .unwrap_or_else(|| panic!("missing {kind} candidate {}", p.display()))
+        };
+        let matched_c = find("builds", &matched);
+        assert!(!matched_c.live, "{matched_c:?}");
+        assert!(
+            matched_c.notes.iter().any(|n| n.contains("contained git worktree 'source'")
+                && n.contains("unpushed commits")
+                && n.contains("uncommitted changes")),
+            "{:?}",
+            matched_c.notes
+        );
+        let clean_c = find("builds", &clean_build);
+        assert!(!clean_c.live && clean_c.notes.iter().any(|n| n.contains("'source' (clean)")), "{clean_c:?}");
+        let unborn_c = find("builds", &unborn_build);
+        assert!(!unborn_c.live && unborn_c.notes.iter().any(|n| n.contains("'repo'") && n.contains("uncommitted changes")), "{unborn_c:?}");
+        let dirty_c = find("task-caches", &dirty_cache);
+        assert!(
+            !dirty_c.live
+                && dirty_c.notes.iter().any(|n| n.contains("contained git repo '.'")
+                    && n.contains("unpushed commits")
+                    && n.contains("uncommitted changes")),
+            "{dirty_c:?}"
+        );
+        let broken_c = find("builds", &broken_build);
+        assert!(
+            broken_c.live && broken_c.live_reasons.iter().any(|r| r.contains("contained git repo 'source' check failed (fail closed)")),
+            "{broken_c:?}"
+        );
+        let sym_c = find("task-caches", &sym_cache);
+        assert!(
+            sym_c.live && sym_c.live_reasons.iter().any(|r| r.contains("scan failed (fail closed)") && r.contains("symlink .git")),
+            "{sym_c:?}"
+        );
+
+        let actor = Actor::new(&ws, "agy", None).unwrap();
+        // Fail-closed when `gc-archive` is unwritable (on OSes enforcing mode 0500).
+        let archive_dir = ws.data_dir.join("gc-archive");
+        std::fs::create_dir_all(&archive_dir).unwrap();
+        std::fs::set_permissions(&archive_dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+        if std::fs::File::create(archive_dir.join("probe")).is_err() {
+            let rep_fail = apply(&ws, &conn, "h", &["builds", "task-caches"], 24, &actor, &quiet()).unwrap();
+            assert!(rep_fail.removed.is_empty(), "{:?}", rep_fail.removed);
+            assert!(rep_fail.failed.len() >= 2, "{:?}", rep_fail.failed);
+            assert!(matched_src.is_dir() && dirty_cache.is_dir(), "unarchivable trees must stay intact");
+        }
+        std::fs::set_permissions(&archive_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        // Real apply archives before deletion, unregisters linked worktrees, and leaves fail-closed dirs intact.
+        let rep = apply(&ws, &conn, "h", &["builds", "task-caches"], 24, &actor, &quiet()).unwrap();
+        assert!(rep.failed.is_empty(), "{:?}", rep.failed);
+        assert!(!matched.exists() && !clean_build.exists() && !unborn_build.exists() && !dirty_cache.exists());
+        assert!(broken_build.is_dir() && sym_cache.is_dir(), "fail-closed dirs must not be removed");
+
+        // Linked worktrees under `builds/` were cleanly unregistered from the owning repo.
+        let wt_list = git_out_ok(&ws.repo_root, &["worktree", "list", "--porcelain"]);
+        assert!(!wt_list.contains("matched1133") && !wt_list.contains("clean-build"), "{wt_list}");
+
+        let rm_for = |suffix: &str| {
+            rep.removed
+                .iter()
+                .find(|r| r.path.ends_with(suffix))
+                .unwrap_or_else(|| panic!("missing removal for {suffix}: {:?}", rep.removed))
+        };
+        assert!(rm_for("clean-build").archive.is_empty(), "clean repo needs no archive");
+
+        // Round-trip restore `matched1133/source`: all 9 unpushed commits + uncommitted file.
+        let m_arch = &rm_for("matched1133").archive;
+        let m_bundle = m_arch.iter().find(|f| f.contains("builds-matched1133--source") && f.ends_with(".bundle")).unwrap();
+        let m_patch = m_arch.iter().find(|f| f.contains("builds-matched1133--source") && f.ends_with(".patch")).unwrap();
+        let m_restore = t.path().join("restore-matched");
+        git(t.path(), &["clone", "-q", remote.to_str().unwrap(), m_restore.to_str().unwrap()]);
+        git(&m_restore, &["fetch", "-q", m_bundle, "HEAD"]);
+        git(&m_restore, &["checkout", "-q", "--detach", "FETCH_HEAD"]);
+        git(&m_restore, &["apply", "--binary", m_patch]);
+        assert_eq!(git_out_ok(&m_restore, &["rev-parse", "HEAD"]), matched_head);
+        assert_eq!(git_out_ok(&m_restore, &["rev-list", "--count", "origin/dev..HEAD"]), "9");
+        assert_eq!(std::fs::read_to_string(m_restore.join("base.txt")).unwrap(), "commit 9\n");
+        assert_eq!(std::fs::read_to_string(m_restore.join("uncommitted.txt")).unwrap(), "keep matched1133 work\n");
+
+        // Round-trip restore `dirty-cache`: `dev` unpushed commit + `exp` branch + stash + dirty & untracked files.
+        let d_arch = &rm_for("dirty-cache").archive;
+        let d_bundle = d_arch.iter().find(|f| f.contains("task-caches-dirty-cache-") && f.ends_with(".bundle")).unwrap();
+        let d_patch = d_arch.iter().find(|f| f.contains("task-caches-dirty-cache-") && f.ends_with(".patch")).unwrap();
+        let d_heads = git_out_ok(&ws.repo_root, &["bundle", "list-heads", d_bundle]);
+        assert!(d_heads.contains(&dirty_cache_head) && d_heads.contains(&exp_head) && d_heads.contains(&stash_sha), "{d_heads}");
+        let d_restore = t.path().join("restore-dirty-cache");
+        git(t.path(), &["clone", "-q", remote.to_str().unwrap(), d_restore.to_str().unwrap()]);
+        git(&d_restore, &["fetch", "-q", d_bundle, "refs/heads/exp:refs/heads/exp"]);
+        git(&d_restore, &["fetch", "-q", d_bundle, "HEAD"]);
+        git(&d_restore, &["checkout", "-q", "--detach", "FETCH_HEAD"]);
+        git(&d_restore, &["apply", "--binary", d_patch]);
+        assert_eq!(git_out_ok(&d_restore, &["rev-parse", "HEAD"]), dirty_cache_head);
+        assert_eq!(git_out_ok(&d_restore, &["rev-parse", "refs/heads/exp"]), exp_head);
+        assert_eq!(std::fs::read_to_string(d_restore.join("base.txt")).unwrap(), "dirty modified\n");
+        assert_eq!(std::fs::read_to_string(d_restore.join("extra.txt")).unwrap(), "cache untracked\n");
+
+        // Round-trip restore `unborn-build/repo`: patch applies onto an empty git repo.
+        let u_arch = &rm_for("unborn-build").archive;
+        let u_patch = u_arch.iter().find(|f| f.contains("builds-unborn-build--repo") && f.ends_with(".patch")).unwrap();
+        let u_restore = t.path().join("restore-unborn");
+        std::fs::create_dir_all(&u_restore).unwrap();
+        git(&u_restore, &["init", "-q"]);
+        git(&u_restore, &["apply", "--binary", u_patch]);
+        assert_eq!(std::fs::read_to_string(u_restore.join("draft.txt")).unwrap(), "unborn draft\n");
+    }
+
+    #[test]
+    fn test_item1362_worktree_nested_git_clones_archived_fully_and_fail_closed() {
+        let _serial = one_at_a_time();
+        let (t, ws, conn) = scratch_ws(false);
+        let git_out_ok = |dir: &Path, args: &[&str]| -> String {
+            let o = Command::new("git")
+                .arg("-C")
+                .arg(dir)
+                .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(o.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&o.stderr));
+            String::from_utf8_lossy(&o.stdout).trim().to_string()
+        };
+
+        git(&ws.repo_root, &["init", "-q", "-b", "dev"]);
+        std::fs::write(ws.repo_root.join(".gitignore"), "peerswarm.state/\n").unwrap();
+        git(&ws.repo_root, &["add", ".gitignore"]);
+        git(&ws.repo_root, &["commit", "-q", "-m", "init"]);
+
+        // Separate upstream remote for the nested clone.
+        let nested_remote = t.path().join("nested-upstream.git");
+        std::fs::create_dir_all(&nested_remote).unwrap();
+        git(&nested_remote, &["init", "--bare", "-q", "-b", "main"]);
+        let seed = t.path().join("nested-seed");
+        git(t.path(), &["clone", "-q", nested_remote.to_str().unwrap(), seed.to_str().unwrap()]);
+        std::fs::write(seed.join("lib.rs"), "pub fn v() -> u32 { 1 }\n").unwrap();
+        git(&seed, &["add", "lib.rs"]);
+        git(&seed, &["commit", "-q", "-m", "v1"]);
+        git(&seed, &["push", "-q", "origin", "main"]);
+
+        let tasks = ws.peers_dir.join("agy/tasks");
+        let wt = make_aged_worktree(&ws.repo_root, &tasks.join("nested-host"), Some("work/agy/nested-host"), 5);
+        std::fs::write(wt.join("outer.txt"), "outer unpushed\n").unwrap();
+        git(&wt, &["add", "outer.txt"]);
+        git(&wt, &["commit", "-q", "-m", "outer commit"]);
+        std::fs::write(wt.join("outer-dirty.txt"), "outer dirty\n").unwrap();
+
+        // Separate nested git clone inside the worktree with unpushed commits (on main AND a second
+        // branch) + dirty edit + untracked file.
+        let nested_clone = wt.join("vendor/my-clone");
+        std::fs::create_dir_all(nested_clone.parent().unwrap()).unwrap();
+        git(t.path(), &["clone", "-q", nested_remote.to_str().unwrap(), nested_clone.to_str().unwrap()]);
+        git(&nested_clone, &["checkout", "-q", "-b", "nested-exp"]);
+        std::fs::write(nested_clone.join("exp.rs"), "pub fn exp() {}\n").unwrap();
+        git(&nested_clone, &["add", "exp.rs"]);
+        git(&nested_clone, &["commit", "-q", "-m", "nested exp"]);
+        let nested_exp_sha = git_out_ok(&nested_clone, &["rev-parse", "HEAD"]);
+        git(&nested_clone, &["checkout", "-q", "main"]);
+        std::fs::write(nested_clone.join("lib.rs"), "pub fn v() -> u32 { 2 }\n").unwrap();
+        git(&nested_clone, &["add", "lib.rs"]);
+        git(&nested_clone, &["commit", "-q", "-m", "nested unpushed"]);
+        let nested_main_sha = git_out_ok(&nested_clone, &["rev-parse", "HEAD"]);
+        std::fs::write(nested_clone.join("lib.rs"), "pub fn v() -> u32 { 3 }\n").unwrap();
+        std::fs::write(nested_clone.join("notes.txt"), "nested untracked\n").unwrap();
+
+        // Also an unborn nested git repo inside the same worktree (must not break outer `git add -A`).
+        let unborn_nested = wt.join("scratch/unborn-nested");
+        std::fs::create_dir_all(&unborn_nested).unwrap();
+        git(&unborn_nested, &["init", "-q"]);
+        std::fs::write(unborn_nested.join("todo.txt"), "unborn nested file\n").unwrap();
+        age_tree_days(&wt, 5);
+
+        // Broken nested git repo inside a second worktree must fail closed in both plan and `--force` remove.
+        let wt_broken = make_aged_worktree(&ws.repo_root, &tasks.join("nested-broken"), Some("work/agy/nested-broken"), 5);
+        std::fs::create_dir_all(wt_broken.join("sub")).unwrap();
+        std::fs::write(wt_broken.join("sub/.git"), "gitdir: /nonexistent/nested/meta\n").unwrap();
+        age_tree_days(&wt_broken, 5);
+
+        let preview = plan(&ws, &conn, "h", &["worktrees"], 24, &quiet()).unwrap();
+        let host_c = preview.categories["worktrees"].iter().find(|c| Path::new(&c.path) == wt).unwrap();
+        assert!(!host_c.live, "{host_c:?}");
+        assert!(
+            host_c.notes.iter().any(|n| n.contains("nested git repo 'vendor/my-clone'")
+                && n.contains("unpushed commits")
+                && n.contains("uncommitted changes")),
+            "{:?}",
+            host_c.notes
+        );
+        assert!(
+            host_c.notes.iter().any(|n| n.contains("nested git repo 'scratch/unborn-nested'") && n.contains("uncommitted changes")),
+            "{:?}",
+            host_c.notes
+        );
+        let broken_c = preview.categories["worktrees"].iter().find(|c| Path::new(&c.path) == wt_broken).unwrap();
+        assert!(
+            broken_c.live && broken_c.live_reasons.iter().any(|r| r.contains("nested git repo 'sub' check failed (fail closed)")),
+            "{broken_c:?}"
+        );
+
+        let actor = Actor::new(&ws, "agy", None).unwrap();
+        // Even `--force` worktree remove fails closed when archiving a broken nested repo fails.
+        assert!(remove_worktree(&ws, &conn, &wt_broken.display().to_string(), true, &actor, &quiet()).is_err());
+        assert!(wt_broken.is_dir(), "worktree with unarchivable nested repo must remain on disk");
+
+        let rep = apply(&ws, &conn, "h", &["worktrees"], 24, &actor, &quiet()).unwrap();
+        assert!(rep.failed.is_empty(), "{:?}", rep.failed);
+        assert!(!wt.exists() && wt_broken.is_dir());
+        let rm = rep.removed.iter().find(|r| Path::new(&r.path) == wt).unwrap();
+
+        // Verify nested clone was fully archived (bundle + patch) and restores byte-for-byte.
+        let n_bundle = rm.archive.iter().find(|f| f.contains("agy-nested-host--vendor-my-clone-") && f.ends_with(".bundle")).unwrap();
+        let n_patch = rm.archive.iter().find(|f| f.contains("agy-nested-host--vendor-my-clone-") && f.ends_with(".patch")).unwrap();
+        let n_restore = t.path().join("restore-nested-clone");
+        git(t.path(), &["clone", "-q", nested_remote.to_str().unwrap(), n_restore.to_str().unwrap()]);
+        git(&n_restore, &["fetch", "-q", n_bundle, "refs/heads/nested-exp:refs/heads/nested-exp"]);
+        git(&n_restore, &["fetch", "-q", n_bundle, "HEAD"]);
+        git(&n_restore, &["checkout", "-q", "--detach", "FETCH_HEAD"]);
+        git(&n_restore, &["apply", "--binary", n_patch]);
+        assert_eq!(git_out_ok(&n_restore, &["rev-parse", "HEAD"]), nested_main_sha);
+        assert_eq!(git_out_ok(&n_restore, &["rev-parse", "refs/heads/nested-exp"]), nested_exp_sha);
+        assert_eq!(std::fs::read_to_string(n_restore.join("lib.rs")).unwrap(), "pub fn v() -> u32 { 3 }\n");
+        assert_eq!(std::fs::read_to_string(n_restore.join("notes.txt")).unwrap(), "nested untracked\n");
+
+        // Verify unborn nested repo was also archived and restores byte-for-byte.
+        let u_patch = rm.archive.iter().find(|f| f.contains("agy-nested-host--scratch-unborn-nested-") && f.ends_with(".patch")).unwrap();
+        let u_restore = t.path().join("restore-unborn-nested");
+        std::fs::create_dir_all(&u_restore).unwrap();
+        git(&u_restore, &["init", "-q"]);
+        git(&u_restore, &["apply", "--binary", u_patch]);
+        assert_eq!(std::fs::read_to_string(u_restore.join("todo.txt")).unwrap(), "unborn nested file\n");
+    }
+
+    #[test]
+    fn test_item1362_review4887_nits_subagent_brief_note_and_recent_itemless_jobs() {
+        let _serial = one_at_a_time();
+        let (_t, ws, conn) = scratch_ws(false);
+        git(&ws.repo_root, &["init", "-q", "-b", "dev"]);
+        std::fs::write(ws.repo_root.join(".gitignore"), "peerswarm.state/\n").unwrap();
+        git(&ws.repo_root, &["add", ".gitignore"]);
+        git(&ws.repo_root, &["commit", "-q", "-m", "init"]);
+
+        let tasks = ws.peers_dir.join("agy/tasks");
+        let wt_brief = make_aged_worktree(&ws.repo_root, &tasks.join("brief-noted-wt"), None, 5);
+        let wt_itemless = make_aged_worktree(&ws.repo_root, &tasks.join("itemless-wt-44561"), None, 5);
+        let companion_build = ws.caches_dir.join("builds/itemless-wt-44561");
+        let recent_build = ws.caches_dir.join("builds/itemless-recent-build");
+        let old_build = ws.caches_dir.join("builds/itemless-old-build");
+        for b in [&companion_build, &recent_build, &old_build] {
+            std::fs::create_dir_all(b).unwrap();
+            std::fs::write(b.join("out.bin"), "x").unwrap();
+            age_tree_days(b, 5);
+        }
+
+        // Nit 1: Running subagent with `worktree_path = NULL` mentioning `brief-noted-wt` in brief.
+        conn.execute(
+            "INSERT INTO subagents (id, peer_id, brief, status, started_at, last_seen_at)
+             VALUES ('sa-brief-note', 'agy', 'Audit brief-noted-wt before cleanup', 'running', 't', 't')",
+            [],
+        )
+        .unwrap();
+
+        // Nit 2: Itemless finished jobs (`item_id IS NULL`): two within 24h (deduped to newest) vs one >24h old.
+        let ts_ago = |hours: i64| {
+            (chrono::Utc::now() - chrono::Duration::hours(hours))
+                .to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+        };
+        let t_2h = ts_ago(2);
+        let t_1h = ts_ago(1);
+        let t_26h = ts_ago(26);
+        conn.execute(
+            "INSERT INTO jobs (name, unit_name, host, peer_id, workdir, locks_json, command, log_path, exit_file, status, started_at, finished_at, last_checked_at)
+             VALUES ('j-old-recent', 'u-il-1', 'local', 'agy', '/', '[]', 'run itemless-recent-build and itemless-wt-44561', '/tmp/1.log', '/tmp/1.exit', 'failed', ?1, ?1, ?1)",
+            params![t_2h],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO jobs (name, unit_name, host, peer_id, workdir, locks_json, command, log_path, exit_file, status, started_at, finished_at, last_checked_at)
+             VALUES ('j-newest-recent', 'u-il-2', 'local', 'agy', '/', '[]', 'run itemless-recent-build again', '/tmp/2.log', '/tmp/2.exit', 'succeeded', ?1, ?1, ?1)",
+            params![t_1h],
+        )
+        .unwrap();
+        let newest_recent_job = conn.last_insert_rowid();
+        conn.execute(
+            "INSERT INTO jobs (name, unit_name, host, peer_id, workdir, locks_json, command, log_path, exit_file, status, started_at, finished_at, last_checked_at)
+             VALUES ('j-stale', 'u-il-3', 'local', 'agy', '/', '[]', 'run itemless-old-build', '/tmp/3.log', '/tmp/3.exit', 'failed', ?1, ?1, ?1)",
+            params![t_26h],
+        )
+        .unwrap();
+
+        let preview = plan(&ws, &conn, "h", &["worktrees", "builds"], 24, &quiet()).unwrap();
+        let find = |kind: &str, p: &Path| {
+            let canon = p.canonicalize().unwrap();
+            preview.categories[kind].iter().find(|c| Path::new(&c.path) == canon).unwrap()
+        };
+        // Recent itemless job (<24h) protects in automated gc (deduped to newest); >24h does not.
+        let rec_c = find("builds", &recent_build);
+        assert_eq!(rec_c.live_reasons, vec![format!("referenced by recent job #{newest_recent_job}")]);
+        assert!(!find("builds", &old_build).live, "itemless job >24h ago must not protect");
+        assert!(find("worktrees", &wt_itemless).live);
+        assert!(find("worktrees", &wt_brief).live);
+
+        // Nit 1: explicit `worktree remove` WITHOUT `--force` succeeds and returns the subagent brief note.
+        let actor = Actor::new(&ws, "agy", None).unwrap();
+        let (removed, notes) = remove_worktree_with_notes(&ws, &conn, &wt_brief.display().to_string(), false, &actor, &quiet()).unwrap();
+        assert_eq!(Path::new(&removed), wt_brief);
+        assert!(!wt_brief.exists());
+        assert!(
+            notes.iter().any(|n| n.contains("still mentioned in the brief of running subagent #sa-brief-note")),
+            "expected non-blocking subagent brief note, got: {notes:?}"
+        );
+        let row = &audit(&conn, None, 1).unwrap()[0];
+        assert!(
+            row["notes"].as_array().is_some_and(|a| a.iter().any(|n| n.as_str().unwrap_or("").contains("sa-brief-note"))),
+            "audit row should record brief note: {row}"
+        );
+
+        // Nit 2 + Nit 3: recent itemless job is soft (`worktree remove` succeeds without `--force`),
+        // while companion `caches/builds/itemless-wt-44561` stays in place because a finished job names it.
+        remove_worktree(&ws, &conn, &wt_itemless.display().to_string(), false, &actor, &quiet()).unwrap();
+        assert!(!wt_itemless.exists());
+        assert!(companion_build.is_dir(), "companion build named by recent finished job must stay in place");
     }
 }

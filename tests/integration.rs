@@ -3752,6 +3752,180 @@ fn test_item1355_gc_cli_protects_container_mounts_and_active_item_refs() {
     assert!(!wt_daemon.exists());
 }
 
+/// #1362 + Review #4887 nits: CLI end-to-end verification that `peerswarm gc --plan/--apply`
+/// detects and archives git worktrees inside `builds/` and nested git clones inside `worktrees/`,
+/// unregisters contained worktrees, and that `peerswarm worktree remove` emits a non-blocking note
+/// when a running subagent's brief mentions the worktree.
+#[test]
+fn test_item1362_cli_gc_archives_builds_nested_clones_and_worktree_remove_note() {
+    let (tmp, root) = setup_temp_repo();
+    let ws = Workspace::discover(Some(&root)).unwrap();
+    state::init_workspace(&ws, false).unwrap();
+    let conn = open_workspace_db(&ws).unwrap();
+    let git = |dir: &Path, args: &[&str]| -> String {
+        let o = Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(o.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&o.stderr));
+        String::from_utf8_lossy(&o.stdout).trim().to_string()
+    };
+
+    // 1. Build dir containing a linked git worktree with an unpushed commit + uncommitted file.
+    let build_dir = ws.caches_dir.join("builds/matched-cli");
+    let build_src = build_dir.join("source");
+    std::fs::create_dir_all(&build_dir).unwrap();
+    git(&root, &["worktree", "add", "-q", "--detach", build_src.to_str().unwrap()]);
+    std::fs::write(build_src.join("committed.txt"), "build commit\n").unwrap();
+    git(&build_src, &["add", "committed.txt"]);
+    git(&build_src, &["commit", "-q", "-m", "build local commit"]);
+    let build_head = git(&build_src, &["rev-parse", "HEAD"]);
+    std::fs::write(build_src.join("dirty.txt"), "build uncommitted\n").unwrap();
+
+    // 2. Worktree containing a separate nested git clone with an unpushed commit + dirty file.
+    let wt_nested = ws.peers_dir.join("agy/tasks/nested-cli");
+    std::fs::create_dir_all(wt_nested.parent().unwrap()).unwrap();
+    git(&root, &["worktree", "add", "-q", "--detach", wt_nested.to_str().unwrap()]);
+    let sub_clone = wt_nested.join("sub-clone");
+    std::fs::create_dir_all(&sub_clone).unwrap();
+    git(&sub_clone, &["init", "-q", "-b", "main"]);
+    std::fs::write(sub_clone.join("a.txt"), "v1\n").unwrap();
+    git(&sub_clone, &["add", "a.txt"]);
+    git(&sub_clone, &["commit", "-q", "-m", "nested c1"]);
+    let nested_head = git(&sub_clone, &["rev-parse", "HEAD"]);
+    std::fs::write(sub_clone.join("dirty.txt"), "nested dirty\n").unwrap();
+
+    // 3. Worktrees mentioned in a running subagent's brief (`worktree_path = NULL`) for JSON + human CLI checks.
+    let wt_brief_json = ws.peers_dir.join("agy/tasks/brief-cli-json");
+    let wt_brief_text = ws.peers_dir.join("agy/tasks/brief-cli-text");
+    for w in [&wt_brief_json, &wt_brief_text] {
+        git(&root, &["worktree", "add", "-q", "--detach", w.to_str().unwrap()]);
+    }
+    conn.execute(
+        "INSERT INTO subagents (id, peer_id, brief, status, started_at, last_seen_at)
+         VALUES ('sa-cli-1362', 'agy', 'Check brief-cli-json and brief-cli-text', 'running', 't', 't')",
+        [],
+    )
+    .unwrap();
+
+    for p in [&build_dir, &wt_nested, &wt_brief_json, &wt_brief_text] {
+        age_tree(p, 5);
+    }
+
+    let bin = tmp.path().join("fakebin");
+    write_exec(&bin.join("systemctl"), "exit 0");
+    write_exec(&bin.join("docker"), "exit 0");
+    write_exec(&bin.join("gh"), "echo '[]'");
+    let path_env = format!("{}:/usr/bin:/bin", bin.display());
+    let run = |args: &[&str]| {
+        Command::new(bin_path())
+            .env("PATH", &path_env)
+            .env("PEERSWARM_STATE_DIR", &ws.state_dir)
+            .env_remove("PEERSWARM_ROOT")
+            .env_remove("PEERSWARM_HOST_ROLE")
+            .env_remove("PEERSWARM_PEER")
+            .arg("--root")
+            .arg(&root)
+            .args(args)
+            .output()
+            .unwrap()
+    };
+
+    // `--plan` shows git archive notes for both `builds/matched-cli` and `worktrees/agy/nested-cli`.
+    let plan_out = run(&["--json", "gc", "--plan", "--kinds", "builds,worktrees", "--older-than-days", "1"]);
+    assert!(plan_out.status.success(), "stderr: {}", String::from_utf8_lossy(&plan_out.stderr));
+    let plan_val: serde_json::Value = serde_json::from_slice(&plan_out.stdout).unwrap();
+    let build_cand = plan_val["categories"]["builds"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["path"].as_str().unwrap().ends_with("matched-cli"))
+        .unwrap();
+    assert_eq!(build_cand["live"], false, "{build_cand:#}");
+    assert!(
+        build_cand["notes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|n| n.as_str().unwrap().contains("contained git worktree 'source'")),
+        "{build_cand:#}"
+    );
+    let wt_cand = plan_val["categories"]["worktrees"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["path"].as_str().unwrap().ends_with("nested-cli"))
+        .unwrap();
+    assert_eq!(wt_cand["live"], false, "{wt_cand:#}");
+    assert!(
+        wt_cand["notes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|n| n.as_str().unwrap().contains("nested git repo 'sub-clone'")),
+        "{wt_cand:#}"
+    );
+
+    // `--apply` archives and removes both, and unregisters `builds/matched-cli/source`.
+    let apply_out = run(&[
+        "--json", "gc", "--apply", "--kinds", "builds,worktrees", "--older-than-days", "1", "--actor", "agy",
+    ]);
+    assert!(apply_out.status.success(), "stderr: {}", String::from_utf8_lossy(&apply_out.stderr));
+    let rep: serde_json::Value = serde_json::from_slice(&apply_out.stdout).unwrap();
+    assert!(rep["failed"].as_array().unwrap().is_empty(), "{rep:#}");
+    assert!(!build_dir.exists() && !wt_nested.exists());
+    assert!(!git(&root, &["worktree", "list", "--porcelain"]).contains("matched-cli"));
+
+    let b_rm = rep["removed"].as_array().unwrap().iter().find(|r| r["kind"] == "builds").unwrap();
+    let b_arch: Vec<&str> = b_rm["archive"].as_array().unwrap().iter().map(|v| v.as_str().unwrap()).collect();
+    let b_bundle = b_arch.iter().find(|f| f.contains("builds-matched-cli--source") && f.ends_with(".bundle")).unwrap();
+    let b_patch = b_arch.iter().find(|f| f.contains("builds-matched-cli--source") && f.ends_with(".patch")).unwrap();
+    let restore_b = tmp.path().join("restore-b");
+    std::fs::create_dir_all(&restore_b).unwrap();
+    git(&restore_b, &["init", "-q"]);
+    git(&restore_b, &["fetch", "-q", b_bundle, "HEAD"]);
+    git(&restore_b, &["checkout", "-q", "--detach", "FETCH_HEAD"]);
+    git(&restore_b, &["apply", "--binary", b_patch]);
+    assert_eq!(git(&restore_b, &["rev-parse", "HEAD"]), build_head);
+    assert_eq!(std::fs::read_to_string(restore_b.join("dirty.txt")).unwrap(), "build uncommitted\n");
+
+    let w_rm = rep["removed"].as_array().unwrap().iter().find(|r| r["kind"] == "worktrees").unwrap();
+    let w_arch: Vec<&str> = w_rm["archive"].as_array().unwrap().iter().map(|v| v.as_str().unwrap()).collect();
+    let n_bundle = w_arch.iter().find(|f| f.contains("agy-nested-cli--sub-clone-") && f.ends_with(".bundle")).unwrap();
+    let n_patch = w_arch.iter().find(|f| f.contains("agy-nested-cli--sub-clone-") && f.ends_with(".patch")).unwrap();
+    let restore_n = tmp.path().join("restore-n");
+    std::fs::create_dir_all(&restore_n).unwrap();
+    git(&restore_n, &["init", "-q"]);
+    git(&restore_n, &["fetch", "-q", n_bundle, "HEAD"]);
+    git(&restore_n, &["checkout", "-q", "--detach", "FETCH_HEAD"]);
+    git(&restore_n, &["apply", "--binary", n_patch]);
+    assert_eq!(git(&restore_n, &["rev-parse", "HEAD"]), nested_head);
+    assert_eq!(std::fs::read_to_string(restore_n.join("dirty.txt")).unwrap(), "nested dirty\n");
+
+    // `worktree remove` WITHOUT `--force` succeeds and surfaces the running-subagent brief note in both JSON and text modes.
+    let rm_json = run(&["--json", "worktree", "remove", wt_brief_json.to_str().unwrap(), "--actor", "agy"]);
+    assert!(rm_json.status.success(), "stderr: {}", String::from_utf8_lossy(&rm_json.stderr));
+    let rm_val: serde_json::Value = serde_json::from_slice(&rm_json.stdout).unwrap();
+    assert!(
+        rm_val["notes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|n| n.as_str().unwrap().contains("still mentioned in the brief of running subagent #sa-cli-1362")),
+        "{rm_val:#}"
+    );
+    let rm_text = run(&["worktree", "remove", wt_brief_text.to_str().unwrap(), "--actor", "agy"]);
+    assert!(rm_text.status.success(), "stderr: {}", String::from_utf8_lossy(&rm_text.stderr));
+    assert!(
+        String::from_utf8_lossy(&rm_text.stderr).contains("Note: still mentioned in the brief of running subagent #sa-cli-1362"),
+        "stderr: {}",
+        String::from_utf8_lossy(&rm_text.stderr)
+    );
+}
+
 fn wait_for_file(path: &Path, secs: u64) {
     let deadline = Instant::now() + Duration::from_secs(secs);
     while Instant::now() < deadline {

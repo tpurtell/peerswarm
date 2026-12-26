@@ -3212,10 +3212,17 @@ pub fn run(cli: Cli) -> Result<i32> {
                 }
                 WorktreeCmd::Remove { target, force, actor, session } => {
                     let actor = gc::Actor::new(&ws, &resolve_peer_arg(actor).map_err(|_| anyhow::anyhow!("missing --actor (or set PEERSWARM_PEER)"))?, session)?;
-                    let removed = gc::remove_worktree(&ws, &conn, &target, force, &actor, &gc::Probes::default())?;
+                    let (removed, notes) = gc::remove_worktree_with_notes(&ws, &conn, &target, force, &actor, &gc::Probes::default())?;
                     if json_mode {
-                        println!("{}", serde_json::json!({"removed": removed}));
+                        let mut obj = serde_json::json!({"removed": removed});
+                        if !notes.is_empty() {
+                            obj["notes"] = notes.into();
+                        }
+                        println!("{obj}");
                     } else {
+                        for note in &notes {
+                            eprintln!("Note: {note}");
+                        }
                         println!("Removed worktree: {removed}");
                     }
                 }
