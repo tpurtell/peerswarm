@@ -2871,16 +2871,17 @@ impl DiscoveredRepo {
 #[derive(Debug, Clone)]
 struct GitRepoState {
     /// Non-`None` when `.git` is a regular file pointing strictly INSIDE the candidate folder being
-    /// deleted to a `NotFound` target or a stub directory with all git markers `NotFound`: treated
-    /// as a disposable internal orphan (noted, nothing to archive through git, does not block).
+    /// deleted (with no symlink component along the path) to a `NotFound` target or a stub directory
+    /// with all git markers `NotFound`: treated as a disposable internal orphan (noted, nothing to
+    /// archive through git, does not block).
     orphan_gitdir: Option<PathBuf>,
     is_linked_worktree: bool,
+    /// True when `.git` is a regular file pointing into a parent `.git/.../modules/...` store.
+    is_submodule: bool,
     common_dir: PathBuf,
     /// Owning repo's common `.git` dir when `repo` is a genuinely registered linked worktree
     /// (`git_dir != common_dir` and `<git_dir>/gitdir` points back to `repo/.git`).
     registered_worktree_common_dir: Option<PathBuf>,
-    /// True when the repo has at least one configured real non-local network remote.
-    has_nonlocal_remote: bool,
     /// Exact `(sha, refname)` pairs under `refs/remotes/*` belonging to non-local network remotes
     /// (excluded via `^<refname>` so exact remote boundaries like `"a"` vs `"a/b"` never collide).
     excluded_remote_refs: Vec<(String, String)>,
@@ -2952,13 +2953,94 @@ fn normalize_lexical(base: &Path, raw: &str) -> Option<PathBuf> {
     out.is_absolute().then_some(out)
 }
 
+/// True when `repo` is a git submodule (its `.git` is a regular file pointing inside a parent
+/// repository's `.git/.../modules/<name>` store).
+fn is_submodule_gitdir(repo: &Path, canon_gd: &Path) -> bool {
+    if !is_regular_file_nofollow(&repo.join(".git")) {
+        return false;
+    }
+    let mut saw_git_dir = false;
+    let mut saw_modules = false;
+    for comp in canon_gd.components() {
+        if let std::path::Component::Normal(s) = comp {
+            let name = s.to_string_lossy();
+            if name == ".git" || name.ends_with(".git") {
+                saw_git_dir = true;
+            } else if saw_git_dir && name == "modules" {
+                saw_modules = true;
+            } else if saw_modules {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Fail closed if a non-worktree repository owns any registered linked worktree that still exists
+/// outside `candidate_root` (deleting the owning clone would destroy detached-HEAD commits living
+/// in those external worktrees).
+fn check_live_external_worktrees(git_dir: &Path, candidate_root: &Path) -> Result<()> {
+    let wt_root = git_dir.join("worktrees");
+    let entries = match std::fs::read_dir(&wt_root) {
+        Ok(rd) => rd,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => bail!("cannot inspect linked worktrees under {}: {e}", wt_root.display()),
+    };
+    for entry in entries {
+        let entry = entry?;
+        let ft = entry.file_type()?;
+        let entry_path = entry.path();
+        if ft.is_symlink() {
+            bail!("unexpected symlink worktree entry {} (fail closed)", entry_path.display());
+        }
+        if !ft.is_dir() {
+            continue;
+        }
+        let gitdir_file = entry_path.join("gitdir");
+        let raw = match std::fs::read_to_string(&gitdir_file) {
+            Ok(s) => s,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => bail!("cannot read {}: {e}", gitdir_file.display()),
+        };
+        let raw = raw.trim();
+        if raw.is_empty() {
+            continue;
+        }
+        let Some(dotgit_path) = normalize_lexical(&entry_path, raw) else {
+            bail!("invalid worktree gitdir path '{raw}' in {}", gitdir_file.display());
+        };
+        let checkout = if dotgit_path.file_name().is_some_and(|n| n == ".git") {
+            dotgit_path.parent().unwrap_or(&dotgit_path).to_path_buf()
+        } else {
+            dotgit_path
+        };
+        let resolved = resolve_existing_prefix(&checkout).unwrap_or_else(|| checkout.clone());
+        let inside_candidate = checkout.starts_with(candidate_root)
+            && resolved.starts_with(candidate_root);
+        if inside_candidate {
+            continue;
+        }
+        match std::fs::symlink_metadata(&resolved) {
+            Ok(_) => bail!(
+                "repo owns live external git worktree at {} (--force does not bypass archive safety — remove or prune external worktrees before deleting this repo)",
+                resolved.display()
+            ),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => bail!("cannot inspect external git worktree at {}: {e}", resolved.display()),
+        }
+    }
+    Ok(())
+}
+
 /// Inspect a regular `.git` file's `gitdir:` target relative to `candidate_root`:
-/// - `Ok(Some(target))` ONLY when the normalized + symlink-resolved target lies strictly INSIDE
-///   `candidate_root` AND either `target` itself or every git marker (`HEAD`, `objects`, `refs`,
-///   `commondir`) specifically returns `ErrorKind::NotFound` (disposable internal orphan/stub).
+/// - `Ok(Some(target))` ONLY when the normalized target lies strictly INSIDE `candidate_root`,
+///   no component along the path from `candidate_root` to `target` is a symlink (even a broken
+///   one), AND either `target` itself or every git marker (`HEAD`, `objects`, `refs`, `commondir`)
+///   specifically returns `ErrorKind::NotFound` (disposable internal orphan/stub).
 /// - `Err(...)` (fail closed) whenever an external target is missing or unreadable (moved/unmounted/
-///   deleted main repo or another folder removed in the same run), OR any non-`NotFound` I/O error
-///   (such as `PermissionDenied`) occurs while probing an internal target or its markers.
+///   deleted main repo or another folder removed in the same run), any path component is a symlink,
+///   or any non-`NotFound` I/O error (such as `PermissionDenied`) occurs while probing an internal
+///   target or its markers.
 /// - `Ok(None)` when `.git` is a directory or points to a present gitdir that should be inspected by git.
 fn check_internal_orphan_gitdir(dir: &Path, candidate_root: &Path) -> Result<Option<PathBuf>> {
     let dotgit = dir.join(".git");
@@ -2975,12 +3057,8 @@ fn check_internal_orphan_gitdir(dir: &Path, candidate_root: &Path) -> Result<Opt
     let Some(lexical) = normalize_lexical(dir, raw) else {
         bail!("invalid gitdir path '{raw}' in {}", dotgit.display());
     };
-    let resolved = resolve_existing_prefix(&lexical).unwrap_or_else(|| lexical.clone());
-    let inside_candidate = lexical.starts_with(candidate_root)
-        && lexical != candidate_root
-        && resolved.starts_with(candidate_root)
-        && resolved != candidate_root;
-    if !inside_candidate {
+    if !lexical.starts_with(candidate_root) || lexical == candidate_root {
+        let resolved = resolve_existing_prefix(&lexical).unwrap_or_else(|| lexical.clone());
         return match std::fs::symlink_metadata(&resolved) {
             Ok(_) => Ok(None),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => bail!(
@@ -2993,18 +3071,36 @@ fn check_internal_orphan_gitdir(dir: &Path, candidate_root: &Path) -> Result<Opt
             ),
         };
     }
-    match std::fs::symlink_metadata(&resolved) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Some(resolved)),
+    // Walk every component from `candidate_root` down to `lexical`: if any component is a symlink
+    // (including a broken symlink pointing outside the candidate), fail closed.
+    let mut cur = candidate_root.to_path_buf();
+    if let Ok(rel) = lexical.strip_prefix(candidate_root) {
+        for comp in rel.components() {
+            cur.push(comp);
+            match std::fs::symlink_metadata(&cur) {
+                Ok(m) if m.file_type().is_symlink() => bail!(
+                    "git worktree target {} traverses symlink {} (fail closed)",
+                    lexical.display(),
+                    cur.display()
+                ),
+                Ok(_) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
+                Err(e) => return Err(e.into()),
+            }
+        }
+    }
+    match std::fs::symlink_metadata(&lexical) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Some(lexical)),
         Err(e) => Err(e.into()),
         Ok(m) if m.is_dir() => {
             for entry in ["HEAD", "objects", "refs", "commondir"] {
-                match std::fs::symlink_metadata(resolved.join(entry)) {
+                match std::fs::symlink_metadata(lexical.join(entry)) {
                     Ok(_) => return Ok(None),
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
                     Err(e) => return Err(e.into()),
                 }
             }
-            Ok(Some(resolved))
+            Ok(Some(lexical))
         }
         Ok(_) => Ok(None),
     }
@@ -3209,10 +3305,11 @@ fn repo_rev_args(state: &GitRepoState) -> Vec<&'static str> {
     let mut args = Vec::new();
     if !state.is_linked_worktree {
         args.push("--branches");
-        // Only include `--tags` when no real network remote is configured: Git stores fetched
-        // upstream tags directly in `refs/tags/*` (#621), so passing `--tags` on network-backed
-        // repos/submodules produces needless bundles for upstream release tags across clean worktrees.
-        if !state.has_nonlocal_remote {
+        // Omit `--tags` ONLY for submodules (`.git/.../modules/...`), whose fetched upstream tags
+        // live directly in `refs/tags/*` (#621) and would otherwise produce needless bundles across
+        // clean worktrees. Standalone clones keep `--tags` even with a network remote so local-only
+        // tags are always archived.
+        if !state.is_submodule {
             args.push("--tags");
         }
     }
@@ -3263,9 +3360,9 @@ fn inspect_git_repo(repo: &Path, candidate_root: &Path) -> Result<GitRepoState> 
         return Ok(GitRepoState {
             orphan_gitdir: Some(orphan_gd),
             is_linked_worktree: false,
+            is_submodule: false,
             common_dir: PathBuf::new(),
             registered_worktree_common_dir: None,
-            has_nonlocal_remote: false,
             excluded_remote_refs: Vec::new(),
             local_remote_refs: Vec::new(),
             has_head: false,
@@ -3298,6 +3395,10 @@ fn inspect_git_repo(repo: &Path, candidate_root: &Path) -> Result<GitRepoState> 
     let canon_gd = gd.canonicalize().unwrap_or_else(|_| gd.clone());
     let canon_cd = cd.canonicalize().unwrap_or_else(|_| cd.clone());
     let is_linked_worktree = canon_gd != canon_cd;
+    let is_submodule = !is_linked_worktree && is_submodule_gitdir(repo, &canon_gd);
+    if !is_linked_worktree {
+        check_live_external_worktrees(&canon_gd, candidate_root)?;
+    }
     let registered_worktree_common_dir = if is_linked_worktree {
         std::fs::read_to_string(canon_gd.join("gitdir"))
             .ok()
@@ -3402,9 +3503,9 @@ fn inspect_git_repo(repo: &Path, candidate_root: &Path) -> Result<GitRepoState> 
     let mut state = GitRepoState {
         orphan_gitdir: None,
         is_linked_worktree,
+        is_submodule,
         common_dir: canon_cd,
         registered_worktree_common_dir,
-        has_nonlocal_remote,
         excluded_remote_refs,
         local_remote_refs,
         has_head,
@@ -7555,9 +7656,8 @@ mod tests {
         std::fs::write(flt_repo.join("f.txt"), "v2\n").unwrap();
         age_tree_days(&flt_dir, 5);
 
-        // 4. Nits A + B: 3 stacked stashes + ignored files note on a repo pushed to a real
-        //    non-local remote (`https://example.invalid/...`), plus confirming an upstream/off-branch
-        //    tag on a network-remote repo does NOT produce a needless bundle (R3 Nit 2).
+        // 4. Nits A + B + Blocker 1: 3 stacked stashes + local tag on a standalone clone with a
+        //    real non-local remote (`https://example.invalid/...`) + ignored files note.
         let bare = t.path().join("remote-nits.git");
         std::fs::create_dir_all(&bare).unwrap();
         git(&bare, &["init", "--bare", "-q", "-b", "main"]);
@@ -7571,13 +7671,14 @@ mod tests {
         git(&nits_repo, &["commit", "-q", "-m", "base"]);
         git(&nits_repo, &["push", "-q", "origin", "main"]);
         git(&nits_repo, &["remote", "set-url", "origin", "https://example.invalid/nits.git"]);
-        // Off-branch upstream tag on a network-remote repo must NOT trigger a needless main bundle.
+        // Off-branch local tag on a standalone clone with a network remote MUST be archived!
         let base_sha = git_out_ok(&nits_repo, &["rev-parse", "HEAD"]);
         git(&nits_repo, &["checkout", "-q", "--detach", &base_sha]);
-        std::fs::write(nits_repo.join("tagged.txt"), "upstream release tag\n").unwrap();
+        std::fs::write(nits_repo.join("tagged.txt"), "local tag on network-remote clone\n").unwrap();
         git(&nits_repo, &["add", "tagged.txt"]);
-        git(&nits_repo, &["commit", "-q", "-m", "upstream release tag commit"]);
-        git(&nits_repo, &["tag", "v-upstream-release"]);
+        git(&nits_repo, &["commit", "-q", "-m", "local tag commit"]);
+        let local_tag_sha = git_out_ok(&nits_repo, &["rev-parse", "HEAD"]);
+        git(&nits_repo, &["tag", "v-local-clone-tag"]);
         git(&nits_repo, &["checkout", "-q", "main"]);
         // Three stacked stashes (stash@{2} is oldest = "stash-0").
         for i in 0..3 {
@@ -7640,17 +7741,20 @@ mod tests {
         git(&tc_rest, &["apply", "--binary", tc_patch]);
         assert_eq!(std::fs::read_to_string(tc_rest.join("data.txt")).unwrap(), "real edited content\n");
 
-        // Verify ALL 3 stacked stashes were archived and restore cleanly, while the upstream tag
-        // on the network-remote repo did NOT create a needless main `.bundle`.
+        // Verify BOTH the standalone clone's local tag AND all 3 stacked stashes were archived and
+        // restore cleanly.
         let nits_rm = rep.removed.iter().find(|r| r.path.ends_with("stashes-tags-ignored")).unwrap();
-        assert!(
-            !nits_rm.archive.iter().any(|f| f.ends_with(".bundle") && !f.ends_with(".stashes.bundle")),
-            "upstream tag on network-remote repo must not create needless bundle: {:?}",
-            nits_rm.archive
-        );
+        let tag_bundle = nits_rm
+            .archive
+            .iter()
+            .find(|f| f.ends_with(".bundle") && !f.ends_with(".stashes.bundle"))
+            .unwrap();
         let stashes_bundle = nits_rm.archive.iter().find(|f| f.ends_with(".stashes.bundle")).unwrap();
         let nits_rest = t.path().join("rest-nits");
         git(t.path(), &["clone", "-q", bare.to_str().unwrap(), nits_rest.to_str().unwrap()]);
+        git(&nits_rest, &["fetch", "-q", tag_bundle, "refs/tags/v-local-clone-tag:refs/tags/v-local-clone-tag"]);
+        assert_eq!(git_out_ok(&nits_rest, &["rev-parse", "refs/tags/v-local-clone-tag"]), local_tag_sha);
+        assert_eq!(git_out_ok(&nits_rest, &["show", "refs/tags/v-local-clone-tag:tagged.txt"]), "local tag on network-remote clone");
         git(&nits_rest, &["fetch", "-q", stashes_bundle, "refs/stashes/*:refs/stashes/*"]);
         assert_eq!(git_out_ok(&nits_rest, &["show", "refs/stashes/0:work.txt"]), "stash-2");
         assert_eq!(git_out_ok(&nits_rest, &["show", "refs/stashes/1:work.txt"]), "stash-1");
@@ -7693,9 +7797,10 @@ mod tests {
         std::fs::rename(&moved_origin, &moved_elsewhere).unwrap();
         age_tree_days(&moved_build, 5);
 
-        // (b) Same-run GC dependency: `builds/aaa-origin/repo` is deleted first in the same run,
-        //     making `builds/zzz-wt/source`'s external target disappear mid-apply -> `zzz-wt` MUST
-        //     be kept fail-closed on TOCTOU recheck (never silently dropped as an orphan)!
+        // (b) Cross-folder worktree dependency: `builds/aaa-origin/repo` owns a live external
+        //     worktree at `builds/zzz-wt/source`. `aaa-origin` MUST be kept while `zzz-wt/source`
+        //     exists; `zzz-wt` archives & unregisters cleanly first, and on the next pass `aaa-origin`
+        //     becomes removable!
         let build_origin = ws.caches_dir.join("builds/aaa-origin");
         let origin_repo = build_origin.join("repo");
         std::fs::create_dir_all(&origin_repo).unwrap();
@@ -7710,6 +7815,13 @@ mod tests {
         std::fs::write(dep_wt.join("unsaved-dep.txt"), "must survive\n").unwrap();
         age_tree_days(&build_origin, 5);
         age_tree_days(&build_dependent, 5);
+
+        // (f) Broken symlink inside candidate along path to internal target -> KEPT fail-closed!
+        let sym_orphan_build = ws.caches_dir.join("builds/broken-symlink-orphan");
+        std::fs::create_dir_all(sym_orphan_build.join("wt")).unwrap();
+        std::os::unix::fs::symlink("/outside/nonexistent/target", sym_orphan_build.join("link")).unwrap();
+        std::fs::write(sym_orphan_build.join("wt/.git"), "gitdir: ../link/meta\n").unwrap();
+        age_tree_days(&sym_orphan_build, 5);
 
         // (c) Unreadable (`0000`) internal target strictly inside candidate -> PermissionDenied MUST
         //     fail closed (never collapsed to "no git data")!
@@ -7757,6 +7869,16 @@ mod tests {
             moved_c.live && moved_c.live_reasons.iter().any(|r| r.contains("missing outside candidate")),
             "{moved_c:?}"
         );
+        let origin_c = find("builds", "aaa-origin");
+        assert!(
+            origin_c.live && origin_c.live_reasons.iter().any(|r| r.contains("repo owns live external git worktree")),
+            "{origin_c:?}"
+        );
+        let sym_c = find("builds", "broken-symlink-orphan");
+        assert!(
+            sym_c.live && sym_c.live_reasons.iter().any(|r| r.contains("traverses symlink")),
+            "{sym_c:?}"
+        );
         if enforces_0000 {
             let unread_c = find("builds", "unreadable-internal");
             assert!(unread_c.live, "0000 internal gitdir must fail closed: {unread_c:?}");
@@ -7768,15 +7890,24 @@ mod tests {
         let rep = apply(&ws, &conn, "h", &["builds", "worktrees"], 24, &actor, &quiet()).unwrap();
         assert!(rep.failed.is_empty(), "{:?}", rep.failed);
 
-        // (a) moved-main-build kept intact; (b) aaa-origin removed, zzz-wt kept intact on TOCTOU recheck!
+        // Pass 1: `aaa-origin` stayed alive while `zzz-wt` archived its uncommitted file & unregistered cleanly.
         assert!(moved_wt.join("unsaved.txt").is_file(), "moved-main-build must remain intact");
-        assert!(!build_origin.exists(), "aaa-origin was self-contained and archived");
-        assert!(dep_wt.join("unsaved-dep.txt").is_file(), "zzz-wt whose origin disappeared mid-apply must remain intact");
+        assert!(build_origin.is_dir(), "aaa-origin must stay intact while zzz-wt existed");
+        assert!(!build_dependent.exists(), "zzz-wt archived and removed cleanly while aaa-origin lived");
+        assert!(rep.removed.iter().any(|r| r.path.ends_with("zzz-wt") && r.archive.iter().any(|f| f.ends_with(".patch"))));
+        assert!(sym_orphan_build.is_dir(), "broken symlink along internal orphan path must fail closed");
         assert!(top_moved_wt.join("dirty.txt").is_file(), "top-level moved worktree must stay intact in gc");
         assert!(top_pruned_wt.is_dir(), "top-level pruned worktree must stay intact in automated gc");
         if enforces_0000 {
             assert!(unread_build.is_dir(), "unreadable internal target must stay intact");
         }
+
+        // Pass 2: once `zzz-wt` is gone (and `aaa-origin` ages past the 24h window after git
+        // pruned `aaa-origin/repo/.git/worktrees/`), `aaa-origin` archives & removes cleanly.
+        age_tree_days(&build_origin, 5);
+        let rep2 = apply(&ws, &conn, "h", &["builds"], 24, &actor, &quiet()).unwrap();
+        assert!(rep2.failed.is_empty(), "{:?}", rep2.failed);
+        assert!(!build_origin.exists(), "aaa-origin should be archived & removed after external worktree is gone");
 
         // Restore permissions so TempDir cleanup succeeds cleanly.
         std::fs::set_permissions(&unread_gd, std::fs::Permissions::from_mode(0o700)).unwrap();
@@ -7907,5 +8038,142 @@ mod tests {
         git(&lt_rest, &["fetch", "-q", lt_bundle, "refs/tags/v-local-only:refs/tags/v-local-only"]);
         assert_eq!(git_out_ok(&lt_rest, &["rev-parse", "refs/tags/v-local-only"]), lt_tag_sha);
         assert_eq!(git_out_ok(&lt_rest, &["show", "refs/tags/v-local-only:tag.txt"]), "local-only tagged commit");
+    }
+
+    #[test]
+    fn test_item1362_r4_submodule_vs_clone_tags_and_external_worktree_guard() {
+        let _serial = one_at_a_time();
+        let (t, ws, conn) = scratch_ws(false);
+        let git_ok = |dir: &Path, args: &[&str]| -> String {
+            let o = Command::new("git")
+                .arg("-C")
+                .arg(dir)
+                .args(["-c", "user.name=t", "-c", "user.email=t@t", "-c", "protocol.file.allow=always"])
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(o.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&o.stderr));
+            String::from_utf8_lossy(&o.stdout).trim().to_string()
+        };
+
+        // --- Blocker 1: submodule upstream tags produce 0 bundles, while standalone clones with a
+        //     network remote DO report, bundle, and restore local-only tags (e.g. duel12-fable-wip-tip).
+        let sub_upstream = t.path().join("sub-upstream");
+        std::fs::create_dir_all(&sub_upstream).unwrap();
+        git_ok(&sub_upstream, &["init", "-q", "-b", "main"]);
+        std::fs::write(sub_upstream.join("s.txt"), "v1\n").unwrap();
+        git_ok(&sub_upstream, &["add", "s.txt"]);
+        git_ok(&sub_upstream, &["commit", "-q", "-m", "v1"]);
+        let sub_base = git_ok(&sub_upstream, &["rev-parse", "HEAD"]);
+        // Off-branch upstream release tag (like transformers/xgrammar).
+        git_ok(&sub_upstream, &["checkout", "-q", "--detach", &sub_base]);
+        std::fs::write(sub_upstream.join("rel.txt"), "release tag\n").unwrap();
+        git_ok(&sub_upstream, &["add", "rel.txt"]);
+        git_ok(&sub_upstream, &["commit", "-q", "-m", "release tag"]);
+        git_ok(&sub_upstream, &["tag", "v-upstream-release"]);
+        git_ok(&sub_upstream, &["checkout", "-q", "main"]);
+
+        // Superproject with submodule `third_party/sub`, both backed by network remote URLs.
+        let super_bare = t.path().join("super.git");
+        std::fs::create_dir_all(&super_bare).unwrap();
+        git_ok(&super_bare, &["init", "--bare", "-q", "-b", "dev"]);
+        git_ok(&ws.repo_root, &["init", "-q", "-b", "dev"]);
+        std::fs::write(ws.repo_root.join(".gitignore"), "peerswarm.state/\n").unwrap();
+        git_ok(&ws.repo_root, &["submodule", "add", "-q", sub_upstream.to_str().unwrap(), "third_party/sub"]);
+        git_ok(&ws.repo_root, &["add", ".gitignore"]);
+        git_ok(&ws.repo_root, &["commit", "-q", "-m", "add sub"]);
+        git_ok(&ws.repo_root, &["remote", "add", "origin", super_bare.to_str().unwrap()]);
+        git_ok(&ws.repo_root, &["push", "-q", "origin", "dev"]);
+        git_ok(&ws.repo_root, &["remote", "set-url", "origin", "https://example.invalid/super.git"]);
+
+        // Linked worktree with initialized submodule containing the upstream tag.
+        let sub_wt = ws.peers_dir.join("agy/tasks/wt-with-sub-tag");
+        std::fs::create_dir_all(sub_wt.parent().unwrap()).unwrap();
+        git_ok(&ws.repo_root, &["worktree", "add", "-q", "--detach", sub_wt.to_str().unwrap()]);
+        git_ok(&sub_wt, &["submodule", "update", "--init", "-q"]);
+        let wt_sub = sub_wt.join("third_party/sub");
+        git_ok(&wt_sub, &["fetch", "-q", "--tags", sub_upstream.to_str().unwrap()]);
+        git_ok(&wt_sub, &["remote", "set-url", "origin", "https://example.invalid/sub.git"]);
+        age_tree_days(&sub_wt, 5);
+
+        // Standalone clone with GitHub remote URL + off-branch local tag on an unpushed commit.
+        let clone_tag_build = ws.caches_dir.join("builds/clone-with-local-tag");
+        let clone_tag_repo = clone_tag_build.join("source");
+        std::fs::create_dir_all(clone_tag_repo.parent().unwrap()).unwrap();
+        git_ok(t.path(), &["clone", "-q", super_bare.to_str().unwrap(), clone_tag_repo.to_str().unwrap()]);
+        git_ok(&clone_tag_repo, &["remote", "set-url", "origin", "https://github.com/org/repo.git"]);
+        let clone_base = git_ok(&clone_tag_repo, &["rev-parse", "HEAD"]);
+        git_ok(&clone_tag_repo, &["checkout", "-q", "--detach", &clone_base]);
+        std::fs::write(clone_tag_repo.join("wip.txt"), "local tagged wip commits\n").unwrap();
+        git_ok(&clone_tag_repo, &["add", "wip.txt"]);
+        git_ok(&clone_tag_repo, &["commit", "-q", "-m", "local tagged wip"]);
+        let wip_tag_sha = git_ok(&clone_tag_repo, &["rev-parse", "HEAD"]);
+        git_ok(&clone_tag_repo, &["tag", "duel12-fable-wip-tip"]);
+        git_ok(&clone_tag_repo, &["checkout", "-q", "dev"]);
+        age_tree_days(&clone_tag_build, 5);
+
+        // --- Blocker 2: clone owning a live external detached-HEAD worktree with its own commit ---
+        let ext_owner_build = ws.caches_dir.join("builds/clone-with-ext-wt");
+        let ext_owner_repo = ext_owner_build.join("repo");
+        std::fs::create_dir_all(&ext_owner_repo).unwrap();
+        git_ok(&ext_owner_repo, &["init", "-q", "-b", "main"]);
+        std::fs::write(ext_owner_repo.join("a.txt"), "base\n").unwrap();
+        git_ok(&ext_owner_repo, &["add", "a.txt"]);
+        git_ok(&ext_owner_repo, &["commit", "-q", "-m", "base"]);
+        let external_wt = t.path().join("external-detached-wt");
+        git_ok(&ext_owner_repo, &["worktree", "add", "-q", "--detach", external_wt.to_str().unwrap()]);
+        std::fs::write(external_wt.join("detached.txt"), "detached commit only in owner\n").unwrap();
+        git_ok(&external_wt, &["add", "detached.txt"]);
+        git_ok(&external_wt, &["commit", "-q", "-m", "detached commit"]);
+        let detached_sha = git_ok(&external_wt, &["rev-parse", "HEAD"]);
+        age_tree_days(&ext_owner_build, 5);
+
+        let preview = plan(&ws, &conn, "h", &["worktrees", "builds"], 24, &quiet()).unwrap();
+        let find = |kind: &str, suffix: &str| {
+            preview.categories[kind].iter().find(|c| c.path.ends_with(suffix)).unwrap()
+        };
+
+        // Submodule upstream tag must NOT report unpushed commits.
+        let sub_wt_c = find("worktrees", "wt-with-sub-tag");
+        assert!(!sub_wt_c.live && !sub_wt_c.notes.iter().any(|n| n.contains("third_party/sub") && n.contains("unpushed")), "{sub_wt_c:?}");
+
+        // Standalone clone with network remote + local tag MUST report unpushed commits.
+        let clone_tag_c = find("builds", "clone-with-local-tag");
+        assert!(!clone_tag_c.live && clone_tag_c.notes.iter().any(|n| n.contains("unpushed commits")), "{clone_tag_c:?}");
+
+        // Clone owning live external worktree MUST be kept fail-closed!
+        let ext_c = find("builds", "clone-with-ext-wt");
+        assert!(
+            ext_c.live
+                && ext_c.live_reasons.iter().any(|r| r.contains("repo owns live external git worktree")
+                    && r.contains("external-detached-wt")),
+            "{ext_c:?}"
+        );
+
+        let actor = Actor::new(&ws, "agy", None).unwrap();
+        let rep = apply(&ws, &conn, "h", &["worktrees", "builds"], 24, &actor, &quiet()).unwrap();
+        assert!(rep.failed.is_empty(), "{:?}", rep.failed);
+        assert!(!sub_wt.exists() && !clone_tag_build.exists());
+        assert!(ext_owner_build.is_dir(), "clone owning live external worktree must stay intact");
+        assert_eq!(git_ok(&external_wt, &["rev-parse", "HEAD"]), detached_sha);
+
+        // Submodule worktree produced 0 archive bundles!
+        let sub_rm = rep.removed.iter().find(|r| r.path.ends_with("wt-with-sub-tag")).unwrap();
+        assert!(sub_rm.archive.is_empty(), "submodule upstream tag must produce 0 bundles: {:?}", sub_rm.archive);
+
+        // Standalone clone local tag bundled and restores cleanly on top of upstream!
+        let ct_rm = rep.removed.iter().find(|r| r.path.ends_with("clone-with-local-tag")).unwrap();
+        let ct_bundle = ct_rm.archive.iter().find(|f| f.ends_with(".bundle")).unwrap();
+        let ct_rest = t.path().join("rest-clone-tag");
+        git_ok(t.path(), &["clone", "-q", super_bare.to_str().unwrap(), ct_rest.to_str().unwrap()]);
+        git_ok(&ct_rest, &["fetch", "-q", ct_bundle, "refs/tags/duel12-fable-wip-tip:refs/tags/duel12-fable-wip-tip"]);
+        assert_eq!(git_ok(&ct_rest, &["rev-parse", "refs/tags/duel12-fable-wip-tip"]), wip_tag_sha);
+        assert_eq!(git_ok(&ct_rest, &["show", "refs/tags/duel12-fable-wip-tip:wip.txt"]), "local tagged wip commits");
+
+        // Once the external worktree is removed, `clone-with-ext-wt` becomes removable and archives cleanly.
+        std::fs::remove_dir_all(&external_wt).unwrap();
+        let rep2 = apply(&ws, &conn, "h", &["builds"], 24, &actor, &quiet()).unwrap();
+        assert!(rep2.failed.is_empty(), "{:?}", rep2.failed);
+        assert!(!ext_owner_build.exists(), "clone should be removable once external worktree is gone");
     }
 }
