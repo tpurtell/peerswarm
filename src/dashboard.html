@@ -6941,8 +6941,7 @@ function renderChat(toEnd) {
   const bar = $('chatBar');
   const dk = 'chat:' + peer;
   const barChanged = !typingIn(bar) && put('chatBar', `
-    <div class="chips" id="quickChips">${['Approved, go ahead.', 'Hold for now.', 'Explain more, please.', 'Status?'].map(t => `<button class="chip" data-act="chat-quick" data-text="${esc(t)}">${esc(t.replace(/[.,?]$/, '').replace(', please', ''))}</button>`).join('')}
-      ${cap('chat') ? '' : `<span style="flex:1 0 8px"></span><label class="sr" for="composePriority">Priority</label><select class="chip" id="composePriority" style="appearance:auto"><option value="high">high</option><option value="normal">normal</option><option value="urgent">urgent</option></select>`}</div>
+    ${cap('chat') ? '' : `<div class="chips"><label class="sr" for="composePriority">Priority</label><select class="chip" id="composePriority" style="appearance:auto"><option value="high">high</option><option value="normal">normal</option><option value="urgent">urgent</option></select></div>`}
     <div class="ask-reply"><label class="sr" for="composeBody">Message to ${esc(peer)}</label>
       ${cap('chat.attachments') ? `<button class="btn" data-act="chat-attach" aria-label="Attach a photo or a file" title="Attach a photo or a file" style="padding:0 12px"><svg class="ic"><use href="#i-clip"/></svg></button>` : ''}
       <textarea class="field" id="composeBody" rows="1" data-draft="${esc(dk)}" placeholder="Message ${esc(peer === 'all' ? 'all coordinators' : peer)}…">${esc(DRAFTS[dk] || '')}</textarea>
@@ -12353,7 +12352,6 @@ const ACT = {
   'peer-console'(d) { UI.pane = d.id; saveUI(); go('swarm', 'consoles'); },
   chat(d) { openChat(d.id || null); },
   'sys-toggle'(d) { sysToggle(d.id); },
-  'chat-quick'(d) { const ta = $('composeBody'); if (!ta) return; ta.value = (ta.value ? ta.value.replace(/\s*$/, ' ') : '') + d.text; saveDraft(ta.dataset.draft, ta.value); ta.focus(); },
   'chat-send'() { sendChat(); },
   'gh-open'(d) { openGhInbound(d.now); },
   'gh-set'(d) { ghSet(d.k, d.v); },

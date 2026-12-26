@@ -7837,6 +7837,7 @@ fn without_known_background_text(cli: &str, screen: &str) -> Option<String> {
                     let raw_parts: Vec<&str> = stripped.split('·').map(str::trim).collect();
                     let clipped_named_badge = stripped.chars().count() >= 74
                         && raw_parts.iter().any(|p| is_claude_named_pane_badge(p));
+                    let last_idx = raw_parts.len().saturating_sub(1);
                     out.push(
                         raw_parts
                             .into_iter()
@@ -7844,7 +7845,14 @@ fn without_known_background_text(cli: &str, screen: &str) -> Option<String> {
                             .filter(|&(i, piece)| {
                                 !count.is_match(piece)
                                     && !is_claude_named_pane_badge(piece)
-                                    && !(clipped_named_badge && piece.is_empty() && i > 0)
+                                    && !(clipped_named_badge
+                                        && i == last_idx
+                                        && i > 0
+                                        && (piece.is_empty()
+                                            || piece == "…"
+                                            || (piece.starts_with("← ")
+                                                && piece.ends_with('…')
+                                                && piece.len() <= "← 1 agent…".len())))
                             })
                             .map(|(_, piece)| piece)
                             .collect::<Vec<_>>()
@@ -7975,6 +7983,7 @@ fn claude_idle_with_helper_rows(below: &[&str]) -> Option<Vec<String>> {
     let width_clipped = mode_line.chars().count() >= 74;
     let clipped_tail_ok = |tail: &str| {
         tail.is_empty()
+            || tail == "…"
             || agent_re.is_match(tail)
             || (tail.starts_with("← ") && tail.ends_with('…') && tail.len() <= "← 1 agent…".len())
     };
@@ -10162,6 +10171,80 @@ esc to cancel                            Gemini 4 Neon · high · AI Credits: 88
         ] {
             assert!(usage_read_screen("claude", &bad).is_none(), "must refuse {why}:\n{bad}");
             assert!(!idle_footer_proven("claude", &bad), "idle_footer_proven must refuse {why}:\n{bad}");
+        }
+
+        // Exact live 80x50 idle Claude 2.1.354 screen where a named `⧉ <title>` badge leaves
+        // room for `· …` at column 78 (clipping `← 1 agent · ↓ to manage` to a lone `…` tail):
+        let claude_named_badge_ellipsis_tail = concat!(
+            "● The PeerSwarm test run for the removed quick replies is still going.\n",
+            "                                         ✔ Update installed · restart to apply\n",
+            "───────────────────────────────────────── cuteafd-claude 2026-12-19 (tpurtell) ─\n",
+            "❯\u{a0}\n",
+            "────────────────────────────────────────────────────────────────────────────────\n",
+            "  tj@raptor:/home/tj/Developer/cuteafd/peerswarm.state/peers/claude/main\n",
+            "  ⏵⏵ bypass permissions on · 15 background tasks · ⧉ FITQ 2.0 launch notes · …\n\n",
+            "  ● main\n",
+            "  ◯ claude           waiting on 3 shells · #1054 build kit-v8 low-bit duel k…\n",
+            "  ◯ general-purpose  Running CPU tests for pull r… 7h 24m 4s · ↓ 215.6k tokens\n",
+            "  ◯ general-purpose  waiting on 2 shells · #1128 INT8 decode default for Qwe…\n",
+            "  ◯ general-purpose  waiting on 1 shell · #1139 first serves of 3-4 code pac…\n",
+            "  ◯ general-purpose  waiting on 1 shell · #1146 same bits above 64 rows · si…\n",
+            "  ↓ 2 more\n",
+        );
+        assert!(
+            usage_read_screen("claude", claude_named_badge_ellipsis_tail).is_some(),
+            "live 80-col Claude idle screen with named `⧉` badge clipped to `· …` must pass usage_read_screen"
+        );
+        assert!(
+            !no_work_to_interrupt_proven(&conn_sw, "claude", "claude", claude_named_badge_ellipsis_tail).unwrap(),
+            "switch/relaunch must still refuse active helper rows with `· …` tail"
+        );
+        let claude_named_badge_ellipsis_plain = concat!(
+            "● Done.\n\n",
+            "✻ Worked for 1m 2s · done 4:40 AM\n",
+            "───────────────────────────────────────── cuteafd-claude 2026-12-19 (tpurtell) ─\n",
+            "❯\u{a0}\n",
+            "────────────────────────────────────────────────────────────────────────────────\n",
+            "  tj@raptor:/home/tj/Developer/cuteafd/peerswarm.state/peers/claude/main\n",
+            "  ⏵⏵ bypass permissions on (shift+tab to cycle) · ⧉ FITQ 2.0 launch notes · …\n",
+        );
+        assert!(
+            usage_read_screen("claude", claude_named_badge_ellipsis_plain).is_some(),
+            "plain idle Claude with width-clipped named `⧉` badge ending in `· …` must pass usage_read_screen"
+        );
+        // Safety negatives for `· …`: short (non-80-col) named badge, numeric `⧉ 13 · …`,
+        // or live spinner above prompt MUST still refuse!
+        for (why, bad) in [
+            (
+                "short named badge with ellipsis tail",
+                claude_named_badge_ellipsis_tail.replace(
+                    "⧉ FITQ 2.0 launch notes · …",
+                    "⧉ Short · …",
+                ),
+            ),
+            (
+                "numeric panes badge with ellipsis tail",
+                claude_named_badge_ellipsis_tail.replace(
+                    "⧉ FITQ 2.0 launch notes · …",
+                    "⧉ 13 · …",
+                ),
+            ),
+            (
+                "live spinner above named badge with ellipsis tail",
+                format!("✻ Churning… (12s · ↓ 3.1k tokens)\n{claude_named_badge_ellipsis_tail}"),
+            ),
+            (
+                "short plain named badge with ellipsis tail",
+                claude_named_badge_ellipsis_plain.replace(
+                    "⧉ FITQ 2.0 launch notes · …",
+                    "⧉ Short · …",
+                ),
+            ),
+        ] {
+            assert!(
+                usage_read_screen("claude", &bad).is_none(),
+                "must refuse {why}:\n{bad}"
+            );
         }
 
         // Real live 80x50 idle Claude 2.1.337 screen where a named `⧉ <title>…` badge fills
