@@ -7454,7 +7454,7 @@ mod tests {
         // Plan must report BOTH clones as having unpushed commits (local remote never counts as pushed!).
         let preview = plan(&ws, &conn, "h", &["builds"], 24, &quiet()).unwrap();
         for suffix in ["local-clone-same", "local-clone-extra"] {
-            let c = preview.categories["builds"].iter().find(|c| c.path.ends_with(suffix)).unwrap();
+            let c = preview.categories["builds"].iter().find(|c| c.path.ends_with(suffix)).unwrap_or_else(|| panic!("missing build in GC preview: {suffix}"));
             assert!(!c.live, "{c:?}");
             assert!(
                 c.notes.iter().any(|n| n.contains("unpushed commits")),
@@ -7694,7 +7694,7 @@ mod tests {
         GIT_ARCHIVE_MAX_DIRTY_BYTES_OVERRIDE.store(1024, Ordering::SeqCst);
 
         let preview = plan(&ws, &conn, "h", &["builds"], 24, &quiet()).unwrap();
-        let find = |suffix: &str| preview.categories["builds"].iter().find(|c| c.path.ends_with(suffix)).unwrap();
+        let find = |suffix: &str| preview.categories["builds"].iter().find(|c| c.path.ends_with(suffix)).unwrap_or_else(|| panic!("missing build in GC preview: {suffix}"));
 
         let huge_c = find("huge-dirty");
         assert!(
@@ -7956,15 +7956,15 @@ mod tests {
         let remote_only_sha = git_out_ok(&local_orig, &["rev-parse", "HEAD"]);
         git(&local_orig, &["checkout", "-q", "main"]);
 
-        // (a) Shallow clone with only a local origin -> KEPT fail-closed (shallow bundle can't fetch!).
+        // (a) Shallow clone with a rewritten local origin -> KEPT fail-closed (shallow bundle can't fetch!).
         let shallow_build = ws.caches_dir.join("builds/shallow-local");
         let shallow_repo = shallow_build.join("repo");
         std::fs::create_dir_all(shallow_repo.parent().unwrap()).unwrap();
         git(t.path(), &["clone", "-q", "--depth", "1", &format!("file://{}", local_orig.display()), shallow_repo.to_str().unwrap()]);
-        age_tree_days(&shallow_build, 5);
 
         // A network-looking URL does not make shallow history restorable.
         git(&shallow_repo, &["remote", "set-url", "origin", "git@alias:upstream.git"]);
+        age_tree_days(&shallow_build, 5);
 
         // #1365: tracking refs survive URL changes, including a branch absent from HEAD.
         let rewrites = [
@@ -8023,7 +8023,7 @@ mod tests {
         std::fs::remove_dir_all(&local_orig).unwrap();
 
         let preview = plan(&ws, &conn, "h", &["builds"], 24, &quiet()).unwrap();
-        let find = |suffix: &str| preview.categories["builds"].iter().find(|c| c.path.ends_with(suffix)).unwrap();
+        let find = |suffix: &str| preview.categories["builds"].iter().find(|c| c.path.ends_with(suffix)).unwrap_or_else(|| panic!("missing build in GC preview: {suffix}"));
 
         let sh_c = find("shallow-local");
         assert!(
