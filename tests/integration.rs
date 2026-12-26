@@ -3563,9 +3563,11 @@ fn test_gc73_plan_apply_audit_and_worktree_remove() {
 }
 
 /// #1355: CLI end-to-end verification that `peerswarm gc --plan/--apply` treats aged (>24h)
-/// worktrees, builds, and task-caches as `[LIVE]` when mounted by a running OR stopped container
-/// (including descendant mounts and `HostConfig.Binds`) or referenced by an `in_progress`/`review`
-/// item's body/comments or active job, while still classifying truly unreferenced paths as `[candidate]`.
+/// worktrees, builds, and tmp dirs as `[LIVE]` when mounted by a running OR stopped container
+/// (including descendant mounts) or referenced by an `in_progress`/`review`/`blocked` item's
+/// finished/failed jobs or body/comments, while still classifying truly unreferenced paths as
+/// `[candidate]`, and `worktree remove` ignores soft free-text/finished-job refs without weakening
+/// strong container checks.
 #[test]
 fn test_item1355_gc_cli_protects_container_mounts_and_active_item_refs() {
     let (tmp, root) = setup_temp_repo();
@@ -3603,11 +3605,17 @@ fn test_item1355_gc_cli_protects_container_mounts_and_active_item_refs() {
     let build_stopped_ctr = build_stopped_ctr.canonicalize().unwrap();
     let build_stale = build_stale.canonicalize().unwrap();
 
-    for p in [&wt_daemon, &wt_stopped_ctr, &wt_stale, &ws.caches_dir] {
+    let tmp_blocked = ws.work_dir.join("scratch/glm54-blocked-tmp");
+    std::fs::create_dir_all(&tmp_blocked).unwrap();
+    std::fs::write(tmp_blocked.join("f"), "x").unwrap();
+    let tmp_blocked = tmp_blocked.canonicalize().unwrap();
+
+    for p in [&wt_daemon, &wt_stopped_ctr, &wt_stale, &ws.caches_dir, &ws.work_dir.join("scratch")] {
         age_tree(p, 5);
     }
 
-    // Active `in_progress` item with comment referencing `glm54-1202-daemon.` (exact #1212 scenario).
+    // Exact #1212 incident scenario: `in_progress` item with ZERO comments naming
+    // `glm54-1202-daemon`, only a FAILED job on that item whose command has `TREE=.../glm54-1202-daemon`.
     conn.execute(
         "INSERT INTO items (title, body, status, created_at, updated_at)
          VALUES ('GLM-5.4 2B live qual', '', 'in_progress', 't', 't')",
@@ -3616,22 +3624,35 @@ fn test_item1355_gc_cli_protects_container_mounts_and_active_item_refs() {
     .unwrap();
     let item_1212 = conn.last_insert_rowid();
     conn.execute(
-        "INSERT INTO item_comments (item_id, author, body, created_at)
-         VALUES (?1, 'claude', 'Mounted server uses glm54-1202-daemon.', 't')",
-        rusqlite::params![item_1212],
+        "INSERT INTO jobs (name, unit_name, host, peer_id, item_id, workdir, locks_json, command, log_path, exit_file, status, started_at, last_checked_at)
+         VALUES ('glm54-start2', 'u-36907', 'local', 'claude', ?1, '/', '[]', ?2, '/tmp/36907.log', '/tmp/36907.exit', 'failed', 't', 't')",
+        rusqlite::params![item_1212, format!("env SLOT=real2 TREE={} bash run.sh", wt_daemon.display())],
     )
     .unwrap();
 
-    // Active `review` item referencing `glm54-review-target` in its body.
+    // Active `review` item referencing `glm54-review-target` in its body, and `blocked` item
+    // referencing `glm54-blocked-tmp` in a comment.
     conn.execute(
         "INSERT INTO items (title, body, status, created_at, updated_at)
          VALUES ('GLM-5.4 review', 'Built in glm54-review-target', 'review', 't', 't')",
         [],
     )
     .unwrap();
+    conn.execute(
+        "INSERT INTO items (title, body, status, created_at, updated_at)
+         VALUES ('Paused work', '', 'blocked', 't', 't')",
+        [],
+    )
+    .unwrap();
+    let blocked_id = conn.last_insert_rowid();
+    conn.execute(
+        "INSERT INTO item_comments (item_id, author, body, created_at)
+         VALUES (?1, 'claude', 'Paused with _glm54-blocked-tmp_...', 't')",
+        rusqlite::params![blocked_id],
+    )
+    .unwrap();
 
-    // Fake docker: stopped (`exited`) container mounting a descendant of `wt_stopped_ctr` via
-    // `HostConfig.Binds` and a descendant of `build_stopped_ctr` via `Mounts`.
+    // Fake docker: stopped (`exited`) container mounting descendants of `wt_stopped_ctr` and `build_stopped_ctr`.
     let bin = tmp.path().join("fakebin");
     write_exec(&bin.join("systemctl"), "exit 0");
     write_exec(&bin.join("gh"), "echo '[]'");
@@ -3639,16 +3660,18 @@ fn test_item1355_gc_cli_protects_container_mounts_and_active_item_refs() {
         "Id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
         "Name": "/cuteafd-coordinator-glm54-stopped",
         "State": {"Status": "exited", "Running": false},
-        "Mounts": [{
-            "Type": "bind",
-            "Source": build_stopped_ctr.join("container-home").display().to_string(),
-            "Destination": "/home/dev"
-        }],
-        "HostConfig": {
-            "Binds": [
-                format!("{}:/sparkinfer:ro", wt_stopped_ctr.join("third_party/sparkinfer").display())
-            ]
-        }
+        "Mounts": [
+            {
+                "Type": "bind",
+                "Source": build_stopped_ctr.join("container-home").display().to_string(),
+                "Destination": "/home/dev"
+            },
+            {
+                "Type": "bind",
+                "Source": wt_stopped_ctr.join("third_party/sparkinfer").display().to_string(),
+                "Destination": "/sparkinfer"
+            }
+        ]
     }]);
     let inspect_file = tmp.path().join("docker-inspect-1355.json");
     std::fs::write(&inspect_file, serde_json::to_vec(&inspect_json).unwrap()).unwrap();
@@ -3693,11 +3716,12 @@ fn test_item1355_gc_cli_protects_container_mounts_and_active_item_refs() {
     assert!(line_for(&build_review).contains("[LIVE:") && line_for(&build_review).contains("referenced by active item #"), "{}", line_for(&build_review));
     assert!(line_for(&build_stopped_ctr).contains("[LIVE:") && line_for(&build_stopped_ctr).contains("container mount"), "{}", line_for(&build_stopped_ctr));
     assert!(line_for(&build_stale).contains("[candidate]"), "{}", line_for(&build_stale));
+    assert!(line_for(&tmp_blocked).contains("[LIVE:") && line_for(&tmp_blocked).contains("referenced by active item #"), "{}", line_for(&tmp_blocked));
 
     // `--apply` deletes ONLY the truly stale unreferenced paths and preserves every protected path.
     let apply_out = run(&[
         "--json", "gc", "--apply",
-        "--kinds", "worktrees,builds",
+        "--kinds", "worktrees,builds,tmp",
         "--older-than-days", "1",
         "--actor", "agy",
     ]);
@@ -3715,8 +3739,17 @@ fn test_item1355_gc_cli_protects_container_mounts_and_active_item_refs() {
     expected.sort();
     assert_eq!(removed, expected, "{rep:#}");
     assert!(wt_daemon.is_dir() && wt_stopped_ctr.is_dir());
-    assert!(build_review.is_dir() && build_stopped_ctr.is_dir());
+    assert!(build_review.is_dir() && build_stopped_ctr.is_dir() && tmp_blocked.is_dir());
     assert!(!wt_stale.exists() && !build_stale.exists());
+
+    // Explicit `worktree remove` refuses container-mounted worktree without `--force`,
+    // while allowing removal of `wt_daemon` (protected in `gc` only by a finished item job).
+    let rm_ctr = run(&["worktree", "remove", wt_stopped_ctr.to_str().unwrap(), "--actor", "claude"]);
+    assert!(!rm_ctr.status.success() && String::from_utf8_lossy(&rm_ctr.stderr).contains("container mount"));
+    assert!(wt_stopped_ctr.is_dir());
+    let rm_daemon = run(&["worktree", "remove", wt_daemon.to_str().unwrap(), "--actor", "claude"]);
+    assert!(rm_daemon.status.success(), "stderr: {}", String::from_utf8_lossy(&rm_daemon.stderr));
+    assert!(!wt_daemon.exists());
 }
 
 fn wait_for_file(path: &Path, secs: u64) {

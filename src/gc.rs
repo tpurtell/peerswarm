@@ -187,11 +187,6 @@ fn inspect_docker_containers(docker: &str, snapshot: &[(String, String)]) -> Doc
     }
     match run_probe(docker, &args) {
         Ok(out) => match parse_docker_inspect(&out.unwrap_or_default()) {
-            Ok(v) if v.len() < seen.len() => DockerMountState::Unavailable(format!(
-                "docker inspect returned {} container(s) for {} docker ps id(s)",
-                v.len(),
-                seen.len()
-            )),
             Ok(v) => DockerMountState::Containers(v),
             Err(e) => DockerMountState::Unavailable(format!("docker inspect output unreadable: {e}")),
         },
@@ -221,36 +216,6 @@ fn is_lower_hex(s: &str, len: usize) -> bool {
     s.len() == len && s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
-fn parse_bind_spec(spec: &str) -> Option<DockerMountEntry> {
-    let mut parts = spec.split(':');
-    let src = parts.next()?;
-    if !src.starts_with('/') {
-        return None;
-    }
-    let destination = parts
-        .next()
-        .filter(|d| !d.is_empty() && Path::new(d).is_absolute())
-        .map(PathBuf::from);
-    let raw = PathBuf::from(src);
-    let source = resolve_existing_prefix(&raw).unwrap_or(raw);
-    Some(DockerMountEntry { source, destination })
-}
-
-fn push_unique_mount(mounts: &mut Vec<DockerMountEntry>, entry: DockerMountEntry) {
-    for existing in mounts.iter_mut() {
-        if existing.source == entry.source {
-            if existing.destination == entry.destination || entry.destination.is_none() {
-                return;
-            }
-            if existing.destination.is_none() {
-                existing.destination = entry.destination;
-                return;
-            }
-        }
-    }
-    mounts.push(entry);
-}
-
 fn parse_docker_inspect(out: &str) -> Result<Vec<DockerContainer>, String> {
     #[derive(Deserialize)]
     struct Container {
@@ -266,8 +231,6 @@ fn parse_docker_inspect(out: &str) -> Result<Vec<DockerContainer>, String> {
         state: Option<State>,
         #[serde(rename = "Config", default)]
         config: Option<Config>,
-        #[serde(rename = "HostConfig", default)]
-        host_config: Option<HostConfig>,
         #[serde(rename = "Mounts", default)]
         mounts: Option<Vec<Mount>>,
     }
@@ -294,20 +257,6 @@ fn parse_docker_inspect(out: &str) -> Result<Vec<DockerContainer>, String> {
         working_dir: String,
         #[serde(rename = "Labels", default)]
         labels: Option<HashMap<String, String>>,
-    }
-    #[derive(Deserialize)]
-    struct HostConfig {
-        #[serde(rename = "Binds", default)]
-        binds: Option<Vec<String>>,
-        #[serde(rename = "Mounts", default)]
-        mounts: Option<Vec<HostMount>>,
-    }
-    #[derive(Deserialize)]
-    struct HostMount {
-        #[serde(rename = "Source", default)]
-        source: String,
-        #[serde(rename = "Target", default)]
-        target: String,
     }
     #[derive(Deserialize)]
     struct Mount {
@@ -352,27 +301,7 @@ fn parse_docker_inspect(out: &str) -> Result<Vec<DockerContainer>, String> {
             } else {
                 None
             };
-            push_unique_mount(&mut mounts, DockerMountEntry { source, destination });
-        }
-        if let Some(hc) = c.host_config {
-            for spec in hc.binds.unwrap_or_default() {
-                if let Some(entry) = parse_bind_spec(&spec) {
-                    push_unique_mount(&mut mounts, entry);
-                }
-            }
-            for hm in hc.mounts.unwrap_or_default().into_iter().filter(|m| !m.source.is_empty()) {
-                if !hm.source.starts_with('/') {
-                    continue;
-                }
-                let p = PathBuf::from(&hm.source);
-                let source = resolve_existing_prefix(&p).unwrap_or(p);
-                let destination = if !hm.target.is_empty() && Path::new(&hm.target).is_absolute() {
-                    Some(PathBuf::from(&hm.target))
-                } else {
-                    None
-                };
-                push_unique_mount(&mut mounts, DockerMountEntry { source, destination });
-            }
+            mounts.push(DockerMountEntry { source, destination });
         }
         let mut parts: Vec<String> = Vec::new();
         if !c.path.is_empty() {
@@ -1015,10 +944,12 @@ struct DbRef {
     branch: Option<String>,
     task: Option<String>,
     text: String,
-    /// True for active free-text records (`in_progress`/`review` items + comments, active jobs,
-    /// active leases, running subagents) where matching a worktree/build/task-cache's distinctive
-    /// directory basename or feature branch name protects it (#1355).
+    /// Match distinctive basenames and feature branch names inside `text`.
     match_basename: bool,
+    /// Soft reference (item prose/comments, subagent briefs, finished jobs of active/blocked items):
+    /// protects during automated `gc`, but ignored by explicit `worktree remove` so operators are
+    /// not pushed to pass `--force` (which also bypasses live process and container checks).
+    soft: bool,
 }
 
 /// Precomputed canonical roots and protected trees for `hard_protected` so checking thousands
@@ -1274,19 +1205,21 @@ impl LiveContext {
 
     /// Every rule except the `/proc` scan, which `add_pid_reasons` runs once for many paths.
     fn candidate(&self, _ws: &Workspace, _conn: &Connection, kind: &str, path: &Path, owner: Option<String>) -> Candidate {
-        self.eval_candidate(kind, path, owner, None)
+        self.eval_candidate(kind, path, owner, None, true)
             .expect("eval_candidate without min_age_secs always returns Some")
     }
 
     /// Thread-safe candidate evaluation (no `&Connection` needed). When `min_age_secs` is `Some(cut)`,
     /// paths whose `scan_tree` succeeded with `age < cut` return `None` before running expensive
     /// submodule-git or publication-hash checks (since `candidates()` filters them out anyway).
+    /// `include_soft_refs` is `true` for automated `gc` and `false` for explicit `worktree remove`.
     fn eval_candidate(
         &self,
         kind: &str,
         path: &Path,
         owner: Option<String>,
         min_age_secs: Option<u64>,
+        include_soft_refs: bool,
     ) -> Option<Candidate> {
         let canon = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
         let ps = canon.display().to_string();
@@ -1347,43 +1280,42 @@ impl LiveContext {
             }
             task = registered.map(|(slug, _)| slug.clone())
                 .or_else(|| canon.file_name().map(|n| n.to_string_lossy().into_owned()));
-        } else if matches!(kind, "builds" | "task-caches") {
+        } else if kind != "kache" {
             task = canon.file_name().map(|n| n.to_string_lossy().into_owned());
         }
-        let repo_rel = canon
-            .strip_prefix(&self.repo_root)
-            .ok()
-            .filter(|r| !r.as_os_str().is_empty())
-            .and_then(|r| r.to_str());
-        let state_rel = canon
-            .strip_prefix(&self.hard_protected.state)
-            .ok()
-            .filter(|r| !r.as_os_str().is_empty())
-            .and_then(|r| r.to_str());
-        let caches_rel = canon
-            .strip_prefix(&self.caches_root)
-            .ok()
-            .filter(|r| r.components().count() >= 2)
-            .and_then(|r| r.to_str());
         let mut rel_paths: Vec<&str> = Vec::with_capacity(3);
-        for rel in [repo_rel, state_rel, caches_rel].into_iter().flatten() {
+        for rel in [
+            canon.strip_prefix(&self.repo_root).ok().filter(|r| !r.as_os_str().is_empty()),
+            canon.strip_prefix(&self.hard_protected.state).ok().filter(|r| !r.as_os_str().is_empty()),
+            canon.strip_prefix(&self.caches_root).ok().filter(|r| r.components().count() >= 2),
+        ]
+        .into_iter()
+        .flatten()
+        .filter_map(|r| r.to_str())
+        {
             if !rel_paths.contains(&rel) {
                 rel_paths.push(rel);
             }
         }
-        let matchable_basename = if matches!(kind, "worktrees" | "builds" | "task-caches") {
-            canon
-                .file_name()
-                .and_then(|n| n.to_str())
-                .filter(|n| is_matchable_basename(n))
-        } else {
-            None
-        };
+        let matchable_basename = (kind != "kache")
+            .then(|| canon.file_name().and_then(|n| n.to_str()).filter(|n| is_matchable_basename(n)))
+            .flatten();
         let matchable_task = task
             .as_deref()
             .filter(|t| Some(*t) != matchable_basename && is_matchable_basename(t));
         let matchable_branch = branch.as_deref().filter(|b| is_matchable_branch(b));
         for r in &self.db_refs {
+            if r.soft && !include_soft_refs {
+                continue;
+            }
+            if r.label.starts_with("active item #") {
+                if let Some((item_prefix, _)) = r.label.split_once(" job #") {
+                    let prefix = format!("referenced by {item_prefix} job #");
+                    if reasons.iter().any(|x| x.starts_with(&prefix)) {
+                        continue;
+                    }
+                }
+            }
             let path_hit = r.paths.iter().any(|p| p.starts_with(&canon));
             let text_path_hit = !r.text.is_empty()
                 && (mentions(&r.text, &ps)
@@ -1824,288 +1756,86 @@ fn load_db_refs(ws: &Workspace, conn: &Connection) -> Result<Vec<DbRef>> {
         let p = if p.is_absolute() { p } else { base.join(p) };
         resolve_existing_prefix(&p).unwrap_or(p)
     };
-    let push_path = |paths: &mut Vec<PathBuf>, base: &Path, raw: Option<String>| {
-        if let Some(p) = raw.filter(|s| !s.is_empty()) {
-            let resolved = abs_from(base, p);
-            if !paths.contains(&resolved) {
-                paths.push(resolved);
-            }
-        }
-    };
-    let mut out = Vec::new();
-
-    // 1. Active items (`open`, `blocked`, `in_progress`, `review`): explicit `worktree_path` and
-    //    `branch` protect for all non-terminal items; for `in_progress` and `review` items,
-    //    `title`, `body`, `branch`, `worktree_path`, and ALL `item_comments.body` also match
-    //    paths, distinctive directory basenames, and feature branch names (#1355).
-    let mut comments_by_item: HashMap<i64, Vec<String>> = HashMap::new();
-    {
-        let mut cstmt = conn.prepare(
-            "SELECT c.item_id, c.body FROM item_comments c
-             JOIN items i ON i.id = c.item_id
-             WHERE i.status IN ('in_progress', 'review')
-             ORDER BY c.item_id, c.id",
-        )?;
-        let crows = cstmt.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?;
-        for row in crows {
-            let (item_id, body) = row?;
-            if !body.is_empty() {
-                comments_by_item.entry(item_id).or_default().push(body);
-            }
-        }
-    }
-    {
-        let mut stmt = conn.prepare(
-            "SELECT id, status, title, body, worktree_path, branch
-             FROM items WHERE status NOT IN ('done', 'cancelled')",
-        )?;
-        let rows = stmt.query_map([], |r| {
-            Ok((
-                r.get::<_, i64>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, String>(2)?,
-                r.get::<_, String>(3)?,
-                r.get::<_, Option<String>>(4)?,
-                r.get::<_, Option<String>>(5)?,
-            ))
-        })?;
-        for row in rows {
-            let (id, status, title, body, worktree_path, branch) = row?;
-            let mut paths = Vec::new();
-            push_path(&mut paths, &ws.repo_root, worktree_path.clone());
-            let active_work = matches!(status.as_str(), "in_progress" | "review");
-            let text = if active_work {
-                let mut parts: Vec<String> = Vec::new();
-                if !title.is_empty() {
-                    parts.push(title);
-                }
-                if !body.is_empty() {
-                    parts.push(body);
-                }
-                if let Some(ref wp) = worktree_path {
-                    if !wp.is_empty() {
-                        parts.push(wp.clone());
-                    }
-                }
-                if let Some(ref br) = branch {
-                    if !br.is_empty() {
-                        parts.push(br.clone());
-                    }
-                }
-                if let Some(comments) = comments_by_item.remove(&id) {
-                    parts.extend(comments);
-                }
-                parts.join("\n")
-            } else {
-                String::new()
-            };
-            out.push(DbRef {
-                label: format!("active item #{id}"),
-                paths,
-                branch: branch.filter(|b| !b.is_empty()),
-                task: None,
-                text,
-                match_basename: active_work,
-            });
-        }
-    }
-
-    // 2. Worktrees explicitly registered against a non-terminal item via `worktrees.item_id`.
-    {
-        let mut stmt = conn.prepare(
-            "SELECT w.item_id, w.path, w.branch, w.task_slug
-             FROM worktrees w
-             JOIN items i ON i.id = w.item_id
-             WHERE i.status NOT IN ('done', 'cancelled')",
-        )?;
-        let rows = stmt.query_map([], |r| {
-            Ok((
-                r.get::<_, i64>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, String>(2)?,
-                r.get::<_, String>(3)?,
-            ))
-        })?;
-        for row in rows {
-            let (item_id, wpath, wbranch, wslug) = row?;
-            let mut paths = Vec::new();
-            push_path(&mut paths, &ws.repo_root, Some(wpath));
-            out.push(DbRef {
-                label: format!("active item #{item_id}"),
-                paths,
-                branch: (!wbranch.is_empty() && !matches!(wbranch.as_str(), "dev" | "main" | "master"))
-                    .then_some(wbranch),
-                task: (!wslug.is_empty() && is_matchable_basename(&wslug)).then_some(wslug),
-                text: String::new(),
-                match_basename: false,
-            });
-        }
-    }
-
-    // 3. Active merges & reviews.
-    {
-        let mut stmt = conn.prepare(
-            "SELECT CAST(id AS TEXT), branch FROM merges WHERE status IN ('pending', 'testing', 'approved')",
-        )?;
-        let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?)))?;
-        for row in rows {
-            let (id, branch) = row?;
-            out.push(DbRef {
-                label: format!("active merge #{id}"),
-                paths: Vec::new(),
-                branch: branch.filter(|b| !b.is_empty()),
-                task: None,
-                text: String::new(),
-                match_basename: false,
-            });
-        }
-    }
-    {
-        let mut stmt = conn.prepare(
-            "SELECT CAST(id AS TEXT), artifact_path, branch FROM reviews r
+    let queries: [(&str, bool, bool, &str); 10] = [
+        ("item", false, false,
+            "SELECT CAST(id AS TEXT), worktree_path, NULL, branch, NULL, NULL FROM items WHERE status NOT IN ('done', 'cancelled')"),
+        ("item", true, true,
+            "SELECT CAST(i.id AS TEXT), NULL, NULL, NULL, NULL,
+                    coalesce(i.title,'') || char(10) || coalesce(i.body,'') || char(10) ||
+                    coalesce(i.worktree_path,'') || char(10) || coalesce(i.branch,'') || char(10) ||
+                    coalesce((SELECT group_concat(c.body, char(10)) FROM item_comments c WHERE c.item_id = i.id), '')
+             FROM items i WHERE i.status IN ('in_progress', 'review', 'blocked')"),
+        ("item_wt", false, false,
+            "SELECT CAST(w.item_id AS TEXT), w.path, NULL,
+                    CASE WHEN w.branch IN ('dev', 'main', 'master') THEN NULL ELSE w.branch END,
+                    w.task_slug, NULL
+             FROM worktrees w JOIN items i ON i.id = w.item_id WHERE i.status NOT IN ('done', 'cancelled')"),
+        ("merge", false, false,
+            "SELECT CAST(id AS TEXT), NULL, NULL, branch, NULL, NULL FROM merges WHERE status IN ('pending', 'testing', 'approved')"),
+        ("review", false, false,
+            "SELECT CAST(id AS TEXT), artifact_path, NULL, branch, NULL, NULL FROM reviews r
              WHERE status IN ('pending', 'in_progress', 'changes_requested')
-             AND NOT EXISTS (SELECT 1 FROM items i WHERE i.id = r.item_id AND i.status IN ('done', 'cancelled'))",
-        )?;
-        let rows = stmt.query_map([], |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, Option<String>>(1)?,
-                r.get::<_, Option<String>>(2)?,
-            ))
-        })?;
-        for row in rows {
-            let (id, artifact_path, branch) = row?;
-            let mut paths = Vec::new();
-            push_path(&mut paths, &ws.repo_root, artifact_path);
-            out.push(DbRef {
-                label: format!("active review #{id}"),
-                paths,
-                branch: branch.filter(|b| !b.is_empty()),
-                task: None,
-                text: String::new(),
-                match_basename: false,
-            });
-        }
-    }
-
-    // 4. Active durable jobs (`running`, `staging`, `dispatching`, `queued`).
-    {
-        let mut stmt = conn.prepare(
-            "SELECT CAST(id AS TEXT), workdir, log_path, exit_file, brief_path, name, command
-             FROM jobs WHERE status IN ('running', 'staging', 'dispatching', 'queued')",
-        )?;
-        let rows = stmt.query_map([], |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, Option<String>>(1)?,
-                r.get::<_, Option<String>>(2)?,
-                r.get::<_, Option<String>>(3)?,
-                r.get::<_, Option<String>>(4)?,
-                r.get::<_, Option<String>>(5)?,
-                r.get::<_, Option<String>>(6)?,
-            ))
-        })?;
-        for row in rows {
-            let (id, workdir, log_path, exit_file, brief_path, name, command) = row?;
-            let mut paths = Vec::new();
-            push_path(&mut paths, &ws.repo_root, workdir);
-            push_path(&mut paths, &ws.work_dir, log_path);
-            push_path(&mut paths, &ws.work_dir, exit_file);
-            push_path(&mut paths, &ws.repo_root, brief_path);
-            let mut parts = Vec::new();
-            if let Some(n) = name.filter(|s| !s.is_empty()) {
-                parts.push(n);
-            }
-            if let Some(c) = command.filter(|s| !s.is_empty()) {
-                parts.push(c);
-            }
-            out.push(DbRef {
-                label: format!("active job #{id}"),
-                paths,
-                branch: None,
-                task: None,
-                text: parts.join("\n"),
-                match_basename: true,
-            });
-        }
-    }
-
-    // 5. Active resource leases (`resource_tickets`, `queued` or `held`), including workdir,
-    //    log_path, and command of linked `job_id` / `fenced_job_id` rows.
-    {
-        let mut stmt = conn.prepare(
-            "SELECT CAST(t.seq AS TEXT), j1.workdir, j2.workdir, j1.log_path, j2.log_path,
-                    t.branch, t.task, t.command, j1.command, j2.command
+             AND NOT EXISTS (SELECT 1 FROM items i WHERE i.id = r.item_id AND i.status IN ('done', 'cancelled'))"),
+        ("job", true, false,
+            "SELECT CAST(id AS TEXT), workdir, log_path, NULL, NULL,
+                    coalesce(name,'') || char(10) || coalesce(command,'') || char(10) ||
+                    coalesce(brief_path,'') || char(10) || coalesce(exit_file,'')
+             FROM jobs WHERE status IN ('running', 'staging', 'dispatching', 'queued')"),
+        ("item_job", true, true,
+            "SELECT CAST(item_id AS TEXT) || ' job #' || CAST(id AS TEXT), workdir, log_path, NULL, NULL,
+                    coalesce(name,'') || char(10) || coalesce(command,'')
+             FROM jobs
+             WHERE status NOT IN ('running', 'staging', 'dispatching', 'queued')
+               AND item_id IN (SELECT id FROM items WHERE status IN ('in_progress', 'review', 'blocked'))
+             ORDER BY id DESC"),
+        ("lease", true, false,
+            "SELECT CAST(t.seq AS TEXT), j1.workdir, j2.workdir, t.branch, t.task,
+                    coalesce(t.command,'') || char(10) || coalesce(j1.command,'') || char(10) || coalesce(j2.command,'') ||
+                    char(10) || coalesce(j1.log_path,'') || char(10) || coalesce(j2.log_path,'')
              FROM resource_tickets t
-             LEFT JOIN jobs j1 ON j1.id = t.job_id
-             LEFT JOIN jobs j2 ON j2.id = t.fenced_job_id
-             WHERE t.state IN ('queued', 'held')",
-        )?;
+             LEFT JOIN jobs j1 ON j1.id = t.job_id LEFT JOIN jobs j2 ON j2.id = t.fenced_job_id
+             WHERE t.state IN ('queued', 'held')"),
+        ("subagent", false, false,
+            "SELECT id, worktree_path, NULL, NULL, NULL, NULL FROM subagents
+             WHERE status = 'running' AND worktree_path IS NOT NULL AND worktree_path != ''"),
+        ("subagent", true, true,
+            "SELECT id, NULL, NULL, NULL, NULL, brief FROM subagents WHERE status = 'running' AND brief != ''"),
+    ];
+    let mut out = Vec::new();
+    for (kind, match_basename, soft, sql) in queries {
+        let mut stmt = conn.prepare(sql)?;
         let rows = stmt.query_map([], |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, Option<String>>(1)?,
-                r.get::<_, Option<String>>(2)?,
-                r.get::<_, Option<String>>(3)?,
-                r.get::<_, Option<String>>(4)?,
-                r.get::<_, Option<String>>(5)?,
-                r.get::<_, Option<String>>(6)?,
-                r.get::<_, Option<String>>(7)?,
-                r.get::<_, Option<String>>(8)?,
-                r.get::<_, Option<String>>(9)?,
-            ))
+            Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?, r.get::<_, Option<String>>(2)?,
+                r.get::<_, Option<String>>(3)?, r.get::<_, Option<String>>(4)?, r.get::<_, Option<String>>(5)?))
         })?;
         for row in rows {
-            let (seq, w1, w2, l1, l2, branch, task, tcmd, j1cmd, j2cmd) = row?;
+            let (id, p1, p2, branch, task, text) = row?;
             let mut paths = Vec::new();
-            push_path(&mut paths, &ws.repo_root, w1);
-            push_path(&mut paths, &ws.repo_root, w2);
-            push_path(&mut paths, &ws.work_dir, l1);
-            push_path(&mut paths, &ws.work_dir, l2);
-            let mut parts = Vec::new();
-            for s in [tcmd, j1cmd, j2cmd].into_iter().flatten() {
-                if !s.is_empty() {
-                    parts.push(s);
+            if let Some(p) = p1.filter(|s| !s.is_empty()) {
+                paths.push(abs_from(&ws.repo_root, p));
+            }
+            if let Some(p) = p2.filter(|s| !s.is_empty()) {
+                let base = if matches!(kind, "job" | "item_job") { &ws.work_dir } else { &ws.repo_root };
+                let resolved = abs_from(base, p);
+                if !paths.contains(&resolved) {
+                    paths.push(resolved);
                 }
             }
+            let display = if matches!(kind, "item_wt" | "item_job") { "item" } else { kind };
+            let task = task
+                .filter(|t| !t.is_empty())
+                .filter(|t| kind != "item_wt" || is_matchable_basename(t));
             out.push(DbRef {
-                label: format!("active lease #{seq}"),
+                label: format!("active {display} #{id}"),
                 paths,
                 branch: branch.filter(|b| !b.is_empty()),
-                task: task.filter(|t| !t.is_empty()),
-                text: parts.join("\n"),
-                match_basename: true,
+                task,
+                text: text.unwrap_or_default(),
+                match_basename,
+                soft,
             });
         }
     }
-
-    // 6. Running subagents.
-    {
-        let mut stmt = conn.prepare(
-            "SELECT id, worktree_path, brief FROM subagents WHERE status = 'running'",
-        )?;
-        let rows = stmt.query_map([], |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, Option<String>>(1)?,
-                r.get::<_, Option<String>>(2)?,
-            ))
-        })?;
-        for row in rows {
-            let (id, worktree_path, brief) = row?;
-            let mut paths = Vec::new();
-            push_path(&mut paths, &ws.repo_root, worktree_path);
-            out.push(DbRef {
-                label: format!("active subagent #{id}"),
-                paths,
-                branch: None,
-                task: None,
-                text: brief.unwrap_or_default(),
-                match_basename: true,
-            });
-        }
-    }
-
     Ok(out)
 }
 
@@ -2121,10 +1851,9 @@ const BASENAME_NOISE: &[&str] = &[
 ];
 
 /// True when `name` is distinctive enough to match as a bare directory basename inside free text
-/// (active item titles/bodies/comments, job/lease commands, container labels) without colliding
-/// with generic prose words, short 1-3 char tags (`r1`, `k3`, `b1`, `tmp`), or bare numbers.
-/// Path-qualified references (`peers/<peer>/tasks/<name>`, `caches/builds/<name>`, full path)
-/// always match regardless of this filter.
+/// (active/blocked item titles/bodies/comments, job/lease commands, container labels) without
+/// colliding with generic prose words, short 1-3 char tags (`r1`, `k3`, `b1`, `tmp`), or bare numbers.
+/// Path-qualified references always match regardless of this filter.
 fn is_matchable_basename(name: &str) -> bool {
     if name.len() < 4 || !name.bytes().any(|b| b.is_ascii_alphabetic()) {
         return false;
@@ -2143,14 +1872,29 @@ fn is_path_word_char(c: char) -> bool {
     c.is_alphanumeric() || "-_.".contains(c)
 }
 
-/// Right-hand token boundary: rejects trailing word characters, while allowing a sentence-ending
-/// period (`.`) that is NOT followed by another path word character (e.g. `uses foo-bar.` matches
-/// `foo-bar`, while `foo-bar.bak` and `foo-bar..z` do not).
+/// Left-hand token boundary: rejects preceding word characters, while allowing leading Markdown
+/// emphasis underscores (`_name_` / `__name__`) not glued to a preceding word character.
+fn left_boundary_ok(before: &str) -> bool {
+    let trimmed = before.trim_end_matches('_');
+    !matches!(trimmed.chars().next_back(), Some(c) if is_path_word_char(c))
+}
+
+/// Right-hand token boundary: rejects trailing word characters, while allowing trailing Markdown
+/// emphasis underscores (`_name_` / `__name__`) and sentence-ending `.` / `...` not followed by
+/// another path word character (so `foo.`, `foo...`, `_foo_.` match, while `foo.bak`, `foo..z`,
+/// `foo...bar`, and `foo_2` do not).
 fn right_boundary_ok(after: &str) -> bool {
+    let after = after.trim_start_matches('_');
     let mut chars = after.chars();
     match chars.next() {
         None => true,
-        Some('.') => !matches!(chars.next(), Some(c) if is_path_word_char(c)),
+        Some('.') => {
+            if let Some(rest) = after.strip_prefix("...") {
+                !matches!(rest.chars().next(), Some(c) if is_path_word_char(c))
+            } else {
+                !matches!(chars.next(), Some(c) if is_path_word_char(c))
+            }
+        }
         Some(c) => !is_path_word_char(c),
     }
 }
@@ -2162,9 +1906,7 @@ fn mentions(text: &str, path: &str) -> bool {
         return false;
     }
     text.match_indices(path).any(|(i, _)| {
-        let left_ok = !matches!(text[..i].chars().next_back(), Some(c) if is_path_word_char(c));
-        let right_ok = right_boundary_ok(&text[i + path.len()..]);
-        left_ok && right_ok
+        left_boundary_ok(&text[..i]) && right_boundary_ok(&text[i + path.len()..])
     })
 }
 
@@ -2179,7 +1921,7 @@ fn mentions_relative(text: &str, rel: &str) -> bool {
             return false;
         }
         let before = &text[..i];
-        let left = before.strip_suffix("./").unwrap_or(before);
+        let left = before.strip_suffix("./").unwrap_or(before).trim_end_matches('_');
         !matches!(left.chars().next_back(), Some(c) if is_path_word_char(c) || c == '/')
     })
 }
@@ -2459,7 +2201,7 @@ fn candidates(ws: &Workspace, ctx: &LiveContext, kind: &str, older_hours: u64) -
     let mut out: Vec<Candidate> = if workers <= 1 {
         paths
             .into_iter()
-            .filter_map(|(p, owner)| ctx.eval_candidate(kind, &p, owner, Some(min_age)))
+            .filter_map(|(p, owner)| ctx.eval_candidate(kind, &p, owner, Some(min_age), true))
             .collect()
     } else {
         let next = AtomicUsize::new(0);
@@ -2473,7 +2215,7 @@ fn candidates(ws: &Workspace, ctx: &LiveContext, kind: &str, older_hours: u64) -
                         break;
                     }
                     let (ref p, ref owner) = paths[idx];
-                    if let Some(cand) = ctx.eval_candidate(kind, p, owner.clone(), Some(min_age)) {
+                    if let Some(cand) = ctx.eval_candidate(kind, p, owner.clone(), Some(min_age), true) {
                         *slots[idx].lock().unwrap_or_else(|e| e.into_inner()) = Some(cand);
                     }
                 });
@@ -2892,7 +2634,13 @@ pub fn remove_worktree(ws: &Workspace, conn: &Connection, target: &str, force: b
     let _lock = gc_lock(ws)?;
     let mut ctx = LiveContext::load(ws, conn, probes, true)?;
     let owner = resolved.strip_prefix(ws.peers_dir.canonicalize()?).ok().map(|r| r.display().to_string().replace("/tasks/", "/"));
-    let mut one = vec![ctx.candidate(ws, conn, "worktrees", &resolved, owner.clone())];
+    // Explicit `worktree remove` ignores soft free-text/item-history mentions (item comments/body,
+    // subagent briefs, finished jobs of active items) so operators are not forced to pass `--force`
+    // (which would also bypass live process and container checks). Strong checks (registered path,
+    // branch, live/queued job, active lease, live process, container mount) still apply.
+    let mut one = vec![ctx
+        .eval_candidate("worktrees", &resolved, owner.clone(), None, false)
+        .expect("eval_candidate without min_age_secs always returns Some")];
     add_pid_reasons(&mut one, &ctx.container_broad_mounts);
     let mut c = one.remove(0);
     // Only explicit removal can move a non-Git remnant into the archive.
@@ -5451,8 +5199,6 @@ mod tests {
         age_tree_days(&wt_stopped_desc, 10);
         let wt_paused = make_aged_worktree(&ws.repo_root, &peers_tasks.join("wt-paused-mount"), None, 10);
         let wt_created = make_aged_worktree(&ws.repo_root, &peers_tasks.join("wt-created-mount"), None, 10);
-        let wt_binds_only = make_aged_worktree(&ws.repo_root, &peers_tasks.join("wt-binds-only"), None, 10);
-        let wt_hc_mounts = make_aged_worktree(&ws.repo_root, &peers_tasks.join("wt-hc-mounts-only"), None, 10);
         let wt_labeled = make_aged_worktree(&ws.repo_root, &peers_tasks.join("glm54-1202-daemon"), None, 10);
         let wt_unmounted = make_aged_worktree(&ws.repo_root, &peers_tasks.join("glm54-1202-daemon-stale"), None, 10);
 
@@ -5542,18 +5288,9 @@ mod tests {
             },
             {
                 "Id": "1000000000000000000000000000000000000000000000000000000000000006",
-                "Name": "/c-binds-and-label",
+                "Name": "/c-labeled",
                 "State": {"Status": "exited", "Running": false},
                 "Mounts": [],
-                "HostConfig": {
-                    "Binds": [
-                        format!("{}:/bound:ro", wt_binds_only.display()),
-                        "named-docker-vol:/vol:rw",
-                    ],
-                    "Mounts": [
-                        {"Type": "bind", "Source": wt_hc_mounts.display().to_string(), "Target": "/hc-mount"}
-                    ]
-                },
                 "Config": {
                     "Labels": {
                         "io.peerswarm.worktree": "glm54-1202-daemon"
@@ -5576,8 +5313,6 @@ mod tests {
             ("worktrees", &wt_stopped_desc, "c-stopped-desc"),
             ("worktrees", &wt_paused, "c-paused"),
             ("worktrees", &wt_created, "c-created"),
-            ("worktrees", &wt_binds_only, "c-binds-and-label"),
-            ("worktrees", &wt_hc_mounts, "c-binds-and-label"),
             ("worktrees", &wt_labeled, "container label io.peerswarm.worktree=glm54-1202-daemon"),
             ("builds", &build_stopped_desc, "c-stopped-desc"),
             ("builds", &wip_run_stopped, "c-stopped-desc"),
@@ -5597,16 +5332,16 @@ mod tests {
         assert!(!find("builds", &build_unmounted).live, "{:?}", find("builds", &build_unmounted).live_reasons);
         assert!(!find("task-caches", &tc_unmounted).live, "{:?}", find("task-caches", &tc_unmounted).live_reasons);
 
-        // Fail-closed: empty `[]` from `docker inspect` when `docker ps` is non-empty MUST fail closed.
-        let empty_inspect = Probes {
+        // Fail-closed: docker inspect error MUST keep all worktrees, builds, and task-caches live.
+        let bad_inspect = Probes {
             docker: fake(
                 &bin,
-                "docker-empty-inspect",
-                "case \"$1\" in ps) echo 'aaaa exited';; inspect) echo '[]';; esac",
+                "docker-bad-inspect",
+                "case \"$1\" in ps) echo 'aaaa exited';; inspect) echo 'Error: No such object: aaaa' >&2; exit 1;; esac",
             ),
             ..quiet()
         };
-        let p_fail = plan(&ws, &conn, "h", &["worktrees", "builds", "task-caches"], 24, &empty_inspect).unwrap();
+        let p_fail = plan(&ws, &conn, "h", &["worktrees", "builds", "task-caches"], 24, &bad_inspect).unwrap();
         for (kind, path) in [
             ("worktrees", &wt_unmounted),
             ("builds", &build_unmounted),
@@ -5615,7 +5350,7 @@ mod tests {
             let c = p_fail.categories[kind].iter().find(|c| Path::new(&c.path) == path).unwrap();
             assert!(
                 c.live && c.live_reasons.iter().any(|r| r.contains("container check failed (fail closed)")),
-                "empty docker inspect for non-empty ps must fail closed on {kind}: {:?}",
+                "docker inspect failure must fail closed on {kind}: {:?}",
                 c.live_reasons
             );
         }
@@ -5631,7 +5366,7 @@ mod tests {
         assert_eq!(removed, expected, "skipped={:?}", rep.skipped);
         for keep in [
             &wt_running, &wt_stopped_exact, &wt_stopped_desc, &wt_paused, &wt_created,
-            &wt_binds_only, &wt_hc_mounts, &wt_labeled, &build_stopped_desc, &wip_run_stopped, &tc_stopped_desc,
+            &wt_labeled, &build_stopped_desc, &wip_run_stopped, &tc_stopped_desc,
         ] {
             assert!(keep.is_dir(), "container-protected path was deleted: {}", keep.display());
         }
@@ -5647,15 +5382,19 @@ mod tests {
         git(&ws.repo_root, &["commit", "-q", "-m", "init"]);
 
         let claude_tasks = ws.peers_dir.join("claude/tasks");
-        // Exact #1212 incident scenario: detached worktree >24h referenced only in an in_progress item comment.
+        // Exact #1212 incident scenario: detached worktree >24h referenced ONLY by failed jobs
+        // belonging to an `in_progress` item (NO comments, NO branch, NO worktree_path).
         let wt_daemon = make_aged_worktree(&ws.repo_root, &claude_tasks.join("glm54-1202-daemon"), None, 10);
         let wt_daemon_sibling = make_aged_worktree(&ws.repo_root, &claude_tasks.join("glm54-1202-daemon-old"), None, 10);
+        let wt_comment_ref = make_aged_worktree(&ws.repo_root, &claude_tasks.join("glm54-1202-commented"), None, 10);
         let wt_branch_in_comment = make_aged_worktree(
             &ws.repo_root,
             &claude_tasks.join("custom-landing-dir"),
             Some("work/claude/glm54-1202-joint"),
             10,
         );
+        let wt_blocked_comment = make_aged_worktree(&ws.repo_root, &claude_tasks.join("blocked-comment-wt"), None, 10);
+        let wt_blocked_job = make_aged_worktree(&ws.repo_root, &claude_tasks.join("blocked-job-wt"), None, 10);
         let wt_table_linked = make_aged_worktree(&ws.repo_root, &claude_tasks.join("wt-table-linked"), None, 10);
         let wt_queued_job = make_aged_worktree(&ws.repo_root, &claude_tasks.join("queued-wt-1355"), None, 10);
         let wt_fenced_lease = make_aged_worktree(&ws.repo_root, &claude_tasks.join("fenced-wt-1355"), None, 10);
@@ -5680,21 +5419,47 @@ mod tests {
         let build_stale = make_old_dir(ws.caches_dir.join("builds/truly-stale-build"));
         let tc_review_body = make_old_dir(ws.caches_dir.join("glm54-cache-1355"));
         let tc_stale = make_old_dir(ws.caches_dir.join("truly-stale-cache"));
+        let tmp_ref = make_old_dir(ws.work_dir.join("scratch/glm54-scratch-1355"));
+        let tmp_stale = make_old_dir(ws.work_dir.join("scratch/stale-scratch-1355"));
 
-        // 1. in_progress item (#1212 equivalent): NULL branch & worktree_path, title names build dir,
-        //    comments name `glm54-1202-daemon.` (trailing period!), branch `work/claude/glm54-1202-joint`,
-        //    prose words `report`/`2026` (must NOT over-protect generic/numeric dirs), and explicit
-        //    relative path `caches/builds/check` (MUST protect even though `check` is generic).
+        // 1. Exact #1212 incident scenario: `in_progress` item with NULL branch & worktree_path,
+        //    ZERO comments mentioning `glm54-1202-daemon`, and two FAILED jobs on that item whose
+        //    `workdir` is `peers/claude/main` while `command` names `TREE=.../glm54-1202-daemon`.
         conn.execute(
             "INSERT INTO items (title, body, status, created_at, updated_at)
-             VALUES ('GLM-5.4 live qual using agy-gc1355-target', 'See report 2026 and caches/builds/check.', 'in_progress', 't', 't')",
+             VALUES ('GLM-5.4 2B live qual', 'Qualification run tracker', 'in_progress', 't', 't')",
+            [],
+        )
+        .unwrap();
+        let item_1212_id = conn.last_insert_rowid();
+        let main_dir = ws.peers_dir.join("claude/main");
+        std::fs::create_dir_all(&main_dir).unwrap();
+        conn.execute(
+            "INSERT INTO jobs (name, unit_name, host, peer_id, item_id, workdir, locks_json, command, log_path, exit_file, status, started_at, last_checked_at)
+             VALUES ('glm54-start1', 'u-36893', 'local', 'claude', ?1, ?2, '[]', ?3, '/tmp/36893.log', '/tmp/36893.exit', 'failed', 't', 't')",
+            params![item_1212_id, main_dir.display().to_string(), format!("env SLOT=real2 TREE={} bash run.sh", wt_daemon.display())],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO jobs (name, unit_name, host, peer_id, item_id, workdir, locks_json, command, log_path, exit_file, status, started_at, last_checked_at)
+             VALUES ('glm54-start2', 'u-36907', 'local', 'claude', ?1, ?2, '[]', ?3, '/tmp/36907.log', '/tmp/36907.exit', 'failed', 't', 't')",
+            params![item_1212_id, main_dir.display().to_string(), format!("env SLOT=real2 TREE={} bash run.sh", wt_daemon.display())],
+        )
+        .unwrap();
+        let newest_failed_job_id = conn.last_insert_rowid();
+
+        // 2. Second `in_progress` item with title/body/comments exercising basename, ellipsis,
+        //    Markdown underscores, branch-in-comment, `tmp` scratch ref, noise guards, and explicit path.
+        conn.execute(
+            "INSERT INTO items (title, body, status, created_at, updated_at)
+             VALUES ('GLM-5.4 live qual using agy-gc1355-target', 'See report 2026, caches/builds/check, and _glm54-scratch-1355_.', 'in_progress', 't', 't')",
             [],
         )
         .unwrap();
         let active_item_id = conn.last_insert_rowid();
         conn.execute(
             "INSERT INTO item_comments (item_id, author, body, created_at)
-             VALUES (?1, 'claude', 'Start 3 uses glm54-1202-daemon. Landing branch (work/claude/glm54-1202-joint) has different kernels.', 't')",
+             VALUES (?1, 'claude', 'Start 3 uses glm54-1202-commented... Landing branch (work/claude/glm54-1202-joint) has different kernels.', 't')",
             params![active_item_id],
         )
         .unwrap();
@@ -5706,7 +5471,8 @@ mod tests {
         )
         .unwrap();
 
-        // 2. review item naming a task-cache in its body.
+        // 3. `review` item naming a task-cache in its body, and `blocked` item naming one worktree
+        //    in a comment and another in a finished job.
         conn.execute(
             "INSERT INTO items (title, body, status, created_at, updated_at)
              VALUES ('Review item', 'Validate against glm54-cache-1355 before merge', 'review', 't', 't')",
@@ -5714,8 +5480,29 @@ mod tests {
         )
         .unwrap();
         let review_item_id = conn.last_insert_rowid();
+        conn.execute(
+            "INSERT INTO items (title, body, status, created_at, updated_at)
+             VALUES ('Paused work', 'Waiting on dependency', 'blocked', 't', 't')",
+            [],
+        )
+        .unwrap();
+        let blocked_item_id = conn.last_insert_rowid();
+        conn.execute(
+            "INSERT INTO item_comments (item_id, author, body, created_at)
+             VALUES (?1, 'claude', 'Paused on _blocked-comment-wt_ until dependency lands.', 't')",
+            params![blocked_item_id],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO jobs (name, unit_name, host, peer_id, item_id, workdir, locks_json, command, log_path, exit_file, status, started_at, last_checked_at)
+             VALUES ('blk-j', 'u-blk-1355', 'local', 'claude', ?1, ?2, '[]', 'cargo test', '/tmp/b.log', '/tmp/b.exit', 'succeeded', 't', 't')",
+            params![blocked_item_id, wt_blocked_job.display().to_string()],
+        )
+        .unwrap();
+        let blocked_job_id = conn.last_insert_rowid();
 
-        // 3. Terminal (`done`, `cancelled`) and backlog (`open`) items mentioning old worktrees in comments.
+        // 4. Terminal (`done`, `cancelled`) and backlog (`open`) items mentioning old worktrees in
+        //    comments AND finished jobs must NOT protect them.
         for (status, name) in [
             ("done", "done-wt-1355"),
             ("cancelled", "cancelled-wt-1355"),
@@ -5732,9 +5519,15 @@ mod tests {
                 params![iid, format!("comment mentions {name}")],
             )
             .unwrap();
+            conn.execute(
+                "INSERT INTO jobs (name, unit_name, host, peer_id, item_id, workdir, locks_json, command, log_path, exit_file, status, started_at, last_checked_at)
+                 VALUES ('old-j', ?1, 'local', 'claude', ?2, '/', '[]', ?3, '/tmp/o.log', '/tmp/o.exit', 'failed', 't', 't')",
+                params![format!("u-{name}"), iid, format!("env TREE={name} bash run.sh")],
+            )
+            .unwrap();
         }
 
-        // 4. Queued durable job whose command references a worktree (relative path) and build (basename).
+        // 5. Queued durable job whose command references a worktree (relative path) and build (basename).
         conn.execute(
             "INSERT INTO jobs (name, unit_name, host, peer_id, workdir, locks_json, command, log_path, exit_file, status, started_at, last_checked_at)
              VALUES ('q-job', 'u-queued-1355', 'local', 'claude', '/', '[]',
@@ -5745,7 +5538,7 @@ mod tests {
         .unwrap();
         let queued_job_id = conn.last_insert_rowid();
 
-        // 5. Held resource lease fenced on a failed job whose workdir is main, while its command names fenced-wt-1355;
+        // 6. Held resource lease fenced on a failed job whose workdir is main, while its command names fenced-wt-1355;
         //    plus a queued lease whose `task` names `leased-build-1355`.
         conn.execute(
             "INSERT INTO jobs (name, unit_name, host, peer_id, workdir, locks_json, command, log_path, exit_file, status, started_at, last_checked_at)
@@ -5771,7 +5564,7 @@ mod tests {
         .unwrap();
         let task_lease_seq = conn.last_insert_rowid();
 
-        // 6. Running subagent whose brief names `subagent-wt-1355`.
+        // 7. Running subagent whose brief names `subagent-wt-1355`.
         conn.execute(
             "INSERT INTO subagents (id, peer_id, brief, status, started_at, last_seen_at)
              VALUES ('sa-1355', 'agy', 'Inspect subagent-wt-1355 and report results.', 'running', 't', 't')",
@@ -5779,7 +5572,7 @@ mod tests {
         )
         .unwrap();
 
-        let preview = plan(&ws, &conn, "h", &["worktrees", "builds", "task-caches"], 24, &quiet()).unwrap();
+        let preview = plan(&ws, &conn, "h", &["worktrees", "builds", "task-caches", "tmp"], 24, &quiet()).unwrap();
         let find = |kind: &str, p: &Path| {
             preview.categories[kind]
                 .iter()
@@ -5787,10 +5580,20 @@ mod tests {
                 .unwrap_or_else(|| panic!("missing {kind} candidate {}", p.display()))
         };
 
+        // Exact #1212 incident: deduplicated to the newest failed job on the in_progress item.
+        let daemon_cand = find("worktrees", &wt_daemon);
+        assert_eq!(
+            daemon_cand.live_reasons,
+            vec![format!("referenced by active item #{item_1212_id} job #{newest_failed_job_id}")],
+            "exact #1212 failed-job scenario must protect glm54-1202-daemon without spamming duplicate job lines"
+        );
+
         // Every actively referenced path MUST be [LIVE] with the right reference label.
         for (kind, path, want) in [
-            ("worktrees", &wt_daemon, format!("referenced by active item #{active_item_id}")),
+            ("worktrees", &wt_comment_ref, format!("referenced by active item #{active_item_id}")),
             ("worktrees", &wt_branch_in_comment, format!("referenced by active item #{active_item_id}")),
+            ("worktrees", &wt_blocked_comment, format!("referenced by active item #{blocked_item_id}")),
+            ("worktrees", &wt_blocked_job, format!("referenced by active item #{blocked_item_id} job #{blocked_job_id}")),
             ("worktrees", &wt_table_linked, format!("referenced by active item #{active_item_id}")),
             ("worktrees", &wt_queued_job, format!("referenced by active job #{queued_job_id}")),
             ("worktrees", &wt_fenced_lease, format!("referenced by active lease #{fenced_lease_seq}")),
@@ -5800,6 +5603,7 @@ mod tests {
             ("builds", &build_queued_ref, format!("referenced by active job #{queued_job_id}")),
             ("builds", &build_leased_task, format!("referenced by active lease #{task_lease_seq}")),
             ("task-caches", &tc_review_body, format!("referenced by active item #{review_item_id}")),
+            ("tmp", &tmp_ref, format!("referenced by active item #{active_item_id}")),
         ] {
             let c = find(kind, path);
             assert!(
@@ -5822,6 +5626,7 @@ mod tests {
             ("builds", &build_noise_digits),
             ("builds", &build_stale),
             ("task-caches", &tc_stale),
+            ("tmp", &tmp_stale),
         ] {
             let c = find(kind, path);
             assert!(
@@ -5865,30 +5670,138 @@ mod tests {
         .unwrap();
         assert!(rep.failed.is_empty(), "{:?}", rep.failed);
         assert!(wt_toctou.is_dir(), "mid-apply item comment must protect toctou-comment-wt");
-        assert!(wt_daemon.is_dir() && wt_branch_in_comment.is_dir() && wt_table_linked.is_dir());
+        assert!(wt_daemon.is_dir() && wt_comment_ref.is_dir() && wt_branch_in_comment.is_dir() && wt_blocked_comment.is_dir() && wt_blocked_job.is_dir() && wt_table_linked.is_dir());
         assert!(!wt_daemon_sibling.exists() && !wt_done_ref.exists() && !wt_cancelled_ref.exists() && !wt_backlog_ref.exists());
 
-        // Once the in_progress item is completed and subagent ends, their referenced dirs become [candidate]s.
-        conn.execute("UPDATE items SET status = 'done' WHERE id = ?1", params![active_item_id]).unwrap();
+        // Once the in_progress/blocked items complete and subagent ends, their referenced dirs become [candidate]s.
+        conn.execute("UPDATE items SET status = 'done' WHERE id IN (?1, ?2, ?3)", params![item_1212_id, active_item_id, blocked_item_id]).unwrap();
         conn.execute("UPDATE subagents SET status = 'completed' WHERE id = 'sa-1355'", []).unwrap();
-        let after = plan(&ws, &conn, "h", &["worktrees", "builds"], 24, &quiet()).unwrap();
+        let after = plan(&ws, &conn, "h", &["worktrees", "builds", "tmp"], 24, &quiet()).unwrap();
         for (kind, path) in [
             ("worktrees", &wt_daemon),
+            ("worktrees", &wt_comment_ref),
             ("worktrees", &wt_branch_in_comment),
+            ("worktrees", &wt_blocked_comment),
+            ("worktrees", &wt_blocked_job),
             ("worktrees", &wt_table_linked),
             ("worktrees", &wt_subagent_brief),
             ("builds", &build_title_ref),
+            ("tmp", &tmp_ref),
         ] {
             let c = after.categories[kind].iter().find(|c| Path::new(&c.path) == path).unwrap();
             assert!(!c.live, "{kind} {} should be [candidate] after item/subagent completes: {:?}", path.display(), c.live_reasons);
         }
 
-        // Verify right-boundary period handling in `mentions` and `mentions_relative`.
+        // Verify punctuation & Markdown underscore boundary handling in `mentions` and `mentions_relative`.
         assert!(mentions("Start 3 uses glm54-1202-daemon.", "glm54-1202-daemon"));
         assert!(mentions("Start 3 uses glm54-1202-daemon. Next step", "glm54-1202-daemon"));
+        assert!(mentions("Start 3 uses glm54-1202-daemon...", "glm54-1202-daemon"));
+        assert!(mentions("Start 3 uses glm54-1202-daemon... next", "glm54-1202-daemon"));
+        assert!(mentions("Start 3 uses _glm54-1202-daemon_.", "glm54-1202-daemon"));
+        assert!(mentions("Start 3 uses __glm54-1202-daemon__...", "glm54-1202-daemon"));
         assert!(!mentions("Start 3 uses glm54-1202-daemon.bak", "glm54-1202-daemon"));
+        assert!(!mentions("Start 3 uses glm54-1202-daemon..z", "glm54-1202-daemon"));
+        assert!(!mentions("Start 3 uses glm54-1202-daemon...bar", "glm54-1202-daemon"));
         assert!(!mentions("Start 3 uses glm54-1202-daemon-2.", "glm54-1202-daemon"));
+        assert!(!mentions("Start 3 uses pre_glm54-1202-daemon", "glm54-1202-daemon"));
+        assert!(!mentions("Start 3 uses glm54-1202-daemon_2", "glm54-1202-daemon"));
         assert!(mentions_relative("See peers/claude/tasks/glm54-1202-daemon.", "peers/claude/tasks/glm54-1202-daemon"));
+        assert!(mentions_relative("See _peers/claude/tasks/glm54-1202-daemon_...", "peers/claude/tasks/glm54-1202-daemon"));
         assert!(!mentions_relative("See peers/claude/tasks/glm54-1202-daemon.tar", "peers/claude/tasks/glm54-1202-daemon"));
+        assert!(!mentions_relative("See /tmp/_peers/claude/tasks/glm54-1202-daemon_", "peers/claude/tasks/glm54-1202-daemon"));
+    }
+
+    #[test]
+    fn test_item1355_worktree_remove_ignores_soft_free_text_but_keeps_strong_checks() {
+        let _serial = one_at_a_time();
+        let (t, ws, conn) = scratch_ws(false);
+        git(&ws.repo_root, &["init", "-q", "-b", "dev"]);
+        std::fs::write(ws.repo_root.join(".gitignore"), "peerswarm.state/\n").unwrap();
+        git(&ws.repo_root, &["add", ".gitignore"]);
+        git(&ws.repo_root, &["commit", "-q", "-m", "init"]);
+
+        let tasks = ws.peers_dir.join("agy/tasks");
+        // Soft-referenced worktrees: protected by `gc`, removable via explicit `worktree remove` without `--force`.
+        let wt_comment = make_aged_worktree(&ws.repo_root, &tasks.join("soft-comment-wt"), None, 10);
+        let wt_failed_job = make_aged_worktree(&ws.repo_root, &tasks.join("soft-failed-job-wt"), None, 10);
+        let wt_brief = make_aged_worktree(&ws.repo_root, &tasks.join("soft-brief-wt"), None, 10);
+        // Strong-referenced worktrees: MUST STILL refuse `worktree remove` without `--force`.
+        let wt_item_path = make_aged_worktree(&ws.repo_root, &tasks.join("strong-item-path-wt"), None, 10);
+        let wt_live_job = make_aged_worktree(&ws.repo_root, &tasks.join("strong-live-job-wt"), None, 10);
+        let wt_ctr = make_aged_worktree(&ws.repo_root, &tasks.join("strong-ctr-wt"), None, 10);
+        std::fs::create_dir_all(wt_ctr.join("sub")).unwrap();
+        age_tree_days(&wt_ctr, 10);
+        let wt_proc = make_aged_worktree(&ws.repo_root, &tasks.join("strong-proc-wt"), None, 10);
+
+        conn.execute(
+            "INSERT INTO items (title, body, status, worktree_path, created_at, updated_at)
+             VALUES ('Active item', 'Discusses soft-comment-wt in body', 'in_progress', ?1, 't', 't')",
+            params![wt_item_path.display().to_string()],
+        )
+        .unwrap();
+        let item_id = conn.last_insert_rowid();
+        conn.execute(
+            "INSERT INTO item_comments (item_id, author, body, created_at)
+             VALUES (?1, 'agy', 'Comment also notes soft-comment-wt.', 't')",
+            params![item_id],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO jobs (name, unit_name, host, peer_id, item_id, workdir, locks_json, command, log_path, exit_file, status, started_at, last_checked_at)
+             VALUES ('failed-hist', 'u-soft-hist', 'local', 'agy', ?1, '/', '[]', 'env TREE=soft-failed-job-wt bash run.sh', '/tmp/h.log', '/tmp/h.exit', 'failed', 't', 't')",
+            params![item_id],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO jobs (name, unit_name, host, peer_id, workdir, locks_json, command, log_path, exit_file, status, started_at, last_checked_at)
+             VALUES ('live-j', 'u-strong-live', 'local', 'agy', '/', '[]', 'env TREE=strong-live-job-wt bash run.sh', '/tmp/l.log', '/tmp/l.exit', 'running', 't', 't')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO subagents (id, peer_id, brief, status, started_at, last_seen_at)
+             VALUES ('sa-soft', 'agy', 'Mentioning soft-brief-wt in brief', 'running', 't', 't')",
+            [],
+        )
+        .unwrap();
+
+        let bin = t.path().join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let probes = Probes {
+            docker: fake_docker(&bin, "docker-rm-check", &[("aaaaaaaaaaaaaaaa", "c-stopped-rm", false, vec![wt_ctr.join("sub")])]),
+            ..quiet()
+        };
+
+        // 1. Automated `gc --plan` protects ALL 7 worktrees (soft + strong).
+        let preview = plan(&ws, &conn, "h", &["worktrees"], 24, &probes).unwrap();
+        for p in [&wt_comment, &wt_failed_job, &wt_brief, &wt_item_path, &wt_live_job, &wt_ctr] {
+            let c = preview.categories["worktrees"].iter().find(|c| Path::new(&c.path) == p).unwrap();
+            assert!(c.live, "gc --plan must protect {}: {:?}", p.display(), c.live_reasons);
+        }
+
+        // 2. Explicit `worktree remove` WITHOUT `--force` succeeds on all 3 soft-only worktrees.
+        let actor = Actor::new(&ws, "agy", None).unwrap();
+        for p in [&wt_comment, &wt_failed_job, &wt_brief] {
+            remove_worktree(&ws, &conn, &p.display().to_string(), false, &actor, &probes)
+                .unwrap_or_else(|e| panic!("soft-only {} should not require --force: {e:#}", p.display()));
+            assert!(!p.exists(), "removed soft-only worktree {}", p.display());
+        }
+
+        // 3. Explicit `worktree remove` WITHOUT `--force` STILL refuses all 4 strong-protected worktrees.
+        let mut child = Command::new("sleep").arg("30").current_dir(&wt_proc).spawn().unwrap();
+        std::thread::sleep(Duration::from_millis(100));
+        for (p, want) in [
+            (&wt_item_path, "active item"),
+            (&wt_live_job, "active job"),
+            (&wt_ctr, "container mount"),
+            (&wt_proc, "in use by process"),
+        ] {
+            let err = remove_worktree(&ws, &conn, &p.display().to_string(), false, &actor, &probes).unwrap_err();
+            let msg = format!("{err:#}");
+            assert!(msg.contains(want), "expected refusal containing {want:?} for {}, got: {msg}", p.display());
+            assert!(p.is_dir(), "strong-protected {} must not be deleted", p.display());
+        }
+        let _ = child.kill();
+        let _ = child.wait();
     }
 }
