@@ -2885,10 +2885,8 @@ struct GitRepoState {
     /// Exact `(sha, refname)` pairs under `refs/remotes/*` belonging to non-local network remotes
     /// (excluded via `^<refname>` so exact remote boundaries like `"a"` vs `"a/b"` never collide).
     excluded_remote_refs: Vec<(String, String)>,
-    /// Exact `refname` entries under `refs/remotes/*` belonging to local or unconfigured remotes
-    /// (included as positive refs on standalone/private repos so branches fetched only from a local
-    /// origin are reported and archived).
-    local_remote_refs: Vec<String>,
+    /// All tracking refs in standalone repos, local/unconfigured ones in submodules.
+    preserved_remote_refs: Vec<String>,
     has_head: bool,
     /// All stash commits (`git rev-list -g refs/stash`) for standalone/private-gitdir repos.
     stash_shas: Vec<String>,
@@ -3317,7 +3315,7 @@ fn repo_rev_args(state: &GitRepoState) -> Vec<&'static str> {
 }
 
 /// Build the `--stdin` revision input for `git rev-list` and `git bundle create`: exact positive
-/// refs (`HEAD`, single `refs/stash`, local-remote refs on standalone/private repos) plus exact
+/// refs (`HEAD`, single `refs/stash`, preserved tracking refs) plus exact
 /// `^<refname>` exclusions for non-local network remote refs (immune to remote-prefix collisions
 /// like `"a"` vs `"a/b"` and never bounded by `ARG_MAX`).
 fn repo_rev_stdin(state: &GitRepoState) -> String {
@@ -3329,7 +3327,7 @@ fn repo_rev_stdin(state: &GitRepoState) -> String {
         if state.stash_shas.len() == 1 {
             buf.push_str("refs/stash\n");
         }
-        for r in &state.local_remote_refs {
+        for r in &state.preserved_remote_refs {
             buf.push_str(r);
             buf.push('\n');
         }
@@ -3345,7 +3343,7 @@ fn repo_rev_stdin(state: &GitRepoState) -> String {
 fn repo_has_positive_revs(state: &GitRepoState) -> bool {
     !repo_rev_args(state).is_empty()
         || state.has_head
-        || (!state.is_linked_worktree && (state.stash_shas.len() == 1 || !state.local_remote_refs.is_empty()))
+        || (!state.is_linked_worktree && (state.stash_shas.len() == 1 || !state.preserved_remote_refs.is_empty()))
 }
 
 fn verify_git_bundle(repo: &Path, bundle: &Path) -> Result<()> {
@@ -3364,7 +3362,7 @@ fn inspect_git_repo(repo: &Path, candidate_root: &Path) -> Result<GitRepoState> 
             common_dir: PathBuf::new(),
             registered_worktree_common_dir: None,
             excluded_remote_refs: Vec::new(),
-            local_remote_refs: Vec::new(),
+            preserved_remote_refs: Vec::new(),
             has_head: false,
             stash_shas: Vec::new(),
             has_unpushed: false,
@@ -3452,7 +3450,7 @@ fn inspect_git_repo(repo: &Path, candidate_root: &Path) -> Result<GitRepoState> 
     remote_names_by_len.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
 
     let mut excluded_remote_refs = Vec::new();
-    let mut local_remote_refs = Vec::new();
+    let mut preserved_remote_refs = Vec::new();
     let refs_out = String::from_utf8_lossy(&run_git_repo(
         repo,
         ["for-each-ref", "--format=%(objectname)\t%(refname)\t%(symref)", "refs/remotes"],
@@ -3473,10 +3471,13 @@ fn inspect_git_repo(repo: &Path, candidate_root: &Path) -> Result<GitRepoState> 
             .find(|&&r| tail.strip_prefix(r).is_some_and(|rest| rest.starts_with('/')))
             .and_then(|&r| remote_is_nonlocal.get(r).copied())
             .unwrap_or(false);
-        if matched_nonlocal {
+        // A standalone clone loses its entire object store. Tracking refs may predate
+        // set-url, resolve through insteadOf, or point back here via an SSH alias. Never
+        // subtract their history, and preserve even tips reachable only through those refs.
+        if (is_linked_worktree || is_submodule) && matched_nonlocal {
             excluded_remote_refs.push((sha.to_string(), refname.to_string()));
         } else {
-            local_remote_refs.push(refname.to_string());
+            preserved_remote_refs.push(refname.to_string());
         }
     }
 
@@ -3484,7 +3485,7 @@ fn inspect_git_repo(repo: &Path, candidate_root: &Path) -> Result<GitRepoState> 
     // passes `git bundle verify` yet fails on `git fetch` because shallow parent commits are absent.
     if is_shallow && (!has_nonlocal_remote || excluded_remote_refs.is_empty()) {
         bail!(
-            "shallow git repo without a non-local remote cannot be safely bundled (--force does not bypass archive safety — push/unshallow or remove manually)"
+            "shallow git repo without a trusted remote boundary cannot be safely bundled (--force does not bypass archive safety — unshallow or remove manually)"
         );
     }
 
@@ -3507,7 +3508,7 @@ fn inspect_git_repo(repo: &Path, candidate_root: &Path) -> Result<GitRepoState> 
         common_dir: canon_cd,
         registered_worktree_common_dir,
         excluded_remote_refs,
-        local_remote_refs,
+        preserved_remote_refs,
         has_head,
         stash_shas,
         has_unpushed: false,
@@ -7962,6 +7963,29 @@ mod tests {
         git(t.path(), &["clone", "-q", "--depth", "1", &format!("file://{}", local_orig.display()), shallow_repo.to_str().unwrap()]);
         age_tree_days(&shallow_build, 5);
 
+        // A network-looking URL does not make shallow history restorable.
+        git(&shallow_repo, &["remote", "set-url", "origin", "git@alias:upstream.git"]);
+
+        // #1365: tracking refs survive URL changes, including a branch absent from HEAD.
+        let rewrites = [
+            ("set-url", "https://example.invalid/project.git"),
+            ("instead-of", "https://example.invalid/rewrite.git"),
+            ("ssh-alias", "git@alias:project.git"),
+        ];
+        for (name, url) in rewrites {
+            let build = ws.caches_dir.join("builds").join(name);
+            let repo = build.join("source");
+            std::fs::create_dir_all(&build).unwrap();
+            if name == "instead-of" {
+                let rewrite = format!("url.{}.insteadOf={url}", local_orig.display());
+                git(t.path(), &["clone", "-q", "--config", &rewrite, url, repo.to_str().unwrap()]);
+            } else {
+                git(t.path(), &["clone", "-q", local_orig.to_str().unwrap(), repo.to_str().unwrap()]);
+                git(&repo, &["remote", "set-url", "origin", url]);
+            }
+            age_tree_days(&build, 5);
+        }
+
         // (b) Exact remote exclusion boundary ("a" non-local vs "a/b" local) + branch existing ONLY
         //     under local remote `refs/remotes/a/b/only-on-local-remote` (not on any local branch).
         let boundary_build = ws.caches_dir.join("builds/remote-boundary-and-local-branch");
@@ -8004,7 +8028,7 @@ mod tests {
         let sh_c = find("shallow-local");
         assert!(
             sh_c.live
-                && sh_c.live_reasons.iter().any(|r| r.contains("shallow git repo without a non-local remote")
+                && sh_c.live_reasons.iter().any(|r| r.contains("shallow git repo without a trusted remote boundary")
                     && r.contains("--force does not bypass archive safety")),
             "{sh_c:?}"
         );
@@ -8019,6 +8043,18 @@ mod tests {
         assert!(rep.failed.is_empty(), "{:?}", rep.failed);
         assert!(shallow_build.is_dir(), "shallow repo without network remote must stay intact");
         assert!(!boundary_build.exists() && !local_tag_build.exists());
+
+        // Restore from each bundle alone, with neither the original nor a prerequisite clone.
+        for (name, _) in rewrites {
+            assert!(!ws.caches_dir.join("builds").join(name).exists());
+            let removed = rep.removed.iter().find(|r| r.path.ends_with(name)).unwrap();
+            let bundle = removed.archive.iter().find(|f| f.ends_with(".bundle")).unwrap();
+            let restore = t.path().join(format!("restore-{name}"));
+            git(t.path(), &["init", "-q", restore.to_str().unwrap()]);
+            git(&restore, &["fetch", "-q", bundle, "HEAD", "refs/remotes/origin/only-on-local-remote:refs/heads/recovered"]);
+            assert_eq!(git_out_ok(&restore, &["rev-parse", "FETCH_HEAD"]), main_sha);
+            assert_eq!(git_out_ok(&restore, &["rev-parse", "recovered"]), remote_only_sha);
+        }
 
         // Restore `refs/remotes/a/b/only-on-local-remote` on top of a clone having only `main`.
         let bd_rm = rep.removed.iter().find(|r| r.path.ends_with("remote-boundary-and-local-branch")).unwrap();
