@@ -13,7 +13,7 @@ use chrono::{DateTime, Utc};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::Serialize;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -29,6 +29,12 @@ const JOB_SELECT_COLS: &str = "id, name, unit_name, host, peer_id, item_id, work
                 remote_units_dir, retried_from_job_id";
 
 const EXIT_REMOTE_CLAIM_FENCED: i32 = 85;
+const EXIT_SIGKILL: i64 = 137;
+const OOMD_JOURNAL_TIMEOUT: Duration = Duration::from_secs(2);
+const OOMD_JOURNAL_MAX_BYTES: usize = 64 * 1024;
+const OOMD_MAX_LINES: usize = 4;
+const OOMD_MAX_LINE_LEN: usize = 400;
+const OOMD_NON137_LOOKBACK_SECS: i64 = 90;
 const REMOTE_EXEC_BUSY_MAX_RETRIES: u32 = 16;
 const REMOTE_EXEC_BUSY_MAX_WAIT: Duration = Duration::from_secs(30);
 const TERMINAL_NOTIFY_BUSY_MAX_RETRIES: u32 = 8;
@@ -4545,12 +4551,231 @@ fn ungranted_lease_history(conn: &Connection, rec: &JobRecord) -> bool {
     .unwrap_or(false)
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct OomdKillDiagnostic {
+    summary: String,
+    oomd_lines: Vec<String>,
+}
+
+fn is_sigkill_exit(exit_code: i64) -> bool {
+    exit_code == EXIT_SIGKILL || exit_code == -9
+}
+
+fn truncate_single_line(raw: &str, max_chars: usize) -> String {
+    let cleaned = raw.trim().replace(['\r', '\n'], " ");
+    let mut out = String::new();
+    for (idx, ch) in cleaned.chars().enumerate() {
+        if idx >= max_chars {
+            break;
+        }
+        out.push(ch);
+    }
+    out
+}
+
+fn parse_oomd_kill_lines(
+    raw: &str,
+    unit_name: &str,
+    limit: usize,
+    include_any_kill: bool,
+) -> Vec<String> {
+    if limit == 0 {
+        return Vec::new();
+    }
+    let kills: Vec<String> = raw
+        .lines()
+        .filter(|line| line.contains("Killed "))
+        .map(|line| truncate_single_line(line, OOMD_MAX_LINE_LEN))
+        .filter(|line| !line.is_empty())
+        .collect();
+    if kills.is_empty() {
+        return Vec::new();
+    }
+    if !unit_name.is_empty() {
+        let exact: Vec<String> = kills
+            .iter()
+            .filter(|line| line.contains(unit_name))
+            .cloned()
+            .collect();
+        if !exact.is_empty() {
+            let start = exact.len().saturating_sub(limit);
+            return exact[start..].to_vec();
+        }
+    }
+    let container_kills: Vec<String> = kills
+        .iter()
+        .filter(|line| line.contains("docker-") || line.contains("cuteafd-containers.slice"))
+        .cloned()
+        .collect();
+    if !container_kills.is_empty() {
+        let start = container_kills.len().saturating_sub(limit);
+        return container_kills[start..].to_vec();
+    }
+    if include_any_kill {
+        let start = kills.len().saturating_sub(limit);
+        return kills[start..].to_vec();
+    }
+    Vec::new()
+}
+
+fn oomd_query_window(started_at: &str, finished_at: &str, exit_code: i64) -> Option<(i64, i64)> {
+    let started_dt = DateTime::parse_from_rfc3339(started_at).ok()?;
+    let finished_dt = DateTime::parse_from_rfc3339(finished_at).ok()?;
+    let end_epoch = finished_dt.timestamp().saturating_add(5);
+    let base_start = started_dt.timestamp().saturating_sub(2).max(0);
+    let start_epoch = if is_sigkill_exit(exit_code) {
+        base_start
+    } else {
+        base_start.max(
+            finished_dt
+                .timestamp()
+                .saturating_sub(OOMD_NON137_LOOKBACK_SECS)
+                .max(0),
+        )
+    };
+    let end_epoch = end_epoch.max(start_epoch.saturating_add(1));
+    Some((start_epoch, end_epoch))
+}
+
+fn query_local_oomd_journal_with_bin(
+    journalctl_bin: &str,
+    since_epoch: i64,
+    until_epoch: i64,
+    deadline: Instant,
+) -> Option<String> {
+    if Instant::now() >= deadline {
+        return None;
+    }
+    let since_arg = format!("@{}", since_epoch.max(0));
+    let until_arg = format!("@{}", until_epoch.max(since_epoch.saturating_add(1)));
+    let mut cmd = Command::new(journalctl_bin);
+    cmd.args([
+        "-u",
+        "systemd-oomd",
+        "--since",
+        &since_arg,
+        "--until",
+        &until_arg,
+        "--no-pager",
+        "-o",
+        "short-iso",
+    ])
+    .stdin(Stdio::null())
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped());
+    unsafe {
+        cmd.pre_exec(|| {
+            libc::setpgid(0, 0);
+            Ok(())
+        });
+    }
+    let child = cmd.spawn().ok()?;
+    let pgid = child.id() as i32;
+    match wait_child_with_output_bounded_inner(
+        child,
+        pgid,
+        deadline,
+        Duration::from_millis(50),
+        Duration::from_millis(25),
+        Some(OOMD_JOURNAL_MAX_BYTES),
+        None,
+        true,
+        false,
+    ) {
+        BoundedSshOutcome::Output(out) if out.status.success() => {
+            Some(String::from_utf8_lossy(&out.stdout).into_owned())
+        }
+        _ => None,
+    }
+}
+
+fn build_oomd_kill_diagnostic<F>(
+    rec: &JobRecord,
+    exit_code: i64,
+    finished_at: &str,
+    probe: F,
+) -> Option<OomdKillDiagnostic>
+where
+    F: FnOnce(i64, i64) -> Option<String>,
+{
+    if exit_code == 0 || rec.cancel_requested || effective_exec_mode(rec) != "local" {
+        return None;
+    }
+    let sigkill = is_sigkill_exit(exit_code);
+    let oomd_lines = oomd_query_window(&rec.started_at, finished_at, exit_code)
+        .and_then(|(since, until)| probe(since, until))
+        .map(|raw| parse_oomd_kill_lines(&raw, &rec.unit_name, OOMD_MAX_LINES, sigkill))
+        .unwrap_or_default();
+
+    if sigkill {
+        let summary = if !oomd_lines.is_empty() {
+            format!("exited with {exit_code} (SIGKILL; systemd-oomd kill observed)")
+        } else {
+            format!(
+                "exited with {exit_code} (SIGKILL; OOM or external kill; no matching systemd-oomd entry)"
+            )
+        };
+        Some(OomdKillDiagnostic {
+            summary,
+            oomd_lines,
+        })
+    } else if !oomd_lines.is_empty() {
+        Some(OomdKillDiagnostic {
+            summary: format!(
+                "exited with {exit_code} while systemd-oomd killed a container during the job exit window (a wrapper may have masked exit 137)"
+            ),
+            oomd_lines,
+        })
+    } else {
+        None
+    }
+}
+
+fn append_job_oom_diagnostic_log(ws: &Workspace, rec: &JobRecord, diag: &OomdKillDiagnostic) {
+    let Some(path) = resolve_local_log_path(ws, rec) else {
+        return;
+    };
+    if !path
+        .symlink_metadata()
+        .map(|m| m.file_type().is_file())
+        .unwrap_or(false)
+    {
+        return;
+    }
+    let Ok(mut file) = std::fs::OpenOptions::new().append(true).open(&path) else {
+        return;
+    };
+    let _ = writeln!(
+        file,
+        "[peerswarm-job #{} {}] diagnostic: {}",
+        rec.id, rec.unit_name, diag.summary
+    );
+    for line in &diag.oomd_lines {
+        let _ = writeln!(
+            file,
+            "[peerswarm-job #{} {}] systemd-oomd: {}",
+            rec.id, rec.unit_name, line
+        );
+    }
+}
+
 fn emit_job_terminal_notifications(
     ws: &Workspace,
     conn: &Connection,
     rec: &JobRecord,
     status: &str,
     exit_code: i64,
+) -> Result<()> {
+    emit_job_terminal_notifications_with_diag(ws, conn, rec, status, exit_code, None)
+}
+
+fn emit_job_terminal_notifications_with_diag(
+    ws: &Workspace,
+    conn: &Connection,
+    rec: &JobRecord,
+    status: &str,
+    exit_code: i64,
+    oomd_diag: Option<&OomdKillDiagnostic>,
 ) -> Result<()> {
     let event_kind = match status {
         "succeeded" => "job.succeeded",
@@ -4562,7 +4787,7 @@ fn emit_job_terminal_notifications(
         "Job #{} '{}' {} (exit={})",
         rec.id, rec.name, status, exit_code
     );
-    let event_details = serde_json::json!({
+    let mut event_details = serde_json::json!({
         "job_id": rec.id,
         "name": rec.name,
         "host": rec.host,
@@ -4570,6 +4795,17 @@ fn emit_job_terminal_notifications(
         "status": status,
         "log_path": rec.log_path,
     });
+    if let Some(diag) = oomd_diag {
+        if let Some(obj) = event_details.as_object_mut() {
+            obj.insert(
+                "oom_diagnostic".to_string(),
+                serde_json::Value::String(diag.summary.clone()),
+            );
+            if !diag.oomd_lines.is_empty() {
+                obj.insert("oomd_kills".to_string(), serde_json::json!(diag.oomd_lines));
+            }
+        }
+    }
     retry_terminal_notify_write(conn, || {
         log_event(conn, event_kind, actor, &event_summary, Some(&event_details))
     })?;
@@ -4596,6 +4832,16 @@ fn emit_job_terminal_notifications(
             && ungranted_lease_history(conn, rec)
         {
             format!("{body}\nExit 75 can indicate lease wait expiry; check the log for the resource timeout diagnostic and effective wait. For a confirmed expiry of a job with --locks, choose a longer --wait if needed and explicitly resubmit (no automatic retry).")
+        } else {
+            body
+        };
+        let body = if let Some(diag) = oomd_diag {
+            let mut out = format!("{body}\nDiagnostic: {}", diag.summary);
+            for line in &diag.oomd_lines {
+                out.push_str("\nsystemd-oomd: ");
+                out.push_str(line);
+            }
+            out
         } else {
             body
         };
@@ -4661,8 +4907,31 @@ pub fn mark_job_finished(
     ws: &Workspace,
     conn: &Connection,
     job_id: i64,
-    mut exit_code: i64,
+    exit_code: i64,
 ) -> Result<JobRecord> {
+    mark_job_finished_with_oomd_probe(ws, conn, job_id, exit_code, |since, until| {
+        if cfg!(test) || crate::tmux::is_test_tmux_isolation_active() {
+            return None;
+        }
+        query_local_oomd_journal_with_bin(
+            "journalctl",
+            since,
+            until,
+            Instant::now() + OOMD_JOURNAL_TIMEOUT,
+        )
+    })
+}
+
+fn mark_job_finished_with_oomd_probe<F>(
+    ws: &Workspace,
+    conn: &Connection,
+    job_id: i64,
+    mut exit_code: i64,
+    oomd_probe: F,
+) -> Result<JobRecord>
+where
+    F: FnOnce(i64, i64) -> Option<String>,
+{
     let tx = ImmediateTx::begin(conn)?;
     let rec = get_job(conn, job_id)?;
     if rec.status != "running" {
@@ -4734,7 +5003,24 @@ pub fn mark_job_finished(
     )?;
     tx.commit()?;
 
-    emit_job_terminal_notifications(ws, conn, &rec, status, exit_code)?;
+    let oomd_diag = if status == "failed" {
+        let diag = build_oomd_kill_diagnostic(&rec, exit_code, &now, oomd_probe);
+        if let Some(ref d) = diag {
+            append_job_oom_diagnostic_log(ws, &rec, d);
+        }
+        diag
+    } else {
+        None
+    };
+
+    emit_job_terminal_notifications_with_diag(
+        ws,
+        conn,
+        &rec,
+        status,
+        exit_code,
+        oomd_diag.as_ref(),
+    )?;
     get_job(conn, job_id)
 }
 
@@ -6549,6 +6835,24 @@ fn query_local_systemd_pid(unit_name: &str) -> Option<i64> {
     (pid > 0).then_some(pid)
 }
 
+fn parse_systemd_exec_exit_code(props: &HashMap<String, String>) -> Option<i64> {
+    let raw_status = props
+        .get("ExecMainStatus")
+        .and_then(|s| s.parse::<i64>().ok());
+    let exec_code = props.get("ExecMainCode").map(String::as_str);
+    if matches!(exec_code, Some("2" | "killed" | "3" | "dumped")) {
+        if let Some(sig) = raw_status.filter(|&s| (1..=64).contains(&s)) {
+            return Some(128 + sig);
+        }
+    }
+    if props.get("Result").map(String::as_str) == Some("oom-kill")
+        && raw_status.is_none_or(|c| c == 0)
+    {
+        return Some(EXIT_SIGKILL);
+    }
+    raw_status
+}
+
 fn query_local_systemd_state(unit_name: &str, deadline: Option<Instant>) -> LocalUnitState {
     let effective_dl = deadline.unwrap_or_else(|| Instant::now() + Duration::from_secs(5));
     let Some(out) = run_local_cmd_bounded(
@@ -6563,7 +6867,11 @@ fn query_local_systemd_state(unit_name: &str, deadline: Option<Instant>) -> Loca
             "-p",
             "MainPID",
             "-p",
+            "ExecMainCode",
+            "-p",
             "ExecMainStatus",
+            "-p",
+            "Result",
             "--",
             unit_name,
         ],
@@ -6586,7 +6894,7 @@ fn query_local_systemd_state(unit_name: &str, deadline: Option<Instant>) -> Loca
         .get("MainPID")
         .and_then(|s| s.parse::<i64>().ok())
         .filter(|&p| p > 0);
-    let code = props.get("ExecMainStatus").and_then(|s| s.parse::<i64>().ok());
+    let code = parse_systemd_exec_exit_code(&props);
     match props.get("ActiveState").map(String::as_str) {
         Some("active" | "activating" | "reloading" | "deactivating") => {
             LocalUnitState::Active { pid }
@@ -10187,5 +10495,305 @@ ssh_host = "maxq"
             assert_eq!(status, "stopped");
             assert_eq!(phase.as_deref(), Some("terminal"));
         }
+    }
+
+    fn setup_oomd_diag_fixture(
+        tmp: &tempfile::TempDir,
+        name: &str,
+        started_at: &str,
+    ) -> (Workspace, Connection, i64, PathBuf) {
+        let root = tmp.path().join("repo");
+        std::fs::create_dir_all(root.join("peerswarm.state/work/data/2026/12/27")).unwrap();
+        let cfg = r#"
+[project]
+name = "oomd-diag-test"
+integration_branch = "dev"
+state_dir = "peerswarm.state"
+master = "agy"
+
+[peers.agy]
+cli = "agy"
+vendor = "google"
+model = "gemini-4-neon-xhigh"
+
+[peers.claude]
+cli = "claude"
+vendor = "anthropic"
+model = "claude-opus-5-6"
+"#;
+        std::fs::write(root.join("peerswarm.toml"), cfg).unwrap();
+        let ws = Workspace::discover(Some(&root)).unwrap();
+        let conn = crate::db::open_db(&ws.db_path).unwrap();
+        let rel_log = format!("data/2026/12/27/job-{name}.log");
+        let full_log = ws.work_dir.join(&rel_log);
+        std::fs::write(
+            &full_log,
+            format!("[peerswarm-job #1 peerswarm-{name}.service] started {started_at}\n"),
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO jobs (name, unit_name, host, peer_id, workdir, locks_json, command, log_path, exit_file, status, notify_master, started_at, exec_mode)
+             VALUES (?1, ?2, 'local', 'claude', ?3, '[]', 'echo run', ?4, '', 'running', 0, ?5, 'local')",
+            params![
+                name,
+                format!("peerswarm-{name}.service"),
+                root.display().to_string(),
+                rel_log,
+                started_at,
+            ],
+        )
+        .unwrap();
+        let job_id = conn.last_insert_rowid();
+        (ws, conn, job_id, full_log)
+    }
+
+    const SAMPLE_OOMD_JOURNAL: &str = "\
+2026-12-27T06:51:19+08:00 raptor systemd-oomd[1070]: Considered 82 cgroups for killing, top candidates were:
+2026-12-27T06:51:19+08:00 raptor systemd-oomd[1070]:         Path: /cuteafd.slice/cuteafd-containers.slice/docker-04d048ffe46eaee0608dbea58fe3c43d7e8ad3462ddaa5e60eef0e6148c031b8.scope
+2026-12-27T06:51:19+08:00 raptor systemd-oomd[1070]:                 Current Memory Usage: 18.2G
+2026-12-27T06:51:19+08:00 raptor systemd-oomd[1070]: Killed /cuteafd.slice/cuteafd-containers.slice/docker-04d048ffe46eaee0608dbea58fe3c43d7e8ad3462ddaa5e60eef0e6148c031b8.scope due to memory pressure for /cuteafd.slice/cuteafd-containers.slice being 67.27% > 60.00% for > 20s with reclaim activity
+";
+
+    #[test]
+    fn oomd_diag_exit_137_with_oomd_match_appends_log_and_alert() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let started = now_iso();
+        let (ws, conn, job_id, log_path) = setup_oomd_diag_fixture(&tmp, "ling33-137", &started);
+
+        let rec = mark_job_finished_with_oomd_probe(&ws, &conn, job_id, 137, |since, until| {
+            assert!(until > since);
+            Some(SAMPLE_OOMD_JOURNAL.to_string())
+        })
+        .unwrap();
+        assert_eq!(rec.status, "failed");
+        assert_eq!(rec.exit_code, Some(137));
+
+        let log_text = std::fs::read_to_string(&log_path).unwrap();
+        assert!(
+            log_text.contains("diagnostic: exited with 137 (SIGKILL; systemd-oomd kill observed)"),
+            "expected exit-137 diagnostic in job log, got:\n{log_text}"
+        );
+        assert!(
+            log_text.contains("systemd-oomd: 2026-12-27T06:51:19+08:00 raptor systemd-oomd[1070]: Killed /cuteafd.slice/cuteafd-containers.slice/docker-04d048ff"),
+            "expected quoted systemd-oomd line in job log, got:\n{log_text}"
+        );
+
+        let inbox = mail::inbox(&conn, "claude", true, 10).unwrap();
+        let alert = inbox
+            .iter()
+            .find(|m| m.kind == "alert" && m.subject.contains("ling33-137"))
+            .expect("expected failure alert mail");
+        assert!(alert.subject.contains("exit=137"));
+        assert!(alert.body.contains("SIGKILL; systemd-oomd kill observed"));
+        assert!(alert.body.contains("67.27% > 60.00%"));
+    }
+
+    #[test]
+    fn oomd_diag_exit_137_without_oomd_match_still_notes_sigkill() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let started = now_iso();
+        let (ws, conn, job_id, log_path) = setup_oomd_diag_fixture(&tmp, "sigkill-plain", &started);
+
+        let rec = mark_job_finished_with_oomd_probe(&ws, &conn, job_id, 137, |_, _| None).unwrap();
+        assert_eq!(rec.status, "failed");
+        assert_eq!(rec.exit_code, Some(137));
+
+        let log_text = std::fs::read_to_string(&log_path).unwrap();
+        assert!(
+            log_text.contains(
+                "diagnostic: exited with 137 (SIGKILL; OOM or external kill; no matching systemd-oomd entry)"
+            ),
+            "expected SIGKILL diagnostic in log, got:\n{log_text}"
+        );
+        assert!(!log_text.contains("] systemd-oomd:"));
+
+        let inbox = mail::inbox(&conn, "claude", true, 10).unwrap();
+        let alert = inbox
+            .iter()
+            .find(|m| m.kind == "alert" && m.subject.contains("sigkill-plain"))
+            .expect("expected failure alert mail");
+        assert!(alert.body.contains("no matching systemd-oomd entry"));
+    }
+
+    #[test]
+    fn oomd_diag_non_137_wrapper_failure_quotes_container_kill_and_ignores_unrelated() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let started = now_iso();
+        let (ws, conn, job_id, log_path) =
+            setup_oomd_diag_fixture(&tmp, "wrapper-masked-1", &started);
+
+        let mixed = format!(
+            "2026-12-27T06:51:10+08:00 raptor systemd-oomd[1070]: Killed /user.slice/user-1000.slice/user@1000.service/tmux-spawn-abc.scope due to memory pressure\n{SAMPLE_OOMD_JOURNAL}"
+        );
+        let rec =
+            mark_job_finished_with_oomd_probe(&ws, &conn, job_id, 1, |_, _| Some(mixed)).unwrap();
+        assert_eq!(rec.status, "failed");
+        assert_eq!(rec.exit_code, Some(1));
+
+        let log_text = std::fs::read_to_string(&log_path).unwrap();
+        assert!(
+            log_text.contains(
+                "exited with 1 while systemd-oomd killed a container during the job exit window"
+            ),
+            "expected wrapper-masked diagnostic in log, got:\n{log_text}"
+        );
+        assert!(log_text.contains("docker-04d048ff"));
+        assert!(
+            !log_text.contains("tmux-spawn-abc.scope"),
+            "non-137 diagnostic must ignore unrelated non-container kills:\n{log_text}"
+        );
+
+        // Non-137 failure with ONLY an unrelated user-slice kill must stay quiet.
+        let tmp2 = tempfile::TempDir::new().unwrap();
+        let (ws2, conn2, job_id2, log_path2) =
+            setup_oomd_diag_fixture(&tmp2, "normal-exit-1", &started);
+        let unrelated = "2026-12-27T06:51:10+08:00 raptor systemd-oomd[1070]: Killed /user.slice/user-1000.slice/user@1000.service/tmux-spawn-abc.scope due to memory pressure\n";
+        mark_job_finished_with_oomd_probe(&ws2, &conn2, job_id2, 1, |_, _| {
+            Some(unrelated.to_string())
+        })
+        .unwrap();
+        let log_text2 = std::fs::read_to_string(&log_path2).unwrap();
+        assert!(
+            !log_text2.contains("diagnostic:") && !log_text2.contains("systemd-oomd:"),
+            "unrelated kill must not pollute ordinary exit 1 log:\n{log_text2}"
+        );
+    }
+
+    #[test]
+    fn oomd_journal_query_degrades_cleanly_when_missing_empty_failing_or_slow() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::TempDir::new().unwrap();
+
+        // 1. Missing binary -> None cleanly.
+        let missing = tmp.path().join("no-such-journalctl");
+        assert!(query_local_oomd_journal_with_bin(
+            missing.to_str().unwrap(),
+            1000,
+            1010,
+            Instant::now() + Duration::from_secs(2),
+        )
+        .is_none());
+
+        // 2. Non-zero exit -> None cleanly.
+        let fail_bin = tmp.path().join("fail-journalctl");
+        std::fs::write(&fail_bin, "#!/usr/bin/env bash\nexit 1\n").unwrap();
+        std::fs::set_permissions(&fail_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(query_local_oomd_journal_with_bin(
+            fail_bin.to_str().unwrap(),
+            1000,
+            1010,
+            Instant::now() + Duration::from_secs(2),
+        )
+        .is_none());
+
+        // 3. Empty stdout -> Some("") -> zero parsed kill lines.
+        let empty_bin = tmp.path().join("empty-journalctl");
+        std::fs::write(&empty_bin, "#!/usr/bin/env bash\nexit 0\n").unwrap();
+        std::fs::set_permissions(&empty_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let raw_empty = query_local_oomd_journal_with_bin(
+            empty_bin.to_str().unwrap(),
+            1000,
+            1010,
+            Instant::now() + Duration::from_secs(2),
+        )
+        .expect("empty journalctl output");
+        assert!(parse_oomd_kill_lines(&raw_empty, "job.service", 4, true).is_empty());
+
+        // 4. Valid output + verify exact argv without shell expansion.
+        let args_out = tmp.path().join("argv.txt");
+        let ok_bin = tmp.path().join("ok-journalctl");
+        std::fs::write(
+            &ok_bin,
+            format!(
+                "#!/usr/bin/env bash\nprintf '%s\\n' \"$@\" > {}\ncat <<'EOF'\n{SAMPLE_OOMD_JOURNAL}EOF\n",
+                shell_quote(args_out.to_str().unwrap())
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&ok_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let raw_ok = query_local_oomd_journal_with_bin(
+            ok_bin.to_str().unwrap(),
+            1798325470,
+            1798325490,
+            Instant::now() + Duration::from_secs(2),
+        )
+        .expect("ok journalctl output");
+        let argv_seen: Vec<String> = std::fs::read_to_string(&args_out)
+            .unwrap()
+            .lines()
+            .map(String::from)
+            .collect();
+        assert_eq!(
+            argv_seen,
+            vec![
+                "-u",
+                "systemd-oomd",
+                "--since",
+                "@1798325470",
+                "--until",
+                "@1798325490",
+                "--no-pager",
+                "-o",
+                "short-iso",
+            ]
+        );
+        let parsed = parse_oomd_kill_lines(&raw_ok, "peerswarm-ling33.service", 4, true);
+        assert_eq!(parsed.len(), 1);
+        assert!(parsed[0].contains("docker-04d048ff"));
+
+        // 5. Hung journalctl -> bounded timeout returns None without hanging.
+        let slow_bin = tmp.path().join("slow-journalctl");
+        std::fs::write(&slow_bin, "#!/usr/bin/env bash\nsleep 30\n").unwrap();
+        std::fs::set_permissions(&slow_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let t0 = Instant::now();
+        assert!(query_local_oomd_journal_with_bin(
+            slow_bin.to_str().unwrap(),
+            1000,
+            1010,
+            Instant::now() + Duration::from_millis(150),
+        )
+        .is_none());
+        assert!(t0.elapsed() < Duration::from_secs(3));
+    }
+
+    #[test]
+    fn parse_systemd_exec_exit_code_preserves_sigkill_and_oom_kill() {
+        let mut killed_num = HashMap::new();
+        killed_num.insert("ExecMainCode".into(), "2".into());
+        killed_num.insert("ExecMainStatus".into(), "9".into());
+        assert_eq!(parse_systemd_exec_exit_code(&killed_num), Some(137));
+
+        let mut killed_str = HashMap::new();
+        killed_str.insert("ExecMainCode".into(), "killed".into());
+        killed_str.insert("ExecMainStatus".into(), "15".into());
+        assert_eq!(parse_systemd_exec_exit_code(&killed_str), Some(143));
+
+        let mut oom_res = HashMap::new();
+        oom_res.insert("ExecMainCode".into(), "0".into());
+        oom_res.insert("ExecMainStatus".into(), "0".into());
+        oom_res.insert("Result".into(), "oom-kill".into());
+        assert_eq!(parse_systemd_exec_exit_code(&oom_res), Some(137));
+
+        let mut normal = HashMap::new();
+        normal.insert("ExecMainCode".into(), "1".into());
+        normal.insert("ExecMainStatus".into(), "3".into());
+        normal.insert("Result".into(), "exit-code".into());
+        assert_eq!(parse_systemd_exec_exit_code(&normal), Some(3));
+    }
+
+    #[test]
+    fn oomd_query_window_uses_full_span_for_137_and_trailing_window_for_other_exits() {
+        let started = "2026-12-26T22:37:27Z";
+        let finished = "2026-12-26T22:51:23Z";
+        let (s137, e137) = oomd_query_window(started, finished, 137).unwrap();
+        let (s1, e1) = oomd_query_window(started, finished, 1).unwrap();
+        let started_ts = DateTime::parse_from_rfc3339(started).unwrap().timestamp();
+        let finished_ts = DateTime::parse_from_rfc3339(finished).unwrap().timestamp();
+        assert_eq!(s137, started_ts - 2);
+        assert_eq!(e137, finished_ts + 5);
+        assert_eq!(s1, finished_ts - OOMD_NON137_LOOKBACK_SECS);
+        assert_eq!(e1, finished_ts + 5);
+        assert!(s1 > s137);
+        assert!(oomd_query_window("not-a-timestamp", finished, 137).is_none());
     }
 }

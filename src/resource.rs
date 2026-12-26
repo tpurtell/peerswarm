@@ -8877,9 +8877,13 @@ where
                         stopping_since = Some(Instant::now());
                         on_enter_teardown();
                     } else {
-                        // Normal clean child exit (no overrun/signal/revocation): fast path.
+                        // Normal clean child exit (no overrun/signal/revocation): preserve signal
+                        // exit codes (e.g. SIGKILL -> 137) rather than masking them as exit 1.
                         return Ok(SuperviseOutcome {
-                            exit_code: status.code().unwrap_or(1),
+                            exit_code: status
+                                .code()
+                                .or_else(|| status.signal().map(|s| 128 + s))
+                                .unwrap_or(1),
                             overran: false,
                             signaled: false,
                             escalated_sigkill: false,
@@ -17395,6 +17399,40 @@ capacity = 2
             total_allocs, 0,
             "ZERO resource_allocations may be inserted for canceled/released waiters"
         );
+    }
+
+    #[test]
+    fn supervise_child_preserves_sigkill_exit_137() {
+        let mut cmd = Command::new("bash");
+        cmd.args(["-c", "kill -KILL $$"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        unsafe {
+            cmd.pre_exec(|| {
+                libc::setpgid(0, 0);
+                Ok(())
+            });
+        }
+        let mut child = cmd.spawn().expect("spawn sigkill child");
+        let sig_flag = AtomicI32::new(0);
+        let outcome = supervise_child_with_timeouts(
+            &mut child,
+            Some(10),
+            Instant::now(),
+            2,
+            Duration::from_secs(2),
+            &sig_flag,
+            None,
+            || {},
+        )
+        .expect("supervise child");
+        assert_eq!(
+            outcome.exit_code, 137,
+            "SIGKILL child exit must stay 137, never masked to 1"
+        );
+        assert!(!outcome.overran);
+        assert!(!outcome.signaled);
     }
 }
 
