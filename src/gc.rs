@@ -8042,7 +8042,7 @@ mod tests {
         let rep = apply(&ws, &conn, "h", &["builds"], 24, &actor, &quiet()).unwrap();
         assert!(rep.failed.is_empty(), "{:?}", rep.failed);
         assert!(shallow_build.is_dir(), "shallow repo without network remote must stay intact");
-        assert!(!boundary_build.exists() && !local_tag_build.exists());
+        assert!(!boundary_build.exists() && !local_tag_build.exists(), "GC report: {rep:#?}, boundary: {:?}, tag: {:?}", scan_tree(&boundary_build), scan_tree(&local_tag_build));
 
         // Restore from each bundle alone, with neither the original nor a prerequisite clone.
         for (name, _) in rewrites {
