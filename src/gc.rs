@@ -7967,6 +7967,8 @@ mod tests {
         age_tree_days(&shallow_build, 5);
 
         // #1365: tracking refs survive URL changes, including a branch absent from HEAD.
+        // Keep object mtimes independent. Archiving one clone can freshen shared
+        // loose objects, correctly protecting its hardlinked siblings on recheck.
         let rewrites = [
             ("set-url", "https://example.invalid/project.git"),
             ("instead-of", "https://example.invalid/rewrite.git"),
@@ -7978,9 +7980,9 @@ mod tests {
             std::fs::create_dir_all(&build).unwrap();
             if name == "instead-of" {
                 let rewrite = format!("url.{}.insteadOf={url}", local_orig.display());
-                git(t.path(), &["clone", "-q", "--config", &rewrite, url, repo.to_str().unwrap()]);
+                git(t.path(), &["clone", "-q", "--no-hardlinks", "--config", &rewrite, url, repo.to_str().unwrap()]);
             } else {
-                git(t.path(), &["clone", "-q", local_orig.to_str().unwrap(), repo.to_str().unwrap()]);
+                git(t.path(), &["clone", "-q", "--no-hardlinks", local_orig.to_str().unwrap(), repo.to_str().unwrap()]);
                 git(&repo, &["remote", "set-url", "origin", url]);
             }
             age_tree_days(&build, 5);
@@ -7991,7 +7993,7 @@ mod tests {
         let boundary_build = ws.caches_dir.join("builds/remote-boundary-and-local-branch");
         let boundary_repo = boundary_build.join("repo");
         std::fs::create_dir_all(boundary_repo.parent().unwrap()).unwrap();
-        git(t.path(), &["clone", "-q", local_orig.to_str().unwrap(), boundary_repo.to_str().unwrap()]);
+        git(t.path(), &["clone", "-q", "--no-hardlinks", local_orig.to_str().unwrap(), boundary_repo.to_str().unwrap()]);
         git(&boundary_repo, &["remote", "rename", "origin", "a/b"]);
         git(&boundary_repo, &["config", "remote.a.url", "https://example.invalid/a.git"]);
         git(&boundary_repo, &["update-ref", "refs/remotes/a/main", &main_sha]);
@@ -8042,7 +8044,7 @@ mod tests {
         let rep = apply(&ws, &conn, "h", &["builds"], 24, &actor, &quiet()).unwrap();
         assert!(rep.failed.is_empty(), "{:?}", rep.failed);
         assert!(shallow_build.is_dir(), "shallow repo without network remote must stay intact");
-        assert!(!boundary_build.exists() && !local_tag_build.exists(), "GC report: {rep:#?}, boundary: {:?}, tag: {:?}", scan_tree(&boundary_build), scan_tree(&local_tag_build));
+        assert!(!boundary_build.exists() && !local_tag_build.exists(), "{rep:#?}");
 
         // Restore from each bundle alone, with neither the original nor a prerequisite clone.
         for (name, _) in rewrites {
