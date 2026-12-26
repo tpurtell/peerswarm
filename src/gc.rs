@@ -124,8 +124,8 @@ struct PlacementIdentity {
 }
 
 /// One container inspected from `docker ps -a` + `docker inspect`, with its mounts,
-/// active/running state, working directory, placement-export provenance, and command-line/env
-/// reference text.
+/// active/running state, working directory, placement-export provenance, labels, and
+/// command-line/env reference text.
 struct DockerContainer {
     id: String,
     short_id: String,
@@ -139,6 +139,7 @@ struct DockerContainer {
     working_dir: Option<PathBuf>,
     placement_identity: Option<PlacementIdentity>,
     mounts: Vec<DockerMountEntry>,
+    labels: Vec<(String, String)>,
     ref_text: String,
 }
 
@@ -186,6 +187,11 @@ fn inspect_docker_containers(docker: &str, snapshot: &[(String, String)]) -> Doc
     }
     match run_probe(docker, &args) {
         Ok(out) => match parse_docker_inspect(&out.unwrap_or_default()) {
+            Ok(v) if v.len() < seen.len() => DockerMountState::Unavailable(format!(
+                "docker inspect returned {} container(s) for {} docker ps id(s)",
+                v.len(),
+                seen.len()
+            )),
             Ok(v) => DockerMountState::Containers(v),
             Err(e) => DockerMountState::Unavailable(format!("docker inspect output unreadable: {e}")),
         },
@@ -215,6 +221,36 @@ fn is_lower_hex(s: &str, len: usize) -> bool {
     s.len() == len && s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
+fn parse_bind_spec(spec: &str) -> Option<DockerMountEntry> {
+    let mut parts = spec.split(':');
+    let src = parts.next()?;
+    if !src.starts_with('/') {
+        return None;
+    }
+    let destination = parts
+        .next()
+        .filter(|d| !d.is_empty() && Path::new(d).is_absolute())
+        .map(PathBuf::from);
+    let raw = PathBuf::from(src);
+    let source = resolve_existing_prefix(&raw).unwrap_or(raw);
+    Some(DockerMountEntry { source, destination })
+}
+
+fn push_unique_mount(mounts: &mut Vec<DockerMountEntry>, entry: DockerMountEntry) {
+    for existing in mounts.iter_mut() {
+        if existing.source == entry.source {
+            if existing.destination == entry.destination || entry.destination.is_none() {
+                return;
+            }
+            if existing.destination.is_none() {
+                existing.destination = entry.destination;
+                return;
+            }
+        }
+    }
+    mounts.push(entry);
+}
+
 fn parse_docker_inspect(out: &str) -> Result<Vec<DockerContainer>, String> {
     #[derive(Deserialize)]
     struct Container {
@@ -230,6 +266,8 @@ fn parse_docker_inspect(out: &str) -> Result<Vec<DockerContainer>, String> {
         state: Option<State>,
         #[serde(rename = "Config", default)]
         config: Option<Config>,
+        #[serde(rename = "HostConfig", default)]
+        host_config: Option<HostConfig>,
         #[serde(rename = "Mounts", default)]
         mounts: Option<Vec<Mount>>,
     }
@@ -256,6 +294,20 @@ fn parse_docker_inspect(out: &str) -> Result<Vec<DockerContainer>, String> {
         working_dir: String,
         #[serde(rename = "Labels", default)]
         labels: Option<HashMap<String, String>>,
+    }
+    #[derive(Deserialize)]
+    struct HostConfig {
+        #[serde(rename = "Binds", default)]
+        binds: Option<Vec<String>>,
+        #[serde(rename = "Mounts", default)]
+        mounts: Option<Vec<HostMount>>,
+    }
+    #[derive(Deserialize)]
+    struct HostMount {
+        #[serde(rename = "Source", default)]
+        source: String,
+        #[serde(rename = "Target", default)]
+        target: String,
     }
     #[derive(Deserialize)]
     struct Mount {
@@ -294,13 +346,33 @@ fn parse_docker_inspect(out: &str) -> Result<Vec<DockerContainer>, String> {
         let mut mounts = Vec::new();
         for m in c.mounts.unwrap_or_default().into_iter().filter(|m| !m.source.is_empty()) {
             let p = PathBuf::from(&m.source);
-            let source = p.canonicalize().unwrap_or(p);
+            let source = resolve_existing_prefix(&p).unwrap_or(p);
             let destination = if !m.destination.is_empty() && Path::new(&m.destination).is_absolute() {
                 Some(PathBuf::from(&m.destination))
             } else {
                 None
             };
-            mounts.push(DockerMountEntry { source, destination });
+            push_unique_mount(&mut mounts, DockerMountEntry { source, destination });
+        }
+        if let Some(hc) = c.host_config {
+            for spec in hc.binds.unwrap_or_default() {
+                if let Some(entry) = parse_bind_spec(&spec) {
+                    push_unique_mount(&mut mounts, entry);
+                }
+            }
+            for hm in hc.mounts.unwrap_or_default().into_iter().filter(|m| !m.source.is_empty()) {
+                if !hm.source.starts_with('/') {
+                    continue;
+                }
+                let p = PathBuf::from(&hm.source);
+                let source = resolve_existing_prefix(&p).unwrap_or(p);
+                let destination = if !hm.target.is_empty() && Path::new(&hm.target).is_absolute() {
+                    Some(PathBuf::from(&hm.target))
+                } else {
+                    None
+                };
+                push_unique_mount(&mut mounts, DockerMountEntry { source, destination });
+            }
         }
         let mut parts: Vec<String> = Vec::new();
         if !c.path.is_empty() {
@@ -311,7 +383,7 @@ fn parse_docker_inspect(out: &str) -> Result<Vec<DockerContainer>, String> {
         }
         let mut working_dir = None;
         let mut has_nonempty_placement_admission = false;
-        let mut labels: Option<HashMap<String, String>> = None;
+        let mut labels_map: Option<HashMap<String, String>> = None;
         if let Some(cfg) = c.config {
             if let Some(ep) = cfg.entrypoint {
                 parts.extend(ep.into_iter().filter(|s| !s.is_empty()));
@@ -335,10 +407,10 @@ fn parse_docker_inspect(out: &str) -> Result<Vec<DockerContainer>, String> {
                 }
                 parts.push(cfg.working_dir);
             }
-            labels = cfg.labels;
+            labels_map = cfg.labels;
         }
         let placement_identity = if has_nonempty_placement_admission {
-            labels.as_ref().and_then(|ls| {
+            labels_map.as_ref().and_then(|ls| {
                 if ls.get("io.peerswarm.managed").map(String::as_str) != Some("ephemeral-job") {
                     return None;
                 }
@@ -364,6 +436,15 @@ fn parse_docker_inspect(out: &str) -> Result<Vec<DockerContainer>, String> {
         } else {
             None
         };
+        let mut labels: Vec<(String, String)> = labels_map
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|(_, val)| !val.is_empty())
+            .collect();
+        labels.sort();
+        for (k, val) in &labels {
+            parts.push(format!("{k}={val}"));
+        }
         let ref_text = parts.join("\n");
         v.push(DockerContainer {
             id,
@@ -375,6 +456,7 @@ fn parse_docker_inspect(out: &str) -> Result<Vec<DockerContainer>, String> {
             working_dir,
             placement_identity,
             mounts,
+            labels,
             ref_text,
         });
     }
@@ -442,39 +524,57 @@ fn is_broad_mount_for_container(
 }
 
 /// Why container `c` keeps `canon`, if it does. Narrow mounts (and broad/ancestor mounts on
-/// unverified active containers) keep their source and everything under it (plus folders above
-/// for active containers). When a broad mount is relaxed (stopped containers or verified running
-/// placement export containers), explicit references to `canon` in `Path`, `Args`, `Entrypoint`,
-/// `Cmd`, `Env`, or `WorkingDir` (direct host path, translated through the broad mount's
+/// unverified active containers) keep their source, anything under it, AND any candidate ancestor
+/// above it — for BOTH running and stopped containers (#1355; aligned with `cache-gc`'s
+/// `related(target, source)` on `stopped_mounts`, so deleting a worktree/build/task-cache never
+/// destroys a stopped container's mounted subdirectory). When a broad mount is relaxed (stopped
+/// containers or verified running placement export containers), explicit references to `canon`
+/// in `Path`, `Args`, `Entrypoint`, `Cmd`, `Env`, `WorkingDir`, or `Labels` (direct host path,
+/// workspace-relative path, distinctive basename in labels, translated through the broad mount's
 /// destination, or relative to a `WorkingDir` inside the broad mount) still protect `canon`.
+#[allow(clippy::too_many_arguments)]
 fn container_reasons(
     c: &DockerContainer,
     canon: &Path,
     canon_str: &str,
+    rel_paths: &[&str],
+    matchable_basename: Option<&str>,
     broad_roots: &[PathBuf],
     workspace_id: &str,
     active_jobs: &HashMap<i64, String>,
 ) -> Vec<String> {
     let mut out = Vec::new();
+    let mut add = |r: String| {
+        if !out.contains(&r) {
+            out.push(r);
+        }
+    };
     let label = if c.name.is_empty() { "unnamed" } else { &c.name };
     let state = c.state_label;
     for m in &c.mounts {
         if is_broad_mount_for_container(c, m, broad_roots, workspace_id, active_jobs) {
             continue;
         }
-        let hit = canon.starts_with(&m.source) || (c.active && m.source.starts_with(canon));
+        let hit = canon.starts_with(&m.source) || m.source.starts_with(canon);
         if hit {
-            out.push(format!("container mount {} ({} {}, {})", m.source.display(), label, c.short_id, state));
+            add(format!("container mount {} ({} {}, {})", m.source.display(), label, c.short_id, state));
+        }
+    }
+    if let Some(name) = matchable_basename {
+        for (k, val) in &c.labels {
+            if mentions(val, name) {
+                add(format!("container label {k}={val} ({label} {}, {state})", c.short_id));
+            }
         }
     }
     if !c.ref_text.is_empty() {
-        let mut add = |r: String| {
-            if !out.contains(&r) {
-                out.push(r);
-            }
-        };
         if mentions(&c.ref_text, canon_str) {
             add(format!("container ref {} ({} {}, {})", canon_str, label, c.short_id, state));
+        }
+        for rel in rel_paths {
+            if mentions_relative(&c.ref_text, rel) {
+                add(format!("container ref {} ({} {}, {})", rel, label, c.short_id, state));
+            }
         }
         for m in &c.mounts {
             if !is_broad_mount_for_container(c, m, broad_roots, workspace_id, active_jobs) {
@@ -915,6 +1015,10 @@ struct DbRef {
     branch: Option<String>,
     task: Option<String>,
     text: String,
+    /// True for active free-text records (`in_progress`/`review` items + comments, active jobs,
+    /// active leases, running subagents) where matching a worktree/build/task-cache's distinctive
+    /// directory basename or feature branch name protects it (#1355).
+    match_basename: bool,
 }
 
 /// Precomputed canonical roots and protected trees for `hard_protected` so checking thousands
@@ -1034,6 +1138,7 @@ struct LiveContext {
     /// canonical): relaxed for stopped containers and verified running placement export containers,
     /// fail-closed for all other active containers.
     broad_roots: Vec<PathBuf>,
+    repo_root: PathBuf,
     caches_root: PathBuf,
     container_broad_mounts: ContainerMountMap,
     mounts: Result<MountTable, String>,
@@ -1072,7 +1177,13 @@ impl LiveContext {
         let builds_dir = caches_canon.join("builds");
         let builds_canon = canon(&builds_dir);
         let work_canon = canon(&ws.work_dir);
-        let broad_roots = vec![repo_canon, state_canon, caches_canon.clone(), builds_canon, work_canon];
+        let broad_roots = vec![
+            repo_canon.clone(),
+            state_canon,
+            caches_canon.clone(),
+            builds_canon,
+            work_canon,
+        ];
         let workspace_id = crate::ephemeral::workspace_id(ws);
         let active_jobs = load_active_jobs(conn)?;
         let (docker, docker_snapshot) = live_docker_containers(&probes.docker);
@@ -1090,6 +1201,7 @@ impl LiveContext {
             docker,
             docker_snapshot,
             broad_roots,
+            repo_root: repo_canon,
             caches_root: caches_canon,
             container_broad_mounts,
             mounts,
@@ -1235,14 +1347,59 @@ impl LiveContext {
             }
             task = registered.map(|(slug, _)| slug.clone())
                 .or_else(|| canon.file_name().map(|n| n.to_string_lossy().into_owned()));
+        } else if matches!(kind, "builds" | "task-caches") {
+            task = canon.file_name().map(|n| n.to_string_lossy().into_owned());
         }
+        let repo_rel = canon
+            .strip_prefix(&self.repo_root)
+            .ok()
+            .filter(|r| !r.as_os_str().is_empty())
+            .and_then(|r| r.to_str());
+        let state_rel = canon
+            .strip_prefix(&self.hard_protected.state)
+            .ok()
+            .filter(|r| !r.as_os_str().is_empty())
+            .and_then(|r| r.to_str());
+        let caches_rel = canon
+            .strip_prefix(&self.caches_root)
+            .ok()
+            .filter(|r| r.components().count() >= 2)
+            .and_then(|r| r.to_str());
+        let mut rel_paths: Vec<&str> = Vec::with_capacity(3);
+        for rel in [repo_rel, state_rel, caches_rel].into_iter().flatten() {
+            if !rel_paths.contains(&rel) {
+                rel_paths.push(rel);
+            }
+        }
+        let matchable_basename = if matches!(kind, "worktrees" | "builds" | "task-caches") {
+            canon
+                .file_name()
+                .and_then(|n| n.to_str())
+                .filter(|n| is_matchable_basename(n))
+        } else {
+            None
+        };
+        let matchable_task = task
+            .as_deref()
+            .filter(|t| Some(*t) != matchable_basename && is_matchable_basename(t));
+        let matchable_branch = branch.as_deref().filter(|b| is_matchable_branch(b));
         for r in &self.db_refs {
-            let hit = r.paths.iter().any(|p| p.starts_with(&canon))
-                || mentions(&r.text, &ps)
-                || (branch.is_some() && r.branch == branch)
-                || (task.is_some() && r.task == task);
-            if hit {
-                reasons.push(format!("referenced by {}", r.label));
+            let path_hit = r.paths.iter().any(|p| p.starts_with(&canon));
+            let text_path_hit = !r.text.is_empty()
+                && (mentions(&r.text, &ps)
+                    || rel_paths.iter().any(|rel| mentions_relative(&r.text, rel)));
+            let basename_hit = r.match_basename
+                && !r.text.is_empty()
+                && (matchable_basename.is_some_and(|name| mentions(&r.text, name))
+                    || matchable_task.is_some_and(|t| mentions(&r.text, t))
+                    || matchable_branch.is_some_and(|b| mentions(&r.text, b)));
+            let branch_hit = branch.is_some() && r.branch == branch;
+            let task_hit = task.is_some() && r.task == task;
+            if path_hit || text_path_hit || basename_hit || branch_hit || task_hit {
+                let reason = format!("referenced by {}", r.label);
+                if !reasons.contains(&reason) {
+                    reasons.push(reason);
+                }
             }
         }
         match &self.units {
@@ -1261,6 +1418,8 @@ impl LiveContext {
                         c,
                         &canon,
                         &ps,
+                        &rel_paths,
+                        matchable_basename,
                         &self.broad_roots,
                         &self.workspace_id,
                         &self.active_jobs,
@@ -1663,50 +1822,337 @@ fn load_db_refs(ws: &Workspace, conn: &Connection) -> Result<Vec<DbRef>> {
     let abs_from = |base: &Path, raw: String| {
         let p = PathBuf::from(raw);
         let p = if p.is_absolute() { p } else { base.join(p) };
-        p.canonicalize().unwrap_or(p)
+        resolve_existing_prefix(&p).unwrap_or(p)
     };
-    let queries = [
-        ("item", "SELECT CAST(id AS TEXT), worktree_path, NULL, branch, NULL, NULL FROM items WHERE status NOT IN ('done', 'cancelled')"),
-        ("merge", "SELECT CAST(id AS TEXT), NULL, NULL, branch, NULL, NULL FROM merges WHERE status IN ('pending', 'testing', 'approved')"),
-        ("review", "SELECT CAST(id AS TEXT), artifact_path, NULL, branch, NULL, NULL FROM reviews r
-                    WHERE status IN ('pending', 'in_progress', 'changes_requested')
-                    AND NOT EXISTS (SELECT 1 FROM items i WHERE i.id = r.item_id AND i.status IN ('done', 'cancelled'))"),
-        ("job", "SELECT CAST(id AS TEXT), workdir, log_path, NULL, NULL, command FROM jobs WHERE status IN ('running', 'staging', 'dispatching')"),
-        ("lease", "SELECT CAST(t.seq AS TEXT), j1.workdir, j2.workdir, t.branch, t.task, t.command FROM resource_tickets t
-                   LEFT JOIN jobs j1 ON j1.id = t.job_id LEFT JOIN jobs j2 ON j2.id = t.fenced_job_id WHERE t.state IN ('queued', 'held')"),
-        ("subagent", "SELECT id, worktree_path, NULL, NULL, NULL, NULL FROM subagents WHERE status = 'running'"),
-    ];
+    let push_path = |paths: &mut Vec<PathBuf>, base: &Path, raw: Option<String>| {
+        if let Some(p) = raw.filter(|s| !s.is_empty()) {
+            let resolved = abs_from(base, p);
+            if !paths.contains(&resolved) {
+                paths.push(resolved);
+            }
+        }
+    };
     let mut out = Vec::new();
-    for (label, sql) in queries {
-        let mut stmt = conn.prepare(sql)?;
+
+    // 1. Active items (`open`, `blocked`, `in_progress`, `review`): explicit `worktree_path` and
+    //    `branch` protect for all non-terminal items; for `in_progress` and `review` items,
+    //    `title`, `body`, `branch`, `worktree_path`, and ALL `item_comments.body` also match
+    //    paths, distinctive directory basenames, and feature branch names (#1355).
+    let mut comments_by_item: HashMap<i64, Vec<String>> = HashMap::new();
+    {
+        let mut cstmt = conn.prepare(
+            "SELECT c.item_id, c.body FROM item_comments c
+             JOIN items i ON i.id = c.item_id
+             WHERE i.status IN ('in_progress', 'review')
+             ORDER BY c.item_id, c.id",
+        )?;
+        let crows = cstmt.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?;
+        for row in crows {
+            let (item_id, body) = row?;
+            if !body.is_empty() {
+                comments_by_item.entry(item_id).or_default().push(body);
+            }
+        }
+    }
+    {
+        let mut stmt = conn.prepare(
+            "SELECT id, status, title, body, worktree_path, branch
+             FROM items WHERE status NOT IN ('done', 'cancelled')",
+        )?;
         let rows = stmt.query_map([], |r| {
-            Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?, r.get::<_, Option<String>>(2)?,
-                r.get::<_, Option<String>>(3)?, r.get::<_, Option<String>>(4)?, r.get::<_, Option<String>>(5)?))
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, Option<String>>(4)?,
+                r.get::<_, Option<String>>(5)?,
+            ))
         })?;
         for row in rows {
-            let (id, p1, p2, branch, task, text) = row?;
+            let (id, status, title, body, worktree_path, branch) = row?;
             let mut paths = Vec::new();
-            if let Some(p) = p1.filter(|s| !s.is_empty()) {
-                paths.push(abs_from(&ws.repo_root, p));
-            }
-            if let Some(p) = p2.filter(|s| !s.is_empty()) {
-                let base = if label == "job" { &ws.work_dir } else { &ws.repo_root };
-                paths.push(abs_from(base, p));
-            }
+            push_path(&mut paths, &ws.repo_root, worktree_path.clone());
+            let active_work = matches!(status.as_str(), "in_progress" | "review");
+            let text = if active_work {
+                let mut parts: Vec<String> = Vec::new();
+                if !title.is_empty() {
+                    parts.push(title);
+                }
+                if !body.is_empty() {
+                    parts.push(body);
+                }
+                if let Some(ref wp) = worktree_path {
+                    if !wp.is_empty() {
+                        parts.push(wp.clone());
+                    }
+                }
+                if let Some(ref br) = branch {
+                    if !br.is_empty() {
+                        parts.push(br.clone());
+                    }
+                }
+                if let Some(comments) = comments_by_item.remove(&id) {
+                    parts.extend(comments);
+                }
+                parts.join("\n")
+            } else {
+                String::new()
+            };
             out.push(DbRef {
-                label: format!("active {label} #{id}"),
+                label: format!("active item #{id}"),
                 paths,
                 branch: branch.filter(|b| !b.is_empty()),
-                task: task.filter(|t| !t.is_empty()),
-                text: text.unwrap_or_default(),
+                task: None,
+                text,
+                match_basename: active_work,
             });
         }
     }
+
+    // 2. Worktrees explicitly registered against a non-terminal item via `worktrees.item_id`.
+    {
+        let mut stmt = conn.prepare(
+            "SELECT w.item_id, w.path, w.branch, w.task_slug
+             FROM worktrees w
+             JOIN items i ON i.id = w.item_id
+             WHERE i.status NOT IN ('done', 'cancelled')",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+            ))
+        })?;
+        for row in rows {
+            let (item_id, wpath, wbranch, wslug) = row?;
+            let mut paths = Vec::new();
+            push_path(&mut paths, &ws.repo_root, Some(wpath));
+            out.push(DbRef {
+                label: format!("active item #{item_id}"),
+                paths,
+                branch: (!wbranch.is_empty() && !matches!(wbranch.as_str(), "dev" | "main" | "master"))
+                    .then_some(wbranch),
+                task: (!wslug.is_empty() && is_matchable_basename(&wslug)).then_some(wslug),
+                text: String::new(),
+                match_basename: false,
+            });
+        }
+    }
+
+    // 3. Active merges & reviews.
+    {
+        let mut stmt = conn.prepare(
+            "SELECT CAST(id AS TEXT), branch FROM merges WHERE status IN ('pending', 'testing', 'approved')",
+        )?;
+        let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?)))?;
+        for row in rows {
+            let (id, branch) = row?;
+            out.push(DbRef {
+                label: format!("active merge #{id}"),
+                paths: Vec::new(),
+                branch: branch.filter(|b| !b.is_empty()),
+                task: None,
+                text: String::new(),
+                match_basename: false,
+            });
+        }
+    }
+    {
+        let mut stmt = conn.prepare(
+            "SELECT CAST(id AS TEXT), artifact_path, branch FROM reviews r
+             WHERE status IN ('pending', 'in_progress', 'changes_requested')
+             AND NOT EXISTS (SELECT 1 FROM items i WHERE i.id = r.item_id AND i.status IN ('done', 'cancelled'))",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, Option<String>>(1)?,
+                r.get::<_, Option<String>>(2)?,
+            ))
+        })?;
+        for row in rows {
+            let (id, artifact_path, branch) = row?;
+            let mut paths = Vec::new();
+            push_path(&mut paths, &ws.repo_root, artifact_path);
+            out.push(DbRef {
+                label: format!("active review #{id}"),
+                paths,
+                branch: branch.filter(|b| !b.is_empty()),
+                task: None,
+                text: String::new(),
+                match_basename: false,
+            });
+        }
+    }
+
+    // 4. Active durable jobs (`running`, `staging`, `dispatching`, `queued`).
+    {
+        let mut stmt = conn.prepare(
+            "SELECT CAST(id AS TEXT), workdir, log_path, exit_file, brief_path, name, command
+             FROM jobs WHERE status IN ('running', 'staging', 'dispatching', 'queued')",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, Option<String>>(1)?,
+                r.get::<_, Option<String>>(2)?,
+                r.get::<_, Option<String>>(3)?,
+                r.get::<_, Option<String>>(4)?,
+                r.get::<_, Option<String>>(5)?,
+                r.get::<_, Option<String>>(6)?,
+            ))
+        })?;
+        for row in rows {
+            let (id, workdir, log_path, exit_file, brief_path, name, command) = row?;
+            let mut paths = Vec::new();
+            push_path(&mut paths, &ws.repo_root, workdir);
+            push_path(&mut paths, &ws.work_dir, log_path);
+            push_path(&mut paths, &ws.work_dir, exit_file);
+            push_path(&mut paths, &ws.repo_root, brief_path);
+            let mut parts = Vec::new();
+            if let Some(n) = name.filter(|s| !s.is_empty()) {
+                parts.push(n);
+            }
+            if let Some(c) = command.filter(|s| !s.is_empty()) {
+                parts.push(c);
+            }
+            out.push(DbRef {
+                label: format!("active job #{id}"),
+                paths,
+                branch: None,
+                task: None,
+                text: parts.join("\n"),
+                match_basename: true,
+            });
+        }
+    }
+
+    // 5. Active resource leases (`resource_tickets`, `queued` or `held`), including workdir,
+    //    log_path, and command of linked `job_id` / `fenced_job_id` rows.
+    {
+        let mut stmt = conn.prepare(
+            "SELECT CAST(t.seq AS TEXT), j1.workdir, j2.workdir, j1.log_path, j2.log_path,
+                    t.branch, t.task, t.command, j1.command, j2.command
+             FROM resource_tickets t
+             LEFT JOIN jobs j1 ON j1.id = t.job_id
+             LEFT JOIN jobs j2 ON j2.id = t.fenced_job_id
+             WHERE t.state IN ('queued', 'held')",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, Option<String>>(1)?,
+                r.get::<_, Option<String>>(2)?,
+                r.get::<_, Option<String>>(3)?,
+                r.get::<_, Option<String>>(4)?,
+                r.get::<_, Option<String>>(5)?,
+                r.get::<_, Option<String>>(6)?,
+                r.get::<_, Option<String>>(7)?,
+                r.get::<_, Option<String>>(8)?,
+                r.get::<_, Option<String>>(9)?,
+            ))
+        })?;
+        for row in rows {
+            let (seq, w1, w2, l1, l2, branch, task, tcmd, j1cmd, j2cmd) = row?;
+            let mut paths = Vec::new();
+            push_path(&mut paths, &ws.repo_root, w1);
+            push_path(&mut paths, &ws.repo_root, w2);
+            push_path(&mut paths, &ws.work_dir, l1);
+            push_path(&mut paths, &ws.work_dir, l2);
+            let mut parts = Vec::new();
+            for s in [tcmd, j1cmd, j2cmd].into_iter().flatten() {
+                if !s.is_empty() {
+                    parts.push(s);
+                }
+            }
+            out.push(DbRef {
+                label: format!("active lease #{seq}"),
+                paths,
+                branch: branch.filter(|b| !b.is_empty()),
+                task: task.filter(|t| !t.is_empty()),
+                text: parts.join("\n"),
+                match_basename: true,
+            });
+        }
+    }
+
+    // 6. Running subagents.
+    {
+        let mut stmt = conn.prepare(
+            "SELECT id, worktree_path, brief FROM subagents WHERE status = 'running'",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, Option<String>>(1)?,
+                r.get::<_, Option<String>>(2)?,
+            ))
+        })?;
+        for row in rows {
+            let (id, worktree_path, brief) = row?;
+            let mut paths = Vec::new();
+            push_path(&mut paths, &ws.repo_root, worktree_path);
+            out.push(DbRef {
+                label: format!("active subagent #{id}"),
+                paths,
+                branch: None,
+                task: None,
+                text: brief.unwrap_or_default(),
+                match_basename: true,
+            });
+        }
+    }
+
     Ok(out)
+}
+
+const BASENAME_NOISE: &[&str] = &[
+    "main", "head", "base", "true", "false", "none", "null", "auto", "local", "default",
+    "test", "tests", "build", "builds", "cache", "caches", "work", "data", "logs",
+    "target", "targets", "item", "items", "task", "tasks", "peer", "peers", "host", "hosts",
+    "branch", "review", "merge", "status", "clean", "check", "debug", "release", "scratch",
+    "source", "server", "client", "worker", "docker", "script", "scripts", "config",
+    "output", "report", "result", "model", "models", "draft", "serve", "open", "done",
+    "live", "plan", "apply", "path", "root", "file", "files", "code", "docs", "note",
+    "notes", "temp", "home", "user", "name", "type", "kind", "info", "warn", "error",
+];
+
+/// True when `name` is distinctive enough to match as a bare directory basename inside free text
+/// (active item titles/bodies/comments, job/lease commands, container labels) without colliding
+/// with generic prose words, short 1-3 char tags (`r1`, `k3`, `b1`, `tmp`), or bare numbers.
+/// Path-qualified references (`peers/<peer>/tasks/<name>`, `caches/builds/<name>`, full path)
+/// always match regardless of this filter.
+fn is_matchable_basename(name: &str) -> bool {
+    if name.len() < 4 || !name.bytes().any(|b| b.is_ascii_alphabetic()) {
+        return false;
+    }
+    let lower = name.to_ascii_lowercase();
+    !BASENAME_NOISE.contains(&lower.as_str())
+}
+
+/// True when a git branch name is distinctive enough to match in active item/job/lease free text.
+fn is_matchable_branch(branch: &str) -> bool {
+    !matches!(branch, "dev" | "main" | "master")
+        && (branch.contains('/') || is_matchable_basename(branch))
 }
 
 fn is_path_word_char(c: char) -> bool {
     c.is_alphanumeric() || "-_.".contains(c)
+}
+
+/// Right-hand token boundary: rejects trailing word characters, while allowing a sentence-ending
+/// period (`.`) that is NOT followed by another path word character (e.g. `uses foo-bar.` matches
+/// `foo-bar`, while `foo-bar.bak` and `foo-bar..z` do not).
+fn right_boundary_ok(after: &str) -> bool {
+    let mut chars = after.chars();
+    match chars.next() {
+        None => true,
+        Some('.') => !matches!(chars.next(), Some(c) if is_path_word_char(c)),
+        Some(c) => !is_path_word_char(c),
+    }
 }
 
 /// True if `text` names `path` itself or something inside it (not a sibling sharing a prefix or
@@ -1717,7 +2163,7 @@ fn mentions(text: &str, path: &str) -> bool {
     }
     text.match_indices(path).any(|(i, _)| {
         let left_ok = !matches!(text[..i].chars().next_back(), Some(c) if is_path_word_char(c));
-        let right_ok = !matches!(text[i + path.len()..].chars().next(), Some(c) if is_path_word_char(c));
+        let right_ok = right_boundary_ok(&text[i + path.len()..]);
         left_ok && right_ok
     })
 }
@@ -1729,8 +2175,7 @@ fn mentions_relative(text: &str, rel: &str) -> bool {
         return false;
     }
     text.match_indices(rel).any(|(i, _)| {
-        let right_ok = !matches!(text[i + rel.len()..].chars().next(), Some(c) if is_path_word_char(c));
-        if !right_ok {
+        if !right_boundary_ok(&text[i + rel.len()..]) {
             return false;
         }
         let before = &text[..i];
@@ -3957,8 +4402,10 @@ mod tests {
         // A running container mounting builds/x/sub keeps builds/x (removing it would remove the mount).
         let r = container("running-sub", true, vec![sub.clone()]);
         assert_eq!(r, vec![format!("container mount {} (running-sub 0123456789ab, running)", sub.display())]);
-        // A stopped container keeps its own narrow mount and what is under it, never a folder above it.
-        assert_eq!(container("stopped-sub", false, vec![sub.clone()]), Vec::<String>::new());
+        // A stopped container mounting builds/x/sub ALSO keeps builds/x (#1355: removing builds/x
+        // would destroy the stopped container's narrow mount), while broad stopped mounts stay relaxed.
+        let r = container("stopped-sub", false, vec![sub.clone()]);
+        assert_eq!(r, vec![format!("container mount {} (stopped-sub 0123456789ab, stopped)", sub.display())]);
         let r = container("stopped-x", false, vec![x.clone()]);
         assert_eq!(r, vec![format!("container mount {} (stopped-x 0123456789ab, stopped)", x.display())]);
         let docker_stopped_x = fake_docker(&bin, "stopped-parent-x", &[("0123456789abcdef0123", "stopped-parent-x", false, vec![x.clone()])]);
@@ -3967,16 +4414,28 @@ mod tests {
         assert_eq!(r_sub, vec![format!("container mount {} (stopped-parent-x 0123456789ab, stopped)", x.display())]);
         // Unrelated mounts keep nothing.
         assert!(container("running-other", true, vec![t.path().join("elsewhere"), ws.caches_dir.join("builds/x-2")]).is_empty());
-        // Plan: stopped broad + stopped-above mounts leave builds/x removable; running repo mount protects it.
+        // Plan: stopped broad-only container leaves builds/x removable; stopped container with a
+        // narrow descendant mount builds/x/sub protects builds/x (#1355); running repo mount protects it.
         age(&sub, 10);
         age(&x, 10);
-        let docker_stopped_plan = fake_docker(&bin, "docker-plan-stopped", &[
+        let docker_stopped_broad_only = fake_docker(&bin, "docker-plan-stopped-broad", &[
+            ("aaaaaaaaaaaaaaaa", "old-duel", false, vec![root.clone()]),
+        ]);
+        let preview_broad = plan(&ws, &conn, "h", &["builds"], 72, &Probes { docker: docker_stopped_broad_only, ..quiet() }).unwrap();
+        let c_broad = preview_broad.categories["builds"].iter().find(|c| c.path == x.display().to_string()).expect("builds/x listed");
+        assert!(!c_broad.live, "{:?}", c_broad.live_reasons);
+
+        let docker_stopped_narrow_sub = fake_docker(&bin, "docker-plan-stopped-sub", &[
             ("aaaaaaaaaaaaaaaa", "old-duel", false, vec![root.clone()]),
             ("bbbbbbbbbbbbbbbb", "old-wip", false, vec![root.clone(), sub.clone()]),
         ]);
-        let preview = plan(&ws, &conn, "h", &["builds"], 72, &Probes { docker: docker_stopped_plan, ..quiet() }).unwrap();
+        let preview = plan(&ws, &conn, "h", &["builds"], 72, &Probes { docker: docker_stopped_narrow_sub, ..quiet() }).unwrap();
         let c = preview.categories["builds"].iter().find(|c| c.path == x.display().to_string()).expect("builds/x listed");
-        assert!(!c.live, "{:?}", c.live_reasons);
+        assert!(
+            c.live && c.live_reasons.iter().any(|r| r.contains(&sub.display().to_string()) && r.contains("old-wip") && r.contains("stopped")),
+            "stopped container mounting builds/x/sub must keep builds/x live: {:?}",
+            c.live_reasons
+        );
 
         let docker_running_plan = fake_docker(&bin, "docker-plan-running", &[
             ("aaaaaaaaaaaaaaaa", "live-duel", true, vec![root.clone()]),
@@ -4939,5 +5398,497 @@ mod tests {
         // NOT on every unchanged item!
         assert_eq!(count_lines(&docker_inspect_calls), 3, "docker inspect must only reload on actual ps diffs");
         assert_eq!(count_lines(&docker_ps_calls), 9, "docker ps must probe before every candidate (1 initial + 8)");
+    }
+
+    fn age_tree_days(root: &Path, days: u64) {
+        let mut all: Vec<PathBuf> = vec![root.to_path_buf()];
+        let mut i = 0;
+        while i < all.len() {
+            if let Ok(m) = std::fs::symlink_metadata(&all[i]) {
+                if m.is_dir() {
+                    if let Ok(rd) = std::fs::read_dir(&all[i]) {
+                        for e in rd.flatten() {
+                            all.push(e.path());
+                        }
+                    }
+                }
+            }
+            i += 1;
+        }
+        for p in all.iter().rev() {
+            if std::fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_symlink()) {
+                age_link(p, days);
+            } else {
+                age(p, days);
+            }
+        }
+    }
+
+    fn make_aged_worktree(repo: &Path, wt: &Path, branch: Option<&str>, days: u64) -> PathBuf {
+        std::fs::create_dir_all(wt.parent().unwrap()).unwrap();
+        match branch {
+            Some(b) => git(repo, &["worktree", "add", "-q", "-b", b, &wt.display().to_string()]),
+            None => git(repo, &["worktree", "add", "-q", "--detach", &wt.display().to_string()]),
+        }
+        age_tree_days(wt, days);
+        wt.canonicalize().unwrap()
+    }
+
+    #[test]
+    fn test_item1355_container_mounts_protect_worktrees_builds_and_task_caches_running_and_stopped() {
+        let _serial = one_at_a_time();
+        let (t, ws, conn) = scratch_ws(false);
+        git(&ws.repo_root, &["init", "-q", "-b", "dev"]);
+        std::fs::write(ws.repo_root.join(".gitignore"), "peerswarm.state/\n").unwrap();
+        git(&ws.repo_root, &["add", ".gitignore"]);
+        git(&ws.repo_root, &["commit", "-q", "-m", "init"]);
+
+        let peers_tasks = ws.peers_dir.join("claude/tasks");
+        let wt_running = make_aged_worktree(&ws.repo_root, &peers_tasks.join("wt-running-mount"), None, 10);
+        let wt_stopped_exact = make_aged_worktree(&ws.repo_root, &peers_tasks.join("wt-stopped-exact"), None, 10);
+        let wt_stopped_desc = make_aged_worktree(&ws.repo_root, &peers_tasks.join("wt-stopped-desc"), None, 10);
+        std::fs::create_dir_all(wt_stopped_desc.join("third_party/sparkinfer")).unwrap();
+        age_tree_days(&wt_stopped_desc, 10);
+        let wt_paused = make_aged_worktree(&ws.repo_root, &peers_tasks.join("wt-paused-mount"), None, 10);
+        let wt_created = make_aged_worktree(&ws.repo_root, &peers_tasks.join("wt-created-mount"), None, 10);
+        let wt_binds_only = make_aged_worktree(&ws.repo_root, &peers_tasks.join("wt-binds-only"), None, 10);
+        let wt_hc_mounts = make_aged_worktree(&ws.repo_root, &peers_tasks.join("wt-hc-mounts-only"), None, 10);
+        let wt_labeled = make_aged_worktree(&ws.repo_root, &peers_tasks.join("glm54-1202-daemon"), None, 10);
+        let wt_unmounted = make_aged_worktree(&ws.repo_root, &peers_tasks.join("glm54-1202-daemon-stale"), None, 10);
+
+        let make_old_dir = |p: PathBuf, sub: &str| {
+            std::fs::create_dir_all(p.join(sub)).unwrap();
+            std::fs::write(p.join(sub).join("f.bin"), "old").unwrap();
+            age_tree_days(&p, 10);
+            p.canonicalize().unwrap()
+        };
+        let build_stopped_desc = make_old_dir(ws.caches_dir.join("builds/my-build-stopped"), "container-home");
+        let wip_run_stopped = make_old_dir(
+            ws.caches_dir.join("wip-run/claude-glm54-1202"),
+            "real2/serve-glm54/bin",
+        );
+        let build_unmounted = make_old_dir(ws.caches_dir.join("builds/stale-unmounted-build"), "out");
+        let tc_stopped_desc = make_old_dir(ws.caches_dir.join("glm54-task-cache"), "sub/data");
+        let tc_unmounted = make_old_dir(ws.caches_dir.join("stale-unmounted-cache"), "sub");
+
+        let bin = t.path().join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let make_docker = |label: &str, containers: serde_json::Value| -> Probes {
+            let json_path = bin.join(format!("{label}.json"));
+            let ps_path = bin.join(format!("{label}.ps"));
+            std::fs::write(&json_path, serde_json::to_vec(&containers).unwrap()).unwrap();
+            let ps_lines: String = containers
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|c| {
+                    format!(
+                        "{} {}\n",
+                        c["Id"].as_str().unwrap(),
+                        c["State"]["Status"].as_str().unwrap()
+                    )
+                })
+                .collect();
+            std::fs::write(&ps_path, ps_lines).unwrap();
+            Probes {
+                docker: fake(
+                    &bin,
+                    &format!("docker-{label}"),
+                    &format!("case \"$1\" in ps) cat '{}';; inspect) cat '{}';; esac", ps_path.display(), json_path.display()),
+                ),
+                ..quiet()
+            }
+        };
+
+        let root_canon = ws.repo_root.canonicalize().unwrap();
+        let probes = make_docker("mix1355", serde_json::json!([
+            {
+                "Id": "1000000000000000000000000000000000000000000000000000000000000001",
+                "Name": "/c-running-wt",
+                "State": {"Status": "running", "Running": true},
+                "Mounts": [{"Type": "bind", "Source": wt_running.display().to_string(), "Destination": "/work"}],
+            },
+            {
+                "Id": "1000000000000000000000000000000000000000000000000000000000000002",
+                "Name": "/c-stopped-exact",
+                "State": {"Status": "exited", "Running": false},
+                "Mounts": [
+                    {"Type": "bind", "Source": root_canon.display().to_string(), "Destination": "/repo"},
+                    {"Type": "bind", "Source": wt_stopped_exact.display().to_string(), "Destination": "/src"},
+                ],
+            },
+            {
+                "Id": "1000000000000000000000000000000000000000000000000000000000000003",
+                "Name": "/c-stopped-desc",
+                "State": {"Status": "exited", "Running": false},
+                "Mounts": [
+                    {"Type": "bind", "Source": wt_stopped_desc.join("third_party/sparkinfer").display().to_string(), "Destination": "/sparkinfer"},
+                    {"Type": "bind", "Source": build_stopped_desc.join("container-home").display().to_string(), "Destination": "/home/dev"},
+                    {"Type": "bind", "Source": wip_run_stopped.join("real2/serve-glm54/bin").display().to_string(), "Destination": "/opt/cuteafd/bin"},
+                    {"Type": "bind", "Source": tc_stopped_desc.join("sub/data").display().to_string(), "Destination": "/cache"},
+                ],
+            },
+            {
+                "Id": "1000000000000000000000000000000000000000000000000000000000000004",
+                "Name": "/c-paused",
+                "State": {"Status": "paused", "Running": true, "Paused": true},
+                "Mounts": [{"Type": "bind", "Source": wt_paused.display().to_string(), "Destination": "/src"}],
+            },
+            {
+                "Id": "1000000000000000000000000000000000000000000000000000000000000005",
+                "Name": "/c-created",
+                "State": {"Status": "created", "Running": false},
+                "Mounts": [{"Type": "bind", "Source": wt_created.display().to_string(), "Destination": "/src"}],
+            },
+            {
+                "Id": "1000000000000000000000000000000000000000000000000000000000000006",
+                "Name": "/c-binds-and-label",
+                "State": {"Status": "exited", "Running": false},
+                "Mounts": [],
+                "HostConfig": {
+                    "Binds": [
+                        format!("{}:/bound:ro", wt_binds_only.display()),
+                        "named-docker-vol:/vol:rw",
+                    ],
+                    "Mounts": [
+                        {"Type": "bind", "Source": wt_hc_mounts.display().to_string(), "Target": "/hc-mount"}
+                    ]
+                },
+                "Config": {
+                    "Labels": {
+                        "io.peerswarm.worktree": "glm54-1202-daemon"
+                    }
+                }
+            }
+        ]));
+
+        let preview = plan(&ws, &conn, "h", &["worktrees", "builds", "task-caches"], 24, &probes).unwrap();
+        let find = |kind: &str, p: &Path| {
+            preview.categories[kind]
+                .iter()
+                .find(|c| Path::new(&c.path) == p)
+                .unwrap_or_else(|| panic!("missing {kind} candidate {}", p.display()))
+        };
+
+        for (kind, protected, needle) in [
+            ("worktrees", &wt_running, "c-running-wt"),
+            ("worktrees", &wt_stopped_exact, "c-stopped-exact"),
+            ("worktrees", &wt_stopped_desc, "c-stopped-desc"),
+            ("worktrees", &wt_paused, "c-paused"),
+            ("worktrees", &wt_created, "c-created"),
+            ("worktrees", &wt_binds_only, "c-binds-and-label"),
+            ("worktrees", &wt_hc_mounts, "c-binds-and-label"),
+            ("worktrees", &wt_labeled, "container label io.peerswarm.worktree=glm54-1202-daemon"),
+            ("builds", &build_stopped_desc, "c-stopped-desc"),
+            ("builds", &wip_run_stopped, "c-stopped-desc"),
+            ("task-caches", &tc_stopped_desc, "c-stopped-desc"),
+        ] {
+            let c = find(kind, protected);
+            assert!(
+                c.live && c.live_reasons.iter().any(|r| r.contains(needle)),
+                "{kind} {} should be LIVE with {needle:?}, got: {:?}",
+                protected.display(),
+                c.live_reasons
+            );
+        }
+
+        // Unmounted, unreferenced old paths (including prefix sibling) remain clean [candidate]s!
+        assert!(!find("worktrees", &wt_unmounted).live, "{:?}", find("worktrees", &wt_unmounted).live_reasons);
+        assert!(!find("builds", &build_unmounted).live, "{:?}", find("builds", &build_unmounted).live_reasons);
+        assert!(!find("task-caches", &tc_unmounted).live, "{:?}", find("task-caches", &tc_unmounted).live_reasons);
+
+        // Fail-closed: empty `[]` from `docker inspect` when `docker ps` is non-empty MUST fail closed.
+        let empty_inspect = Probes {
+            docker: fake(
+                &bin,
+                "docker-empty-inspect",
+                "case \"$1\" in ps) echo 'aaaa exited';; inspect) echo '[]';; esac",
+            ),
+            ..quiet()
+        };
+        let p_fail = plan(&ws, &conn, "h", &["worktrees", "builds", "task-caches"], 24, &empty_inspect).unwrap();
+        for (kind, path) in [
+            ("worktrees", &wt_unmounted),
+            ("builds", &build_unmounted),
+            ("task-caches", &tc_unmounted),
+        ] {
+            let c = p_fail.categories[kind].iter().find(|c| Path::new(&c.path) == path).unwrap();
+            assert!(
+                c.live && c.live_reasons.iter().any(|r| r.contains("container check failed (fail closed)")),
+                "empty docker inspect for non-empty ps must fail closed on {kind}: {:?}",
+                c.live_reasons
+            );
+        }
+
+        // Apply removes ONLY the 3 unmounted/unreferenced directories and preserves every container-backed path.
+        let actor = Actor::new(&ws, "agy", None).unwrap();
+        let rep = apply(&ws, &conn, "h", &["worktrees", "builds", "task-caches"], 24, &actor, &probes).unwrap();
+        assert!(rep.failed.is_empty(), "{:?}", rep.failed);
+        let mut removed: Vec<PathBuf> = rep.removed.iter().map(|r| PathBuf::from(&r.path)).collect();
+        removed.sort();
+        let mut expected = vec![wt_unmounted.clone(), build_unmounted.clone(), tc_unmounted.clone()];
+        expected.sort();
+        assert_eq!(removed, expected, "skipped={:?}", rep.skipped);
+        for keep in [
+            &wt_running, &wt_stopped_exact, &wt_stopped_desc, &wt_paused, &wt_created,
+            &wt_binds_only, &wt_hc_mounts, &wt_labeled, &build_stopped_desc, &wip_run_stopped, &tc_stopped_desc,
+        ] {
+            assert!(keep.is_dir(), "container-protected path was deleted: {}", keep.display());
+        }
+    }
+
+    #[test]
+    fn test_item1355_active_item_comments_jobs_and_leases_protect_worktrees_builds_and_task_caches() {
+        let _serial = one_at_a_time();
+        let (_t, ws, conn) = scratch_ws(false);
+        git(&ws.repo_root, &["init", "-q", "-b", "dev"]);
+        std::fs::write(ws.repo_root.join(".gitignore"), "peerswarm.state/\n").unwrap();
+        git(&ws.repo_root, &["add", ".gitignore"]);
+        git(&ws.repo_root, &["commit", "-q", "-m", "init"]);
+
+        let claude_tasks = ws.peers_dir.join("claude/tasks");
+        // Exact #1212 incident scenario: detached worktree >24h referenced only in an in_progress item comment.
+        let wt_daemon = make_aged_worktree(&ws.repo_root, &claude_tasks.join("glm54-1202-daemon"), None, 10);
+        let wt_daemon_sibling = make_aged_worktree(&ws.repo_root, &claude_tasks.join("glm54-1202-daemon-old"), None, 10);
+        let wt_branch_in_comment = make_aged_worktree(
+            &ws.repo_root,
+            &claude_tasks.join("custom-landing-dir"),
+            Some("work/claude/glm54-1202-joint"),
+            10,
+        );
+        let wt_table_linked = make_aged_worktree(&ws.repo_root, &claude_tasks.join("wt-table-linked"), None, 10);
+        let wt_queued_job = make_aged_worktree(&ws.repo_root, &claude_tasks.join("queued-wt-1355"), None, 10);
+        let wt_fenced_lease = make_aged_worktree(&ws.repo_root, &claude_tasks.join("fenced-wt-1355"), None, 10);
+        let wt_subagent_brief = make_aged_worktree(&ws.repo_root, &claude_tasks.join("subagent-wt-1355"), None, 10);
+        let wt_done_ref = make_aged_worktree(&ws.repo_root, &claude_tasks.join("done-wt-1355"), None, 10);
+        let wt_cancelled_ref = make_aged_worktree(&ws.repo_root, &claude_tasks.join("cancelled-wt-1355"), None, 10);
+        let wt_backlog_ref = make_aged_worktree(&ws.repo_root, &claude_tasks.join("backlog-wt-1355"), None, 10);
+        let wt_toctou = make_aged_worktree(&ws.repo_root, &claude_tasks.join("toctou-comment-wt"), None, 10);
+
+        let make_old_dir = |p: PathBuf| {
+            std::fs::create_dir_all(&p).unwrap();
+            std::fs::write(p.join("artifact.bin"), "old").unwrap();
+            age_tree_days(&p, 10);
+            p.canonicalize().unwrap()
+        };
+        let build_title_ref = make_old_dir(ws.caches_dir.join("builds/agy-gc1355-target"));
+        let build_queued_ref = make_old_dir(ws.caches_dir.join("builds/queued-build-1355"));
+        let build_leased_task = make_old_dir(ws.caches_dir.join("builds/leased-build-1355"));
+        let build_noise_generic = make_old_dir(ws.caches_dir.join("builds/report"));
+        let build_noise_digits = make_old_dir(ws.caches_dir.join("builds/2026"));
+        let build_explicit_noise_path = make_old_dir(ws.caches_dir.join("builds/check"));
+        let build_stale = make_old_dir(ws.caches_dir.join("builds/truly-stale-build"));
+        let tc_review_body = make_old_dir(ws.caches_dir.join("glm54-cache-1355"));
+        let tc_stale = make_old_dir(ws.caches_dir.join("truly-stale-cache"));
+
+        // 1. in_progress item (#1212 equivalent): NULL branch & worktree_path, title names build dir,
+        //    comments name `glm54-1202-daemon.` (trailing period!), branch `work/claude/glm54-1202-joint`,
+        //    prose words `report`/`2026` (must NOT over-protect generic/numeric dirs), and explicit
+        //    relative path `caches/builds/check` (MUST protect even though `check` is generic).
+        conn.execute(
+            "INSERT INTO items (title, body, status, created_at, updated_at)
+             VALUES ('GLM-5.4 live qual using agy-gc1355-target', 'See report 2026 and caches/builds/check.', 'in_progress', 't', 't')",
+            [],
+        )
+        .unwrap();
+        let active_item_id = conn.last_insert_rowid();
+        conn.execute(
+            "INSERT INTO item_comments (item_id, author, body, created_at)
+             VALUES (?1, 'claude', 'Start 3 uses glm54-1202-daemon. Landing branch (work/claude/glm54-1202-joint) has different kernels.', 't')",
+            params![active_item_id],
+        )
+        .unwrap();
+        // Worktree linked via `worktrees.item_id` (even when `items.worktree_path` is NULL).
+        conn.execute(
+            "INSERT INTO worktrees (path, peer_id, task_slug, branch, item_id, created_at)
+             VALUES (?1, 'claude', 'wt-table-linked', '', ?2, 't')",
+            params![wt_table_linked.display().to_string(), active_item_id],
+        )
+        .unwrap();
+
+        // 2. review item naming a task-cache in its body.
+        conn.execute(
+            "INSERT INTO items (title, body, status, created_at, updated_at)
+             VALUES ('Review item', 'Validate against glm54-cache-1355 before merge', 'review', 't', 't')",
+            [],
+        )
+        .unwrap();
+        let review_item_id = conn.last_insert_rowid();
+
+        // 3. Terminal (`done`, `cancelled`) and backlog (`open`) items mentioning old worktrees in comments.
+        for (status, name) in [
+            ("done", "done-wt-1355"),
+            ("cancelled", "cancelled-wt-1355"),
+            ("open", "backlog-wt-1355"),
+        ] {
+            conn.execute(
+                "INSERT INTO items (title, body, status, created_at, updated_at) VALUES (?1, ?2, ?3, 't', 't')",
+                params![format!("item {name}"), format!("body mentions {name}"), status],
+            )
+            .unwrap();
+            let iid = conn.last_insert_rowid();
+            conn.execute(
+                "INSERT INTO item_comments (item_id, author, body, created_at) VALUES (?1, 'claude', ?2, 't')",
+                params![iid, format!("comment mentions {name}")],
+            )
+            .unwrap();
+        }
+
+        // 4. Queued durable job whose command references a worktree (relative path) and build (basename).
+        conn.execute(
+            "INSERT INTO jobs (name, unit_name, host, peer_id, workdir, locks_json, command, log_path, exit_file, status, started_at, last_checked_at)
+             VALUES ('q-job', 'u-queued-1355', 'local', 'claude', '/', '[]',
+                     'env TARGET=queued-build-1355 TREE=peers/claude/tasks/queued-wt-1355 bash run.sh',
+                     '/tmp/q.log', '/tmp/q.exit', 'queued', 't', 't')",
+            [],
+        )
+        .unwrap();
+        let queued_job_id = conn.last_insert_rowid();
+
+        // 5. Held resource lease fenced on a failed job whose workdir is main, while its command names fenced-wt-1355;
+        //    plus a queued lease whose `task` names `leased-build-1355`.
+        conn.execute(
+            "INSERT INTO jobs (name, unit_name, host, peer_id, workdir, locks_json, command, log_path, exit_file, status, started_at, last_checked_at)
+             VALUES ('fenced-j', 'u-fenced-1355', 'local', 'claude', '/', '[]',
+                     'env TREE=peers/claude/tasks/fenced-wt-1355 bash serve.sh',
+                     '/tmp/f.log', '/tmp/f.exit', 'failed', 't', 't')",
+            [],
+        )
+        .unwrap();
+        let fenced_job_id = conn.last_insert_rowid();
+        conn.execute(
+            "INSERT INTO resource_tickets (resources_json, exclusive, is_gate, state, pid, pid_start_ticks, owner, command, fenced_job_id, created_at)
+             VALUES ('[\"gpu0\"]', 0, 0, 'held', 1, 1, 'claude', 'hold', ?1, 't')",
+            params![fenced_job_id],
+        )
+        .unwrap();
+        let fenced_lease_seq = conn.last_insert_rowid();
+        conn.execute(
+            "INSERT INTO resource_tickets (resources_json, exclusive, is_gate, state, pid, pid_start_ticks, owner, command, task, created_at)
+             VALUES ('[\"build\"]', 0, 0, 'queued', 1, 1, 'agy', 'cargo test', 'leased-build-1355', 't')",
+            [],
+        )
+        .unwrap();
+        let task_lease_seq = conn.last_insert_rowid();
+
+        // 6. Running subagent whose brief names `subagent-wt-1355`.
+        conn.execute(
+            "INSERT INTO subagents (id, peer_id, brief, status, started_at, last_seen_at)
+             VALUES ('sa-1355', 'agy', 'Inspect subagent-wt-1355 and report results.', 'running', 't', 't')",
+            [],
+        )
+        .unwrap();
+
+        let preview = plan(&ws, &conn, "h", &["worktrees", "builds", "task-caches"], 24, &quiet()).unwrap();
+        let find = |kind: &str, p: &Path| {
+            preview.categories[kind]
+                .iter()
+                .find(|c| Path::new(&c.path) == p)
+                .unwrap_or_else(|| panic!("missing {kind} candidate {}", p.display()))
+        };
+
+        // Every actively referenced path MUST be [LIVE] with the right reference label.
+        for (kind, path, want) in [
+            ("worktrees", &wt_daemon, format!("referenced by active item #{active_item_id}")),
+            ("worktrees", &wt_branch_in_comment, format!("referenced by active item #{active_item_id}")),
+            ("worktrees", &wt_table_linked, format!("referenced by active item #{active_item_id}")),
+            ("worktrees", &wt_queued_job, format!("referenced by active job #{queued_job_id}")),
+            ("worktrees", &wt_fenced_lease, format!("referenced by active lease #{fenced_lease_seq}")),
+            ("worktrees", &wt_subagent_brief, "referenced by active subagent #sa-1355".to_string()),
+            ("builds", &build_title_ref, format!("referenced by active item #{active_item_id}")),
+            ("builds", &build_explicit_noise_path, format!("referenced by active item #{active_item_id}")),
+            ("builds", &build_queued_ref, format!("referenced by active job #{queued_job_id}")),
+            ("builds", &build_leased_task, format!("referenced by active lease #{task_lease_seq}")),
+            ("task-caches", &tc_review_body, format!("referenced by active item #{review_item_id}")),
+        ] {
+            let c = find(kind, path);
+            assert!(
+                c.live && c.live_reasons.iter().any(|r| r == &want),
+                "{kind} {} expected {want:?}, got {:?}",
+                path.display(),
+                c.live_reasons
+            );
+        }
+
+        // Unreferenced, terminal-item, backlog-prose, prefix-sibling, generic-word, and pure-numeric
+        // paths MUST stay clean [candidate]s (zero false over-protection).
+        for (kind, path) in [
+            ("worktrees", &wt_daemon_sibling),
+            ("worktrees", &wt_done_ref),
+            ("worktrees", &wt_cancelled_ref),
+            ("worktrees", &wt_backlog_ref),
+            ("worktrees", &wt_toctou),
+            ("builds", &build_noise_generic),
+            ("builds", &build_noise_digits),
+            ("builds", &build_stale),
+            ("task-caches", &tc_stale),
+        ] {
+            let c = find(kind, path);
+            assert!(
+                !c.live,
+                "{kind} {} should be a clean [candidate], got {:?}",
+                path.display(),
+                c.live_reasons
+            );
+        }
+
+        // TOCTOU mid-apply protection: adding a comment to the in_progress item naming
+        // `toctou-comment-wt` right before recheck prevents deleting it.
+        let actor = Actor::new(&ws, "agy", None).unwrap();
+        let ctx = LiveContext::load_for_kinds(&ws, &conn, &quiet(), &["worktrees"]).unwrap().for_age(24);
+        let loaded_at = Instant::now();
+        let planned = vec![("worktrees".to_string(), candidates(&ws, &ctx, "worktrees", 24))];
+        let rep = apply_planned(
+            &ws,
+            &conn,
+            "h",
+            &["worktrees"],
+            24,
+            &actor,
+            &quiet(),
+            planned,
+            ctx,
+            loaded_at,
+            None,
+            None,
+            &mut |db, cand| {
+                if Path::new(&cand.path) == wt_toctou {
+                    db.execute(
+                        "INSERT INTO item_comments (item_id, author, body, created_at)
+                         VALUES (?1, 'claude', 'Now actively using toctou-comment-wt!', 't')",
+                        params![active_item_id],
+                    )
+                    .unwrap();
+                }
+            },
+        )
+        .unwrap();
+        assert!(rep.failed.is_empty(), "{:?}", rep.failed);
+        assert!(wt_toctou.is_dir(), "mid-apply item comment must protect toctou-comment-wt");
+        assert!(wt_daemon.is_dir() && wt_branch_in_comment.is_dir() && wt_table_linked.is_dir());
+        assert!(!wt_daemon_sibling.exists() && !wt_done_ref.exists() && !wt_cancelled_ref.exists() && !wt_backlog_ref.exists());
+
+        // Once the in_progress item is completed and subagent ends, their referenced dirs become [candidate]s.
+        conn.execute("UPDATE items SET status = 'done' WHERE id = ?1", params![active_item_id]).unwrap();
+        conn.execute("UPDATE subagents SET status = 'completed' WHERE id = 'sa-1355'", []).unwrap();
+        let after = plan(&ws, &conn, "h", &["worktrees", "builds"], 24, &quiet()).unwrap();
+        for (kind, path) in [
+            ("worktrees", &wt_daemon),
+            ("worktrees", &wt_branch_in_comment),
+            ("worktrees", &wt_table_linked),
+            ("worktrees", &wt_subagent_brief),
+            ("builds", &build_title_ref),
+        ] {
+            let c = after.categories[kind].iter().find(|c| Path::new(&c.path) == path).unwrap();
+            assert!(!c.live, "{kind} {} should be [candidate] after item/subagent completes: {:?}", path.display(), c.live_reasons);
+        }
+
+        // Verify right-boundary period handling in `mentions` and `mentions_relative`.
+        assert!(mentions("Start 3 uses glm54-1202-daemon.", "glm54-1202-daemon"));
+        assert!(mentions("Start 3 uses glm54-1202-daemon. Next step", "glm54-1202-daemon"));
+        assert!(!mentions("Start 3 uses glm54-1202-daemon.bak", "glm54-1202-daemon"));
+        assert!(!mentions("Start 3 uses glm54-1202-daemon-2.", "glm54-1202-daemon"));
+        assert!(mentions_relative("See peers/claude/tasks/glm54-1202-daemon.", "peers/claude/tasks/glm54-1202-daemon"));
+        assert!(!mentions_relative("See peers/claude/tasks/glm54-1202-daemon.tar", "peers/claude/tasks/glm54-1202-daemon"));
     }
 }

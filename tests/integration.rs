@@ -3562,6 +3562,163 @@ fn test_gc73_plan_apply_audit_and_worktree_remove() {
     holder.wait().unwrap();
 }
 
+/// #1355: CLI end-to-end verification that `peerswarm gc --plan/--apply` treats aged (>24h)
+/// worktrees, builds, and task-caches as `[LIVE]` when mounted by a running OR stopped container
+/// (including descendant mounts and `HostConfig.Binds`) or referenced by an `in_progress`/`review`
+/// item's body/comments or active job, while still classifying truly unreferenced paths as `[candidate]`.
+#[test]
+fn test_item1355_gc_cli_protects_container_mounts_and_active_item_refs() {
+    let (tmp, root) = setup_temp_repo();
+    let ws = Workspace::discover(Some(&root)).unwrap();
+    state::init_workspace(&ws, false).unwrap();
+    let conn = open_workspace_db(&ws).unwrap();
+    let git = |dir: &Path, args: &[&str]| {
+        let o = Command::new("git").arg("-C").arg(dir).args(args).output().unwrap();
+        assert!(o.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&o.stderr));
+    };
+    let mk_detached = |peer: &str, task: &str| {
+        let wt = ws.peers_dir.join(peer).join("tasks").join(task);
+        std::fs::create_dir_all(wt.parent().unwrap()).unwrap();
+        git(&root, &["worktree", "add", "-q", "--detach", wt.to_str().unwrap()]);
+        wt.canonicalize().unwrap()
+    };
+
+    let wt_daemon = mk_detached("claude", "glm54-1202-daemon");
+    let wt_stopped_ctr = mk_detached("claude", "glm54-1202-mounted");
+    std::fs::create_dir_all(wt_stopped_ctr.join("third_party/sparkinfer")).unwrap();
+    let wt_stale = mk_detached("claude", "glm54-1202-stale");
+
+    let build_review = ws.caches_dir.join("builds/glm54-review-target");
+    let build_stopped_ctr = ws.caches_dir.join("builds/glm54-stopped-ctr-build");
+    let build_stale = ws.caches_dir.join("builds/glm54-stale-build");
+    for d in [
+        build_review.join("out"),
+        build_stopped_ctr.join("container-home"),
+        build_stale.join("out"),
+    ] {
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(d.join("f"), "x").unwrap();
+    }
+    let build_review = build_review.canonicalize().unwrap();
+    let build_stopped_ctr = build_stopped_ctr.canonicalize().unwrap();
+    let build_stale = build_stale.canonicalize().unwrap();
+
+    for p in [&wt_daemon, &wt_stopped_ctr, &wt_stale, &ws.caches_dir] {
+        age_tree(p, 5);
+    }
+
+    // Active `in_progress` item with comment referencing `glm54-1202-daemon.` (exact #1212 scenario).
+    conn.execute(
+        "INSERT INTO items (title, body, status, created_at, updated_at)
+         VALUES ('GLM-5.4 2B live qual', '', 'in_progress', 't', 't')",
+        [],
+    )
+    .unwrap();
+    let item_1212 = conn.last_insert_rowid();
+    conn.execute(
+        "INSERT INTO item_comments (item_id, author, body, created_at)
+         VALUES (?1, 'claude', 'Mounted server uses glm54-1202-daemon.', 't')",
+        rusqlite::params![item_1212],
+    )
+    .unwrap();
+
+    // Active `review` item referencing `glm54-review-target` in its body.
+    conn.execute(
+        "INSERT INTO items (title, body, status, created_at, updated_at)
+         VALUES ('GLM-5.4 review', 'Built in glm54-review-target', 'review', 't', 't')",
+        [],
+    )
+    .unwrap();
+
+    // Fake docker: stopped (`exited`) container mounting a descendant of `wt_stopped_ctr` via
+    // `HostConfig.Binds` and a descendant of `build_stopped_ctr` via `Mounts`.
+    let bin = tmp.path().join("fakebin");
+    write_exec(&bin.join("systemctl"), "exit 0");
+    write_exec(&bin.join("gh"), "echo '[]'");
+    let inspect_json = serde_json::json!([{
+        "Id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "Name": "/cuteafd-coordinator-glm54-stopped",
+        "State": {"Status": "exited", "Running": false},
+        "Mounts": [{
+            "Type": "bind",
+            "Source": build_stopped_ctr.join("container-home").display().to_string(),
+            "Destination": "/home/dev"
+        }],
+        "HostConfig": {
+            "Binds": [
+                format!("{}:/sparkinfer:ro", wt_stopped_ctr.join("third_party/sparkinfer").display())
+            ]
+        }
+    }]);
+    let inspect_file = tmp.path().join("docker-inspect-1355.json");
+    std::fs::write(&inspect_file, serde_json::to_vec(&inspect_json).unwrap()).unwrap();
+    write_exec(
+        &bin.join("docker"),
+        &format!(
+            "case \"$1\" in ps) echo 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa exited';; inspect) cat '{}';; esac",
+            inspect_file.display()
+        ),
+    );
+
+    let path_env = format!("{}:/usr/bin:/bin", bin.display());
+    let run = |args: &[&str]| {
+        Command::new(bin_path())
+            .env("PATH", &path_env)
+            .env("PEERSWARM_STATE_DIR", &ws.state_dir)
+            .env_remove("PEERSWARM_ROOT")
+            .env_remove("PEERSWARM_HOST_ROLE")
+            .env_remove("PEERSWARM_PEER")
+            .arg("--root")
+            .arg(&root)
+            .args(args)
+            .output()
+            .unwrap()
+    };
+
+    // Human-readable `--plan` must label protected paths `[LIVE: ...]` and unreferenced ones `[candidate]`.
+    let plan_text_out = run(&["gc", "--plan", "--older-than-days", "1"]);
+    assert!(plan_text_out.status.success(), "stderr: {}", String::from_utf8_lossy(&plan_text_out.stderr));
+    let plan_text = String::from_utf8_lossy(&plan_text_out.stdout);
+    let line_for = |p: &Path| {
+        let needle = p.display().to_string();
+        plan_text
+            .lines()
+            .find(|l| l.contains(&needle))
+            .unwrap_or_else(|| panic!("missing {needle} in plan output:\n{plan_text}"))
+            .to_string()
+    };
+    assert!(line_for(&wt_daemon).contains("[LIVE:") && line_for(&wt_daemon).contains("referenced by active item #"), "{}", line_for(&wt_daemon));
+    assert!(line_for(&wt_stopped_ctr).contains("[LIVE:") && line_for(&wt_stopped_ctr).contains("container mount"), "{}", line_for(&wt_stopped_ctr));
+    assert!(line_for(&wt_stale).contains("[candidate]"), "{}", line_for(&wt_stale));
+    assert!(line_for(&build_review).contains("[LIVE:") && line_for(&build_review).contains("referenced by active item #"), "{}", line_for(&build_review));
+    assert!(line_for(&build_stopped_ctr).contains("[LIVE:") && line_for(&build_stopped_ctr).contains("container mount"), "{}", line_for(&build_stopped_ctr));
+    assert!(line_for(&build_stale).contains("[candidate]"), "{}", line_for(&build_stale));
+
+    // `--apply` deletes ONLY the truly stale unreferenced paths and preserves every protected path.
+    let apply_out = run(&[
+        "--json", "gc", "--apply",
+        "--kinds", "worktrees,builds",
+        "--older-than-days", "1",
+        "--actor", "agy",
+    ]);
+    assert!(apply_out.status.success(), "stderr: {}", String::from_utf8_lossy(&apply_out.stderr));
+    let rep: serde_json::Value = serde_json::from_slice(&apply_out.stdout).unwrap();
+    assert!(rep["failed"].as_array().unwrap().is_empty(), "{rep:#}");
+    let mut removed: Vec<String> = rep["removed"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["path"].as_str().unwrap().to_string())
+        .collect();
+    removed.sort();
+    let mut expected = vec![wt_stale.display().to_string(), build_stale.display().to_string()];
+    expected.sort();
+    assert_eq!(removed, expected, "{rep:#}");
+    assert!(wt_daemon.is_dir() && wt_stopped_ctr.is_dir());
+    assert!(build_review.is_dir() && build_stopped_ctr.is_dir());
+    assert!(!wt_stale.exists() && !build_stale.exists());
+}
+
 fn wait_for_file(path: &Path, secs: u64) {
     let deadline = Instant::now() + Duration::from_secs(secs);
     while Instant::now() < deadline {
