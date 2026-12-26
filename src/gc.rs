@@ -1264,8 +1264,18 @@ impl LiveContext {
                         .or_else(|| owner.as_ref().map(|name| format!("work/{name}")));
                 }
                 Ok(false) => if let Some(gitdir) = orphan_worktree_gitdir(&canon) {
-                    // Its git metadata is gone, so git can neither archive nor remove it; the other checks still apply.
-                    notes.push(format!("orphan worktree: its git metadata {} is gone, so it is removed as a plain folder (nothing to archive through git)", gitdir.display()));
+                    // External worktree metadata is missing: automated gc MUST fail closed so a
+                    // moved/unmounted/deleted main repository never causes silent deletion of
+                    // uncommitted work. Explicit `worktree remove` still handles pruned worktrees
+                    // whose owning `.git/worktrees` directory still exists (#466).
+                    reasons.push(format!(
+                        "orphan worktree: git metadata {} is missing outside candidate (fail closed: main repo moved, unmounted, or pruned; inspect or use `worktree remove`)",
+                        gitdir.display()
+                    ));
+                    notes.push(format!(
+                        "orphan worktree: its git metadata {} is gone, so it cannot be archived through git",
+                        gitdir.display()
+                    ));
                     inspect_tree_git_repos(kind, &canon, true, &mut reasons, &mut notes);
                 } else {
                     match crate::state::owning_repo_for_worktree(&canon) {
@@ -2682,8 +2692,25 @@ pub fn remove_worktree_with_notes(ws: &Workspace, conn: &Connection, target: &st
         .expect("eval_candidate without min_age_secs always returns Some")];
     add_pid_reasons(&mut one, &ctx.container_broad_mounts);
     let mut c = one.remove(0);
-    // Only explicit removal can move a non-Git remnant into the archive.
-    c.live_reasons.retain(|r| !is_recent_reason(r) && r != REMNANT);
+    // Only explicit removal can move a non-Git remnant into the archive, or remove an orphan
+    // worktree whose owning git repository still exists (#466: pruned worktree metadata under a
+    // present/mounted `.git` dir — Git removes an empty `worktrees/` subdir automatically; a moved
+    // or unmounted main repo still refuses without `--force`).
+    let pruned_in_existing_repo = orphan_worktree_gitdir(&resolved)
+        .and_then(|gd| {
+            let parent = gd.parent()?;
+            let owner_git = parent.parent()?;
+            (parent.file_name().is_some_and(|n| n == "worktrees")
+                && is_dir_nofollow(owner_git)
+                && std::fs::symlink_metadata(owner_git.join("HEAD")).is_ok())
+            .then_some(())
+        })
+        .is_some();
+    c.live_reasons.retain(|r| {
+        !is_recent_reason(r)
+            && r != REMNANT
+            && !(pruned_in_existing_repo && r.starts_with("orphan worktree: "))
+    });
     c.live = !c.live_reasons.is_empty();
     if c.live && !force {
         bail!("refusing removal: worktree {} is live: {} (pass --force for an audited removal)", c.path, c.live_reasons.join("; "));
@@ -2843,16 +2870,24 @@ impl DiscoveredRepo {
 
 #[derive(Debug, Clone)]
 struct GitRepoState {
-    /// Non-`None` when `.git` is a regular file pointing to missing or stub (non-repo) metadata:
-    /// treated like an orphaned worktree (noted, nothing to archive through git, does not block).
+    /// Non-`None` when `.git` is a regular file pointing strictly INSIDE the candidate folder being
+    /// deleted to a `NotFound` target or a stub directory with all git markers `NotFound`: treated
+    /// as a disposable internal orphan (noted, nothing to archive through git, does not block).
     orphan_gitdir: Option<PathBuf>,
     is_linked_worktree: bool,
     common_dir: PathBuf,
     /// Owning repo's common `.git` dir when `repo` is a genuinely registered linked worktree
     /// (`git_dir != common_dir` and `<git_dir>/gitdir` points back to `repo/.git`).
     registered_worktree_common_dir: Option<PathBuf>,
-    /// Configured remote names whose fetch URL(s) are all non-local network URLs.
-    nonlocal_remotes: Vec<String>,
+    /// True when the repo has at least one configured real non-local network remote.
+    has_nonlocal_remote: bool,
+    /// Exact `(sha, refname)` pairs under `refs/remotes/*` belonging to non-local network remotes
+    /// (excluded via `^<refname>` so exact remote boundaries like `"a"` vs `"a/b"` never collide).
+    excluded_remote_refs: Vec<(String, String)>,
+    /// Exact `refname` entries under `refs/remotes/*` belonging to local or unconfigured remotes
+    /// (included as positive refs on standalone/private repos so branches fetched only from a local
+    /// origin are reported and archived).
+    local_remote_refs: Vec<String>,
     has_head: bool,
     /// All stash commits (`git rev-list -g refs/stash`) for standalone/private-gitdir repos.
     stash_shas: Vec<String>,
@@ -2896,29 +2931,82 @@ fn is_nonlocal_remote_url(url: &str) -> bool {
     false
 }
 
-/// `Some(target)` when `dir/.git` is a regular file containing `gitdir: <target>` whose target
-/// either no longer exists (orphan worktree) or is a stub directory containing no git metadata
-/// (`HEAD`, `objects`, `refs`, `commondir`) at all (e.g. pytest path-resolution fixtures).
-fn gitdir_without_repo_metadata(dir: &Path) -> Option<PathBuf> {
-    let dotgit = dir.join(".git");
-    if !std::fs::symlink_metadata(&dotgit).ok()?.is_file() {
-        return None;
-    }
-    let text = std::fs::read_to_string(&dotgit).ok()?;
-    let raw = text.lines().next()?.strip_prefix("gitdir:")?.trim();
-    if raw.is_empty() {
-        return None;
-    }
-    let target = if Path::new(raw).is_absolute() { PathBuf::from(raw) } else { dir.join(raw) };
-    match std::fs::symlink_metadata(&target) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(target),
-        Ok(m) if m.is_dir() => {
-            let has_meta = ["HEAD", "objects", "refs", "commondir"]
-                .iter()
-                .any(|entry| std::fs::symlink_metadata(target.join(entry)).is_ok());
-            (!has_meta).then_some(target)
+/// Lexically normalize `.` and `..` components relative to `base` (returns `None` if `..` climbs
+/// past `/` or the result is not absolute).
+fn normalize_lexical(base: &Path, raw: &str) -> Option<PathBuf> {
+    let joined = if Path::new(raw).is_absolute() { PathBuf::from(raw) } else { base.join(raw) };
+    let mut out = PathBuf::new();
+    for comp in joined.components() {
+        match comp {
+            std::path::Component::Prefix(p) => out.push(p.as_os_str()),
+            std::path::Component::RootDir => out.push(comp.as_os_str()),
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                if !out.pop() {
+                    return None;
+                }
+            }
+            std::path::Component::Normal(c) => out.push(c),
         }
-        _ => None,
+    }
+    out.is_absolute().then_some(out)
+}
+
+/// Inspect a regular `.git` file's `gitdir:` target relative to `candidate_root`:
+/// - `Ok(Some(target))` ONLY when the normalized + symlink-resolved target lies strictly INSIDE
+///   `candidate_root` AND either `target` itself or every git marker (`HEAD`, `objects`, `refs`,
+///   `commondir`) specifically returns `ErrorKind::NotFound` (disposable internal orphan/stub).
+/// - `Err(...)` (fail closed) whenever an external target is missing or unreadable (moved/unmounted/
+///   deleted main repo or another folder removed in the same run), OR any non-`NotFound` I/O error
+///   (such as `PermissionDenied`) occurs while probing an internal target or its markers.
+/// - `Ok(None)` when `.git` is a directory or points to a present gitdir that should be inspected by git.
+fn check_internal_orphan_gitdir(dir: &Path, candidate_root: &Path) -> Result<Option<PathBuf>> {
+    let dotgit = dir.join(".git");
+    if !std::fs::symlink_metadata(&dotgit)?.is_file() {
+        return Ok(None);
+    }
+    let text = std::fs::read_to_string(&dotgit)?;
+    let Some(raw) = text.lines().next().and_then(|l| l.strip_prefix("gitdir:")).map(str::trim) else {
+        return Ok(None);
+    };
+    if raw.is_empty() {
+        return Ok(None);
+    }
+    let Some(lexical) = normalize_lexical(dir, raw) else {
+        bail!("invalid gitdir path '{raw}' in {}", dotgit.display());
+    };
+    let resolved = resolve_existing_prefix(&lexical).unwrap_or_else(|| lexical.clone());
+    let inside_candidate = lexical.starts_with(candidate_root)
+        && lexical != candidate_root
+        && resolved.starts_with(candidate_root)
+        && resolved != candidate_root;
+    if !inside_candidate {
+        return match std::fs::symlink_metadata(&resolved) {
+            Ok(_) => Ok(None),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => bail!(
+                "git worktree target {} is missing outside candidate (main repo moved, unmounted, or deleted; inspect or remove manually)",
+                resolved.display()
+            ),
+            Err(e) => bail!(
+                "git worktree target {} is unreadable outside candidate: {e}",
+                resolved.display()
+            ),
+        };
+    }
+    match std::fs::symlink_metadata(&resolved) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Some(resolved)),
+        Err(e) => Err(e.into()),
+        Ok(m) if m.is_dir() => {
+            for entry in ["HEAD", "objects", "refs", "commondir"] {
+                match std::fs::symlink_metadata(resolved.join(entry)) {
+                    Ok(_) => return Ok(None),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => return Err(e.into()),
+                }
+            }
+            Ok(Some(resolved))
+        }
+        Ok(_) => Ok(None),
     }
 }
 
@@ -3078,37 +3166,89 @@ fn git_ref_exists(repo: &Path, rev: &str) -> Result<bool> {
     }
 }
 
+fn run_git_repo_stdin<I, S>(repo: &Path, args: I, stdin_data: &str) -> Result<Vec<u8>>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<std::ffi::OsStr>,
+{
+    use std::io::Write;
+    let args: Vec<std::ffi::OsString> = args.into_iter().map(|s| s.as_ref().to_os_string()).collect();
+    let mut child = Command::new("git")
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .arg("-C")
+        .arg(repo)
+        .arg("--git-dir=.git")
+        .arg("--work-tree=.")
+        .args(["-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null"])
+        .args(&args)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()?;
+    let mut stdin = child.stdin.take();
+    let write_res = std::thread::scope(|s| {
+        let writer = s.spawn(move || -> std::io::Result<()> {
+            if let Some(mut pipe) = stdin.take() {
+                pipe.write_all(stdin_data.as_bytes())?;
+            }
+            Ok(())
+        });
+        let out = child.wait_with_output();
+        let w = writer.join().unwrap_or_else(|_| Err(std::io::Error::other("stdin writer panicked")));
+        (out, w)
+    });
+    let o = write_res.0?;
+    if !o.status.success() {
+        bail!("git {args:?} in {} failed: {}", repo.display(), String::from_utf8_lossy(&o.stderr).trim());
+    }
+    write_res.1?;
+    Ok(o.stdout)
+}
+
 fn repo_rev_args(state: &GitRepoState) -> Vec<&'static str> {
     let mut args = Vec::new();
-    if state.is_linked_worktree {
-        if state.has_head {
-            args.push("HEAD");
-        }
-    } else {
+    if !state.is_linked_worktree {
         args.push("--branches");
-        args.push("--tags");
-        if state.has_head {
-            args.push("HEAD");
-        }
-        // A single stash rides directly in the main bundle via `refs/stash`; multiple stashes are
-        // archived together in `<stem>.stashes.bundle` so every reflog entry is preserved.
-        if state.stash_shas.len() == 1 {
-            args.push("refs/stash");
+        // Only include `--tags` when no real network remote is configured: Git stores fetched
+        // upstream tags directly in `refs/tags/*` (#621), so passing `--tags` on network-backed
+        // repos/submodules produces needless bundles for upstream release tags across clean worktrees.
+        if !state.has_nonlocal_remote {
+            args.push("--tags");
         }
     }
     args
 }
 
-fn repo_remote_exclude_args(nonlocal_remotes: &[String]) -> Vec<String> {
-    if nonlocal_remotes.is_empty() {
-        return Vec::new();
+/// Build the `--stdin` revision input for `git rev-list` and `git bundle create`: exact positive
+/// refs (`HEAD`, single `refs/stash`, local-remote refs on standalone/private repos) plus exact
+/// `^<refname>` exclusions for non-local network remote refs (immune to remote-prefix collisions
+/// like `"a"` vs `"a/b"` and never bounded by `ARG_MAX`).
+fn repo_rev_stdin(state: &GitRepoState) -> String {
+    let mut buf = String::new();
+    if state.has_head {
+        buf.push_str("HEAD\n");
     }
-    let mut args = Vec::with_capacity(1 + nonlocal_remotes.len());
-    args.push("--not".to_string());
-    for r in nonlocal_remotes {
-        args.push(format!("--remotes={r}"));
+    if !state.is_linked_worktree {
+        if state.stash_shas.len() == 1 {
+            buf.push_str("refs/stash\n");
+        }
+        for r in &state.local_remote_refs {
+            buf.push_str(r);
+            buf.push('\n');
+        }
     }
-    args
+    for (_, r) in &state.excluded_remote_refs {
+        buf.push('^');
+        buf.push_str(r);
+        buf.push('\n');
+    }
+    buf
+}
+
+fn repo_has_positive_revs(state: &GitRepoState) -> bool {
+    !repo_rev_args(state).is_empty()
+        || state.has_head
+        || (!state.is_linked_worktree && (state.stash_shas.len() == 1 || !state.local_remote_refs.is_empty()))
 }
 
 fn verify_git_bundle(repo: &Path, bundle: &Path) -> Result<()> {
@@ -3117,15 +3257,17 @@ fn verify_git_bundle(repo: &Path, bundle: &Path) -> Result<()> {
 }
 
 /// Read-only inspection of one discovered git repo/worktree (safe for `--plan` and `--apply`).
-fn inspect_git_repo(repo: &Path) -> Result<GitRepoState> {
+fn inspect_git_repo(repo: &Path, candidate_root: &Path) -> Result<GitRepoState> {
     use std::os::unix::ffi::OsStrExt;
-    if let Some(orphan_gd) = gitdir_without_repo_metadata(repo) {
+    if let Some(orphan_gd) = check_internal_orphan_gitdir(repo, candidate_root)? {
         return Ok(GitRepoState {
             orphan_gitdir: Some(orphan_gd),
             is_linked_worktree: false,
             common_dir: PathBuf::new(),
             registered_worktree_common_dir: None,
-            nonlocal_remotes: Vec::new(),
+            has_nonlocal_remote: false,
+            excluded_remote_refs: Vec::new(),
+            local_remote_refs: Vec::new(),
             has_head: false,
             stash_shas: Vec::new(),
             has_unpushed: false,
@@ -3136,14 +3278,21 @@ fn inspect_git_repo(repo: &Path) -> Result<GitRepoState> {
     }
     let dirs_out = String::from_utf8_lossy(&run_git_repo(
         repo,
-        ["rev-parse", "--path-format=absolute", "--git-dir", "--git-common-dir"],
+        [
+            "rev-parse",
+            "--path-format=absolute",
+            "--git-dir",
+            "--git-common-dir",
+            "--is-shallow-repository",
+        ],
         None,
     )?)
     .into_owned();
     let mut lines = dirs_out.lines().map(str::trim).filter(|l| !l.is_empty());
-    let (Some(raw_gd), Some(raw_cd)) = (lines.next(), lines.next()) else {
+    let (Some(raw_gd), Some(raw_cd), Some(raw_shallow)) = (lines.next(), lines.next(), lines.next()) else {
         bail!("git rev-parse returned incomplete paths in {}", repo.display());
     };
+    let is_shallow = raw_shallow == "true";
     let gd = PathBuf::from(raw_gd);
     let cd = PathBuf::from(raw_cd);
     let canon_gd = gd.canonicalize().unwrap_or_else(|_| gd.clone());
@@ -3172,11 +3321,16 @@ fn inspect_git_repo(repo: &Path) -> Result<GitRepoState> {
     // system/global defaults such as `/etc/gitconfig`'s `filter.lfs.*`).
     for (scope, key, val) in git_config_scoped(repo, r"^filter\..*\.(clean|smudge|process)$")? {
         if matches!(scope.as_str(), "local" | "worktree") && !val.trim().is_empty() {
-            bail!("repo config defines filter '{key}' (refusing to execute repo-defined filters)");
+            bail!(
+                "repo config defines filter '{key}' (refusing to execute repo-defined filters; --force does not bypass archive safety — inspect/archive manually and remove the filter or directory)"
+            );
         }
     }
 
-    // Only real non-local network remotes may count commits as pushed.
+    // Classify configured remotes into real non-local network remotes vs local-path remotes, then
+    // assign every concrete `refs/remotes/*` ref by longest-matching configured remote name so
+    // exact remote boundaries (e.g. `"a"` vs `"a/b"`) never collide and local-remote branches are
+    // preserved.
     let mut remote_urls: HashMap<String, Vec<String>> = HashMap::new();
     for (_scope, key, val) in git_config_scoped(repo, r"^remote\..*\.url$")? {
         if let Some(name) = key.strip_prefix("remote.").and_then(|s| s.strip_suffix(".url")) {
@@ -3185,16 +3339,53 @@ fn inspect_git_repo(repo: &Path) -> Result<GitRepoState> {
             }
         }
     }
-    let mut nonlocal_remotes: Vec<String> = remote_urls
+    let remote_is_nonlocal: HashMap<String, bool> = remote_urls
         .into_iter()
-        .filter(|(name, urls)| {
-            !name.contains(['*', '?', '['])
-                && !urls.is_empty()
-                && urls.iter().all(|u| is_nonlocal_remote_url(u))
+        .map(|(name, urls)| {
+            let ok = !urls.is_empty() && urls.iter().all(|u| is_nonlocal_remote_url(u));
+            (name, ok)
         })
-        .map(|(name, _)| name)
         .collect();
-    nonlocal_remotes.sort();
+    let has_nonlocal_remote = remote_is_nonlocal.values().any(|&v| v);
+    let mut remote_names_by_len: Vec<&str> = remote_is_nonlocal.keys().map(String::as_str).collect();
+    remote_names_by_len.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+
+    let mut excluded_remote_refs = Vec::new();
+    let mut local_remote_refs = Vec::new();
+    let refs_out = String::from_utf8_lossy(&run_git_repo(
+        repo,
+        ["for-each-ref", "--format=%(objectname)\t%(refname)\t%(symref)", "refs/remotes"],
+        None,
+    )?)
+    .into_owned();
+    for line in refs_out.lines() {
+        let mut cols = line.split('\t');
+        let (Some(sha), Some(refname), symref) = (cols.next(), cols.next(), cols.next()) else {
+            continue;
+        };
+        if sha.is_empty() || refname.is_empty() || symref.is_some_and(|s| !s.is_empty()) {
+            continue;
+        }
+        let tail = refname.strip_prefix("refs/remotes/").unwrap_or("");
+        let matched_nonlocal = remote_names_by_len
+            .iter()
+            .find(|&&r| tail.strip_prefix(r).is_some_and(|rest| rest.starts_with('/')))
+            .and_then(|&r| remote_is_nonlocal.get(r).copied())
+            .unwrap_or(false);
+        if matched_nonlocal {
+            excluded_remote_refs.push((sha.to_string(), refname.to_string()));
+        } else {
+            local_remote_refs.push(refname.to_string());
+        }
+    }
+
+    // A shallow repository without a verified non-local remote boundary produces a bundle that
+    // passes `git bundle verify` yet fails on `git fetch` because shallow parent commits are absent.
+    if is_shallow && (!has_nonlocal_remote || excluded_remote_refs.is_empty()) {
+        bail!(
+            "shallow git repo without a non-local remote cannot be safely bundled (--force does not bypass archive safety — push/unshallow or remove manually)"
+        );
+    }
 
     let has_head = git_ref_exists(repo, "HEAD")?;
     let stash_shas = if !is_linked_worktree && git_ref_exists(repo, "refs/stash")? {
@@ -3213,7 +3404,9 @@ fn inspect_git_repo(repo: &Path) -> Result<GitRepoState> {
         is_linked_worktree,
         common_dir: canon_cd,
         registered_worktree_common_dir,
-        nonlocal_remotes,
+        has_nonlocal_remote,
+        excluded_remote_refs,
+        local_remote_refs,
         has_head,
         stash_shas,
         has_unpushed: false,
@@ -3221,19 +3414,25 @@ fn inspect_git_repo(repo: &Path) -> Result<GitRepoState> {
         dirty_bytes: 0,
         has_ignored: false,
     };
-    let excludes = repo_remote_exclude_args(&state.nonlocal_remotes);
-    let revs = repo_rev_args(&state);
-    if !revs.is_empty() {
+    if repo_has_positive_revs(&state) {
         let mut check: Vec<&str> = vec!["rev-list", "--max-count=1"];
-        check.extend(&revs);
-        check.extend(excludes.iter().map(String::as_str));
-        state.has_unpushed = !run_git_repo(repo, &check, None)?.is_empty();
+        check.extend(repo_rev_args(&state));
+        check.push("--stdin");
+        let stdin_data = repo_rev_stdin(&state);
+        state.has_unpushed = !run_git_repo_stdin(repo, &check, &stdin_data)?.is_empty();
     }
     if !state.has_unpushed && state.stash_shas.len() > 1 {
-        let mut check: Vec<&str> = vec!["rev-list", "--max-count=1"];
-        check.extend(state.stash_shas.iter().map(String::as_str));
-        check.extend(excludes.iter().map(String::as_str));
-        state.has_unpushed = !run_git_repo(repo, &check, None)?.is_empty();
+        let mut stdin_data = String::new();
+        for sha in &state.stash_shas {
+            stdin_data.push_str(sha);
+            stdin_data.push('\n');
+        }
+        for (_, r) in &state.excluded_remote_refs {
+            stdin_data.push('^');
+            stdin_data.push_str(r);
+            stdin_data.push('\n');
+        }
+        state.has_unpushed = !run_git_repo_stdin(repo, ["rev-list", "--max-count=1", "--stdin"], &stdin_data)?.is_empty();
     }
 
     let status = run_git_repo(
@@ -3263,7 +3462,7 @@ fn inspect_git_repo(repo: &Path) -> Result<GitRepoState> {
     let limit = max_git_archive_dirty_bytes();
     if state.dirty_bytes > limit {
         bail!(
-            "dirty/untracked files ({}) exceed {} archive cap",
+            "dirty/untracked files ({}) exceed {} archive cap (--force does not bypass archive safety — commit, clean, or move large files before removing)",
             human_bytes(state.dirty_bytes),
             human_bytes(limit)
         );
@@ -3294,7 +3493,7 @@ fn inspect_tree_git_repos(
             continue;
         }
         let scope = if is_root_wt { "worktree" } else { default_scope };
-        match inspect_git_repo(&repo.path) {
+        match inspect_git_repo(&repo.path, canon) {
             Err(e) => reasons.push(format!(
                 "{scope} git repo '{}' check failed (fail closed): {e:#}",
                 repo.display_rel()
@@ -3365,11 +3564,17 @@ fn archive_repo_label(kind: &str, root: &Path, owner: Option<&str>, rel: &str) -
 /// Bundle all stash reflog entries (`refs/stashes/0..N`) via a temporary bare gitdir sharing the
 /// repo's object store through `objects/info/alternates`, never mutating the source repo.
 fn archive_stashes_bundle(repo: &Path, state: &GitRepoState, dir: &Path, stem: &str, out_bundle: &Path) -> Result<bool> {
-    let excludes = repo_remote_exclude_args(&state.nonlocal_remotes);
-    let mut check: Vec<&str> = vec!["rev-list", "--max-count=1"];
-    check.extend(state.stash_shas.iter().map(String::as_str));
-    check.extend(excludes.iter().map(String::as_str));
-    if run_git_repo(repo, &check, None)?.is_empty() {
+    let mut stdin_data = String::new();
+    for sha in &state.stash_shas {
+        stdin_data.push_str(sha);
+        stdin_data.push('\n');
+    }
+    for (_, r) in &state.excluded_remote_refs {
+        stdin_data.push('^');
+        stdin_data.push_str(r);
+        stdin_data.push('\n');
+    }
+    if run_git_repo_stdin(repo, ["rev-list", "--max-count=1", "--stdin"], &stdin_data)?.is_empty() {
         return Ok(false);
     }
     let tmp_gd = dir.join(format!("{stem}.stashes-gd"));
@@ -3385,17 +3590,16 @@ fn archive_stashes_bundle(repo: &Path, state: &GitRepoState, dir: &Path, stem: &
         for (idx, sha) in state.stash_shas.iter().enumerate() {
             std::fs::write(tmp_gd.join(format!("refs/stashes/{idx}")), format!("{sha}\n"))?;
         }
-        let mut has_remote_refs = false;
-        if !state.nonlocal_remotes.is_empty() {
-            let mut ref_args: Vec<String> = vec!["for-each-ref".into(), "--format=%(objectname) %(refname)".into()];
-            for r in &state.nonlocal_remotes {
-                ref_args.push(format!("refs/remotes/{r}"));
+        let has_remote_refs = !state.excluded_remote_refs.is_empty();
+        if has_remote_refs {
+            let mut packed = String::new();
+            for (sha, refname) in &state.excluded_remote_refs {
+                packed.push_str(sha);
+                packed.push(' ');
+                packed.push_str(refname);
+                packed.push('\n');
             }
-            let packed = run_git_repo(repo, &ref_args, None)?;
-            if !packed.is_empty() {
-                std::fs::write(tmp_gd.join("packed-refs"), packed)?;
-                has_remote_refs = true;
-            }
+            std::fs::write(tmp_gd.join("packed-refs"), packed)?;
         }
         let mut cmd = Command::new("git");
         cmd.env("GIT_OPTIONAL_LOCKS", "0")
@@ -3443,7 +3647,7 @@ fn archive_git_repo(
     let limit = max_git_archive_dirty_bytes();
     if state.dirty_bytes > limit {
         bail!(
-            "archive: dirty/untracked files ({}) in {} exceed {} archive cap",
+            "archive: dirty/untracked files ({}) in {} exceed {} archive cap (--force does not bypass archive safety — commit, clean, or move large files before removing)",
             human_bytes(state.dirty_bytes),
             repo.display(),
             human_bytes(limit)
@@ -3463,18 +3667,18 @@ fn archive_git_repo(
     let patch_path = named("patch");
     let mut written = Vec::new();
     let res: Result<()> = (|| {
-        let excludes = repo_remote_exclude_args(&state.nonlocal_remotes);
-        let revs = repo_rev_args(state);
-        if !revs.is_empty() {
+        if repo_has_positive_revs(state) {
+            let revs = repo_rev_args(state);
+            let stdin_data = repo_rev_stdin(state);
             let mut check: Vec<&str> = vec!["rev-list", "--max-count=1"];
             check.extend(&revs);
-            check.extend(excludes.iter().map(String::as_str));
-            if !run_git_repo(repo, &check, None)?.is_empty() {
+            check.push("--stdin");
+            if !run_git_repo_stdin(repo, &check, &stdin_data)?.is_empty() {
                 let f = named("bundle");
                 let mut bundle_args: Vec<std::ffi::OsString> = vec!["bundle".into(), "create".into(), f.as_os_str().to_os_string()];
                 bundle_args.extend(revs.iter().map(Into::into));
-                bundle_args.extend(excludes.iter().map(Into::into));
-                run_git_repo(repo, &bundle_args, None)?;
+                bundle_args.push("--stdin".into());
+                run_git_repo_stdin(repo, &bundle_args, &stdin_data)?;
                 if let Err(e) = verify_git_bundle(repo, &f) {
                     let _ = std::fs::remove_file(&f);
                     return Err(e);
@@ -3573,7 +3777,7 @@ fn archive_tree_git_repos(
         if skip_root && repo.rel.is_empty() {
             continue;
         }
-        let state = inspect_git_repo(&repo.path)?;
+        let state = inspect_git_repo(&repo.path, root)?;
         inspected.push((repo, state));
     }
     let mut all_written = Vec::new();
@@ -7218,7 +7422,8 @@ mod tests {
 
         let orphan_build = ws.caches_dir.join("builds/orphan-plus-sibling");
         std::fs::create_dir_all(orphan_build.join("gone-wt")).unwrap();
-        std::fs::write(orphan_build.join("gone-wt/.git"), "gitdir: /nonexistent/pruned/worktree\n").unwrap();
+        // Missing target strictly INSIDE the candidate folder counts as a disposable internal orphan.
+        std::fs::write(orphan_build.join("gone-wt/.git"), "gitdir: ../internal-gone/meta\n").unwrap();
         let sibling_repo = orphan_build.join("valid-sibling");
         std::fs::create_dir_all(&sibling_repo).unwrap();
         git(&sibling_repo, &["init", "-q", "-b", "main"]);
@@ -7350,8 +7555,9 @@ mod tests {
         std::fs::write(flt_repo.join("f.txt"), "v2\n").unwrap();
         age_tree_days(&flt_dir, 5);
 
-        // 4. Nits A + B: 3 stacked stashes + off-branch local tag + ignored files note on a repo
-        //    pushed to a real non-local remote (`https://example.invalid/...`).
+        // 4. Nits A + B: 3 stacked stashes + ignored files note on a repo pushed to a real
+        //    non-local remote (`https://example.invalid/...`), plus confirming an upstream/off-branch
+        //    tag on a network-remote repo does NOT produce a needless bundle (R3 Nit 2).
         let bare = t.path().join("remote-nits.git");
         std::fs::create_dir_all(&bare).unwrap();
         git(&bare, &["init", "--bare", "-q", "-b", "main"]);
@@ -7365,14 +7571,13 @@ mod tests {
         git(&nits_repo, &["commit", "-q", "-m", "base"]);
         git(&nits_repo, &["push", "-q", "origin", "main"]);
         git(&nits_repo, &["remote", "set-url", "origin", "https://example.invalid/nits.git"]);
-        // Off-branch local tag pointing to a commit not on any branch or HEAD.
+        // Off-branch upstream tag on a network-remote repo must NOT trigger a needless main bundle.
         let base_sha = git_out_ok(&nits_repo, &["rev-parse", "HEAD"]);
         git(&nits_repo, &["checkout", "-q", "--detach", &base_sha]);
-        std::fs::write(nits_repo.join("tagged.txt"), "only reachable via local tag\n").unwrap();
+        std::fs::write(nits_repo.join("tagged.txt"), "upstream release tag\n").unwrap();
         git(&nits_repo, &["add", "tagged.txt"]);
-        git(&nits_repo, &["commit", "-q", "-m", "tag-only commit"]);
-        let tag_sha = git_out_ok(&nits_repo, &["rev-parse", "HEAD"]);
-        git(&nits_repo, &["tag", "v-local-only"]);
+        git(&nits_repo, &["commit", "-q", "-m", "upstream release tag commit"]);
+        git(&nits_repo, &["tag", "v-upstream-release"]);
         git(&nits_repo, &["checkout", "-q", "main"]);
         // Three stacked stashes (stash@{2} is oldest = "stash-0").
         for i in 0..3 {
@@ -7391,12 +7596,17 @@ mod tests {
 
         let huge_c = find("huge-dirty");
         assert!(
-            huge_c.live && huge_c.live_reasons.iter().any(|r| r.contains("exceed") && r.contains("archive cap")),
+            huge_c.live
+                && huge_c.live_reasons.iter().any(|r| r.contains("exceed")
+                    && r.contains("archive cap")
+                    && r.contains("--force does not bypass archive safety")),
             "{huge_c:?}"
         );
         let flt_c = find("filter-repo");
         assert!(
-            flt_c.live && flt_c.live_reasons.iter().any(|r| r.contains("repo config defines filter")),
+            flt_c.live
+                && flt_c.live_reasons.iter().any(|r| r.contains("repo config defines filter")
+                    && r.contains("--force does not bypass archive safety")),
             "{flt_c:?}"
         );
         assert!(!flt_marker.exists(), "repo clean filter must NEVER run during plan");
@@ -7430,27 +7640,272 @@ mod tests {
         git(&tc_rest, &["apply", "--binary", tc_patch]);
         assert_eq!(std::fs::read_to_string(tc_rest.join("data.txt")).unwrap(), "real edited content\n");
 
-        // Verify local tag AND all 3 stacked stashes were archived and restore cleanly.
+        // Verify ALL 3 stacked stashes were archived and restore cleanly, while the upstream tag
+        // on the network-remote repo did NOT create a needless main `.bundle`.
         let nits_rm = rep.removed.iter().find(|r| r.path.ends_with("stashes-tags-ignored")).unwrap();
-        let tag_bundle = nits_rm.archive.iter().find(|f| f.ends_with(".bundle") && !f.ends_with(".stashes.bundle")).unwrap();
+        assert!(
+            !nits_rm.archive.iter().any(|f| f.ends_with(".bundle") && !f.ends_with(".stashes.bundle")),
+            "upstream tag on network-remote repo must not create needless bundle: {:?}",
+            nits_rm.archive
+        );
         let stashes_bundle = nits_rm.archive.iter().find(|f| f.ends_with(".stashes.bundle")).unwrap();
         let nits_rest = t.path().join("rest-nits");
         git(t.path(), &["clone", "-q", bare.to_str().unwrap(), nits_rest.to_str().unwrap()]);
-        git(&nits_rest, &["fetch", "-q", tag_bundle, "refs/tags/v-local-only:refs/tags/v-local-only"]);
-        assert_eq!(git_out_ok(&nits_rest, &["rev-parse", "refs/tags/v-local-only"]), tag_sha);
-        assert_eq!(git_out_ok(&nits_rest, &["show", "refs/tags/v-local-only:tagged.txt"]), "only reachable via local tag");
         git(&nits_rest, &["fetch", "-q", stashes_bundle, "refs/stashes/*:refs/stashes/*"]);
         assert_eq!(git_out_ok(&nits_rest, &["show", "refs/stashes/0:work.txt"]), "stash-2");
         assert_eq!(git_out_ok(&nits_rest, &["show", "refs/stashes/1:work.txt"]), "stash-1");
         assert_eq!(git_out_ok(&nits_rest, &["show", "refs/stashes/2:work.txt"]), "stash-0");
 
         // Nit C: `verify_git_bundle` accepts a valid bundle and rejects a corrupted/truncated bundle.
-        assert!(verify_git_bundle(&nits_rest, Path::new(tag_bundle)).is_ok());
+        assert!(verify_git_bundle(&nits_rest, Path::new(stashes_bundle)).is_ok());
         let bad_bundle = t.path().join("corrupt.bundle");
         std::fs::write(&bad_bundle, b"# v2 git bundle\ncorrupt-payload\n").unwrap();
         assert!(verify_git_bundle(&nits_rest, &bad_bundle).is_err());
 
         // Also confirm direct `archive_tree_git_repos` fails closed on the dirty-cap repo without writing archives.
         assert!(archive_tree_git_repos(&ws, &huge_dir, "builds", None, false).is_err());
+    }
+
+    #[test]
+    fn test_item1362_r3_external_missing_and_unreadable_worktree_targets_fail_closed() {
+        use std::os::unix::fs::PermissionsExt;
+        let _serial = one_at_a_time();
+        let (t, ws, conn) = scratch_ws(false);
+        git(&ws.repo_root, &["init", "-q", "-b", "dev"]);
+        std::fs::write(ws.repo_root.join(".gitignore"), "peerswarm.state/\n").unwrap();
+        git(&ws.repo_root, &["add", ".gitignore"]);
+        git(&ws.repo_root, &["commit", "-q", "-m", "init"]);
+
+        // (a) Moved/deleted external main repo for a worktree inside `builds/` -> KEPT fail-closed!
+        let moved_origin = t.path().join("moved-origin");
+        std::fs::create_dir_all(&moved_origin).unwrap();
+        git(&moved_origin, &["init", "-q", "-b", "main"]);
+        std::fs::write(moved_origin.join("m.txt"), "base\n").unwrap();
+        git(&moved_origin, &["add", "m.txt"]);
+        git(&moved_origin, &["commit", "-q", "-m", "init"]);
+        let moved_build = ws.caches_dir.join("builds/moved-main-build");
+        let moved_wt = moved_build.join("source");
+        std::fs::create_dir_all(&moved_build).unwrap();
+        git(&moved_origin, &["worktree", "add", "-q", "--detach", moved_wt.to_str().unwrap()]);
+        std::fs::write(moved_wt.join("unsaved.txt"), "do not lose me\n").unwrap();
+        // Simulate moved/unmounted main repository!
+        let moved_elsewhere = t.path().join("moved-origin-relocated");
+        std::fs::rename(&moved_origin, &moved_elsewhere).unwrap();
+        age_tree_days(&moved_build, 5);
+
+        // (b) Same-run GC dependency: `builds/aaa-origin/repo` is deleted first in the same run,
+        //     making `builds/zzz-wt/source`'s external target disappear mid-apply -> `zzz-wt` MUST
+        //     be kept fail-closed on TOCTOU recheck (never silently dropped as an orphan)!
+        let build_origin = ws.caches_dir.join("builds/aaa-origin");
+        let origin_repo = build_origin.join("repo");
+        std::fs::create_dir_all(&origin_repo).unwrap();
+        git(&origin_repo, &["init", "-q", "-b", "main"]);
+        std::fs::write(origin_repo.join("o.txt"), "o\n").unwrap();
+        git(&origin_repo, &["add", "o.txt"]);
+        git(&origin_repo, &["commit", "-q", "-m", "init"]);
+        let build_dependent = ws.caches_dir.join("builds/zzz-wt");
+        let dep_wt = build_dependent.join("source");
+        std::fs::create_dir_all(&build_dependent).unwrap();
+        git(&origin_repo, &["worktree", "add", "-q", "--detach", dep_wt.to_str().unwrap()]);
+        std::fs::write(dep_wt.join("unsaved-dep.txt"), "must survive\n").unwrap();
+        age_tree_days(&build_origin, 5);
+        age_tree_days(&build_dependent, 5);
+
+        // (c) Unreadable (`0000`) internal target strictly inside candidate -> PermissionDenied MUST
+        //     fail closed (never collapsed to "no git data")!
+        let unread_build = ws.caches_dir.join("builds/unreadable-internal");
+        let unread_gd = unread_build.join("gd");
+        std::fs::create_dir_all(unread_gd.join("objects")).unwrap();
+        std::fs::write(unread_gd.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        std::fs::create_dir_all(unread_build.join("wt")).unwrap();
+        std::fs::write(unread_build.join("wt/.git"), "gitdir: ../gd\n").unwrap();
+        age_tree_days(&unread_build, 5);
+        std::fs::set_permissions(&unread_gd, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let enforces_0000 = std::fs::symlink_metadata(unread_gd.join("HEAD")).is_err();
+
+        // (d) Top-level worktree whose external main repo was moved/deleted -> KEPT fail-closed in
+        //     automated gc AND refused by explicit `worktree remove` without `--force`!
+        let tasks = ws.peers_dir.join("agy/tasks");
+        std::fs::create_dir_all(&tasks).unwrap();
+        let top_moved_wt = tasks.join("top-moved-wt");
+        git(&moved_elsewhere, &["worktree", "add", "-q", "--detach", top_moved_wt.to_str().unwrap()]);
+        std::fs::write(top_moved_wt.join("dirty.txt"), "top unsaved\n").unwrap();
+        std::fs::remove_dir_all(&moved_elsewhere).unwrap();
+        age_tree_days(&top_moved_wt, 5);
+
+        // (e) Top-level pruned worktree whose owning `.git/worktrees` dir still exists (#466):
+        //     automated `gc` keeps it fail-closed, while explicit `worktree remove` still removes it.
+        let top_pruned_wt = tasks.join("top-pruned-wt");
+        git(&ws.repo_root, &["worktree", "add", "-q", "--detach", top_pruned_wt.to_str().unwrap()]);
+        let pruned_meta = PathBuf::from(
+            std::fs::read_to_string(top_pruned_wt.join(".git"))
+                .unwrap()
+                .trim()
+                .strip_prefix("gitdir: ")
+                .unwrap(),
+        );
+        std::fs::remove_dir_all(&pruned_meta).unwrap();
+        age_tree_days(&top_pruned_wt, 5);
+
+        let preview = plan(&ws, &conn, "h", &["builds", "worktrees"], 24, &quiet()).unwrap();
+        let find = |kind: &str, suffix: &str| {
+            preview.categories[kind].iter().find(|c| c.path.ends_with(suffix)).unwrap()
+        };
+
+        let moved_c = find("builds", "moved-main-build");
+        assert!(
+            moved_c.live && moved_c.live_reasons.iter().any(|r| r.contains("missing outside candidate")),
+            "{moved_c:?}"
+        );
+        if enforces_0000 {
+            let unread_c = find("builds", "unreadable-internal");
+            assert!(unread_c.live, "0000 internal gitdir must fail closed: {unread_c:?}");
+        }
+        assert!(find("worktrees", "top-moved-wt").live, "top-level worktree with moved main repo must be live in gc");
+        assert!(find("worktrees", "top-pruned-wt").live, "top-level pruned worktree must be live in automated gc");
+
+        let actor = Actor::new(&ws, "agy", None).unwrap();
+        let rep = apply(&ws, &conn, "h", &["builds", "worktrees"], 24, &actor, &quiet()).unwrap();
+        assert!(rep.failed.is_empty(), "{:?}", rep.failed);
+
+        // (a) moved-main-build kept intact; (b) aaa-origin removed, zzz-wt kept intact on TOCTOU recheck!
+        assert!(moved_wt.join("unsaved.txt").is_file(), "moved-main-build must remain intact");
+        assert!(!build_origin.exists(), "aaa-origin was self-contained and archived");
+        assert!(dep_wt.join("unsaved-dep.txt").is_file(), "zzz-wt whose origin disappeared mid-apply must remain intact");
+        assert!(top_moved_wt.join("dirty.txt").is_file(), "top-level moved worktree must stay intact in gc");
+        assert!(top_pruned_wt.is_dir(), "top-level pruned worktree must stay intact in automated gc");
+        if enforces_0000 {
+            assert!(unread_build.is_dir(), "unreadable internal target must stay intact");
+        }
+
+        // Restore permissions so TempDir cleanup succeeds cleanly.
+        std::fs::set_permissions(&unread_gd, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        // Explicit `worktree remove` without `--force`: refuses `top-moved-wt` (owning repo gone),
+        // allows `top-pruned-wt` (owning `.git/worktrees` still exists, preserving #466).
+        let err = remove_worktree(&ws, &conn, &top_moved_wt.display().to_string(), false, &actor, &quiet()).unwrap_err();
+        assert!(format!("{err:#}").contains("orphan worktree"), "{err:#}");
+        assert!(top_moved_wt.join("dirty.txt").is_file());
+        remove_worktree(&ws, &conn, &top_pruned_wt.display().to_string(), false, &actor, &quiet()).unwrap();
+        assert!(!top_pruned_wt.exists());
+    }
+
+    #[test]
+    fn test_item1362_r3_shallow_local_remote_only_branch_exact_boundary_and_local_tags() {
+        let _serial = one_at_a_time();
+        let (t, ws, conn) = scratch_ws(false);
+        let git_out_ok = |dir: &Path, args: &[&str]| -> String {
+            let o = Command::new("git")
+                .arg("-C")
+                .arg(dir)
+                .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(o.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&o.stderr));
+            String::from_utf8_lossy(&o.stdout).trim().to_string()
+        };
+
+        // Origin repo with 2 commits on `main` plus a second branch `only-on-local-remote`.
+        let local_orig = t.path().join("local-orig");
+        std::fs::create_dir_all(&local_orig).unwrap();
+        git(&local_orig, &["init", "-q", "-b", "main"]);
+        std::fs::write(local_orig.join("a.txt"), "v1\n").unwrap();
+        git(&local_orig, &["add", "a.txt"]);
+        git(&local_orig, &["commit", "-q", "-m", "c1"]);
+        std::fs::write(local_orig.join("a.txt"), "v2\n").unwrap();
+        git(&local_orig, &["add", "a.txt"]);
+        git(&local_orig, &["commit", "-q", "-m", "c2"]);
+        let main_sha = git_out_ok(&local_orig, &["rev-parse", "HEAD"]);
+        git(&local_orig, &["checkout", "-q", "-b", "only-on-local-remote"]);
+        std::fs::write(local_orig.join("branch.txt"), "fetched only from local remote\n").unwrap();
+        git(&local_orig, &["add", "branch.txt"]);
+        git(&local_orig, &["commit", "-q", "-m", "local-remote-only branch"]);
+        let remote_only_sha = git_out_ok(&local_orig, &["rev-parse", "HEAD"]);
+        git(&local_orig, &["checkout", "-q", "main"]);
+
+        // (a) Shallow clone with only a local origin -> KEPT fail-closed (shallow bundle can't fetch!).
+        let shallow_build = ws.caches_dir.join("builds/shallow-local");
+        let shallow_repo = shallow_build.join("repo");
+        std::fs::create_dir_all(shallow_repo.parent().unwrap()).unwrap();
+        git(t.path(), &["clone", "-q", "--depth", "1", &format!("file://{}", local_orig.display()), shallow_repo.to_str().unwrap()]);
+        age_tree_days(&shallow_build, 5);
+
+        // (b) Exact remote exclusion boundary ("a" non-local vs "a/b" local) + branch existing ONLY
+        //     under local remote `refs/remotes/a/b/only-on-local-remote` (not on any local branch).
+        let boundary_build = ws.caches_dir.join("builds/remote-boundary-and-local-branch");
+        let boundary_repo = boundary_build.join("repo");
+        std::fs::create_dir_all(boundary_repo.parent().unwrap()).unwrap();
+        git(t.path(), &["clone", "-q", local_orig.to_str().unwrap(), boundary_repo.to_str().unwrap()]);
+        git(&boundary_repo, &["remote", "rename", "origin", "a/b"]);
+        git(&boundary_repo, &["config", "remote.a.url", "https://example.invalid/a.git"]);
+        git(&boundary_repo, &["update-ref", "refs/remotes/a/main", &main_sha]);
+        // Now `HEAD`/`main` IS on non-local remote `a`, while `refs/remotes/a/b/only-on-local-remote`
+        // exists ONLY under local remote `a/b` (whose name starts with `a/`!).
+        age_tree_days(&boundary_build, 5);
+
+        // (c) Local-only repo (no network remote) with an off-branch local tag -> tag IS archived!
+        let local_tag_build = ws.caches_dir.join("builds/local-tag-repo");
+        let local_tag_repo = local_tag_build.join("repo");
+        std::fs::create_dir_all(&local_tag_repo).unwrap();
+        git(&local_tag_repo, &["init", "-q", "-b", "main"]);
+        std::fs::write(local_tag_repo.join("f.txt"), "base\n").unwrap();
+        git(&local_tag_repo, &["add", "f.txt"]);
+        git(&local_tag_repo, &["commit", "-q", "-m", "base"]);
+        let lt_base = git_out_ok(&local_tag_repo, &["rev-parse", "HEAD"]);
+        git(&local_tag_repo, &["checkout", "-q", "--detach", &lt_base]);
+        std::fs::write(local_tag_repo.join("tag.txt"), "local-only tagged commit\n").unwrap();
+        git(&local_tag_repo, &["add", "tag.txt"]);
+        git(&local_tag_repo, &["commit", "-q", "-m", "tag commit"]);
+        let lt_tag_sha = git_out_ok(&local_tag_repo, &["rev-parse", "HEAD"]);
+        git(&local_tag_repo, &["tag", "v-local-only"]);
+        git(&local_tag_repo, &["checkout", "-q", "main"]);
+        age_tree_days(&local_tag_build, 5);
+
+        // Delete the local origin before running gc!
+        let saved_main_bare = t.path().join("saved-main.git");
+        git(t.path(), &["clone", "-q", "--bare", "--single-branch", "-b", "main", local_orig.to_str().unwrap(), saved_main_bare.to_str().unwrap()]);
+        std::fs::remove_dir_all(&local_orig).unwrap();
+
+        let preview = plan(&ws, &conn, "h", &["builds"], 24, &quiet()).unwrap();
+        let find = |suffix: &str| preview.categories["builds"].iter().find(|c| c.path.ends_with(suffix)).unwrap();
+
+        let sh_c = find("shallow-local");
+        assert!(
+            sh_c.live
+                && sh_c.live_reasons.iter().any(|r| r.contains("shallow git repo without a non-local remote")
+                    && r.contains("--force does not bypass archive safety")),
+            "{sh_c:?}"
+        );
+        let bd_c = find("remote-boundary-and-local-branch");
+        assert!(
+            !bd_c.live && bd_c.notes.iter().any(|n| n.contains("unpushed commits")),
+            "branch only under local remote a/b must be reported as unpushed and not excluded by remote a: {bd_c:?}"
+        );
+
+        let actor = Actor::new(&ws, "agy", None).unwrap();
+        let rep = apply(&ws, &conn, "h", &["builds"], 24, &actor, &quiet()).unwrap();
+        assert!(rep.failed.is_empty(), "{:?}", rep.failed);
+        assert!(shallow_build.is_dir(), "shallow repo without network remote must stay intact");
+        assert!(!boundary_build.exists() && !local_tag_build.exists());
+
+        // Restore `refs/remotes/a/b/only-on-local-remote` on top of a clone having only `main`.
+        let bd_rm = rep.removed.iter().find(|r| r.path.ends_with("remote-boundary-and-local-branch")).unwrap();
+        let bd_bundle = bd_rm.archive.iter().find(|f| f.ends_with(".bundle")).unwrap();
+        let bd_rest = t.path().join("rest-boundary");
+        git(t.path(), &["clone", "-q", saved_main_bare.to_str().unwrap(), bd_rest.to_str().unwrap()]);
+        git(&bd_rest, &["fetch", "-q", bd_bundle, "refs/remotes/a/b/only-on-local-remote:refs/heads/recovered"]);
+        assert_eq!(git_out_ok(&bd_rest, &["rev-parse", "refs/heads/recovered"]), remote_only_sha);
+        assert_eq!(git_out_ok(&bd_rest, &["show", "refs/heads/recovered:branch.txt"]), "fetched only from local remote");
+
+        // Restore local-only tag `v-local-only` into an empty repo.
+        let lt_rm = rep.removed.iter().find(|r| r.path.ends_with("local-tag-repo")).unwrap();
+        let lt_bundle = lt_rm.archive.iter().find(|f| f.ends_with(".bundle")).unwrap();
+        let lt_rest = t.path().join("rest-local-tag");
+        std::fs::create_dir_all(&lt_rest).unwrap();
+        git(&lt_rest, &["init", "-q"]);
+        git(&lt_rest, &["fetch", "-q", lt_bundle, "refs/tags/v-local-only:refs/tags/v-local-only"]);
+        assert_eq!(git_out_ok(&lt_rest, &["rev-parse", "refs/tags/v-local-only"]), lt_tag_sha);
+        assert_eq!(git_out_ok(&lt_rest, &["show", "refs/tags/v-local-only:tag.txt"]), "local-only tagged commit");
     }
 }
