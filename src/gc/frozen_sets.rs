@@ -111,33 +111,49 @@ fn read_set(path: &Path, name: &str, pending: bool, refs: &mut PublicationRefs) 
         "oversized SET.json"
     );
     let Unique(data) = serde_json::from_slice(&raw)?;
-    let key = data["set_xxh128"].as_str().context("missing set key")?;
-    let rev = data["revision"].as_str().context("missing revision")?;
+    let obj = data.as_object().context("unknown set identity")?;
+    let key = obj
+        .get("set_xxh128")
+        .and_then(Value::as_str)
+        .context("missing set key")?;
+    let rev = obj
+        .get("revision")
+        .and_then(Value::as_str)
+        .context("missing revision")?;
     ensure!(
-        data["schema"].as_u64() == Some(1)
-            && data["required_features"] == serde_json::json!([])
+        obj.get("schema").and_then(Value::as_u64) == Some(1)
+            && obj.get("required_features") == Some(&serde_json::json!([]))
             && hex(key, 32)
             && (pending || key == name)
             && hex(rev, 40),
         "unknown set identity"
     );
-    let pmul = data["pmul_aot_inputs"]
-        .as_object()
-        .context("missing PMUL identity")?;
-    ensure!(
-        pmul.is_empty()
-            || (pmul.len() == 3
-                && ["sm120", "sm121", "worker_union"]
-                    .iter()
-                    .all(|role| pmul.contains_key(*role))),
-        "incomplete PMUL identity"
-    );
+    // #1478 retired PMUL AOT inputs from new SET.json files: an absent key is valid,
+    // while any present pmul_aot_inputs field is still strictly validated for pre-#1478 sets.
+    let pmul_shas = if let Some(raw_pmul) = obj.get("pmul_aot_inputs") {
+        let pmul = raw_pmul.as_object().context("invalid PMUL identity")?;
+        ensure!(
+            pmul.is_empty()
+                || (pmul.len() == 3
+                    && ["sm120", "sm121", "worker_union"]
+                        .iter()
+                        .all(|role| pmul.contains_key(*role))),
+            "incomplete PMUL identity"
+        );
+        let mut shas = Vec::with_capacity(pmul.len());
+        for (role, digest) in pmul {
+            let sha = digest
+                .as_str()
+                .filter(|s| hex(s, 64))
+                .context("bad PMUL digest")?;
+            shas.push((role.as_str(), sha));
+        }
+        shas
+    } else {
+        Vec::new()
+    };
     refs.revisions.insert(rev.to_owned());
-    for (role, digest) in pmul {
-        let sha = digest
-            .as_str()
-            .filter(|s| hex(s, 64))
-            .context("bad PMUL digest")?;
+    for (role, sha) in pmul_shas {
         refs.shas
             .entry(sha.to_owned())
             .or_insert_with(|| format!("placement-sets/sets/{name} pmul_aot_inputs.{role}"));
@@ -191,5 +207,174 @@ impl<'de> Deserialize<'de> for Unique {
             }
         }
         d.deserialize_any(Json)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn write_set(builds: &Path, dir_name: &str, body: &Value) {
+        let set_dir = builds.join("placement-sets/sets").join(dir_name);
+        fs::create_dir_all(&set_dir).unwrap();
+        fs::write(set_dir.join("SET.json"), body.to_string()).unwrap();
+    }
+
+    fn base_set(key: &str, rev: &str) -> serde_json::Map<String, Value> {
+        let mut obj = serde_json::Map::new();
+        obj.insert("schema".into(), json!(1));
+        obj.insert("required_features".into(), json!([]));
+        obj.insert("revision".into(), json!(rev));
+        obj.insert("set_xxh128".into(), json!(key));
+        obj
+    }
+
+    #[test]
+    fn absent_pmul_aot_inputs_is_accepted_for_sealed_and_pending_sets() {
+        let tmp = tempfile::tempdir().unwrap();
+        let builds = tmp.path().join("builds");
+        let sealed_key = "a".repeat(32);
+        let sealed_rev = "1".repeat(40);
+        let pending_key = "b".repeat(32);
+        let pending_rev = "2".repeat(40);
+
+        write_set(&builds, &sealed_key, &Value::Object(base_set(&sealed_key, &sealed_rev)));
+        write_set(&builds, ".pending-1478", &Value::Object(base_set(&pending_key, &pending_rev)));
+
+        let mut refs = PublicationRefs::default();
+        collect(&builds, &mut refs).unwrap();
+        assert!(refs.revisions.contains(&sealed_rev));
+        assert!(refs.revisions.contains(&pending_rev));
+        assert_eq!(refs.revisions.len(), 2);
+        assert!(refs.shas.is_empty());
+    }
+
+    #[test]
+    fn empty_pmul_aot_inputs_object_is_accepted() {
+        let tmp = tempfile::tempdir().unwrap();
+        let builds = tmp.path().join("builds");
+        let key = "a".repeat(32);
+        let rev = "3".repeat(40);
+        let mut set = base_set(&key, &rev);
+        set.insert("pmul_aot_inputs".into(), json!({}));
+        write_set(&builds, &key, &Value::Object(set));
+
+        let mut refs = PublicationRefs::default();
+        collect(&builds, &mut refs).unwrap();
+        assert!(refs.revisions.contains(&rev));
+        assert_eq!(refs.revisions.len(), 1);
+        assert!(refs.shas.is_empty());
+    }
+
+    #[test]
+    fn valid_three_role_pmul_aot_inputs_records_all_shas() {
+        let tmp = tempfile::tempdir().unwrap();
+        let builds = tmp.path().join("builds");
+        let key = "a".repeat(32);
+        let rev = "4".repeat(40);
+        let sha120 = "b".repeat(64);
+        let sha121 = "c".repeat(64);
+        let sha_worker = "d".repeat(64);
+        let mut set = base_set(&key, &rev);
+        set.insert(
+            "pmul_aot_inputs".into(),
+            json!({
+                "sm120": sha120,
+                "sm121": sha121,
+                "worker_union": sha_worker,
+            }),
+        );
+        write_set(&builds, &key, &Value::Object(set));
+
+        let mut refs = PublicationRefs::default();
+        collect(&builds, &mut refs).unwrap();
+        assert!(refs.revisions.contains(&rev));
+        assert_eq!(refs.shas.len(), 3);
+        assert_eq!(
+            refs.shas.get(&sha120).map(String::as_str),
+            Some(format!("placement-sets/sets/{key} pmul_aot_inputs.sm120").as_str())
+        );
+        assert_eq!(
+            refs.shas.get(&sha121).map(String::as_str),
+            Some(format!("placement-sets/sets/{key} pmul_aot_inputs.sm121").as_str())
+        );
+        assert_eq!(
+            refs.shas.get(&sha_worker).map(String::as_str),
+            Some(format!("placement-sets/sets/{key} pmul_aot_inputs.worker_union").as_str())
+        );
+    }
+
+    #[test]
+    fn malformed_pmul_aot_inputs_is_rejected_for_sealed_and_pending_sets() {
+        let key = "a".repeat(32);
+        let rev = "5".repeat(40);
+        let good1 = "1".repeat(64);
+        let good2 = "2".repeat(64);
+        let good3 = "3".repeat(64);
+
+        let bad_cases: Vec<(&str, Value)> = vec![
+            ("null", json!(null)),
+            ("array", json!([])),
+            ("string", json!("x")),
+            ("integer", json!(42)),
+            ("boolean", json!(true)),
+            ("one role", json!({"sm120": good1})),
+            ("two roles", json!({"sm120": good1, "sm121": good2})),
+            (
+                "wrong role name",
+                json!({"sm120": good1, "sm121": good2, "other": good3}),
+            ),
+            (
+                "extra role",
+                json!({"sm120": good1, "sm121": good2, "worker_union": good3, "extra": "4".repeat(64)}),
+            ),
+            (
+                "short digest",
+                json!({"sm120": good1, "sm121": good2, "worker_union": "abc"}),
+            ),
+            (
+                "63-char digest",
+                json!({"sm120": good1, "sm121": good2, "worker_union": "a".repeat(63)}),
+            ),
+            (
+                "65-char digest",
+                json!({"sm120": good1, "sm121": good2, "worker_union": "a".repeat(65)}),
+            ),
+            (
+                "uppercase digest",
+                json!({"sm120": good1, "sm121": good2, "worker_union": "A".repeat(64)}),
+            ),
+            (
+                "non-hex digest",
+                json!({"sm120": good1, "sm121": good2, "worker_union": "g".repeat(64)}),
+            ),
+            (
+                "non-string digest",
+                json!({"sm120": good1, "sm121": good2, "worker_union": null}),
+            ),
+        ];
+
+        for dir_name in [key.as_str(), ".pending-bad"] {
+            for (label, bad_pmul) in &bad_cases {
+                let tmp = tempfile::tempdir().unwrap();
+                let builds = tmp.path().join("builds");
+                let mut set = base_set(&key, &rev);
+                set.insert("pmul_aot_inputs".into(), bad_pmul.clone());
+                write_set(&builds, dir_name, &Value::Object(set));
+
+                let mut refs = PublicationRefs::default();
+                let err = collect(&builds, &mut refs)
+                    .expect_err(&format!("{dir_name}: expected error for {label}"));
+                assert!(
+                    err.to_string().contains("SET.json"),
+                    "{dir_name}/{label}: unexpected error {err:#}"
+                );
+                assert!(
+                    refs.revisions.is_empty() && refs.shas.is_empty(),
+                    "{dir_name}/{label}: refs mutated on error: {refs:?}"
+                );
+            }
+        }
     }
 }
