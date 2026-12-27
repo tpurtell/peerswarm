@@ -28,6 +28,7 @@ while [ $# -gt 0 ]; do
 done
 # As the engine does: a run while busy takes no lease, so it cannot be held to a lock set.
 if [ "$AB" = true ] && [ -n "$CACHE_GC_REQUIRED_LOCKS" ]; then echo allow_busy_conflicts_required_locks >&2; exit 2; fi
+[ -f "$D/sleep-$H-$C-$M" ] && sleep "$(cat "$D/sleep-$H-$C-$M")"
 [ -f "$D/cfgerr-$H-$C-$M" ] && { echo "cache-gc: config error: --plan-in allow_busy does not match" >&2; exit 2; }
 HL='{"lock":"x","ticket_seq":4}'; [ "$AB" = true ] && HL='{"skipped_allow_busy":true}'
 S=ok; [ -f "$D/st-$H-$C-$M" ] && S=$(cat "$D/st-$H-$C-$M")
@@ -204,9 +205,9 @@ fn steps_run_scraps_first_and_kache_last_with_summed_budgets() {
     let all: Vec<String> = ["kache", "build_caches", "tmp", "scraps", "builds"].iter().map(|s| s.to_string()).collect();
     let s = steps(true, &all);
     assert_eq!(s.iter().map(|x| x.key).collect::<Vec<_>>(), ["engine_scraps", "native_scraps", "engine_build_caches", "native_kache"]);
-    assert_eq!(host_max_run(&s), 6900);
-    assert_eq!(host_max_run(&steps(false, &["scraps".into()])), 2100);
-    assert_eq!(host_max_run(&steps(false, &["scraps".into(), "build_caches".into()])), 3900);
+    assert_eq!(host_max_run(&s), 2 * ENGINE_STEP_SECS + 2 * NATIVE_STEP_SECS + RUN_SLACK_SECS);
+    assert_eq!(host_max_run(&steps(false, &["scraps".into()])), ENGINE_STEP_SECS + RUN_SLACK_SECS);
+    assert_eq!(host_max_run(&steps(false, &["scraps".into(), "build_caches".into()])), 2 * ENGINE_STEP_SECS + RUN_SLACK_SECS);
     assert!(steps(false, &["kache".into(), "tmp".into()]).is_empty(), "another host has no native steps");
     // A body without a build-cache kind never yields a build-cache step.
     assert!(steps(true, &["scraps".into(), "tmp".into()]).iter().all(|x| x.scope == "scraps"));
@@ -308,14 +309,14 @@ fn cleanup_all_is_one_job_per_host_and_one_serialized_sparks_job() {
     let group = &calls[1];
     assert_eq!(group.1[3..], ["gc", "--apply", "--host", "ostrich,dodo,emu", "--kinds", "scraps", "--older-than-hours", "3", "--request", "batch00000001",
                               "--actor", "operator-ui", "--session", "ui-0123456789abcdef"].map(String::from));
-    assert_eq!(group.2, 3 * 2100 + 300, "the group's --max-run is its hosts' budgets plus 300 s");
+    assert_eq!(group.2, 3 * (ENGINE_STEP_SECS + RUN_SLACK_SECS) + RUN_SLACK_SECS, "the group's --max-run is its hosts' budgets plus 300 s");
     assert!(calls.iter().all(|c| !c.1.iter().any(|a| a == "--allow-busy")), "skipping busy hosts: no job runs while busy");
     for h in SPARKS {
         let text = std::fs::read_to_string(meta_path(&ws, h, "batch00000001")).unwrap();
         assert!(!text.contains("allow_busy"), "the same record as before #18543: {text}");
     }
     assert_eq!((v["skip_busy"].as_bool(), read_json(&batch_path(&ws, "batch00000001")).unwrap()["skip_busy"].as_bool()), (Some(true), Some(true)));
-    assert_eq!(calls[0].2, 1800 + 1500 + 300, "this host: the engine's scraps, then its own scraps kinds");
+    assert_eq!(calls[0].2, ENGINE_STEP_SECS + NATIVE_STEP_SECS + RUN_SLACK_SECS, "this host: the engine's scraps, then its own scraps kinds");
     assert!(calls[0].1.contains(&"scraps,builds,worktrees,task-caches,tmp".to_string()), "{:?}", calls[0].1);
     let row = |h: &str| v["hosts"].as_array().unwrap().iter().find(|r| r["host"] == h).cloned().unwrap();
     assert_eq!((row("maxq")["state"].as_str(), row("maxq")["job_id"].as_i64()), (Some("busy"), Some(maxq_job)));
@@ -395,7 +396,7 @@ fn cleanup_all_checks_its_body_and_build_caches_need_the_confirm() {
         let (s, _) = post_plan(&ws, "kakapo", &json!({ "kinds": ["scraps"], "older_than_hours": h }), &mut rec, false);
         assert_eq!(s == 200, ok, "{h}");
     }
-    assert!(calls[0].1.contains(&"scraps,build_caches".to_string()) && calls[0].2 == 3900, "{:?}", calls[0]);
+    assert!(calls[0].1.contains(&"scraps,build_caches".to_string()) && calls[0].2 == 2 * ENGINE_STEP_SECS + RUN_SLACK_SECS, "{:?}", calls[0]);
 }
 
 #[test]
@@ -424,7 +425,7 @@ fn the_job_runs_each_host_in_turn_and_stops_a_host_at_its_first_bad_step() {
     let map = with_used(&ws, "emu", "serving_lock_held");
     let args = launched(&ws, &conn, &SPARKS, &["scraps", "build_caches"], "group0000001", true);
     let _ = &who;
-    assert_eq!(run_apply(&ws, &mut conn, &args, &eng, &mut |_: &[i64]| Ok(map.clone())).unwrap(), 0);
+    assert_eq!(run_apply(&ws, &mut conn, &args, &eng, &mut |_: &[i64]| Ok(map.clone())).unwrap(), 1, "dodo unreachable -> non-zero exit after summarizing all hosts");
     let res = |h: &str| read_json(&summary_path(&ws, h, "group0000001")).unwrap()["result"].clone();
     let o = res("ostrich");
     assert_eq!((o["status"].as_str(), o["steps"][0]["status"].as_str(), o["steps"][1]["status"].as_str()), (Some("ok"), Some("ok"), Some("ok")), "{o}");
@@ -444,7 +445,7 @@ fn the_job_runs_each_host_in_turn_and_stops_a_host_at_its_first_bad_step() {
         assert!(line.contains("--session ui-0123456789abcdef") && line.contains("--actor operator-ui") && line.contains("--json"), "{line}");
         assert!(!line.contains("--class all"), "one class per run");
         if line.contains("--apply") {
-            assert!(line.contains("--plan-in ") && line.contains("--apply-timeout 1500") && line.contains("--remote-timeout 300"), "{line}");
+            assert!(line.contains("--plan-in ") && line.contains("--apply-timeout 1800") && line.contains("--remote-timeout 900"), "{line}");
         }
     }
     assert!(!log.contains("--no-kache"), "only this host's build caches leave kache to peerswarm gc");
@@ -468,15 +469,16 @@ fn the_job_runs_each_host_in_turn_and_stops_a_host_at_its_first_bad_step() {
 fn every_engine_status_maps_to_its_host_result() {
     let (_tmp, ws, mut conn) = scratch(true);
     let eng = engine(&ws);
-    for (i, (mode, st, reason, want, want_reason)) in [
-        ("plan", "lock_busy", Some("cache_gc_lock_held"), "lock_busy", Some("cache_gc_lock_held")),
-        ("plan", "lock_busy", Some("peerswarm_gc_lock_held"), "lock_busy", Some("gc_lock_held")),
-        ("plan", "skipped", Some("exclusive_lease_held"), "skipped", Some("exclusive_held")),
-        ("plan", "error", None, "error", None),
-        ("plan", "noreport", None, "error", None),
-        ("apply", "apply_timeout_deletions_unknown", None, "unknown", None),
-        ("apply", "noreport", None, "unknown", None),
-        ("apply", "partial_error", None, "partial_error", None),
+    for (i, (mode, st, reason, want, want_reason, want_step2, want_exit)) in [
+        ("plan", "lock_busy", Some("cache_gc_lock_held"), "lock_busy", Some("cache_gc_lock_held"), "not_run", 0),
+        ("plan", "lock_busy", Some("peerswarm_gc_lock_held"), "lock_busy", Some("gc_lock_held"), "not_run", 0),
+        ("plan", "skipped", Some("exclusive_lease_held"), "skipped", Some("exclusive_held"), "not_run", 0),
+        // Clean plan errors proceed to independent build_caches (which removes 1000 bytes -> partial_error, exit 1).
+        ("plan", "error", None, "partial_error", None, "ok", 1),
+        ("plan", "noreport", None, "partial_error", None, "ok", 1),
+        ("apply", "apply_timeout_deletions_unknown", None, "unknown", None, "not_run", 1),
+        ("apply", "noreport", None, "unknown", None, "not_run", 1),
+        ("apply", "partial_error", None, "partial_error", None, "ok", 1),
     ]
     .into_iter()
     .enumerate()
@@ -490,11 +492,13 @@ fn every_engine_status_maps_to_its_host_result() {
         let rid = format!("status00000{i}");
         let args = launched(&ws, &conn, &["kakapo"], &["scraps", "build_caches"], &rid, false);
         let job = args.job_id;
-        run_apply(&ws, &mut conn, &args, &eng, &mut |_: &[i64]| Ok(free_map(&ws))).unwrap();
-        conn.execute("UPDATE jobs SET status = 'succeeded' WHERE id = ?1", params![job]).unwrap();
+        let code = run_apply(&ws, &mut conn, &args, &eng, &mut |_: &[i64]| Ok(free_map(&ws))).unwrap();
+        assert_eq!(code, want_exit, "{st}");
+        let job_st = if code == 0 { "succeeded" } else { "failed" };
+        conn.execute("UPDATE jobs SET status = ?1 WHERE id = ?2", params![job_st, job]).unwrap();
         let r = read_json(&summary_path(&ws, "kakapo", &rid)).unwrap()["result"].clone();
         assert_eq!((r["status"].as_str(), r["skip_reason"].as_str()), (Some(want), want_reason), "{st}: {r}");
-        assert_eq!(r["steps"][1]["status"], if want == "partial_error" { "ok" } else { "not_run" }, "{st}");
+        assert_eq!(r["steps"][1]["status"], want_step2, "{st}: {r}");
         let state = get_apply(&ws, &conn, "kakapo").1["state"].clone();
         let expect = match want { "lock_busy" => "busy", "skipped" => "skipped", "error" => "failed", "unknown" => "unknown", _ => "ready" };
         assert_eq!(state, expect, "{st}");
@@ -1792,7 +1796,7 @@ fn g4_docker_scope_plans_applies_between_scraps_and_build_caches() {
         ordered.iter().map(|s| s.key).collect::<Vec<_>>(),
         ["engine_scraps", "native_scraps", "engine_docker", "engine_build_caches", "native_kache"]
     );
-    assert_eq!(host_max_run(&ordered), 8700);
+    assert_eq!(host_max_run(&ordered), 3 * ENGINE_STEP_SECS + 2 * NATIVE_STEP_SECS + RUN_SLACK_SECS);
     assert!(wants_cli(&ws, None, &["docker".into()], false));
 
     // Preview + apply `docker` scope on a remote host via the engine (`--class docker`).
@@ -2092,4 +2096,237 @@ fn g7_skip_busy_narrowed_group_refuses_host_that_becomes_busy_before_apply() {
     assert_eq!(held_tickets(&conn), 0);
     let _ = other.kill();
     let _ = other.wait();
+}
+
+struct PlanTimeoutGuard;
+impl PlanTimeoutGuard {
+    fn set(d: Duration) -> Self {
+        TEST_PLAN_OUTER_TIMEOUT.with(|c| c.set(Some(d)));
+        Self
+    }
+}
+impl Drop for PlanTimeoutGuard {
+    fn drop(&mut self) {
+        TEST_PLAN_OUTER_TIMEOUT.with(|c| c.set(None));
+    }
+}
+
+#[test]
+fn preview_timeout_writes_summary_runs_independent_phases_and_exits_nonzero() {
+    use std::fs::File;
+    let (_tmp, ws, mut conn) = scratch(true);
+    let local = local_host(&ws);
+    let eng = engine(&ws);
+    // Create an old local scratch dir so `native_scraps` has real work to reclaim even when
+    // `engine_scraps` times out during preview.
+    let old = std::time::SystemTime::now() - Duration::from_secs(10 * 3600);
+    let scratch_dir = ws.work_dir.join("scratch").join("old-timeout-1491");
+    std::fs::create_dir_all(&scratch_dir).unwrap();
+    std::fs::write(scratch_dir.join("payload.bin"), b"0123456789").unwrap();
+    File::options().write(true).open(scratch_dir.join("payload.bin")).unwrap().set_modified(old).unwrap();
+    File::open(&scratch_dir).unwrap().set_modified(old).unwrap();
+
+    // Force `engine_scraps` preview to exceed the outer plan watchdog while `engine_build_caches`
+    // completes immediately.
+    std::fs::write(ws.repo_root.join("scripts").join(format!("sleep-{local}-scraps-plan")), "5").unwrap();
+    let _guard = PlanTimeoutGuard::set(Duration::from_millis(250));
+
+    let a = launched_busy(&ws, &conn, &[local.as_str()], &["scraps", "tmp", "build_caches", "kache"], "tmout0000001");
+    let code = run_apply(&ws, &mut conn, &a, &eng, &mut |_: &[i64]| -> Result<InUseMap> { panic!("allow_busy") }).unwrap();
+    assert_eq!(code, 1, "preview timeout must NEVER silently return Ok(0)");
+
+    // Summary JSON must be written before returning non-zero.
+    let summary = read_json(&summary_path(&ws, &local, "tmout0000001")).expect("summary written on error");
+    let r = &summary["result"];
+    assert_eq!(r["status"], "partial_error", "{r}");
+    assert!(r["freed_bytes"].as_u64().unwrap_or(0) > 0, "independent phases must reclaim bytes: {r}");
+    assert!(!scratch_dir.exists(), "native_scraps must still run and remove old scratch");
+
+    let step_statuses: Vec<(&str, &str)> = r["steps"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| (s["key"].as_str().unwrap(), s["status"].as_str().unwrap()))
+        .collect();
+    assert_eq!(
+        step_statuses,
+        vec![
+            ("engine_scraps", "error"),
+            ("native_scraps", "ok"),
+            ("engine_build_caches", "ok"),
+            ("native_kache", "ok"),
+        ],
+        "{r}"
+    );
+    let warn_text = serde_json::to_string(&r["warnings"]).unwrap();
+    assert!(warn_text.contains("later independent steps still ran"), "{warn_text}");
+    assert!(warn_text.contains("preview timed out"), "{warn_text}");
+    assert!(!warn_text.contains("what it removed is unknown"), "read-only preview timeout must not say deletions unknown: {warn_text}");
+
+    // Even when the job row is recorded as failed (exit=1), `get_apply` still reads the written summary.
+    conn.execute("UPDATE jobs SET status = 'failed', exit_code = 1 WHERE id = ?1", params![a.job_id]).unwrap();
+    let view_reply = get_apply(&ws, &conn, &local).1;
+    assert_eq!(view_reply["state"], "ready", "{view_reply}");
+    assert_eq!(view_reply["result"]["status"], "partial_error", "{view_reply}");
+}
+
+#[test]
+fn error_with_zero_freed_bytes_writes_summary_and_exits_nonzero_never_ok_zero() {
+    // Regression for Job #39163: engine_scraps preview fails/times out and subsequent independent
+    // phases have nothing to delete (freed_bytes == 0) -> summary has status=="error" AND exit==1.
+    let (_tmp, ws, mut conn) = scratch(true);
+    let local = local_host(&ws);
+    let eng = engine(&ws);
+    std::fs::write(ws.repo_root.join("scripts").join(format!("sleep-{local}-scraps-plan")), "5").unwrap();
+    std::fs::write(ws.repo_root.join("scripts").join(format!("empty-{local}-build-caches-plan")), "").unwrap();
+    std::fs::write(ws.repo_root.join("scripts").join(format!("empty-{local}-build-caches-apply")), "").unwrap();
+    let _guard = PlanTimeoutGuard::set(Duration::from_millis(250));
+
+    let a = launched_busy(&ws, &conn, &[local.as_str()], &["scraps", "tmp", "build_caches", "kache"], "j39163000001");
+    let code = run_apply(&ws, &mut conn, &a, &eng, &mut |_: &[i64]| -> Result<InUseMap> { panic!("allow_busy") }).unwrap();
+    assert_eq!(code, 1, "status=='error' with freed_bytes==0 must exit non-zero, NEVER Ok(0)");
+
+    let summary = read_json(&summary_path(&ws, &local, "j39163000001")).expect("summary written");
+    let r = &summary["result"];
+    assert_eq!((r["status"].as_str(), r["freed_bytes"].as_u64()), (Some("error"), Some(0)), "{r}");
+    let step_statuses: Vec<(&str, &str)> = r["steps"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| (s["key"].as_str().unwrap(), s["status"].as_str().unwrap()))
+        .collect();
+    assert_eq!(
+        step_statuses,
+        vec![
+            ("engine_scraps", "error"),
+            ("native_scraps", "ok"),
+            ("engine_build_caches", "ok"),
+            ("native_kache", "ok"),
+        ],
+        "independent steps still ran instead of remaining not_run: {r}"
+    );
+    conn.execute("UPDATE jobs SET status = 'failed', exit_code = 1 WHERE id = ?1", params![a.job_id]).unwrap();
+    assert_eq!(get_apply(&ws, &conn, &local).1["state"], "failed");
+}
+
+#[test]
+fn error_then_unknown_escalates_to_unknown_and_exits_nonzero() {
+    let (_tmp, ws, mut conn) = scratch(true);
+    let eng = engine(&ws);
+    set_status(&ws, "kakapo", "scraps", "plan", "error", None);
+    set_status(&ws, "kakapo", "build-caches", "apply", "apply_timeout_deletions_unknown", None);
+    let a = launched(&ws, &conn, &["kakapo"], &["scraps", "build_caches"], "escal0000001", false);
+    let code = run_apply(&ws, &mut conn, &a, &eng, &mut |_: &[i64]| Ok(free_map(&ws))).unwrap();
+    assert_eq!(code, 1);
+    let r = read_json(&summary_path(&ws, "kakapo", "escal0000001")).unwrap()["result"].clone();
+    assert_eq!(r["status"], "unknown", "later unknown must never be masked by earlier error: {r}");
+    assert_eq!((r["steps"][0]["status"].as_str(), r["steps"][1]["status"].as_str()), (Some("error"), Some("unknown")));
+}
+
+#[test]
+fn run_preview_continues_independent_phases_on_timeout_and_exits_nonzero() {
+    use std::fs::File;
+    let (_tmp, ws, mut conn) = scratch(true);
+    let local = local_host(&ws);
+    let eng = engine(&ws);
+    let old = std::time::SystemTime::now() - Duration::from_secs(10 * 3600);
+    let scratch_dir = ws.work_dir.join("scratch").join("old-preview-1491");
+    std::fs::create_dir_all(&scratch_dir).unwrap();
+    std::fs::write(scratch_dir.join("f"), b"hello").unwrap();
+    File::options().write(true).open(scratch_dir.join("f")).unwrap().set_modified(old).unwrap();
+    File::open(&scratch_dir).unwrap().set_modified(old).unwrap();
+
+    std::fs::write(ws.repo_root.join("scripts").join(format!("sleep-{local}-scraps-plan")), "5").unwrap();
+    let _guard = PlanTimeoutGuard::set(Duration::from_millis(250));
+
+    // Multi-step preview: engine_scraps times out, native_scraps succeeds -> writes partial preview
+    // JSON with warnings AND exits non-zero (Ok(1)).
+    let out = plan_path(&ws, &local);
+    let code = run_preview(
+        &ws,
+        &mut conn,
+        &local,
+        &["scraps".into(), "tmp".into()],
+        3,
+        &eng,
+        &actor(&ws),
+        &out,
+        Some(1),
+        true,
+        &mut |_: &[i64]| Ok(free_map(&ws)),
+    )
+    .unwrap();
+    assert_eq!(code, 1, "partial preview with timed-out phase must exit non-zero");
+    let p = read_json(&out).expect("partial preview JSON written");
+    assert_eq!(p["reclaimable_paths"].as_u64(), Some(1), "{p}");
+    let warn_text = serde_json::to_string(&p["warnings"]).unwrap();
+    assert!(warn_text.contains("engine_scraps: error") && warn_text.contains("timed out"), "{warn_text}");
+
+    // Single-step preview where the only phase times out -> no file left behind and returns Err.
+    let err = run_preview(
+        &ws,
+        &mut conn,
+        &local,
+        &["scraps".into()],
+        3,
+        &eng,
+        &actor(&ws),
+        &out,
+        Some(1),
+        true,
+        &mut |_: &[i64]| Ok(free_map(&ws)),
+    )
+    .unwrap_err();
+    assert!(format!("{err:#}").contains("timed out"), "{err:#}");
+    assert!(!out.exists(), "failed preview must not leave a stale preview file");
+}
+
+#[test]
+fn engine_timeout_budget_defaults_and_config_overrides() {
+    let (_tmp, mut ws, mut conn) = scratch(true);
+    let eng = engine(&ws);
+    // Defaults raised from 300s/1500s to 900s/1800s with 120s outer grace.
+    assert_eq!(ENGINE_PLAN_SECS, 900);
+    assert_eq!(ENGINE_APPLY_SECS, 1800);
+    assert_eq!(ENGINE_PLAN_GRACE_SECS, 120);
+    assert_eq!(ENGINE_APPLY_GRACE_SECS, 120);
+    assert_eq!(ENGINE_STEP_SECS, 2940);
+    assert_eq!(engine_plan_secs(&ws), 900);
+    assert_eq!(engine_apply_secs(&ws), 1800);
+    assert_eq!(engine_step_secs(&ws), 2940);
+
+    // Clamping of config overrides: below min -> min (60), above max -> max (7200 / 14400).
+    ws.config.gc.engine_plan_secs = Some(5);
+    ws.config.gc.engine_apply_secs = Some(10);
+    assert_eq!((engine_plan_secs(&ws), engine_apply_secs(&ws)), (60, 60));
+    ws.config.gc.engine_plan_secs = Some(99_999);
+    ws.config.gc.engine_apply_secs = Some(99_999);
+    assert_eq!((engine_plan_secs(&ws), engine_apply_secs(&ws)), (7200, 14400));
+
+    // Custom valid overrides propagate to `--remote-timeout`, `--apply-timeout`, `post_run`, and `post_plan`.
+    ws.config.gc.engine_plan_secs = Some(1200);
+    ws.config.gc.engine_apply_secs = Some(2400);
+    let one_engine = steps(false, &["scraps".into()]);
+    assert_eq!(engine_step_secs(&ws), 1200 + 120 + 2400 + 120);
+    assert_eq!(host_max_run_for(&ws, &one_engine), 1200 + 120 + 2400 + 120 + RUN_SLACK_SECS);
+    assert_eq!(preview_max_run_for(&ws, &one_engine), 1200 + 120 + RUN_SLACK_SECS);
+
+    let mut calls = Calls::new();
+    let mut launch = |name: &str, cmd: Vec<String>, max: u64| -> Result<i64> {
+        calls.push((name.into(), cmd, max));
+        Ok(add_job(&conn, name, "succeeded"))
+    };
+    let (s, _) = post_plan(&ws, "kakapo", &json!({ "kinds": ["scraps"] }), &mut launch, false);
+    assert_eq!(s, 200);
+    let (s, _) = post_run(&ws, &conn, "kakapo", &json!({ "kinds": ["scraps"], "request_id": "budget000001" }), None, &mut launch);
+    assert_eq!(s, 200);
+    drop(launch);
+    assert_eq!(calls[0].2, 1200 + 120 + RUN_SLACK_SECS);
+    assert_eq!(calls[1].2, 1200 + 120 + 2400 + 120 + RUN_SLACK_SECS);
+
+    let a = launched_busy(&ws, &conn, &["kakapo"], &["scraps"], "budget000002");
+    assert_eq!(run_apply(&ws, &mut conn, &a, &eng, &mut |_: &[i64]| -> Result<InUseMap> { panic!("allow_busy") }).unwrap(), 0);
+    let log = engine_log(&ws);
+    assert!(log.contains("--plan --remote-timeout 1200"), "{log}");
+    assert!(log.contains("--remote-timeout 1200 --apply-timeout 2400"), "{log}");
 }

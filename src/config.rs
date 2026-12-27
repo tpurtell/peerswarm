@@ -1358,6 +1358,14 @@ pub struct GcConfig {
     /// and the Clean up all hosts card says fleet cleanup is not configured.
     #[serde(default)]
     pub fleet_command: String,
+    /// Optional override for one engine preview step's `--remote-timeout` (seconds; clamped to
+    /// 60..=7200, defaults to `host_gc::ENGINE_PLAN_SECS` = 900 s).
+    #[serde(default)]
+    pub engine_plan_secs: Option<u64>,
+    /// Optional override for one engine apply step's `--apply-timeout` (seconds; clamped to
+    /// 60..=14400, defaults to `host_gc::ENGINE_APPLY_SECS` = 1800 s).
+    #[serde(default)]
+    pub engine_apply_secs: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

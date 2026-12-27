@@ -3698,9 +3698,9 @@ pub fn run(cli: Cli) -> Result<i32> {
                 return match run {
                     host_gc::CliRun::Apply(args) => host_gc::run_apply(&ws, &mut conn, &args, &eng, &mut in_use),
                     host_gc::CliRun::Preview { host, kinds, hours, actor, out, job, allow_busy } => {
-                        host_gc::run_preview(&ws, &mut conn, &host, &kinds, hours, &eng, &actor, &out, job, allow_busy, &mut in_use)?;
+                        let code = host_gc::run_preview(&ws, &mut conn, &host, &kinds, hours, &eng, &actor, &out, job, allow_busy, &mut in_use)?;
                         println!("Wrote {}", out.display());
-                        Ok(0)
+                        Ok(code)
                     }
                 };
             }

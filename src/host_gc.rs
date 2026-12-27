@@ -344,17 +344,82 @@ pub fn steps(local: bool, kinds: &[String]) -> Vec<Step> {
     v
 }
 
-/// One engine run: plan <= 300 s, apply <= 1,500 s (A7).
-pub const ENGINE_STEP_SECS: u64 = 1800;
+/// Default timeout passed to the engine for one preview step (`--remote-timeout`).
+/// Raised from 300 s to 900 s (#1491) so multi-TiB build caches finish under build/gate IO load.
+pub const ENGINE_PLAN_SECS: u64 = 900;
+/// Default timeout passed to the engine for one apply step (`--apply-timeout`), matching
+/// `cache-gc`'s default 1,800 s budget.
+pub const ENGINE_APPLY_SECS: u64 = 1800;
+/// Outer watchdog grace above `--remote-timeout` / `--apply-timeout` so `cache-gc` has time for
+/// coordinator liveness/PR setup and clean JSON report emission before `peerswarm` stops it.
+pub const ENGINE_PLAN_GRACE_SECS: u64 = 120;
+pub const ENGINE_APPLY_GRACE_SECS: u64 = 120;
+const ENGINE_PLAN_MIN_SECS: u64 = 60;
+const ENGINE_PLAN_MAX_SECS: u64 = 7200;
+const ENGINE_APPLY_MIN_SECS: u64 = 60;
+const ENGINE_APPLY_MAX_SECS: u64 = 14400;
+/// One engine run at default budgets: plan (+ grace) + apply (+ grace).
+pub const ENGINE_STEP_SECS: u64 =
+    ENGINE_PLAN_SECS + ENGINE_PLAN_GRACE_SECS + ENGINE_APPLY_SECS + ENGINE_APPLY_GRACE_SECS;
 /// A native step stops between removals at 1,500 s.
 pub const NATIVE_STEP_SECS: u64 = 1500;
-const ENGINE_PLAN_SECS: u64 = 300;
-const ENGINE_APPLY_SECS: u64 = 1500;
 const RUN_SLACK_SECS: u64 = 300;
 
-/// `--max-run` for one host: its steps' budgets plus 300 s.
+/// Effective per-step engine preview timeout (`--remote-timeout`), honoring `[gc] engine_plan_secs`.
+pub fn engine_plan_secs(ws: &Workspace) -> u64 {
+    ws.config
+        .gc
+        .engine_plan_secs
+        .map(|s| s.clamp(ENGINE_PLAN_MIN_SECS, ENGINE_PLAN_MAX_SECS))
+        .unwrap_or(ENGINE_PLAN_SECS)
+}
+
+/// Effective per-step engine apply timeout (`--apply-timeout`), honoring `[gc] engine_apply_secs`.
+pub fn engine_apply_secs(ws: &Workspace) -> u64 {
+    ws.config
+        .gc
+        .engine_apply_secs
+        .map(|s| s.clamp(ENGINE_APPLY_MIN_SECS, ENGINE_APPLY_MAX_SECS))
+        .unwrap_or(ENGINE_APPLY_SECS)
+}
+
+/// Effective per-step engine budget (plan + grace + apply + grace), honoring `[gc]` overrides.
+pub fn engine_step_secs(ws: &Workspace) -> u64 {
+    engine_plan_secs(ws)
+        .saturating_add(ENGINE_PLAN_GRACE_SECS)
+        .saturating_add(engine_apply_secs(ws))
+        .saturating_add(ENGINE_APPLY_GRACE_SECS)
+}
+
+/// `--max-run` for one host using default budgets: its steps' budgets plus 300 s.
 pub fn host_max_run(steps: &[Step]) -> u64 {
     steps.iter().map(|s| if s.key.starts_with("engine_") { ENGINE_STEP_SECS } else { NATIVE_STEP_SECS }).sum::<u64>() + RUN_SLACK_SECS
+}
+
+/// `--max-run` for one host's apply job honoring `[gc]` timeout overrides.
+pub fn host_max_run_for(ws: &Workspace, steps: &[Step]) -> u64 {
+    let eng_step = engine_step_secs(ws);
+    steps.iter().map(|s| if s.key.starts_with("engine_") { eng_step } else { NATIVE_STEP_SECS }).sum::<u64>() + RUN_SLACK_SECS
+}
+
+/// `--max-run` for one host's preview job honoring `[gc]` timeout overrides.
+pub fn preview_max_run_for(ws: &Workspace, steps: &[Step]) -> u64 {
+    let eng_plan = engine_plan_secs(ws).saturating_add(ENGINE_PLAN_GRACE_SECS);
+    steps.iter().map(|s| if s.key.starts_with("engine_") { eng_plan } else { NATIVE_STEP_SECS }).sum::<u64>() + RUN_SLACK_SECS
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Test-only override for `engine_run`'s outer plan timeout so timeout tests finish quickly.
+    pub(crate) static TEST_PLAN_OUTER_TIMEOUT: std::cell::Cell<Option<Duration>> = const { std::cell::Cell::new(None) };
+}
+
+fn plan_outer_limit(plan_secs: u64) -> Duration {
+    #[cfg(test)]
+    if let Some(d) = TEST_PLAN_OUTER_TIMEOUT.with(|c| c.get()) {
+        return d;
+    }
+    Duration::from_secs(plan_secs.saturating_add(ENGINE_PLAN_GRACE_SECS))
 }
 
 // ---------- the engine command ----------
@@ -958,9 +1023,37 @@ fn settled(status: &str, removed: u64, freed: u64) -> String {
     if (removed > 0 || freed > 0) && matches!(status, "error" | "skipped" | "lock_busy" | "unreachable") { "partial_error".into() } else { status.into() }
 }
 
-/// One host's result from its steps (RFC 3.2): `status` is the status of the step that stopped the
-/// host, else the worst of ok and partial_error; steps not reached are `not_run`. Lists are the
-/// largest 50 with their totals, and the whole thing is cut to fit `REPLY_MAX`.
+/// Severity order for combining multiple executed steps on one host: `unknown` (deletions unknown)
+/// is strictly highest so an earlier clean `error` never masks a later `unknown`.
+fn status_severity(status: &str) -> u8 {
+    match status {
+        "ok" => 0,
+        "partial_error" => 1,
+        "skipped" | "lock_busy" => 2,
+        "unreachable" => 3,
+        "error" => 4,
+        _ => 5,
+    }
+}
+
+/// Whether a step or host status represents a failure/error that must produce a non-zero exit code.
+/// Intentional non-error outcomes (`ok`, `skipped`, `lock_busy`) return false.
+fn step_is_error(status: &str) -> bool {
+    matches!(status, "error" | "unknown" | "unreachable" | "partial_error")
+}
+
+/// Whether a composed host result had an error or partial error in its aggregate or any step.
+fn result_has_error(res: &Value) -> bool {
+    res["status"].as_str().is_some_and(step_is_error)
+        || res["steps"]
+            .as_array()
+            .is_some_and(|steps| steps.iter().any(|s| s["status"].as_str().is_some_and(step_is_error)))
+}
+
+/// One host's result from its steps (RFC 3.2): `status` is the worst step status across executed
+/// steps (upgraded to `partial_error` when non-unknown failures accompany actual removals); steps
+/// not reached are `not_run`. Lists are the largest 50 with their totals, and the whole thing is
+/// cut to fit `REPLY_MAX`.
 fn compose(all: &[Step], done: &[(Step, StepOut)], with_steps: bool) -> Value {
     let mut status = "ok".to_string();
     let mut skip_reason = None;
@@ -969,11 +1062,9 @@ fn compose(all: &[Step], done: &[(Step, StepOut)], with_steps: bool) -> Value {
     for s in all.iter().chain(done.iter().map(|(s, _)| s).filter(|s| !all.contains(s))) {
         match done.iter().find(|(d, _)| d == s) {
             Some((_, o)) => {
-                if status == "ok" || status == "partial_error" {
-                    if o.status != "ok" {
-                        status = o.status.clone();
-                        skip_reason = o.skip_reason.clone();
-                    }
+                if status_severity(&o.status) > status_severity(&status) {
+                    status = o.status.clone();
+                    skip_reason = o.skip_reason.clone();
                 }
                 steps.push(json!({ "key": s.key, "scope": s.scope, "status": o.status, "removed_total": o.removed_containers + o.removed_paths,
                                    "freed_bytes": o.freed_bytes, "kept_total": o.kept_total, "failed_total": o.failed_total.max(o.failed.len() as u64) }));
@@ -994,11 +1085,17 @@ fn compose(all: &[Step], done: &[(Step, StepOut)], with_steps: bool) -> Value {
             None => steps.push(json!({ "key": s.key, "scope": s.scope, "status": "not_run", "removed_total": 0, "freed_bytes": 0, "kept_total": 0, "failed_total": 0 })),
         }
     }
-    // Removed something, then stopped (an error, or in use or unreachable for a later step): the
-    // host did part of its work. Its result is partial_error; the stopping step keeps its status.
+    // Removed something alongside a clean failure/skip/unreachable step: the host did part of its
+    // work. Its result is partial_error; each step keeps its own status.
     if settled(&status, agg.removed_containers + agg.removed_paths, agg.freed_bytes) != status {
-        let stopped = steps.iter().find(|x| x["status"] == status.as_str()).and_then(|x| x["key"].as_str()).unwrap_or("a step");
-        agg.warnings.insert(0, format!("Stopped at {stopped} ({status}) after removing what is listed here."));
+        let bad_idx = steps.iter().position(|x| x["status"] == status.as_str());
+        let bad_key = bad_idx.and_then(|i| steps[i]["key"].as_str()).unwrap_or("a step");
+        let ran_after = bad_idx.is_some_and(|i| steps[i + 1..].iter().any(|x| x["status"] != "not_run"));
+        if ran_after {
+            agg.warnings.insert(0, format!("Step {bad_key} failed ({status}); later independent steps still ran."));
+        } else {
+            agg.warnings.insert(0, format!("Stopped at {bad_key} ({status}) after removing what is listed here."));
+        }
         status = "partial_error".into();
         skip_reason = None;
     }
@@ -1615,14 +1712,23 @@ fn engine_step(
     };
     let no_kache = is_local(ws, host) && step.scope == "build_caches";
     let env: Vec<(&str, &str)> = eng.peerswarm.as_deref().map(|p| vec![("PEERSWARM_BIN", p)]).unwrap_or_default();
+    let plan_secs = engine_plan_secs(ws);
+    let apply_secs = engine_apply_secs(ws);
     let plan_raw = raw_path(ws, host, rid, &format!("{}-plan", step.key));
     let mut plan = engine_common(program, host, class, no_kache, hours, actor, allow_busy);
-    plan.extend(["--plan".into(), "--remote-timeout".into(), ENGINE_PLAN_SECS.to_string(), "--plan-out".into(), plan_raw.display().to_string()]);
+    plan.extend(["--plan".into(), "--remote-timeout".into(), plan_secs.to_string(), "--plan-out".into(), plan_raw.display().to_string()]);
     let expect = |mode, plan_in, since| Expect { mode, class, no_kache, hours, actor, plan_in, since, allow_busy };
     let since = chrono::Utc::now();
-    let ran = match engine_run(&plan, &env, Duration::from_secs(ENGINE_PLAN_SECS + 30), &plan_raw) {
+    let ran = match engine_run(&plan, &env, plan_outer_limit(plan_secs), &plan_raw) {
         Ok(o) => o,
-        Err(e) => return StepOut { status: "error".into(), warnings: vec![cut(&home_rel_text(&format!("The engine's preview did not finish: {e:#}")), 200)], ..Default::default() },
+        Err(e) => {
+            let msg = if let Some(t) = e.downcast_ref::<gc::SubprocessTimeout>() {
+                format!("The engine's preview timed out after {} s and was stopped; nothing was removed by this step.", t.after.as_secs())
+            } else {
+                format!("The engine's preview did not finish: {e:#}")
+            };
+            return StepOut { status: "error".into(), warnings: vec![cut(&home_rel_text(&msg), 200)], ..Default::default() };
+        }
     };
     let pe = match bound_entry(&plan_raw, host, &expect("plan", None, since)) {
         Ok(e) => e,
@@ -1634,7 +1740,7 @@ fn engine_step(
         return StepOut { status: "error".into(), warnings: vec![format!("The engine's preview exited {:?} with a {} report. Nothing was removed.", ran.status.code(), po.status)], ..Default::default() };
     }
     if po.status != "ok" {
-        // Nothing was removed: the preview's own status (skipped, busy, unreachable, error) stops the host.
+        // Nothing was removed: return the preview's own status (skipped, busy, unreachable, error).
         return StepOut { removed: Vec::new(), removed_containers: 0, removed_paths: 0, freed_bytes: 0, kache_freed_bytes: 0, stores: Vec::new(), ..po };
     }
     if let Err(stop_out) = pre_apply_check(conn) {
@@ -1657,10 +1763,10 @@ fn engine_step(
     let handed_at = now_iso();
     let apply_raw = raw_path(ws, host, rid, step.key);
     let mut apply = engine_common(program, host, class, no_kache, hours, actor, allow_busy);
-    apply.extend(["--apply".into(), "--plan-in".into(), plan_raw.display().to_string(), "--remote-timeout".into(), ENGINE_PLAN_SECS.to_string(),
-                  "--apply-timeout".into(), ENGINE_APPLY_SECS.to_string(), "--plan-out".into(), apply_raw.display().to_string()]);
+    apply.extend(["--apply".into(), "--plan-in".into(), plan_raw.display().to_string(), "--remote-timeout".into(), plan_secs.to_string(),
+                  "--apply-timeout".into(), apply_secs.to_string(), "--plan-out".into(), apply_raw.display().to_string()]);
     let since = chrono::Utc::now();
-    let ran = engine_run(&apply, &env, Duration::from_secs(ENGINE_APPLY_SECS + 60), &apply_raw);
+    let ran = engine_run(&apply, &env, Duration::from_secs(apply_secs.saturating_add(ENGINE_APPLY_GRACE_SECS)), &apply_raw);
     // What it removed is known only from this run's own report, with an exit that agrees with it.
     let unknown = |why: String| StepOut { status: "unknown".into(), warnings: vec![cut(&home_rel_text(&why), 200)], ..Default::default() };
     let ran = match ran {
@@ -1911,32 +2017,41 @@ fn turn(ws: &Workspace, conn: &mut Connection, host: &str, step: Step, budget: u
 }
 
 /// The job. Hosts in order. Each host runs its steps under its own reservation, checked for use
-/// before every step; within a host only ok and partial_error go on to the next step. Every host
-/// gets its summary and the job goes on to the next host whatever that host's result was. A host
-/// this job already finished, or started before it was restarted, is never run again.
+/// before every step; within a host `ok`, `partial_error`, and clean `error` steps allow later
+/// independent phases to proceed while `unreachable`, `skipped`, `lock_busy`, and `unknown` stop
+/// the host. Every host gets its summary written before the job exits; returns `Ok(1)` whenever
+/// any host summary or executed step recorded an error, partial error, unreachable, or unknown
+/// outcome (never silently returning `Ok(0)` on failure). A host this job already finished, or
+/// started before it was restarted, is never run again.
 pub fn run_apply(ws: &Workspace, conn: &mut Connection, args: &ApplyArgs, eng: &Engine, in_use: InUse) -> Result<i32> {
     let rid = args.request_id.as_str();
     let job = args.job_id;
+    let mut any_error = false;
     for (host, m) in bind(ws, conn, args)? {
         // Read strictly: a summary or progress file that cannot be read is never "not started".
-        if read_record(&summary_path(ws, &host, rid))?.is_some() {
+        if let Some(existing) = read_record(&summary_path(ws, &host, rid))? {
+            if summary_result(&existing).is_some_and(|r| result_has_error(&r)) {
+                any_error = true;
+            }
             continue;
         }
         if read_record(&progress_path(ws, &host, rid))?.is_some() {
             let mut r = compose(&[], &[], true);
             r["status"] = "unknown".into();
             r["warnings"] = json!(["An earlier start of this cleanup stopped part-way on this host. It was not run again; some things may have been removed."]);
+            any_error = true;
             write_summary(ws, &host, rid, job, None, r)?;
             continue;
         }
         let kinds = m.kinds.clone();
         let known = host_kinds(ws, &host).keys;
         if kinds.iter().any(|k| !known.contains(k)) {
+            any_error = true;
             write_summary(ws, &host, rid, job, None, error_result(&format!("{host} does not list these kinds: {}", kinds.join(", "))))?;
             continue;
         }
         let all = steps(is_local(ws, &host), &kinds);
-        let budget = host_max_run(&all);
+        let budget = host_max_run_for(ws, &all);
         let started = now_iso();
         let mut held: Option<HostGuard> = None;
         let mut done: Vec<(Step, StepOut)> = Vec::new();
@@ -1945,7 +2060,12 @@ pub fn run_apply(ws: &Workspace, conn: &mut Connection, args: &ApplyArgs, eng: &
             if let Err((out, holder)) = if args.allow_busy { Ok(()) } else { turn(ws, conn, &host, *s, budget, args, &mut held, in_use) } {
                 if i == 0 {
                     // Nothing was contacted: the host's result is the reason it was left alone.
-                    let r = if out.status == "skipped" { skipped_result(out.skip_reason.as_deref().unwrap_or("in_use_unknown"), holder.as_deref()) } else { error_result(out.warnings.first().map(String::as_str).unwrap_or("")) };
+                    let r = if out.status == "skipped" {
+                        skipped_result(out.skip_reason.as_deref().unwrap_or("in_use_unknown"), holder.as_deref())
+                    } else {
+                        any_error = true;
+                        error_result(out.warnings.first().map(String::as_str).unwrap_or(""))
+                    };
                     write_summary(ws, &host, rid, job, None, r)?;
                 } else {
                     let mut out = out;
@@ -2044,7 +2164,9 @@ pub fn run_apply(ws: &Workspace, conn: &mut Connection, args: &ApplyArgs, eng: &
                     )
                 }
             };
-            let go_on = matches!(out.status.as_str(), "ok" | "partial_error");
+            // Continue across independent phases on clean `error` (e.g., engine preview timeout)
+            // while still stopping immediately on hard host/lock/unknown conditions.
+            let go_on = matches!(out.status.as_str(), "ok" | "partial_error" | "error");
             done.push((*s, out));
             if !go_on {
                 break;
@@ -2057,21 +2179,26 @@ pub fn run_apply(ws: &Workspace, conn: &mut Connection, args: &ApplyArgs, eng: &
             continue;
         }
         progress(ws, &host, rid, job, &started, &all, &done, None)?;
-        write_summary(ws, &host, rid, job, Some(&started), compose(&all, &done, true))?;
+        let result = compose(&all, &done, true);
+        if result_has_error(&result) {
+            any_error = true;
+        }
+        write_summary(ws, &host, rid, job, Some(&started), result)?;
     }
-    Ok(0)
+    Ok(if any_error { 1 } else { 0 })
 }
 
 /// The preview job for engine kinds or another host: a bounded summary in `out`, nothing removed.
-/// The last preview is removed first, so a preview that fails leaves none; every engine report
-/// must be this run's (`bound_entry`) with an exit that agrees, or the preview fails.
+/// The last preview is removed first, so a preview that fails completely leaves none; when some
+/// independent steps succeed and another errors/times out, the partial preview is written to `out`
+/// with warnings and `Ok(1)` is returned so the job never silently claims exit 0.
 ///
 /// The dashboard's preview job (`job`) holds the host's reservation for the preview. A preview
 /// typed at a terminal (no job) holds none: it removes nothing, and a ticket with no job would be
 /// taken by the engine for another run's lease (on a Spark, a serving lock) and skip the host.
 /// It still checks that the host is not in use, and the engine still takes its own shared lease.
 #[allow(clippy::too_many_arguments)]
-pub fn run_preview(ws: &Workspace, conn: &mut Connection, host: &str, kinds: &[String], hours: u64, eng: &Engine, actor: &gc::Actor, out: &Path, job: Option<i64>, allow_busy: bool, in_use: InUse) -> Result<()> {
+pub fn run_preview(ws: &Workspace, conn: &mut Connection, host: &str, kinds: &[String], hours: u64, eng: &Engine, actor: &gc::Actor, out: &Path, job: Option<i64>, allow_busy: bool, in_use: InUse) -> Result<i32> {
     let host = resolve_host(ws, host).filter(|c| c == host).with_context(|| format!("gc --host {host}: not a configured host's own name"))?;
     match std::fs::remove_file(out) {
         Ok(()) => {}
@@ -2086,10 +2213,11 @@ pub fn run_preview(ws: &Workspace, conn: &mut Connection, host: &str, kinds: &[S
         }
     }
     let all = steps(is_local(ws, &host), kinds);
+    let preview_budget = preview_max_run_for(ws, &all);
     let r = match job {
         _ if allow_busy => None,
         None => None,
-        Some(_) => match reserve(ws, conn, &host, ENGINE_STEP_SECS, &actor.name, &format!("host-gc-plan-{}", slug(&host)), in_use)? {
+        Some(_) => match reserve(ws, conn, &host, preview_budget, &actor.name, &format!("host-gc-plan-{}", slug(&host)), in_use)? {
             Reserve::Held(r) => Some(r),
             Reserve::Refused(u) => bail!("{host} is in use ({}); nothing was contacted", u.reason.as_deref().unwrap_or("in use")),
         },
@@ -2099,7 +2227,9 @@ pub fn run_preview(ws: &Workspace, conn: &mut Connection, host: &str, kinds: &[S
         release(conn, r);
     }
     let (parts, candidates, containers, paths) = res?;
-    write_preview(&host, kinds, hours, parts, candidates, containers, paths, out)
+    let any_error = parts.iter().any(|(_, o)| step_is_error(&o.status));
+    write_preview(&host, kinds, hours, parts, candidates, containers, paths, out)?;
+    Ok(if any_error { 1 } else { 0 })
 }
 
 type Parts = (Vec<(Step, StepOut)>, Vec<Value>, u64, u64);
@@ -2110,9 +2240,14 @@ fn preview_parts(ws: &Workspace, conn: &Connection, host: &str, all: &[Step], ki
     let mut candidates: Vec<Value> = Vec::new();
     let mut containers = 0u64;
     let mut paths = 0u64;
+    let plan_secs = engine_plan_secs(ws);
     for s in all.iter().copied() {
         let o = if s.key.starts_with("engine_") {
-            let Some(program) = eng.program.as_deref() else { bail!("Fleet cleanup is not configured on this server.") };
+            let err_step = |msg: String| StepOut { status: "error".into(), warnings: vec![cut(&home_rel_text(&msg), 200)], ..Default::default() };
+            let Some(program) = eng.program.as_deref() else {
+                parts.push((s, err_step("Fleet cleanup is not configured on this server.".into())));
+                continue;
+            };
             let class = match s.scope {
                 "scraps" => "scraps",
                 "docker" => "docker",
@@ -2121,55 +2256,80 @@ fn preview_parts(ws: &Workspace, conn: &Connection, host: &str, all: &[Step], ki
             let no_kache = is_local(ws, host) && s.scope == "build_caches";
             let raw = dir(ws).join(format!("{}-plan.raw-{}.json", slug(host), s.key));
             let mut argv = engine_common(program, host, class, no_kache, hours, actor, allow_busy);
-            argv.extend(["--plan".into(), "--remote-timeout".into(), ENGINE_PLAN_SECS.to_string(), "--plan-out".into(), raw.display().to_string()]);
+            argv.extend(["--plan".into(), "--remote-timeout".into(), plan_secs.to_string(), "--plan-out".into(), raw.display().to_string()]);
             let env: Vec<(&str, &str)> = eng.peerswarm.as_deref().map(|p| vec![("PEERSWARM_BIN", p)]).unwrap_or_default();
             let since = chrono::Utc::now();
-            let ran = engine_run(&argv, &env, Duration::from_secs(ENGINE_PLAN_SECS + 30), &raw)?;
-            let e = bound_entry(&raw, host, &Expect { mode: "plan", class, no_kache, hours, actor, plan_in: None, since, allow_busy })
-                .map_err(|why| anyhow::anyhow!("the engine's preview of {} cannot be used: {why} (exit {:?}){}", s.key, ran.status.code(), said(&ran)))?;
-            let o = engine_out(&e, false);
-            if !exit_agrees(&ran, &o.status) {
-                bail!("the engine's preview of {} exited {:?} with a {} report", s.key, ran.status.code(), o.status);
-            }
-            remember_classes(ws, host, &e);
-            if o.status == "ok" {
-                for x in e["candidates"].as_array().into_iter().flatten() {
-                    let row_kind = match x["cleanup_class"].as_str() {
-                        Some("build-caches") => "build_caches",
-                        Some("docker") => "docker",
-                        _ => "scraps",
-                    };
-                    candidates.push(json!({ "path": engine_path(x), "bytes": x["bytes"].as_u64().unwrap_or(0),
-                        "kind": row_kind,
-                        "age_secs": (x["age_hours"].as_f64().unwrap_or(0.0) * 3600.0) as u64 }));
-                }
-                containers += e["totals"]["reclaimable_containers"].as_u64().unwrap_or(0);
-                paths += e["totals"]["reclaimable_paths"].as_u64().unwrap_or(0)
-                    + e["totals"]["reclaimable_docker_images"].as_u64().unwrap_or(0);
-            }
-            o
-        } else {
-            let mine: Vec<&str> = if s.key == "native_kache" { vec!["kache"] } else { gc::KINDS.iter().copied().filter(|k| NATIVE_SCRAPS.contains(k) && kinds.iter().any(|x| x == k)).collect() };
-            let p = gc::plan(ws, conn, host, &mine, hours, &eng.probes)?;
-            let mut o = StepOut { status: "ok".into(), ..Default::default() };
-            for (k, cs) in &p.categories {
-                for c in cs {
-                    if c.live {
-                        o.kept_total += 1;
-                        *o.kept_by_reason.entry(native_reason_key(c.live_reasons.first().map(String::as_str).unwrap_or("")).to_string()).or_default() += 1;
+            match engine_run(&argv, &env, plan_outer_limit(plan_secs), &raw) {
+                Err(e) => {
+                    let msg = if let Some(t) = e.downcast_ref::<gc::SubprocessTimeout>() {
+                        format!("The engine's preview of {} timed out after {} s and was stopped.", s.key, t.after.as_secs())
                     } else {
-                        candidates.push(json!({ "path": rel_local(ws, &c.path), "bytes": c.bytes, "kind": k, "age_secs": c.age }));
-                        paths += 1;
-                        o.freed_bytes += c.bytes;
-                        if k == "kache" {
-                            o.kache_freed_bytes += c.bytes;
+                        format!("The engine's preview of {} did not finish: {e:#}", s.key)
+                    };
+                    err_step(msg)
+                }
+                Ok(ran) => match bound_entry(&raw, host, &Expect { mode: "plan", class, no_kache, hours, actor, plan_in: None, since, allow_busy }) {
+                    Err(why) => err_step(format!("the engine's preview of {} cannot be used: {why} (exit {:?}){}", s.key, ran.status.code(), said(&ran))),
+                    Ok(e) => {
+                        let o = engine_out(&e, false);
+                        if !exit_agrees(&ran, &o.status) {
+                            err_step(format!("the engine's preview of {} exited {:?} with a {} report", s.key, ran.status.code(), o.status))
+                        } else {
+                            remember_classes(ws, host, &e);
+                            if o.status == "ok" {
+                                for x in e["candidates"].as_array().into_iter().flatten() {
+                                    let row_kind = match x["cleanup_class"].as_str() {
+                                        Some("build-caches") => "build_caches",
+                                        Some("docker") => "docker",
+                                        _ => "scraps",
+                                    };
+                                    candidates.push(json!({ "path": engine_path(x), "bytes": x["bytes"].as_u64().unwrap_or(0),
+                                        "kind": row_kind,
+                                        "age_secs": (x["age_hours"].as_f64().unwrap_or(0.0) * 3600.0) as u64 }));
+                                }
+                                containers += e["totals"]["reclaimable_containers"].as_u64().unwrap_or(0);
+                                paths += e["totals"]["reclaimable_paths"].as_u64().unwrap_or(0)
+                                    + e["totals"]["reclaimable_docker_images"].as_u64().unwrap_or(0);
+                            }
+                            o
                         }
                     }
-                }
+                },
             }
-            o
+        } else {
+            let mine: Vec<&str> = if s.key == "native_kache" { vec!["kache"] } else { gc::KINDS.iter().copied().filter(|k| NATIVE_SCRAPS.contains(k) && kinds.iter().any(|x| x == k)).collect() };
+            match gc::plan(ws, conn, host, &mine, hours, &eng.probes) {
+                Ok(p) => {
+                    let mut o = StepOut { status: "ok".into(), ..Default::default() };
+                    for (k, cs) in &p.categories {
+                        for c in cs {
+                            if c.live {
+                                o.kept_total += 1;
+                                *o.kept_by_reason.entry(native_reason_key(c.live_reasons.first().map(String::as_str).unwrap_or("")).to_string()).or_default() += 1;
+                            } else {
+                                candidates.push(json!({ "path": rel_local(ws, &c.path), "bytes": c.bytes, "kind": k, "age_secs": c.age }));
+                                paths += 1;
+                                o.freed_bytes += c.bytes;
+                                if k == "kache" {
+                                    o.kache_freed_bytes += c.bytes;
+                                }
+                            }
+                        }
+                    }
+                    o
+                }
+                Err(e) => StepOut {
+                    status: "error".into(),
+                    warnings: vec![cut(&home_rel_text(&format!("The preview of {} failed: {e:#}", s.key)), 200)],
+                    ..Default::default()
+                },
+            }
         };
+        let go_on = matches!(o.status.as_str(), "ok" | "partial_error" | "error");
         parts.push((s, o));
+        if !go_on {
+            break;
+        }
     }
     if parts.iter().all(|(_, o)| o.status != "ok") {
         let why: Vec<String> = parts.iter().map(|(s, o)| format!("{}: {}{}", s.key, o.status, o.warnings.first().map(|w| format!(" ({w})")).unwrap_or_default())).collect();
@@ -2410,7 +2570,7 @@ pub fn post_run(ws: &Workspace, conn: &Connection, host: &str, body: &Value, ses
         return r;
     }
     let all = steps(is_local(ws, host), &kinds);
-    let max_run = host_max_run(&all);
+    let max_run = host_max_run_for(ws, &all);
     let mut metas = [meta_for(host, &rid, &name, &kinds, hours, None, None, session, max_run, true)];
     match launch_metas(ws, &mut metas, &name, apply_cmd(ws, &[host.to_string()], &kinds, hours, &rid, session, true), max_run, launch) {
         Ok(id) => (200, json!({ "job_id": id, "already_received": false })),
@@ -2445,7 +2605,9 @@ pub fn post_plan(ws: &Workspace, host: &str, body: &Value, launch: Launch, busy:
     if wants_cli(ws, Some(host), &kinds, false) {
         sub.push("--allow-busy".into());
     }
-    match peerswarm_cmd(ws, &sub).and_then(|cmd| launch(&format!("host-gc-plan-{}", slug(host)), cmd, ENGINE_STEP_SECS)) {
+    let all = steps(is_local(ws, host), &kinds);
+    let max_run = preview_max_run_for(ws, &all);
+    match peerswarm_cmd(ws, &sub).and_then(|cmd| launch(&format!("host-gc-plan-{}", slug(host)), cmd, max_run)) {
         Ok(id) => (200, json!({ "job_id": id })),
         Err(e) => err(500, "launch_failed", &format!("The job could not be started: {e:#}")),
     }
@@ -2819,7 +2981,7 @@ pub fn post_batch(ws: &Workspace, conn: &Connection, body: &Value, session: Opti
                 }
             }
         }
-        let max_run = members.iter().map(|(h, ks)| host_max_run(&steps(is_local(ws, h), ks))).sum::<u64>() + if g.is_some() { RUN_SLACK_SECS } else { 0 };
+        let max_run = members.iter().map(|(h, ks)| host_max_run_for(ws, &steps(is_local(ws, h), ks))).sum::<u64>() + if g.is_some() { RUN_SLACK_SECS } else { 0 };
         // Keep `allow_busy = !skip_busy` for every group (including partially-occupied `sparks`
         // groups under G7): `run_apply` preserves per-host in-use rechecks and bypasses ONLY the
         // coarse `"sparks"` reservation lock when every active `sparks` ticket is narrowed away
