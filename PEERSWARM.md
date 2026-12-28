@@ -147,9 +147,14 @@ peerswarm worktree create --peer codex --task k8-fuse --item 12
 # External fork repos (e.g. kernel/quantizer submodules) also isolate inside peerswarm.state/:
 peerswarm worktree create --peer codex --task k8-fuse-fork --repo ~/Developer/sparkinfer-glmrt
 
-# Run builds/hardware jobs through the fair SQLite resource scheduler
+# Run builds/hardware jobs through the fair SQLite resource scheduler (prefer counted pool locks `sparks:N` / `gpu:N`)
 peerswarm resource exec --locks build --nice 19 -- cargo test --workspace
-peerswarm resource exec --locks sparks,gpu1 --max-run 1800 -- ./run-benchmark.sh
+peerswarm resource exec --locks gpu:1,sparks:2 --max-run 1800 -- \
+  bash -lc 'echo "GPUs=$PEERSWARM_GPU_DEVICES Sparks=$PEERSWARM_SPARK_HOSTS Locks=$PEERSWARM_LOCKS_HELD"; ./run-benchmark.sh'
+
+# Long-lived hold with atomic `--ready-file` grant JSON:
+peerswarm resource hold --locks sparks:2 --ready-file /tmp/grant.json &
+# Read concrete hosts once ready: jq -r '.env.PEERSWARM_SPARK_HOSTS // (.pool_grants.sparks | join(","))' /tmp/grant.json
 
 # Launch a remote durable job on a worker host (runs fail-closed `peerswarm worker-compat` pre-check before leases/--sync/launch and re-verifies at remote unit startup):
 peerswarm job run --name v8-gate --peer agy --host maxq --locks maxq-build --sync -- ./run-gate.sh
@@ -163,6 +168,16 @@ peerswarm worker-compat --verify-protocol 1 --require-feature remote_unit_v1 --r
 peerswarm worktree remove k8-fuse --actor "$PEERSWARM_PEER"
 ```
 
+- **Counted pool locks (`sparks:N`, `gpu:N`) over hardcoded hostnames:**
+  - For fungible Sparks (`ostrich`, `dodo`, `emu`, `kiwi`, `rhea`, `moa`) and multi-GPU hosts (`gpu0`, `gpu1`), **always prefer counted pool locks** (`--locks sparks:1`, `--locks sparks:4`, `--locks gpu:1`, `--locks gpu:1,sparks:2`) in `peerswarm resource exec`, `peerswarm resource hold`, and `peerswarm job run` rather than hardcoding specific hostnames or GPU indices — hardcoding causes head-of-line queuing while other pool members sit idle.
+  - **Exported grant env vars (`peerswarm resource exec` / `peerswarm job run`)** (never sets `CUDA_VISIBLE_DEVICES`):
+    - `PEERSWARM_LOCKS_HELD` (plus `${compat_env_prefix}_LOCKS_HELD`, e.g. `CUTEAFD_HW_LOCKS_HELD`): CSV of concrete granted lock names (e.g. `gpu0,moa,rhea`; literal `sparks` only for legacy bare `--locks sparks`).
+    - `PEERSWARM_SPARK_HOSTS`: CSV of dynamically granted Spark hostnames (from `[resources.pools.sparks].export_env`), set when at least one Spark is granted.
+    - `PEERSWARM_GPU_DEVICES` / `PEERSWARM_GPU_LOCKS`: CSV of granted GPU indices (`0`, `0,1`) and GPU lock names (`gpu0`, `gpu0,gpu1`) from `[resources.pools.gpu]`.
+    - `PEERSWARM_RESOURCE_TICKET`: integer ticket sequence number.
+  - **`--ready-file` JSON (`peerswarm resource hold`)**: writes `GrantInfo` containing `ticket_seq`, `host`, `resources`, `granted_locks`, `locks_held`, `pool_grants` (`{"gpu": [...], "sparks": [...]}`), `env` (the pool env-var map above), and `slots`.
+  - **When named host locks ARE justified**: genuine host-pinned state or checkpoints (e.g. shards or sealed slots only present on `kakapo`/`cassowary`, or LAN-only build seed jobs `--locks HOST,HOST-gpu`), or reproducing a host-specific hardware/driver/fabric fault.
+- **Fast-forward coordinator `main` checkouts after wave landings:** right after a wave merges to `project.integration_branch` (`dev`), coordinators should fast-forward their clean root `peers/<peer>/main` checkout (`git fetch origin dev && git merge --ff-only origin/dev`) so they always read the latest `AGENTS.md`, handbook, and scripts.
 - **Incremental build & cache hygiene (one build folder per issue/worktree):**
   - Reuse **ONE** build/task slug matching your worktree slug (`--task <slug>` or `--task <peer>-<slug>`) across **all** compiles and `cpu-gate` retries for an issue — **never** invent fresh suffixes (`-gate2`, `-gate3`, `-r2`) or separate ad-hoc `CARGO_TARGET_DIR` folders per compile/retry (each Cargo debug target dir is ~25–30 GB and pins hardlinked `kache` blobs until removed).
   - Never mix `kache` and plain Cargo builds in the same `CARGO_TARGET_DIR` (`kache` restores read-only hardlinks).
