@@ -1229,7 +1229,8 @@ pub fn parse_relative_duration(s: &str, now: DateTime<Utc>) -> Option<String> {
     Some(dt.to_rfc3339_opts(chrono::SecondsFormat::Secs, true))
 }
 
-/// Parse human reset strings from Claude (`Nov 28, 10am (Asia/Taipei)`) or Codex (`3:41 AM on 2 Dec`).
+/// Parse human reset strings from Claude (`Nov 28, 10am (Asia/Taipei)`, `Jan 2, 2027, 11pm (Asia/Taipei)`)
+/// or Codex (`3:41 AM on 2 Dec`, `3:41 AM on 2 Jan 2027`).
 pub fn parse_reset_time(raw: &str, now: DateTime<Utc>) -> Option<String> {
     let trimmed = raw.trim();
     if trimmed.to_ascii_lowercase().starts_with("in ") {
@@ -1245,31 +1246,34 @@ pub fn parse_reset_time(raw: &str, now: DateTime<Utc>) -> Option<String> {
     let offset = extract_tz_offset(trimmed).unwrap_or_else(|| *Local::now().offset());
     let now_local = now.with_timezone(&offset);
 
-    // Pattern A: Claude style "Nov 28, 10am (Asia/Taipei)" or "Nov 28, 10:30pm"
+    // Pattern A: Claude style "Nov 28, 10am (Asia/Taipei)", "Nov 28, 10:30pm",
+    // or cross-year "Jan 2, 2027, 11pm (Asia/Taipei)" / "Jan 2, 2027 at 10am (Asia/Taipei)"
     static CLAUDE_DT_RE: OnceLock<Regex> = OnceLock::new();
     let claude_re = CLAUDE_DT_RE.get_or_init(|| {
-        Regex::new(r"(?i)\b([A-Za-z]{3,9})\s+(\d{1,2})(?:,\s*|\s+at\s+|\s+)(\d{1,2})(?::(\d{2}))?\s*(am|pm)\b").unwrap()
+        Regex::new(r"(?i)\b([A-Za-z]{3,9})\s+(\d{1,2})(?:,?\s+(\d{4}))?(?:\s*,\s*|\s+at\s+|\s*·\s*|\s+)(\d{1,2})(?::(\d{2}))?\s*(am|pm)\b").unwrap()
     });
     if let Some(c) = claude_re.captures(trimmed) {
+        let explicit_year = c.get(3).and_then(|m| m.as_str().parse::<i32>().ok());
         if let (Some(month), Ok(day), Ok(hr), Ok(min)) = (
             parse_month(&c[1]),
             c[2].parse::<u32>(),
-            c[3].parse::<u32>(),
-            c.get(4)
+            c[4].parse::<u32>(),
+            c.get(5)
                 .map(|m| m.as_str().parse::<u32>())
                 .unwrap_or(Ok(0)),
         ) {
-            let hr24 = to_24h(hr, &c[5]);
-            return resolve_future_date_time(now_local, offset, month, day, hr24, min);
+            let hr24 = to_24h(hr, &c[6]);
+            return resolve_future_date_time(now_local, offset, explicit_year, month, day, hr24, min);
         }
     }
 
-    // Pattern B: Codex style "3:41 AM on 2 Dec" or "10:00 PM on 28 Nov"
+    // Pattern B1: Codex style "3:41 AM on 2 Dec" or "3:41 AM on 2 Jan 2027"
     static CODEX_DT_RE: OnceLock<Regex> = OnceLock::new();
     let codex_re = CODEX_DT_RE.get_or_init(|| {
-        Regex::new(r"(?i)(\d{1,2})(?::(\d{2}))?\s*(am|pm)\s+on\s+(\d{1,2})\s+([A-Za-z]{3,9})").unwrap()
+        Regex::new(r"(?i)\b(\d{1,2})(?::(\d{2}))?\s*(am|pm)\s+on\s+(\d{1,2})\s+([A-Za-z]{3,9})(?:,?\s+(\d{4}))?\b").unwrap()
     });
     if let Some(c) = codex_re.captures(trimmed) {
+        let explicit_year = c.get(6).and_then(|m| m.as_str().parse::<i32>().ok());
         if let (Ok(hr), Ok(min), Ok(day), Some(month)) = (
             c[1].parse::<u32>(),
             c.get(2)
@@ -1279,8 +1283,39 @@ pub fn parse_reset_time(raw: &str, now: DateTime<Utc>) -> Option<String> {
             parse_month(&c[5]),
         ) {
             let hr24 = to_24h(hr, &c[3]);
-            return resolve_future_date_time(now_local, offset, month, day, hr24, min);
+            return resolve_future_date_time(now_local, offset, explicit_year, month, day, hr24, min);
         }
+    }
+
+    // Pattern B2: Month-first "3:41 AM on Jan 2, 2027" or "3:41 AM on Jan 2"
+    static CODEX_MD_RE: OnceLock<Regex> = OnceLock::new();
+    let codex_md_re = CODEX_MD_RE.get_or_init(|| {
+        Regex::new(r"(?i)\b(\d{1,2})(?::(\d{2}))?\s*(am|pm)\s+on\s+([A-Za-z]{3,9})\s+(\d{1,2})(?:,?\s+(\d{4}))?\b").unwrap()
+    });
+    if let Some(c) = codex_md_re.captures(trimmed) {
+        let explicit_year = c.get(6).and_then(|m| m.as_str().parse::<i32>().ok());
+        if let (Ok(hr), Ok(min), Some(month), Ok(day)) = (
+            c[1].parse::<u32>(),
+            c.get(2)
+                .map(|m| m.as_str().parse::<u32>())
+                .unwrap_or(Ok(0)),
+            parse_month(&c[4]),
+            c[5].parse::<u32>(),
+        ) {
+            let hr24 = to_24h(hr, &c[3]);
+            return resolve_future_date_time(now_local, offset, explicit_year, month, day, hr24, min);
+        }
+    }
+
+    // Fail closed before Pattern C: if the reset string carries a calendar date cue (month,
+    // weekday, 4-digit year, or `on <day>`) that Patterns A/B failed to parse, never silently
+    // misclassify a multi-day future reset as "today/tomorrow".
+    static DATE_CUE_RE: OnceLock<Regex> = OnceLock::new();
+    let date_cue_re = DATE_CUE_RE.get_or_init(|| {
+        Regex::new(r"(?i)\b(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?|mon(?:day)?|tue(?:s(?:day)?)?|wed(?:nesday)?|thu(?:rs(?:day)?)?|fri(?:day)?|sat(?:urday)?|sun(?:day)?|\d{4})\b|\bon\s+\d").unwrap()
+    });
+    if date_cue_re.is_match(trimmed) {
+        return None;
     }
 
     // Pattern C: Time-only today/tomorrow e.g. "10pm (Asia/Taipei)" or "4:30 PM"
@@ -1316,21 +1351,37 @@ pub fn parse_reset_time(raw: &str, now: DateTime<Utc>) -> Option<String> {
 fn resolve_future_date_time(
     now_local: DateTime<FixedOffset>,
     offset: FixedOffset,
+    explicit_year: Option<i32>,
     month: u32,
     day: u32,
     hr24: u32,
     min: u32,
 ) -> Option<String> {
     let t = NaiveTime::from_hms_opt(hr24, min, 0)?;
-    let mut year = now_local.year();
-    let mut date = NaiveDate::from_ymd_opt(year, month, day)?;
-    let mut dt = offset.from_local_datetime(&date.and_time(t)).single()?;
-    // If more than 24h in the past, assume next year (Dec -> Jan wrap)
-    if dt < now_local - ChronoDuration::hours(24) {
-        year += 1;
-        date = NaiveDate::from_ymd_opt(year, month, day)?;
-        dt = offset.from_local_datetime(&date.and_time(t)).single()?;
-    }
+    let dt = if let Some(year) = explicit_year {
+        let date = NaiveDate::from_ymd_opt(year, month, day)?;
+        offset.from_local_datetime(&date.and_time(t)).single()?
+    } else {
+        let candidate = |y: i32| {
+            let date = NaiveDate::from_ymd_opt(y, month, day)?;
+            offset.from_local_datetime(&date.and_time(t)).single()
+        };
+        let mut year = now_local.year();
+        let mut dt = match candidate(year) {
+            Some(dt) => dt,
+            None => {
+                // Handle Dec -> Feb 29 leap-year rollover when `year` is non-leap.
+                year += 1;
+                candidate(year)?
+            }
+        };
+        // If more than 24h in the past, assume next year (Dec -> Jan wrap)
+        if dt < now_local - ChronoDuration::hours(24) {
+            year += 1;
+            dt = candidate(year)?;
+        }
+        dt
+    };
     Some(
         dt.with_timezone(&Utc)
             .to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
@@ -16949,6 +17000,80 @@ premium = "gpt-6.2-astra"
         let sim_c = simulate_edf_pool_detail(&pool_c, 0.85, 5.0);
         assert!(sim_c.min_margin_pct >= 0.0);
         assert!(sim_c.total_cycle_unused_pct >= 5.0, "got {}", sim_c.total_cycle_unused_pct);
+    }
+
+    #[test]
+    fn parse_reset_time_handles_cross_year_dates_and_refuses_date_fallback_to_today() {
+        let now = DateTime::parse_from_rfc3339("2026-12-28T06:38:01Z")
+            .unwrap()
+            .with_timezone(&Utc);
+
+        // Claude cross-year weekly reset strings (Dec 2026 -> Jan 2027) must resolve to Jan 2027,
+        // never falling through to Pattern C ("today/tomorrow at 11pm / 10am").
+        for (raw, expected) in [
+            ("Jan 2, 2027, 11pm (Asia/Taipei)", "2027-01-02T15:00:00Z"),
+            ("Jan 2, 2027 at 11pm (Asia/Taipei)", "2027-01-02T15:00:00Z"),
+            ("Jan 2, 2027 10am (Asia/Taipei)", "2027-01-02T02:00:00Z"),
+            ("Jan 2, 2027, 10:30am (Asia/Taipei)", "2027-01-02T02:30:00Z"),
+            ("Jan 2 2027, 11pm (Asia/Taipei)", "2027-01-02T15:00:00Z"),
+            ("Sat, Jan 2, 2027, 11pm (Asia/Taipei)", "2027-01-02T15:00:00Z"),
+            ("Jan 2, 11pm (Asia/Taipei)", "2027-01-02T15:00:00Z"),
+            ("Dec 30, 10am (Asia/Taipei)", "2026-12-30T02:00:00Z"),
+            // Codex cross-year formats
+            ("3:41 AM on 2 Jan 2027 (UTC)", "2027-01-02T03:41:00Z"),
+            ("3:41 AM on 2 Jan, 2027 (UTC)", "2027-01-02T03:41:00Z"),
+            ("3:41 AM on Jan 2, 2027 (UTC)", "2027-01-02T03:41:00Z"),
+            ("3:41 AM on 2 Jan (UTC)", "2027-01-02T03:41:00Z"),
+            // Time-only today/tomorrow still works when no date cue is present
+            ("5pm (Asia/Taipei)", "2026-12-28T09:00:00Z"),
+            ("10am (Asia/Taipei)", "2026-12-29T02:00:00Z"),
+        ] {
+            assert_eq!(
+                parse_reset_time(raw, now).as_deref(),
+                Some(expected),
+                "raw={raw:?}"
+            );
+        }
+
+        // Leap-year rollover without explicit year (Dec 2027 -> Feb 29, 2028)
+        let dec2027 = DateTime::parse_from_rfc3339("2027-12-28T06:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        assert_eq!(
+            parse_reset_time("Feb 29, 10am (Asia/Taipei)", dec2027).as_deref(),
+            Some("2028-02-29T02:00:00Z")
+        );
+
+        // Fail closed: unrecognized date-bearing strings must NOT fabricate today/tomorrow
+        for bad in [
+            "Saturday 11pm (Asia/Taipei)",
+            "2027-01-02 11pm (Asia/Taipei)",
+            "11pm on foo 2027 (UTC)",
+        ] {
+            assert_eq!(
+                parse_reset_time(bad, now),
+                None,
+                "date-bearing string must not fall back to time-only today/tomorrow: {bad:?}"
+            );
+        }
+
+        // End-to-end Claude /usage screen parse across year boundary
+        let screen = "\
+   Settings  Status   Config   Usage   Stats
+   Current week (all models)
+   ██                         9% used
+   Resets Jan 2, 2027, 11pm (Asia/Taipei)
+   Current week (Fable)
+   ███                        14% used
+   Resets Jan 2, 2027, 11pm (Asia/Taipei)
+";
+        let parsed = parse_claude_usage(screen, now).expect("parsed claude cross-year usage");
+        assert_eq!(parsed.weekly_remaining_pct, Some(91.0));
+        assert_eq!(parsed.secondary_pool_remaining_pct, Some(86.0));
+        assert_eq!(
+            parsed.weekly_resets_at.as_deref(),
+            Some("2027-01-02T15:00:00Z")
+        );
     }
 }
 
