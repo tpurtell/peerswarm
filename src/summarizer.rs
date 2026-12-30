@@ -934,6 +934,7 @@ fn load_summary_map_scoped_best_effort_with_literals(
     ] {
         insert_scoped_summaries_best_effort(conn, entity_type, ids, &mut map, &mut errors);
     }
+    drop_media_artifact_rows(&mut map);
     if let Err(e) = append_author_artifact_summaries(conn, secret_literals, Some(sc), &mut map) {
         errors.push(format!("artifact author summaries failed: {e}"));
     }
@@ -988,6 +989,7 @@ fn load_summary_map_with_literals(
                 .insert(s.entity_id.clone(), s);
         }
     }
+    drop_media_artifact_rows(&mut map);
     // Also surface redacted author-provided summaries for link artifacts (§9.3) without LLM calls.
     let _ = append_author_artifact_summaries(conn, secret_literals, scope, &mut map);
     Ok(map)
@@ -2012,6 +2014,65 @@ fn path_has_operator_uploads_component(path: &Path) -> bool {
     })
 }
 
+/// Extensions whose files are binary whatever is in them: never read as text for a summary or for the page.
+pub fn is_binary_artifact_ext(path: &Path) -> bool {
+    is_binary_upload_ext(path) || crate::media::media_type_for_path(path).is_some()
+}
+
+/// Whether the file's head is binary (#1643): a NUL byte in its first few KiB. A file that cannot be read is not.
+fn file_head_is_binary(path: &Path) -> bool {
+    let mut head = Vec::new();
+    File::open(path)
+        .and_then(|f| f.take(crate::media::BINARY_SNIFF_BYTES as u64).read_to_end(&mut head))
+        .is_ok_and(|_| crate::media::looks_binary(&head))
+}
+
+/// #1643: a stored summary of a video or audio file was written from its bytes read as text. Rows that an author
+/// wrote are added after this and stay.
+fn drop_media_artifact_rows(map: &mut BTreeMap<String, BTreeMap<String, LlmSummary>>) {
+    if let Some(rows) = map.get_mut("artifact") {
+        rows.retain(|id, _| crate::media::media_type_for_path(Path::new(id)).is_none());
+    }
+}
+
+/// Deletes what is stored and queued for an artifact that must have no model-written summary (#1643).
+fn forget_artifact_summary(conn: &Connection, rel: &str) {
+    for table in ["llm_summaries", "summary_requests"] {
+        let _ = conn.execute(&format!("DELETE FROM {table} WHERE entity_type='artifact' AND entity_id=?1"), params![rel]);
+    }
+}
+
+/// The summary of a video or audio artifact (#1643), or (`mt` absent) of another binary file: what the file is, from
+/// its name, size and container header. Nothing of it is sent to a model.
+fn local_summary_for_file(rel: &str, resolved: &Path, mt: Option<&crate::media::MediaType>) -> LlmSummary {
+    let meta = std::fs::metadata(resolved).ok();
+    let size = meta.as_ref().map(|m| m.len()).unwrap_or(0);
+    let at = meta
+        .and_then(|m| m.modified().ok())
+        .map(|t| chrono::DateTime::<Utc>::from(t).to_rfc3339_opts(chrono::SecondsFormat::Secs, true))
+        .unwrap_or_else(now_iso);
+    let name = Path::new(rel).file_name().and_then(|n| n.to_str()).unwrap_or(rel);
+    LlmSummary {
+        entity_type: "artifact".to_string(),
+        entity_id: rel.to_string(),
+        short_title: name.chars().take(64).collect(),
+        summary: match mt {
+            Some(mt) => crate::media::describe(mt, size, &crate::media::probe_path(resolved)),
+            None => format!("Binary file, {}", crate::artifact::format_human_bytes(size)),
+        },
+        source_hash: String::new(),
+        generated_at: at.clone(),
+        model: "local".to_string(),
+        updated_at: at,
+        stale: false,
+        bullets: Vec::new(),
+        tags: mt.map(|mt| vec![mt.kind.as_str().to_string()]).unwrap_or_default(),
+        verdict: None,
+        next: None,
+        source: Some("local".to_string()),
+    }
+}
+
 fn is_binary_upload_ext(path: &Path) -> bool {
     path.extension()
         .and_then(|e| e.to_str())
@@ -2130,7 +2191,7 @@ fn read_bounded_head(
     scrub: &dyn Fn(&str) -> String,
 ) -> Option<String> {
     if is_operator_upload_path(ws, path)
-        || is_binary_upload_ext(path)
+        || is_binary_artifact_ext(path)
         || crate::ocr::is_private_ocr_diag_path(ws, path)
     {
         return None;
@@ -2161,7 +2222,7 @@ fn read_report_head(
         return None;
     }
     let p = Path::new(rel_or_abs);
-    if is_operator_upload_path(ws, p) || is_binary_upload_ext(p) || crate::ocr::is_private_ocr_diag_path(ws, p) {
+    if is_operator_upload_path(ws, p) || is_binary_artifact_ext(p) || crate::ocr::is_private_ocr_diag_path(ws, p) {
         return None;
     }
     let candidate = if p.is_absolute() {
@@ -2172,7 +2233,7 @@ fn read_report_head(
         ws.data_dir.join(rel_or_abs)
     };
     if is_operator_upload_path(ws, &candidate)
-        || is_binary_upload_ext(&candidate)
+        || is_binary_artifact_ext(&candidate)
         || crate::ocr::is_private_ocr_diag_path(ws, &candidate)
     {
         return None;
@@ -2285,11 +2346,15 @@ fn build_artifact_job(ws: &Workspace, rel: &str) -> Option<PendingSummaryJob> {
     {
         return None;
     }
+    if crate::media::media_type_for_path(rel_path).is_some() {
+        return None;
+    }
     let resolved = resolve_safe_artifact_path(ws, rel)?;
     if is_operator_upload_path(ws, &resolved)
-        || is_binary_upload_ext(&resolved)
+        || is_binary_artifact_ext(&resolved)
         || crate::ocr::is_private_ocr_diag_path(ws, &resolved)
         || crate::jobs::is_raw_job_file_path(ws, &resolved)
+        || file_head_is_binary(&resolved)
     {
         return None;
     }
@@ -2344,6 +2409,17 @@ pub fn lookup_or_request_summary(
                         author_summary_from_artifact_redacted(&art, &literals),
                     ));
                 }
+            }
+            // #1643: a video or audio file gets a line of facts, at once and from this machine only. What was
+            // stored for it before was written from its bytes read as text, and goes.
+            if let Some(resolved) = resolve_safe_artifact_path(ws, id_clean) {
+                let named = crate::media::media_type_for_path(Path::new(id_clean));
+                if let Some(mt) = crate::media::media_type_for_path(&resolved).or(named) {
+                    forget_artifact_summary(conn, id_clean);
+                    return Ok(SummaryLookupOutcome::Ready(local_summary_for_file(id_clean, &resolved, Some(&mt))));
+                }
+            }
+            if let Ok(Some(art)) = crate::artifact::get_artifact_by_rel_path(conn, id_clean) {
                 if is_operator_upload_artifact(&art) {
                     return Ok(SummaryLookupOutcome::Ready(
                         local_summary_for_upload_artifact(&art),
@@ -2351,6 +2427,14 @@ pub fn lookup_or_request_summary(
                 }
             }
             let Some(job) = build_artifact_job(ws, id_clean) else {
+                // Nothing here may be summarized by a model (binary, private or gone), so nothing stays stored.
+                forget_artifact_summary(conn, id_clean);
+                // A file that turned out to be binary by its bytes (not by its name) gets a line of facts, like media.
+                if let Some(resolved) = resolve_safe_artifact_path(ws, id_clean) {
+                    if !is_operator_upload_path(ws, &resolved) && !is_binary_artifact_ext(&resolved) && file_head_is_binary(&resolved) {
+                        return Ok(SummaryLookupOutcome::Ready(local_summary_for_file(id_clean, &resolved, None)));
+                    }
+                }
                 return Ok(SummaryLookupOutcome::NotFound(format!(
                     "artifact '{id_clean}' not found"
                 )));

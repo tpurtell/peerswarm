@@ -24,6 +24,7 @@ pub mod github_intake;
 mod github_pr_proof;
 pub mod jobs;
 pub mod mail;
+pub mod media;
 pub mod merge;
 pub mod models;
 pub mod ocr;

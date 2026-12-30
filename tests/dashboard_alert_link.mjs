@@ -138,6 +138,7 @@ async function openPath(path) {
     docDiscussion: (_d, kind, id) => did.push(['discussion', kind, id]),
     esc: String, tag: String, pn: String, chip: String, fmtTok: String, agoWords: String, renderDoc: () => {},
     docKind: () => 'md', ctxArtifact: (id) => ({ id }),
+    isMediaKind: () => false, docNoText: () => false, mediaFacts: () => '', cap: () => true,   // #1643: none of these files is media
   };
   vm.runInNewContext(`${artifactCode}\nthis.open = openArtifact;`, c);
   await c.open(path);

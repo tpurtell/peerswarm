@@ -660,6 +660,15 @@
   .sheet-h .iconbtn:hover { color: var(--tx); background: var(--mute-bg); }
   .sheet-b { flex: 1; overflow-y: auto; overscroll-behavior: contain; -webkit-overflow-scrolling: touch; padding: 12px 12px calc(16px + var(--sab)); display: flex; flex-direction: column; gap: 12px; min-width: 0; }
   .sheet-b > *, .cols > * { flex-shrink: 0; }
+  /* A video or audio artifact (#1643). The box has the picture's shape before the file loads, so nothing jumps. */
+  .mediabox { flex: none; margin: 0 auto; max-width: 100%; border-radius: 12px; overflow: hidden; background: #000; }
+  .mediabox video { display: block; width: 100%; height: 100%; background: #000; }
+  .mediabox.audio { width: 100%; max-width: 560px; margin: 0; background: none; border-radius: 0; overflow: visible; }
+  .mediabox.audio audio { display: block; width: 100%; }
+  .medianote { color: var(--tx2); font-size: 14.5px; line-height: 1.45; padding: 12px 14px; background: var(--surf); border: 1px solid var(--line); border-radius: 12px; overflow-wrap: anywhere; }
+  .mediabox + .medianote { margin-top: 12px; }
+  .mediabox[hidden] + .medianote { margin-top: 0; }
+  a.chip { text-decoration: none; }
   .sheet-pre { margin: 0; padding: 12px; font-family: var(--mono); font-size: 12.5px; line-height: 1.45; white-space: pre-wrap; overflow-wrap: anywhere; color: var(--tx); background: var(--surf); border: 1px solid var(--line); border-radius: 12px; }
   .peertabs { display: flex; gap: 6px; padding: 8px 12px; background: var(--surf); border-bottom: 1px solid var(--line); flex: none; overflow-x: auto; scrollbar-width: none; }
   .peertab { flex: 1 0 auto; min-height: 40px; padding: 0 12px; border-radius: 10px; font-size: 14px; font-weight: 700; color: var(--tx2); display: inline-flex; align-items: center; justify-content: center; gap: 7px; border: 1px solid transparent; }
@@ -2223,6 +2232,7 @@ function hideSheet(id) {
   const el = $(id); if (el) el.classList.remove('open');
   const i = SHEETS.indexOf(id); if (i >= 0) SHEETS.splice(i, 1);
   if (id === 'imgSheet') imgClosed();
+  if (id === 'artifactModal') mediaRelease();   // a closed sheet plays nothing and holds no file
   if (id === 'artifactModal' && DOC) { DOC.fromItem = null; qaLeave(DOC); if (DOC.pa) paForget(DOC); }   // a closed sheet no longer remembers the item page it came from, or what was asked there
   if (id === 'peerSheet') { PEER_OPEN = null; sessStop(); }
   if (id === 'hostSheet') hostClosed();
@@ -9013,6 +9023,7 @@ function smNorm(sm) { // rows in snapshot.summaries and rows from GET /api/summa
 function aiMark(n) { // the one marker that says "this line is an AI summary, the original is a tap away"
   if (!n) return '';
   if (n.source === 'author' || n.model === 'author') return '<span class="t3">· written by its author</span>';
+  if (n.source === 'local' || n.model === 'local') return '';   // facts the server read from the file itself: no model wrote them
   return `<span class="ai-tag" title="Summary by ${esc(n.model || 'the summarizer')}">✦ AI · ${ago(n.at)}${n.stale ? ' · updating' : ''}</span>`;
 }
 function tagChips(n) {
@@ -9594,6 +9605,8 @@ function docKind(path, text) {
   if (/^(md|markdown|mdx)$/.test(ext)) return 'md';
   if (ext === 'json') return 'json';
   if (/^(png|jpe?g|gif|webp)$/.test(ext)) return 'image';
+  if (/^(mp4|m4v|webm)$/.test(ext)) return 'video';   // the server's list (media.rs); .mov is not on it
+  if (/^(m4a|mp3|wav|ogg)$/.test(ext)) return 'audio';
   if (/^(log|txt|out|err|exit|jsonl|csv|tsv)$/.test(ext)) return 'log';
   if (/^(rs|py|js|ts|sh|toml|ya?ml|c|cpp|h|go|java|sql|diff|patch)$/.test(ext)) return 'code';
   return /^\s*#{1,3}\s|\n#{1,3}\s|\n[-*] /.test(String(text || '').slice(0, 4000)) ? 'md' : 'log';
@@ -9626,20 +9639,27 @@ function renderDoc(reset) {
   }
   $('modalMeta').innerHTML = top + (d.meta || '');
   const canRender = d.kind === 'md' || d.kind === 'json' || d.kind === 'image';
+  const noText = docNoText(d);                               // a player or a note, never text: no Wrap lines, no Copy
   const raw = d.mode === 'raw' || !canRender;
   $('modalTools').innerHTML = d.loading ? '' :
     (d.fromItem ? `<button class="chip" data-act="item-return" aria-label="Back to item #${esc(d.fromItem.id)}">‹ Item #${esc(d.fromItem.id)}</button>` : '') +
     (canRender ? `<button class="chip" aria-pressed="${!raw}" data-act="doc-mode" data-mode="rendered">${d.kind === 'json' ? 'Tree' : d.kind === 'image' ? 'Image' : 'Formatted'}</button><button class="chip" aria-pressed="${raw}" data-act="doc-mode" data-mode="raw">Raw</button>` : '') +
-    (raw && d.kind !== 'image' && d.html == null ? `<button class="chip" aria-pressed="${d.wrap}" data-act="doc-wrap">Wrap lines</button>` : '') +
-    (d.text ? `<button class="chip" data-act="doc-copy">Copy</button>` : '') +
+    (raw && d.kind !== 'image' && d.html == null && !noText ? `<button class="chip" aria-pressed="${d.wrap}" data-act="doc-wrap">Wrap lines</button>` : '') +
+    (d.text && !noText ? `<button class="chip" data-act="doc-copy">Copy</button>` : '') +
+    (mediaPlayable(d) ? `<a class="chip" href="${esc(artFullUrl(d.path))}&download=1" download="${esc(artName(d.path))}">Download</a>` : '') +
     (d.ctx && !d.itemId && cap('chat.context') ? `<button class="chip" data-act="chat-about" data-kind="${esc(d.ctx.kind)}" data-id="${esc(d.ctx.id)}">Chat about this</button>` : '');
   $('modalAfter').innerHTML = d.loading ? '' : (d.after || '');
   const view = $('modalView'), pre = $('modalContent');
+  if (mediaKeeps(view, d)) { pre.hidden = true; view.hidden = false; return; }   // the same file's player is on screen: a redraw must not restart it
+  mediaRelease();
   pre.textContent = d.text;                                  // always holds the exact text; shown in Raw
   pre.classList.toggle('nowrap', !d.wrap);
   if (d.loading) { view.hidden = false; pre.hidden = true; view.innerHTML = '<div class="empty">Loading…</div>'; return; }
   if (d.html != null && d.mode !== 'raw') { view.hidden = false; pre.hidden = true; view.innerHTML = `<div class="cols">${d.html}</div>`; if (reset) pre.parentElement.scrollTop = 0; return; }
-  if (raw) {
+  if (noText) {
+    view.hidden = false; pre.hidden = true;
+    mediaMount(view, d);
+  } else if (raw) {
     view.hidden = true; pre.hidden = false;
     if (d.kind === 'log' && d.text.includes('\x1b[')) pre.innerHTML = ansiToHtml(d.text);
     else if (d.kind === 'code') pre.innerHTML = mdTint(d.text, ((/\.([a-z0-9]+)$/i.exec(d.path || '') || [])[1] || '').toLowerCase().replace(/^patch$/, 'diff'));
@@ -9659,6 +9679,73 @@ function renderDoc(reset) {
   }
   markTableOverflow($('artifactModal'));
   if (reset) { const b = pre.parentElement; b.scrollTop = d.tail ? b.scrollHeight : 0; }
+}
+// ---------- Video and audio artifacts (#1643, capability artifact.media) ----------
+// A video or audio file is played in the sheet, from /api/artifact?raw=1 (the session cookie signs the request, as
+// for an image; the server answers byte ranges, which Safari needs). Nothing starts by itself. A file that cannot be
+// played says why, in words, and never shows its bytes as text: a server without artifact.media, a format this
+// browser does not play, a file over the server's limit, a locked device. Any other binary file gets a note too.
+function docNoText(d) { return d.kind === 'video' || d.kind === 'audio' || d.kind === 'binary'; }
+function isMediaKind(k) { return k === 'video' || k === 'audio'; }
+function mediaPlayable(d) { return isMediaKind(d.kind) && !!d.path && !d.loading && !d.note && cap('artifact.media') && !(d.media && d.media.playable === false); }
+function mediaClock(ms) { const t = Math.round(ms / 1000), h = Math.floor(t / 3600), m = Math.floor(t % 3600 / 60), s = String(t % 60).padStart(2, '0'); return h ? `${h}:${String(m).padStart(2, '0')}:${s}` : `${m}:${s}`; }
+function mediaFacts(d, size) { // one true line under the path: what the file is, from its name and its own header
+  const m = d.media || {}, ext = attExt(d.path).toUpperCase();
+  const parts = [d.kind === 'binary' ? 'Binary file' : `${ext === 'WEBM' ? 'WebM' : ext === 'OGG' ? 'Ogg' : ext} ${d.kind}`];
+  if (size != null) parts.push(fmtBytes(size));
+  if (m.duration_ms > 0) parts.push(mediaClock(m.duration_ms));
+  if (d.kind === 'video' && m.width > 0 && m.height > 0) parts.push(`${m.width} × ${m.height}`);
+  return `<div class="t3">${esc(parts.join(' · '))}</div>`;
+}
+function mediaWhyNot(d) { // why there is no player, or '' when there is one
+  if (d.note) return d.note;
+  const what = d.kind === 'video' ? 'a video' : d.kind === 'audio' ? 'an audio file' : '';
+  if (d.kind === 'binary') return 'This is a binary file, so there is no text to show here.';
+  if (!cap('artifact.media')) return `This is ${what}. This server cannot play or download ${d.kind} yet: it needs a newer PeerSwarm. The file is at the path above.`;
+  if (d.media && d.media.playable === false) return `This ${d.kind} is larger than ${fmtBytes(d.media.max_bytes)}, the most the dashboard plays or downloads. The file is at the path above.`;
+  const type = (d.media && d.media.content_type) || '';
+  let can = 'maybe';
+  try { if (type) can = document.createElement(d.kind).canPlayType(type); } catch {}
+  return can === '' ? `This browser cannot play this format (${attExt(d.path)}). Download it to play it in another app.` : '';
+}
+function mediaShape(d) { // the box's shape and width: the picture's own, as wide as the sheet, never taller than 70% of the window (or 720 px)
+  const m = d.media || {}, w = m.width > 0 && m.height > 0 ? m.width : 16, h = m.width > 0 && m.height > 0 ? m.height : 9;
+  return `aspect-ratio:${w} / ${h};width:min(100%, calc(min(70dvh, 720px) * ${(w / h).toFixed(4)}))`;
+}
+function mediaKeeps(view, d) { const box = view.firstElementChild; return !!box && !d.loading && isMediaKind(d.kind) && box.classList.contains('mediabox') && box.dataset.path === d.path; }
+function mediaRelease() { // stop, and let the browser drop the file and its connection
+  const view = $('modalView'); if (!view) return;
+  const els = view.querySelectorAll('video, audio'); if (!els.length) return;
+  els.forEach(el => { try { el.pause(); el.removeAttribute('src'); el.load(); } catch {} });
+  view.innerHTML = '';
+}
+function mediaMount(view, d) {
+  const why = mediaWhyNot(d);
+  if (why) { view.innerHTML = `<div class="medianote" role="status">${esc(why)}</div>`; return; }
+  const src = esc(artFullUrl(d.path)), name = esc(d.title);
+  view.innerHTML = d.kind === 'video'
+    ? `<div class="mediabox video" data-path="${esc(d.path)}" style="${mediaShape(d)}"><video controls playsinline preload="metadata" aria-label="${name}" src="${src}"></video></div><div class="medianote" role="status" hidden></div>`
+    : `<div class="mediabox audio" data-path="${esc(d.path)}"><audio controls preload="metadata" aria-label="${name}" src="${src}"></audio></div><div class="medianote" role="status" hidden></div>`;
+  const box = view.firstElementChild, el = box.firstElementChild, note = view.lastElementChild;
+  const say = (text) => { if (DOC === d && el.isConnected) { note.textContent = text; note.hidden = false; } };
+  el.addEventListener('loadedmetadata', () => {
+    if (d.kind !== 'video') return;
+    if (!el.videoWidth) return say('This browser cannot show this video\'s picture (its codec is not supported here). Download it to play it in another app.');
+    const m = d.media || (d.media = {});
+    if (m.width !== el.videoWidth || m.height !== el.videoHeight) { m.width = el.videoWidth; m.height = el.videoHeight; box.style.cssText = mediaShape(d); }   // the header did not say, or said otherwise
+  });
+  el.addEventListener('error', async () => { // error events do not say whether the server refused or the browser could not decode: ask the server
+    if (DOC !== d || !el.isConnected) return;
+    let status = 0;
+    try { status = (await api(artFullUrl(d.path), { method: 'HEAD' })).status; } catch {}
+    try { el.removeAttribute('src'); el.load(); } catch {}
+    box.hidden = true;                                          // a player that will never play is not left on screen
+    say(status === 401 ? 'This device is locked. Unlock to play this.'
+      : status === 413 ? 'This file is larger than the dashboard plays or downloads.'
+      : status === 404 || status === 403 ? 'The server no longer serves this file.'
+      : status >= 200 && status < 300 ? `This browser cannot play this file (its format or codec is not supported here). Download it to play it in another app.`
+      : 'The file could not be loaded. Check the connection and open it again.');
+  });
 }
 // A table wider than its box says so under it. Measured only where tables were just drawn or just came into view
 // (root), never the whole page on a redraw; the whole page only when the window changes size.
@@ -9697,25 +9784,40 @@ async function openArtifact(path) {
   }
   const a = (SNAP?.artifacts || []).find(x => x.rel_path === relPath || 'data/' + x.rel_path === relPath);
   const meta = `<div class="t3 mono" style="overflow-wrap:anywhere" data-copy="${esc(relPath)}">${esc(relPath)}</div>${a ? `<div class="meta">${tag(a.kind)}${a.peer_id ? pn(a.peer_id) : ''}${a.item_id ? chip('item', a.item_id) : ''}<span>${fmtTok(a.size_bytes)}B · ${agoWords(a.created_at)}</span></div>` : ''}`;
-  const kind = docKind(relPath, '');
-  openDoc({ title: relPath.split('/').pop(), path: relPath, kind, meta, loading: kind !== 'image', sumState: 'pending' });
+  const kind = docKind(relPath, ''), isMedia = isMediaKind(kind), oldServer = isMedia && !cap('artifact.media');
+  // A video or audio file gets no model-written summary: a line of facts instead (mediaFacts). With a server from
+  // before artifact.media, its bytes are not fetched as text and a summary made from them is not asked for.
+  openDoc({ title: relPath.split('/').pop(), path: relPath, kind, meta: meta + (oldServer ? mediaFacts({ kind, path: relPath }, null) : ''), loading: kind !== 'image' && !oldServer, sumState: isMedia ? 'none' : 'pending' });
   // A registered artifact has a Discussion at once. So does any other file the artifact endpoint will show (anything under
   // work/data except raw operator uploads), once it has loaded: the server takes its path as the reference.
   const ctxId = known ? ctxArtifact(relPath).id : /^data\/.+/.test(relPath) && !/(^|\/)operator-uploads\//.test(relPath) && !/(^|\/)\.\.(\/|$)/.test(relPath) ? relPath : null;
   if (ctxId && (known || kind === 'image')) docDiscussion(DOC, 'artifact', ctxId);
   const doc = DOC;
-  loadSummary('artifact', relPath).then(s => { if (DOC === doc) { doc.sum = s.row || null; doc.sumState = s.state; renderDoc(); } });
+  if (oldServer) { if (ctxId && !known) docDiscussion(doc, 'artifact', ctxId); return; }
+  // For media the server answers with the facts line (source "local"), which is already shown: only a summary that the artifact's author wrote is kept.
+  loadSummary('artifact', relPath).then(s => { if (DOC === doc && (!docNoText(doc) || (s.row && (s.row.source === 'author' || s.row.model === 'author')))) { doc.sum = s.row || null; doc.sumState = s.state; renderDoc(); } });
   if (kind === 'image') { doc.sumState = 'none'; return; }
   try {
     const r = await api('/api/artifact?path=' + encodeURIComponent(relPath));
     const d = await r.json().catch(() => ({}));
     if (DOC !== doc) return;
     doc.loading = false;
+    // No text for a binary file: the server says so (binary), and one from before artifact.media sends the bytes as lossy text, with their NUL characters.
+    const binary = r.ok && !d.error && (d.binary === true || isMedia || (!cap('artifact.media') && typeof d.content === 'string' && d.content.slice(0, 8192).includes('\u0000')));
+    if (binary) {
+      doc.kind = isMedia ? kind : 'binary'; doc.text = ''; doc.media = d.media || null;
+      doc.sum = doc.sum && (doc.sum.source === 'author' || doc.sum.model === 'author') ? doc.sum : null; doc.sumState = 'none';
+      doc.meta += mediaFacts(doc, a ? null : d.size_bytes);   // a registered artifact's size is already in the line above
+      if (ctxId && !known) docDiscussion(doc, 'artifact', ctxId);
+      renderDoc(true);
+      return;
+    }
+    if (isMedia) { doc.note = r.status === 401 ? 'This device is locked. Unlock to play this.' : (d.error || 'The server could not open this file.'); renderDoc(true); return; }
     doc.text = r.status === 401 ? 'This device is locked. Unlock to read this.' : (d.content ?? d.error ?? 'Empty');
     if (d.error) doc.kind = 'log'; else doc.kind = docKind(relPath, doc.text);
     if (d.truncated) doc.meta += `<div class="t3">Showing the first 512 KB of ${fmtTok(d.size_bytes)}B.</div>`;
     if (ctxId && !known && r.ok && !d.error) docDiscussion(doc, 'artifact', ctxId);
-  } catch (e) { if (DOC !== doc) return; doc.loading = false; doc.kind = 'log'; doc.text = String(e); }
+  } catch (e) { if (DOC !== doc) return; doc.loading = false; if (isMedia) doc.note = 'The file could not be loaded. Check the connection and open it again.'; else { doc.kind = 'log'; doc.text = String(e); } }
   renderDoc(true);
 }
 async function openJobLog(jobId) {

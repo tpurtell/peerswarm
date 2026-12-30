@@ -7,6 +7,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 use tempfile::TempDir;
 
+mod media_artifacts;
 mod push_alerts;
 mod raw_job_files;
 mod redact_cuts;

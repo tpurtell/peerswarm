@@ -8,6 +8,7 @@ use crate::db;
 use crate::github;
 use crate::jobs;
 use crate::mail;
+use crate::media;
 use crate::merge;
 use crate::models::{now_iso, GpuSnapshotRecord, PaneSnapshotRecord};
 use crate::operator;
@@ -37,7 +38,7 @@ use serde::Serialize;
 use std::collections::hash_map::DefaultHasher;
 use std::collections::{BTreeMap, BTreeSet};
 use std::hash::{Hash, Hasher};
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{BufRead, BufReader, Read, Seek, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -1272,6 +1273,8 @@ fn handle_request(
     let mut accept_gzip = false;
     let mut accept_br = false;
     let mut if_none_match_hdr = String::new();
+    let mut range_hdr: Option<String> = None;
+    let mut if_range_hdr: Option<String> = None;
     let mut hdr = String::new();
     let mut head_complete = false;
     loop {
@@ -1347,6 +1350,16 @@ fn handle_request(
                 }
                 "if-none-match" => {
                     if_none_match_hdr = vt.to_string();
+                }
+                // Two Range lines are one list of ranges, which is answered with the whole file.
+                "range" => {
+                    range_hdr = Some(match range_hdr.take() {
+                        Some(first) => format!("{first},{vt}"),
+                        None => vt.to_string(),
+                    });
+                }
+                "if-range" => {
+                    if_range_hdr = Some(vt.to_string());
                 }
                 _ => {}
             }
@@ -2528,7 +2541,13 @@ fn handle_request(
                 return write_json_error(&mut stream, 400, "missing ?path= parameter");
             };
             let raw = parse_bool_param(query, "raw");
-            serve_artifact(&mut stream, &ws, &rel, raw, accept_gzip, renew_cookie.as_deref())
+            let media_req = MediaRequest {
+                head: method == "HEAD",
+                range: range_hdr.as_deref(),
+                if_range: if_range_hdr.as_deref(),
+                download: parse_bool_param(query, "download"),
+            };
+            serve_artifact(&mut stream, &ws, &rel, raw, &media_req, accept_gzip, renew_cookie.as_deref())
         }
         "/api/artifact-thumb" => {
             let Some(rel) = parse_query_param(query, "path") else {
@@ -3174,11 +3193,125 @@ fn serve_artifact_thumb(
     Ok(())
 }
 
+/// What of a request matters to a media answer (#1643).
+struct MediaRequest<'a> {
+    head: bool,
+    range: Option<&'a str>,
+    if_range: Option<&'a str>,
+    /// `&download=1`: `Content-Disposition: attachment`, for the page's Download link.
+    download: bool,
+}
+
+/// How long one write of a media answer may wait for the client to take it. A paused player stops reading; its
+/// connection is dropped after this, and the player asks again with a `Range` when it goes on.
+const MEDIA_WRITE_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// `GET|HEAD /api/artifact?path=…&raw=1` for a video or audio file (#1643): the whole file (200), one byte range
+/// (206), or 416, read and sent in pieces so that no file is ever held in memory. iOS Safari plays nothing without
+/// byte ranges, and starts with `bytes=0-1`. No lock is held and no database is open while this runs, and each
+/// connection has its own thread, so any number of range requests wait on nobody but their own client.
+fn serve_media(
+    stream: &mut TcpStream,
+    resolved: &std::path::Path,
+    mt: &media::MediaType,
+    req: &MediaRequest,
+    renew_cookie: Option<&str>,
+) -> Result<()> {
+    let mut file = std::fs::File::open(resolved)?;
+    let meta = file.metadata()?;
+    let size = meta.len();
+    let cookie_line = renew_cookie.map(|c| format!("Set-Cookie: {c}\r\n")).unwrap_or_default();
+    let _ = stream.set_write_timeout(Some(MEDIA_WRITE_TIMEOUT));
+    if size > media::MAX_MEDIA_BYTES {
+        let body = serde_json::json!({
+            "error": format!(
+                "media artifact is {size} bytes; the dashboard plays and downloads at most {} MiB",
+                media::MAX_MEDIA_BYTES / (1024 * 1024)
+            ),
+            "size_bytes": size,
+            "max_bytes": media::MAX_MEDIA_BYTES,
+        })
+        .to_string();
+        let header = format!(
+            "HTTP/1.1 413 Payload Too Large\r\nContent-Type: application/json\r\nContent-Length: {}\r\nCache-Control: no-store\r\n{cookie_line}Connection: close\r\n\r\n",
+            body.len()
+        );
+        stream.write_all(header.as_bytes())?;
+        if !req.head {
+            stream.write_all(body.as_bytes())?;
+        }
+        stream.flush()?;
+        return Ok(());
+    }
+    let etag = media::etag_for(size, meta.modified().ok());
+    // A range is only good for the file the client first saw: with another validator, the whole file is sent.
+    let range = match req.if_range {
+        Some(seen) if seen.trim() != etag => media::RangeOutcome::Whole,
+        _ => media::resolve_range(req.range, size),
+    };
+    let disposition = if req.download { "attachment" } else { "inline" };
+    let common = format!(
+        "Accept-Ranges: bytes\r\nETag: {etag}\r\nContent-Disposition: {disposition}; filename=\"{}\"\r\nX-Content-Type-Options: nosniff\r\nCache-Control: no-store\r\n{cookie_line}Connection: close\r\n\r\n",
+        media::safe_download_name(resolved)
+    );
+    let (start, len) = match range {
+        media::RangeOutcome::Unsatisfiable => {
+            let header = format!(
+                "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */{size}\r\nContent-Length: 0\r\n{common}"
+            );
+            stream.write_all(header.as_bytes())?;
+            stream.flush()?;
+            return Ok(());
+        }
+        media::RangeOutcome::Whole => {
+            let header = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: {}\r\nContent-Length: {size}\r\n{common}",
+                mt.content_type
+            );
+            stream.write_all(header.as_bytes())?;
+            (0, size)
+        }
+        media::RangeOutcome::Partial { start, end } => {
+            let len = end - start + 1;
+            let header = format!(
+                "HTTP/1.1 206 Partial Content\r\nContent-Type: {}\r\nContent-Range: bytes {start}-{end}/{size}\r\nContent-Length: {len}\r\n{common}",
+                mt.content_type
+            );
+            stream.write_all(header.as_bytes())?;
+            (start, len)
+        }
+    };
+    if req.head || len == 0 {
+        stream.flush()?;
+        return Ok(());
+    }
+    if start > 0 {
+        file.seek(std::io::SeekFrom::Start(start))?;
+    }
+    let mut left = len;
+    let mut buf = vec![0u8; media::STREAM_CHUNK_BYTES.min(len as usize)];
+    while left > 0 {
+        let want = buf.len().min(usize::try_from(left).unwrap_or(usize::MAX));
+        let n = file.read(&mut buf[..want])?;
+        if n == 0 {
+            break; // the file became shorter: the connection closes before Content-Length, which the client sees
+        }
+        // A player that seeks or closes drops its connection in the middle of an answer: that is not an error.
+        if stream.write_all(&buf[..n]).is_err() {
+            return Ok(());
+        }
+        left -= n as u64;
+    }
+    let _ = stream.flush();
+    Ok(())
+}
+
 fn serve_artifact(
     stream: &mut TcpStream,
     ws: &Workspace,
     rel_raw: &str,
     raw_mode: bool,
+    media_req: &MediaRequest,
     accept_gzip: bool,
     renew_cookie: Option<&str>,
 ) -> Result<()> {
@@ -3186,8 +3319,15 @@ fn serve_artifact(
         Ok(found) => found,
         Err((status, msg)) => return write_json_error(stream, status, msg),
     };
+    // The type comes from the name of the file the path leads to, as for images: a link named .txt to an .mp4 is an
+    // .mp4, and a link named .mp4 to anything else is not media.
+    let media_type = media::media_type_for_path(&resolved);
     if raw_mode {
-        // §1.2 (`artifact.raw`): ONLY safe raster images may be served raw; NEVER svg/html/scripts!
+        // §1.2 (`artifact.raw`): ONLY safe raster images, and (#1643, `artifact.media`) the video and audio types of
+        // `media::media_type_for_ext`, may be served raw; NEVER svg/html/scripts!
+        if let Some(mt) = media_type {
+            return serve_media(stream, &resolved, &mt, media_req, renew_cookie);
+        }
         let ext = resolved
             .extension()
             .and_then(|e| e.to_str())
@@ -3204,7 +3344,7 @@ fn serve_artifact(
                     &auth::AuthError::new(
                         400,
                         "bad_request",
-                        "only raster image artifacts (png, jpg, gif, webp) may be served with raw=1",
+                        "only raster images (png, jpg, gif, webp) and video or audio (mp4, m4v, webm, m4a, mp3, wav, ogg) may be served with raw=1",
                     ),
                 );
             }
@@ -3226,17 +3366,33 @@ fn serve_artifact(
         stream.flush()?;
         return Ok(());
     }
-    let bytes = std::fs::read(&resolved)?;
-    let max_bytes = 512 * 1024;
-    let truncated = bytes.len() > max_bytes;
-    let preview = String::from_utf8_lossy(&bytes[..bytes.len().min(max_bytes)]).to_string();
-    let payload = serde_json::json!({
+    // Only the head is read, whatever the file's size. A binary file (#1643) has no text to show: it is named as
+    // binary and its bytes are not turned into lossy text.
+    const MAX_TEXT_BYTES: u64 = 512 * 1024;
+    let size = std::fs::metadata(&resolved)?.len();
+    let mut head = Vec::new();
+    std::fs::File::open(&resolved)?.take(MAX_TEXT_BYTES).read_to_end(&mut head)?;
+    let binary = media_type.is_some() || summarizer::is_binary_artifact_ext(&resolved) || media::looks_binary(&head);
+    let mut payload = serde_json::json!({
         "rel_path": rel,
-        "size_bytes": bytes.len(),
-        "truncated": truncated,
-        "content": preview,
-    })
-    .to_string();
+        "size_bytes": size,
+        "truncated": !binary && size > MAX_TEXT_BYTES,
+        "binary": binary,
+        "content": if binary { String::new() } else { String::from_utf8_lossy(&head).to_string() },
+    });
+    if let Some(mt) = media_type {
+        let probe = media::probe_path(&resolved);
+        payload["media"] = serde_json::json!({
+            "kind": mt.kind.as_str(),
+            "content_type": mt.content_type,
+            "playable": size <= media::MAX_MEDIA_BYTES,
+            "max_bytes": media::MAX_MEDIA_BYTES,
+            "duration_ms": probe.duration_ms,
+            "width": probe.width,
+            "height": probe.height,
+        });
+    }
+    let payload = payload.to_string();
     write_response_with_opt_cookie(
         stream,
         200,
@@ -3709,6 +3865,7 @@ fn build_snapshot_variant(ws: &Workspace, variant: snapshot_hub::Variant) -> Res
         "summaries.artifact",
         "summaries.queue_idempotent",
         "artifact.raw",
+        "artifact.media",
         "artifact.link",
         "completions",
         "job_events",

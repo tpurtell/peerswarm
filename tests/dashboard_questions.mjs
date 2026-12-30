@@ -55,7 +55,7 @@ function world({ questions = true, crypto = webcrypto } = {}) {
     ghUrl: (e) => { try { const u = new URL(String(e.url || '')); return u.protocol === 'https:' && u.hostname === 'github.com' ? u.href : ''; } catch { return ''; } },
     openRef: (k, id) => calls.openRef.push([k, id]), tokenForRequests: () => '', authRequired: (whole) => { calls.auth++; calls.authArg = whole; }, loadAuthStatus: async () => { calls.status++; },
     EPOCH_KEY: 'k', updateAuthBar() {}, serverLock: () => { calls.lock++; return new Promise(() => {}); },   // the logout request is held open: it never answers
-    renderDoc() {}, openSheet() {}, cap: (n) => ctx.SNAP.capabilities.includes(n) || n === 'item.detail', showItem() {},
+    renderDoc() {}, openSheet() {}, mediaRelease() {}, cap: (n) => ctx.SNAP.capabilities.includes(n) || n === 'item.detail', showItem() {},
     api: async () => ({ ok: true, json: async () => ctx.detail }),
     fetch: (url, opts) => { let done; const p = new Promise((res, rej) => { done = { res, rej }; }); const c = { url, opts, body: JSON.parse(opts.body), answer: (status, d) => done.res({ status, json: async () => { if (d === undefined) throw new Error('not JSON'); return d; } }), drop: () => done.rej(new Error('network')) };
       opts.signal.addEventListener('abort', () => { c.aborted = true; if (!ctx.deafToStop) done.rej(new Error('aborted')); }); calls.fetch.push(c); return p; },   // deafToStop: a browser whose request finishes although it was told to stop
