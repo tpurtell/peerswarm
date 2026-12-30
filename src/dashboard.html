@@ -3166,10 +3166,12 @@ function paTerminal(peer) { // the alert's terminal link, /?inbox=1#terminal/<pe
 // ---------- STORAGE ALARMS (#1664) ----------
 // GET /api/storage-alerts, once a minute, only from a server that lists `storage.alerts`. Low mounts lead Needs you, worst
 // first; stale and unknown ones follow, never as healthy; all healthy is one line at the foot. Only `enabled: false` hides it:
-// an answer that cannot be used is a missed read, so what is shown stays, and says so after three.
-const STORAGE = { at: 0, loading: false, fails: 0, data: null, off: false };
-const STORAGE_EVERY_MS = 60000, STORAGE_GIB = 1073741824;
-const STORAGE_WHY = { free_space: 'free space low', btrfs_metadata: 'btrfs metadata nearly full' };
+// an answer that cannot be used is a missed read, so what is shown stays, and says so after three. A reading ages while it
+// is shown: older than STORAGE_STALE_MS it is stale, whatever it said. Its age is the time since the answer came plus how
+// old it was then by the server's own times (got, srv), so this device's clock is never compared with the server's.
+const STORAGE = { at: 0, loading: false, fails: 0, data: null, off: false, got: 0, srv: null };
+const STORAGE_EVERY_MS = 60000, STORAGE_WAIT_MS = 20000, STORAGE_STALE_MS = 180000, STORAGE_GIB = 1073741824;
+const STORAGE_WHY = { free_space: 'free space low', btrfs_metadata: 'btrfs metadata nearly full', low: 'low at the last reading' };
 function storageGib(b) { // rounded down, so a mount never reads better than it is
   if (b == null) return null;
   const g = b / STORAGE_GIB;
@@ -3186,22 +3188,31 @@ function storageRead(d) { // the answer as the page uses it; null when it is not
   for (const m of d.mounts) {
     if (!m || typeof m !== 'object' || typeof m.host !== 'string' || typeof m.mount !== 'string' || num(m.threshold_bytes) == null) return null;
     const reasons = Array.isArray(m.reasons) ? m.reasons.filter(r => typeof r === 'string') : [];
-    const free = num(m.free_bytes), thr = m.threshold_bytes;
-    mounts.push({ host: m.host, mount: m.mount, free, thr, ratio: free != null && thr > 0 ? free / thr : null, reasons,
-      state: ['healthy', 'low', 'stale'].includes(m.state) ? m.state : 'unknown',   // a word this page does not know is not healthy
-      at: time(m.observed_at), since: time(m.since), meta: num(m.metadata_percent), metaThr: num(m.metadata_threshold_percent),
+    const free = num(m.free_bytes), thr = m.threshold_bytes, at = time(m.observed_at);
+    let state = ['healthy', 'low', 'stale'].includes(m.state) ? m.state : 'unknown';   // a word this page does not know is not healthy
+    if (state === 'healthy' && free != null && free < thr) { state = 'low'; if (!reasons.length) reasons.push('free_space'); }   // healthy that contradicts itself
+    else if (state === 'healthy' && (free == null || at == null || reasons.length)) state = 'unknown';
+    mounts.push({ host: m.host, mount: m.mount, free, thr, ratio: free != null && thr > 0 ? free / thr : null, reasons, state,
+      at, since: time(m.since), meta: num(m.metadata_percent), metaThr: num(m.metadata_threshold_percent),
       unalloc: num(m.unallocated_bytes), unallocThr: num(m.unallocated_threshold_bytes) });
   }
+  return { at: time(d.updated_at), mounts };
+}
+function storageMounts() { // the mounts as they stand now, worst first
+  const waited = Date.now() - STORAGE.got;
+  const rows = STORAGE.data.mounts.map(m => {
+    if (m.at == null || (m.state !== 'healthy' && m.state !== 'low') || waited + Math.max(0, STORAGE.srv - ms(m.at)) <= STORAGE_STALE_MS) return m;
+    return { ...m, state: 'stale', aged: true, reasons: m.state === 'low' && !m.reasons.length ? ['low'] : m.reasons };
+  });
   const rank = (m) => m.state === 'low' ? 0 : m.state === 'healthy' ? 3 : m.reasons.length ? 1 : 2;
   const tight = (m) => m.ratio == null ? Infinity : m.ratio;
-  mounts.sort((a, b) => rank(a) - rank(b) || tight(a) - tight(b) || a.host.localeCompare(b.host) || a.mount.localeCompare(b.mount));
-  return { at: time(d.updated_at), mounts };
+  return rows.sort((a, b) => rank(a) - rank(b) || tight(a) - tight(b) || a.host.localeCompare(b.host) || a.mount.localeCompare(b.mount));
 }
 function storageCounts() {
   const d = STORAGE.data, n = { low: 0, unsure: 0, healthy: 0 };
   if (!cap('storage.alerts') || STORAGE.off) return n;
   if (!d) { if (STORAGE.fails) n.unsure = 1; return n; }
-  for (const m of d.mounts) n[m.state === 'low' ? 'low' : m.state === 'healthy' ? 'healthy' : 'unsure']++;
+  for (const m of storageMounts()) n[m.state === 'low' ? 'low' : m.state === 'healthy' ? 'healthy' : 'unsure']++;
   if (!d.mounts.length || STORAGE.fails >= 3) n.unsure ||= 1;
   return n;
 }
@@ -3246,29 +3257,32 @@ function storageDraw() {
   }
   const lost = STORAGE.fails >= 3, checked = (lost ? 'Not updating · last answer ' : 'checked ') + agoWords(d.at);
   const plural = (k, w) => `${k} ${w}${k === 1 ? '' : 's'}`;
+  const rows = storageMounts();
   if (!n.low && !n.unsure) {
-    const t = d.mounts[0];
+    const t = rows[0];
     put('storageAlarm', '');
-    put('storageQuiet', `<div class="stor-ok t3"><span aria-hidden="true">✓ </span>Storage: all ${plural(d.mounts.length, 'mount')} above alarm level · tightest ${esc(t.host)} ${esc(t.mount)}, ${storageGib(t.free) ?? '?'} GiB free (alarm below ${storageGib(t.thr)}) · ${esc(checked)}</div>`);
+    put('storageQuiet', `<div class="stor-ok t3"><span aria-hidden="true">✓ </span>Storage: all ${plural(rows.length, 'mount')} above alarm level · tightest ${esc(t.host)} ${esc(t.mount)}, ${storageGib(t.free) ?? '?'} GiB free (alarm below ${storageGib(t.thr)}) · ${esc(checked)}</div>`);
     return;
   }
-  const bad = d.mounts.filter(m => m.state !== 'healthy');
+  const bad = rows.filter(m => m.state !== 'healthy'), old = bad.filter(m => m.aged && !m.reasons.length);   // old: were healthy, one line for all
   const said = [n.low ? `${n.low} low` : '', bad.length - n.low ? `${bad.length - n.low} not known` : ''].filter(Boolean).join(' · ') || (lost ? 'not updating' : 'no readings');
   put('storageQuiet', '');
   put('storageAlarm', `<section class="stor" aria-labelledby="storTitle">
     <div class="stor-h"><h3 id="storTitle">${n.low ? 'Storage alarm' : 'Storage not fully known'}</h3><span class="t3">${esc(said)}</span></div>
-    ${bad.map(storageRow).join('')}
-    ${d.mounts.length ? '' : '<div class="alert warn"><span class="sev" aria-hidden="true">?</span><span class="xp-main"><span class="t2">Storage alarms are on, but the server lists no mount.</span></span></div>'}
+    ${bad.filter(m => !old.includes(m)).map(storageRow).join('')}
+    ${old.length ? `<div class="alert warn"><span class="sev" aria-hidden="true">?</span><span class="xp-main"><span class="t2">${plural(old.length, 'reading')} too old to trust · not known to be healthy</span><span class="t3">${old.map(m => `${esc(m.host)} <span class="mono">${esc(m.mount)}</span>`).join(' · ')}</span></span></div>` : ''}
+    ${rows.length ? '' : '<div class="alert warn"><span class="sev" aria-hidden="true">?</span><span class="xp-main"><span class="t2">Storage alarms are on, but the server lists no mount.</span></span></div>'}
     <div class="stor-foot t3">${n.healthy ? `${plural(n.healthy, bad.length ? 'other mount' : 'mount')} ${lost ? 'healthy at the last answer' : 'healthy'} · ` : ''}${esc(checked)}</div>
   </section>`);
 }
 async function storageLoad() {
   STORAGE.loading = true; STORAGE.at = Date.now();
+  const stop = new AbortController(), timer = setTimeout(() => stop.abort(), STORAGE_WAIT_MS);   // the whole read, body included
   let r = null, d;
-  try { r = await api('/api/storage-alerts', { cache: 'no-store' }); if (r.ok) d = await r.json().catch(() => null); } catch {}
-  STORAGE.loading = false;
+  try { r = await api('/api/storage-alerts', { cache: 'no-store', signal: stop.signal }); if (r.ok) d = await r.json(); } catch {}
+  finally { clearTimeout(timer); STORAGE.loading = false; }
   const read = r && r.ok ? storageRead(d) : null;
-  if (read) Object.assign(STORAGE, { data: read, fails: 0, off: false });
+  if (read) Object.assign(STORAGE, { data: read, fails: 0, off: false, got: Date.now(), srv: Math.max(ms(SNAP?.server_time), ms(read.at)) });
   else if (r && r.ok && d && d.enabled === false) Object.assign(STORAGE, { data: null, fails: 0, off: true });
   else STORAGE.fails++;
   renderChrome(); renderNeeds();

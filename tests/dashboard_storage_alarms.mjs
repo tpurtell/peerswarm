@@ -2,7 +2,8 @@
 // Runs the page's own storage code in node:vm with a stub snapshot and a stub server whose replies follow the contract
 // (GET /api/storage-alerts). Covers: no capability (no request), off (nothing drawn), 404, unreadable and malformed answers
 // (a missed read, never a vanished alarm), all healthy, low rows worst first, btrfs metadata, stale with a kept reason, unknown, an empty list, a server that stops
-// answering, escaping, GiB rounding and the once-a-minute read.
+// answering, a read or a body that never ends, readings that grow old on screen (a tab looked at again after a long pause),
+// healthy rows that contradict themselves, escaping, GiB rounding and the once-a-minute read.
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import vm from 'node:vm';
@@ -14,7 +15,7 @@ function cut(from, to) {
   return page.slice(i, j);
 }
 const code = cut('// ---------- STORAGE ALARMS (#1664) ----------', '// ---------- /STORAGE ALARMS ----------')
-  + '\nthis.app = { STORAGE, storageGib, storageRead, storageCounts, storageNeeds, STORAGE_EVERY_MS };';
+  + '\nthis.app = { STORAGE, storageGib, storageRead, storageCounts, storageNeeds, STORAGE_EVERY_MS, STORAGE_WAIT_MS, STORAGE_STALE_MS };';
 
 const GIB = 1073741824, T0 = Date.parse('2026-12-30T12:00:00Z');
 const iso = (minAgo) => new Date(T0 - minAgo * 60000).toISOString();
@@ -23,9 +24,10 @@ const mount = (host, mnt, free, thr, state = 'healthy', x = {}) => ({ host, moun
   observed_at: iso(1), state, reasons: [], metadata_percent: null, unallocated_bytes: null, ...x });
 const answer = (mounts, x = {}) => ({ enabled: true, updated_at: iso(1), mounts, ...x });
 function makeApp({ caps = ['storage.alerts', 'host.detail'] } = {}) {
-  const html = {}, sent = [];
+  const html = {}, sent = [], timers = [];
+  const hang = (signal) => new Promise((_, no) => signal.addEventListener('abort', () => no(new Error('aborted'))));   // ends only when given up
   const ctx = {
-    html, sent, now: 0, reply: { status: 200, body: answer([]) }, drawn: 0,
+    html, sent, timers, now: 0, reply: { status: 200, body: answer([]) }, drawn: 0,
     SNAP: { capabilities: caps, host_telemetry: [{ host: 'raptor' }] }, SNAP_FROM_CACHE: false, CHEV: '<chev/>',
     document: { hidden: false }, isUnlocked: () => true,
     cap: (n) => ctx.SNAP.capabilities.includes(n), hostTabs: () => ctx.tabs.map(k => [k, k]), tabs: ['now', 'jobs', 'storage', 'clean'],
@@ -33,8 +35,11 @@ function makeApp({ caps = ['storage.alerts', 'host.detail'] } = {}) {
     api: async (url, opts) => {
       sent.push({ url, opts }); const r = ctx.reply;
       if (r === 'offline') throw new Error('offline');
+      if (r === 'stalled') return hang(opts.signal);
+      if (r === 'stalled-body') return { ok: true, status: 200, json: () => hang(opts.signal) };
       return { ok: r.status >= 200 && r.status < 300, status: r.status, json: async () => { if (r.body === undefined) throw new Error('not JSON'); return r.body; } };
     },
+    setTimeout: (fn, ms) => { timers.push({ fn, ms }); return timers.length; }, clearTimeout: (i) => { if (timers[i - 1]) timers[i - 1].fn = null; }, AbortController,
     renderChrome: () => {}, renderNeeds: () => { ctx.drawn++; ctx.app.storageNeeds(); },
     esc, pill: (c, t) => `<pill ${c}>${esc(t)}</pill>`,
     ms: (v) => { const t = v ? new Date(v).getTime() : NaN; return isNaN(t) ? null : t; },
@@ -161,17 +166,74 @@ for (const [status, body] of BAD) {
   }
   assert.equal(c.html.storageQuiet, ''); assert.equal(c.app.storageCounts().unsure, 1);
   assert.equal(text(c.html.storageAlarm), 'Storage not fully known not updating 1 mount healthy at the last answer · Not updating · last answer 4m ago');
-  c.reply = { status: 200, body: answer([mount('raptor', '/', 900, 400)], { updated_at: iso(-3) }) }; c.now += 60000; c.app.storageNeeds(); await settle();
+  c.reply = { status: 200, body: answer([mount('raptor', '/', 900, 400, 'healthy', { observed_at: iso(-3) })], { updated_at: iso(-3) }) }; c.now += 60000; c.app.storageNeeds(); await settle();
   assert.equal(c.html.storageAlarm, ''); assert.ok(c.html.storageQuiet.includes('all 1 mount above'));
   c.reply = { status: 200, body: { enabled: false } }; c.now += 60000; c.app.storageNeeds(); await settle();
   assert.equal(c.html.storageQuiet, '', 'switched off later: gone');
 }
-// ---- 12. The page around it ----
+// ---- 12. A read, or its body, that never ends: given up after 20 s, a missed read, and the next one still goes out ----
+for (const how of ['stalled', 'stalled-body']) {
+  const c = await show(answer([mount('raptor', '/', 900, 400)]));
+  for (let i = 1; i <= 3; i++) {
+    c.reply = how; c.now += 60000; c.app.storageNeeds(); await settle();
+    assert.equal(c.sent.length, 1 + i, `${how}: read ${i} went out`); assert.equal(c.app.STORAGE.loading, true);
+    const t = c.timers.at(-1); assert.equal(t.ms, 20000); assert.ok(c.app.STORAGE_WAIT_MS <= 20000);
+    c.now += t.ms; t.fn(); await settle();
+    assert.equal(c.app.STORAGE.loading, false, `${how}: given up`); assert.equal(c.app.STORAGE.fails, i);
+  }
+  assert.equal(c.html.storageQuiet, '', `${how}: no longer healthy`); assert.equal(c.app.storageCounts().unsure, 1);
+  assert.ok(text(c.html.storageAlarm).includes('Not updating'));
+  c.reply = { status: 200, body: answer([mount('raptor', '/', 900, 400, 'healthy', { observed_at: iso(-4) })], { updated_at: iso(-4) }) }; c.now += 60000; c.app.storageNeeds(); await settle();
+  assert.ok(c.html.storageQuiet.includes('all 1 mount above'), `${how}: a good answer brings it back`);
+  assert.equal(c.timers.at(-1).fn, null, 'the timer of a finished read is cleared');
+}
+// ---- 13. Readings grow old on screen: a tab looked at again after a long pause shows no green before the new answer ----
+{
+  const c = await show(answer([mount('raptor', '/', 900, 400), mount('maxq', '/', 700, 400), mount('dodo', '/', 100, 400, 'low', { reasons: ['free_space'] }), mount('kiwi', '/', 90, 400, 'low')]));
+  assert.deepEqual({ ...c.n }, { low: 2, unsure: 0, healthy: 2 });
+  c.now += 180000; c.app.storageNeeds(); assert.equal(c.app.storageCounts().healthy, 2, 'three minutes old is still good');
+  c.document.hidden = true; c.now += 40 * 60000; c.document.hidden = false; c.reply = 'stalled';
+  const n = c.app.storageNeeds();   // the first draw on coming back, before any answer
+  assert.deepEqual({ ...n }, { low: 0, unsure: 4, healthy: 0 }); assert.equal(c.html.storageQuiet, '');
+  const t = text(c.html.storageAlarm), r = rows(c.html.storageAlarm).map(x => text('<' + x));
+  assert.ok(t.startsWith('Storage not fully known 4 not known'));
+  assert.ok(r[0].startsWith('? kiwi / Stale Was 90 GiB free · alarm below 400 GiB Unresolved: low at the last reading'), 'a low alarm stays, as unresolved');
+  assert.ok(r[1].startsWith('? dodo / Stale Was 100 GiB free · alarm below 400 GiB Unresolved: free space low'));
+  assert.equal(r[2], '? 2 readings too old to trust · not known to be healthy maxq / · raptor /', 'the once healthy ones are one line, each named');
+  const ok = await show(answer([mount('raptor', '/', 900, 400)]));   // alone: still not green
+  ok.now += 181000; ok.reply = 'stalled'; ok.app.storageNeeds();
+  assert.equal(ok.html.storageQuiet, ''); assert.ok(text(ok.html.storageAlarm).includes('1 reading too old to trust'));
+  ok.timers.at(-1).fn(); await settle();
+  ok.reply = { status: 200, body: answer([mount('raptor', '/', 900, 400, 'healthy', { observed_at: iso(-4) })], { updated_at: iso(-4) }) }; ok.now += 60000; ok.app.storageNeeds(); await settle();
+  assert.ok(ok.html.storageQuiet.includes('all 1 mount above'), 'green again with a new answer');
+}
+// ---- 13b. Age is told by the server's own times, not this device's clock ----
+{
+  const skew = makeApp(); skew.now = -6 * 3600000;   // a device six hours behind
+  const c = await show(answer([mount('raptor', '/', 900, 400)]), 200, skew);
+  assert.ok(c.foot.includes('all 1 mount above'), 'a slow clock does not make a fresh reading stale, nor the reverse');
+  const late = await show(answer([mount('raptor', '/', 900, 400, 'healthy', { observed_at: iso(10) })]));   // healthy, but read ten minutes before the answer
+  assert.equal(late.foot, ''); assert.ok(text(late.top).includes('1 reading too old to trust'));
+  const snap = makeApp(); snap.SNAP.server_time = iso(-5);   // the snapshot's server time is later than the answer's own
+  const viaSnap = await show(answer([mount('raptor', '/', 900, 400)]), 200, snap);
+  assert.equal(viaSnap.foot, '', 'the latest server time the page has is the one that counts');
+}
+// ---- 14. A healthy row that contradicts itself is not healthy ----
+{
+  const c = await show(answer([mount('maxq', '/', 2000, 400), mount('dodo', '/', 399, 400), mount('emu', '/', null, 400), mount('kiwi', '/', 900, 400, 'healthy', { observed_at: null }),
+    mount('moa', '/', 900, 400, 'healthy', { observed_at: 'yesterday' }), mount('rhea', '/', 900, 400, 'healthy', { reasons: ['btrfs_metadata'] }), mount('ostrich', '/', -5 * 1, 400)]));
+  assert.deepEqual({ ...c.n }, { low: 1, unsure: 5, healthy: 1 }); assert.equal(c.foot, '');
+  const r = rows(c.top).map(x => text('<' + x));
+  assert.ok(r[0].startsWith('! dodo / Low 399 GiB free · alarm below 400 GiB Free space low'), 'below its level: low');
+  assert.ok(r[1].startsWith('? rhea / Unknown Was 900 GiB free · alarm below 400 GiB Unresolved: btrfs metadata nearly full'));
+  for (const h of ['emu', 'kiwi', 'moa', 'ostrich']) assert.ok(r.some(x => x.startsWith(`? ${h} / Unknown`)), h);
+}
+// ---- 15. The page around it ----
 {
   const needs = cut('<section class="card" id="needsCard">', '</section>');
   const order = ['id="lockBar"', 'id="storageAlarm"', 'id="promptAlertList"', 'id="alertList"', 'id="storageQuiet"'].map(x => needs.indexOf(x));
   assert.ok(order.every((x, i) => x >= 0 && (i === 0 || x > order[i - 1])), 'the alarm leads Needs you, the quiet line ends it');
   const own = cut('// ---------- STORAGE ALARMS (#1664) ----------', '// ---------- /STORAGE ALARMS ----------');
-  assert.ok(!/fetch\(|method:|localStorage|setInterval/.test(own), 'read only, through api(), on the page\'s own tick');
+  assert.ok(!/fetch\(|method:|localStorage|setInterval|new Date\(/.test(own), 'read only, through api(), on the page\'s own tick');
 }
 console.log('Storage alarm checks passed');
