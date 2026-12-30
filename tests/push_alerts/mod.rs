@@ -185,9 +185,14 @@ fn in_own_process(name: &str, body: impl FnOnce()) {
     if std::env::var("PUSH_ALERTS_CHILD").is_ok_and(|v| v == name) {
         return body();
     }
+    // Isolate HOME/XDG dirs so `collect_once` never scans real host CLI transcripts.
+    let fake_home = TempDir::new().unwrap();
     let out = Command::new(std::env::current_exe().unwrap())
         .args([&format!("push_alerts::{name}"), "--exact", "--nocapture"])
-        .env("PUSH_ALERTS_CHILD", name).output().unwrap();
+        .env("PUSH_ALERTS_CHILD", name)
+        .env("HOME", fake_home.path())
+        .env("XDG_CONFIG_HOME", fake_home.path().join(".config"))
+        .output().unwrap();
     let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
     assert!(out.status.success() && text.contains("1 passed; 0 failed"), "in its own process:\n{}", text.replace("test result:", "child result:"));
     for line in text.lines().filter(|l| l.starts_with("APPROVAL ")) { println!("{line}"); }

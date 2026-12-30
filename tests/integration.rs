@@ -39378,15 +39378,25 @@ profile_dir = {p2:?}
     let sess_indexed = sessions::index_all_sessions(&ws, Some(&conn), None).unwrap();
     assert!(sess_indexed >= 2, "sessions from both agy profiles must be indexed (got {sess_indexed})");
 
-    // 6. Launch idle primary `agy`, drop `tpurtell` to 1.0% via out-of-band `probe_agy_active_cli_usage`,
+    // 6. Launch idle primary `agy`, verify 1.0% stays on `tpurtell` (above the default 0.5%
+    //    effective-zero cutoff), then drop `tpurtell` to 0.4% via out-of-band `probe_agy_active_cli_usage`,
     //    and verify automatic failover switches to `birdwhiz` (`fake-agy2`), sends activation kickoff,
     //    probes `birdwhiz` via `usage --json`, and keeps sibling empirical pacing calibrated!
     tmux::launch_peers(&ws, &conn, Some("agy"), true, false, false, true).unwrap();
     assert!(tmux::wait_until_pane_ready(&ws.tmux_target_for("agy"), "agy", 10));
 
     std::fs::write(&agy1_pct_file, "0.01").unwrap();
+    let low_probe = usage::probe_agy_active_cli_usage(&ws, &conn, "agy").unwrap().unwrap();
+    assert_eq!(low_probe.weekly_remaining_pct, Some(1.0));
+    assert!(
+        accounts::evaluate_auto_failover(&ws, &conn).unwrap().is_empty(),
+        "1.0% remaining must keep draining until <= default 0.5% failover cutoff"
+    );
+
+    std::fs::write(&agy1_pct_file, "0.004").unwrap();
+    usage::queue_pending_usage_refresh(&conn, "agy").unwrap();
     let busy_probe = usage::probe_agy_active_cli_usage(&ws, &conn, "agy").unwrap().unwrap();
-    assert_eq!(busy_probe.weekly_remaining_pct, Some(1.0));
+    assert_eq!(busy_probe.weekly_remaining_pct, Some(0.4));
 
     // Even with active subagents tracked on `agy`, crossing the cutoff immediately `kill -9`s
     // `tpurtell` and switches to `birdwhiz` (`fake-agy2`) without deferring.

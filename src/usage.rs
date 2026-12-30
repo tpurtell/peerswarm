@@ -1887,6 +1887,8 @@ fn codex_transcript(screen: &str) -> Option<Vec<&str>> {
 
 /// codex's `/status` card, if it is the last thing in `lines` (from codex_transcript).
 /// From the source of codex 0.172.0 (tui/src/status/card.rs). It has no border:
+///
+/// ```text
 ///   /status                                       (it can be off the top of the screen)
 ///
 ///     >_ OpenAI Codex (v0.172.0)
@@ -1900,6 +1902,8 @@ fn codex_transcript(screen: &str) -> Option<Vec<&str>> {
 ///     Context window:  86% left (38K used / 272K)
 ///     Weekly limit:    [████░░░░░░░░░░░░░░░░] 22% left (resets 3:41 AM on 2 Dec)
 ///     Credits:         56777 credits
+/// ```
+///
 /// Sometimes a blank line and a "Thread usage" part follow. Every value, and
 /// every wrapped line, starts in the same column. The card must start at its
 /// title or at the top of the screen, and every line must fit this layout. The
@@ -2935,7 +2939,11 @@ pub fn queue_pending_usage_refresh(conn: &Connection, peer_id: &str) -> Result<(
 }
 
 pub fn has_pending_usage_refresh(conn: &Connection, peer_id: &str) -> bool {
-    meta_time_within(conn, &pending_refresh_key(peer_id), PENDING_REFRESH_TTL_SECS)
+    has_pending_usage_refresh_at(conn, peer_id, Utc::now())
+}
+
+fn has_pending_usage_refresh_at(conn: &Connection, peer_id: &str, now: DateTime<Utc>) -> bool {
+    meta_time_within_at(conn, &pending_refresh_key(peer_id), PENDING_REFRESH_TTL_SECS, now)
 }
 
 pub fn clear_pending_usage_refresh(conn: &Connection, peer_id: &str) -> Result<()> {
@@ -2970,13 +2978,23 @@ pub fn current_usage_probe_status(
     conn: &Connection,
     peer_id: &str,
 ) -> Option<UsageProbeStatus> {
+    current_usage_probe_status_at(ws, conn, peer_id, Utc::now())
+}
+
+fn current_usage_probe_status_at(
+    ws: &Workspace,
+    conn: &Connection,
+    peer_id: &str,
+    now: DateTime<Utc>,
+) -> Option<UsageProbeStatus> {
     if let Ok(map) = usage_probe_runtime().lock() {
         if let Some(st) = map.get(&probe_rt_key(ws, peer_id)).and_then(|e| e.status.clone()) {
             return Some(st);
         }
     }
-    if has_pending_usage_refresh(conn, peer_id) {
-        let since = get_meta(conn, &pending_refresh_key(peer_id)).unwrap_or_else(now_iso);
+    if has_pending_usage_refresh_at(conn, peer_id, now) {
+        let since = get_meta(conn, &pending_refresh_key(peer_id))
+            .unwrap_or_else(|| now.to_rfc3339_opts(chrono::SecondsFormat::Secs, true));
         return Some(UsageProbeStatus {
             state: "watching".to_string(),
             source: "manual".to_string(),
@@ -7054,7 +7072,7 @@ pub fn evaluate_gpu_idle_alert(ws: &Workspace, conn: &Connection) -> Result<bool
         return Ok(false);
     }
 
-    let plan = crate::schedule::build_scheduling_poke_plan_at(
+    let plan = crate::schedule::build_scheduling_poke_plan_cached_at(
         ws,
         conn,
         crate::schedule::SchedulingPokeKind::GpuIdle,
@@ -7458,6 +7476,7 @@ pub fn set_throttle_override(
     };
     let _ = log_event(conn, "budget.throttle_override", "operator", &summary, None);
     append_swarm_log(ws, "INFO", "budget", &summary);
+    invalidate_budget_cache();
     Ok(enabled)
 }
 
@@ -7476,14 +7495,40 @@ pub fn invalidate_budget_cache() {
 /// Inside `peerswarm serve` (see `serve_cache`) a report is reused for up to [`BUDGET_CACHE_TTL`]; elsewhere it is
 /// always fresh.
 pub fn compute_budget_report(ws: &Workspace, conn: &Connection) -> Result<BudgetReport> {
-    if !crate::serve_cache::enabled() {
-        return compute_budget_report_fresh(ws, conn);
-    }
-    BUDGET_CACHE.get_or_compute(&ws.db_path, BUDGET_CACHE_TTL, || compute_budget_report_fresh(ws, conn))
+    compute_budget_report_cached_at(ws, conn, Utc::now())
 }
 
-fn compute_budget_report_fresh(ws: &Workspace, conn: &Connection) -> Result<BudgetReport> {
-    let now = Utc::now();
+/// Cache-aware budget report for live wall-clock callers that already captured `now = Utc::now()`.
+/// Reuses `BUDGET_CACHE` inside `peerswarm serve`, passing `now` to fresh computation on a cache
+/// miss or whenever `serve_cache` is disabled.
+pub(crate) fn compute_budget_report_cached_at(
+    ws: &Workspace,
+    conn: &Connection,
+    now: DateTime<Utc>,
+) -> Result<BudgetReport> {
+    if !crate::serve_cache::enabled() {
+        return compute_budget_report_fresh_at(ws, conn, now);
+    }
+    BUDGET_CACHE.get_or_compute(&ws.db_path, BUDGET_CACHE_TTL, || {
+        compute_budget_report_fresh_at(ws, conn, now)
+    })
+}
+
+/// Time-injected variant of [`compute_budget_report`] that evaluates fresh at `now`
+/// (bypassing `BUDGET_CACHE`) so deterministic scheduling callers honor injected clocks.
+pub fn compute_budget_report_at(
+    ws: &Workspace,
+    conn: &Connection,
+    now: DateTime<Utc>,
+) -> Result<BudgetReport> {
+    compute_budget_report_fresh_at(ws, conn, now)
+}
+
+fn compute_budget_report_fresh_at(
+    ws: &Workspace,
+    conn: &Connection,
+    now: DateTime<Utc>,
+) -> Result<BudgetReport> {
     let t_30m = (now - ChronoDuration::minutes(30)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
     let t_1h = (now - ChronoDuration::hours(1)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
     let t_3h = (now - ChronoDuration::hours(3)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
@@ -7829,7 +7874,7 @@ fn compute_budget_report_fresh(ws: &Workspace, conn: &Connection) -> Result<Budg
             standby_accounts_ready: standby_ready.len(),
             routing_reason,
             pacing: Some(pool_pacing),
-            usage_probe: current_usage_probe_status(ws, conn, peer_id),
+            usage_probe: current_usage_probe_status_at(ws, conn, peer_id, now),
             tokens_1h: peer_tok_1h,
             tokens_24h: peer_tok_24h,
             tokens_7d: peer_tok_7d,
@@ -8052,11 +8097,11 @@ fn compute_budget_report_fresh(ws: &Workspace, conn: &Connection) -> Result<Budg
         );
     }
 
-    let utility_usage = compute_utility_usage_report(conn, 24).unwrap_or_default();
-    let openrouter_usage = compute_openrouter_usage_report(conn, 24).unwrap_or_default();
+    let utility_usage = compute_utility_usage_report_at(conn, 24, now).unwrap_or_default();
+    let openrouter_usage = compute_openrouter_usage_report_at(conn, 24, now).unwrap_or_default();
 
     Ok(BudgetReport {
-        generated_at: now_iso(),
+        generated_at: now.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
         usage_probe_interval_secs: usage_probe_interval_secs(ws),
         standby_probe_interval_secs: ws.config.budget.standby_probe_interval_secs,
         total_monthly_usd,
@@ -8580,7 +8625,15 @@ fn poll_openrouter_hourly_snapshot_with(
 /// (calculated from listed rates). Blends historical `summarizer_calls` rows prior to the earliest
 /// metered utility row so the pie chart is populated immediately on rollout.
 pub fn compute_utility_usage_report(conn: &Connection, window_hours: u64) -> Result<UtilityUsageReport> {
-    let since = (Utc::now() - ChronoDuration::hours(window_hours.max(1) as i64))
+    compute_utility_usage_report_at(conn, window_hours, Utc::now())
+}
+
+pub fn compute_utility_usage_report_at(
+    conn: &Connection,
+    window_hours: u64,
+    now: DateTime<Utc>,
+) -> Result<UtilityUsageReport> {
+    let since = (now - ChronoDuration::hours(window_hours.max(1) as i64))
         .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
     let mut by_area: BTreeMap<String, UtilityAreaUsage> = BTreeMap::new();
     let mut cache_write_by_area: BTreeMap<String, i64> = BTreeMap::new();
@@ -8759,7 +8812,15 @@ pub fn compute_utility_usage_report(conn: &Connection, window_hours: u64) -> Res
 /// Build the 24h OpenRouter per-model cost/token/cache report + hourly rollups + latest `/api/v1/key`
 /// & `/credits` snapshot.
 pub fn compute_openrouter_usage_report(conn: &Connection, window_hours: u64) -> Result<OpenRouterUsageReport> {
-    let since = (Utc::now() - ChronoDuration::hours(window_hours.max(1) as i64))
+    compute_openrouter_usage_report_at(conn, window_hours, Utc::now())
+}
+
+pub fn compute_openrouter_usage_report_at(
+    conn: &Connection,
+    window_hours: u64,
+    now: DateTime<Utc>,
+) -> Result<OpenRouterUsageReport> {
+    let since = (now - ChronoDuration::hours(window_hours.max(1) as i64))
         .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
     let mut rep = OpenRouterUsageReport {
         window_hours,
@@ -17082,6 +17143,74 @@ premium = "gpt-6.2-astra"
             parsed.weekly_resets_at.as_deref(),
             Some("2027-01-02T15:00:00Z")
         );
+    }
+
+    #[test]
+    fn compute_budget_report_at_uses_injected_now_for_utility_and_openrouter_windows() {
+        let dir = tempfile::tempdir().unwrap();
+        let toml = r#"[project]
+name = "budget-clock-injection"
+state_dir = "peerswarm.state"
+master = "agy"
+
+[peers.agy]
+cli = "agy"
+vendor = "google"
+model = "gemini-4-neon-high"
+plan_usd = 200
+
+[peers.claude]
+cli = "claude"
+vendor = "anthropic"
+model = "opus"
+plan_usd = 200
+"#;
+        std::fs::write(dir.path().join("peerswarm.toml"), toml).unwrap();
+        let ws = crate::config::Workspace::load_from_root(dir.path().to_path_buf()).unwrap();
+        std::fs::create_dir_all(&ws.work_dir).unwrap();
+        let conn = crate::db::open_workspace_db(&ws).unwrap();
+
+        let t0 = DateTime::parse_from_rfc3339("2026-12-22T00:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let iso = |dt: DateTime<Utc>| dt.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+
+        // One utility+OpenRouter row inside [t0 - 24h, t0] and one stale row at t0 - 30h.
+        // Both timestamps are far earlier than wall clock so ambient Utc::now() would drop both.
+        conn.execute(
+            "INSERT INTO llm_utility_usage
+             (source, area, sub_kind, provider, model, via_openrouter,
+              input_tokens, cache_read_tokens, cache_write_tokens, output_tokens, cost_usd, ok, ref_id, created_at)
+             VALUES
+             ('utility', 'summarizer', '', 'openrouter', 'deepseek/deepseek-v4.1-flash-1214', 1,
+              1000, 500, 0, 200, 0.0123, 1, 'ref-in-window', ?1),
+             ('utility', 'summarizer', '', 'openrouter', 'deepseek/deepseek-v4.1-flash-1214', 1,
+              9000, 0, 0, 1000, 0.5000, 1, 'ref-stale', ?2)",
+            params![
+                iso(t0 - ChronoDuration::hours(2)),
+                iso(t0 - ChronoDuration::hours(30)),
+            ],
+        )
+        .unwrap();
+
+        // Pending usage refresh queued 10s before t0 must show as watching at t0 and expire by t0 + 2h.
+        set_meta(&conn, &pending_refresh_key("claude"), &iso(t0 - ChronoDuration::seconds(10))).unwrap();
+
+        let rep = compute_budget_report_at(&ws, &conn, t0).unwrap();
+        assert_eq!(rep.generated_at, "2026-12-22T00:00:00Z");
+        assert_eq!(rep.utility_usage.total_calls, 1);
+        assert!((rep.utility_usage.total_cost_usd - 0.0123).abs() < 1e-4, "got {}", rep.utility_usage.total_cost_usd);
+        assert_eq!(rep.openrouter_usage.total_24h_calls, 1);
+        assert!((rep.openrouter_usage.total_24h_cost_usd - 0.0123).abs() < 1e-4, "got {}", rep.openrouter_usage.total_24h_cost_usd);
+        let claude_t0 = rep.peers.iter().find(|p| p.peer_id == "claude").unwrap();
+        assert!(claude_t0.usage_probe.is_some(), "pending refresh should be active at injected t0");
+
+        let rep_later = compute_budget_report_at(&ws, &conn, t0 + ChronoDuration::hours(48)).unwrap();
+        assert_eq!(rep_later.generated_at, "2026-12-24T00:00:00Z");
+        assert_eq!(rep_later.utility_usage.total_calls, 0);
+        assert_eq!(rep_later.openrouter_usage.total_24h_calls, 0);
+        let claude_later = rep_later.peers.iter().find(|p| p.peer_id == "claude").unwrap();
+        assert!(claude_later.usage_probe.is_none(), "pending refresh should expire by t0 + 48h");
     }
 }
 

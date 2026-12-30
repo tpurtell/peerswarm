@@ -82,10 +82,17 @@ fn reminders_are_saved_before_they_are_sent() {
     in_own_process("reminders::reminders_are_saved_before_they_are_sent", || {
         let mut l = Live::start();
         let (a, gone) = (ask("example one", "Example reason"), "Example no prompt");
+        let started_at = chrono::Utc::now().timestamp();
         assert_eq!(l.see(&a, 5), 1, "one first alert");
         let first = id(&l.peer.conn);
-        let due = saved(&l.peer.conn, "claude").unwrap()["schedule"]["due"].as_i64().unwrap();
-        assert!((115..=120).contains(&(due - chrono::Utc::now().timestamp())), "2 minutes: {due}");
+        let row = saved(&l.peer.conn, "claude").unwrap();
+        let first_at = row["first"]["at"].as_i64().unwrap();
+        let due = row["schedule"]["due"].as_i64().unwrap();
+        assert_eq!(due - first_at, 120, "2 minutes: {row}");
+        assert!(
+            (started_at..=chrono::Utc::now().timestamp()).contains(&first_at),
+            "first alert recorded within check window: {first_at}"
+        );
         // Due, restarted, then checked again: one reminder. Very late: still only one.
         set_due(&l.peer.conn, "claude", 0);
         l.peer.conn = open_workspace_db(&l.peer.ws).unwrap();
@@ -876,7 +883,9 @@ fn a_slow_model_call_doesnt_stop_the_prompt_check_or_the_heartbeat() {
 fn the_watcher_alerts_when_the_heartbeat_stops() {
     let receiver = Receiver::start();
     let cases = ["sent", "no devices", "locked database", "missing database", "planned restart", "healthy"];
-    let mut running = Vec::new();
+    // Set up all workspaces before spawning watchers so case #0 ("sent") does not burn part of its
+    // 60-second heartbeat window while later workspaces run `git init`/DB/CLI setup.
+    let mut prepared = Vec::new();
     for case in cases {
         let (tmp, ws, conn) = workspace();
         if case != "no devices" { subscribe(&ws, &conn, receiver.port, &format!("ok-{}", case.replace(' ', "-"))); }
@@ -891,6 +900,11 @@ fn the_watcher_alerts_when_the_heartbeat_stops() {
             assert!(again.code == Some(1) && again.err.contains("can't be extended"), "{}", again.err);
         }
         let before: Vec<(String, String)> = if case == "sent" { vec![] } else { db_rows(&conn) };
+        prepared.push((case, tmp, ws, conn, beat, before));
+    }
+    let started = Instant::now();
+    let mut running = Vec::new();
+    for (case, tmp, ws, conn, beat, before) in prepared {
         let mut cmd = cli_cmd(&ws.repo_root, true);
         let out = std::fs::File::create(ws.repo_root.join("watch.out")).unwrap();
         cmd.arg("server-watch").stdout(out).stderr(std::process::Stdio::null());
@@ -902,12 +916,20 @@ fn the_watcher_alerts_when_the_heartbeat_stops() {
     until("the watcher didn't start", 10, || said(&ws).contains("watching the server's heartbeat"));
     let second = cli(&ws, true, &["server-watch"]);
     assert!(second.code == Some(1) && second.err.contains("already running"), "{}", second.err);
+    let mut checked_before_limit = false;
     for pass in 2..=26 {
         thread::sleep(Duration::from_secs(3));
         let r = running.iter().find(|r| r.0 == "healthy").unwrap();
         (r.5)(&r.3, pass);
-        if pass == 17 { assert!(receiver.paths().is_empty(), "nothing before 60 seconds: {:?}", receiver.paths()); }
+        let elapsed = started.elapsed();
+        if elapsed < Duration::from_secs(55) {
+            assert!(receiver.paths().is_empty(), "nothing before 60 seconds ({elapsed:?}): {:?}", receiver.paths());
+            if elapsed >= Duration::from_secs(45) {
+                checked_before_limit = true;
+            }
+        }
     }
+    assert!(checked_before_limit, "should have verified no alert between 45s and 55s");
     assert_eq!(receiver.paths(), ["ok-locked-database", "ok-sent"], "one alert each");
     for (case, child, _tmp, ws, conn, _, before) in &mut running {
         child.terminate_and_wait();
