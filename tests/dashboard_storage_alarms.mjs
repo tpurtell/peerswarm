@@ -1,7 +1,7 @@
 // Storage alarms on Home (#1664) in src/dashboard.html: the block at the top of Needs you and the quiet line at its foot.
 // Runs the page's own storage code in node:vm with a stub snapshot and a stub server whose replies follow the contract
-// (GET /api/storage-alerts). Covers: no capability (no request), off, 404, unreadable and malformed answers (nothing drawn),
-// all healthy, low rows worst first, btrfs metadata, stale with a kept reason, unknown, an empty list, a server that stops
+// (GET /api/storage-alerts). Covers: no capability (no request), off (nothing drawn), 404, unreadable and malformed answers
+// (a missed read, never a vanished alarm), all healthy, low rows worst first, btrfs metadata, stale with a kept reason, unknown, an empty list, a server that stops
 // answering, escaping, GiB rounding and the once-a-minute read.
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
@@ -28,7 +28,7 @@ function makeApp({ caps = ['storage.alerts', 'host.detail'] } = {}) {
     html, sent, now: 0, reply: { status: 200, body: answer([]) }, drawn: 0,
     SNAP: { capabilities: caps, host_telemetry: [{ host: 'raptor' }] }, SNAP_FROM_CACHE: false, CHEV: '<chev/>',
     document: { hidden: false }, isUnlocked: () => true,
-    cap: (n) => ctx.SNAP.capabilities.includes(n),
+    cap: (n) => ctx.SNAP.capabilities.includes(n), hostTabs: () => ctx.tabs.map(k => [k, k]), tabs: ['now', 'jobs', 'storage', 'clean'],
     put: (id, h) => { html[id] = h; },
     api: async (url, opts) => {
       sent.push({ url, opts }); const r = ctx.reply;
@@ -56,12 +56,27 @@ async function show(body, status = 200, c = makeApp()) { c.reply = { status, bod
   assert.deepEqual({ ...c.app.storageNeeds() }, { low: 0, unsure: 0, healthy: 0 }); await settle();
   assert.equal(c.sent.length, 0); assert.equal(c.html.storageAlarm, ''); assert.equal(c.html.storageQuiet, '');
 }
-// ---- 2. Off, 404, not JSON, wrong shapes: nothing drawn, nothing counted ----
-for (const [status, body] of [[200, { enabled: false, mounts: [mount('raptor', '/', 1, 400, 'low')] }], [404, { error: 'No such page.' }], [200, undefined], [200, null], [200, []], [200, 'ok'],
-  [200, { enabled: true }], [200, { enabled: true, mounts: {} }], [200, answer([null])], [200, answer([{ host: 'raptor', mount: '/' }])], [200, answer([{ ...mount('raptor', '/', 1, 400), host: 7 }])]]) {
-  const c = await show(body, status);
+// ---- 2. Off: nothing drawn, nothing counted ----
+{
+  const c = await show({ enabled: false, mounts: [mount('raptor', '/', 1, 400, 'low')] });
   assert.equal(c.sent.length, 1); assert.equal(c.top, ''); assert.equal(c.foot, '');
-  assert.deepEqual({ ...c.n }, { low: 0, unsure: 0, healthy: 0 }, JSON.stringify(body));
+  assert.deepEqual({ ...c.n }, { low: 0, unsure: 0, healthy: 0 });
+  c.reply = 'offline'; c.now += 60000; c.app.storageNeeds(); await settle();
+  assert.equal(c.html.storageAlarm, '', 'off stays hidden through a missed read');
+}
+// ---- 2b. An answer that cannot be used is a missed read, never "off" ----
+const BAD = [[404, { error: 'No such page.' }], [200, undefined], [200, null], [200, []], [200, 'ok'], [200, { enabled: true }], [200, { enabled: true, mounts: {} }],
+  [200, answer([null])], [200, answer([{ host: 'raptor', mount: '/' }])], [200, answer([{ ...mount('raptor', '/', 1, 400), host: 7 }])], [500, {}]];
+for (const [status, body] of BAD) {
+  const c = await show(body, status);   // no data yet: one "?" line, and not healthy
+  assert.equal(text(c.top), "Storage not known ? Storage alarms can't be read. The server's answer could not be used. Trying again every minute.", JSON.stringify(body));
+  assert.equal(c.foot, ''); assert.deepEqual({ ...c.n }, { low: 0, unsure: 1, healthy: 0 });
+  const low = await show(answer([mount('raptor', '/mnt/fast8t', 466, 600, 'low', { reasons: ['free_space'] })]));   // an alarm on screen stays
+  for (let i = 1; i <= 3; i++) {
+    low.reply = { status, body }; low.now += 60000; low.app.storageNeeds(); await settle();
+    assert.ok(low.html.storageAlarm.includes('<b>raptor</b>') && low.app.storageCounts().low === 1, `kept through miss ${i}: ${JSON.stringify(body)}`);
+    assert.equal(text(low.html.storageAlarm).includes('Not updating'), i === 3);
+  }
 }
 // ---- 3. All healthy: one line with the tightest mount, no block ----
 {
@@ -78,7 +93,9 @@ for (const [status, body] of [[200, { enabled: false, mounts: [mount('raptor', '
   assert.equal(r.length, 14); assert.equal(c.foot, ''); assert.deepEqual({ ...c.n }, { low: 14, unsure: 0, healthy: 1 });
   assert.ok(r[0].includes('<b>dodo</b>') && r[1].includes('<b>raptor</b>') && r[2].includes('<b>spark11</b>') && r[13].includes('<b>spark0</b>'));
   assert.equal(text('<' + r[1]), '! raptor /mnt/fast8t Low 465 GiB free · alarm below 600 GiB Free space low Low for 3h · read 1m ago'); assert.ok(r[1].includes('<chev/>'));
-  assert.ok(r[1].startsWith('crit" role="button" tabindex="0" data-act="host" data-host="raptor"'), 'a host with a detail page opens it');
+  assert.ok(r[1].startsWith('crit" role="button" tabindex="0" data-act="host" data-host="raptor" data-tab="storage"'), 'a host with a detail page opens its Storage tab');
+  c.tabs = ['now', 'jobs', 'clean']; c.app.storageNeeds(); assert.ok(c.html.storageAlarm.includes('data-host="raptor" data-tab="clean"'), 'Clean up when there is no Storage tab');
+  c.tabs = ['now', 'jobs']; c.app.storageNeeds(); assert.ok(!c.html.storageAlarm.includes('data-act'), 'neither tab: not a button');
   assert.ok(r[0].startsWith('crit">') && !r[0].includes('chev'), 'a host the page has no detail for is not a button');
   assert.ok(text(c.top).startsWith('Storage alarm 14 low') && text(c.top).endsWith('1 other mount healthy · checked 1m ago'));
 }
