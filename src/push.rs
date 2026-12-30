@@ -512,7 +512,7 @@ fn log_name(tag: &str, ask_id: Option<i64>) -> String {
     if let Some(id) = ask_id {
         return format!("ask #{id}");
     }
-    ["chat", "asking", "budget", "auth", "test"]
+    ["chat", "asking", "budget", "storage", "auth", "test"]
         .into_iter()
         .find(|kind| tag.strip_prefix("peerswarm-").is_some_and(|rest| rest.starts_with(kind)))
         .unwrap_or("other")

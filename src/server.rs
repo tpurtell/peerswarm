@@ -2011,7 +2011,9 @@ fn handle_request(
     }
 
     if path == "/api/storage-alerts" {
-        let body = crate::storage::status(&ws, &conn)?;
+        let Ok(body) = crate::storage::status(&ws, &conn) else {
+            return write_json_error(&mut stream, 500, "Storage status unavailable");
+        };
         return write_response_with_opt_cookie(&mut stream, 200, "OK", "application/json", body.to_string().as_bytes(), accept_gzip, renew_cookie.as_deref());
     }
 

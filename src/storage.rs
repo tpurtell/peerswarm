@@ -3,7 +3,7 @@
 use crate::{config::Workspace, db, push, usage};
 use anyhow::Result;
 use chrono::{DateTime, Utc};
-use rusqlite::{Connection, OpenFlags, OptionalExtension};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, Transaction, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{collections::BTreeMap, fs, path::Path, time::Duration};
@@ -44,11 +44,7 @@ impl StorageConfig {
             .and_then(|m| m.get(mount))
             .copied()
             .or_else(|| self.host_gib.get(host).copied())
-            .unwrap_or(if (host, mount) == ("raptor", "/mnt/fast8t") {
-                600
-            } else {
-                self.default_gib
-            });
+            .unwrap_or(self.default_gib);
         u64::from(gib) * GIB
     }
 }
@@ -68,6 +64,11 @@ fn btrfs(sys: &Path, mountinfo: &str) -> BTreeMap<String, Metadata> {
         fs::read_to_string(p).ok()?.trim().parse().ok()
     }
     fn one(root: &Path) -> Option<(String, Metadata)> {
+        let mut info = fs::read_dir(root.join("devinfo")).ok()?;
+        let entry = info.next()?.ok()?;
+        if info.next().is_some() || read(&entry.path().join("missing"))? != 0 {
+            return None;
+        }
         let mut devices = fs::read_dir(root.join("devices")).ok()?;
         let dev = devices.next()?.ok()?;
         if devices.next().is_some() {
@@ -110,13 +111,19 @@ fn btrfs(sys: &Path, mountinfo: &str) -> BTreeMap<String, Metadata> {
 }
 
 #[derive(Default, Serialize, Deserialize)]
+#[serde(default)]
 struct Saved {
+    last_error: Option<i64>,
     updated: Option<i64>,
     mounts: Vec<Mount>,
 }
 
 #[derive(Default, Serialize, Deserialize)]
+#[serde(default)]
 struct Mount {
+    discovered: bool,
+    edge: i64,
+    pending_since: Option<i64>,
     host: String,
     mount: String,
     observed: Option<i64>,
@@ -156,7 +163,13 @@ fn view(cfg: &StorageConfig, saved: Saved, now: i64) -> Value {
             let state = match m.observed {
                 None => "unknown",
                 Some(t) if !(0..=FRESH).contains(&now.saturating_sub(t)) => "stale",
-                _ if m.free.is_none() => "unknown",
+                _ if m.free.is_none()
+                    || (m.candidate.is_none()
+                        && m.metadata.is_none()
+                        && m.reasons.iter().any(|r| r == "btrfs_metadata")) =>
+                {
+                    "unknown"
+                }
                 _ if !m.reasons.is_empty() => "low",
                 _ => "healthy",
             };
@@ -177,13 +190,20 @@ pub fn status(ws: &Workspace, conn: &Connection) -> Result<Value> {
         cfg,
         if cfg.enabled {
             let mut saved = load(conn)?;
-            saved.mounts = coverage(ws, saved.mounts, &Disks::new());
+            saved.mounts = coverage(ws, saved.mounts, &Disks::new(), "");
             saved
         } else {
             Saved::default()
         },
         Utc::now().timestamp_millis(),
     ))
+}
+
+pub(crate) fn valid_mount(mount: &str) -> bool {
+    mount.starts_with('/')
+        && (mount == "/" || !mount.ends_with('/'))
+        && mount.len() <= 256
+        && !mount.chars().any(char::is_control)
 }
 
 struct Reading {
@@ -196,8 +216,10 @@ fn samples(ws: &Workspace, now: i64) -> Result<Disks> {
     let Some(path) = &ws.config.telemetry.external_gpu_db else {
         return Ok(Disks::new());
     };
-    let ext =
-        Connection::open_with_flags(usage::expand_tilde(path), OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    let ext = Connection::open_with_flags(
+        usage::expand_tilde(path),
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )?;
     ext.busy_timeout(Duration::from_millis(250))?;
     // The primary key starts with ts. Never scan history or round to the
     // dashboard's tenths of a GiB. A NULL sample must supersede an older one.
@@ -206,9 +228,9 @@ fn samples(ws: &Workspace, now: i64) -> Result<Disks> {
     let mut rows = stmt.query([now - FRESH, now])?;
     while let Some(r) = rows.next()? {
         let raw: String = r.get(0)?;
-        let host = usage::alias_host(ws, &raw);
+        let host = ws.canonicalize_host_name(&raw);
         let mount: String = r.get(1)?;
-        if !mount.starts_with('/') || mount.len() > 256 || mount.chars().any(char::is_control) {
+        if !valid_mount(&mount) {
             continue;
         }
         let free = r
@@ -239,7 +261,10 @@ impl Mount {
         if self.observed.is_some_and(|t| reading.ts <= t) {
             return;
         }
-        if self.observed.is_none_or(|t| reading.ts - t > FRESH) {
+        if self
+            .observed
+            .is_none_or(|t| reading.ts.saturating_sub(t) > FRESH)
+        {
             self.candidate = None;
         }
         self.observed = Some(reading.ts);
@@ -257,9 +282,11 @@ impl Mount {
             reasons.push("btrfs_metadata".to_owned());
         } else if metadata.is_none() && self.reasons.iter().any(|s| s == "btrfs_metadata") {
             // A failed sysfs read is not evidence of recovery.
-            self.free = None;
-            self.candidate = None;
-            return;
+            if reasons.is_empty() {
+                self.candidate = None;
+                return;
+            }
+            reasons.push("btrfs_metadata".to_owned());
         }
         let low = !reasons.is_empty();
         if low {
@@ -277,7 +304,7 @@ impl Mount {
         if low {
             if self
                 .last_alarm
-                .is_some_and(|t| now - t < i64::from(cfg.cooldown_secs) * 1000)
+                .is_some_and(|t| now.saturating_sub(t) < i64::from(cfg.cooldown_secs) * 1000)
             {
                 return;
             }
@@ -287,7 +314,9 @@ impl Mount {
             self.since = None;
         }
         self.alarm = low;
-        self.pending = Some(now);
+        self.edge = now.max(self.edge.saturating_add(1));
+        self.pending = Some(self.edge);
+        self.pending_since = Some(now);
         self.tried = None;
     }
 
@@ -303,14 +332,16 @@ impl Mount {
     ) -> Option<(String, String, String, i64)> {
         let id = self.pending?;
         let key = self.ack_key();
-        if db::get_meta(conn, &key).and_then(|v| v.parse::<i64>().ok()) == Some(id) {
+        if now.saturating_sub(self.pending_since.unwrap_or(id)) >= 86_400_000
+            || db::get_meta(conn, &key).and_then(|v| v.parse::<i64>().ok()) == Some(id)
+        {
             self.pending = None;
             return None;
         }
         let free = self.free?;
-        if now - self.observed? > FRESH
+        if !(0..=FRESH).contains(&now.saturating_sub(self.observed?))
             || self.candidate != Some(self.alarm)
-            || self.tried.is_some_and(|t| now - t < 300_000)
+            || self.tried.is_some_and(|t| now.saturating_sub(t) < 300_000)
         {
             return None;
         }
@@ -343,13 +374,16 @@ fn step(
     prev: Saved,
     mut disks: Disks,
     local: BTreeMap<String, Metadata>,
+    mountinfo: &str,
     now: i64,
 ) -> Saved {
     let cfg = &ws.config.alerts.storage;
-    let mut mounts = coverage(ws, prev.mounts, &disks);
+    let mut mounts = coverage(ws, prev.mounts, &disks, mountinfo);
     for m in &mut mounts {
         if let Some(r) = disks.remove(&(m.host.clone(), m.mount.clone())) {
-            let b = if ws.is_this_host(&m.host) {
+            let b = if local_host(ws, &m.host)
+                && ws.canonical_host_name.as_deref() == Some(m.host.as_str())
+            {
                 local.get(&m.mount).copied()
             } else {
                 None
@@ -361,12 +395,13 @@ fn step(
     }
     Saved {
         updated: Some(now),
+        last_error: prev.last_error,
         mounts,
     }
 }
 
 // GET also fills in configured mounts before the first collector pass.
-fn coverage(ws: &Workspace, previous: Vec<Mount>, disks: &Disks) -> Vec<Mount> {
+fn coverage(ws: &Workspace, previous: Vec<Mount>, disks: &Disks, mountinfo: &str) -> Vec<Mount> {
     let cfg = &ws.config.alerts.storage;
     let mut mounts: BTreeMap<_, _> = previous
         .into_iter()
@@ -379,6 +414,13 @@ fn coverage(ws: &Workspace, previous: Vec<Mount>, disks: &Disks) -> Vec<Mount> {
         .iter()
         .map(|r| &r.host)
         .chain(cfg.host_gib.keys())
+        .chain(
+            ws.config
+                .telemetry
+                .primary_disk_paths
+                .keys()
+                .filter(|h| local_host(ws, h)),
+        )
     {
         let path = ws
             .config
@@ -391,23 +433,66 @@ fn coverage(ws: &Workspace, previous: Vec<Mount>, disks: &Disks) -> Vec<Mount> {
     for (h, paths) in &cfg.mount_gib {
         wanted.extend(paths.keys().map(|m| (h.clone(), m.clone())));
     }
-    wanted.extend(
-        disks
-            .keys()
-            .chain(mounts.keys())
-            .filter(|(h, _)| ws.is_this_host(h))
-            .cloned(),
-    );
+    // Explicit mounts always get a row. Suppress automatically discovered
+    // aliases of the same local device, including btrfs subvolumes.
+    let devices: BTreeMap<_, _> = mountinfo
+        .lines()
+        .filter_map(|line| {
+            let mut fields = line.split_whitespace();
+            let dev = fields.nth(2)?;
+            let path = fields.nth(1)?;
+            Some((path, dev))
+        })
+        .collect();
+    let mut seen = std::collections::BTreeSet::new();
+    let mut discovered = std::collections::BTreeSet::new();
+    for key in wanted
+        .iter()
+        .chain(disks.keys())
+        .chain(mounts.iter().filter(|(_, m)| m.discovered).map(|(k, _)| k))
+    {
+        if !local_host(ws, &key.0)
+            || devices
+                .get(key.1.as_str())
+                .is_some_and(|dev| !seen.insert(*dev))
+        {
+            continue;
+        }
+        if !wanted.contains(key) {
+            discovered.insert(key.clone());
+        }
+    }
+    wanted.extend(discovered.iter().cloned());
     wanted
         .into_iter()
         .map(|key| {
-            mounts.remove(&key).unwrap_or_else(|| Mount {
+            let mut row = mounts.remove(&key).unwrap_or_else(|| Mount {
                 host: key.0.clone(),
                 mount: key.1.clone(),
                 ..Default::default()
-            })
+            });
+            row.discovered = discovered.contains(&key);
+            row
         })
         .collect()
+}
+
+// The DB's local alias describes the telemetry producer. A collector running
+// elsewhere must neither enroll that machine's secondary disks nor attach
+// its own sysfs readings to the producer.
+fn local_host(ws: &Workspace, host: &str) -> bool {
+    let local = ws.canonicalize_host_name("local");
+    let producer = if local == "local" {
+        ws.canonical_host_name.as_deref()
+    } else {
+        Some(local.as_str())
+    };
+    (producer == Some(host) || host == "local")
+        && !ws
+            .config
+            .remote_hosts
+            .iter()
+            .any(|r| ws.canonicalize_host_name(&r.host) == host)
 }
 
 pub fn evaluate(ws: &Workspace, conn: &Connection) -> Result<()> {
@@ -416,21 +501,45 @@ pub fn evaluate(ws: &Workspace, conn: &Connection) -> Result<()> {
         return Ok(());
     }
     let now = Utc::now().timestamp_millis();
-    let due = |s: &Saved| s.updated.is_none_or(|t| !(0..15_000).contains(&(now - t)));
+    let due = |s: &Saved| {
+        s.updated
+            .is_none_or(|t| !(0..15_000).contains(&now.saturating_sub(t)))
+    };
     if !due(&load(conn)?) {
         return Ok(());
     }
-    let disks = samples(ws, now).unwrap_or_default();
-    let metadata = btrfs(
-        Path::new("/sys/fs/btrfs"),
-        &fs::read_to_string("/proc/self/mountinfo").unwrap_or_default(),
-    );
-    let tx = conn.unchecked_transaction()?;
-    let saved = load(&tx)?;
+    let disks = samples(ws, now);
+    let mountinfo = fs::read_to_string("/proc/self/mountinfo").unwrap_or_default();
+    let metadata = btrfs(Path::new("/sys/fs/btrfs"), &mountinfo);
+    let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+    let mut saved = load(&tx)?;
     if !due(&saved) {
         return Ok(());
     }
-    let mut next = step(ws, saved, disks, metadata, now);
+    let disks = match disks {
+        Ok(disks) => disks,
+        Err(err) => {
+            let log = saved
+                .last_error
+                .is_none_or(|t| !(0..300_000).contains(&now.saturating_sub(t)));
+            if log {
+                saved.last_error = Some(now);
+            }
+            saved.updated = Some(now);
+            db::set_meta(&tx, KEY, &serde_json::to_string(&saved)?)?;
+            tx.commit()?;
+            if log {
+                db::append_swarm_log(
+                    ws,
+                    "WARN",
+                    "storage",
+                    &format!("Disk samples unavailable: {err}"),
+                );
+            }
+            return Ok(());
+        }
+    };
+    let mut next = step(ws, saved, disks, metadata, &mountinfo, now);
     let send: Vec<_> = next
         .mounts
         .iter_mut()
@@ -447,10 +556,10 @@ pub fn evaluate(ws: &Workspace, conn: &Connection) -> Result<()> {
             title,
             body,
             "/".into(),
-            key.clone(),
+            format!("peerswarm-storage-{key}"),
             None,
             move |result| {
-                if result.is_some_and(|r| r.delivered > 0) {
+                if result.is_some_and(|r| r.attempted == 0 || r.delivered > 0) {
                     let _ = db::open_existing_workspace_db(&copy)
                         .and_then(|c| db::set_meta(&c, &key, &id.to_string()));
                 }
@@ -473,11 +582,13 @@ mod tests {
 
     #[test]
     fn distinct_samples_alarms_restart_ack_recovery_and_cooldown() {
-        let cfg = StorageConfig::default();
+        let mut cfg = StorageConfig::default();
+        cfg.mount_gib
+            .insert("station".into(), BTreeMap::from([("/data".into(), 600)]));
         let conn = database();
         let mut m = Mount {
-            host: "raptor".into(),
-            mount: "/mnt/fast8t".into(),
+            host: "station".into(),
+            mount: "/data".into(),
             ..Default::default()
         };
         let observe = |m: &mut Mount, ts, gib| {
@@ -497,10 +608,11 @@ mod tests {
         observe(&mut m, 200, 598);
         let (title, body, key, id) = m.notification(&conn, &cfg, 200).unwrap();
         assert_eq!(title, "Storage low");
-        assert!(body.contains("raptor /mnt/fast8t: 598.00 GiB free (threshold 600 GiB)"));
+        assert!(body.contains("station /data: 598.00 GiB free (threshold 600 GiB)"));
         let saved = Saved {
             mounts: vec![m],
             updated: Some(200),
+            ..Default::default()
         };
         db::set_meta(&conn, KEY, &serde_json::to_string(&saved).unwrap()).unwrap();
         let status = view(&cfg, load(&conn).unwrap(), 200 + FRESH + 1);
@@ -547,6 +659,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         for (path, val) in [
             ("devices/nvme1n1p1/size", 8192),
+            ("devinfo/1/missing", 0),
             ("allocation/metadata/bytes_used", 90),
             ("allocation/metadata/total_bytes", 100),
             ("allocation/metadata/disk_total", 1048576),
@@ -559,10 +672,44 @@ mod tests {
         }
         let disks = btrfs(
             tmp.path(),
-            "255 45 0:48 / /mnt/fast8t rw - btrfs /dev/nvme1n1p1 rw",
+            "255 45 0:48 / /data rw - btrfs /dev/nvme1n1p1 rw",
         );
-        let b = disks["/mnt/fast8t"];
+        let b = disks["/data"];
         assert_eq!(b.unallocated, 1048576);
+        let info = "255 45 0:48 / /data rw - btrfs /dev/nvme1n1p1 rw";
+        fs::write(tmp.path().join("fsid/devinfo/1/missing"), "1").unwrap();
+        assert!(btrfs(tmp.path(), info).is_empty());
+        fs::write(tmp.path().join("fsid/devinfo/1/missing"), "0").unwrap();
+        fs::create_dir(tmp.path().join("fsid/devinfo/2")).unwrap();
+        assert!(btrfs(tmp.path(), info).is_empty());
+        fs::create_dir(tmp.path().join("fsid/devices/nvme2n1p1")).unwrap();
+        assert!(btrfs(tmp.path(), info).is_empty());
+        let cfg = StorageConfig::default();
+        let mut incident = Mount::default();
+        incident.observe(
+            &cfg,
+            Reading {
+                ts: 1,
+                free: Some(700 * GIB),
+            },
+            Some(b),
+            1,
+        );
+        for ts in [2, 3] {
+            incident.observe(&cfg, Reading { ts, free: Some(0) }, None, ts);
+        }
+        assert!(incident.alarm);
+        assert_eq!(incident.free, Some(0));
+        assert_eq!(incident.reasons, ["free_space", "btrfs_metadata"]);
+        let conn = database();
+        assert!(incident.notification(&conn, &cfg, 2).is_none());
+        assert!(incident
+            .notification(&conn, &cfg, 3)
+            .unwrap()
+            .1
+            .contains("0.00 GiB"));
+        assert!(incident.notification(&conn, &cfg, 86_400_003).is_none());
+        assert!(incident.pending.is_none());
         let mut m = Mount::default();
         let mut sample = |ts, metadata| {
             m.observe(
@@ -610,43 +757,51 @@ vendor="google"
 model="gemini-4-neon-xhigh"
 [telemetry]
 external_gpu_db="{}"
-host_aliases={{ local="raptor", oliver="maxq" }}
-primary_disk_paths={{maxq="/data"}}
+host_aliases={{ local="station", remote="compute" }}
+primary_disk_paths={{compute="/data",station="/"}}
 [[remote_hosts]]
-host="maxq"
+host="compute"
 [[remote_hosts]]
-host="moa"
+host="other"
 [alerts.storage]
 enabled=true
-host_gib={{maxq=450}}
-[alerts.storage.mount_gib.raptor]
-"/mnt/fast8t"=620
+host_gib={{compute=450}}
+[alerts.storage.mount_gib.station]
+"/data"=620
 "#,
                 ext.display()
             ),
         )
         .unwrap();
-        let ws = Workspace::discover(Some(tmp.path())).unwrap();
+        let mut ws = Workspace::discover(Some(tmp.path())).unwrap();
+        ws.canonical_host_name = Some("compute".to_owned());
         let cfg = &ws.config.alerts.storage;
-        assert_eq!(cfg.threshold("maxq", "/data"), 450 * GIB);
-        assert_eq!(cfg.threshold("raptor", "/mnt/fast8t"), 620 * GIB);
-        assert_eq!(cfg.threshold("moa", "/"), 400 * GIB);
+        assert_eq!(cfg.threshold("compute", "/data"), 450 * GIB);
+        assert_eq!(cfg.threshold("station", "/data"), 620 * GIB);
+        assert_eq!(cfg.threshold("other", "/"), 400 * GIB);
         Connection::open(&ext).unwrap().execute_batch("CREATE TABLE disk_samples(ts INTEGER,host TEXT,path TEXT,available REAL,total REAL);
-        INSERT INTO disk_samples VALUES(10,'oliver','/',42,62),(10,'oliver','/data',800,2000),
-        (20,'oliver','/data',NULL,2000),(30,'local','/mnt/fast8t',619.999,7200),
-        (31,'local','/mnt/fast8t',700,7200),(30,'local','/',400,3700);").unwrap();
+        INSERT INTO disk_samples VALUES(10,'remote','/',42,62),(10,'remote','/data',800,2000),
+        (20,'remote','/data',NULL,2000),(30,'local','/data',619.999,7200),
+        (31,'local','/data',700,7200),(30,'local','/',400,3700);").unwrap();
         let saved = step(
             &ws,
             Saved::default(),
             samples(&ws, 30).unwrap(),
-            Default::default(),
+            BTreeMap::from([(
+                "/data".into(),
+                Metadata {
+                    percent: 98.,
+                    unallocated: 0,
+                },
+            )]),
+            "",
             30,
         );
         let conn = database();
         let cold = status(&ws, &conn).unwrap();
         assert!(cold["updated_at"].is_null());
         let expected = cold["mounts"].as_array().unwrap();
-        assert_eq!(expected.len(), 3);
+        assert_eq!(expected.len(), 4);
         assert!(expected.iter().all(|row| row["state"] == "unknown"));
         db::set_meta(&conn, KEY, &serde_json::to_string(&saved).unwrap()).unwrap();
         let aged = status(&ws, &conn).unwrap();
@@ -659,9 +814,49 @@ host_gib={{maxq=450}}
         assert_eq!(rows.len(), 4);
         assert_eq!(rows[0]["mount"], "/data");
         assert_eq!(rows[0]["state"], "unknown");
-        assert_eq!(rows[1]["host"], "moa");
+        assert_eq!(rows[1]["host"], "other");
         assert_eq!(rows[1]["state"], "unknown");
         assert_eq!(rows[2]["state"], "healthy");
         assert_eq!(rows[3]["state"], "low");
+        assert!(rows.iter().all(|r| r["metadata_percent"].is_null()));
+        // A redundant alias loses to the explicitly configured path.
+        let mut input = samples(&ws, 30).unwrap();
+        input.insert(
+            ("station".into(), "/alias".into()),
+            Reading {
+                ts: 30,
+                free: Some(0),
+            },
+        );
+        let info =
+            "1 2 0:45 / /data rw - btrfs /dev/vda rw\n2 2 0:45 /sub /alias rw - btrfs /dev/vda rw";
+        let mounts = coverage(&ws, Vec::new(), &input, info);
+        assert_eq!(mounts.len(), 4);
+        assert!(!mounts.iter().any(|m| m.mount == "/alias"));
+        ws.config.alerts.storage.mount_gib.clear();
+        let pruned = coverage(&ws, mounts, &Disks::new(), "");
+        assert!(!pruned
+            .iter()
+            .any(|m| m.mount == "/data" && m.host == "station"));
+        let path = tmp.path().join("peerswarm.toml");
+        let original = fs::read_to_string(&path).unwrap();
+        let base = original.split("[alerts.storage]").next().unwrap();
+        for rule in [
+            "default_gib=0",
+            "host_gib={remote=10}",
+            "host_gib={local=10}",
+            "host_gib={other=0}",
+            "host_gib={'x:y'=1}",
+            "host_gib={''=1}",
+            "host_gib={'a b'=1}",
+            "mount_gib={station={'/x'=0}}",
+            "mount_gib={station={'/x/'=1}}",
+            "mount_gib={station={'x'=1}}",
+        ] {
+            fs::write(&path, format!("{base}[alerts.storage]\n{rule}\n")).unwrap();
+            assert!(Workspace::discover(Some(tmp.path())).is_err(), "{rule}");
+        }
+        assert!(!valid_mount("/a\nb"));
+        assert!(!valid_mount(&format!("/{}", "x".repeat(256))));
     }
 }

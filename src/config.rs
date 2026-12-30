@@ -2469,6 +2469,23 @@ fn is_strictly_inside_caches_dir(candidate: &Path, caches_dir: &Path) -> bool {
 }
 
 fn validate_config(cfg: &Config) -> Result<()> {
+    let storage = &cfg.alerts.storage;
+    if storage.default_gib == 0 || storage.host_gib.values().chain(storage.mount_gib.values().flat_map(|m| m.values())).any(|gib| *gib == 0) {
+        bail!("[alerts.storage] free space thresholds must be positive");
+    }
+    for host in storage.host_gib.keys().chain(storage.mount_gib.keys()) {
+        if host.is_empty() || host.chars().any(|c| c.is_whitespace() || c.is_control() || c == ':')
+            || canonicalize_host_alias(cfg, host) != *host
+        {
+            bail!("[alerts.storage] expected a canonical host name, got {host:?}");
+        }
+    }
+    for mount in storage.mount_gib.values().flat_map(|m| m.keys()) {
+        if !crate::storage::valid_mount(mount) {
+            bail!("[alerts.storage] invalid mount {mount:?}");
+        }
+    }
+
     if cfg.project.name.trim().is_empty() {
         bail!("project.name must not be empty");
     }

@@ -52,8 +52,8 @@ enabled = false
 default_gib = 400
 cooldown_secs = 900
 # host_gib = { worker = 500 }
-# [alerts.storage.mount_gib.raptor]
-# "/mnt/fast8t" = 600
+# [alerts.storage.mount_gib.worker]
+# "/data" = 700
 
 [budget]
 # Moderate vendor load only when its LAST available account drops <= 20% remaining
