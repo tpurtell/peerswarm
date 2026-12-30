@@ -235,6 +235,7 @@ function cut(a, b) {
     sendChat: () => {},
     ghStep: () => {},
     PEER_OPEN: null,
+    storageNeeds: () => ({ low: 0, unsure: 0 }),
     Set, Object, Array, String,
   };
 
