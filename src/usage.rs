@@ -969,7 +969,7 @@ fn agy_footer_credits(screen: &str, at: DateTime<Utc>) -> Option<PaidReading> {
     static RE: OnceLock<Regex> = OnceLock::new();
     let re = RE.get_or_init(|| Regex::new(&format!(concat!(
         r"^(?:(?:\? for shortcuts|esc to cancel) +)?[A-Za-z0-9][A-Za-z0-9.-]*(?: [A-Za-z0-9][A-Za-z0-9.-]*)* · [A-Za-z]+",
-        r"(?: · [0-9]+ (?:task|subagent)\(s\)(?: · /tasks)?)* · AI Credits: {}$"), WHOLE)).unwrap());
+        r"(?: · [0-9]+ (?:task\(s\)(?: · /tasks)?|subagent(?:\(s\)|s)?(?: · /agents)?))* · AI Credits: {}$"), WHOLE)).unwrap());
     let text = tmux::strip_ansi(screen);
     let mut rows = text.lines().rev().map(str::trim).skip_while(|row| row.is_empty());
     let amount = whole_number(&re.captures(rows.next()?)?[1])?;
@@ -6566,7 +6566,12 @@ pub fn sync_agy_pane_subagents(conn: &Connection, peer_id: &str, plain_pane: &st
     let tail = &lines[tail_start..];
     let has_agy_footer = tail
         .iter()
-        .any(|l| l.contains("? for shortcuts") || l.contains("subagent(s)") || l.contains("● Agent("));
+        .any(|l| {
+            l.contains("? for shortcuts")
+                || l.contains("subagent")
+                || l.contains("/agents")
+                || l.contains("● Agent(")
+        });
     if !has_agy_footer {
         return Ok(());
     }
@@ -6579,7 +6584,7 @@ pub fn sync_agy_pane_subagents(conn: &Connection, peer_id: &str, plain_pane: &st
         .unwrap()
     });
     static SUB_COUNT_RE: OnceLock<Regex> = OnceLock::new();
-    let cnt_re = SUB_COUNT_RE.get_or_init(|| Regex::new(r"(\d+)\s+subagent\(s\)").unwrap());
+    let cnt_re = SUB_COUNT_RE.get_or_init(|| Regex::new(r"(\d+)\s+subagent(?:\(s\)|s?)\b").unwrap());
 
     let mut active_roles: Vec<(String, String, Option<String>)> = Vec::new();
     let mut footer_count: Option<usize> = None;
@@ -13352,8 +13357,9 @@ mod tests {
         assert_eq!(read(&three, &older(8), &shown, " · 5 subagent(s)"), running);
         let five = [("A", "running"), ("B", "running"), ("C", "running"), ("D", "running"), ("E", "running")];
         assert_eq!(read(&five, &older(8), &shown, " · 5 subagent(s)"), format!("{running}, D completed ended, E completed ended"));
-        // No rows, only a count: nothing changes.
+        // No rows, only a count: nothing changes (both agy 1.5.x `subagent(s)` and 1.6.6+ `subagents · /agents`).
         assert_eq!(read(&three, &older(8), "", " · 3 subagent(s)"), running);
+        assert_eq!(read(&three, &older(8), "", " · 3 subagents · /agents · AI Credits: 4511"), running);
     }
 
     #[test]
@@ -14115,6 +14121,8 @@ esc to cancel           Gemini 4 Neon · high · 1 subagent(s) · AI Credits: 12
             ("working", screen.replace("? for shortcuts", "esc to cancel       ")),
             ("no tasks", screen.replace(" · 1 task(s) · /tasks", "")),
             ("a helper", screen.replace("1 task(s) · /tasks", "1 subagent(s)")),
+            ("agy 1.6.6 plural subagents + /agents", screen.replace("Gemini 4 Neon · high · 1 task(s) · /tasks", "Gemini Neon · xhigh · 3 subagents · /agents")),
+            ("agy 1.6.6 working + singular subagent + /agents", screen.replace("? for shortcuts    Gemini 4 Neon · high · 1 task(s) · /tasks", "esc to cancel     Gemini Neon · xhigh · 1 subagent · /agents")),
             ("a background row", rows("● [10:48:40] 33m timer running\n")),
             ("two background rows", rows("  ● Agent(self: Example) · Generating\n● [10:48:40] 33m timer running\n"))] {
             assert_eq!(balance(&valid), Some(17136), "{name}");

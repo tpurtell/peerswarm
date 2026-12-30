@@ -6761,7 +6761,10 @@ fn classify_screen_inner(cli: &str, raw_screen: &str, detect_limits: bool) -> (&
     };
     let has_agy_footer_below = |idx: usize| {
         lines[idx + 1..].iter().any(|l| {
-            l.contains("? for shortcuts") || l.contains("subagent(s)") || l.contains("● Agent(")
+            l.contains("? for shortcuts")
+                || l.contains("subagent")
+                || l.contains("/agents")
+                || l.contains("● Agent(")
         })
     };
     let prompt_scan_start = lines.len().saturating_sub(12);
@@ -7588,8 +7591,10 @@ pub(crate) fn idle_footer_proven(cli: &str, screen: &str) -> bool {
         }
         "agy" => {
             static MODEL: OnceLock<Regex> = OnceLock::new();
-            MODEL.get_or_init(|| Regex::new(r"^\? for shortcuts\s+Gemini\s+\d+(?:\.\d+)?\s+(?:Neon|Carbon|Hydrogen)$").unwrap()).is_match(pieces[0])
-                && pieces[1..].iter().all(|piece| matches!(*piece, "low" | "medium" | "high" | "xhigh" | "max" | "0 subagent(s)"))
+            // agy 1.5.x renders `Gemini 4 Neon` + `0 subagent(s)`; agy 1.6.6+ drops the
+            // version number (`Gemini Neon`) and pluralizes (`0 subagents`).
+            MODEL.get_or_init(|| Regex::new(r"^\? for shortcuts\s+Gemini(?:\s+\d+(?:\.\d+)?)?\s+(?:Neon|Carbon|Hydrogen)$").unwrap()).is_match(pieces[0])
+                && pieces[1..].iter().all(|piece| matches!(*piece, "low" | "medium" | "high" | "xhigh" | "max" | "0 subagent(s)" | "0 subagents"))
         }
         "codex" => {
             static MODEL: OnceLock<Regex> = OnceLock::new();
@@ -7754,24 +7759,25 @@ fn without_known_background_text(cli: &str, screen: &str) -> Option<String> {
         // Real rows: item #131 screen, docs/screenshots/phone-consoles.png, and 80x50 live agy panes
         // where the right-hand status column shows "Generating", a truncated status ("Genera...",
         // "Gener...", "Target ..."), or another non-asking step label followed by " · <duration>".
-        r"^\s*● Agent\([^:()]+: .+\)(?: · Gemini \d+(?:\.\d+)? (?:Neon|Carbon|Hydrogen))?\s{2,}\S[^·\r\n]* · (?:\d+h)?(?:\d+m)?\d+s$",
+        r"^\s*● Agent\([^:()]+: .+\)(?: · Gemini (?:\d+(?:\.\d+)? )?(?:Neon|Carbon|Hydrogen))?\s{2,}\S[^·\r\n]* · (?:\d+h)?(?:\d+m)?\d+s$",
         // A background command, as in classify_screen.
         r"|^\s*● \[[0-9]{1,2}:[0-9]{2}:[0-9]{2}\] .*\brunning$")).unwrap());
     static AGY_ASKS: OnceLock<Regex> = OnceLock::new();
     let agy_asks = AGY_ASKS.get_or_init(|| Regex::new(r"(?i)approv|permission|your input|needs you|waiting for|\[y/n\]|confirm|question").unwrap());
     static AGY_COUNT: OnceLock<Regex> = OnceLock::new();
-    let agy_count = AGY_COUNT.get_or_init(|| Regex::new(r"^[1-9]\d* subagent\(s\)$").unwrap());
+    // agy 1.5.x renders `3 subagent(s)`; agy 1.6.6+ renders `1 subagent` / `3 subagents` followed by `/agents`.
+    let agy_count = AGY_COUNT.get_or_init(|| Regex::new(r"^(?:1 subagent|(?:[2-9]|[1-9]\d+) subagents|[1-9]\d* subagent\(s\))$").unwrap());
     // A real idle footer (item #141): "... · high · 1 task(s) · /tasks · AI Credits: 17136"
     static AGY_TASKS: OnceLock<Regex> = OnceLock::new();
     let agy_tasks = AGY_TASKS.get_or_init(|| Regex::new(r"^[1-9]\d* task\(s\)$").unwrap());
     static AGY_CREDITS: OnceLock<Regex> = OnceLock::new();
     let agy_credits = AGY_CREDITS.get_or_init(|| Regex::new(r"^AI Credits: (?:[0-9]{1,3}(?:,[0-9]{3})+|[0-9]+)$").unwrap());
-    // On 80-col panes when `1 task(s) · /tasks · AI Credits: N` fills the right side, agy 1.5.x
-    // drops `? for shortcuts` from the left (leaving only leading spaces before `Gemini ...`).
-    // Active turns still show `esc to cancel` on the left, so `^\s+Gemini` never matches working.
+    // On 80-col panes when `1 task(s) · /tasks · AI Credits: N` or `3 subagents · /agents · AI Credits: N`
+    // fills the right side, agy drops `? for shortcuts` from the left (leaving leading spaces or flush-left
+    // `Gemini ...`). Active turns still show `esc to cancel` on the left, so `^\s*Gemini` never matches working.
     static AGY_NARROW_FOOTER: OnceLock<Regex> = OnceLock::new();
     let agy_narrow_footer = AGY_NARROW_FOOTER.get_or_init(|| {
-        Regex::new(r"^\s+Gemini\s+\d+(?:\.\d+)?\s+(?:Neon|Carbon|Hydrogen)\s*·").unwrap()
+        Regex::new(r"^\s*Gemini(?:\s+\d+(?:\.\d+)?)?\s+(?:Neon|Carbon|Hydrogen)\s*·").unwrap()
     });
     static AGY_MORE: OnceLock<Regex> = OnceLock::new();
     let agy_more = AGY_MORE.get_or_init(|| Regex::new(r"^\s*↓ [1-9]\d* more$").unwrap());
@@ -7794,12 +7800,19 @@ fn without_known_background_text(cli: &str, screen: &str) -> Option<String> {
             let is_narrow = below_prompt_box && !line.starts_with("? for shortcuts") && agy_narrow_footer.is_match(line);
             if line.starts_with("? for shortcuts") || is_narrow {
                 let mut after_tasks = false; // "/tasks" is accepted only right after the task count
+                let mut after_agents = false; // "/agents" is accepted only right after the subagent count
                 let mut stripped_any = false;
                 let kept_pieces: Vec<&str> = line.split('·').map(str::trim).filter(|piece| {
                     let tasks = below_prompt_box && agy_tasks.is_match(piece);
-                    let listed = tasks || agy_count.is_match(piece)
-                        || below_prompt_box && (after_tasks && *piece == "/tasks" || agy_credits.is_match(piece));
+                    let agents = agy_count.is_match(piece);
+                    let listed = tasks
+                        || agents
+                        || below_prompt_box
+                            && ((after_tasks && *piece == "/tasks")
+                                || (after_agents && *piece == "/agents")
+                                || agy_credits.is_match(piece));
                     after_tasks = tasks;
+                    after_agents = agents;
                     if listed {
                         stripped_any = true;
                     }
@@ -10794,6 +10807,82 @@ esc to cancel                            Gemini 4 Neon · high · AI Credits: 88
 
         let trailing_more = format!("{idle_live}  ↓ 1 more\n");
         assert!(usage_read_screen("agy", &trailing_more).is_none(), "↓ N more after the footer must refuse");
+
+        // agy 1.6.6+ live footer layout: drops model version number (`Gemini Neon`), pluralizes
+        // `1 subagent` / `3 subagents`, and adds `/agents` directly after the subagent count.
+        let tmp = tempfile::TempDir::new().unwrap();
+        let conn = crate::db::open_db(&tmp.path().join("test.db")).unwrap();
+        let agy_166_idle_bg = concat!(
+            "  Standing by reactively on #43064, peerswarm wait, and our 3 active subagents.\n",
+            "────────────────────────────────────────────────────────────────────────────────\n",
+            ">\n",
+            "────────────────────────────────────────────────────────────────────────────────\n",
+            "  ● [22:47:13] peerswarm job wait 43064 --timeout 600 running\n",
+            "  ● Agent(self: #1676 PeerSwarm Baseline Cargo Test Fixe...)  Running c... · 59s\n",
+            "  ● Agent(self: #1641 Qwen4 2x RTX Heads 32K C=16 Census...)  Waitin... · 30m23s\n",
+            "  ● Agent(self: #1660 Nano-95B Option 2a Sensitivity & P...)  Target... · 30m58s\n",
+            "────────────────────────────────────────────────────────────────────────────────\n",
+            "? for shortcuts   Gemini Neon · xhigh · 3 subagents · /agents · AI Credits: 4511\n",
+        );
+        assert_eq!(classify_screen("agy", agy_166_idle_bg).0, "busy");
+        assert!(usage_read_screen("agy", agy_166_idle_bg).is_some(), "agy 1.6.6 idle bg screen must pass usage_read_screen");
+        assert!(agy_idle_except_bg("agy", agy_166_idle_bg), "agy 1.6.6 idle bg screen must allow nudges");
+        assert!(!nudge_text_refused("agy", agy_166_idle_bg), "agy 1.6.6 idle bg screen must not refuse nudge text");
+        assert!(!no_work_to_interrupt_proven(&conn, "agy", "agy", agy_166_idle_bg).unwrap(), "relaunch must still refuse bg/subagents");
+
+        // Singular `1 subagent · /agents` and narrow 80-col footer without `? for shortcuts`:
+        for variant in [
+            agy_166_idle_bg.replace("3 subagents", "1 subagent"),
+            agy_166_idle_bg.replace("? for shortcuts   Gemini Neon", "                  Gemini Neon"),
+            agy_166_idle_bg.replace(
+                "? for shortcuts   Gemini Neon · xhigh · 3 subagents · /agents · AI Credits: 4511",
+                "Gemini Neon · xhigh · 1 task(s) · /tasks · 3 subagents · /agents · AI Credits: 4511",
+            ),
+        ] {
+            assert!(usage_read_screen("agy", &variant).is_some(), "agy 1.6.6 variant must pass:\n{variant}");
+            assert!(agy_idle_except_bg("agy", &variant), "agy 1.6.6 variant must allow nudges:\n{variant}");
+        }
+
+        // Plain idle agy 1.6.6 (no background rows/subagents) must also prove switch-safe:
+        for plain_footer in [
+            "? for shortcuts                              Gemini Neon · xhigh",
+            "? for shortcuts               Gemini Neon · xhigh · 0 subagents",
+        ] {
+            let plain = format!(
+                "  Done.\n────────────────────────────────────────────────────────────────────────────────\n>\n────────────────────────────────────────────────────────────────────────────────\n{plain_footer}\n"
+            );
+            assert!(usage_read_screen("agy", &plain).is_some(), "plain agy 1.6.6 must pass:\n{plain}");
+            assert!(no_work_to_interrupt_proven(&conn, "agy", "agy", &plain).unwrap(), "plain agy 1.6.6 must be switch-safe:\n{plain}");
+        }
+
+        // Negative safety cases for agy 1.6.6: active turn, stray /agents, wrong order, 0 subagents + /agents.
+        for (why, bad) in [
+            (
+                "active working agy 1.6.6 turn",
+                agy_166_idle_bg
+                    .replace("  Standing by reactively on #43064, peerswarm wait, and our 3 active subagents.", "⢿ Working...")
+                    .replace("? for shortcuts  ", "esc to cancel    "),
+            ),
+            (
+                "stray /agents without count",
+                agy_166_idle_bg.replace("3 subagents · /agents", "/agents"),
+            ),
+            (
+                "out-of-order /agents after AI Credits",
+                agy_166_idle_bg.replace("3 subagents · /agents · AI Credits: 4511", "3 subagents · AI Credits: 4511 · /agents"),
+            ),
+            (
+                "zero subagents with /agents",
+                agy_166_idle_bg.replace("3 subagents · /agents", "0 subagents · /agents"),
+            ),
+            (
+                "bare model line without stripped pills or ? for shortcuts",
+                "  Done.\n────────────────────────────────────────────────────────────────────────────────\n>\n────────────────────────────────────────────────────────────────────────────────\nGemini Neon · xhigh\n".to_string(),
+            ),
+        ] {
+            assert!(usage_read_screen("agy", &bad).is_none(), "must refuse {why}:\n{bad}");
+            assert!(!agy_idle_except_bg("agy", &bad), "agy_idle_except_bg must refuse {why}:\n{bad}");
+        }
     }
 
     #[test]
