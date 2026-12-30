@@ -5962,6 +5962,7 @@ fn test_external_gpu_db_idle_alert_swarm_log_and_fork_worktree() {
     assert_eq!(ht[1]["telemetry_status"], "ok");
     assert!(ht[1]["telemetry_cadence"]["rate_per_hour"].is_number());
     assert!(snap_v["capabilities"].as_array().unwrap().iter().any(|c| c == "host.telemetry_status"));
+    assert!(snap_v["capabilities"].as_array().unwrap().iter().any(|c| c == "storage.alerts"));
 
     // Open an item, backdate gpu_idle_since to 30m ago -> idle alert mails master once & logs to swarm.log
     pm::create_item(

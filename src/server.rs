@@ -3896,6 +3896,7 @@ fn build_snapshot_variant(ws: &Workspace, variant: snapshot_hub::Variant) -> Res
         "job.retry_chain",
         "host.detail",
         "host.telemetry_status",
+        "storage.alerts",
         "host.health_status",
         "host.cleanup.remote",
         "host.cleanup.fleet",

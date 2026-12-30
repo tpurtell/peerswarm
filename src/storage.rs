@@ -10,6 +10,7 @@ use std::{collections::BTreeMap, fs, path::Path, time::Duration};
 
 const KEY: &str = "storage_alerts_v1";
 const META_PERCENT: f64 = 90.;
+const UNALLOCATED: u64 = 2 << 20;
 const GIB: u64 = 1 << 30;
 const FRESH: i64 = 180_000;
 
@@ -163,6 +164,7 @@ fn view(cfg: &StorageConfig, saved: Saved, now: i64) -> Value {
             "free_bytes":m.free,"threshold_bytes":cfg.threshold(&m.host,&m.mount),
             "since":iso(m.since),"metadata_threshold_percent":m.metadata.map(|_| META_PERCENT),
             "observed_at":iso(m.observed),"metadata_percent":m.metadata.map(|b| b.percent),
+            "unallocated_threshold_bytes":m.metadata.map(|_| UNALLOCATED),
             "unallocated_bytes":m.metadata.map(|b| b.unallocated)})
         })
         .collect();
@@ -174,7 +176,9 @@ pub fn status(ws: &Workspace, conn: &Connection) -> Result<Value> {
     Ok(view(
         cfg,
         if cfg.enabled {
-            load(conn)?
+            let mut saved = load(conn)?;
+            saved.mounts = coverage(ws, saved.mounts, &Disks::new());
+            saved
         } else {
             Saved::default()
         },
@@ -201,7 +205,8 @@ fn samples(ws: &Workspace, now: i64) -> Result<Disks> {
     let mut out = Disks::new();
     let mut rows = stmt.query([now - FRESH, now])?;
     while let Some(r) = rows.next()? {
-        let host = usage::alias_host(ws, r.get_ref(0)?.as_str()?);
+        let raw: String = r.get(0)?;
+        let host = usage::alias_host(ws, &raw);
         let mount: String = r.get(1)?;
         if !mount.starts_with('/') || mount.len() > 256 || mount.chars().any(char::is_control) {
             continue;
@@ -248,7 +253,7 @@ impl Mount {
         if free < cfg.threshold(&self.host, &self.mount) {
             reasons.push("free_space".to_owned());
         }
-        if metadata.is_some_and(|m| m.percent >= META_PERCENT && m.unallocated <= 2 << 20) {
+        if metadata.is_some_and(|m| m.percent >= META_PERCENT && m.unallocated <= UNALLOCATED) {
             reasons.push("btrfs_metadata".to_owned());
         } else if metadata.is_none() && self.reasons.iter().any(|s| s == "btrfs_metadata") {
             // A failed sysfs read is not evidence of recovery.
@@ -298,7 +303,7 @@ impl Mount {
     ) -> Option<(String, String, String, i64)> {
         let id = self.pending?;
         let key = self.ack_key();
-        if db::get_meta(conn, &key).as_deref() == Some(&id.to_string()) {
+        if db::get_meta(conn, &key).and_then(|v| v.parse::<i64>().ok()) == Some(id) {
             self.pending = None;
             return None;
         }
@@ -341,8 +346,29 @@ fn step(
     now: i64,
 ) -> Saved {
     let cfg = &ws.config.alerts.storage;
-    let mut mounts: BTreeMap<_, _> = prev
-        .mounts
+    let mut mounts = coverage(ws, prev.mounts, &disks);
+    for m in &mut mounts {
+        if let Some(r) = disks.remove(&(m.host.clone(), m.mount.clone())) {
+            let b = if ws.is_this_host(&m.host) {
+                local.get(&m.mount).copied()
+            } else {
+                None
+            };
+            m.observe(cfg, r, b, now);
+        } else {
+            m.candidate = None;
+        }
+    }
+    Saved {
+        updated: Some(now),
+        mounts,
+    }
+}
+
+// GET also fills in configured mounts before the first collector pass.
+fn coverage(ws: &Workspace, previous: Vec<Mount>, disks: &Disks) -> Vec<Mount> {
+    let cfg = &ws.config.alerts.storage;
+    let mut mounts: BTreeMap<_, _> = previous
         .into_iter()
         .map(|m| ((m.host.clone(), m.mount.clone()), m))
         .collect();
@@ -372,31 +398,16 @@ fn step(
             .filter(|(h, _)| ws.is_this_host(h))
             .cloned(),
     );
-    let mounts = wanted
+    wanted
         .into_iter()
         .map(|key| {
-            let mut m = mounts.remove(&key).unwrap_or_else(|| Mount {
+            mounts.remove(&key).unwrap_or_else(|| Mount {
                 host: key.0.clone(),
                 mount: key.1.clone(),
                 ..Default::default()
-            });
-            if let Some(r) = disks.remove(&key) {
-                let b = if ws.is_this_host(&m.host) {
-                    local.get(&m.mount).copied()
-                } else {
-                    None
-                };
-                m.observe(cfg, r, b, now);
-            } else {
-                m.candidate = None;
-            }
-            m
+            })
         })
-        .collect();
-    Saved {
-        updated: Some(now),
-        mounts,
-    }
+        .collect()
 }
 
 pub fn evaluate(ws: &Workspace, conn: &Connection) -> Result<()> {
@@ -631,6 +642,18 @@ host_gib={{maxq=450}}
             Default::default(),
             30,
         );
+        let conn = database();
+        let cold = status(&ws, &conn).unwrap();
+        assert!(cold["updated_at"].is_null());
+        let expected = cold["mounts"].as_array().unwrap();
+        assert_eq!(expected.len(), 3);
+        assert!(expected.iter().all(|row| row["state"] == "unknown"));
+        db::set_meta(&conn, KEY, &serde_json::to_string(&saved).unwrap()).unwrap();
+        let aged = status(&ws, &conn).unwrap();
+        assert_eq!(aged["mounts"][2]["state"], "stale");
+        assert_eq!(aged["mounts"][2]["free_bytes"], 400 * GIB);
+        assert_eq!(aged["mounts"][3]["state"], "stale");
+        assert_eq!(aged["mounts"][3]["reasons"], json!(["free_space"]));
         let status = view(cfg, saved, 30);
         let rows = status["mounts"].as_array().unwrap();
         assert_eq!(rows.len(), 4);
